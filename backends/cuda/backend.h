@@ -1246,6 +1246,9 @@ struct flyx_bmodel : ModelAllocations {
   // Round graphs captured and instantiated, and the seconds they took (plan_facts: a switch's recapture).
   std::atomic<uint64_t> graph_captures{0}, graph_capture_ns{0};
   std::atomic<uint64_t> plan_epoch{0};  // the last plan plan_apply applied (ABI 64)
+  // Checkpoints whose rings went to host memory after them (runtime/runner.cpp: late_copy), and those given up there
+  // because rows had been launched past what the rings keep: close_model's verbose report.
+  std::atomic<uint64_t> late_copies{0}, late_lost{0};
   // Cached machine rates and key for plan_facts(): populated once per model so per-request calls do not re-probe.
   std::mutex plan_rates_mu;
   bool plan_rates_ready = false;
@@ -1852,6 +1855,20 @@ struct flyx_seq {
   // pinning hundreds of MB of host RAM at session creation.
   size_t ckp_slot_bytes = 0;
   unsigned char* ckp_arena[FLYX_CHECKPOINTS]{};
+  // A checkpoint whose rings' sinks and windows are still to be copied to host memory (runtime/runner.cpp: late_*):
+  // checkpoint() copies the recurrent state at once and leaves the rings' part for the request's end, so that
+  // neither a reply's first token nor its rounds wait for it.  `pos`: the checkpoint's position.  The rings hold what
+  // it copies until a row at pos + ckp_room is written (window_ring_keeps: the rounds and passes from pos write the
+  // slots past the window), and no launch writes that far while it is still to copy (late_before; a copy that finds
+  // rows launched that far all the same is not made, and its checkpoint is given up).
+  struct LateCopy {
+    bool on = false;
+    int pos = 0;
+  };
+  LateCopy ckp_late[FLYX_CHECKPOINTS]{};
+  // The rows every ring a checkpoint copies late holds beside its sink and its window (the fewest of them); -1: no
+  // such ring.  Without one, or with a ring that has no room (0), every checkpoint is copied whole at once.
+  int ckp_room = -1;
   // K/V positions [0, device_positions) in device memory, the rest in host memory: the caches whose
   // device part is shorter than the context are address ranges mapped from both (tiered_alloc), each with a view
   // whose rest is a device staging the caches of its role share (an attention reads one layer's at a time).

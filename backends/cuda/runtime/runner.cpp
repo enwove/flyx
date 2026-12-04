@@ -191,11 +191,24 @@ void copy_ring_window(flyx_seq* s, int c, size_t i, int pos, Move&& move) {
   rows(keep.sink_n + runs.n[0], runs.slot[1], runs.n[1]);
 }
 
-void copy_checkpoint_state(flyx_seq* s, int c, int sl, int pos, bool save, bool snap = false) {
+// The part of a checkpoint copy_checkpoint_state moves: all of it; what checkpoint() copies at once where the rest
+// goes later (the recurrent state, which the rounds after it overwrite within FLYX_ROUND_SLOTS rounds, and a ring
+// whose entries lag, KvBuf::lags); or that rest (the other rings' sinks and windows: flyx_seq::ckp_late).
+enum class CkpPart { all, now, late };
+
+void copy_checkpoint_state(flyx_seq* s, int c, int sl, int pos, bool save, bool snap = false,
+                           CkpPart part = CkpPart::all) {
   auto move = [&](void* host, void* dev, size_t bytes) {
     if (bytes == 0) return;
     CK(cudaMemcpyAsync(save ? host : dev, save ? dev : host, bytes, cudaMemcpyDefault, s->st));
   };
+  // The part that goes later is those rings' sinks and windows and nothing else: whatever state a checkpoint holds
+  // beside them is copied below, by the other two parts.
+  if (part == CkpPart::late) {
+    for (size_t i = 0; i < s->kv.size(); ++i)
+      if (s->kv[i].swa_ring && !s->kv[i].lags) copy_ring_window(s, c, i, pos, move);
+    return;
+  }
   for (auto& g : s->gdn) {
     move(g.ckp_S[c], g.S + sl * g.s_stride, g.s_stride * sizeof(float));
     move(g.ckp_win[c], g.win + sl * g.w_stride, g.w_stride * sizeof(float));
@@ -211,7 +224,7 @@ void copy_checkpoint_state(flyx_seq* s, int c, int sl, int pos, bool save, bool 
   for (size_t i = 0; i < s->kv.size(); ++i) {
     auto& kb = s->kv[i];
     if (kb.swa_ring) {
-      copy_ring_window(s, c, i, pos, move);
+      if (part == CkpPart::all || kb.lags) copy_ring_window(s, c, i, pos, move);
     } else if (kb.qsa_ckp_rows() > 0) {
       const QsaCache& qc = kb.qsa;
       const int win_lo = std::max(qc.sink, pos - qc.exact_window);
@@ -250,6 +263,57 @@ void copy_checkpoint_state(flyx_seq* s, int c, int sl, int pos, bool save, bool 
   const bool copy_head = save ? (!snap && s->head_pos == pos && pos > 0) : s->ckp[c].has_head;
   if (copy_head && s->head_h && s->head_ckp[c])
     move(s->head_ckp[c], s->head_h, size_t(s->m->hidden) * sizeof(float));
+}
+
+// ---- a checkpoint's rings, after the reply ------------------------------------------------------------------------
+// checkpoint() copies a checkpoint's recurrent state at once and leaves the sinks and windows of its rings
+// (CkpPart::late, flyx_seq::ckp_late) to the copies below, on the session's stream as every copy of a checkpoint is.
+// A ring holds what a checkpoint at pos copies of it until a row at pos + ckp_room is written (window_ring_keeps): the
+// passes and rounds from pos write its other slots.  So the copy waits, and goes
+//   * at the request's end (request_boundary), while the host reads the next request;
+//   * ahead of a launch whose rows would reach pos + ckp_room (late_before): a pass of that many rows, the rounds of
+//     a reply that long;
+//   * ahead of whatever else reads a checkpoint's copy or writes a ring (late_flush from check_idle: a restore, a
+//     rewind, a snapshot's save or load).
+// The bytes are those of a copy made at once.  A checkpoint kept inside a pass (snap) is copied whole at once: the
+// pass has gone on past its position.
+// Every launch that writes a ring's rows asks late_before first.  One that did not shows here: the rows launched
+// since the checkpoint (the host's position and the rounds in flight; nothing rewinds or restores before these
+// copies) reach past what the rings keep, so the copy would hold later rows.  It is not made: the checkpoint is
+// given up, a restore of it finds none and the caller computes its state again (flyx_bmodel::late_lost counts it).
+void late_copy(flyx_seq* s, int c) {
+  const flyx_seq::LateCopy late = s->ckp_late[c];
+  s->ckp_late[c] = {};
+  if (!late.on || !s->ckp[c].valid) return;  // (a checkpoint given up since has no rings to copy)
+  s->ckp[c].valid = false;  // a checkpoint again once its rings are queued too: a copy that fails leaves none
+  const long long written = (long long)s->position + s->in_flight_rows();
+  if (!window_ring_keeps(late.pos, s->ckp_room, written)) {
+    s->m->late_lost.fetch_add(1, std::memory_order_relaxed);
+    if (s->m->verbose)
+      std::fprintf(stderr, "flyx-cuda: checkpoint %d at %d given up: rows to %lld were launched before its rings' "
+                           "copy, which keep it for %d rows\n", c, late.pos, written, s->ckp_room);
+    return;
+  }
+  copy_checkpoint_state(s, c, 0, late.pos, true, false, CkpPart::late);
+  s->ckp[c].valid = true;
+  s->m->late_copies.fetch_add(1, std::memory_order_relaxed);
+}
+
+void late_flush(flyx_seq* s) {
+  for (int c = 0; c < FLYX_CHECKPOINTS; ++c) late_copy(s, c);
+}
+
+// Ahead of a launch that may write rows up to position `end` (one past the last).
+void late_before(flyx_seq* s, long long end) {
+  for (int c = 0; c < FLYX_CHECKPOINTS; ++c)
+    if (s->ckp_late[c].on && !window_ring_keeps(s->ckp_late[c].pos, s->ckp_room, end)) late_copy(s, c);
+}
+
+// The rows a round of `rows` rows launched now may write, one past the last: from the position the host last read,
+// behind the rounds in flight, its own rows and the rows its drafter's block writes past them for the next round
+// (DSpark's block attention: KvBuf::draft_ref).
+long long round_write_end(const flyx_seq* s, int rows) {
+  return (long long)s->position + s->in_flight_rows() + rows + std::max(FLYX_MAX_ROWS, s->m->wide_rows);
 }
 
 // Before the shared prefill slab goes to another borrower: its owner's copy goes home, and prefill_ev marks the
@@ -494,8 +558,10 @@ void check_ple_io(flyx_seq* s) {
 // recover (rewind, restore, a whole snapshot's load): what a failed call left behind is dropped.  Rounds no one read
 // are waited for, so that an error of the device's that ended them is this call's error (sync_stream throws it, and
 // fail_exception tells a failed context), then dropped; the state is then unknown past the host's position
-// (state_unknown), which the caller recovers from.
-void check_idle(flyx_seq* s, bool recover = false) {
+// (state_unknown), which the caller recovers from.  The rings of checkpoints still to copy (flyx_seq::ckp_late) go to
+// host memory ahead of what the caller does with a checkpoint or a ring; keep_late: not here (checkpoint() and a
+// prefill pass, which leave them for later where the rings hold them).
+void check_idle(flyx_seq* s, bool recover = false, bool keep_late = false) {
   if (recover && !s->pending.empty() && !s->ple_stages.empty())
     sync_stream(s);  // the callback may not have reported its failure yet
   if (recover) drain_failed_ple(s, sync_stream);
@@ -511,6 +577,7 @@ void check_idle(flyx_seq* s, bool recover = false) {
   if (recover && s->hybrid_timing)
     for (int i = 0; i < kRing; ++i) s->hybrid_timing[i].pending = false;
   if (!s->pending.empty()) throw std::runtime_error("rounds still in flight");
+  if (!keep_late) late_flush(s);
   sync_stream(s);
   if (recover && s->m->offload) s->m->offload->reset_cold_driver(s);
   if (!recover) check_ple_io(s);
@@ -553,7 +620,8 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
   if (in->n_embeds < 0 || in->n_embeds > n) return fail("prefill_ex: n_embeds out of range");
   if (in->n_embeds > 0 && (!in->embeds || !in->embed_rows)) return fail("prefill_ex: missing embeds or embed_rows");
   return guarded([&] {
-    check_idle(s);  // also guarantees the staging buffer is free
+    check_idle(s, false, /*keep_late=*/true);  // also guarantees the staging buffer is free
+    late_before(s, (long long)s->position + n);  // a checkpoint's rings this pass's rows would reach, ahead of it
     if (!flyx_room(s->position + n, s->max_ctx)) return fail("context is full");
     if (sample) set_gen(s, sample);
     // Borrow the model's prefill buffers (or this plan's temporary loan buffers) for this pass.
@@ -759,6 +827,9 @@ int request_boundary(flyx_seq* s, int32_t begin) {
     return guarded([&] { return s->m->offload->request_boundary(2, s->st) ? 0 : 1; });
   }
   if (!s->qsa_layers.empty()) guarded([&] { return s->qsa_collect(), 0; });  // the last request's reuse distances
+  // A request's end: its checkpoints' rings still to copy go to host memory now, the reply out and the host on its
+  // way to the next request (a copy that fails gives its checkpoint up: the request's end below goes on).
+  if (!begin) guarded([&] { return late_flush(s), 0; });
   return guarded([&] {
     if (begin && s->m->opt.bus_bill) {
       const auto* o = s->m->offload.get();
@@ -2162,6 +2233,8 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, boo
     const bool shared = s->uses_shared_prefill();
     std::unique_lock<std::mutex> prefill_lock(s->m->prefill_mu, std::defer_lock);
     if (shared) prefill_lock.lock();
+    // A checkpoint's rings this round's rows would reach (a tree's: the plan's most) go to host memory ahead of it.
+    late_before(s, round_write_end(s, std::max(p->width + 1, p->max_rows)));
     if (!s->qsa_layers.empty()) {
       s->qsa_round_dirty = true;
       if (s->m->qsa_stage_held.load(std::memory_order_acquire) > 0) {
@@ -2556,6 +2629,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
       const int copy_epoch = s->copy_ring > 0 && strata == kStrataAll ? s->position / kCopyPrefixSpan : -1;
       copy_for(s, strata, seq_rows, copy_epoch < 0 ? 0 : copy_epoch * kCopyPrefixSpan, allow_shared,
                any_shared);  // on the sequence's stream, before the batch's waits
+      late_before(s, round_write_end(s, seq_rows));  // (a checkpoint's rings these rows would reach: ahead too)
       // The batch's stream after everything on the sequence's (its rounds in flight, the uploads above).
       CK(cudaEventRecord(s->ready_ev, s->st));
       CK(cudaStreamWaitEvent(B.st, s->ready_ev, 0));
@@ -2942,7 +3016,8 @@ int checkpoint(flyx_seq* s, int32_t c) {
   if (!s) return no_sequence("checkpoint");
   if (c < 0 || c >= FLYX_CHECKPOINTS) return fail("bad checkpoint slot");
   return guarded([&] {
-    check_idle(s);
+    check_idle(s, false, /*keep_late=*/true);
+    s->ckp_late[c] = {};  // the slot's last checkpoint, its rings copied or not, gives way to this one
     ensure_checkpoint_slot(s, c);
     const bool snap = s->snap_pos >= 0;
     const int pos = snap ? s->snap_pos : s->position;
@@ -2963,7 +3038,11 @@ int checkpoint(flyx_seq* s, int32_t c) {
         s->qsa_join();
       }
     }
-    copy_checkpoint_state(s, c, sl, pos, true, snap);
+    // The recurrent state now; the rings' sinks and windows later where the rings hold them meanwhile (late_*), which
+    // a pass that went on past the position (snap) no longer promises.
+    const bool late = !snap && s->ckp_room > 0;
+    copy_checkpoint_state(s, c, sl, pos, true, snap, late ? CkpPart::now : CkpPart::all);
+    if (late) s->ckp_late[c] = {true, pos};
     s->dring.keep(c, pos);
     s->ckp[c].valid = true;
     s->ckp[c].has_head = !snap && s->head_pos == pos && pos > 0 && s->head_h && s->head_ckp[c];

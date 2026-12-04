@@ -1797,6 +1797,11 @@ void close_model(flyx_bmodel* m) {
                  "mixes wrote), %ld a controller a launch\n",
                  m->loop_together.load(), m->loop_mix_planes.load(), m->loop_each.load());
   if (m->offload) m->offload->report(stderr);
+  // (tests/e2e/inkling2_test.cpp reads this line: the checkpoints whose rings went to host memory after them,
+  // runner.cpp's late_copy, and those given up there)
+  if (const uint64_t copied = m->late_copies.load(), lost = m->late_lost.load(); m->verbose && (copied || lost))
+    std::fprintf(stderr, "flyx-cuda: %llu checkpoints' rings copied after them, %llu given up at that copy\n",
+                 static_cast<unsigned long long>(copied), static_cast<unsigned long long>(lost));
   if (m->opt.bus_bill) forget_bus_bill(m);
   delete m;
   forget_f32_copies();

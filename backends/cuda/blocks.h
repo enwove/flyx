@@ -574,6 +574,9 @@ struct KvBuf {
   // its last `window`).
   int ring = 0, sink = 0, window = 0;
   bool swa_ring = false;
+  // Its entries a position behind the sequence's (the MTP layer's: a draft step at p writes entry p - 1, inside the
+  // window before p).
+  bool lags = false;
   void* ckp_k[FLYX_CHECKPOINTS]{};
   void* ckp_v[FLYX_CHECKPOINTS]{};
   float* ckp_ks[FLYX_CHECKPOINTS]{};

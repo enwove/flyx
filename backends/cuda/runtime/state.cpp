@@ -2131,6 +2131,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
     if (mtp.on) {
       b.window = mtp.window;
       b.sink = mtp.sink;
+      b.lags = true;
       if (const int ring = swa_ring_slots(m, s, s->kv.size())) {  // option mtp_ring, and fewer slots than positions
         b.swa_ring = true;
         b.ring = positions = ring;
@@ -2172,6 +2173,12 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
     }
     if (b.swa_ring) {
       const int win = b.window > 0 ? b.window : k.window;
+      // A checkpoint copies this ring's sink and window later (flyx_seq::ckp_late), while the launches after it
+      // write its other slots: window_ring_room rows.  Not the MTP layer's, whose draft steps write inside that window.
+      if (!b.lags) {
+        const int room = window_ring_room(b.ring, b.sink, win);
+        s->ckp_room = s->ckp_room < 0 ? room : std::min(s->ckp_room, room);
+      }
       s->ring_snap_cap = std::min(s->ring_snap_cap, std::max(s->rows_cap, b.ring - win - b.sink));
       // A temporary plan's passes (a prefill loan's) run as one only as far as the ring holds past the window.
       if (attn_window_ring(m, int(s->kv.size())))

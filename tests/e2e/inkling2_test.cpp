@@ -5262,6 +5262,170 @@ void test_heads_hosted_copy(const std::string& model, const std::string& what) {
   }
 }
 
+// A checkpoint's rings in host memory after the checkpoint (flyx_seq::ckp_late; docs/design/architecture.md,
+// Checkpoints of a ring): checkpoint() copies the recurrent state at once and leaves the rings' sinks and windows where
+// the rings hold them, until the request ends, a launch would write over them, or something reads the checkpoint.  A
+// sequence at the end of `prompt` under rounds of `drafts` drafts (0: plain decoding; -1: the engine's widest),
+// against a checkpoint of that position saved at once (snapshot_save sends its rings, nothing written since).  The
+// same bytes from a checkpoint saved
+//   * after rounds that went round the rings (`reply` tokens: its copy ahead of the round that would have reached its
+//     window), alone and, by plain rounds where the engine has them, together with a sequence at the end of `beside`
+//     (launch_batch: a drafter's context is written for those rows too);
+//   * after the request's end and then such rounds;
+//   * after a restore that found its rings still to copy, and after a rewind into the rounds that followed it;
+//   * inside the prompt, half way, after the prefill passes that went on to the prompt's end (its copy ahead of the
+//     pass that would have reached its window);
+// and the rounds after each give the reply's tokens.  Returns the rounds of two sequences it launched.
+int late_checkpoints(Engine* e, const std::vector<int32_t>& prompt, const std::vector<int32_t>& beside, int drafts,
+                     int reply, const std::string& what) {
+  const auto* api = e->api();
+  auto must = [&](bool ok, const char* at) {
+    if (!ok) throw std::runtime_error(what + ": " + at + ": " + api->last_error());
+  };
+  const flyx_gen_params g = greedy_params();
+  struct Seq {
+    std::unique_ptr<Session> s;
+    int start = 0, position = 0;  // the prompt's end, and where its rounds have come to
+    int32_t first = 0, next = 0;  // the inputs there
+    std::vector<uint8_t> at_once;
+  };
+  auto begin = [&](const std::vector<int32_t>& p) {
+    Seq q;
+    q.s = prompted_session(e, p, g, what, &q.position, &q.next);
+    q.start = q.position;
+    q.first = q.next;
+    return q;
+  };
+  auto saved_at = [&](flyx_seq* seq, int c, int pos) {  // slot c's checkpoint (of position pos) as snapshot_save writes it
+    uint64_t bytes = 0;
+    must(api->snapshot_bytes(seq, c, 0, &bytes) == 0, "snapshot_bytes");
+    std::vector<uint8_t> out(static_cast<size_t>(bytes));
+    void* at = out.data();
+    const flyx_host_pieces pieces{&at, 1, 0, std::max<uint64_t>(4096, bytes)};
+    must(api->snapshot_save(seq, c, 0, &pieces, bytes) == pos, "snapshot_save");
+    return out;
+  };
+  auto keep = [&](Seq& q, int c) {
+    must(api->checkpoint(q.s->seq(), c) == q.start, "a checkpoint at the prompt's end");
+  };
+  auto saved = [&](Seq& q, int c) { return saved_at(q.s->seq(), c, q.start); };
+  auto took = [](Seq& q, const flyx_round_result& r, std::vector<int32_t>* out) {
+    out->insert(out->end(), r.tokens, r.tokens + r.n_tokens);
+    q.position = r.position;
+    if (r.n_tokens > 0) q.next = r.tokens[r.n_tokens - 1];
+  };
+  // Rounds until the sequence is `tokens` past the prompt's end, or further: their tokens.
+  auto rounds = [&](Seq& q, flyx_plan* plan, int tokens) {
+    std::vector<int32_t> out;
+    while (q.position < q.start + tokens) {
+      flyx_round_result r{};
+      must(api->launch(plan, q.s->seq(), &g) == 0 && api->read(q.s->seq(), &r) == 0, "a round");
+      took(q, r, &out);
+    }
+    return out;
+  };
+  auto back = [&](Seq& q, int c) {
+    must(api->restore(q.s->seq(), c, q.first) == q.start, "the checkpoint restored");
+    q.position = q.start;
+    q.next = q.first;
+  };
+  // `got` against the reply `want` from its token `from` on: the same tokens, as far as both go.
+  auto agree = [](const std::vector<int32_t>& got, const std::vector<int32_t>& want, size_t from) {
+    const auto n = std::ptrdiff_t(std::min(got.size(), want.size() - std::min(from, want.size())));
+    return n > 0 && std::equal(got.begin(), got.begin() + n, want.begin() + std::ptrdiff_t(from));
+  };
+  flyx_plan* plan = drafts < 0 ? e->round_plan(e->widths().size() - 1) : round_plan_of(*e, drafts);
+  Seq q = begin(prompt);
+  keep(q, 0);
+  q.at_once = saved(q, 0);
+  // Round the rings.
+  keep(q, 1);
+  const std::vector<int32_t> want = rounds(q, plan, reply);
+  const bool around = saved(q, 1) == q.at_once;
+  // Restored with its rings still to copy (two tokens on), then the reply again.
+  back(q, 0);
+  keep(q, 2);
+  const std::vector<int32_t> few = rounds(q, plan, 2);
+  back(q, 2);
+  const bool restored = saved(q, 2) == q.at_once && agree(few, want, 0) && agree(rounds(q, plan, reply), want, 0);
+  // The request's end, then the reply.
+  back(q, 0);
+  keep(q, 3);
+  must(api->request_boundary(q.s->seq(), 0) == 0, "the request's end");
+  const bool ended = agree(rounds(q, plan, reply), want, 0) && saved(q, 3) == q.at_once;
+  // A rewind into the rounds after it: to where the last of them started, with the input it had.
+  back(q, 0);
+  keep(q, 1);
+  (void)rounds(q, plan, 3);
+  const int before = q.position;
+  const int32_t anchor = q.next;
+  (void)rounds(q, plan, before - q.start + 1);
+  must(api->rewind(q.s->seq(), before, anchor) == 1, "a rewind into the last round");
+  q.position = before;
+  q.next = anchor;
+  const bool rewound = agree(rounds(q, plan, reply), want, size_t(before - q.start)) && saved(q, 1) == q.at_once;
+  // Inside the prompt, the passes going on past it to the prompt's end: the copy ahead of the pass that would reach
+  // the checkpoint's window.  (The passes after it are those of a prompt cut there; the rest of the prompt alone.)
+  bool passed = false;
+  {
+    const int P = int(prompt.size()), half = P / 2;
+    auto s = std::make_unique<Session>(e);
+    std::string err;
+    if (!s->init(&err)) throw std::runtime_error(what + ": session: " + err);
+    auto passes = [&](int from, int to, bool last) {
+      for (int done = from; done < to;) {
+        const int k = std::min(32, to - done);
+        must(api->prefill(e->prefill_plan(), s->seq(), prompt.data() + done, k,
+                          last && done + k == to ? &g : nullptr) == 0,
+             "a prefill pass");
+        done += k;
+      }
+    };
+    passes(0, half, false);
+    must(api->checkpoint(s->seq(), 0) == half, "a checkpoint inside the prompt");
+    const std::vector<uint8_t> at_once = saved_at(s->seq(), 0, half);
+    must(api->checkpoint(s->seq(), 1) == half, "a second checkpoint inside the prompt");
+    passes(half, P, true);
+    flyx_round_result r{};
+    must(api->read(s->seq(), &r) == 0, "the first token");
+    passed = r.position == P && saved_at(s->seq(), 1, half) == at_once;
+  }
+  // Plain rounds of two sequences together, round the rings: each one's copy ahead of the batch.
+  bool shared = true;
+  int launched = 0;
+  const bool together = e->widths()[0] == 0;
+  if (together) {
+    Seq a = begin(prompt), b = begin(beside);
+    for (Seq* x : {&a, &b}) {
+      keep(*x, 0);
+      x->at_once = saved(*x, 0);
+      keep(*x, 1);
+    }
+    flyx_plan* plans[2] = {e->round_plan(0), e->round_plan(0)};
+    flyx_seq* seqs[2] = {a.s->seq(), b.s->seq()};
+    const flyx_gen_params* gens[2] = {&g, &g};
+    std::vector<int32_t> ta, tb;
+    while (a.position < a.start + reply) {
+      must(api->launch_batch(plans, seqs, gens, 2) == 0, "launch_batch");
+      ++launched;
+      flyx_round_result ra{}, rb{};
+      must(api->read(seqs[0], &ra) == 0 && api->read(seqs[1], &rb) == 0, "a shared round's entries");
+      took(a, ra, &ta);
+      took(b, rb, &tb);
+    }
+    shared = agree(ta, want, 0) && b.position >= b.start + reply && saved(a, 1) == a.at_once &&
+             saved(b, 1) == b.at_once && a.at_once == q.at_once && b.at_once != q.at_once;
+  }
+  check(want.size() >= size_t(reply) && around && restored && ended && rewound && passed && shared,
+        what + ": a checkpoint's rings copied after it are those copied at once (" + std::to_string(q.at_once.size()) +
+            " bytes): past " + std::to_string(reply) + " tokens of rounds" + (around ? "" : " [differ]") +
+            ", restored before its copy" + (restored ? "" : " [differs]") + ", past the request's end" +
+            (ended ? "" : " [differs]") + ", past a rewind" + (rewound ? "" : " [differs]") +
+            ", inside the prompt past the passes to its end" + (passed ? "" : " [differs]") +
+            (together ? ", in rounds of two sequences" : ", no plain round to share") + (shared ? "" : " [differ]"));
+  return launched;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -6479,6 +6643,54 @@ int main(int argc, char** argv) {
                     (to_wide ? "32 rows loads into a session of 128" : "128 rows loads into a session of 32") +
                     " and goes on as a fresh session (" + how + ", " + why + ", " + what + ")");
         }
+      }
+
+      // Their rings in host memory after the checkpoint: the bytes and the state of a copy made at once.  260 tokens
+      // (a window across the 128 slots' end), replies of 200.  Plain decoding; DSpark's 7 drafts, over binary16 caches,
+      // over FP8 caches (their scales a position too), and with DSpark's Full layer kept as a ring beside the
+      // sliding-window layers' (mtp_window=16 at a context of 512).
+      late_checkpoints(cu_plain.get(), seeded_prompt(260, 5, 13), seeded_prompt(260, 9, 7), 0, 200,
+                       "Inkling-2 plain decoding");
+      late_checkpoints(cu_dspark.get(), seeded_prompt(260, 5, 13), seeded_prompt(260, 9, 7), 7, 200,
+                       "Inkling-2 with DSpark's 7 drafts");
+      late_checkpoints(fp8_dspark.get(), seeded_prompt(260, 5, 13), seeded_prompt(260, 9, 7), 7, 200,
+                       "Inkling-2 with DSpark's 7 drafts, FP8 K/V");
+      {
+        auto full_ring = load_engine(bf16_gguf.string(), "cuda",
+                                     {.speculative = true,
+                                      .prefill_chunk = 32,
+                                      .drafter = "dspark",
+                                      .drafter_files = {dspark_bf16.string()},
+                                      .backend_opts = "mtp_window=16"});
+        late_checkpoints(full_ring.get(), seeded_prompt(260, 5, 13), seeded_prompt(260, 9, 7), 7, 200,
+                         "Inkling-2 with DSpark's 7 drafts, its Full layer a ring of 16 positions' window");
+      }
+      {
+        // The rounds a reply chooses among (plain decoding first): DSpark's widest, and plain rounds of two sequences.
+        // By the model's own report as it closes, those rounds ran their rows together, and the rings' copies were
+        // made after their checkpoints, none of them given up.
+        StderrCapture log(dir / "late_checkpoints.log");
+        int launched = 0;
+        {
+          auto chosen = load_engine(bf16_gguf.string(), "cuda",
+                                    {.speculative = true,
+                                     .prefill_chunk = 32,
+                                     .width = kChosen,
+                                     .drafter = "dspark",
+                                     .drafter_files = {dspark_bf16.string()},
+                                     .verbose = 1});
+          launched = late_checkpoints(chosen.get(), seeded_prompt(260, 5, 13), seeded_prompt(260, 9, 7), -1, 200,
+                                      "Inkling-2 with DSpark's widest round of " +
+                                          std::to_string(chosen->widths().back()) + " drafts");
+        }
+        const std::string report = log.finish();
+        const long ran = shared_rounds_reported(report);
+        const long copied = reported_before(report, " checkpoints' rings copied after them");
+        const long lost = reported_before(report, " given up at that copy");
+        check(launched > 0 && ran == launched && copied > 0 && lost == 0,
+              "  its rounds of two sequences ran their rows together (" + std::to_string(ran) + " of " +
+                  std::to_string(launched) + "), " + std::to_string(copied) +
+                  " checkpoints' rings copied after them, " + std::to_string(lost) + " given up");
       }
 
       // A rewind into a committed round after prefill passes appended past it: the passes move the position on and

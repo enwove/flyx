@@ -2,8 +2,8 @@
 // Caches whose rows read their last `window` positions kept as a ring of slots, of which every checkpoint copies that
 // window (and the ring's sink) to host memory (KvBuf::swa_ring: the target's and DSpark's sliding-window layers, and
 // past 8 of option mtp_window's windows DSpark's Full layer and the MTP layer): how many slots they take, from which
-// position on they still hold the window a row reads, and which positions and slots a checkpoint's copy holds.  Host
-// only (tests/backends/cuda/window_ring_test.cpp).
+// position on they still hold the window a row reads, which positions and slots a checkpoint's copy holds, and how
+// many rows later that copy may be made.  Host only (tests/backends/cuda/window_ring_test.cpp).
 #pragma once
 
 #include <algorithm>
@@ -53,6 +53,16 @@ inline WindowKeep window_ring_keep(int pos, int sink, int64_t window) {
 inline int window_ring_keep_rows(int ring, int sink, int64_t window) {
   return int(std::min<int64_t>(ring, std::max(sink, 0) + window));
 }
+
+// The rows written from a checkpoint's position on that leave what it keeps of a ring in the ring's slots: the row at
+// pos + room is the first to take the slot of the window's first position, pos - window (KvRef::slot_of).  A copy
+// made before a launch reaches that row holds what one made at the checkpoint holds (flyx_seq::ckp_late).
+inline int window_ring_room(int ring, int sink, int64_t window) {
+  return int(std::max<int64_t>(0, ring - std::max(sink, 0) - window));
+}
+// Whether rings of that room still hold what a checkpoint at `pos` keeps of them once the rows up to `end` (one past
+// the last) are written.
+inline bool window_ring_keeps(int64_t pos, int room, int64_t end) { return end <= pos + room; }
 
 // The slots of a ring that hold positions [lo, lo + n) past its sink (KvRef::slot_of), n no more than the ring's
 // slots past the sink: one run of slots, or two where the positions wrap.
