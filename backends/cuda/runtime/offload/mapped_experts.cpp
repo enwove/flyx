@@ -1128,6 +1128,7 @@ int ExpertAddressSpace::set_resident(flyx_bmodel* model, int experts, flyx_resid
   } quiet(this, hybrid_.get());
   uint32_t moved = 0;
   bool short_of_room = false;
+  std::string room_why;  // which room was short: the device's or the host's (the pinned budget's)
   // The host pages a shrink may add: the pinned budget's room, as the load's plan fitted its pages to it (an explicit
   // pinned_host_mb net of this model's pins, else the live budget, already net of them).  A page past it stops the
   // change as the driver's refusal does, the pages before it standing.
@@ -1234,7 +1235,7 @@ int ExpertAddressSpace::set_resident(flyx_bmodel* model, int experts, flyx_resid
         }
         for (const auto& [pg, from_lent] : chosen) {
           if (shrink && pin_room < granule_)
-            throw OutOfHostMemory("expert residency: the pinned host memory budget holds no more expert pages");
+            throw OutOfHostMemory("the pinned host memory budget holds no more expert pages");
           if (shrink && pin_room != UINT64_MAX) pin_room -= granule_;
           moving = {&plane, pg};
           relocate_expert_page(plane.memory, pg, !shrink, &model->lent_pages);
@@ -1265,10 +1266,12 @@ int ExpertAddressSpace::set_resident(flyx_bmodel* model, int experts, flyx_resid
         }
       }
     }
-  } catch (const OutOfDeviceMemory&) {
+  } catch (const OutOfDeviceMemory& e) {
     short_of_room = true;  // refused before a page moved (relocate_expert_page's room check): the pages so far stand
-  } catch (const OutOfHostMemory&) {
+    room_why = std::string("the device short of room for a page (") + e.what() + ")";
+  } catch (const OutOfHostMemory& e) {
     short_of_room = true;  // a host page refused, before its page moved: the same
+    room_why = std::string("the host short of room for a page (") + e.what() + ")";
   } catch (const PageMoveRefused& e) {
     // The page the driver refused mapped as the tables say (its old backing, or the new one with its views half done);
     // the pages moved before it stand.
@@ -1306,7 +1309,7 @@ int ExpertAddressSpace::set_resident(flyx_bmodel* model, int experts, flyx_resid
                  experts, out->ms);
   if (!refusal.empty()) return fail("expert residency: " + refusal + "; the pages moved before it stand");
   if (short_of_room)
-    return fail_oom("expert residency: the device or the host short of room for a page; the " + std::to_string(moved) +
+    return fail_oom("expert residency: " + room_why + "; the " + std::to_string(moved) +
                     " pages moved before it stand");
   return 0;
 }

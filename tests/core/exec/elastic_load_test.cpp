@@ -3463,6 +3463,13 @@ void request_plans_recovery(const std::string& model, flyx_backend_api* delegate
           "a grow stopped part way, its way back refused: the split recorded is where the pages are (" +
               std::to_string(recorded) + " recorded, " + std::to_string(int(g_used_experts) - 1) +
               " on the device; " + pc.why + ")");
+    // Its why names the backend's refusal once, as the backend gave it (the device's or the host's room: a Windows
+    // pinned budget stops it as well), where it said "the device was short part way" and then again after "; ;".
+    const std::string short_note = "short of room part way (set_expert_residency: no room for the next expert page";
+    const size_t first = pc.why.find(short_note);
+    check(first != std::string::npos && pc.why.find(short_note, first + 1) == std::string::npos &&
+              pc.why.find("; ;") == std::string::npos && pc.why.find("the device was short") == std::string::npos,
+          "a grow stopped part way: its why names the backend's refusal once: " + pc.why);
   }
   {  // A move of the session's placement alone (no expert page) does not price the pages: its time (here its sequence
      // made 150 ms slower) is a move's relayout time, not the residency's overrun.  It drove the scale to its cap of 8
