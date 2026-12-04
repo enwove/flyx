@@ -2011,7 +2011,7 @@ bool Engine::time_loan_passes(const flyx_open_options& opened) {
   const std::string profile_dir = os::strata_profile_dir();
   const std::string cache_dir = interfaces::strata_cache_enabled(profile_dir, opened_text) ? profile_dir : std::string();
   const std::string cache_key =
-      "flyx loan passes 5|files " + std::to_string(files_id_) +
+      "flyx loan passes 6|files " + std::to_string(files_id_) +
       plan_cache_machine(device_, backend_name_, backend_build_) +
       "|kv " + std::to_string(opened.kv_fp8) + "|placement " +
       std::to_string(load_experts) + " " +
@@ -2116,6 +2116,15 @@ bool Engine::time_loan_passes(const flyx_open_options& opened) {
     const uint64_t host_room = prefill_loan_host_room();
     keep.emplace(api_, bm_);
     std::vector<int32_t> tokens;
+    // A fresh sequence's first pass carries one-time costs that whichever width ran first would pay, not the base's
+    // alone: one untimed pass at the base width first, as the pass compute probe takes, so every width is timed warm.
+    // (Qwen4-35B on a 16 GB card: a 512-row first pass took 883 ms and the 1,024-row pass after it 221 ms; priced
+    // from such a base, a loan took a 4K prompt from 5.1 s to 5.9 s.)
+    if (seq && api_->rewind(seq, 0, 0) >= 0) {
+      tokens = probe_pass_tokens(base);
+      if (api_->prefill(plans_.prefill, seq, tokens.data(), base, nullptr) == 0)
+        while (api_->ready(seq) == 0) os::sleep_us(50);
+    }
     const int first = cached_passes ? 2 * record.passes.back().rows : base;
     double last_row_ms = cached_passes ? record.passes.back().ms / record.passes.back().rows : 0;
     for (int rows = first; seq && rows <= widest; rows *= 2) {
