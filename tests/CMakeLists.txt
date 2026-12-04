@@ -385,6 +385,11 @@ flyx_add_unit_test(generation_test core/exec/generation_test.cpp flyx-test-host-
 add_dependencies(generation_test flyx-cpu_ref)
 flyx_add_unit_test(elastic_load_test core/exec/elastic_load_test.cpp flyx-test-host-kv)
 add_dependencies(elastic_load_test flyx-cpu_ref)
+# Its main runner is one function whose blocks MSVC gives each its own stack slots (about 870 KB, an Engine in
+# most): a load called from it overran Windows' 1 MB default stack (0xC00000FD), where Linux gives 8 MB; 8 MB here too.
+if(MSVC)
+  target_link_options(elastic_load_test PRIVATE /STACK:8388608)
+endif()
 flyx_add_unit_test(speed_copies_test core/exec/speed_copies_test.cpp flyx-test-host-kv)
 add_dependencies(speed_copies_test flyx-cpu_ref)
 flyx_add_unit_test(plans_test core/plan/plans_test.cpp)
