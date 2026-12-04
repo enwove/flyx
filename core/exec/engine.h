@@ -545,8 +545,9 @@ class Engine {
   PlanFacts plan_facts(const plan::SessionPlan& session) const;
   PlanEstimate plan_estimate(const PlanQuery& q, const plan::SessionPlan& session) const;
   // Whether a request plan of `experts` a layer and `rows`-row prefill passes fits the device for `session` (holding
-  // its lease) beside the full-context sessions the load planned: the test a plan_estimate candidate takes.
-  bool plan_fits(const plan::SessionPlan& session, int experts, int rows) const;
+  // its lease) beside the full-context sessions the load planned: the test a plan_estimate candidate takes, the session
+  // placed anew in the room left, or kept in its placement where `same_place` (a candidate at other rows).
+  bool plan_fits(const plan::SessionPlan& session, int experts, int rows, bool same_place = false) const;
   // Whether a request plan of `to` (a split, pass rows and the session's placement there) is one a move was undone
   // for, with the engine and `session` where they were then (plan_estimate passes it over, at the split it is at as at
   // any other).
@@ -682,7 +683,9 @@ class Engine {
   std::vector<int32_t> probe_pass_tokens(int n) const;
   void note_workspace(double bytes, double alloc_ms, double free_ms);  // < 0: not timed; refits, takes plan_mu_
   uint64_t loan_workspace_at(int rows) const;
-  // A split's device bytes and the host bytes its offloaded weights take (the backend's estimate; cached).
+  // A split's weights on the device and the host bytes its offloaded weights take (the backend's estimate; cached).
+  // Only differences between two splits are read, as what a residency change moves (memory()'s weights): the load's
+  // runtime floor (min_runtime_bytes) is no part of it, since a running load's runtime does not follow its weights.
   std::optional<std::pair<uint64_t, uint64_t>> plan_weights_at(int experts) const;
   // The weights' lease, the sessions' room and the K/V's host budget where the device holds `weights` (memory()), from
   // the load's: the lease records what the device holds even past the budget (false, *why: the budget did not hold
