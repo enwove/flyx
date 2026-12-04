@@ -1603,7 +1603,10 @@ typedef struct flyx_backend_api {
    * FLYX_MAX_ROWS rows in all; the plans may differ in their drafter and
    * width only.  Each sequence gets what launch(plans[i], seqs[i], gens[i])
    * gives it, read with read(); the weights are read once for all of them.
-   * Returns without waiting. */
+   * Returns without waiting.  It fails only before any sequence's round
+   * went out (the caller launches a refused batch's rounds again one by
+   * one): a sequence whose round fails after another's went out reports
+   * that failure at its read, after its rounds before. */
   int (*launch_batch)(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens,
                       int32_t n);
   /* Host memory the device copies to and from at the bus's speed (ABI 22):

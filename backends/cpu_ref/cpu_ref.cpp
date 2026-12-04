@@ -231,6 +231,8 @@ struct RefSeq {
   Vec head_logits;  // the head's rows of the last pass, vocab each (logits())
   bool stopped = false;
   std::deque<flyx_round_result> ring;
+  // A launch_batch member's failure after a member before it ran: read from it once its rounds before are read.
+  std::string failed_launch;
   uint64_t seq_no = 0;
   std::vector<int32_t> oracle;
   std::vector<int> counts;   // how often each token was chosen in this reply (set_reply; for the penalties)
@@ -2876,6 +2878,7 @@ int launch(flyx_plan* bp, flyx_seq* bs, const flyx_gen_params* g) {
 
 int read_result(flyx_seq* bs, flyx_round_result* out) {
   RefSeq* s = as_s(bs);
+  if (s->ring.empty() && !s->failed_launch.empty()) return fail(std::exchange(s->failed_launch, std::string()));
   if (s->ring.empty()) return fail("no round in flight");
   *out = s->ring.front();
   s->ring.pop_front();
@@ -2886,6 +2889,7 @@ int rewind(flyx_seq* bs, int32_t pos, int32_t anchor) {
   RefSeq* s = as_s(bs);
   if (pos > s->position) return fail("cannot rewind forward");
   s->ring.clear();
+  s->failed_launch.clear();
   if (pos == 0) {
     reset_state(s);  // a failed snapshot load may have written state before advancing the position
     s->anchor = anchor;
@@ -2954,6 +2958,7 @@ int restore(flyx_seq* bs, int32_t c, int32_t anchor) {
   s->anchor = anchor;
   s->stopped = false;
   s->ring.clear();
+  s->failed_launch.clear();
   return s->position;
 }
 
@@ -3158,6 +3163,7 @@ int snapshot_load(flyx_seq* bs, const flyx_host_pieces* src, uint64_t bytes, int
   s->anchor = anchor;
   s->stopped = false;
   s->ring.clear();
+  s->failed_launch.clear();
   return s->position;
 }
 
@@ -3204,8 +3210,13 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
     rows += as_p(plans[i])->width + 1;
   }
   if (n < 1 || rows > FLYX_MAX_ROWS) return fail("launch_batch: 1 to FLYX_MAX_ROWS rows");
+  // A refused batch is launched again member by member (core/exec/scheduler.cpp): it fails only before any member
+  // ran.  A member that fails after one ran fails alone, its error read from it.
   for (int32_t i = 0; i < n; ++i)
-    if (launch(plans[i], seqs[i], gens[i]) != 0) return -1;
+    if (launch(plans[i], seqs[i], gens[i]) != 0) {
+      if (i == 0) return -1;
+      as_s(seqs[i])->failed_launch = g_error;
+    }
   return 0;
 }
 

@@ -2031,11 +2031,14 @@ static int validate_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
 
 // A callback that fails after preflight is observed by ready/read, including when more
 // than one valid round has already been submitted. Do not recheck the latch mid-batch.
-static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
+// take_cold: a failure of the sequence's earlier rounds' cold experts fails this launch.  A batch's members leave it
+// to read (launch_batch checked each before the first went out): a member that failed here after another was
+// submitted would fail the batch, which the scheduler launches again member by member.
+static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, bool take_cold = true) {
   s->snap_pos = -1;  // rounds write the round slots
   return guarded([&] {
     if (s->m->offload) {
-      s->m->offload->take_cold_error(s);
+      if (take_cold) s->m->offload->take_cold_error(s);
       // A prompt end's expert moves, after its first token went out and before the rounds they pay for (no page lock
       // held yet: they take it alone).
       s->m->offload->start_rounds(s->st);
@@ -2289,6 +2292,10 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
       return fail("launch_batch: round plans of the sequences' model");
     for (int j = 0; j < i; ++j)
       if (seqs[j] == seqs[i]) return fail("launch_batch: a sequence twice");
+    // Its cold experts' failure, left for its own launch to take and report (one not taken here would be taken by its
+    // submission, after the members before it went out).
+    if (m->offload && m->offload->cold_error_pending(seqs[i]))
+      return fail("launch_batch: a sequence whose cold experts failed");
     return validate_round(plans[i], seqs[i], gens[i]);
   };
   // Offloaded models submit on each sequence's stream so every round uses its host or copy dependencies, and
@@ -2296,7 +2303,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
   // models' rounds run one after the other.
   if (!m->batch || m->need.max_bank > 0 || m->need.hc_streams > 0 || m->dspark_block >= 0 || m->need.index_proj > 0 ||
       m->need.index_group || m->need.moe_experts > 0 || m->need.ple_embed > 0)
-    return launch_serial_batch(n, validate, [&](int i) { return submit_round(plans[i], seqs[i], gens[i]); });
+    return launch_serial_batch(n, validate, [&](int i) { return submit_round(plans[i], seqs[i], gens[i], false); });
   int rows = 0;
   for (int i = 0; i < n; ++i) {
     if (const int rc = validate(i)) return rc;
