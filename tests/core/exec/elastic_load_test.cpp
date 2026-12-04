@@ -1061,6 +1061,13 @@ int hook_snapshot_save(flyx_seq* s, int32_t slot, int32_t begin, const flyx_host
   if (g_fake_clock.load(std::memory_order_acquire) && g_snapshot_ms > 0.0) advance_fake_clock(g_snapshot_ms);
   return g_backend->snapshot_save(s, slot, begin, dst, bytes);
 }
+// A checkpoint this many bytes larger than the backend's (state a plan's K/V price leaves out: recurrent, windows).
+uint64_t g_snapshot_bytes_more = 0;
+int hook_snapshot_bytes(flyx_seq* s, int32_t slot, int32_t begin, uint64_t* out) {
+  const int rc = g_backend->snapshot_bytes(s, slot, begin, out);
+  if (rc == 0 && out) *out += g_snapshot_bytes_more;
+  return rc;
+}
 int hook_snapshot_load(flyx_seq* s, const flyx_host_pieces* src, uint64_t bytes, int32_t anchor) {
   if (g_refuse_snapshots > 0) {
     --g_refuse_snapshots;
@@ -1191,6 +1198,7 @@ void reset_hooks() {
   g_strata = false;
   g_refuse_snapshots = 0;
   g_refuse_saves = 0;
+  g_snapshot_bytes_more = 0;
   g_lock = -1;
   g_copy_bytes = 0;
   g_advice_calls = 0;
@@ -3309,6 +3317,56 @@ void request_plans_recovery(const std::string& model, flyx_backend_api* delegate
     check(est.ok && est.experts != at && est.state_bytes > 0 && !moved && g_save_calls == saves_before &&
               note.find("does not fit in the host memory free") != std::string::npos,
           "plan_boundary refuses state snapshot when pageable host room is 0 despite 24 GiB warm driver pool (" +
+              note + ")");
+  }
+  {  // A move's state priced at the target's K/V a reused position (state_bytes) but saved whole: the checkpoint's own
+     // size goes against the host room before any of it is allocated (bug hunt A, 7).  Host room 64 MiB past the
+     // price, the checkpoint 128 MiB past it: refused, nothing saved, the session decoding on its own sequence.
+     // Before, the admission passed on the price and the save allocated the whole checkpoint.
+    uint64_t room = 0;  // 0: the machine's
+    const os::ScopedHostMemoryForTest priced_room([&] {
+      os::HostMemory m;
+      m.total = m.host_total = 64ull << 30;
+      m.available = m.host_available = room ? room : (32ull << 30);
+      m.min_free = 64ull << 20;
+      m.watermark_headroom = 16ull << 20;
+      return m;
+    });
+    setup();
+    Engine sb;
+    EngineOptions eo = options("");
+    eo.ram_reserve = 0;
+    if (!sb.load(model, eo, &err)) {
+      check(false, "request plans: checkpoint past its price: load: " + err);
+      return;
+    }
+    Session bs(&sb);
+    if (!bs.init(&err)) {
+      check(false, "request plans: checkpoint past its price: session: " + err);
+      return;
+    }
+    request(bs, short_prompt, 8, &r);
+    Engine::PlanQuery lq;
+    lq.prompt = static_cast<int>(long_prompt.size());
+    lq.reused = 8;
+    lq.expected_length = lq.prompt + 32;
+    const int at = sb.plan_facts(bs.plan()).experts;
+    const Engine::PlanEstimate est = sb.plan_estimate(lq, bs.plan());
+    room = est.state_bytes + (64ull << 20);
+    g_snapshot_bytes_more = 128ull << 20;
+    const int saves_before = g_save_calls;
+    GenerateRequest gr;
+    gr.prompt = long_prompt;
+    gr.max_new_tokens = 32;
+    sb.generation_began();
+    std::string note;
+    const bool moved = sb.plan_boundary(bs, gr, 8, &note);
+    sb.generation_ended();
+    g_snapshot_bytes_more = 0;
+    room = 0;
+    const bool decodes = bs.seq() != nullptr && request(bs, short_prompt, 4, &r).size() == 4;
+    check(est.ok && est.experts != at && est.state_bytes > 0 && !moved && g_save_calls == saves_before && decodes,
+          "a checkpoint past the move's price and the host room: refused before it is saved, the session decoding (" +
               note + ")");
   }
   {  // A move down undone, its way back refused once by the driver (a remap, for a moment): the same count again,
@@ -7184,6 +7242,7 @@ int main(int argc, char** argv) {
   delegated.draft_weights = hook_draft_weights;
   delegated.snapshot_load = hook_snapshot_load;
   delegated.snapshot_save = hook_snapshot_save;
+  delegated.snapshot_bytes = hook_snapshot_bytes;
   delegated.set_expert_residency = nullptr;  // the residency scenario (request_plans) sets its own
   flyx_test_delegate(&delegated);
   if (room_writer) {
