@@ -84,7 +84,12 @@ loop_gate_outs), by a launch's rows times its controllers: the products from
 which a block takes two outputs and four, ``loop_gate_two = 6`` and
 ``loop_gate_four = 18``, a table's own counts, which no table inherits and no
 GPU that runs the table as its architecture's takes (a GPU without them keeps
-the kernel's rule).  None of them changes a bit.  And the far key tiles of
+the kernel's rule).  And the rows a round of several sequences takes in all on
+a model whose shared rounds take a wide round's rows (flyx_bmodel::batch_rows,
+the ABI's batch_rows), ``batch_rows = 32``: the limit the GPU's served rounds
+were timed with, a table's own count as well, which no table inherits and no
+GPU that runs the table as its architecture's takes (16 rows then).  None of
+them changes a bit.  And the far key tiles of
 relative-position attention on a layer without a sliding window (the tiles of
 32 keys that lie wholly beyond the bias extent of their rows; kernels/
 inkling2.cu): the tiles from which a round's row takes them on binary16
@@ -203,7 +208,8 @@ FAMILIES = {"bf16": ("bf16",), "nvfp4": ("nvfp4_k128", "nvfp4_k64"), "blocks": (
 # round of 16 rows or fewer); the rows times controllers of a loop_control launch (up to 64 rows of three) from which
 # a block of its gate kernel takes two outputs, and four (0: the table names none); the far key tiles of relative
 # attention from which a round's row takes them on binary16 tensor cores (0: never; the one count that changes bits)
-# and the rows times far keys from which a prompt pass takes them on a kernel of their own (0: never).
+# and the rows times far keys from which a prompt pass takes them on a kernel of their own (0: never); the rows a
+# round of several sequences takes in all (0: the 16 of FLYX_MAX_ROWS).
 SKU_COUNTS = (("guess_experts", "kGuessExperts", 256, "experts"),
               ("prefetch_experts", "kPrefetchExperts", 256, "experts"),
               ("ahead_blocks", "kAheadBlocks", 64, "blocks"),
@@ -213,10 +219,13 @@ SKU_COUNTS = (("guess_experts", "kGuessExperts", 256, "experts"),
               ("loop_gate_two", "kLoopGateTwo", 192, "rows times controllers"),
               ("loop_gate_four", "kLoopGateFour", 192, "rows times controllers"),
               ("attn_round_far", "kAttnRoundFar", 1 << 20, "far key tiles"),
-              ("attn_far_pairs", "kAttnFarPairs", 1 << 30, "rows times far keys"))
+              ("attn_far_pairs", "kAttnFarPairs", 1 << 30, "rows times far keys"),
+              ("batch_rows", "kBatchRows", 64, "rows"))
 # The rows blocks_round_wide takes: those a launch of the split kernel holds, 16 a slice (kernels.cuh:
 # kRoundWideRows).
 ROUND_WIDE_ROWS = (32,)
+# The rows batch_rows takes: more than a round's 16 (FLYX_MAX_ROWS), up to a wide round's 64 (FLYX_MAX_WIDE_ROWS).
+BATCH_ROWS = (17, 64)
 # A table's rules of the whole-expert tasks of staged packed expert dp4a GEMMs, by block type: the rows from which a
 # GEMM takes them, and the pairs from which such a task can take its task slots in parts; a table's own, which no
 # table inherits.  Each: its key, the array it fills, the least and the most it takes (or 0: FLYX_MAX_WIDE_ROWS, and
@@ -988,7 +997,8 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
                "it gives a row and KV head; the rows times controllers of a loop_control launch from which a gate "
                "block takes two outputs, and four (0: the table names none); the far key tiles of relative attention "
                "from which a round's row takes them on binary16 tensor cores (0: never) and the rows times far keys "
-               "from which a prompt pass takes them on a kernel of their own (0: never).")
+               "from which a prompt pass takes them on a kernel of their own (0: never); the rows a round of several "
+               "sequences takes in all (0: FLYX_MAX_ROWS).")
     for key, array, *_ in SKU_COUNTS:
         counts = (sku_counts or {}).get(key) or [0] * max(1, len(skus))
         out.append(f"inline constexpr int {array}[] = {{" + ", ".join(map(str, counts)) + "};")
@@ -1267,6 +1277,9 @@ def main(argv=None) -> int:
                                  f"({', '.join(map(str, ROUND_WIDE_ROWS))}), not {n!r}")
             if key == "rel_round_wide_least" and n and not t.get("rel_round_wide_waves"):
                 raise SystemExit(f"{path}: rel_round_wide_least goes with rel_round_wide_waves")
+            if key == "batch_rows" and n is not None and not BATCH_ROWS[0] <= n <= BATCH_ROWS[1]:
+                raise SystemExit(f"{path}: batch_rows takes the rows of a round of several sequences past its 16 "
+                                 f"({BATCH_ROWS[0]} to {BATCH_ROWS[1]}), not {n!r}")
             sku_counts[key].append(n)
         if t.get("loop_gate_two") and t.get("loop_gate_four") and t["loop_gate_four"] < t["loop_gate_two"]:
             raise SystemExit(f"{path}: loop_gate_four takes no less than loop_gate_two ({t['loop_gate_two']}), "

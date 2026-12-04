@@ -139,6 +139,9 @@ inline void destroy_side(SideStream& s) {
 //   side_stream=0         a round's narrow GEMMs of a stack after its wide ones, not beside them on a second stream
 //   round_wide=16|32      a wide round's rows of a GEMM on packed weights in 8 bits a launch takes (the GPU table's
 //                         blocks_round_wide, else 16); the same bits
+//   batch_rows=16..64     the rows a round of several sequences takes in all (the GPU's own table's batch_rows, else
+//                         16), on a model whose shared rounds take a wide round's rows: its sessions are laid out
+//                         for them (16 on any other model, whatever the option says); the same bits
 //   lora_lanes=1|2|4|8    measurement: an adapter's second product with that many lanes an output (or the most below
 //                         it its rank divides into), not lora_lanes' choice; other bits
 //   lora_glu=0            gate's and up's adapter products in lora_up, not taken by the SwiGLU (one-lane ranks)
@@ -257,6 +260,7 @@ struct BackendOptions {
   bool attn_round_far_given = false;  // ... option attn_round_far: nor its far key tiles of a round's row
   bool attn_far_pairs_given = false;  // ... option attn_far_pairs: nor its rows times far keys of a prompt pass
   bool round_wide_given = false; // option round_wide was given: the GPU table's blocks_round_wide does not apply
+  bool batch_rows_given = false; // option batch_rows was given: nor the GPU table's batch_rows
   bool full_draft_head = false;  // draft_head=full: draft logits from the whole (NVFP4) head, not draft_pick
   // eagle4_tree=BEAMxSTEPS: EAGLE-4's draft trees, the nodes a step keeps and the steps a tree takes (0: as its width
   // asks, eagle4_tree_steps(): 2 width / 3)
@@ -345,6 +349,9 @@ struct BackendOptions {
   int vision = FLYX_VISION_DEV_DISK;         // vision=disk (0: temp file, 0 VRAM/RAM), host (1), gpu (2), auto (3)
   int vision_quant = FLYX_VISION_QUANT_Q8;   // vision_quant=q8 (0), exact (1), nvfp4 (2)
   int wide = 0;                  // wide=auto (0: wide lookup rounds where the GPU has room, open_model), 0 (1), 1 (2)
+  // batch_rows=N: the rows a round of several sequences takes in all where the model's shared rounds take a wide
+  // round's rows (settle_rows); take_table_counts: the GPU's own table's unless the option was given.
+  int batch_rows = FLYX_MAX_ROWS;
   int strata_copy_slots = 2;
   int strata_copy_chunks = 0;  // 0: auto (copy_ring_geometry)
   bool strata_copy_timing = false;
@@ -764,11 +771,11 @@ struct DraftGroups {
 };
 
 // Rounds of several sequences (runtime/runner.cpp launch_batch, regions/batch.cpp): each sequence's
-// rows after the one before it, at most FLYX_MAX_ROWS in all, borrowing the lead sequence's row/logits/cert buffers on
-// the batch stream (every participating sequence is synchronised on ready_ev / done).  Its graphs are kept by the
-// sequences and plans they ran, each in its sequences' rooms for graphs: an equal share of what it takes in each
-// one's graph_held; a graph of a round's rows alone (kRowsGraph) by the lead sequence, the rows and the target, in
-// the lead's room.
+// rows after the one before it, at most FLYX_MAX_ROWS sequences and seq_rows rows in all, borrowing the lead
+// sequence's row/logits/cert buffers on the batch stream (every participating sequence is synchronised on ready_ev /
+// done).  Its graphs are kept by the sequences and plans they ran, each in its sequences' rooms for graphs: an equal
+// share of what it takes in each one's graph_held; a graph of a round's rows alone (kRowsGraph) by the lead
+// sequence, the rows and the target, in the lead's room.
 struct BatchRounds {
   static constexpr size_t kMaxGraphs = 64;        // LRU cap on cached batch graphs
   static constexpr uint32_t kGraphWarmHits = 8;   // capture only once a batch combo repeats (avoids capture stalls)
@@ -791,9 +798,8 @@ struct BatchRounds {
   // A stack of relative-position attention (regions/batch_rel.cpp): the round's tables on the device, seq_entries
   // RelSeq (seq_rows a ShortConv state: a row's sequence in that state's launches), written for each round from
   // one of kSeqSlots page-locked copies in turn; seq_ev: a slot's last upload has run.  Null: none.
-  // seq_rows: the most rows such a round takes, every sequence's together: the rows a sequence's own buffers and
-  // logits hold where the stack's fused layers take them (alloc_batch), since the round's rows lie in its lead
-  // sequence's.
+  // seq_rows: the most rows such a round takes, every sequence's together (flyx_bmodel::batch_rows: the round's
+  // rows lie in its lead sequence's buffers and logits, which hold that many).
   static constexpr int kSeqSlots = 4;
   RelSeq *seq_dev = nullptr, *seq_host = nullptr;
   size_t seq_entries = 0;
@@ -1163,9 +1169,15 @@ struct flyx_bmodel : ModelAllocations {
   std::multiset<int> prefill_plans;  // the rows of every prefill plan alive (lower, plan_free; under prefill_mu)
   int prefill_align = 1;  // gdn_chunk_align() when every GDN block takes the chunked prefill recurrence
   int res16 = -1;         // residual16(): whether the model's prefill passes may keep the residual in bf16 (-1: unknown)
-  // The most rows a round may have: FLYX_MAX_WIDE_ROWS where lookup rounds may be wide (open_model), else
-  // FLYX_MAX_ROWS.  Each sequence's round buffers hold this many rows.
+  // The rows each sequence's round buffers hold (settle_rows): the most of given_rows and batch_rows.
   int wide_rows = FLYX_MAX_ROWS;
+  // The most rows one sequence's round may have: FLYX_MAX_WIDE_ROWS where lookup rounds may be wide (open_model) or
+  // DV's widest tree's, else FLYX_MAX_ROWS.
+  int given_rows = FLYX_MAX_ROWS;
+  // The rows a round of several sequences takes in all (the ABI's batch_rows; launch_batch's limit): the options'
+  // batch_rows (the GPU's own table's, or the option's) where the model's shared rounds take a wide round's rows
+  // (shares_wide_rounds), else FLYX_MAX_ROWS.
+  int batch_rows = FLYX_MAX_ROWS;
   // The rows of a wide round the head scores at once (settle_rows): wide_rows where the head's round GEMM is its
   // packed blocks' with inputs in 8 bits, whose launches take a wide round's rows; else FLYX_MAX_ROWS, the head 16
   // rows at a time.  A session's logits hold them (flyx_seq::logit_rows).
@@ -2444,11 +2456,22 @@ size_t prefill_rows_bytes(const flyx_bmodel* m, int rows);
 // does.
 bool resolve_tuning(BackendOptions* r, std::string* why, int* arch_cc = nullptr);
 // The counts of the options' table into the options, where the options name none: its guessed experts (guess_experts,
-// prefetch_experts) and its far key tiles of relative-position attention (attn_round_far, a round's row; and
-// attn_far_pairs, a prompt pass).  A count is the measurement of the GPUs the table names, so a GPU that runs the
-// table as its architecture's (arch_cc, as resolve_tuning gives it: no table of its own) keeps the options' own:
-// no far tile on tensor cores in a round, whose rows then have the float32 kernel's bits on every such GPU.
+// prefetch_experts), its far key tiles of relative-position attention (attn_round_far, a round's row; and
+// attn_far_pairs, a prompt pass) and the rows a round of several sequences takes (batch_rows).  A count is the
+// measurement of the GPUs the table names, so a GPU that runs the table as its architecture's (arch_cc, as
+// resolve_tuning gives it: no table of its own) keeps the options' own: no far tile on tensor cores in a round,
+// whose rows then have the float32 kernel's bits on every such GPU.  open_model and estimate_load share it, so an
+// estimate sizes a session's rows (settle_rows) as the open does.
 void take_table_counts(BackendOptions* r, int arch_cc);
+// Whether a model's rounds of several sequences take a wide round's rows (more than FLYX_MAX_ROWS in all): a stack
+// of relative-position attention that shares rounds (rel_round_model), a head that scores a wide round's rows at
+// once (its round GEMM its packed blocks' with inputs in 8 bits) and every MoE block on its fused layer for such
+// rows (MoeBlock::wide_fused: the generic layer launches a sequence at a time, which no rows' graph holds).
+bool shares_wide_rounds(const flyx_bmodel* m);
+// A stack of relative-position attention whose sequences share rounds (regions/batch_rel.cpp): its AttnRes bank, each
+// attention block's visit a ShortConv state of its own (a state's table holds the K/V cache of the one block whose
+// visit the state is), and batches that do not run a sequence at a time (serial_batch_model).
+bool rel_round_model(const flyx_bmodel* m);
 // A model's row needs, the passes' alignment and the rounds' widest rows (open, and the load estimate's sizing).
 void settle_rows(flyx_bmodel* m, const flyx_model_desc& d,
                  std::optional<uint64_t> free_after_weights = std::nullopt);

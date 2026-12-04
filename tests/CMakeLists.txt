@@ -721,7 +721,7 @@ add_test(NAME scheduler_session_budget COMMAND scheduler_test ${ASSETS}/tiny.fly
 add_test(NAME scheduler_prewarmed_history COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref history)
 add_test(NAME scheduler_device_failure COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref device-failure)
 add_test(NAME scheduler_seq_refused COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref seq-refused)
-# Rounds of several sessions of more than FLYX_MAX_ROWS rows in all, where the backend was opened to share them.
+# Rounds of several sessions of more than FLYX_MAX_ROWS rows in all: the engine plans by the backend's batch_rows.
 add_test(NAME scheduler_wide_rounds COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref wide-rounds)
 # Raw prompts of different clients (the same text, or one extending another's) each run to their own end; a shared
 # conversation id replaces.

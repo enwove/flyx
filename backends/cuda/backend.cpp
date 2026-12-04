@@ -1052,6 +1052,18 @@ const std::vector<OptionSpec>& option_specs() {
                     ? "round_wide=" + std::to_string(o.kernels.round_wide)
                     : "";
        }},
+      {"batch_rows",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         if (!parse_whole_val(key, val, &o->batch_rows, err)) return false;
+         if (o->batch_rows < FLYX_MAX_ROWS || o->batch_rows > FLYX_MAX_WIDE_ROWS)
+           return *err = key + " takes " + std::to_string(FLYX_MAX_ROWS) + " to " + std::to_string(FLYX_MAX_WIDE_ROWS),
+                  false;
+         o->batch_rows_given = true;
+         return true;
+       },
+       [](const BackendOptions& o, const BackendOptions&) -> std::string {
+         return o.batch_rows_given ? "batch_rows=" + std::to_string(o.batch_rows) : "";
+       }},
       kernel_flag_opt("side_loop_msg", &KernelOptions::side_loop_msg),
       kernel_flag_opt("side_companion", &KernelOptions::side_companion),
       kernel_flag_opt("side_kv", &KernelOptions::side_kv),
@@ -1420,8 +1432,8 @@ bool resolve_tuning(BackendOptions* r, std::string* why, int* arch_cc) {
              false;
   } else {
     r->kernels.tuning = gemm_tuning_auto(prop.name, dev_cc, code_cc, &r->kernels.tuning_arch);
-    if (arch_cc) *arch_cc = r->kernels.tuning_arch;
   }
+  if (arch_cc) *arch_cc = r->kernels.tuning_arch;
   return true;
 }
 
@@ -1434,22 +1446,47 @@ void take_table_counts(BackendOptions* r, int arch_cc) {
   if (const int n = gemm_tuning_guess_experts(r->kernels.tuning); n > 0 && !r->guess_k_given) r->kernels.guess_k = n;
   if (const int n = gemm_tuning_prefetch_experts(r->kernels.tuning); n > 0 && !r->prefetch_k_given)
     r->kernels.prefetch_k = n;
+  if (!r->batch_rows_given) r->batch_rows = gemm_tuning_batch_rows(r->kernels.tuning);
 }
 
-// The rows of a wide round a model's head scores at once: the round's widest where the head's round GEMM is its
-// packed blocks' with inputs in 8 bits (no FP8, certified or W12 copy beside them: head_gemm), whose launches take a
-// wide round's rows (gemm_blocks_staged); else 16, the head 16 rows at a time.
-static int head_wide_rows(const flyx_bmodel* m) {
-  if (m->wide_rows <= FLYX_MAX_ROWS) return FLYX_MAX_ROWS;
+// Whether a model's head scores a wide round's rows at once: its round GEMM is its packed blocks' with inputs in 8
+// bits (no FP8, certified or W12 copy beside them: head_gemm), whose launches take a wide round's rows
+// (gemm_blocks_staged).
+static bool head_scores_wide(const flyx_bmodel* m) {
   for (const Block& b : m->blocks)
     if (const auto* h = std::get_if<HeadBlock>(&b))
-      if (!h->wb.data || !h->wb.q8 || h->w8 || h->cert || h->w12.hi) return FLYX_MAX_ROWS;
-  return m->wide_rows;
+      if (!h->wb.data || !h->wb.q8 || h->w8 || h->cert || h->w12.hi) return false;
+  return true;
+}
+
+// The rows of a wide round a model's head scores at once: the round's widest where its head scores a wide round's
+// rows at once; else 16, the head 16 rows at a time.
+static int head_wide_rows(const flyx_bmodel* m) {
+  return m->wide_rows > FLYX_MAX_ROWS && head_scores_wide(m) ? m->wide_rows : FLYX_MAX_ROWS;
+}
+
+bool rel_round_model(const flyx_bmodel* m) {
+  if (m->need.max_bank <= 0 || m->states.sconv.empty() || serial_batch_model(m)) return false;
+  std::vector<bool> named(m->states.sconv.size(), false);
+  for (const Block& b : m->blocks)
+    if (const auto* a = std::get_if<RelAttnBlock>(&b)) {
+      if (a->sconv < 0 || named[size_t(a->sconv)]) return false;
+      named[size_t(a->sconv)] = true;
+    }
+  return true;
+}
+
+bool shares_wide_rounds(const flyx_bmodel* m) {
+  if (!rel_round_model(m) || !head_scores_wide(m)) return false;
+  for (const Block& b : m->blocks)
+    if (const auto* f = std::get_if<MoeBlock>(&b); f && !f->wide_fused()) return false;
+  return true;
 }
 
 // The rows a model's passes and rounds size their buffers by, from its bound blocks (or their shapes: the load
 // estimate's sizing, bind.cpp): what the kernels need of a row (row_needs, 8-bit inputs as the file declares them), the
-// passes' alignment, the rounds' widest rows and those of them the head scores at once.
+// passes' alignment, the widest rows of a sequence's own round and of a round of several sequences, and those of
+// them the head scores at once.
 void settle_rows(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint64_t> free_after_weights) {
   const flyx_model_desc* desc = &d;
   m->need = row_needs(m);
@@ -1476,6 +1513,16 @@ void settle_rows(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint64_
   if (m->opt.wide == 0 && m->dv_block >= 0)
     m->wide_rows = std::max(m->wide_rows,
                             std::min(FLYX_MAX_WIDE_ROWS, block<DvBlock>(m, m->dv_block).tree_width + 1));
+  // Those are the rows of one sequence's round.  A round of several sequences takes the options' batch_rows in all
+  // (the GPU's own table's, or the option's) where the model's shared rounds take a wide round's rows: the sessions
+  // hold that many (the round's rows lie in one session's buffers), and no sequence's own round is wider for it.
+  // Any other model's take FLYX_MAX_ROWS, its sessions as they are (an option that asked for more: said with -v).
+  m->given_rows = m->wide_rows;
+  m->batch_rows = m->opt.batch_rows > FLYX_MAX_ROWS && shares_wide_rounds(m) ? m->opt.batch_rows : FLYX_MAX_ROWS;
+  if (m->verbose && m->opt.batch_rows_given && m->batch_rows != m->opt.batch_rows)
+    std::fprintf(stderr, "flyx-cuda: batch_rows=%d: this model's rounds of several sequences take %d rows\n",
+                 m->opt.batch_rows, m->batch_rows);
+  m->wide_rows = std::max(m->given_rows, m->batch_rows);
   m->head_once_rows = head_wide_rows(m);
 }
 
@@ -1811,6 +1858,11 @@ const char* last_error() { return g_error.c_str(); }
 
 int32_t prefill_align(flyx_bmodel* m) { return m->prefill_align; }
 
+// The ABI's batch_rows: launch_batch's limit, the rows a round of several sequences takes in all.
+int32_t batch_rows(flyx_bmodel* m) {
+  return m && m->batch && m->batch->seq_dev ? m->batch->seq_rows : FLYX_MAX_ROWS;
+}
+
 // Page-locked, portable (any context may copy through it): a 32K-token snapshot of the 27B (2.3 GB) moves in about
 // 0.1 s instead of the second or two that fresh pageable memory took.
 void* pinned_alloc(uint64_t bytes) {
@@ -2024,7 +2076,7 @@ const flyx_backend_api kApi = {
     encode_vision, prefill_ex, estimate_load, draft_weights_active, replay_head, prepare_strata_advice,
     request_boundary, set_expert_residency, measure_link_rate, plan_facts, plan_apply, prefill_rows_like,
     expert_cold_routes, host_copy_rate, estimate_cold_routes, measure_attention, qsa_fetch_rate, seq_limits,
-    keep_lent_pages, vision_room, host_pinned, warm_prefill_rows,
+    keep_lent_pages, vision_room, host_pinned, warm_prefill_rows, batch_rows,
 };
 
 }  // namespace flyx::cuda

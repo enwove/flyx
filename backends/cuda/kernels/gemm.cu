@@ -214,6 +214,10 @@ int gemm_tuning_rel_round_wide_waves(int tuning) {
 int gemm_tuning_rel_round_wide_least(int tuning) {
   return tuning >= 0 && tuning < tables::kSkuCount ? std::max(1, tables::kRelRoundWideLeast[tuning]) : 1;
 }
+int gemm_tuning_batch_rows(int tuning) {
+  const int rows = tuning >= 0 && tuning < tables::kSkuCount ? tables::kBatchRows[tuning] : 0;
+  return std::max(rows, FLYX_MAX_ROWS);
+}
 
 size_t gemm_tuning_nvfp4_planes_at(int tuning) {
   return tuning >= 0 && tuning < tables::kSkuCount ? size_t(tables::kSkus[tuning].nvfp4_planes_kib) << 10 : 0;

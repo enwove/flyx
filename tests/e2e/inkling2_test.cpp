@@ -13,6 +13,7 @@
 //     lookup rounds in one round, through the scheduler too; Inkling-2 chat template / format / grammar.
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -4287,7 +4288,8 @@ void test_prefill_loans_exec(const std::string& model_path) {
 // of their accepts takes.  With the fused layers and the
 // generic ones (fusion=0), with and without graphs.  The backend's report says each of those rounds ran its
 // sequences' rows together, in one launch for all of them where the layers are fused; a round with an adaptive plan
-// among its sequences', or of more than FLYX_MAX_ROWS rows, runs them one after the other.
+// among its sequences', or of more rows than the model's rounds of several sequences take (Engine::batch_rows():
+// FLYX_MAX_ROWS, or more where the GPU's table gives such a model's rounds more), runs them one after the other.
 // with: backend options every engine takes besides.
 void test_shared_rounds(const std::filesystem::path& dir, const std::string& model, const std::string& dspark,
                         const std::string& with = "") {
@@ -4447,16 +4449,21 @@ void test_shared_rounds(const std::filesystem::path& dir, const std::string& mod
                               {{seeded_prompt(20, 10, 7), adaptive, 0, greedy},
                                {seeded_prompt(16, 30, 11), width(0), 0, greedy}},
                               "an adaptive round beside a plain one, one after the other" + tag, 4);
-        // More rows than a round of several sequences holds: one after the other as well, each what it is alone.
-        (void)shared_rounds(e.get(),
-                            {{seeded_prompt(20, 10, 7), lookup(15), 15, greedy},
-                             {seeded_prompt(16, 30, 11), width(0), 0, greedy}},
-                            "a lookup round of 15 beside a plain one (17 rows), one after the other" + tag, 4);
-        (void)shared_rounds(e.get(),
-                            {{seeded_prompt(20, 10, 7), lookup(15), 15, greedy},
-                             {seeded_prompt(16, 30, 11), lookup(7), 7, greedy},
-                             {seeded_prompt(9, 50, 13), width(3), 0, seeded}},
-                            "lookup rounds of 15 and 7 beside DSpark 3 (28 rows), one after the other" + tag, 4);
+        // More rows than FLYX_MAX_ROWS: together where the model's rounds of several sequences take them, else
+        // one after the other; each sequence what it is alone either way.
+        const int takes = e->batch_rows();
+        const std::string how17 = takes >= 17 ? "" : ", one after the other";
+        const std::string how28 = takes >= 28 ? "" : ", one after the other";
+        const int ran17 = shared_rounds(e.get(),
+                                        {{seeded_prompt(20, 10, 7), lookup(15), 15, greedy},
+                                         {seeded_prompt(16, 30, 11), width(0), 0, greedy}},
+                                        "a lookup round of 15 beside a plain one (17 rows)" + how17 + tag, 4);
+        const int ran28 = shared_rounds(e.get(),
+                                        {{seeded_prompt(20, 10, 7), lookup(15), 15, greedy},
+                                         {seeded_prompt(16, 30, 11), lookup(7), 7, greedy},
+                                         {seeded_prompt(9, 50, 13), width(3), 0, seeded}},
+                                        "lookup rounds of 15 and 7 beside DSpark 3 (28 rows)" + how28 + tag, 4);
+        together += (takes >= 17 ? ran17 : 0) + (takes >= 28 ? ran28 : 0);
       }
       const std::string report = log.finish();
       const long ran = shared_rounds_reported(report), by_seq = shared_rounds_by_sequence(report);
@@ -4469,23 +4476,24 @@ void test_shared_rounds(const std::filesystem::path& dir, const std::string& mod
   }
 }
 
-// Rounds of several sequences of more than FLYX_MAX_ROWS rows: sessions laid out for wide rounds (backend option
-// wide=1) hold a wide round's rows, and a round of several of them lies in its lead's buffers, so it takes as many
+// Rounds of several sequences of more than FLYX_MAX_ROWS rows: with backend option batch_rows=64 the sessions hold a
+// wide round's rows, and a round of several of them, which lies in its lead's buffers, takes as many
 // (BatchRounds::seq_rows; a sequence still FLYX_MAX_ROWS of them).  Eight sequences of two and of three drafts (24
 // and 32 rows), lookup rounds of 15 drafts beside drafted and plain ones (17, 40, 51 and 64 rows), requests that
 // sample, with penalties, under a mask, drafts accepted in runs and rejected, past the sliding windows' rings, after
 // a rewind and a restored checkpoint, sequences that come and go by another plan each round (up to 40 rows): every
 // sequence the ring entries its rounds alone give it and their state, byte for byte; the backend's report says
 // every such round ran its sequences' rows together, the fused layers' in one launch for all of them.  how: the
-// engine's options beside wide=1 (the rows a launch of the packed GEMMs takes, fusion=0, graphs=0, pdl); kv: the
-// sequences' K/V caches; lean: the eight sequences of three drafts and the sequences that come and go alone.
+// engine's options beside batch_rows=64 (the rows a launch of the packed GEMMs takes, fusion=0, graphs=0, pdl,
+// wide=1: the sessions laid out for one sequence's wide lookup rounds too); kv: the sequences' K/V caches; lean: the
+// eight sequences of three drafts and the sequences that come and go alone.
 // two_stage: the file's drafts take the two-stage head, so the sequences that draft draft together (regions/
 // batch_rel.cpp rel_draft), and the report says that every one of them did, in the fewest groups of kDraftGroupRows
 // block rows (16) that hold their rows, every other group on the side stream (tally_drafts: eight sequences of
 // three drafts two groups of four); a file whose drafts read the heads whole has no such sequence.
 void test_wide_shared_rounds(const std::filesystem::path& dir, const std::string& model, const std::string& dspark,
                              const std::string& how, int kv = FLYX_KV_16, bool lean = false, bool two_stage = false) {
-  const std::string opts = "wide=1," + how;
+  const std::string opts = "batch_rows=64," + how;
   const std::string tag = " (" + opts + (kv == FLYX_KV_FP8 ? ", FP8 K/V)" : ")");
   std::printf("Inkling-2 rounds of several sequences of more than %d rows%s\n", FLYX_MAX_ROWS, tag.c_str());
   flyx_gen_params sampled = greedy_params();
@@ -4517,6 +4525,9 @@ void test_wide_shared_rounds(const std::filesystem::path& dir, const std::string
                           .drafter_files = {dspark},
                           .backend_opts = opts,
                           .verbose = 1});
+    check(e->batch_rows() == FLYX_MAX_WIDE_ROWS && e->api()->batch_rows(e->bmodel()) == FLYX_MAX_WIDE_ROWS,
+          "the backend says its rounds of several sequences take " + std::to_string(FLYX_MAX_WIDE_ROWS) +
+              " rows, and the engine plans by that" + tag);
     auto width = [&](int w) { return round_plan_of(*e, w); };
     auto lookup = [&](int w) -> flyx_plan* {
       for (size_t i = 0; i < e->lookup_widths().size(); ++i)
@@ -4603,14 +4614,15 @@ void test_wide_shared_rounds(const std::filesystem::path& dir, const std::string
                                            "own (" + counts + ")");
 }
 
-// Sessions laid out for wide rounds whose experts are not all on the GPU (gpu_experts: the rest in host memory):
-// such a stack's sequences share no round (its batches run a sequence after the other), whatever rows the
-// sessions hold: eight sequences of two drafts (24 rows) and four of three (16) each get what they get alone, and
-// the backend's report counts no round with the rows together.
+// A stack whose experts are not all on the GPU (gpu_experts: the rest in host memory) shares no round (its batches
+// run a sequence after the other), whatever rows options batch_rows and wide ask for: the backend says its rounds of
+// several sequences take FLYX_MAX_ROWS rows (and, with -v, that the option gives it no more), eight sequences of two
+// drafts (24 rows) and four of three (16) each get what they get alone, and the backend's report counts no round
+// with the rows together.
 void test_wide_rounds_host_experts(const std::filesystem::path& dir, const std::string& model,
                                    const std::string& dspark) {
-  const std::string opts = "wide=1,blocks=packed,gpu_experts=2", tag = " (" + opts + ")";
-  std::printf("Inkling-2 batches of sequences laid out for wide rounds, experts in host memory%s\n", tag.c_str());
+  const std::string opts = "batch_rows=64,wide=1,blocks=packed,gpu_experts=2", tag = " (" + opts + ")";
+  std::printf("Inkling-2 batches of sequences asked to share wide rounds, experts in host memory%s\n", tag.c_str());
   const flyx_gen_params greedy = greedy_params();
   StderrCapture log(dir / "wide_host_experts.log");
   {
@@ -4622,6 +4634,9 @@ void test_wide_rounds_host_experts(const std::filesystem::path& dir, const std::
                           .drafter_files = {dspark},
                           .backend_opts = opts,
                           .verbose = 1});
+    check(e->batch_rows() == FLYX_MAX_ROWS && e->api()->batch_rows(e->bmodel()) == FLYX_MAX_ROWS,
+          "experts in host memory" + tag +
+              ": the backend says its rounds of several sequences take FLYX_MAX_ROWS rows");
     std::vector<RoundMember> twos, threes;
     for (int i = 0; i < 8; ++i)
       twos.push_back({seeded_prompt(6 + 2 * i, 20 + 9 * i, 5 + 2 * i), round_plan_of(*e, 2), 0, greedy});
@@ -4637,6 +4652,257 @@ void test_wide_rounds_host_experts(const std::filesystem::path& dir, const std::
                                                    std::string::npos,
         "experts in host memory" + tag + ": no round of several sequences with the rows together, of any width (" +
             std::to_string(shared_rounds_reported(report)) + ")");
+  check(report.find("batch_rows=64: this model's rounds of several sequences take 16 rows") != std::string::npos,
+        "experts in host memory" + tag + ": the load says that option batch_rows gives its rounds no more rows");
+}
+
+// The rows a round of several sequences takes (the ABI's batch_rows; backend option batch_rows where the GPU's table
+// is not to decide).  batch_rows=32: the backend says 32 and the engine plans by it; the sessions hold 32 rows for
+// the rounds they share and no round of one sequence is wider for it (no lookup round of more than 15 drafts is
+// lowered); rounds of 17 to 32 rows of several sequences (eight of four rows, sixteen of two, twelve of two and
+// three, a lookup round beside a plain one, members that come and go) give each the ring entries and the state of
+// its rounds alone, their rows together in one launch of the fused layers; a round of 33 rows runs a sequence after
+// the other.
+// batch_rows=16: 16 rows, whatever the GPU's table says, and a round of 17 runs a sequence after the other.
+// Without the option the engine's rows are the backend's answer, FLYX_MAX_ROWS to FLYX_MAX_WIDE_ROWS.
+// two_stage: the file's drafts take the two-stage head (test_wide_shared_rounds): batch_rows=32 alone, and the
+// backend's report says that every drafting sequence of those rounds, sixteen in a round too, drafted with the
+// others in the fewest groups of 16 block rows (tally_drafts).
+void test_batch_rows_rounds(const std::filesystem::path& dir, const std::string& model, const std::string& dspark,
+                            bool two_stage = false) {
+  const flyx_gen_params greedy = greedy_params();
+  flyx_gen_params seeded = greedy_params();
+  seeded.temperature = 1.f;
+  seeded.seed = 7;
+  auto load = [&](const std::string& opts) {
+    return load_engine(model, "cuda",
+                       {.speculative = true,
+                        .lookup = true,
+                        .prefill_chunk = 32,
+                        .width = kChosen,
+                        .drafter = "dspark",
+                        .drafter_files = {dspark},
+                        .backend_opts = opts,
+                        .verbose = 1});
+  };
+  auto lookup_of = [](Engine& e, int w) -> flyx_plan* {
+    for (size_t i = 0; i < e.lookup_widths().size(); ++i)
+      if (e.lookup_widths()[i] == w) return e.lookup_plan(i);
+    throw std::runtime_error("no lookup round of " + std::to_string(w) + " drafts");
+  };
+  {
+    const std::string opts = "batch_rows=32,round_wide=32",
+                      tag = " (" + opts + (two_stage ? ", the two-stage draft head)" : ")");
+    std::printf("Inkling-2 rounds of several sequences by the backend's batch_rows%s\n", tag.c_str());
+    StderrCapture log(dir / "batch_rows_rounds.log");
+    DraftTally tally;
+    g_draft_tally = &tally;
+    int together = 0;
+    {
+      auto e = load(opts);
+      check(e->batch_rows() == 32 && e->api()->batch_rows(e->bmodel()) == 32,
+            "the backend says its rounds of several sequences take 32 rows, and the engine plans by that" + tag);
+      int widest = 0;
+      for (const int w : e->lookup_widths()) widest = std::max(widest, w);
+      check(widest == FLYX_MAX_ROWS - 1,
+            "batch_rows lowers no lookup round of more than 15 drafts (the widest: " + std::to_string(widest) + ")");
+      std::vector<RoundMember> threes;
+      for (int i = 0; i < 8; ++i)
+        threes.push_back({seeded_prompt(9 + 2 * i, 30 + 7 * i, 3 + 2 * i), round_plan_of(*e, 3), 0,
+                          i == 1 ? seeded : greedy, i == 4, i == 2 || i == 7});
+      together += shared_rounds(e.get(), threes, "eight sequences of three DSpark drafts (32 rows)" + tag, 10);
+      // As many sequences as a round takes (FLYX_MAX_ROWS of them), two rows each; and twelve of two and three rows.
+      std::vector<RoundMember> ones, mixed;
+      for (int i = 0; i < FLYX_MAX_ROWS; ++i)
+        ones.push_back({seeded_prompt(7 + i, 20 + 5 * i, 3 + 2 * i), round_plan_of(*e, 1), 0,
+                        i == 3 ? seeded : greedy, i == 9, i == 5 || i == 12});
+      together += shared_rounds(e.get(), ones, "sixteen sequences of one DSpark draft (32 rows)" + tag, 10);
+      for (int i = 0; i < 12; ++i)
+        mixed.push_back({seeded_prompt(8 + i, 25 + 6 * i, 5 + 2 * i), round_plan_of(*e, 1 + i % 2), 0,
+                         i == 7 ? seeded : greedy, false, i % 5 == 0});
+      together += shared_rounds(e.get(), mixed, "twelve sequences of one and two DSpark drafts (30 rows)" + tag, 10);
+      together += shared_rounds(e.get(),
+                                {{seeded_prompt(20, 10, 7), lookup_of(*e, 15), 15, greedy},
+                                 {seeded_prompt(16, 30, 11), round_plan_of(*e, 0), 0, greedy}},
+                                "a lookup round of 15 beside a plain one (17 rows)" + tag, 10);
+      // More rows than the model's rounds of several sequences take: a sequence after the other, each what it is
+      // alone.
+      (void)shared_rounds(e.get(),
+                          {{seeded_prompt(20, 10, 7), lookup_of(*e, 15), 15, greedy},
+                           {seeded_prompt(16, 30, 11), lookup_of(*e, 15), 15, greedy},
+                           {seeded_prompt(9, 50, 13), round_plan_of(*e, 0), 0, greedy}},
+                          "two lookup rounds of 15 and a plain one (33 rows), a sequence after the other" + tag, 4);
+      together += mixed_rounds(e.get(),
+                               {seeded_prompt(20, 10, 7), seeded_prompt(16, 30, 11), seeded_prompt(9, 50, 13),
+                                seeded_prompt(14, 70, 17), seeded_prompt(18, 90, 19), seeded_prompt(12, 40, 23),
+                                seeded_prompt(10, 60, 29), seeded_prompt(15, 25, 31), seeded_prompt(11, 45, 37)},
+                               {0, 1, 2, 3, 5, 7},
+                               "sequences that come and go, by another plan each round (up to 32 rows)" + tag, 40,
+                               20261207u, {}, nullptr, 32);
+    }
+    g_draft_tally = nullptr;
+    const std::string report = log.finish();
+    const long ran = shared_rounds_reported(report), by_seq = shared_rounds_by_sequence(report);
+    check(report.find("rounds of several sequences take up to 32 rows") != std::string::npos && ran == together &&
+              by_seq == 0,
+          "batch_rows" + tag + ": the sessions hold 32 rows, every round of several sequences up to them ran their "
+              "rows together, in one launch for every sequence's rows (" + std::to_string(ran) + " of " +
+              std::to_string(together) + ", " + std::to_string(by_seq) + " a launch a sequence)");
+    if (two_stage) {
+      const long drafted = reported_before(report, " drafting sequences in"),
+                 groups = reported_before(report, " groups of them,"),
+                 on_side = reported_before(report, " of those on the side stream");
+      check(tally.seqs > 0 && drafted == tally.seqs && groups == tally.groups && on_side == tally.on_side,
+            "batch_rows" + tag + ": the sequences that draft drafted together, in the fewest groups of 16 rows (" +
+                std::to_string(drafted) + " sequences in " + std::to_string(groups) + " groups, " +
+                std::to_string(on_side) + " on the side stream; " + std::to_string(tally.seqs) + ", " +
+                std::to_string(tally.groups) + " and " + std::to_string(tally.on_side) + " in " +
+                std::to_string(tally.rounds) + " rounds launched)");
+      return;
+    }
+  }
+  {
+    const std::string tag = " (batch_rows=16)";
+    StderrCapture log(dir / "batch_rows_16.log");
+    int together = 0;
+    {
+      auto e = load("batch_rows=16");
+      check(e->batch_rows() == FLYX_MAX_ROWS && e->api()->batch_rows(e->bmodel()) == FLYX_MAX_ROWS,
+            "batch_rows=16: the backend says its rounds of several sequences take FLYX_MAX_ROWS rows");
+      std::vector<RoundMember> fours;
+      for (int i = 0; i < 4; ++i)
+        fours.push_back({seeded_prompt(9 + 2 * i, 30 + 7 * i, 3 + 2 * i), round_plan_of(*e, 3), 0, greedy});
+      together += shared_rounds(e.get(), fours, "four sequences of three DSpark drafts (16 rows)" + tag, 6);
+      (void)shared_rounds(e.get(),
+                          {{seeded_prompt(20, 10, 7), lookup_of(*e, 15), 15, greedy},
+                           {seeded_prompt(16, 30, 11), round_plan_of(*e, 0), 0, greedy}},
+                          "a lookup round of 15 beside a plain one (17 rows), a sequence after the other" + tag, 4);
+    }
+    const std::string report = log.finish();
+    check(shared_rounds_reported(report) == together &&
+              report.find("rounds of several sequences take up to") == std::string::npos,
+          "batch_rows=16: the rounds of 16 rows ran their rows together, the round of 17 a sequence after the other (" +
+              std::to_string(shared_rounds_reported(report)) + " of " + std::to_string(together) + ")");
+  }
+  {
+    auto e = load("");
+    const int rows = e->batch_rows();
+    check(rows == e->api()->batch_rows(e->bmodel()) && rows >= FLYX_MAX_ROWS && rows <= FLYX_MAX_WIDE_ROWS,
+          "without the option the engine plans by the backend's answer for this GPU (" + std::to_string(rows) +
+              " rows a round of several sequences)");
+  }
+}
+
+// Requests through the scheduler whose sessions share rounds of more than FLYX_MAX_ROWS rows: eight at once at a fixed
+// width of three drafts (four rows a session, 32 a round of all of them), one of them sampling with a seed.  With
+// batch_rows=32 the scheduler sends rounds of more than 16 rows (the backend's report: the rows a round of several
+// sequences took on average); with batch_rows=16 none; every request's reply is the one it gives alone either way.
+void test_scheduler_wide(const std::filesystem::path& dir, const std::string& model, const std::string& dspark) {
+  constexpr int kRequests = 8, kNew = 160;
+  struct Run {
+    int limit = 0;
+    double rows = 0;  // a round of several sequences' rows, on average
+    long ran = 0;
+    std::vector<std::string> alone, at_once;
+    bool done = true;
+    std::string failed;  // the first request that did not run to its end, and why
+  };
+  auto run = [&](const std::string& opts) {
+    Run r;
+    r.alone.resize(kRequests);
+    r.at_once.resize(kRequests);
+    StderrCapture log(dir / "scheduler_wide.log");
+    {
+      EngineOptions eo;
+      eo.backend = "cuda";
+      eo.backend_options = opts;
+      eo.max_ctx = 512;
+      eo.prefill_chunk = 32;
+      eo.lookup = false;
+      eo.lookup_given = true;
+      eo.speculative = true;
+      eo.drafter = "dspark";
+      eo.drafter_files = {dspark};
+      eo.width = 3;
+      eo.kv = FLYX_KV_16;
+      eo.kv_method = "exact";
+      eo.verbose = 1;
+      SchedulerOptions so;
+      so.max_sessions = kRequests;
+      Scheduler sched(model, eo, so);
+      std::string err;
+      if (!sched.ok(&err)) throw std::runtime_error("scheduler (" + opts + "): " + err);
+      r.limit = sched.engine()->batch_rows();
+      auto submit = [&](int i) {
+        Request q;
+        q.chat = false;
+        q.tokens = seeded_prompt(12 + 4 * i, 10 + 7 * i, 7 + 2 * i);
+        q.gen.max_new_tokens = kNew;
+        q.gen.ignore_eos = true;
+        if (i == 1) q.gen.sampling = SamplingParams{0.9f, 0.9f, 40, 4242};
+        q.label = "request " + std::to_string(i);
+        std::string serr;
+        int status = 0;
+        auto job = sched.submit(std::move(q), &serr, &status);
+        if (!job) throw std::runtime_error("submit (" + opts + "): " + serr);
+        return job;
+      };
+      auto collect = [&](const std::shared_ptr<Job>& job, std::string* text) {
+        JobEvent ev{};
+        std::string why = "no reply in time";
+        while (job->next(&ev, 120000)) {
+          if (ev.kind == JobEvent::kContent || ev.kind == JobEvent::kReasoning) {
+            *text += ev.text;
+          } else if (ev.kind == JobEvent::kDone) {
+            if (ev.result.usage.new_tokens == kNew) return true;
+            why = std::to_string(ev.result.usage.new_tokens) + " tokens";
+            break;
+          } else if (ev.kind == JobEvent::kError) {
+            why = ev.text;
+            break;
+          }
+        }
+        if (r.failed.empty()) r.failed = why;
+        return false;
+      };
+      for (int i = 0; i < kRequests; ++i) r.done = collect(submit(i), &r.alone[size_t(i)]) && r.done;
+      std::vector<std::shared_ptr<Job>> jobs;
+      for (int i = 0; i < kRequests; ++i) jobs.push_back(submit(i));
+      for (int i = 0; i < kRequests; ++i) r.done = collect(jobs[size_t(i)], &r.at_once[size_t(i)]) && r.done;
+    }
+    const std::string report = log.finish();
+    r.ran = shared_rounds_reported(report);
+    // "... rounds of several sequences (S sequences, R rows each), ..."
+    if (const size_t at = report.find(" rows each)"); at != std::string::npos) {
+      size_t b = at;
+      while (b > 0 && (std::isdigit(static_cast<unsigned char>(report[b - 1])) || report[b - 1] == '.')) --b;
+      r.rows = std::atof(report.substr(b, at - b).c_str());
+    }
+    return r;
+  };
+  const Run wide = run("batch_rows=32"), narrow = run("batch_rows=16");
+  auto same = [](const Run& r) {
+    int n = 0;
+    for (size_t i = 0; i < r.alone.size(); ++i) n += r.at_once[i] == r.alone[i];
+    return n;
+  };
+  check(wide.done && wide.limit == 32,
+        "the scheduler, batch_rows=32: eight requests at once ran to their end, planned within 32 rows (the engine's "
+        "limit " + std::to_string(wide.limit) + (wide.done ? ")" : "; a request did not: " + wide.failed + ")"));
+  check(same(wide) == kRequests && wide.ran > 0 && wide.rows > FLYX_MAX_ROWS,
+        "the scheduler, batch_rows=32: each request the reply it gives alone, in rounds of more than FLYX_MAX_ROWS "
+        "rows (" + std::to_string(same(wide)) + " of " + std::to_string(kRequests) + "; " + std::to_string(wide.ran) +
+            " rounds of several sessions, " + std::to_string(wide.rows) + " rows each)");
+  check(narrow.done && narrow.limit == FLYX_MAX_ROWS,
+        "the scheduler, batch_rows=16: the same requests ran to their end, planned within FLYX_MAX_ROWS rows (the "
+        "engine's limit " + std::to_string(narrow.limit) +
+            (narrow.done ? ")" : "; a request did not: " + narrow.failed + ")"));
+  check(same(narrow) == kRequests && narrow.ran > 0 && narrow.rows <= FLYX_MAX_ROWS,
+        "the scheduler, batch_rows=16: each request the reply it gives alone, in rounds of FLYX_MAX_ROWS rows at "
+        "most (" + std::to_string(same(narrow)) + " of " + std::to_string(kRequests) + "; " +
+            std::to_string(narrow.ran) + " rounds of several sessions, " + std::to_string(narrow.rows) + " rows each)");
+  check(wide.alone == narrow.alone && wide.at_once == narrow.at_once,
+        "the scheduler: every reply is the same under either limit");
 }
 
 // The wide rounds' run (inkling2_test WORK_DIR cuda --wide-rounds; ctest's inkling2_cuda_wide), on the tiny file
@@ -4646,8 +4912,10 @@ void test_wide_rounds_host_experts(const std::filesystem::path& dir, const std::
 // of 16 rows and of 32, a launch a projection, the generic layers, no graphs, programmatic dependent launch on and
 // off, the experts' tasks of four pairs (their gate|up and its SiTU apart) and of whole experts (the fused gate|up)
 // whatever the GPU's table says, and FP8 K/V caches.  Rounds of several sequences of more than FLYX_MAX_ROWS rows:
-// the same options, FP8 caches and both launch modes on the eight sequences of three drafts and the sequences that
-// come and go; and a stack with experts in host memory, whose batches run a sequence after the other.
+// the same options, FP8 caches, both launch modes and sessions also laid out for wide lookup rounds (wide=1) on the
+// eight sequences of three drafts and the sequences that come and go; a stack with experts in host memory, whose
+// batches run a sequence after the other; the rows such rounds take by the backend's batch_rows (the option, 16 and
+// 32; without it the GPU's own table); and requests through the scheduler, which plans its rounds within them.
 void test_wide_rounds(const std::filesystem::path& dir, const TinySpec& spec, const std::vector<int32_t>& prompt) {
   TinySpec packed = spec;
   packed.gguf_experts = true;
@@ -4677,12 +4945,15 @@ void test_wide_rounds(const std::filesystem::path& dir, const TinySpec& spec, co
     write_tiny_dspark(drafter, heads, true, 8009, 128);
     for (const std::string how : {"round_wide=32", "round_wide=16,fusion=0", "round_wide=32,graphs=0"})
       test_wide_shared_rounds(dir, target.string(), drafter.string(), how, FLYX_KV_16, false, true);
+    test_batch_rows_rounds(dir, target.string(), drafter.string(), true);
   }
   test_wide_shared_rounds(dir, path.string(), dspark.string(), "round_wide=32", FLYX_KV_FP8, true);
   test_wide_shared_rounds(dir, path.string(), dspark.string(), "round_wide=16", FLYX_KV_FP8, true);
-  for (const std::string how : {"round_wide=32,pdl=0", "round_wide=32,pdl=1"})
+  for (const std::string how : {"round_wide=32,pdl=0", "round_wide=32,pdl=1", "round_wide=32,wide=1"})
     test_wide_shared_rounds(dir, path.string(), dspark.string(), how, FLYX_KV_16, true);
   test_wide_rounds_host_experts(dir, path.string(), dspark.string());
+  test_batch_rows_rounds(dir, path.string(), dspark.string());
+  test_scheduler_wide(dir, path.string(), dspark.string());
 }
 
 // DSpark's two-stage draft head in shared rounds: the sequences that draft together run the drafter's block once a

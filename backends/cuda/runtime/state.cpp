@@ -2583,7 +2583,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
     b.w_stride = size_t(gd.ck - 1) * gd.C();
     b.S = s->alloc<float>(FLYX_ROUND_SLOTS * b.s_stride);
     b.win = s->alloc<float>(FLYX_ROUND_SLOTS * b.w_stride);
-    b.replay = GdnBufs::round(m->wide_rows, gd);  // a round's rows: 64 where lookup rounds may be wide
+    b.replay = GdnBufs::round(m->wide_rows, gd);  // a round's rows: the most the sequence's buffers hold
     b.replay.base = s->alloc<float>(kGdnReplaySlots * b.replay.slot_stride);
     b.replay.qn = s->gdn_qn;
     // Checkpoint host buffers are allocated lazily per slot in checkpoint (checkpoint_slot_bytes).
@@ -2700,7 +2700,8 @@ void alloc_dv(const flyx_bmodel* m, const DvBlock& v, flyx_seq* s) {
 
 void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   const RowNeeds& n = m->need;
-  // row buffers for rounds (m->wide_rows: up to FLYX_MAX_WIDE_ROWS for a wide lookup round); prefill uses the model's
+  // row buffers for rounds (m->wide_rows: up to FLYX_MAX_WIDE_ROWS for a wide lookup round of the sequence's own or
+  // for the rows of a round of several sequences, which lie in one sequence's buffers); prefill uses the model's
   const int H = m->hidden, V = m->vocab, R = m->wide_rows;
   const int plan_rows = sequence_prefill_width(m->prefill_plans, m->prefill_rows);
   const int sub_rows = m->layer_major.sub_rows;
@@ -3123,26 +3124,14 @@ void alloc_batch(flyx_bmodel* m) {
     B->dflash.unary = af(size_t(FLYX_MAX_ROWS) * d->sel_topk);
     B->dflash.hid = af(size_t(FLYX_MAX_ROWS) * d->sel_rank);
   }
-  // A stack of relative-position attention whose sequences share rounds: the tables its sequences' kernels find
-  // their rows' sequence in (regions/batch_rel.cpp seq_tables), a table a ShortConv state.  A state's table holds the
-  // K/V cache of the one attention block whose visit the state is: none where two blocks share a state, and such a
-  // model's sequences share no round (regions/batch_rel.cpp rel_shares).
-  bool own_states = true;
-  std::vector<bool> named(m->states.sconv.size(), false);
-  for (const Block& blk : m->blocks)
-    if (const auto* a = std::get_if<RelAttnBlock>(&blk)) {
-      own_states = own_states && a->sconv >= 0 && !named[size_t(a->sconv)];
-      if (a->sconv >= 0) named[size_t(a->sconv)] = true;
-    }
-  if (m->need.max_bank > 0 && !m->states.sconv.empty() && own_states && !serial_batch_model(m)) {
-    // The rounds' rows lie in their lead sequence's buffers and logits: as many as those hold where the head scores
-    // a wide round's rows at once (flyx_bmodel::head_once_rows: a session laid out for wide rounds, backend option
-    // wide) and every MoE block keeps its fused layer for them (MoeBlock::wide_fused: the generic layer launches a
-    // sequence at a time, which no rows' graph holds); else FLYX_MAX_ROWS.
-    bool wide_fused = true;
-    for (const Block& blk : m->blocks)
-      if (const auto* f = std::get_if<MoeBlock>(&blk)) wide_fused = wide_fused && f->wide_fused();
-    B->seq_rows = wide_fused ? m->head_once_rows : FLYX_MAX_ROWS;
+  // A stack of relative-position attention whose sequences share rounds (rel_round_model): the tables its sequences'
+  // kernels find their rows' sequence in (regions/batch_rel.cpp seq_tables), a table a ShortConv state.  A state's
+  // table holds the K/V cache of the one attention block whose visit the state is: none where two blocks share a
+  // state, and such a model's sequences share no round (regions/batch_rel.cpp rel_shares).
+  if (rel_round_model(m)) {
+    // The rounds' rows lie in their lead sequence's buffers and logits, which hold the rows such a round takes
+    // (settle_rows: flyx_bmodel::batch_rows).
+    B->seq_rows = m->batch_rows;
     B->seq_entries = m->states.sconv.size() * size_t(B->seq_rows);
     if (m->verbose && B->seq_rows > FLYX_MAX_ROWS)
       std::fprintf(stderr, "flyx-cuda: rounds of several sequences take up to %d rows\n", B->seq_rows);

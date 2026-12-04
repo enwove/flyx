@@ -1061,7 +1061,7 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
     return fail("prefill passes of " + std::to_string(prog->max_rows) + " rows: the CUDA backend's passes take " +
                 std::to_string(kMaxPrefillRows) + " at most (--prefill-chunk 1 to " + std::to_string(kMaxPrefillRows) +
                 ")");
-  if (prog->max_rows < 1 || (prog->phase == FLYX_PHASE_ROUND && prog->max_rows > m->wide_rows) ||
+  if (prog->max_rows < 1 || (prog->phase == FLYX_PHASE_ROUND && prog->max_rows > m->given_rows) ||
       prog->max_rows > (layered ? kMaxLayerMajorRows : kMaxPrefillRows))
     return fail("bad row count");
   // A wide round (more rows than FLYX_MAX_ROWS): given drafts in a chain or a tree, every row its 1..16-row bits
@@ -1094,7 +1094,7 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
     }
     if (n.kind == FLYX_NODE_RES_RESET && n.arg0 > m->need.max_bank)
       return fail("lower: RES_RESET bank depth exceeds model max_bank");
-    if (n.kind == FLYX_NODE_GIVEN) most = m->wide_rows - 1;
+    if (n.kind == FLYX_NODE_GIVEN) most = m->given_rows - 1;
     // A wide round's drafts are given (a chain or a tree), or DV's tree (its kernels draft up to 63).
     if (wide && n.kind == FLYX_NODE_DRAFT && !(b && std::holds_alternative<DvBlock>(*b)))
       return fail("lower: a wide round verifies given drafts or DV's tree");

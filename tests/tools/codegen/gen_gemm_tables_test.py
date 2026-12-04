@@ -318,6 +318,16 @@ base, _ = generate({"d": 'sku = "d"\n'})
 check(base and entries(base, "kAttnRoundFar") == ["0"] and entries(base, "kAttnFarPairs") == ["0"],
       "attn_round_far, attn_far_pairs: 0 where no table says")
 
+# The rows a round of several sequences takes in all: a table's own, else none (0: FLYX_MAX_ROWS): no table inherits
+# them.
+text, err = generate({"a": 'sku = "a"\nbatch_rows = 32\n', "b": 'sku = "b"\ninherit = "a"\n',
+                      "c": 'sku = "c"\ninherit = "a"\nbatch_rows = 17\n', "d": 'sku = "d"\nbatch_rows = 64\n'})
+check(text is not None, "tables that say batch_rows generate", err)
+if text:
+    rows = entries(text, "kBatchRows")[0].split(", ")
+    check(rows == ["32", "0", "17", "64"],
+          "batch_rows: the table's own, none inherited, an inheriting table's own, a wide round's most", rows)
+
 # A table that also serves the GPUs of its architectures without one of their own.
 text, err = generate({"a": 'sku = "a"\narchitectures = ["8.6", "8.0"]\n', "b": 'sku = "b"\narchitectures = ["12.0"]\n',
                       "c": 'sku = "c"\n'})
@@ -774,6 +784,10 @@ refusals = {
                                                    "rel_round_wide_waves takes a count"),
     "rel_round_wide_least without the waves": ('rel_round_wide_least = 4\n',
                                                "rel_round_wide_least goes with rel_round_wide_waves"),
+    "batch_rows of a round's 16 rows": ('batch_rows = 16\n', "batch_rows takes the rows"),
+    "batch_rows of no rows": ('batch_rows = 0\n', "batch_rows takes the rows"),
+    "batch_rows past a wide round's rows": ('batch_rows = 65\n', "batch_rows takes a count"),
+    "batch_rows that is no count": ('batch_rows = true\n', "batch_rows takes a count"),
     "a drafting rule that names its chunks": (
         "[rules]\nbf16_draft = [{ rows = [17, 64], nt = 1, chunks = 4, unroll = 4, parts = 1 }]\n",
         "names rows, nt and unroll alone"),

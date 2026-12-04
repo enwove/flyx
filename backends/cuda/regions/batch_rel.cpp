@@ -604,8 +604,8 @@ bool rel_round_target(const flyx_plan* p) {
 }
 
 // Whether these sequences' round on this stack runs as one: the model has the round's tables (alloc_batch: each
-// attention block's visit a ShortConv state of its own), as many rows as the lead sequence's buffers hold at most
-// (BatchRounds::seq_rows: FLYX_MAX_ROWS, or a wide round's where the sessions are laid out for those) and
+// attention block's visit a ShortConv state of its own), as many rows as the model's rounds of several sequences
+// take at most (BatchRounds::seq_rows, flyx_bmodel::batch_rows: the lead sequence's buffers hold them) and
 // FLYX_MAX_ROWS of a sequence, the plans' targets the same nodes and those a shared round runs (rel_round_target),
 // each sequence's a chain of a fixed width under the plain acceptance rule, whose attention reads its K/V on the
 // device and exactly this round (no cache in tiers, in pageable memory or behind a QSA cache, no pool shared with

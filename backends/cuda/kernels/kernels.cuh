@@ -842,6 +842,11 @@ int gemm_tuning_round_wide(int tuning);
 // KV head (the table's own rel_round_wide_least; 1 where it says none).
 int gemm_tuning_rel_round_wide_waves(int tuning);
 int gemm_tuning_rel_round_wide_least(int tuning);
+// The rows a round of several sequences takes in all on the GPUs this table names (the table's own batch_rows, which
+// no table inherits: the limit its served rounds were timed with); FLYX_MAX_ROWS without a table or where it says
+// none.  It is for the GPUs the table names: one that runs it as its architecture's table takes FLYX_MAX_ROWS
+// (take_table_counts, backend.h).
+int gemm_tuning_batch_rows(int tuning);
 // Rounds (1..16 rows) with inputs in 8 bits on rows staged by blocks_stage(..., true): kernel 0 dp4a, 1 the integer
 // tensor cores with the rows in the MMA's first operand, 2 with the columns there (8 rows; more: kernel 1), 3 and 4
 // the streams split among blocks of threads (rows, columns there), 5 among a block's warps (the types

@@ -308,8 +308,8 @@ class Engine {
   const EngineOptions& options() const { return opt_; }
   int width() const { return plans_.widest(); }  // the widest round
   // The rows a round of several sessions of the loaded model takes in all (a session's own round FLYX_MAX_ROWS at
-  // most): FLYX_MAX_ROWS, or the rows the backend was opened to share rounds of, its option batch_rows (17 to
-  // FLYX_MAX_WIDE_ROWS).  The engine takes the option at its word: a backend that opens with it takes such rounds.
+  // most): what the backend says of the model it opened (flyx_backend_api::batch_rows, asked once a load;
+  // FLYX_MAX_ROWS to FLYX_MAX_WIDE_ROWS), FLYX_MAX_ROWS where it says nothing.
   int batch_rows() const { return batch_rows_; }
   // The rounds to choose from: round i verifies widths()[i] drafts of drafter round_drafters()[i] (-1: none), as a
   // tree when round_trees()[i], and costs round_ms()[i] at a context of round_ms_at() tokens and
