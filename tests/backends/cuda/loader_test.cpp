@@ -788,6 +788,38 @@ void mapped_plane_alignment() {
     api->close(m);
   }
 
+  {  // A shrink stops at an explicit pinned budget (pinned_host_mb), the pages moved before it standing, as the open's
+     // plan fits its pages to the same budget.  Before, the shrink pinned host pages past it.
+    const std::string plain = "head_cert=0,blocks=packed,expert_profile=0,embed=gpu";
+    flyx_open_options opts{};
+    opts.options = plain.c_str();
+    opts.gpu_experts_plus_one = flyx_encode_cap(6);
+    flyx_bmodel* m = nullptr;
+    require(api->open(&d, &opts, &m) == 0 && m != nullptr, "open a mapped model at 6 experts, no pinned cap");
+    const size_t pinned6 = m->pinned_bytes;
+    flyx_residency_cost cost{};
+    require(api->set_expert_residency(m, 3, &cost) == 0 && cost.pages > 1, "shrink 6 -> 3 with no pinned cap");
+    const size_t pinned3 = m->pinned_bytes;
+    const uint32_t pages = cost.pages;
+    api->close(m);
+    const size_t cap = (pinned6 + (pinned3 - pinned6) / 2) >> 20 << 20;
+    const std::string capped = plain + ",pinned_host_mb=" + std::to_string(cap >> 20);
+    opts.options = capped.c_str();
+    m = nullptr;
+    require(api->open(&d, &opts, &m) == 0 && m != nullptr && m->pinned_bytes == pinned6,
+            "open at 6 experts under a pinned cap between the two splits' pins");
+    cost = {};
+    const int rc = api->set_expert_residency(m, 3, &cost);
+    require(rc != 0 && m->pinned_bytes <= cap && cost.pages < pages && (cap - pinned6 < gran || cost.pages > 0),
+            ("a shrink past the pinned cap stops at it, the pages before it moved (" + std::to_string(cost.pages) +
+             " of " + std::to_string(pages) + ", " + std::to_string(m->pinned_bytes >> 20) + " MiB pinned, cap " +
+             std::to_string(cap >> 20) + " MiB)")
+                .c_str());
+    require(api->set_expert_residency(m, 6, &cost) == 0 && m->pinned_bytes == pinned6,
+            "the stopped shrink grows back to 6 experts");
+    api->close(m);
+  }
+
   {  // keep_lent_pages (ABI 75), as a prefill loan calls it: the lend's shrink keeps the device pages it frees, a
      // temporary plan's buffers map them and ask the device for no room, the rest is freed; its plan_free keeps them
      // again and the return's grow takes them back, asking room only for the pages the buffers did not hold.  Without

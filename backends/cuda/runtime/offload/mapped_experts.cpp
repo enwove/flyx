@@ -1128,6 +1128,11 @@ int ExpertAddressSpace::set_resident(flyx_bmodel* model, int experts, flyx_resid
   } quiet(this, hybrid_.get());
   uint32_t moved = 0;
   bool short_of_room = false;
+  // The host pages a shrink may add: the pinned budget's room, as the load's plan fitted its pages to it (an explicit
+  // pinned_host_mb net of this model's pins, else the live budget, already net of them).  A page past it stops the
+  // change as the driver's refusal does, the pages before it standing.
+  uint64_t pin_room = query_pinned_budget(model->opt);
+  if (model->opt.pinned_host_mb >= 0) pin_room -= std::min<uint64_t>(pin_room, model->pinned_bytes);
   std::pair<Plane*, size_t> moving{};  // the page being moved
   std::string refusal;
   // A plane's pages on the device at a split by the load's aligned formula: every plane of a layer covers the same
@@ -1228,6 +1233,9 @@ int ExpertAddressSpace::set_resident(flyx_bmodel* model, int experts, flyx_resid
             chosen.emplace_back(pages_by[k].second, false);
         }
         for (const auto& [pg, from_lent] : chosen) {
+          if (shrink && pin_room < granule_)
+            throw OutOfHostMemory("expert residency: the pinned host memory budget holds no more expert pages");
+          if (shrink && pin_room != UINT64_MAX) pin_room -= granule_;
           moving = {&plane, pg};
           relocate_expert_page(plane.memory, pg, !shrink, &model->lent_pages);
           plane.hot[pg] = shrink ? 0 : 1;
