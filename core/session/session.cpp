@@ -99,7 +99,9 @@ bool Session::save_state(Parked* out, std::string* err, uint64_t host_room) {
     if (at > 0) {
       uint64_t bytes = 0;
       if (api->snapshot_bytes(seq_, slot, 0, &bytes) != 0) return *err = backend_error("snapshot_bytes"), false;
-      // The whole checkpoint (recurrent state, window K/V and all), not the K/V a plan priced it at.
+      // The whole checkpoint (recurrent state, window K/V and all), not the K/V a plan priced it at.  Refused here, the
+      // slot's older checkpoint is gone (its record cleared above, the backend's slot written over): the session
+      // decodes on without it.
       if (bytes > host_room)
         return *err = "relayout: the state's checkpoint (" + gb(bytes) + ") does not fit in the host memory free (" +
                       gb(host_room) + ")",
