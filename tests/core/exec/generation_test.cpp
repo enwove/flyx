@@ -4,12 +4,14 @@
 // 2. Failed Session::prepare() (rewind error) must reset device and host session state cleanly.
 // 3. Session::tokenize() must not match an empty history_text_ against every subsequent prompt.
 // 4. A backend error taking a round tail's end checkpoint fails a prefill-only request.
+// 5. A state an aligned backend keeps inside a longer pass never restarts a round's rows or fewer of its prompt.
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <string>
 #include <thread>
@@ -867,6 +869,252 @@ void test_unaligned_prompt_end_replay(const char* model, const flyx_backend_api*
             std::to_string(aligned_ck) + " (reused=" + std::to_string(r4.usage.reused_tokens) + ", " + r4.reuse + ")");
 }
 
+// cpu_ref as a backend whose passes keep a state inside them (the CUDA backend's chunked GDN prefill, alignment 32):
+// after a pass, checkpoint() saves the state at the multiple of the alignment it crossed (prefill_snapshot's, else its
+// last), short of the pass end.  cpu_ref keeps no such state, so the checkpoint computes it again: the sequence reset,
+// the tokens up to it prefilled, saved, and the rest of the pass prefilled after it (cpu_ref's rows give the same
+// values in any passes).
+constexpr int kKeptAlign = 32;
+struct KeptSeq {
+  std::vector<int32_t> tokens;  // the sequence's, as far as they are known
+  std::vector<int32_t> slot_tokens[FLYX_CHECKPOINTS];
+  int32_t pos = 0, anchor = 0;  // its position and next input
+  int32_t want = -1, snap = -1; // prefill_snapshot's position; the state the last pass kept (-1: none)
+};
+struct KeptInside {
+  std::map<flyx_seq*, KeptSeq> seqs;
+  flyx_plan* plan = nullptr;     // the last pass's
+  std::vector<int32_t> loads;    // the tokens of the snapshots the test loads
+  int kept_inside = 0;           // checkpoints taken short of the pass end
+  bool lost = false;             // a state the emulation could not compute again
+} g_kept;
+int32_t kept_align(flyx_bmodel*) { return kKeptAlign; }
+int kept_seq_new(flyx_bmodel* m, int32_t max_ctx, flyx_seq** out) {
+  const int rc = g_cpu->seq_new(m, max_ctx, out);
+  if (rc == 0) g_kept.seqs[*out] = {};
+  return rc;
+}
+int kept_seq_new_in(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq** out) {
+  const int rc = g_cpu->seq_new_in(m, layout, out);
+  if (rc == 0) g_kept.seqs[*out] = {};
+  return rc;
+}
+void kept_seq_free(flyx_seq* s) {
+  g_kept.seqs.erase(s);
+  g_cpu->seq_free(s);
+}
+int kept_prefill_snapshot(flyx_seq* s, int32_t pos) {
+  g_kept.seqs[s].want = pos;
+  return 0;
+}
+int kept_prefill(flyx_plan* p, flyx_seq* s, const int32_t* t, int32_t n, const flyx_gen_params* g) {
+  KeptSeq& k = g_kept.seqs[s];
+  const int32_t from = k.pos, want = k.want;
+  const bool wanted = want >= from && want < from + n && want % kKeptAlign == 0;
+  const int32_t boundary = want == FLYX_PREFILL_SNAP_NONE ? -1 : wanted ? want : (from + n) / kKeptAlign * kKeptAlign;
+  k.want = -1;
+  const int rc = g_cpu->prefill(p, s, t, n, g);
+  if (rc != 0) return rc;
+  g_kept.plan = p;
+  if (k.tokens.size() != size_t(from)) g_kept.lost = true;
+  k.tokens.resize(size_t(from));
+  k.tokens.insert(k.tokens.end(), t, t + n);
+  k.pos = from + n;
+  k.snap = boundary >= from && boundary < from + n ? boundary : -1;
+  return 0;
+}
+int kept_launch(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
+  g_kept.seqs[s].snap = -1;  // rounds write the round slots
+  return g_cpu->launch(p, s, g);
+}
+int kept_read(flyx_seq* s, flyx_round_result* r) {
+  const int rc = g_cpu->read(s, r);
+  if (rc != 0 || r->n_tokens < 1) return rc;
+  KeptSeq& k = g_kept.seqs[s];
+  if (r->position > k.pos) {  // a round: the anchor and all but the last token it emitted are the sequence's
+    k.tokens.push_back(k.anchor);
+    k.tokens.insert(k.tokens.end(), r->tokens, r->tokens + r->n_tokens - 1);
+    if (k.tokens.size() != size_t(r->position)) g_kept.lost = true;
+  }
+  k.pos = r->position;
+  k.anchor = r->tokens[r->n_tokens - 1];
+  return rc;
+}
+int kept_rewind(flyx_seq* s, int32_t pos, int32_t anchor) {
+  const int rc = g_cpu->rewind(s, pos, anchor);
+  KeptSeq& k = g_kept.seqs[s];
+  k.snap = -1;
+  k.pos = rc == 1 ? pos : 0;
+  k.tokens.resize(std::min(k.tokens.size(), size_t(k.pos)));
+  k.anchor = anchor;
+  return rc;
+}
+int kept_restore(flyx_seq* s, int32_t c, int32_t anchor) {
+  const int rc = g_cpu->restore(s, c, anchor);
+  if (rc < 0) return rc;
+  KeptSeq& k = g_kept.seqs[s];
+  k.snap = -1;
+  k.pos = rc;
+  k.tokens = k.slot_tokens[c];
+  k.anchor = anchor;
+  return rc;
+}
+int kept_snapshot_load(flyx_seq* s, const flyx_host_pieces* src, uint64_t bytes, int32_t anchor) {
+  const int rc = g_cpu->snapshot_load(s, src, bytes, anchor);
+  if (rc < 0) return rc;
+  KeptSeq& k = g_kept.seqs[s];
+  k.snap = -1;
+  k.pos = rc;
+  k.tokens.assign(size_t(rc), -1);  // not known, unless one the test loads (the engine's own loads: never needed)
+  if (size_t(rc) <= g_kept.loads.size()) std::copy_n(g_kept.loads.begin(), rc, k.tokens.begin());
+  k.anchor = anchor;
+  return rc;
+}
+int kept_checkpoint(flyx_seq* s, int32_t c) {
+  KeptSeq& k = g_kept.seqs[s];
+  const int32_t at = k.snap, end = k.pos;
+  if (at < 0 || at >= end) {
+    const int rc = g_cpu->checkpoint(s, c);
+    if (rc >= 0) k.slot_tokens[c].assign(k.tokens.begin(), k.tokens.begin() + std::min(k.tokens.size(), size_t(rc)));
+    return rc;
+  }
+  if (k.tokens.size() != size_t(end) || std::count(k.tokens.begin(), k.tokens.end(), -1)) {
+    g_kept.lost = true;
+    return -1;
+  }
+  const std::vector<int32_t> all = k.tokens;
+  ++g_kept.kept_inside;
+  if (g_cpu->rewind(s, 0, all[0]) != 1 || (at > 0 && g_cpu->prefill(g_kept.plan, s, all.data(), at, nullptr) != 0))
+    return -1;
+  const int rc = g_cpu->checkpoint(s, c);
+  if (rc != at || g_cpu->prefill(g_kept.plan, s, all.data() + at, end - at, nullptr) != 0 ||
+      g_cpu->rewind(s, end, k.anchor) != 1)
+    return -1;
+  k.slot_tokens[c].assign(all.begin(), all.begin() + at);
+  return rc;
+}
+
+// An aligned backend keeps a prompt's checkpoint at the multiple of its alignment its last pass crossed (a prompt of
+// 265 tokens in one pass: 256).  The same prompt again, past the rollback window, would restart the 9 rows after it as
+// a pass of a round's rows (numerics.md: K), not the bits its first prefill gave them in the longer pass (Qwen4-35B
+// on CUDA: a sampled list and a long greedy reply that differed from the first request's).  It is recomputed from the
+// start instead, from this session's checkpoint and from a snapshot another session parked alike; a prompt that
+// continues more than a round's rows past it resumes there.
+void test_kept_inside_pass_restart(const char* model, const flyx_backend_api* cpu) {
+  g_cpu = cpu;
+  g_kept = {};
+  auto delegated = *cpu;
+  delegated.seq_new = kept_seq_new;
+  delegated.seq_new_in = cpu->seq_new_in ? kept_seq_new_in : nullptr;
+  delegated.seq_free = kept_seq_free;
+  delegated.snapshot_load = kept_snapshot_load;
+  delegated.prefill_align = kept_align;
+  delegated.prefill_snapshot = kept_prefill_snapshot;
+  delegated.prefill = kept_prefill;
+  delegated.prefill_ex = nullptr;
+  delegated.launch = kept_launch;
+  delegated.launch_batch = nullptr;
+  delegated.read = kept_read;
+  delegated.rewind = kept_rewind;
+  delegated.restore = kept_restore;
+  delegated.checkpoint = kept_checkpoint;
+  delegated.replay_head = nullptr;  // the prompt-end state is not at the prompt's end
+  flyx_test_delegate(&delegated);
+
+  EngineOptions eo;
+  eo.backend = "test-host-kv";
+  eo.max_ctx = 1024;
+  eo.prefill_chunk = 512;
+  eo.speculative = false;
+  eo.lookup = false;
+  Engine engine;
+  std::string err;
+  if (!engine.load(model, eo, &err)) {
+    check(false, "load engine for a state kept inside a pass: " + err);
+    return;
+  }
+  check(engine.prefill_align() == kKeptAlign && engine.prefill_chunk() == 512,
+        "kept inside a pass: alignment " + std::to_string(engine.prefill_align()) + ", passes of " +
+            std::to_string(engine.prefill_chunk()));
+  const auto seed = engine.tokenizer().encode("The quick brown fox jumps over the lazy dog.");
+  const int n = 265, kept = n / kKeptAlign * kKeptAlign;  // 9 rows past the kept state
+  std::vector<int32_t> prompt, longer;
+  for (int i = 0; i < n; ++i) prompt.push_back(seed[size_t(i) % seed.size()]);
+  longer = prompt;
+  for (int i = 0; i < 20; ++i) longer.push_back(seed[size_t(i * 7) % seed.size()]);
+  auto run = [&](Session& sess, const std::vector<int32_t>& p, int max_new, GenerateResult* res) {
+    GenerateRequest rq;
+    rq.prompt = p;
+    rq.max_new_tokens = max_new;
+    rq.ignore_eos = true;
+    std::vector<int32_t> toks;
+    std::string gerr;
+    const int rc = generate(sess, rq,
+                            [&](std::string_view, const int32_t* t, int nt) {
+                              toks.insert(toks.end(), t, t + nt);
+                              return true;
+                            },
+                            res, &gerr);
+    check(rc == 0, "kept inside a pass: generate: " + gerr);
+    return toks;
+  };
+  auto said = [](const GenerateResult& r) {
+    return "reused " + std::to_string(r.usage.reused_tokens) + ", prefill " + std::to_string(r.usage.prefill_ms) +
+           " ms: " + r.reuse;
+  };
+  GenerateResult rf, rl, r1, r2, r3, r4, r5;
+  std::vector<int32_t> want, want_longer;
+  {
+    Session fresh(&engine), fresh_longer(&engine);
+    if (!fresh.init(&err) || !fresh_longer.init(&err)) {
+      check(false, "session init: " + err);
+      return;
+    }
+    want = run(fresh, prompt, 8, &rf);
+    want_longer = run(fresh_longer, longer, 8, &rl);
+  }
+  Session s(&engine);
+  if (!s.init(&err)) {
+    check(false, "session init: " + err);
+    return;
+  }
+  // A reply past the rollback window: the prompt's checkpoint is the state kept inside its one pass.
+  g_kept.kept_inside = 0;
+  run(s, prompt, 40, &r1);
+  check(g_kept.kept_inside > 0 && !g_kept.lost,
+        "kept inside a pass: the prompt's checkpoint is the state at " + std::to_string(kept) + " inside its pass (" +
+            std::to_string(g_kept.kept_inside) + " such checkpoints)");
+  const auto again = run(s, prompt, 8, &r2);
+  check(again == want && n - r2.usage.reused_tokens > FLYX_MAX_ROWS,
+        "the same prompt again does not restart the " + std::to_string(n - kept) +
+            " rows past a state kept inside a longer pass as a round's pass (" + said(r2) + "; fresh: " + said(rf) +
+            ")");
+  const auto cont = run(s, longer, 8, &r3);
+  check(cont == want_longer && r3.usage.reused_tokens == kept,
+        "a prompt " + std::to_string(longer.size() - kept) + " rows past it resumes there (" + said(r3) + ")");
+  // The same through a snapshot the session parks and another session loads.
+  SnapshotStore store(64ull << 20);
+  run(s, prompt, 40, &r1);
+  std::string why;
+  const int parked = s.save_to(store, &why);
+  Session t(&engine), u(&engine);
+  if (!t.init(&err) || !u.init(&err)) {
+    check(false, "session init: " + err);
+    return;
+  }
+  t.set_store(&store);
+  u.set_store(&store);
+  g_kept.loads.assign(prompt.begin(), prompt.begin() + kept);
+  const auto loaded = run(t, prompt, 8, &r4);
+  check(parked == kept && loaded == want && n - r4.usage.reused_tokens > FLYX_MAX_ROWS,
+        "parked, the same prompt in another session is not restarted past it either (parked " +
+            std::to_string(parked) + ": " + why + "; " + said(r4) + ")");
+  const auto loaded_longer = run(u, longer, 8, &r5);
+  check(loaded_longer == want_longer && r5.usage.reused_tokens == kept,
+        "parked, a prompt more than a round's rows past it loads it (" + said(r5) + ")");
+  check(!g_kept.lost, "kept inside a pass: every state the emulation computed again was known");
+}
+
 int g_count_launches = 0;
 bool g_first_launch_masked = false;
 
@@ -1126,6 +1374,7 @@ int main(int argc, char** argv) {
   test_capacity_parity(argv[1]);
   test_replay_head_miss_falls_back(argv[1], cpu);
   test_unaligned_prompt_end_replay(argv[1], cpu);
+  test_kept_inside_pass_restart(argv[1], cpu);
   test_round_tail_checkpoint_error(argv[1], cpu);
   test_first_long_pass();
   test_while_sole_generation();
