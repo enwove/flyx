@@ -16,11 +16,30 @@
 namespace flyx::models::qwen4exp {
 namespace {
 
+// Bundled routing count priors (bench/expert_profiles/generate.py), one table a checkpoint family: a row is one layer's
+// router fingerprint and its experts' decode route counts on flyx's own corpus.
+namespace flash_next {  // Qwen3.8-Flash-Next: 48 layers x 512 experts
 struct DefaultRow {
   uint64_t router;
   uint16_t scores[512];
 };
 #include "models/qwen4exp/default_expert_scores.inc"
+}  // namespace flash_next
+
+namespace qwen4_35b {  // Qwen4-35B-A3B: 40 layers and the file's MTP layer x 256 experts
+struct DefaultRow {
+  uint64_t router;
+  uint16_t scores[256];
+};
+#include "models/qwen4exp/default_expert_scores_35b_a3b.inc"
+}  // namespace qwen4_35b
+
+template <typename Row, size_t N>
+std::span<const uint16_t> table_scores(const Row (&rows)[N], uint64_t router, size_t experts) {
+  for (const auto& row : rows)
+    if (router == row.router && experts == std::size(row.scores)) return row.scores;
+  return {};
+}
 
 constexpr uint64_t kFingerprintSeed = 14695981039346656037ull;
 
@@ -733,9 +752,8 @@ std::unique_ptr<Model> open(const ModelFile& file, const ModelOptions& options, 
 }
 
 std::span<const uint16_t> default_expert_scores(uint64_t router, size_t experts) {
-  for (const auto& row : kDefaultRows)
-    if (router == row.router && experts == std::size(row.scores)) return row.scores;
-  return {};
+  const auto scores = table_scores(flash_next::kDefaultRows, router, experts);
+  return scores.empty() ? table_scores(qwen4_35b::kDefaultRows, router, experts) : scores;
 }
 
 }  // namespace flyx::models::qwen4exp
