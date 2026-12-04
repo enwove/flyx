@@ -458,9 +458,11 @@ void pending_batch_teardown(const std::filesystem::path& path) {
 }
 
 
-// A batch's misses are read all at once where the options let the pool grow to its pages (io_depth): each read below
-// returns only once every page of the batch is being read, or after a second; with the four readers alone the batch
-// waits that second three times over and at most four reads are ever in flight.
+// A batch's misses are read all at once where the options let the pool grow to its pages (io_depth).  The gate holds
+// each read until every reader of the pool is reading or no page of the batch is left to start, and counts the reads
+// that start only after another has finished (`late`: a page that waited for a reader to free).  Every check below
+// counts; none times.  With io_depth the twelve pages are read together and none is late; with the four readers alone
+// four are read together and the other eight are late.
 void all_misses_in_flight(const std::filesystem::path& path) {
   constexpr size_t kStride = 4096;
   constexpr int kRows = 12;
@@ -474,18 +476,38 @@ void all_misses_in_flight(const std::filesystem::path& path) {
     flyx::os::MappedFile mapping;
     std::mutex mu;
     std::condition_variable cv;
-    int reading = 0, most = 0, want = 0;
+    const PackedRows* store = nullptr;  // whose readers a held read waits for
+    bool hold = false;
+    int pages = 0, started = 0, finished = 0, reading = 0, most = 0, late = 0;
+    void expect(const PackedRows& s, int batch_pages) {
+      std::lock_guard<std::mutex> lk(mu);
+      store = &s;
+      hold = true;
+      pages = batch_pages;
+      started = finished = reading = most = late = 0;
+    }
+    void let_through() {
+      std::lock_guard<std::mutex> lk(mu);
+      hold = false;
+    }
+    // A free reader takes the batch's next page, so a held read ends once every reader is reading or every page has
+    // started: no read waits on a clock.
     static int read(const void* ctx, uint64_t at, void* dst, size_t n) {
       auto& g = *const_cast<Gate*>(static_cast<const Gate*>(ctx));
       {
         std::unique_lock<std::mutex> lk(g.mu);
+        if (g.finished > 0) ++g.late;
+        ++g.started;
         g.most = std::max(g.most, ++g.reading);
         g.cv.notify_all();
-        g.cv.wait_for(lk, std::chrono::seconds(1), [&] { return g.reading >= g.want; });
+        g.cv.wait(lk, [&] {
+          return !g.hold || g.started >= g.pages || uint64_t(g.reading) >= g.store->stats().readers;
+        });
       }
       const bool ok = g.mapping.read_direct(at, dst, n);
       std::lock_guard<std::mutex> lk(g.mu);
       --g.reading;
+      ++g.finished;
       return ok ? 0 : -1;
     }
   } gate;
@@ -501,39 +523,50 @@ void all_misses_in_flight(const std::filesystem::path& path) {
   table.nbytes = content.size();
   std::vector<int32_t> ids(kRows);
   std::iota(ids.begin(), ids.end(), 0);
+  // A hang guard, not a bound: a passing run never waits on this clock.  A reader that never took a queued page would
+  // hold the gather for good, with nothing to join, so the test ends there.
+  const auto gather = [](PackedRows& s, const int32_t* rows, size_t n, uint8_t* dst, const std::string& what) {
+    auto read = std::async(std::launch::async, [&] { s.gather(rows, n, dst); });
+    if (read.wait_for(std::chrono::seconds(120)) != std::future_status::ready) {
+      check(false, what + " (the gather had not returned after 120 s)");
+      std::fflush(nullptr);
+      std::_Exit(1);
+    }
+    read.get();
+  };
 
   PackedRows::Options opts;
   opts.io_depth = kRows;
   PackedRows store(table, FLYX_PLE_DISK, 0, 0, opts);
-  gate.want = kRows;
+  gate.expect(store, kRows);
   std::vector<uint8_t> out(content.size(), 0);
-  const auto t0 = std::chrono::steady_clock::now();
-  store.gather(ids.data(), ids.size(), out.data());
-  const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  gather(store, ids.data(), ids.size(), out.data(), "a batch read all at once returns");
   check(out == content, "a batch read all at once gives its rows");
   check(gate.most == kRows, "every page of a batch is read at once where io_depth allows");
-  check(ms < 900, "a batch read all at once waits for no reader to free");
+  check(gate.late == 0, "a batch read all at once waits for no reader to free: " + std::to_string(gate.late) + " late");
   const auto st = store.stats();
   check(st.pages_read == uint64_t(kRows) && st.in_flight_most == uint64_t(kRows) && st.readers == uint64_t(kRows),
         "the stats count the pages, the reads in flight and the readers");
   check(st.read_ns > 0 && st.waits == 1 && st.wait_ns > 0, "the stats time the reads and the gather's wait");
   check(store.storage_bytes() == size_t(kRows) * PackedRows::kPageSize, "each reader holds one page");
   // The pool grown for that batch stays; a later batch of two pages wakes two of its readers, not all twelve (a
-  // spurious wake or two aside).  The readers settle into their wait first.
-  gate.want = 0;
+  // spurious wake or two aside).  The readers settle into their wait first, so that waking them all would show; a
+  // reader that has not settled yet takes a page without a wake, which only lowers the count.
+  gate.let_through();
   std::this_thread::sleep_for(std::chrono::milliseconds(100));
   const uint64_t woken = store.stats().wakeups;
   std::vector<uint8_t> two(2 * kStride, 0);
-  store.gather(ids.data() + 3, 2, two.data());
+  gather(store, ids.data() + 3, 2, two.data(), "a two-page batch returns");
   const uint64_t woke = store.stats().wakeups - woken;
   check(std::equal(two.begin(), two.end(), content.begin() + 3 * kStride), "a two-page batch gives its rows");
-  check(woke >= 1 && woke <= 4, "a two-page batch wakes about two readers of twelve: " + std::to_string(woke));
+  check(woke <= 4, "a two-page batch wakes about two readers of twelve: " + std::to_string(woke));
 
   PackedRows four(table, FLYX_PLE_DISK, 0, 0);  // io_depth 0: the four readers only
-  gate.most = 0;
-  gate.want = 4;
-  four.gather(ids.data(), ids.size(), out.data());
+  gate.expect(four, kRows);
+  gather(four, ids.data(), ids.size(), out.data(), "a batch read by four readers returns");
   check(out == content && gate.most == 4 && four.stats().readers == 4, "without io_depth four reads are in flight");
+  check(gate.late == kRows - 4, "with four readers the other eight pages wait for a reader to free: " +
+                                    std::to_string(gate.late) + " late");
 }
 
 // A reader the pool cannot start (its page or its thread cannot be had) fails no batch and leaves none behind: where
