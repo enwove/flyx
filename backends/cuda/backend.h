@@ -883,7 +883,10 @@ struct ModelAllocations {
   flyx::cuda::DeviceArena arena;
   std::unordered_map<void*, size_t> carved;
   std::vector<void*> host_allocs;
-  size_t bytes = 0, host_bytes = 0, pinned_bytes = 0;
+  size_t bytes = 0, host_bytes = 0;
+  // Written by the model's own load and residency moves (one at a time: bind, or under the pages' lock), read by
+  // another model's load estimate at any time (open_models_pinned): atomic, never a torn or racing read.
+  std::atomic<size_t> pinned_bytes{0};
   ~ModelAllocations() {
     for (const auto& entry : allocs) cudaFree(entry.first);
     for (void* p : host_allocs) cudaFreeHost(p);
