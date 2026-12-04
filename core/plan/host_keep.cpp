@@ -203,7 +203,17 @@ bool observe_open(HostKeepProfile* profile, const os::HostMemory& before_open, c
   const bool proc_includes_pinned = offloaded_pinned_bytes > 0 && proc_delta >= offloaded_pinned_bytes / 2;
   const uint64_t planned_open_in_proc =
       sat_add(offloaded_pageable_bytes, proc_includes_pinned ? offloaded_pinned_bytes : 0);
-  const uint64_t open_runtime = sat_sub(proc_delta, planned_open_in_proc);
+  uint64_t open_runtime = sat_sub(proc_delta, planned_open_in_proc);
+  // The counters can hold the pinned weights in part: Windows shows some of a process's page-locked pages in its
+  // shared working set (Qwen4-35B UD-Q5_K_XL on an RTX 5070 Ti: 4.58 of 13.77 GB pinned there, under the half the test
+  // above takes for all of them), and that part was booked as runtime, 4.5 GB the K/V's host budget then kept back on
+  // every later fit.  Whatever the counters show, the open's runtime took no more than the machine lost past the
+  // weights it placed in host memory.
+  if (before_open.host_available > 0 && after_open.host_available > 0) {
+    const uint64_t avail_drop = sat_sub(before_open.host_available, after_open.host_available);
+    open_runtime =
+        std::min(open_runtime, sat_sub(avail_drop, sat_add(offloaded_pinned_bytes, offloaded_pageable_bytes)));
+  }
   profile->attempt_open_growth = open_runtime;
   profile->attempt_lower_growth = 0;
   profile->load_runtime_growth = std::max(profile->load_runtime_growth, open_runtime);
