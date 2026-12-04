@@ -407,10 +407,13 @@ void write_pass_compute(const std::string& dir, const std::string& key, const pl
 
 // The drafter-free load's answer (Engine::PlainLoad), kept between loads beside the pass-compute records: what a
 // drafted or lookup load of a QSA MoE model needs of plain decoding's own load (its QSA K/V store, its experts'
-// arithmetic), and the free GPU and host memory a later load takes it at.  Below the free memory it was measured at,
-// as far as what its placement left unused beside the sessions it planned: that placement still fits, the same
-// answer.  Above it, GPU memory only where plain decoding read every QSA position exactly (more room keeps them on the
-// GPU; where it rounded the ones it kept in host memory, more room could hold them); host memory not at all.
+// arithmetic), and the free GPU and host memory a later load takes it at.  A drafted load copies the store (rounded:
+// qsa_host=1, else qsa_host_store=exact) and, where the experts' arithmetic is not the CPU's, only that: the expert
+// count then names the split in messages (ExpertArithmetic::matches), and a record of CPU arithmetic is never taken.
+// The bounds rest on the placement premise: where plain decoding's placement (its weights and workspace) still fits
+// beside its session, it is the placement plain decoding makes, so the store follows the session's layout alone.  How
+// far that reaches is the backend's own pricing of the session (seq_size) against what the placement left
+// (plain_probe_bounds).
 struct PlainProbeRecord {
   bool rounded_qsa = false;
   int experts = -1;  // -1: the load reported no expert arithmetic
@@ -1460,6 +1463,94 @@ bool Engine::load_with_expert_fit(const std::string& path, const EngineOptions& 
   return load_impl(path, again, err, session_limit, /*warn_deprecated=*/false, plain_load, expert_fit);
 }
 
+// Where this drafter-free load's answer holds (PlainProbeRecord).  The answer is the QSA store's rounding (qsa_rounds)
+// and the experts' arithmetic; a drafted load copies the count only with the CPU's arithmetic, whose record is never
+// taken.  A rounded store reads every position past the sink rounded wherever it lies (layers.cpp: qsa_prepare), so
+// the store follows whether the session keeps any position in host memory, not how many; a store that never rounds
+// here (qsa_auto_rounded_sink_ 0: an exact store, FP8 K/V, or the options) follows no placement at all.  The bounds
+// take the placement premise (the record's) with the backend's own prices of one session at the context placed:
+// further sessions take what it leaves and change neither its layout's rounding nor the weights.
+//   GPU, down: to where the session still fits beside the placement with every position in host memory (seq_size,
+//     its copies there too), where no split takes the CPU's arithmetic (a placement made at less memory may hold
+//     fewer experts: any split's tokens are then the store's); else to where it fits as placed.
+//   GPU, up: a rounded store to just short of the room for every position on the GPU (one byte more, it could keep
+//     them all there and read them exactly); a store that never rounds, without end.
+//   Host: the host room beside what the load holds and that session's host part, down; up without end where no split
+//     takes the CPU's arithmetic (more host memory only lengthens a context the GPU cannot hold), else as far as down.
+// Elsewhere (auto's cold-expert path chosen from this machine's measured rates, which no free memory bounds; a store
+// that reads every position exactly because the GPU holds them all, where less room would round; a session the backend
+// does not price) every session the load plans, as many as the caller allows (where it sets none, the most a load
+// plans), and a rounded store not past the free memory it was measured at.
+Engine::MemoryBounds Engine::plain_probe_bounds(uint64_t ram_now, int session_limit) const {
+  auto times = [](uint64_t n, uint64_t bytes) { return bytes && n > UINT64_MAX / bytes ? UINT64_MAX : n * bytes; };
+  auto past = [](uint64_t a, uint64_t b) { return a - std::min(a, b); };
+  auto plus = [](uint64_t a, uint64_t b) { return a > UINT64_MAX - b ? UINT64_MAX : a + b; };
+  const plan::Budget& b = budget_;
+  // The free GPU memory the placement was made at: the open's own report (its budget and the reserve beside it,
+  // init_device_budget), not the device's probe before it, which another program's memory freed in between leaves
+  // stale (Qwen4-35B UD-IQ4_XS: a probe at 1.6 GB, 163 experts placed at 15 GB, bounds from 1.34 GB).
+  const uint64_t vram_then = ledger_.budget() ? ledger_.budget() + b.device_reserve : device_.mem_free;
+  const bool rounded = qsa_rounds(kv_layout());
+  const bool never_rounds = qsa_auto_rounded_sink_ == 0;
+  // The estimate at a split (-1: the load's own) with the options the load fitted at.
+  auto estimate_at = [&](int experts, flyx_load_estimate* out) {
+    *out = {};
+    if (!api_->estimate_load || !model_) return false;
+    flyx_open_options o = loaded_open_;
+    o.options = loaded_open_text_.c_str();
+    if (experts >= 0) o.gpu_experts_plus_one = flyx_encode_cap(experts);
+    return api_->estimate_load(&model_->desc(), &o, device_.mem_free, device_.mem_total, out) == 0;
+  };
+  flyx_load_estimate own{};
+  const bool estimated = estimate_at(-1, &own);
+  const int experts = estimated ? own.experts_per_layer : 0;
+  // Auto's path chosen from the machine's rates wherever a split leaves experts cold: the estimate reports the rates it
+  // chose by (flyx_load_estimate::link_rate, cold_dot_rate), at one expert fewer than every one.
+  bool by_rates = !estimated;
+  if (estimated && experts > 0) {
+    flyx_load_estimate cold{};
+    by_rates = !estimate_at(experts - 1, &cold) || cold.link_rate > 0 || cold.cold_dot_rate > 0;
+  }
+  // Whether any split takes the CPU's arithmetic: a mapping past the pinned budget or under the driver's granularity
+  // falls back to it (offload_plan.cpp), and fewer resident experts only add host pages, so none does where neither one
+  // resident expert nor none does.  Asked while this load holds its own pins, which a load at another free memory need
+  // not: a narrower answer, never a wider one.
+  bool cpu_reachable = by_rates;
+  for (const int at : {0, 1})
+    if (!cpu_reachable && at < experts) {
+      flyx_load_estimate e{};
+      cpu_reachable = !estimate_at(at, &e) || e.cpu_experts != 0;
+    }
+  const flyx_seq_layout& l = kv_layout();
+  const flyx_seq_layout least_l{l.max_ctx, 0, l.method, l.method_arg, INT32_MAX, l.strata_from};
+  const flyx_seq_layout whole_l{l.max_ctx, l.max_ctx, l.method, l.method_arg, INT32_MAX, l.strata_from};
+  flyx_seq_size least{}, whole{};
+  const bool sized = api_->seq_size && bm_ && api_->seq_size(bm_, &least_l, &least) == 0 &&
+                     api_->seq_size(bm_, &whole_l, &whole) == 0;
+  const uint64_t room = b.sessions_room;
+  MemoryBounds out;
+  if (!by_rates && sized && (rounded || never_rounds)) {
+    const bool down_to_least = !cpu_reachable && plus(host_in_use(), least.host) <= host_room();
+    const flyx_seq_size& kept = down_to_least ? least : full_session_.size;
+    out.vram_lo = past(vram_then, past(room, kept.device));
+    out.vram_hi = never_rounds         ? UINT64_MAX
+                  : whole.device > room ? plus(vram_then, whole.device - room - 1)
+                                        : vram_then;  // held in host memory with room for all: the options' choice
+    const uint64_t ram_slack = past(host_room(), plus(host_in_use(), kept.host));
+    out.ram_lo = past(ram_now, ram_slack);
+    out.ram_hi = cpu_reachable ? plus(ram_now, ram_slack) : UINT64_MAX;
+    return out;
+  }
+  const uint64_t planned =
+      session_limit > 0 ? uint64_t(session_limit) : uint64_t(std::max(kDefaultSessions, kOffloadDefaultSessions));
+  const uint64_t ram_slack = past(host_room(), plus(host_in_use(), times(planned, full_session_.size.host)));
+  out.vram_lo = past(vram_then, past(room, times(planned, b.session_bytes)));
+  out.vram_hi = rounded ? vram_then : UINT64_MAX;
+  out.ram_lo = past(ram_now, ram_slack);
+  out.ram_hi = plus(ram_now, ram_slack);
+  return out;
+}
+
 void Engine::measure_link_rate() {
   if (link_rate_probed_ || !api_ || !api_->link_rate) return;
   link_rate_probed_ = true;
@@ -1971,7 +2062,10 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     uint64_t weights = 0;
     for (int i = 0; i < target.desc().n_weights; ++i)
       if (const auto* w = target.desc().weights[i].t) weights += w->nbytes;
-    roomy_ = device_.mem_free >= weights && device_.mem_free - weights >= 32000000000ull;
+    constexpr uint64_t kRoomyBytes = 32000000000ull;  // free beside the text weights: roomy()
+    roomy_ = device_.mem_free >= weights && device_.mem_free - weights >= kRoomyBytes;
+    // The K/V's precision follows the free memory (binary16 only where roomy, else FP8): the plain-probe record's bounds.
+    const bool kv_by_room = opt_.kv == FLYX_KV_DEFAULT && target.kv_fp8_by_default();
     if (opt_.kv == FLYX_KV_DEFAULT)
       opt_.kv = roomy() || !target.kv_fp8_by_default() ? FLYX_KV_16 : FLYX_KV_FP8;
     const auto qsa_host = interfaces::backend_opt_get(clean_backend_opts, "qsa_host");
@@ -2017,7 +2111,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         if (interfaces::strata_cache_enabled(probe_dir, clean_backend_opts)) {
           plain_load.cache_dir = probe_dir;
           plain_load.cache_key =
-              "flyx plain probe 2|files " + std::to_string(files_id_) + "|backend " +
+              "flyx plain probe 3|files " + std::to_string(files_id_) + "|backend " +
               sanitize_key_field(backend_name_) + "|device " + sanitize_key_field(device_.name) + " " +
               std::to_string(device_.mem_total) + " sm " + std::to_string(device_.sm_major) + "." +
               std::to_string(device_.sm_minor) + " sms " + std::to_string(device_.sm_count) + "|driver " +
@@ -2027,6 +2121,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
               "|load " + load_options_key(target_options) + "|opened " + sanitize_key_field(clean_backend_opts);
         }
         const uint64_t ram_now = os::host_memory().available;
+        auto range = [](uint64_t lo, uint64_t hi) {
+          return "from " + gb(lo) + (hi == UINT64_MAX ? std::string(" up") : " to " + gb(hi));
+        };
         std::optional<PlainProbeRecord> kept;
         if (!plain_load.no_cache) kept = read_plain_probe(plain_load.cache_dir, plain_load.cache_key);
         if (kept && !kept->cpu_arithmetic && kept->holds(device_.mem_free, ram_now)) {
@@ -2035,46 +2132,50 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           plain_load.probed = plain_load.cached = true;
           if (opt_.verbose)
             log::info("flyx: plain decoding's load from this machine's record (%s, QSA K/V %s; %s GPU memory free, "
-                      "the record's from %s%s%s; %s host memory free, the record's from %s to %s): the target is not "
-                      "loaded alone first",
+                      "the record's %s; %s host memory free, the record's %s): the target is not loaded alone first",
                       kept->experts >= 0 ? (std::to_string(kept->experts) + " resident experts a layer").c_str()
                                          : "its experts",
                       kept->rounded_qsa ? "rounded in host memory" : "exact", gb(device_.mem_free).c_str(),
-                      gb(kept->vram_lo).c_str(), kept->vram_hi == UINT64_MAX ? " up" : " to ",
-                      kept->vram_hi == UINT64_MAX ? "" : gb(kept->vram_hi).c_str(), gb(ram_now).c_str(),
-                      gb(kept->ram_lo).c_str(), gb(kept->ram_hi).c_str());
+                      range(kept->vram_lo, kept->vram_hi).c_str(), gb(ram_now).c_str(),
+                      range(kept->ram_lo, kept->ram_hi).c_str());
         } else {
+          if (kept && opt_.verbose)
+            log::info("flyx: this machine's record of plain decoding's load does not hold here (%s; %s GPU memory free, "
+                      "the record's %s; %s host memory free, the record's %s): the target loads alone first",
+                      kept->cpu_arithmetic ? "the CPU's arithmetic" : "free memory past its bounds",
+                      gb(device_.mem_free).c_str(), range(kept->vram_lo, kept->vram_hi).c_str(), gb(ram_now).c_str(),
+                      range(kept->ram_lo, kept->ram_hi).c_str());
           Engine target_engine;
           if (!target_engine.load_with_expert_fit(path, target_options, err, session_limit, &plain_load.experts))
             return false;
           plain_load.rounded_qsa = target_engine.qsa_rounds(target_engine.kv_layout());
           plain_load.probed = true;
-          // What plain decoding's placement left unused beside every session it plans (as many as the caller allows;
-          // where it sets none, the most a load plans): of the sessions' room, and of the host room beside what the
-          // load holds there.
-          const plan::Budget& b = target_engine.budget_;
-          const uint64_t planned =
-              session_limit > 0 ? uint64_t(session_limit) : uint64_t(std::max(kDefaultSessions, kOffloadDefaultSessions));
-          auto times = [](uint64_t n, uint64_t bytes) { return bytes && n > UINT64_MAX / bytes ? UINT64_MAX : n * bytes; };
-          auto past = [](uint64_t a, uint64_t b) { return a - std::min(a, b); };
-          const uint64_t vram_slack = past(b.sessions_room, times(planned, b.session_bytes));
-          const uint64_t host_held = target_engine.host_in_use() + times(planned, target_engine.full_session_.size.host);
-          const uint64_t ram_slack = past(target_engine.host_room(), host_held);
-          // The free GPU memory the placement was made at: the open's own report (its budget and the reserve beside
-          // it, init_device_budget), not the device's probe before it, which another program's memory freed in between
-          // leaves stale (Qwen4-35B UD-IQ4_XS: a probe at 1.6 GB, 163 experts placed at 15 GB, bounds from 1.34 GB).
-          const uint64_t vram_then = target_engine.ledger_.budget()
-                                         ? target_engine.ledger_.budget() + b.device_reserve
-                                         : target_engine.device_.mem_free;
           PlainProbeRecord r;
           r.rounded_qsa = plain_load.rounded_qsa;
           r.experts = plain_load.experts ? plain_load.experts->experts : -1;
           r.cpu_arithmetic = plain_load.experts && plain_load.experts->cpu_arithmetic;
-          r.vram_lo = past(vram_then, vram_slack);
-          r.vram_hi = r.rounded_qsa ? vram_then : UINT64_MAX;
-          r.ram_lo = past(ram_now, ram_slack);
-          r.ram_hi = ram_now > UINT64_MAX - ram_slack ? UINT64_MAX : ram_now + ram_slack;
+          const MemoryBounds bounds = target_engine.plain_probe_bounds(ram_now, session_limit);
+          r.vram_lo = bounds.vram_lo;
+          r.vram_hi = bounds.vram_hi;
+          r.ram_lo = bounds.ram_lo;
+          r.ram_hi = bounds.ram_hi;
+          // Where the caller leaves the K/V's precision to the free memory (roomy: binary16, else FP8, whose store never
+          // rounds), the key holds the caller's choice, not the precision: the record holds on the side of the
+          // threshold it was measured on.
+          if (kv_by_room) {
+            const uint64_t roomy_from = weights > UINT64_MAX - kRoomyBytes ? UINT64_MAX : weights + kRoomyBytes;
+            if (target_engine.roomy())
+              r.vram_lo = std::max(r.vram_lo, roomy_from);
+            else
+              r.vram_hi = std::min(r.vram_hi, roomy_from - 1);
+          }
           plain_load.record = plain_probe_text(plain_load.cache_key, r);
+          if (opt_.verbose)
+            log::info("flyx: plain decoding's load recorded (%s, QSA K/V %s, the %s arithmetic): it holds at GPU memory "
+                      "free %s and host memory free %s",
+                      r.experts >= 0 ? (std::to_string(r.experts) + " resident experts a layer").c_str() : "its experts",
+                      r.rounded_qsa ? "rounded in host memory" : "exact", r.cpu_arithmetic ? "CPU's" : "GPU's",
+                      range(r.vram_lo, r.vram_hi).c_str(), range(r.ram_lo, r.ram_hi).c_str());
         }
       }
       if (rounds) {
@@ -5561,6 +5662,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       (budget_.layout.copy_host > 0 && full_session_.size.copies > 0)) {
     measure_link_rate();
   }
+  loaded_open_ = make_open_options(*model_);
+  loaded_open_text_ = clean_backend_opts;
+  loaded_open_.options = nullptr;
   setup_request_plans(loaded_tiers, resident_experts, fit_experts, plan_switch, make_open_options(*model_),
                       opened_options, session_limit);
   {

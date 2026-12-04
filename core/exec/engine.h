@@ -782,6 +782,12 @@ class Engine {
     // fails leaves no record to fail with again).
     std::string record;
   };
+  // The free GPU and host memory a loaded drafter-free load's answer holds at (engine.cpp's PlainProbeRecord), from its
+  // own placement; ram_now: the available host memory the caller measured before the load.
+  struct MemoryBounds {
+    uint64_t vram_lo = 0, vram_hi = 0, ram_lo = 0, ram_hi = 0;
+  };
+  MemoryBounds plain_probe_bounds(uint64_t ram_now, int session_limit) const;
   // The target-only QSA probe also returns the expert arithmetic of the load it kept.
   bool load_with_expert_fit(const std::string& path, const EngineOptions& opt, std::string* err, int session_limit,
                             std::optional<ExpertArithmetic>* expert_fit);
@@ -911,6 +917,10 @@ class Engine {
   plan::SessionPlan full_session_;
   uint64_t session_bill_epoch_ = 0;
   int qsa_auto_rounded_sink_ = 0;
+  // The open options the load's estimates took once it fitted (make_open_options; their backend options apart, the
+  // pointer set where they are used): what is asked of its placement after the load (the plain-probe record's bounds).
+  flyx_open_options loaded_open_{};
+  std::string loaded_open_text_;
   bool qsa_rounds(const flyx_seq_layout& l) const {
     return qsa_auto_rounded_sink_ > 0 && l.max_ctx > qsa_auto_rounded_sink_ && l.device_positions < l.max_ctx;
   }
