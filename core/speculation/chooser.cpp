@@ -126,7 +126,7 @@ double RoundChooser::Priced::unscaled(size_t round, int context) const {
 
 double RoundChooser::Priced::cost(size_t round, int context) const {
   const int d = (*drafters)[round];
-  const bool chain = d >= 0 && !(trunks && (*trunks)[round] != 0);
+  const bool chain = !shared && d >= 0 && !(trunks && (*trunks)[round] != 0);
   return unscaled(round, context) * (chain && size_t(d) < scale.size() ? scale[size_t(d)] : 1.0);
 }
 

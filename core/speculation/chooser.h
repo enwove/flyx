@@ -161,8 +161,12 @@ class RoundChooser {
     spec_.restart();
   }
   // The session's rounds go out with other sessions' (the scheduler's rounds of several sessions) or alone again: a
-  // drafter whose rounds run alone (DV) does not draft meanwhile (SpecController::batched).
-  void batched(bool on) { spec_.batched(on); }
+  // drafter whose rounds run alone (DV) does not draft meanwhile (SpecController::batched), and the session's rounds
+  // are priced at the engine's costs, without what its own clock measured alone (Priced).
+  void batched(bool on) {
+    spec_.batched(on);
+    priced_.shared = on;
+  }
 
  private:
   // Whether a round may be looked up at this context: lookup is on and not
@@ -245,10 +249,14 @@ class RoundChooser {
   // (SpecController::kAcceptKeep), 1 counting as SpecController::kPrior rounds, a reading clipped to within
   // RoundCosts::kClip of the ratio (a stall now and then).  Rounds the clock does not time (several sessions' rounds
   // together, the first after a prefill) teach nothing; plain decoding's, lookup's and trees' costs are the engine's.
+  // The ratio is the session's reading of its rounds alone on the device.  Among several sessions' rounds (`shared`,
+  // batched()) the clock times none, so a ratio could be neither checked nor corrected there, and a session's drafts
+  // cost a batch what any other session's do: every round is priced at the engine's costs.
   class Priced final : public RoundCostModel {
    public:
     double cost(size_t round, int context) const override;
     double unscaled(size_t round, int context) const;  // the engine's (or the load's) cost
+    bool shared = false;                                // the session's rounds go out among other sessions'
     const RoundCostModel* engine = nullptr;           // null: the load's timings below
     const std::vector<double>* load = nullptr;
     const std::vector<double>* per_token = nullptr;

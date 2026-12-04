@@ -1420,6 +1420,46 @@ int main() {
     const int pays = run(3, 3, 28.0, 400, 300, &late);
     check(pays == 400, "adaptive rounds of 4 tokens in 28 ms (priced at 22.8): the adaptive round every round (" +
                            std::to_string(pays) + " of 400)");
+    // Among other sessions' rounds (batched()) the clock times none of the session's rounds and every session's
+    // drafts cost the batch the same: the session whose adaptive rounds took 29 ms alone is priced there at the
+    // engine's costs (its candidates' and its controller's choice: a drafter's round every round, 16.4 ms for one
+    // draft), as a session that never ran alone is; alone again, at what its clock measured (plain decoding).
+    {
+      RoundChooser rc;
+      rc.configure(&widths, &drafters, &costs, &lk, nullptr, nullptr, &cps);
+      rc.begin(false, true, true);
+      std::vector<int32_t> text = range(1, 30000);
+      int k = 0;
+      auto drafted = [&](int n, bool timed) {  // n rounds as the chooser names them: how many drafted
+        int count = 0;
+        for (int i = 0; i < n; ++i) {
+          const RoundChoice r = rc.next(text, 0);
+          const int accepted = r.drafter >= 0 && k++ % 3 < 2 ? 1 : 0;
+          count += r.drafter >= 0;
+          for (int t = 0; t <= accepted; ++t) text.push_back(7);
+          rc.result(r, true, accepted, text, 0, true, 0, r.adaptive ? 1 : -1, nullptr, nullptr,
+                    !timed ? 0.0 : r.adaptive ? 29.0 : r.drafter < 0 ? 12.7 : 0.0);
+        }
+        return count;
+      };
+      drafted(100, true);
+      const int alone = drafted(96, true);
+      rc.batched(true);
+      std::vector<RoundCandidate> cands;
+      rc.candidates(text, 0, &cands);
+      bool engine_priced = !cands.empty();
+      for (const RoundCandidate& c : cands)
+        if (c.choice.drafter == 0 && !c.choice.adaptive)
+          engine_priced = engine_priced && std::abs(c.solo_ms - costs[c.choice.index]) < 1e-9;
+      const int shared = drafted(96, false);
+      rc.batched(false);
+      const int again = drafted(96, true);
+      check(alone <= 96 / SpecController::kProbe + 2 && engine_priced && shared == 96 &&
+                again <= 96 / SpecController::kProbe + 2,
+            "  the same session among other sessions' rounds: priced at the engine's costs, a drafter's round every "
+            "round (" + std::to_string(shared) + " of 96; alone before " + std::to_string(alone) + ", alone after " +
+                std::to_string(again) + ")");
+    }
   }
 
   return flyx::test::finish("chooser_test");
