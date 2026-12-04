@@ -24,6 +24,13 @@ FLASH_NEXT_SHARDS = (
     ("Qwen3.8-Flash-Next-UD-IQ1_S-00003-of-00003.gguf",
      "05716382c280d999b81afff92b2d527fadbfd926ac225ffdc273f2d1d13331c6"),
 )
+# unsloth/Qwen4-35B-A3B-GGUF revision 85a51187: the experts' file and its n-gram table's file.
+QWEN4_35B_SHARDS = (
+    ("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+     "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8"),
+    ("Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+     "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"),
+)
 
 
 def write_corpus(path):
@@ -44,6 +51,13 @@ def write_corpus(path):
 def file_hash(path):
     with path.open("rb") as f:
         return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def check_shards(parser, model, shards, what):
+    for name, expected in shards:
+        shard = model if name == shards[0][0] else model.with_name(name)
+        if not shard.is_file() or file_hash(shard) != expected:
+            parser.error(f"GGUF shard missing or SHA-256 differs from pinned {what} file: {shard}")
 
 
 def export(profile, router_log, output, expected_layers, expected_experts):
@@ -82,7 +96,7 @@ def export(profile, router_log, output, expected_layers, expected_experts):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--preset", choices=("inkling2", "flash-next"), default="inkling2")
+    parser.add_argument("--preset", choices=("inkling2", "flash-next", "qwen4-35b"), default="inkling2")
     for arg in ("flyx", "model", "output"):
         parser.add_argument("--" + arg, type=Path, required=True)
     parser.add_argument("--drafter", type=Path)
@@ -96,13 +110,16 @@ def main():
         expected_layers, expected_experts = 24, 128
         extra = ["--width", "3", "--drafter", "dspark", "--drafter-file", args.drafter.resolve(),
                  "--gpu-experts", "71"]
-    else:
-        for name, expected in FLASH_NEXT_SHARDS:
-            shard = args.model if name == FLASH_NEXT_SHARDS[0][0] else args.model.with_name(name)
-            if not shard.is_file() or file_hash(shard) != expected:
-                parser.error(f"GGUF shard missing or SHA-256 differs from pinned Flash-Next file: {shard}")
+    elif args.preset == "flash-next":
+        check_shards(parser, args.model, FLASH_NEXT_SHARDS, "Flash-Next")
         expected_layers, expected_experts = 48, 512
         extra = ["--no-spec", "--no-vision", "--gpu-experts", "148"]
+    else:
+        check_shards(parser, args.model, QWEN4_35B_SHARDS, "Qwen4-35B-A3B")
+        # 40 layers and the file's own MTP layer: the default load keeps MTP beside offloaded experts, and the backend
+        # takes the shipped prior only where every offloaded layer has one.
+        expected_layers, expected_experts = 41, 256
+        extra = ["--drafter", "mtp", "--width", "3", "--no-vision", "--gpu-experts", "128"]
 
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
