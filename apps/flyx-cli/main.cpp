@@ -1055,6 +1055,7 @@ int run_command(int argc, char** argv) {
   if (argc >= 2 && std::strcmp(argv[1], "monitor") == 0) return flyx::monitor::run(argc, argv);
   if (argc >= 2 && std::strcmp(argv[1], "pack") == 0) return flyx::pack::run(argc, argv);
   Args a = parse(argc, argv);
+  if (!writes_no_input(a)) return 1;  // the files named here, before a Hub model is fetched; again for what it adds
   {  // a Hugging Face name: its files fetched; the drafters only for the commands that draft
     std::string err;
     const bool engine = a.cmd == "run" || a.cmd == "chat" || a.cmd == "bench";

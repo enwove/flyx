@@ -19,8 +19,9 @@ env = {k: v for k, v in os.environ.items() if not k.upper().startswith("FLYX_")}
 env["FLYX_BACKEND_DIR"] = str(exe.parent)
 
 
-def run(*args):
-    r = subprocess.run([exe, *args], env=env, capture_output=True, timeout=60, stdin=subprocess.DEVNULL)
+def run(*args, extra_env=None):
+    r = subprocess.run([exe, *args], env={**env, **(extra_env or {})}, capture_output=True, timeout=60,
+                       stdin=subprocess.DEVNULL)
     return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
 
 
@@ -90,6 +91,11 @@ with tempfile.TemporaryDirectory(prefix="flyx-cli-outputs-") as tmp:
         rc, out, err = run(*args, "--backend", "cpu_ref")
         assert rc == 1 and "a file this command reads" in err and str(out_path) in err, (args, rc, out, err)
         assert input_path.read_bytes() == before, (args, "the input changed")
+    # A Hub model's own files are known once it is fetched; one named on the command line is refused before that.
+    offline = {"HF_HUB_OFFLINE": "1", "HF_HUB_CACHE": str(tmp / "hub"), "HF_HOME": str(tmp / "hf")}
+    rc, out, err = run("run", "acme/tiny-GGUF", "-f", prompt, "--rounds", prompt, "-n", "1", "--backend", "cpu_ref",
+                       extra_env=offline)
+    assert rc == 1 and "a file this command reads" in err and "HF_HUB_OFFLINE" not in err, (rc, out, err)
     rc, out, err = run("bench", copy, "--backend", "cpu_ref", "-n", "1", "--json", tmp / "record.json")
     assert rc == 0 and json.loads((tmp / "record.json").read_text(encoding="utf-8"))["model"], (rc, out, err)
 print("usage: ok")

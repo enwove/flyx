@@ -192,8 +192,9 @@ struct BlobTransfer {
       meter->done -= at - a;  // what this attempt counted
       if (!werr.empty()) return fail(werr);
       if (ignored_range)
-        return fail(file.path + ": the server answered a request for part of it with the whole file: it does not "
-                    "serve ranges, which a file of more than " + std::to_string(kPiece >> 20) + " MB is fetched in");
+        return fail(file.path + ": the server answered a request for part of it with status 200, not 206: a mirror "
+                    "that does not serve ranges, which a file of more than " + std::to_string(kPiece >> 20) +
+                    " MB is fetched in, or a page put in its place (a network's sign-in page)");
       if (to_storage && got && (status == 401 || status == 403 || status == 410)) {  // the signature ran out
         direct_ok = false;
         --attempt;
