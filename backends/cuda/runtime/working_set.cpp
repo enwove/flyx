@@ -22,26 +22,45 @@ namespace flyx::cuda {
 #if defined(_WIN32)
 constexpr bool kTrimsPages = true;
 
+namespace {
+// The allocation holding an address (for a file, its whole view), read from the address space's tree alone.
+// VirtualQuery would say the same of a view, but it finds where a region ends by walking its page table entries up to
+// there: 13 to 25 ns for each page the process has touched, some 0.1 s a call near the start of a 20 GB GGUF's view,
+// for each of a load's thousands of tensors.  Windows 10 1607 and later; looked up at run time, as kernel32.lib does
+// not import it.  Without it ranges stay in the working set until its release.
+using QueryRegion = decltype(&QueryVirtualMemoryInformation);
+QueryRegion query_region() {
+  static const QueryRegion f = [] {
+    const HMODULE m = GetModuleHandleW(L"kernelbase.dll");
+    return m ? reinterpret_cast<QueryRegion>(GetProcAddress(m, "QueryVirtualMemoryInformation")) : nullptr;
+  }();
+  return f;
+}
+}  // namespace
+
 size_t trim_mapped_pages(const void* p, size_t bytes) {
   static const uintptr_t page = [] {
     SYSTEM_INFO si{};
     GetSystemInfo(&si);
     return uintptr_t(si.dwPageSize);
   }();
+  const QueryRegion query = query_region();
   const uintptr_t at = reinterpret_cast<uintptr_t>(p);
-  if (!p || bytes == 0 || at > UINTPTR_MAX - page) return 0;
+  if (!query || !p || bytes == 0 || at > UINTPTR_MAX - page) return 0;
   uintptr_t begin = (at + page - 1) / page * page;
   const uintptr_t end = (bytes > UINTPTR_MAX - at ? UINTPTR_MAX : at + bytes) / page * page;
   size_t trimmed = 0;
   while (begin < end) {
-    MEMORY_BASIC_INFORMATION r{};
-    if (!VirtualQuery(reinterpret_cast<const void*>(begin), &r, sizeof(r))) break;
-    const uintptr_t stop = std::min(end, reinterpret_cast<uintptr_t>(r.BaseAddress) + r.RegionSize);
+    WIN32_MEMORY_REGION_INFORMATION r{};
+    if (!query(GetCurrentProcess(), reinterpret_cast<const void*>(begin), MemoryRegionInfo, &r, sizeof(r), nullptr))
+      break;
+    const uintptr_t base = reinterpret_cast<uintptr_t>(r.AllocationBase);
+    const uintptr_t stop = std::min(end, r.RegionSize > UINTPTR_MAX - base ? UINTPTR_MAX : base + r.RegionSize);
     if (stop <= begin) break;
     // A read-only view of a file: its pages are the file's, never written through it, so the working set lets go of
     // them as they are (to the standby list).  On pages no VirtualLock holds VirtualUnlock does that, and fails with
     // ERROR_NOT_LOCKED.
-    if (r.State == MEM_COMMIT && r.Type == MEM_MAPPED && (r.Protect & 0xFF) == PAGE_READONLY) {
+    if (r.MappedDataFile && (r.AllocationProtect & 0xFF) == PAGE_READONLY) {
       VirtualUnlock(reinterpret_cast<void*>(begin), size_t(stop - begin));
       trimmed += size_t(stop - begin);
     }

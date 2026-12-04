@@ -17,9 +17,10 @@
 
 namespace flyx::cuda {
 
-// Takes the whole pages inside [p, p + bytes) that belong to a file mapping (Windows: committed MEM_MAPPED pages) out
-// of this process's working set, and returns their bytes.  Pages the range covers in part, private memory (the heap,
-// page-locked buffers) and an image's pages stay as they are; elsewhere it does nothing and returns 0.
+// Takes the whole pages inside [p, p + bytes) that belong to a read-only view of a file (Windows) out of this
+// process's working set, and returns their bytes.  Pages the range covers in part, private memory (the heap,
+// page-locked buffers) and an image's pages stay as they are; elsewhere it does nothing and returns 0.  Its cost goes
+// with the pages it takes out, not with the view's size.
 size_t trim_mapped_pages(const void* p, size_t bytes);
 
 // trim_mapped_pages on a thread of its own, in the order given, so that a load's next reads go on while the pages it

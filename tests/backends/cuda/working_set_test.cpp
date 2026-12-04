@@ -2,7 +2,7 @@
 // The file pages a load has copied, out of the process's working set (backends/cuda/runtime/working_set.h).  On
 // Windows, read through QueryWorkingSetEx: trim_mapped_pages takes the whole pages inside a range of a read-only file
 // mapping out of the working set and no other page (not one the range covers in part, not the rest of the view, not
-// the heap's), and the mapping reads the file's bytes after; MappedPageTrimmer does the same on its own thread by
+// the heap's), also where the range runs past the view's end, and the mapping reads the file's bytes after; MappedPageTrimmer does the same on its own thread by
 // finish(), and starts again after it.  Elsewhere both do nothing.
 #include "backends/cuda/runtime/working_set.h"
 #include "core/os/os.h"
@@ -98,6 +98,10 @@ void test_mapping(const std::filesystem::path& path) {
         "pages 1 to 9 leave the working set; 0 and 10, which the range covers in part, and the rest stay");
   check(std::memcmp(data, content.data(), bytes) == 0, "the mapping reads the file's bytes after");
   check(resident(data, kPages, page) == std::vector<bool>(kPages, true), "and its pages are back once read");
+  // From page 60 to 6 pages past the view's end: the view's last 4 pages leave (what lies past the view is not its).
+  check(trim_mapped_pages(data + 60 * page, 10 * page) >= 4 * page, "at least the view's 4 pages inside the range");
+  check(out_exactly(resident(data, kPages, page), 60, kPages), "pages 60 to 63 leave the working set, the rest stay");
+  touch(data, kPages, page);
 
   std::vector<uint8_t> heap(16 * page + page, 1);
   uint8_t* aligned = heap.data() + (page - reinterpret_cast<uintptr_t>(heap.data()) % page) % page;
