@@ -5,7 +5,9 @@
 #include <algorithm>
 #include <condition_variable>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
+#include <cstdio>
 #include <exception>
 #include <string>
 #include <thread>
@@ -13,6 +15,7 @@
 
 #include "backends/common/snapshot_format.h"
 #include "backends/cuda/backend.h"
+#include "backends/cuda/runtime/fault_repro.h"
 #include "backends/cuda/regions/layers.h"
 #include "backends/cuda/runtime/host_link.h"
 #include "backends/cuda/runtime/ple_io.h"
@@ -2228,6 +2231,15 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
 
 int launch(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
   if (const int rc = validate_round(p, s, g)) return rc;
+  if (const char* e = std::getenv("FLYX_CUDA_FAULT_LOOKUP"); e && !p->nodes.empty() && p->nodes[0].kind == FLYX_NODE_GIVEN) {
+    static std::once_flag once;
+    std::call_once(once, [&] {
+      cudaStreamCreateWithFlags(&g_fault_stream, cudaStreamNonBlocking);
+      g_fault_countdown.store(std::atoi(e));
+      std::fprintf(stderr, "flyx-cuda: REPRO fault armed at dependent launch %d of the first lookup round
+", std::atoi(e));
+    });
+  }
   return submit_round(p, s, g);
 }
 

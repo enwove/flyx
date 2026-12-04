@@ -11,9 +11,13 @@
 #include <string>
 
 #include "backends/cuda/kernels/common/device.cuh"
+#include "backends/cuda/runtime/fault_repro.h"
 #include "backends/cuda/kernels/kernels.cuh"
 
 namespace flyx::cuda {
+
+// Repro only (FLYX_CUDA_FAULT_LOOKUP): the launch that faults the context for real.
+static __global__ void k_injected_fault() { *(volatile int*)nullptr = 1; }
 
 inline int ceil_div(int a, int b) { return (a + b - 1) / b; }
 
@@ -125,6 +129,10 @@ void launch_dependent_smem(void (*kernel)(KArgs...), dim3 grid, dim3 block, size
   at.val.programmaticStreamSerializationAllowed = 1;
   cfg.attrs = &at;
   cfg.numAttrs = opts(L).pdl && sm90_or_newer() ? 1 : 0;
+  if (g_fault_countdown.load(std::memory_order_relaxed) >= 0 && g_fault_countdown.fetch_sub(1) == 0) {
+    k_injected_fault<<<1, 1, 0, g_fault_stream>>>();
+    throw std::runtime_error("cudaLaunchKernelEx: out of memory (injected)");
+  }
   const auto err = cudaLaunchKernelEx(&cfg, kernel, static_cast<KArgs>(args)...);
   if (err != cudaSuccess) throw std::runtime_error(std::string("cudaLaunchKernelEx: ") + cudaGetErrorString(err));
 }
