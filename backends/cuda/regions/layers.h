@@ -161,15 +161,24 @@ bool can_stage_lin(const Lin& w, int K, int R, const Launch& L);
 // ahead of the round (launch_batch, before the round's kernels or its graph); bp->seqs and seqs_dev name them.
 // Nothing where the model has none (BatchRounds::seq_dev).
 void seq_tables(BatchRounds& B, BatchPass* bp);
-// The stack of a shared round: the layers a round of several sequences runs on every row at once where run_batch's
-// own row-by-row blocks do not take them, and the drafter beside them.  A stack is one of these, in a file of its
+// The stack of a shared round: the layers a round of several sequences runs on every row at once in one pass of
+// all its rows (SharedRows::all), and the drafter beside them.  A stack's hooks are one of these, in a file of its
 // own: kRelStack (regions/batch_rel.cpp: relative-position attention and MoE blocks with their AttnRes bank, and
 // DSpark), kHcStack (regions/batch_hc.cpp: hyper-connections, and their MTP layer).  shared_stack chooses a model's
-// by what the model needs; run_batch calls the hooks through SharedRows, launch_batch through shares_round, and
-// neither names a stack, so a further stack is one more of these and its line in shared_stack.
+// by what the model needs; run_batch reaches the hooks through SharedRows, launch_batch through shares_round.
+// A stack has more than its hooks, each part where these two have theirs: its line in shared_stack and in
+// serial_batch_model (backend.h: the models whose rounds are never shared); the branch of its layers that takes a
+// round's rows (Pass::batch, regions/layers.cpp) and what the model keeps for it (alloc_batch); in run_batch, its
+// blocks that the chain of blocks runs on SharedRows::all (relative attention and MoE blocks) and its nodes among
+// the rows' (rows_node: the AttnRes bank's and the loop's); in launch_batch, a sequence's rows of its buffers
+// (slice), its tables of a round (seq_tables) and the graph of its rows alone (rows_apart).
 //   shares: whether these sequences' rounds run as one; the rounds that share none run one after the other.  It
-//     runs before launch_batch validates the sequences: a round without its request shares none, and is refused
-//     where the rounds are then validated.
+//     runs before launch_batch validates the sequences.  Given: two sequences or more, each with a plan of its own
+//     model, the first one's model with BatchRounds and no serial_batch_model.  Not checked by then: that a round
+//     has its request (it shares none, and is refused where the rounds are then validated), that the plans are
+//     rounds', that the sequences are one model's and each there once.  It holds a round to what the stack takes
+//     (its rows, its plans' nodes, no tree, adaptive or relaxed round): launch_batch's own checks of these after
+//     it fail no round of a stack, and are what holds a model without one.
 //   before: forward_nodes' steps ahead of node k of the round's plan p: what an earlier node left for a later one
 //     lands, unless node k is the one that takes it.
 //   node: a node of the stack's on every row of the round (false for any other node: run_batch's own blocks, or
@@ -177,9 +186,16 @@ void seq_tables(BatchRounds& B, BatchPass* bp);
 //   drafts: takes sequence i's drafting from its plan's own node, for the stack's drafter (false: the node runs
 //     as it is).
 //   draft: the stack's drafter for those sequences together, each one's drafts what its own node drafts; it marks
-//     in conf the sequences whose drafts it leaves without a probability and margin.
+//     in conf the sequences whose drafts it leaves without a probability and margin, for the accept of a whole
+//     round.  A round whose rows run apart (launch_batch, by rows_apart) is three calls of run_batch, and its
+//     accept sees no mark of its drafting: the drafter of a stack with such rounds leaves every draft's probability
+//     and margin (rel_draft).
 //   context: the stack's drafter's context node, `at` nodes past the plans' targets' first, for the round's
 //     sequences (false for any other node).
+// before is also where a stack tells its layers the block after node k (Pass::next_block, next_fused, next_moe:
+// hc_before, for what a layer stages for the next one; rel_before tells none).  No hook follows the last node:
+// forward_nodes' steps after a pass's nodes (the joins of its side streams, what is still pending, its stages'
+// ends) have no place in a shared round, whose layers leave nothing for them.
 struct SharedRows;
 struct SharedStack {
   bool (*shares)(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens, int n);
@@ -197,11 +213,12 @@ const SharedStack* shared_stack(const flyx_bmodel* m);
 // Whether these sequences' rounds run as one: the model's stack says (SharedStack::shares); without a stack,
 // run_batch's own blocks take any rounds launch_batch validates.
 bool shares_round(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens, int n);
-// The round's rows all together, for run_batch: the pass its row-by-row layers take (all: every row, Pass::batch
-// set) and the model's stack with what it keeps through the round: the residual's state between the nodes as a
-// sequence's own pass keeps it (forward_nodes' ResState), the drafter the round's drafting sequences share and
-// those sequences.  before, node, drafts, draft and context are the stack's hooks; without a stack each does
-// nothing, and says false.
+// The round's rows all together, for a call of run_batch (a whole round, or one of the three parts of a round whose
+// rows run apart: each part has its own, and none sees what another kept): the pass its row-by-row layers take
+// (all: every row, Pass::batch set) and the model's stack with what it keeps through the call: the residual's
+// state between the nodes as a sequence's own pass keeps it (forward_nodes' ResState), the drafter the round's
+// drafting sequences share and those sequences.  before, node, drafts, draft and context are the stack's hooks;
+// without a stack each does nothing, and says false.
 struct SharedRows {
   explicit SharedRows(const BatchPass& bp);
   SharedRows(const SharedRows&) = delete;
