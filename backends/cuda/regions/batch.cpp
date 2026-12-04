@@ -445,27 +445,6 @@ bool rows_node(const flyx_node& n) {
          n.kind == FLYX_NODE_LOOP_PRELUDE || n.kind == FLYX_NODE_LOOP_NEXT || n.kind == FLYX_NODE_RES_MIX;
 }
 
-const SharedStack* shared_stack(const flyx_bmodel* m) {
-  if (m->need.max_bank > 0) return &kRelStack;
-  if (m->need.hc_streams > 0) return &kHcStack;
-  return nullptr;
-}
-
-bool shares_round(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens, int n) {
-  const SharedStack* stack = shared_stack(seqs[0]->m);
-  return !stack || stack->shares(plans, seqs, gens, n);
-}
-
-SharedRows::SharedRows(const BatchPass& round)
-    : bp(round), stack(shared_stack(round.seq[0].s->m)), all(round.seq[0]) {
-  all.rows = bp.rows;
-  all.v = bp.v;
-  all.strata = kStrataNone;
-  all.batch = &bp;
-  res.x_cur = bp.v.b.x;
-  if (stack) all.res = &res;
-}
-
 void run_batch(const BatchPass& bp, BatchPart part) {
   // The round's parts (BatchPart): what each sequence launches ahead of the rows, the rows' pass, what each launches
   // after it; a whole round runs the three as its nodes come.
@@ -624,6 +603,27 @@ void run_batch(const BatchPass& bp, BatchPart part) {
       run_node(ps, ps.p->nodes[j], ps.p->block[j]);
     }
   }
+}
+
+const SharedStack* shared_stack(const flyx_bmodel* m) {
+  if (m->need.max_bank > 0) return &kRelStack;
+  if (m->need.hc_streams > 0) return &kHcStack;
+  return nullptr;
+}
+
+bool shares_round(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens, int n) {
+  const SharedStack* stack = shared_stack(seqs[0]->m);
+  return !stack || stack->shares(plans, seqs, gens, n);
+}
+
+SharedRows::SharedRows(const BatchPass& round)
+    : bp(round), stack(shared_stack(round.seq[0].s->m)), all(round.seq[0]) {
+  all.rows = bp.rows;
+  all.v = bp.v;
+  all.strata = kStrataNone;
+  all.batch = &bp;
+  res.x_cur = bp.v.b.x;
+  if (stack) all.res = &res;
 }
 
 }  // namespace flyx::cuda
