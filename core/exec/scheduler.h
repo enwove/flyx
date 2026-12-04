@@ -52,7 +52,6 @@ struct JobEvent {
   GenerateResult result;             // kDone
   int tool_calls = 0;                // kDone
   double queue_ms = 0, tokens_per_round = 0;  // kDone: this job's scheduler figures
-  ImageRows images;                  // kDone: its images (RequestRecord::images)
   // kError for a prompt longer than the context (the request's fault, not the server's): its tokens, and the most
   // the context takes; 0 for any other error.
   int prompt_tokens = 0, prompt_limit = 0;

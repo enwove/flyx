@@ -992,10 +992,10 @@ void Scheduler::finish(Running& r) {
   JobEvent done{};
   done.kind = JobEvent::kDone;
   done.result = res;
+  done.result.images = rec.images;
   done.tool_calls = tool_calls;
   done.queue_ms = rec.queue_ms;
   done.tokens_per_round = rec.tokens_per_round;
-  done.images = rec.images;
   done.superseded = rec.superseded;
   r.job->push(std::move(done));
 }

@@ -515,10 +515,11 @@ BackendRun run_backend_vlm(const char* name, const TinyVlm& vlm, const std::vect
               estimate(FLYX_VISION_DEV_AUTO, 16000000000ull).vision_device == FLYX_VISION_DEV_GPU,
           "AUTO placement reflects room after the model and vision weights");
   }
-  if (api->vision_room) {  // ABI 82 (CUDA): the tiny encoder fits whole, so every row its plan was lowered with
-    int32_t room = -1;
-    CHECK(api->vision_room(vplan, &room) == 0 && room == 64,
-          std::string(name) + " vision_room gives the plan's 64 rows: " + std::to_string(room));
+  if (api->vision_room) {  // ABI 82: CUDA's tiny encoder fits whole (every row its plan was lowered with); cpu_ref's
+    int32_t room = -1;      // buffers are host memory (no bound without its option vision_room)
+    const int32_t whole = std::string(name) == "cpu_ref" ? INT32_MAX : 64;
+    CHECK(api->vision_room(vplan, &room) == 0 && room == whole,
+          std::string(name) + " vision_room gives " + std::to_string(whole) + ": " + std::to_string(room));
   }
   // 1. Vision encoding: 4x4 patch grid -> 2x2 = 4 output embeddings of dim kH.
   const int32_t grid_thw[3] = {1, 4, 4};

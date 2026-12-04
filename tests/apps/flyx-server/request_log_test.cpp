@@ -189,7 +189,7 @@ int main() {
     auto rec = log.start("chat", "img-1", "m", false, ojson::object(), {});
     flyx::JobEvent done{flyx::JobEvent::kDone};
     done.result.usage.prompt_tokens = 1300;
-    if (with_images) done.images = {2, 1, 1269 + 64, 2006 + 64};
+    if (with_images) done.result.images = {2, 1, 1269 + 64, 2006 + 64};
     rec->see(done);
     rec->finish();
     const auto usage = ojson::parse(log.snapshot(1).json_response(true))["requests"][0]["usage"];

@@ -100,4 +100,11 @@ inline ojson image_rows_json(const ImageRows& r) {
   return {{"count", r.images}, {"capped", r.capped}, {"tokens", r.rows}, {"tokens_uncapped", r.full_rows}};
 }
 
+// A reply's usage (each API's) as it goes out: where the GPU's memory capped one of its images, `images` too, so a
+// client sees the tokens they took without asking the request log.
+inline ojson with_capped_images(ojson usage, const ImageRows& r) {
+  if (r.capped > 0) usage["images"] = image_rows_json(r);
+  return usage;
+}
+
 }  // namespace flyx::server

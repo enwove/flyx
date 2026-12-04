@@ -407,7 +407,7 @@ void Recording::see(const JobEvent& ev) {
       prompt_tokens_ = u.prompt_tokens;
       cached_tokens_ = u.reused_tokens;
       output_tokens_ = output_tokens(u, ev.result.stop_token);
-      images_ = ev.images;
+      images_ = ev.result.images;
       const double rate = apps::decode_rate(output_tokens_, u.decode_ms);
       entry_["timing"] = {{"queue_ms", ev.queue_ms}, {"prefill_ms", u.prefill_ms}, {"decode_ms", u.decode_ms},
                           {"decode_tok_s", rate > 0 ? ojson(rate) : ojson(nullptr)},

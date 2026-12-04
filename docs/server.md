@@ -409,6 +409,14 @@ For image input, load a `qwen35` or `qwen4exp` target with its `qwen3vl_merger` 
 | `/v1/responses` | `{"type":"input_image","image_url":"data:image/png;base64,BASE64"}` |
 | `/v1/messages` | `{"type":"image","source":{"type":"base64","media_type":"image/png","data":"BASE64"}}` |
 
+Where GPU memory is short, an image can be encoded at fewer tokens than its budget gives ([models](models.md#1-supported-models-and-formats)): the count follows the GPU memory free at encode time, so it can differ from one load to the next and with or without a drafter. A reply whose image was capped says so in its `usage`:
+
+```json
+"usage": {..., "images": {"count": 1, "capped": 1, "tokens": 1269, "tokens_uncapped": 2006}}
+```
+
+`count` is the request's images, `capped` how many of them the memory capped, `tokens` the prompt tokens they took, and `tokens_uncapped` those their budgets give. It is in the reply's `usage` of every API that takes images: `/v1/chat/completions` (and its stream's usage chunk with `stream_options.include_usage`), `/v1/messages` (and its stream's `message_delta`) and `/v1/responses` (and its stream's `response.completed`). A reply whose images all got their budget has no `images`; the request log (`GET /v1/requests`, `usage.images`) gives the counts for every request with images.
+
 ### Document input
 
 The server takes a CPU-core lease at the routing header check for an HTTP body with a declared `Content-Length` of at least 64 KiB. Requests without that header skip this early lease. The tokenizer also takes a lease for text of at least 64 KiB. Both use the same process ledger, which counts nested leases on the same thread once.
