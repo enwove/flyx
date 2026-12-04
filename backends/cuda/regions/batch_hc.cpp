@@ -369,17 +369,31 @@ bool hc_context(SharedRows& sr, const flyx_node& n, const Block*, size_t at) {
   return true;
 }
 
+// Whether a round plan's target is one a shared round of this stack runs: none with a node of the AttnRes bank or
+// of the loop (RES_RESET, LOOP_PRELUDE, LOOP_NEXT, RES_MIX).  No hook of this stack runs one on every row (they are
+// the relative-attention stack's: rel_node), and a sequence's own pass of a shared round has no ResState for one.
+bool hc_round_target(const flyx_plan* p) {
+  for (size_t k = target_start(p); k < p->nodes.size(); ++k) {
+    const flyx_node& n = p->nodes[k];
+    if (n.kind == FLYX_NODE_RES_RESET || n.kind == FLYX_NODE_LOOP_PRELUDE || n.kind == FLYX_NODE_LOOP_NEXT ||
+        n.kind == FLYX_NODE_RES_MIX)
+      return false;
+  }
+  return true;
+}
+
 // Whether these sequences' round on this stack runs as one: FLYX_MAX_ROWS rows at most, the plans' targets the same
-// nodes, each sequence's a chain of a fixed width (or given drafts) under the plain acceptance rule, whose attention
-// reads its K/V on the device and exactly this round (no cache in tiers, in pageable memory or behind a QSA cache in
-// host memory, no pool shared with the prefill buffers, no row past the switch to a low-bit copy).
+// nodes and those a shared round runs (hc_round_target), each sequence's a chain of a fixed width (or given drafts)
+// under the plain acceptance rule, whose attention reads its K/V on the device and exactly this round (no cache in
+// tiers, in pageable memory or behind a QSA cache in host memory, no pool shared with the prefill buffers, no row
+// past the switch to a low-bit copy).
 bool hc_shares(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens, int n) {
   int rows = 0;
   for (int i = 0; i < n; ++i) {
     const flyx_plan* p = plans[i];
     const flyx_seq* s = seqs[i];
     if (!gens[i] || p->phase != FLYX_PHASE_ROUND || p->tree || p->adaptive() || relaxed(gens[i])) return false;
-    if (i > 0 && !same_target(plans[0], p)) return false;
+    if (i == 0 ? !hc_round_target(p) : !same_target(plans[0], p)) return false;
     if (s->strata_phase(p->width + 1) != kStrataNone || !s->page_layers.empty() || s->uses_shared_prefill() ||
         !s->qsa_layers.empty())
       return false;
