@@ -375,13 +375,24 @@ std::string base_of(const std::string& model, std::string* from, const apps::Pat
 // The bytes of a GGUF's parts that hold nothing but `table`, the tensor its architecture's model reads from the file
 // (interfaces::ple_table_name; llama.cpp's PLE-only split, as Qwen4's GGUFs keep their n-gram table in their last
 // file): each part past the first, by its header, from the cached file or a 64 KiB range of it.  0 where none does or
-// a header cannot be read.
+// a header cannot be read.  A part's answer is kept for the server's life by its commit and path (what pins its
+// bytes), so a listing opened again asks the Hub nothing; one whose header was not read is asked again.
 uint64_t table_bytes(const hub::Repo& r, const hub::GgufChoice& c, const std::string& table,
                      const apps::PathAllowFn& allow) {
+  static std::mutex mu;
+  static std::map<std::string, uint64_t> known;  // "org/name@commit:path" -> the part's table bytes (0: no table)
   uint64_t bytes = 0;
   const std::string snapshot = hub::snapshot_dir(r);
   for (size_t i = 1; i < c.parts.size(); ++i) {
     const hub::RepoFile& part = c.parts[i];
+    const std::string key = r.commit.empty() ? std::string() : r.id + "@" + r.commit + ":" + part.path + "|" + table;
+    if (!key.empty()) {
+      std::lock_guard<std::mutex> lock(mu);
+      if (const auto it = known.find(key); it != known.end()) {
+        bytes += it->second;
+        continue;
+      }
+    }
     std::string prefix;
     const fs::path local = snapshot.empty() ? fs::path() : to_path(snapshot) / to_path(part.path);
     std::error_code ec;
@@ -393,9 +404,16 @@ uint64_t table_bytes(const hub::Repo& r, const hub::GgufChoice& c, const std::st
       prefix = hub::gguf_prefix(r, part, allow);
     }
     const GgufPeek peek = gguf_peek_prefix(std::move(prefix));
-    if (peek.valid && peek.tensors == 1 && peek.first_tensor == table && peek.data_offset &&
-        peek.data_offset <= part.size)
-      bytes += part.size - peek.data_offset;
+    if (!peek.valid) continue;
+    const uint64_t here = peek.tensors == 1 && peek.first_tensor == table && peek.data_offset &&
+                                  peek.data_offset <= part.size
+                              ? part.size - peek.data_offset
+                              : 0;
+    bytes += here;
+    if (!key.empty()) {
+      std::lock_guard<std::mutex> lock(mu);
+      known.emplace(key, here);
+    }
   }
   return bytes;
 }

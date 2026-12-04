@@ -10,6 +10,9 @@
 
 #include <cstdint>
 
+#include "core/os/os.h"
+#include "core/plan/host_keep.h"
+
 namespace flyx::plan {
 
 struct FileBytes {
@@ -36,6 +39,12 @@ struct FileFit {
 };
 
 FileFit fit_file(const FileBytes& file, const FitRoom& room);
+
+// The host memory the next load may take (ResidencyFitter::ple_host_room on `mem`), with what the model served holds
+// there and a switch gives back (`served_host`: its offloaded weights, its table, its sessions' host leases) counted as
+// available: a switch retires the served model before the next one opens, as the GPU's ledger budget counts it gone.
+uint64_t host_room_after_switch(os::HostMemory mem, uint64_t served_host, uint64_t reserved, int64_t ram_reserve,
+                                const HostKeepProfile& profile);
 const char* fit_name(FileFitKind kind);  // "gpu", "host", "too_big"
 
 }  // namespace flyx::plan

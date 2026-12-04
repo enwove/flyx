@@ -325,15 +325,25 @@ ojson snapshot_json(const Server& s, int recent) {
 plan::FitRoom fit_room(const Server& s) {
   plan::FitRoom room;
   room.ple_hot_bytes = s.base.ple_hot_bytes;
-  room.host = plan::ResidencyFitter::ple_host_room(os::host_memory(), s.base.host_reserved, s.base.ram_reserve);
   const ModelHost::Served served = s.host->served();
   if (served.sched) {
     TelemetrySnapshot t;
     flyx_device_stats d{};
     bool device_ok = false;
     served.sched->telemetry(&t, &d, &device_ok);
-    room.gpu = t.model.ledger_budget;  // other programs and the reserve out, the served model going when it switches
+    // Both rooms count the served model as gone, as a switch retires it before the next load opens: the ledger's
+    // budget for the GPU, host memory with what it holds there given back, under the profile its load measured.
+    room.gpu = t.model.ledger_budget;
+    room.host = plan::host_room_after_switch(os::host_memory(), t.model.host_held, s.base.host_reserved,
+                                             s.base.ram_reserve, t.model.host_keep_profile);
     return room;
+  }
+  // No model: the host memory as a load reads it, its working set sampled as Engine's constructor does.
+  {
+    const os::HostMemory mem = os::host_memory();
+    plan::HostKeepProfile profile;
+    profile.exec_working_set = plan::sample_exec_working_set(mem);
+    room.host = plan::ResidencyFitter::ple_host_room(mem, s.base.host_reserved, s.base.ram_reserve, profile);
   }
   // No model: the device's free memory less the planner's reserve, from NVML alone as snapshot_json reads it.
   uint64_t total = 0, used = 0;

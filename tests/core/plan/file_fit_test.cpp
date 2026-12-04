@@ -138,5 +138,35 @@ int main() {
   check(iq3_tight.kind == plan::FileFitKind::kHost && iq3_tight.ple_placement == FLYX_PLE_HYBRID &&
             iq3_tight.disk_bytes == table_of(kIq3Xxs) - tight.ple_hot_bytes,
         "the table mapped from the disk, its hot rows in host memory");
+
+  // With a model served, its host memory is the next load's: a 16 GB + 31 GB desktop serving UD-IQ4_XS holds its
+  // table (11.5 GB) and about 6 GB of offloaded experts there, and has 6 GB available.  Counted as taken, the room
+  // leaves UD-Q4_K_XL too big; given back as a switch does, the room is the unloaded machine's.
+  {
+    os::HostMemory serving;
+    serving.total = serving.host_total = 31ull * 1000000000ull;
+    serving.available = serving.host_available = 6ull * 1000000000ull;
+    const uint64_t held = table_of(kQ4kXl) + 6ull * 1000000000ull;
+    os::HostMemory unloaded = serving;
+    unloaded.available = unloaded.host_available = serving.available + held;
+    plan::FitRoom now = ram32, after = ram32;
+    now.host = plan::ResidencyFitter::ple_host_room(serving, 0, -1);
+    after.host = plan::host_room_after_switch(serving, held, 0, -1, {});
+    check(after.host == plan::ResidencyFitter::ple_host_room(unloaded, 0, -1), "the room of the machine unloaded");
+    check(fit(kQ4kXl, now).kind == plan::FileFitKind::kTooBig, "the served model's memory counted as taken");
+    const plan::FileFit q4_after = fit(kQ4kXl, after);
+    check(q4_after.kind == plan::FileFitKind::kHost && q4_after.ple_placement == FLYX_PLE_HOST,
+          "UD-Q4_K_XL fits with RAM once the served model's memory is given back");
+    // What is given back never takes the room past the machine's memory, nor a cgroup's limit.
+    check(plan::host_room_after_switch(serving, UINT64_MAX / 2, 0, -1, {}) ==
+              plan::host_room_after_switch(serving, serving.total, 0, -1, {}),
+          "given back no further than the machine's memory");
+    os::HostMemory capped = serving;
+    capped.cgroup_limit = 20ull * 1000000000ull;
+    capped.cgroup_available = 2ull * 1000000000ull;
+    check(plan::host_room_after_switch(capped, held, 0, -1, {}) <=
+              plan::host_room_after_switch(serving, held, 0, -1, {}),
+          "a cgroup's limit still bounds it");
+  }
   return flyx::test::finish("file_fit_test");
 }
