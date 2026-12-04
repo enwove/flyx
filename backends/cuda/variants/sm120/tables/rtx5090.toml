@@ -62,8 +62,8 @@ ahead_blocks = 8
 # 6528:0,24:0,1024:1,1024:2 ROWS`, `cuda_bench round Q8_0 SHAPE ROWS`): the attention's group at 24 / 32 / 48 rows 26.7
 # / 27.6 / 41.4 against 29.7 / 31.1 / 44.9; 6528x2304 15.4 / 15.9 / 26.2 against 23.0 / 24.7 / 35.2; 2304x3072 9.1 /
 # 9.7 / 16.3 against 13.6 / 14.8 / 21.5; the head 201024x2304 399 / 404 / 759 against 729 / 711 / 1,075.  A table's
-# own rows, which no table inherits (the RTX 5070's says none), though this table also serves the sm_120 GPUs without
-# one of their own.
+# own rows, which no table inherits (the RTX 5070's says none) and which the sm_120 GPUs that run this table as their
+# architecture's do not take (16 rows a launch there).
 blocks_round_wide = 32
 # The relative attention's blocks a row and KV head in a wide round: as many as three waves of the 340 blocks that
 # run at once hold, 5 at least (5 from 22 rows on), and no block of the grid beyond them.  `cuda_bench relround
@@ -74,7 +74,7 @@ blocks_round_wide = 32
 # blocks: 46.3 / 135.8); 48 rows 59.4 / 162.8 against 66.3 / 185.4 (3 blocks: 58.6 / 171.9).  FP8 K/V, a
 # sliding-window layer at position 500: 24 rows 32.9 against 37.8, 32 rows 42.3 against 48.7, 48 rows 64.0 against
 # 71.6.  At positions 2000 and 8000 a sliding-window layer is 5 to 9% faster than by the rule of 16 rows and a
-# global layer 0 to 12%, with either cache.  A table's own values as well.
+# global layer 0 to 12%, with either cache.  A table's own values as well: the RTX 5090's alone.
 rel_round_wide_waves = 3
 rel_round_wide_least = 5
 # A round's relative-position attention on a layer without a sliding window (Inkling-2-Mini's head shape, a cache of a

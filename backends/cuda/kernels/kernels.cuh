@@ -272,8 +272,12 @@ struct KernelOptions {
   int round_wide = 0;         // a wide round's rows (17 and more) of a GEMM on packed weights with 8-bit inputs: the
                               // rows a launch takes, 16 (a launch of the rules' kernel every 16 rows, each reading
                               // the weights) or up to kRoundWideRows (the split kernel's launch, a slice of 16 rows
-                              // an MMA: the weights read once); 0: 16, or the GPU's table's where it says
-                              // (gemm_tuning_round_wide; the backend, unless option round_wide does).  Same bits
+                              // an MMA: the weights read once); 0: 16; the backend: the GPU's own table's where
+                              // it says (gemm_tuning_round_wide) unless option round_wide does.  Same bits
+  int rel_wide_waves = 0;     // a wide round's relative attention (rel_round_ctas): the waves of blocks its launch
+                              // takes, 0: the rule of a round of 16 rows or fewer; and
+  int rel_wide_least = 1;     // the least blocks it gives a row and KV head.  The backend and cuda_bench: the GPU's
+                              // own table's (gemm_tuning_rel_round_wide_waves, _least).  Same bits
   bool attn_group = true;     // a round's relative attention block whose input projections are all packed with 8-bit
                               // inputs (q|gate|rel, sink, k, v, a global block's taps): each input's norm staged
                               // once and the projections in one launch (gemm_blocks_round_group).  Same bits
@@ -822,8 +826,9 @@ int gemm_blocks_q8_default(int tuning, int dtype, int N, int rows);
 // run, where the type's kernel is not compiled for the loaded code's architecture
 // (gemm_blocks_round_kernel_compiled: kernel 3 at these rows) or the launch has no room (a block's shared memory for
 // its share of the rows, the scratch's partial sums); gemm_blocks_staged then runs the part 16 rows a launch.
-// gemm_tuning_round_wide: the rows a launch takes on a GPU of tuning table `tuning` (the table's own
-// blocks_round_wide, which no table inherits; 16 without a table or where it says none).
+// gemm_tuning_round_wide: the rows a launch takes on the GPUs tuning table `tuning` names (the table's own
+// blocks_round_wide, which no table inherits; 16 without a table or where it says none).  It is for the GPUs the
+// table names: one that runs it as its architecture's table takes 16 (take_table_counts, backend.h).
 constexpr int kRoundWideRows = 32;
 constexpr int kRoundParts16 = FLYX_MAX_WIDE_ROWS / 16;  // the most parts of a round
 struct RoundPart {
@@ -836,10 +841,11 @@ int round_parts(int rows, const Launch& L, RoundPart* parts);
 bool gemm_blocks_round_q8_wide(const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate,
                                const Launch& L);
 int gemm_tuning_round_wide(int tuning);
-// The waves of blocks a wide round's relative attention launch takes on a GPU of tuning table `tuning` (the table's
-// own rel_round_wide_waves, which no table inherits: rel_round_ctas in kernels/inkling2.cu); 0 without a table or
-// where it says none: the rule of a round of 16 rows or fewer.  _least: the least blocks such a launch gives a row and
-// KV head (the table's own rel_round_wide_least; 1 where it says none).
+// The waves of blocks a wide round's relative attention launch takes on the GPUs tuning table `tuning` names (the
+// table's own rel_round_wide_waves, which no table inherits: KernelOptions::rel_wide_waves, rel_round_ctas in
+// kernels/inkling2.cu); 0 without a table or where it says none: the rule of a round of 16 rows or fewer.  _least:
+// the least blocks such a launch gives a row and KV head (the table's own rel_round_wide_least; 1 where it says
+// none).  They are for the GPUs the table names as well (take_table_counts).
 int gemm_tuning_rel_round_wide_waves(int tuning);
 int gemm_tuning_rel_round_wide_least(int tuning);
 // The rows a round of several sequences takes in all on the GPUs this table names (the table's own batch_rows, which

@@ -73,12 +73,14 @@ parts (kernels/moe.cu: moe_expert_spread), ``moe_expert_spread = { NVFP4 = 2
 wide round (17 and more) one launch of a GEMM on packed weights with 8-bit
 inputs takes, ``blocks_round_wide = 32`` (the split kernel's launch, a slice of
 16 rows an MMA: kernels/gemm_blocks_round.cu): a table's own, which no table
-inherits (a GPU whose table says none takes 16 rows a launch).  And how many
-blocks of threads a wide round's relative attention gives a row and KV head
-(rel_round_ctas in kernels/inkling2.cu), ``rel_round_wide_waves = 3``: as many
-as that many waves of the blocks the GPU runs at once hold, and
-``rel_round_wide_least = 4``, that many at least; a table's own as well (a GPU
-whose table names no waves takes the rule of a round of 16 rows or fewer).
+inherits (a GPU whose table says none, or that runs the table as its
+architecture's, takes 16 rows a launch).  And how many blocks of threads a wide
+round's relative attention gives a row and KV head (rel_round_ctas in
+kernels/inkling2.cu), ``rel_round_wide_waves = 3``: as many as that many waves
+of the blocks the GPU runs at once hold, and ``rel_round_wide_least = 4``, that
+many at least; a table's own as well (a GPU whose table names no waves, or that
+runs the table as its architecture's, takes the rule of a round of 16 rows or
+fewer).
 And the outputs a block of loop_control's gate kernel takes (kernels/inkling2.cu:
 loop_gate_outs), by a launch's rows times its controllers: the products from
 which a block takes two outputs and four, ``loop_gate_two = 6`` and

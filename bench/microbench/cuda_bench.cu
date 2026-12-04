@@ -3778,6 +3778,12 @@ int main(int argc, char** argv) {
     if (const char* e = std::getenv("FLYX_BENCH_PDL")) g_bench_opts.pdl = std::string(e) == "1";
     gemm_tuning_loop_gate(g_bench_opts.tuning, arch_cc, &g_bench_opts.loop_gate_two, &g_bench_opts.loop_gate_four);
     gemm_tuning_attn_far(g_bench_opts.tuning, arch_cc, &g_bench_opts.attn_round_far, &g_bench_opts.attn_far_pairs);
+    // A wide round's relative attention deals its blocks as the engine does here: by the GPU's own table's waves,
+    // or the named table's (a GPU that runs a table as its architecture's: the rule of a round of 16 rows).
+    if (!arch_cc) {
+      g_bench_opts.rel_wide_waves = gemm_tuning_rel_round_wide_waves(g_bench_opts.tuning);
+      g_bench_opts.rel_wide_least = gemm_tuning_rel_round_wide_least(g_bench_opts.tuning);
+    }
   }
   if (what == "h2d") {
     bench_h2d();

@@ -1446,6 +1446,9 @@ void take_table_counts(BackendOptions* r, int arch_cc) {
   if (const int n = gemm_tuning_guess_experts(r->kernels.tuning); n > 0 && !r->guess_k_given) r->kernels.guess_k = n;
   if (const int n = gemm_tuning_prefetch_experts(r->kernels.tuning); n > 0 && !r->prefetch_k_given)
     r->kernels.prefetch_k = n;
+  if (!r->round_wide_given) r->kernels.round_wide = gemm_tuning_round_wide(r->kernels.tuning);
+  r->kernels.rel_wide_waves = gemm_tuning_rel_round_wide_waves(r->kernels.tuning);
+  r->kernels.rel_wide_least = gemm_tuning_rel_round_wide_least(r->kernels.tuning);
   if (!r->batch_rows_given) r->batch_rows = gemm_tuning_batch_rows(r->kernels.tuning);
 }
 
@@ -1659,12 +1662,10 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     take_table_counts(&resolved, arch_cc);
     if (!resolved.ahead_blocks_given)
       resolved.kernels.ahead_blocks = gemm_tuning_ahead_blocks(resolved.kernels.tuning, arch_cc);
-    // The rows a launch of a wide round takes: the GPU table's, or the option's where the loaded code has the kernel
-    // of a wide launch (a release build compiles it, for every block type, where a GPU table of its architecture
-    // names blocks_round_wide); 16 where it has none.
-    if (!resolved.round_wide_given)
-      resolved.kernels.round_wide = gemm_tuning_round_wide(resolved.kernels.tuning);
-    else if (!gemm_blocks_round_kernel_compiled(FLYX_DT_GGML_Q8_0, 3, kRoundWideRows))
+    // The rows a launch of a wide round takes: the GPU's own table's (take_table_counts), or the option's where the
+    // loaded code has the kernel of a wide launch (a release build compiles it, for every block type, where a GPU
+    // table of its architecture names blocks_round_wide); 16 where it has none.
+    if (resolved.round_wide_given && !gemm_blocks_round_kernel_compiled(FLYX_DT_GGML_Q8_0, 3, kRoundWideRows))
       resolved.kernels.round_wide = 16;
     m = std::make_unique<flyx_bmodel>(std::move(resolved));
     m->draft_experts = std::move(held_draft_experts);

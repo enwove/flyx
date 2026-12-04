@@ -2325,7 +2325,8 @@ void tuning_ahead_blocks() {
   require(gemm_tuning_auto("NVIDIA GeForce RTX 5090", 120, 120, &arch_cc, every) == rtx5090 && arch_cc == 0 &&
               gemm_tuning_ahead_blocks(rtx5090, arch_cc) == 8,
           "the RTX 5090 asks from its own table's blocks");
-  // The rows a launch of a wide round's packed GEMMs takes on a GPU: its table's own blocks_round_wide, else 16.
+  // The rows a launch of a wide round's packed GEMMs takes on the GPUs a table names: its own blocks_round_wide,
+  // else 16.
   require(gemm_tuning_round_wide(gemm_tuning_named("rtxpro6000")) == kRoundWideRows &&
               gemm_tuning_round_wide(gemm_tuning_named("rtxpro6000ws")) == 16 &&
               gemm_tuning_round_wide(gemm_tuning_named("rtx5090")) == kRoundWideRows &&
@@ -5075,9 +5076,29 @@ void env_aliases() {
               resolved("batch_rows=17", {}).batch_rows == 17 &&
               resolved("batch_rows=64", {}).batch_rows == FLYX_MAX_WIDE_ROWS,
           "batch_rows given: a round's rows up to a wide round's");
-  // take_table_counts: the table's batch_rows where the option names none (the RTX PRO 6000 Blackwell Server
-  // Edition's: 32; the Workstation Edition's table, which inherits its rules, and the RTX 5090's name none), for the
-  // GPUs the table names, not for one that runs it as its architecture's; a given option stands on any GPU.
+  // take_table_counts: a wide round's table values go to the GPUs the table names, not to one that runs the table
+  // as its architecture's (every sm_120 GPU without a table runs the RTX 5090's: 16 rows a launch and the rule of a
+  // round of 16 rows there), nor past option round_wide; a table without the entries (the Workstation Edition's,
+  // which inherits the Server Edition's rules) and no table: 16 rows a launch, no waves.
+  const auto wide_of = [](const char* table, const char* text, int arch_cc) {
+    BackendOptions o = resolved(text, {});
+    o.kernels.tuning = table ? gemm_tuning_named(table) : -1;
+    take_table_counts(&o, arch_cc);
+    return std::array<int, 3>{round_wide_rows(Launch{nullptr, nullptr, &o.kernels}), o.kernels.rel_wide_waves,
+                              o.kernels.rel_wide_least};
+  };
+  using Wide = std::array<int, 3>;
+  require(wide_of("rtx5090", nullptr, 0) == Wide{kRoundWideRows, 3, 5} &&
+              wide_of("rtxpro6000", nullptr, 0) == Wide{kRoundWideRows, 3, 4} &&
+              wide_of("rtx5090", nullptr, 120) == Wide{16, 0, 1} &&
+              wide_of("rtxpro6000ws", nullptr, 0) == Wide{16, 0, 1} &&
+              wide_of("rtx5070", nullptr, 0) == Wide{16, 0, 1} && wide_of("h100sxm", nullptr, 0) == Wide{16, 0, 1} &&
+              wide_of(nullptr, nullptr, 0) == Wide{16, 0, 1} &&
+              wide_of("rtx5090", "round_wide=16", 0) == Wide{16, 3, 5} &&
+              wide_of("rtx5090", "round_wide=32", 120) == Wide{kRoundWideRows, 0, 1},
+          "a wide round's table values: the GPUs the table names, no option given");
+  // So with the table's batch_rows where the option names none (the RTX PRO 6000 Blackwell Server Edition's: 32; the
+  // Workstation Edition's table and the RTX 5090's name none); a given option stands on any GPU.
   const auto batch_rows_of = [](const char* table, const char* text, int arch_cc) {
     BackendOptions o = resolved(text, {});
     o.kernels.tuning = table ? gemm_tuning_named(table) : -1;
