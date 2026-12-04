@@ -1007,7 +1007,7 @@ int run_command(int argc, char** argv) {
     files_only.speculative = false;
     files_only.vision = false;
     files_only.shards = a.engine.shards;
-    if (!apps::fetch_named(&a.model, engine ? &a.engine : &files_only, &err)) {
+    if (!apps::fetch_named(&a.model, engine ? &a.engine : &files_only, &err, engine)) {
       std::fprintf(stderr, "error: %s\n", err.c_str());
       return 1;
     }

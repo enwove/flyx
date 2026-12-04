@@ -42,6 +42,7 @@ ojson want_json(const ModelHost::Want& w) {
           {"ctx", w.eo.ctx_given ? (w.eo.ctx_max ? ojson("max") : ojson(w.eo.max_ctx)) : ojson(nullptr)},
           {"drafter", w.eo.drafter},
           {"speculative", w.eo.speculative},
+          {"prefer", w.eo.prefer_quality ? "quality" : "context"},
           {"kv", w.eo.kv == FLYX_KV_FP8 ? ojson("fp8") : w.eo.kv == FLYX_KV_16 ? ojson("16") : ojson(nullptr)},
           {"kv_ram", w.eo.kv_ram < 0 ? ojson("auto") : ojson(double(w.eo.kv_ram) / 1e9)},
           {"kv_gpu", w.eo.kv_gpu < 0 ? ojson("auto") : ojson(w.eo.kv_gpu)},
@@ -376,6 +377,12 @@ bool want_from_json(const ojson& j, const EngineOptions& base, ModelHost::Want* 
   if (j.contains("speculative") && !j["speculative"].is_null()) {
     if (!j["speculative"].is_boolean()) return *err = "\"speculative\": true or false", false;
     out.eo.speculative = j["speculative"].get<bool>();
+  }
+  // --prefer: the tier a repository's flyx-tiers.json picks; absent or null: the server's own (a settings file older
+  // than it, too)
+  if (j.contains("prefer") && !j["prefer"].is_null()) {
+    if (j["prefer"] != "context" && j["prefer"] != "quality") return *err = "\"prefer\": context or quality", false;
+    out.eo.prefer_quality = j["prefer"] == "quality";
   }
   if (j.contains("kv") && !j["kv"].is_null()) {
     if (!j["kv"].is_string()) return *err = "\"kv\": fp8, 16 or auto", false;
@@ -745,9 +752,10 @@ bool ModelHost::work(const Want& w, std::string* err) {
     std::lock_guard<std::mutex> lock(mu_);
     progress_ = p;
   });
+  const apps::TierChoice tier{w.eo.prefer_quality, [&w] { return apps::this_machine(w.eo); }};
   if (!apps::fetch_model(w.model, w.drafters, apps::wants_mtp(w.eo), logged, &stop_, &f, err, w.eo.mmproj_file,
                          w.eo.vision, apps::wants_dspark(w.eo, w.drafters), w.eo.lora_file, w.eo.allow_path,
-                         w.eo.shards)) {
+                         w.eo.shards, tier)) {
     std::fprintf(stderr, "flyx-server: %s: %s\n", w.model.c_str(), err->c_str());
     std::lock_guard<std::mutex> lock(mu_);
     error_ = *err, state_ = served_.sched ? "ready" : "failed";
@@ -775,7 +783,11 @@ bool ModelHost::work(const Want& w, std::string* err) {
   retire(std::move(old));
   std::string why;
   double load_s = 0;
-  auto sched = open(w.model, f, w.eo, &load_s, &why);
+  // The drafting flyx-tiers.json measured the tier with, for this load alone: the settings kept say what was asked.
+  EngineOptions eo = w.eo;
+  if (const std::string note = apps::take_tier_drafter(f, !w.drafters.empty(), &eo); !note.empty())
+    std::fprintf(stderr, "flyx-server: %s\n", note.c_str());
+  auto sched = open(w.model, f, eo, &load_s, &why);
   if (!sched) {
     std::fprintf(stderr, "flyx-server: %s did not load: none served\n", w.model.c_str());
     std::lock_guard<std::mutex> lock(mu_);

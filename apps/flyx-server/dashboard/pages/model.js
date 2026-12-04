@@ -271,6 +271,8 @@ function formOf(w) {
            vramres: typeof w.vram_reserve === "number" ? String(w.vram_reserve) : "",
            ramres: typeof w.ram_reserve === "number" ? String(w.ram_reserve) : "",
            name: w.name || "", lora: w.lora || "", loraPicked: false,
+           // --prefer, the tier a repository's flyx-tiers.json picks: kept as loaded ("": the server's own)
+           prefer: w.prefer === "quality" || w.prefer === "context" ? w.prefer : "",
            spec: w.speculative !== false, ...draftingOf(w), draftPicked: false,
            width: w.width === null || w.width === undefined ? "" : String(w.width), trees: w.draft_trees === true ? "on" : w.draft_trees === false ? "off" : "", lookup: w.lookup !== false,
            head: w.draft_head === "full" ? "full" : "", weights: normDraftWeights(w.draft_weights),
@@ -305,7 +307,7 @@ function loadBody(chosen, f, hasLoaded = false) {
   return Object.assign({ model: chosen, ctx, kv: f.kv || "auto", kv_ram: kvRam >= 0 ? kvRam : "auto",
                          kv_gpu: kvGpu >= 0 ? kvGpu : blankReserve,
                          vram_reserve: vramRes >= 0 ? vramRes : blankReserve, ram_reserve: ramRes >= 0 ? ramRes : blankReserve,
-                         name: name || null, lora: lora || null, speculative: f.spec },
+                         name: name || null, lora: lora || null, prefer: f.prefer || null, speculative: f.spec },
                        draft, adv, vis);
 }
 
@@ -325,6 +327,7 @@ function commandOf(b, shell) {
   if (typeof b.kv_gpu === "number") parts.push("--kv-gpu " + b.kv_gpu);
   if (b.vram_reserve !== undefined && b.vram_reserve !== null && b.vram_reserve !== "auto") parts.push("--vram-reserve " + b.vram_reserve);
   if (b.ram_reserve !== undefined && b.ram_reserve !== null && b.ram_reserve !== "auto") parts.push("--ram-reserve " + b.ram_reserve);
+  if (b.prefer) parts.push("--prefer " + b.prefer);
   if (!b.speculative) parts.push("--no-spec");
   if (b.drafter) parts.push("--drafter " + b.drafter);
   for (const d of b.drafters) parts.push("--drafter-file " + q(d));
@@ -753,8 +756,18 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
   const entryOf = (name) => catalog && catalog.models.find((m) => m.name === name);
   // Whether a row (or a library entry) is the model served: its name as the load named it, or its file the one served
   // (GET /v1/load's loaded_file), so "org/model" served is its "org/model:QUANT" row, "./m.gguf" its absolute one.
-  const isServed = (name, disk) => !!loadedWant &&
-    (name === loadedWant.model || (!!disk && typeof L.loaded_file === "string" && eqPath(disk, L.loaded_file)));
+  // Where both a file and the one served are known, the file alone: an entry of the name loaded is another file when
+  // the one served is an older commit's copy.  A Hub row (hub) not cached is none served; by its name only where the
+  // server names no file.
+  const isServed = (name, disk, hub = false) => {
+    if (!loadedWant || (hub && !disk)) return false;
+    const file = typeof L.loaded_file === "string" ? L.loaded_file : null;
+    if (disk && file) return eqPath(disk, file);
+    return name === loadedWant.model;
+  };
+  // What a load of a row asks for: the load served, by the name it was loaded with, where the row is its file (a reload
+  // of it as it was asked, its --prefer the load's); else the row's name.  The load button and the command line alike.
+  const loadNameOf = (name, disk, hub = false) => isServed(name, disk, hub) ? loadedWant.model : name;
   async function removeCached(m) {
     const d = describe(m, winPaths);
     const ok = await confirmBox("Delete " + (d.quant || d.file || m.name) + "?",
@@ -797,7 +810,8 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
   const advChanged = ["width", "head", "weights", "lookup", "trees"].filter((k) => was(k) !== null);
   useEffect(() => { if (advChanged.length) setAdvOpen(true); }, [advChanged.length]);
   // Companions (custom drafter, vision projector) and a custom API id belong to the model served: do not carry them
-  // onto a different model unless the user edited or picked them for the next load.
+  // onto a different model unless the user edited or picked them for the next load. --prefer, which no control shows,
+  // is the served model's alone: a reload keeps it, a different model takes the server's own.
   const keepDraft = changed.includes("drafter") || !!use.draftPicked;
   const keepMmproj = changed.includes("mmproj") || !!use.mmprojPicked;
   const keepName = changed.includes("name");
@@ -809,6 +823,7 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
       if (!keepMmproj) { next.visionSource = "default"; next.mmproj = ""; }
       if (!keepName) next.name = "";
       if (!keepLora) next.lora = "";
+      next.prefer = "";
     }
     if (overrides && overrides.drafter) Object.assign(next, pickedDrafter(overrides.drafter, overrides.drafterKind));
     if (overrides && overrides.mmproj) {
@@ -822,16 +837,18 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
   const body = (name, overrides) => loadBody(name, settingsFor(name, overrides), Boolean(loadedWant));
 
   // Loads `name` with the settings; or `want`, a load the server remembers, as it was.
-  async function loadModel(name, want, overrides) {
+  // same: a reload of the model served (by default, its name the load's; a Hub row says whether its file is the one).
+  // fetches: files come from the Hub first (by default, a Hub name the cache has no entry of; the load box knows).
+  async function loadModel(name, want, overrides, same = !!loadedWant && name === loadedWant.model,
+                           fetches = isHub(name) && !entryOf(name)) {
     if (!name) { setMsg("Choose a model first."); return; }
-    const same = !!loadedWant && name === loadedWant.model;
     const st = tm.state || {}, served = model.id;
     if (served) {
       const lines = [];
       const n = (st.running || 0) + (st.queued || 0);
       if (n) lines.push(n + (n === 1 ? " request is" : " requests are") + " running or waiting: " + (n === 1 ? "it is" : "they are") + " stopped.");
       lines.push(served + " is unloaded first; its GPU memory comes back before the new one loads.");
-      if (isHub(name) && !entryOf(name)) lines.push("The files are fetched first, while " + served + " keeps answering.");
+      if (fetches) lines.push("The files are fetched first, while " + served + " keeps answering.");
       lines.push("If the new one fails to load, no model is served until another is loaded.");
       if (!await confirmBox(same ? "Reload " + served + " with these settings?" : "Switch to " + (describe(entryOf(name) || { name }, winPaths).quant || name) + "?",
                             lines, same ? "Reload" : "Switch")) return;
@@ -1210,12 +1227,12 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
         <span class="radio"></span>
         <div><div class="q">${r.title}</div>${r.sub ? html`<div class="fn">${r.sub}</div>` : ""}</div>
         <div class="tags">
-          ${isServed(r.name, r.disk) ? html`<span class="tag2 live">${t("serving")}</span>`
+          ${isServed(r.name, r.disk, r.hub) ? html`<span class="tag2 live">${t("serving")}</span>`
             : remembered && r.name === remembered ? html`<span class="tag2">${t("last loaded")}</span>` : ""}
           ${r.tags.map(([text, tone]) => html`<span class=${"tag2 " + (tone || "")}>${t(text)}</span>`)}
         </div>
         <div class="sz">${r.size ? sized(r.size) : "-"}</div>
-        <div class="fit">${r.off ? "" : html`<${FitTag} size=${r.size} serving=${isServed(r.name, r.disk)}/>`}</div>
+        <div class="fit">${r.off ? "" : html`<${FitTag} size=${r.size} serving=${isServed(r.name, r.disk, r.hub)}/>`}</div>
         ${r.del ? html`<button class="iconbtn del" title=${t("Delete from the Hugging Face cache")} aria-label=${t("Delete")}
                                onClick=${(e) => { e.stopPropagation(); removeCached(r.del); }}><${Icon} name="trash"/></button>` : html`<span></span>`}
       </div>`);
@@ -1325,15 +1342,15 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
     // The row of the file served, by whatever name it was loaded ("org/model" served, its "org/model:QUANT" row): the
     // load as it was asked, so the action is a reload of it with its settings (LoRA, projector, drafter, API name).
     const row = rows.find((r) => r.name === target && !r.off);
-    const name = !row ? "" : isServed(row.name, row.disk) ? loadedWant.model : row.name;
-    const same = !!loadedWant && name === loadedWant.model, m = entryOf(name) || (row && entryOf(row.name));
+    const same = !!row && isServed(row.name, row.disk, row.hub);
+    const name = !row ? "" : same ? loadedWant.model : row.name, m = entryOf(name) || (row && entryOf(row.name));
     const eff = settingsFor(name, overrides), effNow = shown(loadBody(name, eff, Boolean(loadedWant)));
     const effChanged = before ? diffShown(before, effNow) : [];
     let label = "Load model", disabled = !name || busy || !!note;
     if (busy) label = L.state === "fetching" ? "Fetching…" : "Loading…";
     else if (same) { label = effChanged.length ? "Reload with these settings" : "Loaded"; disabled = disabled || !effChanged.length; }
     else if (loadedWant && name) label = "Switch to this model";
-    const mainOnDisk = !name ? true : (!!m || !isHub(name) || !!(row && row.disk));
+    const mainOnDisk = !name ? true : row.hub ? !!row.disk : (!!m || !isHub(name) || !!row.disk);
     const extraFetch = (overrides && overrides.drafter && !overrides.drafterCached ? overrides.drafterSize : 0) +
                        (overrides && overrides.mmproj && !overrides.mmprojCached ? overrides.mmprojSize : 0);
     const extraTotal = (overrides && overrides.drafter ? overrides.drafterSize : 0) +
@@ -1356,7 +1373,7 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
                  : html`<div class="ts" id="mf-chosen-s">${t(note || "Choose one of these to load.")}</div>`}
           ${msg ? html`<div class="ts bad" id="mf-msg">${t(msg)}</div>` : ""}
         </div>
-        <button class="btn primary" id="mf-load" disabled=${disabled} onClick=${() => loadModel(name, null, overrides)}>${t(label)}</button>
+        <button class="btn primary" id="mf-load" disabled=${disabled} onClick=${() => loadModel(name, null, overrides, same, !mainOnDisk || extraFetch > 0)}>${t(label)}</button>
       </div>`;
   }
 
@@ -1408,20 +1425,25 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
       if (g.split && g.parts > 1) tags.push([g.parts + " parts"]);
       if (!whole(g)) tags.push(["split, incomplete"]);
       if (g.cached) tags.push(["downloaded", "info"]);
-      // The cached copy: by name, else by its file (the cache names a .flyx tier by its file, the Hub maybe by its quantization).
-      const m = entryOf(g.name) || (g.disk && catalog && catalog.models.find((c) => c.source === "hub" && c.path && eqPath(c.path, g.disk)));
+      // The cached copy: the catalog's entry of the Hub's file at the revision shown, by its file (one of another
+      // commit is another file); none where the Hub's file is not cached (disk null), whatever copy has its name.
+      const m = g.disk && catalog
+        ? catalog.models.find((c) => c.source === "hub" && c.path && eqPath(c.path, g.disk)) : null;
       // A .flyx tier's file under its quantization when another carries the same one, or when it has none.
       const twin = g.packed && (!g.quant || (j.flyx || []).filter((f) => f.quant === g.quant).length > 1);
-      return { name: g.name, title: g.quant || g.file, sub: twin && g.quant ? g.file : "", tags, size: g.size, off: !whole(g), disk: (m && m.path) || g.disk || null,
-               del: m && m.source === "hub" ? m : null };
+      // Its file: the Hub's at the revision shown, null when that is not cached (hub: the disk says so, not a name).
+      return { name: g.name, title: g.quant || g.file, sub: twin && g.quant ? g.file : "", tags, size: g.size, off: !whole(g), disk: g.disk || null,
+               hub: true, del: m || null };
     }) : [];
     const rawComps = j && Array.isArray(j.companions) ? j.companions : [
       ...(j && j.mtp ? [{ name: repoSel + ":" + baseName(j.mtp.path) + revSuffix, path: j.mtp.path, file: baseName(j.mtp.path),
-                          kind: "mtp", size: j.mtp.size, cached: !!j.mtp.cached, disk: null, default: true }] : []),
+                          kind: "mtp", size: j.mtp.size, cached: !!j.mtp.cached, default: true }] : []),
       ...(j && j.mmproj ? [{ name: repoSel + ":" + baseName(j.mmproj.path) + revSuffix, path: j.mmproj.path, file: baseName(j.mmproj.path),
-                             kind: "mmproj", size: j.mmproj.size, cached: !!j.mmproj.cached, disk: null, default: true }] : []),
+                             kind: "mmproj", size: j.mmproj.size, cached: !!j.mmproj.cached, default: true }] : []),
     ];
-    const comps = rawComps.map((c) => ({ ...c, key: c.name, spec: c.disk || c.name,
+    // A companion is loaded by its Hub name (repository, file, revision), never a cached copy's path: the load then
+    // checks the cache's file against the Hub's, which a path loaded as it is would not be.
+    const comps = rawComps.map((c) => ({ ...c, key: c.name, spec: c.name,
       // kind: what the list shows (the server's, from a cached header else the file's name); mode: what a load is
       // told, the cached header's kind alone (drafter_kind), "" leaving it to the loader.
       kind: c.kind === "mmproj" ? c.kind : (c.kind || c.drafter_kind || ""),
@@ -1776,7 +1798,18 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
                   : pickedModel ? [pickedModel.name]
                   : atCache ? modelsOf(cacheDir).filter(standalone).map((m) => m.name)
                   : dir ? dir.models.filter(standalone).map((m) => m.name) : [];
-  const cmdModel = shownRows.includes(target) ? target : loadedWant ? loadedWant.model : L.remembered ? L.remembered.model : "";
+  // The file of a row shown (its disk, as the rows give it): a Hub row's at the revision shown, none when it is not
+  // cached (a cached copy of the same name may be another commit's), else the catalog's or the folder's entry.
+  const hubRowOf = (name) => hubTab && hubDetailMatch ? repoModels(hubDetailMatch).find((x) => x.name === name) : null;
+  const diskOf = (name) => {
+    const g = hubRowOf(name);
+    if (g) return g.disk || null;
+    const m = entryOf(name) || (pickedModel && pickedModel.name === name ? pickedModel : null) ||
+      (dir ? dir.models.find((x) => x.name === name) : null);
+    return (m && m.path) || null;
+  };
+  const cmdModel = shownRows.includes(target) ? loadNameOf(target, diskOf(target), !!hubRowOf(target))
+                 : loadedWant ? loadedWant.model : L.remembered ? L.remembered.model : "";
   // The Hub's adapters, asked for when the LoRA tab is shown, again for another model or another base.  A base typed
   // by hand is the model's then shown: another model's is its own again.
   useEffect(() => setLoraBase(""), [cmdModel]);

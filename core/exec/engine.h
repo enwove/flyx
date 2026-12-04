@@ -97,6 +97,9 @@ struct EngineOptions {
   std::string lora_file;
   // Optional multimodal vision projector companion GGUF (mmproj-*.gguf). Empty: none.
   std::string mmproj_file;
+  // A Hub name without a tier, of a repository of .flyx tiers with a flyx-tiers.json (apps/common/model_source.h:
+  // pick_tier): its tier of the most quality that loads on this machine, not the one of the longest context (--prefer).
+  bool prefer_quality = false;
   // Disable loading any vision encoder even if mmproj weights are present (--no-vision).
   bool vision = true;
   // Where vision encoder weights live: "disk" (default: auto-deleted temp file on disk, 0 bytes VRAM & 0 bytes

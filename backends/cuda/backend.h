@@ -380,6 +380,9 @@ inline constexpr int kBackendDevice = 0;
 // runtime/device_stats.cpp: NVML figures of the device probe() chose.
 void remember_device(int device);
 int device_stats(flyx_device_stats* out);
+// The card as flyx_device_info names it (ABI 78): NVML's total memory (nvidia-smi's memory.total; 0 without NVML)
+// and whether a display is active on it (nvmlDeviceGetDisplayActive, else nvmlDeviceGetDisplayMode; -1 unknown).
+void card_of(uint64_t* mem_card, int32_t* display);
 // The device's free and total memory, as the budget (memory()) and device_malloc read them.  On Windows NVML's free
 // memory (nvidia-smi's): cudaMemGetInfo's there is the video memory manager's budget for the process, 0.65 GB or more
 // below it once 5 of 8 GB are held, and 0 while 0.65 GB are free (device_stats.cpp).  false: no figure.

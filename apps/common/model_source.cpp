@@ -16,6 +16,7 @@
 #include <set>
 #include <tuple>
 
+#include "core/interfaces/json_depth.h"
 #include "core/interfaces/model.h"
 #include "core/interfaces/options.h"
 #include "core/modelfile/modelfile.h"
@@ -537,6 +538,200 @@ std::vector<LocalModel> scan_model_dirs(const std::vector<std::string>& dirs, in
   return out;
 }
 
+Machine this_machine(const EngineOptions& eo) {
+  Machine m;
+  m.ram_bytes = os::system_memory().total;
+  std::string backend, err;
+  flyx_device_info info{};
+  if (!probe_device(eo, &backend, &info, &err)) return m.probe_error = err.empty() ? "no backend opened" : err, m;
+  // Without NVML the card's memory is the runtime's, a little short of nvidia-smi's (the driver's own share).
+  m.gpu_mib = (info.mem_card ? info.mem_card : info.mem_total) >> 20;
+  if (info.display >= 0) m.display = info.display != 0;
+  return m;
+}
+
+namespace {
+
+// A pick of a flyx-tiers.json entry ("quality" or "long_context").
+struct ManifestPick {
+  std::string file, drafter;
+  std::map<uint64_t, uint64_t> ctx;  // tokens by the rams' GB; 0: it does not load with that RAM
+};
+struct ManifestCard {
+  double vram_gb = 0;
+  uint64_t card_mib = 0;
+  bool headless = false;
+  std::optional<ManifestPick> quality, long_context;
+};
+
+bool whole(const nlohmann::json& v) { return v.is_number_unsigned() || (v.is_number_integer() && v >= 0); }
+
+// A value as an error names it: a number, string or literal as written, an array or object by its type alone.
+std::string shown(const nlohmann::json& v) { return v.is_primitive() ? v.dump() : std::string("an ") + v.type_name(); }
+
+// A tier as the log names it: the quantization its file's name carries, else the name.
+std::string tier_label(const std::string& file) {
+  const std::string q = hub::quant_in_name(file);
+  return q.empty() ? file : q;
+}
+
+// flyx-tiers.json read and checked whole (format 1), every file it names one of `files` (empty: a .flyx at the
+// repository's top); rams in ascending order.
+bool read_manifest(const std::string& text, const std::vector<std::string>& files, std::vector<uint64_t>* rams,
+                   std::vector<ManifestCard>* cards, std::string* smaller, std::string* err) {
+  const auto bad = [&](const std::string& what) { return *err = "flyx-tiers.json: " + what, false; };
+  // Bounded before parsing: copying or dumping a parsed value recurses once a level.
+  if (!interfaces::json_depth_within(text))
+    return bad("nested more than " + std::to_string(interfaces::kMaxJsonDepth) + " deep");
+  const nlohmann::json j = nlohmann::json::parse(text, nullptr, false);
+  if (!j.is_object()) return bad("no JSON object");
+  if (!j.contains("format") || !j["format"].is_number_integer()) return bad("no format number");
+  if (j["format"] != 1) return bad("format " + j["format"].dump() + ", and this flyx reads format 1");
+  if (j.contains("model") && !j["model"].is_string()) return bad("\"model\" is no string");
+  if (j.contains("measured") && !j["measured"].is_object()) return bad("\"measured\" is no object");
+  if (j.contains("smaller") && !j["smaller"].is_string()) return bad("\"smaller\" is no string");
+  *smaller = j.value("smaller", "");
+  if (!j.contains("rams") || !j["rams"].is_array() || j["rams"].empty()) return bad("\"rams\" is no list of GB");
+  rams->clear();
+  for (const auto& r : j["rams"]) {
+    if (!whole(r) || r == 0) return bad("\"rams\" holds " + shown(r) + ", no whole number of GB");
+    rams->push_back(r.get<uint64_t>());
+  }
+  std::sort(rams->begin(), rams->end());
+  if (const auto twice = std::adjacent_find(rams->begin(), rams->end()); twice != rams->end())
+    return bad("\"rams\" holds " + std::to_string(*twice) + " twice");
+  std::map<std::string, uint64_t> ram_keys;  // a ctx key, the GB it is
+  for (uint64_t r : *rams) ram_keys[std::to_string(r)] = r;
+  if (!j.contains("cards") || !j["cards"].is_array() || j["cards"].empty()) return bad("\"cards\" is no list of cards");
+  cards->clear();
+  for (const auto& c : j["cards"]) {
+    const std::string at = "cards[" + std::to_string(cards->size()) + "]";
+    if (!c.is_object()) return bad(at + " is no object");
+    if (!c.contains("vram_gb") || !c["vram_gb"].is_number() || !(c["vram_gb"].get<double>() > 0))
+      return bad(at + ".vram_gb is no positive number");
+    if (!c.contains("card_mib") || !whole(c["card_mib"]) || c["card_mib"] == 0)
+      return bad(at + ".card_mib is no whole number of MiB");
+    if (!c.contains("headless") || !c["headless"].is_boolean()) return bad(at + ".headless is neither true nor false");
+    ManifestCard card;
+    card.vram_gb = c["vram_gb"].get<double>();
+    card.card_mib = c["card_mib"].get<uint64_t>();
+    card.headless = c["headless"].get<bool>();
+    for (const std::string key : {"quality", "long_context"}) {
+      if (!c.contains(key)) continue;
+      const nlohmann::json& p = c[key];
+      const std::string where = at + "." + key;
+      if (!p.is_object()) return bad(where + " is no object");
+      if (!p.contains("file") || !p["file"].is_string()) return bad(where + ".file is no string");
+      interfaces::DrafterMode mode;
+      if (!p.contains("drafter") || !p["drafter"].is_string() || p["drafter"].get<std::string>().empty() ||
+          !interfaces::parse_drafter_mode(p["drafter"].get<std::string>(), &mode))
+        return bad(where + ".drafter is no --drafter word (" + interfaces::drafter_mode_words() + ")");
+      if (p.contains("tok_s") && !p["tok_s"].is_number()) return bad(where + ".tok_s is no number");
+      if (p.contains("tok_s_card") && !p["tok_s_card"].is_boolean())
+        return bad(where + ".tok_s_card is neither true nor false");
+      ManifestPick pick;
+      pick.file = p["file"].get<std::string>();
+      pick.drafter = p["drafter"].get<std::string>();
+      if (files.empty() ? !hub::flyx_tier_path(pick.file)
+                        : std::find(files.begin(), files.end(), pick.file) == files.end())
+        return bad(where + " names " + pick.file + ", which is no .flyx tier at the repository's top");
+      if (!p.contains("ctx") || !p["ctx"].is_object()) return bad(where + ".ctx is no object");
+      for (const auto& [ram, tokens] : p["ctx"].items()) {
+        const auto r = ram_keys.find(ram);
+        if (r == ram_keys.end()) return bad(where + ".ctx has \"" + ram + "\", which is none of the rams");
+        if (!whole(tokens)) return bad(where + ".ctx[\"" + ram + "\"] is no whole number of tokens");
+        pick.ctx[r->second] = tokens.get<uint64_t>();
+      }
+      if (pick.ctx.size() != rams->size()) return bad(where + ".ctx lacks one of the rams");
+      (key == "quality" ? card.quality : card.long_context) = std::move(pick);
+    }
+    cards->push_back(std::move(card));
+  }
+  return true;
+}
+
+}  // namespace
+
+bool pick_tier(const std::string& manifest, const std::vector<std::string>& files, const Machine& m,
+               bool prefer_quality, TierPick* out, std::string* err) {
+  *out = {};
+  std::vector<uint64_t> rams;
+  std::vector<ManifestCard> cards;
+  std::string smaller;
+  if (!read_manifest(manifest, files, &rams, &cards, &smaller, err)) return false;
+  if (m.gpu_mib == 0) return true;  // no GPU: no card measured is this machine's
+  // A display's memory on the card is memory a headless card of the same size has to spare: a card with one (or
+  // not known to have none) takes only entries measured with one; a headless card its own first, size for size.
+  const bool headless = m.display.has_value() && !*m.display;
+  std::vector<const ManifestCard*> fit;
+  bool measured_smaller = false;  // an entry this GPU holds, measured headless alone
+  for (const ManifestCard& c : cards) {
+    if (c.card_mib > m.gpu_mib) continue;
+    measured_smaller = true;
+    if (!c.headless || headless) fit.push_back(&c);
+  }
+  // Of a card size, a headless card's own entries first (a display's are all a card with one has), then the most MiB.
+  std::stable_sort(fit.begin(), fit.end(), [](const ManifestCard* a, const ManifestCard* b) {
+    if (a->vram_gb != b->vram_gb) return a->vram_gb > b->vram_gb;
+    if (a->headless != b->headless) return a->headless;
+    return a->card_mib > b->card_mib;
+  });
+  const std::string card_mib = std::to_string(m.gpu_mib) + " MiB";
+  const std::string try_smaller = smaller.empty() ? "" : "; try " + smaller;
+  if (fit.empty()) {
+    if (measured_smaller)
+      return *err = "this repository's tiers were measured on headless cards alone, and this card (" + card_mib +
+                    ") has a display on it" + (m.display ? "" : " as far as flyx can tell") + try_smaller +
+                    (smaller.empty() ? "; " : ", or ") + "move the display to another GPU",
+             false;
+    uint64_t least = UINT64_MAX;
+    for (const ManifestCard& c : cards) least = std::min(least, c.card_mib);
+    return *err = "this card (" + card_mib + ") is smaller than the smallest this repository was measured for (" +
+                  std::to_string(least) + " MiB)" + try_smaller,
+           false;
+  }
+  // The RAM column: the most RAM the machine has, which reports a few percent less than is fitted.
+  const double ram_gib = double(m.ram_bytes) / double(1ull << 30);
+  uint64_t col = rams.front();
+  for (uint64_t r : rams)
+    if (double(r) * 0.9 <= ram_gib) col = r;
+  const auto loads = [&](const std::optional<ManifestPick>& p) { return p && p->ctx.at(col) > 0; };
+  const std::string want_word = prefer_quality ? "quality" : "long context";
+  const std::string other_word = prefer_quality ? "long context" : "quality";
+  for (const ManifestCard* c : fit) {
+    const std::optional<ManifestPick>& want = prefer_quality ? c->quality : c->long_context;
+    const std::optional<ManifestPick>& other = prefer_quality ? c->long_context : c->quality;
+    if (!loads(want) && !loads(other)) continue;  // neither with this RAM: the next smaller card's
+    const ManifestPick& pick = loads(want) ? *want : *other;
+    char gb[32];
+    std::snprintf(gb, sizeof gb, "%g", c->vram_gb);
+    std::string r = std::string(gb) + " GB card (" + card_mib +
+                    (c->card_mib != m.gpu_mib ? ", measured on " + std::to_string(c->card_mib) : "") + ", " +
+                    (!m.display ? "a display taken to be on it" : *m.display ? "a display on it" : "headless") +
+                    "), " + std::to_string(col) + " GB RAM: " + tier_label(pick.file) + ", " +
+                    std::to_string(pick.ctx.at(col)) + " tokens";
+    r += pick.drafter == "none" ? ", no drafter" : " with " + pick.drafter;
+    r += " (";
+    if (loads(want)) {
+      r += want_word;
+      if (loads(other))
+        r += std::string("; --prefer ") + (prefer_quality ? "context" : "quality") + ": " + tier_label(other->file) +
+             ", " + std::to_string(other->ctx.at(col)) + " tokens";
+    } else {
+      r += other_word + ": " +
+           (want ? "the " + want_word + " tier does not load with " + std::to_string(col) + " GB RAM"
+                 : "no " + want_word + " tier measured for this card");
+    }
+    out->file = pick.file;
+    out->drafter = pick.drafter;
+    out->reason = r + ")";
+    return true;
+  }
+  return *err = "no tier this repository was measured with loads on this card (" + card_mib + ") with " +
+                std::to_string(col) + " GB RAM" + try_smaller,
+         false;
+}
+
 namespace {
 
 std::string gigabytes(uint64_t n) {
@@ -545,10 +740,100 @@ std::string gigabytes(uint64_t n) {
   return s;
 }
 
+// A repository's manifest of its .flyx tiers, the cards they were measured on (docs/models.md), at its top.
+constexpr const char* kTiersFile = "flyx-tiers.json";
+constexpr uint64_t kTiersMaxBytes = 1u << 20;
+
+// A name without a tier, of a repository of .flyx tiers with a flyx-tiers.json: the tier it picks for this machine
+// in *files, the reason in *note, the drafter it was measured with on this card in *drafter.  *files is left empty
+// where the repository has no manifest, or a model select() reads before .flyx files (a GGUF's, a checkpoint's), or
+// the machine no GPU: select() then serves its tier or asks for a name, as without a manifest.  A manifest beside no
+// tier at the top (a .flyx in a directory alone) still picks, and its pick is refused rather than that file served.
+// A repository read from the cache (offline, or the Hub not reached) lists the files fetched alone, its tiers
+// fetched or not: the files the manifest names are taken at their word (a tier's name, flyx_tier_path), and a pick
+// not in the cache is refused rather than another file served.
+bool choose_tier(const hub::Repo& r, const TierChoice& choice, const std::atomic<bool>* stop,
+                 std::vector<hub::RepoFile>* files, std::string* note, std::string* drafter, std::string* err,
+                 const PathAllowFn& allow_path) {
+  const std::vector<hub::FlyxTier> tiers = hub::flyx_tiers(r);
+  const auto manifest = std::find_if(r.files.begin(), r.files.end(),
+                                     [](const hub::RepoFile& f) { return f.path == kTiersFile; });
+  // select() reads a GGUF model, or config.json with safetensors, before any .flyx file: no manifest of tiers there.
+  const auto has = [&](auto is) { return std::any_of(r.files.begin(), r.files.end(), is); };
+  const bool checkpoint = has([](const hub::RepoFile& f) { return f.path == "config.json"; }) &&
+                          has([](const hub::RepoFile& f) {
+                            return f.path.find('/') == std::string::npos && f.path.ends_with(".safetensors");
+                          });
+  // A manifest the Hub lists beside a path that a case-insensitive file system names as it (the cache, holding one,
+  // may show either spelling or neither as flyx-tiers.json): no manifest to read, and none absent either.
+  const bool manifest_aliased = hub::is_aliased(r, kTiersFile);
+  if ((manifest == r.files.end() && !manifest_aliased) || !choice.machine || !hub::gguf_choices(r).empty() ||
+      checkpoint)
+    return true;
+  // What the repository says without its manifest (a name asked for, its tiers listed) ends a refusal; where
+  // select() would serve a file (one tier cached, or one in a directory), the tiers there by the names that load them.
+  const auto refuse = [&](const std::string& why) {
+    std::vector<hub::RepoFile> ignored;
+    std::string listing;
+    if (hub::select(r, {r.id, "", r.revision}, &ignored, &listing)) {
+      const std::string rev = r.revision.empty() || r.revision == "main" ? "" : "@" + r.revision;
+      if (tiers.empty()) {  // its one .flyx file, which no name loads (in a directory, say): by path alone
+        listing = "No name loads its .flyx file, " + ignored[0].path + ": download it and run it by its path";
+      } else {
+        listing = "Name a tier (" + r.id + ":QUANT" + rev + "); it has:" + hub::flyx_listing(r, rev);
+      }
+    }
+    return *err = r.id + ": " + why + ". " + listing, false;
+  };
+  // The card before the manifest: with no GPU (cpu_ref) no entry is this machine's, and nothing is fetched.
+  const Machine machine = choice.machine();
+  if (!machine.probe_error.empty())
+    return refuse("flyx-tiers.json chooses a tier by the card, and no backend opened to tell it (" +
+                  machine.probe_error + ")");
+  if (machine.gpu_mib == 0) return true;
+  if (manifest_aliased)
+    return refuse(std::string(kTiersFile) + " is one name with another of its paths on a case-insensitive file system: "
+                                            "neither is read");
+  if (manifest->size > kTiersMaxBytes)
+    return refuse(std::string(kTiersFile) + " is " + std::to_string(manifest->size) + " bytes, past 1 MiB");
+  // By its commit: the branch's ref moves once the tier is fetched, not for a manifest refused or nothing fitting.
+  hub::Repo at_commit = r;
+  at_commit.revision = r.commit;
+  std::vector<std::string> paths;
+  if (!hub::fetch(at_commit, {*manifest}, &paths, {}, stop, err, allow_path)) return false;
+  if (allow_path && !allow_path(paths[0]))
+    return *err = paths[0] + ": path is not allowed by remote path policy", false;
+  std::ifstream in(to_path(paths[0]), std::ios::binary);
+  const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  std::vector<std::string> names;  // empty from the cache: its tiers are the ones fetched, not the repository's
+  if (!r.from_cache)
+    for (const hub::FlyxTier& t : tiers) names.push_back(t.file.path);
+  TierPick pick;
+  std::string why;
+  if (!pick_tier(text, names, machine, choice.prefer_quality, &pick, &why)) return refuse(why);
+  for (const hub::FlyxTier& t : tiers)
+    if (t.file.path == pick.file) files->push_back(t.file);
+  // Not a tier: not in the cache, not in the repository, or one name with another of its paths on a case-insensitive
+  // file system (hub::select serves neither of those)
+  const bool aliased = hub::is_aliased(r, pick.file);
+  if (files->empty())
+    return refuse(std::string(kTiersFile) + " picks " + pick.file + " for this machine (" + pick.reason + "), which " +
+                  (aliased ? "is one name with another of its paths on a case-insensitive file system: neither "
+                             "is served"
+                   : r.from_cache ? "is not in the cache, and the Hub is not reached"
+                                  : "the repository does not hold at its top"));
+  *note = pick.reason;
+  *drafter = pick.drafter;
+  return true;
+}
+
 // One thing named: a path as it is, else the Hub's files for the name.  A drafter's config and safetensors
-// return its directory; a single or split GGUF returns its (first) model file.
+// return its directory; a single or split GGUF returns its (first) model file.  `tier`: a model's name, whose
+// repository's flyx-tiers.json picks its tier when it names none (choose_tier; the reason in *note, the drafter it
+// was measured with in *drafter).
 bool one(const std::string& spec, const hub::ProgressFn& progress, const std::atomic<bool>* stop, std::string* path,
-         hub::Repo* repo, std::string* err, const PathAllowFn& allow_path = {}) {
+         hub::Repo* repo, std::string* err, const PathAllowFn& allow_path = {}, const TierChoice* tier = nullptr,
+         std::string* note = nullptr, std::string* drafter = nullptr) {
   std::string local;
   const LocalPathResult r1 = local_path_if_exists(spec, allow_path, &local, err);
   if (r1 == LocalPathResult::kDenied) return false;
@@ -567,7 +852,9 @@ bool one(const std::string& spec, const hub::ProgressFn& progress, const std::at
     return *err = spec + ": no such file, and not a Hugging Face name (org/name, org/name:QUANT)", false;
   std::vector<hub::RepoFile> files;
   std::vector<std::string> paths;
-  if (!hub::describe(name.repo, name.revision, repo, err, nullptr, allow_path) || !hub::select(*repo, name, &files, err) ||
+  if (!hub::describe(name.repo, name.revision, repo, err, nullptr, allow_path) ||
+      (tier && name.quant.empty() && !choose_tier(*repo, *tier, stop, &files, note, drafter, err, allow_path)) ||
+      (files.empty() && !hub::select(*repo, name, &files, err)) ||
       !hub::fetch(*repo, files, &paths, progress, stop, err, allow_path))
     return false;
   // A drafter's config and safetensors: its directory; else the (first) model file.
@@ -838,7 +1125,8 @@ bool attach_dspark(const hub::Repo& repo, const std::vector<HubGguf>& ggufs, con
 bool fetch_model(const std::string& model, const std::vector<std::string>& drafters, bool want_mtp,
                  const hub::ProgressFn& progress, const std::atomic<bool>* stop, Fetched* out, std::string* err,
                  const std::string& mmproj, bool want_vision, bool want_dspark, const std::string& lora,
-                 const PathAllowFn& allow_path, const std::vector<std::string>& shards) {
+                 const PathAllowFn& allow_path, const std::vector<std::string>& shards,
+                 const TierChoice& tier) {
   *out = {};
   for (const std::string& f : shards) {  // a path as given where it is one, else with its "~" expanded
     if (allow_path && !allow_path(f)) return *err = f + ": path is not allowed by remote path policy", false;
@@ -854,7 +1142,10 @@ bool fetch_model(const std::string& model, const std::vector<std::string>& draft
     out->shards.push_back(std::move(resolved));
   }
   hub::Repo repo;
-  if (!one(model, progress, stop, &out->model, &repo, err, allow_path)) return false;
+  std::string tier_note;
+  if (!one(model, progress, stop, &out->model, &repo, err, allow_path, &tier, &tier_note, &out->tier_drafter))
+    return false;
+  if (!tier_note.empty()) out->notes.push_back(tier_note);
   out->name = model_name_of(out->model, repo.id.empty());
   const flyx::GgufPeek own = want_mtp ? gguf_header(out->model, allow_path) : flyx::GgufPeek{};
   const int own_mtp = own.valid ? own.mtp_layers : -1;  // -1: not a GGUF, or not asked
@@ -1060,17 +1351,37 @@ hub::ProgressFn make_progress_logger(const char* prefix, double interval_ms, hub
   };
 }
 
-bool fetch_named(std::string* model, EngineOptions* eo, std::string* err) {
+std::string take_tier_drafter(const Fetched& f, bool drafters_named, EngineOptions* eo) {
+  // The file's own list takes its first drafter wherever that one reaches the context asked, at any speed, and since
+  // flyx streams layers to reach it (#70) the first can be the slower on a smaller card (Qwen3.8-27B UD-IQ4_XS on a
+  // headless 16 GB card: DSpine at 115 tok/s streaming layers from RAM, MTP at 164 streaming none).
+  if (f.tier_drafter.empty() || !eo->speculative || !eo->drafter.empty() || drafters_named ||
+      !os::getenv_str(env::kDrafter).empty())
+    return "";
+  const std::string as_measured = ", as flyx-tiers.json measured this tier on this card";
+  if (f.tier_drafter == "none") {  // measured with --no-spec: no prompt lookup either (--drafter none keeps it)
+    eo->speculative = false;
+    return "decoding plainly (--no-spec)" + as_measured;
+  }
+  eo->drafter = f.tier_drafter;
+  return "drafting with " + f.tier_drafter + as_measured;
+}
+
+bool fetch_named(std::string* model, EngineOptions* eo, std::string* err, bool choose_tier) {
   auto progress = make_progress_logger("flyx", 2000);
   Fetched f;
+  TierChoice tier;
+  if (choose_tier) tier = {eo->prefer_quality, [eo] { return this_machine(*eo); }};
   if (!fetch_model(*model, eo->drafter_files, wants_mtp(*eo), progress, nullptr, &f, err, eo->mmproj_file, eo->vision,
-                   wants_dspark(*eo, eo->drafter_files), eo->lora_file, {}, eo->shards))
+                   wants_dspark(*eo, eo->drafter_files), eo->lora_file, {}, eo->shards, tier))
     return false;
   if (f.model != *model) std::fprintf(stderr, "flyx: %s is %s\n", model->c_str(), f.model.c_str());
   for (size_t i = 0; i < eo->drafter_files.size() && i < f.drafters.size(); ++i)
     if (f.drafters[i] != eo->drafter_files[i])
       std::fprintf(stderr, "flyx: %s is %s\n", eo->drafter_files[i].c_str(), f.drafters[i].c_str());
   for (const std::string& n : f.notes) std::fprintf(stderr, "flyx: %s\n", n.c_str());
+  if (const std::string note = take_tier_drafter(f, !eo->drafter_files.empty(), eo); !note.empty())
+    std::fprintf(stderr, "flyx: %s\n", note.c_str());
   *model = f.model;
   eo->drafter_files = f.drafters;
   eo->mmproj_file = f.mmproj;

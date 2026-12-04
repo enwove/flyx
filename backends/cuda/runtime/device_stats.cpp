@@ -76,6 +76,11 @@ struct Nvml {
   decltype(&nvmlDeviceGetMaxPcieLinkGeneration) max_gen = nullptr;
   decltype(&nvmlDeviceGetMaxPcieLinkWidth) max_lanes = nullptr;
 #endif
+  // nvmlDeviceGetDisplayActive and nvmlDeviceGetDisplayMode (optional): an nvmlEnableState_t, 1 enabled
+  int (*display_active)(NvmlDevice*, int*) = nullptr;
+  int (*display_mode)(NvmlDevice*, int*) = nullptr;
+  // nvmlDeviceGetMigMode (optional): the current and pending mode, 1 enabled
+  int (*mig_mode)(NvmlDevice*, unsigned int*, unsigned int*) = nullptr;
   NvmlDevice* dev = nullptr;
 };
 
@@ -165,6 +170,9 @@ void open_nvml() {
   bind(lib, "nvmlDeviceGetMaxPcieLinkGeneration", &n.max_gen);
   bind(lib, "nvmlDeviceGetMaxPcieLinkWidth", &n.max_lanes);
 #endif
+  bind(lib, "nvmlDeviceGetDisplayActive", &n.display_active);
+  bind(lib, "nvmlDeviceGetDisplayMode", &n.display_mode);
+  bind(lib, "nvmlDeviceGetMigMode", &n.mig_mode);
   g_ready = all && n.init() == 0 && n.by_bus_id(g_bus_id.c_str(), &n.dev) == 0;
 }
 
@@ -252,6 +260,21 @@ uint64_t host_pinned_budget() {
   return UINT64_MAX;
 }
 
+namespace {
+
+// Whether the device NVML opened (the CUDA device's bus ID) is the whole card: NVML says it has no MIG
+// (NVML_ERROR_NOT_SUPPORTED) or MIG is off.  With MIG on, or its state not known (no such call, another error), the
+// CUDA device may be a slice of it, whose memory is the runtime's and not NVML's (g_nvml_mu need not be held: NVML is
+// open).
+bool whole_card() {
+  constexpr int kNvmlNotSupported = 3;
+  unsigned int mig = 0, pending = 0;
+  if (!g_nvml.mig_mode) return false;
+  const int status = g_nvml.mig_mode(g_nvml.dev, &mig, &pending);
+  return status == kNvmlNotSupported || (status == 0 && mig == 0);
+}
+
+}  // namespace
 
 // On an RTX 5060 Ti 8 GB under Windows 11 (driver 610.88), buffers allocated one after another: cudaMemGetInfo's free
 // memory is NVML's to 5.1 GB held, 650 MB below it at 5.4, 0 at 6.7 GB held with 645 MiB free by NVML.  Buffers of
@@ -298,7 +321,7 @@ bool gpu_memory(size_t* free, size_t* total) {
       g_tried = true;
       open_nvml();
     }
-    ready = g_ready;
+    ready = g_ready && whole_card();  // a MIG slice's memory is the runtime's
   }
   NvmlFigures n;
   NvmlMemory2 m2{};
@@ -349,6 +372,30 @@ PcieCounters pcie_counters(bool query_cap) {
   out.valid = true;
 #endif
   return out;
+}
+
+// Whether a display is active on the card: the desktop's memory on it is what a headless card of the same memory
+// has to spare, so a tier measured on one is not the other's.  Display mode (a monitor connected) where the driver
+// does not tell the active state.  No card memory where MIG is on or its state is not known: the bus ID names the
+// whole card, and the CUDA device may be a slice of it, whose memory is the runtime's total.
+void card_of(uint64_t* mem_card, int32_t* display) {
+  *mem_card = 0;
+  *display = -1;
+  {
+    std::lock_guard<std::mutex> lock(g_nvml_mu);
+    if (!g_tried && !g_bus_id.empty()) {
+      g_tried = true;
+      open_nvml();
+    }
+    if (!g_ready) return;
+  }
+  const Nvml& n = g_nvml;
+  NvmlMemory m{};
+  if (whole_card() && n.memory(n.dev, &m) == 0) *mem_card = m.total;
+  int state = 0;
+  if ((n.display_active && n.display_active(n.dev, &state) == 0) ||
+      (n.display_mode && n.display_mode(n.dev, &state) == 0))
+    *display = state != 0 ? 1 : 0;
 }
 
 int device_stats(flyx_device_stats* out) {

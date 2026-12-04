@@ -222,12 +222,22 @@ def check_listing(url, file):
     older = entries["Old-Q4_0.gguf"]
     assert (older["mtp"], older["mmproj"], older["dflash2"]) == ("in-repo", None, None), older
     assert entries["mtp-layer.gguf"]["drafter_kind"] == "mtp"
+    # A companion is offered by the name that loads it (repository:file, never its path in the cache): not one whose
+    # file's name selects another file (sub/helper.gguf's names helper.gguf), nor one the Hub listed beside another
+    # of its paths a case-insensitive file system names the same (the record kept beside the snapshots): a fetch
+    # serves neither of those.
+    (snap / "sub").mkdir()
+    (snap / "sub" / "helper.gguf").write_bytes(gguf(0, "dflash"))
+    (cached / "flyx-aliased").mkdir()
+    (cached / "flyx-aliased" / commit).write_text(json.dumps(["mmproj-markov.gguf", "MMPROJ-markov.gguf"]),
+                                                  encoding="ascii")
     with urlopen(url + "/v1/hub/files?repo=" + repo, timeout=5) as response:
         details = json.load(response)
     assert {m["name"] for m in details["ggufs"]} == {repo + ":Q8_0", repo + ":Q6_K"}, details
-    assert {c["file"]: c["kind"] for c in details["companions"]} == {
-        "helper.gguf": "dflash2", "mmproj-Q4_0.gguf": "dflash2",
-        "mtp-vision.gguf": "mmproj", "mmproj-markov.gguf": "dspark"}, details
+    assert {c["path"]: (c["name"], c["kind"]) for c in details["companions"]} == {
+        "helper.gguf": (repo + ":helper.gguf", "dflash2"), "mmproj-Q4_0.gguf": (repo + ":mmproj-Q4_0.gguf", "dflash2"),
+        "mtp-vision.gguf": (repo + ":mtp-vision.gguf", "mmproj")}, details
+    assert not any("disk" in c for c in details["companions"]), details
     assert details["mmproj"]["path"] == "mtp-vision.gguf" and details["mtp"] is None, details
 
 

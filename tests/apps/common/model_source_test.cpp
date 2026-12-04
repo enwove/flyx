@@ -171,6 +171,173 @@ int main(int argc, char** argv) {
     check(ok && fs::path(to_path(f.model)).filename() == "Ink-Tiny-Q4_K_M.flyx" && f.drafters.empty(),
           "a packed file: no DSpark drafter taken beside it" + (ok ? "" : ": " + err));
   }
+  {  // a repository of .flyx tiers with a flyx-tiers.json: a name without a tier takes the one it picks for the card
+    const std::string commit(40, 'c');
+    const fs::path cached = tmp / "cache" / "models--acme--Ink-Tiers-flyx";
+    fs::create_directories(cached / "refs");
+    std::ofstream(cached / "refs" / "main", std::ios::binary) << commit;
+    const fs::path snap = cached / "snapshots" / commit;
+    fs::create_directories(snap);
+    flyx::ModelFile gguf;
+    check(gguf.open(from_path(model), &err) &&
+              flyx::modelfile::write_packed(gguf, {}, from_path(snap / "Ink-Tiny-Q4_K_M.flyx"), &err) &&
+              flyx::modelfile::write_packed(gguf, {}, from_path(snap / "Ink-Tiny-Q8_0.flyx"), &err),
+          "two tiers packed: " + err);
+    const auto manifest = [&](const std::string& text) {
+      std::ofstream(snap / "flyx-tiers.json", std::ios::binary | std::ios::trunc) << text;
+    };
+    manifest(R"({"format": 1, "rams": [16, 32], "smaller": "acme/Ink-Smaller-flyx", "cards": [
+        {"vram_gb": 16, "card_mib": 16303, "headless": false,
+         "quality": {"file": "Ink-Tiny-Q8_0.flyx", "drafter": "mtp", "ctx": {"16": 4096, "32": 8192}},
+         "long_context": {"file": "Ink-Tiny-Q4_K_M.flyx", "drafter": "none", "ctx": {"16": 16384, "32": 32768}}}]})");
+    const auto tiered = [&](const std::string& name, uint64_t gpu_mib, bool prefer_quality) {
+      const flyx::apps::TierChoice tier{prefer_quality, [gpu_mib] {
+                                          return flyx::apps::Machine{gpu_mib, true, 32ull << 30, {}};
+                                        }};
+      return flyx::apps::fetch_model(name, {}, false, {}, nullptr, &f, &err, "", false, false, "", {}, {}, tier);
+    };
+    const auto file_of = [&] { return from_path(fs::path(to_path(f.model)).filename()); };
+    ok = tiered("acme/Ink-Tiers-flyx", 16303, false);
+    check(ok && file_of() == "Ink-Tiny-Q4_K_M.flyx" && !f.notes.empty() &&
+              f.notes[0] == "16 GB card (16303 MiB, a display on it), 32 GB RAM: Q4_K_M, 32768 tokens, no drafter "
+                            "(long context; --prefer quality: Q8_0, 8192 tokens)",
+          "no tier named: the manifest's long-context tier, and why" + (ok ? ": " + f.notes[0] : ": " + err));
+    check(ok && f.tier_drafter == "none", "a pick measured decoding plainly: none to draft with: " + f.tier_drafter);
+    ok = tiered("acme/Ink-Tiers-flyx", 16303, true);
+    check(ok && file_of() == "Ink-Tiny-Q8_0.flyx", "--prefer quality: its quality tier" + (ok ? "" : ": " + err));
+    check(ok && f.tier_drafter == "mtp", "the quality pick's drafter, as measured on the card: " + f.tier_drafter);
+    ok = tiered("acme/Ink-Tiers-flyx", 8151, false);
+    check(!ok && err.find("this card (8151 MiB) is smaller than the smallest this repository was measured for "
+                          "(16303 MiB); try acme/Ink-Smaller-flyx") != std::string::npos &&
+              err.find("holds several .flyx files: name one") != std::string::npos &&
+              err.find("acme/Ink-Tiers-flyx:Q8_0") != std::string::npos,
+          "a card too small: the smaller repository named, the tiers listed: " + err);
+    ok = tiered("acme/Ink-Tiers-flyx", 0, false);
+    check(!ok && err.find("holds several .flyx files: name one") != std::string::npos,
+          "no GPU: a tier is to be named, as without a manifest: " + err);
+    ok = flyx::apps::fetch_model("acme/Ink-Tiers-flyx", {}, false, {}, nullptr, &f, &err, "", false, false);
+    check(!ok && err.find("holds several .flyx files: name one") != std::string::npos,
+          "no machine to choose by (flyx tokenize): a tier is to be named: " + err);
+    manifest(R"({"format": 2, "cards": []})");
+    ok = tiered("acme/Ink-Tiers-flyx:Q8_0", 16303, false);
+    check(ok && file_of() == "Ink-Tiny-Q8_0.flyx", "a tier named: the manifest is not read" + (ok ? "" : ": " + err));
+    check(ok && f.tier_drafter.empty(), "a tier named: no drafter from the manifest: " + f.tier_drafter);
+    ok = tiered("acme/Ink-Tiers-flyx", 16303, false);
+    check(!ok && err.starts_with("acme/Ink-Tiers-flyx: flyx-tiers.json: format 2, and this flyx reads format 1. ") &&
+              err.find("acme/Ink-Tiers-flyx:Q4_K_M") != std::string::npos,
+          "a manifest of another format refused, the tiers listed: " + err);
+    manifest(R"({"format": 1, "rams": [16], "cards": [{"vram_gb": 16, "card_mib": 16303, "headless": false,
+        "long_context": {"file": "Ink-Tiny-Q2_K.flyx", "drafter": "mtp", "ctx": {"16": 16384}}}]})");
+    ok = tiered("acme/Ink-Tiers-flyx", 16303, false);
+    check(!ok && err.find("flyx-tiers.json picks Ink-Tiny-Q2_K.flyx for this machine (16 GB card") !=
+                     std::string::npos &&
+              err.find("which is not in the cache, and the Hub is not reached") != std::string::npos &&
+              err.find("acme/Ink-Tiers-flyx:Q8_0") != std::string::npos,
+          "from the cache: a pick not fetched refused, not another tier served; the cached tiers listed: " + err);
+    manifest(R"({"format": 1, "rams": [16], "cards": [{"vram_gb": 16, "card_mib": 16303, "headless": false,
+        "long_context": {"file": "sub/Ink-Tiny-Q2_K.flyx", "drafter": "mtp", "ctx": {"16": 16384}}}]})");
+    ok = tiered("acme/Ink-Tiers-flyx", 16303, false);
+    check(!ok && err.find("names sub/Ink-Tiny-Q2_K.flyx, which is no .flyx tier at the repository's top") !=
+                     std::string::npos,
+          "from the cache: a file that is no .flyx at the top refused: " + err);
+
+    // No GPU: the manifest is not read (a CPU-only load chooses nothing by it), a broken one included.
+    manifest(R"({"format": 2, "cards": []})");
+    ok = tiered("acme/Ink-Tiers-flyx", 0, false);
+    check(!ok && err.find("holds several .flyx files: name one") != std::string::npos &&
+              err.find("format 2") == std::string::npos,
+          "no GPU: the manifest not read, a tier to be named: " + err);
+    // A backend that did not open: its reason, not a bare request to name a tier.
+    const flyx::apps::TierChoice unprobed{false, [] {
+                                            flyx::apps::Machine m;
+                                            m.probe_error = "libcudart.so.13: cannot open shared object file";
+                                            return m;
+                                          }};
+    ok = flyx::apps::fetch_model("acme/Ink-Tiers-flyx", {}, false, {}, nullptr, &f, &err, "", false, false, "", {}, {},
+                                 unprobed);
+    check(!ok && err.find("no backend opened to tell it (libcudart.so.13: cannot open shared object file)") !=
+                     std::string::npos &&
+              err.find("holds several .flyx files: name one") != std::string::npos,
+          "a backend that did not open: why, then the tiers listed: " + err);
+
+    // From the cache with one tier fetched (another listed by the manifest only): the manifest still chooses, its
+    // drafter included, rather than the one cached file served as a repository's only tier.
+    fs::remove(snap / "Ink-Tiny-Q4_K_M.flyx");
+    manifest(R"({"format": 1, "rams": [16, 32], "cards": [
+        {"vram_gb": 16, "card_mib": 16303, "headless": false,
+         "quality": {"file": "Ink-Tiny-Q8_0.flyx", "drafter": "mtp", "ctx": {"16": 4096, "32": 8192}},
+         "long_context": {"file": "Ink-Tiny-Q4_K_M.flyx", "drafter": "none", "ctx": {"16": 16384, "32": 32768}}}]})");
+    ok = tiered("acme/Ink-Tiers-flyx", 16303, true);
+    check(ok && file_of() == "Ink-Tiny-Q8_0.flyx" && f.tier_drafter == "mtp" && !f.notes.empty(),
+          "from the cache, one tier fetched: the manifest's pick and its drafter, the tier it names not fetched "
+          "no refusal" + (ok ? ": " + f.tier_drafter : ": " + err));
+    ok = tiered("acme/Ink-Tiers-flyx", 16303, false);
+    check(!ok && err.find("picks Ink-Tiny-Q4_K_M.flyx for this machine") != std::string::npos &&
+              err.find("Name a tier (acme/Ink-Tiers-flyx:QUANT); it has:\n  acme/Ink-Tiers-flyx:Q8_0") !=
+                  std::string::npos,
+          "from the cache, the pick not fetched and one other tier: refused, that tier listed: " + err);
+    // From the cache with no tier at the top (one in a directory): the manifest picks, and its pick is refused
+    // rather than the file in the directory served.
+    fs::create_directories(snap / "sub");
+    fs::rename(snap / "Ink-Tiny-Q8_0.flyx", snap / "sub" / "Ink-Tiny-Q8_0.flyx");
+    ok = tiered("acme/Ink-Tiers-flyx", 16303, true);
+    check(!ok && err.find("picks Ink-Tiny-Q8_0.flyx for this machine") != std::string::npos &&
+              err.find("No name loads its .flyx file, sub/Ink-Tiny-Q8_0.flyx: download it and run it by its path") !=
+                  std::string::npos,
+          "from the cache, a file in a directory alone: the manifest's pick refused, not that file served: " + err);
+    // The pick beside a file whose name differs from it in case alone (a case-sensitive file system holds both):
+    // refused, saying so, neither served.  A case-insensitive one keeps one file: nothing to check there.
+    fs::copy_file(snap / "sub" / "Ink-Tiny-Q8_0.flyx", snap / "Ink-Tiny-Q8_0.flyx");
+    std::ofstream(snap / "ink-tiny-q8_0.flyx", std::ios::binary) << "x";
+    size_t top = 0;
+    for (const auto& e : fs::directory_iterator(snap)) top += e.path().extension() == ".flyx";
+    if (top == 2) {
+      ok = tiered("acme/Ink-Tiers-flyx", 16303, true);
+      check(!ok && err.find("picks Ink-Tiny-Q8_0.flyx for this machine") != std::string::npos &&
+                err.find("which is one name with another of its paths on a case-insensitive file system: neither is "
+                         "served") !=
+                    std::string::npos,
+            "from the cache, the pick beside a name that differs in case alone: refused, saying so: " + err);
+    }
+    // From the cache, with the Hub's paths that are one name on a case-insensitive file system kept beside it
+    // (flyx-aliased/<commit>), the cache holding one spelling of each: a repository of its own each.
+    const auto aliased_repo = [&](const std::string& name, const std::string& record, const std::string& tier,
+                                  const std::string& manifest_name, const std::string& pick) {
+      const fs::path dir = tmp / "cache" / ("models--acme--" + name), at = dir / "snapshots" / commit;
+      fs::create_directories(dir / "refs");
+      fs::create_directories(dir / "flyx-aliased");
+      fs::create_directories(at);
+      std::ofstream(dir / "refs" / "main", std::ios::binary) << commit;
+      std::ofstream(dir / "flyx-aliased" / commit, std::ios::binary) << record;
+      flyx::ModelFile packed;
+      check(packed.open(from_path(model), &err) &&
+                flyx::modelfile::write_packed(packed, {}, from_path(at / tier), &err),
+            name + ": its tier packed: " + err);
+      std::ofstream(at / manifest_name, std::ios::binary)
+          << R"({"format": 1, "rams": [16], "cards": [{"vram_gb": 16, "card_mib": 16303, "headless": false,
+                 "long_context": {"file": ")" + pick + R"(", "drafter": "mtp", "ctx": {"16": 16384}}}]})";
+      return "acme/" + name;
+    };
+    // The manifest the Hub lists beside FLYX-TIERS.JSON, the cache holding that: neither read, nor its tier served
+    // as by a repository with no manifest.
+    ok = tiered(aliased_repo("Ink-Cased-Manifest-flyx", R"(["FLYX-TIERS.JSON","flyx-tiers.json"])",
+                             "Ink-Tiny-Q4_K_M.flyx", "FLYX-TIERS.JSON", "Ink-Tiny-Q4_K_M.flyx"),
+                16303, false);
+    check(!ok && err.find("flyx-tiers.json is one name with another of its paths on a case-insensitive file system: "
+                          "neither is read") != std::string::npos,
+          "from the cache, a manifest one name with another: refused, not taken as no manifest: " +
+              (ok ? file_of() : err));
+    // The pick beside Ink-Tiny-Q8_0.flyx. (Win32's trailing dot), the cache's one .flyx file: refused, and no word
+    // of running it by its path (that is for a file no name loads alone, in a directory).
+    ok = tiered(aliased_repo("Ink-Dotted-flyx", R"(["Ink-Tiny-Q8_0.flyx","Ink-Tiny-Q8_0.flyx."])",
+                             "Ink-Tiny-Q8_0.flyx", "flyx-tiers.json", "Ink-Tiny-Q8_0.flyx"),
+                16303, false);
+    check(!ok && err.find("which is one name with another of its paths on a case-insensitive file system") !=
+                     std::string::npos &&
+              err.find("run it by its path") == std::string::npos &&
+              err.find("Ink-Tiny-Q8_0.flyx  (") != std::string::npos,
+          "from the cache, the pick one name with a path that is no .flyx: refused, no run-by-path hint: " + err);
+  }
   const std::string plain = cached_repo("Ink-Plain-GGUF", {{"dspark-Ink-Tiny-Q8_0.gguf", 0}});
   ok = fetched(plain + ":Q4_K_M", {}, true, &f, &err);
   bool said = false;
@@ -767,5 +934,42 @@ int main(int argc, char** argv) {
   set_env("HF_HUB_OFFLINE", "");
   set_env("HF_HUB_CACHE", "");
   fs::remove_all(tmp, ec);
+
+  // The drafting a load takes from flyx-tiers.json (flyx run's and flyx serve's): only where it drafts and names none.
+  {
+    using flyx::apps::take_tier_drafter;
+    flyx::apps::Fetched tiered;
+    tiered.tier_drafter = "mtp";
+    set_env("FLYX_DRAFTER", "");
+    flyx::EngineOptions eo;
+    check(take_tier_drafter(tiered, false, &eo) ==
+                  "drafting with mtp, as flyx-tiers.json measured this tier on this card" &&
+              eo.drafter == "mtp" && eo.speculative,
+          "nothing named: the manifest's drafter");
+    tiered.tier_drafter = "none";
+    eo = {};
+    check(take_tier_drafter(tiered, false, &eo) ==
+                  "decoding plainly (--no-spec), as flyx-tiers.json measured this tier on this card" &&
+              !eo.speculative && eo.drafter.empty(),
+          "a pick measured with --no-spec: no drafting, prompt lookup included (as --no-spec, not --drafter none)");
+    eo = {};
+    eo.speculative = false;
+    check(take_tier_drafter(tiered, false, &eo).empty() && eo.drafter.empty(), "--no-spec: nothing taken, nor logged");
+    tiered.tier_drafter = "mtp";
+    eo = {};
+    eo.drafter = "dspine";
+    check(take_tier_drafter(tiered, false, &eo).empty() && eo.drafter == "dspine",
+          "--drafter named: it, not the manifest's");
+    eo = {};
+    check(take_tier_drafter(tiered, true, &eo).empty() && eo.drafter.empty() && eo.speculative,
+          "a drafter file named: the manifest's not taken");
+    set_env("FLYX_DRAFTER", "mtp");
+    check(take_tier_drafter(tiered, false, &eo).empty() && eo.drafter.empty(),
+          "FLYX_DRAFTER set: the manifest's not taken");
+    set_env("FLYX_DRAFTER", "");
+    tiered.tier_drafter.clear();
+    check(take_tier_drafter(tiered, false, &eo).empty() && eo.drafter.empty() && eo.speculative,
+          "no tier chosen by a manifest: nothing");
+  }
   return flyx::test::finish("model_source_test");
 }
