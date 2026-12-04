@@ -45,9 +45,15 @@ takes the 16-row kernel or dp4a, never the prompt kernel.  Plain decoding and sp
 and keep their rounds' kernels, so rule 4 holds, and the inputs' rounding is unchanged, so rule 5 does.  What it gives
 up is only that a prompt row and the same row in a round agree bit for bit: they agree within tolerance, as bf16 and
 NVFP4 models' already do.  Option `moe_mmq=0` restores the 16-row kernel and the
-rounds' bits.  The kernel is compiled for the block types of the GGUFs it is measured on and the K types next to them
-(IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ4_NL, MXFP4, Q2_0, Q2_K, Q4_K, Q8_0), some 70 KB of release EXE a type; the
-others keep the 16-row kernel, whose bits are the rounds', so their prompt passes keep class K as before.
+rounds' bits.  The kernel is compiled for the block types of the GGUFs it is measured on and the K and I types next to them
+(IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, MXFP4, Q2_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0), some
+70 KB of release EXE a type; the others (Q4_0, Q4_1, Q5_0, Q5_1, IQ1_M) keep the 16-row kernel, whose bits are the
+rounds', so their prompt passes keep class K as before.  On Qwen4-35B-A3B's experts (IQ4_XS, Q5_K, Q6_K, IQ3_S,
+Q3_K) it runs 1.6 to 4.1 times as fast as the 16-row kernel (`cuda_bench moepf all ROWS both mmq qwen4`, 1,024 and
+4,096 rows), and the first token of a 32,000-token prompt comes 1.43 times as soon on UD-IQ4_XS and 1.94 times on
+UD-Q4_K_XL (RTX 5070 Ti, experts offloaded).  Against `--kv 16 --activations exact`, `kld` after a 3,000-token
+prompt gives KL 0.0124 on UD-IQ4_XS (before: 0.0121; `moe_mmq=0`: 0.0124) and 0.0127 on UD-Q4_K_XL (0.0129;
+0.0138): three float32 orders of the same 8-bit products, as far from the reference as each other.
 
 **NVFP4 experts' prompt passes (since 2026-11): option `moe_nvfp4`.** 3D NVFP4 experts (GGML NVFP4 GGUFs) take the
 rounds' 16-row kernel (`k_moe_nvfp4_mma`) in passes of more than 16 rows too; its sums do not depend on which rows
