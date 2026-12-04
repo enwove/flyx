@@ -1,0 +1,13 @@
+# Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+# Tuning table for NVIDIA B200: its two-part rules alone (bf16x2), every other family the defaults'.
+# 2026-12-03, Modal B200 180 GB, driver 620.70.06, power limit 1000 W, max SM clock 1965 MHz, CUDA 13.0.
+sku = "b200"
+devices = ["NVIDIA B200"]
+
+[rules]
+# bf16x2: the 1..16-row GEMMs on two bf16 parts (gemm_skinny2, a model's with routed experts), from `cuda_bench parts`
+# on Inkling-2-Mini BF16's attention GEMMs (6528x2304 1024x2304 2304x3072 32x2304 24x2304) and a one-stream Qwen4
+# MoE's of hidden size 2048 (9216x2048 2048x4096 1024x2048 2048x512), 2026-12-03, us a call summed over the nine:
+# 1 row 1.8% less than on the defaults' bf16 rules' configuration (nt 1, unroll 8), 2 to 4 rows the same, 5 to 8
+# theirs, 9 to 16 rows 2.4% less than on theirs (nt 4, unroll 4).
+bf16x2 = [{ rows = [1, 4], nt = 1, warps = 16, unroll = 16 }, { rows = [5, 16], nt = 2, warps = 16, unroll = 8 }]

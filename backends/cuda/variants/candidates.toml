@@ -482,9 +482,14 @@ bf16 = [{ rows = [1, 4], nt = 1, warps = 16, unroll = 8 }, { rows = [5, 8], nt =
 # as it loads them: a GPU's table's bf16x2 rules, or its bf16 ones where it has none, else these.  `cuda_bench parts`
 # on Inkling-2-Mini BF16's attention GEMMs (6528 x 2304, 1024 x 2304, 2304 x 3072, 32 x 2304, 24 x 2304) and those
 # of a one-stream Qwen4 MoE of hidden size 2048 (9216 x 2048, 2048 x 4096, 1024 x 2048, 2048 x 512), us a call in a
-# graph, the sum over the 9: on a B200 (no table) 1 row 1.8% less than on the bf16 rules' configuration here (nt 1,
-# unroll 8), 2 to 4 rows the same, 5 to 8 theirs, 9 to 16 rows 2.4% less than on theirs (nt 4, unroll 4).
-bf16x2 = [{ rows = [1, 4], nt = 1, warps = 16, unroll = 16 }, { rows = [5, 16], nt = 2, warps = 16, unroll = 8 }]
+# graph, the sum over the 9, every configuration against the bf16 rules' here row by row on an RTX PRO 6000 Server
+# Edition, an A100-SXM4-40GB, an L4, an H100 80GB HBM3 and a B200 (2026-12-03): at 1 row nt 1, unroll 16 1.8% less on
+# the B200, 1.4% on the RTX PRO 6000 and 0.5% on the L4, 0.1% more on the A100 and the H100, within what two runs of
+# one configuration differ by there; at 2 to 16 rows none less on all five, so the bf16 rules' (nt 1, unroll 16 0.5%
+# more on the A100 at 2 rows and 0.6% on the H100 at 3; nt 2, unroll 8 at 9 to 16 rows 0.9 to 6.7% less on four,
+# 11.3% more on the RTX PRO 6000).
+bf16x2 = [{ rows = [1, 1], nt = 1, warps = 16, unroll = 16 }, { rows = [2, 4], nt = 1, warps = 16, unroll = 8 },
+          { rows = [5, 8], nt = 2, warps = 16, unroll = 8 }, { rows = [9, 16], nt = 4, warps = 16, unroll = 4 }]
 nvfp4_k128 = { span = 128, chunks = 4, nt = 1, warps = 4, unroll = 4 }   # K % 128 == 0
 nvfp4_k64 = { span = 64, chunks = 4, nt = 1, warps = 4, unroll = 4 }     # otherwise (K % 64 == 0)
 # bf16, 17..64 rows on k_gemm_skinny_mt (bf16_mt): a round's (bf16_rows: in 16 chunks, each row the 1..16-row
