@@ -69,6 +69,8 @@ struct OffloadPlan {
   // expert_direct=0, or what keeps them off mapped pages (the driver's VMM, the pinned budget, a plane under its
   // granularity).  Empty otherwise.
   std::string cpu_why;
+  // The streamed dense layers' host copy to pageable memory, only their ring pinned (bounce_layers).
+  void bounce_stream();
   void fit_pinned(uint64_t budget);
 };
 // held_pinned: pinned host bytes the models open in this process hold, where the open this plans comes after they

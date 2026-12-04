@@ -2191,6 +2191,75 @@ void companion_estimates() {
   }
 }
 
+// Dense layers the GPU streams give up their pinned host copy (pageable, through a pinned ring) before cold experts
+// leave their mapped pages for the CPU path's arithmetic: a pinned budget that holds the expert pages beside the ring
+// keeps the mapped path.
+void dense_stream_before_cpu_path() {
+  constexpr int experts = 32, layers = 4, h = 256, inter = 4 * h;
+  std::vector<uint16_t> data(size_t(experts) * 2 * h * h);
+  flyx_tensor_view gate{"gate", FLYX_DT_BF16, 3, {experts, 2 * h, h}, data.data(), data.size() * 2};
+  flyx_tensor_view down{"down", FLYX_DT_BF16, 3, {experts, h, h}, data.data(), data.size()};
+  flyx_tensor_view router{"router", FLYX_DT_BF16, 2, {experts, h}, data.data(), experts * h * 2};
+  flyx_tensor_view square{"square", FLYX_DT_BF16, 2, {h, h}, data.data(), h * h * 2};
+  flyx_tensor_view wide{"wide", FLYX_DT_BF16, 2, {inter, h}, data.data(), inter * h * 2};
+  flyx_tensor_view narrow{"narrow", FLYX_DT_BF16, 2, {h, inter}, data.data(), inter * h * 2};
+  std::vector<flyx_weight> weights{{&router}};
+  auto add = [&](flyx_tensor_view* t) {
+    weights.push_back({t});
+    return int(weights.size()) - 1;
+  };
+  std::vector<flyx_block> blocks;
+  for (int l = 0; l < layers; ++l) {
+    flyx_block a{};
+    a.kind = FLYX_BLOCK_ATTN;
+    a.attn.q = add(&square);
+    a.attn.k = add(&square);
+    a.attn.v = add(&square);
+    a.attn.o = add(&square);
+    a.attn.hidden = a.attn.head_dim = h;
+    a.attn.n_heads = a.attn.n_kv = 1;
+    blocks.push_back(a);
+    flyx_block f{};
+    f.kind = FLYX_BLOCK_MLP;
+    f.mlp.gate = add(&wide);
+    f.mlp.up = add(&wide);
+    f.mlp.down = add(&narrow);
+    f.mlp.hidden = h;
+    f.mlp.inter = inter;
+    blocks.push_back(f);
+    flyx_block e{};
+    e.kind = FLYX_BLOCK_MOE;
+    auto& b = e.moe;
+    b.hidden = b.inter = h;
+    b.n_experts = experts;
+    b.top_k = 4;
+    b.router_bias = -1;
+    b.post_conv = b.res_query = b.sconv = -1;
+    b.gate_up = add(&gate);
+    b.down = add(&down);
+    blocks.push_back(e);
+  }
+  flyx_model_desc desc{};
+  desc.blocks = blocks.data();
+  desc.n_blocks = int(blocks.size());
+  desc.weights = weights.data();
+  desc.n_weights = int(weights.size());
+  BackendOptions options;
+  options.gpu_layers = 0;
+  options.gpu_experts = experts / 2;
+  const auto mapped = plan_offload(desc, options);
+  require(mapped.stream.host_bytes > mapped.stream.ring_bytes && mapped.stream.ring_bytes && !mapped.bounce_layers,
+          "the dense layers stream, their host copy pinned while the budget holds it");
+  if (!mapped.direct) return;  // no mapped pages here (VMM off): nothing to keep
+  const uint64_t ringed = mapped.pinned_bytes - mapped.stream.host_bytes + mapped.stream.ring_bytes;
+  options.pinned_host_mb = int((ringed + (1u << 20) - 1) >> 20);
+  require((uint64_t(options.pinned_host_mb) << 20) < mapped.pinned_bytes, "the budget holds the pages beside the ring only");
+  const auto tight = plan_offload(desc, options);
+  require(tight.direct && tight.cpu_why.empty() && tight.bounce_layers && tight.pinned_bytes == ringed &&
+              tight.resident_expert_bytes == mapped.resident_expert_bytes,
+          ("the dense stream goes pageable before the experts leave their mapped pages: " + tight.cpu_why).c_str());
+}
+
 void route_budget_and_ticket() {
   constexpr int experts = 32, layers = 4, h = 256;
   std::vector<uint16_t> data(experts * 2 * h * h);
@@ -6071,6 +6140,7 @@ int main(int argc, char** argv) {
     vision_estimates();
     companion_estimates();
     route_budget_and_ticket();
+    dense_stream_before_cpu_path();
     kv_estimates();
     copy_layout();
     expert_estimates();
