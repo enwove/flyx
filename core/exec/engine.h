@@ -455,6 +455,9 @@ class Engine {
   void release_mapped(uint64_t bytes) { host_mapped_.fetch_sub(bytes); }
   uint64_t host_room() const { return host_ledger_.budget(); }
   uint64_t host_in_use() const { return host_ledger_.used(); }
+  // The host memory the open's split put the model in (the estimate's offloaded weights, pinned and pageable, a PLE
+  // table kept there included), and what a switch to another model gives back with the sessions' host leases.
+  uint64_t host_weight_bytes() const { return host_weight_bytes_; }
   uint64_t host_pageable_room() const {
     std::lock_guard lock(session_mu_);
     return host_pageable_budget_;
@@ -536,6 +539,9 @@ class Engine {
     bool switch_pays = false;  // the rule would move there (judge_switch)
     plan::SessionPlan session; // the session's plan there
     plan::RequestSpan span;    // the request it priced
+    // No reply length known (no max_tokens, none recorded): span ends at the prompt, and no plan whose rounds run
+    // slower than the current one's is taken, by the estimate or by a move stepping down from it (plan_move).
+    bool reply_unbounded = false;
   };
   bool plan_dynamic() const {
     std::lock_guard lock(plan_mu_);
@@ -551,8 +557,9 @@ class Engine {
   PlanFacts plan_facts(const plan::SessionPlan& session) const;
   PlanEstimate plan_estimate(const PlanQuery& q, const plan::SessionPlan& session) const;
   // Whether a request plan of `experts` a layer and `rows`-row prefill passes fits the device for `session` (holding
-  // its lease) beside the full-context sessions the load planned: the test a plan_estimate candidate takes.
-  bool plan_fits(const plan::SessionPlan& session, int experts, int rows) const;
+  // its lease) beside the full-context sessions the load planned: the test a plan_estimate candidate takes, the session
+  // placed anew in the room left, or kept in its placement where `same_place` (a candidate at other rows).
+  bool plan_fits(const plan::SessionPlan& session, int experts, int rows, bool same_place = false) const;
   // Whether a request plan of `to` (a split, pass rows and the session's placement there) is one a move was undone
   // for, with the engine and `session` where they were then (plan_estimate passes it over, at the split it is at as at
   // any other).
@@ -696,7 +703,9 @@ class Engine {
   std::vector<int32_t> probe_pass_tokens(int n) const;
   void note_workspace(double bytes, double alloc_ms, double free_ms);  // < 0: not timed; refits, takes plan_mu_
   uint64_t loan_workspace_at(int rows) const;
-  // A split's device bytes and the host bytes its offloaded weights take (the backend's estimate; cached).
+  // A split's weights on the device and the host bytes its offloaded weights take (the backend's estimate; cached).
+  // Only differences between two splits are read, as what a residency change moves (memory()'s weights): the load's
+  // runtime floor (min_runtime_bytes) is no part of it, since a running load's runtime does not follow its weights.
   std::optional<std::pair<uint64_t, uint64_t>> plan_weights_at(int experts) const;
   // The weights' lease, the sessions' room and the K/V's host budget where the device holds `weights` (memory()), from
   // the load's: the lease records what the device holds even past the budget (false, *why: the budget did not hold
@@ -897,6 +906,7 @@ class Engine {
   mutable std::recursive_mutex session_mu_;
   std::atomic<int> session_allocations_{0};
   std::atomic<uint64_t> host_mapped_{0};
+  uint64_t host_weight_bytes_ = 0;  // host_weight_bytes()
   std::unique_ptr<PlanShadow> plan_shadow_;
   mutable std::mutex host_keep_mu_;
   plan::HostKeepProfile host_keep_profile_;

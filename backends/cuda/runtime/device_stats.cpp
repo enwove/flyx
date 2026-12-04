@@ -36,6 +36,7 @@
 #include <string>
 
 #include "backends/cuda/backend.h"
+#include "core/interfaces/options.h"
 
 namespace flyx::cuda {
 namespace {
@@ -237,11 +238,7 @@ size_t gpu_process_memory() {
 #endif
 }
 
-uint64_t pinned_left(uint64_t budget, uint64_t usage) {
-  const uint64_t reserve = std::max<uint64_t>(512ull << 20, budget / 16);
-  const uint64_t used = usage + std::min(reserve, UINT64_MAX - usage);
-  return budget > used ? budget - used : 0;
-}
+uint64_t pinned_left(uint64_t budget, uint64_t usage) { return interfaces::pinned_left(budget, usage); }
 
 // Remaining page-locked (WDDM non-local) host memory budget for this device, less a safety reserve so DWM, driver
 // pools and lazy checkpoints stay inside WDDM's 50% shared-memory cap.  UINT64_MAX where no WDDM cap applies.

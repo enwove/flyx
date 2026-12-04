@@ -1641,9 +1641,11 @@ struct RoundPass {
   std::pair<const flyx_plan*, int> key;
   int prefix;
   uint64_t hybrid_arm[2]{};  // the per-token hybrid's revision a row class (HybridPool::revision), read once
+  const flyx_stop_policy* policy = nullptr;  // an adaptive round's, as uploaded (set_stop_policy)
+  int flat = -1;  // the checkpoint an adaptive round runs flat at (at_checkpoint); -1 where the device stops it
 };
 
-void set_stop_policy(flyx_seq* s, const flyx_plan* p, const flyx_gen_params* g) {
+const flyx_stop_policy* set_stop_policy(flyx_seq* s, const flyx_plan* p, const flyx_gen_params* g) {
   flyx_stop_policy* slot = s->stop_host + (s->stop_slot++ % flyx_seq::kDraftSlots);
   const int max_buckets = std::min(FLYX_MAX_STOP_BUCKETS, int(p->checkpoints.size()));
   if (g && g->stop_policy) {
@@ -1659,46 +1661,115 @@ void set_stop_policy(flyx_seq* s, const flyx_plan* p, const flyx_gen_params* g) 
     for (int i = 0; i < slot->n_buckets; ++i) slot->widths[i] = std::min(p->checkpoints[size_t(i)], FLYX_MAX_ROWS);
   }
   CK(cudaMemcpyAsync(s->stop_dev, slot, sizeof(flyx_stop_policy), cudaMemcpyHostToDevice, s->st));
+  return slot;
 }
 
-RoundPass round_pass(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, bool prefill_locked = false) {
-  set_gen(s, g);  // the same for every width: switching widths uploads nothing
-  set_drafts(s, g);
-  if (p->tree) set_tree(s, p, g);
-  if (p->adaptive()) set_stop_policy(s, p, g);
-  const int rows = p->width + 1;
-  RoundPass r{Pass{p, s, rows, true, false, certified(s, g), penalized(g)}, {}, 0};
-  Pass& ps = r.ps;
-  ps.relaxed = p->width > 0 && relaxed(g);
+// Round r's parts that follow its rows (r->ps.rows): the strata phase, its copies, its graph's key and the per-token
+// hybrid's row classes, both of them where the device picks the rows an adaptive round verifies.
+void shape_round(RoundPass* r, flyx_seq* s, bool prefill_locked) {
+  Pass& ps = r->ps;
+  const flyx_plan* p = ps.p;
+  const int rows = ps.rows;
   ps.strata = s->strata_phase(rows);
-  ps.v = rows_of(s);
   // The host knows this prefix is committed even with rounds in flight. A code tile can be copied ahead
   // only when all its 16 positions precede the pass. The staging kernel reads the actual end from P.  Copies in host
   // memory are read in chunks planned at the prefix: its graph is captured again as the prefix moves on.
   const bool hosted = s->copy_ring > 0 && ps.strata == kStrataAll;
-  r.prefix = hosted ? s->position / 16 * 16 : 0;
-  copy_for(s, ps.strata, rows, r.prefix, true, prefill_locked);
-  r.key = std::make_pair(static_cast<const flyx_plan*>(p),
-                         (ps.cert ? 1 : 0) | (ps.pen ? 2 : 0) | (ps.relaxed ? 4 : 0) | (ps.strata << 3));
+  r->prefix = hosted ? s->position / 16 * 16 : 0;
+  copy_for(s, ps.strata, rows, r->prefix, true, prefill_locked);
+  r->key = std::make_pair(p, (ps.cert ? 1 : 0) | (ps.pen ? 2 : 0) | (ps.relaxed ? 4 : 0) | (ps.strata << 3));
+  if (r->flat >= 0) r->key.second |= (r->flat + 1) << 10;
   if (const HybridPool* pool = s->m->offload ? s->m->offload->hybrid() : nullptr) {
     // One revision read per row class so a round's graph key, wake and timing arm always agree:
     // bit 0 = plain (per-token hybrid at zero), bit 1 = whole-pair (gate|up + exact SiTU + down).
-    r.hybrid_arm[0] = pool->revision(1);
-    r.hybrid_arm[1] = pool->revision(kHybridTakeWideRows);
-    const int classes = p->adaptive() ? 3 : 1 << int(rows >= kHybridTakeWideRows);
+    r->hybrid_arm[0] = pool->revision(1);
+    r->hybrid_arm[1] = pool->revision(kHybridTakeWideRows);
+    const int classes = p->adaptive() && r->flat < 0 ? 3 : 1 << int(rows >= kHybridTakeWideRows);
     if (s->hybrid_timing) {
-      ps.hybrid_plain = uint8_t(int(HybridPool::plain_arm(r.hybrid_arm[0])) |
-                                int(HybridPool::plain_arm(r.hybrid_arm[1])) << 1);
-      r.key.second |= int(ps.hybrid_plain & classes) << 6;
+      ps.hybrid_plain = uint8_t(int(HybridPool::plain_arm(r->hybrid_arm[0])) |
+                                int(HybridPool::plain_arm(r->hybrid_arm[1])) << 1);
+      r->key.second |= int(ps.hybrid_plain & classes) << 6;
     }
     if (s->m->offload->has_hybrid_down()) {
-      ps.hybrid_down = uint8_t((int(HybridPool::down_arm(r.hybrid_arm[0])) |
-                                int(HybridPool::down_arm(r.hybrid_arm[1])) << 1) &
+      ps.hybrid_down = uint8_t((int(HybridPool::down_arm(r->hybrid_arm[0])) |
+                                int(HybridPool::down_arm(r->hybrid_arm[1])) << 1) &
                                ~int(ps.hybrid_plain));
-      r.key.second |= int(ps.hybrid_down & classes) << 8;
+      r->key.second |= int(ps.hybrid_down & classes) << 8;
     }
   }
+}
+
+void at_checkpoint(RoundPass* r, const flyx_plan* p);
+
+// A round of plan p on s, its parameters uploaded; `flat`: an adaptive round nothing stops on the device, at the
+// checkpoint its policy picks (at_checkpoint) before its rows' parts are shaped.
+RoundPass round_pass(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, bool prefill_locked = false,
+                     bool flat = false) {
+  set_gen(s, g);  // the same for every width: switching widths uploads nothing
+  set_drafts(s, g);
+  if (p->tree) set_tree(s, p, g);
+  const flyx_stop_policy* policy = p->adaptive() ? set_stop_policy(s, p, g) : nullptr;
+  RoundPass r{Pass{p, s, p->width + 1, true, false, certified(s, g), penalized(g)}, {}, 0};
+  r.policy = policy;
+  r.ps.relaxed = p->width > 0 && relaxed(g);
+  r.ps.v = rows_of(s);
+  if (flat && p->adaptive()) at_checkpoint(&r, p);
+  shape_round(&r, s, prefill_locked);
   return r;
+}
+
+// Whether an adaptive round of plan p stops on the device on this session: its conditional graph
+// (capture_adaptive_graph) needs graphs, and its bodies may hold no host calls: no pageable K/V's gathers and no PLE
+// store's.  A store's gather could go in the graph's root, ahead of the verify branches, but there nothing overlaps
+// it, where a flat round gathers on a side stream across its first layers (ple_prefetch_begin): Qwen4-35B-A3B
+// UD-IQ4_XS with MTP on an RTX 5070 Ti 16 GB (Linux), chat, decode tok/s with its table on disk / hybrid 64 MiB /
+// hybrid 1 GiB: 142-144 / 146-148 / 143-148 stopped in the root, 162 / 161-164 / 161 flat, 161-162 plain.
+bool stops_on_device(const flyx_seq* s, const flyx_plan* p) {
+#if CUDART_VERSION >= 12040
+  return p->adaptive() && s->m->allows_graphs() && s->graphs && !s->stop_graph_failed && s->page_layers.empty() &&
+         s->ple_stages.empty();
+#else
+  (void)s;
+  (void)p;
+  return false;
+#endif
+}
+
+// The checkpoint of adaptive plan p a round that cannot stop on the device verifies: the one its policy rates best
+// before any draft, each draft at its position's acceptance (p_pos), as the device rates a draft whose confidence it
+// lacks (stop_decide.cu).  Without a policy's rates (not enabled), the widest, as the device does.
+int ahead_checkpoint(const flyx_stop_policy& P, const flyx_plan* p) {
+  const int n = std::clamp(P.n_buckets, 1, std::min(FLYX_MAX_STOP_BUCKETS, int(p->checkpoints.size())));
+  if (!P.enabled) return n - 1;
+  float prod = 1.f, etok = 1.f, best_val = -1e30f;
+  int best = 0;
+  for (int b = 0, k = 0; b < n; ++b) {
+    for (const int w = std::clamp(P.widths[b], 0, FLYX_MAX_ROWS); k < w; ++k) {
+      prod *= P.p_pos[k];
+      etok += prod;
+    }
+    const float val = etok - P.lambda * (P.costs[b] - P.costs[0]);
+    if (val > best_val) {
+      best_val = val;
+      best = b;
+    }
+  }
+  return best;
+}
+
+// Round r of adaptive plan p as a flat round at checkpoint j (by default the one ahead_checkpoint picks): its rows and
+// the drafts it drafts and verifies (forward_nodes: Pass::accept_width); shape_round then gives it a graph of its own.
+// Without it the flat round would draft and verify the plan's widest checkpoint every time, at that width's cost,
+// whatever the drafts' acceptance (Qwen4-35B-A3B UD-IQ4_XS with MTP on an RTX 5070 Ti 16 GB, its n-gram table a
+// hybrid store in host memory and on disk: 16 rows a round at 46-55 ms for 2.2 tokens, 45 tok/s against plain
+// decoding's 124).
+void at_checkpoint(RoundPass* r, const flyx_plan* p, int j) {
+  r->ps.rows = p->checkpoints[size_t(j)] + 1;
+  r->ps.accept_width = p->checkpoints[size_t(j)];
+  r->flat = j;
+}
+void at_checkpoint(RoundPass* r, const flyx_plan* p) {
+  at_checkpoint(r, p, r->policy ? ahead_checkpoint(*r->policy, p) : int(p->checkpoints.size()) - 1);
 }
 
 #if CUDART_VERSION >= 12040
@@ -1861,27 +1932,13 @@ bool capture_adaptive_graph(flyx_plan* p, flyx_seq* s, const RoundPass& r, cudaG
 }
 #endif
 
-}  // namespace
-
-GraphSize round_graph_size(flyx_plan* p, flyx_seq* s) {
-  const flyx_gen_params greedy{};
-  RoundPass r = round_pass(p, s, &greedy);
-  r.ps.hybrid_plain = 0;  // the hybrid's graph: the larger of the per-token hybrid's two (graph_keep)
-  if (s->m->offload && s->m->offload->has_hybrid_down()) r.ps.hybrid_down = 3;
+// A flat round's graph (r: a round as it runs, at one width): a split round's where the model's
+// offload runs no graph whole.
+GraphSize flat_round_graph_size(flyx_seq* s, const RoundPass& r) {
   if (!s->m->allows_graphs()) {
     SplitRound split;
     return split.capture(r.ps, r.prefix) ? split.size() : GraphSize{};
   }
-#if CUDART_VERSION >= 12040
-  if (p->adaptive() && s->page_layers.empty() && s->ple_stages.empty()) {
-    Captured c;
-    GraphSize size{};
-    if (!capture_adaptive_graph(p, s, r, &c.graph, &size)) return {};
-    load_graph_kernels(c.graph);
-    say_graph(s->m, "counted adaptive round", p->width + 1, r.key.second, size);
-    return size;
-  }
-#endif
   // As launch: a conditional canvas pass the driver refuses, or whose body it does not give, counted inline.
   for (;;) {
     Captured c;
@@ -1893,9 +1950,56 @@ GraphSize round_graph_size(flyx_plan* p, flyx_seq* s) {
     }
     if (!ok) return {};
     load_graph_kernels(c.graph);  // its kernels' modules load with the model, not in the first request's rounds
-    say_graph(s->m, "counted round", p->width + 1, r.key.second, size);
+    say_graph(s->m, "counted round", r.ps.rows, r.key.second, size);
     return size;
   }
+}
+
+}  // namespace
+
+GraphSize round_graph_size(flyx_plan* p, flyx_seq* s) {
+  const flyx_gen_params greedy{};
+  RoundPass r = round_pass(p, s, &greedy);
+  r.ps.hybrid_plain = 0;  // the hybrid's graph: the larger of the per-token hybrid's two (graph_keep)
+  if (s->m->offload && s->m->offload->has_hybrid_down()) r.ps.hybrid_down = 3;
+#if CUDART_VERSION >= 12040
+  if (stops_on_device(s, p)) {
+    Captured c;
+    GraphSize size{};
+    if (capture_adaptive_graph(p, s, r, &c.graph, &size)) {
+      load_graph_kernels(c.graph);
+      say_graph(s->m, "counted adaptive round", p->width + 1, r.key.second, size);
+      return size;
+    }
+  }
+#endif
+  // An adaptive round that does not stop on the device runs flat at one of its checkpoints (at_checkpoint), a graph of
+  // each: the session holds them all as its policy moves, so all are counted.
+  GraphSize all{};
+  const int flats = p->adaptive() ? int(p->checkpoints.size()) : 1;
+  for (int j = 0; j < flats; ++j) {
+    RoundPass rj = r;
+    if (p->adaptive()) {
+      at_checkpoint(&rj, p, j);
+      shape_round(&rj, s, false);
+      rj.ps.hybrid_plain = r.ps.hybrid_plain;
+      rj.ps.hybrid_down = r.ps.hybrid_down;
+    }
+    const GraphSize size = flat_round_graph_size(s, rj);
+    if (!size.bytes) return {};
+    all.kernels += size.kernels;
+    all.copies += size.copies;
+    all.sets += size.sets;
+    all.others += size.others;
+    all.params_most = std::max(all.params_most, size.params_most);
+    all.bytes += size.bytes;
+    all.host_copies += size.host_copies;
+    all.forks += size.forks;
+    all.params_unknown += size.params_unknown;
+    all.bodies += size.bodies;
+    all.bodies_unknown += size.bodies_unknown;
+  }
+  return all;
 }
 
 static int validate_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
@@ -1951,18 +2055,21 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
       }
     }
     const bool audit = s->bus_bill && s->bus_bill->launch(!p->adaptive());
-    RoundPass r = round_pass(p, s, g, shared);
+    const bool device_stops = stops_on_device(s, p);
+    RoundPass r = round_pass(p, s, g, shared, !device_stops);
     if (audit) r.ps.audit = s->bus_bill.get();
     const Pass& ps = r.ps;
-    const int row_class = ps.rows >= kHybridTakeWideRows;
-    if (s->m->offload) {
-      // Its MoE layers may ring the CPU's workers; a round the per-token hybrid runs plain in every row class it can
-      // take (an adaptive round's verify takes either) gives them nothing to watch for.
-      const int classes = p->adaptive() ? 3 : 1 << row_class;
+    int row_class = ps.rows >= kHybridTakeWideRows;
+    // Its MoE layers may ring the CPU's workers; a round the per-token hybrid runs plain in every row class it can
+    // take (an adaptive round's verify on the device takes either) gives them nothing to watch for.
+    auto wake = [&] {
+      if (!s->m->offload) return;
+      const int classes = p->adaptive() && r.flat < 0 ? 3 : 1 << row_class;
       s->m->offload->hybrid_wake((ps.hybrid_plain & classes) != classes);
-    }
+    };
+    wake();
     const auto& key = r.key;
-    const int prefix = r.prefix;
+    const int& prefix = r.prefix;
     // Exact reads over pageable K/V stage from pageable host memory via cudaMemcpyAsync (not capturable).
     // Steady-state strata rounds past device_positions always have ps.strata == kStrataAll and capture into graphs.
     const bool page_exact = audit || s->has_page_exact(ps.strata, ps.rows);
@@ -2020,8 +2127,9 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
         GraphSize size{};
         bool captured = false;
         // CUDA forbids host nodes (cudaLaunchHostFunc, used by pageable K/V and disk PLE gathers) inside conditional
-        // IF graph bodies, so adaptive plans capture the flat full-width round into a regular CUDA graph.
-        const bool use_cond = p->adaptive() && s->page_layers.empty() && s->ple_stages.empty();
+        // IF graph bodies: an adaptive round that cannot stop on the device is a flat round at a checkpoint
+        // (at_checkpoint), captured as any round.
+        const bool use_cond = device_stops;
 #if CUDART_VERSION >= 12040
         if (use_cond) {
           captured = capture_adaptive_graph(p, s, r, &c.graph, &size);
@@ -2056,8 +2164,12 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
           s->dv.skip_noop = false;
           if (s->m->verbose)
             std::fprintf(stderr, "flyx-cuda: a round graph with a conditional canvas pass failed: the pass inline\n");
+        } else if (failed && use_cond) {
+          s->stop_graph_failed = true;  // the next rounds flat at a checkpoint, this one eagerly (below)
+          if (s->m->verbose)
+            std::fprintf(stderr, "flyx-cuda: adaptive graph capture failed, running adaptive rounds flat\n");
         } else if (failed) {
-          if (!use_cond) s->graphs = false;
+          s->graphs = false;
           if (s->m->verbose) std::fprintf(stderr, "flyx-cuda: graph capture failed, running rounds eagerly\n");
         }
       }
@@ -2073,6 +2185,14 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
       const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() -
                                                                             capture_start).count();
       s->m->offload->hybrid()->captured(ps.rows, int64_t(ns), (ps.hybrid_plain >> row_class) & 1);
+    }
+    if (it == s->graph.end() && p->adaptive() && r.flat < 0) {
+      // Eagerly, with nothing to stop it on the device: flat at its policy's checkpoint, shaped for those rows before
+      // anything reads its row class.
+      at_checkpoint(&r, p);
+      shape_round(&r, s, shared);
+      row_class = ps.rows >= kHybridTakeWideRows;
+      wake();
     }
     flyx_seq::TimedHybridRound* timed = nullptr;
     if (s->hybrid_timing && !audit) {

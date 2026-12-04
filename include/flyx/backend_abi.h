@@ -49,8 +49,9 @@ extern "C" {
  *         its shrinks took, last first, and optional flyx_backend_api::keep_lent_pages.
  * ABI 76: flyx_open_options::round_rows (expected decode rows per round for drafter-aware expert_path=auto).
  * ABI 77: flyx_attn_block::yarn for rotary frequency and attention scaling.
- * ABI 78: flyx_device_info::display and mem_card (the card as a repository's flyx-tiers.json names it). */
-#define FLYX_BACKEND_ABI_VERSION 78u
+ * ABI 78: flyx_device_info::display and mem_card (the card as a repository's flyx-tiers.json names it).
+ * ABI 79: flyx_model_desc::instance (what a backend read from a model's weights is kept for its lifetime). */
+#define FLYX_BACKEND_ABI_VERSION 79u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -886,6 +887,10 @@ typedef struct {
   const flyx_weight* weights;
   const flyx_state* states;
   const flyx_block* blocks;
+  /* ABI 79: nonzero, this model's own while it lives (no other model of the process has had it); its weights' bytes do
+   * not change while it lives, so a backend may keep what it read from them (CUDA: the experts' profile fingerprint)
+   * under it.  0: no such promise, read them again. */
+  uint64_t instance;
 } flyx_model_desc;
 
 /* ---- Program nodes ---------------------------------------------------------- */

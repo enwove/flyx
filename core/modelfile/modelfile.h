@@ -116,6 +116,9 @@ struct GgufPeek {
   // The Hub repositories it says it comes from ("org/name"): the model it was converted from (general.source.repo_url)
   // and its base models (general.base_model.<i>.repo_url), as llama.cpp's converter writes them from the model card.
   std::vector<std::string> base_models;
+  uint64_t tensors = 0;      // the tensors this file (this part of a split) holds
+  std::string first_tensor;  // the first one's name, where the header's tensor infos were all read
+  uint64_t data_offset = 0;  // ... and where its data starts (0: not read): a part's data is its size past it
 };
 std::string gguf_header_path(const std::string& path);  // shard 1 for a split GGUF
 // The files a GGUF read in `parts` parts (its header's source.shards; 1 for a single file, whatever its name says)

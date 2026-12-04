@@ -1507,7 +1507,8 @@ void test_ple() {
   Vec expected(R * 2 * width);
   auto* decoded = dev<float>(expected.size());
   for (const int dtype : {FLYX_DT_BF16, FLYX_DT_F16, FLYX_DT_F8E4M3, FLYX_DT_GGML_Q8_0,
-                          FLYX_DT_GGML_Q5_0, FLYX_DT_GGML_Q4_0, FLYX_DT_GGML_IQ4_NL}) {
+                          FLYX_DT_GGML_Q5_0, FLYX_DT_GGML_Q4_0, FLYX_DT_GGML_IQ4_NL, FLYX_DT_GGML_Q5_1,
+                          FLYX_DT_GGML_Q4_1}) {
     const int block = flyx_block_bytes(dtype),
               stride = block ? (width / 32) * block : (dtype == FLYX_DT_F8E4M3 ? width : 2 * width);
     const float scale = dtype == FLYX_DT_F8E4M3 ? 0.375f : 1.f;
@@ -1521,8 +1522,12 @@ void test_ple() {
       }
       if (dtype != FLYX_DT_F8E4M3) {
         const int step = block ? block : 2;
-        for (int j = 0; j < stride; j += step)
+        for (int j = 0; j < stride; j += step) {
           row[j + 1] = uint8_t(0x38 + (j / step + i) % 8);
+          // Q5_1 / Q4_1: a finite minimum (binary16 at bytes 2-3), positive or negative
+          if (dtype == FLYX_DT_GGML_Q5_1 || dtype == FLYX_DT_GGML_Q4_1)
+            row[j + 3] = uint8_t(0x30 + (j / step + i) % 16 * 8);
+        }
       }
     }
     flyx_tensor_view source{};

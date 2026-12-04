@@ -314,6 +314,8 @@ struct BackendOptions {
   // copy_dma_us=N: the lane's copies in pieces of what it moves in N microseconds (0: whole).
   bool copy_calendar = true;
   int copy_lead = 0, copy_dma_us = 150;
+  // ple_io_depth=N: at most N page reads of a PLE store in flight (0: all the pages one decode round can read).
+  int ple_io_depth = 0;
   // Not options: the core's CPU ledger (flyx_open_options::cpu_cap, cpu_brand, cpu_quota_milli; ABI 69,
   // core/resources/core_ledger.h): the threads the CPU pools may keep busy now (null: no ledger, cold_pool.h's
   // cpu_pool_threads), the CPU's brand and its quota in thousandths, for what is measured on this machine.
@@ -406,8 +408,8 @@ uint64_t wddm_budget_reserve(uint64_t free, uint64_t allocator_floor);
 size_t gpu_process_memory();
 // Remaining WDDM non-local (page-locked host) GPU memory budget on Windows, less a safety reserve; UINT64_MAX elsewhere.
 uint64_t host_pinned_budget();
-// That budget's arithmetic: the non-local segment's budget less the process's usage and a reserve of max(512 MiB,
-// budget / 16).  The budget is Windows' lend to the process (about half the RAM), not the RAM free: 15.92 GB on a 32 GB
+// That budget's arithmetic (interfaces::pinned_left, which the model library's fit counts too): the non-local
+// segment's budget less the process's usage and a reserve of max(512 MiB, budget / 16).  The budget is Windows' lend to the process (about half the RAM), not the RAM free: 15.92 GB on a 32 GB
 // machine with 4.16 GB available (RTX 5070 Ti, Windows 11 26300, driver 610.88), so the engine's host room
 // (os::system_memory's available memory) is what bounds what a load pins there.
 uint64_t pinned_left(uint64_t budget, uint64_t usage);
@@ -905,7 +907,25 @@ struct ModelAllocations {
 struct flyx_bmodel : ModelAllocations {
   bool cpu_expert_arithmetic = false;
   int ple_placement = FLYX_PLE_AUTO;
+  bool ple_auto = false;  // ple_placement is auto's choice (the estimate's), not the options'
   uint64_t ple_hot_bytes = 0;
+  // The PLE stores the load made (bind: a table read from its file or copied to pageable memory), for their reads'
+  // counts on unload (say_ple_reads, -v).
+  std::vector<std::shared_ptr<flyx::backends::PackedRows>> ple_stores;
+  void say_ple_reads() const {
+    for (const auto& store : ple_stores) {
+      const auto st = store->stats();
+      if (!st.batches) continue;
+      std::fprintf(stderr,
+                   "flyx-cuda: n-gram rows: %llu hits, %llu misses, %llu pages read (%.1f us each, at most %llu in "
+                   "flight, %llu readers woken %llu times); %llu of %llu gathers waited, %.3f ms each\n",
+                   (unsigned long long)st.hits, (unsigned long long)st.misses, (unsigned long long)st.pages_read,
+                   st.pages_read ? double(st.read_ns) / 1e3 / double(st.pages_read) : 0.0,
+                   (unsigned long long)st.in_flight_most, (unsigned long long)st.readers,
+                   (unsigned long long)st.wakeups, (unsigned long long)st.waits, (unsigned long long)st.batches,
+                   st.waits ? double(st.wait_ns) / 1e6 / double(st.waits) : 0.0);
+    }
+  }
   explicit flyx_bmodel(flyx::cuda::BackendOptions options = {}) : opt(std::move(options)) {}
   flyx::cuda::DdrEnvelope ddr;
   std::unique_ptr<flyx::cuda::OffloadRuntime> offload;
@@ -1032,6 +1052,7 @@ struct flyx_bmodel : ModelAllocations {
   std::map<const flyx_plan*, flyx::cuda::PlanGraph> round_graphs;
 
   ~flyx_bmodel() {
+    if (verbose) say_ple_reads();
     batch.reset();  // its graphs and stream before the memory they use
     if (prefill_ev) cudaEventDestroy(prefill_ev);
     if (prefill_tok_host) cudaFreeHost(prefill_tok_host);
@@ -1349,6 +1370,9 @@ struct flyx_seq {
   flyx_stop_policy* stop_dev = nullptr;   // device copy read by adaptive conditional graph
   flyx::cuda::DevStopState* stop_state = nullptr;
   int stop_slot = 0;
+  // The driver refused this session's adaptive conditional graph: its adaptive rounds run as flat rounds of the
+  // checkpoint their policy prefers before any draft (runner.cpp: stops_on_device).
+  bool stop_graph_failed = false;
   // A wide round's relaxed acceptance (its logits held 16 rows at a time): each draft's logit in its parent's row
   // (child_logits), FLYX_MAX_WIDE_ROWS - 1 of them; null without wide rows.
   float* child_z = nullptr;
@@ -1955,7 +1979,8 @@ struct Pass {
   bool draft_conf = true;  // s->draft_prob / s->draft_margin were written by this round's drafter
   int strata = 0;        // a round's attention over the caches with a copy (flyx_seq::strata_phase): kStrataNone,
                          // kStrataAll, kStrataBoth
-  int accept_width = -1; // override p->width for FLYX_NODE_ACCEPT inside adaptive verify branches (-1: p->width)
+  int accept_width = -1; // override p->width for FLYX_NODE_ACCEPT inside adaptive verify branches (-1: p->width);
+                         // a whole pass of an adaptive plan with it drafts that many (a flat round at a checkpoint)
   // Multimodal prefill_ex overrides (device pointers; null/0 on pure-text passes and all rounds).
   const float* embeds = nullptr;
   const int32_t* embed_rows = nullptr;

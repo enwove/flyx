@@ -2870,7 +2870,8 @@ void staging_rollover() {
     CK(cudaMemcpy(actual.data(), output, actual.size(), cudaMemcpyDeviceToHost));
     require(actual == expected, "two staging slots preserve five images across independent sequence streams");
 
-    CK(cudaMemset(output, 0, expected.size()));
+    // readers[0] is cudaStreamNonBlocking, so default-stream cudaMemset would race the pipelined D2D copies below.
+    CK(cudaMemsetAsync(output, 0, expected.size(), readers[0]));
     {
       StagingRing<2>::Pipeline pipe(ring, readers[0]);
       uint8_t* cur = pipe.enqueue(0, source, width);
@@ -3669,6 +3670,17 @@ void prefill_slab_reclaim_on_close() {
   require(m.prefill_slab->kept.empty(), "closing last session reclaims all kept pieces");
   require(flyx_backend_get_api()->memory(&m, &mem) == 0 && mem.workspace == gran && mem.workspace_kept == 0,
           "memory() drops workspace to 1 piece and workspace_kept to 0");
+
+  // Grow back to 4 pieces (launching default-stream cudaMemset on the new tail) and immediately shrink + reclaim:
+  // prefill_vmm_resize() must synchronize before unmapping the newly zeroed tail pages.
+  require(prefill_vmm_resize(&m, 4 * gran, &fresh), "prefill_vmm_resize grows back to 4 pieces");
+  m.prefill_bytes = (m.prefill_slab->handles.size() + m.prefill_slab->kept.size()) * gran;
+  require(prefill_vmm_resize(&m, gran, &fresh), "prefill_vmm_resize immediately shrinks grown slab to 1 piece");
+  m.prefill_bytes = (m.prefill_slab->handles.size() + m.prefill_slab->kept.size()) * gran;
+  require(m.prefill_slab->handles.size() == 1 && m.prefill_slab->kept.empty(),
+          "immediate shrink after grow releases unheld tail pieces cleanly");
+  require(flyx_backend_get_api()->memory(&m, &mem) == 0 && mem.workspace == gran && mem.workspace_kept == 0,
+          "memory() succeeds after grow-then-shrink with no async VMM page fault");
 
   prefill_vmm_free(&m);
 }
@@ -5107,6 +5119,23 @@ void cpu_profile_estimate_parity(bool plans_only = false) {
       require(est_replaced.weights_bytes == est_uniform.weights_bytes && m.bytes == est_uniform.weights_bytes,
               "the second load and its estimate match the uniform split");
     }
+    interior_byte ^= 1;
+
+    // A description whose instance says its bytes stay as they are (flyx_model_desc::instance, ABI 79) is read once:
+    // the same edit under the same instance keeps the profile its first plan read (a load's estimates plan its offload
+    // again and again), and another instance, another load, reads the bytes again.
+    flyx_model_desc held = d;
+    held.instance = separate ? 0x5e9a7a7e : 0x57ac4ed;
+    require(plan_offload(held, bo_profile).hot == plan_profile.hot,
+            (std::string(label) + ": a held model's first plan reads its profile").c_str());
+    interior_byte ^= 1;
+    const OffloadPlan plan_held = plan_offload(held, bo_profile);
+    require(plan_held.hot == plan_profile.hot && !plan_held.cpu_profile.empty(),
+            (std::string(label) + ": the same instance's plans read its bytes once").c_str());
+    ++held.instance;
+    const OffloadPlan plan_next = plan_offload(held, bo_profile);
+    require(plan_next.hot == plan_uniform.hot && plan_next.cpu_profile.empty(),
+            (std::string(label) + ": another instance at the same address reads the bytes again").c_str());
     interior_byte ^= 1;
 
     // Merging higher counts into layer 1 must invalidate the cached profile immediately (even within one mtime tick).

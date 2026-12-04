@@ -639,7 +639,7 @@ bool Engine::round_refused(int rc, std::string* err) {
 // after the elastic fit, whose retries and widening reason in plain passes; the buffers take no more memory than the
 // fit verified.  The same bits (numerics.md: K).
 bool Engine::layer_major_passes(std::string* err) {
-  if (!api_->prefill_rows_like) return true;
+  if (!api_->prefill_rows_like || prefill_base() <= FLYX_MAX_ROWS) return true;
   int rows = std::min(int(api_->prefill_rows_like(bm_, prefill_chunk_, opt_.prefill_chunk > 0)), kAnchorTokens);
   rows = rows / prefill_align_ * prefill_align_;
   if (rows <= prefill_chunk_) return true;
@@ -657,12 +657,17 @@ bool Engine::layer_major_passes(std::string* err) {
   if (opt_.verbose && widened)
     log::info("flyx: layer-major prompt passes of up to %d rows in the memory of %d-row passes", rows, prefill_chunk_);
   if (widened) {
+    // Keep the pre-widening round-tail grid (prefill_base): prefill_rows_like() sizes layer-major passes against
+    // workspace that includes drafter tap buffers, so clearing unmerged_chunk_ shifts <= FLYX_MAX_ROWS tails
+    // between plain and drafted loads (Gate 4 / Class K).
     unmerged_chunk_ = prefill_base();
     prefill_chunk_ = rows;
     layer_major_widened_ = true;
     workspace_at_.clear();
     if (flyx_memory_info mi{}; api_->memory && api_->memory(bm_, &mi) == 0 && mi.workspace)
       workspace_at_[prefill_chunk_] = mi.workspace;
+  } else {
+    prefill_chunk_ = rows;
   }
   return true;
 }
@@ -2030,6 +2035,19 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                              asked_drafter != interfaces::DrafterMode::kAuto &&
                              asked_drafter != interfaces::DrafterMode::kAll &&
                              asked_drafter != interfaces::DrafterMode::kNone;
+  // The model's own MTP drafter, the load's choice, beside routed experts the fit may move off the GPU: fitted as one
+  // the caller names (the split sheds experts for it, its prompt passes kept, the cold-expert path its tokens need)
+  // instead of dropped before an expert moves (step_down's step 4).  Only where no split holds it does it go, as the
+  // last drafter of a file's list does (next_or_longest: none, reported as skipped).  Whether it then pays is the
+  // speculation chooser's call each round (width 0 drafts nothing).  Forced MTP measured that way on Qwen4-35B-A3B
+  // UD-IQ4_XS on a 16 GB card: 169 tok/s against 164 for plain decoding with every freed expert (PR #175).
+  const bool mtp_kept = !drafter_named && !recommended && opt_.elastic_load && opt_.speculative && fit_experts &&
+                        asked_drafter != interfaces::DrafterMode::kNone && model_->drafters() == 1 &&
+                        std::string_view(model_->drafter_name(0)) == "mtp" && expert_plane_stride(*model_) > 0;
+  if (mtp_kept) {
+    drafter_named = true;
+    listed = model_->drafter_name(0);
+  }
 
   // What a split's load takes beside its weights, by the load estimate: the session at the context (its buffers follow
   // the passes' rows) and the shared prefill buffers the backend sizes on the model's shapes
@@ -2175,7 +2193,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   //   2) draft_weights -> nvfp4 (when backend estimates meaningful VRAM savings >= 128 MiB and >= 10%)
   //   3) try the least expensive single-drafter alternative offered by the model
   //   4) drop remaining neural drafters, keeping zero-VRAM prompt lookup (or plain decoding if lookup is off)
-  // Steps 3 and 4 only for drafters the load chose (drafter_named: none).
+  // Steps 3 and 4 only for drafters the load chose (drafter_named: none; a kept MTP counts as named, mtp_kept).
   auto step_down = [&](bool comfort_only, const flyx_load_estimate* est, uint64_t free_vram, uint64_t total_vram) -> bool {
     if (!comfort_only && orig_has_vision && vdev == interfaces::VisionDeviceMode::kGpu) {
       vdev = interfaces::VisionDeviceMode::kDisk;
@@ -3776,7 +3794,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   std::vector<Drafted> drafted;  // the loads made so far, one per drafter of the list
   size_t next_drafter = 0;
   std::unique_ptr<interfaces::Model> next_model;  // later_drafters[next_drafter]'s, opened ahead (next_opens)
-  bool settled = !recommended || !opt_.elastic_load;  // the drafter is the load's: no other is tried
+  // The drafter is the load's: no other is tried.  A kept MTP (mtp_kept) is a list of one, none after it.
+  bool settled = !(recommended || mtp_kept) || !opt_.elastic_load;
   bool restoring = false;  // the list tried: the best loaded is loading again
   auto tear_down = [&] {
     plans_.free(api_);
@@ -4041,6 +4060,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           "The placement beside speculation could not preserve the cold experts' CPU arithmetic." + split_for_drafter(-1);
       continue;
     }
+    if (ok) host_weight_bytes_ = open_pinned + open_pageable;
     if (ok && plan::observe_open(&host_keep_profile_, before_open, os::host_memory(), open_pinned, open_pageable) &&
         host_keep_cache_on_ && host_keep_profile_.has_measurement)
       plan::write_host_keep(host_keep_dir_, host_keep_key_, host_keep_profile_, host_keep_max_extra_);
@@ -4991,9 +5011,12 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     if (ok && probe_split && !settled) {
       tear_down();
       log::warn("flyx: the model file's drafter %s loads only beside a split found by probing; trying the next",
-                opt_.drafter.c_str());
+                opt_.drafter.empty() ? listed.c_str() : opt_.drafter.c_str());
       if (advance()) continue;
     }
+    // A kept MTP that loaded stays: its context and layers are not weighed against none's (no list to choose from),
+    // as a drafter the caller names is not.
+    if (ok && mtp_kept && !settled) settled = true;
     if (ok && !settled) {
       // Streamed: the fit, not the caller (--gpu-layers), left some of the target's layers in RAM.
       const int layers =

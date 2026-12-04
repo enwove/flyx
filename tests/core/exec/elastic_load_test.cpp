@@ -182,6 +182,7 @@ flyx_plan* g_temp_plan = nullptr;
 uint64_t g_partial_lent_bytes = 0;
 bool g_partial_shrink = false;
 bool g_probe_remap_failure = false;
+int g_wide_lower_refusals = 0;  // the next 1,024-row prefill lowerings the device refuses (out of memory)
 int g_widest_routes = 0;
 // A device that cannot run the load's prompt: every prefill fails with this status (0: off), as a CUDA fault does.
 int g_prefill_rc = 0;
@@ -248,6 +249,9 @@ std::vector<int> g_pass_rows;  // the rows of every prefill pass since the last 
 // The estimate sizes the runtime (ABI 63) as the device here takes it: a session g_session_bytes, a prefill pass
 // g_ws_per_row bytes a row.  False: it leaves them to min_runtime_bytes.
 bool g_est_runtime = false;
+// The estimate's runtime floor follows its weights, as the CUDA backend's does (interfaces::device_runtime_floor: 5% of
+// them between 7.5 and 20 GiB).  False: a fixed 512 MiB.
+bool g_floor_follows_weights = false;
 std::vector<int> g_est_ctx;  // with g_est_runtime: the contexts the estimates were asked at
 bool g_est_quiet = false;    // the hooks' own estimate (hook_open's): not recorded
 uint64_t g_est_session_less = 0;  // with g_est_runtime: the estimate's session this much short of the device's
@@ -454,7 +458,7 @@ int hook_estimate_load(const flyx_model_desc* desc, const flyx_open_options* opt
   out->window_kv_bytes_per_position = g_window_kv_row_bytes;
   out->draft_weights_bytes = draft_b;
   out->draft_compact_savings = savings;
-  out->min_runtime_bytes = 512ull << 20;
+  out->min_runtime_bytes = g_floor_follows_weights ? interfaces::device_runtime_floor(out->weights_bytes) : 512ull << 20;
   if (g_est_runtime) {
     if (!g_est_quiet) g_est_ctx.push_back(opts ? opts->max_ctx : 0);
     const int est_ctx = std::max(0, opts ? opts->max_ctx : 0);
@@ -619,6 +623,11 @@ int hook_lower(flyx_bmodel* m, const flyx_program* p, flyx_plan** out) {
   if (p->phase == FLYX_PHASE_PREFILL) {
     if (auto before_lower = std::exchange(g_on_lower_prefill, {})) before_lower();
     if (g_probe_remap_failure && p->max_rows == 1024) return FLYX_ERR_OOM;
+    if (g_wide_lower_refusals > 0 && p->max_rows == 1024) {
+      --g_wide_lower_refusals;
+      g_err = "prefill buffers: out of GPU memory (the test's device, beside the session)";
+      return FLYX_ERR_OOM;
+    }
     if (p->temporary && g_temp_row_bytes) {
       const int rc = g_backend->lower(m, p, out);
       if (rc == 0) {
@@ -1075,9 +1084,16 @@ int hook_link_rate(double* bytes_per_ms) {
   return 0;
 }
 
+int g_prefill_rows_like = 0;
+
+int32_t hook_prefill_rows_like(flyx_bmodel*, int32_t rows, int32_t) {
+  return g_prefill_rows_like > rows ? g_prefill_rows_like : rows;
+}
+
 void reset_hooks() {
   g_err.clear();
   g_refuse_snapshots = 0;
+  g_prefill_rows_like = 0;
   g_pass_ms.clear();
   g_pass_ms_mock = false;
   g_mock_read_seq = nullptr;
@@ -1146,6 +1162,7 @@ void reset_hooks() {
   g_layer_bytes = 0;
   g_lower_oom_after_trim = 0;
   g_keep_prefill_buffers = false;
+  g_floor_follows_weights = false;
   g_layer_major_base = 0;
   g_wide_session_host_bytes = 0;
   g_session_prefill_plans.clear();
@@ -1207,6 +1224,7 @@ void reset_hooks() {
   g_sticky_bytes = g_weights_extra = 0;
   g_shrink_shortfall_per_expert = 0;
   g_first_shrink_plateau = 0;
+  g_wide_lower_refusals = 0;
   g_partial_grows = 0;
   g_remap_refusals = 0;
   g_query_errors = 0;
@@ -1985,6 +2003,100 @@ void pass_widths(const std::string& model, flyx_backend_api* delegated) {
 #endif
     std::filesystem::remove_all(dir, ec);
   }
+
+  // Layer-major widening (prefill_rows_like) must preserve the pre-widening round-tail grid (prefill_base):
+  // drafter tap buffers make prefill_rows_like() return a narrower width for DSpark/DFlash2 than for plain
+  // (e.g., 585 vs 633 from a 256-row base). Keeping unmerged_chunk_ == 256 lets Generation::fresh_passes() /
+  // Session::first_long_pass() split a 590-token prompt as {590} vs {573, 17} (both > FLYX_MAX_ROWS, no 5-row
+  // round tail) while a 260-token prompt keeps {256, 4} on both loads (Gate 4 / Class K).
+  {
+    delegated->prefill_rows_like = hook_prefill_rows_like;
+    auto fmt_passes = [](const std::vector<int>& ps) {
+      std::string s = "{";
+      for (size_t i = 0; i < ps.size(); ++i) s += (i ? "," : "") + std::to_string(ps[i]);
+      return s + "}";
+    };
+    auto run_lm = [&](int base_chunk, int widened_rows, int prompt_len) {
+      EngineOptions eo = setup(4096);
+      eo.prefill_chunk = base_chunk;
+      g_prefill_rows_like = widened_rows;
+      Engine e;
+      err.clear();
+      const bool loaded = e.load(model, eo, &err);
+      const int base = loaded ? e.prefill_base() : 0;
+      const int chunk = loaded ? e.prefill_chunk() : 0;
+      const int grid_end = loaded ? e.prefill_end(0, prompt_len, prompt_len) : 0;
+      g_pass_rows.clear();
+      const std::vector<int32_t> toks = loaded ? tokens(e, prompt_len) : std::vector<int32_t>{};
+      const std::vector<int> passes = g_pass_rows;
+      return std::tuple{loaded, base, chunk, grid_end, passes, toks, err};
+    };
+    const auto plain_590 = run_lm(256, 633, 590);
+    const auto draft_590 = run_lm(256, 585, 590);
+    check(std::get<0>(plain_590) && std::get<1>(plain_590) == 256 && std::get<2>(plain_590) == 633 &&
+              std::get<3>(plain_590) == 590 && std::get<4>(plain_590) == (std::vector<int>{590}),
+          "layer-major widening (plain 256->633): keeps prefill_base=256 and runs 590 tokens in {590} (base=" +
+              std::to_string(std::get<1>(plain_590)) + ", chunk=" + std::to_string(std::get<2>(plain_590)) +
+              ", passes=" + fmt_passes(std::get<4>(plain_590)) + "): " + std::get<6>(plain_590));
+    check(std::get<0>(draft_590) && std::get<1>(draft_590) == 256 && std::get<2>(draft_590) == 585 &&
+              std::get<3>(draft_590) == 512 && std::get<4>(draft_590) == (std::vector<int>{573, 17}),
+          "layer-major widening (draft 256->585): keeps prefill_base=256 and splits 590 as {573, 17} without a round "
+          "tail (base=" +
+              std::to_string(std::get<1>(draft_590)) + ", chunk=" + std::to_string(std::get<2>(draft_590)) +
+              ", end=" + std::to_string(std::get<3>(draft_590)) + ", passes=" + fmt_passes(std::get<4>(draft_590)) +
+              "): " + std::get<6>(draft_590));
+    check(!std::get<5>(plain_590).empty() && std::get<5>(plain_590) == std::get<5>(draft_590),
+          "layer-major widening: 590-token prompt produces identical tokens for 633 vs 585 widened widths");
+
+    const auto plain_260 = run_lm(256, 633, 260);
+    const auto draft_260 = run_lm(256, 585, 260);
+    check(std::get<0>(plain_260) && std::get<0>(draft_260) &&
+              std::get<4>(plain_260) == (std::vector<int>{256, 4}) &&
+              std::get<4>(draft_260) == (std::vector<int>{256, 4}),
+          "layer-major widening: 260-token prompt preserves the {256, 4} round tail on both 633 and 585 loads");
+
+    // When widen_prefill() already widened the base (1024 -> 2048), layer_major_passes() (2048 -> 4096) must
+    // preserve the original unmerged base (1024), not replace it with 2048 or 4096.
+    {
+      EngineOptions eo = setup(4096);
+      eo.elastic_load = false;
+      eo.gpu_experts = 17;
+      g_free_vram += 512ull << 20;  // spare room for widen_prefill (1024 -> 2048) after reserving default sessions
+      g_prefill_rows_like = 0;
+      Engine e_plain;
+      err.clear();
+      const bool plain_ok = e_plain.load(model, eo, &err);
+      const int plain_base = plain_ok ? e_plain.prefill_base() : 0;
+      const int plain_wide = plain_ok ? e_plain.prefill_chunk() : 0;
+
+      g_prefill_rows_like = 4096;
+      Engine e_lm;
+      err.clear();
+      const bool lm_ok = e_lm.load(model, eo, &err);
+      check(plain_ok && plain_base == 1024 && plain_wide > plain_base && lm_ok && e_lm.prefill_base() == 1024 &&
+                e_lm.prefill_chunk() == 4096,
+            "layer-major widening after widen_prefill keeps original prefill_base=1024 (widen=" +
+                std::to_string(plain_base) + "->" + std::to_string(plain_wide) + ", lm=" +
+                std::to_string(lm_ok ? e_lm.prefill_base() : 0) + "->" +
+                std::to_string(lm_ok ? e_lm.prefill_chunk() : 0) + "): " + err);
+    }
+
+    // Round-only base chunks (<= FLYX_MAX_ROWS) must never be widened by layer_major_passes().
+    {
+      EngineOptions eo = setup(4096);
+      eo.prefill_chunk = 8;
+      g_prefill_rows_like = 64;
+      Engine e;
+      err.clear();
+      const bool loaded = e.load(model, eo, &err);
+      check(loaded && e.prefill_base() == 8 && e.prefill_chunk() == 8,
+            "layer-major widening skips <= FLYX_MAX_ROWS base chunks (base=" +
+                std::to_string(loaded ? e.prefill_base() : 0) + ", chunk=" +
+                std::to_string(loaded ? e.prefill_chunk() : 0) + "): " + err);
+    }
+    delegated->prefill_rows_like = nullptr;
+    g_prefill_rows_like = 0;
+  }
 }
 
 // Per-request plans (core/exec/request_plans.cpp) on a tiny MoE model (4 experts a layer of 256 MB each, mapped): three
@@ -2433,6 +2545,89 @@ void qsa_drafter_arithmetic(const std::string& model, flyx_backend_api& delegate
   delegated.plan_apply = old_apply;
 }
 
+// The model's own MTP drafter, the load's choice, beside routed experts (engine.cpp's mtp_kept): where it does not fit
+// beside plain decoding's split, the split sheds experts for it rather than the load dropping it (the drafter kept,
+// no drafter adjustment, plain decoding's tokens); a refused open (OOM) and a session measured past the estimate (the
+// fit again) shed further with it kept.  It goes, reported skipped at the split prompt lookup alone loads at, only
+// where no split holds it, or where the caller fixed the split (--gpu-experts: no expert moves for it, step_down's step
+// 4 as before).
+void qsa_default_mtp(const std::string& model) {
+  enum class Case { kept, oom, refit, no_split, pinned };
+  for (const auto scenario : {Case::kept, Case::oom, Case::refit, Case::no_split, Case::pinned}) {
+    const char* name = scenario == Case::kept       ? "kept"
+                       : scenario == Case::oom      ? "oom"
+                       : scenario == Case::refit    ? "refit"
+                       : scenario == Case::no_split ? "no split"
+                                                    : "pinned";
+    auto eo = pass_width_setup(4096);
+    g_model_experts = 8;
+    g_expert_bytes = 256ull << 20;
+    g_mtp_bytes = scenario == Case::no_split ? 8 * g_expert_bytes : 160ull << 20;
+    g_qsa_host_row = 4096;
+    g_kv_row_bytes = 512ull << 10;
+    g_max_prefill_rows = 1024;
+    eo.kv = FLYX_KV_16;
+    eo.kv_gpu = 1024;
+    eo.joint_fit = eo.plan_switch = "off";
+    eo.backend_options = "expert_path=mapped,qsa_stage=0";
+    if (scenario == Case::pinned) eo.gpu_experts = 6;
+    // Plain decoding's split holds six of the eight experts, with 128 MiB to spare: less than MTP's 160 MiB.
+    g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes + 6 * g_expert_bytes +
+                  g_session_bytes + 256 * g_ws_per_row + (128ull << 20);
+    std::string err;
+    std::vector<int32_t> want;
+    int plain_split = -1;
+    {
+      Engine plain;
+      if (plain.load(model, eo, &err)) want = tokens(plain), plain_split = int(g_used_experts) - 1;
+      check(want.size() == 12 && plain_split == 6,
+            std::string("default MTP (") + name + "): plain decoding holds six experts: " + err);
+    }
+    // Where the drafter goes, the load is the one without it: prompt lookup's, whose gathers take room too.
+    int lookup_split = -1;
+    {
+      EngineOptions none = eo;
+      none.drafter = "none";
+      none.speculative = none.lookup = true;
+      Engine lookup;
+      if (lookup.load(model, none, &err)) lookup_split = int(g_used_experts) - 1;
+      check(lookup_split > 0 && tokens(lookup) == want,
+            std::string("default MTP (") + name + "): prompt lookup alone at " + std::to_string(lookup_split) +
+                " experts: " + err);
+    }
+    if (scenario == Case::oom) g_refused_experts = {5};  // the drafted split the estimate finds first
+    if (scenario == Case::refit)
+      g_extra_fn = [](int kept, bool, bool mtp) -> uint64_t { return mtp && kept >= 5 ? 300ull << 20 : 0; };
+    eo.drafter = "";  // the model's own
+    eo.speculative = true;
+    eo.lookup = true;
+    Engine drafted;
+    const bool loaded = drafted.load(model, eo, &err);
+    const int split = int(g_used_experts) - 1;
+    bool skipped = false, any_drafter_adj = false;
+    for (const LoadAdjustment& a : drafted.load_adjustments()) {
+      any_drafter_adj |= a.kind == "drafter";
+      skipped |= a.kind == "drafter" && a.to == "none" &&
+                 a.detail.find("skipped due to tight VRAM") != std::string::npos;
+    }
+    const std::string drafter = loaded ? drafted.drafter() : "-";
+    const auto actual = loaded ? tokens(drafted) : std::vector<int32_t>{};
+    const std::string what = std::string("default MTP (") + name + "): drafter " + drafter + " at " +
+                             std::to_string(split) + " experts (plain decoding's " + std::to_string(plain_split) +
+                             "): " + err;
+    if (scenario == Case::no_split || scenario == Case::pinned)
+      check(loaded && drafter == "none" && skipped && split == (scenario == Case::pinned ? 6 : lookup_split) &&
+                actual == want,
+            what + " - dropped, reported skipped, at prompt lookup's split (" + std::to_string(lookup_split) + ")");
+    else
+      check(loaded && drafter == "mtp" && !any_drafter_adj && actual == want &&
+                split < (scenario == Case::kept ? plain_split : 5),
+            what + " - kept, fewer experts on the GPU");
+    g_extra_fn = nullptr;
+    g_refused_experts.clear();
+  }
+}
+
 void request_plans_recovery(const std::string& model, flyx_backend_api* delegated);
 void request_plans_link_rate(const std::string& model, flyx_backend_api* delegated);
 
@@ -2835,7 +3030,8 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
   //   1: the session refused beside the new split;
   //   2: that, and the way back leaves more on the device (the residency the field saw grow 283 pages for one expert
   //      and come back with none): fewer experts until the weights are back within their bytes;
-  //   3: the layout it left refused once too: the most of it the room holds.
+  //   3: the layout it left refused once too, by the device beside a ledger with room for it: one expert a layer
+  //      fewer, the layout it left there.
   for (int failing = 1; failing <= 3; ++failing) {
     setup();
     Engine f;
@@ -2859,15 +3055,18 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
     f.api()->memory(f.bmodel(), &after);
     const int experts = f.plan_facts(fs.plan()).experts;
     const auto changes = f.plan_changes();
-    // 1: nothing changed, none recorded; 2: the split one lower, recorded as the change it is; 3: the split back.
+    // 1: nothing changed, none recorded; 2: the split one lower, recorded as the change it is; 3: the split one lower
+    // too, for the layout it left.
     const bool noted = failing == 2 ? r.plan_note.rfind("moved", 0) == 0 && changes.size() == 1 &&
                                           changes[0].why.find("the split undone to 2") != std::string::npos
                        : failing == 1 ? r.plan_note.rfind("kept: undone", 0) == 0 && changes.empty()
                                       : !r.plan_note.empty();
-    check(got == want_long && fs.seq() && noted && experts == (failing == 2 ? 2 : 3) &&
+    check(got == want_long && fs.seq() && noted && experts == (failing == 1 ? 3 : 2) &&
               int(g_used_experts) - 1 == experts && after.weights <= held.weights && g_seq_failures == 0 &&
-              (failing == 3 || (fs.plan().layout.device_positions == loaded.device_positions &&
-                                fs.plan().layout.copy_host == loaded.copy_host)),
+              fs.plan().layout.device_positions == loaded.device_positions &&
+              fs.plan().layout.copy_host == loaded.copy_host &&
+              (failing != 3 || (changes.size() == 1 &&
+                                changes[0].why.find("the layout it left at 2 experts") != std::string::npos)),
           what + ": undone, the load's tokens, " + std::to_string(experts) + " experts, the weights " +
               std::to_string(after.weights >> 20) + " MiB of " + std::to_string(held.weights >> 20) + ", " +
               std::to_string(fs.plan().layout.device_positions) + " positions of the load's " +
@@ -4129,6 +4328,250 @@ void request_session_bills(const std::string& model, flyx_backend_api* delegated
     check(e.prefill_chunk() == 1024 && admitted && s.plan().size.device == (150ull << 20) &&
               e.full_session().size.device == s.plan().size.device && e.session_bytes() == s.plan().size.device,
           "the full-context bill is measured after the layer-major lowering");
+  }
+  {  // A move whose new sequence does not fit in the room its pages and passes left (read after they moved) is undone
+     // around the session, which never left its sequence: none made, the request served on its layout (v0.3.0's
+     // self-test: a 32K prompt on a 16 GB card, "the request's plan left the session no sequence").  A short request:
+     // fewer experts for the room would cost its decode more than the wider passes give its prompt.
+    const EngineOptions eo = setup(320);
+    Engine e;
+    Session s(&e);
+    if (!e.load(model, eo, &err, 1) || !s.init(&err)) return check(false, "layout kept setup: " + err);
+    const flyx_seq_layout layout = s.plan().layout;
+    const auto* seq = s.seq();
+    const int experts = e.plan_facts(s.plan()).experts, seqs = g_seq_new_calls;
+    g_max_prefill_rows = 0;
+    g_keep_prefill_buffers = true;
+    Engine::PlanQuery q;
+    q.prompt = 8;
+    q.expected_length = 12;
+    q.session_rows = s.seq_rows();
+    auto target = e.plan_estimate(q, s.plan());
+    target.rows = 1024;
+    target.experts = experts;
+    target.device_positions = std::min(layout.device_positions, layout.max_ctx);
+    target.copies_host = std::min(layout.copy_host, s.plan().size.copies);
+    target.request_ms = 1e300;
+    target.in_place = false;
+    Engine::PlanChange change;
+    e.plan_move(s, target, {}, "test: layout kept", &change);
+    check(s.seq() == seq && g_seq_new_calls == seqs && e.plan_facts(s.plan()).experts == experts &&
+              e.prefill_chunk() == 512 && change.epoch == 0 &&
+              change.why.find("fits nowhere") != std::string::npos,
+          "a move short of room is undone around the session, its sequence never left (" + change.why + ")");
+    GenerateRequest rq;
+    rq.prompt = {3, 4, 5, 6, 7, 8, 9, 10};
+    rq.max_new_tokens = 4;
+    rq.ignore_eos = true;
+    GenerateResult res;
+    std::vector<int32_t> out;
+    TextSink sink = [&](std::string_view, const int32_t* t, int k) {
+      out.insert(out.end(), t, t + k);
+      return true;
+    };
+    const int rc = generate(s, rq, sink, &res, &err);
+    check(rc == 0 && out.size() == 4 && s.seq(),
+          "the session serves the request after the move undone (" + (rc == 0 ? res.plan_note : err) + ")");
+  }
+  // The room the ledger holds for no other beside the session set to `spare` exactly: a lease of the test's takes
+  // what it has past that.
+  auto pad_to = [](Engine& e, Session& s, int64_t spare, Lease* pad, std::string* why) {
+    const uint64_t bill = s.plan().size.device, used = e.ledger().used();
+    const int64_t now = int64_t(e.ledger().budget()) - int64_t(used - std::min(used, bill)) - int64_t(bill);
+    if (now < spare)
+      return *why = std::to_string(now >> 20) + " MiB spare at load, " + std::to_string(spare >> 20) + " wanted", false;
+    if (now > spare) *pad = e.ledger().reserve("test", "pad", uint64_t(now - spare), why);
+    return now == spare || bool(*pad);
+  };
+  {  // The room a plan fits a move in is the room the relayout finds: the weights a split gives back are its pages'
+     // bytes (memory()), not the runtime floor a fresh load keeps beside them (CUDA's estimate: 5% of the weights,
+     // interfaces::device_runtime_floor), which priced a move down 5% more room than it gave.  One expert a layer
+     // fewer and 1,024-row passes, the session kept in its placement, with 6 MiB short of its bill or 6 MiB spare:
+     // the fit and the move agree on both sides of the boundary.  Short, the move steps the split down by what the
+     // placement lacks (one expert a layer more) and lands there.
+    for (const int64_t side_mib : {-6, 6}) {
+      EngineOptions eo = setup(320);
+      g_floor_follows_weights = true;
+      g_free_vram += (8ull << 30) - g_target_bytes;
+      g_target_bytes = 8ull << 30;        // weights where the floor is their 5%
+      g_split_ws_per_row = 600ull << 10;  // 1,024-row passes take 300 MiB more: an expert's 256 and 44 MiB
+      g_seq_row_bytes = 0;                // the session's bill the same at every width: the weights decide
+      const int64_t wider = int64_t(1024 - 512) * int64_t(g_split_ws_per_row) - int64_t(g_expert_bytes);
+      Engine e;
+      Session s(&e);
+      if (!e.load(model, eo, &err, 1) || !s.init(&err)) return check(false, "boundary setup: " + err);
+      g_max_prefill_rows = 0;
+      const int experts = e.plan_facts(s.plan()).experts;
+      Lease pad;
+      std::string why;
+      if (e.prefill_chunk() != 512 || experts < 2 || !pad_to(e, s, wider + side_mib * (1ll << 20), &pad, &why))
+        return check(false, "boundary fixture: " + why + "; " + std::to_string(e.prefill_chunk()) + "-row passes, " +
+                                std::to_string(experts) + " experts");
+      const bool fits = e.plan_fits(s.plan(), experts - 1, 1024, /*same_place=*/true);
+      Engine::PlanChange change;
+      move(e, s, experts - 1, 1024, false, &change);
+      const int now = e.plan_facts(s.plan()).experts;
+      const bool landed = s.seq() && e.prefill_chunk() == 1024 && now == experts - 1 && change.epoch > 0;
+      check(fits == landed && landed == (side_mib > 0),
+            "the fit agrees with the move " + std::to_string(side_mib) + " MiB from the boundary (fits " +
+                std::to_string(fits) + ", landed " + std::to_string(landed) + "; " + change.why + ")");
+    }
+  }
+  {  // Short at its placement where a step further down still prices better than staying (prompt passes of a fixed
+     // time, so half as many of them pay; a link fast enough that the cold experts cost next to nothing): the move
+     // steps the split down by what the placement lacks, one expert a layer, and lands there.
+    EngineOptions eo = setup(320);
+    g_floor_follows_weights = true;
+    g_free_vram += (8ull << 30) - g_target_bytes;
+    g_target_bytes = 8ull << 30;
+    g_split_ws_per_row = 600ull << 10;
+    g_seq_row_bytes = 0;
+    g_link_rate_bytes_per_ms = 1e12;
+    g_pass_ms_fn = [](int, int) { return 200; };
+    g_pass_ms_mock = true;
+    const int64_t wider = int64_t(1024 - 512) * int64_t(g_split_ws_per_row) - int64_t(g_expert_bytes);
+    Engine e;
+    Session s(&e);
+    if (!e.load(model, eo, &err, 1) || !s.init(&err)) return check(false, "step-down setup: " + err);
+    g_max_prefill_rows = 0;
+    const int experts = e.plan_facts(s.plan()).experts;
+    Lease pad;
+    std::string why;
+    if (e.prefill_chunk() != 512 || experts < 3 || !pad_to(e, s, wider - (6ll << 20), &pad, &why))
+      return check(false, "step-down fixture: " + why + "; " + std::to_string(e.prefill_chunk()) + "-row passes, " +
+                              std::to_string(experts) + " experts");
+    Engine::PlanQuery q;
+    q.prompt = 4000;
+    q.expected_length = 4001;
+    q.session_rows = s.seq_rows();
+    auto target = e.plan_estimate(q, s.plan());
+    target.rows = 1024;
+    target.experts = experts - 1;
+    target.device_positions = std::min(s.plan().layout.device_positions, s.plan().layout.max_ctx);
+    target.copies_host = std::min(s.plan().layout.copy_host, s.plan().size.copies);
+    target.request_ms = 1e300;
+    target.in_place = false;
+    Engine::PlanChange change;
+    e.plan_move(s, target, {}, "test: step down", &change);
+    const int now = e.plan_facts(s.plan()).experts;
+    check(s.seq() && e.prefill_chunk() == 1024 && now == experts - 2 && change.epoch > 0 &&
+              change.why.find("the placement was 0.006 GB short") != std::string::npos,
+          "a move 6 MiB short at its placement steps one expert a layer further down and lands (" +
+              std::to_string(now) + " experts of " + std::to_string(experts) + "; " + change.why + ")");
+  }
+  {  // The same step down for wider passes at the same split: taken for a reply of known length (half as many
+     // prompt passes pay), never for one of unknown length (no max_tokens, none recorded), whose rounds the expert it
+     // gives up would slow at every position: the move undone instead, the split and the passes as they were.
+    for (const int reply : {4001, 0}) {
+      EngineOptions eo = setup(320);
+      g_floor_follows_weights = true;
+      g_free_vram += (8ull << 30) - g_target_bytes;
+      g_target_bytes = 8ull << 30;
+      g_split_ws_per_row = 300ull << 10;  // 1,024-row passes take 150 MiB more: less than an expert's 256
+      g_seq_row_bytes = 0;
+      g_link_rate_bytes_per_ms = 1e12;
+      g_pass_ms_fn = [](int, int) { return 200; };
+      g_pass_ms_mock = true;
+      const int64_t wider = int64_t(1024 - 512) * int64_t(g_split_ws_per_row);
+      Engine e;
+      Session s(&e);
+      if (!e.load(model, eo, &err, 1) || !s.init(&err)) return check(false, "unbounded step-down setup: " + err);
+      g_max_prefill_rows = 0;
+      const int experts = e.plan_facts(s.plan()).experts;
+      Lease pad;
+      std::string why;
+      if (e.prefill_chunk() != 512 || experts < 3 || !pad_to(e, s, wider - (6ll << 20), &pad, &why))
+        return check(false, "unbounded step-down fixture: " + why + "; " + std::to_string(e.prefill_chunk()) +
+                                "-row passes, " + std::to_string(experts) + " experts");
+      Engine::PlanQuery q;
+      q.prompt = 4000;
+      q.expected_length = reply;
+      q.session_rows = s.seq_rows();
+      auto target = e.plan_estimate(q, s.plan());
+      target.rows = 1024;
+      target.experts = experts;
+      target.device_positions = std::min(s.plan().layout.device_positions, s.plan().layout.max_ctx);
+      target.copies_host = std::min(s.plan().layout.copy_host, s.plan().size.copies);
+      target.request_ms = 1e300;
+      target.in_place = false;
+      Engine::PlanChange change;
+      e.plan_move(s, target, {}, "test: unbounded step down", &change);
+      const int now = e.plan_facts(s.plan()).experts;
+      const bool stepped = s.seq() && e.prefill_chunk() == 1024 && now == experts - 1 && change.epoch > 0;
+      const bool kept = s.seq() && e.prefill_chunk() == 512 && now == experts && change.epoch == 0;
+      check(target.reply_unbounded == (reply == 0) && (reply > 0 ? stepped : kept),
+            std::string(reply > 0 ? "a reply of known length: the move steps one expert down for wider passes"
+                                  : "a reply of unknown length: no step down to slower rounds, the move undone") +
+                " (" + std::to_string(now) + " experts of " + std::to_string(experts) + ", " +
+                std::to_string(e.prefill_chunk()) + "-row passes; " + change.why + ")");
+    }
+  }
+  {  // Experts coming back take the session's room: its sequence goes first.  A move undone from there whose layout
+     // it left no longer fits beside the split it came back to (its bill priced again with the wider buffers the way
+     // back kept, past the room the ledger has): fewer experts a layer until that layout fits, the request served on
+     // it, never the session given up (v0.3.0's self-test: 20 MB short, "the request's plan left the session no
+     // sequence").
+    const EngineOptions eo = setup(600);
+    Engine e;
+    Session s(&e);
+    if (!e.load(model, eo, &err, 1) || !s.init(&err)) return check(false, "layout it left setup: " + err);
+    const flyx_seq_layout layout = s.plan().layout;
+    const int experts = e.plan_facts(s.plan()).experts;
+    Lease pad;
+    std::string why;
+    // 280 MiB beside the 100 MiB bill: an expert's 256 back, the wider buffers' 256 kept, 124 left for its 150.
+    if (experts >= g_model_experts || e.prefill_chunk() != 512 || !pad_to(e, s, 280ll << 20, &pad, &why))
+      return check(false, "layout it left fixture: " + why + "; " + std::to_string(experts) + " experts");
+    g_max_prefill_rows = 0;
+    g_keep_prefill_buffers = true;
+    Engine::PlanChange change;
+    move(e, s, experts + 1, 1024, false, &change);
+    const int landed = e.plan_facts(s.plan()).experts;
+    check(s.seq() && landed == experts - 1 && landed == int(g_used_experts) - 1 && e.prefill_chunk() == 512 &&
+              s.plan().layout.device_positions == layout.device_positions &&
+              s.plan().layout.copy_host == layout.copy_host &&
+              change.why.find("the layout it left at " + std::to_string(landed) + " experts") != std::string::npos,
+          "a move up undone beside wider buffers kept: the layout it left at fewer experts (" + std::to_string(landed) +
+              " of " + std::to_string(experts) + "; " + change.why + ")");
+    GenerateRequest rq;
+    rq.prompt = {3, 4, 5, 6, 7, 8, 9, 10};
+    rq.max_new_tokens = 4;
+    rq.ignore_eos = true;
+    GenerateResult res;
+    std::vector<int32_t> out;
+    TextSink sink = [&](std::string_view, const int32_t* tk, int k) {
+      out.insert(out.end(), tk, tk + k);
+      return true;
+    };
+    const int rc = generate(s, rq, sink, &res, &err);
+    check(rc == 0 && out.size() == 4 && s.seq(),
+          "the session serves the request on the layout it left (" + (rc == 0 ? res.plan_note : err) + ")");
+  }
+  for (const int refusals : {1, 2}) {
+    // The device refuses the wider passes beside a session keeping its sequence through a move down: its sequence's
+    // room can be what they take, so it goes and they are asked again.  Made then, the move lands; refused again,
+    // the session is made again on the layout it left.
+    const EngineOptions eo = setup(600);
+    Engine e;
+    Session s(&e);
+    if (!e.load(model, eo, &err, 1) || !s.init(&err)) return check(false, "wider passes refused setup: " + err);
+    const int experts = e.plan_facts(s.plan()).experts;
+    if (experts < 1 || e.prefill_chunk() != 512)
+      return check(false, "wider passes refused fixture: " + std::to_string(experts) + " experts");
+    g_max_prefill_rows = 0;
+    g_wide_lower_refusals = refusals;
+    Engine::PlanChange change;
+    move(e, s, experts - 1, 1024, false, &change);
+    const int now = e.plan_facts(s.plan()).experts;
+    if (refusals == 1)
+      check(s.seq() && g_wide_lower_refusals == 0 && e.prefill_chunk() == 1024 && s.seq_rows() == 1024 &&
+                now == experts - 1 && change.epoch > 0,
+            "wider passes refused beside the session: its sequence goes, the passes are made, the move lands (" +
+                change.why + ")");
+    else
+      check(s.seq() && g_wide_lower_refusals == 0 && e.prefill_chunk() == 512 && now == experts &&
+                change.epoch == 0 && change.why.find("prefill passes of 1024 rows") != std::string::npos,
+            "wider passes refused again: the move undone, the session on the layout it left (" + change.why + ")");
   }
 }
 
@@ -7255,6 +7698,7 @@ int main(int argc, char** argv) {
   if (qsa_only) {
     qsa_placement(model, delegated);
     qsa_drafter_arithmetic(model, delegated);
+    qsa_default_mtp(model);
     return flyx::test::finish("elastic_load_test --qsa");
   }
   return run_main_elastic_tests(argv[0], model, probe_eo, delegated);

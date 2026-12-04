@@ -483,6 +483,10 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
         ps.p->impl[i]->fn(cur, nd, blk);
         lease.release();
       }
+    } else if (nd.kind == FLYX_NODE_DRAFT && ps.round && ps.p->adaptive() && ps.accept_width >= 0) {
+      // A flat round of an adaptive plan at one of its checkpoints (runner.cpp: at_checkpoint): the drafts the
+      // adaptive graph's chunks draft before a stop there (a drafter of steps that many, a block drafter its block).
+      draft_step_range(ps, 0, sequential_draft(ps.p) ? ps.accept_width : ps.p->width);
     } else {
       ps.p->impl[i]->fn(cur, nd, blk);
     }

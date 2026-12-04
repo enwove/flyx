@@ -1830,6 +1830,66 @@ void test_layer_major_prefill(const std::filesystem::path& dir, const TinySpec& 
                     std::to_string(one.workspace) + " bytes)" + what);
         }
       }
+
+  // Gate 4: prefill_layer_major=auto widens plain and DSpark to different pass widths (drafter tap buffers shrink
+  // prefill_rows_like), so Engine::layer_major_passes() must preserve the shared pre-widening round-tail grid
+  // (prefill_base). Prompts of length rows_draft + 5 and base + 5 must yield bit-identical prefill logits and
+  // identical greedy + sampled tokens between plain, DSpark, and the un-widened base load.
+  {
+    const int base_chunk = 256;
+    const std::string base_opts = "head_cert=0,expert_profile=0,gpu_experts=4";
+    auto plain_base = load_engine(
+        path.string(), "cuda",
+        {.max_ctx = 1536, .prefill_chunk = base_chunk, .kv_method = "exact", .backend_opts = base_opts});
+    auto plain_auto = load_engine(path.string(), "cuda",
+                                  {.max_ctx = 1536,
+                                   .prefill_chunk = base_chunk,
+                                   .kv_method = "exact",
+                                   .backend_opts = base_opts + ",prefill_layer_major=auto"});
+    auto dspark_auto = load_engine(path.string(), "cuda",
+                                   {.speculative = true,
+                                    .max_ctx = 1536,
+                                    .prefill_chunk = base_chunk,
+                                    .kv_method = "exact",
+                                    .drafter = "dspark",
+                                    .drafter_files = {draft.string()},
+                                    .backend_opts = base_opts + ",prefill_layer_major=auto"});
+    const int w_plain = plain_auto->prefill_chunk();
+    const int w_draft = dspark_auto->prefill_chunk();
+    check(w_plain > base_chunk && w_draft > base_chunk && w_draft < w_plain,
+          "layer-major auto: DSpark widens narrower than plain (plain=" + std::to_string(w_plain) +
+              ", dspark=" + std::to_string(w_draft) + ", base=" + std::to_string(base_chunk) + ")");
+    check(plain_auto->prefill_base() == base_chunk && dspark_auto->prefill_base() == base_chunk,
+          "layer-major auto: both plain and DSpark preserve prefill_base=" + std::to_string(base_chunk) +
+              " (plain=" + std::to_string(plain_auto->prefill_base()) +
+              ", dspark=" + std::to_string(dspark_auto->prefill_base()) + ")");
+    auto prefill_logits = [&](Engine& e, const std::vector<int32_t>& p) {
+      Session s(&e);
+      std::string err;
+      if (!s.init(&err)) throw std::runtime_error("session init: " + err);
+      (void)run_gen(s, p, 1, false);
+      std::vector<float> logits(size_t(e.model().desc().vocab));
+      if (e.api()->logits(s.seq(), 0, logits.data()) != 0) throw std::runtime_error("logits failed");
+      return logits;
+    };
+    for (const int plen : {w_draft + 5, base_chunk + 5}) {
+      std::vector<int32_t> p(static_cast<size_t>(plen));
+      for (int i = 0; i < plen; ++i) p[size_t(i)] = 10 + (i * 19 + (i / 11) * 7) % 240;
+      const std::string tag = "layer-major auto Gate 4 (prompt=" + std::to_string(plen) + ")";
+      const auto base_logits = prefill_logits(*plain_base, p);
+      const auto plain_logits = prefill_logits(*plain_auto, p);
+      const auto draft_logits = prefill_logits(*dspark_auto, p);
+      check(plain_logits == base_logits && draft_logits == base_logits, tag + ": bit-identical prefill logits");
+      const auto base_greedy = fresh_gen(*plain_base, p, 16, false);
+      check(same_tokens(fresh_gen(*plain_auto, p, 16, false), base_greedy) &&
+                same_tokens(fresh_gen(*dspark_auto, p, 16, false), base_greedy),
+            tag + ": identical greedy tokens (plain_auto == dspark_auto == base)");
+      const auto base_sampled = fresh_gen(*plain_base, p, 16, true);
+      check(same_tokens(fresh_gen(*plain_auto, p, 16, true), base_sampled) &&
+                same_tokens(fresh_gen(*dspark_auto, p, 16, true), base_sampled),
+            tag + ": identical sampled tokens (plain_auto == dspark_auto == base)");
+    }
+  }
 }
 
 // A prompt pass of 16 rows or fewer takes the rounds' expert kernels with experts on the CPU too.  The resident

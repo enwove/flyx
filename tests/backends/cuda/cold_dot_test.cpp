@@ -109,6 +109,27 @@ int main() {
                     cuda::expert_path_file("f", key) != cuda::expert_path_file("f", key + 1) &&
                     cuda::expert_path_folder("0").empty(),
                 "expert path rates: the v4 file round-trips; another key or a broken checksum is not read");
+    // The hash every key and checksum file of the offload caches is named by: FNV-1a over the bytes' little-endian
+    // 8-byte words, the last one zero-padded, from any address; one value pinned so files written before still match.
+    {
+      unsigned char bytes[48];
+      for (int i = 0; i < 48; ++i) bytes[i] = static_cast<unsigned char>(i * 37 + 11);
+      bool same = true;
+      for (size_t at = 0; at < 8; ++at)
+        for (size_t n = 0; n <= 40; ++n) {
+          uint64_t want = cuda::kFingerprintSeed;
+          for (size_t i = 0; i < n; i += 8) {
+            uint64_t word = 0;
+            for (size_t k = 0; k < 8 && i + k < n; ++k) word |= uint64_t(bytes[at + i + k]) << (8 * k);
+            want = (want ^ word) * 1099511628211ull;
+          }
+          same = same && cuda::fingerprint_bytes(cuda::kFingerprintSeed, bytes + at, n) == want;
+        }
+      const std::string pinned = "flyx expert profile: 27 bytes";
+      test::check(same && cuda::fingerprint_bytes(cuda::kFingerprintSeed, pinned.data(), pinned.size()) ==
+                              0xcd49682674cba3dfull,
+                  "fingerprint_bytes: FNV-1a over zero-padded little-endian words at any address and length");
+    }
     // M7: plan calibration machine ID stays pinned to v3 hash seed independent of rates cache version bumps, and
     // returns 0 on empty identity strings.
     {

@@ -768,6 +768,7 @@ const std::vector<OptionSpec>& option_specs() {
       flag_opt("wddm_budget", &BackendOptions::wddm_budget),
       whole_opt("copy_lead", &BackendOptions::copy_lead),
       whole_opt("copy_dma_us", &BackendOptions::copy_dma_us),
+      whole_opt("ple_io_depth", &BackendOptions::ple_io_depth),
       {"strata_copy_slots",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
          if (!parse_whole_val(key, val, &o->strata_copy_slots, err)) return false;
@@ -1306,6 +1307,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     m = std::make_unique<flyx_bmodel>(std::move(resolved));
     m->auto_from = auto_from;
     m->ple_placement = ple_placement;
+    m->ple_auto = !opts || opts->ple_placement == FLYX_PLE_AUTO;
     m->ple_hot_bytes = ple_hot_bytes;
     m->verbose = opts ? opts->verbose : 0;
     m->kv_fp8 = opts && opts->kv_fp8;
