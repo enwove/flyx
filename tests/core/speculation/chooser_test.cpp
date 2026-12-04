@@ -783,6 +783,52 @@ int main() {
                 std::to_string(rows24) + " with 24 to take (a session's widest round " + std::to_string(w24) + " rows)");
     }
 
+    // The sessions a batch holds (kBatchSessions, the sequences one launch_batch call takes), whatever its row limit:
+    // 17 and 24 sessions of one row each (plain decoding) with 32 rows to take, and 24 sessions of two rows each
+    // with 64, go out in batches of kBatchSessions sessions at most, every session in one of them at its preferred
+    // round; with FLYX_MAX_ROWS rows to take the one-row sessions' batches are the same.
+    {
+      auto crowd = [&](int sessions, int width, int max_rows, int* most_sessions, int* most_rows, int* placed) {
+        std::vector<std::vector<RoundCandidate>> s;
+        for (int i = 0; i < sessions; ++i) {
+          std::vector<RoundCandidate> c = {{{false, 0, 0, -1}, 1.0, round_ms[0], true, width == 0}};
+          if (width > 0) c.push_back({{false, size_t(width), width, 0}, 1.5, round_ms[size_t(width)], true, true});
+          s.push_back(std::move(c));
+        }
+        const auto batches = plan_batches(cost, s, max_rows);
+        *most_sessions = *most_rows = *placed = 0;
+        bool preferred = true;
+        for (const auto& b : batches) {
+          int rows = 0;
+          for (const auto& item : b.items) {
+            rows += item.choice.width + 1;
+            preferred = preferred && item.choice.width == width;
+          }
+          *most_sessions = std::max(*most_sessions, int(b.items.size()));
+          *most_rows = std::max(*most_rows, rows);
+          *placed += int(b.items.size());
+        }
+        return preferred ? batches.size() : size_t(0);
+      };
+      int most = 0, rows = 0, placed = 0;
+      const size_t b17 = crowd(17, 0, 32, &most, &rows, &placed);
+      check(b17 == 2 && most == kBatchSessions && rows == kBatchSessions && placed == 17,
+            "17 one-row sessions, 32 rows to take: no batch of more than kBatchSessions sessions (" +
+                std::to_string(b17) + " batches, " + std::to_string(most) + " sessions at most)");
+      const size_t b24 = crowd(24, 0, 32, &most, &rows, &placed);
+      check(b24 == 2 && most == kBatchSessions && rows == kBatchSessions && placed == 24,
+            "24 one-row sessions, 32 rows to take: the same (" + std::to_string(b24) + " batches, " +
+                std::to_string(most) + " sessions at most)");
+      const size_t b24at16 = crowd(24, 0, FLYX_MAX_ROWS, &most, &rows, &placed);
+      check(b24at16 == 2 && most == kBatchSessions && placed == 24,
+            "24 one-row sessions, FLYX_MAX_ROWS rows to take: the same batches");
+      const size_t b24w = crowd(24, 1, 64, &most, &rows, &placed);
+      check(b24w == 2 && most == kBatchSessions && rows == 2 * kBatchSessions && placed == 24,
+            "24 two-row sessions, 64 rows to take: no batch of more than kBatchSessions sessions (" +
+                std::to_string(b24w) + " batches, " + std::to_string(most) + " sessions and " + std::to_string(rows) +
+                " rows at most)");
+    }
+
     // Non-batchable session (e.g. relaxed acceptance) runs solo without blocking the other 3 from sharing 1 batch.
     std::vector<std::vector<RoundCandidate>> mixed = {make_session(0.85), make_session(0.75), make_session(0.60),
                                                       make_session(0.80)};

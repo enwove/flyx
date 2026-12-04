@@ -412,6 +412,10 @@ Scheduler::~Scheduler() {
   }
   cv_.notify_all();
   if (thread_.joinable()) thread_.join();
+  if (opt_.verbose && shared_rounds_ > 0)
+    log::info("flyx: %ld rounds of several sessions, %ld of them refused by the backend (their sessions' rounds then "
+              "went out one at a time)",
+              shared_rounds_, refused_rounds_);
   telemetry_->unloaded();  // its model's sessions and memory go with it; the server's telemetry counts on
 }
 
@@ -939,6 +943,10 @@ bool Scheduler::launch_rounds() {
     // A batch the backend refuses (it checks before it runs anything): each round on its own.
     const bool ok = api->launch_batch(batch_plans_.data(), batch_seqs_.data(), batch_gens_.data(),
                                       static_cast<int32_t>(n)) == 0;
+    if (n > 1) {
+      ++shared_rounds_;
+      refused_rounds_ += !ok;
+    }
     for (size_t i = 0; i < n; ++i) {
       Generation* g = batch_ready_[b.items[i].session];
       if (ok || (n > 1 && api->launch_batch(&batch_plans_[i], &batch_seqs_[i], &batch_gens_[i], 1) == 0))

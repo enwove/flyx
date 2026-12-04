@@ -16,13 +16,17 @@
 #include <cstdlib>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
 #include "core/exec/scheduler.h"
 #include "core/interfaces/options.h"
+#include "core/os/log.h"
 #include "core/os/os.h"
+#include "core/speculation/batch_schedule.h"
 #include "tests/common/check.h"
 
 using namespace flyx;
@@ -1176,7 +1180,13 @@ void check_refused_sessions(const char* model, EngineOptions eo, const Scheduler
 // several sessions that cpu_ref's launch_batch refuses (more than FLYX_MAX_ROWS rows in all; it checks before it
 // runs anything) one sequence after the other, counting it: what a backend whose sessions hold the rows runs at
 // once.  Six requests at once at a fixed width of 3 drafts (4 rows a round): 24 rows a round of all of them.
-std::atomic<int> shared_launches{0}, wide_launches{0};
+// More requests at once than one launch_batch call takes sequences (kBatchSessions): the delegate refuses such a
+// call, as a backend does whatever rows its rounds take, and the scheduler plans none (20 plain requests with 32
+// rows to take, 20 at one draft a round with 48); what the scheduler says of its rounds of several sessions as it
+// ends (-v) counts the ones a backend refused (the delegate refusing every call of more than four sequences).
+std::atomic<int> shared_launches{0}, wide_launches{0}, most_sequences{0}, refuse_past{FLYX_MAX_ROWS};
+std::mutex said_mu;
+std::vector<std::string> said;
 void check_wide_rounds(const char* model, EngineOptions eo, SchedulerOptions so) {
   std::unique_ptr<os::DynLib> lib;
   flyx_device_info device{};
@@ -1192,6 +1202,8 @@ void check_wide_rounds(const char* model, EngineOptions eo, SchedulerOptions so)
   wide.launch_batch = [](flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens,
                          int32_t n) {
     if (n > 1) ++shared_launches;
+    if (n > most_sequences.load()) most_sequences = n;
+    if (n > refuse_past.load()) return -1;
     if (cpu->launch_batch(plans, seqs, gens, n) == 0) return 0;
     if (n < 2) return -1;
     ++wide_launches;
@@ -1252,6 +1264,87 @@ void check_wide_rounds(const char* model, EngineOptions eo, SchedulerOptions so)
   check(narrow.done && rows24.done && narrow.texts == rows24.texts, "every request's text is the same either way");
   check(rows99.done && rows99.limit == FLYX_MAX_ROWS && rows99.wide == 0 && rows99.texts == narrow.texts,
         "a value past FLYX_MAX_WIDE_ROWS plans FLYX_MAX_ROWS rows");
+
+  struct Crowd {
+    int limit = 0, most = 0, wide = 0;
+    long shared = -1, refused = -1;  // the scheduler's own word as it ends
+    std::vector<std::string> texts;
+    bool done = true;
+  };
+  auto crowd = [&](const std::string& options, int width, int refuse) {
+    Crowd r;
+    shared_launches = 0;
+    wide_launches = 0;
+    most_sequences = 0;
+    refuse_past = refuse;
+    {
+      std::lock_guard<std::mutex> lock(said_mu);
+      said.clear();
+    }
+    log::set_sink([](log::Level, std::string_view line) {
+      std::lock_guard<std::mutex> lock(said_mu);
+      said.emplace_back(line);
+    });
+    {
+      EngineOptions o = eo;
+      o.backend_options = options;
+      o.speculative = width > 0;
+      o.width = width;
+      SchedulerOptions many = so;
+      many.max_sessions = 20;
+      many.queue_limit = 32;
+      many.verbose = 1;
+      Scheduler sched(model, o, many);
+      if (!sched.ok(&err)) {
+        log::set_sink(nullptr);
+        check(false, "load (" + options + ", 20 sessions): " + err);
+        r.done = false;
+        return r;
+      }
+      r.limit = sched.engine()->batch_rows();
+      std::vector<std::unique_ptr<Reply>> replies;
+      for (int i = 0; i < 20; ++i)
+        replies.push_back(
+            send(sched, raw(sched, "crowd " + std::to_string(i), words(kWords[i % 6], 3 + i), 96)));
+      for (auto& reply : replies) {
+        reply->wait();
+        r.done = r.done && reply->done;
+        r.texts.push_back(reply->text);
+      }
+    }
+    log::set_sink(nullptr);
+    r.most = most_sequences.load();
+    r.wide = wide_launches.load();
+    std::lock_guard<std::mutex> lock(said_mu);
+    for (const std::string& line : said)
+      if (line.find("rounds of several sessions") != std::string::npos)
+        std::sscanf(line.c_str(), "flyx: %ld rounds of several sessions, %ld of them refused", &r.shared, &r.refused);
+    return r;
+  };
+  auto says = [](const Crowd& r) {
+    return std::to_string(r.most) + " sequences a call at most, " + std::to_string(r.wide) +
+           " rounds of more than FLYX_MAX_ROWS rows; the scheduler: " + std::to_string(r.shared) + " rounds, " +
+           std::to_string(r.refused) + " refused";
+  };
+  const Crowd plain16 = crowd("", 0, FLYX_MAX_ROWS);
+  const Crowd plain32 = crowd("batch_rows=32", 0, FLYX_MAX_ROWS);
+  const Crowd drafts48 = crowd("batch_rows=48", 1, FLYX_MAX_ROWS);
+  const Crowd refusing = crowd("batch_rows=32", 0, 4);
+  check(plain16.done && plain16.limit == FLYX_MAX_ROWS && plain16.most == kBatchSessions && plain16.refused == 0,
+        "20 plain requests at once, FLYX_MAX_ROWS rows a round: kBatchSessions sequences a call at most (" +
+            says(plain16) + ")");
+  check(plain32.done && plain32.limit == 32 && plain32.most == kBatchSessions && plain32.shared > 0 &&
+            plain32.refused == 0 && plain32.texts == plain16.texts,
+        "... and with 32 rows to take: no call of more sequences, none refused, every text the same (" +
+            says(plain32) + ")");
+  check(drafts48.done && drafts48.limit == 48 && drafts48.most == kBatchSessions && drafts48.wide > 0 &&
+            drafts48.refused == 0 && drafts48.texts == plain16.texts,
+        "20 requests at one draft a round, 48 rows to take: rounds of more than FLYX_MAX_ROWS rows of "
+        "kBatchSessions sequences at most, none refused, every text plain decoding's (" + says(drafts48) + ")");
+  check(refusing.done && refusing.most > 4 && refusing.refused > 0 && refusing.refused <= refusing.shared &&
+            refusing.texts == plain16.texts,
+        "a backend that refuses a call of more than four sequences: the scheduler says how many of its rounds of "
+        "several sessions were refused, and every text is the same (" + says(refusing) + ")");
 }
 
 // A DV file's rounds in requests that run at once: every round DV's warm-up (EngineOptions::cycle),

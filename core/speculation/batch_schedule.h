@@ -62,10 +62,15 @@ struct ScheduledBatch {
   std::vector<ScheduledRound> items;
 };
 
+// The sessions a batch holds at most: the sequences one launch_batch call takes, whatever rows the backend's rounds
+// of several sequences take (a backend refuses a call of more).
+inline constexpr int kBatchSessions = FLYX_MAX_ROWS;
+
 // Assigns each session in `sessions` one of its candidates and groups them into
 // batches of at most `max_rows` total rows (FLYX_MAX_ROWS; a backend whose rounds of several
 // sessions take more rows: up to FLYX_MAX_WIDE_ROWS, a session's own round FLYX_MAX_ROWS
-// at most).  Non-batchable sessions (tree rounds,
+// at most) and kBatchSessions sessions: more sessions than that go out in several batches, each
+// session at its preferred round.  Non-batchable sessions (tree rounds,
 // relaxed acceptance) are isolated into solo batches so they never prevent other
 // sessions from sharing a batch.
 std::vector<ScheduledBatch> plan_batches(const BatchCostModel& cost,

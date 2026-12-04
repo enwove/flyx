@@ -167,7 +167,8 @@ std::vector<ScheduledBatch> plan_batches(const BatchCostModel& cost,
     return result;
   }
 
-  // ---- Plan A: each session's preferred solo choice, FFD-packed into <= max_rows bins ----
+  // ---- Plan A: each session's preferred solo choice, FFD-packed into bins of <= max_rows rows and
+  // <= kBatchSessions sessions ----
   // Objective: proportional fairness, log U = (1/m) sum log(E_i) - log(T_total), i.e. geometric mean
   // of every session's expected tokens per millisecond.  Equals E/T for solo and identical sessions,
   // and trims low-marginal-return tail drafts without starving lower-acceptance sessions.
@@ -202,7 +203,7 @@ std::vector<ScheduledBatch> plan_batches(const BatchCostModel& cost,
   for (const FfdItem& item : ffd) {
     size_t placed = bins.size();
     for (size_t b = 0; b < bins.size(); ++b) {
-      if (bins[b].rows + item.rows <= max_rows) {
+      if (bins[b].rows + item.rows <= max_rows && bins[b].items.size() < static_cast<size_t>(kBatchSessions)) {
         placed = b;
         break;
       }
@@ -223,12 +224,12 @@ std::vector<ScheduledBatch> plan_batches(const BatchCostModel& cost,
   // small set of distinct max_d caps turns the remaining objective into an exact separable additive DP
   //   sum_i ((1/m) log(E_i) - alpha * draft_i / T_ref) - (target_ms(R) + (1 - alpha) * cap) / T_ref
   // over total rows R in 1..max_rows; every reachable R is scored on the exact non-linear log U.  (A session's own
-  // round stays within FLYX_MAX_ROWS rows, and the sessions within FLYX_MAX_ROWS of them.)
+  // round stays within FLYX_MAX_ROWS rows.  The one batch holds every session: none for more than kBatchSessions.)
   bool have_b = false;
   double score_b = -std::numeric_limits<double>::infinity();
   std::vector<size_t> best_pick_b(m, 0);
 
-  if (m <= static_cast<size_t>(FLYX_MAX_ROWS)) {
+  if (m <= static_cast<size_t>(kBatchSessions)) {
     // Collect active drafters and their distinct candidate draft_ms values (including 0.0).
     struct DrafterCaps {
       int drafter = -1;
