@@ -120,14 +120,15 @@ LoadReads::Report LoadReads::report() const {
 std::string LoadReads::what() const {
   const Report r = report();
   auto gb = [](uint64_t b) { return double(b) / 1e9; };
-  char line[512];
+  char line[768];
   std::snprintf(line, sizeof line,
                 "%.2f GB read from the disk unbuffered in %d reads (%.2f GB/s while reading), %.2f GB in %d ranges "
-                "found in the file cache, %.2f GB in %d ranges declined, %.2f GB in %d failed reads; residency probes "
-                "%.0f ms (a page from the disk %.3f ms, from the cache %.3f ms)",
+                "found in the file cache, %.2f GB in %d ranges declined, %.2f GB in %d failed reads; %d residency "
+                "probes with no read in flight, %.0f ms (a page from the disk %.3f ms, from the cache %.3f ms), %.2f GB "
+                "in %d ranges read untested while reads were in flight",
                 gb(r.read_bytes), r.reads, r.read_ms > 0 ? gb(r.read_bytes) / (r.read_ms / 1e3) : 0.0,
                 gb(r.resident_bytes), r.resident, gb(r.declined_bytes), r.declined, gb(r.failed_bytes), r.failed,
-                r.probe_ms, r.disk_ms, r.hit_ms);
+                r.probes, r.probe_ms, r.disk_ms, r.hit_ms, gb(r.untested_bytes), r.untested);
   return line;
 }
 
@@ -170,13 +171,35 @@ void LoadReads::calibrate(size_t file, uint64_t offset) {
   hit_ms_ = median3(hit[0], hit[1], hit[2]);
 }
 
-bool LoadReads::probe(const Ticket& t) {
-  if (!calibrated_) calibrate(t.file, t.offset);
+bool LoadReads::probe(size_t file, uint64_t offset, uint64_t bytes) {
+  if (!calibrated_) calibrate(file, offset);
   if (!(disk_ms_ > hit_ms_ && hit_ms_ >= 0)) return true;  // no judgement: the mapping, as before
-  const size_t page = direct_[t.file]->alignment();
-  const uint64_t first = t.offset / page, last = (t.offset + t.bytes - 1) / page;
+  const size_t page = direct_[file]->alignment();
+  const uint64_t first = offset / page, last = (offset + bytes - 1) / page;
   const uint64_t at = (first + next_random() % (last - first + 1)) * page;
-  return page_resident(files_[t.file]->cached_page_read_ms(at), disk_ms_, hit_ms_);
+  return page_resident(files_[file]->cached_page_read_ms(at), disk_ms_, hit_ms_);
+}
+
+bool LoadReads::probe_ticket(std::unique_lock<std::mutex>& lk, int64_t id) {
+  const Ticket& t = tickets_.at(id);
+  const size_t file = t.file;
+  const uint64_t offset = t.offset, bytes = t.bytes;
+  lk.unlock();
+  const os::DirectFile* df = direct(file);
+  const double t0 = os::now_ms();
+  const bool resident = df && probe(file, offset, bytes);
+  const double ms = os::now_ms() - t0;
+  lk.lock();
+  report_.probe_ms += ms;
+  report_.disk_ms = disk_ms_;
+  report_.hit_ms = hit_ms_;
+  if (!df) return false;
+  ++report_.probes;
+  if (const auto it = tickets_.find(id); it != tickets_.end()) {  // ended meanwhile: gone
+    it->second.probed = true;
+    it->second.resident = resident;
+  }
+  return true;
 }
 
 LoadReads::Buffer LoadReads::take_buffer(size_t bytes) {
@@ -221,19 +244,17 @@ void LoadReads::run() {
     }
     if (next) {
       queue_.erase(std::find(queue_.begin(), queue_.end(), next));
-      Ticket& t = tickets_.at(next);
+      Ticket& t = tickets_.at(next);  // the reader's from here: end() waits while it is reading
       t.state = State::reading;
       ++held_;
+      // Probed now only with no read in flight (Probe); behind one it is read untested.
+      if (probe_ == Probe::timed && !t.probed && reading_.empty()) probe_ticket(lk, next);
       lk.unlock();
       const os::DirectFile* df = direct(t.file);
-      bool resident = false;
-      const double t0 = os::now_ms();
-      if (df && probe_ == Probe::timed) resident = probe(t);
-      const double probe_ms = os::now_ms() - t0;
       lk.lock();
-      report_.probe_ms += probe_ms;
-      report_.disk_ms = disk_ms_;
-      report_.hit_ms = hit_ms_;
+      // A calibration that found the disk no slower than the cache judges nothing: the mapping, as before.
+      const bool judged = !calibrated_ || (disk_ms_ > hit_ms_ && hit_ms_ >= 0);
+      const bool resident = probe_ == Probe::timed && ((t.probed && t.resident) || !judged);
       if (!df || resident) {
         t.state = State::declined;
         --held_;
@@ -265,6 +286,10 @@ void LoadReads::run() {
         cv_.notify_all();
         continue;
       }
+      if (probe_ == Probe::timed && !t.probed) {
+        report_.untested_bytes += t.bytes;
+        ++report_.untested;
+      }
       if (reading_.empty()) busy_since_ = os::now_ms();
       reading_.push_back(next);
       continue;
@@ -295,6 +320,17 @@ void LoadReads::run() {
       continue;
     }
     if (stop_) break;
+    // Nothing in flight and nothing to issue (the buffers held, or nothing queued): probe the queued tickets in
+    // turn while that lasts, one a pass, so that a ticket waited for or a buffer given back is taken up at once.
+    if (probe_ == Probe::timed) {
+      int64_t unprobed = 0;
+      for (const int64_t id : queue_)
+        if (!tickets_.at(id).probed) {
+          unprobed = id;
+          break;
+        }
+      if (unprobed && probe_ticket(lk, unprobed)) continue;
+    }
     cv_.wait(lk);
   }
   for (const int64_t id : queue_) tickets_.at(id).state = State::declined;  // never read: the backend reads the mapping

@@ -27,7 +27,11 @@ bool page_resident(double probe_ms, double disk_ms, double hit_ms);
 class LoadReads {
  public:
   // How a range is found in the file cache: by the time of one page read through it (timed), or never (tests: every
-  // range is read from the disk).
+  // range is read from the disk).  A timed probe is made only with none of these reads in flight: behind one, a read
+  // through the cache waits for it, a page in the cache as long as one from the disk (f3: 7.6-16.6 ms behind two
+  // 32 MiB reads, 5 us with the disk idle).  So the reader probes a range as it issues it with no read in flight,
+  // and the queued ones in turn while it waits for the backend to give buffers back; a range it reaches while reads
+  // are in flight is read from the disk untested.
   enum class Probe { timed, none };
   // Reads come from `files` (a model file's mappings, which outlive this).  seed varies the probed pages, so that a
   // later open does not find the pages an earlier one's probes brought into the cache.
@@ -55,7 +59,9 @@ class LoadReads {
     uint64_t resident_bytes = 0;  // declined: found in the file cache
     uint64_t declined_bytes = 0;  // declined otherwise: outside the mappings, no unbuffered open, no calibration
     uint64_t failed_bytes = 0;    // a read failed (the backend reads the mapping)
-    int reads = 0, resident = 0, declined = 0, failed = 0;
+    uint64_t untested_bytes = 0;  // of read_bytes and failed_bytes: read with no probe (reads were in flight)
+    int reads = 0, resident = 0, declined = 0, failed = 0, untested = 0;
+    int probes = 0;       // residency probes made (a range probed and then ended unread counts)
     double read_ms = 0;   // wall time with a read in flight
     double probe_ms = 0;  // spent on residency probes and their calibration
     double disk_ms = -1, hit_ms = -1;  // the calibration: a disk read and a cache hit of one page
@@ -75,6 +81,7 @@ class LoadReads {
     uint64_t bytes = 0;
     State state = State::queued;
     bool waited = false;  // a wait() is blocked on it: read before the queue
+    bool probed = false;  // resident is a probe's answer
     bool resident = false;
     Buffer buf;
     size_t lead = 0;  // offset - its page's offset
@@ -82,9 +89,13 @@ class LoadReads {
   };
 
   void run();
-  // Reader thread: whether ticket t's bytes are in the file cache (the calibration on the first call); true where the
-  // calibration failed, so that the backend reads the mapping as it would without these reads.
-  bool probe(const Ticket& t);
+  // Reader thread, with none of these reads in flight: whether the bytes at offset of file are in the file cache (the
+  // calibration on the first call); true where the calibration failed, so that the backend reads the mapping as it
+  // would without these reads.
+  bool probe(size_t file, uint64_t offset, uint64_t bytes);
+  // Reader thread, unlocked: probes ticket id (whose place it copied), then records the answer if it is still queued
+  // or the reader's.  Returns whether it probed (an unbuffered open of its file exists).
+  bool probe_ticket(std::unique_lock<std::mutex>& lk, int64_t id);
   void calibrate(size_t file, uint64_t offset);
   const os::DirectFile* direct(size_t file);
   Buffer take_buffer(size_t bytes);  // under mu_

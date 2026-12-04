@@ -172,7 +172,29 @@ void test_reads(const std::filesystem::path& a_path, const std::filesystem::path
     check(rep.reads + rep.resident + rep.declined + rep.failed == int(ranges.size()),
           "the report counts every ticket once with the timed probe");
     check(!unbuffered || (rep.disk_ms >= 0 && rep.hit_ms >= 0), "the calibration measured both latencies");
+    check(!unbuffered || (rep.probes == int(ranges.size()) && rep.untested == 0),
+          "a range begun with no read in flight is probed");
     check(!reads.what().empty(), "the report reads as a line");
+  }
+
+  {  // The timed probe with every range queued at once: one probed as it is issued or while the reader waits for
+     // buffers, one reached with reads in flight read untested; each counted once, its bytes either way.
+    LoadReads reads({&a}, LoadReads::Probe::timed);
+    const flyx_file_reads& r = *reads.abi();
+    std::vector<int64_t> tickets;
+    for (const Range& g : ranges) tickets.push_back(r.begin(r.ctx, a.data() + g.offset, g.bytes));
+    bool same = true;
+    for (size_t i = 0; i < ranges.size(); ++i) {
+      same = same && same_bytes(r, tickets[i], a.data() + ranges[i].offset, ranges[i].bytes, nullptr);
+      r.end(r.ctx, tickets[i]);
+    }
+    check(same, "bytes with the timed probe, every range queued at once");
+    const LoadReads::Report rep = reads.report();
+    check(rep.reads + rep.resident + rep.declined + rep.failed == int(ranges.size()),
+          "the report counts every queued ticket once");
+    check(rep.untested <= rep.reads + rep.failed && rep.untested_bytes <= rep.read_bytes + rep.failed_bytes,
+          "only ranges read are counted untested");
+    check(!unbuffered || rep.probes >= 1, "the first range, issued with nothing in flight, is probed");
   }
 }
 
