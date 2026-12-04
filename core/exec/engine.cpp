@@ -1460,7 +1460,9 @@ bool Engine::load_with_expert_fit(const std::string& path, const EngineOptions& 
   again.joint_fit = "off";
   again.backend_options = interfaces::backend_opt_strip(again.backend_options, "joint_fit");
   log::warn("flyx: the joint fit's split did not load (%s); loading as without it", first.c_str());
-  return load_impl(path, again, err, session_limit, /*warn_deprecated=*/false, plain_load, expert_fit) && opened();
+  // No record here: it is keyed with the joint fit on, whose split did not load, and a later load taking it would
+  // fail the same way before falling back.
+  return load_impl(path, again, err, session_limit, /*warn_deprecated=*/false, plain_load, expert_fit);
 }
 
 void Engine::measure_link_rate() {
