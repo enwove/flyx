@@ -97,6 +97,10 @@ cudaError_t round_launch_error();
 // is queued, so the batch is refused and runs nothing.  cudaGraphLaunch in production, the loader test's (which may
 // refuse a launch, launching nothing) when compiled with FLYX_TEST_DEVICE_ALLOC.
 cudaError_t batch_graph_launch(cudaGraphExec_t exec, cudaStream_t st);
+// The event of a sequence's ring entry, recorded after the work that writes the entry (queue_ring_entry: a round's,
+// a pass's sampled token's).  cudaEventRecord in production, the loader test's (which may fail a record, recording
+// nothing) when compiled with FLYX_TEST_DEVICE_ALLOC.
+cudaError_t ring_event_record(cudaEvent_t e, cudaStream_t st);
 // Records m for last_error(); returns -1 (or FLYX_ERR_OOM for device memory exhaustion).
 int fail(const std::string& m);
 int fail_oom(const std::string& m);

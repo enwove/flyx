@@ -68,6 +68,7 @@ cudaError_t test_round_graph_launch(cudaGraphExec_t exec, cudaStream_t st);
 bool test_gpu_memory(size_t* free, size_t* total);
 cudaError_t test_round_launch_error();
 cudaError_t test_batch_graph_launch(cudaGraphExec_t exec, cudaStream_t st);
+cudaError_t test_ring_event_record(cudaEvent_t e, cudaStream_t st);
 #endif
 
 cudaError_t create_stream_flags(cudaStream_t* out, unsigned flags) {
@@ -158,6 +159,14 @@ cudaError_t batch_graph_launch(cudaGraphExec_t exec, cudaStream_t st) {
   return test_batch_graph_launch(exec, st);
 #else
   return cudaGraphLaunch(exec, st);
+#endif
+}
+
+cudaError_t ring_event_record(cudaEvent_t e, cudaStream_t st) {
+#ifdef FLYX_TEST_DEVICE_ALLOC
+  return test_ring_event_record(e, st);
+#else
+  return cudaEventRecord(e, st);
 #endif
 }
 

@@ -37,6 +37,16 @@ void copy_ring(flyx_seq* s, cudaStream_t st, bool drain = true) {
 
 void copy_ring(flyx_seq* s, bool drain = true) { copy_ring(s, s->st, drain); }
 
+// The ring entry the work just queued on `st` writes (new_entry: the device's P->seq_no + 1), read in order by
+// read_result: its pending entry goes in before seq_no takes it, so that no failure parts them (seq_no is read_no plus
+// the entries pending; a failed sequence's drop of those sets read_no to seq_no: check_failed, check_idle), then its
+// event after that work.
+void queue_ring_entry(flyx_seq* s, cudaStream_t st, char kind, int rows) {
+  s->pending.push_back({kind, rows});
+  ++s->seq_no;
+  CK(ring_event_record(s->ev[s->seq_no % kRing], st));
+}
+
 template <class Fn>
 int guarded(Fn&& fn) {
   if (device_lost()) return fail_device_lost();  // its context failed: nothing more runs on the device
@@ -716,9 +726,7 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
     s->ring_hi = std::max(s->ring_hi, s->position);
     if (sample_last) {
       copy_ring(s, false);
-      ++s->seq_no;
-      CK(cudaEventRecord(s->ev[s->seq_no % kRing], s->st));
-      s->pending.push_back({'P', 0});
+      queue_ring_entry(s, s->st, 'P', 0);
     }
     s->update_write_hi();
     // A pass moves the position on and not the round: the rounds before it stay rollback sources, their recurrent
@@ -2346,9 +2354,7 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, boo
       ++s->graph_stats.without_graph;
     }
     if (timed) timed->pending = true;  // the ring's own completion event ends this timing interval
-    ++s->seq_no;
-    CK(cudaEventRecord(s->ev[s->seq_no % kRing], s->st));
-    s->pending.push_back({'R', ps.rows});
+    queue_ring_entry(s, s->st, 'R', ps.rows);
     if (s->bus_bill) s->bus_bill->submitted(ps);
     if (p->resident_routes) s->m->offload->count_fully_resident(p->resident_routes * ps.rows);
     s->update_write_hi();
@@ -2621,10 +2627,8 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
       CK(cudaEventRecord(B.done, B.st));
       for (int i = 0; i < n; ++i) {
         flyx_seq* s = seqs[ord[i]];
-        ++s->seq_no;
-        CK(cudaEventRecord(s->ev[s->seq_no % kRing], B.st));
         const auto& phase = bp.seq[size_t(i)];
-        s->pending.push_back({'R', phase.rows});
+        queue_ring_entry(s, B.st, 'R', phase.rows);
         if (s->bus_bill) s->bus_bill->submitted(phase);
         if (phase.p->resident_routes) m->offload->count_fully_resident(phase.p->resident_routes * phase.rows);
         s->update_write_hi();
@@ -3362,9 +3366,7 @@ int replay_head(flyx_plan* p, flyx_seq* s, const flyx_gen_params* sample) {
                 nullptr);
     prefill_done(s->P, 0, rv.b.choice, 1, s->ring_dev, s->G, s->reply, s->st);
     copy_ring(s, false);
-    ++s->seq_no;
-    CK(cudaEventRecord(s->ev[s->seq_no % kRing], s->st));
-    s->pending.push_back({'P', 0});
+    queue_ring_entry(s, s->st, 'P', 0);
     s->update_write_hi();
     CK(cudaGetLastError());
     return 0;

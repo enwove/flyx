@@ -70,6 +70,8 @@ bool test_gpu_memory(size_t* free, size_t* total) { return gpu_memory(free, tota
 cudaError_t test_round_launch_error() { return cudaGetLastError(); }
 
 cudaError_t test_batch_graph_launch(cudaGraphExec_t exec, cudaStream_t st) { return cudaGraphLaunch(exec, st); }
+
+cudaError_t test_ring_event_record(cudaEvent_t e, cudaStream_t st) { return cudaEventRecord(e, st); }
 }  // namespace flyx::cuda
 
 namespace {

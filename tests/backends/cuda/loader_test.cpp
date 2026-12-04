@@ -91,6 +91,10 @@ int graph_launch_calls = 0;    // batch_graph_launch's launches: a batch's graph
 int graph_launch_fail_at = 0;  // 1-indexed launch refused with kGraphLaunchError, nothing launched (0 = none)
 // A batch graph's first launch uploads it, which may find no device memory: the refusal batch_graph_launch injects.
 constexpr cudaError_t kGraphLaunchError = cudaErrorMemoryAllocation;
+int ring_event_calls = 0;    // ring_event_record's records: a ring entry's event (queue_ring_entry)
+int ring_event_fail_at = 0;  // 1-indexed record failed with kRingEventError, nothing recorded (0 = none)
+// An error the context does not keep (fail_exception tells no failed context): the record ring_event_record fails.
+constexpr cudaError_t kRingEventError = cudaErrorInvalidResourceHandle;
 
 void reset_resource_faults() {
   stream_calls = 0;
@@ -2279,34 +2283,43 @@ struct TinyDense {
 };
 
 // A round that fails once its batch has passed launch_batch's checks: the error its launches left, asked once its work
-// is queued (round_launch_error, here kLaunchError injected).  On the serial path (launch_serial_batch: a model with
-// routed experts runs a batch's rounds one after the other) the submission of one of three sequences fails, the
-// second's at two batches and the first's at two (its round gone out, so the batch goes on), and the failure is that
-// sequence's; on the batched path (BatchRounds: a dense model) it is every member's, at an eager batch and at one its
-// graph runs.  The batch went out: launch_batch returns 0, so none of its rounds goes out again (the scheduler launches
-// the rounds of a batch refused one at a time: Scheduler::launch_rounds).  A failed sequence's next ready(), read() and
-// launch(), and its prefill(), checkpoint() and logits(), report the failure until a recovery, and a batch with it is
-// refused and runs nothing; the others' rounds are read, once, and every later pass of theirs is the one each gets
-// alone.  The failed sequences recover in turn by a restore of the checkpoint at the prompt's end (its position), a
-// rewind to the position they read (0: the state past it unknown, the sequence reset and its prompt run again), a load
-// of the whole snapshot of that checkpoint (its position) and a rewind to the start (1), and every pass of theirs after
-// it is the one each gets alone.  On the batched path a batch whose graph's launch fails (batch_graph_launch,
-// kGraphLaunchError injected) is refused before any of its work is queued: launch_batch returns the error, no member
-// fails (each read() finds no round in flight) and its rounds go out one at a time.  The contract's checks are made,
-// every one that fails named, before the test fails; the calls that run and read the test's own rounds (a batch that
-// does not fail, a round alone, a read), a recovery and the comparison of a failed sequence's passes with those it gets
-// alone stop it at once.
+// is queued (round_launch_error, here kLaunchError injected), or the event of a member's ring entry, the last step of
+// queueing its round (ring_event_record, here kRingEventError injected, every member idle before it).  On the serial
+// path (launch_serial_batch: a model with routed experts runs a batch's rounds one after the other) the submission of
+// one of three sequences fails, the launch error the second's at two batches and the first's at two (its round gone
+// out, so the batch goes on), the ring event the second's at four, and the failure is that sequence's; on the batched
+// path (BatchRounds: a dense model) it is every member's, the launch error at an eager batch and at one its graph
+// runs, the second member's ring event (by BatchKey's order: the one before it has its round pending, the one after it
+// none) at four batches its graph runs.  The batch went out: launch_batch returns 0, so none of its rounds goes out
+// again (the scheduler launches the rounds of a batch refused one at a time: Scheduler::launch_rounds).  A failed
+// sequence's next ready(), read() and launch(), and its prefill(), checkpoint() and logits(), report the failure until
+// a recovery, and a batch with it is refused and runs nothing; the others' rounds are read, once, and every later pass
+// of theirs is the one each gets alone.  The failed sequences recover by a restore of the checkpoint at the prompt's
+// end (its position), a rewind to the position they read (0: the state past it unknown, the sequence reset and its
+// prompt run again), a load of the whole snapshot of that checkpoint (its position) and a rewind to the start (1): in
+// turn over the launch errors' failed sequences, and each way at one of the ring events' batches (every failed
+// sequence of it).  Each recovery leaves read_no at seq_no with no round pending (what a batch graph's drop reads,
+// drop_batch_graph), the first read() after it gives the pass launched after it (not the ring entry a failed round
+// wrote), and every pass of a failed sequence after it is the one it gets alone.  On the batched path a batch whose
+// graph's launch fails (batch_graph_launch, kGraphLaunchError injected) is refused before any of its work is queued:
+// launch_batch returns the error, no member fails (each read() finds no round in flight) and its rounds go out one at
+// a time.  The contract's checks are made, every one that fails named, before the test fails; the calls that run and
+// read the test's own rounds (a batch that does not fail, a round alone, a read), a recovery and the comparison of a
+// failed sequence's passes with those it gets alone stop it at once.
 void failure_past_checks(const char* path, const flyx_model_desc& d, const flyx_program& pf_prog,
                          const flyx_program& rd_prog, const char* options, bool serial) {
-  constexpr int kSeqs = 3, kRounds = 12, kPrompt = 16;
+  constexpr int kSeqs = 3, kRounds = 20, kPrompt = 16;
   // The batches whose launch fails once queued: on the serial path a sequence's submission (round_launch_error's ask
   // of the batch's three that is that sequence's: the second sequence's at batches 2 and 8, the first's at 5 and 11),
   // on the batched path the batch's one ask, at an eager batch and at one from its graph (the eighth batch of a key
   // onto an idle stream is captured: BatchRounds::kGraphWarmHits); and on the batched path, between those two, the
-  // batch whose graph's launch fails.
+  // batch whose graph's launch fails.  Past them, the batches whose second ring event fails (ring_event_record's second
+  // record of the batch's three: on the serial path the second sequence's).
   const std::vector<int> failing = serial ? std::vector<int>{2, 5, 8, 11} : std::vector<int>{1, 10};
   const int refused = serial ? -1 : 8;
-  // A failing batch's failed sequences, and the others.
+  const std::vector<int> event_failing = {12, 14, 16, 18};
+  // A failing batch's failed sequences, and the others: on the serial path the first sequence at an odd batch, the
+  // second at an even one (every ring event's among them).
   auto lost_at = [&](int round) { return serial ? std::vector<int>{round % 2 ? 0 : 1} : std::vector<int>{0, 1, 2}; };
   auto kept_at = [&](int round) {
     std::vector<int> others;
@@ -2316,10 +2329,13 @@ void failure_past_checks(const char* path, const flyx_model_desc& d, const flyx_
     return others;
   };
   bool was_lost[kSeqs] = {};  // the sequences a batch failed
-  // How a failed sequence recovers, in turn over the failed batches and their failed sequences.
+  // How a failed sequence recovers.
   enum Recovery { kRestore, kRewindHere, kSnapshotLoad, kRewindStart };
+  const char* const recovery_name[] = {"a restore", "a rewind to its read position", "a whole snapshot load",
+                                       "a rewind to the start"};
   const flyx_backend_api* api = flyx_backend_get_api();
-  const std::string why = cudaGetErrorString(kLaunchError), why_graph = cudaGetErrorString(kGraphLaunchError);
+  const std::string why_launch = cudaGetErrorString(kLaunchError), why_graph = cudaGetErrorString(kGraphLaunchError);
+  const std::string why_event = cudaGetErrorString(kRingEventError);
   std::string failed;  // the contract's checks that do not hold
   auto check = [&](bool ok, const std::string& what) {
     if (ok) return;
@@ -2369,6 +2385,7 @@ void failure_past_checks(const char* path, const flyx_model_desc& d, const flyx_
       require(api->launch(rd, seqs[k], &gen) == 0, "launch a round");
       read_pass(k, got, "read a round's token");
     };
+    std::string why = why_launch;  // the failure the batch at hand injects
     auto reports = [&](int rc) { return rc < 0 && std::strstr(api->last_error(), why.c_str()) != nullptr; };
     // The rounds a sequence has in flight, read until a read fails (none, where the contract holds).
     auto in_flight = [&](int k) {
@@ -2421,24 +2438,29 @@ void failure_past_checks(const char* path, const flyx_model_desc& d, const flyx_
         continue;
       }
       const bool fails = std::find(failing.begin(), failing.end(), round) != failing.end();
+      const auto event_at = std::find(event_failing.begin(), event_failing.end(), round);
+      const bool event = event_at != event_failing.end();
       const uint64_t from_graph = seqs[0]->graph_stats.from_graph;
       // On the serial path the failing sequence's ask (its submission's, after those of the sequences before it).
       const int ask = serial ? lost_at(round)[0] + 1 : 1;
       launch_error_at = fails ? launch_error_calls + ask : 0;
+      ring_event_fail_at = event ? ring_event_calls + 2 : 0;
       const int rc = api->launch_batch(plans, seqs, gens, kSeqs);
-      launch_error_at = 0;
-      if (!fails) {
+      launch_error_at = ring_event_fail_at = 0;
+      if (!fails && !event) {
         require(rc == 0, "launch a batch of three rounds");
         for (int k = 0; k < kSeqs; ++k) read_pass(k, &got[k], "read a batch's round");
         continue;
       }
       const std::vector<int> lost = lost_at(round), kept = kept_at(round);
       for (int k : lost) was_lost[k] = true;
-      require(serial || (seqs[0]->graph_stats.from_graph > from_graph) == (round == failing.back()),
-              "the batched path's first failing batch eager, its last one from its graph");
+      why = event ? why_event : why_launch;
+      require(serial || (seqs[0]->graph_stats.from_graph > from_graph) == (event || round == failing.back()),
+              "the batched path's first failing batch eager, the later ones from its graph");
       if (rc != 0)  // refused: each round alone, as the scheduler launches them
         for (int k = 0; k < kSeqs; ++k) api->launch(rd, seqs[k], &gen);
-      check(rc == 0, at + "a launch error past its checks, the batch went out: launch_batch returns 0");
+      check(rc == 0, at + (event ? "a ring event's failure" : "a launch error") +
+                         " past its checks, the batch went out: launch_batch returns 0");
       bool once = true;
       for (int k : kept) {
         read_pass(k, &got[k], "read another sequence's round");
@@ -2469,17 +2491,14 @@ void failure_past_checks(const char* path, const flyx_model_desc& d, const flyx_
       check(refused_batch && !ran, at + "a batch with a failed sequence is refused, naming the failure" +
                                        (kept.empty() ? "" : ", and runs nothing"));
       for (int k : lost) {
-        const std::string of = at + "sequence " + std::to_string(k) + ": ";
-        const Recovery how = Recovery(recoveries++ % 4);
+        const Recovery how = event ? Recovery((event_at - event_failing.begin()) % 4) : Recovery(recoveries++ % 4);
+        const std::string of = at + "sequence " + std::to_string(k) + " after " + recovery_name[how] + ": ";
         if (how == kRestore || how == kSnapshotLoad) {  // its state at the prompt's end, its prefill's token next
           void* piece = nullptr;
           const flyx_host_pieces pieces = snap_pieces(k, &piece);
           const int pos = how == kRestore ? api->restore(seqs[k], 0, got[k][0].first)
                                           : api->snapshot_load(seqs[k], &pieces, snap_bytes[k], got[k][0].first);
-          require(pos == kPrompt, (of + (how == kRestore ? "a restore of the checkpoint at the prompt's end"
-                                                         : "a load of the prompt end's whole snapshot") +
-                                   " recovers the failed sequence there")
-                                      .c_str());
+          require(pos == kPrompt, (of + "it recovers the failed sequence at the prompt's end").c_str());
           got[k].resize(1);  // its prefill's pass, then its rounds again
           if (how == kSnapshotLoad) keep_prompt(k);  // a load after a failure leaves no checkpoint
         } else {
@@ -2487,14 +2506,22 @@ void failure_past_checks(const char* path, const flyx_model_desc& d, const flyx_
           // to the start (1).
           const int32_t pos = how == kRewindHere ? got[k].back().second : 0;
           require(api->rewind(seqs[k], pos, 0) == int(pos == 0),
-                  (of + (how == kRewindHere ? "a rewind to the position it read resets the failed sequence (0)"
-                                            : "a rewind to the start recovers the failed sequence"))
+                  (of + (how == kRewindHere ? "the failed sequence reset (0)" : "the failed sequence recovered (1)"))
                       .c_str());
           got[k].clear();  // its passes from the prompt on, as want[k]
-          start(k, &got[k]);
-          keep_prompt(k);
         }
-        for (int j = 0; j <= round; ++j) alone(k, &got[k]);  // the rounds the others have read
+        check(seqs[k]->read_no.load() == seqs[k]->seq_no && seqs[k]->pending.empty(),
+              of + "its read_no is its seq_no (" + std::to_string(seqs[k]->read_no.load()) + " and " +
+                  std::to_string(seqs[k]->seq_no) + "), no round pending");
+        const bool reset = got[k].empty();
+        if (reset) start(k, &got[k]);
+        else alone(k, &got[k]);
+        const size_t pass = got[k].size() - 1;
+        check(got[k][pass] == want[k][pass], of + "its first read() gives the pass launched after it (position " +
+                                                 std::to_string(want[k][pass].second) + ", read " +
+                                                 std::to_string(got[k][pass].second) + ")");
+        if (reset) keep_prompt(k);  // a reset after a failure leaves no checkpoint
+        while (int(got[k].size()) < round + 2) alone(k, &got[k]);  // the rounds the others have read
       }
     }
     bool same = true, others = false;  // the sequences no batch failed
@@ -8590,6 +8617,12 @@ cudaError_t test_batch_graph_launch(cudaGraphExec_t exec, cudaStream_t st) {
   ++graph_launch_calls;
   if (graph_launch_fail_at > 0 && graph_launch_calls == graph_launch_fail_at) return kGraphLaunchError;
   return cudaGraphLaunch(exec, st);
+}
+
+cudaError_t test_ring_event_record(cudaEvent_t e, cudaStream_t st) {
+  ++ring_event_calls;
+  if (ring_event_fail_at > 0 && ring_event_calls == ring_event_fail_at) return kRingEventError;
+  return cudaEventRecord(e, st);
 }
 }  // namespace flyx::cuda
 
