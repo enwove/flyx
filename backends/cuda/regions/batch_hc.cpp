@@ -9,9 +9,9 @@
 // layer's index keys, groups and selection among them), the PLE block's token window.  A row's mix, projection,
 // expert and head bits are its own whatever rows run with it, so a sequence's blocks are those of a round of its
 // own, on its rows' values: the same bits.
-// An MTP layer between hyper-connections drafts for the sequences in lockstep (mtp_draft_seqs: a step of every
-// drafting sequence runs the layer once, a row a sequence) and takes its context a sequence at a time (its plan's
-// own node).
+// An MTP layer between hyper-connections drafts for each sequence with its plan's own node, in the sequence's own
+// buffers (the fused node's on a stream a sequence, side by side), and takes its context a sequence at a time (its
+// plan's own node).
 #include "backends/cuda/regions/layers.h"
 
 namespace flyx::cuda {
@@ -147,171 +147,30 @@ void ple_convolve_seqs(const Pass& ps, const PleBlock& b) {
 
 namespace {
 
-// The MTP layer between hyper-connections for the round's drafting sequences in lockstep (mtp_draft's steps): step i
-// of every sequence that still drafts runs the layer once, a row a sequence in the round's buffers, so the three
-// mixes, the attention's projections, the layer's FFN (its routed experts and shared one, or its dense MLP) and the
-// head's 1-bit copy are read once a step for all of them.  Each sequence's own: the pairs of its token and the
-// streams before it (its hidden ring for the first step, then its own last step's wide row, kept in its mg as
-// mtp_draft keeps it), rotary, the step's K/V and the attention over its MTP cache, and its choice among the head's
-// candidates (its sampling noise, its penalties, its oracle).  A row's mix, projection, expert and candidate bits are
-// its own whatever rows run with it, and the head scores a row as its own one-row launch does (exact_1row), so every
-// sequence drafts what mtp_draft drafts for it.  A step of one sequence is mtp_draft's own launches.
-void mtp_draft_seqs(const BatchPass& bp, const MtpBlock& b, const std::vector<size_t>& members, bool fused) {
-  const RowView& v = bp.v;
-  flyx_seq* lead = bp.seq[0].s;  // its buffers hold the round's rows, and the steps' before them
-  const flyx_bmodel* m = lead->m;
-  const auto& E = block<EmbedBlock>(m, b.embed);
-  const auto& head = block<HeadBlock>(m, b.head);
-  const auto& a = block<AttnBlock>(m, b.attn);
-  const auto& hc_attn = block<HcBlock>(m, b.hc_attn);
-  const auto& hc_ffn = block<HcBlock>(m, b.hc_ffn);
-  const auto& hc_head = block<HcBlock>(m, b.hc_head);
-  const int H = a.hidden, q_w = a.nh * a.hd, C = hc_attn.streams;
-  const size_t W = size_t(C) * H;
-  const int K = std::min(ops::kMtpCands, head.vocab);  // the head's best a draft step chooses from
-  const int per = std::max(1, FLYX_MAX_ROWS / C);       // the sequences whose pairs one fc launch takes
-  const Launch& L = v.L;
-  const cudaStream_t st = L.st;
-  int max_w = 0;
-  for (size_t idx : members) {
-    const Pass& ps = bp.seq[idx];
-    build_rows(ps.s->P, nullptr, 0, ps.s->mtok, 1, st);  // mtok[0] = anchor
-    max_w = std::max(max_w, ps.p->nodes[0].arg0);
-  }
-  ResState mres{};
-  Pass mp{};
-  mp.s = lead;
-  mp.round = true;
-  mp.v = v;
-  mp.res = &mres;
-  std::vector<size_t> active;
-  active.reserve(members.size());
-  for (int i = 0; i < max_w; ++i) {
-    active.clear();
-    for (size_t idx : members)
-      if (i < bp.seq[idx].p->nodes[0].arg0) active.push_back(idx);
-    const int A = static_cast<int>(active.size());
-    mp.rows = A;
-    for (int j0 = 0; j0 < A; j0 += per) {
-      const int n = std::min(per, A - j0);
-      for (int j = j0; j < j0 + n; ++j) {
-        flyx_seq* s = bp.seq[active[size_t(j)]].s;
-        float* hj = v.b.h + size_t(j) * H;
-        if (E.blk.data) embed_blocks(s->mtok + i, E.blk, H, hj, 1, st);
-        mtp_gather(s->P, kPosPosition, false, i == 0 ? nullptr : s->mg, s->ring, nullptr, 0, s->mtok + i, E.table, hj,
-                   b.norm_emb.w, b.norm_hidden.w, b.norm_emb.offset, b.norm_emb.eps, H, 1,
-                   v.b.mcat + size_t(j - j0) * C * 2 * H, st, C, 0);
-      }
-      gemm(v.b.mcat, 2 * H, b.fc, H, 2 * H, v.b.hc_wide + size_t(j0) * W, H, n * C, false, L);
-    }
-    mp.next_block = &m->blocks[size_t(b.attn)];
-    mp.next_fused = fused;
-    hc_layer(mp, hc_attn, fused);
-    if (fused && mres.x_staged && mres.x_staged_q8 == a.w_in.q8_inputs() && can_stage_lin(a.w_in, H, A, L))
-      gemm_presplit(a.w_in, a.n_in(), H, v.b.proj, v.ld_proj, A, false, L);
-    else
-      gemm(v.b.x, H, a.w_in, a.n_in(), H, v.b.proj, v.ld_proj, A, false, L);
-    mres.x_staged = false;
-    mres.x_staged_moe_q8 = false;
-    abreast(bp, size_t(A), fused, [&](size_t j, cudaStream_t on) {
-      flyx_seq* s = bp.seq[active[j]].s;
-      Launch own = rows_of(s).L;  // its attention's partials and counters, as in a draft of its own
-      own.st = on;
-      mtp_draft_attention(s, a, s->kv[size_t(a.kv)], i - 1, v.b.proj + j * size_t(v.ld_proj), v.ld_proj,
-                          v.b.qbuf + j * size_t(q_w), v.b.act + j * size_t(q_w), s->own.part, own);
-    });
-    gemm(v.b.act, q_w, a.w_out, H, q_w, v.b.x, H, A, false, L);
-    if (fused) {
-      mres.pending_hc_scatter = true;
-      mres.pending_hc_streams = C;
-      mres.pending_hc_hidden = H;
-      mres.pending_hc_wide_copy = nullptr;
-    } else {
-      hc_rows(FLYX_HC_SCATTER, v.b.x, v.b.hc_wide, nullptr, v.b.hc_inject, nullptr, A, C, H, st);
-    }
-    mp.next_block = &m->blocks[size_t(b.mlp)];
-    mp.next_fused = fused;
-    hc_layer(mp, hc_ffn, fused);
-    if (const auto* f_moe = std::get_if<MoeBlock>(&m->blocks[size_t(b.mlp)])) {
-      moe_layer(mp, *f_moe, fused);
-    } else {
-      const auto& f = block<MlpBlock>(m, b.mlp);
-      if (fused && mres.x_staged && mres.x_staged_q8 == f.w_gu.q8_inputs() && can_stage_lin(f.w_gu, H, A, L))
-        gemm_presplit(f.w_gu, 2 * f.inter, H, v.b.proj, v.ld_proj, A, false, L);
-      else
-        gemm(v.b.x, H, f.w_gu, 2 * f.inter, H, v.b.proj, v.ld_proj, A, false, L);
-      mres.x_staged = false;
-      mres.x_staged_moe_q8 = false;
-      swiglu(v.b.proj, v.ld_proj, f.inter, v.b.act, v.ld_act, A, st);
-      gemm(v.b.act, v.ld_act, f.w_down, H, f.inter, v.b.x, H, A, false, L);
-    }
-    if (fused) {
-      mres.pending_hc_scatter = true;
-      mres.pending_hc_streams = C;
-      mres.pending_hc_hidden = H;
-      mres.pending_hc_wide_copy = nullptr;
-    } else {
-      hc_rows(FLYX_HC_SCATTER, v.b.x, v.b.hc_wide, nullptr, v.b.hc_inject, nullptr, A, C, H, st);
-    }
-    mp.next_block = nullptr;
-    mp.next_fused = false;
-    hc_layer(mp, hc_head, fused);  // (the scatter left for it lands in hc_wide: each sequence's streams after the step)
-    for (int j = 0; j < A; ++j)
-      CK(cudaMemcpyAsync(bp.seq[active[size_t(j)]].s->mg, v.b.hc_wide + size_t(j) * W, W * sizeof(float),
-                         cudaMemcpyDeviceToDevice, st));
-    const float* head_in = v.b.x;
-    if (b.norm.w) {
-      rmsnorm(v.b.x, H, b.norm.w, b.norm.offset, b.norm.eps, v.b.h, H, A, H, st);
-      head_in = v.b.h;
-    }
-    if (A >= 2) {
-      draft_head_pick(head, head_in, A, K, v.b.mcand, v.b.mval, pick_scratch(bp.seq[active[0]].s, v.logits), L, true);
-      for (int j = 0; j < A; ++j) {
-        flyx_seq* s = bp.seq[active[size_t(j)]].s;
-        mtp_choose(s->P, s->G, s->reply.count, v.b.mcand + size_t(j) * K, v.b.mval + size_t(j) * K, K, head.vocab, i,
-                   s->mtok, st);
-        mtp_oracle(s->P, s->oracle, i, s->mtok, st);
-      }
-    } else {
-      flyx_seq* s = bp.seq[active[0]].s;
-      draft_head_pick(head, head_in, 1, K, s->mcand, s->mval, s, L);
-      mtp_choose(s->P, s->G, s->reply.count, s->mcand, s->mval, K, head.vocab, i, s->mtok, st);
-      mtp_oracle(s->P, s->oracle, i, s->mtok, st);
-    }
-  }
-  for (size_t idx : members) {
-    const Pass& ps = bp.seq[idx];
-    copy_ints(ps.s->mtok + 1, ps.s->drafts, ps.p->nodes[0].arg0, st);
-  }
-}
-
 // The stack's MTP layer takes sequence i's drafting from its plan's own node.
 bool hc_drafts(SharedRows& sr, size_t i) {
   const Pass& q = sr.bp.seq[i];
   if (target_start(q.p) != 1 || q.p->nodes[0].kind != FLYX_NODE_DRAFT || q.p->nodes[0].arg0 < 1) return false;
   const auto* t = std::get_if<MtpBlock>(q.p->block[0]);
-  if (!t || !t->has_hc || (sr.drafter && sr.drafter != q.p->block[0])) return false;
-  sr.drafter = q.p->block[0];
+  if (!t || !t->has_hc) return false;
   sr.drafting.push_back(i);
   return true;
 }
 
-// The layer's steps for those sequences in lockstep (mtp_draft_seqs: the layer's weights and the head's 1-bit copy
-// read once a step), which leaves their drafts without a probability and margin; one sequence alone: its own node.
-void hc_draft(SharedRows& sr, std::vector<bool>* conf) {
+// Each of those sequences drafts with its plan's own node, in its own buffers: the drafts, their probability and
+// their margin of a draft of its own.  The fused node's on a stream of its own beside the others' (abreast), the
+// generic one's one sequence after the other.
+void hc_draft(SharedRows& sr, std::vector<bool>*) {
   const BatchPass& bp = sr.bp;
   const std::vector<size_t>& drafting = sr.drafting;
   if (drafting.empty()) return;
-  if (drafting.size() == 1) {  // a draft of its own, as its plan runs it
-    const Pass& q = bp.seq[drafting[0]];
+  abreast(bp, drafting.size(), !generic_impl(bp.seq[drafting[0]].p->impl[0]), [&](size_t j, cudaStream_t on) {
+    const Pass& q = bp.seq[drafting[j]];
     Pass own = q;
     own.v = rows_of(q.s);
-    own.v.L.st = bp.v.L.st;
+    own.v.L.st = on;
     q.p->impl[0]->fn(own, q.p->nodes[0], q.p->block[0]);
-    return;
-  }
-  mtp_draft_seqs(bp, std::get<MtpBlock>(*sr.drafter), drafting, !generic_impl(bp.seq[drafting[0]].p->impl[0]));
-  for (size_t i : drafting) (*conf)[i] = false;  // (the group's pick keeps no draft's probability and margin)
+  });
 }
 
 void hc_before(SharedRows& sr, const flyx_plan* p, size_t k) {

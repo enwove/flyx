@@ -154,8 +154,6 @@ bool gdn_seqs(const Pass& ps, const GdnBlock& g, bool fused);
 void attn_seqs(const Pass& ps, const AttnBlock& a, bool fused);
 void ple_hash_seqs(const Pass& ps, const PleBlock& b);
 void ple_convolve_seqs(const Pass& ps, const PleBlock& b);
-// Whether a fused producer may stage 1..16 rows of a linear's input for gemm_presplit (regions/layers.cpp).
-bool can_stage_lin(const Lin& w, int K, int R, const Launch& L);
 // The round's tables for those launches, an entry a row for each ShortConv state (the state of a relative attention
 // block's visit: its K/V cache too): written for this round's sequences and sent to the device on the batch's stream
 // ahead of the round (launch_batch, before the round's kernels or its graph); bp->seqs and seqs_dev name them.
