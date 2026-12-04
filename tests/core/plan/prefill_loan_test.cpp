@@ -1,7 +1,8 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Unit tests for core/plan/prefill_loan.{h,cpp}: lend/return priced as the request plans' moves (each way's rate and
 // fixed time, scaled by switch_scale), the temporary workspace's fitted alloc/free lines (none: no loan), every
-// multiple of the pass grid's step as a width, 2 MiB VMM plateau binary search, host RAM budget, kJointTie margin,
+// multiple of the pass grid's step as a width, 2 MiB VMM plateau binary search, the deepest lend the estimates reach
+// (lend_floor), host RAM budget, kJointTie margin,
 // measured pass times (PassTimes, PassPrice's bounds: the base's least, the loan's most), and OOM backoff.
 #include "core/plan/prefill_loan.h"
 
@@ -503,6 +504,51 @@ void test_streamed_layers() {
   CHECK(!unknown.go, "a pass timed link-bound bounds no compute at more experts");
 }
 
+void test_estimates_stop_below_a_floor() {
+  // Qwen4-35B-A3B UD-IQ4_XS on 16 GB + 31 GB Windows: 256 experts a layer, 167 resident at load, 1.67 MB an expert a
+  // layer over 40 layers.  Below 100 resident the cold experts' host pages pass the pinned budget and the backend's
+  // estimate leaves the mapped path (no estimate): a lend reaches no lower, and still finds the split that frees what
+  // a wider workspace needs.
+  constexpr int kFloor = 100, kBase = 167;
+  constexpr uint64_t kPerExpert = 40ull * 1670000ull;
+  auto weights_at = [=](int e) -> std::optional<std::pair<uint64_t, uint64_t>> {
+    if (e < kFloor || e > 256) return std::nullopt;
+    return std::make_pair((2ull << 30) + uint64_t(e) * kPerExpert, uint64_t(256 - e) * kPerExpert);
+  };
+  CHECK(lend_floor(kBase, weights_at) == kFloor, "the floor is the fewest experts with an estimate");
+  CHECK(lend_floor(kBase, [](int) { return std::optional<std::pair<uint64_t, uint64_t>>(); }) == std::nullopt,
+        "no estimate at the base: no floor");
+  auto all = [=](int e) -> std::optional<std::pair<uint64_t, uint64_t>> {
+    return std::make_pair(uint64_t(e) * kPerExpert, uint64_t(256 - e) * kPerExpert);
+  };
+  CHECK(lend_floor(kBase, all) == 0, "estimates at every count: the floor is 0");
+  const auto fit = lend_to_fit(kBase, 700ull << 20, weights_at);
+  CHECK(fit && fit->experts == kBase - 11 && fit->lend_bytes == 11 * kPerExpert,
+        "a 700 MiB workspace lends 11 experts a layer (66.8 MB each)");
+  CHECK(fit && fit->host_bytes == 11 * kPerExpert, "the lend's host bytes");
+  const auto deep = lend_to_fit(kBase, uint64_t(kBase - kFloor) * kPerExpert, weights_at);
+  CHECK(deep && deep->experts == kFloor, "a lend down to the floor");
+  CHECK(!lend_to_fit(kBase, uint64_t(kBase - kFloor) * kPerExpert + 1, weights_at), "past the floor: no fit");
+  CHECK(!lend_to_fit(kFloor, 1, weights_at), "at the floor nothing lends");
+
+  // The whole loan: 1,024-row base passes priced against wider ones on that model's shape.
+  LoanRequest req = flash_next_request(32768);
+  req.shape.experts = 256;
+  req.shape.topk = 8;
+  req.shape.expert_bytes = 1.67e6;
+  req.base_point.experts = kBase;
+  req.base_chunk = 1024;
+  req.free_vram = 0;
+  req.host_free = 8ull << 30;
+  req.weights_at = weights_at;
+  req.workspace_at = [](int rows) -> uint64_t { return uint64_t(rows) * 380000ull; };
+  // Link-bound at 1,024 rows (89 cold experts a layer read a pass), compute-bound from 4,096.
+  req.pass_times = timed(req, kBase, {1024, 2048, 4096, 8192}, 0.1);
+  const LoanChoice c = plan_prefill_loan(req);
+  CHECK(c.go && c.rows > 1024 && c.experts >= kFloor && c.experts < kBase,
+        "estimates that stop below a floor still price a loan");
+}
+
 void test_max_rows_cap() {
   // Backend reporting max_rows = 4096 must cap chosen width at <= 4096 even on 32K prompt.
   LoanRequest req = flash_next_request(32768);
@@ -528,6 +574,7 @@ int main() {
   test_link_bound_base();
   test_streamed_layers();
   test_max_rows_cap();
+  test_estimates_stop_below_a_floor();
   if (fails) {
     std::fprintf(stderr, "prefill_loan_test: %d failures\n", fails);
     return 1;

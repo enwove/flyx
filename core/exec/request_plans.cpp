@@ -286,8 +286,19 @@ std::optional<std::pair<uint64_t, uint64_t>> Engine::plan_weights_at(int experts
   o.gpu_experts_plus_one = flyx_encode_cap(experts);
   flyx_load_estimate e{};
   if (!api_->estimate_load ||
-      api_->estimate_load(&model_->desc(), &o, dyn_.estimate_free, dyn_.estimate_total, &e) != 0)
+      api_->estimate_load(&model_->desc(), &o, dyn_.estimate_free, dyn_.estimate_total, &e) != 0) {
+    plan_weights_.emplace(experts, std::nullopt);
     return std::nullopt;
+  }
+  // A split whose cold experts the backend would leave to the CPU path while the load maps them is none a residency
+  // change reaches: set_expert_residency moves mapped experts' pages, into pinned host memory.  On Windows the pinned
+  // budget holds the host pages of only so many cold experts (Qwen4-35B-A3B UD-IQ4_XS on 16 GB + 31 GB: 256 experts a
+  // layer's are past it), and below that count the estimate falls back to the CPU path, whose device bytes are not the
+  // mapped split's.  No estimate there, so a lend (lend_to_fit) stops above it instead of finding no split at all.
+  if (dyn_.cold_path > 0 && dyn_.cold_path != 3 && e.cold_pad == FLYX_ESTIMATE_COLD_PATH_RESOLVED && e.cold_path == 3) {
+    plan_weights_.emplace(experts, std::nullopt);
+    return std::nullopt;
+  }
   // The weights alone: set_expert_residency moves the weights' pages and memory() reports them so.  The runtime floor
   // the estimate adds for a fresh load (5% of the weights on CUDA) followed them here, and a move down was priced 5%
   // more room than it gave: a 32K prompt's move freed 1.191 GB of an estimated 1.251, and the session fit nowhere.
@@ -2006,7 +2017,9 @@ bool Engine::time_loan_passes(const flyx_open_options& opened) {
   // The scratch sequence has no lease here yet. Even before charging for it, the workspace cannot use more than
   // the ledger's remaining room and every expert page the model could lend.
   uint64_t lendable = budget_.weights.bytes();
-  const auto loaded = plan_weights_at(load_experts), cold = plan_weights_at(0);
+  auto weights_at = [this](int e) { return plan_weights_at(e); };
+  const std::optional<int> deepest = plan::lend_floor(load_experts, weights_at);
+  const auto loaded = plan_weights_at(load_experts), cold = deepest ? plan_weights_at(*deepest) : std::nullopt;
   if (loaded && cold) lendable = std::min(lendable, loaded->first - std::min(loaded->first, cold->first));
   const uint64_t max_workspace = ledger_.available() + lendable;
   flyx_memory_info before_seq{};
@@ -2039,7 +2052,6 @@ bool Engine::time_loan_passes(const flyx_open_options& opened) {
     }
     record = std::move(*cached);
   }
-  auto weights_at = [this](int e) { return plan_weights_at(e); };
   auto why = [this](const char* what) {
     const char* e = api_->last_error();
     return std::string(what) + (e && *e ? std::string(" (") + e + ")" : std::string());
@@ -2107,7 +2119,11 @@ bool Engine::time_loan_passes(const flyx_open_options& opened) {
         if (ws > room) {
           const auto fit = plan::lend_to_fit(load_experts, ws - room, weights_at);
           if (!fit) {
-            stopped = std::to_string(rows) + " rows: no split leaves room for their workspace";
+            char figures[192];
+            std::snprintf(figures, sizeof figures,
+                          " (%.2f GB beside %.2f GB of room; down to %d experts a layer frees %.2f GB)", double(ws) / 1e9,
+                          double(room) / 1e9, deepest.value_or(-1), double(lendable) / 1e9);
+            stopped = std::to_string(rows) + " rows: no split leaves room for their workspace" + figures;
             break;
           }
           if (fit->host_bytes > host_room) {

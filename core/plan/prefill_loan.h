@@ -167,9 +167,17 @@ struct LoanChoice {
   std::vector<LoanCandidate> candidates;
 };
 
-// The most resident experts a layer below `base` whose lend frees `need` device bytes by the estimate (weights_at:
-// {device, host} weight bytes at a count): the count, the device bytes it frees and the host bytes it takes.  nullopt
-// where even none frees them.
+// The fewest resident experts a layer, at most `base`, that weights_at estimates ({device, host} weight bytes at a
+// count): a lend goes no deeper.  The estimates stop below some count where the backend could not keep the cold
+// experts where the load keeps them (Windows' pinned host budget holds the host pages of only so many: Qwen4-35B-A3B
+// UD-IQ4_XS on 16 GB + 31 GB maps 89 cold experts a layer, not 256), and are taken to hold at every count above it.
+// nullopt where `base` itself has none.
+std::optional<int> lend_floor(int base,
+                              const std::function<std::optional<std::pair<uint64_t, uint64_t>>(int)>& weights_at);
+
+// The most resident experts a layer below `base`, and no fewer than lend_floor, whose lend frees `need` device bytes by
+// the estimate (weights_at): the count, the device bytes it frees and the host bytes it takes.  nullopt where even the
+// floor does not free them.
 struct LendFit {
   int experts = 0;
   uint64_t lend_bytes = 0, host_bytes = 0;

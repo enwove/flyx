@@ -95,14 +95,34 @@ std::optional<double> PassPrice::upper(int rows, int experts, double extra_ms) c
   return std::max(link, upper_at(*hi, experts, extra_ms));
 }
 
+std::optional<int> lend_floor(int base,
+                              const std::function<std::optional<std::pair<uint64_t, uint64_t>>(int)>& weights_at) {
+  if (base < 0 || !weights_at(base)) return std::nullopt;
+  if (weights_at(0)) return 0;
+  // The smallest count in [1, base] with an estimate (base has one, 0 none).
+  int lo = 1, hi = base;
+  while (lo < hi) {
+    const int mid = lo + (hi - lo) / 2;
+    if (weights_at(mid))
+      hi = mid;
+    else
+      lo = mid + 1;
+  }
+  return lo;
+}
+
 std::optional<LendFit> lend_to_fit(int base, uint64_t need,
                                    const std::function<std::optional<std::pair<uint64_t, uint64_t>>(int)>& weights_at) {
   if (base <= 0) return std::nullopt;
-  const auto base_w = weights_at(base), zero_w = weights_at(0);
-  if (!base_w || !zero_w || base_w->first <= zero_w->first || base_w->first - zero_w->first < need) return std::nullopt;
-  // The largest count in [0, base - 1] that frees at least need.
-  LendFit fit{0, base_w->first - zero_w->first, zero_w->second > base_w->second ? zero_w->second - base_w->second : 0};
-  int lo = 0, hi = base - 1;
+  const std::optional<int> deepest = lend_floor(base, weights_at);
+  if (!deepest || *deepest >= base) return std::nullopt;
+  const auto base_w = weights_at(base), deepest_w = weights_at(*deepest);
+  if (!base_w || !deepest_w || base_w->first <= deepest_w->first || base_w->first - deepest_w->first < need)
+    return std::nullopt;
+  // The largest count in [deepest, base - 1] that frees at least need.
+  LendFit fit{*deepest, base_w->first - deepest_w->first,
+              deepest_w->second > base_w->second ? deepest_w->second - base_w->second : 0};
+  int lo = *deepest, hi = base - 1;
   while (lo <= hi) {
     const int mid = lo + (hi - lo) / 2;
     const auto mw = weights_at(mid);
