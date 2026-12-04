@@ -36,10 +36,11 @@ prefetch_experts = 6
 # for a relative attention block's input projections as the block starts): the RTX 5090's own count, which a GPU that
 # runs this table as its architecture's does not take (it asks none).  Measured on Inkling-2-Mini NVFP4 (ggml-org's
 # GGUF) with its DSpark drafter, 2026-12-04, RTX 5090 32 GB, 600 W, driver 595.112.07, CUDA 13.0: `FLYX_ADAPTIVE=0
-# flyx bench MODEL --ctx max --prompts SET -n 256 --temperature 0 [--no-spec | --cycle 3] --backend-opt
-# ahead_blocks=N` (12 prompts with thinking on, the counts in turns, twice, the same answers), ms a round, N = 0 / 8 /
-# 12 / 16: one-row rounds 4.148 / 3.927 / 3.969 / 3.965 and 4.071 / 3.856 / 3.913 / 3.925; rounds of 4 rows 7.039 /
-# 6.937 / 7.050 / 7.026 and 7.038 / 6.849 / 6.959 / 6.975.
+# flyx bench MODEL --ctx max --prompts SET -n 256 --temperature 0 --cycle K --backend-opt ahead_blocks=N` (SET and K
+# as the head of rtxpro6000.toml says; the counts in turns, twice, the same answers), ms a round, the mean of the
+# two.  N = 0 / 4 / 6 / 8 / 10, rounds of 1 row: 4.062 / 3.973 / 3.872 / 3.843 / 3.879; 2 rows: 5.289 / 5.242 /
+# 5.165 / 5.131 / 5.166; 4 rows: 6.845 / 6.769 / 6.673 / 6.660 / 6.698; 8 rows: 9.121 / 8.943 / 8.891 / 8.889 /
+# 8.948.
 ahead_blocks = 8
 
 # Inkling-2-Mini's relative-position attention in prompt passes (24 query heads over 8 KV heads, head dim 128): a head
