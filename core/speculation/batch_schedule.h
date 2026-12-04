@@ -4,7 +4,7 @@
 // Each running session has a small set of candidate rounds (RoundChooser::candidates):
 // its preferred solo choice plus narrower batchable widths (plain, narrower drafter
 // widths, narrower lookup widths).  A shared batch reads the target's weights once for
-// all of its rows (at most FLYX_MAX_ROWS), and sessions sharing a drafter also share its
+// all of its rows (at most plan_batches' max_rows), and sessions sharing a drafter also share its
 // weight reads in lockstep/grouped batches.  BatchCostModel estimates a batch's cost from
 // the round and lookup timings calibrated at load; plan_batches() compares unconstrained First-Fit Decreasing packing against 1-batch joint width allocation
 // maximizing proportional fairness — the geometric mean of every session's expected
@@ -33,8 +33,8 @@ class BatchCostModel {
              const std::vector<int>& lookup_widths, const std::vector<double>& lookup_ms);
   bool ready() const { return !knots_.empty(); }
 
-  // Target-only verification time (ms) for `rows` rows (1..FLYX_MAX_ROWS),
-  // piecewise-linearly interpolated from the calibrated plain and lookup timings.
+  // Target-only verification time (ms) for `rows` rows, piecewise-linearly interpolated from the calibrated plain
+  // and lookup timings (rows past the widest one timed: on at the last two timings' slope).
   double target_ms(int rows) const;
   // Total shared-batch time (ms) for `n_sessions` sharing `rows` rows plus their `draft_ms`:
   // includes per-session mixer/state overhead beyond the single session already in target_ms().
@@ -63,10 +63,13 @@ struct ScheduledBatch {
 };
 
 // Assigns each session in `sessions` one of its candidates and groups them into
-// batches of at most FLYX_MAX_ROWS total rows.  Non-batchable sessions (tree rounds,
+// batches of at most `max_rows` total rows (FLYX_MAX_ROWS; a backend whose rounds of several
+// sessions take more rows: up to FLYX_MAX_WIDE_ROWS, a session's own round FLYX_MAX_ROWS
+// at most).  Non-batchable sessions (tree rounds,
 // relaxed acceptance) are isolated into solo batches so they never prevent other
 // sessions from sharing a batch.
 std::vector<ScheduledBatch> plan_batches(const BatchCostModel& cost,
-                                         const std::vector<std::vector<RoundCandidate>>& sessions);
+                                         const std::vector<std::vector<RoundCandidate>>& sessions,
+                                         int max_rows = FLYX_MAX_ROWS);
 
 }  // namespace flyx

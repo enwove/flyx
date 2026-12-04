@@ -721,6 +721,8 @@ add_test(NAME scheduler_session_budget COMMAND scheduler_test ${ASSETS}/tiny.fly
 add_test(NAME scheduler_prewarmed_history COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref history)
 add_test(NAME scheduler_device_failure COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref device-failure)
 add_test(NAME scheduler_seq_refused COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref seq-refused)
+# Rounds of several sessions of more than FLYX_MAX_ROWS rows in all, where the backend was opened to share them.
+add_test(NAME scheduler_wide_rounds COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref wide-rounds)
 # Raw prompts of different clients (the same text, or one extending another's) each run to their own end; a shared
 # conversation id replaces.
 flyx_register_test(scheduler_raw_clients scheduler_test ${ASSETS}/tiny.flyx cpu_ref raw-clients)
@@ -803,7 +805,7 @@ set_tests_properties(tokenizer tokenizer_minicpm5 chat chat_qwen35 reply_grammar
                      scheduler_cpu_ref scheduler_queue scheduler_prewarmed_history scheduler_raw_clients
                      scheduler_interrupted_prewarm scheduler_session_budget scheduler_mixed_capacity
                      scheduler_reassigned_prewarm scheduler_repeated_prewarm scheduler_marked_system scheduler_session_keys
-                     scheduler_device_failure scheduler_seq_refused
+                     scheduler_device_failure scheduler_seq_refused scheduler_wide_rounds
                      session_host_budget generation_edges elastic_load speed_copies capi
                      model_host
                      llama_models PROPERTIES FIXTURES_REQUIRED assets)

@@ -757,6 +757,32 @@ int main() {
     check(got_u >= brute_best - 1e-6, "proportional-fairness 1-batch DP matches exact brute-force global optimum");
     check(w_by_sess[3] >= 2, "shared-drafter cost lets trailing session keep drafting instead of starving to plain");
 
+    // The batch's row limit (plan_batches' max_rows): eight like sessions share one batch either way, within
+    // FLYX_MAX_ROWS rows by default and, with 24 rows to take, in more than FLYX_MAX_ROWS and no more than 24; no
+    // session's own round past FLYX_MAX_ROWS rows; the default is the limit of FLYX_MAX_ROWS.
+    {
+      std::vector<std::vector<RoundCandidate>> s8;
+      for (int i = 0; i < 8; ++i) s8.push_back(make_session(0.8));
+      auto rows_of = [](const std::vector<ScheduledBatch>& b, int* widest) {
+        int rows = 0;
+        *widest = 0;
+        for (const auto& batch : b)
+          for (const auto& item : batch.items) {
+            rows += item.choice.width + 1;
+            *widest = std::max(*widest, item.choice.width + 1);
+          }
+        return rows;
+      };
+      const auto by_default = plan_batches(cost, s8), at16 = plan_batches(cost, s8, FLYX_MAX_ROWS),
+                 at24 = plan_batches(cost, s8, 24);
+      int w0 = 0, w16 = 0, w24 = 0;
+      const int rows0 = rows_of(by_default, &w0), rows16 = rows_of(at16, &w16), rows24 = rows_of(at24, &w24);
+      check(by_default.size() == 1 && rows0 <= FLYX_MAX_ROWS && at16.size() == 1 && rows16 == rows0 && w16 == w0 &&
+                at24.size() == 1 && rows24 > FLYX_MAX_ROWS && rows24 <= 24 && w24 <= FLYX_MAX_ROWS,
+            "plan_batches' row limit: eight sessions' one batch of " + std::to_string(rows0) + " rows by default, of " +
+                std::to_string(rows24) + " with 24 to take (a session's widest round " + std::to_string(w24) + " rows)");
+    }
+
     // Non-batchable session (e.g. relaxed acceptance) runs solo without blocking the other 3 from sharing 1 batch.
     std::vector<std::vector<RoundCandidate>> mixed = {make_session(0.85), make_session(0.75), make_session(0.60),
                                                       make_session(0.80)};

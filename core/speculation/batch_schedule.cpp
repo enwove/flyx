@@ -139,7 +139,8 @@ double BatchCostModel::shared_draft_ms(const std::vector<const RoundCandidate*>&
 }
 
 std::vector<ScheduledBatch> plan_batches(const BatchCostModel& cost,
-                                         const std::vector<std::vector<RoundCandidate>>& sessions) {
+                                         const std::vector<std::vector<RoundCandidate>>& sessions, int max_rows) {
+  max_rows = std::clamp(max_rows, 1, FLYX_MAX_WIDE_ROWS);
   std::vector<ScheduledBatch> result;
   std::vector<size_t> batchable;
   batchable.reserve(sessions.size());
@@ -166,7 +167,7 @@ std::vector<ScheduledBatch> plan_batches(const BatchCostModel& cost,
     return result;
   }
 
-  // ---- Plan A: each session's preferred solo choice, FFD-packed into <= FLYX_MAX_ROWS bins ----
+  // ---- Plan A: each session's preferred solo choice, FFD-packed into <= max_rows bins ----
   // Objective: proportional fairness, log U = (1/m) sum log(E_i) - log(T_total), i.e. geometric mean
   // of every session's expected tokens per millisecond.  Equals E/T for solo and identical sessions,
   // and trims low-marginal-return tail drafts without starving lower-acceptance sessions.
@@ -201,7 +202,7 @@ std::vector<ScheduledBatch> plan_batches(const BatchCostModel& cost,
   for (const FfdItem& item : ffd) {
     size_t placed = bins.size();
     for (size_t b = 0; b < bins.size(); ++b) {
-      if (bins[b].rows + item.rows <= FLYX_MAX_ROWS) {
+      if (bins[b].rows + item.rows <= max_rows) {
         placed = b;
         break;
       }
@@ -221,7 +222,8 @@ std::vector<ScheduledBatch> plan_batches(const BatchCostModel& cost,
   // Under shared_draft_ms, each drafter d pays (1 - alpha) * max_d + alpha * sum_d.  Enumerating the
   // small set of distinct max_d caps turns the remaining objective into an exact separable additive DP
   //   sum_i ((1/m) log(E_i) - alpha * draft_i / T_ref) - (target_ms(R) + (1 - alpha) * cap) / T_ref
-  // over total rows R in 1..FLYX_MAX_ROWS; every reachable R is scored on the exact non-linear log U.
+  // over total rows R in 1..max_rows; every reachable R is scored on the exact non-linear log U.  (A session's own
+  // round stays within FLYX_MAX_ROWS rows, and the sessions within FLYX_MAX_ROWS of them.)
   bool have_b = false;
   double score_b = -std::numeric_limits<double>::infinity();
   std::vector<size_t> best_pick_b(m, 0);
@@ -275,8 +277,8 @@ std::vector<ScheduledBatch> plan_batches(const BatchCostModel& cost,
     }
 
     constexpr double kNegInf = -std::numeric_limits<double>::infinity();
-    std::vector<std::array<double, FLYX_MAX_ROWS + 1>> dp(m + 1);
-    std::vector<std::array<int, FLYX_MAX_ROWS + 1>> pick(m + 1);
+    std::vector<std::array<double, FLYX_MAX_WIDE_ROWS + 1>> dp(m + 1);
+    std::vector<std::array<int, FLYX_MAX_WIDE_ROWS + 1>> pick(m + 1);
     std::vector<size_t> cur_pick(m, 0);
     std::vector<const RoundCandidate*> picked_ptrs(m, nullptr);
 
@@ -318,7 +320,7 @@ std::vector<ScheduledBatch> plan_batches(const BatchCostModel& cost,
         picked_ptrs[i] = &cands[best_k];
         init_log_e += std::log(std::max(1.0, cands[best_k].expected_tokens));
       }
-      if (!feasible || min_rows_sum > FLYX_MAX_ROWS) continue;
+      if (!feasible || min_rows_sum > max_rows) continue;
 
       double t_ref = cost.batch_ms(min_rows_sum, static_cast<int>(m), cost.shared_draft_ms(picked_ptrs));
       const double init_u = inv_m * init_log_e - std::log(t_ref);
@@ -344,7 +346,7 @@ std::vector<ScheduledBatch> plan_batches(const BatchCostModel& cost,
             const double val =
                 inv_m * std::log(std::max(1.0, c.expected_tokens)) -
                 inv_t * (BatchCostModel::kSharedDraftShare * cost.draft_ms(c));
-            for (int r = 0; r + rc <= FLYX_MAX_ROWS; ++r) {
+            for (int r = 0; r + rc <= max_rows; ++r) {
               if (dp[i][size_t(r)] == kNegInf) continue;
               const double cand_val = dp[i][size_t(r)] + val;
               if (cand_val > dp[i + 1][size_t(r + rc)]) {
@@ -357,7 +359,7 @@ std::vector<ScheduledBatch> plan_batches(const BatchCostModel& cost,
 
         double iter_best = kNegInf;
         double iter_t = t_ref;
-        for (int R = min_rows_sum; R <= FLYX_MAX_ROWS; ++R) {
+        for (int R = min_rows_sum; R <= max_rows; ++R) {
           if (dp[m][size_t(R)] == kNegInf) continue;
           int r = R;
           double sum_log_e = 0.0;

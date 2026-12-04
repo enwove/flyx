@@ -6020,6 +6020,13 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     if (opt_.verbose) log::info("flyx: the record of plain decoding's load holds at this open (%s)", why.c_str());
   }
   wanted_ctx_ = asked_ctx;
+  batch_rows_ = FLYX_MAX_ROWS;
+  if (const std::string rows = interfaces::backend_opt_get(opened_backend_opts, "batch_rows"); !rows.empty()) {
+    int n = 0;
+    const auto [end, ec] = std::from_chars(rows.data(), rows.data() + rows.size(), n);
+    if (ec == std::errc() && end == rows.data() + rows.size() && n > FLYX_MAX_ROWS && n <= FLYX_MAX_WIDE_ROWS)
+      batch_rows_ = n;
+  }
   if (budget_.layout.device_positions < opt_.max_ctx ||
       (budget_.layout.copy_host > 0 && full_session_.size.copies > 0)) {
     measure_link_rate();
