@@ -6,6 +6,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -533,6 +534,83 @@ void all_misses_in_flight(const std::filesystem::path& path) {
   four.gather(ids.data(), ids.size(), out.data());
   check(out == content && gate.most == 4 && four.stats().readers == 4, "without io_depth four reads are in flight");
 }
+
+// A reader the pool cannot start (its page or its thread cannot be had) fails no batch and leaves none behind: where
+// none starts the caller's thread reads the pages (a reader that had exited would leave the batch waiting for ever),
+// where growth stops the readers there are read them (the batch was queued before the growth that threw, against a
+// buffer the caller no longer waited for), and the host memory counted at load covers every reader the pool may grow
+// to (bind.cpp counts storage_bytes() once).
+void readers_that_cannot_start(const std::filesystem::path& path) {
+  constexpr size_t kStride = 4096;
+  constexpr int kRows = 12;
+  std::vector<uint8_t> content(size_t(kRows) * kStride);
+  for (size_t i = 0; i < content.size(); ++i) content[i] = static_cast<uint8_t>((i * 29 + 5) & 0xFFu);
+  {
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    f.write(reinterpret_cast<const char*>(content.data()), std::streamsize(content.size()));
+  }
+  Source src;
+  std::string err;
+  if (!src.mapping.open(path.string(), &err)) throw std::runtime_error(err);
+  flyx_tensor_view table{};
+  table.file = &src;
+  table.read_at = Source::read;
+  table.ndim = 2;
+  table.shape[0] = kRows;
+  table.shape[1] = kStride;
+  table.dtype = FLYX_DT_U8;
+  table.nbytes = content.size();
+  std::vector<int32_t> ids(kRows);
+  std::iota(ids.begin(), ids.end(), 0);
+
+  {
+    PackedRows::Options opts;
+    opts.io_threads = opts.io_depth = 1;
+    PackedRows::fail_reader_starts_for_test(1);
+    PackedRows store(table, FLYX_PLE_DISK, 0, 0, opts);
+    std::vector<uint8_t> out(content.size(), 0);
+    auto read = std::async(std::launch::async, [&] { store.gather(ids.data(), 1, out.data()); });
+    if (read.wait_for(std::chrono::seconds(20)) != std::future_status::ready) {
+      check(false, "a store whose only reader could not start still reads a miss (it waited 20 s)");
+      std::fflush(nullptr);
+      std::_Exit(1);  // the gather waits on a batch no reader will take: nothing to join
+    }
+    read.get();
+    PackedRows::fail_reader_starts_for_test(0);
+    check(std::equal(out.begin(), out.begin() + kStride, content.begin()),
+          "a store whose only reader could not start reads its miss on the caller's thread");
+  }
+  {
+    PackedRows::Options opts;
+    opts.io_threads = 1;
+    opts.io_depth = kRows;
+    PackedRows store(table, FLYX_PLE_DISK, 0, 0, opts);
+    std::vector<uint8_t> out(content.size(), 0);
+    PackedRows::fail_reader_starts_for_test(1);
+    bool threw = false;
+    PackedRows::AsyncBatch batch;
+    try {
+      batch = store.issue(ids.data(), ids.size(), out.data());
+    } catch (const std::exception&) {
+      threw = true;
+    }
+    PackedRows::fail_reader_starts_for_test(0);
+    check(!threw, "a reader the pool cannot grow by fails no batch");
+    if (!threw) store.collect(batch);
+    check(!threw && out == content && store.stats().readers == 1, "the reader there is reads the batch whole");
+  }
+  {
+    PackedRows::Options opts;
+    opts.io_depth = kRows;
+    PackedRows store(table, FLYX_PLE_DISK, 0, 0, opts);
+    const size_t at_load = store.storage_bytes();
+    std::vector<uint8_t> out(content.size(), 0);
+    store.gather(ids.data(), ids.size(), out.data());
+    check(out == content && store.stats().readers == uint64_t(kRows), "a batch grows the pool to its pages");
+    check(at_load >= store.stats().readers * PackedRows::kPageSize && at_load == store.storage_bytes(),
+          "the host memory counted at load covers the readers' pages the pool grows to: " + std::to_string(at_load));
+  }
+}
 }  // namespace
 
 int main() {
@@ -547,6 +625,7 @@ int main() {
   keepalive_and_teardown(file);
   pending_batch_teardown(file);
   all_misses_in_flight(file);
+  readers_that_cannot_start(file);
   std::filesystem::remove(file);
   std::filesystem::remove(big_file);
   return flyx::test::finish("packed_rows");

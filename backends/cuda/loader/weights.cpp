@@ -765,6 +765,15 @@ Lin WeightLoader::lin_stack(const std::vector<int>& ws, int* rows_out, const std
   return L;
 }
 
+void WeightLoader::describe_mapped_expert(int w, int hot, size_t layer_max_stride) {
+  const auto* v = t(w);
+  const auto layout = expert_layout(weights_[w], m_->opt.packed_blocks);
+  if (hot >= v->shape[0]) return;
+  m_->offload->mapped_experts().describe_weight(w, size_t(v->shape[0]), size_t(hot), layer_max_stride,
+                                               layout.payload_bytes(), layout.scale_bytes(),
+                                               size_mul(layout.expert_scales, sizeof(float)));
+}
+
 ExpertMat WeightLoader::expert_mat(int w, int hot, bool mapped, std::shared_ptr<ColdMatrix>& cold, bool pinned_archive,
                                    size_t layer_max_stride) {
   if (auto it = experts_.find(w); it != experts_.end()) {
@@ -776,6 +785,8 @@ ExpertMat WeightLoader::expert_mat(int w, int hot, bool mapped, std::shared_ptr<
   const size_t all = size_t(v->shape[0]);
   const bool direct = size_t(hot) < all && mapped;
   const size_t E = direct ? all : std::min(all, size_t(hot)), N = size_t(v->shape[1]), K = size_t(v->shape[2]);
+  const auto order = direct ? m_->offload->mapped_experts().load_order(w) : std::span<const int>{};
+  auto source_row = [&](size_t row) { return order.empty() ? row : size_t(order[row / N]) * N + row % N; };
   auto plane = [&]<class T>(size_t count) -> T* {
     if (!direct) return m_->alloc<T>(count);
     const size_t bytes = size_mul(count, sizeof(T));
@@ -818,7 +829,8 @@ ExpertMat WeightLoader::expert_mat(int w, int hot, bool mapped, std::shared_ptr<
     if (s2) {
       const size_t sn = numel(s2);
       if (sn == all)
-        for (size_t i = 0; i < E; ++i) rs_host[i] = static_cast<float>(flyx::ops::load(s2, i));
+        for (size_t i = 0; i < E; ++i)
+          rs_host[i] = static_cast<float>(flyx::ops::load(s2, order.empty() ? i : size_t(order[i])));
       else if (sn == 1)
         std::fill(rs_host.begin(), rs_host.end(), static_cast<float>(flyx::ops::load(s2, 0)));
       else
@@ -849,7 +861,7 @@ ExpertMat WeightLoader::expert_mat(int w, int hot, bool mapped, std::shared_ptr<
       uint8_t* hs = hq + (nr * q_row + 15) / 16 * 16;
       parallel_rows(nr, [&](size_t a, size_t e) {
         for (size_t r = a; r < e; ++r) {
-          const uint8_t* in = file + (r0 + r) * file_row;
+          const uint8_t* in = file + source_row(r0 + r) * file_row;
           uint8_t* qo = hq + r * q_row;
           uint8_t* so = hs + r * s_row;
           pack_expert_nvfp4(in, per_row, qo, so);
@@ -894,7 +906,12 @@ ExpertMat WeightLoader::expert_mat(int w, int hot, bool mapped, std::shared_ptr<
       uint8_t* hp = S.slots[b].buf;
       auto* hs = reinterpret_cast<uint16_t*>(hp + (nr * row_bytes + 15) / 16 * 16);
       parallel_rows(nr, [&](size_t a, size_t e) {
-        blocks_pack(dtype, file + (r0 + a) * file_row, (e - a) * per_row, hp + a * row_bytes, hs + a * row_scales);
+        while (a < e) {
+          const size_t take = order.empty() ? e - a : std::min(e - a, N - (r0 + a) % N);
+          blocks_pack(dtype, file + source_row(r0 + a) * file_row, take * per_row, hp + a * row_bytes,
+                      hs + a * row_scales);
+          a += take;
+        }
       });
       CK(cudaMemcpyAsync(data + r0 * row_bytes, hp, nr * row_bytes, cudaMemcpyHostToDevice, S.st));
       CK(cudaMemcpyAsync(scales + r0 * row_scales, hs, nr * scale_bytes, cudaMemcpyHostToDevice, S.st));
@@ -913,13 +930,17 @@ ExpertMat WeightLoader::expert_mat(int w, int hot, bool mapped, std::shared_ptr<
   if (!numbers(v)) throw std::runtime_error(std::string(v->name) + ": unsupported expert dtype");
   const size_t bytes = layout.payload_bytes();
   bf16* dst = plane.operator()<bf16>(bytes / sizeof(bf16));
-  if (v->dtype == FLYX_DT_BF16) {
+  if (v->dtype == FLYX_DT_BF16 && order.empty()) {
     upload_staged(dst, v->data, bytes);
   } else {
     const size_t row_bytes = K * sizeof(uint16_t);
     auto conv_rows = [&](size_t r0, size_t count, uint16_t* out) {
       for (size_t i = 0; i < count; ++i) {
-        const size_t from = (r0 + i) * K;
+        const size_t from = source_row(r0 + i) * K;
+        if (v->dtype == FLYX_DT_BF16) {
+          std::memcpy(out + i * K, static_cast<const uint8_t*>(v->data) + from * sizeof(uint16_t), row_bytes);
+          continue;
+        }
         for (size_t k = 0; k < K; ++k)
           out[i * K + k] = float_to_bf16(static_cast<float>(flyx::ops::load(v, from + k)));
       }

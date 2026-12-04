@@ -7,6 +7,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <mutex>
+#include <unordered_map>
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -104,8 +106,31 @@ uint64_t fingerprint_bytes(uint64_t h, const void* data, size_t bytes) {
   return h;
 }
 
+namespace {
+std::mutex& view_sources_mutex() {
+  static std::mutex mu;
+  return mu;
+}
+std::unordered_map<const flyx_tensor_view*, const flyx_tensor_view*>& view_sources() {
+  static std::unordered_map<const flyx_tensor_view*, const flyx_tensor_view*> sources;
+  return sources;
+}
+}  // namespace
+
+void hold_view_source(const flyx_tensor_view* held, const flyx_tensor_view* source) {
+  std::lock_guard lock(view_sources_mutex());
+  if (source)
+    view_sources()[held] = source;
+  else
+    view_sources().erase(held);
+}
+
 uint64_t fingerprint_tensor(uint64_t h, const flyx_tensor_view* v, bool whole) {
   if (!v) return h;
+  {
+    std::lock_guard lock(view_sources_mutex());
+    if (const auto it = view_sources().find(v); it != view_sources().end()) v = it->second;
+  }
   const int64_t meta[6] = {v->dtype, v->ndim, v->shape[0], v->shape[1], v->shape[2], int64_t(v->nbytes)};
   h = fingerprint_bytes(h, meta, sizeof(meta));
   if (!v->data) return h;

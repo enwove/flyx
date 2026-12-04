@@ -532,7 +532,7 @@ def _bf16(writer, name, a):
     writer.add_tensor(name, bits.view(np.uint8).reshape(a.shape[0], -1), raw_dtype=gguf.GGMLQuantizationType.BF16)
 
 
-def _dflash2_keys(w, d, *, causal=False, taps=None, pattern=None, extra=()):
+def _dflash2_keys(w, d, *, causal=None, taps=None, pattern=None, extra=()):
     """The metadata of a llama.cpp arch='dflash' GGUF, from a canonical "draft" config."""
     w.add_uint32("dflash.block_count", d["layers"])
     w.add_uint32("dflash.embedding_length", d["hidden"])
@@ -541,7 +541,7 @@ def _dflash2_keys(w, d, *, causal=False, taps=None, pattern=None, extra=()):
     w.add_uint32("dflash.attention.head_count_kv", d["n_kv"])
     w.add_uint32("dflash.attention.key_length", d["head_dim"])
     w.add_uint32("dflash.attention.value_length", d["head_dim"])
-    w.add_bool("dflash.attention.causal", causal)
+    w.add_bool("dflash.attention.causal", d.get("causal", False) if causal is None else causal)
     w.add_float32("dflash.rope.freq_base", d["rope_theta"])
     w.add_float32("dflash.attention.layer_norm_rms_epsilon", d["eps"])
     w.add_uint32("dflash.block_size", d["block"])
@@ -680,6 +680,7 @@ def dflash2_ggufs(out: Path):
     tiny_qwen3_draft.gguf, tiny_llama_draft.gguf: random drafters for the tiny Qwen3 and the tiny Llama;
     tiny_draft_softcap.gguf, tiny_draft_last_layer.gguf: tiny.flyx's drafter with a soft cap on its selector's
       logits, and reading the model's final hidden state;
+    tiny_draft_causal.gguf: tiny_draft_causal.flyx's (a window of 8, causal attention within its block);
     tiny_draft_refused_*.gguf: tiny.flyx's drafter saying what the engine does not run (a DSpark drafter's Markov
       context: not beside a dense model)."""
     types = gguf.GGMLQuantizationType
@@ -688,6 +689,7 @@ def dflash2_ggufs(out: Path):
         sliding = r.header["draft"]["layers"]
     assert sliding >= 2, "a pattern that is not uniform needs two layers"
     export_dflash2_gguf(out / "tiny_draft_window.flyx", out / "tiny_draft_window.gguf", pattern=[True] * sliding)
+    export_dflash2_gguf(out / "tiny_draft_causal.flyx", out / "tiny_draft_causal.gguf", pattern=[True] * sliding)
     export_dflash2_gguf(out / "tiny_draft.flyx", out / "tiny_draft_q8.gguf", encode=lambda _: types.Q8_0)
     export_dflash2_gguf(out / "tiny_draft.flyx", out / "tiny_draft_mixed.gguf",
                         encode=lambda name: types.Q8_0 if name.endswith(("attn.v", "mlp.down")) else types.Q4_0)
@@ -697,7 +699,6 @@ def dflash2_ggufs(out: Path):
     with Reader(str(out / "tiny_draft.flyx")) as r:
         d = r.header["draft"]
     refused = {
-        "causal": {"causal": True},
         "dspark": {"extra": [("dflash.has_markov_context", True)]},
         "anchor": {"extra": [("dflash.sample_from_anchor", True)]},
         "confidence": {"extra": [("dflash.has_confidence_head", True)]},

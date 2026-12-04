@@ -4,7 +4,8 @@
 // MiniCPM5-1B's DV rounds (plain decoding, DV's trees of 15 and 31, its warm-up) on an RTX 5060 Ti, at 64 and 1024
 // tokens, on a quiet machine and while every core ran other work.  And spec::time_rounds against a backend whose read
 // fails at each call in turn (the warm-up's, a timed round's, the last drain of one): a round it says it timed had
-// every read of its launches succeed; the others keep the 1.0 ms stand-in and say so.  No model.
+// every read of its launches succeed; the others keep the 1.0 ms stand-in and say so; a round of any kind that finds the
+// device's context failed fails the load.  No model.
 #include <cstdint>
 #include <cstdio>
 #include <deque>
@@ -142,6 +143,43 @@ void timed_rounds_had_no_failed_read() {
   check(flyx::spec::time_rounds(&api, nullptr, nullptr, 16, prompt, {{&rounds, &labels, "round", &ms, 1, &timed}}, 0,
                                 1) == 0,
         "a round before plain decoding's failing (plain decoding's never ran): 0");
+
+  // A round that finds the device's context failed (FLYX_ERR_DEVICE), whichever it is: its status, and nothing more
+  // runs (the prompt's timed prefill after the rounds among it).  Qwen4-35B, a 16 GB card under WDDM: the first lookup
+  // round ran out of memory and the context with it; returning 0 there, the load went on with every call failing.
+  std::vector<flyx_plan*> lookup = {reinterpret_cast<flyx_plan*>(uintptr_t(0x300))};
+  const std::vector<std::string> lookup_labels = {"3"};
+  std::vector<double> lookup_ms;
+  const auto with_lookup = [&] {
+    return flyx::spec::time_rounds(&api, nullptr, nullptr, 16, prompt,
+                                   {{&rounds, &labels, "round", &ms, 1, &timed},
+                                    {&lookup, &lookup_labels, "lookup round", &lookup_ms}},
+                                   0, 0);
+  };
+  g = Fake{};
+  check(with_lookup() == 0 && lookup_ms.size() == 1 && lookup_ms[0] != 1.0, "lookup rounds timed: 0");
+  g = Fake{};
+  g.refused_launch = lookup[0];
+  check(with_lookup() == 0 && lookup_ms[0] == 1.0, "a lookup round failing otherwise: 0, its stand-in kept");
+  g = Fake{};
+  g.refused_launch = lookup[0];
+  g.launch_rc = FLYX_ERR_DEVICE;
+  double prefill_ms = -1;
+  const int lost = flyx::spec::time_rounds(&api, nullptr, nullptr, 16, prompt,
+                                           {{&rounds, &labels, "round", &ms, 1, &timed},
+                                            {&lookup, &lookup_labels, "lookup round", &lookup_ms}},
+                                           0, 0, 0, nullptr, &prefill_ms);
+  check(lost == FLYX_ERR_DEVICE && prefill_ms == 0 && g.freed == 1,
+        "a lookup round finding the context failed: FLYX_ERR_DEVICE, no timed prefill, the sequence freed");
+  g = Fake{};
+  g.refused_launch = rounds[1];
+  g.launch_rc = FLYX_ERR_DEVICE;
+  check(time() == FLYX_ERR_DEVICE, "a drafter's round finding the context failed: FLYX_ERR_DEVICE");
+  g = Fake{};
+  g.refused_launch = rounds[1];
+  g.launch_rc = FLYX_ERR_DEVICE;
+  check(flyx::spec::warm_rounds(&api, nullptr, nullptr, 16, rounds, prompt, 0) == FLYX_ERR_DEVICE,
+        "warm-up: a later round finding the context failed: FLYX_ERR_DEVICE");
 
   // The scratch sequence leaving the device less than the plan's reserve: FLYX_ERR_OOM (the elastic load's retry)
   // before any prefill runs, the sequence freed, the bytes it lacks said; leaving it or more, or no memory reading, as

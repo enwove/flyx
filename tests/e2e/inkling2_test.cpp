@@ -4082,9 +4082,10 @@ void test_prefill_loans_exec(const std::string& model_path) {
       ++growth_after;
       std::ifstream in(entry.path());
       std::string key;
-      uint64_t bytes = 0;
+      uint64_t away = 0, home = 0;
       std::getline(in, key);
-      measured_growth |= bool(in >> bytes) && bytes == (32ull << 20);
+      measured_growth |= bool(in >> away >> home) && home >= away &&
+                         home - away == g_loan_mock.expert_bytes + (32ull << 20);
     }
     check(growth_after == growth_before + 1 && measured_growth && rates_after == rates_before,
           "the second model saves its measured allowance beside the existing link rates");
