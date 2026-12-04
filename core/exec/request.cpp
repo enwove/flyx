@@ -97,6 +97,11 @@ bool prepare_multimodal_prompt(Engine& e, const Session& s, const RenderedChat& 
       out->invalid = client_err;
       return false;
     }
+    ImageRows& im = out->images;
+    ++im.images;
+    im.rows += encoded[i]->n_embeds;
+    im.full_rows += std::max(encoded[i]->full_embeds, encoded[i]->n_embeds);
+    im.capped += encoded[i]->n_embeds < encoded[i]->full_embeds;
   }
 
   GenerateRequest& gen = out->gen;

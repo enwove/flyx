@@ -478,6 +478,9 @@ flyx_add_py_test(lora_load ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/lora_loa
 flyx_add_py_test(shard_load ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/shard_load.py
                  ARGS $<TARGET_FILE:flyx-cli> ${qwen4exp_assets} FIXTURES qwen4exp_models
                  TIMEOUT 120)
+flyx_add_py_test(server_image_usage ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/image_usage.py
+                 ARGS $<TARGET_FILE:flyx-cli> ${qwen4exp_assets} FIXTURES qwen4exp_models
+                 TIMEOUT 120)
 flyx_add_py_test(queued_request_ttft ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/queued_request_ttft.py
                  ARGS $<TARGET_FILE:flyx-cli> ${ASSETS}/tiny.flyx FIXTURES assets TIMEOUT 90)
 flyx_add_py_test(streaming_tool_calls ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/streaming_tool_calls.py
@@ -794,6 +797,12 @@ if(TARGET flyx-cuda)
   add_executable(draft_experts_test backends/cuda/draft_experts_test.cpp)
   target_link_libraries(draft_experts_test PRIVATE flyx_cuda_host flyx_core)
   flyx_register_test(cuda_draft_experts draft_experts_test)
+  # vision_room against encode_vision's allocations on the tiny VLM, the device's free memory set (the same hooks).
+  add_executable(cuda_vision_room_test backends/cuda/vision_room_test.cpp ${CMAKE_SOURCE_DIR}/backends/cuda/backend.cpp)
+  target_compile_definitions(cuda_vision_room_test PRIVATE FLYX_TEST_DEVICE_ALLOC)
+  target_link_libraries(cuda_vision_room_test PRIVATE flyx_cuda_host flyx_core)
+  flyx_register_test(cuda_vision_room cuda_vision_room_test)
+  set_tests_properties(cuda_vision_room PROPERTIES SKIP_RETURN_CODE 77)
   flyx_register_test(cuda_stream_qwen4_bind cuda_loader_test stream-qwen4 ${qwen4exp_assets}/qwen4_27b.gguf)
   set_tests_properties(cuda_stream_qwen4_bind PROPERTIES FIXTURES_REQUIRED qwen4exp_models)
   flyx_register_test(cuda_cpu_profile_identity cuda_loader_test cpu-profile)

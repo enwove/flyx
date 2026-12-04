@@ -399,6 +399,7 @@ export default {
     "Input": "입력",
     "Tokens": "Token",
     "Speed": "속도",
+    "Image tokens": "이미지 Token",
     "Previous (k or ↑)": "이전 (k 또는 ↑)",
     "Next (j or ↓)": "다음 (j 또는 ↓)",
     "Copy a link to this request": "이 요청의 링크 복사",

@@ -91,6 +91,9 @@ ojson usage_json(const flyx_usage& u, int stop_token = -1) {
           {"output_tokens", output_tokens(u, stop_token)}};
 }
 
+// A finished reply's usage: the prompt's and the reply's tokens, and its images where one was capped.
+ojson usage_json(const GenerateResult& r) { return with_capped_images(usage_json(r.usage, r.stop_token), r.images); }
+
 bool read_request(Server* s, const ojson& body, Request* in, std::string* err) {
   bool dropped = false;
   if (!chat_from_anthropic(body, &in->messages, &in->tools, err, s->cfg.keep_billing_header, &dropped,
@@ -217,7 +220,7 @@ void handle_messages(Server* s, const httplib::Request& req, httplib::Response& 
                  {"content", content},
                  {"stop_reason", stop_reason(c.result, int(c.calls.size()))},
                  {"stop_sequence", c.result.stop_string.empty() ? ojson(nullptr) : ojson(c.result.stop_string)},
-                 {"usage", usage_json(c.result.usage, c.result.stop_token)}};
+                 {"usage", usage_json(c.result)}};
     return send_json(res, 200, out);
   }
 
@@ -343,7 +346,7 @@ void handle_messages(Server* s, const httplib::Request& req, httplib::Response& 
                        {{"type", "message_delta"},
                         {"delta", {{"stop_reason", stop_reason(r, calls)},
                                    {"stop_sequence", r.stop_string.empty() ? ojson(nullptr) : ojson(r.stop_string)}}},
-                        {"usage", usage_json(r.usage, r.stop_token)}}) &&
+                        {"usage", usage_json(r)}}) &&
                  event("message_stop", {{"type", "message_stop"}});
             return true;
           }

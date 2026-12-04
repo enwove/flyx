@@ -302,11 +302,54 @@ void VisionCache::put(const VisionCacheKey& key, std::shared_ptr<const CachedVis
   }
 }
 
+bool VisionCache::granted(const VisionCacheKey& key, VisionGrant* out) {
+  std::lock_guard<std::mutex> lock(mu_);
+  auto it = grant_index_.find(key);
+  if (it == grant_index_.end()) return false;
+  grant_lru_.splice(grant_lru_.begin(), grant_lru_, it->second);
+  *out = it->second->grant;
+  return true;
+}
+
+void VisionCache::grant(const VisionCacheKey& key, VisionGrant g) {
+  const size_t b = sizeof(GrantEntry) + key.detail.size();
+  std::lock_guard<std::mutex> lock(mu_);
+  auto it = grant_index_.find(key);
+  if (it != grant_index_.end()) {
+    it->second->grant = g;
+    grant_lru_.splice(grant_lru_.begin(), grant_lru_, it->second);
+    return;
+  }
+  grant_lru_.push_front(GrantEntry{key, g, b});
+  grant_index_[key] = grant_lru_.begin();
+  grant_bytes_ += b;
+  while (max_bytes_ > 0 && grant_bytes_ > max_bytes_ && grant_lru_.size() > 1) {
+    grant_bytes_ -= grant_lru_.back().bytes;
+    grant_index_.erase(grant_lru_.back().key);
+    grant_lru_.pop_back();
+  }
+}
+
 void VisionCache::clear() {
   std::lock_guard<std::mutex> lock(mu_);
   lru_.clear();
   index_.clear();
   cur_bytes_ = 0;
+  grant_lru_.clear();
+  grant_index_.clear();
+  grant_bytes_ = 0;
+}
+
+void VisionCache::clear_embeddings() {
+  std::lock_guard<std::mutex> lock(mu_);
+  lru_.clear();
+  index_.clear();
+  cur_bytes_ = 0;
+}
+
+size_t VisionCache::grants() const {
+  std::lock_guard<std::mutex> lock(mu_);
+  return grant_lru_.size();
 }
 
 size_t VisionCache::bytes() const {

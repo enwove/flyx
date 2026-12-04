@@ -6502,6 +6502,8 @@ void test_device_room(size_t) {
   if (room_error) throw std::runtime_error("injected device reservation error");
 }
 
+size_t test_device_spare(size_t spare) { return spare; }
+
 cudaError_t test_cuda_malloc(void** ptr, size_t bytes) {
   return allocation_error == cudaSuccess ? cudaMalloc(ptr, bytes) : allocation_error;
 }

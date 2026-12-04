@@ -47,6 +47,7 @@ class Recording {
   // Until the job says how it ended: a handler that stops reading before then has lost its client.
   std::string status_ = "cancelled";
   int prompt_tokens_ = 0, cached_tokens_ = 0, output_tokens_ = 0;
+  ImageRows images_;
   bool logged_ = false;
 };
 
@@ -92,5 +93,18 @@ class RequestLog {
   uint64_t revision_ = 0;
   std::deque<std::shared_ptr<const std::string>> entries_;  // newest first
 };
+
+// A request's images as the request log and /v1/telemetry's recent[] give them: how many, how many the GPU's memory
+// capped, the tokens (embedding rows) they took in the prompt and those they take at their budgets.
+inline ojson image_rows_json(const ImageRows& r) {
+  return {{"count", r.images}, {"capped", r.capped}, {"tokens", r.rows}, {"tokens_uncapped", r.full_rows}};
+}
+
+// A reply's usage (each API's) as it goes out: where the GPU's memory capped one of its images, `images` too, so a
+// client sees the tokens they took without asking the request log.
+inline ojson with_capped_images(ojson usage, const ImageRows& r) {
+  if (r.capped > 0) usage["images"] = image_rows_json(r);
+  return usage;
+}
 
 }  // namespace flyx::server

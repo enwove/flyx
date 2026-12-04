@@ -796,6 +796,126 @@ int prefill(flyx_plan* p, flyx_seq* s, const int32_t* tokens, int32_t n, const f
   return prefill_ex(p, s, &in, sample);
 }
 
+namespace {
+
+// What one encode of a vision plan takes for N rows (its patches and a class row for each grid) of `patches` patches:
+// the arena's row buffers, the quantized inputs' scratch, the offloaded vectors it stages there, and one staging slot
+// for each of its offloaded linears' weights.  encode_vision allocates by it; vision_room asks it what fits.
+struct VisionArena {
+  int merge_size = 1, max_k = 64;
+  size_t x_floats = 0, h_floats = 0, b1_floats = 0, b2_floats = 0;
+  bool need_q8 = false, need_a4 = false;
+  // Offloaded (host or disk) vision vectors and linears in exact execution order, for pipelined streaming.
+  std::vector<const VisionVec*> host_vecs;
+  size_t host_vec_bytes = 0, disk_vec_bytes = 0;
+  std::vector<const VisionLin*> host_lins;
+  size_t max_stage_bytes = 0;
+  bool any_disk_lins = false;
+  static size_t align256(size_t b) { return (b + 255) / 256 * 256; }
+  // The arena, for N rows in n_segs attention segments.
+  size_t base_bytes(int N, int n_segs) const {
+    return align256(x_floats * sizeof(float)) + align256(h_floats * sizeof(float)) +
+           align256(b1_floats * sizeof(float)) + align256(b2_floats * sizeof(float)) +
+           align256(size_t(4 * N + n_segs + 1) * sizeof(int32_t)) +
+           align256(scratch_bytes(N, max_k, need_q8, need_a4, false, need_a4)) + host_vec_bytes;
+  }
+  size_t slot_stride() const { return align256(max_stage_bytes); }
+};
+
+VisionArena size_vision_arena(const flyx_plan* p, int N, int patches) {
+  VisionArena a;
+  int& merge_size = a.merge_size;
+  int& max_k = a.max_k;
+  size_t &x_floats = a.x_floats, &h_floats = a.h_floats, &b1_floats = a.b1_floats, &b2_floats = a.b2_floats;
+  bool &need_q8 = a.need_q8, &need_a4 = a.need_a4;
+  std::vector<const VisionVec*>& host_vecs = a.host_vecs;
+  size_t &host_vec_bytes = a.host_vec_bytes, &disk_vec_bytes = a.disk_vec_bytes;
+  std::vector<const VisionLin*>& host_lins = a.host_lins;
+  size_t& max_stage_bytes = a.max_stage_bytes;
+  bool& any_disk_lins = a.any_disk_lins;
+  auto align256 = [](size_t b) { return (b + 255) / 256 * 256; };
+
+  auto note_vec = [&](const VisionVec& v) {
+    if (v.present() && v.offloaded()) {
+      host_vecs.push_back(&v);
+      host_vec_bytes += align256(v.bytes());
+      if (v.on_disk) disk_vec_bytes += align256(v.bytes());
+    }
+  };
+  auto note_vnorm = [&](const VNorm& vn) { note_vec(vn.w), note_vec(vn.b); };
+
+  auto note_lin = [&](const VisionLin& vl) {
+    if (!vl.present()) return;
+    need_q8 = need_q8 || vl.q8_inputs();
+    need_a4 = need_a4 || vl.a4;
+    max_k = std::max(max_k, vl.eff_k());
+    if (vl.offloaded()) {
+      host_lins.push_back(&vl);
+      max_stage_bytes = std::max(max_stage_bytes, vl.staging_bytes());
+      any_disk_lins = any_disk_lins || vl.on_disk;
+    }
+  };
+
+  for (const Block* blk : p->block) {
+    if (const auto* st = std::get_if<VisionStemBlock>(blk)) {
+      x_floats = std::max(x_floats, size_t(N) * size_t(st->hidden));
+      h_floats = std::max(h_floats, size_t(N) * size_t(st->hidden));
+      b1_floats = std::max(b1_floats, size_t(N) * size_t(st->in_dim));
+      merge_size = std::max(merge_size, st->merge_size);
+      note_vec(st->patch_w), note_vec(st->patch_b), note_vec(st->pos_w), note_vec(st->cls_token);
+      note_vec(st->cls_position);
+      note_vnorm(st->pre_norm);
+    } else if (const auto* va = std::get_if<VitAttnBlock>(blk)) {
+      const int pw = va->nh * va->hd;
+      const int ld_h = std::max(va->hidden, va->w_qkv.eff_k());
+      const int ld_o = std::max(pw, va->w_o.eff_k());
+      x_floats = std::max(x_floats, size_t(N) * size_t(va->hidden));
+      h_floats = std::max(h_floats, size_t(N) * size_t(ld_h));
+      b1_floats = std::max(b1_floats, size_t(N) * size_t(3 * pw));
+      b2_floats = std::max(b2_floats, size_t(N) * size_t(std::max(ld_o, va->hidden)));
+      max_k = std::max({max_k, ld_h, ld_o});
+      merge_size = std::max(merge_size, va->merge_size);
+      note_vnorm(va->norm), note_vnorm(va->q_norm), note_vnorm(va->k_norm);
+      note_vec(va->qkv_b), note_vec(va->o_b), note_vec(va->layer_scale);
+      note_lin(va->w_qkv), note_lin(va->w_o);
+    } else if (const auto* vf = std::get_if<VitMlpBlock>(blk)) {
+      const int ld_h = std::max({vf->hidden, vf->w_fc1.eff_k(), vf->gated ? vf->w_gate.eff_k() : 0});
+      const int ld_i = std::max(vf->inter, vf->w_fc2.eff_k());
+      x_floats = std::max(x_floats, size_t(N) * size_t(vf->hidden));
+      h_floats = std::max(h_floats, size_t(N) * size_t(ld_h));
+      b1_floats = std::max(b1_floats, size_t(N) * size_t(ld_i));
+      b2_floats = std::max(b2_floats, size_t(N) * size_t(std::max(ld_i, vf->hidden)));
+      max_k = std::max({max_k, ld_h, ld_i});
+      note_vnorm(vf->norm);
+      note_vec(vf->fc1_b), note_vec(vf->gate_b), note_vec(vf->fc2_b), note_vec(vf->layer_scale);
+      note_lin(vf->w_fc1);
+      if (vf->gated) note_lin(vf->w_gate);
+      note_lin(vf->w_fc2);
+    } else if (const auto* vm = std::get_if<VisionMergeBlock>(blk)) {
+      const int ms = std::max(1, vm->merge_size), grp = ms * ms;
+      const int out_r = vm->merge_mode != FLYX_VMERGE_NONE ? (patches / grp) : patches;
+      const int merged = vm->merge_mode == FLYX_VMERGE_SPATIAL_CONCAT ? vm->in_hidden * grp : vm->in_hidden;
+      const bool has_fc1 = vm->w_fc1.present(), has_fc2 = vm->w_fc2.present();
+      const int ld_m1 = std::max(merged, has_fc1 ? vm->w_fc1.eff_k() : (has_fc2 ? vm->w_fc2.eff_k() : 0));
+      const int ld_m2 = has_fc1 && has_fc2 ? std::max(vm->merge_hidden, vm->w_fc2.eff_k()) : vm->merge_hidden;
+      x_floats = std::max({x_floats, size_t(N) * size_t(vm->in_hidden), size_t(out_r) * size_t(vm->out_hidden)});
+      h_floats = std::max({h_floats, size_t(N) * size_t(vm->in_hidden), size_t(out_r) * size_t(ld_m1)});
+      b1_floats = std::max(b1_floats, size_t(out_r) * size_t(std::max(ld_m2, vm->out_hidden)));
+      b2_floats = std::max(b2_floats, size_t(out_r) * size_t(std::max(ld_m1, vm->out_hidden)));
+      max_k = std::max({max_k, ld_m1, ld_m2});
+      note_vnorm(vm->norm);
+      note_vec(vm->fc1_b), note_vec(vm->fc2_b);
+      if (has_fc1 && has_fc2) note_lin(vm->w_fc1), note_lin(vm->w_fc2);
+      else if (has_fc2) note_lin(vm->w_fc2);
+      else if (has_fc1) note_lin(vm->w_fc1);
+    }
+  }
+  max_k = (max_k + 63) / 64 * 64;
+  return a;
+}
+
+}  // namespace
+
 int encode_vision(flyx_plan* p, const flyx_vision_input* in, float* out_embeds, int32_t out_cap_rows,
                   int32_t* out_rows) {
   if (!p || p->phase != FLYX_PHASE_VISION) return fail("encode_vision: not a vision plan");
@@ -810,98 +930,20 @@ int encode_vision(flyx_plan* p, const flyx_vision_input* in, float* out_embeds, 
     const auto class_segments = stem.cls_token.present() ? flyx::ops::vision_class_segments(*in)
                                                           : std::vector<int32_t>{};
     const int N = class_segments.empty() ? patches : class_segments.back();
-    int merge_size = 1;
-    size_t x_floats = 0, h_floats = 0, b1_floats = 0, b2_floats = 0;
-    int max_k = 64;
-    bool need_q8 = false;
-    bool need_a4 = false;
-    auto align256 = [](size_t b) { return (b + 255) / 256 * 256; };
-
-    // Collect offloaded (host or disk) vision vectors and linears in exact execution order for pipelined streaming.
-    std::vector<const VisionVec*> host_vecs;
-    size_t host_vec_bytes = 0, disk_vec_bytes = 0;
-    auto note_vec = [&](const VisionVec& v) {
-      if (v.present() && v.offloaded()) {
-        host_vecs.push_back(&v);
-        host_vec_bytes += align256(v.bytes());
-        if (v.on_disk) disk_vec_bytes += align256(v.bytes());
-      }
-    };
-    auto note_vnorm = [&](const VNorm& vn) { note_vec(vn.w), note_vec(vn.b); };
-
-    std::vector<const VisionLin*> host_lins;
-    size_t max_stage_bytes = 0;
-    bool any_disk_lins = false;
-    auto note_lin = [&](const VisionLin& vl) {
-      if (!vl.present()) return;
-      need_q8 = need_q8 || vl.q8_inputs();
-      need_a4 = need_a4 || vl.a4;
-      max_k = std::max(max_k, vl.eff_k());
-      if (vl.offloaded()) {
-        host_lins.push_back(&vl);
-        max_stage_bytes = std::max(max_stage_bytes, vl.staging_bytes());
-        any_disk_lins = any_disk_lins || vl.on_disk;
-      }
-    };
-
-    for (const Block* blk : p->block) {
-      if (const auto* st = std::get_if<VisionStemBlock>(blk)) {
-        if (in->patch_dim != st->in_dim)
-          throw std::runtime_error("encode_vision: patch_dim mismatch (" + std::to_string(in->patch_dim) + " vs " +
-                                   std::to_string(st->in_dim) + ")");
-        x_floats = std::max(x_floats, size_t(N) * size_t(st->hidden));
-        h_floats = std::max(h_floats, size_t(N) * size_t(st->hidden));
-        b1_floats = std::max(b1_floats, size_t(N) * size_t(st->in_dim));
-        merge_size = std::max(merge_size, st->merge_size);
-        note_vec(st->patch_w), note_vec(st->patch_b), note_vec(st->pos_w), note_vec(st->cls_token);
-        note_vec(st->cls_position);
-        note_vnorm(st->pre_norm);
-      } else if (const auto* va = std::get_if<VitAttnBlock>(blk)) {
-        const int pw = va->nh * va->hd;
-        const int ld_h = std::max(va->hidden, va->w_qkv.eff_k());
-        const int ld_o = std::max(pw, va->w_o.eff_k());
-        x_floats = std::max(x_floats, size_t(N) * size_t(va->hidden));
-        h_floats = std::max(h_floats, size_t(N) * size_t(ld_h));
-        b1_floats = std::max(b1_floats, size_t(N) * size_t(3 * pw));
-        b2_floats = std::max(b2_floats, size_t(N) * size_t(std::max(ld_o, va->hidden)));
-        max_k = std::max({max_k, ld_h, ld_o});
-        merge_size = std::max(merge_size, va->merge_size);
-        note_vnorm(va->norm), note_vnorm(va->q_norm), note_vnorm(va->k_norm);
-        note_vec(va->qkv_b), note_vec(va->o_b), note_vec(va->layer_scale);
-        note_lin(va->w_qkv), note_lin(va->w_o);
-      } else if (const auto* vf = std::get_if<VitMlpBlock>(blk)) {
-        const int ld_h = std::max({vf->hidden, vf->w_fc1.eff_k(), vf->gated ? vf->w_gate.eff_k() : 0});
-        const int ld_i = std::max(vf->inter, vf->w_fc2.eff_k());
-        x_floats = std::max(x_floats, size_t(N) * size_t(vf->hidden));
-        h_floats = std::max(h_floats, size_t(N) * size_t(ld_h));
-        b1_floats = std::max(b1_floats, size_t(N) * size_t(ld_i));
-        b2_floats = std::max(b2_floats, size_t(N) * size_t(std::max(ld_i, vf->hidden)));
-        max_k = std::max({max_k, ld_h, ld_i});
-        note_vnorm(vf->norm);
-        note_vec(vf->fc1_b), note_vec(vf->gate_b), note_vec(vf->fc2_b), note_vec(vf->layer_scale);
-        note_lin(vf->w_fc1);
-        if (vf->gated) note_lin(vf->w_gate);
-        note_lin(vf->w_fc2);
-      } else if (const auto* vm = std::get_if<VisionMergeBlock>(blk)) {
-        const int ms = std::max(1, vm->merge_size), grp = ms * ms;
-        const int out_r = vm->merge_mode != FLYX_VMERGE_NONE ? (patches / grp) : patches;
-        const int merged = vm->merge_mode == FLYX_VMERGE_SPATIAL_CONCAT ? vm->in_hidden * grp : vm->in_hidden;
-        const bool has_fc1 = vm->w_fc1.present(), has_fc2 = vm->w_fc2.present();
-        const int ld_m1 = std::max(merged, has_fc1 ? vm->w_fc1.eff_k() : (has_fc2 ? vm->w_fc2.eff_k() : 0));
-        const int ld_m2 = has_fc1 && has_fc2 ? std::max(vm->merge_hidden, vm->w_fc2.eff_k()) : vm->merge_hidden;
-        x_floats = std::max({x_floats, size_t(N) * size_t(vm->in_hidden), size_t(out_r) * size_t(vm->out_hidden)});
-        h_floats = std::max({h_floats, size_t(N) * size_t(vm->in_hidden), size_t(out_r) * size_t(ld_m1)});
-        b1_floats = std::max(b1_floats, size_t(out_r) * size_t(std::max(ld_m2, vm->out_hidden)));
-        b2_floats = std::max(b2_floats, size_t(out_r) * size_t(std::max(ld_m1, vm->out_hidden)));
-        max_k = std::max({max_k, ld_m1, ld_m2});
-        note_vnorm(vm->norm);
-        note_vec(vm->fc1_b), note_vec(vm->fc2_b);
-        if (has_fc1 && has_fc2) note_lin(vm->w_fc1), note_lin(vm->w_fc2);
-        else if (has_fc2) note_lin(vm->w_fc2);
-        else if (has_fc1) note_lin(vm->w_fc1);
-      }
-    }
-    max_k = (max_k + 63) / 64 * 64;
+    for (const Block* blk : p->block)
+      if (const auto* st = std::get_if<VisionStemBlock>(blk); st && in->patch_dim != st->in_dim)
+        throw std::runtime_error("encode_vision: patch_dim mismatch (" + std::to_string(in->patch_dim) + " vs " +
+                                 std::to_string(st->in_dim) + ")");
+    const VisionArena sizes = size_vision_arena(p, N, patches);
+    const int merge_size = sizes.merge_size, max_k = sizes.max_k;
+    const size_t x_floats = sizes.x_floats, h_floats = sizes.h_floats, b1_floats = sizes.b1_floats,
+                 b2_floats = sizes.b2_floats;
+    const bool need_q8 = sizes.need_q8, need_a4 = sizes.need_a4;
+    const std::vector<const VisionVec*>& host_vecs = sizes.host_vecs;
+    const size_t disk_vec_bytes = sizes.disk_vec_bytes;
+    const std::vector<const VisionLin*>& host_lins = sizes.host_lins;
+    const bool any_disk_lins = sizes.any_disk_lins;
+    auto align256 = [](size_t b) { return VisionArena::align256(b); };
 
     // Precompute spatial coordinates and per-row grid dims on host (spatial-merge block order).
     std::vector<int32_t> coords_h, coords_w, row_gh, row_gw;
@@ -955,11 +997,8 @@ int encode_vision(flyx_plan* p, const flyx_vision_input* in, float* out_embeds, 
     }
 
     const size_t sc_bytes = scratch_bytes(N, max_k, need_q8, need_a4, false, need_a4);
-    const size_t base_bytes =
-        align256(x_floats * sizeof(float)) + align256(h_floats * sizeof(float)) +
-        align256(b1_floats * sizeof(float)) + align256(b2_floats * sizeof(float)) +
-        align256(size_t(4 * N + n_segs + 1) * sizeof(int32_t)) + align256(sc_bytes) + host_vec_bytes;
-    const size_t slot_stride = align256(max_stage_bytes);
+    const size_t base_bytes = sizes.base_bytes(N, n_segs);
+    const size_t slot_stride = sizes.slot_stride();
 
     // Acquire prefill_mu FIRST and declare all host/device buffers BEFORE event/stream/thread guards so reverse
     // destruction runs strictly in order on both normal return and exceptions:
@@ -1536,6 +1575,45 @@ int encode_vision(flyx_plan* p, const flyx_vision_input* in, float* out_embeds, 
     if (disk_io.th.joinable()) disk_io.th.join();
     if (disk_io.err) std::rethrow_exception(disk_io.err);
     if (out_rows) *out_rows = cur_rows;
+    return 0;
+  });
+}
+
+// The most patches of one image encode_vision encodes now without an allocation the device refuses: its arena in the
+// prefill workspace where that holds it (as encode_vision borrows it), else in free memory past the paging floor, and a
+// staging slot for its offloaded linears in what the workspace leaves past the arena, else in that free memory.
+// An allocation of its own takes whole pages of the device's allocation granularity (the driver maps no less, and on
+// Windows device_malloc's check of the slot sees the free memory the arena's pages left), so free memory is counted in
+// those pages.  Every adapter gives an image one attention segment (cu_seqlens {0, n}): one of more segments asks a few
+// bytes more, and one refused for them is measured again and encoded smaller (Engine::encode_image).
+int vision_room(flyx_plan* p, int32_t* out_patches) {
+  if (!p || p->phase != FLYX_PHASE_VISION) return fail("vision_room: not a vision plan");
+  if (!out_patches) return fail("vision_room: null output");
+  return guarded([&] {
+    flyx_bmodel* m = p->m;
+    const auto& stem = std::get<VisionStemBlock>(*p->block.front());
+    const int class_rows = stem.cls_token.present() ? 1 : 0;
+    size_t workspace = 0;
+    {
+      std::lock_guard<std::mutex> lock(m->prefill_mu);
+      if (m->prefill_va || !m->prefill_allocs.empty()) workspace = m->prefill_bytes;
+    }
+    const size_t spare = device_spare(kPagedFloor), gran = vmm_granularity();
+    auto pages = [&](size_t bytes) { return (bytes + gran - 1) / gran * gran; };
+    auto fits = [&](int patches) {
+      const int N = patches + class_rows;
+      const VisionArena arena = size_vision_arena(p, N, patches);
+      const size_t base = arena.base_bytes(N, 1), slot = arena.host_lins.empty() ? 0 : arena.slot_stride();
+      if (workspace >= base) return workspace - base >= slot || pages(slot) <= spare;
+      return pages(base) + pages(slot) <= spare;
+    };
+    int lo = 0, hi = p->max_rows;  // fits(lo); 0: none
+    while (lo < hi) {
+      const int mid = lo + (hi - lo + 1) / 2;
+      if (fits(mid)) lo = mid;
+      else hi = mid - 1;
+    }
+    *out_patches = lo;
     return 0;
   });
 }

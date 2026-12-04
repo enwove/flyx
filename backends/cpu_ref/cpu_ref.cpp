@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <deque>
@@ -69,6 +70,9 @@ struct RefModel {
   bool res16 = false;
   // Option profile=1: milliseconds by kind of node, printed when the model closes.
   bool profile = false;
+  // Option vision_room=N (tests): the encoder holds N patches of one image, as a GPU short of memory would, so a test
+  // caps an image without one (vision_room).  -1: no bound, its buffers being host memory.
+  int vision_room = -1;
   mutable std::unordered_map<std::string, double> profile_ms;
   mutable std::mutex mu;  // cache and profile_ms: sessions may run on several threads
 
@@ -1897,7 +1901,7 @@ int probe(flyx_device_info* out) {
   return 0;
 }
 
-// Backend options, "K=V,K=V": profile=0|1.
+// Backend options, "K=V,K=V": profile=0|1, vision_room=N.
 bool read_options(const char* options, RefModel* m) {
   const std::string all = options ? options : "";
   for (size_t at = 0; at < all.size();) {
@@ -1907,8 +1911,15 @@ bool read_options(const char* options, RefModel* m) {
     at = end + 1;
     if (kv == "profile=1" || kv == "profile=0") {
       m->profile = kv.back() == '1';
+    } else if (kv.rfind("vision_room=", 0) == 0) {
+      const std::string n = kv.substr(12);
+      if (n.empty() || n.size() > 9 || n.find_first_not_of("0123456789") != std::string::npos) {
+        fail("cpu_ref: vision_room takes a count of patches, not \"" + n + "\"");
+        return false;
+      }
+      m->vision_room = std::stoi(n);
     } else if (!kv.empty()) {
-      fail("cpu_ref: unknown option \"" + kv + "\" (it takes profile=0|1)");
+      fail("cpu_ref: unknown option \"" + kv + "\" (it takes profile=0|1, vision_room=N)");
       return false;
     }
   }
@@ -2767,6 +2778,15 @@ void run_vision_merge(const RefModel* M, const flyx_vision_merge_block& B, Visio
   vs->x = std::move(proj);
 }
 
+// The most patches of one image encode_vision encodes: any number (host memory), or the option vision_room's.
+int vision_room(flyx_plan* bp, int32_t* out_patches) {
+  RefPlan* p = as_p(bp);
+  if (!p || p->phase != FLYX_PHASE_VISION) return fail("vision_room: not a vision plan");
+  if (!out_patches) return fail("vision_room: null output");
+  *out_patches = p->m->vision_room >= 0 ? p->m->vision_room : INT32_MAX;
+  return 0;
+}
+
 int encode_vision(flyx_plan* bp, const flyx_vision_input* in, float* out_embeds, int32_t out_cap_rows,
                   int32_t* out_rows) {
   RefPlan* p = as_p(bp);
@@ -3252,6 +3272,7 @@ const flyx_backend_api kApi = {
     nullptr,  // qsa_fetch_rate: no host store
     nullptr,  // seq_limits: a pass is bounded by its plan's rows only
     nullptr,  // keep_lent_pages: it moves no pages
+    vision_room,
 };
 
 }  // namespace
