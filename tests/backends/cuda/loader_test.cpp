@@ -2512,6 +2512,28 @@ void router_f32_estimates() {
            " then " + std::to_string(bytes[1]) + " bytes)")
               .c_str());
 
+  // Estimate-only descriptions, no model opened or closed between them, one buffer recycled with one value changed
+  // (index 1): without the instance's promise each estimate reads the values again; with it, another instance's
+  // matrix at the same address is another key.  Before, the memo keyed on 64 sampled values beside the address, and
+  // index 1 is none of them: the second estimate reused the first's answer and missed the float copy.
+  for (const uint64_t second : {uint64_t(0), uint64_t(2)}) {
+    forget_f32_copies();
+    for (size_t i = 0; i < router.size(); ++i) router[i] = float(int(i % 7) - 3);
+    d.instance = second ? 1 : 0;
+    flyx_load_estimate first_est{};
+    require(estimate_load(&d, &opts, 0, 0, &first_est) == 0 && first_est.weights_bytes == bytes[0],
+            "an exact router: no float copy");
+    router[1] = 1.f / 3.f;
+    d.instance = second;
+    flyx_load_estimate second_est{};
+    require(estimate_load(&d, &opts, 0, 0, &second_est) == 0 && second_est.weights_bytes == bytes[1],
+            ("the same buffer, another description's values (instance " + std::to_string(second) +
+             "): the float copy counted (got " + std::to_string(second_est.weights_bytes) + ", want " +
+             std::to_string(bytes[1]) + ")")
+                .c_str());
+  }
+  d.instance = 0;
+
   // Failed open_model and close_model both flush the memo (forget_f32_copies): mutating an unsampled element
   // (index 1, outside the 64 evenly-spaced sample points of 1,024 elements) must be noticed after either call.
   const flyx_backend_api* api = flyx_backend_get_api();
