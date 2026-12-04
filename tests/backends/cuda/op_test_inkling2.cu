@@ -4170,8 +4170,9 @@ void test_inkling2_moe() {
       const Vec act_rounds = down(d_act_m, size_t(RM) * KM * IM);
       // Each against float64 on the same 8-bit rows (the reference rounds them first), within the GGML block SiTU's
       // tolerance (numerics.md: 1.5e-4 for high-scale random Q6_K).  On Q6_K the 64-row kernel's one float32 sum
-      // over K's 144 sub-blocks of 16 (each with its own float factor) meets terms of random int8 sub-scales that
-      // cancel: 8.6e-5 to 1.7e-4 of the largest activation over FLYX_OPS_SEED 0-3, against 3.7e-5 to 4.6e-5 for the
+      // over K's 72 groups (a group's two 16-value sums times their int8 sub-scales added in int32 first) meets terms
+      // of random sub-scales that cancel: 6.1e-5 to 1.5e-4 of the largest activation over FLYX_OPS_SEED 0-7 (5.6e-5
+      // to 1.7e-4 with a float32 step a sub-group; the down case below gains more), against 3.4e-5 to 5.8e-5 for the
       // 32 streams' tree, so it gets 3e-4 (numerics.md).
       {
         Vec gu_f64(size_t(EM) * 2 * IM * HM), gu(size_t(2) * IM), want(size_t(RM) * KM * IM);
@@ -4192,8 +4193,8 @@ void test_inkling2_moe() {
       }
       // The activations, not the down GEMM's sums, which cancel: a sequential sum over K's 72 groups and the 32
       // streams' tree differ by a few float32 steps on each (measured against float64: 2.1e-5 and 7.1e-6 of the
-      // largest activation on IQ3_XXS, 2.8e-5 and 1.3e-5 on Q4_K); on Q6_K they are up to 1.8e-4 apart in the runs
-      // measured, so it gets the 64-row kernel's float64 tolerance above.
+      // largest activation on IQ3_XXS, 2.8e-5 and 1.3e-5 on Q4_K); on Q6_K they are up to 1.3e-4 apart over
+      // FLYX_OPS_SEED 0-7, so it gets the 64-row kernel's float64 tolerance above.
       expect(std::string("moe multispan 2304x1152 gate|up moe_mmq vs moe_mmq=0 ") + gbt.name, act_mmq, act_rounds,
              gu_dt == FLYX_DT_GGML_Q6_K ? 3e-4 : 1e-4);
       moe_down(d_act_m, IM, wdn, deim, dewm, RM, KM, HM, IM, d_y_m, HM, false, &sm, TL);
@@ -4220,7 +4221,9 @@ void test_inkling2_moe() {
     // Down projections of 256-value blocks over many spans, as Qwen4-35B-A3B UD-Q4_K_XL's (Q5_K and Q6_K, I = 512):
     // K = I = 2304, nine whole spans (the gate|up cases above keep an IQ4_NL down: their I = 1152 ends in half a
     // span).  A pass of 19 rows against float64 on the pairs' 8-bit inputs and against the 16-row kernel (moe_mmq=0),
-    // the same bits again; a round of one row and of 8 keeps the rounds' bits, moe_mmq on or off.
+    // the same bits again; a round of one row and of 8 keeps the rounds' bits, moe_mmq on or off.  Measured over
+    // FLYX_OPS_SEED 0-7: the 64-row kernel within 2.8e-7 of the largest output on Q6_K (3.8e-7 with a float32 step a
+    // sub-group) and 5.1e-7 on Q5_K, the 16-row kernel within 1.8e-7; the bound is the GGML block down's 5e-5.
     {
       constexpr int ID = 2304, HD = 512;
       Vec ad = randv(size_t(RM) * KM * ID, 0.5);
