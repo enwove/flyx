@@ -42,6 +42,27 @@ prefetch_experts = 6
 # 5.165 / 5.131 / 5.166; 4 rows: 6.845 / 6.769 / 6.673 / 6.660 / 6.698; 8 rows: 9.121 / 8.943 / 8.891 / 8.889 /
 # 8.948.
 ahead_blocks = 8
+# A wide round's rows (17 to 64: one session's given rows, or several sessions' together) on Inkling-2-Mini NVFP4's
+# Q8_0 projections, 2026-12-04, RTX 5090 32 GB, driver 595.112.07, 600 W, us.  The GEMMs on packed weights with 8-bit
+# inputs, 32 rows a launch and then the rest against 16 rows a launch (`cuda_bench group Q8_0 2304
+# 6528:0,24:0,1024:1,1024:2 ROWS`, `cuda_bench round Q8_0 SHAPE ROWS`): the attention's group at 24 / 32 / 48 rows 26.7
+# / 27.6 / 41.4 against 29.7 / 31.1 / 44.9; 6528x2304 15.4 / 15.9 / 26.2 against 23.0 / 24.7 / 35.2; 2304x3072 9.1 /
+# 9.7 / 16.3 against 13.6 / 14.8 / 21.5; the head 201024x2304 399 / 404 / 759 against 729 / 711 / 1,075.  A table's
+# own rows, which no table inherits (the RTX 5070's says none), though this table also serves the sm_120 GPUs without
+# one of their own.
+blocks_round_wide = 32
+# The relative attention's blocks a row and KV head in a wide round: as many as three waves of the 340 blocks that
+# run at once hold, 5 at least (5 from 22 rows on), and no block of the grid beyond them.  `cuda_bench relround
+# POSITION 12 200 L1C3,L1C4,L1C5,L1C6 all KV 8` (8 sequences) against the same with `FLYX_BENCH_TUNING=rtx5070` (this
+# table's rules without the two keys: the rule of a round of 16 rows), us a visit of a sliding-window layer at
+# position 500 / of a global layer at position 2000, 2026-12-04, driver 595.112.07, binary16 K/V: 24 rows 30.7 / 83.9
+# against 35.4 / 84.9; 32 rows 39.2 / 109.3 against 45.2 / 124.0; 40 rows 48.1 / 135.6 against 56.4 / 137.7 (3
+# blocks: 46.3 / 135.8); 48 rows 59.4 / 162.8 against 66.3 / 185.4 (3 blocks: 58.6 / 171.9).  FP8 K/V, a
+# sliding-window layer at position 500: 24 rows 32.9 against 37.8, 32 rows 42.3 against 48.7, 48 rows 64.0 against
+# 71.6.  At positions 2000 and 8000 a sliding-window layer is 5 to 9% faster than by the rule of 16 rows and a
+# global layer 0 to 12%, with either cache.  A table's own values as well.
+rel_round_wide_waves = 3
+rel_round_wide_least = 5
 
 # Inkling-2-Mini's relative-position attention in prompt passes (24 query heads over 8 KV heads, head dim 128): a head
 # a block.  `cuda_bench tune rel_flash`, 2026-12-03, RTX 5090 32 GB, driver 595.112.07, a sliding-window pass of 4096

@@ -2261,6 +2261,8 @@ void tuning_ahead_blocks() {
   // The rows a launch of a wide round's packed GEMMs takes on a GPU: its table's own blocks_round_wide, else 16.
   require(gemm_tuning_round_wide(gemm_tuning_named("rtxpro6000")) == kRoundWideRows &&
               gemm_tuning_round_wide(gemm_tuning_named("rtxpro6000ws")) == 16 &&
+              gemm_tuning_round_wide(gemm_tuning_named("rtx5090")) == kRoundWideRows &&
+              gemm_tuning_round_wide(gemm_tuning_named("rtx5070")) == 16 &&
               gemm_tuning_round_wide(gemm_tuning_named("h100sxm")) == 16 && gemm_tuning_round_wide(-1) == 16,
           "the tables' rows a launch of a wide round takes");
   // The waves of blocks a wide round's relative attention launch takes and the least it gives a row and KV head.
@@ -2268,6 +2270,9 @@ void tuning_ahead_blocks() {
               gemm_tuning_rel_round_wide_least(gemm_tuning_named("rtxpro6000")) == 4 &&
               gemm_tuning_rel_round_wide_waves(gemm_tuning_named("rtxpro6000ws")) == 0 &&
               gemm_tuning_rel_round_wide_least(gemm_tuning_named("rtxpro6000ws")) == 1 &&
+              gemm_tuning_rel_round_wide_waves(gemm_tuning_named("rtx5090")) == 3 &&
+              gemm_tuning_rel_round_wide_least(gemm_tuning_named("rtx5090")) == 5 &&
+              gemm_tuning_rel_round_wide_waves(gemm_tuning_named("rtx5070")) == 0 &&
               gemm_tuning_rel_round_wide_waves(gemm_tuning_named("h100sxm")) == 0 &&
               gemm_tuning_rel_round_wide_waves(-1) == 0 && gemm_tuning_rel_round_wide_least(-1) == 1,
           "the tables' blocks of a wide round's relative attention");
