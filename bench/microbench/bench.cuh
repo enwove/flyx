@@ -80,21 +80,12 @@ inline Launch BL(cudaStream_t st) { return Launch{st, &g_bench_scratch, &g_bench
 // The most rows of a wide round the benchmarks take (several sequences' rows together, or one sequence's given
 // drafts; the engine's most: FLYX_MAX_WIDE_ROWS).
 constexpr int kWideBenchRows = 48;
-// The scratch whose rows staged in 8 bits are `s`'s from row `row0` on (rows of K values, a round's layout, one
-// row after the other): what a launch on 1..16 of a wide round's rows takes.
-inline Scratch rows_from(const Scratch& s, size_t row0, int K) {
-  const size_t at = row0 * size_t(K);
-  Scratch g = s;
-  g.q8 = s.q8 + at;
-  g.q8_scale = s.q8_scale + at / 32;
-  g.q8_sums = s.q8_sums + at / 16;
-  g.q8_round_cap = s.q8_round_cap - at;
-  return g;
-}
-// A scratch of its own (in *mem, for cudaFree) whose rounds stage up to `values` values in 8 bits, K up to k_max.
+// A scratch of its own (in *mem, for cudaFree) whose rounds stage up to `values` values in 8 bits, K up to k_max,
+// and hold the partial sums of a wide round's launch (kRoundWideRows rows).
 inline Scratch round_scratch(size_t values, int k_max, void** mem) {
   ScratchRoom room;
   room.round_q8 = values;
+  room.wide_rows = kRoundWideRows;
   const size_t bytes = scratch_bytes(16, k_max, true, false, true, true, kPlanesStaged, room);
   CK(cudaMalloc(mem, bytes));
   CK(cudaMemset(*mem, 0, bytes));  // the tiles' counters start at zero
