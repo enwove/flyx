@@ -234,6 +234,11 @@ class Chat {
   // one with a thinking effort and no enable_thinking is given the effort of thinking switched off.  The request's
   // own variables (ChatOptions::kwargs) come before these.
   virtual ojson option_variables(const ChatOptions& opt) const { return ojson::object(); }
+  // The name a template reads an assistant turn's thinking by, where it has one of its own: gpt-oss's harmony template
+  // reads `thinking`, and renders it as the analysis message before the turn's tool calls (the chain of thought a
+  // turn keeps between its calls).  It refuses content beside thinking in a turn with tool calls, so such a turn's
+  // content stays out, as llama.cpp's handler leaves it out.  Null: transformers' reasoning_content alone.
+  virtual const char* thinking_key() const { return nullptr; }
   // Called once at load with the generation prompt rendered when enable_thinking is false (where the template
   // renders it), so a format can tell compact thinking tags (<think></think>) from newline-separated ones.
   virtual void observe_no_think_prompt(std::string_view generation_prompt) {}

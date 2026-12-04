@@ -133,6 +133,8 @@ class Chat : public interfaces::Chat {
     return ojson::object();
   }
 
+  const char* thinking_key() const override { return harmony_ ? "thinking" : nullptr; }
+
   void observe_no_think_prompt(std::string_view gen) override {
     if (!family_ && !inkling2_ && syntax_.thinking && gen.ends_with("<think></think>")) syntax_.compact_think = true;
   }
