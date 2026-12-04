@@ -2961,6 +2961,7 @@ void qsa_probe_cache(const std::string& model) {
 
 void request_plans_recovery(const std::string& model, flyx_backend_api* delegated);
 void request_plans_link_rate(const std::string& model, flyx_backend_api* delegated);
+void request_plans_host_short(const std::string& model, flyx_backend_api* delegated);
 
 void cost_fit_splits(const std::string& model, flyx_backend_api* delegated) {
   auto* facts_before = delegated->plan_facts;
@@ -3506,6 +3507,7 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
   }
   request_plans_recovery(model, delegated);
   request_plans_link_rate(model, delegated);
+  request_plans_host_short(model, delegated);
   delegated->set_expert_residency = nullptr;
 }
 
@@ -4143,6 +4145,81 @@ void request_plans_recovery(const std::string& model, flyx_backend_api* delegate
     check(!pinned.plan_dynamic() && pinned.plan_dynamic_off() == "--gpu-experts gives the split",
           "--gpu-experts: the load's plan throughout");
   }
+}
+
+// A move down that the host stops part way (FLYX_ERR_OOM after the first page: on Windows the pinned budget, which the
+// sessions' checkpoints share): undone, and no split as small chosen again from there, for any session and whatever
+// the device has free, until the sessions hold less host memory.  Before, a refusal short of room blocked only moves up
+// with the device's room as it was, so each new request on Qwen4-35B UD-Q5_K_XL beside another session moved pages
+// down and back again (292, 160, then 80 pages, 0.2 to 0.6 s each).
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__)
+__attribute__((noinline))
+#endif
+void request_plans_host_short(const std::string& model, flyx_backend_api* delegated) {
+  (void)delegated;
+  std::string err;
+  request_plans_setup();
+  g_session_host_bytes = 16ull << 20;  // every session's checkpoints in host memory
+  g_free_vram += 1024 * g_seq_per_ctx_bytes + (64ull << 20);  // two full-context sessions planned
+  Engine u;
+  if (!u.load(model, request_plans_options(""), &err, 2)) return check(false, "host-short shrink: load: " + err);
+  Session us(&u);
+  auto other = std::make_unique<Session>(&u);
+  if (!us.init(&err) || !other->init(&err)) return check(false, "host-short shrink: sessions: " + err);
+  const int at = u.plan_facts(us.plan()).experts;
+  Engine::PlanQuery sq;
+  sq.prompt = 24;
+  sq.expected_length = 32;
+  auto point = [&](const Session& s, int experts) {
+    const Engine::PlanEstimate e = u.plan_estimate(sq, s.plan());
+    return plan::PlanPoint{experts, e.device_positions, e.copies_host, e.strata_from, e.rows};
+  };
+  // One expert a layer down, its first page out and the host short of the next: back at the split it left.
+  auto move_down = [&](const std::string& what) {
+    Engine::PlanEstimate down = u.plan_estimate(sq, us.plan());
+    down.experts = at - 1;
+    down.request_ms = 1e300;
+    g_partial_shrink = true;
+    Engine::PlanChange c;
+    u.plan_move(us, down, {}, "test: " + what, &c);
+    const bool stopped = !g_partial_shrink;
+    g_partial_shrink = false;
+    const bool back = u.plan_facts(us.plan()).experts == at &&
+                      std::all_of(g_layer_experts.begin(), g_layer_experts.end(), [&](int n) { return n == at; });
+    check(at >= 2 && stopped && c.epoch == 0 && us.seq() && back &&
+              c.why.find("short of room part way (set_expert_residency: out of host memory") != std::string::npos,
+          "host-short shrink, " + what + ": stopped part way and undone, back at " + std::to_string(at) +
+              " experts a layer (" + c.why + ")");
+  };
+  move_down("two sessions");
+  const bool same = u.plan_refused(us.plan(), point(us, at - 1));
+  const bool fewer = u.plan_refused(us.plan(), point(us, at - 2));
+  const bool more = u.plan_refused(us.plan(), point(us, at + 1));
+  const bool beside = u.plan_refused(other->plan(), point(*other, at - 1));
+  check(same && fewer && !more && beside,
+        "host-short shrink: no split as small chosen again from there (" + std::to_string(at - 1) + ": " +
+            (same ? "refused" : "chosen") + ", " + std::to_string(at - 2) + ": " + (fewer ? "refused" : "chosen") +
+            ", the other session's " + (beside ? "refused" : "chosen") + "), a move up still chosen (" +
+            (more ? "refused" : "chosen") + ")");
+  // The other session gone (its host memory given back): the move down is asked again.
+  const uint64_t host_with_two = u.host_in_use();
+  other.reset();
+  check(u.host_in_use() < host_with_two && !u.plan_refused(us.plan(), point(us, at - 1)),
+        "host-short shrink: a session gone, its host memory back (" + std::to_string(host_with_two >> 20) + " -> " +
+            std::to_string(u.host_in_use() >> 20) + " MiB), the move down asked again");
+  // Refused again with one session, then a new session beside it: its device room (another lease) does not make the
+  // move down worth trying again, nor does the session asking.
+  move_down("one session");
+  const uint64_t free_with_one = u.ledger().available();
+  Session third(&u);
+  if (!third.init(&err)) return check(false, "host-short shrink: a new session: " + err);
+  const uint64_t free_with_two = u.ledger().available();
+  check(free_with_two + (256ull << 20) < free_with_one && u.plan_refused(us.plan(), point(us, at - 1)) &&
+            u.plan_refused(third.plan(), point(third, at - 1)),
+        "host-short shrink: a new session (the device's free memory " + std::to_string(free_with_one >> 20) + " -> " +
+            std::to_string(free_with_two >> 20) + " MiB) still finds the move down refused, for either session");
 }
 
 void request_plans_link_rate(const std::string& model, flyx_backend_api* delegated) {

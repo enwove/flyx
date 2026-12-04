@@ -32,6 +32,7 @@
 #include "core/os/os.h"
 #include "core/plan/budget.h"
 #include "core/speculation/calibrate.h"
+#include "models/model.h"
 #include "models/qwen4exp/qwen4exp.h"
 
 extern "C" const flyx_backend_api* flyx_backend_get_api(void);
@@ -48,6 +49,25 @@ cudaError_t stream_error = cudaSuccess;
 int event_calls = 0;
 int event_fail_at = 0;  // 1-indexed call to fail (0 = none)
 cudaError_t event_error = cudaSuccess;
+// A session's host arena (flyx_seq::host_arena_alloc): the driver's mapped allocation, 1-indexed call to refuse (0 =
+// none), returning the memory it made too where `host_alloc_partial` (left: what the arena must free); and the pages
+// of its own registered, calls [from, from + count) refused (the addresses those were given in `register_refused`,
+// the one registered in `registered`); the device's address of the registered pages, another than the host's where
+// `device_pointer_moved`; and whether the device reads registered pages at the host's address, the device's own answer
+// unless `registered_at_host_forced` is 0 or 1.  A refusal leaves its error as the runtime's last, as a driver's does.
+int host_alloc_calls = 0;
+int host_alloc_fail_at = 0;
+cudaError_t host_alloc_error = cudaSuccess;
+bool host_alloc_partial = false;
+void* host_alloc_left = nullptr;
+int register_calls = 0;
+int register_fail_from = 0, register_fail_count = 0;
+cudaError_t register_error = cudaSuccess;
+std::vector<void*> register_refused;
+void* registered = nullptr;
+int device_pointer_calls = 0;
+bool device_pointer_moved = false;
+int registered_at_host_forced = -1;
 
 void reset_resource_faults() {
   stream_calls = 0;
@@ -56,6 +76,42 @@ void reset_resource_faults() {
   event_calls = 0;
   event_fail_at = 0;
   event_error = cudaSuccess;
+  host_alloc_calls = 0;
+  host_alloc_fail_at = 0;
+  host_alloc_error = cudaSuccess;
+  host_alloc_partial = false;
+  host_alloc_left = nullptr;
+  register_calls = 0;
+  register_fail_from = register_fail_count = 0;
+  register_error = cudaSuccess;
+  register_refused.clear();
+  registered = nullptr;
+  device_pointer_calls = 0;
+  device_pointer_moved = false;
+  registered_at_host_forced = -1;
+}
+
+// Whether this device reads registered pages at the host's address (cudaDevAttrCanUseHostPointerForRegisteredMem: 1 on
+// Linux, 0 on Windows' WDDM driver): where it does not, a session's arena takes no pages of its own.
+bool device_reads_registered_at_host() {
+  int device = 0, yes = 0;
+  return cudaGetDevice(&device) == cudaSuccess &&
+         cudaDeviceGetAttribute(&yes, cudaDevAttrCanUseHostPointerForRegisteredMem, device) == cudaSuccess && yes;
+}
+
+// An error the runtime keeps as its last, as a refused driver call leaves one (cudaHostUnregister of memory never
+// registered: cudaErrorHostMemoryNotRegistered).
+void leave_last_error() {
+  static int never_registered = 0;
+  (void)cudaHostUnregister(&never_registered);
+}
+
+// Memory the CUDA runtime does not know (freed, or never page-locked).
+bool unknown_to_cuda(const void* p) {
+  cudaPointerAttributes a{};
+  const cudaError_t e = cudaPointerGetAttributes(&a, p);
+  (void)cudaGetLastError();
+  return e != cudaSuccess || a.type == cudaMemoryTypeUnregistered;
 }
 
 void require(bool ok, const char* what) {
@@ -4065,6 +4121,103 @@ void resource_oom_and_retry() {
   require(warm_rc == FLYX_ERR_OOM, "warm_rounds propagates seq_new stream OOM as FLYX_ERR_OOM");
   reset_resource_faults();
   require(spec::warm_rounds(api, m, pf, 16, rounds, prompt, 0) == 0, "warm_rounds succeeds on retry");
+
+  // A session's host arena refused by the driver (flyx_seq::host_arena_alloc).  Before, a refused mapped allocation
+  // ("out of memory" in the load's session) was followed by "resource already mapped" in the next session's (v0.3.0's
+  // re-release, Windows): no request could make a session after it.  Baseline: one mapped allocation, none registered.
+  reset_resource_faults();
+  require(api->seq_new_in(m, &layout, &seq) == 0 && seq != nullptr && host_alloc_calls == 1 && register_calls == 0,
+          "a sequence's host arena: one mapped host allocation, no pages registered");
+  api->seq_free(seq);
+  seq = nullptr;
+  // Refused as already mapped, leaving memory and its error behind: that memory freed, the error cleared, the arena
+  // pages of its own, registered, where the device reads them at the host's address; the sequence's prefill and rounds
+  // read and write it (warm_rounds).  Where the device does not (Windows' WDDM driver), no pages registered: the
+  // sequence refused, saying so.
+  const bool reads_registered = device_reads_registered_at_host();
+  std::printf("cuda_loader_test: this device reads registered pages at the host's address: %s\n",
+              reads_registered ? "yes" : "no");
+  reset_resource_faults();
+  host_alloc_fail_at = 1;
+  host_alloc_error = cudaErrorAlreadyMapped;
+  host_alloc_partial = true;
+  const int warm_mapped = spec::warm_rounds(api, m, pf, 16, rounds, prompt, 0);
+  if (reads_registered) {
+    require(warm_mapped == 0 && host_alloc_calls == 1 && register_calls == 1 && device_pointer_calls == 1 &&
+                registered != nullptr && cudaPeekAtLastError() == cudaSuccess,
+            "an arena refused as already mapped: pages of its own registered, rounds run, no error left behind");
+    require(unknown_to_cuda(registered), "the registered pages freed with the sequence");
+  } else {
+    const std::string why = api->last_error();
+    require(warm_mapped == -1 && host_alloc_calls == 1 && register_calls == 0 && cudaPeekAtLastError() == cudaSuccess &&
+                why.find("not tried: the device reads registered pages at another address") != std::string::npos,
+            ("an arena refused as already mapped on a device that reads registered pages elsewhere: none registered, "
+             "the sequence refused saying so (" + why + ")")
+                .c_str());
+  }
+  require(host_alloc_left != nullptr && unknown_to_cuda(host_alloc_left), "the refused call's memory freed");
+  // Both refused for want of memory: the sequence refused (-1: host memory, not the device's), saying what was refused,
+  // with nothing left behind; the next sequence is made as before, in the driver's allocation.
+  reset_resource_faults();
+  host_alloc_fail_at = 1;
+  host_alloc_error = cudaErrorMemoryAllocation;
+  host_alloc_partial = true;
+  register_fail_from = 1;
+  register_fail_count = 8;
+  register_error = cudaErrorMemoryAllocation;
+  flyx_seq* refused = reinterpret_cast<flyx_seq*>(uintptr_t(0x1));
+  const int refused_rc = api->seq_new_in(m, &layout, &refused);
+  const std::string refused_why = api->last_error();
+  require(refused_rc == -1 && refused == nullptr && register_calls == (reads_registered ? 1 : 0) &&
+              cudaPeekAtLastError() == cudaSuccess &&
+              refused_why.find("page-locked host memory") != std::string::npos &&
+              refused_why.find("refused") != std::string::npos && unknown_to_cuda(host_alloc_left),
+          ("an arena refused twice for want of memory: the sequence refused, saying so, nothing left behind (" +
+           refused_why + ")")
+              .c_str());
+  reset_resource_faults();
+  require(api->seq_new_in(m, &layout, &seq) == 0 && seq != nullptr && host_alloc_calls == 1 && register_calls == 0,
+          "after a refused arena, the next sequence's is the driver's allocation again");
+  api->seq_free(seq);
+  seq = nullptr;
+  // The pages' address refused too: set aside, the next pages elsewhere.
+  if (reads_registered) {
+    reset_resource_faults();
+    host_alloc_fail_at = 1;
+    host_alloc_error = cudaErrorAlreadyMapped;
+    register_fail_from = 1;
+    register_fail_count = 1;
+    register_error = cudaErrorAlreadyMapped;
+    require(api->seq_new_in(m, &layout, &seq) == 0 && seq != nullptr && register_calls == 2 &&
+                register_refused.size() == 1 && registered != nullptr && registered != register_refused[0],
+            "pages at an address refused: the arena registered at another");
+    api->seq_free(seq);
+    seq = nullptr;
+  }
+  // Registered pages the device gives another address than the host's (told so by the attribute, or not): kernels read
+  // the arena at the host's, so the pages are unregistered, freed and refused, not used.  The attribute said yes here,
+  // and the device's address moved (a device that reads them at the host's) or not (one that does not: the real
+  // driver's own other address).
+  reset_resource_faults();
+  host_alloc_fail_at = 1;
+  host_alloc_error = cudaErrorMemoryAllocation;
+  registered_at_host_forced = 1;
+  device_pointer_moved = reads_registered;
+  refused = reinterpret_cast<flyx_seq*>(uintptr_t(0x1));
+  const int moved_rc = api->seq_new_in(m, &layout, &refused);
+  const std::string moved_why = api->last_error();
+  require(moved_rc == -1 && refused == nullptr && register_calls == 1 && device_pointer_calls == 1 &&
+              registered != nullptr && unknown_to_cuda(registered) && cudaPeekAtLastError() == cudaSuccess &&
+              moved_why.find("another address") != std::string::npos,
+          ("registered pages the device reads at another address: unregistered, freed, the sequence refused (" +
+           moved_why + ")")
+              .c_str());
+  reset_resource_faults();
+  require(api->seq_new_in(m, &layout, &seq) == 0 && seq != nullptr && host_alloc_calls == 1 && register_calls == 0,
+          "after that refusal, the next sequence's arena is the driver's allocation again");
+  api->seq_free(seq);
+  seq = nullptr;
+  reset_resource_faults();
   api->plan_free(rd);
   api->plan_free(pf);
 
@@ -4090,6 +4243,106 @@ void resource_oom_and_retry() {
           "broken context overrides open_model stream OOM with FLYX_ERR_DEVICE");
   device_lost_for_test(-1);
   reset_resource_faults();
+}
+
+// A session's host arena in pages of its own, registered (flyx_seq::host_arena_alloc's fallback), as kernels read it:
+// at its host address.  Every K/V position and every low-bit copy in host memory (FLYX_KV_STRATA, no device positions,
+// every copy hosted: their codes and grids carved from the arena), the copies staged by DMA (the default) and by the
+// stage kernel reading them in place (stage_dma=0).  A prompt's prefill and plain decoding's rounds give the tokens of
+// the same session in the driver's mapped allocation, and the pages are unregistered and freed with the sequence.
+// Where the device reads registered pages at another address (Windows' WDDM driver), the session is refused instead,
+// saying so, with nothing left behind, and the next one, in the driver's allocation, gives those tokens.
+void host_arena_hosted(const char* path) {
+  struct Guard {
+    ~Guard() { reset_resource_faults(); }
+  } guard;
+  ModelFile file;
+  std::string err;
+  require(file.open(path, &err), err.c_str());
+  const auto model = models::open(file, interfaces::ModelOptions{}, &err);
+  require(model != nullptr, err.c_str());
+  const flyx_model_desc& d = model->desc();
+  const flyx_backend_api* api = flyx_backend_get_api();
+  constexpr int kCtx = 1024, kRows = 128, kPrompt = 300, kRounds = 24;
+  const flyx_seq_layout layout{kCtx, 0, FLYX_KV_STRATA, 0, 1 << 20, FLYX_STRATA_INHERIT};
+  std::vector<int32_t> prompt(kPrompt);
+  for (int i = 0; i < kPrompt; ++i) prompt[size_t(i)] = (i * 7 + 3) % std::min(d.vocab, 300);
+  const bool reads_registered = device_reads_registered_at_host();
+  std::printf("cuda_loader_test host-arena-hosted: %s\n",
+              reads_registered ? "registered pages read in place (the device reads them at the host's address)"
+                               : "this device reads registered pages elsewhere: the session refused, the next one run");
+  for (const char* options : {"", "stage_dma=0"}) {
+    const std::string label = std::string("hosted copies, ") + (*options ? options : "the default staging");
+    flyx_open_options opts{};
+    opts.options = options;
+    flyx_bmodel* m = nullptr;
+    require(api->open(&d, &opts, &m) == 0 && m != nullptr, (label + ": open: " + api->last_error()).c_str());
+    flyx_seq_size size{};
+    require(api->seq_size(m, &layout, &size) == 0 && size.copies > 0 && size.device_positions == 0 && size.host > 0,
+            (label + ": every position and copy of the session in host memory").c_str());
+    const auto pre = model->prefill_program();
+    const flyx_program pp{FLYX_PHASE_PREFILL, 0, kRows, int32_t(pre.size()), pre.data()};
+    const auto rnd = model->round_program(0, -1, false);
+    const flyx_program rp{FLYX_PHASE_ROUND, 0, 1, int32_t(rnd.size()), rnd.data()};
+    flyx_plan *pf = nullptr, *rd = nullptr;
+    require(api->lower(m, &pp, &pf) == 0 && api->lower(m, &rp, &rd) == 0,
+            (label + ": lower: " + api->last_error()).c_str());
+    auto decode = [&]() {
+      flyx_seq* seq = nullptr;
+      require(api->seq_new_in(m, &layout, &seq) == 0 && seq != nullptr,
+              (label + ": seq_new_in: " + api->last_error()).c_str());
+      flyx_gen_params gen{};
+      gen.top_p = 1.f;
+      gen.limit = kCtx;
+      std::vector<int32_t> out;
+      flyx_round_result r{};
+      bool ok = true;
+      for (int at = 0; ok && at < kPrompt; at += kRows) {
+        const int len = std::min(kRows, kPrompt - at);
+        ok = api->prefill(pf, seq, prompt.data() + at, len, at + len == kPrompt ? &gen : nullptr) == 0;
+      }
+      ok = ok && api->read(seq, &r) == 0 && r.n_tokens == 1;
+      if (ok) out.push_back(r.tokens[0]);
+      for (int i = 0; ok && i < kRounds; ++i) {
+        ok = api->launch(rd, seq, &gen) == 0 && api->read(seq, &r) == 0 && r.n_tokens == 1;
+        if (ok) out.push_back(r.tokens[0]);
+      }
+      const std::string why = ok ? "" : api->last_error();
+      api->seq_free(seq);
+      require(ok, (label + ": prefill and rounds: " + why).c_str());
+      return out;
+    };
+    reset_resource_faults();
+    const auto want = decode();
+    require(host_alloc_calls == 1 && register_calls == 0, (label + ": the reference in the driver's allocation").c_str());
+    reset_resource_faults();
+    host_alloc_fail_at = 1;
+    host_alloc_error = cudaErrorAlreadyMapped;
+    host_alloc_partial = true;
+    if (reads_registered) {
+      const auto got = decode();
+      require(host_alloc_calls == 1 && register_calls == 1 && device_pointer_calls == 1 && registered != nullptr &&
+                  unknown_to_cuda(registered) && unknown_to_cuda(host_alloc_left) &&
+                  cudaPeekAtLastError() == cudaSuccess,
+              (label + ": the arena in registered pages, freed with the sequence").c_str());
+      require(got.size() == size_t(kRounds + 1) && got == want,
+              (label + ": the tokens of the driver's allocation from registered pages").c_str());
+    } else {
+      flyx_seq* refused = reinterpret_cast<flyx_seq*>(uintptr_t(0x1));
+      const int rc = api->seq_new_in(m, &layout, &refused);
+      const std::string why = api->last_error();
+      require(rc == -1 && refused == nullptr && register_calls == 0 && unknown_to_cuda(host_alloc_left) &&
+                  cudaPeekAtLastError() == cudaSuccess && why.find("another address") != std::string::npos,
+              (label + ": refused, saying the device reads registered pages elsewhere (" + why + ")").c_str());
+      reset_resource_faults();
+      const auto got = decode();
+      require(host_alloc_calls == 1 && register_calls == 0 && got == want,
+              (label + ": the next session in the driver's allocation, the reference's tokens").c_str());
+    }
+    api->plan_free(rd);
+    api->plan_free(pf);
+    api->close(m);
+  }
 }
 
 void plan_facts_static_key_and_cache() {
@@ -6519,6 +6772,40 @@ cudaError_t test_cuda_event_create(cudaEvent_t* out, unsigned flags) {
   if (event_fail_at > 0 && event_calls == event_fail_at) return event_error;
   return cudaEventCreateWithFlags(out, flags);
 }
+
+cudaError_t test_cuda_host_alloc(void** out, size_t bytes, unsigned flags) {
+  ++host_alloc_calls;
+  if (host_alloc_fail_at > 0 && host_alloc_calls == host_alloc_fail_at) {
+    if (host_alloc_partial && cudaHostAlloc(out, bytes, flags) == cudaSuccess) host_alloc_left = *out;
+    leave_last_error();
+    return host_alloc_error;
+  }
+  return cudaHostAlloc(out, bytes, flags);
+}
+
+cudaError_t test_cuda_host_register(void* p, size_t bytes, unsigned flags) {
+  ++register_calls;
+  if (register_calls >= register_fail_from && register_calls < register_fail_from + register_fail_count) {
+    register_refused.push_back(p);
+    leave_last_error();
+    return register_error;
+  }
+  const cudaError_t e = cudaHostRegister(p, bytes, flags);
+  if (e == cudaSuccess) registered = p;
+  return e;
+}
+
+cudaError_t test_cuda_registered_at_host_address(int* yes, int device) {
+  if (registered_at_host_forced >= 0) return *yes = registered_at_host_forced, cudaSuccess;
+  return cudaDeviceGetAttribute(yes, cudaDevAttrCanUseHostPointerForRegisteredMem, device);
+}
+
+cudaError_t test_cuda_host_device_pointer(void** out, void* p) {
+  ++device_pointer_calls;
+  const cudaError_t e = cudaHostGetDevicePointer(out, p, 0);
+  if (e == cudaSuccess && device_pointer_moved) *out = static_cast<unsigned char*>(*out) + (64u << 10);
+  return e;
+}
 }  // namespace flyx::cuda
 
 int main(int argc, char** argv) {
@@ -6527,6 +6814,16 @@ int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "sticky") return sticky_main();
     if (argc > 1 && std::string(argv[1]) == "probe-refused") return probe_refused_main();
     if (argc > 1 && std::string(argv[1]) == "probe-retry") return probe_retry_main();
+    if (argc == 3 && std::string(argv[1]) == "host-arena-hosted") {
+      host_arena_hosted(argv[2]);
+      std::printf("cuda_loader_test host-arena-hosted: ok\n");
+      return 0;
+    }
+    if (argc > 1 && std::string(argv[1]) == "resource-retry") {
+      resource_oom_and_retry();
+      std::printf("cuda_loader_test resource-retry: ok\n");
+      return 0;
+    }
     if (argc > 1 && (std::string_view(argv[1]) == "stream-hc" || std::string_view(argv[1]) == "stream-indexer")) {
       qwen4_stream_estimate(std::string_view(argv[1]) == "stream-hc");
       return 0;

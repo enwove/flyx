@@ -242,6 +242,7 @@ class Scheduler {
   mutable std::shared_mutex engine_mu_;
   std::shared_ptr<Telemetry> telemetry_;
   double load_s_ = 0;   // the last load took
+  std::string unreserved_;  // ModelInfo::unreserved: the last load's
   std::atomic<int> ctx_{0};  // the loaded engine's context (eo_'s, or the longest that fit)
   // Before prefix_cache_: the snapshots outlive the prefix cache and the engine (a reload of the same model reads
   // them).

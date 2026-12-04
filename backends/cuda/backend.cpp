@@ -59,6 +59,10 @@ size_t test_device_spare(size_t spare);  // what device_spare reports, given wha
 cudaError_t test_cuda_malloc(void** ptr, size_t bytes);
 cudaError_t test_cuda_stream_create(cudaStream_t* out, unsigned flags, int priority, bool with_priority);
 cudaError_t test_cuda_event_create(cudaEvent_t* out, unsigned flags);
+cudaError_t test_cuda_host_alloc(void** out, size_t bytes, unsigned flags);
+cudaError_t test_cuda_host_register(void* p, size_t bytes, unsigned flags);
+cudaError_t test_cuda_host_device_pointer(void** out, void* p);
+cudaError_t test_cuda_registered_at_host_address(int* yes, int device);
 #endif
 
 cudaError_t create_stream_flags(cudaStream_t* out, unsigned flags) {
@@ -82,6 +86,41 @@ cudaError_t create_event_flags(cudaEvent_t* out, unsigned flags) {
   return test_cuda_event_create(out, flags);
 #else
   return cudaEventCreateWithFlags(out, flags);
+#endif
+}
+
+cudaError_t host_alloc_mapped(void** out, size_t bytes) {
+#ifdef FLYX_TEST_DEVICE_ALLOC
+  return test_cuda_host_alloc(out, bytes, cudaHostAllocMapped);
+#else
+  return cudaHostAlloc(out, bytes, cudaHostAllocMapped);
+#endif
+}
+
+cudaError_t host_register_mapped(void* p, size_t bytes) {
+#ifdef FLYX_TEST_DEVICE_ALLOC
+  return test_cuda_host_register(p, bytes, cudaHostRegisterMapped);
+#else
+  return cudaHostRegister(p, bytes, cudaHostRegisterMapped);
+#endif
+}
+
+cudaError_t host_device_pointer(void** out, void* p) {
+#ifdef FLYX_TEST_DEVICE_ALLOC
+  return test_cuda_host_device_pointer(out, p);
+#else
+  return cudaHostGetDevicePointer(out, p, 0);
+#endif
+}
+
+cudaError_t registered_at_host_address(int* yes) {
+  *yes = 0;
+  int device = 0;
+  if (const cudaError_t e = cudaGetDevice(&device); e != cudaSuccess) return e;
+#ifdef FLYX_TEST_DEVICE_ALLOC
+  return test_cuda_registered_at_host_address(yes, device);
+#else
+  return cudaDeviceGetAttribute(yes, cudaDevAttrCanUseHostPointerForRegisteredMem, device);
 #endif
 }
 

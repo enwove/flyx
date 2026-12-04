@@ -71,6 +71,9 @@ struct ModelInfo {
   plan::HostKeepProfile host_keep_profile;  // the load's measured host keep profile (what the next load's room reads)
   double load_s = 0;
   std::vector<LoadAdjustment> load_adjustments;
+  // Why the load reserved no session for the first request (Scheduler::reserve_session; empty: it did, or held its
+  // GPU memory): that request makes its own, and is refused where the memory is still refused then.
+  std::string unreserved;
   // Where memory cut the context under the one wanted (Engine::budget): which memory, the context wanted, whether
   // the one it has is short (kShortCtx), and the figures behind it: the GPU's part the sessions share and what holds
   // the rest, the host memory K/V may take.

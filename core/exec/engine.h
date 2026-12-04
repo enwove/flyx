@@ -660,7 +660,10 @@ class Engine {
       int experts = -1, rows = 0, to_positions = 0, to_hosted = 0;
       int from_experts = -1, from_rows = 0, positions = 0, hosted = 0;
       uint64_t available = 0;
-      bool short_of_room = false;  // the device ran short part way: no split as large either, at any width
+      // Short of room part way: a move up, the device's (no split as large either, at any width); a move down, the
+      // host's (no split as small either while the sessions hold no less host memory than `sessions_host`).
+      bool short_of_room = false;
+      uint64_t sessions_host = 0;  // the sessions' host leases when it was undone
     };
     std::deque<Refused> refused;  // newest first, a few
   };

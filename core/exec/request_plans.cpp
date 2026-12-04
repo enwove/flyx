@@ -603,8 +603,21 @@ bool Engine::plan_refused(const plan::SessionPlan& session, const plan::PlanPoin
   const int e = dyn_.experts;
   const auto a = plan_weights_at(e > 0 ? e - 1 : e), b = plan_weights_at(e > 0 ? e : e + 1);
   const uint64_t same = a && b ? (a->first > b->first ? a->first - b->first : b->first - a->first) : 0;
+  const uint64_t sessions_host = host_ledger_.used();
   std::lock_guard<std::mutex> lock(plan_mu_);
   for (const DynamicPlans::Refused& r : dyn_.refused) {
+    // A move down short of room part way ran out of the host's: the pages going out take host memory, never the
+    // device's (on Windows the page-locked budget, which the sessions' checkpoints and staging share).  No split as
+    // small either while the engine is at the split and passes it left, for any session and whatever the device has
+    // free, until the sessions hold less host memory than then (a session gone gives its pins back).  It was tried
+    // again for each new request: a 4K request on Qwen4-35B UD-Q5_K_XL beside another session moved 292, 160 and
+    // then 80 pages down and back, 0.2 to 0.6 s each.
+    if (r.short_of_room && r.experts < r.from_experts) {
+      if (to.experts <= r.experts && to.experts < dyn_.experts && r.from_experts == dyn_.experts &&
+          r.from_rows == prefill_chunk_ && sessions_host >= r.sessions_host)
+        return true;
+      continue;
+    }
     const uint64_t apart = r.available > available ? r.available - available : available - r.available;
     // A split the device ran short of part way: none as large either (the device had less room than its ledger, by
     // an amount a refusal does not tell), so a later request tries a smaller one instead of the next large one.
@@ -1665,6 +1678,7 @@ void Engine::plan_remember_refused(const PlanEstimate& target, int from_experts,
   f.hosted = at.hosted;
   f.available = ledger_.available();
   f.short_of_room = short_of_room;
+  f.sessions_host = host_ledger_.used();
   std::lock_guard<std::mutex> lock(plan_mu_);
   dyn_.refused.push_front(f);
   if (dyn_.refused.size() > kRefusedMoves) dyn_.refused.pop_back();

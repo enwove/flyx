@@ -73,6 +73,15 @@ void* device_malloc(size_t bytes);
 cudaError_t create_stream_flags(cudaStream_t* out, unsigned flags);
 cudaError_t create_stream_priority(cudaStream_t* out, unsigned flags, int priority);
 cudaError_t create_event_flags(cudaEvent_t* out, unsigned flags);
+// Mapped page-locked host memory (cudaHostAlloc, cudaHostAllocMapped), pages of the process's own registered as such
+// (cudaHostRegister, cudaHostRegisterMapped), the device's address of either (cudaHostGetDevicePointer), and whether the
+// current device reads registered pages at the host's address (cudaDevAttrCanUseHostPointerForRegisteredMem: 0 on
+// Windows' WDDM driver, an RTX 5070 Ti measured): the runtime's calls in production, the loader test's fault injection
+// hook when compiled with FLYX_TEST_DEVICE_ALLOC.
+cudaError_t host_alloc_mapped(void** out, size_t bytes);
+cudaError_t host_register_mapped(void* p, size_t bytes);
+cudaError_t host_device_pointer(void** out, void* p);
+cudaError_t registered_at_host_address(int* yes);
 // Records m for last_error(); returns -1 (or FLYX_ERR_OOM for device memory exhaustion).
 int fail(const std::string& m);
 int fail_oom(const std::string& m);
@@ -1587,6 +1596,7 @@ struct flyx_seq {
     flyx::cuda::destroy_side(ple_side);
     for (void* p : allocs) cudaFree(p);
     for (void* p : host_allocs) cudaFreeHost(p);
+    release_host_pages();
     if (page_pinned_host) cudaFreeHost(page_pinned_host);
     release_mapped();
     for (auto e : stage_ready)
@@ -1887,6 +1897,14 @@ struct flyx_seq {
   void stage_text(const flyx::cuda::KvBuf& kb, cudaStream_t st);
   void create_stage_stream();
   std::vector<void*> host_allocs;
+  // The host arena where the driver's own allocation was refused (host_arena_alloc): pages of the process's own,
+  // registered mapped; freed with host_allocs (release_host_pages).
+  std::vector<std::pair<void*, size_t>> host_pages;
+  // The host arena: `bytes` of zeroed page-locked host memory the device reads in place (mapped), freed with the
+  // sequence.  Throws OutOfHostMemory where the driver refuses it, leaving nothing of the refused calls behind
+  // (runtime/tiers.cpp).
+  void* host_arena_alloc(size_t bytes);
+  void release_host_pages();  // runtime/tiers.cpp
   // Small pinned host staging, mapped into the device's address space (a kernel writes the result ring there:
   // ring_publish); not counted in dry_host_bytes; freed with host_allocs.
   template <class T>
