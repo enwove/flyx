@@ -884,9 +884,10 @@ size_t sign_head_bytes(int N, int K);  // bits and scales
 void make_sign_head(const bf16* W, int N, int K, SignHead* h, cudaStream_t st);
 void gemm_sign_rough(const float* x, int ldx, const SignHead& h, int N, int K, float* y, int ldy, int rows,
                      const Launch& L, bool exact_1row = false);
-// y[n] += rough(x, h)[n] + (bias ? bias[n] : 0) for 1 row, L2-caching h for small tables reused across steps.
+// y[r][n] += rough(x[r], h)[n] + (bias ? bias[n] : 0) for r < rows (x ldx apart, y ldy apart), L2-caching h for small
+// tables reused across steps: each row the bits of a launch of its own, whatever rows run with it.
 void gemm_sign_rough_add(const float* x, int ldx, const SignHead& h, const float* bias, int N, int K, float* y,
-                         int ldy, const Launch& L);
+                         int ldy, const Launch& L, int rows = 1);
 // Shared two-stage candidate-set primitives over rough [rows][ld] (ld >= max(V, kDraftPickFloats)), a row's
 // candidates laid out where its rough scores were ([cap] indices, [cap] exact scores, the count): select the `want`
 // best per row with their ties (kDraftCands in kDraftCandCap; more in a wider layout, as draft_pick takes them),
@@ -894,6 +895,10 @@ void gemm_sign_rough_add(const float* x, int ldx, const SignHead& h, const float
 // candidate vector + bias + softcap, and pick top-k with prob/margin.
 void draft_select_cands(float* rough, int ld, int V, int rows, const Launch& L, int want = kDraftCands,
                         int cap = kDraftCandCap);
+// How many of `rows` rows a caller gives draft_select_cands at a time so that every launch scans its rows spread
+// over the GPU (the partitioned selector, which takes the rows the launch's scratch holds): `rows` where one launch
+// takes them all, or where no launch is partitioned.  Any split selects the same candidates for a row.
+int draft_select_rows(const Launch& L, int V, int rows);
 // draft_pick from rough scores already in `rough` (rows x ld, ld >= max(V, kDraftPickFloats)): the `want` best of
 // each row's V (and their ties, up to kDraftCandCap; want <= kDraftCands) scored exactly with the bf16 rows of W
 // [V, K] against x, then their top k (draft_pick_topk).  EAGLE-4's candidate head, its rough scores low-rank.
@@ -906,6 +911,30 @@ void draft_combine_cands(const float* add, int ld_add, const float* bias, float 
 void draft_pick_topk(float* rough, int ld, int rows, int k, int* idx, float* val, cudaStream_t st,
                      float* prob = nullptr, float* margin = nullptr, const DevParams* P = nullptr, int pos_add = 0,
                      const DevGen* G = nullptr, int cap = kDraftCandCap);
+// A group of drafting sequences whose kernels run together, a launch of each for all of them (DSpark's draft steps;
+// a round of several sequences: regions/batch_rel.cpp).  kDraftGroupRows: the most block rows of a group, the rows
+// a launch of the drafter's projections takes with a row's own bits (the 1..16-row kernels); a drafting sequence has
+// two of them and more (its anchor's and a draft's), so a group has kDraftGroupSeqs sequences at most.  Each
+// sequence's own values, an entry a sequence, which a launch takes by value.
+constexpr int kDraftGroupRows = 16;
+constexpr int kDraftGroupSeqs = kDraftGroupRows / 2;
+struct DSparkSeq {
+  const DevParams* P;  // its position, anchor and oracle
+  const DevGen* G;     // its sampling parameters (a sampled draft's noise)
+  const float* hring;  // its hidden ring
+  const int* oracle;   // the test oracle's drafts by position
+  int* drafts;         // its drafts, one a step
+  float* prob;         // each draft's confidence and margin (null: not kept)
+  float* margin;
+};
+struct DSparkSeqs {
+  DSparkSeq e[kDraftGroupSeqs];
+};
+// draft_pick_topk's best candidate (k = 1) of `rows` rows, a row a sequence (row r: seqs.e[first + r]): chosen at
+// that sequence's position + pos_add with its sampling parameters, into idx[r], its confidence and margin into the
+// sequence's prob[at] and margin[at].  Each row what draft_pick_topk gives it as the one row of a launch.
+void draft_pick_topk_seqs(float* rough, int ld, int rows, const DSparkSeqs& seqs, int first, int pos_add, int at,
+                          int* idx, cudaStream_t st);
 // k past kDraftCands (a wide walk's, up to kWalkMax): that many candidates scored exactly, as far as the rows' room
 // allows.
 void draft_pick(const float* x, int ldx, const SignHead& h, const bf16* W, int V, int K, int rows, int k, int* idx,
@@ -927,6 +956,10 @@ void rmsnorm(const float* x, int ldx, const float* w, float offset, float eps, f
 // The same of bf16 rows (a prefill pass's bf16 residual): the values of the float32 rows they convert to.
 void rmsnorm(const bf16* x, int ldx, const float* w, float offset, float eps, float* y, int ldy, int rows, int n,
              cudaStream_t st);
+// rmsnorm of 1..kDraftGroupRows rows picked from x (a group's drafts among its block rows): y's row r is the norm of
+// x's row at[r] (host memory), rmsnorm's bits.
+void rmsnorm_rows(const float* x, int ldx, const int* at, const float* w, float offset, float eps, float* y, int ldy,
+                  int rows, int n, cudaStream_t st);
 
 // x[r] = E[tokens[r]] for r < rows.
 void embed(const int* tokens, const bf16* E, int H, float* x, int rows, cudaStream_t st);
@@ -3103,16 +3136,21 @@ void dspark_prep_block(const DevParams* P, const float* anchor_emb, const float*
 void dspark_block_attention(const float* q, const kv16* Kc, const kv16* Vc, int nh, int nkv, int hd, int B, int window,
                             float scale, const DevParams* P, float* out, int ld_out, float* partial, int splits,
                             const Launch& L, int ring = 0);
-// Pack Markov RNN input [state (Rk) | w1_row (Rk, untouched if null) | hidden_i (H) | f_rnn (H)] into joint_out.
-void dspark_markov_pack(const DevParams* P, const float* state, const float* w1_row, const float* hidden_i,
-                        const float* hring, int Rk, int H, float* joint_out, cudaStream_t st);
-// Markov RNN gate update: joint = joint_out + joint_bias -> update state [Rk] in place and write markov_out [Rk].
+// The draft steps' kernels take `rows` sequences in a launch, a row a sequence (row r: seqs.e[first + r]; the
+// sequences' state, joint and Markov rows one after the other): a row is what a launch of that sequence alone gives.
+// Pack the Markov RNN's input rows [state (Rk) | w1_row (Rk, untouched if w1_rows is null) | hidden (H) | f_rnn (H:
+// the sequence's hidden ring at its position - 1)] into joint_out, 2 Rk + 2 H a row.
+void dspark_markov_pack(const DSparkSeqs& seqs, int first, int rows, const float* state, const float* w1_rows,
+                        const float* hidden, int Rk, int H, float* joint_out, cudaStream_t st);
+// Markov RNN gate update: joint = joint_out + joint_bias -> update state [rows][Rk] in place and write markov_out
+// [rows][Rk] (joint_out 3 Rk a row).
 void dspark_markov_gate(const float* joint_out, const float* joint_bias, int Rk, float* state, float* markov_out,
-                        cudaStream_t st);
+                        cudaStream_t st, int rows = 1);
 // Combine base + bias + w2_b (nullable), apply optional softcap, write to out (may alias base).
 void dspark_combine_logits(const float* base, const float* bias, const float* w2_b, int V, float softcap, float* out,
                            cudaStream_t st);
-// Commit step's picked token (or oracle when P->oracle_len > 0) to drafts[step] and prev_tok.
-void dspark_pick_step(const DevParams* P, const int* oracle, int step, int* prev_tok, int* drafts, cudaStream_t st);
+// Commit each sequence's picked token prev_tok[r] (or its oracle's when its P->oracle_len > 0) to its drafts[step]
+// and prev_tok[r].
+void dspark_pick_step(const DSparkSeqs& seqs, int first, int rows, int step, int* prev_tok, cudaStream_t st);
 
 }  // namespace flyx::cuda

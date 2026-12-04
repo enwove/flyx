@@ -245,38 +245,44 @@ void dispatch_dspark_attn(const float* q, const kv16* Kc, const kv16* Vc, int nh
   k_dspark_attn_combine<<<dim3(nh, B), HD, 0, L.st>>>(partial, nh, HD, B, window, eff, P, out, ld_out);
 }
 
-__global__ void k_dspark_markov_pack(const DevParams* P, const float* __restrict__ state,
-                                     const float* __restrict__ w1_row, const float* __restrict__ hidden_i,
-                                     const float* __restrict__ hring, int Rk, int H, float* __restrict__ joint_out) {
+// Row blockIdx.y is sequence seqs.e[first + blockIdx.y]'s: its position and hidden ring.
+__global__ void k_dspark_markov_pack(DSparkSeqs seqs, int first, const float* __restrict__ state,
+                                     const float* __restrict__ w1_rows, const float* __restrict__ hidden, int Rk, int H,
+                                     float* __restrict__ joint_out) {
   pdl_trigger();
-  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  const int i = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y;
   const int total = 2 * Rk + 2 * H;
   if (i >= total) return;
+  float* out = joint_out + size_t(r) * total;
   if (i < Rk) {
-    joint_out[i] = state[i];
+    out[i] = state[size_t(r) * Rk + i];
   } else if (i < 2 * Rk) {
-    if (w1_row) joint_out[i] = w1_row[i - Rk];
+    if (w1_rows) out[i] = w1_rows[size_t(r) * Rk + (i - Rk)];
   } else if (i < 2 * Rk + H) {
-    joint_out[i] = hidden_i[i - 2 * Rk];
+    out[i] = hidden[size_t(r) * H + (i - 2 * Rk)];
   } else {
+    const DSparkSeq& q = seqs.e[first + r];
     const int c = i - (2 * Rk + H);
-    const int ctx = P->position;
-    joint_out[i] = (ctx > 0 && hring) ? hring[size_t((ctx - 1) % kHring) * H + c] : 0.f;
+    const int ctx = q.P->position;
+    out[i] = (ctx > 0 && q.hring) ? q.hring[size_t((ctx - 1) % kHring) * H + c] : 0.f;
   }
 }
 
+// Row blockIdx.y: its joint row (3 Rk), state and Markov vector (Rk each).
 __global__ void k_dspark_markov_gate(const float* __restrict__ joint_out, const float* __restrict__ joint_bias, int Rk,
                                      float* __restrict__ state, float* __restrict__ markov_out) {
   pdl_trigger();
-  const int j = blockIdx.x * blockDim.x + threadIdx.x;
+  const int j = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y;
   if (j >= Rk) return;
-  const float j0 = joint_out[j] + (joint_bias ? joint_bias[j] : 0.f);
-  const float j1 = joint_out[Rk + j] + (joint_bias ? joint_bias[Rk + j] : 0.f);
-  const float j2 = joint_out[2 * Rk + j] + (joint_bias ? joint_bias[2 * Rk + j] : 0.f);
+  const float* jo = joint_out + size_t(r) * 3 * Rk;
+  float* st = state + size_t(r) * Rk;
+  const float j0 = jo[j] + (joint_bias ? joint_bias[j] : 0.f);
+  const float j1 = jo[Rk + j] + (joint_bias ? joint_bias[Rk + j] : 0.f);
+  const float j2 = jo[2 * Rk + j] + (joint_bias ? joint_bias[2 * Rk + j] : 0.f);
   const float g = sigm(j0);
   const float c = tanhf(j1);
-  state[j] = c + g * (state[j] - c);
-  markov_out[j] = tanhf(j2);
+  st[j] = c + g * (st[j] - c);
+  markov_out[size_t(r) * Rk + j] = tanhf(j2);
 }
 
 __global__ void k_dspark_combine_logits(const float* __restrict__ base, const float* __restrict__ bias,
@@ -290,17 +296,17 @@ __global__ void k_dspark_combine_logits(const float* __restrict__ base, const fl
   out[v] = z;
 }
 
-__global__ void k_dspark_pick_step(const DevParams* P, const int* __restrict__ oracle, int step, int* prev_tok,
-                                   int* drafts) {
+// Thread r: sequence seqs.e[first + r]'s step.
+__global__ void k_dspark_pick_step(DSparkSeqs seqs, int first, int step, int* prev_tok) {
   pdl_trigger();
-  if (threadIdx.x != 0) return;
-  if (P->oracle_len > 0) {
-    const int pos = P->position + 1 + step;
-    const int tok = pos < P->oracle_len ? oracle[pos] : 0;
-    drafts[step] = tok;
-    *prev_tok = tok;
+  const DSparkSeq& q = seqs.e[first + threadIdx.x];
+  if (q.P->oracle_len > 0) {
+    const int pos = q.P->position + 1 + step;
+    const int tok = pos < q.P->oracle_len ? q.oracle[pos] : 0;
+    q.drafts[step] = tok;
+    prev_tok[threadIdx.x] = tok;
   } else {
-    drafts[step] = *prev_tok;
+    q.drafts[step] = prev_tok[threadIdx.x];
   }
 }
 
@@ -339,15 +345,19 @@ void dspark_block_attention(const float* q, const kv16* Kc, const kv16* Vc, int 
   }
 }
 
-void dspark_markov_pack(const DevParams* P, const float* state, const float* w1_row, const float* hidden_i,
-                        const float* hring, int Rk, int H, float* joint_out, cudaStream_t st) {
+void dspark_markov_pack(const DSparkSeqs& seqs, int first, int rows, const float* state, const float* w1_rows,
+                        const float* hidden, int Rk, int H, float* joint_out, cudaStream_t st) {
+  if (rows < 1 || first < 0 || first + rows > kDraftGroupSeqs)
+    throw std::invalid_argument("dspark_markov_pack: 1.." + std::to_string(kDraftGroupSeqs) + " sequences a launch");
   const int total = 2 * Rk + 2 * H;
-  k_dspark_markov_pack<<<ceil_div(total, 256), 256, 0, st>>>(P, state, w1_row, hidden_i, hring, Rk, H, joint_out);
+  k_dspark_markov_pack<<<dim3(ceil_div(total, 256), rows), 256, 0, st>>>(seqs, first, state, w1_rows, hidden, Rk, H,
+                                                                         joint_out);
 }
 
 void dspark_markov_gate(const float* joint_out, const float* joint_bias, int Rk, float* state, float* markov_out,
-                        cudaStream_t st) {
-  k_dspark_markov_gate<<<ceil_div(Rk, 256), 256, 0, st>>>(joint_out, joint_bias, Rk, state, markov_out);
+                        cudaStream_t st, int rows) {
+  if (rows < 1) return;
+  k_dspark_markov_gate<<<dim3(ceil_div(Rk, 256), rows), 256, 0, st>>>(joint_out, joint_bias, Rk, state, markov_out);
 }
 
 void dspark_combine_logits(const float* base, const float* bias, const float* w2_b, int V, float softcap, float* out,
@@ -355,8 +365,10 @@ void dspark_combine_logits(const float* base, const float* bias, const float* w2
   k_dspark_combine_logits<<<ceil_div(V, 256), 256, 0, st>>>(base, bias, w2_b, V, softcap, out);
 }
 
-void dspark_pick_step(const DevParams* P, const int* oracle, int step, int* prev_tok, int* drafts, cudaStream_t st) {
-  k_dspark_pick_step<<<1, 1, 0, st>>>(P, oracle, step, prev_tok, drafts);
+void dspark_pick_step(const DSparkSeqs& seqs, int first, int rows, int step, int* prev_tok, cudaStream_t st) {
+  if (rows < 1 || first < 0 || first + rows > kDraftGroupSeqs)
+    throw std::invalid_argument("dspark_pick_step: 1.." + std::to_string(kDraftGroupSeqs) + " sequences a launch");
+  k_dspark_pick_step<<<1, rows, 0, st>>>(seqs, first, step, prev_tok);
 }
 
 }  // namespace flyx::cuda

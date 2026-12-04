@@ -66,11 +66,15 @@ inline void draft_head_pick(const HeadBlock& head, const float* x, int nr, int k
 }
 // Shared two-stage rough+exact pick for additive draft heads: softcap(head(x_base) + extra(x_extra) + bias).
 bool draft_head_additive_ready(const HeadBlock& head, const Lin& extra, const SignHead& extra_coarse, int K_extra);
+// A step of it for `rows` sequences, a row a sequence (row r: seqs.e[first + r]; x_base the head's width apart,
+// x_extra K_extra, the candidate rows ld, scratch_add kDraftCandCap): each row's best candidate into idx_out[r],
+// chosen at its sequence's position + pos_add, its confidence and margin into the sequence's prob[at] and
+// margin[at].  A row is the row a launch of its sequence alone gives.
 void draft_head_pick_additive_step(const HeadBlock& head, const float* x_base, const Lin& extra,
                                    const SignHead& extra_coarse, const float* extra_bias, const float* x_extra,
-                                   int K_extra, float softcap, float* cand_row, int ld, float* scratch_add, int k,
-                                   int* idx_out, float* val_out, float* prob_out, float* margin_out, const Launch& L,
-                                   const DevParams* P = nullptr, int pos_add = 0, const DevGen* G = nullptr);
+                                   int K_extra, float softcap, float* cand_rows, int ld, float* scratch_add, int rows,
+                                   const DSparkSeqs& seqs, int first, int pos_add, int at, int* idx_out,
+                                   const Launch& L);
 
 // Drafting works on the sequence's own buffers and scratch, on the stream of L (the sequence's, or a batch round's).
 // DFlash2: one block of drafts; tree: `width` of its candidates as a tree (FLYX_DRAFT_TREE), the TreeRows with them
@@ -220,10 +224,28 @@ struct SharedRows {
 };
 void dspark_draft(flyx_seq* s, const DSparkBlock& b, int width, const Launch& L, bool fused = false, int start = 0,
                   int total_width = -1);
-// DSpark's draft steps [start, end) of a sequence whose block has run: step i reads the block's normed row hn + i H
-// and the head's scores of it, scores + i ld (the rows dspark_draft keeps in the sequence's own buffers, or a group's:
-// regions/batch_rel.cpp), and writes the sequence's draft i, its Markov state and its confidence.
-void dspark_draft_steps(flyx_seq* s, const DSparkBlock& b, int start, int end, const float* hn, float* scores,
+// The sequences whose DSpark draft steps run together, a launch of each of a step's kernels for all of them (one
+// sequence: its own draft; a group of a round of several: regions/batch_rel.cpp), and where their steps' state lies,
+// a row a sequence.  Their order: the sequences of one draft, then those of more, the most drafts first, so that
+// the sequences of a step are consecutive ones.
+struct DSparkSteps {
+  int n = 0;
+  flyx_seq* seq[kDraftGroupSeqs]{};
+  int end[kDraftGroupSeqs]{};  // each one's drafts: its steps are start .. end - 1
+  // [n] rows: the last token, the Markov state (rank), the joint row (2 rank + 2 hidden), its projection (3 rank), the
+  // Markov vector (rank), the Markov head's candidate scores (kDraftCandCap; one sequence whose heads are read whole:
+  // the vocabulary).
+  int* prev = nullptr;
+  float *state = nullptr, *joint = nullptr, *jout = nullptr, *markov = nullptr, *bias = nullptr;
+  // [n][rank]: the Markov embedding's rows of the last tokens.  Null (one sequence): read into its joint row.
+  float* w1 = nullptr;
+};
+// DSpark's draft steps from `start` of sequences whose block has run.  Step 0's rows of the block's normed rows hn
+// (hidden apart) and of the head's scores of them (ld apart) are the sequences' in their order; a later step's
+// follow the step's before it, a row for each sequence that has the step: one sequence's step i is row i (the rows
+// dspark_draft keeps in the sequence's own buffers).  Each sequence gets its draft of every step, its confidence
+// and margin, what its steps alone give it.
+void dspark_draft_steps(const DSparkBlock& b, const DSparkSteps& g, int start, const float* hn, float* scores,
                         const Launch& L);
 void dspark_context(const Pass& ps, const DSparkBlock& b, bool fused = false);
 // A block's own adapters (ABI 43) on its last linear (x its float32 input rows, ldx apart), added to rv.b.x; ldu:

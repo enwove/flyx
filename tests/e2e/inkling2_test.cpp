@@ -5028,10 +5028,11 @@ void test_shared_rounds(const std::filesystem::path& dir, const std::string& mod
 }
 
 // DSpark's two-stage draft head in shared rounds: the sequences that draft together run the drafter's block once a
-// group (regions/batch_rel.cpp: their block rows through its layers together, the head's 1-bit copy read once), and
-// each still drafts what it drafts alone: eight sequences of one draft (two groups of four, the head scoring their
-// rows as one-row launches do), four of three drafts (two groups of two), one and more drafts in a group, beside
-// plain rounds; greedy and sampled, drafts accepted in runs (an oracle's) and rejected; fusion=0.  The groups of a
+// group (regions/batch_rel.cpp: their block rows through its layers together, the head's 1-bit copy read once, each
+// of their draft steps' kernels one launch for the sequences that have the step), and each still drafts what it
+// drafts alone: eight sequences of one draft (two groups of four, the head scoring their rows as one-row launches
+// do), four of three drafts (two groups of two), one and more drafts in a group, two and three, beside plain rounds;
+// greedy and sampled, drafts accepted in runs (an oracle's) and rejected; fusion=0.  The groups of a
 // round run side by side on two streams; side_drafts=0: one after the other (the two-group rounds again).
 // in_flight: also with two of every sequence's rounds in flight (rounds_in_flight: a round's second group goes to
 // the side stream while the round before it runs), eight sequences of one draft (two groups of four) and two of
@@ -5090,6 +5091,14 @@ void test_shared_drafts(const std::filesystem::path& dir, const std::string& mod
                                    {seeded_prompt(18, 90, 19), width(3), 0, greedy, false, true},
                                    {seeded_prompt(12, 40, 23), width(1), 0, greedy}},
                                   what + ": DSpark 1, 2, 1, 3 and 1 beside plain (14 rows)", 10, 5, 2, 8);
+        // Two groups whose sequences draft different numbers of tokens: a step's kernels take the sequences that
+        // have the step, the most drafts first (2 and 3: the second sequence's steps lead; 1 and 2).
+        together += shared_rounds(e.get(),
+                                  {{seeded_prompt(11, 15, 9), width(2), 0, sampled},
+                                   {seeded_prompt(17, 35, 5), width(3), 0, greedy, false, true},
+                                   {seeded_prompt(13, 55, 21), width(1), 0, greedy},
+                                   {seeded_prompt(8, 75, 15), width(2), 0, greedy, false, true}},
+                                  what + ": DSpark 2, 3, 1 and 2 (12 rows)", 6, 3);
         together += mixed_rounds(e.get(),
                                  {seeded_prompt(20, 10, 7), seeded_prompt(16, 30, 11), seeded_prompt(9, 50, 13),
                                   seeded_prompt(14, 70, 17), seeded_prompt(18, 90, 19), seeded_prompt(12, 40, 23),

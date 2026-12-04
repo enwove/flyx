@@ -1711,8 +1711,8 @@ void close_model(flyx_bmodel* m) {
     // own state a sequence at a time.
     if (batch->seq_dev)
       std::fprintf(stderr, ", %ld of them a launch a sequence on its own state", batch->by_sequence);
-    // A DSpark drafter beside such a stack, whose sequences draft together a group at a time: how they did.
-    if (batch->seq_dev && m->dspark_block >= 0)
+    // A drafter whose sequences draft together a group at a time (BatchRounds::dspark): how they did.
+    if (batch->dspark.prev)
       std::fprintf(stderr, ", %ld drafting sequences in %ld groups of them, %ld of those on the side stream",
                    batch->draft_seqs, batch->draft_groups, batch->draft_side);
     std::fprintf(stderr, "\n");

@@ -716,6 +716,35 @@ void test_draft_pick(int V, int K, bool plant, bool pick) {
       for (int n = 0; n < Ns; ++n)
         want[n] = double(float(init_y[n])) + ref_rough[n] + (with_bias ? double(float(b_s[n])) : 0.0);
       expect(tag, got, want, 2e-6);
+      {  // 2 to 7 rows in a launch (the rows of x and of the scores apart by more than their widths): each row the
+         // bits of a launch of its own, the scores past the launch's rows and between them untouched
+        constexpr int R = 7;
+        const int ldx = K_s + 32, ldy = Ns + 5;
+        const Vec xr = randv(size_t(R) * ldx, 0.9);
+        const std::vector<float> init = as_f32(randv(size_t(R) * ldy, 2.0));
+        float *d_xr = up(xr), *d_one = up_raw(init), *d_all = dev<float>(init.size());
+        for (int r = 0; r < R; ++r)
+          gemm_sign_rough_add(d_xr + size_t(r) * ldx, ldx, sh, d_b, Ns, K_s, d_one + size_t(r) * ldy, ldy, TL);
+        CK(cudaDeviceSynchronize());
+        std::vector<uint32_t> one(init.size()), all(init.size()), was(init.size());
+        CK(cudaMemcpy(one.data(), d_one, one.size() * 4, cudaMemcpyDeviceToHost));
+        std::memcpy(was.data(), init.data(), was.size() * 4);
+        bool rows_same = true;
+        for (int mr : {2, 3, 4, 5, R}) {
+          CK(cudaMemcpy(d_all, init.data(), init.size() * 4, cudaMemcpyHostToDevice));
+          gemm_sign_rough_add(d_xr, ldx, sh, d_b, Ns, K_s, d_all, ldy, TL, mr);
+          CK(cudaDeviceSynchronize());
+          CK(cudaMemcpy(all.data(), d_all, all.size() * 4, cudaMemcpyDeviceToHost));
+          for (size_t i = 0; i < all.size(); ++i) {
+            const bool written = int(i / size_t(ldy)) < mr && int(i % size_t(ldy)) < Ns;
+            rows_same = rows_same && all[i] == (written ? one[i] : was[i]);
+          }
+        }
+        std::printf("  %-4s %-48s\n", rows_same ? "ok" : "FAIL",
+                    (std::string(tag) + ", 2..7 rows: 1-row bits").c_str());
+        g_fail += !rows_same;
+        for (float* f : {d_xr, d_one, d_all}) CK(cudaFree(f));
+      }
       CK(cudaFree(d_W));
       CK(cudaFree(d_x));
       CK(cudaFree(d_y));
@@ -726,6 +755,115 @@ void test_draft_pick(int V, int K, bool plant, bool pick) {
     };
     test_sign_add(256, true, "gemm_sign_rough_add (K=256 + bias)");
     test_sign_add(512, false, "gemm_sign_rough_add (K=512 no bias)");
+    test_sign_add(1280, true, "gemm_sign_rough_add (K=1280 + bias)");  // several rows cut K into other tables
+
+    {  // draft_pick_topk_seqs: four sequences' rows in a launch, the table's fourth to seventh (two greedy, two
+       // sampled; each its own position, parameters, confidence and margin): every row what draft_pick_topk gives it
+       // as a launch's one row, written at the sequence's step and nowhere else
+      constexpr int S = 4, first = 3, C = 97, at = 2, pos_add = 3;
+      seed("draft_pick_topk_seqs");
+      const int ld = kDraftPickFloats + 3;
+      std::vector<float> h_rows(size_t(S) * ld, 0.f);
+      for (int r = 0; r < S; ++r) {
+        float* row = h_rows.data() + size_t(r) * ld;
+        int* ci = reinterpret_cast<int*>(row);
+        const Vec v = randv(C, 1.5);
+        for (int c = 0; c < C; ++c) ci[c] = (c * 5 + 11 * r + 3) % 509, row[kDraftCandCap + c] = float(v[c]);
+        ci[2 * kDraftCandCap] = C;
+      }
+      float* d_all = up_raw(h_rows);
+      DSparkSeqs seqs{};
+      DevParams* dP[S];
+      DevGen* dG[S];
+      float *d_prob[S], *d_margin[S];
+      for (int r = 0; r < S; ++r) {
+        DevParams hp{};
+        hp.position = 40 + 13 * r;
+        DevGen hg{};
+        hg.temperature = r == 1 ? 0.8f : (r == 3 ? 1.2f : 0.f);
+        hg.top_p = r == 3 ? 0.9f : 1.f;
+        hg.top_k = r == 1 ? 20 : 0;
+        hg.seed = 7ULL + 31ULL * uint64_t(r);
+        dP[r] = dev<DevParams>(1);
+        dG[r] = dev<DevGen>(1);
+        CK(cudaMemcpy(dP[r], &hp, sizeof(hp), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dG[r], &hg, sizeof(hg), cudaMemcpyHostToDevice));
+        d_prob[r] = dev<float>(4);
+        d_margin[r] = dev<float>(4);
+        seqs.e[first + r] = DSparkSeq{dP[r], dG[r], nullptr, nullptr, nullptr, d_prob[r], d_margin[r]};
+      }
+      int *d_idx = dev<int>(S), *d_idx1 = dev<int>(1);
+      float *d_p1 = dev<float>(1), *d_m1 = dev<float>(1);
+      draft_pick_topk_seqs(d_all, ld, S, seqs, first, pos_add, at, d_idx, 0);
+      const auto got_idx = down_i(d_idx, S);
+      auto bits_of = [](float f) {
+        uint32_t u;
+        std::memcpy(&u, &f, 4);
+        return u;
+      };
+      bool seqs_same = true;
+      for (int r = 0; r < S; ++r) {
+        float* d_one = up_raw(std::vector<float>(h_rows.begin() + size_t(r) * ld, h_rows.begin() + size_t(r + 1) * ld));
+        draft_pick_topk(d_one, ld, 1, 1, d_idx1, nullptr, 0, d_p1, d_m1, dP[r], pos_add, dG[r]);
+        const auto i1 = down_i(d_idx1, 1);
+        const auto pr = down_raw(d_prob[r], 4), mg = down_raw(d_margin[r], 4);
+        const auto p1 = down_raw(d_p1, 1), m1 = down_raw(d_m1, 1);
+        seqs_same = seqs_same && got_idx[size_t(r)] == i1[0] && bits_of(pr[at]) == bits_of(p1[0]) &&
+                    bits_of(mg[at]) == bits_of(m1[0]) && p1[0] > 0.f && pr[0] == 0.f && pr[1] == 0.f && pr[3] == 0.f &&
+                    mg[0] == 0.f && mg[1] == 0.f && mg[3] == 0.f;
+        CK(cudaFree(d_one));
+      }
+      std::printf("  %-4s %-48s\n", seqs_same ? "ok" : "FAIL", "draft_pick_topk_seqs (4 sequences): its own launch");
+      g_fail += !seqs_same;
+      for (int r = 0; r < S; ++r) {
+        CK(cudaFree(dP[r]));
+        CK(cudaFree(dG[r]));
+        CK(cudaFree(d_prob[r]));
+        CK(cudaFree(d_margin[r]));
+      }
+      CK(cudaFree(d_all));
+      CK(cudaFree(d_idx));
+      CK(cudaFree(d_idx1));
+      CK(cudaFree(d_p1));
+      CK(cudaFree(d_m1));
+    }
+
+    {  // draft_select_rows: the rows a launch of draft_select_cands takes at once, by the launch's scratch (a row's
+       // pool: 4,096 keys and as many indices), and five rows selected two at a time: each row's candidates and their
+       // count those of the five in one launch
+      Scratch sc{};
+      Launch L = TL;
+      L.scratch = &sc;
+      bool ok = draft_select_rows(L, 20000, 5) == 5;  // no room in the scratch: one launch
+      int8_t q8 = 0;
+      sc.q8 = &q8;
+      sc.q8_round_cap = 3 * 32768 + 100;
+      ok = ok && draft_select_rows(L, 20000, 5) == 3 && draft_select_rows(L, 20000, 2) == 2 &&
+           draft_select_rows(L, 20000, 3) == 3 && draft_select_rows(L, 1024, 5) == 5;
+      sc.q8_round_cap = 32767;
+      ok = ok && draft_select_rows(L, 20000, 5) == 5;
+      constexpr int Vs = 20000, Rs = 5;
+      seed("draft_select_rows");
+      const std::vector<float> scores = as_f32(randv(size_t(Rs) * Vs, 3.0));
+      float *d_a = up_raw(scores), *d_b2 = up_raw(scores);
+      draft_select_cands(d_a, Vs, Vs, Rs, TL);
+      for (int r0 = 0; r0 < Rs; r0 += 2) draft_select_cands(d_b2 + size_t(r0) * Vs, Vs, Vs, std::min(2, Rs - r0), TL);
+      const auto ra = down_raw(d_a, scores.size()), rb = down_raw(d_b2, scores.size());
+      for (int r = 0; r < Rs; ++r) {
+        const int* ia = reinterpret_cast<const int*>(ra.data() + size_t(r) * Vs);
+        const int* ib = reinterpret_cast<const int*>(rb.data() + size_t(r) * Vs);
+        const int na = ia[2 * kDraftCandCap], nb = ib[2 * kDraftCandCap];
+        std::vector<int> ca(ia, ia + std::max(0, std::min(na, kDraftCandCap)));
+        std::vector<int> cb(ib, ib + std::max(0, std::min(nb, kDraftCandCap)));
+        std::sort(ca.begin(), ca.end());
+        std::sort(cb.begin(), cb.end());
+        ok = ok && na == nb && na >= kDraftCands && ca == cb;
+      }
+      std::printf("  %-4s %-48s\n", ok ? "ok" : "FAIL", "draft_select_rows (the rows a launch; any split's picks)");
+      g_fail += !ok;
+      CK(cudaFree(d_a));
+      CK(cudaFree(d_b2));
+    }
   }
 }
 

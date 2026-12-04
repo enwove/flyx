@@ -165,15 +165,29 @@ __global__ void __launch_bounds__(512) k_rmsnorm_q8_inputs(NormInputs in, Out o,
 // The same spread for a round's few rows in any other form (float32, or bf16 parts for the skinny GEMMs): grid (rows,
 // ceil(n / 512)), every block the row's 1 / rms as k_rmsnorm does, then a value a thread: the bits of k_rmsnorm,
 // which ran a round's one row on one SM.
-__global__ void __launch_bounds__(512) k_rmsnorm_spread(const float* x, int ldx, const float* w, float offset,
-                                                        float eps, Out o, int ldy, int n) {
-  pdl_trigger();
-  const float* xr = x + size_t(blockIdx.x) * ldx;
+// (One function for the kernel of consecutive rows and the kernel of rows picked from x: output row blockIdx.x
+// from xr.)
+__device__ __forceinline__ void rmsnorm_spread_row(const float* xr, const float* w, float offset, float eps, Out o,
+                                                   int ldy, int n) {
   const int i = int(blockIdx.y) * 512 + int(threadIdx.x);
   const float wi = i < n ? w[i] : 0.f;
   float xi = 0.f;
   const float inv = rms_inv_spread(xr, n, eps, int(blockIdx.y), i, &xi);
   if (i < n) put<true>(o, size_t(blockIdx.x) * ldy + i, size_t(blockIdx.x) * n + i, rms_value(xi, inv, offset, wi));
+}
+__global__ void __launch_bounds__(512) k_rmsnorm_spread(const float* x, int ldx, const float* w, float offset,
+                                                        float eps, Out o, int ldy, int n) {
+  pdl_trigger();
+  rmsnorm_spread_row(x + size_t(blockIdx.x) * ldx, w, offset, eps, o, ldy, n);
+}
+// The same for rows picked from x: output row blockIdx.x is the norm of x's row at.row[blockIdx.x].
+struct RowsAt {
+  int row[kDraftGroupRows];
+};
+__global__ void __launch_bounds__(512) k_rmsnorm_spread_at(const float* x, int ldx, RowsAt at, const float* w,
+                                                           float offset, float eps, Out o, int ldy, int n) {
+  pdl_trigger();
+  rmsnorm_spread_row(x + size_t(at.row[blockIdx.x]) * ldx, w, offset, eps, o, ldy, n);
 }
 
 __global__ void k_embed(const int* tokens, const bf16* E, int H, float* x) {
@@ -332,6 +346,18 @@ void rmsnorm(const float* x, int ldx, const float* w, float offset, float eps, f
     k_rmsnorm_spread<<<dim3(rows, ceil_div(n, 512)), 512, 0, st>>>(x, ldx, w, offset, eps, Out{y, nullptr, nullptr},
                                                                    ldy, n);
   else k_rmsnorm<<<rows, 512, 0, st>>>(x, ldx, w, offset, eps, Out{y, nullptr, nullptr}, ldy, n);
+}
+
+void rmsnorm_rows(const float* x, int ldx, const int* at, const float* w, float offset, float eps, float* y, int ldy,
+                  int rows, int n, cudaStream_t st) {
+  if (rows < 1 || rows > kDraftGroupRows)
+    throw std::runtime_error("rmsnorm_rows: expected 1.." + std::to_string(kDraftGroupRows) + " rows");
+  RowsAt ra{};
+  std::copy(at, at + rows, ra.row);
+  Out o{};
+  o.y = y;
+  // The block size and the tiles of k_rmsnorm_spread, which rmsnorm launches for as many rows: the same sums.
+  k_rmsnorm_spread_at<<<dim3(rows, ceil_div(n, 512)), 512, 0, st>>>(x, ldx, ra, w, offset, eps, o, ldy, n);
 }
 
 void rmsnorm_split(const float* x, int ldx, const float* w, float offset, float eps, int rows, int n,

@@ -176,6 +176,20 @@ void test_rmsnorm() {
              down(y1, size_t(r) * n), 0);
     }
   }
+  {  // rmsnorm_rows: rows picked from x in any order (one twice), each rmsnorm's bits of that row
+    const int at[6] = {3, 0, 4, 4, 1, 2};
+    float *dx = up(x), *dw = up(w), *y_all = dev<float>(x.size()), *y_at = dev<float>(size_t(6) * (n + 3));
+    rmsnorm(dx, n, dw, 1.f, 1e-6f, y_all, n, rows, n, 0);
+    rmsnorm_rows(dx, n, at, dw, 1.f, 1e-6f, y_at, n + 3, 6, n, 0);
+    const Vec all = down(y_all, x.size()), picked = down(y_at, size_t(6) * (n + 3));
+    Vec got(size_t(6) * n), want(size_t(6) * n);
+    for (int r = 0; r < 6; ++r) {
+      std::copy_n(&picked[size_t(r) * (n + 3)], n, &got[size_t(r) * n]);
+      std::copy_n(&all[size_t(at[r]) * n], n, &want[size_t(r) * n]);
+    }
+    expect("rmsnorm_rows (6 picked rows): rmsnorm's bits", got, want, 0);
+    for (float* p : {dx, dw, y_all, y_at}) CK(cudaFree(p));
+  }
   both_layouts(16, 5408, test_rmsnorm_q8_split);
 }
 

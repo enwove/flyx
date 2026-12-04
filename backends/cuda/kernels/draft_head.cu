@@ -500,11 +500,13 @@ k_draft_select_finish(float* __restrict__ rough, int ld_rough, const uint32_t* _
   draft_select_radix(keys, pool_i, valid, rough + size_t(r) * ld_rough, want, cap);
 }
 
+// A row's pool keys and indices between k_draft_select_part and k_draft_select_finish (Scratch::q8).
+constexpr size_t kSelPartRowBytes = size_t(kPool) * (sizeof(uint32_t) + sizeof(int));
+
 void launch_draft_select(float* rough, int ld, int V, int rows, const Launch& L, int want, int cap) {
-  constexpr size_t kRowBytes = size_t(kPool) * (sizeof(uint32_t) + sizeof(int));
   // Only partition when all rows fit in one Scratch::q8 buffer so CUDA round graphs add at most 1 node and
   // k_draft_select_part + k_draft_select_finish produces the exact same candidate pool as k_draft_select.
-  if (V >= 16384 && L.scratch && L.scratch->q8 && L.scratch->q8_round_cap >= size_t(rows) * kRowBytes) {
+  if (V >= 16384 && L.scratch && L.scratch->q8 && L.scratch->q8_round_cap >= size_t(rows) * kSelPartRowBytes) {
     uint32_t* part_keys = reinterpret_cast<uint32_t*>(L.scratch->q8);
     int* part_idx = reinterpret_cast<int*>(part_keys + size_t(rows) * kPool);
     k_draft_select_part<<<dim3(kSelPartBlocks, rows), kSelPartBlockThreads, 0, L.st>>>(rough, ld, V, part_keys,
@@ -618,11 +620,14 @@ k_draft_combine_cands(const float* __restrict__ add, int ld_add, const float* __
 // the same CUDA graph for greedy and sampled requests.
 // When prob_out or margin_out is non-null, records the top candidate's truncated softmax probability over all scored
 // candidates and its logit margin above the runner-up (in Gumbel-perturbed logit space when sampling).
-__global__ void k_draft_topk(float* __restrict__ rough, int ld_rough, int k_out, int* __restrict__ idx_out,
-                             float* __restrict__ val_out, float* __restrict__ prob_out,
-                             float* __restrict__ margin_out, const DevParams* P, int pos_add, const DevGen* G, int cap) {
-  const int r = blockIdx.x, lane = threadIdx.x;
-  float* row = rough + size_t(r) * ld_rough;
+// One row (a warp): its outputs idx_out [k_out], val_out [k_out] (may be null), *prob_out and *margin_out (may be
+// null), a sampled choice at position P->position + pos_add.  The kernel of one sequence's rows and the kernel of
+// several sequences' rows both run this for a row.
+__device__ __forceinline__ void draft_topk_row(float* __restrict__ row, int k_out, int* __restrict__ idx_out,
+                                               float* __restrict__ val_out, float* __restrict__ prob_out,
+                                               float* __restrict__ margin_out, const DevParams* P, int pos_add,
+                                               const DevGen* G, int cap) {
+  const int lane = threadIdx.x;
   int* cand_i = reinterpret_cast<int*>(row);
   const float* cand_v = row + cap;
   const int count = cand_i[2 * cap];
@@ -680,7 +685,7 @@ __global__ void k_draft_topk(float* __restrict__ rough, int ld_rough, int k_out,
       }
       thr = lo;
     }
-    const int64_t pos = int64_t(P->position) + pos_add + r;
+    const int64_t pos = int64_t(P->position) + pos_add;
     float best = -INFINITY;
     int bi = INT_MAX, bc = -1;
     for (int c = lane; c < count; c += 32) {
@@ -715,13 +720,13 @@ __global__ void k_draft_topk(float* __restrict__ rough, int ld_rough, int k_out,
         s2 = fmaxf(s2, __shfl_xor_sync(0xffffffffu, s2, s));
       }
       if (lane == 0) {
-        if (prob_out) prob_out[r] = (c1 >= 0 && zsum > 0.f) ? (1.f / zsum) : 0.f;
-        if (margin_out) margin_out[r] = (c1 >= 0) ? (isfinite(s2) ? fmaxf(0.f, s1 - s2) : 12.f) : 0.f;
+        if (prob_out) *prob_out = (c1 >= 0 && zsum > 0.f) ? (1.f / zsum) : 0.f;
+        if (margin_out) *margin_out = (c1 >= 0) ? (isfinite(s2) ? fmaxf(0.f, s1 - s2) : 12.f) : 0.f;
       }
     }
     if (lane == 0) {
-      idx_out[r] = bi == INT_MAX ? 0 : bi;
-      if (val_out) val_out[r] = bc >= 0 ? cand_v[bc] : -INFINITY;
+      idx_out[0] = bi == INT_MAX ? 0 : bi;
+      if (val_out) val_out[0] = bc >= 0 ? cand_v[bc] : -INFINITY;
     }
     return;
   }
@@ -750,8 +755,8 @@ __global__ void k_draft_topk(float* __restrict__ rough, int ld_rough, int k_out,
       m2 = fmaxf(m2, __shfl_xor_sync(0xffffffffu, m2, s));
     }
     if (lane == 0) {
-      if (prob_out) prob_out[r] = (count > 0 && zsum > 0.f) ? (1.f / zsum) : 0.f;
-      if (margin_out) margin_out[r] = (count > 1 && isfinite(m2)) ? (m1 - m2) : 0.f;
+      if (prob_out) *prob_out = (count > 0 && zsum > 0.f) ? (1.f / zsum) : 0.f;
+      if (margin_out) *margin_out = (count > 1 && isfinite(m2)) ? (m1 - m2) : 0.f;
     }
   }
   for (int o = 0; o < k_out; ++o) {
@@ -766,12 +771,31 @@ __global__ void k_draft_topk(float* __restrict__ rough, int ld_rough, int k_out,
       if (score_better(ov, oi, bv, bi)) bv = ov, bi = oi, bc = oc;
     }
     if (lane == 0) {
-      idx_out[size_t(r) * k_out + o] = bi == INT_MAX ? 0 : bi;
-      if (val_out) val_out[size_t(r) * k_out + o] = bv;
+      idx_out[o] = bi == INT_MAX ? 0 : bi;
+      if (val_out) val_out[o] = bv;
       if (bc >= 0) cand_i[bc] = -1;  // taken
     }
     __syncwarp();
   }
+}
+
+__global__ void k_draft_topk(float* __restrict__ rough, int ld_rough, int k_out, int* __restrict__ idx_out,
+                             float* __restrict__ val_out, float* __restrict__ prob_out,
+                             float* __restrict__ margin_out, const DevParams* P, int pos_add, const DevGen* G, int cap) {
+  const int r = blockIdx.x;
+  draft_topk_row(rough + size_t(r) * ld_rough, k_out, idx_out + size_t(r) * k_out,
+                 val_out ? val_out + size_t(r) * k_out : nullptr, prob_out ? prob_out + r : nullptr,
+                 margin_out ? margin_out + r : nullptr, P, pos_add + r, G, cap);
+}
+
+// Row blockIdx.x is sequence seqs.e[first + blockIdx.x]'s: its one best candidate, chosen with the sequence's own
+// position and sampling parameters, its confidence and margin into the sequence's own.
+__global__ void k_draft_topk_seqs(float* __restrict__ rough, int ld_rough, DSparkSeqs seqs, int first, int pos_add,
+                                  int at, int* __restrict__ idx_out) {
+  const int r = blockIdx.x;
+  const DSparkSeq& q = seqs.e[first + r];
+  draft_topk_row(rough + size_t(r) * ld_rough, 1, idx_out + r, nullptr, q.prob ? q.prob + at : nullptr,
+                 q.margin ? q.margin + at : nullptr, q.P, pos_add, q.G, kCandCap);
 }
 
 // The most candidates one warp's k_draft_topk takes (k passes over the candidates); past it k_draft_sort_topk.
@@ -867,17 +891,56 @@ void gemm_sign_rough(const float* x, int ldx, const SignHead& h, int N, int K, f
     k_gemm_sign<8, 4><<<grid, 128, 0, L.st>>>(xh, K, h.bits, h.scales, N, K, y, ldy, rows);
 }
 
+namespace {
+
+// k_sign_rough_lut accumulating into R rows' rough scores (R 2..4), TILE_G2 pairs of scales a table: a row's sums do
+// not depend on how K is cut into tables (a pair of scales at a time, in order), so these take tables that fit
+// R rows' in a block's shared memory.
+template <int R, int TILE_G2>
+void launch_sign_rough_add(const float* x, int ldx, const SignHead& h, const float* bias, int N, int K, float* y,
+                           int ldy, cudaStream_t st) {
+  const int grid = ceil_div(N, kSignTilesR * kSign1Rows);
+  k_sign_rough_lut<R, kSignTilesR, TILE_G2, true><<<grid, kSign1Rows, 0, st>>>(x, ldx, h.bits, h.scales, bias, N, K, y,
+                                                                               ldy);
+}
+
+// TILE_1: the tables of a launch of one row (the launch a sequence's step has alone); TILE_R: of 2..4 rows.
+template <int TILE_1, int TILE_R>
+void sign_rough_add_rows(const float* x, int ldx, const SignHead& h, const float* bias, int N, int K, float* y, int ldy,
+                         int rows, cudaStream_t st) {
+  for (int r0 = 0; r0 < rows;) {  // 4 rows a launch
+    const int chunk = std::min(rows - r0, 4);
+    const float* xr = x + size_t(r0) * ldx;
+    float* yr = y + size_t(r0) * ldy;
+    if (chunk == 1) {
+      const int grid = ceil_div(N, kSignTiles1 * kSign1Rows);
+      k_sign_rough_lut<1, kSignTiles1, TILE_1, true><<<grid, kSign1Rows, 0, st>>>(xr, ldx, h.bits, h.scales, bias, N, K,
+                                                                                  yr, ldy);
+    } else if (chunk == 2) {
+      launch_sign_rough_add<2, TILE_R>(xr, ldx, h, bias, N, K, yr, ldy, st);
+    } else if (chunk == 3) {
+      launch_sign_rough_add<3, TILE_R>(xr, ldx, h, bias, N, K, yr, ldy, st);
+    } else {
+      launch_sign_rough_add<4, TILE_R>(xr, ldx, h, bias, N, K, yr, ldy, st);
+    }
+    r0 += chunk;
+  }
+}
+
+}  // namespace
+
 void gemm_sign_rough_add(const float* x, int ldx, const SignHead& h, const float* bias, int N, int K, float* y,
-                         int ldy, const Launch& L) {
-  if (N <= 0 || K <= 0) return;
+                         int ldy, const Launch& L, int rows) {
+  if (N <= 0 || K <= 0 || rows <= 0) return;
   if (K % 128 != 0) throw std::invalid_argument("gemm_sign_rough_add: K must be a multiple of 128");
-  const int grid = ceil_div(N, kSignTiles1 * kSign1Rows);
-  if (K <= 256)
-    k_sign_rough_lut<1, kSignTiles1, 2, true><<<grid, kSign1Rows, 0, L.st>>>(x, ldx, h.bits, h.scales, bias, N, K, y,
-                                                                             ldy);
-  else
-    k_sign_rough_lut<1, kSignTiles1, 10, true><<<grid, kSign1Rows, 0, L.st>>>(x, ldx, h.bits, h.scales, bias, N, K, y,
-                                                                              ldy);
+  if (K <= 256) sign_rough_add_rows<2, 2>(x, ldx, h, bias, N, K, y, ldy, rows, L.st);
+  else sign_rough_add_rows<10, 4>(x, ldx, h, bias, N, K, y, ldy, rows, L.st);
+}
+
+int draft_select_rows(const Launch& L, int V, int rows) {
+  if (V < 16384 || !L.scratch || !L.scratch->q8) return rows;
+  const size_t fit = L.scratch->q8_round_cap / kSelPartRowBytes;
+  return fit == 0 || fit >= size_t(rows) ? rows : int(fit);
 }
 
 void draft_select_cands(float* rough, int ld, int V, int rows, const Launch& L, int want, int cap) {
@@ -911,6 +974,15 @@ void draft_pick_topk(float* rough, int ld, int rows, int k, int* idx, float* val
   if (rows <= 0 || k <= 0) return;
   if (k <= kWarpTopkMax) k_draft_topk<<<rows, 32, 0, st>>>(rough, ld, k, idx, val, prob, margin, P, pos_add, G, cap);
   else k_draft_sort_topk<<<rows, kPickThreads, 0, st>>>(rough, ld, k, idx, val, prob, margin, cap);
+}
+
+void draft_pick_topk_seqs(float* rough, int ld, int rows, const DSparkSeqs& seqs, int first, int pos_add, int at,
+                          int* idx, cudaStream_t st) {
+  if (rows <= 0) return;
+  if (first < 0 || first + rows > kDraftGroupSeqs)
+    throw std::invalid_argument("draft_pick_topk_seqs: " + std::to_string(kDraftGroupSeqs) +
+                                " sequences a launch at most");
+  k_draft_topk_seqs<<<rows, 32, 0, st>>>(rough, ld, seqs, first, pos_add, at, idx);
 }
 
 namespace {

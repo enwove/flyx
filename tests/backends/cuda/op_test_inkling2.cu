@@ -5800,43 +5800,80 @@ void test_dspark() {
     cudaFree(dpart);
   }
 
-  // 4. dspark_markov_pack, dspark_markov_gate, dspark_combine_logits, dspark_pick_step.
+  // 4. dspark_markov_pack, dspark_markov_gate, dspark_combine_logits, dspark_pick_step: three sequences' rows in a
+  // launch (the launch's sequences from the table's third), each row against float64 and the bits of a launch of
+  // its sequence alone.
   {
-    const int Rk = 64, H = 256, V = 1024;
+    const int Rk = 64, H = 256, V = 1024, S = 3, first = 2, J = 2 * Rk + 2 * H;
     seed("dspark_markov", Rk, H, V);
-    Vec st = randv(Rk, 0.5);
-    Vec w1 = randv(Rk, 0.5);
-    Vec hid = randv(H, 0.5);
-    Vec hring = randv(size_t(kHring) * H, 0.5);
-    const int ctx = 75;
-    DevParams* P = params(ctx, 0);
+    Vec st = randv(size_t(S) * Rk, 0.5);
+    Vec w1 = randv(size_t(S) * Rk, 0.5);
+    Vec hid = randv(size_t(S) * H, 0.5);
+    const int ctx[S] = {75, 0, 130};  // the second has no position before it: its ring's row reads as zeros
     float* d_st = up(st);
     float* d_w1 = up(w1);
     float* d_hid = up(hid);
-    float* d_hr = up(hring);
-    float* d_joint = dev<float>(size_t(2 * Rk + 2 * H));
-    dspark_markov_pack(P, d_st, d_w1, d_hid, d_hr, Rk, H, d_joint, 0);
-    Vec got_j = down(d_joint, size_t(2 * Rk + 2 * H));
-    Vec want_j(size_t(2 * Rk + 2 * H));
-    std::copy(st.begin(), st.end(), want_j.begin());
-    std::copy(w1.begin(), w1.end(), want_j.begin() + Rk);
-    std::copy(hid.begin(), hid.end(), want_j.begin() + 2 * Rk);
-    std::copy_n(&hring[size_t((ctx - 1) % kHring) * H], H, want_j.begin() + 2 * Rk + H);
-    expect("dspark_markov_pack", got_j, want_j, 1e-6);
+    float* d_joint = dev<float>(size_t(S) * J);
+    DSparkSeqs seqs{};
+    Vec hring[S];
+    DevParams* P[S];
+    float* d_hr[S];
+    for (int r = 0; r < S; ++r) {
+      hring[r] = randv(size_t(kHring) * H, 0.5);
+      d_hr[r] = up(hring[r]);
+      P[r] = params(ctx[r], 0);
+      seqs.e[first + r].P = P[r];
+      seqs.e[first + r].hring = d_hr[r];
+    }
+    dspark_markov_pack(seqs, first, S, d_st, d_w1, d_hid, Rk, H, d_joint, 0);
+    Vec got_j = down(d_joint, size_t(S) * J);
+    Vec want_j(size_t(S) * J, 0.0);
+    for (int r = 0; r < S; ++r) {
+      double* row = &want_j[size_t(r) * J];
+      std::copy_n(&st[size_t(r) * Rk], Rk, row);
+      std::copy_n(&w1[size_t(r) * Rk], Rk, row + Rk);
+      std::copy_n(&hid[size_t(r) * H], H, row + 2 * Rk);
+      if (ctx[r] > 0) std::copy_n(&hring[r][size_t((ctx[r] - 1) % kHring) * H], H, row + 2 * Rk + H);
+    }
+    expect("dspark_markov_pack (3 sequences)", got_j, want_j, 1e-6);
+    {  // a sequence alone, its embedding's row already in its joint row (w1_rows null: left as it is)
+      bool alone = true;
+      for (int r = 0; r < S; ++r) {
+        Vec init(J, 3.0);
+        float* d_j1 = up(init);
+        DSparkSeqs one{};
+        one.e[0] = seqs.e[first + r];
+        dspark_markov_pack(one, 0, 1, d_st + size_t(r) * Rk, nullptr, d_hid + size_t(r) * H, Rk, H, d_j1, 0);
+        const Vec j1 = down(d_j1, J);
+        for (int i = 0; i < J; ++i)
+          alone = alone && (i >= Rk && i < 2 * Rk ? j1[i] == 3.0 : j1[i] == got_j[size_t(r) * J + i]);
+        cudaFree(d_j1);
+      }
+      std::printf("  %-4s %-48s\n", alone ? "ok" : "FAIL", "dspark_markov_pack: a row == its sequence alone");
+      if (!alone) ++g_fail;
+    }
 
-    Vec jout = randv(3 * Rk, 1.0);
+    Vec jout = randv(size_t(S) * 3 * Rk, 1.0);
     Vec jbias = randv(3 * Rk, 0.3);
     float* d_jo = up(jout);
     float* d_jb = up(jbias);
-    float* d_mk = dev<float>(Rk);
-    dspark_markov_gate(d_jo, d_jb, Rk, d_st, d_mk, 0);
-    Vec got_st = down(d_st, Rk);
-    Vec got_mk = down(d_mk, Rk);
-    Vec want_st = st, want_mk(Rk), jo_b(3 * Rk);
-    for (int i = 0; i < 3 * Rk; ++i) jo_b[i] = jout[i] + jbias[i];
-    ops::dspark_markov_gate(jo_b.data(), Rk, want_st.data(), want_mk.data());
-    expect("dspark_markov_gate state", got_st, want_st, 1e-5);
-    expect("dspark_markov_gate markov", got_mk, want_mk, 1e-5);
+    float* d_mk = dev<float>(size_t(S) * Rk);
+    float* d_st1 = up(st);
+    float* d_mk1 = dev<float>(size_t(S) * Rk);
+    dspark_markov_gate(d_jo, d_jb, Rk, d_st, d_mk, 0, S);
+    for (int r = 0; r < S; ++r)
+      dspark_markov_gate(d_jo + size_t(r) * 3 * Rk, d_jb, Rk, d_st1 + size_t(r) * Rk, d_mk1 + size_t(r) * Rk, 0);
+    Vec got_st = down(d_st, size_t(S) * Rk);
+    Vec got_mk = down(d_mk, size_t(S) * Rk);
+    Vec want_st = st, want_mk(size_t(S) * Rk), jo_b(3 * Rk);
+    for (int r = 0; r < S; ++r) {
+      for (int i = 0; i < 3 * Rk; ++i) jo_b[i] = jout[size_t(r) * 3 * Rk + i] + jbias[i];
+      ops::dspark_markov_gate(jo_b.data(), Rk, &want_st[size_t(r) * Rk], &want_mk[size_t(r) * Rk]);
+    }
+    expect("dspark_markov_gate state (3 rows)", got_st, want_st, 1e-5);
+    expect("dspark_markov_gate markov (3 rows)", got_mk, want_mk, 1e-5);
+    expect_bits("dspark_markov_gate state: a row == the row alone", got_st, down(d_st1, size_t(S) * Rk));
+    expect_bits("dspark_markov_gate markov: a row == the row alone", got_mk, down(d_mk1, size_t(S) * Rk));
 
     Vec base = randv(V, 15.0);
     Vec bias = randv(V, 5.0);
@@ -5851,43 +5888,54 @@ void test_dspark() {
     for (int i = 0; i < V; ++i) want_l[i] = ops::softcap(base[i] + bias[i] + w2b[i], cap);
     expect("dspark_combine_logits", got_l, want_l, 2e-6);
 
-    // dspark_pick_step without and with oracle.
-    int* d_prev = dev<int>(1);
-    int* d_drafts = dev<int>(4);
-    int picked = 77;
-    CK(cudaMemcpy(d_prev, &picked, 4, cudaMemcpyHostToDevice));
-    dspark_pick_step(P, nullptr, 1, d_prev, d_drafts, 0);
-    auto dr0 = down_i(d_drafts, 4);
-    DevParams hPo{};
-    hPo.position = 10;
-    hPo.oracle_len = 20;
-    CK(cudaMemcpy(P, &hPo, sizeof(hPo), cudaMemcpyHostToDevice));
-    std::vector<int> oracle(20);
-    for (int i = 0; i < 20; ++i) oracle[i] = 100 + i;
-    int* d_or = dev<int>(20);
-    CK(cudaMemcpy(d_or, oracle.data(), 20 * 4, cudaMemcpyHostToDevice));
-    dspark_pick_step(P, d_or, 2, d_prev, d_drafts, 0);
-    auto dr1 = down_i(d_drafts, 4);
-    auto pr1 = down_i(d_prev, 1);
-    bool pick_ok = dr0[1] == 77 && dr1[2] == 113 && pr1[0] == 113;
-    std::printf("  %-4s %-48s\n", pick_ok ? "ok" : "FAIL", "dspark_pick_step (normal + oracle)");
+    // dspark_pick_step: the first sequence commits its pick, the second and third their oracles' tokens.
+    int* d_prev = dev<int>(S);
+    int* d_drafts[S];
+    int* d_or[S];
+    const int picked[S] = {77, 78, 79};
+    CK(cudaMemcpy(d_prev, picked, sizeof(picked), cudaMemcpyHostToDevice));
+    const int olen[S] = {0, 20, 140}, opos[S] = {75, 10, 130};
+    for (int r = 0; r < S; ++r) {
+      d_drafts[r] = dev<int>(4);
+      DevParams hP{};
+      hP.position = opos[r];
+      hP.oracle_len = olen[r];
+      CK(cudaMemcpy(P[r], &hP, sizeof(hP), cudaMemcpyHostToDevice));
+      std::vector<int> oracle(size_t(std::max(1, olen[r])));
+      for (int i = 0; i < olen[r]; ++i) oracle[size_t(i)] = 100 * (r + 1) + i;
+      d_or[r] = dev<int>(oracle.size());
+      CK(cudaMemcpy(d_or[r], oracle.data(), oracle.size() * 4, cudaMemcpyHostToDevice));
+      seqs.e[first + r].oracle = olen[r] ? d_or[r] : nullptr;
+      seqs.e[first + r].drafts = d_drafts[r];
+    }
+    dspark_pick_step(seqs, first, S, 2, d_prev, 0);
+    const auto pr = down_i(d_prev, S);
+    const auto dr0 = down_i(d_drafts[0], 4), dr1 = down_i(d_drafts[1], 4), dr2 = down_i(d_drafts[2], 4);
+    // (position + 1 + step: 13 of the second's oracle, 133 of the third's)
+    const bool pick_ok = dr0[2] == 77 && pr[0] == 77 && dr1[2] == 213 && pr[1] == 213 && dr2[2] == 433 &&
+                         pr[2] == 433 && dr0[1] == 0 && dr1[1] == 0 && dr2[3] == 0;
+    std::printf("  %-4s %-48s\n", pick_ok ? "ok" : "FAIL", "dspark_pick_step (3 sequences: a pick, two oracles)");
     if (!pick_ok) ++g_fail;
 
-    cudaFree(P);
+    for (int r = 0; r < S; ++r) {
+      cudaFree(P[r]);
+      cudaFree(d_hr[r]);
+      cudaFree(d_drafts[r]);
+      cudaFree(d_or[r]);
+    }
     cudaFree(d_st);
     cudaFree(d_w1);
     cudaFree(d_hid);
-    cudaFree(d_hr);
     cudaFree(d_joint);
     cudaFree(d_jo);
     cudaFree(d_jb);
     cudaFree(d_mk);
+    cudaFree(d_st1);
+    cudaFree(d_mk1);
     cudaFree(d_base);
     cudaFree(d_bias);
     cudaFree(d_w2b);
     cudaFree(d_prev);
-    cudaFree(d_drafts);
-    cudaFree(d_or);
   }
 }
 
