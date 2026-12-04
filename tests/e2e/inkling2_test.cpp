@@ -4283,7 +4283,8 @@ void test_prefill_loans_exec(const std::string& model_path) {
 // Sequences of an Inkling-2 target share rounds (regions/batch_rel.cpp): plain decoding, DSpark's rounds of every
 // width and lookup rounds together; requests that sample, with penalties, under a mask; past the sliding windows'
 // rings; after a rewind and a restored checkpoint; one sequence stopping while the others go on; sequences whose
-// drafts are accepted in runs (an oracle's) beside ones whose drafts are rejected.  With the fused layers and the
+// drafts are accepted in runs (an oracle's) beside ones whose drafts are rejected; more sequences than one launch
+// of their accepts takes.  With the fused layers and the
 // generic ones (fusion=0), with and without graphs.  The backend's report says each of those rounds ran its
 // sequences' rows together, in one launch for all of them where the layers are fused; a round with an adaptive plan
 // among its sequences', or of more than FLYX_MAX_ROWS rows, runs them one after the other.
@@ -4320,6 +4321,11 @@ void test_shared_rounds(const std::filesystem::path& dir, const std::string& mod
         std::vector<RoundMember> eight;
         for (int i = 0; i < 8; ++i) eight.push_back({seeded_prompt(6 + 2 * i, 20 + 9 * i, 5 + 2 * i), plain, 0, greedy});
         together += shared_rounds(e.get(), eight, "eight plain sequences" + tag, rounds);
+        // More sequences than one launch of their accepts takes (kAcceptSeqs): the launches in turn.
+        std::vector<RoundMember> twelve;
+        for (int i = 0; i < 12; ++i)
+          twelve.push_back({seeded_prompt(5 + i, 15 + 7 * i, 3 + 2 * i), plain, 0, i % 4 == 3 ? seeded : greedy});
+        together += shared_rounds(e.get(), twelve, "twelve plain sequences" + tag, rounds);
         together += shared_rounds(e.get(),
                                   {{seeded_prompt(20, 10, 7), plain, 0, greedy},
                                    {seeded_prompt(16, 30, 11), plain, 0, sampled},
@@ -4863,6 +4869,77 @@ void test_shared_rows_graph(const std::filesystem::path& dir, const std::string&
               std::to_string(graphs) + " leads, launched whenever it leads again (" + std::to_string(graphed) +
               " of " + std::to_string(stays + goes) + " rounds from " + std::to_string(captured) + " graphs)");
     check(graphs >= 2, turns + ": two sequences and more led rounds enough for a graph of theirs");
+  }
+}
+
+// The probability and margin a drafter's head gave each draft (flyx_round_result's draft_prob and draft_margin, which
+// a round's accept keeps where its plan drafts: the engine's confidence stopping learns from them) in rounds of
+// several sequences: every sequence's entries hold the bits its rounds alone give it, a sequence that drafts with
+// DSpark has them (its first draft's probability is not zero) and plain decoding none.  Ten sequences, more than one
+// launch of their accepts takes (kAcceptSeqs: launches in turn): by the order the backend gives a round's sequences
+// (their addresses) the first four and the last two draft, so each of the two launches holds drafts.  With the fused
+// layers (the accepts in one launch, regions/batch_rel.cpp), through the rounds that capture the rows' graph and
+// launch it, and with the generic ones (fusion=0: each sequence's own accept).
+void test_shared_confidences(const std::string& model, const std::string& dspark) {
+  for (const std::string opts : {"", "fusion=0"}) {
+    const std::string what = "the drafts' confidences in rounds of several sequences" +
+                             (opts.empty() ? std::string() : " (" + opts + ")");
+    auto e = load_engine(model, "cuda",
+                         {.speculative = true,
+                          .lookup = true,
+                          .prefill_chunk = 32,
+                          .width = kChosen,
+                          .drafter = "dspark",
+                          .drafter_files = {dspark},
+                          .backend_opts = opts});
+    const auto* api = e->api();
+    const flyx_gen_params g = greedy_params();
+    const size_t n = 10;
+    std::vector<std::unique_ptr<Session>> alone(n), together(n);
+    std::vector<flyx_seq*> seqs(n);
+    for (size_t i = 0; i < n; ++i) {
+      const std::vector<int32_t> prompt = seeded_prompt(6 + int(i), 12 + 9 * int(i), 5 + 2 * int(i));
+      int position = 0;
+      int32_t next = 0;
+      alone[i] = prompted_session(e.get(), prompt, g, what, &position, &next);
+      together[i] = prompted_session(e.get(), prompt, g, what, &position, &next);
+      seqs[i] = together[i]->seq();
+    }
+    std::vector<flyx_plan*> plans(n);
+    for (size_t i = 0; i < n; ++i) {
+      size_t before = 0;  // the sequences the backend's order puts ahead of this one
+      for (size_t j = 0; j < n; ++j) before += std::less<const flyx_seq*>()(seqs[j], seqs[i]);
+      plans[i] = round_plan_of(*e, before < 4 || before >= 8 ? 1 : 0);  // 6 x 2 + 4 x 1 = 16 rows
+    }
+    const std::vector<const flyx_gen_params*> gens(n, &g);
+    int total = 0, same = 0, drafted = 0, kept = 0;
+    bool ok = true;
+    for (int r = 0; r < 10 && ok; ++r) {
+      std::vector<flyx_round_result> a(n), b(n);
+      for (size_t i = 0; i < n; ++i)
+        ok = ok && api->launch(plans[i], alone[i]->seq(), &g) == 0 && api->read(alone[i]->seq(), &a[i]) == 0;
+      ok = ok && api->launch_batch(plans.data(), seqs.data(), gens.data(), int32_t(n)) == 0;
+      for (size_t i = 0; i < n; ++i) ok = ok && api->read(seqs[i], &b[i]) == 0;
+      if (!ok) {
+        std::printf("  %s: %s\n", what.c_str(), api->last_error());
+        break;
+      }
+      for (size_t i = 0; i < n; ++i, ++total) {
+        const flyx_round_result &x = a[i], &y = b[i];
+        same += same_entry(x, y) && std::memcmp(x.draft_prob, y.draft_prob, sizeof(x.draft_prob)) == 0 &&
+                std::memcmp(x.draft_margin, y.draft_margin, sizeof(x.draft_margin)) == 0;
+        if (x.n_drafts > 0) {
+          ++drafted;
+          kept += x.draft_prob[0] > 0.f && y.draft_prob[0] > 0.f;
+        }
+      }
+    }
+    check(ok && total > 0 && same == total,
+          what + ": each sequence's ring entries with its drafts' probability and margin are those of its rounds " +
+              "alone, bit for bit (" + std::to_string(same) + " of " + std::to_string(total) + ")");
+    check(drafted > 0 && kept == drafted,
+          what + ": a round that drafts keeps its drafts' probability and margin (" + std::to_string(kept) + " of " +
+              std::to_string(drafted) + " drafted rounds)");
   }
 }
 
@@ -5574,6 +5651,7 @@ int main(int argc, char** argv) {
         }
         std::printf("Inkling-2 Mini's heads: rounds of several sequences\n");
         test_shared_rounds(dir, heads_gguf.string(), heads_dspark.string());
+        test_shared_confidences(heads_gguf.string(), heads_dspark.string());
         test_shared_copy(dir, heads_gguf.string(), heads_dspark.string());
         test_shared_rows_graph(dir, heads_gguf.string(), heads_dspark.string());
         test_shared_in_flight(dir, heads_gguf.string(), heads_dspark.string());
