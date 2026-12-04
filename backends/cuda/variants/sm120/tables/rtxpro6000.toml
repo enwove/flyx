@@ -41,15 +41,20 @@ prefetch_experts = 8
 # 4.424 / 4.409 / 4.442 / 4.466; 2 rows: 5.935 / 5.944 / 5.938 / 5.967 / 5.998; 4 rows: 7.774 / 7.773 / 7.753 /
 # 7.777 / 7.813; 8 rows: 10.338 / 10.344 / 10.331 / 10.356 / 10.409.
 ahead_blocks = 8
-# The rows from which a staged expert dp4a GEMM takes whole experts as its tasks (kernels/moe.cu: moe_expert_tasks).
-# `cuda_bench roundexp ROUTES n=N w=W [layers=q8] expert=0,2` (the expert GEMMs of a round of N sessions x W rows as
-# its graph launches them, over the recorded routes of decode rows; us a visit from the grouping to the weighted
-# sum: the dp4a tile's tasks / whole experts), 2026-12-04, driver 620.70.06.  NVFP4 planes in 8 bits: 1 x 2 rows
-# 57.3 / 56.5, 1 x 4 82.4 / 79.5, 4 x 2 134.7 / 133.8, 1 x 8 119.0 / 116.6, 4 x 3 169.2 / 167.7, 8 x 2 200.4 / 195.3,
-# 4 x 4 197.5 / 191.1, 8 x 3 258.3 / 236.5, 8 x 4 304.0 / 267.8, 8 x 6 417.1 / 315.1.  Q8_0: 4 x 2 217.6 / 220.6,
-# 4 x 3 270.6 / 271.1, 8 x 2 325.2 / 321.4, 4 x 4 318.7 / 313.4, 8 x 3 405.5 / 381.0, 8 x 4 649.9 / 432.8, 8 x 6
-# 750.9 / 516.6.
+# The rows from which a staged expert dp4a GEMM takes whole experts as its tasks (kernels/moe.cu: moe_expert_tasks),
+# and the pairs from which such a task can take two task slots (moe_expert_spread).  `cuda_bench roundexp ROUTES
+# n=N w=W [layers=q8] [mix=1] expert=0,2 spread=0,2` (the expert GEMMs of a round of N sessions x W rows as its
+# graph launches them, over the recorded routes of decode rows; us a visit from the grouping to the weighted sum:
+# the dp4a tile's tasks / whole experts in one slot each / with two slots from 2 pairs), 2026-12-04, driver
+# 620.70.06.  NVFP4 planes in 8 bits: 1 x 2 rows 57.3 / 56.5 / 56.7, 1 x 4 82.4 / 79.5 / 78.1, 4 x 2 134.7 / 133.8 /
+# 129.0, 1 x 8 119.0 / 116.6 / 110.6, 4 x 3 169.2 / 167.7 / 159.5, 8 x 2 200.4 / 195.3 / 183.4, 4 x 4 197.5 / 191.1 /
+# 179.4, 8 x 3 258.3 / 236.5 / 220.1, 8 x 4 304.0 / 267.8 / 248.2, 8 x 6 417.1 / 315.1 / 304.1; sessions of
+# different prompt sets (mix=1): 4 x 3 176.7 / 176.2 / 169.6, 8 x 2 219.9 / 218.6 / 210.7, 8 x 4 313.3 / 286.5 /
+# 272.5.  Q8_0 (the tile / whole experts): 4 x 2 217.6 / 220.6, 4 x 3 270.6 / 271.1, 8 x 2 325.2 / 321.4, 4 x 4
+# 318.7 / 313.4, 8 x 3 405.5 / 381.0, 8 x 4 649.9 / 432.8, 8 x 6 750.9 / 516.6; two slots give its grid (a task's
+# column blocks one after another) nothing.
 moe_expert_tasks = { NVFP4 = 2, Q8_0 = 17 }
+moe_expert_spread = { NVFP4 = 2 }
 
 # Inkling-2-Mini's relative-position attention in prompt passes (24 query heads over 8 KV heads, head dim 128): a KV
 # head's three query heads with 64 rows of each a block (the wide kernel, 12 warps).  `cuda_bench tune rel_flash`,
