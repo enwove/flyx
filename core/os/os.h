@@ -16,10 +16,12 @@ namespace flyx::os {
 
 // Read-only unbuffered direct file reader bypassing the OS page cache
 // (O_DIRECT on Linux, F_NOCACHE on macOS, FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED on Windows).
-// Falls back to buffered positioned reads only when the filesystem rejects unbuffered I/O.
+// Falls back to buffered positioned reads only when the filesystem rejects unbuffered I/O, or when opened kCached.
 class DirectFile {
  public:
   static constexpr size_t kDefaultAlignment = 4096;
+  // kCached: the same positioned (on Windows overlapped) reads through the OS file cache, as the fallback's.
+  enum Mode { kUnbuffered, kCached };
   struct PageRead {
     uint64_t offset = 0;  // aligned to alignment()
     void* dst = nullptr;  // aligned to alignment()
@@ -31,7 +33,7 @@ class DirectFile {
   DirectFile(const DirectFile&) = delete;
   DirectFile& operator=(const DirectFile&) = delete;
 
-  bool open(const std::string& path, std::string* err = nullptr);
+  bool open(const std::string& path, std::string* err = nullptr, Mode mode = kUnbuffered);
   void close();
   bool is_open() const;
   bool is_direct() const { return direct_; }
@@ -89,8 +91,12 @@ class MappedFile {
   bool read_at(uint64_t offset, void* dst, size_t bytes) const;
   // Reclaim clean resident pages of this read-only mapping. Its address and file contents stay valid.
   void release_pages() const;
-  // Unbuffered positioned read via a DirectFile opened by its path on first use; falls back to buffered read_at where
-  // that open fails or finds another file at the path than the one mapped.
+  // Positioned reads via a DirectFile opened by its path on first use, for tensors read on demand rather than through
+  // the mapping: unbuffered on POSIX; on Windows through the file cache (kCached), because NTFS serializes unbuffered
+  // reads of a file that has a mapping (a section), one read at a time whatever the number in flight.  Measured on an
+  // NVMe drive: 65,536 random 4 KiB reads of an 11.5 GB file from 512 threads took 4.7 s with the file mapped and 0.1 s
+  // without; cached, 0.24 s with it mapped.  Falls back to buffered read_at where that open fails or finds another file
+  // at the path than the one mapped.
   bool read_direct(uint64_t offset, void* dst, size_t bytes) const;
   bool read_direct_batch(const DirectFile::PageRead* reqs, size_t count) const;
   bool direct_active() const;
