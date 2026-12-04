@@ -44,12 +44,13 @@ void Telemetry::loading() {
   s_.phase = TelemetrySnapshot::kLoading;
 }
 
-void Telemetry::loaded(const ModelInfo& m, uint64_t ledger_used) {
+void Telemetry::loaded(const ModelInfo& m, uint64_t ledger_used, uint64_t host_held) {
   std::lock_guard<std::mutex> lock(mu_);
   s_.loaded = true;
   s_.loaded_at = os::unix_seconds();
   s_.model = m;
   s_.ledger_used = ledger_used;
+  s_.host_held = host_held;
   if (s_.phase == TelemetrySnapshot::kUnloaded || s_.phase == TelemetrySnapshot::kLoading)
     s_.phase = TelemetrySnapshot::kIdle;
 }
@@ -61,14 +62,22 @@ void Telemetry::unloaded() {
   s_.phase = TelemetrySnapshot::kUnloaded;
   s_.ledger_used = 0;
   s_.host_mapped = 0;
+  s_.host_held = 0;
   s_.sessions.clear();
 }
 
-void Telemetry::memory(uint64_t ledger_used, uint64_t host_mapped, std::vector<TelemetrySnapshot::Slot> sessions) {
+void Telemetry::memory(uint64_t ledger_used, uint64_t host_mapped, uint64_t host_held,
+                       std::vector<TelemetrySnapshot::Slot> sessions) {
   std::lock_guard<std::mutex> lock(mu_);
   s_.ledger_used = ledger_used;
   s_.host_mapped = host_mapped;
+  s_.host_held = host_held;
   s_.sessions = std::move(sessions);
+}
+
+std::optional<SwitchRelease> switch_release(const TelemetrySnapshot& t) {
+  if (!t.loaded) return std::nullopt;  // the model it describes was released: nothing more to give back
+  return SwitchRelease{t.model.device, t.model.ledger_budget, t.host_held, t.model.host_keep_profile};
 }
 
 Telemetry::Running* Telemetry::find(int id) {

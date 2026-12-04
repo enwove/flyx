@@ -84,6 +84,9 @@ void insert_input_lit(const jinja::value_object& obj, const char* key, jinja::va
 jinja::value to_jinja_value(const ojson& j, bool mark_input, int depth = 0) {
   if (j.is_null()) return jinja::mk_val<jinja::value_none>();
   if (j.is_boolean()) return jinja::mk_val<jinja::value_bool>(j.get<bool>());
+  // An unsigned id past INT64_MAX keeps its digits (a 64-bit int would render it negative): as Python's int does.
+  if (j.is_number_unsigned() && j.get<uint64_t>() > uint64_t(INT64_MAX))
+    return jinja::mk_val<jinja::value_uint>(j.get<uint64_t>());
   if (j.is_number_integer()) return jinja::mk_val<jinja::value_int>(j.get<int64_t>());
   if (j.is_number_float()) {
     const double d = j.get<double>();
@@ -134,6 +137,8 @@ jinja::value message_to_jinja(const ChatMessage& m) {
     insert_input_lit(obj, "content", make_jinja_string(m.content, true));
   }
   if (m.reasoning) insert_input_lit(obj, "reasoning_content", make_jinja_string(*m.reasoning, true));
+  else if (!m.reasoning_json.is_null())
+    insert_input_lit(obj, "reasoning_content", to_jinja_value(m.reasoning_json, true, 2));
   if (!m.tool_calls.empty()) {
     auto calls = jinja::mk_val<jinja::value_array>();
     calls->val_arr.reserve(m.tool_calls.size());
@@ -243,6 +248,7 @@ void hash_chat_message(uint64_t& h, const ChatMessage& m) {
   hash_str(h, m.content);
   hash_u64(h, m.reasoning ? 1u : 0u);
   if (m.reasoning) hash_str(h, *m.reasoning);
+  hash_ojson(h, m.reasoning_json);
   hash_u64(h, m.tool_calls.size());
   for (const auto& c : m.tool_calls) {
     hash_str(h, c.id);
@@ -265,7 +271,8 @@ void hash_chat_message(uint64_t& h, const ChatMessage& m) {
 
 bool same_chat_message(const ChatMessage& a, const ChatMessage& b) {
   if (a.role != b.role || a.content != b.content || a.reasoning != b.reasoning || a.tool_call_id != b.tool_call_id ||
-      a.name != b.name || a.tool_calls.size() != b.tool_calls.size() || a.parts.size() != b.parts.size())
+      a.name != b.name || a.tool_calls.size() != b.tool_calls.size() || a.parts.size() != b.parts.size() ||
+      !same_ojson(a.reasoning_json, b.reasoning_json))
     return false;
   for (size_t i = 0; i < a.tool_calls.size(); ++i)
     if (a.tool_calls[i].id != b.tool_calls[i].id || a.tool_calls[i].name != b.tool_calls[i].name ||

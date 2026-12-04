@@ -47,6 +47,14 @@ nlohmann/json is ours (`third_party/nlohmann`). Differences from upstream:
   (sorting object keys lexicographically in UTF-8 order, matching Python's
   `json.dumps(..., sort_keys=True)`); upstream threw `not_implemented_exception`.
   Needed by Inkling-2-Mini's chat template. Marked `flyx:` in the source.
+* `jinja/value.h`, `jinja/value.cpp`: `value_uint_t`, an Integer above
+  `INT64_MAX` (JSON's unsigned 64-bit range, e.g. an id in a tool call's
+  arguments) whose text (output, `~`, `| string`, `tojson`) is its exact
+  digits, as Python's int prints them; upstream holds every integer as
+  `int64_t`, so such a value renders as a negative number.
+  `core/render/chat.cpp` makes one for such a JSON number
+  (`tests/core/render/chat_cases.py`, the 64-bit id case).  Marked `flyx:`
+  in the source.
 
 Everything else is byte-for-byte upstream.
 

@@ -72,6 +72,10 @@ struct ChatMessage {
   // Multimodal content parts (non-empty when a message carries images alongside text).
   // Kept last so existing aggregate initializers for text-only messages remain valid.
   std::vector<ContentPart> parts;
+  // reasoning_content the client gave as JSON other than text (a list of text blocks): the template gets it as given,
+  // as transformers hands it over (Qwen4's joins the blocks' text; a template that reads only a string leaves it out).
+  // `reasoning` is then unset; null when the thinking came as text or not at all.
+  ojson reasoning_json;
 };
 
 struct ChatOptions {

@@ -362,6 +362,7 @@ export default {
     "file fits": "파일 들어감",
     "file too big": "파일이 너무 큼",
     "The server has not said how much GPU memory a model may take.": "모델이 쓸 수 있는 GPU 메모리를 서버가 알려 주지 않았습니다.",
+    "Not known: whether it fits turns on whether one of the file's other parts holds a table the load keeps off the GPU, and that part was not read (the model's architecture is not known here, or the part's header could not be read).": "알 수 없음: 들어가는지는 파일의 다른 분할 부분 중 하나가 로드 시 GPU 밖에 두는 테이블을 담고 있는지에 달려 있는데, 그 부분을 읽지 않았습니다(여기서 모델의 아키텍처를 알 수 없거나, 그 부분의 헤더를 읽지 못했습니다).",
     "Drafters": "Drafters",
     "folder": "폴더",
     "Nothing matches.": "일치하는 항목이 없습니다.",

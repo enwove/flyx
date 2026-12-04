@@ -153,13 +153,13 @@ def check(url):
     assert not failures, failures
 
 
-def serve_cases(check):
+def serve_cases(check, ctx=8192):
     exe, asset = (Path(arg).resolve() for arg in sys.argv[1:])
     with tempfile.TemporaryDirectory() as tmp:
         env = server_env(tmp, exe)
         template = Path(tmp) / "chat.jinja"
         template.write_text("{% for m in messages %}{{ m.content }}{% endfor %}", encoding="utf-8")
-        serve(exe, tmp, env, [asset], check, ctx=8192,
+        serve(exe, tmp, env, [asset], check, ctx=ctx,
               options=["--name", "test model", "--sessions", "1", "--no-spec", "--chat-template", template])
 
 

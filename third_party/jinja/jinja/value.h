@@ -252,6 +252,20 @@ protected:
 using value_int = std::shared_ptr<value_int_t>;
 
 
+// flyx: an integer above INT64_MAX, as JSON's unsigned 64-bit numbers (an id in a tool call's arguments) can be.  An
+// Integer whose text (output, `~`, `| string`, tojson) is its exact digits, as Python's int prints them, where
+// value_int_t would wrap it to a negative number; comparisons and arithmetic go through as_float() as for any
+// number, and as_int() (indexes, ranges) still wraps.  See README.flyx.md.
+struct value_uint_t : public value_int_t {
+    uint64_t val_uint;
+    value_uint_t(uint64_t v) : value_int_t(static_cast<int64_t>(v)), val_uint(v) {
+        val_flt = static_cast<double>(v);
+    }
+    virtual string as_string() const override { return std::to_string(val_uint); }
+};
+using value_uint = std::shared_ptr<value_uint_t>;
+
+
 struct value_float_t : public value_t {
     value val;
     value_float_t(double v) {

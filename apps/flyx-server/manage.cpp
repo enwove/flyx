@@ -58,6 +58,7 @@
 #include <future>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <tuple>
 
@@ -127,18 +128,161 @@ struct Listed {
 
 ojson or_null(const std::string& s) { return s.empty() ? ojson(nullptr) : ojson(s); }
 
-// A model file of a directory, as the panel lists it: its path is the name that loads it.
-Listed dir_entry(const apps::LocalModel& m, const apps::PathAllowFn& allow = {}) {
+// A table the load reads from a GGUF's file (interfaces::ple_table_name; llama.cpp's PLE-only split, as Qwen4's GGUFs
+// keep their n-gram table in their last file) as its split's parts past the first say it: the bytes of the part that
+// holds nothing but it, and the largest part whose header was not read (that table or weights: plan::FileBytes).
+struct TableBytes {
+  uint64_t bytes = 0, unread = 0;
+};
+
+// What a part of a split holds of `table`, by its header (`prefix`, its first bytes): its data where it holds that
+// tensor alone, else 0; nullopt where the header cannot be read.
+std::optional<uint64_t> table_in_part(std::string prefix, uint64_t size, const std::string& table) {
+  const GgufPeek peek = gguf_peek_prefix(std::move(prefix));
+  if (!peek.valid) return std::nullopt;
+  return peek.tensors == 1 && peek.first_tensor == table && peek.data_offset && peek.data_offset <= size
+             ? size - peek.data_offset
+             : 0;
+}
+
+// The first 64 KiB of a file on disk of `size` bytes (a part's header): "" where it cannot be read.
+std::string file_head(const fs::path& file, uint64_t size) {
+  std::string head(size_t(std::min<uint64_t>(size, 64 << 10)), '\0');
+  std::ifstream in(file, std::ios::binary);
+  return in.read(head.data(), std::streamsize(head.size())) ? head : std::string();
+}
+
+// table_in_part of a part on disk, kept while the file keeps its size and time: a listing made again (each dashboard
+// refresh, a --models-dir on a network share) reads none of the headers it read; one that could not be read is read
+// again.
+std::optional<uint64_t> local_table_in_part(const fs::path& file, uint64_t size, const std::string& table) {
+  static std::mutex mu;
+  static std::map<std::string, std::tuple<uint64_t, fs::file_time_type, uint64_t>> known;  // "path|table" -> its bytes
+  std::error_code ec;
+  const fs::file_time_type modified = fs::last_write_time(file, ec);
+  if (ec) return table_in_part(file_head(file, size), size, table);
+  const std::string key = from_path(file) + "|" + table;
+  {
+    std::lock_guard<std::mutex> lock(mu);
+    if (const auto it = known.find(key);
+        it != known.end() && std::get<0>(it->second) == size && std::get<1>(it->second) == modified)
+      return std::get<2>(it->second);
+  }
+  const std::optional<uint64_t> here = table_in_part(file_head(file, size), size, table);
+  if (here) {
+    std::lock_guard<std::mutex> lock(mu);
+    if (known.size() >= 2048 && known.find(key) == known.end()) known.clear();
+    known[key] = {size, modified, *here};
+  }
+  return here;
+}
+
+// The table a GGUF on disk keeps in parts of its own (`parts`: every file of it, as gguf_part_paths names them), of
+// architecture `arch` (its first part's; "" where not read: every later part may hold the table).
+TableBytes local_table_bytes(const std::vector<std::string>& parts, const std::string& arch,
+                             const apps::PathAllowFn& allow) {
+  TableBytes out;
+  const std::string table = arch.empty() ? std::string() : interfaces::ple_table_name(arch);
+  if (!arch.empty() && table.empty()) return out;  // an architecture that reads no such table
+  for (size_t i = 1; i < parts.size(); ++i) {
+    std::error_code ec;
+    const uint64_t size = fs::file_size(to_path(parts[i]), ec);
+    if (ec) continue;
+    std::optional<uint64_t> here;
+    if (!table.empty() && (!allow || allow(parts[i])))
+      here = local_table_in_part(to_path(parts[i]), size, table);
+    if (here) out.bytes += *here;
+    else out.unread = std::max(out.unread, size);
+  }
+  return out;
+}
+
+// A Hub GGUF's TableBytes of `table` (the tensor its architecture's model reads from the file): each part past the
+// first, by its header, from the cached file or a 64 KiB range of it (none for a repository read from the cache).  A
+// part's answer is kept for the server's life by its commit and path (what pins its bytes), so a listing opened again
+// asks the Hub nothing; one whose header was not read is asked again.
+TableBytes table_bytes(const hub::Repo& r, const hub::GgufChoice& c, const std::string& table,
+                       const apps::PathAllowFn& allow) {
+  static std::mutex mu;
+  static std::map<std::string, uint64_t> known;  // "org/name@commit:path" -> the part's table bytes (0: no table)
+  TableBytes out;
+  const std::string snapshot = hub::snapshot_dir(r);
+  for (size_t i = 1; i < c.parts.size(); ++i) {
+    const hub::RepoFile& part = c.parts[i];
+    const std::string key = r.commit.empty() ? std::string() : r.id + "@" + r.commit + ":" + part.path + "|" + table;
+    if (!key.empty()) {
+      std::lock_guard<std::mutex> lock(mu);
+      if (const auto it = known.find(key); it != known.end()) {
+        out.bytes += it->second;
+        continue;
+      }
+    }
+    std::string prefix;
+    const fs::path local = snapshot.empty() ? fs::path() : to_path(snapshot) / to_path(part.path);
+    std::error_code ec;
+    if (!local.empty() && (!allow || allow(from_path(local))) && fs::file_size(local, ec) == part.size && !ec)
+      prefix = file_head(local, part.size);
+    else
+      prefix = hub::gguf_prefix(r, part, allow);
+    const std::optional<uint64_t> here = table_in_part(std::move(prefix), part.size, table);
+    if (!here) {
+      out.unread = std::max(out.unread, part.size);
+      continue;
+    }
+    out.bytes += *here;
+    if (!key.empty()) {
+      std::lock_guard<std::mutex> lock(mu);
+      known.emplace(key, *here);
+    }
+  }
+  return out;
+}
+
+// The table a Hub GGUF `c` keeps in parts of its own, its GGUFs of architecture `arch` ("" where not known: every part
+// past the first may hold the table).
+TableBytes split_table(const hub::Repo& r, const hub::GgufChoice& c, const std::string& arch,
+                       const apps::PathAllowFn& allow) {
+  TableBytes out;
+  if (c.parts.size() < 2) return out;
+  if (arch.empty()) {
+    for (size_t i = 1; i < c.parts.size(); ++i) out.unread = std::max(out.unread, c.parts[i].size);
+    return out;
+  }
+  const std::string table = interfaces::ple_table_name(arch);
+  return table.empty() ? out : table_bytes(r, c, table, allow);
+}
+
+// Where a load with default options would put a complete GGUF's `total` bytes on this machine (plan::fit_file, its
+// table where the load keeps it: host memory or a disk mapping, not the GPU; "unknown" where a part not read decides
+// it); null without a GPU reading.
+ojson fit_json(uint64_t total, const TableBytes& table, const plan::FitRoom* room) {
+  if (!room || !room->gpu) return nullptr;
+  const plan::FileFit f = plan::fit_file({total, table.bytes, table.unread}, *room);
+  return {{"kind", plan::fit_name(f.kind)}, {"gpu_bytes", f.gpu_bytes},
+          {"host_bytes", f.host_bytes}, {"disk_bytes", f.disk_bytes}, {"gpu_room", room->gpu},
+          {"host_room", room->host}, {"pinned_room", room->pinned == UINT64_MAX ? ojson(nullptr) : ojson(room->pinned)},
+          {"past_pinned", f.past_pinned}};
+}
+
+// A model file of a directory, as the panel lists it: its path is the name that loads it.  A GGUF model's table and
+// fit as GET /v1/hub/files gives a Hub file's (`room`: this machine's, null for none).
+Listed dir_entry(const apps::LocalModel& m, const apps::PathAllowFn& allow = {}, const plan::FitRoom* room = nullptr) {
   Listed l;
   const bool gguf = m.kind == "gguf";
   l.json = {{"name", m.path}, {"kind", m.kind}, {"source", "dir"}, {"repo", nullptr}, {"quant", or_null(m.quant)},
             {"file", m.file}, {"path", m.path}, {"root", or_null(m.root)}, {"size", m.size},
             {"modified", apps::modified_unix(m.modified)}, {"revision", nullptr}, {"current", true},
             {"mtp", gguf && m.mtp_layers > 0 ? ojson("in-file") : ojson(nullptr)}};
+  const GgufPeek header = gguf ? apps::gguf_header(m.path, allow) : GgufPeek{};
   if (m.kind == "gguf" || m.kind == "flyx") {  // what its file says it is and comes from
-    const flyx::ModelOrigin o = gguf ? flyx::ModelOrigin{"", apps::gguf_header(m.path, allow).base_models}
-                                     : flyx::model_origin(m.path, allow);
+    const flyx::ModelOrigin o = gguf ? flyx::ModelOrigin{"", header.base_models} : flyx::model_origin(m.path, allow);
     l.json["known_drafters"] = known_drafters_json(m.path, apps::known_drafters(o.repo, o.base_models, false, allow));
+  }
+  if (gguf) {
+    const TableBytes table =
+        m.parts > 1 ? local_table_bytes(gguf_part_paths(m.path, m.parts), header.arch, allow) : TableBytes{};
+    l.json["table_size"] = table.bytes ? ojson(table.bytes) : ojson(nullptr);
+    l.json["fit"] = fit_json(m.size, table, room);
   }
   if (m.kind == "drafter" && !m.drafter_kind.empty()) l.json["drafter_kind"] = m.drafter_kind;
   if (m.kind == "drafter") l.json["drafter_mode"] = m.drafter_mode;  // what a load is told: its header's alone
@@ -149,10 +293,13 @@ Listed dir_entry(const apps::LocalModel& m, const apps::PathAllowFn& allow = {})
 
 // What GET /v1/hub/cached lists: the cache's snapshots, refs/main's first, a file under one path once (refs/main's
 // copy, else the newest snapshot's); then the model directories' files.
-std::vector<Listed> listing(const Server& s, const httplib::Request* req = nullptr) {
+std::vector<Listed> listing(const Server& s, const httplib::Request* req = nullptr,
+                            const plan::FitRoom* room = nullptr) {
   const apps::PathAllowFn allow = req ? remote_path_policy(s, *req) : apps::PathAllowFn{};
   const std::vector<hub::Cached> snapshots = hub::cached(allow);
-  std::set<std::string> repos_with_mtp;  // the repository's MTP layer is in the cache, in any snapshot
+  // (repo, commit) holding an MTP layer of its own: what a load of that snapshot's model finds beside it (another
+  // snapshot's is not looked at)
+  std::set<std::pair<std::string, std::string>> snaps_with_mtp;
   std::set<std::pair<std::string, std::string>> snaps_with_mmproj;  // (repo, commit) holding a vision projector
   std::set<std::pair<std::string, std::string>> snaps_with_dflash2;
   std::vector<Listed> out;
@@ -201,13 +348,18 @@ std::vector<Listed> listing(const Server& s, const httplib::Request* req = nullp
       const auto& cls = item.cls;
       if (cls.kind == "mmproj") snaps_with_mmproj.insert({c.repo, c.commit});
       if (cls.drafter_kind == "dflash2") snaps_with_dflash2.insert({c.repo, c.commit});
-      if (cls.drafter_kind == "mtp") repos_with_mtp.insert(c.repo);
+      if (cls.drafter_kind == "mtp") snaps_with_mtp.insert({c.repo, c.commit});
       if (!seen.insert({c.repo, g.file.path}).second) continue;
       Listed l = entry(c.repo + ":" + item.selector, cls.kind, g.quant, g.file.path.substr(g.file.path.rfind('/') + 1),
                        item.disk, g.total_size, item.modified, cls.mtp_layers, cls.drafter_kind,
                        item.header_drafter_kind());
       l.vision = apps::reads_vision(cls.arch);
       if (g.split) l.json["parts"] = int(g.parts.size());
+      if (cls.kind == "gguf") {  // as GET /v1/hub/files counts the same file, from the cache's copy
+        const TableBytes table = split_table(r, g, cls.arch, allow);
+        l.json["table_size"] = table.bytes ? ojson(table.bytes) : ojson(nullptr);
+        l.json["fit"] = fit_json(g.total_size, table, room);
+      }
       for (const hub::RepoFile& p : g.parts) l.files.push_back(p.path), l.on_disk.push_back(disk_of(p.path));
       out.push_back(std::move(l));
     }
@@ -253,11 +405,12 @@ std::vector<Listed> listing(const Server& s, const httplib::Request* req = nullp
   }
   for (Listed& l : out) {
     if (l.json["kind"] != "gguf") continue;
-    if (l.json["mtp"].is_null() && repos_with_mtp.count(l.repo)) l.json["mtp"] = "in-repo";
+    if (l.json["mtp"].is_null() && snaps_with_mtp.count({l.repo, l.commit})) l.json["mtp"] = "in-repo";
     if (l.vision && snaps_with_mmproj.count({l.repo, l.commit})) l.json["mmproj"] = "in-repo";
     if (snaps_with_dflash2.count({l.repo, l.commit})) l.json["dflash2"] = "in-repo";
   }
-  for (const apps::LocalModel& m : apps::scan_model_dirs(s.models_dirs, 6, allow)) out.push_back(dir_entry(m, allow));
+  for (const apps::LocalModel& m : apps::scan_model_dirs(s.models_dirs, 6, allow))
+    out.push_back(dir_entry(m, allow, room));
   return out;
 }
 
@@ -288,14 +441,21 @@ bool dir_json(const Server& s, const httplib::Request& req, const std::string& a
   const fs::path given = fs::absolute(to_path(apps::expand_user_path(asked)), ec);
   const fs::path p = ec ? fs::path{} : fs::weakly_canonical(given, ec);
   if (ec || p.empty() || !fs::exists(p, ec)) return *err = asked + ": no such folder or file on this machine", false;
+  const plan::FitRoom room = fit_room(s);  // where a load would put its GGUFs on this machine
   const bool is_dir = fs::is_directory(p, ec);
   const fs::path base = is_dir ? p : p.parent_path();
   if (!is_dir) {
-    // The file alone: the scan of its folder knows whether it is a model's (and a split model's parts as one).
-    // Pre-authorize every sibling before inspection so remote callers cannot trigger SMB lookups via sibling links.
+    // The file alone: the scan of its folder knows whether it is a model's (and a split model's parts as one: any of
+    // them answers with it, as a load of any part reads them all).  Pre-authorize every sibling before inspection so
+    // remote callers cannot trigger SMB lookups via sibling links.
     for (const apps::LocalModel& m : apps::scan_model_dirs({from_path(base)}, 1, allow)) {
-      std::error_code e2;
-      if (fs::equivalent(to_path(m.path), p, e2)) models.push_back(dir_entry(m, allow).json);
+      const std::vector<std::string> files =
+          m.kind == "gguf" && m.parts > 1 ? gguf_part_paths(m.path, m.parts) : std::vector<std::string>{m.path};
+      if (std::any_of(files.begin(), files.end(), [&](const std::string& f) {
+            std::error_code e2;
+            return fs::equivalent(to_path(f), p, e2);
+          }))
+        models.push_back(dir_entry(m, allow, &room).json);
     }
     if (models.empty()) return *err = asked + ": not a model file (.gguf, .flyx)", false;
     *out = {{"path", from_path(p)}, {"parent", from_path(base)}, {"kind", "file"}, {"dirs", dirs}, {"models", models}};
@@ -316,7 +476,7 @@ bool dir_json(const Server& s, const httplib::Request& req, const std::string& a
   std::sort(subs.begin(), subs.end());
   for (const fs::path& sub : subs) dirs.push_back({{"name", from_path(sub.filename())}, {"path", from_path(sub)}});
   for (const apps::LocalModel& m : apps::scan_model_dirs({from_path(p)}, kLevels, allow))
-    models.push_back(dir_entry(m, allow).json);
+    models.push_back(dir_entry(m, allow, &room).json);
   const fs::path up = p.parent_path();
   *out = {{"path", from_path(p)}, {"parent", up.empty() || up == p ? ojson(nullptr) : ojson(from_path(up))},
           {"kind", "dir"}, {"dirs", dirs}, {"models", models}};
@@ -372,52 +532,6 @@ std::string base_of(const std::string& model, std::string* from, const apps::Pat
   return *from = "model", repo;
 }
 
-// The bytes of a GGUF's parts that hold nothing but `table`, the tensor its architecture's model reads from the file
-// (interfaces::ple_table_name; llama.cpp's PLE-only split, as Qwen4's GGUFs keep their n-gram table in their last
-// file): each part past the first, by its header, from the cached file or a 64 KiB range of it.  0 where none does or
-// a header cannot be read.  A part's answer is kept for the server's life by its commit and path (what pins its
-// bytes), so a listing opened again asks the Hub nothing; one whose header was not read is asked again.
-uint64_t table_bytes(const hub::Repo& r, const hub::GgufChoice& c, const std::string& table,
-                     const apps::PathAllowFn& allow) {
-  static std::mutex mu;
-  static std::map<std::string, uint64_t> known;  // "org/name@commit:path" -> the part's table bytes (0: no table)
-  uint64_t bytes = 0;
-  const std::string snapshot = hub::snapshot_dir(r);
-  for (size_t i = 1; i < c.parts.size(); ++i) {
-    const hub::RepoFile& part = c.parts[i];
-    const std::string key = r.commit.empty() ? std::string() : r.id + "@" + r.commit + ":" + part.path + "|" + table;
-    if (!key.empty()) {
-      std::lock_guard<std::mutex> lock(mu);
-      if (const auto it = known.find(key); it != known.end()) {
-        bytes += it->second;
-        continue;
-      }
-    }
-    std::string prefix;
-    const fs::path local = snapshot.empty() ? fs::path() : to_path(snapshot) / to_path(part.path);
-    std::error_code ec;
-    if (!local.empty() && (!allow || allow(from_path(local))) && fs::file_size(local, ec) == part.size && !ec) {
-      std::ifstream in(local, std::ios::binary);
-      prefix.resize(size_t(std::min<uint64_t>(part.size, 64 << 10)));
-      if (!in.read(prefix.data(), std::streamsize(prefix.size()))) prefix.clear();
-    } else {
-      prefix = hub::gguf_prefix(r, part, allow);
-    }
-    const GgufPeek peek = gguf_peek_prefix(std::move(prefix));
-    if (!peek.valid) continue;
-    const uint64_t here = peek.tensors == 1 && peek.first_tensor == table && peek.data_offset &&
-                                  peek.data_offset <= part.size
-                              ? part.size - peek.data_offset
-                              : 0;
-    bytes += here;
-    if (!key.empty()) {
-      std::lock_guard<std::mutex> lock(mu);
-      known.emplace(key, here);
-    }
-  }
-  return bytes;
-}
-
 ojson repo_json(const hub::Repo& r, const apps::PathAllowFn& allow = {}, const plan::FitRoom* room = nullptr) {
   ojson ggufs = ojson::array();
   ojson companions = ojson::array();
@@ -449,31 +563,23 @@ ojson repo_json(const hub::Repo& r, const apps::PathAllowFn& allow = {}, const p
   ojson mtp = nullptr, mmproj = nullptr;
   // The table each split model keeps in a file of its own, its parts' headers read side by side (a range request
   // each): where the load keeps it (host memory or a disk mapping, not the GPU) decides whether the model fits.
-  const std::string table = repo_arch.empty() ? std::string() : interfaces::ple_table_name(repo_arch);
-  std::vector<std::future<uint64_t>> tables(choices.size());
+  std::vector<std::future<TableBytes>> tables(choices.size());
   for (size_t i = 0; i < choices.size(); ++i)
-    if (!table.empty() && choices[i].cls.kind == "gguf" && choices[i].choice.parts.size() > 1)
-      tables[i] = std::async(std::launch::async, table_bytes, std::cref(r), std::cref(choices[i].choice),
-                             std::cref(table), std::cref(allow));
+    if (choices[i].cls.kind == "gguf" && choices[i].choice.parts.size() > 1)
+      tables[i] = std::async(std::launch::async, split_table, std::cref(r), std::cref(choices[i].choice),
+                             std::cref(repo_arch), std::cref(allow));
   bool has_dflash = false, has_dflash_arch = false;  // a DFlash2 drafter; any arch=dflash drafter (DFlash2, DSpark)
   for (size_t i = 0; i < choices.size(); ++i) {
     const auto& item = choices[i];
     const auto& c = item.choice;
     if (item.cls.kind.empty() || (item.cls.kind == "mmproj" && !repo_vision)) continue;
     if (item.cls.kind == "gguf") {
-      const uint64_t table_size = tables[i].valid() ? tables[i].get() : 0;
-      ojson fit = nullptr;  // where the load would put it on this machine: none without a GPU reading
-      if (room && room->gpu && c.complete) {
-        const plan::FileFit f = plan::fit_file({c.total_size, table_size}, *room);
-        fit = {{"kind", plan::fit_name(f.kind)}, {"gpu_bytes", f.gpu_bytes}, {"host_bytes", f.host_bytes},
-               {"disk_bytes", f.disk_bytes}, {"gpu_room", room->gpu}, {"host_room", room->host},
-               {"pinned_room", room->pinned == UINT64_MAX ? ojson(nullptr) : ojson(room->pinned)},
-               {"past_pinned", f.past_pinned}};
-      }
+      const TableBytes table = tables[i].valid() ? tables[i].get() : TableBytes{};
       ggufs.push_back({{"name", r.id + ":" + item.selector + rev_suffix}, {"quant", c.quant}, {"size", c.total_size},
                        {"split", c.split}, {"parts", int(c.parts.size())}, {"complete", c.complete},
                        {"cached", item.cached}, {"disk", item.cached ? ojson(item.disk) : ojson(nullptr)},
-                       {"table_size", table_size ? ojson(table_size) : ojson(nullptr)}, {"fit", fit}});
+                       {"table_size", table.bytes ? ojson(table.bytes) : ojson(nullptr)},
+                       {"fit", c.complete ? fit_json(c.total_size, table, room) : ojson(nullptr)}});
       continue;
     }
     if (!c.complete) continue;
@@ -888,7 +994,8 @@ void add_manage_routes(httplib::Server& http, Server* s) {
   http.Get("/v1/hub/cached", [s](const httplib::Request& q, httplib::Response& r) {
     if (!require_access(*s, q, r, Access::kManage, "loading models")) return;
     ojson models = ojson::array();
-    for (Listed& l : listing(*s, &q)) models.push_back(std::move(l.json));
+    const plan::FitRoom room = fit_room(*s);
+    for (Listed& l : listing(*s, &q, &room)) models.push_back(std::move(l.json));
     ojson dirs = ojson::array();
     for (const std::string& d : s->models_dirs) dirs.push_back(d);
     const auto cache = hub::resolve_cache_dir();
