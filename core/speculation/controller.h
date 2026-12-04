@@ -25,6 +25,7 @@ class SharedTokens {
     sum_.assign(rounds, 0.0);
     n_.assign(rounds, 0.0);
     credit_ = 0;
+    look_ = miss_ = -1;
   }
   void add(size_t round, double tokens) {
     std::lock_guard<std::mutex> lock(mu_);
@@ -47,11 +48,29 @@ class SharedTokens {
     std::lock_guard<std::mutex> lock(mu_);
     credit_ = std::clamp(credit_ + ms, 0.0, std::max(0.0, cap));
   }
+  // Prompt lookup's drafts put to the test and those missed over the engine's sessions' lookup rounds
+  // (RoundChooser: where a reply's start): false before any.
+  bool lookup_seen(double* look, double* miss) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!(look_ > 0)) return false;
+    *look = look_;
+    *miss = miss_;
+    return true;
+  }
+  // A lookup round put `tested` drafts to the test and missed `missed`: the counts kept `keep`, from `look0`, `miss0`
+  // before any.
+  void lookup_add(double tested, double missed, double keep, double look0, double miss0) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!(look_ > 0)) look_ = look0, miss_ = miss0;
+    look_ = keep * look_ + tested;
+    miss_ = keep * miss_ + missed;
+  }
 
  private:
   mutable std::mutex mu_;
   std::vector<double> sum_, n_;
   double credit_ = 0;
+  double look_ = -1, miss_ = -1;
 };
 
 // What a round costs at a context (RoundCosts: the load's timings, then the rounds the engine's sessions read).

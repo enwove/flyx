@@ -59,6 +59,8 @@ class ColdDriver {
   // A failure in seq's visits since the last take: throws it (std::runtime_error), once.  Until then seq's later
   // visits are released without computing, so none of its rounds waits on a word that never comes.
   void take_error(const flyx_seq* seq);
+  // Whether take_error(seq) would throw now; it takes nothing.
+  bool has_error(const flyx_seq* seq);
   // Clears dead_ (and any latched failure for seq, or all failures if seq is null) once drained and idle.
   void reset(const flyx_seq* seq = nullptr);
   // Drops any untaken failure recorded for a closed sequence so heap address reuse cannot poison a later session.

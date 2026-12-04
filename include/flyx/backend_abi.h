@@ -51,8 +51,9 @@ extern "C" {
  * ABI 77: flyx_attn_block::yarn for rotary frequency and attention scaling.
  * ABI 78: flyx_device_info::display and mem_card (the card as a repository's flyx-tiers.json names it).
  * ABI 79: flyx_model_desc::instance (what a backend read from a model's weights is kept for its lifetime).
- * ABI 80: optional flyx_backend_api::vision_room. */
-#define FLYX_BACKEND_ABI_VERSION 80u
+ * ABI 80: flyx_dflash2_block::causal (a DFlash2 block whose rows attend causally within it).
+ * ABI 82: optional flyx_backend_api::vision_room. */
+#define FLYX_BACKEND_ABI_VERSION 82u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -501,8 +502,8 @@ typedef enum {
 
 /* DFlash2 block drafter (python/reference/flyx_ref/draft.py): `block`
  * rows (the anchor, then mask_token) through its layers, attending to the
- * context K/V and to each other (not causal; with a window, only to the
- * positions less than `window` from their own), then per row norm, the head's
+ * context K/V and to each other (both ways unless causal; with a window, only
+ * to the positions less than `window` from their own), then per row norm, the head's
  * top sel_topk, and the selector walk (sel_hid, sel_pred, sel_succ).  Its
  * context: fc(the residual rows tapped at n_taps points, side by side) ->
  * hidden_norm -> each layer's k (k_norm, rope) and v into its cache.  The
@@ -514,7 +515,11 @@ typedef enum {
  * precision hint beside a target of float weights).  ABI 52: the
  * selector optional (sel_rank 0: sel_pred, sel_succ and sel_hid are -1, the
  * walk takes the head's top sel_topk by their logits alone; DFlash: one, each
- * row's best). */
+ * row's best).  ABI 80: causal (nonzero: each row of the block attends to the
+ * context and to the block's rows up to its own, never to a later one, within
+ * the window as above; its convolutions are causal either way, so no row then
+ * reads a row after it and a block of fewer rows drafts the same first
+ * drafts). */
 typedef struct {
   int32_t hidden, n_heads, n_kv, head_dim, inter;
   int32_t block, mask_token, n_taps, conv_taps, conv_group, sel_rank, sel_topk;
@@ -529,6 +534,7 @@ typedef struct {
   int32_t softcap_mode;                /* ABI 46: flyx_dflash2_softcap_mode */
   int32_t draft_from;                  /* ABI 49: the block's first row that drafts: 1, or 0 (the anchor's) */
   int32_t q8_weights;                  /* ABI 49: beside float target weights, 0: backend chooses, 1: request Q8_0 */
+  int32_t causal;                      /* ABI 80: nonzero, the block's rows attend causally (see above) */
 } flyx_dflash2_block;
 
 /* A DFlash2 layer: attention (q, k, v, o; q/k norms; rotary on all dims) and
@@ -1049,8 +1055,8 @@ typedef struct {
    * whose file says NVFP4 inputs with bf16 ones where it does not. */
   int32_t fp4_inputs;
   uint64_t mem_total, mem_free;
-  /* Minimum free device bytes the backend's allocator enforces (ABI 53; e.g. Windows WDDM pieces/paged floor, 0 when
-   * unconstrained).  The planner clamps any smaller --vram-reserve to this floor. */
+  /* Minimum free device bytes at discovery (ABI 53; 0 when unconstrained). May include a live system memory budget
+   * beside the allocator's floor. The planner clamps any smaller --vram-reserve to this value for the initial fit. */
   uint64_t reserve_floor;
   /* Maximum rows a FLYX_PHASE_PREFILL program accepts in lower() (ABI 66; 0 = unlimited).  Filled by probe().
    * Core clamps automatic and widened prefill pass widths to min(kAutoMaxPrefillRows, max_prefill_rows) when > 0. */
@@ -1342,7 +1348,8 @@ typedef struct {
   /* What this process holds of the device as the system counts it, all of it: its models, their sequences and the
    * runtime's own (ABI 37).  0 where the system does not tell a process's share. */
   uint64_t process;
-  /* Minimum free device bytes the backend's allocator keeps free (ABI 53; 0 when unconstrained). */
+  /* Minimum free device bytes at the time of this report (ABI 53; 0 when unconstrained). Includes the allocator's
+   * floor and any live system memory budget. Use this reading for placement after discovery. */
   uint64_t reserve_floor;
   /* Of `weights`, what trim() gives back before anything drafts read: copies only the target's own rounds read, to
    * run faster (ABI 54).  The engine gives them back rather than put K/V of the context it was asked for in host
@@ -1604,7 +1611,10 @@ typedef struct flyx_backend_api {
    * FLYX_MAX_ROWS rows in all; the plans may differ in their drafter and
    * width only.  Each sequence gets what launch(plans[i], seqs[i], gens[i])
    * gives it, read with read(); the weights are read once for all of them.
-   * Returns without waiting. */
+   * Returns without waiting.  It fails only before any sequence's round
+   * went out (the caller launches a refused batch's rounds again one by
+   * one): a sequence whose round fails after another's went out reports
+   * that failure at its read, after its rounds before. */
   int (*launch_batch)(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens,
                       int32_t n);
   /* Host memory the device copies to and from at the bus's speed (ABI 22):
@@ -1736,11 +1746,10 @@ typedef struct flyx_backend_api {
    * measured (a load tries once: its later calls give the same answer, a later load tries again).  NULL: not
    * reported. */
   int (*host_copy_rate)(flyx_bmodel* m, double* bytes_per_ms);
-  /* ABI 72: optional.  estimate_load's companion, before any open: where these options leave cold experts to the CPU
-   * path, the experts off the device that `rows` rows route to at each resident count n = 0 .. n_out - 1, as the load's
-   * placement would rank them (the local decode profile the CPU path places by, every visit of a layer counted: what
-   * expert_cold_routes reports once the model is open).  Returns the entries written; 0 where no profile ranks them
-   * (no CPU path, or no trained profile).  Reads only. */
+  /* ABI 72: optional.  estimate_load's companion: the distinct experts off the device that `rows` rows route to
+   * at each resident count n = 0 .. n_out - 1, as the selected CPU or mapped placement would rank them. Counts
+   * every visit of a layer, as expert_cold_routes does on an open model. Returns the entries written, or 0 where
+   * the backend has no applicable routing profile. Reads only and requires no open model. */
   int32_t (*estimate_cold_routes)(const flyx_model_desc* desc, const flyx_open_options* opts, int32_t rows,
                                   double* out, int32_t n_out);
   /* ABI 73: optional.  What a decode round's attention takes at each of `n` depths on the open model, read exactly
@@ -1769,7 +1778,7 @@ typedef struct flyx_backend_api {
    * A prefill loan's lend, workspace and return then neither free nor take device memory.  Returns 0, negative on
    * error.  NULL: memory is freed and taken as pages move. */
   int (*keep_lent_pages)(flyx_bmodel* m, int32_t on);
-  /* ABI 80: optional.  The most patches of one image (one grid) encode_vision encodes on this vision plan now, by the
+  /* ABI 82: optional.  The most patches of one image (one grid) encode_vision encodes on this vision plan now, by the
    * device memory its buffers would take there and what it may take (CUDA: the prefill workspace it borrows, and free
    * memory past the floor device_malloc keeps): 0 with *out_patches set (0: none fits).  A caller encodes an image at
    * fewer patches rather than have it refused.  NULL: no bound but the plan's rows. */

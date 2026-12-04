@@ -24,8 +24,11 @@ struct TargetSpec {
   bool dspark_taps = false;        // architecture's programs give a DSpark drafter its taps: emit_pre_visit_taps()
                                    // before every layer and emit_post_norm_taps(); without them it drafts from
                                    // rows nothing wrote, so its file is refused
-  bool hc_taps = false;            // architecture carries multi-stream Hyper-Connection state across layers and
-                                   // taps the mean across streams (FLYX_TAP_HC_MEAN) on intermediate layers
+  bool hc_taps = false;            // architecture carries multi-stream Hyper-Connection state across layers: DSpark's
+                                   // pre-layer taps read the mean across streams (FLYX_TAP_HC_MEAN), and the tapped
+                                   // drafter's (DFlash2's block, DSpine, EAGLE-4) are the next layer's block input,
+                                   // emitted by the architecture's emit_block_input_taps() after that layer's read
+                                   // (the attention's MIX: its mixed rows), what SGLang's Qwen4 capture trains them on
 
   int padded_vocab() const { return vocab_padded > 0 ? vocab_padded : vocab; }
 };

@@ -82,26 +82,37 @@ void* DirectFile::alloc_aligned(size_t bytes, size_t alignment) {
 
 void DirectFile::free_aligned(void* ptr) { std::free(ptr); }
 
-bool DirectFile::open(const std::string& path, std::string* err) {
+bool DirectFile::same_file(intptr_t other) const {
+  struct stat a {}, b {};
+  return fd_ >= 0 && other >= 0 && fstat(fd_, &a) == 0 && fstat(int(other), &b) == 0 && a.st_dev == b.st_dev &&
+         a.st_ino == b.st_ino;
+}
+
+bool DirectFile::open(const std::string& path, std::string* err, Mode mode) {
   close();
   path_ = path;
   alignment_ = kDefaultAlignment;
   int fd = -1;
-#ifdef O_DIRECT
-  fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
-  if (fd >= 0) {
-    direct_ = true;
-  } else if (errno == EINVAL || errno == EOPNOTSUPP || errno == EPERM) {
+  if (mode == kCached) {
     fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     direct_ = false;
-  }
+  } else {
+#ifdef O_DIRECT
+    fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
+    if (fd >= 0) {
+      direct_ = true;
+    } else if (errno == EINVAL || errno == EOPNOTSUPP || errno == EPERM) {
+      fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+      direct_ = false;
+    }
 #elif defined(F_NOCACHE)
-  fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-  if (fd >= 0 && fcntl(fd, F_NOCACHE, 1) == 0) direct_ = true;
+    fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd >= 0 && fcntl(fd, F_NOCACHE, 1) == 0) direct_ = true;
 #else
-  fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-  direct_ = false;
+    fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    direct_ = false;
 #endif
+  }
   if (fd < 0) {
     set_err(err, path + ": " + strerror(errno));
     return false;
@@ -346,6 +357,11 @@ bool RandomAccessFile::read_at(uint64_t offset, void* data, size_t n, std::strin
   return false;
 }
 
+uint64_t disk_bytes(const std::string& path) {
+  struct stat st {};
+  return stat(path.c_str(), &st) == 0 ? uint64_t(st.st_blocks) * 512 : 0;  // st_blocks: 512-byte units (POSIX)
+}
+
 bool MappedFile::read_at(uint64_t offset, void* data, size_t n) const {
   std::string err;
   return offset <= size_ && n <= size_ - offset && read_exact(fd_, offset, data, n, &err);
@@ -355,7 +371,7 @@ const DirectFile* MappedFile::ensure_direct() const {
   std::call_once(direct_once_, [&] {
     if (path_.empty()) return;
     auto df = std::make_unique<DirectFile>();
-    if (df->open(path_, nullptr)) direct_ = std::move(df);
+    if (df->open(path_, nullptr) && df->same_file(fd_)) direct_ = std::move(df);
   });
   return direct_.get();
 }
@@ -425,6 +441,17 @@ void* DynLib::symbol(const char* name) const { return handle_ ? dlsym(handle_, n
 std::vector<std::string> utf8_arguments(int argc, char** argv) { return std::vector<std::string>(argv, argv + argc); }
 
 void raw_utf8_stdio() {}
+
+std::string own_module_path() {
+  Dl_info info{};
+  if (dladdr(reinterpret_cast<void*>(&own_module_path), &info) != 0 && info.dli_fname && info.dli_fname[0] == '/')
+    return info.dli_fname;
+  char buf[PATH_MAX];
+  const ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+  if (n <= 0) return "";
+  buf[n] = 0;
+  return buf;
+}
 
 std::string executable_dir() {
   char buf[PATH_MAX];

@@ -672,4 +672,69 @@ OffloadPlan plan_offload(const flyx_model_desc& desc, const BackendOptions& opti
   }
   return plan;
 }
+
+int mapped_profile_routes(const flyx_model_desc& d, const BackendOptions& options, int rows, double* out, int n_out) {
+  if (!options.expert_adapt || options.expert_profile == "0") return 0;
+  const auto folder = expert_profile_folder(options.expert_profile);
+  std::error_code ec;
+  if (folder.empty() || !std::filesystem::is_directory(folder, ec)) return 0;
+  auto cold = options;
+  cold.gpu_experts = 0;  // derive the split geometry for all layers, without requiring all their pages to fit in RAM
+  const OffloadPlan plan = make_plan(d, cold);
+  if (!plan.direct) return 0;
+  struct Layer {
+    int visits = 0, top_k = 0;
+    std::vector<double> tail;
+  };
+  std::map<std::pair<int, int>, Layer> layers;
+  int most = 0;
+  for (const auto& g : plan.groups) {
+    most = std::max(most, g.experts);
+    for (const auto& pair : g.layers) layers.try_emplace(pair);
+  }
+  std::vector<const flyx_moe_block*> ordered;
+  for (int i = 0; i < d.n_blocks; ++i) {
+    if (d.blocks[i].kind != FLYX_BLOCK_MOE) continue;
+    const auto& f = d.blocks[i].moe;
+    const auto it = layers.find({f.separate_gate_up ? f.gate : f.gate_up, f.down});
+    if (it == layers.end()) continue;
+    if (!it->second.visits++) {
+      it->second.top_k = f.top_k;
+      ordered.push_back(&f);
+    }
+  }
+  if (ordered.empty()) return 0;
+  const auto print = offload_fingerprint(d, ordered);
+  std::map<std::pair<int, int>, const uint16_t*> priors;
+  bool has_prior = true;
+  std::vector<ProfileLayer> profile;
+  for (const auto* f : ordered) {
+    const auto pair = std::pair{f->separate_gate_up ? f->gate : f->gate_up, f->down};
+    const auto* prior = f->expert_prior;
+    has_prior &= prior && std::any_of(prior, prior + f->n_experts, [](uint16_t count) { return count != 0; });
+    priors.emplace(pair, prior);
+    profile.push_back({pair, std::vector<uint64_t>(size_t(f->n_experts))});
+  }
+  std::sort(profile.begin(), profile.end(), [](const auto& a, const auto& b) { return a.weights < b.weights; });
+  if (!cached_load_expert_profile(expert_profile_file(folder, print), print, &profile)) return 0;
+  for (auto& l : profile) {
+    if (has_prior)
+      for (size_t i = 0; i < l.scores.size(); ++i)
+        l.scores[i] += std::min(UINT64_MAX - l.scores[i], uint64_t(priors.at(l.weights)[i]) * kPriorWeight);
+    auto& layer = layers.at(l.weights);
+    layer.tail = route_tail(std::move(l.scores), layer.top_k, rows);
+  }
+  const int n = std::min(n_out, most + 1);
+  std::fill(out, out + n, 0.0);
+  for (const auto& g : plan.groups)
+    for (int experts = 0; experts < n; ++experts) {
+      const auto split = mapped_cold_split(g.experts, g.routed, g.layers.size(), experts);
+      for (size_t i = 0; i < g.layers.size(); ++i) {
+        const auto& l = layers.at(g.layers[i]);
+        out[experts] += l.visits * l.tail[size_t(g.experts - split[i])];
+      }
+    }
+  return n;
+}
+
 }  // namespace flyx::cuda

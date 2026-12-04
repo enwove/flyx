@@ -403,6 +403,9 @@ class Engine {
   // submission until the device finished it (`ms`): a sample of that width's pass time at the split the device holds
   // now (plan::PassTimes; the loans' price follows the recent ones beside the load's, their lower median).
   void note_pass_time(int rows, double ms);
+  // A session's sequence made in `ms` (Session::init): a move that places the session anew frees its sequence and
+  // makes it again, so until a move's own rest is measured (plan_move), its relayout_ms is the newest sequence's time.
+  void note_sequence_made(double ms);
   bool can_time_loan_pass(const Session& s, int rows) const;
   bool owns_prefill_loan(const Session& s) const { return loan_.owner.load(std::memory_order_acquire) == &s; }
   // Another session's generation holds a loan: a request starting on `s` waits for its next pass boundary.
@@ -505,10 +508,11 @@ class Engine {
   struct PlanQuery {
     int prompt = 0;           // the request's prompt tokens
     int reused = 0;           // of them, already in its session's state
-    int expected_length = 0;  // its expected end position (prompt and reply); 0: the prompt and the expected reply
+    int expected_length = 0;  // its expected end position (prompt and reply); 0: the recorded replies', else unbounded
     enum class Drafter { kOn, kOff, kReleased } drafter = Drafter::kOn;
     bool cpu_path = false;    // cold experts computed on the CPU: the split changes tokens, so no switching
     int session_rows = 0;     // the rows a pass of its session's sequence holds (Session::seq_rows; 0: the engine's)
+    int loan_base_rows = 0, loan_max_rows = 0;  // the session's pass width and backend limit, when a loan can run
   };
   struct PlanEstimate {
     bool ok = false;           // false: why
@@ -528,13 +532,21 @@ class Engine {
     // passes move alone, its state not copied (plan_move).
     bool in_place = false;
     double request_ms = 0;     // the request's predicted link time on it
+    plan::RequestCost current_cost, candidate_cost;  // the current request's costs for the switch policy
+    int loan_rows = 0, loan_experts = 0;  // a temporary loan beat the permanent plans
     double switch_ms = 0;      // the switch's predicted time (a width change's with it)
     // The most a later request loses on this plan: a move back (switch_ms), or without bound where none exists (a
     // continued state cannot come back from wider passes: plan_estimate).
     double back_ms = 0;
+    // What each request after this one gains there as the recorded ones say, an EWMA (plan::expected_gain; 0 with
+    // none recorded), each priced as this one is (the timed prompt passes where they reach), its loss at most back_ms.
+    double later_ms = 0;
     bool switch_pays = false;  // the rule would move there (judge_switch)
     plan::SessionPlan session; // the session's plan there
     plan::RequestSpan span;    // the request it priced
+    // No reply length known (no max_tokens, none recorded): span ends at the prompt, and no plan whose rounds run
+    // slower than the current one's is taken, by the estimate or by a move stepping down from it (plan_move).
+    bool reply_unbounded = false;
   };
   bool plan_dynamic() const {
     std::lock_guard lock(plan_mu_);
@@ -604,11 +616,15 @@ class Engine {
     // the load's seed and on every move since: a plan that takes room prices it too (plan_candidate), so a move in
     // place does not run the device short part way.
     uint64_t overshoot = 0;
+    std::map<int, uint64_t> measured_weights;  // live device weight bytes at splits the backend reached
     bool widths = false;
     flyx_open_options open{};  // the load's open options, for estimates at other splits
     std::string open_text;     // their backend options
     uint64_t estimate_free = 0, estimate_total = 0;
     uint64_t prefill_fixed_bytes = 0, prefill_row_bytes = 0;  // from estimate_load, for temporary loan workspaces
+    // A session's device bytes for each row its passes hold more (estimate_load's session_row_bytes: its window rings
+    // and stagings hold a pass's rows). seq_size sizes a sequence at the passes lowered now.
+    uint64_t session_row_bytes = 0;
     plan::LinkModel link;
     // Prompt passes timed from position 0 (time_loan_passes at load, then each fresh prompt's first: note_pass_time).
     plan::PassTimes pass_times;
@@ -683,6 +699,10 @@ class Engine {
   // False where the lent pages did not come back to the load's split.
   bool time_loan_passes(const flyx_open_options& opened);
   bool begin_prefill_loan_locked(Session& s, int from, int to, std::string* note);
+  plan::LoanRequest prefill_loan_request(const plan::SessionPlan& session, int from, int to, int base_rows,
+                                        int max_rows, plan::PassTimes* pass_times) const;
+  void note_weight_bytes(int experts, uint64_t bytes);
+  uint64_t shrink_bytes(int from, int to, uint64_t estimate) const;
   uint64_t prefill_loan_host_room() const;
   // The text timed prompt passes read (the pass compute probe's and time_loan_passes'), its tokens repeated to `n`.
   std::vector<int32_t> probe_pass_tokens(int n) const;
@@ -707,9 +727,11 @@ class Engine {
   // The engine's plan for a request with `span` on `session`, by the estimates (no move): the plan point and the
   // session's plan there; false where none fits.
   // own_held: the session's leases are still held (its own room counts as free for it). keep: keep its placement.
-  // A kept sequence keeps its bill too. A replacement at the active width is sized again.
+  // A kept sequence keeps its bill too. A replacement at the active width is sized again. sized_rows: the pass rows
+  // session.size was taken at (0: the passes lowered now); a sequence for wider passes takes their rows' growth.
   bool plan_candidate(const plan::SessionPlan& session, bool own_held, int experts, int rows, plan::PlanPoint* point,
-                      plan::SessionPlan* placed, uint64_t* room_left, bool keep = false, bool reallocate = false) const;
+                      plan::SessionPlan* placed, uint64_t* room_left, bool keep = false, bool reallocate = false,
+                      int sized_rows = 0) const;
   // The widths a request's plan prices a prefill pass at: the load's rows and their doublings up to 4,096 and the
   // context, and the current (just the current where they are given).
   std::vector<int> plan_widths() const;
@@ -749,6 +771,13 @@ class Engine {
   struct PlainLoad {
     bool probed = false, rounded_qsa = false;
     std::optional<ExpertArithmetic> experts;
+    // The answer came from an earlier load's record (cache_dir, cache_key), not from a drafter-free load this time;
+    // no_cache: load the target alone whatever the records hold (a load that took a record and failed).
+    bool cached = false, no_cache = false;
+    std::string cache_dir, cache_key;
+    // The drafter-free load's answer as its record holds it, kept once the load it was taken for opens (a load that
+    // fails leaves no record to fail with again).
+    std::string record;
   };
   // The target-only QSA probe also returns the expert arithmetic of the load it kept.
   bool load_with_expert_fit(const std::string& path, const EngineOptions& opt, std::string* err, int session_limit,
@@ -842,7 +871,9 @@ class Engine {
   mutable std::atomic<uint64_t> generation_epoch_{0};
   int round_ms_at_ = 0, round_ms_again_at_ = 0;
   uint64_t files_id_ = 0;  // the model's files by name, size and time (flyx_strata_request::plan_id)
-  std::string backend_build_;  // the backend library's file by path, size and time ("built in": none)
+  // The backend library's file by path, size and time (a backend linked into the core: "built in" and the core's), and
+  // the core's own file (the executable, or the library a binding loaded).
+  std::string backend_build_, core_build_;
   // Measures H2D pinned staging rate (ABI 65 link_rate) once per load when the load actually moves weights or K/V over
   // the host-device link; skipped on fully resident loads.
   void measure_link_rate();

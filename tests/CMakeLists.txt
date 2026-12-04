@@ -4,6 +4,7 @@
 #   core/modelfile/      the GGUF reader (the container); make_gguf.py writes the GGUF fixtures with the gguf package;
 #                        the .flyx reader on files that are wrong (write_flyx.h writes them)
 #   ops/dtype/           GGML block weights as float64 vs the gguf package's decoder
+#                        and float weights to Q4_K and IQ4_XS blocks (draft-only experts) read back through it
 #   ops/                 the float64 references' sums side by side: each output the bits of its sum alone; DV's
 #                        trees, selector table (ops/draft/) and canvas (ops/canvas/) vs the Python reference
 #   models/              a model's description from a GGUF file means the one from its .flyx file; DV's description
@@ -228,6 +229,7 @@ flyx_add_unit_test(parked_edit_test core/session/parked_edit_test.cpp)
 flyx_add_unit_test(request_test core/exec/request_test.cpp)
 flyx_add_unit_test(reply_text_test core/exec/reply_text_test.cpp)
 flyx_add_unit_test(chooser_test core/speculation/chooser_test.cpp)
+flyx_add_unit_test(lookup_memory_test core/speculation/lookup_memory_test.cpp)
 flyx_add_unit_test(calibrate_test core/speculation/calibrate_test.cpp)
 flyx_add_unit_test(round_costs_test core/speculation/round_costs_test.cpp)
 flyx_add_unit_test(thinking_budget_test core/exec/thinking_budget_test.cpp)
@@ -242,6 +244,8 @@ flyx_add_unit_test(prefill_loan_test core/plan/prefill_loan_test.cpp)
 flyx_add_unit_test(golden_test e2e/golden_test.cpp)
 flyx_add_unit_test(gguf_test core/modelfile/gguf_test.cpp)
 flyx_add_unit_test(ggml_test ops/dtype/ggml_test.cpp)
+flyx_add_unit_test(quantize_test ops/dtype/quantize_test.cpp)
+add_test(NAME dtype_quantize COMMAND quantize_test)
 flyx_add_unit_test(qwen4exp_ops_test ops/ple/qwen4exp_test.cpp)
 add_test(NAME qwen4exp_ops COMMAND qwen4exp_ops_test)
 flyx_add_unit_test(direct_file_test core/os/direct_file_test.cpp)
@@ -551,6 +555,8 @@ add_test(NAME gpu_apps COMMAND gpu_apps_test)
 add_test(NAME http_util COMMAND http_util_test)
 # Which round next: the drafter's widths by acceptance, lookup rounds, the rest after a poor one (no model).
 add_test(NAME round_chooser COMMAND chooser_test)
+# A long prompt's lookup index that host memory refuses: no lookup rounds, nothing thrown to the scheduler (no model).
+add_test(NAME lookup_memory COMMAND lookup_memory_test)
 # Round costs timed at load at two contexts: what a device takes, not what another program's work made them (no model).
 add_test(NAME round_costs_plausible COMMAND calibrate_test)
 # Round costs learned from the rounds read, and the controller choosing by them at the context (no model).
@@ -734,6 +740,8 @@ flyx_add_golden_test(golden_cpu_ref_llama_lora ARGS cpu_ref llama_lora)
 flyx_add_golden_test(golden_cpu_ref_gdn128 ARGS cpu_ref gdn128)
 # A DFlash2 drafter whose layers attend a sliding window (z-lab's 27B drafter's), shorter than its block here.
 flyx_add_golden_test(golden_cpu_ref_window ARGS cpu_ref window)
+# The same window with causal attention within the block (RadixArk's Qwen4-35B-A3B drafter's).
+flyx_add_golden_test(golden_cpu_ref_causal ARGS cpu_ref causal)
 # A DSpine drafter in place of DFlash2's (the whole battery: its rounds, oracle runs, rollback, sampling, ...), and one
 # whose layers attend a causal sliding window of 8 (the 27B's drafter's), shorter than its block.
 flyx_add_golden_test(golden_cpu_ref_dspine ARGS cpu_ref dspine)
@@ -777,6 +785,10 @@ if(TARGET flyx-cuda)
   target_compile_definitions(cuda_loader_test PRIVATE FLYX_TEST_DEVICE_ALLOC)
   target_link_libraries(cuda_loader_test PRIVATE flyx_cuda_host flyx_core)
   flyx_register_test(cuda_loader cuda_loader_test)
+  # Draft-only experts' description (no device): the weights chosen, their views' sizes, their blocks.
+  add_executable(draft_experts_test backends/cuda/draft_experts_test.cpp)
+  target_link_libraries(draft_experts_test PRIVATE flyx_cuda_host flyx_core)
+  flyx_register_test(cuda_draft_experts draft_experts_test)
   # vision_room against encode_vision's allocations on the tiny VLM, the device's free memory set (the same hooks).
   add_executable(cuda_vision_room_test backends/cuda/vision_room_test.cpp ${CMAKE_SOURCE_DIR}/backends/cuda/backend.cpp)
   target_compile_definitions(cuda_vision_room_test PRIVATE FLYX_TEST_DEVICE_ALLOC)
@@ -919,6 +931,8 @@ if(TARGET flyx-cuda)
   flyx_add_golden_test(golden_cuda_gdn128 ARGS cuda gdn128)
   flyx_add_golden_test(golden_cuda_gdn128_unfused ARGS cuda gdn128 ENV FLYX_BACKEND_OPTIONS=fusion=0)
   flyx_add_golden_test(golden_cuda_window ARGS cuda window)
+  flyx_add_golden_test(golden_cuda_causal ARGS cuda causal)
+  flyx_add_golden_test(golden_cuda_causal_unfused ARGS cuda causal ENV FLYX_BACKEND_OPTIONS=fusion=0)
   flyx_add_golden_test(golden_cuda_dspine ARGS cuda dspine)
   flyx_add_golden_test(golden_cuda_dspine_unfused ARGS cuda dspine ENV FLYX_BACKEND_OPTIONS=fusion=0)
   flyx_add_golden_test(golden_cuda_dspine_window ARGS cuda dspine_window)

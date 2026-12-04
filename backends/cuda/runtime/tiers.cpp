@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <exception>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -436,6 +437,8 @@ namespace {
 
 // vmm_fault_for_test: page moves' driver calls numbered from 1 once armed; those in [first, first + count) fail.
 std::atomic<int> g_fault_call{0}, g_fault_first{0}, g_fault_count{0}, g_fault_result{0};
+std::atomic<size_t> g_staging_page_limit{0}, g_staging_refusals{0};
+constexpr int kVmmRemapAttempts = 3;
 
 CUresult injected() {
   const int count = g_fault_count.load(std::memory_order_relaxed);
@@ -473,6 +476,13 @@ CUresult move_access(const Vmm& v, CUdeviceptr at) {
 
 int vmm_fault_calls_for_test() { return g_fault_call.load(std::memory_order_relaxed); }
 
+void vmm_limit_expert_staging_for_test(size_t pages) {
+  g_staging_refusals.store(0, std::memory_order_relaxed);
+  g_staging_page_limit.store(pages, std::memory_order_relaxed);
+}
+
+size_t vmm_expert_staging_refusals_for_test() { return g_staging_refusals.load(std::memory_order_relaxed); }
+
 void vmm_fault_for_test(int first, int count, int result) {
   g_fault_count.store(0, std::memory_order_relaxed);
   g_fault_call.store(0, std::memory_order_relaxed);
@@ -487,7 +497,7 @@ bool remap_expert_page(DevicePieces& pieces, size_t page, unsigned long long han
   CUmemAccessDesc access{};
   access.location = {CU_MEM_LOCATION_TYPE_DEVICE, v.device};
   access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-  for (int attempt = 0; attempt < 3; ++attempt) {
+  for (int attempt = 0; attempt < kVmmRemapAttempts; ++attempt) {
     v.unmap(at, v.gran);  // what is there, if anything (a refused move may have left it mapped, or not)
     if (v.map(at, v.gran, 0, CUmemGenericAllocationHandle(handle), 0) != CUDA_SUCCESS) continue;
     if (v.set_access(at, v.gran, &access, 1) == CUDA_SUCCESS) return true;
@@ -517,32 +527,56 @@ void exchange_expert_backing(DevicePieces& a, size_t ai, DevicePieces& b, size_t
   std::swap(a.handles[ai], b.handles[bi]);  // the tables follow only a whole exchange
 }
 
+namespace {
+struct FreshExpertPage {
+  const Vmm& v;
+  CUmemGenericAllocationHandle h = 0;
+  LentPages* return_to = nullptr;
+
+  explicit FreshExpertPage(const Vmm& v) : v(v) {}
+  void allocate(bool to_device, LentPages* lent) {
+    unsigned long long kept = 0;
+    if (to_device && lent && lent->take(&kept)) {
+      h = CUmemGenericAllocationHandle(kept);
+      return_to = lent;
+      return;
+    }
+    if (to_device) device_room(v.gran, floor_of(v));
+    CUmemAllocationProp prop{};
+    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location = to_device ? CUmemLocation{CU_MEM_LOCATION_TYPE_DEVICE, v.device}
+                              : CUmemLocation{CU_MEM_LOCATION_TYPE_HOST, 0};
+    CUmemGenericAllocationHandle fresh{};
+    expert_page_check(v.create(&fresh, v.gran, &prop, 0), !to_device, v.gran, "allocating a relocated expert page");
+    h = fresh;
+  }
+  FreshExpertPage(const FreshExpertPage&) = delete;
+  FreshExpertPage& operator=(const FreshExpertPage&) = delete;
+  FreshExpertPage(FreshExpertPage&& other) noexcept
+      : v(other.v), h(std::exchange(other.h, 0)), return_to(other.return_to) {}
+  ~FreshExpertPage() {
+    if (h && (!return_to || !return_to->keep(h))) v.release(h);
+  }
+};
+
+void commit_expert_page(const Vmm& v, DevicePieces& pieces, size_t page, FreshExpertPage& fresh, bool to_device,
+                        LentPages* lent) {
+  const CUdeviceptr at = CUdeviceptr(pieces.va + page * v.gran);
+  if (const CUresult r = move_unmap(v, at)) refused("unmapping an expert page to relocate", r);
+  if (const CUresult r = move_map(v, at, fresh.h)) refused("remapping a relocated expert page", r);
+  if (const CUresult r = move_access(v, at)) refused("access to a relocated expert page", r);
+  // A device page leaving: kept for the loan's workspace while the lent pages keep them.
+  if (to_device || !lent || !lent->keep(pieces.handles[page]))
+    v.release(CUmemGenericAllocationHandle(pieces.handles[page]));
+  pieces.handles[page] = std::exchange(fresh.h, 0);
+}
+}  // namespace
+
 void relocate_expert_page(DevicePieces& pieces, size_t page, bool to_device, LentPages* lent) {
   const Vmm& v = vmm();
   const CUdeviceptr at = CUdeviceptr(pieces.va + page * v.gran);
-  CUmemAllocationProp prop{};
-  prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
-  prop.location = to_device ? CUmemLocation{CU_MEM_LOCATION_TYPE_DEVICE, v.device}
-                            : CUmemLocation{CU_MEM_LOCATION_TYPE_HOST, 0};
-  CUmemGenericAllocationHandle fresh{};
-  unsigned long long kept = 0;
-  const bool from_lent = to_device && lent && lent->take(&kept);  // a device page a loan's lend kept
-  if (from_lent) {
-    fresh = CUmemGenericAllocationHandle(kept);
-  } else {
-    if (to_device) device_room(v.gran, floor_of(v));
-    expert_page_check(v.create(&fresh, v.gran, &prop, 0), !to_device, v.gran, "allocating a relocated expert page");
-  }
-  // The new piece goes back on any refusal below (a kept one to the lent pages); the old one only once the page's
-  // address holds the new.
-  struct Fresh {
-    const Vmm& v;
-    CUmemGenericAllocationHandle h;
-    LentPages* lent;
-    ~Fresh() {
-      if (h && (!lent || !lent->keep(h))) v.release(h);
-    }
-  } owned{v, fresh, from_lent ? lent : nullptr};
+  FreshExpertPage fresh(v);
+  fresh.allocate(to_device, lent);
   // The page's bytes into the new piece through a temporary address, then the page's own address onto the piece.
   CUdeviceptr tmp = 0;
   if (const CUresult r = v.reserve(&tmp, v.gran, v.gran, 0, 0)) refused("an address for a relocated expert page", r);
@@ -555,21 +589,116 @@ void relocate_expert_page(DevicePieces& pieces, size_t page, bool to_device, Len
       v.address_free(at, v.gran);
     }
   } staging{v, tmp};
-  if (const CUresult r = move_map(v, tmp, fresh)) refused("mapping a relocated expert page", r);
+  if (const CUresult r = move_map(v, tmp, fresh.h)) refused("mapping a relocated expert page", r);
   staging.mapped = true;
   if (const CUresult r = move_access(v, tmp)) refused("access to a relocated expert page", r);
   copy_page_bytes(reinterpret_cast<void*>(tmp), reinterpret_cast<const void*>(at), v.gran, nullptr);
   const cudaError_t copied = cudaStreamSynchronize(nullptr);
   if (copied != cudaSuccess)
     throw std::runtime_error(std::string("copying a relocated expert page: ") + cudaGetErrorString(copied));
-  if (const CUresult r = move_unmap(v, at)) refused("unmapping an expert page to relocate", r);
-  if (const CUresult r = move_map(v, at, fresh)) refused("remapping a relocated expert page", r);
-  if (const CUresult r = move_access(v, at)) refused("access to a relocated expert page", r);
-  // A device page leaving: kept for the loan's workspace while the lent pages keep them.
-  if (to_device || !lent || !lent->keep(pieces.handles[page]))
-    v.release(CUmemGenericAllocationHandle(pieces.handles[page]));
-  pieces.handles[page] = fresh;
-  owned.h = 0;
+  commit_expert_page(v, pieces, page, fresh, to_device, lent);
+}
+
+int ExpertRelocationStaging::clear() {
+  if (!address) return CUDA_SUCCESS;
+  const Vmm& v = vmm();
+  // Unmap from the end so a refusal leaves a prefix to try again, and release the VA only once no alias remains.
+  while (mapped) {
+    CUresult r;
+    int attempts = 0;
+    do {
+      r = move_unmap(v, CUdeviceptr(address) + mapped - v.gran);
+    } while (r != CUDA_SUCCESS && ++attempts < kVmmRemapAttempts);
+    if (r != CUDA_SUCCESS) return r;
+    mapped -= v.gran;
+  }
+  if (const CUresult r = v.address_free(CUdeviceptr(address), bytes)) return r;
+  address = 0;
+  bytes = 0;
+  return CUDA_SUCCESS;
+}
+
+ExpertRelocationStaging::~ExpertRelocationStaging() {
+  if (const int r = clear())
+    std::fprintf(stderr, "flyx-cuda: the driver still refused expert staging cleanup at close (%d)\n", r);
+}
+
+void ExpertRelocationStaging::release() {
+  if (const auto r = CUresult(clear())) refused("cleaning up expert relocation staging", r);
+}
+
+void relocate_expert_pages(DevicePieces& pieces, std::span<const size_t> pages, bool to_device, LentPages* lent,
+                           ExpertRelocationStaging& staging, size_t& changing,
+                           const std::function<void(size_t)>& committed) {
+  changing = SIZE_MAX;
+  staging.release();
+  if (pages.empty()) return;
+  const Vmm& v = vmm();
+  std::vector<FreshExpertPage> fresh;
+  fresh.reserve(pages.size());
+  size_t batch = pages.size();
+  for (size_t first = 0; first < pages.size(); first += batch) {
+    batch = std::min(batch, pages.size() - first);
+    for (;;) {
+      const size_t bytes = size_mul(batch, v.gran);
+      CUdeviceptr tmp = 0;
+      CUresult r;
+      const size_t limit = g_staging_page_limit.load(std::memory_order_relaxed);
+      if (limit && batch > limit) {
+        g_staging_refusals.fetch_add(1, std::memory_order_relaxed);
+        r = CUDA_ERROR_OUT_OF_MEMORY;
+      } else {
+        r = v.reserve(&tmp, bytes, v.gran, 0, 0);
+      }
+      if (r == CUDA_SUCCESS) {
+        staging.address = tmp;
+        staging.bytes = bytes;
+        break;
+      }
+      if (batch == 1) refused("an address for a relocated expert page", r);
+      batch /= 2;
+    }
+    std::exception_ptr failure;
+    size_t ready = 0;
+    try {
+      for (; ready < batch; ++ready) {
+        auto& page = fresh.emplace_back(v);
+        page.allocate(to_device, lent);
+        const auto at = CUdeviceptr(staging.address) + ready * v.gran;
+        if (const CUresult r = move_map(v, at, page.h)) refused("mapping a relocated expert page", r);
+        staging.mapped += v.gran;
+        if (const CUresult r = move_access(v, at)) refused("access to a relocated expert page", r);
+      }
+    } catch (...) {
+      failure = std::current_exception();
+    }
+    if (ready) {
+      try {
+        for (size_t i = 0; i < ready; ++i)
+          copy_page_bytes(reinterpret_cast<void*>(staging.address + i * v.gran),
+                          reinterpret_cast<const void*>(pieces.va + pages[first + i] * v.gran), v.gran, nullptr);
+        const cudaError_t copied = cudaStreamSynchronize(nullptr);
+        if (copied != cudaSuccess)
+          throw std::runtime_error(std::string("copying relocated expert pages: ") + cudaGetErrorString(copied));
+      } catch (...) {
+        (void)cudaStreamSynchronize(nullptr);
+        staging.clear();
+        throw;
+      }
+    }
+    // The fresh handles retain the copies. Clear staging before publishing any remaps so a failed cleanup
+    // can leave the batch uncommitted, including when its handles came from the prefill loan pool.
+    staging.release();
+    for (size_t i = 0; i < ready; ++i) {
+      changing = pages[first + i];
+      commit_expert_page(v, pieces, changing, fresh[i], to_device, lent);
+      committed(first + i);
+      changing = SIZE_MAX;
+    }
+    // A refused allocation or staging map leaves that page alone. Any prepared prefix has already been committed.
+    if (failure) std::rethrow_exception(failure);
+    fresh.clear();
+  }
 }
 
 bool grant_host_reads(const DevicePieces& pieces, size_t page) {
@@ -590,13 +719,13 @@ void expert_page_check(int result, bool host, size_t bytes, const char* what) {
   piece_check(CUresult(result), what, bytes);
 }
 
-void* expert_pages(size_t bytes, size_t resident, DevicePieces* out) {
+void* expert_pages(size_t bytes, size_t resident, DevicePieces* out, std::span<const uint8_t> placement) {
   return map_range(bytes, out, [&](const Vmm& v, CUdeviceptr va, size_t total) {
     out->granule_mappings = true; // each mapping occupies one granule
     out->handles.reserve(total / v.gran);
     if (resident) device_room(resident, floor_of(v));
     for (size_t offset = 0; offset < total; offset += v.gran) {
-      const bool host = offset >= resident;
+      const bool host = placement.empty() ? offset >= resident : !placement[offset / v.gran];
       CUmemAllocationProp prop{};
       prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
       prop.location = host ? CUmemLocation{CU_MEM_LOCATION_TYPE_HOST, 0}
@@ -1707,15 +1836,105 @@ size_t flyx::cuda::pool_owned(size_t need, size_t staging_bytes, size_t prefill_
   return std::max(staging_bytes, need);
 }
 
-bool flyx::cuda::copy_ring_buys(size_t positions_bytes, size_t whole_more, size_t copy_bytes) {
-  return positions_bytes < std::min(whole_more, copy_bytes);
+namespace {
+
+CopyRingTiming measure_copy_graphs(int chunks) {
+  constexpr size_t bytes = 16ull << 20;  // the host link probe's smaller transfer
+  void *host = nullptr, *device = nullptr;
+  cudaStream_t stream = nullptr;
+  cudaEvent_t begin = nullptr, end = nullptr;
+  CopyRingTiming out;
+  if (cudaHostAlloc(&host, bytes, cudaHostAllocDefault) == cudaSuccess &&
+      cudaMalloc(&device, 2 * bytes) == cudaSuccess &&
+      cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) == cudaSuccess &&
+      cudaEventCreate(&begin) == cudaSuccess && cudaEventCreate(&end) == cudaSuccess) {
+    std::memset(host, 0, bytes);
+    auto time_graph = [&](int copies, bool compute) {
+      cudaGraph_t graph = nullptr;
+      cudaGraphExec_t exec = nullptr;
+      double best = 0;
+      if (cudaGraphCreate(&graph, 0) != cudaSuccess) return best;
+      bool ok = true;
+      cudaGraphNode_t tail = nullptr;
+      for (int i = 0; ok && i < copies; ++i) {
+        cudaGraphNode_t node = nullptr;
+        const size_t part = bytes / copies, offset = part * i;
+        ok = cudaGraphAddMemcpyNode1D(&node, graph, tail ? &tail : nullptr, tail ? 1 : 0,
+                                      static_cast<char*>(device) + offset, static_cast<char*>(host) + offset,
+                                      part, cudaMemcpyHostToDevice) == cudaSuccess;
+        tail = node;
+      }
+      // Repeated device writes provide a second lane with work between copies. Compare the same lane alone and
+      // running independently of the copy, so neither its launch overhead nor its bandwidth is assumed.
+      tail = nullptr;
+      for (int i = 0; ok && compute && i < chunks; ++i) {
+        cudaGraphNode_t node = nullptr;
+        cudaMemsetParams fill{};
+        fill.dst = static_cast<char*>(device) + bytes;
+        fill.elementSize = 4;
+        fill.width = bytes / 4;
+        fill.height = 1;
+        ok = cudaGraphAddMemsetNode(&node, graph, tail ? &tail : nullptr, tail ? 1 : 0, &fill) == cudaSuccess;
+        tail = node;
+      }
+      ok = ok && cudaGraphInstantiate(&exec, graph, 0) == cudaSuccess &&
+           cudaGraphLaunch(exec, stream) == cudaSuccess && cudaStreamSynchronize(stream) == cudaSuccess;
+      for (int i = 0; ok && i < 3; ++i) {
+        float ms = 0;
+        ok = cudaEventRecord(begin, stream) == cudaSuccess && cudaGraphLaunch(exec, stream) == cudaSuccess &&
+             cudaEventRecord(end, stream) == cudaSuccess && cudaEventSynchronize(end) == cudaSuccess &&
+             cudaEventElapsedTime(&ms, begin, end) == cudaSuccess;
+        if (ok && ms > 0 && (best == 0 || ms < best)) best = ms;
+      }
+      cudaStreamSynchronize(stream);
+      if (exec) cudaGraphExecDestroy(exec);
+      cudaGraphDestroy(graph);
+      return best;
+    };
+    const double whole = time_graph(1, false), split = time_graph(chunks, false);
+    const double device_only = time_graph(0, true), overlapped = time_graph(1, true);
+    if (whole > 0 && split > 0 && device_only > 0 && overlapped > 0)
+      out = {bytes / whole, std::max(0.0, (split - whole) / (chunks - 1)),
+             std::clamp((whole + device_only - overlapped) / std::min(whole, device_only), 0.0, 1.0)};
+  }
+  if (end) cudaEventDestroy(end);
+  if (begin) cudaEventDestroy(begin);
+  if (stream) cudaStreamDestroy(stream);
+  if (device) cudaFree(device);
+  if (host) cudaFreeHost(host);
+  cudaGetLastError();
+  return out;
+}
+
+}  // namespace
+
+CopyRingTiming flyx::cuda::copy_ring_timing(int chunks) {
+  static const CopyRingTiming timing = measure_copy_graphs(chunks);
+  return timing;
+}
+
+bool flyx::cuda::copy_ring_buys(size_t positions_bytes, size_t whole_more, size_t copy_bytes, int hosted, int copies,
+                                int chunks, bool stage_ahead, CopyRingTiming timing) {
+  if (positions_bytes >= std::min(whole_more, copy_bytes)) return false;
+  if (timing.bytes_per_ms <= 0 || hosted >= copies) return true;  // no timing, or no more copies can move to the host
+  const size_t short_bytes = whole_more - positions_bytes;
+  const int additional = int(std::min<size_t>(copies - hosted, 1 + (short_bytes - 1) / copy_bytes));
+  const int whole_copies = hosted + additional;
+  const double dma_ms = double(copy_bytes) / timing.bytes_per_ms;
+  const double overlap = stage_ahead ? timing.overlap : 0;
+  const double whole_ms = (whole_copies - (whole_copies - 1) * overlap) * dma_ms;
+  // K/V codes and their two grids each add one copy node per chunk. Only whole copies can start on the stage
+  // lane between layers; the chunked path must hand back space as chunks are consumed.
+  const double ring_ms = hosted * (dma_ms + 4 * (chunks - 1) * timing.extra_node_ms);
+  return ring_ms < whole_ms;
 }
 
 void flyx::cuda::copy_ring_geometry(const flyx_bmodel* m, flyx_seq* s) {
   const int splits = strata_scan_splits(kRoundSplits, m->opt.kernels.strata_mma);
-  int hosted = 0;
+  int hosted = 0, copies = 0;
   size_t copy_bytes = 0, positions_bytes = 0;  // a copy's on the device; the layout's positions' on the device
   for (const KvBuf& b : s->kv) {
+    copies += b.q_bytes > 0;
     if (b.copy_hosted) {
       ++hosted;
       copy_bytes = std::max(copy_bytes, 2 * b.q_span() + 2 * b.grid_span());
@@ -1760,7 +1979,14 @@ void flyx::cuda::copy_ring_geometry(const flyx_bmodel* m, flyx_seq* s) {
     return pool_owned(s->copy_bytes + size_t(buffers) * span, s->staging_bytes, prefill_avail, gran);
   };
   const size_t ring = owned(s->copy_ring, chunk_span), all = owned(whole_ring, whole_span);
-  if (!copy_ring_buys(positions_bytes, all > ring ? all - ring : 0, copy_bytes)) whole();
+  const size_t whole_more = all > ring ? all - ring : 0;
+  if (!copy_ring_buys(positions_bytes, whole_more, copy_bytes)) return whole();
+  if (m->opt.strata_copy_timing && hosted < copies) {
+    const auto timing = copy_ring_timing(kCopyChunksAuto);
+    if (!copy_ring_buys(positions_bytes, whole_more, copy_bytes, hosted, copies, chunks,
+                       m->opt.kernels.stage_ahead, timing))
+      whole();
+  }
 }
 
 void flyx_seq::plan_copies(int anchor) {

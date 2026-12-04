@@ -469,7 +469,8 @@ constexpr int ring_sizing_ctx = 32768;
 // * Fewer bytes, and none fewer where the ring would hold no fewer positions than the cache.
 // * The flat cache's tokens and drafts across the wraps, and from a snapshot of the ring loaded elsewhere; plain
 //   decoding's tokens.  The same with the drafter cut to one layer beside FP8 caches: its cache binary16, as its
-//   kernels write and read it, not the FP8 of the MTP layer's (a one-layer cache too).
+//   kernels write and read it, not the FP8 of the MTP layer's (a one-layer cache too); and with the drafter whose
+//   block attends causally.
 // * The ring holds the drafter's window of the last positions only.  A checkpoint whose window later positions
 //   overwrote is neither restored nor saved; a rewind past prefill passes that overwrote the window there is refused
 //   (the state reset, as outside the rollback window); a session then recomputes, with a fresh session's tokens and
@@ -637,6 +638,7 @@ void dflash_ring(const std::string& dir, const std::string& backend, const std::
   }
   // The engines above given back before these load (dflash_file: no more alive at a time than in its loop).
   against_flat(dir + "/tiny_draft_1layer.flyx", FLYX_KV_FP8, "a DFlash2 drafter of one layer beside FP8 caches");
+  against_flat(dir + "/tiny_draft_causal.gguf", FLYX_KV_16, "sliding-window causal DFlash2 ring");
 }
 
 // The MTP layer's cache past 8 of its windows as a ring of slots (backend option mtp_ring, on by default) beside the
@@ -863,8 +865,8 @@ void dspine_file(const std::string& dir, const std::string& backend) {
 //   (float32, no drafter): the golden tokens, and on the float64 backend the reference's drafts, round by round;
 //   with the GGUF's MTP layer beside it, either drafter as asked.
 // * The quantized GGUF without its MTP layer (a packed embedding and head, which the drafter reads): plain
-//   decoding's tokens, greedy and sampled, with the drafter and with its copy that attends a sliding window of 8;
-//   on another backend, from exact weights and binary16 inputs, nearly all of the float64 backend's drafts on the
+//   decoding's tokens, greedy and sampled, with the drafter, with its copy that attends a sliding window of 8 and
+//   with that copy attending causally within its block (RadixArk's Qwen4-35B-A3B drafter's); on another backend, from exact weights and binary16 inputs, nearly all of the float64 backend's drafts on the
 //   same files.  (With 8-bit inputs, a group of 32 scaled by its largest, one float32 step can move the target's
 //   features enough to turn a near tie among the drafts, and the walk through the block carries a turned draft
 //   on to every later one.)
@@ -902,8 +904,10 @@ void dflash_file(const std::string& dir, const std::string& backend) {
   const std::string q8 = dir + "/tiny_q8_target.gguf";
   auto plain = engine(q8, backend);
   for (const std::string& file : {drafter, window, dir + "/hf_draft_zlab", dir + "/hf_draft_window", drafter_gguf,
-                                  window_gguf, drafter_q8, drafter_mixed}) {
-    const std::string which = std::string(file.find("window") != std::string::npos ? "a DFlash2 drafter with a sliding window"
+                                  window_gguf, drafter_q8, drafter_mixed, dir + "/tiny_draft_causal.flyx",
+                                  dir + "/hf_draft_causal", dir + "/tiny_draft_causal.gguf"}) {
+    const std::string which = std::string(file.find("causal") != std::string::npos ? "a causal DFlash2 drafter"
+                                          : file.find("window") != std::string::npos ? "a DFlash2 drafter with a sliding window"
                                           : file.find("_q8") != std::string::npos  ? "a Q8_0 DFlash2 GGUF drafter"
                                           : file.find("_mixed") != std::string::npos
                                               ? "a DFlash2 GGUF drafter of mixed block types"

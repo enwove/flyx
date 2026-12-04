@@ -87,6 +87,15 @@ class ExpertAddressSpace {
 public:
   void* allocate(flyx_bmodel* model, int weight, size_t bytes, size_t experts, size_t hot,
                  size_t layer_max_stride = 0);
+  // Describe the mapped planes and the layer keys in bind order. prepare_load sets their slot and backing tables
+  // before allocate or attach publishes any of them.
+  void describe_weight(int weight, size_t experts, size_t hot, size_t layer_max_stride, size_t payload,
+                       size_t scales, size_t gains);
+  void describe_layer(flyx_bmodel* model, int gate, int down, int resident, size_t experts,
+                      const std::array<const flyx_tensor_view*, 4>& views, int up,
+                      const flyx_tensor_view* up_view, const uint16_t* expert_prior);
+  void prepare_load();
+  std::span<const int> load_order(int weight) const;
   // views: router, router bias, gate|up (or gate) and down; up >= 0: the layer's separately stored up (block.up) and
   // its view; expert_prior: optional model-supplied routing count prior [block.n_experts] (NULL = none).
   void attach(flyx_bmodel* model, MoeBlock& block, int gate, int down, int resident,
@@ -186,6 +195,16 @@ private:
     bool host_reads = false;  // its host pages readable by the CPU (start_hybrid, promote)
     std::vector<MappedExpertPair::PromptPlane*> views;
   };
+  Plane& describe_plane(int weight, size_t bytes, size_t experts, size_t hot, size_t layer_max_stride);
+  struct Page {
+    double frequency;
+    size_t order;
+    Plane* plane;
+    size_t index;
+  };
+  std::pair<std::vector<Page>, std::vector<Page>> rank_pages(bool priced);
+  bool read_profile();
+  bool preordered_load_ = false;
   // The layer (its histogram's key: gate|up or gate, and down) holds `weight`: one of those two or its separately
   // stored up.  Every page move and expert move of a layer takes all of its weights' planes.
   bool holds(std::pair<int, int> layer, int weight) const;
@@ -254,7 +273,7 @@ private:
   bool moves_due();
   void move_refused(const PageMoveRefused& e);
   unsigned refused_moves_ = 0, moves_wait_ = 0;
-  void rank_experts(bool all);
+  void rank_experts(bool upload);
   // ColdPrompt's swaps: in each layer, the experts in slots whose pages are all on the device for higher scoring ones
   // in slots that are not, the swaps `rows` rows repay; the bytes swapped.
   size_t exchange_experts(double rows);
@@ -280,6 +299,7 @@ private:
   double read_ms_per_byte(const Histogram& h) const;
   std::array<DevicePieces, 3> prefill_backing_;
   std::deque<Plane> planes_;
+  ExpertRelocationStaging relocation_staging_;
   std::deque<MappedExpertPair> pairs_;
   StagingRing<3> prefill_ring_;  // drains before the views or their backing are released
   struct PrefillHold {
@@ -335,8 +355,8 @@ private:
   double move_rows_ = 0;
   // Measured on this machine: ms a host page byte takes decode to read in place (measure_reads) and a kernel to copy
   // (measure_copies), single-row gather fixed overhead and per-cold-route saving (measure_reads), a swapped expert
-  // byte (the swaps' copies, decaying) and a page pair (copies and remaps: every exchange's time over its pairs since
-  // the load, pair_time_ / pairs_timed_); 0 until measured.
+  // byte (the swaps' copies, decaying) and a page pair (copies and remaps averaged over exchanges,
+  // pair_time_ / pairs_timed_); 0 until measured.
   double read_ms_per_byte_ = 0, measured_host_bytes_ = 0, copy_ms_per_byte_ = 0, swap_ms_per_byte_ = 0, pair_ms_ = 0;
   double r1_gather_overhead_ = 0, r1_gather_save_per_cold_ = 0;
   double pair_time_ = 0, pairs_timed_ = 0;

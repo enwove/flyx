@@ -1763,6 +1763,8 @@ static void value_to_json_internal(std::ostringstream & oss, const value & val, 
         oss << "null";
     } else if (is_val<value_bool>(val)) {
         oss << (val->as_bool() ? "true" : "false");
+    } else if (is_val<value_uint>(val)) {
+        oss << cast_val<value_uint>(val)->val_uint;  // flyx: its exact digits (README.flyx.md)
     } else if (is_val<value_int>(val)) {
         oss << val->as_int();
     } else if (is_val<value_float>(val)) {

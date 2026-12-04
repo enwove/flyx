@@ -195,8 +195,8 @@ json draft_config(const json& sc, const std::string& kind) {
   } else {
     throw std::runtime_error("draft layer types: all full or all sliding with one window");
   }
-  const bool is_causal = causal.is_null() ? window > 0 : causal.get<bool>();
-  if (is_causal) throw std::runtime_error("causal DFlash2 layers are not supported (the block attends both ways)");
+  // Causal (RadixArk's Qwen4-35B-A3B drafter): each row of the block attends to the rows up to its own only.
+  d["causal"] = causal.is_null() ? window > 0 : causal.get<bool>();
   d["block"] = dflash ? sc.at("block_size") : dc.at("block_size");
   d["mask_token"] = dc.at("mask_token_id");
   d["taps"] = taps;
@@ -332,6 +332,9 @@ DFlash2Spec parse_dflash2_json(const ModelFile& file, const json& j, const Targe
   if (!before_keys && (!j.contains("sel_gate") || !j["sel_gate"].is_boolean()))
     throw std::runtime_error("block drafter sel_gate missing");
   spec.sel_gate = before_keys || j["sel_gate"].get<bool>();
+  // A file written before the key holds a block that attends both ways (the converter refused causal ones).
+  if (j.contains("causal") && !j["causal"].is_boolean()) throw std::runtime_error("block drafter causal not a boolean");
+  d.causal = j.value("causal", false) ? 1 : 0;
   validate_dflash2_spec(&spec, target);
   return spec;
 }
@@ -344,8 +347,6 @@ DFlash2Spec parse_dflash2_gguf(const ModelFile& file, const json& header, const 
   auto set = [&](const char* key) { return cm.has(key) && cm.at(key).is_boolean() && cm.at(key).get<bool>(); };
   if (set("has_markov_context"))
     throw std::runtime_error("DSpark drafters (dflash.has_markov_context = true) use the DSpark drafter path");
-  if (set("attention.causal"))
-    throw std::runtime_error("causal DFlash2 layers are not supported (the block attends both ways)");
   if (set("sample_from_anchor")) throw std::runtime_error("sample_from_anchor=True is not supported");
   if (set("has_confidence_head"))
     throw std::runtime_error("a DFlash2 confidence head (dflash.has_confidence_head) is not supported");
@@ -355,6 +356,7 @@ DFlash2Spec parse_dflash2_gguf(const ModelFile& file, const json& header, const 
   spec.companion = companion;
   flyx_dflash2_block& d = spec.block;
   d.draft_from = 1;
+  d.causal = set("attention.causal") ? 1 : 0;
   d.hidden = cm.count("embedding_length");
   spec.layers = cm.count("block_count");
   d.inter = cm.count("feed_forward_length");
