@@ -2930,7 +2930,8 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
       for (const int w : host_embeds)
         embed_pins = size_add(embed_pins, tensor_dev_bytes(desc->weights[w].t, false, DraftQuant::kNone));
       uint64_t pinned_left =
-          ple_pinned_room(query_pinned_budget(bo), held_pinned, size_add(offload.pinned_bytes, embed_pins));
+          ple_pinned_room(query_pinned_budget(bo), bo.pinned_host_mb >= 0 ? 0 : held_pinned,
+                          size_add(offload.pinned_bytes, embed_pins));
       // Where device memory is charged to host commit (Windows), the pinned copy is too: the CPU path's commit guard,
       // its host-room share aside (the room is checked above), with the table beside the split's host bytes.
       BackendOptions commit_only = bo;

@@ -115,6 +115,7 @@ uint64_t g_oom_residue = 0;
 uint64_t g_expert_bytes = 64ull << 20;  // an expert's bytes, every layer's, on the GPU or in host memory
 uint64_t g_expert_page_bytes = 0;       // when > 0, round offloaded resident expert bytes down to this page size
 uint64_t g_session_host_bytes = 0;  // host memory every session keeps (its checkpoints), whatever its layout
+uint64_t g_session_host_per_ctx = 0;  // and a context position's, whatever its layout (a hosted store, say)
 // A QSA model's session (flyx_seq_size::qsa_round_bytes, qsa_prompt_bytes): a round's reads into the QSA layers'
 // device caches and a prompt row's (0: the backend's).
 uint64_t g_seq_qsa_round_bytes = 0, g_seq_qsa_prompt_bytes = 0;
@@ -186,6 +187,7 @@ uint64_t g_temp_row_bytes = 0, g_temp_extra_bytes = 0, g_temp_live_bytes = 0;
 flyx_plan* g_temp_plan = nullptr;
 uint64_t g_partial_lent_bytes = 0;
 bool g_partial_shrink = false;
+int g_partial_shrink_after = 0;  // shrinks that move whole before g_partial_shrink stops one part way
 bool g_probe_remap_failure = false;
 int g_wide_lower_refusals = 0;  // the next 1,024-row prefill lowerings the device refuses (out of memory)
 int g_widest_routes = 0;
@@ -754,7 +756,8 @@ int hook_size(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out)
   }
   if (!rc) {
     const int width = cuda::sequence_prefill_width(g_session_prefill_rows, g_ws_rows);
-    out->host += g_session_host_bytes + (width > 512 ? g_wide_session_host_bytes : 0);
+    out->host += g_session_host_bytes + (width > 512 ? g_wide_session_host_bytes : 0) +
+                 uint64_t(std::max(layout->max_ctx, 0)) * g_session_host_per_ctx;
   }
   if (!rc && g_seq_qsa_round_bytes) out->qsa_round_bytes = g_seq_qsa_round_bytes;
   if (!rc && g_seq_qsa_prompt_bytes) out->qsa_prompt_bytes = g_seq_qsa_prompt_bytes;
@@ -913,7 +916,9 @@ int hook_set_residency(flyx_bmodel*, int32_t experts, flyx_residency_cost* out) 
     g_err = "set_expert_residency: mapping the first page back failed";
     return -1;  // no page count, and the weight and base workspace bills still match
   }
-  if (to < now && std::exchange(g_partial_shrink, false)) {
+  if (to < now && g_partial_shrink && g_partial_shrink_after > 0) {
+    --g_partial_shrink_after;
+  } else if (to < now && std::exchange(g_partial_shrink, false)) {
     --g_layer_experts.front();
     out->pages = 1;
     out->bytes = g_partial_lent_bytes = 2ull << 20;
@@ -1178,6 +1183,7 @@ void reset_hooks() {
   g_expert_bytes = 64ull << 20;
   g_expert_page_bytes = 0;
   g_session_host_bytes = 0;
+  g_session_host_per_ctx = 0;
   g_seq_qsa_round_bytes = g_seq_qsa_prompt_bytes = 0;
   g_qsa_host_row = 0;
   g_est_ple_placement = 0;
@@ -1211,6 +1217,7 @@ void reset_hooks() {
   g_temp_row_bytes = g_temp_extra_bytes = g_temp_live_bytes = g_partial_lent_bytes = 0;
   g_temp_plan = nullptr;
   g_partial_shrink = false;
+  g_partial_shrink_after = 0;
   g_probe_remap_failure = false;
   g_widest_routes = 0;
   g_link_rate_bytes_per_ms = 0;
@@ -3882,6 +3889,13 @@ void request_plans_recovery(const std::string& model, flyx_backend_api* delegate
           "a grow stopped part way, its way back refused: the split recorded is where the pages are (" +
               std::to_string(recorded) + " recorded, " + std::to_string(int(g_used_experts) - 1) +
               " on the device; " + pc.why + ")");
+    // Its why names the backend's refusal once, as the backend gave it (the device's or the host's room: a Windows
+    // pinned budget stops it as well), where it said "the device was short part way" and then again after "; ;".
+    const std::string short_note = "short of room part way (set_expert_residency: no room for the next expert page";
+    const size_t first = pc.why.find(short_note);
+    check(first != std::string::npos && pc.why.find(short_note, first + 1) == std::string::npos &&
+              pc.why.find("; ;") == std::string::npos && pc.why.find("the device was short") == std::string::npos,
+          "a grow stopped part way: its why names the backend's refusal once: " + pc.why);
   }
   {  // A move of the session's placement alone (no expert page) does not price the pages: its time (here its sequence
      // made 150 ms slower) is a move's relayout time, not the residency's overrun.  It drove the scale to its cap of 8
@@ -6181,6 +6195,39 @@ void test_qsa_fit(const std::string& model, flyx_backend_api& delegated) {
               std::to_string(g_open_calls) + ", cap " + std::to_string(g_used_layers) + ", ctx " +
               std::to_string(e3.options().max_ctx) + "): " + err);
   }
+  // Every position on the GPU, yet a session keeps 128 KiB of host memory a position (a hosted store; bug hunt A, 5):
+  // 16,384 tokens, the default asked, take 2 GiB there, the machine leaves 1 GiB.  The default context is the longest
+  // whose GPU and host bills both hold, 8,192, with --kv-ram auto and 0 alike; before, the device bill alone chose
+  // 16,384 and the load's final bill failed the whole load.
+  for (const int64_t kv_ram : {int64_t(-1), int64_t(0)}) {
+    const uint64_t available = 16ull << 30;
+    const os::ScopedHostMemoryForTest host([available] {
+      os::HostMemory m;
+      m.total = m.host_total = 64ull << 30;
+      m.available = m.host_available = available;
+      m.min_free = 64ull << 20;
+      m.watermark_headroom = 16ull << 20;
+      return m;
+    });
+    device(16ull << 10, 0, 64ull << 20);
+    g_est_runtime = g_gpu_only_kv = true;
+    g_seq_fixed_bytes = 4ull << 20;
+    g_seq_per_ctx_bytes = 1ull << 10;
+    g_session_host_per_ctx = 128ull << 10;
+    EngineOptions eo = options();
+    eo.ctx_given = false;
+    eo.ctx_max = false;
+    eo.max_ctx = 16384;
+    eo.kv_ram = kv_ram;
+    eo.kv_method = "exact";
+    eo.ram_reserve = int64_t(available - ((1ull << 30) + (4ull << 20)));
+    Engine e;
+    err.clear();
+    const bool loaded = e.load(model, eo, &err);
+    check(loaded && e.options().max_ctx == 8192,
+          "a GPU-only session's host bytes bound the default context (--kv-ram " + std::to_string(kv_ram) + ", ctx " +
+              std::to_string(loaded ? e.options().max_ctx : 0) + "): " + err);
+  }
   // QSA-style MoE whose whole weights fit on GPU (e.g., Qwen4 35B-A3B on 24 GB): --ctx max offloads mapped experts
   // in 1 open to reach the longest fitting context (at least as long as explicit --ctx N), not all-GPU short ctx.
   {
@@ -6533,6 +6580,20 @@ void test_reclaim_invariants(const std::string& model, flyx_backend_api& delegat
               std::to_string(g_open_calls) + ", moves " + std::to_string(g_residency_calls) + ", layers_cap " +
               std::to_string(g_used_layers) + ", ctx " + std::to_string(e.options().max_ctx) + "): " + err);
   }
+  // Host memory that follows the open split, as a machine's does: an offloaded expert's 2 x 32 MiB (pinned and
+  // pageable) out of the available memory while a model is open.  The tests below set the room with nothing loaded.
+  const auto follows_split = [](uint64_t base) {
+    return [base] {
+      os::HostMemory m;
+      m.total = m.host_total = 16ull << 30;
+      const int kept = g_used_experts ? std::min(int(g_used_experts) - 1, g_model_experts) : g_model_experts;
+      const uint64_t held = g_open_now > 0 ? uint64_t(g_model_experts - kept) * 2 * g_expert_bytes : 0;
+      m.available = m.host_available = base - std::min(base, held);
+      m.min_free = 64ull << 20;
+      m.watermark_headroom = 16ull << 20;
+      return m;
+    };
+  };
   // [B3] + [I2] In-place context_trades reclaim must stop before breaching --ram-reserve on next = to - 1, and must
   // keep the improved in-place state (5 experts, 3072 ctx) in 1 open instead of reopening at the disproven split.
   {
@@ -6547,14 +6608,16 @@ void test_reclaim_invariants(const std::string& model, flyx_backend_api& delegat
     g_extra_fn = [](int kept, bool, bool) -> uint64_t { return kept >= 6 ? 0 : (18ull << 20); };  // 5 experts fits 3072
     g_free_vram = (362ull << 20) + reserve;
     delegated.set_expert_residency = hook_set_residency;
-    const auto ram = os::system_memory();
+    const uint64_t base = 8ull << 30;
+    const os::ScopedHostMemoryForTest host(follows_split(base));
     EngineOptions eo = options();
     eo.ctx_given = true;
     eo.ctx_max = true;
     eo.kv_ram = int64_t(1ull << 30);
     eo.plan_switch = "off";
-    // Allow up to 200 MiB of offloaded weights (5 experts = 192 MiB ok, 4 experts = 256 MiB breaches --ram-reserve).
-    eo.ram_reserve = ram.available > (200ull << 20) ? ram.available - (200ull << 20) : ram.available;
+    // 200 MiB of room with nothing loaded: 5 experts' 192 MiB fit, 4 experts' 256 MiB breach --ram-reserve (beside
+    // the six the load opens at, 72 MiB left: one step of 64 MiB, not two).
+    eo.ram_reserve = int64_t(base - (200ull << 20));
     Engine e;
     err.clear();
     const bool loaded = e.load(model, eo, &err);
@@ -6564,6 +6627,107 @@ void test_reclaim_invariants(const std::string& model, flyx_backend_api& delegat
           "in-place reclaim respects --ram-reserve and keeps improved state in 1 open (opens " +
               std::to_string(g_open_calls) + ", moves " + std::to_string(g_residency_calls) + ", experts " +
               std::to_string(int(g_used_experts) - 1) + ", ctx " + std::to_string(e.options().max_ctx) + "): " + err);
+  }
+  // A context trade measures host room while the model it trades for is open: the split's host pages are already out
+  // of that room, so a reopen counts them back and a step in place adds only its own (bug hunt A, 4).  228 MiB of room
+  // with nothing loaded, 100 MiB beside the six experts the load opens at (128 MiB offloaded): five experts' 192 MiB
+  // take the place of six's 128.  Before: the trade asked the whole 192 MiB of the 100 left and kept the short context.
+  {
+    const uint64_t base = 8ull << 30;
+    const os::ScopedHostMemoryForTest host(follows_split(base));
+    const uint64_t reserve = plan::device_reserve(16ull << 30, os::gpu_memory_paged());
+    device(16ull << 10, 0, 0);
+    g_expert_caps = g_mapped_experts = g_est_runtime = g_gpu_only_kv = true;
+    g_target_bytes = 128ull << 20;
+    g_expert_bytes = 32ull << 20;
+    g_seq_fixed_bytes = 4ull << 20;
+    g_seq_per_ctx_bytes = 16ull << 10;  // 4096 tokens = 68 MiB
+    g_est_session_less = 32ull << 20;   // pre-open fit picks 6 mapped experts; 5 experts fit the whole 4096
+    g_free_vram = (372ull << 20) + reserve;
+    delegated.set_expert_residency = hook_set_residency;
+    EngineOptions eo = options();
+    eo.ctx_given = true;
+    eo.ctx_max = true;
+    eo.kv_ram = int64_t(1ull << 30);
+    eo.plan_switch = "off";
+    eo.ram_reserve = int64_t(base - (228ull << 20));
+    Engine e;
+    err.clear();
+    const bool loaded = e.load(model, eo, &err);
+    delegated.set_expert_residency = nullptr;
+    check(loaded && e.options().max_ctx == 4096 && int(g_used_experts) - 1 == 5,
+          "a context trade counts the open split's host pages as its own room (ctx " +
+              std::to_string(loaded ? e.options().max_ctx : 0) + ", experts " +
+              std::to_string(int(g_used_experts) - 1) + ", opens " + std::to_string(g_open_calls) + "): " + err);
+  }
+  // A trade's second step the backend stops part way (bug hunt A, 8): six experts to five holds 3,072 tokens, five to
+  // four moves a page before the host refuses the next.  The load stands at five where the last plan placed its
+  // session, every layer's pages back at five; before, one layer's page stayed in host memory beside a plan that
+  // never counted it.
+  {
+    const uint64_t reserve = plan::device_reserve(16ull << 30, os::gpu_memory_paged());
+    device(16ull << 10, 0, 0);
+    g_expert_caps = g_mapped_experts = g_est_runtime = g_gpu_only_kv = true;
+    g_target_bytes = 128ull << 20;
+    g_expert_bytes = 32ull << 20;
+    g_seq_fixed_bytes = 4ull << 20;
+    g_seq_per_ctx_bytes = 16ull << 10;  // 2048 = 36 MiB, 3072 = 52 MiB, 4096 = 68 MiB
+    g_est_session_less = 44ull << 20;   // pre-open picks 6 experts; open fits 2048
+    g_extra_fn = [](int kept, bool, bool) -> uint64_t { return kept >= 6 ? 0 : (18ull << 20); };  // 5 fits 3072
+    g_free_vram = (362ull << 20) + reserve;
+    g_partial_shrink = true;
+    g_partial_shrink_after = 1;
+    delegated.set_expert_residency = hook_set_residency;
+    EngineOptions eo = options();
+    eo.ctx_given = true;
+    eo.ctx_max = true;
+    eo.kv_ram = int64_t(1ull << 30);
+    eo.plan_switch = "off";
+    Engine e;
+    err.clear();
+    const bool loaded = e.load(model, eo, &err);
+    delegated.set_expert_residency = nullptr;
+    const bool placed_at_five =
+        std::all_of(g_layer_experts.begin(), g_layer_experts.end(), [](int n) { return n == 5; });
+    check(loaded && !g_partial_shrink && int(g_used_experts) - 1 == 5 && placed_at_five &&
+              e.options().max_ctx == 3072,
+          "a trade step stopped part way goes back to the split its plan placed (experts " +
+              std::to_string(int(g_used_experts) - 1) + ", first layer " +
+              std::to_string(g_layer_experts.empty() ? -1 : g_layer_experts.front()) + ", ctx " +
+              std::to_string(loaded ? e.options().max_ctx : 0) + "): " + err);
+  }
+  // The load-time refit (a session past the estimate, an explicit --ctx) moves experts to host memory only where it
+  // holds them (bug hunt A, 3): 168 MiB of room with nothing loaded, 40 MiB beside the six experts the open keeps, an
+  // expert a layer 64 MiB.  No page moves past the room; before, the refit moved one in place to 192 MiB.
+  {
+    const uint64_t base = 8ull << 30;
+    const os::ScopedHostMemoryForTest host(follows_split(base));
+    const uint64_t reserve = plan::device_reserve(16ull << 30, os::gpu_memory_paged());
+    device(16ull << 10, 0, 0);
+    g_expert_caps = g_mapped_experts = g_est_runtime = g_gpu_only_kv = true;
+    g_target_bytes = 128ull << 20;
+    g_expert_bytes = 32ull << 20;
+    g_seq_fixed_bytes = 4ull << 20;
+    g_seq_per_ctx_bytes = 16ull << 10;
+    g_est_session_less = 32ull << 20;
+    g_free_vram = (372ull << 20) + reserve;
+    delegated.set_expert_residency = hook_set_residency;
+    EngineOptions eo = options();
+    eo.ctx_given = true;
+    eo.ctx_max = false;
+    eo.max_ctx = 4096;
+    eo.kv_ram = int64_t(1ull << 30);
+    eo.plan_switch = "off";
+    eo.ram_reserve = int64_t(base - (168ull << 20));
+    Engine e;
+    err.clear();
+    const bool loaded = e.load(model, eo, &err);
+    delegated.set_expert_residency = nullptr;
+    const int kept = int(g_used_experts) - 1;
+    const uint64_t held = uint64_t(g_model_experts - kept) * 2 * g_expert_bytes;
+    check(!loaded || held <= (168ull << 20),
+          "the load-time refit keeps the host room (" + std::string(loaded ? "loaded" : "refused") + " at " +
+              std::to_string(kept) + " experts, " + std::to_string(held >> 20) + " MiB in host memory of 168): " + err);
   }
   // [B4] When give_back() frees plans_.prefill and lower_and_time() fails in iteration 1 of in-place reclaim, the
   // next iteration's plan_memory() must re-lower plans_.prefill before returning true so generation works.
@@ -6610,7 +6774,11 @@ void test_reclaim_invariants(const std::string& model, flyx_backend_api& delegat
       m.cgroup_limit = 45ull << 30;
       m.cgroup_kernel = 24ull << 30;
       m.cgroup_kernel_reclaimable = 23ull << 30;
-      m.cgroup_available = 328ull << 20;  // 328 - 128(ram_reserve) = 200 MiB pageable room
+      // 328 - 128(ram_reserve) = 200 MiB pageable room with nothing loaded; an open split's pageable halves out of it
+      // (its pinned halves reuse the pool).
+      const int kept = g_used_experts ? std::min(int(g_used_experts) - 1, g_model_experts) : g_model_experts;
+      const uint64_t held = g_open_now > 0 ? uint64_t(g_model_experts - kept) * g_expert_bytes : 0;
+      m.cgroup_available = (328ull << 20) - held;
       m.cgroup_non_file_available = m.cgroup_available;
       m.cgroup_pinnable_available = 24ull << 30;
       m.total = m.cgroup_limit;

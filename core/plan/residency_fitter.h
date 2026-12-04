@@ -85,11 +85,17 @@ class ResidencyFitter {
     uint64_t non_pool = 0;
     uint64_t unknown_pinned = 0;  // included in non_pool for admission, with no ordinary room credited on release
   };
-  static std::optional<HostRoom> host_after_reopen(HostRoom room, OffloadHostBytes from, OffloadHostBytes to,
-                                                  int64_t kv_ram = -1) {
+  // The room with the host bytes an open placement holds (`from`) given back, as closing it would: what a placement
+  // measured while it is open may take in its stead.
+  static HostRoom with_released(HostRoom room, const OffloadHostBytes& from) {
     auto add = [](uint64_t limit, uint64_t bytes) { return limit + std::min(bytes, UINT64_MAX - limit); };
     room.pinned = add(add(room.pinned, from.pool_pinned), from.non_pool);
     room.pageable = add(room.pageable, from.non_pool - from.unknown_pinned);
+    return room;
+  }
+  static std::optional<HostRoom> host_after_reopen(HostRoom room, OffloadHostBytes from, OffloadHostBytes to,
+                                                  int64_t kv_ram = -1) {
+    room = with_released(room, from);
     if (!room.fits(to.pool_pinned, to.non_pool)) return std::nullopt;
     return room.minus(to.non_pool).minus_mapped(to.pool_pinned).capped(kv_ram);
   }

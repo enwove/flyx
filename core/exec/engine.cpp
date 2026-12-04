@@ -2641,11 +2641,14 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   auto split_name = [](int n) {
     return n < 0 ? std::string("every expert resident") : std::to_string(n) + " resident experts per layer";
   };
+  // held: the host bytes the open placement keeps (a fit while the model is open), which its reopen gives back first:
+  // the live room is already short of them, so they count as room for the split that replaces them.
   auto fit_weights = [&](const flyx_load_estimate& current, uint64_t free, uint64_t total, bool retry,
-                         uint64_t shortfall) {
+                         uint64_t shortfall, const plan::ResidencyFitter::OffloadHostBytes& held = {}) {
     auto host_room = [&] {
       const auto ram = os::host_memory();
-      return plan::ResidencyFitter::host_rooms(ram, opt_.host_reserved, opt_.ram_reserve, host_keep_profile_)
+      return plan::ResidencyFitter::with_released(
+                 plan::ResidencyFitter::host_rooms(ram, opt_.host_reserved, opt_.ram_reserve, host_keep_profile_), held)
           .minus(session_host_least);
     };
     auto reclaim = [&] {
@@ -4606,6 +4609,38 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       const int64_t actual_fixed = int64_t(mi.weights - trimmable) + int64_t(mi.workspace);
       return int64_t(open->device) - estimated + std::max<int64_t>(0, actual_fixed - est_fixed);
     };
+    // The host bytes the open model's split of `experts` resident experts a layer keeps there (nullopt: no estimate).
+    auto offload_at = [&](int experts) -> std::optional<plan::ResidencyFitter::OffloadHostBytes> {
+      auto oo_at = estimate_options(*model_);
+      oo_at.gpu_experts_plus_one = flyx_encode_cap(experts);
+      flyx_load_estimate e{};
+      if (api_->estimate_load(&model_->desc(), &oo_at, attempt_free, attempt_total, &e) != 0) return std::nullopt;
+      return offload_host(*model_, e, oo_at, attempt_free, attempt_total, true);
+    };
+    // Whether host memory takes a residency step of the open model from `from` to `next` resident experts a layer,
+    // beside the session's host bytes: the step's own bytes in the room now (the open model's host pages already out
+    // of it), and every step since `start` in the room measured there (`start_room`; a room that does not follow the
+    // pages).  Bytes no estimate gives refuse nothing.
+    auto host_takes_step = [&](const plan::ResidencyFitter::HostRoom& start_room, int start, int from, int next) {
+      const auto off_start = offload_at(start), off_from = offload_at(from), off_next = offload_at(next);
+      if (!off_start || !off_from || !off_next) return true;
+      const uint64_t sess_host = std::max(session_host_least, budget_.session_host_bytes);
+      const uint64_t budget_unmapped =
+          budget_.session_host_bytes - std::min(budget_.session_host_bytes, budget_.session_host_mapped);
+      const uint64_t sess_pg = std::max(session_host_least, budget_unmapped);
+      auto fits = [&](const plan::ResidencyFitter::HostRoom& r, const plan::ResidencyFitter::OffloadHostBytes& was,
+                      const plan::ResidencyFitter::OffloadHostBytes& now) {
+        if ((r.pinned != UINT64_MAX && sess_host > r.pinned) || (r.pageable != UINT64_MAX && sess_pg > r.pageable))
+          return false;
+        const plan::ResidencyFitter::HostRoom left{
+            r.pinned == UINT64_MAX ? UINT64_MAX : r.pinned - sess_host,
+            r.pageable == UINT64_MAX ? UINT64_MAX : r.pageable - sess_pg,
+        };
+        auto more = [](uint64_t a, uint64_t b) { return b > a ? b - a : 0; };
+        return left.fits(more(was.pool_pinned, now.pool_pinned), more(was.non_pool, now.non_pool));
+      };
+      return fits(start_room, *off_start, *off_next) && fits(physical_host_rooms(), *off_from, *off_next);
+    };
     if (!ok && oom && !host_ctx_oom && opened && lowered && !extra_measured && opt_.elastic_load &&
         (fit_experts || fit_layers) && probe == Probe::none) {
       flyx_load_estimate now{};
@@ -4628,8 +4663,12 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             const uint64_t before = held.weights;
             uint64_t moved = 0;
             const double t0 = os::now_ms();
+            const auto room_start = physical_host_rooms();
             int to = have;
             while (!ok && to > 0) {
+              // An expert a layer more in host memory only where it holds them (--ram-reserve and the session's host
+              // bytes kept), as the context trade's steps (below).
+              if (!host_takes_step(room_start, have, to, to - 1)) break;
               flyx_residency_cost cost{};
               if (api_->set_expert_residency(bm_, to - 1, &cost) != 0 || api_->memory(bm_, &held) != 0) break;
               --to;
@@ -4733,8 +4772,10 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         flyx_seq_size open{};
         trade_extra = measure_extra(&now, &open);
       }
+      // The model is open: the host bytes its split keeps go back before a reopen places another (fit_weights' held).
       if (query_estimate(attempt_free, attempt_total, &est) &&
-          fit_weights(est, attempt_free, attempt_total, true, budget_.ctx_need_more)) {
+          fit_weights(est, attempt_free, attempt_total, true, budget_.ctx_need_more,
+                      offload_host(*model_, est, estimate_options(*model_), attempt_free, attempt_total, true))) {
         if (trade_extra && *trade_extra > int64_t(room_kept)) room_kept = uint64_t(*trade_extra);
         ++context_trades;
         const int target_ctx = budget_.ctx_host_cap > 0 ? budget_.ctx_host_cap : asked_ctx;
@@ -4760,42 +4801,12 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           const auto ram_start = os::host_memory();
           const auto hroom_start =
               plan::ResidencyFitter::host_rooms(ram_start, opt_.host_reserved, opt_.ram_reserve, host_keep_profile_);
+          // Past the fit's split, each step's host bytes (fit_weights checked the steps to it): what the steps since
+          // the trade began add, never the whole offload again (the room measured now is already short of what the
+          // open split keeps there).
           auto host_allows_step = [&](int from_exp, int next_exp) {
-            if (next_exp >= resident_experts) return true;  // fit_weights() already checked host_rooms for resident_experts
-            auto oo_from = estimate_options(*model_);
-            oo_from.gpu_experts_plus_one = flyx_encode_cap(from_exp);
-            auto oo_next = estimate_options(*model_);
-            oo_next.gpu_experts_plus_one = flyx_encode_cap(next_exp);
-            flyx_load_estimate e_from{}, e_next{};
-            if (api_->estimate_load(&model_->desc(), &oo_from, attempt_free, attempt_total, &e_from) != 0 ||
-                api_->estimate_load(&model_->desc(), &oo_next, attempt_free, attempt_total, &e_next) != 0)
-              return true;
-            const auto off_from = offload_host(*model_, e_from, oo_from, attempt_free, attempt_total, true);
-            const auto off_next = offload_host(*model_, e_next, oo_next, attempt_free, attempt_total, true);
-            const uint64_t add_mapped =
-                off_next.pool_pinned > off_from.pool_pinned ? off_next.pool_pinned - off_from.pool_pinned : 0;
-            const uint64_t add_unmapped =
-                off_next.non_pool > off_from.non_pool ? off_next.non_pool - off_from.non_pool : 0;
-            const uint64_t sess_host = std::max(session_host_least, budget_.session_host_bytes);
-            const uint64_t budget_unmapped =
-                budget_.session_host_bytes - std::min(budget_.session_host_bytes, budget_.session_host_mapped);
-            const uint64_t sess_pg = std::max(session_host_least, budget_unmapped);
-            const auto ram_now = os::host_memory();
-            const auto hroom_now =
-                plan::ResidencyFitter::host_rooms(ram_now, opt_.host_reserved, opt_.ram_reserve, host_keep_profile_);
-            auto fits_with_session = [&](const plan::ResidencyFitter::HostRoom& r, uint64_t mapped,
-                                         uint64_t unmapped) {
-              if ((r.pinned != UINT64_MAX && sess_host > r.pinned) ||
-                  (r.pageable != UINT64_MAX && sess_pg > r.pageable))
-                return false;
-              const plan::ResidencyFitter::HostRoom left{
-                  r.pinned == UINT64_MAX ? UINT64_MAX : r.pinned - sess_host,
-                  r.pageable == UINT64_MAX ? UINT64_MAX : r.pageable - sess_pg,
-              };
-              return left.fits(mapped, unmapped);
-            };
-            return fits_with_session(hroom_start, off_next.pool_pinned, off_next.non_pool) &&
-                   fits_with_session(hroom_now, add_mapped, add_unmapped);
+            if (next_exp >= resident_experts) return true;
+            return host_takes_step(hroom_start, had_experts, from_exp, next_exp);
           };
           uint64_t moved = 0;
           const double t0 = os::now_ms();
@@ -4805,7 +4816,15 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           while (to > 0) {
             if (!host_allows_step(to, next)) break;
             flyx_residency_cost cost{};
-            if (api_->set_expert_residency(bm_, next, &cost) != 0 || api_->memory(bm_, &held) != 0) break;
+            if (api_->set_expert_residency(bm_, next, &cost) != 0) {
+              // A step the backend stopped part way leaves the pages it moved where they went: back to the split the
+              // last plan placed the session beside, else no plan of this placement stands (the load reopens).
+              flyx_residency_cost back{};
+              if (api_->set_expert_residency(bm_, to, &back) != 0) last_plan_ok = false;
+              api_->memory(bm_, &held);
+              break;
+            }
+            if (api_->memory(bm_, &held) != 0) break;
             to = next;
             moved += cost.bytes;
             std::string why;

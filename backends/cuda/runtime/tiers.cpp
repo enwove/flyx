@@ -1027,6 +1027,7 @@ bool prefill_vmm_resize(flyx_bmodel* m, size_t bytes, size_t* fresh) {
 void* flyx_seq::pageable_alloc_raw(size_t bytes) {
   if (dry) {
     dry_host_bytes += bytes;
+    dry_pageable_bytes += bytes;
     return reinterpret_cast<void*>(uintptr_t(256));
   }
   if (bytes == 0) return nullptr;
