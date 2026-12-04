@@ -92,6 +92,58 @@ void test_chat_kwargs() {
   request = {{"enable_thinking", true}};
   check(read_chat_options(empty, none, request, &options, &err) && options.enable_thinking &&
             !options.kwargs.contains("reasoning_effort"), "a request enabling thinking drops the inherited none");
+
+  const flyx::ojson off = {{"reasoning_effort", "off"}};
+  request = empty;
+  check(read_chat_options(empty, off, request, &options, &err) && !options.enable_thinking &&
+            options.kwargs["reasoning_effort"] == "off", "startup effort off selects thinking off");
+  request = {{"enable_thinking", true}};
+  check(read_chat_options(empty, off, request, &options, &err) && options.enable_thinking &&
+            !options.kwargs.contains("reasoning_effort"), "a request enabling thinking drops the inherited off");
+
+  for (const char* level : {"none", "off", "minimal", "low", "medium", "high", "xhigh", "max"}) {
+    flyx::ojson effort, rk = flyx::ojson::object();
+    err.clear();
+    const bool ok = read_reasoning_effort(flyx::ojson(level), "reasoning_effort", &effort, &rk, &err);
+    const bool want_think = std::string(level) != "none" && std::string(level) != "off";
+    check(ok && effort == level && rk["reasoning_effort"] == level && !rk.contains("enable_thinking"),
+          std::string("read_reasoning_effort accepts ") + level + ": " + err);
+    check(read_chat_options(empty, {{"enable_thinking", !want_think}}, rk, &options, &err) &&
+              options.enable_thinking == want_think && options.kwargs["reasoning_effort"] == level,
+          std::string("explicit reasoning_effort=") + level + " derives enable_thinking=" +
+              (want_think ? "true" : "false"));
+  }
+  {
+    // chat_template_kwargs.reasoning_effort wins over outer reasoning_effort and drives enable_thinking when no
+    // explicit enable_thinking was provided.
+    flyx::ojson rk = flyx::ojson::object();
+    check(read_reasoning_effort(flyx::ojson("high"), "reasoning_effort", nullptr, &rk, &err), err);
+    const flyx::ojson override_off = {{"chat_template_kwargs", {{"reasoning_effort", "off"}}}};
+    check(read_chat_options(override_off, empty, rk, &options, &err) && !options.enable_thinking &&
+              options.kwargs["reasoning_effort"] == "off",
+          "chat_template_kwargs reasoning_effort=off overrides outer reasoning_effort=high");
+
+    rk = flyx::ojson::object();
+    check(read_reasoning_effort(flyx::ojson("off"), "reasoning_effort", nullptr, &rk, &err), err);
+    const flyx::ojson override_high = {{"chat_template_kwargs", {{"reasoning_effort", "high"}}}};
+    check(read_chat_options(override_high, {{"enable_thinking", false}}, rk, &options, &err) &&
+              options.enable_thinking && options.kwargs["reasoning_effort"] == "high",
+          "chat_template_kwargs reasoning_effort=high overrides outer reasoning_effort=off and --no-think");
+
+    // Explicit enable_thinking still takes precedence over effort-derived thinking.
+    rk = flyx::ojson::object();
+    check(read_reasoning_effort(flyx::ojson("high"), "reasoning_effort", nullptr, &rk, &err), err);
+    const flyx::ojson explicit_false = {{"chat_template_kwargs", {{"enable_thinking", false}}}};
+    check(read_chat_options(explicit_false, empty, rk, &options, &err) && !options.enable_thinking &&
+              options.kwargs["reasoning_effort"] == "high",
+          "explicit chat_template_kwargs enable_thinking=false still wins over outer reasoning_effort=high");
+  }
+  for (const flyx::ojson& bad : {flyx::ojson("bogus"), flyx::ojson(""), flyx::ojson(3), flyx::ojson(true)}) {
+    flyx::ojson effort, rk = flyx::ojson::object();
+    err.clear();
+    check(!read_reasoning_effort(bad, "reasoning_effort", &effort, &rk, &err) && !err.empty(),
+          "read_reasoning_effort rejects " + bad.dump());
+  }
 }
 
 httplib::Request make_req(const std::string& remote_addr, const std::string& local_addr, int local_port,

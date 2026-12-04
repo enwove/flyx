@@ -777,6 +777,9 @@ if(TARGET flyx-cuda)
   flyx_register_test(cuda_stream_qwen4_bind cuda_loader_test stream-qwen4 ${qwen4exp_assets}/qwen4_27b.gguf)
   set_tests_properties(cuda_stream_qwen4_bind PROPERTIES FIXTURES_REQUIRED qwen4exp_models)
   flyx_register_test(cuda_cpu_profile_identity cuda_loader_test cpu-profile)
+  flyx_register_test(cuda_official_moe_hold cuda_loader_test official-moe-plan
+                     ${qwen4exp_assets}/qwen4exp_official_moe.gguf gpu-hold)
+  set_tests_properties(cuda_official_moe_hold PROPERTIES FIXTURES_REQUIRED qwen4exp_models)
   # A sticky CUDA error told by the device and latched (FLYX_ERR_DEVICE): a process of its own, its context broken.
   # Run serially so the deliberate sticky device fault cannot disrupt concurrent GPU tests under parallel ctest.
   flyx_register_test(cuda_sticky_error cuda_loader_test sticky)
@@ -952,6 +955,11 @@ if(TARGET flyx-cuda)
   list(REMOVE_ITEM flyx_gpu_tests ${flyx_cpu_tests})
   set_property(TEST ${flyx_gpu_tests} residual_decision vision APPEND PROPERTY LABELS gpu)
   flyx_register_test(cuda_cpu_profile_plans cuda_loader_test cpu-profile-plans)
+  foreach(check IN ITEMS hold prior local)
+    flyx_register_test(cuda_official_moe_${check}_plan cuda_loader_test official-moe-plan
+                       ${qwen4exp_assets}/qwen4exp_official_moe.gguf ${check})
+    set_tests_properties(cuda_official_moe_${check}_plan PROPERTIES FIXTURES_REQUIRED qwen4exp_models)
+  endforeach()
   flyx_register_test(cuda_stream_hc_plan cuda_loader_test stream-hc)
   flyx_register_test(cuda_stream_indexer_plan cuda_loader_test stream-indexer)
 endif()

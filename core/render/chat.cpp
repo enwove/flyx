@@ -2,8 +2,10 @@
 #include "core/render/chat.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <mutex>
@@ -319,11 +321,147 @@ struct ChatTemplate::Impl {
   bool native = false;    // the chat format's own renderer instead of the engine
   bool uses_time = false; // template calls strftime_now(); probe outputs are not pure functions
 
+  struct EffortCaps {
+    bool strict = false;
+    bool allows_omitted_off = false;
+    bool conflicts_when_off = false;
+    bool conflicts_when_on = false;
+    std::vector<std::string> accepted_on;
+    std::vector<std::string> accepted_off;
+  } effort_caps;
+
   struct Conversation {
     const std::vector<ChatMessage>& msgs;
     const std::vector<ojson>& tools;
     const ChatOptions& opt;
   };
+
+  // Map standard OpenAI/Anthropic reasoning_effort synonyms onto the levels accepted by a template that strictly
+  // validates reasoning_effort (e.g. Qwen4's ('xhigh', 'high', 'low', 'off')), avoiding conflicts with enable_thinking.
+  // Returns false to omit reasoning_effort; permissive templates and unknown kwargs strings pass through unchanged.
+  bool normalize_effort(bool enable_thinking, const ojson& val, ojson* out) const {
+    if (!effort_caps.strict || !val.is_string()) {
+      *out = val;
+      return true;
+    }
+    static constexpr std::array<const char*, 6> kOnLevels = {"minimal", "low", "medium", "high", "xhigh", "max"};
+    const std::string& s = val.get_ref<const std::string&>();
+    const bool is_off = (s == "none" || s == "off");
+    int idx = -1;
+    for (int i = 0; i < static_cast<int>(kOnLevels.size()); ++i)
+      if (s == kOnLevels[size_t(i)]) {
+        idx = i;
+        break;
+      }
+    if (!is_off && idx < 0) {
+      *out = val;
+      return true;
+    }
+    auto has = [](const std::vector<std::string>& v, const std::string& x) {
+      return std::find(v.begin(), v.end(), x) != v.end();
+    };
+    if (!enable_thinking) {
+      if (has(effort_caps.accepted_off, s)) {
+        *out = s;
+        return true;
+      }
+      if (is_off || effort_caps.conflicts_when_off) {
+        if (!effort_caps.accepted_off.empty()) {
+          *out = effort_caps.accepted_off.front();
+          return true;
+        }
+        if (effort_caps.allows_omitted_off) return false;
+      }
+      *out = val;
+      return true;
+    }
+    if (has(effort_caps.accepted_on, s)) {
+      *out = s;
+      return true;
+    }
+    if (is_off) {
+      if (effort_caps.conflicts_when_on) return false;
+      *out = val;
+      return true;
+    }
+    if (!effort_caps.accepted_on.empty()) {
+      int best_dist = 100;
+      int best_rank = -1;
+      std::string best;
+      for (const std::string& cand : effort_caps.accepted_on) {
+        int r = -1;
+        for (int i = 0; i < static_cast<int>(kOnLevels.size()); ++i)
+          if (cand == kOnLevels[size_t(i)]) {
+            r = i;
+            break;
+          }
+        if (r < 0) continue;
+        const int d = std::abs(r - idx);
+        if (d < best_dist || (d == best_dist && r > best_rank)) {
+          best_dist = d;
+          best_rank = r;
+          best = cand;
+        }
+      }
+      if (!best.empty()) {
+        *out = std::move(best);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void probe_capabilities() {
+    if (native) return;
+    ChatMessage probe_msg;
+    probe_msg.role = "user";
+    probe_msg.content = "x";
+    const std::vector<ChatMessage> msgs{std::move(probe_msg)};
+    const std::vector<ojson> no_tools;
+    auto try_render = [&](const ChatOptions& o, bool gen, RenderedChat* out) {
+      try {
+        engine_render(msgs, 1, no_tools, o, gen, out);
+        return true;
+      } catch (const std::exception&) {
+        return false;
+      }
+    };
+
+    ChatOptions off;
+    off.enable_thinking = false;
+    RenderedChat with, without;
+    const bool off_with_ok = try_render(off, true, &with);
+    if (off_with_ok && try_render(off, false, &without) && with.text.starts_with(without.text))
+      chat->observe_no_think_prompt(std::string_view(with.text).substr(without.text.size()));
+
+    ChatOptions probe_on;
+    probe_on.enable_thinking = true;
+    RenderedChat dummy;
+    if (!try_render(probe_on, true, &dummy)) return;
+    probe_on.kwargs["reasoning_effort"] = "__flyx_probe_unknown__";
+    if (try_render(probe_on, true, &dummy)) return;
+
+    EffortCaps caps;
+    caps.strict = true;
+    caps.allows_omitted_off = off_with_ok;
+    for (const char* lvl : {"minimal", "low", "medium", "high", "xhigh", "max"}) {
+      probe_on.kwargs["reasoning_effort"] = lvl;
+      if (try_render(probe_on, true, &dummy)) caps.accepted_on.emplace_back(lvl);
+    }
+    for (const char* lvl : {"off", "none"}) {
+      off.kwargs["reasoning_effort"] = lvl;
+      if (try_render(off, true, &dummy)) caps.accepted_off.emplace_back(lvl);
+    }
+    if (!caps.accepted_on.empty()) {
+      off.kwargs["reasoning_effort"] = caps.accepted_on.front();
+      caps.conflicts_when_off = !try_render(off, true, &dummy);
+    }
+    if (!caps.accepted_off.empty()) {
+      probe_on.kwargs["reasoning_effort"] = caps.accepted_off.front();
+      caps.conflicts_when_on = !try_render(probe_on, true, &dummy);
+    }
+    effort_caps = std::move(caps);
+  }
 
   // The first `count` messages rendered (the generation prompt if asked):
   // text and literal spans.  false with *err where the template raises.
@@ -341,11 +479,20 @@ struct ChatTemplate::Impl {
   void engine_render(const std::vector<ChatMessage>& msgs, size_t count, const std::vector<ojson>& tools,
                      const ChatOptions& opt, bool gen, RenderedChat* out) const {
     jinja::context ctx(chat->template_source());
+    bool effective_thinking = opt.enable_thinking;
+    if (opt.kwargs.is_object() && opt.kwargs.contains("enable_thinking") && opt.kwargs["enable_thinking"].is_boolean())
+      effective_thinking = opt.kwargs["enable_thinking"].get<bool>();
     // What the client sent is input (marked, so its special-token text stays text) ...
     if (opt.kwargs.is_object()) {
       for (auto it = opt.kwargs.begin(); it != opt.kwargs.end(); ++it) {
         if (it.key() == "messages" || it.key() == "tools" || it.key() == "add_generation_prompt") continue;
         const std::string& k = it.key();
+        if (k == "reasoning_effort") {
+          ojson normalized;
+          if (!normalize_effort(effective_thinking, it.value(), &normalized)) continue;
+          ctx.set_val(k, to_jinja_value(normalized, true, 0));
+          continue;
+        }
         ctx.set_val(is_valid_utf8(k) ? k : sanitize_utf8_slow(k), to_jinja_value(it.value(), true, 0));
       }
     }
@@ -708,6 +855,7 @@ bool ChatTemplate::load(const ModelFile& file, const std::string& template_overr
   impl->native = native && chat->native();
   impl->uses_time = chat->template_source().find("strftime_now") != std::string::npos;
   impl->chat = std::move(chat);
+  impl->probe_capabilities();
   impl_ = std::move(impl);
   error_.clear();
   return true;

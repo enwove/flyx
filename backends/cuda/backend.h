@@ -951,6 +951,7 @@ struct flyx_bmodel : ModelAllocations {
   flyx::cuda::RowBufs prefill_bufs;  // shared by every session's prefill
   // The prefill buffers' layer-major layout (option prefill_layer_major): sub_rows 0 where passes run as one.
   flyx::cuda::LayerMajor layer_major;
+  const char* layer_major_model_refusal = nullptr;  // the offload planner's descriptor check
   std::vector<void*> prefill_allocs;
   std::shared_ptr<flyx::cuda::VmmSlab> prefill_slab;  // VMM backing when available (shared with strata pools)
   unsigned long long prefill_va = 0;

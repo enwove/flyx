@@ -224,11 +224,10 @@ __global__ void __launch_bounds__(256) k_stage_q8(const void* x, int ldx, int K,
       for (int o = 4; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
       if (grp < units) {
         const float dg = m / 127.f;
-        const bool ok = dg > 0.f && dg <= 3.402823466e38f;
-        const int p0 = ok ? __float2int_rn(v.x / dg) : 0;
-        const int p1 = ok ? __float2int_rn(v.y / dg) : 0;
-        const int p2 = ok ? __float2int_rn(v.z / dg) : 0;
-        const int p3 = ok ? __float2int_rn(v.w / dg) : 0;
+        const int p0 = q8_of(v.x, dg);
+        const int p1 = q8_of(v.y, dg);
+        const int p2 = q8_of(v.z, dg);
+        const int p3 = q8_of(v.w, dg);
         reinterpret_cast<uint32_t*>(q + size_t(r) * K + 32 * grp)[sub] = pack_q8_four(p0, p1, p2, p3);
         if (!sub) d[size_t(r) * units + grp] = dg;
       }
@@ -242,7 +241,7 @@ __global__ void __launch_bounds__(256) k_stage_q8(const void* x, int ldx, int K,
     if (fp4 == 2) a = mxfp8_fake(a);
     const float m = group_max<FLOATS>(x, size_t(r) * ldx, grp, units, group, a);
     const float dg = m / 127.f;
-    const int p = dg > 0.f && dg <= 3.402823466e38f ? __float2int_rn(a / dg) : 0;
+    const int p = q8_of(a, dg);
     q[size_t(r) * K + 32 * grp + lane] = int8_t(p);
     if (!lane) d[size_t(r) * units + grp] = dg;
   }
@@ -267,11 +266,10 @@ __global__ void __launch_bounds__(32) k_stage_q8_round_fast(const void* x, int l
 #pragma unroll
   for (int o = 4; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
   const float dg = m / 127.f;
-  const bool ok = grp < units && dg > 0.f && dg <= 3.402823466e38f;
-  const int p0 = ok ? __float2int_rn(v.x / dg) : 0;
-  const int p1 = ok ? __float2int_rn(v.y / dg) : 0;
-  const int p2 = ok ? __float2int_rn(v.z / dg) : 0;
-  const int p3 = ok ? __float2int_rn(v.w / dg) : 0;
+  const int p0 = grp < units ? q8_of(v.x, dg) : 0;
+  const int p1 = grp < units ? q8_of(v.y, dg) : 0;
+  const int p2 = grp < units ? q8_of(v.z, dg) : 0;
+  const int p3 = grp < units ? q8_of(v.w, dg) : 0;
   int s = (p0 + p1) + (p2 + p3);  // the sum of the half-group's 16 (4 lanes)
 #pragma unroll
   for (int o = 2; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
@@ -297,7 +295,7 @@ __global__ void __launch_bounds__(32 * kStageGroups) k_stage_q8_round(const void
     if (fp4 == 2) a = mxfp8_fake(a);
     const float m = group_max<FLOATS>(x, size_t(r) * ldx, grp, units, group, a);
     const float dg = m / 127.f;
-    const int p = dg > 0.f && dg <= 3.402823466e38f ? __float2int_rn(a / dg) : 0;
+    const int p = q8_of(a, dg);
     q[size_t(r) * K + round_q8_at(grp, units, lane >> 4) + (lane & 15)] = int8_t(p);
     int s = p;  // the sum of the half warp's 16
 #pragma unroll

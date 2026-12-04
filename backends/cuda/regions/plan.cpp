@@ -316,7 +316,7 @@ const RegionImpl kOverrides[] = {
      [](const Pass& ps, const flyx_node&, const Block* b) { hc_layer(ps, std::get<HcBlock>(*b), true); }},
     {FLYX_NODE_DRAFT, "fused producers", 1 << 30, fused_mtp_draft,
      [](const Pass& ps, const flyx_node& n, const Block* b) {
-       mtp_draft(ps.s, std::get<MtpBlock>(*b), n.arg0, ps.v.L, true);
+       mtp_draft(ps, std::get<MtpBlock>(*b), n.arg0, true);
      }},
     {FLYX_NODE_DRAFT, "fused producers", 1 << 30, fused_dflash_draft,
      [](const Pass& ps, const flyx_node& n, const Block* b) {
@@ -738,7 +738,7 @@ void draft_step_range(const Pass& ps, int start, int end) {
     if (ps.p->nodes[i].kind != FLYX_NODE_DRAFT || !ps.p->block[i]) continue;
     const bool fused = ps.p->impl[i] != &kGeneric;
     if (const auto* t = std::get_if<MtpBlock>(ps.p->block[i])) {
-      mtp_draft(ps.s, *t, end, ps.v.L, fused, start);
+      mtp_draft(ps, *t, end, fused, start);
     } else if (const auto* e = std::get_if<Eagle4Block>(ps.p->block[i])) {
       eagle4_draft(ps.s, *e, end, ps.v.L, fused, start);
     } else if (const auto* d = std::get_if<DFlashBlock>(ps.p->block[i])) {
@@ -845,7 +845,7 @@ void run_node(const Pass& ps, const flyx_node& n, const Block* b) {
       break;
     }
     case FLYX_NODE_DRAFT:
-      if (const auto* t = std::get_if<MtpBlock>(b)) mtp_draft(s, *t, n.arg0, rv.L);
+      if (const auto* t = std::get_if<MtpBlock>(b)) mtp_draft(ps, *t, n.arg0);
       else if (const auto* e = std::get_if<Eagle4Block>(b))
         n.arg1 == FLYX_DRAFT_TREE ? eagle4_draft_tree(s, *e, n.arg0, rv.L) : eagle4_draft(s, *e, n.arg0, rv.L);
       else if (const auto* v = std::get_if<DvBlock>(b)) dv_draft(s, *v, n.arg0, rv.L);

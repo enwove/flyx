@@ -113,28 +113,31 @@ void streamed_prefill(ColdWorkspace& ws, const Pass& ps, const MoeBlock& f, cons
   // bank, launched once in the order staging them a bank at a time takes.
   if (auto& hold = ws.layer_hold; hold.f == &f && hold.pipe && ps.sub >= 0) {
     const bool last = ps.sub + 1 == ps.subs;
-    auto held = [&](Proj proj) {
-      const int i = proj == Proj::down ? 1 : 0;
-      if (!hold.waited[i]) hold.pipe->wait(size_t(i));
+    auto held = [&](Proj proj, size_t i) {
+      if (!hold.waited[i]) hold.pipe->wait(i);
       hold.waited[i] = true;
       const ColdMatrix& cold = cold_of(proj);
       const BankJob every{proj, cold.first, f.n_experts - cold.first, nullptr, 0};
       launch(proj, make_mat(every, hold.dev[i]), cold.first);
-      if (last && hold.pipe->pending(size_t(i))) hold.pipe->release(size_t(i));
+      if (last && hold.pipe->pending(i)) hold.pipe->release(i);
     };
     if (f.gate_up.n_experts) launch(Proj::gate, f.gate_up, 0);
-    held(Proj::gate);
+    held(Proj::gate, 0);
+    if (f.separate_gate_up) {
+      if (f.up.n_experts) launch(Proj::up, f.up, 0);
+      held(Proj::up, 2);
+    }
     staged = MoeStaged::none;  // down reads the activations, not the normed rows (as begin_down below)
     if (!stacked_fused)
       situ_rows(b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, b.moe_act, I, ps.rows * K, L.st, exact_situ);
     if (f.down.n_experts) launch(Proj::down, f.down, 0);
-    held(Proj::down);
+    held(Proj::down, 1);
     moe_sum_slots(scratch.down_buf, b.moe_w, ps.rows, K, H, out, accumulate, L.st, opts(L).moe_q8_fast,
                   scratch.down16);
     return;
   }
   // Produce all gate/up rows before touching down_buf. Generic gate/up and down_buf share the same allocation.
-  StagingRing<2>::Pipeline pipe(ws.staging, L.st);
+  StagingRing<3>::Pipeline pipe(ws.staging, L.st);
   const bool bounce = ws.staging.bounce(0) != nullptr;
   size_t cur_slot = 0;
   uint8_t* cur_dev = nullptr;
@@ -294,24 +297,25 @@ void cold_rows(ColdWorkspace& ws, const MoeBlock& f, int rows, bool vec, bool ro
 
 bool hybrid_hold_prefill(const Pass& ps, const MoeBlock& f) {
   auto* ws = ps.s->m->offload ? ps.s->m->offload->experts() : nullptr;
-  if (!ws || ps.round || !ws->staging.stream() || ws->staging.bounce(0) || f.separate_gate_up || !f.cold_gu ||
-      !f.cold_down)
+  if (!ws || ps.round || !ws->staging.stream() || ws->staging.bounce(0) || !f.cold_gu || !f.cold_down ||
+      (f.separate_gate_up && !f.cold_up))
     return false;
-  const ColdMatrix* cold[2] = {f.cold_gu.get(), f.cold_down.get()};
-  for (int i = 0; i < 2; ++i) {
+  const ColdMatrix* cold[3] = {f.cold_gu.get(), f.cold_down.get(), f.cold_up.get()};
+  const size_t slots = f.separate_gate_up ? 3 : 2;
+  for (size_t i = 0; i < slots; ++i) {
     const size_t n = size_t(f.n_experts - cold[i]->first);
-    if (!n || cold[i]->bank.bytes(n) > ws->staging.capacity(size_t(i))) return false;
+    if (!n || cold[i]->bank.bytes(n) > ws->staging.capacity(i)) return false;
   }
   hybrid_release_prefill(ps, f);
-  auto& hold = ws->layer_hold;
-  hold.pipe = std::make_unique<StagingRing<2>::Pipeline>(ws->staging, ps.v.L.st);
+  ColdWorkspace::LayerHold hold;
+  hold.pipe = std::make_unique<StagingRing<3>::Pipeline>(ws->staging, ps.v.L.st);
   hold.f = &f;
-  for (int i = 0; i < 2; ++i) {
+  for (size_t i = 0; i < slots; ++i) {
     // The archive's banks (ExpertBankLayout: a bank's payloads, scales and gains) as one bank of every cold expert.
     const ColdMatrix& c = *cold[i];
     const ExpertBankLayout& bank = c.bank;
     const size_t n = size_t(f.n_experts - c.first);
-    hold.dev[i] = hold.pipe->enqueue_with(size_t(i), [&](uint8_t* dev, size_t, cudaStream_t copy) {
+    hold.dev[i] = hold.pipe->enqueue_with(i, [&](uint8_t* dev, size_t, cudaStream_t copy) {
       const uint8_t* src = c.archive_data();
       for (size_t e = 0; e < n; e += bank.count) {
         const size_t k = std::min(bank.count, n - e);
@@ -326,6 +330,7 @@ bool hybrid_hold_prefill(const Pass& ps, const MoeBlock& f) {
       }
     });
   }
+  ws->layer_hold = std::move(hold);
   return true;
 }
 
@@ -334,7 +339,7 @@ void hybrid_release_prefill(const Pass& ps, const MoeBlock&) {
   if (!ws) return;
   auto& hold = ws->layer_hold;
   if (hold.pipe)
-    for (size_t i = 0; i < 2; ++i)
+    for (size_t i = 0; i < 3; ++i)
       if (hold.pipe->pending(i)) hold.pipe->release(i);
   hold = {};
 }

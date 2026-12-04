@@ -278,7 +278,8 @@ __device__ __forceinline__ void q8_store(const Out& o, int row, int grp, int at,
   if (first) o.q8_d[size_t(row) * units + grp] = dg;
 }
 __device__ __forceinline__ int q8_of(float v, float dg) {
-  return dg > 0.f && dg <= 3.402823466e38f ? __float2int_rn(v / dg) : 0;
+  if (!(dg > 0.f && dg <= 3.402823466e38f) || !isfinite(v)) return 0;
+  return max(-127, min(127, __float2int_rn(v / dg)));
 }
 // A warp's 32 values, lane l value 32 grp + l of the row (every lane of the warp calls it).
 template <bool CONTIGUOUS = false, bool ALSO = false>

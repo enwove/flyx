@@ -23,12 +23,13 @@ namespace flyx::cuda {
 
 constexpr int kCpuGateUpMaxK = 32768;
 
-// Whether the CPU gives the GPU's gate|up bits for this block type (IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, Q8_0 and
-// FLYX_DT_GGML_NVFP4, 3D NVFP4 experts under the q8 rounds, on 8-bit inputs; FLYX_DT_NVFP4, those experts under the
-// vector rounds, on float32 inputs).
+// Whether the CPU gives the GPU's gate|up bits for this block type (IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, Q4_K,
+// Q8_0 and FLYX_DT_GGML_NVFP4, 3D NVFP4 experts under the q8 rounds, on 8-bit inputs; FLYX_DT_NVFP4, those experts
+// under the vector rounds, on float32 inputs).
 bool cpu_gate_up_type(int dtype);
-// Bytes of a 256-weight span's payload in the GPU's layout (the file's blocks less their scales; NVFP4: 128 bytes of
-// e2m1 codes), and of its scales (binary16: one for IQ, eight for Q8_0; NVFP4: sixteen e4m3 bytes).
+// Bytes of a 256-weight span's payload in the GPU's layout (the file's blocks less their scales, except Q4_K which
+// keeps its 144-byte blocks intact; NVFP4: 128 bytes of e2m1 codes), and of its scales (binary16: one for IQ, two for
+// Q4_K, eight for Q8_0; NVFP4: sixteen e4m3 bytes).
 int cpu_gate_up_stride(int dtype);
 int cpu_gate_up_scale_bytes(int dtype);
 // Whether the type's inputs are float32 rows (NVFP4) rather than 8-bit ones.
@@ -102,9 +103,11 @@ inline HybridLayerEligibility hybrid_layer_eligibility(bool separate, int hidden
     const bool down_nvfp4 = !down.packed && down.nvfp4_planes && nvfp4_q8;
     const int down_dtype = down.packed ? down.dtype : (down_nvfp4 ? FLYX_DT_GGML_NVFP4 : 0);
     const int I = separate ? gate.rows : gate.rows / 2;
-    if ((down_dtype == FLYX_DT_GGML_NVFP4 || down_dtype == FLYX_DT_GGML_Q8_0) &&
-        (down_nvfp4 || (down.packed && down.q8)) && (separate || gate.rows == 2 * I) && I > 0 && I % 32 == 0 &&
-        I <= kCpuGateUpMaxK) {
+    const bool down_ok = down_dtype == FLYX_DT_GGML_NVFP4 || down_dtype == FLYX_DT_GGML_Q8_0 ||
+                         down_dtype == FLYX_DT_GGML_Q4_K || down_dtype == FLYX_DT_GGML_IQ3_XXS;
+    const int down_align = (down_dtype == FLYX_DT_GGML_NVFP4 || down_dtype == FLYX_DT_GGML_Q8_0) ? 32 : 256;
+    if (down_ok && (down_nvfp4 || (down.packed && down.q8)) && (separate || gate.rows == 2 * I) && I > 0 &&
+        I % down_align == 0 && I <= kCpuGateUpMaxK) {
       out.down = true;
       out.down_dtype = down_dtype;
     }

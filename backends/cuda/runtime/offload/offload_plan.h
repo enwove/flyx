@@ -10,10 +10,12 @@
 #include "backends/cuda/runtime/offload/mapped_placement.h"
 
 namespace flyx::cuda {
-// The prompt staging slot (0 or 1) of a mapped layer's projection (0 gate|up or gate, 1 a separately stored up, 2
-// down): stacked gate|up 0 and down 1; gate, up and down stored apart 0, 1 and 0, so each upload overlaps the GEMM
-// before it.
-inline int prompt_slot(bool separate, int projection) { return separate ? projection == 1 : projection == 2; }
+// The projection index is 0 for gate (or stacked gate|up), 1 for separate up, and 2 for down. Ordinary passes can
+// reuse the separate gate's slot for down; layer-major passes keep each projection live across the sub-passes.
+inline int prompt_slot(bool separate, int projection, bool hold) {
+  if (!separate) return projection == 2;
+  return !hold && projection == 2 ? 0 : projection;
+}
 
 struct OffloadPlan {
   StreamEstimate stream;
@@ -28,7 +30,8 @@ struct OffloadPlan {
   // expert_cpu_profile (CPU path): the local decode profile's routes of each offloaded layer, by its gate|up and down
   // weights (read once, here: the plan and the placement at load take the same reading); empty where none was read.
   std::map<std::pair<int, int>, std::vector<uint64_t>> cpu_profile;
-  std::array<size_t, 2> prefill_slots{};
+  std::array<size_t, 3> prefill_slots{};
+  const char* layer_major_refusal = nullptr;  // descriptor restrictions shared with layer_major_takes
   size_t largest_plane = 0;
   size_t resident_expert_bytes = 0, workspace_bytes = 0;
   // Subsets of resident_expert_bytes and workspace_bytes not carved from DeviceArena: mapped expert pages
