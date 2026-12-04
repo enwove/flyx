@@ -9,6 +9,7 @@
 #include <string>
 
 #include "core/interfaces/model.h"
+#include "core/interfaces/options.h"
 #include "core/modelfile/modelfile.h"
 #include "core/plan/budget.h"
 #include "core/plan/file_fit.h"
@@ -44,6 +45,8 @@ const Quant kQ4kXl{"UD-Q4_K_XL", 24719106144ull, 11520258240ull};
 const Quant kIq3Xxs{"UD-IQ3_XXS", 17214963808ull, 11520258240ull};
 const Quant kQ8{"Q8_0", 38232743776ull, 21760487616ull};
 const Quant kBf16{"BF16", 36113704416ull, 40960917696ull, 35736365888ull};
+const Quant kQ5kXl{"UD-Q5_K_XL", 27838636640ull, 15360344256ull};  // its table Q5_1, the same 173-byte header
+const Quant kQ6k{"UD-Q6_K", 29186981984ull, 21760487616ull};       // its table Q8_0
 
 constexpr uint64_t kMiB = uint64_t(1) << 20, kGiB = uint64_t(1) << 30;
 
@@ -103,7 +106,8 @@ int main() {
       const plan::FileFit f = fit(*q, *room);
       check(f.kind == plan::FileFitKind::kHost, "fits, part in host memory");
       check(f.ple_placement == FLYX_PLE_HOST, "the table in host memory");
-      check(f.gpu_bytes == room->gpu, "the GPU takes what its budget holds");
+      check(f.gpu_bytes == room->gpu - interfaces::device_runtime_floor(room->gpu),
+            "the GPU takes what its budget holds beside the load's least runtime");
     }
   // Q8_0's weights past the GPU take most of 32 GB of RAM: its table is mapped from the disk there (its hot rows in
   // host memory), in host memory at 64.
@@ -167,6 +171,30 @@ int main() {
     check(plan::host_room_after_switch(capped, held, 0, -1, {}) <=
               plan::host_room_after_switch(serving, held, 0, -1, {}),
           "a cgroup's limit still bounds it");
+  }
+  // Windows lends page-locked memory for half the RAM (DXGI's non-local budget, 15.92 GB on this 31.2 GB PC with its
+  // RTX 5070 Ti, driver 610.88), less the backend's reserve.  The cold experts' pages go there; past it the load falls
+  // back to the CPU path, whose second copy of them its host guard refuses at 32 GB, and fails (#173: UD-Q6_K and up
+  // on 16 + 32 GB).  As the owner's desktop holds 2.5 GiB of the card (2 to 3.5 GB while in use), UD-Q5_K_XL's
+  // offloaded experts fit the page-locked memory (its table is then read from its file) and UD-Q6_K's do not.
+  {
+    plan::FitRoom desktop = machine(16303, 31, 26);
+    const uint64_t total = 16303 * kMiB, used = 2560 * kMiB;
+    desktop.gpu = total - used - plan::effective_device_reserve(total, false, -1);
+    desktop.pinned = interfaces::pinned_left(15920000000ull, 0);
+    check(desktop.pinned == 15920000000ull - 15920000000ull / 16, "a sixteenth of the budget kept back");
+    const plan::FileFit q5 = fit(kQ5kXl, desktop), q6 = fit(kQ6k, desktop);
+    check(q5.kind == plan::FileFitKind::kHost && q5.host_bytes - interfaces::ple_host_bytes(q5.ple_placement,
+                                                     table_of(kQ5kXl), desktop.ple_hot_bytes) <= desktop.pinned,
+          "UD-Q5_K_XL: its offloaded experts fit the page-locked memory");
+    check(q5.ple_placement == FLYX_PLE_HYBRID, "... and its table, past what they leave, is read from its file");
+    check(q6.kind == plan::FileFitKind::kTooBig && q6.past_pinned, "UD-Q6_K: past the page-locked memory");
+    // Without the cap (Linux), the same machine takes UD-Q6_K with RAM.
+    plan::FitRoom linux_room = desktop;
+    linux_room.pinned = UINT64_MAX;
+    check(fit(kQ6k, linux_room).kind == plan::FileFitKind::kHost, "no page-locked cap: UD-Q6_K fits with RAM");
+    check(interfaces::pinned_left(16ull << 30, 0) == (15ull << 30) && interfaces::pinned_left(4ull << 30, 4ull << 30) == 0,
+          "the backend's reserve: a sixteenth, at least 512 MiB");
   }
   return flyx::test::finish("file_fit_test");
 }

@@ -1076,6 +1076,42 @@ GpuCloseResult close_ram_app(const std::string& id, bool force) {
   return close_windows_live([] { return scan_windows_ram_apps(); }, id, force);
 }
 
+bool page_locked_memory(const std::string& device_hint, uint64_t* budget, uint64_t* usage) {
+  const AdapterChoice ad = find_target_adapter(device_hint);
+  if (!ad.found) return false;
+  using CreateFactoryFn = HRESULT(WINAPI*)(REFIID, void**);
+  static CreateFactoryFn create_factory = [] {
+    HMODULE m = LoadLibraryExA("dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    return m ? reinterpret_cast<CreateFactoryFn>(GetProcAddress(m, "CreateDXGIFactory1")) : nullptr;
+  }();
+  IDXGIFactory1* factory = nullptr;
+  if (!create_factory || FAILED(create_factory(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) ||
+      !factory)
+    return false;
+  bool ok = false;
+  IDXGIAdapter1* a = nullptr;
+  for (UINT i = 0; !ok && factory->EnumAdapters1(i, &a) != DXGI_ERROR_NOT_FOUND; ++i) {
+    if (!a) continue;
+    DXGI_ADAPTER_DESC1 d{};
+    IDXGIAdapter3* a3 = nullptr;
+    if (SUCCEEDED(a->GetDesc1(&d)) && d.AdapterLuid.LowPart == ad.luid.LowPart &&
+        d.AdapterLuid.HighPart == ad.luid.HighPart &&
+        SUCCEEDED(a->QueryInterface(__uuidof(IDXGIAdapter3), reinterpret_cast<void**>(&a3))) && a3) {
+      DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+      if (SUCCEEDED(a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &info)) && info.Budget > 0) {
+        *budget = uint64_t(info.Budget);
+        *usage = uint64_t(info.CurrentUsage);
+        ok = true;
+      }
+      a3->Release();
+    }
+    a->Release();
+    a = nullptr;
+  }
+  factory->Release();
+  return ok;
+}
+
 #else  // POSIX / Linux
 
 namespace {
@@ -1451,6 +1487,8 @@ GpuAppSnapshot list_ram_apps() { return scan_linux_ram_apps().snap; }
 GpuCloseResult close_ram_app(const std::string& id, bool force) {
   return close_linux_live([] { return scan_linux_ram_apps(); }, id, force);
 }
+
+bool page_locked_memory(const std::string&, uint64_t*, uint64_t*) { return false; }  // no WDDM cap here
 
 #endif
 

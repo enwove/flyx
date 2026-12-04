@@ -402,8 +402,8 @@ void memory_of(const NvmlFigures& n, size_t* free, size_t* total);
 size_t gpu_process_memory();
 // Remaining WDDM non-local (page-locked host) GPU memory budget on Windows, less a safety reserve; UINT64_MAX elsewhere.
 uint64_t host_pinned_budget();
-// That budget's arithmetic: the non-local segment's budget less the process's usage and a reserve of max(512 MiB,
-// budget / 16).  The budget is Windows' lend to the process (about half the RAM), not the RAM free: 15.92 GB on a 32 GB
+// That budget's arithmetic (interfaces::pinned_left, which the model library's fit counts too): the non-local
+// segment's budget less the process's usage and a reserve of max(512 MiB, budget / 16).  The budget is Windows' lend to the process (about half the RAM), not the RAM free: 15.92 GB on a 32 GB
 // machine with 4.16 GB available (RTX 5070 Ti, Windows 11 26300, driver 610.88), so the engine's host room
 // (os::system_memory's available memory) is what bounds what a load pins there.
 uint64_t pinned_left(uint64_t budget, uint64_t usage);

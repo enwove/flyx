@@ -122,7 +122,9 @@ function FitTag({ size, serving, fit }) {
                   " GB in host memory (" + gibOf(fit.host_room) + " GiB for a load)" +
                   (fit.disk_bytes > 0 ? ", " + gb(fit.disk_bytes) + " GB read from the disk" : "") + ".";
     if (fit.kind === "too_big")
-      return html`<span class="tag2 bad" title=${t("Too big for this machine: " + where + " Host memory cannot hold what the GPU leaves.")}>${t("file too big")}</span>`;
+      return html`<span class="tag2 bad" title=${t("Too big for this machine: " + where + (fit.past_pinned && known(fit.pinned_room)
+        ? " The weights past the GPU need more page-locked memory than Windows lends a load (" + gibOf(fit.pinned_room) + " GiB)."
+        : " Host memory cannot hold what the GPU leaves."))}>${t("file too big")}</span>`;
     const label = fit.kind === "gpu" ? "fits" : "fits with RAM";
     return html`<span class="tag2 ok" title=${t("The weights: " + where + " Its context, drafter and projector need more; the engine sizes them as it loads.")}>${t(label)}</span>`;
   }
