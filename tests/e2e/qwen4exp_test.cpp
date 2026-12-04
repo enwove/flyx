@@ -376,6 +376,35 @@ void load_or_throw(Engine& eng, const std::string& path, const EngineOptions& op
   if (!eng.load(path, opt, &err)) throw std::runtime_error(ctx + ": " + err);
 }
 
+// The tapped drafter's (DFlash2's block, DSpine, EAGLE-4) taps of the layers before the last read the next layer's
+// block input, as SGLang's Qwen4 capture trains them (RadixArk's DFlash2): a plain copy right after a layer's
+// attention-side read (its MIX) and before its mixer, never the streams' mean.  Returns the taps that do.
+int block_input_taps(const interfaces::Model& m, std::string* bad) {
+  const flyx_model_desc& d = m.desc();
+  const std::vector<flyx_node> prog = m.prefill_program();
+  const auto run_of = [&](size_t j, int kind) {
+    return j < prog.size() && prog[j].kind == FLYX_NODE_RUN && d.blocks[prog[j].block].kind == kind;
+  };
+  int taps = 0;
+  for (size_t i = 0; i < prog.size(); ++i) {
+    const flyx_node& n = prog[i];
+    if (n.kind != FLYX_NODE_TAP || n.arg1 == FLYX_TAP_NORMED) continue;
+    const int kind = d.blocks[n.block].kind;
+    if (kind != FLYX_BLOCK_DFLASH2 && kind != FLYX_BLOCK_DSPINE && kind != FLYX_BLOCK_EAGLE4) continue;
+    size_t first = i, last = i;  // the taps beside it
+    while (first > 0 && prog[first - 1].kind == FLYX_NODE_TAP) --first;
+    while (last + 1 < prog.size() && prog[last + 1].kind == FLYX_NODE_TAP) ++last;
+    const bool after_read = first > 0 && run_of(first - 1, FLYX_BLOCK_HC) &&
+                            d.blocks[prog[first - 1].block].hc.phase == FLYX_HC_MIX;
+    const bool before_mixer = run_of(last + 1, FLYX_BLOCK_ATTN) || run_of(last + 1, FLYX_BLOCK_GDN);
+    if (n.arg1 != 0 || !after_read || !before_mixer)
+      *bad += " node " + std::to_string(i) + " (flag " + std::to_string(n.arg1) + ")";
+    else
+      ++taps;
+  }
+  return taps;
+}
+
 void test_drafters(const std::string& dir, const std::string& backend, bool fused) {
   const auto golden = nlohmann::json::parse(std::ifstream(dir + "/qwen4exp_parent.json"));
   const auto prompt = golden.at("prompt").get<std::vector<int32_t>>();
@@ -442,6 +471,13 @@ void test_drafters(const std::string& dir, const std::string& backend, bool fuse
       load_or_throw(eng, path, opt, tag + "/" + dc.name + " load");
       if (dc.drafter == "all" || dc.drafter.empty())
         check(eng.model().drafters() == 2, tag + "/" + dc.name + " loaded 2 drafters");
+      if (dc.drafter == "dflash2" || dc.drafter == "dspine" || dc.drafter == "eagle4" || dc.name == "dspark_hf") {
+        std::string bad;
+        const int taps = block_input_taps(eng.model(), &bad);
+        check(taps > 0 && bad.empty(), tag + "/" + dc.name + ": " + std::to_string(taps) +
+                                           " taps read the next layer's block input" +
+                                           (bad.empty() ? "" : ", not at" + bad));
+      }
 
       // Gate 4: greedy and fixed-seed sampled parity.
       const auto got_greedy = fresh_generate(eng, make_text_req(prompt, 12, false));

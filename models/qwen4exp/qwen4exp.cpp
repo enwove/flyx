@@ -700,8 +700,10 @@ void Decoder::build(const ModelFile& file, const ModelOptions& options) {
   for (int i = 0; i < n; ++i) {
     drafters_reg_.emit_pre_visit_taps(&trunk_, i);
     const LayerBlocks& L = layers[size_t(i)];
-    for (int block : {L.ple, L.hc_attn_mix, L.mixer, L.hc_attn_scatter, L.hc_ffn_mix, L.ffn, L.hc_ffn_scatter})
-      run(block);
+    for (int block : {L.ple, L.hc_attn_mix}) run(block);
+    // The tapped drafter's taps of layer i - 1 read layer i's block input: the read's mixed rows, before its mixer.
+    if (hc_) drafters_reg_.emit_block_input_taps(&trunk_, i);
+    for (int block : {L.mixer, L.hc_attn_scatter, L.hc_ffn_mix, L.ffn, L.hc_ffn_scatter}) run(block);
     drafters_reg_.emit_taps(&trunk_, i + 1);
   }
   run(output_hc);
