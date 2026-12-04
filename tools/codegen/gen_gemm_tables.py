@@ -61,14 +61,15 @@ one after another, so the blocks set the rate the bytes are asked at),
 ``ahead_blocks = 8``: each the table's own alone (a count is one GPU's
 measurement: a table that inherits takes none, and no GPU that runs the table
 as its architecture's takes one), else 0 (the options' defaults of the experts;
-no blocks ahead).  And the rows from which a staged packed
-expert dp4a GEMM takes whole experts as its tasks (kernels/moe.cu:
-moe_expert_tasks), by block type, ``moe_expert_tasks = { NVFP4 = 2, Q8_0 = 17
-}``: a type the table does not name, or a GPU whose table (and the tables it
-inherits) says nothing, 0 (never: the dp4a tile's tasks of four pairs); and the
-pairs from which such a task can take its task slots in parts (kernels/moe.cu:
-moe_expert_spread), ``moe_expert_spread = { NVFP4 = 2 }``, the same way, else 0
-(one slot a task).  None of them changes a bit.
+no blocks ahead).  And the rows from which a staged packed expert dp4a GEMM
+takes whole experts as its tasks (kernels/moe.cu: moe_expert_tasks), by block
+type, ``moe_expert_tasks = { NVFP4 = 2, Q8_0 = 17 }``: a table's own rules,
+which no table inherits (they are one GPU's measurements); a type the table
+does not name, or a GPU whose table names none, 0 (never: the dp4a tile's tasks
+of four pairs); and the pairs from which such a task can take its task slots in
+parts (kernels/moe.cu: moe_expert_spread), ``moe_expert_spread = { NVFP4 = 2
+}``, a table's own the same way, else 0 (one slot a task).  None of them
+changes a bit.
 
 Checked here: every rule names a compiled configuration; the rules of a shape
 cover rows 1..16 once; an NVFP4 shape uses one K partition (span, chunks) for
@@ -174,9 +175,11 @@ SKU_COUNTS = (("guess_experts", "kGuessExperts", 256, "experts"),
               ("prefetch_experts", "kPrefetchExperts", 256, "experts"),
               ("ahead_blocks", "kAheadBlocks", 64, "blocks"))
 # A table's rules of the whole-expert tasks of staged packed expert dp4a GEMMs, by block type: the rows from which a
-# GEMM takes them, and the pairs from which such a task can take its task slots in parts.  Each: its key, the array it
-# fills, the least and the most it takes (or 0), what it counts; and the types the kernel is compiled for
-# (kernels/moe_blocks_ops.h: moe_expert_tasks_type).
+# GEMM takes them, and the pairs from which such a task can take its task slots in parts; a table's own, which no
+# table inherits.  Each: its key, the array it fills, the least and the most it takes (or 0: FLYX_MAX_WIDE_ROWS, and
+# kernels/moe_blocks_ops.h's kMoeExpertRows), what it counts; and the types the kernel is compiled for
+# (moe_blocks_ops.h: moe_expert_tasks_type).  tests/backends/cuda/op_test_inkling2.cu holds every generated rule to
+# those ranges and types.
 EXPERT_TASKS = ("moe_expert_tasks", "kMoeExpertTasks", 2, 64, "the rows from which")
 EXPERT_SPREAD = ("moe_expert_spread", "kMoeExpertSpread", 2, 32, "the pairs from which")
 EXPERT_BY_TYPE = (EXPERT_TASKS, EXPERT_SPREAD)
@@ -935,9 +938,9 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
     for key, array, *_ in SKU_COUNTS:
         counts = (sku_counts or {}).get(key) or [0] * max(1, len(skus))
         out.append(f"inline constexpr int {array}[] = {{" + ", ".join(map(str, counts)) + "};")
-    out.append("// The rows from which a staged packed expert dp4a GEMM takes whole experts as its tasks, and the pairs "
-               "from which such a task takes its task slots in parts, by GPU and block type ([sku][ggml_type_index]; "
-               "0: never).")
+    out.append("// The rows from which a staged packed expert dp4a GEMM takes whole experts as its tasks, and the "
+               "pairs from which such a task takes its task slots in parts, by GPU and block type "
+               "([sku][ggml_type_index]; 0: never).")
     for key, array, _, _, _ in EXPERT_BY_TYPE:
         tasks = (expert_by_type or {}).get(key) or [None] * max(1, len(skus))
         out.append(f"inline constexpr int {array}[][{len(GGML_TYPES)}] = {{")
@@ -1261,12 +1264,6 @@ def main(argv=None) -> int:
         resolved.append((name, devs, parent, bool(pdl), kib or 0))
     # A table's own counts alone: they are its GPU's measurement, which no other table takes.
     sku_counts = {key: [n or 0 for n in counts] for key, counts in sku_counts.items()}
-    for by_types in expert_by_type.values():  # a table's own, else the nearest inherited table's
-        for sid, by_type in enumerate(by_types):
-            s = skus[sid][2]
-            while by_type is None and s >= 0:
-                by_type, s = by_types[s], skus[s][2]
-            by_types[sid] = by_type
     skus = resolved
     families.append((-1, defaults))
 

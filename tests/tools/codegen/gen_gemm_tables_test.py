@@ -209,8 +209,8 @@ if text:
     check(all(set(row.strip("{}").split(", ")) == {"0"} for row in expert_task_rows(text)),
           "moe_expert_tasks: none says", expert_task_rows(text))
 
-# The rows from which the expert dp4a GEMMs take whole experts as their tasks, by GPU and block type, inherited the
-# same way (a table's own replaces its parent's whole).
+# The rows from which the expert dp4a GEMMs take whole experts as their tasks, by GPU and block type: a table's own
+# rules, else none (0): no table inherits them.
 text, err = generate({"a": 'sku = "a"\nmoe_expert_tasks = { NVFP4 = 2, Q8_0 = 17 }\n',
                       "b": 'sku = "b"\ninherit = "a"\n',
                       "c": 'sku = "c"\ninherit = "b"\nmoe_expert_tasks = { NVFP4 = 9 }\n', "d": 'sku = "d"\n'})
@@ -219,24 +219,25 @@ if text:
     rows = [[int(v) for v in row.strip("{}").split(", ")] for row in expert_task_rows(text)]
     nv, q8 = gen.GGML_TYPES.index("NVFP4"), gen.GGML_TYPES.index("Q8_0")
     got = [(r[nv], r[q8], sum(r) - r[nv] - r[q8]) for r in rows]
-    check(got == [(2, 17, 0), (2, 17, 0), (9, 0, 0), (0, 0, 0)],
-          "moe_expert_tasks: the table's own, the inherited one, an inheriting table's own, none", got)
+    check(got == [(2, 17, 0), (0, 0, 0), (9, 0, 0), (0, 0, 0)],
+          "moe_expert_tasks: the table's own, none inherited, an inheriting table's own, none", got)
     check(all(set(row.strip("{}").split(", ")) == {"0"} for row in expert_task_rows(text, "kMoeExpertSpread")),
           "moe_expert_spread: none says", expert_task_rows(text, "kMoeExpertSpread"))
 
-# The pairs from which a whole-expert task takes its task slots in parts, by GPU and block type, inherited the same
-# way, beside moe_expert_tasks.
+# The pairs from which a whole-expert task takes its task slots in parts, by GPU and block type, a table's own the
+# same way, beside moe_expert_tasks.
 text, err = generate({"a": 'sku = "a"\nmoe_expert_tasks = { NVFP4 = 2 }\nmoe_expert_spread = { NVFP4 = 5, Q8_0 = 8 }\n',
-                      "b": 'sku = "b"\ninherit = "a"\nmoe_expert_spread = { Q8_0 = 0 }\n', "c": 'sku = "c"\ninherit = "a"\n'})
+                      "b": 'sku = "b"\ninherit = "a"\nmoe_expert_spread = { Q8_0 = 0 }\n',
+                      "c": 'sku = "c"\ninherit = "a"\n'})
 check(text is not None, "tables that say moe_expert_spread generate", err)
 if text:
     nv, q8 = gen.GGML_TYPES.index("NVFP4"), gen.GGML_TYPES.index("Q8_0")
     rows = [[int(v) for v in row.strip("{}").split(", ")] for row in expert_task_rows(text, "kMoeExpertSpread")]
     got = [(r[nv], r[q8], sum(r) - r[nv] - r[q8]) for r in rows]
-    check(got == [(5, 8, 0), (0, 0, 0), (5, 8, 0)],
-          "moe_expert_spread: the table's own, an inheriting table's own (whole), the inherited one", got)
+    check(got == [(5, 8, 0), (0, 0, 0), (0, 0, 0)],
+          "moe_expert_spread: the table's own, an inheriting table's own, none inherited", got)
     rows = [[int(v) for v in row.strip("{}").split(", ")] for row in expert_task_rows(text)]
-    check([r[nv] for r in rows] == [2, 2, 2], "moe_expert_tasks beside moe_expert_spread: inherited", rows)
+    check([r[nv] for r in rows] == [2, 0, 0], "moe_expert_tasks beside moe_expert_spread: none inherited", rows)
 
 # From how many blocks a launch's weights are asked of L2 ahead of it, by GPU: a table's own count, else none (0):
 # no table inherits one.
