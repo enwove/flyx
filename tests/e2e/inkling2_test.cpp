@@ -7621,14 +7621,15 @@ int main(int argc, char** argv) {
           }
         }
 
-        // Option loop_ctrl_stack (prompt passes: a block's loop gate controllers' inputs normed once and their down
-        // projections in one launch) on files whose gate rank the fused up projection takes (32; the files above
-        // have 16, whose controllers keep their own launches): one of bf16 projections, and one on the layout of
-        // ggml-org's Inkling-2-Mini NVFP4 file (every attention projection, sink and tap Q8_0 beside NVFP4 and Q8_0
-        // experts), where the stack leaves q's applied rows to the projections' norm, which writes them in 8 bits
-        // for both its GEMMs (proj_norm_q8).  The same bits with the option off, a pass's rows whatever its width,
-        // and the generic layers' tokens; and by the backend's own report (verbose, as a model closes) the looped
-        // attention blocks ran their controllers as the option says: together, or a controller a launch.
+        // Options loop_ctrl_stack and attn_res_planes (prompt passes: a block's loop gate controllers' inputs normed
+        // once, by the mixes that make them, and their down projections in one launch) on files whose gate rank the
+        // fused up projection takes (32; the files above have 16, whose controllers keep their own launches): one
+        // of bf16 projections, and one on the layout of ggml-org's Inkling-2-Mini NVFP4 file (every attention
+        // projection, sink and tap Q8_0 beside NVFP4 and Q8_0 experts), where the stack leaves q's applied rows to
+        // the projections' norm, which writes them in 8 bits for both its GEMMs (proj_norm_q8).  The same bits with
+        // each option off, a pass's rows whatever its width, and the generic layers' tokens; and by the backend's
+        // own report (verbose, as a model closes) the looped attention blocks ran their controllers as the options
+        // say: together, on planes their mixes wrote, or a controller a launch.
         {
           TinySpec ranked = spec;
           ranked.gate_rank = 32;
@@ -7642,7 +7643,7 @@ int main(int argc, char** argv) {
             int w;
             const char* opt;
             bool logits, tokens;    // held to the file's first case: the prefill logits' bits, the greedy tokens
-            bool together;          // the report: the blocks' controllers together
+            bool together, planes;  // the report: the blocks' controllers together, and on planes their mixes wrote
           };
           struct File {
             std::filesystem::path path;
@@ -7652,11 +7653,12 @@ int main(int argc, char** argv) {
           const std::vector<File> files = {
               {ranked_gguf,
                "bf16 projections",
-               {Case{256, "", true, true, true}, Case{256, "loop_ctrl_stack=0", true, false, false},
-                Case{256, "fusion=0", false, true, false}, Case{1024, "", true, false, true}}},
+               {Case{256, "", true, true, true, true}, Case{256, "loop_ctrl_stack=0", true, false, false, false},
+                Case{256, "attn_res_planes=0", true, false, true, false},
+                Case{256, "fusion=0", false, true, false, false}, Case{1024, "", true, false, true, true}}},
               {ranked_q8_gguf,
                "Q8_0 projections",
-               {Case{256, "", true, false, true}, Case{256, "loop_ctrl_stack=0", true, false, false}}}};
+               {Case{256, "", true, false, true, true}, Case{256, "loop_ctrl_stack=0", true, false, false, false}}}};
           for (const File& f : files) {
             std::vector<float> ref_logits;
             std::vector<int32_t> ref_tokens;
@@ -7680,6 +7682,7 @@ int main(int argc, char** argv) {
               const std::string report = log.finish();
               const long together =
                   std::max(0L, reported_before(report, " looped attention blocks' controllers together"));
+              const long planes = std::max(0L, reported_before(report, " on planes their mixes wrote"));
               const long each = std::max(0L, reported_before(report, " a controller a launch"));
               const std::string label = std::string("loop controllers, gate rank 32, ") + f.what + ", w=" +
                                         std::to_string(c.w) + " " + (*c.opt ? c.opt : "stacked");
@@ -7687,6 +7690,9 @@ int main(int argc, char** argv) {
                     label + ": the looped attention blocks' controllers ran " +
                         (c.together ? "together" : "a controller a launch") + " (" + std::to_string(together) +
                         " together, " + std::to_string(each) + " a controller a launch)");
+              check(planes == (c.planes ? together : 0),
+                    label + ": " + (c.planes ? "every one" : "none") + " of them on planes their mixes wrote (" +
+                        std::to_string(planes) + " of " + std::to_string(together) + ")");
               if (ref_logits.empty()) {
                 ref_logits = logits;
                 ref_tokens = tokens;

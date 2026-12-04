@@ -318,6 +318,8 @@ struct KernelOptions {
   bool loop_ctrl_up_fuse = true;   // Inkling-2 prompt passes: LoopCtrl's up projection and its apply in one kernel
   bool loop_ctrl_stack = true;     // ... a block's controllers together: their inputs normed once into bf16 planes,
                                    // their down projections in one launch
+  bool attn_res_planes = true;     // ... a looped attention block's Block Attention Residuals mixes also write
+                                   // the unit-RMS bf16 planes its controllers read
   bool proj_norm_q8 = true;        // ... its q (and global k, v) projections and their companions: the norm writes the
                                    // 8-bit rows both GEMMs read, staged once
   bool q8_tma = true;              // Q8_0 weights' prefill GEMM on 8-bit inputs: TMA-fed warp-specialized tiles
@@ -2433,6 +2435,19 @@ void softcap_rows(float* logits, int ld, int V, int rows, float cap, cudaStream_
 // fits two blocks an SM.
 void attn_res_mix(const float* bank, int n_blocks, const float* cur, const float* queries, int n_queries, int rows,
                   int H, float* out, cudaStream_t st, bool lean = false);
+// Option attn_res_planes (prompt passes): attn_res_mix of 1 to 4 queries (out [n_queries, rows, H]) in a kernel that
+// also writes each query's unit-RMS row (eps 1e-6) in bf16, loop_ctrl_prep_planes's plane of it, in unit[q] [rows][H]
+// (null: that query has none): what a looped block's controllers read.  The same bits as attn_res_mix followed by
+// loop_ctrl_prep_planes.  Whether it takes these rows: more than 16, H % 4 == 0 and up to 5120, bank, cur, queries and
+// out 16-byte aligned (attn_res_mix's float4 rows), and a block of the device has the shared memory for four mixed
+// rows.
+struct MixPlanes {
+  bf16* unit[4] = {};
+};
+bool attn_res_mix_planes_takes(const float* bank, const float* cur, const float* queries, const float* out, int rows,
+                               int H, const Launch& L);
+void attn_res_mix_planes(const float* bank, int n_blocks, const float* cur, const float* queries, int n_queries,
+                         int rows, int H, float* out, const MixPlanes& planes, cudaStream_t st, bool lean = false);
 
 // Cross-pass loop gate controller prep and apply (ops/attnres/ref.h):
 //   prep:  cat_out [rows, 2*H] = [rmsnorm(cur, 1e-6) | rmsnorm(msg, 1e-6)]

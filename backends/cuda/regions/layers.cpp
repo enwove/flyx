@@ -1555,15 +1555,34 @@ bool loop_up_fused(const LoopWeights& w, const float* ctrl_gate, const float* cu
 // Option loop_ctrl_stack: a prompt pass's controllers of one block together (kernels.cuh LoopPlanes, LoopDown): their
 // distinct inputs normed once into bf16 planes and their down projections in one launch, then each controller's up
 // projection and apply in a launch of its own (loop_ctrl_up_apply), each controller the bits of its own launches
-// (apply_loop_ctrl_down, then loop_ctrl_up_apply).  The planes lie in ctrl_cat (RowBufs: [rows][2 H] floats, the
-// bytes of four planes) and the scratch's bf16 rows (the rest); the first controller's gate in ctrl_gate, the others'
-// in ctrl_gf's second half, behind the rows the first may write there.  False (nothing launched) where a controller
-// does not take these kernels: the caller runs each one's own launches.
+// (apply_loop_ctrl_down, then loop_ctrl_up_apply).  The planes lie in ctrl_cat and the scratch's bf16 rows
+// (loop_plane); the first controller's gate in ctrl_gate, the others' in ctrl_gf's second half, behind the rows the
+// first may write there.  False (nothing launched) where a controller does not take these kernels: the caller runs
+// each one's own launches.
 struct LoopCtl {
   const LoopWeights* w;
   const float *cur, *msg;  // [rows][H]
   float* out;              // [rows][H]: its own cur, or rows no controller reads
+  // cur's and msg's unit-RMS planes where the mix that made them wrote those too (option attn_res_planes)
+  const bf16 *cur16 = nullptr, *msg16 = nullptr;
 };
+
+// Whether a controller takes the stacked kernels on a pass's own buffers (apply_loop_ctrls's conditions on it).
+bool loop_stack_takes(const LoopWeights& w, int rows, int H, int rank, const RowBufs& b, const Launch& L) {
+  return opts(L).loop_ctrl_stack && opts(L).prefill_proj_fuse && H % 32 == 0 && 2 * rank <= H &&
+         can_bf16_presplit(w.down, rows, 2 * H, L) &&
+         loop_up_fused(w, b.ctrl_gate, b.attn_in, b.loop_msg, b.ctrl_gf, rows, H, rank, true, L);
+}
+
+// The i-th place of a unit-RMS plane [rows][H] of a prompt pass: four in ctrl_cat (RowBufs: [rows][2 H] floats, the
+// bytes of four planes), then the scratch's bf16 rows (which the next staged GEMM writes over); null past them.
+bf16* loop_plane(int i, int rows, int H, float* ctrl_cat, const Launch& L) {
+  const size_t plane = size_t(rows) * H;
+  if (i < 4) return reinterpret_cast<bf16*>(ctrl_cat) + size_t(i) * plane;
+  const size_t at = size_t(i - 4) * plane;
+  return L.scratch && L.scratch->abuf && !L.scratch->af32 && at + plane <= L.scratch->abuf_cap ? L.scratch->abuf + at
+                                                                                               : nullptr;
+}
 
 bool apply_loop_ctrls(const LoopCtl* ctl, int n, int rows, int H, int rank, float* ctrl_cat, float* ctrl_gate,
                       float* ctrl_gf, const Launch& L) {
@@ -1572,14 +1591,23 @@ bool apply_loop_ctrls(const LoopCtl* ctl, int n, int rows, int H, int rank, floa
   const size_t plane = size_t(rows) * H;
   LoopPlanes planes;
   LoopDown down;
-  int np = 0;
-  auto plane_of = [&](const float* src) -> const bf16* {
+  int np = 0, place = 0;
+  // A plane a mix wrote, else one this call norms, in the next place that holds none of the given planes.
+  auto plane_of = [&](const float* src, const bf16* given) -> const bf16* {
+    if (given) return given;
     for (int i = 0; i < np; ++i)
       if (planes.src[i] == src) return planes.dst[i];
-    planes.src[np] = src;
-    planes.dst[np] = np < 4 ? reinterpret_cast<bf16*>(ctrl_cat) + size_t(np) * plane
-                            : L.scratch->abuf + size_t(np - 4) * plane;
-    return planes.dst[np++];
+    for (;; ++place) {
+      bf16* at = loop_plane(place, rows, H, ctrl_cat, L);
+      if (!at) return nullptr;
+      bool taken = false;
+      for (int c = 0; c < n; ++c) taken |= ctl[c].cur16 == at || ctl[c].msg16 == at;
+      if (taken) continue;
+      ++place;
+      planes.src[np] = src;
+      planes.dst[np] = at;
+      return planes.dst[np++];
+    }
   };
   for (int c = 0; c < n; ++c) {
     const LoopWeights& w = *ctl[c].w;
@@ -1587,14 +1615,14 @@ bool apply_loop_ctrls(const LoopCtl* ctl, int n, int rows, int H, int rank, floa
     if (!can_bf16_presplit(w.down, rows, 2 * H, L) ||
         !loop_up_fused(w, gate, ctl[c].cur, ctl[c].msg, ctl[c].out, rows, H, rank, true, L))
       return false;
-    down.cur[c] = plane_of(ctl[c].cur);
-    down.msg[c] = plane_of(ctl[c].msg);
+    down.cur[c] = plane_of(ctl[c].cur, ctl[c].cur16);
+    down.msg[c] = plane_of(ctl[c].msg, ctl[c].msg16);
+    if (!down.cur[c] || !down.msg[c]) return false;
     down.w[c] = w.down.w;
     down.gate[c] = gate;
   }
-  if (np > 4 && size_t(np - 4) * plane > L.scratch->abuf_cap) return false;
   if (!loop_ctrl_down_takes(down, n, rank, rows, H, L)) return false;
-  loop_ctrl_prep_planes(planes, np, rows, H, L.st);
+  if (np) loop_ctrl_prep_planes(planes, np, rows, H, L.st);
   loop_ctrl_down(down, n, rank, rows, H, L.st);
   for (int c = 0; c < n; ++c)
     loop_ctrl_up_apply(down.gate[c], ctl[c].w->gain_forget.w, rank, ctl[c].cur, ctl[c].msg, rows, H, ctl[c].out, L.st);
@@ -1839,6 +1867,17 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
     expert_read_pending = false;
   };
 
+  // Option attn_res_planes (prompt passes): a looped block whose controllers take the stacked kernels gets their
+  // inputs' unit-RMS planes from the mixes themselves: the q, k and v messages' in ctrl_cat's first three places
+  // (the fourth message is the MoE's, which norms its own inputs), the mixed inputs' behind them.
+  const bool stack_planes =
+      fused && a.loop_msg_query && a.loop_rank > 0 && !loop_as_round(ps) &&
+      loop_stack_takes(a.loop_ctrl[0], R, H, a.loop_rank, rv.b, L) &&
+      loop_stack_takes(a.loop_ctrl[1], R, H, a.loop_rank, rv.b, L) &&
+      loop_stack_takes(a.loop_ctrl[2], R, H, a.loop_rank, rv.b, L) &&
+      attn_res_mix_planes_takes(rv.b.loop_bank, rv.b.loop_bank_out, a.loop_msg_query, rv.b.loop_msg, R, H, L);
+  bf16* const msg16 = stack_planes ? loop_plane(0, R, H, rv.b.ctrl_cat, L) : nullptr;
+  const bf16* cur16[3] = {nullptr, nullptr, nullptr};
   // The loop messages read only the loop bank, which no kernel of the pass writes: on the side stream beside the
   // sublayer's mix, joined before the controllers read them (option side_loop_msg=0: in turn).  Same bits.
   bool loop_msg_side = false;
@@ -1850,6 +1889,11 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
                    L.side->st);
       CK(cudaEventRecord(L.side->join, L.side->st));
       loop_msg_side = true;
+    } else if (msg16) {
+      MixPlanes mp;
+      for (int j = 0; j < 3; ++j) mp.unit[j] = msg16 + size_t(j) * R * H;
+      attn_res_mix_planes(rv.b.loop_bank, ps.res->loop_n, rv.b.loop_bank_out, a.loop_msg_query, 4, R, H, rv.b.loop_msg,
+                          mp, st, ko.attn_res_lean);
     } else {
       attn_res_mix(rv.b.loop_bank, ps.res->loop_n, rv.b.loop_bank_out, a.loop_msg_query, 4, R, H, rv.b.loop_msg, st,
                    !ps.round && ko.attn_res_lean);
@@ -1960,8 +2004,19 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
     in_raw[0] = in_raw[1] = in_raw[2] = cur_x;
     if (a.res_query) {
       const int nq = a.res_queries();
-      attn_res_mix(rv.b.res_bank, ps.res->res_n, cur_x, a.res_query, nq, R, H, rv.b.attn_in, st,
-                   !ps.round && ko.attn_res_lean);
+      MixPlanes mp;
+      bool planes = msg16 && attn_res_mix_planes_takes(rv.b.res_bank, cur_x, a.res_query, rv.b.attn_in, R, H, L);
+      for (int q = 0; q < nq && planes; ++q) {  // behind the messages' planes
+        mp.unit[q] = loop_plane(3 + q, R, H, rv.b.ctrl_cat, L);
+        planes = mp.unit[q] != nullptr;
+      }
+      if (planes) {
+        attn_res_mix_planes(rv.b.res_bank, ps.res->res_n, cur_x, a.res_query, nq, R, H, rv.b.attn_in, mp, st);
+        for (int j = 0; j < 3; ++j) cur16[j] = mp.unit[is_swa ? 0 : j];
+      } else {
+        attn_res_mix(rv.b.res_bank, ps.res->res_n, cur_x, a.res_query, nq, R, H, rv.b.attn_in, st,
+                     !ps.round && ko.attn_res_lean);
+      }
       in_raw[0] = rv.b.attn_in;
       in_raw[1] = is_swa ? rv.b.attn_in : rv.b.attn_in + size_t(R) * H;
       in_raw[2] = is_swa ? rv.b.attn_in : rv.b.attn_in + size_t(2) * R * H;
@@ -1982,13 +2037,16 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
   } else if (a.loop_rank > 0) {
     // Option loop_ctrl_stack: the three controllers together, q's applied rows in ctrl_gf (its norm below), k's and
     // v's where their inputs were mixed.
+    // (the mixes' planes all or none: the stack norms what is missing into ctrl_cat from its first place)
     LoopCtl ctl[3];
     for (int j = 0; j < 3; ++j)
       ctl[j] = {&a.loop_ctrl[j], in_raw[j], rv.b.loop_msg + size_t(j) * R * H,
-                j == 0 ? rv.b.ctrl_gf : rv.b.attn_in + size_t(j) * R * H};
+                j == 0 ? rv.b.ctrl_gf : rv.b.attn_in + size_t(j) * R * H, cur16[j],
+                cur16[j] ? msg16 + size_t(j) * R * H : nullptr};
     if (fused && apply_loop_ctrls(ctl, 3, R, H, a.loop_rank, rv.b.ctrl_cat, rv.b.ctrl_gate, rv.b.ctrl_gf, L)) {
       for (int j = 0; j < 3; ++j) in_raw[j] = ctl[j].out;
       s->m->loop_together.fetch_add(1, std::memory_order_relaxed);
+      if (cur16[0]) s->m->loop_mix_planes.fetch_add(1, std::memory_order_relaxed);
     } else {
       s->m->loop_each.fetch_add(1, std::memory_order_relaxed);
       // Reverse order so when is_swa shares in_raw[0..2] == attn_in, j=2,1 read attn_in before j=0 overwrites it.

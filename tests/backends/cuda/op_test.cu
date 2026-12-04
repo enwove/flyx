@@ -126,6 +126,7 @@ int main(int argc, char** argv) {
     o.attn_gqa_block = 0;
     o.proj_norm_q8 = o.attn_out_q8 = o.loop_ctrl_up_fuse = o.moe_group_wide = o.attn_res_lean = false;
     o.loop_ctrl_stack = false;
+    o.attn_res_planes = false;
     o.moe_pairs_f16 = false;  // float32 pairs: the generic form (its own test checks binary16 pairs)
     o.moe_nvfp4 = 1;
     return o;

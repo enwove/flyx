@@ -249,10 +249,11 @@ __device__ __forceinline__ void attn_res_add(float a, float4 v, float4& sum) {
 // over the M states in order, the first query's to out0, the others' to out (a query's rows query_stride values
 // apart; null: nowhere).
 // batch: the states whose loads a thread has in flight at once (the same sums in the same order).
+// also: the same mixed values in shared memory too, query q's at also + q count (null: not).
 template <int CL, int batch, class T, int NQ>
 __device__ __forceinline__ void attn_res_mix_channels(const AttnResRow& row, int M, int count,
                                                       const float (&alpha)[NQ][kMaxResStates],
-                                                      T* out0, T* out, size_t query_stride) {
+                                                      T* out0, T* out, size_t query_stride, T* also = nullptr) {
   for (int i = RowSpan<CL>::tid(); i < count; i += 512) {
     T mix[NQ]{};
     for (int m = 0; m < M; m += batch) {
@@ -280,6 +281,10 @@ __device__ __forceinline__ void attn_res_mix_channels(const AttnResRow& row, int
 #pragma unroll
         for (int q = 1; q < NQ; ++q) out[size_t(q) * query_stride + i] = mix[q];
       }
+    }
+    if (also) {
+#pragma unroll
+      for (int q = 0; q < NQ; ++q) also[q * count + i] = mix[q];
     }
   }
 }
@@ -448,6 +453,56 @@ __global__ void __launch_bounds__(512, 2) k_loop_ctrl_prep_planes(LoopPlanes p, 
   pdl_trigger();
   const int r = blockIdx.x, i = blockIdx.y;
   loop_prep_row_bf16(param_at(p.src, i) + size_t(r) * H, param_at(p.dst, i) + size_t(r) * H, H);
+}
+
+// ---- attn_res_mix_planes (option attn_res_planes) ------------------------------------------------------------
+// A prompt pass's mix that also writes its rows' unit-RMS planes in bf16 (eps 1e-6: loop_ctrl_prep_bf16's half of a
+// row), which a looped block's controllers read.  The mix is attn_res_mix's on float4 rows (the same FMAs in the same
+// order); each mixed value goes to shared memory too (NQ rows of H floats), from where every thread takes its values
+// tid, tid + 512, ... as k_loop_ctrl_prep_bf16 does, so the same sum of squares in the same order, the same 1 / rms
+// and the same rounded products.  A query without a plane (planes.unit[q] null) is only mixed.  H % 4 == 0,
+// H <= 512 U.
+template <int NQ, bool Lean, int U>
+__global__ void __launch_bounds__(512, Lean ? 2 : 1)
+    k_attn_res_mix_planes(const float* __restrict__ bank, int n_blocks, const float* __restrict__ cur,
+                          const float* __restrict__ queries, int rows, int H, float* __restrict__ out,
+                          MixPlanes planes) {
+  pdl_trigger();
+  extern __shared__ float4 mix_rows[];
+  const int tid = threadIdx.x, r = blockIdx.x;
+  const size_t offset = size_t(r) * H, stride = size_t(rows) * H;
+  const AttnResRow row{n_blocks ? bank + offset : nullptr, stride, n_blocks, nullptr, cur + offset};
+  const int M = n_blocks + 1;
+  __shared__ float alpha[NQ][kMaxResStates];
+  attn_res_weights<NQ, 1, Lean>(row, M, queries, H, true, alpha);
+  float4* dest = reinterpret_cast<float4*>(out + offset);
+  attn_res_mix_channels<1, 4>(row, M, H / 4, alpha, dest, dest, stride / 4, mix_rows);
+  __syncthreads();  // a thread's values of the norm were mixed by other threads
+  const float* sh = reinterpret_cast<const float*>(mix_rows);
+#pragma unroll
+  for (int q = 0; q < NQ; ++q) {
+    bf16* p = planes.unit[q];
+    if (!p) continue;
+    p += offset;
+    const float* v = sh + size_t(q) * H;
+    float xv[U];
+    float ss = 0.f;
+#pragma unroll
+    for (int u = 0; u < U; ++u) {
+      const int i = tid + u * 512;
+      if (i < H) {
+        xv[u] = v[i];
+        ss = __fmaf_rn(xv[u], xv[u], ss);
+      }
+    }
+    const float inv = rsqrtf(block512_sum(ss) / float(H) + 1e-6f);
+#pragma unroll
+    for (int u = 0; u < U; ++u) {
+      const int i = tid + u * 512;
+      if (i < H) p[i] = __float2bfloat16_rn(__fmul_rn(xv[u], inv));
+    }
+    __syncthreads();  // every warp has read block512_sum's sums before the next query's are written
+  }
 }
 
 __global__ void k_loop_ctrl_apply(const float* __restrict__ cur, const float* __restrict__ msg,
@@ -5587,6 +5642,49 @@ void attn_res_mix(const float* bank, int n_blocks, const float* cur, const float
       case 3: k_attn_res_mix<3><<<rows, 512, 0, st>>>(bank, n_blocks, cur, queries, q0, rows, H, out); break;
       default: k_attn_res_mix<4><<<rows, 512, 0, st>>>(bank, n_blocks, cur, queries, q0, rows, H, out); break;
     }
+  }
+}
+
+bool attn_res_mix_planes_takes(const float* bank, const float* cur, const float* queries, const float* out, int rows,
+                               int H, const Launch& L) {
+  // (the dynamic shared memory launch_mix_planes asks for four queries' mixed rows, beside the kernel's static arrays)
+  const size_t smem = size_t(4) * 512 * (H <= 512 * 5 ? 5 : kLoopNormCache) * sizeof(float) + 2048;
+  return opts(L).attn_res_planes && rows > FLYX_MAX_ROWS && H > 0 && (H & 3) == 0 && H <= 512 * kLoopNormCache &&
+         smem <= device_max_smem_optin() &&
+         ((reinterpret_cast<uintptr_t>(bank) | reinterpret_cast<uintptr_t>(cur) |
+           reinterpret_cast<uintptr_t>(queries) | reinterpret_cast<uintptr_t>(out)) & 15u) == 0;
+}
+
+namespace {
+template <int NQ, bool Lean, int U>
+void launch_mix_planes(const float* bank, int n_blocks, const float* cur, const float* queries, int rows, int H,
+                       float* out, const MixPlanes& planes, cudaStream_t st) {
+  static const bool attr = set_dynamic_smem(k_attn_res_mix_planes<NQ, Lean, U>, size_t(NQ) * 512 * U * sizeof(float));
+  (void)attr;
+  k_attn_res_mix_planes<NQ, Lean, U><<<rows, 512, size_t(NQ) * H * sizeof(float), st>>>(bank, n_blocks, cur, queries,
+                                                                                   rows, H, out, planes);
+}
+template <int NQ, bool Lean>
+void launch_mix_planes(const float* bank, int n_blocks, const float* cur, const float* queries, int rows, int H,
+                       float* out, const MixPlanes& planes, cudaStream_t st) {
+  if (H <= 512 * 5) launch_mix_planes<NQ, Lean, 5>(bank, n_blocks, cur, queries, rows, H, out, planes, st);
+  else launch_mix_planes<NQ, Lean, kLoopNormCache>(bank, n_blocks, cur, queries, rows, H, out, planes, st);
+}
+}  // namespace
+
+void attn_res_mix_planes(const float* bank, int n_blocks, const float* cur, const float* queries, int n_queries,
+                         int rows, int H, float* out, const MixPlanes& planes, cudaStream_t st, bool lean) {
+  if (n_blocks < 0 || n_blocks >= kMaxResStates)
+    throw std::runtime_error("attn_res_mix_planes: bank depth exceeds kMaxResStates");
+  if (n_queries < 1 || n_queries > 4) throw std::invalid_argument("attn_res_mix_planes: 1 to 4 queries");
+  switch (n_queries) {
+    case 1: launch_mix_planes<1, false>(bank, n_blocks, cur, queries, rows, H, out, planes, st); break;
+    case 2: launch_mix_planes<2, false>(bank, n_blocks, cur, queries, rows, H, out, planes, st); break;
+    case 3: launch_mix_planes<3, false>(bank, n_blocks, cur, queries, rows, H, out, planes, st); break;
+    default:
+      if (lean) launch_mix_planes<4, true>(bank, n_blocks, cur, queries, rows, H, out, planes, st);
+      else launch_mix_planes<4, false>(bank, n_blocks, cur, queries, rows, H, out, planes, st);
+      break;
   }
 }
 

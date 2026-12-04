@@ -962,6 +962,7 @@ const std::vector<OptionSpec>& option_specs() {
       kernel_flag_opt("attn_out_q8", &KernelOptions::attn_out_q8),
       kernel_flag_opt("loop_ctrl_up_fuse", &KernelOptions::loop_ctrl_up_fuse),
       kernel_flag_opt("loop_ctrl_stack", &KernelOptions::loop_ctrl_stack),
+      kernel_flag_opt("attn_res_planes", &KernelOptions::attn_res_planes),
       kernel_flag_opt("attn_res_lean", &KernelOptions::attn_res_lean),
       {"moe_pairs_f16",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
@@ -1758,9 +1759,9 @@ void close_model(flyx_bmodel* m) {
   // controllers)
   if (m->verbose && (m->loop_together.load() || m->loop_each.load()))
     std::fprintf(stderr,
-                 "flyx-cuda: prompt passes: %ld looped attention blocks' controllers together, %ld a controller a "
-                 "launch\n",
-                 m->loop_together.load(), m->loop_each.load());
+                 "flyx-cuda: prompt passes: %ld looped attention blocks' controllers together (%ld on planes their "
+                 "mixes wrote), %ld a controller a launch\n",
+                 m->loop_together.load(), m->loop_mix_planes.load(), m->loop_each.load());
   if (m->offload) m->offload->report(stderr);
   if (m->opt.bus_bill) forget_bus_bill(m);
   delete m;

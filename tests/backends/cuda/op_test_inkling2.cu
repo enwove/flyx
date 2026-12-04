@@ -209,6 +209,83 @@ void check_attn_res_mix(int H, int M, int nq, int R, int input_offset = 0, int o
   cudaFree(dref);
 }
 
+// Option attn_res_planes (prompt passes): attn_res_mix_planes writes attn_res_mix's rows and, for the queries that have
+// a plane, loop_ctrl_prep_planes of their rows (skip: a query without one, whose plane stays as it was).
+void check_attn_res_planes(int H, int M, int nq, int R, bool lean = false, int skip = -1) {
+  const int nb = M - 1;
+  seed("inkling2_attn_res_planes", nb, nq, R, H, int(lean));
+  const size_t RH = size_t(R) * H, count = size_t(nq) * RH;
+  const Vec storage = randv(size_t(M) * RH), queries = randv(size_t(nq) * H, 0.5);
+  float *ds = up(storage), *dq = up(queries);
+  const float *bank = nb ? ds : nullptr, *cur = ds + size_t(nb) * RH;
+  float *dref = dev<float>(count), *dout = dev<float>(count);
+  bf16 *pref = dev<bf16>(count), *pgot = dev<bf16>(count);
+  const std::string label = "attn_res_mix_planes H=" + std::to_string(H) + " M=" + std::to_string(M) + " nq=" +
+                            std::to_string(nq) + " R=" + std::to_string(R) + (lean ? " attn_res_lean" : "") +
+                            (skip >= 0 ? " one query without a plane" : "");
+  KernelOptions on = opts(TL);
+  on.attn_res_planes = true;
+  Launch LA = TL;
+  LA.opt = &on;
+  if (!attn_res_mix_planes_takes(bank, cur, dq, dout, R, H, LA)) {
+    std::printf("  FAIL %s: attn_res_mix_planes_takes refuses it\n", label.c_str());
+    ++g_fail;
+  }
+  attn_res_mix(bank, nb, cur, dq, nq, R, H, dref, 0, lean);
+  LoopPlanes lp;
+  MixPlanes mp;
+  int np = 0;
+  for (int q = 0; q < nq; ++q) {
+    if (q == skip) continue;
+    lp.src[np] = dref + size_t(q) * RH;
+    lp.dst[np++] = pref + size_t(q) * RH;
+    mp.unit[q] = pgot + size_t(q) * RH;
+  }
+  loop_ctrl_prep_planes(lp, np, R, H, 0);
+  attn_res_mix_planes(bank, nb, cur, dq, nq, R, H, dout, mp, 0, lean);
+  CK(cudaGetLastError());
+  expect_device_bits(label + ": rows == attn_res_mix", dout, dref, count);
+  expect_bits(label + ": planes == loop_ctrl_prep_planes", down_bf16(pgot, count), down_bf16(pref, count));
+  // float64: the mixed rows, and each plane against its row's unit-RMS values (eps 1e-6) as the kernel mixed them,
+  // rounded to bf16 as the kernel rounds them: the reference's value, or its neighbour where the float64 value lies
+  // within 1e-5 of the middle between the two (the float32 sum's order).
+  {
+    const Vec got = down(dout, count), got_planes = down_bf16(pgot, count);
+    Vec want(count), tmp(size_t(nq) * H);
+    std::vector<const double*> blocks(static_cast<size_t>(nb));
+    for (int r = 0; r < R; ++r) {
+      for (int b = 0; b < nb; ++b) blocks[b] = storage.data() + (size_t(b) * R + r) * H;
+      ops::attn_res_mix(blocks.data(), nb, storage.data() + (size_t(nb) * R + r) * H, queries.data(), nq, H,
+                        tmp.data());
+      for (int q = 0; q < nq; ++q) std::copy_n(tmp.data() + size_t(q) * H, H, want.data() + (size_t(q) * R + r) * H);
+    }
+    expect(label + ": rows f64", got, want, 1e-5);
+    for (int q = 0; q < nq; ++q) {
+      if (q == skip) continue;
+      Vec unit(RH);
+      for (int r = 0; r < R; ++r) {
+        const double* x = got.data() + (size_t(q) * R + r) * H;
+        double ss = 0;
+        for (int i = 0; i < H; ++i) ss += x[i] * x[i];
+        const double inv = 1.0 / std::sqrt(ss / H + 1e-6);
+        for (int i = 0; i < H; ++i) unit[size_t(r) * H + i] = x[i] * inv;
+      }
+      const double* plane = got_planes.data() + size_t(q) * RH;
+      double worst = 0;  // how much farther from the float64 value than its own rounding to bf16, of the value
+      for (size_t i = 0; i < RH; ++i) {
+        const double rounded = from_bf16(to_bf16(unit[i]));
+        worst = std::max(worst, (std::fabs(plane[i] - unit[i]) - std::fabs(rounded - unit[i])) /
+                                    std::max(std::fabs(unit[i]), 1e-30));
+      }
+      const bool ok = worst <= 1e-5;
+      std::printf("  %-4s %s: plane %d f64 rounded to bf16, worst %.2e past the rounding (1e-05 allowed)\n",
+                  ok ? "ok" : "FAIL", label.c_str(), q, worst);
+      g_fail += !ok;
+    }
+  }
+  for (void* q : {(void*)ds, (void*)dq, (void*)dref, (void*)dout, (void*)pref, (void*)pgot}) cudaFree(q);
+}
+
 }  // namespace
 
 void test_inkling2_attn_res() {
@@ -235,6 +312,20 @@ void test_inkling2_attn_res() {
   check_attn_res_mix(2308, 64, 4, 17, 0, 0, false, true);
   check_attn_res_mix(2304, 10, 5, 20, 1, 0, false, true);
   check_attn_res_mix(2304, 10, 5, 20, 0, 1, false, true);
+  // Option attn_res_planes (passes of more than 16 rows): the mix with the unit-RMS bf16 planes of its rows (two unroll
+  // widths: H up to 2560, and wider).
+  for (int M : {1, 3, 7}) check_attn_res_planes(2304, M, 1, 40);
+  check_attn_res_planes(2304, 4, 2, 17);
+  check_attn_res_planes(2304, 4, 3, 33);
+  check_attn_res_planes(2304, 6, 4, 20);
+  check_attn_res_planes(2304, 6, 4, 20, true);
+  check_attn_res_planes(2304, 6, 4, 20, true, 3);  // a looped block's messages: the fourth has no plane
+  check_attn_res_planes(2304, 5, 3, 18, false, 1);
+  check_attn_res_planes(5120, 7, 4, 18, true);
+  check_attn_res_planes(5120, 3, 1, 19);
+  check_attn_res_planes(260, 2, 1, 17);    // a last float4 in one lane
+  check_attn_res_planes(64, 3, 1, 40);     // the tiny model's rows
+  check_attn_res_planes(2308, 64, 1, 17);  // every state the mix takes
 }
 
 namespace {
