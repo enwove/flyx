@@ -5496,6 +5496,7 @@ void Engine::setup_request_plans(const plan::KvTiers& tiers, int resident_expert
   dyn_.shape = joint_shape(*model_, est, budget_.layout.method, budget_.layout.method_arg, opt_.kv == FLYX_KV_FP8,
                            opened.options);
   if (dyn_.shape.moe_visits == 0 || dyn_.shape.experts <= 0) return off("no routed experts a round reads");
+  dyn_.cold_path = est.cold_pad == FLYX_ESTIMATE_COLD_PATH_RESOLVED ? est.cold_path : 0;
   dyn_.prefill_fixed_bytes = est.prefill_fixed_bytes;
   dyn_.prefill_row_bytes = est.prefill_row_bytes;
   dyn_.tiers = tiers;

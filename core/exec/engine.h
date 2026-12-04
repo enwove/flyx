@@ -581,6 +581,9 @@ class Engine {
     plan::JointShape shape;    // the target's
     int experts = -1;          // resident experts a layer now
     int load_experts = -1;     // ... at load
+    // The load's cold-expert path (flyx_load_estimate::cold_path: 1 mapped, 2 hybrid); 0 where the estimate does not
+    // say.  A split the estimate puts on the CPU path instead has no weights estimate here (plan_weights_at).
+    int cold_path = 0;
     int high = 0;              // the most a split may take (the estimate's whole fit)
     // Prefill passes: the load's own rows (the passes a request's join whole, so their bits are the load's), and the
     // full-context sessions the room a wider pass takes leaves (the load's widening keeps as many: widen_prefill),
@@ -729,7 +732,7 @@ class Engine {
   bool plan_seed_link(int seed_step, uint64_t granularity, const flyx_open_options& opened, std::string* err);
   std::string plan_text(const plan::PlanPoint& p) const;
   mutable std::mutex plan_mu_;  // dyn_'s history and records; the moves themselves run on the generation's thread
-  mutable std::map<int, std::pair<uint64_t, uint64_t>> plan_weights_;
+  mutable std::map<int, std::optional<std::pair<uint64_t, uint64_t>>> plan_weights_;
   DynamicPlans dyn_;
   PrefillLoan loan_;
   mutable std::mutex loan_mu_;
