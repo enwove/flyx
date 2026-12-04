@@ -223,7 +223,7 @@ void note_open_model(const flyx_bmodel* m, bool open) {
 uint64_t open_models_pinned() {
   std::lock_guard<std::mutex> lock(g_open_models_mu);
   uint64_t held = 0;
-  for (const flyx_bmodel* m : g_open_models) held += m->pinned_bytes;
+  for (const flyx_bmodel* m : g_open_models) held += m->pinned_bytes.load(std::memory_order_relaxed);
   return held;
 }
 

@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <exception>
 #include <mutex>
@@ -745,27 +746,37 @@ void* expert_pages(size_t bytes, size_t resident, DevicePieces* out, std::span<c
 namespace {
 std::mutex g_probe_mu;
 int g_probe = -1;                    // under g_probe_mu: 1 the driver maps expert pages, 0 it does not, -1 not known yet
-int g_probe_short = 0;               // under g_probe_mu: probes refused for want of host memory so far
+bool g_probe_short = false;          // under g_probe_mu: the last probe refused for want of host memory
+std::chrono::steady_clock::time_point g_probe_short_at;  // under g_probe_mu: when it refused
+std::atomic<int> g_probe_retry_ms{5000};  // how long such a refusal stands (expert_pages_retry_for_test)
 std::string g_expert_pages_refusal;  // under g_probe_mu: why the probe refused
 }  // namespace
+
+void expert_pages_retry_for_test(int ms) { g_probe_retry_ms.store(ms, std::memory_order_relaxed); }
 
 // The driver's answer is probed once it is wanted and kept once it is definite; a later refusal of device pieces turns
 // VMM off for the process (map_range sets g_vmm_fallback), and then expert_pages maps nothing either, so the plan takes
 // the CPU path rather than fail to load.  A probe the driver refuses is the same, no mapped experts and its reason kept
-// for expert_pages_refusal, never an error of the load; but a refusal for want of host memory may be a moment's (another
-// program's), so a later call probes again, up to kProbeShortTries refusals in all, then that answer is kept too.
+// for expert_pages_refusal, never an error of the load; but a refusal for want of host memory says nothing of the device
+// and may be a moment's (another program's), so it is not kept for the process: it stands five seconds, and the first
+// call after them probes again, the first the host has room for mapping expert pages.  Standing, it keeps the many
+// estimates of one fit (thousands in a Qwen4-35B load, each asking) to one answer and off the driver.
 bool expert_pages_supported() {
   if (!vmm_supported()) return false;
-  constexpr int kProbeShortTries = 3;
   std::lock_guard<std::mutex> lock(g_probe_mu);
   if (g_probe < 0) {
+    if (g_probe_short && std::chrono::steady_clock::now() - g_probe_short_at <
+                             std::chrono::milliseconds(g_probe_retry_ms.load(std::memory_order_relaxed)))
+      return false;
     try {
       DevicePieces probe;
       g_probe = expert_pages(vmm_granularity(), 0, &probe) != nullptr ? 1 : 0;
+      g_probe_short = false;
       if (g_probe) g_expert_pages_refusal.clear();
     } catch (const OutOfHostMemory& e) {
       g_expert_pages_refusal = std::string("the driver refused a host-backed page of experts: ") + e.what();
-      if (++g_probe_short >= kProbeShortTries) g_probe = 0;
+      g_probe_short = true;
+      g_probe_short_at = std::chrono::steady_clock::now();
       return false;
     } catch (const std::exception& e) {
       g_expert_pages_refusal = std::string("the driver refused a host-backed page of experts: ") + e.what();
@@ -779,10 +790,10 @@ void vmm_fallback_for_test(bool on) { g_vmm_fallback.store(on, std::memory_order
 
 std::string expert_pages_refusal() {
   {
-    // A refusal for want of host memory not kept yet is the reason of the plan just made without mapped experts: asked
+    // A refusal for want of host memory (never kept) is the reason of the plan just made without mapped experts: asked
     // for it, the driver is not probed again (the next plan's probe is), so the reason and the plan agree.
     std::lock_guard<std::mutex> lock(g_probe_mu);
-    if (g_probe < 0 && g_probe_short > 0) return g_expert_pages_refusal;
+    if (g_probe < 0 && g_probe_short) return g_expert_pages_refusal;
   }
   if (expert_pages_supported()) return {};
   if (const Vmm& v = vmm(); !v.missing.empty()) return v.missing + " (no virtual memory management)";
@@ -848,6 +859,12 @@ void prefill_vmm_free(flyx_bmodel* m) {
   m->prefill_dirty = false;
 }
 
+namespace {
+std::atomic<int> g_prefill_zero_fault{0};  // prefill_zero_fault_for_test's error, taken by the next slab's zeroing
+}  // namespace
+
+void prefill_zero_fault_for_test(int error) { g_prefill_zero_fault.store(error, std::memory_order_relaxed); }
+
 void* prefill_vmm_alloc(flyx_bmodel* m, size_t bytes, size_t* actual_bytes, size_t reserve) {
   const Vmm& v = vmm();
   if (!v.missing.empty() || bytes == 0) return nullptr;
@@ -888,7 +905,13 @@ void* prefill_vmm_alloc(flyx_bmodel* m, size_t bytes, size_t* actual_bytes, size
     cleanup();
     return nullptr;
   }
-  CK(cudaMemset(reinterpret_cast<void*>(va), 0, bytes));
+  // Refused here, the mappings and the reserved range are this call's to give back (the slab releases its handles).
+  const int fault = g_prefill_zero_fault.exchange(0, std::memory_order_relaxed);
+  const cudaError_t zeroed = fault ? cudaError_t(fault) : cudaMemset(reinterpret_cast<void*>(va), 0, bytes);
+  if (zeroed != cudaSuccess) {
+    cleanup();
+    ck(zeroed, "cudaMemset(prefill slab)");
+  }
   m->prefill_va = va;
   m->prefill_va_bytes = total;
   m->prefill_va_reserved = reserved;
@@ -950,7 +973,7 @@ bool prefill_vmm_resize(flyx_bmodel* m, size_t bytes, size_t* fresh) {
     access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
     // Kept pieces back first (a pool's: not zeroed), then new ones; refused part way, the slab as it was.
     std::vector<unsigned long long> made;
-    size_t reused = 0, mapped = have;
+    size_t reused = 0, mapped = have, first_new = 0;
     auto undo = [&] {
       for (size_t i = have; i < mapped; ++i) v.unmap(va + i * g, g);
       for (unsigned long long h : made) v.release(CUmemGenericAllocationHandle(h));
@@ -976,6 +999,15 @@ bool prefill_vmm_resize(flyx_bmodel* m, size_t bytes, size_t* fresh) {
       }
       if (v.set_access(va + have * g, (want - have) * g, &access, 1) != CUDA_SUCCESS)
         throw std::runtime_error("prefill buffers: granting access to a wider slab");
+      // The new pieces zeroed before the slab takes them: refused, they go back with the rest (undo), where zeroed
+      // after, they stayed mapped past prefill_va_bytes, which prefill_vmm_free unmaps to.
+      first_new = (have + reused) * g;
+      if (total > first_new) {
+        const int fault = g_prefill_zero_fault.exchange(0, std::memory_order_relaxed);
+        ck(fault ? cudaError_t(fault)
+                 : cudaMemset(reinterpret_cast<void*>(va + first_new), 0, total - first_new),
+           "cudaMemset(wider prefill slab)");
+      }
     } catch (...) {
       undo();
       throw;
@@ -983,9 +1015,7 @@ bool prefill_vmm_resize(flyx_bmodel* m, size_t bytes, size_t* fresh) {
     for (size_t i = 0; i < reused; ++i) slab->handles.push_back(slab->kept[i]);
     slab->kept.erase(slab->kept.begin(), slab->kept.begin() + std::ptrdiff_t(reused));
     slab->handles.insert(slab->handles.end(), made.begin(), made.end());
-    const size_t first_new = (have + reused) * g;
     if (fresh) *fresh = first_new;
-    if (total > first_new) CK(cudaMemset(reinterpret_cast<void*>(va + first_new), 0, total - first_new));
   }
   slab->bytes = total;
   m->prefill_va_bytes = total;

@@ -714,6 +714,9 @@ struct VmmSlab {
 // reserve: the addresses to reserve for the slab and the wider ones it may become (at least `bytes`).
 void* prefill_vmm_alloc(flyx_bmodel* m, size_t bytes, size_t* actual_bytes, size_t reserve = 0);
 void prefill_vmm_free(flyx_bmodel* m);
+// Testing: the next prefill_vmm_alloc's zeroing of its fresh slab fails with `error` (a cudaError_t) instead of
+// reaching the device; 0 disarms.
+void prefill_zero_fault_for_test(int error);
 // The slab made `bytes` (rounded to pieces) at its own addresses: narrower, the pieces past it unmapped and released
 // but those a pool still maps (kept); wider, kept pieces mapped again and new ones made, those zeroed.  false where it
 // cannot (no slab, or past its reserved addresses: the caller makes a new one); throws as allocations do where wider
@@ -848,6 +851,8 @@ bool vmm_supported();
 // The physical piece size DeviceArena maps when VMM is active (0 when VMM is off and alloc() uses cudaMalloc).
 size_t weight_arena_piece();
 bool expert_pages_supported();
+// Tests: how long a probe refused for want of host memory stands before a call probes again (ms; 5,000 by default).
+void expert_pages_retry_for_test(int ms);
 // Why expert pages are not supported here (empty where they are): the driver's VMM missing, turned off in this process
 // by a refusal of device pieces, or host-backed pages refused.
 std::string expert_pages_refusal();
@@ -923,7 +928,10 @@ struct ModelAllocations {
   flyx::cuda::DeviceArena arena;
   std::unordered_map<void*, size_t> carved;
   std::vector<void*> host_allocs;
-  size_t bytes = 0, host_bytes = 0, pinned_bytes = 0;
+  size_t bytes = 0, host_bytes = 0;
+  // Written by the model's own load and residency moves (one at a time: bind, or under the pages' lock), read by
+  // another model's load estimate at any time (open_models_pinned): atomic, never a torn or racing read.
+  std::atomic<size_t> pinned_bytes{0};
   ~ModelAllocations() {
     for (const auto& entry : allocs) cudaFree(entry.first);
     for (void* p : host_allocs) cudaFreeHost(p);
