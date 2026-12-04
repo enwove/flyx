@@ -2510,6 +2510,10 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
     for (int i = 0, at = 0; i < n; ++i) {
       const int idx = ord[i];
       flyx_seq* s = seqs[idx];
+      // Before copy_for, whether the batch goes out or not: a sequence's first launch opens the bus bill's decode
+      // window, which the move of a pooled copy that copy_for queues on entry to decode belongs to (queued here, it
+      // runs either way).  A refused batch counts one launch more on its members' bills, never sampled (fixed
+      // false): it moves which of each member's later rounds its bill samples.
       if (s->bus_bill) s->bus_bill->launch(false);
       const int seq_rows = plans[idx]->width + 1;
       const int strata = s->strata_phase(seq_rows);
