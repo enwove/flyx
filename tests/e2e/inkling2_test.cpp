@@ -5133,12 +5133,12 @@ void test_shared_drafts(const std::filesystem::path& dir, const std::string& mod
 // seed's), the rounds' rows the same round after round.  One graph, launched for every round once it is made, for
 // plain decoding and for DSpark sequences whose widths change places; each sequence what it gets alone.  Then the
 // lead comes and goes like the others (any three of five more sequences a round): a graph for each sequence that
-// leads kGraphWarmHits rounds, made in its eighth and launched for its every round after, the rounds others lead
+// leads kRowsGraphWarmHits rounds, made in its second and launched for its every round after, the rounds others lead
 // between them from theirs.  A graph launched for other sequences than it was made with writes nothing of the
 // ones that left: every sequence, whichever rounds it sat out, ends in the state of its twin's rounds alone
 // (mixed_rounds' checkpoints).
 void test_shared_rows_graph(const std::filesystem::path& dir, const std::string& model, const std::string& dspark) {
-  constexpr int kGraphWarmHits = 8;  // BatchRounds': the launch of a key that captures its graph
+  constexpr int kGraphWarmHits = 2;  // BatchRounds::kRowsGraphWarmHits: the launch of a key that captures its graph
   const std::vector<std::vector<int32_t>> prompts = {seeded_prompt(20, 10, 7), seeded_prompt(16, 30, 11),
                                                      seeded_prompt(9, 50, 13), seeded_prompt(14, 70, 17),
                                                      seeded_prompt(18, 90, 19)};

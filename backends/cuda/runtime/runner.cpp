@@ -2685,7 +2685,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
       // Only capture once a batch key repeats enough to amortize graph instantiation cost.
       if (B.hits.size() >= BatchRounds::kMaxHitEntries && B.hits.find(key) == B.hits.end()) B.hits.clear();
       const uint32_t seen = ++B.hits[key];
-      if (seen >= BatchRounds::kGraphWarmHits) {
+      if (seen >= (rows_only ? BatchRounds::kRowsGraphWarmHits : BatchRounds::kGraphWarmHits)) {
         B.hits.erase(key);
         ++B.captured;
         Captured c;
@@ -2716,7 +2716,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
         const bool keeps = !(rows_only && bp.own_refused);
         if (!keeps) B.rows_graphs = false;
         // A share of what it takes in each sequence's room for graphs; no room: this batch without
-        // (it comes kGraphWarmHits times more before the next capture).
+        // (it comes its warm hits more before the next capture).
         const size_t share = (size.bytes + size_t(holders) - 1) / size_t(holders);
         const bool room = ok && keeps && make_batch_room(B, members.data(), holders, share);
         if (room && B.graphs.size() >= BatchRounds::kMaxGraphs) {  // before the new one is made: nothing to leak

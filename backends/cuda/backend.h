@@ -777,8 +777,15 @@ struct DraftGroups {
 // share of what it takes in each one's graph_held; a graph of a round's rows alone (kRowsGraph) by the lead
 // sequence, the rows and the target, in the lead's room.
 struct BatchRounds {
-  static constexpr size_t kMaxGraphs = 64;        // LRU cap on cached batch graphs
+  // LRU cap on cached batch graphs: a graph of the rows alone for every count of rows a round takes
+  // (FLYX_MAX_WIDE_ROWS) of eight leads.  The sequences' rooms bound what the graphs hold; the cap only keeps their
+  // number finite, and a graph it drops costs a wait for the batch stream (drop_batch_graph).
+  static constexpr size_t kMaxGraphs = 8 * FLYX_MAX_WIDE_ROWS;
   static constexpr uint32_t kGraphWarmHits = 8;   // capture only once a batch combo repeats (avoids capture stalls)
+  // ... a graph of the rows alone at its key's second launch: its key is a lead and a count of rows, which come again
+  // for as long as that sequence leads rounds, whichever sequences the rows are and however they divide them (the
+  // sessions' widths change round by round: every count of rows the scheduler plans is such a key).
+  static constexpr uint32_t kRowsGraphWarmHits = 2;
   static constexpr size_t kMaxHitEntries = 256;
   struct CachedGraph {
     cudaGraphExec_t exec = nullptr;
