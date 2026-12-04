@@ -2120,10 +2120,20 @@ bool Engine::time_loan_passes(const flyx_open_options& opened) {
     // alone: one untimed pass at the base width first, as the pass compute probe takes, so every width is timed warm.
     // (Qwen4-35B on a 16 GB card: a 512-row first pass took 883 ms and the 1,024-row pass after it 221 ms; priced
     // from such a base, a loan took a 4K prompt from 5.1 s to 5.9 s.)
-    if (seq && api_->rewind(seq, 0, 0) >= 0) {
-      tokens = probe_pass_tokens(base);
-      if (api_->prefill(plans_.prefill, seq, tokens.data(), base, nullptr) == 0)
-        while (api_->ready(seq) == 0) os::sleep_us(50);
+    if (seq) {
+      bool warm = false;
+      if (api_->rewind(seq, 0, 0) >= 0) {
+        tokens = probe_pass_tokens(base);
+        if (api_->prefill(plans_.prefill, seq, tokens.data(), base, nullptr) == 0) {
+          int ready = 0;
+          while ((ready = api_->ready(seq)) == 0) os::sleep_us(50);
+          warm = ready > 0;
+        }
+      }
+      // The widths are still timed, but the first of them cold again: its row cost reads high.
+      if (!warm && opt_.verbose)
+        log::info("flyx: a prefill loan's passes: the untimed first pass failed, so the first width is timed cold%s",
+                  why("").c_str());
     }
     const int first = cached_passes ? 2 * record.passes.back().rows : base;
     double last_row_ms = cached_passes ? record.passes.back().ms / record.passes.back().rows : 0;
