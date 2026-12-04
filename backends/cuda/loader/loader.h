@@ -106,6 +106,8 @@ class WeightLoader {
   // Clears those notes, trimming nothing: for weights a block's binding reads again (and so notes again).
   void forget_read();
 
+  // Weight w's tensor, noted as asked for and read (asked_, read_, noted_).  Only on the thread that binds: those
+  // notes are not synchronized.
   const flyx_tensor_view* t(int w) const;
   // Whether a block's binding read weight w (anything the loader was asked for).  One that none read is a program
   // node's (FLYX_NODE_RES_MIX names its vector by weight index).
