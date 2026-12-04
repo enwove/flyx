@@ -485,10 +485,10 @@ void launch_pass_cfg(const bf16* xa, const ExpertMat& W, int N_work, int I_or_H,
   auto* kernel = k_moe_mxfp4_bf16_pass<FUSE_ACT, IS_DOWN, MT, NT, WM, NS, SU, MINB>;
   static const bool ready = set_dynamic_smem(kernel, sizeof(S_t));
   if (!ready) throw std::runtime_error("moe_mxfp4_bf16_pass: the device refused its shared memory");
-  // the copies' offsets in 32 bits: the experts' units, the staged rows' values (and a row past nb, ~0u)
-  if (size_t(W.n_experts) * size_t(W.N) * size_t(K / 32) > 0xFFFFFFFFu ||
-      size_t(sc.chunk_rows) * size_t(sc.max_top_k) * size_t(K) >= 0xFFFFFFFFu)
-    throw std::runtime_error("moe_mxfp4_bf16_pass: offsets past 32 bits");
+  // the copies' offsets in 32 bits: the experts' units, the staged rows' values (and a row past nb, ~0u), which a
+  // load holds the model to (kernel_limits)
+  if (!moe_mxfp4_pass_offsets_fit(W.n_experts, W.N, K, sc.chunk_rows, sc.max_top_k))
+    throw std::logic_error("moe_mxfp4_bf16_pass: offsets past 32 bits, which a load refuses (kernel_limits)");
   launch_dependent_smem(kernel, dim3(ceil_div(N_work, COLS), max_tiles), dim3(32 * WM), sizeof(S_t), L, xa,
                         W.blk.data, W.blk.scales, W.rs, W.N, I_or_H, K, sc.tasks, sc.n_tasks, sc.pairs, top_k, mact,
                         out, ld_out, out16);

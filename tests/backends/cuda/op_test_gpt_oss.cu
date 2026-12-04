@@ -1478,8 +1478,9 @@ void q8_pass_case(int E, int top_k, int H, int I, int H_dn, int R) {
       CK(cudaFree(p));
 }
 
-// What the 8-bit pass kernels refuse before they launch: a shape whose copies' offsets would not fit 32 bits, a
-// gate|up pass writing float32 at a task size it has no kernel for.  The pointers point at no memory: never read.
+// What the 8-bit pass kernels refuse before they launch: a gate|up pass writing float32 at a task size it has no kernel
+// for; and what the bf16 and 8-bit ones assert, a load having refused it (kernel_limits): a shape whose copies'
+// offsets would not fit 32 bits.  The pointers point at no memory: never read.
 void q8_pass_refusals_case() {
   const auto fake = uintptr_t(1) << 20;
   ExpertMat w{};
@@ -1492,27 +1493,35 @@ void q8_pass_refusals_case() {
   sc.tasks = reinterpret_cast<MoeTask*>(fake);
   sc.n_tasks = reinterpret_cast<int*>(fake);
   sc.max_top_k = 4;
-  auto refused = [&](bool is_down, int tok, int n_experts, int N, int K, int chunk_rows, const char* why) {
+  // in_bf16: the bf16 pass kernels' (moe_mxfp4_bf16_pass) assertion of the same shapes
+  auto refused = [&](bool is_down, int tok, int n_experts, int N, int K, int chunk_rows, const char* why,
+                     bool in_bf16 = false) {
     w.n_experts = n_experts, w.N = N, w.blk.rows = n_experts * N;
     sc.chunk_rows = chunk_rows, sc.max_experts = n_experts;
     const auto* xa = reinterpret_cast<const int8_t*>(fake);
     const auto* xs = reinterpret_cast<const float*>(fake);
+    auto* out = reinterpret_cast<float*>(fake);
     try {
-      moe_mxfp4_q8_pass(false, is_down, tok, xa, xs, w, N, N, K, sc, 1, 4, MoeAct{}, reinterpret_cast<float*>(fake), N,
-                        TL);
-    } catch (const std::runtime_error& e) {
+      if (in_bf16)
+        moe_mxfp4_bf16_pass(false, is_down, tok, reinterpret_cast<const bf16*>(fake), w, N, N, K, sc, 1, 4, MoeAct{},
+                            out, N, TL);
+      else moe_mxfp4_q8_pass(false, is_down, tok, xa, xs, w, N, N, K, sc, 1, 4, MoeAct{}, out, N, TL);
+    } catch (const std::exception& e) {
       return std::string(e.what()).find(why) != std::string::npos;
     }
     return false;
   };
   const char* past = "offsets past 32 bits";
-  const bool units = refused(true, 128, 64, 8192, 32 * 8192, 1, past);  // 2^32 units: one past the largest offset
-  const bool values = refused(true, 128, 1, 32, 1 << 18, 4096, past);   // 2^32 values of 4 pairs a row: as many
+  bool units = true, values = true;
+  for (bool in_bf16 : {false, true}) {  // 2^32 units: one past the largest offset; 2^32 values of 4 pairs a row
+    units = units && refused(true, 128, 64, 8192, 32 * 8192, 1, past, in_bf16);
+    values = values && refused(true, 128, 1, 32, 1 << 18, 4096, past, in_bf16);
+  }
   const bool f32 = refused(false, 128, 4, 64, 64, 64, "tasks of 32 or 64 rows");
   CK(cudaGetLastError());
   const bool ok = units && values && f32;
   std::printf("  %-4s %-48s%s%s%s\n", ok ? "ok" : "FAIL",
-              "the 8-bit pass kernels' refusals before a launch: offsets past 32 bits, float32 gate|up tasks",
+              "the pass kernels' refusals before a launch: offsets past 32 bits (bf16, 8-bit), float32 gate|up tasks",
               units ? "" : " units", values ? "" : " values", f32 ? "" : " task size");
   g_fail += !ok;
 }

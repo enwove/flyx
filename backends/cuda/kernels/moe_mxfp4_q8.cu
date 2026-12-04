@@ -408,10 +408,10 @@ void moe_mxfp4_q8_pass(bool fuse_act, bool is_down, int tok, const int8_t* xa, c
     throw std::runtime_error("moe_mxfp4_q8_pass: the down GEMM's inputs from gate|up with its activation alone");
   if (!is_down && !oq && tok == 128)
     throw std::runtime_error("moe_mxfp4_q8_pass: a gate|up pass writing float32 takes tasks of 32 or 64 rows");
-  // the copies' offsets in 32 bits: the experts' units, the staged rows' values (and a row past nb, ~0u)
-  if (size_t(W.n_experts) * size_t(W.N) * size_t(K / 32) > 0xFFFFFFFFu ||
-      size_t(sc.chunk_rows) * size_t(sc.max_top_k) * size_t(K) >= 0xFFFFFFFFu)
-    throw std::runtime_error("moe_mxfp4_q8_pass: offsets past 32 bits");
+  // the copies' offsets in 32 bits: the experts' units, the staged rows' values (and a row past nb, ~0u), which a
+  // load holds the model to (kernel_limits)
+  if (!moe_mxfp4_pass_offsets_fit(W.n_experts, W.N, K, sc.chunk_rows, sc.max_top_k))
+    throw std::logic_error("moe_mxfp4_q8_pass: offsets past 32 bits, which a load refuses (kernel_limits)");
   auto go = [&](auto tc) {
     constexpr int T = decltype(tc)::value;
     if (is_down)

@@ -4243,14 +4243,17 @@ void expert_staging() {
   }
 }
 
-// The MXFP8 pass kernels' offsets in 32 bits (kernel_limits, before a load allocates): the experts' codes and a
-// prefill pass's staged rows under 4 GiB; and bf16 or MXFP8 inputs on MXFP4 experts kept packed alone (mxfp4_inputs).
-// Shapes alone: nothing is read or allocated.
-void mxfp8_limits() {
+// The MXFP4 pass kernels' offsets in 32 bits (kernel_limits, before a load allocates): with MXFP8 inputs the experts'
+// codes and a prefill pass's staged rows under 4 GiB; with bf16 inputs, and 8-bit ones where every MoE block's down
+// experts are MXFP4 (moe_mxfp4_pass_offsets_fit), the experts' units of 32 values at most 2^32 - 1 and a pass's staged
+// values, as many pairs a row as the model's largest top_k, under 2^32 - 1; and bf16 or MXFP8 inputs on MXFP4 experts
+// kept packed alone (mxfp4_inputs).  Shapes alone: nothing is read or allocated.
+void mxfp4_pass_limits() {
   flyx_tensor_view gu{"gate_up", FLYX_DT_GGML_MXFP4, 3, {128, 2 * 2880, 2880}};
   flyx_tensor_view dn{"down", FLYX_DT_GGML_MXFP4, 3, {128, 2880, 2880}};
   flyx_weight ws[2] = {{&gu, nullptr, nullptr, FLYX_ACT_MXFP8}, {&dn, nullptr, nullptr, FLYX_ACT_MXFP8}};
-  flyx_block b{};
+  flyx_block blocks[2]{};
+  flyx_block& b = blocks[1];
   b.kind = FLYX_BLOCK_MOE;
   b.moe.hidden = b.moe.inter = 2880;
   b.moe.n_experts = 128;
@@ -4272,7 +4275,7 @@ void mxfp8_limits() {
   for (auto& w : ws) w.activations = FLYX_ACT_MXFP8_Q8;
   require(!kernel_limits(d, &why), "... with MXFP8 inputs in passes alone");
   for (auto& w : ws) w.activations = FLYX_ACT_Q8;
-  require(kernel_limits(d, &why), "... with 8-bit inputs: no 32-bit offsets");
+  require(kernel_limits(d, &why), "... with 8-bit inputs: 531 million units of 32 values, under 2^32");
   for (auto& w : ws) w.activations = FLYX_ACT_MXFP8;
   b.moe.n_experts = 64;
   b.moe.top_k = 64;
@@ -4281,6 +4284,74 @@ void mxfp8_limits() {
   b.moe.inter = 2048;  // 2.1 GB
   require(kernel_limits(d, &why), "a pass's staged rows under 4 GiB");
 
+  // bf16 and 8-bit inputs: the units of gate|up's E x 2 I rows of H values, the staged values of a pass's 16,384 rows
+  // of top_k pairs (H a pair for gate|up, I for down; top_k the largest of the model's MoE blocks)
+  for (int act : {FLYX_ACT_BF16, FLYX_ACT_Q8}) {
+    const std::string in = act == FLYX_ACT_BF16 ? "bf16" : "8-bit";
+    for (auto& w : ws) w.activations = act;
+    auto refused = [&](const char* gemm, const std::string& what) {
+      const bool r = !kernel_limits(d, &why) && why.find("32-bit") != std::string::npos &&
+                     why.find(in + " inputs") != std::string::npos && why.find(gemm) != std::string::npos;
+      require(r, (in + " inputs: " + what + " refused").c_str());
+    };
+    auto fits = [&](const std::string& what) { require(kernel_limits(d, &why), (in + " inputs: " + what).c_str()); };
+    b.moe.hidden = b.moe.inter = 2880, b.moe.n_experts = 128, b.moe.top_k = 4;
+    fits("gpt-oss-120b's experts");
+    b.moe.n_experts = 4096, b.moe.inter = 1024, b.moe.hidden = 16384;  // 4096 x 2048 rows of 512 units: 2^32
+    refused("gate|up", "experts of 2^32 units of 32 values");
+    b.moe.hidden = 16352;  // 511 units a row: 4,286,578,688
+    fits("experts of fewer than 2^32 units");
+    b.moe.n_experts = 128, b.moe.hidden = 2880, b.moe.inter = 4096, b.moe.top_k = 64;  // 2^14 x 64 x 4096: 2^32
+    refused("down", "a pass's 2^32 values staged for the down GEMM");
+    b.moe.inter = 4064;  // 4,261,412,864
+    fits("a pass's fewer than 2^32 - 1 values staged");
+    // a block of few values whose top_k is the model's largest: every block's pass stages that many pairs a row
+    flyx_block& a = blocks[0];
+    a = b;
+    a.moe.hidden = a.moe.inter = 64, a.moe.top_k = 64;
+    b.moe.hidden = 4096, b.moe.inter = 2048, b.moe.top_k = 4;  // its own top_k: 2^28 values; the model's: 2^32
+    fits("a pass's values at the block's own top_k");
+    d.blocks = blocks, d.n_blocks = 2;
+    refused("gate|up", "a pass's values at another block's larger top_k");
+    d.blocks = &b, d.n_blocks = 1;
+  }
+  // Beside a MoE block whose down experts are of another type (Q8_0), no pass takes moe_mxfp4_q8_pass
+  // (MoeScratch::mxfp4_passes): 8-bit inputs on MXFP4 experts past its offsets load (the GGML blocks kernels take
+  // them), and are refused once every block's down experts are MXFP4; bf16 inputs, the pass kernels' in any model, are
+  // refused beside them too
+  {
+    flyx_tensor_view q8_down{"down_q8", FLYX_DT_GGML_Q8_0, 3, {4096, 16384, 1024}};
+    flyx_weight mixed[3] = {{&gu, nullptr, nullptr, FLYX_ACT_Q8}, {&dn, nullptr, nullptr, FLYX_ACT_Q8},
+                            {&q8_down, nullptr, nullptr, FLYX_ACT_Q8}};
+    flyx_block two[2] = {b, b};
+    for (flyx_block& x : two)  // gate|up: 4096 x 2048 rows of 512 units, 2^32
+      x.moe.n_experts = 4096, x.moe.inter = 1024, x.moe.hidden = 16384, x.moe.top_k = 4;
+    two[0].moe.down = 2;
+    flyx_model_desc mixed_d = d;
+    mixed_d.weights = mixed, mixed_d.n_weights = 3, mixed_d.blocks = two, mixed_d.n_blocks = 2;
+    require(kernel_limits(mixed_d, &why),
+            "8-bit inputs past the pass kernels' offsets beside Q8_0 down experts: loads");
+    two[0].moe.down = 1;
+    require(!kernel_limits(mixed_d, &why) && why.find("8-bit inputs") != std::string::npos &&
+                why.find("32-bit") != std::string::npos,
+            "... and refused with every block's down experts MXFP4");
+    two[0].moe.down = 2;
+    mixed[0].activations = mixed[1].activations = FLYX_ACT_BF16;
+    require(!kernel_limits(mixed_d, &why) && why.find("bf16 inputs") != std::string::npos &&
+                why.find("32-bit") != std::string::npos,
+            "bf16 inputs past them beside Q8_0 down experts: refused");
+  }
+  // moe_mxfp4_pass_offsets_fit at its edges: 2^32 - 1 units fit and 2^32 do not; 2^32 - 2 staged values fit, and
+  // 2^32 - 1 do not (~0u marks a row past a task's)
+  require(moe_mxfp4_pass_offsets_fit(65537, 65535, 32, 1, 1) && !moe_mxfp4_pass_offsets_fit(65536, 65536, 32, 1, 1),
+          "moe_mxfp4_pass_offsets_fit: 2^32 - 1 units fit, 2^32 do not");
+  require(moe_mxfp4_pass_offsets_fit(1, 1, 2, 2147483647, 1) && !moe_mxfp4_pass_offsets_fit(1, 1, 65535, 65537, 1) &&
+              !moe_mxfp4_pass_offsets_fit(1, 1, 65535, 1, 65537),
+          "moe_mxfp4_pass_offsets_fit: 2^32 - 2 staged values fit, 2^32 - 1 do not");
+  require(!moe_mxfp4_pass_offsets_fit(-1, 1, 32, 1, 1) && !moe_mxfp4_pass_offsets_fit(1, 1, 32, 1, int64_t(1) << 32),
+          "moe_mxfp4_pass_offsets_fit: negative or past 32 bits, refused");
+
+  b.moe.hidden = b.moe.inter = 2880, b.moe.n_experts = 128, b.moe.top_k = 4;
   for (int act : {FLYX_ACT_BF16, FLYX_ACT_MXFP8, FLYX_ACT_MXFP8_Q8}) {
     for (auto& w : ws) w.activations = act;
     require(!mxfp4_inputs(d, false, &why) && why.find("blocks=bf16") != std::string::npos,
@@ -7920,7 +7991,7 @@ int main(int argc, char** argv) {
     staging_rollover();
     prefill_slab_zero_refused();
     expert_staging();
-    mxfp8_limits();
+    mxfp4_pass_limits();
     wide_prefill_rules();
     mxfp4_pass_needs();
     residual_query_extent();

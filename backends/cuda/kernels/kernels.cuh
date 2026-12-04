@@ -2601,6 +2601,22 @@ void moe_mxfp4_bf16_pass(bool fuse_act, bool is_down, int tok, const bf16* xa, c
 // Whether a pass of `rows` on these MXFP4 experts with bf16 inputs takes its gate|up's activations in bf16 straight
 // into the down GEMM (moe_gate_up's and moe_down's act_bf16; the same bits as staging them).
 bool moe_mxfp4_bf16_act_staged(const ExpertMat& W, int rows, const Launch& L);
+// Whether the MXFP4 pass kernels with bf16 or 8-bit inputs (moe_mxfp4_bf16_pass, moe_mxfp4_q8_pass) reach a GEMM's
+// sources by their copies' 32-bit offsets: n_experts experts of N rows of K values, K / 32 units a row, at most
+// 2^32 - 1 units; rows rows of top_k pairs of K staged values, fewer than 2^32 - 1 values (~0u marks a row past a
+// task's).  kernel_limits refuses a model past it whose passes may take them (bf16 inputs; 8-bit inputs where every
+// MoE block's down experts are MXFP4) before a load allocates (rows kMaxPrefillRows, the most a pass's scratch holds,
+// top_k the largest of the model's MoE blocks); the kernels' launches assert it of their scratch (chunk_rows,
+// max_top_k).
+inline bool moe_mxfp4_pass_offsets_fit(int64_t n_experts, int64_t N, int64_t K, int64_t rows, int64_t top_k) {
+  constexpr uint64_t kLast = 0xFFFFFFFFu;  // the largest 32-bit offset
+  if (n_experts < 0 || N < 0 || K < 0 || rows < 0 || top_k < 0 || uint64_t(n_experts) > kLast ||
+      uint64_t(N) > kLast || uint64_t(K) > kLast || uint64_t(rows) > kLast || uint64_t(top_k) > kLast)
+    return false;
+  const uint64_t weight_rows = uint64_t(n_experts) * uint64_t(N), units = uint64_t(K) / 32;
+  const uint64_t pairs = uint64_t(rows) * uint64_t(top_k);
+  return (units == 0 || weight_rows <= kLast / units) && (K == 0 || pairs <= (kLast - 1) / uint64_t(K));
+}
 // MXFP4 experts with 8-bit inputs (FLYX_ACT_Q8) in a prefill pass on a scratch of MoeScratch::mxfp4_passes
 // (moe_mxfp4_q8.cu): the rows as moe_stage_q8 stages them (xa int8 [rows][K], xs a float32 scale a block of 32), the GGML values in int8 on mma.sync s8, a unit's exact
 // sum times both scales added unit after unit in K's order: every tile shape the same bits; the rows a task
@@ -2608,8 +2624,7 @@ bool moe_mxfp4_bf16_act_staged(const ExpertMat& W, int rows, const Launch& L);
 // its activations, 32 or 64 for a gate|up pass writing float32: f32_gate_up), the tasks grouped so.
 // oq, os (gate|up with its activation alone, I_or_H % 32 == 0): the activations staged for the down pass as
 // moe_stage_q8 stages them (int8 [pairs][I_or_H], float32 scales [pairs][I_or_H / 32]), in place of out.
-// Throws before it launches where a copy's offset would not fit 32 bits: the experts' n_experts N K / 32 units more
-// than 2^32 - 1, or the staged rows' chunk_rows max_top_k K values 2^32 - 1 or more.
+// Its copies' offsets are 32-bit, as moe_mxfp4_bf16_pass's (moe_mxfp4_pass_offsets_fit).
 int moe_mxfp4_q8_pass_rows(int pairs, int n_experts, bool f32_gate_up);
 void moe_mxfp4_q8_pass(bool fuse_act, bool is_down, int tok, const int8_t* xa, const float* xs, const ExpertMat& W,
                        int N_work, int I_or_H, int K, const MoeScratch& sc, int max_tiles, int top_k, MoeAct mact,
