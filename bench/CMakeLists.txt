@@ -38,6 +38,7 @@ if(TARGET flyx_cuda_kernels)
                             microbench/relflash.cu
                             microbench/relround.cu
                             microbench/sublayer.cu
+                            microbench/roundexp.cu
                             ${PROJECT_SOURCE_DIR}/backends/cuda/runtime/offload/cold_dot.cpp
                             ${PROJECT_SOURCE_DIR}/backends/cuda/runtime/offload/cold_q8.cpp)
   if(NOT MSVC)
