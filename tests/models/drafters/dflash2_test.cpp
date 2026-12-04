@@ -382,7 +382,7 @@ void said_and_run(const std::string& dir) {
   }
   // Causal attention within the block (RadixArk's Qwen4-35B-A3B drafter): said by a GGUF (attention.causal) and by a
   // Hugging Face config (is_causal, here in the .flyx converted from one), the block runs it; tiny_draft.gguf says
-  // false, tiny_draft.flyx's config was written without the key: both ways.
+  // false, tiny_draft_window.flyx's config is_causal false: both ways.
   struct Causal {
     const char* model;
     const char* drafter;
@@ -390,8 +390,8 @@ void said_and_run(const std::string& dir) {
   };
   for (const Causal& c : {Causal{"tiny_gguf.gguf", "tiny_draft_causal.gguf", 1},
                           Causal{"tiny_gguf.gguf", "tiny_draft.gguf", 0},
-                          Causal{"tiny.flyx", "tiny_draft_causal.flyx", 1},
-                          Causal{"tiny.flyx", "tiny_draft_window.flyx", 0}}) {
+                          Causal{"tiny_gguf.gguf", "tiny_draft_causal.flyx", 1},
+                          Causal{"tiny_gguf.gguf", "tiny_draft_window.flyx", 0}}) {
     ModelFile f;
     std::string err;
     const auto m = open_beside(&f, dir + "/" + c.model, dir + "/" + c.drafter, "dflash2", &err);
