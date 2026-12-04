@@ -871,7 +871,7 @@ class Engine {
   mutable uint64_t ws_kept_ = 0;
   uint64_t scratch_reserve(const flyx_memory_info& mi) const;  // the plan's reserve from the floors as they stand
   int sessions_at_once() const;                     // the sessions the memory plan seats at once (time_batches)
-  void time_batches();
+  int time_batches();  // FLYX_ERR_DEVICE where one of its calls found the device's context failed, else 0
   // The plans lowered and their rounds timed (build_and_calibrate_plans), again after each step of what the backend
   // keeps only to run faster (a second copy of the head: the same output, slower; e.g. an 8 GB card beside a desktop)
   // is given back, where lowering finds no room for the prefill buffers; the time over every pass in lower_ms_ and

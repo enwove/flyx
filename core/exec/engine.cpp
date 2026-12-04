@@ -1048,17 +1048,19 @@ int Engine::sessions_at_once() const {
 // and the target's rounds, plain decoding and lookup rounds (one session's chain beside them where they make no such
 // rows), at the first and last row of each tile of FLYX_MAX_ROWS rows the sessions reach.  Once, after the load's
 // memory plan: no more scratch sequences than the sessions it seats take the device's room, and a step of what the
-// backend keeps for speed given back, or another drafter tried, times nothing that goes.
-void Engine::time_batches() {
+// backend keeps for speed given back, or another drafter tried, times nothing that goes.  A batch the backend refuses
+// (for room, for its shape) or a read that fails leaves that timing out; a call that finds the device's context failed
+// (FLYX_ERR_DEVICE: spec::BatchTimer::context_failed) ends the timing at once, returned (else 0).
+int Engine::time_batches() {
   batch_timings_.clear();
   size_t plain = plans_.widths.size();
   for (size_t i = 0; i < plans_.widths.size(); ++i)
     if (plans_.widths[i] == 0 && plans_.drafters[i] < 0) plain = i;
   const int limit = session_limit_ == 0 ? kDefaultSessions : session_limit_;
   int wanted = std::min({limit, int(FLYX_MAX_ROWS), batch_rows()});
-  if (wanted < 2 || plain == plans_.widths.size()) return;
+  if (wanted < 2 || plain == plans_.widths.size()) return 0;
   wanted = std::min(wanted, sessions_at_once());
-  if (wanted < 2) return;
+  if (wanted < 2) return 0;
   // As many scratch sessions as the device makes room for, the engine's at most (each holds the prompt by reference),
   // each leaving the device the plan's reserve at the backend's floor as memory() reports it now, as plan_memory places
   // the sessions (that floor may have moved since the calibration's rounds left scratch_keep_).
@@ -1066,10 +1068,11 @@ void Engine::time_batches() {
   uint64_t keep = 0;
   if (flyx_memory_info mi{}; api_->memory && api_->memory(bm_, &mi) == 0 && mi.total) keep = scratch_reserve(mi);
   spec::BatchTimer timer(api_, bm_, plans_.prefill, prefill_chunk_, prompt, wanted, keep);
+  if (timer.context_failed()) return FLYX_ERR_DEVICE;
   const int n = timer.size();
   if (n < wanted && opt_.verbose)
     log::warn("flyx: timing rounds of %d sessions: %d scratch sessions made", wanted, n);
-  if (n < 2) return;
+  if (n < 2) return 0;
   // A session's rounds beside the others' (of up to FLYX_MAX_ROWS rows): plain decoding, the lookup rounds, the chains.
   std::vector<BatchTimingRound> rounds = {{0, -1}};
   std::vector<flyx_plan*> plan_of = {plans_.rounds[plain]};
@@ -1098,6 +1101,7 @@ void Engine::time_batches() {
       if (mix.shape.members == 1 && rounds[size_t(r)].drafter >= 0) label += " (" + name_of[size_t(r)] + " on one)";
     }
     const double ms = timer.time(plans);
+    if (timer.context_failed()) return FLYX_ERR_DEVICE;  // nothing more runs on the device
     if (ms <= 0) {
       if (opt_.verbose) log::warn("flyx: timing %d sessions' rounds of %s failed: %s", n, label.c_str(),
                                   api_->last_error());
@@ -1110,12 +1114,13 @@ void Engine::time_batches() {
     std::snprintf(buf, sizeof(buf), " %s=%.2f ms", label.c_str(), ms);
     line += buf;
   }
-  if (!opt_.verbose) return;
+  if (!opt_.verbose) return 0;
   if (!line.empty()) log::info("flyx: rounds of %d sessions together:%s", n, line.c_str());
   const int reach = std::min(batch_rows(), n * FLYX_MAX_ROWS);
   for (int tile : missed)  // the target's rows there priced as one session's rounds rise past the rows timed
     log::info("flyx: rounds of %d sessions together: no rounds of the target make %d to %d rows, none timed there", n,
               std::max(n, (tile - 1) * FLYX_MAX_ROWS + 1), std::min(tile * FLYX_MAX_ROWS, reach));
+  return 0;
 }
 
 bool Engine::lower_and_time(std::string* err) {
@@ -6173,11 +6178,12 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   // The rounds of several sessions, as many as the plan seats at once: timed once, with the plans and the budget the
   // engine keeps.
   const double batches_at = os::now_ms();
-  time_batches();
+  const int batches = time_batches();
   timed_ms_ += os::now_ms() - batches_at;
-  // A round of several sessions can find the device's context failed, as the calibration's can (with its status
-  // or none): the load fails, as there (build_and_calibrate_plans); nothing more runs on such a device.
-  if (std::string lost; device_failed(&lost)) return round_refused(FLYX_ERR_DEVICE, err);
+  // A round of several sessions can find the device's context failed, as the calibration's can: by its status (the
+  // timing ended at once at the call that returned it) or with none (memory() asked after the timing): the load fails
+  // with the backend's message, as there (build_and_calibrate_plans); nothing more runs on such a device.
+  if (std::string lost; batches == FLYX_ERR_DEVICE || device_failed(&lost)) return round_refused(FLYX_ERR_DEVICE, err);
   t[6] = os::now_ms();
   if (opt_.verbose)
     log::info("flyx: load %.2f s: file %.2f s (%s), tokenizer and chat template %.2f s, backend library "

@@ -5,7 +5,9 @@
 // tried and set aside and past an attempt whose memory plan ran short.  The CPU backend runs the tiny models; its
 // adapter reports a GPU of 8 GiB whose room after the weights the test sets (less a DFlash2 drafter's weights and the
 // prefill passes' buffers where a case gives them bytes), a session's bytes by its positions on it, the copies trim()
-// gives back, and each launch_batch the load makes (its sessions, and the trims and opens before it).
+// gives back, and each launch_batch the load makes (its sessions, and the trims and opens before it).  A device whose
+// context fails in the rounds timed fails the load with the backend's message, at once where a call's status says so
+// (a batch's launch, a round's read); a batch the backend refuses otherwise leaves that timing out.
 #include <algorithm>
 #include <cstdio>
 #include <filesystem>
@@ -49,6 +51,11 @@ std::vector<Batch> g_batches;
 // launch and its reads succeed), as the backend's latch answers FLYX_ERR_DEVICE from then on.
 bool g_lose_context = false, g_context_lost = false;
 constexpr const char* kLostContext = "the GPU's context failed (injected): restart flyx";
+// A call of the batch timing that fails (0: none), the status it returns and the message the device gives with it: the
+// load's g_batch_fails-th launch_batch, which then runs nothing, or the first read after its g_read_fails_after-th.
+// No later call says so (memory() among them): what the load does with it is the status's alone.
+int g_batch_fails = 0, g_read_fails_after = 0, g_fail_rc = 0;
+std::string g_fail_said;  // the message of the failure injected last ("": none)
 
 uint64_t speed() { return std::accumulate(g_copies.begin(), g_copies.end(), uint64_t(0)); }
 
@@ -105,15 +112,31 @@ int fake_size(flyx_bmodel*, const flyx_seq_layout* l, flyx_seq_size* out) {
 int counted_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens, int32_t n) {
   g_batches.push_back({n, g_trims, g_opens});
   g_context_lost = g_context_lost || g_lose_context;
+  if (int(g_batches.size()) == g_batch_fails) {
+    g_fail_said = "launch_batch: injected at the load's batch " + std::to_string(g_batch_fails);
+    return g_fail_rc;
+  }
   return g_cpu->launch_batch(plans, seqs, gens, n);
 }
 
-const char* fake_last_error() { return g_context_lost ? kLostContext : g_cpu->last_error(); }
+int counted_read(flyx_seq* s, flyx_round_result* out) {
+  if (g_read_fails_after > 0 && int(g_batches.size()) >= g_read_fails_after) {
+    g_fail_said = "read: injected after the load's batch " + std::to_string(g_read_fails_after);
+    g_read_fails_after = 0;
+    return g_fail_rc;
+  }
+  return g_cpu->read(s, out);
+}
+
+const char* fake_last_error() {
+  return g_context_lost ? kLostContext : !g_fail_said.empty() ? g_fail_said.c_str() : g_cpu->last_error();
+}
 
 struct Loaded {
   bool ok = false;
   int seated = 0, fit = 0;                // the sessions the plan seats at once; full-context sessions that fit
   std::vector<int> timed;                 // each timing's sessions (batch_timings)
+  std::vector<int> timed_rows;            // and its rows
   std::vector<Batch> batches;             // the load's launch_batch calls
   int trims = 0, opens = 0;
   std::string drafter;                    // the load's
@@ -140,6 +163,7 @@ Loaded load(const std::string& model, uint64_t room, std::vector<uint64_t> copie
   g_row_bytes = x.prefill_row;
   g_batches.clear();
   g_context_lost = false;
+  g_fail_said.clear();
   EngineOptions o;
   o.backend = "test-host-kv";
   o.max_ctx = kCtx;
@@ -170,7 +194,10 @@ Loaded load(const std::string& model, uint64_t room, std::vector<uint64_t> copie
   const plan::SessionPlan p = e.plan_for_capacity(request_capacity(e, shortest));
   r.seated = p.size.device ? int(e.ledger().available() / p.size.device) : 0;
   r.fit = e.sessions_that_fit();
-  for (const BatchCostModel::Timed& t : e.batch_timings()) r.timed.push_back(t.sessions);
+  for (const BatchCostModel::Timed& t : e.batch_timings()) {
+    r.timed.push_back(t.sessions);
+    r.timed_rows.push_back(t.rows);
+  }
   return r;
 }
 
@@ -220,6 +247,7 @@ int main(int argc, char** argv) {
   delegated.trim = fake_trim;
   delegated.seq_size = fake_size;
   delegated.launch_batch = counted_batch;
+  delegated.read = counted_read;
   delegated.last_error = fake_last_error;
   flyx_test_delegate(&delegated);
   const std::string model = argv[1];
@@ -266,11 +294,42 @@ int main(int argc, char** argv) {
             modelfile::write_packed(gguf, {{"recommended", {{"drafter", {"dflash2", "mtp"}}}}}, packed, &why),
         "a packed file recommending DFlash2, then MTP: " + why);
   const Loaded tried = load(packed, 1600 * kMiB, {}, 0, 0, {true, 1200 * kMiB, 0});
-  std::filesystem::remove(packed);
   check(tried.ok && tried.opens == 2 && tried.drafter == "mtp" && tried.ctx == kCtx && tried.seated == 3 &&
             timed_as(tried, 3, 0),
         "a recommended drafter tried and set aside: the rounds of several sessions timed once, on the drafter kept (" +
             tried.drafter + ", " + std::to_string(tried.ctx) + " tokens; " + said(tried) + ")");
+
+  // A batch the backend refuses otherwise (for room, for its shape: -1), that load's second timing's first: that
+  // timing's price left out, the load going on with the others' (those of the load with nothing refused).
+  g_fail_rc = -1;
+  g_batch_fails = 6;  // a timing launches five batches
+  const Loaded refused = load(packed, 1600 * kMiB, {}, 0, 0, {true, 1200 * kMiB, 0});
+  g_batch_fails = g_fail_rc = 0;
+  std::vector<int> others = tried.timed_rows;
+  if (others.size() > 1) others.erase(others.begin() + 1);
+  check(refused.ok && tried.timed_rows.size() > 2 && refused.timed_rows == others,
+        "a batch the backend refuses leaves that timing's price out, the load going on (" +
+            std::to_string(refused.timed.size()) + " timings of " + std::to_string(tried.timed.size()) + ")" +
+            (refused.ok ? std::string() : ": " + refused.err));
+  // A batch's launch, or the read of a round of one, that returns FLYX_ERR_DEVICE (the device's context failed, its
+  // message the backend's), no later call saying so: the timing ends at that call, no batch launched after it nor a
+  // model opened, and the load fails with that message.  The launch that load's first batch's (it runs nothing); the
+  // read the first after its first batch (the batch's first sequence's, once two batches are in flight).
+  for (const bool at_read : {false, true}) {
+    const std::string where = at_read ? "a round's read" : "a batch's launch";
+    g_fail_rc = FLYX_ERR_DEVICE;
+    (at_read ? g_read_fails_after : g_batch_fails) = 1;
+    const Loaded failed = load(packed, 1600 * kMiB, {}, 0, 0, {true, 1200 * kMiB, 0});
+    const std::string said = at_read ? "read: injected after the load's batch 1"
+                                     : "launch_batch: injected at the load's batch 1";
+    g_batch_fails = g_read_fails_after = g_fail_rc = 0;
+    check(!failed.ok && failed.opens == tried.opens && failed.batches.size() == (at_read ? 2u : 1u) &&
+              failed.err == "timing the rounds at load: " + said,
+          where + " that finds the device's context failed fails the load at once with the backend's message (" +
+              std::to_string(failed.opens) + " opens, " + std::to_string(failed.batches.size()) +
+              " batches launched): " + (failed.ok ? std::string("loaded") : failed.err));
+  }
+  std::filesystem::remove(packed);
 
   // The prefill passes' buffers taking the whole room at the first attempt (1,024 rows of 4 MiB): no session fits,
   // and the load again with passes of 512 rows, which leave room for six of the shortest request's sessions (three at

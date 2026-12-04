@@ -286,6 +286,7 @@ BatchTimer::BatchTimer(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* 
   for (int i = 0; i < n; ++i) {
     seqs_->scratch.push_back(std::make_unique<Scratch>(api, bm, prefill, chunk, prompt, keep_free, nullptr));
     if (!seqs_->scratch.back()->seq()) {
+      lost(seqs_->scratch.back()->rc());
       seqs_->scratch.pop_back();
       break;
     }
@@ -296,6 +297,11 @@ BatchTimer::BatchTimer(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* 
 BatchTimer::~BatchTimer() = default;
 
 int BatchTimer::size() const { return static_cast<int>(seqs_->seqs.size()); }
+
+bool BatchTimer::lost(int rc) {
+  if (rc == FLYX_ERR_DEVICE) stopped_ = context_failed_ = true;
+  return context_failed_;
+}
 
 double BatchTimer::time(const std::vector<flyx_plan*>& plans) {
   const int n = static_cast<int>(plans.size());
@@ -311,19 +317,24 @@ double BatchTimer::time(const std::vector<flyx_plan*>& plans) {
   // Every sequence's round of the oldest batch read back.
   auto read_oldest = [&] {
     bool ok = true;
-    for (int i = 0; i < n; ++i)
-      if (api_->read(seqs[i], &r) == 0) --unread[size_t(i)];
-      else ok = false;
+    for (int i = 0; i < n && !context_failed_; ++i)
+      if (const int rc = api_->read(seqs[i], &r); rc == 0) {
+        --unread[size_t(i)];
+      } else {
+        ok = false;
+        lost(rc);
+      }
     return ok;
   };
   // Every sequence's rounds read back, each till one of its reads fails; one left with a round in flight stops the
   // timer (the next timing would restore it with that round unread).
   auto drain = [&] {
     bool ok = true;
-    for (int i = 0; i < n; ++i)
+    for (int i = 0; i < n && !context_failed_; ++i)
       for (; unread[size_t(i)] > 0; --unread[size_t(i)])
-        if (api_->read(seqs[i], &r) != 0) {
+        if (const int rc = api_->read(seqs[i], &r); rc != 0) {
           ok = false;
+          lost(rc);
           break;
         }
     for (const int u : unread) stopped_ = stopped_ || u > 0;
@@ -337,15 +348,19 @@ double BatchTimer::time(const std::vector<flyx_plan*>& plans) {
   // 45).
   const int warm = 2, timed = 3;
   for (int i = 0; i < n; ++i)
-    if (!seqs_->scratch[size_t(i)]->start(g)) return 0;
+    if (Scratch& s = *seqs_->scratch[size_t(i)]; !s.start(g)) {
+      lost(s.rc());
+      return 0;
+    }
   double t0 = os::now_ms();
   for (int k = 0; k < warm + timed; ++k) {
     if (k == warm) {
       if (!drain()) return 0;
       t0 = os::now_ms();
     }
-    if (api_->launch_batch(plans.data(), seqs, gens.data(), n) != 0) {  // a batch refused runs nothing
-      drain();  // nothing left in flight on the sequences the next timing restores
+    // A batch refused runs nothing: the rounds in flight read back, none left for the next timing's restores.
+    if (const int rc = api_->launch_batch(plans.data(), seqs, gens.data(), n); rc != 0) {
+      if (!lost(rc)) drain();
       return 0;
     }
     for (int& u : unread) ++u;
