@@ -218,6 +218,12 @@ std::vector<ScheduledBatch> plan_batches(const BatchCostModel& cost,
     plan_a.push_back({std::move(bin.items)});
   }
   const double score_a = inv_m * log_e_a - std::log(std::max(kMinMs, ms_a));
+  // Where the preferred rounds already share one batch, the joint plan may give a session more rows than its
+  // preferred round has (a session that prefers plain decoding at its own prices takes a drafter's narrowest
+  // round), never fewer: trimming rounds that fit one weight read loses more tokens than it saves time.
+  std::vector<int> least_rows(m, 0);
+  if (plan_a.size() == 1)
+    for (size_t i = 0; i < m; ++i) least_rows[i] = preferred_of(sessions[batchable[i]]).choice.width + 1;
 
   // ---- Plan B: 1-batch joint width allocation (exact cap-enumerated tangent-linearized DP) ----
   // Under shared_draft_ms, each drafter d pays (1 - alpha) * max_d + alpha * sum_d.  Enumerating the
@@ -284,10 +290,10 @@ std::vector<ScheduledBatch> plan_batches(const BatchCostModel& cost,
     std::vector<const RoundCandidate*> picked_ptrs(m, nullptr);
 
     for (const auto& caps : cap_combos) {
-      auto allowed = [&](const RoundCandidate& c) {
+      auto allowed = [&](size_t i, const RoundCandidate& c) {
         if (!c.batchable) return false;
         const int rc = c.choice.width + 1;
-        if (rc <= 0 || rc > FLYX_MAX_ROWS) return false;
+        if (rc <= 0 || rc > FLYX_MAX_ROWS || rc < least_rows[i]) return false;
         if (c.choice.drafter < 0) return true;
         const double g = cost.draft_ms(c);
         if (g <= 0.0) return true;
@@ -305,7 +311,7 @@ std::vector<ScheduledBatch> plan_batches(const BatchCostModel& cost,
         size_t best_k = cands.size();
         int min_r = FLYX_MAX_ROWS + 1;
         for (size_t k = 0; k < cands.size(); ++k) {
-          if (!allowed(cands[k])) continue;
+          if (!allowed(i, cands[k])) continue;
           const int r = cands[k].choice.width + 1;
           if (r < min_r || (r == min_r && cands[k].expected_tokens > cands[best_k].expected_tokens)) {
             min_r = r;
@@ -342,7 +348,7 @@ std::vector<ScheduledBatch> plan_batches(const BatchCostModel& cost,
           const auto& cands = sessions[batchable[i]];
           for (size_t k = 0; k < cands.size(); ++k) {
             const RoundCandidate& c = cands[k];
-            if (!allowed(c)) continue;
+            if (!allowed(i, c)) continue;
             const int rc = c.choice.width + 1;
             const double val =
                 inv_m * std::log(std::max(1.0, c.expected_tokens)) -
@@ -389,11 +395,11 @@ std::vector<ScheduledBatch> plan_batches(const BatchCostModel& cost,
     }
   }
 
-  // When Plan A already fits in 1 batch, keep each session's preferred choice: MTP drafting and
+  // When Plan A already fits in 1 batch, no session's round is trimmed (least_rows): MTP drafting and
   // drafter context are batched in lockstep inside the CUDA backend, so trimming widths that already
   // fit in one weight read reduces tokens/round more than it saves in round time.  When Plan A would
   // spill into 2+ batches (multiple target weight reads), compare against 1-batch packing (Plan B).
-  if (plan_a.size() > 1 && have_b && score_b > score_a + 1e-6) {
+  if (have_b && score_b > score_a + 1e-6) {
     ScheduledBatch one;
     one.items.reserve(m);
     for (size_t i = 0; i < m; ++i) {

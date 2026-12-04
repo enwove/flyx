@@ -33,6 +33,15 @@ void RoundChooser::configure(const std::vector<int>* widths, const std::vector<i
   ratio_sum_.assign(size_t(n_drafters), 0.0);
   ratio_n_.assign(size_t(n_drafters), 0.0);
   spec_.reset(widths, drafters, cost_ms, trunks, cost_per_token, cost_at, shared, &priced_);
+  narrowest_.assign(size_t(n_drafters), -1);
+  unread_.assign(size_t(n_drafters), {});
+  for (size_t i = 0; i < widths->size(); ++i) {
+    const int d = (*drafters)[i];
+    if (d < 0 || (*widths)[i] < 1 || (*widths)[i] + 1 > FLYX_MAX_ROWS || spec_.is_tree(i) || spec_.keeps_state(i))
+      continue;
+    int& n = narrowest_[size_t(d)];
+    if (n < 0 || (*widths)[i] < (*widths)[size_t(n)]) n = static_cast<int>(i);
+  }
   stoppers_.clear();
   if (adaptive_checkpoints && !adaptive_checkpoints->empty()) {
     double plain_ms = 1.0;
@@ -134,6 +143,27 @@ bool RoundChooser::looks_up(size_t context) const {
   return lookup_on_ && context >= rests_until_ && !spec_.keeps_state(size_t(spec_.peek(int(context))));
 }
 
+double RoundChooser::shared_tokens(size_t i, bool plain) const {
+  const int d = (*drafters_)[i];
+  const int w = (*widths_)[i];
+  if (d < 0 || size_t(d) >= unread_.size() || spec_.is_tree(i) || spec_.keeps_state(i)) return spec_.round_tokens(i);
+  // The drafter's first draft that has gone unread; round i the narrowest that puts it to the test?
+  int first = plain ? 0 : FLYX_MAX_ROWS;
+  for (int k = 0; k < first; ++k)
+    if (unread_[size_t(d)][size_t(k)] >= kUnreadRounds) first = k;
+  if (w <= first || w + 1 > FLYX_MAX_ROWS) return spec_.round_tokens(i);
+  for (size_t j = 0; j < widths_->size(); ++j)
+    if ((*drafters_)[j] == d && (*widths_)[j] > first && (*widths_)[j] < w && !spec_.is_tree(j) && !spec_.keeps_state(j))
+      return spec_.round_tokens(i);
+  double e = 1, p = 1;  // (SpecController::expected_tokens' sum)
+  for (int k = 0; k < w; ++k) {
+    const double a = spec_.acceptance(d, k);
+    p *= k < first ? a : std::max(a, spec_.acceptance(d, k, true));
+    e += p;
+  }
+  return e;
+}
+
 void RoundChooser::candidates(const std::vector<int32_t>& tokens, int in_flight, std::vector<RoundCandidate>* out) {
   out->clear();
   context_ = static_cast<int>(tokens.size());
@@ -186,6 +216,9 @@ void RoundChooser::candidates(const std::vector<int32_t>& tokens, int in_flight,
     pref = wider;
   }
   const int pref_drafter = (*drafters_)[pref];
+  // Plain decoding is the controller's round: the scheduler's other choices are rated by the drafter estimate
+  // (shared_tokens).
+  const bool plain = pref_drafter < 0;
   // An intra-round stopping plan (adaptive) for a model drafter's chains; never DV's, whose rounds are trees and its
   // warm-up, and whose canvas follows its own rounds (keeps_state).  A run widened past what the drafter's adaptive
   // round reaches (e.g., a stretched DFlash2 width past its trained block) keeps its fixed width while the run holds.
@@ -206,20 +239,37 @@ void RoundChooser::candidates(const std::vector<int32_t>& tokens, int in_flight,
     out->push_back({{false, pref, reach, pref_drafter, true}, spec_.round_tokens(scored), spec_.cost(scored, context_),
                     false, true});
     // Still offer the fixed preferred width as batchable so concurrent scheduling can batch cleanly.
-    out->push_back({{false, pref, (*widths_)[pref], pref_drafter, false}, spec_.round_tokens(pref),
+    out->push_back({{false, pref, (*widths_)[pref], pref_drafter, false}, shared_tokens(pref, plain),
                     spec_.cost(pref, context_), true, false});
   } else {
-    out->push_back({{false, pref, (*widths_)[pref], pref_drafter, false}, spec_.round_tokens(pref),
+    out->push_back({{false, pref, (*widths_)[pref], pref_drafter, false}, shared_tokens(pref, plain),
                     spec_.cost(pref, context_), !alone(pref), true});
   }
-  // Probes, plain-best rounds and a drafter's that keeps a state keep their exact solo choice.
-  if (forced || pref_drafter < 0 || spec_.keeps_state(pref)) return;
+  // Probes and a drafter's rounds that keep a state keep their exact solo choice.
+  if (!forced && !spec_.keeps_state(pref)) alternates(pref, pref_drafter, untried, plain, out);
+}
+
+void RoundChooser::alternates(size_t pref, int pref_drafter, bool untried, bool plain,
+                              std::vector<RoundCandidate>* out) const {
+  auto alone = [&](size_t i) {
+    return ((*widths_)[i] > 0 && spec_.is_tree(i)) || (*widths_)[i] + 1 > FLYX_MAX_ROWS;
+  };
+  if (pref_drafter < 0) {
+    // Plain decoding is the better round at the session's own prices.  Among several sessions' rounds a row costs
+    // far less than a round of its own, so the scheduler may take a drafter's narrowest round instead.
+    for (const int i : narrowest_)
+      if (i >= 0)
+        out->push_back({{false, size_t(i), (*widths_)[size_t(i)], (*drafters_)[size_t(i)], false},
+                        shared_tokens(size_t(i), plain), spec_.cost(size_t(i), context_), true, false});
+    return;
+  }
   for (size_t i = 0; i < widths_->size(); ++i) {
     if (i == pref || alone(i) || spec_.keeps_state(i)) continue;  // DV's rounds never in place of another's
     const int d = (*drafters_)[i];
     // For an untried drafter, keep only its own widths so it still drafts once on round 1; otherwise also allow plain.
     if (d != pref_drafter && (untried || d >= 0)) continue;
-    out->push_back({{false, i, (*widths_)[i], d, false}, spec_.round_tokens(i), spec_.cost(i, context_), true, false});
+    out->push_back({{false, i, (*widths_)[i], d, false}, shared_tokens(i, plain), spec_.cost(i, context_), true,
+                    false});
   }
 }
 
@@ -231,6 +281,12 @@ void RoundChooser::commit(const RoundChoice& choice, int in_flight) {
     return;
   }
   if (in_flight == 0) lookup_mode_ = false;
+  // The drafts this round puts to the test: its drafter's first `width`; every other draft goes unread once more.
+  for (size_t d = 0; d < unread_.size(); ++d)
+    for (int k = 0; k < FLYX_MAX_ROWS; ++k) {
+      int& n = unread_[d][size_t(k)];
+      n = static_cast<int>(d) == choice.drafter && k < choice.width ? 0 : std::min(n + 1, kUnreadRounds);
+    }
   if (!cycle_.empty()) {
     ++cycled_;
     return;

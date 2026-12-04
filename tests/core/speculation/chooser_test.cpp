@@ -101,6 +101,127 @@ int main() {
     }
     check(c.next(text, 0).width == kWidths.back(), "drafts accepted every round: the widest round");
   }
+  // Plain decoding the better round at the session's own prices: candidates() still gives the scheduler the
+  // drafter's narrowest round to choose (not preferred; rated by the drafter estimate, more than one token a round
+  // while a draft may still be accepted); next() keeps plain decoding; that round taken and its draft accepted, the
+  // drafter's rounds are the preferred ones again.
+  {
+    RoundChooser c;
+    c.configure(&kWidths, &kDrafters, &kCost, nullptr);
+    c.begin(true);
+    const std::vector<int32_t> text = range(1, 10);
+    RoundChoice r;
+    for (int i = 0; i < 25; ++i) {
+      r = c.next(text, 0);
+      c.result(r, true, 0, text, 0, true);
+    }
+    std::vector<RoundCandidate> cands;
+    c.candidates(text, 0, &cands);
+    check(cands.size() == 2 && cands[0].choice.width == 0 && cands[0].choice.drafter < 0 && cands[0].preferred &&
+              cands[1].choice.width == 1 && cands[1].choice.drafter == 0 && cands[1].choice.index == 1 &&
+              !cands[1].preferred && cands[1].batchable && !cands[1].choice.adaptive,
+          "plain decoding preferred: the drafter's narrowest round is the scheduler's other choice (" +
+              std::to_string(cands.size()) + " candidates)");
+    check(cands.size() == 2 && cands[1].expected_tokens > 1.05 && cands[1].expected_tokens < 1.8,
+          "  rated by the drafter estimate (" +
+              std::to_string(cands.size() == 2 ? cands[1].expected_tokens : 0.0) + " tokens a round)");
+    check(c.next(text, 0).width == 0, "  next() keeps plain decoding");
+    c.result(RoundChoice{}, true, 0, text, 0, true);
+    c.candidates(text, 0, &cands);
+    c.commit(cands.back().choice, 0);
+    c.result(cands.back().choice, true, 1, text, 0, true);
+    c.candidates(text, 0, &cands);
+    check(cands.front().preferred && cands.front().choice.drafter == 0 && cands.front().choice.width > 0,
+          "  the round taken and its draft accepted: the drafter's rounds preferred again");
+  }
+  // Long chains accepted whole, then the first draft rejected eleven rounds in a row: the moving average of the first
+  // draft is at 0.3, the later drafts' still high, so the controller keeps the drafter (its widest round) and the
+  // scheduler, which rates a round of one draft by that average, may give the session none; unread, the average
+  // would stay there.  After kUnreadRounds rounds of plain decoding the narrowest round is rated by the drafter
+  // estimate (some 0.77 here), the wider ones as before; a drafter round taken, by the moving average again.
+  {
+    RoundChooser c;
+    c.configure(&kWidths, &kDrafters, &kCost, nullptr);
+    c.begin(true);
+    const std::vector<int32_t> text = range(1, 10);
+    const RoundChoice widest{false, 3, 7, 0};
+    for (int i = 0; i < 30; ++i) {
+      c.commit(widest, 0);
+      c.result(widest, true, 7, text, 0, true);
+    }
+    for (int i = 0; i < 11; ++i) {
+      c.commit(widest, 0);
+      c.result(widest, true, 0, text, 0, true);
+    }
+    std::vector<RoundCandidate> cands;
+    auto rated = [&](int width) {
+      c.candidates(text, 0, &cands);
+      for (const auto& k : cands)
+        if (k.choice.drafter == 0 && k.choice.width == width && !k.choice.adaptive) return k.expected_tokens;
+      return 0.0;
+    };
+    const double one = rated(1), three = rated(3);
+    check(cands.front().preferred && cands.front().choice.drafter == 0, "the controller keeps the drafter");
+    check(one > 1.25 && one < 1.4 && three > 1.7 && three < 2.0,
+          "  its rounds rated by the moving average (" + std::to_string(one) + ", " + std::to_string(three) +
+              " tokens a round of 1 and of 3 drafts)");
+    for (int i = 0; i < RoundChooser::kUnreadRounds; ++i) {
+      c.commit(RoundChoice{}, 0);
+      c.result(RoundChoice{}, true, 0, text, 0, true);
+    }
+    const double unread_one = rated(1), unread_three = rated(3);
+    check(unread_one > 1.65 && unread_one < 1.9 && unread_three == three,
+          "  " + std::to_string(RoundChooser::kUnreadRounds) +
+              " rounds of plain decoding: the narrowest round rated by the drafter estimate (" +
+              std::to_string(unread_one) + "), the wider ones as before");
+    c.commit(RoundChoice{false, 1, 1, 0}, 0);
+    c.result(RoundChoice{false, 1, 1, 0}, true, 1, text, 0, true);
+    const double read_one = rated(1);
+    check(read_one > 1.3 && read_one < 1.5, "  a drafter round read: by the moving average again (" +
+                                                std::to_string(read_one) + ")");
+  }
+  // A session whose first draft is accepted and whose second is rejected, round after round: the second draft's
+  // moving average falls, and the scheduler, rating by it, may hold the session to rounds of one draft, where the
+  // second draft is never put to the test again.  After kUnreadRounds such rounds the narrowest round that holds
+  // the second draft (3 drafts here) is rated by the drafter estimate from that draft on; the wider round and the
+  // round of one draft as before; the round of 3 taken, by the moving average again.
+  {
+    RoundChooser c;
+    c.configure(&kWidths, &kDrafters, &kCost, nullptr);
+    c.begin(true);
+    const std::vector<int32_t> text = range(1, 10);
+    const RoundChoice three{false, 2, 3, 0}, one{false, 1, 1, 0};
+    for (int i = 0; i < 20; ++i) {
+      c.commit(three, 0);
+      c.result(three, true, 1, text, 0, true);
+    }
+    std::vector<RoundCandidate> cands;
+    auto rated = [&](int width) {
+      c.candidates(text, 0, &cands);
+      for (const auto& k : cands)
+        if (k.choice.drafter == 0 && k.choice.width == width && !k.choice.adaptive) return k.expected_tokens;
+      return 0.0;
+    };
+    const double one0 = rated(1), three0 = rated(3), seven0 = rated(7);
+    check(one0 > 1.8 && three0 > one0 && three0 < one0 + 0.3,
+          "a second draft rejected round after round: a round of 3 rated little over a round of 1 (" +
+              std::to_string(three0) + ", " + std::to_string(one0) + ")");
+    for (int i = 0; i < RoundChooser::kUnreadRounds; ++i) {
+      c.commit(one, 0);
+      c.result(one, true, 1, text, 0, true);
+    }
+    const double one1 = rated(1), three1 = rated(3), seven1 = rated(7);
+    check(three1 > three0 + 0.2 && seven1 < seven0 + 0.05 && one1 < one0 + 0.05,
+          "  " + std::to_string(RoundChooser::kUnreadRounds) +
+              " rounds of one draft: the round of 3 rated by the drafter estimate from its second draft on (" +
+              std::to_string(three1) + "), the rounds of 1 and of 7 as before (" + std::to_string(one1) + ", " +
+              std::to_string(seven1) + ")");
+    c.commit(three, 0);
+    c.result(three, true, 1, text, 0, true);
+    const double three2 = rated(3);
+    check(three2 < three0 + 0.05, "  the round of 3 taken and read: by the moving average again (" +
+                                      std::to_string(three2) + ")");
+  }
   // Rounds read after the reply ended teach nothing.
   {
     RoundChooser c;
@@ -851,6 +972,36 @@ int main() {
     for (const auto& item : lb[0].items) lk_rows += item.choice.width + 1;
     check(lb.size() == 1 && lb[0].items.size() == 3 && lk_rows <= FLYX_MAX_ROWS,
           "multi-width lookup narrows to share one batch with drafted sessions (" + std::to_string(lk_rows) + " rows)");
+
+    // Eight sessions that prefer plain decoding at their own prices, a drafter's round of one draft to choose too
+    // (RoundChooser::candidates): their preferred rounds share one batch of 8 rows, and the plan gives every
+    // session whose draft is likely enough its second row; a draft rated too low leaves its session plain.
+    auto plain_first = [&](double tokens) {
+      return std::vector<RoundCandidate>{{{false, 0, 0, -1}, 1.0, round_ms[0], true, true},
+                                         {{false, 1, 1, 0}, tokens, round_ms[1], true, false}};
+    };
+    std::vector<std::vector<RoundCandidate>> plains(8, plain_first(1.6));
+    plains[7] = plain_first(1.05);
+    const auto widened = plan_batches(cost, plains);
+    int widened_rows = 0, last_width = -1;
+    for (const auto& item : widened[0].items) {
+      widened_rows += item.choice.width + 1;
+      if (item.session == 7) last_width = item.choice.width;
+    }
+    check(widened.size() == 1 && widened[0].items.size() == 8 && widened_rows == 15 && last_width == 0,
+          "eight sessions preferring plain decoding: one batch, a draft each where it is likely enough (" +
+              std::to_string(widened_rows) + " rows)");
+    // Preferred rounds that share one batch are never trimmed, whatever the narrower ones are rated.
+    std::vector<std::vector<RoundCandidate>> fits;
+    for (int i = 0; i < 4; ++i) {
+      std::vector<RoundCandidate> s = make_session(0.2);
+      for (auto& c : s) c.preferred = c.choice.width == 3;
+      fits.push_back(s);
+    }
+    const auto kept = plan_batches(cost, fits);
+    bool untrimmed = kept.size() == 1 && kept[0].items.size() == 4;
+    for (const auto& item : kept[0].items) untrimmed = untrimmed && item.choice.width >= 3;
+    check(untrimmed, "preferred rounds that fit one batch keep their rows");
   }
 
   // LookupDrafter flat hash table: latest match wins, periodic repeat, cut() invalidates stale entries, growth/rehash.

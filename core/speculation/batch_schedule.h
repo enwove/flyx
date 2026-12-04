@@ -2,8 +2,9 @@
 // Joint round scheduling for sessions running concurrently.
 //
 // Each running session has a small set of candidate rounds (RoundChooser::candidates):
-// its preferred solo choice plus narrower batchable widths (plain, narrower drafter
-// widths, narrower lookup widths).  A shared batch reads the target's weights once for
+// its preferred solo choice plus other batchable widths (plain, the drafter's other
+// widths, narrower lookup widths; for a session that prefers plain decoding at its own
+// prices, its drafter's narrowest round).  A shared batch reads the target's weights once for
 // all of its rows (at most plan_batches' max_rows), and sessions sharing a drafter also share its
 // weight reads in lockstep/grouped batches.  BatchCostModel estimates a batch's cost from
 // the round and lookup timings calibrated at load; plan_batches() compares unconstrained First-Fit Decreasing packing against 1-batch joint width allocation
@@ -72,7 +73,8 @@ inline constexpr int kBatchSessions = FLYX_MAX_ROWS;
 // at most) and kBatchSessions sessions: more sessions than that go out in several batches, each
 // session at its preferred round.  Non-batchable sessions (tree rounds,
 // relaxed acceptance) are isolated into solo batches so they never prevent other
-// sessions from sharing a batch.
+// sessions from sharing a batch.  Preferred rounds that already share one batch are
+// never trimmed: the plan may only give a session more rows than its preferred round.
 std::vector<ScheduledBatch> plan_batches(const BatchCostModel& cost,
                                          const std::vector<std::vector<RoundCandidate>>& sessions,
                                          int max_rows = FLYX_MAX_ROWS);

@@ -34,6 +34,7 @@
 // holds no speculation policy of its own.
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <utility>
@@ -76,6 +77,9 @@ class RoundChooser {
   RoundChooser(const RoundChooser&) = delete;  // its controller prices rounds through priced_, a member
   RoundChooser& operator=(const RoundChooser&) = delete;
   static constexpr int kLookupWorth = 4, kLookupRest = 32;
+  // Rounds in a row that put no draft of a drafter's to the test at a position, after which the scheduler's
+  // candidates rate that draft by the drafter estimate (shared_tokens).
+  static constexpr int kUnreadRounds = 2;
 
   // The rounds to choose from (plan::Plans): round i verifies widths[i] drafts
   // of drafter drafters[i] (-1: none, plain decoding) at its measured cost.
@@ -114,9 +118,16 @@ class RoundChooser {
   // Candidate rounds for joint scheduling across concurrent sessions.  Does not
   // advance chooser counters; follow with commit() for the chosen candidate.
   // If lookup candidates are returned, drafts() holds the lookup proposal until
-  // the next call.  A tree round (DV's among them) never shares a round with
-  // other sessions' (batchable false), and a drafter's round that keeps a
-  // state is never offered in place of the preferred.
+  // the next call.
+  // Where the controller holds plain decoding the better round at the session's
+  // own prices, the narrowest round of each drafter follows it (not preferred):
+  // a row of a round of several sessions costs a fraction of a round of its own.
+  // The first draft the session's rounds have not put to the test for
+  // kUnreadRounds rounds is rated by the drafter estimate where that says more
+  // than the moving average, in the narrowest round that holds it (shared_tokens).
+  // A tree round (DV's among them) never shares a round with other sessions'
+  // (batchable false), and a drafter's round that keeps a state is never
+  // offered in place of the preferred.
   void candidates(const std::vector<int32_t>& tokens, int in_flight, std::vector<RoundCandidate>* out);
   // Commits one of the candidates returned by candidates().
   void commit(const RoundChoice& choice, int in_flight);
@@ -172,10 +183,28 @@ class RoundChooser {
   // Whether a round may be looked up at this context: lookup is on and not
   // resting, and the controller would not run a drafter that keeps a state.
   bool looks_up(size_t context) const;
+  // The scheduler's other choices beside the controller's round `pref` of drafter pref_drafter (candidates()): the
+  // drafter's other rounds and plain decoding (an untried drafter's: its own alone), or, where plain decoding is
+  // the controller's round, the narrowest round of each drafter.
+  void alternates(size_t pref, int pref_drafter, bool untried, bool plain, std::vector<RoundCandidate>* out) const;
+  // The tokens round i is expected to give, as the scheduler's candidates rate it: the moving average's, but the
+  // narrowest round of its drafter that puts the drafter's first unread draft to the test by the drafter estimate
+  // from that draft on, where that says more.  A draft is unread once the session's rounds have not put it to the
+  // test for kUnreadRounds rounds in a row (unread_; with `plain`, plain decoding the controller's round, the first
+  // draft at once).  The scheduler gives a session the rounds its ratings earn, and a draft it does not give
+  // teaches nothing: by the moving average alone a draft that a few rejections rated low would stay there, the
+  // first one (the session left to plain decoding) as much as the second or the third (the session held to a
+  // narrower round than its text pays for).  The estimate is optimistic where it has seen little, so the draft is
+  // put to the test again, one round wider, and its average moves.  A tree and a drafter's round that keeps a
+  // state: the controller's rating.
+  double shared_tokens(size_t i, bool plain) const;
 
   SpecController spec_;
   LookupDrafter lookup_;
   std::vector<ConfidenceStopper> stoppers_;
+  // Per drafter: its narrowest round that may share a round of several sessions (-1: none; no tree, no round of a
+  // drafter that keeps a state).
+  std::vector<int> narrowest_;
   bool adaptive_on_ = false;
   const std::vector<int>* widths_ = nullptr;
   const std::vector<int>* drafters_ = nullptr;
@@ -191,6 +220,9 @@ class RoundChooser {
   // be looked up, as while a drafter that keeps a state drafts, it is cleared);
   // a rest clears it.
   bool lookup_mode_ = false;
+  // Per drafter and position: the rounds committed in a row that put no draft of the drafter's to the test there
+  // (plain decoding, a narrower round, another drafter's), up to kUnreadRounds.
+  std::vector<std::array<int, FLYX_MAX_ROWS>> unread_;
   size_t rests_until_ = 0;       // sequence length before which lookup proposes nothing
   // Wide lookup rounds (lookup widths past FLYX_MAX_ROWS - 1, as YASAKANI's wide copy passes): taken after
   // wide_need_ lookup rounds of FLYX_MAX_ROWS - 1 drafts in a row were accepted whole (full_runs_); every
