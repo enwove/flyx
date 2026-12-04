@@ -22,6 +22,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
 
 #include "core/plan/joint_fit.h"
@@ -117,7 +118,9 @@ struct RoundSample {
 // towards the prices themselves (cold 1, other 1) of one weight for both (0.3 of a sample at the larger part's size,
 // and 0.3 toward zero compute), so that a residual goes mostly to the part that dominates the rounds: rounds at a short
 // position teach the cold cost, rounds past the switch with copies hosted the other.  A compute below 0 is refitted at
-// 0, the costs within their bounds.
+// 0, the costs within their bounds.  Samples that all read the same priced bytes (one split and row count) cannot
+// separate their reads from their compute: the reads keep their prices and the remainder is compute, where it is not
+// below 0.
 struct RoundFit {
   double cold = 1, other = 1, compute_ms = 0;
 };
@@ -157,6 +160,9 @@ RequestCost request_cost(const JointShape& shape, const PlanPoint& p, const Requ
 // 0 where there are none.
 double expected_gain(const JointShape& shape, const PlanPoint& now, const PlanPoint& next, const RequestSpan* recent,
                      int n, const LinkModel& link, double ewma, double back_ms = 1e300);
+// The same with each request's gain priced by `gain(span)` (the prompt passes timed where they were: plan_estimate).
+double expected_gain(const RequestSpan* recent, int n, double ewma, double back_ms,
+                     const std::function<double(const RequestSpan&)>& gain);
 
 struct SwitchVerdict {
   bool go = false;

@@ -572,6 +572,33 @@ void test_long_prompt_host_reads() {
   CHECK(!measured_request_cost(req, permanent, span), "a width without a measured upper bound cannot beat the loan");
 }
 
+void test_measured_cost_of_other_requests() {
+  // The requests after this one are priced on the same timed passes (plan_estimate's horizon): each by its own prompt,
+  // not the one the loan request was built for.  The base's 512-row pass, 350 ms timed with no K/V in host memory.
+  PassTimes times;
+  times.add({512, 97, 350}, true);
+  LoanRequest req;
+  req.shape.experts = 128;
+  req.shape.topk = 8;
+  req.shape.moe_visits = 24;
+  req.shape.expert_bytes = 2000;
+  req.shape.kv_bytes = 1000;
+  req.base_point = {97, 1 << 20, 0, 1 << 20, 512};
+  req.from = 0;
+  req.to = 128000;  // the request the estimate is for
+  req.base_chunk = 512;
+  req.link.bytes_per_ms = 1'000'000;
+  req.pass_times = &times;
+  const RequestSpan four_k{0, 4096, 4096 + 64, 512, 1, 1.0}, follow_up{3072, 4096, 4096 + 64, 512, 1, 1.0};
+  const auto a = measured_request_cost(req, req.base_point, four_k);
+  const auto b = measured_request_cost(req, req.base_point, follow_up);
+  CHECK(a && std::fabs(a->prefill_ms - 8 * 350.0) < 1e-6,
+        "a 4,096-token request: eight 512-row passes at the timed 350 ms each");
+  CHECK(b && std::fabs(b->prefill_ms - 2 * 350.0) < 1e-6, "its follow-up reusing 3,072 tokens: two passes");
+  CHECK(a && std::fabs(a->decode_ms - request_cost(req.shape, req.base_point, four_k, req.link).decode_ms) < 1e-9,
+        "its decode as the link model prices the span's rounds");
+}
+
 }  // namespace
 
 int main() {
@@ -591,6 +618,7 @@ int main() {
   test_max_rows_cap();
   test_request_cost_after_return();
   test_long_prompt_host_reads();
+  test_measured_cost_of_other_requests();
   if (fails) {
     std::fprintf(stderr, "prefill_loan_test: %d failures\n", fails);
     return 1;

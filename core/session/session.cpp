@@ -49,6 +49,7 @@ bool Session::init(const plan::SessionPlan& requested, std::string* err, InitFai
     ~PendingAllocation() { --count; }
   } pending(e_->session_allocations_);
   admission_lock.unlock();
+  const double made_from = os::now_ms();
   if (const int rc = e_->api()->seq_new_in(e_->bmodel(), &plan.layout, &seq_); rc != 0) {
     release_leases(plan.size);
     const char* detail = e_->api()->last_error();
@@ -60,6 +61,7 @@ bool Session::init(const plan::SessionPlan& requested, std::string* err, InitFai
     }
     return refused("seq_new: " + seq_err);
   }
+  e_->note_sequence_made(os::now_ms() - made_from);
   if (hk_before) e_->observe_session_alloc(plan, *hk_before);
   plan_ = plan;
   seq_rows_ = rows;

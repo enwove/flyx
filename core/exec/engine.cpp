@@ -5469,6 +5469,7 @@ void Engine::setup_request_plans(const plan::KvTiers& tiers, int resident_expert
   if (dyn_.shape.moe_visits == 0 || dyn_.shape.experts <= 0) return off("no routed experts a round reads");
   dyn_.prefill_fixed_bytes = est.prefill_fixed_bytes;
   dyn_.prefill_row_bytes = est.prefill_row_bytes;
+  dyn_.session_row_bytes = est.session_row_bytes;
   dyn_.tiers = tiers;
   dyn_.experts = dyn_.load_experts = resident_experts >= 0 ? resident_experts : est.experts_per_layer;
   dyn_.high = std::min(dyn_.shape.experts, std::max(whole.experts_per_layer, dyn_.experts));
@@ -5520,10 +5521,11 @@ void Engine::setup_request_plans(const plan::KvTiers& tiers, int resident_expert
         (dyn_.link.bytes_per_ms > 0 ? dyn_.link.bytes_per_ms : plan::kDefaultLinkBytesPerMs) / 1e6;
     log::info("flyx: per-request plans on: %d of %d experts a layer resident, at most %d, link %.1f GB/s%s "
               "(policy: %.0f%% of a request and %.0fx the switch over %d requests); a plan leaves %d full-context "
-              "sessions %.2f GB",
+              "sessions %.2f GB, each %.1f KB more a pass row",
               dyn_.experts, dyn_.shape.experts, dyn_.high, rate_gb_s,
               dyn_.link.bytes_per_ms > 0 ? "" : " fallback", dyn_.policy.min_gain * 100, dyn_.policy.cost_factor,
-              dyn_.policy.horizon, dyn_.planned, double(dyn_.planned) * double(one.device) / 1e9);
+              dyn_.policy.horizon, dyn_.planned, double(dyn_.planned) * double(one.device) / 1e9,
+              dyn_.session_row_bytes / 1e3);
   }
 }
 

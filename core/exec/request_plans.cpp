@@ -497,9 +497,16 @@ void Engine::plan_update_session_room() {
 
 bool Engine::plan_candidate(const plan::SessionPlan& session, bool own_held, int experts, int rows,
                             plan::PlanPoint* point, plan::SessionPlan* placed, uint64_t* room_left, bool keep,
-                            bool reallocate) const {
+                            bool reallocate, int sized_rows) const {
   const auto now = plan_weights_at(dyn_.experts), w = plan_weights_at(experts);
   if (!now || !w) return false;
+  // A sequence for passes wider than its size was taken at holds their rows in its window rings and stagings: a 4,096-
+  // row plan on Inkling-2-Mini at 4K kept the 512-row session's bill, then found no room for its new sequence and was
+  // undone (1,128 expert pages there and back, a second of the prompt). The kept bill is the session's own; a
+  // placement anew or one sized again is seq_size's at the passes lowered now.
+  const int sized = keep && !reallocate && sized_rows > 0 ? sized_rows : prefill_chunk_;
+  const uint64_t row_growth = rows > sized ? uint64_t(rows - sized) * dyn_.session_row_bytes : 0;
+  const uint64_t full_growth = rows > prefill_chunk_ ? uint64_t(rows - prefill_chunk_) * dyn_.session_row_bytes : 0;
   // What a ledger does not hold for others: its budget less their leases, the session's own counted free where it
   // holds it. An unmetered device is handled separately from the host, where zero means no available bytes.
   auto room_of = [](const ResourceLedger& l, uint64_t own) {
@@ -543,6 +550,7 @@ bool Engine::plan_candidate(const plan::SessionPlan& session, bool own_held, int
   const int other_live = std::max(0, ledger_.reservations("session") - (own_held ? 1 : 0));
   const int vacant = std::max(0, other_planned - other_live);
   const auto& full = full_session_.size;
+  const uint64_t full_device = full.device + full_growth;
   const uint64_t full_pg = full.host - std::min(full.host, full.host_mapped);
   auto keep_room = [&](const ResourceLedger& ledger, uint64_t bill, uint64_t own, uint64_t& left) {
     if (dyn_.planned == 0) return true;
@@ -555,7 +563,7 @@ bool Engine::plan_candidate(const plan::SessionPlan& session, bool own_held, int
     // A move that takes room also leaves the current slot able to grow to the load's full layout.
     return grows < 0 || bill <= left;
   };
-  if ((ledger_.budget() && !keep_room(ledger_, full.device, session.size.device, room)) ||
+  if ((ledger_.budget() && !keep_room(ledger_, full_device, session.size.device, room)) ||
       !keep_room(host_ledger_, full.host, session.size.host, host) ||
       !keep_room(pageable_ledger_, full_pg, own_unmapped, host_pg)) return false;
   flyx_seq_layout l{};
@@ -564,11 +572,15 @@ bool Engine::plan_candidate(const plan::SessionPlan& session, bool own_held, int
     l = session.layout;
     sz = session.size;
     if (reallocate && api_->seq_size(bm_, &l, &sz) != 0) return false;
+    sz.device += row_growth;
     if (room < sz.device || host < sz.host || sz.host_mapped > sz.host || host_pg < sz.host - sz.host_mapped)
       return false;
-  } else if (!plan::place_in_room(api_, bm_, dyn_.tiers, budget_, room, host, &l, &sz, session.layout.max_ctx,
-                                  session.layout.strata_from, host_pg)) {
-    return false;
+  } else {
+    if (row_growth >= room ||
+        !plan::place_in_room(api_, bm_, dyn_.tiers, budget_, room - row_growth, host, &l, &sz, session.layout.max_ctx,
+                             session.layout.strata_from, host_pg))
+      return false;
+    sz.device += row_growth;
   }
   if (qsa_rounds(l) != qsa_rounds(session.layout)) return false;
   placed->layout = l;
@@ -627,16 +639,28 @@ Engine::PlanEstimate Engine::plan_estimate(const PlanQuery& q, const plan::Sessi
   std::deque<plan::RequestSpan> recent;
   int experts = 0;
   plan::JointShape shape;
+  const char* reply_from = "";
   {
     std::lock_guard<std::mutex> lock(plan_mu_);
     link = dyn_.link;
     recent = dyn_.recent;
     experts = dyn_.experts;
     shape = dyn_.shape;
-    const double output = dyn_.output_ewma > 0 ? dyn_.output_ewma : double(plan::kReplyGuess);
     span.reused = std::clamp(q.reused, 0, q.prompt);
     span.begin = q.prompt;
-    span.end = q.expected_length > 0 ? q.expected_length : q.prompt + int(output);
+    // The reply's length from what is known of it alone: the request's own max_new_tokens where it gives one, else
+    // the replies the recorded requests made (their EWMA), else none past its first token.  No length is assumed: a
+    // guessed 512-token reply priced a fresh server's first requests' decode at a length nothing said they had.
+    if (q.expected_length > 0) {
+      span.end = q.expected_length;
+      reply_from = "the request's max tokens";
+    } else if (dyn_.output_ewma > 0) {
+      span.end = q.prompt + int(std::lround(dyn_.output_ewma));
+      reply_from = "the recorded replies' EWMA";
+    } else {
+      span.end = q.prompt;
+      reply_from = "no reply length known: its first token alone";
+    }
     span.end = std::min(std::max(span.end, span.begin), session.layout.max_ctx);
     span.chunk = prefill_chunk_;
     span.rows = q.drafter == PlanQuery::Drafter::kOff ? 1 : std::max(1, int(std::lround(dyn_.rows)));
@@ -649,12 +673,6 @@ Engine::PlanEstimate Engine::plan_estimate(const PlanQuery& q, const plan::Sessi
   // passes as they are.  Each is a real placement (seq_size), so the grid keeps a boundary's cost to a few hundred.
   // Fewer experts past one whose session hosts no copy, reads every position below the switch on the GPU and has the
   // widest passes only read more cold experts.
-  e.current_cost = e.candidate_cost = plan::request_cost(shape, now, span, link);
-  double best_ms = e.current_cost.total();
-  int best = experts, best_rows = prefill_chunk_;
-  plan::PlanPoint best_point = now;
-  plan::SessionPlan best_session = session;
-  uint64_t best_room = 0;
   plan::PassTimes pass_times;
   plan::LoanRequest loan_request;
   plan::LoanChoice loan;
@@ -663,12 +681,37 @@ Engine::PlanEstimate Engine::plan_estimate(const PlanQuery& q, const plan::Sessi
                                        &pass_times);
     loan = plan::plan_prefill_loan(loan_request);
   }
+  // Every plan's prompt from the passes the load timed (time_loan_passes, then the recent requests'), at the bound a
+  // loan's is (measured_request_cost), where they price it: the plan as it is, each permanent one, a loan and the
+  // requests after this one on the same passes.  The link model's prompt (a pass's cold reads and fixed time) gave
+  // 4,096-row passes on Inkling-2-Mini at 4K a second of a 1.4 s request where the timed passes save 0.4 s: the plan
+  // moved for it (0.6 s), and its decode ran 28% slower after.  Without timed passes, the link model's.
+  bool timed = loan_request.pass_times && !loan_request.pass_times->empty();
+  auto price = [&](const plan::PlanPoint& p, const plan::RequestSpan& s) -> std::optional<plan::RequestCost> {
+    if (timed) return plan::measured_request_cost(loan_request, p, s);
+    return plan::request_cost(shape, p, s, link);
+  };
+  const auto stay = price(now, span);
+  if (!stay) timed = false, loan = {};  // its own passes not timed: none is (a loan's are wider)
+  e.current_cost = e.candidate_cost = stay ? *stay : plan::request_cost(shape, now, span, link);
+  if (opt_.verbose)
+    log::info("flyx: request plan for a %d-token prompt (%d reused), its reply priced at %d tokens (%s), %zu requests "
+              "recorded; where it is %.1f ms (prefill %.1f%s, decode %.1f)",
+              span.begin, span.reused, span.end - span.begin, reply_from, recent.size(), e.current_cost.total(),
+              e.current_cost.prefill_ms, timed ? " from the timed passes" : " by the link model",
+              e.current_cost.decode_ms);
+  double best_ms = e.current_cost.total();
+  int best = experts, best_rows = prefill_chunk_;
+  plan::PlanPoint best_point = now;
+  plan::SessionPlan best_session = session;
+  uint64_t best_room = 0;
   double best_score = loan.go ? plan::loan_request_ms(loan_request, loan, span) : best_ms;
   if (loan.go) {
     e.current_cost.prefill_ms = loan.loan_ms;
     if (opt_.verbose)
-      log::info("flyx: request plan loan at %d rows, restoring %d experts: %.1f ms (prefill and return %.1f, decode %.1f)",
-                loan.rows, experts, best_score, loan.loan_ms, e.current_cost.decode_ms);
+      log::info("flyx: request plan loan at %d rows, restoring %d experts: %.1f ms (prefill and return %.1f, decode "
+                "%.1f; a move placed anew remakes the sequence in %.1f ms)",
+                loan.rows, experts, best_score, loan.loan_ms, e.current_cost.decode_ms, link.relayout_ms);
   }
   bool keep_loan = loan.go;
   const auto from = plan_weights_at(experts);
@@ -694,7 +737,7 @@ Engine::PlanEstimate Engine::plan_estimate(const PlanQuery& q, const plan::Sessi
       for (const bool keep : {true, false}) {
         if (keep ? rows > seq_rows : continues && rows != seq_rows) continue;
         const bool same_place = keep || rows != seq_rows;  // placed anew at other rows: where it is
-        if (!plan_candidate(session, true, n, rows, &p, &placed, &room_left, same_place)) {
+        if (!plan_candidate(session, true, n, rows, &p, &placed, &room_left, same_place, false, seq_rows)) {
           if (opt_.verbose)
             log::info("flyx: request plan candidate %d experts, %d-row passes%s: does not fit", n, rows,
                       keep ? ", in place" : "");
@@ -709,17 +752,19 @@ Engine::PlanEstimate Engine::plan_estimate(const PlanQuery& q, const plan::Sessi
           continue;
         }
         if (n == experts && rows == prefill_chunk_) best_room = room_left;
-        const auto modeled = plan::request_cost(shape, p, span, link);
-        const double ms = modeled.total();
-        auto candidate_cost = modeled;
+        const auto priced = price(p, span);
+        if (!priced) {  // passes wider than the widest timed (each row of which cost no less than the narrower's)
+          if (opt_.verbose)
+            log::info("flyx: request plan candidate %s: its passes not timed", plan_text(p).c_str());
+          continue;
+        }
+        const plan::RequestCost candidate_cost = *priced;
+        const double ms = candidate_cost.total();
         double score = ms;
         if (loan.go) {
           // The loan is the executable baseline at this placement. Compare both alternatives with the same
           // overlap bound, including the host reads after the first timed pass.
           if (!moves) continue;
-          const auto measured = plan::measured_request_cost(loan_request, p, span);
-          if (!measured) continue;
-          candidate_cost = *measured;
           const auto to = plan_weights_at(n);
           const uint64_t pages = from && to ? std::max(from->first, to->first) - std::min(from->first, to->first) : 0;
           const bool in_place = p.device_positions == now.device_positions && p.hosted == now.hosted &&
@@ -727,7 +772,12 @@ Engine::PlanEstimate Engine::plan_estimate(const PlanQuery& q, const plan::Sessi
           const uint64_t state = in_place ? 0 : uint64_t(span.reused) * shape.kv_bytes;
           const auto move_link = priced_move(link, rows != prefill_chunk_, in_place);
           const double move = plan::switch_ms(pages, move_link, plan::page_way(experts, n), state);
-          score = candidate_cost.total() + move;
+          // The loan's price returns its experts before the reply. A plan holding fewer leaves them away after the
+          // request, for the next one to bring back or to decode without: priced at its way back, so both end at the
+          // load's split (Inkling-2-Mini at 128K kept 80 of 99 experts for 4,096-row passes, saving the loan's return
+          // and costing every later round 20% of its decode).
+          const double back = n < experts ? plan::switch_ms(pages, move_link, plan::page_way(n, experts), state) : 0;
+          score = candidate_cost.total() + move + back;
         }
         if (opt_.verbose)
           log::info("flyx: request plan candidate %s%s: %.1f ms (best %.1f ms)", plan_text(p).c_str(),
@@ -795,8 +845,12 @@ Engine::PlanEstimate Engine::plan_estimate(const PlanQuery& q, const plan::Sessi
   // The way back's pages go the other way (a shrink's back is a grow: each priced at its own way's rate).
   e.back_ms = moves ? plan::switch_ms(pages, move_link, plan::page_way(best, experts), state) : 0;
   if (moves) {
-    std::vector<plan::RequestSpan> past{span};  // requests like this one and the recent ones
-    past.insert(past.end(), recent.begin(), recent.end());
+    // The requests after this one as the recorded ones say (their EWMA, the newest first), none where none is
+    // recorded: a fresh engine's first request assumed three more like it, and a 4K prompt's 64-token reply moved to
+    // 95 of 103 experts for 2,048-row passes it alone did not repay (0.35 s gained, under three times its 0.26 s
+    // switch), every round after it 10-17% slower.  This request repays its switch alone or with what the recorded
+    // ones gain.
+    const std::vector<plan::RequestSpan> past(recent.begin(), recent.end());
     // A later request loses at most a move back where it can come back from the plan: one continuing this request's
     // state only in place where the plan widens the passes (its sequence holds the wider rows), the narrower passes
     // giving back the room the experts take again, less what a session's pool keeps of them (what it keeps now where
@@ -815,10 +869,16 @@ Engine::PlanEstimate Engine::plan_estimate(const PlanQuery& q, const plan::Sessi
       if (need > returned + best_room) back_ms = std::numeric_limits<double>::infinity();
     }
     e.back_ms = back_ms;
-    const double later = plan::expected_gain(shape, now, best_point, past.data(), int(past.size()), link,
-                                             dyn_.policy.ewma, back_ms);
+    // Each priced as this one is (one whose passes the timing does not reach: both plans by the link model).
+    e.later_ms = plan::expected_gain(past.data(), int(past.size()), dyn_.policy.ewma, back_ms,
+                                     [&](const plan::RequestSpan& s) {
+                                       const auto a = price(now, s), b = price(best_point, s);
+                                       if (a && b) return a->total() - b->total();
+                                       return plan::request_cost(shape, now, s, link).total() -
+                                              plan::request_cost(shape, best_point, s, link).total();
+                                     });
     e.switch_pays = plan::judge_switch(e.current_cost, e.candidate_cost, pages, plan::page_way(experts, best),
-                                       later, move_link, dyn_.policy, false, state)
+                                       e.later_ms, move_link, dyn_.policy, false, state)
                         .go;
   }
   return e;
@@ -1063,31 +1123,22 @@ bool Engine::plan_boundary(Session& s, const GenerateRequest& req, int reused, s
     return *note = "kept: the session's state (" + gb(est.state_bytes) + ") does not fit in the host memory free (" +
                    gb(host_room) + ")",
            false;
-  // The rule again with this request's own figures (plan_estimate's), the recent requests and the dwell.
+  // The rule again with this request's own figures (plan_estimate's: the recorded requests' gains, a later one the new
+  // plan would slow losing at most a move back, where it can come back) and the dwell.
   plan::LinkModel link;
-  std::vector<plan::RequestSpan> past;
   bool reverses = false;
   const int direction = est.experts > dyn_.experts ? 1 : est.experts < dyn_.experts ? -1 : 0;
   {
     std::lock_guard<std::mutex> lock(plan_mu_);
     link = dyn_.link;
-    past.assign(dyn_.recent.begin(), dyn_.recent.end());
     reverses = direction != 0 && direction == -dyn_.last_direction && dyn_.since_switch < dyn_.policy.dwell;
   }
   const plan::PlanPoint next{est.experts, est.device_positions, est.copies_host, est.strata_from, est.rows,
                              est.qsa_round, est.qsa_prompt, current.layout.max_ctx};
-  // Requests like this one and the recent ones, this one the newest; a later request the new plan would slow moves back
-  // at its own boundary: it loses a switch's time at most.
-  past.insert(past.begin(), est.span);
   const uint64_t pages = est.link_bytes - std::min(est.link_bytes, 2 * est.state_bytes);
-  // ... where it can come back (est.back_ms: none from wider passes a continued state cannot leave).
   const plan::LinkModel priced = priced_move(link, est.rows > 0 && est.rows != prefill_chunk_, est.in_place);
-  const double later = plan::expected_gain(
-      dyn_.shape, now, next, past.data(), int(past.size()), link, dyn_.policy.ewma,
-      est.back_ms > 0 ? est.back_ms
-                      : plan::switch_ms(pages, priced, plan::page_way(next.experts, now.experts), est.state_bytes));
   const plan::SwitchVerdict v = plan::judge_switch(est.current_cost, est.candidate_cost, pages,
-                                                   plan::page_way(now.experts, next.experts), later, priced,
+                                                   plan::page_way(now.experts, next.experts), est.later_ms, priced,
                                                    dyn_.policy, reverses, est.state_bytes);
   if (!v.go) return *note = "kept " + plan_text(now) + " over " + plan_text(next) + ": " + v.why, false;
   if (opt_.verbose) log::info("flyx: request plan decided in %.1f ms", os::now_ms() - decided);
@@ -1929,6 +1980,14 @@ void Engine::note_pass_time(int rows, double ms) {
   std::lock_guard<std::mutex> lock(plan_mu_);
   if (!dyn_.on || !dyn_.widths || dyn_.experts < 0) return;
   dyn_.pass_times.add({rows, dyn_.experts, ms}, /*at_load=*/false);
+}
+
+void Engine::note_sequence_made(double ms) {
+  if (!(ms >= 0)) return;
+  std::lock_guard<std::mutex> lock(plan_mu_);
+  // Before a move is measured its relayout was priced at nothing: an Inkling-2-Mini 128K session's sequence takes
+  // 0.37 s to make, and a permanent plan priced 0.56 s for a 1.04 s move won over the loan by its underpriced switch.
+  if (dyn_.first_relayout_ms < 0) dyn_.link.relayout_ms = ms;
 }
 
 bool Engine::can_time_loan_pass(const Session& s, int rows) const {

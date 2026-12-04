@@ -156,8 +156,22 @@ int main() {
     const plan::RoundSample slow[] = {{120, 20, 0}, {240, 40, 0}, {180, 30, 0}};
     const plan::RoundFit h = plan::fit_rounds(slow, 3);
     check(h.cold > 4 && h.cold <= 6.01, "cold reads at a sixth of the link's rate: about 6 (" + std::to_string(h.cold) + ")");
-    const plan::RoundSample wild[] = {{1e6, 1, 0}};
-    check(plan::fit_rounds(wild, 1).cold == plan::kColdMost, "bounded above");
+    const plan::RoundSample wild[] = {{1e6, 1, 0}, {2e6, 2, 0}};
+    check(plan::fit_rounds(wild, 2).cold == plan::kColdMost, "bounded above");
+    // Rounds at one split read the same priced bytes: their remainder cannot be told from compute, so the reads keep
+    // their prices (Inkling-2-Mini NVFP4 at 4K: 9.0 ms rounds beside 1.2 ms of priced cold reads, the backend's reads
+    // in place within 8% of the copy rate; the ridges made 3.2x of it).
+    const plan::RoundSample one_split[] = {{9.01, 1.22, 0}, {8.52, 1.22, 0}, {8.81, 1.22, 0}};
+    for (int n : {1, 3}) {
+      const plan::RoundFit o = plan::fit_rounds(one_split, n);
+      check(o.cold == 1 && o.other == 1 && o.compute_ms > 7.2 && o.compute_ms < 7.8,
+            "rounds at one split (" + std::to_string(n) + "): the reads at their price, the rest compute (cold " +
+                std::to_string(o.cold) + ", compute " + std::to_string(o.compute_ms) + " ms)");
+    }
+    // ... and rounds at a second split teach it, as before: the reads twice their price.
+    const plan::RoundSample two_splits[] = {{9.0, 1.0, 0}, {11.0, 2.0, 0}, {9.1, 1.0, 0}, {10.9, 2.0, 0}};
+    const plan::RoundFit t = plan::fit_rounds(two_splits, 4);
+    check(t.cold > 1.3, "rounds at two splits teach the cold cost (" + std::to_string(t.cold) + ")");
     // with the cost fitted, fewer experts cost a 4K request's decode six times what the bytes alone say
     plan::LinkModel costly = link;
     costly.cold_cost = 6;
