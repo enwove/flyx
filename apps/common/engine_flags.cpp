@@ -142,6 +142,11 @@ bool engine_flag(const std::string& a, const std::function<std::string()>& value
     eo->lora_file = value();
   } else if (a == "--mmproj") {
     eo->mmproj_file = value();
+  } else if (a == "--prefer") {
+    const std::string v = value();
+    if (v != "context" && v != "quality")
+      std::fprintf(stderr, "error: --prefer takes context or quality, not '%s'\n", v.c_str()), std::exit(2);
+    eo->prefer_quality = v == "quality";
   } else if (a == "--no-vision") {
     eo->vision = false;
   } else if (a == "--vision-offload") {
@@ -244,6 +249,9 @@ std::string engine_flags_help(int ctx) {
          "                       adapter_model.safetensors): its folder, or org/name[:FOLDER] on the Hub; run\n"
          "                       unmerged beside the model's linears\n"
          "  --mmproj F           multimodal vision projector GGUF (mmproj-*.gguf) beside the model file\n"
+         "  --prefer P           context | quality: the tier a Hub repository of .flyx tiers measured for this\n"
+         "                       card takes when the name says none (default context: the longest context; quality:\n"
+         "                       the finer quantization)\n"
          "  --no-vision          do not load a vision encoder even if a projector is available\n"
          "  --vision-offload     offload vision weights to an auto-deleted temp file on disk (0 VRAM, 0 locked RAM)\n"
          "  --vision-device D    disk | host | gpu | auto (default disk: 0 VRAM & 0 locked RAM, streamed via OS page\n"

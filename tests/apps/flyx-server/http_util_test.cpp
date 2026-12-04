@@ -73,6 +73,27 @@ void test_load_kv_gpu() {
   }
 }
 
+void test_load_prefer() {
+  using ojson = nlohmann::ordered_json;
+  flyx::EngineOptions cli;
+  cli.prefer_quality = true;  // flyx serve --prefer quality
+  auto prefer = [&](const ojson& j, std::string* err) {
+    ModelHost::Want w;
+    return want_from_json(j, cli, &w, err) ? int(w.eo.prefer_quality) : -1;
+  };
+  std::string err;
+  check(prefer({{"model", "m"}}, &err) == 1 && prefer({{"model", "m"}, {"prefer", nullptr}}, &err) == 1,
+        "prefer absent or null (a settings file from before it): the server's --prefer");
+  check(prefer({{"model", "m"}, {"prefer", "context"}}, &err) == 0 &&
+            prefer({{"model", "m"}, {"prefer", "quality"}}, &err) == 1,
+        "prefer \"context\" or \"quality\": that, whatever the server's");
+  for (const ojson& bad : {ojson("long"), ojson(true), ojson(1)}) {
+    err.clear();
+    check(prefer({{"model", "m"}, {"prefer", bad}}, &err) == -1 && err.find("\"prefer\"") != std::string::npos,
+          "prefer " + bad.dump() + " refused: " + err);
+  }
+}
+
 void test_chat_kwargs() {
   flyx::ChatOptions options;
   std::string err;
@@ -722,6 +743,7 @@ int main() {
   flyx::test::print_passes = true;
   test_read_whole();
   test_load_kv_gpu();
+  test_load_prefer();
   test_chat_kwargs();
   test_dns_rebinding_and_lan_hosts();
   test_forwarded_and_management_policy();

@@ -319,6 +319,8 @@ add_executable(model_source_test apps/common/model_source_test.cpp ${CMAKE_SOURC
 target_link_libraries(model_source_test PRIVATE flyx_core)
 add_executable(known_drafters_test apps/common/known_drafters_test.cpp ${CMAKE_SOURCE_DIR}/apps/common/model_source.cpp)
 target_link_libraries(known_drafters_test PRIVATE flyx_core)
+add_executable(pick_tier_test apps/common/pick_tier_test.cpp ${CMAKE_SOURCE_DIR}/apps/common/model_source.cpp)
+target_link_libraries(pick_tier_test PRIVATE flyx_core)
 add_executable(drafter_speeds_test apps/flyx-server/drafter_speeds_test.cpp ${CMAKE_SOURCE_DIR}/apps/flyx-server/drafter_speeds.cpp)
 target_link_libraries(drafter_speeds_test PRIVATE flyx_core)
 add_executable(hub_search_test apps/flyx-server/hub_search_test.cpp ${CMAKE_SOURCE_DIR}/apps/flyx-server/hub_search.cpp)
@@ -517,6 +519,8 @@ flyx_add_py_test(auto_dspark_fetch ${CMAKE_CURRENT_SOURCE_DIR}/apps/common/auto_
                  SKIP_RETURN_CODE 77 TIMEOUT 90)
 add_test(NAME known_drafters COMMAND known_drafters_test)
 set_tests_properties(known_drafters PROPERTIES ENVIRONMENT "HF_HUB_OFFLINE=1")  # no network
+# A repository's flyx-tiers.json choosing its .flyx tier for a card, a display on it or none, and the host's RAM.
+add_test(NAME pick_tier COMMAND pick_tier_test)
 add_test(NAME drafter_speeds COMMAND drafter_speeds_test)
 # GET /v1/hub/search's pages for a query: GGUF repositories and safetensors drafters paged together (a stand-in Hub).
 add_test(NAME hub_search COMMAND hub_search_test)

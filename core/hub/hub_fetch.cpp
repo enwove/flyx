@@ -10,6 +10,7 @@
 #include <cstring>
 #include <fstream>
 #include <mutex>
+#include <set>
 #include <thread>
 
 #include "core/hub/sha256.h"
@@ -236,6 +237,38 @@ struct BlobTransfer {
     digest = h.hex();
   }
 };
+
+// Whether the bytes at `p` hash to `sha256` (the Hub's, lowercase); false where they cannot be read or `stop` came.
+bool hashes_to(const fs::path& p, const std::string& sha256, const std::atomic<bool>* stop) {
+  std::ifstream in(p, std::ios::binary);
+  if (!in) return false;
+  Sha256 h;
+  std::vector<char> buf(size_t(8) << 20);
+  while (in.read(buf.data(), std::streamsize(buf.size())) || in.gcount() > 0) {
+    if (stop && stop->load()) return false;
+    h.update(buf.data(), size_t(in.gcount()));
+  }
+  return !in.bad() && h.hex() == sha256;
+}
+
+// A snapshot entry holding a file's bytes with no blob beside it (huggingface_hub moves the blob there where it can
+// make no link): where its SHA-256 is the Hub's, it becomes the blob, not fetched again.  Under the blob's lock the
+// entry is staged beside the blob (a hard link to it, else a copy), the staged file hashed and renamed to the blob:
+// what becomes the blob is what was hashed, whatever replaces the entry meanwhile.
+bool adopt(const fs::path& dst, const RepoFile& f, const fs::path& blob, const std::atomic<bool>* stop) {
+  std::error_code ec;
+  if (f.sha256.empty() || fs::is_symlink(dst, ec) || ec || !detail::has_size(dst, f.size)) return false;
+  const fs::path staged = fs::path(blob).concat(".flyx-adopt");
+  fs::remove(staged, ec);
+  ec.clear();
+  fs::create_hard_link(dst, staged, ec);
+  if (ec) ec.clear(), fs::copy_file(dst, staged, ec);
+  // Not a link (where the entry became one before it was linked, POSIX links the link): only a file is the blob.
+  const bool ok = !ec && !fs::is_symlink(staged, ec) && !ec && detail::has_size(staged, f.size) &&
+                  hashes_to(staged, detail::lower(f.sha256), stop) && (fs::rename(staged, blob, ec), !ec);
+  if (!ok) fs::remove(staged, ec);
+  return ok;
+}
 
 // One file into blobs/<id>: its pieces over several connections, each written where it belongs, the hash following
 // the pieces in order as they complete.
@@ -508,18 +541,30 @@ bool describe(const std::string& repo, const std::string& revision, Repo* out, s
           *err = repo + ": the Hub named no commit";
           return set_outcome(outcome, HubError::kBadAnswer);
         }
+        // Paths one file stands for on a case-insensitive file system: kept for offline, where the cache shows one.
+        r.aliased = detail::aliased_paths(r.files);
+        // fetch() keeps them before it places a file, or fails.  A snapshot of this commit already there is read
+        // offline with what this leaves: where it cannot be kept, the repository is refused, not left to be misread.
+        std::error_code ec;
+        if (!detail::write_aliased(r, allow_path) && fs::is_directory(to_path(snapshot_dir(r)), ec)) {
+          *err = repo + ": cannot keep beside the cache which of its paths are one name on a case-insensitive file "
+                        "system (" + from_path(detail::repo_dir(repo) / "flyx-aliased" / to_path(r.commit)) + ")";
+          return set_outcome(outcome, HubError::kNone);  // the cache's, not the Hub's
+        }
         *out = std::move(r);
         return true;
       }
       net = "the Hub answered " + std::to_string(status);
     }
   }
-  if (detail::from_cache(repo, r.revision, &r, allow_path)) {
+  std::string untrusted;
+  if (detail::from_cache(repo, r.revision, &r, allow_path, nullptr, &untrusted)) {
     *out = std::move(r);
     return true;
   }
-  *err = repo + ": " + (offline() ? std::string("not in the cache (") + cache_dir() + ") and HF_HUB_OFFLINE is set"
-                                  : "cannot reach the Hub (" + net + ") and not in the cache (" + cache_dir() + ")");
+  *err = !untrusted.empty() ? untrusted
+         : repo + ": " + (offline() ? std::string("not in the cache (") + cache_dir() + ") and HF_HUB_OFFLINE is set"
+                                    : "cannot reach the Hub (" + net + ") and not in the cache (" + cache_dir() + ")");
   if (last_status == 429) return set_outcome(outcome, HubError::kRateLimited, sanitize_retry_after(retry_after));
   return set_outcome(outcome, HubError::kUnreachable);
 }
@@ -779,26 +824,45 @@ bool fetch(const Repo& r, const std::vector<RepoFile>& files, std::vector<std::s
   Meter meter;
   meter.fn = progress;
   std::vector<Missing> missing;
+  std::set<std::string> aliased;  // the names a case-insensitive file system gives r.aliased
+  for (const std::string& p : r.aliased) aliased.insert(detail::fs_key(p));
+  // A snapshot entry that is this revision's file. From the Hub's listing it is the file's blob (a link to it, a hard
+  // link): a length alone does not tell it from another of the same length that a case-insensitive file system's own
+  // folding (Unicode's, which fs_key leaves alone) placed under its name.  From the cache, where nothing tells a
+  // file's id, its length.
+  const auto placed = [&](const fs::path& dst, const RepoFile& f, const fs::path& blob) {
+    if (!detail::has_size(dst, f.size)) return false;
+    std::error_code ec;
+    return r.from_cache || (fs::equivalent(dst, blob, ec) && !ec);
+  };
   for (const RepoFile& f : files) {
     if (!detail::safe_path(f.path)) return paths->clear(), *err = r.id + ": unsafe file path: " + f.path, false;
+    // One snapshot entry for both on a case-insensitive file system: either's bytes could be the other's.
+    if (aliased.count(detail::fs_key(f.path)))
+      return paths->clear(),
+             *err = r.id + ": " + f.path + " is the same name as another of its files on a case-insensitive file "
+                                           "system (case, trailing spaces or dots): neither is served",
+             false;
     const fs::path dst = snap / to_path(f.path);
     for (fs::path p = dst; !p.empty() && p != snap; p = p.parent_path())
       if (!check_allow(p)) return false;
     paths->push_back(from_path(dst));
     meter.total += f.size;
-    if (detail::has_size(dst, f.size)) {
+    const std::string id = f.sha256.empty() ? f.blob_id : detail::lower(f.sha256);
+    if (!r.from_cache && !detail::hex_id(id))
+      return paths->clear(), *err = r.id + ": " + f.path + " has no id on the Hub", false;
+    const fs::path blob = r.from_cache ? fs::path() : blobs / id;
+    if (!r.from_cache && !check_allow(blob)) return false;
+    if (placed(dst, f, blob)) {
       meter.done += f.size;
       meter.file = f.path;
       continue;
     }
     if (r.from_cache)
       return paths->clear(), *err = r.id + ": " + f.path + " is not in the cache, and the Hub is not reached", false;
-    const std::string id = f.sha256.empty() ? f.blob_id : detail::lower(f.sha256);
-    if (!detail::hex_id(id)) return paths->clear(), *err = r.id + ": " + f.path + " has no id on the Hub", false;
-    const fs::path blob = blobs / id;
     const PartialBlob partial(blob, f.size);
-    if (!check_allow(blob) || !check_allow(to_path(from_path(blob) + ".flyx-lock")) ||
-        !check_allow(partial.data) || !check_allow(partial.map))
+    if (!check_allow(to_path(from_path(blob) + ".flyx-lock")) || !check_allow(fs::path(blob).concat(".flyx-adopt")) ||
+        !check_allow(fs::path(blob).concat(".flyx-copy")) || !check_allow(partial.data) || !check_allow(partial.map))
       return false;
     missing.push_back({&f, blob});
   }
@@ -807,18 +871,50 @@ bool fetch(const Repo& r, const std::vector<RepoFile>& files, std::vector<std::s
     fs::create_directories(blobs, ec);
     if (ec) return paths->clear(), *err = from_path(blobs) + ": " + ec.message(), false;
   }
+  // The Hub's names that are one on a case-insensitive file system, kept before a file of this revision is placed:
+  // offline, where the cache shows one of them, they are refused too.
+  if (!r.from_cache && !detail::write_aliased(r, allow_path))
+    return paths->clear(),
+           *err = r.id + ": cannot keep beside the cache which of its paths are one name on a case-insensitive file "
+                         "system (" + from_path(repo_root / "flyx-aliased" / r.commit) + ")",
+           false;
   bool checked_space = false;
   for (const auto& [f, blob] : missing) {
     os::FileLock lock(from_path(blob) + ".flyx-lock");
     if (!lock_blob(lock, stop, err)) return false;
     meter.file = f->path;
     const auto dst = snap / to_path(f->path);
-    if (detail::has_size(dst, f->size)) {  // the owner already placed this revision's file
+    if (placed(dst, *f, blob)) {  // the owner already placed this revision's file
       meter.done += f->size;
       continue;
     }
-    if (detail::has_size(blob, f->size)) meter.done += f->size;
-    else {
+    // An entry that is no link beside a blob of its length (a copy place() made where it could make no link, or
+    // either damaged since): served where its bytes are the file's (its SHA-256 the Hub's; with none, the blob's
+    // bytes), else replaced only from a blob that is the file's (with no SHA-256, none is: fetched again, the new
+    // blob renamed over the old), never by length alone.
+    bool entry_wrong = false, blob_wrong = false;
+    if (detail::has_size(blob, f->size)) {
+      std::error_code ec;
+      const std::string sha = detail::lower(f->sha256);
+      const bool entry = !fs::is_symlink(dst, ec) && !ec && detail::has_size(dst, f->size);
+      const bool entry_ok = entry && (sha.empty() ? detail::same_contents(dst, blob, f->size)
+                                                  : hashes_to(dst, sha, stop));
+      if (stop && stop->load()) return *err = "stopped", false;
+      if (entry_ok) {
+        meter.done += f->size;
+        continue;
+      }
+      entry_wrong = entry;
+      blob_wrong = entry && (sha.empty() || !hashes_to(blob, sha, stop));
+      if (stop && stop->load()) return *err = "stopped", false;
+      if (blob_wrong && !sha.empty()) fs::remove(blob, ec);  // not the file's: its room counted as the fetch's
+    }
+    if (!blob_wrong && detail::has_size(blob, f->size)) meter.done += f->size;
+    else if (!entry_wrong && adopt(dst, *f, blob, stop)) {  // its blob now: nothing to place
+      meter.done += f->size;
+      continue;
+    } else {
+      if (stop && stop->load()) return *err = "stopped", false;  // adopt() stopped
       if (!checked_space) {
         if (!has_room(r, blobs, missing, err)) return false;
         checked_space = true;
