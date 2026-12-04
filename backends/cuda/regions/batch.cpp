@@ -442,10 +442,6 @@ bool rows_node(const flyx_node& n) {
 }
 
 void run_batch(const BatchPass& bp, BatchPart part) {
-  // Multi-stream HC models are serialized in launch_batch (runtime/runner.cpp) because slice() does not offset
-  // per-sequence hc_wide/hc_norm buffers; fail loudly if that invariant is ever relaxed without updating slice().
-  if (bp.seq[0].s->m->need.hc_streams > 0)
-    throw std::runtime_error("run_batch: hyper-connection models must be serialized by launch_batch");
   // The round's parts (BatchPart): what each sequence launches ahead of the rows, the rows' pass, what each launches
   // after it; a whole round runs the three as its nodes come.
   const bool before = part == kBatchRound || part == kBatchBefore;
@@ -528,7 +524,9 @@ void run_batch(const BatchPass& bp, BatchPart part) {
       continue;
     }
     shared.before(n, b);
+    shared.before_hc(p0, k);
     if (shared.bank_node(n, b)) continue;
+    if (shared.hc_node(n, b, fused)) continue;  // (a stack of hyper-connections: its blocks on every row)
     if (n.kind == FLYX_NODE_RUN) {
       if (const auto* e = std::get_if<EmbedBlock>(b)) {
         embed_rows(bp, *e, before, true);

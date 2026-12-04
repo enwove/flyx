@@ -165,6 +165,12 @@ void seq_tables(BatchRounds& B, BatchPass* bp);
 // read once a group), each sequence's attention and draft steps its own, and gives every sequence the drafts its own
 // node drafts.  context: DSpark's context node on every row at once (its mixes, norms and K/V projections; each
 // sequence's rows into its own ring and caches), false for any other node.
+// A stack of hyper-connections (regions/batch_hc.cpp; each does nothing, and says false, for any other stack):
+// before_hc: forward_nodes' steps ahead of node k of the round's plan p (a scatter left for the next mix lands
+// unless the node is that mix, a body's staged rows are gone unless the node is that body, the node is told the
+// block after it); hc_node: a mix, scatter, expand or collapse, a gated delta net, an attention, a PLE block or a
+// dense MLP on every row of the round (false for any other node: the embedding, the routed experts and the head are
+// run_batch's own).
 struct SharedRows {
   explicit SharedRows(const BatchPass& bp);
   SharedRows(const SharedRows&) = delete;
@@ -174,6 +180,8 @@ struct SharedRows {
   bool drafts(size_t i);
   void draft();
   bool context(const flyx_node& n, const Block* b);
+  void before_hc(const flyx_plan* p, size_t k);
+  bool hc_node(const flyx_node& n, const Block* b, bool fused);
   ResState res{};
   Pass all;
 
@@ -181,6 +189,7 @@ struct SharedRows {
   const BatchPass& bp_;
   const DSparkBlock* dspark_ = nullptr;
   std::vector<size_t> drafting_;
+  bool hc_ = false;  // the round's stack has hyper-connections
 };
 void dspark_draft(flyx_seq* s, const DSparkBlock& b, int width, const Launch& L, bool fused = false, int start = 0,
                   int total_width = -1);

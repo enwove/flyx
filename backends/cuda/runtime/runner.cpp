@@ -2441,6 +2441,12 @@ RowView slice(const RowView& v, const flyx_bmodel* m, int first) {
   if (s.b.mx) s.b.mx += r * H;
   if (s.b.mhn) s.b.mhn += r * H;
   if (s.b.lora) s.b.lora += r * size_t(n.lora);
+  if (s.b.hc_wide) {  // a stack of hyper-connections: its wide residual, the mixes' norms and injections
+    const size_t W = size_t(n.hc_streams) * H;
+    s.b.hc_wide += r * W;
+    s.b.hc_norm += r * W;
+    s.b.hc_inject += r * size_t(n.hc_streams);
+  }
   s.logits += r * size_t(m->vocab);
   return s;
 }

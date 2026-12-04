@@ -142,4 +142,38 @@ void ple_convolve_seqs(const Pass& ps, const PleBlock& b) {
   }
 }
 
+void SharedRows::before_hc(const flyx_plan* p, size_t k) {
+  if (!hc_) return;
+  // forward_nodes' steps ahead of a node: a scatter left for the next mix lands unless this node is that mix, the
+  // rows a mix staged for its body are gone unless this node is that body, and a node knows the block after it.
+  const flyx_node& n = p->nodes[k];
+  const Block* b = p->block[k];
+  const bool run = n.kind == FLYX_NODE_RUN && b;
+  const auto* hc = run ? std::get_if<HcBlock>(b) : nullptr;
+  const bool takes_scatter =
+      hc && !generic_impl(p->impl[k]) && (hc->phase == FLYX_HC_MIX || hc->phase == FLYX_HC_COLLAPSE);
+  if (!takes_scatter) flush_pending_hc_scatter(all);
+  const bool takes_staged = run && (std::holds_alternative<GdnBlock>(*b) || std::holds_alternative<AttnBlock>(*b) ||
+                                    std::holds_alternative<MlpBlock>(*b) || std::holds_alternative<MoeBlock>(*b));
+  if (!takes_staged) {
+    res.x_staged = false;
+    res.x_staged_moe_q8 = false;
+  }
+  const bool next_run = k + 1 < p->nodes.size() && p->nodes[k + 1].kind == FLYX_NODE_RUN && p->block[k + 1];
+  all.next_block = next_run ? p->block[k + 1] : nullptr;
+  all.next_fused = next_run && !generic_impl(p->impl[k + 1]);
+  all.next_moe = next_run ? std::get_if<MoeBlock>(p->block[k + 1]) : nullptr;
+}
+
+bool SharedRows::hc_node(const flyx_node& n, const Block* b, bool fused) {
+  if (!hc_ || n.kind != FLYX_NODE_RUN || !b) return false;
+  if (const auto* hc = std::get_if<HcBlock>(b)) hc_layer(all, *hc, fused);
+  else if (const auto* p = std::get_if<PleBlock>(b)) ple_layer(all, *p);
+  else if (const auto* g = std::get_if<GdnBlock>(b)) gdn_layer(all, *g, fused);
+  else if (const auto* a = std::get_if<AttnBlock>(b)) attn_layer(all, *a, fused);
+  else if (const auto* f = std::get_if<MlpBlock>(b)) mlp_layer(all, *f, fused);
+  else return false;  // (the embedding, the routed experts and the head: run_batch's own)
+  return true;
+}
+
 }  // namespace flyx::cuda

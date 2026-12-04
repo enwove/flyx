@@ -378,7 +378,8 @@ SharedRows::SharedRows(const BatchPass& bp) : all(bp.seq[0]), bp_(bp) {
   all.strata = kStrataNone;
   all.batch = &bp;
   res.x_cur = bp.v.b.x;
-  if (bp.seq[0].s->m->need.max_bank > 0) all.res = &res;
+  hc_ = bp.seq[0].s->m->need.hc_streams > 0;
+  if (bp.seq[0].s->m->need.max_bank > 0 || hc_) all.res = &res;
 }
 
 void SharedRows::before(const flyx_node& n, const Block* b) {
