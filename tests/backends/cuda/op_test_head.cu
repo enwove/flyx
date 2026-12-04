@@ -354,6 +354,21 @@ void test_draft_pick(int V, int K, bool plant, bool pick) {
     }
     std::printf("  %-4s %-48s\n", exact_same ? "ok" : "FAIL", "rough scores, exact_1row (2..5 rows): 1-row bits");
     g_fail += !exact_same;
+
+    // gemm_sign_rough_rows: a launch of one row gives it the bits it has among the five (bf16 activations, tensor
+    // cores), which are not those of gemm_sign_rough's launch of one row.
+    std::vector<uint32_t> many(size_t(rows) * V), alone(V);
+    gemm_sign_rough(dx, K, h, V, K, rough, V, rows, TL);
+    CK(cudaMemcpy(many.data(), rough, many.size() * 4, cudaMemcpyDeviceToHost));
+    bool one_same = true;
+    for (int r = 0; r < rows; ++r) {
+      gemm_sign_rough_rows(dx + size_t(r) * K, K, h, V, K, rough, V, 1, TL);
+      CK(cudaMemcpy(alone.data(), rough, alone.size() * 4, cudaMemcpyDeviceToHost));
+      one_same = one_same && std::equal(alone.begin(), alone.end(), many.begin() + size_t(r) * V);
+    }
+    one_same = one_same && !std::equal(alone.begin(), alone.end(), ref_bits.begin() + size_t(rows - 1) * V);
+    std::printf("  %-4s %-48s\n", one_same ? "ok" : "FAIL", "gemm_sign_rough_rows, one row: its bits among 5 rows");
+    g_fail += !one_same;
   }
   if (!pick) return;
   int* di = dev<int>(size_t(rows) * k);

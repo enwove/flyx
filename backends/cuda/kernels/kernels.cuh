@@ -882,8 +882,14 @@ __host__ __device__ inline size_t sign_scale_at(int n, int g, int K) {
 }
 size_t sign_head_bytes(int N, int K);  // bits and scales
 void make_sign_head(const bf16* W, int N, int K, SignHead* h, cudaStream_t st);
+// One row: float32 activations on CUDA cores; two rows and more: bf16 activations on tensor cores, a row's bits the
+// same at any count; exact_1row: each of several rows the bits of a launch of its own (one row's).
 void gemm_sign_rough(const float* x, int ldx, const SignHead& h, int N, int K, float* y, int ldy, int rows,
                      const Launch& L, bool exact_1row = false);
+// The rows as a launch of two and more scores them (bf16 activations on tensor cores), a launch of one row too: a
+// row has the bits it has among several, whatever rows run with it.
+void gemm_sign_rough_rows(const float* x, int ldx, const SignHead& h, int N, int K, float* y, int ldy, int rows,
+                          const Launch& L);
 // y[r][n] += rough(x[r], h)[n] + (bias ? bias[n] : 0) for r < rows (x ldx apart, y ldy apart), L2-caching h for small
 // tables reused across steps: each row the bits of a launch of its own, whatever rows run with it.
 void gemm_sign_rough_add(const float* x, int ldx, const SignHead& h, const float* bias, int N, int K, float* y,

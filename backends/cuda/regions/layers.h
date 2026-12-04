@@ -226,8 +226,7 @@ void dspark_draft(flyx_seq* s, const DSparkBlock& b, int width, const Launch& L,
                   int total_width = -1);
 // The sequences whose DSpark draft steps run together, a launch of each of a step's kernels for all of them (one
 // sequence: its own draft; a group of a round of several: regions/batch_rel.cpp), and where their steps' state lies,
-// a row a sequence.  Their order: the sequences of one draft, then those of more, the most drafts first, so that
-// the sequences of a step are consecutive ones.
+// a row a sequence.  Their order: the most drafts first, so that the sequences of a step are the first ones.
 struct DSparkSteps {
   int n = 0;
   flyx_seq* seq[kDraftGroupSeqs]{};
@@ -242,9 +241,9 @@ struct DSparkSteps {
 };
 // DSpark's draft steps from `start` of sequences whose block has run.  Step 0's rows of the block's normed rows hn
 // (hidden apart) and of the head's scores of them (ld apart) are the sequences' in their order; a later step's
-// follow the step's before it, a row for each sequence that has the step: one sequence's step i is row i (the rows
-// dspark_draft keeps in the sequence's own buffers).  Each sequence gets its draft of every step, its confidence
-// and margin, what its steps alone give it.
+// follow the step's before it, a row for each sequence that has the step, in their order: one sequence's step i is
+// row i (the rows dspark_draft keeps in the sequence's own buffers).  Each sequence gets its draft of every step,
+// its confidence and margin, what its steps alone give it.
 void dspark_draft_steps(const DSparkBlock& b, const DSparkSteps& g, int start, const float* hn, float* scores,
                         const Launch& L);
 void dspark_context(const Pass& ps, const DSparkBlock& b, bool fused = false);

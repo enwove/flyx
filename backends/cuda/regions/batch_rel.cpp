@@ -197,27 +197,25 @@ namespace {
 // (dspark_prep_block_seqs), rotary and the K/V of the block rows (dspark_attn_prep_seqs), the attention over each
 // one's drafter cache (dspark_block_attention_seqs), and the draft steps (dspark_draft_steps: a step's kernels for
 // the sequences that have the step; the steps' state in the batch's rows from `seq_row`, a row a sequence).
-// The projections give a row the same bits whatever rows run with it, the 1-bit head scores a sequence of one draft
-// as its own one-row launch does (exact_1row; two rows and more score alike at any count), and the kernels of
-// several sequences give a sequence's rows what its own launches give them, so every sequence drafts what
-// dspark_draft drafts for it.  Every launch of the group is on `st`, and writes only what its members own or the
-// group's rows of the batch (the first one's draft buffers, logits, attention partials and scratch; each one's
-// drafter cache and drafts; the batch's rows of these sequences): two groups, of other sequences each, run side by
-// side on two streams (rel_draft).
+// The projections and the 1-bit head give a row the same bits whatever rows run with it (gemm_sign_rough_rows:
+// dspark_draft scores a sequence's one draft as a row among several), and the kernels of several sequences give a
+// sequence's rows what its own launches give them, so every sequence drafts what dspark_draft drafts for it.  Every
+// launch of the group is on `st`, and writes only what its members own or the group's rows of the batch (the first
+// one's draft buffers, logits, attention partials and scratch; each one's drafter cache and drafts; the batch's rows
+// of these sequences): two groups, of other sequences each, run side by side on two streams (rel_draft).
 void dspark_draft_group(const BatchPass& bp, const DSparkBlock& b, const size_t* members, int n, bool fused,
                         cudaStream_t st, int seq_row) {
-  // The group's order (dspark_draft_steps'): the sequences of one draft, then those of more, the most drafts first;
-  // their block rows one after the other in that order.
+  // The group's order (dspark_draft_steps'): the most drafts first; the sequences' block rows one after the other in
+  // that order.
   flyx_seq* seq[kDraftGroupSeqs];
-  int first[kDraftGroupSeqs], rows[kDraftGroupSeqs], R = 0, ones = 0;
+  int first[kDraftGroupSeqs], rows[kDraftGroupSeqs], R = 0;
   {
     int order[kDraftGroupSeqs], width[kDraftGroupSeqs];
-    for (int j = 0; j < n; ++j) width[j] = std::min(b.block, bp.seq[members[j]].p->nodes[0].arg0 + 1) - 1;
-    for (int j = 0; j < n; ++j)
-      if (width[j] == 1) order[ones++] = j;
-    for (int j = 0, at = ones; j < n; ++j)
-      if (width[j] != 1) order[at++] = j;
-    std::stable_sort(order + ones, order + n, [&](int x, int y) { return width[x] > width[y]; });
+    for (int j = 0; j < n; ++j) {
+      width[j] = std::min(b.block, bp.seq[members[j]].p->nodes[0].arg0 + 1) - 1;
+      order[j] = j;
+    }
+    std::stable_sort(order, order + n, [&](int x, int y) { return width[x] > width[y]; });
     for (int u = 0; u < n; ++u) {
       seq[u] = bp.seq[members[order[u]]].s;
       rows[u] = width[order[u]] + 1;
@@ -234,11 +232,10 @@ void dspark_draft_group(const BatchPass& bp, const DSparkBlock& b, const size_t*
   Launch L = rows_of(g).L;  // the group's projections and steps: the first sequence's scratch, on the group's stream
   L.st = st;
   // The drafts' rows among the block's, a step after the other (dspark_draft_steps' rows of the normed rows and of
-  // the head's scores): step 0's first, the sequences of one draft ahead of the others (the head scores the two
-  // sets apart).
+  // the head's scores): step 0's first.
   int drafted[kDraftGroupRows], drafts = 0;
   for (int step = 0; step < b.block - 1; ++step)
-    for (int u = step == 0 ? 0 : ones; u < n && rows[u] - 1 > step; ++u) drafted[drafts++] = first[u] + 1 + step;
+    for (int u = 0; u < n && rows[u] - 1 > step; ++u) drafted[drafts++] = first[u] + 1 + step;
   // The batch's rows of these sequences: each one's anchor and its embedding, and its steps' state.
   const BatchDSpark& d = m->batch->dspark;
   DSparkSteps steps{};
@@ -305,10 +302,7 @@ void dspark_draft_group(const BatchPass& bp, const DSparkBlock& b, const size_t*
     }
   }
   rmsnorm_rows(g->ds_x, H, drafted, b.norm.w, b.norm.offset, b.norm.eps, g->ds_hn, H, drafts, H, st);
-  if (ones > 0) gemm_sign_rough(g->ds_hn, H, head.coarse, V, H, g->logits, ld, ones, L, ones > 1);
-  if (drafts > ones)
-    gemm_sign_rough(g->ds_hn + size_t(ones) * H, H, head.coarse, V, H, g->logits + size_t(ones) * ld, ld,
-                    drafts - ones, L);
+  gemm_sign_rough_rows(g->ds_hn, H, head.coarse, V, H, g->logits, ld, drafts, L);
   dspark_draft_steps(b, steps, 0, g->ds_hn, g->logits, L);
 }
 

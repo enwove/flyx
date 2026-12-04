@@ -880,6 +880,11 @@ void gemm_sign_rough(const float* x, int ldx, const SignHead& h, int N, int K, f
     }
     return;
   }
+  gemm_sign_rough_rows(x, ldx, h, N, K, y, ldy, rows, L);
+}
+
+void gemm_sign_rough_rows(const float* x, int ldx, const SignHead& h, int N, int K, float* y, int ldy, int rows,
+                          const Launch& L) {
   bf16* xh = scratch(L).plane(0, rows, K, "a 1-bit draft head GEMM");  // the rows in bf16: the high plane's
   rows_to_bf16(x, ldx, rows, K, xh, L.st);
   // 64 columns a block: each warp reuses its activations for 64 columns (8 tiles of 8; one tile: 15 rows took 2.6x
