@@ -5727,7 +5727,7 @@ void shortconv_pass_seqs(const RelSeq* seqs, const RelSeq* dev, int rows, const 
                          int ch_off, int ch_total, int C, int conv, int n_heads, float* out, int ldo, cudaStream_t st,
                          bool accumulate, const float* res_src) {
   if (conv < 2 || conv > kMaxShortConv) throw std::invalid_argument("shortconv_pass_seqs: conv out of range");
-  if (!seqs || !dev || rows < 1 || rows > FLYX_MAX_ROWS)
+  if (!seqs || !dev || rows < 1 || rows > FLYX_MAX_WIDE_ROWS)
     throw std::invalid_argument("shortconv_pass_seqs: a round's rows, with their table");
   if (C <= 0) return;
   for (int r = 0; r < rows; ++r) {  // every row of a sequence names it, and it has a window
@@ -5835,7 +5835,7 @@ void shortconv_res_mix_norm_seqs(const RelSeq* seqs, const RelSeq* dev, int rows
                                  int n_queries, float* mix_out, SublayerNorm norm_mode, const float* norm_w,
                                  float norm_offset, float norm_eps, float* norm_y, int ldy, const MoeScratch* msc,
                                  bool moe_mins, int H, const Launch& L) {
-  if (!seqs || !dev || rows < 1 || rows > FLYX_MAX_ROWS)
+  if (!seqs || !dev || rows < 1 || rows > FLYX_MAX_WIDE_ROWS)
     throw std::invalid_argument("shortconv_res_mix_norm_seqs: a round's rows, with their table");
   // Every row of a sequence names it; it has its parameters and a window, and reads another window than it writes.
   for (int r = 0; r < rows; ++r) {

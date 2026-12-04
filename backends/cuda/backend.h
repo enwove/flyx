@@ -782,11 +782,15 @@ struct BatchRounds {
   BatchDFlash dflash{};     // allocated only when the model has a DFlashBlock with 2 * block <= FLYX_MAX_ROWS
   BatchDSpark dspark{};     // allocated only when the model has a DSparkBlock and its rounds the tables below
   // A stack of relative-position attention (regions/batch_rel.cpp): the round's tables on the device, seq_entries
-  // RelSeq (FLYX_MAX_ROWS a ShortConv state: a row's sequence in that state's launches), written for each round from
+  // RelSeq (seq_rows a ShortConv state: a row's sequence in that state's launches), written for each round from
   // one of kSeqSlots page-locked copies in turn; seq_ev: a slot's last upload has run.  Null: none.
+  // seq_rows: the most rows such a round takes, every sequence's together: the rows a sequence's own buffers and
+  // logits hold where the stack's fused layers take them (alloc_batch), since the round's rows lie in its lead
+  // sequence's.
   static constexpr int kSeqSlots = 4;
   RelSeq *seq_dev = nullptr, *seq_host = nullptr;
   size_t seq_entries = 0;
+  int seq_rows = FLYX_MAX_ROWS;
   unsigned seq_slot = 0;
   cudaEvent_t seq_ev[kSeqSlots]{};
   // What picks the kernels of the round's attention launches, a value a relative attention block (seq_tables writes
@@ -2324,8 +2328,10 @@ struct BatchPass {
   RowView v;               // all the rows
   int rows = 0;
   bool cert = false;       // every sequence chooses with the certified head
-  // A stack of relative-position attention: this round's tables (seq_tables), the host's copy and the device's.
+  // A stack of relative-position attention: this round's tables (seq_tables), the host's copy and the device's,
+  // seq_rows entries a ShortConv state (BatchRounds::seq_rows).
   const RelSeq *seqs = nullptr, *seqs_dev = nullptr;
+  int seq_rows = FLYX_MAX_ROWS;
   // run_batch says so: a kernel on a sequence's own state ran a launch a sequence (the generic layers; caches one
   // launch does not take together) where the round's tables give one launch for every sequence's rows.
   mutable bool by_sequence = false;

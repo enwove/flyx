@@ -44,7 +44,9 @@ bool takes_pending(const flyx_node& n, const Block* b) {
 }
 
 // A round's table for ShortConv state `sconv` (a block's visit), an entry a row.
-const RelSeq* table_of(const RelSeq* tables, int sconv) { return tables + size_t(sconv) * FLYX_MAX_ROWS; }
+const RelSeq* table_of(const BatchPass& bp, const RelSeq* tables, int sconv) {
+  return tables + size_t(sconv) * size_t(bp.seq_rows);
+}
 
 }  // namespace
 
@@ -60,8 +62,9 @@ void seq_tables(BatchRounds& B, BatchPass* bp) {
   // Every ShortConv state's table: each sequence's window and replay there, for whichever block's convolution runs
   // through it; the state of a relative attention block also the cache that block's rows go to.  A launch takes the
   // state's strides and channels from the first sequence for all of them (shortconv_seqs, rel_attn_seqs).
+  const size_t stride = size_t(B.seq_rows);  // a state's entries
   for (size_t state = 0; state < m->states.sconv.size(); ++state) {
-    RelSeq* t = host + state * FLYX_MAX_ROWS;
+    RelSeq* t = host + state * stride;
     const RoundConv c0 = round_conv(bp->seq[0], int(state));
     for (size_t i = 0; i < bp->seq.size(); ++i) {
       const Pass& q = bp->seq[i];
@@ -75,7 +78,7 @@ void seq_tables(BatchRounds& B, BatchPass* bp) {
   for (const Block& blk : m->blocks) {
     const auto* a = std::get_if<RelAttnBlock>(&blk);
     if (!a) continue;
-    RelSeq* t = host + size_t(a->sconv) * FLYX_MAX_ROWS;
+    RelSeq* t = host + size_t(a->sconv) * stride;
     for (size_t i = 0; i < bp->seq.size(); ++i) {
       const KvRef kv = bp->seq[i].s->kv[size_t(a->kv)].ref();
       for (int r = 0; r < bp->seq[i].rows; ++r) t[bp->first[i] + r].kv = kv;
@@ -87,12 +90,13 @@ void seq_tables(BatchRounds& B, BatchPass* bp) {
   for (const Block& blk : m->blocks)
     if (const auto* a = std::get_if<RelAttnBlock>(&blk))
       B.seq_kernels.push_back(
-          static_cast<signed char>(rel_seqs_kernels(host + size_t(a->sconv) * FLYX_MAX_ROWS, bp->rows, a->hd,
+          static_cast<signed char>(rel_seqs_kernels(host + size_t(a->sconv) * stride, bp->rows, a->hd,
                                                     kRoundSplits)));
   CK(cudaMemcpyAsync(B.seq_dev, host, B.seq_entries * sizeof(RelSeq), cudaMemcpyHostToDevice, B.st));
   CK(cudaEventRecord(B.seq_ev[slot], B.st));
   bp->seqs = host;
   bp->seqs_dev = B.seq_dev;
+  bp->seq_rows = B.seq_rows;
 }
 
 void shortconv_seqs(const Pass& ps, int sconv, const float* x, int ldx, const float* w, const float* dyn, int n_heads,
@@ -101,7 +105,7 @@ void shortconv_seqs(const Pass& ps, int sconv, const float* x, int ldx, const fl
   const BatchPass& bp = *ps.batch;
   if (one_launch) {
     const RoundConv c = round_conv(bp.seq[0], sconv);  // every sequence's strides and channels (seq_tables)
-    shortconv_pass_seqs(table_of(bp.seqs, sconv), table_of(bp.seqs_dev, sconv), ps.rows, x, ldx, w, dyn,
+    shortconv_pass_seqs(table_of(bp, bp.seqs, sconv), table_of(bp, bp.seqs_dev, sconv), ps.rows, x, ldx, w, dyn,
                         c.w_stride, kSlotCur, c.r_stride, kSlotCur, ch_off, c.channels, C, conv, n_heads, out, ldo,
                         ps.v.L.st, accumulate, res_src);
     return;
@@ -124,7 +128,7 @@ void sublayer_seqs(const Pass& ps, int sconv, const SublayerPostConv& sc, const 
                    float* norm_y, const MoeScratch* msc, bool moe_mins) {
   const BatchPass& bp = *ps.batch;
   const int H = ps.s->m->hidden;
-  shortconv_res_mix_norm_seqs(table_of(bp.seqs, sconv), table_of(bp.seqs_dev, sconv), ps.rows, sc, x_src, x_dst,
+  shortconv_res_mix_norm_seqs(table_of(bp, bp.seqs, sconv), table_of(bp, bp.seqs_dev, sconv), ps.rows, sc, x_src, x_dst,
                               ps.v.b.res_bank, ps.res->res_n, queries, n_queries, mix_out, norm_mode,
                               norm_mode == SublayerNorm::None ? nullptr : norm.w, norm.offset, norm.eps, norm_y, H, msc,
                               moe_mins, H, ps.v.L);
@@ -137,8 +141,8 @@ bool rel_attn_seqs(const Pass& ps, const RelAttnBlock& a, const float* k_dyn, co
   const int nh = a.nh, nkv = a.nkv, hd = a.hd, dr = a.d_rel;
   const int q_dim = nh * hd, kv_dim = nkv * hd, taps = nkv * a.conv;
   const float* v_rows = rv.b.kv_conv + size_t(ps.rows) * kv_dim;  // V's half follows K's of every row of the round
-  const RelSeq* seqs = one_launch ? table_of(bp.seqs, a.sconv) : nullptr;
-  const RelSeq* dev = table_of(bp.seqs_dev, a.sconv);
+  const RelSeq* seqs = one_launch ? table_of(bp, bp.seqs, a.sconv) : nullptr;
+  const RelSeq* dev = table_of(bp, bp.seqs_dev, a.sconv);
   bool prepped = false, attended = false;
   if (seqs) {  // one launch for every sequence's rows, where one launch takes their caches together
     const RoundConv c = round_conv(bp.seq[0], a.sconv);  // every sequence's strides and channels (seq_tables)
@@ -501,11 +505,12 @@ bool rel_round_target(const flyx_plan* p) {
 }
 
 // Whether these sequences' round on this stack runs as one: the model has the round's tables (alloc_batch: each
-// attention block's visit a ShortConv state of its own), FLYX_MAX_ROWS rows at most, the plans' targets the same
-// nodes and those a shared round runs (rel_round_target), each sequence's a chain of a fixed width under the plain
-// acceptance rule, whose attention reads its K/V on the device and exactly this round (no cache in tiers, in
-// pageable memory or behind a QSA cache, no pool shared with the prefill buffers, no row past the switch to a
-// low-bit copy).
+// attention block's visit a ShortConv state of its own), as many rows as the lead sequence's buffers hold at most
+// (BatchRounds::seq_rows: FLYX_MAX_ROWS, or a wide round's where the sessions are laid out for those) and
+// FLYX_MAX_ROWS of a sequence, the plans' targets the same nodes and those a shared round runs (rel_round_target),
+// each sequence's a chain of a fixed width under the plain acceptance rule, whose attention reads its K/V on the
+// device and exactly this round (no cache in tiers, in pageable memory or behind a QSA cache, no pool shared with
+// the prefill buffers, no row past the switch to a low-bit copy).
 bool rel_shares(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens, int n) {
   if (!seqs[0]->m->batch->seq_dev) return false;
   int rows = 0;
@@ -518,9 +523,10 @@ bool rel_shares(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_p
       return false;
     for (const KvBuf& kb : s->kv)
       if (kb.vk || kb.pageable || kb.qsa_host()) return false;
+    if (p->width + 1 > FLYX_MAX_ROWS) return false;
     rows += p->width + 1;
   }
-  return rows <= FLYX_MAX_ROWS;
+  return rows <= seqs[0]->m->batch->seq_rows;
 }
 
 }  // namespace

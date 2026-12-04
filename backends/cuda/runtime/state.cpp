@@ -3112,7 +3112,17 @@ void alloc_batch(flyx_bmodel* m) {
       if (a->sconv >= 0) named[size_t(a->sconv)] = true;
     }
   if (m->need.max_bank > 0 && !m->states.sconv.empty() && own_states && !serial_batch_model(m)) {
-    B->seq_entries = m->states.sconv.size() * size_t(FLYX_MAX_ROWS);
+    // The rounds' rows lie in their lead sequence's buffers and logits: as many as those hold where the head scores
+    // a wide round's rows at once (flyx_bmodel::head_once_rows: a session laid out for wide rounds, backend option
+    // wide) and every MoE block keeps its fused layer for them (MoeBlock::wide_fused: the generic layer launches a
+    // sequence at a time, which no rows' graph holds); else FLYX_MAX_ROWS.
+    bool wide_fused = true;
+    for (const Block& blk : m->blocks)
+      if (const auto* f = std::get_if<MoeBlock>(&blk)) wide_fused = wide_fused && f->wide_fused();
+    B->seq_rows = wide_fused ? m->head_once_rows : FLYX_MAX_ROWS;
+    B->seq_entries = m->states.sconv.size() * size_t(B->seq_rows);
+    if (m->verbose && B->seq_rows > FLYX_MAX_ROWS)
+      std::fprintf(stderr, "flyx-cuda: rounds of several sequences take up to %d rows\n", B->seq_rows);
     B->seq_dev = m->alloc<RelSeq>(B->seq_entries);
     B->seq_host = m->host_pinned<RelSeq>(B->seq_entries * BatchRounds::kSeqSlots);
     for (cudaEvent_t& e : B->seq_ev) CK(create_event_flags(&e, cudaEventDisableTiming));

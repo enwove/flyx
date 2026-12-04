@@ -7140,8 +7140,9 @@ void sublayer_seqs_case(const SublayerSeqsCase& c, const std::vector<SublayerSeq
 // different window and replay slots, plain rounds (a stopped one among them) beside rounds with drafts, rows of no
 // sequence between them; every kernel the launch picks from (each norm mode, 1 to 4 queries, rows of up to 2560
 // values and of more), with and without the bank's push, a row over clusters of 8 and 4 blocks and over one.  A
-// sequence's own wide round of 17, 33 and 64 rows (shortconv_res_mix_norm) against the generic kernels and float64:
-// every norm mode but the one in three bf16 parts, which takes 1 to 16 rows.
+// wide round's rows (24, 32 and 64 in all, 16 of a sequence at most) the same way, and a sequence's own wide round
+// of 17, 33 and 64 rows (shortconv_res_mix_norm) against the generic kernels and float64: every norm mode but the
+// one in three bf16 parts, which takes 1 to 16 rows.
 void test_inkling2_sublayer_seqs() {
   std::printf("inkling2 shortconv_res_mix_norm_seqs\n");
   using Norm = SublayerNorm;
@@ -7165,14 +7166,18 @@ void test_inkling2_sublayer_seqs() {
       {2592, 3, 1, Norm::AttnQ8, true, false},
       {5120, 0, 1, Norm::AttnQ8, false, false},
   };
-  std::vector<SublayerSeqSpec> ones;
+  std::vector<SublayerSeqSpec> ones, threes;
   for (int i = 0; i < 16; ++i) ones.push_back({1, 0, true, i % 5 == 4});
+  for (int i = 0; i < 8; ++i) threes.push_back({3});
   const std::vector<std::pair<const char*, std::vector<SublayerSeqSpec>>> sets = {
       {"one row", {{1, 0, true}}},
       {"3 + 8 + 1 + 4 rows", {{3}, {8}, {1, 0, true}, {4, 0, true}}},
       {"16 sequences of a row", ones},
       {"16 rows of one sequence", {{16}}},
       {"2 + 5 + 1 rows and 3 of none", {{2, 1}, {5, 2}, {1, 0, true, true}}},
+      {"8 sequences of 3 rows (a wide round of 24)", threes},
+      {"16 + 8 + 1 + 4 rows and 3 of none (a wide round of 32)", {{16}, {8, 2}, {1, 0, true}, {4, 1}}},
+      {"16 + 16 + 16 + 16 rows (a wide round of 64)", {{16}, {16}, {16}, {16}}},
       {"17 rows of one sequence (its wide round)", {{17}}},
       {"33 rows of one sequence (its wide round)", {{33}}},
       {"64 rows of one sequence (its wide round)", {{64}}},
