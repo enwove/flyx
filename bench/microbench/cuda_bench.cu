@@ -37,18 +37,21 @@
 //   cuda_bench rounds [T]  rounds of 1, 2, 4 and 8 rows in 8 bits on dp4a on those layers: every compiled
 //                          configuration (columns a warp, groups ahead; the numbers behind blocks_round)
 //   cuda_bench moe         Inkling-2-Mini's fused gate|up and weighted down projections, per dp4a variant and rows
+//                          (1 to 16), and a wide round's (24 to 48 rows) as its layer runs them
 //   cuda_bench moe_pass MODE [E [N ...]]  gpt-oss's expert GEMMs in a prefill pass (MXFP4 experts, MODE mxfp8, bf16
 //                          or q8 inputs) on every tile of the pass kernels, N rows an expert (behind
 //                          moe_mxfp4_mxfp8_pass_rows, moe_mxfp4_bf16_pass_plan and moe_mxfp4_q8_pass_rows)
 //   cuda_bench route E K TOP softmax|sigmoid [ROWS ...]  a prefill pass's router and its routing: moe_route_pass,
 //                          its fusion=0 launches and the bf16 GEMM with moe_route (behind moe_route_pass's shapes)
-//   cuda_bench round T LAYER ROWS [KERNEL [CFG]]  one round on one layer, 43 launches (for a profiler)
+//   cuda_bench round T LAYER ROWS [KERNEL [CFG]]  one round on one layer, 43 launches (for a profiler); 17 to 48
+//                          rows: a wide round's, 16 rows a launch
 //   cuda_bench pass T LAYER ROWS  one prefill pass's GEMM (inputs in 8 bits) on one layer (for a profiler)
 //   cuda_bench stack ROWS K T:N [T:N ...]  a stack of projections of one input, one launch per run of a block type,
 //                          against each run alone
 //   cuda_bench group T K N:IN[,N:IN ...] [ROWS[,ROWS ...]]  a group's runs of block type T (run i: N columns on input
 //                          IN) in one launch (gemm_blocks_round_group): as the rules run it, in every dp4a
-//                          configuration and on the split kernels, against a launch a run and the bytes' bus time
+//                          configuration and on the split kernels, against a launch a run and the bytes' bus time;
+//                          17 to 48 rows: a wide round's, a launch a run and 16 rows
 //   cuda_bench mma        peak rate of each tensor-core instruction the GEMMs could use (ours: f16 -> f32;
 //                          llama.cpp's batches on GGML blocks: s8 -> s32), and the host's clock against the GPU's
 //   cuda_bench stream      reading memory: GB/s against the bytes an SM has on their way (in registers, in a
@@ -84,6 +87,7 @@
 #include <numeric>
 #include <optional>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -201,11 +205,12 @@ void bench_skinny() {
 constexpr int kMoeExperts = 128, kMoeTopK = 8;
 
 void bench_moe_projection(int dtype, bool down) {
-  constexpr int H = 2304, I = 1152, E = kMoeExperts, top = kMoeTopK, max_pairs = kMaxBenchRows * top;
+  constexpr int H = 2304, I = 1152, E = kMoeExperts, top = kMoeTopK, max_rows = kWideBenchRows;
+  constexpr int max_pairs = max_rows * top;
   const bool nvfp4 = dtype == FLYX_DT_GGML_NVFP4;
   const int N = down ? H : 2 * I;
   const int K = down ? (nvfp4 ? I : 1280) : H;  // Q4_K down needs whole 256-value blocks
-  const size_t input_elems = size_t(down ? max_pairs : kMaxBenchRows) * K;
+  const size_t input_elems = size_t(down ? max_pairs : max_rows) * K;
   MoeBenchBuffers mem;
   ExpertMat W{};
   W.n_experts = E;
@@ -233,11 +238,11 @@ void bench_moe_projection(int dtype, bool down) {
   }
 
   MoeScratch sc{};
-  sc.chunk_rows = kMaxBenchRows;
+  sc.chunk_rows = max_rows;
   sc.max_experts = E;
   sc.max_top_k = top;
   sc.pairs = mem.alloc<int>(max_pairs);
-  sc.tasks = mem.alloc<MoeTask>(max_pairs);
+  sc.tasks = mem.alloc<MoeTask>(max_pairs + E);
   sc.n_tasks = mem.alloc<int>(1);
   sc.stage_elems = input_elems;
   sc.q8_a = mem.alloc<int8_t>(input_elems);
@@ -253,10 +258,13 @@ void bench_moe_projection(int dtype, bool down) {
   } else if (!down) {
     moe_stage_q8(x, K, K, kMaxBenchRows, sc, moe_q8_mins(W), 0);
   }
-  float* y = mem.alloc<float>(size_t(kMaxBenchRows) * H);
+  float* y = mem.alloc<float>(size_t(max_rows) * H);
   float* act_f32 = nvfp4 ? mem.alloc<float>(size_t(max_pairs) * std::max(I, K)) : nullptr;  // NVFP4's float32 rows
   if (act_f32) k_fill_f<<<64, 256>>>(act_f32, size_t(max_pairs) * std::max(I, K), 37u, -1.f, 2.f);
-  float* gu_out = nvfp4 ? mem.alloc<float>(size_t(max_pairs) * I) : nullptr;
+  // gate|up's float32 rows: the fused activations [pairs][I], or a wide round's gate|up [pairs][2 I] and, apart, its
+  // activations
+  float* gu_out = mem.alloc<float>(size_t(max_pairs) * 2 * I);
+  float* situ_out = mem.alloc<float>(size_t(max_pairs) * I);
   int* indices = mem.alloc<int>(kMoeRouteSets * max_pairs);
   float* ew = mem.alloc<float>(max_pairs);
   k_fill_f<<<1, 256>>>(ew, max_pairs, 23u, 0.1f, 0.05f);
@@ -264,9 +272,60 @@ void bench_moe_projection(int dtype, bool down) {
   CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
   KernelOptions options = g_bench_opts;
   const Launch launch{st, nullptr, &options};
-  for (int rows : {1, 2, 4, 6, 8, 16}) {
+  for (int rows : {1, 2, 4, 6, 8, 16, 24, 32, 40, 48}) {
     const int distinct = make_moe_routes(indices, rows, E, top);
     const size_t bytes = distinct * expert_bytes;
+    // A wide round's rows (past 16; Launch::round_rows: the rounds' kernels), as its layer runs them, every call
+    // staging its rows: `fused` false, gate|up and its activations apart (situ_rows); true, the fused gate|up.
+    auto run_wide = [&](int rounds_kind, int dp4a_cfg, bool fused, const char* label) {
+      if (nvfp4) options.moe_nvfp4_rounds = rounds_kind;
+      options.moe_dp4a = dp4a_cfg;
+      Launch on = launch;
+      on.round_rows = true;
+      const float* in = nvfp4 ? act_f32 : x;
+      auto call = [&](const int* eidx) {
+        if (down) {
+          moe_down(in, K, W, eidx, ew, rows, top, H, K, y, H, false, &sc, on);
+        } else {
+          moe_gate_up(in, K, W, eidx, rows, top, I, K, MoeAct{FLYX_MOE_SITU, 6.f, 8.f}, fused, gu_out,
+                      fused ? I : 2 * I, &sc, on);
+          if (!fused) situ_rows(gu_out, 2 * I, I, 6.f, 8.f, situ_out, I, rows * top, st, moe_situ_exact(on, rows, W));
+        }
+      };
+      try {
+        call(indices);  // (a launcher that does not take these rows says so here, outside a capture)
+      } catch (const std::exception& e) {
+        std::printf("%-7s %-8s %4d %4d %4d %7d %12.3f %-11s  not run: %s\n", down ? "down" : "gate|up",
+                    nvfp4 ? "NVFP4" : block_type_name(dtype), N, K, rows, distinct, bytes / 1e6, label, e.what());
+        return;
+      }
+      cudaGraph_t graph;
+      cudaGraphExec_t exec;
+      CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+      for (int i = 0; i < kMoeRouteSets; ++i) call(indices + i * rows * top);
+      CK(cudaStreamEndCapture(st, &graph));
+      CK(cudaGraphInstantiate(&exec, graph, 0));
+      const double ms = time_ms([&] { CK(cudaGraphLaunch(exec, 0)); }, 5) / kMoeRouteSets;
+      CK(cudaGraphExecDestroy(exec));
+      CK(cudaGraphDestroy(graph));
+      std::printf("%-7s %-8s %4d %4d %4d %7d %12.3f %-11s %10.2f %9.1f\n", down ? "down" : "gate|up",
+                  nvfp4 ? "NVFP4" : block_type_name(dtype), N, K, rows, distinct, bytes / 1e6, label, ms * 1e3,
+                  bytes / (ms * 1e6));
+    };
+    if (rows > 16) {
+      const int kind = nvfp4 ? kNvfp4RoundsQ8 : kNvfp4RoundsMma;  // (GGML block experts: the option does not matter)
+      run_wide(kind, -1, false, "wide");
+      if (!down) {
+        for (int c = -1; c < kMoeDp4aConfigCount; ++c) {
+          if (c >= 0 && !moe_dp4a_compiled(dtype, c, true, rows)) continue;
+          const std::string name = c < 0 ? "fused" : (std::string("fused:") + moe_dp4a_name(c));
+          run_wide(kind, c, true, name.c_str());
+        }
+      }
+      if (nvfp4) run_wide(kNvfp4RoundsMma, -1, true, "mma");
+      std::fflush(stdout);
+      continue;
+    }
     auto run_case = [&](int rounds_kind, int dp4a_cfg, const char* label) {
       if (nvfp4) options.moe_nvfp4_rounds = rounds_kind;
       options.moe_dp4a = dp4a_cfg;
@@ -328,6 +387,9 @@ void bench_moe() {
               "Effective GB/s uses the distinct packed expert bytes per call.\n"
               "Gate|up reads pre-staged Q8 and writes fused SiTU in BF16. Down includes the weighted sum and reads "
               "staged BF16 (NVFP4) or stages Q8 (Q4_K). Each call builds its grouping when rows > 1.\n"
+              "Rows past 16 are a wide round's (the rounds' kernels), every call staging its rows: `wide` gate|up "
+              "and its SiTU apart as the layer runs them, `fused` the fused gate|up in float32, `mma` NVFP4 on "
+              "bf16 inputs.\n"
               "Q4_K down uses K=1280, the next whole 256-value block above 1152. NVFP4 down uses K=1152.\n"
               "op      format      N    K rows experts  distinct_MB variant        us/call  eff_GB/s\n", driver);
   blocks_init();
@@ -2414,6 +2476,8 @@ void bench_rounds(const char* only) {
 // Under eprofilier's region probes the last:
 //   eprofilier run sass-regions --binary cuda_bench --kernel k_round_blocks --occurrence -1 --check checksum
 //     --region ... --output DIR -- cuda_bench round Q4_K 0 8 2
+// ROWS 17 to 48: a wide round's rows (the rules' kernels alone), 16 rows a launch on the rows staged one after the
+// other, each launch reading the weights.
 void bench_round(int argc, char** argv) {
   const BlockType* t = nullptr;
   for (const BlockType& b : kBlockTypes)
@@ -2425,24 +2489,33 @@ void bench_round(int argc, char** argv) {
   }
   const int rows = argc > 4 ? std::atoi(argv[4]) : 0;
   const int kernel = argc > 5 ? std::atoi(argv[5]) : -1, cfg = argc > 6 ? std::atoi(argv[6]) : -1;
-  if (!t || s.N < 1 || s.K < 256 || s.K > 17408 || s.K % 256 || s.N > 248320 || rows < 1 || rows > 16 || kernel > 5 ||
-      cfg >= kBlocksRoundConfigCount || (cfg >= 0 && rows > kBlocksRoundConfigs[cfg].rows)) {
-    std::printf("usage: cuda_bench round TYPE LAYER|NxK ROWS [KERNEL [CFG]]  (ROWS 1..16, at most CFG's; K %% 256 == 0, "
-                "at most 17408)\n");
+  const bool wide = rows > 16;  // a wide round's rows: the rules' kernels, 16 rows a launch
+  if (!t || s.N < 1 || s.K < 256 || s.K > 17408 || s.K % 256 || s.N > 248320 || rows < 1 || rows > kWideBenchRows ||
+      kernel > 5 || cfg >= kBlocksRoundConfigCount || (cfg >= 0 && rows > kBlocksRoundConfigs[cfg].rows) ||
+      (wide && (kernel >= 0 || cfg >= 0))) {
+    std::printf("usage: cuda_bench round TYPE LAYER|NxK ROWS [KERNEL [CFG]]  (ROWS 1..16, at most CFG's, or 17..%d "
+                "by the rules; K %% 256 == 0, at most 17408)\n", kWideBenchRows);
     std::exit(2);
   }
   header();
-  const int k_max = 17408, max_rows = 16;
+  const int k_max = 17408, max_rows = kWideBenchRows;
   void* mem = nullptr;
-  const size_t bytes = scratch_bytes(max_rows, k_max);
-  CK(cudaMalloc(&mem, bytes));
-  const Scratch scratch = scratch_in(mem, bytes, max_rows, k_max);
+  const Scratch scratch = round_scratch(size_t(max_rows) * s.K, k_max, &mem);
   const Launch L{0, &scratch, &g_bench_opts};
   float *x, *y;
   CK(cudaMalloc(&x, size_t(max_rows) * k_max * 4));
   k_fill_f<<<64, 256>>>(x, size_t(max_rows) * k_max, 7u, -1.f, 2.f);
   CK(cudaMalloc(&y, size_t(max_rows) * s.N * 4));
-  blocks_stage(x, k_max, s.K, rows, L, true);
+  // The rows staged one after the other, 16 at a time (a round's staging); a launch takes 16 of them.
+  auto strips = [&](auto&& strip) {
+    for (int r0 = 0; r0 < rows; r0 += 16) {
+      const Scratch from = rows_from(scratch, size_t(r0), s.K);
+      Launch on = L;
+      on.scratch = &from;
+      strip(r0, std::min(16, rows - r0), on);
+    }
+  };
+  strips([&](int r0, int n, const Launch& on) { blocks_stage(x + size_t(r0) * k_max, k_max, s.K, n, on, true); });
   const BlockLayout l = blocks_layout(t->dtype);
   const size_t wbytes = size_t(s.N) * s.K / l.values * (l.stride + 2 * l.scales);
   std::vector<BlockMat> w = block_copies(*t, s);
@@ -2452,7 +2525,10 @@ void bench_round(int argc, char** argv) {
     b.q8 = true;
     if (cfg >= 0) gemm_blocks_round_q8_cfg(cfg, b, s.K, y, s.N, rows, false, L);
     else if (kernel >= 0) gemm_blocks_round_q8_kernel(kernel, b, s.K, y, s.N, rows, false, L);
-    else gemm_blocks_staged(b, s.K, y, s.N, rows, false, L);
+    else
+      strips([&](int r0, int n, const Launch& on) {
+        gemm_blocks_staged(b, s.K, y + size_t(r0) * s.N, s.N, n, false, on);
+      });
   };
   for (int k = 0; k < 20; ++k) run();
   const double ms = time_ms(run, 20);
@@ -2691,7 +2767,8 @@ void bench_stack(int argc, char** argv) {
 // kernels either way round; and what the weights' bytes take at `bus` GB/s (FLYX_BENCH_BUS, 1530 unless given)
 // plus a microsecond.  The sets of weights rotate through more than L2 holds (FLYX_BENCH_L2 set: one set, read from
 // L2, and the group launched as one whose weights were asked ahead, blocks_ahead); every launch's outputs are
-// checked against a launch a run's on the first set (the same bits).
+// checked against a launch a run's on the first set (the same bits).  ROWS 17 to 48: a wide round's rows, a launch a
+// run and 16 rows (every such launch reads its run's weights).
 void bench_group(int argc, char** argv) {
   const BlockType* t = nullptr;
   for (const BlockType& b : kBlockTypes)
@@ -2717,16 +2794,18 @@ void bench_group(int argc, char** argv) {
   bool ok = t && K >= 256 && K <= 5632 && K % 256 == 0 && !widths.empty() && int(widths.size()) <= kRoundGroupRuns &&
             inputs <= kRoundGroupInputs && gemm_blocks_round_group_compiled(t ? t->dtype : 0);
   for (size_t i = 0; i < widths.size(); ++i) ok = ok && widths[i] >= 1 && widths[i] <= 65536 && input_of[i] >= 0;
-  for (int rows : row_counts) ok = ok && rows >= 1 && rows <= 16;
+  for (int rows : row_counts) ok = ok && rows >= 1 && rows <= kWideBenchRows;
   if (!ok) {
     std::printf("usage: cuda_bench group TYPE K N:IN[,N:IN ...] [ROWS[,ROWS ...]]  (a type compiled for groups; "
-                "K %% 256 == 0, at most 5632; 1..%d runs on inputs 0..%d; ROWS 1..16)\n", kRoundGroupRuns,
-                kRoundGroupInputs - 1);
+                "K %% 256 == 0, at most 5632; 1..%d runs on inputs 0..%d; ROWS 1..%d)\n", kRoundGroupRuns,
+                kRoundGroupInputs - 1, kWideBenchRows);
     std::exit(2);
   }
   header();
-  const int n = int(widths.size()), max_rows = 16;
-  const Launch L{0, &g_bench_scratch, &g_bench_opts};
+  const int n = int(widths.size()), max_rows = kWideBenchRows;
+  void* mem = nullptr;  // every input's rows of the widest round, staged one input after the other
+  const Scratch scratch = round_scratch(size_t(inputs) * max_rows * K, 17408, &mem);
+  const Launch L{0, &scratch, &g_bench_opts};
   const BlockLayout l = blocks_layout(t->dtype);
   const size_t bytes = size_t(columns) * K / l.values * (l.stride + 2 * l.scales);
   const bool in_l2 = std::getenv("FLYX_BENCH_L2") != nullptr;
@@ -2762,20 +2841,26 @@ void bench_group(int argc, char** argv) {
     for (int i = 0; i < n; ++i) runs[i] = RoundGroupRun{w[i][c % sets], input_of[i], y + at[i], widths[i]};
   };
   for (int rows : row_counts) {
-    for (int g = 0; g < inputs; ++g) {  // each input's rows staged where the group reads them
-      const Scratch in = group_input(g_bench_scratch, g, rows, K);
-      Launch on = L;
-      on.scratch = &in;
-      blocks_stage(x + size_t(g) * max_rows * K, K, K, rows, on, true);
-    }
-    auto alone = [&] {
-      take(set++);
-      for (int i = 0; i < n; ++i) {
-        const Scratch in = group_input(g_bench_scratch, input_of[i], rows, K);
+    // Input g's rows from row r0 on, 16 at most (n of them), where the group reads them: staged a round's 16 rows
+    // at a time, one after the other.
+    auto strips = [&](int g, auto&& strip) {
+      for (int r0 = 0; r0 < rows; r0 += 16) {
+        const Scratch in = rows_from(scratch, size_t(g) * rows + r0, K);
         Launch on = L;
         on.scratch = &in;
-        gemm_blocks_staged(runs[i].W, K, runs[i].y, runs[i].ldy, rows, false, on);
+        strip(r0, std::min(16, rows - r0), on);
       }
+    };
+    for (int g = 0; g < inputs; ++g)
+      strips(g, [&](int r0, int count, const Launch& on) {
+        blocks_stage(x + (size_t(g) * max_rows + r0) * K, K, K, count, on, true);
+      });
+    auto alone = [&] {
+      take(set++);
+      for (int i = 0; i < n; ++i)
+        strips(input_of[i], [&](int r0, int count, const Launch& on) {
+          gemm_blocks_staged(runs[i].W, K, runs[i].y + size_t(r0) * runs[i].ldy, runs[i].ldy, count, false, on);
+        });
     };
     auto outputs = [&](auto&& launch) {  // the first set's outputs
       CK(cudaMemset(y, 0xFF, size_t(floats) * 4));
@@ -2812,7 +2897,8 @@ void bench_group(int argc, char** argv) {
     for (int k = 0; k < 40; ++k) alone();
     double alone_us = 1e30;
     for (int pass = 0; pass < 3; ++pass) alone_us = std::min(alone_us, time_ms(alone, 100) * 1e3);
-    line("a launch a run (each run's rules)", alone_us);
+    line(rows > 16 ? "a launch a run and 16 rows (each run's rules)" : "a launch a run (each run's rules)", alone_us);
+    if (rows > 16) continue;  // a wide round's rows: no launch takes more than 16 of them
     const int kernel = gemm_blocks_round_default_kernel(g_bench_opts.tuning, t->dtype, columns, rows);
     const int rule = gemm_blocks_round_default(g_bench_opts.tuning, t->dtype, columns, rows);
     char name[96];
@@ -2836,7 +2922,7 @@ void bench_group(int argc, char** argv) {
     if (!same) std::exit(1);
   }
   for (auto& copies : w) free_copies(copies);
-  for (void* q : {(void*)x, (void*)y}) cudaFree(q);
+  for (void* q : {(void*)x, (void*)y, mem}) cudaFree(q);
 }
 
 // One prefill pass's GEMM on one layer with inputs in 8 bits, for a profiler: cuda_bench pass TYPE LAYER|NxK ROWS

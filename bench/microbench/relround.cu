@@ -19,9 +19,11 @@
 // all.
 // SEQS (1): with 2 to 16, a round of that many sequences instead (rel_attn_prep_seqs, then rel_attention_seqs: one
 // launch of each a visit for the rows of every sequence, each sequence its own cache and K/V ShortConv state at
-// position CTX), for rounds of SEQS, 2 SEQS, ... rows up to 16, the rows dealt evenly: us a visit of the prep, of
-// the attention and of the pair, and of the attention as a launch a sequence (rel_attention on each sequence's rows,
-// float32 rows out: what a round does where one launch does not take its sequences together).
+// position CTX), for rounds of SEQS, 2 SEQS, ... rows up to 48 (a sequence 16 at most), the rows dealt evenly: us a
+// visit of the prep, of the attention and of the pair, and of the attention as a launch a sequence (rel_attention on
+// each sequence's rows, float32 rows out: what a round does where one launch does not take its sequences together).
+// A round of more than 16 rows writes float32 rows too (the output projection's 8-bit rows are a round's of up to
+// 16).
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -39,7 +41,7 @@ namespace {
 constexpr int kNh = 24, kNkv = 8, kHd = 128, kDr = 16, kExtent = 1024, kWindow = 1024, kRing = 5120;
 constexpr int kConv = 4, kHist = kConv - 1, kQDim = kNh * kHd, kKvDim = kNkv * kHd, kChannels = 2 * kKvDim + 2 * 2304;
 constexpr int kSplits = 64;  // the splits a round's partials hold (backend.h: kRoundSplits)
-constexpr int kMaxRows = 16;
+constexpr int kMaxRows = kWideBenchRows;  // a wide round's rows
 
 // binary16 values in [lo, lo + span).
 __global__ void k_relround_f16(kv16* p, size_t n, uint32_t seed, float lo, float span) {
@@ -114,7 +116,7 @@ struct Bench {
     gate = rand_f(owned, size_t(kMaxRows) * kQDim, 22, -1.f, 2.f);
     qbuf = take<float>(owned, size_t(kMaxRows) * kQDim);
     rel_q = take<float>(owned, size_t(kMaxRows) * kNh * kDr);
-    part = take<float>(owned, attention_partial_floats(kMaxRows, kNh, kHd, kSplits));
+    part = take<float>(owned, 2 * attention_partial_floats(kMaxRows, kNh, kHd, kSplits));  // (and the far tiles')
     out_f = take<float>(owned, size_t(kMaxRows) * kQDim);
     if (flush_mb > 0) {
       flush = take<uint4>(owned, kFlushPool / sizeof(uint4));
@@ -184,9 +186,11 @@ struct Bench {
                        r_in, kNh * kDr, qcw, rcw, 6.f, 4.f, 1e-6f, 1024, 0.25f, kNh, kNkv, kHd, kDr, swa, qbuf, rel_q,
                        st, &sc);
   }
+  // The output projection's 8-bit rows out (a round of up to 16 rows), or float32 rows.
   void attend_seqs(const std::vector<RelSeq>& table, const RelSeq* dev, int window) {
+    const bool q8 = table.size() <= size_t(FLYX_MAX_ROWS);
     rel_attention_seqs(table.data(), dev, int(table.size()), qbuf, rel_q, rel_bias, sink, kNh, gate, kQDim, kNh, kNkv,
-                       kHd, kDr, kExtent, window, nullptr, kQDim, part, kSplits, BL(st), true);
+                       kHd, kDr, kExtent, window, q8 ? nullptr : out_f, kQDim, part, kSplits, BL(st), q8);
   }
   // The same rows a launch a sequence, float32 rows out.
   void attend_each(const std::vector<RelSeq>& table, int window) {
@@ -275,7 +279,7 @@ void relround_seqs(int ctx, int flush_mb, int reps, const std::vector<Form>& for
                   fp8 ? "FP8" : "binary16", keys, "rows", "prep", "attention", "the pair", "a sequence");
       for (const Form& f : forms) std::printf(" %10s", f.name.c_str());
       std::printf("\n");
-      for (int rows = seqs; rows <= kMaxRows; rows += seqs) {
+      for (int rows = seqs; rows <= kMaxRows && rows / seqs <= FLYX_MAX_ROWS; rows += seqs) {
         // the tables: a sequence's rows one after the other; a sequence of one row writes its next window itself
         const int each = rows / seqs;
         std::vector<std::vector<RelSeq>> tables(visits.size());
@@ -356,8 +360,8 @@ void bench_relround(int argc, char** argv) {
   }
   const std::string kinds = argc > 6 ? argv[6] : "all", kvs = argc > 7 ? argv[7] : "all";
   const int seqs = argc > 8 ? std::atoi(argv[8]) : 1;
-  if (seqs < 1 || seqs > kMaxRows) {
-    std::printf("relround: SEQS is 1 to %d sequences, not %s\n", kMaxRows, argv[8]);
+  if (seqs < 1 || seqs > FLYX_MAX_ROWS) {
+    std::printf("relround: SEQS is 1 to %d sequences, not %s\n", FLYX_MAX_ROWS, argv[8]);
     return;
   }
   if (seqs > 1) {
