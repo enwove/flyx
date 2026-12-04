@@ -694,7 +694,7 @@ __device__ __forceinline__ LoopGate loop_gate_of(const LoopGates& G, int c) {
   return g;
 }
 
-// A block: NO outputs (1 or 2) of one controller's down projection for NR rows, 128 threads (4 warps), each thread
+// A block: NO outputs (1, 2 or 4) of one controller's down projection for NR rows, 128 threads (4 warps), each thread
 // its inputs 128 apart in order, then the block's tree.  The rows' squares for cur's and msg's norms (raw[2 rank],
 // raw[2 rank + 1]) are summed by the blocks of output 0 in the same pass, in the same order.
 // When H % 8 == 0 (and pointers are aligned), a thread takes 8 weights and 8 activations at a time (uint4 / 2x float4)
@@ -5558,7 +5558,16 @@ void loop_control(const LoopGate* g, int n, int rows, int H, int rank, float* sc
     if ((pg & 15u) != 0 || (pf & 15u) != 0) apply_vec8 = false;
   }
   const int nr = loop_rows(rows);
-  const int no = (rows >= 4 && n > 1 && rank >= 4) ? 2 : 1;
+  // The outputs a gate block takes (option loop_gate_outs names a count): every block reads its rows of cur and msg,
+  // so a launch's time goes with its blocks, and a block's with the weights it asks for.  By the launch's rows times
+  // its controllers: one output up to 4, two up to 24, else four.  cuda_bench loopctl (Inkling-2-Mini's shape, the
+  // gate and the apply, us a visit with 1 / 2 / 4 outputs; RTX PRO 6000 Blackwell Server Edition, driver 620.70.06):
+  // three controllers on 1 / 2 / 4 / 8 / 16 / 32 rows 4.7, 4.7, 5.0 / 6.1, 5.4, 5.6 / 7.6, 6.8, 7.2 / 10.1, 7.9, 7.9 /
+  // 18.0, 14.2, 11.5 / 30.1, 24.0, 20.9; one controller 3.5, 3.9, 4.4 / 4.2, 4.5, 5.0 / 5.1, 5.8, 6.3 / 6.1, 6.1, 6.6 /
+  // 7.8, 6.9, 7.3 / 13.1, 10.2, 9.5.
+  const int pairs = rows * n;
+  const int want = opts(L).loop_gate_outs > 0 ? opts(L).loop_gate_outs : pairs <= 4 ? 1 : pairs <= 24 ? 2 : 4;
+  const int no = want >= 4 && rank >= 4 ? 4 : want >= 2 && rank >= 2 ? 2 : 1;
   const dim3 gate_grid(ceil_div(rank, no), ceil_div(rows, nr), n);
   const dim3 apply_grid(ceil_div(H, apply_vec8 ? (kLoopApplyBlock / 8) : (kLoopApplyBlock / 32)),
                         ceil_div(rows, nr), n);
@@ -5566,7 +5575,8 @@ void loop_control(const LoopGate* g, int n, int rows, int H, int rank, float* sc
   // apply while the gate does.
 #define FLYX_LOOP_LAUNCH(NR)                                                                                     \
   case NR:                                                                                                       \
-    if (no == 2)                                                                                                 \
+    if (no == 4) launch_dependent(k_loop_gate<NR, 4>, gate_grid, dim3(kLoopGateThreads), L, G, H, rank, rows, scratch); \
+    else if (no == 2)                                                                                            \
       launch_dependent(k_loop_gate<NR, 2>, gate_grid, dim3(kLoopGateThreads), L, G, H, rank, rows, scratch);    \
     else launch_dependent(k_loop_gate<NR, 1>, gate_grid, dim3(kLoopGateThreads), L, G, H, rank, rows, scratch); \
     if (apply_vec8)                                                                                              \

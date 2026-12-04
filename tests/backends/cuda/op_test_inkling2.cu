@@ -735,18 +735,21 @@ void test_inkling2_loop_control() {
       }
     }
 
-    // The kernels programmatic dependents, or not (pdl): the same bits.
-    {
-      KernelOptions o = opts(TL);
-      o.pdl = !o.pdl;
-      Launch L = TL;
-      L.opt = &o;
-      loop_control(gates, n, R, H, rank, d_gate, L);
-      for (int c = 0; c < n; ++c)
-        expect_bits(std::string("loop_control, ") + (o.pdl ? "dependents" : "ordinary launches") + ": controller " +
-                        std::to_string(c) + at,
-                    down(d_out + size_t(c) * RH, RH), got[size_t(c)]);
-    }
+    // A gate block of 1, 2 or 4 outputs (option loop_gate_outs), the kernels programmatic dependents or not (pdl):
+    // the same bits.
+    for (int outs : {1, 2, 4})
+      for (bool pdl : {false, true}) {
+        KernelOptions o = opts(TL);
+        o.loop_gate_outs = outs;
+        o.pdl = pdl;
+        Launch L = TL;
+        L.opt = &o;
+        loop_control(gates, n, R, H, rank, d_gate, L);
+        for (int c = 0; c < n; ++c)
+          expect_bits("loop_control, " + std::to_string(outs) + " outputs a gate block" + (pdl ? ", dependents" : "") +
+                          ": controller " + std::to_string(c) + at,
+                      down(d_out + size_t(c) * RH, RH), got[size_t(c)]);
+      }
 
     // One controller a launch: the bits it has among three.
     float* d_one = dev<float>(RH);

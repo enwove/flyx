@@ -217,6 +217,9 @@ struct KernelOptions {
                               // to 9 percent behind at 37K and 150K keys where two rows are 4 to 23 percent ahead
   int sc_cluster = 8;         // a fused sublayer's float4 row over a cluster of this many blocks, 4 or 8 (sm_90 and
                               // later, where the device fits it); 1: one block a row.  Same bits
+  int loop_gate_outs = 0;     // loop_control: the outputs a block of its gate kernel takes, 1, 2 or 4; 0: by the
+                              // launch's rows times its controllers (one up to 4, two up to 24, else four).  Same
+                              // bits
   bool moe_vec = false;       // NVFP4 experts: float32 inputs and column-at-a-time vector kernels at every width,
                               // instead of bf16 inputs on tensor cores (another arithmetic contract, not a tuning)
   int moe_situ = kSituFast;   // the experts' activation in the 8-bit rounds and passes of 16 rows or fewer
@@ -2358,9 +2361,10 @@ struct RoundWeight {
 //   out  = cur - tanh(forget . gate) * cur + tanh(gain . gate) * msg   [H]
 // A gate output is a block's 128 threads, each its inputs 128 apart in order, then the block's tree (cur's half and
 // msg's half apart, each times its norm's scale); an output a warp, its lanes 32 of the rank apart, then their tree.
-// A row has the same bits whatever rows and controllers run with it.  out may be its own controller's cur; no
-// controller's out may be another's cur or msg.  The two kernels are programmatic dependents of the kernels before
-// them where L's options say (pdl): they ask for their weights before they wait.
+// A row has the same bits whatever rows and controllers run with it, and whatever outputs a gate block takes
+// (KernelOptions::loop_gate_outs).  out may be its own controller's cur; no controller's out may be another's cur or
+// msg.  The two kernels are programmatic dependents of the kernels before them where L's options say (pdl): they ask
+// for their weights before they wait.
 constexpr int kLoopGates = 3;
 struct LoopGate {
   const float *cur = nullptr, *msg = nullptr;  // [rows][H]
