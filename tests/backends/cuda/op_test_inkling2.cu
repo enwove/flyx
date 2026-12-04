@@ -6059,6 +6059,142 @@ void test_dspark() {
                                                 d_prev1, d_qkv, d_qn, d_kn, d_q, d_q1, d_out, d_out1, d_part, d_part1})
       cudaFree(p);
   }
+
+  // 6. A group's launches at their bounds: the tables full, kDraftGroupSeqs sequences of two rows (kDraftGroupRows
+  // rows), every other cache a ring: each sequence's rows the bits of its own launches (dspark_prep_block, attn_prep
+  // with its K and V cache bytes, dspark_block_attention, dspark_markov_pack) and its own draft (dspark_pick_step);
+  // a sequence or a row more than a table holds is refused.
+  {
+    const int S = kDraftGroupSeqs, R = kDraftGroupRows, nh = 6, nkv = 2, hd = 64, H = 256, Rk = 64, ring = 32;
+    const int cap = 400, q_dim = nh * hd, kv_dim = nkv * hd, ld = q_dim + 2 * kv_dim, J = 2 * Rk + 2 * H;
+    const int k_off = q_dim, v_off = q_dim + kv_dim;
+    const double theta = 10000.0;
+    seed("dspark_group_bounds");
+    DSparkBlockSeqs blocks{};
+    DSparkSeqs steps{};
+    blocks.n = S;
+    std::vector<DevParams*> P(S);
+    std::vector<kv16*> dK(S), dV(S), dK1(S), dV1(S);
+    std::vector<float*> d_hr(S);
+    std::vector<int*> d_drafts(S);
+    std::vector<int> ctx(S), rings(S), window(S);
+    for (int i = 0; i < S; ++i) {
+      ctx[i] = i == 2 ? 0 : 20 + 37 * i;
+      rings[i] = i % 2 ? ring : 0;
+      window[i] = rings[i] ? 16 + i : i % 4 == 0 ? 0 : 12 + 4 * i;  // (a ring's window within its cells)
+      DevParams hP{};
+      hP.position = ctx[i];
+      hP.anchor = 11 + 101 * i;
+      P[size_t(i)] = dev<DevParams>(1);
+      CK(cudaMemcpy(P[size_t(i)], &hP, sizeof(hP), cudaMemcpyHostToDevice));
+      const size_t cells = size_t(rings[i] ? ring : cap) * kv_dim;
+      Vec Kc = randv(cells, 0.5), Vc = randv(cells, 0.5);
+      dK[size_t(i)] = up_f16(Kc), dV[size_t(i)] = up_f16(Vc), dK1[size_t(i)] = up_f16(Kc), dV1[size_t(i)] = up_f16(Vc);
+      d_hr[size_t(i)] = up(randv(size_t(kHring) * H, 0.5));
+      d_drafts[size_t(i)] = dev<int>(4);
+      blocks.e[i] = DSparkBlockSeq{P[size_t(i)], dK[size_t(i)], dV[size_t(i)], 2 * i, 2, window[i], rings[i], 0};
+      steps.e[i] = DSparkSeq{P[size_t(i)], nullptr, d_hr[size_t(i)], nullptr, d_drafts[size_t(i)], nullptr, nullptr};
+    }
+    float *d_emb = up(randv(size_t(S) * H, 1.0)), *d_tn = up(randv(H, 1.0)), *d_masks = up(randv(H, 0.5));
+    float *d_dx = dev<float>(size_t(R) * H), *d_dx1 = dev<float>(size_t(R) * H);
+    float *d_state = dev<float>(size_t(S) * Rk), *d_state1 = dev<float>(Rk);
+    int *d_tok = dev<int>(S), *d_prev = dev<int>(S), *d_prev1 = dev<int>(1);
+    float *d_qkv = up(randv(size_t(R) * ld)), *d_qn = up(randv(hd, 0.2)), *d_kn = up(randv(hd, 0.2));
+    float *d_q = dev<float>(size_t(R) * q_dim), *d_q1 = dev<float>(size_t(R) * q_dim);
+    float *d_out = dev<float>(size_t(R) * q_dim), *d_out1 = dev<float>(size_t(R) * q_dim);
+    const int splits = 16;
+    float *d_part = dev<float>(attention_partial_floats(R, nh, hd, splits));
+    float *d_part1 = dev<float>(attention_partial_floats(R, nh, hd, splits));
+    const float scale = 1.f / std::sqrt(float(hd));
+    dspark_anchors(blocks, d_tok, 0);
+    dspark_prep_block_seqs(blocks, d_emb, H, d_tn, 1e-6f, d_masks, H, d_dx, d_prev, d_state, Rk, 0);
+    dspark_attn_prep_seqs(d_qkv, ld, 0, k_off, v_off, d_qn, d_kn, 1.f, 1e-6f, theta, nh, nkv, hd, blocks, d_q, 0);
+    dspark_block_attention_seqs(d_q, nh, nkv, hd, blocks, scale, d_out, q_dim, d_part, splits, TL);
+    bool own = true;
+    const auto tok = down_i(d_tok, S), prev = down_i(d_prev, S);
+    for (int i = 0; i < S; ++i) {
+      const size_t at = size_t(2 * i);
+      dspark_prep_block(P[size_t(i)], d_emb + size_t(i) * H, d_tn, 1e-6f, d_masks, 2, H, d_dx1 + at * H, d_prev1,
+                        d_state1, Rk, 0);
+      KvRef kv{dK1[size_t(i)], dV1[size_t(i)], nullptr, nullptr};
+      kv.saturate = true;
+      kv.ring = rings[i];
+      attn_prep(d_qkv + at * ld, ld, 0, k_off, v_off, d_qn, d_kn, 1.f, 1e-6f, theta, hd, nh, nkv, hd, 2, P[size_t(i)],
+                kPosPosition, false, d_q1 + at * q_dim, kv, 0);
+      dspark_block_attention(d_q1 + at * q_dim, dK1[size_t(i)], dV1[size_t(i)], nh, nkv, hd, 2, window[i], scale,
+                             P[size_t(i)], d_out1 + at * q_dim, q_dim, d_part1, splits, TL, rings[i]);
+      const size_t cells = size_t(rings[i] ? ring : cap) * kv_dim;
+      own = own && tok[size_t(i)] == 11 + 101 * i && prev[size_t(i)] == tok[size_t(i)] &&
+            bits_equal(down_f16(dK[size_t(i)], cells), down_f16(dK1[size_t(i)], cells)) &&
+            bits_equal(down_f16(dV[size_t(i)], cells), down_f16(dV1[size_t(i)], cells));
+    }
+    own = own && bits_equal(down(d_dx, size_t(R) * H), down(d_dx1, size_t(R) * H)) &&
+          bits_equal(down(d_q, size_t(R) * q_dim), down(d_q1, size_t(R) * q_dim)) &&
+          bits_equal(down(d_out, size_t(R) * q_dim), down(d_out1, size_t(R) * q_dim));
+    std::printf("  %-4s %-48s\n", own ? "ok" : "FAIL", "a full table's blocks: each sequence's own launches");
+    if (!own) ++g_fail;
+
+    // the draft steps' rows of the full table: the joint rows and each sequence's draft
+    float *d_st = up(randv(size_t(S) * Rk, 0.5)), *d_w1 = up(randv(size_t(S) * Rk, 0.5));
+    float *d_hid = up(randv(size_t(S) * H, 0.5)), *d_joint = dev<float>(size_t(S) * J), *d_joint1 = dev<float>(J);
+    dspark_markov_pack(steps, 0, S, d_st, d_w1, d_hid, Rk, H, d_joint, 0);
+    const Vec joint = down(d_joint, size_t(S) * J);
+    bool rows_own = true;
+    for (int i = 0; i < S; ++i) {
+      DSparkSeqs one{};
+      one.e[0] = steps.e[i];
+      dspark_markov_pack(one, 0, 1, d_st + size_t(i) * Rk, d_w1 + size_t(i) * Rk, d_hid + size_t(i) * H, Rk, H,
+                         d_joint1, 0);
+      const Vec j1 = down(d_joint1, J);
+      rows_own = rows_own && std::equal(j1.begin(), j1.end(), joint.begin() + size_t(i) * J);
+    }
+    std::vector<int> picked(S);
+    for (int i = 0; i < S; ++i) picked[size_t(i)] = 500 + 3 * i;
+    CK(cudaMemcpy(d_prev, picked.data(), size_t(S) * sizeof(int), cudaMemcpyHostToDevice));
+    dspark_pick_step(steps, 0, S, 1, d_prev, 0);
+    for (int i = 0; i < S; ++i) {
+      const auto d = down_i(d_drafts[size_t(i)], 4);
+      rows_own = rows_own && d[0] == 0 && d[1] == picked[size_t(i)] && d[2] == 0;
+    }
+    std::printf("  %-4s %-48s\n", rows_own ? "ok" : "FAIL", "a full table's draft steps: each sequence's own");
+    if (!rows_own) ++g_fail;
+
+    // past the bounds
+    auto refused = [](const std::function<void()>& launch) {
+      try {
+        launch();
+      } catch (const std::invalid_argument&) {
+        return true;
+      }
+      return false;
+    };
+    DSparkBlockSeqs more = blocks, longer = blocks;
+    more.n = S + 1;            // a sequence more than the table's entries
+    longer.e[S - 1].rows = 3;  // a row more than a group's
+    bool bounded = refused([&] { dspark_anchors(more, d_tok, 0); });
+    bounded = bounded && refused([&] {
+      dspark_prep_block_seqs(longer, d_emb, H, d_tn, 1e-6f, d_masks, H, d_dx, d_prev, d_state, Rk, 0);
+    });
+    bounded = bounded && refused([&] {
+      dspark_attn_prep_seqs(d_qkv, ld, 0, k_off, v_off, d_qn, d_kn, 1.f, 1e-6f, theta, nh, nkv, hd, longer, d_q, 0);
+    });
+    bounded = bounded && refused([&] {
+      dspark_block_attention_seqs(d_q, nh, nkv, hd, more, scale, d_out, q_dim, d_part, splits, TL);
+    });
+    bounded = bounded && refused([&] { dspark_markov_pack(steps, 1, S, d_st, d_w1, d_hid, Rk, H, d_joint, 0); });
+    bounded = bounded && refused([&] { dspark_pick_step(steps, 0, S + 1, 1, d_prev, 0); });
+    std::printf("  %-4s %-48s\n", bounded ? "ok" : "FAIL", "a sequence or a row past a group's tables: refused");
+    if (!bounded) ++g_fail;
+
+    for (int i = 0; i < S; ++i)
+      for (void* p : std::initializer_list<void*>{P[size_t(i)], dK[size_t(i)], dV[size_t(i)], dK1[size_t(i)],
+                                                  dV1[size_t(i)], d_hr[size_t(i)], d_drafts[size_t(i)]})
+        cudaFree(p);
+    for (void* p : std::initializer_list<void*>{d_emb, d_tn, d_masks, d_dx, d_dx1, d_state, d_state1, d_tok, d_prev,
+                                                d_prev1, d_qkv, d_qn, d_kn, d_q, d_q1, d_out, d_out1, d_part, d_part1,
+                                                d_st, d_w1, d_hid, d_joint, d_joint1})
+      cudaFree(p);
+  }
 }
 
 void test_inkling2_sublayer_fusion() {

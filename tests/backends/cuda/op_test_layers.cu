@@ -188,7 +188,24 @@ void test_rmsnorm() {
       std::copy_n(&all[size_t(at[r]) * n], n, &want[size_t(r) * n]);
     }
     expect("rmsnorm_rows (6 picked rows): rmsnorm's bits", got, want, 0);
-    for (float* p : {dx, dw, y_all, y_at}) CK(cudaFree(p));
+    // as many rows as a launch takes (a group's: kDraftGroupRows), and one more refused
+    int most[kDraftGroupRows + 1];
+    for (int r = 0; r <= kDraftGroupRows; ++r) most[r] = (3 * r + 1) % rows;
+    float* y_most = dev<float>(size_t(kDraftGroupRows) * n);
+    rmsnorm_rows(dx, n, most, dw, 1.f, 1e-6f, y_most, n, kDraftGroupRows, n, 0);
+    const Vec full = down(y_most, size_t(kDraftGroupRows) * n);
+    Vec want_full(full.size());
+    for (int r = 0; r < kDraftGroupRows; ++r) std::copy_n(&all[size_t(most[r]) * n], n, &want_full[size_t(r) * n]);
+    expect("rmsnorm_rows (" + std::to_string(kDraftGroupRows) + " picked rows): rmsnorm's bits", full, want_full, 0);
+    bool refused = false;
+    try {
+      rmsnorm_rows(dx, n, most, dw, 1.f, 1e-6f, y_most, n, kDraftGroupRows + 1, n, 0);
+    } catch (const std::runtime_error&) {
+      refused = true;
+    }
+    std::printf("  %-4s %-48s\n", refused ? "ok" : "FAIL", "rmsnorm_rows: a row past a launch's refused");
+    g_fail += !refused;
+    for (float* p : {dx, dw, y_all, y_at, y_most}) CK(cudaFree(p));
   }
   both_layouts(16, 5408, test_rmsnorm_q8_split);
 }

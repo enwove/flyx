@@ -772,10 +772,10 @@ void test_draft_pick(int V, int K, bool plant, bool pick) {
     test_sign_add(512, false, "gemm_sign_rough_add (K=512 no bias)");
     test_sign_add(1280, true, "gemm_sign_rough_add (K=1280 + bias)");  // several rows cut K into other tables
 
-    {  // draft_pick_topk_seqs: four sequences' rows in a launch, the table's fourth to seventh (two greedy, two
-       // sampled; each its own position, parameters, confidence and margin): every row what draft_pick_topk gives it
-       // as a launch's one row, written at the sequence's step and nowhere else
-      constexpr int S = 4, first = 3, C = 97, at = 2, pos_add = 3;
+    {  // draft_pick_topk_seqs: five sequences' rows in a launch, the table's last five (three greedy, two sampled;
+       // each its own position, parameters, confidence and margin): every row what draft_pick_topk gives it as a
+       // launch's one row, written at the sequence's step and nowhere else; a row past the table's entries refused
+      constexpr int S = 5, first = kDraftGroupSeqs - S, C = 97, at = 2, pos_add = 3;
       seed("draft_pick_topk_seqs");
       const int ld = kDraftPickFloats + 3;
       std::vector<float> h_rows(size_t(S) * ld, 0.f);
@@ -828,8 +828,16 @@ void test_draft_pick(int V, int K, bool plant, bool pick) {
                     mg[0] == 0.f && mg[1] == 0.f && mg[3] == 0.f;
         CK(cudaFree(d_one));
       }
-      std::printf("  %-4s %-48s\n", seqs_same ? "ok" : "FAIL", "draft_pick_topk_seqs (4 sequences): its own launch");
+      std::printf("  %-4s %-48s\n", seqs_same ? "ok" : "FAIL", "draft_pick_topk_seqs (5 sequences): its own launch");
       g_fail += !seqs_same;
+      bool past = false;
+      try {
+        draft_pick_topk_seqs(d_all, ld, S, seqs, first + 1, pos_add, at, d_idx, 0);
+      } catch (const std::invalid_argument&) {
+        past = true;
+      }
+      std::printf("  %-4s %-48s\n", past ? "ok" : "FAIL", "draft_pick_topk_seqs: a row past the table refused");
+      g_fail += !past;
       for (int r = 0; r < S; ++r) {
         CK(cudaFree(dP[r]));
         CK(cudaFree(dG[r]));
