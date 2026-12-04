@@ -17,7 +17,7 @@
 //   W4A4 kernels, tiny_w4a4.flyx, a Qwen3.5 128 wide): the
 //   float64 backend's tokens, teacher forced, with the same prefill passes
 //   (the rounding depends on a pass's rows); asked for by name
-//   (--activations nvfp4/bf16) in a file that says bf16 inputs, the same tokens.
+//   (--activations nvfp4/bf16, or nvfp4 alone) in a file that says bf16 inputs, the same tokens.
 // * gpt-oss's thinking budget through the request path: its analysis closed, the model's own tokens after the
 //   close; what a spent budget refuses, as the tokenizer writes it, and a refusal held there in the model's reply.
 // * gpt-oss's experts on mapped expert pages (CUDA): a split's tokens full residency's.
@@ -1606,9 +1606,11 @@ void nvfp4_inputs(const std::string& dir, const std::string& backend) {
   const std::string path = dir + "/tiny_w4a4.flyx";
   if (!fp4_inputs_here(path, backend, "NVFP4 inputs").empty()) {  // what this checks needs FP4 tensor cores
     // Asked for by name where the device cannot compute them: refused at open, not bf16 inputs instead.
-    const std::string why = refusal(dir + "/tiny_w4a4_a16.flyx", backend, {.activations = "nvfp4/bf16"});
-    check(why.find("cannot compute") != std::string::npos,
-          "NVFP4 inputs asked for without FP4 tensor cores: refused (" + why + ")");
+    for (const char* asked : {"nvfp4/bf16", "nvfp4"}) {
+      const std::string why = refusal(dir + "/tiny_w4a4_a16.flyx", backend, {.activations = asked});
+      check(why.find("cannot compute") != std::string::npos,
+            "NVFP4 inputs asked for as " + std::string(asked) + " without FP4 tensor cores: refused (" + why + ")");
+    }
     return;
   }
   std::vector<int32_t> prompt;
@@ -1641,16 +1643,20 @@ void nvfp4_inputs(const std::string& dir, const std::string& backend) {
   }
   auto spec = engine(path, backend, {.speculative = true, .prefill_chunk = 64});
   check(tokens_of(*plain, prompt, 32) == tokens_of(*spec, prompt, 32), "NVFP4 inputs: the MTP drafter changes nothing");
-  // Asked for by name (--activations nvfp4/bf16) in a file of the same weights that says bf16 inputs: the tokens of
-  // the file that says NVFP4, greedy and sampled; by default, that file's with --activations exact.
+  // Asked for by name (--activations nvfp4/bf16, or nvfp4 alone) in a file of the same weights that says bf16 inputs:
+  // the tokens of the file that says NVFP4, greedy and sampled; by default, that file's with --activations exact.
   const std::string a16 = dir + "/tiny_w4a4_a16.flyx";
   auto asked = engine(a16, backend, {.prefill_chunk = 64, .activations = "nvfp4/bf16"});
+  auto asked_bare = engine(a16, backend, {.prefill_chunk = 64, .activations = "nvfp4"});
   auto as_said = engine(a16, backend, {.prefill_chunk = 64});
   auto exact = engine(path, backend, {.prefill_chunk = 64, .activations = "exact"});
   for (bool sampling : {false, true}) {
     const std::string how = sampling ? "sampled" : "greedy";
-    check(tokens_of(*asked, prompt, 32, sampling) == tokens_of(*plain, prompt, 32, sampling),
+    const std::vector<int32_t> said_nvfp4 = tokens_of(*plain, prompt, 32, sampling);
+    check(tokens_of(*asked, prompt, 32, sampling) == said_nvfp4,
           "NVFP4 inputs asked for in a file that says bf16: the tokens of the file that says NVFP4 (" + how + ")");
+    check(tokens_of(*asked_bare, prompt, 32, sampling) == said_nvfp4,
+          "  asked for as nvfp4 alone: the same tokens (" + how + ")");
     check(tokens_of(*as_said, prompt, 32, sampling) == tokens_of(*exact, prompt, 32, sampling),
           "  not asked for: that file's with --activations exact (" + how + ")");
   }
@@ -1665,8 +1671,9 @@ void nvfp4_inputs(const std::string& dir, const std::string& backend) {
             tokens_of(*engine(dir + "/tiny.flyx", backend, {.prefill_chunk = 64}), short_prompt, 16),
         "NVFP4 inputs asked for without NVFP4 weights: the tokens without the word");
   // PREFILL/DECODE: NVFP4 rounds are no mode of its (refused, naming the modes)
-  const std::string bare = refusal(path, backend, {.activations = "nvfp4"});
-  check(bare.find("nvfp4/bf16") != std::string::npos, "--activations nvfp4 (NVFP4 rounds too): refused (" + bare + ")");
+  const std::string rounds = refusal(path, backend, {.activations = "nvfp4/nvfp4"});
+  check(rounds.find("nvfp4/bf16") != std::string::npos,
+        "--activations nvfp4/nvfp4 (NVFP4 rounds too): refused (" + rounds + ")");
 }
 void split_shards(const std::string& dir, const std::string& backend) {
   auto single = engine(dir + "/tiny_gguf.gguf", backend);

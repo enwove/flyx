@@ -153,11 +153,11 @@ class Tables {
   int mlp_block(const std::string& prefix, int hidden, int inter, double norm_offset, double eps, const NameFn& n);
   // How weights round their inputs: `how` (ModelOptions::activations) PREFILL[/DECODE], the inputs of passes of more
   // rows then of rounds (the same where left out): "" = as the file has it, "exact" = the formats' own rounding in
-  // every pass, "q8" = GGML blocks' 8 bits (their default), "nvfp4/bf16" = NVFP4 weights take NVFP4 inputs in passes of
-  // more rows whatever the file says, "bf16" / "mxfp8" / "mxfp8/q8" = MXFP4 weights take bf16, MXFP8, or MXFP8 then 8
-  // bits (other weights as the file has it); `declared` what the file says of its NVFP4 weights' inputs
-  // ("bf16", "nvfp4", or "": NVFP4); `fp4_inputs` whether the device computes NVFP4 inputs (else bf16 ones by
-  // default, asked for, NVFP4 ones, which the backend refuses). False with *err set for anything else.
+  // every pass, "q8" = GGML blocks' 8 bits (their default), "nvfp4/bf16" (or "nvfp4") = NVFP4 weights take NVFP4
+  // inputs in passes of more rows whatever the file says, "bf16" / "mxfp8" / "mxfp8/q8" = MXFP4 weights take bf16,
+  // MXFP8, or MXFP8 then 8 bits (other weights as the file has it); `declared` what the file says of its NVFP4
+  // weights' inputs ("bf16", "nvfp4", or "": NVFP4); `fp4_inputs` whether the device computes NVFP4 inputs (else bf16
+  // ones by default, asked for, NVFP4 ones, which the backend refuses). False with *err set for anything else.
   bool set_activations(const std::string& how, const std::string& declared, bool fp4_inputs, std::string* err);
 
   std::vector<flyx_weight> weights;

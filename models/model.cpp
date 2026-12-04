@@ -407,9 +407,11 @@ int Tables::weight(const std::string& name, std::vector<int64_t> shape, const st
 
 bool Tables::set_activations(const std::string& how, const std::string& declared, bool fp4_inputs,
                               std::string* err) {
-  // PREFILL[/DECODE]: the inputs of prefill passes, then of rounds (the same where left out)
-  const size_t slash = how.find('/');
-  const std::string pre = how.substr(0, slash), dec = slash == std::string::npos ? pre : how.substr(slash + 1);
+  // PREFILL[/DECODE]: the inputs of prefill passes, then of rounds (the same where left out).  "nvfp4" alone names
+  // nvfp4/bf16: NVFP4 inputs are a mode of prefill passes alone, so "nvfp4/nvfp4" is refused.
+  const std::string spelled = how == "nvfp4" ? "nvfp4/bf16" : how;
+  const size_t slash = spelled.find('/');
+  const std::string pre = spelled.substr(0, slash), dec = slash == std::string::npos ? pre : spelled.substr(slash + 1);
   const std::string mode = pre == dec ? pre : pre + "/" + dec;
   if (mode != "" && mode != "exact" && mode != "q8" && mode != "bf16" && mode != "mxfp8" && mode != "mxfp8/q8" &&
       mode != "nvfp4/bf16")

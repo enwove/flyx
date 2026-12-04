@@ -296,8 +296,8 @@ sums; the reference (`linear_a4`, and `cpu_ref` in passes of the same rows)
 rounds the same way. The kernels need K a multiple of 128 and sm_120a: a
 backend that cannot compute the contract refuses the model at open rather
 than computing another one. `--activations exact` keeps bf16 inputs in
-every pass; `--activations nvfp4/bf16` gives NVFP4 inputs in passes of more
-rows whatever the file says, with the same refusals.
+every pass; `--activations nvfp4/bf16` (or `nvfp4`) gives NVFP4 inputs in
+passes of more rows whatever the file says, with the same refusals.
 
 Tolerances are relative errors against the float64 reference as the tests
 check them; "golden" means covered end to end by `golden_test` (tiny models
@@ -350,7 +350,7 @@ against the reference) rather than by a kernel test.
 | moe_w4a4, moe_a4_bytes, moe_w4a4_supported | ops::linear_expert_f64 of the rows as round_nvfp4_terms gives them and the dequantized NVFP4 experts with their per-expert scales; SiTU of gate and up (sm_120a block-scaled FP4 MMA, 64-row tasks, both terms through each weight fragment into one float32 sum an output in ascending K) | 3e-5 raw and down, 1.5e-4 SiTU | R, K (a row's bits in passes of 17 and 20 rows as of 37, in calls of 33 and 4 rows of one 37-row pass, in a pass of 300 rows and in groups of 256); a round's rows keep the 16-row kernel's bits | test_inkling2_moe |
 | gemm_on_glu_bf16 | gemm_on_glu into bf16 rows (accumulate: the float32 sum with the row's value, rounded once; the down projection into a prefill pass's bf16 residual) | exact against gemm_w4a4 then the sum and the rounding | C | test_gemm_w4a4 |
 | gemm_staged_bf16 | gemm_w4a4 on the scratch's float32 rows, each product rounded once to bf16 (y16; the GDN in-projection of a prefill pass) | exact against gemm_w4a4 then the rounding | C | test_gemm_w4a4 |
-| gemm_w4a4 | linear_a4: linear of the rows as round_nvfp4 gives them and the dequantized NVFP4 weights (FLYX_ACT_NVFP4_BF16: passes of more than 16 rows of a file that declares NVFP4 inputs, or of any file with `--activations nvfp4/bf16`) | 1e-5; against bf16 activations ~1e-1 (their NVFP4 rounding); every tile configuration the same bits (64-value k steps in order) | K | test_gemm_w4a4; end to end gguf_e2e_test (tiny_w4a4.flyx against cpu_ref, teacher forced; tiny_w4a4_a16.flyx with `--activations nvfp4/bf16`: its tokens, greedy and sampled) |
+| gemm_w4a4 | linear_a4: linear of the rows as round_nvfp4 gives them and the dequantized NVFP4 weights (FLYX_ACT_NVFP4_BF16: passes of more than 16 rows of a file that declares NVFP4 inputs, or of any file with `--activations nvfp4/bf16` or `nvfp4`) | 1e-5; against bf16 activations ~1e-1 (their NVFP4 rounding); every tile configuration the same bits (64-value k steps in order) | K | test_gemm_w4a4; end to end gguf_e2e_test (tiny_w4a4.flyx against cpu_ref, teacher forced; tiny_w4a4_a16.flyx with `--activations nvfp4/bf16` and with `nvfp4`: its tokens, greedy and sampled) |
 | fp4_decode_test | e2m1_to_double | exact | - | test_fp4 |
 | quantize_nvfp4 | dequant_nvfp4 (drafter linear weights (MTP, DFlash2, DSpark, DSpine) under `draft_weights=nvfp4` or `auto` beside NVFP4 / tight VRAM (DSpine's beside a BF16 target too), and NVFP4 draft head; drafts only) | block error <= 1.07/6 of the block max | R (row-chunked streaming quantization matches single-call bits identically) | test_quantize_nvfp4 |
 | quantize_q8_0 | Q8_0 of a bf16 matrix: d = binary16(max abs / 127) a block of 32, q = round(w / d) (drafter linear weights (DFlash2, DSpark, DSpine) under `draft_weights=q8` or `auto` beside GGML block weights, DeepSpec DSpark's beside a BF16 target too; drafts only) | exact (codes and scales as the host computes them) | R (row-chunked streaming quantization matches single-call bits identically) | test_quantize_q8_0 |

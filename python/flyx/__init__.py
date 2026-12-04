@@ -162,8 +162,8 @@ class Engine:
         """max_ctx: tokens, or "max": the model's own context, or the longest the GPU and host memory hold.
         width: drafts per round (0: chosen each round by the speculation controller).
         activations: PREFILL[/DECODE] (docs/models.md, Precision), None as the file has it: "q8", "bf16", "mxfp8",
-        "mxfp8/q8" (gpt-oss's MXFP4 experts), "nvfp4/bf16" (NVFP4 weights' NVFP4 prefill whatever the file says) or
-        "exact" (every format's own rounding everywhere).
+        "mxfp8/q8" (gpt-oss's MXFP4 experts), "nvfp4/bf16" or "nvfp4" (NVFP4 weights' NVFP4 prefill whatever the file
+        says) or "exact" (every format's own rounding everywhere).
         kv: None (binary16 where 32 GB of GPU memory are left after the weights and on Llama, Qwen4Exp and gpt-oss
         models, else FP8), "fp8" or "16" (binary16, llama.cpp's).
         chat_template: a Jinja template's source (not a path), used instead of the model file's.

@@ -289,8 +289,8 @@ std::string engine_flags_help(int ctx) {
          "  --activations P[/D]  the inputs of prefill passes / of rounds (D = P where left out): q8 (GGML\n"
          "                       blocks, their default: llama.cpp's), bf16 or mxfp8 or mxfp8/q8 (MXFP4 experts: as\n"
          "                       vLLM, as SGLang (sm_120), or SGLang's prefill with llama.cpp's rounds),\n"
-         "                       nvfp4/bf16 (NVFP4 weights' NVFP4 prefill whatever the file says), exact (every\n"
-         "                       format's own rounding everywhere); default: as the file has it\n"
+         "                       nvfp4/bf16 or nvfp4 (NVFP4 weights' NVFP4 prefill whatever the file says),\n"
+         "                       exact (every format's own rounding everywhere); default: as the file has it\n"
          "  --chat-template F    a Jinja chat template file instead of the model's\n";
 }
 

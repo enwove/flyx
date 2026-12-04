@@ -52,7 +52,7 @@ Every n-gram table placement (`--ple auto|gpu|host|disk|hybrid`) reads a table f
 
 ### Precision
 
-`--activations PREFILL[/DECODE]` (or `FLYX_ACTIVATIONS`) names the inputs a weight multiplies in prefill passes (more than 16 rows), then in decoding rounds (1 to 16 rows: plain decoding and verifying drafts); `/DECODE` left out means the same as prefill. Unset, each weight takes what its file says. [Numerics](design/numerics.md#against-llamacpp) holds each choice against llama.cpp's.
+`--activations PREFILL[/DECODE]` (or `FLYX_ACTIVATIONS`) names the inputs a weight multiplies in prefill passes (more than 16 rows), then in decoding rounds (1 to 16 rows: plain decoding and verifying drafts); `/DECODE` left out means the same as prefill, but `nvfp4` alone is `nvfp4/bf16` (NVFP4 inputs are a mode of prefill passes alone). Unset, each weight takes what its file says. [Numerics](design/numerics.md#against-llamacpp) holds each choice against llama.cpp's.
 
 | Weights | Unset | `--activations` |
 |---|---|---|

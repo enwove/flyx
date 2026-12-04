@@ -168,9 +168,10 @@ struct EngineOptions {
   std::vector<size_t> cycle;
   // Backend options, "key=value,..." (backends/<name> documents them), passed through to the backend.
   std::string backend_options;
-  // How linears round their inputs: "" = as each weight's file has it (GGML block weights: 8-bit inputs in
-  // prefill passes); "exact" = the formats' own rounding in every pass; "nvfp4" = NVFP4 weights
-  // take NVFP4 inputs in prefill passes whatever the file says (a backend that cannot compute them refuses).
+  // How linears round their inputs, PREFILL[/DECODE]: the inputs of prefill passes, then of rounds (the same where left
+  // out); "" = as each weight's file has it (GGML block weights: 8-bit inputs in prefill passes).  The modes are
+  // interfaces::ModelOptions::activations' ("nvfp4" alone is "nvfp4/bf16"; docs/models.md, Precision); a backend that
+  // cannot compute one refuses the model.
   std::string activations;
   // A Jinja chat template to use instead of the one in the model file (its source, not a path).
   std::string chat_template;

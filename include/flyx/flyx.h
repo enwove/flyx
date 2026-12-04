@@ -71,10 +71,10 @@ typedef struct {
   const char* activations;  /* PREFILL[/DECODE], the inputs of prefill passes then of rounds (DECODE = PREFILL where
                                left out); NULL = as each weight's file has it. "q8": GGML blocks in 8 bits (their
                                default, llama.cpp's); "bf16", "mxfp8", "mxfp8/q8": MXFP4 weights (gpt-oss's experts)
-                               as vLLM, as SGLang, or SGLang's prefill with llama.cpp's rounds; "nvfp4/bf16": NVFP4
-                               weights' NVFP4 prefill whatever the file says; "exact": every format's own rounding
-                               everywhere. Other weights as without the word; a backend that cannot compute a mode
-                               refuses the model (docs/models.md, Precision) */
+                               as vLLM, as SGLang, or SGLang's prefill with llama.cpp's rounds; "nvfp4/bf16" (or
+                               "nvfp4"): NVFP4 weights' NVFP4 prefill whatever the file says; "exact": every format's
+                               own rounding everywhere. Other weights as without the word; a backend that cannot
+                               compute a mode refuses the model (docs/models.md, Precision) */
   const char* chat_template; /* a Jinja chat template's source, used instead of the model file's; NULL = the file's */
   const char* drafter_file; /* drafters in files of their own: a GGUF holding the MTP layer, or a block drafter's file
                                (python/convert --draft alone); several separated by newlines; NULL = none */
