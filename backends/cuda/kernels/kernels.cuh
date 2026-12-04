@@ -131,6 +131,12 @@ inline constexpr int kNvfp4RoundsMma = 0, kNvfp4RoundsVec = 1, kNvfp4RoundsQ8 = 
 // GPU order, expert_cpu_order=gpu).  Another arithmetic contract, not a tuning.  A load resolves it with the rounds
 // (resolve_nvfp4_decode: exact on an NVFP4 expert file under the q8 rounds unless given, else fast).
 inline constexpr int kSituFast = 0, kSituExact = 1;
+// The most block rows of a group of drafting sequences whose kernels run together (DSpark in a round of several
+// sequences, regions/batch_rel.cpp; KernelOptions::draft_group_rows): the rows a launch of the drafter's projections
+// takes with a row's own bits (the 1..16-row kernels).  A drafting sequence has two of them and more (its anchor's
+// and a draft's), so a group has kDraftGroupSeqs sequences at most.
+constexpr int kDraftGroupRows = 16;
+constexpr int kDraftGroupSeqs = kDraftGroupRows / 2;
 struct KernelOptions {
   int tuning = -1;            // GEMM tuning table (gemm_tuning_for), -1 = the defaults
   bool row_gemms = false;     // every GEMM on the CUDA-core row path (debugging)
@@ -258,6 +264,8 @@ struct KernelOptions {
   bool side_kv = true;        // ... a sliding-window round's K and V projections beside the q path
   bool side_drafts = true;    // ... a shared round's groups of drafting sequences by turns there and on the round's
                               // stream, adjacent groups side by side (regions/batch_rel.cpp).  Same drafts
+  int draft_group_rows = kDraftGroupRows;  // the most block rows of such a group: a round's drafting sequences
+                              // are one group where their rows fit one.  Same drafts
   bool attn_group = true;     // a round's relative attention block whose input projections are all packed with 8-bit
                               // inputs (q|gate|rel, sink, k, v, a global block's taps): each input's norm staged
                               // once and the projections in one launch (gemm_blocks_round_group).  Same bits
@@ -918,12 +926,8 @@ void draft_pick_topk(float* rough, int ld, int rows, int k, int* idx, float* val
                      float* prob = nullptr, float* margin = nullptr, const DevParams* P = nullptr, int pos_add = 0,
                      const DevGen* G = nullptr, int cap = kDraftCandCap);
 // A group of drafting sequences whose kernels run together, a launch of each for all of them (DSpark's draft steps;
-// a round of several sequences: regions/batch_rel.cpp).  kDraftGroupRows: the most block rows of a group, the rows
-// a launch of the drafter's projections takes with a row's own bits (the 1..16-row kernels); a drafting sequence has
-// two of them and more (its anchor's and a draft's), so a group has kDraftGroupSeqs sequences at most.  Each
-// sequence's own values, an entry a sequence, which a launch takes by value.
-constexpr int kDraftGroupRows = 16;
-constexpr int kDraftGroupSeqs = kDraftGroupRows / 2;
+// a round of several sequences: regions/batch_rel.cpp; kDraftGroupRows block rows, kDraftGroupSeqs sequences at
+// most): each sequence's own values, an entry a sequence, which a launch takes by value.
 struct DSparkSeq {
   const DevParams* P;  // its position, anchor and oracle
   const DevGen* G;     // its sampling parameters (a sampled draft's noise)

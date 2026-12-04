@@ -731,11 +731,16 @@ struct BatchDFlash {
 // of several sequences.  A drafting sequence has two of them and more: kDraftRoundSeqs such sequences a round.
 constexpr int kDraftRoundRows = FLYX_MAX_ROWS;
 constexpr int kDraftRoundSeqs = kDraftRoundRows / 2;
-// Those sequences (the sequences of a group in one launch of each kernel), kDraftRoundSeqs rows, a row a sequence:
-// its anchor and the anchor's embedding (the target's hidden width); the draft steps' state: its last token, its
-// Markov state and vector (the Markov rank), its joint row (2 rank + 2 hidden) and that row's projection (3 rank),
-// the Markov head's candidate scores (kDraftCandCap) and the Markov embedding's row (rank).
+// Those sequences (the sequences of a group in one launch of each kernel).  Their block rows, kDraftRoundRows, a
+// group's after the rows of the groups before it: the residual, the normed rows, the projections (ld_proj a row),
+// the attention's and SwiGLU's rows (ld_act), the queries, the drafts' normed rows and the attention's partials.
+// kDraftRoundSeqs rows, a row a sequence: its anchor and the anchor's embedding (the target's hidden width); the
+// draft steps' state: its last token, its Markov state and vector (the Markov rank), its joint row (2 rank + 2
+// hidden) and that row's projection (3 rank), the Markov head's candidate scores (kDraftCandCap) and the Markov
+// embedding's row (rank).
 struct BatchDSpark {
+  float *x = nullptr, *h = nullptr, *proj = nullptr, *act = nullptr, *q = nullptr, *hn = nullptr, *part = nullptr;
+  int ld_proj = 0, ld_act = 0;
   int *tok = nullptr, *prev = nullptr;
   float *emb = nullptr, *state = nullptr, *joint = nullptr, *jout = nullptr, *markov = nullptr, *bias = nullptr,
         *w1 = nullptr;
