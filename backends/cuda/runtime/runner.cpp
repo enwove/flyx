@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cstdio>
+#include <mutex>
 #include <exception>
 #include <string>
 #include <thread>
@@ -2236,8 +2237,7 @@ int launch(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
     std::call_once(once, [&] {
       cudaStreamCreateWithFlags(&g_fault_stream, cudaStreamNonBlocking);
       g_fault_countdown.store(std::atoi(e));
-      std::fprintf(stderr, "flyx-cuda: REPRO fault armed at dependent launch %d of the first lookup round
-", std::atoi(e));
+      std::fprintf(stderr, "flyx-cuda: REPRO fault armed at dependent launch %d of the first lookup round%c", std::atoi(e), 10);
     });
   }
   return submit_round(p, s, g);
