@@ -5598,13 +5598,20 @@ void request_session_bills(const std::string& model, flyx_backend_api* delegated
             "wider passes refused again: the move undone, the session on the layout it left (" + change.why + ")");
   }
   // The backend names rows no cut takes for the wider passes beside a session keeping its sequence through a move down
-  // (prefill_rows(1024) 2,048): asked before the passes are lowered (its every answer that), and once they are
-  // lowered (its first answer 1,024, the next 2,048).  No room the session's sequence gives back changes the answer:
-  // the sequence is kept and the passes not asked again, nor the refusal cleared where the passes were lowered; the
-  // move undone and reporting the refusal, the passes and the backend's rows for them what they were (paired: never
-  // the wider passes with the narrower ones' rows).
-  for (const int bad_from : {1, 2}) {
-    const std::string when = bad_from == 1 ? "before the passes are lowered" : "once the passes are lowered";
+  // (prefill_rows(1024) 2,048 or 1,025: past the passes' rows): asked before the passes are lowered (its every answer
+  // that), and once they are lowered (its first answer 1,024, or 768, a cut of them, the next the bad one).  No room
+  // the session's sequence gives back changes the answer: the sequence is kept and the passes not asked again, nor the
+  // refusal cleared where the passes were lowered; the move undone and reporting the refusal, the passes and the
+  // backend's rows for them what they were (paired: never the wider passes with the narrower ones' rows, nor the rows
+  // of the first answer installed without the passes).
+  struct Answers {
+    int first, bad_from, bad;  // prefill_rows(1024)'s answers: `first` (0: 1,024) until the bad_from-th, then `bad`
+  };
+  for (const Answers a : {Answers{0, 1, 2048}, Answers{0, 2, 2048}, Answers{0, 1, 1025}, Answers{768, 2, 1025}}) {
+    const int bad_from = a.bad_from;
+    const std::string when = (bad_from == 1 ? "before the passes are lowered (" : "once the passes are lowered (") +
+                             (a.first ? std::to_string(a.first) + ", then " : std::string()) + std::to_string(a.bad) +
+                             ")";
     const EngineOptions eo = setup(600);
     delegated->prefill_rows = hook_prefill_rows;
     Engine e;
@@ -5617,15 +5624,16 @@ void request_session_bills(const std::string& model, flyx_backend_api* delegated
     const flyx_seq* seq = s.seq();
     const int seqs = g_seq_new_calls;
     g_backend_rows_at = 1024;
+    g_backend_rows = a.first;
     g_backend_rows_bad_from = bad_from;
-    g_backend_rows_bad = 2048;
+    g_backend_rows_bad = a.bad;
     Engine::PlanChange change;
     move(e, s, experts - 1, 1024, false, &change);
     check(s.seq() == seq && g_seq_new_calls == seqs,
           "the backend's rows refused " + when + ": the session's sequence is not released (" +
               std::to_string(g_seq_new_calls - seqs) + " made again; " + change.why + ")");
     check(change.epoch == 0 && e.plan_facts(s.plan()).experts == experts &&
-              change.why.find("prefill_rows(1024) gave 2048") != std::string::npos,
+              change.why.find("prefill_rows(1024) gave " + std::to_string(a.bad)) != std::string::npos,
           "the backend's rows refused " + when + ": the move undone, reporting the refusal (" + change.why + ")");
     check(e.prefill_chunk() == 512 && e.prefill_rows() == rows_had && g_backend_rows_asks == bad_from,
           "the backend's rows refused " + when + ": the passes and their backend rows as they were (" +
