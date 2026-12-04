@@ -1,8 +1,8 @@
 # Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 """Check the Model page with Playwright against a stubbed server: the model served with its load settings (what a
 reload posts, --prefer kept, the command line as real shells read it), a context memory cut short and why, the
-library (Hugging Face; this machine's folders with their models), a server with nothing loaded, and the Overview's way
-to the library.
+library (Hugging Face; this machine's folders with their models), a server with nothing loaded, the load settings a
+load's gear opens before it starts (what the first load posts), and the Overview's way to the library.
 Use --browser msedge for Edge."""
 import argparse
 import base64
@@ -220,6 +220,7 @@ class Server:
 
     def __init__(self, page, tm, dialog=(200, LISTING), gpu_apps=None, catalog=None, folders=None):
         self.tm, self.dialog, self.posted, self.deleted, self.dialogs = tm, dialog, [], [], []
+        self.load_error = None  # what POST /v1/load refuses with (HTTP 400), when set
         self.gpu_apps = copy.deepcopy(gpu_apps) if gpu_apps is not None else None
         self.catalog = catalog if catalog is not None else CATALOG
         self.folders = folders if folders is not None else FOLDERS
@@ -240,6 +241,8 @@ class Server:
         query = parse_qs(urlparse(url).query)
         if method == "POST" and url.endswith("/v1/load"):
             self.posted.append(route.request.post_data_json)
+            if self.load_error:
+                return route.fulfill(status=400, json={"error": {"message": self.load_error, "type": "invalid_request_error"}})
             return route.fulfill(json={})
         if method == "GET" and "/v1/device/processes" in url:
             kind = query.get("kind", ["vram"])[0]
@@ -1269,23 +1272,33 @@ def check_switch_companions(open_page, want):
     page.close()
 
 
+# What a load from the library posts with nothing served and its settings never opened: the defaults, as before the
+# settings could be opened first.  kv "auto": the engine's default, not the server's --kv (null would keep that);
+# kv_gpu, vram_reserve and ram_reserve null, so that the server's --kv-gpu, --vram-reserve and --ram-reserve hold.
+DEFAULT_LOAD = {"ctx": None, "kv": "auto", "kv_ram": "auto", "kv_gpu": None, "vram_reserve": None, "ram_reserve": None,
+                "name": None, "lora": None, "prefer": None, "speculative": True, "drafter": "", "drafters": [],
+                "width": None, "draft_trees": None, "lookup": True, "draft_head": None, "draft_weights": None,
+                "vision": True, "mmproj": None, "vision_device": "disk", "vision_quant": "q8", "vision_max_tokens": None}
+
+
+def posting(page, button):
+    """Clicks `button` and waits for the POST /v1/load it makes."""
+    with page.expect_request(lambda r: r.method == "POST" and r.url.endswith("/v1/load")):
+        page.locator(button).click()
+
+
 def check_nothing_served(page, server, remembered):
-    """No model: the library first; no settings to show, so a load takes the defaults; the last load as it was."""
+    """No model: the library first; a load whose settings were never opened takes the defaults; the last load as it
+    was."""
     expect(page.locator("#mv-library")).to_be_visible()
     expect(page.locator("#mv-state")).to_have_count(0)
     page.locator('#mf-files .mrow[data-name$=":Q5_K_M"]').click()
     expect(page.locator("#mf-load")).to_have_text("Load model")
-    expect(page.locator("#mf-tosettings")).to_have_count(0)
+    expect(page.locator("#mf-gear")).to_be_visible()
     expect(page.locator("#hf-drafters .btn")).to_have_count(0)
-    with page.expect_request(lambda r: r.method == "POST" and r.url.endswith("/v1/load")):
-        page.locator("#mf-load").click()
+    posting(page, "#mf-load")
     expect(page.locator("#mv-current")).to_be_visible()
-    body = server.posted[-1]
-    # kv "auto": the engine's default, not the server's --kv (null would keep that);
-    # vram_reserve/ram_reserve stay null so CLI --vram-reserve / --ram-reserve are preserved on first load.
-    assert (body["model"], body["ctx"], body["kv"], body["kv_ram"], body["kv_gpu"], body["speculative"], body["drafter"], body["drafters"]) == \
-        (REPO + ":Q5_K_M", None, "auto", "auto", None, True, "", []), body
-    assert body["vram_reserve"] is None and body["ram_reserve"] is None, body
+    assert server.posted[-1] == dict(DEFAULT_LOAD, model=REPO + ":Q5_K_M"), server.posted[-1]
     expect(page.locator("#mf-settings")).to_have_count(0)
     expect(page.locator("#ld-reload")).to_be_hidden()
     expect(page.locator("#ld-unload")).to_be_hidden()
@@ -1302,6 +1315,183 @@ def check_nothing_served(page, server, remembered):
     page.locator("#act-explore").click()
     expect(page.locator("#tab-model")).to_be_visible()
     expect(page.locator("#mv-library")).to_be_visible()
+
+
+def check_settings_before_load(open_page, remembered):
+    """Nothing served: a load's gear opens the same load settings over the library, from the defaults such a load takes
+    and with what is known of the model before it loads; what is chosen there goes with that first load, in its one
+    POST /v1/load, and a field the server refuses says why there.  Beside "Load the last model again" they start from
+    that load, which goes as it was when they are left unloaded."""
+    page, server = open_page(telemetry(None, remembered))
+    expect(page.locator("#mv-library")).to_be_visible()
+    page.locator('#mf-files .mrow[data-name$=":Q5_K_M"]').click()
+    gear, dialog = page.locator("#mf-gear"), page.locator("#mf-gear-dialog")
+    expect(gear).not_to_have_class(re.compile(r"\bon\b"))
+    gear.click()
+    expect(dialog).to_be_visible()
+    expect(page.locator("#mf-gear-model")).to_have_text(REPO + ":Q5_K_M")
+    facts = page.locator("#mf-gear-facts")  # the file's size, the repository's own context, the fit the server counted
+    expect(facts).to_contain_text("19.4 GB")
+    expect(facts).to_contain_text("262,144")
+    expect(facts.locator(".tag2")).to_have_count(1)
+    expect(dialog.locator("#mf-settings")).to_have_count(1)
+    expect(page.locator("#mf-settings")).to_have_count(1)  # the one panel, no copy of it elsewhere on the page
+    expect(page.locator("#mf-ctx")).to_have_value("")
+    expect(page.locator("#mf-reset")).to_have_count(0)  # the defaults: nothing changed
+    expect(page.locator("#mf-reload")).to_have_count(0)
+    page.locator("#mf-ctx").fill("4096")
+    page.locator("#mf-kv").select_option("16")
+    page.locator("#mf-name").fill("tiny-chat")
+    expect(page.locator('[data-k="ctx"] .was')).to_have_text("was auto")
+    page.locator('#lset-tabs [data-stab="spec"]').click()
+    expect(page.locator("#sd-base")).to_be_visible()  # the drafters verified for the model chosen, offered before it loads
+    page.locator("#sd-on").uncheck(force=True)
+    expect(page.locator('#lset-tabs [data-stab="spec"] .sum')).to_have_text("off")
+    for flag in ("--ctx 4096", "--kv 16", "--no-spec", "--name tiny-chat"):
+        expect(page.locator("#mf-cmd")).to_contain_text(flag)
+    expect(page.locator("#mf-reset")).to_have_text("Reset to the defaults")
+    page.locator("#mf-gear-done").click()
+    expect(dialog).to_have_count(0)
+    expect(gear).to_have_class(re.compile(r"\bon\b"))
+    expect(gear.locator(".n")).to_have_text("4")
+    for said in ("context 4096", "KV 16-bit", "drafting off"):
+        expect(page.locator("#mf-chosen-s")).to_contain_text(said)
+    # A field the server refuses: its reason in the settings, which stay open for the fix.
+    gear.click()
+    page.locator('#lset-tabs [data-stab="vision"]').click()
+    page.locator("#vs-maxtok").fill("8")
+    server.load_error = '"vision_max_tokens": 16 to 1048576, or null for auto'
+    page.locator("#mf-gear-load").click()
+    expect(page.locator("#mf-setmsg")).to_have_text(server.load_error)
+    expect(dialog).to_be_visible()
+    assert server.posted[-1]["vision_max_tokens"] == 8, server.posted[-1]
+    server.load_error = None
+    page.locator("#vs-maxtok").fill("")
+    posted = len(server.posted)
+    posting(page, "#mf-gear-load")
+    expect(dialog).to_have_count(0)
+    expect(page.locator("#mv-current")).to_be_visible()
+    assert len(server.posted) == posted + 1, server.posted[posted:]
+    assert server.posted[-1] == dict(DEFAULT_LOAD, model=REPO + ":Q5_K_M", ctx=4096, kv="16", name="tiny-chat",
+                                     speculative=False), server.posted[-1]
+    # Beside "Load the last model again": that load's settings; left without loading it, nothing of them stays.
+    page.locator("#ld-again-gear").click()
+    expect(dialog).to_be_visible()
+    expect(page.locator("#mf-gear-model")).to_have_text(remembered["model"])
+    expect(page.locator('#lset-tabs [data-stab="vision"]')).to_have_attribute("aria-selected", "true")  # as left
+    page.locator('#lset-tabs [data-stab="general"]').click()
+    expect(page.locator("#mf-ctx")).to_have_value("8192")
+    expect(page.locator("#mf-kv")).to_have_value("fp8")
+    expect(page.locator("#mf-kvgpu")).to_have_value("0")
+    expect(page.locator("#mf-reset")).to_have_count(0)
+    page.locator("#mf-ctx").fill("16384")
+    expect(page.locator('[data-k="ctx"] .was')).to_have_text("was 8192")
+    expect(page.locator("#mf-reset")).to_have_text("Reset to the last load")
+    expect(page.locator("#mf-gear-done")).to_have_text("Cancel")
+    page.keyboard.press("Escape")
+    expect(dialog).to_have_count(0)
+    posting(page, "#ld-again")
+    assert server.posted[-1] == remembered, server.posted[-1]
+    page.locator("#ld-again-gear").click()
+    expect(page.locator("#mf-ctx")).to_have_value("8192")
+    page.locator("#mf-ctx").fill("16384")
+    posting(page, "#mf-gear-load")
+    expect(dialog).to_have_count(0)
+    body = server.posted[-1]
+    assert {k: body[k] for k in remembered} == dict(remembered, ctx=16384), body
+    view(page, "library")  # the library's settings as they were before
+    expect(page.locator("#mf-chosen-s")).to_contain_text("context 4096")
+    page.close()
+
+    # Companions picked in the list go into the settings the gear opens, and the load takes them from there.
+    page, server = open_page(telemetry(None, remembered))
+    page.locator('#mf-files .mrow[data-name$=":Q5_K_M"]').click()
+    page.locator('#hf-companions .mrow[data-comp$=":mtp.gguf"]').click()
+    page.locator('#hf-companions .mrow[data-comp$=":mmproj-F16.gguf"]').click()
+    page.locator("#mf-gear").click()
+    page.locator('#lset-tabs [data-stab="spec"]').click()
+    expect(page.locator("#sd-file")).to_have_value(REPO + ":mtp.gguf")
+    page.locator('#lset-tabs [data-stab="vision"]').click()
+    expect(page.locator("#vs-file")).to_have_value(REPO + ":mmproj-F16.gguf")
+    page.locator("#mf-gear-close").click()
+    expect(page.locator("#hf-companions .mrow.sel")).to_have_count(0)
+    posting(page, "#mf-load")
+    body = server.posted[-1]
+    assert (body["drafter"], body["drafters"], body["mmproj"]) == ("mtp", [REPO + ":mtp.gguf"], REPO + ":mmproj-F16.gguf"), body
+    page.close()
+
+    # Like the list's picks, those companions go with that model's load only: another model chosen (another
+    # quantization, another model on this machine), they leave the settings and its load takes the defaults again; a
+    # drafter typed in the settings since is a setting, and stays.
+    page, server = open_page(telemetry(None, remembered))
+    gear_on = re.compile(r"\bon\b")
+    other = "acme/Tiny-4B-GGUF:Q8_0"
+
+    def move_companions():
+        row = page.locator('#mf-files .mrow[data-name$=":Q5_K_M"]')
+        if row.get_attribute("aria-selected") != "true":  # a click on the row chosen unchooses it
+            row.click()
+        expect(row).to_have_attribute("aria-selected", "true")
+        page.locator('#hf-companions .mrow[data-comp$=":mtp.gguf"]').click()
+        page.locator('#hf-companions .mrow[data-comp$=":mmproj-F16.gguf"]').click()
+        page.locator("#mf-gear").click()
+        page.locator('#lset-tabs [data-stab="spec"]').click()
+        expect(page.locator("#sd-file")).to_have_value(REPO + ":mtp.gguf")
+        page.locator("#mf-gear-done").click()
+        expect(page.locator("#mf-gear")).to_have_class(gear_on)
+
+    move_companions()
+    page.locator('#mf-files .mrow[data-name$=":Q4_K_M"]').click()
+    expect(page.locator("#mf-gear")).not_to_have_class(gear_on)
+    page.locator('#mf-files .mrow[data-name$=":Q5_K_M"]').click()  # back: they went, as from the list's own
+    expect(page.locator("#mf-gear")).not_to_have_class(gear_on)
+    posting(page, "#mf-load")
+    assert server.posted[-1] == dict(DEFAULT_LOAD, model=REPO + ":Q5_K_M"), server.posted[-1]
+    view(page, "library")
+    move_companions()
+    page.locator("#mf-gear").click()
+    page.locator('#lset-tabs [data-stab="spec"]').click()
+    page.locator("#sd-file").fill("./another.gguf")
+    page.locator("#mf-gear-done").click()
+    page.locator('#mf-files .mrow[data-name$=":Q4_K_M"]').click()
+    posting(page, "#mf-load")
+    body = server.posted[-1]
+    assert (body["model"], body["drafters"], body["mmproj"]) == (REPO + ":Q4_K_M", ["./another.gguf"], None), body
+    page.close()
+    page, server = open_page(telemetry(None, remembered))
+    move_companions()
+    page.locator('#src-seg [data-src="local"]').click()
+    page.locator('#lc-list .prow.model[data-model="' + other + '"]').click()
+    expect(page.locator("#mf-chosen")).to_have_text(other)
+    expect(page.locator("#mf-gear")).not_to_have_class(gear_on)
+    posting(page, "#mf-load")
+    assert server.posted[-1] == dict(DEFAULT_LOAD, model=other), server.posted[-1]
+    page.close()
+
+
+def check_settings_over_library(open_page, want):
+    """A model served: the gear opens the same panel over the library, a change counted from what is loaded, and the
+    Current model view leaves its copy out meanwhile; the switch it starts takes the settings."""
+    page, server = open_page(telemetry(want))
+    view(page, "library")
+    page.locator('#mf-files .mrow[data-name$=":Q5_K_M"]').click()
+    page.locator("#mf-gear").click()
+    expect(page.locator("#mf-gear-dialog")).to_be_visible()
+    expect(page.locator("#mf-settings")).to_have_count(1)
+    expect(page.locator("#mf-kvgpu")).to_have_value("0")
+    page.locator("#mf-ctx").fill("4096")
+    expect(page.locator('[data-k="ctx"] .was')).to_have_text("was 8192")
+    expect(page.locator("#mf-reset")).to_have_text("Reset to what is loaded")
+    expect(page.locator("#mf-reload")).to_have_count(0)
+    expect(page.locator("#mf-gear-load")).to_have_text("Switch to this model")
+    page.locator("#mf-gear-load").click()
+    with page.expect_request(lambda r: r.method == "POST" and r.url.endswith("/v1/load")):
+        page.locator(".modal:not(.lset-modal)").get_by_role("button", name="Switch").click()
+    body = server.posted[-1]
+    assert (body["model"], body["ctx"], body["kv"], body["kv_gpu"]) == (REPO + ":Q5_K_M", 4096, "fp8", 0), body
+    expect(page.locator("#mf-gear-dialog")).to_have_count(0)
+    expect(page.locator("#mv-current #mf-settings")).to_be_visible()
+    page.close()
 
 
 def check_fit(open_page, remembered):
@@ -1921,6 +2111,8 @@ def check(browser):
     page, server = open_page(telemetry(None, remembered))
     check_nothing_served(page, server, remembered)
     page.close()
+    check_settings_before_load(open_page, remembered)
+    check_settings_over_library(open_page, plain)
     check_fit(open_page, remembered)
     assert not errors, errors
 
