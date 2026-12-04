@@ -579,6 +579,147 @@ void dflash_gguf_peek_and_open(const std::string& dir) {
         "standalone arch='dflash' GGUF refused by ModelFile::open (" + err + ")");
 }
 
+void qwen4_pretokenizer() {
+  namespace fs = std::filesystem;
+  auto append_u32 = [](std::vector<uint8_t>* b, uint32_t v) {
+    const size_t at = b->size();
+    b->resize(at + 4);
+    std::memcpy(b->data() + at, &v, 4);
+  };
+  auto append_u64 = [](std::vector<uint8_t>* b, uint64_t v) {
+    const size_t at = b->size();
+    b->resize(at + 8);
+    std::memcpy(b->data() + at, &v, 8);
+  };
+  auto append_str = [&](std::vector<uint8_t>* b, const std::string& s) {
+    append_u64(b, s.size());
+    b->insert(b->end(), s.begin(), s.end());
+  };
+  auto append_utf8 = [](std::string* out, uint32_t cp) {
+    if (cp < 0x80) {
+      out->push_back(char(cp));
+    } else {
+      out->push_back(char(0xC0 | (cp >> 6)));
+      out->push_back(char(0x80 | (cp & 0x3F)));
+    }
+  };
+  // GPT-2 byte-level encoding for all 256 byte values, plus a whole-word token with no merges and an EOS token.
+  std::vector<std::string> tokens;
+  tokens.reserve(258);
+  uint32_t next_cp = 256;
+  std::vector<int32_t> byte_to_id(256, -1);
+  for (uint32_t b = 0; b < 256; ++b) {
+    const bool direct = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255);
+    std::string s;
+    append_utf8(&s, direct ? b : next_cp++);
+    byte_to_id[b] = int32_t(tokens.size());
+    tokens.push_back(std::move(s));
+  }
+  const int32_t hello_id = int32_t(tokens.size());
+  tokens.push_back("hello");
+  const int32_t eos_id = int32_t(tokens.size());
+  tokens.push_back("<|im_end|>");
+
+  const fs::path tmp = fs::temp_directory_path() / ("flyx-qwen4-pre-test-" + std::to_string(os::process_id()));
+  std::error_code ec;
+  fs::remove_all(tmp, ec);
+  fs::create_directories(tmp);
+
+  auto write_file = [&](const std::string& name, bool add_overrides) {
+    std::vector<uint8_t> buf = {'G', 'G', 'U', 'F'};
+    append_u32(&buf, 3);
+    append_u64(&buf, 1);                          // 1 tiny dummy tensor
+    append_u64(&buf, add_overrides ? 10u : 8u);   // KV pairs
+    auto kv_str = [&](const std::string& k, const std::string& v) {
+      append_str(&buf, k);
+      append_u32(&buf, 8);  // STRING
+      append_str(&buf, v);
+    };
+    auto kv_u32 = [&](const std::string& k, uint32_t v) {
+      append_str(&buf, k);
+      append_u32(&buf, 4);  // UINT32
+      append_u32(&buf, v);
+    };
+    auto kv_bool = [&](const std::string& k, bool v) {
+      append_str(&buf, k);
+      append_u32(&buf, 7);  // BOOL
+      buf.push_back(v ? 1u : 0u);
+    };
+    kv_str("general.architecture", "qwen4");
+    kv_str("tokenizer.ggml.model", "gpt2");
+    kv_str("tokenizer.ggml.pre", "qwen4");
+    append_str(&buf, "tokenizer.ggml.tokens");
+    append_u32(&buf, 9);  // ARRAY
+    append_u32(&buf, 8);  // STRING
+    append_u64(&buf, tokens.size());
+    for (const std::string& t : tokens) append_str(&buf, t);
+    append_str(&buf, "tokenizer.ggml.token_type");
+    append_u32(&buf, 9);  // ARRAY
+    append_u32(&buf, 5);  // INT32
+    append_u64(&buf, tokens.size());
+    for (size_t i = 0; i < tokens.size(); ++i) append_u32(&buf, i == size_t(eos_id) ? 3u : 1u);
+    append_str(&buf, "tokenizer.ggml.merges");
+    append_u32(&buf, 9);  // ARRAY
+    append_u32(&buf, 8);  // STRING
+    append_u64(&buf, 0);  // empty merges list
+    kv_u32("tokenizer.ggml.eos_token_id", uint32_t(eos_id));
+    kv_u32("general.quantization_version", 2u);
+    if (add_overrides) {
+      kv_bool("tokenizer.ggml.ignore_merges", false);
+      kv_bool("tokenizer.ggml.normalizer.nfc", true);
+    }
+    append_str(&buf, "token_embd.weight");
+    append_u32(&buf, 1);  // rank 1
+    append_u64(&buf, 1);  // 1 float
+    append_u32(&buf, 0);  // F32
+    append_u64(&buf, 0);  // offset 0
+    while (buf.size() % 32 != 0) buf.push_back(0);
+    append_u32(&buf, 0);  // 1 float payload
+    const std::string path = (tmp / name).string();
+    std::ofstream f(os::to_path(path), std::ios::binary);
+    f.write(reinterpret_cast<const char*>(buf.data()), std::streamsize(buf.size()));
+    return path;
+  };
+
+  {
+    ModelFile mf;
+    Tokenizer tok;
+    std::string err;
+    const std::string p = write_file("qwen4_default.gguf", false);
+    const bool ok = mf.open(p, &err) && tok.load(mf, &err);
+    check(ok, "tokenizer.ggml.pre=qwen4 loads cleanly: " + err);
+    if (ok) {
+      const auto& t = mf.header().at("tokenizer");
+      check(t.at("pretokenizer") == "qwen4" && t.at("normalizer") == "none" && t.at("ignore_merges") == true,
+            "qwen4 pre-tokenizer defaults to ignore_merges=true and normalizer=none");
+      check(tok.encode("hello") == std::vector<int32_t>{hello_id},
+            "qwen4 ignore_merges=true matches whole vocabulary pieces without BPE merges");
+      check(tok.encode("e\xcc\x81") == std::vector<int32_t>{byte_to_id['e'], byte_to_id[0xcc], byte_to_id[0x81]},
+            "qwen4 normalizer=none preserves decomposed UTF-8");
+    }
+  }
+  {
+    ModelFile mf;
+    Tokenizer tok;
+    std::string err;
+    const std::string p = write_file("qwen4_override.gguf", true);
+    const bool ok = mf.open(p, &err) && tok.load(mf, &err);
+    check(ok, "tokenizer.ggml.pre=qwen4 with explicit overrides loads cleanly: " + err);
+    if (ok) {
+      const auto& t = mf.header().at("tokenizer");
+      check(t.at("pretokenizer") == "qwen4" && t.at("normalizer") == "nfc" && t.at("ignore_merges") == false,
+            "qwen4 honors explicit GGUF ignore_merges and normalizer.nfc overrides");
+      check(tok.encode("hello") ==
+                std::vector<int32_t>{byte_to_id['h'], byte_to_id['e'], byte_to_id['l'], byte_to_id['l'],
+                                     byte_to_id['o']},
+            "explicit ignore_merges=false falls back to BPE merges");
+      check(tok.encode("e\xcc\x81") == std::vector<int32_t>{byte_to_id[0xc3], byte_to_id[0xa9]},
+            "explicit normalizer.nfc=true composes decomposed UTF-8");
+    }
+  }
+  fs::remove_all(tmp, ec);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -596,5 +737,6 @@ int main(int argc, char** argv) {
   sampling_metadata();
   array_stride_bounds();
   dflash_gguf_peek_and_open(dir);
+  qwen4_pretokenizer();
   return flyx::test::finish("gguf_test");
 }

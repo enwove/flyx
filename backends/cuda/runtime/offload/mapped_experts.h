@@ -119,7 +119,7 @@ public:
   void note_rows(int rows);
   int planned_rows() const { return max_rows_.load(std::memory_order_relaxed); }
   uint64_t gather_gen() const { return gather_gen_.load(std::memory_order_relaxed); }
-  void init_prefill(flyx_bmodel* model, const std::array<size_t, 2>& slots);
+  void init_prefill(flyx_bmodel* model, const std::array<size_t, 3>& slots);
   void count_resident(size_t routes);
   // A user request's routed decode slots recorded so far (each window's when a boundary or a prompt end reads the
   // device's counts) and the resident ones among them, as the placement served them; the plan chooser reads them.
@@ -138,7 +138,7 @@ public:
     *pages = redistributed_;
   }
   void prefill(const Pass& ps, const MoeBlock& block, const MoeScratch* sc, float* out, bool accumulate, bool fused);
-  // A layer-major pass's MoE node (plan.cpp, LayerMajor): both projections' cold pages staged to the prompt slots once
+  // A layer-major pass's MoE node (plan.cpp, LayerMajor): each projection's cold pages staged to the prompt slots once
   // for all its sub-passes, whose prefill() calls read them there; each slot is released after the last sub-pass's
   // use (or here, at the latest).
   void hold_prefill(const MoeBlock& block, cudaStream_t stream);
@@ -278,14 +278,14 @@ private:
   void measure_copies();
   // The ms a decoded row spends on a byte of the layer's experts in host pages (measure_reads, measure_copies).
   double read_ms_per_byte(const Histogram& h) const;
-  std::array<DevicePieces, 2> prefill_backing_;
+  std::array<DevicePieces, 3> prefill_backing_;
   std::deque<Plane> planes_;
   std::deque<MappedExpertPair> pairs_;
-  StagingRing<2> prefill_ring_;  // drains before the views or their backing are released
+  StagingRing<3> prefill_ring_;  // drains before the views or their backing are released
   struct PrefillHold {
     const MappedExpertPair* pair = nullptr;
-    std::unique_ptr<StagingRing<2>::Pipeline> pipe;
-    bool waited[2] = {};
+    std::unique_ptr<StagingRing<3>::Pipeline> pipe;
+    bool waited[3] = {};
   } hold_;  // hold_prefill's
   std::map<std::pair<int, int>, Histogram> histograms_;
   uint8_t* scratch_ = nullptr;

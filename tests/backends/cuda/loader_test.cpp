@@ -13,6 +13,7 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -26,8 +27,11 @@
 #include "backends/cuda/runtime/offload/expert_profile.h"
 #include "backends/cuda/runtime/offload/host_handoff.h"
 #include "backends/cuda/runtime/offload/mapped_experts.h"
+#include "core/modelfile/readers.h"
+#include "core/os/os.h"
 #include "core/plan/budget.h"
 #include "core/speculation/calibrate.h"
+#include "models/qwen4exp/qwen4exp.h"
 
 extern "C" const flyx_backend_api* flyx_backend_get_api(void);
 
@@ -2743,7 +2747,7 @@ void cold_archive_bounce() {
                 m.pinned_bytes == plan.pinned_bytes && m.host_bytes - m.pinned_bytes == plan.pageable_bytes,
             "cold archive pinned and bounce allocation parity");
   }
-  // When layer_bytes[i] > bank_bytes (wide layer slots), fit_pinned must account for slot_bytes(0) + slot_bytes(1).
+  // A pageable archive uses two bounce banks. Release the device space for held projections from both estimates.
   {
     OffloadPlan wide;
     wide.cold.bank_bytes = 4u << 20;
@@ -2751,9 +2755,11 @@ void cold_archive_bounce() {
     wide.cold.layer_bytes[1] = 8u << 20;
     wide.cold.archive_bytes = 64u << 20;
     wide.pinned_bytes = wide.cold.archive_bytes;
-    wide.fit_pinned(20u << 20);
-    require(wide.cold.bounce && wide.pinned_bytes == (20u << 20) && wide.pageable_bytes == (64u << 20),
-            "fit_pinned accounts for slot_bytes(0) + slot_bytes(1) when layer_bytes exceeds bank_bytes");
+    wide.workspace_bytes = wide.post_bind_workspace_bytes = wide.cold.device_bytes();
+    wide.fit_pinned(8u << 20);
+    require(wide.cold.bounce && wide.pinned_bytes == (8u << 20) && wide.pageable_bytes == (64u << 20) &&
+                wide.workspace_bytes == (8u << 20) && wide.post_bind_workspace_bytes == wide.workspace_bytes,
+            "fit_pinned accounts for the two bounce banks");
   }
 }
 
@@ -2869,6 +2875,133 @@ void staging_rollover() {
     CK(cudaStreamSynchronize(readers[0]));
     CK(cudaMemcpy(actual.data(), output, actual.size(), cudaMemcpyDeviceToHost));
     require(actual == expected, "pipelined staging ring preserves overlapping uploads");
+  }
+}
+
+void qwen4_stream_estimate(bool hc) {
+  constexpr int h = 64, c = 4, r = 32;
+  std::vector<uint16_t> values(c * h * r, 0x3f80);
+  std::vector<flyx_tensor_view> tensors;
+  tensors.reserve(32);
+  std::vector<flyx_weight> weights;
+  auto weight = [&](int rows, int cols) {
+    tensors.push_back({"projection", FLYX_DT_BF16, 2, {rows, cols}, values.data(),
+                       size_t(rows) * cols * sizeof(uint16_t)});
+    weights.push_back({&tensors.back()});
+    return int(weights.size() - 1);
+  };
+  std::vector<flyx_block> blocks;
+  auto mix = [&] {
+    flyx_block b{};
+    b.kind = FLYX_BLOCK_HC;
+    b.hc.phase = FLYX_HC_MIX;
+    b.hc.hidden = h;
+    b.hc.streams = c;
+    b.hc.rank = r;
+    b.hc.down = weight(r, c * h);
+    b.hc.up = weight(c * h, r);
+    b.hc.inject = weight(c, c * h);
+    blocks.push_back(b);
+  };
+  for (int i = 0; i < 2; ++i) {
+    if (hc) mix();
+    flyx_block a{};
+    a.kind = FLYX_BLOCK_ATTN;
+    a.attn.q = weight(h, h);
+    a.attn.k = weight(h, h);
+    a.attn.v = weight(h, h);
+    a.attn.o = weight(h, h);
+    a.attn.hidden = a.attn.head_dim = h;
+    a.attn.n_heads = a.attn.n_kv = 1;
+    a.attn.has_indexer = !hc;
+    a.attn.index_heads = 2;
+    a.attn.index_dim = h;
+    if (!hc) {
+      a.attn.index_q = weight(2 * h, h);
+      a.attn.index_k = weight(h, h);
+    }
+    blocks.push_back(a);
+    if (hc) mix();
+    flyx_block f{};
+    f.kind = FLYX_BLOCK_MLP;
+    f.mlp.gate = weight(h, h);
+    f.mlp.up = weight(h, h);
+    f.mlp.down = weight(h, h);
+    f.mlp.hidden = f.mlp.inter = h;
+    blocks.push_back(f);
+  }
+  flyx_model_desc d{};
+  d.blocks = blocks.data();
+  d.n_blocks = int(blocks.size());
+  d.weights = weights.data();
+  d.n_weights = int(weights.size());
+  const std::vector<char> draft(blocks.size(), 0);
+  constexpr size_t attention = 4 * h * h * sizeof(uint16_t);
+  constexpr size_t mlp = 3 * h * h * sizeof(uint16_t);
+  constexpr size_t mix_bytes = c * h * (2 * r + c) * sizeof(uint16_t);
+  constexpr size_t index_bytes = 3 * h * h * sizeof(uint16_t);
+  const size_t layer_bytes = attention + mlp + (hc ? 2 * mix_bytes : index_bytes);
+  const size_t slots = hc ? mix_bytes + attention : layer_bytes;
+  for (int kept : {0, 1}) {
+    BackendOptions options;
+    options.gpu_layers = kept;
+    options.packed_blocks = false;
+    const auto stream = estimate_stream(d, draft, options);
+    require(stream.host_bytes == (2 - kept) * layer_bytes && stream.ring_bytes == slots,
+            hc ? "HC projection bytes belong to their layer's streamed images"
+               : "QSA indexer bytes belong to the streamed attention image");
+    for (int i = 0; i < d.n_blocks; ++i) {
+      const auto& b = blocks[size_t(i)];
+      const bool streamed = i >= kept * d.n_blocks / 2;
+      require(bool(stream.blocks[size_t(i)]) == streamed, "streaming respects the resident layer prefix");
+      if (b.kind == FLYX_BLOCK_HC)
+        for (int w : {b.hc.down, b.hc.up, b.hc.inject})
+          require(bool(stream.host_weight[size_t(w)]) == streamed, "HC weights are accounted by their placement");
+      if (b.kind == FLYX_BLOCK_ATTN && b.attn.has_indexer)
+        for (int w : {b.attn.index_q, b.attn.index_k})
+          require(bool(stream.host_weight[size_t(w)]) == streamed, "indexer weights are accounted by their placement");
+    }
+  }
+}
+
+void qwen4_stream_binding(const char* path) {
+  ModelFile file;
+  std::string err;
+  require(file.open(path, &err), err.c_str());
+  interfaces::ModelOptions model_options;
+  model_options.drafter = "mtp";
+  const auto model = models::qwen4exp::open(file, model_options, &err);
+  require(model != nullptr, err.c_str());
+  const auto& d = model->desc();
+  for (const char* opts : {"embed=gpu,hc_quant=0", "embed=gpu,hc_quant=1"}) {
+    flyx_open_options oo{};
+    oo.options = opts;
+    oo.gpu_layers_plus_one = flyx_encode_cap(0);
+    flyx_load_estimate est{};
+    require(estimate_load(&d, &oo, 0, 0, &est) == 0, "estimate streamed Qwen4");
+    BackendOptions options;
+    require(parse_options(opts, &options, &err), err.c_str());
+    options.gpu_layers = 0;
+    flyx_bmodel m(options);
+    bind(&m, d);
+    const auto* ring = m.offload->layers();
+    int mixes = 0, indexers = 0;
+    for (int i = 0; i < d.n_blocks; ++i) {
+      const auto& b = d.blocks[i];
+      if (b.kind == FLYX_BLOCK_MTP) {
+        for (int inner : {b.mtp.attn, b.mtp.mlp, b.mtp.hc_attn, b.mtp.hc_ffn, b.mtp.hc_head})
+          require(!ring->wraps_node(size_t(inner)), "MTP projections stay resident");
+      } else if (b.kind == FLYX_BLOCK_HC && b.hc.phase == FLYX_HC_MIX) {
+        mixes += ring->wraps_node(size_t(i));
+      } else if (b.kind == FLYX_BLOCK_ATTN && b.attn.has_indexer && ring->wraps_node(size_t(i))) {
+        const auto& attn = std::get<AttnBlock>(m.blocks[size_t(i)]);
+        require(attn.index_in.w && !m.allocs.count(attn.index_in.w), "the streamed indexer uses the attention slot");
+        ++indexers;
+      }
+    }
+    require(mixes == 8 && indexers == 1, "every target HC mix and QSA indexer streams at gpu_layers=0");
+    require(m.pinned_bytes == est.offload_pinned_bytes && m.host_bytes - m.pinned_bytes == est.offload_pageable_bytes,
+            "the Qwen4 load estimate matches the bound host images and bounce slots");
   }
 }
 
@@ -3822,12 +3955,17 @@ void resolve_expert_path_guards() {
                   ("R2-M7: auto open succeeds at round_rows=" + std::to_string(rr)).c_str());
           flyx_plan_facts facts{};
           const int frc = api->plan_facts(bm, &facts);
+          flyx_cold_state actual{};
+          const int arc = api->plan_apply(bm, nullptr, &actual);
           api->close(bm);
           require(frc == 0 && facts.path == est.cold_path && facts.path == want_path,
                   ("R2-M7: opened plan_facts.path matches estimate_load.cold_path at round_rows=" +
                    std::to_string(rr) + " (facts=" + std::to_string(facts.path) +
                    ", est=" + std::to_string(est.cold_path) + ")")
                       .c_str());
+          require(arc == 0 && actual.path == want_path &&
+                      actual.expert_arithmetic == FLYX_EXPERT_ARITHMETIC_PLACEMENT_INVARIANT,
+                  "the bound arithmetic guard allows the q8x hybrid-to-CPU crossover");
         }
       }
     }
@@ -4633,11 +4771,186 @@ void cold_planes_drop_copy() {
   }
 }
 
-void cpu_profile_estimate_parity() {
+void official_moe_plan(const char* path, const std::string& check_name) {
+  ModelFile file;
+  std::string error;
+  if (!file.open(path, &error)) throw std::runtime_error(error);
+  interfaces::ModelOptions model_options;
+  model_options.drafter = "mtp";
+  auto model = models::qwen4exp::open(file, model_options, &error);
+  if (!model) throw std::runtime_error(error);
+  auto program = model->desc();
+  std::vector<flyx_block> blocks(program.blocks, program.blocks + program.n_blocks);
+  program.blocks = blocks.data();
+  std::vector<flyx_moe_block*> experts;
+  for (auto& block : blocks) {
+    require(block.kind != FLYX_BLOCK_REL_ATTN && block.kind != FLYX_BLOCK_PLE,
+            "official layout has no relative-attention prefetch or PLE nodes");
+    if (block.kind == FLYX_BLOCK_MOE) {
+      auto& moe = block.moe;
+      require(moe.separate_gate_up && moe.n_experts == 512 && moe.top_k == 10, "official MoE shape");
+      experts.push_back(&moe);
+    }
+  }
+  const auto mtp = std::find_if(blocks.begin(), blocks.end(), [](const auto& b) { return b.kind == FLYX_BLOCK_MTP; });
+  require(experts.size() == 3 && mtp != blocks.end() && &blocks.at(mtp->mtp.mlp).moe == experts.back(),
+          "the embedded MTP contributes its own MoE weights");
+
+  BackendOptions options{};
+  options.gpu_experts = 128;
+  options.expert_direct = false;
+  options.pinned_host_mb = 128;
+  options.expert_bank_experts = 64;
+  options.expert_profile = (std::filesystem::path(path).parent_path() / "untrained").generic_string();
+  options.expert_cpu_profile = 3;
+  const auto uniform = plan_offload(program, options);
+  require(uniform.cold.pairs && uniform.cpu_profile.empty(), "untrained official layout takes CPU cold experts");
+  if (check_name == "prior") {
+    std::vector<uint16_t> prior(512, 1);
+    prior.back() = 100;
+    experts.front()->expert_prior = prior.data();
+    const auto partial = plan_offload(program, options);
+    const auto& first = *experts.front();
+    auto found = partial.cpu_profile.find({first.gate, first.down});
+    require(found != partial.cpu_profile.end() && found->second.back() > found->second.front(),
+            "one trained trunk prior survives a missing MTP prior");
+    require(partial.hot == uniform.hot, "untrained layers keep their share of the resident budget");
+    return;
+  }
+  if (check_name == "local") {
+    struct ProfileDir {
+      std::filesystem::path path;
+      ~ProfileDir() {
+        std::error_code ignored;
+        std::filesystem::remove_all(path, ignored);
+      }
+    } folder{std::filesystem::temp_directory_path() / ("flyx-official-moe-" + std::to_string(os::process_id()))};
+    options.expert_profile = folder.path.generic_string();
+    uint64_t fingerprint = kFingerprintSeed;
+    std::vector<ProfileLayer> layers;
+    for (const auto* f : experts) {
+      const int weights[] = {f->router, f->router_bias, f->gate, f->down, f->up};
+      for (size_t i = 0; i < std::size(weights); ++i)
+        fingerprint = fingerprint_tensor(fingerprint, weights[i] >= 0 ? program.weights[weights[i]].t : nullptr, i < 2);
+      layers.push_back({{f->gate, f->down}, std::vector<uint64_t>(512, f != experts.back())});
+    }
+    std::sort(layers.begin(), layers.end(), [](const auto& a, const auto& b) { return a.weights < b.weights; });
+    require(merge_expert_profile(expert_profile_file(folder.path, fingerprint), fingerprint, &layers),
+            "write a local profile with no MTP traffic");
+    const auto local = plan_offload(program, options);
+    require(local.cpu_profile.size() == 2 && local.hot[experts.back()->gate] == uniform.hot[experts.back()->gate],
+            "a saved profile redistributes only the trained layers' share");
+    return;
+  }
+
+  options.prefill_layer_major = 64;
+  const auto official = plan_offload(program, options);
+  require(official.cold.device_bytes() == uniform.cold.device_bytes() && official.workspace_bytes == uniform.workspace_bytes,
+          "Qwen4 uses ordinary staging even with layer-major prefill requested");
+
+  // Keep the fixture's actual expert weights and use an embedding, MoE layers and head that can run layer-major.
+  flyx_model_desc simple = program;
+  std::vector<flyx_block> simple_blocks{blocks.at(size_t(mtp->mtp.embed))};
+  for (const auto* f : experts) {
+    flyx_block expert{};
+    expert.kind = FLYX_BLOCK_MOE;
+    expert.moe = *f;
+    expert.moe.body_only = false;
+    expert.moe.norm = mtp->mtp.norm_emb;
+    simple_blocks.push_back(expert);
+  }
+  simple_blocks.push_back(blocks.at(size_t(mtp->mtp.head)));
+  simple.blocks = simple_blocks.data();
+  simple.n_blocks = int(simple_blocks.size());
+  simple.states = nullptr;
+  simple.n_states = 0;
+
+  if (check_name == "hold") {
+    auto layered = plan_offload(simple, options);
+    const auto& first = *experts.front();
+    const size_t cold = size_t(first.n_experts - uniform.hot[first.gate]);
+    auto bytes = [&](int projection) {
+      const auto layout = expert_layout(program.weights[projection], options.packed_blocks);
+      return ExpertBankLayout::from(layout, first.n_experts, cold, options.expert_bank_experts).bytes(cold);
+    };
+    require(layered.cold.device_bytes() - uniform.cold.device_bytes() ==
+                bytes(first.gate) + bytes(first.up) + bytes(first.down) - 2 * uniform.cold.bank_bytes,
+            "layer-major CPU staging budgets the separate gate, up and down images");
+    layered.fit_pinned(layered.pinned_bytes - 1);
+    require(layered.cold.bounce && layered.cold.device_bytes() == uniform.cold.device_bytes() &&
+                layered.workspace_bytes == uniform.workspace_bytes,
+            "a pageable archive needs just the bank workspace even with layer-major prefill enabled");
+  } else {
+    options.prefill_layer_major = 64;
+    resolve_nvfp4_decode(simple, &options);
+    flyx_bmodel backend(options);
+    bind(&backend, simple);
+    require(layer_major_takes(&backend, nullptr), "the test model can run layer-major prefill");
+    const size_t index = simple_blocks.size() - 2;
+    const auto& moe = std::get<MoeBlock>(backend.blocks.at(index));
+    CudaStream stream;
+    stream.create();
+    flyx_seq sequence;
+    sequence.m = &backend;
+    Pass pass{};
+    pass.s = &sequence;
+    pass.v.L.st = stream;
+    require(hybrid_hold_prefill(pass, moe), "the separate expert projections enter a layer-major hold");
+    auto& hold = backend.offload->experts()->layer_hold;
+    const ColdMatrix* matrices[] = {moe.cold_gu.get(), moe.cold_down.get(), moe.cold_up.get()};
+    for (size_t i = 0; i < std::size(matrices); ++i) {
+      hold.pipe->wait(i);
+      CK(cudaStreamSynchronize(stream));
+      const auto& bank = matrices[i]->bank;
+      const size_t cold = size_t(moe.n_experts - matrices[i]->first);
+      for (const auto [dev, host] : {std::pair<size_t, size_t>{0, 0},
+                                    {bank.scale_offset(cold), bank.scale_offset(bank.count)}}) {
+        std::array<uint8_t, 16> bytes{};
+        CK(cudaMemcpy(bytes.data(), hold.dev[i] + dev, bytes.size(), cudaMemcpyDeviceToHost));
+        require(std::equal(bytes.begin(), bytes.end(), matrices[i]->archive_data() + host),
+                "held staging contains the projection's packed codes and scales");
+      }
+    }
+    hybrid_release_prefill(pass, moe);
+
+    options.expert_direct = true;
+    options.expert_gather = false;
+    const auto mapped_plan = plan_offload(simple, options);
+    if (!mapped_plan.direct) {
+      std::printf("Skipped the mapped hold subcase. The fixture could not use host-backed virtual memory.\n");
+      return;
+    }
+    require(plan_offload(program, options).prefill_slots[2] == 0, "Qwen4 never reserves a mapped hold slot");
+    flyx_bmodel mapped(options);
+    bind(&mapped, simple);
+    const auto& mapped_moe = std::get<MoeBlock>(mapped.blocks.at(index));
+    require(mapped_moe.mapped != nullptr, "plan and binding both map the MTP experts");
+    const auto& pair = *mapped_moe.mapped;
+    const auto& gate = pair.gate.planes[0];
+    const auto& up = pair.up.planes[0];
+    const auto& down = pair.down.planes[0];
+    require(gate.slot && up.slot && down.slot && gate.slot != up.slot && gate.slot != down.slot && up.slot != down.slot,
+            "the mapped hold gives each expert projection its own backing");
+    pair.owner->hold_prefill(mapped_moe, stream);
+    CK(cudaDeviceSynchronize());
+    for (const auto* plane : {&gate, &up, &down}) {
+      const auto page = std::find(plane->hot->begin(), plane->hot->end(), 0);
+      require(page != plane->hot->end(), "the projection has a host page to stage");
+      const size_t offset = size_t(page - plane->hot->begin()) * vmm_granularity();
+      std::array<uint8_t, 16> from{}, to{};
+      CK(cudaMemcpy(from.data(), plane->source + offset, from.size(), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(to.data(), plane->dest + offset, to.size(), cudaMemcpyDeviceToHost));
+      require(from == to, "the mapped hold staged the cold expert page");
+    }
+    pair.owner->release_prefill();
+  }
+}
+
+void cpu_profile_estimate_parity(bool plans_only = false) {
   // Under a non-uniform per-layer decode profile, expert_cpu_profile >= 2 redistributes hot experts across layers so
   // cold layers hold more cold experts than the uniform split.  estimate_load() must keep expert_cpu_profile active so
   // its cold bank_bytes, layer_bytes, bounce pinned-host bytes, and total weights_bytes match bind(), while repeated
-  // calls reuse the memoized fingerprint/profile and merge_expert_profile() invalidates the cache immediately.
+  // calls give the same profile and merge_expert_profile() invalidates the cache immediately.
   constexpr int H = 256, I = 128, E = 8, V = 32;
   const std::vector<uint16_t> embed_w(size_t(V) * H, 0);
   const std::vector<float> norm_w(H, 1.f);
@@ -4658,7 +4971,8 @@ void cpu_profile_estimate_parity() {
       std::error_code ec;
       std::filesystem::remove_all(dir, ec);
     }
-  } guard{std::filesystem::temp_directory_path() / "flyx-loader-test-cpu-profile-parity"};
+  } guard{std::filesystem::temp_directory_path() /
+          (plans_only ? "flyx-loader-test-cpu-profile-plans" : "flyx-loader-test-cpu-profile-parity")};
   {
     std::error_code ec;
     std::filesystem::remove_all(guard.dir, ec);
@@ -4715,6 +5029,7 @@ void cpu_profile_estimate_parity() {
     require(parse_options(opt_uniform_str.c_str(), &bo_uniform, &err), err.c_str());
     require(parse_options(opt_profile_str.c_str(), &bo_profile, &err), err.c_str());
     bo_uniform.gpu_experts = bo_profile.gpu_experts = 4;
+    if (plans_only) bo_uniform.pinned_host_mb = bo_profile.pinned_host_mb = 64;
     bo_uniform.keep_expert_archive = bo_profile.keep_expert_archive = true;
     resolve_nvfp4_decode(d, &bo_uniform);
     resolve_nvfp4_decode(d, &bo_profile);
@@ -4742,26 +5057,45 @@ void cpu_profile_estimate_parity() {
     oo_profile.options = opt_profile_str.c_str();
     oo_uniform.gpu_experts_plus_one = oo_profile.gpu_experts_plus_one = flyx_encode_cap(4);
     flyx_load_estimate est_uniform{}, est_profile{}, est_cached{};
-    require(estimate_load(&d, &oo_uniform, 0, 0, &est_uniform) == 0, "estimate_load uniform");
-    require(estimate_load(&d, &oo_profile, 0, 0, &est_profile) == 0, "estimate_load non-uniform profile");
-    require(estimate_load(&d, &oo_profile, 0, 0, &est_cached) == 0, "estimate_load cached non-uniform profile");
-    require(est_profile.weights_bytes > est_uniform.weights_bytes,
-            (std::string(label) + ": estimate_load reflects larger cold device bytes under non-uniform profile").c_str());
-    require(est_cached.weights_bytes == est_profile.weights_bytes &&
-                est_cached.offload_pinned_bytes == est_profile.offload_pinned_bytes &&
-                est_cached.offload_pageable_bytes == est_profile.offload_pageable_bytes,
-            (std::string(label) + ": repeated estimate_load hits cache with identical bytes").c_str());
+    if (!plans_only) {
+      require(estimate_load(&d, &oo_uniform, 0, 0, &est_uniform) == 0, "estimate_load uniform");
+      require(estimate_load(&d, &oo_profile, 0, 0, &est_profile) == 0, "estimate_load non-uniform profile");
+      require(estimate_load(&d, &oo_profile, 0, 0, &est_cached) == 0, "estimate_load cached non-uniform profile");
+      require(est_profile.weights_bytes > est_uniform.weights_bytes,
+              (std::string(label) + ": estimate_load reflects larger cold device bytes under non-uniform profile").c_str());
+      require(est_cached.weights_bytes == est_profile.weights_bytes &&
+                  est_cached.offload_pinned_bytes == est_profile.offload_pinned_bytes &&
+                  est_cached.offload_pageable_bytes == est_profile.offload_pageable_bytes,
+              (std::string(label) + ": repeated estimate_load hits cache with identical bytes").c_str());
 
-    flyx_bmodel m(bo_profile);
-    bind(&m, d);
-    require(m.bytes == est_profile.weights_bytes && m.pinned_bytes == est_profile.offload_pinned_bytes &&
-                m.host_bytes - m.pinned_bytes == est_profile.offload_pageable_bytes,
-            (std::string(label) + ": estimate_load matches bind() under non-uniform profile (dev=" +
-             std::to_string(m.bytes) + "/" + std::to_string(est_profile.weights_bytes) +
-             " pin=" + std::to_string(m.pinned_bytes) + "/" + std::to_string(est_profile.offload_pinned_bytes) +
-             " page=" + std::to_string(m.host_bytes - m.pinned_bytes) + "/" +
-             std::to_string(est_profile.offload_pageable_bytes) + ")")
-                .c_str());
+      flyx_bmodel m(bo_profile);
+      bind(&m, d);
+      require(m.bytes == est_profile.weights_bytes && m.pinned_bytes == est_profile.offload_pinned_bytes &&
+                  m.host_bytes - m.pinned_bytes == est_profile.offload_pageable_bytes,
+              (std::string(label) + ": estimate_load matches bind() under non-uniform profile (dev=" +
+               std::to_string(m.bytes) + "/" + std::to_string(est_profile.weights_bytes) +
+               " pin=" + std::to_string(m.pinned_bytes) + "/" + std::to_string(est_profile.offload_pinned_bytes) +
+               " page=" + std::to_string(m.host_bytes - m.pinned_bytes) + "/" +
+               std::to_string(est_profile.offload_pageable_bytes) + ")")
+                  .c_str());
+    }
+
+    // Simulate a second mapping at the same address. Change one interior byte outside the old memo's samples.
+    auto* router = reinterpret_cast<unsigned char*>(router0_w.data());
+    auto& interior_byte = router[d.weights[d.blocks[1].moe.router].t->nbytes / 4];
+    interior_byte ^= 1;
+    const OffloadPlan plan_replaced = plan_offload(d, bo_profile);
+    require(plan_replaced.hot == plan_uniform.hot && plan_replaced.cpu_profile.empty(),
+            "a second load with an interior router edit must ignore the previous model's profile");
+    if (!plans_only) {
+      flyx_load_estimate est_replaced{};
+      require(estimate_load(&d, &oo_profile, 0, 0, &est_replaced) == 0, "estimate_load after router replacement");
+      flyx_bmodel m(bo_profile);
+      bind(&m, d);
+      require(est_replaced.weights_bytes == est_uniform.weights_bytes && m.bytes == est_uniform.weights_bytes,
+              "the second load and its estimate match the uniform split");
+    }
+    interior_byte ^= 1;
 
     // Merging higher counts into layer 1 must invalidate the cached profile immediately (even within one mtime tick).
     std::vector<ProfileLayer> flip = {
@@ -5642,10 +5976,34 @@ int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "sticky") return sticky_main();
     if (argc > 1 && std::string(argv[1]) == "probe-refused") return probe_refused_main();
     if (argc > 1 && std::string(argv[1]) == "probe-retry") return probe_retry_main();
+    if (argc > 1 && (std::string_view(argv[1]) == "stream-hc" || std::string_view(argv[1]) == "stream-indexer")) {
+      qwen4_stream_estimate(std::string_view(argv[1]) == "stream-hc");
+      return 0;
+    }
+    if (argc > 1 && std::string(argv[1]) == "cpu-profile-plans") {
+      cpu_profile_estimate_parity(true);
+      return 0;
+    }
+    if (argc == 4 && std::string(argv[1]) == "official-moe-plan" && std::string(argv[3]) != "gpu-hold") {
+      official_moe_plan(argv[2], argv[3]);
+      return 0;
+    }
+    if (argc == 4 && std::string(argv[1]) == "official-moe-plan") {
+      official_moe_plan(argv[2], argv[3]);
+      return 0;
+    }
     {
       flyx_device_info dev{};
       require(flyx_backend_get_api()->probe(&dev) == 0 && dev.max_prefill_rows == kMaxPrefillRows,
               "CUDA probe reports max_prefill_rows == kMaxPrefillRows");
+    }
+    if (argc > 1 && std::string(argv[1]) == "cpu-profile") {
+      cpu_profile_estimate_parity();
+      return 0;
+    }
+    if (argc == 3 && std::string_view(argv[1]) == "stream-qwen4") {
+      qwen4_stream_binding(argv[2]);
+      return 0;
     }
     expert_page_refusals();
     vision_estimates();
@@ -5697,7 +6055,6 @@ int main(int argc, char** argv) {
     resolve_expert_path_guards();
     separate_gate_up_cpu_offload();
     separate_gate_up_cold_visit();
-    cpu_profile_estimate_parity();
     ddr_handoff_bounded_cancel();
     probe_worker_exception_handling();
     probe_fatal_cuda_error_routing();

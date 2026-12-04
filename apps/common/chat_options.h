@@ -19,12 +19,14 @@ inline interfaces::ChatOptions resolve_chat_options(const interfaces::ojson& def
   options.kwargs = defaults;
   options.kwargs.update(request);
   const auto effort = options.kwargs.find("reasoning_effort");
-  const bool effort_enables_thinking = effort == options.kwargs.end() || *effort != "none";
-  const bool explicit_effort = request.contains("reasoning_effort");
+  const bool has_effort = effort != options.kwargs.end() && !effort->is_null();
+  const bool effort_enables_thinking = !has_effort || (*effort != "none" && *effort != "off");
+  const auto req_effort = request.find("reasoning_effort");
+  const bool explicit_effort = req_effort != request.end() && !req_effort->is_null();
   bool thinking = defaults.value("enable_thinking", effort_enables_thinking);
-  if (explicit_effort && !effort_enables_thinking) thinking = false;
+  if (explicit_effort) thinking = effort_enables_thinking;
   options.enable_thinking = request.value("enable_thinking", thinking);
-  if (!explicit_effort && effort != options.kwargs.end() && effort_enables_thinking != options.enable_thinking)
+  if (!explicit_effort && has_effort && effort_enables_thinking != options.enable_thinking)
     options.kwargs.erase(effort);
   options.kwargs.erase("enable_thinking");
   return options;

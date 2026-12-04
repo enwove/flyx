@@ -118,6 +118,12 @@ void hybrid_case(int dtype, int K, int I, int R, bool gains) {
   CK(cudaMemcpy(eidx, ids.data(), ids.size() * sizeof(int), cudaMemcpyHostToDevice));
   Vec xs = randv(size_t(R) * ldx, 0.25);
   for (int i = 0; i < 32 && i < K; ++i) xs[size_t(i)] = 0.0;  // a group of zeros: its scale is 0
+  if (K >= 96) {
+    // Subnormal m / 127: 128 * 2^-149 / (128 * 2^-149 / 127.f) == 128.f before q8_of clamps to [-127, 127].
+    const double sub = double(std::ldexp(128.f, -149));
+    for (int i = 32; i < 64; ++i) xs[size_t(i)] = (i == 32) ? sub : 0.0;
+    for (int i = 64; i < 96; ++i) xs[size_t(i)] = (i == 64) ? -sub : 0.0;
+  }
   float* x = up(xs);
   float* rs = gains ? up({0.75, 1.125, 0.5, 1.5, 0.625}) : nullptr;
   const TestExperts experts = test_experts(dtype, E, N, K, rs, false);
@@ -256,7 +262,7 @@ void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode, HybridRoun
   float* want_d = dev<float>(size_t(M) * ld);
   KernelOptions rounds;
   const Launch paired = paired_rounds(dtype, &rounds);
-  if (!f32) moe_stage_q8(x, ldx, K, R, sc, false, TL.st);
+  if (!f32) moe_stage_q8(x, ldx, K, R, sc, moe_q8_mins(w), TL.st);
   moe_gate_up(x, ldx, w, eidx, R, top_k, I, K, beta, lb, fused, want_d, ld, &sc, paired, !f32);
   CK(cudaDeviceSynchronize());
   const auto want = fetch(want_d, size_t(M) * ld);
@@ -293,7 +299,8 @@ void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode, HybridRoun
     CK(cudaHostAlloc(&p, box_bytes, cudaHostAllocMapped));
     std::memset(p, 0, box_bytes);
     auto* box = static_cast<HybridMailbox*>(p);
-    box->x_at = layout.x_at, box->dx_at = layout.dx_at, box->out_at = layout.out_at, box->ld_out = layout.ld_out;
+    box->x_at = layout.x_at, box->dx_at = layout.dx_at, box->ds_at = layout.ds_at, box->out_at = layout.out_at,
+    box->ld_out = layout.ld_out;
     box->rows = layout.rows, box->K_max = layout.K_max, box->N_max = layout.N_max;
     hb[size_t(i)].box = box;
     hb[size_t(i)].visit = dev<HybridVisit>(1);
@@ -458,7 +465,8 @@ void hybrid_awake_case() {
   void* mem = ::operator new(bytes, std::align_val_t(64));
   std::memset(mem, 0, bytes);
   auto* box = static_cast<HybridMailbox*>(mem);
-  box->x_at = layout.x_at, box->dx_at = layout.dx_at, box->out_at = layout.out_at, box->ld_out = layout.ld_out;
+  box->x_at = layout.x_at, box->dx_at = layout.dx_at, box->ds_at = layout.ds_at, box->out_at = layout.out_at,
+  box->ld_out = layout.ld_out;
   box->rows = layout.rows, box->K_max = layout.K_max, box->N_max = layout.N_max;
   box->dtype = dtype, box->K = K, box->N = N, box->jobs = 1;
   box->job[0].payload = uint64_t(uintptr_t(payload.data()));
@@ -676,7 +684,8 @@ void hybrid_long_round_case() {
   void* mem = ::operator new(bytes, std::align_val_t(64));
   std::memset(mem, 0, bytes);
   auto* box = static_cast<HybridMailbox*>(mem);
-  box->x_at = layout.x_at, box->dx_at = layout.dx_at, box->out_at = layout.out_at, box->ld_out = layout.ld_out;
+  box->x_at = layout.x_at, box->dx_at = layout.dx_at, box->ds_at = layout.ds_at, box->out_at = layout.out_at,
+  box->ld_out = layout.ld_out;
   box->rows = layout.rows, box->K_max = layout.K_max, box->N_max = layout.N_max;
   box->dtype = dtype, box->K = K, box->N = N, box->jobs = 1;
   box->job[0].payload = uint64_t(uintptr_t(payload.data()));
@@ -755,7 +764,7 @@ void hybrid_whole_expert_case(int dtype, int R, bool late, HybridRoundShape shap
   paired.pass_rows = R;
 
   // Baseline GPU-only whole expert.
-  moe_stage_q8(x, K, K, R, sc, false, TL.st);
+  moe_stage_q8(x, K, K, R, sc, moe_q8_mins(gate.w), TL.st);
   moe_gate_up(x, K, gate.w, eidx, R, top_k, I, K, beta, lb, true, act, I, &sc, paired, true);
   moe_down(act, I, down.w, eidx, ew, R, top_k, H, I, want_out_d, H, false, &sc, paired);
   CK(cudaDeviceSynchronize());
@@ -792,7 +801,7 @@ void hybrid_whole_expert_case(int dtype, int R, bool late, HybridRoundShape shap
   CK(cudaMemset(act, 0xff, size_t(M) * I * sizeof(float)));
   CK(cudaMemset(sc.down_buf, 0xff, size_t(M) * H * sizeof(float)));
 
-  moe_stage_q8(x, K, K, R, sc, false, TL.st);
+  moe_stage_q8(x, K, K, R, sc, moe_q8_mins(gate.w), TL.st);
   HybridPublish pub;
   pub.slots = eidx;
   pub.ids = eidx;
@@ -803,6 +812,7 @@ void hybrid_whole_expert_case(int dtype, int R, bool late, HybridRoundShape shap
   pub.take = hybrid_share_take(500);
   pub.q8_a = sc.q8_a;
   pub.q8_d = sc.q8_d;
+  if (moe_q8_mins(gate.w)) pub.q8_s = sc.q8_s;
   pub.K = K;
   pub.N = N;
   pub.dtype = dtype;
@@ -842,6 +852,7 @@ void hybrid_whole_expert_case(int dtype, int R, bool late, HybridRoundShape shap
     fin.visit = visit;
     fin.q8_a = box->x();
     fin.q8_d = box->dx();
+    fin.q8_s = box->ds();
     fin.W = blocks.blk.data;
     fin.D = blocks.blk.scales;
     fin.RS = rs_g;
@@ -857,7 +868,7 @@ void hybrid_whole_expert_case(int dtype, int R, bool late, HybridRoundShape shap
     fin.ld_out = I;
     hybrid_finish(fin, dtype, true, pairs, TL.st);
   }
-  hybrid_stage_q8_late(visit, act, I, I, sc, pairs, TL.st);
+  hybrid_stage_q8_late(visit, act, I, I, sc, pairs, TL.st, moe_q8_mins(down.w));
   {
     const ExpertMat blocks = nvfp4_q8_view(down.w);
     HybridFinish fin;
@@ -865,6 +876,7 @@ void hybrid_whole_expert_case(int dtype, int R, bool late, HybridRoundShape shap
     fin.visit = visit;
     fin.q8_a = sc.q8_a;
     fin.q8_d = sc.q8_d;
+    fin.q8_s = sc.q8_s;
     fin.W = blocks.blk.data;
     fin.D = blocks.blk.scales;
     fin.RS = rs_d;
@@ -951,7 +963,7 @@ void hybrid_separate_round_case(int gate_dtype, int up_dtype, int R, bool fused,
   float* got_d = dev<float>(size_t(M) * ld);
   KernelOptions rounds;
   const Launch paired = paired_rounds(gate_dtype, &rounds);
-  if (!f32) moe_stage_q8(x, K, K, R, sc, false, TL.st);
+  if (!f32) moe_stage_q8(x, K, K, R, sc, moe_q8_mins(gate.w) || moe_q8_mins(up_e.w), TL.st);
   if (can_fuse) {
     moe_gate_up(x, K, gate.w, eidx, R, top_k, I, K, beta, lb, true, want_d, ld, &sc, paired, true, nullptr, &up_e.w);
   } else {
@@ -1114,7 +1126,8 @@ void hybrid_separate_round_case(int gate_dtype, int up_dtype, int R, bool fused,
 // Separate gate/up whole-expert hybrid round (expert_hybrid=2) against GPU-only exact-SiTU round: bit-identical
 // down_buf and weighted sum both in-time and when late fallback runs on GPU.
 void hybrid_separate_whole_expert_case(int dtype, int R, bool late) {
-  const int E = 8, top_k = 4, K = 512, I = 128, N = 2 * I, H = K, M = R * top_k;
+  const int I = (dtype == FLYX_DT_GGML_Q4_K || dtype == FLYX_DT_GGML_IQ3_XXS) ? 256 : 128;
+  const int E = 8, top_k = 4, K = 512, N = 2 * I, H = K, M = R * top_k;
   seed("hybrid_separate_whole", dtype, R, int(late));
   std::vector<int> ids(size_t(M), 0);
   for (int r = 0; r < R; ++r) {
@@ -1166,7 +1179,7 @@ void hybrid_separate_whole_expert_case(int dtype, int R, bool late) {
   paired.pass_rows = R;
 
   // Baseline GPU-only whole expert.
-  moe_stage_q8(x, K, K, R, sc, false, TL.st);
+  moe_stage_q8(x, K, K, R, sc, moe_q8_mins(gate.w), TL.st);
   moe_gate_up(x, K, gate.w, eidx, R, top_k, I, K, beta, lb, true, act, I, &sc, paired, true, nullptr, &up_e.w);
   moe_down(act, I, down.w, eidx, ew, R, top_k, H, I, want_out_d, H, false, &sc, paired);
   CK(cudaDeviceSynchronize());
@@ -1205,7 +1218,7 @@ void hybrid_separate_whole_expert_case(int dtype, int R, bool late) {
   CK(cudaMemset(act, 0xff, size_t(M) * I * sizeof(float)));
   CK(cudaMemset(sc.down_buf, 0xff, size_t(M) * H * sizeof(float)));
 
-  moe_stage_q8(x, K, K, R, sc, false, TL.st);
+  moe_stage_q8(x, K, K, R, sc, moe_q8_mins(gate.w), TL.st);
   HybridPublish pub;
   pub.slots = eidx;
   pub.ids = eidx;
@@ -1216,6 +1229,7 @@ void hybrid_separate_whole_expert_case(int dtype, int R, bool late) {
   pub.take = hybrid_share_take(500);
   pub.q8_a = sc.q8_a;
   pub.q8_d = sc.q8_d;
+  if (moe_q8_mins(gate.w)) pub.q8_s = sc.q8_s;
   pub.K = K;
   pub.N = N;
   pub.dtype = dtype;
@@ -1262,6 +1276,7 @@ void hybrid_separate_whole_expert_case(int dtype, int R, bool late) {
     fin.visit = visit;
     fin.q8_a = box->x();
     fin.q8_d = box->dx();
+    fin.q8_s = box->ds();
     fin.W = gb.blk.data;
     fin.D = gb.blk.scales;
     fin.RS = rs_g;
@@ -1280,7 +1295,7 @@ void hybrid_separate_whole_expert_case(int dtype, int R, bool late) {
     fin.ld_out = I;
     hybrid_finish(fin, dtype, true, pairs, TL.st);
   }
-  hybrid_stage_q8_late(visit, act, I, I, sc, pairs, TL.st);
+  hybrid_stage_q8_late(visit, act, I, I, sc, pairs, TL.st, moe_q8_mins(down.w));
   {
     const ExpertMat db = nvfp4_q8_view(down.w);
     HybridFinish fin;
@@ -1288,6 +1303,7 @@ void hybrid_separate_whole_expert_case(int dtype, int R, bool late) {
     fin.visit = visit;
     fin.q8_a = sc.q8_a;
     fin.q8_d = sc.q8_d;
+    fin.q8_s = sc.q8_s;
     fin.W = db.blk.data;
     fin.D = db.blk.scales;
     fin.RS = rs_d;
@@ -1412,7 +1428,7 @@ void hybrid_mode_switch_case(int dtype, int R) {
   paired.round_rows = R;
   paired.pass_rows = R;
 
-  moe_stage_q8(x, K, K, R, sc, false, TL.st);
+  moe_stage_q8(x, K, K, R, sc, moe_q8_mins(gate.w), TL.st);
   moe_gate_up(x, K, gate.w, eidx, R, top_k, I, K, beta, lb, true, act, I, &sc, paired, true);
   moe_down(act, I, down.w, eidx, ew, R, top_k, H, I, want_out_d, H, false, &sc, paired);
   CK(cudaDeviceSynchronize());
@@ -1466,7 +1482,7 @@ void hybrid_mode_switch_case(int dtype, int R) {
     pool.wake();
     CK(cudaMemset(act, 0xff, size_t(M) * I * sizeof(float)));
     CK(cudaMemset(sc.down_buf, 0xff, size_t(M) * H * sizeof(float)));
-    moe_stage_q8(x, K, K, R, sc, false, TL.st);
+    moe_stage_q8(x, K, K, R, sc, moe_q8_mins(gate.w), TL.st);
     HybridPublish pub;
     pub.slots = eidx;
     pub.ids = eidx;
@@ -1477,6 +1493,7 @@ void hybrid_mode_switch_case(int dtype, int R) {
     pub.take = hybrid_share_take(1000);
     pub.q8_a = sc.q8_a;
     pub.q8_d = sc.q8_d;
+    if (use_down && moe_q8_mins(gate.w)) pub.q8_s = sc.q8_s;
     pub.K = K;
     pub.N = N;
     pub.dtype = dtype;
@@ -1540,6 +1557,7 @@ void hybrid_mode_switch_case(int dtype, int R) {
         fin.visit = visit;
         fin.q8_a = box->x();
         fin.q8_d = box->dx();
+        fin.q8_s = box->ds();
         fin.W = blocks.blk.data;
         fin.D = blocks.blk.scales;
         fin.RS = rs_g;
@@ -1555,7 +1573,7 @@ void hybrid_mode_switch_case(int dtype, int R) {
         fin.ld_out = I;
         hybrid_finish(fin, dtype, true, pairs, TL.st);
       }
-      hybrid_stage_q8_late(visit, act, I, I, sc, pairs, TL.st);
+      hybrid_stage_q8_late(visit, act, I, I, sc, pairs, TL.st, moe_q8_mins(down.w));
       {
         const ExpertMat blocks = nvfp4_q8_view(down.w);
         HybridFinish fin;
@@ -1563,6 +1581,7 @@ void hybrid_mode_switch_case(int dtype, int R) {
         fin.visit = visit;
         fin.q8_a = sc.q8_a;
         fin.q8_d = sc.q8_d;
+        fin.q8_s = sc.q8_s;
         fin.W = blocks.blk.data;
         fin.D = blocks.blk.scales;
         fin.RS = rs_d;
@@ -1947,7 +1966,7 @@ void test_hybrid_gate_up() {
           "hybrid_take: a measured table, and whether a round can hand over any");
   }
   for (int dtype : {FLYX_DT_GGML_IQ1_S, FLYX_DT_GGML_IQ2_XXS, FLYX_DT_GGML_IQ2_XS, FLYX_DT_GGML_IQ2_S,
-                    FLYX_DT_GGML_IQ3_XXS, FLYX_DT_GGML_Q8_0, FLYX_DT_NVFP4, FLYX_DT_GGML_NVFP4}) {
+                    FLYX_DT_GGML_IQ3_XXS, FLYX_DT_GGML_Q4_K, FLYX_DT_GGML_Q8_0, FLYX_DT_NVFP4, FLYX_DT_GGML_NVFP4}) {
     // K=256: 8 groups, 24 lanes idle; 2304: 72 groups (a last round of 8); 4352: 136 (two rounds and 8).  NVFP4's
     // 16-value groups: 16, 144 (a last round of 16) and 272.
     hybrid_case(dtype, 256, 5, 1, true);
@@ -1955,8 +1974,8 @@ void test_hybrid_gate_up() {
     hybrid_case(dtype, 2304, 35, 4, true);
     hybrid_case(dtype, 4352, 9, 16, true);
   }
-  for (int dtype :
-       {FLYX_DT_GGML_IQ2_XXS, FLYX_DT_GGML_IQ3_XXS, FLYX_DT_GGML_Q8_0, FLYX_DT_NVFP4, FLYX_DT_GGML_NVFP4})
+  for (int dtype : {FLYX_DT_GGML_IQ2_XXS, FLYX_DT_GGML_IQ3_XXS, FLYX_DT_GGML_Q4_K, FLYX_DT_GGML_Q8_0, FLYX_DT_NVFP4,
+                    FLYX_DT_GGML_NVFP4})
     for (int R : {1, 4})
       for (bool fused : {true, false})
         for (HybridMode mode : {HybridMode::in_time, HybridMode::refused, HybridMode::late, HybridMode::busy,
@@ -1965,7 +1984,7 @@ void test_hybrid_gate_up() {
   // Every gate|up type the CPU takes at Inkling-2's shape, rounds of 1 and 4 rows: the CPU's answer in time, and the
   // GPU's own pairs where it is late, both the bits of the GEMM the round runs.
   for (int dtype : {FLYX_DT_GGML_IQ1_S, FLYX_DT_GGML_IQ2_XXS, FLYX_DT_GGML_IQ2_XS, FLYX_DT_GGML_IQ2_S,
-                    FLYX_DT_GGML_IQ3_XXS, FLYX_DT_GGML_Q8_0, FLYX_DT_NVFP4, FLYX_DT_GGML_NVFP4})
+                    FLYX_DT_GGML_IQ3_XXS, FLYX_DT_GGML_Q4_K, FLYX_DT_GGML_Q8_0, FLYX_DT_NVFP4, FLYX_DT_GGML_NVFP4})
     for (int R : {1, 4})
       for (bool fused : {true, false})
         for (HybridMode mode : {HybridMode::in_time, HybridMode::late})
@@ -1974,18 +1993,24 @@ void test_hybrid_gate_up() {
     for (int R : {1, 4})
       for (bool late : {false, true})
         hybrid_whole_expert_case(dtype, R, late, HybridRoundShape{16, 8, 2304, 1152});
-  for (int dtype : {FLYX_DT_GGML_NVFP4, FLYX_DT_NVFP4, FLYX_DT_GGML_Q8_0, FLYX_DT_GGML_IQ3_XXS})
+  for (int dtype : {FLYX_DT_GGML_Q4_K, FLYX_DT_GGML_IQ3_XXS})
+    for (int R : {1, 4})
+      for (bool late : {false, true})
+        hybrid_whole_expert_case(dtype, R, late, HybridRoundShape{16, 8, 2304, 1024});
+  for (int dtype : {FLYX_DT_GGML_NVFP4, FLYX_DT_NVFP4, FLYX_DT_GGML_Q8_0, FLYX_DT_GGML_Q4_K, FLYX_DT_GGML_IQ3_XXS})
     for (int R : {1, 4})
       for (bool fused : {true, false})
         for (bool late : {false, true}) hybrid_separate_round_case(dtype, dtype, R, fused, late);
   for (int R : {1, 4})
-    for (bool late : {false, true})
+    for (bool late : {false, true}) {
       hybrid_separate_round_case(FLYX_DT_GGML_Q8_0, FLYX_DT_GGML_IQ3_XXS, R, false, late);
-  for (int dtype : {FLYX_DT_GGML_NVFP4, FLYX_DT_GGML_Q8_0})
+      hybrid_separate_round_case(FLYX_DT_GGML_Q4_K, FLYX_DT_GGML_IQ3_XXS, R, false, late);
+    }
+  for (int dtype : {FLYX_DT_GGML_NVFP4, FLYX_DT_GGML_Q8_0, FLYX_DT_GGML_Q4_K, FLYX_DT_GGML_IQ3_XXS})
     for (int R : {1, 4})
       for (bool late : {false, true}) hybrid_separate_whole_expert_case(dtype, R, late);
   hybrid_pool_mode_case();
-  for (int dtype : {FLYX_DT_GGML_NVFP4, FLYX_DT_GGML_Q8_0})
+  for (int dtype : {FLYX_DT_GGML_NVFP4, FLYX_DT_GGML_Q8_0, FLYX_DT_GGML_Q4_K, FLYX_DT_GGML_IQ3_XXS})
     for (int R : {1, 4}) hybrid_mode_switch_case(dtype, R);
   cold_driver_case();
   // A worker the system cannot start: the pool's constructor throws after joining the workers it started (before, their

@@ -616,14 +616,10 @@ bool WeightLoader::packable(int w) const {
 bool WeightLoader::can_stack(const std::vector<int>& ws) const {
   if (ws.empty()) return false;
   const int w0 = ws[0];
-  const bool p0 = packable(w0);
-  const auto is_fp4 = [&](int w) { return t(w)->dtype == FLYX_DT_NVFP4 || t(w)->dtype == FLYX_DT_GGML_NVFP4; };
-  const bool f0 = is_fp4(w0);
-  const int64_t K0 = t(w0)->shape[1];
+  t(w0);
   for (int w : ws) {
-    if (t(w)->ndim != 2 || t(w)->shape[1] != K0) return false;
-    if (packable(w) != p0 || is_fp4(w) != f0) return false;
-    if (p0 && weights_[w].activations != weights_[w0].activations) return false;
+    t(w);
+    if (!linear_stack_compatible(weights_[w0], weights_[w], m_->opt.packed_blocks)) return false;
   }
   return true;
 }

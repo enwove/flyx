@@ -94,10 +94,10 @@ bool read_optional_string(const ojson& body, const char* key, std::string* value
 bool read_reasoning_effort(const ojson& v, const char* field, ojson* effort, ojson* request_kwargs, std::string* err) {
   if (!v.is_string()) return *err = std::string(field) + " must be a string", false;
   const std::string s = v.get<std::string>();
-  if (s != "none" && s != "minimal" && s != "low" && s != "medium" && s != "high" && s != "xhigh" && s != "max")
-    return *err = std::string(field) + " must be none, minimal, low, medium, high, xhigh, or max", false;
+  if (s != "none" && s != "off" && s != "minimal" && s != "low" && s != "medium" && s != "high" && s != "xhigh" &&
+      s != "max")
+    return *err = std::string(field) + " must be none, off, minimal, low, medium, high, xhigh, or max", false;
   if (effort) *effort = s;
-  (*request_kwargs)["enable_thinking"] = s != "none";
   (*request_kwargs)["reasoning_effort"] = s;
   return true;
 }

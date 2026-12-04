@@ -57,11 +57,12 @@ struct HybridMailbox {
   alignas(64) volatile uint32_t waited_gen, waited_ns;
   // Where the inputs and outputs start (bytes from the mailbox) and the outputs' row length in floats, fixed when the
   // mailbox is made for the widest layer it serves.
-  uint32_t x_at, dx_at, out_at, ld_out, rows, K_max, N_max;
+  uint32_t x_at, dx_at, ds_at, out_at, ld_out, rows, K_max, N_max;
   HybridJob job[kHybridMaxJobs];
   // [rows][K] 8-bit inputs, or float32 ones for a type that takes them (cpu_gate_up_f32)
   FLYX_HYBRID_HD int8_t* x() const { return const_cast<int8_t*>(reinterpret_cast<const int8_t*>(this)) + x_at; }
   FLYX_HYBRID_HD float* dx() const { return reinterpret_cast<float*>(x() - x_at + dx_at); }    // [rows][K / 32]
+  FLYX_HYBRID_HD float* ds() const { return reinterpret_cast<float*>(x() - x_at + ds_at); }    // [rows][K / 16]
   FLYX_HYBRID_HD float* out() const { return reinterpret_cast<float*>(x() - x_at + out_at); }  // [pairs][ld_out]
 };
 
@@ -100,8 +101,10 @@ inline bool hybrid_takes_any(const HybridTake& t, int n) {
 inline size_t hybrid_mailbox_layout(int K, int N, HybridMailbox* layout) {
   auto align = [](size_t b) { return (b + 63) / 64 * 64; };
   const size_t x = align(sizeof(HybridMailbox)), dx = align(x + size_t(kHybridMaxRows) * K * sizeof(float));
-  const size_t out = align(dx + size_t(kHybridMaxRows) * (K / 32) * sizeof(float));
-  layout->x_at = uint32_t(x), layout->dx_at = uint32_t(dx), layout->out_at = uint32_t(out);
+  const size_t ds = align(dx + size_t(kHybridMaxRows) * (K / 32) * sizeof(float));
+  const size_t out = align(ds + size_t(kHybridMaxRows) * (K / 16) * sizeof(float));
+  layout->x_at = uint32_t(x), layout->dx_at = uint32_t(dx), layout->ds_at = uint32_t(ds),
+  layout->out_at = uint32_t(out);
   layout->ld_out = uint32_t(N), layout->rows = kHybridMaxRows, layout->K_max = uint32_t(K), layout->N_max = uint32_t(N);
   return align(out + size_t(kHybridMaxPairs) * N * sizeof(float));
 }

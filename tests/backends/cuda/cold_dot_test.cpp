@@ -412,6 +412,102 @@ int main() {
                         cuda::choose_expert_path(hy, 1, true, cuda::nvfp4_expert_gu_share(d_inelig, 4)) ==
                             ExpertPath::mapped,
                     "M6+R2-M5: ineligible or low gu_share keeps mapped over hybrid");
+
+        // Q4_K hybrid eligibility: stride/scale bytes, stacked, separate, mixed with IQ3_XXS / NVFP4,
+        // packed_blocks=false, activations != FLYX_ACT_Q8, and hidden % 256 != 0.
+        {
+          test::check(cuda::cpu_gate_up_type(FLYX_DT_GGML_Q4_K) &&
+                          cuda::cpu_gate_up_stride(FLYX_DT_GGML_Q4_K) == 144 &&
+                          cuda::cpu_gate_up_scale_bytes(FLYX_DT_GGML_Q4_K) == 4 &&
+                          !cuda::cpu_gate_up_f32(FLYX_DT_GGML_Q4_K),
+                      "Q4_K: cpu_gate_up metadata matches FQ4_K (144-byte payload, 4-byte scales, q8 inputs)");
+          flyx_tensor_view t_gu_q4k = t_gu;
+          t_gu_q4k.dtype = FLYX_DT_GGML_Q4_K;
+          t_gu_q4k.nbytes = 14400;
+          flyx_tensor_view t_gate_q4k = t_gate;
+          t_gate_q4k.dtype = FLYX_DT_GGML_Q4_K;
+          t_gate_q4k.nbytes = 7200;
+          flyx_tensor_view t_up_q4k = t_gate_q4k;
+          flyx_tensor_view t_up_iq3 = t_gate;
+          t_up_iq3.dtype = FLYX_DT_GGML_IQ3_XXS;
+          t_up_iq3.nbytes = 4800;
+          flyx_tensor_view t_down_q4k = t_down_nvfp4;
+          t_down_q4k.dtype = FLYX_DT_GGML_Q4_K;
+          t_down_q4k.nbytes = 7200;
+          flyx_tensor_view t_gu_q4k_128 = t_gu_q4k;
+          t_gu_q4k_128.shape[2] = 128;
+
+          flyx_weight qws[8]{};
+          qws[0].t = &t_gu_q4k;
+          qws[0].activations = FLYX_ACT_Q8;
+          qws[1].t = &t_down_q4k;
+          qws[1].activations = FLYX_ACT_Q8;
+          qws[2].t = &t_gate_q4k;
+          qws[2].activations = FLYX_ACT_Q8;
+          qws[3].t = &t_up_q4k;
+          qws[3].activations = FLYX_ACT_Q8;
+          qws[4].t = &t_up_iq3;
+          qws[4].activations = FLYX_ACT_Q8;
+          qws[5].t = &t_up;  // NVFP4 up
+          qws[6].t = &t_gu_q4k;  // activations == 0 (not FLYX_ACT_Q8)
+          qws[7].t = &t_gu_q4k_128;
+          qws[7].activations = FLYX_ACT_Q8;
+
+          flyx_block b_q4k{};
+          b_q4k.kind = FLYX_BLOCK_MOE;
+          b_q4k.moe.hidden = 256;
+          b_q4k.moe.n_experts = 8;
+          b_q4k.moe.top_k = 2;
+          b_q4k.moe.gate_up = 0;
+          b_q4k.moe.down = 1;
+          flyx_model_desc d_q4k{};
+          d_q4k.n_blocks = 1;
+          d_q4k.blocks = &b_q4k;
+          d_q4k.n_weights = 8;
+          d_q4k.weights = qws;
+          test::check(std::abs(cuda::nvfp4_expert_gu_share(d_q4k, 4, true, 0) - (2.0 / 3.0)) < 1e-12 &&
+                          cuda::nvfp4_expert_gu_share(d_q4k, 4, false, 0) == 0.0,
+                      "Q4_K: stacked Q4_K layer is hybrid-eligible when packed_blocks=true and ineligible when false");
+
+          flyx_block b_q4k_no_act = b_q4k;
+          b_q4k_no_act.moe.gate_up = 6;
+          flyx_model_desc d_q4k_no_act = d_q4k;
+          d_q4k_no_act.blocks = &b_q4k_no_act;
+          test::check(cuda::nvfp4_expert_gu_share(d_q4k_no_act, 4, true, 0) == 0.0,
+                      "Q4_K: gate_up without FLYX_ACT_Q8 is hybrid-ineligible");
+
+          flyx_block b_q4k_128 = b_q4k;
+          b_q4k_128.moe.hidden = 128;
+          b_q4k_128.moe.gate_up = 7;
+          flyx_model_desc d_q4k_128 = d_q4k;
+          d_q4k_128.blocks = &b_q4k_128;
+          test::check(cuda::nvfp4_expert_gu_share(d_q4k_128, 4, true, 0) == 0.0,
+                      "Q4_K: hidden=128 (% 256 != 0) is hybrid-ineligible");
+
+          flyx_block b_q4k_sep = b_q4k;
+          b_q4k_sep.moe.separate_gate_up = 1;
+          b_q4k_sep.moe.gate = 2;
+          b_q4k_sep.moe.up = 3;
+          flyx_model_desc d_q4k_sep = d_q4k;
+          d_q4k_sep.blocks = &b_q4k_sep;
+          test::check(std::abs(cuda::nvfp4_expert_gu_share(d_q4k_sep, 4, true, 0) - (2.0 / 3.0)) < 1e-12,
+                      "Q4_K: separate Q4_K gate + Q4_K up is hybrid-eligible");
+
+          flyx_block b_q4k_iq3 = b_q4k_sep;
+          b_q4k_iq3.moe.up = 4;  // IQ3_XXS up (4800 bytes) -> (7200 + 4800) / (7200 + 4800 + 7200) = 12000 / 19200
+          flyx_model_desc d_q4k_iq3 = d_q4k;
+          d_q4k_iq3.blocks = &b_q4k_iq3;
+          test::check(std::abs(cuda::nvfp4_expert_gu_share(d_q4k_iq3, 4, true, 0) - (12000.0 / 19200.0)) < 1e-12,
+                      "Q4_K: separate Q4_K gate + IQ3_XXS up is hybrid-eligible");
+
+          flyx_block b_q4k_nvfp4 = b_q4k_sep;
+          b_q4k_nvfp4.moe.up = 5;  // NVFP4 up: rejected under vec (rounds=1), accepted under q8 (rounds=2)
+          flyx_model_desc d_q4k_nvfp4 = d_q4k;
+          d_q4k_nvfp4.blocks = &b_q4k_nvfp4;
+          test::check(cuda::nvfp4_expert_gu_share(d_q4k_nvfp4, 4, true, 1) == 0.0 &&
+                          cuda::nvfp4_expert_gu_share(d_q4k_nvfp4, 4, true, 2) > 0.0,
+                      "Q4_K: separate Q4_K + NVFP4 rejects vec f32 mismatch and accepts q8 rounds");
+        }
       }
       // L3/N1: edge hints (0, negative, INT_MAX), uncapped R=8 ceiling, slow-wide noise guard, strict 1.25x hybrid
       // threshold, and inclusive 0.70/0.85 CPU thresholds.
@@ -1879,6 +1975,377 @@ int main() {
         }
       }
       pool.remove(box);
+    }
+
+    // HybridPool Q4_K (mode 1 stacked, separate, mixed) and Q4_K / IQ3_XXS whole-expert (mode 2: stacked, separate,
+    // cross-dtype, and refusal when I % 256 != 0).
+    {
+      const CpuIsa isa = cuda::cpu_gate_up_isa();
+      std::vector<std::unique_ptr<std::vector<uint8_t>>> planes_keep;
+      cuda::HybridPool pool(2, isa);
+      constexpr int K = 768, R = 3;
+      constexpr size_t kPage = 4096;
+      auto reg_plane = [&](const void* ptr, size_t bytes) {
+        const auto* base = static_cast<const uint8_t*>(ptr);
+        const size_t pages = std::max<size_t>(1, (bytes + kPage - 1) / kPage);
+        pool.add_plane(base, pages, kPage);
+        for (size_t p = 0; p < pages; ++p) pool.set_readable(base, p, true);
+      };
+      auto make_weights = [&](int dt, int rows, int k) -> std::pair<const uint8_t*, const uint8_t*> {
+        const size_t p_bytes = size_t(rows) * size_t(k / 256) * size_t(cuda::cpu_gate_up_stride(dt));
+        const size_t s_bytes = size_t(rows) * size_t(k / 256) * size_t(cuda::cpu_gate_up_scale_bytes(dt));
+        const size_t p_alloc = std::max<size_t>(1, (p_bytes + kPage - 1) / kPage) * kPage;
+        const size_t s_alloc = std::max<size_t>(1, (s_bytes + kPage - 1) / kPage) * kPage;
+        auto& payload = *planes_keep.emplace_back(std::make_unique<std::vector<uint8_t>>(p_alloc, 0));
+        auto& scales = *planes_keep.emplace_back(std::make_unique<std::vector<uint8_t>>(s_alloc, 0));
+        for (size_t i = 0; i < p_bytes; ++i) payload[i] = uint8_t(rng() & 0xffu);
+        for (size_t i = 0; i + 1 < s_bytes; i += 2) {
+          const uint16_t h = uint16_t((rng() & 0x8000u) | (0x3000u + (rng() % 0x0c00u)));
+          std::memcpy(scales.data() + i, &h, 2);
+        }
+        reg_plane(payload.data(), p_bytes);
+        reg_plane(scales.data(), s_bytes);
+        return {payload.data(), scales.data()};
+      };
+      auto run_visit = [&](cuda::HybridMailbox* box, uint32_t gen) -> uint32_t {
+        std::atomic_thread_fence(std::memory_order_release);
+        box->doorbell = gen;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (box->ticket != gen && box->ticket != (gen | cuda::kHybridRefused)) {
+          if (std::chrono::steady_clock::now() > deadline) return 0u;
+          std::this_thread::yield();
+        }
+        std::atomic_thread_fence(std::memory_order_acquire);
+        return box->ticket;
+      };
+
+      cuda::HybridMailbox layout{};
+      const size_t box_bytes = cuda::hybrid_mailbox_layout(K, 1024, &layout);
+      std::vector<uint8_t> raw_storage(box_bytes + 64, 0);
+      const uintptr_t aligned = (reinterpret_cast<uintptr_t>(raw_storage.data()) + 63u) & ~uintptr_t(63u);
+      auto* box = reinterpret_cast<cuda::HybridMailbox*>(aligned);
+      *box = layout;
+      pool.add(box);
+      pool.wake();
+      for (int r = 0; r < R; ++r) {
+        for (int k = 0; k < K; ++k) box->x()[size_t(r) * K + k] = int8_t(int(rng() % 255) - 127);
+        for (int u = 0; u < K / 32; ++u) box->dx()[size_t(r) * (K / 32) + u] = 0.03125f * float(1 + (rng() % 16));
+      }
+
+      uint32_t gen = 0;
+      // Mode 1: stacked Q4_K (N = 512).
+      {
+        constexpr int N = 512;
+        const auto [p, s] = make_weights(FLYX_DT_GGML_Q4_K, N, K);
+        box->dtype = FLYX_DT_GGML_Q4_K;
+        box->up_dtype = 0;
+        box->K = K;
+        box->N = N;
+        box->jobs = 1;
+        box->down_dtype = 0;
+        box->down_N = 0;
+        box->I = 0;
+        box->situ_beta = 0.f;
+        box->situ_linear_beta = 0.f;
+        cuda::HybridJob& hj = box->job[0];
+        hj = {};
+        hj.payload = reinterpret_cast<uintptr_t>(p);
+        hj.scales = reinterpret_cast<uintptr_t>(s);
+        hj.gain = -0.875f;
+        hj.rows = R;
+        for (int r = 0; r < R; ++r) {
+          hj.x_rows[r] = (r + 1) % R;
+          hj.out_rows[r] = r;
+        }
+        gen = cuda::hybrid_next_gen(gen);
+        const bool ok_visit = run_visit(box, gen) == gen;
+        std::vector<float> want(size_t(R) * N, 0.f);
+        cuda::CpuGateUpJob ref;
+        ref.dtype = FLYX_DT_GGML_Q4_K;
+        ref.K = K;
+        ref.payload = p;
+        ref.scales = s;
+        ref.gain = hj.gain;
+        ref.x = box->x();
+        ref.dx = box->dx();
+        ref.rows = R;
+        ref.x_rows = hj.x_rows;
+        ref.out_rows = hj.out_rows;
+        ref.out = want.data();
+        ref.ld_out = N;
+        cuda::cpu_gate_up(ref, 0, N, CpuIsa::scalar);
+        bool match = ok_visit;
+        for (int r = 0; r < R; ++r)
+          for (int c = 0; c < N; ++c)
+            match = match && std::memcmp(&box->out()[size_t(r) * box->ld_out + c], &want[size_t(r) * N + c], 4) == 0;
+        test::check(match, "HybridPool Q4_K mode 1 stacked matches scalar bit-for-bit");
+      }
+
+      // Mode 1: separate Q4_K + Q4_K and mixed Q4_K + IQ3_XXS.
+      for (int up_dt : {FLYX_DT_GGML_Q4_K, FLYX_DT_GGML_IQ3_XXS}) {
+        constexpr int I = 256, N = 2 * I;
+        const auto [gp, gs] = make_weights(FLYX_DT_GGML_Q4_K, I, K);
+        const auto [up, us] = make_weights(up_dt, I, K);
+        box->dtype = FLYX_DT_GGML_Q4_K;
+        box->up_dtype = up_dt;
+        box->K = K;
+        box->N = N;
+        box->jobs = 1;
+        box->down_dtype = 0;
+        box->down_N = 0;
+        box->I = 0;
+        box->situ_beta = 0.f;
+        box->situ_linear_beta = 0.f;
+        cuda::HybridJob& hj = box->job[0];
+        hj = {};
+        hj.payload = reinterpret_cast<uintptr_t>(gp);
+        hj.scales = reinterpret_cast<uintptr_t>(gs);
+        hj.up_payload = reinterpret_cast<uintptr_t>(up);
+        hj.up_scales = reinterpret_cast<uintptr_t>(us);
+        hj.gain = 0.625f;
+        hj.up_gain = 1.125f;
+        hj.rows = R;
+        for (int r = 0; r < R; ++r) hj.x_rows[r] = hj.out_rows[r] = r;
+        gen = cuda::hybrid_next_gen(gen);
+        const bool ok_visit = run_visit(box, gen) == gen;
+        std::vector<float> want(size_t(R) * N, 0.f);
+        for (int is_up : {0, 1}) {
+          cuda::CpuGateUpJob ref;
+          ref.dtype = is_up ? up_dt : FLYX_DT_GGML_Q4_K;
+          ref.K = K;
+          ref.payload = is_up ? up : gp;
+          ref.scales = is_up ? us : gs;
+          ref.gain = is_up ? hj.up_gain : hj.gain;
+          ref.x = box->x();
+          ref.dx = box->dx();
+          ref.rows = R;
+          ref.x_rows = hj.x_rows;
+          ref.out_rows = hj.out_rows;
+          ref.out = want.data() + (is_up ? I : 0);
+          ref.ld_out = N;
+          cuda::cpu_gate_up(ref, 0, I, CpuIsa::scalar);
+        }
+        bool match = ok_visit;
+        for (int r = 0; r < R; ++r)
+          for (int c = 0; c < N; ++c)
+            match = match && std::memcmp(&box->out()[size_t(r) * box->ld_out + c], &want[size_t(r) * N + c], 4) == 0;
+        test::check(match, "HybridPool Q4_K mode 1 separate/mixed matches scalar bit-for-bit");
+      }
+
+      // Mode 2 (whole-expert): stacked and separate gate/up with Q4_K and IQ3_XXS down.
+      struct Mode2Case {
+        int gu_dt, up_dt, down_dt, I, down_N;
+        float beta, linear_beta;
+      };
+      const Mode2Case m2_cases[] = {
+          {FLYX_DT_GGML_Q4_K, 0, FLYX_DT_GGML_Q4_K, 256, 40, 0.f, 0.f},
+          {FLYX_DT_GGML_IQ3_XXS, 0, FLYX_DT_GGML_IQ3_XXS, 256, 40, 6.f, 8.f},
+          {FLYX_DT_GGML_Q4_K, 0, FLYX_DT_GGML_IQ3_XXS, 512, 16, 0.f, 0.f},
+          {FLYX_DT_GGML_IQ3_XXS, 0, FLYX_DT_GGML_Q4_K, 512, 16, 6.f, 0.f},
+          {FLYX_DT_GGML_Q4_K, FLYX_DT_GGML_Q4_K, FLYX_DT_GGML_Q4_K, 256, 40, 0.f, 0.f},
+          {FLYX_DT_GGML_Q4_K, FLYX_DT_GGML_IQ3_XXS, FLYX_DT_GGML_IQ3_XXS, 512, 16, 6.f, 8.f},
+      };
+      for (const auto& mc : m2_cases) {
+        const int N = 2 * mc.I;
+        const bool sep = mc.up_dt != 0;
+        const auto [gp, gs] = make_weights(mc.gu_dt, sep ? mc.I : N, K);
+        const auto [up, us] = sep ? make_weights(mc.up_dt, mc.I, K) : std::pair<const uint8_t*, const uint8_t*>{nullptr, nullptr};
+        const auto [dp, ds] = make_weights(mc.down_dt, mc.down_N, mc.I);
+        box->dtype = mc.gu_dt;
+        box->up_dtype = mc.up_dt;
+        box->K = K;
+        box->N = N;
+        box->jobs = 1;
+        box->down_dtype = mc.down_dt;
+        box->down_N = mc.down_N;
+        box->I = mc.I;
+        box->situ_beta = mc.beta;
+        box->situ_linear_beta = mc.linear_beta;
+        cuda::HybridJob& hj = box->job[0];
+        hj = {};
+        hj.payload = reinterpret_cast<uintptr_t>(gp);
+        hj.scales = reinterpret_cast<uintptr_t>(gs);
+        hj.up_payload = reinterpret_cast<uintptr_t>(up);
+        hj.up_scales = reinterpret_cast<uintptr_t>(us);
+        hj.down_payload = reinterpret_cast<uintptr_t>(dp);
+        hj.down_scales = reinterpret_cast<uintptr_t>(ds);
+        hj.gain = 0.75f;
+        hj.up_gain = 1.25f;
+        hj.down_gain = -0.5f;
+        hj.rows = R;
+        for (int r = 0; r < R; ++r) hj.x_rows[r] = hj.out_rows[r] = r;
+        gen = cuda::hybrid_next_gen(gen);
+        const bool ok_visit = run_visit(box, gen) == gen;
+
+        std::vector<float> gu_ref(size_t(R) * N, 0.f);
+        if (sep) {
+          for (int is_up : {0, 1}) {
+            cuda::CpuGateUpJob ref;
+            ref.dtype = is_up ? mc.up_dt : mc.gu_dt;
+            ref.K = K;
+            ref.payload = is_up ? up : gp;
+            ref.scales = is_up ? us : gs;
+            ref.gain = is_up ? hj.up_gain : hj.gain;
+            ref.x = box->x();
+            ref.dx = box->dx();
+            ref.rows = R;
+            ref.x_rows = hj.x_rows;
+            ref.out_rows = hj.out_rows;
+            ref.out = gu_ref.data() + (is_up ? mc.I : 0);
+            ref.ld_out = N;
+            cuda::cpu_gate_up(ref, 0, mc.I, CpuIsa::scalar);
+          }
+        } else {
+          cuda::CpuGateUpJob ref;
+          ref.dtype = mc.gu_dt;
+          ref.K = K;
+          ref.payload = gp;
+          ref.scales = gs;
+          ref.gain = hj.gain;
+          ref.x = box->x();
+          ref.dx = box->dx();
+          ref.rows = R;
+          ref.x_rows = hj.x_rows;
+          ref.out_rows = hj.out_rows;
+          ref.out = gu_ref.data();
+          ref.ld_out = N;
+          cuda::cpu_gate_up(ref, 0, N, CpuIsa::scalar);
+        }
+        std::vector<int8_t> act_q8(size_t(R) * mc.I);
+        std::vector<float> act_dx(size_t(R) * (mc.I / 32));
+        for (int r = 0; r < R; ++r)
+          cuda::cpu_situ_exact_stage_q8(gu_ref.data() + size_t(r) * N, mc.I, mc.beta, mc.linear_beta,
+                                        act_q8.data() + size_t(r) * mc.I, act_dx.data() + size_t(r) * (mc.I / 32));
+        std::vector<float> want(size_t(R) * mc.down_N, 0.f);
+        cuda::CpuGateUpJob dref;
+        dref.dtype = mc.down_dt;
+        dref.K = mc.I;
+        dref.payload = dp;
+        dref.scales = ds;
+        dref.gain = hj.down_gain;
+        dref.x = act_q8.data();
+        dref.dx = act_dx.data();
+        dref.rows = R;
+        dref.x_rows = hj.out_rows;
+        dref.out_rows = hj.out_rows;
+        dref.out = want.data();
+        dref.ld_out = mc.down_N;
+        cuda::cpu_gate_up(dref, 0, mc.down_N, CpuIsa::scalar);
+        bool match = ok_visit;
+        for (int r = 0; r < R; ++r)
+          for (int c = 0; c < mc.down_N; ++c)
+            match = match && std::memcmp(&box->out()[size_t(r) * box->ld_out + c], &want[size_t(r) * mc.down_N + c], 4) == 0;
+        test::check(match, "HybridPool mode 2 Q4_K/IQ3_XXS whole-expert matches scalar reference bit-for-bit");
+      }
+
+      // Mode 2 refusal: Q4_K and IQ3_XXS down require I % 256 == 0.
+      for (int bad_down : {FLYX_DT_GGML_Q4_K, FLYX_DT_GGML_IQ3_XXS}) {
+        for (int bad_I : {32, 128}) {
+          const int N = 2 * bad_I;
+          const auto [gp, gs] = make_weights(FLYX_DT_GGML_Q4_K, N, K);
+          const auto [dp, ds] = make_weights(bad_down, 16, 256);
+          box->dtype = FLYX_DT_GGML_Q4_K;
+          box->up_dtype = 0;
+          box->K = K;
+          box->N = N;
+          box->jobs = 1;
+          box->down_dtype = bad_down;
+          box->down_N = 16;
+          box->I = bad_I;
+          box->situ_beta = 0.f;
+          box->situ_linear_beta = 0.f;
+          cuda::HybridJob& hj = box->job[0];
+          hj = {};
+          hj.payload = reinterpret_cast<uintptr_t>(gp);
+          hj.scales = reinterpret_cast<uintptr_t>(gs);
+          hj.down_payload = reinterpret_cast<uintptr_t>(dp);
+          hj.down_scales = reinterpret_cast<uintptr_t>(ds);
+          hj.gain = 1.f;
+          hj.down_gain = 1.f;
+          hj.rows = 1;
+          hj.x_rows[0] = hj.out_rows[0] = 0;
+          gen = cuda::hybrid_next_gen(gen);
+          const uint32_t ticket = run_visit(box, gen);
+          test::check(ticket == (gen | cuda::kHybridRefused),
+                      "HybridPool mode 2 refuses Q4_K/IQ3_XXS down when I % 256 != 0");
+        }
+      }
+      pool.remove(box);
+
+      // Whole-expert scratch estimate, pre-sizing, and allocation-failure handling.
+      {
+        const size_t est_1024 = cuda::hybrid_whole_scratch_bytes(1024);
+        const size_t expect_1024 =
+            size_t(2) * size_t(cuda::kHybridMaxPairs) * (2 * 1024 * sizeof(float) + 1024 + (1024 / 32) * sizeof(float));
+        test::check(cuda::hybrid_whole_scratch_bytes(0) == 0 && cuda::hybrid_whole_scratch_bytes(-32) == 0 &&
+                        est_1024 == expect_1024,
+                    "hybrid_whole_scratch_bytes matches both Visit slots' scratch buffers");
+      }
+      {
+        // Unreserved pool: simulated std::bad_alloc during start() refuses the visit cleanly (no std::terminate).
+        cuda::HybridPool fresh(2, CpuIsa::scalar);
+        constexpr size_t kPage = 4096;
+        const auto [gp, gs] = make_weights(FLYX_DT_GGML_Q4_K, 512, K);
+        const auto [dp, ds] = make_weights(FLYX_DT_GGML_Q4_K, 16, 256);
+        auto reg_fresh = [&](const uint8_t* ptr, size_t bytes) {
+          const size_t pages = (bytes + kPage - 1) / kPage;
+          fresh.add_plane(ptr, pages, kPage);
+          for (size_t p = 0; p < pages; ++p) fresh.set_readable(ptr, p, true);
+        };
+        reg_fresh(gp, size_t(512) * size_t(K / 256) * 144);
+        reg_fresh(gs, size_t(512) * size_t(K / 256) * 4);
+        reg_fresh(dp, size_t(16) * size_t(256 / 256) * 144);
+        reg_fresh(ds, size_t(16) * size_t(256 / 256) * 4);
+        fresh.add(box);
+        box->dtype = FLYX_DT_GGML_Q4_K;
+        box->up_dtype = 0;
+        box->K = K;
+        box->N = 512;
+        box->jobs = 1;
+        box->down_dtype = FLYX_DT_GGML_Q4_K;
+        box->down_N = 16;
+        box->I = 256;
+        box->situ_beta = 0.f;
+        box->situ_linear_beta = 0.f;
+        cuda::HybridJob& hj = box->job[0];
+        hj = {};
+        hj.payload = reinterpret_cast<uintptr_t>(gp);
+        hj.scales = reinterpret_cast<uintptr_t>(gs);
+        hj.down_payload = reinterpret_cast<uintptr_t>(dp);
+        hj.down_scales = reinterpret_cast<uintptr_t>(ds);
+        hj.gain = 1.f;
+        hj.down_gain = 1.f;
+        hj.rows = 1;
+        hj.x_rows[0] = hj.out_rows[0] = 0;
+
+        cuda::HybridPool::fail_scratch_for_test.store(true, std::memory_order_relaxed);
+        test::check(!fresh.reserve_whole(256), "reserve_whole returns false cleanly on allocation failure");
+        test::check(!fresh.reserve_whole(0) && !fresh.reserve_whole(100),
+                    "reserve_whole rejects non-positive or unaligned intermediate widths");
+        gen = cuda::hybrid_next_gen(gen);
+        fresh.wake();
+        box->doorbell = gen;
+        while ((box->ticket & ~cuda::kHybridRefused) != gen) std::this_thread::yield();
+        test::check(box->ticket == (gen | cuda::kHybridRefused),
+                    "unreserved HybridPool refuses whole-expert visit cleanly on allocation failure");
+
+        // Once reserve_whole(256) succeeds before dispatch, subsequent visits need no allocation and succeed even
+        // when fail_scratch_for_test is re-armed.
+        cuda::HybridPool::fail_scratch_for_test.store(false, std::memory_order_relaxed);
+        test::check(fresh.reserve_whole(256), "reserve_whole pre-sizes both Visit slots before dispatch");
+        cuda::HybridPool::fail_scratch_for_test.store(true, std::memory_order_relaxed);
+        bool both_slots_ok = true;
+        for (int s = 0; s < 3; ++s) {
+          gen = cuda::hybrid_next_gen(gen);
+          fresh.wake();
+          box->doorbell = gen;
+          while ((box->ticket & ~cuda::kHybridRefused) != gen) std::this_thread::yield();
+          both_slots_ok = both_slots_ok && box->ticket == gen;
+        }
+        cuda::HybridPool::fail_scratch_for_test.store(false, std::memory_order_relaxed);
+        test::check(both_slots_ok, "pre-sized HybridPool dispatches both Visit slots with zero worker allocations");
+        fresh.remove(box);
+      }
     }
   }
   return test::finish("cold_dot");

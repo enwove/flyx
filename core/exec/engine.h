@@ -717,7 +717,7 @@ class Engine {
   // reads it prices, a step of `seed_step` experts a layer's residency down and back (set_expert_residency) for a
   // move's rate and fixed time each way, and the passes and temporary plans a prefill loan runs (time_loan_passes).
   // False (*err) if the residency seed failed to return to the load's split.
-  bool plan_seed_link(int seed_step, const flyx_open_options& opened, std::string* err);
+  bool plan_seed_link(int seed_step, uint64_t granularity, const flyx_open_options& opened, std::string* err);
   std::string plan_text(const plan::PlanPoint& p) const;
   mutable std::mutex plan_mu_;  // dyn_'s history and records; the moves themselves run on the generation's thread
   mutable std::map<int, std::pair<uint64_t, uint64_t>> plan_weights_;
@@ -725,10 +725,23 @@ class Engine {
   PrefillLoan loan_;
   mutable std::mutex loan_mu_;
 
-  // load()'s body; joint_lowered_: the joint fit kept fewer experts than the weights' fit (a retry without it follows
-  // where such a load fails).
+  struct ExpertArithmetic {
+    int experts;
+    bool cpu_arithmetic;
+    bool matches(const ExpertArithmetic& other) const {
+      return cpu_arithmetic == other.cpu_arithmetic && (!cpu_arithmetic || experts == other.experts);
+    }
+  };
+  struct PlainLoad {
+    bool probed = false, rounded_qsa = false;
+    std::optional<ExpertArithmetic> experts;
+  };
+  // The target-only QSA probe also returns the expert arithmetic of the load it kept.
+  bool load_with_expert_fit(const std::string& path, const EngineOptions& opt, std::string* err, int session_limit,
+                            std::optional<ExpertArithmetic>* expert_fit);
+  // joint_lowered_: the joint fit kept fewer experts than the weights' fit (retry without the joint fit on failure).
   bool load_impl(const std::string& path, const EngineOptions& opt, std::string* err, int session_limit,
-                 bool warn_deprecated = true);
+                 bool warn_deprecated, PlainLoad& plain_load, std::optional<ExpertArithmetic>* expert_fit);
   // What the calibration's scratch sequence timed at its end (a state through host memory and back): the request
   // plans' seed of a move's state (setup_request_plans).
   spec::ScratchTimes calib_times_;

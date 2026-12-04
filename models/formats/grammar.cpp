@@ -12,18 +12,22 @@
 namespace flyx::models::formats {
 namespace {
 
-ojson any_text(const TagSyntax& s) {
+ojson any_text(const TagSyntax& s, const char* extra_exclude = nullptr) {
   ojson t = {{"type", "any_text"}};
-  t["excludes"] = s.thinking ? ojson::array({"<think>", "</think>"}) : ojson::array();
+  ojson ex = s.thinking ? ojson::array({"<think>", "</think>"}) : ojson::array();
+  if (extra_exclude && *extra_exclude) ex.push_back(extra_exclude);
+  t["excludes"] = std::move(ex);
   return t;
 }
 
 // The thinking block: the rest of one the prompt opened, else an optional whole one.
+// Compact templates (Qwen4) emit content or a tool call directly after </think> without forcing "\n\n".
 ojson thinking(const TagSyntax& s, bool in_reasoning) {
-  ojson block = ojson::array({ojson{{"type", "tag"}, {"begin", in_reasoning ? "" : "<think>"},
-                                    {"content", any_text(s)}, {"end", "</think>"}},
-                              ojson{{"type", "const_string"}, {"value", "\n\n"}}});
-  ojson seq = {{"type", "sequence"}, {"elements", block}};
+  ojson tag = {{"type", "tag"}, {"begin", in_reasoning ? "" : "<think>"},
+               {"content", any_text(s)}, {"end", "</think>"}};
+  ojson sep = s.compact_think ? ojson{{"type", "regex"}, {"pattern", "\\n*"}}
+                              : ojson{{"type", "const_string"}, {"value", "\n\n"}};
+  ojson seq = {{"type", "sequence"}, {"elements", ojson::array({std::move(tag), std::move(sep)})}};
   if (in_reasoning) return seq;
   return {{"type", "optional"}, {"content", seq}};
 }
@@ -71,19 +75,41 @@ std::string reply_grammar(const TagSyntax& syntax, const std::vector<ojson>& too
       answer = tags[0];  // exactly the one call
     } else if (rules.json) {
       // A structured answer cannot contain free-form text around a tool call.
-      ojson calls_only = {{"type", "tags_with_separator"}, {"tags", std::move(tags)}, {"separator", "\n"},
-                          {"at_least_one", true}, {"stop_after_first", !rules.parallel}};
+      ojson calls_only;
+      if (syntax.compact_think && rules.parallel) {
+        ojson one = tags.size() == 1 ? tags[0] : ojson{{"type", "or"}, {"elements", std::move(tags)}};
+        ojson sep = {{"type", "regex"}, {"pattern", "\\n*"}};
+        ojson more = {{"type", "star"}, {"content", {{"type", "sequence"}, {"elements", ojson::array({sep, one})}}}};
+        calls_only = {{"type", "sequence"}, {"elements", ojson::array({std::move(one), std::move(more)})}};
+      } else {
+        calls_only = {{"type", "tags_with_separator"}, {"tags", std::move(tags)},
+                      {"separator", syntax.compact_think ? "" : "\n"},
+                      {"at_least_one", true}, {"stop_after_first", !rules.parallel}};
+      }
       if (rules.tools == Rules::kAuto)
         answer = {{"type", "or"}, {"elements", ojson::array({json_answer(), std::move(calls_only)})}};
       else
         answer = std::move(calls_only);
     } else {
-      answer = {{"type", "triggered_tags"},
-                {"triggers", ojson::array({w.trigger})},
-                {"tags", tags},
-                {"excludes", any_text(syntax)["excludes"]},
-                {"at_least_one", rules.tools == Rules::kRequired},
-                {"stop_after_first", !rules.parallel}};
+      // Use sequence/any_text/tag rather than triggered_tags so tool-call delimiters work whether <tool_call> is an
+      // ordinary byte string (Qwen3.5) or a special atomic token (Qwen4).
+      ojson one = tags.size() == 1 ? tags[0] : ojson{{"type", "or"}, {"elements", std::move(tags)}};
+      ojson text = any_text(syntax, w.trigger);
+      ojson call_then_text = {{"type", "sequence"}, {"elements", ojson::array({one, text})}};
+      if (rules.tools == Rules::kRequired) {
+        if (!rules.parallel) {
+          answer = std::move(one);
+        } else {
+          ojson tail = {{"type", "star"}, {"content", call_then_text}};
+          answer = {{"type", "sequence"}, {"elements", ojson::array({std::move(call_then_text), std::move(tail)})}};
+        }
+      } else if (!rules.parallel) {
+        ojson opt_call = {{"type", "optional"}, {"content", std::move(one)}};
+        answer = {{"type", "sequence"}, {"elements", ojson::array({std::move(text), std::move(opt_call)})}};
+      } else {
+        ojson more = {{"type", "star"}, {"content", std::move(call_then_text)}};
+        answer = {{"type", "sequence"}, {"elements", ojson::array({std::move(text), std::move(more)})}};
+      }
     }
   } else if (rules.json) {
     answer = json_answer();

@@ -479,7 +479,6 @@ RowView rows_of(flyx_seq* s, RowBufs* bufs) {
 bool residual16_model(flyx_bmodel* m);  // regions/layers.cpp
 
 bool layer_major_takes(flyx_bmodel* m, std::string* why) {
-  const RowNeeds& n = m->need;
   auto no = [&](const char* reason) {
     if (why) *why = reason;
     return false;
@@ -489,11 +488,7 @@ bool layer_major_takes(flyx_bmodel* m, std::string* why) {
   // every weight resident it would only split the pass's launches.
   if (!m->offload || !(m->offload->experts() || m->offload->maps_experts() || m->offload->layers()))
     return no("every weight is resident: a pass stages nothing to share between sub-passes");
-  if (m->prefill_align > 1 || !m->states.gdn.empty())
-    return no("gated delta nets (a prefill alignment above 1: snapshots inside a pass)");
-  if (n.hc_streams || n.ple_heads || n.index_proj) return no("hyper-connections, PLE or an index projection");
-  if (n.mtp || m->eagle4_block >= 0 || m->dv_block >= 0) return no("an MTP, EAGLE-4 or DV drafter");
-  if (n.lora || n.lora_part) return no("adapters");
+  if (m->layer_major_model_refusal) return no(m->layer_major_model_refusal);
   if (residual16_model(m)) return no("a bf16 residual");
   return true;
 }
@@ -1827,17 +1822,17 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
   for (const KvSpec& k : m->states.kv)
     if (tiered_cache(m, k)) elem_most = std::max(elem_most, k.fp8 ? 1 : int(sizeof(kv16)));
   StrataSel page_how{};
-  page_how.denom = m->opt.kernels.strata_denom >= 0 ? m->opt.kernels.strata_denom : s->kv_bits == 2 ? 16 : 64;
+  page_how.denom = m->opt.kernels.strata_denom >= 0 ? m->opt.kernels.strata_denom
+                                                 : kv_storage::strata_default_denom(s->kv_bits);
   page_how.least = m->opt.kernels.strata_least;
   page_how.recent = m->opt.kernels.strata_recent;
   page_how.most = m->opt.kernels.strata_most;
   const int page_sel_stride = std::max(1, page_how.groups(s->cap));
-  const size_t page_max_misses = size_t(FLYX_MAX_ROWS) * size_t(std::max(1, nkv_most)) * size_t(page_sel_stride);
-  const size_t page_bounce_est =
-      page_max_misses * (4 * size_t(hd_most) * size_t(elem_most) + 4 * sizeof(float) + sizeof(PageGatherReq));
+  const uint64_t page_bounce_est =
+      kv_storage::pageable_gather_bytes(FLYX_MAX_ROWS, std::max(1, nkv_most), hd_most, elem_most, page_sel_stride);
   const bool page_eligible = strata && nh_most > 0 && s->copies > 0 && s->device_positions >= 0 &&
                              s->device_positions < s->cap && m->opt.pageable_kv != PageableKvMode::off &&
-                             page_bounce_est <= (64ull << 20);
+                             page_bounce_est <= kv_storage::kPageableBounceLimit;
   // Every cache in tiers keeps the same positions on the device, whole rows up to a boundary of the mapping's
   // granularity (tiered_device_positions): a layer's scales, its pageable buffers and its tail ring are split there
   // for K and V both, and the sizes below count on it.
@@ -2264,7 +2259,8 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
   s->create_stage_stream();  // the copies to those caches' stagings
   if (strata && nh_most > 0) {  // the scratch of a round's strata attention: the widest round plan's rows
     StrataScratch& st = s->strata;
-    st.how.denom = m->opt.kernels.strata_denom >= 0 ? m->opt.kernels.strata_denom : s->kv_bits == 2 ? 16 : 64;
+    st.how.denom = m->opt.kernels.strata_denom >= 0 ? m->opt.kernels.strata_denom
+                                                   : kv_storage::strata_default_denom(s->kv_bits);
     st.how.least = m->opt.kernels.strata_least;
     st.how.recent = m->opt.kernels.strata_recent;
     st.how.most = m->opt.kernels.strata_most;
@@ -2676,7 +2672,8 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
       void* device = nullptr;
       CK(cudaHostGetDevicePointer(&device, box, 0));
       if (device != box) throw std::runtime_error("hybrid cold experts: mapped host memory at another device address");
-      box->x_at = layout.x_at, box->dx_at = layout.dx_at, box->out_at = layout.out_at, box->ld_out = layout.ld_out;
+      box->x_at = layout.x_at, box->dx_at = layout.dx_at, box->ds_at = layout.ds_at, box->out_at = layout.out_at,
+      box->ld_out = layout.ld_out;
       box->rows = layout.rows, box->K_max = layout.K_max, box->N_max = layout.N_max;
       box->doorbell = box->ticket = 0;
       CK(cudaMemset(s->own.hybrid_visit, 0, sizeof(HybridVisit)));

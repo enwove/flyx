@@ -31,11 +31,11 @@ SIZES = {
     # hidden, layers, QSA heads (q, kv, dim), rotary dims, GDN (key heads, value heads, dim), hyper-connection rank,
     # feed-forward (experts, top-k, expert width, shared width) or dense width, tied embedding.
     "35b-a3b": dict(hidden=2048, layers=40, nh=16, nkv=2, hd=256, rot=64, gk=16, gv=32, gd=128, hc_rank=256,
-                    experts=256, top_k=8, inter=512, shared=512, dense=0),  # GDN 16/32 x 128: assumed
+                    idx_heads=4, idx_dim=256, experts=256, top_k=8, inter=512, shared=512, dense=0),
     "27b": dict(hidden=5120, layers=64, nh=24, nkv=4, hd=256, rot=64, gk=16, gv=48, gd=128, hc_rank=640,
-                experts=0, top_k=0, inter=0, shared=0, dense=14336),
+                idx_heads=16, idx_dim=256, experts=0, top_k=0, inter=0, shared=0, dense=14336),
     "4b": dict(hidden=2560, layers=32, nh=16, nkv=4, hd=256, rot=64, gk=16, gv=32, gd=128, hc_rank=320,
-               experts=0, top_k=0, inter=0, shared=0, dense=9216),  # estimated; GDN 16/32 x 128 assumed
+               idx_heads=16, idx_dim=256, experts=0, top_k=0, inter=0, shared=0, dense=9216),
 }
 
 STD = 0.02  # a weight's size
@@ -112,10 +112,10 @@ def tensors(cfg, quant):
                     Tensor(p + "attn_v.weight", (H, nkv * hd), big), Tensor(p + "attn_output.weight", (nh * hd, H), big),
                     Tensor(p + "attn_q_norm.weight", (hd,), F32, "ones"),
                     Tensor(p + "attn_k_norm.weight", (hd,), F32, "ones"),
-                    Tensor(p + "indexer.q_proj.weight", (H, 4 * 128), BF16),
-                    Tensor(p + "indexer.k_proj.weight", (H, 128), BF16),
-                    Tensor(p + "indexer.q_norm.weight", (128,), F32, "ones"),
-                    Tensor(p + "indexer.k_norm.weight", (128,), F32, "ones")]
+                    Tensor(p + "indexer.q_proj.weight", (H, cfg["idx_heads"] * cfg["idx_dim"]), BF16),
+                    Tensor(p + "indexer.k_proj.weight", (H, cfg["idx_dim"]), BF16),
+                    Tensor(p + "indexer.q_norm.weight", (cfg["idx_dim"],), F32, "ones"),
+                    Tensor(p + "indexer.k_norm.weight", (cfg["idx_dim"],), F32, "ones")]
         else:  # GDN
             channels = 2 * gk * gd + gv * gd
             out += [Tensor(p + "attn_qkv.weight", (H, channels), big), Tensor(p + "attn_gate.weight", (H, gv * gd), big),
@@ -277,8 +277,8 @@ def main():
         kv(a + "full_attention_interval", U32, 4),
         kv(a + "hyper_connection.count", U32, 4),
         kv(a + "hyper_connection.low_rank", U32, cfg["hc_rank"]),
-        kv(a + "attention.indexer.head_count", U32, 4),
-        kv(a + "attention.indexer.key_length", U32, 128),
+        kv(a + "attention.indexer.head_count", U32, cfg["idx_heads"]),
+        kv(a + "attention.indexer.key_length", U32, cfg["idx_dim"]),
         kv(a + "attention.indexer.top_k", U32, 2048),
         kv(a + "attention.compress_ratios", ARR, (I32, [4 if (i + 1) % 4 == 0 else 0 for i in range(L)])),
     ]

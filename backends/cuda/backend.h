@@ -375,6 +375,8 @@ void apply_env_aliases(BackendOptions* o, EnvLookup lookup = nullptr);
 // which overrides them.
 bool resolve_options(const char* text, BackendOptions* o, std::string* err, EnvLookup lookup = nullptr);
 
+// The backend currently opens on the first CUDA-visible device. Pre-open probes and model work share this selection.
+inline constexpr int kBackendDevice = 0;
 // runtime/device_stats.cpp: NVML figures of the device probe() chose.
 void remember_device(int device);
 int device_stats(flyx_device_stats* out);
@@ -884,6 +886,7 @@ struct ModelAllocations {
 };
 
 struct flyx_bmodel : ModelAllocations {
+  bool cpu_expert_arithmetic = false;
   int ple_placement = FLYX_PLE_AUTO;
   uint64_t ple_hot_bytes = 0;
   explicit flyx_bmodel(flyx::cuda::BackendOptions options = {}) : opt(std::move(options)) {}
@@ -937,6 +940,7 @@ struct flyx_bmodel : ModelAllocations {
   flyx::cuda::RowBufs prefill_bufs;  // shared by every session's prefill
   // The prefill buffers' layer-major layout (option prefill_layer_major): sub_rows 0 where passes run as one.
   flyx::cuda::LayerMajor layer_major;
+  const char* layer_major_model_refusal = nullptr;  // the offload planner's descriptor check
   std::vector<void*> prefill_allocs;
   std::shared_ptr<flyx::cuda::VmmSlab> prefill_slab;  // VMM backing when available (shared with strata pools)
   unsigned long long prefill_va = 0;
@@ -1001,8 +1005,7 @@ struct flyx_bmodel : ModelAllocations {
   flyx::cuda::PathRates plan_rates{};
   uint64_t plan_machine = 0;
   // host_copy_rate's answer for this load, under plan_rates_mu: one attempt a load, so a measurement that failed (no
-  // device room) is not retried by every later caller; a later load measures again (host_copy_bytes_per_ms keeps only
-  // a success for the process).
+  // device room) is not retried by every later caller; a later load can try again through the process's link cache.
   bool host_copy_tried = false;
   double host_copy_bytes = 0;
   // The pinned host-to-device rate a session's stage lane measured (copy_calendar's pieces, flyx_seq::pool_finish):

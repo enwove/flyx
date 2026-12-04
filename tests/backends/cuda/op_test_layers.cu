@@ -116,8 +116,8 @@ void test_rmsnorm_q8_split(const std::string& layout) {
     for (double& v : x) v = std::copysign(1.0, v);
     for (double& v : w) v = float(v);
     const double least = std::ldexp(1.0, -149), nan = std::numeric_limits<double>::quiet_NaN();
-    // 160 times the least subnormal alone in its group: the scale rounds to the least subnormal and the integer,
-    // 160, is past 8 bits, which the kernels sum before they narrow it.
+    // 160 times the least subnormal alone in its group: the scale rounds to the least subnormal and v / dg == 160,
+    // which q8_of clamps to [-127, 127] in both put_q8 and blocks_stage before summing and storing int8_t.
     std::fill_n(w.begin(), 32, 0.0);
     w[3] = 320 * least;
     for (int i = 32; i < 64; ++i) w[i] = (2 * i + 1) * least;  // every value subnormal

@@ -767,15 +767,16 @@ int set_expert_residency(flyx_bmodel* m, int32_t experts_per_layer, flyx_residen
 
 int host_copy_rate(flyx_bmodel* m, double* bytes_per_ms) {
   if (!m || !bytes_per_ms) return fail("host_copy_rate: a null model or result");
-  {
+  *bytes_per_ms = 0;
+  return guarded([&] {
     std::lock_guard<std::mutex> lock(m->plan_rates_mu);
     if (!m->host_copy_tried) {
-      m->host_copy_bytes = host_copy_bytes_per_ms();
+      m->host_copy_bytes = host_copy_bytes_per_ms(kBackendDevice);
       m->host_copy_tried = true;
     }
     *bytes_per_ms = m->host_copy_bytes;
-  }
-  return *bytes_per_ms > 0 ? 0 : fail("host_copy_rate: the copy could not be measured (no device room)");
+    return *bytes_per_ms > 0 ? 0 : fail("host_copy_rate: the copy could not be measured");
+  });
 }
 
 int32_t expert_cold_routes(flyx_bmodel* m, int32_t rows, double* out, int32_t n_out) {
