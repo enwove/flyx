@@ -975,6 +975,10 @@ __global__ void __launch_bounds__(32 * kMmqWarps)
   static_assert(kMmqUnits % GROUPS == 0, "a span holds whole blocks");
   static constexpr int THREADS = 32 * kMmqWarps, NP = IS_DOWN ? 1 : 2;
   static constexpr bool MINS = S::MINS;
+  // kIntSub types (Q6_K): a group's two 16-value sums times their integer sub-group scales, added in int32 (|sum| <=
+  // 2 * 16 * 32 * 127 * 128 < 2^24, so its float32 is exact), then one float32 step a group, as llama.cpp's MMQ.
+  static constexpr bool FOLD = kIntSub<F>;
+  static_assert(!FOLD || (SUB == 16 && !MINS), "kIntSub: two sub-groups of 16, no minimum");
 
   const int task = int(blockIdx.y);
   if (task >= *n_tasks) return;
@@ -1083,6 +1087,14 @@ __global__ void __launch_bounds__(32 * kMmqWarps)
         sc0[p] = s0[p];
         sc1[p] = s1[p];
       }
+      float dc[NP][2];  // FOLD: the block scale d0 of the accumulators' columns 2 t4 and 2 t4 + 1
+      if constexpr (FOLD) {
+#pragma unroll
+        for (int p = 0; p < NP; ++p) {
+          dc[p][0] = __shfl_sync(0xffffffffu, sc0[p], 8 * t4);
+          dc[p][1] = __shfl_sync(0xffffffffu, sc0[p], 8 * t4 + 4);
+        }
+      }
       if constexpr (BPS > 1) {
         if (bi + 1 < BPS && b_idx + 1 < blocks) {
 #pragma unroll
@@ -1098,10 +1110,20 @@ __global__ void __launch_bounds__(32 * kMmqWarps)
         const int ul = bi * GROUPS + G;
         uint32_t w[NP][2];
         float fc[NP][2][2], mc[NP][2][2];
+        int si[NP][2][2];  // FOLD: the integer sub-group scales, as fc
 #pragma unroll
         for (int p = 0; p < NP; ++p) {
-          float f, m;
           F::codes(T, sm.local, ln[p], G, w[p]);
+          if constexpr (FOLD) {
+            const int sub = F::sub_scale(ln[p], G);
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+              si[p][0][h] = __shfl_sync(0xffffffffu, sub, 8 * t4 + 2 * h);
+              si[p][1][h] = __shfl_sync(0xffffffffu, sub, 8 * t4 + 4 + 2 * h);
+            }
+            continue;
+          }
+          float f, m;
           F::factors(ln[p], G, sc0[p], sc1[p], &f, &m);
 #pragma unroll
           for (int h = 0; h < 32 / SUB; ++h) {
@@ -1130,6 +1152,19 @@ __global__ void __launch_bounds__(32 * kMmqWarps)
 #pragma unroll
           for (int p = 0; p < NP; ++p) {
             int c0[4], c1[4];
+            if constexpr (FOLD) {
+              const uint32_t lo[2] = {t4 < 2 ? w[p][0] : 0u, t4 < 2 ? w[p][1] : 0u};
+              const uint32_t hi[2] = {t4 < 2 ? 0u : w[p][0], t4 < 2 ? 0u : w[p][1]};
+              mma_s8_k32_zero(c0, a, lo);
+              mma_s8_k32_zero(c1, a, hi);
+#pragma unroll
+              for (int e4 = 0; e4 < 4; ++e4) {
+                const int h = e4 >> 1, c = e4 & 1;
+                const int sum = c0[e4] * si[p][c][0] + c1[e4] * si[p][c][1];
+                acc[p][sl][e4] = fmaf(__int2float_rn(sum), dr[h] * dc[p][c], acc[p][sl][e4]);
+              }
+              continue;
+            }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 860
             constexpr bool from_zero = SUB == 32;
 #else
