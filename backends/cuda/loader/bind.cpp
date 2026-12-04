@@ -1985,6 +1985,9 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
   }
   if (carve.left) carve.next = m->alloc<bf16>(carve.left);
 
+  std::vector<int> host_ple;                            // PLE blocks whose table stays off the GPU
+  const uint64_t pinned_before_bind = m->pinned_bytes;  // what the plan's pinned pages add from here
+  uint64_t unplanned_pins = 0;                          // and pins the plan leaves out (an embedding in host memory)
   // Pass 1: target, DV, and vision blocks.
   for (int i = 0; i < d.n_blocks; ++i) {
     if (is_draft[size_t(i)]) continue;
@@ -2002,6 +2005,7 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
         // Every kernel that reads the table gathers the rows of a pass's tokens, a few kilobytes: a table no head
         // reads stays in host memory and frees its size on the GPU, unless the GPU has room (embed=auto, open_model).
         const bool host = m->opt.embed == 1 && !head_reads(d, b.embed.table);
+        const uint64_t pinned_before = m->pinned_bytes;
         try {
           if (L.packable(b.embed.table)) e.blk = host ? L.pack_host(b.embed.table) : L.pack(b.embed.table);
           else e.table = host ? L.mat_host(b.embed.table) : L.mat(b.embed.table);
@@ -2012,6 +2016,7 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
           throw std::runtime_error(std::string("the embedding in host memory: ") + err.what() +
                                    " (backend option embed=gpu keeps it on the GPU)");
         }
+        unplanned_pins += m->pinned_bytes - pinned_before;
         put_block(m, i, std::move(e));
         break;
       }
@@ -2041,23 +2046,7 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
           L.upload_staged(data, t.data, t.nbytes);
           p.table = data;
         } else {
-          const uint64_t limit = host_pinned_budget();
-          if (m->ple_placement == FLYX_PLE_HOST && m->host_bytes < limit && t.nbytes <= limit - m->host_bytes) {
-            void* host = nullptr;
-            if (cudaHostAlloc(&host, t.nbytes, cudaHostAllocMapped) == cudaSuccess) {
-              m->host_allocs.push_back(host);
-              void* mapped = nullptr;
-              CK(cudaHostGetDevicePointer(&mapped, host, 0));
-              std::memcpy(host, t.data, t.nbytes);
-              p.table = static_cast<uint8_t*>(mapped);
-              m->host_bytes += t.nbytes;
-            } else
-              cudaGetLastError();
-          }
-          if (!p.table) {
-            p.store = std::make_shared<backends::PackedRows>(t, m->ple_placement, m->ple_hot_bytes, 0);
-            m->host_bytes += p.store->storage_bytes();
-          }
+          host_ple.push_back(i);  // its storage once the target's expert pages hold their pinned memory (below)
         }
         p.key = L.lin(b.ple.key);
         p.value = L.lin(b.ple.value);
@@ -2127,6 +2116,51 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
   if (streaming) {
     streaming->finish();
     m->offload->layers()->allocate(m);
+  }
+  // A PLE table off the GPU.  Whole on the host it is pinned for the kernels to read its rows in place, out of the
+  // page-locked memory the plan's pinned pages leave (ple_pinned_room, as the estimate chose): the experts' are taken
+  // above, a drafter's still owed.  Short of that, auto's table is read from its file on demand (host_ple_placement:
+  // rather than a pageable copy of its size); one the options keep on the host, or with no file, is copied whole.
+  for (const int i : host_ple) {
+    auto& p = block<PleBlock>(m, i);
+    const auto& t = *L.t(d.blocks[i].ple.table);
+    const uint64_t pinned_since = m->pinned_bytes - std::min<uint64_t>(m->pinned_bytes, pinned_before_bind);
+    const uint64_t taken = pinned_since - std::min(pinned_since, unplanned_pins);
+    const uint64_t owed = offload.pinned_bytes - std::min<uint64_t>(offload.pinned_bytes, taken);
+    // A budget the options fix (pinned_host_mb) is not net of what this model pinned; the live one is.
+    const uint64_t pinned_room = ple_pinned_room(
+        query_pinned_budget(m->opt), 0, m->opt.pinned_host_mb >= 0 ? size_add(m->pinned_bytes, owed) : owed);
+    int placement = m->ple_placement;
+    if (placement == FLYX_PLE_HOST && t.nbytes <= pinned_room) {
+      void* host = nullptr;
+      if (cudaHostAlloc(&host, t.nbytes, cudaHostAllocMapped) == cudaSuccess) {
+        m->host_allocs.push_back(host);
+        void* mapped = nullptr;
+        CK(cudaHostGetDevicePointer(&mapped, host, 0));
+        std::memcpy(host, t.data, t.nbytes);
+        p.table = static_cast<uint8_t*>(mapped);
+        m->host_bytes += t.nbytes;
+        m->pinned_bytes += t.nbytes;
+      } else {
+        cudaGetLastError();
+      }
+    }
+    if (!p.table) {
+      if (placement == FLYX_PLE_HOST && m->ple_auto)
+        placement = interfaces::host_ple_placement(t.nbytes, t.read_at != nullptr, UINT64_MAX, m->ple_hot_bytes, 0);
+      p.store = std::make_shared<backends::PackedRows>(t, placement, m->ple_hot_bytes, 0);
+      m->host_bytes += p.store->storage_bytes();
+    }
+    if (m->verbose) {
+      const char* where = p.table                         ? "pinned host memory, its rows read in place"
+                          : placement == FLYX_PLE_HOST    ? "a pageable copy in host memory"
+                          : placement == FLYX_PLE_HYBRID ? "its file, rows read on demand through a row cache"
+                                                          : "its file, rows read on demand";
+      const std::string room = pinned_room == UINT64_MAX ? "unbounded" : std::to_string(pinned_room / 1000000) + " MB";
+      std::fprintf(stderr, "flyx-cuda: n-gram table %.2f GB in %s (%.2f GB of host memory; pinned room left %s)\n",
+                   double(t.nbytes) / 1e9, where, double(p.table ? t.nbytes : p.store->storage_bytes()) / 1e9,
+                   room.c_str());
+    }
   }
 
   // Decide drafter quantization for Pass 2 from draft_weights policy, target precision, and remaining VRAM.
@@ -2831,12 +2865,22 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
     out->ple_placement = opts ? opts->ple_placement : FLYX_PLE_AUTO;
     if (out->ple_placement == FLYX_PLE_AUTO) {
       const int ctx = std::max<int>(FLYX_MAX_ROWS, opts ? opts->max_ctx : 0);
-      // On the host the table takes the room the split's offloaded weights leave.
+      // On the host the table takes the room the split's offloaded weights leave, and whole there it is pinned (bind):
+      // out of the page-locked memory the split's pinned pages leave, as the load gives it (ple_pinned_room).
       const uint64_t room = opts ? opts->ple_host_room : 0;
       const uint64_t left = room - std::min(room, size_add(offload.pinned_bytes, offload.pageable_bytes));
+      uint64_t pinned_left = ple_pinned_room(query_pinned_budget(bo), held_pinned, offload.pinned_bytes);
+      // Where device memory is charged to host commit (Windows), the pinned copy is too: the CPU path's commit guard,
+      // its host-room share aside (the room is checked above), with the table beside the split's host bytes.
+      BackendOptions commit_only = bo;
+      commit_only.host_room = 0;
+      if (!check_cpu_path_host_commit(commit_only, size_add(size_add(offload.pinned_bytes, offload.pageable_bytes),
+                                                            ple_tables),
+                                      free_vram))
+        pinned_left = 0;
       out->ple_placement = ple_fits_gpu(free_vram, total_vram, resident, out->target_kv_bytes_per_position, ctx)
                                ? FLYX_PLE_GPU
-                               : interfaces::host_ple_placement(ple_tables, file_backed, left, hot_bytes);
+                               : interfaces::host_ple_placement(ple_tables, file_backed, left, hot_bytes, pinned_left);
     }
     if (out->ple_placement == FLYX_PLE_GPU) out->weights_bytes = resident;
     // And beside them, it is host storage the load needs: the caller's host check counts both.
