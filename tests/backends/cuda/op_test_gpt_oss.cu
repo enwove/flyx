@@ -1773,6 +1773,19 @@ void test_gpt_oss() {
     if (in == In::mxfp8 || in == In::mxfp8_q8)
       for (auto [R, tile] : {std::pair{136, 16}, {272, 64}, {816, 128}}) moe_tiles_case(32, 4, 2880, 2880, R, in, tile);
     if (in == In::mxfp8) mxfp8_without_e8_case();
+    // Odd expert counts: the grouping into tasks and the work tiles (max_work_tiles) off powers of two, in rounds and
+    // in passes on each task size of each pass kernel.  5 experts, 2 pairs a row: 2 to 280 rows an expert (bf16's tasks
+    // of 32, 64 and 128 rows; MXFP8's of 16, 64 and 128; 8 bits' of 32, 64 and 128); 33 experts, 4 pairs a row: up to
+    // 291 rows an expert (bf16's two classes at 1,100 rows); and each with a routing counted to end tasks at every
+    // count of their n8 tiles.
+    for (int R : {5, 37, 160, 300}) moe_case(5, 2, 64, 96, R, in);
+    for (int R : {3, 16, 40, 300}) moe_case(33, 4, 64, 96, R, in);
+    if (in != In::a16h) {
+      moe_case(5, 2, 64, 96, 700, in);
+      for (int R : {1100, 2400}) moe_case(33, 4, 64, 96, R, in);
+      moe_case(5, 2, 128, 160, 260, in, true);
+      moe_case(33, 4, 128, 160, 388, in, true);
+    }
   }
   // NVFP4 experts (a GGML NVFP4 file's): spans of 128 in the gate|up GEMM and of 64 in the down GEMM, then the other
   // way (FP4 inputs in the one GEMM of K % 128 == 0)
