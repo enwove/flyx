@@ -1337,14 +1337,23 @@ k_round_blocks_split(Tables T, const int8_t* A, const float* dA, const float* sA
     }
   };
   // The tile's end: the warp's streams added up (xor 1, 2, 4) into the scratch; the last set's warp adds the sets.
+  // A lane's sums go there four at a time (two where it has two), the lanes' fours side by side: one store of the
+  // warp is whole lines of the scratch, and so is one load of the warp that adds the sets (a sum a store would touch
+  // every line of the warp's sums once for each of a lane's sums).
   auto finish = [&](int tile) {
+    constexpr int V = E >= 4 ? 4 : E, NV = E / V;  // the sums a store takes; a lane's stores
+    using Vec = std::conditional_t<V == 4, float4, float2>;
+    auto pack = [](const float* v) {
+      if constexpr (V == 4) return make_float4(v[0], v[1], v[2], v[3]);
+      else return make_float2(v[0], v[1]);
+    };
     float p[E];
 #pragma unroll
     for (int e = 0; e < E; ++e)
       p[e] = ((acc[0][e] + acc[1][e]) + (acc[2][e] + acc[3][e])) + ((acc[4][e] + acc[5][e]) + (acc[6][e] + acc[7][e]));
-    float* slot = parts + (size_t(tile) * kSplitSets * 32 + lane) * E;
+    Vec* slot = reinterpret_cast<Vec*>(parts) + size_t(tile) * kSplitSets * NV * 32;
 #pragma unroll
-    for (int e = 0; e < E; ++e) slot[size_t(q) * 32 * E + e] = p[e];
+    for (int c = 0; c < NV; ++c) slot[(q * NV + c) * 32 + lane] = pack(p + V * c);
     __threadfence();
     __syncwarp();
     int arrived = 0;
@@ -1356,21 +1365,45 @@ k_round_blocks_split(Tables T, const int8_t* A, const float* dA, const float* sA
 #pragma unroll
     for (int o = 0; o < kSplitSets; ++o)
 #pragma unroll
-      for (int e = 0; e < E; ++e) set[o][e] = o == q ? p[e] : __ldcg(slot + size_t(o) * 32 * E + e);
+      for (int c = 0; c < NV; ++c) {
+        Vec v = pack(p + V * c);
+        if (o != q) v = __ldcg(slot + (o * NV + c) * 32 + lane);
+        set[o][V * c] = v.x, set[o][V * c + 1] = v.y;
+        if constexpr (V == 4) set[o][V * c + 2] = v.z, set[o][V * c + 3] = v.w;
+      }
     float* yt = y;  // the tile's run: its rows, its columns and the tile's first of them
     int ldt = ldy, Nt = N, col0 = tile * TW;
     if constexpr (GROUP) {
       yt = runs.run[run_c].y, ldt = runs.run[run_c].ldy, Nt = runs.run[run_c].N;
       col0 = (tile - runs.run[run_c].turn0) * TW;
     }
+    if constexpr (COLS) {
 #pragma unroll
-    for (int e = 0; e < E; ++e) {
-      const float v = (set[0][e] + set[1][e]) + (set[2][e] + set[3][e]);
-      const int r = COLS ? 2 * t + (e & 1) : g + 8 * (e >> 1);
-      const int col = COLS ? col0 + g + 8 * (e >> 1) : col0 + 2 * t + (e & 1);
-      if (r < rows && col < Nt) {
-        float* dst = yt + size_t(r) * ldt + col;
-        *dst = accumulate ? *dst + v : v;
+      for (int e = 0; e < E; ++e) {
+        const float v = (set[0][e] + set[1][e]) + (set[2][e] + set[3][e]);
+        const int r = 2 * t + (e & 1), col = col0 + g + 8 * (e >> 1);
+        if (r < rows && col < Nt) {
+          float* dst = yt + size_t(r) * ldt + col;
+          *dst = accumulate ? *dst + v : v;
+        }
+      }
+    } else {
+      // A lane's two columns of a row (2 t and 2 t + 1) in one store where the rows lie on 8 bytes.
+      const bool pairs = !accumulate && (reinterpret_cast<uintptr_t>(yt) & 7) == 0 && (ldt & 1) == 0;
+#pragma unroll
+      for (int e = 0; e < E; e += 2) {
+        const float v0 = (set[0][e] + set[1][e]) + (set[2][e] + set[3][e]);
+        const float v1 = (set[0][e + 1] + set[1][e + 1]) + (set[2][e + 1] + set[3][e + 1]);
+        const int r = g + 8 * (e >> 1), col = col0 + 2 * t;
+        if (r < rows && col < Nt) {
+          float* dst = yt + size_t(r) * ldt + col;
+          if (pairs && col + 1 < Nt) {
+            *reinterpret_cast<float2*>(dst) = make_float2(v0, v1);
+          } else {
+            dst[0] = accumulate ? dst[0] + v0 : v0;
+            if (col + 1 < Nt) dst[1] = accumulate ? dst[1] + v1 : v1;
+          }
+        }
       }
     }
     if (lane == 0) count[tile] = 0;
