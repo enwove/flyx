@@ -251,6 +251,10 @@ __device__ __forceinline__ void k_scale_min(const uint32_t* s, int G, uint32_t* 
 //                             weights (one of 32, or two of 16)
 // kFlatRun: the second plane is one value per that many weights (a minimum,
 // or ones under a minimum that is the plane's coefficient), else 0.
+// kIntSub (optional, kSub == 16 without a minimum): f = d0 s with s an integer,
+//   sub_scale(ln, G)          s of the lane's sub-group, for the prompt
+//                             kernel (k_moe_blocks_q8_mmq) to add a group's
+//                             two sub-group sums times their s in int32
 // Where the layout keeps a lane's bytes apart (the bit planes of the K
 // types) `load` is the lane's own bytes; elsewhere it is a quarter of the
 // block, and the four lanes of a column put the block together.
@@ -264,6 +268,10 @@ __device__ __forceinline__ void k_scale_min(const uint32_t* s, int G, uint32_t* 
 // in the scales plane and only its codes in the payload, which blocks_pack lays out for its loads (IQ4_XS: 16-byte
 // aligned, lane-major); its load, lane and unit take the head's address as well.  The kernels reach every type's
 // block `at` (of W, D) through these.
+template <class F, class = void>
+constexpr bool kIntSub = false;
+template <class F>
+constexpr bool kIntSub<F, std::void_t<decltype(F::kIntSub)>> = F::kIntSub;
 template <class F, class = void>
 constexpr bool kHeadInScales = false;
 template <class F>
@@ -1105,8 +1113,12 @@ struct FQ6_K {
       w[i] = __vsub4(x | ((n.high[half][i] >> (2 * c)) & 0x03030303u) << 4, 0x20202020u);
     }
   }
+  static constexpr bool kIntSub = true;
+  static __device__ __forceinline__ int sub_scale(const Lane& n, int G) {
+    return int(int8_t(byte_of(n.groups[G >> 2], G & 3)));
+  }
   static __device__ __forceinline__ void factors(const Lane& n, int G, float d0, float, float* f, float* m) {
-    *f = d0 * float(int(int8_t(byte_of(n.groups[G >> 2], G & 3)))), *m = 0.f;
+    *f = d0 * float(sub_scale(n, G)), *m = 0.f;
   }
   struct Unit {
     uint4 low[2], high[2];  // the 32 bytes of the group's low bits (a nibble), of its high bits (two)

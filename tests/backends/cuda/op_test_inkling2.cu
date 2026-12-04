@@ -4050,10 +4050,12 @@ void test_inkling2_moe() {
     cudaFree(const_cast<float*>(w_gu.rs));
   }
 
-  // (c) Packed GGML block experts: MXFP4, Q2_0, Q4_K, Q6_K, Q8_0, IQ2_XXS, IQ2_S, IQ3_XXS, IQ4_NL (Q8 and a16h).
-  const int ggml_types[] = {FLYX_DT_GGML_MXFP4,  FLYX_DT_GGML_Q2_0,   FLYX_DT_GGML_Q4_K,
-                            FLYX_DT_GGML_Q6_K,   FLYX_DT_GGML_Q8_0,   FLYX_DT_GGML_IQ2_XXS,
-                            FLYX_DT_GGML_IQ2_S,  FLYX_DT_GGML_IQ3_XXS, FLYX_DT_GGML_IQ4_NL, FLYX_DT_GGML_IQ2_XS};
+  // (c) Packed GGML block experts: MXFP4, Q2_0, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0, IQ2_XXS, IQ2_S, IQ2_XS, IQ3_XXS, IQ3_S,
+  // IQ4_NL, IQ4_XS (Q8 and a16h).
+  const int ggml_types[] = {FLYX_DT_GGML_MXFP4,   FLYX_DT_GGML_Q2_0,  FLYX_DT_GGML_Q3_K,    FLYX_DT_GGML_Q4_K,
+                            FLYX_DT_GGML_Q5_K,    FLYX_DT_GGML_Q6_K,  FLYX_DT_GGML_Q8_0,    FLYX_DT_GGML_IQ2_XXS,
+                            FLYX_DT_GGML_IQ2_S,   FLYX_DT_GGML_IQ2_XS, FLYX_DT_GGML_IQ3_XXS, FLYX_DT_GGML_IQ3_S,
+                            FLYX_DT_GGML_IQ4_NL,  FLYX_DT_GGML_IQ4_XS};
   for (int dt : ggml_types) {
     const BlockType& bt = block_type(dt);
     const int k_blk = flyx_block_values(dt);
@@ -4130,7 +4132,10 @@ void test_inkling2_moe() {
     float* d_y_1 = dev<float>(size_t(HM));
     float* d_act_8 = dev<float>(size_t(8) * KM * IM);
     float* d_y_8 = dev<float>(size_t(8) * HM);
-    for (int gu_dt : {FLYX_DT_GGML_IQ3_XXS, FLYX_DT_GGML_Q4_K, FLYX_DT_GGML_Q8_0}) {
+    // IQ4_XS, Q5_K, Q6_K, IQ3_S and Q3_K: the 256-value blocks of the Qwen4-35B-A3B GGUFs' experts and those next to
+    // them, nine whole spans of K (no half span: their blocks fill a span each).
+    for (int gu_dt : {FLYX_DT_GGML_IQ3_XXS, FLYX_DT_GGML_Q4_K, FLYX_DT_GGML_Q8_0, FLYX_DT_GGML_IQ4_XS, FLYX_DT_GGML_Q5_K,
+                      FLYX_DT_GGML_Q6_K, FLYX_DT_GGML_IQ3_S, FLYX_DT_GGML_Q3_K}) {
       const BlockType& gbt = block_type(gu_dt);
       const int down_dt = gu_dt == FLYX_DT_GGML_Q8_0 ? gu_dt : FLYX_DT_GGML_IQ4_NL;
       const BlockType& dbt = block_type(down_dt);
@@ -4162,11 +4167,36 @@ void test_inkling2_moe() {
       const Vec act_mmq = down(d_act_m, size_t(RM) * KM * IM);
       TL.opt = &legacy_opts;
       moe_gate_up(dxm, HM, wgu, deim, RM, KM, IM, HM, beta, lb, true, d_act_m, IM, &sm, TL);
+      const Vec act_rounds = down(d_act_m, size_t(RM) * KM * IM);
+      // Each against float64 on the same 8-bit rows (the reference rounds them first), within the GGML block SiTU's
+      // tolerance (numerics.md: 1.5e-4 for high-scale random Q6_K).  On Q6_K the 64-row kernel's one float32 sum
+      // over K's 72 groups (a group's two 16-value sums times their int8 sub-scales added in int32 first) meets terms
+      // of random sub-scales that cancel: 6.1e-5 to 1.5e-4 of the largest activation over FLYX_OPS_SEED 0-7 (5.6e-5
+      // to 1.7e-4 with a float32 step a sub-group; the down case below gains more), against 3.4e-5 to 5.8e-5 for the
+      // 32 streams' tree, so it gets 3e-4 (numerics.md).
+      {
+        Vec gu_f64(size_t(EM) * 2 * IM * HM), gu(size_t(2) * IM), want(size_t(RM) * KM * IM);
+        for (size_t idx = 0; idx < gu_f64.size(); ++idx) gu_f64[idx] = ops::ggml::value(gu_dt, graw.data(), idx);
+        for (int r = 0; r < RM; ++r) {
+          Vec xr(xm.begin() + ptrdiff_t(r) * HM, xm.begin() + ptrdiff_t(r + 1) * HM);
+          round_q8_inplace(xr.data(), HM);
+          for (int k = 0; k < KM; ++k) {
+            ops::linear_expert_f64(xr.data(), HM, gu_f64.data(), eim[size_t(r) * KM + k], 2 * IM, gu.data());
+            for (int i = 0; i < IM; ++i)
+              want[(size_t(r) * KM + k) * IM + i] = ops::situ(gu[size_t(i)], gu[size_t(IM + i)], beta, lb);
+          }
+        }
+        expect(std::string("moe multispan 2304x1152 gate|up moe_mmq against float64 ") + gbt.name, act_mmq, want,
+               gu_dt == FLYX_DT_GGML_Q6_K ? 3e-4 : 1.5e-4);
+        expect(std::string("moe multispan 2304x1152 gate|up moe_mmq=0 against float64 ") + gbt.name, act_rounds, want,
+               1.5e-4);
+      }
       // The activations, not the down GEMM's sums, which cancel: a sequential sum over K's 72 groups and the 32
       // streams' tree differ by a few float32 steps on each (measured against float64: 2.1e-5 and 7.1e-6 of the
-      // largest activation on IQ3_XXS, 2.8e-5 and 1.3e-5 on Q4_K).
-      expect(std::string("moe multispan 2304x1152 gate|up moe_mmq vs moe_mmq=0 ") + gbt.name, act_mmq,
-             down(d_act_m, size_t(RM) * KM * IM), 1e-4);
+      // largest activation on IQ3_XXS, 2.8e-5 and 1.3e-5 on Q4_K); on Q6_K they are up to 1.3e-4 apart over
+      // FLYX_OPS_SEED 0-7, so it gets the 64-row kernel's float64 tolerance above.
+      expect(std::string("moe multispan 2304x1152 gate|up moe_mmq vs moe_mmq=0 ") + gbt.name, act_mmq, act_rounds,
+             gu_dt == FLYX_DT_GGML_Q6_K ? 3e-4 : 1e-4);
       moe_down(d_act_m, IM, wdn, deim, dewm, RM, KM, HM, IM, d_y_m, HM, false, &sm, TL);
       TL.opt = entry_opts;
       Vec ym = down(d_y_m, size_t(RM) * HM);
@@ -4187,6 +4217,82 @@ void test_inkling2_moe() {
       cudaFree(const_cast<uint16_t*>(wgu.blk.scales));
       cudaFree(const_cast<uint8_t*>(wdn.blk.data));
       cudaFree(const_cast<uint16_t*>(wdn.blk.scales));
+    }
+    // Down projections of 256-value blocks over many spans, as Qwen4-35B-A3B UD-Q4_K_XL's (Q5_K and Q6_K, I = 512):
+    // K = I = 2304, nine whole spans (the gate|up cases above keep an IQ4_NL down: their I = 1152 ends in half a
+    // span).  A pass of 19 rows against float64 on the pairs' 8-bit inputs and against the 16-row kernel (moe_mmq=0),
+    // the same bits again; a round of one row and of 8 keeps the rounds' bits, moe_mmq on or off.  Measured over
+    // FLYX_OPS_SEED 0-7: the 64-row kernel within 2.8e-7 of the largest output on Q6_K (3.8e-7 with a float32 step a
+    // sub-group) and 5.1e-7 on Q5_K, the 16-row kernel within 1.8e-7; the bound is the GGML block down's 5e-5.
+    {
+      constexpr int ID = 2304, HD = 512;
+      Vec ad = randv(size_t(RM) * KM * ID, 0.5);
+      float* d_ad = up(ad);
+      MoeScratch sd = sm;
+      sd.down_buf = dev<float>(size_t(RM) * KM * HD);
+      sd.stage_elems = size_t(RM) * KM * ID;
+      const size_t da = (sd.stage_elems + 255) / 256 * 256;
+      const size_t dd = (((sd.stage_elems + 31) / 32) * sizeof(float) + 255) / 256 * 256;
+      const size_t ds = (((sd.stage_elems + 15) / 16) * sizeof(float) + 255) / 256 * 256;
+      uint8_t* dbuf = dev<uint8_t>(std::max(sd.stage_elems * sizeof(bf16), da + dd + ds));
+      sd.q8_a = reinterpret_cast<int8_t*>(dbuf);
+      sd.q8_d = reinterpret_cast<float*>(dbuf + da);
+      sd.q8_s = reinterpret_cast<float*>(dbuf + da + dd);
+      sd.bf16_a = reinterpret_cast<bf16*>(dbuf);
+      float* d_yd = dev<float>(size_t(RM) * HD);
+      for (int down_dt : {FLYX_DT_GGML_Q5_K, FLYX_DT_GGML_Q6_K}) {
+        const BlockType& dbt = block_type(down_dt);
+        std::vector<uint8_t> draw = random_blocks(dbt, size_t(EM) * HD * (ID / flyx_block_values(down_dt)));
+        ExpertMat wdn{};
+        wdn.n_experts = EM;
+        wdn.N = HD;
+        wdn.blk = up_blocks(down_dt, draw, EM * HD);
+        wdn.blk.q8 = true;
+        const std::string at = std::string("moe multispan down 2304x512 ") + dbt.name;
+        auto run_down = [&](int r0, int rows) {
+          moe_down(d_ad + size_t(r0) * KM * ID, ID, wdn, deim + size_t(r0) * KM, dewm + size_t(r0) * KM, rows, KM, HD,
+                   ID, d_yd, HD, false, &sd, TL);
+          return down(d_yd, size_t(rows) * HD);
+        };
+        const Vec y_mmq = run_down(0, RM);
+        expect_bits(at + " moe_mmq again", run_down(0, RM), y_mmq);
+        const KernelOptions* entry_opts = TL.opt;
+        KernelOptions legacy_opts = opts(TL);
+        legacy_opts.moe_mmq = false;
+        TL.opt = &legacy_opts;
+        const Vec y_rounds = run_down(0, RM);
+        TL.opt = entry_opts;
+        Vec dn_f64(size_t(EM) * HD * ID), dn(static_cast<size_t>(HD)), want(size_t(RM) * HD, 0.0);
+        for (size_t idx = 0; idx < dn_f64.size(); ++idx) dn_f64[idx] = ops::ggml::value(down_dt, draw.data(), idx);
+        for (int r = 0; r < RM; ++r)
+          for (int k = 0; k < KM; ++k) {
+            const size_t pair = size_t(r) * KM + k;
+            Vec a(ad.begin() + ptrdiff_t(pair) * ID, ad.begin() + ptrdiff_t(pair + 1) * ID);
+            round_q8_inplace(a.data(), ID);
+            ops::linear_expert_f64(a.data(), ID, dn_f64.data(), eim[pair], HD, dn.data());
+            for (int c = 0; c < HD; ++c) want[size_t(r) * HD + c] += ewm[pair] * dn[size_t(c)];
+          }
+        expect(at + " moe_mmq against float64", y_mmq, want, 5e-5);
+        expect(at + " moe_mmq=0 against float64", y_rounds, want, 5e-5);
+        expect(at + " moe_mmq vs moe_mmq=0", y_mmq, y_rounds, 5e-5);
+        for (const KernelOptions* o : {entry_opts, static_cast<const KernelOptions*>(&legacy_opts)}) {
+          TL.opt = o;
+          const std::string which = o == entry_opts ? " (moe_mmq)" : " (moe_mmq=0)";
+          const int rr = 11;
+          expect_bits(at + " R=1 == R=19's rounds" + which, run_down(rr, 1),
+                      Vec(y_rounds.begin() + ptrdiff_t(rr) * HD, y_rounds.begin() + ptrdiff_t(rr + 1) * HD));
+          const Vec y8 = run_down(8, 8);
+          expect_bits(at + " R=8 == R=19's rounds" + which, y8,
+                      Vec(y_rounds.begin() + ptrdiff_t(8) * HD, y_rounds.begin() + ptrdiff_t(16) * HD));
+        }
+        TL.opt = entry_opts;
+        cudaFree(const_cast<uint8_t*>(wdn.blk.data));
+        cudaFree(const_cast<uint16_t*>(wdn.blk.scales));
+      }
+      cudaFree(d_ad);
+      cudaFree(d_yd);
+      cudaFree(dbuf);
+      cudaFree(sd.down_buf);
     }
     cudaFree(dxm);
     cudaFree(deim);
