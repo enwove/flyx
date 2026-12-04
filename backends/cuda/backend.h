@@ -547,7 +547,8 @@ struct RowBufs {
   HybridVisit* hybrid_visit = nullptr;
   int *hybrid_ids = nullptr, *hybrid_copy = nullptr;
   float* moe_guess = nullptr;  // rounds: the experts' scores moe_prefetch guesses from (n_experts floats), then
-                              // the mixed row moe_guess_scores reads (hidden floats)
+                              // the rows' mixed residual, the first of which moe_guess_scores reads (hidden floats
+                              // a row, up to FLYX_MAX_ROWS rows)
   // moe_act: the activations in float32, or in bf16 where a fused round's gate|up GEMM writes the down GEMM's input
   float *moe_w = nullptr, *moe_gu = nullptr, *moe_act = nullptr;
   MoeScratch moe_sc{};  // the expert GEMMs' staged inputs, their grouping and the down projection's slots

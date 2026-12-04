@@ -240,7 +240,9 @@ struct KernelOptions {
   int expert_prefetch = 2;    // rounds that prefetch the next MoE's experts, guessed from the first row's mixed
                               // residual on the expert stream, once the attention's output projection is done: 0
                               // none, 2 rounds of 2 or more rows, any other value every round (a one-row round's
-                              // guess below then stays out).  Same bits
+                              // guess below then stays out).  Where the boundary before the attention is not the
+                              // fused one, a round of 2 or more rows guesses from the first row's residual before
+                              // the mix and a one-row round does not guess.  Same bits
   int prefetch = 3;           // ... the planes they ask for (low 4 bits: gate|up codes 1, scales 2, down codes 4,
                               // scales 8); 0: none.  These planes and the requests' place were timed against the
                               // others on an RTX PRO 6000 Blackwell and an RTX 5090 (their tables' heads).  Same bits
