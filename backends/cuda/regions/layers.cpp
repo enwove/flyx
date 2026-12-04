@@ -170,7 +170,7 @@ void mlp_body(float* x, const MlpBlock& f, int R, float* h, float* proj, int ld_
 // gemm_presplit: safe in both short prefill passes and 1..FLYX_MAX_ROWS rounds (L.round_rows only alters >16-row wide
 // rounds in linear.cpp; L.scratch->q8 and the planes are dedicated per-launch staging buffers never overwritten by
 // MoE/GDN/attention).
-static bool can_stage_lin(const Lin& w, int K, int R, const Launch& L) {
+bool can_stage_lin(const Lin& w, int K, int R, const Launch& L) {
   if (!L.scratch || R <= 0 || R > FLYX_MAX_ROWS) return false;
   if (w.round.f32 || w.round.b16) return false;
   const size_t need = size_t(R) * size_t(K);

@@ -460,6 +460,7 @@ void run_batch(const BatchPass& bp, BatchPart part) {
     const Pass& ps = bp.seq[idx];
     const size_t ts = target_start(ps.p);
     if (shared.drafts(idx)) continue;  // (DSpark's sequences of that stack: drafted together below)
+    if (shared.hc_drafts(idx)) continue;  // (an MTP layer between hyper-connections: its sequences in lockstep)
     if (ts == 1 && ps.p->nodes[0].kind == FLYX_NODE_DRAFT && ps.p->nodes[0].arg0 > 0) {
       if (const auto* t = std::get_if<MtpBlock>(ps.p->block[0]);
           t && !t->has_hc && std::holds_alternative<MlpBlock>(ps.s->m->blocks[size_t(t->mlp)]) &&
@@ -506,6 +507,7 @@ void run_batch(const BatchPass& bp, BatchPart part) {
     ps.p->impl[0]->fn(own, ps.p->nodes[0], ps.p->block[0]);
   }
   shared.draft();
+  shared.hc_draft(&has_conf);
   // The target's nodes: the first sequence's plan names them (launch_batch checked the others run the same).
   const flyx_plan* p0 = bp.seq[0].p;
   const size_t t0 = target_start(p0);
@@ -579,6 +581,7 @@ void run_batch(const BatchPass& bp, BatchPart part) {
       continue;
     }
     if (shared.context(n, b)) continue;  // (DSpark's of that stack: its context's GEMMs on every row)
+    if (shared.hc_context(n, k - t0)) continue;  // (an MTP layer between hyper-connections: each sequence's rows)
     // Share drafter context GEMMs across all batch rows; DV's canvas pass (a warm-up's: its trees run alone),
     // a DSpark context not shared above, HC MTP, and EAGLE-4's context run a sequence at a time below.
     if (n.kind == FLYX_NODE_CONTEXT && !std::holds_alternative<DvBlock>(*b) &&

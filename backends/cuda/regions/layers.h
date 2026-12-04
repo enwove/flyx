@@ -150,6 +150,8 @@ bool gdn_seqs(const Pass& ps, const GdnBlock& g, bool fused);
 void attn_seqs(const Pass& ps, const AttnBlock& a, bool fused);
 void ple_hash_seqs(const Pass& ps, const PleBlock& b);
 void ple_convolve_seqs(const Pass& ps, const PleBlock& b);
+// Whether a fused producer may stage 1..16 rows of a linear's input for gemm_presplit (regions/layers.cpp).
+bool can_stage_lin(const Lin& w, int K, int R, const Launch& L);
 // The round's tables for those launches, an entry a row for each ShortConv state (the state of a relative attention
 // block's visit: its K/V cache too): written for this round's sequences and sent to the device on the batch's stream
 // ahead of the round (launch_batch, before the round's kernels or its graph); bp->seqs and seqs_dev name them.
@@ -171,6 +173,12 @@ void seq_tables(BatchRounds& B, BatchPass* bp);
 // block after it); hc_node: a mix, scatter, expand or collapse, a gated delta net, an attention, a PLE block or a
 // dense MLP on every row of the round (false for any other node: the embedding, the routed experts and the head are
 // run_batch's own).
+// Its MTP layer, as drafts / draft / context are DSpark's: hc_drafts(i) takes sequence i's drafting from its plan's
+// own node (false: the node runs as it is), hc_draft then runs the layer's steps for those sequences in lockstep
+// (the layer's weights and the head's 1-bit copy read once a step; one sequence alone: its own node) and marks in
+// conf the sequences whose drafts it leaves without a probability and margin; hc_context: the layer's context node,
+// `at` nodes past the plans' targets' first, each sequence's own on its rows of the round (false for any other
+// node).
 struct SharedRows {
   explicit SharedRows(const BatchPass& bp);
   SharedRows(const SharedRows&) = delete;
@@ -182,6 +190,9 @@ struct SharedRows {
   bool context(const flyx_node& n, const Block* b);
   void before_hc(const flyx_plan* p, size_t k);
   bool hc_node(const flyx_node& n, const Block* b, bool fused);
+  bool hc_context(const flyx_node& n, size_t at);
+  bool hc_drafts(size_t i);
+  void hc_draft(std::vector<bool>* conf);
   ResState res{};
   Pass all;
 
@@ -190,6 +201,8 @@ struct SharedRows {
   const DSparkBlock* dspark_ = nullptr;
   std::vector<size_t> drafting_;
   bool hc_ = false;  // the round's stack has hyper-connections
+  const MtpBlock* mtp_ = nullptr;      // its MTP layer, where sequences of the round draft with it
+  std::vector<size_t> mtp_drafting_;   // those sequences
 };
 void dspark_draft(flyx_seq* s, const DSparkBlock& b, int width, const Launch& L, bool fused = false, int start = 0,
                   int total_width = -1);
