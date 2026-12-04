@@ -56,7 +56,7 @@
   - **CPU/host offload** — MoE cold experts stay in host memory (read over PCIe, computed on the CPU, or both, chosen per machine) and dense layers stream from RAM. Inkling-2-Mini NVFP4 (17.5 GB) decodes at **101.6 tok/s** plain and **129.9 tok/s** with DSpark on a 16 GB RTX 5070 Ti, with the same tokens on every path.
   - **Faster long prompts** — prefill borrows cold experts' VRAM for wider passes: **27%** less prefill time for Inkling-2-Mini NVFP4 at 32K and 128K.
   - **Long-context QSA** — Qwen3.8-Flash-Next runs at **352K** context on 16 GB VRAM with 32 GB-class host memory (Linux), its QSA K/V in a packed 4-bit host store.
-  - **Qwen4** — dense 4B and 27B, the 35B-A3B MoE, llama.cpp's tensor layout and YaRN; verified on synthetic models until the official weights are out.
+  - **Qwen4** — day-0 support for the official layout: dense 4B and 27B, the 35B-A3B MoE, the official tokenizer, chat template and `reasoning_effort`, with streamed layers and offloaded experts (Q4_K included); verified against the official Transformers and llama.cpp code on small random models.
   - **Still zero dependencies** — one Windows `.exe`.
 - **`v0.2.3`** — **Faster long context, `.flyx` packs, Qwen4Exp, and documents**:
   - **Long context** — Inkling-2-Mini decodes plain at **145.3 tok/s** at 200K context on an RTX 5090 (**2.07×** v0.2.2's 70.2). `--kv-method auto` now switches to the 2-bit copy where the session's real GPU placement says, measured at load when a drafter runs.
