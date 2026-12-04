@@ -1747,6 +1747,14 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
         put_block(m, i, std::move(e));
         break;
       }
+      // The vision encoder's blocks keep no state in a text session and no pass buffer past the multimodal staging
+      // (prefill_rows_bytes); their weights are the estimate's vision bytes.  Unsized, every model loaded with its
+      // projector lost the session and pass sizing: Qwen4-35B-A3B with MTP priced at the runtime floor, its session
+      // 0.81 GB, opened short and loaded again.
+      case FLYX_BLOCK_VISION_STEM: put_block(m, i, VisionStemBlock{}); break;
+      case FLYX_BLOCK_VIT_ATTN: put_block(m, i, VitAttnBlock{}); break;
+      case FLYX_BLOCK_VIT_MLP: put_block(m, i, VitMlpBlock{}); break;
+      case FLYX_BLOCK_VISION_MERGE: put_block(m, i, VisionMergeBlock{}); break;
       default:
         return false;
     }

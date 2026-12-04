@@ -515,6 +515,24 @@ RowBufs layer_major_slot(const flyx_bmodel* m, const RowBufs& b, int slot, int f
   return v;
 }
 
+namespace {
+constexpr size_t kPosition3dInts = 6;  // a row's 3-D positions: two sets of three
+
+bool has_vision_stem(const flyx_bmodel* m) {
+  for (const Block& b : m->blocks)
+    if (std::holds_alternative<VisionStemBlock>(b)) return true;
+  return false;
+}
+
+// The multimodal staging carve_prefill_rows reserves beside passes of `rows` rows where the model has a vision
+// encoder (reserve_prefill_inputs, as memory() counts it in the workspace); 0 without one.
+size_t prefill_inputs_bytes(const flyx_bmodel* m, int rows) {
+  if (rows <= 0 || !has_vision_stem(m)) return 0;
+  const size_t r = size_t(rows);
+  return r * size_t(m->hidden) * sizeof(float) + r * sizeof(int32_t) + r * kPosition3dInts * sizeof(int32_t);
+}
+}  // namespace
+
 // The model's buffers for a multimodal pass's inputs, grown to hold embed_rows embedding rows with their row
 // indices and position_rows rows of 3-D positions (two sets of three); 0 leaves a buffer as it is.  Under
 // prefill_mu.
@@ -534,7 +552,7 @@ void reserve_prefill_inputs(flyx_bmodel* m, size_t embed_rows, size_t position_r
     m->prefill_embed_rows = static_cast<int32_t*>(device_malloc(embed_rows * sizeof(int32_t)));
     m->prefill_embed_rows_cap = embed_rows;
   }
-  const size_t need_p = position_rows * 6;
+  const size_t need_p = position_rows * kPosition3dInts;
   if (need_p > m->prefill_pos3d_cap) {
     if (m->prefill_pos3d) CK(cudaFree(m->prefill_pos3d));
     m->prefill_pos3d = nullptr;
@@ -633,11 +651,7 @@ void carve_prefill_rows(flyx_bmodel* m, int rows, void* base, LayerMajor lm) {
       m->prefill_zero_bytes = size_t(hi - lo);
     }
   }
-  for (const Block& b : m->blocks)
-    if (std::holds_alternative<VisionStemBlock>(b)) {
-      reserve_prefill_inputs(m, rows, rows);
-      break;
-    }
+  if (has_vision_stem(m)) reserve_prefill_inputs(m, rows, rows);
 }
 
 // The addresses a slab reserves: room for passes of 4,096 rows (the widest a request's plan takes on its own), or of
@@ -837,7 +851,8 @@ bool ensure_qsa_stage(flyx_bmodel* m, bool allow_oom) {
 
 size_t prefill_rows_bytes(const flyx_bmodel* m, int rows) {
   const size_t gran = vmm_granularity();
-  return (prefill_set_bytes(m, rows, 0) + gran - 1) / gran * gran + m->qsa_stage_cap_bytes;
+  return (prefill_set_bytes(m, rows, 0) + gran - 1) / gran * gran + m->qsa_stage_cap_bytes +
+         prefill_inputs_bytes(m, rows);
 }
 
 int32_t prefill_rows_like(flyx_bmodel* m, int32_t rows, int32_t given) {
