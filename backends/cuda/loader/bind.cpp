@@ -2025,7 +2025,8 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
         p.stride = size_t(t.nbytes / t.shape[0]);
         expect(t.dtype == FLYX_DT_F32 || t.dtype == FLYX_DT_BF16 || t.dtype == FLYX_DT_F16 ||
                    t.dtype == FLYX_DT_F8E4M3 || t.dtype == FLYX_DT_GGML_Q4_0 || t.dtype == FLYX_DT_GGML_Q5_0 ||
-                   t.dtype == FLYX_DT_GGML_Q8_0 || t.dtype == FLYX_DT_GGML_IQ4_NL,
+                   t.dtype == FLYX_DT_GGML_Q8_0 || t.dtype == FLYX_DT_GGML_IQ4_NL ||
+                   t.dtype == FLYX_DT_GGML_Q5_1 || t.dtype == FLYX_DT_GGML_Q4_1,
                "unsupported packed PLE table dtype");
         auto upload = [&](const uint64_t* src, int count) {
           auto* dst = m->alloc<uint64_t>(count);
