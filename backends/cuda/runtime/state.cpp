@@ -1813,34 +1813,41 @@ MtpPart mtp_part(const flyx_bmodel* m, const flyx_seq* s, size_t i) {
 }
 }  // namespace
 
-// The slots of the ring of the state table's cache i (KvBuf::swa_ring: a sliding-window layer, the target's or
-// DSpark's, and past 8 of option mtp_window's windows a DSpark Full layer and the MTP layer, with option mtp_ring): its
-// sink, the window its rows read and one prefill chunk or rollback span (window_ring_slots); 0 where that is not fewer
-// than the context's positions (a slot a position).  The cache's allocation and every checkpoint's copy of it
-// (checkpoint_slot_bytes) take this many.
-int swa_ring_slots(const flyx_bmodel* m, const flyx_seq* s, size_t i) {
+// The ring of the state table's cache i (KvBuf::swa_ring: a sliding-window layer, the target's or DSpark's, and past 8
+// of option mtp_window's windows a DSpark Full layer and the MTP layer, with option mtp_ring): the sink and the window
+// its rows read, and its slots, which hold them and one prefill chunk or rollback span (window_ring_slots); 0 slots
+// where that is not fewer than the context's positions (a slot a position).  The cache's allocation takes the slots,
+// every checkpoint's copy of it (checkpoint_slot_bytes) the sink and the window.
+struct SwaRing {
+  int slots = 0, sink = 0;
+  int64_t window = 0;
+};
+SwaRing swa_ring_of(const flyx_bmodel* m, const flyx_seq* s, size_t i) {
   const KvSpec& k = m->states.kv[i];
   const auto& ko = m->opt.kernels;
   const bool long_ctx = ko.mtp_window > 0 && (long long)s->cap > 8ll * ko.mtp_window;
-  int64_t window = 0, sink = 0;
+  SwaRing r;
   if (const MtpPart mp = mtp_part(m, s, i); mp.on) {
-    if (!ko.mtp_ring) return 0;
-    window = mp.window;
-    sink = mp.sink;
+    if (!ko.mtp_ring) return r;
+    r.window = mp.window;
+    r.sink = mp.sink;
   } else if (k.window > 0) {
-    window = k.window;
+    r.window = k.window;
   } else if (m->dspark_block >= 0 && k.draft && k.layers == 1 && long_ctx && ko.mtp_ring) {
     const auto& ds = block<DSparkBlock>(m, m->dspark_block);
     for (int j = 0; j < ds.layers(); ++j)
-      if (block<DSparkLayer>(m, ds.first_layer + j).kv == int(i)) window = ko.mtp_window;
+      if (block<DSparkLayer>(m, ds.first_layer + j).kv == int(i)) r.window = ko.mtp_window;
   }
-  return window_ring_slots(window, sink, s->rows_cap, m->wide_rows, s->cap);
+  r.slots = window_ring_slots(r.window, r.sink, s->rows_cap, m->wide_rows, s->cap);
+  return r;
 }
+int swa_ring_slots(const flyx_bmodel* m, const flyx_seq* s, size_t i) { return swa_ring_of(m, s, i).slots; }
 
 // The bytes of a checkpoint's slot in host memory (ensure_checkpoint_slot lays it out): per gated delta net its
-// state and convolution window, per ring of slots its K and V (and their FP8 scales), per ShortConv its window, and
-// the hidden ring's row, each 256-byte aligned.  The pinned budget's split (alloc_state) and the dry sizing count
-// FLYX_CHECKPOINTS of them, which the checkpoints take as they are made.
+// state and convolution window, per ring of slots the K and V (and their FP8 scales) of its sink and window
+// (window_ring_keep_rows), per ShortConv its window, and the hidden ring's row, each 256-byte aligned.  The pinned
+// budget's split (alloc_state) and the dry sizing count FLYX_CHECKPOINTS of them, which the checkpoints take as they
+// are made.
 size_t checkpoint_slot_bytes(const flyx_bmodel* m, const flyx_seq* s) {
   size_t n = 0;
   auto add = [&](size_t bytes, size_t copies = 1) { n = size_add(n, size_mul(copies, checkpoint_align(bytes))); };
@@ -1857,9 +1864,9 @@ size_t checkpoint_slot_bytes(const flyx_bmodel* m, const flyx_seq* s) {
     add(size_mul(size_mul(size_t(g), size_t(ix.dim + 3)), sizeof(float)));
   }
   for (size_t i = 0; i < m->states.kv.size(); ++i) {
-    if (const int ring = swa_ring_slots(m, s, i)) {
+    if (const SwaRing ring = swa_ring_of(m, s, i); ring.slots) {
       const KvSpec& k = m->states.kv[i];
-      const size_t heads = size_mul(ring, k.nkv);
+      const size_t heads = size_mul(window_ring_keep_rows(ring.slots, ring.sink, ring.window), k.nkv);
       add(size_mul(size_mul(heads, k.hd), k.fp8 ? 1 : sizeof(kv16)), 2);
       if (k.fp8) add(size_mul(heads, sizeof(float)), 2);
     } else if (m->states.kv[i].sparse) {
@@ -2118,8 +2125,8 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
     int positions = s->cap;
     // The MTP layer's cache at long contexts (mtp_part): its draft steps attend to its first sink positions and its
     // last window (and to every position through a copy, mtp.copy), which a ring of slots holds as a sliding-window
-    // layer's does: copied with every checkpoint, since later positions overwrite the window a restore, a snapshot or
-    // a rewind goes back to.
+    // layer's does: its sink and window copied with every checkpoint, since later positions overwrite the window a
+    // restore, a snapshot or a rewind goes back to.
     const MtpPart mtp = mtp_part(m, s, s->kv.size());
     if (mtp.on) {
       b.window = mtp.window;

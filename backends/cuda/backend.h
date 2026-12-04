@@ -231,8 +231,9 @@ struct BackendOptions {
   int bus_bill = 0;  // measure one fixed-width round per this many decode launches
   // At a request's end, pin this many more of the session's checkpoint slots (the ones its next checkpoints take),
   // between requests, rather than at the next request's first checkpoints on its way to the first token (cudaHostAlloc
-  // of a slot: 14-67 ms for Inkling-2-Mini's 107-205 MiB).  0: each slot at its first checkpoint.  The bytes are the
-  // ones the session's budget counts already (dry_host_bytes); the bits are the same.
+  // of a slot: 10-35 ms for Inkling-2-Mini's 160 MiB, 188 MiB with DSpark's caches, on RTX PRO 6000 hosts).  0: each
+  // slot at its first checkpoint.  The bytes are the ones the session's budget counts already (dry_host_bytes); the
+  // bits are the same.
   int checkpoint_ahead = 0;
   bool profile = false, graphs = true, fusion = true;
   interfaces::DraftWeightsMode draft_weights = interfaces::DraftWeightsMode::kAuto;
@@ -1726,10 +1727,14 @@ struct flyx_seq {
   void update_write_hi() { write_hi.store(position + in_flight_rows(), std::memory_order_release); }
   // One past the highest position a pass or a round read since has written to the caches kept in a ring of slots
   // (KvBuf::swa_ring: the target's sliding-window layers, DSpark's, the MTP layer's, whose entries are a position
-  // behind), since a reset, restore or snapshot load set it to the position: such a ring holds
-  // [ring_hi - (ring - sink), ring_hi), the positions before that overwritten.  Prefill passes advance it without a
-  // round, past what the rounds' rollback span keeps (rewind_floor).
+  // behind), since a reset, restore or snapshot load set it to the position: such a ring holds no position before
+  // ring_hi - (ring - sink), those overwritten (a restore or a snapshot's load puts back the window before its
+  // position and the sink, no more: window_ring_keep).  Prefill passes advance it without a round, past what the
+  // rounds' rollback span keeps (rewind_floor).
   int ring_hi = 0;
+  // The position a restore or a snapshot's load last set the sequence to (0 since a reset): such a ring holds the
+  // window of no row before it.
+  int ring_from = 0;
   // The first position a rewind can return to: from there on, every ring still holds the window the row at that
   // position reads ([pos - window + 1, pos)).  A rewind to before it is outside the rollback window.
   int rewind_floor() const;

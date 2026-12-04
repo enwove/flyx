@@ -107,6 +107,10 @@ void say_graph(const flyx_bmodel* m, const char* what, int rows, int key, const 
                g.bytes / 1024.0);
 }
 
+// The window the rows of a ring of slots read (KvBuf::swa_ring): the state table's, or the one the load's options
+// gave the cache (the MTP layer's, DSpark's Full layer's).
+int64_t ring_window(const KvBuf& b, const KvSpec& k) { return b.window > 0 ? b.window : k.window; }
+
 void ensure_checkpoint_slot(flyx_seq* s, int c) {
   if (s->ckp_arena[c] || s->ckp_slot_bytes == 0) return;
   void* p = nullptr;
@@ -133,9 +137,11 @@ void ensure_checkpoint_slot(flyx_seq* s, int c) {
     ib.ckp_tail[c] = take(size_mul(size_mul(size_t(ib.group), size_t(ib.dim + 3)), sizeof(float)));
   for (size_t i = 0; i < s->kv.size(); ++i) {
     auto& kb = s->kv[i];
-    const int rows = kb.swa_ring ? kb.ring : kb.qsa_ckp_rows();
-    if (rows <= 0) continue;
     const KvSpec& ks = s->m->states.kv[i];
+    // A ring's sink and window (window_ring_keep), not its slots: what the rows after a restore read of it.
+    const int rows =
+        kb.swa_ring ? window_ring_keep_rows(kb.ring, kb.sink, ring_window(kb, ks)) : kb.qsa_ckp_rows();
+    if (rows <= 0) continue;
     const size_t elem = ks.fp8 ? 1 : sizeof(kv16);
     const size_t bytes = size_mul(size_mul(size_mul(rows, ks.nkv), ks.hd), elem);
     kb.ckp_k[c] = take_raw(bytes);
@@ -155,6 +161,34 @@ void ensure_checkpoint_slot(flyx_seq* s, int c) {
     std::memset(s->head_ckp[c], 0, size_t(h) * sizeof(float));
   }
   s->ckp_arena[c] = base;
+}
+
+// A cache kept as a ring of slots (KvBuf::swa_ring), cache i of the state table: its sink and the window before pos
+// between the ring and checkpoint slot c's host copy (`move`: copy_checkpoint_state's, by its direction), in the
+// order of their positions (window_ring_keep): the slot's rows [0, sink_n) the sink's, the next n the window's, from
+// the one or two runs of slots that hold them.
+template <class Move>
+void copy_ring_window(flyx_seq* s, int c, size_t i, int pos, Move&& move) {
+  KvBuf& kb = s->kv[i];
+  const KvSpec& ks = s->m->states.kv[i];
+  const WindowKeep keep = window_ring_keep(pos, kb.sink, ring_window(kb, ks));
+  if (keep.rows() <= 0) return;
+  const size_t elem = ks.fp8 ? 1 : sizeof(kv16);
+  const size_t row = size_t(ks.nkv) * size_t(ks.hd) * elem, scales = size_t(ks.nkv) * sizeof(float);
+  auto rows = [&](int host_row, int slot, int n) {
+    if (n <= 0) return;
+    auto at = [](void* p, size_t off) { return static_cast<void*>(static_cast<uint8_t*>(p) + off); };
+    move(at(kb.ckp_k[c], size_t(host_row) * row), at(kb.k, size_t(slot) * row), size_t(n) * row);
+    move(at(kb.ckp_v[c], size_t(host_row) * row), at(kb.v, size_t(slot) * row), size_t(n) * row);
+    if (ks.fp8) {
+      move(at(kb.ckp_ks[c], size_t(host_row) * scales), at(kb.ks, size_t(slot) * scales), size_t(n) * scales);
+      move(at(kb.ckp_vs[c], size_t(host_row) * scales), at(kb.vs, size_t(slot) * scales), size_t(n) * scales);
+    }
+  };
+  rows(0, 0, keep.sink_n);
+  const RingRuns runs = window_ring_runs(keep.lo, keep.n, kb.ring, kb.sink);
+  rows(keep.sink_n, runs.slot[0], runs.n[0]);
+  rows(keep.sink_n + runs.n[0], runs.slot[1], runs.n[1]);
 }
 
 void copy_checkpoint_state(flyx_seq* s, int c, int sl, int pos, bool save, bool snap = false) {
@@ -177,18 +211,7 @@ void copy_checkpoint_state(flyx_seq* s, int c, int sl, int pos, bool save, bool 
   for (size_t i = 0; i < s->kv.size(); ++i) {
     auto& kb = s->kv[i];
     if (kb.swa_ring) {
-      const int n_slots = std::min(pos, kb.ring);
-      if (n_slots <= 0) continue;
-      const KvSpec& ks = s->m->states.kv[i];
-      const size_t elem = ks.fp8 ? 1 : sizeof(kv16);
-      const size_t bytes = size_t(n_slots) * size_t(ks.nkv) * size_t(ks.hd) * elem;
-      move(kb.ckp_k[c], kb.k, bytes);
-      move(kb.ckp_v[c], kb.v, bytes);
-      if (ks.fp8) {
-        const size_t sbytes = size_t(n_slots) * size_t(ks.nkv) * sizeof(float);
-        move(kb.ckp_ks[c], kb.ks, sbytes);
-        move(kb.ckp_vs[c], kb.vs, sbytes);
-      }
+      copy_ring_window(s, c, i, pos, move);
     } else if (kb.qsa_ckp_rows() > 0) {
       const QsaCache& qc = kb.qsa;
       const int win_lo = std::max(qc.sink, pos - qc.exact_window);
@@ -341,7 +364,7 @@ void reset_state(flyx_seq* s, int anchor) {
   s->rope_delta = 0;
   s->prev_pos3d_at = -1;
   s->head_pos = -1;
-  s->ring_hi = 0;  // the rings are written again from position 0, in order
+  s->ring_hi = s->ring_from = 0;  // the rings are written again from position 0, in order
   s->dring.reset();
   s->qsa_resync(0, 0, 0);  // QSA layers' K/V in host memory: no cached group, none there yet
   set_params(s, 0, anchor, 0);
@@ -1636,14 +1659,15 @@ void flyx_seq::forget_hot() {
 
 // The highest floor of the rings of slots checkpointed on host (KvBuf::swa_ring, the MTP layer's too:
 // window_ring_floor).  One keeps its first `sink` positions for good and the others in turn (KvRef::slot_of), of those
-// the ring_hi - (ring - sink) latest.
+// the ring_hi - (ring - sink) latest, and since a restore or a snapshot's load the window before its position alone
+// (ring_from).
 int flyx_seq::rewind_floor() const {
   int64_t first = 0;
   for (size_t i = 0; i < kv.size(); ++i) {
     const flyx::cuda::KvBuf& b = kv[i];
     if (b.swa_ring) {
       const int64_t window = b.window > 0 ? b.window : m->states.kv[i].window;
-      first = std::max(first, flyx::cuda::window_ring_floor(ring_hi, b.ring, b.sink, window));
+      first = std::max({first, flyx::cuda::window_ring_floor(ring_hi, b.ring, b.sink, window), int64_t(ring_from)});
     } else if (b.qsa_ckp_rows() > 0) {
       const flyx::cuda::QsaCache& qc = b.qsa;
       first = std::max(first, flyx::cuda::window_ring_floor(ring_hi, qc.sink + qc.tail, qc.sink, qc.exact_window + 1));
@@ -2984,9 +3008,9 @@ int restore(flyx_seq* s, int32_t c, int32_t anchor) {
     s->rope_delta = s->ckp[c].rope_delta;
     s->prev_pos3d_at = -1;
     s->head_pos = s->ckp[c].has_head ? s->ckp[c].pos : -1;
-    // The rings as the checkpoint saved them, at most a pass past its position (which their headroom covers); the
-    // rounds rewinds go back to are those after it.
-    s->ring_hi = s->ckp[c].pos;
+    // The rings hold the checkpoint's window and sink again (window_ring_keep), which is all the rows from its position
+    // on read of them; the rounds rewinds go back to are those after it.
+    s->ring_hi = s->ring_from = s->ckp[c].pos;
     set_params(s, s->ckp[c].pos, anchor, s->round);
     s->dring.restored(c);
     s->reload_page_ring(s->position);
@@ -3002,8 +3026,10 @@ int restore(flyx_seq* s, int32_t c, int32_t anchor) {
 
 // ---- snapshots: a checkpoint in host memory ---------------------------------------------------------
 // A header, then per K/V cache of the state table and per stacked layer the positions [begin, pos) of k and v (and of
-// their FP8 scales), then per gated delta net the checkpoint's state and convolution window, then the hidden ring's
-// row before pos, and (when kSnapshotHasHead is set) the post-norm pre-head hidden vector at pos.
+// their FP8 scales; of a cache kept as a ring of slots whose checkpoints copy it, KvBuf::swa_ring, the sink's
+// positions and the window before pos, window_ring_keep, whatever `begin`), then per gated delta net the checkpoint's
+// state and convolution window, then the hidden ring's row before pos, and (when kSnapshotHasHead is set) the
+// post-norm pre-head hidden vector at pos.
 // The header names the layout (the state table's dimensions and formats); loading checks it.
 namespace {
 
@@ -3029,7 +3055,12 @@ uint64_t layout_hash(const flyx_seq* s, int pos) {
     mix(k.fp8);
     const KvBuf& b = s->kv[i];
     if (k.window) mix(uint64_t(k.window) << 32 | 79);
-    if (b.ring) mix(uint64_t(b.ring) << 32 | 75);  // a ring of slots: saved as its slots are
+    if (b.swa_ring) {  // a ring whose window and sink are saved by position: any ring of that window and sink loads it
+      mix(uint64_t(ring_window(b, k)) << 32 | 80);
+      mix(uint64_t(b.sink) << 32 | 81);
+    } else if (b.ring) {
+      mix(uint64_t(b.ring) << 32 | 75);  // a drafter's context ring: saved as its slots are
+    }
     if (k.sparse) {
       // Legacy emulated stores shared the untagged exact payload. Tag exact QSA as well so it cannot load them.
       const int store = b.qsa_host() ? b.qsa.host_store : 0;
@@ -3092,6 +3123,8 @@ uint64_t snapshot_size(const flyx_seq* s, int begin, int pos, int flags) {
       const int win_lo = std::max(qc.sink, pos - qc.exact_window);
       const uint64_t win_n = pos > win_lo ? uint64_t(pos - win_lo) : 0;
       n += sink_n * exact_per_pos + host_n * host_per_pos + win_n * exact_per_pos;
+    } else if (b.swa_ring) {
+      n += 2 * uint64_t(window_ring_keep(pos, b.sink, ring_window(b, k)).rows()) * per_pos;
     } else {
       n += 2 * uint64_t(k.layers) * uint64_t(b.ring ? std::min(pos, b.ring) : pos - begin) * per_pos;
     }
@@ -3136,7 +3169,8 @@ void snapshot_parts(flyx_seq* s, int c, int begin, int pos, int flags, HostCurso
   for (size_t i = 0; i < s->kv.size(); ++i) {
     const KvSpec& k = s->m->states.kv[i];
     const KvBuf& b = s->kv[i];
-    // A ring as its slots are: position p in slot p % ring, the last ring positions there.
+    // A drafter's context ring (no checkpoint copies it) as its slots are: position p in slot p % ring, the last ring
+    // positions there.
     const int first = b.ring ? 0 : begin, end = b.ring ? std::min(pos, b.ring) : pos;
     const int slots = b.ring ? b.ring : s->cap;
     const size_t elem = k.fp8 ? 1 : sizeof(kv16), width = size_t(k.nkv) * k.hd;
@@ -3222,14 +3256,32 @@ void snapshot_parts(flyx_seq* s, int c, int begin, int pos, int flags, HostCurso
       }
       continue;
     }
-    if (b.swa_ring && save) {
-      const size_t bytes = size_t(end - first) * width * elem;
-      copy(b.ckp_k[c], bytes);
-      copy(b.ckp_v[c], bytes);
-      if (k.fp8) {
-        const size_t sbytes = size_t(end - first) * k.nkv * sizeof(float);
-        copy(b.ckp_ks[c], sbytes);
-        copy(b.ckp_vs[c], sbytes);
+    if (b.swa_ring) {
+      // A ring's sink and the window before pos, by position (window_ring_keep): saved from the checkpoint's copy,
+      // which holds them in that order; loaded to the slots this session's ring keeps those positions in.
+      const WindowKeep keep = window_ring_keep(pos, b.sink, ring_window(b, k));
+      const size_t row = width * elem, scales = size_t(k.nkv) * sizeof(float);
+      if (save) {
+        copy(b.ckp_k[c], size_t(keep.rows()) * row);
+        copy(b.ckp_v[c], size_t(keep.rows()) * row);
+        if (k.fp8) {
+          copy(b.ckp_ks[c], size_t(keep.rows()) * scales);
+          copy(b.ckp_vs[c], size_t(keep.rows()) * scales);
+        }
+      } else {
+        const RingRuns runs = window_ring_runs(keep.lo, keep.n, b.ring, b.sink);
+        auto load = [&](void* dev, size_t unit) {
+          auto* at = static_cast<uint8_t*>(dev);
+          if (keep.sink_n > 0) copy(at, size_t(keep.sink_n) * unit);
+          for (int j = 0; j < 2; ++j)
+            if (runs.n[j] > 0) copy(at + size_t(runs.slot[j]) * unit, size_t(runs.n[j]) * unit);
+        };
+        load(b.k, row);
+        load(b.v, row);
+        if (k.fp8) {
+          load(b.ks, scales);
+          load(b.vs, scales);
+        }
       }
     } else {
       for (int l = 0; l < k.layers; ++l) {
@@ -3321,7 +3373,7 @@ int snapshot_bytes(flyx_seq* s, int32_t c, int32_t begin, uint64_t* out) {
   if (!s) return no_sequence("snapshot_bytes");
   if (c < 0 || c >= FLYX_CHECKPOINTS || !s->ckp[c].valid) return fail("no checkpoint in that slot");
   if (begin < 0 || begin > s->ckp[c].pos) return fail("snapshot starts outside the checkpoint");
-  // A ring is saved as its slots are now: the checkpoint's window must still be there.
+  // A drafter's context ring is saved as its slots are now: the checkpoint's window must still be there.
   if (!s->dring.kept(c)) return fail("snapshot: the drafter's window of that checkpoint is no longer in its ring");
   const int flags = s->ckp[c].has_head ? kSnapshotHasHead : 0;
   *out = snapshot_size(s, begin, s->ckp[c].pos, flags);
@@ -3382,7 +3434,7 @@ int snapshot_load(flyx_seq* s, const flyx_host_pieces* src, uint64_t bytes, int3
     s->rope_delta = h.rope_delta;
     s->prev_pos3d_at = -1;
     s->head_pos = (h.flags & kSnapshotHasHead) && h.pos > 0 ? h.pos : -1;
-    s->ring_hi = h.pos;  // as restore: the rings the snapshot's checkpoint saved
+    s->ring_hi = s->ring_from = h.pos;  // as restore: the rings hold the snapshot's window and sink
     set_params(s, h.pos, anchor, s->round);
     s->dring.loaded(h.pos);
     sync_stream(s);  // the bytes are the caller's

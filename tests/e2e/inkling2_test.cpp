@@ -6422,6 +6422,65 @@ int main(int argc, char** argv) {
         check(same_tokens(after_snap, want_from_261), "snapshot_load after SWA ring wraparound == fresh");
       }
 
+      // A ring's checkpoint is its window by position, not its slots: sessions whose passes take 32 rows (rings of 128
+      // slots) and 128 rows (rings of 192) save the same bytes of the same state (384 tokens, every row in a pass of
+      // more than a round's rows: numerics.md, K), and one loads the other's snapshot and goes on as a fresh session
+      // does.  The target's sliding-window layers, and DSpark's caches beside them; binary16 K/V, and FP8 K/V, whose
+      // scales are kept a position as the values are.
+      auto fp8_dspark = load_engine(bf16_gguf.string(), "cuda",
+                                    {.speculative = true,
+                                     .prefill_chunk = 32,
+                                     .kv = FLYX_KV_FP8,
+                                     .drafter = "dspark",
+                                     .drafter_files = {dspark_bf16.string()}});
+      struct RingSnapshot {
+        const char* what;
+        Engine* narrow;
+        bool drafted;
+        int kv;
+      };
+      for (const RingSnapshot& rs : {RingSnapshot{"plain", cu_plain.get(), false, FLYX_KV_16},
+                                     RingSnapshot{"with DSpark", cu_dspark.get(), true, FLYX_KV_16},
+                                     RingSnapshot{"with DSpark, FP8 K/V", fp8_dspark.get(), true, FLYX_KV_FP8}}) {
+        const std::string what = rs.what;
+        LoadOpts wide_opts{.prefill_chunk = 128, .kv = rs.kv};
+        if (rs.drafted) {
+          wide_opts.speculative = true;
+          wide_opts.drafter = "dspark";
+          wide_opts.drafter_files = {dspark_bf16.string()};
+        }
+        auto wide_eng = load_engine(bf16_gguf.string(), "cuda", wide_opts);
+        Engine& narrow_eng = *rs.narrow;
+        std::vector<int32_t> p385(385);
+        for (int i = 0; i < 385; ++i) p385[size_t(i)] = 5 + (i * 13) % 240;
+        // (the reply of a fresh session over the same K/V format: the narrow engine's own where the caches are FP8)
+        const auto want = fresh_gen(rs.kv == FLYX_KV_16 ? *cu_plain : narrow_eng, p385, 16, false);
+        Session narrow(&narrow_eng), wide(wide_eng.get());
+        std::string err;
+        if (!narrow.init(&err) || !wide.init(&err)) throw std::runtime_error(err);
+        const auto narrow_out = run_gen(narrow, p385, 16, false, {384}, 384);
+        const auto wide_out = run_gen(wide, p385, 16, false, {384}, 384);
+        const auto narrow_state = checkpoint_bytes(narrow, p385, 384), wide_state = checkpoint_bytes(wide, p385, 384);
+        check(same_tokens(narrow_out, want) && same_tokens(wide_out, want) && narrow_state == wide_state,
+              "a ring's snapshot is its window by position: the same " + std::to_string(narrow_state.size()) +
+                  " bytes from passes of 32 and of 128 rows (" + std::to_string(wide_state.size()) + ", " + what + ")");
+        for (const bool to_wide : {true, false}) {
+          SnapshotStore store(64ull << 20, 64ull << 10);
+          std::string why, how;
+          const int saved = (to_wide ? narrow : wide).save_to(store, &why);
+          Session other(to_wide ? wide_eng.get() : &narrow_eng);
+          if (!other.init(&err)) throw std::runtime_error(err);
+          other.set_store(&store);
+          const int kept = other.prepare(p385, &how, &err);
+          const auto got = run_gen(other, p385, 16, false);
+          other.set_store(nullptr);
+          check(saved >= 384 && kept == 384 && how.find("snapshot") != std::string::npos && same_tokens(got, want),
+                std::string("  the snapshot of passes of ") +
+                    (to_wide ? "32 rows loads into a session of 128" : "128 rows loads into a session of 32") +
+                    " and goes on as a fresh session (" + how + ", " + why + ", " + what + ")");
+        }
+      }
+
       // A rewind into a committed round after prefill passes appended past it: the passes move the position on and
       // not the round, so the round is still a rollback source of the recurrent state (ShortConv); the SWA ring (128
       // slots, window 8) holds the positions the row there reads only while the passes have not gone round it.

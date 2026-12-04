@@ -1,8 +1,9 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Caches whose rows read their last `window` positions kept as a ring of slots that every checkpoint copies to host
-// memory (KvBuf::swa_ring: the target's and DSpark's sliding-window layers, and past 8 of option mtp_window's windows
-// DSpark's Full layer and the MTP layer): how many slots they take, and from which position on they still hold the
-// window a row reads.  Host only (tests/backends/cuda/window_ring_test.cpp).
+// Caches whose rows read their last `window` positions kept as a ring of slots, of which every checkpoint copies that
+// window (and the ring's sink) to host memory (KvBuf::swa_ring: the target's and DSpark's sliding-window layers, and
+// past 8 of option mtp_window's windows DSpark's Full layer and the MTP layer): how many slots they take, from which
+// position on they still hold the window a row reads, and which positions and slots a checkpoint's copy holds.  Host
+// only (tests/backends/cuda/window_ring_test.cpp).
 #pragma once
 
 #include <algorithm>
@@ -30,6 +31,44 @@ inline int window_ring_slots(int64_t window, int64_t sink, int rows_cap, int wid
 // [p - window, p - 1] and writes p - 1): the same floor.
 inline int64_t window_ring_floor(int64_t ring_hi, int ring, int sink, int64_t window) {
   return ring_hi - (ring - sink) + window - 1;
+}
+
+// What a checkpoint at `pos` keeps of a ring, by position: the sink's positions [0, sink_n), then the `window` before
+// pos, [lo, lo + n).  The rows from pos on read no other (window_ring_floor: a sliding-window layer's row at p reads
+// [p - window + 1, p]; the MTP layer's draft step at p its sink and [p - window, p - 1]), a restore clears the rounds
+// a rewind could go back to, and a checkpoint inside a pass (prefill_snapshot's) still finds these in the ring
+// (flyx_seq::ring_snap_cap), while the slots before them the pass's end may have overwritten.
+struct WindowKeep {
+  int sink_n = 0, lo = 0, n = 0;
+  int rows() const { return sink_n + n; }
+};
+inline WindowKeep window_ring_keep(int pos, int sink, int64_t window) {
+  WindowKeep k;
+  k.sink_n = std::clamp(pos, 0, std::max(sink, 0));
+  k.lo = int(std::max<int64_t>(std::max(sink, 0), pos - window));
+  k.n = std::max(0, pos - k.lo);
+  return k;
+}
+// The most rows a checkpoint keeps of a ring: what its slot in host memory holds of the cache.
+inline int window_ring_keep_rows(int ring, int sink, int64_t window) {
+  return int(std::min<int64_t>(ring, std::max(sink, 0) + window));
+}
+
+// The slots of a ring that hold positions [lo, lo + n) past its sink (KvRef::slot_of), n no more than the ring's
+// slots past the sink: one run of slots, or two where the positions wrap.
+struct RingRuns {
+  int slot[2] = {0, 0}, n[2] = {0, 0};
+};
+inline RingRuns window_ring_runs(int lo, int n, int ring, int sink) {
+  RingRuns r;
+  const int span = ring - sink;
+  if (n <= 0 || span <= 0) return r;
+  const int off = (lo - sink) % span;
+  r.slot[0] = sink + off;
+  r.n[0] = std::min(n, span - off);
+  r.slot[1] = sink;
+  r.n[1] = n - r.n[0];
+  return r;
 }
 
 }  // namespace flyx::cuda
