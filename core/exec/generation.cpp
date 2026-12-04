@@ -158,6 +158,9 @@ bool Generation::start() {
   const int max_ctx = e_->options().max_ctx;
   std::string why;
   if (!prompt_runs(*e_, prompt, &why)) return fail(why, false);
+  // A thinking budget of 0 in a GenerateRequest given to generate() directly (a chat Request's is refused by
+  // prepare_request, the request's fault, before it comes here): the first token, which the prompt's last pass
+  // chooses, is never the budget's to refuse.
   if (req_.thinking_budget == 0) return fail(kZeroThinkingBudget, false);
   if (s_->capacity() < request_capacity(*e_, req_)) return fail("request exceeds the allocated sequence capacity", false);
 

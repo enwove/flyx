@@ -327,6 +327,9 @@ bool prepare_request(Engine& e, const Session& s, const Request& rq, const Rende
   if (rq.chat && !rq.messages.empty() && rq.messages.back().role == "user" && !gen.checkpoints.empty())
     gen.keep_checkpoint = gen.checkpoints.back();
   if (!rq.chat || gen.prefill_only) return true;
+  // A thinking budget of 0: the request's fault, refused before anything is made ready, for every API's chat request
+  // (the server's, the C API's and the CLI's come this way) and whether the format has thinking markers or not.
+  // Generation::start refuses it in a GenerateRequest given to generate() without this step.
   if (rq.thinking_budget == 0) return out->invalid = true, *err = kZeroThinkingBudget, false;
 
   // A tool call required of a request with no function among its tools, or forced to a function not among them: the
