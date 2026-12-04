@@ -1261,6 +1261,61 @@ void aliased_cache(const fs::path& tmp) {
   set_env("HF_HUB_OFFLINE", "");
 }
 
+// ---- the room a fetch asks of the disk -------------------------------------------------------------------------
+// detail::has_room with the free space given: a partial file a fetch resumes counts what it holds on disk.  A fetch
+// cut short on a nearly full NTFS disk, whose partial file fetch_blob made its whole length (NTFS allocates all of
+// it), goes on: it was refused for want of the room its partial file had reserved.
+void fetch_room(const fs::path& tmp) {
+  using flyx::hub::detail::has_room;
+  set_env("HF_HUB_CACHE", from_path(tmp));  // the message names the cache
+  fs::create_directories(tmp / "blobs");
+  constexpr uint64_t kSize = 4u << 20;     // one piece
+  constexpr uint64_t kFree = 1u << 20;     // less than the file
+  const fs::path blob = tmp / "blobs" / std::string(64, 'a'), other = tmp / "blobs" / std::string(64, 'b');
+  const fs::path data = fs::path(blob).concat(".flyx-part"), map = fs::path(blob).concat(".flyx-part.map");
+  std::string err;
+  check(!has_room("acme/room", {{blob, kSize}}, kFree, &err) && err.find("needs 0.0") != std::string::npos,
+        "nothing of a file there: its length is needed (" + err + ")");
+  // Its bytes written (random: no file system compresses them away), its one piece not marked in yet.
+  std::mt19937 rng(5);
+  std::string bytes(kSize, '\0');
+  for (char& c : bytes) c = char(rng());
+  std::ofstream(data, std::ios::binary) << bytes;
+  std::ofstream(map, std::ios::binary).put(0);
+  err.clear();
+  check(has_room("acme/room", {{blob, kSize}}, kFree, &err),
+        "a partial file that holds its length on disk, no piece in: nothing more is needed (" + err + ")");
+  check(!has_room("acme/room", {{blob, kSize}, {other, kSize}}, kSize - 1, &err) &&
+            has_room("acme/room", {{blob, kSize}, {other, kSize}}, kSize, &err),
+        "  with another file to fetch: that one's length");
+  std::ofstream(map, std::ios::binary).put(0).put(0);  // a map of another length: started over, so nothing held
+  check(!has_room("acme/room", {{blob, kSize}}, kFree, &err),
+        "a partial file a fetch does not resume (its map of another length) counts for nothing");
+  // As fetch_blob makes it: its length set, nothing written.  On an ordinary NTFS file every cluster is allocated;
+  // a sparse file (POSIX's ftruncate) holds none yet, so its length is still needed.
+  fs::remove(data);
+  std::ofstream(map, std::ios::binary).put(0);
+  err.clear();
+  {
+    flyx::os::RandomAccessFile f;
+    check(f.open(from_path(data), kSize, &err), "a partial file made its length: " + err);
+  }
+  const uint64_t held = flyx::os::disk_bytes(from_path(data));
+#if defined(_WIN32)
+  if (held >= kSize)
+    check(has_room("acme/room", {{blob, kSize}}, kFree, &err),
+          "Windows: a partial file made its length holds it on disk: its fetch needs nothing more (" + err + ")");
+  else
+    std::printf("note: %s holds %llu of %llu bytes (a compressed or sparse folder): not the NTFS case\n",
+                from_path(data).c_str(), (unsigned long long)held, (unsigned long long)kSize);
+#else
+  if (held == 0)
+    check(!has_room("acme/room", {{blob, kSize}}, kFree, &err),
+          "a sparse partial file holding nothing yet: its length is still needed");
+#endif
+  set_env("HF_HUB_CACHE", "");
+}
+
 // ---- a fake Hub ------------------------------------------------------------------------------------------------
 struct FakeHub {
   const std::string commit = "0123456789abcdef0123456789abcdef01234567";
@@ -1282,6 +1337,8 @@ struct FakeHub {
   std::atomic<int> sig{0};             // the signature the last redirect carried
   std::atomic<bool> expire_first{false};  // signature 1 stops working after the first request
   std::atomic<bool> saw_auth{false};      // whether any request carried an Authorization header
+  std::atomic<bool> no_ranges{false};     // the storage answers every request with the whole file (200)
+  std::atomic<uint64_t> most_sent{0};     // ... and the most bytes of one such answer that went out
 
   FakeHub() {
     std::mt19937 rng(11);
@@ -1384,6 +1441,17 @@ struct FakeHub {
       unsigned long long a = 0, b = it->second.size() - 1;
       if (std::sscanf(q.get_header_value("Range").c_str(), "bytes=%llu-%llu", &a, &b) != 2) a = 0, b = it->second.size() - 1;
       if (expire_first && q.get_param_value("sig") == "1" && !(a == 0 && b == 0)) return void(res.status = 403);
+      if (no_ranges) {  // a mirror that does not serve ranges: the whole file (200), a MB at a time while it is read
+        const_cast<httplib::Request&>(q).ranges.clear();  // else httplib answers with the range (206)
+        const std::string& body = it->second;
+        return res.set_content_provider(body.size(), "application/octet-stream",
+                                        [this, &body](size_t offset, size_t length, httplib::DataSink& sink) {
+          const size_t n = std::min<size_t>(length, 1u << 20);
+          if (!sink.write(body.data() + offset, n)) return false;
+          for (uint64_t most = most_sent; most < offset + n && !most_sent.compare_exchange_weak(most, offset + n);) {}
+          return true;
+        });
+      }
       if (fail_late && a >= (32u << 20)) {  // after the first piece is under way
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
         return void(res.status = 404);
@@ -1707,6 +1775,22 @@ void fetching(const fs::path& tmp) {
   check(!fs::exists(fs::path(tmp / "c" / "models--acme--tiny-GGUF" / "blobs" /
                              (sha(hub.files["tiny-Q4_K_M.gguf"], true) + ".flyx-part"))),
         "  and what came is deleted");
+  {  // A mirror that answers a range with the whole file: refused at once, none of its answers read through
+    hub.no_ranges = true;
+    ok = fetch_q4(from_path(tmp / "no-ranges"), &path, &err);
+    const uint64_t whole = hub.files["tiny-Q4_K_M.gguf"].size();
+    check(!ok && err.find("does not serve ranges") != std::string::npos && hub.most_sent < whole,
+          "a server that ignores ranges: refused, no answer read whole (" + err + "; " +
+              std::to_string(hub.most_sent.load()) + " of " + std::to_string(whole) + " bytes went out at most)");
+    flyx::hub::Repo request;
+    request.id = "acme/tiny-GGUF";
+    request.commit = hub.commit;
+    const std::string mtp = "MTP/mtp-tiny-Q4_0.gguf";
+    check(flyx::hub::fetch(request, {file(mtp, hub.files[mtp].size(), sha(hub.files[mtp], true))}, &paths, nullptr,
+                           nullptr, &err) && read_all(to_path(paths[0])) == hub.files[mtp],
+          "  a file of one piece still comes from it whole (" + err + ")");
+    hub.no_ranges = false;
+  }
   hub.sig = 0;
   hub.expire_first = true;
   ok = fetch_q4(from_path(tmp / "d"), &path, &err);
@@ -1844,6 +1928,7 @@ int main(int argc, char** argv) {
   cached_allow_path_guard();
   secondary_cache_policy_and_traversal(tmp.path / "p");
   aliased_cache(tmp.path / "aliased");
+  fetch_room(tmp.path / "room");
 #if !defined(_WIN32)
   void* curl = dlopen("libcurl.so.4", RTLD_NOW);
   if (!curl) curl = dlopen("libcurl.4.dylib", RTLD_NOW);
