@@ -517,15 +517,59 @@ void test_request_cost_after_return() {
   CHECK(loan.go, "the measured wide passes fund a round-trip loan");
   if (!loan.go) return;
   const PlanPoint permanent{loan.experts, req.base_point.device_positions, 0, req.base_point.strata_from, loan.rows};
-  RequestSpan span{req.from, req.to, req.to + 128, req.base_chunk, 1, 1.0};
+  RequestSpan span{req.from, req.to, req.to + 1, req.base_chunk, 1, 1.0};
   const double move = loan_lend_ms(loan.lend_bytes, req.link) + loan.candidates.front().alloc_free_ms;
   CHECK(loan_request_ms(req, loan, span) == loan.loan_ms +
             request_cost(req.shape, req.base_point, span, req.link).decode_ms,
         "the restored split prices decode and both residency legs remain in the loan bill");
-  const double short_gap = loan_request_ms(req, loan, span) - measured_request_cost(req, permanent, span).total() - move;
+  const auto short_cost = measured_request_cost(req, permanent, span);
+  const double short_loan = loan_request_ms(req, loan, span);
   span.end += 32768;
-  const double long_gap = loan_request_ms(req, loan, span) - measured_request_cost(req, permanent, span).total() - move;
-  CHECK(short_gap > 0 && long_gap < 0, "a long reply can repay restoring residency where a short reply cannot");
+  const auto long_cost = measured_request_cost(req, permanent, span);
+  CHECK(short_cost && long_cost && short_loan > short_cost->total() + move &&
+            loan_request_ms(req, loan, span) < long_cost->total() + move,
+        "a long reply can repay restoring residency where a short reply cannot");
+}
+
+void test_long_prompt_host_reads() {
+  PassTimes times;
+  times.add({512, 97, 350}, true);
+  times.add({2048, 97, 470}, true);
+  times.add({4096, 97, 950}, true);
+  LoanRequest req;
+  req.shape.experts = 128;
+  req.shape.topk = 8;
+  req.shape.moe_visits = 24;
+  req.shape.expert_bytes = 2000;
+  req.shape.kv_bytes = 1000;
+  req.shape.copy_bytes = 40;
+  req.base_point = {97, 24576, 0, 65536, 512};
+  req.to = 128000;
+  req.base_chunk = 512;
+  req.max_rows = 4096;
+  req.host_free = 10'000'000;
+  req.link.bytes_per_ms = 1'000'000;
+  req.workspace.measured = true;
+  req.weights_at = [](int e) { return std::make_pair(1'000'000ull * e, 1'000'000ull * (128 - e)); };
+  req.workspace_at = [](int rows) { return 1000ull * rows; };
+  req.pass_times = &times;
+  const RequestSpan span{0, req.to, req.to + 128, req.base_chunk, 1, 1.0};
+  PlanPoint permanent = req.base_point;
+  permanent.experts = 89;
+  permanent.rows = 2048;
+  const auto loan = plan_prefill_loan(req);
+  const auto kept = measured_request_cost(req, permanent, span);
+  CHECK(loan.go && loan.rows == 4096 && kept && kept->total() > loan_request_ms(req, loan, span),
+        "comparable host reads favor a wide loan and restored decode at the same placement");
+
+  req.base_point.hosted = 8;
+  permanent.hosted = 3;
+  const auto fewer_copies = measured_request_cost(req, permanent, span);
+  const RequestCost baseline{loan.loan_ms, request_cost(req.shape, req.base_point, span, req.link).decode_ms};
+  CHECK(fewer_copies && judge_switch(baseline, *fewer_copies, 8'000'000, PageWay::shrink, 0, req.link, {}, false).go,
+        "avoiding hosted copies can still pay for a permanent move");
+  permanent.rows = 8192;
+  CHECK(!measured_request_cost(req, permanent, span), "a width without a measured upper bound cannot beat the loan");
 }
 
 }  // namespace
@@ -546,6 +590,7 @@ int main() {
   test_streamed_layers();
   test_max_rows_cap();
   test_request_cost_after_return();
+  test_long_prompt_host_reads();
   if (fails) {
     std::fprintf(stderr, "prefill_loan_test: %d failures\n", fails);
     return 1;

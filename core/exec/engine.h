@@ -677,7 +677,7 @@ class Engine {
   bool begin_prefill_loan_locked(Session& s, int from, int to, std::string* note);
   plan::LoanRequest prefill_loan_request(const plan::SessionPlan& session, int from, int to, int base_rows,
                                         int max_rows, plan::PassTimes* pass_times) const;
-  void note_weight_bytes(int experts, const flyx_memory_info& memory);
+  void note_weight_bytes(int experts, uint64_t bytes);
   uint64_t shrink_bytes(int from, int to, uint64_t estimate) const;
   uint64_t prefill_loan_host_room() const;
   // The text timed prompt passes read (the pass compute probe's and time_loan_passes'), its tokens repeated to `n`.

@@ -5495,7 +5495,7 @@ void Engine::setup_request_plans(const plan::KvTiers& tiers, int resident_expert
   flyx_memory_info held{};
   api_->memory(bm_, &held);
   dyn_.weights_at_load = held.weights;
-  note_weight_bytes(dyn_.experts, held);
+  note_weight_bytes(dyn_.experts, held.weights);
   dyn_.lease_at_load = budget_.weights.bytes();
   dyn_.workspace_at_load = budget_.workspace.bytes();
   dyn_.room_at_load = budget_.sessions_room;

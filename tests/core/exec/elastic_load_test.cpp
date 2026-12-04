@@ -4176,6 +4176,45 @@ void request_loan_admission(const std::string& model, flyx_backend_api* delegate
       check(edited && loaded && std::count(g_pass_rows.begin(), g_pass_rows.end(), 8192) > 0,
             "a cache with an impossible workspace size is discarded and reprobed");
     }
+
+    // The seed only sees the first expert's page plateau. The wider scratch pass measures a deeper split
+    // that frees memory. Its fit must survive replay of the ladder even when that pass is never rerun.
+    const auto old_rate = delegated->link_rate;
+    delegated->link_rate = hook_link_rate;
+    std::pair<int, int> fresh_plan;
+    auto measured_loan = [&](bool warm) {
+      setup();
+      g_max_prefill_rows = 2048;
+      g_temp_row_bytes = 384ull << 10;
+      g_first_shrink_plateau = g_expert_bytes;
+      g_link_rate_bytes_per_ms = 16e6;
+      Engine engine;
+      if (!engine.load(model, eo, &err, 2)) return check(false, "cached loan split: " + err);
+      const bool timed = std::find(g_pass_rows.begin(), g_pass_rows.end(), 2048) != g_pass_rows.end();
+      check(timed != warm, "only the fresh load times the wider temporary pass");
+      Session owner(&engine);
+      if (!owner.init(&err)) return check(false, "cached loan split session: " + err);
+      constexpr uint64_t headroom = 120ull << 20;
+      const uint64_t free = engine.ledger().available();
+      if (free <= headroom) return check(false, "cached loan split needs VRAM slack");
+      auto fill = engine.ledger().reserve("test", "other allocations", free - headroom, &err);
+      if (!fill) return check(false, "cached loan split reserve: " + err);
+      engine.generation_began();
+      bool loaned = false;
+      const auto rc = engine.open_request(owner, 0, 4096, true, &loaned, &err);
+      const auto chosen = std::pair{engine.active_prefill_chunk(owner), int(g_used_experts) - 1};
+      check(rc == 0 && loaned && chosen.first >= 1024 && chosen.second < 3,
+            "the measured deeper split fits a loan (" + err + ")");
+      if (warm)
+        check(chosen == fresh_plan, "replaying the ladder preserves the fresh loan's split and width");
+      else
+        fresh_plan = chosen;
+      engine.end_prefill_loan(owner, false);
+      engine.generation_ended();
+    };
+    measured_loan(false);
+    measured_loan(true);
+    delegated->link_rate = old_rate;
     set_profile_dir(old_dir);
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
@@ -4322,13 +4361,16 @@ void request_live_reserve(const std::string& model) {
 // on the GPU), so the full-context sessions a wider pass leaves room for are the load's, at the load's placement.
 // Measured by the candidate's own placement, no pass wider than the load's ever fit (NVFP4 at --ctx 1048576 prefilled
 // a 512K-token document in 256-row passes, every wider width refused down to 8 experts a layer).
-void request_widths_long(const std::string& model, bool short_shrink = false) {
+void request_widths_long(const std::string& model, bool short_shrink = false, int* residency_calls = nullptr) {
   reset_hooks();
   g_expert_caps = g_mapped_experts = g_split_memory = true;
   g_strata = true;  // seq_size reports the device's part of a layout (exact attention: no copy)
   g_model_experts = 5;
   g_allocator_experts = 4;
-  if (short_shrink) g_shrink_shortfall_per_expert = 240ull << 20;
+  if (short_shrink) {
+    g_shrink_shortfall_per_expert = 240ull << 20;
+    g_link_rate_bytes_per_ms = 16e6;
+  }
   g_target_bytes = 1ull << 30;
   g_expert_bytes = 256ull << 20;
   g_split_ws_per_row = 1ull << 20;
@@ -4355,6 +4397,7 @@ void request_widths_long(const std::string& model, bool short_shrink = false) {
   const int rows = e.prefill_chunk(), wider = 2 * rows;
   // No expert on the GPU gives back the room twice the passes take; every expert leaves none for them.
   const bool fits = e.plan_fits(s.plan(), 0, wider), refused = !e.plan_fits(s.plan(), 4, wider);
+  if (residency_calls) *residency_calls = g_residency_calls;
   if (short_shrink) {
     check(!fits, "the measured shrink frees too little memory for the wider passes");
     return;
@@ -4364,6 +4407,25 @@ void request_widths_long(const std::string& model, bool short_shrink = false) {
             "-row passes: " + std::to_string(wider) + "-row passes fit beside the load's full-context session at no " +
             "expert on the GPU (" + (fits ? "fit" : "refused") + "), not at every expert (" +
             (refused ? "refused" : "fit") + ")");
+}
+
+void request_cached_shrink(const std::string& model, flyx_backend_api* delegated) {
+  const auto dir = std::filesystem::temp_directory_path() / ("flyx-shrink-cache-" + std::to_string(os::process_id()));
+  std::filesystem::create_directories(dir);
+  const std::string old_dir = os::getenv_str(env::kStrataProfileDir);
+  const auto old_rate = delegated->link_rate;
+  set_profile_dir(dir.string());
+  delegated->link_rate = hook_link_rate;
+  const ScopedFakeClock clock;
+  int fresh_calls = 0, warm_calls = 0;
+  request_widths_long(model, true, &fresh_calls);
+  request_widths_long(model, true, &warm_calls);
+  check(warm_calls > 0 && warm_calls < fresh_calls,
+        "a warm load keeps the measured shrink decision without another residency seed");
+  delegated->link_rate = old_rate;
+  set_profile_dir(old_dir);
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
 }
 
 // After a request's plan moved, or a move was undone, the next request is admitted at once: admission sizes a new or
@@ -6979,7 +7041,7 @@ int main(int argc, char** argv) {
     request_plans(model, &delegated);
     request_widths(model, &delegated);
     request_widths_long(model);
-    request_widths_long(model, true);
+    request_cached_shrink(model, &delegated);
     request_admission(model, &delegated);
     request_session_bills(model, &delegated);
     request_loan_admission(model, &delegated);

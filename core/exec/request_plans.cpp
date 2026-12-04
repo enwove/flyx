@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -49,7 +50,8 @@ constexpr size_t kRecentMoves = 8;      // the moves' measurements a move's pric
 // The load's pass probe's measurements (Engine::time_loan_passes), kept between loads of a configuration in the strata
 // profile cache's directory as the pass compute probe's are: a file a configuration, named by its key's hash, holding
 // the key, then a line a timed pass ("pass rows experts ms") and one a temporary plan ("ws rows bytes alloc_ms
-// free_ms"), followed by the available headroom if the next width ran out of room, and an end marker.
+// free_ms"), the measured device weights at the splits it visited, the available headroom if the next width ran
+// out of room, and an end marker.
 // An invalid record is probed again. A valid prefix is extended when another device piece fits.
 struct LoanProbeRecord {
   struct Workspace {
@@ -59,6 +61,7 @@ struct LoanProbeRecord {
   };
   std::vector<plan::PassSample> passes;
   std::vector<Workspace> workspaces;
+  std::map<int, uint64_t> weights;
   std::optional<uint64_t> oom_headroom;
 };
 constexpr size_t kMaxLoanProbeLines = 64;  // a ladder doubles from the load's pass: tens of widths at most
@@ -128,6 +131,12 @@ std::optional<LoanProbeRecord> read_loan_probe(const std::string& dir, const std
           !loan_probe_ms(w.alloc_ms) || !loan_probe_ms(w.free_ms))
         return std::nullopt;
       out.workspaces.push_back(w);
+    } else if (kind == "weights") {
+      int experts = 0;
+      uint64_t bytes = 0;
+      if (!(ls >> experts >> bytes) || (ls >> extra) || experts < 0 || experts >= load_experts || bytes == 0 ||
+          !loan_probe_workspace(bytes, device_bytes) || !out.weights.emplace(experts, bytes).second)
+        return std::nullopt;
     } else if (kind == "oom") {
       uint64_t bytes = 0;
       if (out.oom_headroom || !(ls >> bytes) || (ls >> extra) || !loan_probe_workspace(bytes, device_bytes))
@@ -146,7 +155,7 @@ std::optional<LoanProbeRecord> read_loan_probe(const std::string& dir, const std
 void write_loan_probe(const std::string& dir, const std::string& key, const LoanProbeRecord& r,
                       uint64_t device_bytes) {
   if (dir.empty() || key.empty() || r.passes.empty() ||
-      r.passes.size() + r.workspaces.size() + r.oom_headroom.has_value() > kMaxLoanProbeLines)
+      r.passes.size() + r.workspaces.size() + r.weights.size() + r.oom_headroom.has_value() > kMaxLoanProbeLines)
     return;
   std::string body = key + "\n";
   char buf[160];
@@ -162,6 +171,10 @@ void write_loan_probe(const std::string& dir, const std::string& key, const Loan
                   w.alloc_ms, w.free_ms);
     body += buf;
   }
+  for (const auto& [experts, bytes] : r.weights) {
+    if (!loan_probe_workspace(bytes, device_bytes)) return;
+    body += "weights " + std::to_string(experts) + " " + std::to_string(bytes) + "\n";
+  }
   if (r.oom_headroom) {
     if (!loan_probe_workspace(*r.oom_headroom, device_bytes)) return;
     body += "oom " + std::to_string(*r.oom_headroom) + "\n";
@@ -172,6 +185,10 @@ void write_loan_probe(const std::string& dir, const std::string& key, const Loan
 
 struct ResidencyRates {
   plan::PageRate shrink, grow;
+};
+
+struct ResidencySizes {
+  uint64_t away = 0, home = 0;
 };
 
 bool valid_page_rate(const plan::PageRate& r) {
@@ -199,16 +216,17 @@ void write_residency_rates(const std::string& path, const std::string& key, cons
   interfaces::write_file_atomic(os::to_path(path), key + line);
 }
 
-std::optional<uint64_t> read_residency_growth(const std::string& path, const std::string& key, uint64_t device_bytes) {
+std::optional<ResidencySizes> read_residency_sizes(const std::string& path, const std::string& key, uint64_t home_bytes,
+                                                   uint64_t device_bytes) {
   const auto text = interfaces::read_small_file(os::to_path(path), kMaxLoanProbeFileBytes);
   if (!text) return std::nullopt;
   std::istringstream in(*text);
   std::string header, end, extra;
-  uint64_t growth = 0;
-  if (!std::getline(in, header) || header != key || !(in >> growth >> end) || end != "end" || (in >> extra) ||
-      growth > device_bytes)
+  ResidencySizes sizes;
+  if (!std::getline(in, header) || header != key || !(in >> sizes.away >> sizes.home >> end) || end != "end" ||
+      (in >> extra) || sizes.away == 0 || sizes.away > device_bytes || sizes.home == 0 || sizes.home != home_bytes)
     return std::nullopt;
-  return growth;
+  return sizes;
 }
 
 std::string plan_cache_machine(const flyx_device_info& device, const std::string& backend, const std::string& build) {
@@ -295,10 +313,10 @@ std::optional<std::pair<uint64_t, uint64_t>> Engine::plan_weights_at(int experts
   return w;
 }
 
-void Engine::note_weight_bytes(int experts, const flyx_memory_info& memory) {
-  if (!memory.weights || !plan_weights_at(experts)) return;
+void Engine::note_weight_bytes(int experts, uint64_t bytes) {
+  if (!bytes || !plan_weights_at(experts)) return;
   std::lock_guard<std::mutex> lock(plan_mu_);
-  dyn_.measured_weights[experts] = memory.weights;
+  dyn_.measured_weights[experts] = bytes;
 }
 
 uint64_t Engine::shrink_bytes(int from, int to, uint64_t estimate) const {
@@ -646,7 +664,12 @@ Engine::PlanEstimate Engine::plan_estimate(const PlanQuery& q, const plan::Sessi
     loan = plan::plan_prefill_loan(loan_request);
   }
   double best_score = loan.go ? plan::loan_request_ms(loan_request, loan, span) : best_ms;
-  if (loan.go) e.current_cost.prefill_ms = loan.loan_ms;
+  if (loan.go) {
+    e.current_cost.prefill_ms = loan.loan_ms;
+    if (opt_.verbose)
+      log::info("flyx: request plan loan at %d rows, restoring %d experts: %.1f ms (prefill and return %.1f, decode %.1f)",
+                loan.rows, experts, best_score, loan.loan_ms, e.current_cost.decode_ms);
+  }
   bool keep_loan = loan.go;
   const auto from = plan_weights_at(experts);
   const std::vector<int> widths = plan_widths();
@@ -685,25 +708,30 @@ Engine::PlanEstimate Engine::plan_estimate(const PlanQuery& q, const plan::Sessi
           if (opt_.verbose) log::info("flyx: request plan candidate %s: undone from here before", plan_text(p).c_str());
           continue;
         }
+        if (n == experts && rows == prefill_chunk_) best_room = room_left;
         const auto modeled = plan::request_cost(shape, p, span, link);
         const double ms = modeled.total();
         auto candidate_cost = modeled;
         double score = ms;
         if (loan.go) {
+          // The loan is the executable baseline at this placement. Compare both alternatives with the same
+          // overlap bound, including the host reads after the first timed pass.
+          if (!moves) continue;
+          const auto measured = plan::measured_request_cost(loan_request, p, span);
+          if (!measured) continue;
+          candidate_cost = *measured;
           const auto to = plan_weights_at(n);
           const uint64_t pages = from && to ? std::max(from->first, to->first) - std::min(from->first, to->first) : 0;
           const bool in_place = p.device_positions == now.device_positions && p.hosted == now.hosted &&
                                 rows <= seq_rows;
           const uint64_t state = in_place ? 0 : uint64_t(span.reused) * shape.kv_bytes;
           const auto move_link = priced_move(link, rows != prefill_chunk_, in_place);
-          const double move = moves ? plan::switch_ms(pages, move_link, plan::page_way(experts, n), state) : 0;
-          candidate_cost = plan::measured_request_cost(loan_request, p, span);
+          const double move = plan::switch_ms(pages, move_link, plan::page_way(experts, n), state);
           score = candidate_cost.total() + move;
         }
         if (opt_.verbose)
           log::info("flyx: request plan candidate %s%s: %.1f ms (best %.1f ms)", plan_text(p).c_str(),
                     keep ? ", in place" : "", score, best_score);
-        if (n == experts && rows == prefill_chunk_) best_room = room_left;
         const bool tie = score <= best_score * (1.0 + plan::kJointTie);
         if (score < best_score * (1.0 - plan::kJointTie) ||
             (!keep_loan && tie && (n > best || (n == best && rows == prefill_chunk_ && best_rows != prefill_chunk_)))) {
@@ -874,7 +902,7 @@ bool Engine::plan_seed_link(int seed_step, uint64_t granularity, const flyx_open
   const int other = e > 0 ? std::max(0, e - std::max(1, seed_step)) : std::min(dyn_.high, std::max(1, seed_step));
   std::string key, path, growth_key, growth_path;
   std::optional<ResidencyRates> cached;
-  std::optional<uint64_t> cached_growth;
+  std::optional<ResidencySizes> cached_sizes;
   if (interfaces::strata_cache_enabled(profile_dir, opened.options) && std::isfinite(dyn_.link.bytes_per_ms) &&
       dyn_.link.bytes_per_ms > 0) {
     flyx_device_stats stats{};
@@ -890,20 +918,29 @@ bool Engine::plan_seed_link(int seed_step, uint64_t granularity, const flyx_open
           "|os " + key_field(os::os_release()) + "|paged " + std::to_string(os::gpu_memory_paged());
     path = plan_cache_path(profile_dir, "residency-seed", key);
     cached = read_residency_rates(path, key);
-    growth_key = key + "|growth files " + std::to_string(files_id_) + " " + std::to_string(e) + " " +
+    growth_key = key + "|growth 2 files " + std::to_string(files_id_) + " " + std::to_string(e) + " " +
                  std::to_string(other) + "|dense " + std::to_string(opened.gpu_layers_plus_one) +
                  "|opts " + key_field(interfaces::backend_opt_strip(opened.options, "strata_from"));
     growth_path = plan_cache_path(profile_dir, "residency-growth", growth_key);
-    cached_growth = read_residency_growth(growth_path, growth_key, device_.mem_total);
+    cached_sizes = read_residency_sizes(growth_path, growth_key, dyn_.weights_at_load, device_.mem_total);
   }
+  auto record_sizes = [&](ResidencySizes sizes) {
+    note_weight_bytes(other, sizes.away);
+    note_weight_bytes(e, sizes.home);
+    const auto lo = plan_weights_at(std::min(e, other)), hi = plan_weights_at(std::max(e, other));
+    if (!lo || !hi || hi->first < lo->first) return;
+    const uint64_t a = e > other ? sizes.home : sizes.away, b = e > other ? sizes.away : sizes.home;
+    const uint64_t took = a - std::min(a, b);
+    dyn_.overshoot = took - std::min(took, hi->first - lo->first);
+  };
   double seed_ms = 0;
   if (cached) {
     dyn_.link.shrink = cached->shrink;
     dyn_.link.grow = cached->grow;
   }
-  if (cached_growth) dyn_.overshoot = *cached_growth;
-  // A machine's move rates can be shared. The weight-estimate error needs the local model's split.
-  if ((!cached || !cached_growth) && e >= 0 && other >= 0 && other <= dyn_.high && other != e) {
+  if (cached_sizes) record_sizes(*cached_sizes);
+  // A machine's move rates can be shared. Actual weights at the two splits belong to the model's placement.
+  if ((!cached || !cached_sizes) && e >= 0 && other >= 0 && other <= dyn_.high && other != e) {
     flyx_residency_cost down{}, up{};
     const double t_d0 = os::now_ms();
     const int rd = api_->set_expert_residency(bm_, other, &down);
@@ -930,17 +967,12 @@ bool Engine::plan_seed_link(int seed_step, uint64_t granularity, const flyx_open
       if (err) *err = "the residency seed did not come back to the load's split";
       return false;
     }
-    if (sized_away && api_->memory(bm_, &home) == 0) {
-      note_weight_bytes(other, away);
-      note_weight_bytes(e, home);
-      const auto lo = plan_weights_at(std::min(e, other)), hi = plan_weights_at(std::max(e, other));
-      if (lo && hi && hi->first >= lo->first) {
-        const uint64_t a = e > other ? home.weights : away.weights, b = e > other ? away.weights : home.weights;
-        const uint64_t took = a - std::min(a, b);
-        dyn_.overshoot = took - std::min(took, hi->first - lo->first);
-        if (!growth_path.empty())
-          interfaces::write_file_atomic(os::to_path(growth_path),
-                                        growth_key + "\n" + std::to_string(dyn_.overshoot) + "\nend\n");
+    if (sized_away && away.weights && api_->memory(bm_, &home) == 0 && home.weights) {
+      record_sizes({away.weights, home.weights});
+      if (!growth_path.empty() && home.weights == dyn_.weights_at_load) {
+        const std::string body = growth_key + "\n" + std::to_string(away.weights) + " " +
+                                 std::to_string(home.weights) + "\nend\n";
+        interfaces::write_file_atomic(os::to_path(growth_path), body);
       }
     }
     if (rd == 0 && !cached) {
@@ -1182,7 +1214,7 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
     if (rc == 0) {
       flyx_memory_info m{};
       api_->memory(bm_, &m);
-      note_weight_bytes(target.experts, m);
+      note_weight_bytes(target.experts, m.weights);
       const auto from = plan_weights_at(before_experts), to = plan_weights_at(target.experts);
       if (from && to && m.weights > weights_before && to->first > from->first) {
         const uint64_t took = m.weights - weights_before, est = to->first - from->first;
@@ -1619,10 +1651,10 @@ bool Engine::begin_prefill_loan_locked(Session& s, int from, int to, std::string
       if (after.weights != before.weights) plan_follow_weights(after.weights, nullptr);
       if (rc == 0) {
         if (loan_.split_known) {
-          note_weight_bytes(cur_experts, before);
+          note_weight_bytes(cur_experts, before.weights);
           note_page_price(cur_experts, cand.experts, cost.ms);
         }
-        note_weight_bytes(cand.experts, after);
+        note_weight_bytes(cand.experts, after.weights);
         cur_experts = cand.experts;
         loan_.split_known = true;
       } else {
@@ -1960,10 +1992,10 @@ bool Engine::time_loan_passes(const flyx_open_options& opened) {
   const std::string profile_dir = os::strata_profile_dir();
   const std::string cache_dir = interfaces::strata_cache_enabled(profile_dir, opened_text) ? profile_dir : std::string();
   const std::string cache_key =
-      "flyx loan passes 5|files " + std::to_string(files_id_) +
+      "flyx loan passes 6|files " + std::to_string(files_id_) +
       plan_cache_machine(device_, backend_name_, backend_build_) +
       "|kv " + std::to_string(opened.kv_fp8) + "|placement " +
-      std::to_string(load_experts) + " " +
+      std::to_string(load_experts) + " " + std::to_string(dyn_.weights_at_load) + " " +
       std::to_string(opened.gpu_layers_plus_one) + " " + std::to_string(opened.ple_placement) + " " +
       std::to_string(opened.ple_hot_bytes) + "|act " + key_field(opt_.activations) + "|drafter " + key_field(opt_.drafter) +
       " " + std::to_string(opened.draft_weights) + " " + key_field(active_draft_weights_) + "|passes " +
@@ -1982,6 +2014,7 @@ bool Engine::time_loan_passes(const flyx_open_options& opened) {
   LoanProbeRecord record;
   if (auto cached = read_loan_probe(cache_dir, cache_key, base, probe_rows, load_experts, max_workspace,
                                     device_.mem_total)) {
+    for (const auto& [experts, bytes] : cached->weights) note_weight_bytes(experts, bytes);
     {
       std::lock_guard<std::mutex> lock(plan_mu_);
       for (const auto& p : cached->passes) {
@@ -2094,8 +2127,10 @@ bool Engine::time_loan_passes(const flyx_open_options& opened) {
         api_->memory(bm_, &after);
         if (after.weights != before.weights) plan_follow_weights(after.weights, nullptr);
         if (rc == 0) {
-          note_weight_bytes(want, after);
-          note_weight_bytes(previous, before);
+          note_weight_bytes(want, after.weights);
+          note_weight_bytes(previous, before.weights);
+          if (want < load_experts && after.weights) record.weights[want] = after.weights;
+          if (previous < load_experts && before.weights) record.weights[previous] = before.weights;
         }
         if (rc != 0) {
           stopped = std::to_string(rows) + " rows: " + why("the lend was refused");
