@@ -870,11 +870,13 @@ __global__ void __launch_bounds__(kLoopGateThreads) k_loop_gate(LoopGates G, int
   else loop_gate_block<NR, NO>(g, g.down.f32, vec8, H, rank, rows, raw, c);
 }
 
-// Fast path for rank % 8 == 0 && rank <= 128 (Inkling-2 rank = 64): precompute normalized gates s_gi[NR][rank] once
-// per block in shared memory (only 2*NR rsqrtf calls per block), then 8 lanes per output channel h (32 channels per
-// 256-thread block) read 8 weights per lane (uint4 for bf16 / 2x float4 for f32) in identical order: a lane's one or
-// two chunks of each weight row, asked for before the wait.
-constexpr int kLoopApplyAhead = 2;  // rank <= 128: 16 chunks of 8, a lane every eighth
+// Fast path for rank % 8 == 0 && rank <= kLoopApplyMaxRank (Inkling-2 rank = 64): precompute normalized gates
+// s_gi[NR][rank] once per block in shared memory (only 2*NR rsqrtf calls per block), then 8 lanes per output channel h
+// (32 channels per 256-thread block) read 8 weights per lane (uint4 for bf16 / 2x float4 for f32) in identical order:
+// a lane's one or two chunks of each weight row, asked for before the wait.
+constexpr int kLoopApplyMaxRank = 128;  // 16 chunks of 8, a lane every eighth: kLoopApplyAhead of them
+constexpr int kLoopApplyAhead = 2;
+static_assert(8 * 8 * kLoopApplyAhead >= kLoopApplyMaxRank, "a lane asks for every chunk it sums");
 template <int NR, class WG, class WF>
 __device__ __forceinline__ void loop_apply_block(const LoopGate& g, const WG* gain, const WF* forget, int H, int rank,
                                                  int rows, const float* raw, int c) {
@@ -897,7 +899,7 @@ __device__ __forceinline__ void loop_apply_block(const LoopGate& g, const WG* ga
   pdl_wait();  // raw: the gate's kernel; cur and msg: the kernels before it
   const size_t stride = loop_row_floats(rank);
   __shared__ float s_inv[2 * NR];
-  __shared__ float s_gi[NR][128];
+  __shared__ float s_gi[NR][kLoopApplyMaxRank];
   if (tid < 2 * NR) {
     const int j = tid >> 1, half = tid & 1;
     const float* rptr = raw + (size_t(c) * rows + min(r0 + j, rows - 1)) * stride;
@@ -968,7 +970,8 @@ __global__ void __launch_bounds__(kLoopApplyBlock)
   }
 }
 
-// General fallback for arbitrary rank (not a multiple of 8 or > 128): one warp per output h, still caching inv scales.
+// General fallback for arbitrary rank (not a multiple of 8 or > kLoopApplyMaxRank): one warp per output h, still
+// caching inv scales.
 template <int NR>
 __global__ void __launch_bounds__(kLoopApplyBlock)
     k_loop_apply(LoopGates G, int H, int rank, int rows, const float* raw) {
@@ -5622,7 +5625,7 @@ void loop_control(const LoopGate* g, int n, int rows, int H, int rank, float* sc
   if (n < 1 || n > kLoopGates) throw std::invalid_argument("loop_control: 1 to kLoopGates controllers");
   if (rows <= 0 || H <= 0 || rank <= 0) return;
   LoopGates G{};
-  bool apply_vec8 = (rank & 7) == 0 && rank <= 128, down_f32 = false;
+  bool apply_vec8 = (rank & 7) == 0 && rank <= kLoopApplyMaxRank, down_f32 = false;
   for (int c = 0; c < n; ++c) {
     G.g[c] = g[c];
     down_f32 = down_f32 || !g[c].down.b16;
