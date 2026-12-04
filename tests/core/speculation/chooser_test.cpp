@@ -410,6 +410,48 @@ int main() {
     check(!after.lookup && after.drafter == 0 && c.in_flight_limit() == 2,
           "  once it kept nothing the drafter's rounds give more: no lookup through the repeat");
   }
+  // The chance a lookup draft is kept is the engine's: a reply starts from what the replies before it showed.  A
+  // lookup round a little dearer than the drafter's: a session's first reply takes a second one after its probe kept
+  // nothing (its own prior still expects a copy); the next session's reply, after the engine's two that kept nothing,
+  // takes its probe only.
+  {
+    const std::vector<int> widths = {0, 3}, drafters = {-1, 0};
+    const std::vector<double> cost = {8.0, 16.0};
+    const std::vector<int> lookup_w = {15};
+    const std::vector<double> lookup_ms = {32.0};
+    SharedTokens engine;
+    engine.resize(widths.size());
+    // Lookup rounds taken over a reply whose repeats all fail: its drafter's rounds keep all their drafts.
+    auto reply = [&](RoundChooser& c) {
+      c.begin(true);
+      std::vector<int32_t> u = passage;
+      append(&u, filler);
+      int looked = 0;
+      for (int32_t k = 0; k < 160; ++k) {
+        if (k % 8 == 0) append(&u, passage, 0, 8);  // the passage starts again
+        const RoundChoice r = c.next(u, 0);
+        if (r.lookup) {
+          ++looked;
+          u.push_back(9000 + k);  // its first draft rejected
+          c.result(r, true, 0, u, 0, true);
+          continue;
+        }
+        append(&u, range(10000 + 8 * k, r.width + 1));
+        c.result(r, true, r.width, u, 0, true);
+      }
+      return looked;
+    };
+    RoundChooser first, second, alone;
+    first.configure(&widths, &drafters, &cost, &lookup_w, nullptr, &lookup_ms, nullptr, nullptr, 0, &engine);
+    second.configure(&widths, &drafters, &cost, &lookup_w, nullptr, &lookup_ms, nullptr, nullptr, 0, &engine);
+    alone.configure(&widths, &drafters, &cost, &lookup_w, nullptr, &lookup_ms);
+    const int first_looked = reply(first), second_looked = reply(second), alone_looked = reply(alone);
+    check(first_looked == 2 && alone_looked == 2,
+          "a reply from the prior: its probe and one more lookup round (" + std::to_string(first_looked) + ", " +
+              std::to_string(alone_looked) + ")");
+    check(second_looked == 1, "a reply after the engine's failed lookup rounds: its probe only (" +
+                                  std::to_string(second_looked) + ")");
+  }
 
   // Multi-width lookup ({3, 7, 15}): solo long match picks 15 and offers {3, 7, 15} as candidates;
   // shorter match (8 tokens) picks 7 instead of falling back; 3/3 accepted on lookup 3 does not rest,
