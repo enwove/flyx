@@ -7,6 +7,7 @@
 #include <stdexcept>
 #include <tuple>
 #include "backends/cuda/kernels/block_layout.h"
+#include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/moe_blocks_ops.h"
 
 #include "backends/cuda/loader/exact_bf16.h"
@@ -479,6 +480,11 @@ __global__ void k_rows_late(float* dst, const float* src, size_t n, int spins) {
   for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x)
     dst[i] = src[i];
 }
+// A dependent that reads before it waits: whether dst's first value was still the poison.
+__global__ void k_reads_unwaited(const float* dst, int* saw) {
+  if (blockIdx.x == 0 && threadIdx.x == 0) *saw = __float_as_uint(dst[0]) == 0xffffffffu;
+}
+
 // The stream of the checks on rows written late: one of its own, as a session's rounds have.
 cudaStream_t late_stream() {
   static cudaStream_t st = nullptr;
@@ -502,9 +508,40 @@ void rows_late(float* dst, const float* src, size_t n, int spins = 400000) {
   CK(cudaDeviceSynchronize());
   k_rows_late<<<32, 256, 0, late_stream()>>>(dst, src, n, spins);
 }
-void test_compact_loop_control() {
-  const int rows = 16, H = 259, rank = 35;
+// Whether a dependent launched after rows_late starts before the rows are written: so on sm_90 and later, where the
+// checks on rows written late then tell a kernel that reads them before it waits; never before sm_90, where every
+// launch is an ordinary one.  (Three tries, the rows written ten times later in each: the first launch of a kernel
+// loads it, and a busy host may launch the dependent late.)
+void expect_dependents_start_early() {
+  float* dst = dev<float>(64);
+  float* src = dev<float>(64);
+  int* saw = dev<int>(1);
+  bool early = false;
+  for (int spins : {400000, 4000000, 40000000}) {
+    rows_late(dst, src, 64, spins);
+    launch_dependent_if(true, k_reads_unwaited, dim3(1), dim3(32), 0, late_stream(), dst, saw);
+    early = down_i(saw, 1)[0] != 0;
+    if (early || !sm90_or_newer()) break;
+  }
+  const bool ok = early == sm90_or_newer();
+  std::printf("  %-4s %-48s\n", ok ? "ok" : "FAIL",
+              sm90_or_newer() ? "a dependent starts before the kernel before it has written its rows"
+                              : "before sm_90 no launch starts before the kernel before it ends");
+  if (!ok) ++g_fail;
+  cudaFree(dst);
+  cudaFree(src);
+  cudaFree(saw);
+}
+
+// The controllers' three matrices in bf16 against the same values in float32, bit for bit: 1 to 16 rows (a block's 1,
+// 2 and 4, full and not), a gate block of 1, 2 and 4 outputs, ordinary launches and programmatic dependents, every
+// launch into poisoned sums and outputs; then each controller of three with a different one of its matrices in
+// float32.  H and rank off 8 take the single loads, multiples of 8 the 8-element ones (H = 4096: a thread's chunks past
+// those it asks for at once).
+void test_compact_loop_control(int H, int rank) {
+  const int rows = 16;
   seed("inkling2_compact_loop_control", rows, H, rank);
+  const std::string shape = " H=" + std::to_string(H) + " rank=" + std::to_string(rank);
   const auto cur = randf(size_t(rows) * H, 1.0), msg = randf(cur.size(), 0.5);
   ExactTestMatrix wd(rank, 2 * H, 0.05), wg(H, rank, 0.1), wf(H, rank, 0.1);
   const Vec cur32(cur.begin(), cur.end()), msg32(msg.begin(), msg.end());
@@ -523,39 +560,68 @@ void test_compact_loop_control() {
   LoopGate batch = compact;
   batch.out += cur.size();
   loop_control(&batch, 1, rows, H, rank, gate_compact + gate_size, TL);
+  auto variant = [](int outs, bool pdl) {
+    return (outs ? ", " + std::to_string(outs) + " outputs a gate block" : std::string()) +
+           (pdl ? ", dependents" : "");
+  };
   for (int R : {1, 2, 3, 4, 5, 8, 16}) {
-    const std::string at = " R=" + std::to_string(R);
+    const std::string at = shape + " R=" + std::to_string(R);
     loop_control(&full, 1, R, H, rank, gate_full, TL);
-    CK(cudaMemset(gate_compact, 0xff, R * loop_row_floats(rank) * sizeof(float)));
-    CK(cudaMemset(out_compact, 0xff, size_t(R) * H * sizeof(float)));
-    loop_control(&compact, 1, R, H, rank, gate_compact, TL);
-    expect_device_bits("compact loop gate = f32" + at, gate_compact, gate_full, R * loop_row_floats(rank));
-    expect_device_bits("compact loop apply = f32" + at, out_compact, out_full, size_t(R) * H);
+    for (int outs : {0, 2, 4})
+      for (bool pdl : {false, true}) {
+        KernelOptions o = opts(TL);
+        o.loop_gate_outs = outs;
+        o.pdl = pdl;
+        Launch L = TL;
+        L.opt = &o;
+        CK(cudaMemset(gate_compact, 0xff, R * loop_row_floats(rank) * sizeof(float)));
+        CK(cudaMemset(out_compact, 0xff, size_t(R) * H * sizeof(float)));
+        loop_control(&compact, 1, R, H, rank, gate_compact, L);
+        expect_device_bits("compact loop gate = f32" + at + variant(outs, pdl), gate_compact, gate_full,
+                           R * loop_row_floats(rank));
+        expect_device_bits("compact loop apply = f32" + at + variant(outs, pdl), out_compact, out_full,
+                           size_t(R) * H);
+      }
     expect_device_bits("compact loop_control = 16-row prefix" + at, out_compact, batch.out, size_t(R) * H);
     expect("compact loop_control" + at, down(out_compact, size_t(R) * H), Vec(want.begin(), want.begin() + R * H),
            2e-5);
   }
 
   // Each controller keeps a different one of its three matrices in float32 in the same launch.
+  loop_control(&full, 1, rows, H, rank, gate_full, TL);
   LoopGate mixed[kLoopGates] = {compact, compact, compact};
   mixed[0].down = full.down;
   mixed[1].gain = full.gain;
   mixed[2].forget = full.forget;
   for (int c = 0; c < kLoopGates; ++c) mixed[c].out = out_compact + c * cur.size();
-  CK(cudaMemset(gate_compact, 0xff, kLoopGates * gate_size * sizeof(float)));
-  CK(cudaMemset(out_compact, 0xff, kLoopGates * cur.size() * sizeof(float)));
-  loop_control(mixed, kLoopGates, rows, H, rank, gate_compact, TL);
-  for (int c = 0; c < kLoopGates; ++c) {
-    const std::string at = " controller " + std::to_string(c);
-    expect_device_bits("mixed loop gate = f32" + at, gate_compact + c * gate_size, gate_full, gate_size);
-    expect_device_bits("mixed loop apply = f32" + at, mixed[c].out, out_full, cur.size());
-  }
+  for (int outs : {0, 4})
+    for (bool pdl : {false, true}) {
+      KernelOptions o = opts(TL);
+      o.loop_gate_outs = outs;
+      o.pdl = pdl;
+      Launch L = TL;
+      L.opt = &o;
+      CK(cudaMemset(gate_compact, 0xff, kLoopGates * gate_size * sizeof(float)));
+      CK(cudaMemset(out_compact, 0xff, kLoopGates * cur.size() * sizeof(float)));
+      loop_control(mixed, kLoopGates, rows, H, rank, gate_compact, L);
+      for (int c = 0; c < kLoopGates; ++c) {
+        const std::string at = shape + " controller " + std::to_string(c) + variant(outs, pdl);
+        expect_device_bits("mixed loop gate = f32" + at, gate_compact + c * gate_size, gate_full, gate_size);
+        expect_device_bits("mixed loop apply = f32" + at, mixed[c].out, out_full, cur.size());
+      }
+    }
   cudaFree(d_cur);
   cudaFree(d_msg);
   cudaFree(out_full);
   cudaFree(out_compact);
   cudaFree(gate_full);
   cudaFree(gate_compact);
+}
+
+void test_compact_loop_control() {
+  test_compact_loop_control(259, 35);
+  test_compact_loop_control(2304, 64);
+  test_compact_loop_control(4096, 16);
 }
 
 void test_compact_linear_f32() {
@@ -678,12 +744,15 @@ std::vector<float> host_loop_gate_row(const float* cur, const float* msg, const 
 
 void test_inkling2_loop_control() {
   std::printf("inkling2 loop_control\n");
+  expect_dependents_start_early();
   struct Shape {
     int R, H, rank;
   };
-  // (H = 4096: a thread's chunks past those it asks for at once; H = 30: no chunks of eight.)
+  // (H = 4096: a thread's chunks past those it asks for at once; H = 30: no chunks of eight; 2, 4 and 8 rows of the
+  // real model's shape: blocks of two rows and of four, full.)
   for (const Shape sh : {Shape{9, 256, 64}, Shape{3, 2304, 64}, Shape{20, 200, 12}, Shape{1, 2304, 64},
-                         Shape{16, 2304, 64}, Shape{5, 4096, 16}, Shape{6, 30, 3}}) {
+                         Shape{2, 2304, 64}, Shape{4, 2304, 64}, Shape{8, 2304, 64}, Shape{16, 2304, 64},
+                         Shape{5, 4096, 16}, Shape{6, 30, 3}}) {
     const int R = sh.R, H = sh.H, rank = sh.rank, n = kLoopGates;
     seed("inkling2_loop_control", R, H, rank);
     const std::string at = " R=" + std::to_string(R) + " H=" + std::to_string(H) + " rank=" + std::to_string(rank);
@@ -728,8 +797,9 @@ void test_inkling2_loop_control() {
     }
 
     // The gate's sums, bit for bit the host's in the kernel's order: what every form of the kernel must give.
+    const size_t raw_floats = size_t(n) * R * loop_row_floats(rank);
+    const Vec raw = down(d_gate, raw_floats);
     {
-      const Vec raw = down(d_gate, size_t(n) * R * loop_row_floats(rank));
       for (int c = 0; c < n; ++c) {
         std::vector<float> cur_f(RH), msg_f(RH);
         for (size_t i = 0; i < RH; ++i) cur_f[i] = float(cur[size_t(c)][i]), msg_f[i] = float(msg[size_t(c)][i]);
@@ -747,7 +817,7 @@ void test_inkling2_loop_control() {
     }
 
     // A gate block of 1, 2 or 4 outputs (option loop_gate_outs), the kernels programmatic dependents or not (pdl):
-    // the same bits.
+    // the same sums and outputs, each launch into poisoned ones.
     for (int outs : {1, 2, 4})
       for (bool pdl : {false, true}) {
         KernelOptions o = opts(TL);
@@ -755,12 +825,56 @@ void test_inkling2_loop_control() {
         o.pdl = pdl;
         Launch L = TL;
         L.opt = &o;
+        CK(cudaMemset(d_gate, 0xff, raw_floats * sizeof(float)));
+        CK(cudaMemset(d_out, 0xff, size_t(n) * RH * sizeof(float)));
         loop_control(gates, n, R, H, rank, d_gate, L);
+        const std::string form = std::to_string(outs) + " outputs a gate block" + (pdl ? ", dependents" : "");
+        expect_bits("loop_control's gate sums, " + form + at, down(d_gate, raw_floats), raw);
         for (int c = 0; c < n; ++c)
-          expect_bits("loop_control, " + std::to_string(outs) + " outputs a gate block" + (pdl ? ", dependents" : "") +
-                          ": controller " + std::to_string(c) + at,
+          expect_bits("loop_control, " + form + ": controller " + std::to_string(c) + at,
                       down(d_out + size_t(c) * RH, RH), got[size_t(c)]);
       }
+
+    // Programmatic dependents of a kernel that is still writing cur and msg: the sums and outputs of rows at rest
+    // (the gate waits before it reads them, the apply before it reads the gate's sums).
+    {
+      std::vector<float> rows_f(size_t(2 * n) * RH);
+      for (int c = 0; c < n; ++c)
+        for (size_t i = 0; i < RH; ++i) {
+          rows_f[size_t(2 * c) * RH + i] = float(cur[size_t(c)][i]);
+          rows_f[size_t(2 * c + 1) * RH + i] = float(msg[size_t(c)][i]);
+        }
+      float* d_src = up_f(rows_f);
+      float* d_live = dev<float>(rows_f.size());
+      LoopGate late[kLoopGates];
+      for (int c = 0; c < n; ++c) {
+        late[c] = gates[c];
+        late[c].cur = d_live + size_t(2 * c) * RH;
+        late[c].msg = d_live + size_t(2 * c + 1) * RH;
+      }
+      KernelOptions o = opts(TL);
+      const Launch L = late_launch(&o);
+      CK(cudaMemset(d_gate, 0xff, raw_floats * sizeof(float)));
+      CK(cudaMemset(d_out, 0xff, size_t(n) * RH * sizeof(float)));
+      rows_late(d_live, d_src, rows_f.size());
+      loop_control(late, n, R, H, rank, d_gate, L);
+      expect_bits("loop_control's gate sums, dependents of a kernel writing the rows" + at, down(d_gate, raw_floats),
+                  raw);
+      for (int c = 0; c < n; ++c)
+        expect_bits("loop_control, dependents of a kernel writing the rows: controller " + std::to_string(c) + at,
+                    down(d_out + size_t(c) * RH, RH), got[size_t(c)]);
+      // out on its own cur, written late: the apply writes cur only after the gate has read it.
+      for (int c = 0; c < n; ++c) late[c].out = d_live + size_t(2 * c) * RH;
+      CK(cudaMemset(d_gate, 0xff, raw_floats * sizeof(float)));
+      rows_late(d_live, d_src, rows_f.size());
+      loop_control(late, n, R, H, rank, d_gate, L);
+      for (int c = 0; c < n; ++c)
+        expect_bits("loop_control in place, dependents of a kernel writing the rows: controller " +
+                        std::to_string(c) + at,
+                    down(d_live + size_t(2 * c) * RH, RH), got[size_t(c)]);
+      cudaFree(d_src);
+      cudaFree(d_live);
+    }
 
     // One controller a launch: the bits it has among three.
     float* d_one = dev<float>(RH);
