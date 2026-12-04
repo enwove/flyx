@@ -71,8 +71,10 @@ class Session {
   // detach saves the state to host memory and releases the sequence and its leases (false: nothing changed, the
   // session where it was); attach creates the sequence of `to` and loads the state.  Between them the session has no
   // sequence.  attach refused (false, seq() null: `to` could not be created, or takes no snapshot of the state) leaves
-  // the state parked and the session's history as it was, for another layout; abandon gives them up where none can
-  // be made.
+  // the state parked and the session's history as it was, for another layout (*failure: kBackendOom where the device
+  // refused a sequence its ledger had room for); abandon gives them up where none can be made.  detach is save_state
+  // then release_sequence: between those the session keeps its sequence and serves on it as before (only the slot the
+  // save used is forgotten), the parked state then dropped.
   struct Parked {
     static constexpr uint64_t kPiece = SnapshotStore::kPieceBytes;
     std::vector<HostBuffer> pieces;
@@ -83,8 +85,10 @@ class Session {
     double t0 = 0;
   };
   bool detach(Parked* out, std::string* err);
+  bool save_state(Parked* out, std::string* err);
+  void release_sequence();
   bool attach(const plan::SessionPlan& to, Parked& parked, const std::vector<int32_t>& next, Relayout* out,
-              std::string* err);
+              std::string* err, InitFailure* failure = nullptr);
   void abandon(Parked& parked);
 
   // ---- what a new prompt can keep of this session ----------------------------------------

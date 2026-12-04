@@ -72,6 +72,12 @@ int Session::pass_rows() const {
 }
 
 bool Session::detach(Parked* out, std::string* err) {
+  if (!save_state(out, err)) return false;
+  release_sequence();
+  return true;
+}
+
+bool Session::save_state(Parked* out, std::string* err) {
   *out = {};
   out->from = out->at = state_pos_;
   out->plan = plan_;
@@ -112,22 +118,27 @@ bool Session::detach(Parked* out, std::string* err) {
   } else {
     out->at = 0;
   }
-  // The sequence and its leases go: the next layout may need their room.
-  api->seq_free(seq_);
-  seq_ = nullptr;
-  release_leases(plan_.size);
-  init_error_ = "the session is between layouts";
   return true;
 }
 
+void Session::release_sequence() {
+  if (!seq_) return;
+  // The sequence and its leases go: the next layout may need their room.
+  e_->api()->seq_free(seq_);
+  seq_ = nullptr;
+  release_leases(plan_.size);
+  init_error_ = "the session is between layouts";
+}
+
 bool Session::attach(const plan::SessionPlan& to, Parked& parked, const std::vector<int32_t>& next, Relayout* out,
-                     std::string* err) {
+                     std::string* err, InitFailure* failure) {
   *out = {};
   out->from = out->at = parked.from;
+  if (failure) *failure = InitFailure::kError;
   if (seq_) return *err = "relayout: the session already has a sequence", false;
   const auto* api = e_->api();
   std::string refused;
-  if (!init(to, &refused)) {
+  if (!init(to, &refused, failure)) {
     // Nothing placed: the state stays parked, and the session's history with it, for another layout.
     out->ms = os::now_ms() - parked.t0;
     return *err = "relayout: " + refused, false;

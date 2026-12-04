@@ -182,6 +182,7 @@ flyx_plan* g_temp_plan = nullptr;
 uint64_t g_partial_lent_bytes = 0;
 bool g_partial_shrink = false;
 bool g_probe_remap_failure = false;
+int g_wide_lower_refusals = 0;  // the next 1,024-row prefill lowerings the device refuses (out of memory)
 int g_widest_routes = 0;
 // A device that cannot run the load's prompt: every prefill fails with this status (0: off), as a CUDA fault does.
 int g_prefill_rc = 0;
@@ -246,6 +247,9 @@ std::vector<int> g_pass_rows;  // the rows of every prefill pass since the last 
 // The estimate sizes the runtime (ABI 63) as the device here takes it: a session g_session_bytes, a prefill pass
 // g_ws_per_row bytes a row.  False: it leaves them to min_runtime_bytes.
 bool g_est_runtime = false;
+// The estimate's runtime floor follows its weights, as the CUDA backend's does (interfaces::device_runtime_floor: 5% of
+// them between 7.5 and 20 GiB).  False: a fixed 512 MiB.
+bool g_floor_follows_weights = false;
 std::vector<int> g_est_ctx;  // with g_est_runtime: the contexts the estimates were asked at
 bool g_est_quiet = false;    // the hooks' own estimate (hook_open's): not recorded
 uint64_t g_est_session_less = 0;  // with g_est_runtime: the estimate's session this much short of the device's
@@ -452,7 +456,7 @@ int hook_estimate_load(const flyx_model_desc* desc, const flyx_open_options* opt
   out->window_kv_bytes_per_position = g_window_kv_row_bytes;
   out->draft_weights_bytes = draft_b;
   out->draft_compact_savings = savings;
-  out->min_runtime_bytes = 512ull << 20;
+  out->min_runtime_bytes = g_floor_follows_weights ? interfaces::device_runtime_floor(out->weights_bytes) : 512ull << 20;
   if (g_est_runtime) {
     if (!g_est_quiet) g_est_ctx.push_back(opts ? opts->max_ctx : 0);
     const int est_ctx = std::max(0, opts ? opts->max_ctx : 0);
@@ -617,6 +621,11 @@ int hook_lower(flyx_bmodel* m, const flyx_program* p, flyx_plan** out) {
   if (p->phase == FLYX_PHASE_PREFILL) {
     if (auto before_lower = std::exchange(g_on_lower_prefill, {})) before_lower();
     if (g_probe_remap_failure && p->max_rows == 1024) return FLYX_ERR_OOM;
+    if (g_wide_lower_refusals > 0 && p->max_rows == 1024) {
+      --g_wide_lower_refusals;
+      g_err = "prefill buffers: out of GPU memory (the test's device, beside the session)";
+      return FLYX_ERR_OOM;
+    }
     if (p->temporary && g_temp_row_bytes) {
       const int rc = g_backend->lower(m, p, out);
       if (rc == 0) {
@@ -1149,6 +1158,7 @@ void reset_hooks() {
   g_layer_bytes = 0;
   g_lower_oom_after_trim = 0;
   g_keep_prefill_buffers = false;
+  g_floor_follows_weights = false;
   g_layer_major_base = 0;
   g_wide_session_host_bytes = 0;
   g_session_prefill_plans.clear();
@@ -1208,6 +1218,7 @@ void reset_hooks() {
   g_prefill_rc = 0;
   g_fail_seqs_on_move = g_seq_failures = 0;
   g_sticky_bytes = g_weights_extra = 0;
+  g_wide_lower_refusals = 0;
   g_partial_grows = 0;
   g_remap_refusals = 0;
   g_query_errors = 0;
@@ -2884,7 +2895,8 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
   //   1: the session refused beside the new split;
   //   2: that, and the way back leaves more on the device (the residency the field saw grow 283 pages for one expert
   //      and come back with none): fewer experts until the weights are back within their bytes;
-  //   3: the layout it left refused once too: the most of it the room holds.
+  //   3: the layout it left refused once too, by the device beside a ledger with room for it: one expert a layer
+  //      fewer, the layout it left there.
   for (int failing = 1; failing <= 3; ++failing) {
     setup();
     Engine f;
@@ -2908,15 +2920,18 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
     f.api()->memory(f.bmodel(), &after);
     const int experts = f.plan_facts(fs.plan()).experts;
     const auto changes = f.plan_changes();
-    // 1: nothing changed, none recorded; 2: the split one lower, recorded as the change it is; 3: the split back.
+    // 1: nothing changed, none recorded; 2: the split one lower, recorded as the change it is; 3: the split one lower
+    // too, for the layout it left.
     const bool noted = failing == 2 ? r.plan_note.rfind("moved", 0) == 0 && changes.size() == 1 &&
                                           changes[0].why.find("the split undone to 2") != std::string::npos
                        : failing == 1 ? r.plan_note.rfind("kept: undone", 0) == 0 && changes.empty()
                                       : !r.plan_note.empty();
-    check(got == want_long && fs.seq() && noted && experts == (failing == 2 ? 2 : 3) &&
+    check(got == want_long && fs.seq() && noted && experts == (failing == 1 ? 3 : 2) &&
               int(g_used_experts) - 1 == experts && after.weights <= held.weights && g_seq_failures == 0 &&
-              (failing == 3 || (fs.plan().layout.device_positions == loaded.device_positions &&
-                                fs.plan().layout.copy_host == loaded.copy_host)),
+              fs.plan().layout.device_positions == loaded.device_positions &&
+              fs.plan().layout.copy_host == loaded.copy_host &&
+              (failing != 3 || (changes.size() == 1 &&
+                                changes[0].why.find("the layout it left at 2 experts") != std::string::npos)),
           what + ": undone, the load's tokens, " + std::to_string(experts) + " experts, the weights " +
               std::to_string(after.weights >> 20) + " MiB of " + std::to_string(held.weights >> 20) + ", " +
               std::to_string(fs.plan().layout.device_positions) + " positions of the load's " +
@@ -4088,6 +4103,203 @@ void request_session_bills(const std::string& model, flyx_backend_api* delegated
     check(e.prefill_chunk() == 1024 && admitted && s.plan().size.device == (150ull << 20) &&
               e.full_session().size.device == s.plan().size.device && e.session_bytes() == s.plan().size.device,
           "the full-context bill is measured after the layer-major lowering");
+  }
+  {  // A move whose new sequence does not fit in the room its pages and passes left (read after they moved) is undone
+     // around the session, which never left its sequence: none made, the request served on its layout (v0.3.0's
+     // self-test: a 32K prompt on a 16 GB card, "the request's plan left the session no sequence").  A short request:
+     // fewer experts for the room would cost its decode more than the wider passes give its prompt.
+    const EngineOptions eo = setup(320);
+    Engine e;
+    Session s(&e);
+    if (!e.load(model, eo, &err, 1) || !s.init(&err)) return check(false, "layout kept setup: " + err);
+    const flyx_seq_layout layout = s.plan().layout;
+    const auto* seq = s.seq();
+    const int experts = e.plan_facts(s.plan()).experts, seqs = g_seq_new_calls;
+    g_max_prefill_rows = 0;
+    g_keep_prefill_buffers = true;
+    Engine::PlanQuery q;
+    q.prompt = 8;
+    q.expected_length = 12;
+    q.session_rows = s.seq_rows();
+    auto target = e.plan_estimate(q, s.plan());
+    target.rows = 1024;
+    target.experts = experts;
+    target.device_positions = std::min(layout.device_positions, layout.max_ctx);
+    target.copies_host = std::min(layout.copy_host, s.plan().size.copies);
+    target.request_ms = 1e300;
+    target.in_place = false;
+    Engine::PlanChange change;
+    e.plan_move(s, target, {}, "test: layout kept", &change);
+    check(s.seq() == seq && g_seq_new_calls == seqs && e.plan_facts(s.plan()).experts == experts &&
+              e.prefill_chunk() == 512 && change.epoch == 0 &&
+              change.why.find("fits nowhere") != std::string::npos,
+          "a move short of room is undone around the session, its sequence never left (" + change.why + ")");
+    GenerateRequest rq;
+    rq.prompt = {3, 4, 5, 6, 7, 8, 9, 10};
+    rq.max_new_tokens = 4;
+    rq.ignore_eos = true;
+    GenerateResult res;
+    std::vector<int32_t> out;
+    TextSink sink = [&](std::string_view, const int32_t* t, int k) {
+      out.insert(out.end(), t, t + k);
+      return true;
+    };
+    const int rc = generate(s, rq, sink, &res, &err);
+    check(rc == 0 && out.size() == 4 && s.seq(),
+          "the session serves the request after the move undone (" + (rc == 0 ? res.plan_note : err) + ")");
+  }
+  // The room the ledger holds for no other beside the session set to `spare` exactly: a lease of the test's takes
+  // what it has past that.
+  auto pad_to = [](Engine& e, Session& s, int64_t spare, Lease* pad, std::string* why) {
+    const uint64_t bill = s.plan().size.device, used = e.ledger().used();
+    const int64_t now = int64_t(e.ledger().budget()) - int64_t(used - std::min(used, bill)) - int64_t(bill);
+    if (now < spare)
+      return *why = std::to_string(now >> 20) + " MiB spare at load, " + std::to_string(spare >> 20) + " wanted", false;
+    if (now > spare) *pad = e.ledger().reserve("test", "pad", uint64_t(now - spare), why);
+    return now == spare || bool(*pad);
+  };
+  {  // The room a plan fits a move in is the room the relayout finds: the weights a split gives back are its pages'
+     // bytes (memory()), not the runtime floor a fresh load keeps beside them (CUDA's estimate: 5% of the weights,
+     // interfaces::device_runtime_floor), which priced a move down 5% more room than it gave.  One expert a layer
+     // fewer and 1,024-row passes, the session kept in its placement, with 6 MiB short of its bill or 6 MiB spare:
+     // the fit and the move agree on both sides of the boundary.  Short, the move steps the split down by what the
+     // placement lacks (one expert a layer more) and lands there.
+    for (const int64_t side_mib : {-6, 6}) {
+      EngineOptions eo = setup(320);
+      g_floor_follows_weights = true;
+      g_free_vram += (8ull << 30) - g_target_bytes;
+      g_target_bytes = 8ull << 30;        // weights where the floor is their 5%
+      g_split_ws_per_row = 600ull << 10;  // 1,024-row passes take 300 MiB more: an expert's 256 and 44 MiB
+      g_seq_row_bytes = 0;                // the session's bill the same at every width: the weights decide
+      const int64_t wider = int64_t(1024 - 512) * int64_t(g_split_ws_per_row) - int64_t(g_expert_bytes);
+      Engine e;
+      Session s(&e);
+      if (!e.load(model, eo, &err, 1) || !s.init(&err)) return check(false, "boundary setup: " + err);
+      g_max_prefill_rows = 0;
+      const int experts = e.plan_facts(s.plan()).experts;
+      Lease pad;
+      std::string why;
+      if (e.prefill_chunk() != 512 || experts < 2 || !pad_to(e, s, wider + side_mib * (1ll << 20), &pad, &why))
+        return check(false, "boundary fixture: " + why + "; " + std::to_string(e.prefill_chunk()) + "-row passes, " +
+                                std::to_string(experts) + " experts");
+      const bool fits = e.plan_fits(s.plan(), experts - 1, 1024, /*same_place=*/true);
+      Engine::PlanChange change;
+      move(e, s, experts - 1, 1024, false, &change);
+      const int now = e.plan_facts(s.plan()).experts;
+      const bool landed = s.seq() && e.prefill_chunk() == 1024 && now == experts - 1 && change.epoch > 0;
+      check(fits == landed && landed == (side_mib > 0),
+            "the fit agrees with the move " + std::to_string(side_mib) + " MiB from the boundary (fits " +
+                std::to_string(fits) + ", landed " + std::to_string(landed) + "; " + change.why + ")");
+    }
+  }
+  {  // Short at its placement where a step further down still prices better than staying (prompt passes of a fixed
+     // time, so half as many of them pay; a link fast enough that the cold experts cost next to nothing): the move
+     // steps the split down by what the placement lacks, one expert a layer, and lands there.
+    EngineOptions eo = setup(320);
+    g_floor_follows_weights = true;
+    g_free_vram += (8ull << 30) - g_target_bytes;
+    g_target_bytes = 8ull << 30;
+    g_split_ws_per_row = 600ull << 10;
+    g_seq_row_bytes = 0;
+    g_link_rate_bytes_per_ms = 1e12;
+    g_pass_ms_fn = [](int, int) { return 200; };
+    g_pass_ms_mock = true;
+    const int64_t wider = int64_t(1024 - 512) * int64_t(g_split_ws_per_row) - int64_t(g_expert_bytes);
+    Engine e;
+    Session s(&e);
+    if (!e.load(model, eo, &err, 1) || !s.init(&err)) return check(false, "step-down setup: " + err);
+    g_max_prefill_rows = 0;
+    const int experts = e.plan_facts(s.plan()).experts;
+    Lease pad;
+    std::string why;
+    if (e.prefill_chunk() != 512 || experts < 3 || !pad_to(e, s, wider - (6ll << 20), &pad, &why))
+      return check(false, "step-down fixture: " + why + "; " + std::to_string(e.prefill_chunk()) + "-row passes, " +
+                              std::to_string(experts) + " experts");
+    Engine::PlanQuery q;
+    q.prompt = 4000;
+    q.expected_length = 4001;
+    q.session_rows = s.seq_rows();
+    auto target = e.plan_estimate(q, s.plan());
+    target.rows = 1024;
+    target.experts = experts - 1;
+    target.device_positions = std::min(s.plan().layout.device_positions, s.plan().layout.max_ctx);
+    target.copies_host = std::min(s.plan().layout.copy_host, s.plan().size.copies);
+    target.request_ms = 1e300;
+    target.in_place = false;
+    Engine::PlanChange change;
+    e.plan_move(s, target, {}, "test: step down", &change);
+    const int now = e.plan_facts(s.plan()).experts;
+    check(s.seq() && e.prefill_chunk() == 1024 && now == experts - 2 && change.epoch > 0 &&
+              change.why.find("the placement was 0.006 GB short") != std::string::npos,
+          "a move 6 MiB short at its placement steps one expert a layer further down and lands (" +
+              std::to_string(now) + " experts of " + std::to_string(experts) + "; " + change.why + ")");
+  }
+  {  // Experts coming back take the session's room: its sequence goes first.  A move undone from there whose layout
+     // it left no longer fits beside the split it came back to (its bill priced again with the wider buffers the way
+     // back kept, past the room the ledger has): fewer experts a layer until that layout fits, the request served on
+     // it, never the session given up (v0.3.0's self-test: 20 MB short, "the request's plan left the session no
+     // sequence").
+    const EngineOptions eo = setup(600);
+    Engine e;
+    Session s(&e);
+    if (!e.load(model, eo, &err, 1) || !s.init(&err)) return check(false, "layout it left setup: " + err);
+    const flyx_seq_layout layout = s.plan().layout;
+    const int experts = e.plan_facts(s.plan()).experts;
+    Lease pad;
+    std::string why;
+    // 280 MiB beside the 100 MiB bill: an expert's 256 back, the wider buffers' 256 kept, 124 left for its 150.
+    if (experts >= g_model_experts || e.prefill_chunk() != 512 || !pad_to(e, s, 280ll << 20, &pad, &why))
+      return check(false, "layout it left fixture: " + why + "; " + std::to_string(experts) + " experts");
+    g_max_prefill_rows = 0;
+    g_keep_prefill_buffers = true;
+    Engine::PlanChange change;
+    move(e, s, experts + 1, 1024, false, &change);
+    const int landed = e.plan_facts(s.plan()).experts;
+    check(s.seq() && landed == experts - 1 && landed == int(g_used_experts) - 1 && e.prefill_chunk() == 512 &&
+              s.plan().layout.device_positions == layout.device_positions &&
+              s.plan().layout.copy_host == layout.copy_host &&
+              change.why.find("the layout it left at " + std::to_string(landed) + " experts") != std::string::npos,
+          "a move up undone beside wider buffers kept: the layout it left at fewer experts (" + std::to_string(landed) +
+              " of " + std::to_string(experts) + "; " + change.why + ")");
+    GenerateRequest rq;
+    rq.prompt = {3, 4, 5, 6, 7, 8, 9, 10};
+    rq.max_new_tokens = 4;
+    rq.ignore_eos = true;
+    GenerateResult res;
+    std::vector<int32_t> out;
+    TextSink sink = [&](std::string_view, const int32_t* tk, int k) {
+      out.insert(out.end(), tk, tk + k);
+      return true;
+    };
+    const int rc = generate(s, rq, sink, &res, &err);
+    check(rc == 0 && out.size() == 4 && s.seq(),
+          "the session serves the request on the layout it left (" + (rc == 0 ? res.plan_note : err) + ")");
+  }
+  for (const int refusals : {1, 2}) {
+    // The device refuses the wider passes beside a session keeping its sequence through a move down: its sequence's
+    // room can be what they take, so it goes and they are asked again.  Made then, the move lands; refused again,
+    // the session is made again on the layout it left.
+    const EngineOptions eo = setup(600);
+    Engine e;
+    Session s(&e);
+    if (!e.load(model, eo, &err, 1) || !s.init(&err)) return check(false, "wider passes refused setup: " + err);
+    const int experts = e.plan_facts(s.plan()).experts;
+    if (experts < 1 || e.prefill_chunk() != 512)
+      return check(false, "wider passes refused fixture: " + std::to_string(experts) + " experts");
+    g_max_prefill_rows = 0;
+    g_wide_lower_refusals = refusals;
+    Engine::PlanChange change;
+    move(e, s, experts - 1, 1024, false, &change);
+    const int now = e.plan_facts(s.plan()).experts;
+    if (refusals == 1)
+      check(s.seq() && g_wide_lower_refusals == 0 && e.prefill_chunk() == 1024 && s.seq_rows() == 1024 &&
+                now == experts - 1 && change.epoch > 0,
+            "wider passes refused beside the session: its sequence goes, the passes are made, the move lands (" +
+                change.why + ")");
+    else
+      check(s.seq() && g_wide_lower_refusals == 0 && e.prefill_chunk() == 512 && now == experts &&
+                change.epoch == 0 && change.why.find("prefill passes of 1024 rows") != std::string::npos,
+            "wider passes refused again: the move undone, the session on the layout it left (" + change.why + ")");
   }
 }
 
