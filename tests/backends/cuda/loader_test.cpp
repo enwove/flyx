@@ -2065,6 +2065,49 @@ void vision_estimates() {
           "mixed-format Q/K/V arena-rounded estimate");
 }
 
+// A text model loaded with its vision encoder keeps the session and pass sizing it has without one: the encoder's
+// blocks hold no session state, and passes add the multimodal staging carve_prefill_rows reserves beside them (a
+// row's embedding, token and 3-D positions).  Unsized, the estimate fell back to its runtime floor and a 16 GB load
+// of Qwen4-35B-A3B with MTP opened short and loaded again.
+void vision_session_estimates() {
+  constexpr int H = 256, I = 512, V = 64;
+  const flyx_tensor_view gate{"gate", FLYX_DT_BF16, 2, {I, H}, nullptr, size_t(I) * H * 2, nullptr, 0, nullptr};
+  const flyx_tensor_view down{"down", FLYX_DT_BF16, 2, {H, I}, nullptr, size_t(H) * I * 2, nullptr, 0, nullptr};
+  const flyx_weight weights[] = {{&gate}, {&gate}, {&down}};
+  flyx_block blocks[2]{};
+  blocks[0].kind = FLYX_BLOCK_MLP;
+  blocks[0].mlp.hidden = H;
+  blocks[0].mlp.inter = I;
+  blocks[0].mlp.gate = 0;
+  blocks[0].mlp.up = 1;
+  blocks[0].mlp.down = 2;
+  blocks[1].kind = FLYX_BLOCK_VISION_STEM;
+  flyx_vision_stem_block& stem = blocks[1].vision_stem;
+  stem.in_dim = stem.hidden = H;
+  stem.patch_w = stem.patch_w2 = stem.patch_b = stem.pos_w = stem.cls_token = stem.cls_position = -1;
+  stem.pre_norm.w = stem.pre_norm.b = -1;
+  flyx_model_desc desc{};
+  desc.hidden = H;
+  desc.vocab = V;
+  desc.weights = weights;
+  desc.n_weights = 3;
+  desc.blocks = blocks;
+  flyx_open_options opts{};
+  opts.max_ctx = 1024;
+  flyx_load_estimate text{}, vision{};
+  desc.n_blocks = 1;
+  require(estimate_load(&desc, &opts, 0, 0, &text) == 0 && text.session_bytes > 0 && text.prefill_row_bytes > 0,
+          "a text model's estimate sizes its session and passes");
+  desc.n_blocks = 2;
+  require(estimate_load(&desc, &opts, 0, 0, &vision) == 0, "estimate with a vision encoder");
+  require(vision.session_bytes == text.session_bytes && vision.session_row_bytes == text.session_row_bytes,
+          "a vision encoder leaves the session's estimate as the text model's");
+  constexpr uint64_t staging_row = uint64_t(H) * sizeof(float) + sizeof(int32_t) + 6 * sizeof(int32_t);
+  require(vision.prefill_row_bytes == text.prefill_row_bytes + staging_row &&
+              vision.prefill_fixed_bytes == text.prefill_fixed_bytes,
+          "a vision encoder's passes add the multimodal staging a row");
+}
+
 // Three distinct floating projections: the target's MLP, DSpine's fc and a co-loaded DSpark layer's q.
 // The K/V a position the estimate counts (target_kv_bytes_per_position, which places FLYX_KV_AUTO's switch): the
 // target's full-attention caches, FP8 with their scales or binary16; not a sliding window's ring (Inkling-2's 40
@@ -6036,6 +6079,7 @@ int main(int argc, char** argv) {
     }
     expert_page_refusals();
     vision_estimates();
+    vision_session_estimates();
     companion_estimates();
     route_budget_and_ticket();
     kv_estimates();
