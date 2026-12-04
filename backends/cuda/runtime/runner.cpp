@@ -2513,8 +2513,6 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
       const int seq_rows = plans[idx]->width + 1;
       const int strata = s->strata_phase(seq_rows);
       if (s->has_page_exact(strata, seq_rows)) any_page_exact = true;
-      s->snap_pos = -1;  // rounds write the round slots
-      s->fold_unread = true;  // its commit may leave the gated delta nets' fold pending
       set_gen(s, gens[idx]);
       set_drafts(s, gens[idx]);
       const bool allow_shared = (strata == kStrataAll) && s->uses_shared_prefill() && !prefill_claimed;
@@ -2540,9 +2538,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
                          (ps.sampled ? 32 : 0) | ((copy_epoch + 1) << 6)};
     }
     key.cert = bp.cert;
-    ++B.launched;
-    B.rows += rows;
-    B.sequences += n;
+    const long batch_no = B.launched + 1;  // the batch's count once it goes out (went_out below)
     auto record = [&] {
       run_batch(bp);
       for (int i = 0; i < n; ++i) copy_ring(seqs[ord[i]], B.st);
@@ -2555,7 +2551,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
       const uint32_t seen = ++B.hits[key];
       const cudaError_t before = cudaEventQuery(B.done);
       if (before != cudaSuccess && before != cudaErrorNotReady) CK(before);
-      const bool behind = before == cudaErrorNotReady, behind_eager = B.eager_last && B.launched >= B.room_after;
+      const bool behind = before == cudaErrorNotReady, behind_eager = B.eager_last && batch_no >= B.room_after;
       if ((behind && (seen >= BatchRounds::kGraphHitsBehind || behind_eager)) || seen >= BatchRounds::kGraphWarmHits) {
         B.hits.erase(key);
         ++B.captured;
@@ -2584,7 +2580,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
         // batches).
         const size_t share = (size.bytes + size_t(n) - 1) / size_t(n);
         const bool room = ok && make_batch_room(B, members.data(), n, share);
-        if (ok && !room) B.room_after = B.launched + long(kGraphRecent);
+        if (ok && !room) B.room_after = batch_no + long(kGraphRecent);
         if (room && B.graphs.size() >= BatchRounds::kMaxGraphs) {  // before the new one is made: nothing to leak
           auto victim = B.graphs.begin();
           for (auto g = B.graphs.begin(); g != B.graphs.end(); ++g)
@@ -2607,16 +2603,28 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
     }
     // Once the batch's work is queued (its graph launched, or record() under way) its rounds have gone out: a failure
     // past that is every member's (flyx_seq::failed, which their reads report), each sequence's stream after what the
-    // batch queued, and the call returns 0; one before it is a refusal, which ran nothing.
+    // batch queued, and the call returns 0; one before it is a refusal, which ran nothing and leaves the members'
+    // state, the batch totals and its graph's launch records as they were (went_out: once it goes out).
     bool queued = false;
+    auto went_out = [&] {
+      queued = true;
+      B.launched = batch_no;
+      B.rows += rows;
+      B.sequences += n;
+      for (int i = 0; i < n; ++i) {
+        seqs[i]->snap_pos = -1;  // rounds write the round slots
+        seqs[i]->fold_unread = true;  // its commit may leave the gated delta nets' fold pending
+      }
+      if (it == B.graphs.end()) return;
+      it->second.used = uint64_t(batch_no);
+      for (int i = 0; i < n; ++i) it->second.ran[i] = seqs[ord[i]]->seq_no + 1;  // the seq_no this launch takes
+    };
     try {
       if (it != B.graphs.end()) {
-        it->second.used = uint64_t(B.launched);
-        for (int i = 0; i < n; ++i) it->second.ran[i] = seqs[ord[i]]->seq_no + 1;  // the seq_no this launch takes
         CK(batch_graph_launch(it->second.exec, B.st));
-        queued = true;
+        went_out();
       } else {
-        queued = true;
+        went_out();
         record();
       }
       B.eager_last = it == B.graphs.end();

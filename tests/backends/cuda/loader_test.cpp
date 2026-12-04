@@ -2198,24 +2198,28 @@ void serial_batch_failure() {
   }
 }
 
-// A model of an attention layer (K/V state 0) and an MLP layer between an embedding and a head, bf16 weights of seeded
-// values and float32 norms of ones, and its prefill and round programs: no block of it serial_batch_model names, so
-// its rounds of several sessions run together (BatchRounds).
+// A model of an attention layer (K/V state 0), a gated delta net (state 1) and an MLP layer between an embedding and a
+// head, bf16 weights of seeded values, float32 norms of ones and the delta net's convolution, decay and bias of small
+// seeded values, and its prefill and round programs: no block of it serial_batch_model names, so its rounds of several
+// sessions run together (BatchRounds).  Where its delta net's chunked prefill runs (gdn_chunk_takes) its passes keep
+// the state at a multiple of prefill_align() (32) inside them for checkpoint().
 struct TinyDense {
-  static constexpr int H = 128, I = 256, V = 256, kHeads = 2, kKv = 1, kHd = 64;
-  std::vector<uint16_t> embed_w, q_w, k_w, v_w, o_w, gate_w, up_w, down_w, head_w;
-  std::vector<float> ones = std::vector<float>(H, 1.f);
+  static constexpr int H = 128, I = 256, V = 256, kHeads = 2, kKv = 1, kHd = 64, kDk = 128, kDv = 128, kConv = 4;
+  static constexpr int kMixed = 2 * kDk + kDv;  // the delta net's q|k|v channels (nk = nv = 1)
+  std::vector<uint16_t> embed_w, q_w, k_w, v_w, o_w, qkv_w, z_w, b_w, a_w, out_w, gate_w, up_w, down_w, head_w;
+  std::vector<float> ones = std::vector<float>(H, 1.f), conv_w, a_log = {-1.f}, dt_bias = {0.f};
   std::vector<flyx_tensor_view> views;
   std::vector<flyx_weight> weights;
-  flyx_state state{};
-  flyx_block blocks[4]{};
+  flyx_state states[2]{};
+  flyx_block blocks[5]{};
   flyx_model_desc d{};
-  const flyx_node pf_nodes[4] = {{FLYX_NODE_RUN, 0, 0, 0}, {FLYX_NODE_RUN, 1, 0, 0}, {FLYX_NODE_RUN, 2, 0, 0},
-                                 {FLYX_NODE_RUN, 3, 1, 0}};
-  const flyx_program pf_prog{FLYX_PHASE_PREFILL, 0, 32, 4, pf_nodes, 0, nullptr, 0};
-  const flyx_node rd_nodes[6] = {{FLYX_NODE_RUN, 0, 0, 0}, {FLYX_NODE_RUN, 1, 0, 0}, {FLYX_NODE_RUN, 2, 0, 0},
-                                 {FLYX_NODE_RUN, 3, 0, 0}, {FLYX_NODE_ACCEPT, -1, 0, 0}, {FLYX_NODE_COMMIT, -1, 0, 0}};
-  const flyx_program rd_prog{FLYX_PHASE_ROUND, 0, 1, 6, rd_nodes, 0, nullptr, 0};
+  const flyx_node pf_nodes[5] = {{FLYX_NODE_RUN, 0, 0, 0}, {FLYX_NODE_RUN, 1, 0, 0}, {FLYX_NODE_RUN, 2, 0, 0},
+                                 {FLYX_NODE_RUN, 3, 0, 0}, {FLYX_NODE_RUN, 4, 1, 0}};
+  const flyx_program pf_prog{FLYX_PHASE_PREFILL, 0, 32, 5, pf_nodes, 0, nullptr, 0};
+  const flyx_node rd_nodes[7] = {{FLYX_NODE_RUN, 0, 0, 0},    {FLYX_NODE_RUN, 1, 0, 0},    {FLYX_NODE_RUN, 2, 0, 0},
+                                 {FLYX_NODE_RUN, 3, 0, 0},    {FLYX_NODE_RUN, 4, 0, 0},    {FLYX_NODE_ACCEPT, -1, 0, 0},
+                                 {FLYX_NODE_COMMIT, -1, 0, 0}};
+  const flyx_program rd_prog{FLYX_PHASE_ROUND, 0, 1, 7, rd_nodes, 0, nullptr, 0};
 
   TinyDense() {
     auto view = [&](int dtype, int64_t rows, int64_t cols, const void* data, size_t bytes) {
@@ -2252,8 +2256,31 @@ struct TinyDense {
     a.o = matrix(&o_w, H, kHeads * kHd, 555u);
     a.kv = 0;
     for (flyx_lora& l : a.lora) l = {-1, -1, 0, 0.f};
-    blocks[2].kind = FLYX_BLOCK_MLP;
-    flyx_mlp_block& f = blocks[2].mlp;
+    blocks[2].kind = FLYX_BLOCK_GDN;
+    flyx_gdn_block& g = blocks[2].gdn;
+    g.hidden = H;
+    g.nk = g.nv = 1;
+    g.dk = kDk;
+    g.dv = kDv;
+    g.conv = kConv;
+    g.norm = {norm, 0, 0.0, 1e-6};
+    g.out_norm = {view(FLYX_DT_F32, kDv, 0, ones.data(), size_t(kDv) * 4), 0, 0.0, 1e-6};
+    g.qkv = matrix(&qkv_w, kMixed, H, 1212u);
+    g.z = matrix(&z_w, kDv, H, 1313u);
+    g.b = matrix(&b_w, 1, H, 1414u);
+    g.a = matrix(&a_w, 1, H, 1515u);
+    g.out = matrix(&out_w, H, kDv, 1616u);
+    conv_w.resize(size_t(kMixed) * kConv);
+    for (size_t i = 0; i < conv_w.size(); ++i) conv_w[i] = 0.05f * float(int(i * 7 % 11) - 5) / 5.f;
+    g.conv_w = view(FLYX_DT_F32, kMixed, kConv, conv_w.data(), conv_w.size() * 4);
+    g.A_log = view(FLYX_DT_F32, 1, 0, a_log.data(), 4);
+    g.dt_bias = view(FLYX_DT_F32, 1, 0, dt_bias.data(), 4);
+    g.state = 1;
+    g.head_order = FLYX_GDN_HEADS_GROUPED;
+    g.decay = FLYX_GDN_DECAY_LOG;
+    for (flyx_lora& l : g.lora) l = {-1, -1, 0, 0.f};
+    blocks[3].kind = FLYX_BLOCK_MLP;
+    flyx_mlp_block& f = blocks[3].mlp;
     f.hidden = H;
     f.inter = I;
     f.norm = {norm, 0, 0.0, 1e-6};
@@ -2261,22 +2288,28 @@ struct TinyDense {
     f.up = matrix(&up_w, I, H, 777u);
     f.down = matrix(&down_w, H, I, 888u);
     for (flyx_lora& l : f.lora) l = {-1, -1, 0, 0.f};
-    blocks[3].kind = FLYX_BLOCK_HEAD;
-    blocks[3].head = {H, V, {norm, 0, 0.0, 1e-6}, matrix(&head_w, V, H, 999u), V, 0.f, 0};
+    blocks[4].kind = FLYX_BLOCK_HEAD;
+    blocks[4].head = {H, V, {norm, 0, 0.0, 1e-6}, matrix(&head_w, V, H, 999u), V, 0.f, 0};
     weights.resize(views.size());
     for (size_t i = 0; i < views.size(); ++i) weights[i].t = &views[i];
-    state.kind = FLYX_STATE_KV;
-    state.layers = 1;
-    state.n_kv = kKv;
-    state.head_dim = kHd;
+    states[0].kind = FLYX_STATE_KV;
+    states[0].layers = 1;
+    states[0].n_kv = kKv;
+    states[0].head_dim = kHd;
+    states[1].kind = FLYX_STATE_GDN;
+    states[1].nk = states[1].nv = 1;
+    states[1].dk = kDk;
+    states[1].dv = kDv;
+    states[1].conv = kConv;
+    states[1].head_order = FLYX_GDN_HEADS_GROUPED;
     d.hidden = H;
     d.vocab = V;
     d.weights = weights.data();
     d.n_weights = int32_t(weights.size());
-    d.states = &state;
-    d.n_states = 1;
+    d.states = states;
+    d.n_states = 2;
     d.blocks = blocks;
-    d.n_blocks = 4;
+    d.n_blocks = 5;
   }
   TinyDense(const TinyDense&) = delete;
   TinyDense& operator=(const TinyDense&) = delete;
@@ -2288,27 +2321,30 @@ struct TinyDense {
 // path (launch_serial_batch: a model with routed experts runs a batch's rounds one after the other) the submission of
 // one of three sequences fails, the launch error the second's at two batches and the first's at two (its round gone
 // out, so the batch goes on), the ring event the second's at four, and the failure is that sequence's; on the batched
-// path (BatchRounds: a dense model) it is every member's, the launch error at an eager batch and at one its graph
-// runs, the second member's ring event (by BatchKey's order: the one before it has its round pending, the one after it
-// none) at four batches its graph runs.  The batch went out: launch_batch returns 0, so none of its rounds goes out
-// again (the scheduler launches the rounds of a batch refused one at a time: Scheduler::launch_rounds).  A failed
-// sequence's next ready(), read() and launch(), and its prefill(), checkpoint() and logits(), report the failure until
-// a recovery, and a batch with it is refused and runs nothing; the others' rounds are read, once, and every later pass
-// of theirs is the one each gets alone.  The failed sequences recover by a restore of the checkpoint at the prompt's
-// end (its position), a rewind to the position they read (0: the state past it unknown, the sequence reset and its
-// prompt run again), a load of the whole snapshot of that checkpoint (its position) and a rewind to the start (1): in
-// turn over the launch errors' failed sequences, and each way at one of the ring events' batches (every failed
-// sequence of it).  Each recovery leaves read_no at seq_no with no round pending (what a batch graph's drop reads,
-// drop_batch_graph), the first read() after it gives the pass launched after it (not the ring entry a failed round
-// wrote), and every pass of a failed sequence after it is the one it gets alone.  On the batched path a batch whose
-// graph's launch fails (batch_graph_launch, kGraphLaunchError injected) is refused before any of its work is queued:
-// launch_batch returns the error, no member fails (each read() finds no round in flight) and its rounds go out one at
-// a time.  The contract's checks are made, every one that fails named, before the test fails; the calls that run and
-// read the test's own rounds (a batch that does not fail, a round alone, a read), a recovery and the comparison of a
-// failed sequence's passes with those it gets alone stop it at once.
+// path (BatchRounds: a dense model) it is every member's, the launch error at an eager batch and at one its graph runs,
+// the second member's ring event (by BatchKey's order: the one before it has its round pending, the one after it none)
+// at four batches its graph runs.  The batch went out: launch_batch returns 0, so none of its rounds goes out again
+// (the scheduler launches the rounds of a batch refused one at a time: Scheduler::launch_rounds).  A failed sequence's
+// next ready(), read() and launch(), and its prefill(), checkpoint() and logits(), report the failure until a recovery,
+// and a batch with it is refused and runs nothing; the others' rounds are read, once, and every later pass of theirs is
+// the one each gets alone.  The failed sequences recover by a restore of the checkpoint at the prompt's end (its
+// position), a rewind to the position they read (0: the state past it unknown, the sequence reset and its prompt run
+// again), a load of the whole snapshot of that checkpoint (its position) and a rewind to the start (1): in turn over
+// the launch errors' failed sequences, and each way at one of the ring events' batches (every failed sequence of it).
+// Each recovery leaves read_no at seq_no with no round pending (what a batch graph's drop reads, drop_batch_graph), the
+// first read() after it gives the pass launched after it (not the ring entry a failed round wrote), and every pass of a
+// failed sequence after it is the one it gets alone.  On the batched path a batch whose graph's launch fails
+// (batch_graph_launch, kGraphLaunchError injected) is refused before any of its work is queued: launch_batch returns
+// the error, no member fails (each read() finds no round in flight) and its rounds go out one at a time; it leaves
+// every member as it was: the first sequence, its state just before it from a pass past a multiple of prefill_align(),
+// checkpoints after it the state checkpoint() kept before it (that multiple where the alignment is more than 1, not the
+// pass's end), and the batch totals (the verbose report's) and each batch graph's launch records (CachedGraph::used and
+// ran) are what they were.  The contract's checks are made, every one that fails named, before the test fails; the
+// calls that run and read the test's own rounds (a batch that does not fail, a round alone, a read), a recovery and the
+// comparison of a failed sequence's passes with those it gets alone stop it at once.
 void failure_past_checks(const char* path, const flyx_model_desc& d, const flyx_program& pf_prog,
                          const flyx_program& rd_prog, const char* options, bool serial) {
-  constexpr int kSeqs = 3, kRounds = 20, kPrompt = 16;
+  constexpr int kSeqs = 3, kRounds = 20, kPrompt = 32, kCtx = 128;
   // The batches whose launch fails once queued: on the serial path a sequence's submission (round_launch_error's ask
   // of the batch's three that is that sequence's: the second sequence's at batches 2 and 8, the first's at 5 and 11),
   // on the batched path the batch's one ask, at an eager batch and at one from its graph (the eighth batch of a key
@@ -2358,10 +2394,10 @@ void failure_past_checks(const char* path, const flyx_model_desc& d, const flyx_
   try {
     require(serial == (!m->batch || serial_batch_model(m)), "the model's batches take the path of the test");
     require(api->lower(m, &pf_prog, &pf) == 0 && api->lower(m, &rd_prog, &rd) == 0, "lower prefill and round plans");
-    for (flyx_seq*& s : seqs) require(api->seq_new(m, 64, &s) == 0 && s != nullptr, "allocate a sequence");
+    for (flyx_seq*& s : seqs) require(api->seq_new(m, kCtx, &s) == 0 && s != nullptr, "allocate a sequence");
     flyx_gen_params gen{};
     gen.top_p = 1.f;
-    gen.limit = 64;
+    gen.limit = kCtx;
     flyx_plan* const plans[kSeqs] = {rd, rd, rd};
     const flyx_gen_params* const gens[kSeqs] = {&gen, &gen, &gen};
     flyx_round_result r{};
@@ -2416,10 +2452,42 @@ void failure_past_checks(const char* path, const flyx_model_desc& d, const flyx_
       const flyx_host_pieces pieces = snap_pieces(k, &piece);
       require(api->snapshot_save(seqs[k], 0, 0, &pieces, snap_bytes[k]) == kPrompt, "save the prompt end's snapshot");
     }
+    // Checkpoint `slot`'s whole snapshot (its bytes).
+    auto snapshot_of = [&](int k, int slot) {
+      uint64_t bytes = 0;
+      require(api->snapshot_bytes(seqs[k], slot, 0, &bytes) == 0, "a checkpoint's snapshot size");
+      std::vector<uint8_t> out(static_cast<size_t>(bytes));
+      void* piece = out.data();
+      const flyx_host_pieces pieces{&piece, 1, 0, bytes};
+      require(api->snapshot_save(seqs[k], slot, 0, &pieces, bytes) >= 0, "save a checkpoint's snapshot");
+      return out;
+    };
     int recoveries = 0;
     for (int round = 0; round < kRounds; ++round) {
       const std::string at = "batch " + std::to_string(round) + ": ";
       if (round == refused) {  // its graph's launch fails: refused before any of its work is queued
+        // The first sequence's state from a pass of its own just before it, past a multiple of the alignment (the
+        // state at its position kept in checkpoint 1, to go back to after).
+        const int pos = got[0].back().second, align = int(api->prefill_align(m));
+        const int next = (pos / align + 1) * align, n = std::min(pf_prog.max_rows, next - pos + 8);
+        std::vector<int32_t> pass(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i) pass[size_t(i)] = (7 * i + 5) % d.vocab;
+        require(api->checkpoint(seqs[0], 1) == pos, "checkpoint the first sequence's position");
+        require(api->prefill(pf, seqs[0], pass.data(), n, nullptr) == 0, "a pass past a multiple of the alignment");
+        const int kept_at = api->checkpoint(seqs[0], 2);
+        require(kept_at == (align > 1 ? next : pos + n), "checkpoint() keeps the multiple the pass crossed");
+        const std::vector<uint8_t> kept_state = snapshot_of(0, 2);
+        const BatchRounds& B = *m->batch;
+        auto records = [&] {  // the batch totals, then each batch graph's last launch and its sequences' seq_no there
+          std::vector<unsigned long long> v = {(unsigned long long)B.launched, (unsigned long long)B.rows,
+                                               (unsigned long long)B.sequences};
+          for (const auto& [key, g] : B.graphs) {
+            v.push_back(g.used);
+            v.insert(v.end(), g.ran, g.ran + key.n);
+          }
+          return v;
+        };
+        const std::vector<unsigned long long> before = records();
         const uint64_t from_graph = seqs[0]->graph_stats.from_graph;
         const int launches = graph_launch_calls;
         graph_launch_fail_at = graph_launch_calls + 1;
@@ -2434,6 +2502,13 @@ void failure_past_checks(const char* path, const flyx_model_desc& d, const flyx_
           check(none, at + "sequence " + std::to_string(k) + "'s read() finds no round in flight: the refused batch "
                            "ran nothing and failed no member");
         }
+        const int after_at = api->checkpoint(seqs[0], 3);
+        check(after_at == kept_at && snapshot_of(0, 3) == kept_state,
+              at + "a checkpoint after the refused batch is the one before it, at " + std::to_string(kept_at) +
+                  " (at " + std::to_string(after_at) + "; the pass ended at " + std::to_string(pos + n) + ")");
+        check(records() == before,
+              at + "the batch totals and each batch graph's launch records do not count the refused batch");
+        require(api->restore(seqs[0], 1, got[0].back().first) == pos, "the first sequence back at its position");
         for (int k = 0; k < kSeqs; ++k) alone(k, &got[k]);  // its rounds one at a time, as the scheduler runs them
         continue;
       }
@@ -2543,7 +2618,7 @@ void failure_past_checks(const char* path, const flyx_model_desc& d, const flyx_
 }
 
 // failure_past_checks on both of launch_batch's paths: the tiny MoE model's experts on the device, rounds one after
-// the other; the tiny dense model's, together.
+// the other; the tiny dense model's (its attention, gated delta net and MLP layers), together.
 void batch_failure_past_checks() {
   const TinyMoe moe;
   failure_past_checks("serial", moe.d, moe.pf_prog, moe.rd_prog, "head_cert=0,blocks=packed,expert_profile=0", true);
