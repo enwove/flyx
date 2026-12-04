@@ -1666,7 +1666,8 @@ typedef struct flyx_backend_api {
    * bytes snapshot_save wrote (`src`, `bytes` of them) the sequence's state,
    * with `anchor` as the next input, as restore() does; returns the position,
    * negative on error or for bytes of another model or layout.  The
-   * sequence's own checkpoints are left as they are.  All wait for the device.
+   * sequence's own checkpoints are left as they are (a failed sequence's are
+   * dropped: launch_batch).  All wait for the device.
    * ABI 32: begin = 0 saves a complete checkpoint. For a delta the caller
    * already holds the unchanged [0, begin) state of this sequence. Save the
    * rows after it, plus the checkpoint's entire recurrent and ring state.
@@ -1691,8 +1692,16 @@ typedef struct flyx_backend_api {
    * failure once, after the rounds it launched before.  A round that went out
    * and failed is its sequence's failure (every member's where the backend has
    * queued the batch's rounds as one), the state past the sequence's position
-   * unknown: that sequence's read() and launches report it until a rewind, or
-   * a restore or snapshot load that succeeds, recovers it.  A batch of one
+   * unknown: that sequence's read() and launches, and the calls that read or
+   * build on its state (prefill, prefill_ex, replay_head's choice,
+   * checkpoint(), logits(), the load of a snapshot with begin > 0), report
+   * the failure (the CUDA backend's ready(), snapshot_save, set_reply and
+   * set_oracle too) until a recovery from a known state succeeds: a rewind
+   * (the state reset: 1 at position 0, 0 at any other), a restore of a
+   * checkpoint at or before its position (those past it dropped; the CUDA
+   * backend's none where a drafter keeps its window in a ring), or the load
+   * of a whole snapshot (begin = 0; none of the sequence's checkpoints stands
+   * after it).  replay_head's query finds no head on it.  A batch of one
    * sequence is that sequence's launch(): its error is launch()'s, its round
    * gone out or not. */
   int (*launch_batch)(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens,

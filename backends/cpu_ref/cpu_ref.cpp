@@ -248,8 +248,10 @@ struct RefSeq {
   int head_pos = -1;                   // sequence position head_h was captured for (-1: none)
   Vec head_logits;  // the head's rows of the last pass, vocab each (logits())
   bool stopped = false;
-  // Its round's failure in a batch (launch_batch: its rows' computation failed, the state past its position unknown):
-  // what its read reports, and its launches, until a rewind, restore or snapshot load.
+  // Its round's failure in a batch (launch_batch: its rows' computation failed), the state past its position unknown:
+  // its read, its launches (round_refused) and the calls that read or build on its state (prefill, checkpoint, logits,
+  // replay_head's choice, a delta's snapshot_load) report it until a recovery from a known state: a rewind (the state
+  // reset), a restore of a checkpoint at or before its position, or a whole snapshot's load.
   std::optional<std::string> failed;
   std::deque<flyx_round_result> ring;
   // A launch_batch member that launch() refused after a member before it ran, its state as it was: read from it once
@@ -2551,6 +2553,7 @@ int prefill_ex(flyx_plan* bp, flyx_seq* bs, const flyx_prefill_input* in, const 
   RefSeq* s = as_s(bs);
   if (p->phase != FLYX_PHASE_PREFILL) return fail("not a prefill plan");
   if (!in || !in->tokens) return fail("prefill_ex: null input");
+  if (s->failed) return fail(*s->failed);
   const int32_t n = in->n;
   if (n <= 0 || n > p->max_rows) return fail("prefill chunk size out of range");
   if (!flyx_room(s->position + n, s->max_ctx)) return fail("context is full");
@@ -3012,9 +3015,10 @@ int read_result(flyx_seq* bs, flyx_round_result* out) {
 
 int rewind(flyx_seq* bs, int32_t pos, int32_t anchor) {
   RefSeq* s = as_s(bs);
-  if (s->failed) {  // what its failed round wrote is not known: the state from position 0
+  if (s->failed) {  // what its failed round wrote is not known: the state from position 0, no checkpoint standing
     s->ring.clear();
     s->failed_launch.clear();
+    for (Ckpt& ck : s->ck) ck.valid = false;
     reset_state(s);
     s->anchor = anchor;
     return pos == 0;
@@ -3057,6 +3061,7 @@ int rewind(flyx_seq* bs, int32_t pos, int32_t anchor) {
 int checkpoint(flyx_seq* bs, int32_t c) {
   RefSeq* s = as_s(bs);
   if (c < 0 || c >= FLYX_CHECKPOINTS) return fail("bad checkpoint slot");
+  if (s->failed) return fail(*s->failed);
   const Slot& sl = s->slot[cur_slot(s)];
   const bool has_head = s->head_pos == s->position && s->position > 0 && int(s->head_h.size()) == s->m->hidden;
   s->ck[c] = {true, s->position, s->rope_delta, sl.S, sl.conv, sl.sc, {}, has_head, has_head ? s->head_h : Vec{}};
@@ -3070,6 +3075,11 @@ int checkpoint(flyx_seq* bs, int32_t c) {
 int restore(flyx_seq* bs, int32_t c, int32_t anchor) {
   RefSeq* s = as_s(bs);
   if (c < 0 || c >= FLYX_CHECKPOINTS || !s->ck[c].valid) return -1;
+  // After a failed round the positions from the sequence's own on may hold what it wrote: a checkpoint past them needs
+  // them, and those past the one restored go (as the CUDA backend's restore).
+  const bool failed = s->failed.has_value();
+  if (failed && s->ck[c].pos > s->position)
+    return fail("restore after a failed call: a whole snapshot or a rewind to zero recovers its state");
   for (auto& sl : s->slot) sl.replay_valid = false;
   Slot& sl = s->slot[cur_slot(s)];
   sl.S = s->ck[c].S;
@@ -3089,6 +3099,9 @@ int restore(flyx_seq* bs, int32_t c, int32_t anchor) {
               s->hidden_at.begin() + size_t(s->position - 1) * s->m->ring_width);
   s->anchor = anchor;
   s->stopped = false;
+  if (failed)
+    for (Ckpt& ck : s->ck)
+      if (ck.pos > s->position) ck.valid = false;
   s->failed.reset();
   s->ring.clear();
   s->failed_launch.clear();
@@ -3097,6 +3110,7 @@ int restore(flyx_seq* bs, int32_t c, int32_t anchor) {
 
 int logits(flyx_seq* bs, int32_t row, float* out) {
   RefSeq* s = as_s(bs);
+  if (s->failed) return fail(*s->failed);
   const size_t V = size_t(s->m->vocab);
   if (row < 0 || s->head_logits.size() < (size_t(row) + 1) * V) return fail("logits: no such row in the last pass");
   for (size_t i = 0; i < V; ++i) out[i] = float(s->head_logits[size_t(row) * V + i]);
@@ -3253,6 +3267,8 @@ int snapshot_load(flyx_seq* bs, const flyx_host_pieces* src, uint64_t bytes, int
           src, bytes, layout_hash(s->m), s->max_ctx, s->position,
           [&](int begin, int pos, int flags) { return snapshot_size(s, begin, pos, flags); }, &h, &err))
     return fail(err);
+  // A delta builds on the state before it, which a failed round left unknown: only a whole snapshot recovers it.
+  if (s->failed && h.begin > 0) return fail(*s->failed);
   HostCursor in{src, sizeof h};
   auto get = [&](double* v, size_t n) { in.get(v, n * sizeof(double)); };
   const auto& states = s->m->states;
@@ -3295,6 +3311,8 @@ int snapshot_load(flyx_seq* bs, const flyx_host_pieces* src, uint64_t bytes, int
   s->prev_pos3d_at = -1;
   s->anchor = anchor;
   s->stopped = false;
+  if (s->failed)  // no checkpoint of the sequence stands after it (as the CUDA backend's load)
+    for (Ckpt& ck : s->ck) ck.valid = false;
   s->failed.reset();
   s->ring.clear();
   s->failed_launch.clear();
@@ -3305,8 +3323,9 @@ int replay_head(flyx_plan* bp, flyx_seq* bs, const flyx_gen_params* sample) {
   RefPlan* p = as_p(bp);
   RefSeq* s = as_s(bs);
   if (!p || !s) return fail("replay_head: null plan or sequence");
-  if (!sample) return s->head_pos > 0 ? s->head_pos : 0;
+  if (!sample) return s->head_pos > 0 && !s->failed ? s->head_pos : 0;
   if (p->phase != FLYX_PHASE_PREFILL) return fail("replay_head: not a prefill plan");
+  if (s->failed) return fail(*s->failed);
   if (s->head_pos <= 0 || s->head_pos != s->position || int(s->head_h.size()) != s->m->hidden) return 1;
   if (!flyx_room(s->position, s->max_ctx)) return fail("context is full");
   const flyx_head_block* hb = nullptr;

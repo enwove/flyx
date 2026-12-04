@@ -278,6 +278,124 @@ bool serial_late_submit_failure(Engine& engine, std::string* err) {
   return true;
 }
 
+// A round's failure its sequence keeps, at the backend's public entry points: a batch of two whose first member's
+// packed PLE row read fails once the batch passed its checks (cpu_ref runs the members in turn; on the CUDA backend the
+// failed one is the member whose row read came first).  Until a recovery the failed sequence's read() and launches
+// report it, and so do the calls that read or build on its state: checkpoint() (which would keep that state), the load
+// of a delta (begin > 0: the healthy member's [3, 4), saved after the batch), prefill(), replay_head's choice (its
+// query finds no head) and logits(); a batch with it is refused and runs nothing.  It recovers only from a known
+// state: a restore of the checkpoint taken at the prompt's end before the batch (a checkpoint a round past the position
+// it failed at is refused, and goes), a rewind to the position it read (0: reset) or to the start (1), each leaving no
+// checkpoint, or a whole snapshot's load, which leaves none either; each time its next round is a sequence's own.
+bool latched_failure(Engine& engine, std::string* err) {
+  Session first(&engine), second(&engine), reference(&engine);
+  for (Session* s : {&first, &second, &reference})
+    if (!s->init(err)) return false;
+  const int32_t prompt[] = {42, 43, 44};
+  flyx_gen_params gen{};
+  flyx_plan* pf = engine.prefill_plan();
+  flyx_plan* rd = engine.round_plan(0);
+  flyx_round_result r{}, want_prompt{}, want_round{};
+  auto refused = [&](const std::string& what) { return *err = what + ": " + backend->last_error(), false; };
+  if (backend->prefill(pf, reference.seq(), prompt, 3, &gen) || backend->read(reference.seq(), &want_prompt) ||
+      backend->launch(rd, reference.seq(), &gen) || backend->read(reference.seq(), &want_round))
+    return refused("the reference sequence's prompt and round");
+  auto same = [](const flyx_round_result& a, const flyx_round_result& b) {
+    return a.position == b.position && a.n_tokens == b.n_tokens && a.n_tokens > 0 && a.tokens[0] == b.tokens[0];
+  };
+  auto reports = [&](int rc) { return rc < 0 && std::string(backend->last_error()).find("PLE") != std::string::npos; };
+  auto at_prompt = [&](flyx_seq* q) {  // the prompt's pass from the start, its token read
+    return backend->rewind(q, 0, 0) == 1 && backend->prefill(pf, q, prompt, 3, &gen) == 0 &&
+           backend->read(q, &r) == 0 && same(r, want_prompt);
+  };
+  enum Recovery { kRestore, kRewindHere, kRewindStart, kSnapshotLoad };
+  const char* const names[] = {"a restore", "a rewind to its read position", "a rewind to the start",
+                               "a whole snapshot's load"};
+  flyx_plan* plans[] = {rd, rd};
+  const flyx_gen_params* gens[] = {&gen, &gen};
+  std::vector<float> row(size_t(engine.model().desc().vocab));
+  for (int how = kRestore; how <= kSnapshotLoad; ++how) {
+    const std::string of = std::string("recovery by ") + names[how] + ": ";
+    flyx_seq* seqs[] = {first.seq(), second.seq()};
+    // Each member at the prompt's end, its state there in checkpoint 0 and that checkpoint's whole snapshot, and
+    // checkpoint 2 a round past it, the member back at the prompt's end after (a rewind).
+    std::vector<uint8_t> snaps[2];
+    for (int i = 0; i < 2; ++i) {
+      flyx_seq* q = seqs[i];
+      uint64_t bytes = 0;
+      if (!at_prompt(q) || backend->checkpoint(q, 0) != 3 || backend->snapshot_bytes(q, 0, 0, &bytes) != 0)
+        return refused("a member's checkpoint at the prompt's end");
+      snaps[i].resize(size_t(bytes));
+      void* piece = snaps[i].data();
+      const flyx_host_pieces pieces{&piece, 1, 0, bytes};
+      if (backend->snapshot_save(q, 0, 0, &pieces, bytes) != 3) return refused("a member's whole snapshot");
+      if (backend->launch(rd, q, &gen) || backend->read(q, &r) || !same(r, want_round) ||
+          backend->checkpoint(q, 2) != 4 || backend->rewind(q, 3, want_prompt.tokens[0]) != 1)
+        return refused("a member's checkpoint a round past the prompt's end");
+    }
+    fail_next = true;
+    if (backend->launch_batch(plans, seqs, gens, 2) != 0) return refused("a batch past its checks");
+    flyx_round_result got{};
+    const int read_first = backend->read(seqs[0], &got);
+    const int f = reports(read_first) ? 0 : 1;  // the failed member; the other, h, read its round
+    flyx_seq *failed = seqs[f], *healthy = seqs[1 - f];
+    if (f == 1) check(reports(backend->read(failed, &r)), of + "the failed member's read() reports the failure");
+    if ((f == 0 && backend->read(healthy, &got) != 0) || !same(got, want_round))
+      return refused("the healthy member's round of the batch");
+    check(!fail_next, of + "a member's packed PLE row read failed in the batch");
+    check(reports(backend->checkpoint(failed, 1)), of + "checkpoint() reports the failure, keeping no state");
+    uint64_t delta_bytes = 0;  // the healthy member's state at 4 past the prompt's end it shares: [3, 4)
+    if (backend->checkpoint(healthy, 1) != 4 || backend->snapshot_bytes(healthy, 1, 3, &delta_bytes) != 0)
+      return refused("the healthy member's checkpoint after the batch");
+    std::vector<uint8_t> delta(static_cast<size_t>(delta_bytes));
+    void* delta_piece = delta.data();
+    const flyx_host_pieces delta_pieces{&delta_piece, 1, 0, delta_bytes};
+    if (backend->snapshot_save(healthy, 1, 3, &delta_pieces, delta_bytes) != 4)
+      return refused("the healthy member's delta from the prompt's end");
+    check(reports(backend->snapshot_load(failed, &delta_pieces, delta_bytes, 0)),
+          of + "the load of the healthy member's [3, 4) delta is refused, naming the failure");
+    check(reports(backend->launch(rd, failed, &gen)) && reports(backend->read(failed, &r)),
+          of + "launch() and read() still report the failure");
+    check(reports(backend->prefill(pf, failed, prompt, 3, &gen)), of + "prefill() reports the failure");
+    check(backend->replay_head(pf, failed, nullptr) == 0, of + "replay_head's query finds no head to replay");
+    check(reports(backend->replay_head(pf, failed, &gen)), of + "replay_head's choice reports the failure");
+    check(backend->logits(failed, 0, row.data()) < 0, of + "logits() is refused");
+    check(reports(backend->launch_batch(plans, seqs, gens, 2)) && backend->read(healthy, &r) != 0,
+          of + "a batch with the failed member is refused and runs nothing");
+    // The recovery, then its next round.
+    const std::vector<uint8_t>& snap = snaps[f];
+    int rc = -1;
+    bool reset = false;
+    if (how == kRestore) {
+      check(backend->restore(failed, 2, want_round.tokens[0]) < 0,
+            of + "the checkpoint a round past the position it failed at is refused");
+      rc = backend->restore(failed, 0, want_prompt.tokens[0]);
+      check(rc == 3, of + "the checkpoint at the prompt's end taken before the batch restores it (" +
+                         std::to_string(rc) + ")");
+    } else if (how == kSnapshotLoad) {
+      void* piece = const_cast<uint8_t*>(snap.data());
+      const flyx_host_pieces pieces{&piece, 1, 0, uint64_t(snap.size())};
+      rc = backend->snapshot_load(failed, &pieces, snap.size(), want_prompt.tokens[0]);
+      check(rc == 3, of + "the whole snapshot of the prompt's end loads (" + std::to_string(rc) + ")");
+    } else {
+      const int32_t to = how == kRewindHere ? 3 : 0;
+      rc = backend->rewind(failed, to, 0);
+      check(rc == int(to == 0), of + "the rewind resets it, 1 only at the start (" + std::to_string(rc) + ")");
+      reset = true;
+    }
+    if (reset && (backend->prefill(pf, failed, prompt, 3, &gen) || backend->read(failed, &r) || !same(r, want_prompt)))
+      return refused(of + "the prompt's pass after the reset");
+    check(backend->launch(rd, failed, &gen) == 0 && backend->read(failed, &r) == 0 && same(r, want_round),
+          of + "its next round is a sequence's own");
+    if (how == kRestore)
+      check(backend->restore(failed, 2, 0) == -1, of + "no checkpoint past the position restored stands");
+    else
+      check(backend->restore(failed, 0, 0) == -1 && backend->restore(failed, 2, 0) == -1,
+            of + "no checkpoint of the failed state's sequence stands");
+  }
+  return true;
+}
+
 bool session_recovery(const char* file, const char* backend_name, std::string* err) {
   EngineOptions options;
   options.backend = backend_name;
@@ -325,7 +443,9 @@ bool session_recovery(const char* file, const char* backend_name, std::string* e
   check(session.seq() == original_seq && recovered.size() == 6 && recovered == expected,
         "a subsequent request on the original sequence matches a fresh session");
   const bool cuda_backend = std::string(backend_name) == "cuda";
-  if (!batch_recovery(engine, cuda_backend, err) || !serial_late_submit_failure(engine, err)) return false;
+  if (!batch_recovery(engine, cuda_backend, err) || !serial_late_submit_failure(engine, err) ||
+      !latched_failure(engine, err))
+    return false;
   // CUDA reads a round's rows on its own stream after the launch (a failure latched for its read): no launch fails.
   return cuda_backend || late_member_failure(engine, err);
 }
