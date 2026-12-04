@@ -1725,6 +1725,10 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
   // A fused round's producers write a projection's input as its GEMM reads it, in the launch that computes it; the
   // generic layer stages it from float32 rows in a launch of its own for each reader.
   const bool round_q8 = fused && ps.round && R <= FLYX_MAX_ROWS;
+  // Under Launch::parts2 or parts3 the sink's bf16 weights take float32 rows (parts3_rows): the launch that writes the
+  // packed q|gate|rel projection's 8-bit rows writes the sink's as float32 rows in rv.b.h (SublayerNorm::AttnQ8F32,
+  // project_pair), not as bf16 ones.
+  const bool sink_f32 = parts3_rows(a.w_sink, R, L);
   bool q_staged = false;
   bool q_normed = false;
   const float* in_raw[3] = {rv.b.x, rv.b.x, rv.b.x};
@@ -1739,15 +1743,17 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
     float* x_dst = (x_src == rv.b.x) ? rv.b.post_out : rv.b.x;
     const int nq = a.res_queries();
     const bool q_dual = a.loop_rank == 0 && a.stacked_qgr && a.w_qgr.q8_inputs() && (H % 32 == 0) &&
-                        gemm_reads_split(rv.b.h, H, a.w_sink, H, L);
+                        (gemm_reads_split(rv.b.h, H, a.w_sink, H, L) || sink_f32);
     const bool swa_reuse = is_swa && same_norm(a.q_norm_in, a.k_norm_in) && same_norm(a.q_norm_in, a.v_norm_in) &&
                            a.w_k.q8_inputs() && a.w_v.q8_inputs();
     const bool fuse_q_norm = q_dual && (!is_swa || swa_reuse);
+    const SublayerNorm q_norm = !fuse_q_norm ? SublayerNorm::None
+                                : sink_f32   ? SublayerNorm::AttnQ8F32
+                                             : SublayerNorm::AttnQ8Split;
     shortconv_res_mix_norm(spc, x_src, x_dst, rv.b.res_bank, ps.res->res_n, a.res_query, nq,
-                           (fuse_q_norm && is_swa) ? nullptr : rv.b.attn_in,
-                           fuse_q_norm ? SublayerNorm::AttnQ8Split : SublayerNorm::None,
-                           fuse_q_norm ? a.q_norm_in.w : nullptr, a.q_norm_in.offset, a.q_norm_in.eps, nullptr, H,
-                           nullptr, false, s->P, R, H, L);
+                           (fuse_q_norm && is_swa) ? nullptr : rv.b.attn_in, q_norm,
+                           fuse_q_norm ? a.q_norm_in.w : nullptr, a.q_norm_in.offset, a.q_norm_in.eps,
+                           q_norm == SublayerNorm::AttnQ8F32 ? rv.b.h : nullptr, H, nullptr, false, s->P, R, H, L);
     if (pend.res_push) ++ps.res->res_n;
     ps.res->pending = {};
     ps.res->x_cur = x_dst;
@@ -1827,28 +1833,36 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
   }
 
   // The norm of x for two projections that read it in different forms, w in 8 bits and its companion (a sink or
-  // dynamic-tap projection) as bf16 rows: one launch writes both, which lie apart in the scratch.
+  // dynamic-tap projection) as bf16 rows, or as float32 rows in rv.b.h where its bf16 weights take those (parts3_rows:
+  // Launch::parts2 or parts3): one launch writes both, which lie apart.
   auto project_pair = [&](const float* x, const Norm& n, const Lin& w, int cols, float* out, int ld_out,
                           const Lin& companion, int companion_cols, float* companion_out) {
-    const bool dual = round_q8 && w.q8_inputs() && gemm_reads_split(rv.b.h, H, companion, H, L);
+    const bool split_rows = gemm_reads_split(rv.b.h, H, companion, H, L);
+    const bool f32_rows = !split_rows && parts3_rows(companion, R, L) && H % 32 == 0;
+    const bool dual = round_q8 && w.q8_inputs() && (split_rows || f32_rows);
     if (dual) {
-      rmsnorm_q8_split(x, H, n.w, n.offset, n.eps, R, H, L);
+      if (split_rows) rmsnorm_q8_split(x, H, n.w, n.offset, n.eps, R, H, L);
+      else rmsnorm_split(x, H, n.w, n.offset, n.eps, R, H, L, true, rv.b.h);  // the 8-bit rows, rmsnorm's beside
+      auto project_companion = [&](const Launch& on) {
+        if (split_rows) gemm_presplit(companion, companion_cols, H, companion_out, companion_cols, R, false, on);
+        else gemm(rv.b.h, H, companion, companion_cols, H, companion_out, companion_cols, R, false, on);
+      };
       // The companion (the sink's 24 columns: a 3-block launch, ~3.5 us) beside the wide GEMM on the side stream: it
-      // reads only the split rows, which nothing writes until the join after the wide GEMM, and writes only its
-      // own output.  Option side_companion=0: in turn.  Same launches, same bits.
+      // reads only its rows, which nothing writes until the join after the wide GEMM, and writes only its own
+      // output.  Option side_companion=0: in turn.  Same launches, same bits.
       if (ko.side_companion && ps.round && L.side && L.side->st && ko.side_stream) {
         Launch on = L;
         on.st = L.side->st;
         on.side = nullptr;
         CK(cudaEventRecord(L.side->fork, L.st));
         CK(cudaStreamWaitEvent(on.st, L.side->fork, 0));
-        gemm_presplit(companion, companion_cols, H, companion_out, companion_cols, R, false, on);
+        project_companion(on);
         CK(cudaEventRecord(L.side->join, on.st));
         gemm_presplit(w, cols, H, out, ld_out, R, false, L);
         CK(cudaStreamWaitEvent(L.st, L.side->join, 0));
       } else {
         gemm_presplit(w, cols, H, out, ld_out, R, false, L);
-        gemm_presplit(companion, companion_cols, H, companion_out, companion_cols, R, false, L);
+        project_companion(L);
       }
     } else if (ko.proj_norm_q8 && fused && !ps.round && R > 16 && H % 32 == 0 && w.q8_inputs() &&
                companion.q8_inputs()) {
@@ -1897,7 +1911,8 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
 
   if (q_staged) {
     gemm_presplit(a.w_qgr, 2 * q_dim + nh * dr, H, rv.b.proj, rv.ld_proj, R, false, L);
-    gemm_presplit(a.w_sink, nh, H, rv.b.sink, nh, R, false, L);
+    if (sink_f32) gemm(rv.b.h, H, a.w_sink, nh, H, rv.b.sink, nh, R, false, L);
+    else gemm_presplit(a.w_sink, nh, H, rv.b.sink, nh, R, false, L);
   } else if (q_normed) {
     if (a.stacked_qgr) {
       gemm(rv.b.h, H, a.w_qgr, 2 * q_dim + nh * dr, H, rv.b.proj, rv.ld_proj, R, false, L);

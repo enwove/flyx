@@ -283,6 +283,17 @@ void fused_producers(const std::string& layout) {
       g_fail += !same8;
       gemm_blocks_staged(qg, H, y2, N, rows, false, TL);
       same("rmsnorm in 8 bits, Q4_K GEMM");
+      // ... and rmsnorm's float32 rows beside the 8 bits (also: a bf16 GEMM under Launch::parts2 or parts3 reads them)
+      float* also = dev<float>(size_t(rows) * H);
+      CK(cudaMemset(also, 0xff, size_t(rows) * H * sizeof(float)));
+      poison8(H);
+      rmsnorm_split(x, H, dwn, 1.f, 1e-6f, rows, H, TL, true, also);
+      const bool also8 = q8_rows(rows, H) == staged;
+      std::printf("  %-4s %-48s\n", also8 ? "ok" : "FAIL",
+                  ("rmsnorm in 8 bits beside float32 rows: blocks_stage's" + tag).c_str());
+      g_fail += !also8;
+      expect("rmsnorm_split's float32 rows beside its 8 bits: rmsnorm's" + tag, down(also, size_t(rows) * H),
+             down(h, size_t(rows) * H), 0);
     }
     {  // SwiGLU -> the down projection
       float *gu = up(randv(size_t(rows) * 2 * I)), *act = dev<float>(size_t(rows) * I);

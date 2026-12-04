@@ -2506,7 +2506,11 @@ struct KvShortConv {
 // Fused Inkling-2 sublayer boundary for rounds (1..16 rows, H <= 5120):
 // shortconv_pass(post_raw) + residual update (+ optional res_push to bank) + attn_res_mix (+ optional rmsnorm).
 // Runs 1 block (512 threads) per row (zero redundant ShortConv/bank reads), bit-identical to
-// separate shortconv_pass + res_push + attn_res_mix + rmsnorm(_q8_split / _moe_q8).
+// separate shortconv_pass + res_push + attn_res_mix + rmsnorm(_q8_split / _moe_q8).  The norm: none; float32 rows
+// (F32, norm_y); those and the expert GEMMs' 8-bit rows (MoeQ8: rmsnorm_moe_q8's); a round's 8-bit rows in the split
+// scratch with, for a GEMM on bf16 weights beside them, its bf16 rows there (AttnQ8Split: rmsnorm_q8_split's) or, where
+// those weights take float32 rows (Launch::parts2 or parts3), rmsnorm's float32 rows [rows][H] at norm_y (AttnQ8F32:
+// rmsnorm_split's with also).
 struct SublayerPostConv {
   const float* post_raw = nullptr;
   const float* conv_w = nullptr;
@@ -2519,7 +2523,7 @@ struct SublayerPostConv {
   int ch_off = 0, ch_total = 0, conv = 0;
   bool res_push = false;
 };
-enum class SublayerNorm { None, F32, MoeQ8, AttnQ8Split };
+enum class SublayerNorm { None, F32, MoeQ8, AttnQ8Split, AttnQ8F32 };
 struct MoeScratch;
 void shortconv_res_mix_norm(const SublayerPostConv& sc, const float* x_src, float* x_dst, float* bank, int n_blocks,
                             const float* queries, int n_queries, float* mix_out, SublayerNorm norm_mode,
