@@ -11,8 +11,9 @@
 // Where page-locked memory is capped (Windows: WDDM lends a process about half the RAM, interfaces::pinned_left), the
 // offloaded weights must fit it too: the load maps the cold experts' host pages there (plan_offload), and past it falls
 // back to the CPU path, which keeps a second, pageable copy of them beside its planes and so needs about twice those
-// bytes, more than its host guard (kCpuPathHostShare of the host room) allows once they pass half the RAM.  So past the
-// page-locked room the file does not load (Qwen4-35B-A3B UD-Q6_K and up on 16 GB + 32 GB, as the load fails there),
+// bytes, more than its host guard (kCpuPathHostShare of the host room) allows once they pass half the RAM; a layer the
+// CPU path does not compute (gpt-oss's) keeps every expert on the GPU instead.  So past the page-locked room the file
+// does not load (Qwen4-35B-A3B UD-Q6_K and up on 16 GB + 32 GB, as the load fails there),
 // and the table gets only what the expert pages leave (bind.cpp's order).  The listing's offloaded bytes are a lower
 // bound: the load also keeps its runtime and context on the GPU, which moves a few more experts to the host.
 #pragma once

@@ -1,6 +1,6 @@
 # Models, Drafters, and Long-Context Sizing
 
-Reference for supported model architectures (Qwen3.5 / Qwen3.8, Qwen3, Qwen4Exp, Inkling-2, Llama), file formats, Hugging Face Hub loading, speculative drafters, and GPU/RAM/disk KV sizing.
+Reference for supported model architectures (Qwen3.5 / Qwen3.8, Qwen3, Qwen4Exp, Inkling-2, gpt-oss, Llama), file formats, Hugging Face Hub loading, speculative drafters, and GPU/RAM/disk KV sizing.
 
 ---
 
