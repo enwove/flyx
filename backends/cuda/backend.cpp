@@ -1028,7 +1028,8 @@ const std::vector<OptionSpec>& option_specs() {
          return true;
        },
        [](const BackendOptions& o, const BackendOptions& def) -> std::string {
-         return o.kernels.ahead_blocks != def.kernels.ahead_blocks
+         // (given: a 0 that turns a GPU table's count off is said too)
+         return o.ahead_blocks_given || o.kernels.ahead_blocks != def.kernels.ahead_blocks
                     ? "ahead_blocks=" + std::to_string(o.kernels.ahead_blocks)
                     : "";
        }},

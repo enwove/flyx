@@ -4909,6 +4909,14 @@ void env_aliases() {
               counts("rtx5090", nullptr, 120) == std::pair<int, int>(own.guess_k, own.prefetch_k) &&
               counts("rtx5090", "prefetch_k=8", 0).second == 8,
           "a table's counts of guessed experts: the GPUs it names, no option given");
+  // So does its count of blocks that ask L2 ahead (ahead_blocks), 0 to 64: a given 0 stands against the table's count,
+  // and the options' line says it.
+  require(!resolved(nullptr, {}).ahead_blocks_given && resolved(nullptr, {}).kernels.ahead_blocks == 0 &&
+              resolved("ahead_blocks=0", {}).ahead_blocks_given && resolved("ahead_blocks=64", {}).ahead_blocks_given &&
+              resolved("ahead_blocks=64", {}).kernels.ahead_blocks == 64 &&
+              describe(resolved("ahead_blocks=0", {})) == "ahead_blocks=0" &&
+              describe(resolved("ahead_blocks=8", {})) == "ahead_blocks=8",
+          "ahead_blocks given by option, and said where given");
 
   // The options given override the variables, whichever way.
   const BackendOptions over =
@@ -5096,7 +5104,8 @@ void env_aliases() {
   for (const char* bad : {"sc_cluster=2", "moe_vec=2", "warm=8", "warm=-1", "expert_prefetch=3", "guess=16",
                           "guess_k=-1", "side_kv=yes", "warm=", "expert_hybrid_share=101",
                           "expert_hybrid_share=-4", "expert_hybrid_share=", "moe_nvfp4_rounds=1",
-                          "moe_nvfp4_rounds=", "moe_vec_rounds=vec", "moe_pairs_f16=2", "moe_pairs_f16="}) {
+                          "moe_nvfp4_rounds=", "moe_vec_rounds=vec", "moe_pairs_f16=2", "moe_pairs_f16=",
+                          "ahead_blocks=65", "ahead_blocks=-1", "ahead_blocks="}) {
     BackendOptions o;
     std::string err;
     require(!parse_options(bad, &o, &err) && !err.empty(), bad);
