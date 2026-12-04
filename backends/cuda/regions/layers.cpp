@@ -2436,6 +2436,7 @@ static bool hybrid_down_round(const Pass& ps, const MoeBlock& f, const MoeScratc
   return f.mapped && f.mapped->hybrid_down && f.mapped->cpu_ok_down &&
          ((ps.hybrid_down >> int(ps.rows >= kHybridTakeWideRows)) & 1) &&
          moe_situ_exact(ps.v.L, ps.rows, f.gate_up) && msc && msc->down_buf && msc->q8_a &&
+         (!moe_q8_mins(f.down) || msc->q8_s) &&
          msc->q8_capacity() >= size_t(ps.rows) * size_t(f.top_k) * size_t(f.inter);
 }
 
@@ -2463,6 +2464,7 @@ static const int* hybrid_ring(const Pass& ps, const MoeBlock& f, const MoeScratc
   } else {
     a.q8_a = sc.q8_a;
     a.q8_d = sc.q8_d;
+    if (with_down && (moe_q8_mins(g) || (f.separate_gate_up && moe_q8_mins(f.up)))) a.q8_s = sc.q8_s;
   }
   a.K = f.hidden;
   a.N = f.separate_gate_up ? 2 * f.inter : g.N;
@@ -2577,6 +2579,7 @@ static void hybrid_land_down(const Pass& ps, const MoeBlock& f, const MoeScratch
     a.visit = rv.b.hybrid_visit;
     a.q8_a = rv.b.hybrid_box->x();
     a.q8_d = rv.b.hybrid_box->dx();
+    a.q8_s = rv.b.hybrid_box->ds();
     a.W = blocks.blk.data;
     a.D = blocks.blk.scales;
     a.RS = g.rs;
@@ -2598,7 +2601,7 @@ static void hybrid_land_down(const Pass& ps, const MoeBlock& f, const MoeScratch
     a.ld_out = f.inter;
     hybrid_finish(a, dtype, true, pairs, rv.L.st);
   }
-  hybrid_stage_q8_late(rv.b.hybrid_visit, rv.b.moe_act, f.inter, f.inter, sc, pairs, rv.L.st);
+  hybrid_stage_q8_late(rv.b.hybrid_visit, rv.b.moe_act, f.inter, f.inter, sc, pairs, rv.L.st, moe_q8_mins(d));
   {
     const int down_dtype = hybrid_dtype(ps, d);
     const ExpertMat blocks = nvfp4_q8_view(d);
@@ -2607,6 +2610,7 @@ static void hybrid_land_down(const Pass& ps, const MoeBlock& f, const MoeScratch
     a.visit = rv.b.hybrid_visit;
     a.q8_a = sc.q8_a;
     a.q8_d = sc.q8_d;
+    a.q8_s = sc.q8_s;
     a.W = blocks.blk.data;
     a.D = blocks.blk.scales;
     a.RS = d.rs;
@@ -2758,7 +2762,8 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
     if (f.loop_rank == 0) nmode = (round_q8 && H % 32 == 0) ? SublayerNorm::MoeQ8 : SublayerNorm::F32;
     shortconv_res_mix_norm(spc, x_src, x_dst, rv.b.res_bank, ps.res->res_n, f.res_query, 1,
                            nmode == SublayerNorm::None ? rv.b.attn_in : nullptr, nmode, f.norm.w, f.norm.offset,
-                           f.norm.eps, rv.b.h, H, msc, moe_q8_mins(f.gate_up), s->P, R, H, L);
+                           f.norm.eps, rv.b.h, H, msc,
+                           moe_q8_mins(f.gate_up) || (f.separate_gate_up && moe_q8_mins(f.up)), s->P, R, H, L);
     if (pend.res_push) ++ps.res->res_n;
     ps.res->pending = {};
     ps.res->x_cur = x_dst;
@@ -2827,7 +2832,8 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
     CK(cudaMemcpyAsync(rv.b.h, cur, size_t(R) * H * sizeof(float), cudaMemcpyDeviceToDevice, st));
   } else if (!norm_done) {
     if (round_q8)
-      rmsnorm_moe_q8(cur, H, f.norm.w, f.norm.offset, f.norm.eps, rv.b.h, H, R, H, *msc, moe_q8_mins(f.gate_up), st);
+      rmsnorm_moe_q8(cur, H, f.norm.w, f.norm.offset, f.norm.eps, rv.b.h, H, R, H, *msc,
+                     moe_q8_mins(f.gate_up) || (f.separate_gate_up && moe_q8_mins(f.up)), st);
     else if (router_presplit)
       rmsnorm_split(cur, H, f.norm.w, f.norm.offset, f.norm.eps, R, H, L, false, rv.b.h);
     else
@@ -2895,7 +2901,8 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
     const bool hybrid = !gather && hybrid_round(ps, f, msc), hybrid_q8 = hybrid && hybrid_q8_rows(ps, f.gate_up);
     const bool hybrid_down = hybrid && hybrid_down_round(ps, f, msc);
     const bool need_mins = moe_q8_mins(gate) || (f.separate_gate_up && moe_q8_mins(f.up));
-    if (hybrid_q8 && (!q8_in || (need_mins && !x_staged_moe_mins)))
+    const bool mins_ready = round_q8 || (pre_q8 && x_staged_moe_mins);
+    if (hybrid_q8 && (!q8_in || (need_mins && !mins_ready)))
       moe_stage_q8(moe_in, H, H, R, *msc, need_mins, st);
     const int* gate_ids = hybrid ? hybrid_ring(ps, f, *msc, ids, nullptr, nullptr, hybrid_down) : ids;
     const BankRange every = hybrid && R > 1 ? BankRange{0, E} : BankRange{};

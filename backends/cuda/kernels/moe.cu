@@ -2162,9 +2162,10 @@ void hybrid_finish(const HybridFinish& a, int dtype, bool fuse_act, int pairs, c
   if (pairs > 0) ops->hybrid_finish(a, fuse_act, pairs, st);
 }
 
+template <bool MINS>
 __global__ void __launch_bounds__(256)
     k_hybrid_stage_q8_late(const HybridVisit* __restrict__ visit, const float* __restrict__ x, int ldx, int K,
-                           int8_t* __restrict__ q8_a, float* __restrict__ q8_d) {
+                           int8_t* __restrict__ q8_a, float* __restrict__ q8_d, float* __restrict__ q8_s) {
   const HybridVisit& v = *visit;
   const int q = int(blockIdx.x);
   if (!v.late || q >= v.count) return;
@@ -2184,20 +2185,32 @@ __global__ void __launch_bounds__(256)
     float m = fmaxf(fmaxf(fabsf(val.x), fabsf(val.y)), fmaxf(fabsf(val.z), fabsf(val.w)));
 #pragma unroll
     for (int o = 4; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    float dg = 0.f;
+    int s16 = 0;
     if (grp < units) {
-      const float dg = m / 127.f;
+      dg = m / 127.f;
       const int p0 = q8_of(val.x, dg), p1 = q8_of(val.y, dg), p2 = q8_of(val.z, dg), p3 = q8_of(val.w, dg);
       const uint32_t packed = uint32_t(uint8_t(int8_t(p0))) | (uint32_t(uint8_t(int8_t(p1))) << 8) |
                               (uint32_t(uint8_t(int8_t(p2))) << 16) | (uint32_t(uint8_t(int8_t(p3))) << 24);
       reinterpret_cast<uint32_t*>(q8_a + size_t(r) * K + size_t(grp) * 32)[sub] = packed;
       if (sub == 0) q8_d[size_t(r) * units + grp] = dg;
+      if constexpr (MINS) s16 = p0 + p1 + p2 + p3;
+    }
+    if constexpr (MINS) {
+      s16 += __shfl_xor_sync(0xffffffffu, s16, 1);
+      s16 += __shfl_xor_sync(0xffffffffu, s16, 2);
+      if (grp < units && (sub & 3) == 0) q8_s[(size_t(r) * units + grp) * 2 + (sub >> 2)] = dg * float(s16);
     }
   }
 }
 
 void hybrid_stage_q8_late(const HybridVisit* visit, const float* act, int ld_act, int K, const MoeScratch& sc,
-                          int pairs, cudaStream_t st) {
-  if (pairs > 0) k_hybrid_stage_q8_late<<<pairs, 256, 0, st>>>(visit, act, ld_act, K, sc.q8_a, sc.q8_d);
+                          int pairs, cudaStream_t st, bool mins) {
+  if (pairs <= 0) return;
+  if (mins && sc.q8_s)
+    k_hybrid_stage_q8_late<true><<<pairs, 256, 0, st>>>(visit, act, ld_act, K, sc.q8_a, sc.q8_d, sc.q8_s);
+  else
+    k_hybrid_stage_q8_late<false><<<pairs, 256, 0, st>>>(visit, act, ld_act, K, sc.q8_a, sc.q8_d, nullptr);
 }
 
 void hybrid_finish_down(const HybridFinish& a, int dtype, int pairs, cudaStream_t st) {

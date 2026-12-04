@@ -12,8 +12,10 @@
 #include <string>
 #include <tuple>
 
+#include "backends/cuda/runtime/offload/cpu_gate_up.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/offload/expert_profile.h"
+#include "backends/cuda/runtime/offload/hybrid_pool.h"
 
 namespace flyx::cuda {
 
@@ -474,16 +476,46 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
     }
     std::set<std::pair<int, int>> pairs;
     if (o.expert_adapt) plan.workspace_bytes = size_add(plan.workspace_bytes, vmm_granularity());
+    int max_hybrid_down_I = 0;
+    const int rounds = nvfp4_rounds_of(o.kernels);
+    const size_t granule = vmm_granularity();
+    auto mapped_hybrid_dtype = [&](int w, size_t hot) -> int {
+      const auto& src = weight(w);
+      const auto layout = expert_layout(src, o.packed_blocks);
+      if (layout.payload_bytes() < granule && hot) return 0;
+      if (layout.format == ExpertLayout::ggml_blocks) return src.activations == FLYX_ACT_Q8 ? src.t->dtype : 0;
+      if (layout.format == ExpertLayout::nvfp4 && rounds != kNvfp4RoundsMma)
+        return rounds == kNvfp4RoundsQ8 ? FLYX_DT_GGML_NVFP4 : FLYX_DT_NVFP4;
+      return 0;
+    };
     for (int i = 0; i < d.n_blocks; ++i) {
       if (d.blocks[i].kind != FLYX_BLOCK_MOE) continue;
       const auto& f = d.blocks[i].moe;
-      if (plan.hot[first(f)] < f.n_experts && pairs.emplace(first(f), f.down).second) {
-        const size_t n = f.n_experts;
-        plan.workspace_bytes = size_add(plan.workspace_bytes, n * (2 * sizeof(uint32_t) + sizeof(int) + sizeof(uint8_t)));
-        plan.pageable_bytes =
-            size_add(plan.pageable_bytes, n * (3 * sizeof(uint32_t) + 2 * sizeof(int) + 3 * sizeof(uint64_t)));
+      const size_t hot = std::min(size_t(f.n_experts), size_t(plan.hot[first(f)]));
+      if (hot < size_t(f.n_experts)) {
+        if (pairs.emplace(first(f), f.down).second) {
+          const size_t n = f.n_experts;
+          plan.workspace_bytes = size_add(plan.workspace_bytes, n * (2 * sizeof(uint32_t) + sizeof(int) + sizeof(uint8_t)));
+          plan.pageable_bytes =
+              size_add(plan.pageable_bytes, n * (3 * sizeof(uint32_t) + 2 * sizeof(int) + 3 * sizeof(uint64_t)));
+        }
+        if (o.expert_hybrid >= 1 && o.kernels.moe_situ == kSituExact && f.hidden % 256 == 0 &&
+            f.hidden <= kCpuGateUpMaxK) {
+          const int dtype = mapped_hybrid_dtype(first(f), hot);
+          const int up_dtype = f.separate_gate_up ? mapped_hybrid_dtype(f.up, hot) : dtype;
+          if (cpu_gate_up_type(dtype) && !cpu_gate_up_f32(dtype) && (!f.separate_gate_up || up_dtype == dtype)) {
+            const int down_dtype = mapped_hybrid_dtype(f.down, hot);
+            const bool down_ok = down_dtype == FLYX_DT_GGML_NVFP4 || down_dtype == FLYX_DT_GGML_Q8_0 ||
+                                 down_dtype == FLYX_DT_GGML_Q4_K || down_dtype == FLYX_DT_GGML_IQ3_XXS;
+            const int down_align = (down_dtype == FLYX_DT_GGML_NVFP4 || down_dtype == FLYX_DT_GGML_Q8_0) ? 32 : 256;
+            if (down_ok && f.inter > 0 && f.inter % down_align == 0 && f.inter <= kCpuGateUpMaxK)
+              max_hybrid_down_I = std::max(max_hybrid_down_I, f.inter);
+          }
+        }
       }
     }
+    if (max_hybrid_down_I > 0)
+      plan.pageable_bytes = size_add(plan.pageable_bytes, hybrid_whole_scratch_bytes(max_hybrid_down_I));
   }
   std::set<int> placed;
   for (int i = 0; i < d.n_blocks; ++i) {
