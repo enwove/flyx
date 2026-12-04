@@ -210,9 +210,10 @@ class Chat {
                                     bool in_reasoning) const {
     return "";
   }
-  // Whether reply_grammar holds replies at all: false for a format whose replies have no grammar (harmony's), so that
-  // a request that needs one (a JSON answer, a call required) is refused for the format rather than for its tools.
-  virtual bool writes_reply_grammars() const { return false; }
+  // Whether reply_grammar holds replies at all, as a format that writes reply grammars does: false for a format whose
+  // replies have no grammar (harmony's), so that a request that needs one (a JSON answer, a call required) is refused
+  // for the format rather than for its tools.
+  virtual bool writes_reply_grammars() const { return true; }
   // The special tokens a reply in this format is written with, by their text: a format whose section and call
   // markers are control tokens (Inkling-2's <|message_model|>, <|content_text|>, <|end_message|>).  Where a reply
   // grammar's delimiter, separator or constant holds that text it takes the token and nothing else, and the token
