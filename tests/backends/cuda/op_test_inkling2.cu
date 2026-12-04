@@ -8802,4 +8802,113 @@ void test_inkling2_shortconv_fold_seqs() {
   }
 }
 
+// hring_put_seqs and draft_ctx_kv_seqs: a round's context rows of several sequences in one launch of each against
+// hring_put and draft_ctx_kv a sequence, byte for byte: each sequence's hidden ring and its drafter caches (every
+// cell: those of its rows' positions written, the others kept).  Sequences of 1 to 16 rows of the launch's rows from
+// different positions, caches of a slot a position and rings, one and two layers a launch, a sequence whose round
+// did nothing (untouched where the launch skips those), 19 sequences (more than a launch takes: launches in turn),
+// by the round's start and by the position.
+void test_inkling2_context_seqs() {
+  std::printf("inkling2 hring_put_seqs, draft_ctx_kv_seqs\n");
+  constexpr int kH = 300, kNkv = 2, kHd = 64, kCap = 128;
+  const double theta = 10000.0;
+  const std::vector<std::pair<const char*, std::vector<int>>> sets = {
+      {"one row", {1}},
+      {"3 + 8 + 1 + 4 rows", {3, 8, 1, 4}},
+      {"16 rows of one sequence", {16}},
+      {"19 sequences of a row", std::vector<int>(19, 1)},
+      {"2 + 2 + 2 + 2 + 2 + 2 + 2 + 2 rows", std::vector<int>(8, 2)},
+  };
+  for (int layers : {1, 2})
+    for (const auto& set : sets)
+      for (int by_start : {1, 0}) {
+        const std::vector<int>& rows = set.second;
+        const int n = int(rows.size());
+        int R = 0;
+        for (int r : rows) R += r;
+        seed("inkling2_context_seqs", layers, n, R, by_start);
+        const int ld = layers * 2 * kNkv * kHd;
+        const size_t layer_stride = size_t(kCap) * kNkv * kHd, cache = size_t(layers) * layer_stride;
+        float* d_hn = up(randv(size_t(R) * kH, 1.0));
+        float* d_kv = up(randv(size_t(R) * ld, 1.0));
+        float* d_norm = up(randv(size_t(layers) * kHd, 0.3));
+        std::vector<DevParams*> P(static_cast<size_t>(n));
+        std::vector<int> ring_of(static_cast<size_t>(n));
+        const std::vector<float> hring0 = as_f32(randv(size_t(kHring) * kH, 0.5));
+        Vec cache0 = randv(cache, 0.5);
+        round_f16(cache0);
+        float* d_hring[2][19];
+        kv16 *dK[2][19], *dV[2][19];
+        for (int i = 0; i < n; ++i) {
+          DevParams p{};
+          p.start = 7 + 5 * i;
+          p.position = p.start + 1 + i % 3;
+          p.round = 3 + i;
+          p.noop = n > 2 && i == 1;
+          P[size_t(i)] = up_raw(std::vector<DevParams>{p});
+          ring_of[size_t(i)] = i % 3 == 2 ? 24 : 0;  // a ring of 24 cells, or a slot a position
+          for (int copy : {0, 1}) {
+            d_hring[copy][i] = up_raw(hring0);
+            dK[copy][i] = up_f16(cache0);
+            dV[copy][i] = up_f16(cache0);
+          }
+        }
+        const int pos_sel = by_start ? kPosStart : kPosPosition;
+        const bool skip = by_start != 0;
+        std::vector<HringSeq> rings(static_cast<size_t>(n));
+        std::vector<CtxKvSeq> caches(static_cast<size_t>(n));
+        for (int i = 0, at = 0; i < n; at += rows[size_t(i)], ++i) {
+          const int r = rows[size_t(i)];
+          hring_put(P[size_t(i)], pos_sel, skip, d_hn + size_t(at) * kH, kH, r, d_hring[0][i], kH, 0);
+          draft_ctx_kv(d_kv + size_t(at) * ld, ld, d_norm, 1e-6f, theta, layers, kNkv, kHd, r, P[size_t(i)], pos_sel,
+                       skip, dK[0][i], dV[0][i], layer_stride, 0, ring_of[size_t(i)]);
+          rings[size_t(i)] = {P[size_t(i)], d_hring[1][i], at, r};
+          caches[size_t(i)] = {P[size_t(i)], dK[1][i], dV[1][i], layer_stride, at, r, ring_of[size_t(i)]};
+        }
+        hring_put_seqs(rings.data(), n, pos_sel, skip, d_hn, kH, kH, 0);
+        draft_ctx_kv_seqs(caches.data(), n, d_kv, ld, d_norm, 1e-6f, theta, layers, kNkv, kHd, pos_sel, skip, 0);
+        CK(cudaDeviceSynchronize());
+        std::vector<uint8_t> ring_bytes[2], cache_bytes[2];
+        for (int copy : {0, 1})
+          for (int i = 0; i < n; ++i) {
+            const auto h = device_bytes(d_hring[copy][i], hring0.size() * sizeof(float));
+            ring_bytes[copy].insert(ring_bytes[copy].end(), h.begin(), h.end());
+            for (const kv16* c : {dK[copy][i], dV[copy][i]}) {
+              const auto b = device_bytes(c, cache * sizeof(kv16));
+              cache_bytes[copy].insert(cache_bytes[copy].end(), b.begin(), b.end());
+            }
+          }
+        const std::string tag = std::string(set.first) + ", " + std::to_string(layers) +
+                                (layers > 1 ? " layers" : " layer") +
+                                (by_start ? ", from the round's start" : ", from the position");
+        seqs_expect("hring_put_seqs == a launch a sequence, " + tag, ring_bytes[1] == ring_bytes[0]);
+        seqs_expect("draft_ctx_kv_seqs == a launch a sequence, " + tag, cache_bytes[1] == cache_bytes[0]);
+        // Something was written: a sequence's ring and caches differ from what they held (but the one skipped).
+        bool wrote = true;
+        const size_t ring_size = hring0.size() * sizeof(float), cache_size = cache * sizeof(kv16);
+        std::vector<uint8_t> ring_before(ring_size);
+        std::memcpy(ring_before.data(), hring0.data(), ring_size);
+        kv16* fresh = up_f16(cache0);
+        const std::vector<uint8_t> cache_before = device_bytes(fresh, cache_size);
+        CK(cudaFree(fresh));
+        for (int i = 0; i < n; ++i) {
+          const bool skipped = skip && n > 2 && i == 1;
+          const auto ring_at = ring_bytes[1].begin() + std::ptrdiff_t(size_t(i) * ring_size);
+          wrote = wrote && std::equal(ring_before.begin(), ring_before.end(), ring_at) == skipped;
+          for (int half : {0, 1}) {  // K's cache, then V's
+            const auto cache_at = cache_bytes[1].begin() + std::ptrdiff_t((size_t(i) * 2 + half) * cache_size);
+            wrote = wrote && std::equal(cache_before.begin(), cache_before.end(), cache_at) == skipped;
+          }
+        }
+        seqs_expect("hring_put_seqs, draft_ctx_kv_seqs: every sequence's ring and caches written, but a round's "
+                    "that did nothing, " + tag, wrote);
+        for (int i = 0; i < n; ++i) {
+          CK(cudaFree(P[size_t(i)]));
+          for (int copy : {0, 1})
+            for (void* p : std::initializer_list<void*>{d_hring[copy][i], dK[copy][i], dV[copy][i]}) CK(cudaFree(p));
+        }
+        for (void* p : std::initializer_list<void*>{d_hn, d_kv, d_norm}) CK(cudaFree(p));
+      }
+}
+
 }  // namespace flyx::optest

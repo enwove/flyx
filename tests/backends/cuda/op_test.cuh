@@ -415,6 +415,7 @@ void test_inkling2_shortconv();
 void test_inkling2_shortconv_seqs();
 void test_inkling2_accept_seqs();
 void test_inkling2_shortconv_fold_seqs();
+void test_inkling2_context_seqs();
 void test_inkling2_sublayer_fusion();
 void test_inkling2_sublayer_seqs();
 void test_inkling2_rel_prep_kv_sc();

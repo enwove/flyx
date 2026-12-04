@@ -24,6 +24,7 @@ void test_shortconv() {
   test_inkling2_shortconv_seqs();
   test_inkling2_accept_seqs();
   test_inkling2_shortconv_fold_seqs();
+  test_inkling2_context_seqs();
 }
 
 void test_rel_attention() {

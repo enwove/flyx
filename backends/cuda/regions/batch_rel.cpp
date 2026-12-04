@@ -342,20 +342,32 @@ void dspark_draft_group(const BatchPass& bp, const DSparkBlock& b, const size_t*
 
 // DSpark's context of a round's rows (dspark_context) for every sequence at once: the mixes of the tapped rows, their
 // norms and the K/V projections of the three layers on all the rows (the weights read once), each sequence's rows of
-// them into its own hidden ring and drafter caches at its positions.  A row's mix, norm and projection are its own
-// whatever rows run with it: what dspark_context writes for the sequence.
+// them into its own hidden ring and drafter caches at its positions: a launch for all the sequences where the
+// model's layers run fused (hring_put_seqs, draft_ctx_kv_seqs; the option: the copies have no fused override), a
+// launch a sequence with the generic ones (hring_put, draft_ctx_kv on the same entries).  A row's mix, norm and
+// projection are its own whatever rows run with it: what dspark_context writes for the sequence.
 void dspark_context_rows(const BatchPass& bp, const DSparkBlock& b) {
   const RowView& v = bp.v;
   const flyx_bmodel* m = bp.seq[0].s->m;
   const int H = b.hidden, R = bp.rows, nkv = b.nkv, hd = b.hd;
   const cudaStream_t st = v.L.st;
   const float* feats = v.b.feats + b.feats_offset;
+  const int n = int(bp.seq.size());
+  const bool one_launch = m->opt.fusion;
   dspark_ctx_mix_norm(feats, v.ld_feats, b.markov_ctx_mix, b.markov_ctx_norm.w, b.markov_ctx_norm.eps, b.n_taps, R, H,
                       v.b.cx, st);
+  std::vector<HringSeq> rings(bp.seq.size());
   for (size_t i = 0; i < bp.seq.size(); ++i) {
     const Pass& q = bp.seq[i];
-    hring_put(q.s->P, kPosStart, true, v.b.cx + size_t(bp.first[i]) * H, H, q.rows, q.s->ring, H, st);
+    rings[i] = {q.s->P, q.s->ring, bp.first[i], q.rows};
   }
+  if (one_launch) {
+    hring_put_seqs(rings.data(), n, kPosStart, true, v.b.cx, H, H, st);
+  } else {
+    for (const HringSeq& q : rings)
+      hring_put(q.P, kPosStart, true, v.b.cx + size_t(q.first) * H, H, q.rows, q.hring, H, st);
+  }
+  std::vector<CtxKvSeq> caches(bp.seq.size());
   for (int j = 0; j < b.layers(); ++j) {
     const auto& l = block<DSparkLayer>(m, b.first_layer + j);
     dspark_ctx_mix_norm(feats, v.ld_feats, l.ctx_mix, l.ctx_norm.w, l.ctx_norm.eps, b.n_taps, R, H, v.b.cx, st);
@@ -368,8 +380,15 @@ void dspark_context_rows(const BatchPass& bp, const DSparkBlock& b) {
     for (size_t i = 0; i < bp.seq.size(); ++i) {
       const Pass& q = bp.seq[i];
       const KvBuf& kv = q.s->kv[size_t(l.kv)];
-      draft_ctx_kv(v.b.ckv + size_t(bp.first[i]) * v.ld_ckv, v.ld_ckv, l.k_ctx_norm.w, l.k_ctx_norm.eps, b.theta, 1,
-                   nkv, hd, q.rows, q.s->P, kPosStart, true, kv.k16(0), kv.v16(0), kv.layer_stride, st, kv.ring);
+      caches[i] = {q.s->P, kv.k16(0), kv.v16(0), kv.layer_stride, bp.first[i], q.rows, kv.ring};
+    }
+    if (one_launch) {
+      draft_ctx_kv_seqs(caches.data(), n, v.b.ckv, v.ld_ckv, l.k_ctx_norm.w, l.k_ctx_norm.eps, b.theta, 1, nkv, hd,
+                        kPosStart, true, st);
+    } else {
+      for (const CtxKvSeq& q : caches)
+        draft_ctx_kv(v.b.ckv + size_t(q.first) * v.ld_ckv, v.ld_ckv, l.k_ctx_norm.w, l.k_ctx_norm.eps, b.theta, 1,
+                     nkv, hd, q.rows, q.P, kPosStart, true, q.dK, q.dV, q.layer_stride, st, q.ring);
     }
   }
 }

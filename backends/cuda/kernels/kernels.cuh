@@ -2053,6 +2053,23 @@ void tap_copy(const bf16* x, int H, float* feats, int ld_feats, int slot, int ro
 void draft_ctx_kv(const float* kv, int ld, const float* k_norms, float eps, double theta, int layers, int nkv, int hd,
                   int rows, const DevParams* P, int pos_sel, bool skip_if_noop, kv16* dK, kv16* dV,
                   size_t layer_stride, cudaStream_t st, int ring = 0);
+// draft_ctx_kv of several sequences' rows in one launch (a round of several sequences, regions/batch_rel.cpp): an
+// entry a sequence, which a launch takes by value: its parameters, its rows [first, first + rows) of kv, its caches
+// with their layer stride and ring; the other operands are draft_ctx_kv's.  Each sequence's cache rows what
+// draft_ctx_kv writes for its rows alone.  kCtxSeqs sequences a launch (more: launches in turn).
+constexpr int kCtxSeqs = FLYX_MAX_ROWS;
+struct CtxKvSeq {
+  const DevParams* P;
+  kv16* dK;
+  kv16* dV;
+  size_t layer_stride;
+  int first, rows, ring;
+};
+struct CtxKvSeqs {
+  CtxKvSeq e[kCtxSeqs];
+};
+void draft_ctx_kv_seqs(const CtxKvSeq* seqs, int n, const float* kv, int ld, const float* k_norms, float eps,
+                       double theta, int layers, int nkv, int hd, int pos_sel, bool skip_if_noop, cudaStream_t st);
 // Compare drafts with choices, advance P, write the ring entry.  With a
 // penalty in G the tokens emitted are counted in `reply`.
 void accept(DevParams* P, const DevGen* G, const int* drafts, const int* choice, int width,
@@ -2202,6 +2219,18 @@ void mtp_gather(const DevParams* P, int pos_sel, bool skip_if_noop, const float*
 // hring[(base + r) % kHring] = hn[r] for the last kHring of `rows` rows.
 void hring_put(const DevParams* P, int pos_sel, bool skip_if_noop, const float* hn, int ldh, int rows, float* hring,
                int H, cudaStream_t st);
+// hring_put of several sequences' rows in one launch, an entry a sequence as draft_ctx_kv_seqs': its parameters, its
+// rows [first, first + rows) of hn and its ring, which holds what hring_put writes for its rows alone.
+struct HringSeq {
+  const DevParams* P;
+  float* hring;
+  int first, rows;
+};
+struct HringSeqs {
+  HringSeq e[kCtxSeqs];
+};
+void hring_put_seqs(const HringSeq* seqs, int n, int pos_sel, bool skip_if_noop, const float* hn, int ldh, int H,
+                    cudaStream_t st);
 // out = the hidden row 0 of mtp_gather reads: h0, else hring's at base - 1 (EAGLE-4's residual of a draft step).
 void pair_hidden(const DevParams* P, int pos_sel, const float* h0, const float* hring, int H, float* out,
                  cudaStream_t st);
