@@ -2234,7 +2234,8 @@ void scratch_group_room() {
     }
   require(gemm_tuning_ahead_blocks(gemm_tuning_named("rtxpro6000")) == 8 &&
               gemm_tuning_ahead_blocks(gemm_tuning_named("rtxpro6000ws")) == 0 &&
-              gemm_tuning_ahead_blocks(gemm_tuning_named("rtx5090")) == 0 &&
+              gemm_tuning_ahead_blocks(gemm_tuning_named("rtx5090")) == 8 &&
+              gemm_tuning_ahead_blocks(gemm_tuning_named("rtx5070")) == 0 &&
               gemm_tuning_ahead_blocks(gemm_tuning_named("h100sxm")) == 0 && gemm_tuning_ahead_blocks(-1) == 0,
           "the tables' blocks that ask L2 ahead");
 }
