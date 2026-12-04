@@ -258,6 +258,7 @@ ojson snapshot_json(const Server& s, int recent) {
                {"tool_calls", r.tool_calls},
                {"grammar_fixes", r.grammar_fixes}};
     if (!r.response_id.empty()) j["id"] = r.response_id;
+    if (r.images.images > 0) j["images"] = image_rows_json(r.images);
     if (!r.error.empty()) j["error"] = r.error;
     if (r.superseded) j["cancel_reason"] = "superseded";
     if (!r.session_key.empty()) {
@@ -314,6 +315,7 @@ ojson snapshot_json(const Server& s, int recent) {
                       {"prompt_tokens", tt.prompt_tokens}, {"reused_tokens", tt.reused_tokens},
                       {"output_tokens", tt.output_tokens}, {"tool_calls", tt.tool_calls},
                       {"grammar_fixes", tt.grammar_fixes},
+                      {"images", {{"count", tt.images}, {"capped", tt.images_capped}}},
                       {"session_keys", {{"requests", tt.keyed}, {"own", tt.keyed_own}, {"adopted", tt.keyed_adopted},
                                         {"other", tt.keyed_other}}},
                       {"documents", {{"read", docs.parsed}, {"cache_hits", docs.hits}, {"cached", docs.entries},

@@ -407,6 +407,7 @@ void Recording::see(const JobEvent& ev) {
       prompt_tokens_ = u.prompt_tokens;
       cached_tokens_ = u.reused_tokens;
       output_tokens_ = output_tokens(u, ev.result.stop_token);
+      images_ = ev.result.images;
       const double rate = apps::decode_rate(output_tokens_, u.decode_ms);
       entry_["timing"] = {{"queue_ms", ev.queue_ms}, {"prefill_ms", u.prefill_ms}, {"decode_ms", u.decode_ms},
                           {"decode_tok_s", rate > 0 ? ojson(rate) : ojson(nullptr)},
@@ -430,6 +431,7 @@ void Recording::finish() {
   entry_["error"] = error_.empty() ? ojson(nullptr) : ojson(error_);
   entry_["usage"] = {{"prompt_tokens", prompt_tokens_}, {"cached_tokens", cached_tokens_},
                      {"output_tokens", output_tokens_}};
+  if (images_.images > 0) entry_["usage"]["images"] = image_rows_json(images_);
   entry_["ttft_ms"] = ttft_ms_ < 0 ? ojson(nullptr) : ojson(ttft_ms_);
   entry_["reasoning"] = RequestLog::clip(reasoning_, RequestLog::kStringBytes, reasoning_bytes_);
   entry_["content"] = RequestLog::clip(content_, RequestLog::kStringBytes, content_bytes_);

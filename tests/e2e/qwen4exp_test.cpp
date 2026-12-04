@@ -820,6 +820,143 @@ void test_drafters(const std::string& dir, const std::string& backend, bool fuse
   }
 }
 
+// A backend whose vision encoder holds `room` patches (vision_room) and refuses, for memory, an encode of more than
+// `refuse_above`, around cpu_ref's encoder.
+struct VisionRoomMock {
+  const flyx_backend_api* cpu = nullptr;
+  int32_t room = INT32_MAX, refuse_above = INT32_MAX;
+  int encodes = 0, refused = 0;
+};
+VisionRoomMock g_vroom;
+flyx_backend_api g_vroom_api;
+void (*g_vroom_refuse_hook)() = nullptr;  // run at each refusal: memory taken meanwhile
+
+int vroom_room(flyx_plan*, int32_t* out_patches) {
+  *out_patches = g_vroom.room;
+  return 0;
+}
+
+int vroom_encode(flyx_plan* p, const flyx_vision_input* in, float* out, int32_t cap_rows, int32_t* out_rows) {
+  ++g_vroom.encodes;
+  if (in->n_patches > g_vroom.refuse_above) {
+    ++g_vroom.refused;
+    if (g_vroom_refuse_hook) g_vroom_refuse_hook();
+    return FLYX_ERR_OOM;
+  }
+  return g_vroom.cpu->encode_vision(p, in, out, cap_rows, out_rows);
+}
+
+const flyx_backend_api* vroom_entry() { return &g_vroom_api; }
+
+// An image takes no more patches than the encoder holds (vision_room), nor than an encode refused for memory leaves:
+// it is encoded at fewer tokens, exactly as at a budget of those tokens, and the request is not refused.
+void test_vision_room(const std::string& dir) {
+  const std::string model_path = dir + "/qwen4exp_parent.gguf";
+  auto opt = base_opts("cpu_ref", true);
+  opt.mmproj_file = dir + "/qwen4exp_mmproj.gguf";
+  Engine ref;
+  load_or_throw(ref, model_path, opt, "vision room reference load");
+  g_vroom.cpu = ref.api();
+  g_vroom_api = *g_vroom.cpu;
+  g_vroom_api.name = "test-vision-room";
+  g_vroom_api.vision_room = vroom_room;
+  g_vroom_api.encode_vision = vroom_encode;
+  register_builtin_backend("test-vision-room", vroom_entry);
+  auto room_opt = opt;
+  room_opt.backend = "test-vision-room";
+  Engine roomy;
+  load_or_throw(roomy, model_path, room_opt, "vision room mock load");
+
+  using Cached = std::shared_ptr<const vision::CachedVision>;
+  auto encode = [](Engine& e, const interfaces::ImageInput& img, int budget) {
+    Cached cv;
+    std::string err;
+    require(e.encode_image(img, budget, &cv, &err), "encode_image: " + err);
+    return cv;
+  };
+  auto patches = [](const Cached& cv) {
+    int64_t n = 0;
+    for (size_t g = 0; g + 2 < cv->grid_thw.size(); g += 3)
+      n += int64_t(cv->grid_thw[g]) * cv->grid_thw[g + 1] * cv->grid_thw[g + 2];
+    return n;
+  };
+  auto same = [](const Cached& a, const Cached& b) {
+    return a->n_embeds == b->n_embeds && a->tokens == b->tokens && a->grid_thw == b->grid_thw &&
+           a->embeds.size() == b->embeds.size() &&
+           std::memcmp(a->embeds.data(), b->embeds.data(), a->embeds.size() * sizeof(float)) == 0;
+  };
+  const int budget = 64;
+  const auto img_full = make_test_ppm(256, 256, 3);
+  const Cached full = encode(ref, *img_full, budget);
+  const int64_t full_patches = patches(full);
+  require(full->n_embeds > 16 && full_patches > full->n_embeds, "a 256x256 image takes more than 16 tokens");
+
+  // Room for all its patches: as without a bound.
+  g_vroom = {g_vroom.cpu, int32_t(full_patches), INT32_MAX, 0, 0};
+  check(same(encode(roomy, *img_full, budget), full) && g_vroom.encodes == 1,
+        "an image within the encoder's room is encoded as asked");
+
+  // Room for a third: fewer tokens, the same as asking for them.
+  const auto img_room = make_test_ppm(256, 256, 41);
+  g_vroom = {g_vroom.cpu, int32_t(full_patches / 3), INT32_MAX, 0, 0};
+  const Cached capped = encode(roomy, *img_room, budget);
+  check(capped->n_embeds < full->n_embeds && patches(capped) <= full_patches / 3 && g_vroom.encodes == 1,
+        "an image past the encoder's room is encoded at fewer tokens (" + std::to_string(capped->n_embeds) + " of " +
+            std::to_string(full->n_embeds) + "), once");
+  check(same(capped, encode(ref, *img_room, capped->n_embeds)),
+        "the capped image is encoded as at a budget of its tokens");
+  check(same(encode(roomy, *img_room, budget), capped) && g_vroom.encodes == 1,
+        "the capped image is cached under the budget asked");
+  check(capped->full_embeds == full->n_embeds && full->full_embeds == full->n_embeds,
+        "a capped image records the tokens it takes uncapped");
+
+  // Evicted from the cache and encoded again where the encoder holds every patch: the budget it got, not more, so a
+  // conversation holding it keeps its tokens.  Another budget asked for the same image is its own.
+  g_vroom = {g_vroom.cpu, int32_t(full_patches), INT32_MAX, 0, 0};
+  roomy.drop_encoded_images_for_test();
+  const Cached again = encode(roomy, *img_room, budget);
+  check(same(again, capped) && again->full_embeds == full->n_embeds && g_vroom.encodes == 1,
+        "an image capped before is encoded again, after the cache evicts it, at the tokens it got (" +
+            std::to_string(again->n_embeds) + ")");
+  check(encode(roomy, *img_room, budget - 8)->n_embeds > capped->n_embeds,
+        "another budget for the capped image is not held to its grant");
+
+  // Room said, the encode refused for memory all the same: measured again, and 7/8 of the patches refused at most
+  // until one is not refused.  Refused only above the image's own patches less one, it loses one step, not half.
+  const auto img_once = make_test_ppm(256, 256, 63);
+  g_vroom = {g_vroom.cpu, INT32_MAX, int32_t(full_patches - 1), 0, 0};
+  const Cached once = encode(roomy, *img_once, budget);
+  check(g_vroom.refused == 1 && g_vroom.encodes == 2 && patches(once) < full_patches &&
+            patches(once) > full_patches / 2,
+        "an encode refused once for memory is encoded again at 7/8 of its patches at most, not half (" +
+            std::to_string(patches(once)) + " of " + std::to_string(full_patches) + ")");
+  check(same(once, encode(ref, *img_once, once->n_embeds)), "and as at a budget of its tokens");
+  const auto img_refused = make_test_ppm(256, 256, 87);
+  g_vroom = {g_vroom.cpu, INT32_MAX, int32_t(full_patches / 3), 0, 0};
+  const Cached after = encode(roomy, *img_refused, budget);
+  check(after->n_embeds < full->n_embeds && patches(after) <= full_patches / 3 && g_vroom.refused >= 1 &&
+            g_vroom.encodes == g_vroom.refused + 1,
+        "an encode refused for memory is encoded again at fewer tokens (" + std::to_string(after->n_embeds) +
+            " after " + std::to_string(g_vroom.refused) + " refused)");
+  check(same(after, encode(ref, *img_refused, after->n_embeds)),
+        "the image encoded after a refusal is as at a budget of its tokens");
+  // A room measured after the refusal that is below 7/8 of the patches refused is taken.
+  const auto img_measured = make_test_ppm(256, 256, 101);
+  g_vroom = {g_vroom.cpu, INT32_MAX, int32_t(full_patches - 1), 0, 0};
+  g_vroom_refuse_hook = [] { g_vroom.room = g_vroom.refuse_above / 4; };
+  const Cached measured = encode(roomy, *img_measured, budget);
+  g_vroom_refuse_hook = nullptr;
+  check(g_vroom.refused == 1 && patches(measured) <= (full_patches - 1) / 4,
+        "an encode refused for memory takes the room measured after it (" + std::to_string(patches(measured)) +
+            " patches)");
+
+  // No room at all: one token, not a refused request.
+  const auto img_none = make_test_ppm(256, 256, 129);
+  g_vroom = {g_vroom.cpu, 0, INT32_MAX, 0, 0};
+  const Cached one = encode(roomy, *img_none, budget);
+  check(one->n_embeds == 1 && same(one, encode(ref, *img_none, 1)), "an encoder with no room encodes one token");
+}
+
 void test_vision(const std::string& dir, const std::string& backend, bool fused) {
   const std::string mmproj = dir + "/qwen4exp_mmproj.gguf";
   const std::string mmproj_bad = dir + "/qwen4exp_mmproj_bad.gguf";
@@ -3271,6 +3408,7 @@ int main(int argc, char** argv) {
     if (backend == "cpu_ref") test_qwen4_chat(dir);
     test_drafters(dir, backend, fused);
     test_vision(dir, backend, fused);
+    if (backend == "cpu_ref") test_vision_room(dir);
     if (backend == "cuda") test_mapped_separate(dir, fused);
   } catch (const std::exception& ex) {
     std::fprintf(stderr, "%s\n", ex.what());

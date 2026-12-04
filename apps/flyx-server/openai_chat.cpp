@@ -56,10 +56,11 @@ const char* finish_reason(const GenerateResult& r, int tool_calls) {
 
 ojson usage_json(const GenerateResult& r) {
   const int out = output_tokens(r.usage, r.stop_token);
-  return {{"prompt_tokens", r.usage.prompt_tokens},
-          {"completion_tokens", out},
-          {"total_tokens", r.usage.prompt_tokens + out},
-          {"prompt_tokens_details", {{"cached_tokens", r.usage.reused_tokens}}}};
+  return with_capped_images({{"prompt_tokens", r.usage.prompt_tokens},
+                             {"completion_tokens", out},
+                             {"total_tokens", r.usage.prompt_tokens + out},
+                             {"prompt_tokens_details", {{"cached_tokens", r.usage.reused_tokens}}}},
+                            r.images);
 }
 
 // Shared terminal frame sequence for OpenAI SSE streams (chat completions & text completions).

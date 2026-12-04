@@ -217,6 +217,8 @@ void Telemetry::finish(int id, RequestRecord r) {
   t.output_tokens += r.output_tokens;
   t.tool_calls += r.tool_calls;
   t.grammar_fixes += r.grammar_fixes;
+  t.images += r.images.images;
+  t.images_capped += r.images.capped;
   if (r.keyed != RequestRecord::Keyed::kNone) {
     ++t.keyed;
     t.keyed_own += r.keyed == RequestRecord::Keyed::kOwn;

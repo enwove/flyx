@@ -207,11 +207,13 @@ ojson finished(ojson r, const Output& out, const GenerateResult& g, const Schedu
   r["output"] = out.items;
   const int produced = output_tokens(g.usage, g.stop_token);
   const int thinking = out.thinking.empty() ? 0 : std::min(produced, sched.count_text_tokens(out.thinking));
-  r["usage"] = {{"input_tokens", g.usage.prompt_tokens},
-                {"input_tokens_details", {{"cached_tokens", g.usage.reused_tokens}, {"cache_write_tokens", 0}}},
-                {"output_tokens", produced},
-                {"output_tokens_details", {{"reasoning_tokens", thinking}}},
-                {"total_tokens", g.usage.prompt_tokens + produced}};
+  r["usage"] = with_capped_images(
+      {{"input_tokens", g.usage.prompt_tokens},
+       {"input_tokens_details", {{"cached_tokens", g.usage.reused_tokens}, {"cache_write_tokens", 0}}},
+       {"output_tokens", produced},
+       {"output_tokens_details", {{"reasoning_tokens", thinking}}},
+       {"total_tokens", g.usage.prompt_tokens + produced}},
+      g.images);
   return r;
 }
 
