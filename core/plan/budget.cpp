@@ -199,7 +199,7 @@ KvTiers exact_of(KvTiers t) {
 
 // A session's device bytes at `ctx` with every K/V position on the GPU, read by the tiers' method.
 bool device_bytes(const flyx_backend_api* api, flyx_bmodel* bm, int ctx, const KvTiers& tiers, uint64_t* out,
-                  std::string* err = nullptr, bool* oom = nullptr) {
+                  std::string* err = nullptr, bool* oom = nullptr, flyx_seq_size* size = nullptr) {
   if (oom) *oom = false;
   const flyx_seq_layout l{ctx, INT32_MAX, tiers.method, tiers.method_arg, 0, tiers.strata_from};
   flyx_seq_size s{};
@@ -212,6 +212,7 @@ bool device_bytes(const flyx_backend_api* api, flyx_bmodel* bm, int ctx, const K
     return false;
   }
   *out = s.device;
+  if (size) *size = s;
   return true;
 }
 
@@ -456,15 +457,18 @@ struct TierPlacer {
   }
 };
 
-// The longest GPU-only context in [min_ctx, max_ctx) that fits in `available` bytes, in steps of 1024.
+// The longest GPU-only context in [min_ctx, max_ctx) that fits in `available` bytes, in steps of 1024, its host bytes
+// (checkpoints, a hosted store: a GPU-only layout's too) in host memory (`host_holds`).
+template <class HostHolds>
 bool fit_gpu_only(const flyx_backend_api* api, flyx_bmodel* bm, const KvTiers& tiers, uint64_t available, int max_ctx,
-                  int min_ctx, int* fitted_ctx, Budget* out) {
+                  int min_ctx, int* fitted_ctx, Budget* out, HostHolds host_holds) {
   int lo = (min_ctx + 1023) / 1024, hi = (max_ctx - 1) / 1024, best = 0;
   uint64_t best_bytes = 0;
   while (lo <= hi) {
     const int mid = (lo + hi) / 2;
     uint64_t b = 0;
-    if (device_bytes(api, bm, mid * 1024, tiers, &b) && b <= available) {
+    flyx_seq_size s{};
+    if (device_bytes(api, bm, mid * 1024, tiers, &b, nullptr, nullptr, &s) && b <= available && host_holds(s)) {
       best = mid, best_bytes = b;
       lo = mid + 1;
     } else {
@@ -632,7 +636,8 @@ bool account(const flyx_backend_api* api, flyx_bmodel* bm, bool has_drafter, boo
   uint64_t reserve = 0;
   if (!init_device_budget(api, bm, tiers, has_drafter, mostly_bf16, ledger, out, &mi, &reserve, err)) return false;
   uint64_t sb = 0;
-  if (!device_bytes(api, bm, max_ctx, tiers, &sb, err, &out->oom)) {
+  flyx_seq_size whole{};
+  if (!device_bytes(api, bm, max_ctx, tiers, &sb, err, &out->oom, &whole)) {
     // Not even a session's fixed state fits beside the weights (a round's graphs are sized on one): what makes room.
     if (out->oom)
       *err = "Not enough VRAM for a session beside the weights (" + *err + "). " +
@@ -640,6 +645,19 @@ bool account(const flyx_backend_api* api, flyx_bmodel* bm, bool has_drafter, boo
     return false;
   }
   out->session_bytes = out->whole_bytes = sb;
+  // What a session keeps in host memory wherever its K/V lies (checkpoints, a hosted QSA store), bounded as the load's
+  // final bill bounds it: by the K/V's host budget, or under --kv-ram 0 (K/V on the GPU, not these) by what the machine
+  // leaves.  A GPU-only layout past it fails the whole load after the fit, where a shorter context would hold.
+  uint64_t compulsory_host = out->host_budget, compulsory_pageable = out->host_pageable_budget;
+  if (tiers.ram == 0) {
+    KvTiers machine = tiers;
+    machine.ram = -1;
+    machine.pageable_host = true;
+    compulsory_host = compulsory_pageable = host_budget(machine, os::host_memory());
+  }
+  const auto host_holds = [&](const flyx_seq_size& s) {
+    return session_fits_host(s, compulsory_host, compulsory_pageable);
+  };
 
   const TierPlacer placer{api, bm, tiers, ledger->budget() ? ledger->available() : UINT64_MAX, out};
   const bool tiers_on = tiers.ram != 0 && out->host_budget > 0;
@@ -693,7 +711,7 @@ bool account(const flyx_backend_api* api, flyx_bmodel* bm, bool has_drafter, boo
     }
   }
   if (out->session_bytes > placer.room) {
-    if (min_ctx > 0 && fit_gpu_only(api, bm, tiers, placer.room, max_ctx, min_ctx, fitted_ctx, out)) {
+    if (min_ctx > 0 && fit_gpu_only(api, bm, tiers, placer.room, max_ctx, min_ctx, fitted_ctx, out, host_holds)) {
       out->ctx_limit = CtxLimit::kGpu;
       // With host memory for K/V, what the GPU lacks for the context asked for placed in tiers: a session with any
       // position in host memory keeps more on the GPU than its K/V's device part (its fixed state, the positions'
@@ -724,6 +742,23 @@ bool account(const flyx_backend_api* api, flyx_bmodel* bm, bool has_drafter, boo
       if (api->seq_size(bm, &al, &as) == 0 && as.copies > 0)
         *err += " The requested context must keep the target model's AUTO attention switch.";
     }
+    return false;
+  }
+  if (!host_holds(whole)) {
+    // Every position on the GPU, yet what the session keeps in host memory anyway does not fit there: the longest
+    // context whose GPU and host bills both hold, where the context is the load's to choose.
+    const uint64_t short_by = host_shortfall(whole, compulsory_host, compulsory_pageable);
+    if (min_ctx > 0 && fit_gpu_only(api, bm, tiers, placer.room, max_ctx, min_ctx, fitted_ctx, out, host_holds)) {
+      out->ctx_limit = CtxLimit::kHost;
+      out->ctx_need_more = short_by;
+      return true;
+    }
+    out->oom = true;
+    out->ctx_limit = CtxLimit::kHost;
+    out->ctx_need_more = short_by;
+    *err = "Not enough host memory for " + std::to_string(max_ctx) + "-token context: a session keeps " +
+           gb(whole.host) + " there beside its K/V on the GPU (checkpoints, a hosted store), " + gb(short_by) +
+           " more than the host memory left.";
     return false;
   }
   return true;

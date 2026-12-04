@@ -112,6 +112,7 @@ uint64_t g_oom_residue = 0;
 uint64_t g_expert_bytes = 64ull << 20;  // an expert's bytes, every layer's, on the GPU or in host memory
 uint64_t g_expert_page_bytes = 0;       // when > 0, round offloaded resident expert bytes down to this page size
 uint64_t g_session_host_bytes = 0;  // host memory every session keeps (its checkpoints), whatever its layout
+uint64_t g_session_host_per_ctx = 0;  // and a context position's, whatever its layout (a hosted store, say)
 // A QSA model's session (flyx_seq_size::qsa_round_bytes, qsa_prompt_bytes): a round's reads into the QSA layers'
 // device caches and a prompt row's (0: the backend's).
 uint64_t g_seq_qsa_round_bytes = 0, g_seq_qsa_prompt_bytes = 0;
@@ -734,7 +735,8 @@ int hook_size(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out)
   }
   if (!rc) {
     const int width = cuda::sequence_prefill_width(g_session_prefill_rows, g_ws_rows);
-    out->host += g_session_host_bytes + (width > 512 ? g_wide_session_host_bytes : 0);
+    out->host += g_session_host_bytes + (width > 512 ? g_wide_session_host_bytes : 0) +
+                 uint64_t(std::max(layout->max_ctx, 0)) * g_session_host_per_ctx;
   }
   if (!rc && g_seq_qsa_round_bytes) out->qsa_round_bytes = g_seq_qsa_round_bytes;
   if (!rc && g_seq_qsa_prompt_bytes) out->qsa_prompt_bytes = g_seq_qsa_prompt_bytes;
@@ -1139,6 +1141,7 @@ void reset_hooks() {
   g_expert_bytes = 64ull << 20;
   g_expert_page_bytes = 0;
   g_session_host_bytes = 0;
+  g_session_host_per_ctx = 0;
   g_seq_qsa_round_bytes = g_seq_qsa_prompt_bytes = 0;
   g_qsa_host_row = 0;
   g_session_bytes = 0;
@@ -5354,6 +5357,39 @@ void test_qsa_fit(const std::string& model, flyx_backend_api& delegated) {
           "QSA dense default context with fitting weights keeps all layers on GPU in 1 open (opens " +
               std::to_string(g_open_calls) + ", cap " + std::to_string(g_used_layers) + ", ctx " +
               std::to_string(e3.options().max_ctx) + "): " + err);
+  }
+  // Every position on the GPU, yet a session keeps 128 KiB of host memory a position (a hosted store; bug hunt A, 5):
+  // 16,384 tokens, the default asked, take 2 GiB there, the machine leaves 1 GiB.  The default context is the longest
+  // whose GPU and host bills both hold, 8,192, with --kv-ram auto and 0 alike; before, the device bill alone chose
+  // 16,384 and the load's final bill failed the whole load.
+  for (const int64_t kv_ram : {int64_t(-1), int64_t(0)}) {
+    const uint64_t available = 16ull << 30;
+    const os::ScopedHostMemoryForTest host([available] {
+      os::HostMemory m;
+      m.total = m.host_total = 64ull << 30;
+      m.available = m.host_available = available;
+      m.min_free = 64ull << 20;
+      m.watermark_headroom = 16ull << 20;
+      return m;
+    });
+    device(16ull << 10, 0, 64ull << 20);
+    g_est_runtime = g_gpu_only_kv = true;
+    g_seq_fixed_bytes = 4ull << 20;
+    g_seq_per_ctx_bytes = 1ull << 10;
+    g_session_host_per_ctx = 128ull << 10;
+    EngineOptions eo = options();
+    eo.ctx_given = false;
+    eo.ctx_max = false;
+    eo.max_ctx = 16384;
+    eo.kv_ram = kv_ram;
+    eo.kv_method = "exact";
+    eo.ram_reserve = int64_t(available - ((1ull << 30) + (4ull << 20)));
+    Engine e;
+    err.clear();
+    const bool loaded = e.load(model, eo, &err);
+    check(loaded && e.options().max_ctx == 8192,
+          "a GPU-only session's host bytes bound the default context (--kv-ram " + std::to_string(kv_ram) + ", ctx " +
+              std::to_string(loaded ? e.options().max_ctx : 0) + "): " + err);
   }
   // QSA-style MoE whose whole weights fit on GPU (e.g., Qwen4 35B-A3B on 24 GB): --ctx max offloads mapped experts
   // in 1 open to reach the longest fitting context (at least as long as explicit --ctx N), not all-GPU short ctx.
