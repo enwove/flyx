@@ -2622,6 +2622,110 @@ void qsa_default_mtp(const std::string& model) {
   }
 }
 
+// The drafter-free load a default MTP load of a QSA MoE model runs first (plain decoding's QSA K/V store and expert
+// arithmetic) is kept between loads (plain-probe-*.txt beside the pass-compute records): a second load of the same
+// files and options at the same free memory takes it and opens once, with plain decoding's tokens; free GPU memory
+// moved past what plain decoding's placement left unused, a damaged record, or a disabled cache load the target alone
+// first again.
+void qsa_probe_cache(const std::string& model) {
+  const std::string dir = (std::filesystem::temp_directory_path() / "flyx-plain-probe-test").string();
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+  auto setup = [] {
+    auto eo = pass_width_setup(4096);
+    g_model_experts = 8;
+    g_expert_bytes = 256ull << 20;
+    g_mtp_bytes = 160ull << 20;
+    g_qsa_host_row = 4096;
+    g_kv_row_bytes = 512ull << 10;
+    g_max_prefill_rows = 1024;
+    eo.kv = FLYX_KV_16;
+    eo.kv_gpu = 1024;
+    eo.joint_fit = eo.plan_switch = "off";
+    eo.backend_options = "expert_path=mapped,qsa_stage=0";
+    g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes + 6 * g_expert_bytes +
+                  g_session_bytes + 256 * g_ws_per_row + (128ull << 20);
+    return eo;
+  };
+  auto records = [&] {
+    int n = 0;
+    for (const auto& e : std::filesystem::directory_iterator(dir, ec))
+      n += e.path().filename().string().rfind("plain-probe-", 0) == 0;
+    return n;
+  };
+  auto plain_tokens = [&](EngineOptions eo) {
+    std::string err;
+    Engine plain;
+    return plain.load(model, eo, &err) ? tokens(plain) : std::vector<int32_t>{};
+  };
+  // A default MTP load: its opens, its drafter and its tokens.
+  struct Drafted {
+    bool loaded = false;
+    int opens = 0;
+    std::string drafter;
+    std::vector<int32_t> out;
+    std::string err;
+  };
+  auto drafted = [&](EngineOptions eo) {
+    eo.drafter = "";
+    eo.speculative = eo.lookup = true;
+    Drafted d;
+    g_open_calls = 0;
+    Engine e;
+    d.loaded = e.load(model, eo, &d.err);
+    d.opens = g_open_calls;
+    if (d.loaded) d.drafter = e.drafter(), d.out = tokens(e);
+    return d;
+  };
+  auto what = [](const char* step, const Drafted& d) {
+    return std::string("plain probe record (") + step + "): " + std::to_string(d.opens) + " opens, drafter " +
+           d.drafter + ": " + d.err;
+  };
+  set_profile_dir(dir);
+  auto eo = setup();
+  const auto want = plain_tokens(eo);
+  check(want.size() == 12, "plain probe record: plain decoding's tokens");
+  const Drafted first = drafted(setup());
+  check(first.loaded && first.drafter == "mtp" && first.out == want && records() == 1 && first.opens >= 2,
+        what("first load: the target alone, then MTP, one record", first));
+  const Drafted second = drafted(setup());
+  check(second.loaded && second.drafter == "mtp" && second.out == want && second.opens < first.opens &&
+            records() == 1,
+        what("second load: the record, one load fewer", second));
+  // A damaged record is not read: the target loads alone again and the record is written anew.
+  for (const auto& e : std::filesystem::directory_iterator(dir, ec)) {
+    std::ofstream f(e.path(), std::ios::trunc);
+    f << "flyx plain probe 1|another key\n0 6 0 1 1 1 1\n";
+  }
+  const Drafted damaged = drafted(setup());
+  const Drafted after = drafted(setup());
+  check(damaged.loaded && damaged.out == want && damaged.opens == first.opens && after.loaded &&
+            after.out == want && after.opens == second.opens,
+        what("a damaged record", damaged) + "; then " + what("rewritten", after));
+  // Free GPU memory past what plain decoding's placement left unused: the target loads alone first, at its own split
+  // there, and the drafted load gives that load's tokens.
+  {
+    auto roomy = setup();
+    const uint64_t more = 2 * g_expert_bytes;
+    g_free_vram += more;
+    const auto want_roomy = plain_tokens(roomy);
+    auto moved_setup = [&] {
+      auto o = setup();
+      g_free_vram += more;
+      return o;
+    };
+    const Drafted moved = drafted(moved_setup());
+    check(moved.loaded && moved.out == want_roomy && moved.opens == first.opens,
+          what("free GPU memory moved past the record's slack", moved));
+  }
+  // The cache off (FLYX_STRATA_PROFILE_DIR=off): no record is read or written.
+  set_profile_dir("off");
+  const Drafted off = drafted(setup());
+  check(off.loaded && off.out == want && off.opens == first.opens,
+        what("records off", off));
+  std::filesystem::remove_all(dir, ec);
+}
+
 void request_plans_recovery(const std::string& model, flyx_backend_api* delegated);
 void request_plans_link_rate(const std::string& model, flyx_backend_api* delegated);
 
@@ -7240,6 +7344,7 @@ int main(int argc, char** argv) {
     qsa_placement(model, delegated);
     qsa_drafter_arithmetic(model, delegated);
     qsa_default_mtp(model);
+    qsa_probe_cache(model);
     return flyx::test::finish("elastic_load_test --qsa");
   }
   return run_main_elastic_tests(argv[0], model, probe_eo, delegated);

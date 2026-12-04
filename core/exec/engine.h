@@ -744,6 +744,10 @@ class Engine {
   struct PlainLoad {
     bool probed = false, rounded_qsa = false;
     std::optional<ExpertArithmetic> experts;
+    // The answer came from an earlier load's record (cache_dir, cache_key), not from a drafter-free load this time;
+    // no_cache: load the target alone whatever the records hold (a load that took a record and failed).
+    bool cached = false, no_cache = false;
+    std::string cache_dir, cache_key;
   };
   // The target-only QSA probe also returns the expert arithmetic of the load it kept.
   bool load_with_expert_fit(const std::string& path, const EngineOptions& opt, std::string* err, int session_limit,
