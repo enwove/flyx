@@ -55,6 +55,7 @@ static std::string asked(size_t bytes) {
 #ifdef FLYX_TEST_DEVICE_ALLOC
 // Only the loader test executable supplies these. The production module always calls the driver.
 void test_device_room(size_t bytes);
+size_t test_device_spare(size_t spare);  // what device_spare reports, given what the device says
 cudaError_t test_cuda_malloc(void** ptr, size_t bytes);
 cudaError_t test_cuda_stream_create(cudaStream_t* out, unsigned flags, int priority, bool with_priority);
 cudaError_t test_cuda_event_create(cudaEvent_t* out, unsigned flags);
@@ -103,6 +104,23 @@ void device_room(size_t bytes, size_t floor) {
 #else
   (void)bytes;
   (void)floor;
+#endif
+}
+
+size_t device_spare(size_t floor) {
+  size_t free = 0, total = 0;
+#if defined(_WIN32)
+  if (!gpu_memory(&free, &total)) CK(cudaMemGetInfo(&free, &total));
+  const size_t spare = free > floor ? free - floor : 0;
+#else
+  (void)floor;
+  CK(cudaMemGetInfo(&free, &total));
+  const size_t spare = free;
+#endif
+#ifdef FLYX_TEST_DEVICE_ALLOC
+  return test_device_spare(spare);
+#else
+  return spare;
 #endif
 }
 
@@ -1717,7 +1735,7 @@ const flyx_backend_api kApi = {
     encode_vision, prefill_ex, estimate_load, draft_weights_active, replay_head, prepare_strata_advice,
     request_boundary, set_expert_residency, measure_link_rate, plan_facts, plan_apply, prefill_rows_like,
     expert_cold_routes, host_copy_rate, estimate_cold_routes, measure_attention, qsa_fetch_rate, seq_limits,
-    keep_lent_pages,
+    keep_lent_pages, vision_room,
 };
 
 }  // namespace flyx::cuda

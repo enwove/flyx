@@ -15,6 +15,12 @@
 
 namespace flyx {
 
+// A request's images: how many, how many of them the GPU's memory capped (Engine::encode_image), the embedding rows
+// they took in its prompt, and the rows they take at their token budgets (more than `rows` where one was capped).
+struct ImageRows {
+  int images = 0, capped = 0, rows = 0, full_rows = 0;
+};
+
 // One finished request.
 struct RequestRecord {
   double finished_at = 0;         // unix seconds
@@ -28,6 +34,7 @@ struct RequestRecord {
   double tokens_per_round = 0;
   int drafted = 0, accepted_drafts = 0;  // drafts its rounds verified, and of them the ones accepted
   int tool_calls = 0, grammar_fixes = 0;
+  ImageRows images;               // its images (PreparedRequest::images)
   bool superseded = false;        // a newer request for the conversation cancelled this one
   std::string response_id;
   // A request that named its session (Request::session_key): the key's first 8 hex digits, and which slot it ran in.
@@ -122,6 +129,7 @@ struct TelemetrySnapshot {
   struct Totals {
     int64_t requests = 0, errors = 0, cancelled = 0, prompt_tokens = 0, reused_tokens = 0, output_tokens = 0,
             tool_calls = 0, grammar_fixes = 0;
+    int64_t images = 0, images_capped = 0;  // requests' images, and those the GPU's memory capped (ImageRows)
     // Requests that named a session and ran: on a slot their key last ran, on another key's slot whose whole
     // history they continue, on any other slot (a new one, one of no key, or one reclaimed from another key).
     int64_t keyed = 0, keyed_own = 0, keyed_adopted = 0, keyed_other = 0;

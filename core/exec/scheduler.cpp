@@ -978,6 +978,7 @@ void Scheduler::finish(Running& r) {
   rec.accepted_drafts = u.accepted_drafts;
   rec.tool_calls = tool_calls;
   rec.grammar_fixes = res.grammar_fixes;
+  rec.images = r.prepared.images;
   rec.superseded = u.finish_reason == FLYX_FINISH_CANCEL && r.job->superseded_.load();
   rec.plan_epoch = res.plan.epoch;
   rec.plan_experts = res.plan.experts;
@@ -991,6 +992,7 @@ void Scheduler::finish(Running& r) {
   JobEvent done{};
   done.kind = JobEvent::kDone;
   done.result = res;
+  done.result.images = rec.images;
   done.tool_calls = tool_calls;
   done.queue_ms = rec.queue_ms;
   done.tokens_per_round = rec.tokens_per_round;

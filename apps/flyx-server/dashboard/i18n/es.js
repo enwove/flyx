@@ -400,6 +400,7 @@ export default {
     "Input": "Entrada",
     "Tokens": "Tokens",
     "Speed": "Velocidad",
+    "Image tokens": "Tokens de imagen",
     "Previous (k or ↑)": "Anterior (k o ↑)",
     "Next (j or ↓)": "Siguiente (j o ↓)",
     "Copy a link to this request": "Copiar un enlace a esta solicitud",

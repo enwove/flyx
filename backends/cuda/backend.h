@@ -64,6 +64,9 @@ void ck(cudaError_t e, const char* what);
 // memory the driver maps (a VMM slab), throwing where device_malloc would; `floor` what it keeps free (kPagedFloor
 // for one allocation of `bytes`, kPiecesFloor for memory made of pieces of kPieceBytes at most).
 void device_room(size_t bytes, size_t floor);
+// The most one allocation could take now that device_room with `floor` lets through: free memory less the floor on
+// Windows, the free memory elsewhere (the driver refuses past it).
+size_t device_spare(size_t floor);
 void* device_malloc(size_t bytes);
 // Stream and event creation wrappers: call the CUDA runtime directly in production, or the loader test's fault
 // injection hook when compiled with FLYX_TEST_DEVICE_ALLOC.
@@ -2234,6 +2237,7 @@ void reset_state(flyx_seq* s, int anchor);
 void forget_canvas(flyx_seq* s, cudaStream_t st);
 int prefill(flyx_plan* p, flyx_seq* s, const int32_t* tokens, int32_t n, const flyx_gen_params* sample);
 int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const flyx_gen_params* sample);
+int vision_room(flyx_plan* p, int32_t* out_patches);
 int encode_vision(flyx_plan* p, const flyx_vision_input* in, float* out_embeds, int32_t out_cap_rows,
                   int32_t* out_rows);
 int launch(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g);

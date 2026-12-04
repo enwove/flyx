@@ -1043,6 +1043,9 @@ void test_images(const std::filesystem::path& dir, TinySpec spec, const std::str
     check(rendered.images.size() == 2 && gen.media_spans.size() == 2 && gen.prompt_embed_rows.size() == n_rows &&
           !gen.has_mrope, "two unequal grids expand into eleven 1D positions");
     check(gen.media_spans.at(0).n_tokens == 2 && gen.media_spans.at(1).n_tokens == 9, "one token per image tile");
+    check(prepared.images.images == 2 && prepared.images.capped == 0 && prepared.images.rows == n_rows &&
+              prepared.images.full_rows == n_rows,
+          "the request counts its two images' rows, none capped");
     for (const auto& span : gen.media_spans) {
       auto first = gen.prompt.begin() + span.token_pos, end = first + span.n_tokens;
       check(first[-1] == 272 && std::all_of(first, end, [](int id) { return id == 273; }) && *end == 269,

@@ -399,6 +399,7 @@ export default {
     "Input": "入力",
     "Tokens": "Token",
     "Speed": "速度",
+    "Image tokens": "画像 Token",
     "Previous (k or ↑)": "前へ（k または ↑）",
     "Next (j or ↓)": "次へ（j または ↓）",
     "Copy a link to this request": "このリクエストへのリンクをコピー",

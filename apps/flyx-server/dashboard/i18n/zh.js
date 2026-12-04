@@ -226,7 +226,7 @@ export default {
     "asking Hugging Face which files it needs": "正在向 Hugging Face 查询需要哪些文件",
     // requests
     "Search prompts and answers": "搜索 prompt 和回答", "All": "全部", "Messages": "Messages", "Responses": "Responses", "Time": "时间", "Input": "输入",
-    "Tokens": "Token", "Speed": "速度", "Previous (k or ↑)": "上一条（k 或 ↑）", "Next (j or ↓)": "下一条（j 或 ↓）", "Copy a link to this request": "复制这条请求的链接",
+    "Tokens": "Token", "Speed": "速度", "Image tokens": "图像 Token", "Previous (k or ↑)": "上一条（k 或 ↑）", "Next (j or ↓)": "下一条（j 或 ↓）", "Copy a link to this request": "复制这条请求的链接",
     "Fill the page": "铺满页面", "Close (Esc)": "关闭（Esc）", "Conversation": "对话", "Request JSON": "请求 JSON", "Response JSON": "响应 JSON",
     "No output.": "没有输出。", "Stopped at the token limit.": "已达到 token 上限。",
     "Stopped at the token limit while thinking: no answer yet.": "思考阶段已达到 token 上限：还没有给出回答。",
