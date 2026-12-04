@@ -20,9 +20,9 @@
 //                          launch and in a launch each, and with the projections that read its rows (sublayer.cu)
 //   cuda_bench roundexp ROUTES [KEY=VALUE ...]  the expert GEMMs of a round of several sequences as its graph launches
 //                          them, over recorded routes and banks of experts taken in turn (roundexp.cu)
-//   cuda_bench loopctl [ROWS[,ROWS ...] [FLUSH_MB [REPS]]]  Inkling-2-Mini's loop gate controllers (three and one, a
-//                          gate block's outputs 1, 2, 4 and the option's) and its router in a graph of a round's
-//                          visits: us a visit by rows (loopctl.cu)
+//   cuda_bench loopctl [ROWS[,ROWS ...] [FLUSH_MB [REPS [f32]]]]  Inkling-2-Mini's loop gate controllers (three and
+//                          one, a gate block's outputs 1, 2, 4 and the options') and its router in a graph of a
+//                          round's visits: us a visit by rows (loopctl.cu)
 //   cuda_bench strata a round's strata attention over a long context, ms a layer
 //   cuda_bench w12         the output head in bf16 and in W12 (the same bits), per configuration and row count
 //   cuda_bench pick        the drafts' two-stage head (1-bit rough GEMM, draft_pick) against the NVFP4 head
