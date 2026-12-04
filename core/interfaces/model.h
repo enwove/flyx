@@ -9,6 +9,7 @@
 
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "core/interfaces/vision.h"
@@ -109,6 +110,9 @@ class Model {
 // Null with *err set if the file cannot be read as a model this build knows.
 // Packed table that the loader can leave on disk, available before tokenizer and backend setup.
 const flyx_tensor_view* ple_table(const ModelFile& file);
+// The name of that table's tensor in an architecture's files, as a file names its architecture ("": none), for saying
+// before a file is fetched which of its parts holds it.
+std::string ple_table_name(std::string_view arch);
 std::unique_ptr<Model> open_model(const ModelFile& file, const ModelOptions& o, std::string* err);
 // The architectures open_model knows, as model files name theirs, whose GGUF files it reads (a Llama: .flyx only):
 // for saying before a file is fetched whether this build runs it.

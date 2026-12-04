@@ -110,10 +110,22 @@ function modelBudget() {
 // (no layout, context, drafter or projector), so the tag says it compares the file's size with the budget, nothing
 // more; the engine sizes the rest as it loads and says what it gave up.  The titles are sentences the languages'
 // rules know (i18n/*.js), their figures in them.
-function FitTag({ size, serving }) {
+// A Hub file the server counted (its "fit": plan::fit_file, GET /v1/hub/files) says where the load puts its bytes on
+// this machine: the GPU as far as its budget goes, host memory the rest, a table the load reads from the file (Qwen4's
+// n-gram table) in host memory or mapped from the disk.
+function FitTag({ size, serving, fit }) {
   const m = live.last && live.last.memory;
   if (serving && m && known(m.ledger_budget) && m.ledger_budget > 0 && known(m.ledger_used) && m.ledger_used > 0)
     return html`<span class="tag2 ok" title=${t("Loaded: " + gibOf(m.ledger_used) + " of " + gibOf(m.ledger_budget) + " GiB")}>${t("fits")}</span>`;
+  if (fit && fit.kind) {
+    const where = gb(fit.gpu_bytes) + " GB on the GPU (" + gibOf(fit.gpu_room) + " GiB for a model), " + gb(fit.host_bytes) +
+                  " GB in host memory (" + gibOf(fit.host_room) + " GiB for a load)" +
+                  (fit.disk_bytes > 0 ? ", " + gb(fit.disk_bytes) + " GB read from the disk" : "") + ".";
+    if (fit.kind === "too_big")
+      return html`<span class="tag2 bad" title=${t("Too big for this machine: " + where + " Host memory cannot hold what the GPU leaves.")}>${t("file too big")}</span>`;
+    const label = fit.kind === "gpu" ? "fits" : "fits with RAM";
+    return html`<span class="tag2 ok" title=${t("The weights: " + where + " Its context, drafter and projector need more; the engine sizes them as it loads.")}>${t(label)}</span>`;
+  }
   const room = modelBudget();
   if (!room || !known(size) || size <= 0) return html`<span class="tag2" title=${t("The server has not said how much GPU memory a model may take.")}>?</span>`;
   const fits = size <= room.budget;
@@ -1232,7 +1244,7 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
           ${r.tags.map(([text, tone]) => html`<span class=${"tag2 " + (tone || "")}>${t(text)}</span>`)}
         </div>
         <div class="sz">${r.size ? sized(r.size) : "-"}</div>
-        <div class="fit">${r.off ? "" : html`<${FitTag} size=${r.size} serving=${isServed(r.name, r.disk, r.hub)}/>`}</div>
+        <div class="fit">${r.off ? "" : html`<${FitTag} size=${r.size} fit=${r.fit} serving=${isServed(r.name, r.disk, r.hub)}/>`}</div>
         ${r.del ? html`<button class="iconbtn del" title=${t("Delete from the Hugging Face cache")} aria-label=${t("Delete")}
                                onClick=${(e) => { e.stopPropagation(); removeCached(r.del); }}><${Icon} name="trash"/></button>` : html`<span></span>`}
       </div>`);
@@ -1432,7 +1444,7 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
       // A .flyx tier's file under its quantization when another carries the same one, or when it has none.
       const twin = g.packed && (!g.quant || (j.flyx || []).filter((f) => f.quant === g.quant).length > 1);
       // Its file: the Hub's at the revision shown, null when that is not cached (hub: the disk says so, not a name).
-      return { name: g.name, title: g.quant || g.file, sub: twin && g.quant ? g.file : "", tags, size: g.size, off: !whole(g), disk: g.disk || null,
+      return { name: g.name, title: g.quant || g.file, sub: twin && g.quant ? g.file : "", tags, size: g.size, fit: g.fit || null, off: !whole(g), disk: g.disk || null,
                hub: true, del: m || null };
     }) : [];
     const rawComps = j && Array.isArray(j.companions) ? j.companions : [

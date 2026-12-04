@@ -196,6 +196,7 @@ add_library(flyx_core STATIC
   core/plan/prefill_loan.cpp
   core/plan/request_plan.cpp
   core/plan/load_fit.cpp
+  core/plan/file_fit.cpp
   core/session/session.cpp
   core/session/prefix_cache.cpp
   core/session/store.cpp

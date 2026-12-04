@@ -358,6 +358,7 @@ export default {
     "+ MTP file": "+ MTP ファイル",
     "older revision": "旧リビジョン",
     "fits": "収まる",
+    "fits with RAM": "RAM 併用で収まる",
     "file fits": "ファイルは収まる",
     "file too big": "ファイルが収まらない",
     "The server has not said how much GPU memory a model may take.": "モデルが使える GPU メモリをサーバーがまだ示していません。",

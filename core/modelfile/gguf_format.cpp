@@ -938,19 +938,22 @@ class HeaderReader {
       if (at_ == len_ && !fill()) return false;
       const size_t k = std::min(n, len_ - at_);
       std::memcpy(o, buf_.data() + at_, k);
-      o += k, n -= k, at_ += k;
+      o += k, n -= k, at_ += k, done_ += k;
     }
     return true;
   }
   bool skip(uint64_t n) {
     const uint64_t here = std::min<uint64_t>(n, len_ - at_);
-    at_ += size_t(here), n -= here;
+    at_ += size_t(here), n -= here, done_ += here;
     if (n == 0) return true;
     constexpr uint64_t kMaxStep = static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max());
     if (n > kMaxStep) return false;
     f_.seekg(static_cast<std::streamoff>(n), std::ios::cur);
+    done_ += n;
     return bool(f_);
   }
+  // The bytes read or skipped so far: where the reader is in the file.
+  uint64_t consumed() const { return done_; }
   template <class T>
   bool get(T* v) {
     return read(v, sizeof(T));
@@ -967,6 +970,7 @@ class HeaderReader {
   std::istream& f_;
   std::vector<char> buf_;
   size_t at_ = 0, len_ = 0;
+  uint64_t done_ = 0;
 };
 
 }  // namespace
@@ -1029,6 +1033,7 @@ GgufPeek read_gguf_peek(std::istream& input) {
   std::string arch;
   std::map<std::string, int64_t> layers;  // keyed by architecture: the key may come before general.architecture
   bool has_markov = false;
+  uint64_t alignment = 32;  // general.alignment, GGUF's default
   for (uint64_t i = 0; i < entries; ++i) {
     std::string key;
     uint32_t type = 0;
@@ -1068,8 +1073,21 @@ GgufPeek read_gguf_peek(std::istream& input) {
       layers[key.substr(0, key.size() - kKey.size())] = v;
     else if (type == 7 && key == "dflash.has_markov_context")
       has_markov = v != 0;
+    else if (key == "general.alignment" && type != 6 && type != 12)
+      alignment = uint64_t(v);
   }
   out.valid = true;
+  out.tensors = tensors;
+  // The tensor infos (name, dimensions, type, offset), where the header holds them all: the first one's name, and
+  // where the data starts (past them, at the alignment).
+  bool infos = version > 1 && alignment > 0 && alignment <= (uint64_t(1) << 20);
+  for (uint64_t i = 0; infos && i < tensors; ++i) {
+    std::string name;
+    uint32_t dims = 0;
+    infos = text(i == 0 ? &name : nullptr) && r.get(&dims) && dims <= 8 && r.skip(uint64_t(dims) * 8 + 4 + 8);
+    if (infos && i == 0) out.first_tensor = std::move(name);
+  }
+  if (infos) out.data_offset = (r.consumed() + alignment - 1) / alignment * alignment;
   out.arch = arch;
   const auto it = layers.find(arch);
   out.mtp_layers = it == layers.end() || it->second < 0 ? 0 : int(std::min<int64_t>(it->second, 1 << 20));

@@ -237,6 +237,7 @@ flyx_add_unit_test(joint_fit_test core/plan/joint_fit_test.cpp)
 flyx_add_unit_test(request_plan_test core/plan/request_plan_test.cpp)
 flyx_add_unit_test(pass_width_test core/plan/pass_width_test.cpp)
 flyx_add_unit_test(load_fit_test core/plan/load_fit_test.cpp)
+flyx_add_unit_test(file_fit_test core/plan/file_fit_test.cpp)
 flyx_add_unit_test(prefill_loan_test core/plan/prefill_loan_test.cpp)
 flyx_add_unit_test(golden_test e2e/golden_test.cpp)
 flyx_add_unit_test(gguf_test core/modelfile/gguf_test.cpp)
@@ -572,6 +573,10 @@ add_test(NAME pass_width COMMAND pass_width_test)
 # The load's cost fit where cold experts run on the CPU path: the split and pass rows a request of the context runs
 # fastest on, a short request's decode and prompt kept within the bar (no model, no GPU).
 add_test(NAME load_fit COMMAND load_fit_test)
+# The model library's fit for a file not yet fetched: Qwen4-35B-A3B's real split files (its n-gram table found by its
+# file's header, kept in host memory or mapped from the disk; the weights past the GPU in host memory) on 16 GB cards
+# with 32 and 64 GB of RAM (no model, no GPU).
+add_test(NAME file_fit COMMAND file_fit_test)
 # Prefill loans: temporarily lending cold resident experts during prefill to widen passes, priced with separate lend
 # and return rates, workspace alloc/free overhead, host budget, and kJointTie (no model, no GPU).
 add_test(NAME prefill_loan COMMAND prefill_loan_test)
