@@ -2259,7 +2259,9 @@ void tuning_ahead_blocks() {
               gemm_tuning_ahead_blocks(rtx5090, arch_cc) == 8,
           "the RTX 5090 asks from its own table's blocks");
   // The rows a launch of a wide round's packed GEMMs takes on a GPU: its table's own blocks_round_wide, else 16.
-  require(gemm_tuning_round_wide(gemm_tuning_named("h100sxm")) == 16 && gemm_tuning_round_wide(-1) == 16,
+  require(gemm_tuning_round_wide(gemm_tuning_named("rtxpro6000")) == kRoundWideRows &&
+              gemm_tuning_round_wide(gemm_tuning_named("rtxpro6000ws")) == 16 &&
+              gemm_tuning_round_wide(gemm_tuning_named("h100sxm")) == 16 && gemm_tuning_round_wide(-1) == 16,
           "the tables' rows a launch of a wide round takes");
 }
 

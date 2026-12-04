@@ -77,6 +77,15 @@ ahead_blocks = 8
 # 609.1 at temperature 1; N = 4, W = 3 (up to 16 rows): 636.6 / 664.7 greedy and 594.8 / 620.0 at temperature 1.
 moe_expert_tasks = { NVFP4 = 2, Q8_0 = 17 }
 moe_expert_spread = { NVFP4 = 2 }
+# A wide round's rows (17 to 64: one session's given rows, or several sessions' together) on Inkling-2-Mini NVFP4's
+# Q8_0 projections, 2026-12-04, driver 620.70.06, CUDA 13.0, us.  The GEMMs on packed weights with 8-bit inputs, 32
+# rows a launch and then the rest against 16 rows a launch (`cuda_bench group Q8_0 2304 6528:0,24:0,1024:1,1024:2
+# ROWS`, `cuda_bench round Q8_0 SHAPE ROWS`): the attention's group at 24 / 32 / 48 rows 27.7 / 29.2 / 45.2 against
+# 33.5 / 36.0 / 52.2; 6528x2304 18.1 / 18.5 / 31.5 against 27.6 / 29.3 / 43.0; the head 201024x2304 440 / 446 / 845
+# against 813 / 790 / 1,188; other types at 32 rows of 12288x5120: Q4_K 37.0 against 58.2, IQ4_XS 36.4 against 61.4,
+# Q6_K 45.6 against 80.9, IQ3_XXS 33.5 against 55.8.  A table's own rows, which no table inherits: the Workstation
+# Edition's says none.
+blocks_round_wide = 32
 
 # Inkling-2-Mini's relative-position attention in prompt passes (24 query heads over 8 KV heads, head dim 128): a KV
 # head's three query heads with 64 rows of each a block (the wide kernel, 12 warps).  `cuda_bench tune rel_flash`,
