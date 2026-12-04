@@ -2351,6 +2351,26 @@ void route_budget_and_ticket() {
   options.expert_direct = false;
   const auto cpu = plan_offload(desc, options);
   options.expert_direct = true;
+  // A budget pinned_host_mb fixes is the model's own: an estimate taken while another model holds pins (the engine's
+  // next split, its model closed first) plans what the open will, whatever those pins.  Before, they were added to the
+  // cap: the estimate planned mapped pages past it, which the open then moved to the CPU path or refused.
+  if (mapped.direct && mapped.pinned_bytes > (2u << 20)) {
+    options.pinned_host_mb = int((mapped.pinned_bytes >> 20) - 1);  // a MiB or more short of the mapped pages
+    auto planned = [&](uint64_t held) {
+      try {
+        const auto p = plan_offload(desc, options, held);
+        return std::string(p.direct ? "mapped" : "cpu") + " pinned " + std::to_string(p.pinned_bytes) + " " + p.cpu_why;
+      } catch (const std::exception& e) {
+        return std::string("refused: ") + e.what();
+      }
+    };
+    const std::string open = planned(0), held = planned(mapped.pinned_bytes);
+    require(open.rfind("mapped", 0) != 0 && held == open,
+            ("a fixed pinned budget plans the same with another model's pins held (open: " + open + "; held: " + held +
+             ")")
+                .c_str());
+    options.pinned_host_mb = -1;
+  }
   if (mapped.direct && cpu.pinned_bytes < mapped.pinned_bytes) {
     options.pinned_host_mb = int((cpu.pinned_bytes + mapped.pinned_bytes) / 2 >> 20);
     const auto tight = plan_offload(desc, options);
