@@ -2041,7 +2041,7 @@ void accept_tree(DevParams* P, const DevGen* G, const int* drafts, const int* ch
 void row_stats(const float* logits, int ld, int V, int rows, const DevGen* G, float* stats, cudaStream_t st);
 // z[c - 1] = logits[(parent(c) - from) * ld + drafts[c - 1]] for every draft c (1..width) whose parent row (tree,
 // else c - 1) is one of the rows from .. from + rows - 1 the logits hold: what accept_tree's relaxed rules read of a
-// wide round's logits, gathered as its head goes 16 rows at a time.
+// wide round's logits, gathered as its choice goes 16 rows at a time.
 void child_logits(const float* logits, int ld, int from, int rows, const int* drafts, int width, const TreeRows* tree,
                   float* z, cudaStream_t st);
 // After a tree round's accept, the accepted path's rows to rows 0 .. n_taken, so what runs after sees a chain: the

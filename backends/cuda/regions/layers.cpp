@@ -3488,21 +3488,31 @@ void head(const Pass& ps, const HeadBlock& h, bool last_only) {
   const int r0 = last_only ? ps.rows - 1 : 0, n = last_only ? 1 : ps.rows;
   cudaStream_t st = rv.L.st;
   if (ps.round && n > FLYX_MAX_ROWS) {
-    // A wide round: the head and the choice 16 rows at a time (the logits hold a round's 16), each row's choice what
-    // a round of 16 makes.  A tree's row chooses at its depth's position and its penalties count its ancestors'
-    // drafts; for the relaxed rules each row's statistics, and each draft's logit in its parent's row (child_logits:
-    // what accept_tree reads of the logits), are kept as the rows go.
+    // A wide round: the choice 16 rows at a time, each row's choice what a round of 16 makes; the head with it (the
+    // logits hold a round's 16), or once for every row where the head is one that scores a wide round's rows at once
+    // (flyx_bmodel::head_once_rows: a packed head in 8 bits, whose launches take them, gemm_blocks_staged; the
+    // session's logits hold them).  A tree's row chooses at its depth's position and its penalties count its
+    // ancestors' drafts; for the relaxed rules each row's statistics, and each draft's logit in its parent's row
+    // (child_logits: what accept_tree reads of the logits), are kept as the rows go.
     const TreeRows* tree = tree_of(ps);
+    const bool once = n <= s->m->head_once_rows;
+    if (once) {
+      head_logits(h, rv, 0, n, ps.cert, s->cert, s->m->opt.kernels);
+      if (h.softcap > 0.f) softcap_rows(rv.logits, V, V, n, h.softcap, st);
+    }
     for (int a = 0; a < n; a += FLYX_MAX_ROWS) {
       const int k = std::min(FLYX_MAX_ROWS, n - a);
-      head_logits(h, rv, a, k, ps.cert, s->cert, s->m->opt.kernels);
-      if (h.softcap > 0.f) softcap_rows(rv.logits, V, V, k, h.softcap, st);
-      if (ps.pen) penalize_rows(rv.logits, V, V, k, s->G, s->reply, s->drafts, st, tree, a);
-      choose_rows(rv.logits, V, V, k, s->P, a + 1, s->G, a == 0 ? s->mask : nullptr, s->cz, s->ci, s->argv, s->argi,
+      float* lg = rv.logits + (once ? size_t(a) * V : 0);
+      if (!once) {
+        head_logits(h, rv, a, k, ps.cert, s->cert, s->m->opt.kernels);
+        if (h.softcap > 0.f) softcap_rows(lg, V, V, k, h.softcap, st);
+      }
+      if (ps.pen) penalize_rows(lg, V, V, k, s->G, s->reply, s->drafts, st, tree, a);
+      choose_rows(lg, V, V, k, s->P, a + 1, s->G, a == 0 ? s->mask : nullptr, s->cz, s->ci, s->argv, s->argi,
                   rv.b.choice + a, st, tree, a);  // the mask is the round's first row's
       if (ps.relaxed) {
-        row_stats(rv.logits, V, V, k, s->G, s->accept_stats + 3 * a, st);
-        child_logits(rv.logits, V, a, k, s->drafts, ps.p->width, tree, s->child_z, st);
+        row_stats(lg, V, V, k, s->G, s->accept_stats + 3 * a, st);
+        child_logits(lg, V, a, k, s->drafts, ps.p->width, tree, s->child_z, st);
       }
     }
     return;

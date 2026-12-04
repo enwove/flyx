@@ -414,7 +414,8 @@ def quant_models(out):
             export(path, out / "hf_qwen3", out / f"quant_{kind}.gguf", quant=quant)
     # golden_test's prompts for these files (golden_test ASSET_DIR cuda quant quant_<type>.gguf): the reference has no
     # model of GGML blocks, so each file is held to its own plain decoding, its tree rounds of more than 16 rows
-    # included (a round's block GEMMs and its head 16 rows at a time; tiny_qwen3_gguf.gguf is float32, read as bf16).
+    # included (a round's block GEMMs a part of the rows a launch and its head's rows at once; tiny_qwen3_gguf.gguf is
+    # float32, read as bf16).
     golden = json.loads((out / "golden_qwen3.json").read_text(encoding="utf-8"))
     cases = [{"prompt": c["prompt"]} for c in golden["cases"]]
     (out / "golden_quant.json").write_text(json.dumps({"eos": golden["eos"], "plain_only": True, "cases": cases}),

@@ -1153,6 +1153,10 @@ struct flyx_bmodel : ModelAllocations {
   // The most rows a round may have: FLYX_MAX_WIDE_ROWS where lookup rounds may be wide (open_model), else
   // FLYX_MAX_ROWS.  Each sequence's round buffers hold this many rows.
   int wide_rows = FLYX_MAX_ROWS;
+  // The rows of a wide round the head scores at once (settle_rows): wide_rows where the head's round GEMM is its
+  // packed blocks' with inputs in 8 bits, whose launches take a wide round's rows; else FLYX_MAX_ROWS, the head 16
+  // rows at a time.  A session's logits hold them (flyx_seq::logit_rows).
+  int head_once_rows = FLYX_MAX_ROWS;
   // The rows of the widest round plan lowered, FLYX_MAX_ROWS at most (a wider one reads strata attention 16 rows at a
   // time): a session's strata scratch holds this many rows, whose log-sum-exps grow with its context.
   int round_rows = 1;
@@ -1598,13 +1602,16 @@ struct flyx_seq {
   // The driver refused this session's adaptive conditional graph: its adaptive rounds run as flat rounds of the
   // checkpoint their policy prefers before any draft (runner.cpp: stops_on_device).
   bool stop_graph_failed = false;
-  // A wide round's relaxed acceptance (its logits held 16 rows at a time): each draft's logit in its parent's row
+  // A wide round's relaxed acceptance (its logits read 16 rows at a time): each draft's logit in its parent's row
   // (child_logits), FLYX_MAX_WIDE_ROWS - 1 of them; null without wide rows.
   float* child_z = nullptr;
 
   // scratch (head, sampling, DFlash2 drafter)
   int *drafts = nullptr, *dtok = nullptr, *cand = nullptr, *argi = nullptr;
   float *logits = nullptr, *argv = nullptr, *unary = nullptr, *hid = nullptr;
+  // The rows `logits` holds of a round's head: a round's 16 (or a block drafter's rows), or a wide round's where the
+  // head scores them at once (flyx_bmodel::head_once_rows).
+  int logit_rows = FLYX_MAX_ROWS;
   float* topv = nullptr;  // topk_rows' slices' candidates: top_rows x kTopkParts x 16
   int* topi = nullptr;
   int top_rows = 0;

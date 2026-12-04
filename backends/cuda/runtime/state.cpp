@@ -284,7 +284,15 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
   const int scratch_rows = n.mtp && n.hc_streams ? std::max(R, n.hc_streams) : R;
   const size_t planes = prefill ? kPlanesStaged : n.fp4 ? gemm_tuning_nvfp4_planes_at(m->opt.kernels.tuning) : 0;
   ScratchRoom room;
-  if (!prefill) room.round_q8 = n.round_q8;  // a round's group launches (rel_attn_layer)
+  if (!prefill) {
+    room.round_q8 = n.round_q8;  // a round's group launches (rel_attn_layer)
+    if (R > FLYX_MAX_ROWS && n.q8) {
+      // A wide round's rows in 8 bits, staged at once (regions/linear.cpp: gemm), a group launch's inputs of them,
+      // and the split kernel's partial sums of the rows one of its launches takes.
+      room.round_q8 = std::max(n.round_q8 / FLYX_MAX_ROWS * size_t(R), size_t(R) * size_t(n.k_max));
+      room.wide_rows = std::min(R, kRoundWideRows);
+    }
+  }
   auto carve_scratch = [&] {
     const size_t bytes = scratch_bytes(scratch_rows, n.k_max, n.q8, f32_rows, need_glu, f32_rows, planes, room);
     b->scratch =
@@ -2791,6 +2799,7 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   s->drafts = s->alloc<int>(size_t(m->wide_rows));
   s->P_shift = s->alloc<DevParams>(1);
   const int head_rows = std::max({FLYX_MAX_ROWS, d ? d->block : 1, ds ? ds->block : 1});
+  s->logit_rows = std::max(head_rows, m->head_once_rows);
   const int logit_cols = std::max(V, (d || ds || m->mtp_block >= 0 || m->eagle4_block >= 0) ? kDraftPickFloats : 0);
   const int chunks = (V + 4095) / 4096;
   s->argv = s->alloc<float>(size_t(head_rows) * chunks);
@@ -2805,7 +2814,7 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   //      when strata.lse is present because attention_strata reads strata.lse and own.part concurrently)
   //   4. MoE gather: own.gathered (live only inside moe_layer / gathered_experts during R > 1 rounds)
   auto align256 = [](size_t bytes) { return checkpoint_align(bytes); };
-  const size_t logits_b = align256(size_t(head_rows) * logit_cols * sizeof(float));
+  const size_t logits_b = align256(size_t(s->logit_rows) * logit_cols * sizeof(float));
   const size_t cz_b = align256(size_t(head_rows) * V * sizeof(float));
   const size_t ci_b = align256(size_t(head_rows) * V * sizeof(int));
   const size_t head_b = logits_b + cz_b + ci_b;
@@ -2960,7 +2969,7 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   // Tree rounds and relaxed acceptance (runner.cpp), last: the buffers above keep the addresses they have without them.
   s->tree = s->alloc<TreeRows>(1);
   s->tree_kv = s->alloc<KvRows>(std::max<size_t>(m->states.kv.size(), 1));
-  s->accept_stats = s->alloc<float>(3 * size_t(R));  // a wide round's every row (its head 16 rows at a time)
+  s->accept_stats = s->alloc<float>(3 * size_t(R));  // a wide round's every row (its choice 16 rows at a time)
   if (R > FLYX_MAX_ROWS) s->child_z = s->alloc<float>(FLYX_MAX_WIDE_ROWS);
   s->draft_prob = s->alloc<float>(FLYX_MAX_ROWS);
   s->draft_margin = s->alloc<float>(FLYX_MAX_ROWS);

@@ -75,6 +75,13 @@ void gemm(const float* x, int ldx, const Lin& W, int N, int K, float* y, int ldy
       gemm_fp4_rows(x, ldx, W.q, W.s, W.rs, N, K, y, ldy, rows, accumulate, L);
     } else if (!W.packed()) {  // bf16: k_gemm_skinny_mt, the weights read once a 16-row tile (gemm's round rows)
       flyx::cuda::gemm(x, ldx, W.w, N, K, y, ldy, rows, accumulate, L);
+    } else if (W.blk[0].q8 && K % 32 == 0 && rows <= FLYX_MAX_WIDE_ROWS && L.scratch &&
+               size_t(rows) * size_t(K) <= L.scratch->q8_round_cap) {
+      // Packed blocks with inputs in 8 bits, where the scratch holds the round's rows: staged once, and the
+      // round's kernels on them in as few launches as take them (gemm_blocks_staged:
+      // KernelOptions::round_wide).
+      blocks_stage(x, ldx, K, rows, L, true);
+      gemm_packed(W, K, y, ldy, rows, accumulate, L, nullptr);  // (the bias: add_b below, the same adds)
     } else {
       for (int r0 = 0; r0 < rows; r0 += 16)
         gemm(x + size_t(r0) * ldx, ldx, W, N, K, y + size_t(r0) * ldy, ldy, std::min(16, rows - r0), accumulate, L);

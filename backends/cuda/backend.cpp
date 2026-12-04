@@ -1405,9 +1405,20 @@ void take_table_counts(BackendOptions* r, int arch_cc) {
     r->kernels.prefetch_k = n;
 }
 
+// The rows of a wide round a model's head scores at once: the round's widest where the head's round GEMM is its
+// packed blocks' with inputs in 8 bits (no FP8, certified or W12 copy beside them: head_gemm), whose launches take a
+// wide round's rows (gemm_blocks_staged); else 16, the head 16 rows at a time.
+static int head_wide_rows(const flyx_bmodel* m) {
+  if (m->wide_rows <= FLYX_MAX_ROWS) return FLYX_MAX_ROWS;
+  for (const Block& b : m->blocks)
+    if (const auto* h = std::get_if<HeadBlock>(&b))
+      if (!h->wb.data || !h->wb.q8 || h->w8 || h->cert || h->w12.hi) return FLYX_MAX_ROWS;
+  return m->wide_rows;
+}
+
 // The rows a model's passes and rounds size their buffers by, from its bound blocks (or their shapes: the load
 // estimate's sizing, bind.cpp): what the kernels need of a row (row_needs, 8-bit inputs as the file declares them), the
-// passes' alignment and the rounds' widest rows.
+// passes' alignment, the rounds' widest rows and those of them the head scores at once.
 void settle_rows(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint64_t> free_after_weights) {
   const flyx_model_desc* desc = &d;
   m->need = row_needs(m);
@@ -1434,6 +1445,7 @@ void settle_rows(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint64_
   if (m->opt.wide == 0 && m->dv_block >= 0)
     m->wide_rows = std::max(m->wide_rows,
                             std::min(FLYX_MAX_WIDE_ROWS, block<DvBlock>(m, m->dv_block).tree_width + 1));
+  m->head_once_rows = head_wide_rows(m);
 }
 
 int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_bmodel** out) {
