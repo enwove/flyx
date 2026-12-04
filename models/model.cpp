@@ -229,7 +229,12 @@ bool choose_drafters(const ModelOptions& o, const DrafterSources& has, std::vect
     }
   }
   // EAGLE-4 and llama.cpp's DSpark GGUF keep per-position state in the one ring a sequence has, where an MTP layer
-  // keeps the target's hidden: a model drafts with one of them, the companion when both are there (auto, all).
+  // keeps the target's hidden: a model drafts with one of them, the companion when both are there (auto, all).  Of
+  // the two companions none was measured against the other here: the caller names one.
+  if (block && has.block == Drafter::kEagle4 && dspark_gguf)
+    return *err = "EAGLE-4 and llama.cpp's DSpark GGUF each keep a sequence's one hidden ring: name one drafter "
+                  "(eagle4 or dspark)",
+           false;
   if ((block && has.block == Drafter::kEagle4) || dspark_gguf) mtp = false;
   // DV's canvas follows its own rounds only, and the controller weighs its warm-up against plain decoding's and
   // lookup's rounds alone: no drafter beside it.

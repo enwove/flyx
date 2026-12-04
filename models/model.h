@@ -70,7 +70,8 @@ struct DrafterSources {
 // block drafter (a file with both keeps the one measured faster on it, until
 // choosing between them is measured there); its DV drafter only when named
 // ("dv", "all"); none when the options say so.  DV drafts alone:
-// beside another drafter it is refused.
+// beside another drafter it is refused; EAGLE-4 and a DSpark GGUF both given
+// are refused unless one is named.
 bool choose_drafters(const ModelOptions& o, const DrafterSources& has, std::vector<Drafter>* out, std::string* err);
 
 // Parameters for building a standard dense-decoder attention block via Tables::attn_block().

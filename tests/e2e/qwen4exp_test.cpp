@@ -587,6 +587,25 @@ void test_drafters(const std::string& dir, const std::string& backend, bool fuse
         check(fresh_generate(eng, make_text_req(prompt, 12, true)) == want_sampled,
               "dspark_gguf ring-excl (" + mtp_name + ") sampled == plain (Gate 4)");
       }
+      // EAGLE-4 and the DSpark GGUF both given: each keeps a sequence's one hidden ring, so a load drafts with the one
+      // the caller names, and without a name (auto, all) it says to name one instead of asking for two rings.
+      for (const std::string& mode : {"", "all", "eagle4", "dspark"}) {
+        auto opt = base_opts(backend, fused);
+        opt.drafter = mode;
+        opt.drafter_files = {dir + "/qwen4exp_eagle4_hf", dir + "/qwen4exp_dspark.gguf"};
+        Engine eng;
+        std::string err;
+        const bool loaded = eng.load(model_path, opt, &err);
+        const std::string what = "EAGLE-4 beside the DSpark GGUF, drafter '" + mode + "'";
+        if (mode.empty() || mode == "all") {
+          check(!loaded && err.find("name one drafter") != std::string::npos, what + ": refused, naming both: " + err);
+          continue;
+        }
+        check(loaded && eng.model().drafters() == 1 && std::string(eng.drafter()) == mode,
+              what + ": loads and drafts with it (" + err + ")");
+        if (loaded)
+          check(fresh_generate(eng, make_text_req(prompt, 12, false)) == want_greedy, what + ": greedy == plain");
+      }
 
       // H1 + M2(a): direct HC-MTP draft-level checks (width prefix consistency, segmented adaptive vs unsegmented on
       // CUDA, and CUDA vs cpu_ref draft parity).
