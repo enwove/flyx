@@ -82,26 +82,31 @@ void* DirectFile::alloc_aligned(size_t bytes, size_t alignment) {
 
 void DirectFile::free_aligned(void* ptr) { std::free(ptr); }
 
-bool DirectFile::open(const std::string& path, std::string* err) {
+bool DirectFile::open(const std::string& path, std::string* err, Mode mode) {
   close();
   path_ = path;
   alignment_ = kDefaultAlignment;
   int fd = -1;
-#ifdef O_DIRECT
-  fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
-  if (fd >= 0) {
-    direct_ = true;
-  } else if (errno == EINVAL || errno == EOPNOTSUPP || errno == EPERM) {
+  if (mode == kCached) {
     fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     direct_ = false;
-  }
+  } else {
+#ifdef O_DIRECT
+    fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
+    if (fd >= 0) {
+      direct_ = true;
+    } else if (errno == EINVAL || errno == EOPNOTSUPP || errno == EPERM) {
+      fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+      direct_ = false;
+    }
 #elif defined(F_NOCACHE)
-  fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-  if (fd >= 0 && fcntl(fd, F_NOCACHE, 1) == 0) direct_ = true;
+    fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd >= 0 && fcntl(fd, F_NOCACHE, 1) == 0) direct_ = true;
 #else
-  fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-  direct_ = false;
+    fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    direct_ = false;
 #endif
+  }
   if (fd < 0) {
     set_err(err, path + ": " + strerror(errno));
     return false;
