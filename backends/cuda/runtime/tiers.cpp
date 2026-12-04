@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <mutex>
 #include <stdexcept>
@@ -617,19 +618,27 @@ namespace {
 std::mutex g_probe_mu;
 int g_probe = -1;                    // under g_probe_mu: 1 the driver maps expert pages, 0 it does not, -1 not known yet
 bool g_probe_short = false;          // under g_probe_mu: the last probe refused for want of host memory
+std::chrono::steady_clock::time_point g_probe_short_at;  // under g_probe_mu: when it refused
+std::atomic<int> g_probe_retry_ms{5000};  // how long such a refusal stands (expert_pages_retry_for_test)
 std::string g_expert_pages_refusal;  // under g_probe_mu: why the probe refused
 }  // namespace
+
+void expert_pages_retry_for_test(int ms) { g_probe_retry_ms.store(ms, std::memory_order_relaxed); }
 
 // The driver's answer is probed once it is wanted and kept once it is definite; a later refusal of device pieces turns
 // VMM off for the process (map_range sets g_vmm_fallback), and then expert_pages maps nothing either, so the plan takes
 // the CPU path rather than fail to load.  A probe the driver refuses is the same, no mapped experts and its reason kept
 // for expert_pages_refusal, never an error of the load; but a refusal for want of host memory says nothing of the device
-// and may be a moment's (another program's), so it is never kept: each later call probes again, and the first the host
-// has room for maps expert pages.
+// and may be a moment's (another program's), so it is not kept for the process: it stands five seconds, and the first
+// call after them probes again, the first the host has room for mapping expert pages.  Standing, it keeps the many
+// estimates of one fit (thousands in a Qwen4-35B load, each asking) to one answer and off the driver.
 bool expert_pages_supported() {
   if (!vmm_supported()) return false;
   std::lock_guard<std::mutex> lock(g_probe_mu);
   if (g_probe < 0) {
+    if (g_probe_short && std::chrono::steady_clock::now() - g_probe_short_at <
+                             std::chrono::milliseconds(g_probe_retry_ms.load(std::memory_order_relaxed)))
+      return false;
     try {
       DevicePieces probe;
       g_probe = expert_pages(vmm_granularity(), 0, &probe) != nullptr ? 1 : 0;
@@ -638,6 +647,7 @@ bool expert_pages_supported() {
     } catch (const OutOfHostMemory& e) {
       g_expert_pages_refusal = std::string("the driver refused a host-backed page of experts: ") + e.what();
       g_probe_short = true;
+      g_probe_short_at = std::chrono::steady_clock::now();
       return false;
     } catch (const std::exception& e) {
       g_expert_pages_refusal = std::string("the driver refused a host-backed page of experts: ") + e.what();

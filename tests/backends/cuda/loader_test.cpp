@@ -1340,8 +1340,9 @@ void refused_page_moves() {
 // The host-page probe (expert_pages_supported) refused by the driver: a model whose experts all stay on the device
 // never probes, and one with cold experts plans the CPU path with the refusal as its reason; neither load fails.
 // Before, the probe's exception failed every CUDA load ("out of host memory: 2 MiB of experts"), dense ones too, and
-// the probe ran again at each.  A refusal for want of host memory is never kept: later calls probe again, and the first
-// with the host's room back maps expert pages.  The probe's answer is the process's: a run of its own (cuda_loader_test
+// the probe ran again at each.  A refusal for want of host memory is not kept for the process: it stands five seconds,
+// later calls answering it without the driver, and then a call probes again, the first with the host's room back mapping
+// expert pages.  The probe's answer is the process's: a run of its own (cuda_loader_test
 // probe-refused).
 int probe_refused_main() {
   CK(cudaSetDevice(0));
@@ -1402,12 +1403,18 @@ int probe_refused_main() {
   const std::string why = expert_pages_refusal();
   require(!vmm_supported() || why.find("refused a host-backed page of experts: out of host memory") != std::string::npos,
           ("the refusal kept as the reason: " + why).c_str());
-  // The host short every time: probed again at each later call, however many it refused.  (The reason asked does not
-  // probe again.)
+  // The refusal stands a while: later calls answer it without probing (an estimate asks at each split a fit tries,
+  // thousands in a load).  (The reason asked does not probe again.)  Before, each later call asked the driver again.
   require(!expert_pages_supported() && !expert_pages_supported() && !expert_pages_supported(),
           "refused again at later calls");
-  require(!vmm_supported() || vmm_fault_calls_for_test() == 4,
-          "four probes: the cold estimate's and these three (none for the resident estimates or the reasons)");
+  require(!vmm_supported() || vmm_fault_calls_for_test() == 1,
+          ("one probe: the cold estimate's, none for these three while the refusal stands (" +
+           std::to_string(vmm_fault_calls_for_test()) + ")")
+              .c_str());
+  // Its time past, the next call probes again, refused again while the host stays short.
+  expert_pages_retry_for_test(0);
+  require(!expert_pages_supported() && (!vmm_supported() || vmm_fault_calls_for_test() == 2),
+          "the refusal's time past: probed again, refused again");
   // Before, three refusals for want of host memory were kept for the process's life: no mapped experts once the host
   // had room again either.
   vmm_fault_for_test(0, 0, 0);
@@ -1418,7 +1425,7 @@ int probe_refused_main() {
 }
 
 // The host-page probe refused once for want of host memory (another program's, for a moment): no mapped experts at that
-// call, the probe again at the next, which maps them.  Before, the first refusal was kept for the process's life: every
+// call or while the refusal stands, the probe again after it, which maps them.  Before, the first refusal was kept for the process's life: every
 // later load took the CPU path.  A run of its own (cuda_loader_test probe-retry).
 int probe_retry_main() {
   CK(cudaSetDevice(0));
@@ -1430,10 +1437,14 @@ int probe_retry_main() {
   const bool first = expert_pages_supported();
   const std::string why = expert_pages_refusal();
   vmm_fault_for_test(0, 0, 0);
+  const bool standing = expert_pages_supported();  // within the refusal's five seconds: no probe
+  expert_pages_retry_for_test(0);                    // and past them
   const bool second = expert_pages_supported();
-  require(!first && why.find("out of host memory") != std::string::npos && second && expert_pages_refusal().empty(),
-          ("a probe refused for host memory once: probed again at the next call, which maps expert pages (" + why +
-           ")").c_str());
+  expert_pages_retry_for_test(5000);
+  require(!first && why.find("out of host memory") != std::string::npos && !standing && second &&
+              expert_pages_refusal().empty(),
+          ("a probe refused for host memory once: the refusal stands its time, then the next call probes again and "
+           "maps expert pages (" + why + ")").c_str());
   return 0;
 }
 
