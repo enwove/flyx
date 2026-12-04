@@ -864,6 +864,16 @@ void bind_mapped_moe(WeightLoader& L, const flyx_moe_block& b, const OffloadPlan
   mapped.describe_layer(L.model(), gate, b.down, hot, size_t(b.n_experts), views, up, up_view, b.expert_prior);
 }
 
+// Queues the reads of a MoE block's expert tensors as moe() copies them (WeightLoader::expert_ahead).
+void moe_ahead(WeightLoader& L, const flyx_moe_block& b, const OffloadPlan& plan) {
+  if (b.separate_gate_up) {
+    for (const int w : {b.gate, b.up, b.down}) L.expert_ahead(w, plan.hot[b.gate], plan.direct);
+  } else {
+    L.expert_ahead(b.gate_up, plan.hot[b.gate_up], plan.direct);
+    L.expert_ahead(b.down, plan.hot[b.down], plan.direct);
+  }
+}
+
 MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const OffloadPlan& plan) {
   MoeBlock f;
   f.hidden = b.hidden;
@@ -2029,6 +2039,12 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
   std::vector<int> host_ple;                            // PLE blocks whose table stays off the GPU
   const uint64_t pinned_before_bind = m->pinned_bytes;  // what the plan's pinned pages add from here
   uint64_t unplanned_pins = 0;                          // and pins the plan leaves out (an embedding in host memory)
+  // Where the core reads the file (flyx_file_reads), the target's experts, most of a MoE model's bytes, are queued in
+  // the order pass 1 copies them, so that the disk reads them while it binds everything else: the core reads them in
+  // turn, as far ahead of their copies as its few buffers allow, and a read the loader waits for goes first.
+  if (L.reads_file())
+    for (int i = 0; i < d.n_blocks; ++i)
+      if (!is_draft[size_t(i)] && d.blocks[i].kind == FLYX_BLOCK_MOE) moe_ahead(L, d.blocks[i].moe, offload);
   // Pass 1: target, DV, and vision blocks.
   for (int i = 0; i < d.n_blocks; ++i) {
     if (is_draft[size_t(i)]) continue;
@@ -2381,6 +2397,7 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
     if (streaming) {
       times->pack_s += streaming->times().pack_s;
       times->copy_s += streaming->times().copy_s;
+      times->read_s += streaming->times().read_s;
       times->file_bytes += streaming->times().file_bytes;
     }
   }

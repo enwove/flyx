@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "backends/cuda/backend.h"
+#include "backends/cuda/loader/file_reads.h"
 #include "backends/cuda/loader/layout.h"
 #include "backends/cuda/runtime/working_set.h"
 
@@ -144,6 +145,10 @@ class WeightLoader {
   ExpertMat expert_mat(int w, int hot, bool mapped, std::shared_ptr<ColdMatrix>& cold, bool pinned_archive = true,
                        size_t layer_max_stride = 0);
   void describe_mapped_expert(int w, int hot, size_t layer_max_stride);
+  // Queues the core's reads of the file ranges expert_mat(w, hot, mapped, ...) copies (where the core reads the file:
+  // FileReads), so that the disk reads them while the load works on the blocks before.
+  void expert_ahead(int w, int hot, bool mapped);
+  bool reads_file() const { return reads_.active(); }
   // Drafter linear with zero-spike GPU streaming quantization directly into NVFP4 or Q8_0 when requested.
   Lin lin_quant(int w, DraftQuant q) { return lin_stack_quant({w}, q); }
   Lin lin_stack_quant(const std::vector<int>& ws, DraftQuant q, int* rows_out = nullptr,
@@ -193,6 +198,7 @@ class WeightLoader {
   std::unique_ptr<PackedQuantScratch> packed_scratch_;
   std::unique_ptr<LoadStaging> staging_;     // destroyed before packed_scratch_ (syncs st before scratch frees)
   std::unique_ptr<RowPool> pool_;            // destroyed before staging_ if unwinding without finish()
+  FileReads reads_;                          // the core's reads of the file for the copies (flyx_bmodel::file_reads)
   LoadTimes times_{};
 };
 

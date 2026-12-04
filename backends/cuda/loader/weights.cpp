@@ -426,7 +426,9 @@ WeightLoader::WeightLoader(flyx_bmodel* model, const flyx_model_desc& desc)
       weights_(desc.weights),
       n_weights_(desc.n_weights),
       asked_(size_t(std::max(desc.n_weights, 0))),
-      noted_(size_t(std::max(desc.n_weights, 0))) {}
+      noted_(size_t(std::max(desc.n_weights, 0))) {
+  reads_.reset(model->file_reads);
+}
 
 WeightLoader::~WeightLoader() = default;
 
@@ -449,6 +451,7 @@ void WeightLoader::finish_stream_block() {
 }
 
 void WeightLoader::finish() {
+  reads_.clear();  // reads queued ahead and never taken
   if (!mixed_.empty() && m_->verbose)
     std::fprintf(stderr, "flyx-cuda: %zu stacks of several weight formats held in their largest members' (the first, "
                  "%s)\n", mixed_.size(), mixed_.begin()->second.c_str());
@@ -523,16 +526,20 @@ void WeightLoader::upload_staged(void* dst, const void* src, size_t bytes) {
   const auto* in = static_cast<const uint8_t*>(src);
   auto* out = static_cast<uint8_t*>(dst);
   constexpr size_t kStripe = size_t(1) << 20;  // 1 MiB stripes keep page faults and memory channels busy
+  for (size_t off = 0; off < bytes; off += LoadStaging::kBytes)
+    reads_.ahead(in + off, std::min(LoadStaging::kBytes, bytes - off));
   for (size_t off = 0; off < bytes; off += LoadStaging::kBytes) {
     const size_t n = std::min(LoadStaging::kBytes, bytes - off);
     const int b = S.next;
     S.next ^= 1;
     CK(cudaEventSynchronize(S.slots[b].done));
+    auto piece = reads_.get(in + off, n);
+    const uint8_t* from = piece.data();
     const size_t stripes = (n + kStripe - 1) / kStripe;
     parallel_rows(stripes, [&](size_t a, size_t e) {
       const size_t p0 = a * kStripe;
       const size_t p1 = std::min(n, e * kStripe);
-      std::memcpy(S.slots[b].buf + p0, in + off + p0, p1 - p0);
+      std::memcpy(S.slots[b].buf + p0, from + p0, p1 - p0);
     });
     CK(cudaMemcpyAsync(out + off, S.slots[b].buf, n, cudaMemcpyHostToDevice, S.st));
     CK(cudaEventRecord(S.slots[b].done, S.st));
@@ -550,12 +557,20 @@ void WeightLoader::put_bf16(bf16* dst, int w, const RowOrder& order, bool host) 
       const auto* in = static_cast<const uint8_t*>(v->data);
       auto* out = reinterpret_cast<uint8_t*>(dst);
       constexpr size_t kStripe = size_t(1) << 20;
-      const size_t stripes = (bytes + kStripe - 1) / kStripe;
-      parallel_rows(stripes, [&](size_t a, size_t e) {
-        const size_t p0 = a * kStripe;
-        const size_t p1 = std::min(bytes, e * kStripe);
-        std::memcpy(out + p0, in + p0, p1 - p0);
-      });
+      // In pieces of a staging slot's size where the core reads the file (one read each), whole otherwise.
+      const size_t piece_bytes = reads_.active() ? LoadStaging::kBytes : bytes;
+      for (size_t off = 0; off < bytes; off += piece_bytes) reads_.ahead(in + off, std::min(piece_bytes, bytes - off));
+      for (size_t off = 0; off < bytes; off += piece_bytes) {
+        const size_t n = std::min(piece_bytes, bytes - off);
+        auto piece = reads_.get(in + off, n);
+        const uint8_t* from = piece.data();
+        const size_t stripes = (n + kStripe - 1) / kStripe;
+        parallel_rows(stripes, [&](size_t a, size_t e) {
+          const size_t p0 = a * kStripe;
+          const size_t p1 = std::min(n, e * kStripe);
+          std::memcpy(out + off + p0, from + p0, p1 - p0);
+        });
+      }
     } else {
       upload_staged(dst, v->data, bytes);
     }
@@ -801,6 +816,34 @@ void WeightLoader::describe_mapped_expert(int w, int hot, size_t layer_max_strid
                                                size_mul(layout.expert_scales, sizeof(float)));
 }
 
+void WeightLoader::expert_ahead(int w, int hot, bool mapped) {
+  // expert_mat's chunks of the file, as its NVFP4 and GGML-block loops take them (a range it takes otherwise is read
+  // when it asks; one queued here and not taken is given back when it takes a later one).
+  if (!reads_.active() || w < 0 || w >= n_weights_ || !weights_[w].t || experts_.count(w)) return;
+  const flyx_tensor_view* v = weights_[w].t;  // not t(): bind's trims follow what the block reads
+  const auto layout = expert_layout(weights_[w], m_->opt.packed_blocks);
+  const size_t all = size_t(v->shape[0]);
+  const bool direct = size_t(hot) < all && mapped;
+  if (direct && !m_->offload->mapped_experts().load_order(w).empty()) return;  // rows in another order
+  const size_t E = direct ? all : std::min(all, size_t(hot)), N = size_t(v->shape[1]), K = size_t(v->shape[2]);
+  const size_t rows = E < all ? E * N : layout.rows;
+  size_t file_row = 0, chunk = 0;
+  if (layout.format == ExpertLayout::nvfp4) {
+    file_row = K / 64 * 36;
+    chunk = std::max<size_t>(1, (LoadStaging::kBytes - 16) / (layout.payload_row + layout.scales_row));
+  } else if (layout.format == ExpertLayout::ggml_blocks) {
+    const BlockLayout l = blocks_layout(v->dtype);
+    if (!l.values) return;
+    file_row = K / size_t(l.values) * size_t(l.bytes);
+    const size_t scale_bytes = layout.scales_row / sizeof(uint16_t) * sizeof(uint16_t);
+    chunk = std::max<size_t>(1, (LoadStaging::kBytes - 16) / (layout.payload_row + scale_bytes));
+  } else {
+    return;
+  }
+  const auto* file = static_cast<const uint8_t*>(v->data);
+  for (size_t r0 = 0; r0 < rows; r0 += chunk) reads_.ahead(file + r0 * file_row, std::min(chunk, rows - r0) * file_row);
+}
+
 ExpertMat WeightLoader::expert_mat(int w, int hot, bool mapped, std::shared_ptr<ColdMatrix>& cold, bool pinned_archive,
                                    size_t layer_max_stride) {
   if (auto it = experts_.find(w); it != experts_.end()) {
@@ -877,6 +920,8 @@ ExpertMat WeightLoader::expert_mat(int w, int hot, bool mapped, std::shared_ptr<
     if (!staging_) staging_ = std::make_unique<LoadStaging>();
     LoadStaging& S = *staging_;
     const size_t chunk = std::max<size_t>(1, (LoadStaging::kBytes - 16) / (q_row + s_row));
+    for (size_t r0 = 0; r0 < total_rows && order.empty(); r0 += chunk)
+      reads_.ahead(file + r0 * file_row, std::min(chunk, total_rows - r0) * file_row);
     for (size_t r0 = 0; r0 < total_rows; r0 += chunk) {
       const size_t nr = std::min(chunk, total_rows - r0);
       const int b = S.next;
@@ -884,11 +929,16 @@ ExpertMat WeightLoader::expert_mat(int w, int hot, bool mapped, std::shared_ptr<
       const double t0 = load_clock();
       CK(cudaEventSynchronize(S.slots[b].done));
       const double t1 = load_clock();
+      // The chunk's rows in file order from the core's read of them (or the mapping); in another order the mapping's.
+      auto piece = order.empty() ? reads_.get(file + r0 * file_row, nr * file_row)
+                                 : FileReads::Range(nullptr, 0, file + r0 * file_row);
+      const uint8_t* at = piece.data();
+      const double t2 = load_clock();
       uint8_t* hq = S.slots[b].buf;
       uint8_t* hs = hq + (nr * q_row + 15) / 16 * 16;
       parallel_rows(nr, [&](size_t a, size_t e) {
         for (size_t r = a; r < e; ++r) {
-          const uint8_t* in = file + source_row(r0 + r) * file_row;
+          const uint8_t* in = order.empty() ? at + r * file_row : file + source_row(r0 + r) * file_row;
           uint8_t* qo = hq + r * q_row;
           uint8_t* so = hs + r * s_row;
           pack_expert_nvfp4(in, per_row, qo, so);
@@ -898,7 +948,8 @@ ExpertMat WeightLoader::expert_mat(int w, int hot, bool mapped, std::shared_ptr<
       CK(cudaMemcpyAsync(s_dev + r0 * s_row, hs, nr * s_row, cudaMemcpyHostToDevice, S.st));
       CK(cudaEventRecord(S.slots[b].done, S.st));
       times_.copy_s += t1 - t0;
-      times_.pack_s += load_clock() - t1;
+      times_.read_s += t2 - t1;
+      times_.pack_s += load_clock() - t2;
     }
     em.q = q_dev;
     em.s = s_dev;
@@ -923,6 +974,8 @@ ExpertMat WeightLoader::expert_mat(int w, int hot, bool mapped, std::shared_ptr<
     const size_t scale_bytes = row_scales * sizeof(uint16_t);
     const size_t chunk = std::max<size_t>(1, (LoadStaging::kBytes - 16) / (row_bytes + scale_bytes));
     const int dtype = v->dtype;
+    for (size_t r0 = 0; r0 < total_rows && order.empty(); r0 += chunk)
+      reads_.ahead(file + r0 * file_row, std::min(chunk, total_rows - r0) * file_row);
     for (size_t r0 = 0; r0 < total_rows; r0 += chunk) {
       const size_t nr = std::min(chunk, total_rows - r0);
       const int b = S.next;
@@ -930,13 +983,18 @@ ExpertMat WeightLoader::expert_mat(int w, int hot, bool mapped, std::shared_ptr<
       const double t0 = load_clock();
       CK(cudaEventSynchronize(S.slots[b].done));
       const double t1 = load_clock();
+      // The chunk's rows in file order from the core's read of them (or the mapping); in another order the mapping's.
+      auto piece = order.empty() ? reads_.get(file + r0 * file_row, nr * file_row)
+                                 : FileReads::Range(nullptr, 0, file + r0 * file_row);
+      const uint8_t* at = piece.data();
+      const double t2 = load_clock();
       uint8_t* hp = S.slots[b].buf;
       auto* hs = reinterpret_cast<uint16_t*>(hp + (nr * row_bytes + 15) / 16 * 16);
       parallel_rows(nr, [&](size_t a, size_t e) {
         while (a < e) {
           const size_t take = order.empty() ? e - a : std::min(e - a, N - (r0 + a) % N);
-          blocks_pack(dtype, file + source_row(r0 + a) * file_row, take * per_row, hp + a * row_bytes,
-                      hs + a * row_scales);
+          const uint8_t* in = order.empty() ? at + a * file_row : file + source_row(r0 + a) * file_row;
+          blocks_pack(dtype, in, take * per_row, hp + a * row_bytes, hs + a * row_scales);
           a += take;
         }
       });
@@ -944,7 +1002,8 @@ ExpertMat WeightLoader::expert_mat(int w, int hot, bool mapped, std::shared_ptr<
       CK(cudaMemcpyAsync(scales + r0 * row_scales, hs, nr * scale_bytes, cudaMemcpyHostToDevice, S.st));
       CK(cudaEventRecord(S.slots[b].done, S.st));
       times_.copy_s += t1 - t0;
-      times_.pack_s += load_clock() - t1;
+      times_.read_s += t2 - t1;
+      times_.pack_s += load_clock() - t2;
     }
     em.blk = BlockMat{data, scales, v->dtype, int(total_rows), weights_[w].activations == FLYX_ACT_Q8};
     auto* gains = upload_expert_scales();
@@ -1755,19 +1814,35 @@ void WeightLoader::pack_rows(int w, const RowOrder& order, uint8_t* data, uint16
   const auto* file = static_cast<const uint8_t*>(v->data);
   const size_t file_row = per_row * size_t(l.bytes);
   const int dtype = v->dtype;
-  // Rows r0 .. r0 + n - 1 of the upload at hp, hs.
-  auto lay_out = [&](size_t r0, size_t n, uint8_t* hp, uint16_t* hs) {
+  // Rows r0 .. r0 + n - 1 of the upload at hp, hs.  In file order they are read from `piece`, the file's rows from
+  // row `first` on (the core's read of them, or the mapping); in another order from the mapping.
+  auto lay_out = [&](const uint8_t* piece, size_t first, size_t r0, size_t n, uint8_t* hp, uint16_t* hs) {
     if (!order) {
-      blocks_pack(dtype, file + r0 * file_row, n * per_row, hp, hs);
+      blocks_pack(dtype, piece + (r0 - first) * file_row, n * per_row, hp, hs);
       return;
     }
     for (size_t r = 0; r < n; ++r)
       blocks_pack(dtype, file + order(r0 + r) * file_row, per_row, hp + r * row_bytes, hs + r * row_scales);
   };
+  auto rows_of = [&](size_t r0, size_t n) {
+    return order ? FileReads::Range(nullptr, 0, file + r0 * file_row) : reads_.get(file + r0 * file_row, n * file_row);
+  };
   times_.file_bytes += rows * file_row;
   if (host) {  // page-locked host memory the kernels read in place: no copy
     const double t0 = load_clock();
-    parallel_rows(rows, [&](size_t a, size_t b) { lay_out(a, b - a, data + a * row_bytes, scales + a * row_scales); });
+    // In pieces of a staging slot's file bytes where the core reads the file (one read each), whole otherwise.
+    const size_t piece_rows =
+        reads_.active() && !order ? std::max<size_t>(1, LoadStaging::kBytes / std::max<size_t>(1, file_row)) : rows;
+    for (size_t r0 = 0; r0 < rows && !order; r0 += piece_rows)
+      reads_.ahead(file + r0 * file_row, std::min(piece_rows, rows - r0) * file_row);
+    for (size_t r0 = 0; r0 < rows; r0 += piece_rows) {
+      const size_t n = std::min(piece_rows, rows - r0);
+      auto piece = rows_of(r0, n);
+      const uint8_t* at = piece.data();
+      parallel_rows(n, [&](size_t a, size_t b) {
+        lay_out(at, r0, r0 + a, b - a, data + (r0 + a) * row_bytes, scales + (r0 + a) * row_scales);
+      });
+    }
     times_.pack_s += load_clock() - t0;
     return;
   }
@@ -1777,6 +1852,8 @@ void WeightLoader::pack_rows(int w, const RowOrder& order, uint8_t* data, uint16
   const size_t chunk = std::max<size_t>(1, (LoadStaging::kBytes - 16) / (row_bytes + scale_bytes));
   if (row_bytes + scale_bytes + 16 > LoadStaging::kBytes)
     throw std::runtime_error(std::string(v->name) + ": a row larger than the load's staging buffer");
+  for (size_t r0 = 0; r0 < rows && !order; r0 += chunk)
+    reads_.ahead(file + r0 * file_row, std::min(chunk, rows - r0) * file_row);
   for (size_t r0 = 0; r0 < rows; r0 += chunk) {
     const size_t n = std::min(chunk, rows - r0);
     const int b = S.next;
@@ -1784,14 +1861,18 @@ void WeightLoader::pack_rows(int w, const RowOrder& order, uint8_t* data, uint16
     const double t0 = load_clock();
     CK(cudaEventSynchronize(S.slots[b].done));  // the buffer's last copy is done
     const double t1 = load_clock();
+    auto piece = rows_of(r0, n);
+    const uint8_t* at = piece.data();
+    const double t2 = load_clock();
     uint8_t* hp = S.slots[b].buf;
     auto* hs = reinterpret_cast<uint16_t*>(hp + (n * row_bytes + 15) / 16 * 16);
-    parallel_rows(n, [&](size_t a, size_t e) { lay_out(r0 + a, e - a, hp + a * row_bytes, hs + a * row_scales); });
+    parallel_rows(n, [&](size_t a, size_t e) { lay_out(at, r0, r0 + a, e - a, hp + a * row_bytes, hs + a * row_scales); });
     CK(cudaMemcpyAsync(data + r0 * row_bytes, hp, n * row_bytes, cudaMemcpyHostToDevice, S.st));
     CK(cudaMemcpyAsync(scales + r0 * row_scales, hs, n * scale_bytes, cudaMemcpyHostToDevice, S.st));
     CK(cudaEventRecord(S.slots[b].done, S.st));
     times_.copy_s += t1 - t0;
-    times_.pack_s += load_clock() - t1;
+    times_.read_s += t2 - t1;
+    times_.pack_s += load_clock() - t2;
   }
 }
 

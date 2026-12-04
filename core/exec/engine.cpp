@@ -238,6 +238,9 @@ void apply_environment(EngineOptions* o) {
     o->plan_shadow = o->plan_live = false;
   if (const std::string v = os::getenv_str(env::kWidePrefill); v == "all") o->wide_prefill_cpu = true;
   else if (v == "mapped") o->wide_prefill_cpu = false;
+  if (const std::string v = os::getenv_str(env::kLoadReads); v == "off") o->load_reads = -1;
+  else if (v == "on") o->load_reads = 1;
+  else if (v == "auto") o->load_reads = 0;
   if (o->plan_calibration.empty()) o->plan_calibration = os::getenv_str(env::kPlanCalibration);
 }
 
@@ -4273,9 +4276,11 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     // A model file core does not read ahead, which does not fit beside what the load keeps in host memory either, is
     // read from the disk past the file cache where the system says that pays (os::load_reads_unbuffered): the file
     // cache would not keep it for the next load, and a range it does hold is declined (LoadReads' probe).
+    // FLYX_LOAD_READS=off never, =on on every load.
     std::unique_ptr<LoadReads> file_reads;
-    if (os::load_reads_unbuffered() && !ahead.started() &&
-        file_.bytes() + open_pinned + open_pageable > before_open.available)
+    if (opt_.load_reads > 0 ||
+        (opt_.load_reads == 0 && os::load_reads_unbuffered() && !ahead.started() &&
+         file_.bytes() + open_pinned + open_pageable > before_open.available))
       file_reads = std::make_unique<LoadReads>(file_.mapped_files());
     open_oo.file_reads = file_reads ? file_reads->abi() : nullptr;
     if (const int rc = api_->open(&model_->desc(), &open_oo, &bm_); rc != 0) {
