@@ -731,13 +731,14 @@ struct BatchDFlash {
 // of several sequences.  A drafting sequence has two of them and more: kDraftRoundSeqs such sequences a round.
 constexpr int kDraftRoundRows = FLYX_MAX_ROWS;
 constexpr int kDraftRoundSeqs = kDraftRoundRows / 2;
-// The draft steps' state of those sequences (the steps of the sequences of a group in one launch of each kernel),
-// kDraftRoundSeqs rows, a row a sequence: its last token, its Markov state and vector (the Markov rank), its joint
-// row (2 rank + 2 hidden) and that row's projection (3 rank), the Markov head's candidate scores (kDraftCandCap) and
-// the Markov embedding's row (rank).
+// Those sequences (the sequences of a group in one launch of each kernel), kDraftRoundSeqs rows, a row a sequence:
+// its anchor and the anchor's embedding (the target's hidden width); the draft steps' state: its last token, its
+// Markov state and vector (the Markov rank), its joint row (2 rank + 2 hidden) and that row's projection (3 rank),
+// the Markov head's candidate scores (kDraftCandCap) and the Markov embedding's row (rank).
 struct BatchDSpark {
-  int* prev = nullptr;
-  float *state = nullptr, *joint = nullptr, *jout = nullptr, *markov = nullptr, *bias = nullptr, *w1 = nullptr;
+  int *tok = nullptr, *prev = nullptr;
+  float *emb = nullptr, *state = nullptr, *joint = nullptr, *jout = nullptr, *markov = nullptr, *bias = nullptr,
+        *w1 = nullptr;
 };
 
 // A round's drafting by its stack's drafter for the sequences that draft with it together (regions/batch_rel.cpp

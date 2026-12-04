@@ -3108,11 +3108,13 @@ void alloc_batch(flyx_bmodel* m) {
     B->seq_host = m->host_pinned<RelSeq>(B->seq_entries * BatchRounds::kSeqSlots);
     for (cudaEvent_t& e : B->seq_ev) CK(create_event_flags(&e, cudaEventDisableTiming));
     // DSpark beside that stack, whose rounds draft a group of sequences at a time (regions/batch_rel.cpp rel_drafts):
-    // the draft steps' state of a round's drafting sequences.
+    // a round's drafting sequences, a row each.
     for (const Block& blk : m->blocks)
       if (const auto* ds = std::get_if<DSparkBlock>(&blk)) {
         const size_t S = size_t(kDraftRoundSeqs), Rk = size_t(ds->markov_rank), DH = size_t(ds->hidden);
         auto af = [&](size_t count) { return static_cast<float*>(alloc(count * sizeof(float))); };
+        B->dspark.tok = static_cast<int*>(alloc(S * sizeof(int)));
+        B->dspark.emb = af(S * size_t(block<EmbedBlock>(m, ds->embed).hidden));
         B->dspark.prev = static_cast<int*>(alloc(S * sizeof(int)));
         B->dspark.state = af(S * Rk);
         B->dspark.joint = af(S * (2 * Rk + 2 * DH));

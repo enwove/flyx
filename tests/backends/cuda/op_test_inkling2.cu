@@ -5937,6 +5937,128 @@ void test_dspark() {
     cudaFree(d_w2b);
     cudaFree(d_prev);
   }
+
+  // 5. The blocks of several sequences in one launch of each kernel (dspark_anchors, dspark_prep_block_seqs,
+  // dspark_attn_prep_seqs, dspark_block_attention_seqs): three sequences of 2, 5 and 3 rows at their own positions,
+  // the third's cache a ring; each sequence's rows against float64 and the bits of that sequence's own launches
+  // (dspark_prep_block, attn_prep, dspark_block_attention).
+  for (int hd : {64, 128}) {
+    const int S = 3, nh = 6, nkv = 2, H = 256, Rk = 64, R = 10, ring = 32, cap = 400;
+    const int rows[S] = {2, 5, 3}, first[S] = {0, 2, 7}, ctx[S] = {45, 0, 300}, anchor[S] = {1234, 7, 99};
+    const int window[S] = {16, 0, 24}, rings[S] = {0, 0, ring};
+    const int q_dim = nh * hd, kv_dim = nkv * hd, ld = q_dim + 2 * kv_dim + 16, ld_emb = H + 8;
+    seed("dspark_block_seqs", hd);
+    DSparkBlockSeqs seqs{};
+    seqs.n = S;
+    DevParams* P[S];
+    kv16 *dK[S], *dV[S], *dK1[S], *dV1[S];
+    Vec Kc[S], Vc[S];
+    for (int i = 0; i < S; ++i) {
+      DevParams hP{};
+      hP.position = ctx[i];
+      hP.anchor = anchor[i];
+      P[i] = dev<DevParams>(1);
+      CK(cudaMemcpy(P[i], &hP, sizeof(hP), cudaMemcpyHostToDevice));
+      const size_t cells = size_t(rings[i] ? ring : cap) * kv_dim;
+      Kc[i] = randv(cells, 0.5), Vc[i] = randv(cells, 0.5);
+      round_f16(Kc[i]);
+      round_f16(Vc[i]);
+      dK[i] = up_f16(Kc[i]), dV[i] = up_f16(Vc[i]), dK1[i] = up_f16(Kc[i]), dV1[i] = up_f16(Vc[i]);
+      seqs.e[i] = DSparkBlockSeq{P[i], dK[i], dV[i], first[i], rows[i], window[i], rings[i], 0};
+    }
+    // the anchors and the blocks' first rows
+    Vec emb = randv(size_t(S) * ld_emb, 1.0), tn = randv(H, 1.0), masks = randv(size_t(7) * H, 0.5);
+    float *d_emb = up(emb), *d_tn = up(tn), *d_masks = up(masks), *d_dx = dev<float>(size_t(R) * H);
+    float *d_dx1 = dev<float>(size_t(R) * H), *d_state = up(Vec(size_t(S) * Rk, 7.0)), *d_state1 = up(Vec(Rk, 7.0));
+    int *d_tok = dev<int>(S), *d_prev = dev<int>(S), *d_prev1 = dev<int>(1);
+    dspark_anchors(seqs, d_tok, 0);
+    dspark_prep_block_seqs(seqs, d_emb, ld_emb, d_tn, 1e-6f, d_masks, H, d_dx, d_prev, d_state, Rk, 0);
+    const auto tok = down_i(d_tok, S), prev = down_i(d_prev, S);
+    const Vec got_dx = down(d_dx, size_t(R) * H), got_state = down(d_state, size_t(S) * Rk);
+    Vec want_dx(size_t(R) * H);
+    bool own = true;
+    for (int i = 0; i < S; ++i) {
+      ops::rmsnorm(&emb[size_t(i) * ld_emb], tn.data(), H, 1e-6, 0.0, &want_dx[size_t(first[i]) * H]);
+      std::copy_n(masks.begin(), size_t(rows[i] - 1) * H, want_dx.begin() + size_t(first[i] + 1) * H);
+      dspark_prep_block(P[i], d_emb + size_t(i) * ld_emb, d_tn, 1e-6f, d_masks, rows[i], H,
+                        d_dx1 + size_t(first[i]) * H, d_prev1, d_state1, Rk, 0);
+      own = own && tok[size_t(i)] == anchor[i] && prev[size_t(i)] == anchor[i] && down_i(d_prev1, 1)[0] == anchor[i];
+    }
+    own = own && std::all_of(got_state.begin(), got_state.end(), [](double v) { return v == 0.0; });
+    const std::string tag = " (3 sequences, hd " + std::to_string(hd) + ")";
+    expect("dspark_prep_block_seqs dx" + tag, got_dx, want_dx, 1e-5);
+    expect_bits("dspark_prep_block_seqs dx: each sequence's own launch", got_dx, down(d_dx1, size_t(R) * H));
+    std::printf("  %-4s %-48s\n", own ? "ok" : "FAIL", "dspark_anchors, prev and zero state of each sequence");
+    if (!own) ++g_fail;
+
+    // rotary and the K/V of the block rows; a head past binary16's range saturates in both
+    Vec qkv = randv(size_t(R) * ld), qn = randv(hd, 0.2), kn = randv(hd, 0.2);
+    qkv[size_t(3) * ld + q_dim + kv_dim + 5] = 1e6;  // a value of V, row 3
+    const float offset = 1.f;
+    const double theta = 10000.0;
+    float *d_qkv = up(qkv), *d_qn = up(qn), *d_kn = up(kn), *d_q = dev<float>(size_t(R) * q_dim);
+    float* d_q1 = dev<float>(size_t(R) * q_dim);
+    dspark_attn_prep_seqs(d_qkv, ld, 0, q_dim, q_dim + kv_dim, d_qn, d_kn, offset, 1e-6f, theta, nh, nkv, hd, seqs, d_q,
+                          0);
+    Vec want_q(size_t(R) * q_dim);
+    bool caches = true;
+    for (int i = 0; i < S; ++i) {
+      for (int r = 0; r < rows[i]; ++r)
+        for (int h = 0; h < nh; ++h)
+          ops::prep_head(&qkv[size_t(first[i] + r) * ld + h * hd], qn.data(), hd, 1e-6, offset, ctx[i] + r, theta, hd,
+                         &want_q[(size_t(first[i] + r) * nh + h) * hd]);
+      KvRef kv{dK1[i], dV1[i], nullptr, nullptr};
+      kv.saturate = true;
+      kv.ring = rings[i];
+      attn_prep(d_qkv + size_t(first[i]) * ld, ld, 0, q_dim, q_dim + kv_dim, d_qn, d_kn, offset, 1e-6f, theta, hd, nh,
+                nkv, hd, rows[i], P[i], kPosPosition, false, d_q1 + size_t(first[i]) * q_dim, kv, 0);
+      const size_t cells = size_t(rings[i] ? ring : cap) * kv_dim;
+      const Vec k = down_f16(dK[i], cells), k1 = down_f16(dK1[i], cells);
+      const Vec v = down_f16(dV[i], cells), v1 = down_f16(dV1[i], cells);
+      caches = caches && bits_equal(k, k1) && bits_equal(v, v1) && k != Kc[i];
+    }
+    const Vec got_q = down(d_q, size_t(R) * q_dim);
+    expect("dspark_attn_prep_seqs q" + tag, got_q, want_q, 1e-5);
+    expect_bits("dspark_attn_prep_seqs q: each sequence's own attn_prep", got_q, down(d_q1, size_t(R) * q_dim));
+    std::printf("  %-4s %-48s\n", caches ? "ok" : "FAIL", "dspark_attn_prep_seqs K/V: each sequence's own attn_prep");
+    if (!caches) ++g_fail;
+
+    // the attention over each one's cache
+    const int splits = 16;
+    const float scale = 1.f / std::sqrt(float(hd));
+    float *d_out = dev<float>(size_t(R) * q_dim), *d_out1 = dev<float>(size_t(R) * q_dim);
+    float *d_part = dev<float>(attention_partial_floats(R, nh, hd, splits));
+    float *d_part1 = dev<float>(attention_partial_floats(R, nh, hd, splits));
+    dspark_block_attention_seqs(d_q, nh, nkv, hd, seqs, scale, d_out, q_dim, d_part, splits, TL);
+    Vec want_out(size_t(R) * q_dim, 0.0);
+    for (int i = 0; i < S; ++i) {
+      dspark_block_attention(d_q + size_t(first[i]) * q_dim, dK[i], dV[i], nh, nkv, hd, rows[i], window[i], scale, P[i],
+                             d_out1 + size_t(first[i]) * q_dim, q_dim, d_part1, splits, TL, rings[i]);
+      // float64 of the keys the rows read: positions [lo, ctx + rows) of the cache as it stands (a ring's by slot)
+      const size_t cells = size_t(rings[i] ? ring : cap) * kv_dim;
+      const Vec k = down_f16(dK[i], cells), v = down_f16(dV[i], cells);
+      const int lo = window[i] > 0 ? std::max(0, ctx[i] - window[i] + 1) : 0, nk = ctx[i] + rows[i] - lo;
+      Vec keys(size_t(nk) * kv_dim), vals(size_t(nk) * kv_dim);
+      for (int p = 0; p < nk; ++p) {
+        const int cell = rings[i] ? (lo + p) % ring : lo + p;
+        std::copy_n(&k[size_t(cell) * kv_dim], kv_dim, &keys[size_t(p) * kv_dim]);
+        std::copy_n(&v[size_t(cell) * kv_dim], kv_dim, &vals[size_t(p) * kv_dim]);
+      }
+      for (int r = 0; r < rows[i]; ++r)
+        for (int h = 0; h < nh; ++h)
+          ops::attend(&got_q[(size_t(first[i] + r) * nh + h) * hd], keys.data(), vals.data(), nk, nkv, hd,
+                      h / (nh / nkv), double(scale), &want_out[(size_t(first[i] + r) * nh + h) * hd]);
+    }
+    const Vec got_out = down(d_out, size_t(R) * q_dim);
+    expect("dspark_block_attention_seqs" + tag, got_out, want_out, 3e-5);
+    expect_bits("dspark_block_attention_seqs: each sequence's own launch", got_out, down(d_out1, size_t(R) * q_dim));
+
+    for (int i = 0; i < S; ++i)
+      for (void* p : std::initializer_list<void*>{P[i], dK[i], dV[i], dK1[i], dV1[i]}) cudaFree(p);
+    for (void* p : std::initializer_list<void*>{d_emb, d_tn, d_masks, d_dx, d_dx1, d_state, d_state1, d_tok, d_prev,
+                                                d_prev1, d_qkv, d_qn, d_kn, d_q, d_q1, d_out, d_out1, d_part, d_part1})
+      cudaFree(p);
+  }
 }
 
 void test_inkling2_sublayer_fusion() {

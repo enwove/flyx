@@ -3136,6 +3136,39 @@ void dspark_prep_block(const DevParams* P, const float* anchor_emb, const float*
 void dspark_block_attention(const float* q, const kv16* Kc, const kv16* Vc, int nh, int nkv, int hd, int B, int window,
                             float scale, const DevParams* P, float* out, int ld_out, float* partial, int splits,
                             const Launch& L, int ring = 0);
+// The blocks of several sequences in one launch of each kernel (a group of a round's sequences that draft together,
+// regions/batch_rel.cpp): the sequences' block rows one after the other in the launch's rows, an entry a sequence,
+// which a launch takes by value: its parameters, its rows of the launch (first, rows) and, for a layer's attention,
+// its drafter cache of that layer, the layer's window, the cache's ring and sink.  A sequence's rows are what the
+// launches of that sequence alone give.
+struct DSparkBlockSeq {
+  const DevParams* P;
+  kv16* K;
+  kv16* V;
+  int first, rows;
+  int window, ring, sink;
+};
+struct DSparkBlockSeqs {
+  int n;
+  DSparkBlockSeq e[kDraftGroupSeqs];
+};
+// Sequence i's anchor (its P->anchor) into tokens[i]: the rows of the anchors' embedding.
+void dspark_anchors(const DSparkBlockSeqs& seqs, int* tokens, cudaStream_t st);
+// dspark_prep_block of every sequence's block: its rows of dx (from row `first`), from anchor_emb's row i (ld_emb
+// apart), with prev_out[i] and state_out's row i (markov_rank apart).
+void dspark_prep_block_seqs(const DSparkBlockSeqs& seqs, const float* anchor_emb, int ld_emb, const float* tok_norm_w,
+                            float eps, const float* mask_embd, int H, float* dx, int* prev_out, float* state_out,
+                            int markov_rank, cudaStream_t st);
+// attn_prep of every sequence's block rows (qkv's rows [q heads | k | v] at the column offsets, the rotary over the
+// whole head): a sequence's row at its position + (the row within its block), q into q_out's rows, K and V into the
+// sequence's binary16 cache (saturating; its ring's slot where it has one).
+void dspark_attn_prep_seqs(const float* qkv, int ld, int q_off, int k_off, int v_off, const float* q_norm,
+                           const float* k_norm, float norm_offset, float eps, double theta, int nh, int nkv, int hd,
+                           const DSparkBlockSeqs& seqs, float* q_out, cudaStream_t st);
+// dspark_block_attention of every sequence's block rows, each over its own cache from its own position; q, out and
+// partial hold the launch's rows.
+void dspark_block_attention_seqs(const float* q, int nh, int nkv, int hd, const DSparkBlockSeqs& seqs, float scale,
+                                 float* out, int ld_out, float* partial, int splits, const Launch& L);
 // The draft steps' kernels take `rows` sequences in a launch, a row a sequence (row r: seqs.e[first + r]; the
 // sequences' state, joint and Markov rows one after the other): a row is what a launch of that sequence alone gives.
 // Pack the Markov RNN's input rows [state (Rk) | w1_row (Rk, untouched if w1_rows is null) | hidden (H) | f_rnn (H:
