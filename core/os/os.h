@@ -53,6 +53,9 @@ class DirectFile {
   // Uses zero-copy direct I/O when offset, dst, and bytes are aligned; otherwise stages through
   // a thread-local aligned bounce buffer.
   bool read_at(uint64_t offset, void* dst, size_t bytes, std::string* err = nullptr) const;
+  // Whether this is the file another open handle reads (a HANDLE on Windows, a descriptor elsewhere): the same volume
+  // and file id.  A file reopened by its path may be another one renamed into its place since.
+  bool same_file(intptr_t other) const;
 
   static void* alloc_aligned(size_t bytes, size_t alignment = kDefaultAlignment);
   static void free_aligned(void* ptr);
@@ -86,7 +89,8 @@ class MappedFile {
   bool read_at(uint64_t offset, void* dst, size_t bytes) const;
   // Reclaim clean resident pages of this read-only mapping. Its address and file contents stay valid.
   void release_pages() const;
-  // Unbuffered positioned read via a lazily opened DirectFile; falls back to buffered read_at only if open fails.
+  // Unbuffered positioned read via a DirectFile opened by its path on first use; falls back to buffered read_at where
+  // that open fails or finds another file at the path than the one mapped.
   bool read_direct(uint64_t offset, void* dst, size_t bytes) const;
   bool read_direct_batch(const DirectFile::PageRead* reqs, size_t count) const;
   bool direct_active() const;

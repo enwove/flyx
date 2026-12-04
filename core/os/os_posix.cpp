@@ -82,6 +82,12 @@ void* DirectFile::alloc_aligned(size_t bytes, size_t alignment) {
 
 void DirectFile::free_aligned(void* ptr) { std::free(ptr); }
 
+bool DirectFile::same_file(intptr_t other) const {
+  struct stat a {}, b {};
+  return fd_ >= 0 && other >= 0 && fstat(fd_, &a) == 0 && fstat(int(other), &b) == 0 && a.st_dev == b.st_dev &&
+         a.st_ino == b.st_ino;
+}
+
 bool DirectFile::open(const std::string& path, std::string* err) {
   close();
   path_ = path;
@@ -355,7 +361,7 @@ const DirectFile* MappedFile::ensure_direct() const {
   std::call_once(direct_once_, [&] {
     if (path_.empty()) return;
     auto df = std::make_unique<DirectFile>();
-    if (df->open(path_, nullptr)) direct_ = std::move(df);
+    if (df->open(path_, nullptr) && df->same_file(fd_)) direct_ = std::move(df);
   });
   return direct_.get();
 }

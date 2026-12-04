@@ -138,6 +138,22 @@ void* DirectFile::alloc_aligned(size_t bytes, size_t alignment) {
 
 void DirectFile::free_aligned(void* ptr) { _aligned_free(ptr); }
 
+bool DirectFile::same_file(intptr_t other) const {
+  if (handle_ == -1 || other == -1) return false;
+  const auto a = reinterpret_cast<HANDLE>(handle_), b = reinterpret_cast<HANDLE>(other);
+#if defined(_WIN32_WINNT) && _WIN32_WINNT >= 0x0602
+  FILE_ID_INFO ia{}, ib{};  // 128-bit ids (ReFS); the 64-bit index where a volume gives none
+  if (GetFileInformationByHandleEx(a, FileIdInfo, &ia, sizeof(ia)) &&
+      GetFileInformationByHandleEx(b, FileIdInfo, &ib, sizeof(ib)))
+    return ia.VolumeSerialNumber == ib.VolumeSerialNumber &&
+           std::memcmp(&ia.FileId, &ib.FileId, sizeof(ia.FileId)) == 0;
+#endif
+  BY_HANDLE_FILE_INFORMATION fa{}, fb{};
+  return GetFileInformationByHandle(a, &fa) && GetFileInformationByHandle(b, &fb) &&
+         fa.dwVolumeSerialNumber == fb.dwVolumeSerialNumber && fa.nFileIndexHigh == fb.nFileIndexHigh &&
+         fa.nFileIndexLow == fb.nFileIndexLow;
+}
+
 bool DirectFile::open(const std::string& path, std::string* err) {
   close();
   path_ = path;
@@ -477,7 +493,7 @@ const DirectFile* MappedFile::ensure_direct() const {
   std::call_once(direct_once_, [this] {
     if (path_.empty()) return;
     auto df = std::make_unique<DirectFile>();
-    if (df->open(path_)) direct_ = std::move(df);
+    if (df->open(path_) && df->same_file(handle_)) direct_ = std::move(df);
   });
   return direct_.get();
 }
