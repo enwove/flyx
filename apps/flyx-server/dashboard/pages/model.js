@@ -755,13 +755,14 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
 
   const entryOf = (name) => catalog && catalog.models.find((m) => m.name === name);
   // Whether a row (or a library entry) is the model served: its name as the load named it, or its file the one served
-  // (GET /v1/load's loaded_file), so "org/model" served is its "org/model:QUANT" row, "./m.gguf" its absolute one.  A
-  // Hub row (hub) is its file at the revision shown alone: not served when that is not cached, nor when the file served
-  // is another (an older commit's copy loaded by the same name); by its name only where the server names no file.
+  // (GET /v1/load's loaded_file), so "org/model" served is its "org/model:QUANT" row, "./m.gguf" its absolute one.
+  // Where both a file and the one served are known, the file alone: an entry of the name loaded is another file when
+  // the one served is an older commit's copy.  A Hub row (hub) not cached is none served; by its name only where the
+  // server names no file.
   const isServed = (name, disk, hub = false) => {
     if (!loadedWant || (hub && !disk)) return false;
     const file = typeof L.loaded_file === "string" ? L.loaded_file : null;
-    if (disk && file) return eqPath(disk, file) || (!hub && name === loadedWant.model);
+    if (disk && file) return eqPath(disk, file);
     return name === loadedWant.model;
   };
   // What a load of a row asks for: the load served, by the name it was loaded with, where the row is its file (a reload
@@ -837,7 +838,9 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
 
   // Loads `name` with the settings; or `want`, a load the server remembers, as it was.
   // same: a reload of the model served (by default, its name the load's; a Hub row says whether its file is the one).
-  async function loadModel(name, want, overrides, same = !!loadedWant && name === loadedWant.model) {
+  // fetches: files come from the Hub first (by default, a Hub name the cache has no entry of; the load box knows).
+  async function loadModel(name, want, overrides, same = !!loadedWant && name === loadedWant.model,
+                           fetches = isHub(name) && !entryOf(name)) {
     if (!name) { setMsg("Choose a model first."); return; }
     const st = tm.state || {}, served = model.id;
     if (served) {
@@ -845,7 +848,7 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
       const n = (st.running || 0) + (st.queued || 0);
       if (n) lines.push(n + (n === 1 ? " request is" : " requests are") + " running or waiting: " + (n === 1 ? "it is" : "they are") + " stopped.");
       lines.push(served + " is unloaded first; its GPU memory comes back before the new one loads.");
-      if (isHub(name) && !entryOf(name)) lines.push("The files are fetched first, while " + served + " keeps answering.");
+      if (fetches) lines.push("The files are fetched first, while " + served + " keeps answering.");
       lines.push("If the new one fails to load, no model is served until another is loaded.");
       if (!await confirmBox(same ? "Reload " + served + " with these settings?" : "Switch to " + (describe(entryOf(name) || { name }, winPaths).quant || name) + "?",
                             lines, same ? "Reload" : "Switch")) return;
@@ -1370,7 +1373,7 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
                  : html`<div class="ts" id="mf-chosen-s">${t(note || "Choose one of these to load.")}</div>`}
           ${msg ? html`<div class="ts bad" id="mf-msg">${t(msg)}</div>` : ""}
         </div>
-        <button class="btn primary" id="mf-load" disabled=${disabled} onClick=${() => loadModel(name, null, overrides, same)}>${t(label)}</button>
+        <button class="btn primary" id="mf-load" disabled=${disabled} onClick=${() => loadModel(name, null, overrides, same, !mainOnDisk || extraFetch > 0)}>${t(label)}</button>
       </div>`;
   }
 

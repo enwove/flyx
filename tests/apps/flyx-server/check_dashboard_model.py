@@ -1443,9 +1443,27 @@ def check_fit(open_page, remembered):
         view(page, "current")
         assert command(page)[2] == REPO + ":Q4_K_M", command(page)
         view(page, "library")
-        confirm(page, "#mf-load", "Switch")
+        # The confirmation says the files come first where the load box does, a stale copy of the name or not.
+        page.locator("#mf-load").click()
+        modal = page.locator(".modal")
+        expect(modal).to_contain_text("no model is served until another is loaded")
+        fetched = expect(modal).to_contain_text if uncached else expect(modal).not_to_contain_text
+        fetched("The files are fetched first")
+        with page.expect_request(lambda r: r.method == "POST" and r.url.endswith("/v1/load")):
+            modal.get_by_role("button", name="Switch").click()
         assert server.posted[-1]["model"] == REPO + ":Q4_K_M", server.posted[-1]
         page.close()
+    # On this machine alike: the cache's newer copy, listed by the name loaded, is another file than the one served.
+    page, server = open_page(by_quant)
+    view(page, "library")
+    page.locator('#src-seg [data-src="local"]').click()
+    newer = page.locator('#lc-list .prow.model[data-model="%s:Q4_K_M"]' % REPO)
+    expect(newer).to_have_count(1)
+    expect(newer.locator(".tag2.live")).to_have_count(0)
+    newer.click()
+    expect(page.locator("#mf-load")).to_have_text("Switch to this model")
+    expect(page.locator("#mf-load")).to_be_enabled()
+    page.close()
 
 
 def check_vram_apps(open_page, want):
