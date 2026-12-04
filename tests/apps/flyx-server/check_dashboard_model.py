@@ -1464,6 +1464,38 @@ def check_fit(open_page, remembered):
     expect(page.locator("#mf-load")).to_have_text("Switch to this model")
     expect(page.locator("#mf-load")).to_be_enabled()
     page.close()
+    check_local_fit(open_page, remembered)
+
+
+def check_local_fit(open_page, remembered):
+    """This machine's models (GET /v1/hub/cached and /v1/hub/dir rows) tagged by the server's count of where a load
+    puts them, as a Hub file is, in their detail and in the cache's rows: a 36.24 GB split with its 11.52 GB table in a
+    file of its own fits with RAM on 16 GB + 32 GB, where its size alone against the GPU's budget said "file too big".
+    A split whose other part's header was not read, its table unknown: "?", no verdict."""
+    room = {"gpu_room": int(14.8 * 2**30), "host_room": int(24.2 * 2**30), "pinned_room": None, "past_pinned": False}
+    big = dict(hub_model("acme/Big-35B-GGUF", "UD-Q4_K_XL", int(36.24 * GB)), parts=2, table_size=int(11.52 * GB),
+               fit=dict(room, kind="host", gpu_bytes=int(15.14 * GB), host_bytes=int(9.58 * GB),
+                        disk_bytes=int(11.52 * GB)))
+    unread = dict(dir_model(FOLDER, "Split-IQ4_XS-00001-of-00002.gguf", int(32.04 * GB), quant="IQ4_XS"), parts=2,
+                  table_size=None,
+                  fit=dict(room, kind="unknown", gpu_bytes=int(15.14 * GB), host_bytes=int(16.9 * GB), disk_bytes=0))
+    tm = telemetry(None, remembered)
+    tm["device"] = {"name": "GPU", "mem_total": 16 * 2**30, "mem_used": 2**30}
+    tm["memory"] = {"sessions": [], "device_reserve": 2**29}  # 14.5 GiB for a model: the files alone are too big
+    page, _ = open_page(tm, catalog=dict(CATALOG, models=[big, unread]))
+    view(page, "library")
+    page.locator('#src-seg [data-src="local"]').click()
+    cases = ((big["name"], "fits with RAM", ("15.1 GB", "9.6 GB", "11.5 GB")),
+             (unread["name"], "?", ("was not read", "architecture is not known", "could not be read")))
+    for name, tag, figures in cases:
+        page.locator('#lc-list .prow.model[data-model="%s"]' % name.replace("\\", "\\\\")).click()
+        detail = page.locator("#lc-detail .dchips .tag2").last
+        expect(detail).to_have_text(tag)
+        title = detail.get_attribute("title")
+        assert all(f in title for f in figures), (name, figures, title)
+    page.locator('#lc-list .prow.folder[data-place="dir:%s"]' % CACHE.replace("\\", "\\\\")).click()
+    expect(page.locator('#mf-cached .mrow[data-name="%s"] .fit .tag2' % big["name"])).to_have_text("fits with RAM")
+    page.close()
 
 
 def check_vram_apps(open_page, want):

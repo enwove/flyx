@@ -20,6 +20,7 @@
 
 #include <cuda.h>
 
+#include "backends/common/packed_rows.h"
 #include "backends/cuda/loader/loader.h"
 #include "backends/cuda/runtime/offload/cold_pool.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
@@ -551,8 +552,12 @@ void generic_expert_prior() {
   const std::vector<uint16_t> embed_w(size_t(V) * H, 0);
   const std::vector<float> norm_w(H, 1.f);
   const std::vector<uint16_t> router_w(size_t(E) * H, 0);
-  const std::vector<uint16_t> gu_w(size_t(E) * 2 * I * H, 0);
-  const std::vector<uint16_t> down_w(size_t(E) * H * I, 0);
+  std::vector<uint16_t> gu_w(size_t(E) * 2 * I * H, 0);
+  std::vector<uint16_t> down_w(size_t(E) * H * I, 0);
+  for (int e = 0; e < E; ++e) {
+    gu_w[size_t(e) * 2 * I * H] = uint16_t(0x3f00 + e);
+    down_w[size_t(e) * H * I] = uint16_t(0x4000 + e);
+  }
   const std::vector<uint16_t> head_w(size_t(V) * H, 0);
   std::array<uint16_t, E> prior{};
   for (int e = 0; e < E; ++e) prior[size_t(e)] = e < E / 2 ? 1 : 1000;
@@ -624,6 +629,70 @@ void generic_expert_prior() {
                   "generic 32-expert prior places higher-scoring experts on device pages at load");
   check_residency("head_cert=0,blocks=bf16,expert_profile=0", false,
                   "expert_profile=0 ignores model-supplied expert_prior");
+#ifdef _WIN32
+  // The first layer is much hotter than the second. Warming the old load swaps backings across layers as well as
+  // reordering slots within the first layer. The new load must start at the same placement with no page remaps.
+  flyx_weight two_layer_weights[] = {
+      weights[0], weights[1], weights[2], weights[3], weights[4], weights[5], weights[3], weights[4]};
+  flyx_block two_layer_blocks[] = {blocks[0], blocks[1], blocks[1], blocks[2]};
+  std::array<uint16_t, E> low{};
+  low.fill(1);
+  two_layer_blocks[2].moe.gate_up = 6;
+  two_layer_blocks[2].moe.down = 7;
+  two_layer_blocks[2].moe.expert_prior = low.data();
+  prior.fill(1);
+  d.n_weights = 8;
+  d.weights = two_layer_weights;
+  d.n_blocks = 4;
+  d.blocks = two_layer_blocks;
+  uint64_t fingerprint = kFingerprintSeed;
+  for (int i : {1, 2}) {
+    const auto& b = two_layer_blocks[i].moe;
+    fingerprint = fingerprint_tensor(fingerprint, &tv_router, true);
+    fingerprint = fingerprint_tensor(fingerprint, nullptr, true);
+    fingerprint = fingerprint_tensor(fingerprint, two_layer_weights[b.gate_up].t, false);
+    fingerprint = fingerprint_tensor(fingerprint, two_layer_weights[b.down].t, false);
+    fingerprint = fingerprint_tensor(fingerprint, nullptr, false);
+  }
+  std::vector<ProfileLayer> saved{{{3, 4}, std::vector<uint64_t>(E)}, {{6, 7}, std::vector<uint64_t>(E)}};
+  for (int e = 0; e < E; ++e) saved[0].scores[size_t(e)] = uint64_t(1000 + e);
+  require(merge_expert_profile(expert_profile_file(tmp_dir, fingerprint), fingerprint, &saved),
+          "write the skewed profile read by both loader paths");
+  using Placement = std::tuple<std::array<int, E>, std::array<uint8_t, E>>;
+  auto load = [&](bool preorder) {
+    const std::string o = "head_cert=0,blocks=bf16,expert_path=mapped,expert_profile=" + tmp_dir.string() +
+                          ",expert_load_order=" + (preorder ? "1" : "0");
+    flyx_open_options opts{};
+    opts.options = o.c_str();
+    opts.gpu_experts_plus_one = flyx_encode_cap(E / 2);
+    flyx_bmodel* raw = nullptr;
+    vmm_fault_for_test(INT_MAX - 1, 1, CUDA_ERROR_OUT_OF_MEMORY);  // count driver calls without a refusal
+    const int rc = api->open(&d, &opts, &raw);
+    const int calls = vmm_fault_calls_for_test();
+    vmm_fault_for_test(0, 0, 0);
+    require(rc == 0 && raw, "open two layers with a skewed expert profile");
+    std::unique_ptr<flyx_bmodel, decltype(api->close)> m(raw, api->close);
+    std::array<Placement, 2> actual;
+    for (size_t i = 0; i < actual.size(); ++i) {
+      const auto& f = std::get<MoeBlock>(m->blocks[i + 1]);
+      auto& [slots, resident] = actual[i];
+      CK(cudaMemcpy(slots.data(), f.route_slots, sizeof(slots), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(resident.data(), f.mapped->resident, sizeof(resident), cudaMemcpyDeviceToHost));
+      for (size_t e = 0; e < slots.size(); ++e) {
+        uint16_t gate = 0, down = 0;
+        CK(cudaMemcpy(&gate, f.gate_up.w + size_t(slots[e]) * 2 * I * H, sizeof(gate), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(&down, f.down.w + size_t(slots[e]) * H * I, sizeof(down), cudaMemcpyDeviceToHost));
+        require(gate == gu_w[e * 2 * I * H] && down == down_w[e * H * I],
+                "the route slot reads the corresponding logical expert's bytes");
+      }
+    }
+    return std::pair{actual, calls};
+  };
+  const auto [legacy, legacy_calls] = load(false);
+  const auto [preordered, preordered_calls] = load(true);
+  require(legacy == preordered, "profile-first upload matches the legacy expert permutation and residency");
+  require(preordered_calls < legacy_calls, "profile-first upload eliminates startup page remaps");
+#endif
   std::filesystem::remove_all(tmp_dir, ec);
 }
 
@@ -667,7 +736,11 @@ void mapped_plane_alignment() {
   const std::vector<float> norm_w(H, 1.f);
   const std::vector<uint16_t> router_w(size_t(E) * H, 0);
   const std::vector<uint8_t> nvfp4_w(size_t(E) * I * (H / 64) * 36, 0);
-  const std::vector<uint16_t> down_w(size_t(E) * H * I, 0);
+  std::vector<uint16_t> down_w(size_t(E) * H * I, 0);
+#ifdef _WIN32
+  for (size_t i = 0, stride = gran / sizeof(uint16_t); i < down_w.size(); i += stride)
+    down_w[i] = uint16_t(0x3f00 + i / stride);
+#endif
   const std::vector<uint16_t> head_w(size_t(V) * H, 0);
   std::array<uint16_t, E> prior{};
   for (int e = 0; e < E; ++e) prior[size_t(e)] = e >= E / 2 ? 1000 : 1;
@@ -795,6 +868,9 @@ void mapped_plane_alignment() {
      // (LentPages: the loan's passes some 190 times slower).
     flyx_open_options opts{};
     opts.options = "head_cert=0,blocks=packed,expert_profile=0,embed=gpu";
+#ifdef _WIN32
+    opts.options = "head_cert=0,blocks=packed,expert_profile=0,embed=gpu,expert_relocate_batch=1";
+#endif
     opts.gpu_experts_plus_one = flyx_encode_cap(6);
     flyx_bmodel* m = nullptr;
     require(api->open(&d, &opts, &m) == 0 && m != nullptr, "open a mapped model at 6 experts for lent pages");
@@ -803,6 +879,18 @@ void mapped_plane_alignment() {
     flyx_program wide{FLYX_PHASE_PREFILL, 0, 16, 3, nodes, 0, nullptr, 0};
     wide.temporary = 1;
     const size_t bytes_at_6 = m->bytes;
+#ifdef _WIN32
+    const auto* down = std::get<MoeBlock>(m->blocks[1]).down.w;
+    auto check_down = [&] {
+      for (size_t i = 0, stride = gran / sizeof(uint16_t); i < down_w.size(); i += stride) {
+        uint16_t word = 0;
+        CK(cudaMemcpy(&word, down + i, sizeof(word), cudaMemcpyDeviceToHost));
+        require(word == down_w[i], "the loan keeps the unique contents of each down page");
+      }
+    };
+    const auto resident_at_6 = read_resident(m, nullptr);
+    check_down();
+#endif
 
     require(api->keep_lent_pages(m, 1) == 0, "keep_lent_pages on");
     flyx_residency_cost cost{};
@@ -829,11 +917,43 @@ void mapped_plane_alignment() {
     api->plan_free(tmp);
     require(m->lent_pages.kept() == ws_handles.size(), "the freed workspace's pages kept for the return");
     rooms = room_calls;
-    require(api->set_expert_residency(m, 6, &cost) == 0 && cost.pages == lent && m->bytes == bytes_at_6,
+#ifdef _WIN32
+    // Only single-page staging reservations fit. The first copy's map and access succeed, but all three unmap
+    // attempts are refused. No page has been committed, and the workspace's loan handles are still available.
+    const auto resident_at_3 = read_resident(m, nullptr);
+    vmm_limit_expert_staging_for_test(1);
+    vmm_fault_for_test(3, 3, CUDA_ERROR_OUT_OF_MEMORY);
+    const int refusal = api->set_expert_residency(m, 6, &cost);
+    const int cleanup_calls = vmm_fault_calls_for_test();
+    vmm_fault_for_test(0, 0, 0);
+    require(refusal < 0 && cleanup_calls == 5 && cost.pages == 0 && m->lent_pages.kept() == ws_handles.size(),
+            "a staging cleanup refusal leaves the loan return uncommitted");
+    require(read_resident(m, nullptr) == resident_at_3, "a refused staging cleanup preserves the published residency");
+    check_down();
+    // Even the unchanged split reclaims the retained alias. The first unmap refuses once and the next succeeds.
+    vmm_fault_for_test(1, 1, CUDA_ERROR_OUT_OF_MEMORY);
+    const int cleanup = api->set_expert_residency(m, 3, &cost);
+    const int retried_calls = vmm_fault_calls_for_test();
+    vmm_fault_for_test(0, 0, 0);
+    require(cleanup == 0 && retried_calls == 2 && cost.pages == 0 && m->lent_pages.kept() == ws_handles.size(),
+            "the unchanged split retries cleanup of the retained alias without moving any loan pages");
+#endif
+    const int returned = api->set_expert_residency(m, 6, &cost);
+#ifdef _WIN32
+    const size_t fragmented = vmm_expert_staging_refusals_for_test();
+    vmm_limit_expert_staging_for_test(0);
+    vmm_fault_for_test(0, 0, 0);
+    require(fragmented > 0, "the batch return ran and fell back after a multi-page reservation refused");
+#endif
+    require(returned == 0 && cost.pages == lent && m->bytes == bytes_at_6,
             "return: residency 3 -> 6");
     require(room_calls - rooms == lent - ws_handles.size(),
             "the return asks room only for the pages the workspace did not hold");
     require(m->lent_pages.kept() == 0, "the return takes every kept page back");
+#ifdef _WIN32
+    require(read_resident(m, nullptr) == resident_at_6, "the batched loan restores the original residency");
+    check_down();
+#endif
     require(api->keep_lent_pages(m, 0) == 0, "keep_lent_pages off");
 
     // Off: the lend frees its pages and the workspace takes new memory, as before the ABI.
@@ -1182,6 +1302,40 @@ void page_move_faults() {
   const auto host = first.handles[1];
   relocate_expert_page(first, 1, true);
   require(first.handles[1] != host && reads(a + gran, 0x33), "the relocation, unrefused, keeps the page's bytes");
+#ifdef _WIN32
+  DevicePieces batch;
+  auto* base = static_cast<uint8_t*>(expert_pages(3 * gran, 3 * gran, &batch));
+  require(base, "allocate three device pages for batched relocation");
+  for (size_t i = 0; i < 3; ++i) fill(base + i * gran, int(0x40 + i));
+  const std::array<size_t, 3> order{2, 0, 1};
+  std::vector<size_t> committed;
+  size_t changing = SIZE_MAX;
+  LentPages lent;
+  lent.set(true);
+  ExpertRelocationStaging staging;
+  relocate_expert_pages(batch, order, false, &lent, staging, changing, [](size_t) {});
+  require(lent.kept() == order.size(), "the batched lend keeps all three device handles");
+  const auto original = batch.handles;
+  auto move = [&](std::span<const size_t> pages) {
+    relocate_expert_pages(batch, pages, true, &lent, staging, changing,
+                          [&](size_t index) { committed.push_back(pages[index]); });
+  };
+  vmm_fault_for_test(3, 1, kRefusal);  // fail the second staging map, before any original VA is touched
+  require(refused([&] { move(order); }) && changing == SIZE_MAX && committed == std::vector<size_t>{2} &&
+              batch.handles[0] == original[0] && batch.handles[1] == original[1] && batch.handles[2] != original[2],
+          "a staging refusal still commits the copied prefix and leaves the other pages alone");
+  const auto rest = std::span<const size_t>(order).subspan(1);
+  vmm_fault_for_test(11, 1, kRefusal);  // four staging calls, two cleanup unmaps, three first-page calls, then unmap/map
+  require(refused([&] { move(rest); }) && changing == 1 && committed == std::vector<size_t>{2, 0} &&
+              batch.handles[0] != original[0] && batch.handles[1] == original[1],
+          "a commit refusal reports the page to repair and retains earlier commits");
+  require(remap_expert_page(batch, changing, original[changing]), "restore the refused page's original backing");
+  move(rest.subspan(1));
+  require(changing == SIZE_MAX && lent.kept() == 0 && committed == std::vector<size_t>{2, 0, 1},
+          "the refused page can be retried and all loan handles are used");
+  for (size_t i = 0; i < 3; ++i)
+    require(batch.handles[i] != original[i] && reads(base + i * gran, int(0x40 + i)), "batched relocation keeps bytes");
+#endif
   DevicePieces view;
   auto* v = static_cast<uint8_t*>(expert_page_view({first.handles[0], first.handles[1]}, &view));
   require(v != nullptr, "a view of the pages");
@@ -1796,6 +1950,18 @@ void copy_ring_auto() {
   require(copy_ring_buys(207 * mb, 1050 * mb, 604 * mb) && !copy_ring_buys(604 * mb, 1050 * mb, 604 * mb) &&
               !copy_ring_buys(500 * mb, 400 * mb, 604 * mb) && !copy_ring_buys(0, 0, 604 * mb),
           "the ring where the GPU's positions take less than a copy and than whole copies' buffers past its own");
+  const CopyRingTiming timing{57e6, 0.006, 0.85};
+  require(!copy_ring_buys(0, 130 * mb, 75 * mb, 2, 8, 16, true, timing) &&
+              copy_ring_buys(0, 130 * mb, 75 * mb, 2, 8, 16, false, timing),
+          "on the same layout, whole copies win when stage-ahead overlaps their DMA");
+  require(copy_ring_buys(0, 130 * mb, 75 * mb, 2, 8, 16, false, timing) &&
+              !copy_ring_buys(0, 130 * mb, 75 * mb, 2, 8, 16, false, {57e6, 0.030, 0}),
+          "copy-node overhead can outweigh the saved DMA even without stage-ahead");
+  require(wddm_budget_reserve(1200 * mb, 1800 * mb, 900 * mb, 256 * mb) == 556 * mb &&
+              wddm_budget_reserve(1200 * mb, 2400 * mb, 900 * mb, 256 * mb) == 256 * mb &&
+              wddm_budget_reserve(1200 * mb, 0, 900 * mb, 256 * mb) == 256 * mb &&
+              wddm_budget_reserve(1200 * mb, 900 * mb, 1000 * mb, 256 * mb) == 1200 * mb,
+          "WDDM's local budget holds back unbudgeted free memory, with no change where the budget is unavailable");
   require(pool_owned(10 * mb, 64 * mb, 0, 2 << 20) == 64 * mb && pool_owned(100 * mb, 64 * mb, 0, 1) == 100 * mb &&
               pool_owned(100 * mb, 64 * mb, 20 * mb, 1) == 80 * mb &&
               pool_owned(100 * mb, 64 * mb, 50 * mb, 1) == 64 * mb,
@@ -2063,6 +2229,49 @@ void vision_estimates() {
   vmm_fallback_for_test(false);
   require(estimate_load(&desc, &opts, 0, 0, &e) == 0 && e.weights_bytes == packed(9 * 68),
           "mixed-format Q/K/V arena-rounded estimate");
+}
+
+// A text model loaded with its vision encoder keeps the session and pass sizing it has without one: the encoder's
+// blocks hold no session state, and passes add the multimodal staging carve_prefill_rows reserves beside them (a
+// row's embedding, token and 3-D positions).  Unsized, the estimate fell back to its runtime floor and a 16 GB load
+// of Qwen4-35B-A3B with MTP opened short and loaded again.
+void vision_session_estimates() {
+  constexpr int H = 256, I = 512, V = 64;
+  const flyx_tensor_view gate{"gate", FLYX_DT_BF16, 2, {I, H}, nullptr, size_t(I) * H * 2, nullptr, 0, nullptr};
+  const flyx_tensor_view down{"down", FLYX_DT_BF16, 2, {H, I}, nullptr, size_t(H) * I * 2, nullptr, 0, nullptr};
+  const flyx_weight weights[] = {{&gate}, {&gate}, {&down}};
+  flyx_block blocks[2]{};
+  blocks[0].kind = FLYX_BLOCK_MLP;
+  blocks[0].mlp.hidden = H;
+  blocks[0].mlp.inter = I;
+  blocks[0].mlp.gate = 0;
+  blocks[0].mlp.up = 1;
+  blocks[0].mlp.down = 2;
+  blocks[1].kind = FLYX_BLOCK_VISION_STEM;
+  flyx_vision_stem_block& stem = blocks[1].vision_stem;
+  stem.in_dim = stem.hidden = H;
+  stem.patch_w = stem.patch_w2 = stem.patch_b = stem.pos_w = stem.cls_token = stem.cls_position = -1;
+  stem.pre_norm.w = stem.pre_norm.b = -1;
+  flyx_model_desc desc{};
+  desc.hidden = H;
+  desc.vocab = V;
+  desc.weights = weights;
+  desc.n_weights = 3;
+  desc.blocks = blocks;
+  flyx_open_options opts{};
+  opts.max_ctx = 1024;
+  flyx_load_estimate text{}, vision{};
+  desc.n_blocks = 1;
+  require(estimate_load(&desc, &opts, 0, 0, &text) == 0 && text.session_bytes > 0 && text.prefill_row_bytes > 0,
+          "a text model's estimate sizes its session and passes");
+  desc.n_blocks = 2;
+  require(estimate_load(&desc, &opts, 0, 0, &vision) == 0, "estimate with a vision encoder");
+  require(vision.session_bytes == text.session_bytes && vision.session_row_bytes == text.session_row_bytes,
+          "a vision encoder leaves the session's estimate as the text model's");
+  constexpr uint64_t staging_row = uint64_t(H) * sizeof(float) + sizeof(int32_t) + 6 * sizeof(int32_t);
+  require(vision.prefill_row_bytes == text.prefill_row_bytes + staging_row &&
+              vision.prefill_fixed_bytes == text.prefill_fixed_bytes,
+          "a vision encoder's passes add the multimodal staging a row");
 }
 
 // Three distinct floating projections: the target's MLP, DSpine's fc and a co-loaded DSpark layer's q.
@@ -2800,12 +3009,21 @@ void ple_beside_offload() {
   // mapped->CPU fallback guard.
   opts.options = "blocks=packed,expert_path=cpu";
   opts.gpu_experts_plus_one = flyx_encode_cap(0);
-  flyx_load_estimate cold{};
+  flyx_load_estimate cold{}, held{};
   opts.ple_placement = FLYX_PLE_DISK;
   require(estimate_load(&d, &opts, 0, 0, &cold) == 0 && cold.ple_placement == FLYX_PLE_DISK,
           "estimate cold experts beside a PLE table on disk");
-  const uint64_t offloaded = cold.offload_pinned_bytes + cold.offload_pageable_bytes;
+  opts.ple_placement = FLYX_PLE_HOST;
+  require(estimate_load(&d, &opts, 0, 0, &held) == 0 && held.ple_placement == FLYX_PLE_HOST,
+          "estimate cold experts beside a PLE table in host memory");
+  const uint64_t offloaded = held.offload_pinned_bytes + held.offload_pageable_bytes - table.size();
   require(offloaded > 0, "cold experts take host storage");
+  // A table read from its file: its readers' pages too (ple_io_depth), a row of 34 bytes within two pages, a page each
+  // for the most rows a pass reads of its one order and head.
+  require(cold.offload_pinned_bytes == held.offload_pinned_bytes &&
+              cold.offload_pageable_bytes - (held.offload_pageable_bytes - table.size()) ==
+                  uint64_t(FLYX_MAX_ROWS) * 2 * backends::PackedRows::kPageSize,
+          "a PLE table read from its file counts its readers' pages in the host storage");
   opts.ple_placement = FLYX_PLE_AUTO;
   for (const auto& [room, placement] : {std::pair{offloaded + table.size(), int(FLYX_PLE_HOST)},
                                         std::pair{offloaded + table.size() - 1, int(FLYX_PLE_DISK)},
@@ -2815,8 +3033,7 @@ void ple_beside_offload() {
     require(estimate_load(&d, &opts, 0, 0, &est) == 0 && est.ple_placement == placement,
             "a PLE table on the host takes the room the cold experts leave");
     require(est.offload_pinned_bytes == cold.offload_pinned_bytes &&
-                est.offload_pageable_bytes == cold.offload_pageable_bytes +
-                                                  (placement == FLYX_PLE_HOST ? table.size() : 0),
+                est.offload_pageable_bytes == (placement == FLYX_PLE_HOST ? held : cold).offload_pageable_bytes,
             "a PLE table on the host counts in the host storage the load needs");
   }
   opts.ple_host_room = table.size();
@@ -2825,6 +3042,49 @@ void ple_beside_offload() {
   require(estimate_load(&d, &opts, 0, 0, &hybrid) == 0 && hybrid.ple_placement == FLYX_PLE_HYBRID &&
               hybrid.offload_pageable_bytes == cold.offload_pageable_bytes + 1000,
           "a hybrid PLE table counts its row cache in the host storage");
+}
+
+// A PLE table beside an embedding in host memory: bind pins the embedding first (pack_host / mat_host), so AUTO pins
+// the table whole only where the page-locked memory the embedding leaves has room for it, and otherwise reads it from
+// its file (bind.cpp would copy a table it placed on the host but cannot pin whole into pageable memory).
+void ple_beside_host_embedding() {
+  constexpr int vocab = 2048, hidden = 1024, rows = 1 << 15, row_bytes = 34;
+  std::vector<uint8_t> embedding(size_t(vocab) * hidden * 2), table(size_t(rows) * row_bytes);
+  flyx_tensor_view embed{"embed", FLYX_DT_BF16, 2, {vocab, hidden}, embedding.data(), embedding.size()};
+  flyx_tensor_view ple{"ple", FLYX_DT_GGML_Q8_0, 2, {rows, row_bytes}, table.data(), table.size()};
+  ple.read_at = [](const void*, uint64_t, void*, size_t) { return 0; };
+  flyx_weight weights[] = {{&embed}, {&ple}};
+  flyx_block blocks[2]{};
+  blocks[0].kind = FLYX_BLOCK_EMBED;
+  blocks[0].embed.hidden = hidden;
+  blocks[0].embed.vocab = vocab;
+  blocks[0].embed.table = 0;
+  blocks[1].kind = FLYX_BLOCK_PLE;
+  blocks[1].ple.hidden = hidden;
+  blocks[1].ple.ngram = 2;
+  blocks[1].ple.heads_per_order = 1;
+  blocks[1].ple.table = 1;
+  flyx_model_desc d{};
+  d.weights = weights;
+  d.n_weights = 2;
+  d.blocks = blocks;
+  d.n_blocks = 2;
+  flyx_open_options opts{};
+  opts.ple_placement = FLYX_PLE_AUTO;
+  opts.ple_host_room = 1ull << 30;
+  // The table takes 1.06 MiB, the embedding 4 MiB: 2 MiB of page-locked memory hold the table alone, 6 MiB both.
+  require(table.size() <= (2u << 20) && embedding.size() + table.size() <= (6u << 20) &&
+              embedding.size() + table.size() > (2u << 20),
+          "fixture sizes");
+  for (const auto& [options, placement] :
+       {std::pair{"embed=gpu,pinned_host_mb=2", int(FLYX_PLE_HOST)},
+        std::pair{"embed=host,pinned_host_mb=6", int(FLYX_PLE_HOST)},
+        std::pair{"embed=host,pinned_host_mb=2", int(FLYX_PLE_DISK)}}) {
+    opts.options = options;
+    flyx_load_estimate est{};
+    require(estimate_load(&d, &opts, 0, 0, &est) == 0 && est.ple_placement == placement,
+            (std::string("a PLE table is pinned in the page-locked memory a host embedding leaves: ") + options).c_str());
+  }
 }
 
 void staging_rollover() {
@@ -6036,6 +6296,7 @@ int main(int argc, char** argv) {
     }
     expert_page_refusals();
     vision_estimates();
+    vision_session_estimates();
     companion_estimates();
     route_budget_and_ticket();
     kv_estimates();
@@ -6045,6 +6306,7 @@ int main(int argc, char** argv) {
     router_f32_estimates();
     cold_planes_drop_copy();
     ple_beside_offload();
+    ple_beside_host_embedding();
     layer_estimates();
     staging_rollover();
     residual_query_extent();

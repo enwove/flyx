@@ -138,6 +138,22 @@ void* DirectFile::alloc_aligned(size_t bytes, size_t alignment) {
 
 void DirectFile::free_aligned(void* ptr) { _aligned_free(ptr); }
 
+bool DirectFile::same_file(intptr_t other) const {
+  if (handle_ == -1 || other == -1) return false;
+  const auto a = reinterpret_cast<HANDLE>(handle_), b = reinterpret_cast<HANDLE>(other);
+#if defined(_WIN32_WINNT) && _WIN32_WINNT >= 0x0602
+  FILE_ID_INFO ia{}, ib{};  // 128-bit ids (ReFS); the 64-bit index where a volume gives none
+  if (GetFileInformationByHandleEx(a, FileIdInfo, &ia, sizeof(ia)) &&
+      GetFileInformationByHandleEx(b, FileIdInfo, &ib, sizeof(ib)))
+    return ia.VolumeSerialNumber == ib.VolumeSerialNumber &&
+           std::memcmp(&ia.FileId, &ib.FileId, sizeof(ia.FileId)) == 0;
+#endif
+  BY_HANDLE_FILE_INFORMATION fa{}, fb{};
+  return GetFileInformationByHandle(a, &fa) && GetFileInformationByHandle(b, &fb) &&
+         fa.dwVolumeSerialNumber == fb.dwVolumeSerialNumber && fa.nFileIndexHigh == fb.nFileIndexHigh &&
+         fa.nFileIndexLow == fb.nFileIndexLow;
+}
+
 bool DirectFile::open(const std::string& path, std::string* err, Mode mode) {
   close();
   path_ = path;
@@ -480,7 +496,7 @@ const DirectFile* MappedFile::ensure_direct() const {
   std::call_once(direct_once_, [this] {
     if (path_.empty()) return;
     auto df = std::make_unique<DirectFile>();
-    if (df->open(path_, nullptr, DirectFile::kCached)) direct_ = std::move(df);
+    if (df->open(path_, nullptr, DirectFile::kCached) && df->same_file(handle_)) direct_ = std::move(df);
   });
   return direct_.get();
 }
@@ -580,6 +596,13 @@ bool MappedFile::read_at(uint64_t offset, void* data, size_t n) const {
   return offset <= size_ && n <= size_ - offset && read_exact(reinterpret_cast<HANDLE>(handle_), offset, data, n, &err);
 }
 
+uint64_t disk_bytes(const std::string& path) {
+  DWORD high = 0;
+  const DWORD low = GetCompressedFileSizeW(wide(path).c_str(), &high);
+  if (low == INVALID_FILE_SIZE && GetLastError() != NO_ERROR) return 0;
+  return (uint64_t(high) << 32) | low;
+}
+
 FileLock::~FileLock() {
   if (handle_ != -1) CloseHandle(reinterpret_cast<HANDLE>(handle_));
 }
@@ -640,6 +663,23 @@ void raw_utf8_stdio() {
   std::fflush(stderr);
   _setmode(_fileno(stdout), _O_BINARY);
   _setmode(_fileno(stderr), _O_BINARY);
+}
+
+std::string own_module_path() {
+  HMODULE self = nullptr;
+  if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                          reinterpret_cast<LPCWSTR>(&own_module_path), &self))
+    return "";
+  std::wstring buf(MAX_PATH, L'\0');
+  for (;;) {
+    const DWORD n = GetModuleFileNameW(self, buf.data(), DWORD(buf.size()));
+    if (n == 0) return "";
+    if (n < buf.size()) {
+      buf.resize(n);
+      return narrow(buf);
+    }
+    buf.resize(buf.size() * 2);
+  }
 }
 
 std::string executable_dir() {

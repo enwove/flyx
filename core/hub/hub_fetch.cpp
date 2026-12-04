@@ -81,11 +81,16 @@ struct PartialBlob {
       if (flags[i]) kept += std::min(kPiece, bytes - uint64_t(i) * kPiece);
     return kept;
   }
-  uint64_t remaining() const {
-    if (!can_resume()) return bytes;
+  // The disk room the rest of a resumed fetch takes: the file's length less what the partial file holds on disk
+  // already, its pieces in or, where more, its clusters: fetch_blob makes it the file's length before the first
+  // piece, which allocates all of it on NTFS (an ordinary file there), so the pieces to come are written in place.
+  // A sparse file (POSIX's ftruncate) or a compressed one holds less: its pieces in, as before.
+  uint64_t room_needed() const {
+    if (!can_resume()) return bytes;  // not resumed: fetch_blob deletes it and starts over
     std::vector<char> flags(pieces);
     std::ifstream in(map, std::ios::binary);
-    return in.read(flags.data(), std::streamsize(flags.size())) ? bytes - completed(flags) : bytes;
+    if (!in.read(flags.data(), std::streamsize(flags.size()))) return bytes;
+    return bytes - std::max(completed(flags), std::min(bytes, os::disk_bytes(from_path(data))));
   }
 };
 
@@ -95,32 +100,28 @@ struct Missing {
 };
 
 // Check on the first blob we have to fetch. A concurrent download may already have reserved its disk space.
-bool has_room(const Repo& r, const fs::path& blobs, const std::vector<Missing>& missing, std::string* err) {
-  uint64_t need = 0;
-  for (const auto& [file, blob] : missing) {
-    if (detail::has_size(blob, file->size)) continue;
-    const uint64_t rem = PartialBlob(blob, file->size).remaining();
-    need = rem > UINT64_MAX - need ? UINT64_MAX : need + rem;
-  }
+bool cache_has_room(const Repo& r, const fs::path& blobs, const std::vector<Missing>& missing, std::string* err) {
   std::error_code ec;
   const auto room = fs::space(blobs, ec);
-  if (!ec && room.available != static_cast<uintmax_t>(-1) && room.available < need)
-    return *err = "fetching " + r.id + " needs " + detail::format_gb(need) + " in " + cache_dir() + ", which has " +
-                  detail::format_gb(room.available) + " free (HF_HUB_CACHE moves the cache)", false;
-  return true;
+  if (ec || room.available == static_cast<uintmax_t>(-1)) return true;  // the system does not say
+  std::vector<detail::BlobFile> files;
+  for (const auto& [file, blob] : missing) files.push_back({blob, file->size});
+  return detail::has_room(r.id, files, room.available, err);
 }
 
 // The Hub answers a file's address with a redirect to its storage, a signed address: asked for once here, the
 // pieces then go there directly (two hops a piece were half a small piece's time), without the token, which is
-// the Hub's own.
-std::string probe_direct_url(const std::string& url, const std::vector<std::string>& headers) {
+// the Hub's own.  Only its one byte is read: an answer of another status (a server that ignores the range sends the
+// whole file with 200) is cut off at once.
+std::string probe_direct_url(const std::string& url, const std::vector<std::string>& headers,
+                             const std::atomic<bool>* stop) {
   os::HttpClient probe;
   os::HttpGet g;
   g.url = url, g.headers = headers, g.ranged = true, g.first = 0, g.last = 0;
   int status = 0;
   std::string e, where;
-  if (probe.get(g, [](int, const char*, size_t) { return true; }, &status, &e, &where) && status == 206 && where != url)
-    return where;
+  const auto one_byte = [&](int code, const char*, size_t) { return code == 206 && !(stop && stop->load()); };
+  if (probe.get(g, one_byte, &status, &e, &where) && status == 206 && where != url) return where;
   return "";
 }
 
@@ -171,11 +172,14 @@ struct BlobTransfer {
       int status = 0;
       std::string e, werr;
       const bool whole = a == 0 && b + 1 == file.size;
+      bool ignored_range = false;  // the whole file came for a part of it (200): not read on, nor asked again
       const bool got = client.get(
           g,
           [&](int code, const char* data, size_t n) {
+            if (cancelled()) return false;
+            if (code == 200 && !whole) return ignored_range = true, false;
             if (code != 206 && !(code == 200 && whole)) return true;  // an error page: not written
-            if (cancelled() || at + n > b + 1 || !out.write_at(at, data, n, &werr)) return false;
+            if (at + n > b + 1 || !out.write_at(at, data, n, &werr)) return false;
             at += n;
             meter->done += n;
             return true;
@@ -187,6 +191,10 @@ struct BlobTransfer {
       }
       meter->done -= at - a;  // what this attempt counted
       if (!werr.empty()) return fail(werr);
+      if (ignored_range)
+        return fail(file.path + ": the server answered a request for part of it with status 200, not 206: a mirror "
+                    "that does not serve ranges, which a file of more than " + std::to_string(kPiece >> 20) +
+                    " MB is fetched in, or a page put in its place (a network's sign-in page)");
       if (to_storage && got && (status == 401 || status == 403 || status == 410)) {  // the signature ran out
         direct_ok = false;
         --attempt;
@@ -288,7 +296,7 @@ bool fetch_blob(const Repo& r, const RepoFile& f, const fs::path& blob, Meter* m
   const size_t missing = size_t(std::count(tx.done.begin(), tx.done.end(), 0));
   meter->done += partial.completed(tx.done);
   if (missing && f.size > kPiece && !tx.cancelled()) {
-    tx.direct = probe_direct_url(tx.url, tx.headers);
+    tx.direct = probe_direct_url(tx.url, tx.headers, stop);
     tx.direct_ok = !tx.direct.empty();
   }
 
@@ -420,6 +428,19 @@ HubError error_for_status(int status) {
 }
 
 }  // namespace
+
+bool detail::has_room(const std::string& repo, const std::vector<BlobFile>& files, uint64_t available,
+                      std::string* err) {
+  uint64_t need = 0;
+  for (const auto& [blob, size] : files) {
+    if (detail::has_size(blob, size)) continue;
+    const uint64_t rem = PartialBlob(blob, size).room_needed();
+    need = rem > UINT64_MAX - need ? UINT64_MAX : need + rem;
+  }
+  if (available >= need) return true;
+  return *err = "fetching " + repo + " needs " + detail::format_gb(need) + " in " + cache_dir() + ", which has " +
+                detail::format_gb(available) + " free (HF_HUB_CACHE moves the cache)", false;
+}
 
 std::string sanitize_retry_after(std::string_view raw) {
   size_t s = 0;
@@ -916,7 +937,7 @@ bool fetch(const Repo& r, const std::vector<RepoFile>& files, std::vector<std::s
     } else {
       if (stop && stop->load()) return *err = "stopped", false;  // adopt() stopped
       if (!checked_space) {
-        if (!has_room(r, blobs, missing, err)) return false;
+        if (!cache_has_room(r, blobs, missing, err)) return false;
         checked_space = true;
       }
       meter.fetched = true;

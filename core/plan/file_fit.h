@@ -27,6 +27,8 @@ namespace flyx::plan {
 struct FileBytes {
   uint64_t total = 0;  // every part of the file
   uint64_t table = 0;  // of them, a table the load reads from the file (0: none known)
+  // Of them, the largest part whose header was not read (0: none): the table, where no part read holds it, or weights.
+  uint64_t maybe_table = 0;
 };
 
 struct FitRoom {
@@ -40,6 +42,9 @@ enum class FileFitKind {
   kGpu,     // the weights fit the GPU (the table there too, or beside them in host memory or on disk)
   kHost,    // the GPU takes what it can, host memory the rest
   kTooBig,  // the weights the GPU leaves do not fit in host memory, or past the page-locked memory (`past_pinned`)
+  // A part not read decides it: one kind as weights, another as the table (the figures count it as weights).  More
+  // of a file as its table never fits it worse, so the largest such part as the table bounds every reading.
+  kUnknown,
 };
 
 struct FileFit {
@@ -56,6 +61,6 @@ FileFit fit_file(const FileBytes& file, const FitRoom& room);
 // available: a switch retires the served model before the next one opens, as the GPU's ledger budget counts it gone.
 uint64_t host_room_after_switch(os::HostMemory mem, uint64_t served_host, uint64_t reserved, int64_t ram_reserve,
                                 const HostKeepProfile& profile);
-const char* fit_name(FileFitKind kind);  // "gpu", "host", "too_big"
+const char* fit_name(FileFitKind kind);  // "gpu", "host", "too_big", "unknown"
 
 }  // namespace flyx::plan

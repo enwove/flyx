@@ -120,7 +120,7 @@ set_source_files_properties(${FLYX_CUDA_TABLE_SOURCES} runtime/state.cpp
 
 # Host code only: built by the C++ compiler, kernels come from the static library.
 set(FLYX_CUDA_HOST_SOURCES
-  loader/bind.cpp loader/weights.cpp runtime/offload/layer_ring.cpp runtime/offload/split_round.cpp runtime/offload/mapped_experts.cpp runtime/offload/expert_profile.cpp runtime/offload/offload_plan.cpp runtime/offload/expert_placement.cpp runtime/offload/expert_store.cpp runtime/offload/expert_archive.cpp runtime/offload/hybrid_moe.cpp runtime/offload/cold_dot.cpp runtime/offload/cold_q8.cpp
+  loader/bind.cpp loader/draft_experts.cpp loader/weights.cpp runtime/offload/layer_ring.cpp runtime/offload/split_round.cpp runtime/offload/mapped_experts.cpp runtime/offload/expert_profile.cpp runtime/offload/offload_plan.cpp runtime/offload/expert_placement.cpp runtime/offload/expert_store.cpp runtime/offload/expert_archive.cpp runtime/offload/hybrid_moe.cpp runtime/offload/cold_dot.cpp runtime/offload/cold_q8.cpp
   runtime/offload/cold_pool.cpp runtime/offload/cold_driver.cpp runtime/offload/expert_path.cpp runtime/offload/expert_path_rates.cpp
   runtime/offload/cpu_gate_up.cpp runtime/offload/hybrid_pool.cpp runtime/offload/hybrid_cache.cpp runtime/offload/ddr_envelope.cpp
   runtime/state.cpp runtime/runner.cpp runtime/graphs.cpp runtime/sleep.cpp runtime/bus_bill.cpp runtime/plan_facts.cpp runtime/device_stats.cpp runtime/tiers.cpp

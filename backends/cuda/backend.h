@@ -27,6 +27,7 @@
 #include <optional>
 #include <stdexcept>
 #include <set>
+#include <span>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -133,6 +134,9 @@ inline void destroy_side(SideStream& s) {
 //   draft_weights=auto|nvfp4|q8|exact  drafter weight precision (auto: target-matched when roomy, NVFP4 when VRAM is
 //                         tight; nvfp4: 4-bit; q8: Q8_0; exact: file precision and uncompacted draft head)
 //   draft_kv=16           the MTP layer's K/V cache in binary16, not FP8 with the target's (when they are FP8)
+//   draft_experts=auto|exact|q4_k|iq4_xs  the block type an MTP layer's routed experts (read only by drafts) are held
+//                         in (loader/draft_experts.h): exact as stored; auto the measured one where the load sheds
+//                         target experts, else as stored
 //   blocks=bf16           GGML block weights (GGUF) decoded to bf16 at load instead of kept packed
 //   embed=gpu an embedding table no head reads on the GPU, not in host memory
 //   tuning=defaults every kernel by the defaults' rules, not this GPU's tuning table
@@ -205,6 +209,7 @@ struct BackendOptions {
   int checkpoint_ahead = 0;
   bool profile = false, graphs = true, fusion = true;
   interfaces::DraftWeightsMode draft_weights = interfaces::DraftWeightsMode::kAuto;
+  int draft_experts = -1;  // draft_experts: -1 auto, 0 exact (as stored), else the GGML block type (draft_experts.h)
   bool dv_conditional = true;  // option dv_conditional=0 clears it: DV's canvas pass inline in a round's graph
   bool stage_dma = true;
   // How a thread waits for the device (runner.cpp; on WSL2 every CUDA wait spins a core, so the default polls).  On
@@ -225,6 +230,7 @@ struct BackendOptions {
   bool draft_kv16 = false;       // draft_kv=16: the MTP layer's cache in binary16 beside the target's FP8
   int gpu_layers = INT_MAX;  // dense layers retained before the streamed suffix
   bool expert_adapt = true, expert_integer = true;
+  bool expert_load_order = false, expert_relocate_batch = false;
   bool expert_gather = true;
   bool expert_overlap = true;  // gathered rounds copy only host-resident experts, beside the device-resident GEMMs
   // Local decode route cache: auto, 0 (disabled), or a directory.
@@ -307,6 +313,8 @@ struct BackendOptions {
   int wide = 0;                  // wide=auto (0: wide lookup rounds where the GPU has room, open_model), 0 (1), 1 (2)
   int strata_copy_slots = 2;
   int strata_copy_chunks = 0;  // 0: auto (copy_ring_geometry)
+  bool strata_copy_timing = false;
+  bool wddm_budget = false;    // fit within the live Windows local video-memory budget
   // copy_calendar (default on; 0: the fixed buffers): the copy ring as one ring of positions, the stage lane in read
   // order (runtime/tiers.cpp); copy_lead=N: a chunk of up to a ring's Nth (0: of a fixed buffer's positions);
   // copy_dma_us=N: the lane's copies in pieces of what it moves in N microseconds (0: whole).
@@ -399,6 +407,8 @@ struct NvmlFigures {
   uint64_t total = 0, reserved = 0, free = 0;
 };
 void memory_of(const NvmlFigures& n, size_t* free, size_t* total);
+uint64_t wddm_budget_reserve(uint64_t free, uint64_t budget, uint64_t used, uint64_t allocator_floor);
+uint64_t wddm_budget_reserve(uint64_t free, uint64_t allocator_floor);
 // What this process holds of that device as the system counts it (flyx_memory_info.process): the models, their
 // sequences, and the CUDA context with its kernels' modules.  0 where the system does not tell a process's share.
 size_t gpu_process_memory();
@@ -756,7 +766,7 @@ struct DevicePieces {
 // memory.
 void* device_pieces(size_t bytes, DevicePieces* out);
 void* device_alias(size_t bytes, DevicePieces* out);
-void* expert_pages(size_t total, size_t resident, DevicePieces* out);
+void* expert_pages(size_t total, size_t resident, DevicePieces* out, std::span<const uint8_t> placement = {});
 // `bytes` of device memory a granule a page, the pages `lent` keeps first, new ones for the rest (device_room's for
 // them); its release gives them back to `lent` while it keeps pages.  Null as device_pieces; throws as it does.
 void* lent_pages_range(size_t bytes, DevicePieces* out, LentPages* lent);
@@ -790,6 +800,23 @@ void exchange_expert_backing(DevicePieces& a, size_t ai, DevicePieces& b, size_t
 // at quiescence (no round reads the page).  `lent` (keep_lent_pages): a page to the device takes a kept page before a
 // new one, and one to host memory leaves its device page kept, not freed, while it keeps pages.
 void relocate_expert_page(DevicePieces& pieces, size_t page, bool to_device, LentPages* lent = nullptr);
+// The batch's VA remains owned by the model if cleanup is refused. Its mapped pages form a prefix.
+struct ExpertRelocationStaging {
+  unsigned long long address = 0;
+  size_t bytes = 0, mapped = 0;
+  ExpertRelocationStaging() = default;
+  ExpertRelocationStaging(const ExpertRelocationStaging&) = delete;
+  ExpertRelocationStaging& operator=(const ExpertRelocationStaging&) = delete;
+  ~ExpertRelocationStaging();
+  int clear();  // zero on success, otherwise the driver's result, with unfinished cleanup retained
+  void release();  // throws PageMoveRefused while unfinished cleanup is still owned
+};
+// Relocate a plane's pages in order, reducing the batch size if its staging reservation is refused.
+// The callback publishes a committed page's residency and prompt aliases.
+// On failure, changing is the page whose original VA or aliases need repair, or SIZE_MAX if none do.
+void relocate_expert_pages(DevicePieces& pieces, std::span<const size_t> pages, bool to_device, LentPages* lent,
+                           ExpertRelocationStaging& staging, size_t& changing,
+                           const std::function<void(size_t)>& committed);
 // The page mapped at its address to `handle` again, readable and writable by the device (whatever was there unmapped
 // first; a few tries): after a refused move, the handle the caller's tables name.  False where the driver still
 // refuses.  Its own driver calls take no injected fault (vmm_fault_for_test).
@@ -800,6 +827,9 @@ bool remap_expert_page(DevicePieces& pieces, size_t page, unsigned long long han
 void vmm_fault_for_test(int first, int count, int result);
 // Testing: the driver calls vmm_fault_for_test has counted since it was last armed.
 int vmm_fault_calls_for_test();
+// Testing: refuse batched staging reservations larger than this many pages. Zero disarms and resets the count.
+void vmm_limit_expert_staging_for_test(size_t pages);
+size_t vmm_expert_staging_refusals_for_test();
 // Testing: every request boundary that moves mapped expert pages exchanges at least `pairs` page pairs, the best by
 // what they save even where they save nothing, so a test can count on a page move whatever the moves would repay; 0
 // disarms.
@@ -838,6 +868,15 @@ constexpr int kCopyChunksAuto = 16;
 // and the copy ring past them: they overlay the K/V stagings, idle while rounds read only the copies, and past them
 // the model's prefill slab (`prefill_avail` bytes, the model's: 0 without one); only past both their own.
 size_t pool_owned(size_t need, size_t staging_bytes, size_t prefill_avail, size_t gran);
+struct CopyRingTiming {
+  double bytes_per_ms = 0;
+  double extra_node_ms = 0;
+  double overlap = 0;
+};
+// Graph DMA throughput, the time added by splitting into copy nodes, and the fraction of device work that the
+// copy engine can overlap while a different buffer is in use. Zero throughput means the probe could not run.
+CopyRingTiming copy_ring_timing(int chunks);
+
 // strata_copy_chunks=0: whether a session's copies in host memory stream through the copy ring in chunks, not whole.
 // The engine's placement (core/plan/budget.cpp, tiered) hosts the fewest copies that fit and then keeps as many K/V
 // positions on the GPU as the room left holds, so the positions a layout keeps there (`positions_bytes` of device
@@ -846,7 +885,8 @@ size_t pool_owned(size_t need, size_t staging_bytes, size_t prefill_avail, size_
 // what whole copies' buffers take past the ring's (`whole_more`): with those positions given back whole copies fit.
 // Below both the ring is what holds the copies the GPU keeps; else whole copies, whose DMA overlaps the layers
 // between them rather than only the ring's buffers' worth.
-bool copy_ring_buys(size_t positions_bytes, size_t whole_more, size_t copy_bytes);
+bool copy_ring_buys(size_t positions_bytes, size_t whole_more, size_t copy_bytes, int hosted = 0,
+                   int copies = 0, int chunks = 1, bool stage_ahead = false, CopyRingTiming timing = {});
 
 // A layer-major prompt pass (option prefill_layer_major; docs/design/numerics.md, class K): a pass of more rows than
 // sub_rows runs every node of its plan over sub-passes of at most sub_rows rows in turn, each one a pass of its own
@@ -1015,6 +1055,7 @@ struct flyx_bmodel : ModelAllocations {
   bool has_certified_head = false;       // an optional head copy survived bind and trim
   const flyx::cuda::BackendOptions opt;  // open()'s options; opt.kernels is what every launch for this model consults
   std::string active_draft_weights;  // effective drafter precision ("nvfp4", "q8", "exact", or "" when none)
+  std::shared_ptr<const void> draft_experts;  // the requantized draft-only experts' views (draft_experts.h)
   std::unique_ptr<flyx::cuda::BatchRounds> batch;  // rounds of several sequences
   // Round graphs: every round plan lowered (plan_free forgets it) and its graph's size, counted when a
   // session's room for graphs is first asked after it was lowered (graph_room, which seq_bytes counts).
@@ -1245,6 +1286,9 @@ struct flyx_seq {
   // writes may have gone past the position the host knows, which those recover from as from a failed PLE read.
   bool unread_dropped = false;
   bool state_unknown() const { return unread_dropped || ple_failed.load(std::memory_order_acquire); }
+  // A batch member's round that failed after another member's went out (launch_serial_batch): its read reports this
+  // after its rounds before; a rewind, restore or snapshot load clears it.
+  std::string failed_launch;
   int* route_error = nullptr;  // sticky invalid-ID flag for a streamed prefill
   flyx_bmodel* m;
   // rows_cap: the rows one pass writes to a ring at once (a layer-major pass's sub-pass: LayerMajor), which sizes the

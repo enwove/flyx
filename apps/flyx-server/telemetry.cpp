@@ -21,6 +21,7 @@
 // per-request plan chooser's shadow record of the last request that ran alone: the plan that ran, its measurements,
 // every candidate's forecast, the path per owner and the epoch; null without one).
 #include <algorithm>
+#include <optional>
 
 #include "apps/common/chat_options.h"
 #include "apps/common/version.h"
@@ -339,20 +340,23 @@ plan::FitRoom fit_room(const Server& s) {
   plan::FitRoom room;
   room.ple_hot_bytes = s.base.ple_hot_bytes;
   const ModelHost::Served served = s.host->served();
+  TelemetrySnapshot t;
   if (served.sched) {
-    TelemetrySnapshot t;
     flyx_device_stats d{};
     bool device_ok = false;
     served.sched->telemetry(&t, &d, &device_ok);
+  }
+  if (const std::optional<SwitchRelease> r = switch_release(t)) {
     // Both rooms count the served model as gone, as a switch retires it before the next load opens: the ledger's
-    // budget for the GPU, host memory with what it holds there given back, under the profile its load measured.
-    room.gpu = t.model.ledger_budget;
-    room.host = plan::host_room_after_switch(os::host_memory(), t.model.host_held, s.base.host_reserved,
-                                             s.base.ram_reserve, t.model.host_keep_profile);
-    room.pinned = page_locked_room(t.model.device, t.model.host_held);
+    // budget for the GPU, host memory with what it holds there now given back, under the profile its load measured.
+    room.gpu = r->gpu_budget;
+    room.host = plan::host_room_after_switch(os::host_memory(), r->host_held, s.base.host_reserved, s.base.ram_reserve,
+                                             r->host_keep_profile);
+    room.pinned = page_locked_room(r->device, r->host_held);
     return room;
   }
-  // No model: the host memory as a load reads it, its working set sampled as Engine's constructor does.
+  // No model (none served, or a keep-alive unload released it): the host memory as a load reads it, its working set
+  // sampled as Engine's constructor does.
   {
     const os::HostMemory mem = os::host_memory();
     plan::HostKeepProfile profile;

@@ -6,6 +6,7 @@
 // context k|v, DV's adapters on one input), norms as float.  Knows block
 // kinds, not models.
 #include "backends/common/target_stacks.h"
+#include "backends/cuda/loader/draft_experts.h"
 #include "backends/cuda/loader/loader.h"
 #include "backends/cuda/loader/ple_budget.h"
 #include "backends/cuda/runtime/offload/offload_plan.h"
@@ -32,6 +33,15 @@ Norm head_norm(WeightLoader& L, const flyx_norm& n) { return n.w < 0 ? Norm{} : 
 
 void expect(bool ok, const std::string& what) {
   if (!ok) throw std::runtime_error(what);
+}
+
+// The readers a PLE store off the device may grow to: every page one decode round's rows can miss read at once
+// (ple_io_depth=N: at most N, for measurement).  Each holds a page of host memory (PackedRows::storage_bytes), which
+// the load and its estimate both count.
+size_t ple_io_depth(const flyx_ple_block& ple, size_t stride, const BackendOptions& opt) {
+  if (opt.ple_io_depth > 0) return size_t(opt.ple_io_depth);
+  const size_t pages_per_row = (stride + backends::PackedRows::kPageSize - 1) / backends::PackedRows::kPageSize + 1;
+  return size_t(FLYX_MAX_ROWS) * size_t((ple.ngram - 1) * ple.heads_per_order) * pages_per_row;
 }
 
 // Whether cold experts on the CPU make the tokens depend on the split: not under q8x on an NVFP4 expert file
@@ -601,6 +611,7 @@ DFlashBlock dflash(WeightLoader& L, const flyx_model_desc& d, const flyx_dflash2
          "unsupported DFlash2 softcap mode");
   f.softcap = b.softcap;
   f.softcap_mode = b.softcap_mode;
+  f.causal = b.causal != 0;  // ABI 80
   f.conv_taps = b.conv_taps;
   f.conv_group = b.conv_group;
   f.sel_rank = b.sel_rank;
@@ -653,6 +664,7 @@ DFlashBlock dspine(WeightLoader& L, const flyx_model_desc& d, const flyx_dspine_
   DFlashBlock f = block_common(L, d, b, sm, dq, FLYX_BLOCK_DSPINE_LAYER, "DSpine",
                                [&](int j) -> const auto& { return d.blocks[b.first_layer + j].dspine_layer; });
   f.sel_topk = b.topk;
+  f.causal = true;
   // the walk scales the candidates' head rows by the final norm's weight alone (k_dspine_heads)
   expect(f.norm.offset == 0.f, "a DSpine final norm with an offset");
   int rows = 0;
@@ -833,6 +845,25 @@ RelAttnBlock rel_attn(WeightLoader& L, const flyx_rel_attn_block& b, const State
   return a;
 }
 
+void bind_mapped_moe(WeightLoader& L, const flyx_moe_block& b, const OffloadPlan& plan, MoeBlock* block) {
+  if (!plan.direct) return;
+  const int gate = b.separate_gate_up ? b.gate : b.gate_up;
+  const int up = b.separate_gate_up ? b.up : -1;
+  const int hot = plan.hot[gate];
+  if (hot >= b.n_experts) return;
+  auto& mapped = L.model()->offload->mapped_experts();
+  const std::array views{L.t(b.router), b.router_bias >= 0 ? L.t(b.router_bias) : nullptr, L.t(gate), L.t(b.down)};
+  const auto* up_view = up >= 0 ? L.t(up) : nullptr;
+  if (block) {
+    mapped.attach(L.model(), *block, gate, b.down, hot, views, up, up_view, b.expert_prior);
+    return;
+  }
+  for (int weight : {gate, up, b.down})
+    if (weight >= 0)
+      L.describe_mapped_expert(weight, plan.hot[weight], plan.layer_max_stride[size_t(weight)]);
+  mapped.describe_layer(L.model(), gate, b.down, hot, size_t(b.n_experts), views, up, up_view, b.expert_prior);
+}
+
 MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const OffloadPlan& plan) {
   MoeBlock f;
   f.hidden = b.hidden;
@@ -858,22 +889,13 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const
     f.gate_up = L.expert_mat(b.gate, hot, plan.direct, f.cold_gu, !plan.cold.bounce, plan.layer_max_stride[size_t(b.gate)]);
     f.up = L.expert_mat(b.up, hot, plan.direct, f.cold_up, !plan.cold.bounce, plan.layer_max_stride[size_t(b.up)]);
     f.down = L.expert_mat(b.down, hot, plan.direct, f.cold_down, !plan.cold.bounce, plan.layer_max_stride[size_t(b.down)]);
-    if (plan.direct && hot < b.n_experts)
-      L.model()->offload->mapped_experts().attach(L.model(), f, b.gate, b.down, hot,
-                                                  {L.t(b.router), b.router_bias >= 0 ? L.t(b.router_bias) : nullptr,
-                                                   L.t(b.gate), L.t(b.down)},
-                                                  b.up, L.t(b.up), b.expert_prior);
   } else {
     f.gate_up = L.expert_mat(b.gate_up, plan.hot[b.gate_up], plan.direct, f.cold_gu, !plan.cold.bounce,
                              plan.layer_max_stride[size_t(b.gate_up)]);
     f.down = L.expert_mat(b.down, plan.hot[b.down], plan.direct, f.cold_down, !plan.cold.bounce,
                           plan.layer_max_stride[size_t(b.down)]);
-    if (plan.direct && plan.hot[b.gate_up] < b.n_experts)
-      L.model()->offload->mapped_experts().attach(L.model(), f, b.gate_up, b.down, plan.hot[b.gate_up],
-                                                  {L.t(b.router), b.router_bias >= 0 ? L.t(b.router_bias) : nullptr,
-                                                   L.t(b.gate_up), L.t(b.down)},
-                                                  -1, nullptr, b.expert_prior);
   }
+  bind_mapped_moe(L, b, plan, &f);
   if (b.has_shared) {
     f.shared_inter = b.shared_inter;
     f.shared_gu = L.lin_stack({b.shared_gate, b.shared_up});
@@ -1671,6 +1693,7 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
           f.kv = state_of(sm.kv, x.kv, "K/V");
           f.fc = shape_lin_quant(d, o, {x.fc}, q);
           f.sel_topk = x.topk;
+          f.causal = true;
           f.dspine.code = x.code;
           f.dspine.rank = x.rank;
           for (int j = 0; j < x.layers; ++j) {
@@ -1683,6 +1706,7 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
           }
         } else {
           const flyx_dflash2_block& x = b.dflash2;
+          f.causal = x.causal != 0;
           f.hidden = x.hidden;
           f.nh = x.n_heads;
           f.nkv = x.n_kv;
@@ -1747,6 +1771,14 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
         put_block(m, i, std::move(e));
         break;
       }
+      // The vision encoder's blocks keep no state in a text session and no pass buffer past the multimodal staging
+      // (prefill_rows_bytes); their weights are the estimate's vision bytes.  Unsized, every model loaded with its
+      // projector lost the session and pass sizing: Qwen4-35B-A3B with MTP priced at the runtime floor, its session
+      // 0.81 GB, opened short and loaded again.
+      case FLYX_BLOCK_VISION_STEM: put_block(m, i, VisionStemBlock{}); break;
+      case FLYX_BLOCK_VIT_ATTN: put_block(m, i, VitAttnBlock{}); break;
+      case FLYX_BLOCK_VIT_MLP: put_block(m, i, VitMlpBlock{}); break;
+      case FLYX_BLOCK_VISION_MERGE: put_block(m, i, VisionMergeBlock{}); break;
       default:
         return false;
     }
@@ -1967,6 +1999,16 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
   if (m->cpu_expert_arithmetic) say_cpu_path(offload.cpu_why);
   const auto& streamed = offload.stream.blocks;
   if (!streamed.empty() || offload.cold.pairs || offload.direct) m->offload = std::make_unique<OffloadRuntime>();
+#ifdef _WIN32
+  if (offload.direct && m->opt.expert_load_order && m->opt.expert_adapt && m->opt.expert_profile != "0") {
+    // Match the binder's target-then-drafter order for the profile fingerprint and page-score ties.
+    for (bool draft : {false, true})
+      for (int i = 0; i < d.n_blocks; ++i)
+        if (bool(is_draft[size_t(i)]) == draft && d.blocks[i].kind == FLYX_BLOCK_MOE)
+          bind_mapped_moe(L, d.blocks[i].moe, offload, nullptr);
+    m->offload->mapped_experts().prepare_load();
+  }
+#endif
   std::unique_ptr<WeightLoader> streaming;
   if (!streamed.empty()) {
     m->offload->init_layers(size_t(d.n_blocks), offload.bounce_layers);
@@ -2148,11 +2190,8 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
     if (!p.table) {
       if (placement == FLYX_PLE_HOST && m->ple_auto)
         placement = interfaces::host_ple_placement(t.nbytes, t.read_at != nullptr, UINT64_MAX, m->ple_hot_bytes, 0);
-      // Every page one decode round's rows can miss read at once (ple_io_depth=N: at most N readers, for measurement).
       backends::PackedRows::Options io;
-      const size_t pages_per_row = (p.stride + backends::PackedRows::kPageSize - 1) / backends::PackedRows::kPageSize + 1;
-      io.io_depth = m->opt.ple_io_depth > 0 ? size_t(m->opt.ple_io_depth)
-                                            : size_t(FLYX_MAX_ROWS) * size_t(p.heads()) * pages_per_row;
+      io.io_depth = ple_io_depth(d.blocks[i].ple, p.stride, m->opt);
       io.io_threads = std::min(io.io_threads, io.io_depth);
       p.store = std::make_shared<backends::PackedRows>(t, placement, m->ple_hot_bytes, 0, io);
       m->ple_stores.push_back(p.store);
@@ -2473,6 +2512,13 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
   BackendOptions bo{};
   const size_t held_pinned = open_models_pinned();
   if (estimate_options(*desc, opts, &bo, held_pinned, free_vram) != 0) return -1;
+  // Draft-only experts as the open holds them (draft_experts.h): sized in their new type, the options resolved on it.
+  DraftExperts held;
+  if (draft_experts(*desc, bo, false, &held)) {
+    desc = &held.desc;
+    bo = BackendOptions{};
+    if (estimate_options(*desc, opts, &bo, held_pinned, free_vram) != 0) return -1;
+  }
   // The open's tuning table: a session's round scratch holds its NVFP4 planes that far in (gemm_tuning_nvfp4_planes_at).
   std::string err;
   if (!resolve_tuning(&bo, &err)) return fail(err);
@@ -2549,18 +2595,23 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
   }
 
   const auto& is_expert = offload.experts;
-  uint64_t dv_extra = 0, block_extra = 0, ple_bytes = 0, ple_tables = 0;
+  uint64_t dv_extra = 0, block_extra = 0, ple_bytes = 0, ple_tables = 0, ple_reader_pages = 0;
   bool file_backed = true;
+  std::vector<int> host_embeds;  // the embedding tables bind pins in host memory (pack_host / mat_host)
   std::vector<int> dflash_ctx_ws;  // stacked second copy of each DFlash2 or DSpine layer's k|v (f.ctx)
   for (int i = 0; i < desc->n_blocks; ++i) {
     const flyx_block& b = desc->blocks[i];
     if (!is_draft_blk[size_t(i)] && (b.kind == FLYX_BLOCK_ATTN || b.kind == FLYX_BLOCK_GDN)) ++out->dense_layers;
     if (b.kind == FLYX_BLOCK_EMBED) {
-      if (bo.embed == 1 && !head_reads(*desc, b.embed.table)) mark(is_host_embed, b.embed.table);
+      if (bo.embed == 1 && !head_reads(*desc, b.embed.table)) {
+        mark(is_host_embed, b.embed.table);
+        host_embeds.push_back(b.embed.table);
+      }
     } else if (b.kind == FLYX_BLOCK_PLE) {
       mark(is_host_embed, b.ple.table);
       const auto& table = *desc->weights[b.ple.table].t;
       ple_tables = size_add(ple_tables, table.nbytes);
+      ple_reader_pages += ple_io_depth(b.ple, size_t(table.nbytes / uint64_t(std::max<int64_t>(1, table.shape[0]))), bo);
       file_backed = file_backed && table.read_at;
       ple_bytes += sizeof(uint64_t) * (b.ple.ngram + 2ull * (b.ple.ngram - 1) * b.ple.heads_per_order);
     } else if (b.kind == FLYX_BLOCK_MTP) {
@@ -2873,10 +2924,15 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
     if (out->ple_placement == FLYX_PLE_AUTO) {
       const int ctx = std::max<int>(FLYX_MAX_ROWS, opts ? opts->max_ctx : 0);
       // On the host the table takes the room the split's offloaded weights leave, and whole there it is pinned (bind):
-      // out of the page-locked memory the split's pinned pages leave, as the load gives it (ple_pinned_room).
+      // out of the page-locked memory the split's pinned pages and a host embedding's leave, as the load gives it
+      // (ple_pinned_room; bind pins the embedding before the table).
       const uint64_t room = opts ? opts->ple_host_room : 0;
       const uint64_t left = room - std::min(room, size_add(offload.pinned_bytes, offload.pageable_bytes));
-      uint64_t pinned_left = ple_pinned_room(query_pinned_budget(bo), held_pinned, offload.pinned_bytes);
+      uint64_t embed_pins = 0;
+      for (const int w : host_embeds)
+        embed_pins = size_add(embed_pins, tensor_dev_bytes(desc->weights[w].t, false, DraftQuant::kNone));
+      uint64_t pinned_left =
+          ple_pinned_room(query_pinned_budget(bo), held_pinned, size_add(offload.pinned_bytes, embed_pins));
       // Where device memory is charged to host commit (Windows), the pinned copy is too: the CPU path's commit guard,
       // its host-room share aside (the room is checked above), with the table beside the split's host bytes.
       BackendOptions commit_only = bo;
@@ -2893,6 +2949,10 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
     // And beside them, it is host storage the load needs: the caller's host check counts both.
     out->offload_pageable_bytes = size_add(out->offload_pageable_bytes,
                                            interfaces::ple_host_bytes(out->ple_placement, ple_tables, hot_bytes));
+    // A table read from its file: its readers' pages (ple_io_depth), as the load counts them.
+    if (out->ple_placement == FLYX_PLE_DISK || out->ple_placement == FLYX_PLE_HYBRID)
+      out->offload_pageable_bytes =
+          size_add(out->offload_pageable_bytes, ple_reader_pages * backends::PackedRows::kPageSize);
   }
   out->min_runtime_bytes = min_runtime(out->weights_bytes);
   std::optional<uint64_t> free_after_weights;
@@ -2972,8 +3032,18 @@ int32_t estimate_cold_routes(const flyx_model_desc* desc, const flyx_open_option
   BackendOptions bo{};
   const size_t held_pinned = open_models_pinned();
   if (estimate_options(*desc, opts, &bo, held_pinned) != 0) return 0;
+  DraftExperts held;  // as estimate_load
+  if (draft_experts(*desc, bo, false, &held)) {
+    desc = &held.desc;
+    bo = BackendOptions{};
+    if (estimate_options(*desc, opts, &bo, held_pinned) != 0) return 0;
+  }
   const OffloadPlan plan = plan_offload(*desc, bo, held_pinned);
-  if (plan.direct || plan.cpu_profile.empty()) return 0;
+  // A fully resident split can still price mapped alternatives. Where the requested split fell back to the
+  // CPU, use the CPU placement's profile.
+  if (plan.direct || (bo.expert_direct && !plan.cold.pairs))
+    return mapped_profile_routes(*desc, bo, rows, out, n_out);
+  if (plan.cpu_profile.empty()) return 0;
   // The layers the placement tracks (placement_weights: some of their experts resident and some not, after
   // expert_cpu_profile's split across layers), each with the routes its profile gives every expert, its MoE visits a
   // token (a program can visit one layer's weights again) and its routes a visit: the open model's own count

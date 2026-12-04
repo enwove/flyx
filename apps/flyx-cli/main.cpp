@@ -17,11 +17,13 @@
 // flyx serve; sampling: --temperature T, --top-p P, --top-k K, --seed S, --presence-penalty P,
 // --frequency-penalty F; relaxed acceptance of drafts (lossy): --accept-min-p P, --accept-typical E
 #include <algorithm>
+#include <cctype>
 #include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iterator>
@@ -41,6 +43,8 @@
 #include "core/exec/engine.h"
 #include "core/exec/request.h"
 #include "core/exec/telemetry.h"
+#include "core/hub/hub.h"
+#include "core/modelfile/modelfile.h"
 #include "core/os/os.h"
 #include "core/os/path.h"
 #include "core/session/session.h"
@@ -71,6 +75,7 @@ struct Args {
   std::string prompts, suffix;  // bench --prompts FILE.jsonl, --suffix S
   int limit = 0;                // bench --limit N: the first N prompts of the set (0: all)
   std::vector<std::string> images;   // run --image FILE (repeatable)
+  std::vector<std::string> read_files;  // -f FILE, --chat-template FILE: read as the command line is parsed
   std::vector<std::string> command;  // the command line, for a prompt set's record
   EngineOptions engine;     // the engine's options (apps/common/engine_flags.h)
   apps::SamplingOverrides sampling_overrides;
@@ -109,7 +114,7 @@ constexpr int kPromptSetMaxNew = 512;
                "                       above min(E, sqrt(E) exp(-entropy)) (default 0: off)\n"
                "  --json [FILE]        bench: one JSON record (every prompt, the totals, the device's clocks) on\n"
                "                       stdout, or in FILE (opened before the run) when the next argument is not an\n"
-               "                       option\n"
+               "                       option; never a file the command reads (--rounds neither)\n"
                "  --prompts FILE       bench: a prompt set, a JSON object a line, each prompt in a fresh session\n"
                "                       up to the model's end token (default -n 512): {\"ids\": [...]} the prompt\n"
                "                       as tokens, {\"messages\": [...]} a chat (OpenAI's format), or\n"
@@ -160,6 +165,7 @@ Args parse(int argc, char** argv) {
     if (s == "-p") a.prompt = next();
     else if (s == "-f") {
       const std::string path = next();
+      a.read_files.push_back(path);
       if (!apps::read_text_file(path, &a.prompt))
         std::fprintf(stderr, "error: cannot read %s\n", path.c_str()), std::exit(2);
     } else if (s == "--chat") a.chat = true;
@@ -186,8 +192,10 @@ Args parse(int argc, char** argv) {
       if (a.cmd != "bench") bad_usage("--strict applies to bench");
       a.strict = true;
     } else if (s == "--rounds") a.rounds = next();
-    else if (apps::engine_flag(s, next, &a.engine)) continue;
-    else if (a.extra.empty() && !s.empty() && s[0] != '-') a.extra = s;
+    else if (apps::engine_flag(s, next, &a.engine)) {
+      if (s == "--chat-template") a.read_files.push_back(argv[i]);  // next() moved i to its file
+      continue;
+    } else if (a.extra.empty() && !s.empty() && s[0] != '-') a.extra = s;
     else bad_usage(!s.empty() && s[0] == '-' ? "unknown option " + s : "unexpected argument '" + s + "'");
   }
   a.sampling_overrides.apply(&a.sampling);
@@ -517,6 +525,53 @@ nlohmann::json plan_changes_since(const Engine& e, uint64_t epoch) {
       out.push_back({{"epoch", c.epoch}, {"type", c.type}, {"from", c.from}, {"to", c.to}, {"seconds", c.seconds},
                      {"bytes", c.bytes}, {"pages", c.pages}, {"why", c.why}});
   return out;
+}
+
+// The files a command reads: the model's (every file of a split), the files --shard names, its drafters, projector
+// and LoRA adapter (a folder's: the weights and configs a load reads there), and the ones its command line gives it.
+std::vector<std::filesystem::path> files_read(const Args& a) {
+  namespace fs = std::filesystem;
+  std::vector<std::string> named = {a.model, a.engine.mmproj_file, a.engine.lora_file, a.prompts};
+  if (hub::SplitGguf sp; hub::parse_split_gguf_name(a.model, &sp))
+    for (const std::string& part : gguf_part_paths(a.model, sp.count)) named.push_back(part);
+  for (const auto* list : {&a.engine.shards, &a.engine.drafter_files, &a.images, &a.read_files})
+    named.insert(named.end(), list->begin(), list->end());
+  if (a.cmd == "template") named.push_back(a.extra);  // its MESSAGES.json
+  std::vector<fs::path> files;
+  for (const std::string& name : named) {
+    if (name.empty()) continue;
+    const fs::path p = os::to_path(name);
+    std::error_code ec;
+    if (!fs::is_directory(p, ec)) {
+      files.push_back(p);
+      continue;
+    }
+    for (fs::directory_iterator it(p, ec), end; !ec && it != end; it.increment(ec)) {
+      std::string file = os::from_path(it->path().filename());
+      std::transform(file.begin(), file.end(), file.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+      if (file.ends_with(".safetensors") || file.ends_with(".gguf") || file.ends_with(".flyx") ||
+          file == "config.json" || file == "adapter_config.json")
+        files.push_back(it->path());
+    }
+  }
+  return files;
+}
+
+// Whether the file a command writes (bench --json FILE, run --rounds FILE) is none it reads, by the file system's
+// identity (a link to one, another spelling of its path): opened to write, a file is emptied, and bench opens its
+// record before the model.
+bool writes_no_input(const Args& a) {
+  const std::string out = a.cmd == "bench" ? a.json_file : a.cmd == "run" ? a.rounds : "";
+  if (out.empty()) return true;
+  for (const auto& in : files_read(a)) {
+    std::error_code ec;
+    if (std::filesystem::equivalent(in, os::to_path(out), ec)) {
+      std::fprintf(stderr, "error: %s is %s, a file this command reads: not written over\n", out.c_str(),
+                   os::from_path(in).c_str());
+      return false;
+    }
+  }
+  return true;
 }
 
 // Whether the per-request plans run (null), else why not.
@@ -1000,6 +1055,7 @@ int run_command(int argc, char** argv) {
   if (argc >= 2 && std::strcmp(argv[1], "monitor") == 0) return flyx::monitor::run(argc, argv);
   if (argc >= 2 && std::strcmp(argv[1], "pack") == 0) return flyx::pack::run(argc, argv);
   Args a = parse(argc, argv);
+  if (!writes_no_input(a)) return 1;  // the files named here, before a Hub model is fetched; again for what it adds
   {  // a Hugging Face name: its files fetched; the drafters only for the commands that draft
     std::string err;
     const bool engine = a.cmd == "run" || a.cmd == "chat" || a.cmd == "bench";
@@ -1013,6 +1069,7 @@ int run_command(int argc, char** argv) {
     }
     if (!engine) a.engine.shards = files_only.shards;
   }
+  if (!writes_no_input(a)) return 1;
   if (a.cmd == "run") return cmd_run(a);
   if (a.cmd == "chat") return cmd_chat(a);
   if (a.cmd == "bench") return cmd_bench(a);

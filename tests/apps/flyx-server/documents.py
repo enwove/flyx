@@ -194,6 +194,25 @@ def check(url):
         {"role": "user", "content": [{"type": "input_file", "file_url": "http://169.254.169.254/latest"}]}]})
     assert status == 400 and "not fetched" in reply["error"]["message"], reply
 
+    # A stored response keeps its documents in each API's spelling: the turn that continues it (previous_response_id)
+    # reads the prompt the whole conversation sent again reads, and its input items hold the document as sent.
+    def respond(body):
+        status, reply = client.post("/v1/responses", {"model": MODEL, "max_output_tokens": 1, "temperature": 0, **body})
+        assert status == 200, reply
+        return reply
+    for part in ({"type": "document", "source": {"type": "text", "media_type": "text/plain",
+                                                 "data": "remember the number forty two " * 6}},
+                 {"type": "file", "file": {"filename": "r.pdf", "file_data": b64(report)}},
+                 {"type": "input_file", "filename": "r.pdf", "file_data": "data:application/pdf;base64," + b64(report)}):
+        opening = [{"role": "user", "content": [part]}]
+        first = respond({"input": opening})
+        continued = respond({"previous_response_id": first["id"], "input": "again"})
+        replayed = respond({"input": opening + first["output"] + [{"role": "user", "content": "again"}]})
+        tokens = first["usage"]["input_tokens"], continued["usage"]["input_tokens"], replayed["usage"]["input_tokens"]
+        assert tokens[1] == tokens[2] > tokens[0] > 40, (part["type"], tokens)
+        status, items = client.get("/v1/responses/" + first["id"] + "/input_items")
+        assert status == 200 and [item["content"] for item in items["data"]] == [[part]], (part["type"], items)
+
     # The same document on the next turn: read from the cache, the prompt's prefix reused.
     _, before = client.get("/v1/telemetry?recent=0")
     turn = [{"role": "user", "content": [document(report, "application/pdf", "r.pdf"),

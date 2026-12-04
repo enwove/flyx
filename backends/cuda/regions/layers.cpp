@@ -202,7 +202,9 @@ void gdn_out_project(const RowView& v, const GdnBlock& g, int R, bool fused, boo
 
 void head_norm(const HeadBlock& h, const RowView& v, int r0, int n, float* dst, bool x16) {
   const int H = h.hidden;
-  if (!h.norm.w) CK(cudaMemcpyAsync(dst, v.b.x + size_t(r0) * H, size_t(n) * H * sizeof(float), cudaMemcpyDeviceToDevice, v.L.st));
+  // A head with no norm of its own (a companion MTP file's, models/qwen4exp) reads the rows as they are.
+  if (!h.norm.w && x16) tap_copy(x16_of(v) + size_t(r0) * H, H, dst, H, 0, n, v.L.st);
+  else if (!h.norm.w) CK(cudaMemcpyAsync(dst, v.b.x + size_t(r0) * H, size_t(n) * H * sizeof(float), cudaMemcpyDeviceToDevice, v.L.st));
   else if (x16) rmsnorm(x16_of(v) + size_t(r0) * H, H, h.norm.w, h.norm.offset, h.norm.eps, dst, H, n, H, v.L.st);
   else rmsnorm(v.b.x + size_t(r0) * H, H, h.norm.w, h.norm.offset, h.norm.eps, dst, H, n, H, v.L.st);
 }
@@ -313,7 +315,7 @@ void dspine_block(flyx_seq* s, const DFlashBlock& b, int width, const Launch& L,
   embed_block_rows(E, s->dtok, s->dh, s->dx, H, B, st);
   for (int j = 0; j < b.layers(); ++j) {
     const auto& l = block<DFlashLayer>(m, b.first_layer + j);
-    block_layer(s, b, l, kv.draft_ref(j), B, true, L, fused);  // causal within the block
+    block_layer(s, b, l, kv.draft_ref(j), B, b.causal, L, fused);  // causal within the block
     // The bridge's write; the last one's rows before it, their rms and gate projections are what the walk redoes.
     const bool last = j == b.layers() - 1;
     dspine_normalize(s->dx, H, br.eps, B, s->dh, d.rms, st);
@@ -351,8 +353,8 @@ void draft_block(flyx_seq* s, const DFlashBlock& b, int width, const Launch& L, 
   const auto& head = block<HeadBlock>(m, b.head);
   const KvBuf& kv = s->kv[size_t(b.kv)];
   // A chain wider than the block drafts from a wider block: width + 1 mask rows in one pass (basalt's wide block;
-  // the drafter attends within its block both ways, at any count); from the anchor's row (draft_from 0) every row
-  // drafts, so width rows.  Trees keep the block they were made for.
+  // the drafter attends within its block both ways, or causally, at any count); from the anchor's row (draft_from 0)
+  // every row drafts, so width rows.  Trees keep the block they were made for.
   const int off = b.draft_from;
   const int B = tree ? b.block : std::min(FLYX_MAX_ROWS, std::max(b.block, width + off));
   const int H = b.hidden;
@@ -360,10 +362,10 @@ void draft_block(flyx_seq* s, const DFlashBlock& b, int width, const Launch& L, 
   build_rows(s->P, nullptr, b.mask_token, s->dtok, B, st);
   embed_block_rows(E, s->dtok, s->dh, s->dx, H, B, st);
   for (int j = 0; j < b.layers(); ++j)
-    block_layer(s, b, block<DFlashLayer>(m, b.first_layer + j), kv.draft_ref(j), B, false, L, fused);
+    block_layer(s, b, block<DFlashLayer>(m, b.first_layer + j), kv.draft_ref(j), B, b.causal, L, fused);
   // Rows draft_from.. predict tokens (width of them): unary top-k from the target head, then the
-  // selector walk (or tree).  The block's layers above need all B rows (attention inside
-  // the block is not causal), the head only the rows whose drafts are used.
+  // selector walk (or tree).  The block's layers above run all B rows, the head only the rows whose drafts are
+  // used.
   const int nr = std::min(width, B - off);
   rmsnorm(s->dx + size_t(off) * H, H, b.norm.w, b.norm.offset, b.norm.eps, s->dh, H, nr, H, st);
   draft_head_pick(head, s->dh, nr, b.sel_topk, s->cand, s->unary, s, L, s->draft_prob, s->draft_margin);
@@ -778,8 +780,7 @@ void mtp_context(const Pass& ps, const MtpBlock& b, bool fused) {
     mtp_attn_prep();
     return;
   }
-  if (residual16(ps)) rmsnorm(x16_of(rv), H, head.norm.w, head.norm.offset, head.norm.eps, rv.b.mhn, H, R, H, st);
-  else rmsnorm(rv.b.x, H, head.norm.w, head.norm.offset, head.norm.eps, rv.b.mhn, H, R, H, st);
+  head_norm(head, rv, 0, R, rv.b.mhn, residual16(ps));
   if (E.blk.data) {
     embed_blocks(rv.b.tokens, E.blk, H, rv.b.h, R, st);  // rv.b.h is free until the layer's norm
     if (ps.n_embeds > 0) embed_scatter(rv.b.h, nullptr, H, ps.embeds, ps.embed_rows, ps.n_embeds, st);

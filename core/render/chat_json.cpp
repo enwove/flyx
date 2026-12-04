@@ -331,11 +331,13 @@ bool messages_from_openai(const ojson& messages, std::vector<ChatMessage>* out, 
     if (m.contains("content") &&
         !parse_content_parts(m["content"], &cm.content, &cm.parts, allow_images, err, &docs))
       return false;
-    for (const char* key : {"reasoning_content", "reasoning"})
-      if (m.contains(key) && m[key].is_string()) {
-        cm.reasoning = m[key].get<std::string>();
-        break;
-      }
+    for (const char* key : {"reasoning_content", "reasoning"}) {
+      const auto r = m.find(key);
+      if (r == m.end() || r->is_null()) continue;
+      if (r->is_string()) cm.reasoning = r->get<std::string>();
+      else cm.reasoning_json = *r;  // blocks: the template reads them as they came
+      break;
+    }
     if (const auto tcs = m.find("tool_calls"); tcs != m.end() && !tcs->is_null()) {
       if (!tcs->is_array()) {
         *err = "tool_calls must be a list";

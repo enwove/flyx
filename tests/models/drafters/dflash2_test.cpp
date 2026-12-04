@@ -8,8 +8,9 @@
 //    and in a plain round;
 //  * a drafter made for another model is refused whether or not it is chosen; what a drafter's own config says is
 //    read when it drafts, and a GGUF drafter saying what the block here does not run is refused then
-//    (tiny_draft_refused_*.gguf), with the file named; a soft cap on the selector's logits and a tap after the
-//    last layer are run (tiny_draft_softcap.gguf, tiny_draft_last_layer.gguf).
+//    (tiny_draft_refused_*.gguf), with the file named; a soft cap on the selector's logits, a tap after the
+//    last layer and causal attention within the block are run (tiny_draft_softcap.gguf, tiny_draft_last_layer.gguf,
+//    tiny_draft_causal.gguf and .flyx).
 //  * a DSpine drafter file is taken beside the model it was made for and refused beside another, beside a block
 //    drafter already there, and when its config says what its block does not run.
 #include <cstdio>
@@ -237,6 +238,11 @@ void dflash2_validation(const std::string& dir) {
     d.erase("window");
     check_refused("dflash2 without a window (every key read, none defaulted)", d, false, "window");
   }
+  {  // causal: a boolean where written (a file written before the key holds a block attending both ways)
+    json d = base;
+    d["causal"] = 1;
+    check_refused("dflash2 with a causal that is not a boolean", d, true, "causal");
+  }
   {
     json d = dflash;
     d["kind"] = "dflash2";
@@ -374,6 +380,33 @@ void said_and_run(const std::string& dir) {
     check(ok, "a DFlash2 GGUF with final_logit_softcapping opens with softcap=30 and before_correction mode (" + err +
                   ")");
   }
+  // Causal attention within the block (RadixArk's Qwen4-35B-A3B drafter): said by a GGUF (attention.causal) and by a
+  // Hugging Face config (is_causal, here in the .flyx converted from one), the block runs it; tiny_draft.gguf says
+  // false, tiny_draft_window.flyx's config is_causal false: both ways.
+  struct Causal {
+    const char* model;
+    const char* drafter;
+    int causal;
+  };
+  for (const Causal& c : {Causal{"tiny_gguf.gguf", "tiny_draft_causal.gguf", 1},
+                          Causal{"tiny_gguf.gguf", "tiny_draft.gguf", 0},
+                          Causal{"tiny_gguf.gguf", "tiny_draft_causal.flyx", 1},
+                          Causal{"tiny_gguf.gguf", "tiny_draft_window.flyx", 0}}) {
+    ModelFile f;
+    std::string err;
+    const auto m = open_beside(&f, dir + "/" + c.model, dir + "/" + c.drafter, "dflash2", &err);
+    int causal = -1, window = -1;
+    if (m) {
+      const flyx_model_desc d = m->desc();
+      for (int i = 0; i < d.n_blocks; ++i)
+        if (d.blocks[i].kind == FLYX_BLOCK_DFLASH2)
+          causal = d.blocks[i].dflash2.causal, window = d.blocks[i].dflash2.window;
+    }
+    check(causal == c.causal && (c.causal == 0 || window == 8),
+          std::string(c.drafter) + " beside " + c.model + ": its block's causal " + std::to_string(c.causal) +
+              " (got " + std::to_string(causal) + ", window " + std::to_string(window) + ")" +
+              (err.empty() ? "" : " (" + err + ")"));
+  }
   {  // A tap after the model's last layer reads its final hidden state: after the output norm (FLYX_TAP_NORMED).
     ModelFile f;
     std::string err;
@@ -395,8 +428,7 @@ void refusals(const std::string& dir) {
     const char* says;
     const char* what;
   };
-  for (const Case& c : {Case{"tiny_draft_refused_causal.gguf", "causal", "causal layers"},
-                        Case{"tiny_draft_refused_anchor.gguf", "sample_from_anchor", "sampling from the anchor"},
+  for (const Case& c : {Case{"tiny_draft_refused_anchor.gguf", "sample_from_anchor", "sampling from the anchor"},
                         Case{"tiny_draft_refused_confidence.gguf", "confidence head", "a confidence head"},
                         Case{"tiny_draft_refused_pattern.gguf", "must be uniform", "layers that do not all slide"}}) {
     ModelFile f;
@@ -420,7 +452,7 @@ void refusals(const std::string& dir) {
   {  // What a drafter's config says is read when it drafts: not chosen, the model opens without it.
     ModelFile f;
     std::string err;
-    const auto m = open_beside(&f, model, dir + "/tiny_draft_refused_causal.gguf", "none", &err);
+    const auto m = open_beside(&f, model, dir + "/tiny_draft_refused_anchor.gguf", "none", &err);
     check(m && m->drafters() == 0,
           "a drafter the block does not run, not chosen: the model opens without it (" + err + ")");
   }

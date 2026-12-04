@@ -55,6 +55,9 @@ class DirectFile {
   // Uses zero-copy direct I/O when offset, dst, and bytes are aligned; otherwise stages through
   // a thread-local aligned bounce buffer.
   bool read_at(uint64_t offset, void* dst, size_t bytes, std::string* err = nullptr) const;
+  // Whether this is the file another open handle reads (a HANDLE on Windows, a descriptor elsewhere): the same volume
+  // and file id.  A file reopened by its path may be another one renamed into its place since.
+  bool same_file(intptr_t other) const;
 
   static void* alloc_aligned(size_t bytes, size_t alignment = kDefaultAlignment);
   static void free_aligned(void* ptr);
@@ -88,11 +91,12 @@ class MappedFile {
   bool read_at(uint64_t offset, void* dst, size_t bytes) const;
   // Reclaim clean resident pages of this read-only mapping. Its address and file contents stay valid.
   void release_pages() const;
-  // Positioned reads via a lazily opened DirectFile (read_at if it cannot open), for tensors read on demand rather
-  // than through the mapping: unbuffered on POSIX; on Windows through the file cache (kCached), because NTFS
-  // serializes unbuffered reads of a file that has a mapping (a section), one read at a time whatever the number in
-  // flight.  Measured on an NVMe drive: 65,536 random 4 KiB reads of an 11.5 GB file from 512 threads took 4.7 s with
-  // the file mapped and 0.1 s without; cached, 0.24 s with it mapped.
+  // Positioned reads via a DirectFile opened by its path on first use, for tensors read on demand rather than through
+  // the mapping: unbuffered on POSIX; on Windows through the file cache (kCached), because NTFS serializes unbuffered
+  // reads of a file that has a mapping (a section), one read at a time whatever the number in flight.  Measured on an
+  // NVMe drive: 65,536 random 4 KiB reads of an 11.5 GB file from 512 threads took 4.7 s with the file mapped and 0.1 s
+  // without; cached, 0.24 s with it mapped.  Falls back to buffered read_at where that open fails or finds another file
+  // at the path than the one mapped.
   bool read_direct(uint64_t offset, void* dst, size_t bytes) const;
   bool read_direct_batch(const DirectFile::PageRead* reqs, size_t count) const;
   bool direct_active() const;
@@ -131,6 +135,11 @@ class RandomAccessFile {
   intptr_t handle_ = -1;
   std::string path_;
 };
+
+// The disk space a file takes: on Windows GetCompressedFileSizeW's (its length for an ordinary file, whose clusters
+// NTFS allocates as it grows; less for a compressed or sparse one), elsewhere its allocated blocks (a file ftruncate
+// made longer holds only what was written).  0 where it cannot be read.
+uint64_t disk_bytes(const std::string& path);
 
 // An exclusive lock on a named file, released when this object is destroyed or the process exits.
 // The file stays in place so every waiter opens the same file. try_lock never waits.
@@ -174,6 +183,8 @@ std::vector<std::string> utf8_arguments(int argc, char** argv);
 void raw_utf8_stdio();
 
 std::string executable_dir();
+// The file the core is linked into: the executable, or the library a binding loaded ("" where unknown).
+std::string own_module_path();
 std::string getenv_str(const char* name, const std::string& fallback = "");
 bool env_exists(const char* name);
 double now_ms();

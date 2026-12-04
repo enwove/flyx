@@ -32,7 +32,8 @@ to a drafter file (tiny_draft.flyx), with blocks of 8 and 7 (tiny_block8.flyx an
 and with a sliding window of 8
 (hf_draft_window/: tiny_window.flyx with the target, golden_window.json,
 and alone, tiny_draft_window.flyx; cut to its first layer, hf_draft_1layer/ and
-tiny_draft_1layer.flyx).  dv_cases.json: DV's trees, selector tables and
+tiny_draft_1layer.flyx), and with that window and causal attention within its block, as RadixArk's Qwen4-35B-A3B
+drafter's (hf_draft_causal/: tiny_causal.flyx with the target, golden_causal.json, and alone, tiny_draft_causal.flyx).  dv_cases.json: DV's trees, selector tables and
 canvas steps from the Python reference, for the float64 references in ops/
 (tests/ops/draft/dv_tree_test.cpp, tests/ops/canvas/canvas_test.cpp).  tiny_dspine.flyx and golden_dspine.json: the
 tiny Qwen3.5 with a tiny DSpine drafter (hf_dspine/, as tencent publishes them) in place of DFlash2's;
@@ -80,7 +81,7 @@ OUTPUTS = {
              "golden.json", "golden_nvfp4.json", "golden_qwen3.json", "golden_gdn128.json", "tokenizer_cases.json",
              "chat_cases.json", "tiny_draft.flyx", "tiny_block8.flyx", "tiny_block7.flyx",
              "tiny_window.flyx", "golden_window.json", "tiny_draft_window.flyx", "tiny_draft_1layer.flyx",
-             "tiny_w4a4_a16.flyx", "tiny_llama.flyx", "golden_llama.json", "tokenizer_cases_minicpm5.json",
+             "tiny_causal.flyx", "golden_causal.json", "tiny_draft_causal.flyx", "tiny_w4a4_a16.flyx", "tiny_llama.flyx", "golden_llama.json", "tokenizer_cases_minicpm5.json",
              "tiny_llama_nvfp4.flyx", "golden_llama_nvfp4.json", "tiny_llama_lora.flyx", "golden_llama_lora.json",
              "tiny_llama_nvfp4_lora.flyx", "golden_llama_nvfp4_lora.json", "tiny_dspine.flyx", "golden_dspine.json",
              "tiny_dspine_window.flyx", "golden_dspine_window.json", "tiny_draft_dspine.flyx", "tiny_qwen3_dspine.flyx",
@@ -713,15 +714,16 @@ def make_eagle4(out_dir: str, vocab: int, target_layers: int, gen, H=64, heads=4
     json.dump(cfg, open(os.path.join(out_dir, "config.json"), "w", encoding="utf-8"), indent=1)
 
 
-def zlab_drafter(src: str, dst: str, target_layers: int, window: int = 0, block: int = 0):
+def zlab_drafter(src: str, dst: str, target_layers: int, window: int = 0, block: int = 0, causal: bool = False):
     """The drafter in src (speculators' layout) as z-lab publishes DFlash2 drafters: the same tensors, its settings
     in dflash_config, target_layer_ids the layers whose outputs it reads (speculators' indices - 1), with a
-    window every layer a non-causal sliding one, and with a block that block size (the 27B's drafter's is 8)."""
+    window every layer a non-causal sliding one, and with a block that block size (the 27B's drafter's is 8).
+    causal: its block attends causally (RadixArk's Qwen4-35B-A3B drafter says is_causal)."""
     os.makedirs(dst, exist_ok=True)
     shutil.copy(os.path.join(src, "model.safetensors"), dst)
     sc = json.load(open(os.path.join(src, "config.json"), encoding="utf-8"))
     tl = sc["transformer_layer_config"]
-    cfg = {"architectures": ["DFlash2DraftModel"], "model_type": "qwen3", "is_causal": False,
+    cfg = {"architectures": ["DFlash2DraftModel"], "model_type": "qwen3", "is_causal": causal,
            "num_target_layers": target_layers, "use_sliding_window": bool(window),
            "sliding_window": window or None,
            "layer_types": ["sliding_attention" if window else "full_attention"] * tl["num_hidden_layers"],
@@ -814,6 +816,12 @@ def make_core(out: str):
     odir = os.path.join(out, "hf_draft_1layer")  # no random draws: what is made after it stays as it was
     one_layer_drafter(wdir, odir)
     convert_draft(odir, os.path.join(out, "tiny_draft_1layer.flyx"), log=lambda *_: None)
+    # The same window with causal attention within the block (RadixArk's Qwen4-35B-A3B drafter's): no random draws.
+    cdir, cpath = os.path.join(out, "hf_draft_causal"), os.path.join(out, "tiny_causal.flyx")
+    zlab_drafter(ddir, cdir, layers, window=8, causal=True)
+    convert(tdir, cpath, cdir, log=lambda *_: None)
+    goldens.append((write_golden, (cpath, os.path.join(out, "golden_causal.json"), prompts, vocab)))
+    convert_draft(cdir, os.path.join(out, "tiny_draft_causal.flyx"), log=lambda *_: None)
     # Chains of 15 widen the 8-row block. With 7 native rows, two widened chains of 7 fit in one batch.
     for block in (8, 7):
         bdir = os.path.join(out, f"hf_draft_block{block}")
@@ -994,7 +1002,8 @@ def make_core(out: str):
           f"tokenizer_cases_minicpm5.json ({len(lcases)}), "
           f"tiny_gdn128.flyx, golden_gdn128.json, tiny_draft.flyx, tiny_block8.flyx, tiny_block7.flyx, "
           f"tiny_window.flyx, golden_window.json, "
-          f"tiny_draft_window.flyx, tiny_draft_1layer.flyx, tiny_w4a4.flyx, tiny_w4a4_a16.flyx, "
+          f"tiny_draft_window.flyx, tiny_draft_1layer.flyx, tiny_causal.flyx, golden_causal.json, "
+          f"tiny_draft_causal.flyx, tiny_w4a4.flyx, tiny_w4a4_a16.flyx, "
           f"tiny_llama_nvfp4.flyx, golden_llama_nvfp4.json, tiny_llama_lora.flyx, golden_llama_lora.json "
           f"({nlora} prompts), tiny_llama_nvfp4_lora.flyx, golden_llama_nvfp4_lora.json, tiny_dspine.flyx, "
           f"golden_dspine.json, tiny_dspine_window.flyx, golden_dspine_window.json, tiny_draft_dspine.flyx, "

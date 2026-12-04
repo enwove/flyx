@@ -240,6 +240,7 @@ struct DFlashBlock {
   double theta = 0;
   int block = 0, mask_token = 0;
   int window = 0;                             // sliding window of every layer (0: none)
+  bool causal = false;                        // its rows attend to the block's rows up to their own only (DSpine's)
   float softcap = 0.f;                        // selector logit softcap (0: none)
   int softcap_mode = FLYX_DFLASH2_SOFTCAP_BEFORE;  // flyx_dflash2_softcap_mode
   int n_taps = 0, target_hidden = 0;          // context features: n_taps target hidden rows

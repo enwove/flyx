@@ -48,7 +48,14 @@ class DrafterRegistry {
   // Emit FLYX_NODE_TAP nodes for drafters that tap after 1-based layer `layer_1based` (DFlash2).
   // When `target.has_post_norm_tap` is false, `layer_1based == target.layers` emits post-output_norm taps (FLYX_TAP_NORMED);
   // architectures with a final residual mix set `has_post_norm_tap = true` and call emit_post_norm_taps() after it.
+  // On a target with hyper-connections (`target.hc_taps`) the tapped drafter's taps of the layers before the last
+  // are emit_block_input_taps()'s instead.
   void emit_taps(std::vector<flyx_node>* p, int layer_1based) const;
+
+  // Hyper-connections (`target.hc_taps`): after 0-based layer `layer_0based`'s read (its attention's MIX phase), emit
+  // the tapped drafter's taps of the layers before it, a plain copy of the read's mixed rows, the layer's block input
+  // (the tap after layer layer_0based - 1, as SGLang's Qwen4 capture gives a DFlash2 drafter it trains).
+  void emit_block_input_taps(std::vector<flyx_node>* p, int layer_0based) const;
 
   // Emit FLYX_NODE_TAP nodes (FLYX_TAP_NORMED: post output_norm) for taps equal to `n_layers` (DFlash2 and DSpark).
   void emit_post_norm_taps(std::vector<flyx_node>* p, int n_layers) const;

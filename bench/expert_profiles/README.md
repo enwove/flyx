@@ -53,6 +53,52 @@ quantizations share identical router fingerprints has not yet been checked
 (any checkpoint whose router tensor matches byte-for-byte inherits the prior
 automatically, and any other falls back cleanly to local profiling).
 
+To regenerate the Qwen4-35B-A3B (`qwen4exp`, 40 layers and the file's MTP layer
+× 256 experts) table from the same corpus and the pinned UD-Q4_K_XL GGUF
+(unsloth revision `85a51187`, both shards in one folder):
+
+```sh
+python bench/expert_profiles/generate.py --preset qwen4-35b \
+  --flyx build/bin/flyx \
+  --model /models/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
+  --output models/qwen4exp/default_expert_scores_35b_a3b.inc
+```
+
+This decodes with the file's MTP drafter at width 3 (`--drafter mtp --width 3
+--no-vision --gpu-experts 128`, context 4096, 1024-row prefill chunks, 128
+output tokens per prompt). The MTP layer is trained too because the default
+16 GB load keeps MTP beside offloaded experts, and the mapped path uses the
+shipped prior only when every offloaded layer has one. The 41 rows go in
+`models/qwen4exp/default_expert_scores_35b_a3b.inc`.
+
+Unlike the Inkling-2 and Flash-Next tables, this one weighs as a single corpus
+prompt: the generator divides each count by the corpus' 23 prompts, rounded to
+nearest (76,129 counts in all, 152,258 slots at two slots a count). At the
+whole corpus' weight (3,505,152 slots) the table outweighed about 30 requests'
+routes. On an RTX 5070 Ti 16 GB (Windows), UD-IQ4_XS at the default split,
+six code requests in a row then kept the corpus' placement: their hit rate
+stayed at 68 to 80% where a local profile alone reached 86 to 92% from the
+second request, and they decoded 9.1% slower than without the table. The first
+request's ranking does not depend on the table's scale. Dividing moves 3.4
+experts a layer on average (at most 8) across the boundary of the 148 most
+routed. On an RTX 5090 at 128 resident experts a layer (UD-IQ4_XS, MTP, six
+prompts from `bench/prompts/chat_short.jsonl` and from `code_short.jsonl`, three
+runs each), the divided table decoded the first request 9.2% (chat) and 9.3%
+(code) faster than no table, and the six requests 5.2% faster and 0.2% slower.
+The undivided table gave +9.6% and +7.7% on the first request, but -0.2% and
+-15.0% over the six.
+
+The 41 routers (`ffn_gate_inp.weight`, F32) are byte-identical in unsloth's
+UD-IQ4_XS, UD-Q4_K_XL and UD-Q5_K_XL files, so this one table covers all three.
+On an RTX 5090 (driver 595.112.07), the generator took 76 s, and a rerun gave
+the same table byte for byte. Training with 224 resident experts a layer gave
+the same counts as with 128: the routes do not depend on the split. Training
+on UD-IQ4_XS instead gave a mean per-layer Spearman correlation of 0.980
+(minimum 0.971) with the shipped UD-Q4_K_XL table, and on average 120.5 of
+the top 128 experts a layer were the same. Of UD-IQ4_XS's own routes, the
+shipped table's top 128 experts a layer hold 86.4%. UD-IQ4_XS's own top 128
+hold 86.9%, and a uniform split holds 50%.
+
 ## Transfer across quantizations
 
 On a verified RTX 5070 Ti (16,303 MiB, driver 595.112.07, Ryzen 9 7900X), all

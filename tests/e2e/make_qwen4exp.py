@@ -1111,6 +1111,22 @@ def write_qwen4_family(out):
     keys, merged, tok = write_qwen4_size(out, "qwen4_plain", "qwen4_dense", dense=128, tied=True, hc=False, mtp=True)
     _write_gguf(out / "qwen4_bad_norms.gguf", "qwen4_dense", keys,
                 merged + [("blk.0.ffn_norm.weight", np.ones(64, np.float32), None)], tok)
+    # Its trunk alone, and its MTP layer as a file of its own beside it with the embedding and an output head of its
+    # own (no nextn_shared_target_tensors): a head with no norm (models/qwen4exp), on one residual stream.
+    trunk = []
+    for kind, k, v in keys:
+        if k == "nextn_predict_layers":
+            continue
+        if k == "block_count":
+            v -= 1
+        elif k in ("attention.compress_ratios", "attention.recurrent_layers"):
+            v = v[:-1]
+        trunk.append((kind, k, v))
+    _write_gguf(out / "qwen4_plain-no-mtp.gguf", "qwen4_dense", trunk,
+                [x for x in merged if not x[0].startswith("blk.4.")], tok)
+    table = next(x for x in merged if x[0] == "token_embd.weight")
+    _write_gguf(out / "mtp-qwen4_plain-own-head.gguf", "qwen4_dense", keys,
+                [x for x in merged if x[0].startswith("blk.4.")] + [table, ("output.weight",) + tuple(table[1:])])
     write_qwen4_size(out, "qwen4_attn", "qwen4", dense=128, hc=False, qsa=False, gdn=False)
     write_qwen4_size(out, "qwen4_qsa_snapshot", "qwen4_dense", dense=128, tied=True, hc=False, gdn_dim=128)
     write_qwen4_size(out, "qwen4_plain_moe", "qwen4moe", experts=16, hc=False, qsa=False, gdn=False)

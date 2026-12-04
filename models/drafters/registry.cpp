@@ -241,7 +241,12 @@ void DrafterRegistry::emit_pre_visit_taps(std::vector<flyx_node>* p, int visit_0
 void DrafterRegistry::emit_taps(std::vector<flyx_node>* p, int layer_1based) const {
   const bool is_post_norm = layer_1based == target_layers_;
   if (is_post_norm && explicit_post_norm_) return;
-  block_.emit(p, layer_1based, is_post_norm ? FLYX_TAP_NORMED : (hc_taps_ ? FLYX_TAP_HC_MEAN : 0));
+  if (!is_post_norm && hc_taps_) return;  // the next layer's block input: emit_block_input_taps
+  block_.emit(p, layer_1based, is_post_norm ? FLYX_TAP_NORMED : 0);
+}
+
+void DrafterRegistry::emit_block_input_taps(std::vector<flyx_node>* p, int layer_0based) const {
+  if (hc_taps_ && layer_0based < target_layers_) block_.emit(p, layer_0based, 0);
 }
 
 void DrafterRegistry::emit_post_norm_taps(std::vector<flyx_node>* p, int n_layers) const {

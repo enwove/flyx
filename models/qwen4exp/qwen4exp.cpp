@@ -16,11 +16,31 @@
 namespace flyx::models::qwen4exp {
 namespace {
 
+// Bundled routing count priors (bench/expert_profiles/generate.py), one table a checkpoint family: a row is one layer's
+// router fingerprint and its experts' decode route counts on flyx's own corpus (Qwen4-35B-A3B's per corpus prompt, so
+// that the machine's own routes outweigh it from the first request).
+namespace flash_next {  // Qwen3.8-Flash-Next: 48 layers x 512 experts
 struct DefaultRow {
   uint64_t router;
   uint16_t scores[512];
 };
 #include "models/qwen4exp/default_expert_scores.inc"
+}  // namespace flash_next
+
+namespace qwen4_35b {  // Qwen4-35B-A3B: 40 layers and the file's MTP layer x 256 experts
+struct DefaultRow {
+  uint64_t router;
+  uint16_t scores[256];
+};
+#include "models/qwen4exp/default_expert_scores_35b_a3b.inc"
+}  // namespace qwen4_35b
+
+template <typename Row, size_t N>
+std::span<const uint16_t> table_scores(const Row (&rows)[N], uint64_t router, size_t experts) {
+  for (const auto& row : rows)
+    if (router == row.router && experts == std::size(row.scores)) return row.scores;
+  return {};
+}
 
 constexpr uint64_t kFingerprintSeed = 14695981039346656037ull;
 
@@ -637,7 +657,7 @@ void Decoder::build(const ModelFile& file, const ModelOptions& options) {
 
   std::string err;
   std::vector<Drafter> requested;
-  if (!choose_drafters(options, drafters_reg_.sources(), &requested, &err)) throw std::runtime_error(err);
+  if (!choose_drafters(options, drafters_reg_.sources(), &requested, &err, &passed_over_)) throw std::runtime_error(err);
   drafters_reg_.validate_selected(file, requested, target);
   draft_trees_by_default_ = std::any_of(requested.begin(), requested.end(),
                                         [](Drafter d) { return drafts_trees_by_default(d, true); });
@@ -700,8 +720,10 @@ void Decoder::build(const ModelFile& file, const ModelOptions& options) {
   for (int i = 0; i < n; ++i) {
     drafters_reg_.emit_pre_visit_taps(&trunk_, i);
     const LayerBlocks& L = layers[size_t(i)];
-    for (int block : {L.ple, L.hc_attn_mix, L.mixer, L.hc_attn_scatter, L.hc_ffn_mix, L.ffn, L.hc_ffn_scatter})
-      run(block);
+    for (int block : {L.ple, L.hc_attn_mix}) run(block);
+    // The tapped drafter's taps of layer i - 1 read layer i's block input: the read's mixed rows, before its mixer.
+    if (hc_) drafters_reg_.emit_block_input_taps(&trunk_, i);
+    for (int block : {L.mixer, L.hc_attn_scatter, L.hc_ffn_mix, L.ffn, L.hc_ffn_scatter}) run(block);
     drafters_reg_.emit_taps(&trunk_, i + 1);
   }
   run(output_hc);
@@ -733,9 +755,8 @@ std::unique_ptr<Model> open(const ModelFile& file, const ModelOptions& options, 
 }
 
 std::span<const uint16_t> default_expert_scores(uint64_t router, size_t experts) {
-  for (const auto& row : kDefaultRows)
-    if (router == row.router && experts == std::size(row.scores)) return row.scores;
-  return {};
+  const auto scores = table_scores(flash_next::kDefaultRows, router, experts);
+  return scores.empty() ? table_scores(qwen4_35b::kDefaultRows, router, experts) : scores;
 }
 
 }  // namespace flyx::models::qwen4exp

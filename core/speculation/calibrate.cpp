@@ -169,8 +169,13 @@ int time_rounds(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill
     start_failed = true;
     return false;
   };
+  // The load fails on the prompt's prefill or plain decoding's round failing, and on any round that finds the device's
+  // context failed (FLYX_ERR_DEVICE): nothing more runs on it.  Qwen4-35B on a 16 GB card under WDDM: a lookup round
+  // ran out of memory at its first launch and the context with it; taken as a drafter's round that failed, the load
+  // went on with every later call failing.
   auto failed = [&](const TimedGroup& grp, size_t i) {
-    if (!fatal && (start_failed || (&grp == &groups.front() && i == plain))) fatal = rc ? rc : -1;
+    const bool plain_failed = &grp == &groups.front() && i == plain;
+    if (!fatal && (start_failed || rc == FLYX_ERR_DEVICE || plain_failed)) fatal = rc ? rc : -1;
   };
 
   for (const TimedGroup& grp : groups) {
@@ -283,8 +288,9 @@ int warm_rounds(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill
     if (!scratch.start(g)) return scratch.rc() ? scratch.rc() : -1;  // the prompt's prefill: a device that cannot serve
     int rc = api->launch(rounds[i], scratch.seq(), &g);
     if (rc == 0) rc = api->read(scratch.seq(), &r);
-    // A warm-up only, but for plain decoding's round: a request that fails the same way says so.
-    if (rc != 0) return i == plain ? rc : 0;
+    // A warm-up only, but for plain decoding's round (a request that fails the same way says so) and a device whose
+    // context failed.
+    if (rc != 0) return i == plain || rc == FLYX_ERR_DEVICE ? rc : 0;
   }
   if (prefill_ms) *prefill_ms = scratch.timed_prefill(g);
   if (times && !scratch.timed_state(times)) *times = {};

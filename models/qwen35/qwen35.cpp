@@ -323,7 +323,7 @@ bool Qwen35::build(const ModelFile& file, const ModelOptions& o, std::string* er
   }
   mtp_companion_ = drafters_reg_.mtp_companion();
   std::vector<Drafter> drafters;
-  if (!choose_drafters(o, drafters_reg_.sources(), &drafters, err)) return false;
+  if (!choose_drafters(o, drafters_reg_.sources(), &drafters, err, &passed_over_)) return false;
   drafters_reg_.validate_selected(file, drafters, target);
   // Gated delta nets: a tree's rows run their tree recurrence, so only a drafter whose trees pay there too drafts them
   // by default (EAGLE-4's, where it is chosen), and under --kv-method auto only where the target's switch leaves the
