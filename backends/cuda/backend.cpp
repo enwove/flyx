@@ -1311,16 +1311,12 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     if (!resolve_options(opts ? opts->options : nullptr, &resolved, &err)) return fail("options: " + err);
     if (!apply_weight_caps(opts, &resolved)) return fail("GPU residency cap exceeds INT_MAX");
     // Draft-only experts held in fewer bits: everything below (the estimate, the plan, bind) reads their new views.
+    // Their re-quantize runs on worker threads from here, beside the open's I/O-bound upload: bind waits for it when
+    // it reaches their blocks (Pass 2), and the destructor joins it on every other path.
     try {
       auto de = std::make_shared<DraftExperts>();
-      const double t0 = load_clock();
-      if (draft_experts(*desc, resolved, true, de.get())) {
+      if (draft_experts(*desc, resolved, true, de.get(), opts && opts->verbose)) {
         desc = &de->desc;
-        if (opts && opts->verbose)
-          std::fprintf(stderr,
-                       "flyx-cuda: draft-only experts: %d tensors, %.0f MiB as stored -> %.0f MiB as %s (%.2f s)\n",
-                       de->tensors, double(de->file_bytes) / (1 << 20), double(de->held_bytes) / (1 << 20),
-                       de->dtype == FLYX_DT_GGML_Q4_K ? "Q4_K" : "IQ4_XS", load_clock() - t0);
         draft_blocks = de.get();
         held_draft_experts = std::move(de);
       }
@@ -1428,6 +1424,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
   // The kernels' hard limits, before anything is allocated for the model.
   if (std::string why; !kernel_limits(*desc, &why)) return fail(why);
   double t[6] = {load_clock(), 0, 0, 0, 0, 0};  // the load's steps, for its report
+  if (m->verbose) std::fprintf(stderr, "flyx-cuda: opening the model\n");  // the draft fill runs beside it
   LoadTimes load_times{};
   try {
     CK(cudaSetDevice(kBackendDevice));
@@ -1498,6 +1495,11 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
             : (drafter ? "Disable speculative decoding or use a smaller quantization."
                        : "Use a smaller quantization.");
     return fail_oom(std::string(head) + " " + advice);
+  } catch (const DraftRequantError& e) {
+    // The draft-only experts' re-quantize failed while bind waited for it: the open fails as the serial re-quantize
+    // made it fail, with its own prefix.
+    m.reset();
+    return fail_exception(e, "open_model: draft-only experts: ");
   } catch (const std::exception& e) {
     m.reset();
     return fail_exception(e, "uploading weights: ");

@@ -2216,6 +2216,9 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
 
   // Pass 2: MTP and block drafters, stream-quantized directly into final VRAM allocations. The
   // embedding and head they read were bound in Pass 1.
+  // The draft-only experts' blocks are read from here: their re-quantize ran beside Pass 1 (draft_experts.h), and this
+  // waits for it, so a failure is the open's.  The model holds them as const; the object behind it is not.
+  if (auto* draft = const_cast<DraftExperts*>(static_cast<const DraftExperts*>(m->draft_experts.get()))) draft->join();
   const size_t pre_draft_bytes = m->bytes;
   for (int i = 0; i < d.n_blocks; ++i) {
     if (!is_draft[size_t(i)]) continue;

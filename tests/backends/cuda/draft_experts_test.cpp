@@ -2,8 +2,9 @@
 // Draft-only experts (backends/cuda/loader/draft_experts.h) on a description made here, no GPU: an MTP layer's routed
 // experts (Q5_K) beside a target MoE layer's.  Only the MTP layer's are chosen, at the asked type and only where it
 // is fewer bits; an estimate's views size them (the file's data, the new type's bytes), an open's hold blocks that
-// decode near the file's values, the same bits on any number of threads, released after bind with the views kept;
-// auto holds them so only where the load sheds experts.
+// decode near the file's values, filled on worker threads beside the open (join waits for them) with the same bits as
+// the serial path and on any number of threads, released after bind with the views kept; auto holds them so only
+// where the load sheds experts.
 #include <climits>
 #include <cmath>
 #include <cstring>
@@ -144,10 +145,16 @@ int main() {
     check(others, name + ": the target's weights and the routers untouched");
 
     check(draft_experts(d, with(dtype), true, &held) && draft_experts(d, with(dtype), true, &again),
-          name + ": an open's blocks");
+          name + ": an open's blocks (filled beside the open)");
+    held.join();  // what bind's Pass 2 does before it reads the blocks
+    again.join();
     bool same = held.bytes.size() == 3;
-    for (size_t i = 0; same && i < 3; ++i) same = held.bytes[i] == again.bytes[i];
-    check(same, name + ": the same bits each time (rows on several threads)");
+    for (size_t i = 0; same && i < 3; ++i) {
+      std::vector<uint8_t> serial(held.bytes[i].size());
+      requantize(*d.weights[3 + i].t, dtype, serial.data(), 1);
+      same = serial == held.bytes[i] && held.bytes[i] == again.bytes[i];
+    }
+    check(same, name + ": the same bits as the serial path, and each time (rows on several threads)");
     double err = 0, ref = 0;
     for (int w = 3; w < 6; ++w) {
       const flyx_tensor_view& v = *held.desc.weights[w].t;
@@ -178,6 +185,7 @@ int main() {
 
     // After bind the open releases the blocks (open_model): the views lose their data, keep their type and size,
     // and still fingerprint as the file's.
+    held.join();  // release reads no block while a fill writes one
     const uint64_t freed = held.release_blocks();
     bool released = freed == held.held_bytes;
     for (int w = 3; w < 6; ++w) {

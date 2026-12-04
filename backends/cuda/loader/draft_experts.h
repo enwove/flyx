@@ -10,11 +10,20 @@
 
 #include <cstdint>
 #include <memory>
+#include <stdexcept>
 #include <vector>
 
 #include "backends/cuda/backend.h"
 
 namespace flyx::cuda {
+
+struct RequantPool;  // draft_experts.cpp: one fill's rows and the threads that re-quantize them
+
+// The re-quantize's failure, rethrown by DraftExperts::join(): open_model reports it with the draft-only experts'
+// prefix, as the serial re-quantize did before the fill moved beside the open.
+struct DraftRequantError : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
 
 // While it lives, its views stand for the file's in the experts' fingerprints (hold_view_source): it must outlive
 // every fingerprint taken through them, which a model keeping it (flyx_bmodel::draft_experts) ensures.
@@ -30,6 +39,13 @@ struct DraftExperts {
   int dtype = 0;                            // the block type they hold
   int tensors = 0;
   uint64_t file_bytes = 0, held_bytes = 0;  // those tensors as stored and as held
+  // The fill draft_experts(fill=true) starts beside the open: joined before the blocks are read (bind's Pass 2), and
+  // by the destructor on every other path (a failed or cancelled open), so no thread outlives it.
+  std::shared_ptr<RequantPool> requant;
+  bool verbose = false;
+  // Waits for the fill, trims the file's pages it read, and rethrows its failure as DraftRequantError; a second call
+  // waits for nothing and rethrows the same failure.
+  void join();
   // After bind, which copied the blocks and reads none later: frees them and clears the views' data (a read would
   // fail as a missing payload, never read freed memory); the views and their fingerprints stay.  The bytes freed.
   uint64_t release_blocks();
@@ -57,8 +73,10 @@ void decode_row(int dtype, const uint8_t* row, size_t K, float* out);
 // row is rethrown here after every thread has joined.
 void requantize(const flyx_tensor_view& src, int dtype, uint8_t* out, size_t threads);
 
-// *out (a fresh one) for d under o when it has such weights (false: none, *out untouched).  fill: quantize them (an open);
-// without, the views only size them (an estimate: their data is still the file's and never read as the new type).
-bool draft_experts(const flyx_model_desc& d, const BackendOptions& o, bool fill, DraftExperts* out);
+// *out (a fresh one) for d under o when it has such weights (false: none, *out untouched).  fill: quantize them (an
+// open), on worker threads that run beside the open until join(); without, the views only size them (an estimate:
+// their data is still the file's and never read as the new type).  verbose: print the line the serial re-quantize
+// printed when the fill's last row is done.
+bool draft_experts(const flyx_model_desc& d, const BackendOptions& o, bool fill, DraftExperts* out, bool verbose = false);
 
 }  // namespace flyx::cuda

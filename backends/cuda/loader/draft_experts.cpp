@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <exception>
 #include <mutex>
@@ -11,6 +12,7 @@
 #include <thread>
 
 #include "backends/cuda/runtime/offload/expert_profile.h"
+#include "backends/cuda/runtime/row_pool.h"
 #include "backends/cuda/runtime/working_set.h"
 #include "ops/dtype/ggml.h"
 #include "ops/dtype/quantize.h"
@@ -31,6 +33,116 @@ bool ggml_blocks(int dtype) {
 double bits_of(int dtype) { return 8.0 * flyx_block_bytes(dtype) / flyx_block_values(dtype); }
 
 float f16(uint16_t bits) { return float(ops::ggml::half(bits)); }
+
+}  // namespace
+
+// One tensor's re-quantize: src's rows as blocks of dtype at out.
+struct RequantJob {
+  const flyx_tensor_view* src = nullptr;
+  int dtype = 0;
+  uint8_t* out = nullptr;
+  size_t rows = 0, per_row = 0, src_row = 0, row_bytes = 0;
+};
+
+RequantJob requant_job(const flyx_tensor_view& src, int dtype, uint8_t* out) {
+  if (!ops::quantize_supported(dtype)) throw std::invalid_argument("requantize: not a type quantize_block writes");
+  const size_t K = size_t(src.shape[2]);
+  const int per_src = flyx_block_values(src.dtype);
+  if (per_src <= 0 || K % size_t(per_src) || K % ops::kQuantBlockValues || !src.data)
+    throw std::invalid_argument("requantize: rows of a GGML block type, a multiple of 256 values each");
+  RequantJob job;
+  job.src = &src;
+  job.dtype = dtype;
+  job.out = out;
+  job.rows = size_t(src.shape[0]) * size_t(src.shape[1]);
+  job.per_row = K / ops::kQuantBlockValues;
+  job.row_bytes = job.per_row * size_t(flyx_block_bytes(dtype));
+  job.src_row = K / size_t(flyx_block_values(src.dtype)) * size_t(flyx_block_bytes(src.dtype));
+  return job;
+}
+
+// One fill's rows: every job's rows through one counter, so each row's blocks depend on its values alone and the bits
+// are the same on any number of threads.  A thread that fails stops the others at their next row and its exception is
+// rethrown after every thread has joined.
+struct RequantPool {
+  std::vector<RequantJob> jobs;
+  std::vector<size_t> first_row;  // job i's first row in the counter, then the total
+  std::atomic<size_t> next{0};
+  std::atomic<size_t> rows_done{0};
+  std::mutex failed_mu;
+  std::exception_ptr failed;
+  std::vector<std::thread> threads;
+  bool joined = false, trimmed = false;
+  // The line the serial re-quantize printed, when the fill's last row is done (verbose only): its time is the fill's,
+  // not bind's wait.
+  bool report = false;
+  int tensors = 0, dtype = 0;
+  uint64_t file_bytes = 0, held_bytes = 0;
+  double started = 0, ended = 0;  // load_clock() when the fill started and at its last row
+
+  ~RequantPool() { join_threads(); }
+  void join_threads() {
+    for (auto& t : threads)
+      if (t.joinable()) t.join();
+    threads.clear();
+    joined = true;
+  }
+  // The file's pages of the tensors it read leave this process's working set, once, after the last row (bind reads
+  // the new blocks, not these: runtime/working_set.h).
+  void trim_sources() {
+    if (trimmed) return;
+    trimmed = true;
+    for (const RequantJob& j : jobs) trim_mapped_pages(j.src->data, size_t(j.src->nbytes));
+  }
+  void report_line() {
+    std::fprintf(stderr,
+                 "flyx-cuda: draft-only experts: %d tensors, %.0f MiB as stored -> %.0f MiB as %s (%.2f s)\n", tensors,
+                 double(file_bytes) / (1 << 20), double(held_bytes) / (1 << 20),
+                 dtype == FLYX_DT_GGML_Q4_K ? "Q4_K" : "IQ4_XS", ended - started);
+  }
+  void run();
+};
+
+void RequantPool::run() {
+  try {
+    std::vector<float> x;
+    for (size_t i; (i = next.fetch_add(1)) < first_row.back();) {
+      const size_t j = size_t(std::upper_bound(first_row.begin(), first_row.end(), i) - first_row.begin()) - 1;
+      const RequantJob& job = jobs[j];
+      const size_t K = size_t(job.src->shape[2]), row = i - first_row[j];
+      if (x.size() < K) x.resize(K);
+      decode_row(job.src->dtype, static_cast<const uint8_t*>(job.src->data) + row * job.src_row, K, x.data());
+      for (size_t b = 0; b < job.per_row; ++b)
+        ops::quantize_block(job.dtype, x.data() + b * ops::kQuantBlockValues,
+                            job.out + row * job.row_bytes + b * size_t(flyx_block_bytes(job.dtype)));
+      if (rows_done.fetch_add(1, std::memory_order_relaxed) + 1 == first_row.back()) {
+        // This thread finished the last row: the fill's time is now (the open's thread may not join it for seconds).
+        std::lock_guard lock(failed_mu);
+        ended = load_clock();
+        if (report && !failed) report_line();
+      }
+    }
+  } catch (...) {
+    next.store(first_row.back());  // the others stop at their next row
+    std::lock_guard lock(failed_mu);
+    if (!failed) failed = std::current_exception();
+  }
+}
+
+namespace {
+
+// Starts `threads` workers; the calling thread runs rows too when `caller`.  A thread that fails to start leaves its
+// share to the others, and when none starts the calling thread runs them.
+void start_pool(RequantPool& p, size_t threads, bool caller) {
+  const size_t workers = caller ? (threads > 0 ? threads - 1 : 0) : threads;
+  try {
+    p.threads.reserve(workers);
+    for (size_t t = 0; t < workers; ++t) p.threads.emplace_back([&p] { p.run(); });
+  } catch (...) {
+    // No more threads (std::system_error under resource pressure): those started share the rest.
+  }
+  if (caller || p.threads.empty()) p.run();
+}
 
 }  // namespace
 
@@ -94,7 +206,30 @@ void decode_row(int dtype, const uint8_t* row, size_t K, float* out) {
 }
 
 DraftExperts::~DraftExperts() {
+  if (requant) {
+    requant->join_threads();  // no exception: a failed or cancelled open still waits for its threads
+    requant->trim_sources();
+  }
   for (int i = 0; i < tensors; ++i) hold_view_source(&views[size_t(i)], nullptr);
+}
+
+void DraftExperts::join() {
+  if (!requant) return;
+  const bool first = !requant->joined;
+  requant->join_threads();
+  if (first) {
+    requant->trim_sources();  // #203's trim: the fill read these pages, bind reads the new blocks
+    if (verbose && !requant->failed && requant->ended == 0) {  // a fill of no rows never reported
+      requant->ended = load_clock();
+      requant->report_line();
+    }
+  }
+  if (!requant->failed) return;
+  try {
+    std::rethrow_exception(requant->failed);
+  } catch (const std::exception& e) {
+    throw DraftRequantError(e.what());
+  }
 }
 
 uint64_t DraftExperts::release_blocks() {
@@ -108,42 +243,12 @@ uint64_t DraftExperts::release_blocks() {
 }
 
 void requantize(const flyx_tensor_view& src, int dtype, uint8_t* out, size_t threads) {
-  if (!ops::quantize_supported(dtype)) throw std::invalid_argument("requantize: not a type quantize_block writes");
-  const size_t rows = size_t(src.shape[0]) * size_t(src.shape[1]), K = size_t(src.shape[2]);
-  const int per_src = flyx_block_values(src.dtype);
-  if (per_src <= 0 || K % size_t(per_src) || K % ops::kQuantBlockValues || !src.data)
-    throw std::invalid_argument("requantize: rows of a GGML block type, a multiple of 256 values each");
-  const size_t per_row = K / ops::kQuantBlockValues, row_bytes = per_row * size_t(flyx_block_bytes(dtype));
-  const size_t src_row = K / size_t(flyx_block_values(src.dtype)) * size_t(flyx_block_bytes(src.dtype));
-  const auto* in = static_cast<const uint8_t*>(src.data);
-  std::atomic<size_t> next{0};
-  std::mutex failed_mu;
-  std::exception_ptr failed;
-  auto run = [&] {
-    try {
-      std::vector<float> x(K);
-      for (size_t r; (r = next.fetch_add(1)) < rows;) {
-        decode_row(src.dtype, in + r * src_row, K, x.data());
-        for (size_t b = 0; b < per_row; ++b)
-          ops::quantize_block(dtype, x.data() + b * ops::kQuantBlockValues,
-                              out + r * row_bytes + b * size_t(flyx_block_bytes(dtype)));
-      }
-    } catch (...) {
-      next.store(rows);  // the others stop at their next row
-      std::lock_guard lock(failed_mu);
-      if (!failed) failed = std::current_exception();
-    }
-  };
-  std::vector<std::thread> pool;
-  try {
-    pool.reserve(threads > 1 ? threads - 1 : 0);
-    for (size_t t = 1; t < threads; ++t) pool.emplace_back(run);
-  } catch (...) {
-    // No more threads (std::system_error under resource pressure): those started and this one share the rest.
-  }
-  run();
-  for (auto& th : pool) th.join();
-  if (failed) std::rethrow_exception(failed);
+  RequantPool p;
+  p.jobs.push_back(requant_job(src, dtype, out));
+  p.first_row = {0, p.jobs[0].rows};
+  start_pool(p, threads, true);
+  p.join_threads();
+  if (p.failed) std::rethrow_exception(p.failed);
 }
 
 int draft_expert_dtype(const flyx_model_desc& d, const BackendOptions& o) {
@@ -182,7 +287,7 @@ std::vector<int> draft_expert_weights(const flyx_model_desc& d, int dtype) {
   return out;
 }
 
-bool draft_experts(const flyx_model_desc& d, const BackendOptions& o, bool fill, DraftExperts* out) {
+bool draft_experts(const flyx_model_desc& d, const BackendOptions& o, bool fill, DraftExperts* out, bool verbose) {
   const int dtype = draft_expert_dtype(d, o);
   const std::vector<int> ws = draft_expert_weights(d, dtype);
   if (ws.empty()) return false;
@@ -192,6 +297,8 @@ bool draft_experts(const flyx_model_desc& d, const BackendOptions& o, bool fill,
   de.weights.assign(d.weights, d.weights + d.n_weights);
   de.views.resize(ws.size());  // sized once: weights[w].t points into it
   if (fill) de.bytes.resize(ws.size());
+  std::vector<RequantJob> jobs;
+  if (fill) jobs.reserve(ws.size());
   for (size_t i = 0; i < ws.size(); ++i) {
     const flyx_tensor_view& src = *d.weights[ws[i]].t;
     const size_t rows = size_t(src.shape[0]) * size_t(src.shape[1]), K = size_t(src.shape[2]);
@@ -208,9 +315,8 @@ bool draft_experts(const flyx_model_desc& d, const BackendOptions& o, bool fill,
     if (fill) {
       auto& held = de.bytes[i];
       held.resize(v.nbytes);
-      requantize(src, dtype, held.data(), std::max<size_t>(1, std::min<size_t>(std::thread::hardware_concurrency(), 32)));
-      trim_mapped_pages(src.data, size_t(src.nbytes));  // bind reads the new blocks, not these
       v.data = held.data();
+      jobs.push_back(requant_job(src, dtype, held.data()));  // every tensor checked before any thread starts
     }
     de.weights[size_t(ws[i])].t = &v;
     hold_view_source(&v, &src);
@@ -218,6 +324,23 @@ bool draft_experts(const flyx_model_desc& d, const BackendOptions& o, bool fill,
   }
   de.desc = d;
   de.desc.weights = de.weights.data();
+  if (fill) {
+    // The fill runs beside the open (DraftExperts::join waits before the blocks are read): the same rows, the same
+    // function, on the loader's own pool size.  No row's bits depend on how many threads run them.
+    de.verbose = verbose;
+    de.requant = std::make_shared<RequantPool>();
+    de.requant->jobs = std::move(jobs);
+    de.requant->first_row.assign(1, 0);
+    for (const RequantJob& j : de.requant->jobs)
+      de.requant->first_row.push_back(de.requant->first_row.back() + j.rows);
+    de.requant->report = verbose;
+    de.requant->tensors = de.tensors;
+    de.requant->dtype = dtype;
+    de.requant->file_bytes = de.file_bytes;
+    de.requant->held_bytes = de.held_bytes;
+    de.requant->started = load_clock();
+    start_pool(*de.requant, RowPool::default_threads(), false);
+  }
   return true;
 }
 
