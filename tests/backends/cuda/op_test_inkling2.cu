@@ -4050,10 +4050,12 @@ void test_inkling2_moe() {
     cudaFree(const_cast<float*>(w_gu.rs));
   }
 
-  // (c) Packed GGML block experts: MXFP4, Q2_0, Q4_K, Q6_K, Q8_0, IQ2_XXS, IQ2_S, IQ3_XXS, IQ4_NL (Q8 and a16h).
-  const int ggml_types[] = {FLYX_DT_GGML_MXFP4,  FLYX_DT_GGML_Q2_0,   FLYX_DT_GGML_Q4_K,
-                            FLYX_DT_GGML_Q6_K,   FLYX_DT_GGML_Q8_0,   FLYX_DT_GGML_IQ2_XXS,
-                            FLYX_DT_GGML_IQ2_S,  FLYX_DT_GGML_IQ3_XXS, FLYX_DT_GGML_IQ4_NL, FLYX_DT_GGML_IQ2_XS};
+  // (c) Packed GGML block experts: MXFP4, Q2_0, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0, IQ2_XXS, IQ2_S, IQ2_XS, IQ3_XXS, IQ3_S,
+  // IQ4_NL, IQ4_XS (Q8 and a16h).
+  const int ggml_types[] = {FLYX_DT_GGML_MXFP4,   FLYX_DT_GGML_Q2_0,  FLYX_DT_GGML_Q3_K,    FLYX_DT_GGML_Q4_K,
+                            FLYX_DT_GGML_Q5_K,    FLYX_DT_GGML_Q6_K,  FLYX_DT_GGML_Q8_0,    FLYX_DT_GGML_IQ2_XXS,
+                            FLYX_DT_GGML_IQ2_S,   FLYX_DT_GGML_IQ2_XS, FLYX_DT_GGML_IQ3_XXS, FLYX_DT_GGML_IQ3_S,
+                            FLYX_DT_GGML_IQ4_NL,  FLYX_DT_GGML_IQ4_XS};
   for (int dt : ggml_types) {
     const BlockType& bt = block_type(dt);
     const int k_blk = flyx_block_values(dt);
@@ -4130,7 +4132,10 @@ void test_inkling2_moe() {
     float* d_y_1 = dev<float>(size_t(HM));
     float* d_act_8 = dev<float>(size_t(8) * KM * IM);
     float* d_y_8 = dev<float>(size_t(8) * HM);
-    for (int gu_dt : {FLYX_DT_GGML_IQ3_XXS, FLYX_DT_GGML_Q4_K, FLYX_DT_GGML_Q8_0}) {
+    // IQ4_XS, Q5_K, Q6_K, IQ3_S and Q3_K: the 256-value blocks of the Qwen4-35B-A3B GGUFs' experts and those next to
+    // them, nine whole spans of K (no half span: their blocks fill a span each).
+    for (int gu_dt : {FLYX_DT_GGML_IQ3_XXS, FLYX_DT_GGML_Q4_K, FLYX_DT_GGML_Q8_0, FLYX_DT_GGML_IQ4_XS, FLYX_DT_GGML_Q5_K,
+                      FLYX_DT_GGML_Q6_K, FLYX_DT_GGML_IQ3_S, FLYX_DT_GGML_Q3_K}) {
       const BlockType& gbt = block_type(gu_dt);
       const int down_dt = gu_dt == FLYX_DT_GGML_Q8_0 ? gu_dt : FLYX_DT_GGML_IQ4_NL;
       const BlockType& dbt = block_type(down_dt);
@@ -4162,11 +4167,31 @@ void test_inkling2_moe() {
       const Vec act_mmq = down(d_act_m, size_t(RM) * KM * IM);
       TL.opt = &legacy_opts;
       moe_gate_up(dxm, HM, wgu, deim, RM, KM, IM, HM, beta, lb, true, d_act_m, IM, &sm, TL);
+      const Vec act_rounds = down(d_act_m, size_t(RM) * KM * IM);
+      // Each against float64 on the same 8-bit rows (the reference rounds them first), within the GGML block SiTU's
+      // tolerance (numerics.md: 1.5e-4 for high-scale random Q6_K).
+      {
+        Vec gu_f64(size_t(EM) * 2 * IM * HM), gu(size_t(2) * IM), want(size_t(RM) * KM * IM);
+        for (size_t idx = 0; idx < gu_f64.size(); ++idx) gu_f64[idx] = ops::ggml::value(gu_dt, graw.data(), idx);
+        for (int r = 0; r < RM; ++r) {
+          Vec xr(xm.begin() + ptrdiff_t(r) * HM, xm.begin() + ptrdiff_t(r + 1) * HM);
+          round_q8_inplace(xr.data(), HM);
+          for (int k = 0; k < KM; ++k) {
+            ops::linear_expert_f64(xr.data(), HM, gu_f64.data(), eim[size_t(r) * KM + k], 2 * IM, gu.data());
+            for (int i = 0; i < IM; ++i)
+              want[(size_t(r) * KM + k) * IM + i] = ops::situ(gu[size_t(i)], gu[size_t(IM + i)], beta, lb);
+          }
+        }
+        expect(std::string("moe multispan 2304x1152 gate|up moe_mmq against float64 ") + gbt.name, act_mmq, want,
+               1.5e-4);
+        expect(std::string("moe multispan 2304x1152 gate|up moe_mmq=0 against float64 ") + gbt.name, act_rounds, want,
+               1.5e-4);
+      }
       // The activations, not the down GEMM's sums, which cancel: a sequential sum over K's 72 groups and the 32
       // streams' tree differ by a few float32 steps on each (measured against float64: 2.1e-5 and 7.1e-6 of the
       // largest activation on IQ3_XXS, 2.8e-5 and 1.3e-5 on Q4_K).
-      expect(std::string("moe multispan 2304x1152 gate|up moe_mmq vs moe_mmq=0 ") + gbt.name, act_mmq,
-             down(d_act_m, size_t(RM) * KM * IM), 1e-4);
+      expect(std::string("moe multispan 2304x1152 gate|up moe_mmq vs moe_mmq=0 ") + gbt.name, act_mmq, act_rounds,
+             1e-4);
       moe_down(d_act_m, IM, wdn, deim, dewm, RM, KM, HM, IM, d_y_m, HM, false, &sm, TL);
       TL.opt = entry_opts;
       Vec ym = down(d_y_m, size_t(RM) * HM);
