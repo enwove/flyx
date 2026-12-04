@@ -4189,9 +4189,11 @@ void test_inkling2_moe() {
       }
       // The activations, not the down GEMM's sums, which cancel: a sequential sum over K's 72 groups and the 32
       // streams' tree differ by a few float32 steps on each (measured against float64: 2.1e-5 and 7.1e-6 of the
-      // largest activation on IQ3_XXS, 2.8e-5 and 1.3e-5 on Q4_K).
+      // largest activation on IQ3_XXS, 2.8e-5 and 1.3e-5 on Q4_K).  Q6_K's random int8 sub-scales give the largest
+      // raw dots (8.2e-5 and 4.3e-5 against float64, up to 1.8e-4 apart in the runs measured), so it gets twice its
+      // float64 tolerance, which both kernels meet above.
       expect(std::string("moe multispan 2304x1152 gate|up moe_mmq vs moe_mmq=0 ") + gbt.name, act_mmq, act_rounds,
-             1e-4);
+             gu_dt == FLYX_DT_GGML_Q6_K ? 3e-4 : 1e-4);
       moe_down(d_act_m, IM, wdn, deim, dewm, RM, KM, HM, IM, d_y_m, HM, false, &sm, TL);
       TL.opt = entry_opts;
       Vec ym = down(d_y_m, size_t(RM) * HM);
