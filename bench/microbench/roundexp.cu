@@ -342,7 +342,7 @@ void bench_roundexp(int argc, char** argv) {
                          static_cast<const uint4*>(fill + (size_t(v) % 64) * fill_words), fill_words, sink);
       if (part == 0) continue;
       if (staged_round) moe_stage_q8(x, kH, kH, R, sc, mins, st);
-      linear_f32(x, kH, RoundWeight{routers + size_t(v) * kE * kH, nullptr}, kE, kH, proj, kE, R, false, st);
+      linear_f32(x, kH, RoundWeight{routers + size_t(v) * kE * kH, nullptr}, kE, kH, proj, kE, R, false, launch);
       moe_route(proj, nullptr, R, kE, kTop, false, true, 1e-6f, 1.f, route_idx, route_w, launch);
       if (part == 1) continue;
       const int* ev = eidx + size_t(v) * P;

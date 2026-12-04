@@ -487,13 +487,13 @@ void test_compact_loop_control() {
   LoopGate compact{d_cur, d_msg, {nullptr, wd.compact}, {nullptr, wg.compact}, {nullptr, wf.compact}, out_compact};
   LoopGate batch = compact;
   batch.out += cur.size();
-  loop_control(&batch, 1, rows, H, rank, gate_compact + gate_size, 0);
+  loop_control(&batch, 1, rows, H, rank, gate_compact + gate_size, TL);
   for (int R : {1, 2, 3, 4, 5, 8, 16}) {
     const std::string at = " R=" + std::to_string(R);
-    loop_control(&full, 1, R, H, rank, gate_full, 0);
+    loop_control(&full, 1, R, H, rank, gate_full, TL);
     CK(cudaMemset(gate_compact, 0xff, R * loop_row_floats(rank) * sizeof(float)));
     CK(cudaMemset(out_compact, 0xff, size_t(R) * H * sizeof(float)));
-    loop_control(&compact, 1, R, H, rank, gate_compact, 0);
+    loop_control(&compact, 1, R, H, rank, gate_compact, TL);
     expect_device_bits("compact loop gate = f32" + at, gate_compact, gate_full, R * loop_row_floats(rank));
     expect_device_bits("compact loop apply = f32" + at, out_compact, out_full, size_t(R) * H);
     expect_device_bits("compact loop_control = 16-row prefix" + at, out_compact, batch.out, size_t(R) * H);
@@ -509,7 +509,7 @@ void test_compact_loop_control() {
   for (int c = 0; c < kLoopGates; ++c) mixed[c].out = out_compact + c * cur.size();
   CK(cudaMemset(gate_compact, 0xff, kLoopGates * gate_size * sizeof(float)));
   CK(cudaMemset(out_compact, 0xff, kLoopGates * cur.size() * sizeof(float)));
-  loop_control(mixed, kLoopGates, rows, H, rank, gate_compact, 0);
+  loop_control(mixed, kLoopGates, rows, H, rank, gate_compact, TL);
   for (int c = 0; c < kLoopGates; ++c) {
     const std::string at = " controller " + std::to_string(c);
     expect_device_bits("mixed loop gate = f32" + at, gate_compact + c * gate_size, gate_full, gate_size);
@@ -535,17 +535,17 @@ void test_compact_linear_f32() {
   float* full = dev<float>(want.size());
   float* compact = dev<float>(want.size());
   float* batch = dev<float>(want.size());
-  linear_f32(dx, K, {nullptr, w.compact}, N, K, batch, N, rows, false, 0);
+  linear_f32(dx, K, {nullptr, w.compact}, N, K, batch, N, rows, false, TL);
   for (int R : {1, 2, 3, 4, 5, 8, 16}) {
     const std::string at = " R=" + std::to_string(R);
     const size_t count = size_t(R) * N;
-    linear_f32(dx, K, {w.full}, N, K, full, N, R, false, 0);
-    linear_f32(dx, K, {nullptr, w.compact}, N, K, compact, N, R, false, 0);
+    linear_f32(dx, K, {w.full}, N, K, full, N, R, false, TL);
+    linear_f32(dx, K, {nullptr, w.compact}, N, K, compact, N, R, false, TL);
     expect_device_bits("compact linear_f32 = f32" + at, compact, full, count);
     expect_device_bits("compact linear_f32 = 16-row prefix" + at, compact, batch, count);
     expect("compact linear_f32" + at, down(compact, count), Vec(want.begin(), want.begin() + R * N), 2e-5);
-    linear_f32(dx, K, {w.full}, N, K, full, N, R, true, 0);
-    linear_f32(dx, K, {nullptr, w.compact}, N, K, compact, N, R, true, 0);
+    linear_f32(dx, K, {w.full}, N, K, full, N, R, true, TL);
+    linear_f32(dx, K, {nullptr, w.compact}, N, K, compact, N, R, true, TL);
     expect_device_bits("compact linear_f32 accumulate = f32" + at, compact, full, count);
   }
   cudaFree(dx);
@@ -580,7 +580,7 @@ void test_one_inexact_weight() {
   bf16* db = up_bf16(Vec(w.begin(), w.end()));
   float* out = dev<float>(1);
   const RoundWeight selected = compact ? RoundWeight{nullptr, db} : RoundWeight{dw};
-  linear_f32(dx, K, selected, 1, K, out, 1, 1, false, 0);
+  linear_f32(dx, K, selected, 1, K, out, 1, 1, false, TL);
   expect_device_bits("linear_f32 keeps the single non-bf16 weight", out, dw + K - 1, 1);
   cudaFree(dx);
   cudaFree(dw);
@@ -593,18 +593,93 @@ void test_one_inexact_weight() {
 // loop_control against ops::loop_control on float32 weights the reference reads as they are: one controller and
 // three in one launch, the real model's shape and sizes that fill no warp or block, a row alone and among others,
 // out beside cur and on it.
+namespace {
+
+// warp_sum's tree on the host: 32 lanes' values, each adding its xor partner 16, 8, 4, 2 and 1 lanes away in turn.
+float host_warp_sum(const float* lanes) {
+  float v[32], t[32];
+  std::copy_n(lanes, 32, v);
+  for (int o = 16; o > 0; o >>= 1) {
+    for (int l = 0; l < 32; ++l) t[l] = v[l] + v[l ^ o];
+    std::copy_n(t, 32, v);
+  }
+  return v[0];
+}
+
+// linear_f32's sums in float32 as its kernel orders them: an output a warp, lane l the chunks of eight values l,
+// l + 32, ... (or, where K is no multiple of 8, the values l, l + 32, ...) in order, then the warp's tree.
+std::vector<float> host_linear_f32(const std::vector<float>& x, const std::vector<float>& w, int R, int N, int K) {
+  std::vector<float> y(size_t(R) * N);
+  const bool vec8 = K % 8 == 0;
+  for (int r = 0; r < R; ++r)
+    for (int n = 0; n < N; ++n) {
+      float lanes[32];
+      for (int l = 0; l < 32; ++l) {
+        float acc = 0.f;
+        if (vec8) {
+          for (int k8 = l; k8 < K / 8; k8 += 32)
+            for (int e = 0; e < 8; ++e)
+              acc = std::fmaf(w[size_t(n) * K + 8 * k8 + e], x[size_t(r) * K + 8 * k8 + e], acc);
+        } else {
+          for (int k = l; k < K; k += 32) acc = std::fmaf(w[size_t(n) * K + k], x[size_t(r) * K + k], acc);
+        }
+        lanes[l] = acc;
+      }
+      y[size_t(r) * N + n] = host_warp_sum(lanes);
+    }
+  return y;
+}
+
+// The gate kernel's sums of one controller's row in float32 as it orders them (loop_control's scratch row:
+// loop_row_floats(rank) values): output o's two halves (the down row's cur half on cur, its msg half on msg), then
+// the rows' sums of squares; a sum is 128 threads' partials, thread t the chunks of eight values t, t + 128, ... (or,
+// where H is no multiple of 8, the values t, t + 128, ...) in order, each warp's tree, then (w0 + w2) + (w1 + w3).
+std::vector<float> host_loop_gate_row(const float* cur, const float* msg, const std::vector<float>& down, int H,
+                                      int rank) {
+  const bool vec8 = H % 8 == 0;
+  auto block = [&](const float* a, const float* b) {  // sum of a[i] b[i] in the block's order
+    float part[128];
+    for (int t = 0; t < 128; ++t) {
+      float acc = 0.f;
+      if (vec8) {
+        for (int i = t; i < H / 8; i += 128)
+          for (int e = 0; e < 8; ++e) acc = std::fmaf(a[8 * i + e], b[8 * i + e], acc);
+      } else {
+        for (int i = t; i < H; i += 128) acc = std::fmaf(a[i], b[i], acc);
+      }
+      part[t] = acc;
+    }
+    float w[4];
+    for (int q = 0; q < 4; ++q) w[q] = host_warp_sum(part + 32 * q);
+    return (w[0] + w[2]) + (w[1] + w[3]);
+  };
+  std::vector<float> row(loop_row_floats(rank));
+  for (int o = 0; o < rank; ++o) {
+    row[size_t(2 * o)] = block(down.data() + size_t(o) * 2 * H, cur);
+    row[size_t(2 * o + 1)] = block(down.data() + size_t(o) * 2 * H + H, msg);
+  }
+  row[size_t(2 * rank)] = block(cur, cur);
+  row[size_t(2 * rank + 1)] = block(msg, msg);
+  return row;
+}
+
+}  // namespace
+
 void test_inkling2_loop_control() {
   std::printf("inkling2 loop_control\n");
   struct Shape {
     int R, H, rank;
   };
-  for (const Shape sh : {Shape{9, 256, 64}, Shape{3, 2304, 64}, Shape{20, 200, 12}, Shape{1, 2304, 64}}) {
+  // (H = 4096: a thread's chunks past those it asks for at once; H = 30: no chunks of eight.)
+  for (const Shape sh : {Shape{9, 256, 64}, Shape{3, 2304, 64}, Shape{20, 200, 12}, Shape{1, 2304, 64},
+                         Shape{16, 2304, 64}, Shape{5, 4096, 16}, Shape{6, 30, 3}}) {
     const int R = sh.R, H = sh.H, rank = sh.rank, n = kLoopGates;
     seed("inkling2_loop_control", R, H, rank);
     const std::string at = " R=" + std::to_string(R) + " H=" + std::to_string(H) + " rank=" + std::to_string(rank);
     const size_t RH = size_t(R) * H;
     std::vector<Vec> cur(n), msg(n), want(n);
     std::vector<float*> d_cur(n), d_msg(n), d_down(n), d_gain(n), d_forget(n);
+    std::vector<std::vector<float>> f_down(n);
     float* d_out = dev<float>(size_t(n) * RH);
     float* d_gate = dev<float>(size_t(n) * R * loop_row_floats(rank));
     LoopGate gates[kLoopGates];
@@ -626,13 +701,14 @@ void test_inkling2_loop_control() {
       d_cur[size_t(c)] = up(cur[size_t(c)]);
       d_msg[size_t(c)] = up(msg[size_t(c)]);
       d_down[size_t(c)] = up_f(w_down);
+      f_down[size_t(c)] = w_down;
       d_gain[size_t(c)] = up_f(w_gain);
       d_forget[size_t(c)] = up_f(w_forget);
       gates[c] = {d_cur[size_t(c)], d_msg[size_t(c)], {d_down[size_t(c)]}, {d_gain[size_t(c)]}, {d_forget[size_t(c)]},
                   d_out + size_t(c) * RH};
     }
 
-    loop_control(gates, n, R, H, rank, d_gate, 0);
+    loop_control(gates, n, R, H, rank, d_gate, TL);
     std::vector<Vec> got(n);
     for (int c = 0; c < n; ++c) {
       got[size_t(c)] = down(d_out + size_t(c) * RH, RH);
@@ -640,12 +716,44 @@ void test_inkling2_loop_control() {
              2e-5);
     }
 
+    // The gate's sums, bit for bit the host's in the kernel's order: what every form of the kernel must give.
+    {
+      const Vec raw = down(d_gate, size_t(n) * R * loop_row_floats(rank));
+      for (int c = 0; c < n; ++c) {
+        std::vector<float> cur_f(RH), msg_f(RH);
+        for (size_t i = 0; i < RH; ++i) cur_f[i] = float(cur[size_t(c)][i]), msg_f[i] = float(msg[size_t(c)][i]);
+        Vec want_raw, got_raw;
+        for (int r = 0; r < R; ++r) {
+          const std::vector<float> row = host_loop_gate_row(cur_f.data() + size_t(r) * H, msg_f.data() + size_t(r) * H,
+                                                            f_down[size_t(c)], H, rank);
+          want_raw.insert(want_raw.end(), row.begin(), row.end());
+          const auto from = raw.begin() + ptrdiff_t((size_t(c) * R + r) * loop_row_floats(rank));
+          got_raw.insert(got_raw.end(), from, from + ptrdiff_t(loop_row_floats(rank)));
+        }
+        expect_bits("loop_control's gate sums = the host's in its order: controller " + std::to_string(c) + at, got_raw,
+                    want_raw);
+      }
+    }
+
+    // The kernels programmatic dependents, or not (pdl): the same bits.
+    {
+      KernelOptions o = opts(TL);
+      o.pdl = !o.pdl;
+      Launch L = TL;
+      L.opt = &o;
+      loop_control(gates, n, R, H, rank, d_gate, L);
+      for (int c = 0; c < n; ++c)
+        expect_bits(std::string("loop_control, ") + (o.pdl ? "dependents" : "ordinary launches") + ": controller " +
+                        std::to_string(c) + at,
+                    down(d_out + size_t(c) * RH, RH), got[size_t(c)]);
+    }
+
     // One controller a launch: the bits it has among three.
     float* d_one = dev<float>(RH);
     for (int c = 0; c < n; ++c) {
       LoopGate one = gates[c];
       one.out = d_one;
-      loop_control(&one, 1, R, H, rank, d_gate, 0);
+      loop_control(&one, 1, R, H, rank, d_gate, TL);
       expect_bits("loop_control alone = among three: controller " + std::to_string(c) + at, down(d_one, RH),
                   got[size_t(c)]);
     }
@@ -657,7 +765,7 @@ void test_inkling2_loop_control() {
       one.cur += size_t(rr) * H;
       one.msg += size_t(rr) * H;
       one.out = d_one;
-      loop_control(&one, 1, 1, H, rank, d_gate, 0);
+      loop_control(&one, 1, 1, H, rank, d_gate, TL);
       const Vec& all = got[1];
       expect_bits("loop_control a row alone = among " + std::to_string(R) + at, down(d_one, size_t(H)),
                   Vec(all.begin() + ptrdiff_t(rr) * H, all.begin() + ptrdiff_t(rr + 1) * H));
@@ -665,7 +773,7 @@ void test_inkling2_loop_control() {
 
     // out on its own cur (the three at once, each in place).
     for (int c = 0; c < n; ++c) gates[c].out = d_cur[size_t(c)];
-    loop_control(gates, n, R, H, rank, d_gate, 0);
+    loop_control(gates, n, R, H, rank, d_gate, TL);
     for (int c = 0; c < n; ++c)
       expect_bits("loop_control in place: controller " + std::to_string(c) + at, down(d_cur[size_t(c)], RH),
                   got[size_t(c)]);
@@ -744,8 +852,9 @@ void test_inkling2_linear_f32() {
   struct Shape {
     int R, N, K;
   };
-  for (const Shape sh : {Shape{1, 128, 2304}, Shape{8, 128, 2304}, Shape{20, 24, 2304}, Shape{5, 37, 100},
-                         Shape{33, 4, 64}}) {
+  // (K = 4096: a lane's chunks past those it asks for at once.)
+  for (const Shape sh : {Shape{1, 128, 2304}, Shape{8, 128, 2304}, Shape{16, 128, 2304}, Shape{20, 24, 2304},
+                         Shape{5, 37, 100}, Shape{33, 4, 64}, Shape{3, 9, 4096}}) {
     const int R = sh.R, N = sh.N, K = sh.K;
     seed("inkling2_linear_f32", R, N, K);
     const std::string at = " " + std::to_string(R) + "x" + std::to_string(N) + "x" + std::to_string(K);
@@ -761,13 +870,31 @@ void test_inkling2_linear_f32() {
     float* dw = up_f(w);
     const int ldy = N + 3;  // rows apart by more than their length
     float* dy = dev<float>(size_t(R) * ldy);
-    linear_f32(dx, K, {dw}, N, K, dy, ldy, R, false, 0);
+    linear_f32(dx, K, {dw}, N, K, dy, ldy, R, false, TL);
     const Vec all = down(dy, size_t(R) * ldy);
     Vec got(size_t(R) * N);
     for (int r = 0; r < R; ++r) std::copy_n(all.begin() + ptrdiff_t(r) * ldy, N, got.begin() + ptrdiff_t(r) * N);
     expect("linear_f32" + at, got, want, 2e-5);
+    {  // bit for bit the host's sums in the kernel's order: what every form of the kernel must give
+      std::vector<float> xf(x.size());
+      for (size_t i = 0; i < x.size(); ++i) xf[i] = float(x[i]);
+      const std::vector<float> host = host_linear_f32(xf, w, R, N, K);
+      expect_bits("linear_f32 = the host's sums in its order" + at, got, Vec(host.begin(), host.end()));
+      KernelOptions o = opts(TL);
+      o.pdl = !o.pdl;  // a programmatic dependent, or not: the same bits
+      Launch L = TL;
+      L.opt = &o;
+      linear_f32(dx, K, {dw}, N, K, dy, ldy, R, false, L);
+      const Vec other = down(dy, size_t(R) * ldy);
+      Vec got_other(size_t(R) * N);
+      for (int r = 0; r < R; ++r)
+        std::copy_n(other.begin() + ptrdiff_t(r) * ldy, N, got_other.begin() + ptrdiff_t(r) * N);
+      expect_bits(std::string("linear_f32 ") + (o.pdl ? "a programmatic dependent" : "an ordinary launch") + at,
+                  got_other, got);
+      linear_f32(dx, K, {dw}, N, K, dy, ldy, R, false, TL);  // (dy as the checks below take it)
+    }
 
-    linear_f32(dx, K, {dw}, N, K, dy, ldy, R, true, 0);  // y = y + y
+    linear_f32(dx, K, {dw}, N, K, dy, ldy, R, true, TL);  // y = y + y
     const Vec twice = down(dy, size_t(R) * ldy);
     Vec got2(size_t(R) * N), want2(size_t(R) * N);
     for (int r = 0; r < R; ++r)
@@ -779,7 +906,7 @@ void test_inkling2_linear_f32() {
 
     const int rr = R / 2;
     float* d1 = dev<float>(size_t(N));
-    linear_f32(dx + size_t(rr) * K, K, {dw}, N, K, d1, N, 1, false, 0);
+    linear_f32(dx + size_t(rr) * K, K, {dw}, N, K, d1, N, 1, false, TL);
     expect_bits("linear_f32 a row alone = among " + std::to_string(R) + at, down(d1, size_t(N)),
                 Vec(got.begin() + ptrdiff_t(rr) * N, got.begin() + ptrdiff_t(rr + 1) * N));
     cudaFree(dx);

@@ -2356,10 +2356,11 @@ struct RoundWeight {
 // rows in two launches (an attention block's q, k and v at once), with float32 inputs, weights and sums:
 //   gate = down . [rmsnorm(cur, 1e-6) | rmsnorm(msg, 1e-6)]            [rank]
 //   out  = cur - tanh(forget . gate) * cur + tanh(gain . gate) * msg   [H]
-// A gate output is a block of 256 threads, each its inputs 256 apart in order, then the block's tree (cur's half and
+// A gate output is a block's 128 threads, each its inputs 128 apart in order, then the block's tree (cur's half and
 // msg's half apart, each times its norm's scale); an output a warp, its lanes 32 of the rank apart, then their tree.
 // A row has the same bits whatever rows and controllers run with it.  out may be its own controller's cur; no
-// controller's out may be another's cur or msg.
+// controller's out may be another's cur or msg.  The two kernels are programmatic dependents of the kernels before
+// them where L's options say (pdl): they ask for their weights before they wait.
 constexpr int kLoopGates = 3;
 struct LoopGate {
   const float *cur = nullptr, *msg = nullptr;  // [rows][H]
@@ -2370,13 +2371,14 @@ struct LoopGate {
 // sums of squares.
 __host__ __device__ constexpr size_t loop_row_floats(int rank) { return 2 * size_t(rank) + 2; }
 // scratch: n * rows * loop_row_floats(rank) floats.
-void loop_control(const LoopGate* g, int n, int rows, int H, int rank, float* scratch, cudaStream_t st);
+void loop_control(const LoopGate* g, int n, int rows, int H, int rank, float* scratch, const Launch& L);
 // y[r][n] (+)= sum_k W[n][k] x[r][k] with the exact float32 values of W [N][K] (a sparse MoE's router, an
 // attention sink, a dynamic-tap projection, as rounds run them): an output a warp, its lanes 32 values of K apart in
 // order, then their tree; where N <= 128 an output 8 warps, each every 8th run of K, their trees summed in order.  A
-// row has the same bits whatever rows run with it.
+// row has the same bits whatever rows run with it.  A programmatic dependent of the kernel
+// before it where L's options say (pdl): it asks for its weights before it waits.
 void linear_f32(const float* x, int ldx, RoundWeight W, int N, int K, float* y, int ldy, int rows, bool accumulate,
-                cudaStream_t st);
+                const Launch& L);
 // A prefill pass's float32 linear of any N (the routers of up to 128 experts moe_route_pass takes, and theirs with
 // fusion=0): ops::linear on W as linear_f32 reads it, a row's bits the same in a pass of any length (numerics.md K), not
 // linear_f32's.

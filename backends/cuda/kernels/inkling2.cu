@@ -631,6 +631,10 @@ __global__ void __launch_bounds__(512, 2)
 // A matrix with exact bf16 values needs only its high words. Many small blocks each read their share at once.
 // A block takes NR rows (1, 2 or 4: a template, avoiding NR=8 register spills on multi-row rounds while reading
 // weights once per tile of rows). Rows past the last repeat it and are not written.
+// A thread asks for the weights of several of its chunks at once and takes them in order (Weights8), so its sums wait
+// for one round trip to memory, not for one a chunk: the sums and their order are those of a load a chunk.  The
+// weights are no kernel's output: a kernel launched as a programmatic dependent (loop_control, linear_f32) asks for
+// them before it waits for the kernel before it.
 struct LoopGates {
   LoopGate g[kLoopGates];
 };
@@ -648,6 +652,31 @@ __device__ __forceinline__ void load_w8(const float* w, int idx8, float (&out)[8
   out[4] = b.x; out[5] = b.y; out[6] = b.z; out[7] = b.w;
 }
 
+// Eight contiguous values of a bf16 or float32 weight row as they lie in memory (aligned 16B), widened where they are
+// summed.
+template <class W>
+struct Weights8;
+template <>
+struct Weights8<bf16> {
+  uint4 raw;
+  __device__ __forceinline__ void load(const bf16* w, int idx8) {
+    raw = __ldg(reinterpret_cast<const uint4*>(w) + idx8);
+  }
+  __device__ __forceinline__ void widen(float (&out)[8]) const { unpack8(raw, out); }
+};
+template <>
+struct Weights8<float> {
+  float4 a, b;
+  __device__ __forceinline__ void load(const float* w, int idx8) {
+    a = __ldg(reinterpret_cast<const float4*>(w) + 2 * idx8);
+    b = __ldg(reinterpret_cast<const float4*>(w) + 2 * idx8 + 1);
+  }
+  __device__ __forceinline__ void widen(float (&out)[8]) const {
+    out[0] = a.x; out[1] = a.y; out[2] = a.z; out[3] = a.w;
+    out[4] = b.x; out[5] = b.y; out[6] = b.z; out[7] = b.w;
+  }
+};
+
 // A controller owns a grid plane, so the choice of width is uniform across a block and made outside the dot product.
 template <typename Dot>
 __device__ __forceinline__ void with_weight_row(RoundWeight w, size_t offset, Dot dot) {
@@ -655,39 +684,76 @@ __device__ __forceinline__ void with_weight_row(RoundWeight w, size_t offset, Do
   else dot(w.f32 + offset);
 }
 
-// A block: NO outputs (1 or 2) of one controller's down projection for NR rows, 128 threads (4 warps).
-// When H % 8 == 0 (and pointers are aligned), each thread loads 8 weights and 8 activations at once (uint4 / 2x float4)
-// in identical order for bf16 and f32 weights, then reduces across 4 warps in one barrier.
-// Blocks of output 0 also sum the rows' squares for cur and msg norms (raw[2 rank], raw[2 rank + 1]).
-template <int NR, int NO>
-__global__ void __launch_bounds__(kLoopGateThreads) k_loop_gate(LoopGates G, int H, int rank, int rows, float* raw) {
-  pdl_trigger();
+// The launch's controller c, its members picked in registers: an index into the kernel's by-value argument would have
+// every thread copy the controllers to its stack first.
+__device__ __forceinline__ LoopGate loop_gate_of(const LoopGates& G, int c) {
+  static_assert(kLoopGates == 3);
+  LoopGate g = G.g[0];
+  if (c == 1) g = G.g[1];
+  if (c == 2) g = G.g[2];
+  return g;
+}
+
+// A block: NO outputs (1 or 2) of one controller's down projection for NR rows, 128 threads (4 warps), each thread
+// its inputs 128 apart in order, then the block's tree.  The rows' squares for cur's and msg's norms (raw[2 rank],
+// raw[2 rank + 1]) are summed by the blocks of output 0 in the same pass, in the same order.
+// When H % 8 == 0 (and pointers are aligned), a thread takes 8 weights and 8 activations at a time (uint4 / 2x float4)
+// in identical order for bf16 and f32 weights, the weights of kLoopGateAhead of its chunks asked for at once.
+constexpr int kLoopGateAhead = 3;  // Inkling-2-Mini's H = 2304: a thread's 2 or 3 chunks of 8
+template <int NR, int NO, class W>
+__device__ __forceinline__ void loop_gate_block(const LoopGate& g, const W* wbase, bool vec8, int H, int rank,
+                                                int rows, float* raw, int c) {
   constexpr int kWarps = kLoopGateThreads / 32;
-  const int o0 = blockIdx.x * NO, r0 = blockIdx.y * NR, c = blockIdx.z, tid = threadIdx.x;
-  const int lane = tid & 31, warp = tid >> 5;
+  const int o0 = blockIdx.x * NO, r0 = blockIdx.y * NR, tid = threadIdx.x;
+  const int lane = tid & 31, warp = tid >> 5, H8 = H >> 3;
+  Weights8<W> wc[NO][kLoopGateAhead], wm[NO][kLoopGateAhead];
+  if (vec8) {
+#pragma unroll
+    for (int k = 0; k < kLoopGateAhead; ++k) {
+      const int i = tid + k * kLoopGateThreads;
+#pragma unroll
+      for (int p = 0; p < NO; ++p) {
+        if (i >= H8 || o0 + p >= rank) continue;
+        const W* wr = wbase + size_t(o0 + p) * size_t(2 * H);
+        wc[p][k].load(wr, i);
+        wm[p][k].load(wr + H, i);
+      }
+    }
+  }
+  pdl_wait();  // cur and msg: the kernels before
   const float *cur[NR], *msg[NR];
-  float acc[NO][2 * NR];
+  float acc[NO][2 * NR], ss[2 * NR];
 #pragma unroll
   for (int j = 0; j < NR; ++j) {
     const int r = min(r0 + j, rows - 1);
-    cur[j] = G.g[c].cur + size_t(r) * H;
-    msg[j] = G.g[c].msg + size_t(r) * H;
+    cur[j] = g.cur + size_t(r) * H;
+    msg[j] = g.msg + size_t(r) * H;
+    ss[2 * j] = ss[2 * j + 1] = 0.f;
   }
 #pragma unroll
   for (int p = 0; p < NO; ++p)
 #pragma unroll
     for (int j = 0; j < 2 * NR; ++j) acc[p][j] = 0.f;
 
-  const bool vec8 =
-      (H & 7) == 0 &&
-      ((G.g[c].down.b16 ? (reinterpret_cast<uintptr_t>(G.g[c].down.b16) & 15u)
-                        : (reinterpret_cast<uintptr_t>(G.g[c].down.f32) & 15u)) == 0) &&
-      (reinterpret_cast<uintptr_t>(G.g[c].cur) & 15u) == 0 && (reinterpret_cast<uintptr_t>(G.g[c].msg) & 15u) == 0;
-
-  with_weight_row(G.g[c].down, 0, [&](const auto* wbase) {
-    if (vec8) {
-      const int H8 = H >> 3;
-      for (int i = tid; i < H8; i += kLoopGateThreads) {
+  if (vec8) {
+    for (int k0 = 0; tid + k0 * kLoopGateThreads < H8; k0 += kLoopGateAhead) {
+      if (k0) {  // (a wider model's further chunks)
+#pragma unroll
+        for (int k = 0; k < kLoopGateAhead; ++k) {
+          const int i = tid + (k0 + k) * kLoopGateThreads;
+#pragma unroll
+          for (int p = 0; p < NO; ++p) {
+            if (i >= H8 || o0 + p >= rank) continue;
+            const W* wr = wbase + size_t(o0 + p) * size_t(2 * H);
+            wc[p][k].load(wr, i);
+            wm[p][k].load(wr + H, i);
+          }
+        }
+      }
+#pragma unroll
+      for (int k = 0; k < kLoopGateAhead; ++k) {
+        const int i = tid + (k0 + k) * kLoopGateThreads;
+        if (i >= H8) continue;
         float xc[NR][8], xm[NR][8];
 #pragma unroll
         for (int j = 0; j < NR; ++j) {
@@ -702,45 +768,62 @@ __global__ void __launch_bounds__(kLoopGateThreads) k_loop_gate(LoopGates G, int
         }
 #pragma unroll
         for (int p = 0; p < NO; ++p) {
-          const int o = o0 + p;
-          if (o >= rank) continue;
-          const auto* wr = wbase + size_t(o) * size_t(2 * H);
-          float wc[8], wm[8];
-          load_w8(wr, i, wc);
-          load_w8(wr + H, i, wm);
+          if (o0 + p >= rank) continue;
+          float wcv[8], wmv[8];
+          wc[p][k].widen(wcv);
+          wm[p][k].widen(wmv);
 #pragma unroll
           for (int j = 0; j < NR; ++j) {
             float a0 = acc[p][2 * j], a1 = acc[p][2 * j + 1];
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
-              a0 = __fmaf_rn(wc[e], xc[j][e], a0);
-              a1 = __fmaf_rn(wm[e], xm[j][e], a1);
+              a0 = __fmaf_rn(wcv[e], xc[j][e], a0);
+              a1 = __fmaf_rn(wmv[e], xm[j][e], a1);
             }
             acc[p][2 * j] = a0;
             acc[p][2 * j + 1] = a1;
           }
         }
-      }
-    } else {
-      for (int i = tid; i < H; i += kLoopGateThreads) {
-        float xc[NR], xm[NR];
-#pragma unroll
-        for (int j = 0; j < NR; ++j) xc[j] = cur[j][i], xm[j] = msg[j][i];
-#pragma unroll
-        for (int p = 0; p < NO; ++p) {
-          const int o = o0 + p;
-          if (o >= rank) continue;
-          const auto* wr = wbase + size_t(o) * size_t(2 * H);
-          const float wc = in_value(wr + i), wm = in_value(wr + H + i);
+        if (o0 == 0) {
 #pragma unroll
           for (int j = 0; j < NR; ++j) {
-            acc[p][2 * j] = __fmaf_rn(wc, xc[j], acc[p][2 * j]);
-            acc[p][2 * j + 1] = __fmaf_rn(wm, xm[j], acc[p][2 * j + 1]);
+            float a0 = ss[2 * j], a1 = ss[2 * j + 1];
+#pragma unroll
+            for (int e = 0; e < 8; ++e) a0 = __fmaf_rn(xc[j][e], xc[j][e], a0);
+#pragma unroll
+            for (int e = 0; e < 8; ++e) a1 = __fmaf_rn(xm[j][e], xm[j][e], a1);
+            ss[2 * j] = a0;
+            ss[2 * j + 1] = a1;
           }
         }
       }
     }
-  });
+  } else {
+    for (int i = tid; i < H; i += kLoopGateThreads) {
+      float xc[NR], xm[NR];
+#pragma unroll
+      for (int j = 0; j < NR; ++j) xc[j] = cur[j][i], xm[j] = msg[j][i];
+#pragma unroll
+      for (int p = 0; p < NO; ++p) {
+        const int o = o0 + p;
+        if (o >= rank) continue;
+        const W* wr = wbase + size_t(o) * size_t(2 * H);
+        const float wcv = in_value(wr + i), wmv = in_value(wr + H + i);
+#pragma unroll
+        for (int j = 0; j < NR; ++j) {
+          acc[p][2 * j] = __fmaf_rn(wcv, xc[j], acc[p][2 * j]);
+          acc[p][2 * j + 1] = __fmaf_rn(wmv, xm[j], acc[p][2 * j + 1]);
+        }
+      }
+      if (o0 == 0) {
+#pragma unroll
+        for (int j = 0; j < NR; ++j) {
+          ss[2 * j] = __fmaf_rn(xc[j], xc[j], ss[2 * j]);
+          ss[2 * j + 1] = __fmaf_rn(xm[j], xm[j], ss[2 * j + 1]);
+        }
+      }
+    }
+  }
 
   __shared__ float sh[NO * 2 * NR][kWarps];
 #pragma unroll
@@ -761,41 +844,6 @@ __global__ void __launch_bounds__(kLoopGateThreads) k_loop_gate(LoopGates G, int
   }
   if (o0 != 0) return;
 
-  float ss[2 * NR];
-#pragma unroll
-  for (int j = 0; j < 2 * NR; ++j) ss[j] = 0.f;
-  if (vec8) {
-    const int H8 = H >> 3;
-    for (int i = tid; i < H8; i += kLoopGateThreads) {
-#pragma unroll
-      for (int j = 0; j < NR; ++j) {
-        const float4 c0 = reinterpret_cast<const float4*>(cur[j])[2 * i];
-        const float4 c1 = reinterpret_cast<const float4*>(cur[j])[2 * i + 1];
-        const float4 m0 = reinterpret_cast<const float4*>(msg[j])[2 * i];
-        const float4 m1 = reinterpret_cast<const float4*>(msg[j])[2 * i + 1];
-        float a0 = ss[2 * j], a1 = ss[2 * j + 1];
-        a0 = __fmaf_rn(c0.x, c0.x, a0); a0 = __fmaf_rn(c0.y, c0.y, a0);
-        a0 = __fmaf_rn(c0.z, c0.z, a0); a0 = __fmaf_rn(c0.w, c0.w, a0);
-        a0 = __fmaf_rn(c1.x, c1.x, a0); a0 = __fmaf_rn(c1.y, c1.y, a0);
-        a0 = __fmaf_rn(c1.z, c1.z, a0); a0 = __fmaf_rn(c1.w, c1.w, a0);
-        a1 = __fmaf_rn(m0.x, m0.x, a1); a1 = __fmaf_rn(m0.y, m0.y, a1);
-        a1 = __fmaf_rn(m0.z, m0.z, a1); a1 = __fmaf_rn(m0.w, m0.w, a1);
-        a1 = __fmaf_rn(m1.x, m1.x, a1); a1 = __fmaf_rn(m1.y, m1.y, a1);
-        a1 = __fmaf_rn(m1.z, m1.z, a1); a1 = __fmaf_rn(m1.w, m1.w, a1);
-        ss[2 * j] = a0;
-        ss[2 * j + 1] = a1;
-      }
-    }
-  } else {
-    for (int i = tid; i < H; i += kLoopGateThreads) {
-#pragma unroll
-      for (int j = 0; j < NR; ++j) {
-        const float a = cur[j][i], b = msg[j][i];
-        ss[2 * j] = __fmaf_rn(a, a, ss[2 * j]);
-        ss[2 * j + 1] = __fmaf_rn(b, b, ss[2 * j + 1]);
-      }
-    }
-  }
   __syncthreads();  // finish reading sh above before reusing it for norms
 #pragma unroll
   for (int j = 0; j < 2 * NR; ++j) {
@@ -809,15 +857,44 @@ __global__ void __launch_bounds__(kLoopGateThreads) k_loop_gate(LoopGates G, int
   }
 }
 
+template <int NR, int NO>
+__global__ void __launch_bounds__(kLoopGateThreads) k_loop_gate(LoopGates G, int H, int rank, int rows, float* raw) {
+  pdl_trigger();
+  const int c = blockIdx.z;
+  const LoopGate g = loop_gate_of(G, c);
+  const bool vec8 =
+      (H & 7) == 0 &&
+      ((g.down.b16 ? reinterpret_cast<uintptr_t>(g.down.b16) : reinterpret_cast<uintptr_t>(g.down.f32)) & 15u) == 0 &&
+      (reinterpret_cast<uintptr_t>(g.cur) & 15u) == 0 && (reinterpret_cast<uintptr_t>(g.msg) & 15u) == 0;
+  if (g.down.b16) loop_gate_block<NR, NO>(g, g.down.b16, vec8, H, rank, rows, raw, c);
+  else loop_gate_block<NR, NO>(g, g.down.f32, vec8, H, rank, rows, raw, c);
+}
+
 // Fast path for rank % 8 == 0 && rank <= 128 (Inkling-2 rank = 64): precompute normalized gates s_gi[NR][rank] once
 // per block in shared memory (only 2*NR rsqrtf calls per block), then 8 lanes per output channel h (32 channels per
-// 256-thread block) read 8 weights per lane (uint4 for bf16 / 2x float4 for f32) in identical order.
-template <int NR>
-__global__ void __launch_bounds__(kLoopApplyBlock)
-    k_loop_apply_vec8(LoopGates G, int H, int rank, int rows, const float* raw) {
-  pdl_trigger();
+// 256-thread block) read 8 weights per lane (uint4 for bf16 / 2x float4 for f32) in identical order: a lane's one or
+// two chunks of each weight row, asked for before the wait.
+constexpr int kLoopApplyAhead = 2;  // rank <= 128: 16 chunks of 8, a lane every eighth
+template <int NR, class WG, class WF>
+__device__ __forceinline__ void loop_apply_block(const LoopGate& g, const WG* gain, const WF* forget, int H, int rank,
+                                                 int rows, const float* raw, int c) {
   const int tid = threadIdx.x;
-  const int r0 = blockIdx.y * NR, c = blockIdx.z;
+  const int r0 = blockIdx.y * NR;
+  const int sub = tid & 7;
+  const int h = blockIdx.x * (kLoopApplyBlock / 8) + (tid >> 3);
+  const int chunks = rank >> 3;
+  Weights8<WG> wg[kLoopApplyAhead];
+  Weights8<WF> wf[kLoopApplyAhead];
+  if (h < H) {
+#pragma unroll
+    for (int u = 0; u < kLoopApplyAhead; ++u) {
+      const int ch = sub + 8 * u;
+      if (ch >= chunks) continue;
+      wg[u].load(gain + size_t(h) * rank, ch);
+      wf[u].load(forget + size_t(h) * rank, ch);
+    }
+  }
+  pdl_wait();  // raw: the gate's kernel; cur and msg: the kernels before it
   const size_t stride = loop_row_floats(rank);
   __shared__ float s_inv[2 * NR];
   __shared__ float s_gi[NR][128];
@@ -834,50 +911,60 @@ __global__ void __launch_bounds__(kLoopApplyBlock)
   }
   __syncthreads();
 
-  const int sub = tid & 7;
-  const int h = blockIdx.x * (kLoopApplyBlock / 8) + (tid >> 3);
   if (h >= H) return;
-  const int chunks = rank >> 3;
-  const size_t offset = size_t(h) * rank;
   float gn[NR], fg[NR];
 #pragma unroll
   for (int j = 0; j < NR; ++j) gn[j] = fg[j] = 0.f;
-  with_weight_row(G.g[c].gain, offset, [&](const auto* gain) {
-    with_weight_row(G.g[c].forget, offset, [&](const auto* forget) {
-      for (int ch = sub; ch < chunks; ch += 8) {
-        float wg[8], wf[8];
-        load_w8(gain, ch, wg);
-        load_w8(forget, ch, wf);
-        const int k0 = ch * 8;
 #pragma unroll
-        for (int j = 0; j < NR; ++j) {
-          const float* gp = s_gi[j] + k0;
-          float g = gn[j], f = fg[j];
+  for (int u = 0; u < kLoopApplyAhead; ++u) {
+    const int ch = sub + 8 * u;
+    if (ch >= chunks) continue;
+    float wgv[8], wfv[8];
+    wg[u].widen(wgv);
+    wf[u].widen(wfv);
+    const int k0 = ch * 8;
 #pragma unroll
-          for (int e = 0; e < 8; ++e) {
-            g = __fmaf_rn(wg[e], gp[e], g);
-            f = __fmaf_rn(wf[e], gp[e], f);
-          }
-          gn[j] = g;
-          fg[j] = f;
-        }
+    for (int j = 0; j < NR; ++j) {
+      const float* gp = s_gi[j] + k0;
+      float gg = gn[j], f = fg[j];
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        gg = __fmaf_rn(wgv[e], gp[e], gg);
+        f = __fmaf_rn(wfv[e], gp[e], f);
       }
-    });
-  });
+      gn[j] = gg;
+      fg[j] = f;
+    }
+  }
 #pragma unroll
   for (int j = 0; j < NR; ++j) {
-    float g = gn[j], f = fg[j];
-    g += __shfl_xor_sync(0xffffffffu, g, 4);
-    g += __shfl_xor_sync(0xffffffffu, g, 2);
-    g += __shfl_xor_sync(0xffffffffu, g, 1);
+    float gg = gn[j], f = fg[j];
+    gg += __shfl_xor_sync(0xffffffffu, gg, 4);
+    gg += __shfl_xor_sync(0xffffffffu, gg, 2);
+    gg += __shfl_xor_sync(0xffffffffu, gg, 1);
     f += __shfl_xor_sync(0xffffffffu, f, 4);
     f += __shfl_xor_sync(0xffffffffu, f, 2);
     f += __shfl_xor_sync(0xffffffffu, f, 1);
     if (sub == 0 && r0 + j < rows) {
       const size_t at = (size_t(r0) + j) * H + h;
-      const float cv = G.g[c].cur[at], mv = G.g[c].msg[at];
-      G.g[c].out[at] = __fmaf_rn(tanhf(g), mv, __fmaf_rn(-tanhf(f), cv, cv));
+      const float cv = g.cur[at], mv = g.msg[at];
+      g.out[at] = __fmaf_rn(tanhf(gg), mv, __fmaf_rn(-tanhf(f), cv, cv));
     }
+  }
+}
+
+template <int NR>
+__global__ void __launch_bounds__(kLoopApplyBlock)
+    k_loop_apply_vec8(LoopGates G, int H, int rank, int rows, const float* raw) {
+  pdl_trigger();
+  const int c = blockIdx.z;
+  const LoopGate g = loop_gate_of(G, c);
+  if (g.gain.b16) {
+    if (g.forget.b16) loop_apply_block<NR>(g, g.gain.b16, g.forget.b16, H, rank, rows, raw, c);
+    else loop_apply_block<NR>(g, g.gain.b16, g.forget.f32, H, rank, rows, raw, c);
+  } else {
+    if (g.forget.b16) loop_apply_block<NR>(g, g.gain.f32, g.forget.b16, H, rank, rows, raw, c);
+    else loop_apply_block<NR>(g, g.gain.f32, g.forget.f32, H, rank, rows, raw, c);
   }
 }
 
@@ -886,8 +973,10 @@ template <int NR>
 __global__ void __launch_bounds__(kLoopApplyBlock)
     k_loop_apply(LoopGates G, int H, int rank, int rows, const float* raw) {
   pdl_trigger();
+  pdl_wait();  // raw: the gate's kernel; cur and msg: the kernels before it
   const int tid = threadIdx.x, lane = tid & 31, h = blockIdx.x * (kLoopApplyBlock / 32) + (tid >> 5);
   const int r0 = blockIdx.y * NR, c = blockIdx.z;
+  const LoopGate g = loop_gate_of(G, c);
   const size_t stride = loop_row_floats(rank);
   __shared__ float s_inv[2 * NR];
   if (tid < 2 * NR) {
@@ -905,8 +994,8 @@ __global__ void __launch_bounds__(kLoopApplyBlock)
     gn[j] = fg[j] = 0.f;
   }
   const size_t offset = size_t(h) * rank;
-  with_weight_row(G.g[c].gain, offset, [&](const auto* gain) {
-    with_weight_row(G.g[c].forget, offset, [&](const auto* forget) {
+  with_weight_row(g.gain, offset, [&](const auto* gain) {
+    with_weight_row(g.forget, offset, [&](const auto* forget) {
       for (int i = lane; i < rank; i += 32) {
         const float wg = in_value(gain + i), wf = in_value(forget + i);
 #pragma unroll
@@ -920,25 +1009,38 @@ __global__ void __launch_bounds__(kLoopApplyBlock)
   });
 #pragma unroll
   for (int j = 0; j < NR; ++j) {
-    const float g = warp_sum(gn[j]), f = warp_sum(fg[j]);
+    const float gv = warp_sum(gn[j]), f = warp_sum(fg[j]);
     if (lane == 0 && r0 + j < rows) {
       const size_t at = (size_t(r0) + j) * H + h;
-      const float cv = G.g[c].cur[at], mv = G.g[c].msg[at];
-      G.g[c].out[at] = __fmaf_rn(tanhf(g), mv, __fmaf_rn(-tanhf(f), cv, cv));
+      const float cv = g.cur[at], mv = g.msg[at];
+      g.out[at] = __fmaf_rn(tanhf(gv), mv, __fmaf_rn(-tanhf(f), cv, cv));
     }
   }
 }
 
-// A warp: one output for NR rows; vectorized 8-element chunks when K % 8 == 0 and aligned (identical order for bf16/f32).
+// A warp: one output for NR rows; vectorized 8-element chunks when K % 8 == 0 and aligned (identical order for
+// bf16/f32): a lane's chunks lane, lane + 32, ... in order, the weights of kLinearAhead of them asked for at once
+// (before the wait) and the rows' chunks two ahead of the sums that take them.
+constexpr int kLinearAhead = 10;  // even (the rows' two slots); Inkling-2-Mini's K = 2304: a lane's 9 chunks
 template <int NR, typename Weight>
 __global__ void __launch_bounds__(kLoopLinearBlock)
     k_linear_f32(const float* x, int ldx, const Weight* __restrict__ W, int N, int K, float* y, int ldy, int rows,
                  int accumulate) {
   pdl_trigger();
   const int lane = threadIdx.x & 31, n = blockIdx.x * (kLoopLinearBlock / 32) + (threadIdx.x >> 5);
-  const int r0 = blockIdx.y * NR;
+  const int r0 = blockIdx.y * NR, K8 = K >> 3;
+  const bool vec8 =
+      (K & 7) == 0 && (ldx & 3) == 0 && (reinterpret_cast<uintptr_t>(W) & 15u) == 0 &&
+      (reinterpret_cast<uintptr_t>(x) & 15u) == 0;
+  const Weight* w = W + size_t(n < N ? n : 0) * K;
+  Weights8<Weight> wq[kLinearAhead];
+  if (vec8 && n < N) {
+#pragma unroll
+    for (int c = 0; c < kLinearAhead; ++c)
+      if (lane + 32 * c < K8) wq[c].load(w, lane + 32 * c);
+  }
+  pdl_wait();  // x: the kernel before
   if (n >= N) return;
-  const Weight* w = W + size_t(n) * K;
   const float* xr[NR];
   float acc[NR];
 #pragma unroll
@@ -946,24 +1048,53 @@ __global__ void __launch_bounds__(kLoopLinearBlock)
     xr[j] = x + size_t(min(r0 + j, rows - 1)) * ldx;
     acc[j] = 0.f;
   }
-  const bool vec8 =
-      (K & 7) == 0 && (ldx & 3) == 0 && (reinterpret_cast<uintptr_t>(W) & 15u) == 0 &&
-      (reinterpret_cast<uintptr_t>(x) & 15u) == 0;
   if (vec8) {
-    const int K8 = K >> 3;
-    for (int k = lane; k < K8; k += 32) {
-      float wv[8];
-      load_w8(w, k, wv);
+    float4 xq[2][NR][2];  // the rows' chunks in flight: the chunk about to be summed and the one after it
+#pragma unroll
+    for (int c = 0; c < 2; ++c) {
+      const int k = lane + 32 * c;
+      if (k >= K8) continue;
 #pragma unroll
       for (int j = 0; j < NR; ++j) {
-        const float4 x0 = reinterpret_cast<const float4*>(xr[j])[2 * k];
-        const float4 x1 = reinterpret_cast<const float4*>(xr[j])[2 * k + 1];
-        float a = acc[j];
-        a = __fmaf_rn(wv[0], x0.x, a); a = __fmaf_rn(wv[1], x0.y, a);
-        a = __fmaf_rn(wv[2], x0.z, a); a = __fmaf_rn(wv[3], x0.w, a);
-        a = __fmaf_rn(wv[4], x1.x, a); a = __fmaf_rn(wv[5], x1.y, a);
-        a = __fmaf_rn(wv[6], x1.z, a); a = __fmaf_rn(wv[7], x1.w, a);
-        acc[j] = a;
+        xq[c][j][0] = reinterpret_cast<const float4*>(xr[j])[2 * k];
+        xq[c][j][1] = reinterpret_cast<const float4*>(xr[j])[2 * k + 1];
+      }
+    }
+    for (int c0 = 0; lane + 32 * c0 < K8; c0 += kLinearAhead) {
+      if (c0) {  // (a longer row's further chunks)
+#pragma unroll
+        for (int c = 0; c < kLinearAhead; ++c)
+          if (lane + 32 * (c0 + c) < K8) wq[c].load(w, lane + 32 * (c0 + c));
+      }
+#pragma unroll
+      for (int c = 0; c < kLinearAhead; ++c) {
+        const int k = lane + 32 * (c0 + c);
+        if (k >= K8) continue;
+        float4 x0[NR], x1[NR];
+#pragma unroll
+        for (int j = 0; j < NR; ++j) {
+          x0[j] = xq[c & 1][j][0];
+          x1[j] = xq[c & 1][j][1];
+        }
+        const int k2 = k + 64;
+        if (k2 < K8) {
+#pragma unroll
+          for (int j = 0; j < NR; ++j) {
+            xq[c & 1][j][0] = reinterpret_cast<const float4*>(xr[j])[2 * k2];
+            xq[c & 1][j][1] = reinterpret_cast<const float4*>(xr[j])[2 * k2 + 1];
+          }
+        }
+        float wv[8];
+        wq[c].widen(wv);
+#pragma unroll
+        for (int j = 0; j < NR; ++j) {
+          float a = acc[j];
+          a = __fmaf_rn(wv[0], x0[j].x, a); a = __fmaf_rn(wv[1], x0[j].y, a);
+          a = __fmaf_rn(wv[2], x0[j].z, a); a = __fmaf_rn(wv[3], x0[j].w, a);
+          a = __fmaf_rn(wv[4], x1[j].x, a); a = __fmaf_rn(wv[5], x1[j].y, a);
+          a = __fmaf_rn(wv[6], x1[j].z, a); a = __fmaf_rn(wv[7], x1[j].w, a);
+          acc[j] = a;
+        }
       }
     }
   } else {
@@ -5413,7 +5544,7 @@ void loop_ctrl_norm_rows(const float* v, const float* norm_w, float norm_offset,
   k_loop_ctrl_norm_rows<<<rows, 512, 0, st>>>(v, norm_w, norm_offset, norm_eps, H, y, ldy, abuf);
 }
 
-void loop_control(const LoopGate* g, int n, int rows, int H, int rank, float* scratch, cudaStream_t st) {
+void loop_control(const LoopGate* g, int n, int rows, int H, int rank, float* scratch, const Launch& L) {
   if (n < 1 || n > kLoopGates) throw std::invalid_argument("loop_control: 1 to kLoopGates controllers");
   if (rows <= 0 || H <= 0 || rank <= 0) return;
   LoopGates G{};
@@ -5431,28 +5562,28 @@ void loop_control(const LoopGate* g, int n, int rows, int H, int rank, float* sc
   const dim3 gate_grid(ceil_div(rank, no), ceil_div(rows, nr), n);
   const dim3 apply_grid(ceil_div(H, apply_vec8 ? (kLoopApplyBlock / 8) : (kLoopApplyBlock / 32)),
                         ceil_div(rows, nr), n);
+  // Programmatic dependents (KernelOptions::pdl): the gate asks for its weights while the kernel before it runs, the
+  // apply while the gate does.
 #define FLYX_LOOP_LAUNCH(NR)                                                                                     \
   case NR:                                                                                                       \
-    if (no == 2) k_loop_gate<NR, 2><<<gate_grid, kLoopGateThreads, 0, st>>>(G, H, rank, rows, scratch);          \
-    else k_loop_gate<NR, 1><<<gate_grid, kLoopGateThreads, 0, st>>>(G, H, rank, rows, scratch);                  \
-    if (apply_vec8) k_loop_apply_vec8<NR><<<apply_grid, kLoopApplyBlock, 0, st>>>(G, H, rank, rows, scratch);    \
-    else k_loop_apply<NR><<<apply_grid, kLoopApplyBlock, 0, st>>>(G, H, rank, rows, scratch);                    \
+    if (no == 2)                                                                                                 \
+      launch_dependent(k_loop_gate<NR, 2>, gate_grid, dim3(kLoopGateThreads), L, G, H, rank, rows, scratch);    \
+    else launch_dependent(k_loop_gate<NR, 1>, gate_grid, dim3(kLoopGateThreads), L, G, H, rank, rows, scratch); \
+    if (apply_vec8)                                                                                              \
+      launch_dependent(k_loop_apply_vec8<NR>, apply_grid, dim3(kLoopApplyBlock), L, G, H, rank, rows, scratch); \
+    else launch_dependent(k_loop_apply<NR>, apply_grid, dim3(kLoopApplyBlock), L, G, H, rank, rows, scratch);   \
     break;
   switch (nr) {
     FLYX_LOOP_LAUNCH(1)
     FLYX_LOOP_LAUNCH(2)
-    default:
-      if (no == 2) k_loop_gate<4, 2><<<gate_grid, kLoopGateThreads, 0, st>>>(G, H, rank, rows, scratch);
-      else k_loop_gate<4, 1><<<gate_grid, kLoopGateThreads, 0, st>>>(G, H, rank, rows, scratch);
-      if (apply_vec8) k_loop_apply_vec8<4><<<apply_grid, kLoopApplyBlock, 0, st>>>(G, H, rank, rows, scratch);
-      else k_loop_apply<4><<<apply_grid, kLoopApplyBlock, 0, st>>>(G, H, rank, rows, scratch);
-      break;
+    FLYX_LOOP_LAUNCH(4)
+    default: throw std::logic_error("loop_control: rows a block");
   }
 #undef FLYX_LOOP_LAUNCH
 }
 
 void linear_f32(const float* x, int ldx, RoundWeight W, int N, int K, float* y, int ldy, int rows, bool accumulate,
-                cudaStream_t st) {
+                const Launch& L) {
   if (rows <= 0 || N <= 0) return;
   const int nr = loop_rows(rows), acc = accumulate ? 1 : 0;
   // Few outputs (a router's): a block's 8 warps on one (k_linear_f32_split), else a few blocks would read all of W one
@@ -5460,19 +5591,27 @@ void linear_f32(const float* x, int ldx, RoundWeight W, int N, int K, float* y, 
   // row's bits are the same in every row count.
   const bool split = N <= 128;
   const dim3 grid(split ? N : ceil_div(N, kLoopLinearBlock / 32), ceil_div(rows, nr));
+  // A programmatic dependent (KernelOptions::pdl): its warps ask for their weights while the kernel before it runs.
   auto launch = [&](const auto* w) {
     if (split) {
       switch (nr) {
-        case 1: k_linear_f32_split<1><<<grid, kLoopLinearBlock, 0, st>>>(x, ldx, w, N, K, y, ldy, rows, acc); break;
-        case 2: k_linear_f32_split<2><<<grid, kLoopLinearBlock, 0, st>>>(x, ldx, w, N, K, y, ldy, rows, acc); break;
-        default: k_linear_f32_split<4><<<grid, kLoopLinearBlock, 0, st>>>(x, ldx, w, N, K, y, ldy, rows, acc); break;
+        case 1: k_linear_f32_split<1><<<grid, kLoopLinearBlock, 0, L.st>>>(x, ldx, w, N, K, y, ldy, rows, acc); break;
+        case 2: k_linear_f32_split<2><<<grid, kLoopLinearBlock, 0, L.st>>>(x, ldx, w, N, K, y, ldy, rows, acc); break;
+        default: k_linear_f32_split<4><<<grid, kLoopLinearBlock, 0, L.st>>>(x, ldx, w, N, K, y, ldy, rows, acc); break;
       }
       return;
     }
+    using Weight = std::remove_cv_t<std::remove_pointer_t<decltype(w)>>;
     switch (nr) {
-      case 1: k_linear_f32<1><<<grid, kLoopLinearBlock, 0, st>>>(x, ldx, w, N, K, y, ldy, rows, acc); break;
-      case 2: k_linear_f32<2><<<grid, kLoopLinearBlock, 0, st>>>(x, ldx, w, N, K, y, ldy, rows, acc); break;
-      default: k_linear_f32<4><<<grid, kLoopLinearBlock, 0, st>>>(x, ldx, w, N, K, y, ldy, rows, acc); break;
+      case 1:
+        launch_dependent(k_linear_f32<1, Weight>, grid, dim3(kLoopLinearBlock), L, x, ldx, w, N, K, y, ldy, rows, acc);
+        break;
+      case 2:
+        launch_dependent(k_linear_f32<2, Weight>, grid, dim3(kLoopLinearBlock), L, x, ldx, w, N, K, y, ldy, rows, acc);
+        break;
+      default:
+        launch_dependent(k_linear_f32<4, Weight>, grid, dim3(kLoopLinearBlock), L, x, ldx, w, N, K, y, ldy, rows, acc);
+        break;
     }
   };
   if (W.b16) launch(W.b16);

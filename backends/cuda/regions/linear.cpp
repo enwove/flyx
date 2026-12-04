@@ -66,7 +66,7 @@ void gemm(const float* x, int ldx, const Lin& W, int N, int K, float* y, int ldy
   // linear_f32_pass).
   if ((W.round.f32 || W.round.b16) && (rows <= 16 || L.round_rows)) {
     log_shape(L.opt, "f32", N, K, rows);
-    linear_f32(x, ldx, W.round, N, K, y, ldy, rows, accumulate, L.st);
+    linear_f32(x, ldx, W.round, N, K, y, ldy, rows, accumulate, L);
     return add_b();
   }
   log_shape(L.opt, W.packed() ? "blocks" : W.q ? "nvfp4" : "bf16", N, K, rows);

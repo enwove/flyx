@@ -1900,7 +1900,7 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
       float* dst = j == 0 && in_raw[1] == rv.b.attn_in ? rv.b.ctrl_cat : rv.b.attn_in + size_t(j) * R * H;
       gates[j] = loop_gate(a.loop_ctrl[j], in_raw[j], rv.b.loop_msg + size_t(j) * R * H, dst);
     }
-    loop_control(gates, 3, R, H, a.loop_rank, rv.b.ctrl_scratch, st);
+    loop_control(gates, 3, R, H, a.loop_rank, rv.b.ctrl_scratch, L);
     for (int j = 0; j < 3; ++j) in_raw[j] = gates[j].out;
   } else if (a.loop_rank > 0) {
     // Reverse order so when is_swa shares in_raw[0..2] == attn_in, j=2,1 read attn_in before j=0 overwrites it.
@@ -3025,7 +3025,7 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
     const float* msg = rv.b.loop_msg + size_t(3) * R * H;
     if (loop_as_round(ps)) {
       const LoopGate gate = loop_gate(f.loop_ctrl, cur, msg, rv.b.attn_in);
-      loop_control(&gate, 1, R, H, f.loop_rank, rv.b.ctrl_scratch, st);
+      loop_control(&gate, 1, R, H, f.loop_rank, rv.b.ctrl_scratch, L);
       cur = rv.b.attn_in;
     } else if (fused) {
       apply_loop_ctrl_norm(cur, msg, R, H, f.loop_rank, f.loop_ctrl, f.norm, rv.b.ctrl_cat, rv.b.ctrl_gate,
