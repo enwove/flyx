@@ -6949,7 +6949,8 @@ int main(int argc, char** argv) {
           want = fresh_gen(*generic, prompt, 32, false);
         }
         std::vector<int32_t> cu_tokens;
-        auto rounds = [&](const std::string& opts) {
+        int sm_major = 0;  // the device's compute capability, where a session's graphs are read too
+        auto rounds = [&](const std::string& opts, flyx_graph_stats* graphs = nullptr) {
           auto e = load_engine(path.string(), "cuda",
                                {.speculative = true, .lookup = true, .backend_opts = "head_cert=0," + opts});
           Session s(e.get());
@@ -6985,6 +6986,11 @@ int main(int argc, char** argv) {
           }
           if (cu_tokens.empty()) cu_tokens = tokens;
           check(tokens == cu_tokens, "Q8_0 projections: the rounds' tokens (" + opts + ")");
+          if (graphs) {
+            flyx_device_info device{};
+            if (api->graph_stats(s.seq(), graphs) || api->probe(&device)) throw std::runtime_error(api->last_error());
+            sm_major = device.sm_major;
+          }
           return logits;
         };
         const auto generic = rounds("fusion=0");
@@ -6994,9 +7000,48 @@ int main(int argc, char** argv) {
               "Q8_0 projections Gate 2: every row of rounds of 1, 4, 8 and 16 rows, one launch == generic logits");
         check(rounds("attn_group=0") == generic,
               "Q8_0 projections Gate 2: every row of rounds of 1, 4, 8 and 16 rows, a launch each == generic logits");
-        check(rounds("ahead_blocks=0") == generic && rounds("ahead_blocks=8") == generic,
+        flyx_graph_stats unasked{}, asked{};
+        check(rounds("ahead_blocks=0", &unasked) == generic && rounds("ahead_blocks=8", &asked) == generic,
               "Q8_0 projections: the projections' weights asked of L2 ahead or not == generic logits");
-        check(rounds("graphs=0") == generic, "Q8_0 projections: launched kernel by kernel == generic logits");
+        // The requests are in the graphs the rounds launch from: a kernel and a fork a block more than the graphs of
+        // rounds that ask none, on sm_90 and later (code compiled for the device's architecture: blocks_ahead asks
+        // nothing before it, and the graphs are then the same).
+        const bool asks = sm_major >= 9;
+        auto holds_requests = [&](const flyx_graph_stats& with, const flyx_graph_stats& without) {
+          return without.from_graph > 0 && with.from_graph == without.from_graph &&
+                 with.without_graph == without.without_graph &&
+                 (asks ? with.held > without.held : with.held == without.held);
+        };
+        auto graphs_of = [](const flyx_graph_stats& with, const flyx_graph_stats& without) {
+          auto both = [](uint64_t a, uint64_t b) { return std::to_string(a) + " and " + std::to_string(b); };
+          return "asked and not: " + both(with.from_graph, without.from_graph) + " rounds from a graph, " +
+                 both(with.without_graph, without.without_graph) + " without, " + both(with.held, without.held) +
+                 " bytes of graphs";
+        };
+        check(holds_requests(asked, unasked),
+              "Q8_0 projections: rounds that ask ahead launch from graphs, which hold the requests (" +
+                  graphs_of(asked, unasked) + ")");
+        // With a layer's experts in host memory on the CPU path a round is a graph a span, and the ahead stream
+        // rejoins before each span's capture ends: asked, the rounds launch from their graphs as they do asking none.
+        auto hosted = [&](const std::string& opts) {
+          const std::string place = "expert_path=cpu,gpu_experts=0,expert_prefill_min=2,";
+          auto e = load_engine(path.string(), "cuda",
+                               {.prefill_chunk = 32, .backend_opts = "head_cert=0," + q8x + place + opts});
+          Session s(e.get());
+          std::string err;
+          if (!s.init(&err)) throw std::runtime_error("session init: " + err);
+          std::vector<int32_t> tokens = run_gen(s, prompt, 12);
+          flyx_graph_stats graphs{};
+          if (e->api()->graph_stats(s.seq(), &graphs)) throw std::runtime_error(e->api()->last_error());
+          return std::pair{std::move(tokens), graphs};
+        };
+        const auto [hosted_tokens, hosted_unasked] = hosted("ahead_blocks=0");
+        const auto [hosted_asked_tokens, hosted_asked] = hosted("ahead_blocks=8");
+        check(hosted_asked_tokens == hosted_tokens && holds_requests(hosted_asked, hosted_unasked),
+              "Q8_0 projections, experts on the CPU path: rounds that ask ahead launch from their spans' graphs, "
+              "which hold the requests (" + graphs_of(hosted_asked, hosted_unasked) + ")");
+        check(rounds("graphs=0") == generic && rounds("ahead_blocks=8,graphs=0") == generic,
+              "Q8_0 projections: launched kernel by kernel, asking ahead or not == generic logits");
         check(rounds("pdl=0") == generic && rounds("pdl=1") == generic,
               "Q8_0 projections: with and without programmatic dependent launch == generic logits");
         // Gate 4.
