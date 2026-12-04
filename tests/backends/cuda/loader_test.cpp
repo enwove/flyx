@@ -2432,8 +2432,8 @@ void pinned_commit_bound() {
 
 // The outputs a block of loop_control's gate kernel takes for a launch's rows and controllers (loop_gate_outs): the
 // rule of the table the GPU is named in (gemm_tuning_loop_gate: the Workstation Edition's table inherits the Server
-// Edition's and names none; a GPU that runs a table as its architecture's takes none of it); the kernel's rule
-// where no count is named; the option's count before either.
+// Edition's and the RTX 5070's the RTX 5090's, and neither names a rule; a GPU that runs a table as its
+// architecture's takes none of it); the kernel's rule where no count is named; the option's count before either.
 void tuning_loop_gate() {
   KernelOptions o;
   Launch L;
@@ -2446,11 +2446,16 @@ void tuning_loop_gate() {
               outs("rtxpro6000", 6, 3) == 4 && outs("rtxpro6000", 5, 1) == 1 && outs("rtxpro6000", 6, 1) == 2 &&
               outs("rtxpro6000", 17, 1) == 2 && outs("rtxpro6000", 18, 1) == 4,
           "the RTX PRO 6000's gate blocks: two outputs from 6 rows times controllers, four from 18");
+  require(outs("rtx5090", 1, 3) == 1 && outs("rtx5090", 2, 3) == 2 && outs("rtx5090", 5, 3) == 2 &&
+              outs("rtx5090", 6, 3) == 4 && outs("rtx5090", 5, 1) == 1 && outs("rtx5090", 6, 1) == 2 &&
+              outs("rtx5090", 15, 1) == 2 && outs("rtx5090", 16, 1) == 4,
+          "the RTX 5090's gate blocks: two outputs from 6 rows times controllers, four from 16");
   for (const char* table : {"rtxpro6000ws", "rtx5070", "h100sxm", static_cast<const char*>(nullptr)})
     require(outs(table, 3, 3) == 1 && outs(table, 4, 3) == 2 && outs(table, 64, 3) == 2 && outs(table, 4, 2) == 2 &&
                 outs(table, 64, 1) == 1,
             "a table that names no gate rule, and no table: two outputs for several controllers on four rows and more");
-  require(outs("rtxpro6000", 16, 3, 120) == 2 && outs("rtxpro6000", 16, 1, 120) == 1,
+  require(outs("rtx5090", 16, 3, 120) == 2 && outs("rtx5090", 16, 1, 120) == 1 &&
+              outs("rtxpro6000", 16, 3, 120) == 2 && outs("rtxpro6000", 16, 1, 120) == 1,
           "a table run as an architecture's: none of its gate rule");
   o.loop_gate_outs = 4;
   require(outs("rtxpro6000", 1, 1) == 4 && outs(nullptr, 1, 1) == 4, "option loop_gate_outs before the table's rule");
