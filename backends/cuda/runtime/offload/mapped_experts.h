@@ -101,8 +101,7 @@ public:
     size_t experts = 0;
   };
   // Record an unattached fully resident target MoE layer in a mapped-expert model so cold_host_share() includes its
-  // zero-cold routed slots, resident_ms_per_token() counts matching-shape resident visits, and target_only=1
-  // cold_bytes() detects if a fresh plain reopen would mount it.
+  // zero-cold routed slots and resident_ms_per_token() counts matching-shape resident visits.
   void note_resident_layer(flyx_bmodel* model, const MoeBlock& block, const ResidentBankSpec* spec = nullptr);
   void load_profile();
   // begin 1 or 0: a request's start or end (true).  begin 2: the sole open request's prefill quiescence barrier; false
