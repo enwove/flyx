@@ -24,6 +24,12 @@ lookup takes the rules of a family from the GPU's table, else from the nearest
 table it inherits that has them, else the defaults: a family's rules come whole
 from one place. A GPU's blocks_round list can end with `{ defaults = true }`
 to append the default round rules after its measured type-specific exceptions.
+A GPU's blocks_q8 list can be another table's with rules of its own for some
+block types: ``blocks_q8_of = "rtx5090"`` beside it takes that table's list (its
+own, else as it inherits it, else the defaults') with each list of types the GPU
+gives (consecutive rules naming the same types) in place of that table's list of
+those types; a list of types that table's has none of goes before its rules for
+every other type.  The result is checked as any table's.
 A table's optional [[flash_gqa]] entries select heads per block
 for FP8 attention by the exact head shape, row count and staged key-window length.
 [[strata_placement]] entries spread the resident low-bit copies across the
@@ -443,6 +449,34 @@ def wide_prefill_rules(rules, where):
         if any(lo <= h and l <= hi for l, h, _, _ in out):
             raise SystemExit(f"{where}: the wide_prefill rules' expert_rows overlap: {r}")
         out.append((lo, hi, rows, int(round(free * 1e9))))
+    return out
+
+
+def q8_groups(rules) -> list:
+    """A blocks_q8 list's lists of types: (types, its consecutive rules naming them), in order; () every other type."""
+    groups = []
+    for r in rules:
+        types = tuple(r.get("types", ()))
+        if not groups or groups[-1][0] != types:
+            groups.append((types, []))
+        groups[-1][1].append(r)
+    return groups
+
+
+def q8_compose(base: list, own: list, where: str) -> list:
+    """blocks_q8_of: the list `base` with each of `own`'s lists of types in place of base's for the same types, and one
+    naming types base names in no list before base's rules for every other type (q8_rules checks the result)."""
+    mine = q8_groups(own)
+    if not mine or len({types for types, _ in mine}) != len(mine):
+        raise SystemExit(f"{where}: blocks_q8_of takes blocks_q8 rules of this table's own, each list of types once")
+    theirs = q8_groups(base)
+    have = {types for types, _ in theirs}
+    swap = dict(mine)
+    out = []
+    for types, rules in theirs:
+        if not types:  # the rules for every other type: the lists of types base has none of go before them
+            out += [r for t, rs in mine if t not in have for r in rs]
+        out += swap.get(types, rules)
     return out
 
 
@@ -923,6 +957,30 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
     return "\n".join(out) + "\n"
 
 
+def q8_list(sku: str, by_sku: dict, defaults: list, where: str, seen=()) -> list:
+    """The blocks_q8 list a GPU of table `sku` takes, as written: its own (composed with blocks_q8_of's), else its
+    parent's, else the defaults'."""
+    if sku in seen:
+        raise SystemExit(f"{where}: the tables' blocks_q8_of and inherit chain goes round at {sku!r}")
+    if sku not in by_sku:
+        raise SystemExit(f"{where}: no table of sku {sku!r}")
+    path, t = by_sku[sku]
+    rules = t.get("rules", {})
+    if "blocks_q8_of" in rules:
+        of = rules["blocks_q8_of"]
+        if not isinstance(of, str) or of not in by_sku or of == sku:
+            raise SystemExit(f"{path}: blocks_q8_of names another table's sku, not {of!r}")
+        if "blocks_q8" not in rules:
+            raise SystemExit(f"{path}: blocks_q8_of takes blocks_q8 rules of this table's own")
+        base = q8_list(of, by_sku, defaults, path, (*seen, sku))
+        return q8_compose(base, rules["blocks_q8"], f"{path} [rules]")
+    if "blocks_q8" in rules:
+        return rules["blocks_q8"]
+    if t.get("inherit"):
+        return q8_list(t["inherit"], by_sku, defaults, path, (*seen, sku))
+    return defaults
+
+
 def _load_toml(path: str) -> dict:
     with open(path, "rb") as f:
         return tomllib.load(f)
@@ -951,6 +1009,7 @@ def main(argv=None) -> int:
             if dev in owner:
                 raise SystemExit(f"{path}: device {dev!r} is already named by the table of sku {owner[dev]!r}")
             owner[dev] = t["sku"]
+    by_sku = {t["sku"]: (path, t) for path, t in tables}
     for path, t in tables:
         if t.get("inherit") and t["inherit"] not in names:
             raise SystemExit(f"{path}: inherits unknown sku {t['inherit']!r}")
@@ -977,7 +1036,13 @@ def main(argv=None) -> int:
         rules += shape_rules(path, t, sid, c)
         flash_gqa += flash_gqa_rules(path, t, sid)
         strata_placement += strata_placement_rules(path, t, sid)
-        own = family_rules(t.get("rules", {}), f"{path} [rules]", c, every=False, default_rounds=defaults["blocks_round"])
+        rules_d, where = t.get("rules", {}), f"{path} [rules]"
+        if "blocks_q8_of" in rules_d:
+            rules_d, of = dict(rules_d), rules_d["blocks_q8_of"]
+            del rules_d["blocks_q8_of"]
+            rules_d["blocks_q8"] = q8_list(t["sku"], by_sku, cand["defaults"]["blocks_q8"], path)
+            where += f" (blocks_q8: {of}'s, with this table's lists of types)"
+        own = family_rules(rules_d, where, c, every=False, default_rounds=defaults["blocks_round"])
         if own:
             families.append((sid, own))
     for sid, (_, _, parent, _, _) in enumerate(skus):  # an inheritance chain ends

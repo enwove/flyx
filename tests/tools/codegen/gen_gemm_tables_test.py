@@ -372,6 +372,76 @@ with tempfile.TemporaryDirectory() as d:
         err = str(e)
 check(err is not None and "the original tiles" in err, "refused: MoE configurations without the original tiles", err)
 
+# blocks_q8_of: a GPU's blocks_q8 list another table's, with lists of types of its own each in place of that table's
+# list of the same types, and one naming types that table names in no list before its rules for every other type: the
+# tables generate what they generate with the whole list written out.
+Q8_BASE = """
+sku = "base"
+devices = ["GPU Base"]
+[rules]
+blocks_q8 = [
+  { types = ["Q4_1"], rows = [17, 128], bn = 64, qk = 128, bm = 64 },
+  { types = ["Q4_1"], bn = 128, qk = 64, bm = 128 },
+  { types = ["Q8_0"], rows = [17, 128], bn = 64, qk = 128, bm = 64 },
+  { types = ["Q8_0"], bn = 128, qk = 64, bm = 128 },
+  { rows = [17, 128], bn = 128, qk = 256, bm = 64 },
+  { bn = 128, qk = 64, bm = 128 },
+]
+"""
+Q8_OWN = """
+  { types = ["Q8_0"], bn = 128, qk = 256, bm = 64 },
+  { types = ["IQ4_XS"], rows = [17, 64], bn = 64, qk = 128, bm = 64 },
+  { types = ["IQ4_XS"], bn = 128, qk = 64, bm = 128 },
+"""
+Q8_WHOLE = """
+  { types = ["Q4_1"], rows = [17, 128], bn = 64, qk = 128, bm = 64 },
+  { types = ["Q4_1"], bn = 128, qk = 64, bm = 128 },
+  { types = ["Q8_0"], bn = 128, qk = 256, bm = 64 },
+  { types = ["IQ4_XS"], rows = [17, 64], bn = 64, qk = 128, bm = 64 },
+  { types = ["IQ4_XS"], bn = 128, qk = 64, bm = 128 },
+  { rows = [17, 128], bn = 128, qk = 256, bm = 64 },
+  { bn = 128, qk = 64, bm = 128 },
+"""
+
+
+def q8_of(sku, of, rules, inherit=""):
+    return (f'sku = "{sku}"\ndevices = ["GPU {sku}"]\n' + (f'inherit = "{inherit}"\n' if inherit else "") +
+            "[rules]\n" + (f'blocks_q8_of = "{of}"\n' if of else "") + f"blocks_q8 = [{rules}]\n")
+
+
+composed, err = generate({"base": Q8_BASE, "gpu": q8_of("gpu", "base", Q8_OWN)})
+check(composed is not None, "a table whose blocks_q8 is another table's with lists of its own generates", err)
+whole, err = generate({"base": Q8_BASE, "gpu": q8_of("gpu", "", Q8_WHOLE)})
+check(composed is not None and composed == whole,
+      "blocks_q8_of: the other table's lists, this table's in their place and before the rules for every other type",
+      composed and whole and [e for e in entries(composed, "kBlocksQ8") if e not in entries(whole, "kBlocksQ8")])
+# ... of a table that inherits its list, through it to the table it inherits, and through another blocks_q8_of
+inherits = 'sku = "mid"\ndevices = ["GPU Mid"]\ninherit = "base"\n'
+composed, err = generate({"base": Q8_BASE, "mid": inherits, "gpu": q8_of("gpu", "mid", Q8_OWN)})
+whole, _ = generate({"base": Q8_BASE, "mid": inherits, "gpu": q8_of("gpu", "", Q8_WHOLE)})
+check(composed is not None and composed == whole, "blocks_q8_of a table that inherits its blocks_q8", err)
+twice = q8_of("mid", "base", '{ types = ["Q4_1"], bn = 128, qk = 256, bm = 64 },')
+composed, err = generate({"base": Q8_BASE, "mid": twice, "gpu": q8_of("gpu", "mid", Q8_OWN)})
+whole, _ = generate({"base": Q8_BASE, "mid": twice, "gpu": q8_of("gpu", "", Q8_WHOLE.replace(
+    '{ types = ["Q4_1"], rows = [17, 128], bn = 64, qk = 128, bm = 64 },\n  { types = ["Q4_1"], bn = 128, qk = 64, bm = 128 },',
+    '{ types = ["Q4_1"], bn = 128, qk = 256, bm = 64 },'))})
+check(composed is not None and composed == whole, "blocks_q8_of a table whose own list is another's composed", err)
+for what, tables, says in (
+        ("blocks_q8_of an unknown table", {"gpu": q8_of("gpu", "nowhere", Q8_OWN)}, "another table's sku"),
+        ("blocks_q8_of its own table", {"gpu": q8_of("gpu", "gpu", Q8_OWN)}, "another table's sku"),
+        ("blocks_q8_of without rules of its own", {"base": Q8_BASE,
+                                                   "gpu": 'sku = "gpu"\n[rules]\nblocks_q8_of = "base"\n'},
+         "takes blocks_q8 rules of this table's own"),
+        ("tables whose blocks_q8_of go round", {"one": q8_of("one", "two", Q8_OWN), "two": q8_of("two", "one", Q8_OWN)},
+         "goes round"),
+        ("a list of types given twice", {"base": Q8_BASE, "gpu": q8_of("gpu", "base", Q8_OWN + Q8_OWN)},
+         "each list of types once"),
+        ("a list naming a type another list of the other table's names",
+         {"base": Q8_BASE, "gpu": q8_of("gpu", "base", '{ types = ["Q8_0", "Q4_1"], bn = 128, qk = 256, bm = 64 },')},
+         "a type is named once")):
+    _, err = generate(tables)
+    check(err is not None and says in err, "refused: " + what, err)
+
 MOE_REST = "{ columns = 0, units = 0 }"
 refusals = {
     "a MoE rule for every type in a configuration the other types do not compile": (

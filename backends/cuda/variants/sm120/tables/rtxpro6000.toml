@@ -62,45 +62,18 @@ rules = [
 
 [rules]
 # Passes of more than 16 rows in 8 bits (option q8_tma's kernel takes the Q8_0 ones whose K is whole windows of 256
-# values on sm_120a).  A family's rules come whole from one table, so this list is the RTX 5090's (rtx5090.toml's
-# blocks_q8, copied: keep the two in step) but for Q8_0's passes of more than 128 rows on more than 2048 columns, which
-# take bn 128, qk 256 and bm 64 here (the RTX 5090's: bn 128, qk 64, bm 128).  Against the RTX 5090's rules (the same
-# binaries with --backend-opt tuning=rtx5090, without option q8_tma; 2026-12-02, driver 620.70.06, the same tokens),
-# short prompts' prefill (gsm8k's and humaneval's prompts, ms a prompt): gpt-oss-20b -8.2% and -8.3%, Qwen3-8B Q8_0
-# -3.3% and -11.2%, Qwen3.8-Flash-Coder Q8_0 -0.2% and -1.7%; TTFT at 512, 1024 and 4096 tokens and decode within the
-# spread.
+# values on sm_120a): the RTX 5090's rules (blocks_q8_of: rtx5090.toml's blocks_q8) with a list of Q8_0's own, the
+# RTX 5090's but for Q8_0's passes of more than 128 rows on more than 2048 columns, which take bn 128, qk 256 and bm 64
+# here (the RTX 5090's: bn 128, qk 64, bm 128).  Against the RTX 5090's rules (the same binaries with --backend-opt
+# tuning=rtx5090, without option q8_tma; 2026-12-02, driver 620.70.06, the same tokens), short prompts' prefill
+# (gsm8k's and humaneval's prompts, ms a prompt): gpt-oss-20b -8.2% and -8.3%, Qwen3-8B Q8_0 -3.3% and -11.2%,
+# Qwen3.8-Flash-Coder Q8_0 -0.2% and -1.7%; TTFT at 512, 1024 and 4096 tokens and decode within the spread.
+blocks_q8_of = "rtx5090"
 blocks_q8 = [
-  { types = ["Q4_1"], rows = [17, 128], n_max = 12288, bn = 64, qk = 128, bm = 64 },
-  { types = ["Q4_1"], rows = [17, 128], bn = 128, qk = 256, bm = 64 },
-  { types = ["Q4_1"], rows = [129, 2147483647], n_max = 2048, bn = 64, qk = 128, bm = 64 },
-  { types = ["Q4_1"], bn = 128, qk = 64, bm = 128 },
-  { types = ["Q5_1"], rows = [17, 128], n_max = 12288, bn = 64, qk = 128, bm = 64 },
-  { types = ["Q5_1"], rows = [17, 128], bn = 128, qk = 256, bm = 64 },
-  { types = ["Q5_1"], rows = [129, 2147483647], n_max = 64, bn = 64, qk = 128, bm = 64 },
-  { types = ["Q5_1"], bn = 128, qk = 64, bm = 128 },
   { types = ["Q8_0"], rows = [17, 128], n_max = 2048, bn = 64, qk = 128, bm = 64 },
   { types = ["Q8_0"], rows = [17, 128], bn = 128, qk = 256, bm = 64 },
   { types = ["Q8_0"], rows = [129, 2147483647], n_max = 64, bn = 64, qk = 128, bm = 64 },
   { types = ["Q8_0"], bn = 128, qk = 256, bm = 64 },
-  { types = ["IQ2_XXS", "IQ3_XXS", "IQ3_S", "IQ1_S"], rows = [17, 128], n_max = 2048, bn = 64, qk = 128, bm = 64 },
-  { types = ["IQ2_XXS", "IQ3_XXS", "IQ3_S", "IQ1_S"], rows = [17, 128], n_max = 6144, bn = 128, qk = 256, bm = 64 },
-  { types = ["IQ2_XXS", "IQ3_XXS", "IQ3_S", "IQ1_S"], rows = [17, 128], n_max = 12288, bn = 64, qk = 128, bm = 64 },
-  { types = ["IQ2_XXS", "IQ3_XXS", "IQ3_S", "IQ1_S"], rows = [17, 128], bn = 128, qk = 256, bm = 64 },
-  { types = ["IQ2_XXS", "IQ3_XXS", "IQ3_S", "IQ1_S"], rows = [129, 2147483647], n_max = 64, bn = 64, qk = 128, bm = 64 },
-  { types = ["IQ2_XXS", "IQ3_XXS", "IQ3_S", "IQ1_S"], rows = [129, 2147483647], n_max = 2048, bn = 128, qk = 256, bm = 64 },
-  { types = ["IQ2_XXS", "IQ3_XXS", "IQ3_S", "IQ1_S"], rows = [129, 2147483647], n_max = 65536, bn = 128, qk = 256, bm = 128 },
-  { types = ["IQ2_XXS", "IQ3_XXS", "IQ3_S", "IQ1_S"], bn = 128, qk = 64, bm = 128 },
-  { types = ["IQ2_S", "IQ1_M"], rows = [17, 128], n_max = 12288, bn = 64, qk = 128, bm = 64 },
-  { types = ["IQ2_S", "IQ1_M"], rows = [17, 128], bn = 128, qk = 256, bm = 64 },
-  { types = ["IQ2_S", "IQ1_M"], rows = [129, 2147483647], n_max = 2048, bn = 64, qk = 128, bm = 64 },
-  { types = ["IQ2_S", "IQ1_M"], rows = [129, 2147483647], n_max = 65536, bn = 128, qk = 256, bm = 128 },
-  { types = ["IQ2_S", "IQ1_M"], bn = 128, qk = 64, bm = 128 },
-  { rows = [17, 128], n_max = 2048, bn = 64, qk = 128, bm = 64 },
-  { rows = [17, 128], n_max = 6144, bn = 128, qk = 256, bm = 64 },
-  { rows = [17, 128], n_max = 12288, bn = 64, qk = 128, bm = 64 },
-  { rows = [17, 128], bn = 128, qk = 256, bm = 64 },
-  { rows = [129, 2147483647], n_max = 2048, bn = 64, qk = 128, bm = 64 },
-  { bn = 128, qk = 64, bm = 128 },
 ]
 # Automatic prefill passes of 8192 rows (the engine's own rule: 4096 from 16 GB) for gpt-oss's MXFP4 experts
 # (wide_prefill: a model whose every MoE layer's experts the MXFP4 expert pass kernels take), where an expert gets 256
