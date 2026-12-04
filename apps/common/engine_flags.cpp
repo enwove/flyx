@@ -5,12 +5,27 @@
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 
 #include "apps/common/defaults.h"
+#include "apps/common/model_source.h"
 #include "apps/common/numbers.h"
 #include "core/interfaces/options.h"
+#include "core/os/path.h"
 
 namespace flyx::apps {
+
+namespace {
+
+// Whether `path` names a file as given, or with its leading "~" expanded (as fetch_model reads a --shard path).
+bool names_file(const std::string& path) {
+  std::error_code ec;
+  if (std::filesystem::is_regular_file(os::to_path(path), ec)) return true;
+  const std::string expanded = expand_user_path(path);
+  return expanded != path && std::filesystem::is_regular_file(os::to_path(expanded), ec);
+}
+
+}  // namespace
 
 interfaces::ojson chat_template_kwargs_flag(const std::string& value) {
   auto kwargs = interfaces::parse_json(value);
@@ -132,11 +147,16 @@ bool engine_flag(const std::string& a, const std::function<std::string()>& value
   } else if (a == "--drafter-file") {
     eo->drafter_files.push_back(value());
   } else if (a == "--shard" || a == "--ple-file") {
+    // One file where the whole value names one (a folder "local, tables" holds it), else a comma-separated list.
     const std::string v = value();
-    for (size_t at = 0; at <= v.size();) {
-      const size_t comma = std::min(v.find(',', at), v.size());
-      if (comma > at) eo->shards.push_back(v.substr(at, comma - at));
-      at = comma + 1;
+    if (names_file(v)) {
+      eo->shards.push_back(v);
+    } else {
+      for (size_t at = 0; at <= v.size();) {
+        const size_t comma = std::min(v.find(',', at), v.size());
+        if (comma > at) eo->shards.push_back(v.substr(at, comma - at));
+        at = comma + 1;
+      }
     }
   } else if (a == "--lora") {
     eo->lora_file = value();
@@ -244,7 +264,8 @@ std::string engine_flags_help(int ctx) {
          "                       files from another directory, or an extra shard such as llama.cpp's PLE-only\n"
          "                       GGUF (--ple-only) beside its PLE-less one (--no-ple); an extra file of one tensor\n"
          "                       replaces that tensor, a split holding only it may be absent (llama.cpp's --shard;\n"
-         "                       its --ple alias is --ple-file here: --ple is the table's placement)\n"
+         "                       its --ple alias is --ple-file here: --ple is the table's placement); a value\n"
+         "                       that names a file is that one file, commas in its path and all\n"
          "  --lora DIR|HF        a LoRA adapter as Hugging Face PEFT saves it (adapter_config.json and\n"
          "                       adapter_model.safetensors): its folder, or org/name[:FOLDER] on the Hub; run\n"
          "                       unmerged beside the model's linears\n"

@@ -2032,8 +2032,7 @@ static int validate_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
 // A callback that fails after preflight is observed by ready/read, including when more
 // than one valid round has already been submitted. Do not recheck the latch mid-batch.
 // take_cold: a failure of the sequence's earlier rounds' cold experts fails this launch.  A batch's members leave it
-// to read (launch_batch checked each before the first went out): a member that failed here after another was
-// submitted would fail the batch, which the scheduler launches again member by member.
+// to read (launch_batch checked each before the first went out), which reports it after the rounds it belongs to.
 static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, bool take_cold = true) {
   s->snap_pos = -1;  // rounds write the round slots
   return guarded([&] {
@@ -2303,7 +2302,9 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
   // models' rounds run one after the other.
   if (!m->batch || m->need.max_bank > 0 || m->need.hc_streams > 0 || m->dspark_block >= 0 || m->need.index_proj > 0 ||
       m->need.index_group || m->need.moe_experts > 0 || m->need.ple_embed > 0)
-    return launch_serial_batch(n, validate, [&](int i) { return submit_round(plans[i], seqs[i], gens[i], false); });
+    return launch_serial_batch(
+        n, validate, [&](int i) { return submit_round(plans[i], seqs[i], gens[i], false); },
+        [&](int i) { seqs[i]->failed_launch = g_error; });
   int rows = 0;
   for (int i = 0; i < n; ++i) {
     if (const int rc = validate(i)) return rc;
@@ -2478,6 +2479,7 @@ int read_result(flyx_seq* s, flyx_round_result* out) {
   if (!s) return no_sequence("read");
   return guarded([&] {
     check_ple_io(s);
+    if (s->pending.empty() && !s->failed_launch.empty()) return fail(std::exchange(s->failed_launch, std::string()));
     if (s->pending.empty()) return fail("no round in flight");
     const unsigned long long seq = s->read_no + 1;
     if (s->pending.front().kind == 'R')
@@ -2593,6 +2595,7 @@ int rewind(flyx_seq* s, int32_t pos, int32_t anchor) {
   if (!s) return no_sequence("rewind");
   return guarded([&] {
     check_idle(s, true);
+    s->failed_launch.clear();
     if (s->state_unknown()) {
       for (auto& ck : s->ckp) ck.valid = false;
       reset_state(s, anchor);
@@ -2715,6 +2718,7 @@ int restore(flyx_seq* s, int32_t c, int32_t anchor) {
   if (!s->dring.kept(c)) return fail("restore: the drafter's window of that checkpoint is no longer in its ring");
   return guarded([&] {
     check_idle(s, true);
+    s->failed_launch.clear();
     const bool failed = s->state_unknown();
     // Older exact K/V positions survive failed appends. An unread round can wrap a drafter window
     // before its overwrite reaches host bookkeeping, so that layout requires a full snapshot or reset.
@@ -3110,6 +3114,7 @@ int snapshot_load(flyx_seq* s, const flyx_host_pieces* src, uint64_t bytes, int3
     return fail(err);
   return guarded([&] {
     check_idle(s, h.begin == 0);
+    s->failed_launch.clear();
     HostCursor host{src, sizeof h};
     s->copy_home(false);  // the copy loaded to its host home, every position changed
     s->dring.replacing();  // a ring's every slot

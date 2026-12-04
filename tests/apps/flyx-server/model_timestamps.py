@@ -1,6 +1,6 @@
 # Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-"""The model listing publishes stable Unix times and notices a changed, same-sized GGUF header; a switch to a model
-that fails to load leaves none served."""
+"""The model listing publishes stable Unix times and notices a changed, same-sized GGUF header, lists a split with
+the table it keeps in a file of its own; a switch to a model that fails to load leaves none served."""
 import json
 import os
 from pathlib import Path
@@ -218,7 +218,8 @@ def check_listing(url, file):
         assert "imatrix-ignored.gguf" not in entries and not any("mmproj-incomplete" in f for f in entries)
     main = entries["Main-Q8_0.gguf"]
     assert (main["kind"], main["mtp"], main["mmproj"], main["dflash2"]) == ("gguf", "in-file", "in-repo", "in-repo"), main
-    assert entries["Plain-Q6_K.gguf"]["mtp"] == "in-repo"  # MTP is shared across snapshots.
+    # Its snapshot holds no MTP file: the older snapshot's is not one a load of this revision finds (its own files).
+    assert entries["Plain-Q6_K.gguf"]["mtp"] is None, entries["Plain-Q6_K.gguf"]
     older = entries["Old-Q4_0.gguf"]
     assert (older["mtp"], older["mmproj"], older["dflash2"]) == ("in-repo", None, None), older
     assert entries["mtp-layer.gguf"]["drafter_kind"] == "mtp"
@@ -239,6 +240,64 @@ def check_listing(url, file):
         "mtp-vision.gguf": (repo + ":mtp-vision.gguf", "mmproj")}, details
     assert not any("disk" in c for c in details["companions"]), details
     assert details["mmproj"]["path"] == "mtp-vision.gguf" and details["mtp"] is None, details
+
+
+def table_split(data_bytes):
+    """The second file of a Qwen4 split GGUF as llama.cpp writes it: the n-gram table (per_layer_token_embd.weight)
+    alone, its data `data_bytes` long past the header's 32-byte alignment.  Returns (bytes, table bytes)."""
+    def string(text):
+        return struct.pack("<Q", len(text)) + text.encode("ascii")
+
+    head = (b"GGUF" + struct.pack("<IQQ", 3, 1, 3)
+            + string("split.no") + struct.pack("<IH", 2, 1) + string("split.count") + struct.pack("<IH", 2, 2)
+            + string("split.tensors.count") + struct.pack("<Ii", 5, 2)
+            + string("per_layer_token_embd.weight") + struct.pack("<IQIQ", 1, data_bytes // 4, 0, 0))
+    head += b"\0" * (-len(head) % 32)
+    return head + b"\1" * data_bytes, data_bytes
+
+
+def check_split_tables(url, root):
+    """A split GGUF of this machine, in a folder and in the Hugging Face cache, is listed with the table it keeps in a
+    file of its own (found by that file's header, as GET /v1/hub/files finds it) and its fit (null here: cpu_ref has no
+    GPU budget); a file whose header cannot be read gives no table, and one read is not read again while it keeps its
+    size and time.  Browsing to any of a split's files answers with the split, as a load of any of them reads them
+    all."""
+    folder, commit = root / "split", "d" * 40
+    snap = root / "hub" / "models--acme--Split-GGUF" / "snapshots" / commit
+    (root / "hub" / "models--acme--Split-GGUF" / "refs").mkdir(parents=True)
+    (root / "hub" / "models--acme--Split-GGUF" / "refs" / "main").write_text(commit, encoding="ascii")
+    second, table = table_split(4096)
+    for where in (folder, snap):
+        where.mkdir(parents=True)
+        (where / "Split-Q4_K_M-00001-of-00002.gguf").write_bytes(gguf(0, "qwen4exp") + b"\0" * 64)
+        (where / "Split-Q4_K_M-00002-of-00002.gguf").write_bytes(second)
+    (folder / "Garbled-IQ4_XS-00001-of-00002.gguf").write_bytes(gguf(0, "qwen4exp"))
+    (folder / "Garbled-IQ4_XS-00002-of-00002.gguf").write_bytes(b"not a GGUF header" * 8)
+    with urlopen(url + "/v1/hub/dir?path=" + quote(str(folder)), timeout=5) as response:
+        rows = {m["file"]: m for m in json.load(response)["models"]}
+    with urlopen(url + "/v1/hub/cached", timeout=5) as response:
+        cached = next(m for m in json.load(response)["models"] if m.get("repo") == "acme/Split-GGUF")
+    for row in (rows["Split-Q4_K_M-00001-of-00002.gguf"], cached):
+        assert row["parts"] == 2 and row["table_size"] == table and "fit" in row and row["fit"] is None, row
+    garbled = rows["Garbled-IQ4_XS-00001-of-00002.gguf"]
+    assert garbled["parts"] == 2 and garbled["table_size"] is None and "fit" in garbled, garbled
+    # A part's header is read once while the file keeps its size and time: listed again, the folder reads none of
+    # it (its bytes changed under the same size and time give the same answer); a new time has it read again.
+    part2 = folder / "Split-Q4_K_M-00002-of-00002.gguf"
+    was = part2.stat()
+    part2.write_bytes(b"not a GGUF header".ljust(len(second), b"\0"))
+    for later, size in ((0, table), (10 ** 9, None)):
+        os.utime(part2, ns=(was.st_atime_ns, was.st_mtime_ns + later))
+        with urlopen(url + "/v1/hub/dir?path=" + quote(str(folder)), timeout=5) as response:
+            row = next(m for m in json.load(response)["models"] if m["file"] == "Split-Q4_K_M-00001-of-00002.gguf")
+        assert row["table_size"] == size, (later, row)
+    part2.write_bytes(second)
+    for part in ("00001", "00002"):
+        path = folder / ("Split-Q4_K_M-%s-of-00002.gguf" % part)
+        with urlopen(url + "/v1/hub/dir?path=" + quote(str(path)), timeout=5) as response:
+            browsed = json.load(response)
+        assert browsed["kind"] == "file" and [m["path"] for m in browsed["models"]] == [
+            str(folder / "Split-Q4_K_M-00001-of-00002.gguf")], (part, browsed)
 
 
 def check_flyx_tiers(url, root, packed, drafter):
@@ -287,6 +346,7 @@ if __name__ == "__main__":
             check_listing(url, root / "weights.gguf")
             check_drafter_alone(url, root, drafter, with_drafter)
             check_flyx_tiers(url, root, with_drafter, drafter)
+            check_split_tables(url, root)
             check_failed_switch(url, root)  # last: it leaves the server with no model
 
         serve(exe, root, env, [str(model)], checks)

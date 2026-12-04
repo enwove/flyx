@@ -1286,6 +1286,9 @@ struct flyx_seq {
   // writes may have gone past the position the host knows, which those recover from as from a failed PLE read.
   bool unread_dropped = false;
   bool state_unknown() const { return unread_dropped || ple_failed.load(std::memory_order_acquire); }
+  // A batch member's round that failed after another member's went out (launch_serial_batch): its read reports this
+  // after its rounds before; a rewind, restore or snapshot load clears it.
+  std::string failed_launch;
   int* route_error = nullptr;  // sticky invalid-ID flag for a streamed prefill
   flyx_bmodel* m;
   // rows_cap: the rows one pass writes to a ring at once (a layer-major pass's sub-pass: LayerMajor), which sizes the

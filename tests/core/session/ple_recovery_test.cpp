@@ -127,7 +127,7 @@ bool batch_recovery(Engine& engine, bool cuda_backend, std::string* err) {
   // sequences and known failure; on CUDA the host callback owns the actual sticky error.
   int rc = cuda_backend ? backend->launch_batch(plans, seqs, gens, 2) :
       cuda::launch_serial_batch(2, [&](int i) { return i == 1 && fault ? -1 : 0; },
-                                [&](int i) { return backend->launch(plans[i], seqs[i], gens[i]); });
+                                [&](int i) { return backend->launch(plans[i], seqs[i], gens[i]); }, [](int) {});
   check(rc != 0, "latched error rejects the two-sequence batch");
   check(backend->read(healthy.seq(), &result) != 0, "batch rejection queued no round on the healthy sequence");
   for (int round = 0; round < 6; ++round) {
@@ -181,6 +181,54 @@ bool late_member_failure(Engine& engine, std::string* err) {
   return true;
 }
 
+// CUDA's serial batch (offloaded and PLE models) with its second member's submission failing after the first one's
+// round went out, as a refused graph, an expert page move or the launch itself can (a fake failure here): the batch is
+// not refused, since the scheduler launches a refused batch's rounds again one by one and the first member's would run
+// twice; the failure is kept for the failing member's read, and the member after it goes out as it would alone.
+bool serial_late_submit_failure(Engine& engine, std::string* err) {
+  Session a(&engine), b(&engine), c(&engine);
+  for (Session* s : {&a, &b, &c})
+    if (!s->init(err)) return false;
+  const int32_t prompt[] = {42, 43, 44};
+  flyx_gen_params gen{};
+  auto* plan = engine.round_plan(0);
+  flyx_round_result got{};
+  for (Session* s : {&a, &b, &c})
+    if (backend->prefill(engine.prefill_plan(), s->seq(), prompt, 3, &gen) || backend->read(s->seq(), &got))
+      return *err = backend->last_error(), false;
+  flyx_seq* seqs[] = {a.seq(), b.seq(), c.seq()};
+  std::vector<int> submitted, kept;
+  auto no_refusal = [](int) { return 0; };
+  auto keep = [&](int i) { kept.push_back(i); };
+  const int rc = cuda::launch_serial_batch(
+      3, no_refusal,
+      [&](int i) {
+        submitted.push_back(i);
+        return i == 1 ? -1 : backend->launch(plan, seqs[i], &gen);
+      },
+      keep);
+  check(rc == 0, "a member failing after another's round went out does not refuse the batch (it would run twice)");
+  check(submitted == std::vector<int>{0, 1, 2}, "the member after the failing one is submitted as it would be alone");
+  check(kept == std::vector<int>{1}, "the failure is kept for the failing member's own read");
+  for (Session* s : {&a, &c}) {
+    check(backend->read(s->seq(), &got) == 0, "a member that went out reads its round");
+    check(backend->read(s->seq(), &got) != 0, "and that round only");
+  }
+  check(backend->read(b.seq(), &got) != 0, "the failing member has no round to read");
+  submitted.clear();
+  kept.clear();
+  check(cuda::launch_serial_batch(
+            3, no_refusal,
+            [&](int i) {
+              submitted.push_back(i);
+              return -1;
+            },
+            keep) != 0 &&
+            submitted == std::vector<int>{0} && kept.empty(),
+        "the first member's failure refuses the batch before the next goes out");
+  return true;
+}
+
 bool session_recovery(const char* file, const char* backend_name, std::string* err) {
   EngineOptions options;
   options.backend = backend_name;
@@ -228,7 +276,7 @@ bool session_recovery(const char* file, const char* backend_name, std::string* e
   check(session.seq() == original_seq && recovered.size() == 6 && recovered == expected,
         "a subsequent request on the original sequence matches a fresh session");
   const bool cuda_backend = std::string(backend_name) == "cuda";
-  if (!batch_recovery(engine, cuda_backend, err)) return false;
+  if (!batch_recovery(engine, cuda_backend, err) || !serial_late_submit_failure(engine, err)) return false;
   // CUDA reads a round's rows on its own stream after the launch (a failure latched for its read): no launch fails.
   return cuda_backend || late_member_failure(engine, err);
 }

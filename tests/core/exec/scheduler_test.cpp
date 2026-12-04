@@ -771,6 +771,11 @@ void check_idle_hold(const char* model, EngineOptions eo, flyx_backend_api mock)
             " bytes held, " + std::to_string(idle - kModel) + " left)");
   while (sched.is_loaded() && os::now_ms() - t0 < 8000) std::this_thread::sleep_for(std::chrono::milliseconds(50));
   const bool unloaded = !sched.is_loaded();
+  // The model described still (the dashboard names it), but nothing of it for a switch to give back: its memory is
+  // free again, which the next load's room reads.  Before, its budget and host memory were counted a second time.
+  const TelemetrySnapshot gone = state();
+  check(unloaded && !gone.loaded && gone.model.ledger_budget > 0 && gone.host_held == 0 && !switch_release(gone),
+        "a keep-alive unload: nothing left for a switch to give back");
   // A request the context cannot take reloads the model and is refused before it asks for a session.
   Request too_long;
   too_long.chat = false;
@@ -782,6 +787,21 @@ void check_idle_hold(const char* model, EngineOptions eo, flyx_backend_api mock)
   check(unloaded && !r->done && sched.is_loaded() && sched.engine()->ledger().used() == loaded &&
             state().sessions.empty(),
         "a keep-alive reload holds that memory again: " + r->error);
+  // A session made with host K/V (no max_tokens: the context's, 3,072 of its positions in host memory): what a switch
+  // gives back grows by its host lease.  Before, the figure was the load's, taken before any session was made.
+  const uint64_t at_load = state().host_held;
+  auto whole = send(sched, raw(sched, "host K/V", "Tell me about two birds", 4000));
+  whole->wait_started();
+  whole->job->cancel();
+  whole->wait();
+  const uint64_t now = sched.engine()->host_weight_bytes() + sched.engine()->host_in_use();
+  TelemetrySnapshot held = state();
+  for (const double t1 = os::now_ms(); held.host_held != now && os::now_ms() - t1 < 2000; held = state())
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));  // published as the request ends
+  check(whole->done && sched.engine()->host_in_use() > 0 && held.host_held == now && now > at_load &&
+            switch_release(held) && switch_release(held)->host_held == now,
+        "a session's host lease made after the load: a switch gives it back too (" + std::to_string(held.host_held) +
+            " of " + std::to_string(now) + " bytes counted)");
 }
 
 void check_mixed_capacity(const char* model, EngineOptions eo) {

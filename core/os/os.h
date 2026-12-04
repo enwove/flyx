@@ -130,6 +130,11 @@ class RandomAccessFile {
   std::string path_;
 };
 
+// The disk space a file takes: on Windows GetCompressedFileSizeW's (its length for an ordinary file, whose clusters
+// NTFS allocates as it grows; less for a compressed or sparse one), elsewhere its allocated blocks (a file ftruncate
+// made longer holds only what was written).  0 where it cannot be read.
+uint64_t disk_bytes(const std::string& path);
+
 // An exclusive lock on a named file, released when this object is destroyed or the process exits.
 // The file stays in place so every waiter opens the same file. try_lock never waits.
 class FileLock {

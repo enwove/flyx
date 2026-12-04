@@ -1,7 +1,13 @@
 # Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-"""Check Responses replacement when different Codex threads submit matching histories."""
+"""Check Responses replacement when different Codex threads submit matching histories.
+
+A request a newer one replaces ends as an incomplete response (docs/server.md), whether it was running or still
+queued: never an error a client would send again.
+"""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from functools import partial
+import json
 
 from client_conversations import post, queued_pair, running_pair, serve_cases
 from local_server import Client
@@ -16,13 +22,36 @@ def check(url):
     followup = [{"role": "assistant", "content": "OK"}, {"role": "user", "content": "Continue"}]
     resumed = opening + followup
 
-    def response(thread, items, affinity="shared", limit=8):
+    def request(thread, items, affinity, limit, stream=False):
         headers = {"session-id": affinity}
         if thread:
             headers["thread-id"] = thread
         body = {"model": model, "input": items, "max_output_tokens": limit, "temperature": 0,
-                "prompt_cache_key": affinity}
-        return post(client, "/v1/responses", body, headers)
+                "prompt_cache_key": affinity, "stream": stream}
+        return body, headers
+
+    def response(thread, items, affinity="shared", limit=8):
+        return post(client, "/v1/responses", *request(thread, items, affinity, limit))
+
+    def events(reply):
+        return [json.loads(line[6:]) for line in reply if line.startswith(b"data: ")]
+
+    def streamed(thread, items, affinity="other"):
+        body, headers = request(thread, items, affinity, 8, stream=True)
+        with closing(client._conn()) as conn:
+            conn.request("POST", "/v1/responses", json.dumps(body), {**client._headers(), **headers})
+            with conn.getresponse() as reply:
+                return reply.status, events(reply)
+
+    def replaced(reply):
+        """The response of a request replaced before it ran: incomplete, with nothing in it."""
+        return (reply["status"] == "incomplete" and reply["incomplete_details"] is None and reply["output"] == []
+                and reply["usage"]["output_tokens"] == 0)
+
+    def replaced_stream(stream):
+        kinds = [ev["type"] for ev in stream]
+        return kinds == ["response.created", "response.in_progress", "response.incomplete"] and \
+            replaced(stream[-1]["response"])
 
     def messages():
         body = {"model": model, "messages": opening, "max_tokens": 8, "temperature": 0}
@@ -30,28 +59,49 @@ def check(url):
 
     failures = []
     with ThreadPoolExecutor(max_workers=2) as pool:
-        for first, before, second, after, expected in (
-            ("a", opening, "b", opening, 200), ("a", opening, "b", resumed, 200),
-            ("b", resumed, "a", opening, 200), ("a", opening, "a", opening, 500),
-            ("a", opening, "a", resumed, 500), ("a", resumed, "a", opening, 200),
-            ("", opening, "b", opening, 500), ("a", opening, "", opening, 500), ("", opening, "", opening, 500),
+        for first, before, second, after, superseded in (
+            ("a", opening, "b", opening, False), ("a", opening, "b", resumed, False),
+            ("b", resumed, "a", opening, False), ("a", opening, "a", opening, True),
+            ("a", opening, "a", resumed, True), ("a", resumed, "a", opening, False),
+            ("", opening, "b", opening, True), ("a", opening, "", opening, True), ("", opening, "", opening, True),
         ):
             # Thread identity can differ under shared cache affinity, or stay the same when affinity changes.
             affinity = "shared" if first and second and first != second else "other"
             (old, reply), (new, _), queued = queued_pair(client, pool, blocker, partial(response, first, before),
                                                          partial(response, second, after, affinity))
-            if (old, new) != (expected, 200) or (expected == 200 and queued != 2):
-                failures.append(("queued", first, len(before), second, len(after), old, new, queued))
-            elif expected == 500:
-                assert reply["error"]["type"] == "server_error", reply["error"]["type"]
+            if (old, new) != (200, 200) or replaced(reply) != superseded or (not superseded and queued != 2):
+                failures.append(("queued", first, len(before), second, len(after), old, new, queued, reply))
+
+        # A queued stream ends the same way: replaced before the server answered it, and after (its headers sent
+        # once the admission wait ended, the job still queued behind a blocker that outlasts that wait).
+        (old, stream), (new, _), _ = queued_pair(client, pool, blocker, partial(streamed, "a", opening),
+                                                 partial(response, "a", opening, "other"))
+        if (old, new) != (200, 200) or not replaced_stream(stream):
+            failures.append(("queued stream", old, new, stream))
+        long_blocker = dict(blocker, max_tokens=30000)
+        with closing(client.stream("/v1/completions", long_blocker, stop_after=1)) as active, \
+                closing(client._conn()) as conn:
+            assert next(active)[1]["choices"][0]["text"]
+            body, headers = request("a", opening, "other", 8, stream=True)
+            conn.request("POST", "/v1/responses", json.dumps(body), {**client._headers(), **headers})
+            with conn.getresponse() as reply:
+                waiting = client.get("/v1/telemetry?recent=0")[1]["state"]["queued"]
+                replacement = pool.submit(partial(response, "a", opening, "other"))
+                stream = events(reply)
+                old = reply.status
+            next(active, None)
+        if (old, replacement.result()[0], waiting) != (200, 200, 1) or not replaced_stream(stream):
+            failures.append(("answered stream", old, waiting, stream))
 
         # Both protocols accept opaque strings, including the encoding used by the other protocol.
         codex = partial(response, "messages:1:s", opening)
         anonymous = partial(response, "", opening)
         for first, second, expected in ((messages, codex, 200), (codex, messages, 200),
-                                        (messages, anonymous, 409), (anonymous, messages, 500)):
-            (old, _), (new, _), queued = queued_pair(client, pool, blocker, first, second)
-            if (old, new) != (expected, 200) or (expected == 200 and queued != 2):
+                                        (messages, anonymous, 409), (anonymous, messages, 200)):
+            (old, reply), (new, _), queued = queued_pair(client, pool, blocker, first, second)
+            superseded = expected == 409 or first is anonymous
+            if (old, new) != (expected, 200) or (not superseded and queued != 2) or \
+                    (first is anonymous and not replaced(reply)):
                 failures.append(("cross API", old, new, queued))
 
         long = [{"role": "user", "content": long_prompt}]
@@ -68,4 +118,4 @@ def check(url):
 
 
 if __name__ == "__main__":
-    serve_cases(check)
+    serve_cases(check, ctx=32768)  # room for a blocker that outlasts the admission wait
