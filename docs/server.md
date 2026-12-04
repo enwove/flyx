@@ -378,7 +378,7 @@ Each packed Q4_0 block stores 32 nibbles (16 bytes) and one binary16 scale (2 by
 
 ### Inkling-2 Rounds
 
-Every option here but `moe_vec`, `moe_nvfp4_rounds`, `moe_situ` and `attn_round_far` changes only where and when kernels run, never a result bit. Each but `moe_nvfp4_rounds`, `moe_situ`, `attn_group`, `ahead_blocks`, `loop_gate_outs`, `attn_round_lean`, `attn_round_ctas`, `attn_round_far`, `prefetch` and `prefetch_k` also has a legacy environment spelling ([Environment Variables](#4-environment-variables)).
+Every option here but `moe_vec`, `moe_nvfp4_rounds`, `moe_situ` and `attn_round_far` changes only where and when kernels run, never a result bit. Each but `moe_nvfp4_rounds`, `moe_situ`, `attn_group`, `ahead_blocks`, `loop_gate_outs`, `attn_round_lean`, `attn_round_ctas`, `attn_round_far`, `prefetch`, `prefetch_k`, `side_drafts` and `draft_group_rows` also has a legacy environment spelling ([Environment Variables](#4-environment-variables)).
 
 | Key | Allowed Values | Default | Effect |
 |---|---|---|---|
