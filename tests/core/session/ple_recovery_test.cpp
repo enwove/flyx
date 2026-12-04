@@ -281,12 +281,13 @@ bool serial_late_submit_failure(Engine& engine, std::string* err) {
 // A round's failure its sequence keeps, at the backend's public entry points: a batch of two whose first member's
 // packed PLE row read fails once the batch passed its checks (cpu_ref runs the members in turn; on the CUDA backend the
 // failed one is the member whose row read came first).  Until a recovery the failed sequence's read() and launches
-// report it, and so do the calls that read or build on its state: checkpoint() (which would keep that state), the load
-// of a delta (begin > 0: the healthy member's [3, 4), saved after the batch), prefill(), replay_head's choice (its
-// query finds no head) and logits(); a batch with it is refused and runs nothing.  It recovers only from a known
-// state: a restore of the checkpoint taken at the prompt's end before the batch (a checkpoint a round past the position
-// it failed at is refused, and goes), a rewind to the position it read (0: reset) or to the start (1), each leaving no
-// checkpoint, or a whole snapshot's load, which leaves none either; each time its next round is a sequence's own.
+// report it, and so do the calls that read or build on its state: checkpoint() (which would keep that state: a new
+// checkpoint saved then has nothing to restore), the load of a delta (begin > 0: the healthy member's [3, 4), saved
+// after the batch), prefill(), replay_head's choice (its query finds no head) and logits(); a batch with it is refused
+// and runs nothing.  It recovers only from a known state: a restore of the checkpoint taken at the prompt's end before
+// the batch (a checkpoint a round past the position it failed at is refused, and goes), a rewind to the position it
+// read (0: reset) or to the start (1), each leaving no checkpoint, or a whole snapshot's load, which leaves none
+// either; each time its next round is a sequence's own.
 bool latched_failure(Engine& engine, std::string* err) {
   Session first(&engine), second(&engine), reference(&engine);
   for (Session* s : {&first, &second, &reference})
@@ -344,6 +345,11 @@ bool latched_failure(Engine& engine, std::string* err) {
       return refused("the healthy member's round of the batch");
     check(!fail_next, of + "a member's packed PLE row read failed in the batch");
     check(reports(backend->checkpoint(failed, 1)), of + "checkpoint() reports the failure, keeping no state");
+    // A new checkpoint saved on the failed member, then restored (checkpoint 3: none of either member's before): no
+    // state kept to restore, the failure standing.
+    check(reports(backend->checkpoint(failed, 3)) && backend->restore(failed, 3, want_prompt.tokens[0]) < 0 &&
+              reports(backend->launch(rd, failed, &gen)),
+          of + "a new checkpoint saved on it keeps no state: its restore is refused, the failure standing");
     uint64_t delta_bytes = 0;  // the healthy member's state at 4 past the prompt's end it shares: [3, 4)
     if (backend->checkpoint(healthy, 1) != 4 || backend->snapshot_bytes(healthy, 1, 3, &delta_bytes) != 0)
       return refused("the healthy member's checkpoint after the batch");
