@@ -616,27 +616,28 @@ void* expert_pages(size_t bytes, size_t resident, DevicePieces* out) {
 namespace {
 std::mutex g_probe_mu;
 int g_probe = -1;                    // under g_probe_mu: 1 the driver maps expert pages, 0 it does not, -1 not known yet
-int g_probe_short = 0;               // under g_probe_mu: probes refused for want of host memory so far
+bool g_probe_short = false;          // under g_probe_mu: the last probe refused for want of host memory
 std::string g_expert_pages_refusal;  // under g_probe_mu: why the probe refused
 }  // namespace
 
 // The driver's answer is probed once it is wanted and kept once it is definite; a later refusal of device pieces turns
 // VMM off for the process (map_range sets g_vmm_fallback), and then expert_pages maps nothing either, so the plan takes
 // the CPU path rather than fail to load.  A probe the driver refuses is the same, no mapped experts and its reason kept
-// for expert_pages_refusal, never an error of the load; but a refusal for want of host memory may be a moment's (another
-// program's), so a later call probes again, up to kProbeShortTries refusals in all, then that answer is kept too.
+// for expert_pages_refusal, never an error of the load; but a refusal for want of host memory says nothing of the device
+// and may be a moment's (another program's), so it is never kept: each later call probes again, and the first the host
+// has room for maps expert pages.
 bool expert_pages_supported() {
   if (!vmm_supported()) return false;
-  constexpr int kProbeShortTries = 3;
   std::lock_guard<std::mutex> lock(g_probe_mu);
   if (g_probe < 0) {
     try {
       DevicePieces probe;
       g_probe = expert_pages(vmm_granularity(), 0, &probe) != nullptr ? 1 : 0;
+      g_probe_short = false;
       if (g_probe) g_expert_pages_refusal.clear();
     } catch (const OutOfHostMemory& e) {
       g_expert_pages_refusal = std::string("the driver refused a host-backed page of experts: ") + e.what();
-      if (++g_probe_short >= kProbeShortTries) g_probe = 0;
+      g_probe_short = true;
       return false;
     } catch (const std::exception& e) {
       g_expert_pages_refusal = std::string("the driver refused a host-backed page of experts: ") + e.what();
@@ -650,10 +651,10 @@ void vmm_fallback_for_test(bool on) { g_vmm_fallback.store(on, std::memory_order
 
 std::string expert_pages_refusal() {
   {
-    // A refusal for want of host memory not kept yet is the reason of the plan just made without mapped experts: asked
+    // A refusal for want of host memory (never kept) is the reason of the plan just made without mapped experts: asked
     // for it, the driver is not probed again (the next plan's probe is), so the reason and the plan agree.
     std::lock_guard<std::mutex> lock(g_probe_mu);
-    if (g_probe < 0 && g_probe_short > 0) return g_expert_pages_refusal;
+    if (g_probe < 0 && g_probe_short) return g_expert_pages_refusal;
   }
   if (expert_pages_supported()) return {};
   if (const Vmm& v = vmm(); !v.missing.empty()) return v.missing + " (no virtual memory management)";
