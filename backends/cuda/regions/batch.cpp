@@ -5,8 +5,8 @@
 // contexts) runs on its slice of the rows, from and into its own state.  The 1..16-row kernels give a row the same
 // bits whatever the other rows are, so every sequence gets what a round of its own gives it.  When fused, each
 // sequence's GDN mixer runs gdn_round straight into its slice of the shared presplit buffer before one output GEMM;
-// attention writes its slice to act before the shared output GEMM (same bits as the generic path).  A stack of
-// relative-position attention and MoE blocks, and DSpark beside it: regions/batch_rel.cpp.
+// attention writes its slice to act before the shared output GEMM (same bits as the generic path).  A model's
+// stack of a shared round (SharedStack, regions/layers.h) takes its own nodes on every row: regions/batch_rel.cpp.
 #include "backends/cuda/regions/layers.h"
 
 namespace flyx::cuda {
@@ -444,6 +444,19 @@ bool rows_node(const flyx_node& n) {
          n.kind == FLYX_NODE_LOOP_PRELUDE || n.kind == FLYX_NODE_LOOP_NEXT || n.kind == FLYX_NODE_RES_MIX;
 }
 
+const SharedStack* shared_stack(const flyx_bmodel* m) { return m->need.max_bank > 0 ? &kRelStack : nullptr; }
+
+SharedRows::SharedRows(const BatchPass& round)
+    : bp(round), stack(shared_stack(round.seq[0].s->m)), all(round.seq[0]) {
+  all.rows = bp.rows;
+  all.v = bp.v;
+  all.strata = kStrataNone;
+  all.batch = &bp;
+  res.x_cur = bp.v.b.x;
+  hc_ = bp.seq[0].s->m->need.hc_streams > 0;
+  if (stack || hc_) all.res = &res;
+}
+
 void run_batch(const BatchPass& bp, BatchPart part) {
   // The round's parts (BatchPart): what each sequence launches ahead of the rows, the rows' pass, what each launches
   // after it; a whole round runs the three as its nodes come.
@@ -457,12 +470,12 @@ void run_batch(const BatchPass& bp, BatchPart part) {
   std::vector<size_t> mtp_members, dflash_members;
   std::vector<bool> has_conf(bp.seq.size(), true);
   const BatchDFlash& df = bp.seq[0].s->m->batch->dflash;
-  SharedRows shared(bp);  // every row at once, for a stack of relative-position attention and MoE blocks
+  SharedRows shared(bp);  // every row at once, and the model's stack of a shared round
   const size_t drafting = before ? bp.seq.size() : 0;  // (the sequences draft ahead of the rows)
   for (size_t idx = 0; idx < drafting; ++idx) {
     const Pass& ps = bp.seq[idx];
     const size_t ts = target_start(ps.p);
-    if (shared.drafts(idx)) continue;  // (DSpark's sequences of that stack: drafted together below)
+    if (shared.drafts(idx)) continue;  // (the stack's drafter: its sequences are drafted for together below)
     if (shared.hc_drafts(idx)) continue;  // (an MTP layer between hyper-connections: its sequences in lockstep)
     if (ts == 1 && ps.p->nodes[0].kind == FLYX_NODE_DRAFT && ps.p->nodes[0].arg0 > 0) {
       if (const auto* t = std::get_if<MtpBlock>(ps.p->block[0]);
@@ -509,7 +522,7 @@ void run_batch(const BatchPass& bp, BatchPart part) {
     own.v.L.st = bp.v.L.st;
     ps.p->impl[0]->fn(own, ps.p->nodes[0], ps.p->block[0]);
   }
-  shared.draft();
+  shared.draft(&has_conf);
   shared.hc_draft(&has_conf);
   // The target's nodes: the first sequence's plan names them (launch_batch checked the others run the same).
   const flyx_plan* p0 = bp.seq[0].p;
@@ -528,9 +541,9 @@ void run_batch(const BatchPass& bp, BatchPart part) {
       }
       continue;
     }
-    shared.before(n, b);
+    shared.before(p0, k);
     shared.before_hc(p0, k);
-    if (shared.bank_node(n, b)) continue;
+    if (shared.node(n, b, fused)) continue;  // (the stack's own node, on every row)
     if (shared.hc_node(n, b, fused)) continue;  // (a stack of hyper-connections: its blocks on every row)
     if (n.kind == FLYX_NODE_RUN) {
       if (const auto* e = std::get_if<EmbedBlock>(b)) {
@@ -583,7 +596,7 @@ void run_batch(const BatchPass& bp, BatchPart part) {
       }
       continue;
     }
-    if (shared.context(n, b)) continue;  // (DSpark's of that stack: its context's GEMMs on every row)
+    if (shared.context(n, b, k - t0)) continue;  // (the stack's drafter's, for the round's sequences)
     if (shared.hc_context(n, k - t0)) continue;  // (an MTP layer between hyper-connections: each sequence's rows)
     // Share drafter context GEMMs across all batch rows; DV's canvas pass (a warm-up's: its trees run alone),
     // a DSpark context not shared above, HC MTP, and EAGLE-4's context run a sequence at a time below.

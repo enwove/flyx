@@ -288,7 +288,7 @@ void mtp_draft_seqs(const BatchPass& bp, const MtpBlock& b, const std::vector<si
 }  // namespace
 
 bool SharedRows::hc_drafts(size_t i) {
-  const Pass& q = bp_.seq[i];
+  const Pass& q = bp.seq[i];
   if (!hc_ || target_start(q.p) != 1 || q.p->nodes[0].kind != FLYX_NODE_DRAFT || q.p->nodes[0].arg0 < 1) return false;
   const auto* t = std::get_if<MtpBlock>(q.p->block[0]);
   if (!t || !t->has_hc || (mtp_ && mtp_ != t)) return false;
@@ -300,14 +300,14 @@ bool SharedRows::hc_drafts(size_t i) {
 void SharedRows::hc_draft(std::vector<bool>* conf) {
   if (mtp_drafting_.empty()) return;
   if (mtp_drafting_.size() == 1) {  // a draft of its own, as its plan runs it
-    const Pass& q = bp_.seq[mtp_drafting_[0]];
+    const Pass& q = bp.seq[mtp_drafting_[0]];
     Pass own = q;
     own.v = rows_of(q.s);
-    own.v.L.st = bp_.v.L.st;
+    own.v.L.st = bp.v.L.st;
     q.p->impl[0]->fn(own, q.p->nodes[0], q.p->block[0]);
     return;
   }
-  mtp_draft_seqs(bp_, *mtp_, mtp_drafting_, !generic_impl(bp_.seq[mtp_drafting_[0]].p->impl[0]));
+  mtp_draft_seqs(bp, *mtp_, mtp_drafting_, !generic_impl(bp.seq[mtp_drafting_[0]].p->impl[0]));
   for (size_t i : mtp_drafting_) (*conf)[i] = false;  // (the group's pick keeps no draft's probability and margin)
 }
 
@@ -347,17 +347,17 @@ bool SharedRows::hc_node(const flyx_node& n, const Block* b, bool fused) {
 
 bool SharedRows::hc_context(const flyx_node& n, size_t at) {
   if (!hc_ || n.kind != FLYX_NODE_CONTEXT) return false;
-  for (const Pass& q : bp_.seq) {
+  for (const Pass& q : bp.seq) {
     const Block* b = q.p->block[target_start(q.p) + at];
     if (!b || !std::holds_alternative<MtpBlock>(*b)) return false;
   }
   // Each sequence's own node on its rows of the round: its hidden ring and the MTP layer's K/V at its positions.  The
   // pairs it gathers (the streams of each row: more rows than the sequence has) take the round's buffer from its
   // start, a sequence at a time.
-  for (const Pass& seq : bp_.seq) {
+  for (const Pass& seq : bp.seq) {
     Pass q = seq;
     const size_t j = target_start(q.p) + at;
-    q.v.b.mcat = bp_.v.b.mcat;
+    q.v.b.mcat = bp.v.b.mcat;
     q.p->impl[j]->fn(q, q.p->nodes[j], q.p->block[j]);
   }
   return true;

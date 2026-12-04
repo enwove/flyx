@@ -11,7 +11,7 @@
 // table, seq_tables), the generic ones once a sequence (shortconv_pass, rel_attn_prep, rel_attention).  Either way a
 // sequence's blocks are those of a round of its own, on its rows' values: the same bits.
 // A DSpark drafter beside that stack: the sequences that draft run its block a group at a time (dspark_draft_group;
-// the groups of a round side by side on the round's stream and its side stream, SharedRows::draft) and its context
+// the groups of a round side by side on the round's stream and its side stream, rel_draft) and its context
 // runs on every row (dspark_context_rows), so its weights too are read once for the sequences; each one's attention,
 // draft steps, hidden ring and caches stay its own.
 #include "backends/cuda/regions/layers.h"
@@ -199,7 +199,7 @@ namespace {
 // of one draft as its own one-row launch does (exact_1row; two rows and more score alike at any count), so every
 // sequence drafts what dspark_draft drafts for it.  Every launch of the group is on `st`, and writes only what its
 // members own (the first one's draft buffers, logits and scratch; each one's state, attention partials, scratch and
-// drafts): two groups, of other sequences each, run side by side on two streams (SharedRows::draft).
+// drafts): two groups, of other sequences each, run side by side on two streams (rel_draft).
 void dspark_draft_group(const BatchPass& bp, const DSparkBlock& b, const size_t* members, int n, bool fused,
                         cudaStream_t st) {
   flyx_seq* g = bp.seq[members[0]].s;  // its buffers hold the group's rows
@@ -320,46 +320,51 @@ void dspark_context_rows(const BatchPass& bp, const DSparkBlock& b) {
   }
 }
 
-}  // namespace
-
-bool SharedRows::context(const flyx_node& n, const Block* b) {
-  if (!all.res || n.kind != FLYX_NODE_CONTEXT || !b) return false;
+// DSpark's context node on every row at once (its mixes, norms and K/V projections; each sequence's rows into its
+// own ring and caches).
+bool rel_context(SharedRows& sr, const flyx_node& n, const Block* b, size_t) {
+  if (n.kind != FLYX_NODE_CONTEXT || !b) return false;
   const auto* d = std::get_if<DSparkBlock>(b);
   if (!d) return false;
-  bp_.own_launch();  // (each sequence's rows into its own ring and caches)
-  dspark_context_rows(bp_, *d);
+  sr.bp.own_launch();  // (each sequence's rows into its own ring and caches)
+  dspark_context_rows(sr.bp, *d);
   return true;
 }
 
-bool SharedRows::drafts(size_t i) {
-  const Pass& q = bp_.seq[i];
-  if (!all.res || target_start(q.p) != 1 || q.p->nodes[0].kind != FLYX_NODE_DRAFT || q.p->nodes[0].arg0 < 1)
-    return false;
+// DSpark's drafting for the round's sequences that draft with it: of one block, with the two-stage head.
+bool rel_drafts(SharedRows& sr, size_t i) {
+  const Pass& q = sr.bp.seq[i];
+  if (target_start(q.p) != 1 || q.p->nodes[0].kind != FLYX_NODE_DRAFT || q.p->nodes[0].arg0 < 1) return false;
   const auto* d = std::get_if<DSparkBlock>(q.p->block[0]);
-  if (!d || (dspark_ && dspark_ != d)) return false;
+  if (!d || (sr.drafter && sr.drafter != q.p->block[0])) return false;
   // The two-stage head's rows are what a group shares; the block's rows of a sequence fit a group's buffers.
   const auto& head = block<HeadBlock>(q.s->m, d->head);
   if (!draft_head_additive_ready(head, d->markov_w2, d->markov_coarse, d->markov_rank) ||
       q.p->nodes[0].arg0 + 1 > d->block)
     return false;
-  dspark_ = d;
-  drafting_.push_back(i);
+  sr.drafter = q.p->block[0];
+  sr.drafting.push_back(i);
   return true;
 }
 
-void SharedRows::draft() {
-  if (drafting_.empty()) return;
-  bp_.own_launch();  // (each sequence's anchor, attention and draft steps)
-  const DSparkBlock& b = *dspark_;
-  const bool fused = !generic_impl(bp_.seq[drafting_[0]].p->impl[0]);
+// The block once for each group of those sequences whose block rows fit a sequence's draft buffers together (the
+// drafter's layers and the head's 1-bit copy read once a group), each sequence's attention and draft steps its own:
+// every sequence gets the drafts its own node drafts, with their probability and margin.
+void rel_draft(SharedRows& sr, std::vector<bool>*) {
+  const BatchPass& bp = sr.bp;
+  const std::vector<size_t>& drafting = sr.drafting;
+  if (drafting.empty()) return;
+  bp.own_launch();  // (each sequence's anchor, attention and draft steps)
+  const DSparkBlock& b = std::get<DSparkBlock>(*sr.drafter);
+  const bool fused = !generic_impl(bp.seq[drafting[0]].p->impl[0]);
   // The groups: the next sequences whose block rows fit one sequence's draft buffers together (ends: one past each
   // group's last).
   std::vector<size_t> ends;
-  for (size_t at = 0; at < drafting_.size();) {
+  for (size_t at = 0; at < drafting.size();) {
     int rows = 0;
     size_t end = at;
-    for (; end < drafting_.size(); ++end) {
-      const int r = std::min(b.block, bp_.seq[drafting_[end]].p->nodes[0].arg0 + 1);
+    for (; end < drafting.size(); ++end) {
+      const int r = std::min(b.block, bp.seq[drafting[end]].p->nodes[0].arg0 + 1);
       if (rows + r > b.block) break;
       rows += r;
     }
@@ -370,7 +375,7 @@ void SharedRows::draft() {
   // so that adjacent groups run side by side (a group writes only what its own sequences hold: dspark_draft_group).
   // The round's stream goes on to the rows' tokens, which are the drafts, once both are done.  Option side_drafts=0:
   // the groups one after the other.  The same drafts either way.
-  const Launch& L = bp_.v.L;
+  const Launch& L = bp.v.L;
   const SideStream* side =
       ends.size() >= 2 && L.side && L.side->st && opts(L).side_stream && opts(L).side_drafts ? L.side : nullptr;
   if (side) {
@@ -381,9 +386,9 @@ void SharedRows::draft() {
   for (size_t k = 0; k < ends.size(); at = ends[k++]) {
     const cudaStream_t st = side && k % 2 == 1 ? side->st : L.st;
     if (ends[k] - at >= 2) {
-      dspark_draft_group(bp_, b, drafting_.data() + at, int(ends[k] - at), fused, st);
+      dspark_draft_group(bp, b, drafting.data() + at, int(ends[k] - at), fused, st);
     } else {  // a block of its own, as its plan runs it
-      const Pass& q = bp_.seq[drafting_[at]];
+      const Pass& q = bp.seq[drafting[at]];
       Pass own = q;
       own.v = rows_of(q.s);
       own.v.L.st = st;
@@ -396,26 +401,23 @@ void SharedRows::draft() {
   }
 }
 
-SharedRows::SharedRows(const BatchPass& bp) : all(bp.seq[0]), bp_(bp) {
-  all.rows = bp.rows;
-  all.v = bp.v;
-  all.strata = kStrataNone;
-  all.batch = &bp;
-  res.x_cur = bp.v.b.x;
-  hc_ = bp.seq[0].s->m->need.hc_streams > 0;
-  if (bp.seq[0].s->m->need.max_bank > 0 || hc_) all.res = &res;
+// A sublayer's pending ShortConv lands in x ahead of a node that does not take it itself.
+void rel_before(SharedRows& sr, const flyx_plan* p, size_t k) {
+  if (!takes_pending(p->nodes[k], p->block[k])) flush_pending_post_conv(sr.all, true);
 }
 
-void SharedRows::before(const flyx_node& n, const Block* b) {
-  if (!takes_pending(n, b)) flush_pending_post_conv(all, true);
-}
-
-bool SharedRows::bank_node(const flyx_node& n, const Block* b) {
+// The AttnRes and loop nodes (RES_RESET, LOOP_PRELUDE, LOOP_NEXT, RES_MIX) on every row; the stack's blocks are
+// run_batch's own (rel_attn_layer and moe_layer on SharedRows::all).
+bool rel_node(SharedRows& sr, const flyx_node& n, const Block* b, bool) {
   if (n.kind != FLYX_NODE_RES_RESET && n.kind != FLYX_NODE_LOOP_PRELUDE && n.kind != FLYX_NODE_LOOP_NEXT &&
       n.kind != FLYX_NODE_RES_MIX)
     return false;
-  run_node(all, n, b);
+  run_node(sr.all, n, b);
   return true;
 }
+
+}  // namespace
+
+const SharedStack kRelStack = {rel_before, rel_node, rel_drafts, rel_draft, rel_context};
 
 }  // namespace flyx::cuda
