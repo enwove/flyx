@@ -119,7 +119,7 @@ function FitTag({ size, serving, fit }) {
   if (serving && m && known(m.ledger_budget) && m.ledger_budget > 0 && known(m.ledger_used) && m.ledger_used > 0)
     return html`<span class="tag2 ok" title=${t("Loaded: " + gibOf(m.ledger_used) + " of " + gibOf(m.ledger_budget) + " GiB")}>${t("fits")}</span>`;
   if (fit && fit.kind === "unknown")
-    return html`<span class="tag2" title=${t("Not known: a header of the file's other parts could not be read, and whether one holds a table the load keeps off the GPU decides whether it fits.")}>?</span>`;
+    return html`<span class="tag2" title=${t("Not known: whether it fits turns on whether one of the file's other parts holds a table the load keeps off the GPU, and that part was not read (the model's architecture is not known here, or the part's header could not be read).")}>?</span>`;
   if (fit && fit.kind) {
     const where = gb(fit.gpu_bytes) + " GB on the GPU (" + gibOf(fit.gpu_room) + " GiB for a model), " + gb(fit.host_bytes) +
                   " GB in host memory (" + gibOf(fit.host_room) + " GiB for a load)" +

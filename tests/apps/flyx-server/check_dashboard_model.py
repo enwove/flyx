@@ -1486,7 +1486,7 @@ def check_local_fit(open_page, remembered):
     view(page, "library")
     page.locator('#src-seg [data-src="local"]').click()
     cases = ((big["name"], "fits with RAM", ("15.1 GB", "9.6 GB", "11.5 GB")),
-             (unread["name"], "?", ("could not be read",)))
+             (unread["name"], "?", ("was not read", "architecture is not known", "could not be read")))
     for name, tag, figures in cases:
         page.locator('#lc-list .prow.model[data-model="%s"]' % name.replace("\\", "\\\\")).click()
         detail = page.locator("#lc-detail .dchips .tag2").last

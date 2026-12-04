@@ -152,6 +152,31 @@ std::string file_head(const fs::path& file, uint64_t size) {
   return in.read(head.data(), std::streamsize(head.size())) ? head : std::string();
 }
 
+// table_in_part of a part on disk, kept while the file keeps its size and time: a listing made again (each dashboard
+// refresh, a --models-dir on a network share) reads none of the headers it read; one that could not be read is read
+// again.
+std::optional<uint64_t> local_table_in_part(const fs::path& file, uint64_t size, const std::string& table) {
+  static std::mutex mu;
+  static std::map<std::string, std::tuple<uint64_t, fs::file_time_type, uint64_t>> known;  // "path|table" -> its bytes
+  std::error_code ec;
+  const fs::file_time_type modified = fs::last_write_time(file, ec);
+  if (ec) return table_in_part(file_head(file, size), size, table);
+  const std::string key = from_path(file) + "|" + table;
+  {
+    std::lock_guard<std::mutex> lock(mu);
+    if (const auto it = known.find(key);
+        it != known.end() && std::get<0>(it->second) == size && std::get<1>(it->second) == modified)
+      return std::get<2>(it->second);
+  }
+  const std::optional<uint64_t> here = table_in_part(file_head(file, size), size, table);
+  if (here) {
+    std::lock_guard<std::mutex> lock(mu);
+    if (known.size() >= 2048 && known.find(key) == known.end()) known.clear();
+    known[key] = {size, modified, *here};
+  }
+  return here;
+}
+
 // The table a GGUF on disk keeps in parts of its own (`parts`: every file of it, as gguf_part_paths names them), of
 // architecture `arch` (its first part's; "" where not read: every later part may hold the table).
 TableBytes local_table_bytes(const std::vector<std::string>& parts, const std::string& arch,
@@ -165,7 +190,7 @@ TableBytes local_table_bytes(const std::vector<std::string>& parts, const std::s
     if (ec) continue;
     std::optional<uint64_t> here;
     if (!table.empty() && (!allow || allow(parts[i])))
-      here = table_in_part(file_head(to_path(parts[i]), size), size, table);
+      here = local_table_in_part(to_path(parts[i]), size, table);
     if (here) out.bytes += *here;
     else out.unread = std::max(out.unread, size);
   }

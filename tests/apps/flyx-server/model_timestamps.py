@@ -259,8 +259,9 @@ def table_split(data_bytes):
 def check_split_tables(url, root):
     """A split GGUF of this machine, in a folder and in the Hugging Face cache, is listed with the table it keeps in a
     file of its own (found by that file's header, as GET /v1/hub/files finds it) and its fit (null here: cpu_ref has no
-    GPU budget); a file whose header cannot be read gives no table.  Browsing to any of a split's files answers with the
-    split, as a load of any of them reads them all."""
+    GPU budget); a file whose header cannot be read gives no table, and one read is not read again while it keeps its
+    size and time.  Browsing to any of a split's files answers with the split, as a load of any of them reads them
+    all."""
     folder, commit = root / "split", "d" * 40
     snap = root / "hub" / "models--acme--Split-GGUF" / "snapshots" / commit
     (root / "hub" / "models--acme--Split-GGUF" / "refs").mkdir(parents=True)
@@ -280,6 +281,17 @@ def check_split_tables(url, root):
         assert row["parts"] == 2 and row["table_size"] == table and "fit" in row and row["fit"] is None, row
     garbled = rows["Garbled-IQ4_XS-00001-of-00002.gguf"]
     assert garbled["parts"] == 2 and garbled["table_size"] is None and "fit" in garbled, garbled
+    # A part's header is read once while the file keeps its size and time: listed again, the folder reads none of
+    # it (its bytes changed under the same size and time give the same answer); a new time has it read again.
+    part2 = folder / "Split-Q4_K_M-00002-of-00002.gguf"
+    was = part2.stat()
+    part2.write_bytes(b"not a GGUF header".ljust(len(second), b"\0"))
+    for later, size in ((0, table), (10 ** 9, None)):
+        os.utime(part2, ns=(was.st_atime_ns, was.st_mtime_ns + later))
+        with urlopen(url + "/v1/hub/dir?path=" + quote(str(folder)), timeout=5) as response:
+            row = next(m for m in json.load(response)["models"] if m["file"] == "Split-Q4_K_M-00001-of-00002.gguf")
+        assert row["table_size"] == size, (later, row)
+    part2.write_bytes(second)
     for part in ("00001", "00002"):
         path = folder / ("Split-Q4_K_M-%s-of-00002.gguf" % part)
         with urlopen(url + "/v1/hub/dir?path=" + quote(str(path)), timeout=5) as response:
