@@ -551,7 +551,9 @@ __device__ __forceinline__ void moe_expert_task(
   }
 }
 
-// The grid: (tasks, column blocks) where the block type has no local table, else (column blocks, tasks).  MINB: the
+// The grid: (task slots, column blocks) where the block type has no local table, else (column blocks, task slots);
+// a slot of an expert that takes several (moe_blocks_ops.h: kMoeExpertParts) takes its share of the column blocks
+// in the grid's first rows of them and none after.  MINB: the
 // blocks an SM the kernel is compiled to fit (its registers a thread at most 65536 / (256 MINB); 0: as they come):
 // what an SM gets through goes with the warps it holds, and the units a lane keeps decoded are most of a thread's
 // registers.
@@ -570,11 +572,15 @@ __global__ void __launch_bounds__(32 * kMoeDp4aWarps, MINB)
   const int task = int(SWAP ? blockIdx.x : blockIdx.y);
   if (task >= *n_tasks) return;
   const MoeTask tk = tasks[task];
-  const int col0 = (int(SWAP ? blockIdx.y : blockIdx.x) * kMoeDp4aWarps + int(threadIdx.x >> 5)) * (FUSE_ACT ? 1 : NCP);
+  // The slot's column block: part j of m slots takes j, j + m, ... (kMoeTaskPartShift); past the last: none.
+  const int nb = tk.nb & 0xFF, part = (tk.nb >> kMoeTaskPartShift) & 0xFF;
+  const int parts = ((tk.nb >> kMoeTaskPartsShift) & 0xFF) + 1;
+  const int cb = int(SWAP ? blockIdx.y : blockIdx.x) * parts + part;
+  const int col0 = (cb * kMoeDp4aWarps + int(threadIdx.x >> 5)) * (FUSE_ACT ? 1 : NCP);
   if constexpr (kNoLocalTable<F>) {
     typename F::Local local{};
     moe_expert_task<F, FUSE_ACT, IS_DOWN, UL, NCP>(T, local, q8_a, q8_d, q8_s, W, D, RS, W_up, D_up, RS_up, N_exp,
-                                                   I_or_H, K, tk.expert, tk.nb, pairs + tk.p0, col0, top_k, situ_beta,
+                                                   I_or_H, K, tk.expert, nb, pairs + tk.p0, col0, top_k, situ_beta,
                                                    situ_linear_beta, out, ld_out, act_bf16, exact_situ != 0);
   } else {
     __shared__ typename F::Local local;
@@ -583,7 +589,7 @@ __global__ void __launch_bounds__(32 * kMoeDp4aWarps, MINB)
       __syncthreads();
     }
     moe_expert_task<F, FUSE_ACT, IS_DOWN, UL, NCP>(T, local, q8_a, q8_d, q8_s, W, D, RS, W_up, D_up, RS_up, N_exp,
-                                                   I_or_H, K, tk.expert, tk.nb, pairs + tk.p0, col0, top_k, situ_beta,
+                                                   I_or_H, K, tk.expert, nb, pairs + tk.p0, col0, top_k, situ_beta,
                                                    situ_linear_beta, out, ld_out, act_bf16, exact_situ != 0);
   }
 }

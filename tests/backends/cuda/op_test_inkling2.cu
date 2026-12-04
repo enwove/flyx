@@ -2660,8 +2660,9 @@ void test_moe_dp4a_variants() {
 // bits: NVFP4's planes in 8 bits and Q8_0, K of one to four units a lane (96: lanes without a unit; 1152 and 2304:
 // lanes of one unit more than the others; 4096), rounds of 2 to 48 rows whose experts have from one pair to one in
 // every row (33 and 48 rows: more than the 32 pairs of a task), raw gate|up, fused SiTU in float32 and bf16, each
-// pair's down row and the weighted sum; odd widths, so the last warp and column group are partly filled, and padding
-// after every output row, which no kernel may write.
+// pair's down row and the weighted sum; odd widths, so the last warp and column group are partly filled (and a task
+// in two slots has an odd count of column blocks to share), and padding after every output row, which no kernel may
+// write.
 void test_moe_expert_tasks() {
   constexpr int R = 48, E = 15, top_k = 4, I = 35, H = 37;
   constexpr int ld_down = H + 5;
@@ -2732,6 +2733,7 @@ void test_moe_expert_tasks() {
       base_launch.round_rows = true;
       KernelOptions options = base_opts;
       options.moe_expert_tasks = 2;
+      options.moe_expert_spread = 0;
       Launch launch = base_launch;
       launch.opt = &options;
       {
@@ -2742,20 +2744,27 @@ void test_moe_expert_tasks() {
                     name, K);
         g_fail += !takes;
       }
+      // Each with every task in one slot, and with the tasks of 2 and of 5 pairs or more in two (moe_expert_spread).
       auto check = [&](const char* op, int words_per_row, int max_rows, auto run) {
         float* alone = dev<float>(R * words_per_row);
         float* got = dev<float>(R * words_per_row);
         CK(cudaMemset(alone, 0xff, R * words_per_row * sizeof(float)));
         for (int r = 0; r < R; ++r) run(r, 1, base_launch, alone + r * words_per_row);
-        for (int rows : {2, 3, 5, 16, 17, 33, R}) {
-          if (rows > max_rows) continue;
-          const size_t words = size_t(rows) * words_per_row;
-          CK(cudaMemset(got, 0xff, words * sizeof(float)));
-          run(0, rows, launch, got);
-          expect_device_bits(std::string("MoE ") + name + " K=" + std::to_string(K) + " " + op +
-                                 " whole-expert tasks R=" + std::to_string(rows) + " vs default R=1",
-                             got, alone, words);
+        for (int spread : {0, 2, 5}) {
+          options.moe_expert_spread = spread;
+          for (int rows : {2, 3, 5, 16, 17, 33, R}) {
+            if (rows > max_rows) continue;
+            const size_t words = size_t(rows) * words_per_row;
+            CK(cudaMemset(got, 0xff, words * sizeof(float)));
+            run(0, rows, launch, got);
+            expect_device_bits(std::string("MoE ") + name + " K=" + std::to_string(K) + " " + op +
+                                   " whole-expert tasks R=" + std::to_string(rows) +
+                                   (spread ? ", two slots from " + std::to_string(spread) + " pairs" : std::string()) +
+                                   " vs default R=1",
+                               got, alone, words);
+          }
         }
+        options.moe_expert_spread = 0;
         CK(cudaFree(alone));
         CK(cudaFree(got));
       };
@@ -4277,14 +4286,17 @@ void test_inkling2_moe() {
       }
       // Whole-expert tasks (option moe_expert_tasks): the same against float64 and each row alone, the down GEMM
       // over its own tasks and over the gate|up GEMM's.
-      {
+      // And with a task of three pairs or more in two task slots (option moe_expert_spread).
+      for (int spread : {0, 3}) {
         KernelOptions expert_opts = q8_opts;
         expert_opts.moe_expert_tasks = 2;
+        expert_opts.moe_expert_spread = spread;
         for (const Case& c : {Case{16, 8, false, "8 rows"}, Case{0, 16, false, "16 rows"},
                               Case{0, R, true, "a wide round of 37"}})
           for (bool serve : {false, true}) {
             const Got g = run(&expert_opts, c.r0, c.rows, 0, c.round, serve), w = want(c.r0, c.rows);
             const std::string at = std::string("nvfp4 q8 rounds, whole-expert tasks, ") + c.what +
+                                   (spread ? ", two slots from 3 pairs" : "") +
                                    (serve ? ", down over the gate|up tasks" : "");
             expect(at + " gate|up raw", g.raw, w.raw, 5e-5);
             expect(at + " gate|up SiTU", g.act, w.act, 1.5e-4);

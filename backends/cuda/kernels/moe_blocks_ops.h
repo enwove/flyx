@@ -107,6 +107,14 @@ constexpr int kMoeExpertRows = 32;
 // others'.
 constexpr int kMoeExpertFuseBlocks = 3, kMoeExpertBlocks = 4;
 constexpr int kMoeDp4aExpertTasks = 1 << 8;
+// A whole-expert task's MoeTask::nb: its pairs in the low byte.  An expert of more pairs than most of its call's can
+// take kMoeExpertParts task slots (moe.cu's group_tasks, `spread`): the slot's part j in bits 8 to 15, the parts m less one in bits 16
+// to 23, and the slot takes the column blocks j, j + m, ... of the grid's (the m slots every column block once).
+// Such an expert's blocks last longer than the others' (a block takes all its pairs), and a grid starts its blocks
+// in order: in one slot the expert's last blocks start with the grid's last and the kernel ends when they do; in m
+// slots they are all started in the first m-th of the grid.  The dp4a tile's entries hold their pairs alone.
+constexpr int kMoeExpertParts = 2;
+constexpr int kMoeTaskPartShift = 8, kMoeTaskPartsShift = 16;
 
 // dp4a: the moe_dp4a configuration of the dp4a kernel, one compiled for the type (moe_dp4a_cfg_compiled).  mma: the
 // rows of a tensor-core task (moe.cu's moe_mma_rows): 64 the prompt passes' kernel, 16 the one with the rounds' bits,

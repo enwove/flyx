@@ -146,6 +146,8 @@ struct KernelOptions {
                               // configuration (moe_dp4a_name); -1: the tables' rules (moe_gate_up_dp4a)
   int moe_expert_tasks = -1;  // the rows from which a staged packed expert dp4a GEMM takes whole experts as its
                               // tasks (moe_expert_tasks); 0: never; -1: the GPU's tuning table's.  Same bits
+  int moe_expert_spread = -1;  // the pairs from which a whole-expert task can take its task slots in parts
+                               // (moe_expert_spread); 0: one slot a task; -1: the GPU's tuning table's.  Same bits
   bool side_stream = true;    // a round's narrow GEMMs of a stack on the launch's side stream (gemm_blocks_staged_runs)
   int lora_lanes = 0;         // measurement: an adapter's second product with this many lanes an output (lora_lanes)
   bool lora_glu = true;       // the SwiGLU takes gate's and up's adapter products, for ranks of one lane (LoraGlu)
@@ -2753,6 +2755,12 @@ int moe_gate_up_dp4a(int tuning, int dtype, int rows);
 // (moe_expert_tasks in variants/<arch>/tables/<sku>.toml), a block type the kernel is compiled for and K it holds in
 // registers.  The same bits either way.
 bool moe_expert_tasks(const Launch& L, const ExpertMat& W, int rows, int K);
+// The pairs from which a whole-expert task of W's block type can take kMoeExpertParts task slots, each its part of
+// the grid's column blocks (moe_blocks_ops.h), so that the blocks of an expert of many pairs, which last longer, are
+// all started early in the grid (group_tasks: a task of that many pairs that is also twice the call's smallest and
+// no smaller than its mean): KernelOptions::moe_expert_spread, else the GPU's tuning table's for the block type
+// (moe_expert_spread in the table); 0: every task one slot.  The same bits either way.
+int moe_expert_spread(const Launch& L, const ExpertMat& W);
 // What one of a fused round's MoE kernels may leave for the next without a staging launch between them, the
 // round's 1..16 rows in one chunk of the scratch.  moe_round_q8: the gate|up GEMM on W reads rows staged in 8 bits
 // (q8_ready below: staged already, by rmsnorm_moe_q8); moe_round_bf16_down: the NVFP4 down GEMM in MMA mode (L's

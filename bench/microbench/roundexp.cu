@@ -14,14 +14,16 @@
 //
 //   n=8 w=2          sessions, rows a session; mix=1: each session of a visit a prompt of another set
 //   layers=nvfp4     the layers whose routes and block type the visits take: nvfp4 (physical layers 0-5, 18, 19, NVFP4
-//                    planes in 8 bits) or q8 (layers 20-23, Q8_0 experts)
+//                    planes in 8 bits) or q8 (layers 20-23, Q8_0 experts); layer=L: that physical layer's routes alone
 //   visits=48 banks=6 reps=20 turns=3
 //   filler=108       us of the filler kernel a visit (0: none); fill_mb=0: megabytes it reads through L2
 //   syn=D,T          synthetic routes instead of the file's
 //   expert=-1        KernelOptions::moe_expert_tasks (rows from which a task is a whole expert; 0: the dp4a tile's
 //                    tasks of four pairs; -1: the GPU's table's)
+//   spread=-1        KernelOptions::moe_expert_spread (pairs from which a whole-expert task takes two task slots; 0:
+//                    one slot a task; -1: the GPU's table's)
 //   dp4a=-1 pdl=1    KernelOptions::moe_dp4a (a configuration's index; -1: the rules'), KernelOptions::pdl
-// expert, dp4a and pdl take lists (expert=0,2): every combination is measured in turns, TURNS times, REPS launches of
+// expert, spread, dp4a and pdl take lists (expert=0,2): every combination is measured in turns, TURNS times, REPS launches of
 // the graph each.  A line a combination: us a visit of the whole visit, of the visit without the two expert GEMM
 // calls (filler, staging, router, route) and their difference, the experts' segment (grouping, gate|up, staging,
 // down, weighted sum), beside the distinct experts' bytes at the bus rate `cuda_bench stream` gives; and the FNV-1a
@@ -195,8 +197,8 @@ uint64_t fnv(const void* p, size_t bytes, uint64_t h) {
 
 void bench_roundexp(int argc, char** argv) {
   if (argc < 3) {
-    std::printf("usage: cuda_bench roundexp ROUTES|- [n=8] [w=2] [mix=0] [layers=nvfp4|q8] [visits=48] [banks=6] [reps=20] "
-                "[turns=3] [filler=108] [fill_mb=0] [syn=D,T] [expert=-1[,N...]] [dp4a=-1[,...]] [pdl=1[,0]]\n");
+    std::printf("usage: cuda_bench roundexp ROUTES|- [n=8] [w=2] [mix=0] [layers=nvfp4|q8] [layer=L] [visits=48] [banks=6] [reps=20] "
+                "[turns=3] [filler=108] [fill_mb=0] [syn=D,T] [expert=-1[,N...]] [spread=-1[,N...]] [dp4a=-1[,...]] [pdl=1[,0]]\n");
     std::exit(2);
   }
   Args a;
@@ -230,7 +232,8 @@ void bench_roundexp(int argc, char** argv) {
     for (int v = 0; v < visits; ++v) vis.push_back(synthetic_visit(R, syn[0], syn[1], uint32_t(v)));
   } else {
     const Windows win = read_routes(argv[2]);
-    const std::vector<int> layers = q8_layers ? std::vector<int>{20, 21, 22, 23} : std::vector<int>{0, 1, 2, 3, 4, 5, 18, 19};
+    std::vector<int> layers = q8_layers ? std::vector<int>{20, 21, 22, 23} : std::vector<int>{0, 1, 2, 3, 4, 5, 18, 19};
+    if (a.num("layer", -1) >= 0) layers = {a.num("layer", -1)};  // one physical layer's routes alone
     int sets = 0, depths = 0;
     for (const auto& kv : win) sets = std::max(sets, kv.first[0] + 1), depths = std::max(depths, kv.first[1] + 1);
     const int groups = 8 / n, combos = sets * depths * groups, nl = int(layers.size());
@@ -374,10 +377,10 @@ void bench_roundexp(int argc, char** argv) {
                 cycles, filler_us);
   }
 
-  const std::vector<int> experts = a.list("expert", -1), dp4as = a.list("dp4a", -1);
+  const std::vector<int> experts = a.list("expert", -1), spreads = a.list("spread", -1), dp4as = a.list("dp4a", -1);
   const std::vector<int> pdls = a.list("pdl", g_bench_opts.pdl ? 1 : 0);
   struct Case {
-    int expert, dp4a, pdl;
+    int expert, spread, dp4a, pdl;
     cudaGraphExec_t fill = nullptr, pre = nullptr, full = nullptr;
     double t_fill = 0, t_pre = 0, t_full = 0, lo = 1e30, hi = 0;
     uint64_t hash = 0;
@@ -385,11 +388,13 @@ void bench_roundexp(int argc, char** argv) {
   std::vector<Case> cases;
   for (int p : pdls)
     for (int d : dp4as)
-      for (int e : experts) cases.push_back(Case{e, d, p});
+      for (int e : experts)
+        for (int sp : spreads) cases.push_back(Case{e, sp, d, p});
   auto set_options = [&](const Case& c) {
     options.pdl = c.pdl != 0;
     options.moe_dp4a = c.dp4a;
     options.moe_expert_tasks = c.expert;
+    options.moe_expert_spread = c.spread;
   };
   for (Case& c : cases) {
     set_options(c);
@@ -409,8 +414,8 @@ void bench_roundexp(int argc, char** argv) {
       c.lo = std::min(c.lo, full), c.hi = std::max(c.hi, full);
     }
   std::vector<float> host_y(size_t(R) * kH), host_act(size_t(P) * kI);
-  std::printf("%-6s %-9s %-3s | %9s %9s %9s | %9s %14s | %s\n", "expert", "dp4a", "pdl", "visit_us", "filler_us",
-              "before_us", "experts_us", "visit lo..hi", "hash");
+  std::printf("%-6s %-6s %-9s %-3s | %9s %9s %9s | %9s %14s | %s\n", "expert", "spread", "dp4a", "pdl", "visit_us",
+              "filler_us", "before_us", "experts_us", "visit lo..hi", "hash");
   for (Case& c : cases) {
     set_options(c);
     CK(cudaGraphLaunch(c.full, 0));
@@ -419,7 +424,7 @@ void bench_roundexp(int argc, char** argv) {
     CK(cudaMemcpy(host_act.data(), act, host_act.size() * sizeof(float), cudaMemcpyDeviceToHost));
     c.hash = fnv(host_act.data(), host_act.size() * sizeof(float),
                  fnv(host_y.data(), host_y.size() * sizeof(float), 1469598103934665603ull));
-    std::printf("%-6d %-9s %-3d | %9.2f %9.2f %9.2f | %9.2f %6.1f..%-6.1f | %016llx\n", c.expert,
+    std::printf("%-6d %-6d %-9s %-3d | %9.2f %9.2f %9.2f | %9.2f %6.1f..%-6.1f | %016llx\n", c.expert, c.spread,
                 moe_dp4a_name(c.dp4a), c.pdl, c.t_full, c.t_fill, c.t_pre, c.t_full - c.t_pre, c.lo, c.hi,
                 static_cast<unsigned long long>(c.hash));
     CK(cudaGraphExecDestroy(c.fill));

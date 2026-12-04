@@ -61,9 +61,9 @@ def generate(tables):
         return open(out, encoding="utf-8").read(), None
 
 
-def expert_task_rows(text):
-    """kMoeExpertTasks' rows, a GPU each: '{rows by block type}'."""
-    body = re.search(r"inline constexpr int kMoeExpertTasks\[\]\[\d+\] = \{(.*?)\n\};", text, re.S).group(1)
+def expert_task_rows(text, array="kMoeExpertTasks"):
+    """A by-block-type array's rows (kMoeExpertTasks, kMoeExpertSpread), a GPU each: '{values by block type}'."""
+    body = re.search(r"inline constexpr int %s\[\]\[\d+\] = \{(.*?)\n\};" % array, text, re.S).group(1)
     return [line.strip().rstrip(",") for line in body.strip().splitlines()]
 
 
@@ -220,6 +220,22 @@ if text:
     got = [(r[nv], r[q8], sum(r) - r[nv] - r[q8]) for r in rows]
     check(got == [(2, 17, 0), (2, 17, 0), (9, 0, 0), (0, 0, 0)],
           "moe_expert_tasks: the table's own, the inherited one, an inheriting table's own, none", got)
+    check(all(set(row.strip("{}").split(", ")) == {"0"} for row in expert_task_rows(text, "kMoeExpertSpread")),
+          "moe_expert_spread: none says", expert_task_rows(text, "kMoeExpertSpread"))
+
+# The pairs from which a whole-expert task takes its task slots in parts, by GPU and block type, inherited the same
+# way, beside moe_expert_tasks.
+text, err = generate({"a": 'sku = "a"\nmoe_expert_tasks = { NVFP4 = 2 }\nmoe_expert_spread = { NVFP4 = 5, Q8_0 = 8 }\n',
+                      "b": 'sku = "b"\ninherit = "a"\nmoe_expert_spread = { Q8_0 = 0 }\n', "c": 'sku = "c"\ninherit = "a"\n'})
+check(text is not None, "tables that say moe_expert_spread generate", err)
+if text:
+    nv, q8 = gen.GGML_TYPES.index("NVFP4"), gen.GGML_TYPES.index("Q8_0")
+    rows = [[int(v) for v in row.strip("{}").split(", ")] for row in expert_task_rows(text, "kMoeExpertSpread")]
+    got = [(r[nv], r[q8], sum(r) - r[nv] - r[q8]) for r in rows]
+    check(got == [(5, 8, 0), (0, 0, 0), (5, 8, 0)],
+          "moe_expert_spread: the table's own, an inheriting table's own (whole), the inherited one", got)
+    rows = [[int(v) for v in row.strip("{}").split(", ")] for row in expert_task_rows(text)]
+    check([r[nv] for r in rows] == [2, 2, 2], "moe_expert_tasks beside moe_expert_spread: inherited", rows)
 
 # From how many blocks a launch's weights are asked of L2 ahead of it, by GPU: a table's own count, else none (0):
 # no table inherits one.
@@ -667,6 +683,10 @@ refusals = {
     "moe_expert_tasks that is no table": ('moe_expert_tasks = 2\n', "moe_expert_tasks takes a table"),
     "moe_expert_tasks of a type without the kernel": ('moe_expert_tasks = { Q4_K = 2 }\n',
                                                       "moe_expert_tasks takes a table"),
+    "moe_expert_spread of one pair": ('moe_expert_spread = { NVFP4 = 1 }\n', "moe_expert_spread takes the pairs"),
+    "moe_expert_spread past a task's pairs": ('moe_expert_spread = { NVFP4 = 33 }\n',
+                                              "moe_expert_spread takes the pairs"),
+    "moe_expert_spread that is no table": ('moe_expert_spread = 5\n', "moe_expert_spread takes a table"),
     "a drafting rule that names its chunks": (
         "[rules]\nbf16_draft = [{ rows = [17, 64], nt = 1, chunks = 4, unroll = 4, parts = 1 }]\n",
         "names rows, nt and unroll alone"),
