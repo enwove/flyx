@@ -593,6 +593,13 @@ bool MappedFile::read_at(uint64_t offset, void* data, size_t n) const {
   return offset <= size_ && n <= size_ - offset && read_exact(reinterpret_cast<HANDLE>(handle_), offset, data, n, &err);
 }
 
+uint64_t disk_bytes(const std::string& path) {
+  DWORD high = 0;
+  const DWORD low = GetCompressedFileSizeW(wide(path).c_str(), &high);
+  if (low == INVALID_FILE_SIZE && GetLastError() != NO_ERROR) return 0;
+  return (uint64_t(high) << 32) | low;
+}
+
 FileLock::~FileLock() {
   if (handle_ != -1) CloseHandle(reinterpret_cast<HANDLE>(handle_));
 }

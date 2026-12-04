@@ -110,13 +110,16 @@ function modelBudget() {
 // (no layout, context, drafter or projector), so the tag says it compares the file's size with the budget, nothing
 // more; the engine sizes the rest as it loads and says what it gave up.  The titles are sentences the languages'
 // rules know (i18n/*.js), their figures in them.
-// A Hub file the server counted (its "fit": plan::fit_file, GET /v1/hub/files) says where the load puts its bytes on
-// this machine: the GPU as far as its budget goes, host memory the rest, a table the load reads from the file (Qwen4's
-// n-gram table) in host memory or mapped from the disk.
+// A GGUF the server counted (its "fit": plan::fit_file; GET /v1/hub/files, /v1/hub/cached and /v1/hub/dir) says where
+// the load puts its bytes on this machine: the GPU as far as its budget goes, host memory the rest, a table the load
+// reads from the file (Qwen4's n-gram table) in host memory or mapped from the disk.  "unknown": a header of the file's
+// other parts was not read, and whether one is that table decides it.
 function FitTag({ size, serving, fit }) {
   const m = live.last && live.last.memory;
   if (serving && m && known(m.ledger_budget) && m.ledger_budget > 0 && known(m.ledger_used) && m.ledger_used > 0)
     return html`<span class="tag2 ok" title=${t("Loaded: " + gibOf(m.ledger_used) + " of " + gibOf(m.ledger_budget) + " GiB")}>${t("fits")}</span>`;
+  if (fit && fit.kind === "unknown")
+    return html`<span class="tag2" title=${t("Not known: whether it fits turns on whether one of the file's other parts holds a table the load keeps off the GPU, and that part was not read (the model's architecture is not known here, or the part's header could not be read).")}>?</span>`;
   if (fit && fit.kind) {
     const where = gb(fit.gpu_bytes) + " GB on the GPU (" + gibOf(fit.gpu_room) + " GiB for a model), " + gb(fit.host_bytes) +
                   " GB in host memory (" + gibOf(fit.host_room) + " GiB for a load)" +
@@ -1336,7 +1339,7 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
     if (m.current === false) tags.push(["older revision", "info"]);
     if (m.parts > 1) tags.push([m.parts + " parts"]);
     return { name: m.name, title: d.quant || d.file || m.name, sub: d.quant && d.quant !== d.file ? (d.file || m.name) : "", tags, size: m.size,
-             disk: m.path || null, del: m.source === "hub" ? m : null };
+             fit: m.fit || null, disk: m.path || null, del: m.source === "hub" ? m : null };
   };
   // `rows`: the ones shown, so a choice made elsewhere is not loaded from here.  `note`: what stands in the way.
   // `action` (optional): replaces loading with a companion action (e.g., attaching an mmproj or drafter).
@@ -1675,7 +1678,7 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
           ${hubModel && d.repo && (standalone(m) || (drafter && d.quant)) ? html`<button class="btn ghost sm" id="lc-quants" onClick=${() => openHubRepo(d.repo, pinnedRev)}>${t("All its quantizations")}</button>` : ""}
           ${hubModel ? html`<button class="btn ghost sm" id="lc-delete" onClick=${() => removeCached(m)}><${Icon} name="trash"/>${t("Delete")}</button>` : ""}
         </div>
-        <div class="dchips">${chips.map(([text, tone]) => html`<span class=${"tag2 " + tone}>${text}</span>`)}${standalone(m) ? html`<${FitTag} size=${m.size} serving=${isServed(m.name, m.path)}/>` : ""}</div>
+        <div class="dchips">${chips.map(([text, tone]) => html`<span class=${"tag2 " + tone}>${text}</span>`)}${standalone(m) ? html`<${FitTag} size=${m.size} fit=${m.fit} serving=${isServed(m.name, m.path)}/>` : ""}</div>
         <dl class="stats small">
           <div><dt>${t("Size")}</dt><dd>${m.size ? sized(m.size) : "-"}</dd></div>
           ${m.modified ? html`<div><dt>${t("Modified")}</dt><dd>${t(ago(m.modified))}</dd></div>` : ""}

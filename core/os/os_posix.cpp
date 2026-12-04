@@ -352,6 +352,11 @@ bool RandomAccessFile::read_at(uint64_t offset, void* data, size_t n, std::strin
   return false;
 }
 
+uint64_t disk_bytes(const std::string& path) {
+  struct stat st {};
+  return stat(path.c_str(), &st) == 0 ? uint64_t(st.st_blocks) * 512 : 0;  // st_blocks: 512-byte units (POSIX)
+}
+
 bool MappedFile::read_at(uint64_t offset, void* data, size_t n) const {
   std::string err;
   return offset <= size_ && n <= size_ - offset && read_exact(fd_, offset, data, n, &err);

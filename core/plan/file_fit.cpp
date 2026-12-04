@@ -9,6 +9,12 @@
 namespace flyx::plan {
 
 FileFit fit_file(const FileBytes& file, const FitRoom& room) {
+  if (file.maybe_table && !file.table) {  // a file holds one table: where a part read holds it, the rest are weights
+    FileFit as_weights = fit_file({file.total, 0, 0}, room);
+    if (fit_file({file.total, file.maybe_table, 0}, room).kind != as_weights.kind)
+      as_weights.kind = FileFitKind::kUnknown;
+    return as_weights;
+  }
   FileFit out;
   const uint64_t table = std::min(file.table, file.total);
   const uint64_t weights = file.total - table;
@@ -65,6 +71,7 @@ const char* fit_name(FileFitKind kind) {
   switch (kind) {
     case FileFitKind::kGpu: return "gpu";
     case FileFitKind::kHost: return "host";
+    case FileFitKind::kUnknown: return "unknown";
     case FileFitKind::kTooBig: break;
   }
   return "too_big";

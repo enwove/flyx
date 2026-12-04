@@ -223,6 +223,9 @@ class Scheduler {
   void cancel_all_locked(bool closing = false);  // mu_ held: marks all queued and running jobs cancelled and cancels running sessions
   bool load(std::string* err);  // scheduler thread (or the constructor)
   void publish_model();  // the loaded model, to the telemetry
+  // Its memory and sessions as they are now, to the telemetry (the host memory held with them: sessions grow it).
+  void publish_memory(std::vector<TelemetrySnapshot::Slot> sessions);
+  uint64_t host_held() const;  // TelemetrySnapshot::host_held: the offloaded weights and the sessions' host leases
   void unload();
 
   std::string model_;

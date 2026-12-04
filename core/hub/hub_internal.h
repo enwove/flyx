@@ -48,4 +48,14 @@ void write_ref(const Repo& r);
 bool write_aliased(const Repo& r, const PathAllowFn& allow_path);
 bool place(const std::filesystem::path& blob, const std::filesystem::path& dst, std::string* err);
 
+// A file's blob in the cache (blobs/<id>) and the file's length.
+struct BlobFile {
+  std::filesystem::path blob;
+  uint64_t size = 0;
+};
+// Whether `available` bytes of free disk hold what fetching `files` still writes: each one's length, less what is on
+// disk already (a whole blob all of it; a partial file a fetch resumes, its pieces in or the clusters it holds where
+// that is more); false (*err says how much it needs and has) where they do not.
+bool has_room(const std::string& repo, const std::vector<BlobFile>& files, uint64_t available, std::string* err);
+
 }  // namespace flyx::hub::detail
