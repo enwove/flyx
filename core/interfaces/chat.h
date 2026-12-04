@@ -217,9 +217,15 @@ class Chat {
   // markers are control tokens (Inkling-2's <|message_model|>, <|content_text|>, <|end_message|>).  Where a reply
   // grammar's delimiter, separator or constant holds that text it takes the token and nothing else, and the token
   // nowhere else: the same characters in ordinary tokens are text, which a section may quote where its grammar
-  // allows that text, and never a delimiter.  Any other special token a grammar never takes; the model's stop tokens
-  // end a reply and are not named here.  None where the markers are ordinary tokens (<think>, <tool_call>).
+  // allows that text, and never a delimiter.  Any other special token a grammar never takes; the stop tokens (the
+  // model file's, and stop_tokens()) end a reply and are not named here.  None where the markers are ordinary tokens
+  // (<think>, <tool_call>).
   virtual std::vector<std::string> reply_tokens() const { return {}; }
+  // The special tokens that end a reply in this format beside the model file's own stop tokens, by their text:
+  // harmony's <|return|> (after the final message) and <|call|> (after a tool call), which a file need not name.  The
+  // engine stops at each its vocabulary holds as a special token, in every request of a load whose template is this
+  // format's; under another format's template they end a reply only where the file names them.  None by default.
+  virtual std::vector<std::string> stop_tokens() const { return {}; }
   // The text that opens a thinking section in a reply and the text that closes it (<think> and </think>; Inkling-2's
   // <|content_thinking|> and <|end_message|>; harmony's analysis message header, from its <|start|>assistant, which
   // the generation prompt writes for the first, and <|end|>): what a thinking budget counts between and writes to end

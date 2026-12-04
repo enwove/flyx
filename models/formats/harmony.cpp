@@ -374,4 +374,6 @@ std::vector<std::string> harmony_reply_tokens() {
           std::string(kConstrain)};
 }
 
+std::vector<std::string> harmony_stop_tokens() { return {std::string(kReturn), std::string(kCall)}; }
+
 }  // namespace flyx::models::formats

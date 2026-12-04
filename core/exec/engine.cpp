@@ -1953,6 +1953,12 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                   ? " (no FP4 tensor cores on this GPU)"
                   : "");
   eos_ = file_.eos_ids();
+  // The chat format's own reply ends beside the file's (harmony's <|return|> and <|call|>), the special tokens the
+  // vocabulary holds for them: where the template loaded is that format's alone.
+  for (const std::string& text : chat_.stop_tokens()) {
+    const int32_t id = tok_.added_id(text);
+    if (tok_.special(id) && std::find(eos_.begin(), eos_.end(), id) == eos_.end()) eos_.push_back(id);
+  }
   model_max_new_ = file_.max_new_tokens();
 
   const bool orig_has_vision = model_->vision() != nullptr;

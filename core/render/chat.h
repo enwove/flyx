@@ -71,6 +71,8 @@ class ChatTemplate {
   bool writes_reply_grammars() const;
   // The special tokens replies are written with (interfaces::Chat::reply_tokens); none without a template.
   std::vector<std::string> reply_tokens() const;
+  // The format's own stop tokens beside the model file's (interfaces::Chat::stop_tokens); none without a template.
+  std::vector<std::string> stop_tokens() const;
   // The text that opens and closes a reply's thinking section (interfaces::Chat::thinking_markers); false for none.
   bool thinking_markers(std::string* open, std::string* close) const;
   // What a spent thinking budget refuses (interfaces::Chat::spent_budget); null for nothing, or without a template.

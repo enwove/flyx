@@ -619,7 +619,9 @@ add_test(NAME round_plans COMMAND plans_test)
 add_test(NAME reply_text COMMAND reply_text_test ${ASSETS}/tiny.flyx)
 # The request pipeline every entry point shares, on the tiny model (float64 backend) with Qwen3.5's template; a raw
 # prompt on the tiny Llama, whose tokenizer puts <s> before a text (MiniCPM5's post-processor); a thinking budget's
-# markers on the tiny gpt-oss's tokenizer (harmony's control tokens).
+# markers on the tiny gpt-oss's tokenizer (harmony's control tokens), and where its replies end: the file's stop
+# tokens, and harmony's <|return|> and <|call|> under harmony's template alone, in the file and in a copy of it that
+# names <|endoftext|> as its end.
 add_test(NAME request COMMAND request_test ${ASSETS}/tiny.flyx
                                  ${CMAKE_SOURCE_DIR}/tests/core/render/templates/qwen3.5.jinja
                                  ${ASSETS}/tiny_llama.flyx ${ASSETS}/tiny_gpt_oss.gguf)

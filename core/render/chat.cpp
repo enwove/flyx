@@ -912,6 +912,10 @@ std::vector<std::string> ChatTemplate::reply_tokens() const {
   return impl_ ? impl_->chat->reply_tokens() : std::vector<std::string>();
 }
 
+std::vector<std::string> ChatTemplate::stop_tokens() const {
+  return impl_ ? impl_->chat->stop_tokens() : std::vector<std::string>();
+}
+
 bool ChatTemplate::thinking_markers(std::string* open, std::string* close) const {
   return impl_ && impl_->chat->thinking_markers(open, close);
 }

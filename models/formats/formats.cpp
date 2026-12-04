@@ -115,6 +115,11 @@ class Chat : public interfaces::Chat {
     return tags;
   }
 
+  // Harmony's two reply ends; every other format ends at the model file's stop tokens alone.
+  std::vector<std::string> stop_tokens() const override {
+    return harmony_ ? harmony_stop_tokens() : std::vector<std::string>{};
+  }
+
   bool thinking_markers(std::string* open, std::string* close) const override {
     if (inkling2_) return *open = "<|content_thinking|>", *close = "<|end_message|>", true;
     if (harmony_) return harmony_thinking_markers(open, close), true;

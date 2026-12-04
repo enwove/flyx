@@ -461,6 +461,7 @@ int main(int argc, char** argv) {
   ChatTemplate own;
   check(own.load(file, "", &err), "tiny.flyx's own template loads: " + err);
   check(std::string(own.format()) == "plain", std::string("tiny.flyx's template: plain, got ") + own.format());
+  check(own.stop_tokens().empty(), "the plain format: no stop tokens of its own beside the file's");
   RenderedChat r;
   std::vector<ChatMessage> hi{{"user", "hi", std::nullopt, {}, ""}};
   check(!own.render(hi, {ojson{{"type", "function"}, {"function", {{"name", "f"}}}}}, {}, &r, &err) &&
@@ -587,6 +588,8 @@ int main(int argc, char** argv) {
     ChatTemplate ct;
     check(ct.load(file, read_file(dir + "/gpt-oss.jinja"), &err), "gpt-oss.jinja loads: " + err);
     check(std::string(ct.format()) == "harmony", std::string("gpt-oss.jinja is harmony's, not ") + ct.format());
+    check(ct.stop_tokens() == std::vector<std::string>{"<|return|>", "<|call|>"},
+          "harmony: replies end at <|return|> and <|call|> (the engine's stop tokens beside the file's)");
     const ojson req = ojson::parse(R"({"messages": [
         {"role": "user", "content": "Weather in Paris?"},
         {"role": "assistant", "content": "Let me check.", "reasoning_content": "Need the tool.",

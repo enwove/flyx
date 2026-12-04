@@ -8,11 +8,14 @@
 // raw prompt after a chat prewarm whose user spelled "<|im_end|>" gets a fresh
 // session's tokens.  A thinking budget on the tiny gpt-oss (harmony's control
 // tokens special in its vocabulary): the format's markers as its tokenizer
-// writes them.
+// writes them.  Where its replies end: harmony's <|return|> and <|call|> under
+// harmony's template alone.
 //
 //   request_test MODEL.flyx TEMPLATE.jinja [PREFIXED.flyx [HARMONY.gguf]]
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -493,8 +496,8 @@ void harmony_budget(const std::string& model) {
               (final ? "the model ends it" : commentary ? "refused at commentary's c" : "refused at its end") +
               ", the parser reading " + read);
   }
-  // The stop tokens (the model file's: <|return|>, <|call|>): refused until the reply's first message has begun, the
-  // model's in it; <|end|> in a header is its text, the model's.
+  // The stop tokens (the model file's <|return|>, harmony's <|call|>): refused until the reply's first message has
+  // begun, the model's in it; <|end|> in a header is its text, the model's.
   {
     const int32_t ret = special("<|return|>")[0], call = special("<|call|>")[0];
     ThinkingBudget b = after_cut(q);
@@ -540,6 +543,88 @@ void harmony_budget(const std::string& model) {
   check(reasoning == "Need the weat" && content.empty() && call == "get_weather {\"city\":\"Paris\"}",
         "  its parser reads the reply from inside the analysis, a budget's cut, then the model's tool call (\"" +
             reasoning + "\", \"" + content + "\", " + call + ")");
+}
+
+// Where a reply ends on the tiny gpt-oss, whose file names <|return|> as its end of sequence and <|call|> nowhere: the
+// file's stop tokens, and harmony's two reply ends (interfaces::Chat::stop_tokens) where the template loaded is
+// harmony's; under a template of another format the file's alone, <|call|> no end there.  A copy of the file that names
+// <|endoftext|> in place of <|return|>: under the other format's template neither <|return|> nor <|call|> ends a reply
+// (a vocabulary that holds harmony's tokens ends no other format's replies at them), under harmony's both do.
+void format_stops(const std::string& model) {
+  const std::string harmony =
+      "{% for m in messages %}<|start|>{{ m.role }}{% if m.role == 'assistant' %}<|channel|>final{% endif %}"
+      "<|message|>{{ m.content }}<|end|>{% endfor %}{% if add_generation_prompt %}<|start|>assistant{% endif %}";
+  const std::string other = "{% for m in messages %}{{ m.role }}: {{ m.content }}\n{% endfor %}"
+                            "{% if add_generation_prompt %}assistant:{% endif %}";
+  struct Load {
+    std::string format;
+    std::vector<int32_t> stops, file_stops;  // sorted
+    int32_t ret = -1, call = -1, text_end = -1;
+  };
+  auto load = [](const std::string& path, const std::string& tmpl) {
+    EngineOptions o;
+    o.backend = "cpu_ref";
+    o.max_ctx = 512;
+    o.speculative = false;
+    o.chat_template = tmpl;
+    Engine e;
+    std::string err;
+    Load l;
+    if (!e.load(path, o, &err)) return check(false, "load " + path + ": " + err), l;
+    l.format = e.chat().format();
+    l.stops = e.eos();
+    l.file_stops = e.model_file().eos_ids();
+    std::sort(l.stops.begin(), l.stops.end());
+    std::sort(l.file_stops.begin(), l.file_stops.end());
+    const Tokenizer& tok = e.tokenizer();
+    auto special = [&](const char* text) {
+      const int32_t id = tok.added_id(text);
+      return tok.special(id) ? id : -1;
+    };
+    l.ret = special("<|return|>"), l.call = special("<|call|>"), l.text_end = special("<|endoftext|>");
+    return l;
+  };
+  auto stops_at = [](const Load& l, int32_t id) { return std::binary_search(l.stops.begin(), l.stops.end(), id); };
+  const Load h = load(model, harmony), p = load(model, other);
+  check(h.format == "harmony" && p.format == "plain" && h.ret >= 0 && h.call >= 0 && h.text_end >= 0,
+        "the tiny gpt-oss under harmony's template and under another format's (" + h.format + ", " + p.format +
+            "), <|return|>, <|call|> and <|endoftext|> special tokens of its vocabulary");
+  check(h.file_stops == p.file_stops &&
+            std::binary_search(h.file_stops.begin(), h.file_stops.end(), h.ret) &&
+            !std::binary_search(h.file_stops.begin(), h.file_stops.end(), h.call),
+        "  the model file's stop tokens: <|return|>, which it names, not <|call|>");
+  std::vector<int32_t> with_formats = h.file_stops;
+  with_formats.push_back(h.call);
+  std::sort(with_formats.begin(), with_formats.end());
+  check(h.stops == with_formats && p.stops == p.file_stops && !stops_at(p, h.call),
+        "  harmony's template: the file's stop tokens and <|call|>; another format's: the file's alone, <|call|> no "
+        "end of its replies");
+  // The copy: tokenizer.ggml.eos_token_id (a uint32 after its key's type) <|endoftext|>'s id.
+  std::ifstream in(model, std::ios::binary);
+  std::vector<char> bytes{std::istreambuf_iterator<char>(in), {}};
+  const std::string key = "tokenizer.ggml.eos_token_id";
+  const auto at = std::search(bytes.begin(), bytes.end(), key.begin(), key.end());
+  uint32_t type = 0, value = 0;
+  if (at != bytes.end() && size_t(bytes.end() - at) >= key.size() + 8) {
+    std::memcpy(&type, &*at + key.size(), 4);
+    std::memcpy(&value, &*at + key.size() + 4, 4);
+  }
+  const bool names_return = type == 4 && h.ret >= 0 && value == uint32_t(h.ret) && h.text_end >= 0;
+  check(names_return, "the tiny gpt-oss names <|return|> as tokenizer.ggml.eos_token_id, a uint32");
+  if (!names_return) return;
+  const uint32_t text_end = uint32_t(h.text_end);
+  std::memcpy(&*at + key.size() + 4, &text_end, 4);
+  const std::filesystem::path copy = std::filesystem::temp_directory_path() /
+                                     ("flyx-request-test-stops-" + std::to_string(os::process_id()) + ".gguf");
+  std::ofstream(copy, std::ios::binary).write(bytes.data(), std::streamsize(bytes.size()));
+  const Load hc = load(copy.string(), harmony), pc = load(copy.string(), other);
+  std::error_code ec;
+  std::filesystem::remove(copy, ec);
+  check(pc.format == "plain" && !pc.stops.empty() && pc.stops == pc.file_stops && !stops_at(pc, pc.ret) &&
+            !stops_at(pc, pc.call) && stops_at(pc, pc.text_end),
+        "a copy that names <|endoftext|> as its end: another format's replies end at neither <|return|> nor <|call|>");
+  check(hc.format == "harmony" && stops_at(hc, hc.ret) && stops_at(hc, hc.call) && stops_at(hc, hc.text_end),
+        "  harmony's at both, and at the file's <|endoftext|>");
 }
 
 // A reply asked to think (Request::thinking_required: Anthropic's thinking.type "enabled"): rendered where the format
@@ -808,6 +893,7 @@ int main(int argc, char** argv) {
   check(tok.prefix().empty(), "a tokenizer without a post-processor's tokens: no prefix (raw text as it is, above)");
   if (argc > 3) raw_prompt_after_prefix(argv[3]);
   if (argc > 4) harmony_budget(argv[4]);
+  if (argc > 4) format_stops(argv[4]);
   no_grammar_format(argv[1]);
   thinking_required(e, argv[1]);
   special_spelling_across_modes(e);

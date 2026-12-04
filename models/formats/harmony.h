@@ -44,7 +44,11 @@ void harmony_thinking_markers(std::string* open, std::string* close);
 const interfaces::SpentBudget* harmony_spent_budget(bool calls);
 
 // The control tokens a reply is written with, by their text (interfaces::Chat::reply_tokens).  <|return|> and
-// <|call|> end the reply (the model file's stop tokens), and are not among them.
+// <|call|> end the reply (harmony_stop_tokens), and are not among them.
 std::vector<std::string> harmony_reply_tokens();
+
+// The control tokens that end a reply, by their text (interfaces::Chat::stop_tokens): <|return|> after the final
+// message, <|call|> after a tool call.
+std::vector<std::string> harmony_stop_tokens();
 
 }  // namespace flyx::models::formats
