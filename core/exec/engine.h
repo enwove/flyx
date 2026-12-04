@@ -748,6 +748,9 @@ class Engine {
     // no_cache: load the target alone whatever the records hold (a load that took a record and failed).
     bool cached = false, no_cache = false;
     std::string cache_dir, cache_key;
+    // The drafter-free load's answer as its record holds it, kept once the load it was taken for opens (a load that
+    // fails leaves no record to fail with again).
+    std::string record;
   };
   // The target-only QSA probe also returns the expert arithmetic of the load it kept.
   bool load_with_expert_fit(const std::string& path, const EngineOptions& opt, std::string* err, int session_limit,
@@ -841,7 +844,9 @@ class Engine {
   mutable std::atomic<uint64_t> generation_epoch_{0};
   int round_ms_at_ = 0, round_ms_again_at_ = 0;
   uint64_t files_id_ = 0;  // the model's files by name, size and time (flyx_strata_request::plan_id)
-  std::string backend_build_;  // the backend library's file by path, size and time ("built in": none)
+  // The backend library's file by path, size and time (a backend linked into the core: "built in" and the core's), and
+  // the core's own file (the executable, or the library a binding loaded).
+  std::string backend_build_, core_build_;
   // Measures H2D pinned staging rate (ABI 65 link_rate) once per load when the load actually moves weights or K/V over
   // the host-device link; skipped on fully resident loads.
   void measure_link_rate();

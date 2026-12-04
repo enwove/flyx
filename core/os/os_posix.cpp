@@ -426,6 +426,17 @@ std::vector<std::string> utf8_arguments(int argc, char** argv) { return std::vec
 
 void raw_utf8_stdio() {}
 
+std::string own_module_path() {
+  Dl_info info{};
+  if (dladdr(reinterpret_cast<void*>(&own_module_path), &info) != 0 && info.dli_fname && info.dli_fname[0] == '/')
+    return info.dli_fname;
+  char buf[PATH_MAX];
+  const ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+  if (n <= 0) return "";
+  buf[n] = 0;
+  return buf;
+}
+
 std::string executable_dir() {
   char buf[PATH_MAX];
   ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);

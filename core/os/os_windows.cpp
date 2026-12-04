@@ -639,6 +639,23 @@ void raw_utf8_stdio() {
   _setmode(_fileno(stderr), _O_BINARY);
 }
 
+std::string own_module_path() {
+  HMODULE self = nullptr;
+  if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                          reinterpret_cast<LPCWSTR>(&own_module_path), &self))
+    return "";
+  std::wstring buf(MAX_PATH, L'\0');
+  for (;;) {
+    const DWORD n = GetModuleFileNameW(self, buf.data(), DWORD(buf.size()));
+    if (n == 0) return "";
+    if (n < buf.size()) {
+      buf.resize(n);
+      return narrow(buf);
+    }
+    buf.resize(buf.size() * 2);
+  }
+}
+
 std::string executable_dir() {
   std::wstring buf(MAX_PATH, L'\0');
   for (;;) {

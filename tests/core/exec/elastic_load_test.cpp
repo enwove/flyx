@@ -73,6 +73,7 @@ bool g_oom_any_drafter = false;
 bool g_oom_always = false;
 bool g_oom_eagle4 = false;
 bool g_refuse_dflash = false;  // a model with DFlash2 refused (not for memory: a drafter the backend does not run)
+bool g_refuse_mtp = false;     // ... with MTP
 int g_oom_mtp_past = 0;        // past this many opens, a model with MTP refused for memory (0: never)
 int g_shrink_at_close = 0;     // at this close, free VRAM g_shrink_bytes less (another process took it; 0: never)
 uint64_t g_shrink_bytes = 0;
@@ -541,6 +542,10 @@ int hook_open(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_b
   g_opened_mtp = has_mtp;
   if (g_refuse_dflash && has_df) {
     g_err = "the backend does not run DFlash2 here";
+    return -1;
+  }
+  if (g_refuse_mtp && has_mtp) {
+    g_err = "the backend does not run MTP here";
     return -1;
   }
   if (g_oom_mtp_past && has_mtp && g_open_calls > g_oom_mtp_past) {
@@ -1115,7 +1120,7 @@ void reset_hooks() {
   g_oom_any_dflash = false;
   g_oom_any_drafter = false;
   g_oom_always = g_oom_eagle4 = false;
-  g_refuse_dflash = false;
+  g_refuse_dflash = g_refuse_mtp = false;
   g_oom_mtp_past = g_shrink_at_close = g_closes = g_exact_path_opens = 0;
   g_shrink_bytes = 0;
   g_auto_switch = -1;
@@ -2624,9 +2629,9 @@ void qsa_default_mtp(const std::string& model) {
 
 // The drafter-free load a default MTP load of a QSA MoE model runs first (plain decoding's QSA K/V store and expert
 // arithmetic) is kept between loads (plain-probe-*.txt beside the pass-compute records): a second load of the same
-// files and options at the same free memory takes it and opens once, with plain decoding's tokens; free GPU memory
-// moved past what plain decoding's placement left unused, a damaged record, or a disabled cache load the target alone
-// first again.
+// files, build and options at free memory within the record's bounds takes it and opens once, with plain decoding's
+// tokens; free memory outside them, a damaged record, or a disabled cache load the target alone first again, and a
+// drafted load that fails leaves no record.
 void qsa_probe_cache(const std::string& model) {
   const std::string dir = (std::filesystem::temp_directory_path() / "flyx-plain-probe-test").string();
   std::error_code ec;
@@ -2653,10 +2658,39 @@ void qsa_probe_cache(const std::string& model) {
       n += e.path().filename().string().rfind("plain-probe-", 0) == 0;
     return n;
   };
-  auto plain_tokens = [&](EngineOptions eo) {
+  auto plain_tokens = [&](EngineOptions eo, int sessions = 1) {
     std::string err;
     Engine plain;
-    return plain.load(model, eo, &err) ? tokens(plain) : std::vector<int32_t>{};
+    return plain.load(model, eo, &err, sessions) ? tokens(plain) : std::vector<int32_t>{};
+  };
+  // The one record: its file and text, plain decoding's QSA store in it, and its free GPU memory bounds.
+  struct Kept {
+    bool ok = false, rounded = false;
+    std::filesystem::path file;
+    std::string text;
+    uint64_t lo = 0, hi = 0;
+  };
+  auto kept = [&] {
+    Kept k;
+    int n = 0;
+    for (const auto& e : std::filesystem::directory_iterator(dir, ec))
+      if (e.path().filename().string().rfind("plain-probe-", 0) == 0) k.file = e.path(), ++n;
+    if (n != 1) return k;
+    std::ifstream f(k.file, std::ios::binary);
+    k.text.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+    const size_t eol = k.text.find('\n');
+    if (eol == std::string::npos) return k;
+    std::istringstream line(k.text.substr(eol + 1));
+    int rounded = -1, experts = 0, cpu = 0;
+    unsigned long long lo = 0, hi = 0;
+    k.ok = bool(line >> rounded >> experts >> cpu >> lo >> hi) && (rounded == 0 || rounded == 1);
+    k.rounded = rounded == 1, k.lo = lo, k.hi = hi;
+    return k;
+  };
+  auto put = [&](const Kept& k) {
+    for (const auto& e : std::filesystem::directory_iterator(dir, ec))
+      if (e.path().filename().string().rfind("plain-probe-", 0) == 0) std::filesystem::remove(e.path(), ec);
+    std::ofstream(k.file, std::ios::binary) << k.text;
   };
   // A default MTP load: its opens, its drafter and its tokens.
   struct Drafted {
@@ -2666,13 +2700,13 @@ void qsa_probe_cache(const std::string& model) {
     std::vector<int32_t> out;
     std::string err;
   };
-  auto drafted = [&](EngineOptions eo) {
+  auto drafted = [&](EngineOptions eo, int sessions = 1) {
     eo.drafter = "";
     eo.speculative = eo.lookup = true;
     Drafted d;
     g_open_calls = 0;
     Engine e;
-    d.loaded = e.load(model, eo, &d.err);
+    d.loaded = e.load(model, eo, &d.err, sessions);
     d.opens = g_open_calls;
     if (d.loaded) d.drafter = e.drafter(), d.out = tokens(e);
     return d;
@@ -2702,21 +2736,69 @@ void qsa_probe_cache(const std::string& model) {
   check(damaged.loaded && damaged.out == want && damaged.opens == first.opens && after.loaded &&
             after.out == want && after.opens == second.opens,
         what("a damaged record", damaged) + "; then " + what("rewritten", after));
-  // Free GPU memory past what plain decoding's placement left unused: the target loads alone first, at its own split
-  // there, and the drafted load gives that load's tokens.
+  // The record's free GPU memory bounds, at each edge and just past it, for plain decoding reading every QSA position
+  // exactly and rounding the ones it keeps in host memory, with one session and four: from what plain decoding's
+  // placement left unused beside every session it plans below the record's free memory, up (exact) or up to the
+  // record's free memory (rounded).  At every point the drafted load gives the tokens of a drafter-free load there; it
+  // takes the record (left as it was) within the bounds and loads the target alone first past them (a new record).
+  for (const bool exact : {true, false}) {
+    for (const int sessions : {1, 4}) {
+      std::filesystem::remove_all(dir, ec);
+      setup();
+      const uint64_t base = g_free_vram;
+      // A session's positions on the GPU take 32 KiB each (all 4096 fit beside the experts: exact) or 1 MiB each (4 GiB
+      // for all of them, past what is free: the rest in host memory, rounded; g_strata: seq_size prices the GPU's part).
+      auto at = [&](uint64_t free) {
+        auto o = setup();
+        o.kv_gpu = -1;
+        g_session_bytes = 0;
+        g_seq_per_ctx_bytes = exact ? (32ull << 10) : (1ull << 20);
+        g_strata = !exact;
+        g_free_vram = free;
+        return o;
+      };
+      const std::string where =
+          std::string(exact ? "exact" : "rounded") + ", " + std::to_string(sessions) + " session(s)";
+      const Drafted made = drafted(at(base), sessions);
+      const Kept rec = kept();
+      check(made.loaded && made.drafter == "mtp" && made.out == plain_tokens(at(base), sessions) && rec.ok &&
+                rec.rounded == !exact && rec.lo <= base && rec.hi == (exact ? UINT64_MAX : base),
+            what(("bounds made, " + where).c_str(), made) + " [" + std::to_string(rec.lo) + ", " +
+                std::to_string(rec.hi) + "] at " + std::to_string(base));
+      std::vector<std::pair<uint64_t, bool>> points = {{rec.lo, true}, {base, true}};
+      if (rec.lo > 0) points.emplace_back(rec.lo - 1, false);
+      if (exact) points.emplace_back(base + 2 * g_expert_bytes, true);
+      else points.emplace_back(base + 1, false);
+      for (const auto& [free, within] : points) {
+        put(rec);
+        const auto want_there = plain_tokens(at(free), sessions);
+        const Drafted d = drafted(at(free), sessions);
+        const Kept after = kept();
+        const std::string step = where + ", " + std::to_string(free) + " free (" +
+                                 (free >= base ? "+" + std::to_string(free - base)
+                                               : "-" + std::to_string(base - free)) +
+                                 ", " + (within ? "within" : "past") + " the bounds)";
+        check(d.loaded && want_there.size() == 12 && d.out == want_there &&
+                  (after.text == rec.text) == within && after.ok,
+              what(step.c_str(), d));
+      }
+    }
+  }
+  // A drafted load that fails for a reason of its own (the backend refuses MTP) leaves no record: the next load loads
+  // the target alone first and fails as the first did, no open more.
   {
-    auto roomy = setup();
-    const uint64_t more = 2 * g_expert_bytes;
-    g_free_vram += more;
-    const auto want_roomy = plain_tokens(roomy);
-    auto moved_setup = [&] {
+    std::filesystem::remove_all(dir, ec);
+    auto refusing = [&] {
       auto o = setup();
-      g_free_vram += more;
+      g_refuse_mtp = true;
       return o;
     };
-    const Drafted moved = drafted(moved_setup());
-    check(moved.loaded && moved.out == want_roomy && moved.opens == first.opens,
-          what("free GPU memory moved past the record's slack", moved));
+    const Drafted refused = drafted(refusing());
+    const int left = records();
+    const Drafted again = drafted(refusing());
+    g_refuse_mtp = false;
+    check(!refused.loaded && left == 0 && !again.loaded && again.opens == refused.opens && records() == 0,
+          what("a drafted load the backend refuses", refused) + "; then " + what("again", again));
   }
   // The cache off (FLYX_STRATA_PROFILE_DIR=off): no record is read or written.
   set_profile_dir("off");

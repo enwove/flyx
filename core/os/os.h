@@ -168,6 +168,8 @@ std::vector<std::string> utf8_arguments(int argc, char** argv);
 void raw_utf8_stdio();
 
 std::string executable_dir();
+// The file the core is linked into: the executable, or the library a binding loaded ("" where unknown).
+std::string own_module_path();
 std::string getenv_str(const char* name, const std::string& fallback = "");
 bool env_exists(const char* name);
 double now_ms();
