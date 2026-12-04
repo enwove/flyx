@@ -3073,8 +3073,8 @@ void test_default_expert_prior(const std::string& dir) {
   check(models::qwen4exp::default_expert_scores(known_router_first + 1, 512).empty() &&
             models::qwen4exp::default_expert_scores(known_router_first, 256).empty(),
         "unrecognized router or expert count returns empty prior");
-  // Qwen4-35B-A3B's table: layer 0's router and the MTP layer's (unsloth's GGUFs store the routers as the same F32
-  // bytes in every quant, so one row set covers them all).
+  // Qwen4-35B-A3B's table: layer 0's router and the MTP layer's (unsloth's UD-IQ4_XS, UD-Q4_K_XL and UD-Q5_K_XL store
+  // the routers as the same F32 bytes, so one row set covers them).
   constexpr uint64_t qwen4_35b_first = 0xf8fd99ce409b9975ull;
   constexpr uint64_t qwen4_35b_mtp = 0xde6ec50937659975ull;
   for (uint64_t fp : {qwen4_35b_first, qwen4_35b_mtp}) {
