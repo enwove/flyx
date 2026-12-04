@@ -179,7 +179,7 @@ std::vector<uint8_t> random_blocks(const BlockType& bt, size_t n);
 BlockMat up_blocks(int dtype, const std::vector<uint8_t>& file, int rows, bool host = false);
 
 // The test scratch's rows x K in 8 bits as a fused producer or blocks_stage left them: the integers, the scales
-// and (up to 16 rows) a round's sums.
+// and a round's sums (up to 16 rows; round: a wide round's rows, Launch::round_rows, which have them too).
 struct Q8Rows {
   std::vector<int8_t> q;
   std::vector<float> d, sums;
@@ -190,15 +190,17 @@ struct Q8Rows {
     return q == o.q && same_bits(d, o.d) && same_bits(sums, o.sums);
   }
 };
-inline Q8Rows q8_rows(int rows, int K) {
+inline Q8Rows q8_rows(int rows, int K, bool round = false) {
   CK(cudaDeviceSynchronize());
   const Scratch& sc = *TL.scratch;
+  if (round && size_t(rows) * K > sc.q8_round_cap)
+    throw std::logic_error("the test scratch holds no such round in 8 bits");
   Q8Rows r;
   r.q.resize(size_t(rows) * K);
   r.d.resize(size_t(rows) * K / 32);
   CK(cudaMemcpy(r.q.data(), sc.q8, r.q.size(), cudaMemcpyDeviceToHost));
   CK(cudaMemcpy(r.d.data(), sc.q8_scale, r.d.size() * 4, cudaMemcpyDeviceToHost));
-  if (rows <= 16) {
+  if (rows <= 16 || round) {
     r.sums.resize(size_t(rows) * K / 16);
     CK(cudaMemcpy(r.sums.data(), sc.q8_sums, r.sums.size() * 4, cudaMemcpyDeviceToHost));
   }

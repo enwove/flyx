@@ -2747,8 +2747,8 @@ bool rel_far_pass(const Launch& L, int position, int rows, int rel_extent, int w
 constexpr int kRelRoundPartSplits = 64;
 // Causal relative-position-bias attention with per-query sink, virtual 0 sink, optional sliding window & ring KV,
 // optional prefill key windowing, and optional sigmoid(gate) multiply. out == nullptr writes fused split_out.
-// q8 (a round's 1..16 rows, out == nullptr, no window state): the outputs in 8 bits where the output projection
-// reads them, a warp a group of 32 within a head, not as bf16 parts.
+// q8 (a round's rows: 1..16, or a wide round's, Launch::round_rows; out == nullptr, no window state): the outputs
+// in 8 bits where the output projection reads them, a warp a group of 32 within a head, not as bf16 parts.
 // `partial` holds attention_partial_floats(rows, nh, hd, splits) floats.  A round's launch at head dim 128, three
 // query heads a KV head and relative dim 16 over a cache of a slot a position takes a row's far key tiles on tensor
 // cores (option attn_round_far) only with kRelRoundPartSplits splits or more: the far partials follow the 48 near

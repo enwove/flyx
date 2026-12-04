@@ -7912,8 +7912,11 @@ void rel_seqs_case(const RelSeqsShape& c, bool fp8, bool fused_sc, bool counters
   // A launch a sequence: its rows of the launch's row buffers, its own cache, parameters, window and replay.
   std::vector<Q8Rows> q8_one(specs.size());
   std::vector<std::vector<uint8_t>> planes_one(specs.size());
-  // the fused outputs (a round's 16 rows at most): the scratch's 8-bit rows and bf16 planes
-  const bool staged = counters && hd % 32 == 0 && R <= FLYX_MAX_ROWS;
+  // the fused outputs: the scratch's 8-bit rows (a round's, and a wide round's of more than FLYX_MAX_ROWS rows: the
+  // rows the output projection reads there) and its bf16 planes (a round's 16 rows at most)
+  const bool staged = counters && hd % 32 == 0, parts = staged && R <= FLYX_MAX_ROWS;
+  if (staged && size_t(R) * q_dim > TL.scratch->q8_round_cap)
+    throw std::logic_error("the test scratch holds no round of " + std::to_string(R) + " rows in 8 bits");
   for (int i = 0; i < n; ++i) {
     const RelSeqSpec& q = specs[size_t(i)];
     const State& s = one[size_t(i)];
@@ -7933,7 +7936,9 @@ void rel_seqs_case(const RelSeqsShape& c, bool fp8, bool fused_sc, bool counters
     attend(out1 + at * q_dim, false);
     if (staged) {
       attend(nullptr, true);
-      q8_one[size_t(i)] = q8_rows(q.rows, q_dim);
+      q8_one[size_t(i)] = q8_rows(q.rows, q_dim, true);
+    }
+    if (parts) {
       attend(nullptr, false);
       for (int pl = 0; pl < 3; ++pl) {
         const auto b = device_bytes(TL.scratch->plane(pl, q.rows, q_dim, "test"), size_t(q.rows) * q_dim * 2);
@@ -8009,7 +8014,7 @@ void rel_seqs_case(const RelSeqsShape& c, bool fp8, bool fused_sc, bool counters
     CK(cudaMemset(ts.q8_scale, 0x55, q_floats / 32 * 4));
     CK(cudaMemset(ts.q8_sums, 0x55, q_floats / 16 * 4));
     ran = attend_all(nullptr, true);
-    const Q8Rows got = q8_rows(R, q_dim);
+    const Q8Rows got = q8_rows(R, q_dim, true);
     bool same = ran;
     for (int i = 0; i < n; ++i) {
       const Q8Rows& w = q8_one[size_t(i)];
@@ -8019,9 +8024,12 @@ void rel_seqs_case(const RelSeqsShape& c, bool fp8, bool fused_sc, bool counters
              std::memcmp(got.sums.data() + at / 16, w.sums.data(), w.sums.size() * 4) == 0;
     }
     seqs_expect(what + ": 8-bit output rows (integers, scales, sums) at their rows' offsets", same);
+  }
+  if (parts) {
+    const Scratch& ts = *TL.scratch;
     for (int pl = 0; pl < 3; ++pl) CK(cudaMemset(ts.plane(pl, R, q_dim, "test"), 0x55, q_floats * 2));
     ran = attend_all(nullptr, false);
-    same = ran;
+    bool same = ran;
     for (int i = 0; i < n; ++i) {
       const size_t at = size_t(first[size_t(i)]) * q_dim * 2, len = size_t(specs[size_t(i)].rows) * q_dim * 2;
       for (int pl = 0; pl < 3; ++pl) {
@@ -8109,8 +8117,11 @@ void rel_seqs_case(const RelSeqsShape& c, bool fp8, bool fused_sc, bool counters
 // (binary16 or e4m3 and their scales), the fused K/V ShortConv's replay rows and next windows, and the outputs in
 // float32, in 8 bits and as bf16 parts at their rows' offsets; and the float32 outputs against the float64 attention.
 // 1 to 16 rows in all, sequences of 1 to 16 rows at their own positions (a key against thousands, sliding windows
-// that wrap their rings), rows of no sequence between them; Inkling-2-Mini's head shape (k_rel_round_gqa, with its
-// counters and with its reducer kernel), the grouped kernel's and the per-head kernel's.  On the global shapes of
+// that wrap their rings), rows of no sequence between them; and a wide round's rows (24, 32 and 64 in all, 16 of a
+// sequence at most, with rows of no sequence among them): the float32 outputs and the 8-bit rows the output
+// projection reads there, with the fused K/V ShortConv and without, and with far key tiles.  Inkling-2-Mini's head
+// shape (k_rel_round_gqa, with its counters and with its reducer kernel), the grouped kernel's and the per-head
+// kernel's.  On the global shapes of
 // head dim 64 and more also sequences whose caches have a low-bit copy beside sequences whose caches have none (a
 // server's first session and its others): the copies' words and grids, byte for byte.  With the far kernel
 // (option attn_round_far) also a sequence of more rows than that kernel groups, the float32 kernel after the far
@@ -8135,9 +8146,20 @@ void test_inkling2_rel_seqs() {
       {"16 rows of one sequence", {{16, 250}}},
       {"2 + 5 + 1 rows and 3 of none", {{2, 40, 1}, {5, 300, 2}, {1, 9, 0, true}}},
   };
+  // a wide round's rows (more than FLYX_MAX_ROWS in all, FLYX_MAX_ROWS of a sequence at most)
+  std::vector<RelSeqSpec> threes;
+  for (int i = 0; i < 8; ++i) threes.push_back({3, 9 + 131 * i, 0, i % 3 == 2, i == 5});
+  const std::vector<std::pair<const char*, std::vector<RelSeqSpec>>> wide_sets = {
+      {"8 sequences of 3 rows (a wide round of 24)", threes},
+      {"16 + 8 + 1 + 4 rows and 3 of none (a wide round of 32)",
+       {{16, 250}, {8, 497, 2}, {1, 1000, 0, true}, {4, 3, 1, true}}},
+      {"16 + 16 + 16 + 16 rows (a wide round of 64)", {{16, 40}, {16, 700}, {16, 5}, {16, 1300}}},
+  };
   for (const RelSeqsShape& c : shapes)
     for (bool fp8 : {false, true}) {
       for (const auto& s : sets) rel_seqs_case(c, fp8, true, true, s.second, s.first);
+      for (const auto& s : wide_sets)
+        for (bool fused_sc : {true, false}) rel_seqs_case(c, fp8, fused_sc, true, s.second, s.first);
       rel_seqs_case(c, fp8, false, true, sets[1].second, sets[1].first);
       rel_seqs_case(c, fp8, true, false, sets[1].second, sets[1].first);
       // a row over one key beside rows over thousands
@@ -8157,6 +8179,10 @@ void test_inkling2_rel_seqs() {
         const std::vector<RelSeqSpec> long_seq = {{20, 5000}, {3, 2000, 1}, {9, 5100}};
         rel_seqs_case(c, fp8, false, true, long_seq, "20 + 3 + 9 rows and one of none", 1);
         rel_seqs_case(c, fp8, false, false, long_seq, "20 + 3 + 9 rows and one of none", 1);
+        // a wide round's sequences with far tiles and without (32 rows: 16 + 8 + 1 + 4 and 3 of none)
+        rel_seqs_case(c, fp8, true, true,
+                      {{16, 5000}, {8, 497, 2}, {1, 5100, 0, true}, {4, 3, 1, true}},
+                      "16 + 8 + 1 + 4 rows and 3 of none (a wide round of 32), 4 to 5015 keys", 1);
         // a ring cache beside caches of a slot a position, without far tiles: one launch (with them: refused, below)
         rel_seqs_case(c, fp8, true, true, {{3, 5000}, {2, 300, 0, false, false, 0, 8192}, {4, 5200}},
                       "3 + 2 + 4 rows, the second sequence's cache a ring", 0);
@@ -8262,7 +8288,8 @@ struct RelRoundCase {
 
 // far_least: 0, the float32 kernel's forms with every key its own (option attn_round_far=0); more, test_inkling2_rel_round_far's
 // checks with that many far tiles the least a row takes on tensor cores.  rows: a round's 1 to 16, or a wide round's
-// up to FLYX_MAX_WIDE_ROWS (float32 rows only: the fused 8-bit rows are a round's of 16 rows or fewer).
+// up to FLYX_MAX_WIDE_ROWS (the float32 rows and the fused 8-bit rows of either: a wide round's output projection
+// reads its rows in 8 bits where the scratch holds them).
 void rel_round_case(const RelRoundCase& c, bool fp8, int position, int rows, bool sink_inf = false, int far_least = 0) {
   constexpr int hd = 128, dr = 16;
   const int nkv = c.nkv, nh = 3 * nkv, q_dim = nh * hd, kv_dim = nkv * hd;
@@ -8336,9 +8363,9 @@ void rel_round_case(const RelRoundCase& c, bool fp8, int position, int rows, boo
     CK(cudaMemset(out, 0xff, size_t(rows) * q_dim * 4));
     attend(out, false);
     g.f32 = device_bytes(out, size_t(n) * q_dim * 4);
-    if (counters && n <= FLYX_MAX_ROWS) {
+    if (counters) {
       attend(nullptr, true);
-      g.q8 = q8_rows(n, q_dim);
+      g.q8 = q8_rows(n, q_dim, true);
     }
     CK(cudaGetLastError());
     return g;
@@ -8357,15 +8384,22 @@ void rel_round_case(const RelRoundCase& c, bool fp8, int position, int rows, boo
   seqs_expect(what + ": with the reducer kernel, both loops, 48 blocks and 5",
               reducer.f32 == want.f32 && run(true, 48, false, 0, rows, P).f32 == want.f32 &&
                   run(true, 5, false, 0, rows, P).f32 == want.f32 && run(false, 5, false, 0, rows, P).f32 == want.f32);
-  // A row alone == the row in the round (the lean loop, the GPU's blocks).
+  // A row alone == the row in the round (the lean loop, the GPU's blocks): its float32 output and its 8-bit row
+  // (integers, scales, sums).
+  auto row_of = [&](const Got& round, const Got& one, int i) {
+    const size_t at = size_t(i) * q_dim, n = size_t(q_dim);
+    return std::memcmp(one.f32.data(), round.f32.data() + at * 4, n * 4) == 0 &&
+           std::memcmp(one.q8.q.data(), round.q8.q.data() + at, n) == 0 &&
+           std::memcmp(one.q8.d.data(), round.q8.d.data() + at / 32, n / 32 * 4) == 0 &&
+           std::memcmp(one.q8.sums.data(), round.q8.sums.data() + at / 16, n / 16 * 4) == 0;
+  };
   bool alone = true;
   for (int i = 0; i < rows; ++i) {
     DevParams* Pi = params(position + i);
-    const Got one = run(true, 0, true, i, 1, Pi);
-    alone = alone && std::memcmp(one.f32.data(), want.f32.data() + size_t(i) * q_dim * 4, size_t(q_dim) * 4) == 0;
+    alone = alone && row_of(want, run(true, 0, true, i, 1, Pi), i);
     cudaFree(Pi);
   }
-  seqs_expect(what + ": each row alone == the row in the round", alone);
+  seqs_expect(what + ": each row alone == the row in the round (float32 and 8-bit rows)", alone);
   const auto counts = down_i(TL.scratch->round_count, size_t(rows) * nkv);
   seqs_expect(what + ": the split counters zero after the launches",
               std::all_of(counts.begin(), counts.end(), [](int v) { return v == 0; }));
@@ -8394,14 +8428,13 @@ void rel_round_case(const RelRoundCase& c, bool fp8, int position, int rows, boo
     bool row_alone = true, near_same = true;
     for (int i = 0; i < rows; ++i) {
       DevParams* Pi = params(position + i);
-      const Got one = run(true, 0, true, i, 1, Pi);
       const size_t at = size_t(i) * q_dim * 4, n = size_t(q_dim) * 4;
-      row_alone = row_alone && std::memcmp(one.f32.data(), got_far.f32.data() + at, n) == 0;
+      row_alone = row_alone && row_of(got_far, run(true, 0, true, i, 1, Pi), i);
       cudaFree(Pi);
       if (far_tiles(position + i) > 0) ++rows_far;
       else near_same = near_same && std::memcmp(got_far.f32.data() + at, want.f32.data() + at, n) == 0;
     }
-    seqs_expect(what + ": each row alone == the row in the round", row_alone);
+    seqs_expect(what + ": each row alone == the row in the round (float32 and 8-bit rows)", row_alone);
     seqs_expect(what + ": the " + std::to_string(rows - rows_far) + " rows without far tiles the bytes of the float32 " +
                     "kernel alone, " + std::to_string(rows_far) + " rows with",
                 near_same);
@@ -8478,7 +8511,7 @@ void rel_round_case(const RelRoundCase& c, bool fp8, int position, int rows, boo
 // thousands (rows that cross a tile's end, and the 48th tile's, where the splits wrap; long rows, whose blocks the
 // GPU's count deals otherwise); sliding windows before they fill, full, and wrapped round their rings: a ring whose
 // slots step from key to key, one with a pad slot, one too short for a step (the loop with its tests takes it);
-// fewer splits than 48; a head whose every logit is -inf; a wide round's 40 and 64 rows.
+// fewer splits than 48; a head whose every logit is -inf; a wide round's 40 and 64 rows (their 8-bit rows too).
 void test_inkling2_rel_round() {
   std::printf("inkling2 k_rel_round_gqa: the lean key loop, the splits dealt over blocks\n");
   const RelRoundCase global{"global", 2, 64, 0, 0, 0, 64}, global8{"global, 8 KV heads", 8, 1024, 0, 0, 0, 64};
