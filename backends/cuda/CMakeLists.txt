@@ -123,7 +123,7 @@ set(FLYX_CUDA_HOST_SOURCES
   loader/bind.cpp loader/draft_experts.cpp loader/weights.cpp runtime/offload/layer_ring.cpp runtime/offload/split_round.cpp runtime/offload/mapped_experts.cpp runtime/offload/expert_profile.cpp runtime/offload/offload_plan.cpp runtime/offload/expert_placement.cpp runtime/offload/expert_store.cpp runtime/offload/expert_archive.cpp runtime/offload/hybrid_moe.cpp runtime/offload/cold_dot.cpp runtime/offload/cold_q8.cpp
   runtime/offload/cold_pool.cpp runtime/offload/cold_driver.cpp runtime/offload/expert_path.cpp runtime/offload/expert_path_rates.cpp
   runtime/offload/cpu_gate_up.cpp runtime/offload/hybrid_pool.cpp runtime/offload/hybrid_cache.cpp runtime/offload/ddr_envelope.cpp
-  runtime/state.cpp runtime/runner.cpp runtime/graphs.cpp runtime/sleep.cpp runtime/bus_bill.cpp runtime/plan_facts.cpp runtime/device_stats.cpp runtime/tiers.cpp
+  runtime/state.cpp runtime/runner.cpp runtime/graphs.cpp runtime/sleep.cpp runtime/working_set.cpp runtime/bus_bill.cpp runtime/plan_facts.cpp runtime/device_stats.cpp runtime/tiers.cpp
   runtime/vision_disk.cpp runtime/strata_profile.cpp runtime/strata_probe.cpp runtime/host_link.cpp
   regions/batch.cpp regions/layers.cpp regions/linear.cpp regions/plan.cpp)
 # The CPU gate|up gives the GPU's bits, and the CPU path's ggml dots their scalar form's, only with their roundings as

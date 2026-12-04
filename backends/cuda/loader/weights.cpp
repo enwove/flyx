@@ -425,7 +425,8 @@ WeightLoader::WeightLoader(flyx_bmodel* model, const flyx_model_desc& desc)
     : m_(model),
       weights_(desc.weights),
       n_weights_(desc.n_weights),
-      asked_(size_t(std::max(desc.n_weights, 0))) {}
+      asked_(size_t(std::max(desc.n_weights, 0))),
+      noted_(size_t(std::max(desc.n_weights, 0))) {}
 
 WeightLoader::~WeightLoader() = default;
 
@@ -459,11 +460,37 @@ void WeightLoader::finish() {
   }
   CK(cudaStreamSynchronize(nullptr));  // small (< 1 MiB) H2D uploads run on the default stream
   packed_scratch_.reset();
+  trim_read();
+  trimmer_.finish();
+  const auto trims = trimmer_.totals();
+  if (trims.ranges && m_->verbose)
+    std::fprintf(stderr, "flyx-cuda: file pages out of the working set as each block was copied: %.2f GB of mapped "
+                 "ranges, %.2f s on their own thread, %.2f s waited at the end\n",
+                 double(trims.bytes) / 1e9, trims.busy_s, trims.waited_s);
+}
+
+void WeightLoader::trim_read() {
+  for (const int w : read_) {
+    noted_[size_t(w)] = false;
+    const flyx_weight& fw = weights_[w];
+    for (const flyx_tensor_view* v : {fw.t, fw.scale, fw.scale2})
+      if (v && v->data) trimmer_.trim(v->data, size_t(v->nbytes));
+  }
+  read_.clear();
+}
+
+void WeightLoader::forget_read() {
+  for (const int w : read_) noted_[size_t(w)] = false;
+  read_.clear();
 }
 
 const flyx_tensor_view* WeightLoader::t(int w) const {
   if (w < 0 || w >= n_weights_ || !weights_[w].t) throw std::runtime_error("weight " + std::to_string(w) + " missing");
   asked_[size_t(w)] = true;
+  if (!noted_[size_t(w)]) {
+    noted_[size_t(w)] = true;
+    read_.push_back(w);
+  }
   return weights_[w].t;
 }
 
