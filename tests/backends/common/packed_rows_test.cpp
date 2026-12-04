@@ -4,6 +4,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -454,6 +455,84 @@ void pending_batch_teardown(const std::filesystem::path& path) {
   check(out == content, "PackedRows destruction drains in-flight AsyncBatch cleanly before workers exit");
 }
 
+
+// A batch's misses are read all at once where the options let the pool grow to its pages (io_depth): each read below
+// returns only once every page of the batch is being read, or after a second; with the four readers alone the batch
+// waits that second three times over and at most four reads are ever in flight.
+void all_misses_in_flight(const std::filesystem::path& path) {
+  constexpr size_t kStride = 4096;
+  constexpr int kRows = 12;
+  std::vector<uint8_t> content(size_t(kRows) * kStride);
+  for (size_t i = 0; i < content.size(); ++i) content[i] = static_cast<uint8_t>((i * 31 + 7) & 0xFFu);
+  {
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    f.write(reinterpret_cast<const char*>(content.data()), std::streamsize(content.size()));
+  }
+  struct Gate {
+    flyx::os::MappedFile mapping;
+    std::mutex mu;
+    std::condition_variable cv;
+    int reading = 0, most = 0, want = 0;
+    static int read(const void* ctx, uint64_t at, void* dst, size_t n) {
+      auto& g = *const_cast<Gate*>(static_cast<const Gate*>(ctx));
+      {
+        std::unique_lock<std::mutex> lk(g.mu);
+        g.most = std::max(g.most, ++g.reading);
+        g.cv.notify_all();
+        g.cv.wait_for(lk, std::chrono::seconds(1), [&] { return g.reading >= g.want; });
+      }
+      const bool ok = g.mapping.read_direct(at, dst, n);
+      std::lock_guard<std::mutex> lk(g.mu);
+      --g.reading;
+      return ok ? 0 : -1;
+    }
+  } gate;
+  std::string err;
+  if (!gate.mapping.open(path.string(), &err)) throw std::runtime_error(err);
+  flyx_tensor_view table{};
+  table.file = &gate;
+  table.read_at = Gate::read;
+  table.ndim = 2;
+  table.shape[0] = kRows;
+  table.shape[1] = kStride;
+  table.dtype = FLYX_DT_U8;
+  table.nbytes = content.size();
+  std::vector<int32_t> ids(kRows);
+  std::iota(ids.begin(), ids.end(), 0);
+
+  PackedRows::Options opts;
+  opts.io_depth = kRows;
+  PackedRows store(table, FLYX_PLE_DISK, 0, 0, opts);
+  gate.want = kRows;
+  std::vector<uint8_t> out(content.size(), 0);
+  const auto t0 = std::chrono::steady_clock::now();
+  store.gather(ids.data(), ids.size(), out.data());
+  const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  check(out == content, "a batch read all at once gives its rows");
+  check(gate.most == kRows, "every page of a batch is read at once where io_depth allows");
+  check(ms < 900, "a batch read all at once waits for no reader to free");
+  const auto st = store.stats();
+  check(st.pages_read == uint64_t(kRows) && st.in_flight_most == uint64_t(kRows) && st.readers == uint64_t(kRows),
+        "the stats count the pages, the reads in flight and the readers");
+  check(st.read_ns > 0 && st.waits == 1 && st.wait_ns > 0, "the stats time the reads and the gather's wait");
+  check(store.storage_bytes() == size_t(kRows) * PackedRows::kPageSize, "each reader holds one page");
+  // The pool grown for that batch stays; a later batch of two pages wakes two of its readers, not all twelve (a
+  // spurious wake or two aside).  The readers settle into their wait first.
+  gate.want = 0;
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  const uint64_t woken = store.stats().wakeups;
+  std::vector<uint8_t> two(2 * kStride, 0);
+  store.gather(ids.data() + 3, 2, two.data());
+  const uint64_t woke = store.stats().wakeups - woken;
+  check(std::equal(two.begin(), two.end(), content.begin() + 3 * kStride), "a two-page batch gives its rows");
+  check(woke >= 1 && woke <= 4, "a two-page batch wakes about two readers of twelve: " + std::to_string(woke));
+
+  PackedRows four(table, FLYX_PLE_DISK, 0, 0);  // io_depth 0: the four readers only
+  gate.most = 0;
+  gate.want = 4;
+  four.gather(ids.data(), ids.size(), out.data());
+  check(out == content && gate.most == 4 && four.stats().readers == 4, "without io_depth four reads are in flight");
+}
 }  // namespace
 
 int main() {
@@ -467,6 +546,7 @@ int main() {
   direct_straddling_and_async(file, big_file);
   keepalive_and_teardown(file);
   pending_batch_teardown(file);
+  all_misses_in_flight(file);
   std::filesystem::remove(file);
   std::filesystem::remove(big_file);
   return flyx::test::finish("packed_rows");

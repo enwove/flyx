@@ -504,6 +504,75 @@ void test_drafters(const std::string& dir, const std::string& backend, bool fuse
               "mtp_full PLE tier " + std::to_string(tier) + " greedy == plain");
       }
 
+      // An adaptive MTP round beside a PLE table off the GPU verifies the checkpoint its policy rates best.  Where the
+      // table is a store (disk, hybrid), host calls gather its rows, and no conditional graph body may hold one: the
+      // round runs flat at the checkpoint the policy picks before any draft.  Before, such a round drafted and verified
+      // the widest checkpoint every time (Qwen4-35B-A3B UD-IQ4_XS on an RTX 5070 Ti 16 GB under Windows, its table a
+      // store: 16 rows a round for 2.2 tokens, 45 tok/s against plain's 124).  A policy whose lambda prices every draft
+      // past the first checkpoint above what it can give stops there; one at 0, at the last.  Either way the tokens
+      // are plain decoding's.
+      if (backend == "cuda") {
+        const auto want48 = fresh_generate(plain, make_text_req(prompt, 48, false));
+        require(want48.size() == 48, "plain 48-token reference");
+        for (int tier : {FLYX_PLE_HOST, FLYX_PLE_DISK, FLYX_PLE_HYBRID}) {
+          auto opt = base_opts(backend, fused);
+          opt.drafter = "mtp";
+          opt.drafter_files = {dir + "/qwen4exp_mtp_full.gguf"};
+          opt.ple_placement = tier;
+          opt.ple_hot_bytes = 1024;
+          opt.lookup = false;
+          opt.lookup_given = true;
+          opt.adaptive = true;
+          opt.adaptive_given = true;
+          Engine eng;
+          const std::string what = "mtp adaptive beside PLE tier " + std::to_string(tier);
+          load_or_throw(eng, model_path, opt, what);
+          flyx_plan* ap = eng.adaptive_plan(0);
+          require(ap && eng.adaptive_checkpoints().size() == 1 && eng.adaptive_checkpoints()[0].size() >= 2,
+                  what + ": an adaptive plan");
+          const std::vector<int> cps = eng.adaptive_checkpoints()[0];
+          const auto* api = eng.api();
+          for (const bool first : {true, false}) {
+            flyx_stop_policy pol{};
+            pol.enabled = 1;
+            pol.n_buckets = int(cps.size());
+            for (size_t b = 0; b < cps.size(); ++b) {
+              pol.widths[b] = cps[b];
+              pol.costs[b] = 1.f + float(b);
+            }
+            for (float& p : pol.p_pos) p = 0.9f;
+            pol.lambda = first ? 1e6f : 0.f;
+            Session s(&eng);
+            std::string serr;
+            require(s.init(&serr), serr);
+            flyx_gen_params g{};
+            g.temperature = 0.f;
+            g.top_p = 1.f;
+            require(api->prefill(eng.prefill_plan(), s.seq(), prompt.data(), int32_t(prompt.size()), &g) == 0,
+                    api->last_error());
+            flyx_round_result r{};
+            require(api->read(s.seq(), &r) == 0, api->last_error());
+            std::vector<int32_t> tokens(r.tokens, r.tokens + r.n_tokens);
+            g.stop_policy = &pol;
+            bool widths_ok = true;
+            for (int k = 0; k < 3; ++k) {
+              require(api->launch(ap, s.seq(), &g) == 0, api->last_error());
+              require(api->read(s.seq(), &r) == 0, api->last_error());
+              widths_ok = widths_ok && r.n_drafts == (first ? cps.front() : cps.back());
+              tokens.insert(tokens.end(), r.tokens, r.tokens + r.n_tokens);
+            }
+            const std::string how = what + (first ? " stopped at its first checkpoint" : " run to its last");
+            check(widths_ok, how + ": the drafts each round verified");
+            const size_t n = std::min(tokens.size(), want48.size());
+            check(n > 3 && std::equal(tokens.begin(), tokens.begin() + long(n), want48.begin()),
+                  how + ": tokens == plain (Gate 4)");
+          }
+          check(fresh_generate(eng, make_text_req(prompt, 12, false)) == want_greedy &&
+                    fresh_generate(eng, make_text_req(prompt, 12, true)) == want_sampled,
+                what + ": greedy and sampled == plain (Gate 4)");
+        }
+      }
+
       // M2(c): choose_drafters excludes MTP when llama.cpp DSpark GGUF is selected (single FLYX_STATE_RING).
       for (const std::string& mtp_name : {"qwen4exp_mtp_full.gguf", "qwen4exp_mtp_shared.gguf"}) {
         auto opt = base_opts(backend, fused);

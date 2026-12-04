@@ -766,6 +766,7 @@ const std::vector<OptionSpec>& option_specs() {
       flag_opt("copy_calendar", &BackendOptions::copy_calendar),
       whole_opt("copy_lead", &BackendOptions::copy_lead),
       whole_opt("copy_dma_us", &BackendOptions::copy_dma_us),
+      whole_opt("ple_io_depth", &BackendOptions::ple_io_depth),
       {"strata_copy_slots",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
          if (!parse_whole_val(key, val, &o->strata_copy_slots, err)) return false;

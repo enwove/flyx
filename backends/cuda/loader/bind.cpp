@@ -2148,7 +2148,14 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
     if (!p.table) {
       if (placement == FLYX_PLE_HOST && m->ple_auto)
         placement = interfaces::host_ple_placement(t.nbytes, t.read_at != nullptr, UINT64_MAX, m->ple_hot_bytes, 0);
-      p.store = std::make_shared<backends::PackedRows>(t, placement, m->ple_hot_bytes, 0);
+      // Every page one decode round's rows can miss read at once (ple_io_depth=N: at most N readers, for measurement).
+      backends::PackedRows::Options io;
+      const size_t pages_per_row = (p.stride + backends::PackedRows::kPageSize - 1) / backends::PackedRows::kPageSize + 1;
+      io.io_depth = m->opt.ple_io_depth > 0 ? size_t(m->opt.ple_io_depth)
+                                            : size_t(FLYX_MAX_ROWS) * size_t(p.heads()) * pages_per_row;
+      io.io_threads = std::min(io.io_threads, io.io_depth);
+      p.store = std::make_shared<backends::PackedRows>(t, placement, m->ple_hot_bytes, 0, io);
+      m->ple_stores.push_back(p.store);
       m->host_bytes += p.store->storage_bytes();
     }
     if (m->verbose) {

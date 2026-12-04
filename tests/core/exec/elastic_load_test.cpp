@@ -2539,6 +2539,89 @@ void qsa_drafter_arithmetic(const std::string& model, flyx_backend_api& delegate
   delegated.plan_apply = old_apply;
 }
 
+// The model's own MTP drafter, the load's choice, beside routed experts (engine.cpp's mtp_kept): where it does not fit
+// beside plain decoding's split, the split sheds experts for it rather than the load dropping it (the drafter kept,
+// no drafter adjustment, plain decoding's tokens); a refused open (OOM) and a session measured past the estimate (the
+// fit again) shed further with it kept.  It goes, reported skipped at the split prompt lookup alone loads at, only
+// where no split holds it, or where the caller fixed the split (--gpu-experts: no expert moves for it, step_down's step
+// 4 as before).
+void qsa_default_mtp(const std::string& model) {
+  enum class Case { kept, oom, refit, no_split, pinned };
+  for (const auto scenario : {Case::kept, Case::oom, Case::refit, Case::no_split, Case::pinned}) {
+    const char* name = scenario == Case::kept       ? "kept"
+                       : scenario == Case::oom      ? "oom"
+                       : scenario == Case::refit    ? "refit"
+                       : scenario == Case::no_split ? "no split"
+                                                    : "pinned";
+    auto eo = pass_width_setup(4096);
+    g_model_experts = 8;
+    g_expert_bytes = 256ull << 20;
+    g_mtp_bytes = scenario == Case::no_split ? 8 * g_expert_bytes : 160ull << 20;
+    g_qsa_host_row = 4096;
+    g_kv_row_bytes = 512ull << 10;
+    g_max_prefill_rows = 1024;
+    eo.kv = FLYX_KV_16;
+    eo.kv_gpu = 1024;
+    eo.joint_fit = eo.plan_switch = "off";
+    eo.backend_options = "expert_path=mapped,qsa_stage=0";
+    if (scenario == Case::pinned) eo.gpu_experts = 6;
+    // Plain decoding's split holds six of the eight experts, with 128 MiB to spare: less than MTP's 160 MiB.
+    g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes + 6 * g_expert_bytes +
+                  g_session_bytes + 256 * g_ws_per_row + (128ull << 20);
+    std::string err;
+    std::vector<int32_t> want;
+    int plain_split = -1;
+    {
+      Engine plain;
+      if (plain.load(model, eo, &err)) want = tokens(plain), plain_split = int(g_used_experts) - 1;
+      check(want.size() == 12 && plain_split == 6,
+            std::string("default MTP (") + name + "): plain decoding holds six experts: " + err);
+    }
+    // Where the drafter goes, the load is the one without it: prompt lookup's, whose gathers take room too.
+    int lookup_split = -1;
+    {
+      EngineOptions none = eo;
+      none.drafter = "none";
+      none.speculative = none.lookup = true;
+      Engine lookup;
+      if (lookup.load(model, none, &err)) lookup_split = int(g_used_experts) - 1;
+      check(lookup_split > 0 && tokens(lookup) == want,
+            std::string("default MTP (") + name + "): prompt lookup alone at " + std::to_string(lookup_split) +
+                " experts: " + err);
+    }
+    if (scenario == Case::oom) g_refused_experts = {5};  // the drafted split the estimate finds first
+    if (scenario == Case::refit)
+      g_extra_fn = [](int kept, bool, bool mtp) -> uint64_t { return mtp && kept >= 5 ? 300ull << 20 : 0; };
+    eo.drafter = "";  // the model's own
+    eo.speculative = true;
+    eo.lookup = true;
+    Engine drafted;
+    const bool loaded = drafted.load(model, eo, &err);
+    const int split = int(g_used_experts) - 1;
+    bool skipped = false, any_drafter_adj = false;
+    for (const LoadAdjustment& a : drafted.load_adjustments()) {
+      any_drafter_adj |= a.kind == "drafter";
+      skipped |= a.kind == "drafter" && a.to == "none" &&
+                 a.detail.find("skipped due to tight VRAM") != std::string::npos;
+    }
+    const std::string drafter = loaded ? drafted.drafter() : "-";
+    const auto actual = loaded ? tokens(drafted) : std::vector<int32_t>{};
+    const std::string what = std::string("default MTP (") + name + "): drafter " + drafter + " at " +
+                             std::to_string(split) + " experts (plain decoding's " + std::to_string(plain_split) +
+                             "): " + err;
+    if (scenario == Case::no_split || scenario == Case::pinned)
+      check(loaded && drafter == "none" && skipped && split == (scenario == Case::pinned ? 6 : lookup_split) &&
+                actual == want,
+            what + " - dropped, reported skipped, at prompt lookup's split (" + std::to_string(lookup_split) + ")");
+    else
+      check(loaded && drafter == "mtp" && !any_drafter_adj && actual == want &&
+                split < (scenario == Case::kept ? plain_split : 5),
+            what + " - kept, fewer experts on the GPU");
+    g_extra_fn = nullptr;
+    g_refused_experts.clear();
+  }
+}
+
 void request_plans_recovery(const std::string& model, flyx_backend_api* delegated);
 void request_plans_link_rate(const std::string& model, flyx_backend_api* delegated);
 
@@ -7156,6 +7239,7 @@ int main(int argc, char** argv) {
   if (qsa_only) {
     qsa_placement(model, delegated);
     qsa_drafter_arithmetic(model, delegated);
+    qsa_default_mtp(model);
     return flyx::test::finish("elastic_load_test --qsa");
   }
   return run_main_elastic_tests(argv[0], model, probe_eo, delegated);
