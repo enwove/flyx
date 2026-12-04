@@ -60,7 +60,9 @@ def check_shards(parser, model, shards, what):
             parser.error(f"GGUF shard missing or SHA-256 differs from pinned {what} file: {shard}")
 
 
-def export(profile, router_log, output, expected_layers, expected_experts):
+def export(profile, router_log, output, expected_layers, expected_experts, prompts=1):
+    """Writes the profile's route counts as a table; with prompts > 1, each count divided by that many corpus prompts
+    (rounded to nearest), so that the table weighs as one prompt's routes."""
     keys = {(int(g), int(d)): int(h, 16) for g, d, h in
             re.findall(r"^flyx-cuda: expert router (\d+) (\d+) ([0-9a-f]{16})$", router_log, re.MULTILINE)}
     blob = profile.read_bytes()
@@ -83,6 +85,7 @@ def export(profile, router_log, output, expected_layers, expected_experts):
             raise ValueError("invalid layer dimensions")
         router = keys.pop((gate, down))
         scores = struct.unpack_from(f"<{expected_experts}Q", blob, offset + 16)
+        scores = [(n + prompts // 2) // prompts for n in scores]
         if max(scores) > 65535 or not sum(scores):
             raise ValueError("layer counts cannot be represented losslessly in uint16_t")
         lines.append(f"    {{0x{router:016x}ull, {{")
@@ -120,6 +123,12 @@ def main():
         # takes the shipped prior only where every offloaded layer has one.
         expected_layers, expected_experts = 41, 256
         extra = ["--drafter", "mtp", "--width", "3", "--no-vision", "--gpu-experts", "128"]
+    # The backend counts each table route as two permanent pseudo-routes beside the machine's own.  At the whole
+    # corpus' weight Qwen4-35B-A3B's table outweighed about 30 requests' routes, so a run of code requests kept the
+    # corpus' placement (6 requests 9% slower than without a table); at one prompt's weight the local profile leads
+    # from its first request, and the first request's ranking, which ignores the table's scale, stays the same.  The
+    # Inkling and Flash-Next tables keep the whole corpus' weight they were measured with.
+    prompts = sum(1 for _ in corpus()) if args.preset == "qwen4-35b" else 1
 
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
@@ -136,7 +145,7 @@ def main():
         cache = work / "training"
         subprocess.run([*cmd, "-n", "128", "--backend-opt", f"expert_profile={cache}"], env=env, check=True)
         profile, = cache.glob("*.bin")
-        export(profile, probe.stderr, args.output, expected_layers, expected_experts)
+        export(profile, probe.stderr, args.output, expected_layers, expected_experts, prompts)
 
 
 if __name__ == "__main__":

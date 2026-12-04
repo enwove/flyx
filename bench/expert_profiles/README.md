@@ -71,6 +71,17 @@ output tokens per prompt). The MTP layer is trained too because the default
 shipped prior only when every offloaded layer has one. The 41 rows go in
 `models/qwen4exp/default_expert_scores_35b_a3b.inc`.
 
+Unlike the Inkling-2 and Flash-Next tables, this one weighs as a single corpus
+prompt: the generator divides each count by the corpus' 23 prompts, rounded to
+nearest (76,129 counts in all, 152,258 slots at two slots a count). At the
+whole corpus' weight (3,505,152 slots) the table outweighed about 30 requests'
+routes. On an RTX 5070 Ti 16 GB (Windows), UD-IQ4_XS at the default split, six code
+requests in a row then kept the corpus' placement: their hit rate stayed at 68
+to 80% where a local profile alone reached 86 to 92% from the second request,
+and they decoded 9.1% slower than without the table. The first request's
+ranking does not depend on the table's scale. Dividing moves 3.4 experts a
+layer on average (at most 8) across the boundary of the 148 most routed.
+
 The 41 routers (`ffn_gate_inp.weight`, F32) are byte-identical in unsloth's
 UD-IQ4_XS, UD-Q4_K_XL and UD-Q5_K_XL files, so this one table covers all three.
 On an RTX 5090 (driver 595.112.07), the generator took 76 s, and a rerun gave

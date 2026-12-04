@@ -17,7 +17,8 @@ namespace flyx::models::qwen4exp {
 namespace {
 
 // Bundled routing count priors (bench/expert_profiles/generate.py), one table a checkpoint family: a row is one layer's
-// router fingerprint and its experts' decode route counts on flyx's own corpus.
+// router fingerprint and its experts' decode route counts on flyx's own corpus (Qwen4-35B-A3B's per corpus prompt, so
+// that the machine's own routes outweigh it from the first request).
 namespace flash_next {  // Qwen3.8-Flash-Next: 48 layers x 512 experts
 struct DefaultRow {
   uint64_t router;
