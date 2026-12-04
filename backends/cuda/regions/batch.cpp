@@ -151,14 +151,17 @@ void head_rows(const BatchPass& bp, const HeadBlock& h, bool logits, bool choice
     head_logits(h, v, 0, bp.rows, bp.cert, lead->cert, m->opt.kernels);
     if (h.softcap > 0.f) softcap_rows(v.logits, V, V, bp.rows, h.softcap, st);
   }
-  for (size_t i = 0; choice && i < bp.seq.size(); ++i) {
+  if (!choice) return;
+  // Each sequence's choice among its rows' logits (its penalties, its mask, its noise): side by side where the
+  // model keeps a stream a sequence (abreast).
+  abreast(bp, bp.seq.size(), true, [&](size_t i, cudaStream_t on) {
     const Pass& ps = bp.seq[i];
     flyx_seq* s = ps.s;
     float* lg = v.logits + size_t(bp.first[i]) * V;
-    if (ps.pen) penalize_rows(lg, V, V, ps.rows, s->G, s->reply, s->drafts, st);
+    if (ps.pen) penalize_rows(lg, V, V, ps.rows, s->G, s->reply, s->drafts, on);
     choose_rows(lg, V, V, ps.rows, s->P, 1, s->G, s->mask, s->cz, s->ci, s->argv, s->argi,
-                v.b.choice + bp.first[i], st);
-  }
+                v.b.choice + bp.first[i], on);
+  });
 }
 
 // Lockstep batched MTP drafting across all sequences drafting on the same MtpBlock: reads MTP's 5 projection
