@@ -358,10 +358,10 @@ int main() {
     check(!c.next(text, 0).lookup, "an engine without lookup rounds never looks up");
   }
   // A lookup round only where it pays against the drafter's round (Qwen4-35B-A3B's MTP beside experts in host memory:
-  // a 16-row lookup round costs as much as three MTP rounds).  A lookup round that costs more than any copy repays is
-  // never taken, nor does a repeat hold the next launch back; a dearer one than the drafter's is tried first (a
-  // reply's lookup rounds start out expecting a copy), and once its rounds have kept nothing the drafter's rounds go
-  // on through the repeats, two in flight.
+  // a 16-row lookup round costs as much as three MTP rounds).  A reply's first lookup round is its probe; after it a
+  // lookup round that costs more than any copy repays is not taken, nor does a repeat hold the next launch back.  A
+  // dearer one than the drafter's is tried while the reply's lookup rounds still expect a copy, and once they have
+  // kept nothing the drafter's rounds go on through the repeats, two in flight.
   {
     const std::vector<int> widths = {0, 3}, drafters = {-1, 0};
     const std::vector<double> cost = {8.0, 10.0};
@@ -370,13 +370,20 @@ int main() {
     RoundChooser never;
     never.configure(&widths, &drafters, &cost, &lookup_w, nullptr, &dear);
     never.begin(true);
-    check(!never.next(text, 0).lookup && never.in_flight_limit() == 2, "a lookup round dearer than any copy repays: never");
-    std::vector<int32_t> t = passage;
-    append(&t, filler);
+    std::vector<int32_t> t = text;
+    const RoundChoice probe = never.next(t, 0);
+    check(probe.lookup && probe.width == 15, "a reply's first lookup round is its probe, whatever it costs");
+    append(&t, never.drafts());  // a copy kept whole, and the token after it
+    t.push_back(7000);
+    never.result(probe, true, probe.width, t, 0, true);
+    append(&t, passage, 0, 8);
     const RoundChoice n1 = never.next(t, 0);
+    check(!n1.lookup && never.in_flight_limit() == 2, "  after it a lookup round dearer than any copy repays: not taken");
+    never.next(t, 1);
+    append(&t, range(7100, n1.width + 1));
     append(&t, passage, 0, 8);
     never.result(n1, true, n1.width, t, 1, true);
-    check(never.in_flight_limit() == 2, "  nor does the repeat hold the next launch back");
+    check(never.in_flight_limit() == 2, "  nor does a repeat hold the next launch back");
 
     RoundChooser c;
     c.configure(&widths, &drafters, &cost, &lookup_w, nullptr, &lookup_ms);

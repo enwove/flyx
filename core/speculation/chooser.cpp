@@ -20,6 +20,7 @@ void RoundChooser::configure(const std::vector<int>* widths, const std::vector<i
   lookup_cost_ = lookup_cost_ms;
   lookup_costs_ = lookup_costs;
   lookup_accept_ = 0.75;
+  shared_ = shared;
   int n_drafters = 0;
   for (size_t i = 0; i < widths->size(); ++i) n_drafters = std::max(n_drafters, (*drafters)[i] + 1);
   priced_.engine = costs;
@@ -76,6 +77,8 @@ void RoundChooser::begin(bool lookup, bool wide, bool adaptive) {
   wide_tokens_ = wide_ms_ = 0;
   look_ = kLookPriorDrafts;
   miss_ = kLookPriorMisses;
+  if (shared_) shared_->lookup_seen(&look_, &miss_);
+  probed_ = false;
   spec_.reply();  // after the prompt's prefill no drafter's state follows a round
 }
 
@@ -144,7 +147,7 @@ void RoundChooser::candidates(const std::vector<int32_t>& tokens, int in_flight,
         if ((*lookup_widths_)[k] <= static_cast<int>(proposal_.size())) max_lookup = static_cast<int>(k);
   }
   const int look = max_lookup >= 0 ? lookup_pick(max_lookup) : -1;
-  if (look >= 0 && lookup_pays(size_t(look), context_)) {  // else the controller's round (lookup_pays)
+  if (look >= 0 && lookup_due(size_t(look), context_)) {  // else the controller's round (lookup_pays)
     for (int k = 0; k <= max_lookup; ++k) {
       const int w = (*lookup_widths_)[size_t(k)];
       const bool wide = w > FLYX_MAX_ROWS - 1;
@@ -225,6 +228,7 @@ void RoundChooser::candidates(const std::vector<int32_t>& tokens, int in_flight,
 void RoundChooser::commit(const RoundChoice& choice, int in_flight) {
   if (choice.lookup) {
     lookup_mode_ = true;
+    probed_ = true;
     spec_.restart();  // a round of none of the controller's plans: a drafter's state that follows its own is behind
     return;
   }
@@ -260,8 +264,10 @@ void RoundChooser::result(const RoundChoice& round, bool emitted, int accepted, 
   if (emitted) {
     if (round.lookup) {
       if (round.width > 0) {  // the drafts put to the test: the accepted ones and the first rejected
-        look_ = kLookDecay * look_ + std::min(accepted + 1, round.width);
-        miss_ = kLookDecay * miss_ + (accepted < round.width ? 1.0 : 0.0);
+        const double tested = std::min(accepted + 1, round.width), missed = accepted < round.width ? 1.0 : 0.0;
+        look_ = kLookDecay * look_ + tested;
+        miss_ = kLookDecay * miss_ + missed;
+        if (shared_) shared_->lookup_add(tested, missed, kLookDecay, kLookPriorDrafts, kLookPriorMisses);
       }
       if (round.width <= FLYX_MAX_ROWS - 1) {
         full_runs_ = round.width == FLYX_MAX_ROWS - 1 && accepted >= round.width ? full_runs_ + 1
@@ -357,7 +363,7 @@ void RoundChooser::result(const RoundChoice& round, bool emitted, int accepted, 
     if (lookup_.propose(tokens, lookup_widths_->back(), &proposal_) > 0)
       for (size_t k = 0; k < lookup_widths_->size(); ++k)
         if ((*lookup_widths_)[k] <= static_cast<int>(proposal_.size())) max_lookup = static_cast<int>(k);
-    lookup_mode_ = max_lookup >= 0 && lookup_pays(size_t(lookup_pick(max_lookup)), static_cast<int>(tokens.size()));
+    lookup_mode_ = max_lookup >= 0 && lookup_due(size_t(lookup_pick(max_lookup)), static_cast<int>(tokens.size()));
   }
 }
 
