@@ -1770,6 +1770,37 @@ void round_planes_placement() {
             }
 }
 
+// A session's page-locked shortfall (flyx_seq_size::pinned_short, ABI 81) is against the live pinned budget only: an
+// explicit pinned_host_mb caps the K/V's page-locked layers (the split puts them in pageable memory), not the
+// checkpoints and staging every session pins.  Before, pinned_host_mb=0 made every session short by its checkpoints
+// and the load refused every context off Windows.
+void explicit_pinned_cap_sessions() {
+  CK(cudaSetDevice(0));
+  for (const int cap_mb : {-1, 0}) {
+    BackendOptions options;
+    options.pinned_host_mb = cap_mb;
+    flyx_bmodel m(options);
+    m.hidden = 64;
+    m.vocab = 4096;
+    m.states.kv = {KvSpec{1, 2, 64}};
+    m.states.sconv = {ShortConvSpec{4, 64}};  // its checkpoints are page-locked host memory whatever the cap
+    for (const int device_positions : {INT32_MAX, 0}) {
+      const flyx_seq_layout layout{4096, device_positions, FLYX_KV_READ_ALL, 0, 0, FLYX_STRATA_INHERIT};
+      flyx_seq_size size{};
+      const std::string at = "pinned_host_mb=" + std::to_string(cap_mb) + ", " +
+                             (device_positions ? "K/V on the GPU" : "K/V in host memory");
+      require(seq_size(&m, &layout, &size) == 0 && size.host > 0,
+              ("a session with checkpoints in host memory (" + at + ")").c_str());
+      const uint64_t live = host_pinned_budget();
+      require(live == UINT64_MAX || live >= size.host,
+              ("the live pinned budget holds this session (" + std::to_string(live >> 20) + " MiB left)").c_str());
+      require(size.pinned_short == 0, ("no pinned shortfall beside the live budget (" + at + ": " +
+                                       std::to_string(size.pinned_short) + " bytes short)")
+                                          .c_str());
+    }
+  }
+}
+
 void residual_query_extent() {
   RelAttnBlock a;
   a.hidden = 2304;
@@ -6457,6 +6488,7 @@ int main(int argc, char** argv) {
     page_move_faults();
     refused_page_moves();
     round_planes_placement();
+    explicit_pinned_cap_sessions();
     quantized_bytes(DraftQuant::kQ8);
     quantized_bytes(DraftQuant::kNvfp4);
     packed_drafter(false);

@@ -1606,8 +1606,11 @@ int seq_size_with_reuse(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_
   // split above already put as many K/V layers there as it takes to fit, so the rest is what no spill gives back: the
   // low-bit copies its rounds stream, the checkpoints and the staging).  seq_new's cudaHostAlloc of them fails there:
   // Qwen4-35B UD-Q5_K_XL under `flyx serve` defaults on an RTX 5070 Ti with 32 GB of RAM left 0 to 665 MB of Windows'
-  // budget after the expert pages and published 391K to 1M tokens, whose session no request could make.
-  const uint64_t pinned_room = query_pinned_budget(m->opt);
+  // budget after the expert pages and published 391K to 1M tokens, whose session no request could make.  The room is
+  // the live budget (Windows' lend less the process's usage, the weights' pins among it; unlimited elsewhere), never
+  // an explicit pinned_host_mb: that caps the K/V's page-locked layers (kv_pinned_budget, the split above), not the
+  // checkpoints and staging every session pins, so pinned_host_mb=0 off Windows refused every context.
+  const uint64_t pinned_room = host_pinned_budget();
   const uint64_t locked = s.dry_host_bytes - std::min(s.dry_host_bytes, s.dry_pageable_bytes);
   out->pinned_short = pinned_room != UINT64_MAX && locked > pinned_room ? locked - pinned_room : 0;
   out->device_positions = std::min(s.device_positions, layout->max_ctx);

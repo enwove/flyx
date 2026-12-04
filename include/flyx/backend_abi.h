@@ -1428,10 +1428,10 @@ typedef struct {
    * qsa_prompt_bytes: the same for a row of a prompt pass (measured on prompt passes' tiles). */
   uint64_t qsa_round_bytes, qsa_prompt_bytes;
   /* ABI 81: of host, the page-locked bytes the session would take past what the process may still pin now (Windows:
-   * WDDM's budget for the process less its usage and a reserve, interfaces::pinned_left; an explicit pinned budget
-   * where the options give one), which no spill to pageable memory takes back (the low-bit copies its rounds stream,
-   * its checkpoints and staging).  A session of the layout cannot be made while it is nonzero.  0: it fits, or the
-   * backend caps no page-locked memory. */
+   * WDDM's budget for the process less its usage and a reserve, interfaces::pinned_left; not a backend option's cap
+   * on the K/V's pinned part, which the split already keeps to), which no spill to pageable memory takes back (the
+   * low-bit copies its rounds stream, its checkpoints and staging).  A session of the layout cannot be made while it
+   * is nonzero.  0: it fits, or the backend caps no page-locked memory. */
   uint64_t pinned_short;
 } flyx_seq_size;
 
