@@ -128,6 +128,9 @@ void same_model(const std::string& canonical, const std::string& gguf, double to
   if (!ma || !mb) return check(false, gguf + ": " + error);
   const auto& da = ma->desc();
   const auto& db = mb->desc();
+  // Two models of the same weights are still two instances: a backend keeps what it read under one (ABI 79).
+  check(da.instance != 0 && db.instance != 0 && da.instance != db.instance,
+        gguf + ": each model's description has an instance of its own");
   bool ok = da.hidden == db.hidden && da.vocab == db.vocab && da.n_blocks == db.n_blocks && da.n_states == db.n_states;
   for (int i = 0; ok && i < da.n_blocks; ++i) {
     const auto& x = da.blocks[i];

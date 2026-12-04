@@ -5109,6 +5109,23 @@ void cpu_profile_estimate_parity(bool plans_only = false) {
     }
     interior_byte ^= 1;
 
+    // A description whose instance says its bytes stay as they are (flyx_model_desc::instance, ABI 79) is read once:
+    // the same edit under the same instance keeps the profile its first plan read (a load's estimates plan its offload
+    // again and again), and another instance, another load, reads the bytes again.
+    flyx_model_desc held = d;
+    held.instance = separate ? 0x5e9a7a7e : 0x57ac4ed;
+    require(plan_offload(held, bo_profile).hot == plan_profile.hot,
+            (std::string(label) + ": a held model's first plan reads its profile").c_str());
+    interior_byte ^= 1;
+    const OffloadPlan plan_held = plan_offload(held, bo_profile);
+    require(plan_held.hot == plan_profile.hot && !plan_held.cpu_profile.empty(),
+            (std::string(label) + ": the same instance's plans read its bytes once").c_str());
+    ++held.instance;
+    const OffloadPlan plan_next = plan_offload(held, bo_profile);
+    require(plan_next.hot == plan_uniform.hot && plan_next.cpu_profile.empty(),
+            (std::string(label) + ": another instance at the same address reads the bytes again").c_str());
+    interior_byte ^= 1;
+
     // Merging higher counts into layer 1 must invalidate the cached profile immediately (even within one mtime tick).
     std::vector<ProfileLayer> flip = {
         {{g0, d0}, std::vector<uint64_t>(E, 0)},

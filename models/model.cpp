@@ -2,6 +2,7 @@
 #include "models/model.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
@@ -504,7 +505,11 @@ int Tables::mlp_block(const std::string& prefix, int hidden, int inter, double n
 }
 
 void Model::finish(int hidden, int vocab) {
+  // Each description its own instance, never one another model of the process had: the file's bytes its weights
+  // point at stay mapped, unchanged, while this model lives, so a backend may keep what it read from them under it.
+  static std::atomic<uint64_t> instances{0};
   desc_ = {};
+  desc_.instance = instances.fetch_add(1, std::memory_order_relaxed) + 1;
   desc_.hidden = hidden;
   desc_.vocab = vocab;
   desc_.n_weights = int32_t(tables_.weights.size());
