@@ -1016,6 +1016,7 @@ const std::vector<OptionSpec>& option_specs() {
       kernel_flag_opt("side_loop_msg", &KernelOptions::side_loop_msg),
       kernel_flag_opt("side_companion", &KernelOptions::side_companion),
       kernel_flag_opt("side_kv", &KernelOptions::side_kv),
+      kernel_flag_opt("side_drafts", &KernelOptions::side_drafts),
       kernel_flag_opt("attn_group", &KernelOptions::attn_group),
       {"ahead_blocks",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {

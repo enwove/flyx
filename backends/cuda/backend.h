@@ -745,7 +745,9 @@ struct BatchRounds {
     std::vector<signed char> kernels;  // a graph of rows alone: BatchRounds::seq_kernels of the round it was made of
   };
   cudaStream_t st = nullptr;
-  SideStream side{};  // the round's narrow GEMMs of a stack beside its wide ones (Launch::side)
+  // The round's narrow GEMMs of a stack beside its wide ones (Launch::side); ahead of the rows' pass, every other
+  // group of the sequences that draft together (SharedRows::draft).
+  SideStream side{};
   BatchDFlash dflash{};     // allocated only when the model has a DFlashBlock with 2 * block <= FLYX_MAX_ROWS
   // A stack of relative-position attention (regions/batch_rel.cpp): the round's tables on the device, seq_entries
   // RelSeq (FLYX_MAX_ROWS a ShortConv state: a row's sequence in that state's launches), written for each round from

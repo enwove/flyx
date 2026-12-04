@@ -4989,7 +4989,8 @@ void test_shared_rounds(const std::filesystem::path& dir, const std::string& mod
 // group (regions/batch_rel.cpp: their block rows through its layers together, the head's 1-bit copy read once), and
 // each still drafts what it drafts alone: eight sequences of one draft (two groups of four, the head scoring their
 // rows as one-row launches do), four of three drafts (two groups of two), one and more drafts in a group, beside
-// plain rounds; greedy and sampled, drafts accepted in runs (an oracle's) and rejected; fusion=0.
+// plain rounds; greedy and sampled, drafts accepted in runs (an oracle's) and rejected; fusion=0.  The groups of a
+// round run side by side on two streams; side_drafts=0: one after the other (the two-group rounds again).
 void test_shared_drafts(const std::filesystem::path& dir, const std::string& model, const std::string& dspark,
                         const std::string& tag) {
   flyx_gen_params sampled = greedy_params();
@@ -5000,8 +5001,9 @@ void test_shared_drafts(const std::filesystem::path& dir, const std::string& mod
   sampled.presence_penalty = 0.4f;
   sampled.frequency_penalty = 0.15f;
   const flyx_gen_params greedy = greedy_params();
-  for (const std::string opts : {"", "fusion=0"}) {
+  for (const std::string opts : {"", "fusion=0", "side_drafts=0"}) {
     const std::string what = tag + (opts.empty() ? "" : " (" + opts + ")");
+    const bool in_turn = opts == "side_drafts=0";
     StderrCapture log(dir / "shared_drafts.log");
     int together = 0;
     {
@@ -5022,22 +5024,26 @@ void test_shared_drafts(const std::filesystem::path& dir, const std::string& mod
       for (int i = 0; i < 4; ++i)
         threes.push_back({seeded_prompt(9 + 3 * i, 30 + 7 * i, 3 + 2 * i), width(3), 0, i == 1 ? sampled : greedy,
                           false, i == 2});
-      together += shared_rounds(e.get(), ones, what + ": eight sequences of one DSpark draft (16 rows)", 10);
-      together += shared_rounds(e.get(), threes, what + ": four sequences of three DSpark drafts (16 rows)", 10);
-      together += shared_rounds(e.get(),
-                                {{seeded_prompt(20, 10, 7), width(1), 0, greedy, false, true},
-                                 {seeded_prompt(16, 30, 11), width(2), 0, sampled},
-                                 {seeded_prompt(9, 50, 13), width(0), 0, greedy},
-                                 {seeded_prompt(14, 70, 17), width(1), 0, greedy},
-                                 {seeded_prompt(18, 90, 19), width(3), 0, greedy, false, true},
-                                 {seeded_prompt(12, 40, 23), width(1), 0, greedy}},
-                                what + ": DSpark 1, 2, 1, 3 and 1 beside plain (14 rows)", 10, 5, 2, 8);
-      together += mixed_rounds(e.get(),
-                               {seeded_prompt(20, 10, 7), seeded_prompt(16, 30, 11), seeded_prompt(9, 50, 13),
-                                seeded_prompt(14, 70, 17), seeded_prompt(18, 90, 19), seeded_prompt(12, 40, 23),
-                                seeded_prompt(10, 60, 29)},
-                               {0, 1, 2, 3}, what + ": sequences that come and go, by another plan each round", 30,
-                               20261205u);
+      together += shared_rounds(e.get(), ones, what + ": eight sequences of one DSpark draft (16 rows)",
+                                in_turn ? 6 : 10);
+      together += shared_rounds(e.get(), threes, what + ": four sequences of three DSpark drafts (16 rows)",
+                                in_turn ? 6 : 10);
+      if (!in_turn) {
+        together += shared_rounds(e.get(),
+                                  {{seeded_prompt(20, 10, 7), width(1), 0, greedy, false, true},
+                                   {seeded_prompt(16, 30, 11), width(2), 0, sampled},
+                                   {seeded_prompt(9, 50, 13), width(0), 0, greedy},
+                                   {seeded_prompt(14, 70, 17), width(1), 0, greedy},
+                                   {seeded_prompt(18, 90, 19), width(3), 0, greedy, false, true},
+                                   {seeded_prompt(12, 40, 23), width(1), 0, greedy}},
+                                  what + ": DSpark 1, 2, 1, 3 and 1 beside plain (14 rows)", 10, 5, 2, 8);
+        together += mixed_rounds(e.get(),
+                                 {seeded_prompt(20, 10, 7), seeded_prompt(16, 30, 11), seeded_prompt(9, 50, 13),
+                                  seeded_prompt(14, 70, 17), seeded_prompt(18, 90, 19), seeded_prompt(12, 40, 23),
+                                  seeded_prompt(10, 60, 29)},
+                                 {0, 1, 2, 3}, what + ": sequences that come and go, by another plan each round", 30,
+                                 20261205u);
+      }
     }
     const std::string report = log.finish();
     const long ran = shared_rounds_reported(report), by_seq = shared_rounds_by_sequence(report);

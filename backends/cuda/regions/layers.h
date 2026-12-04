@@ -164,9 +164,10 @@ void seq_tables(BatchRounds& B, BatchPass* bp);
 // drafts / draft: DSpark's drafting for the round's sequences that draft with it.  drafts(i) takes sequence i's
 // drafting from its plan's own node (false: the node runs as it is); draft() then runs the block once for each group
 // of them whose block rows fit a sequence's draft buffers together (the drafter's layers and the head's 1-bit copy
-// read once a group), each sequence's attention and draft steps its own, and gives every sequence the drafts its own
-// node drafts.  context: DSpark's context node on every row at once (its mixes, norms and K/V projections; each
-// sequence's rows into its own ring and caches), false for any other node.
+// read once a group; two groups and more by turns on the round's stream and on its side stream, the round's stream
+// going on once both are done), each sequence's attention and draft steps its own, and gives every sequence the
+// drafts its own node drafts.  context: DSpark's context node on every row at once (its mixes, norms and K/V
+// projections; each sequence's rows into its own ring and caches), false for any other node.
 // A stack of hyper-connections (regions/batch_hc.cpp; each does nothing, and says false, for any other stack):
 // before_hc: forward_nodes' steps ahead of node k of the round's plan p (a scatter left for the next mix lands
 // unless the node is that mix, a body's staged rows are gone unless the node is that body, the node is told the
