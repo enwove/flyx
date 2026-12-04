@@ -84,8 +84,10 @@ class Session {
     plan::SessionPlan plan; // the plan it left
     double t0 = 0;
   };
-  bool detach(Parked* out, std::string* err);
-  bool save_state(Parked* out, std::string* err);
+  // host_room: the host memory the state may take; a checkpoint larger than it is refused before any of it is
+  // allocated (the session keeps its sequence).
+  bool detach(Parked* out, std::string* err, uint64_t host_room = UINT64_MAX);
+  bool save_state(Parked* out, std::string* err, uint64_t host_room = UINT64_MAX);
   void release_sequence();
   bool attach(const plan::SessionPlan& to, Parked& parked, const std::vector<int32_t>& next, Relayout* out,
               std::string* err, InitFailure* failure = nullptr);

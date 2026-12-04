@@ -73,13 +73,13 @@ int Session::pass_rows() const {
   return seq_rows_ > 0 ? std::min(seq_rows_, e_->prefill_chunk()) : e_->prefill_chunk();
 }
 
-bool Session::detach(Parked* out, std::string* err) {
-  if (!save_state(out, err)) return false;
+bool Session::detach(Parked* out, std::string* err, uint64_t host_room) {
+  if (!save_state(out, err, host_room)) return false;
   release_sequence();
   return true;
 }
 
-bool Session::save_state(Parked* out, std::string* err) {
+bool Session::save_state(Parked* out, std::string* err, uint64_t host_room) {
   *out = {};
   out->from = out->at = state_pos_;
   out->plan = plan_;
@@ -101,6 +101,13 @@ bool Session::save_state(Parked* out, std::string* err) {
     if (at > 0) {
       uint64_t bytes = 0;
       if (api->snapshot_bytes(seq_, slot, 0, &bytes) != 0) return *err = backend_error("snapshot_bytes"), false;
+      // The whole checkpoint (recurrent state, window K/V and all), not the K/V a plan priced it at.  Refused here, the
+      // slot's older checkpoint is gone (its record cleared above, the backend's slot written over): the session
+      // decodes on without it.
+      if (bytes > host_room)
+        return *err = "relayout: the state's checkpoint (" + gb(bytes) + ") does not fit in the host memory free (" +
+                      gb(host_room) + ")",
+               false;
       for (uint64_t off = 0; off < bytes; off += Parked::kPiece) {
         out->pieces.emplace_back(api, std::min(Parked::kPiece, bytes - off));
         if (!out->pieces.back().get()) {

@@ -1494,8 +1494,10 @@ void refused_page_moves() {
 // The host-page probe (expert_pages_supported) refused by the driver: a model whose experts all stay on the device
 // never probes, and one with cold experts plans the CPU path with the refusal as its reason; neither load fails.
 // Before, the probe's exception failed every CUDA load ("out of host memory: 2 MiB of experts"), dense ones too, and
-// the probe ran again at each.  A refusal for want of host memory is probed again at later calls, three refusals in all,
-// then kept.  The probe's answer is the process's: a run of its own (cuda_loader_test probe-refused).
+// the probe ran again at each.  A refusal for want of host memory is not kept for the process: it stands five seconds,
+// later calls answering it without the driver, and then a call probes again, the first with the host's room back mapping
+// expert pages.  The probe's answer is the process's: a run of its own (cuda_loader_test
+// probe-refused).
 int probe_refused_main() {
   CK(cudaSetDevice(0));
   constexpr int e = 2, k = 256;
@@ -1555,19 +1557,29 @@ int probe_refused_main() {
   const std::string why = expert_pages_refusal();
   require(!vmm_supported() || why.find("refused a host-backed page of experts: out of host memory") != std::string::npos,
           ("the refusal kept as the reason: " + why).c_str());
-  // The host short every time: probed again at each later call up to three refusals in all, then kept: no mapped
-  // experts once the host has room again either.  (The reason asked does not probe again.)
-  require(!expert_pages_supported() && !expert_pages_supported(), "refused again at later calls");
-  require(!vmm_supported() || vmm_fault_calls_for_test() == 3,
-          "three probes: the cold estimate's and these two (none for the resident estimates or the reasons)");
+  // The refusal stands a while: later calls answer it without probing (an estimate asks at each split a fit tries,
+  // thousands in a load).  (The reason asked does not probe again.)  Before, each later call asked the driver again.
+  require(!expert_pages_supported() && !expert_pages_supported() && !expert_pages_supported(),
+          "refused again at later calls");
+  require(!vmm_supported() || vmm_fault_calls_for_test() == 1,
+          ("one probe: the cold estimate's, none for these three while the refusal stands (" +
+           std::to_string(vmm_fault_calls_for_test()) + ")")
+              .c_str());
+  // Its time past, the next call probes again, refused again while the host stays short.
+  expert_pages_retry_for_test(0);
+  require(!expert_pages_supported() && (!vmm_supported() || vmm_fault_calls_for_test() == 2),
+          "the refusal's time past: probed again, refused again");
+  // Before, three refusals for want of host memory were kept for the process's life: no mapped experts once the host
+  // had room again either.
   vmm_fault_for_test(0, 0, 0);
-  require(!expert_pages_supported(), "three refusals for want of host memory: kept, the host's room back or not");
+  require(expert_pages_supported() == vmm_supported() && (!vmm_supported() || expert_pages_refusal().empty()),
+          "the host's room back: the next call maps expert pages");
   std::printf("cuda_loader_test probe-refused: %s\n", why.c_str());
   return 0;
 }
 
 // The host-page probe refused once for want of host memory (another program's, for a moment): no mapped experts at that
-// call, the probe again at the next, which maps them.  Before, the first refusal was kept for the process's life: every
+// call or while the refusal stands, the probe again after it, which maps them.  Before, the first refusal was kept for the process's life: every
 // later load took the CPU path.  A run of its own (cuda_loader_test probe-retry).
 int probe_retry_main() {
   CK(cudaSetDevice(0));
@@ -1579,11 +1591,84 @@ int probe_retry_main() {
   const bool first = expert_pages_supported();
   const std::string why = expert_pages_refusal();
   vmm_fault_for_test(0, 0, 0);
+  const bool standing = expert_pages_supported();  // within the refusal's five seconds: no probe
+  expert_pages_retry_for_test(0);                    // and past them
   const bool second = expert_pages_supported();
-  require(!first && why.find("out of host memory") != std::string::npos && second && expert_pages_refusal().empty(),
-          ("a probe refused for host memory once: probed again at the next call, which maps expert pages (" + why +
-           ")").c_str());
+  expert_pages_retry_for_test(5000);
+  require(!first && why.find("out of host memory") != std::string::npos && !standing && second &&
+              expert_pages_refusal().empty(),
+          ("a probe refused for host memory once: the refusal stands its time, then the next call probes again and "
+           "maps expert pages (" + why + ")").c_str());
   return 0;
+}
+
+// A prefill slab whose zeroing the device refuses gives back what it took: its pieces' mappings and its reserved
+// addresses, beside the handles the slab releases.  Before, the throw skipped the unmapping, so every piece stayed
+// mapped (the device keeps a released handle's memory while it is mapped) and the range reserved: each retry took
+// another slab's memory.
+void prefill_slab_zero_refused() {
+  if (!vmm_supported()) {
+    std::printf("  skip prefill slab zeroing: the driver maps no memory\n");
+    return;
+  }
+  constexpr size_t bytes = size_t(64) << 20;
+  constexpr int tries = 4;
+  flyx_bmodel m;
+  size_t before = 0, after = 0, total = 0;
+  CK(cudaDeviceSynchronize());
+  CK(cudaMemGetInfo(&before, &total));
+  for (int i = 0; i < tries; ++i) {
+    prefill_zero_fault_for_test(cudaErrorMemoryAllocation);
+    bool threw = false;
+    try {
+      prefill_vmm_alloc(&m, bytes, nullptr, 2 * bytes);
+    } catch (const std::exception&) {
+      threw = true;
+    }
+    require(threw && !m.prefill_va && !m.prefill_slab, "a slab whose zeroing is refused: the call throws, none kept");
+  }
+  prefill_zero_fault_for_test(0);
+  CK(cudaMemGetInfo(&after, &total));
+  // One slab's bytes of slack for other programs' allocations meanwhile; the leak was all four.
+  require(after + bytes >= before,
+          ("refused slabs give their device memory back (free before " + std::to_string(before >> 20) + " MiB, after " +
+           std::to_string(after >> 20) + " MiB, " + std::to_string(tries) + " slabs of " +
+           std::to_string(bytes >> 20) + " MiB)")
+              .c_str());
+
+  // A slab widened (prefill_vmm_resize) whose new pieces' zeroing the device refuses: the slab as it was, the new
+  // pieces unmapped and released.  Before, they were the slab's before the zeroing, mapped past prefill_va_bytes,
+  // which prefill_vmm_free unmaps to: the next widening found them there (no throw), and the slab's free left them
+  // mapped.
+  flyx_bmodel wide;
+  CK(cudaDeviceSynchronize());
+  CK(cudaMemGetInfo(&before, &total));
+  require(prefill_vmm_alloc(&wide, bytes, nullptr, 4 * bytes) != nullptr, "a slab of 64 MiB, 256 reserved");
+  const size_t pieces = wide.prefill_slab->handles.size(), held = wide.prefill_va_bytes;
+  for (int i = 0; i < tries; ++i) {
+    prefill_zero_fault_for_test(cudaErrorMemoryAllocation);
+    bool threw = false;
+    try {
+      prefill_vmm_resize(&wide, 3 * bytes, nullptr);
+    } catch (const std::exception&) {
+      threw = true;
+    }
+    require(threw && wide.prefill_slab->handles.size() == pieces && wide.prefill_va_bytes == held,
+            ("a wider slab whose zeroing is refused: the call throws, the slab as it was (" +
+             std::to_string(wide.prefill_slab->handles.size()) + " pieces, " + std::to_string(pieces) + " before)")
+                .c_str());
+  }
+  prefill_zero_fault_for_test(0);
+  size_t fresh = 0;
+  require(prefill_vmm_resize(&wide, 3 * bytes, &fresh) && fresh == held && wide.prefill_va_bytes == 3 * bytes,
+          "unrefused, the slab widens, its new bytes zeroed from where it ended");
+  prefill_vmm_free(&wide);
+  CK(cudaDeviceSynchronize());
+  CK(cudaMemGetInfo(&after, &total));
+  require(after + bytes >= before,
+          ("refused widenings give their device memory back (free before " + std::to_string(before >> 20) +
+           " MiB, after " + std::to_string(after >> 20) + " MiB)")
+              .c_str());
 }
 
 // A sticky error (a kernel's illegal address): fail_exception tells it by the device, not by its message, latches it
@@ -2680,6 +2765,28 @@ void router_f32_estimates() {
           ("one buffer, its values no longer exact in bf16: the float copy counted (" + std::to_string(bytes[0]) +
            " then " + std::to_string(bytes[1]) + " bytes)")
               .c_str());
+
+  // Estimate-only descriptions, no model opened or closed between them, one buffer recycled with one value changed
+  // (index 1): without the instance's promise each estimate reads the values again; with it, another instance's
+  // matrix at the same address is another key.  Before, the memo keyed on 64 sampled values beside the address, and
+  // index 1 is none of them: the second estimate reused the first's answer and missed the float copy.
+  for (const uint64_t second : {uint64_t(0), uint64_t(2)}) {
+    forget_f32_copies();
+    for (size_t i = 0; i < router.size(); ++i) router[i] = float(int(i % 7) - 3);
+    d.instance = second ? 1 : 0;
+    flyx_load_estimate first_est{};
+    require(estimate_load(&d, &opts, 0, 0, &first_est) == 0 && first_est.weights_bytes == bytes[0],
+            "an exact router: no float copy");
+    router[1] = 1.f / 3.f;
+    d.instance = second;
+    flyx_load_estimate second_est{};
+    require(estimate_load(&d, &opts, 0, 0, &second_est) == 0 && second_est.weights_bytes == bytes[1],
+            ("the same buffer, another description's values (instance " + std::to_string(second) +
+             "): the float copy counted (got " + std::to_string(second_est.weights_bytes) + ", want " +
+             std::to_string(bytes[1]) + ")")
+                .c_str());
+  }
+  d.instance = 0;
 
   // Failed open_model and close_model both flush the memo (forget_f32_copies): mutating an unsampled element
   // (index 1, outside the 64 evenly-spaced sample points of 1,024 elements) must be noticed after either call.
@@ -6309,6 +6416,7 @@ int main(int argc, char** argv) {
     ple_beside_host_embedding();
     layer_estimates();
     staging_rollover();
+    prefill_slab_zero_refused();
     residual_query_extent();
     scratch_planes();
     drafter_dimensions();

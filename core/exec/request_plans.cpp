@@ -1211,7 +1211,14 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
   Session::Parked parked;
   double state_ms = 0;  // the state's legs: out at the save, back at the attach that holds
   if (!in_place) {
-    const bool saved = release_first ? s.detach(&parked, &err) : s.save_state(&parked, &err);
+    // The state's checkpoint against the host memory free now, by its own size (plan_estimate priced it at the
+    // target's K/V a reused position; the checkpoint also holds recurrent state, window K/V and positions past the
+    // prompt's reused prefix): HostBuffer pieces, bounded by pinned and pageable room as at admission.
+    const auto rooms = plan::ResidencyFitter::host_rooms(os::host_memory(), opt_.host_reserved, opt_.ram_reserve,
+                                                         host_keep_profile_);
+    const uint64_t host_room = std::min(rooms.pinned, rooms.pageable);
+    const bool saved =
+        release_first ? s.detach(&parked, &err, host_room) : s.save_state(&parked, &err, host_room);
     state_ms = os::now_ms() - t0;
     if (!saved) {
       plan_remember_refused(target, before_experts, rows_before, s.plan());

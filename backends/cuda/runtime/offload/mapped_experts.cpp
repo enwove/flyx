@@ -1274,7 +1274,7 @@ int ExpertAddressSpace::set_resident(flyx_bmodel* model, int experts, flyx_resid
             model->pinned_bytes = size_add(model->pinned_bytes, granule_);
           } else {
             model->bytes = size_add(model->bytes, granule_);
-            model->pinned_bytes -= std::min(model->pinned_bytes, granule_);
+            model->pinned_bytes -= std::min<size_t>(model->pinned_bytes, granule_);
           }
           if (hybrid_) {
             // A page now host memory takes the CPU's reads again (a remap drops them); one now device memory none.

@@ -1845,31 +1845,27 @@ std::optional<RuntimeShape> shape_runtime(const flyx_model_desc& d, BackendOptio
 
 // Whether lin_f32 keeps a float copy of matrix `w` beside its bf16 one (WeightLoader::round_weight): a float matrix
 // (f32, f16, f64) whose values, with the weight's gain, are not all exact in bf16 (a router of random floats; one
-// converted from bf16 keeps none).  Decided once a tensor: the fit asks the estimate for every split, and a matrix
-// exact in bf16 is read whole each time.  The memo's key holds 64 of the matrix's values, evenly spaced, beside its
-// address, size, type and gain, so another model's matrix where a closed one's was mapped is another key; it is
-// emptied when a model closes or fails to open (forget_f32_copies) and bounded to 4,096 entries so estimate-only
-// callers do not grow it unboundedly.
+// converted from bf16 keeps none).  Decided once a tensor of a model that promises its weights (flyx_model_desc::
+// instance, nonzero: its bytes do not change while it lives, and no other model has had it): the fit asks the estimate
+// for every split, and a matrix exact in bf16 is read whole each time.  The memo's key is the instance beside the
+// matrix's address, size, type and gain; a description without the promise (instance 0) is read again every time, since
+// another matrix may lie at the same address with other values.  The memo is emptied when a model closes or fails to
+// open (forget_f32_copies) and bounded to 4,096 entries so estimate-only callers do not grow it unboundedly.
 std::mutex g_f32_copies_mu;
-std::map<std::tuple<const void*, uint64_t, int, double, uint64_t>, bool> g_f32_copies;
+std::map<std::tuple<uint64_t, const void*, uint64_t, int, double>, bool> g_f32_copies;
 
-bool keeps_f32_copy(const flyx_weight& w) {
+bool keeps_f32_copy(const flyx_weight& w, uint64_t instance) {
   const flyx_tensor_view* v = w.t;
   if (!v || !v->data || v->ndim != 2 || (v->dtype != FLYX_DT_F32 && v->dtype != FLYX_DT_F16 && v->dtype != FLYX_DT_F64))
     return false;
   const flyx_tensor_view* s2 = w.scale2;
   const double g = s2 && s2->ndim >= 0 && s2->data && s2->nbytes == sizeof(float) ? flyx::ops::load(s2, 0) : 1;
   const size_t n = size_t(v->shape[0]) * size_t(v->shape[1]);
-  uint64_t sample = 1469598103934665603ull;  // FNV-1a over the sampled values' bits
-  for (size_t k = 0; n && k < 64; ++k) {
-    const double x = flyx::ops::load(v, n == 1 ? 0 : k * (n - 1) / 63);
-    uint64_t bits;
-    std::memcpy(&bits, &x, sizeof(bits));
-    sample = (sample ^ bits) * 1099511628211ull;
+  const auto key = std::make_tuple(instance, static_cast<const void*>(v->data), v->nbytes, v->dtype, g);
+  if (instance) {
+    std::lock_guard<std::mutex> lock(g_f32_copies_mu);
+    if (const auto it = g_f32_copies.find(key); it != g_f32_copies.end()) return it->second;
   }
-  const auto key = std::make_tuple(static_cast<const void*>(v->data), v->nbytes, v->dtype, g, sample);
-  std::lock_guard<std::mutex> lock(g_f32_copies_mu);
-  if (const auto it = g_f32_copies.find(key); it != g_f32_copies.end()) return it->second;
   bool exact = true;
   for (size_t i = 0; i < n && exact; ++i) {
     const float f = static_cast<float>(flyx::ops::load(v, i) * g);
@@ -1877,6 +1873,8 @@ bool keeps_f32_copy(const flyx_weight& w) {
     std::memcpy(&word, &f, sizeof(word));
     exact = (word & 0xffffu) == 0;
   }
+  if (!instance) return !exact;
+  std::lock_guard<std::mutex> lock(g_f32_copies_mu);
   if (g_f32_copies.size() >= 4096) g_f32_copies.clear();
   return g_f32_copies[key] = !exact;
 }
@@ -2831,7 +2829,7 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
     for (const int w : ws) {
       if (w < 0 || w >= nw || !desc->weights[w].t || is_vis[size_t(w)] ||
           (!streamed.host_weight.empty() && streamed.host_weight[size_t(w)] && !is_drafter[size_t(w)]) ||
-          !keeps_f32_copy(desc->weights[w]))
+          !keeps_f32_copy(desc->weights[w], desc->instance))
         continue;
       const uint64_t bytes = uint64_t(desc->weights[w].t->shape[0]) * uint64_t(desc->weights[w].t->shape[1]) *
                              sizeof(float);
