@@ -6,6 +6,7 @@
 namespace flyx::cuda {
 
 RoundFn round_ops_iq_high(int dtype) { return round_ops_of<FIQ3_XXS, FIQ3_S, FIQ4_NL, FIQ4_XS>(dtype); }
+RoundWideFn round_wide_ops_iq_high(int dtype) { return round_wide_of<FIQ3_XXS, FIQ3_S, FIQ4_NL, FIQ4_XS>(dtype); }
 bool round_warps_iq_high(int dtype) { return round_warps_of<FIQ3_XXS, FIQ3_S, FIQ4_NL, FIQ4_XS>(dtype); }
 // Stacks of this group's types first, in one launch (gemm_blocks_ops.h): every type then Q8_0, and the attention
 // stacks of other types Qwen3.8-27B's UD-Q4_K_XL and UD-IQ2_S files have (q, then k and v; their headers).

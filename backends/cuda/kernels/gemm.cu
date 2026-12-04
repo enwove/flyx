@@ -204,6 +204,10 @@ int gemm_tuning_prefetch_experts(int tuning) {
 int gemm_tuning_ahead_blocks(int tuning, int arch_cc) {
   return !arch_cc && tuning >= 0 && tuning < tables::kSkuCount ? tables::kAheadBlocks[tuning] : 0;
 }
+int gemm_tuning_round_wide(int tuning) {
+  const int rows = tuning >= 0 && tuning < tables::kSkuCount ? tables::kBlocksRoundWide[tuning] : 0;
+  return rows > 16 ? rows : 16;
+}
 
 size_t gemm_tuning_nvfp4_planes_at(int tuning) {
   return tuning >= 0 && tuning < tables::kSkuCount ? size_t(tables::kSkus[tuning].nvfp4_planes_kib) << 10 : 0;

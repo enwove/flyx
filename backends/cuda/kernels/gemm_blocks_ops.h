@@ -38,6 +38,14 @@ RoundFn round_ops_legacy(int dtype);
 RoundFn round_ops_k(int dtype);
 RoundFn round_ops_iq_low(int dtype);
 RoundFn round_ops_iq_high(int dtype);
+// A wide round's 17..kRoundWideRows rows of a group's type in one launch of the split kernel, its rows 16 a slice
+// (k_round_blocks_split); false, nothing run: not compiled for the type, or no room for the launch (the scratch's
+// partial sums, a block's shared memory).  nullptr for another type.
+using RoundWideFn = bool (*)(const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L);
+RoundWideFn round_wide_ops_legacy(int dtype);
+RoundWideFn round_wide_ops_k(int dtype);
+RoundWideFn round_wide_ops_iq_low(int dtype);
+RoundWideFn round_wide_ops_iq_high(int dtype);
 // Whether kernel 5 (k_round_blocks_warps) takes the group's type dtype.
 bool round_warps_legacy(int dtype);
 bool round_warps_k(int dtype);

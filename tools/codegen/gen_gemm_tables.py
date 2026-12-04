@@ -68,7 +68,11 @@ which no table inherits (they are one GPU's measurements); a type the table
 does not name, or a GPU whose table names none, 0 (never: the dp4a tile's tasks
 of four pairs); and the pairs from which such a task can take its task slots in
 parts (kernels/moe.cu: moe_expert_spread), ``moe_expert_spread = { NVFP4 = 2
-}``, a table's own the same way, else 0 (one slot a task).  None of them
+}``, a table's own the same way, else 0 (one slot a task).  And the rows of a
+wide round (17 and more) one launch of a GEMM on packed weights with 8-bit
+inputs takes, ``blocks_round_wide = 32`` (the split kernel's launch, a slice of
+16 rows an MMA: kernels/gemm_blocks_round.cu): a table's own, which no table
+inherits (a GPU whose table says none takes 16 rows a launch).  None of them
 changes a bit.
 
 Checked here: every rule names a compiled configuration; the rules of a shape
@@ -170,10 +174,15 @@ FAMILIES = {"bf16": ("bf16",), "nvfp4": ("nvfp4_k128", "nvfp4_k64"), "blocks": (
             "wide_prefill": ("wide_prefill",), "mxfp4_bf16_pass": ("mxfp4_bf16_pass",), "q8_0_pass": ("q8_0_pass",)}
 # A table's counts, each an array by sku: its key, the array it fills, the most it takes, what it counts.  A count is
 # its GPU's measurement: a table's own, 0 where it says none (no table takes an inherited table's).  The guessed
-# experts a round prefetches before a sparse MoE; the blocks a launch's weights are asked of L2 from ahead of it.
+# experts a round prefetches before a sparse MoE; the blocks a launch's weights are asked of L2 from ahead of it; the
+# rows of a wide round one launch of a packed GEMM in 8 bits takes (0: 16 rows a launch).
 SKU_COUNTS = (("guess_experts", "kGuessExperts", 256, "experts"),
               ("prefetch_experts", "kPrefetchExperts", 256, "experts"),
-              ("ahead_blocks", "kAheadBlocks", 64, "blocks"))
+              ("ahead_blocks", "kAheadBlocks", 64, "blocks"),
+              ("blocks_round_wide", "kBlocksRoundWide", 32, "rows"))
+# The rows blocks_round_wide takes: those a launch of the split kernel holds, 16 a slice (kernels.cuh:
+# kRoundWideRows).
+ROUND_WIDE_ROWS = (32,)
 # A table's rules of the whole-expert tasks of staged packed expert dp4a GEMMs, by block type: the rows from which a
 # GEMM takes them, and the pairs from which such a task can take its task slots in parts; a table's own, which no
 # table inherits.  Each: its key, the array it fills, the least and the most it takes (or 0: FLYX_MAX_WIDE_ROWS, and
@@ -747,7 +756,7 @@ def table_arch(path: str, table: dict) -> int:
 ARCH_BUCKETS = (80, 86, 89, 90, 100, 120, 0)  # 0: union of all tables + defaults
 
 
-def compute_reachability(c: Compiled, skus, sku_archs, rules, families):
+def compute_reachability(c: Compiled, skus, sku_archs, rules, families, sku_counts=None):
     """Exact first-match reachable kernel bitmasks per compute-capability bucket (for pruned release builds).
 
     Bucket 80 includes sm_80, sm_86 and sm_89 tables because an sm_80 cubin serves all three via CUDA minor-version
@@ -873,6 +882,11 @@ def compute_reachability(c: Compiled, skus, sku_archs, rules, families):
                                 elif eng == 5:
                                     round_tc[bi][di] |= 1 << (6 if rows <= 8 else 7)
                                 break
+        # blocks_round_wide: the split kernel's launch of a wide round's rows, every type
+        wide = (sku_counts or {}).get("blocks_round_wide") or [0] * len(skus)
+        if any(sid >= 0 and wide[sid] > 16 for sid in bskus):
+            for di in range(n_dt):
+                round_tc[bi][di] |= 1 << 8
         # moe_gate_up (exact first-match by type and rows; band 0: rows == 1, band 1: rows >= 2)
         for sid in bskus:
             mr = resolve(sid, "moe_gate_up")
@@ -934,7 +948,8 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
     rows_by_sku = expert_prefill or [-1] * max(1, len(skus))
     out.append("inline constexpr int kExpertPrefillRows[] = {" + ", ".join(map(str, rows_by_sku)) + "};")
     out.append("// The guessed experts a round asks L2 for before a sparse MoE, a one-row round and a round of more rows "
-               "(0: the options' defaults); the blocks a launch's weights are asked of L2 from ahead of it (0: none are).")
+               "(0: the options' defaults); the blocks a launch's weights are asked of L2 from ahead of it (0: none are); "
+               "the rows of a wide round one launch of a packed GEMM in 8 bits takes (0: 16 rows a launch).")
     for key, array, *_ in SKU_COUNTS:
         counts = (sku_counts or {}).get(key) or [0] * max(1, len(skus))
         out.append(f"inline constexpr int {array}[] = {{" + ", ".join(map(str, counts)) + "};")
@@ -1086,7 +1101,7 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
     out.append(f"inline constexpr int kQ8_0PassCount = {len(q8_0_pass)};")
     if sku_archs is None:
         sku_archs = [0] * len(skus)
-    reach = compute_reachability(c, skus, sku_archs, rules, families)
+    reach = compute_reachability(c, skus, sku_archs, rules, families, sku_counts)
     n_buckets = len(ARCH_BUCKETS)
     any_bucket = ARCH_BUCKETS.index(0)
     bucket_doc = " ".join(f"{i}:{'any' if cc == 0 else ('80(8x)' if cc == 80 else cc)}"
@@ -1208,6 +1223,9 @@ def main(argv=None) -> int:
             n = t.get(key)
             if n is not None and (isinstance(n, bool) or not isinstance(n, int) or not 0 <= n <= most):
                 raise SystemExit(f"{path}: {key} takes a count of {what} from 0 to {most}, not {n!r}")
+            if key == "blocks_round_wide" and n is not None and n not in ROUND_WIDE_ROWS:
+                raise SystemExit(f"{path}: blocks_round_wide takes the rows a launch of the split kernel holds "
+                                 f"({', '.join(map(str, ROUND_WIDE_ROWS))}), not {n!r}")
             sku_counts[key].append(n)
         for key, _, lo, hi, what in EXPERT_BY_TYPE:
             by_type = t.get(key)

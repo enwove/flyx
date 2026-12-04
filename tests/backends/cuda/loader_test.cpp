@@ -2237,7 +2237,8 @@ void scratch_group_room() {
 // The blocks a GPU asks L2 ahead from are its own table's (gemm_tuning_ahead_blocks): the count of the GPUs the table
 // names, 8 on the two whose rounds were timed; none where the table says none, though it inherits one that has a
 // count, and none on a GPU that runs a table as its architecture's (an sm_120 GPU no table names runs the RTX
-// 5090's).
+// 5090's).  And the rows a launch of a wide round's packed GEMMs takes on a GPU (gemm_tuning_round_wide): its
+// table's.
 void tuning_ahead_blocks() {
   const int rtx5090 = gemm_tuning_named("rtx5090");
   require(rtx5090 >= 0 && gemm_tuning_ahead_blocks(rtx5090) == 8 &&
@@ -2257,6 +2258,9 @@ void tuning_ahead_blocks() {
   require(gemm_tuning_auto("NVIDIA GeForce RTX 5090", 120, 120, &arch_cc, every) == rtx5090 && arch_cc == 0 &&
               gemm_tuning_ahead_blocks(rtx5090, arch_cc) == 8,
           "the RTX 5090 asks from its own table's blocks");
+  // The rows a launch of a wide round's packed GEMMs takes on a GPU: its table's own blocks_round_wide, else 16.
+  require(gemm_tuning_round_wide(gemm_tuning_named("h100sxm")) == 16 && gemm_tuning_round_wide(-1) == 16,
+          "the tables' rows a launch of a wide round takes");
 }
 
 // A session's round set starts its device arena and its scratch starts the round set (build_seq, alloc_rows): its
@@ -4917,6 +4921,12 @@ void env_aliases() {
               describe(resolved("ahead_blocks=0", {})) == "ahead_blocks=0" &&
               describe(resolved("ahead_blocks=8", {})) == "ahead_blocks=8",
           "ahead_blocks given by option, and said where given");
+  // The rows a launch of a wide round's packed GEMMs takes (round_wide): 16 or the split kernel's; a GPU table's
+  // blocks_round_wide applies unless the option is given.
+  require(!resolved(nullptr, {}).round_wide_given && resolved("round_wide=16", {}).round_wide_given &&
+              resolved("round_wide=16", {}).kernels.round_wide == 16 &&
+              resolved("round_wide=32", {}).kernels.round_wide == kRoundWideRows,
+          "round_wide given: 16 rows a launch or the split kernel's");
 
   // The options given override the variables, whichever way.
   const BackendOptions over =
@@ -5105,7 +5115,8 @@ void env_aliases() {
                           "guess_k=-1", "side_kv=yes", "warm=", "expert_hybrid_share=101",
                           "expert_hybrid_share=-4", "expert_hybrid_share=", "moe_nvfp4_rounds=1",
                           "moe_nvfp4_rounds=", "moe_vec_rounds=vec", "moe_pairs_f16=2", "moe_pairs_f16=",
-                          "ahead_blocks=65", "ahead_blocks=-1", "ahead_blocks="}) {
+                          "ahead_blocks=65", "ahead_blocks=-1", "ahead_blocks=", "round_wide=24", "round_wide=0",
+                          "round_wide=64", "round_wide="}) {
     BackendOptions o;
     std::string err;
     require(!parse_options(bad, &o, &err) && !err.empty(), bad);

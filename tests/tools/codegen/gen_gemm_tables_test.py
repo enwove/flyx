@@ -250,6 +250,33 @@ if text:
     check(blocks == ["11", "0", "6", "0", "0"],
           "ahead_blocks: the table's own, none inherited, an inheriting table's own, none, a table's 0", blocks)
 
+# The rows of a wide round a launch of a packed GEMM in 8 bits takes, by GPU: a table's own, else none (0: 16 rows a
+# launch): no table inherits them; the split kernel that takes them (bit 8 of a type's tensor-core kernels) is
+# compiled for an architecture where a table of it says so.
+def wide_split(text):
+    """Whether each row of kReachRoundTc (an architecture's tables; the last: every table's) has bit 8 for every
+    type."""
+    body = re.search(r"kReachRoundTc\[\d+\]\[\d+\] = \{(.*?)\};", text, re.S).group(1)
+    return [all(int(v, 16) & 0x100 for v in re.findall(r"0x[0-9a-f]+", row)) for row in body.strip().splitlines()]
+
+
+text, err = generate({"a": 'sku = "a"\narchitectures = ["12.0"]\nblocks_round_wide = 32\n',
+                      "b": 'sku = "b"\ninherit = "a"\n', "c": 'sku = "c"\narchitectures = ["8.9"]\n',
+                      "d": 'sku = "d"\ninherit = "b"\narchitectures = ["9.0"]\nblocks_round_wide = 32\n'})
+check(text is not None, "tables that say blocks_round_wide generate", err)
+if text:
+    wide = entries(text, "kBlocksRoundWide")[0].split(", ")
+    check(wide == ["32", "0", "0", "32"],
+          "blocks_round_wide: the table's own, none inherited, none, an inheriting table's own", wide)
+    by_arch = dict(zip(gen.ARCH_BUCKETS, wide_split(text)))
+    others = any(by_arch[cc] for cc in (80, 86, 89, 100))
+    check(by_arch[120] and by_arch[90] and by_arch[0] and not others,
+          "blocks_round_wide: the wide split kernel is compiled for the architectures of the tables that say so",
+          by_arch)
+text, err = generate({"a": 'sku = "a"\n'})
+if text:
+    check(not any(wide_split(text)), "blocks_round_wide: no wide split kernel where no table says so")
+
 # A table that also serves the GPUs of its architectures without one of their own.
 text, err = generate({"a": 'sku = "a"\narchitectures = ["8.6", "8.0"]\n', "b": 'sku = "b"\narchitectures = ["12.0"]\n',
                       "c": 'sku = "c"\n'})
@@ -689,6 +716,10 @@ refusals = {
     "moe_expert_spread past a task's pairs": ('moe_expert_spread = { NVFP4 = 33 }\n',
                                               "moe_expert_spread takes the pairs"),
     "moe_expert_spread that is no table": ('moe_expert_spread = 5\n', "moe_expert_spread takes a table"),
+    "blocks_round_wide that the split kernel does not hold": ('blocks_round_wide = 24\n',
+                                                              "blocks_round_wide takes the rows"),
+    "blocks_round_wide of no rows": ('blocks_round_wide = 0\n', "blocks_round_wide takes the rows"),
+    "blocks_round_wide past a launch's rows": ('blocks_round_wide = 48\n', "blocks_round_wide takes a count"),
     "a drafting rule that names its chunks": (
         "[rules]\nbf16_draft = [{ rows = [17, 64], nt = 1, chunks = 4, unroll = 4, parts = 1 }]\n",
         "names rows, nt and unroll alone"),

@@ -140,7 +140,8 @@ uintptr_t lay_out(uintptr_t base, int rows, int k_max, bool q8_parts, bool f32_r
   s->q8_glu_sums = ca.take<float>(s->q8_glu_cap / 16, 256);
   s->q8_glu = ca.take<int8_t>(s->q8_glu_cap, 256);
   if (q8_parts) {  // a round's split streams (k_round_blocks_split): 4 sets of 16 rows, kRoundPartsColumns a launch
-    s->round_parts_cap = size_t(4) * 16 * kRoundPartsColumns;
+    // (a wide round's launch: of its rows, ScratchRoom::wide_rows)
+    s->round_parts_cap = size_t(4) * std::clamp(room.wide_rows, 16, kRoundWideRows) * kRoundPartsColumns;
     s->round_parts = ca.take<float>(s->round_parts_cap, 256);
     s->side_parts_cap = size_t(4) * 16 * kSideColumns;  // a launch on the side stream (side_scratch)
     s->side_parts = ca.take<float>(s->side_parts_cap, 256);
@@ -232,6 +233,17 @@ Scratch side_scratch(const Scratch& s) {
 Scratch group_input(const Scratch& s, int input, int rows, int K) {
   const size_t at = size_t(input) * size_t(rows) * size_t(K);
   check_fits(at + size_t(rows) * size_t(K), s.q8_round_cap, "a group's input in 8 bits");
+  Scratch g = s;
+  g.q8 = s.q8 + at;
+  g.q8_scale = s.q8_scale + at / 32;
+  g.q8_sums = s.q8_sums + at / 16;
+  g.q8_round_cap = s.q8_round_cap - at;
+  return g;
+}
+
+Scratch round_rows_from(const Scratch& s, size_t row0, int K) {
+  const size_t at = row0 * size_t(K);
+  check_fits(at, s.q8_round_cap, "a wide round's rows in 8 bits");
   Scratch g = s;
   g.q8 = s.q8 + at;
   g.q8_scale = s.q8_scale + at / 32;

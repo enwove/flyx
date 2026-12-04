@@ -2,7 +2,8 @@
 // Rounds (1..16 rows: decoding, verifying drafts) on GGML block weights whose inputs are 8 bits (FLYX_ACT_Q8):
 // which kernel, which configuration of the dp4a one (variants/candidates.toml, blocks_round), and
 // the dispatch to the kernels of the weights' group of block types (gemm_blocks_round_impl.cuh: the kernels and
-// how they add up a column, the same bits whatever the kernel, configuration or rows).
+// how they add up a column, the same bits whatever the kernel, configuration or rows).  A wide round's rows (17 and
+// more): the launches that take them, each row the bits of a round of 1..16 rows.
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -55,6 +56,14 @@ const tables::BlocksRoundRule& default_round_rule(int tuning, int dtype, int N, 
   if (const tables::BlocksRoundRule* r = round_rule(tuning, dtype, N, rows)) return *r;
   std::fprintf(stderr, "flyx-cuda: no blocks_round rule for %d rows (variants)\n", rows);
   std::abort();
+}
+
+// The launcher of a wide round's rows on a layer of this type (gemm_blocks_ops.h); nullptr for a type without one.
+RoundWideFn round_wide_ops(int dtype) {
+  for (RoundWideFn (*group)(int) : {round_wide_ops_legacy, round_wide_ops_k, round_wide_ops_iq_low,
+                                    round_wide_ops_iq_high})
+    if (const RoundWideFn launch = group(dtype)) return launch;
+  return nullptr;
 }
 
 // The launcher of a stack's n runs of these types in one launch; nullptr where they are not compiled together.
@@ -144,8 +153,64 @@ int gemm_blocks_round_default_kernel(int tuning, int dtype, int N, int rows) {
   return default_round_rule(tuning, dtype, N, rows).kernel;
 }
 
+// The rows of a wide round one launch takes: 16, or as many as the options let the split kernel take at once
+// (KernelOptions::round_wide), kRoundWideRows at most.
+int round_wide_rows(const Launch& L) { return std::clamp(opts(L).round_wide, 16, kRoundWideRows); }
+
+namespace {
+// The launcher of 17..kRoundWideRows rows of a wide round on a layer of this type; nullptr where the type has none
+// or the split kernel that holds them is not compiled for the loaded code's architecture (a pruned build keeps it
+// where a table of that architecture names it: its instance elsewhere must not be launched).
+RoundWideFn wide_launcher(int dtype) {
+  return gemm_blocks_round_kernel_compiled(dtype, 3, kRoundWideRows) ? round_wide_ops(dtype) : nullptr;
+}
+}  // namespace
+
+int round_parts(int rows, const Launch& L, RoundPart* parts) {
+  const int take = rows <= 16 ? 16 : round_wide_rows(L);
+  int n = 0;
+  for (int r0 = 0; r0 < rows; r0 += take) parts[n++] = {r0, std::min(take, rows - r0)};
+  return n;
+}
+
 void gemm_blocks_round_q8(const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L) {
-  round_q8(-1, -1, W, K, y, ldy, rows, accumulate, L);
+  if (rows <= 16) return round_q8(-1, -1, W, K, y, ldy, rows, accumulate, L);
+  if (rows > FLYX_MAX_WIDE_ROWS) {
+    std::fprintf(stderr, "flyx-cuda: a wide round on block weights takes up to %d rows (rows %d)\n",
+                 FLYX_MAX_WIDE_ROWS, rows);
+    std::abort();
+  }
+  // A wide round's rows, staged one after the other: a part of them a launch (round_parts), each on its own rows of
+  // the scratch.  A part of more than 16 rows is the split kernel's, which reads the weights once for them; where it
+  // does not run (the type's kernel not compiled for the loaded code's architecture, its block's shared memory, the
+  // scratch's partial sums), 16 rows a launch by the rules.  A row's bits are those of a round of 1..16 rows either
+  // way.
+  RoundPart parts[kRoundParts16];
+  const int n_parts = round_parts(rows, L, parts);
+  const RoundWideFn wide = wide_launcher(W.dtype);
+  auto part = [&](int r0, int n) {  // rows r0 .. r0 + n - 1; false: nothing run
+    const Scratch from = round_rows_from(scratch(L), size_t(r0), K);
+    Launch on = L;
+    on.scratch = &from;
+    float* yr = y + size_t(r0) * ldy;
+    if (n > 16) return wide && wide(W, K, yr, ldy, n, accumulate, on);
+    round_q8(-1, -1, W, K, yr, ldy, n, accumulate, on);
+    return true;
+  };
+  for (int p = 0; p < n_parts; ++p)
+    if (!part(parts[p].row0, parts[p].rows))
+      for (int a = 0; a < parts[p].rows; a += 16) part(parts[p].row0 + a, std::min(16, parts[p].rows - a));
+}
+
+bool gemm_blocks_round_q8_wide(const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate,
+                               const Launch& L) {
+  if (rows <= 16 || rows > kRoundWideRows || K % 32) {
+    std::fprintf(stderr, "flyx-cuda: a wide round's launch on block weights takes 17..%d rows and K %% 32 == 0 "
+                         "(rows %d, K %d)\n", kRoundWideRows, rows, K);
+    std::abort();
+  }
+  const RoundWideFn wide = wide_launcher(W.dtype);
+  return wide && wide(W, K, y, ldy, rows, accumulate, L);
 }
 
 void gemm_blocks_round_q8_kernel(int kernel, const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate,
@@ -188,8 +253,8 @@ bool gemm_blocks_round_glu_compiled(int dtype, int cfg) {
 
 bool gemm_blocks_round_kernel_compiled(int dtype, int kernel, int rows) {
 #if FLYX_TUNE_CANDIDATES
-  (void)dtype, (void)kernel, (void)rows;
-  return true;
+  (void)dtype;
+  return rows <= 16 || (kernel == 3 && rows <= kRoundWideRows);
 #else
   const int arch = compiled_arch();
   const int di = tables::ggml_type_index(dtype);
@@ -202,6 +267,7 @@ bool gemm_blocks_round_kernel_compiled(int dtype, int kernel, int rows) {
     return false;
   }
   const unsigned tc = tables::kReachRoundTc[b][di];
+  if (rows > 16) return kernel == 3 && rows <= kRoundWideRows && (tc & (1u << 8)) != 0;  // the split kernel's slices
   if (kernel == 5) {
     if (gemm_blocks_round_warps_takes(dtype)) return (tc & (1u << (rows <= 8 ? 6 : 7))) != 0;
     kernel = 3;
@@ -261,7 +327,7 @@ namespace {
 bool group_kernel(const RoundGroupRun* runs, int n, int inputs, int K, int rows, const Launch& L, int* kernel,
                   int* cfg) {
   if (!L.scratch || L.glu || n < 1 || n > kRoundGroupRuns || inputs < 1 || inputs > kRoundGroupInputs || rows < 1 ||
-      rows > 16 || K % 32 || size_t(inputs) * rows * K > L.scratch->q8_round_cap)
+      rows > FLYX_MAX_WIDE_ROWS || K % 32 || size_t(inputs) * rows * K > L.scratch->q8_round_cap)
     return false;
   int columns = 0;
   for (int i = 0; i < n; ++i) {
@@ -272,6 +338,11 @@ bool group_kernel(const RoundGroupRun* runs, int n, int inputs, int K, int rows,
   }
   const int dtype = runs[0].W.dtype;
   if (!round_group_ops(dtype)) return false;
+  if (rows > 16) {  // a part of a wide round's rows: the split kernel's launch
+    *kernel = 3;
+    *cfg = -1;
+    return rows <= kRoundWideRows && gemm_blocks_round_kernel_compiled(dtype, 3, rows);
+  }
   const tables::BlocksRoundRule& rule = default_round_rule(opts(L).tuning, dtype, columns, rows);
   *kernel = rule.kernel;
   *cfg = rule.cfg;
@@ -280,13 +351,13 @@ bool group_kernel(const RoundGroupRun* runs, int n, int inputs, int K, int rows,
 }
 
 void check_group(const RoundGroupRun* runs, int n, int inputs, int K, int rows) {
-  bool ok = n >= 1 && n <= kRoundGroupRuns && inputs >= 1 && inputs <= kRoundGroupInputs && rows >= 1 && rows <= 16 &&
-            K % 32 == 0;
+  bool ok = n >= 1 && n <= kRoundGroupRuns && inputs >= 1 && inputs <= kRoundGroupInputs && rows >= 1 &&
+            rows <= FLYX_MAX_WIDE_ROWS && K % 32 == 0;
   for (int i = 0; ok && i < n; ++i) ok = runs[i].W.q8 && runs[i].input >= 0 && runs[i].input < inputs && runs[i].y;
   if (ok) return;
-  std::fprintf(stderr, "flyx-cuda: a group of round GEMMs takes 1..%d runs with inputs in 8 bits on 1..16 rows of "
+  std::fprintf(stderr, "flyx-cuda: a group of round GEMMs takes 1..%d runs with inputs in 8 bits on 1..%d rows of "
                        "1..%d inputs, K %% 32 == 0 (%d runs, %d inputs, rows %d, K %d)\n", kRoundGroupRuns,
-               kRoundGroupInputs, n, inputs, rows, K);
+               FLYX_MAX_WIDE_ROWS, kRoundGroupInputs, n, inputs, rows, K);
   std::abort();
 }
 
@@ -351,23 +422,46 @@ bool blocks_ahead(const AheadRanges& r, const Launch& L) {
 }
 
 bool gemm_blocks_round_group_takes(const RoundGroupRun* runs, int n, int inputs, int K, int rows, const Launch& L) {
-  int kernel = 0, cfg = -1;
-  return group_kernel(runs, n, inputs, K, rows, L, &kernel, &cfg);
+  if (!L.scratch || rows < 1 || rows > FLYX_MAX_WIDE_ROWS || size_t(inputs) * rows * K > L.scratch->q8_round_cap)
+    return false;
+  RoundPart parts[kRoundParts16];
+  const int n_parts = round_parts(rows, L, parts);
+  for (int p = 0; p < n_parts; ++p) {
+    int kernel = 0, cfg = -1;
+    if (!group_kernel(runs, n, inputs, K, parts[p].rows, L, &kernel, &cfg)) return false;
+  }
+  return true;
 }
 
 void gemm_blocks_round_group(const RoundGroupRun* runs, int n, int inputs, int K, int rows, const Launch& L,
                              bool asked) {
   check_group(runs, n, inputs, K, rows);
-  int kernel = 0, cfg = -1;
-  if (group_kernel(runs, n, inputs, K, rows, L, &kernel, &cfg) &&
-      round_group_ops(runs[0].W.dtype)(kernel, cfg, runs, n, inputs, K, rows, L, asked))
-    return;
-  // A launch a run, on its input's rows.
-  for (int i = 0; i < n; ++i) {
-    const Scratch in = group_input(scratch(L), runs[i].input, rows, K);
+  // A part of the rows a launch (1..16 rows: the one part), on the part's rows of every input.
+  RoundPart parts[kRoundParts16];
+  const int n_parts = round_parts(rows, L, parts);
+  for (int p = 0; p < n_parts; ++p) {
+    const RoundPart part = parts[p];
+    const Scratch from = n_parts == 1 ? scratch(L) : round_rows_from(scratch(L), size_t(inputs) * part.row0, K);
     Launch on = L;
-    on.scratch = &in;
-    gemm_blocks_round_q8(runs[i].W, K, runs[i].y, runs[i].ldy, rows, false, on);
+    on.scratch = &from;
+    RoundGroupRun mine[kRoundGroupRuns];
+    for (int i = 0; i < n; ++i) {
+      mine[i] = runs[i];
+      mine[i].y += size_t(part.row0) * runs[i].ldy;
+    }
+    int kernel = 0, cfg = -1;
+    if (group_kernel(mine, n, inputs, K, part.rows, on, &kernel, &cfg) &&
+        round_group_ops(runs[0].W.dtype)(kernel, cfg, mine, n, inputs, K, part.rows, on, asked))
+      continue;
+    // A launch a run, on its input's rows (more than 16: 16 at a time).
+    for (int i = 0; i < n; ++i)
+      for (int a = 0; a < part.rows; a += 16) {
+        const Scratch in = round_rows_from(group_input(from, mine[i].input, part.rows, K), size_t(a), K);
+        Launch one = L;
+        one.scratch = &in;
+        round_q8(-1, -1, mine[i].W, K, mine[i].y + size_t(a) * mine[i].ldy, mine[i].ldy, std::min(16, part.rows - a),
+                 false, one);
+      }
   }
 }
 

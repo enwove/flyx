@@ -77,6 +77,7 @@ int main(int argc, char** argv) {
     if (std::strcmp(argv[2], "hybrid_gate_up") == 0) filtered_test = test_hybrid_gate_up;
     if (std::strcmp(argv[2], "qsa") == 0) filtered_test = test_qsa_all;
     if (std::strcmp(argv[2], "blocks") == 0) filtered_test = test_blocks;
+    if (std::strcmp(argv[2], "blocks_round_wide") == 0) filtered_test = test_blocks_round_wide;
     if (std::strcmp(argv[2], "hc") == 0) filtered_test = test_hc;
     if (std::strcmp(argv[2], "gpt_oss") == 0) filtered_test = test_gpt_oss;
   }
@@ -84,7 +85,7 @@ int main(int argc, char** argv) {
     std::fprintf(stderr,
                  "usage: cuda_op_test [--filter ple|attn_res_mix|shortconv_res_mix_norm|inkling2_rel_attn|inkling2_moe|"
                  "inkling2_loop_ctrl|inkling2_shortconv|moe_prompt_fast|"
-                 "separate_gate_up|hybrid_gate_up|qsa|blocks|hc|gpt_oss]\n");
+                 "separate_gate_up|hybrid_gate_up|qsa|blocks|blocks_round_wide|hc|gpt_oss]\n");
     return 2;
   }
   // A nonfinite element between two matching ones must not disappear in the max-error reduction.
@@ -151,6 +152,7 @@ int main(int argc, char** argv) {
   test_blocks_round_glu();
   test_blocks_round_side();
   test_blocks_round_group();
+  test_blocks_round_wide();
   test_rmsnorm();
   test_rmsnorm_q8_inputs();
   test_round_rows_bf16();

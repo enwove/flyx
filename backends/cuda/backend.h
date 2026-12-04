@@ -137,6 +137,8 @@ inline void destroy_side(SideStream& s) {
 //   stacks=0              every run of one block type in a stack its own round launch (gemm_blocks_staged_runs)
 //   round_glu=0           a round's SwiGLU in a kernel of its own, not in the gate|up GEMM (block weights, 8 bits)
 //   side_stream=0         a round's narrow GEMMs of a stack after its wide ones, not beside them on a second stream
+//   round_wide=16|32      a wide round's rows of a GEMM on packed weights in 8 bits a launch takes (the GPU table's
+//                         blocks_round_wide, else 16); the same bits
 //   lora_lanes=1|2|4|8    measurement: an adapter's second product with that many lanes an output (or the most below
 //                         it its rank divides into), not lora_lanes' choice; other bits
 //   lora_glu=0            gate's and up's adapter products in lora_up, not taken by the SwiGLU (one-lane ranks)
@@ -251,6 +253,7 @@ struct BackendOptions {
   bool guess_k_given = false;    // ... option guess_k (or its environment spelling), prefetch_k: the GPU table's
   bool prefetch_k_given = false; // counts of guessed experts do not apply
   bool ahead_blocks_given = false;  // ... option ahead_blocks: nor its count of blocks that ask L2 ahead
+  bool round_wide_given = false; // option round_wide was given: the GPU table's blocks_round_wide does not apply
   bool full_draft_head = false;  // draft_head=full: draft logits from the whole (NVFP4) head, not draft_pick
   // eagle4_tree=BEAMxSTEPS: EAGLE-4's draft trees, the nodes a step keeps and the steps a tree takes (0: as its width
   // asks, eagle4_tree_steps(): 2 width / 3)

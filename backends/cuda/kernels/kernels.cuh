@@ -266,6 +266,11 @@ struct KernelOptions {
                               // stream, adjacent groups side by side (regions/batch_rel.cpp).  Same drafts
   int draft_group_rows = kDraftGroupRows;  // the most block rows of such a group: a round's drafting sequences
                               // are one group where their rows fit one.  Same drafts
+  int round_wide = 0;         // a wide round's rows (17 and more) of a GEMM on packed weights with 8-bit inputs: the
+                              // rows a launch takes, 16 (a launch of the rules' kernel every 16 rows, each reading
+                              // the weights) or up to kRoundWideRows (the split kernel's launch, a slice of 16 rows
+                              // an MMA: the weights read once); 0: 16, or the GPU's table's where it says
+                              // (gemm_tuning_round_wide; the backend, unless option round_wide does).  Same bits
   bool attn_group = true;     // a round's relative attention block whose input projections are all packed with 8-bit
                               // inputs (q|gate|rel, sink, k, v, a global block's taps): each input's norm staged
                               // once and the projections in one launch (gemm_blocks_round_group).  Same bits
@@ -402,8 +407,11 @@ struct Scratch {
 // counters to zero, which memory that starts zeroed already has.
 struct ScratchRoom {
   // The values a round stages in 8 bits at most (Scratch::q8_round_cap), where that is more than 16 rows of k_max (a
-  // group launch's inputs: gemm_blocks_round_group).
+  // group launch's inputs: gemm_blocks_round_group; a wide round's rows).
   size_t round_q8 = 0;
+  // The rows a wide round's launch of the split kernel takes at once (kRoundWideRows at most; 0: none past 16): the
+  // partial sums of that many rows (Scratch::round_parts_cap).
+  int wide_rows = 0;
 };
 size_t scratch_bytes(int rows, int k_max, bool q8_parts = true, bool f32_rows = false, bool need_glu = true,
                      bool need_q4 = true, size_t planes_at = kPlanesStaged, const ScratchRoom& room = {});
@@ -458,6 +466,9 @@ Scratch side_scratch(const Scratch& s);
 // The scratch whose 8-bit rows are input `input` of a group's (gemm_blocks_round_group: `rows` rows of K values an
 // input, one input after the other): what a launch of one run on those rows takes.
 Scratch group_input(const Scratch& s, int input, int rows, int K);
+// The scratch whose 8-bit rows are a round's from row `row0` on (rows of K values, one after the other): what a
+// launch on some of a wide round's rows takes.
+Scratch round_rows_from(const Scratch& s, size_t row0, int K);
 // Both the current device and its kernel image support sm_90 instructions.
 bool sm90_or_newer();
 // Cache per-kernel cluster feasibility for KernelOptions::sc_cluster before a sequence captures its first round.
@@ -776,6 +787,29 @@ bool gemm_q8_0_pass_takes(int tuning, const BlockMat& W, int K, int rows);
 void gemm_q8_0_pass(const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L,
                     int mbar = -1, int runs = 0, const float* bias = nullptr);
 int gemm_blocks_q8_default(int tuning, int dtype, int N, int rows);
+// A wide round's rows (17 to FLYX_MAX_WIDE_ROWS, Launch::round_rows) with inputs in 8 bits: blocks_stage stages them
+// as a round's, one row after the other, where the scratch holds them (Scratch::q8_round_cap), and
+// gemm_blocks_staged runs them a part a launch (round_parts: KernelOptions::round_wide rows a part, the last part
+// the rest), a part of more than 16 rows the split kernel's launch with a slice of 16 rows an MMA (kRoundWideRows at
+// most: the weights read once), a part of 16 rows or fewer by the rules.  Every row has the bits of a round of 1..16
+// rows.  gemm_blocks_round_q8_wide (benchmarks and tests): 17..kRoundWideRows rows in one such launch; false, nothing
+// run, where the type's kernel is not compiled for the loaded code's architecture
+// (gemm_blocks_round_kernel_compiled: kernel 3 at these rows) or the launch has no room (a block's shared memory for
+// its share of the rows, the scratch's partial sums); gemm_blocks_staged then runs the part 16 rows a launch.
+// gemm_tuning_round_wide: the rows a launch takes on a GPU of tuning table `tuning` (the table's own
+// blocks_round_wide, which no table inherits; 16 without a table or where it says none).
+constexpr int kRoundWideRows = 32;
+constexpr int kRoundParts16 = FLYX_MAX_WIDE_ROWS / 16;  // the most parts of a round
+struct RoundPart {
+  int row0 = 0, rows = 0;  // its first row and its rows
+};
+// The rows a launch of a wide round takes (16 to kRoundWideRows), and the parts of a round of `rows` rows
+// (parts[kRoundParts16]; their number): one part up to 16 rows.
+int round_wide_rows(const Launch& L);
+int round_parts(int rows, const Launch& L, RoundPart* parts);
+bool gemm_blocks_round_q8_wide(const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate,
+                               const Launch& L);
+int gemm_tuning_round_wide(int tuning);
 // Rounds (1..16 rows) with inputs in 8 bits on rows staged by blocks_stage(..., true): kernel 0 dp4a, 1 the integer
 // tensor cores with the rows in the MMA's first operand, 2 with the columns there (8 rows; more: kernel 1), 3 and 4
 // the streams split among blocks of threads (rows, columns there), 5 among a block's warps (the types
@@ -812,7 +846,11 @@ int gemm_blocks_round_default_kernel(int tuning, int dtype, int N, int rows);
 // computed as its run's own launch computes it (gemm_blocks_staged on the input's rows: the same streams, order and
 // tree), so its bits are that launch's.  One launch where the runs' block type is compiled for it and the rules'
 // kernel for the type, the round's rows and the runs' columns together is one the group has (dp4a not in windows,
-// the streams split among blocks: gemm_blocks_round_group_takes); a launch a run elsewhere.
+// the streams split among blocks: gemm_blocks_round_group_takes); a launch a run elsewhere.  A wide round's rows
+// (17 and more): a part of them a launch (round_parts), the scratch holding the parts one after the other, each as a
+// round of inputs x the part's rows (part p's row r of input g: the staged row inputs p.row0 + g p.rows + r -
+// p.row0); a part of more than 16 rows the split kernel's launch where a block's share of every input's rows fits
+// its shared memory.
 constexpr int kRoundGroupRuns = 6, kRoundGroupInputs = 3;
 struct RoundGroupRun {
   BlockMat W;          // [W.rows][K], its inputs in 8 bits (W.q8)

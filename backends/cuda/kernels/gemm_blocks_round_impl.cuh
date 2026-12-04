@@ -1068,6 +1068,10 @@ struct SplitLayout {
 // GROUP: a group launch's runs (G; W, D, N, y and ldy unused): the tiles are the runs' in order, ceil(N / TW) of
 // each, a tile's columns its run's, on the rows of the run's input (the block holds its set's share of every
 // input's rows), into the run's own rows.  A tile's sums are those of its run's own launch: the same bits.
+// R 32 and more (a wide round's rows, 16 a slice): a group's codes are decoded once and multiplied by each slice's 16
+// rows in an MMA of its own, a row's sums the streams' of the same groups in the same order, by the same tree: every
+// row the bits of its launch among 1 to 16 rows, the weights read once for all of them.  A lane then holds R / 4
+// sums a stream, so a block has fewer warps (kSplitWideWarps).
 template <class F, int R, int NW, bool BIG, bool COLS = false, bool GROUP = false>
 __global__ void __launch_bounds__(32 * NW, 1)
 k_round_blocks_split(Tables T, const int8_t* A, const float* dA, const float* sA, const uint8_t* __restrict__ W,
@@ -1075,15 +1079,18 @@ k_round_blocks_split(Tables T, const int8_t* A, const float* dA, const float* sA
                      int accumulate, float* __restrict__ parts, int* __restrict__ count,
                      std::conditional_t<GROUP, GroupRuns, NoRuns> runs) {
 #if defined(__CUDA_ARCH__) && !FLYX_TUNE_CANDIDATES
-  if constexpr (!round_tc_active<F, COLS ? 5 : (R == 8 ? 3 : 4)>(__CUDA_ARCH__ / 10)) {
+  if constexpr (!round_tc_active<F, COLS ? 5 : (R == 8 ? 3 : R == 16 ? 4 : 8)>(__CUDA_ARCH__ / 10)) {
     __trap();
   } else {
 #endif
   pdl_trigger();
   static_assert(!COLS || R == 8, "the columns' kernel: rounds of up to 8 rows");
-  // BPW: blocks a warp takes a span; E: the sums a lane holds a stream (rows g, g + 8 with R 16; columns 2 t, 2 t + 1;
-  // COLS: columns g, g + 8, rows 2 t, 2 t + 1); TW: a tile's columns
+  static_assert(R == 8 || R % 16 == 0, "the rows a block holds: 8, or slices of 16");
+  // BPW: blocks a warp takes a span; E: the sums a lane holds a stream (rows g, g + 8 with R 16, of each slice of 16
+  // with more; columns 2 t, 2 t + 1; COLS: columns g, g + 8, rows 2 t, 2 t + 1); TW: a tile's columns; SL: the
+  // slices of 16 rows, each an MMA's first operand
   constexpr int GROUPS = F::kValues / 32, BPW = 8 / GROUPS, SUB = F::kSub, E = COLS ? 4 : R / 4, TW = COLS ? 16 : 8;
+  constexpr int SL = R > 16 ? R / 16 : 1;
   // Spans of the warp's weights in registers, loads one span ahead.  Three (two ahead) where a span is one block of 256
   // values lost on the RTX 5090: alone some layers' launches were faster (IQ4_XS, IQ3_S), others slower (Q5_K, Q6_K),
   // but rounds were faster with two for every type (tree_bench, 16 rows: UD-IQ3_XXS 15.84 -> 15.23 ms, UD-Q4_K_XL
@@ -1196,7 +1203,7 @@ k_round_blocks_split(Tables T, const int8_t* A, const float* dA, const float* sA
       typename F::Lane ln[NC];
 #pragma unroll
       for (int h = 0; h < NC; ++h) ln[h] = F::share(r[h][bi], t, lane);
-      float2 dpair[2];
+      float2 dpair[SL][2];  // the rows' scales of groups s and s + 1 (COLS: of rows 2 t and 2 t + 1)
 #pragma unroll
       for (int G = 0; G < GROUPS; ++G) {
         const int s = bi * GROUPS + G, col = j * 8 + s;  // the warp's stream; the group among the set's
@@ -1231,14 +1238,14 @@ k_round_blocks_split(Tables T, const int8_t* A, const float* dA, const float* sA
           const uint2 x0 =
               *reinterpret_cast<const uint2*>(srows + size_t(g) * lay.row_stride + j * 256 + 32 * s + 8 * t);
           if ((G & 1) == 0 && GROUPS > 1) {
-            dpair[0] = *reinterpret_cast<const float2*>(sd + (2 * t) * lay.d_stride + col);
-            dpair[1] = *reinterpret_cast<const float2*>(sd + (2 * t + 1) * lay.d_stride + col);
+            dpair[0][0] = *reinterpret_cast<const float2*>(sd + (2 * t) * lay.d_stride + col);
+            dpair[0][1] = *reinterpret_cast<const float2*>(sd + (2 * t + 1) * lay.d_stride + col);
           }
           float dr[2];
           float2 sr[2] = {make_float2(0.f, 0.f), make_float2(0.f, 0.f)};
 #pragma unroll
           for (int k = 0; k < 2; ++k) {
-            dr[k] = GROUPS > 1 ? ((G & 1) ? dpair[k].y : dpair[k].x) : sd[(2 * t + k) * lay.d_stride + col];
+            dr[k] = GROUPS > 1 ? ((G & 1) ? dpair[0][k].y : dpair[0][k].x) : sd[(2 * t + k) * lay.d_stride + col];
             if constexpr (MINS) {
               if constexpr (Lay::SUMS == 2)
                 sr[k] = *reinterpret_cast<const float2*>(ss + (2 * t + k) * lay.s_stride + 2 * col);
@@ -1284,52 +1291,58 @@ k_round_blocks_split(Tables T, const int8_t* A, const float* dA, const float* sA
               mc[1][h] = __shfl_sync(0xffffffffu, mn[0], 8 * t + 4 + o);
             }
           }
-          const int8_t* row0 = srows + size_t(g) * lay.row_stride + j * 256 + 32 * s + 8 * t;
-          const uint2 x0 = *reinterpret_cast<const uint2*>(row0);
-          uint2 x8 = make_uint2(0u, 0u);
-          // The rows' scales of groups s and s + 1 in one load, at the even one.
-          if ((G & 1) == 0 && GROUPS > 1) {
-            dpair[0] = *reinterpret_cast<const float2*>(sd + g * lay.d_stride + col);
-            if constexpr (R == 16) dpair[1] = *reinterpret_cast<const float2*>(sd + (g + 8) * lay.d_stride + col);
-          }
-          float dr[2] = {GROUPS > 1 ? ((G & 1) ? dpair[0].y : dpair[0].x) : sd[g * lay.d_stride + col], 0.f};
-          float2 sr[2] = {make_float2(0.f, 0.f), make_float2(0.f, 0.f)};
-          if constexpr (MINS) {
-            if constexpr (Lay::SUMS == 2) sr[0] = *reinterpret_cast<const float2*>(ss + g * lay.s_stride + 2 * col);
-            else sr[0].x = ss[g * lay.s_stride + col];
-          }
-          if constexpr (R == 16) {
-            x8 = *reinterpret_cast<const uint2*>(row0 + 8 * lay.row_stride);
-            dr[1] = GROUPS > 1 ? ((G & 1) ? dpair[1].y : dpair[1].x) : sd[(g + 8) * lay.d_stride + col];
-            if constexpr (MINS) {
-              if constexpr (Lay::SUMS == 2)
-                sr[1] = *reinterpret_cast<const float2*>(ss + (g + 8) * lay.s_stride + 2 * col);
-              else
-                sr[1].x = ss[(g + 8) * lay.s_stride + col];
-            }
-          }
-          const uint32_t a[4] = {x0.x, x8.x, x0.y, x8.y};
-          int c0[4] = {kMagicBits, kMagicBits, kMagicBits, kMagicBits};
-          int c1[4] = {kMagicBits, kMagicBits, kMagicBits, kMagicBits};
-          if constexpr (SUB == 32) {
-            mma_s8_k32(c0, a, w[0]);
-          } else {  // the first 16 weights are lanes 0, 1's, the last 16 lanes 2, 3's
-            const uint32_t lo[2] = {t < 2 ? w[0][0] : 0u, t < 2 ? w[0][1] : 0u};
-            const uint32_t hi[2] = {t < 2 ? 0u : w[0][0], t < 2 ? 0u : w[0][1]};
-            mma_s8_k32(c0, a, lo);
-            mma_s8_k32(c1, a, hi);
-          }
 #pragma unroll
-          for (int e = 0; e < E; ++e) {
-            const int h = e >> 1, c = e & 1;  // row g (+ 8 h), column 2 t + c
-            float& v = acc[s][e];
-            v = fmaf(__int_as_float(c0[e]) - kMagic, dr[h] * fc[c][0], v);
-            if constexpr (MINS) {
-              v = fmaf(sr[h].x, mc[c][0], v);  // SUB 32: the two sums as the other kernels add them
+          for (int sl = 0; sl < SL; ++sl) {  // the slice's rows g0 and g0 + 8
+            const int g0 = 16 * sl + g;
+            const int8_t* row0 = srows + size_t(g0) * lay.row_stride + j * 256 + 32 * s + 8 * t;
+            const uint2 x0 = *reinterpret_cast<const uint2*>(row0);
+            uint2 x8 = make_uint2(0u, 0u);
+            // The rows' scales of groups s and s + 1 in one load, at the even one.
+            if ((G & 1) == 0 && GROUPS > 1) {
+              dpair[sl][0] = *reinterpret_cast<const float2*>(sd + g0 * lay.d_stride + col);
+              if constexpr (R >= 16)
+                dpair[sl][1] = *reinterpret_cast<const float2*>(sd + (g0 + 8) * lay.d_stride + col);
             }
-            if constexpr (SUB == 16) {
-              v = fmaf(__int_as_float(c1[e]) - kMagic, dr[h] * fc[c][1], v);
-              if constexpr (MINS) v = fmaf(sr[h].y, mc[c][1], v);
+            float dr[2] = {GROUPS > 1 ? ((G & 1) ? dpair[sl][0].y : dpair[sl][0].x) : sd[g0 * lay.d_stride + col],
+                           0.f};
+            float2 sr[2] = {make_float2(0.f, 0.f), make_float2(0.f, 0.f)};
+            if constexpr (MINS) {
+              if constexpr (Lay::SUMS == 2) sr[0] = *reinterpret_cast<const float2*>(ss + g0 * lay.s_stride + 2 * col);
+              else sr[0].x = ss[g0 * lay.s_stride + col];
+            }
+            if constexpr (R >= 16) {
+              x8 = *reinterpret_cast<const uint2*>(row0 + 8 * lay.row_stride);
+              dr[1] = GROUPS > 1 ? ((G & 1) ? dpair[sl][1].y : dpair[sl][1].x) : sd[(g0 + 8) * lay.d_stride + col];
+              if constexpr (MINS) {
+                if constexpr (Lay::SUMS == 2)
+                  sr[1] = *reinterpret_cast<const float2*>(ss + (g0 + 8) * lay.s_stride + 2 * col);
+                else
+                  sr[1].x = ss[(g0 + 8) * lay.s_stride + col];
+              }
+            }
+            const uint32_t a[4] = {x0.x, x8.x, x0.y, x8.y};
+            int c0[4] = {kMagicBits, kMagicBits, kMagicBits, kMagicBits};
+            int c1[4] = {kMagicBits, kMagicBits, kMagicBits, kMagicBits};
+            if constexpr (SUB == 32) {
+              mma_s8_k32(c0, a, w[0]);
+            } else {  // the first 16 weights are lanes 0, 1's, the last 16 lanes 2, 3's
+              const uint32_t lo[2] = {t < 2 ? w[0][0] : 0u, t < 2 ? w[0][1] : 0u};
+              const uint32_t hi[2] = {t < 2 ? 0u : w[0][0], t < 2 ? 0u : w[0][1]};
+              mma_s8_k32(c0, a, lo);
+              mma_s8_k32(c1, a, hi);
+            }
+#pragma unroll
+            for (int e = 0; e < E / SL; ++e) {
+              const int h = e >> 1, c = e & 1;  // row g0 (+ 8 h), column 2 t + c
+              float& v = acc[s][(E / SL) * sl + e];
+              v = fmaf(__int_as_float(c0[e]) - kMagic, dr[h] * fc[c][0], v);
+              if constexpr (MINS) {
+                v = fmaf(sr[h].x, mc[c][0], v);  // SUB 32: the two sums as the other kernels add them
+              }
+              if constexpr (SUB == 16) {
+                v = fmaf(__int_as_float(c1[e]) - kMagic, dr[h] * fc[c][1], v);
+                if constexpr (MINS) v = fmaf(sr[h].y, mc[c][1], v);
+              }
             }
           }
         }
@@ -1394,7 +1407,8 @@ k_round_blocks_split(Tables T, const int8_t* A, const float* dA, const float* sA
       for (int e = 0; e < E; e += 2) {
         const float v0 = (set[0][e] + set[1][e]) + (set[2][e] + set[3][e]);
         const float v1 = (set[0][e + 1] + set[1][e + 1]) + (set[2][e + 1] + set[3][e + 1]);
-        const int r = g + 8 * (e >> 1), col = col0 + 2 * t;
+        // (a slice's sums: rows g and g + 8 of its 16)
+        const int r = 16 * (e / (E / SL)) + g + 8 * ((e % (E / SL)) >> 1), col = col0 + 2 * t;
         if (r < rows && col < Nt) {
           float* dst = yt + size_t(r) * ldt + col;
           if (pairs && col + 1 < Nt) {
@@ -2013,6 +2027,9 @@ bool launch_round_split(const BlockMat& W, int K, float* y, int ldy, int rows, b
   return false;
 }
 constexpr int kSplitWarps = 16;
+// The warps of a block that holds a wide round's rows (kRoundWideRows): a lane keeps twice the sums of a round of 16
+// rows, and 16 warps of them do not fit an SM's registers.
+constexpr int kSplitWideWarps = 12;
 
 // Blocks of the kernel with the columns in the MMA's first operand: 4 tiles of 16 columns, 2 spans of weights in
 // registers.  (2 tiles and 2 or 3 spans, 255 registers a thread: slower on most of the 27B's layers; with 16 rows
@@ -2082,6 +2099,26 @@ void launch_round_kernel(int kernel, int cfg, const BlockMat& W, int K, float* y
   } else {
     launch_round_cfg<F>(cfg, W, K, y, ldy, rows, accumulate, L);
   }
+}
+
+// A wide round's 17..kRoundWideRows rows in one launch of the split kernel, the weights read once; false, nothing
+// run: no architecture's tables name the kernel for the type, the scratch has no room for its partial sums, or a
+// block's share of the rows does not fit its shared memory.  The caller asks first whether the loaded code's
+// architecture has the kernel (gemm_blocks_round_kernel_compiled): a pruned build's instance for another one traps.
+template <class F>
+bool launch_round_wide(const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L) {
+  if constexpr (round_tc_active<F, 8>(0)) {
+    return launch_round_split<F, kRoundWideRows, kSplitWideWarps>(W, K, y, ldy, rows, accumulate, L);
+  }
+  return false;
+}
+
+// The wide launcher of whichever of Fs has this dtype; nullptr if none does.
+template <class... Fs>
+RoundWideFn round_wide_of(int dtype) {
+  RoundWideFn found = nullptr;
+  ((found = !found && dtype == Fs::kDtype ? &launch_round_wide<Fs> : found), ...);
+  return found;
 }
 
 // The round launcher of whichever of Fs has this dtype; nullptr if none does.
@@ -2226,10 +2263,19 @@ bool launch_group_split(const RoundGroupRun* runs, int n, int inputs, int K, int
 }
 
 // A group's runs of type F in one launch: kernel 0 dp4a in configuration cfg, 3 the streams split among blocks, 4
-// the same with the columns in the MMA's first operand (up to 8 rows; more: kernel 3).  false: nothing run.
+// the same with the columns in the MMA's first operand (up to 8 rows; more: kernel 3).  A wide round's 17 to
+// kRoundWideRows rows: kernel 3 alone (the caller asks gemm_blocks_round_kernel_compiled first, as for
+// launch_round_wide).  false: nothing run.
 template <class F>
 bool launch_group_kernel(int kernel, int cfg, const RoundGroupRun* runs, int n, int inputs, int K, int rows,
                          const Launch& L, bool asked) {
+  if (rows > 16) {
+    if constexpr (round_tc_active<F, 8>(0)) {
+      if (kernel == 3 && rows <= kRoundWideRows)
+        return launch_group_split<F, kRoundWideRows, kSplitWideWarps>(runs, n, inputs, K, rows, L, asked);
+    }
+    return false;
+  }
   if (kernel == 0) return launch_group_cfg<F>(cfg, runs, n, inputs, K, rows, L, asked);
   if (kernel != 3 && kernel != 4) return false;
   if (kernel == 4 && rows <= 8) {

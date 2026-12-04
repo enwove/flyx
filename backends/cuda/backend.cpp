@@ -1014,6 +1014,19 @@ const std::vector<OptionSpec>& option_specs() {
          return o.kernels.prefetch_k != def.kernels.prefetch_k ? "prefetch_k=" + std::to_string(o.kernels.prefetch_k)
                                                                : "";
        }},
+      {"round_wide",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         if (!parse_whole_val(key, val, &o->kernels.round_wide, err)) return false;
+         if (o->kernels.round_wide != 16 && o->kernels.round_wide != kRoundWideRows)
+           return *err = key + " takes 16 or " + std::to_string(kRoundWideRows), false;
+         o->round_wide_given = true;
+         return true;
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         return o.round_wide_given && o.kernels.round_wide != def.kernels.round_wide
+                    ? "round_wide=" + std::to_string(o.kernels.round_wide)
+                    : "";
+       }},
       kernel_flag_opt("side_loop_msg", &KernelOptions::side_loop_msg),
       kernel_flag_opt("side_companion", &KernelOptions::side_companion),
       kernel_flag_opt("side_kv", &KernelOptions::side_kv),
@@ -1554,6 +1567,13 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     take_table_counts(&resolved, arch_cc);
     if (!resolved.ahead_blocks_given)
       resolved.kernels.ahead_blocks = gemm_tuning_ahead_blocks(resolved.kernels.tuning, arch_cc);
+    // The rows a launch of a wide round takes: the GPU table's, or the option's where the loaded code has the kernel
+    // of a wide launch (a release build compiles it, for every block type, where a GPU table of its architecture
+    // names blocks_round_wide); 16 where it has none.
+    if (!resolved.round_wide_given)
+      resolved.kernels.round_wide = gemm_tuning_round_wide(resolved.kernels.tuning);
+    else if (!gemm_blocks_round_kernel_compiled(FLYX_DT_GGML_Q8_0, 3, kRoundWideRows))
+      resolved.kernels.round_wide = 16;
     m = std::make_unique<flyx_bmodel>(std::move(resolved));
     m->draft_experts = std::move(held_draft_experts);
     m->auto_from = auto_from;
