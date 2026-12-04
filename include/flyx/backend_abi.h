@@ -50,8 +50,9 @@ extern "C" {
  * ABI 76: flyx_open_options::round_rows (expected decode rows per round for drafter-aware expert_path=auto).
  * ABI 77: flyx_attn_block::yarn for rotary frequency and attention scaling.
  * ABI 78: flyx_device_info::display and mem_card (the card as a repository's flyx-tiers.json names it).
- * ABI 79: flyx_model_desc::instance (what a backend read from a model's weights is kept for its lifetime). */
-#define FLYX_BACKEND_ABI_VERSION 79u
+ * ABI 79: flyx_model_desc::instance (what a backend read from a model's weights is kept for its lifetime).
+ * ABI 80: flyx_seq_size::pinned_short (a session's page-locked host memory past what the process may still pin). */
+#define FLYX_BACKEND_ABI_VERSION 80u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1419,6 +1420,12 @@ typedef struct {
    * measured on this model's rounds; before any, as if groups were selected at random); 0: none there.
    * qsa_prompt_bytes: the same for a row of a prompt pass (measured on prompt passes' tiles). */
   uint64_t qsa_round_bytes, qsa_prompt_bytes;
+  /* ABI 80: of host, the page-locked bytes the session would take past what the process may still pin now (Windows:
+   * WDDM's budget for the process less its usage and a reserve, interfaces::pinned_left; an explicit pinned budget
+   * where the options give one), which no spill to pageable memory takes back (the low-bit copies its rounds stream,
+   * its checkpoints and staging).  A session of the layout cannot be made while it is nonzero.  0: it fits, or the
+   * backend caps no page-locked memory. */
+  uint64_t pinned_short;
 } flyx_seq_size;
 
 /* FLYX_KV_AUTO's measured advice (ABI 60, prepare_strata_advice): the load's rounds as the engine timed them, for a

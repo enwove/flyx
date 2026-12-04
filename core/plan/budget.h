@@ -78,6 +78,13 @@ struct Budget {
   flyx_strata_report switch_report{};
   // True when account() returned false due to insufficient device memory (not a non-OOM backend error).
   bool oom = false;
+  // Whether a session that pins more than the process may still pin (flyx_seq_size::pinned_short) is host memory short:
+  // the load's placement (account) counts it, as no session of it could be made; a request's own placement
+  // (place_in_room) does not, as the backend counts the pins of the session it replaces as held.
+  bool pinned_counted = false;
+  // ctx_limit is kHost because the next longer context's session pins more than the process may still pin, not for
+  // the host memory's bytes (ctx_limit_note says which).
+  bool pinned_limited = false;
 };
 
 // The tiers a session's K/V caches may use (EngineOptions::kv_gpu, kv_ram): positions on the GPU at most (-1: as
