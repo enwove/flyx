@@ -805,8 +805,10 @@ struct BatchRounds {
   bool rows_graphs = true;
   // A stack of hyper-connections (regions/batch_hc.cpp): a stream a sequence past the round's first, on which that
   // sequence's launches on its own state run beside the other sequences' (forked from the round's stream and joined
-  // back to it: seq_sides[0].fork, each one's join).  Empty: none.
+  // back to it: seq_sides[0].fork, each one's join).  seq_abreast: the most of them the model's rounds take (0: none,
+  // its sequences launch one after the other); they are made as rounds of more sequences come (abreast).
   std::vector<SideStream> seq_sides;
+  int seq_abreast = 0;
   cudaEvent_t done = nullptr;  // the last batch round: the sequences' streams wait for it
   // The last batch round's lead sequence, whose logits hold the head's rows of all its sequences, and the lead's
   // seq_no after it: the rows are that round's until the lead launches again (read_logits).  Null: none, or freed.

@@ -19,9 +19,21 @@ namespace flyx::cuda {
 void abreast(const BatchPass& bp, size_t n, bool beside, const std::function<void(size_t, cudaStream_t)>& each) {
   BatchRounds& B = *bp.seq[0].s->m->batch;
   const cudaStream_t st = bp.v.L.st;
-  if (!beside || n < 2 || B.seq_sides.size() + 1 < n) {
+  if (!beside || n < 2 || size_t(B.seq_abreast) + 1 < n) {
     for (size_t j = 0; j < n; ++j) each(j, st);
     return;
+  }
+  // The model's first round of so many sequences makes their streams: a round launched kernel by kernel, as every
+  // round is before its graph is captured (BatchRounds::kGraphWarmHits).
+  while (B.seq_sides.size() + 1 < n) {
+    SideStream side;
+    try {
+      create_side(&side);
+    } catch (...) {
+      destroy_side(side);
+      throw;
+    }
+    B.seq_sides.push_back(side);
   }
   CK(cudaEventRecord(B.seq_sides[0].fork, st));
   for (size_t j = 0; j < n; ++j) {
