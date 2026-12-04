@@ -4618,7 +4618,7 @@ void test_wide_shared_rounds(const std::filesystem::path& dir, const std::string
 // run a sequence after the other), whatever rows options batch_rows and wide ask for: the backend says its rounds of
 // several sequences take FLYX_MAX_ROWS rows (and, with -v, that the option gives it no more), eight sequences of two
 // drafts (24 rows) and four of three (16) each get what they get alone, and the backend's report counts no round
-// with the rows together.
+// with the rows together.  The load estimate sizes its session for FLYX_MAX_ROWS rows too.
 void test_wide_rounds_host_experts(const std::filesystem::path& dir, const std::string& model,
                                    const std::string& dspark) {
   const std::string opts = "batch_rows=64,wide=1,blocks=packed,gpu_experts=2", tag = " (" + opts + ")";
@@ -4646,6 +4646,24 @@ void test_wide_rounds_host_experts(const std::filesystem::path& dir, const std::
                                            tag, 4);
     (void)shared_rounds(e.get(), threes, "four sequences of three DSpark drafts (16 rows), a sequence after the "
                                          "other" + tag, 4);
+    // The load estimate sizes such a load's session as the open lays it out, for FLYX_MAX_ROWS rows whatever
+    // batch_rows asks; with every expert on the GPU the sessions hold the option's rows.
+    auto session = [&](const std::string& options) -> uint64_t {
+      flyx_open_options oo{};
+      oo.options = options.c_str();
+      oo.max_ctx = 512;
+      flyx_load_estimate est{};
+      return e->api()->estimate_load(&e->model().desc(), &oo, 8ull << 30, 16ull << 30, &est) == 0 ? est.session_bytes
+                                                                                                    : 0;
+    };
+    const std::string hosted = ",wide=0,blocks=packed,gpu_experts=2", resident = ",wide=0,blocks=packed";
+    const uint64_t hosted_64 = session("batch_rows=64" + hosted), hosted_16 = session("batch_rows=16" + hosted),
+                   resident_64 = session("batch_rows=64" + resident), resident_16 = session("batch_rows=16" + resident);
+    check(hosted_16 > 0 && hosted_64 == hosted_16 && resident_16 > 0 && resident_64 > resident_16,
+          "the load estimate: a session of a load with experts in host memory holds 16 rows whatever batch_rows "
+          "asks (" + std::to_string(hosted_64) + " and " + std::to_string(hosted_16) + " bytes), one of a load with "
+          "every expert on the GPU the option's rows (" + std::to_string(resident_64) + " against " +
+              std::to_string(resident_16) + ")");
   }
   const std::string report = log.finish();
   check(shared_rounds_reported(report) == 0 && report.find("rounds of several sequences take up to") ==

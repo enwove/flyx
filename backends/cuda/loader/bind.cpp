@@ -1936,13 +1936,16 @@ struct RuntimeShape {
 
 // The shape model's least session at opts->max_ctx beside 256-row passes and its growth a row past them (a session's
 // window rings and staging hold a pass's rows: alloc_state's rows_cap, the model's prefill_rows), and its prefill
-// buffers' line in the rows (prefill_rows_bytes): each the line through 256 and 1,024 rows.  nullopt: not sized this
-// way.
+// buffers' line in the rows (prefill_rows_bytes): each the line through 256 and 1,024 rows.  offloaded: the open
+// makes the model an offload runtime (layers streamed, experts mapped or left to the CPU), with which its batches
+// run a sequence at a time (serial_batch_model): its sessions hold no round of several sequences' rows.  nullopt:
+// not sized this way.
 std::optional<RuntimeShape> shape_runtime(const flyx_model_desc& d, BackendOptions bo, const flyx_open_options* opts,
                                           int ple_placement, const DraftQuants& dq, DraftQuant hc_dq,
                                           const std::vector<char>& is_mtp_blk,
-                                          std::optional<uint64_t> free_after_weights) try {
+                                          std::optional<uint64_t> free_after_weights, bool offloaded) try {
   if (!opts || opts->max_ctx <= 0) return std::nullopt;
+  if (offloaded) bo.batch_rows = FLYX_MAX_ROWS;  // (the shape model has no offload runtime for settle_rows to see)
   std::string why;
   if (!nvfp4_inputs(d, &bo.kernels.prefill_fp4, &why)) return std::nullopt;
   bo.keep_expert_archive = bo.expert_prefill_min != 0;
@@ -3221,8 +3224,9 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
       cudaGetLastError();
     }
   }
+  const bool offloaded = !offload.stream.blocks.empty() || offload.cold.pairs || offload.direct;  // as bind makes it
   if (const auto r = shape_runtime(*desc, bo, opts, out->ple_placement ? out->ple_placement : FLYX_PLE_GPU, q, hc_dq,
-                                   is_mtp_blk, free_after_weights)) {
+                                   is_mtp_blk, free_after_weights, offloaded)) {
     out->session_bytes = r->session;
     out->session_row_bytes = r->session_row;
     out->prefill_fixed_bytes = r->prefill_fixed;
