@@ -1432,6 +1432,41 @@ int probe_retry_main() {
   return 0;
 }
 
+// A prefill slab whose zeroing the device refuses gives back what it took: its pieces' mappings and its reserved
+// addresses, beside the handles the slab releases.  Before, the throw skipped the unmapping, so every piece stayed
+// mapped (the device keeps a released handle's memory while it is mapped) and the range reserved: each retry took
+// another slab's memory.
+void prefill_slab_zero_refused() {
+  if (!vmm_supported()) {
+    std::printf("  skip prefill slab zeroing: the driver maps no memory\n");
+    return;
+  }
+  constexpr size_t bytes = size_t(64) << 20;
+  constexpr int tries = 4;
+  flyx_bmodel m;
+  size_t before = 0, after = 0, total = 0;
+  CK(cudaDeviceSynchronize());
+  CK(cudaMemGetInfo(&before, &total));
+  for (int i = 0; i < tries; ++i) {
+    prefill_zero_fault_for_test(cudaErrorMemoryAllocation);
+    bool threw = false;
+    try {
+      prefill_vmm_alloc(&m, bytes, nullptr, 2 * bytes);
+    } catch (const std::exception&) {
+      threw = true;
+    }
+    require(threw && !m.prefill_va && !m.prefill_slab, "a slab whose zeroing is refused: the call throws, none kept");
+  }
+  prefill_zero_fault_for_test(0);
+  CK(cudaMemGetInfo(&after, &total));
+  // One slab's bytes of slack for other programs' allocations meanwhile; the leak was all four.
+  require(after + bytes >= before,
+          ("refused slabs give their device memory back (free before " + std::to_string(before >> 20) + " MiB, after " +
+           std::to_string(after >> 20) + " MiB, " + std::to_string(tries) + " slabs of " +
+           std::to_string(bytes >> 20) + " MiB)")
+              .c_str());
+}
+
 // A sticky error (a kernel's illegal address): fail_exception tells it by the device, not by its message, latches it
 // for the process, and from then on every call that touches the device answers FLYX_ERR_DEVICE naming the first
 // error, memory() among them; an error the context does not keep (a refused allocation) does neither.  The context
@@ -6047,6 +6082,7 @@ int main(int argc, char** argv) {
     ple_beside_offload();
     layer_estimates();
     staging_rollover();
+    prefill_slab_zero_refused();
     residual_query_extent();
     scratch_planes();
     drafter_dimensions();

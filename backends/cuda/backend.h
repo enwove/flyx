@@ -704,6 +704,9 @@ struct VmmSlab {
 // reserve: the addresses to reserve for the slab and the wider ones it may become (at least `bytes`).
 void* prefill_vmm_alloc(flyx_bmodel* m, size_t bytes, size_t* actual_bytes, size_t reserve = 0);
 void prefill_vmm_free(flyx_bmodel* m);
+// Testing: the next prefill_vmm_alloc's zeroing of its fresh slab fails with `error` (a cudaError_t) instead of
+// reaching the device; 0 disarms.
+void prefill_zero_fault_for_test(int error);
 // The slab made `bytes` (rounded to pieces) at its own addresses: narrower, the pieces past it unmapped and released
 // but those a pool still maps (kept); wider, kept pieces mapped again and new ones made, those zeroed.  false where it
 // cannot (no slab, or past its reserved addresses: the caller makes a new one); throws as allocations do where wider

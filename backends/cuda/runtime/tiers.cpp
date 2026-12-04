@@ -719,6 +719,12 @@ void prefill_vmm_free(flyx_bmodel* m) {
   m->prefill_dirty = false;
 }
 
+namespace {
+std::atomic<int> g_prefill_zero_fault{0};  // prefill_zero_fault_for_test's error, taken by the next slab's zeroing
+}  // namespace
+
+void prefill_zero_fault_for_test(int error) { g_prefill_zero_fault.store(error, std::memory_order_relaxed); }
+
 void* prefill_vmm_alloc(flyx_bmodel* m, size_t bytes, size_t* actual_bytes, size_t reserve) {
   const Vmm& v = vmm();
   if (!v.missing.empty() || bytes == 0) return nullptr;
@@ -759,7 +765,13 @@ void* prefill_vmm_alloc(flyx_bmodel* m, size_t bytes, size_t* actual_bytes, size
     cleanup();
     return nullptr;
   }
-  CK(cudaMemset(reinterpret_cast<void*>(va), 0, bytes));
+  // Refused here, the mappings and the reserved range are this call's to give back (the slab releases its handles).
+  const int fault = g_prefill_zero_fault.exchange(0, std::memory_order_relaxed);
+  const cudaError_t zeroed = fault ? cudaError_t(fault) : cudaMemset(reinterpret_cast<void*>(va), 0, bytes);
+  if (zeroed != cudaSuccess) {
+    cleanup();
+    ck(zeroed, "cudaMemset(prefill slab)");
+  }
   m->prefill_va = va;
   m->prefill_va_bytes = total;
   m->prefill_va_reserved = reserved;
