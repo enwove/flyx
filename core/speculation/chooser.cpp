@@ -97,6 +97,26 @@ double RoundChooser::lookup_cost(size_t k) const {
   return 1.0 + 0.02 * (*lookup_widths_)[k];  // before any timing: a row costs little beside the weights
 }
 
+int RoundChooser::lookup_pick(int max_lookup) const {
+  int pref = -1;
+  for (int k = 0; k <= max_lookup; ++k)
+    if ((*lookup_widths_)[size_t(k)] <= FLYX_MAX_ROWS - 1 &&
+        (pref < 0 || lookup_rate(size_t(k)) >= lookup_rate(size_t(pref))))
+      pref = k;
+  const int narrow = pref;
+  if (pref < 0) pref = max_lookup;
+  if (wide_ready())  // the narrow round or a wide one, whichever is expected to give the most tokens a millisecond
+    for (int k = std::max(narrow, 0); k <= max_lookup; ++k)
+      if ((*lookup_widths_)[size_t(k)] > FLYX_MAX_ROWS - 1 && lookup_rate(size_t(k)) > lookup_rate(size_t(pref))) pref = k;
+  return pref;
+}
+
+bool RoundChooser::lookup_pays(size_t k, int context) const {
+  const size_t i = static_cast<size_t>(spec_.preview(context, FLYX_MAX_ROWS - 1, true));
+  const double drafted = spec_.round_tokens(i) / std::max(SpecController::kLeastMs, spec_.cost(i, context));
+  return lookup_rate(k) > drafted;
+}
+
 double RoundChooser::Priced::unscaled(size_t round, int context) const {
   if (engine) return engine->cost(round, context);
   const double more = per_token ? (*per_token)[round] * std::max(0, context - at) : 0.0;
@@ -123,20 +143,13 @@ void RoundChooser::candidates(const std::vector<int32_t>& tokens, int in_flight,
       for (size_t k = 0; k < lookup_widths_->size(); ++k)
         if ((*lookup_widths_)[k] <= static_cast<int>(proposal_.size())) max_lookup = static_cast<int>(k);
   }
-  if (max_lookup >= 0) {
-    // the widest a round of FLYX_MAX_ROWS rows takes, or a wider one once a copy has been accepted whole (solo)
-    int narrow = -1;
-    for (int k = 0; k <= max_lookup; ++k)
-      if ((*lookup_widths_)[size_t(k)] <= FLYX_MAX_ROWS - 1) narrow = k;
-    int pref = narrow < 0 ? max_lookup : narrow;
-    if (wide_ready())  // the narrow round or a wide one, whichever is expected to give the most tokens a millisecond
-      for (int k = std::max(narrow, 0); k <= max_lookup; ++k)
-        if ((*lookup_widths_)[size_t(k)] > FLYX_MAX_ROWS - 1 && lookup_rate(size_t(k)) > lookup_rate(size_t(pref))) pref = k;
+  const int look = max_lookup >= 0 ? lookup_pick(max_lookup) : -1;
+  if (look >= 0 && lookup_pays(size_t(look), context_)) {  // else the controller's round (lookup_pays)
     for (int k = 0; k <= max_lookup; ++k) {
       const int w = (*lookup_widths_)[size_t(k)];
       const bool wide = w > FLYX_MAX_ROWS - 1;
-      if (wide && k != pref) continue;
-      out->push_back({{true, size_t(k), w, -1}, 1.0 + lookup_accept_ * w, lookup_cost(size_t(k)), !wide, k == pref});
+      if (wide && k != look) continue;
+      out->push_back({{true, size_t(k), w, -1}, 1.0 + lookup_accept_ * w, lookup_cost(size_t(k)), !wide, k == look});
     }
     return;
   }
@@ -336,11 +349,15 @@ void RoundChooser::result(const RoundChoice& round, bool emitted, int accepted, 
     run_drafter_ = run ? round.drafter : -1;
     run_width_ = run ? eff_w : 0;
   }
-  // Text that also appears earlier: launch nothing more until the round
-  // ahead is read, then draft by lookup from where it ends.
+  // Text that also appears earlier, where a lookup round pays: launch nothing more until the round ahead is read,
+  // then draft by lookup from where it ends.
   if (learn && in_flight > 0 && !lookup_mode_ && looks_up(tokens.size())) {
     lookup_.sync(tokens);
-    lookup_mode_ = lookup_.propose(tokens, 1, &proposal_) > 0;
+    int max_lookup = -1;
+    if (lookup_.propose(tokens, lookup_widths_->back(), &proposal_) > 0)
+      for (size_t k = 0; k < lookup_widths_->size(); ++k)
+        if ((*lookup_widths_)[k] <= static_cast<int>(proposal_.size())) max_lookup = static_cast<int>(k);
+    lookup_mode_ = max_lookup >= 0 && lookup_pays(size_t(lookup_pick(max_lookup)), static_cast<int>(tokens.size()));
   }
 }
 

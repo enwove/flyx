@@ -357,13 +357,59 @@ int main() {
     c.begin(true);
     check(!c.next(text, 0).lookup, "an engine without lookup rounds never looks up");
   }
+  // A lookup round only where it pays against the drafter's round (Qwen4-35B-A3B's MTP beside experts in host memory:
+  // a 16-row lookup round costs as much as three MTP rounds).  A lookup round that costs more than any copy repays is
+  // never taken, nor does a repeat hold the next launch back; a dearer one than the drafter's is tried first (a
+  // reply's lookup rounds start out expecting a copy), and once its rounds have kept nothing the drafter's rounds go
+  // on through the repeats, two in flight.
+  {
+    const std::vector<int> widths = {0, 3}, drafters = {-1, 0};
+    const std::vector<double> cost = {8.0, 10.0};
+    const std::vector<int> lookup_w = {15};
+    const std::vector<double> dear = {500.0}, lookup_ms = {32.0};
+    RoundChooser never;
+    never.configure(&widths, &drafters, &cost, &lookup_w, nullptr, &dear);
+    never.begin(true);
+    check(!never.next(text, 0).lookup && never.in_flight_limit() == 2, "a lookup round dearer than any copy repays: never");
+    std::vector<int32_t> t = passage;
+    append(&t, filler);
+    const RoundChoice n1 = never.next(t, 0);
+    append(&t, passage, 0, 8);
+    never.result(n1, true, n1.width, t, 1, true);
+    check(never.in_flight_limit() == 2, "  nor does the repeat hold the next launch back");
+
+    RoundChooser c;
+    c.configure(&widths, &drafters, &cost, &lookup_w, nullptr, &lookup_ms);
+    c.begin(true);
+    std::vector<int32_t> u = passage;
+    append(&u, filler);
+    for (int32_t k = 0; k < 8; ++k) {  // the drafter's rounds keep all their drafts
+      const RoundChoice r = c.next(u, 0);
+      append(&u, range(3000 + 8 * k, r.width + 1));
+      c.result(r, true, r.width, u, 0, true);
+    }
+    append(&u, passage, 0, 8);
+    const RoundChoice tried = c.next(u, 0);
+    check(tried.lookup && tried.width == 15, "a dearer lookup round than the drafter's is tried first");
+    u.push_back(4000);  // it kept nothing: a rest
+    c.result(tried, true, 0, u, 0, true);
+    for (int32_t k = 0; k < RoundChooser::kLookupRest; ++k) {
+      const RoundChoice r = c.next(u, 0);
+      append(&u, range(5000 + 8 * k, r.width + 1));
+      c.result(r, true, r.width, u, 0, true);
+    }
+    append(&u, passage, 0, 8);
+    const RoundChoice after = c.next(u, 0);
+    check(!after.lookup && after.drafter == 0 && c.in_flight_limit() == 2,
+          "  once it kept nothing the drafter's rounds give more: no lookup through the repeat");
+  }
 
   // Multi-width lookup ({3, 7, 15}): solo long match picks 15 and offers {3, 7, 15} as candidates;
   // shorter match (8 tokens) picks 7 instead of falling back; 3/3 accepted on lookup 3 does not rest,
-  // while 2/3 accepted does.
+  // while 2/3 accepted does.  The lookup rounds cost little beside the drafter's (weights on the GPU): they pay.
   {
     const std::vector<int> multi_lookup = {3, 7, 15};
-    const std::vector<double> lookup_ms = {16.0, 21.0, 36.0};
+    const std::vector<double> lookup_ms = {6.0, 7.0, 9.0};
     RoundChooser c;
     c.configure(&kWidths, &kDrafters, &kCost, &multi_lookup, nullptr, &lookup_ms);
     c.begin(true);
