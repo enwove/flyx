@@ -228,6 +228,7 @@ flyx_add_unit_test(parked_edit_test core/session/parked_edit_test.cpp)
 flyx_add_unit_test(request_test core/exec/request_test.cpp)
 flyx_add_unit_test(reply_text_test core/exec/reply_text_test.cpp)
 flyx_add_unit_test(chooser_test core/speculation/chooser_test.cpp)
+flyx_add_unit_test(lookup_memory_test core/speculation/lookup_memory_test.cpp)
 flyx_add_unit_test(calibrate_test core/speculation/calibrate_test.cpp)
 flyx_add_unit_test(round_costs_test core/speculation/round_costs_test.cpp)
 flyx_add_unit_test(thinking_budget_test core/exec/thinking_budget_test.cpp)
@@ -551,6 +552,8 @@ add_test(NAME gpu_apps COMMAND gpu_apps_test)
 add_test(NAME http_util COMMAND http_util_test)
 # Which round next: the drafter's widths by acceptance, lookup rounds, the rest after a poor one (no model).
 add_test(NAME round_chooser COMMAND chooser_test)
+# A long prompt's lookup index that host memory refuses: no lookup rounds, nothing thrown to the scheduler (no model).
+add_test(NAME lookup_memory COMMAND lookup_memory_test)
 # Round costs timed at load at two contexts: what a device takes, not what another program's work made them (no model).
 add_test(NAME round_costs_plausible COMMAND calibrate_test)
 # Round costs learned from the rounds read, and the controller choosing by them at the context (no model).

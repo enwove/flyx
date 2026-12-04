@@ -3,10 +3,12 @@
 
 #include <algorithm>
 #include <cstring>
+#include <new>
 
 namespace flyx {
 
 void LookupDrafter::reset() {
+  refused_ = false;
   if (++gen_ == 0) {
     std::fill(slots_.begin(), slots_.end(), Slot{});
     gen_ = 1;
@@ -89,10 +91,23 @@ void LookupDrafter::sync(const std::vector<int32_t>& seq) {
   // The n-grams ending at the last token stay out: propose() looks for an earlier occurrence of them.
   const size_t end = seq.empty() ? 0 : seq.size() - 1;
   if (end < indexed_) reset();  // cut back without cut(): start over
-  if (end <= indexed_) return;
+  if (end <= indexed_ || refused_) return;
   const size_t added = (end - indexed_) * size_t(kMaxN - kMinN + 2);
-  reserve(added);
-  prev_local_.resize(end + 1, -1);
+  try {
+    reserve(added);
+    prev_local_.resize(end + 1, -1);
+  } catch (const std::bad_alloc&) {
+    // Host memory refused the index (a long prompt's is 128 MiB at 1M tokens): this sequence drafts no lookup rounds
+    // until it starts over, rather than the exception ending the scheduler's thread and every request on it.
+    std::vector<Slot>().swap(slots_);
+    std::vector<int32_t>().swap(prev_local_);
+    count_ = indexed_ = 0;
+    gen_ = 1;
+    src_ = left_ = -1;
+    at_ = 0;
+    refused_ = true;
+    return;
+  }
   for (size_t e = indexed_ + 1; e <= end; ++e) {
     for (int n = kMinN; n <= kMaxN && size_t(n) <= e; ++n) put(key(seq.data() + e - n, n), int32_t(e));
     if (size_t(kLocalN) <= e) {
