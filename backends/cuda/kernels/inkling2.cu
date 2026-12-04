@@ -5610,13 +5610,22 @@ void loop_ctrl_norm_rows(const float* v, const float* norm_w, float norm_offset,
   k_loop_ctrl_norm_rows<<<rows, 512, 0, st>>>(v, norm_w, norm_offset, norm_eps, H, y, ldy, abuf);
 }
 
+int loop_gate_outs(const Launch& L, int rows, int n) {
+  const KernelOptions& o = opts(L);
+  if (o.loop_gate_outs > 0) return o.loop_gate_outs;
+  const int two = o.loop_gate_two, four = o.loop_gate_four;
+  if (two > 0 || four > 0) return four > 0 && rows * n >= four ? 4 : two > 0 && rows * n >= two ? 2 : 1;
+  return rows >= 4 && n > 1 ? 2 : 1;
+}
+
 void loop_control(const LoopGate* g, int n, int rows, int H, int rank, float* scratch, const Launch& L) {
   if (n < 1 || n > kLoopGates) throw std::invalid_argument("loop_control: 1 to kLoopGates controllers");
   if (rows <= 0 || H <= 0 || rank <= 0) return;
   LoopGates G{};
-  bool apply_vec8 = (rank & 7) == 0 && rank <= 128;
+  bool apply_vec8 = (rank & 7) == 0 && rank <= 128, down_f32 = false;
   for (int c = 0; c < n; ++c) {
     G.g[c] = g[c];
+    down_f32 = down_f32 || !g[c].down.b16;
     const uintptr_t pg = g[c].gain.b16 ? reinterpret_cast<uintptr_t>(g[c].gain.b16)
                                        : reinterpret_cast<uintptr_t>(g[c].gain.f32);
     const uintptr_t pf = g[c].forget.b16 ? reinterpret_cast<uintptr_t>(g[c].forget.b16)
@@ -5624,15 +5633,13 @@ void loop_control(const LoopGate* g, int n, int rows, int H, int rank, float* sc
     if ((pg & 15u) != 0 || (pf & 15u) != 0) apply_vec8 = false;
   }
   const int nr = loop_rows(rows);
-  // The outputs a gate block takes (option loop_gate_outs names a count): every block reads its rows of cur and msg,
-  // so a launch's time goes with its blocks, and a block's with the weights it asks for.  By the launch's rows times
-  // its controllers: one output up to 4, two up to 24, else four.  cuda_bench loopctl (Inkling-2-Mini's shape, the
-  // gate and the apply, us a visit with 1 / 2 / 4 outputs; RTX PRO 6000 Blackwell Server Edition, driver 620.70.06):
-  // three controllers on 1 / 2 / 4 / 8 / 16 / 32 rows 4.7, 4.7, 5.0 / 6.1, 5.4, 5.6 / 7.6, 6.8, 7.2 / 10.1, 7.9, 7.9 /
-  // 18.0, 14.2, 11.5 / 30.1, 24.0, 20.9; one controller 3.5, 3.9, 4.4 / 4.2, 4.5, 5.0 / 5.1, 5.8, 6.3 / 6.1, 6.1, 6.6 /
-  // 7.8, 6.9, 7.3 / 13.1, 10.2, 9.5.
-  const int pairs = rows * n;
-  const int want = opts(L).loop_gate_outs > 0 ? opts(L).loop_gate_outs : pairs <= 4 ? 1 : pairs <= 24 ? 2 : 4;
+  // Every gate block reads its rows of cur and msg, so a launch's time goes with its blocks, and a block's with the
+  // weights it asks for: the outputs a block takes are the option's count, else the rule's (loop_gate_outs).  The
+  // rule takes two at most where a controller's down matrix is in float32: four outputs' weights of four rows, at
+  // twice bf16's words, are more than a thread's registers hold (cuda_bench loopctl 16 200 300 f32: three controllers
+  // on 16 rows 17.3 us a visit with two outputs a block, 20.0 with four).
+  const int given = opts(L).loop_gate_outs;
+  const int want = given > 0 ? given : std::min(loop_gate_outs(L, rows, n), down_f32 ? 2 : 4);
   const int no = want >= 4 && rank >= 4 ? 4 : want >= 2 && rank >= 2 ? 2 : 1;
   const dim3 gate_grid(ceil_div(rank, no), ceil_div(rows, nr), n);
   const dim3 apply_grid(ceil_div(H, apply_vec8 ? (kLoopApplyBlock / 8) : (kLoopApplyBlock / 32)),

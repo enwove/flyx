@@ -101,6 +101,19 @@ blocks_round_wide = 32
 # 24 rows 4 give 42.4 / 43.1.  A table's own values, which no table inherits: the Workstation Edition's says none.
 rel_round_wide_waves = 3
 rel_round_wide_least = 4
+# The outputs a block of loop_control's gate kernel takes (kernels/inkling2.cu: loop_gate_outs), by a launch's rows
+# times its controllers: two from 6, four from 18.  Every block reads its rows of the residual and of the loop
+# message, so a launch's time goes with its blocks, and a block's with the weights it asks for.  `cuda_bench loopctl
+# 1,2,3,4,6,8,12,16,24,32,48` (Inkling-2-Mini's shape, bf16 values: the gate and the apply of a visit as a round's
+# graph launches them, programmatic dependents of a kernel that writes their rows, 200 MB read between two visits),
+# 2026-12-04, driver 620.70.06, us a visit with 1 / 2 / 4 outputs a block (a second run within 0.05 us from 8 rows
+# and 0.4 us below, the same order).  An attention block's three controllers on 1 row 4.0 / 4.0 / 4.4, 2 rows 5.0 /
+# 4.6 / 4.9, 3 rows 6.1 / 5.9 / 6.3, 4 rows 6.8 / 6.2 / 6.5, 6 rows 8.0 / 7.5 / 6.9, 8 rows 9.0 / 7.5 / 7.0, 12 rows
+# 13.9 / 10.1 / 9.5, 16 rows 16.9 / 13.5 / 11.4, 32 rows 29.1 / 23.5 / 20.0, 48 rows 39.8 / 31.8 / 27.3.  A MoE block's
+# one controller on 4 rows 4.9 / 5.1 / 5.6, 6 rows 5.6 / 5.7 / 5.6, 8 rows 5.8 / 5.6 / 5.8, 12 rows 7.1 / 6.4 / 6.5,
+# 16 rows 7.6 / 6.5 / 6.9, 24 rows 9.2 / 7.5 / 7.0, 32 rows 12.3 / 9.8 / 8.9, 48 rows 16.7 / 13.1 / 11.1.
+loop_gate_two = 6
+loop_gate_four = 18
 
 # Inkling-2-Mini's relative-position attention in prompt passes (24 query heads over 8 KV heads, head dim 128): a KV
 # head's three query heads with 64 rows of each a block (the wide kernel, 12 warps).  `cuda_bench tune rel_flash`,

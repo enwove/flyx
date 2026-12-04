@@ -3758,9 +3758,11 @@ int main(int argc, char** argv) {
     cudaDeviceProp prop{};
     CK(cudaGetDeviceProperties(&prop, 0));
     // The table the engine takes for this device (backend.cpp, option tuning=table), or the one named.
-    g_bench_opts.tuning = gemm_tuning_auto(prop.name, prop.major * 10 + prop.minor, compiled_arch());
+    int arch_cc = 0;
+    g_bench_opts.tuning = gemm_tuning_auto(prop.name, prop.major * 10 + prop.minor, compiled_arch(), &arch_cc);
     if (const char* e = std::getenv("FLYX_BENCH_TUNING"); e && *e) {
       g_bench_opts.tuning = gemm_tuning_named(e);
+      arch_cc = 0;
       if (g_bench_opts.tuning < 0) {
         std::fprintf(stderr, "FLYX_BENCH_TUNING: no tuning table named \"%s\" (%s)\n", e, gemm_tuning_names().c_str());
         return 2;
@@ -3769,6 +3771,7 @@ int main(int argc, char** argv) {
     // Kernels launch as the engine launches them on this GPU; FLYX_BENCH_PDL=0|1 says otherwise.
     g_bench_opts.pdl = gemm_tuning_pdl(g_bench_opts.tuning);
     if (const char* e = std::getenv("FLYX_BENCH_PDL")) g_bench_opts.pdl = std::string(e) == "1";
+    gemm_tuning_loop_gate(g_bench_opts.tuning, arch_cc, &g_bench_opts.loop_gate_two, &g_bench_opts.loop_gate_four);
   }
   if (what == "h2d") {
     bench_h2d();

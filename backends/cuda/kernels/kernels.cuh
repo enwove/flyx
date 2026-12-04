@@ -224,8 +224,12 @@ struct KernelOptions {
   int sc_cluster = 8;         // a fused sublayer's float4 row over a cluster of this many blocks, 4 or 8 (sm_90 and
                               // later, where the device fits it); 1: one block a row.  Same bits
   int loop_gate_outs = 0;     // loop_control: the outputs a block of its gate kernel takes, 1, 2 or 4; 0: by the
-                              // launch's rows times its controllers (one up to 4, two up to 24, else four).  Same
-                              // bits
+                              // launch's rows times its controllers where loop_gate_two or loop_gate_four names a
+                              // count, else two for several controllers on four rows and more (loop_gate_outs()).
+                              // Same bits
+  int loop_gate_two = 0;      // the rows times controllers of a loop_control launch from which a gate block takes
+  int loop_gate_four = 0;     // two outputs, and four (0: no count); the backend: the GPU's own table's
+                              // (gemm_tuning_loop_gate)
   bool moe_vec = false;       // NVFP4 experts: float32 inputs and column-at-a-time vector kernels at every width,
                               // instead of bf16 inputs on tensor cores (another arithmetic contract, not a tuning)
   int moe_situ = kSituFast;   // the experts' activation in the 8-bit rounds and passes of 16 rows or fewer
@@ -632,6 +636,11 @@ int gemm_tuning_q8_0_pass_rows(int tuning);
 // (take_table_counts, backend.h).
 int gemm_tuning_guess_experts(int tuning);
 int gemm_tuning_prefetch_experts(int tuning);
+// The rows times controllers of a loop_control launch from which a block of its gate kernel takes two outputs and
+// four on the GPU this table names (its loop_gate_two and loop_gate_four, a table's own, which no table inherits):
+// the rule its visits were timed with.  0, no count: without a table, where it names none, and on a GPU that runs the
+// table as an architecture's (arch_cc: gemm_tuning_auto's).
+void gemm_tuning_loop_gate(int tuning, int arch_cc, int* two, int* four);
 // The table a device runs unless the options name one or none (option tuning=table; the engine and cuda_bench alike):
 // the device's own (gemm_tuning_for, by its name, else by its compute capability device_cc), where the loaded code
 // (compute capability code_cc, compiled_arch) has its kernels; else the loaded code's architecture's table, where it
@@ -2458,9 +2467,9 @@ struct RoundWeight {
 // A gate output is a block's 128 threads, each its inputs 128 apart in order, then the block's tree (cur's half and
 // msg's half apart, each times its norm's scale); an output a warp, its lanes 32 of the rank apart, then their tree.
 // A row has the same bits whatever rows and controllers run with it, and whatever outputs a gate block takes
-// (KernelOptions::loop_gate_outs).  out may be its own controller's cur; no controller's out may be another's cur or
-// msg.  The two kernels are programmatic dependents of the kernels before them where L's options say (pdl): they ask
-// for their weights before they wait.
+// (loop_gate_outs).  out may be its own controller's cur; no controller's out may be another's cur or msg.  The two
+// kernels are programmatic dependents of the kernels before them where L's options say (pdl): in their 8-element
+// forms (H and rank multiples of 8, the rank no more than 128, aligned) they ask for their weights before they wait.
 constexpr int kLoopGates = 3;
 struct LoopGate {
   const float *cur = nullptr, *msg = nullptr;  // [rows][H]
@@ -2472,6 +2481,13 @@ struct LoopGate {
 __host__ __device__ constexpr size_t loop_row_floats(int rank) { return 2 * size_t(rank) + 2; }
 // scratch: n * rows * loop_row_floats(rank) floats.
 void loop_control(const LoopGate* g, int n, int rows, int H, int rank, float* scratch, const Launch& L);
+// The outputs a block of loop_control's gate kernel takes for `rows` rows of `n` controllers (before loop_control's
+// caps: the rank, and two outputs for a count the option does not name where a controller's down matrix is in float32):
+// KernelOptions::loop_gate_outs where it names a count; else by the products rows * n from which a block takes two
+// and four outputs (KernelOptions::loop_gate_two and loop_gate_four: the GPU's own table's, loop_gate_two and
+// loop_gate_four in variants/<arch>/tables/<sku>.toml); where neither names a count: two for several controllers on
+// four rows and more, else one.
+int loop_gate_outs(const Launch& L, int rows, int n);
 // A sparse MoE's router of more than 128 outputs as rounds run it: y[r][n] = sum_k W[n][k] x[r][k], linear_f32's sums
 // (below: an output a warp) bit for bit from a kernel that is a programmatic dependent of the kernel before it where
 // L's options say (pdl): with 8-element chunks (K a multiple of 8, aligned) a lane asks for the weights of its chunks

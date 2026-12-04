@@ -78,7 +78,12 @@ blocks of threads a wide round's relative attention gives a row and KV head
 as that many waves of the blocks the GPU runs at once hold, and
 ``rel_round_wide_least = 4``, that many at least; a table's own as well (a GPU
 whose table names no waves takes the rule of a round of 16 rows or fewer).
-None of them changes a bit.
+And the outputs a block of loop_control's gate kernel takes (kernels/inkling2.cu:
+loop_gate_outs), by a launch's rows times its controllers: the products from
+which a block takes two outputs and four, ``loop_gate_two = 6`` and
+``loop_gate_four = 18``, a table's own counts, which no table inherits and no
+GPU that runs the table as its architecture's takes (a GPU without them keeps
+the kernel's rule).  None of them changes a bit.
 
 Checked here: every rule names a compiled configuration; the rules of a shape
 cover rows 1..16 once; an NVFP4 shape uses one K partition (span, chunks) for
@@ -182,13 +187,16 @@ FAMILIES = {"bf16": ("bf16",), "nvfp4": ("nvfp4_k128", "nvfp4_k64"), "blocks": (
 # experts a round prefetches before a sparse MoE; the blocks a launch's weights are asked of L2 from ahead of it; the
 # rows of a wide round one launch of a packed GEMM in 8 bits takes (0: 16 rows a launch); the waves of blocks a wide
 # round's relative attention launch takes and the least blocks it gives a row and KV head (0 waves: the rule of a
-# round of 16 rows or fewer).
+# round of 16 rows or fewer); the rows times controllers of a loop_control launch (up to 64 rows of three) from which
+# a block of its gate kernel takes two outputs, and four (0: the table names none).
 SKU_COUNTS = (("guess_experts", "kGuessExperts", 256, "experts"),
               ("prefetch_experts", "kPrefetchExperts", 256, "experts"),
               ("ahead_blocks", "kAheadBlocks", 64, "blocks"),
               ("blocks_round_wide", "kBlocksRoundWide", 32, "rows"),
               ("rel_round_wide_waves", "kRelRoundWideWaves", 16, "waves"),
-              ("rel_round_wide_least", "kRelRoundWideLeast", 64, "blocks"))
+              ("rel_round_wide_least", "kRelRoundWideLeast", 64, "blocks"),
+              ("loop_gate_two", "kLoopGateTwo", 192, "rows times controllers"),
+              ("loop_gate_four", "kLoopGateFour", 192, "rows times controllers"))
 # The rows blocks_round_wide takes: those a launch of the split kernel holds, 16 a slice (kernels.cuh:
 # kRoundWideRows).
 ROUND_WIDE_ROWS = (32,)
@@ -960,7 +968,8 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
                "(0: the options' defaults); the blocks a launch's weights are asked of L2 from ahead of it (0: none are); "
                "the rows of a wide round one launch of a packed GEMM in 8 bits takes (0: 16 rows a launch); the waves "
                "of blocks a wide round's relative attention launch takes (0: the rule of 16 rows) and the least blocks "
-               "it gives a row and KV head.")
+               "it gives a row and KV head; the rows times controllers of a loop_control launch from which a gate "
+               "block takes two outputs, and four (0: the table names none).")
     for key, array, *_ in SKU_COUNTS:
         counts = (sku_counts or {}).get(key) or [0] * max(1, len(skus))
         out.append(f"inline constexpr int {array}[] = {{" + ", ".join(map(str, counts)) + "};")
@@ -1240,6 +1249,9 @@ def main(argv=None) -> int:
             if key == "rel_round_wide_least" and n and not t.get("rel_round_wide_waves"):
                 raise SystemExit(f"{path}: rel_round_wide_least goes with rel_round_wide_waves")
             sku_counts[key].append(n)
+        if t.get("loop_gate_two") and t.get("loop_gate_four") and t["loop_gate_four"] < t["loop_gate_two"]:
+            raise SystemExit(f"{path}: loop_gate_four takes no less than loop_gate_two ({t['loop_gate_two']}), "
+                             f"not {t['loop_gate_four']}")
         for key, _, lo, hi, what in EXPERT_BY_TYPE:
             by_type = t.get(key)
             if by_type is not None:

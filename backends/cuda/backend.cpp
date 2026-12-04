@@ -1576,6 +1576,8 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     if (resolved.expert_prefill_min < 0)
       resolved.expert_prefill_min = gemm_tuning_expert_prefill(resolved.kernels.tuning);
     if (!resolved.pdl_given) resolved.kernels.pdl = gemm_tuning_pdl(resolved.kernels.tuning);
+    gemm_tuning_loop_gate(resolved.kernels.tuning, arch_cc, &resolved.kernels.loop_gate_two,
+                          &resolved.kernels.loop_gate_four);
     take_table_counts(&resolved, arch_cc);
     if (!resolved.ahead_blocks_given)
       resolved.kernels.ahead_blocks = gemm_tuning_ahead_blocks(resolved.kernels.tuning, arch_cc);

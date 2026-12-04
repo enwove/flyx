@@ -289,6 +289,17 @@ if text:
           "rel_round_wide_waves and rel_round_wide_least: the table's own, none inherited, an inheriting table's own",
           (waves, least))
 
+# The rows times controllers from which a block of loop_control's gate kernel takes two outputs and four, by GPU: a
+# table's own counts, else none (0): no table inherits them.
+text, err = generate({"a": 'sku = "a"\nloop_gate_two = 5\nloop_gate_four = 25\n', "b": 'sku = "b"\ninherit = "a"\n',
+                      "c": 'sku = "c"\ninherit = "a"\nloop_gate_four = 12\n', "d": 'sku = "d"\n'})
+check(text is not None, "tables that say loop_gate_two and loop_gate_four generate", err)
+if text:
+    two = entries(text, "kLoopGateTwo")[0].split(", ")
+    four = entries(text, "kLoopGateFour")[0].split(", ")
+    check(two == ["5", "0", "0", "0"] and four == ["25", "0", "12", "0"],
+          "loop_gate_two, loop_gate_four: the table's own, none inherited, an inheriting table's own, none", (two, four))
+
 # A table that also serves the GPUs of its architectures without one of their own.
 text, err = generate({"a": 'sku = "a"\narchitectures = ["8.6", "8.0"]\n', "b": 'sku = "b"\narchitectures = ["12.0"]\n',
                       "c": 'sku = "c"\n'})
@@ -719,6 +730,10 @@ refusals = {
     "prefetch_experts past every bank": ('prefetch_experts = 257\n', "prefetch_experts takes a count"),
     "ahead_blocks that is no count": ('ahead_blocks = 1.5\n', "ahead_blocks takes a count"),
     "ahead_blocks past the blocks a launch asks from": ('ahead_blocks = 65\n', "ahead_blocks takes a count"),
+    "loop_gate_two that is no count": ('loop_gate_two = "rows"\n', "loop_gate_two takes a count"),
+    "loop_gate_four past the rows of three controllers": ('loop_gate_four = 193\n', "loop_gate_four takes a count"),
+    "loop_gate_four under loop_gate_two": ('loop_gate_two = 12\nloop_gate_four = 8\n',
+                                           "loop_gate_four takes no less than loop_gate_two"),
     "guess_experts that is no count": ('guess_experts = true\n', "guess_experts takes a count"),
     "moe_expert_tasks of one row": ('moe_expert_tasks = { NVFP4 = 1 }\n', "moe_expert_tasks takes the rows"),
     "moe_expert_tasks that is no table": ('moe_expert_tasks = 2\n', "moe_expert_tasks takes a table"),

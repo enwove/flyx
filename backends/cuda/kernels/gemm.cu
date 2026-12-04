@@ -258,6 +258,12 @@ int gemm_tuning_q8_0_pass_rows(int tuning) {
   return INT_MAX;  // not reached: the defaults have the rule (gen_gemm_tables.py)
 }
 
+void gemm_tuning_loop_gate(int tuning, int arch_cc, int* two, int* four) {
+  const bool own = !arch_cc && tuning >= 0 && tuning < tables::kSkuCount;
+  *two = own ? tables::kLoopGateTwo[tuning] : 0;
+  *four = own ? tables::kLoopGateFour[tuning] : 0;
+}
+
 int gemm_tuning_auto(const char* device_name, int device_cc, int code_cc, int* arch_cc,
                      bool (*compiled)(int tuning, int cc)) {
   if (!compiled) compiled = gemm_tuning_compiled_for;
