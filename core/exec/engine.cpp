@@ -3977,12 +3977,13 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   std::optional<ExpertArithmetic> opened_expert_fit;
   for (;;) {
     if (!fast_fail_err.empty()) {
+      const std::string why = fast_fail_err;  // advance fits the next drafter anew, which clears it
       if (!settled && advance()) {
-        log::warn("flyx: tight VRAM during load (%s); retrying with the model file's drafter %s",
-                  fast_fail_err.c_str(), opt_.drafter.c_str());
+        log::warn("flyx: tight VRAM during load (%s); retrying with the model file's drafter %s", why.c_str(),
+                  opt_.drafter.c_str());
         continue;
       }
-      *err = fast_fail_err;
+      *err = why;
       return false;
     }
     opt_.draft_trees = requested_trees || (!opt_.draft_trees_given && opt_.speculative &&

@@ -2693,7 +2693,13 @@ void qsa_kept_mtp_cpu_path(const std::string& model) {
   eo.drafter = "";  // the model's own
   Engine drafted;
   g_open_calls = 0;
+  static std::string passed_over;  // the warning that passes the drafter over, with its reason
+  passed_over.clear();
+  log::set_sink([](log::Level, std::string_view msg) {
+    if (msg.find("retrying with the model file's drafter") != std::string_view::npos) passed_over = msg;
+  });
   const bool loaded = drafted.load(model, eo, &err);
+  log::set_sink(nullptr);
   bool skipped = false;
   for (const LoadAdjustment& a : drafted.load_adjustments())
     skipped |= a.kind == "drafter" && a.to == "none" && a.detail.find("skipped due to tight VRAM") != std::string::npos;
@@ -2704,6 +2710,8 @@ void qsa_kept_mtp_cpu_path(const std::string& model) {
             std::to_string(g_open_calls) + " opens, prompt lookup's " + std::to_string(lookup_opens) + ", drafter " +
             (loaded ? drafted.drafter() : "-") + " at " + std::to_string(int(g_used_experts) - 1) + " experts, options '" +
             g_opaque_options + "'): " + err);
+  check(passed_over.find("no room beside the drafter for plain decoding's split") != std::string::npos,
+        "default MTP beside auto's CPU path: the warning names why it goes: " + passed_over);
 }
 
 void request_plans_recovery(const std::string& model, flyx_backend_api* delegated);
