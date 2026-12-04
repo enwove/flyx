@@ -219,7 +219,8 @@ class Session {
   // -1 where all are.
   int checkpoint_slot() const;
   void share_checkpoint(int slot, bool spare_only, const SnapshotStore::Entry* restore = nullptr);
-  // Slot and position of the longest local checkpoint the prompt can resume; {-1, 0} when none matches.
+  // Slot and position of the longest local checkpoint the prompt can resume; {-1, 0} when none matches.  One kept
+  // inside a longer prefill pass only where more than a round's rows follow it (kept_state_serves).
   // `restart`: only checkpoints a restart serves (restart_serves), as a stored snapshot load_snapshot gives.
   std::pair<int, int> checkpoint_for(const std::vector<int32_t>& prompt, int limit,
                                      const std::vector<interfaces::MediaSpan>& media, bool require_head = false,
@@ -252,6 +253,7 @@ class Session {
   int state_pos_ = 0;             // tokens processed into the device state
   int tail_from_ = -1, tail_to_ = -1;  // the state's round tail (round_tail); -1: none
   int canon_ = 0;                 // canonical()
+  int pass_from_ = 0, pass_to_ = 0;  // the last prefill pass (prefilled())
   std::vector<int32_t> history_;  // prompt + published output of the last generation
   std::string history_text_;      // its text (unexpanded template text + reply for multimodal)
   PromptEncoding history_encoding_;  // how its prompt was read
@@ -275,6 +277,7 @@ class Session {
     bool has_head = false;        // checkpoint holds the prompt-end pre-head hidden vector for replay_head
     int tail_from = -1;           // >= 0: it ends a round tail [tail_from, pos) (round_tail): for a prompt of pos tokens
     int canon = 0;                // the state's canonical() when it was taken, at most pos
+    bool in_pass = false;         // kept inside a longer prefill pass, its rows past it that pass's (kept_state_serves)
   } ck_[FLYX_CHECKPOINTS];
   uint64_t ck_clock_ = 0;
 };
