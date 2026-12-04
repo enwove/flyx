@@ -6,6 +6,7 @@
 // context k|v, DV's adapters on one input), norms as float.  Knows block
 // kinds, not models.
 #include "backends/common/target_stacks.h"
+#include "backends/cuda/loader/draft_experts.h"
 #include "backends/cuda/loader/loader.h"
 #include "backends/cuda/loader/ple_budget.h"
 #include "backends/cuda/runtime/offload/offload_plan.h"
@@ -2473,6 +2474,13 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
   BackendOptions bo{};
   const size_t held_pinned = open_models_pinned();
   if (estimate_options(*desc, opts, &bo, held_pinned, free_vram) != 0) return -1;
+  // Draft-only experts as the open holds them (draft_experts.h): sized in their new type, the options resolved on it.
+  DraftExperts held;
+  if (draft_experts(*desc, bo, false, &held)) {
+    desc = &held.desc;
+    bo = BackendOptions{};
+    if (estimate_options(*desc, opts, &bo, held_pinned, free_vram) != 0) return -1;
+  }
   // The open's tuning table: a session's round scratch holds its NVFP4 planes that far in (gemm_tuning_nvfp4_planes_at).
   std::string err;
   if (!resolve_tuning(&bo, &err)) return fail(err);
@@ -2972,6 +2980,12 @@ int32_t estimate_cold_routes(const flyx_model_desc* desc, const flyx_open_option
   BackendOptions bo{};
   const size_t held_pinned = open_models_pinned();
   if (estimate_options(*desc, opts, &bo, held_pinned) != 0) return 0;
+  DraftExperts held;  // as estimate_load
+  if (draft_experts(*desc, bo, false, &held)) {
+    desc = &held.desc;
+    bo = BackendOptions{};
+    if (estimate_options(*desc, opts, &bo, held_pinned) != 0) return 0;
+  }
   const OffloadPlan plan = plan_offload(*desc, bo, held_pinned);
   if (plan.direct || plan.cpu_profile.empty()) return 0;
   // The layers the placement tracks (placement_weights: some of their experts resident and some not, after

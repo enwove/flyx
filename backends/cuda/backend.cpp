@@ -11,6 +11,7 @@
 //   committing the accepted rows and rolling back inside the last rounds are
 //   both folds of a saved state, never a recompute of the prompt.
 #include "backends/cuda/backend.h"
+#include "backends/cuda/loader/draft_experts.h"
 #include "backends/cuda/runtime/host_link.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
@@ -621,6 +622,22 @@ const std::vector<OptionSpec>& option_specs() {
                     ? std::string("draft_weights=") + interfaces::draft_weights_name(o.draft_weights)
                     : "";
        }},
+      {"draft_experts",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         if (!check_choice(key, val, {"auto", "exact", "q4_k", "iq4_xs"}, err)) return false;
+         o->draft_experts = val == "auto"   ? -1
+                            : val == "q4_k" ? int(FLYX_DT_GGML_Q4_K)
+                            : val == "iq4_xs" ? int(FLYX_DT_GGML_IQ4_XS)
+                                              : 0;
+         return true;
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         if (o.draft_experts == def.draft_experts) return "";
+         return std::string("draft_experts=") + (o.draft_experts < 0                        ? "auto"
+                                                 : o.draft_experts == FLYX_DT_GGML_Q4_K   ? "q4_k"
+                                                 : o.draft_experts == FLYX_DT_GGML_IQ4_XS ? "iq4_xs"
+                                                                                          : "exact");
+       }},
       kernel_int_choice_opt("act_group", &KernelOptions::act_group, {"32", "64", "128", "256"}),
       kernel_int_choice_opt("act_fp4", &KernelOptions::act_fp4, {"0", "1", "2"}),
       bool_choice_opt("draft_head", &BackendOptions::full_draft_head, "full", "pick"),
@@ -1194,6 +1211,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
   if (!out) return fail("missing model output");
   *out = nullptr;
   if (device_lost()) return fail_device_lost();
+  std::shared_ptr<DraftExperts> held_draft_experts;  // the model keeps them (flyx_bmodel::draft_experts)
   if (!desc || desc->n_weights < 0 || (desc->n_weights && !desc->weights) || desc->n_blocks < 0 ||
       (desc->n_blocks && !desc->blocks))
     return fail("invalid model tables");
@@ -1219,6 +1237,22 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     }
     if (!resolve_options(opts ? opts->options : nullptr, &resolved, &err)) return fail("options: " + err);
     if (!apply_weight_caps(opts, &resolved)) return fail("GPU residency cap exceeds INT_MAX");
+    // Draft-only experts held in fewer bits: everything below (the estimate, the plan, bind) reads their new views.
+    try {
+      auto de = std::make_shared<DraftExperts>();
+      const double t0 = load_clock();
+      if (draft_experts(*desc, resolved, true, de.get())) {
+        desc = &de->desc;
+        if (opts && opts->verbose)
+          std::fprintf(stderr,
+                       "flyx-cuda: draft-only experts: %d tensors, %.0f MiB as stored -> %.0f MiB as %s (%.2f s)\n",
+                       de->tensors, double(de->file_bytes) / (1 << 20), double(de->held_bytes) / (1 << 20),
+                       de->dtype == FLYX_DT_GGML_Q4_K ? "Q4_K" : "IQ4_XS", load_clock() - t0);
+        held_draft_experts = std::move(de);
+      }
+    } catch (const std::exception& e) {
+      return fail_exception(e, "open_model: draft-only experts: ");
+    }
     if (opts) {  // the core's CPU ledger (ABI 69): what the CPU pools take, and the machine's CPU
       resolved.cpu_cap = opts->cpu_cap;
       resolved.cpu_brand = opts->cpu_brand ? opts->cpu_brand : "";
@@ -1292,6 +1326,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
       resolved.expert_prefill_min = gemm_tuning_expert_prefill(resolved.kernels.tuning);
     if (!resolved.pdl_given) resolved.kernels.pdl = gemm_tuning_pdl(resolved.kernels.tuning);
     m = std::make_unique<flyx_bmodel>(std::move(resolved));
+    m->draft_experts = std::move(held_draft_experts);
     m->auto_from = auto_from;
     m->ple_placement = ple_placement;
     m->ple_auto = !opts || opts->ple_placement == FLYX_PLE_AUTO;

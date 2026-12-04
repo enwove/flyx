@@ -4,6 +4,7 @@
 #   core/modelfile/      the GGUF reader (the container); make_gguf.py writes the GGUF fixtures with the gguf package;
 #                        the .flyx reader on files that are wrong (write_flyx.h writes them)
 #   ops/dtype/           GGML block weights as float64 vs the gguf package's decoder
+#                        and float weights to Q4_K and IQ4_XS blocks (draft-only experts) read back through it
 #   ops/                 the float64 references' sums side by side: each output the bits of its sum alone; DV's
 #                        trees, selector table (ops/draft/) and canvas (ops/canvas/) vs the Python reference
 #   models/              a model's description from a GGUF file means the one from its .flyx file; DV's description
@@ -242,6 +243,8 @@ flyx_add_unit_test(prefill_loan_test core/plan/prefill_loan_test.cpp)
 flyx_add_unit_test(golden_test e2e/golden_test.cpp)
 flyx_add_unit_test(gguf_test core/modelfile/gguf_test.cpp)
 flyx_add_unit_test(ggml_test ops/dtype/ggml_test.cpp)
+flyx_add_unit_test(quantize_test ops/dtype/quantize_test.cpp)
+add_test(NAME dtype_quantize COMMAND quantize_test)
 flyx_add_unit_test(qwen4exp_ops_test ops/ple/qwen4exp_test.cpp)
 add_test(NAME qwen4exp_ops COMMAND qwen4exp_ops_test)
 flyx_add_unit_test(direct_file_test core/os/direct_file_test.cpp)
@@ -777,6 +780,10 @@ if(TARGET flyx-cuda)
   target_compile_definitions(cuda_loader_test PRIVATE FLYX_TEST_DEVICE_ALLOC)
   target_link_libraries(cuda_loader_test PRIVATE flyx_cuda_host flyx_core)
   flyx_register_test(cuda_loader cuda_loader_test)
+  # Draft-only experts' description (no device): the weights chosen, their views' sizes, their blocks.
+  add_executable(draft_experts_test backends/cuda/draft_experts_test.cpp)
+  target_link_libraries(draft_experts_test PRIVATE flyx_cuda_host flyx_core)
+  flyx_register_test(cuda_draft_experts draft_experts_test)
   flyx_register_test(cuda_stream_qwen4_bind cuda_loader_test stream-qwen4 ${qwen4exp_assets}/qwen4_27b.gguf)
   set_tests_properties(cuda_stream_qwen4_bind PROPERTIES FIXTURES_REQUIRED qwen4exp_models)
   flyx_register_test(cuda_cpu_profile_identity cuda_loader_test cpu-profile)
