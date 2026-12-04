@@ -1045,10 +1045,15 @@ int hook_set_residency(flyx_bmodel*, int32_t experts, flyx_residency_cost* out) 
 
 int32_t hook_align(flyx_bmodel* m) { return g_align > 0 ? g_align : g_backend->prefill_align(m); }
 
-// The backend's rows a pass (prefill_rows, ABI 87): g_backend_rows where the caller allows g_backend_rows_at, else all.
-int g_backend_rows_at = 0, g_backend_rows = 0;
+// The backend's rows a pass (prefill_rows, ABI 87): g_backend_rows where the caller allows g_backend_rows_at, else all;
+// from the g_backend_rows_bad_from-th ask for g_backend_rows_at on (1-indexed, 0: never), g_backend_rows_bad.
+int g_backend_rows_at = 0, g_backend_rows = 0, g_backend_rows_asks = 0, g_backend_rows_bad_from = 0;
+int g_backend_rows_bad = 0;
 int32_t hook_prefill_rows(flyx_bmodel*, int32_t most) {
-  return g_backend_rows > 0 && most == g_backend_rows_at ? g_backend_rows : most;
+  if (most != g_backend_rows_at) return most;
+  ++g_backend_rows_asks;
+  if (g_backend_rows_bad_from > 0 && g_backend_rows_asks >= g_backend_rows_bad_from) return g_backend_rows_bad;
+  return g_backend_rows > 0 ? g_backend_rows : most;
 }
 
 int hook_seq_new(flyx_bmodel* m, int32_t capacity, flyx_seq** out) {
@@ -1362,7 +1367,7 @@ void reset_hooks() {
   g_residency_ms = g_seq_ms = g_snapshot_ms = 0.0;
   g_last_snapshot_bytes = 0;
   g_shrink_refusals = 0;
-  g_backend_rows_at = g_backend_rows = 0;
+  g_backend_rows_at = g_backend_rows = g_backend_rows_asks = g_backend_rows_bad_from = g_backend_rows_bad = 0;
   g_pass_rows.clear();
   g_split_ws_per_row = 0;
 }
@@ -5591,6 +5596,42 @@ void request_session_bills(const std::string& model, flyx_backend_api* delegated
       check(s.seq() && g_wide_lower_refusals == 0 && e.prefill_chunk() == 512 && now == experts &&
                 change.epoch == 0 && change.why.find("prefill passes of 1024 rows") != std::string::npos,
             "wider passes refused again: the move undone, the session on the layout it left (" + change.why + ")");
+  }
+  // The backend names rows no cut takes for the wider passes beside a session keeping its sequence through a move down
+  // (prefill_rows(1024) 2,048): asked before the passes are lowered (its every answer that), and once they are
+  // lowered (its first answer 1,024, the next 2,048).  No room the session's sequence gives back changes the answer:
+  // the sequence is kept and the passes not asked again, nor the refusal cleared where the passes were lowered; the
+  // move undone and reporting the refusal, the passes and the backend's rows for them what they were (paired: never
+  // the wider passes with the narrower ones' rows).
+  for (const int bad_from : {1, 2}) {
+    const std::string when = bad_from == 1 ? "before the passes are lowered" : "once the passes are lowered";
+    const EngineOptions eo = setup(600);
+    delegated->prefill_rows = hook_prefill_rows;
+    Engine e;
+    Session s(&e);
+    if (!e.load(model, eo, &err, 1) || !s.init(&err)) return check(false, "backend rows refused setup: " + err);
+    const int experts = e.plan_facts(s.plan()).experts, rows_had = e.prefill_rows();
+    if (experts < 1 || e.prefill_chunk() != 512)
+      return check(false, "backend rows refused fixture: " + std::to_string(experts) + " experts");
+    g_max_prefill_rows = 0;
+    const flyx_seq* seq = s.seq();
+    const int seqs = g_seq_new_calls;
+    g_backend_rows_at = 1024;
+    g_backend_rows_bad_from = bad_from;
+    g_backend_rows_bad = 2048;
+    Engine::PlanChange change;
+    move(e, s, experts - 1, 1024, false, &change);
+    check(s.seq() == seq && g_seq_new_calls == seqs,
+          "the backend's rows refused " + when + ": the session's sequence is not released (" +
+              std::to_string(g_seq_new_calls - seqs) + " made again; " + change.why + ")");
+    check(change.epoch == 0 && e.plan_facts(s.plan()).experts == experts &&
+              change.why.find("prefill_rows(1024) gave 2048") != std::string::npos,
+          "the backend's rows refused " + when + ": the move undone, reporting the refusal (" + change.why + ")");
+    check(e.prefill_chunk() == 512 && e.prefill_rows() == rows_had && g_backend_rows_asks == bad_from,
+          "the backend's rows refused " + when + ": the passes and their backend rows as they were (" +
+              std::to_string(e.prefill_chunk()) + " rows, " + std::to_string(e.prefill_rows()) + " a pass; " +
+              std::to_string(g_backend_rows_asks) + " asks for 1,024)");
+    delegated->prefill_rows = nullptr;
   }
 }
 

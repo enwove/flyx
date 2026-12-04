@@ -385,16 +385,16 @@ uint64_t Engine::workspace_at(int rows) const {
   return uint64_t(std::max(0.0, double(lo->second) + slope * double(rows - lo->first)));
 }
 
-bool Engine::set_pass_rows(int rows, std::string* err) {
-  if (rows == prefill_chunk_) return true;
+Engine::PassRows Engine::set_pass_rows(int rows, std::string* err) {
+  if (rows == prefill_chunk_) return PassRows::kSet;
   // The backend's rows within the passes asked for, checked as the load checks its own (settle_prefill_rows): rows no
   // cut takes refuse the width before anything moves.
   if (std::string why; backend_prefill_rows(rows, &why) < 0) {
     if (err) *err = why;
-    return false;
+    return PassRows::kRows;
   }
   ++session_bill_epoch_;
-  const int had = prefill_chunk_, base = dyn_.base_rows > 0 ? dyn_.base_rows : prefill_base();
+  const int had = prefill_chunk_, had_rows = prefill_rows_, base = dyn_.base_rows > 0 ? dyn_.base_rows : prefill_base();
   auto take = [&](flyx_plan* plan, int plan_rows) {
     api_->plan_free(plans_.prefill);
     std::lock_guard lock(plan_mu_);
@@ -402,10 +402,10 @@ bool Engine::set_pass_rows(int rows, std::string* err) {
     prefill_chunk_ = plan_rows;
     unmerged_chunk_ = plan_rows > base ? base : 0;
   };
-  bool changed = false;
+  PassRows result = PassRows::kRoom;
   if (flyx_plan* next = nullptr; plan::lower_prefill(api_, bm_, *model_, rows, &next) == 0) {
     take(next, rows);
-    changed = true;
+    result = PassRows::kSet;
     // Narrower: lowered again now that the wider plan is gone, so the shared buffers follow it down.
     if (rows < had)
       if (flyx_plan* again = nullptr; plan::lower_prefill(api_, bm_, *model_, rows, &again) == 0) take(again, rows);
@@ -434,12 +434,36 @@ bool Engine::set_pass_rows(int rows, std::string* err) {
       break;
     }
     if (!made) log::error("flyx: prefill passes of %d rows left no prefill buffers, and none could be made again", rows);
-    changed = changed && made && prefill_chunk_ == rows;
+    if (!made || prefill_chunk_ != rows) result = PassRows::kRoom;
   }
-  // The backend's rows within the passes now (prefill_rows_: each width checked before it was the engine's).
+  // The backend's rows within the passes now (prefill_rows_: each width checked before it was the engine's).  Rows
+  // no cut takes for the passes lowered here: the passes they were come back with the rows they had, else the load's
+  // own with theirs (asked again), as the buffers above: the plan and prefill_rows_ a pair.
   if (std::string why; !settle_prefill_rows(&why)) {
     if (err) *err = why;
-    changed = false;
+    result = PassRows::kRows;
+    bool paired = false;
+    for (const int back : {had, base}) {
+      if (prefill_chunk_ != back) {
+        flyx_plan* again = nullptr;
+        if (plan::lower_prefill(api_, bm_, *model_, back, &again) != 0) continue;
+        const bool narrower = back < prefill_chunk_;
+        take(again, back);
+        // Narrower: lowered again now that the wider plan is gone, so the shared buffers follow it down.
+        if (narrower)
+          if (flyx_plan* once = nullptr; plan::lower_prefill(api_, bm_, *model_, back, &once) == 0) take(once, back);
+      }
+      if (back == had) {
+        prefill_rows_ = had_rows;
+        paired = true;
+        break;
+      }
+      std::string back_why;
+      if ((paired = settle_prefill_rows(&back_why))) break;
+    }
+    if (!paired)
+      log::error("flyx: prefill passes of %d rows: the backend's rows refused (%s), and no passes it had came back",
+                 rows, why.c_str());
   }
   // The workspace's lease and the sessions' room follow the buffers.
   if (api_->memory && api_->memory(bm_, &mi) == 0) {
@@ -448,19 +472,19 @@ bool Engine::set_pass_rows(int rows, std::string* err) {
     if (mi.workspace != before && !ledger_.resize(&budget_.workspace, mi.workspace, &why, /*past_budget=*/true)) {
       log::warn("flyx: the workspace's lease after prefill passes of %d rows: %s", prefill_chunk_, why.c_str());
       if (err) *err = std::move(why);
-      changed = false;
+      if (result == PassRows::kSet) result = PassRows::kRoom;
     }
     plan_update_session_room();
     if (mi.workspace >= least) workspace_at_[prefill_chunk_] = mi.workspace;
   }
   // A failed lower or a rollback can leave a different allocation at the same logical width.
   plan::SessionPlan priced;
-  if (!session_plan(full_session_.layout, &priced, err)) return false;
+  if (!session_plan(full_session_.layout, &priced, err)) return result == PassRows::kSet ? PassRows::kRoom : result;
   full_session_ = priced;
   budget_.session_bytes = priced.size.device;
   budget_.session_host_bytes = priced.size.host;
   budget_.session_host_mapped = priced.size.host_mapped;
-  return changed;
+  return result;
 }
 
 std::string Engine::plan_text(const plan::PlanPoint& p) const { return layout_text(p.experts, p); }
@@ -1299,13 +1323,14 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
   // The prefill passes' width (set_pass_rows): narrower before the residency (their room for the experts coming back),
   // wider after it (in the room the experts leaving gave).
   double width_spent = 0;  // the move's time changing the passes' width
+  PassRows width = PassRows::kSet;  // what the last width asked did (set_pass_rows)
   auto set_rows = [&](int rows) {
     if (rows <= 0 || rows == prefill_chunk_) return true;
     std::string why;
     const double w0 = os::now_ms();
-    const bool done = set_pass_rows(rows, &why);
+    width = set_pass_rows(rows, &why);
     width_spent += os::now_ms() - w0;
-    if (done) return true;
+    if (width == PassRows::kSet) return true;
     residency_note += "; " + why;
     return false;
   };
@@ -1353,7 +1378,9 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
   if (rows_ok && residency_ok && !narrower) {
     const std::string note = residency_note;
     rows_ok = set_rows(target.rows);
-    if (!rows_ok && !in_place && s.seq()) {
+    // Short of room beside a session keeping its sequence (only room: the backend's rows refused for the passes are its
+    // answer whatever room the session gives back, and the move undoes).
+    if (!rows_ok && !in_place && s.seq() && width == PassRows::kRoom) {
       if (prefill_chunk_ == target.rows) {
         // Made, their lease past the ledger's budget beside the session's: the placement below reads the room its
         // sequence leaves (its own lease counted free), and releases it only where that holds the new one.

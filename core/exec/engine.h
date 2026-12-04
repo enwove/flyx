@@ -772,11 +772,17 @@ class Engine {
   // line through the two nearest measured ones (through 0 and the one where only one is: the buffers grow with the
   // rows).
   uint64_t workspace_at(int rows) const;
+  // What set_pass_rows did: kSet, the passes set; kRoom, not set for want of room (a lowering refused, the buffers
+  // made again for other rows) or set with the workspace's lease past the ledger's budget, which the room a sequence
+  // gives back may change; kRows, not set because the backend names rows no cut takes for them (prefill_rows, asked
+  // before they are lowered and again once they are), which nothing the move frees changes.
+  enum class PassRows { kSet, kRoom, kRows };
   // Prefill passes of `rows` rows from now on (whole passes of the load's joined: the same bits), the shared buffers
   // and the workspace's lease following: lowered wider first (the buffers grow), or after the wider plan went (they
-  // shrink, over VMM).  Only while no request runs (a request's plan, plan_move).  False with *err: the passes as
-  // they were.
-  bool set_pass_rows(int rows, std::string* err);
+  // shrink, over VMM).  Only while no request runs (a request's plan, plan_move).  Not set (*err): the passes as they
+  // were, or as the buffers could be made again; the plan the passes run and the backend's rows for them
+  // (prefill_rows_) always a pair: a refusal of those rows once the passes are lowered puts back the passes they were.
+  PassRows set_pass_rows(int rows, std::string* err);
   std::map<int, uint64_t> workspace_at_;  // the workspace measured with prefill passes of so many rows
   plan::PlanPoint plan_point(const plan::SessionPlan& session, int experts) const;
   // The backend's cold routes a token at every split (expert_cold_routes, ABI 71) into dyn_.shape, where it reports
