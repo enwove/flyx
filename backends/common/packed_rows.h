@@ -235,9 +235,9 @@ class PackedRows {
   PackedRows& operator=(const PackedRows&) = delete;
 
   size_t stride() const { return stride_; }
-  size_t storage_bytes() const {
-    return resident_.size() + payload_.size() + sets_ * sizeof(Set) + readers_.load(std::memory_order_relaxed) * kPageSize;
-  }
+  // The host memory the store holds or may come to hold: its copy or row cache, and a page for each reader the pool
+  // may grow to (io_depth), counted whole at load rather than as batches grow it.
+  size_t storage_bytes() const { return resident_.size() + payload_.size() + sets_ * sizeof(Set) + io_depth_ * kPageSize; }
   bool is_disk_backed() const { return resident_.empty(); }
   int cache_ways() const { return kWays; }
   size_t cache_sets() const { return sets_; }
@@ -386,28 +386,35 @@ class PackedRows {
       state->pages.push_back(PageTask{p, begin, s});
     }
 
-    if (workers_.empty()) {
+    // One reader woken per page, not every idle reader: a pool grown for a prompt's batches would otherwise wake whole
+    // for each decode round's few pages, on the cores the CPU expert path runs on.  A reader still busy takes the
+    // queue's next page before it waits again, so a wake that finds no reader waiting loses no page.  The pool grows
+    // before the batch is queued, and the batch is queued only where a reader will take it: a reader that could not
+    // start leaves nothing queued against `dst` that the caller holds no handle to wait for.
+    const size_t n_pages = state->pages.size();
+    size_t wake = 0;
+    {
+      std::lock_guard<std::mutex> lk(queue_mu_);
+      if (workers_.size() < io_depth_) grow_readers(std::min(io_depth_, n_pages));
+      if (!workers_.empty()) {
+        queue_.push_back(state);
+        wake = std::min(n_pages, workers_.size());
+      }
+    }
+    if (wake == 0) {  // no reader (io_threads 0, or none could start): the caller's thread reads the pages
       AlignedSlab local_page;
       if (!local_page.allocate(kPageSize, kPageSize))
         throw std::runtime_error("PLE: failed to allocate aligned page buffer");
       for (size_t p = 0; p < state->pages.size(); ++p) process_page(*state, p, local_page.data());
       return AsyncBatch(std::move(state));
     }
-
-    // One reader woken per page, not every idle reader: a pool grown for a prompt's batches would otherwise wake whole
-    // for each decode round's few pages, on the cores the CPU expert path runs on.  A reader still busy takes the
-    // queue's next page before it waits again, so a wake that finds no reader waiting loses no page.
-    const size_t n_pages = state->pages.size();
-    size_t wake = 0;
-    {
-      std::lock_guard<std::mutex> lk(queue_mu_);
-      queue_.push_back(state);
-      if (workers_.size() < io_depth_) grow_readers(std::min(io_depth_, n_pages));
-      wake = std::min(n_pages, workers_.size());
-    }
     for (size_t i = 0; i < wake; ++i) queue_cv_.notify_one();
     return AsyncBatch(std::move(state));
   }
+
+  // Test seam: the next `n` readers the pool starts fail to start, as one does where its page or its thread cannot be
+  // had (tests/backends/common/packed_rows_test.cpp).
+  static void fail_reader_starts_for_test(int n) { reader_start_failures().store(n, std::memory_order_relaxed); }
 
   // Waits for an in-flight AsyncBatch and propagates any storage I/O error.
   void collect(AsyncBatch& batch) {
@@ -486,19 +493,31 @@ class PackedRows {
     }
   }
 
-  // Readers up to `n` (queue_mu_ held): each with its own aligned page.
-  void grow_readers(size_t n) {
-    workers_.reserve(n);
+  static std::atomic<int>& reader_start_failures() {
+    static std::atomic<int> n{0};
+    return n;
+  }
+
+  // Readers up to `n` (queue_mu_ held), each started with its own aligned page, so that every reader in workers_ runs
+  // until shutdown.  Growth stops at the first reader that cannot start (no page, no thread): the batches go to the
+  // readers there are, or to the caller's thread where there are none.
+  void grow_readers(size_t n) noexcept {
     while (workers_.size() < n) {
-      workers_.emplace_back([this] { worker_loop(); });
+      if (reader_start_failures().load(std::memory_order_relaxed) > 0 &&
+          reader_start_failures().fetch_sub(1, std::memory_order_relaxed) > 0)
+        return;
+      AlignedSlab page;
+      if (!page.allocate(kPageSize, kPageSize)) return;
+      try {
+        workers_.emplace_back([this, page = std::move(page)]() mutable { worker_loop(page.data()); });
+      } catch (...) {
+        return;
+      }
       readers_.fetch_add(1, std::memory_order_relaxed);
     }
   }
 
-  void worker_loop() {
-    AlignedSlab page;
-    if (!page.allocate(kPageSize, kPageSize)) return;  // its share of the batches goes to the other readers
-    uint8_t* page_buf = page.data();
+  void worker_loop(uint8_t* page_buf) {
     for (;;) {
       std::shared_ptr<BatchState> batch;
       size_t page_idx = 0;

@@ -71,6 +71,21 @@ int main() {
     const double exact = plan::round_link_bytes(shape, 1, {105, 4096, 0, 1 << 30}, 10000);
     check(near(exact - cold, (10000.0 - 4096) * 16896), "exact attention reads the positions past the device's part");
   }
+  {  // a reply of unknown length: a plan is a candidate only where no round of it, at any length, reads more
+    const int begin = 1000, end = 1048576;
+    check(!plan::decode_no_slower(shape, 1, kElastic, {80, 4096, 8, 1022}, begin, end) &&
+              plan::decode_no_slower(shape, 1, kElastic, kElastic, begin, end) &&
+              plan::decode_no_slower(shape, 1, kElastic, {110, 4096, 8, 1022}, begin, end),
+          "fewer experts where they are: every round slower; the same or more experts: none");
+    // Fewer exact positions on the device, the rest through a copy past 8,192: each end reads no more (below 2,048
+    // neither reads a position; at 1M the copy is cheaper than exact attention), between them the positions 2,048 to
+    // 4,096 are read over the link where the plan as it is has them on the device.
+    const plan::PlanPoint exact{105, 4096, 0, 1 << 30}, through_copy{105, 2048, 1, 8192};
+    check(plan::round_link_bytes(shape, 1, through_copy, begin) <= plan::round_link_bytes(shape, 1, exact, begin) &&
+              plan::round_link_bytes(shape, 1, through_copy, end) < plan::round_link_bytes(shape, 1, exact, end) &&
+              !plan::decode_no_slower(shape, 1, exact, through_copy, begin, end),
+          "rounds slower between the ends alone: slower");
+  }
   {  // QSA layers (qsa_bytes of kv_bytes): their positions past the device's part are not read whole each round, the
      // layout's cache reads (qsa_round) are, once the round is past the device's part
     plan::JointShape qsa = shape;
@@ -156,8 +171,22 @@ int main() {
     const plan::RoundSample slow[] = {{120, 20, 0}, {240, 40, 0}, {180, 30, 0}};
     const plan::RoundFit h = plan::fit_rounds(slow, 3);
     check(h.cold > 4 && h.cold <= 6.01, "cold reads at a sixth of the link's rate: about 6 (" + std::to_string(h.cold) + ")");
-    const plan::RoundSample wild[] = {{1e6, 1, 0}};
-    check(plan::fit_rounds(wild, 1).cold == plan::kColdMost, "bounded above");
+    const plan::RoundSample wild[] = {{1e6, 1, 0}, {2e6, 2, 0}};
+    check(plan::fit_rounds(wild, 2).cold == plan::kColdMost, "bounded above");
+    // Rounds at one split read the same priced bytes: their remainder cannot be told from compute, so the reads keep
+    // their prices (Inkling-2-Mini NVFP4 at 4K: 9.0 ms rounds beside 1.2 ms of priced cold reads, the backend's reads
+    // in place within 8% of the copy rate; the ridges made 3.2x of it).
+    const plan::RoundSample one_split[] = {{9.01, 1.22, 0}, {8.52, 1.22, 0}, {8.81, 1.22, 0}};
+    for (int n : {1, 3}) {
+      const plan::RoundFit o = plan::fit_rounds(one_split, n);
+      check(o.cold == 1 && o.other == 1 && o.compute_ms > 7.2 && o.compute_ms < 7.8,
+            "rounds at one split (" + std::to_string(n) + "): the reads at their price, the rest compute (cold " +
+                std::to_string(o.cold) + ", compute " + std::to_string(o.compute_ms) + " ms)");
+    }
+    // ... and rounds at a second split teach it, as before: the reads twice their price.
+    const plan::RoundSample two_splits[] = {{9.0, 1.0, 0}, {11.0, 2.0, 0}, {9.1, 1.0, 0}, {10.9, 2.0, 0}};
+    const plan::RoundFit t = plan::fit_rounds(two_splits, 4);
+    check(t.cold > 1.3, "rounds at two splits teach the cold cost (" + std::to_string(t.cold) + ")");
     // with the cost fitted, fewer experts cost a 4K request's decode six times what the bytes alone say
     plan::LinkModel costly = link;
     costly.cold_cost = 6;

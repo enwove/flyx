@@ -256,6 +256,9 @@ void test_failed_open_and_fallback(const std::filesystem::path& empty_path, cons
   std::error_code ec;
   std::filesystem::rename(fb_path, fb_moved, ec);
   check(!ec, "renaming open MappedFile succeeds so ensure_direct() exercises buffered fallback");
+  // Another file of the same size at the mapped file's path (a checkpoint replaced while the model is loaded): the
+  // reopen by path finds it, and must not read its rows in place of the mapped file's.
+  write_file(fb_path, make_pattern(kSize, 0x0BADF11Eu));
   check(!mf.direct_active(), "MappedFile reports direct_active() == false when DirectFile reopen fails");
 
   std::vector<uint8_t> single(kTail);

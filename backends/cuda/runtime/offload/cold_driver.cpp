@@ -107,6 +107,11 @@ void ColdDriver::take_error(const flyx_seq* seq) {
   throw std::runtime_error(message);
 }
 
+bool ColdDriver::has_error(const flyx_seq* seq) {
+  std::lock_guard lock(error_mu_);
+  return std::any_of(failures_.begin(), failures_.end(), [&](const auto& f) { return f.first == seq; });
+}
+
 bool ColdDriver::wait_ticket(const Visit& v) {
   const std::atomic_ref<uint32_t> word(*const_cast<uint32_t*>(ticket_));
   // A layer's routes come within a few hundred microseconds of the last: spin as the pool's workers do between visits

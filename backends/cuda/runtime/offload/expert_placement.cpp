@@ -221,6 +221,10 @@ void OffloadRuntime::take_cold_error(const flyx_seq* sequence) {
   if (cold_ && cold_->driver) cold_->driver->take_error(sequence);
 }
 
+bool OffloadRuntime::cold_error_pending(const flyx_seq* sequence) {
+  return cold_ && cold_->driver && cold_->driver->has_error(sequence);
+}
+
 void OffloadRuntime::reset_cold_driver(const flyx_seq* sequence) {
   if (!cold_ || !cold_->driver) return;
   std::lock_guard submit(cold_->submit_mutex);

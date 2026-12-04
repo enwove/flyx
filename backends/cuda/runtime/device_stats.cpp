@@ -257,6 +257,27 @@ uint64_t host_pinned_budget() {
   return UINT64_MAX;
 }
 
+uint64_t wddm_budget_reserve(uint64_t free, uint64_t budget, uint64_t used, uint64_t allocator_floor) {
+  if (!budget) return allocator_floor;
+  const uint64_t available = budget - std::min(budget, used);
+  const uint64_t unbudgeted = free - std::min(free, available);
+  return std::max(allocator_floor, unbudgeted + std::min(allocator_floor, free - unbudgeted));
+}
+
+uint64_t wddm_budget_reserve([[maybe_unused]] uint64_t free, uint64_t allocator_floor) {
+#if defined(_WIN32)
+  std::lock_guard<std::mutex> lock(g_nvml_mu);
+  if (!g_adapter_tried && g_has_luid) {
+    g_adapter_tried = true;
+    g_adapter = find_adapter();
+  }
+  DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+  if (g_adapter && SUCCEEDED(g_adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)))
+    return wddm_budget_reserve(free, info.Budget, info.CurrentUsage, allocator_floor);
+#endif
+  return allocator_floor;
+}
+
 namespace {
 
 // Whether the device NVML opened (the CUDA device's bus ID) is the whole card: NVML says it has no MIG

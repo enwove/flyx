@@ -155,6 +155,7 @@
         "FLYX_SIDE_LOOP_MSG": "",
         "FLYX_SIDE_COMPANION": "",
         "FLYX_SIDE_KV": "",
+        "FLYX_WDDM_BUDGET": "",
         "FLYX_LIB": "",
         "PYTHONOPTIMIZE": ""
       },

@@ -9,7 +9,20 @@
 //
 // A lookup round's drafts continue the tokens before it, so the round ahead
 // must have been read when it is launched: while the text just written also
-// appears earlier, one round is in flight instead of two.  A lookup round
+// appears earlier, one round is in flight instead of two.  Only where a lookup
+// round pays (lookup_pays): what the width it would launch (lookup_pick) is
+// expected to give a millisecond (lookup_rate: each draft accepted with the
+// chance lookup rounds have shown, at the width's measured cost) against what
+// the round the controller would launch in its place is expected to give (the
+// drafter's or plain decoding's tokens at its cost).
+// Where the drafter's rounds give more (Qwen4-35B-A3B's MTP on a 16 GB card,
+// its experts partly in host memory: a 16-row lookup round reads more cold
+// experts than an MTP round of 2 to 4 rows), the repeat neither waits for the
+// round ahead nor takes a lookup round.  The chance a draft is accepted is the
+// engine's (SharedTokens::lookup_seen: a reply starts from what the replies
+// before it showed, the first from one miss in 64 drafts), and each reply's
+// first lookup round is taken whatever it says (its probe: a reply that copies
+// its context brings lookup back).  A lookup round
 // that accepts fewer than kLookupWorth drafts cost more than the drafter's
 // round would have (a chance match): lookup then rests for kLookupRest tokens.
 // Nor is a round looked up (of any width) where the controller would run a drafter whose state
@@ -160,6 +173,8 @@ class RoundChooser {
   const RoundCostModel* lookup_costs_ = nullptr;
   double lookup_accept_ = 0.75;  // EMA of accepted / width on lookup rounds
   bool lookup_on_ = false;       // this reply may use lookup rounds
+  bool probed_ = false;          // this reply has taken a lookup round (its probe)
+  SharedTokens* shared_ = nullptr;  // the engine's lookup acceptance (null: each reply's own from the prior)
   // The text just written appears earlier: the next round is to be a lookup
   // round.  Looked at again whenever nothing is in flight (where no round may
   // be looked up, as while a drafter that keeps a state drafts, it is cleared);
@@ -184,6 +199,14 @@ class RoundChooser {
   bool wide_ready() const { return wide_ok_ && full_runs_ >= wide_need_; }
   double lookup_cost(size_t k) const;
   double lookup_rate(size_t k) const;  // expected tokens a millisecond of lookup width k
+  // The lookup width to launch where the proposal fills widths up to max_lookup: the widest narrow one (at most
+  // FLYX_MAX_ROWS - 1 drafts; plans.h given_widths), or a wide one expected to give more tokens a millisecond once
+  // wide rounds are ready (wide_ready).
+  int lookup_pick(int max_lookup) const;
+  // Whether lookup width k is expected to give more tokens a millisecond at `context` than the round the controller
+  // would launch in its place (its drafter's or plain decoding's: their expected tokens at their cost).
+  bool lookup_pays(size_t k, int context) const;
+  bool lookup_due(size_t k, int context) const { return !probed_ || lookup_pays(k, context); }
   // A drafter round that kept almost all of a long chain (at least kRunWidth drafts, all but one accepted): the next
   // round of that drafter goes one width wider (a DFlash2 block of 8 drafting 15: basalt's wide block after a window
   // that kept most of a block).  Its drafts past the chain are accepted far more often after such a round than on
