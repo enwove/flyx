@@ -75,12 +75,18 @@ Unlike the Inkling-2 and Flash-Next tables, this one weighs as a single corpus
 prompt: the generator divides each count by the corpus' 23 prompts, rounded to
 nearest (76,129 counts in all, 152,258 slots at two slots a count). At the
 whole corpus' weight (3,505,152 slots) the table outweighed about 30 requests'
-routes. On an RTX 5070 Ti 16 GB (Windows), UD-IQ4_XS at the default split, six code
-requests in a row then kept the corpus' placement: their hit rate stayed at 68
-to 80% where a local profile alone reached 86 to 92% from the second request,
-and they decoded 9.1% slower than without the table. The first request's
-ranking does not depend on the table's scale. Dividing moves 3.4 experts a
-layer on average (at most 8) across the boundary of the 148 most routed.
+routes. On an RTX 5070 Ti 16 GB (Windows), UD-IQ4_XS at the default split,
+six code requests in a row then kept the corpus' placement: their hit rate
+stayed at 68 to 80% where a local profile alone reached 86 to 92% from the
+second request, and they decoded 9.1% slower than without the table. The first
+request's ranking does not depend on the table's scale. Dividing moves 3.4
+experts a layer on average (at most 8) across the boundary of the 148 most
+routed. On an RTX 5090 at 128 resident experts a layer (UD-IQ4_XS, MTP, six
+prompts from `bench/prompts/chat_short.jsonl` and from `code_short.jsonl`, three
+runs each), the divided table decoded the first request 9.2% (chat) and 9.3%
+(code) faster than no table, and the six requests 5.2% faster and 0.2% slower.
+The undivided table gave +9.6% and +7.7% on the first request, but -0.2% and
+-15.0% over the six.
 
 The 41 routers (`ffn_gate_inp.weight`, F32) are byte-identical in unsloth's
 UD-IQ4_XS, UD-Q4_K_XL and UD-Q5_K_XL files, so this one table covers all three.
