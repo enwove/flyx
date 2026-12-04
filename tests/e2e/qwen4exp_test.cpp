@@ -1687,8 +1687,9 @@ void test_qwen4_passes(const std::string& dir, const std::string& backend, bool 
 }
 
 // Prompt passes of more than two n-gram chunks (kPleStage rows each): read from the file (disk, hybrid), their rows go
-// through the side stream's two staging buffers with two chunks' reads in flight.  The same last logits, bit for bit,
-// as from the table on the device, for each way of passing the prompt (passes that split chunks too).
+// through the side stream's two staging buffers in turn, each chunk read while the one before it decodes.  The same
+// last logits, bit for bit, as from the table on the device, for each way of passing the prompt (passes that split
+// chunks too).
 void test_ple_long_passes(const std::string& dir, bool fused) {
   const std::string file = dir + "/qwen4exp_parent.gguf";
   std::vector<int32_t> prompt(320);
