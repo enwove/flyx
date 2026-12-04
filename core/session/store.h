@@ -70,6 +70,15 @@ class HostBuffer {
   uint64_t cap_ = 0;
 };
 
+// Whether a restore point at `pos` serves a prompt of n tokens, where `in_pass` says an aligned backend kept it inside
+// a prefill pass of more than a round's rows (checkpoint(): the multiple of the alignment the pass crossed, short of
+// its end).  Only where more than a round's rows follow it: the rows after it were that pass's, and a restart of a
+// round's rows or fewer computes them as a round (numerics.md: K), so the same prompt again would not give what it
+// gave.
+inline bool kept_state_serves(bool in_pass, size_t pos, size_t n) {
+  return !in_pass || n <= pos || n - pos > FLYX_MAX_ROWS;
+}
+
 class SnapshotStore {
  public:
   // budget 0 and no disk tier: the store keeps nothing.  piece_bytes: kPieceBytes (tests: smaller, 4096 at least).
@@ -135,6 +144,7 @@ class SnapshotStore {
     size_t children = 0;  // only leaves can be evicted
     bool staging_only = false;  // decoded rows an eligible descendant can use, never themselves a prefill checkpoint
     bool has_head = false;      // snapshot holds the prompt-end pre-head hidden vector for replay_head
+    bool in_pass = false;       // kept inside a longer prefill pass (kept_state_serves)
     std::shared_ptr<Spill> range_write;  // captures own their buffers until the writer finishes
     // The pieces as the backend reads and writes them.
     flyx_host_pieces view() const {
@@ -148,13 +158,14 @@ class SnapshotStore {
     uint64_t* disk_tip = nullptr;
     bool staging_only = false;
     bool has_head = false;
+    bool in_pass = false;
     const Entry* restore = nullptr;
     const std::vector<interfaces::MediaSpan>* media = nullptr;
   };
   // Keeps checkpoint `slot` of `seq`, which holds `prefix`, of the
-  // conversation `opts.history`.  A snapshot of the same tokens is replaced; the
-  // least recently used go while the budget is short.  False (and *why) when
-  // it cannot be kept; *opts.on_disk: it went straight to disk (larger than the budget).
+  // conversation `opts.history`.  A snapshot of the same tokens is replaced (one kept inside a longer pass, either of
+  // them, stays marked so: kept_state_serves); the least recently used go while the budget is short.  False (and
+  // *why) when it cannot be kept; *opts.on_disk: it went straight to disk (larger than the budget).
   // A session passes its last disk capture in opts.disk_tip. After a rewind it must truncate that lineage to the
   // position it actually retained. Identical tokens in another execution do not establish identical KV bytes.
   uint64_t ancestor(uint64_t tip, size_t retained) const;
@@ -165,7 +176,8 @@ class SnapshotStore {
     return put(api, seq, slot, prefix, why, PutOptions{});
   }
   // The snapshot holding the most tokens of `prompt`: more than `floor` and at
-  // most `limit` of them (and holding a prompt-end pre-head vector when `require_head`).  Null: none.
+  // most `limit` of them (and holding a prompt-end pre-head vector when `require_head`), one that serves the prompt
+  // (kept_state_serves).  Null: none.
   const Entry* find(const std::vector<int32_t>& prompt, size_t limit, size_t floor,
                     const std::vector<interfaces::MediaSpan>* media = nullptr, bool require_head = false);
   // The stored conversation whose history `text` continues furthest (the whole

@@ -373,6 +373,8 @@ bool Session::restart_serves(int pos, size_t n, const FreshPasses& fresh) const 
 void Session::prefilled(int from, int to) {
   // A pass of a round's rows or fewer moves it on only where every pass is one (a fresh prefill's too).
   if (canon_ == from && (to - from > FLYX_MAX_ROWS || e_->prefill_chunk() <= FLYX_MAX_ROWS)) canon_ = to;
+  pass_from_ = from;
+  pass_to_ = to;
 }
 
 void Session::restored(int c) {
@@ -473,13 +475,24 @@ bool Session::take_checkpoint(const std::vector<int32_t>& prompt, int pos, bool 
     for (auto& c : ck_) c.system = false;
   const bool has_head = anchor != Anchor::Staging && api->replay_head != nullptr && at > 0 &&
                         api->replay_head(e_->prefill_plan(), seq_, nullptr) == at;
+  // An aligned backend's state at a multiple of its alignment that the last pass, of more than a round's rows, ran on
+  // past (checkpoint()): the rows after it took that pass's bits, which a restart of a round's rows or fewer from it
+  // does not give (kept_state_serves).  The same state where a pass ended (the same bits, numerics.md: K) is marked so
+  // too, here and in the store, whichever came first.
+  bool in_pass = at < pos && pos == pass_to_ && pass_from_ < at && pass_to_ - pass_from_ > FLYX_MAX_ROWS;
+  for (const auto& c : ck_)
+    in_pass = in_pass || (c.valid && c.in_pass && c.prefix.size() == size_t(at) &&
+                          std::equal(c.prefix.begin(), c.prefix.end(), prompt.begin()));
   ck_[slot] = {true, {prompt.begin(), prompt.begin() + at}, vision::slice_media_prefix(pm, size_t(at)),
-               ++ck_clock_, keep, anchor == Anchor::System, has_head, tail_from, std::min(canon_, at)};
+               ++ck_clock_, keep, anchor == Anchor::System, has_head, tail_from, std::min(canon_, at), in_pass};
+  if (in_pass)
+    for (auto& c : ck_)
+      if (c.valid && c.prefix == ck_[slot].prefix) c.in_pass = true;
   if (anchor != Anchor::None && disk_cache() && at > 0) {
     std::string why;
     store_->put(api, seq_, slot, ck_[slot].prefix, &why,
                 {.disk_tip = &disk_tip_, .staging_only = anchor == Anchor::Staging, .has_head = has_head,
-                 .media = &ck_[slot].media});
+                 .in_pass = in_pass, .media = &ck_[slot].media});
   } else if (share) {
     share_checkpoint(slot, true);
   }
@@ -532,7 +545,8 @@ void Session::share_checkpoint(int slot, bool spare_only, const SnapshotStore::E
   if (spare_only && (e_->api()->snapshot_bytes(seq_, slot, 0, &bytes) != 0 ||
                      !store_->fits_without_eviction(bytes))) return;
   std::string why;
-  store_->put(e_->api(), seq_, slot, prefix, &why, {.has_head = has_head, .restore = restore, .media = &media});
+  store_->put(e_->api(), seq_, slot, prefix, &why,
+              {.has_head = has_head, .in_pass = ck_[slot].in_pass, .restore = restore, .media = &media});
 }
 
 int Session::save_to(SnapshotStore& store, std::string* why, const SnapshotStore::Entry* restore) {
@@ -568,7 +582,7 @@ int Session::save_to(SnapshotStore& store, std::string* why, const SnapshotStore
     uint64_t tip = current_tip ? store.ancestor(current_tip, ck_[c].prefix.size()) : 0;
     const bool ok = store.put(e_->api(), seq_, c, ck_[c].prefix, &w,
                               {.history = history, .on_disk = &on_disk, .disk_tip = &tip, .has_head = ck_[c].has_head,
-                               .restore = restore, .media = &ck_[c].media});
+                               .in_pass = ck_[c].in_pass, .restore = restore, .media = &ck_[c].media});
     if (ok && (c == newest || !current_tip)) current_tip = tip;
     if (ok) longest = std::max(longest, static_cast<int>(ck_[c].prefix.size()));
     *why += (why->empty() ? "" : "; ") + (ok ? "kept " + std::to_string(ck_[c].prefix.size()) + " tokens " +
@@ -650,6 +664,7 @@ std::pair<int, int> Session::checkpoint_for(const std::vector<int32_t>& prompt, 
     const auto& ck = ck_[c];
     const int pos = static_cast<int>(ck.prefix.size());
     if (!ck.valid || pos <= 0 || (require_head && !ck.has_head) || pos > limit || pos < best_pos ||
+        !kept_state_serves(ck.in_pass, size_t(pos), prompt.size()) ||
         !tail_serves(ck.tail_from, pos, prompt.size(), fresh.last) ||
         (restart && !restart_serves(pos, prompt.size(), fresh)))
       continue;

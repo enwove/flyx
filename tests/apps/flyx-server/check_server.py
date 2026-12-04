@@ -505,8 +505,8 @@ def responses_checks(cl: Client, model: str):
 
 
 def concurrent_checks(cl: Client, model: str):
-    """Two requests at once take turns on the GPU: the one sent later does not wait for
-    the other to end, and each gets the reply it gets alone."""
+    """Two requests at once take turns on the GPU: where two full-context sessions fit in its memory, the one sent
+    later does not wait for the other to end; and each gets the reply it gets alone."""
     print("two requests at once")
 
     def body(prompt, n):
@@ -533,8 +533,12 @@ def concurrent_checks(cl: Client, model: str):
             started.set()
         out.update(text=text, end=time.time())
 
+    # Two requests run at once where both sessions fit in memory beside each other.  max_sessions is only the ceiling
+    # on resident sessions (8 by default, whatever the memory: docs/monitor.md); full_context_sessions is how many of
+    # the longest fit at load, so two of any length fit where it is 2 or more.  With one, a second session fits only
+    # where the first leaves room for it (Qwen4-35B-A3B on 16 GB at its 1M context leaves none): either way is right.
     st, t = cl.get("/v1/telemetry")
-    sessions = t["model"].get("max_sessions", 0) if st == 200 else 0
+    sessions = t["model"].get("full_context_sessions", 0) if st == 200 else 0
     alone_short, alone_long, short, long = {}, {}, {}, {}
     run(short_body, alone_short)
     run(long_body, alone_long)
@@ -556,8 +560,9 @@ def concurrent_checks(cl: Client, model: str):
               "the request sent later ends first: it did not wait for the long one",
               f"short {short.get('error')}, long {long.get('error')}")
         check(together == 2, "telemetry counts two running requests", str(together))
-    else:  # one session fits in this GPU's memory (the server says so at start): the two take turns whole
-        print(f"  skip the request sent later ends first, two running requests: {sessions} session in GPU memory")
+    else:  # one full-context session fits (the server says so at start): the two may take turns whole
+        print(f"  skip the request sent later ends first, two running requests: {sessions} full-context session "
+              f"in memory, {together} request at most ran at once")
     check(bool(alone_short.get("text")) and short.get("text") == alone_short.get("text") and
           len(alone_long.get("text", "")) > 500 and long.get("text") == alone_long.get("text"),
           "each gets the reply it gets alone",
@@ -748,8 +753,11 @@ def model_panel_checks(cl: Client, model: str):
           json.dumps(c)[:200])
     if st != 200:
         return
+    # Where the cache is and which setting put it there (core/hub/hub.h: resolve_cache_dir).
+    check(c.get("cache_from") in ("HF_HUB_CACHE", "HF_HOME", "XDG_CACHE_HOME", "default"),
+          "GET /v1/hub/cached: the setting the cache's folder comes from", json.dumps(c.get("cache_from")))
     fields = {"name", "kind", "source", "repo", "quant", "file", "path", "size", "modified", "revision", "current", "mtp"}
-    check(c.get("cache_from") in ("HF_HUB_CACHE", "HF_HOME", "default") and isinstance(c.get("dirs"), list) and
+    check(isinstance(c.get("dirs"), list) and
           all(fields <= set(m) and m["kind"] in ("gguf", "flyx", "drafter", "mmproj") and m["source"] in ("hub", "dir") and
               m["mtp"] in ("in-file", "in-repo", None) for m in c["models"]),
           "GET /v1/hub/cached: every field of every model", json.dumps(c["models"][:2])[:300])
