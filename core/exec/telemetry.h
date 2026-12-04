@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <deque>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -60,10 +61,7 @@ struct ModelInfo {
   int max_ctx = 0, max_sessions = 0, full_context_sessions = 0;
   uint64_t ledger_budget = 0;     // device bytes the engine may use (0 = unknown)
   uint64_t device_reserve = 0;    // effective device VRAM reserve held back outside the ledger
-  // Host memory the model holds that a switch to another gives back: its offloaded weights (Engine::host_weight_bytes)
-  // and its sessions' host leases; and the load's measured host keep profile (what the next load's room reads).
-  uint64_t host_held = 0;
-  plan::HostKeepProfile host_keep_profile;
+  plan::HostKeepProfile host_keep_profile;  // the load's measured host keep profile (what the next load's room reads)
   double load_s = 0;
   std::vector<LoadAdjustment> load_adjustments;
   // Where memory cut the context under the one wanted (Engine::budget): which memory, the context wanted, whether
@@ -105,6 +103,9 @@ struct TelemetrySnapshot {
   ModelInfo model;
   uint64_t ledger_used = 0;       // device bytes leased (weights, workspace, sessions)
   uint64_t host_mapped = 0;       // host bytes the sessions' K/V hold mapped for the device only (Engine)
+  // Host memory the model holds now that a switch to another gives back: its offloaded weights
+  // (Engine::host_weight_bytes) and its sessions' host leases (Engine::host_in_use, which grow as sessions are made).
+  uint64_t host_held = 0;
   struct Slot {
     int id = 0, tokens = 0, capacity = 0;
     uint64_t device_bytes = 0, host_bytes = 0;
@@ -135,13 +136,24 @@ struct TelemetrySnapshot {
 // The names of FLYX_CLOCK_* bits ("power cap, thermal"); "" when none is set.
 std::string clock_limit_names(uint32_t bits);
 
+// What a switch to another model gives back of the one a snapshot shows, as the next load's room counts it: the GPU's
+// ledger budget for a model and the host memory it holds now.  None while no model is loaded: a keep-alive unload
+// gave its memory back already, which the free memory counts (the room is read as with no model served).
+struct SwitchRelease {
+  std::string device;
+  uint64_t gpu_budget = 0, host_held = 0;
+  plan::HostKeepProfile host_keep_profile;
+};
+std::optional<SwitchRelease> switch_release(const TelemetrySnapshot& t);
+
 class Telemetry {
  public:
   Telemetry();
   void loading();
-  void loaded(const ModelInfo& m, uint64_t ledger_used);
+  void loaded(const ModelInfo& m, uint64_t ledger_used, uint64_t host_held);
   void unloaded();
-  void memory(uint64_t ledger_used, uint64_t host_mapped, std::vector<TelemetrySnapshot::Slot> sessions);
+  void memory(uint64_t ledger_used, uint64_t host_mapped, uint64_t host_held,
+              std::vector<TelemetrySnapshot::Slot> sessions);
   // A request starts running; the id names it in the calls below.
   int start(const std::string& label, int session, int prompt_tokens, int max_new_tokens, std::string response_id = {});
   // Prompt tokens submitted so far (the first call: those reused, nothing submitted yet).

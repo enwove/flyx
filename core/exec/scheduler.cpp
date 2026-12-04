@@ -304,7 +304,7 @@ void Scheduler::reserve_session() {
               gb(s->bytes().device).c_str(), gb(s->bytes().host).c_str(), os::now_ms() - t0, wanted.layout.max_ctx,
               gb(wanted.size.device).c_str(), gb(wanted.size.host).c_str());
   }
-  telemetry_->memory(engine_->ledger().used(), engine_->host_mapped_in_use(), session_slots(*prefix_cache_));
+  publish_memory(session_slots(*prefix_cache_));
 }
 
 void Scheduler::publish_model() {
@@ -329,7 +329,6 @@ void Scheduler::publish_model() {
   m.full_context_sessions = std::min(max_sessions_, engine_->sessions_that_fit());
   m.ledger_budget = engine_->ledger().budget();
   m.device_reserve = engine_->budget().device_reserve;
-  m.host_held = engine_->host_weight_bytes() + engine_->host_in_use();
   m.host_keep_profile = engine_->host_keep_profile();
   m.load_s = load_s_;
   m.load_adjustments = engine_->load_adjustments();
@@ -341,7 +340,13 @@ void Scheduler::publish_model() {
   m.host_budget = engine_->host_budget();
   m.ctx_need_more = engine_->budget().ctx_need_more;
   m.held = engine_->budget().held;
-  telemetry_->loaded(m, engine_->ledger().used());
+  telemetry_->loaded(m, engine_->ledger().used(), host_held());
+}
+
+uint64_t Scheduler::host_held() const { return engine_->host_weight_bytes() + engine_->host_in_use(); }
+
+void Scheduler::publish_memory(std::vector<TelemetrySnapshot::Slot> sessions) {
+  telemetry_->memory(engine_->ledger().used(), engine_->host_mapped_in_use(), host_held(), std::move(sessions));
 }
 
 void Scheduler::unload() {
@@ -576,7 +581,7 @@ void Scheduler::loop() {
             idle > opt_.idle_unload_ms) {
           const uint64_t before = engine_->ledger().used();
           prefix_cache_->clear();
-          telemetry_->memory(engine_->ledger().used(), engine_->host_mapped_in_use(), {});
+          publish_memory({});
           log::info("flyx: idle for %d s: sessions freed (%s)", opt_.idle_unload_ms / 1000,
                     gb(before - engine_->ledger().used()).c_str());
         }
@@ -797,7 +802,7 @@ Scheduler::Start Scheduler::start(const std::shared_ptr<Job>& job, std::unique_p
   }
   Session* s = prefix_cache_->acquire(plan, gen.prompt, gen.media_spans, &choice, &err);
   if (!s) {
-    telemetry_->memory(engine_->ledger().used(), engine_->host_mapped_in_use(), session_slots(*prefix_cache_));
+    publish_memory(session_slots(*prefix_cache_));
     if (choice.busy || choice.pressure) {
       job->pending_ = std::make_unique<Job::Pending>(Job::Pending{std::move(r->prepared), plan});
       if (choice.pressure) {
@@ -837,7 +842,7 @@ Scheduler::Start Scheduler::start(const std::shared_ptr<Job>& job, std::unique_p
   const int id = r->telemetry_id = telemetry_->start(in.label, r->rec.session, r->rec.prompt_tokens, gen.max_new_tokens,
                                                     in.response_id);
   // The session taken holds its device memory from now: monitors count it as flyx's, not another program's.
-  telemetry_->memory(engine_->ledger().used(), engine_->host_mapped_in_use(), session_slots(*prefix_cache_));
+  publish_memory(session_slots(*prefix_cache_));
   gen.on_prefill = [this, id, job, first = true](int done, int total) mutable {
     if (first) {
       job->prompt_ready(total, done);  // the first progress update counts the tokens the session reused
@@ -932,7 +937,7 @@ void Scheduler::finish(Running& r) {
   if (r.gen->failed()) {
     log::error("flyx: %s failed: %s", in.label.c_str(), r.gen->error().c_str());
     failed(r, r.gen->error());
-    telemetry_->memory(engine_->ledger().used(), engine_->host_mapped_in_use(), session_slots(*prefix_cache_));
+    publish_memory(session_slots(*prefix_cache_));
     return;
   }
   const GenerateResult& res = r.gen->result();
@@ -982,7 +987,7 @@ void Scheduler::finish(Running& r) {
   rec.plan_note = res.plan_note;
   telemetry_->finish(r.telemetry_id, rec);
   if (opt_.on_finished) opt_.on_finished(rec);
-  telemetry_->memory(engine_->ledger().used(), engine_->host_mapped_in_use(), session_slots(*prefix_cache_));
+  publish_memory(session_slots(*prefix_cache_));
   JobEvent done{};
   done.kind = JobEvent::kDone;
   done.result = res;
