@@ -4217,6 +4217,80 @@ void test_inkling2_moe() {
       cudaFree(const_cast<uint8_t*>(wdn.blk.data));
       cudaFree(const_cast<uint16_t*>(wdn.blk.scales));
     }
+    // Down projections of 256-value blocks over many spans, as Qwen4-35B-A3B UD-Q4_K_XL's (Q5_K and Q6_K, I = 512):
+    // K = I = 2304, nine whole spans (the gate|up cases above keep an IQ4_NL down: their I = 1152 ends in half a
+    // span).  A pass of 19 rows against float64 on the pairs' 8-bit inputs and against the 16-row kernel (moe_mmq=0),
+    // the same bits again; a round of one row and of 8 keeps the rounds' bits, moe_mmq on or off.
+    {
+      constexpr int ID = 2304, HD = 512;
+      Vec ad = randv(size_t(RM) * KM * ID, 0.5);
+      float* d_ad = up(ad);
+      MoeScratch sd = sm;
+      sd.down_buf = dev<float>(size_t(RM) * KM * HD);
+      sd.stage_elems = size_t(RM) * KM * ID;
+      const size_t da = (sd.stage_elems + 255) / 256 * 256;
+      const size_t dd = (((sd.stage_elems + 31) / 32) * sizeof(float) + 255) / 256 * 256;
+      const size_t ds = (((sd.stage_elems + 15) / 16) * sizeof(float) + 255) / 256 * 256;
+      uint8_t* dbuf = dev<uint8_t>(std::max(sd.stage_elems * sizeof(bf16), da + dd + ds));
+      sd.q8_a = reinterpret_cast<int8_t*>(dbuf);
+      sd.q8_d = reinterpret_cast<float*>(dbuf + da);
+      sd.q8_s = reinterpret_cast<float*>(dbuf + da + dd);
+      sd.bf16_a = reinterpret_cast<bf16*>(dbuf);
+      float* d_yd = dev<float>(size_t(RM) * HD);
+      for (int down_dt : {FLYX_DT_GGML_Q5_K, FLYX_DT_GGML_Q6_K}) {
+        const BlockType& dbt = block_type(down_dt);
+        std::vector<uint8_t> draw = random_blocks(dbt, size_t(EM) * HD * (ID / flyx_block_values(down_dt)));
+        ExpertMat wdn{};
+        wdn.n_experts = EM;
+        wdn.N = HD;
+        wdn.blk = up_blocks(down_dt, draw, EM * HD);
+        wdn.blk.q8 = true;
+        const std::string at = std::string("moe multispan down 2304x512 ") + dbt.name;
+        auto run_down = [&](int r0, int rows) {
+          moe_down(d_ad + size_t(r0) * KM * ID, ID, wdn, deim + size_t(r0) * KM, dewm + size_t(r0) * KM, rows, KM, HD,
+                   ID, d_yd, HD, false, &sd, TL);
+          return down(d_yd, size_t(rows) * HD);
+        };
+        const Vec y_mmq = run_down(0, RM);
+        expect_bits(at + " moe_mmq again", run_down(0, RM), y_mmq);
+        const KernelOptions* entry_opts = TL.opt;
+        KernelOptions legacy_opts = opts(TL);
+        legacy_opts.moe_mmq = false;
+        TL.opt = &legacy_opts;
+        const Vec y_rounds = run_down(0, RM);
+        TL.opt = entry_opts;
+        Vec dn_f64(size_t(EM) * HD * ID), dn(static_cast<size_t>(HD)), want(size_t(RM) * HD, 0.0);
+        for (size_t idx = 0; idx < dn_f64.size(); ++idx) dn_f64[idx] = ops::ggml::value(down_dt, draw.data(), idx);
+        for (int r = 0; r < RM; ++r)
+          for (int k = 0; k < KM; ++k) {
+            const size_t pair = size_t(r) * KM + k;
+            Vec a(ad.begin() + ptrdiff_t(pair) * ID, ad.begin() + ptrdiff_t(pair + 1) * ID);
+            round_q8_inplace(a.data(), ID);
+            ops::linear_expert_f64(a.data(), ID, dn_f64.data(), eim[pair], HD, dn.data());
+            for (int c = 0; c < HD; ++c) want[size_t(r) * HD + c] += ewm[pair] * dn[size_t(c)];
+          }
+        expect(at + " moe_mmq against float64", y_mmq, want, 5e-5);
+        expect(at + " moe_mmq=0 against float64", y_rounds, want, 5e-5);
+        expect(at + " moe_mmq vs moe_mmq=0", y_mmq, y_rounds, 5e-5);
+        for (const KernelOptions* o : {entry_opts, static_cast<const KernelOptions*>(&legacy_opts)}) {
+          TL.opt = o;
+          const std::string which = o == entry_opts ? " (moe_mmq)" : " (moe_mmq=0)";
+          const int rr = 11;
+          expect_bits(at + " R=1 == R=19's rounds" + which, run_down(rr, 1),
+                      Vec(y_rounds.begin() + ptrdiff_t(rr) * HD, y_rounds.begin() + ptrdiff_t(rr + 1) * HD));
+          const Vec y8 = run_down(8, 8);
+          expect_bits(at + " R=8 == R=19's rounds" + which, y8,
+                      Vec(y_rounds.begin() + ptrdiff_t(8) * HD, y_rounds.begin() + ptrdiff_t(16) * HD));
+        }
+        TL.opt = entry_opts;
+        cudaFree(const_cast<uint8_t*>(wdn.blk.data));
+        cudaFree(const_cast<uint16_t*>(wdn.blk.scales));
+      }
+      cudaFree(d_ad);
+      cudaFree(d_yd);
+      cudaFree(dbuf);
+      cudaFree(sd.down_buf);
+    }
     cudaFree(dxm);
     cudaFree(deim);
     cudaFree(dewm);
