@@ -834,7 +834,7 @@ bool prefill_vmm_resize(flyx_bmodel* m, size_t bytes, size_t* fresh) {
     access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
     // Kept pieces back first (a pool's: not zeroed), then new ones; refused part way, the slab as it was.
     std::vector<unsigned long long> made;
-    size_t reused = 0, mapped = have;
+    size_t reused = 0, mapped = have, first_new = 0;
     auto undo = [&] {
       for (size_t i = have; i < mapped; ++i) v.unmap(va + i * g, g);
       for (unsigned long long h : made) v.release(CUmemGenericAllocationHandle(h));
@@ -860,6 +860,15 @@ bool prefill_vmm_resize(flyx_bmodel* m, size_t bytes, size_t* fresh) {
       }
       if (v.set_access(va + have * g, (want - have) * g, &access, 1) != CUDA_SUCCESS)
         throw std::runtime_error("prefill buffers: granting access to a wider slab");
+      // The new pieces zeroed before the slab takes them: refused, they go back with the rest (undo), where zeroed
+      // after, they stayed mapped past prefill_va_bytes, which prefill_vmm_free unmaps to.
+      first_new = (have + reused) * g;
+      if (total > first_new) {
+        const int fault = g_prefill_zero_fault.exchange(0, std::memory_order_relaxed);
+        ck(fault ? cudaError_t(fault)
+                 : cudaMemset(reinterpret_cast<void*>(va + first_new), 0, total - first_new),
+           "cudaMemset(wider prefill slab)");
+      }
     } catch (...) {
       undo();
       throw;
@@ -867,9 +876,7 @@ bool prefill_vmm_resize(flyx_bmodel* m, size_t bytes, size_t* fresh) {
     for (size_t i = 0; i < reused; ++i) slab->handles.push_back(slab->kept[i]);
     slab->kept.erase(slab->kept.begin(), slab->kept.begin() + std::ptrdiff_t(reused));
     slab->handles.insert(slab->handles.end(), made.begin(), made.end());
-    const size_t first_new = (have + reused) * g;
     if (fresh) *fresh = first_new;
-    if (total > first_new) CK(cudaMemset(reinterpret_cast<void*>(va + first_new), 0, total - first_new));
   }
   slab->bytes = total;
   m->prefill_va_bytes = total;

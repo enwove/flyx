@@ -821,6 +821,8 @@ bool vmm_supported();
 // The physical piece size DeviceArena maps when VMM is active (0 when VMM is off and alloc() uses cudaMalloc).
 size_t weight_arena_piece();
 bool expert_pages_supported();
+// Tests: how long a probe refused for want of host memory stands before a call probes again (ms; 5,000 by default).
+void expert_pages_retry_for_test(int ms);
 // Why expert pages are not supported here (empty where they are): the driver's VMM missing, turned off in this process
 // by a refusal of device pieces, or host-backed pages refused.
 std::string expert_pages_refusal();

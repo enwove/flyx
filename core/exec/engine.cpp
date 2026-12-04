@@ -2415,14 +2415,20 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     interfaces::DraftWeightsMode dw;
   };
   std::optional<StartState> start;
+  // Plain decoding's own cold-expert arithmetic, as this load knows it: its own load's (the probe's), else the
+  // target-only QSA load's, else the estimate's.
+  auto plain_cpu_known = [&] {
+    return probe_split           ? plain_loaded_cpu
+           : plain_probe_experts ? plain_probe_experts->cpu_arithmetic
+                                 : plain_experts && plain_experts->cpu_arithmetic;
+  };
+  // Where plain decoding's arithmetic is the CPU's, the GPU's bits beside the drafter give other tokens than plain
+  // decoding with the same options (Gate 4): the load fails naming a split instead, or takes the file's next drafter.
+  auto mapped_path_refused = [&] {
+    return cold_path_auto && !cold_path_mapped && drafter_named && start && plain_cpu_known();
+  };
   auto take_mapped_path = [&](const std::string& why) {
-    // Plain decoding's own cold-expert arithmetic, as this load knows it: its own load's (the probe's), else the
-    // target-only QSA load's, else the estimate's.  Where that is the CPU's, the GPU's bits beside the drafter give
-    // other tokens than plain decoding with the same options (Gate 4): the load fails naming a split instead.
-    const bool plain_cpu = probe_split           ? plain_loaded_cpu
-                           : plain_probe_experts ? plain_probe_experts->cpu_arithmetic
-                                                 : plain_experts && plain_experts->cpu_arithmetic;
-    if (!cold_path_auto || cold_path_mapped || !drafter_named || !start || plain_cpu) return false;
+    if (!cold_path_auto || cold_path_mapped || !drafter_named || !start || plain_cpu_known()) return false;
     cold_path_mapped = true;
     if (probe == Probe::plain && drafter_model) model_ = std::move(drafter_model);
     resident_experts = start->resident_experts;
@@ -3151,6 +3157,21 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   start = StartState{resident_experts, resident_layers, prefill_cap_, ple_placement, vdev, opt_.vision_device,
                      load_adjustments_, cur_dw};
   std::string fast_fail_err;
+  // The drafter is the load's: no other is tried.  A kept MTP (mtp_kept) is a list of one, none after it.
+  bool settled = !(recommended || mtp_kept) || !opt_.elastic_load;
+  // Where the estimate already puts plain decoding's split on the CPU's arithmetic (or the target-only QSA load did)
+  // and leaves it no room beside a drafter the load chose (a kept MTP, a file's list), no split keeps the drafter's
+  // tokens plain decoding's and the mapped path is refused (mapped_path_refused): the load takes the file's next
+  // drafter at once (the loop's fast failure; none after a kept MTP), without uploading the weights for plain
+  // decoding's own load and the drafter's probe, which would end there too.  A drafter the caller named keeps the
+  // probes: they find the split its refusal names (--gpu-experts N), one both loads take, which an estimate cannot.
+  auto drop_by_estimate = [&] {
+    if (settled || probe != Probe::none || !mapped_path_refused()) return false;
+    fast_fail_err = "no room beside the drafter for plain decoding's split, " +
+                    split_name(plain_experts ? plain_experts->experts : -1) +
+                    " by the load's estimate, whose cold experts take the CPU's arithmetic";
+    return true;
+  };
   auto fit_before_open = [&] {
     fit_ctx = joint_ctx;
     fast_fail_err.clear();
@@ -3182,6 +3203,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             if (kept_split_for_drafter && plain_experts &&
                 take_mapped_path(split_name(plain_experts->experts) + " by the load's estimate, which leaves it no room"))
               continue;
+            if (kept_split_for_drafter && plain_experts && drop_by_estimate()) return;
             // Neither stepping down optional components nor offloading weights fits fit_ctx.  Where the backend's
             // session estimate scales with context (e.g., GPU-resident K/V on QSA models), find the longest context
             // that fits at the minimum host-feasible GPU weights: fail fast on an explicit --ctx N naming that max,
@@ -3807,8 +3829,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   std::vector<Drafted> drafted;  // the loads made so far, one per drafter of the list
   size_t next_drafter = 0;
   std::unique_ptr<interfaces::Model> next_model;  // later_drafters[next_drafter]'s, opened ahead (next_opens)
-  // The drafter is the load's: no other is tried.  A kept MTP (mtp_kept) is a list of one, none after it.
-  bool settled = !(recommended || mtp_kept) || !opt_.elastic_load;
+  // settled (above): the drafter is the load's, no other tried.
   bool restoring = false;  // the list tried: the best loaded is loading again
   auto tear_down = [&] {
     plans_.free(api_);
@@ -4012,10 +4033,12 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         if (fit_experts && !plain_probe_experts && probe == Probe::none && guards_spec_experts() && plain_experts &&
             !matches_plain_experts(est, experts)) {
           // An estimated split can disagree with the allocator. Keep the diagnostic probe that finds a split
-          // the caller can explicitly give both loads, without accepting an automatic mismatch.
+          // the caller can explicitly give both loads, without accepting an automatic mismatch, except where plain
+          // decoding's split is the CPU's by the estimate, the mapped path is refused and the drafter is the load's
+          // choice: it goes at once (drop_by_estimate).
           if (experts != plain_experts->experts) {
             kept_split_for_drafter = true;
-            if (begin_plain_probe()) continue;
+            if (drop_by_estimate() || begin_plain_probe()) continue;
           }
           if (restart_mapped(split_name(plain_experts->experts) + ", whose arithmetic the retained placement changes"))
             continue;
@@ -4061,7 +4084,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     }
     t[5] = os::now_ms();
     opened = ok;
-    if (ok && (expert_fit || plain_probe_experts) && api_->plan_apply) {
+    // The arithmetic bind applied, where it can differ from the estimate's: plain decoding's own load's (Probe::plain)
+    // is the one the drafter's tokens must keep.
+    if (ok && (expert_fit || plain_probe_experts || probe == Probe::plain) && api_->plan_apply) {
       flyx_cold_state actual{};
       if (api_->plan_apply(bm_, nullptr, &actual) == 0 && actual.expert_arithmetic != FLYX_EXPERT_ARITHMETIC_UNKNOWN) {
         const bool cpu = actual.expert_arithmetic == FLYX_EXPERT_ARITHMETIC_SPLIT_DEPENDENT;

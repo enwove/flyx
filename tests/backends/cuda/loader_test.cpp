@@ -1470,6 +1470,40 @@ void prefill_slab_zero_refused() {
            std::to_string(after >> 20) + " MiB, " + std::to_string(tries) + " slabs of " +
            std::to_string(bytes >> 20) + " MiB)")
               .c_str());
+
+  // A slab widened (prefill_vmm_resize) whose new pieces' zeroing the device refuses: the slab as it was, the new
+  // pieces unmapped and released.  Before, they were the slab's before the zeroing, mapped past prefill_va_bytes,
+  // which prefill_vmm_free unmaps to: the next widening found them there (no throw), and the slab's free left them
+  // mapped.
+  flyx_bmodel wide;
+  CK(cudaDeviceSynchronize());
+  CK(cudaMemGetInfo(&before, &total));
+  require(prefill_vmm_alloc(&wide, bytes, nullptr, 4 * bytes) != nullptr, "a slab of 64 MiB, 256 reserved");
+  const size_t pieces = wide.prefill_slab->handles.size(), held = wide.prefill_va_bytes;
+  for (int i = 0; i < tries; ++i) {
+    prefill_zero_fault_for_test(cudaErrorMemoryAllocation);
+    bool threw = false;
+    try {
+      prefill_vmm_resize(&wide, 3 * bytes, nullptr);
+    } catch (const std::exception&) {
+      threw = true;
+    }
+    require(threw && wide.prefill_slab->handles.size() == pieces && wide.prefill_va_bytes == held,
+            ("a wider slab whose zeroing is refused: the call throws, the slab as it was (" +
+             std::to_string(wide.prefill_slab->handles.size()) + " pieces, " + std::to_string(pieces) + " before)")
+                .c_str());
+  }
+  prefill_zero_fault_for_test(0);
+  size_t fresh = 0;
+  require(prefill_vmm_resize(&wide, 3 * bytes, &fresh) && fresh == held && wide.prefill_va_bytes == 3 * bytes,
+          "unrefused, the slab widens, its new bytes zeroed from where it ended");
+  prefill_vmm_free(&wide);
+  CK(cudaDeviceSynchronize());
+  CK(cudaMemGetInfo(&after, &total));
+  require(after + bytes >= before,
+          ("refused widenings give their device memory back (free before " + std::to_string(before >> 20) +
+           " MiB, after " + std::to_string(after >> 20) + " MiB)")
+              .c_str());
 }
 
 // A sticky error (a kernel's illegal address): fail_exception tells it by the device, not by its message, latches it

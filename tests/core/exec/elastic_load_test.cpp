@@ -2653,6 +2653,59 @@ void qsa_default_mtp(const std::string& model) {
   }
 }
 
+// The model's own MTP drafter beside auto's CPU path (bug hunt A, 1, and its review): where the estimate puts plain
+// decoding's six experts on the CPU path and leaves them no room beside MTP's 160 MiB, no split keeps the drafter's
+// tokens plain decoding's (the CPU path's sums follow the split) and the GPU's bits (expert_path=exact, which v0.3.0
+// took) would give other tokens than plain decoding with the same options: the load drops the drafter at once and
+// loads as prompt lookup alone does, with the same uploads, none for plain decoding's split or the drafter's probe.
+void qsa_kept_mtp_cpu_path(const std::string& model) {
+  auto setup = [] {
+    auto eo = pass_width_setup(4096);
+    g_auto_cpu_path = true;
+    g_model_experts = 8;
+    g_expert_bytes = 256ull << 20;
+    g_mtp_bytes = 160ull << 20;
+    g_qsa_host_row = 4096;
+    g_kv_row_bytes = 512ull << 10;
+    g_max_prefill_rows = 1024;
+    eo.kv = FLYX_KV_16;
+    eo.kv_gpu = 1024;
+    eo.joint_fit = eo.plan_switch = "off";
+    eo.backend_options = "qsa_stage=0";
+    eo.speculative = eo.lookup = true;
+    // Plain decoding's split holds six of the eight experts, with 128 MiB to spare: less than MTP's 160 MiB.
+    g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes + 6 * g_expert_bytes +
+                  g_session_bytes + 256 * g_ws_per_row + (128ull << 20);
+    return eo;
+  };
+  std::string err;
+  auto eo = setup();
+  eo.drafter = "none";
+  Engine lookup;
+  g_open_calls = 0;
+  const bool lookup_loaded = lookup.load(model, eo, &err);
+  const int lookup_split = int(g_used_experts) - 1, lookup_opens = g_open_calls;
+  const auto want = lookup_loaded ? tokens(lookup) : std::vector<int32_t>{};
+  check(lookup_loaded && lookup_split > 0 && lookup_split < 8 && g_cpu_path_opens > 0,
+        "default MTP beside auto's CPU path: prompt lookup alone keeps " + std::to_string(lookup_split) +
+            " experts on the CPU path: " + err);
+  eo = setup();
+  eo.drafter = "";  // the model's own
+  Engine drafted;
+  g_open_calls = 0;
+  const bool loaded = drafted.load(model, eo, &err);
+  bool skipped = false;
+  for (const LoadAdjustment& a : drafted.load_adjustments())
+    skipped |= a.kind == "drafter" && a.to == "none" && a.detail.find("skipped due to tight VRAM") != std::string::npos;
+  check(loaded && std::string(drafted.drafter()) == "none" && skipped && g_open_calls == lookup_opens &&
+            int(g_used_experts) - 1 == lookup_split && g_opaque_options.find("expert_path=exact") == std::string::npos &&
+            tokens(drafted) == want,
+        "default MTP beside auto's CPU path, no room at plain decoding's split by the estimate: dropped at once (" +
+            std::to_string(g_open_calls) + " opens, prompt lookup's " + std::to_string(lookup_opens) + ", drafter " +
+            (loaded ? drafted.drafter() : "-") + " at " + std::to_string(int(g_used_experts) - 1) + " experts, options '" +
+            g_opaque_options + "'): " + err);
+}
+
 void request_plans_recovery(const std::string& model, flyx_backend_api* delegated);
 void request_plans_link_rate(const std::string& model, flyx_backend_api* delegated);
 
@@ -7322,10 +7375,134 @@ int main(int argc, char** argv) {
     qsa_placement(model, delegated);
     qsa_drafter_arithmetic(model, delegated);
     qsa_default_mtp(model);
+    qsa_kept_mtp_cpu_path(model);
     qsa_ple_auto(model);
     return flyx::test::finish("elastic_load_test --qsa");
   }
   return run_main_elastic_tests(argv[0], model, probe_eo, delegated);
+}
+
+// Gate 4 beside auto's CPU path where plain decoding's own load (the drafted load's probe of it) decides: the
+// arithmetic bind applied to it, and the refusal where it does not load at all (bug hunt A, 1, and its review).
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__)
+__attribute__((noinline))
+#endif
+void gate4_bind_arithmetic(const std::string& model, flyx_backend_api& delegated) {
+  std::string err;
+  // Plain decoding's own load (the probe) reads the arithmetic bind applied, not the estimate's: here the estimate puts
+  // cold experts on the CPU path only below six resident experts, bind below eight, and plain decoding settles at six,
+  // on the CPU path.  The drafted load (five fit beside MTP) then refuses naming a split both fit, where the estimate's
+  // view (no CPU arithmetic at six) let it take the GPU's bits beside the drafter and other tokens than plain
+  // decoding's (review of bug hunt A, 1).
+  {
+    const auto estimate_before = delegated.estimate_load;
+    const auto apply_before = delegated.plan_apply;
+    delegated.estimate_load = [](const flyx_model_desc* d, const flyx_open_options* o, uint64_t free, uint64_t total,
+                                 flyx_load_estimate* out) {
+      const int rc = hook_estimate_load(d, o, free, total, out);
+      const int kept = o && o->gpu_experts_plus_one ? int(o->gpu_experts_plus_one) - 1 : g_model_experts;
+      out->cpu_experts = out->cpu_experts && kept < 6;
+      return rc;
+    };
+    // Bind: auto's CPU path wherever an expert is cold (hook_estimate_load's rule for g_auto_cpu_path).
+    static auto opened_cpu = [] {
+      const int kept = g_used_experts ? int(g_used_experts) - 1 : g_model_experts;
+      return kept < g_model_experts && g_opaque_options.find("expert_path=mapped") == std::string::npos &&
+             g_opaque_options.find("expert_path=hybrid") == std::string::npos &&
+             g_opaque_options.find("expert_path=exact") == std::string::npos;
+    };
+    delegated.plan_apply = [](flyx_bmodel*, const flyx_cold_plan*, flyx_cold_state* state) {
+      *state = {};
+      const bool cpu = opened_cpu();
+      state->path = !g_used_experts || int(g_used_experts) - 1 >= g_model_experts ? plan::kNoPath
+                    : cpu                                                       ? plan::kCpuPath
+                                                                                : plan::kMapped;
+      state->expert_arithmetic =
+          cpu ? FLYX_EXPERT_ARITHMETIC_SPLIT_DEPENDENT : FLYX_EXPERT_ARITHMETIC_PLACEMENT_INVARIANT;
+      return 0;
+    };
+    auto marked = [](Engine& e) {
+      g_mock_cpu_expert_token = opened_cpu() ? int(g_used_experts) : 0;  // the split + 1, as above
+      auto out = tokens(e);
+      g_mock_cpu_expert_token = 0;
+      return out;
+    };
+    reset_hooks();
+    g_expert_caps = g_auto_cpu_path = true;
+    g_total_vram = 12ull << 30;
+    const uint64_t reserve = plan::device_reserve(g_total_vram, os::gpu_memory_paged());
+    g_dflash_savings = 0;
+    g_mtp_bytes = g_dspark_bytes = g_dflash_bytes = 30ull << 20;
+    g_allocator_experts = 5;
+    g_allocator_experts_plain = 6;
+    g_free_vram = g_target_bytes + (512ull << 20) + reserve + 7 * (64ull << 20) + (40ull << 20);
+    EngineOptions eo;
+    eo.prefill_chunk = 128;
+    eo.backend = "test-host-kv";
+    eo.max_ctx = 128;
+    EngineOptions plain_eo = eo;
+    plain_eo.drafter = "none";
+    plain_eo.speculative = false;
+    Engine plain;
+    err.clear();
+    const bool plain_loaded = plain.load(model, plain_eo, &err);
+    const int plain_split = int(g_used_experts) - 1;
+    const bool plain_cpu = opened_cpu();
+    const auto want = plain_loaded ? marked(plain) : std::vector<int32_t>{};
+    check(plain_loaded && plain_split == 6 && plain_cpu,
+          "plain decoding settles at six experts, on the CPU path by bind (" + std::to_string(plain_split) + "): " + err);
+    eo.drafter = "mtp";
+    Engine drafted;
+    err.clear();
+    if (drafted.load(model, eo, &err)) {
+      const int split = int(g_used_experts) - 1;
+      check(marked(drafted) == want,
+            "bind's CPU path under plain decoding's split: the drafted load decodes plain decoding's tokens (its split " +
+                std::to_string(split) + ", options '" + g_opaque_options + "')");
+    } else {
+      check(err.find("--gpu-experts ") != std::string::npos && err.find("would change the tokens") != std::string::npos,
+            "bind's CPU path under plain decoding's split: the drafted load refuses naming a split both fit: " + err);
+    }
+    delegated.estimate_load = estimate_before;
+    delegated.plan_apply = apply_before;
+  }
+
+  // Where plain decoding's own load fails at every split (here the device refuses the target alone; the estimate lets
+  // its seven experts through beside the drafter, on auto's CPU path), the drafted load still refuses the GPU's bits:
+  // a plain load with a little more free memory takes the CPU path and other tokens than expert_path=exact beside the
+  // drafter.  The load fails saying plain decoding does not load either; v0.3.0 loaded the drafter on exact here.
+  {
+    const auto open_before = delegated.open;
+    delegated.open = [](const flyx_model_desc* d, const flyx_open_options* o, flyx_bmodel** m) {
+      if (has_block(d, FLYX_BLOCK_MTP)) return hook_open(d, o, m);
+      ++g_open_calls;
+      g_err = "Not enough VRAM while loading weights (16.00 GB GPU). Use a smaller quantization.";
+      return refused();
+    };
+    reset_hooks();
+    g_expert_caps = g_auto_cpu_path = true;
+    g_total_vram = 12ull << 30;
+    const uint64_t reserve = plan::device_reserve(g_total_vram, os::gpu_memory_paged());
+    g_dflash_savings = 0;
+    g_mtp_bytes = g_dspark_bytes = g_dflash_bytes = 30ull << 20;
+    g_allocator_experts = 5;
+    g_free_vram = g_target_bytes + (512ull << 20) + reserve + 7 * (64ull << 20) + (40ull << 20);
+    EngineOptions eo;
+    eo.prefill_chunk = 128;
+    eo.backend = "test-host-kv";
+    eo.max_ctx = 128;
+    eo.drafter = "mtp";
+    Engine drafted;
+    err.clear();
+    const bool loaded = drafted.load(model, eo, &err);
+    check(!loaded && g_exact_path_opens == 0 && err.find("plain decoding does not load here either") != std::string::npos,
+          "where plain decoding does not load at all, the drafted load refuses the GPU's bits (" +
+              std::to_string(g_exact_path_opens) + " opens on expert_path=exact, options '" + g_opaque_options +
+              "'): " + err);
+    delegated.open = open_before;
+  }
 }
 
 #if defined(_MSC_VER)
@@ -7904,6 +8081,8 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
             where + "the drafted load refuses naming a split both fit: " + err);
     }
   }
+
+  gate4_bind_arithmetic(model, delegated);
 
   // Where the drafter fits only at a split this load found by loading the target alone (its retries), the load fails
   // naming it rather than standing there: the estimate keeps all eight experts beside the drafter, the device takes six
