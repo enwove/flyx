@@ -1863,8 +1863,12 @@ static int probe_qsa_fetch(int k_row_bytes, int v_row_bytes, int lane_bytes, int
     rows_dev = static_cast<int*>(device_malloc(rows.size() * sizeof(int)));
     CK(create_stream_flags(&stream, cudaStreamNonBlocking));
     // The rows go on the probe's own stream: a synchronous copy from pageable memory may return before its DMA has
-    // landed, and nothing orders the legacy stream it runs on before this non-blocking stream's launches.
+    // landed, and nothing orders the legacy stream it runs on before this non-blocking stream's launches.  It is waited
+    // for at once, before anything else can fail: `rows` (pageable, declared after the guard) is gone before the guard
+    // waits for the stream, and fail_exception need not wait for the device first (a device already lost, the
+    // context-health test override).
     CK(cudaMemcpyAsync(rows_dev, rows.data(), rows.size() * sizeof(int), cudaMemcpyHostToDevice, stream));
+    CK(cudaStreamSynchronize(stream));
     CK(create_event_flags(&t0, cudaEventDefault));
     CK(create_event_flags(&t1, cudaEventDefault));
     fetch();
