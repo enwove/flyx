@@ -2005,6 +2005,7 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
         if (bool(is_draft[size_t(i)]) == draft && d.blocks[i].kind == FLYX_BLOCK_MOE)
           bind_mapped_moe(L, d.blocks[i].moe, offload, nullptr);
     m->offload->mapped_experts().prepare_load();
+    L.forget_read();  // the routers' fingerprints: their blocks read them again (moe)
   }
 #endif
   std::unique_ptr<WeightLoader> streaming;
@@ -2151,6 +2152,8 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
       streaming->finish_stream_block();
       m->offload->layers()->archive(m, i);
     }
+    L.trim_read();
+    if (streaming) streaming->trim_read();
   }
   m->packing = true;
   if (streaming) {
@@ -2206,6 +2209,7 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
                    room.c_str());
     }
   }
+  L.trim_read();  // a table copied whole (read on demand through its file otherwise)
 
   // Decide drafter quantization for Pass 2 from draft_weights policy, target precision, and remaining VRAM.
   const DraftQuants q = resolve_draft_quant(d, m->opt.draft_weights, tq);
@@ -2309,6 +2313,7 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
       }
       default: throw std::runtime_error("unexpected draft block kind " + std::to_string(b.kind));
     }
+    L.trim_read();
   }
   // EAGLE-4 keeps its state where MTP keeps its own (the sequence's ring, its draft tokens and candidates): never both
   // (models/model.cpp leaves an MTP layer out beside EAGLE-4)

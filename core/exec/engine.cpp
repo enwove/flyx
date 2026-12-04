@@ -1196,7 +1196,9 @@ bool Engine::plan_memory(plan::KvTiers* tiers, int session_limit, int* asked_ctx
   if (trees && tiers->method != FLYX_KV_READ_ALL)
     return *err = drafter_ + ": strata attention reads chains of drafts only", false;
   // The model file's pages the load read are cached, not used: on Windows they count as available only once the
-  // process lets go of them, and the host memory K/V may take is measured next.
+  // process lets go of them, and the host memory K/V may take is measured next.  The CUDA backend lets go of each
+  // range once it has copied it, during the open; this takes what is left (all of it for a backend that reads its
+  // weights in place).
   os::release_working_set();
   tiers->gpu = opt_.kv_gpu;
   tiers->ram = opt_.kv_ram;

@@ -10,6 +10,7 @@
 
 #include "backends/cuda/backend.h"
 #include "backends/cuda/loader/layout.h"
+#include "backends/cuda/runtime/working_set.h"
 
 namespace flyx::cuda {
 
@@ -92,9 +93,17 @@ class WeightLoader {
   flyx_bmodel* model() const { return m_; }
   const LoadTimes& times() const { return times_; }
 
-  // Wait for any in-flight asynchronous packed-weight copies and release the staging buffers and worker pool.
+  // Wait for any in-flight asynchronous packed-weight copies and release the staging buffers and worker pool; the
+  // weights read since the last trim_read leave the working set, and finish waits for every trim.
   void finish();
   void finish_stream_block();
+  // The file pages of the weights asked for (t) since the last call leave this process's working set
+  // (MappedPageTrimmer: on a thread of its own, while the load reads on).  bind calls it once a block is bound, when
+  // the copies have read them: a weight two blocks share is uploaded once (mats_, packs_, lins_, experts_), and one
+  // asked for again is noted again.
+  void trim_read();
+  // Clears those notes, trimming nothing: for weights a block's binding reads again (and so notes again).
+  void forget_read();
 
   const flyx_tensor_view* t(int w) const;
   // Whether a block's binding read weight w (anything the loader was asked for).  One that none read is a program
@@ -170,6 +179,9 @@ class WeightLoader {
   const flyx_weight* weights_ = nullptr;
   int n_weights_ = 0;
   mutable std::vector<bool> asked_;          // t(w) was called
+  mutable std::vector<int> read_;            // t(w) since trim_read, each once
+  mutable std::vector<bool> noted_;          // in read_
+  MappedPageTrimmer trimmer_;                // trim_read's
   std::unordered_map<int, bf16*> mats_;      // matrices uploaded once (a tied head is the embedding)
   std::unordered_map<int, BlockMat> packs_;  // block weights packed once
   std::unordered_map<int, float*> vecs_;     // 1D/small float vectors uploaded once (shared across loop passes)

@@ -1,0 +1,155 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// The file pages a load has copied, out of the process's working set (backends/cuda/runtime/working_set.h).  On
+// Windows, read through QueryWorkingSetEx: trim_mapped_pages takes the whole pages inside a range of a read-only file
+// mapping out of the working set and no other page (not one the range covers in part, not the rest of the view, not
+// the heap's), also where the range runs past the view's end, and the mapping reads the file's bytes after; MappedPageTrimmer does the same on its own thread by
+// finish(), and starts again after it.  Elsewhere both do nothing.
+#include "backends/cuda/runtime/working_set.h"
+#include "core/os/os.h"
+#include "tests/common/check.h"
+
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <psapi.h>
+#endif
+
+namespace {
+
+using flyx::cuda::MappedPageTrimmer;
+using flyx::cuda::trim_mapped_pages;
+using flyx::test::check;
+
+constexpr size_t kPages = 64;
+
+size_t page_size() {
+#if defined(_WIN32)
+  SYSTEM_INFO si{};
+  GetSystemInfo(&si);
+  return si.dwPageSize;
+#else
+  return 4096;
+#endif
+}
+
+// Reads a byte of each page: the pages enter the working set.
+void touch(const uint8_t* p, size_t pages, size_t page) {
+  const volatile uint8_t* v = p;
+  unsigned sum = 0;
+  for (size_t i = 0; i < pages; ++i) sum += v[i * page];
+  (void)sum;
+}
+
+#if defined(_WIN32)
+// Which of the pages from p on are in this process's working set.
+std::vector<bool> resident(const uint8_t* p, size_t pages, size_t page) {
+  std::vector<PSAPI_WORKING_SET_EX_INFORMATION> info(pages);
+  for (size_t i = 0; i < pages; ++i) info[i].VirtualAddress = const_cast<uint8_t*>(p + i * page);
+  std::vector<bool> out(pages, false);
+  if (!QueryWorkingSetEx(GetCurrentProcess(), info.data(), DWORD(pages * sizeof(info[0])))) return out;
+  for (size_t i = 0; i < pages; ++i) out[i] = info[i].VirtualAttributes.Valid != 0;
+  return out;
+}
+
+// Whether pages [first, last) are out of the working set and every other one in it.
+bool out_exactly(const std::vector<bool>& in, size_t first, size_t last) {
+  for (size_t i = 0; i < in.size(); ++i)
+    if (in[i] == (i >= first && i < last)) return false;
+  return true;
+}
+#endif
+
+void test_mapping(const std::filesystem::path& path) {
+  const size_t page = page_size(), bytes = kPages * page;
+  std::vector<uint8_t> content(bytes);
+  for (size_t i = 0; i < bytes; ++i) content[i] = uint8_t(i * 7 + i / page);
+  {
+    std::ofstream f(path, std::ios::binary);
+    f.write(reinterpret_cast<const char*>(content.data()), std::streamsize(bytes));
+  }
+  flyx::os::MappedFile mf;
+  std::string err;
+  if (!mf.open(path.string(), &err)) {
+    check(false, "the test file maps: " + err);
+    return;
+  }
+  const uint8_t* data = mf.data();
+  check(trim_mapped_pages(nullptr, bytes) == 0 && trim_mapped_pages(data, 0) == 0, "no range, nothing trimmed");
+  check(trim_mapped_pages(data + 1, page - 2) == 0, "a range inside one page covers no whole page");
+
+#if defined(_WIN32)
+  touch(data, kPages, page);
+  check(resident(data, kPages, page) == std::vector<bool>(kPages, true), "every page read is in the working set");
+  // Half a page into page 0 to half a page into page 10: pages 1 to 9 whole.
+  check(trim_mapped_pages(data + page / 2, 10 * page) == 9 * page, "the bytes of the 9 whole pages inside");
+  check(out_exactly(resident(data, kPages, page), 1, 10),
+        "pages 1 to 9 leave the working set; 0 and 10, which the range covers in part, and the rest stay");
+  check(std::memcmp(data, content.data(), bytes) == 0, "the mapping reads the file's bytes after");
+  check(resident(data, kPages, page) == std::vector<bool>(kPages, true), "and its pages are back once read");
+  // From page 60 to 6 pages past the view's end: the view's last 4 pages leave (what lies past the view is not its).
+  check(trim_mapped_pages(data + 60 * page, 10 * page) >= 4 * page, "at least the view's 4 pages inside the range");
+  check(out_exactly(resident(data, kPages, page), 60, kPages), "pages 60 to 63 leave the working set, the rest stay");
+  touch(data, kPages, page);
+
+  std::vector<uint8_t> heap(16 * page + page, 1);
+  uint8_t* aligned = heap.data() + (page - reinterpret_cast<uintptr_t>(heap.data()) % page) % page;
+  touch(aligned, 16, page);
+  check(trim_mapped_pages(aligned, 16 * page) == 0, "private memory: nothing trimmed");
+  check(resident(aligned, 16, page) == std::vector<bool>(16, true), "and the heap's pages stay in the working set");
+
+  MappedPageTrimmer trimmer;
+  trimmer.trim(data + 16 * page, 8 * page);
+  trimmer.trim(data + 32 * page, 8 * page);
+  trimmer.trim(aligned, 16 * page);
+  trimmer.finish();
+  auto in = resident(data, kPages, page);
+  bool ok = true;
+  for (size_t i = 0; i < kPages; ++i) ok = ok && in[i] == !((i >= 16 && i < 24) || (i >= 32 && i < 40));
+  check(ok, "the trimmer's two ranges are out of the working set by finish(), the pages between them in it");
+  check(trimmer.totals().ranges == 3 && trimmer.totals().bytes == 16 * page,
+        "three ranges trimmed, 16 pages of them mapped");
+  check(resident(aligned, 16, page) == std::vector<bool>(16, true), "the heap's range stays in the working set");
+
+  touch(data, kPages, page);
+  trimmer.trim(data, bytes);
+  trimmer.finish();
+  check(resident(data, kPages, page) == std::vector<bool>(kPages, false), "a trimmer finished trims again");
+  check(trimmer.totals().ranges == 4 && trimmer.totals().bytes == 16 * page + bytes, "its totals add up");
+  {
+    MappedPageTrimmer dropped;  // ends without finish(): what is still queued is dropped, the thread joined
+    dropped.trim(data, bytes);
+  }
+  check(std::memcmp(data, content.data(), bytes) == 0, "the mapping reads the file's bytes at the end");
+#else
+  touch(data, kPages, page);
+  check(trim_mapped_pages(data, bytes) == 0, "nothing to trim outside Windows");
+  MappedPageTrimmer trimmer;
+  trimmer.trim(data, bytes);
+  trimmer.finish();
+  check(trimmer.totals().ranges == 0, "the trimmer starts no thread outside Windows");
+  check(std::memcmp(data, content.data(), bytes) == 0, "the mapping reads the file's bytes");
+#endif
+}
+
+}  // namespace
+
+int main() {
+  const auto path =
+      std::filesystem::temp_directory_path() / ("flyx-working-set-" + std::to_string(flyx::os::process_id()) + ".bin");
+  test_mapping(path);
+  std::error_code ec;
+  std::filesystem::remove(path, ec);
+  return flyx::test::finish("working_set");
+}
