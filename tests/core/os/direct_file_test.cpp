@@ -256,6 +256,70 @@ void test_subpage_file(const std::filesystem::path& path) {
   DirectFile::free_aligned(buf);
 }
 
+// begin_read / end_read: several in flight on one file, ended in another order; the tail past the end of the file
+// zero-filled; the arguments read_pages refuses refused; a DirectRead destroyed in flight waits for its read.
+void test_split_reads(const std::filesystem::path& path) {
+  constexpr size_t kPages = 9, kTail = 500;
+  const size_t align = DirectFile::kDefaultAlignment, size = kPages * align + kTail;
+  const auto data = make_pattern(size, 0x600DF00Du);
+  write_file(path, data);
+  DirectFile df;
+  std::string err;
+  check(df.open(path.string(), &err), "DirectFile opens the split-read file: " + err);
+  struct Span {
+    uint64_t page, pages;
+  };
+  const Span spans[3] = {{0, 2}, {2, 3}, {kPages, 2}};  // the last: one page and the tail, then a page past the end
+  uint8_t* bufs[3];
+  flyx::os::DirectRead reads[3];
+  for (int i = 0; i < 3; ++i) {
+    bufs[i] = static_cast<uint8_t*>(DirectFile::alloc_aligned(spans[i].pages * align, align));
+    std::memset(bufs[i], 0x5A, spans[i].pages * align);
+    check(df.begin_read(spans[i].page * align, bufs[i], spans[i].pages * align, &reads[i], &err),
+          "begin_read starts read " + std::to_string(i) + ": " + err);
+    check(reads[i].pending(), "a read begun is pending");
+  }
+  check(!df.begin_read(0, bufs[0], align, &reads[0], &err), "begin_read refuses a DirectRead already in flight");
+  for (const int i : {2, 0, 1}) {
+    check(df.end_read(&reads[i], &err), "end_read reports read " + std::to_string(i) + ": " + err);
+    check(!reads[i].pending(), "an ended read is not pending");
+    const size_t at = spans[i].page * align, n = spans[i].pages * align, valid = std::min(n, size - at);
+    bool ok = std::memcmp(bufs[i], data.data() + at, valid) == 0;
+    for (size_t k = valid; k < n; ++k) ok = ok && bufs[i][k] == 0;
+    check(ok, "read " + std::to_string(i) + " holds the file's bytes and zeros past its end");
+  }
+  check(!df.end_read(&reads[0], &err), "end_read refuses a read not begun");
+  check(!df.begin_read(1, bufs[0], align, &reads[0], &err) && !reads[0].pending(), "begin_read refuses an unaligned offset");
+  check(!df.begin_read(0, bufs[0] + 1, align, &reads[0], &err), "begin_read refuses an unaligned buffer");
+  check(!df.begin_read((kPages + 1) * align, bufs[0], align, &reads[0], &err), "begin_read refuses a read past the end");
+  check(df.begin_read(align, bufs[0], align, &reads[0], &err) && df.end_read(&reads[0], &err) &&
+            std::memcmp(bufs[0], data.data() + align, align) == 0,
+        "a DirectRead reads again once ended: " + err);
+  {
+    flyx::os::DirectRead dropped;
+    check(df.begin_read(0, bufs[1], 3 * align, &dropped, &err), "begin_read before a drop: " + err);
+  }  // destroyed in flight: waits for the read before bufs[1] goes
+  for (uint8_t* p : bufs) DirectFile::free_aligned(p);
+
+  // MappedFile's pair for the core's load reads: an unbuffered handle on the mapped file, and a timed cached read.
+  MappedFile mf;
+  check(mf.open(path.string(), &err), "MappedFile opens the split-read file: " + err);
+  const auto unbuffered = mf.open_unbuffered();
+#ifdef _WIN32
+  check(unbuffered && unbuffered->is_direct(), "Windows opens a mapped file again unbuffered");
+  check(flyx::os::load_reads_unbuffered(), "Windows loads read the model file unbuffered");
+#else
+  check(!flyx::os::load_reads_unbuffered(), "elsewhere loads read the mapping (not measured there)");
+#endif
+  if (unbuffered) {
+    std::vector<uint8_t> got(size);
+    check(unbuffered->read_at(0, got.data(), size, &err) && got == data, "the unbuffered handle reads the mapped file");
+  }
+  check(mf.cached_page_read_ms(0) >= 0 && mf.cached_page_read_ms(size - 1) >= 0,
+        "cached_page_read_ms times a read of the first and the last page");
+  check(mf.cached_page_read_ms(size) < 0, "cached_page_read_ms refuses an offset past the end");
+}
+
 void test_failed_open_and_fallback(const std::filesystem::path& empty_path, const std::filesystem::path& fb_path,
                                    const std::filesystem::path& fb_moved) {
   // Empty and nonexistent files must fail cleanly with both is_open() and is_direct() false.
@@ -287,6 +351,7 @@ void test_failed_open_and_fallback(const std::filesystem::path& empty_path, cons
   // reopen by path finds it, and must not read its rows in place of the mapped file's.
   write_file(fb_path, make_pattern(kSize, 0x0BADF11Eu));
   check(!mf.direct_active(), "MappedFile reports direct_active() == false when DirectFile reopen fails");
+  check(!mf.open_unbuffered(), "open_unbuffered() finds another file at the mapped file's path and refuses it");
 
   std::vector<uint8_t> single(kTail);
   check(mf.read_direct(2 * kAlign, single.data(), kTail), "fallback MappedFile::read_direct reads tail bytes");
@@ -318,8 +383,10 @@ int main() {
   const auto f3 = dir / ("flyx-direct-empty-" + pid + ".bin");
   const auto f4 = dir / ("flyx-direct-fb-" + pid + ".bin");
   const auto f4_moved = dir / ("flyx-direct-fb-moved-" + pid + ".bin");
+  const auto f5 = dir / ("flyx-direct-split-" + pid + ".bin");
   test_main_file(f1);
   test_subpage_file(f2);
+  test_split_reads(f5);
   test_failed_open_and_fallback(f3, f4, f4_moved);
   std::error_code ec;
   std::filesystem::remove(f1, ec);
@@ -327,5 +394,6 @@ int main() {
   std::filesystem::remove(f3, ec);
   std::filesystem::remove(f4, ec);
   std::filesystem::remove(f4_moved, ec);
+  std::filesystem::remove(f5, ec);
   return flyx::test::finish("direct_file");
 }

@@ -1,0 +1,305 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+#include "core/modelfile/load_reads.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+
+namespace flyx {
+
+namespace {
+
+uint64_t splitmix64(uint64_t& state) {
+  uint64_t z = (state += 0x9e3779b97f4a7c15ull);
+  z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+  z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+  return z ^ (z >> 31);
+}
+
+// Differs from one LoadReads to the next in a process and between processes.
+uint64_t fresh_seed() {
+  static std::atomic<uint64_t> opens{0};
+  return uint64_t(std::chrono::steady_clock::now().time_since_epoch().count()) ^ (opens.fetch_add(1) << 40);
+}
+
+double median3(double a, double b, double c) { return std::max(std::min(a, b), std::min(std::max(a, b), c)); }
+
+}  // namespace
+
+bool page_resident(double probe_ms, double disk_ms, double hit_ms) {
+  if (!(probe_ms >= 0) || !(hit_ms >= 0) || !(disk_ms > hit_ms)) return false;
+  return probe_ms < std::sqrt(disk_ms * hit_ms);
+}
+
+LoadReads::LoadReads(std::vector<const os::MappedFile*> files, Probe probe, uint64_t seed)
+    : files_(std::move(files)),
+      direct_(files_.size()),
+      direct_tried_(files_.size(), false),
+      probe_(probe),
+      rng_(seed ? seed : fresh_seed()) {
+  abi_.ctx = this;
+  abi_.begin = [](void* c, const void* src, uint64_t bytes) { return static_cast<LoadReads*>(c)->begin(src, bytes); };
+  abi_.wait = [](void* c, int64_t ticket) { return static_cast<LoadReads*>(c)->wait(ticket); };
+  abi_.end = [](void* c, int64_t ticket) { static_cast<LoadReads*>(c)->end(ticket); };
+  thread_ = std::thread([this] { run(); });
+}
+
+LoadReads::~LoadReads() {
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    stop_ = true;
+  }
+  cv_.notify_all();
+  thread_.join();  // the reads in flight are done
+  for (auto& [id, t] : tickets_) os::DirectFile::free_aligned(t.buf.p);
+  for (Buffer& b : free_) os::DirectFile::free_aligned(b.p);
+}
+
+int64_t LoadReads::begin(const void* src, uint64_t bytes) {
+  const auto at = reinterpret_cast<uintptr_t>(src);
+  for (size_t i = 0; src && bytes && i < files_.size(); ++i) {
+    const auto base = reinterpret_cast<uintptr_t>(files_[i]->data());
+    const uint64_t size = files_[i]->size();
+    if (!base || at < base || bytes > size || at - base > size - bytes) continue;
+    std::lock_guard<std::mutex> lk(mu_);
+    if (stop_) break;
+    const int64_t id = next_ticket_++;
+    Ticket& t = tickets_[id];
+    t.file = i;
+    t.offset = at - base;
+    t.bytes = bytes;
+    queue_.push_back(id);
+    cv_.notify_all();
+    return id;
+  }
+  std::lock_guard<std::mutex> lk(mu_);
+  report_.declined_bytes += bytes;
+  ++report_.declined;
+  return 0;
+}
+
+const void* LoadReads::wait(int64_t ticket) {
+  std::unique_lock<std::mutex> lk(mu_);
+  const auto it = tickets_.find(ticket);
+  if (it == tickets_.end()) return nullptr;
+  Ticket& t = it->second;
+  auto pending = [&] { return t.state == State::queued || t.state == State::reading; };
+  if (pending()) {
+    t.waited = true;
+    cv_.notify_all();
+    cv_.wait(lk, [&] { return !pending(); });
+  }
+  return t.state == State::ready ? t.buf.p + t.lead : nullptr;
+}
+
+void LoadReads::end(int64_t ticket) {
+  std::unique_lock<std::mutex> lk(mu_);
+  const auto it = tickets_.find(ticket);
+  if (it == tickets_.end()) return;
+  Ticket& t = it->second;
+  if (t.state == State::queued) {
+    queue_.erase(std::find(queue_.begin(), queue_.end(), ticket));
+  } else {
+    cv_.wait(lk, [&] { return t.state != State::reading; });  // its buffer is the disk's until then
+    if (t.state == State::ready) {
+      give_buffer(t.buf);
+      --held_;
+    }
+  }
+  tickets_.erase(it);
+  cv_.notify_all();
+}
+
+LoadReads::Report LoadReads::report() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return report_;
+}
+
+std::string LoadReads::what() const {
+  const Report r = report();
+  auto gb = [](uint64_t b) { return double(b) / 1e9; };
+  char line[512];
+  std::snprintf(line, sizeof line,
+                "%.2f GB read from the disk unbuffered in %d reads (%.2f GB/s while reading), %.2f GB in %d ranges "
+                "found in the file cache, %.2f GB in %d ranges declined, %.2f GB in %d failed reads; residency probes "
+                "%.0f ms (a page from the disk %.3f ms, from the cache %.3f ms)",
+                gb(r.read_bytes), r.reads, r.read_ms > 0 ? gb(r.read_bytes) / (r.read_ms / 1e3) : 0.0,
+                gb(r.resident_bytes), r.resident, gb(r.declined_bytes), r.declined, gb(r.failed_bytes), r.failed,
+                r.probe_ms, r.disk_ms, r.hit_ms);
+  return line;
+}
+
+uint64_t LoadReads::next_random() { return splitmix64(rng_); }
+
+const os::DirectFile* LoadReads::direct(size_t file) {
+  if (!direct_tried_[file]) {
+    direct_tried_[file] = true;
+    direct_[file] = files_[file]->open_unbuffered();
+  }
+  return direct_[file].get();
+}
+
+void LoadReads::calibrate(size_t file, uint64_t offset) {
+  calibrated_ = true;
+  const os::DirectFile* df = direct(file);
+  const os::MappedFile& m = *files_[file];
+  const size_t page = df->alignment();
+  const uint64_t pages = (m.size() + page - 1) / page;
+  uint8_t* buf = static_cast<uint8_t*>(os::DirectFile::alloc_aligned(page, page));
+  if (!buf || !pages) {
+    os::DirectFile::free_aligned(buf);
+    return;
+  }
+  double disk[3], hit[3];
+  bool ok = true;
+  for (int i = 0; i < 3 && ok; ++i) {
+    // The first at the range asked for, the others anywhere in the file.
+    const uint64_t at = (i == 0 ? offset / page : next_random() % pages) * page;
+    const double t0 = os::now_ms();
+    ok = df->read_pages(at, buf, page);
+    disk[i] = os::now_ms() - t0;
+    const double first = m.cached_page_read_ms(at);  // from the disk where the cache lacks it, which brings it there
+    hit[i] = m.cached_page_read_ms(at);
+    ok = ok && first >= 0 && hit[i] >= 0;
+  }
+  os::DirectFile::free_aligned(buf);
+  if (!ok) return;
+  disk_ms_ = median3(disk[0], disk[1], disk[2]);
+  hit_ms_ = median3(hit[0], hit[1], hit[2]);
+}
+
+bool LoadReads::probe(const Ticket& t) {
+  if (!calibrated_) calibrate(t.file, t.offset);
+  if (!(disk_ms_ > hit_ms_ && hit_ms_ >= 0)) return true;  // no judgement: the mapping, as before
+  const size_t page = direct_[t.file]->alignment();
+  const uint64_t first = t.offset / page, last = (t.offset + t.bytes - 1) / page;
+  const uint64_t at = (first + next_random() % (last - first + 1)) * page;
+  return page_resident(files_[t.file]->cached_page_read_ms(at), disk_ms_, hit_ms_);
+}
+
+LoadReads::Buffer LoadReads::take_buffer(size_t bytes) {
+  auto best = free_.end();
+  for (auto it = free_.begin(); it != free_.end(); ++it)
+    if (it->cap >= bytes && (best == free_.end() || it->cap < best->cap)) best = it;
+  if (best != free_.end()) {
+    const Buffer b = *best;
+    free_.erase(best);
+    return b;
+  }
+  // None fits: drop the largest free one (smaller than this), so that the buffers stay as many as the reads held.
+  size_t cap = bytes;
+  if (!free_.empty()) {
+    auto largest = std::max_element(free_.begin(), free_.end(), [](const Buffer& a, const Buffer& b) {
+      return a.cap < b.cap;
+    });
+    os::DirectFile::free_aligned(largest->p);
+    free_.erase(largest);
+  }
+  Buffer b;
+  b.p = static_cast<uint8_t*>(os::DirectFile::alloc_aligned(cap, os::DirectFile::kDefaultAlignment));
+  b.cap = b.p ? cap : 0;
+  return b;
+}
+
+void LoadReads::give_buffer(Buffer b) {
+  if (b.p) free_.push_back(b);
+}
+
+void LoadReads::run() {
+  std::unique_lock<std::mutex> lk(mu_);
+  for (;;) {
+    int64_t next = 0;
+    if (!stop_ && int(reading_.size()) < kInFlight) {
+      for (const int64_t id : queue_)
+        if (tickets_.at(id).waited) {
+          next = id;
+          break;
+        }
+      if (!next && !queue_.empty() && held_ < kHeld) next = queue_.front();
+    }
+    if (next) {
+      queue_.erase(std::find(queue_.begin(), queue_.end(), next));
+      Ticket& t = tickets_.at(next);
+      t.state = State::reading;
+      ++held_;
+      lk.unlock();
+      const os::DirectFile* df = direct(t.file);
+      bool resident = false;
+      const double t0 = os::now_ms();
+      if (df && probe_ == Probe::timed) resident = probe(t);
+      const double probe_ms = os::now_ms() - t0;
+      lk.lock();
+      report_.probe_ms += probe_ms;
+      report_.disk_ms = disk_ms_;
+      report_.hit_ms = hit_ms_;
+      if (!df || resident) {
+        t.state = State::declined;
+        --held_;
+        (resident ? report_.resident_bytes : report_.declined_bytes) += t.bytes;
+        ++(resident ? report_.resident : report_.declined);
+        cv_.notify_all();
+        continue;
+      }
+      const size_t page = df->alignment();
+      const uint64_t at = t.offset / page * page;
+      t.lead = size_t(t.offset - at);
+      const size_t len = (t.lead + size_t(t.bytes) + page - 1) / page * page;
+      t.buf = take_buffer(len);
+      bool begun = false;
+      if (t.buf.p) {
+        t.rd = std::make_unique<os::DirectRead>();
+        lk.unlock();
+        begun = df->begin_read(at, t.buf.p, len, t.rd.get());
+        lk.lock();
+      }
+      if (!begun) {
+        give_buffer(t.buf);
+        t.buf = {};
+        t.rd.reset();
+        t.state = State::failed;
+        --held_;
+        report_.failed_bytes += t.bytes;
+        ++report_.failed;
+        cv_.notify_all();
+        continue;
+      }
+      if (reading_.empty()) busy_since_ = os::now_ms();
+      reading_.push_back(next);
+      continue;
+    }
+    if (!reading_.empty()) {
+      const int64_t id = reading_.front();
+      Ticket& t = tickets_.at(id);
+      const os::DirectFile* df = direct_[t.file].get();
+      lk.unlock();
+      const bool ok = df->end_read(t.rd.get());
+      lk.lock();
+      reading_.pop_front();
+      t.rd.reset();
+      if (ok) {
+        t.state = State::ready;
+        report_.read_bytes += t.bytes;
+        ++report_.reads;
+      } else {
+        give_buffer(t.buf);
+        t.buf = {};
+        t.state = State::failed;
+        --held_;
+        report_.failed_bytes += t.bytes;
+        ++report_.failed;
+      }
+      if (reading_.empty()) report_.read_ms += os::now_ms() - busy_since_;
+      cv_.notify_all();
+      continue;
+    }
+    if (stop_) break;
+    cv_.wait(lk);
+  }
+  for (const int64_t id : queue_) tickets_.at(id).state = State::declined;  // never read: the backend reads the mapping
+  queue_.clear();
+  cv_.notify_all();
+}
+
+}  // namespace flyx

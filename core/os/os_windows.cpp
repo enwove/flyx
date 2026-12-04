@@ -118,7 +118,64 @@ bool is_direct_unsupported(DWORD code) {
   return code == ERROR_INVALID_PARAMETER || code == ERROR_NOT_SUPPORTED || code == ERROR_INVALID_FUNCTION;
 }
 
+// Reads bytes [done, want) of a span at `offset` of h into p + done, one overlapped read after another (each at most
+// 1 GiB), as read_pages does; ev is the event they wait on.
+bool read_span(HANDLE h, HANDLE ev, bool direct, size_t alignment, uint64_t offset, uint8_t* p, size_t want,
+               size_t done, const std::string& path, std::string* err) {
+  const size_t max_chunk = (size_t(1) << 30) / alignment * alignment;
+  while (done < want) {
+    const size_t left = want - done;
+    const size_t req_raw = direct ? ((left + alignment - 1) / alignment) * alignment : left;
+    const size_t req = std::min(req_raw, max_chunk);
+    const uint64_t off = offset + done;
+    ResetEvent(ev);
+    OVERLAPPED ov{};
+    ov.Offset = DWORD(off);
+    ov.OffsetHigh = DWORD(off >> 32);
+    ov.hEvent = ev;
+    DWORD got = 0;
+    BOOL ok = ReadFile(h, p + done, DWORD(req), nullptr, &ov);
+    DWORD code = ok ? ERROR_SUCCESS : GetLastError();
+    if (ok || code == ERROR_IO_PENDING) {
+      ok = GetOverlappedResult(h, &ov, &got, TRUE);
+      code = ok ? ERROR_SUCCESS : GetLastError();
+    }
+    if (!ok || got == 0) {
+      set_err(err, path + ": " + (ok || code == ERROR_HANDLE_EOF ? "shorter than expected" : last_error(code)));
+      return false;
+    }
+    done += static_cast<size_t>(got);
+    if (done < want && direct && (done % alignment) != 0) {
+      set_err(err, path + ": short unaligned direct read");
+      return false;
+    }
+  }
+  return true;
+}
+
 }  // namespace
+
+struct DirectRead::State {
+  OVERLAPPED ov{};
+  HANDLE ev = nullptr;
+  HANDLE file = INVALID_HANDLE_VALUE;
+  uint8_t* buf = nullptr;
+  uint64_t offset = 0;
+  size_t want = 0, bytes = 0;  // the file's bytes in the span, the span
+  bool begun = false;          // begin_read, and no end_read yet
+  bool issued = false;         // the first ReadFile went out and was not waited for
+  ~State() {
+    if (issued) {
+      DWORD got = 0;
+      GetOverlappedResult(file, &ov, &got, TRUE);
+    }
+    if (ev) CloseHandle(ev);
+  }
+};
+
+DirectRead::DirectRead() : s_(std::make_unique<State>()) {}
+DirectRead::~DirectRead() = default;
+bool DirectRead::pending() const { return s_->begun; }
 
 DirectFile::~DirectFile() { close(); }
 
@@ -256,41 +313,85 @@ bool DirectFile::read_pages(uint64_t aligned_offset, void* aligned_buf, size_t a
     set_err(err, path_ + ": CreateEvent failed: " + last_error());
     return false;
   }
-  HANDLE h = reinterpret_cast<HANDLE>(handle_);
-  HANDLE ev = pool.events[0];
   const size_t want = static_cast<size_t>(std::min<uint64_t>(aligned_bytes, size_ - aligned_offset));
   auto* p = static_cast<uint8_t*>(aligned_buf);
-  size_t done = 0;
-  while (done < want) {
-    const size_t left = want - done;
-    const size_t max_chunk = (size_t(1) << 30) / alignment_ * alignment_;
-    const size_t req_raw = direct_ ? ((left + alignment_ - 1) / alignment_) * alignment_ : left;
-    const size_t req = std::min(req_raw, max_chunk);
-    const uint64_t off = aligned_offset + done;
-    ResetEvent(ev);
-    OVERLAPPED ov{};
-    ov.Offset = DWORD(off);
-    ov.OffsetHigh = DWORD(off >> 32);
-    ov.hEvent = ev;
-    DWORD got = 0;
-    BOOL ok = ReadFile(h, p + done, DWORD(req), nullptr, &ov);
-    DWORD code = ok ? ERROR_SUCCESS : GetLastError();
-    if (ok || code == ERROR_IO_PENDING) {
-      ok = GetOverlappedResult(h, &ov, &got, TRUE);
-      code = ok ? ERROR_SUCCESS : GetLastError();
-    }
-    if (!ok || got == 0) {
-      set_err(err, path_ + ": " + (ok || code == ERROR_HANDLE_EOF ? "shorter than expected" : last_error(code)));
-      return false;
-    }
-    done += static_cast<size_t>(got);
-    if (done < want && direct_ && (done % alignment_) != 0) {
-      set_err(err, path_ + ": short unaligned direct read");
-      return false;
-    }
-  }
+  if (!read_span(reinterpret_cast<HANDLE>(handle_), pool.events[0], direct_, alignment_, aligned_offset, p, want, 0,
+                 path_, err))
+    return false;
   if (want < aligned_bytes) std::memset(p + want, 0, aligned_bytes - want);
   if (bytes_read) *bytes_read = want;
+  return true;
+}
+
+bool DirectFile::begin_read(uint64_t aligned_offset, void* aligned_buf, size_t aligned_bytes, DirectRead* r,
+                            std::string* err) const {
+  if (!r || r->pending()) {
+    set_err(err, path_ + ": a read already in flight");
+    return false;
+  }
+  if (handle_ == -1 || !aligned_buf || aligned_bytes == 0) {
+    set_err(err, path_ + ": invalid direct read arguments");
+    return false;
+  }
+  if (aligned_offset >= size_) {
+    set_err(err, path_ + ": read past end of file");
+    return false;
+  }
+  if ((aligned_offset % alignment_) != 0 || (aligned_bytes % alignment_) != 0 ||
+      (reinterpret_cast<uintptr_t>(aligned_buf) % alignment_) != 0) {
+    set_err(err, path_ + ": unaligned direct page read");
+    return false;
+  }
+  DirectRead::State& s = *r->s_;
+  if (!s.ev && !(s.ev = CreateEventW(nullptr, TRUE, FALSE, nullptr))) {
+    set_err(err, path_ + ": CreateEvent failed: " + last_error());
+    return false;
+  }
+  s.file = reinterpret_cast<HANDLE>(handle_);
+  s.buf = static_cast<uint8_t*>(aligned_buf);
+  s.offset = aligned_offset;
+  s.bytes = aligned_bytes;
+  s.want = static_cast<size_t>(std::min<uint64_t>(aligned_bytes, size_ - aligned_offset));
+  const size_t max_chunk = (size_t(1) << 30) / alignment_ * alignment_;
+  const size_t req = std::min(direct_ ? (s.want + alignment_ - 1) / alignment_ * alignment_ : s.want, max_chunk);
+  ResetEvent(s.ev);
+  s.ov = OVERLAPPED{};
+  s.ov.Offset = DWORD(aligned_offset);
+  s.ov.OffsetHigh = DWORD(aligned_offset >> 32);
+  s.ov.hEvent = s.ev;
+  const BOOL ok = ReadFile(s.file, s.buf, DWORD(req), nullptr, &s.ov);
+  const DWORD code = ok ? ERROR_SUCCESS : GetLastError();
+  if (!ok && code != ERROR_IO_PENDING) {
+    set_err(err, path_ + ": " + last_error(code));
+    return false;
+  }
+  s.issued = true;
+  s.begun = true;
+  return true;
+}
+
+bool DirectFile::end_read(DirectRead* r, std::string* err) const {
+  if (!r || !r->pending()) {
+    set_err(err, path_ + ": no read in flight");
+    return false;
+  }
+  DirectRead::State& s = *r->s_;
+  s.begun = false;
+  DWORD got = 0;
+  const BOOL ok = GetOverlappedResult(s.file, &s.ov, &got, TRUE);
+  const DWORD code = ok ? ERROR_SUCCESS : GetLastError();
+  s.issued = false;
+  if (!ok || got == 0) {
+    set_err(err, path_ + ": " + (ok || code == ERROR_HANDLE_EOF ? "shorter than expected" : last_error(code)));
+    return false;
+  }
+  const size_t done = std::min<size_t>(got, s.want);
+  if (done < s.want && direct_ && (done % alignment_) != 0) {
+    set_err(err, path_ + ": short unaligned direct read");
+    return false;
+  }
+  if (!read_span(s.file, s.ev, direct_, alignment_, s.offset, s.buf, s.want, done, path_, err)) return false;
+  if (s.want < s.bytes) std::memset(s.buf + s.want, 0, s.bytes - s.want);
   return true;
 }
 
@@ -504,6 +605,26 @@ const DirectFile* MappedFile::ensure_direct() const {
 bool MappedFile::direct_active() const {
   const DirectFile* df = ensure_direct();
   return df && df->is_direct();
+}
+
+std::unique_ptr<DirectFile> MappedFile::open_unbuffered() const {
+  if (path_.empty() || handle_ == -1) return nullptr;
+  auto df = std::make_unique<DirectFile>();
+  if (!df->open(path_, nullptr, DirectFile::kUnbuffered) || !df->is_direct() || !df->same_file(handle_)) return nullptr;
+  return df;
+}
+
+double MappedFile::cached_page_read_ms(uint64_t offset) const {
+  if (offset >= size_) return -1;
+  const DirectFile* df = ensure_direct();  // through the file cache (kCached)
+  const size_t page = df ? df->alignment() : DirectFile::kDefaultAlignment;
+  thread_local ThreadBounce bounce;
+  uint8_t* buf = bounce.ensure(page, page);
+  if (!buf) return -1;
+  const uint64_t at = offset / page * page;
+  const double t0 = now_ms();
+  const bool ok = df ? df->read_pages(at, buf, page) : read_at(at, buf, size_t(std::min<uint64_t>(page, size_ - at)));
+  return ok ? now_ms() - t0 : -1;
 }
 
 bool MappedFile::read_direct(uint64_t offset, void* dst, size_t bytes) const {
@@ -865,6 +986,8 @@ double system_cpu_seconds() {
 }
 
 void release_working_set() { SetProcessWorkingSetSize(GetCurrentProcess(), SIZE_T(-1), SIZE_T(-1)); }
+
+bool load_reads_unbuffered() { return true; }
 
 int process_id() { return int(GetCurrentProcessId()); }
 

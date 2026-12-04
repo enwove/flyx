@@ -14,6 +14,22 @@
 
 namespace flyx::os {
 
+// One DirectFile::begin_read in flight.  Destroyed before its end_read, it waits for the read (whose buffer must
+// still be there).
+class DirectRead {
+ public:
+  DirectRead();
+  ~DirectRead();
+  DirectRead(const DirectRead&) = delete;
+  DirectRead& operator=(const DirectRead&) = delete;
+  bool pending() const;  // begun and not yet ended
+
+ private:
+  friend class DirectFile;
+  struct State;
+  std::unique_ptr<State> s_;
+};
+
 // Read-only unbuffered direct file reader bypassing the OS page cache
 // (O_DIRECT on Linux, F_NOCACHE on macOS, FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED on Windows).
 // Falls back to buffered positioned reads only when the filesystem rejects unbuffered I/O, or when opened kCached.
@@ -50,6 +66,15 @@ class DirectFile {
   // Issues a batch of aligned page reads concurrently (overlapped ReadFile on Windows;
   // positioned O_DIRECT reads on POSIX).
   bool read_pages_batch(const PageRead* reqs, size_t count, std::string* err = nullptr) const;
+
+  // read_pages in two halves, so that the caller works while the pages are read: begin_read starts the read and
+  // end_read waits for it and reports it as read_pages would (a tail past the end of the file zero-filled).  false
+  // from begin_read: refused, nothing in flight (no end_read).  On Windows it is an overlapped read, and several begun
+  // on one or more files are in flight at once; elsewhere begin_read reads the pages itself (false where that read
+  // fails) and end_read only reports.  The buffer must stay until end_read.
+  bool begin_read(uint64_t aligned_offset, void* aligned_buf, size_t aligned_bytes, DirectRead* r,
+                  std::string* err = nullptr) const;
+  bool end_read(DirectRead* r, std::string* err = nullptr) const;
 
   // Reads an arbitrary [offset, offset + bytes) byte range without polluting the OS page cache.
   // Uses zero-copy direct I/O when offset, dst, and bytes are aligned; otherwise stages through
@@ -100,6 +125,14 @@ class MappedFile {
   bool read_direct(uint64_t offset, void* dst, size_t bytes) const;
   bool read_direct_batch(const DirectFile::PageRead* reqs, size_t count) const;
   bool direct_active() const;
+  // This file opened again by its path for unbuffered reads (DirectFile::kUnbuffered), or null where that open fails,
+  // finds another file at the path than the one mapped, or reads through the file cache after all (the file system
+  // refused unbuffered reads).
+  std::unique_ptr<DirectFile> open_unbuffered() const;
+  // Reads the page holding `offset` through the file cache, as an ordinary read would, and returns the milliseconds
+  // that took (-1: the read failed).  The page is in the cache afterwards.  A page already there takes a copy's time,
+  // one that is not a read from the disk: a caller compares the two (os has no query of the file cache on Windows).
+  double cached_page_read_ms(uint64_t offset) const;
 
  private:
   const DirectFile* ensure_direct() const;
@@ -292,6 +325,12 @@ bool gpu_memory_paged();
 // pages a load read count as available again (they stay cached; page-locked memory stays); elsewhere nothing (the
 // kernel counts clean file pages as available already).
 void release_working_set();
+// Whether a load reads the part of a model file the file cache cannot keep with unbuffered reads (DirectFile) rather
+// than through the file's mapping.  Windows: yes.  There a load's page faults through a view read a cold 18.5 GiB GGUF
+// at 2.2 GB/s with 17 s of CPU, and left 0.5 GB of RAM available; unbuffered reads of 16 MiB, two in flight, read it at
+// 3.96 GB/s with 0.25 s of CPU and RAM untouched (NVMe, PCIe 4.0).  Elsewhere no: it has not been measured there, and
+// Linux reads a mapping ahead well.
+bool load_reads_unbuffered();
 int cpu_count();
 int process_id();
 // Whether a process of this id runs (one of another user's too).

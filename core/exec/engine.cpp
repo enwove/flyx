@@ -25,6 +25,7 @@
 #include "core/exec/generation.h"
 #include "core/interfaces/atomic_file.h"
 #include "core/interfaces/options.h"
+#include "core/modelfile/load_reads.h"
 #include "core/os/env.h"
 #include "core/os/log.h"
 #include "core/os/os.h"
@@ -110,9 +111,11 @@ class ReadAhead {
       thread_.join();
     }
   }
+  // Whether this load read the file ahead (it fits in the memory available: the file cache keeps it).
+  bool started() const { return thread_.joinable() || stop_; }
   // For the load's report.
   std::string what() const {
-    return (thread_.joinable() || stop_) ? "read ahead" : "not read ahead: " + gb(available_) + " of memory available";
+    return started() ? "read ahead" : "not read ahead: " + gb(available_) + " of memory available";
   }
 
  private:
@@ -4267,10 +4270,23 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     // the open gets AUTO back, the same estimate's choice with that fallback; the engine counts the table as HOST.
     flyx_open_options open_oo = oo;
     if (ple_host_by_auto) open_oo.ple_placement = FLYX_PLE_AUTO;
+    // A model file core does not read ahead, which does not fit beside what the load keeps in host memory either, is
+    // read from the disk past the file cache where the system says that pays (os::load_reads_unbuffered): the file
+    // cache would not keep it for the next load, and a range it does hold is declined (LoadReads' probe).
+    std::unique_ptr<LoadReads> file_reads;
+    if (os::load_reads_unbuffered() && !ahead.started() &&
+        file_.bytes() + open_pinned + open_pageable > before_open.available)
+      file_reads = std::make_unique<LoadReads>(file_.mapped_files());
+    open_oo.file_reads = file_reads ? file_reads->abi() : nullptr;
     if (const int rc = api_->open(&model_->desc(), &open_oo, &bm_); rc != 0) {
       attempt_err = std::string("backend open: ") + api_->last_error();
       ok = false;
       oom = rc == FLYX_ERR_OOM;
+    }
+    if (file_reads) {
+      const LoadReads::Report r = file_reads->report();
+      if (opt_.verbose && (r.reads || r.resident || r.failed)) log::info("flyx: load reads: %s", file_reads->what().c_str());
+      file_reads.reset();
     }
     t[5] = os::now_ms();
     opened = ok;
