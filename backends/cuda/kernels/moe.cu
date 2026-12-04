@@ -2431,8 +2431,8 @@ int moe_packed_chunk(const MoeScratch* sc, const Launch& L, int rows, int pass, 
   return group > chunk && sc->q8_capacity() / size_t(group) >= inputs ? group : chunk;
 }
 
-bool moe_round_scratch(const ExpertMat& W, int rows, int top_k, const MoeScratch* sc) {
-  return rows > 0 && rows <= FLYX_MAX_ROWS && sc && rows <= sc->chunk_rows && W.n_experts <= sc->max_experts &&
+bool moe_round_scratch(const ExpertMat& W, int rows, int top_k, const MoeScratch* sc, int most_rows = FLYX_MAX_ROWS) {
+  return rows > 0 && rows <= most_rows && sc && rows <= sc->chunk_rows && W.n_experts <= sc->max_experts &&
          top_k > 0 && top_k <= sc->max_top_k && sc->pairs && sc->tasks && sc->n_tasks;
 }
 
@@ -3131,8 +3131,9 @@ bool moe_q8_mins(const ExpertMat& W) {
   return ops && ops->mins;
 }
 
-bool moe_round_q8(const ExpertMat& W, int rows, int top_k, int K, const MoeScratch* sc) {
-  if (!W.packed() || !W.blk.q8 || K <= 0 || K % 32 != 0 || !moe_round_scratch(W, rows, top_k, sc)) return false;
+bool moe_round_q8(const ExpertMat& W, int rows, int top_k, int K, const MoeScratch* sc, int most_rows) {
+  if (!W.packed() || !W.blk.q8 || K <= 0 || K % 32 != 0 || !moe_round_scratch(W, rows, top_k, sc, most_rows))
+    return false;
   // A format with minima: whole warps of four groups only (K % 128), where k_moe_stage_q8's half-group sums, which
   // rmsnorm_moe_q8 has to reproduce, have every lane of the warp behind them.
   const bool sums_ok = !moe_q8_mins(W) || (sc->q8_s && K % 128 == 0);
@@ -3153,10 +3154,11 @@ ExpertMat nvfp4_q8_view(const ExpertMat& W) {
   return v;
 }
 
-bool moe_round_q8(const ExpertMat& W, int rows, int top_k, int K, const MoeScratch* sc, const Launch& L) {
+bool moe_round_q8(const ExpertMat& W, int rows, int top_k, int K, const MoeScratch* sc, const Launch& L,
+                  int most_rows) {
   if (!W.packed() && W.q && moe_nvfp4_rounds_kind(L, rows) == kNvfp4RoundsQ8)
-    return moe_round_q8(nvfp4_q8_view(W), rows, top_k, K, sc);
-  return moe_round_q8(W, rows, top_k, K, sc);
+    return moe_round_q8(nvfp4_q8_view(W), rows, top_k, K, sc, most_rows);
+  return moe_round_q8(W, rows, top_k, K, sc, most_rows);
 }
 
 int moe_nvfp4_rounds_kind(const Launch& L, int rows) {
@@ -3263,7 +3265,9 @@ int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eid
   if (mact.bias && first >= 0) throw std::logic_error("moe_gate_up: gate|up biases on an expert bank");
   cudaStream_t st = L.st;
   const int N_work = fuse_act ? I : W.N;
-  if (q8_ready && !moe_round_q8(W, rows, top_k, K, sc))
+  // (rows staged ahead: a round's 1..16, or a wide round's from the layer that staged them, Launch::round_rows)
+  if (q8_ready &&
+      !moe_round_q8(W, rows, top_k, K, sc, L.round_rows && !act_bf16 ? FLYX_MAX_WIDE_ROWS : FLYX_MAX_ROWS))
     throw std::runtime_error("moe_gate_up: pre-staged input requires a staged Q8 round");
   if (act_bf16 && !moe_round_q8(W, rows, top_k, K, sc) && !moe_mxfp4_bf16_act_staged(W, rows, L))
     throw std::runtime_error("moe_gate_up: BF16 output requires a staged Q8 round or a pass on MXFP4 bf16 experts");

@@ -364,7 +364,7 @@ void rmsnorm_split(const float* x, int ldx, const float* w, float offset, float 
                    const Launch& L, bool q8, float* also) {
   Out o = split_out(L, rows, n, q8);
   o.also = also;
-  if (q8 && rows <= 16)
+  if (q8 && (rows <= 16 || L.round_rows))  // a round's rows, a wide round's too: the round's layout
     k_rmsnorm_q8<Q8Also::None><<<dim3(rows, ceil_div(n, 512)), 512, 0, L.st>>>(x, ldx, w, offset, eps, o, n, n);
   else if (rows <= 16)
     k_rmsnorm_spread<<<dim3(rows, ceil_div(n, 512)), 512, 0, L.st>>>(x, ldx, w, offset, eps, o, n, n);
@@ -384,25 +384,32 @@ void rmsnorm_q8_split(const float* x, int ldx, const float* w, float offset, flo
 }
 
 void rmsnorm_q8_inputs(const NormRows* in, int inputs, int rows, int n, const Launch& L) {
-  if (inputs < 1 || inputs > kRoundGroupInputs || rows < 1 || rows > 16 || n <= 0 || n % 32)
-    throw std::runtime_error("rmsnorm_q8_inputs: expected 1..16 rows of complete Q8 groups of up to 3 inputs");
-  NormInputs ni{};
-  for (int g = 0; g < inputs; ++g) {
-    ni.x[g] = in[g].x;
-    ni.w[g] = in[g].w;
-    ni.ldx[g] = in[g].ldx;
-    ni.offset[g] = in[g].offset;
-    ni.eps[g] = in[g].eps;
-  }
-  // The inputs' rows one after the other, laid out as a round's (split_out's q8 rows of each input).
+  if (inputs < 1 || inputs > kRoundGroupInputs || rows < 1 || rows > (L.round_rows ? FLYX_MAX_WIDE_ROWS : 16) ||
+      n <= 0 || n % 32)
+    throw std::runtime_error("rmsnorm_q8_inputs: expected a round's rows of complete Q8 groups of up to 3 inputs");
+  // The inputs' rows one after the other, laid out as a round's (split_out's q8 rows of each input); a wide round's
+  // rows a part after the other, a launch a part, as its group's launches read them (round_parts).
   const Scratch& sc = scratch(L);
   check_fits(size_t(inputs) * rows * n, sc.q8_round_cap, "a group's inputs in 8 bits");
-  Out o{};  // the 8-bit rows alone, each member by its name
-  o.q8 = sc.q8;
-  o.q8_d = sc.q8_scale;
-  o.q8_sums = sc.q8_sums;
-  o.q8_k = n;
-  k_rmsnorm_q8_inputs<<<dim3(rows, ceil_div(n, 512), inputs), 512, 0, L.st>>>(ni, o, n);
+  RoundPart parts[kRoundParts16];
+  const int n_parts = round_parts(rows, L, parts);
+  for (int p = 0; p < n_parts; ++p) {
+    const size_t before = size_t(inputs) * parts[p].row0 * n;  // the values of the parts before
+    NormInputs ni{};
+    for (int g = 0; g < inputs; ++g) {
+      ni.x[g] = in[g].x + size_t(parts[p].row0) * in[g].ldx;
+      ni.w[g] = in[g].w;
+      ni.ldx[g] = in[g].ldx;
+      ni.offset[g] = in[g].offset;
+      ni.eps[g] = in[g].eps;
+    }
+    Out o{};  // the 8-bit rows alone, each member by its name
+    o.q8 = sc.q8 + before;
+    o.q8_d = sc.q8_scale + before / 32;
+    o.q8_sums = sc.q8_sums + before / 16;
+    o.q8_k = n;
+    k_rmsnorm_q8_inputs<<<dim3(parts[p].rows, ceil_div(n, 512), inputs), 512, 0, L.st>>>(ni, o, n);
+  }
 }
 
 void rmsnorm_moe_q8(const float* x, int ldx, const float* w, float offset, float eps, float* y, int ldy, int rows,

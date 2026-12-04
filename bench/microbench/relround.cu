@@ -22,8 +22,8 @@
 // position CTX), for rounds of SEQS, 2 SEQS, ... rows up to 48 (a sequence 16 at most), the rows dealt evenly: us a
 // visit of the prep, of the attention and of the pair, and of the attention as a launch a sequence (rel_attention on
 // each sequence's rows, float32 rows out: what a round does where one launch does not take its sequences together).
-// A round of more than 16 rows writes float32 rows too (the output projection's 8-bit rows are a round's of up to
-// 16).
+// A round of more than 16 rows writes float32 rows too (the benchmark's scratch holds a round's 16 rows in 8 bits;
+// a session laid out for wide rounds holds a wide round's, and its attention writes those).
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -186,7 +186,7 @@ struct Bench {
                        r_in, kNh * kDr, qcw, rcw, 6.f, 4.f, 1e-6f, 1024, 0.25f, kNh, kNkv, kHd, kDr, swa, qbuf, rel_q,
                        st, &sc);
   }
-  // The output projection's 8-bit rows out (a round of up to 16 rows), or float32 rows.
+  // The output projection's 8-bit rows out (up to the 16 rows the benchmark's scratch holds), or float32 rows.
   void attend_seqs(const std::vector<RelSeq>& table, const RelSeq* dev, int window) {
     const bool q8 = table.size() <= size_t(FLYX_MAX_ROWS);
     rel_attention_seqs(table.data(), dev, int(table.size()), qbuf, rel_q, rel_bias, sink, kNh, gate, kQDim, kNh, kNkv,

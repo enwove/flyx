@@ -1708,14 +1708,17 @@ void test_fused_rounds(const std::filesystem::path& path, const std::string& mod
 // after the prompt, a lookup round of 31, 47 or 63 given drafts (plain decoding's own continuation, so every row is
 // accepted) gives plain decoding's tokens, and the two plain rounds after it the logits plain decoding has at those
 // positions, bit for bit: what the round's rows left in the caches is what the plain rounds of those rows leave
-// (the head's logits of a wide round's own rows are not kept a row each).  opts: both engines'.
+// (the head's logits of a wide round's own rows are not kept a row each).  opts: both engines'; kv: their K/V
+// caches (FLYX_KV_16, FLYX_KV_FP8).
 void test_wide_round_rows(const std::filesystem::path& path, const std::string& what,
-                          const std::vector<int32_t>& prompt, const std::string& opts) {
-  auto plain = load_engine(path.string(), "cuda", {.prefill_chunk = 64, .backend_opts = "head_cert=0," + opts});
+                          const std::vector<int32_t>& prompt, const std::string& opts, int kv = FLYX_KV_16) {
+  auto plain =
+      load_engine(path.string(), "cuda", {.prefill_chunk = 64, .kv = kv, .backend_opts = "head_cert=0," + opts});
   auto wide = load_engine(path.string(), "cuda",
                           {.speculative = true,
                            .lookup = true,
                            .prefill_chunk = 64,
+                           .kv = kv,
                            .backend_opts = "head_cert=0,wide=1," + opts});
   const int vocab = plain->model().desc().vocab, prefix = int(prompt.size());
   constexpr int kAfter = 2;  // plain rounds after the wide one
@@ -5034,6 +5037,29 @@ void test_shared_rounds(const std::filesystem::path& dir, const std::string& mod
   }
 }
 
+// The wide rounds' run (inkling2_test WORK_DIR cuda --wide-rounds; ctest's inkling2_cuda_wide), on the tiny file
+// whose every dense projection, sink and tap is Q8_0 beside NVFP4 and Q8_0 experts (ggml-org's Inkling-2-Mini NVFP4
+// layout), each row of a wide round through the fused layers (the group's parts, the boundaries and the norms in 8
+// bits a row a block).  One sequence's lookup rounds of 31, 47 and 63 drafts (numerics class R): with the launches
+// of 16 rows and of 32, a launch a projection, the generic layers, no graphs, programmatic dependent launch on and
+// off, the experts' tasks of four pairs (their gate|up and its SiTU apart) and of whole experts (the fused gate|up)
+// whatever the GPU's table says, and FP8 K/V caches.
+void test_wide_rounds(const std::filesystem::path& dir, const TinySpec& spec, const std::vector<int32_t>& prompt) {
+  TinySpec packed = spec;
+  packed.gguf_experts = true;
+  packed.q8_attn = true;
+  const auto path = dir / "tiny_inkling2_q8_proj.gguf";
+  write_tiny_inkling2(path, packed, true, 2006);
+  const std::string q8x = "moe_nvfp4_rounds=q8,moe_situ=exact,expert_cpu_order=gpu,";
+  for (const std::string o : {"round_wide=16", "round_wide=32", "round_wide=32,attn_group=0",
+                              "round_wide=16,fusion=0", "round_wide=32,graphs=0", "round_wide=32,pdl=0",
+                              "round_wide=32,pdl=1", "round_wide=32,moe_expert_tasks=0",
+                              "round_wide=32,moe_expert_tasks=2"})
+    test_wide_round_rows(path, "Q8_0 projections (" + o + ")", prompt, q8x + o);
+  for (const std::string o : {"round_wide=16", "round_wide=32"})
+    test_wide_round_rows(path, "Q8_0 projections, FP8 K/V (" + o + ")", prompt, q8x + o, FLYX_KV_FP8);
+}
+
 // DSpark's two-stage draft head in shared rounds: the sequences that draft together run the drafter's block once a
 // group (regions/batch_rel.cpp: their block rows through its layers together, the head's 1-bit copy read once, each
 // kernel on a sequence's own state and each of their draft steps' kernels one launch for the group's sequences), and
@@ -5570,7 +5596,8 @@ void test_heads_hosted_copy(const std::string& model, const std::string& what) {
 int main(int argc, char** argv) {
   flyx::test::print_passes = true;
   if (argc < 3) {
-    std::fprintf(stderr, "usage: inkling2_test WORK_DIR cpu_ref|cuda [--layer-major-limit|--device-memory]\n");
+    std::fprintf(stderr, "usage: inkling2_test WORK_DIR cpu_ref|cuda [--layer-major-limit|--device-memory|"
+                         "--wide-rounds]\n");
     return 2;
   }
   const std::filesystem::path dir(argv[1]);
@@ -5587,6 +5614,12 @@ int main(int argc, char** argv) {
       test_mapped_experts(dir, TinySpec{}, prompt);  // writes the file test_mapped_residency loads
       test_mapped_residency(dir, prompt);
       return flyx::test::finish("inkling2_device_memory");
+    }
+    if (argc == 4 && backend == "cuda" && std::string_view(argv[3]) == "--wide-rounds") {
+      std::vector<int32_t> prompt;
+      for (int i = 0; i < 20; ++i) prompt.push_back(10 + (i * 7) % 240);
+      test_wide_rounds(dir, TinySpec{}, prompt);
+      return flyx::test::finish("inkling2_wide_rounds");
     }
     const TinySpec spec;
     const auto bf16_gguf = dir / "tiny_inkling2_bf16.gguf";
@@ -7064,6 +7097,7 @@ int main(int argc, char** argv) {
         std::printf("Inkling-2 Q8_0 projections: rounds of several sequences\n");
         test_shared_rounds(dir, path.string(), dspark_q8.string());
         test_shared_rows_graph(dir, path.string(), dspark_q8.string());
+        // (A wide round's rows on this file: the run of their own, test_wide_rounds.)
         // Gate 3, on the same projections beside the mixed file's experts, whose rounds cpu_ref computes (an NVFP4
         // expert file's 8-bit rounds on NVFP4 experts are a contract of their own).  Every projection of this file
         // rounds its input to 8 bits, where the mixed file's check (15 of 16) has a third of them: 14 of 16 here

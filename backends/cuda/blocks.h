@@ -474,6 +474,10 @@ struct MoeBlock {
   int loop_rank = 0;
   LoopWeights loop_ctrl;
   int sconv = -1, sconv_offset = 0;
+  // Whether a wide round's rows (more than FLYX_MAX_ROWS) take this block's fused layer (regions/layers.cpp:
+  // moe_layer): every expert the GPU's own, gate|up one matrix, no shared expert, the block a layer of its own.  Any
+  // other block runs the generic layer on such rows.
+  bool wide_fused() const { return !mapped && !cold_gu && !body_only && !separate_gate_up && !shared_inter; }
 };
 
 // DSpark companion drafter (Inkling-2): 3-layer DFlash with block-uniform SWA/Full + Markov RNN head.

@@ -2218,8 +2218,9 @@ bool gemm_on_glu_bf16(const uint8_t* Q, const uint8_t* S, const float* RS, int N
 // bits as the unfused pair.  attention() with out == nullptr does the same.
 // q8: for GGML block weights whose inputs are 8 bits, the output in 8 bits
 // where the block kernels read it (blocks_stage's work, the same bits; the
-// width a multiple of 32, of 64 for SwiGLU); gemm_presplit then stages nothing.  also: the same values in float32
-// [rows][n] beside them (a block's adapters read those; null: none).
+// width a multiple of 32, of 64 for SwiGLU); gemm_presplit then stages nothing.  A wide round's rows
+// (Launch::round_rows, 17 to FLYX_MAX_WIDE_ROWS) in 8 bits too, laid out as a round's.  also: the same values in
+// float32 [rows][n] beside them (a block's adapters read those; null: none).
 void rmsnorm_split(const float* x, int ldx, const float* w, float offset, float eps, int rows, int n, const Launch& L,
                    bool q8 = false, float* also = nullptr);
 // The same of bf16 rows (a prefill pass's bf16 residual), more than 16 rows.
@@ -2231,7 +2232,8 @@ void rmsnorm_q8_split(const float* x, int ldx, const float* w, float offset, flo
                       const Launch& L);
 // A round's 1..16 rows (n % 32 == 0) of up to kRoundGroupInputs inputs, each through its own norm, in 8 bits in one
 // launch: input g's rows the staged rows g rows .. of the scratch (rmsnorm_split's q8 rows of each input, the same
-// bits), as a group launch reads them (gemm_blocks_round_group).
+// bits), as a group launch reads them (gemm_blocks_round_group).  A wide round's rows (Launch::round_rows): a part of
+// them a launch, the parts one after the other in the scratch (round_parts), as its group's launches read them.
 struct NormRows {
   const float* x = nullptr;  // [rows][ldx]
   int ldx = 0;
@@ -2506,7 +2508,8 @@ struct KvShortConv {
   int ch_total = 0, conv = 0;
 };
 
-// Fused Inkling-2 sublayer boundary for rounds (1..16 rows, H <= 5120):
+// Fused Inkling-2 sublayer boundary for rounds (1..16 rows, a wide round's up to FLYX_MAX_WIDE_ROWS except with the
+// norm in three bf16 parts; H <= 5120):
 // shortconv_pass(post_raw) + residual update (+ optional res_push to bank) + attn_res_mix (+ optional rmsnorm).
 // A row runs on 512 threads: one block, or on sm_90 and later a float4 row over a cluster of blocks
 // (KernelOptions::sc_cluster of them).  Bit-identical to separate shortconv_pass + res_push + attn_res_mix +
@@ -2856,8 +2859,10 @@ int moe_gate_up_dp4a(int tuning, int dtype, int rows);
 bool moe_expert_tasks(const Launch& L, const ExpertMat& W, int rows, int K);
 // What one of a fused round's MoE kernels may leave for the next without a staging launch between them, the
 // round's 1..16 rows in one chunk of the scratch.  moe_round_q8: the gate|up GEMM on W reads rows staged in 8 bits
-// (q8_ready below: staged already, by rmsnorm_moe_q8); moe_round_bf16_down: the NVFP4 down GEMM in MMA mode (L's
-// options without moe_vec) reads bf16 rows (act_bf16 below: where the gate|up GEMM wrote them).
+// (q8_ready below: staged already, by rmsnorm_moe_q8), up to most_rows of them: a wide round's rows
+// (FLYX_MAX_WIDE_ROWS) only for the layer that stages those and runs the pair on them (regions/layers.cpp:
+// moe_layer's wide round; every other caller's rows are a round of 16's); moe_round_bf16_down: the NVFP4 down GEMM
+// in MMA mode (L's options without moe_vec) reads bf16 rows (act_bf16 below: where the gate|up GEMM wrote them).
 bool moe_q8_mins(const ExpertMat& W);
 // The kernels the options give NVFP4 experts' rounds: moe_vec's vector kernels, else moe_nvfp4_rounds.
 inline int nvfp4_rounds_of(const KernelOptions& k) { return k.moe_vec ? kNvfp4RoundsVec : k.moe_nvfp4_rounds; }
@@ -2876,9 +2881,11 @@ bool moe_situ_exact(const Launch& L, int rows, const ExpertMat& W);
 // its S plane the scales, two e4m3 bytes a 32-value block, its gains): what moe_bank_gate_up and moe_bank_down run
 // in a call moe_nvfp4_rounds_kind gives kNvfp4RoundsQ8.  Other mats unchanged.
 ExpertMat nvfp4_q8_view(const ExpertMat& W);
-bool moe_round_q8(const ExpertMat& W, int rows, int top_k, int K, const MoeScratch* sc);
+bool moe_round_q8(const ExpertMat& W, int rows, int top_k, int K, const MoeScratch* sc,
+                  int most_rows = FLYX_MAX_ROWS);
 // The same for the kernels a call of these options takes: NVFP4 experts too where their rounds take 8-bit inputs.
-bool moe_round_q8(const ExpertMat& W, int rows, int top_k, int K, const MoeScratch* sc, const Launch& L);
+bool moe_round_q8(const ExpertMat& W, int rows, int top_k, int K, const MoeScratch* sc, const Launch& L,
+                  int most_rows = FLYX_MAX_ROWS);
 bool moe_round_q8_down(const ExpertMat& W, int rows, int top_k, int K, const MoeScratch* sc, const Launch& L);
 bool moe_round_bf16_down(const ExpertMat& W, int rows, int top_k, int K, const MoeScratch* sc, const Launch& L);
 // gate_up over selected experts eidx [rows, top_k]: fuse_act=false writes [rows*top_k, 2*I];

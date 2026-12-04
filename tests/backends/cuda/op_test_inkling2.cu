@@ -6758,13 +6758,19 @@ bool all_bytes(const std::vector<uint8_t>& b, uint8_t v) {
 
 // One launch of shortconv_res_mix_norm_seqs for the sequences of `specs` against (a) shortconv_res_mix_norm launched
 // for each sequence on its own rows, (b) the generic kernels (a shortconv_pass a sequence, the bank's push,
-// attn_res_mix and the norm on every row), byte for byte, and (c) the float64 ops on the launch's inputs.
+// attn_res_mix and the norm on every row), byte for byte, and (c) the float64 ops on the launch's inputs.  More than
+// FLYX_MAX_ROWS rows in all: a wide round's (Launch::round_rows, the 8-bit rows in a round's layout; no norm in
+// three bf16 parts).  One sequence of more than FLYX_MAX_ROWS rows (a wide round of its own): its launch of
+// shortconv_res_mix_norm against (b) and (c).
 void sublayer_seqs_case(const SublayerSeqsCase& c, const std::vector<SublayerSeqSpec>& specs, const std::string& sets) {
   using Norm = SublayerNorm;
   const int H = c.H, nb = c.blocks, nq = c.queries, conv = c.conv, hist = conv - 1, depth = nb + int(c.push);
   const int ch_off = 256, ch_total = ch_off + H, n = int(specs.size());
   const float noff = 0.f, neps = 1e-6f;
-  const size_t w_stride = size_t(hist) * ch_total, r_stride = size_t(FLYX_MAX_ROWS) * ch_total;
+  int most = 0;  // the rows of the sequence of most
+  for (const SublayerSeqSpec& q : specs) most = std::max(most, q.rows);
+  const bool alone = most > FLYX_MAX_ROWS;  // one sequence's wide round
+  const size_t w_stride = size_t(hist) * ch_total, r_stride = size_t(std::max(most, FLYX_MAX_ROWS)) * ch_total;
   const std::string what = "sublayer seqs H=" + std::to_string(H) + " M=" + std::to_string(depth + 1) + " nq=" +
                            std::to_string(nq) + " norm=" + std::to_string(int(c.norm)) + (c.push ? " push" : "") +
                            (c.moe_mins ? " mins" : "") + (conv != 4 ? " conv=" + std::to_string(conv) : "") + ", " +
@@ -6777,6 +6783,9 @@ void sublayer_seqs_case(const SublayerSeqsCase& c, const std::vector<SublayerSeq
     first[size_t(i)] = R;
     R += specs[size_t(i)].rows;
   }
+  const bool wide = R > FLYX_MAX_ROWS;  // a wide round's rows
+  if (wide && c.norm == Norm::AttnQ8Split) return;
+  if (alone && n != 1) throw std::logic_error("a sequence's wide round is a round of its own");
   const size_t elems = size_t(R) * H, bytes = elems * sizeof(float);
   const Vec raw = randv(elems, 1.0), cw = randv(size_t(H) * conv, 0.3), xsrc = randv(elems, 0.9);
   const Vec queries = randv(size_t(nq) * H, 0.5), nw = randv(size_t(H), 0.5);
@@ -6818,12 +6827,21 @@ void sublayer_seqs_case(const SublayerSeqsCase& c, const std::vector<SublayerSeq
     return b;
   };
 
-  // The norm's 8-bit rows and bf16 parts go to a scratch: one for each of the three ways.
-  const size_t scratch_size = scratch_bytes(16, 5120, false);
+  // The norm's 8-bit rows and bf16 parts go to a scratch: one for each of the three ways (a wide round's: with
+  // room for its rows in 8 bits, the generic kernels' too).
+  ScratchRoom room;
+  if (wide) room.round_q8 = elems;
+  const size_t scratch_size = scratch_bytes(16, 5120, false, false, true, true, kPlanesStaged, room);
   uint8_t *mem_one = dev<uint8_t>(scratch_size), *mem_all = dev<uint8_t>(scratch_size);
-  const Scratch s_one = scratch_carve(mem_one, scratch_size, 16, 5120, false);
-  const Scratch s_all = scratch_carve(mem_all, scratch_size, 16, 5120, false);
-  const Scratch& s_gen = *TL.scratch;
+  uint8_t* mem_gen = wide ? dev<uint8_t>(scratch_size) : nullptr;
+  const Scratch s_one = scratch_carve(mem_one, scratch_size, 16, 5120, false, false, true, true, kPlanesStaged, room);
+  const Scratch s_all = scratch_carve(mem_all, scratch_size, 16, 5120, false, false, true, true, kPlanesStaged, room);
+  const Scratch s_wide =
+      wide ? scratch_carve(mem_gen, scratch_size, 16, 5120, false, false, true, true, kPlanesStaged, room) : Scratch{};
+  const Scratch& s_gen = wide ? s_wide : *TL.scratch;
+  Launch LG = TL;  // the generic kernels' launch
+  LG.scratch = &s_gen;
+  LG.round_rows = wide;
   auto moe_scratch = [](const Scratch& s) {
     MoeScratch moe{};
     moe.q8_a = s.q8;
@@ -6872,7 +6890,7 @@ void sublayer_seqs_case(const SublayerSeqsCase& c, const std::vector<SublayerSeq
   // (a) A launch a sequence: its rows of post_raw and x_src, a bank of its rows alone, its own outputs.
   reset_state(one);
   std::vector<std::vector<uint8_t>> want_rows(specs.size()), want_state(specs.size());
-  for (int i = 0; i < n; ++i) {
+  for (int i = 0; i < n && !alone; ++i) {
     const int rows = specs[size_t(i)].rows;
     const size_t at = size_t(first[size_t(i)]) * H, count = size_t(rows) * H;
     float *x1 = dev<float>(count), *bank1 = dev<float>(size_t(depth + 1) * count);
@@ -6910,7 +6928,7 @@ void sublayer_seqs_case(const SublayerSeqsCase& c, const std::vector<SublayerSeq
   if (c.norm == Norm::F32) rmsnorm(mix_gen, H, d_nw, noff, neps, ny_gen, H, R, H, 0);
   else if (moe_q8) rmsnorm_moe_q8(mix_gen, H, d_nw, noff, neps, ny_gen, H, R, H, msc_gen, c.moe_mins, 0);
   else if (c.norm == Norm::AttnQ8Split) rmsnorm_q8_split(mix_gen, H, d_nw, noff, neps, R, H, TL);
-  else if (c.norm == Norm::AttnQ8) rmsnorm_split(mix_gen, H, d_nw, noff, neps, R, H, TL, true);
+  else if (c.norm == Norm::AttnQ8) rmsnorm_split(mix_gen, H, d_nw, noff, neps, R, H, LG, true);
   std::vector<std::vector<uint8_t>> gen_rows(specs.size()), gen_state(specs.size());
   for (int i = 0; i < n; ++i) {
     gen_rows[size_t(i)] =
@@ -6949,20 +6967,29 @@ void sublayer_seqs_case(const SublayerSeqsCase& c, const std::vector<SublayerSeq
     Launch LA = TL;
     LA.opt = &o;
     LA.scratch = &s_all;
+    LA.round_rows = wide;
     reset_state(all);
     fill_bank(bank_all);
     CK(cudaMemset(x_all, 0x55, bytes));
     CK(cudaMemset(mix_all, 0x55, size_t(nq) * bytes));
     CK(cudaMemset(ny_all, 0x55, bytes));
     CK(cudaMemset(mem_all, 0x55, scratch_size));
-    shortconv_res_mix_norm_seqs(table.data(), d_table, R, spc_all, d_xsrc, x_all, bank_all, nb, d_q, nq,
-                                mix_rows ? mix_all : nullptr, c.norm, d_nw, noff, neps, ny_all, H,
-                                moe_q8 ? &msc_all : nullptr, c.moe_mins, H, LA);
+    if (alone) {  // the sequence's own launch of its wide round
+      const State& q = all[0];
+      const SublayerPostConv spc{d_raw,    d_cw,     q.win,    w_stride, kSlotCur, next_sel(0), skip(0),
+                                 q.replay, r_stride, kSlotCur, ch_off,   ch_total, conv,        c.push};
+      shortconv_res_mix_norm(spc, d_xsrc, x_all, bank_all, nb, d_q, nq, mix_rows ? mix_all : nullptr, c.norm, d_nw,
+                             noff, neps, ny_all, H, moe_q8 ? &msc_all : nullptr, c.moe_mins, q.P, R, H, LA);
+    } else {
+      shortconv_res_mix_norm_seqs(table.data(), d_table, R, spc_all, d_xsrc, x_all, bank_all, nb, d_q, nq,
+                                  mix_rows ? mix_all : nullptr, c.norm, d_nw, noff, neps, ny_all, H,
+                                  moe_q8 ? &msc_all : nullptr, c.moe_mins, H, LA);
+    }
     CK(cudaGetLastError());
     for (int i = 0; i < n; ++i) {
       const auto got = rows_bytes(x_all, bank_all, mix_all, ny_all, s_all, first[size_t(i)], specs[size_t(i)].rows, R);
       const auto state = state_bytes(all[size_t(i)]);
-      own = own && got == want_rows[size_t(i)] && state == want_state[size_t(i)];
+      own = own && (alone || (got == want_rows[size_t(i)] && state == want_state[size_t(i)]));
       generic = generic && got == gen_rows[size_t(i)] && state == gen_state[size_t(i)];
     }
     // The rows of no sequence: nothing of them written.
@@ -6975,9 +7002,11 @@ void sublayer_seqs_case(const SublayerSeqsCase& c, const std::vector<SublayerSeq
       if (i < n) r = end + specs[size_t(i)].rows;
     }
   }
-  std::printf("  %-4s %s: each sequence's rows, window slots and replay rows the bytes of its own launch "
-              "(a row over %s blocks)\n", own ? "ok" : "FAIL", what.c_str(), ran.c_str());
-  std::printf("  %-4s %s: and of the generic kernels\n", generic ? "ok" : "FAIL", what.c_str());
+  if (!alone)
+    std::printf("  %-4s %s: each sequence's rows, window slots and replay rows the bytes of its own launch "
+                "(a row over %s blocks)\n", own ? "ok" : "FAIL", what.c_str(), ran.c_str());
+  std::printf("  %-4s %s: %s the generic kernels\n", generic ? "ok" : "FAIL", what.c_str(),
+              alone ? "its rows, window slots and replay rows the bytes of" : "and of");
   g_fail += !own + !generic;
   if (!clustered) {
     std::printf("  FAIL %s: a float4 row ran over %s blocks where 8, 4, 1 were asked for\n", what.c_str(), ran.c_str());
@@ -7099,7 +7128,7 @@ void sublayer_seqs_case(const SublayerSeqsCase& c, const std::vector<SublayerSeq
     for (const State& s : *v)
       for (void* p : std::initializer_list<void*>{s.P, s.win, s.replay}) cudaFree(p);
   for (void* p : std::initializer_list<void*>{d_raw, d_cw, d_xsrc, d_q, d_nw, d_bank, x_all, bank_all, mix_all, ny_all,
-                                              x_gen, bank_gen, mix_gen, ny_gen, d_table, mem_one, mem_all})
+                                              x_gen, bank_gen, mix_gen, ny_gen, d_table, mem_one, mem_all, mem_gen})
     cudaFree(p);
 }
 }  // namespace
@@ -7110,7 +7139,9 @@ void sublayer_seqs_case(const SublayerSeqsCase& c, const std::vector<SublayerSeq
 // window slots and replay rows), and against the float64 ops.  1 to 16 rows in all, sequences of 1 to 16 rows from
 // different window and replay slots, plain rounds (a stopped one among them) beside rounds with drafts, rows of no
 // sequence between them; every kernel the launch picks from (each norm mode, 1 to 4 queries, rows of up to 2560
-// values and of more), with and without the bank's push, a row over clusters of 8 and 4 blocks and over one.
+// values and of more), with and without the bank's push, a row over clusters of 8 and 4 blocks and over one.  A
+// sequence's own wide round of 17, 33 and 64 rows (shortconv_res_mix_norm) against the generic kernels and float64:
+// every norm mode but the one in three bf16 parts, which takes 1 to 16 rows.
 void test_inkling2_sublayer_seqs() {
   std::printf("inkling2 shortconv_res_mix_norm_seqs\n");
   using Norm = SublayerNorm;
@@ -7142,6 +7173,9 @@ void test_inkling2_sublayer_seqs() {
       {"16 sequences of a row", ones},
       {"16 rows of one sequence", {{16}}},
       {"2 + 5 + 1 rows and 3 of none", {{2, 1}, {5, 2}, {1, 0, true, true}}},
+      {"17 rows of one sequence (its wide round)", {{17}}},
+      {"33 rows of one sequence (its wide round)", {{33}}},
+      {"64 rows of one sequence (its wide round)", {{64}}},
   };
   for (const SublayerSeqsCase& c : cases)
     for (const auto& s : sets) sublayer_seqs_case(c, s.second, s.first);

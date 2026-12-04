@@ -264,16 +264,17 @@ void check_fits(size_t n, size_t cap, const char* what) {
 // to bf16 in the prefill GEMM's input buffer, or in float32 where the scratch
 // has room for them (NVFP4 inputs: the W4A4 kernels round once);
 // q8 (GGML block weights with 8-bit inputs): in 8 bits where the block
-// kernels read them, a round's layout with its sums up to 16 rows, a prefill
-// pass's beyond.
+// kernels read them, a round's layout with its sums up to 16 rows and for a
+// wide round's rows (Launch::round_rows), a prefill pass's beyond.
 Out split_out(const Launch& L, int rows, int K, bool q8) {
   const Scratch& sc = scratch(L);
   if (q8) {
-    check_fits(size_t(rows) * K, rows <= 16 ? sc.q8_round_cap : sc.abuf_cap, "a fused producer in 8 bits");
+    const bool round = rows <= 16 || L.round_rows;
+    check_fits(size_t(rows) * K, round ? sc.q8_round_cap : sc.abuf_cap, "a fused producer in 8 bits");
     Out o{nullptr, nullptr, nullptr, nullptr};
     o.q8 = sc.q8;
     o.q8_d = sc.q8_scale;
-    o.q8_sums = rows <= 16 ? sc.q8_sums : nullptr;
+    o.q8_sums = round ? sc.q8_sums : nullptr;
     o.q8_k = K;
     return o;
   }

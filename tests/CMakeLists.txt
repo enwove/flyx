@@ -958,6 +958,10 @@ if(TARGET flyx-cuda)
                      cuda --device-memory)
   set_tests_properties(inkling2_cuda_device_memory PROPERTIES RUN_SERIAL TRUE)
   set_property(TEST inkling2_cuda_device_memory APPEND PROPERTY LABELS gpu_serial)
+  # A wide round's rows (17 to 64) on the fused layers, one sequence's lookup rounds and rounds of several sequences
+  # whose sessions hold them (test_wide_rounds): a run of its own beside the runs above, which quick does not take.
+  flyx_register_test(inkling2_cuda_wide inkling2_test ${CMAKE_BINARY_DIR}/inkling2_assets/cuda_wide cuda
+                     --wide-rounds)
 
   add_test(NAME scheduler_cuda COMMAND scheduler_test ${ASSETS}/tiny.flyx cuda)
   set_tests_properties(scheduler_cuda PROPERTIES FIXTURES_REQUIRED assets)

@@ -1499,7 +1499,7 @@ __device__ __forceinline__ void put_q8_groups(const Out& o, int row, int grp0, c
 }
 
 // ---- shortconv_res_mix_norm ---------------------------------------------------------------
-// Fused sublayer boundary for rounds (1..16 rows, H <= 5120, n_blocks + res_push + 1 <= kMaxResStates):
+// Fused sublayer boundary for rounds (a round's rows, H <= 5120, n_blocks + res_push + 1 <= kMaxResStates):
 //   shortconv_pass(post_raw) + residual(+res_push to bank) + attn_res_mix + optional rmsnorm
 //   (F32/MoeQ8/AttnQ8Split/AttnQ8).
 // One block a row: the H-float shared row forwards the rounded residual to AttnRes.
@@ -5748,8 +5748,10 @@ void launch_sublayer(const RelSeq* seqs, const SublayerPostConv& sc, const float
                      int n_blocks, const float* queries, int n_queries, float* mix_out, SublayerNorm norm_mode,
                      const float* norm_w, float norm_offset, float norm_eps, float* norm_y, int ldy,
                      const MoeScratch* msc, bool moe_mins, const DevParams* P, int rows, int H, const Launch& L) {
-  if (rows < 1 || rows > FLYX_MAX_ROWS || H <= 0 || H > 5120)
-    throw std::invalid_argument("shortconv_res_mix_norm: expects 1..16 rows and H <= 5120");
+  if (rows < 1 || rows > (L.round_rows ? FLYX_MAX_WIDE_ROWS : FLYX_MAX_ROWS) || H <= 0 || H > 5120)
+    throw std::invalid_argument("shortconv_res_mix_norm: expects a round's rows and H <= 5120");
+  if (rows > FLYX_MAX_ROWS && norm_mode == SublayerNorm::AttnQ8Split)
+    throw std::invalid_argument("shortconv_res_mix_norm: the norm in three bf16 parts takes 1..16 rows");
   if (sc.conv < 2 || sc.conv > kMaxShortConv) throw std::invalid_argument("shortconv_res_mix_norm: conv out of range");
   if (sc.next_sel >= 0 && sc.next_sel == sc.in_sel)
     throw std::invalid_argument("shortconv_res_mix_norm: next_sel must not alias in_sel");
