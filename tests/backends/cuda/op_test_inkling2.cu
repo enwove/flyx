@@ -2656,6 +2656,149 @@ void test_moe_dp4a_variants() {
     CK(cudaFree(p));
 }
 
+// Whole-expert tasks (option moe_expert_tasks: k_moe_blocks_q8_expert) against each row alone, the one-row kernel's
+// bits: NVFP4's planes in 8 bits and Q8_0, K of one to four units a lane (96: lanes without a unit; 1152 and 2304:
+// lanes of one unit more than the others; 4096), rounds of 2 to 48 rows whose experts have from one pair to one in
+// every row (33 and 48 rows: more than the 32 pairs of a task), raw gate|up, fused SiTU in float32 and bf16, each
+// pair's down row and the weighted sum; odd widths, so the last warp and column group are partly filled, and padding
+// after every output row, which no kernel may write.
+void test_moe_expert_tasks() {
+  constexpr int R = 48, E = 15, top_k = 4, I = 35, H = 37;
+  constexpr int ld_down = H + 5;
+  seed("inkling2_moe_expert_tasks");
+  std::vector<int> ids(R * top_k);
+  for (int r = 0; r < R; ++r) {
+    // Expert 0 in every row, in turning slots; expert 1 once; experts 2..7 nine rows each; 8..11 twelve each; 12..14
+    // sixteen each.
+    ids[r * top_k + r % 4] = 0;
+    ids[r * top_k + (r + 1) % 4] = r == 0 ? 1 : 2 + (r - 1) / 9;
+    ids[r * top_k + (r + 2) % 4] = 8 + r % 4;
+    ids[r * top_k + (r + 3) % 4] = 12 + r % 3;
+  }
+  int* eidx = dev<int>(ids.size());
+  CK(cudaMemcpy(eidx, ids.data(), ids.size() * sizeof(int), cudaMemcpyHostToDevice));
+  float* weights = up(randv(ids.size(), 0.5));
+  float* scales = up({0.75, 0.125, 0.625, 1.5, 0.5, 0.25, 1.25, 0.875, 1.125, 0.375, 2.0, 0.0625, 1.75, 0.3125, 0.9375});
+  for (int dtype : {FLYX_DT_GGML_NVFP4, FLYX_DT_GGML_Q8_0}) {
+    const bool nvfp4 = dtype == FLYX_DT_GGML_NVFP4;
+    const char* name = nvfp4 ? "NVFP4" : block_type(dtype).name;
+    for (int K : {2304, 1152, 4096, 96}) {
+      seed("inkling2_moe_expert_tasks_weights", dtype * 8192 + K);
+      const int ldx = K + 3;
+      float* x = up(randv(size_t(R) * ldx, 0.125));
+      float* down_x = up(randv(size_t(R) * top_k * ldx, 0.125));
+      MoeScratch sc{};
+      sc.chunk_rows = R;
+      sc.max_experts = E;
+      sc.max_top_k = top_k;
+      sc.pairs = dev<int>(ids.size());
+      sc.tasks = dev<MoeTask>(ids.size());
+      sc.n_tasks = dev<int>(1);
+      sc.stage_elems = ids.size() * K;
+      sc.q8_a = dev<int8_t>(sc.stage_elems);
+      sc.q8_d = dev<float>(sc.stage_elems / 32);
+      sc.q8_s = dev<float>(sc.stage_elems / 16);
+      float* pairs_out = dev<float>(ids.size() * H);
+      float* sum_out = dev<float>(size_t(R) * ld_down);
+      auto matrix = [&](int cols) {
+        ExpertMat w{};
+        w.n_experts = E;
+        w.N = cols;
+        w.rs = scales;
+        if (nvfp4) {
+          const size_t n_q = size_t(E) * cols * (K / 2), n_s = size_t(E) * cols * (K / 16);
+          std::vector<uint8_t> hq(n_q), hs(n_s);
+          for (size_t i = 0; i < n_q; ++i) hq[i] = uint8_t(rng() & 0xFFu);
+          for (size_t i = 0; i < n_s; ++i) hs[i] = uint8_t(rng() & 0xFFu);
+          uint8_t* dq = dev<uint8_t>(n_q);
+          uint8_t* ds = dev<uint8_t>(n_s);
+          CK(cudaMemcpy(dq, hq.data(), n_q, cudaMemcpyHostToDevice));
+          CK(cudaMemcpy(ds, hs.data(), n_s, cudaMemcpyHostToDevice));
+          w.q = dq;
+          w.s = ds;
+        } else {
+          const BlockType& bt = block_type(dtype);
+          w.blk = up_blocks(dtype, random_blocks(bt, size_t(E) * cols * (K / flyx_block_values(dtype))), E * cols);
+          w.blk.q8 = true;
+        }
+        return w;
+      };
+      const ExpertMat gu = matrix(2 * I), dn = matrix(H);
+      KernelOptions base_opts{};
+      if (nvfp4) base_opts.moe_nvfp4_rounds = kNvfp4RoundsQ8;
+      base_opts.moe_expert_tasks = 0;
+      Launch base_launch = TL;
+      base_launch.opt = &base_opts;
+      base_launch.round_rows = true;
+      KernelOptions options = base_opts;
+      options.moe_expert_tasks = 2;
+      Launch launch = base_launch;
+      launch.opt = &options;
+      {
+        const ExpertMat view = nvfp4 ? nvfp4_q8_view(gu) : gu;
+        const bool takes = moe_expert_tasks(launch, view, 2, K) && !moe_expert_tasks(launch, view, 1, K) &&
+                           !moe_expert_tasks(base_launch, view, 16, K) && !moe_expert_tasks(launch, view, 2, 4128);
+        std::printf("  %-4s MoE %s K=%d: whole-expert tasks from two rows on, K up to 4096\n", takes ? "ok" : "FAIL",
+                    name, K);
+        g_fail += !takes;
+      }
+      auto check = [&](const char* op, int words_per_row, int max_rows, auto run) {
+        float* alone = dev<float>(R * words_per_row);
+        float* got = dev<float>(R * words_per_row);
+        CK(cudaMemset(alone, 0xff, R * words_per_row * sizeof(float)));
+        for (int r = 0; r < R; ++r) run(r, 1, base_launch, alone + r * words_per_row);
+        for (int rows : {2, 3, 5, 16, 17, 33, R}) {
+          if (rows > max_rows) continue;
+          const size_t words = size_t(rows) * words_per_row;
+          CK(cudaMemset(got, 0xff, words * sizeof(float)));
+          run(0, rows, launch, got);
+          expect_device_bits(std::string("MoE ") + name + " K=" + std::to_string(K) + " " + op +
+                                 " whole-expert tasks R=" + std::to_string(rows) + " vs default R=1",
+                             got, alone, words);
+        }
+        CK(cudaFree(alone));
+        CK(cudaFree(got));
+      };
+      for (bool fused : {false, true}) {
+        const int ld = (fused ? I : 2 * I) + 5;
+        check(fused ? "SiTU" : "gate|up", top_k * ld, R, [&](int r, int rows, const Launch& L, float* out) {
+          moe_gate_up(x + r * ldx, ldx, gu, eidx + r * top_k, rows, top_k, I, K, MoeAct{FLYX_MOE_SITU, 6.f, 8.f}, fused,
+                      out, ld, &sc, L);
+        });
+      }
+      // Four bf16 slots of I values a row are 2 I 32-bit words: the stored bf16 bits.  (A round's staged rows: 16
+      // rows or fewer.)
+      check("BF16 SiTU", 2 * I, FLYX_MAX_ROWS, [&](int r, int rows, const Launch& L, float* out) {
+        moe_stage_q8(x + r * ldx, ldx, K, rows, sc, moe_q8_mins(gu), L.st);
+        moe_gate_up(x + r * ldx, ldx, gu, eidx + r * top_k, rows, top_k, I, K, MoeAct{FLYX_MOE_SITU, 6.f, 8.f}, true,
+                    nullptr, I, &sc, L, true, reinterpret_cast<bf16*>(out));
+      });
+      for (bool per_expert : {true, false}) {
+        check(per_expert ? "down experts" : "down sum", per_expert ? top_k * H : ld_down, R,
+              [&](int r, int rows, const Launch& L, float* out) {
+                MoeScratch down_sc = sc;
+                down_sc.down_buf = per_expert ? out : pairs_out;
+                moe_down(down_x + r * top_k * ldx, ldx, dn, eidx + r * top_k, weights + r * top_k, rows, top_k, H, K,
+                         per_expert ? sum_out : out, ld_down, false, &down_sc, L);
+              });
+      }
+      for (const ExpertMat& w : {gu, dn}) {
+        if (nvfp4) {
+          CK(cudaFree(const_cast<uint8_t*>(w.q)));
+          CK(cudaFree(const_cast<uint8_t*>(w.s)));
+        } else {
+          CK(cudaFree(const_cast<uint8_t*>(w.blk.data)));
+          CK(cudaFree(const_cast<uint16_t*>(w.blk.scales)));
+        }
+      }
+      for (void* p : std::initializer_list<void*>{x, down_x, sc.pairs, sc.tasks, sc.n_tasks, sc.q8_a, sc.q8_d, sc.q8_s,
+                                                  pairs_out, sum_out})
+        CK(cudaFree(p));
+    }
+  }
+  for (void* p : std::initializer_list<void*>{eidx, weights, scales}) CK(cudaFree(p));
+}
+
 }  // namespace
 
 // Option moe_pairs_f16: a prompt pass's down GEMM with its pairs in binary16, against the host's sums of the pass's
@@ -2912,6 +3055,7 @@ void test_inkling2_moe() {
   test_inkling2_moe_norm();
   test_moe_gate_up_rules();
   test_moe_dp4a_variants();
+  test_moe_expert_tasks();
   std::printf("inkling2 moe (route, situ, gate_up, down)\n");
   {
     const int rows = 3, top_k = 5, hidden = 37;
@@ -4061,7 +4205,8 @@ void test_inkling2_moe() {
       struct Got {
         Vec raw, act, unfused, out;
       };
-      auto run = [&](const KernelOptions* o, int r0, int rows, int pass, bool round) {
+      // serve: the down GEMM over the fused gate|up GEMM's tasks (moe_gate_up's return), else over its own.
+      auto run = [&](const KernelOptions* o, int r0, int rows, int pass, bool round, bool serve = false) {
         Launch l = TL;
         l.opt = o;
         l.pass_rows = pass;
@@ -4074,9 +4219,10 @@ void test_inkling2_moe() {
         moe_gate_up(d_x + size_t(r0) * H, H, w_gu, d_eidx + pair, rows, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb},
                     false, raw, 2 * I, &msc, l);
         situ_rows(raw, 2 * I, I, beta, lb, unfused, I, int(M), 0);
-        moe_gate_up(d_x + size_t(r0) * H, H, w_gu, d_eidx + pair, rows, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb},
-                    true, act, I, &msc, l);
-        moe_down(act, I, nvfp4_down, d_eidx + pair, d_ew + pair, rows, top_k, H, I, y, H, false, &msc, l);
+        const int grouped = moe_gate_up(d_x + size_t(r0) * H, H, w_gu, d_eidx + pair, rows, top_k, I, H,
+                                        MoeAct{FLYX_MOE_SITU, beta, lb}, true, act, I, &msc, l);
+        moe_down(act, I, nvfp4_down, d_eidx + pair, d_ew + pair, rows, top_k, H, I, y, H, false, &msc, l, nullptr,
+                 serve ? grouped : 0);
         Got g{down(raw, M * 2 * I), down(act, M * I), down(unfused, M * I), down(y, size_t(rows) * H)};
         for (void* q : {(void*)raw, (void*)act, (void*)unfused, (void*)y}) cudaFree(q);
         return g;
@@ -4128,6 +4274,31 @@ void test_inkling2_moe() {
         }
         expect_bits(at + " == each row alone (gate|up)", g.act, each.act);
         expect_bits(at + " == each row alone (down)", g.out, each.out);
+      }
+      // Whole-expert tasks (option moe_expert_tasks): the same against float64 and each row alone, the down GEMM
+      // over its own tasks and over the gate|up GEMM's.
+      {
+        KernelOptions expert_opts = q8_opts;
+        expert_opts.moe_expert_tasks = 2;
+        for (const Case& c : {Case{16, 8, false, "8 rows"}, Case{0, 16, false, "16 rows"},
+                              Case{0, R, true, "a wide round of 37"}})
+          for (bool serve : {false, true}) {
+            const Got g = run(&expert_opts, c.r0, c.rows, 0, c.round, serve), w = want(c.r0, c.rows);
+            const std::string at = std::string("nvfp4 q8 rounds, whole-expert tasks, ") + c.what +
+                                   (serve ? ", down over the gate|up tasks" : "");
+            expect(at + " gate|up raw", g.raw, w.raw, 5e-5);
+            expect(at + " gate|up SiTU", g.act, w.act, 1.5e-4);
+            expect(at + " down", g.out, w.out, 5e-5);
+            expect_bits(at + " fused == unfused", g.act, g.unfused);
+            Got each;
+            for (int r = c.r0; r < c.r0 + c.rows; ++r) {
+              const Got& a = alone[size_t(r)];
+              each.act.insert(each.act.end(), a.act.begin(), a.act.end());
+              each.out.insert(each.out.end(), a.out.begin(), a.out.end());
+            }
+            expect_bits(at + " == each row alone (gate|up)", g.act, each.act);
+            expect_bits(at + " == each row alone (down)", g.out, each.out);
+          }
       }
       // Prompt passes of more than 16 rows keep the tensor cores' bits, a call of 4 rows of one too.
       for (const auto& [r0, rows, pass, what] : {std::tuple{0, R, 0, "a pass of 37"},

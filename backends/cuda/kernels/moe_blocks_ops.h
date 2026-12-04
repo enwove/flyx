@@ -92,6 +92,22 @@ constexpr bool moe_mmq_type(int dtype) {
   }
 }
 
+// Whole-expert tasks of the staged dp4a GEMMs (k_moe_blocks_q8_expert, moe.cu's moe_expert_tasks): a task every pair
+// of its expert, the expert's weights read and decoded once for them.  The block types it is compiled for (the
+// experts of the files it is measured on: NVFP4's planes in 8 bits, Q8_0); the units of 32 values a lane of it holds
+// decoded in registers, so K is at most 1024 times that; the pairs of a task at most (a lane a pair: an expert in more
+// rows of a call takes another task); and the bit of MoeBlockOps' `dp4a` that asks for it (calls of two rows or
+// more).  The dp4a tile's bits.
+constexpr bool moe_expert_tasks_type(int dtype) {
+  return dtype == FLYX_DT_GGML_NVFP4 || dtype == FLYX_DT_GGML_Q8_0;
+}
+constexpr int kMoeExpertUnits = 4;
+constexpr int kMoeExpertRows = 32;
+// The blocks an SM its kernels are compiled to fit: a fused gate/up pair's (two weight rows' units a lane), the
+// others'.
+constexpr int kMoeExpertFuseBlocks = 3, kMoeExpertBlocks = 4;
+constexpr int kMoeDp4aExpertTasks = 1 << 8;
+
 // dp4a: the moe_dp4a configuration of the dp4a kernel, one compiled for the type (moe_dp4a_cfg_compiled).  mma: the
 // rows of a tensor-core task (moe.cu's moe_mma_rows): 64 the prompt passes' kernel, 16 the one with the rounds' bits,
 // 0 the dp4a kernel.

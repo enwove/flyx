@@ -646,6 +646,7 @@ const std::vector<OptionSpec>& option_specs() {
          if (o.kernels.moe_dp4a == def.kernels.moe_dp4a) return "";
          return std::string("moe_dp4a=") + moe_dp4a_name(o.kernels.moe_dp4a);
        }},
+      kernel_whole_opt("moe_expert_tasks", &KernelOptions::moe_expert_tasks, 0, FLYX_MAX_WIDE_ROWS),
       kernel_flag_opt("side_stream", &KernelOptions::side_stream),
       kernel_int_choice_opt("lora_lanes", &KernelOptions::lora_lanes, {"0", "1", "2", "4", "8"}),
       kernel_flag_opt("lora_glu", &KernelOptions::lora_glu),

@@ -214,6 +214,9 @@ inline void destroy_side(SideStream& s) {
 //                         build compiles non-original configurations only for fused gate|up in the row bands and
 //                         architectures its tables reach, so forcing a non-original override requires
 //                         FLYX_TUNE_CANDIDATES=ON.
+//   moe_expert_tasks=N    the rows from which a staged expert dp4a GEMM takes whole experts as its tasks (NVFP4's
+//                         planes in 8 bits and Q8_0: an expert's weights read and decoded once for all its pairs);
+//                         0: never; without the option the GPU's tuning table's, by block type.  The same bits.
 enum class WaitMode { poll, spin, automatic };  // option wait=poll|spin|auto
 enum class PageableKvMode { off, on, automatic };  // option pageable_kv=off|on|auto
 struct BackendOptions {

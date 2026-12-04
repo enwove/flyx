@@ -2294,6 +2294,15 @@ int moe_mma_rows(const Launch& L, int pass, int rc, int M, int n_experts, bool m
   return rc > FLYX_MAX_ROWS && M >= 2 * n_experts ? 16 : 0;
 }
 
+// The rows of a task of a packed expert GEMM's chunk of rc rows over W: the tensor cores' (moe_mma_rows: the prompt
+// kernel's 64 always; the 16-row kernel's unless the chunk takes whole experts), else every pair of an expert
+// (moe_expert_tasks), else the dp4a tile's four.  *mma: the tensor cores' rows, 0 on dp4a; *expert: whole experts.
+int moe_task_rows(const Launch& L, const ExpertMat& W, int rc, int K, int mma_rows, int* mma, bool* expert) {
+  *expert = mma_rows != kMoeMmqRows && moe_expert_tasks(L, W, rc, K);
+  *mma = *expert ? 0 : mma_rows;
+  return *mma ? *mma : *expert ? kMoeExpertRows : 4;
+}
+
 // A larger route group changes only the number of rows sharing weights. Preserve the old
 // chunk for rounds, legacy kernels and callers with only a chunk of input staging.
 int moe_packed_chunk(const MoeScratch* sc, const Launch& L, int rows, int pass, int n_experts, int top_k,
@@ -2427,6 +2436,19 @@ bool moe_dp4a_compiled(int dtype, int cfg, bool fused_gate_up, int rows) {
   const int arch = compiled_arch();
   return arch > 0 && moe_dp4a_cfg_compiled(dtype, cfg, fused_gate_up, rows, arch);
 #endif
+}
+
+bool moe_expert_tasks(const Launch& L, const ExpertMat& W, int rows, int K) {
+  if (rows < 2 || !W.packed() || !W.blk.q8 || !moe_expert_tasks_type(W.blk.dtype) || K % 32 != 0 ||
+      K > 1024 * kMoeExpertUnits)
+    return false;
+  const KernelOptions& o = opts(L);
+  // The rows from which: the option's, else the GPU's table's for the block type (0: never).
+  const int type = tables::ggml_type_index(W.blk.dtype);
+  const int from = o.moe_expert_tasks >= 0                                   ? o.moe_expert_tasks
+                   : o.tuning >= 0 && o.tuning < tables::kSkuCount && type >= 0 ? tables::kMoeExpertTasks[o.tuning][type]
+                                                                             : 0;
+  return from > 0 && rows >= from;
 }
 
 int moe_gate_up_dp4a(int tuning, int dtype, int rows) {
@@ -3255,18 +3277,21 @@ int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eid
       const int M = rc * top_k;
       // The prompt kernel takes any matrix's raw columns as two halves (moe_blocks_gu), SiTU only of stacked gate|up
       // rows: separately stored gate and up (Qwen4Exp) take it unfused in prompt chunks and fused on dp4a in rounds.
-      const int mma =
-          (!W_up && can_q8 && has_sc && !ops->rounds_only) ? moe_mma_rows(L, pass_rows, rc, M, W.n_experts, mmq) : 0;
+      int mma = 0;
+      bool expert = false;
+      const int bm = moe_task_rows(
+          L, W, can_q8 && has_sc && (!fuse_act || moe_act_base(mact)) ? rc : 0, K,  // (whole experts: SiTU's GEMMs)
+          (!W_up && can_q8 && has_sc && !ops->rounds_only) ? moe_mma_rows(L, pass_rows, rc, M, W.n_experts, mmq) : 0,
+          &mma, &expert);
       int mt = 0;
       if ((rc > 1 || mma || (!can_q8 && first >= 0)) && has_sc) {
-        const int bm = mma ? mma : 4;
         mt = max_work_tiles(M, W.n_experts, bm);
         group_tasks(ec, M, W.n_experts, bm, sc, st, first, opts(L).moe_group_wide);
         grouped = rc == rows ? bm : 0;
       }
       // moe_situ=exact's sequence applies to SwiGLU and SiTU alone (moe_act_base): the others have no exact form.
       ops->gu(xc, ldx, W, ec, rc, top_k, I, K, mact, fuse_act, oc, ld_out, sc, mt, mma,
-              moe_dp4a_cfg(opts(L), W.blk.dtype, rc, fuse_act), L, act_bf16,
+              moe_dp4a_cfg(opts(L), W.blk.dtype, rc, fuse_act) | (expert ? kMoeDp4aExpertTasks : 0), L, act_bf16,
               moe_situ_exact(L, rows, W) && moe_act_base(mact), bank, W_up);
     }
     return grouped;
@@ -3474,11 +3499,14 @@ bool moe_down_rows(const float* act, int ld_act, const ExpertMat& W, const int* 
       if (can_q8 && !q8_ready &&
           stage_inputs(dispatch.range.staged, ops->mins ? MoeStaged::q8_mins : MoeStaged::q8, rc, rows))
         stage_q8_dependent(ac, ld_act, K, M, *sc, ops->mins, L);
-      const int mma =
-          can_q8 && has_sc && !ops->rounds_only ? moe_mma_rows(L, pass_rows, rc, M, W.n_experts, ops->mmq) : 0;
+      int mma = 0;
+      bool expert = false;
+      const int bm = moe_task_rows(
+          L, W, can_q8 && has_sc ? rc : 0, K,
+          can_q8 && has_sc && !ops->rounds_only ? moe_mma_rows(L, pass_rows, rc, M, W.n_experts, ops->mmq) : 0,
+          &mma, &expert);
       int mt = 0;
       if ((rc > 1 || mma || (!can_q8 && first >= 0)) && has_sc) {
-        const int bm = mma ? mma : 4;
         mt = max_work_tiles(M, W.n_experts, bm);
         if (rc != rows || !tiles_serve(grouped, bm, rc))
           group_tasks(ec, M, W.n_experts, bm, sc, st, first, opts(L).moe_group_wide);
@@ -3492,8 +3520,10 @@ bool moe_down_rows(const float* act, int ld_act, const ExpertMat& W, const int* 
         if (chunk_sc.down16) chunk_sc.down16 += size_t(r0) * top_k * H;
         csc = &chunk_sc;
       }
-      const bool wrote_buf = ops->down(ac, ld_act, W, ec, ewc, rc, top_k, H, K, oc, ld_out, accumulate, csc, mt,
-                                       mma, moe_dp4a_cfg(opts(L), W.blk.dtype, rc, false), L, dispatch.range, bias);
+      const bool wrote_buf =
+          ops->down(ac, ld_act, W, ec, ewc, rc, top_k, H, K, oc, ld_out, accumulate, csc, mt, mma,
+                    moe_dp4a_cfg(opts(L), W.blk.dtype, rc, false) | (expert ? kMoeDp4aExpertTasks : 0), L,
+                    dispatch.range, bias);
       if (wrote_buf && !dispatch.defer_reduce)
         launch_weighted_sum(sc->down_buf, ewc, rc, top_k, H, oc, ld_out, accumulate, L, packed_pdl(L), sc->down16,
                             ec, bias);

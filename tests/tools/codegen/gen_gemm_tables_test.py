@@ -61,6 +61,12 @@ def generate(tables):
         return open(out, encoding="utf-8").read(), None
 
 
+def expert_task_rows(text):
+    """kMoeExpertTasks' rows, a GPU each: '{rows by block type}'."""
+    body = re.search(r"inline constexpr int kMoeExpertTasks\[\]\[\d+\] = \{(.*?)\n\};", text, re.S).group(1)
+    return [line.strip().rstrip(",") for line in body.strip().splitlines()]
+
+
 def entries(text, array):
     body = re.search(r"inline (?:const|constexpr) \w+ %s\[\] = \{(.*?)\};" % array, text, re.S).group(1)
     return [line.strip().rstrip(",") for line in body.strip().splitlines()]
@@ -199,6 +205,21 @@ if text:
           "prefetch_experts: the table's own, the inherited one, an inheriting table's own, none", experts)
     experts = entries(text, "kGuessExperts")[0].split(", ")
     check(experts == ["6", "6", "6", "0"], "guess_experts: the table's own, inherited twice, none", experts)
+    check(all(set(row.strip("{}").split(", ")) == {"0"} for row in expert_task_rows(text)),
+          "moe_expert_tasks: none says", expert_task_rows(text))
+
+# The rows from which the expert dp4a GEMMs take whole experts as their tasks, by GPU and block type, inherited the
+# same way (a table's own replaces its parent's whole).
+text, err = generate({"a": 'sku = "a"\nmoe_expert_tasks = { NVFP4 = 2, Q8_0 = 17 }\n',
+                      "b": 'sku = "b"\ninherit = "a"\n',
+                      "c": 'sku = "c"\ninherit = "b"\nmoe_expert_tasks = { NVFP4 = 9 }\n', "d": 'sku = "d"\n'})
+check(text is not None, "tables that say moe_expert_tasks generate", err)
+if text:
+    rows = [[int(v) for v in row.strip("{}").split(", ")] for row in expert_task_rows(text)]
+    nv, q8 = gen.GGML_TYPES.index("NVFP4"), gen.GGML_TYPES.index("Q8_0")
+    got = [(r[nv], r[q8], sum(r) - r[nv] - r[q8]) for r in rows]
+    check(got == [(2, 17, 0), (2, 17, 0), (9, 0, 0), (0, 0, 0)],
+          "moe_expert_tasks: the table's own, the inherited one, an inheriting table's own, none", got)
 
 # From how many blocks a launch's weights are asked of L2 ahead of it, by GPU: a table's own count, else none (0):
 # no table inherits one.
@@ -642,6 +663,10 @@ refusals = {
     "ahead_blocks that is no count": ('ahead_blocks = 1.5\n', "ahead_blocks takes a count"),
     "ahead_blocks past the blocks a launch asks from": ('ahead_blocks = 65\n', "ahead_blocks takes a count"),
     "guess_experts that is no count": ('guess_experts = true\n', "guess_experts takes a count"),
+    "moe_expert_tasks of one row": ('moe_expert_tasks = { NVFP4 = 1 }\n', "moe_expert_tasks takes the rows"),
+    "moe_expert_tasks that is no table": ('moe_expert_tasks = 2\n', "moe_expert_tasks takes a table"),
+    "moe_expert_tasks of a type without the kernel": ('moe_expert_tasks = { Q4_K = 2 }\n',
+                                                      "moe_expert_tasks takes a table"),
     "a drafting rule that names its chunks": (
         "[rules]\nbf16_draft = [{ rows = [17, 64], nt = 1, chunks = 4, unroll = 4, parts = 1 }]\n",
         "names rows, nt and unroll alone"),
