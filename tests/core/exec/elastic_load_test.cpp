@@ -1071,9 +1071,16 @@ int hook_link_rate(double* bytes_per_ms) {
   return 0;
 }
 
+int g_prefill_rows_like = 0;
+
+int32_t hook_prefill_rows_like(flyx_bmodel*, int32_t rows, int32_t) {
+  return g_prefill_rows_like > rows ? g_prefill_rows_like : rows;
+}
+
 void reset_hooks() {
   g_err.clear();
   g_refuse_snapshots = 0;
+  g_prefill_rows_like = 0;
   g_pass_ms.clear();
   g_pass_ms_mock = false;
   g_mock_read_seq = nullptr;
@@ -1978,6 +1985,100 @@ void pass_widths(const std::string& model, flyx_backend_api* delegated) {
     else setenv(env::kStrataProfileDir, saved_dir.c_str(), 1);
 #endif
     std::filesystem::remove_all(dir, ec);
+  }
+
+  // Layer-major widening (prefill_rows_like) must preserve the pre-widening round-tail grid (prefill_base):
+  // drafter tap buffers make prefill_rows_like() return a narrower width for DSpark/DFlash2 than for plain
+  // (e.g., 585 vs 633 from a 256-row base). Keeping unmerged_chunk_ == 256 lets Generation::fresh_passes() /
+  // Session::first_long_pass() split a 590-token prompt as {590} vs {573, 17} (both > FLYX_MAX_ROWS, no 5-row
+  // round tail) while a 260-token prompt keeps {256, 4} on both loads (Gate 4 / Class K).
+  {
+    delegated->prefill_rows_like = hook_prefill_rows_like;
+    auto fmt_passes = [](const std::vector<int>& ps) {
+      std::string s = "{";
+      for (size_t i = 0; i < ps.size(); ++i) s += (i ? "," : "") + std::to_string(ps[i]);
+      return s + "}";
+    };
+    auto run_lm = [&](int base_chunk, int widened_rows, int prompt_len) {
+      EngineOptions eo = setup(4096);
+      eo.prefill_chunk = base_chunk;
+      g_prefill_rows_like = widened_rows;
+      Engine e;
+      err.clear();
+      const bool loaded = e.load(model, eo, &err);
+      const int base = loaded ? e.prefill_base() : 0;
+      const int chunk = loaded ? e.prefill_chunk() : 0;
+      const int grid_end = loaded ? e.prefill_end(0, prompt_len, prompt_len) : 0;
+      g_pass_rows.clear();
+      const std::vector<int32_t> toks = loaded ? tokens(e, prompt_len) : std::vector<int32_t>{};
+      const std::vector<int> passes = g_pass_rows;
+      return std::tuple{loaded, base, chunk, grid_end, passes, toks, err};
+    };
+    const auto plain_590 = run_lm(256, 633, 590);
+    const auto draft_590 = run_lm(256, 585, 590);
+    check(std::get<0>(plain_590) && std::get<1>(plain_590) == 256 && std::get<2>(plain_590) == 633 &&
+              std::get<3>(plain_590) == 590 && std::get<4>(plain_590) == (std::vector<int>{590}),
+          "layer-major widening (plain 256->633): keeps prefill_base=256 and runs 590 tokens in {590} (base=" +
+              std::to_string(std::get<1>(plain_590)) + ", chunk=" + std::to_string(std::get<2>(plain_590)) +
+              ", passes=" + fmt_passes(std::get<4>(plain_590)) + "): " + std::get<6>(plain_590));
+    check(std::get<0>(draft_590) && std::get<1>(draft_590) == 256 && std::get<2>(draft_590) == 585 &&
+              std::get<3>(draft_590) == 512 && std::get<4>(draft_590) == (std::vector<int>{573, 17}),
+          "layer-major widening (draft 256->585): keeps prefill_base=256 and splits 590 as {573, 17} without a round "
+          "tail (base=" +
+              std::to_string(std::get<1>(draft_590)) + ", chunk=" + std::to_string(std::get<2>(draft_590)) +
+              ", end=" + std::to_string(std::get<3>(draft_590)) + ", passes=" + fmt_passes(std::get<4>(draft_590)) +
+              "): " + std::get<6>(draft_590));
+    check(!std::get<5>(plain_590).empty() && std::get<5>(plain_590) == std::get<5>(draft_590),
+          "layer-major widening: 590-token prompt produces identical tokens for 633 vs 585 widened widths");
+
+    const auto plain_260 = run_lm(256, 633, 260);
+    const auto draft_260 = run_lm(256, 585, 260);
+    check(std::get<0>(plain_260) && std::get<0>(draft_260) &&
+              std::get<4>(plain_260) == (std::vector<int>{256, 4}) &&
+              std::get<4>(draft_260) == (std::vector<int>{256, 4}),
+          "layer-major widening: 260-token prompt preserves the {256, 4} round tail on both 633 and 585 loads");
+
+    // When widen_prefill() already widened the base (1024 -> 2048), layer_major_passes() (2048 -> 4096) must
+    // preserve the original unmerged base (1024), not replace it with 2048 or 4096.
+    {
+      EngineOptions eo = setup(4096);
+      eo.elastic_load = false;
+      eo.gpu_experts = 17;
+      g_free_vram += 512ull << 20;  // spare room for widen_prefill (1024 -> 2048) after reserving default sessions
+      g_prefill_rows_like = 0;
+      Engine e_plain;
+      err.clear();
+      const bool plain_ok = e_plain.load(model, eo, &err);
+      const int plain_base = plain_ok ? e_plain.prefill_base() : 0;
+      const int plain_wide = plain_ok ? e_plain.prefill_chunk() : 0;
+
+      g_prefill_rows_like = 4096;
+      Engine e_lm;
+      err.clear();
+      const bool lm_ok = e_lm.load(model, eo, &err);
+      check(plain_ok && plain_base == 1024 && plain_wide > plain_base && lm_ok && e_lm.prefill_base() == 1024 &&
+                e_lm.prefill_chunk() == 4096,
+            "layer-major widening after widen_prefill keeps original prefill_base=1024 (widen=" +
+                std::to_string(plain_base) + "->" + std::to_string(plain_wide) + ", lm=" +
+                std::to_string(lm_ok ? e_lm.prefill_base() : 0) + "->" +
+                std::to_string(lm_ok ? e_lm.prefill_chunk() : 0) + "): " + err);
+    }
+
+    // Round-only base chunks (<= FLYX_MAX_ROWS) must never be widened by layer_major_passes().
+    {
+      EngineOptions eo = setup(4096);
+      eo.prefill_chunk = 8;
+      g_prefill_rows_like = 64;
+      Engine e;
+      err.clear();
+      const bool loaded = e.load(model, eo, &err);
+      check(loaded && e.prefill_base() == 8 && e.prefill_chunk() == 8,
+            "layer-major widening skips <= FLYX_MAX_ROWS base chunks (base=" +
+                std::to_string(loaded ? e.prefill_base() : 0) + ", chunk=" +
+                std::to_string(loaded ? e.prefill_chunk() : 0) + "): " + err);
+    }
+    delegated->prefill_rows_like = nullptr;
+    g_prefill_rows_like = 0;
   }
 }
 
