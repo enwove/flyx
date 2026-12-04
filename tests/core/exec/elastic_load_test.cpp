@@ -246,6 +246,9 @@ std::vector<int> g_pass_rows;  // the rows of every prefill pass since the last 
 // The estimate sizes the runtime (ABI 63) as the device here takes it: a session g_session_bytes, a prefill pass
 // g_ws_per_row bytes a row.  False: it leaves them to min_runtime_bytes.
 bool g_est_runtime = false;
+// The estimate's runtime floor follows its weights, as the CUDA backend's does (interfaces::device_runtime_floor: 5% of
+// them between 7.5 and 20 GiB).  False: a fixed 512 MiB.
+bool g_floor_follows_weights = false;
 std::vector<int> g_est_ctx;  // with g_est_runtime: the contexts the estimates were asked at
 bool g_est_quiet = false;    // the hooks' own estimate (hook_open's): not recorded
 uint64_t g_est_session_less = 0;  // with g_est_runtime: the estimate's session this much short of the device's
@@ -452,7 +455,7 @@ int hook_estimate_load(const flyx_model_desc* desc, const flyx_open_options* opt
   out->window_kv_bytes_per_position = g_window_kv_row_bytes;
   out->draft_weights_bytes = draft_b;
   out->draft_compact_savings = savings;
-  out->min_runtime_bytes = 512ull << 20;
+  out->min_runtime_bytes = g_floor_follows_weights ? interfaces::device_runtime_floor(out->weights_bytes) : 512ull << 20;
   if (g_est_runtime) {
     if (!g_est_quiet) g_est_ctx.push_back(opts ? opts->max_ctx : 0);
     const int est_ctx = std::max(0, opts ? opts->max_ctx : 0);
@@ -1142,6 +1145,7 @@ void reset_hooks() {
   g_layer_bytes = 0;
   g_lower_oom_after_trim = 0;
   g_keep_prefill_buffers = false;
+  g_floor_follows_weights = false;
   g_layer_major_base = 0;
   g_wide_session_host_bytes = 0;
   g_session_prefill_plans.clear();
@@ -3987,6 +3991,100 @@ void request_session_bills(const std::string& model, flyx_backend_api* delegated
     check(e.prefill_chunk() == 1024 && admitted && s.plan().size.device == (150ull << 20) &&
               e.full_session().size.device == s.plan().size.device && e.session_bytes() == s.plan().size.device,
           "the full-context bill is measured after the layer-major lowering");
+  }
+  {  // A move whose new sequence does not fit in the room its pages and passes left (read after they moved) is undone
+     // around the session, which never left its sequence: none made, the request served on its layout (v0.3.0's
+     // self-test: a 32K prompt on a 16 GB card, "the request's plan left the session no sequence").  A short request:
+     // fewer experts for the room would cost its decode more than the wider passes give its prompt.
+    const EngineOptions eo = setup(320);
+    Engine e;
+    Session s(&e);
+    if (!e.load(model, eo, &err, 1) || !s.init(&err)) return check(false, "layout kept setup: " + err);
+    const flyx_seq_layout layout = s.plan().layout;
+    const auto* seq = s.seq();
+    const int experts = e.plan_facts(s.plan()).experts, seqs = g_seq_new_calls;
+    g_max_prefill_rows = 0;
+    g_keep_prefill_buffers = true;
+    Engine::PlanQuery q;
+    q.prompt = 8;
+    q.expected_length = 12;
+    q.session_rows = s.seq_rows();
+    auto target = e.plan_estimate(q, s.plan());
+    target.rows = 1024;
+    target.experts = experts;
+    target.device_positions = std::min(layout.device_positions, layout.max_ctx);
+    target.copies_host = std::min(layout.copy_host, s.plan().size.copies);
+    target.request_ms = 1e300;
+    target.in_place = false;
+    Engine::PlanChange change;
+    e.plan_move(s, target, {}, "test: layout kept", &change);
+    check(s.seq() == seq && g_seq_new_calls == seqs && e.plan_facts(s.plan()).experts == experts &&
+              e.prefill_chunk() == 512 && change.epoch == 0 &&
+              change.why.find("fits nowhere") != std::string::npos,
+          "a move short of room is undone around the session, its sequence never left (" + change.why + ")");
+    GenerateRequest rq;
+    rq.prompt = {3, 4, 5, 6, 7, 8, 9, 10};
+    rq.max_new_tokens = 4;
+    rq.ignore_eos = true;
+    GenerateResult res;
+    std::vector<int32_t> out;
+    TextSink sink = [&](std::string_view, const int32_t* t, int k) {
+      out.insert(out.end(), t, t + k);
+      return true;
+    };
+    const int rc = generate(s, rq, sink, &res, &err);
+    check(rc == 0 && out.size() == 4 && s.seq(),
+          "the session serves the request after the move undone (" + (rc == 0 ? res.plan_note : err) + ")");
+  }
+  {  // The room a plan fits a move in is the room the relayout finds: the weights a split gives back are its pages'
+     // bytes (memory()), not the runtime floor a fresh load keeps beside them (CUDA's estimate: 5% of the weights,
+     // interfaces::device_runtime_floor), which priced a move down 5% more room than it gave.  One expert a layer
+     // fewer and 1,024-row passes, the session kept in its placement, with 6 MiB short of its bill or 6 MiB spare:
+     // the fit and the move agree on both sides of the boundary.
+    auto fixture = [&](uint64_t room_mib) {
+      EngineOptions eo = setup(room_mib);
+      g_floor_follows_weights = true;
+      g_free_vram += (8ull << 30) - g_target_bytes;
+      g_target_bytes = 8ull << 30;    // weights where the floor is their 5%
+      g_split_ws_per_row = 600ull << 10;  // 1,024-row passes take 300 MiB more: an expert's 256 and 44 MiB
+      g_seq_row_bytes = 0;            // the session's bill the same at every width: the weights decide
+      return eo;
+    };
+    // The session's room beside its bill at load, linear in the fixture's room: measured once, then set.
+    auto spare_at_load = [&](Engine& e, Session& s) {
+      const uint64_t bill = s.plan().size.device, used = e.ledger().used();
+      return int64_t(e.ledger().budget()) - int64_t(used - std::min(used, bill)) - int64_t(bill);
+    };
+    constexpr uint64_t kProbeMib = 320;
+    int64_t probe = 0;
+    {
+      const EngineOptions eo = fixture(kProbeMib);
+      Engine e;
+      Session s(&e);
+      if (!e.load(model, eo, &err, 1) || !s.init(&err)) return check(false, "boundary probe setup: " + err);
+      probe = spare_at_load(e, s);
+    }
+    const int64_t wider = int64_t(1024 - 512) * int64_t(600ull << 10) - int64_t(g_expert_bytes);  // 44 MiB
+    for (const int64_t side_mib : {-6, 6}) {
+      const int64_t want = wider + side_mib * (1ll << 20);
+      const EngineOptions eo = fixture(uint64_t(int64_t(kProbeMib) + (want - probe) / (1ll << 20)));
+      Engine e;
+      Session s(&e);
+      if (!e.load(model, eo, &err, 1) || !s.init(&err)) return check(false, "boundary setup: " + err);
+      const int experts = e.plan_facts(s.plan()).experts;
+      if (spare_at_load(e, s) != want || e.prefill_chunk() != 512 || experts < 1)
+        return check(false, "boundary fixture: " + std::to_string(spare_at_load(e, s) >> 20) + " MiB spare at load, " +
+                                std::to_string(want >> 20) + " wanted; " + std::to_string(e.prefill_chunk()) +
+                                "-row passes, " + std::to_string(experts) + " experts");
+      const bool fits = e.plan_fits(s.plan(), experts - 1, 1024, /*same_place=*/true);
+      Engine::PlanChange change;
+      move(e, s, experts - 1, 1024, false, &change);
+      const bool landed =
+          s.seq() && e.prefill_chunk() == 1024 && e.plan_facts(s.plan()).experts == experts - 1 && change.epoch > 0;
+      check(fits == landed && landed == (side_mib > 0),
+            "the fit agrees with the move " + std::to_string(side_mib) + " MiB from the boundary (fits " +
+                std::to_string(fits) + ", landed " + std::to_string(landed) + "; " + change.why + ")");
+    }
   }
 }
 
