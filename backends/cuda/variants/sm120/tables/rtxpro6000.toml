@@ -28,6 +28,19 @@ nvfp4_planes_kib = 192
 # 6.598 / 7.661 / 8.491 / 11.187, all four planes 6.638 / 7.708 / 8.556 / 11.318).
 guess_experts = 5
 prefetch_experts = 8
+# The blocks a launch's weights are asked of L2 from ahead of it (blocks_ahead; regions/layers.cpp: rel_attn_layer asks
+# for a relative attention block's input projections as the block starts, while the sublayer boundary's kernel, the
+# loop controllers and the norms leave the bus idle).  A block's requests reach L2 one after another, about 0.13 TB/s
+# from one SM (128 pieces of 16 KB in 16 us), and the bus brings 1.53 TB/s: 8 blocks ask at two thirds of its rate,
+# and the launch that reads the weights brings the rest itself.  Measured on Inkling-2-Mini NVFP4 (ggml-org's GGUF:
+# 21 MB of Q8_0 projections a block) with its DSpark drafter, 2026-12-04, driver 620.70.06, CUDA 13.0:
+# `FLYX_ADAPTIVE=0 flyx bench MODEL --ctx max --prompts SET -n 256 --temperature 0 --cycle K --backend-opt
+# ahead_blocks=N` (12 prompts with thinking on, the counts in turns, the same answers), ms a round.
+# N = 0 / 6 / 8 / 11 / 14 / 18, one-row rounds: 4.577 / 4.327 / 4.277 / 4.366 / 4.362 / 4.355; rounds of 4 rows:
+# 7.737 / 7.535 / 7.513 / 7.601 / 7.616 / 7.645.  On another host, N = 7 / 8 / 9 / 10 / 11, rounds of 1 row: 4.431 /
+# 4.424 / 4.409 / 4.442 / 4.466; 2 rows: 5.935 / 5.944 / 5.938 / 5.967 / 5.998; 4 rows: 7.774 / 7.773 / 7.753 /
+# 7.777 / 7.813; 8 rows: 10.338 / 10.344 / 10.331 / 10.356 / 10.409.
+ahead_blocks = 8
 
 # Inkling-2-Mini's relative-position attention in prompt passes (24 query heads over 8 KV heads, head dim 128): a KV
 # head's three query heads with 64 rows of each a block (the wide kernel, 12 warps).  `cuda_bench tune rel_flash`,

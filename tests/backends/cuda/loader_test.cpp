@@ -2206,7 +2206,7 @@ void scratch_planes() {
 
 // A round set with room for a group launch's inputs in 8 bits (ScratchRoom::round_q8: more than 16 rows of k_max):
 // q8 holds them, while the SwiGLU's rows stay 16 of k_max, and that is the room the views on them name (glu_inputs,
-// on the side stream's scratch too), inside the scratch.
+// on the side stream's scratch too), inside the scratch.  And the blocks a GPU asks L2 ahead from: its table's.
 void scratch_group_room() {
   auto addr = [](const void* p) { return reinterpret_cast<uintptr_t>(p); };
   for (int k_max : {4608, 17408})
@@ -2232,6 +2232,11 @@ void scratch_group_room() {
       require(in.q8 == s.q8 + 2 * 16 * (q8 / 48) && in.q8_round_cap == q8 - 2 * 16 * (q8 / 48),
               "group_input: an input's rows after the inputs before it, the room left");
     }
+  require(gemm_tuning_ahead_blocks(gemm_tuning_named("rtxpro6000")) == 8 &&
+              gemm_tuning_ahead_blocks(gemm_tuning_named("rtxpro6000ws")) == 0 &&
+              gemm_tuning_ahead_blocks(gemm_tuning_named("rtx5090")) == 0 &&
+              gemm_tuning_ahead_blocks(gemm_tuning_named("h100sxm")) == 0 && gemm_tuning_ahead_blocks(-1) == 0,
+          "the tables' blocks that ask L2 ahead");
 }
 
 // A session's round set starts its device arena and its scratch starts the round set (build_seq, alloc_rows): its
