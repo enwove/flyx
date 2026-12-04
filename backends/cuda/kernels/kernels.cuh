@@ -2573,6 +2573,20 @@ void shortconv_pass(const float* x, int ldx, const float* w, const float* dyn, f
 void shortconv_fold(const ShortConvLayer* layers, int n, size_t win_stride, size_t replay_stride, int in_sel,
                     int out_sel, int replay_sel, int channels, int conv, const DevParams* P, int rows,
                     const int* rows_dev, bool skip_if_noop, cudaStream_t st);
+// shortconv_fold of several sequences in one launch (a round of several sequences, regions/batch_rel.cpp): an entry
+// a sequence, which a launch takes by value: its `n` layers (laid out alike for all of them: the strides, channels
+// and conv) and its parameters; each one folded to the rows its last round accepted (its P->last_n + 1), its windows
+// what shortconv_fold with rows_dev = &P->last_n writes them.  kFoldSeqs sequences a launch (more: launches in turn).
+struct FoldSeq {
+  const ShortConvLayer* layers;
+  const DevParams* P;
+};
+constexpr int kFoldSeqs = FLYX_MAX_ROWS;
+struct FoldSeqs {
+  FoldSeq e[kFoldSeqs];
+};
+void shortconv_fold_seqs(const FoldSeq* seqs, int n_seqs, int n, size_t win_stride, size_t replay_stride, int in_sel,
+                         int out_sel, int replay_sel, int channels, int conv, bool skip_if_noop, cudaStream_t st);
 
 // Optional fused K/V ShortConv parameters for rel_attn_prep in rounds (replaces 2 separate shortconv_pass launches).
 struct KvShortConv {

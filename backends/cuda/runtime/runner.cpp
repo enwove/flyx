@@ -2338,10 +2338,10 @@ bool same_target(const flyx_plan* a, const flyx_plan* b) {
 
 namespace {
 
-// Whether a round's rows run apart from what each sequence launches itself (run_batch's parts): the plan's target is
-// the rows' nodes (rows_node: blocks, taps, the AttnRes bank's and the loop's) up to the head, then the sequences'
-// own nodes, and its blocks between the embedding and the head are relative attention and MoE blocks that run
-// fused, their launches on a sequence's state through the round's tables.
+// Whether a round's rows run apart from what is launched on the sequences' own state (run_batch's parts): the plan's
+// target is the rows' nodes (rows_node: blocks, taps, the AttnRes bank's and the loop's) up to the head, then the
+// sequences' own nodes, and its blocks between the embedding and the head are relative attention and MoE blocks
+// that run fused, their launches on a sequence's state through the round's tables.
 bool rows_apart(const flyx_plan* p) {
   bool head = false, own = false;
   for (size_t k = target_start(p); k < p->nodes.size(); ++k) {
@@ -2553,8 +2553,9 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
     B.sequences += n;
     // A stack whose rows' pass launches nothing of a sequence's own (its tables give every such kernel one launch
     // for all the rows): that pass is a graph of its own, kept by the lead sequence (whose buffers hold the rows),
-    // the rows and the plans' target, whichever sequences the rows are; what each sequence launches itself (its
-    // drafting and its rows' tokens before, its choice, accept, commit and context after) is launched around it.
+    // the rows and the plans' target, whichever sequences the rows are; what is launched on the sequences' own
+    // state (their drafting and their rows' tokens before, their choice, accept, commit and context after) is
+    // launched around it.
     // Kept for other sequences, it serves these where their caches pick the same kernels (BatchRounds::seq_kernels).
     bool rows_only = B.rows_graphs && bp.seqs && !any_page_exact && rows_apart(plans[ord[0]]);
     for (const signed char kernels : B.seq_kernels) rows_only = rows_only && kernels >= 0;

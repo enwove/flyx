@@ -446,8 +446,8 @@ bool rows_node(const flyx_node& n) {
 }
 
 void run_batch(const BatchPass& bp, BatchPart part) {
-  // The round's parts (BatchPart): what each sequence launches ahead of the rows, the rows' pass, what each launches
-  // after it; a whole round runs the three as its nodes come.
+  // The round's parts (BatchPart): what is launched on the sequences' own state ahead of the rows, the rows' pass,
+  // what is launched on it after the rows; a whole round runs the three as its nodes come.
   const bool before = part == kBatchRound || part == kBatchBefore;
   const bool rows = part == kBatchRound || part == kBatchRows;
   const bool after = part == kBatchRound || part == kBatchAfter;

@@ -1966,10 +1966,12 @@ const SublayerVariant* sublayer_variant_of(SublayerNorm norm_mode, int n_queries
   return nullptr;
 }
 
-__global__ void k_shortconv_fold(const ShortConvLayer* __restrict__ layers, size_t win_stride, size_t replay_stride,
-                                 int in_sel, int out_sel, int replay_sel, int channels, int conv, const DevParams* P,
-                                 int rows, const int* rows_dev, int skip_if_noop) {
-  pdl_trigger();
+// A block's fold of 256 channels of layer blockIdx.y of a sequence's layers: k_shortconv_fold's, and
+// k_shortconv_fold_seqs' for its sequence (the same code in both kernels).
+__device__ __forceinline__ void shortconv_fold_block(const ShortConvLayer* __restrict__ layers, size_t win_stride,
+                                                     size_t replay_stride, int in_sel, int out_sel, int replay_sel,
+                                                     int channels, int conv, const DevParams* P, int rows,
+                                                     const int* rows_dev, int skip_if_noop) {
   if (skip_if_noop && P->noop) return;
   const int c = blockIdx.x * blockDim.x + threadIdx.x;
   if (c >= channels) return;
@@ -1985,6 +1987,24 @@ __global__ void k_shortconv_fold(const ShortConvLayer* __restrict__ layers, size
     const int src_r = nr - hist + k;
     win_out[size_t(k) * channels + c] = src_r < 0 ? old_h[hist + src_r] : rep[size_t(src_r) * channels + c];
   }
+}
+
+__global__ void k_shortconv_fold(const ShortConvLayer* __restrict__ layers, size_t win_stride, size_t replay_stride,
+                                 int in_sel, int out_sel, int replay_sel, int channels, int conv, const DevParams* P,
+                                 int rows, const int* rows_dev, int skip_if_noop) {
+  pdl_trigger();
+  shortconv_fold_block(layers, win_stride, replay_stride, in_sel, out_sel, replay_sel, channels, conv, P, rows,
+                       rows_dev, skip_if_noop);
+}
+
+// grid (channels / 256, layers, sequences): sequence blockIdx.z's fold to the rows its last round accepted.
+__global__ void k_shortconv_fold_seqs(const __grid_constant__ FoldSeqs t, size_t win_stride, size_t replay_stride,
+                                      int in_sel, int out_sel, int replay_sel, int channels, int conv,
+                                      int skip_if_noop) {
+  pdl_trigger();
+  const FoldSeq& q = t.e[blockIdx.z];
+  shortconv_fold_block(q.layers, win_stride, replay_stride, in_sel, out_sel, replay_sel, channels, conv, q.P, 0,
+                       &q.P->last_n, skip_if_noop);
 }
 
 // ---- rel_attn_prep ------------------------------------------------------------------------
@@ -6314,6 +6334,19 @@ void shortconv_fold(const ShortConvLayer* layers, int n, size_t win_stride, size
   k_shortconv_fold<<<dim3(ceil_div(channels, 256), n), 256, 0, st>>>(layers, win_stride, replay_stride, in_sel, out_sel,
                                                                      replay_sel, channels, conv, P, rows, rows_dev,
                                                                      int(skip_if_noop));
+}
+
+void shortconv_fold_seqs(const FoldSeq* seqs, int n_seqs, int n, size_t win_stride, size_t replay_stride, int in_sel,
+                         int out_sel, int replay_sel, int channels, int conv, bool skip_if_noop, cudaStream_t st) {
+  if (n_seqs <= 0 || n <= 0 || channels <= 0) return;
+  if (conv < 2 || conv > kMaxShortConv) throw std::runtime_error("shortconv_fold_seqs: conv out of range");
+  for (int at = 0; at < n_seqs; at += kFoldSeqs) {
+    const int m = std::min(kFoldSeqs, n_seqs - at);
+    FoldSeqs t{};
+    std::copy(seqs + at, seqs + at + m, t.e);
+    k_shortconv_fold_seqs<<<dim3(ceil_div(channels, 256), n, m), 256, 0, st>>>(
+        t, win_stride, replay_stride, in_sel, out_sel, replay_sel, channels, conv, int(skip_if_noop));
+  }
 }
 
 void rel_attn_prep(const float* q_in, int ldq, const float* k_in, int ldk, const float* v_in, int ldv,

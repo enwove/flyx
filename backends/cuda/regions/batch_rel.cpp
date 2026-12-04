@@ -477,9 +477,37 @@ void rel_before(SharedRows& sr, const flyx_plan* p, size_t k) {
   if (!takes_pending(p->nodes[k], p->block[k])) flush_pending_post_conv(sr.all, true);
 }
 
-// The AttnRes and loop nodes (RES_RESET, LOOP_PRELUDE, LOOP_NEXT, RES_MIX) on every row; the stack's blocks are
-// run_batch's own (rel_attn_layer and moe_layer on SharedRows::all).
+// The sequences' commits in one launch (shortconv_fold_seqs for the sequences that drafted: a plain round wrote its
+// windows in the pass), each sequence's windows what its own node gives them (commit).  False, and each sequence
+// commits by its own plan's node: recurrent state other than ShortConv layers laid out alike, in a sequence and
+// from one to the next.
+bool rel_commit(SharedRows& sr) {
+  const BatchPass& bp = sr.bp;
+  const flyx_seq* s0 = bp.seq[0].s;
+  if (s0->sconv.empty()) return false;
+  const ShortConvBuf& f = s0->sconv[0];
+  for (const Pass& q : bp.seq) {
+    const flyx_seq* s = q.s;
+    if (!s->sconv_alike || !s->gdn.empty() || s->sconv.size() != s0->sconv.size() ||
+        s->sconv[0].w_stride != f.w_stride || s->sconv[0].r_stride != f.r_stride ||
+        s->sconv[0].channels != f.channels || s->sconv[0].conv != f.conv)
+      return false;
+  }
+  bp.own_launch();  // (each sequence's windows)
+  std::vector<FoldSeq> seqs;
+  for (const Pass& q : bp.seq)
+    if (q.p->width != 0) seqs.push_back({q.s->sconv_layers, q.s->P});
+  shortconv_fold_seqs(seqs.data(), int(seqs.size()), int(s0->sconv.size()), f.w_stride, f.r_stride, kSlotLast,
+                      kSlotAfterLast, kSlotLast, f.channels, f.conv, true, bp.v.L.st);
+  return true;
+}
+
+// The AttnRes and loop nodes (RES_RESET, LOOP_PRELUDE, LOOP_NEXT, RES_MIX) on every row, and the sequences' commit
+// (the plans' targets are the same nodes: rel_shares) in one launch for all of them where the model's layers run
+// fused (the option: the node has no fused override), a launch a sequence by each one's own node with the generic
+// ones (fusion=0); the stack's blocks are run_batch's own (rel_attn_layer and moe_layer on SharedRows::all).
 bool rel_node(SharedRows& sr, const flyx_node& n, const Block* b, bool) {
+  if (n.kind == FLYX_NODE_COMMIT) return sr.bp.seq[0].s->m->opt.fusion && rel_commit(sr);
   if (n.kind != FLYX_NODE_RES_RESET && n.kind != FLYX_NODE_LOOP_PRELUDE && n.kind != FLYX_NODE_LOOP_NEXT &&
       n.kind != FLYX_NODE_RES_MIX)
     return false;

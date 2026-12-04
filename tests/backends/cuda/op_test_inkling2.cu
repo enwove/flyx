@@ -8546,4 +8546,107 @@ void test_inkling2_rel_round_far() {
   }
 }
 
+namespace {
+
+template <class T>
+T* up_raw(const std::vector<T>& v) {
+  T* d = dev<T>(v.size());
+  CK(cudaMemcpy(d, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice));
+  return d;
+}
+
+}  // namespace
+
+// shortconv_fold_seqs: a round's commit of several sequences in one launch against shortconv_fold a sequence, byte
+// for byte: every window slot of every layer of every sequence.  1, 5, 16 and 19 sequences (more than a launch
+// takes: launches in turn) of 3 layers of 448 channels, their last rounds from different slots, 1 to 16 accepted rows
+// (fewer than the convolution's history: the window's own rows move up) and a sequence whose round did nothing (its
+// windows untouched).  And against the fold on the host: the slot after the last round's holds the last conv - 1
+// of the window's rows and the accepted replay rows, the other slots what they held.
+void test_inkling2_shortconv_fold_seqs() {
+  std::printf("inkling2 shortconv_fold_seqs\n");
+  constexpr int kLayers = 3, kChannels = 448, kConv = 4, kHist = kConv - 1, kReplayRows = 16;
+  const size_t w_stride = size_t(kHist) * kChannels, r_stride = size_t(kReplayRows) * kChannels;
+  const size_t win_floats = FLYX_ROUND_SLOTS * w_stride, rep_floats = kGdnReplaySlots * r_stride;
+  for (int n : {1, 5, 16, 19}) {
+    seed("inkling2_shortconv_fold_seqs", n);
+    std::vector<DevParams> hp(static_cast<size_t>(n));
+    std::vector<DevParams*> P(static_cast<size_t>(n));
+    std::vector<std::vector<float>> win0(size_t(n) * kLayers), rep0(size_t(n) * kLayers);
+    std::vector<float*> d_rep(size_t(n) * kLayers), d_win[2];
+    std::vector<ShortConvLayer*> d_layers[2];
+    for (int i = 0; i < n; ++i) {
+      DevParams& p = hp[size_t(i)];
+      p.round = 4 + i;
+      p.last_round = p.round - 1;
+      p.last_slot = flyx_round_slot(p.last_round);
+      p.last_n = (i * 7 + n) % kReplayRows;  // 0 .. 15 drafts accepted: 1 .. 16 rows
+      p.position = 60 + 11 * i;
+      p.noop = n > 1 && i == 2;
+      P[size_t(i)] = up_raw(std::vector<DevParams>{p});
+      for (int l = 0; l < kLayers; ++l) {
+        win0[size_t(i) * kLayers + l] = as_f32(randv(win_floats, 0.5));
+        rep0[size_t(i) * kLayers + l] = as_f32(randv(rep_floats, 0.4));
+        d_rep[size_t(i) * kLayers + l] = up_raw(rep0[size_t(i) * kLayers + l]);
+      }
+    }
+    for (int copy : {0, 1})
+      for (int i = 0; i < n; ++i) {
+        std::vector<ShortConvLayer> layers(kLayers);
+        for (int l = 0; l < kLayers; ++l) {
+          d_win[copy].push_back(up_raw(win0[size_t(i) * kLayers + l]));
+          layers[size_t(l)] = {d_win[copy].back(), d_rep[size_t(i) * kLayers + l]};
+        }
+        d_layers[copy].push_back(up_raw(layers));
+      }
+    std::vector<FoldSeq> table(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) {
+      shortconv_fold(d_layers[0][size_t(i)], kLayers, w_stride, r_stride, kSlotLast, kSlotAfterLast, kSlotLast,
+                     kChannels, kConv, P[size_t(i)], 0, &P[size_t(i)]->last_n, true, 0);
+      table[size_t(i)] = {d_layers[1][size_t(i)], P[size_t(i)]};
+    }
+    shortconv_fold_seqs(table.data(), n, kLayers, w_stride, r_stride, kSlotLast, kSlotAfterLast, kSlotLast, kChannels,
+                        kConv, true, 0);
+    CK(cudaDeviceSynchronize());
+    std::vector<uint8_t> got[2];
+    for (int copy : {0, 1})
+      for (float* w : d_win[copy]) {
+        const std::vector<uint8_t> part = device_bytes(w, win_floats * sizeof(float));
+        got[copy].insert(got[copy].end(), part.begin(), part.end());
+      }
+    const std::string tag = std::to_string(n) + " sequences";
+    seqs_expect("shortconv_fold_seqs == a launch a sequence, " + tag, got[1] == got[0]);
+    bool model = true;
+    for (int i = 0; i < n; ++i)
+      for (int l = 0; l < kLayers; ++l) {
+        const DevParams& p = hp[size_t(i)];
+        std::vector<float> want = win0[size_t(i) * kLayers + l];
+        const std::vector<float>& rep = rep0[size_t(i) * kLayers + l];
+        if (!p.noop) {
+          const size_t in = size_t(p.last_slot) * w_stride, out = size_t(flyx_round_slot(p.last_slot + 1)) * w_stride;
+          const size_t rp = size_t(p.last_round % kGdnReplaySlots) * r_stride;
+          const int nr = p.last_n + 1;
+          for (int k = 0; k < kHist; ++k)
+            for (int c = 0; c < kChannels; ++c) {
+              const int src = nr - kHist + k;
+              want[out + size_t(k) * kChannels + c] =
+                  src < 0 ? win0[size_t(i) * kLayers + l][in + size_t(kHist + src) * kChannels + c]
+                          : rep[rp + size_t(src) * kChannels + c];
+            }
+        }
+        std::vector<float> have(win_floats);
+        CK(cudaMemcpy(have.data(), d_win[1][size_t(i) * kLayers + l], win_floats * sizeof(float),
+                      cudaMemcpyDeviceToHost));
+        model = model && std::memcmp(have.data(), want.data(), win_floats * sizeof(float)) == 0;
+      }
+    seqs_expect("shortconv_fold_seqs: every window the fold on the host, " + tag, model);
+    for (int copy : {0, 1}) {
+      for (float* w : d_win[copy]) CK(cudaFree(w));
+      for (ShortConvLayer* q : d_layers[copy]) CK(cudaFree(q));
+    }
+    for (float* r : d_rep) CK(cudaFree(r));
+    for (DevParams* q : P) CK(cudaFree(q));
+  }
+}
+
 }  // namespace flyx::optest

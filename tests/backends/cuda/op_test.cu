@@ -22,6 +22,7 @@ namespace {
 void test_shortconv() {
   test_inkling2_shortconv();
   test_inkling2_shortconv_seqs();
+  test_inkling2_shortconv_fold_seqs();
 }
 
 void test_rel_attention() {

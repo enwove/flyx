@@ -2369,9 +2369,9 @@ struct BatchPass {
 };
 // run_batch's parts: the whole round, or its three parts apart, for a round whose rows' pass launches nothing of a
 // sequence's own (a stack of relative-position attention with its tables: launch_batch keeps that pass as a graph
-// of the rows alone): what each sequence launches ahead of the rows (its drafting, its rows' tokens), the rows' pass
-// up to the head's logits, and what each sequence launches after it (its choice, accept and commit; a drafter's
-// context).
+// of the rows alone): what is launched on the sequences' own state ahead of the rows (their drafting, their rows'
+// tokens), the rows' pass up to the head's logits, and what is launched on it after the rows (their choice, accept
+// and commit; a drafter's context).
 enum BatchPart { kBatchRound, kBatchBefore, kBatchRows, kBatchAfter };
 void run_batch(const BatchPass& bp, BatchPart part = kBatchRound);
 // Whether a target's node is of the rows' pass (kBatchRows): a block on every row, a tap of the rows, the AttnRes

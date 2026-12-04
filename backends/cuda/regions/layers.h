@@ -179,8 +179,9 @@ void seq_tables(BatchRounds& B, BatchPass* bp);
 //     it fail no round of a stack, and are what holds a model without one.
 //   before: forward_nodes' steps ahead of node k of the round's plan p: what an earlier node left for a later one
 //     lands, unless node k is the one that takes it.
-//   node: a node of the stack's on every row of the round (false for any other node: run_batch's own blocks, or
-//     each sequence's own).
+//   node: a node of the stack's on every row of the round, or a node of each sequence's own state that the stack
+//     runs in one launch for all the sequences (false for any other node: run_batch's own blocks, or each
+//     sequence's own).
 //   drafts: takes sequence i's drafting from its plan's own node, for the stack's drafter (false: the node runs
 //     as it is).
 //   draft: the stack's drafter for those sequences together, each one's drafts what its own node drafts; it marks
