@@ -341,11 +341,11 @@ Session* PrefixCache::acquire(const plan::SessionPlan& requested, const std::vec
   }
 }
 
-Session* PrefixCache::hold(const plan::SessionPlan& plan, std::string* err) {
+Session* PrefixCache::hold(const plan::SessionPlan& plan, std::string* err, Session::InitFailure* failure) {
   if (!slots_.empty() || held_) return *err = "sessions already made", nullptr;
   cache_room(plan.size.host, plan.size.host_mapped);
   auto session = std::make_unique<Session>(e_);
-  if (!session->init(plan, err)) {
+  if (!session->init(plan, err, failure)) {
     cache_room(0);
     return nullptr;
   }
@@ -353,11 +353,11 @@ Session* PrefixCache::hold(const plan::SessionPlan& plan, std::string* err) {
   return held_.get();
 }
 
-Session* PrefixCache::reserve(const plan::SessionPlan& plan, std::string* err) {
+Session* PrefixCache::reserve(const plan::SessionPlan& plan, std::string* err, Session::InitFailure* failure) {
   if (!slots_.empty() || held_) return *err = "sessions already made", nullptr;
   cache_room(plan.size.host, plan.size.host_mapped);
   auto session = std::make_unique<Session>(e_);
-  if (!session->init(plan, err)) {
+  if (!session->init(plan, err, failure)) {
     cache_room(0);
     return nullptr;
   }

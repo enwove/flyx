@@ -2643,12 +2643,7 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
       s->dev_arena_cap = s->arena_dev_bytes;
     }
     if (s->arena_host_bytes > 0) {
-      s->host_allocs.reserve(s->host_allocs.size() + 1);
-      void* p = nullptr;
-      CK(cudaHostAlloc(&p, s->arena_host_bytes, cudaHostAllocMapped));
-      std::memset(p, 0, s->arena_host_bytes);
-      s->host_allocs.push_back(p);
-      s->host_arena = static_cast<unsigned char*>(p);
+      s->host_arena = static_cast<unsigned char*>(s->host_arena_alloc(s->arena_host_bytes));
       s->host_arena_cap = s->arena_host_bytes;
     }
   }

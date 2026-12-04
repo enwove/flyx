@@ -262,6 +262,12 @@ bool drafter_active(std::string_view active, std::string_view kind) {
   return false;
 }
 
+// ModelInfo::unreserved, as the load's log and /v1/load's notes say it.
+std::string unreserved_note(const std::string& why) {
+  return "no session reserved at load (" + why +
+         "): the first request makes its own, and is refused if that memory is refused again then";
+}
+
 ojson degraded_json(const std::vector<LoadAdjustment>& list) {
   ojson out = ojson::array();
   for (const LoadAdjustment& a : list)
@@ -833,11 +839,14 @@ ojson ModelHost::status() const {
     for (const apps::DrafterSource& d : fetched_.drafter_sources)
       if (!has_active || drafter_active(active_model.drafter, d.kind)) active_drafters.push_back(d);
   }
+  std::vector<std::string> notes = notes_;
+  if (served_.sched && has_active && !active_model.unreserved.empty())
+    notes.push_back(unreserved_note(active_model.unreserved));
   ojson j = {{"state", state_},
              {"model", served_.sched ? ojson(served_.name) : ojson(nullptr)},
              {"target", target_.empty() ? ojson(nullptr) : ojson(target_)},
              {"error", error_.empty() ? ojson(nullptr) : ojson(error_)},
-             {"notes", notes_},
+             {"notes", notes},
              {"fallback", ojson(nullptr)},
              {"degraded", served_.sched && has_active ? degraded_json(active_model.load_adjustments) : ojson::array()},
              {"drafters", drafters_json(active_drafters, "from")},
@@ -883,6 +892,7 @@ void log_loaded(const Scheduler& sched, const std::string& name, double load_s) 
   }
   for (const LoadAdjustment& a : m.load_adjustments)
     std::fprintf(stderr, "flyx-server: VRAM adjustment: %s\n", a.detail.c_str());
+  if (!m.unreserved.empty()) std::fprintf(stderr, "flyx-server: %s\n", unreserved_note(m.unreserved).c_str());
   std::fprintf(stderr, "flyx-server: chat template: %s\n",
                !m.chat_ok ? "none (chat endpoints answer 400)"
                : m.chat_native

@@ -229,6 +229,7 @@ bool Scheduler::load(std::string* err) {
   ctx_ = engine_->options().max_ctx;
   load_s_ = (os::now_ms() - t0) / 1000;
   last_active_ = os::now_ms();
+  unreserved_.clear();
   publish_model();  // the load's plan (its full-context sessions), before the reserved session's lease
   reserve_session();
   if (opt_.verbose || thread_.joinable())
@@ -275,6 +276,12 @@ bool gpu_part_of(const Engine& engine, const plan::SessionPlan& like, uint64_t r
 // - where part of it would be host memory (K/V past the GPU's part, copies kept there), only its GPU memory is held,
 //   in a session with every position on the GPU that no request runs in (PrefixCache::hold), given back as the first
 //   request asks for its session, which is then made in that memory.
+// The backend can refuse for a moment what the plan counted on: Windows' driver gives page-locked memory by the
+// machine's free memory, which another program's build held in run 1 of v0.3.0's re-release (the 6.52 GB of host
+// memory a 1M context's held session takes, refused while 7.17 GB were counted free), so the first request had no
+// session made for it.  A refusal by the backend (not the plan's own: the budget, no room for a position) is tried
+// again after a pause, twice; one still refused is said plainly, and kept for the load's report (ModelInfo::unreserved:
+// the server's /v1/load notes).
 void Scheduler::reserve_session() {
   GenerateRequest unbounded;
   unbounded.prompt = {0};
@@ -283,16 +290,33 @@ void Scheduler::reserve_session() {
   const bool on_gpu = wanted.size.device_positions >= wanted.layout.max_ctx &&
                       std::min(wanted.layout.copy_host, wanted.size.copies) == 0;
   const double t0 = os::now_ms();
-  std::string err;
+  std::string err, first_err;
   plan::SessionPlan part;
-  const uint64_t room = engine_->ledger().budget() ? engine_->ledger().available() : UINT64_MAX;
-  const Session* s = on_gpu                                           ? prefix_cache_->reserve(wanted, &err)
-                     : gpu_part_of(*engine_, wanted, room, &part, &err) ? prefix_cache_->hold(part, &err)
-                                                                        : nullptr;
+  const Session* s = nullptr;
+  int tries = 0;
+  for (const int pause_ms : {0, 500, 2000}) {
+    if (pause_ms) os::sleep_ms(pause_ms);
+    ++tries;
+    err.clear();
+    Session::InitFailure failure = Session::InitFailure::kBudget;  // refused before the backend's call: not retried
+    const uint64_t room = engine_->ledger().budget() ? engine_->ledger().available() : UINT64_MAX;
+    s = on_gpu                                             ? prefix_cache_->reserve(wanted, &err, &failure)
+        : gpu_part_of(*engine_, wanted, room, &part, &err) ? prefix_cache_->hold(part, &err, &failure)
+                                                           : nullptr;
+    if (s || failure == Session::InitFailure::kBudget) break;
+    if (first_err.empty()) first_err = err;
+  }
   if (!s) {
-    log::warn("flyx: no session reserved at load (%s): the first request makes its own", err.c_str());
+    unreserved_ = err;
+    log::warn("flyx: no session reserved at load%s (%s): the first request makes its own session, and is refused if "
+              "this memory is refused again then",
+              tries > 1 ? (", " + std::to_string(tries) + " tries").c_str() : "", err.c_str());
+    publish_model();
     return;
   }
+  if (tries > 1)
+    log::info("flyx: the session at load refused %d time%s first (%s), then made", tries - 1, tries > 2 ? "s" : "",
+              first_err.c_str());
   if (on_gpu) {
     log::info("flyx: a session reserved at load for the first request: %d tokens (a request with no max_tokens fits), "
               "%s of GPU memory and %s of host memory (%.0f ms); a request needing more grows it",
@@ -332,6 +356,7 @@ void Scheduler::publish_model() {
   m.host_keep_profile = engine_->host_keep_profile();
   m.load_s = load_s_;
   m.load_adjustments = engine_->load_adjustments();
+  m.unreserved = unreserved_;
   m.ctx_limit = engine_->budget().ctx_limit;
   m.wanted_ctx = engine_->wanted_ctx();
   m.kv_gpu_tokens = std::max(0, std::min(engine_->budget().layout.device_positions, m.max_ctx));
