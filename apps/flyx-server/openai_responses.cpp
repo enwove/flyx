@@ -16,6 +16,7 @@
 // response), the oldest dropped past a byte budget.
 #include <algorithm>
 #include <functional>
+#include <optional>
 #include <unordered_map>
 
 #include "apps/common/numbers.h"
@@ -46,6 +47,18 @@ void send_job_error(httplib::Response& res, const JobEvent& ev) {
   const int status = job_error(ev, &code, &msg);
   send_openai_error(res, status, msg, status == 400 ? "invalid_request_error" : "server_error",
                     ev.prompt_tokens > 0 ? ojson("input") : ojson(nullptr), code);
+}
+
+// A job a newer request for its conversation replaced while it waited in the queue ends as one replaced while it ran
+// does: cancelled, its response incomplete (docs/server.md), not an error a client would send again.  True when `ev`
+// was that end, now the cancelled job's.
+bool superseded_as_cancelled(JobEvent* ev) {
+  if (ev->kind != JobEvent::kError || !ev->superseded) return false;
+  ev->kind = JobEvent::kDone;
+  ev->text.clear();
+  ev->result = {};
+  ev->result.usage.finish_reason = FLYX_FINISH_CANCEL;
+  return true;
 }
 
 std::string str(const ojson& j, const char* key) {
@@ -202,16 +215,16 @@ ojson finished(ojson r, const Output& out, const GenerateResult& g, const Schedu
   return r;
 }
 
-// The list endpoint returns typed content parts even for the compact string forms accepted on input.  Images and files
-// stay as they came: a response that continues this one reads them again.
+// The list endpoint returns typed content parts even for the compact string forms accepted on input.  Only text parts
+// are retyped: every other part the request was read with (images, and documents in each API's spelling: input_file,
+// file, document) stays as it came, so a response that continues this one reads the same content again.
 void stored_text_parts(ojson& parts, bool output) {
   if (parts.is_null()) parts = ojson::array();
   if (parts.is_string()) parts = ojson::array({parts});
   for (auto& part : parts) {
     if (!part.is_object()) part = {{"text", part.is_string() ? part : ojson("")}};
-    if (part.contains("type") && part["type"].is_string() &&
-        (part["type"] == "input_image" || part["type"] == "image_url" || part["type"] == "image" ||
-         part["type"] == "input_file"))
+    const auto type = part.find("type");  // a part without a string type is read as text (chat_json.cpp)
+    if (type != part.end() && type->is_string() && *type != "text" && *type != "input_text" && *type != "output_text")
       continue;
     if (!part.contains("text") || !part["text"].is_string()) part["text"] = "";
     part["type"] = output ? "output_text" : "input_text";
@@ -331,7 +344,14 @@ void handle_responses(Server* s, ResponseStore* store, const httplib::Request& r
     return send_openai_error(res, 400, "metadata must be an object");
 
   AdmittedJob ad;
-  if (!admit_job(s, res, std::move(in), "responses", "resp_", stream, body, arrival, false, false, send_job_error, &ad))
+  std::optional<JobEvent> replaced;  // its end, when a newer request replaced it before it started
+  auto refused = [&replaced](httplib::Response& out, const JobEvent& ev) {
+    JobEvent end = ev;
+    if (superseded_as_cancelled(&end)) replaced = std::move(end);
+    else send_job_error(out, ev);
+  };
+  if (!admit_job(s, res, std::move(in), "responses", "resp_", stream, body, arrival, false, false, refused, &ad) &&
+      !replaced)
     return;
 
   const ojson format = body.contains("text") && body["text"].is_object() && body["text"].contains("format")
@@ -372,11 +392,12 @@ void handle_responses(Server* s, ResponseStore* store, const httplib::Request& r
 
   if (!stream) {
     Output out([](const std::string&, const ojson&) { return true; }, encrypted, namespaces);
-    auto end = collect_events(ad.job, req, ad.rec.get(), [&](JobEvent& ev) {
+    JobEvent end = replaced ? std::move(*replaced) : collect_events(ad.job, req, ad.rec.get(), [&](JobEvent& ev) {
       if (ev.kind == JobEvent::kReasoning) out.reasoning(ev.text);
       else if (ev.kind == JobEvent::kContent) out.content(ev.text);
       else if (ev.kind == JobEvent::kToolCall) out.call(ev.call);
     });
+    superseded_as_cancelled(&end);
     if (end.kind == JobEvent::kError) return send_job_error(res, end);
     out.close(end.result.usage.finish_reason == FLYX_FINISH_STOP);
     ojson done = finished(std::move(r), out, end.result, *sched);
@@ -384,50 +405,66 @@ void handle_responses(Server* s, ResponseStore* store, const httplib::Request& r
     return send_json(res, 200, done);
   }
 
-  stream_events(res, ad.job, sched, ad.rec, ": keep-alive\n\n",
-                [r = std::move(r), encrypted, sched, keep_it = std::move(keep_it),
-                 namespaces = std::move(namespaces)](httplib::DataSink& sink, auto& next) mutable {
-                  int seq = 0;
-                  auto write = [&](const std::string& type, const ojson& payload) {
-                    ojson ev = {{"type", type}, {"sequence_number", seq++}};
-                    for (auto it = payload.begin(); it != payload.end(); ++it) ev[it.key()] = it.value();
-                    return sse_event(sink, type, ev);
-                  };
-                  bool ok = write("response.created", {{"response", r}}) && write("response.in_progress", {{"response", r}});
-                  Output out(write, encrypted, namespaces);
-                  JobEvent ev;
-                  while (ok && next(&ev)) {
-                    if (ev.kind == JobEvent::kReasoning) {
-                      ok = out.reasoning(ev.text);
-                    } else if (ev.kind == JobEvent::kContent) {
-                      ok = out.content(ev.text);
-                    } else if (ev.kind == JobEvent::kToolCallStart) {
-                      ok = out.call_start(ev.call.name);
-                    } else if (ev.kind == JobEvent::kToolCallDelta) {
-                      ok = out.call_delta(ev.text);
-                    } else if (ev.kind == JobEvent::kToolCall) {
-                      ok = out.call(ev.call);
-                    } else if (ev.kind == JobEvent::kError) {
-                      out.close(false);
-                      ojson failed = r;
-                      failed["status"] = "failed";
-                      std::string code, msg;
-                      job_error(ev, &code, &msg);
-                      failed["error"] = {{"code", code}, {"message", msg}};
-                      failed["output"] = out.items;
-                      write("response.failed", {{"response", failed}});
-                      return true;
-                    } else {
-                      const bool complete = ev.result.usage.finish_reason == FLYX_FINISH_STOP;
-                      ok = out.close(complete);
-                      ojson done = finished(r, out, ev.result, *sched);
-                      keep_it(done);
-                      if (ok) write(complete ? "response.completed" : "response.incomplete", {{"response", done}});
-                      return true;
-                    }
-                  }
-                  return false;  // the client went away
-                });
+  auto write_stream = [r = std::move(r), encrypted, sched, keep_it = std::move(keep_it),
+                       namespaces = std::move(namespaces)](httplib::DataSink& sink, auto& next) mutable {
+    int seq = 0;
+    auto write = [&](const std::string& type, const ojson& payload) {
+      ojson ev = {{"type", type}, {"sequence_number", seq++}};
+      for (auto it = payload.begin(); it != payload.end(); ++it) ev[it.key()] = it.value();
+      return sse_event(sink, type, ev);
+    };
+    bool ok = write("response.created", {{"response", r}}) && write("response.in_progress", {{"response", r}});
+    Output out(write, encrypted, namespaces);
+    JobEvent ev;
+    while (ok && next(&ev)) {
+      superseded_as_cancelled(&ev);
+      if (ev.kind == JobEvent::kReasoning) {
+        ok = out.reasoning(ev.text);
+      } else if (ev.kind == JobEvent::kContent) {
+        ok = out.content(ev.text);
+      } else if (ev.kind == JobEvent::kToolCallStart) {
+        ok = out.call_start(ev.call.name);
+      } else if (ev.kind == JobEvent::kToolCallDelta) {
+        ok = out.call_delta(ev.text);
+      } else if (ev.kind == JobEvent::kToolCall) {
+        ok = out.call(ev.call);
+      } else if (ev.kind == JobEvent::kError) {
+        out.close(false);
+        ojson failed = r;
+        failed["status"] = "failed";
+        std::string code, msg;
+        job_error(ev, &code, &msg);
+        failed["error"] = {{"code", code}, {"message", msg}};
+        failed["output"] = out.items;
+        write("response.failed", {{"response", failed}});
+        return true;
+      } else {
+        const bool complete = ev.result.usage.finish_reason == FLYX_FINISH_STOP;
+        ok = out.close(complete);
+        ojson done = finished(r, out, ev.result, *sched);
+        keep_it(done);
+        if (ok) write(complete ? "response.completed" : "response.incomplete", {{"response", done}});
+        return true;
+      }
+    }
+    return false;  // the client went away
+  };
+  if (!replaced) return stream_events(res, ad.job, sched, ad.rec, ": keep-alive\n\n", std::move(write_stream));
+  // Replaced before it started: the job has ended, its end the only event the stream has to tell.
+  res.set_header("Cache-Control", "no-cache");
+  res.set_chunked_content_provider(
+      "text/event-stream",
+      [write_stream = std::move(write_stream), end = std::move(*replaced)](size_t, httplib::DataSink& sink) mutable {
+        bool told = false;
+        auto next = [&](JobEvent* ev) {
+          if (told) return false;
+          *ev = end;
+          return told = true;
+        };
+        if (!write_stream(sink, next)) return false;
+        sink.done();
+        return true;
+      });
 }
 
 }  // namespace

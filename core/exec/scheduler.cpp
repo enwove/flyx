@@ -15,7 +15,7 @@ namespace {
 
 bool same_message(const ChatMessage& a, const ChatMessage& b) {
   if (a.role != b.role || a.content != b.content || a.reasoning != b.reasoning ||
-      a.tool_call_id != b.tool_call_id || a.parts.size() != b.parts.size() ||
+      a.reasoning_json != b.reasoning_json || a.tool_call_id != b.tool_call_id || a.parts.size() != b.parts.size() ||
       !std::equal(a.tool_calls.begin(), a.tool_calls.end(), b.tool_calls.begin(), b.tool_calls.end(),
                   [](const ToolCall& x, const ToolCall& y) {
                     return x.id == y.id && x.name == y.name && x.arguments == y.arguments;

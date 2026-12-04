@@ -34,7 +34,7 @@ The dashboard names coding agents and Hugging Face by their own marks (`apps/fly
 | Codex | [Lobe Icons](https://github.com/lobehub/lobe-icons) static SVG `1.104.0` (`codex`; MIT) |
 | OpenCode | its repository's `packages/identity/mark.svg` (commit `1251a87`), brought to a 24-unit box |
 
-Test-only data (not shipped in releases): Qwen3.5-4B, Qwen3-4B and MiniCPM5-1B chat templates (`Apache-2.0`, `tests/core/render/templates/`). `gguf` Python package is a test-only dependency.
+Test-only data (not shipped in releases): Qwen3.5-4B, Qwen3-4B, MiniCPM5-1B and Qwen4-35B-A3B chat templates (`Apache-2.0`, `tests/core/render/templates/`). `gguf` Python package is a test-only dependency.
 
 ---
 
