@@ -1,33 +1,40 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // cuda_bench roundexp ROUTES [KEY=VALUE ...]: the expert GEMMs of a round of several sequences as the round's graph
 // launches them, at Inkling-2-Mini's shape (128 experts, 8 a row, hidden 2304, intermediate 1152).  A graph of VISITS
-// MoE visits, each: a filler kernel (the visit's other kernels: it reads no weights), the rows staged in 8 bits (the
-// boundary kernel's part), the router (linear_f32), moe_route, moe_gate_up on the staged rows (its grouping, the fused
-// gate|up GEMM), moe_down (its staging, the down GEMM, the weighted sum), every launch as the round makes it (the
-// dependent launches of option pdl).  Visits take BANKS banks of 128 experts in turn, so that nothing a visit reads
-// is still in L2, and each its own router.
+// MoE visits, each: a filler kernel (the visit's other kernels: it reads no weights), the router (linear_f32),
+// moe_route and the experts' pair, every launch as the round makes it (the dependent launches of option pdl).  The
+// pair of a round of 16 rows or fewer is the fused layer's (fuse=1): the rows staged in 8 bits (the boundary
+// kernel's part), moe_gate_up on them (its grouping, the fused gate|up GEMM), moe_down (its staging, the down GEMM,
+// the weighted sum).  The pair of a wider round is the generic layer's (fuse=0): moe_gate_up stages its rows and
+// writes the raw gate and up columns, situ_rows the activation, moe_down as before; the same bits.  Visits take
+// BANKS banks of 128 experts in turn, so that nothing a visit reads is still in L2, and each its own router.
 //
-// The rows' routes are recorded ones: ROUTES is the file scripts/rexp/mk_routes.py writes from the windows of real
-// decode rows (the routes of w consecutive rows of a prompt, by layer); a visit is n sessions' windows of w rows of
-// one prompt set and depth (n=8 w=2: 16 rows), a layer's after another's.  Or synthetic ones (syn=D,T: D distinct
-// experts of which the dp4a tile makes T tasks of four pairs, at n * w rows), to move one term at a time.
+// The rows' routes are recorded ones: ROUTES is the file bench/microbench/round_routes.py writes from a server of
+// the model (its head: the commands, the file's lines): the experts of w consecutive decode rows of a prompt, by
+// MoE layer.  A visit is n sessions' windows of w rows (n=8 w=2: 16 rows), a layer's after another's; the sessions
+// of a visit are prompts of one set at one depth, or of several (mix).  The layers a row visits more than once are
+// not in the file, so the visits are those of the others.  Or synthetic routes (syn=D,T: D distinct experts of
+// which the dp4a tile makes T tasks of four pairs, at n * w rows), to move one term at a time.
 //
-//   n=8 w=2          sessions, rows a session; mix=1: each session of a visit a prompt of another set
-//   layers=nvfp4     the layers whose routes and block type the visits take: nvfp4 (physical layers 0-5, 18, 19, NVFP4
-//                    planes in 8 bits) or q8 (layers 20-23, Q8_0 experts); layer=L: that physical layer's routes alone
+//   n=8 w=2          sessions, rows a session
+//   mix=0            1: each session of a visit a prompt of another set; 2: each at another depth; 3: both
+//   layers=nvfp4     the layers whose routes and block type the visits take, as ggml-org's Inkling-2-Mini-NVFP4.gguf
+//                    has them: nvfp4 (MoE layers 0-5, 18, 19: NVFP4 experts, their planes in 8 bits) or q8 (layers
+//                    20-23: Q8_0 experts); layer=L: that layer's routes alone
+//   fuse=-1          the pair as the fused layer launches it (1) or the generic one (0); -1: by the rows, as a round
 //   visits=48 banks=6 reps=20 turns=3
-//   filler=108       us of the filler kernel a visit (0: none); fill_mb=0: megabytes it reads through L2
+//   filler=108       us of the filler kernel a visit (0: none)
 //   syn=D,T          synthetic routes instead of the file's
 //   expert=-1        KernelOptions::moe_expert_tasks (rows from which a task is a whole expert; 0: the dp4a tile's
 //                    tasks of four pairs; -1: the GPU's table's)
 //   spread=-1        KernelOptions::moe_expert_spread (pairs from which a whole-expert task takes two task slots; 0:
 //                    one slot a task; -1: the GPU's table's)
 //   dp4a=-1 pdl=1    KernelOptions::moe_dp4a (a configuration's index; -1: the rules'), KernelOptions::pdl
-// expert, spread, dp4a and pdl take lists (expert=0,2): every combination is measured in turns, TURNS times, REPS launches of
-// the graph each.  A line a combination: us a visit of the whole visit, of the visit without the two expert GEMM
-// calls (filler, staging, router, route) and their difference, the experts' segment (grouping, gate|up, staging,
-// down, weighted sum), beside the distinct experts' bytes at the bus rate `cuda_bench stream` gives; and the FNV-1a
-// hash of the last visit's outputs (a change that keeps the bits keeps it).
+// expert, spread, dp4a and pdl take lists (expert=0,2): every combination is measured in turns, TURNS times, REPS
+// launches of the graph each.  A line a combination: us a visit of the whole visit, of the visit without the
+// experts' pair (filler, staging, router, route) and their difference, the experts' segment (grouping, gate|up,
+// staging or activation, down, weighted sum), beside the distinct experts' bytes at the bus rate `cuda_bench stream`
+// gives; and the FNV-1a hash of the last visit's outputs (a change that keeps the bits keeps it).
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -46,19 +53,13 @@ namespace {
 
 constexpr int kH = 2304, kI = 1152, kE = 128, kTop = 8;
 
-// The visit's other kernels: `cycles` of the SM's clock, after reading `words` 16-byte words through L2.
-__global__ void k_roundexp_filler(unsigned long long cycles, const uint4* buf, size_t words, uint32_t* sink) {
+// The visit's other kernels: `cycles` of the SM's clock, no memory read.
+__global__ void k_roundexp_filler(unsigned long long cycles) {
   pdl_trigger();
   pdl_wait();
   const long long t0 = clock64();
-  uint32_t acc = 0;
-  for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < words; i += size_t(gridDim.x) * blockDim.x) {
-    const uint4 v = buf[i];
-    acc ^= v.x ^ v.y ^ v.z ^ v.w;
-  }
   while (static_cast<unsigned long long>(clock64() - t0) < cycles) {
   }
-  if (acc == 0x9e3779b9u) sink[0] = acc;  // keeps the reads (practically never stored)
 }
 
 struct Args {
@@ -197,8 +198,9 @@ uint64_t fnv(const void* p, size_t bytes, uint64_t h) {
 
 void bench_roundexp(int argc, char** argv) {
   if (argc < 3) {
-    std::printf("usage: cuda_bench roundexp ROUTES|- [n=8] [w=2] [mix=0] [layers=nvfp4|q8] [layer=L] [visits=48] [banks=6] [reps=20] "
-                "[turns=3] [filler=108] [fill_mb=0] [syn=D,T] [expert=-1[,N...]] [spread=-1[,N...]] [dp4a=-1[,...]] [pdl=1[,0]]\n");
+    std::printf("usage: cuda_bench roundexp ROUTES|- [n=8] [w=2] [mix=0..3] [layers=nvfp4|q8] [layer=L] [fuse=-1|0|1] "
+                "[visits=48] [banks=6] [reps=20] [turns=3] [filler=108] [syn=D,T] [expert=-1[,N...]] "
+                "[spread=-1[,N...]] [dp4a=-1[,...]] [pdl=1[,0]]\n");
     std::exit(2);
   }
   Args a;
@@ -214,9 +216,11 @@ void bench_roundexp(int argc, char** argv) {
   const int n = a.num("n", 8), w = a.num("w", 2), R = n * w, P = R * kTop;
   const bool q8_layers = a.str("layers", "nvfp4") == "q8";
   const int visits = a.num("visits", 48), banks = a.num("banks", 6), reps = a.num("reps", 20);
-  const int turns = a.num("turns", 3), filler_us = a.num("filler", 108), fill_mb = a.num("fill_mb", 0);
+  const int turns = a.num("turns", 3), filler_us = a.num("filler", 108);
   const std::vector<int> syn = a.list("syn", 0);
-  const bool mix = a.num("mix", 0) != 0;
+  const int mix = a.num("mix", 0);
+  // The pair as a round of R rows launches it: the fused layer's up to FLYX_MAX_ROWS rows, the generic one's past.
+  const bool fuse = a.num("fuse", -1) < 0 ? R <= FLYX_MAX_ROWS : a.num("fuse", -1) != 0;
   if (R < 2 || R > FLYX_MAX_WIDE_ROWS || visits < 1 || banks < 1 || (8 % n) != 0) {
     std::printf("roundexp: n * w rows of 2 to %d, n one of 1, 2, 4, 8\n", FLYX_MAX_WIDE_ROWS);
     std::exit(2);
@@ -233,7 +237,7 @@ void bench_roundexp(int argc, char** argv) {
   } else {
     const Windows win = read_routes(argv[2]);
     std::vector<int> layers = q8_layers ? std::vector<int>{20, 21, 22, 23} : std::vector<int>{0, 1, 2, 3, 4, 5, 18, 19};
-    if (a.num("layer", -1) >= 0) layers = {a.num("layer", -1)};  // one physical layer's routes alone
+    if (a.num("layer", -1) >= 0) layers = {a.num("layer", -1)};  // one layer's routes alone
     int sets = 0, depths = 0;
     for (const auto& kv : win) sets = std::max(sets, kv.first[0] + 1), depths = std::max(depths, kv.first[1] + 1);
     const int groups = 8 / n, combos = sets * depths * groups, nl = int(layers.size());
@@ -242,7 +246,8 @@ void bench_roundexp(int argc, char** argv) {
       const int group = combo / (sets * depths);
       std::vector<int> eidx;
       for (int q = group * n; q < group * n + n; ++q) {
-        const auto it = win.find({mix ? (set + q) % sets : set, depth, q, w, layers[size_t(v % nl)]});
+        const int of_set = (mix & 1) ? (set + q) % sets : set, at_depth = (mix & 2) ? (depth + q) % depths : depth;
+        const auto it = win.find({of_set, at_depth, q, w, layers[size_t(v % nl)]});
         if (it == win.end()) {
           std::printf("roundexp: the file has no window of %d rows\n", w);
           std::exit(2);
@@ -308,16 +313,13 @@ void bench_roundexp(int argc, char** argv) {
   int* route_idx = mem.alloc<int>(P);
   float* route_w = mem.alloc<float>(P);
   float* act = mem.alloc<float>(size_t(P) * kI);
+  float* gate_up_raw = fuse ? nullptr : mem.alloc<float>(size_t(P) * 2 * kI);
   float* y = mem.alloc<float>(size_t(R) * kH);
   float* ew = mem.alloc<float>(P);
   k_fill_f<<<1, 256>>>(ew, P, 23u, 0.1f, 0.05f);
   int* eidx = mem.alloc<int>(size_t(visits) * P);
   for (int v = 0; v < visits; ++v)
     CK(cudaMemcpy(eidx + size_t(v) * P, vis[size_t(v)].eidx.data(), size_t(P) * sizeof(int), cudaMemcpyHostToDevice));
-  const size_t fill_words = (size_t(fill_mb) << 20) / 16, fill_room = std::max<size_t>(fill_words, 1) * 64;
-  uint4* fill = mem.alloc<uint4>(fill_room);
-  CK(cudaMemset(fill, 1, fill_room * sizeof(uint4)));
-  uint32_t* sink = mem.alloc<uint32_t>(4);
 
   cudaStream_t st;
   CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
@@ -327,7 +329,7 @@ void bench_roundexp(int argc, char** argv) {
   Launch launch{st, nullptr, &options};
   launch.round_rows = true;
   const bool mins = moe_q8_mins(q8_layers ? gate_up[0] : nvfp4_q8_view(gate_up[0]));
-  const bool staged_round = R <= FLYX_MAX_ROWS;  // the boundary kernel's 8-bit rows; a wider round's GEMM stages them
+  const bool staged_round = fuse && R <= FLYX_MAX_ROWS;  // the boundary kernel's 8-bit rows; else the GEMM stages them
 
   // A graph of the visits: part 0 the fillers alone, 1 with the staging, the router and the route, 2 the whole visit.
   unsigned long long cycles = 0;
@@ -337,18 +339,23 @@ void bench_roundexp(int argc, char** argv) {
     cudaGraphExec_t exec;
     CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
     for (int v = 0; v < visits; ++v) {
-      if (filler_us > 0)
-        launch_dependent(k_roundexp_filler, fill_grid, dim3(64), launch, cycles,
-                         static_cast<const uint4*>(fill + (size_t(v) % 64) * fill_words), fill_words, sink);
+      if (filler_us > 0) launch_dependent(k_roundexp_filler, fill_grid, dim3(64), launch, cycles);
       if (part == 0) continue;
       if (staged_round) moe_stage_q8(x, kH, kH, R, sc, mins, st);
       linear_f32(x, kH, RoundWeight{routers + size_t(v) * kE * kH, nullptr}, kE, kH, proj, kE, R, false, launch);
       moe_route(proj, nullptr, R, kE, kTop, false, true, 1e-6f, 1.f, route_idx, route_w, launch);
       if (part == 1) continue;
       const int* ev = eidx + size_t(v) * P;
-      const int grouped = moe_gate_up(x, kH, gate_up[size_t(v % banks)], ev, R, kTop, kI, kH,
-                                      MoeAct{FLYX_MOE_SITU, 6.f, 8.f}, true, act, kI, &sc, launch, staged_round,
-                                      nullptr);
+      const ExpertMat& gu = gate_up[size_t(v % banks)];
+      int grouped = 0;
+      if (fuse) {
+        grouped = moe_gate_up(x, kH, gu, ev, R, kTop, kI, kH, MoeAct{FLYX_MOE_SITU, 6.f, 8.f}, true, act, kI, &sc,
+                              launch, staged_round);
+      } else {
+        grouped = moe_gate_up(x, kH, gu, ev, R, kTop, kI, kH, MoeAct{FLYX_MOE_SITU, 6.f, 8.f}, false, gate_up_raw,
+                              2 * kI, &sc, launch);
+        situ_rows(gate_up_raw, 2 * kI, kI, 6.f, 8.f, act, kI, P, st, moe_situ_exact(launch, R, gu));
+      }
       moe_down(act, kI, down[size_t(v % banks)], ev, ew, R, kTop, kH, kI, y, kH, false, &sc, launch, nullptr, grouped);
     }
     CK(cudaStreamEndCapture(st, &graph));
@@ -401,9 +408,11 @@ void bench_roundexp(int argc, char** argv) {
     c.fill = capture(0), c.pre = capture(1), c.full = capture(2);
   }
   const double mb = distinct * double(expert_bytes) / 1e6;
-  std::printf("%s experts, %d x %d rows, %d pairs a visit; a visit's distinct experts %.2f (%.1f MB), tasks of four "
-              "pairs %.2f, most pairs of an expert %.2f; %d visits a launch over %d banks, %d launches x %d turns\n",
-              q8_layers ? "Q8_0" : "NVFP4", n, w, P, distinct, mb, tasks4, most, visits, banks, reps, turns);
+  std::printf("%s experts, %d x %d rows, %d pairs a visit, the %s layer's pair; a visit's distinct experts %.2f "
+              "(%.1f MB), tasks of four pairs %.2f, most pairs of an expert %.2f; %d visits a launch over %d banks, "
+              "%d launches x %d turns\n",
+              q8_layers ? "Q8_0" : "NVFP4", n, w, P, fuse ? "fused" : "generic", distinct, mb, tasks4, most, visits,
+              banks, reps, turns);
   for (int t = 0; t < turns; ++t)
     for (Case& c : cases) {
       set_options(c);
