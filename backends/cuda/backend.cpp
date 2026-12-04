@@ -1699,7 +1699,8 @@ void close_model(flyx_bmodel* m) {
   if (!m) return;
   note_open_model(m, false);
   const auto& batch = m->batch;
-  // (tests/e2e/inkling2_test.cpp reads this line: the rounds of several sequences, and those a launch a sequence)
+  // (tests/e2e/inkling2_test.cpp reads this line: the rounds of several sequences, those a launch a sequence, and a
+  // DSpark drafter's groups)
   if (batch && m->verbose && batch->launched) {
     std::fprintf(stderr,
                  "flyx-cuda: %ld rounds of several sequences (%.2f sequences, %.1f rows each), %ld of them from "
@@ -1710,6 +1711,10 @@ void close_model(flyx_bmodel* m) {
     // own state a sequence at a time.
     if (batch->seq_dev)
       std::fprintf(stderr, ", %ld of them a launch a sequence on its own state", batch->by_sequence);
+    // A DSpark drafter beside such a stack, whose sequences draft together a group at a time: how they did.
+    if (batch->seq_dev && m->dspark_block >= 0)
+      std::fprintf(stderr, ", %ld drafting sequences in %ld groups of them, %ld of those on the side stream",
+                   batch->draft_seqs, batch->draft_groups, batch->draft_side);
     std::fprintf(stderr, "\n");
   }
   if (m->offload) m->offload->report(stderr);

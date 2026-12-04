@@ -727,6 +727,13 @@ struct BatchDFlash {
   int ld_dproj = 0, ld_dact = 0;
 };
 
+// A round's drafting by its stack's drafter for the sequences that draft with it together (regions/batch_rel.cpp
+// rel_draft), for the model's report: those sequences, the groups they drafted in, and the groups of them that ran
+// on the round's side stream.
+struct DraftGroups {
+  int seqs = 0, groups = 0, side = 0;
+};
+
 // Rounds of several sequences (runtime/runner.cpp launch_batch, regions/batch.cpp): each sequence's
 // rows after the one before it, at most FLYX_MAX_ROWS in all, borrowing the lead sequence's row/logits/cert buffers on
 // the batch stream (every participating sequence is synchronised on ready_ev / done).  Its graphs are kept by the
@@ -743,11 +750,12 @@ struct BatchRounds {
     size_t share = 0;    // in each of its sequences' graph_held
     unsigned long long ran[FLYX_MAX_ROWS]{};  // each sequence's seq_no at its last launch (BatchKey::seqs' order)
     bool by_sequence = false;  // BatchPass::by_sequence of the round it holds
+    DraftGroups drafted{};     // BatchPass::drafted of the round it holds (a graph of a whole round: its drafting too)
     std::vector<signed char> kernels;  // a graph of rows alone: BatchRounds::seq_kernels of the round it was made of
   };
   cudaStream_t st = nullptr;
   // The round's narrow GEMMs of a stack beside its wide ones (Launch::side); ahead of the rows' pass, every other
-  // group of the sequences that draft together (SharedRows::draft).
+  // group of the sequences that draft together (regions/batch_rel.cpp rel_draft).
   SideStream side{};
   BatchDFlash dflash{};     // allocated only when the model has a DFlashBlock with 2 * block <= FLYX_MAX_ROWS
   // A stack of relative-position attention (regions/batch_rel.cpp): the round's tables on the device, seq_entries
@@ -776,8 +784,10 @@ struct BatchRounds {
   std::map<BatchKey, uint32_t> hits;  // launches seen before graph capture
   bool graphs_ok = true;
   // batches of two sequences and more (verbose report); graphed: those launched from a graph; by_sequence: those
-  // with a launch a sequence of a kernel on the sequences' own state (BatchPass::by_sequence)
+  // with a launch a sequence of a kernel on the sequences' own state (BatchPass::by_sequence); drafted: their
+  // drafting by the stack's drafter, summed (BatchPass::drafted)
   long launched = 0, captured = 0, rows = 0, sequences = 0, graphed = 0, by_sequence = 0;
+  long draft_seqs = 0, draft_groups = 0, draft_side = 0;
   std::mutex mu;
   ~BatchRounds() {
     for (auto& g : graphs) cudaGraphExecDestroy(g.second.exec);
@@ -2289,6 +2299,9 @@ struct BatchPass {
   // run_batch says so: a kernel on a sequence's own state ran a launch a sequence (the generic layers; caches one
   // launch does not take together) where the round's tables give one launch for every sequence's rows.
   mutable bool by_sequence = false;
+  // The stack's drafter says so: the round's sequences that drafted with it together, their groups and the groups on
+  // the side stream (regions/batch_rel.cpp rel_draft).
+  mutable DraftGroups drafted{};
   // launch_batch sets rows_graph while it captures the rows' pass as a graph of the rows alone, which the rounds of
   // other sequences launch too: nothing one sequence launches for itself may be in it.  What launches such a thing in
   // run_batch calls own_launch first: in that capture it throws (the capture ends without a graph) and own_refused

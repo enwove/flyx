@@ -4405,6 +4405,45 @@ long reported_before(const std::string& log, const std::string& key) {
   return total;
 }
 
+// What a model is to report of the DSpark drafting of its rounds of several sequences on the two-stage head
+// (regions/batch_rel.cpp rel_draft): the sequences that drafted together, the groups they drafted in and the groups
+// on the round's side stream, summed over the rounds, and the rounds with such sequences.  A test whose rounds are
+// counted points g_draft_tally at one, with its engine's option side_drafts; the helpers below count every round
+// they launch (tally_drafts).
+struct DraftTally {
+  bool side = true;  // option side_drafts
+  long rounds = 0, seqs = 0, groups = 0, on_side = 0;
+};
+DraftTally* g_draft_tally = nullptr;
+
+// A round's part of the tally.  Its drafting sequences are those whose plan is one of the engine's rounds with a
+// drafter's drafts, in the backend's order (by address), each with its rows of the drafter's block: its drafts and
+// one more.  A group is the next sequences whose rows fit a drafter's block of rows together (8: write_tiny_dspark),
+// and with two groups and more every other one runs on the side stream (side_drafts).
+void tally_drafts(Engine* e, flyx_plan* const* plans, flyx_seq* const* seqs, size_t n) {
+  if (!g_draft_tally) return;
+  DraftTally& t = *g_draft_tally;
+  constexpr int kBlock = 8;
+  std::vector<size_t> order(n);
+  for (size_t i = 0; i < n; ++i) order[i] = i;
+  std::sort(order.begin(), order.end(),
+            [&](size_t a, size_t b) { return std::less<const flyx_seq*>()(seqs[a], seqs[b]); });
+  std::vector<int> rows;
+  for (const size_t i : order)
+    for (size_t w = 0; w < e->widths().size(); ++w)
+      if (e->round_plan(w) == plans[i] && e->widths()[w] > 0) rows.push_back(e->widths()[w] + 1);
+  if (rows.empty()) return;
+  long groups = 0;
+  for (size_t at = 0; at < rows.size(); ++groups) {
+    int sum = rows[at++];
+    while (at < rows.size() && sum + rows[at] <= kBlock) sum += rows[at++];
+  }
+  ++t.rounds;
+  t.seqs += long(rows.size());
+  t.groups += groups;
+  if (t.side && groups >= 2) t.on_side += groups / 2;
+}
+
 // Rounds of several sequences (launch_batch): the sequences, each at the end of its own prompt, run `rounds` rounds
 // together, each by its own plan and request, and each gets, round after round, the ring entry (tokens, drafts, how
 // many accepted, position, stopped) the same rounds give it alone, and is left in the state they leave it in alone:
@@ -4535,6 +4574,7 @@ int shared_rounds(Engine* e, const std::vector<RoundMember>& members, const std:
       gens[i] = &gb[i];
     }
     must(api->launch_batch(plans.data(), seqs.data(), gens.data(), int32_t(n)) == 0, "launch_batch");
+    tally_drafts(e, plans.data(), seqs.data(), n);
     ++launched;
     for (size_t i = 0; i < n; ++i) must(api->read(seqs[i], &b[i]) == 0, "a round's entry");
     for (size_t i = 0; logits && i < n; ++i) {
@@ -4710,6 +4750,7 @@ int mixed_rounds(Engine* e, const std::vector<std::vector<int32_t>>& prompts, co
       ++(*led)[who[first]];
     }
     must(api->launch_batch(plan.data(), seqs.data(), gens.data(), int32_t(shared)) == 0, "launch_batch");
+    tally_drafts(e, plan.data(), seqs.data(), shared);
     ++launched;
     for (size_t k = shared; k < who.size(); ++k)
       must(api->launch(plan[k], together[who[k]].s->seq(), &together[who[k]].g) == 0, "a round alone, meanwhile");
@@ -4778,6 +4819,7 @@ int rounds_in_flight(Engine* e, const std::vector<RoundMember>& members, size_t 
           gens.push_back(&members[i].g);
         }
         must(api->launch_batch(plans.data(), seqs.data(), gens.data(), int32_t(seqs.size())) == 0, "launch_batch");
+        tally_drafts(e, plans.data(), seqs.data(), seqs.size());
         ++launched;
       }
     for (int d = 0; d < depth; ++d)
@@ -4994,6 +5036,8 @@ void test_shared_rounds(const std::filesystem::path& dir, const std::string& mod
 // in_flight: also with two of every sequence's rounds in flight (rounds_in_flight: a round's second group goes to
 // the side stream while the round before it runs), eight sequences of one draft (two groups of four) and two of
 // seven drafts (each a block of its own, the second on the side stream).
+// The backend's report holds every engine to its grouping: the sequences that drafted together, their groups and
+// the groups on the side stream are those of the rounds launched here (tally_drafts).
 void test_shared_drafts(const std::filesystem::path& dir, const std::string& model, const std::string& dspark,
                         const std::string& tag, bool in_flight) {
   flyx_gen_params sampled = greedy_params();
@@ -5008,7 +5052,11 @@ void test_shared_drafts(const std::filesystem::path& dir, const std::string& mod
     const std::string what = tag + (opts.empty() ? "" : " (" + opts + ")");
     const bool in_turn = opts == "side_drafts=0";
     StderrCapture log(dir / "shared_drafts.log");
+    DraftTally tally;
+    tally.side = !in_turn;
+    g_draft_tally = &tally;
     int together = 0;
+    bool ones_grouped = false;
     {
       auto e = load_engine(model, "cuda",
                            {.speculative = true,
@@ -5027,8 +5075,10 @@ void test_shared_drafts(const std::filesystem::path& dir, const std::string& mod
       for (int i = 0; i < 4; ++i)
         threes.push_back({seeded_prompt(9 + 3 * i, 30 + 7 * i, 3 + 2 * i), width(3), 0, i == 1 ? sampled : greedy,
                           false, i == 2});
-      together += shared_rounds(e.get(), ones, what + ": eight sequences of one DSpark draft (16 rows)",
-                                in_turn ? 6 : 10);
+      const int ones_rounds = in_turn ? 6 : 10;
+      together += shared_rounds(e.get(), ones, what + ": eight sequences of one DSpark draft (16 rows)", ones_rounds);
+      ones_grouped = tally.rounds == ones_rounds && tally.seqs == 8L * ones_rounds &&
+                     tally.groups == 2L * ones_rounds && tally.on_side == (in_turn ? 0 : ones_rounds);
       together += shared_rounds(e.get(), threes, what + ": four sequences of three DSpark drafts (16 rows)",
                                 in_turn ? 6 : 10);
       if (!in_turn) {
@@ -5064,6 +5114,7 @@ void test_shared_drafts(const std::filesystem::path& dir, const std::string& mod
                                      what + ": two sequences of seven DSpark drafts, two rounds in flight", 4);
       }
     }
+    g_draft_tally = nullptr;
     const std::string report = log.finish();
     const long ran = shared_rounds_reported(report), by_seq = shared_rounds_by_sequence(report);
     check(ran == together, what + ": every one of those rounds ran its sequences' rows together (" +
@@ -5071,6 +5122,21 @@ void test_shared_drafts(const std::filesystem::path& dir, const std::string& mod
     check(by_seq == (opts == "fusion=0" ? together : 0),
           what + ": the fused layers' rounds one launch for every sequence's rows, the generic ones' a launch a " +
               "sequence (" + std::to_string(by_seq) + " of " + std::to_string(together) + ")");
+    // The drafting the backend reports is that of the rounds launched: no sequence fell back to a draft of its own
+    // plan's, and the groups and their streams are the ones named.
+    const long drafted = reported_before(report, " drafting sequences in"),
+               groups = reported_before(report, " groups of them,"),
+               on_side = reported_before(report, " of those on the side stream");
+    const std::string counts = std::to_string(drafted) + " sequences in " + std::to_string(groups) + " groups, " +
+                               std::to_string(on_side) + " on the side stream; " + std::to_string(tally.seqs) + ", " +
+                               std::to_string(tally.groups) + " and " + std::to_string(tally.on_side) + " in " +
+                               std::to_string(tally.rounds) + " rounds launched";
+    check(tally.seqs > 0 && drafted == tally.seqs && groups == tally.groups && on_side == tally.on_side,
+          what + ": the sequences that draft drafted together, in the groups and on the streams of the options (" +
+              counts + ")");
+    check(ones_grouped && tally.groups > tally.rounds && (in_turn ? tally.on_side == 0 : tally.on_side > 0),
+          what + (in_turn ? ": rounds of two groups, one after the other on the round's stream"
+                          : ": rounds of two groups, the second on the side stream"));
   }
 }
 

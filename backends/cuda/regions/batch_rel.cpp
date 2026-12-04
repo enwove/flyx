@@ -399,6 +399,7 @@ void rel_draft(SharedRows& sr, std::vector<bool>*) {
     CK(cudaEventRecord(side->join, side->st));
     CK(cudaStreamWaitEvent(L.st, side->join, 0));
   }
+  bp.drafted = DraftGroups{int(drafting.size()), int(ends.size()), side ? int(ends.size() / 2) : 0};
 }
 
 // A sublayer's pending ShortConv lands in x ahead of a node that does not take it itself.

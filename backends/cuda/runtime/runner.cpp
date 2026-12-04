@@ -2592,6 +2592,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
         if (room && instantiate(c, &exec)) {
           it = B.graphs.emplace(key, BatchRounds::CachedGraph{exec, uint64_t(B.launched), share}).first;
           it->second.by_sequence = bp.by_sequence;
+          it->second.drafted = bp.drafted;
           if (rows_only) it->second.kernels = B.seq_kernels;
           for (flyx_seq* s : members) {
             s->graph_held += share;
@@ -2617,6 +2618,11 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
     }
     if (it != B.graphs.end()) ++B.graphed;
     if (it != B.graphs.end() ? it->second.by_sequence : bp.by_sequence) ++B.by_sequence;
+    // (the round's drafting: this launch ran it, but for a graph of the whole round, which holds its capture's)
+    const DraftGroups& drafted = it != B.graphs.end() && !rows_only ? it->second.drafted : bp.drafted;
+    B.draft_seqs += drafted.seqs;
+    B.draft_groups += drafted.groups;
+    B.draft_side += drafted.side;
     for (int i = 0; i < n; ++i) {
       auto& stats = seqs[i]->graph_stats;
       ++(it != B.graphs.end() ? stats.from_graph : stats.without_graph);
