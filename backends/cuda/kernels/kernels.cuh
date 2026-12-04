@@ -2582,13 +2582,13 @@ struct LoopGate {
 __host__ __device__ constexpr size_t loop_row_floats(int rank) { return 2 * size_t(rank) + 2; }
 // scratch: n * rows * loop_row_floats(rank) floats.
 void loop_control(const LoopGate* g, int n, int rows, int H, int rank, float* scratch, const Launch& L);
-// The outputs a block of loop_control's gate kernel takes for `rows` rows of `n` controllers (before loop_control's
-// caps: the rank, and two outputs for a count the option does not name where a controller's down matrix is in float32):
-// KernelOptions::loop_gate_outs where it names a count; else by the products rows * n from which a block takes two
-// and four outputs (KernelOptions::loop_gate_two and loop_gate_four: the GPU's own table's, loop_gate_two and
-// loop_gate_four in variants/<arch>/tables/<sku>.toml); where neither names a count: two for several controllers on
-// four rows and more, else one.
-int loop_gate_outs(const Launch& L, int rows, int n);
+// The outputs a block of loop_control's gate kernel takes for `rows` rows of `n` controllers of this rank (down_f32:
+// a controller's down matrix is in float32), 1, 2 or 4, as loop_control launches it: KernelOptions::loop_gate_outs
+// where it names a count; else by the products rows * n from which a block takes two and four outputs
+// (KernelOptions::loop_gate_two and loop_gate_four: the GPU's own table's, loop_gate_two and loop_gate_four in
+// variants/<arch>/tables/<sku>.toml), where neither names a count two for several controllers on four rows and
+// more, else one, and of either rule two at most with a down matrix in float32.  No more outputs than the rank.
+int loop_gate_outs(const Launch& L, int rows, int n, int rank, bool down_f32);
 // A sparse MoE's router of more than 128 outputs as rounds run it: y[r][n] = sum_k W[n][k] x[r][k], linear_f32's sums
 // (below: an output a warp) bit for bit from a kernel that is a programmatic dependent of the kernel before it where
 // L's options say (pdl): with 8-element chunks (K a multiple of 8, aligned) a lane asks for the weights of its chunks

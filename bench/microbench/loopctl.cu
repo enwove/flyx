@@ -225,9 +225,8 @@ void bench_loopctl(int argc, char** argv) {
     size_t at = 0;
     for (int i = 0; i < 2; ++i) {
       for (int k = 0; k < 3; ++k) std::printf(" %9.2f", per_visit(us[at++], i));
-      // (the outputs the options' launch takes: the rule's, float32 weights two at most, or the count the option names)
-      const int rule = loop_gate_outs(BL(b.st), rows, counts[i]);
-      std::printf(" %9.2f (%d) |", per_visit(us[at++], i), given > 0 || !f32 ? rule : std::min(rule, 2));
+      // (the outputs a gate block of the options' launch takes)
+      std::printf(" %9.2f (%d) |", per_visit(us[at++], i), loop_gate_outs(BL(b.st), rows, counts[i], kRank, f32));
     }
     std::printf(" %7.2f | %+.2f %+.2f\n", per_visit(us[at], 1), (after[0] - before[0]) / kVisits,
                 (after[1] - before[1]) / kVisits);

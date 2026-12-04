@@ -2435,14 +2435,17 @@ void pinned_commit_bound() {
 // The outputs a block of loop_control's gate kernel takes for a launch's rows and controllers (loop_gate_outs): the
 // rule of the table the GPU is named in (gemm_tuning_loop_gate: the Workstation Edition's table inherits the Server
 // Edition's and the RTX 5070's the RTX 5090's, and neither names a rule; a GPU that runs a table as its
-// architecture's takes none of it); the kernel's rule where no count is named; the option's count before either.
+// architecture's takes none of it); the kernel's rule where no count is named; of either rule two at most for a down
+// matrix in float32; the option's count before any of them; no more outputs than the rank.
 void tuning_loop_gate() {
   KernelOptions o;
   Launch L;
   L.opt = &o;
+  int rank = 64;
+  bool down_f32 = false;
   auto outs = [&](const char* table, int rows, int n, int arch_cc = 0) {
     gemm_tuning_loop_gate(table ? gemm_tuning_named(table) : -1, arch_cc, &o.loop_gate_two, &o.loop_gate_four);
-    return loop_gate_outs(L, rows, n);
+    return loop_gate_outs(L, rows, n, rank, down_f32);
   };
   require(outs("rtxpro6000", 1, 3) == 1 && outs("rtxpro6000", 2, 3) == 2 && outs("rtxpro6000", 5, 3) == 2 &&
               outs("rtxpro6000", 6, 3) == 4 && outs("rtxpro6000", 5, 1) == 1 && outs("rtxpro6000", 6, 1) == 2 &&
@@ -2459,8 +2462,19 @@ void tuning_loop_gate() {
   require(outs("rtx5090", 16, 3, 120) == 2 && outs("rtx5090", 16, 1, 120) == 1 &&
               outs("rtxpro6000", 16, 3, 120) == 2 && outs("rtxpro6000", 16, 1, 120) == 1,
           "a table run as an architecture's: none of its gate rule");
+  down_f32 = true;
+  require(outs("rtxpro6000", 16, 3) == 2 && outs("rtx5090", 16, 3) == 2 && outs("rtxpro6000", 1, 3) == 1 &&
+              outs(nullptr, 16, 3) == 2 && outs(nullptr, 2, 3) == 1,
+          "a down matrix in float32: two outputs at most by a table's rule and by the kernel's");
   o.loop_gate_outs = 4;
+  require(outs("rtxpro6000", 1, 1) == 4 && outs(nullptr, 1, 1) == 4,
+          "option loop_gate_outs before the table's rule, for a down matrix in float32 too");
+  down_f32 = false;
   require(outs("rtxpro6000", 1, 1) == 4 && outs(nullptr, 1, 1) == 4, "option loop_gate_outs before the table's rule");
+  rank = 3;
+  require(outs("rtxpro6000", 16, 3) == 2 && outs(nullptr, 1, 1) == 2, "no more outputs a block than the rank: 2 of 3");
+  rank = 1;
+  require(outs("rtxpro6000", 16, 3) == 1, "no more outputs a block than the rank: 1 of 1");
 }
 
 void residual_query_extent() {

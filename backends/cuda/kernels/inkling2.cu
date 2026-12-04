@@ -5771,12 +5771,20 @@ void loop_ctrl_norm_rows(const float* v, const float* norm_w, float norm_offset,
   k_loop_ctrl_norm_rows<<<rows, 512, 0, st>>>(v, norm_w, norm_offset, norm_eps, H, y, ldy, abuf);
 }
 
-int loop_gate_outs(const Launch& L, int rows, int n) {
+int loop_gate_outs(const Launch& L, int rows, int n, int rank, bool down_f32) {
   const KernelOptions& o = opts(L);
-  if (o.loop_gate_outs > 0) return o.loop_gate_outs;
-  const int two = o.loop_gate_two, four = o.loop_gate_four;
-  if (two > 0 || four > 0) return four > 0 && rows * n >= four ? 4 : two > 0 && rows * n >= two ? 2 : 1;
-  return rows >= 4 && n > 1 ? 2 : 1;
+  int want = o.loop_gate_outs;
+  if (want <= 0) {
+    const int two = o.loop_gate_two, four = o.loop_gate_four;
+    if (two > 0 || four > 0) want = four > 0 && rows * n >= four ? 4 : two > 0 && rows * n >= two ? 2 : 1;
+    else want = rows >= 4 && n > 1 ? 2 : 1;
+    // The rule takes two at most where a controller's down matrix is in float32: four outputs' weights of four rows,
+    // at twice bf16's words, are more than a thread's registers hold (cuda_bench loopctl 16 200 300 f32, three
+    // controllers on 16 rows, us a visit with two outputs a block and with four: RTX PRO 6000 Blackwell Server
+    // Edition, driver 620.70.06: 17.4, 20.0; RTX 5090, driver 595.112.07: 16.2, 19.9).
+    if (down_f32) want = std::min(want, 2);
+  }
+  return want >= 4 && rank >= 4 ? 4 : want >= 2 && rank >= 2 ? 2 : 1;
 }
 
 void loop_control(const LoopGate* g, int n, int rows, int H, int rank, float* scratch, const Launch& L) {
@@ -5795,13 +5803,8 @@ void loop_control(const LoopGate* g, int n, int rows, int H, int rank, float* sc
   }
   const int nr = loop_rows(rows);
   // Every gate block reads its rows of cur and msg, so a launch's time goes with its blocks, and a block's with the
-  // weights it asks for: the outputs a block takes are the option's count, else the rule's (loop_gate_outs).  The
-  // rule takes two at most where a controller's down matrix is in float32: four outputs' weights of four rows, at
-  // twice bf16's words, are more than a thread's registers hold (cuda_bench loopctl 16 200 300 f32: three controllers
-  // on 16 rows 17.3 us a visit with two outputs a block, 20.0 with four).
-  const int given = opts(L).loop_gate_outs;
-  const int want = given > 0 ? given : std::min(loop_gate_outs(L, rows, n), down_f32 ? 2 : 4);
-  const int no = want >= 4 && rank >= 4 ? 4 : want >= 2 && rank >= 2 ? 2 : 1;
+  // weights it asks for: the outputs a block takes are the option's count, else the rule's (loop_gate_outs).
+  const int no = loop_gate_outs(L, rows, n, rank, down_f32);
   const dim3 gate_grid(ceil_div(rank, no), ceil_div(rows, nr), n);
   const dim3 apply_grid(ceil_div(H, apply_vec8 ? (kLoopApplyBlock / 8) : (kLoopApplyBlock / 32)),
                         ceil_div(rows, nr), n);
