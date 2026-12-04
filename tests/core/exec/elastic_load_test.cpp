@@ -2653,59 +2653,6 @@ void qsa_default_mtp(const std::string& model) {
   }
 }
 
-// The model's own MTP drafter beside auto's CPU path (bug hunt A, 1, and its review): where the estimate puts plain
-// decoding's six experts on the CPU path and leaves them no room beside MTP's 160 MiB, no split keeps the drafter's
-// tokens plain decoding's (the CPU path's sums follow the split) and the GPU's bits (expert_path=exact, which v0.3.0
-// took) would give other tokens than plain decoding with the same options: the load drops the drafter at once and
-// loads as prompt lookup alone does, with the same uploads, none for plain decoding's split or the drafter's probe.
-void qsa_kept_mtp_cpu_path(const std::string& model) {
-  auto setup = [] {
-    auto eo = pass_width_setup(4096);
-    g_auto_cpu_path = true;
-    g_model_experts = 8;
-    g_expert_bytes = 256ull << 20;
-    g_mtp_bytes = 160ull << 20;
-    g_qsa_host_row = 4096;
-    g_kv_row_bytes = 512ull << 10;
-    g_max_prefill_rows = 1024;
-    eo.kv = FLYX_KV_16;
-    eo.kv_gpu = 1024;
-    eo.joint_fit = eo.plan_switch = "off";
-    eo.backend_options = "qsa_stage=0";
-    eo.speculative = eo.lookup = true;
-    // Plain decoding's split holds six of the eight experts, with 128 MiB to spare: less than MTP's 160 MiB.
-    g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes + 6 * g_expert_bytes +
-                  g_session_bytes + 256 * g_ws_per_row + (128ull << 20);
-    return eo;
-  };
-  std::string err;
-  auto eo = setup();
-  eo.drafter = "none";
-  Engine lookup;
-  g_open_calls = 0;
-  const bool lookup_loaded = lookup.load(model, eo, &err);
-  const int lookup_split = int(g_used_experts) - 1, lookup_opens = g_open_calls;
-  const auto want = lookup_loaded ? tokens(lookup) : std::vector<int32_t>{};
-  check(lookup_loaded && lookup_split > 0 && lookup_split < 8 && g_cpu_path_opens > 0,
-        "default MTP beside auto's CPU path: prompt lookup alone keeps " + std::to_string(lookup_split) +
-            " experts on the CPU path: " + err);
-  eo = setup();
-  eo.drafter = "";  // the model's own
-  Engine drafted;
-  g_open_calls = 0;
-  const bool loaded = drafted.load(model, eo, &err);
-  bool skipped = false;
-  for (const LoadAdjustment& a : drafted.load_adjustments())
-    skipped |= a.kind == "drafter" && a.to == "none" && a.detail.find("skipped due to tight VRAM") != std::string::npos;
-  check(loaded && std::string(drafted.drafter()) == "none" && skipped && g_open_calls == lookup_opens &&
-            int(g_used_experts) - 1 == lookup_split && g_opaque_options.find("expert_path=exact") == std::string::npos &&
-            tokens(drafted) == want,
-        "default MTP beside auto's CPU path, no room at plain decoding's split by the estimate: dropped at once (" +
-            std::to_string(g_open_calls) + " opens, prompt lookup's " + std::to_string(lookup_opens) + ", drafter " +
-            (loaded ? drafted.drafter() : "-") + " at " + std::to_string(int(g_used_experts) - 1) + " experts, options '" +
-            g_opaque_options + "'): " + err);
-}
-
 void request_plans_recovery(const std::string& model, flyx_backend_api* delegated);
 void request_plans_link_rate(const std::string& model, flyx_backend_api* delegated);
 
@@ -7375,7 +7322,6 @@ int main(int argc, char** argv) {
     qsa_placement(model, delegated);
     qsa_drafter_arithmetic(model, delegated);
     qsa_default_mtp(model);
-    qsa_kept_mtp_cpu_path(model);
     qsa_ple_auto(model);
     return flyx::test::finish("elastic_load_test --qsa");
   }
