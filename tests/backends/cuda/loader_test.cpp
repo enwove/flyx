@@ -2427,10 +2427,11 @@ struct TinyMoeGdn {
 // the error, no member fails (each read() finds no round in flight) and its rounds go out one at a time; it leaves
 // every member as it was: the first sequence, its state just before it from a pass past a multiple of prefill_align(),
 // checkpoints after it the state checkpoint() kept before it (that multiple where the alignment is more than 1, not the
-// pass's end), and the batch totals (the verbose report's) and each batch graph's launch records (CachedGraph::used and
-// ran) are what they were.  The contract's checks are made, every one that fails named, before the test fails; the
-// calls that run and read the test's own rounds (a batch that does not fail, a round alone, a read), a recovery and the
-// comparison of a failed sequence's passes with those it gets alone stop it at once.
+// pass's end), a restore of that checkpoint before its rounds go out alone gives the round a restore of the one before
+// the refused batch gives, and the batch totals (the verbose report's) and each batch graph's launch records
+// (CachedGraph::used and ran) are what they were.  The contract's checks are made, every one that fails named, before
+// the test fails; the calls that run and read the test's own rounds (a batch that does not fail, a round alone, a
+// read), a recovery and the comparison of a failed sequence's passes with those it gets alone stop it at once.
 void failure_past_checks(const char* path, const flyx_model_desc& d, const flyx_program& pf_prog,
                          const flyx_program& rd_prog, const char* options, bool serial) {
   constexpr int kSeqs = 3, kRounds = 20, kPrompt = 32, kCtx = 128;
@@ -2597,6 +2598,23 @@ void failure_past_checks(const char* path, const flyx_model_desc& d, const flyx_
                   " (at " + std::to_string(after_at) + "; the pass ended at " + std::to_string(pos + n) + ")");
         check(records() == before,
               at + "the batch totals and each batch graph's launch records do not count the refused batch");
+        // Before its rounds go out alone: a restore of that checkpoint, then a round, as a restore of the one before
+        // the refused batch, then the round (the next input there the pass's).
+        const int32_t anchor = pass[size_t(std::min(kept_at - pos, n - 1))];
+        const int restored = api->restore(seqs[0], 3, anchor);
+        check(restored == kept_at, at + "a restore of it puts the first sequence at " + std::to_string(kept_at) +
+                                       " (at " + std::to_string(restored) + ")");
+        if (restored == kept_at) {
+          flyx_round_result after{}, kept{};
+          require(api->launch(rd, seqs[0], &gen) == 0 && api->read(seqs[0], &after) == 0 &&
+                      api->restore(seqs[0], 2, anchor) == kept_at && api->launch(rd, seqs[0], &gen) == 0 &&
+                      api->read(seqs[0], &kept) == 0,
+                  "a round after each restore");
+          check(after.position == kept.position && after.n_tokens == kept.n_tokens && after.n_tokens > 0 &&
+                    after.tokens[0] == kept.tokens[0],
+                at + "the round after a restore of the checkpoint after the refused batch is the one after a restore "
+                     "of the checkpoint before it");
+        }
         require(api->restore(seqs[0], 1, got[0].back().first) == pos, "the first sequence back at its position");
         for (int k = 0; k < kSeqs; ++k) alone(k, &got[k]);  // its rounds one at a time, as the scheduler runs them
         continue;
