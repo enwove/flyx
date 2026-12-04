@@ -10,11 +10,11 @@
 // A lookup round's drafts continue the tokens before it, so the round ahead
 // must have been read when it is launched: while the text just written also
 // appears earlier, one round is in flight instead of two.  Only where a lookup
-// round pays (lookup_pays): of the widths the proposal fills, the one expected
-// to give the most tokens a millisecond (lookup_rate: each draft accepted with
-// the chance the reply's lookup rounds have shown, at the width's measured
-// cost) against what the round the controller would launch in its place is
-// expected to give (the drafter's or plain decoding's tokens at its cost).
+// round pays (lookup_pays): what the width it would launch (lookup_pick) is
+// expected to give a millisecond (lookup_rate: each draft accepted with the
+// chance lookup rounds have shown, at the width's measured cost) against what
+// the round the controller would launch in its place is expected to give (the
+// drafter's or plain decoding's tokens at its cost).
 // Where the drafter's rounds give more (Qwen4-35B-A3B's MTP on a 16 GB card,
 // its experts partly in host memory: a 16-row lookup round reads more cold
 // experts than an MTP round of 2 to 4 rows), the repeat neither waits for the
@@ -199,9 +199,9 @@ class RoundChooser {
   bool wide_ready() const { return wide_ok_ && full_runs_ >= wide_need_; }
   double lookup_cost(size_t k) const;
   double lookup_rate(size_t k) const;  // expected tokens a millisecond of lookup width k
-  // The lookup width to launch where the proposal fills widths up to max_lookup: the narrow one (at most
-  // FLYX_MAX_ROWS - 1 drafts) expected to give the most tokens a millisecond, or a wide one that gives more once wide
-  // rounds are ready (wide_ready).
+  // The lookup width to launch where the proposal fills widths up to max_lookup: the widest narrow one (at most
+  // FLYX_MAX_ROWS - 1 drafts; plans.h given_widths), or a wide one expected to give more tokens a millisecond once
+  // wide rounds are ready (wide_ready).
   int lookup_pick(int max_lookup) const;
   // Whether lookup width k is expected to give more tokens a millisecond at `context` than the round the controller
   // would launch in its place (its drafter's or plain decoding's: their expected tokens at their cost).

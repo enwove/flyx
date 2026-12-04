@@ -101,13 +101,11 @@ double RoundChooser::lookup_cost(size_t k) const {
 }
 
 int RoundChooser::lookup_pick(int max_lookup) const {
-  int pref = -1;
+  // the widest a round of FLYX_MAX_ROWS rows takes, or a wider one once a copy has been accepted whole (solo)
+  int narrow = -1;
   for (int k = 0; k <= max_lookup; ++k)
-    if ((*lookup_widths_)[size_t(k)] <= FLYX_MAX_ROWS - 1 &&
-        (pref < 0 || lookup_rate(size_t(k)) >= lookup_rate(size_t(pref))))
-      pref = k;
-  const int narrow = pref;
-  if (pref < 0) pref = max_lookup;
+    if ((*lookup_widths_)[size_t(k)] <= FLYX_MAX_ROWS - 1) narrow = k;
+  int pref = narrow < 0 ? max_lookup : narrow;
   if (wide_ready())  // the narrow round or a wide one, whichever is expected to give the most tokens a millisecond
     for (int k = std::max(narrow, 0); k <= max_lookup; ++k)
       if ((*lookup_widths_)[size_t(k)] > FLYX_MAX_ROWS - 1 && lookup_rate(size_t(k)) > lookup_rate(size_t(pref))) pref = k;
