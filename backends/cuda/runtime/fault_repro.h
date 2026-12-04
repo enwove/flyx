@@ -8,4 +8,7 @@
 namespace flyx::cuda {
 inline std::atomic<int> g_fault_countdown{-1};
 inline cudaStream_t g_fault_stream = nullptr;
+// FLYX_CUDA_FAULT_SOFT=1: the launch throws CudaContextFatal and leaves the context alive (the backend latches the
+// device as lost while queued work still runs), as a WDDM out-of-memory launch whose sync kept failing might.
+inline bool g_fault_soft = false;
 }  // namespace flyx::cuda
