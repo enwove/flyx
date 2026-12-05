@@ -2102,6 +2102,56 @@ void serial_submit_order() {
   }
 }
 
+// The bus bill's samples (backend option bus_bill=1: every fixed-width round of a request decoding alone audited, its
+// visits charged): one for each round that went out, counted as it goes out (BusBill::audited).  No launch the test can
+// refuse reaches an audited round before it goes out: the round runs eagerly (its graph's refused launch cannot be
+// its), so what is checked is that a sample still counts once it does, the bill's divisor its rounds.
+void bus_bill_samples() {
+  constexpr int kRounds = 5;
+  const TinyMoe t;
+  const flyx_backend_api* api = flyx_backend_get_api();
+  flyx_open_options opts{};
+  opts.options = "head_cert=0,blocks=packed,expert_profile=0,bus_bill=1";
+  flyx_bmodel* m = nullptr;
+  require(api->open(&t.d, &opts, &m) == 0 && m != nullptr, "open the tiny MoE model, its bus bill every round");
+  flyx_plan *pf = nullptr, *rd = nullptr;
+  flyx_seq* s = nullptr;
+  auto cleanup = [&]() {
+    if (s) api->seq_free(s);
+    if (rd) api->plan_free(rd);
+    if (pf) api->plan_free(pf);
+    api->close(m);
+  };
+  try {
+    require(api->lower(m, &t.pf_prog, &pf) == 0 && api->lower(m, &t.rd_prog, &rd) == 0,
+            "lower prefill and round plans");
+    require(api->seq_new(m, 64, &s) == 0 && s != nullptr, "allocate a sequence");
+    flyx_gen_params gen{};
+    gen.top_p = 1.f;
+    gen.limit = 64;
+    flyx_round_result r{};
+    require(api->request_boundary(s, 1) == 0, "a request begins");
+    require(api->prefill(pf, s, t.prompts[0].data(), int32_t(t.prompts[0].size()), &gen) == 0 && api->read(s, &r) == 0,
+            "prefill a prompt and read its token");
+    for (int round = 0; round < kRounds; ++round)
+      require(api->launch(rd, s, &gen) == 0 && api->read(s, &r) == 0, "a round");
+    require(api->request_boundary(s, 0) == 0, "the request ends: its bill published");
+    flyx_device_stats stats{};
+    require(api->device_stats(&stats) == 0, "the device's stats");
+    char what[160];
+    std::snprintf(what, sizeof(what), "the bill counts a sample for each audited round that went out (%llu samples, "
+                  "%llu rounds, %d launched)", (unsigned long long)stats.bus_bill.samples,
+                  (unsigned long long)stats.bus_bill.rounds, kRounds);
+    require(stats.bus_bill.present && stats.bus_bill.samples == uint64_t(kRounds) &&
+                stats.bus_bill.rounds == uint64_t(kRounds),
+            what);
+    cleanup();
+  } catch (...) {
+    cleanup();
+    throw;
+  }
+}
+
 // A CPU cold-expert visit's failure is its sequence's until a rewind recovers it: a batch with that sequence is refused
 // before any of its rounds goes out, and as the scheduler then launches each round alone the other's goes out once
 // and its own is refused, naming the failure; its ready() and read() report it, the read after a ready() that did
@@ -9072,6 +9122,7 @@ int main(int argc, char** argv) {
     serial_batch_wakes();
     serial_batch_failure();
     serial_submit_order();
+    bus_bill_samples();
     batch_failure_past_checks();
     serial_refused_checkpoint();
     quantized_bytes(DraftQuant::kQ8);
