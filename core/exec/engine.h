@@ -202,7 +202,8 @@ struct EngineOptions {
   // Prompt passes widen into the room the load leaves for the CPU cold-expert path too, not only mapped experts.
   bool wide_prefill_cpu = false;
   // FLYX_LOAD_READS: the core reads the model file for the backend's open past the file cache (LoadReads) where the
-  // system says that pays and the file cache would not keep the file (0), never (-1), or on every load (1: to measure).
+  // system says that pays and the file cache would not keep the file (0), never (-1), or on every load with every
+  // range from the disk, none tested for the file cache (1: to measure the reads, and for tests).
   int load_reads = 0;
   // Optional authorization predicate evaluated BEFORE opening or inspecting derived files (split GGUF shards,
   // PEFT adapter files, drafter directory configs/safetensors). Empty: unrestricted.

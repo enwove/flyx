@@ -4276,11 +4276,13 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     // A model file core does not read ahead, which does not fit beside what the load keeps in host memory either, is
     // read from the disk past the file cache where the system says that pays (os::load_reads_unbuffered): the file
     // cache would not keep it for the next load, and a range it does hold is declined (LoadReads' probe).
-    // FLYX_LOAD_READS=off never, =on on every load.
+    // FLYX_LOAD_READS=off never, =on on every load with every range from the disk (a file just written is in the
+    // file cache, so the probe would decline all of a test model's ranges).
     std::unique_ptr<LoadReads> file_reads;
-    if (opt_.load_reads > 0 ||
-        (opt_.load_reads == 0 && os::load_reads_unbuffered() && !ahead.started() &&
-         file_.bytes() + open_pinned + open_pageable > before_open.available))
+    if (opt_.load_reads > 0)
+      file_reads = std::make_unique<LoadReads>(file_.mapped_files(), LoadReads::Probe::none);
+    else if (opt_.load_reads == 0 && os::load_reads_unbuffered() && !ahead.started() &&
+             file_.bytes() + open_pinned + open_pageable > before_open.available)
       file_reads = std::make_unique<LoadReads>(file_.mapped_files());
     open_oo.file_reads = file_reads ? file_reads->abi() : nullptr;
     if (const int rc = api_->open(&model_->desc(), &open_oo, &bm_); rc != 0) {
