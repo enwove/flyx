@@ -25,12 +25,17 @@ namespace flyx {
 // FLYX_USE_NEW_PLANNER; default path leaves it inactive and omits it from
 // JSON so existing plan_shadow_json_test and default telemetry stay
 // unchanged). old_choice is the old chooser's pick (chosen), new_choice the
-// new selector's top candidate_id where quoted (empty where the new planner
-// refused), agrees where they match, active where the new planner ran.
+// new selector's top candidate_id where a real rank_candidates pick exists
+// (empty where the new planner has not produced one, refused, or quotes were
+// unavailable), agrees is nullopt until a real comparison exists, status is
+// "unknown" (or "unavailable" with a reason) until then, and active marks
+// where the new planner ran. Never copies old_choice into new_choice and
+// never reports agrees true without a real pick.
 struct PlannerComparison {
   std::string old_choice;
   std::string new_choice;
-  bool agrees = false;
+  std::optional<bool> agrees;  // nullopt until a real new-planner result
+  std::string status = "unknown";  // "unknown", "unavailable", "agrees", "differs"
   bool active = false;
   bool operator==(const PlannerComparison&) const = default;
 };

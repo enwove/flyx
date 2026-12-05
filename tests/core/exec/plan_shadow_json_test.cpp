@@ -1,7 +1,10 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // plan_record_json omits P0's empty candidate fields (top_candidates, rejected_candidates,
 // wider_is_slower) so the default telemetry payload is unchanged while P1
-// has not wired the load path, and emits each key once populated.
+// has not wired the load path, and emits each key once populated. The
+// PlannerComparison stays unknown until the new planner produces a real
+// result: opt-in without one emits null new_choice and null agrees with an
+// unknown status, never copying old_choice and never agreeing true.
 #include <string>
 
 #include "core/exec/plan_shadow.h"
@@ -66,23 +69,53 @@ int main() {
     }
   }
 
-  {  // Active PlannerComparison is emitted; inactive stays omitted.
+  {  // Opt-in without a real new-planner result stays unknown, never copying.
     PlanRecord r;
     r.present = true;
     r.planner_comparison.active = true;
     r.planner_comparison.old_choice = "mapped-1024";
-    r.planner_comparison.new_choice = "L8/E4/D2048/H0/S1024/R1024";
-    r.planner_comparison.agrees = false;
+    r.planner_comparison.new_choice = "";
+    r.planner_comparison.agrees = std::nullopt;
+    r.planner_comparison.status = "unknown";
     for (const bool compact : {false, true}) {
       const std::string j = plan_record_json(r, compact);
-      check(j.find("\"planner_comparison\"") != std::string::npos, "active planner_comparison emits its key");
-      check(j.find("mapped-1024") != std::string::npos, "active planner_comparison emits old_choice");
-      check(j.find("L8/E4/D2048/H0/S1024/R1024") != std::string::npos,
-            "active planner_comparison emits new_choice");
-      check(j.find("\"agrees\"") != std::string::npos, "active planner_comparison emits agrees");
+      check(j.find("\"planner_comparison\"") != std::string::npos, "unknown comparison emits its key");
+      check(j.find("mapped-1024") != std::string::npos, "unknown comparison emits old_choice");
+      check(j.find("\"new_choice\":null") != std::string::npos, "unknown comparison emits null new_choice");
+      check(j.find("\"agrees\":null") != std::string::npos, "unknown comparison emits null agrees");
+      check(j.find("\"unknown\"") != std::string::npos, "unknown comparison emits unknown status");
+      check(j.find("mapped-1024\",\"new_choice\"") == std::string::npos ||
+                j.find("mapped-1024") < j.find("\"new_choice\""),
+            "unknown never copies old_choice into new_choice");
     }
     const std::string text = plan_record_text(r);
-    check(text.find("planner_comparison") != std::string::npos, "active planner_comparison emits text");
+    check(text.find("planner_comparison") != std::string::npos, "unknown comparison emits text");
+    check(text.find("unknown") != std::string::npos, "unknown text never claims agrees");
+    check(text.find("agrees") == std::string::npos || text.find("unknown") != std::string::npos,
+          "unknown text never reports agrees true");
+  }
+
+  {  // Real comparison with an actual new_choice emits agrees or differs.
+    for (const bool agree : {true, false}) {
+      PlanRecord r;
+      r.present = true;
+      r.planner_comparison.active = true;
+      r.planner_comparison.old_choice = "mapped-1024";
+      r.planner_comparison.new_choice = "L8/E4/D2048/H0/S1024/R1024";
+      r.planner_comparison.agrees = agree;
+      r.planner_comparison.status = agree ? "agrees" : "differs";
+      for (const bool compact : {false, true}) {
+        const std::string j = plan_record_json(r, compact);
+        check(j.find("\"planner_comparison\"") != std::string::npos, "real comparison emits its key");
+        check(j.find("mapped-1024") != std::string::npos, "real comparison emits old_choice");
+        check(j.find("L8/E4/D2048/H0/S1024/R1024") != std::string::npos,
+              "real comparison emits new_choice");
+        check(j.find(agree ? "\"agrees\":true" : "\"agrees\":false") != std::string::npos,
+              "real comparison emits boolean agrees");
+      }
+      const std::string text = plan_record_text(r);
+      check(text.find(agree ? "agrees" : "differs") != std::string::npos, "real comparison emits text verdict");
+    }
   }
 
   return flyx::test::finish("plan_shadow_json_test");

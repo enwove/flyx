@@ -681,15 +681,18 @@ PlanRecord PlanShadow::end(const flyx_backend_api* api, flyx_bmodel* bm, const B
     const int pc = plan::choose(&plain, plain_current);
     if (pc >= 0) r.chosen_plain = plan::candidate_name(plain[size_t(pc)].plan);
     // Track A P1-P3 shadow (FLYX_USE_NEW_PLANNER only; default path untouched):
-    // old-vs-new comparison beside the old chooser. Stage 1 records the old
-    // pick as both sides (agrees) so no routing changes; Track A2 P4-P6 fills
-    // new_choice/top/rejected/anomalies from interim MemoryNeeded +
-    // rank_candidates. Inactive by default stays omitted from JSON.
+    // old-vs-new comparison beside the old chooser. Stage 1b freezes the
+    // contract: without a real new-planner ranked result the comparison stays
+    // unknown (never copying old_choice into new_choice and never reporting
+    // agrees true). Track A2 P4-P6 fills new_choice/top/rejected/anomalies
+    // from interim MemoryNeeded plus rank_candidates. Inactive by default
+    // stays omitted from JSON.
     if (plan::use_new_planner()) {
       r.planner_comparison.active = true;
       r.planner_comparison.old_choice = r.chosen;
-      r.planner_comparison.new_choice = r.chosen;
-      r.planner_comparison.agrees = true;
+      r.planner_comparison.new_choice = "";
+      r.planner_comparison.agrees = std::nullopt;
+      r.planner_comparison.status = "unknown";
     }
   }
   outputs_ewma_ = outputs_ewma_ > 0 ? 0.8 * outputs_ewma_ + 0.2 * new_tokens : new_tokens;
@@ -749,11 +752,16 @@ std::string plan_record_text(const PlanRecord& r) {
     s += buf;
   }
   // PlannerComparison stays out of the default text unless the new planner ran.
+  // Unknown stays unknown: no real pick, no agrees true.
   if (r.planner_comparison.active) {
+    const char* verdict = "unknown";
+    if (r.planner_comparison.agrees.has_value())
+      verdict = *r.planner_comparison.agrees ? "agrees" : "differs";
+    else if (!r.planner_comparison.status.empty())
+      verdict = r.planner_comparison.status.c_str();
     std::snprintf(buf, sizeof(buf), " | planner_comparison old=%s new=%s %s",
                   r.planner_comparison.old_choice.empty() ? "-" : r.planner_comparison.old_choice.c_str(),
-                  r.planner_comparison.new_choice.empty() ? "-" : r.planner_comparison.new_choice.c_str(),
-                  r.planner_comparison.agrees ? "agrees" : "differs");
+                  r.planner_comparison.new_choice.empty() ? "-" : r.planner_comparison.new_choice.c_str(), verdict);
     s += buf;
   }
   return s;
@@ -839,14 +847,19 @@ std::string plan_record_json(const PlanRecord& r, bool compact) {
   }
   // PlannerComparison stays out of the default record until it carries data:
   // inactive (active=false) emits no key, so default telemetry is unchanged.
+  // Opt-in without a real pick emits status unknown (or unavailable), null
+  // new_choice, and null agrees; a real comparison emits agrees or differs
+  // with a boolean.
   if (r.planner_comparison.active) {
-    j["planner_comparison"] = {{"old_choice", r.planner_comparison.old_choice.empty()
-                                                  ? nlohmann::ordered_json(nullptr)
-                                                  : nlohmann::ordered_json(r.planner_comparison.old_choice)},
-                               {"new_choice", r.planner_comparison.new_choice.empty()
-                                                  ? nlohmann::ordered_json(nullptr)
-                                                  : nlohmann::ordered_json(r.planner_comparison.new_choice)},
-                               {"agrees", r.planner_comparison.agrees}};
+    j["planner_comparison"] = {
+        {"old_choice", r.planner_comparison.old_choice.empty() ? nlohmann::ordered_json(nullptr)
+                                                               : nlohmann::ordered_json(r.planner_comparison.old_choice)},
+        {"new_choice", r.planner_comparison.new_choice.empty() ? nlohmann::ordered_json(nullptr)
+                                                               : nlohmann::ordered_json(r.planner_comparison.new_choice)},
+        {"agrees", r.planner_comparison.agrees.has_value()
+                       ? nlohmann::ordered_json(*r.planner_comparison.agrees)
+                       : nlohmann::ordered_json(nullptr)},
+        {"status", r.planner_comparison.status}};
   }
   if (compact) {
     // The current placement, the pick, and each decode path's fastest feasible candidate.

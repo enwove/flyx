@@ -4142,16 +4142,20 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                                                   std::max(1, prefill_chunk_ > 0 ? prefill_chunk_ : least),
                                                   std::max(1, prefill_align_))
                   : wide_default;
+          // A zero cap is no legal wider pass above or at the grid step:
+          // never probe an off-grid width. The default path above is
+          // unchanged.
+          const int wide_legal = plan::use_new_planner() && wide == 0 ? least : wide;
           const bool link_prices_experts = est.cold_path != plan::kCpuPath && !est.cpu_experts;
           const bool fit_off_gpu =
               link_prices_experts &&
               ((fit_layers && resident_layers >= 0 && resident_layers < est.dense_layers) ||
                (fit_experts && resident_experts >= 0 && resident_experts < est.experts_per_layer));
           const bool resident_auto = target_resident_auto && link_prices_experts;
-          const int cut_wide = resident_auto ? std::min(wide, kAutoMaxPrefillRows) : wide;
+          const int cut_wide = resident_auto ? std::min(wide_legal, kAutoMaxPrefillRows) : wide_legal;
           const int effective_wide = std::min(cut_wide, fit_ctx);
           if (est.session_bytes && !opt_.prefill_chunk && (!drafter_named || resident_auto) && least < effective_wide &&
-              !prefill_cap_ && (runtime_at(est, wide) - runtime > room || fit_off_gpu || resident_auto)) {
+              !prefill_cap_ && (runtime_at(est, wide_legal) - runtime > room || fit_off_gpu || resident_auto)) {
             prefill_cap_ = least;
             passes_before_cut = cut_wide;
             priced_cut = resident_auto;
@@ -4193,7 +4197,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
               }
             }
             if (link_prices_experts) {
-              width_pricing_input = WidthPricingInput{est, free_vram, total_vram, resident_experts, wide,
+              width_pricing_input = WidthPricingInput{est, free_vram, total_vram, resident_experts, wide_legal,
                                                       clean_backend_opts};
               price_widths(est, free_vram, total_vram, least, effective_wide, /*vary_rows=*/true);
             } else if (qsa_stage_auto) {
@@ -4913,14 +4917,18 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           if (!spread_ok(samples[0], samples[1])) probe_noisy = true;
           if (plan::use_new_planner()) {
             // New planner: never subtract link from wall to fabricate a
-            // compute-only quote. Where wall = max(compute, link), wall minus
-            // estimated link can report 0 with compute still running (defect
-            // 13.1), and an unmeasured width gets no quote at all. Leave
-            // pass_compute empty so L3 trails with totals disengaged instead
-            // of ranking on a fabricated total. Default path below is
+            // compute-only quote, and never discard the scoped wall sample.
+            // Where wall = max(compute, link), wall minus estimated link can
+            // report 0 with compute still running (defect 13.1), and an
+            // unmeasured width gets no quote at all. Record best_ms as a real
+            // scoped wall quote bound to this probe width and placement, and
+            // leave pass_compute empty so L3 trails with totals disengaged
+            // instead of ranking on a fabricated total. Default path below is
             // unchanged.
-            probe_failed = true;
-            break;
+            const int resolved_layers = resident_layers >= 0 ? resident_layers : now.dense_layers;
+            const int resolved_experts = active_experts;
+            new_planner_wall_quotes_.push_back({r, best_ms, resolved_layers, resolved_experts});
+            continue;
           }
           const double link_bytes = plan::round_cold_bytes(shape, r, temp_experts) + streamed_bytes;
           if (link_bytes > 0) measure_link_rate();
@@ -6220,49 +6228,138 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         return std::vector<double>{};
       };
       plan::InterimMemoryTable new_table(std::move(new_backend));
-      plan::InterimQuoteRequest new_req;
-      new_req.layout = budget_.layout;
-      new_req.gpu_layers = resident_layers >= 0 ? resident_layers : 0;
-      new_req.gpu_experts_per_layer = resident_experts >= 0 ? resident_experts : 0;
-      new_req.rows_per_pass = prefill_chunk_;
-      new_req.order = plan::PrefillOrder::pass_by_pass;
-      new_req.cold_path = plan::ColdExpertPath::gpu_reads_ram;
-      new_req.kv_full_precision_rows = budget_.layout.strata_from;
-      std::string new_reason;
-      if (const auto new_quote = new_table.memory_needed(new_req, &new_reason)) {
-        plan::StartupMeasurements new_measured;
-        new_measured.link.bytes_per_ms =
-            link_bytes_per_ms_ > 0 ? link_bytes_per_ms_ : plan::kDefaultLinkBytesPerMs;
-        plan::CandidateWorkload new_workload;
-        new_workload.ctx = opt_.max_ctx;
-        new_workload.prompt_start = 0;
-        new_workload.prompt_rows = prefill_chunk_;
-        new_workload.plain_decode = true;  // explicit plain geometry (1 token in 1 row)
-        plan::GridSpec new_grid;
-        new_grid.align = std::max(1, prefill_align_);
-        new_grid.base_rows = std::max(1, prefill_chunk_);
-        new_grid.max_rows = max_auto_prefill_rows();
-        plan::ChosenCandidate new_current;
-        new_current.present = true;
-        new_current.candidate_id = "load";
-        const plan::CandidateInputs new_inputs =
-            plan::to_candidate_inputs(*new_quote, new_measured, new_workload, new_grid, new_current);
-        std::vector<plan::RejectedCandidate> new_refused;
-        std::vector<plan::WiderIsSlower> new_anomalies;
-        const std::vector<plan::OffloadCandidate> new_top =
-            plan::rank_candidates(new_inputs, &new_refused, &new_anomalies);
-        // Shadow only: the load's placement stands; the new selector's order
-        // is observed beside it. The apply_candidate handoff skeleton is
-        // prepared here (admission credential shape) but never moves on this
-        // path; Track D owns the real move.
-        if (opt_.verbose)
-          log::info("flyx: new planner shadow: %llu top, %llu refused, %llu anomalies (%s)",
-                    static_cast<unsigned long long>(new_top.size()),
-                    static_cast<unsigned long long>(new_refused.size()),
-                    static_cast<unsigned long long>(new_anomalies.size()),
-                    new_reason.empty() ? "quoted" : new_reason.c_str());
-      } else if (opt_.verbose) {
-        log::info("flyx: new planner shadow: no quote (%s)", new_reason.c_str());
+      // Post-open shadow quote only: telemetry-only, never a pre-open load
+      // reservation. Real placement and rates only, never fabricated defaults.
+      // Resolve resident counts from the load's estimate where all-resident.
+      int resolved_layers = resident_layers;
+      int resolved_experts = resident_experts;
+      {
+        flyx_load_estimate full{};
+        const flyx_open_options oo = make_open_options(*model_);
+        uint64_t free = 0, total = 0;
+        query_vram(&free, &total);
+        if (api_->estimate_load && api_->estimate_load(&model_->desc(), &oo, free, total, &full) == 0) {
+          if (resolved_layers < 0) resolved_layers = full.dense_layers;
+          if (resolved_experts < 0) resolved_experts = full.experts_per_layer;
+        }
+      }
+      if (resolved_layers < 0 || resolved_experts < 0) {
+        if (opt_.verbose) log::info("flyx: new planner shadow: unavailable (unresolved resident counts)");
+      } else {
+        plan::InterimQuoteRequest new_req;
+        new_req.layout = budget_.layout;
+        new_req.gpu_layers = resolved_layers;
+        new_req.gpu_experts_per_layer = resolved_experts;
+        new_req.rows_per_pass = prefill_chunk_;
+        // Real pass order from the load's widening, never a fabricated default.
+        new_req.order = layer_major_widened_ ? plan::PrefillOrder::layer_by_layer : plan::PrefillOrder::pass_by_pass;
+        // Real cold path from backend facts or estimate; unknown stays unavailable.
+        bool cold_known = false;
+        if (api_->plan_facts) {
+          flyx_plan_facts f{};
+          if (api_->plan_facts(bm_, &f) == 0) {
+            if (f.path == plan::kMapped) {
+              new_req.cold_path = plan::ColdExpertPath::gpu_reads_ram;
+              cold_known = true;
+            } else if (f.path == plan::kHybrid) {
+              new_req.cold_path = plan::ColdExpertPath::gpu_and_cpu;
+              cold_known = true;
+            } else if (f.path == plan::kCpuPath) {
+              new_req.cold_path = plan::ColdExpertPath::cpu;
+              cold_known = true;
+            }
+          }
+        }
+        if (!cold_known) {
+          flyx_load_estimate ce{};
+          const flyx_open_options oo = make_open_options(*model_);
+          uint64_t free = 0, total = 0;
+          query_vram(&free, &total);
+          if (api_->estimate_load && api_->estimate_load(&model_->desc(), &oo, free, total, &ce) == 0) {
+            if (ce.cold_path == plan::kMapped) {
+              new_req.cold_path = plan::ColdExpertPath::gpu_reads_ram;
+              cold_known = true;
+            } else if (ce.cold_path == plan::kHybrid) {
+              new_req.cold_path = plan::ColdExpertPath::gpu_and_cpu;
+              cold_known = true;
+            } else if (ce.cold_path == plan::kCpuPath) {
+              new_req.cold_path = plan::ColdExpertPath::cpu;
+              cold_known = true;
+            }
+          }
+        }
+        if (!cold_known) {
+          if (opt_.verbose) log::info("flyx: new planner shadow: unavailable (unknown cold path)");
+        } else {
+          new_req.kv_full_precision_rows = budget_.layout.strata_from;
+          std::string new_reason;
+          if (const auto new_quote = new_table.memory_needed(new_req, &new_reason)) {
+            plan::StartupMeasurements new_measured;
+            // No 16 GB/s substitute: unmeasured stays 0 so pricing refuses or logs unavailable.
+            new_measured.link.bytes_per_ms = link_bytes_per_ms_;
+            if (!(new_measured.link.bytes_per_ms > 0) && opt_.verbose)
+              log::info("flyx: new planner shadow: link rate unavailable");
+            // Real decode geometry: plain only with no drafter and no lookup,
+            // else unavailable (no speculative yield to quote).
+            plan::CandidateWorkload new_workload;
+            new_workload.ctx = opt_.max_ctx;
+            new_workload.prompt_start = 0;
+            new_workload.prompt_rows = prefill_chunk_;
+            const bool has_drafter = model_->drafters() > 0 && opt_.speculative;
+            const bool has_lookup = opt_.lookup && opt_.speculative;
+            bool geometry_known = false;
+            if (!has_drafter && !has_lookup) {
+              new_workload.plain_decode = true;
+              geometry_known = true;
+            }
+            if (!geometry_known) {
+              if (opt_.verbose) log::info("flyx: new planner shadow: unavailable (no decode geometry)");
+            } else {
+              // Scoped wall samples from the probe loop, bound to this quote's
+              // real candidate_id where placement and rows match.
+              for (const auto& s : new_planner_wall_quotes_) {
+                if (s.gpu_layers != new_req.gpu_layers ||
+                    s.gpu_experts_per_layer != new_req.gpu_experts_per_layer)
+                  continue;
+                if (s.rows != new_req.rows_per_pass) continue;
+                if (new_quote->candidates.empty()) continue;
+                plan::StartupMeasurements::Quote wq;
+                wq.rows = s.rows;
+                wq.ms = s.ms;
+                wq.kind = plan::StartupMeasurements::Kind::wall_end_to_end;
+                wq.scope = new_measured.scope;
+                wq.candidate_id = new_quote->candidates.front().candidate_id;
+                wq.pass_pos = 0;
+                wq.overlap_evidenced = false;
+                new_measured.quotes.push_back(wq);
+              }
+              plan::GridSpec new_grid;
+              new_grid.align = std::max(1, prefill_align_);
+              new_grid.base_rows = std::max(1, prefill_chunk_);
+              new_grid.max_rows = max_auto_prefill_rows();
+              plan::ChosenCandidate new_current;
+              new_current.present = false;  // unverified current, never a fabricated id
+              const plan::CandidateInputs new_inputs =
+                  plan::to_candidate_inputs(*new_quote, new_measured, new_workload, new_grid, new_current);
+              std::vector<plan::RejectedCandidate> new_refused;
+              std::vector<plan::WiderIsSlower> new_anomalies;
+              const std::vector<plan::OffloadCandidate> new_top =
+                  plan::rank_candidates(new_inputs, &new_refused, &new_anomalies);
+              // Shadow only (telemetry-only): the load's placement stands; the
+              // new selector's order is observed beside it. The apply_candidate
+              // handoff skeleton is prepared here (admission credential shape)
+              // but never moves on this path; Track D owns the real move.
+              if (opt_.verbose)
+                log::info("flyx: new planner shadow (telemetry-only): %llu top, %llu refused, %llu anomalies (%s)",
+                          static_cast<unsigned long long>(new_top.size()),
+                          static_cast<unsigned long long>(new_refused.size()),
+                          static_cast<unsigned long long>(new_anomalies.size()),
+                          new_reason.empty() ? "quoted" : new_reason.c_str());
+            }
+          } else if (opt_.verbose) {
+            log::info("flyx: new planner shadow: no quote (%s)", new_reason.c_str());
+          }
+        }
       }
     }
   }

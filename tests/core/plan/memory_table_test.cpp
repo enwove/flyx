@@ -208,6 +208,11 @@ int main() {
     check(plan::new_planner_prefill_cap(4096, 2048, 1024, 16) == 2048, "fit_ctx binds (correctness ceiling)");
     check(plan::new_planner_prefill_cap(4096, 32768, 1024, 16) % 1024 == 0, "legal lcm(base, align) grid");
     check(plan::new_planner_prefill_cap(0, 0, 1024, 16) == 0, "no context: no width");
+    // Off-grid below the step is no legal width, never a fabricated off-grid value.
+    check(plan::new_planner_prefill_cap(4096, 1000, 1024, 1) == 0, "below-step cap is no width, never off-grid");
+    check(plan::new_planner_prefill_cap(4096, 1024, 1024, 1) == 1024, "at-step cap holds the step");
+    check(plan::new_planner_prefill_cap(4096, 3000, 1024, 1) == 2048, "rounds down to the legal grid");
+    check(plan::new_planner_prefill_cap(4096, 4096, 256, 64) == 4096, "lcm grid holds the backend cap");
   }
 
   {  // use_new_planner defaults OFF and reads the environment cleanly.

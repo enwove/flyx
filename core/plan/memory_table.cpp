@@ -305,7 +305,7 @@ int new_planner_prefill_cap(int backend_max_rows, int fit_ctx, int base_rows, in
   const int64_t step = a / g * b;
   if (step <= 0 || step > INT32_MAX) return 0;
   const int64_t cap = std::min<int64_t>(backend_cap, fit_ctx);
-  if (cap < step) return int(cap);
+  if (cap < step) return 0;
   return int(cap / step * step);
 }
 
