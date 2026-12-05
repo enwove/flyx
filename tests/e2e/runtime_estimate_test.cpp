@@ -56,7 +56,7 @@ int64_t prefill_workspace(const flyx_backend_api* api, flyx_bmodel* bm, int rows
 
 void one_case(const flyx_backend_api* api, const flyx_model_desc& desc, const std::string& name, int ctx, bool fp8,
               int lock, bool* windowed, int experts = -1, const std::vector<flyx_node>* lookup = nullptr,
-              const char* options = "") {
+              const char* options = "", const plan::RoundProgramSet* rounds = nullptr) {
   flyx_open_options oo{};
   oo.max_ctx = ctx;
   if (experts >= 0) oo.gpu_experts_plus_one = flyx_encode_cap(experts);
@@ -64,6 +64,11 @@ void one_case(const flyx_backend_api* api, const flyx_model_desc& desc, const st
   oo.lock_auto_from = lock > 0;
   oo.auto_from = lock;
   oo.options = options;
+  // ABI 83: the round programs the load lowers, so the estimate prices their graphs' room in its shape model.
+  if (rounds && !rounds->empty()) {
+    oo.round_programs = rounds->programs.data();
+    oo.n_round_programs = static_cast<int32_t>(rounds->programs.size());
+  }
   const std::string at = name + (experts >= 0 ? " at " + std::to_string(experts) + " experts" : std::string()) +
                          " (context " + std::to_string(ctx) + (fp8 ? ", fp8 K/V" : ", bf16 K/V") +
                          (lock > 0 ? ", the open's switch at " + std::to_string(lock) : ", read exactly") +
@@ -96,6 +101,36 @@ void one_case(const flyx_backend_api* api, const flyx_model_desc& desc, const st
     check(abs64(session - int64_t(size.device)) <= kSlack,
           passes + ": the session estimated " + mib(session) + ", the open's " + mib(int64_t(size.device)) + " (" +
               mib(session - int64_t(size.device)) + ")");
+  }
+  // With the load's round programs lowered on the open model, the session's room is in seq_size (graph_room) and the
+  // estimate must already price it: the difference between the estimate's session and the open's is the estimate's
+  // error, and it fails where the estimate leaves the round graphs' room out (Gap 3's first start).
+  if (rounds && !rounds->empty() && experts < 0) {
+    std::vector<flyx_plan*> plans;
+    bool all = true;
+    for (const flyx_program& prog : rounds->programs) {
+      flyx_plan* plan = nullptr;
+      if (api->lower(bm, &prog, &plan) != 0 || !plan) {
+        all = false;
+        break;
+      }
+      plans.push_back(plan);
+    }
+    flyx_seq_size size{};
+    if (all && api->seq_size(bm, &least, &size) == 0) {
+      // The prefill loop left the model at 1,024-row passes; the estimate's session at those rows is its 256-row one
+      // plus the row growth.
+      const int64_t want = int64_t(est.session_bytes) + int64_t(1024 - 256) * int64_t(est.session_row_bytes);
+      check(abs64(want - int64_t(size.device)) <= kSlack,
+            at + ": the estimate's session includes the round graphs' room (" +
+                std::to_string(rounds->programs.size()) + " programs: estimated " + mib(want) +
+                ", the open's " + mib(int64_t(size.device)) + ", " + mib(want - int64_t(size.device)) + ")");
+      check(est.round_graph_bytes > 0, at + ": the estimate priced a positive round-graph room (" +
+                                            mib(int64_t(est.round_graph_bytes)) + ")");
+    } else if (!all) {
+      check(false, at + ": lowering the round programs on the open model: " + api->last_error());
+    }
+    for (flyx_plan* plan : plans) api->plan_free(plan);
   }
   // Mapped experts: once a round of FLYX_MAX_ROWS rows is lowered (prompt lookup's widest), each session keeps the
   // gather buffers of that many rows' cold experts; the estimate's share a row times the rows.  Freeing the round
@@ -173,22 +208,28 @@ void one_model(const flyx_backend_api* api, const flyx_device_info& info, std::s
   if (!model) return check(false, path + ": " + err);
   const std::string name = path.substr(path.find_last_of("/\\") + 1) + (drafted ? " with " + drafter : "");
   const bool fp8_ok = supports_fp8_kv(model->desc());
+  // The round programs this load lowers (ABI 83), for the estimate's round-graph room: prompt lookup's given rounds
+  // when the model is loaded with a drafter (as plan::build takes them), and the draft trees the model turns on by
+  // default.
+  plan::RoundProgramSet rounds;
+  plan::round_programs(*model, -1, /*given=*/drafted, /*draft_trees=*/model->draft_trees_by_default(),
+                       /*adaptive=*/true, &rounds);
   if (experts >= 0) {
     // Prompt lookup's widest round, as the load lowers it (given drafts).
     const auto lookup = model->round_program(FLYX_MAX_ROWS - 1, -1, true);
     return one_case(api, model->desc(), name, 4096, fp8_ok, 0, windowed, experts, &lookup);
   }
   for (int ctx : {4096, 65536}) {
-    if (fp8_ok) one_case(api, model->desc(), name, ctx, true, 0, windowed);
-    one_case(api, model->desc(), name, ctx, false, 0, windowed);
+    if (fp8_ok) one_case(api, model->desc(), name, ctx, true, 0, windowed, -1, nullptr, "", &rounds);
+    one_case(api, model->desc(), name, ctx, false, 0, windowed, -1, nullptr, "", &rounds);
   }
-  one_case(api, model->desc(), name, 65536, fp8_ok, 8192, windowed);
+  one_case(api, model->desc(), name, 65536, fp8_ok, 8192, windowed, -1, nullptr, "", &rounds);
   bool has_indexer = false;
   for (int i = 0; i < model->desc().n_blocks; ++i)
     if (model->desc().blocks[i].kind == FLYX_BLOCK_ATTN && model->desc().blocks[i].attn.has_indexer) has_indexer = true;
   if (has_indexer) {
-    one_case(api, model->desc(), name, 65536, fp8_ok, 0, windowed, -1, nullptr, "index_prec=fp32");
-    one_case(api, model->desc(), name, 65536, fp8_ok, 0, windowed, -1, nullptr, "qsa_host=1,qsa_stage=1");
+    one_case(api, model->desc(), name, 65536, fp8_ok, 0, windowed, -1, nullptr, "index_prec=fp32", &rounds);
+    one_case(api, model->desc(), name, 65536, fp8_ok, 0, windowed, -1, nullptr, "qsa_host=1,qsa_stage=1", &rounds);
   }
 }
 

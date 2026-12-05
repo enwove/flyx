@@ -273,6 +273,35 @@ void write_session_room(const std::string& dir, const std::string& key, uint64_t
                                 key + "\n" + std::to_string(bytes) + "\n");
 }
 
+// The round-graph room an estimate measured for a configuration (ABI 83: the estimate lowers the load's round programs
+// in its shape model once and sizes their room with the session code), kept between loads of the configuration beside
+// the switch's measurements and pass compute: a file a key, the key's text on its first line, the bytes on its second.
+std::string round_graph_path(const std::string& dir, const std::string& key) {
+  uint64_t h = 1469598103934665603ull;  // FNV-1a
+  for (const char c : key) h = (h ^ uint8_t(c)) * 1099511628211ull;
+  char name[48];
+  std::snprintf(name, sizeof(name), "/round-graph-%016llx.txt", static_cast<unsigned long long>(h));
+  return dir + name;
+}
+
+std::optional<uint64_t> read_round_graph_room(const std::string& dir, const std::string& key) {
+  if (dir.empty() || key.empty()) return std::nullopt;
+  const auto text = interfaces::read_small_file(os::to_path(round_graph_path(dir, key)), kMaxCacheFileBytes);
+  if (!text) return std::nullopt;
+  std::istringstream in(*text);
+  std::string stored;
+  uint64_t bytes = 0;
+  if (!std::getline(in, stored)) return std::nullopt;
+  if (!stored.empty() && stored.back() == '\r') stored.pop_back();
+  if (stored != key || !(in >> bytes) || bytes == 0) return std::nullopt;
+  return bytes;
+}
+
+void write_round_graph_room(const std::string& dir, const std::string& key, uint64_t bytes) {
+  if (dir.empty() || key.empty() || bytes == 0) return;
+  interfaces::write_file_atomic(os::to_path(round_graph_path(dir, key)), key + "\n" + std::to_string(bytes) + "\n");
+}
+
 // Plain decoding's cost fit decision (cost_fit and cost_switch), kept between loads of this user beside the switch's
 // measurements (os::strata_profile_dir): one file a key, the key's text on its first line, the decision on its second.
 // A load of the same target, device, options, context and estimate takes it: a drafter's or prompt lookup's its switch
@@ -1012,6 +1041,64 @@ bool Engine::time_plans(std::string* err, bool* re_lowered) {
     if (!lower_plans(err)) return false;
     if (re_lowered) *re_lowered = true;
   }
+}
+
+// The round programs this load lowers and the round-graph room a record has for them: an estimate lowers them in its
+// shape model once (the same lowering the open runs) and sizes the session with them, so the room the load's fit
+// leaves a session is the room its rounds take, not zero (load-profile.md Gap 3 item b).  The key names what changes
+// that room: the model file, the device, the ABI and backend build, the context, the K/V layout and options, and the
+// programs themselves; a room kept for it is used without lowering again (a file, as pass compute is kept).
+void Engine::attach_round_graphs(flyx_open_options* oo, const interfaces::Model& m) {
+  oo->round_programs = nullptr;
+  oo->n_round_programs = 0;
+  oo->round_graph_room = 0;
+  oo->round_graph_key = nullptr;
+  if (!api_ || !api_->estimate_load) return;
+  // The load turns draft trees on for the models whose drafter takes them by default (as the attempt does before its
+  // plans are built): the estimate's programs are the ones it lowers then.
+  const bool trees = opt_.draft_trees ||
+                     (!opt_.draft_trees_given && opt_.speculative && m.draft_trees_by_default());
+  const bool given = opt_.lookup && opt_.speculative;
+  const uint32_t flags = (opt_.width & 0xffffu) | (given ? 1u << 16 : 0) | (trees ? 1u << 17 : 0) |
+                         (opt_.adaptive ? 1u << 18 : 0);
+  auto [it, fresh] = round_programs_.try_emplace({&m.desc(), flags});
+  if (fresh) plan::round_programs(m, opt_.width, given, trees, opt_.adaptive, &it->second);
+  const plan::RoundProgramSet& set = it->second;
+  if (set.empty()) return;
+  std::ostringstream key;
+  key << "flyx round graphs 1|files " << files_id_ << "|model " << m.desc().hidden << " " << m.desc().vocab << " "
+      << m.desc().n_blocks << "|device " << sanitize_key_field(device_.name) << " " << device_.mem_total << " sm "
+      << device_.sm_major << "." << device_.sm_minor << "|abi " << FLYX_BACKEND_ABI_VERSION << "|build "
+      << sanitize_key_field(backend_build_) << "|ctx " << oo->max_ctx << "|kv " << oo->kv_fp8 << " "
+      << oo->lock_auto_from << " " << oo->auto_from << "|options "
+      << sanitize_key_field(oo->options ? oo->options : "") << "|rounds " << set.programs.size() << " " << std::hex
+      << set.signature;
+  const std::string text = key.str();
+  if (round_graph_keys_.empty() || round_graph_keys_.back() != text) round_graph_keys_.push_back(text);
+  const std::string& key_text = round_graph_keys_.back();
+  oo->round_graph_key = key_text.c_str();
+  if (const auto known = round_graph_rooms_.find(key_text); known != round_graph_rooms_.end()) {
+    oo->round_graph_room = known->second;
+    return;
+  }
+  if (const auto cached = read_round_graph_room(os::strata_profile_dir(), key_text)) {
+    round_graph_rooms_[key_text] = *cached;
+    oo->round_graph_room = *cached;
+    if (opt_.verbose)
+      log::info("flyx: a session's rounds take %s of GPU memory, from the estimate of an earlier load of this "
+                "configuration (%s)",
+                gb(*cached).c_str(), os::strata_profile_dir().c_str());
+    return;
+  }
+  oo->round_programs = set.programs.data();
+  oo->n_round_programs = static_cast<int32_t>(set.programs.size());
+}
+
+void Engine::remember_round_graphs(const flyx_open_options& oo, uint64_t bytes) {
+  if (!oo.round_graph_key || !*oo.round_graph_key || bytes == 0) return;
+  const std::string key = oo.round_graph_key;
+  round_graph_rooms_[key] = bytes;
+  write_round_graph_room(os::strata_profile_dir(), key, bytes);
 }
 
 // Passes of 4096 rows where the weights leave the device 16 GB or more, 2048 from 8 GB, else 1024: the K/V and the
@@ -2056,6 +2143,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     oo.cpu_brand = cores.brand().c_str();
     oo.cpu_quota_milli = cores.quota_milli();
     oo.round_rows = expected_round_rows(for_model);
+    attach_round_graphs(&oo, for_model);
     return oo;
   };
   using Fitter = plan::ResidencyFitter;
@@ -2218,6 +2306,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       flyx_load_estimate est{};
       auto oo = make_open_options(target);
       oo.max_ctx = joint_ctx;
+      attach_round_graphs(&oo, target);
       if (api_->estimate_load && api_->estimate_load(&target.desc(), &oo, device_.mem_free, device_.mem_total, &est) == 0) {
         rounds = est.qsa_host_bytes_per_position > 0;
         if (rounds && (qsa_store.empty() || qsa_store == "auto")) {
@@ -2225,6 +2314,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           const std::string base = interfaces::backend_opt_strip(clean_backend_opts, "qsa_host_store");
           const std::string exact = base.empty() ? "qsa_host_store=exact" : base + ",qsa_host_store=exact";
           oo.options = exact.c_str();
+          attach_round_graphs(&oo, target);
           flyx_load_estimate exact_est{};
           if (api_->estimate_load(&target.desc(), &oo, device_.mem_free, device_.mem_total, &exact_est) == 0)
             rounds = est.qsa_host_bytes_per_position != exact_est.qsa_host_bytes_per_position;
@@ -2413,6 +2503,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         device_.mem_total > 0 && device_.mem_free > 0) {
       auto oo = make_open_options(target);
       oo.max_ctx = joint_ctx;
+      attach_round_graphs(&oo, target);
       flyx_load_estimate t{};
       if (api_->estimate_load(&target.desc(), &oo, device_.mem_free, device_.mem_total, &t) == 0 &&
           t.session_bytes > 0 && !t.cpu_experts && !t.offload_pinned_bytes && !t.offload_pageable_bytes &&
@@ -2452,13 +2543,18 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   auto estimate_options = [&](const interfaces::Model& for_model) {
     flyx_open_options oo = make_open_options(for_model);
     oo.max_ctx = fit_ctx;
+    attach_round_graphs(&oo, for_model);
     return oo;
   };
   auto query_estimate = [&](uint64_t free_vram, uint64_t total_vram, flyx_load_estimate* out) -> bool {
     *out = {};
     if (!api_->estimate_load) return false;
     const flyx_open_options oo = estimate_options(*model_);
-    return api_->estimate_load(&model_->desc(), &oo, free_vram, total_vram, out) == 0;
+    flyx_load_estimate e{};
+    if (api_->estimate_load(&model_->desc(), &oo, free_vram, total_vram, &e) != 0) return false;
+    remember_round_graphs(oo, e.round_graph_bytes);
+    *out = e;
+    return true;
   };
 
   if (orig_has_vision && vdev == interfaces::VisionDeviceMode::kAuto) {
@@ -3138,8 +3234,10 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       auto opts = estimate_options(*model_);
       if (n >= 0) opts.gpu_experts_plus_one = flyx_encode_cap(n);
       if (staged) opts.options = staged_opts.c_str();
+      attach_round_graphs(&opts, *model_);
       flyx_load_estimate e{};
       if (api_->estimate_load(&model_->desc(), &opts, free_vram, total_vram, &e) != 0) return std::nullopt;
+      remember_round_graphs(opts, e.round_graph_bytes);
       return e;
     };
     auto fits = [&](const flyx_load_estimate& e, int rows) {
@@ -3665,8 +3763,10 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                 oo.max_ctx = ctx;
                 if (exp_cap >= 0) oo.gpu_experts_plus_one = flyx_encode_cap(exp_cap);
                 if (lay_cap >= 0) oo.gpu_layers_plus_one = flyx_encode_cap(lay_cap);
+                attach_round_graphs(&oo, *model_);
                 flyx_load_estimate e{};
                 if (api_->estimate_load(&model_->desc(), &oo, free_vram, total_vram, &e) != 0) return std::nullopt;
+                remember_round_graphs(oo, e.round_graph_bytes);
                 return e;
               };
               auto host_avail_now = [&] {
@@ -5942,8 +6042,11 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       flyx_open_options oo = make_open_options(*m);
       const std::string opts = clean_backend_opts.empty() ? extra : clean_backend_opts + "," + extra;
       oo.options = opts.c_str();
+      attach_round_graphs(&oo, *m);
       *out = {};
-      return api_->estimate_load(&m->desc(), &oo, device_.mem_free, device_.mem_total, out) == 0;
+      if (api_->estimate_load(&m->desc(), &oo, device_.mem_free, device_.mem_total, out) != 0) return false;
+      remember_round_graphs(oo, out->round_graph_bytes);
+      return true;
     };
     plan_shadow_ = std::make_unique<PlanShadow>();
     if (!plan_shadow_->init(ps)) plan_shadow_.reset();

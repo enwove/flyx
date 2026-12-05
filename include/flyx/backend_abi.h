@@ -55,8 +55,11 @@ extern "C" {
  * ABI 81: flyx_seq_size::pinned_short (a session's page-locked host memory past what the process may still pin).
  * ABI 82: optional flyx_backend_api::vision_room.
  * ABI 83: flyx_seq_size::pinned and optional flyx_backend_api::host_pinned (the page-locked memory a session takes, and
- *         what the process holds and may hold in all). */
-#define FLYX_BACKEND_ABI_VERSION 83u
+ *         what the process holds and may hold in all).
+ * ABI 84: flyx_open_options::round_programs / n_round_programs / round_graph_room / round_graph_key and
+ *         flyx_load_estimate::round_graph_bytes: an estimate prices a session's round-graph room by lowering the round
+ *         programs a load lowers in its shape model, or takes the room a record kept for the configuration. */
+#define FLYX_BACKEND_ABI_VERSION 84u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1264,6 +1267,18 @@ typedef struct {
   /* ABI 76: round_rows is the expected decode rows per round (0 or 1: plain decoding; >1: a drafter's verify round
    * rows, e.g. fixed width + 1 or adaptive median checkpoint + 1) so expert_path=auto prices each path at that shape. */
   int32_t cpu_quota_milli, round_rows;
+  /* ABI 84: the round programs a load lowers, in the order it lowers them (core/plan/plans.h: round_programs), so an
+   * estimate lowers them in its shape model and prices the session's round-graph room with the same lowering the open
+   * runs.  estimate_load only; NULL or 0: no room is priced. */
+  const flyx_program* round_programs;
+  int32_t n_round_programs;
+  /* ABI 84: the round-graph room a record already measured for these programs (0: lower them).  The backend adds it to
+   * the estimate's session bytes instead of lowering. */
+  uint64_t round_graph_room;
+  /* ABI 84: the key of that record (model file, device, ABI, backend build, context, K/V and options, the programs):
+   * the backend keeps what it measured for it in memory, so a later estimate of the same configuration in this process
+   * does not lower again.  NULL: no record. */
+  const char* round_graph_key;
 } flyx_open_options;
 
 /* cold_pad value for estimates whose cold_path describes resolved allocations, including fallback. */
@@ -1322,6 +1337,9 @@ typedef struct {
   int32_t qsa_tile_rows;
   /* K/V's mapping granularity in bytes (0: unknown), in the former zeroed qsa_tile_pad field. */
   uint32_t kv_mapping_granularity;
+  /* ABI 84: the session's round-graph room the estimate priced (the programs it lowered, or the record it read), in
+   * session_bytes; 0 when it priced none. */
+  uint64_t round_graph_bytes;
 } flyx_load_estimate;
 
 /* ABI 62: what a residency change moved (set_expert_residency): the bytes copied between device and host memory, the

@@ -840,6 +840,14 @@ class Engine {
   bool time_plans(std::string* err, bool* re_lowered);
   // Out of GPU memory with nothing left to give back: what would make room, said in *err (lower_plans, time_plans).
   bool plans_oom_advice(std::string* err);
+  // The round programs a load lowers (core/plan/plans.h: round_programs) for each model description, and the round-graph
+  // rooms a record gave (ABI 83): an estimate prices a session's round graphs by lowering them in its shape model, once
+  // per configuration, rather than leaving the room out (the refit that omission cost, load-profile.md: Gap 3 item b).
+  void attach_round_graphs(flyx_open_options* oo, const interfaces::Model& m);
+  void remember_round_graphs(const flyx_open_options& oo, uint64_t bytes);
+  std::map<std::pair<const flyx_model_desc*, uint32_t>, plan::RoundProgramSet> round_programs_;  // by model + flags
+  std::map<std::string, uint64_t> round_graph_rooms_;  // recorded rooms, by key (0: measured none)
+  std::deque<std::string> round_graph_keys_;           // the keys handed to backends (their pointers stay valid)
   // One step of what the backend keeps for speed given back (flyx_backend_api::trim, counted in given_back_), the
   // plans freed to be lowered again; false when nothing is left to give.
   bool give_back();

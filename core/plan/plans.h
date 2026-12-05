@@ -94,6 +94,23 @@ int lower_prefill(const flyx_backend_api* api, flyx_bmodel* bm, const interfaces
 bool build(const flyx_backend_api* api, flyx_bmodel* bm, const interfaces::Model& model, int prefill_chunk,
            int fixed_width, bool given, bool draft_trees, Plans* out, std::string* err, bool adaptive = true);
 
+// The round programs a load lowers, in the order build() lowers them, for an estimate that prices their round graphs
+// without opening (flyx_open_options::round_programs): plain decoding, each drafter's chains (or trees), the draft
+// trees, prompt lookup's given rounds and trees, and the adaptive plans.  build() stays the source of truth; this list
+// is what it lowers where a backend lowers them (a program it refuses adds no graph, which only makes an estimate's
+// room smaller).  The arrays keep the programs' node and checkpoint pointers alive.
+struct RoundProgramSet {
+  std::vector<std::vector<flyx_node>> nodes;      // one per program
+  std::vector<std::vector<int32_t>> checkpoints;  // ... its checkpoints (empty: a fixed round)
+  std::vector<flyx_program> programs;             // into the two above
+  uint64_t signature = 0;                         // FNV-1a of the programs: widths, rows, checkpoints, nodes
+
+  bool empty() const { return programs.empty(); }
+};
+
+void round_programs(const interfaces::Model& model, int fixed_width, bool given, bool draft_trees, bool adaptive,
+                    RoundProgramSet* out);
+
 // Expected verify rows per decode round (drafts + 1) for backend cold-path pricing, matching build()'s width and
 // tree-only drafter pinning rules.  Returns 1 for plain decoding, fixed_width == 0, or models with no drafters.
 int expected_round_rows(const interfaces::Model& model, bool speculative, int fixed_width, bool adaptive);

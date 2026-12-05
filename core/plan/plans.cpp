@@ -249,6 +249,109 @@ bool build(const flyx_backend_api* api, flyx_bmodel* bm, const interfaces::Model
   return true;
 }
 
+void round_programs(const interfaces::Model& model, int fixed_width, bool given, bool draft_trees, bool adaptive,
+                    RoundProgramSet* out) {
+  out->nodes.clear();
+  out->checkpoints.clear();
+  out->programs.clear();
+  // width, max_rows and whether the program is an adaptive one (checkpoints), filled beside the arrays.
+  struct Dims {
+    int32_t width, max_rows, earlier;
+  };
+  std::vector<Dims> dims;
+  auto add = [&](std::vector<flyx_node> rnd, int width, int max_rows, bool tree, const std::vector<int>& cps = {},
+                 bool earlier = false) {
+    for (auto& n : rnd) {  // as build()'s lower_round makes a tree round's nodes
+      if (tree && n.kind == FLYX_NODE_GIVEN) n.arg1 = FLYX_GIVEN_TREE;
+      if (tree && n.kind == FLYX_NODE_DRAFT) n.arg1 = FLYX_DRAFT_TREE;
+    }
+    out->nodes.push_back(std::move(rnd));
+    out->checkpoints.emplace_back(cps.begin(), cps.end());
+    dims.push_back(Dims{width, max_rows, earlier ? 1 : 0});
+  };
+  bool any_drafter = false;
+  if (fixed_width < 0) add(model.round_program(0, -1, false), 0, 1, false);
+  if (fixed_width != 0)
+    for (int d = 0; d < model.drafters(); ++d) {
+      const std::vector<int> drafts = model.draft_widths(d);
+      if (drafts.empty()) continue;
+      any_drafter = true;
+      if (model.drafts_trees(d)) {  // a drafter that drafts nothing but trees: its widths, and its warm-up
+        std::vector<int> tries = drafts;
+        if (fixed_width > 0) {
+          tries.clear();
+          for (auto w = drafts.rbegin(); w != drafts.rend(); ++w)
+            if (std::find(tries.begin(), tries.end(), std::min(fixed_width, *w)) == tries.end())
+              tries.push_back(std::min(fixed_width, *w));
+        }
+        for (int k : tries) add(model.round_program(k, d, false), k, k + 1, true);
+        if (fixed_width < 0 && model.restarts(d)) add(model.round_program(0, d, false), 0, 1, false);
+      } else if (fixed_width > 0) {
+        const int k = std::min(fixed_width, drafts.back());
+        add(model.round_program(k, d, false), k, k + 1, false);
+      } else {
+        for (int k : drafts) add(model.round_program(k, d, false), k, k + 1, false);
+      }
+    }
+  // Plain decoding also where no drafter lowers a round (build() adds it once the rounds are empty).
+  if (fixed_width >= 0 && !any_drafter) add(model.round_program(0, -1, false), 0, 1, false);
+  // Draft trees beside the chains (a drafter that drafts trees has them already).
+  if (draft_trees && fixed_width < 0)
+    for (int d = 0; d < model.drafters(); ++d)
+      for (int k : draft_tree_widths()) {
+        if (model.drafts_trees(d)) break;
+        if (model.widest_trees(d) && k != FLYX_MAX_ROWS - 1) continue;
+        add(model.round_program(k, d, false), k, k + 1, true);
+      }
+  // A tree-only drafter asked for a width leaves the given trees alone (build()'s lower_given_trees); any other load
+  // has the given rounds too.
+  bool pinned = false;
+  if (fixed_width > 0)
+    for (int d = 0; d < model.drafters(); ++d) pinned = pinned || model.drafts_trees(d);
+  if (given && !pinned) {
+    for (int k : given_widths()) add(model.round_program(k, -1, true), k, k + 1, false);
+    for (int k : wide_given_widths()) add(model.round_program(k, -1, true), k, k + 1, false);
+  }
+  for (int k : tree_widths()) add(model.round_program(k, -1, true), k, k + 1, true);
+  if (adaptive && fixed_width < 0)
+    for (int d = 0; d < model.drafters(); ++d) {
+      const std::vector<int> cps = model.adaptive_checkpoints(d);
+      if (cps.size() < 2 || cps.size() > FLYX_MAX_STOP_BUCKETS) continue;
+      add(model.round_program(cps.back(), d, false), cps.back(), cps.back() + 1, false, cps,
+          model.draft_steps_cheap(d));
+    }
+  // The programs' pointers into the arrays set once every array is complete.
+  out->programs.resize(dims.size());
+  uint64_t signature = 1469598103934665603ull;  // FNV-1a
+  auto mix = [&](int32_t v) { signature = (signature ^ uint32_t(v)) * 1099511628211ull; };
+  for (size_t i = 0; i < dims.size(); ++i) {
+    flyx_program p{};
+    p.phase = FLYX_PHASE_ROUND;
+    p.width = dims[i].width;
+    p.max_rows = dims[i].max_rows;
+    p.n_nodes = static_cast<int32_t>(out->nodes[i].size());
+    p.nodes = out->nodes[i].data();
+    if (!out->checkpoints[i].empty()) {
+      p.n_checkpoints = static_cast<int32_t>(out->checkpoints[i].size());
+      p.checkpoints = out->checkpoints[i].data();
+      p.earlier_checkpoints = dims[i].earlier;
+    }
+    out->programs[i] = p;
+    mix(p.phase);
+    mix(p.width);
+    mix(p.max_rows);
+    mix(p.n_checkpoints);
+    for (const int32_t c : out->checkpoints[i]) mix(c);
+    for (const flyx_node& n : out->nodes[i]) {
+      mix(n.kind);
+      mix(n.block);
+      mix(n.arg0);
+      mix(n.arg1);
+    }
+  }
+  out->signature = signature;
+}
+
 int expected_round_rows(const interfaces::Model& model, bool speculative, int fixed_width, bool adaptive) {
   if (!speculative || fixed_width == 0 || model.drafters() <= 0) return 1;
   int rows = 1;

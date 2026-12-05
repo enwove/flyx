@@ -22,6 +22,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <string>
 #include <tuple>
 
 namespace flyx::cuda {
@@ -1787,9 +1788,35 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
 }
 
 struct RuntimeShape {
-  uint64_t session = 0, session_row = 0, prefill_fixed = 0, prefill_row = 0;
+  uint64_t session = 0, session_row = 0, prefill_fixed = 0, prefill_row = 0, round_graph_bytes = 0;
   size_t gather_pool = 0, gather_lse = 0;
 };
+
+// What an estimate measured of the round-graph room, kept for the process so a later estimate of the same configuration
+// (the fit asks many splits at one context) does not lower again: each round program's graph bytes, by the program's
+// own hash (the capture is the expensive part and does not depend on the split or the context), and the room of a
+// configuration by the key the core passes (flyx_open_options::round_graph_key).
+std::mutex g_round_graph_mu;
+std::map<uint64_t, uint64_t> g_round_program_bytes;
+std::map<std::string, uint64_t> g_round_graph_rooms;
+
+uint64_t round_program_hash(const flyx_program& p, uint64_t model_sig) {
+  uint64_t h = model_sig;
+  auto mix = [&](int32_t v) { h = (h ^ uint32_t(v)) * 1099511628211ull; };
+  mix(p.phase);
+  mix(p.width);
+  mix(p.max_rows);
+  mix(p.n_checkpoints);
+  for (int32_t i = 0; i < p.n_checkpoints; ++i) mix(p.checkpoints[i]);
+  for (int32_t i = 0; i < p.n_nodes; ++i) {
+    mix(p.nodes[i].kind);
+    mix(p.nodes[i].block);
+    mix(p.nodes[i].arg0);
+    mix(p.nodes[i].arg1);
+  }
+  return h;
+}
+
 
 // The shape model's least session at opts->max_ctx beside 256-row passes and its growth a row past them (a session's
 // window rings and staging hold a pass's rows: alloc_state's rows_cap, the model's prefill_rows), and its prefill
@@ -1815,6 +1842,17 @@ std::optional<RuntimeShape> shape_runtime(const flyx_model_desc& d, BackendOptio
   if (!shape_blocks(&m, d, sm, dq, hc_dq, is_mtp_blk)) return std::nullopt;
   settle_rows(&m, d, free_after_weights);
   init_qsa_stage_shape(&m);
+  // What a round's graph bytes depend on past the program itself: the description's shapes and block kinds, K/V
+  // precision and the backend options (fusion): the memo of captured graph bytes is keyed by this too.
+  uint64_t model_sig = 1469598103934665603ull;  // FNV-1a
+  auto sig = [&](int32_t v) { model_sig = (model_sig ^ uint32_t(v)) * 1099511628211ull; };
+  sig(d.hidden);
+  sig(d.vocab);
+  sig(d.n_blocks);
+  sig(d.n_weights);
+  sig(opts->kv_fp8);
+  for (int i = 0; i < d.n_blocks; ++i) sig(d.blocks[i].kind);
+  for (const char* c = opts->options ? opts->options : ""; *c; ++c) sig(uint8_t(*c));
   // A session with its K/V and copies in host memory, read through the open's switch (lock_auto_from: --kv-method
   // auto's) or every position exactly.
   const int ctx = opts->max_ctx;
@@ -1835,6 +1873,64 @@ std::optional<RuntimeShape> shape_runtime(const flyx_model_desc& d, BackendOptio
   r.session_row = *at_wide > *at_narrow ? (*at_wide - *at_narrow) / 768 : 0;
   r.gather_pool = gather_pool;
   r.gather_lse = gather_lse;
+  // The round graphs' room (ABI 83): a record's room, else the round programs lowered in this shape model and sized by
+  // the session code (graph_room, what seq_size counts) — the same lowering and sizing the open runs.  A program that
+  // does not lower, or a capture the device refuses (it takes a scratch sequence), leaves the room as it was; the
+  // estimate then prices none, as before.
+  if (opts->round_graph_room) {
+    r.session += opts->round_graph_room;
+    r.round_graph_bytes = opts->round_graph_room;
+  } else if (opts->round_programs && opts->n_round_programs > 0) {
+    const std::string key = opts->round_graph_key ? opts->round_graph_key : "";
+    uint64_t room = 0;
+    bool known = false;
+    if (!key.empty()) {
+      std::lock_guard<std::mutex> lock(g_round_graph_mu);
+      if (const auto it = g_round_graph_rooms.find(key); it != g_round_graph_rooms.end())
+        room = it->second, known = true;
+    }
+    if (known) {
+      r.session += room;
+      r.round_graph_bytes = room;
+    } else {
+      std::vector<std::pair<flyx_plan*, uint64_t>> lowered;
+      bool all = true;
+      for (int32_t i = 0; i < opts->n_round_programs && all; ++i) {
+        const flyx_program& prog = opts->round_programs[i];
+        flyx_plan* plan = nullptr;
+        if (lower(&m, &prog, &plan) != 0 || !plan) {
+          all = false;
+          break;
+        }
+        const uint64_t hash = round_program_hash(prog, model_sig);
+        {
+          std::lock_guard<std::mutex> lock(g_round_graph_mu);
+          if (const auto it = g_round_program_bytes.find(hash); it != g_round_program_bytes.end())
+            plan_counted(&m, plan, size_t(it->second));
+        }
+        lowered.emplace_back(plan, hash);
+      }
+      if (all && !lowered.empty()) {
+        const auto with_narrow = session_at(256), with_wide = session_at(1024);
+        if (with_narrow && with_wide && *with_narrow >= *at_narrow && *with_wide >= *at_wide) {
+          room = *with_narrow - *at_narrow;
+          r.session = *with_narrow;
+          r.session_row = *with_wide > *with_narrow ? (*with_wide - *with_narrow) / 768 : r.session_row;
+          r.round_graph_bytes = room;
+          std::lock_guard<std::mutex> lock(g_round_graph_mu);
+          for (const auto& [plan, hash] : lowered) {
+            const auto it = m.round_graphs.find(plan);
+            if (it != m.round_graphs.end() && it->second.bytes) g_round_program_bytes[hash] = it->second.bytes;
+          }
+          if (!key.empty() && room) g_round_graph_rooms[key] = room;
+          if (opts->verbose)
+            std::fprintf(stderr, "flyx-cuda: the estimate prices %d round programs: %llu bytes of graph room (%.1f MiB)\n",
+                         int(lowered.size()), static_cast<unsigned long long>(room), double(room) / 1048576.0);
+        }
+      }
+      for (const auto& [plan, hash] : lowered) plan_free(plan);
+    }
+  }
   const uint64_t narrow = prefill_rows_bytes(&m, 256), wide = prefill_rows_bytes(&m, 1024);
   r.prefill_row = wide > narrow ? (wide - narrow) / 768 : 0;
   r.prefill_fixed = narrow - std::min<uint64_t>(narrow, 256 * r.prefill_row);
@@ -2977,6 +3073,7 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
     out->session_row_bytes = r->session_row;
     out->prefill_fixed_bytes = r->prefill_fixed;
     out->prefill_row_bytes = r->prefill_row;
+    out->round_graph_bytes = r->round_graph_bytes;
     out->gather_row_bytes = gather_row_bytes(*desc, offload, bo, r->gather_pool, r->gather_lse);
   }
   out->kv_mapping_granularity = uint32_t(vmm_granularity());
