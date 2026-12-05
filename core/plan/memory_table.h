@@ -286,6 +286,7 @@ class MemoryTable {
     bool pre_open = false;
     std::optional<uint64_t> return_bytes;
     std::optional<std::string> borrow_target;
+    std::vector<int> demoted_drafters;  // external drafters to skip (demoted under pressure)
     bool operator==(const EnumerateOptions&) const = default;
   };
 
@@ -321,7 +322,8 @@ class MemoryTable {
   class Full;
 
  protected:
-  uint64_t epoch_ = 0;
+  mutable uint64_t epoch_ = 0;
+  void advance_epoch() const { ++epoch_; }
 };
 
 // What the frozen conservative interim builder reads from the backend.
@@ -376,32 +378,108 @@ class InterimMemoryTable : public MemoryTable {
   std::vector<MemoryEntry> entries_;
 };
 
-// Concrete backend-driven full matrix table. Same backend quotes as the
-// interim builder (estimate_load, seq_size, memory, host_pinned,
-// os_host_room, host_pageable_room, workspace_quotes, move_bytes,
-// plan_facts, expert_cold_routes); core never sums raw weight bytes. The
-// matrix is validated (KV never borrowable, drafter independence, MTP tail
-// rows last, PLE dual ceilings) before quoting; missing quotes refuse naming
-// the missing resource.
+// Concrete backend-driven full matrix table. Every bill comes from the
+// candidate-parameterized backend (estimate_load, seq_size, workspace_quote,
+// move_bytes, mtp_quote, drafter_quote, ple_quote, resource_snapshot);
+// core never sums raw weight bytes. The matrix is validated (model-scoped
+// cells, KV never borrowable, drafter independence, MTP tail rows last, PLE
+// dual ceilings, structural layer/expert bounds) before quoting; missing
+// quotes refuse naming the missing resource. Earlier quotes invalidate on
+// any matrix, model-set, shape, or resource change via the epoch.
 class MemoryTable::Full : public MemoryTable {
  public:
-  explicit Full(InterimBackend backend) : backend_(std::move(backend)) {}
+  // Coherent machine room snapshot per epoch: free VRAM, split host budgets,
+  // disk staging budget, and the measured link rate. Missing entries are
+  // unknown, never zero; uncapped (UINT64_MAX) never counts as zero room.
+  struct ResourceSnapshot {
+    uint64_t free_vram = 0;
+    std::optional<uint64_t> pinned_host_budget;
+    std::optional<uint64_t> pageable_host_budget;
+    std::optional<uint64_t> total_host_budget;
+    std::optional<uint64_t> disk_staging_budget;
+    std::optional<double> link_rate_bytes_per_ms;
+    bool operator==(const ResourceSnapshot&) const = default;
+  };
+  struct MtpQuote {
+    uint64_t device_bytes = 0;
+    uint64_t host_pinned_bytes = 0;
+    uint64_t host_pageable_bytes = 0;
+    SessionMemoryUse session;
+    MtpBills bills;
+    bool operator==(const MtpQuote&) const = default;
+  };
+  struct DrafterQuote {
+    uint64_t device_bytes = 0;
+    uint64_t host_pinned_bytes = 0;
+    uint64_t host_pageable_bytes = 0;
+    SessionMemoryUse session;
+    uint64_t link_bytes = 0;
+    bool operator==(const DrafterQuote&) const = default;
+  };
+  struct PleQuote {
+    uint64_t device_bytes = 0;
+    uint64_t host_pinned_bytes = 0;
+    uint64_t host_pageable_bytes = 0;
+    uint64_t disk_bytes = 0;
+    uint64_t disk_staging_device_bytes = 0;
+    uint64_t disk_staging_pinned_bytes = 0;
+    uint64_t disk_staging_pageable_bytes = 0;
+    bool non_pageable_host = false;
+    std::optional<uint64_t> traffic_bytes;
+    bool operator==(const PleQuote&) const = default;
+  };
+  // Candidate-parameterized backend: every query takes the actual candidate.
+  // A nullopt return means unsupported or missing and refuses (never zero).
+  struct Backend {
+    std::function<std::optional<ResourceSnapshot>()> resource_snapshot;
+    std::function<std::optional<std::vector<InterimQuoteRequest>>(const flyx_seq_layout&)> supported_candidates;
+    std::function<std::optional<flyx_load_estimate>(const InterimQuoteRequest&)> estimate_load;
+    std::function<std::optional<flyx_seq_size>(const InterimQuoteRequest&)> seq_size;
+    std::function<std::optional<uint64_t>(const InterimQuoteRequest&)> workspace_quote;
+    std::function<std::optional<std::pair<std::optional<uint64_t>, std::optional<uint64_t>>>(
+        const InterimQuoteRequest&)>
+        move_bytes;
+    std::function<std::optional<MtpQuote>(const InterimQuoteRequest&)> mtp_quote;
+    std::function<std::optional<DrafterQuote>(int, const InterimQuoteRequest&)> drafter_quote;
+    std::function<std::optional<PleQuote>(const InterimQuoteRequest&)> ple_quote;
+    std::function<std::optional<flyx_plan_facts>()> plan_facts;
+    std::function<std::optional<std::vector<double>>(int)> expert_cold_routes;
+  };
+  explicit Full(Backend backend) : backend_(std::move(backend)) {}
   std::optional<MemoryNeeded> memory_needed(const InterimQuoteRequest& req,
                                             std::string* refuse_reason) const override;
   std::optional<MemoryNeeded> memory_needed_many(const std::vector<InterimQuoteRequest>& reqs,
                                                  std::string* refuse_reason) const override;
   std::vector<MemoryEntry> entries() const override { return entries_; }
-  void set_entries(std::vector<MemoryEntry> entries) { entries_ = std::move(entries); }
-  void set_shape(MemorySizeCalculator shape) { shape_ = std::move(shape); }
+  void set_entries(std::vector<MemoryEntry> entries) {
+    entries_ = std::move(entries);
+    advance_epoch();
+    last_snapshot_.reset();
+  }
+  void set_shape(MemorySizeCalculator shape) {
+    shape_ = std::move(shape);
+    advance_epoch();
+    last_snapshot_.reset();
+  }
+  void set_demoted_drafters(std::vector<int> ids) {
+    demoted_ = std::move(ids);
+    advance_epoch();
+    last_snapshot_.reset();
+  }
   const MemorySizeCalculator& shape() const { return shape_; }
   std::optional<std::string> check_matrix() const { return check_entries(entries_); }
   std::optional<MemoryNeeded> enumerate(const EnumerateOptions& opts, const flyx_seq_layout& base_layout,
                                         std::string* refuse_reason) const;
+  std::optional<MemoryNeeded> enumerate(const flyx_seq_layout& base_layout, std::string* refuse_reason) const;
 
  private:
-  InterimBackend backend_;
+  std::optional<MemoryNeeded> quote_one(const InterimQuoteRequest& req, const ResourceSnapshot& snapshot,
+                                        const std::vector<int>& demoted, std::string* refuse_reason) const;
+  Backend backend_;
   std::vector<MemoryEntry> entries_;
   MemorySizeCalculator shape_;
+  std::vector<int> demoted_;
+  mutable std::optional<ResourceSnapshot> last_snapshot_;
 };
 
 int new_planner_prefill_cap(int backend_max_rows, int fit_ctx, int base_rows, int align_rows);
