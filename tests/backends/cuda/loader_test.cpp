@@ -3819,6 +3819,141 @@ void packed_drafter(bool compact) {
   require(std::string(held_precision({&lin})) == (compact ? "nvfp4" : "q8"), "a drafter's precision as it is held");
 }
 
+// The bus bill's samples (backend option bus_bill=1: every fixed-width round of a request decoding alone audited, its
+// visits charged) on a tiny MoE model (one layer of 32 experts, every one on the device): one for each round that went
+// out, counted as it goes out (BusBill::audited).  Nothing a test can make fail lies between an audited round's audit
+// and its going out (it runs eagerly), so what is checked is that a sample still counts once the round goes out, the
+// bill's divisor its rounds.
+void bus_bill_samples() {
+  constexpr int H = 256, I = 512, E = 32, V = 64, kRounds = 5;
+  auto make_bf16 = [](size_t n, uint32_t seed) {
+    std::vector<uint16_t> v(n);
+    uint32_t s = seed;
+    for (size_t i = 0; i < n; ++i) {
+      s = s * 1664525u + 1013904223u;
+      const float x = (float(int32_t(s >> 8) & 0xFFFF) / 32768.f - 1.f) * 0.25f;
+      uint32_t bits = 0;
+      std::memcpy(&bits, &x, sizeof(bits));
+      v[i] = uint16_t(bits >> 16);
+    }
+    return v;
+  };
+  // IQ2_XXS gate|up (66 bytes a block of 256: the scale 2^-9 in binary16, then random grid indices, signs and block
+  // scales).
+  std::vector<uint8_t> gu_bytes(size_t(E) * 2 * I * (H / 256) * 66);
+  uint32_t seed = 606u;
+  for (size_t b = 0; b < gu_bytes.size(); b += 66) {
+    gu_bytes[b] = 0x00, gu_bytes[b + 1] = 0x18;
+    for (size_t k = 2; k < 66; ++k) gu_bytes[b + k] = uint8_t((seed = seed * 1664525u + 1013904223u) >> 24);
+  }
+  const auto embed_w = make_bf16(size_t(V) * H, 101u);
+  const std::vector<float> norm_w(H, 1.f);
+  const auto router_w = make_bf16(size_t(E) * H, 202u);
+  const auto down_w = make_bf16(size_t(E) * H * I, 404u);
+  const auto head_w = make_bf16(size_t(V) * H, 505u);
+  // Weights 0..5: the embedding, the MoE block's norm, router, gate|up and down, the head.
+  std::vector<flyx_tensor_view> views;
+  auto view = [&](const char* name, int dtype, std::vector<int64_t> shape, const void* data, size_t bytes) {
+    flyx_tensor_view v{};
+    v.name = name;
+    v.dtype = dtype;
+    v.ndim = int32_t(shape.size());
+    for (size_t k = 0; k < shape.size(); ++k) v.shape[k] = shape[k];
+    v.data = data;
+    v.nbytes = bytes;
+    views.push_back(v);
+  };
+  view("embed", FLYX_DT_BF16, {V, H}, embed_w.data(), embed_w.size() * 2);
+  view("norm", FLYX_DT_F32, {H}, norm_w.data(), norm_w.size() * 4);
+  view("router", FLYX_DT_BF16, {E, H}, router_w.data(), router_w.size() * 2);
+  view("gate_up", FLYX_DT_GGML_IQ2_XXS, {E, 2 * I, H}, gu_bytes.data(), gu_bytes.size());
+  view("down", FLYX_DT_BF16, {E, H, I}, down_w.data(), down_w.size() * 2);
+  view("head", FLYX_DT_BF16, {V, H}, head_w.data(), head_w.size() * 2);
+  std::vector<flyx_weight> weights(views.size());
+  for (size_t i = 0; i < views.size(); ++i) weights[i].t = &views[i];
+  weights[3].activations = FLYX_ACT_Q8;
+  flyx_block blocks[3]{};
+  blocks[0].kind = FLYX_BLOCK_EMBED;
+  blocks[0].embed = {H, V, 0, 0, {-1, 0, 0.0, 1e-6}};
+  blocks[1].kind = FLYX_BLOCK_MOE;
+  auto& mb = blocks[1].moe;
+  mb.hidden = H;
+  mb.inter = I;
+  mb.n_experts = E;
+  mb.top_k = 2;
+  mb.gating = 1;
+  mb.norm_weights = 1;
+  mb.route_scale = 1.f;
+  mb.norm_eps = 1e-20f;
+  mb.norm = {1, 0, 0.0, 1e-6};
+  mb.router = 2;
+  mb.router_bias = -1;
+  mb.gate_up = 3;
+  mb.down = 4;
+  mb.post_conv = mb.res_query = mb.sconv = -1;
+  mb.loop_ctrl_down = mb.loop_ctrl_gain = mb.loop_ctrl_forget = -1;
+  blocks[2].kind = FLYX_BLOCK_HEAD;
+  blocks[2].head = {H, V, {1, 0, 0.0, 1e-6}, 5, V, 0.f, 0};
+  flyx_model_desc d{};
+  d.hidden = H;
+  d.vocab = V;
+  d.weights = weights.data();
+  d.n_weights = int32_t(weights.size());
+  d.blocks = blocks;
+  d.n_blocks = 3;
+  const flyx_node pf_nodes[] = {{FLYX_NODE_RUN, 0, 0, 0}, {FLYX_NODE_RUN, 1, 0, 0}, {FLYX_NODE_RUN, 2, 1, 0}};
+  const flyx_program pf_prog{FLYX_PHASE_PREFILL, 0, 32, 3, pf_nodes, 0, nullptr, 0};
+  const flyx_node rd_nodes[] = {{FLYX_NODE_RUN, 0, 0, 0}, {FLYX_NODE_RUN, 1, 0, 0}, {FLYX_NODE_RUN, 2, 0, 0},
+                                {FLYX_NODE_ACCEPT, -1, 0, 0}, {FLYX_NODE_COMMIT, -1, 0, 0}};
+  const flyx_program rd_prog{FLYX_PHASE_ROUND, 0, 1, 5, rd_nodes, 0, nullptr, 0};
+  std::vector<int32_t> prompts[2] = {std::vector<int32_t>(16), std::vector<int32_t>(16)};
+  for (int i = 0; i < 16; ++i) {
+    prompts[0][size_t(i)] = (i * 5 + 3) % V;
+    prompts[1][size_t(i)] = (i * 11 + 7) % V;
+  }
+
+  const flyx_backend_api* api = flyx_backend_get_api();
+  flyx_open_options opts{};
+  opts.options = "head_cert=0,blocks=packed,expert_profile=0,bus_bill=1";
+  flyx_bmodel* m = nullptr;
+  require(api->open(&d, &opts, &m) == 0 && m != nullptr, "open the tiny MoE model, its bus bill every round");
+  flyx_plan *pf = nullptr, *rd = nullptr;
+  flyx_seq* s = nullptr;
+  auto cleanup = [&]() {
+    if (s) api->seq_free(s);
+    if (rd) api->plan_free(rd);
+    if (pf) api->plan_free(pf);
+    api->close(m);
+  };
+  try {
+    require(api->lower(m, &pf_prog, &pf) == 0 && api->lower(m, &rd_prog, &rd) == 0, "lower prefill and round plans");
+    require(api->seq_new(m, 64, &s) == 0 && s != nullptr, "allocate a sequence");
+    flyx_gen_params gen{};
+    gen.top_p = 1.f;
+    gen.limit = 64;
+    flyx_round_result r{};
+    require(api->request_boundary(s, 1) == 0, "a request begins");
+    require(api->prefill(pf, s, prompts[0].data(), int32_t(prompts[0].size()), &gen) == 0 && api->read(s, &r) == 0,
+            "prefill a prompt and read its token");
+    for (int round = 0; round < kRounds; ++round)
+      require(api->launch(rd, s, &gen) == 0 && api->read(s, &r) == 0, "a round");
+    require(api->request_boundary(s, 0) == 0, "the request ends: its bill published");
+    flyx_device_stats stats{};
+    require(api->device_stats(&stats) == 0, "the device's stats");
+    char what[160];
+    std::snprintf(what, sizeof(what), "the bill counts a sample for each audited round that went out (%llu samples, "
+                  "%llu rounds, %d launched)", (unsigned long long)stats.bus_bill.samples,
+                  (unsigned long long)stats.bus_bill.rounds, kRounds);
+    require(stats.bus_bill.present && stats.bus_bill.samples == uint64_t(kRounds) &&
+                stats.bus_bill.rounds == uint64_t(kRounds),
+            what);
+    cleanup();
+  } catch (...) {
+    cleanup();
+    throw;
+  }
+}
+
 void held_labels() {
   Lin dense, fp4, q8, q4k, unbound;
   dense.w = reinterpret_cast<bf16*>(uintptr_t(16));  // only the pointers' presence is read
@@ -7063,6 +7198,7 @@ int main(int argc, char** argv) {
     packed_drafter(true);
     held_labels();
     env_aliases();
+    bus_bill_samples();
     plan_facts_static_key_and_cache();
     plan_apply_validation();
     prefill_slab_reclaim_on_close();

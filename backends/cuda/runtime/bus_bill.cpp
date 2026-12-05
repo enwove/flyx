@@ -161,10 +161,10 @@ bool BusBill::launch(bool fixed) {
   const bool due = launches_++ % unsigned(interval_) == unsigned(std::min(interval_ - 1, 7));
   if (!fixed || !due) return false;
   std::lock_guard lock(requests_mu);
-  if (requests > 1 || generation_ != overlap) return false;
-  ++bill_.samples;
-  return true;
+  return requests <= 1 && generation_ == overlap;
 }
+
+void BusBill::audited() { ++bill_.samples; }
 
 void BusBill::submitted(const Pass& ps) {
   auto [it, inserted] = geometry_.try_emplace(std::make_pair(ps.p, ps.strata));
