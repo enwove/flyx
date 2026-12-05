@@ -34,9 +34,6 @@ struct TimedGroup {
   // real prompt tokens instead of repeated token 0, so sparse-MoE lookup rounds route distinct tokens.
   const std::vector<int>* widths = nullptr;
   const std::vector<int32_t>* draft_tokens = nullptr;
-  // Where given and positive for a round: its repetitions instead of `repeats`, the fastest kept and no SE (a round
-  // no Student-t guard reads: a kept MTP's, timed as without the offload evaluation).
-  const std::vector<int>* round_repeats = nullptr;
 };
 
 // Milliseconds per round for each group of rounds (named by `labels`, e.g. "mtp 3") on one shared scratch sequence

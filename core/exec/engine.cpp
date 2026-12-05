@@ -941,19 +941,14 @@ bool Engine::calibrate_round_timings(std::string* err) {
       restarting = restarting || (plans_.drafters[i] >= 0 && plans_.widths[i] == 0);
     // When offloading weights with a drafter or prompt lookup under elastic loading, time kOffloadTimingReps (5)
     // independent repetitions and keep the sample mean + sample-mean SE so offload policy uses a matching Student-t
-    // guard.  A kept MTP's rounds (drafter_unpriced_) are timed as without that guard: no evaluation reads them.
+    // guard.  Not beside a kept MTP (mtp_kept_): no offload evaluation reads the timings, so they are timed as on a
+    // load without one.
     const bool offload_multi = offloading_weights_ && (model_->drafters() > 0 || !plans_.given.empty()) &&
-                               opt_.elastic_load && opt_.width < 0 && opt_.cycle.empty();
+                               opt_.elastic_load && opt_.width < 0 && opt_.cycle.empty() &&
+                               !(mtp_kept_ && model_->drafters() > 0);
     const int reps = offload_multi ? std::max(restarting ? 2 : 1, spec::kOffloadTimingReps) : (restarting ? 2 : 1);
-    std::vector<int> unpriced_reps;
-    if (offload_multi && drafter_unpriced_) {
-      unpriced_reps.assign(plans_.rounds.size(), 0);
-      for (size_t i = 0; i < plans_.drafters.size() && i < unpriced_reps.size(); ++i)
-        if (plans_.drafters[i] >= 0) unpriced_reps[i] = restarting ? 2 : 1;
-    }
     std::vector<spec::TimedGroup> groups = {{&plans_.rounds, &labels, "round", &round_ms_, reps, &round_timed_,
                                              offload_multi ? &round_ms_se_ : nullptr, 3}};
-    if (!unpriced_reps.empty()) groups[0].round_repeats = &unpriced_reps;
     std::vector<int32_t> lookup_drafts;
     if (!plans_.given.empty()) {
       if (!prompt.empty()) {
@@ -2574,13 +2569,14 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   // the caller names (the split sheds experts for it, its prompt passes kept, the cold-expert path its tokens need)
   // instead of dropped before an expert moves (step_down's step 4).  Only where no split holds it does it go, as the
   // last drafter of a file's list does (next_or_longest: none, reported as skipped).  Whether it then pays is the
-  // speculation chooser's call each round (width 0 drafts nothing); the offload evaluation does not measure it at load
-  // (check_drafter), so keeping it adds no load time.  Forced MTP measured that way on Qwen4-35B-A3B UD-IQ4_XS on a
+  // speculation chooser's call each round (width 0 drafts nothing); the offload evaluation measures neither it nor
+  // prompt lookup beside it at load (check_drafter, check_lookup: lookup is the runtime gate's call, lookup_pays), so
+  // keeping it adds no load time.  Forced MTP measured that way on Qwen4-35B-A3B UD-IQ4_XS on a
   // 16 GB card: 169 tok/s against 164 for plain decoding with every freed expert (PR #175).
   const bool mtp_kept = !drafter_named && !recommended && opt_.elastic_load && opt_.speculative && fit_experts &&
                         asked_drafter != interfaces::DrafterMode::kNone && model_->drafters() == 1 &&
                         std::string_view(model_->drafter_name(0)) == "mtp" && expert_plane_stride(*model_) > 0;
-  drafter_unpriced_ = mtp_kept;
+  mtp_kept_ = mtp_kept;
   if (mtp_kept) {
     drafter_named = true;
     listed = model_->drafter_name(0);
@@ -5746,9 +5742,14 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       *err = why.empty() ? "failed to open next recommended drafter descriptor" : why;
       return false;
     }
+    // A kept MTP loaded on this attempt: the offload evaluation below measures neither it nor prompt lookup beside it.
+    const bool kept_mtp_loaded = mtp_kept && model_->drafters() > 0;
     // If in-place set_expert_residency reduced resident experts after initial calibration, refresh round and lookup
-    // timings at the post-move residency before offload evaluation and runtime adaptive scheduling use them.
-    if (ok && timings_stale && !probe_split && (plans_.widths.size() > 1 || !plans_.given.empty())) {
+    // timings at the post-move residency before offload evaluation and runtime adaptive scheduling use them.  Not beside
+    // a kept MTP: no evaluation reads them there, and its rounds keep the costs timed at load, as on a load without the
+    // offload evaluation.
+    if (ok && timings_stale && !probe_split && !kept_mtp_loaded &&
+        (plans_.widths.size() > 1 || !plans_.given.empty())) {
       const auto prev_round_ms = round_ms_;
       const auto prev_round_se = round_ms_se_;
       const auto prev_round_timed = round_timed_;
@@ -5783,13 +5784,14 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     const std::string lookup_state_tag = opt_.lookup ? std::to_string(lookup_max_width_) : "off";
     const std::string drafter_eval_key = drafter_ + "|lookup=" + lookup_state_tag;
     const std::string lookup_eval_key = drafter_ + "|lookup=" + lookup_state_tag;
-    // A kept MTP (mtp_kept) stays whatever it would measure: no acceptance rounds, no pricing, no refit for it.
+    // A kept MTP (mtp_kept) stays whatever it would measure: no acceptance rounds, no pricing, no refit for it.  Prompt
+    // lookup beside it is not evaluated either: whether a lookup round pays is the runtime gate's call (lookup_pays).
     const bool check_drafter =
         model_->drafters() > 0 && !mtp_kept &&
         std::find(offload_drafter_checked.begin(), offload_drafter_checked.end(), drafter_eval_key) ==
             offload_drafter_checked.end();
     const bool check_lookup =
-        !plans_.given.empty() &&
+        !plans_.given.empty() && !kept_mtp_loaded &&
         std::find(offload_lookup_checked.begin(), offload_lookup_checked.end(), lookup_eval_key) ==
             offload_lookup_checked.end();
     if (ok && !probe_split && opt_.elastic_load && opt_.width < 0 && opt_.cycle.empty() && api_->estimate_load &&

@@ -417,6 +417,7 @@ int g_adaptive_freed = 0;
 std::vector<int> g_last_adaptive_checkpoints;
 bool g_size_add_gather = false;
 int g_given_non_null_drafts = 0;
+int g_given_launches = 0;  // prompt lookup rounds launched (timed at load, then drafted)
 std::function<int(int drafter_kind, int width, bool is_adaptive)> g_round_delay_us_fn;
 // Per-request plans with prefill buffers that grow with the rows (g_split_memory's workspace): bytes a row, 0: off.
 uint64_t g_split_ws_per_row = 0;
@@ -928,6 +929,7 @@ int hook_round_launch(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
   HookPlanMeta meta;
   if (auto it = g_plan_meta.find(p); it != g_plan_meta.end()) meta = it->second;
   if (meta.is_given && g && g->drafts && g->n_drafts > 0) ++g_given_non_null_drafts;
+  if (meta.is_given) ++g_given_launches;
   if (g_round_delay_us_fn) {
     const int delay_us = g_round_delay_us_fn(meta.drafter_kind, meta.width, meta.is_adaptive);
     if (g_fake_clock.load(std::memory_order_acquire)) {
@@ -1574,6 +1576,7 @@ void reset_hooks() {
   g_last_adaptive_checkpoints.clear();
   g_size_add_gather = false;
   g_given_non_null_drafts = 0;
+  g_given_launches = 0;
   g_round_delay_us_fn = nullptr;
   g_seq_row_bytes = 0;
   g_target_options.clear();
@@ -2995,13 +2998,15 @@ void qsa_default_mtp(const std::string& model) {
             std::string("default MTP (") + name + "): plain decoding holds six experts: " + err);
     }
     // Where the drafter goes, the load is the one without it: prompt lookup's, whose gathers take room too.
-    int lookup_split = -1;
+    int lookup_split = -1, lookup_given = 0;
     {
       EngineOptions none = eo;
       none.drafter = "none";
       none.speculative = none.lookup = true;
       Engine lookup;
+      g_given_launches = 0;
       if (lookup.load(model, none, &err)) lookup_split = int(g_used_experts) - 1;
+      lookup_given = g_given_launches;
       check(lookup_split > 0 && tokens(lookup) == want,
             std::string("default MTP (") + name + "): prompt lookup alone at " + std::to_string(lookup_split) +
                 " experts: " + err);
@@ -3013,8 +3018,9 @@ void qsa_default_mtp(const std::string& model) {
     eo.speculative = true;
     eo.lookup = true;
     Engine drafted;
+    g_given_launches = 0;
     const bool loaded = drafted.load(model, eo, &err);
-    const int split = int(g_used_experts) - 1;
+    const int split = int(g_used_experts) - 1, drafted_given = g_given_launches;
     bool skipped = false, any_drafter_adj = false;
     for (const LoadAdjustment& a : drafted.load_adjustments()) {
       any_drafter_adj |= a.kind == "drafter";
@@ -3034,6 +3040,12 @@ void qsa_default_mtp(const std::string& model) {
       check(loaded && drafter == "mtp" && !any_drafter_adj && actual == want &&
                 split < (scenario == Case::kept ? plain_split : 5),
             what + " - kept, fewer experts on the GPU");
+    // Kept, neither it nor prompt lookup beside it is evaluated at load: its lookup rounds are timed once each, not
+    // the offload evaluation's kOffloadTimingReps that prompt lookup alone takes at its offloaded split.
+    if (scenario == Case::kept)
+      check(drafted_given > 0 && drafted_given * spec::kOffloadTimingReps <= lookup_given,
+            what + " - its lookup rounds timed without the offload evaluation (" + std::to_string(drafted_given) +
+                " launches against prompt lookup alone's " + std::to_string(lookup_given) + ")");
     g_extra_fn = nullptr;
     g_refused_experts.clear();
   }
