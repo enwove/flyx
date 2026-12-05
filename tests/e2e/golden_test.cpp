@@ -1398,6 +1398,25 @@ void dspark_checks(const std::string& dir, const std::string& backend) {
                                " drafted rounds)");
 }
 
+// A DFlash2 block that drafts its chains with other sequences' in one pass (DFlashBlock::groups: convolutions, a gated
+// selector, rows from 1, a block of 8 or less) has the batch rounds' grouped DFlash rows beside its weights
+// (alloc_batch): the load estimate counts them, so memory()'s weights less the copies trim() can give back are the
+// estimate's weights_bytes.
+void batch_dflash_weights(const Engine& e, const std::string& what) {
+  const auto* api = e.api();
+  flyx_memory_info held{};
+  flyx_load_estimate est{};
+  flyx_device_info di{};
+  flyx_open_options opts{};
+  const bool measured = api->memory && api->estimate_load && api->probe(&di) == 0 &&
+                        api->memory(e.bmodel(), &held) == 0 &&
+                        api->estimate_load(&e.model().desc(), &opts, di.mem_free, di.mem_total, &est) == 0;
+  check(measured && held.weights - held.trimmable == est.weights_bytes,
+        what + ": the estimate holds the open's weights, the batch rounds' DFlash rows among them (" +
+            std::to_string(held.weights - held.trimmable) + " bytes beside " + std::to_string(held.trimmable) +
+            " trimmable, estimated " + std::to_string(est.weights_bytes) + ")");
+}
+
 // A DFlash2 drafter whose block (8) is less than a round's rows: its chains of 15 drafts come from a wider block (the
 // backends' wide block, width + 1 mask rows in one pass), at a fixed width and chosen every round; either way the
 // tokens are plain decoding's.
@@ -5642,6 +5661,7 @@ int main(int argc, char** argv) {
       auto block7 = make(dir + "/tiny_block7.flyx", backend, true, "dflash2", false, "", false, 512, kWidth);
       batch_rounds(block7.get(), {prompts[0], prompts[1]}, {0, 0}, "batched DFlash2 chains of 7 on a block of 7",
                    kWidth);
+      batch_dflash_weights(*block7, "DFlash2 of a block of 7");
     }
   }
   return flyx::test::finish("golden_test");

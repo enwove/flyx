@@ -1345,7 +1345,7 @@ std::vector<const Lin*> drafter_lins(const flyx_bmodel* m, int block) {
 // or an adapter leaves the estimate to min_runtime_bytes.
 
 // An address nothing reads: a weight the shape model has, of the kind the sizing asks about (packed GGML blocks and
-// their 8-bit inputs, NVFP4 planes), no bytes behind it.
+// their 8-bit inputs, NVFP4 planes, a DFlash2 selector's unit gate), no bytes behind it.
 const uint8_t kShaped[1] = {0};
 
 // The kind of weight bind makes of the description's weights `ws` stacked (WeightLoader::lin_stack's reading of them).
@@ -1430,6 +1430,47 @@ ExpertMat shape_experts(const flyx_model_desc& d, const BackendOptions& o, int w
     e.blk.q8 = d.weights[w].activations == FLYX_ACT_Q8;
   }
   return e;
+}
+
+// The DFlash block bind makes of DFlash2's or DSpine's block `b` (block_common, dflash(), dspine()) by its fields
+// alone, no weight: where DFlash2 has a selector without its gate, the unit gate dflash() puts in its place (groups()
+// reads it).
+DFlashBlock shape_dflash(const flyx_model_desc& d, const flyx_block& b) {
+  DFlashBlock f;
+  auto common = [&](const auto& x) {
+    f.hidden = x.hidden;
+    f.nh = x.n_heads;
+    f.nkv = x.n_kv;
+    f.hd = x.head_dim;
+    f.inter = x.inter;
+    f.block = x.block;
+    f.window = x.window;
+    f.n_taps = x.n_taps;
+    f.target_hidden = d.hidden;
+    f.embed = x.embed;
+    f.head = x.head;
+    f.first_layer = x.first_layer;
+    f.n_layers = x.layers;
+  };
+  if (b.kind == FLYX_BLOCK_DSPINE) {
+    const flyx_dspine_block& x = b.dspine;
+    common(x);
+    f.sel_topk = x.topk;
+    f.causal = true;
+    f.dspine.code = x.code;
+    f.dspine.rank = x.rank;
+  } else {
+    const flyx_dflash2_block& x = b.dflash2;
+    common(x);
+    f.causal = x.causal != 0;
+    f.conv_taps = x.conv_taps;
+    f.conv_group = x.conv_group;
+    f.sel_rank = x.sel_rank;
+    f.sel_topk = x.sel_topk;
+    f.draft_from = x.draft_from;
+    if (x.sel_hid < 0 && x.sel_rank > 0) f.unit_hid = reinterpret_cast<float*>(const_cast<uint8_t*>(kShaped));
+  }
+  return f;
 }
 
 bool has_adapters(const flyx_lora* l, int n) {
@@ -1683,29 +1724,12 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
       case FLYX_BLOCK_DSPINE: {
         const bool spine = b.kind == FLYX_BLOCK_DSPINE;
         const DraftQuant q = spine ? dq.dspine : dq.dflash;
-        DFlashBlock f;
+        DFlashBlock f = shape_dflash(d, b);
         std::vector<int> ctx;
         if (spine) {
           const flyx_dspine_block& x = b.dspine;
-          f.hidden = x.hidden;
-          f.nh = x.n_heads;
-          f.nkv = x.n_kv;
-          f.hd = x.head_dim;
-          f.inter = x.inter;
-          f.block = x.block;
-          f.window = x.window;
-          f.n_taps = x.n_taps;
-          f.target_hidden = d.hidden;
-          f.embed = x.embed;
-          f.head = x.head;
-          f.first_layer = x.first_layer;
-          f.n_layers = x.layers;
           f.kv = state_of(sm.kv, x.kv, "K/V");
           f.fc = shape_lin_quant(d, o, {x.fc}, q);
-          f.sel_topk = x.topk;
-          f.causal = true;
-          f.dspine.code = x.code;
-          f.dspine.rank = x.rank;
           for (int j = 0; j < x.layers; ++j) {
             if (x.first_layer < 0 || x.first_layer + j >= d.n_blocks ||
                 d.blocks[x.first_layer + j].kind != FLYX_BLOCK_DSPINE_LAYER)
@@ -1716,27 +1740,8 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
           }
         } else {
           const flyx_dflash2_block& x = b.dflash2;
-          f.causal = x.causal != 0;
-          f.hidden = x.hidden;
-          f.nh = x.n_heads;
-          f.nkv = x.n_kv;
-          f.hd = x.head_dim;
-          f.inter = x.inter;
-          f.block = x.block;
-          f.window = x.window;
-          f.n_taps = x.n_taps;
-          f.target_hidden = d.hidden;
-          f.embed = x.embed;
-          f.head = x.head;
-          f.first_layer = x.first_layer;
-          f.n_layers = x.layers;
           f.kv = state_of(sm.kv, x.kv, "K/V");
           f.fc = shape_lin_quant(d, o, {x.fc}, q);
-          f.conv_taps = x.conv_taps;
-          f.conv_group = x.conv_group;
-          f.sel_rank = x.sel_rank;
-          f.sel_topk = x.sel_topk;
-          f.draft_from = x.draft_from;
           if (x.sel_hid >= 0) f.sel_hid = shape_lin_quant(d, o, {x.sel_hid}, q);
           for (int j = 0; j < x.layers; ++j) {
             if (x.first_layer < 0 || x.first_layer + j >= d.n_blocks ||
@@ -3018,6 +3023,15 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
     out->link_rate = r.link * 1e9;
     out->cold_dot_rate = (bo.cpu_uses_gpu_order() ? r.cpu_gpu : r.cpu_ggml) * 1e9;
   }
+  // The batch rounds' grouped DFlash rows beside the model's first DFlash block (the description's first DFlash2 or
+  // DSpine block), where the open makes the batch rounds' buffers (alloc_batch, after the weights are bound: outside
+  // the arena): not beside streamed layers or cold experts on the CPU (OffloadRuntime::allows_batched_rounds).
+  if (offload.stream.blocks.empty() && !offload.cold.pairs)
+    for (int i = 0; i < desc->n_blocks; ++i)
+      if (desc->blocks[i].kind == FLYX_BLOCK_DFLASH2 || desc->blocks[i].kind == FLYX_BLOCK_DSPINE) {
+        out->weights_bytes = size_add(out->weights_bytes, batch_dflash_bytes(shape_dflash(*desc, desc->blocks[i])));
+        break;
+      }
   // Extra headroom above hard_need to keep drafter weights at full auto precision (vs compacting to NVFP4).
   out->comfort_margin_bytes =
       total_vram > 0 ? std::clamp<uint64_t>(total_vram / 8, 1ull << 30, 2560ull << 20) : (1536ull << 20);
