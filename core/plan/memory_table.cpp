@@ -209,6 +209,14 @@ std::optional<MemoryNeeded> interim_memory_needed(uint64_t epoch, const InterimB
   qc.session.host_pageable_bytes = sess_pageable;
   qc.qsa_round_bytes = seq->qsa_round_bytes;
   qc.qsa_prompt_bytes = seq->qsa_prompt_bytes;
+  qc.qsa_decode_traffic = MemoryNeeded::CandidateQuote::TrafficTerm{
+      seq->qsa_round_bytes, MemoryNeeded::CandidateQuote::TrafficPhase::decode,
+      MemoryNeeded::CandidateQuote::TrafficUnit::bytes_per_round,
+      MemoryNeeded::CandidateQuote::TrafficSource::estimate, ""};
+  qc.qsa_prefill_traffic = MemoryNeeded::CandidateQuote::TrafficTerm{
+      seq->qsa_prompt_bytes, MemoryNeeded::CandidateQuote::TrafficPhase::prefill,
+      MemoryNeeded::CandidateQuote::TrafficUnit::bytes_per_row,
+      MemoryNeeded::CandidateQuote::TrafficSource::estimate, ""};
   qc.download_bytes = download_bytes;
   qc.upload_bytes = upload_bytes;
   qc.return_bytes = req.return_bytes;
@@ -527,12 +535,14 @@ std::vector<InterimQuoteRequest> MemoryTable::enumerate_requests(const Enumerate
 
 std::optional<MemoryNeeded> MemoryTable::requote_if_stale(uint64_t quote_epoch, const InterimQuoteRequest& req,
                                                            std::string* refuse_reason) const {
+  if (refuse_reason) refuse_reason->clear();
   if (is_current(quote_epoch)) return std::nullopt;
   return memory_needed(req, refuse_reason);
 }
 
 std::optional<MemoryNeeded> MemoryTable::requote_many_if_stale(
     uint64_t quote_epoch, const std::vector<InterimQuoteRequest>& reqs, std::string* refuse_reason) const {
+  if (refuse_reason) refuse_reason->clear();
   if (is_current(quote_epoch)) return std::nullopt;
   return memory_needed_many(reqs, refuse_reason);
 }
@@ -560,7 +570,168 @@ int target_max_experts(const std::vector<MemoryEntry>& entries) {
   return top;
 }
 uint64_t sat_add_u64(uint64_t a, uint64_t b) { return a > UINT64_MAX - b ? UINT64_MAX : a + b; }
+bool checked_add3_u64(uint64_t a, uint64_t b, uint64_t c, uint64_t* out) {
+  if (a > UINT64_MAX - b) return false;
+  const uint64_t ab = a + b;
+  if (ab > UINT64_MAX - c) return false;
+  *out = ab + c;
+  return true;
+}
+std::vector<int> compute_active_drafters(const std::vector<MemoryEntry>& entries,
+                                         const std::vector<int>& demoted) {
+  std::vector<int> active;
+  for (const auto& e : entries) {
+    if (e.drafter_id < 0) continue;
+    if (std::find(demoted.begin(), demoted.end(), e.drafter_id) != demoted.end()) continue;
+    active.push_back(e.drafter_id);
+  }
+  std::sort(active.begin(), active.end());
+  active.erase(std::unique(active.begin(), active.end()), active.end());
+  return active;
+}
+bool has_positive_link_rate(const MemoryTable::Full::ResourceSnapshot& snapshot) {
+  return snapshot.link_rate_bytes_per_ms.has_value() && std::isfinite(*snapshot.link_rate_bytes_per_ms) &&
+         *snapshot.link_rate_bytes_per_ms > 0.0;
+}
+bool validate_traffic_term(const MemoryNeeded::CandidateQuote::TrafficTerm& term,
+                           MemoryNeeded::CandidateQuote::TrafficPhase expected_phase, const char* wrong_phase_msg,
+                           const char* missing_scope_msg, std::string* refuse_reason) {
+  if (term.phase != expected_phase) {
+    if (refuse_reason) *refuse_reason = wrong_phase_msg;
+    return false;
+  }
+  if (term.source == MemoryNeeded::CandidateQuote::TrafficSource::measured && term.scope.empty()) {
+    if (refuse_reason) *refuse_reason = missing_scope_msg;
+    return false;
+  }
+  return true;
+}
+bool validate_disk_read_term(const MemoryNeeded::CandidateQuote::DiskReadTerm& term,
+                             MemoryNeeded::CandidateQuote::TrafficPhase expected_phase, const char* wrong_phase_msg,
+                             const char* missing_scope_msg, std::string* refuse_reason) {
+  if (term.phase != expected_phase) {
+    if (refuse_reason) *refuse_reason = wrong_phase_msg;
+    return false;
+  }
+  if (term.source == MemoryNeeded::CandidateQuote::TrafficSource::measured && term.scope.empty()) {
+    if (refuse_reason) *refuse_reason = missing_scope_msg;
+    return false;
+  }
+  if (term.read_bytes_per_ms.has_value() &&
+      (!std::isfinite(*term.read_bytes_per_ms) || *term.read_bytes_per_ms <= 0.0)) {
+    if (refuse_reason) *refuse_reason = "invalid PLE disk read rate: read_bytes_per_ms must be positive finite";
+    return false;
+  }
+  if (term.bytes > 0 && term.source != MemoryNeeded::CandidateQuote::TrafficSource::estimate &&
+      (!term.read_bytes_per_ms.has_value() || !std::isfinite(*term.read_bytes_per_ms) ||
+       *term.read_bytes_per_ms <= 0.0)) {
+    if (refuse_reason)
+      *refuse_reason = "missing PLE disk read rate: non-estimate disk reads require positive finite read_bytes_per_ms";
+    return false;
+  }
+  return true;
+}
+int traffic_source_conservatism(MemoryNeeded::CandidateQuote::TrafficSource s) {
+  using Source = MemoryNeeded::CandidateQuote::TrafficSource;
+  if (s == Source::estimate) return 2;
+  if (s == Source::measured) return 1;
+  return 0;  // backend_exact
+}
+bool merge_traffic_term(std::optional<MemoryNeeded::CandidateQuote::TrafficTerm>& acc,
+                        std::vector<std::string>& scopes, const MemoryNeeded::CandidateQuote::TrafficTerm& add,
+                        std::string* refuse_reason) {
+  if (!add.scope.empty()) scopes.push_back(add.scope);
+  if (!acc) {
+    acc = add;
+    return true;
+  }
+  if (acc->unit != add.unit) {
+    if (refuse_reason) *refuse_reason = "mismatched drafter traffic units across active drafters";
+    return false;
+  }
+  acc->bytes = sat_add_u64(acc->bytes, add.bytes);
+  if (traffic_source_conservatism(add.source) > traffic_source_conservatism(acc->source)) acc->source = add.source;
+  std::sort(scopes.begin(), scopes.end());
+  scopes.erase(std::unique(scopes.begin(), scopes.end()), scopes.end());
+  acc->scope.clear();
+  for (size_t i = 0; i < scopes.size(); ++i) {
+    if (i > 0) acc->scope += '+';
+    acc->scope += scopes[i];
+  }
+  return true;
+}
 }  // namespace
+
+std::optional<MemoryTable::Full::TargetCapacity> MemoryTable::Full::disjoint_from_load_estimate(
+    const flyx_load_estimate& est, uint64_t mtp_device, uint64_t mtp_pinned, uint64_t mtp_pageable,
+    uint64_t active_drafter_device, uint64_t active_drafter_pinned, uint64_t active_drafter_pageable,
+    uint64_t ple_device, uint64_t ple_pinned, uint64_t ple_pageable, std::string* refuse_reason) {
+  auto refuse = [&](const std::string& reason) -> std::optional<TargetCapacity> {
+    if (refuse_reason) *refuse_reason = reason;
+    return std::nullopt;
+  };
+  if (est.draft_weights_bytes > est.weights_bytes)
+    return refuse("inconsistent load estimate: draft_weights_bytes exceeds weights_bytes");
+  if (est.draft_weights_bytes > 0 && active_drafter_device > est.draft_weights_bytes)
+    return refuse("inconsistent load estimate: active_drafter_device exceeds draft_weights_bytes");
+  uint64_t non_target_device = 0;
+  if (!checked_add3_u64(mtp_device, active_drafter_device, ple_device, &non_target_device))
+    return refuse("inconsistent load estimate: non-target device components overflow uint64_t");
+  if (non_target_device > est.weights_bytes)
+    return refuse("inconsistent load estimate: non-target device components exceed weights_bytes");
+  uint64_t non_target_pinned = 0;
+  if (!checked_add3_u64(mtp_pinned, active_drafter_pinned, ple_pinned, &non_target_pinned))
+    return refuse("inconsistent load estimate: non-target pinned components overflow uint64_t");
+  if (non_target_pinned > est.offload_pinned_bytes)
+    return refuse("inconsistent load estimate: non-target pinned components exceed offload_pinned_bytes");
+  uint64_t non_target_pageable = 0;
+  if (!checked_add3_u64(mtp_pageable, active_drafter_pageable, ple_pageable, &non_target_pageable))
+    return refuse("inconsistent load estimate: non-target pageable components overflow uint64_t");
+  if (non_target_pageable > est.offload_pageable_bytes)
+    return refuse("inconsistent load estimate: non-target pageable components exceed offload_pageable_bytes");
+  TargetCapacity out;
+  out.device_bytes = est.weights_bytes - non_target_device;
+  out.host_pinned_bytes = est.offload_pinned_bytes - non_target_pinned;
+  out.host_pageable_bytes = est.offload_pageable_bytes - non_target_pageable;
+  return out;
+}
+
+bool MemoryTable::Full::refresh_epoch(std::string* refuse_reason) const {
+  auto refuse = [&](const std::string& reason) {
+    if (refuse_reason) *refuse_reason = reason;
+    return false;
+  };
+  if (!backend_.resource_snapshot) {
+    if (last_snapshot_) {
+      advance_epoch();
+      last_snapshot_.reset();
+    }
+    return refuse("no resource snapshot quote: machine room unknown, never unbounded");
+  }
+  auto snap = backend_.resource_snapshot();
+  if (!snap) {
+    if (last_snapshot_) {
+      advance_epoch();
+      last_snapshot_.reset();
+    }
+    return refuse("no resource snapshot quote: machine room unknown, never unbounded");
+  }
+  if (last_snapshot_ && *last_snapshot_ != *snap) {
+    advance_epoch();
+    last_snapshot_ = snap;
+  } else if (!last_snapshot_) {
+    last_snapshot_ = snap;
+  }
+  return true;
+}
+
+bool MemoryTable::Full::is_current(const MemoryNeeded& quote) const {
+  if (!refresh_epoch()) return false;
+  if (quote.epoch != epoch_) return false;
+  if (!last_snapshot_ || quote.resource_generation != last_snapshot_->resource_generation) return false;
+  if (!last_active_drafters_ || quote.active_drafters != *last_active_drafters_) return false;
+  return true;
+}
 
 std::optional<MemoryNeeded> MemoryTable::Full::quote_one(const InterimQuoteRequest& req,
                                                          const ResourceSnapshot& snapshot,
@@ -584,9 +755,9 @@ std::optional<MemoryNeeded> MemoryTable::Full::quote_one(const InterimQuoteReque
     const double rate = *snapshot.link_rate_bytes_per_ms;
     if (!std::isfinite(rate) || rate < 0) return refuse("invalid resource snapshot link_rate_bytes_per_ms");
   }
-  if (!backend_.estimate_load) return refuse("no estimate_load quote entry");
-  auto est = backend_.estimate_load(req);
-  if (!est) return refuse("no estimate_load quote for candidate: weights bytes unknown, never guessed");
+  if (!backend_.target_capacity) return refuse("no target_capacity quote entry");
+  auto target_cap = backend_.target_capacity(req);
+  if (!target_cap) return refuse("no target_capacity quote for candidate: target bytes unknown, never guessed");
   if (!backend_.seq_size) return refuse("no seq_size quote entry");
   auto seq = backend_.seq_size(req);
   if (!seq) return refuse("no seq_size quote for candidate: session bytes unknown, never guessed");
@@ -596,13 +767,33 @@ std::optional<MemoryNeeded> MemoryTable::Full::quote_one(const InterimQuoteReque
   auto workspace_bytes = backend_.workspace_quote(req);
   if (!workspace_bytes) return refuse("no workspace quote for candidate: pass buffers unknown, never 0");
   if (req.rows_per_pass <= 0) return refuse("no legal rows_per_pass enumerated for candidate");
-  const uint64_t cand_device = est->weights_bytes;
-  const uint64_t cand_pinned = est->offload_pinned_bytes;
-  const uint64_t cand_pageable = est->offload_pageable_bytes;
+  const uint64_t cand_device = target_cap->device_bytes;
+  const uint64_t cand_pinned = target_cap->host_pinned_bytes;
+  const uint64_t cand_pageable = target_cap->host_pageable_bytes;
   const uint64_t sess_device = seq->device;
   const uint64_t sess_pinned = std::min(seq->pinned, seq->host);
   const uint64_t sess_pageable = seq->host > sess_pinned ? seq->host - sess_pinned : 0;
-  auto link_rate = snapshot.link_rate_bytes_per_ms;
+  using TrafficPhase = MemoryNeeded::CandidateQuote::TrafficPhase;
+  using TrafficUnit = MemoryNeeded::CandidateQuote::TrafficUnit;
+  using TrafficSource = MemoryNeeded::CandidateQuote::TrafficSource;
+  using TrafficTerm = MemoryNeeded::CandidateQuote::TrafficTerm;
+  using DiskReadTerm = MemoryNeeded::CandidateQuote::DiskReadTerm;
+  TrafficSource qsa_decode_source = TrafficSource::estimate;
+  TrafficSource qsa_prefill_source = TrafficSource::estimate;
+  std::string qsa_decode_scope;
+  std::string qsa_prefill_scope;
+  if (backend_.qsa_traffic_provenance) {
+    if (auto prov = backend_.qsa_traffic_provenance(req)) {
+      if (prov->decode_source == TrafficSource::measured && prov->decode_scope.empty())
+        return refuse("measured QSA traffic missing scope");
+      if (prov->prefill_source == TrafficSource::measured && prov->prefill_scope.empty())
+        return refuse("measured QSA traffic missing scope");
+      qsa_decode_source = prov->decode_source;
+      qsa_prefill_source = prov->prefill_source;
+      qsa_decode_scope = prov->decode_scope;
+      qsa_prefill_scope = prov->prefill_scope;
+    }
+  }
   const std::string new_id =
       format_candidate_id(req.gpu_layers, req.gpu_experts_per_layer, seq->device_positions, seq->copies,
                           effective_switch, req.order, req.cold_path, req.borrow_target, req.rows_per_pass);
@@ -626,36 +817,60 @@ std::optional<MemoryNeeded> MemoryTable::Full::quote_one(const InterimQuoteReque
     upload_bytes = std::nullopt;
   }
   const bool known_move = (download_bytes && *download_bytes > 0) || (upload_bytes && *upload_bytes > 0);
-  if (known_move && (!link_rate || !(*link_rate > 0))) return refuse("no measured link rate: transfer unknown");
+  if (known_move && !has_positive_link_rate(snapshot)) return refuse("no measured link rate: transfer unknown");
   if (backend_.plan_facts) (void)backend_.plan_facts();
   if (backend_.expert_cold_routes && req.rows_per_pass > 0) (void)backend_.expert_cold_routes(req.rows_per_pass);
   // Per-candidate MTP, drafter, KV, and PLE bills feed every quote.
-  bool has_mtp = false, has_kv = false, has_table = false, has_offgpu_table = false, has_disk_table = false;
+  bool has_mtp = false, has_kv = false, has_table = false, has_ram_offgpu_table = false, has_disk_table = false;
   for (const auto& e : entries_) {
     if (e.kind == MemoryEntry::Kind::mtp_tail && e.drafter_id < 0) has_mtp = true;
     if (e.kind == MemoryEntry::Kind::kv_cell) has_kv = true;
     if (e.kind == MemoryEntry::Kind::table_cell) {
       has_table = true;
-      if (e.location != MemoryLocation::gpu) has_offgpu_table = true;
+      if (e.location == MemoryLocation::pinned_ram || e.location == MemoryLocation::pageable_ram)
+        has_ram_offgpu_table = true;
       if (e.location == MemoryLocation::disk) has_disk_table = true;
     }
   }
-  std::vector<int> active_drafters;
-  for (const auto& e : entries_) {
-    if (e.drafter_id < 0) continue;
-    if (std::find(demoted.begin(), demoted.end(), e.drafter_id) != demoted.end()) continue;
-    if (std::find(active_drafters.begin(), active_drafters.end(), e.drafter_id) == active_drafters.end())
-      active_drafters.push_back(e.drafter_id);
-  }
+  const std::vector<int> active_drafters = compute_active_drafters(entries_, demoted);
   uint64_t extra_device = 0, extra_pinned = 0, extra_pageable = 0;
   SessionMemoryUse extra_session;
-  uint64_t drafter_link_total = 0;
+  std::optional<TrafficTerm> mtp_prefill_context_traffic;
+  std::optional<TrafficTerm> mtp_decode_context_traffic;
+  std::optional<TrafficTerm> mtp_decode_predict_traffic;
   if (has_mtp) {
     if (!backend_.mtp_quote) return refuse("no MTP quote: MTP tail rows present, backend mtp_quote missing");
     auto mtp = backend_.mtp_quote(req);
     if (!mtp) return refuse("no MTP quote for candidate: MTP bytes unknown, never guessed");
     if (mtp->bills.prefill_predict_bytes != 0)
       return refuse("MTP prefill must bill zero draft-predict work");
+    if (!mtp->prefill_context_traffic || !mtp->decode_context_traffic || !mtp->decode_predict_traffic)
+      return refuse("missing MTP traffic quote");
+    std::string term_reason;
+    if (!validate_traffic_term(*mtp->prefill_context_traffic, TrafficPhase::prefill,
+                               "MTP prefill_context_traffic must have prefill phase",
+                               "measured MTP traffic missing scope", &term_reason) ||
+        !validate_traffic_term(*mtp->decode_context_traffic, TrafficPhase::decode,
+                               "MTP decode_context_traffic must have decode phase",
+                               "measured MTP traffic missing scope", &term_reason) ||
+        !validate_traffic_term(*mtp->decode_predict_traffic, TrafficPhase::decode,
+                               "MTP decode_predict_traffic must have decode phase",
+                               "measured MTP traffic missing scope", &term_reason))
+      return refuse(term_reason);
+    if (mtp->bills.prefill_kv_bytes > 0 && mtp->prefill_context_traffic->bytes != mtp->bills.prefill_kv_bytes)
+      return refuse("inconsistent MTP traffic: prefill_context_traffic bytes != bills.prefill_kv_bytes");
+    if (mtp->bills.decode_kv_bytes > 0 && mtp->decode_context_traffic->bytes != mtp->bills.decode_kv_bytes)
+      return refuse("inconsistent MTP traffic: decode_context_traffic bytes != bills.decode_kv_bytes");
+    if (mtp->bills.decode_predict_bytes > 0 && mtp->decode_predict_traffic->bytes != mtp->bills.decode_predict_bytes)
+      return refuse("inconsistent MTP traffic: decode_predict_traffic bytes != bills.decode_predict_bytes");
+    const bool mtp_traffic_active = mtp->prefill_context_traffic->bytes > 0 ||
+                                    mtp->decode_context_traffic->bytes > 0 ||
+                                    mtp->decode_predict_traffic->bytes > 0;
+    if (mtp_traffic_active && !has_positive_link_rate(snapshot))
+      return refuse("no measured link rate: MTP traffic unknown");
+    mtp_prefill_context_traffic = mtp->prefill_context_traffic;
+    mtp_decode_context_traffic = mtp->decode_context_traffic;
+    mtp_decode_predict_traffic = mtp->decode_predict_traffic;
     extra_device = sat_add_u64(extra_device, mtp->device_bytes);
     extra_pinned = sat_add_u64(extra_pinned, mtp->host_pinned_bytes);
     extra_pageable = sat_add_u64(extra_pageable, mtp->host_pageable_bytes);
@@ -665,10 +880,33 @@ std::optional<MemoryNeeded> MemoryTable::Full::quote_one(const InterimQuoteReque
     extra_session.host_pageable_bytes =
         sat_add_u64(extra_session.host_pageable_bytes, mtp->session.host_pageable_bytes);
   }
+  std::optional<TrafficTerm> drafter_prefill_traffic;
+  std::optional<TrafficTerm> drafter_decode_traffic;
+  std::vector<std::string> drafter_prefill_scopes;
+  std::vector<std::string> drafter_decode_scopes;
   for (int id : active_drafters) {
     if (!backend_.drafter_quote) return refuse("no drafter quote: external drafter present, backend drafter_quote missing");
     auto dq = backend_.drafter_quote(id, req);
     if (!dq) return refuse("no drafter quote for candidate: drafter bytes unknown, never guessed");
+    if (!dq->prefill_traffic && !dq->decode_traffic)
+      return refuse("missing drafter traffic quote");
+    std::string term_reason;
+    if (dq->prefill_traffic) {
+      if (!validate_traffic_term(*dq->prefill_traffic, TrafficPhase::prefill,
+                                 "drafter prefill_traffic must have prefill phase",
+                                 "measured drafter traffic missing scope", &term_reason))
+        return refuse(term_reason);
+      if (!merge_traffic_term(drafter_prefill_traffic, drafter_prefill_scopes, *dq->prefill_traffic, &term_reason))
+        return refuse(term_reason);
+    }
+    if (dq->decode_traffic) {
+      if (!validate_traffic_term(*dq->decode_traffic, TrafficPhase::decode,
+                                 "drafter decode_traffic must have decode phase",
+                                 "measured drafter traffic missing scope", &term_reason))
+        return refuse(term_reason);
+      if (!merge_traffic_term(drafter_decode_traffic, drafter_decode_scopes, *dq->decode_traffic, &term_reason))
+        return refuse(term_reason);
+    }
     extra_device = sat_add_u64(extra_device, dq->device_bytes);
     extra_pinned = sat_add_u64(extra_pinned, dq->host_pinned_bytes);
     extra_pageable = sat_add_u64(extra_pageable, dq->host_pageable_bytes);
@@ -677,8 +915,10 @@ std::optional<MemoryNeeded> MemoryTable::Full::quote_one(const InterimQuoteReque
         sat_add_u64(extra_session.host_pinned_bytes, dq->session.host_pinned_bytes);
     extra_session.host_pageable_bytes =
         sat_add_u64(extra_session.host_pageable_bytes, dq->session.host_pageable_bytes);
-    drafter_link_total = sat_add_u64(drafter_link_total, dq->link_bytes);
   }
+  const uint64_t drafter_link_total = sat_add_u64(
+      drafter_prefill_traffic ? drafter_prefill_traffic->bytes : 0,
+      drafter_decode_traffic ? drafter_decode_traffic->bytes : 0);
   if (has_kv) {
     bool target_kv_bytes = false;
     for (const auto& e : entries_) {
@@ -692,15 +932,34 @@ std::optional<MemoryNeeded> MemoryTable::Full::quote_one(const InterimQuoteReque
   }
   uint64_t ple_device = 0, ple_pinned = 0, ple_pageable = 0;
   bool ple_non_pageable = false;
-  std::optional<uint64_t> ple_traffic;
+  std::optional<TrafficTerm> ple_prefill_traffic;
+  std::optional<TrafficTerm> ple_decode_traffic;
+  std::optional<DiskReadTerm> ple_prefill_disk_reads;
+  std::optional<DiskReadTerm> ple_decode_disk_reads;
   if (has_table) {
     if (!backend_.ple_quote) return refuse("no PLE quote: table cells present, backend ple_quote missing");
     auto ple = backend_.ple_quote(req);
     if (!ple) return refuse("no PLE quote for candidate: table bytes unknown, never guessed");
-    if (has_offgpu_table && !ple->traffic_bytes)
-      return refuse("missing PLE traffic quote: off-GPU tables need traffic bytes");
-    ple_traffic = ple->traffic_bytes;
+    if (has_ram_offgpu_table && (!ple->prefill_link_traffic || !ple->decode_link_traffic))
+      return refuse("missing PLE link traffic quote: off-GPU RAM tables need prefill and decode link traffic");
+    std::string term_reason;
+    if (ple->prefill_link_traffic) {
+      if (!validate_traffic_term(*ple->prefill_link_traffic, TrafficPhase::prefill,
+                                 "PLE prefill_link_traffic must have prefill phase",
+                                 "measured PLE link traffic missing scope", &term_reason))
+        return refuse(term_reason);
+      ple_prefill_traffic = ple->prefill_link_traffic;
+    }
+    if (ple->decode_link_traffic) {
+      if (!validate_traffic_term(*ple->decode_link_traffic, TrafficPhase::decode,
+                                 "PLE decode_link_traffic must have decode phase",
+                                 "measured PLE link traffic missing scope", &term_reason))
+        return refuse(term_reason);
+      ple_decode_traffic = ple->decode_link_traffic;
+    }
     if (has_disk_table) {
+      if (!ple->prefill_disk_reads || !ple->decode_disk_reads)
+        return refuse("missing PLE disk read quote: disk tables need prefill and decode disk reads");
       if (!snapshot.disk_staging_budget)
         return refuse("missing disk staging budget: disk tables need staging room, never unbounded");
       const uint64_t staging = sat_add_u64(
@@ -709,6 +968,20 @@ std::optional<MemoryNeeded> MemoryTable::Full::quote_one(const InterimQuoteReque
       if (staging > *snapshot.disk_staging_budget)
         return refuse("disk staging over budget: PLE disk staging exceeds staging room");
     }
+    if (ple->prefill_disk_reads) {
+      if (!validate_disk_read_term(*ple->prefill_disk_reads, TrafficPhase::prefill,
+                                   "PLE prefill_disk_reads must have prefill phase",
+                                   "measured PLE disk reads missing scope", &term_reason))
+        return refuse(term_reason);
+      ple_prefill_disk_reads = ple->prefill_disk_reads;
+    }
+    if (ple->decode_disk_reads) {
+      if (!validate_disk_read_term(*ple->decode_disk_reads, TrafficPhase::decode,
+                                   "PLE decode_disk_reads must have decode phase",
+                                   "measured PLE disk reads missing scope", &term_reason))
+        return refuse(term_reason);
+      ple_decode_disk_reads = ple->decode_disk_reads;
+    }
     ple_non_pageable = ple->non_pageable_host;
     ple_device = sat_add_u64(ple->device_bytes, ple->disk_staging_device_bytes);
     ple_pinned = sat_add_u64(ple->host_pinned_bytes, ple->disk_staging_pinned_bytes);
@@ -716,6 +989,8 @@ std::optional<MemoryNeeded> MemoryTable::Full::quote_one(const InterimQuoteReque
   }
   MemoryNeeded out;
   out.epoch = epoch_;
+  out.resource_generation = snapshot.resource_generation;
+  out.active_drafters = active_drafters;
   out.free_vram = snapshot.free_vram;
   out.pinned_host_budget = snapshot.pinned_host_budget;
   out.pageable_host_budget = snapshot.pageable_host_budget;
@@ -735,6 +1010,19 @@ std::optional<MemoryNeeded> MemoryTable::Full::quote_one(const InterimQuoteReque
   qc.session.host_pageable_bytes = sat_add_u64(sess_pageable, extra_session.host_pageable_bytes);
   qc.qsa_round_bytes = seq->qsa_round_bytes;
   qc.qsa_prompt_bytes = seq->qsa_prompt_bytes;
+  qc.qsa_decode_traffic = TrafficTerm{seq->qsa_round_bytes, TrafficPhase::decode, TrafficUnit::bytes_per_round,
+                                      qsa_decode_source, qsa_decode_scope};
+  qc.qsa_prefill_traffic = TrafficTerm{seq->qsa_prompt_bytes, TrafficPhase::prefill, TrafficUnit::bytes_per_row,
+                                       qsa_prefill_source, qsa_prefill_scope};
+  qc.mtp_prefill_context_traffic = mtp_prefill_context_traffic;
+  qc.mtp_decode_context_traffic = mtp_decode_context_traffic;
+  qc.mtp_decode_predict_traffic = mtp_decode_predict_traffic;
+  qc.drafter_prefill_traffic = drafter_prefill_traffic;
+  qc.drafter_decode_traffic = drafter_decode_traffic;
+  qc.ple_prefill_traffic = ple_prefill_traffic;
+  qc.ple_decode_traffic = ple_decode_traffic;
+  qc.ple_prefill_disk_reads = ple_prefill_disk_reads;
+  qc.ple_decode_disk_reads = ple_decode_disk_reads;
   qc.download_bytes = download_bytes;
   qc.upload_bytes = upload_bytes;
   qc.return_bytes = req.return_bytes;
@@ -792,9 +1080,10 @@ std::optional<MemoryNeeded> MemoryTable::Full::quote_one(const InterimQuoteReque
     if (total_need > *snapshot.total_host_budget)
       return refuse("over OS combined host budget: weights, session, PLE and staging exceed total room");
   }
-  const bool ple_traffic_active = ple_traffic.has_value() && *ple_traffic > 0;
-  if ((drafter_link_total > 0 || ple_traffic_active) &&
-      (!snapshot.link_rate_bytes_per_ms || !(*snapshot.link_rate_bytes_per_ms > 0)))
+  const bool ple_link_active =
+      (ple_prefill_traffic && ple_prefill_traffic->bytes > 0) ||
+      (ple_decode_traffic && ple_decode_traffic->bytes > 0);
+  if ((drafter_link_total > 0 || ple_link_active) && !has_positive_link_rate(snapshot))
     return refuse("no measured link rate: off-GPU PLE or drafter transfer unknown");
   return out;
 }
@@ -810,12 +1099,28 @@ std::optional<MemoryNeeded> MemoryTable::Full::memory_needed(const InterimQuoteR
     return refuse(std::string("full matrix invalid: ") + *bad);
   if (!backend_.resource_snapshot) return refuse("no resource snapshot quote: machine room unknown, never unbounded");
   auto snapshot_before = backend_.resource_snapshot();
-  if (!snapshot_before) return refuse("no resource snapshot quote: machine room unknown, never unbounded");
+  if (!snapshot_before) {
+    if (last_snapshot_) {
+      advance_epoch();
+      last_snapshot_.reset();
+    }
+    return refuse("no resource snapshot quote: machine room unknown, never unbounded");
+  }
+  bool epoch_advanced = false;
   if (last_snapshot_ && *last_snapshot_ != *snapshot_before) {
     advance_epoch();
+    epoch_advanced = true;
+    last_snapshot_ = snapshot_before;
+  } else if (!last_snapshot_) {
     last_snapshot_ = snapshot_before;
   }
-  if (!last_snapshot_) last_snapshot_ = snapshot_before;
+  const std::vector<int> active_drafters = compute_active_drafters(entries_, demoted_);
+  if (last_active_drafters_ && *last_active_drafters_ != active_drafters) {
+    if (!epoch_advanced) advance_epoch();
+    last_active_drafters_ = active_drafters;
+  } else if (!last_active_drafters_) {
+    last_active_drafters_ = active_drafters;
+  }
   std::string reason;
   auto quoted = quote_one(req, *snapshot_before, demoted_, &reason);
   if (!quoted) {
@@ -850,14 +1155,32 @@ std::optional<MemoryNeeded> MemoryTable::Full::quote_batch(const std::vector<Int
   if (reqs.empty()) return refuse("no candidate requests to quote");
   if (!backend_.resource_snapshot) return refuse("no resource snapshot quote: machine room unknown, never unbounded");
   auto snapshot_before = backend_.resource_snapshot();
-  if (!snapshot_before) return refuse("no resource snapshot quote: machine room unknown, never unbounded");
+  if (!snapshot_before) {
+    if (last_snapshot_) {
+      advance_epoch();
+      last_snapshot_.reset();
+    }
+    return refuse("no resource snapshot quote: machine room unknown, never unbounded");
+  }
+  bool epoch_advanced = false;
   if (last_snapshot_ && *last_snapshot_ != *snapshot_before) {
     advance_epoch();
+    epoch_advanced = true;
+    last_snapshot_ = snapshot_before;
+  } else if (!last_snapshot_) {
     last_snapshot_ = snapshot_before;
   }
-  if (!last_snapshot_) last_snapshot_ = snapshot_before;
+  const std::vector<int> active_drafters = compute_active_drafters(entries_, demoted);
+  if (last_active_drafters_ && *last_active_drafters_ != active_drafters) {
+    if (!epoch_advanced) advance_epoch();
+    last_active_drafters_ = active_drafters;
+  } else if (!last_active_drafters_) {
+    last_active_drafters_ = active_drafters;
+  }
   MemoryNeeded merged;
   merged.epoch = epoch_;
+  merged.resource_generation = snapshot_before->resource_generation;
+  merged.active_drafters = active_drafters;
   merged.shape = shape_;
   merged.free_vram = snapshot_before->free_vram;
   merged.pinned_host_budget = snapshot_before->pinned_host_budget;

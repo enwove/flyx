@@ -1,29 +1,20 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// L2 byte model (2D offload): the MemoryTable's byte truth, renamed from
-// JointShape on its move into L2 (docs/design/2d-offload.md section 2 names
-// it MemorySizeCalculator; today JointShape in core/plan/joint_fit.h).
+// L2 byte model (2D offload): the MemoryTable's byte truth (docs/design/2d-offload.md
+// section 2 names it MemorySizeCalculator).
 //
 // What lives here: the pure byte-model shape (MoE visits, expert bytes,
-// low-bit copies, exact K/V, QSA arenas, routing profile, tiered rows) and
-// its pure byte-sizing helpers (joint_cache_shape, joint_host_bill,
-// qsa_prior_row_bytes). Every rule derives from physical resources (VRAM,
-// CUDA pinned cap, OS HostRoom, disk, bus bandwidth): capacity bytes and QSA
-// traffic stay in separate books, never substituted, never guessed.
+// low-bit copies, exact K/V, QSA arenas, routing profile, tiered rows).
+// Every rule derives from physical resources (VRAM, CUDA pinned cap, OS
+// HostRoom, disk, bus bandwidth): capacity bytes and QSA traffic stay in
+// separate books, never substituted, never guessed.
 //
-// Ownership: this header is the new L2 owner of the pure shape. Hysteresis
-// and selection (kJointMinContext, kJointTie, kJointGain, joint_lengths,
-// joint_bytes, joint_candidate, joint_fit, JointRequest, JointWeights,
-// JointCandidate) stay in core/plan/joint_fit.h with the default-path
-// decision code. core/plan/joint_fit.h keeps `using JointShape =
-// MemorySizeCalculator;` as a temporary compatibility alias for untouched
-// default-path callers in core/plan/ and core/exec/ until PR 3/4 removes
-// those old callers.
+// Ownership: this header owns only MemorySizeCalculator and its pure byte-model
+// members and methods. Legacy default-path fit helpers and compatibility types
+// stay in their legacy header.
 #pragma once
 
 #include <cstdint>
-#include <optional>
 #include <string>
-#include <string_view>
 #include <vector>
 
 #include "flyx/backend_abi.h"
@@ -33,8 +24,7 @@ namespace flyx::plan {
 // What the byte model reads of the model (the plan chooser's Shape: its MoE
 // visits a token and experts a visit, an expert's mean bytes, the low-bit
 // copy's bytes a position and state and the full-attention states that hold
-// one). Renamed from JointShape; source- and ABI-identical via the alias in
-// joint_fit.h so Track A2 needs zero changes.
+// one).
 struct MemorySizeCalculator {
   int moe_visits = 0, topk = 0, experts = 0;  // experts: a layer's routed experts (E)
   double expert_bytes = 0;
@@ -67,7 +57,7 @@ struct MemorySizeCalculator {
   // Of kv_bytes, the QSA layers' K/V and index keys: never read over the link a position at a time (the K/V a
   // layout puts in host memory comes to a device cache by selection: PlanPoint::qsa_round, the index keys stay).
   uint64_t qsa_bytes = 0;
-  // Before any measurement (the load's joint fit), the QSA caches' reads as if each row's `qsa_keep` groups of
+  // Before any measurement, the QSA caches' reads as if each row's `qsa_keep` groups of
   // `qsa_group` positions were drawn at random from the context's: qsa_layers of them, qsa_group_bytes a group.
   int qsa_layers = 0;
   double qsa_group_bytes = 0;
@@ -100,19 +90,5 @@ struct MemorySizeCalculator {
     bool operator==(const DualBill&) const = default;
   };
 };
-
-// That prior: a row's reads into the caches of a layout with `device_positions` on the device at context `ctx`.
-double qsa_prior_row_bytes(const MemorySizeCalculator& shape, int device_positions, int ctx);
-
-// The cache part of the pre-open shape and its host bill, beside the candidate's offloaded weights.
-MemorySizeCalculator joint_cache_shape(const flyx_model_desc& model, const flyx_load_estimate& est, int method,
-                                       int bits, bool kv_fp8, std::string_view options);
-struct JointCandidate;
-struct JointHostBill {
-  uint64_t ordinary = 0, qsa = 0, copies = 0;
-  uint64_t ordinary_mapped = 0;  // the part of ordinary that can reuse driver-pool pages
-};
-JointHostBill joint_host_bill(const MemorySizeCalculator& shape, const flyx_load_estimate& est, int ctx,
-                              const JointCandidate& candidate);
 
 }  // namespace flyx::plan

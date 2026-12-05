@@ -24,6 +24,7 @@
 
 #include <functional>
 #include <optional>
+#include <string_view>
 #include <vector>
 
 #include "core/plan/memory_size_calculator.h"
@@ -90,5 +91,18 @@ std::optional<JointCandidate> joint_fit(int low, int high,
 std::optional<JointCandidate> joint_fit(const JointShape& shape, const JointRequest& req, int low, int high,
                                         const std::function<std::optional<JointWeights>(int)>& weights_at,
                                         std::vector<JointCandidate>* all = nullptr);
+
+// That prior: a row's reads into the caches of a layout with `device_positions` on the device at context `ctx`.
+double qsa_prior_row_bytes(const MemorySizeCalculator& shape, int device_positions, int ctx);
+
+// The cache part of the pre-open shape and its host bill, beside the candidate's offloaded weights.
+MemorySizeCalculator joint_cache_shape(const flyx_model_desc& model, const flyx_load_estimate& est, int method,
+                                       int bits, bool kv_fp8, std::string_view options);
+struct JointHostBill {
+  uint64_t ordinary = 0, qsa = 0, copies = 0;
+  uint64_t ordinary_mapped = 0;  // the part of ordinary that can reuse driver-pool pages
+};
+JointHostBill joint_host_bill(const MemorySizeCalculator& shape, const flyx_load_estimate& est, int ctx,
+                              const JointCandidate& candidate);
 
 }  // namespace flyx::plan

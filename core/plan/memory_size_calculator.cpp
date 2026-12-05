@@ -1,10 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // L2 byte-model helpers (see memory_size_calculator.h): first-principles
-// validation and capacity-per-position math. Pure sizing
-// (joint_cache_shape, joint_host_bill, qsa_prior_row_bytes) stays defined in
-// core/plan/joint_fit.cpp; hysteresis and selection (joint_lengths,
-// joint_bytes, joint_candidate, joint_fit) live in joint_fit.h with the
-// default-path decision code.
+// validation and capacity-per-position math. Legacy default-path sizing and
+// selection helpers live in core/plan/joint_fit.h and core/plan/joint_fit.cpp.
 #include "core/plan/memory_size_calculator.h"
 
 #include <cmath>

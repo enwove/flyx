@@ -159,6 +159,29 @@ struct MemoryNeeded {
     bool operator==(const Workspace&) const = default;
   };
   struct CandidateQuote {
+    enum class TrafficPhase { prefill, decode };
+    enum class TrafficUnit { bytes_per_pass, bytes_per_row, bytes_per_round, bytes_per_token, bytes_per_step };
+    enum class TrafficSource { backend_exact, measured, estimate };
+
+    struct TrafficTerm {
+      uint64_t bytes = 0;
+      TrafficPhase phase = TrafficPhase::decode;
+      TrafficUnit unit = TrafficUnit::bytes_per_round;
+      TrafficSource source = TrafficSource::estimate;
+      std::string scope;  // measured scope this term came from (required non-empty for measured)
+      bool operator==(const TrafficTerm&) const = default;
+    };
+
+    struct DiskReadTerm {
+      uint64_t bytes = 0;
+      TrafficPhase phase = TrafficPhase::decode;
+      TrafficUnit unit = TrafficUnit::bytes_per_round;
+      TrafficSource source = TrafficSource::estimate;
+      std::string scope;  // measured scope or storage evidence scope
+      std::optional<double> read_bytes_per_ms;  // measured disk read rate for this scope, nullopt if unknown
+      bool operator==(const DiskReadTerm&) const = default;
+    };
+
     std::string candidate_id;
     uint64_t epoch = 0;
     int rows_per_pass = 0;
@@ -169,6 +192,17 @@ struct MemoryNeeded {
     SessionMemoryUse session;          // this candidate's own session bill
     std::optional<uint64_t> qsa_round_bytes;   // traffic book, never capacity
     std::optional<uint64_t> qsa_prompt_bytes;  // nullopt where unquoted
+    std::optional<TrafficTerm> qsa_decode_traffic;
+    std::optional<TrafficTerm> qsa_prefill_traffic;
+    std::optional<TrafficTerm> mtp_prefill_context_traffic;
+    std::optional<TrafficTerm> mtp_decode_context_traffic;
+    std::optional<TrafficTerm> mtp_decode_predict_traffic;
+    std::optional<TrafficTerm> drafter_prefill_traffic;
+    std::optional<TrafficTerm> drafter_decode_traffic;
+    std::optional<TrafficTerm> ple_prefill_traffic;
+    std::optional<TrafficTerm> ple_decode_traffic;
+    std::optional<DiskReadTerm> ple_prefill_disk_reads;
+    std::optional<DiskReadTerm> ple_decode_disk_reads;
     std::optional<uint64_t> download_bytes;    // nullopt where unquoted
     std::optional<uint64_t> upload_bytes;
     std::optional<uint64_t> return_bytes;  // fenced return space quote
@@ -199,6 +233,8 @@ struct MemoryNeeded {
     bool operator==(const CandidateQuote&) const = default;
   };
   uint64_t epoch = 0;
+  uint64_t resource_generation = 0;
+  std::vector<int> active_drafters;
   MemorySizeCalculator shape;
   uint64_t free_vram = 0;  // device room for weights + session + workspace
   std::optional<uint64_t> pinned_host_budget;    // nullopt unknown, UINT64_MAX uncapped
@@ -292,7 +328,11 @@ class MemoryTable {
 
   // Quote epochs: a bump invalidates prior quotes; re-quote refreshes at the
   // new epoch or refuses explicitly, never patched by L3.
-  bool is_current(uint64_t quote_epoch) const { return quote_epoch == epoch_; }
+  virtual bool refresh_epoch(std::string* refuse_reason = nullptr) const {
+    (void)refuse_reason;
+    return true;
+  }
+  bool is_current(uint64_t quote_epoch) const { return refresh_epoch() && quote_epoch == epoch_; }
   std::optional<MemoryNeeded> requote_if_stale(uint64_t quote_epoch, const InterimQuoteRequest& req,
                                                std::string* refuse_reason) const;
   std::optional<MemoryNeeded> requote_many_if_stale(uint64_t quote_epoch,
@@ -379,18 +419,20 @@ class InterimMemoryTable : public MemoryTable {
 };
 
 // Concrete backend-driven full matrix table. Every bill comes from the
-// candidate-parameterized backend (estimate_load, seq_size, workspace_quote,
+// candidate-parameterized backend (target_capacity, seq_size, workspace_quote,
 // move_bytes, mtp_quote, drafter_quote, ple_quote, resource_snapshot);
-// core never sums raw weight bytes. The matrix is validated (model-scoped
-// cells, KV never borrowable, drafter independence, MTP tail rows last, PLE
-// dual ceilings, structural layer/expert bounds) before quoting; missing
-// quotes refuse naming the missing resource. Earlier quotes invalidate on
-// any matrix, model-set, shape, or resource change via the epoch.
+// core never sums raw weight bytes and never double-counts aggregate load
+// estimates. The matrix is validated (model-scoped cells, KV never
+// borrowable, drafter independence, MTP tail rows last, PLE dual ceilings,
+// structural layer/expert bounds) before quoting; missing quotes refuse
+// naming the missing resource. Earlier quotes invalidate on any matrix,
+// model-set, shape, or resource change via the epoch.
 class MemoryTable::Full : public MemoryTable {
  public:
   // Coherent machine room snapshot per epoch: free VRAM, split host budgets,
-  // disk staging budget, and the measured link rate. Missing entries are
-  // unknown, never zero; uncapped (UINT64_MAX) never counts as zero room.
+  // disk staging budget, measured link rate, and backend resource generation.
+  // Missing entries are unknown, never zero; uncapped (UINT64_MAX) never
+  // counts as zero room.
   struct ResourceSnapshot {
     uint64_t free_vram = 0;
     std::optional<uint64_t> pinned_host_budget;
@@ -398,7 +440,15 @@ class MemoryTable::Full : public MemoryTable {
     std::optional<uint64_t> total_host_budget;
     std::optional<uint64_t> disk_staging_budget;
     std::optional<double> link_rate_bytes_per_ms;
+    uint64_t resource_generation = 0;
     bool operator==(const ResourceSnapshot&) const = default;
+  };
+  // Disjoint target-only capacity (excludes MTP, external drafters, PLE/vision).
+  struct TargetCapacity {
+    uint64_t device_bytes = 0;         // target weights + target runtime ONLY (excludes MTP, external drafters, PLE/vision)
+    uint64_t host_pinned_bytes = 0;    // target offloaded pinned weights ONLY (excludes MTP, external drafters, PLE/vision)
+    uint64_t host_pageable_bytes = 0;  // target offloaded pageable weights ONLY (excludes MTP, external drafters, PLE/vision)
+    bool operator==(const TargetCapacity&) const = default;
   };
   struct MtpQuote {
     uint64_t device_bytes = 0;
@@ -406,6 +456,9 @@ class MemoryTable::Full : public MemoryTable {
     uint64_t host_pageable_bytes = 0;
     SessionMemoryUse session;
     MtpBills bills;
+    std::optional<MemoryNeeded::CandidateQuote::TrafficTerm> prefill_context_traffic;
+    std::optional<MemoryNeeded::CandidateQuote::TrafficTerm> decode_context_traffic;
+    std::optional<MemoryNeeded::CandidateQuote::TrafficTerm> decode_predict_traffic;
     bool operator==(const MtpQuote&) const = default;
   };
   struct DrafterQuote {
@@ -413,7 +466,8 @@ class MemoryTable::Full : public MemoryTable {
     uint64_t host_pinned_bytes = 0;
     uint64_t host_pageable_bytes = 0;
     SessionMemoryUse session;
-    uint64_t link_bytes = 0;
+    std::optional<MemoryNeeded::CandidateQuote::TrafficTerm> prefill_traffic;
+    std::optional<MemoryNeeded::CandidateQuote::TrafficTerm> decode_traffic;
     bool operator==(const DrafterQuote&) const = default;
   };
   struct PleQuote {
@@ -425,16 +479,32 @@ class MemoryTable::Full : public MemoryTable {
     uint64_t disk_staging_pinned_bytes = 0;
     uint64_t disk_staging_pageable_bytes = 0;
     bool non_pageable_host = false;
-    std::optional<uint64_t> traffic_bytes;
+    std::optional<MemoryNeeded::CandidateQuote::TrafficTerm> prefill_link_traffic;
+    std::optional<MemoryNeeded::CandidateQuote::TrafficTerm> decode_link_traffic;
+    std::optional<MemoryNeeded::CandidateQuote::DiskReadTerm> prefill_disk_reads;
+    std::optional<MemoryNeeded::CandidateQuote::DiskReadTerm> decode_disk_reads;
     bool operator==(const PleQuote&) const = default;
   };
   // Candidate-parameterized backend: every query takes the actual candidate.
   // A nullopt return means unsupported or missing and refuses (never zero).
+  // target_capacity and seq_size are target-only (disjoint from MtpQuote,
+  // DrafterQuote, and PleQuote).
   struct Backend {
+    struct QsaTrafficProvenance {
+      MemoryNeeded::CandidateQuote::TrafficSource decode_source =
+          MemoryNeeded::CandidateQuote::TrafficSource::estimate;
+      MemoryNeeded::CandidateQuote::TrafficSource prefill_source =
+          MemoryNeeded::CandidateQuote::TrafficSource::estimate;
+      std::string decode_scope;
+      std::string prefill_scope;
+      bool operator==(const QsaTrafficProvenance&) const = default;
+    };
     std::function<std::optional<ResourceSnapshot>()> resource_snapshot;
     std::function<std::optional<std::vector<InterimQuoteRequest>>(const flyx_seq_layout&)> supported_candidates;
-    std::function<std::optional<flyx_load_estimate>(const InterimQuoteRequest&)> estimate_load;
+    std::function<std::optional<TargetCapacity>(const InterimQuoteRequest&)> target_capacity;
+    // Target-only session KV (disjoint from MtpQuote::session and DrafterQuote::session).
     std::function<std::optional<flyx_seq_size>(const InterimQuoteRequest&)> seq_size;
+    std::function<std::optional<QsaTrafficProvenance>(const InterimQuoteRequest&)> qsa_traffic_provenance;
     std::function<std::optional<uint64_t>(const InterimQuoteRequest&)> workspace_quote;
     std::function<std::optional<std::pair<std::optional<uint64_t>, std::optional<uint64_t>>>(
         const InterimQuoteRequest&)>
@@ -446,6 +516,15 @@ class MemoryTable::Full : public MemoryTable {
     std::function<std::optional<std::vector<double>>(int)> expert_cold_routes;
   };
   explicit Full(Backend backend) : backend_(std::move(backend)) {}
+  static std::optional<TargetCapacity> disjoint_from_load_estimate(
+      const flyx_load_estimate& est,
+      uint64_t mtp_device, uint64_t mtp_pinned, uint64_t mtp_pageable,
+      uint64_t active_drafter_device, uint64_t active_drafter_pinned, uint64_t active_drafter_pageable,
+      uint64_t ple_device, uint64_t ple_pinned, uint64_t ple_pageable,
+      std::string* refuse_reason = nullptr);
+  using MemoryTable::is_current;
+  bool refresh_epoch(std::string* refuse_reason = nullptr) const override;
+  bool is_current(const MemoryNeeded& quote) const;
   std::optional<MemoryNeeded> memory_needed(const InterimQuoteRequest& req,
                                             std::string* refuse_reason) const override;
   std::optional<MemoryNeeded> memory_needed_many(const std::vector<InterimQuoteRequest>& reqs,
@@ -455,16 +534,19 @@ class MemoryTable::Full : public MemoryTable {
     entries_ = std::move(entries);
     advance_epoch();
     last_snapshot_.reset();
+    last_active_drafters_.reset();
   }
   void set_shape(MemorySizeCalculator shape) {
     shape_ = std::move(shape);
     advance_epoch();
     last_snapshot_.reset();
+    last_active_drafters_.reset();
   }
   void set_demoted_drafters(std::vector<int> ids) {
     demoted_ = std::move(ids);
     advance_epoch();
     last_snapshot_.reset();
+    last_active_drafters_.reset();
   }
   const MemorySizeCalculator& shape() const { return shape_; }
   std::optional<std::string> check_matrix() const { return check_entries(entries_); }
@@ -482,6 +564,7 @@ class MemoryTable::Full : public MemoryTable {
   MemorySizeCalculator shape_;
   std::vector<int> demoted_;
   mutable std::optional<ResourceSnapshot> last_snapshot_;
+  mutable std::optional<std::vector<int>> last_active_drafters_;
 };
 
 int new_planner_prefill_cap(int backend_max_rows, int fit_ctx, int base_rows, int align_rows);
