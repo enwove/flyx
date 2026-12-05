@@ -273,7 +273,11 @@ Engine::~Engine() {
     }
     loan_.ws_lease.release();
     plans_.free(api_);
-    if (bm_) api_->close(bm_);
+    if (bm_) {
+      ++new_planner_load_attempt_;
+      new_planner_wall_quotes_.clear();
+      api_->close(bm_);
+    }
   }
 }
 
@@ -1746,13 +1750,19 @@ void Engine::measure_link_rate() {
 
 bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::string* err, int session_limit,
                        bool warn_deprecated, PlainLoad& plain_load, std::optional<ExpertArithmetic>* expert_fit) {
+  // Invalidate opt-in wall samples on every load attempt, retry, and reopen
+  // so no sample from a previous backend open can survive.
+  ++new_planner_load_attempt_;
+  new_planner_wall_quotes_.clear();
   // A model a failed load left open (its exits after the open: the session's bill, host memory, its size), which
   // load()'s retry without the joint fit comes back with: closed before this load opens another, else both would hold
   // the device and pinned memory, and this load's fit would count what the first holds.
   if (api_) {
     plans_.free(api_);
     if (bm_) {
-      api_->close(bm_);
+      ++new_planner_load_attempt_;
+      new_planner_wall_quotes_.clear();
+      ++new_planner_load_attempt_; new_planner_wall_quotes_.clear(); api_->close(bm_);
       bm_ = nullptr;
     }
     budget_ = plan::Budget{};
@@ -4430,7 +4440,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   auto tear_down = [&] {
     plans_.free(api_);
     if (bm_) {
-      api_->close(bm_);
+      ++new_planner_load_attempt_;
+      new_planner_wall_quotes_.clear();
+      ++new_planner_load_attempt_; new_planner_wall_quotes_.clear(); api_->close(bm_);
       bm_ = nullptr;
     }
     budget_ = plan::Budget{};
@@ -4698,6 +4710,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         file_reads = std::make_unique<LoadReads>(file_.mapped_files());
     }
     open_oo.file_reads = file_reads ? file_reads->abi() : nullptr;
+    ++new_planner_load_attempt_;
+    new_planner_wall_quotes_.clear();
     if (const int rc = api_->open(&model_->desc(), &open_oo, &bm_); rc != 0) {
       attempt_err = std::string("backend open: ") + api_->last_error();
       ok = false;
@@ -4724,7 +4738,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     }
     if (ok && plain_probe_experts && probe == Probe::none && guards_spec_experts() &&
         (!opened_expert_fit || !plain_probe_experts->matches(*opened_expert_fit))) {
-      api_->close(bm_);
+      ++new_planner_load_attempt_;
+      new_planner_wall_quotes_.clear();
+      ++new_planner_load_attempt_; new_planner_wall_quotes_.clear(); api_->close(bm_);
       bm_ = nullptr;
       if (restart_mapped(split_name(plain_probe_experts->experts) + ", whose arithmetic the retained placement changes"))
         continue;
@@ -4889,6 +4905,43 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
               samples[n_samples++] = dt;
             }
           }
+          // Timed scope captured BEFORE seq_free: timed layout per ABI 1723-1724,
+          // never budget_.layout after free. Cold path also at timing time.
+          flyx_seq_size timed_seq{};
+          bool have_timed_seq = false;
+          if (plan::use_new_planner() && api_->seq_size) {
+            const flyx_seq_layout timed_layout{r + FLYX_MAX_ROWS, r + FLYX_MAX_ROWS, FLYX_KV_READ_ALL, 0, 0, 0};
+            if (api_->seq_size(bm_, &timed_layout, &timed_seq) == 0) have_timed_seq = true;
+          }
+          plan::ColdExpertPath timed_path = plan::ColdExpertPath::gpu_reads_ram;
+          bool timed_cold_known = false;
+          if (plan::use_new_planner()) {
+            if (api_->plan_facts) {
+              flyx_plan_facts pf{};
+              if (api_->plan_facts(bm_, &pf) == 0) {
+                if (pf.path == plan::kMapped) {
+                  timed_path = plan::ColdExpertPath::gpu_reads_ram;
+                  timed_cold_known = true;
+                } else if (pf.path == plan::kHybrid) {
+                  timed_path = plan::ColdExpertPath::gpu_and_cpu;
+                  timed_cold_known = true;
+                } else if (pf.path == plan::kCpuPath) {
+                  timed_path = plan::ColdExpertPath::cpu;
+                  timed_cold_known = true;
+                }
+              }
+            }
+            if (!timed_cold_known && (now.cold_path == plan::kMapped || now.cold_path == plan::kHybrid ||
+                                      now.cold_path == plan::kCpuPath)) {
+              if (now.cold_path == plan::kMapped)
+                timed_path = plan::ColdExpertPath::gpu_reads_ram;
+              else if (now.cold_path == plan::kHybrid)
+                timed_path = plan::ColdExpertPath::gpu_and_cpu;
+              else
+                timed_path = plan::ColdExpertPath::cpu;
+              timed_cold_known = true;
+            }
+          }
           api_->seq_free(seq);
           // Measure persistent prefill-module VRAM delta only after seq_free() and minus tracked weights/workspace
           // growth so non-persistent sequence buffers cannot inflate measure_vram_paid_.
@@ -4920,26 +4973,20 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             // compute-only quote, and never discard the scoped wall sample.
             // Where wall = max(compute, link), wall minus estimated link can
             // report 0 with compute still running (defect 13.1). Record
-            // best_ms as a real scoped wall quote bound to this probe width
-            // and placement (temp_experts while lent, plus the probe's actual
-            // device positions, hosted copies, and switch); unquoted passes
-            // are refused instead of fabricated. Default path below is
-            // unchanged.
+            // best_ms as a real scoped wall quote with its timed identity
+            // captured before seq_free (temp_experts while lent, timed device
+            // positions, hosted copies, and switch); unquoted passes are
+            // refused instead of fabricated. Default path below is unchanged.
+            // (timed_seq, timed_path, timed_cold_known captured before free.)
             const int resolved_layers = resident_layers >= 0 ? resident_layers : now.dense_layers;
-            int probe_positions = 0, probe_hosted = 0, probe_switch = 0;
-            bool have_probe_seq = false;
-            if (api_->seq_size) {
-              flyx_seq_size probe_seq{};
-              if (api_->seq_size(bm_, &budget_.layout, &probe_seq) == 0) {
-                probe_positions = probe_seq.device_positions;
-                probe_hosted = probe_seq.copies;
-                probe_switch = probe_seq.strata_from;
-                have_probe_seq = true;
-              }
-            }
-            if (have_probe_seq) {
-              new_planner_wall_quotes_.push_back({r, best_ms, resolved_layers, temp_experts, probe_positions,
-                                                  probe_hosted, probe_switch, plan::PrefillOrder::pass_by_pass});
+            if (have_timed_seq && timed_cold_known) {
+              const std::string timed_id = plan::format_candidate_id(
+                  resolved_layers, temp_experts, timed_seq.device_positions, timed_seq.copies,
+                  timed_seq.strata_from, plan::PrefillOrder::pass_by_pass, timed_path, std::nullopt, r);
+              new_planner_wall_quotes_.push_back({new_planner_load_attempt_, r, best_ms, resolved_layers,
+                                                  temp_experts, timed_seq.device_positions, timed_seq.copies,
+                                                  timed_seq.strata_from, plan::PrefillOrder::pass_by_pass,
+                                                  timed_path, timed_id});
             }
             continue;
           }
@@ -5412,7 +5459,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             if (!ok) {
               plans_.free(api_);
               if (bm_) {
-                api_->close(bm_);
+                ++new_planner_load_attempt_; new_planner_wall_quotes_.clear(); api_->close(bm_);
                 bm_ = nullptr;
               }
               budget_ = plan::Budget{};
@@ -5483,7 +5530,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           }
           plans_.free(api_);
           if (bm_) {
-            api_->close(bm_);
+            ++new_planner_load_attempt_; new_planner_wall_quotes_.clear(); api_->close(bm_);
             bm_ = nullptr;
           }
           budget_ = plan::Budget{};
@@ -5542,7 +5589,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                            std::to_string(auto_prefill_chunk()) + " (a slower prompt)");
           plans_.free(api_);
           if (bm_) {
-            api_->close(bm_);
+            ++new_planner_load_attempt_; new_planner_wall_quotes_.clear(); api_->close(bm_);
             bm_ = nullptr;
           }
           budget_ = plan::Budget{};
@@ -5559,7 +5606,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           api_->seq_size(bm_, &budget_.layout, &sz) == 0 ? std::min(sz.strata_from, budget_.layout.max_ctx) : -1;
       plans_.free(api_);
       if (bm_) {
-        api_->close(bm_);
+        ++new_planner_load_attempt_; new_planner_wall_quotes_.clear(); api_->close(bm_);
         bm_ = nullptr;
       }
       budget_ = plan::Budget{};
@@ -5604,7 +5651,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       plain_loaded_cpu = plain_loaded >= 0 && opened_expert_fit && opened_expert_fit->cpu_arithmetic;
       plans_.free(api_);
       if (bm_) {
-        api_->close(bm_);
+        ++new_planner_load_attempt_; new_planner_wall_quotes_.clear(); api_->close(bm_);
         bm_ = nullptr;
       }
       budget_ = plan::Budget{};
@@ -5836,7 +5883,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     // Tear down partial GPU allocations before stepping down a tier and retrying.
     plans_.free(api_);
     if (bm_) {
-      api_->close(bm_);
+      ++new_planner_load_attempt_; new_planner_wall_quotes_.clear(); api_->close(bm_);
       bm_ = nullptr;
     }
     budget_ = plan::Budget{};
@@ -5961,7 +6008,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
            split_for_drafter(resident_experts);
     plans_.free(api_);
     if (bm_) {
-      api_->close(bm_);
+      ++new_planner_load_attempt_; new_planner_wall_quotes_.clear(); api_->close(bm_);
       bm_ = nullptr;
     }
     budget_ = plan::Budget{};
@@ -6225,10 +6272,10 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         if (api_->link_rate(&r) != 0 || !(r > 0)) return std::nullopt;
         return r;
       };
-      new_backend.workspace_quotes = [&]() -> std::optional<std::vector<plan::LedgerQuote::Workspace>> {
+      new_backend.workspace_quotes = [&]() -> std::optional<std::vector<plan::MemoryNeeded::Workspace>> {
         // Explicit quote only: the load's own workspace bill at its rows.
         if (prefill_chunk_ <= 0 || !budget_.workspace.bytes()) return std::nullopt;
-        return std::vector<plan::LedgerQuote::Workspace>{{prefill_chunk_, budget_.workspace.bytes()}};
+        return std::vector<plan::MemoryNeeded::Workspace>{{prefill_chunk_, budget_.workspace.bytes()}};
       };
       new_backend.plan_facts = [&]() -> std::optional<flyx_plan_facts> {
         if (!api_->plan_facts) return std::nullopt;
@@ -6346,22 +6393,19 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             if (!geometry_known) {
               if (opt_.verbose) log::info("flyx: new planner shadow: unavailable (no decode geometry)");
             } else {
-              // Scoped wall samples from the probe loop, bound to this quote's
-              // real candidate_id only where every axis matches.
+              // Scoped wall samples from the probe loop: emit each sample with
+              // its OWN timed candidate_id, only where the load attempt
+              // matches. Never relabel with qc.candidate_id; rank's exact
+              // matching naturally prices only where s.candidate_id equals
+              // the quoted candidate.
               for (const auto& s : new_planner_wall_quotes_) {
-                if (new_quote->candidates.empty()) continue;
-                const auto& qc = new_quote->candidates.front();
-                if (s.gpu_layers != qc.gpu_layers || s.gpu_experts_per_layer != qc.gpu_experts_per_layer ||
-                    s.device_positions != qc.device_positions || s.hosted_copies != qc.hosted_copies ||
-                    s.kv_full_precision_rows != qc.kv_full_precision_rows || s.order != qc.order ||
-                    s.rows != qc.rows_per_pass)
-                  continue;
+                if (s.load_attempt_id != new_planner_load_attempt_) continue;
                 plan::StartupMeasurements::Quote wq;
                 wq.rows = s.rows;
                 wq.ms = s.ms;
                 wq.kind = plan::StartupMeasurements::Kind::wall_end_to_end;
                 wq.scope = new_measured.scope;
-                wq.candidate_id = qc.candidate_id;
+                wq.candidate_id = s.candidate_id;
                 wq.pass_pos = 0;
                 wq.overlap_evidenced = false;
                 new_measured.quotes.push_back(wq);

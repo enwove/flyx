@@ -967,9 +967,11 @@ class Engine {
   int pass_compute_stale_dir_ = 0;
   // Opt-in shadow wall samples (FLYX_USE_NEW_PLANNER only): scoped
   // StartupMeasurements quotes recorded in the probe loop with their real
-  // rows and placement, fed into the shadow StartupMeasurements. Never a
+  // timed identity, fed into the shadow StartupMeasurements. Never a
   // compute substitute: wall samples price once and prove no coverage.
+  // Cleared on every retry and reopen via new_planner_load_attempt_.
   struct NewPlannerWallSample {
+    uint64_t load_attempt_id = 0;
     int rows = 0;
     double ms = 0;
     int gpu_layers = 0;
@@ -978,8 +980,11 @@ class Engine {
     int hosted_copies = 0;
     int kv_full_precision_rows = 0;
     plan::PrefillOrder order = plan::PrefillOrder::pass_by_pass;
+    plan::ColdExpertPath cold_path = plan::ColdExpertPath::gpu_reads_ram;
+    std::string candidate_id;
   };
   std::vector<NewPlannerWallSample> new_planner_wall_quotes_;
+  uint64_t new_planner_load_attempt_ = 0;
   double strata_spent_ms_ = 0;  // the load's time measuring AUTO's switch so far (flyx_strata_request::spent_ms)
   double lower_ms_ = 0, timed_ms_ = 0;      // the load's lowering and timing of the plans, over every pass
   uint64_t given_back_ = 0;                 // bytes the backend gave back at load (trim)
