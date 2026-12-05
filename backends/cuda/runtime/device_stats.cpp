@@ -29,7 +29,6 @@
 #endif
 
 #include <algorithm>
-#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -37,6 +36,7 @@
 #include <string>
 
 #include "backends/cuda/backend.h"
+#include "backends/cuda/runtime/commit_room.h"
 #include "core/interfaces/options.h"
 
 namespace flyx::cuda {
@@ -242,30 +242,17 @@ size_t gpu_process_memory() {
 uint64_t pinned_left(uint64_t budget, uint64_t usage) { return interfaces::pinned_left(budget, usage); }
 
 namespace {
-std::atomic<uint64_t> g_commit_room_for_test{0};  // testing only: 0 reads the system's figure
-
-// The machine's remaining commit (its commit limit less what is committed): the pages of a mapped cudaHostAlloc are
-// committed pages, and WDDM charges the process's device allocations to the commit too.  Windows lends a process its
-// share of the GPU's shared memory by DXGI (about half the RAM, this process's use alone counted); that lend says
-// nothing of what the rest of the machine has committed, and the driver refuses past the commit limit whatever the
-// lend says.  UINT64_MAX where the system does not say.
-uint64_t commit_room() {
-  const uint64_t forced = g_commit_room_for_test.load(std::memory_order_relaxed);
-  if (forced) return forced;
-#if defined(_WIN32)
-  MEMORYSTATUSEX m{};
-  m.dwLength = sizeof m;
-  if (GlobalMemoryStatusEx(&m)) return m.ullAvailPageFile;
-#endif
-  return UINT64_MAX;
+// Reachable commit room with the same pinned_left reserve as DXGI's lend, so commit stays for pageable K/V layers,
+// lazy checkpoints and other allocations. UINT64_MAX where no host commit cap applies.
+uint64_t commit_pinned_room() {
+  const uint64_t commit = commit_room();
+  return commit == UINT64_MAX ? UINT64_MAX : pinned_left(commit, 0);
 }
 }  // namespace
 
-void commit_room_for_test(uint64_t bytes) { g_commit_room_for_test.store(bytes, std::memory_order_relaxed); }
-
-// Remaining page-locked (WDDM non-local) host memory budget for this device, less a safety reserve so DWM, driver
-// pools and lazy checkpoints stay inside WDDM's 50% shared-memory cap, and within the machine's remaining commit:
-// what the driver will actually give.  UINT64_MAX where no WDDM cap applies.
+// Remaining page-locked host memory room for this device on Windows: the smaller of WDDM's non-local budget less this
+// process's usage and pinned_left's reserve, and the machine's reachable commit room (commit limit plus reachable
+// page-file growth, minus committed bytes) less the same reserve. UINT64_MAX where neither caps it.
 uint64_t host_pinned_budget() {
   uint64_t room = UINT64_MAX;
 #if defined(_WIN32)
@@ -279,7 +266,7 @@ uint64_t host_pinned_budget() {
       info.Budget > 0)
     room = pinned_left(uint64_t(info.Budget), uint64_t(info.CurrentUsage));
 #endif
-  return std::min(room, commit_room());
+  return std::min(room, commit_pinned_room());
 }
 
 int host_pinned(uint64_t* usage, uint64_t* cap) {
@@ -299,8 +286,9 @@ int host_pinned(uint64_t* usage, uint64_t* cap) {
   }
 #endif
   // The commit is shared with the rest of the machine: the most this process may still pin is what it holds plus the
-  // room the system has left (host_pinned_budget's figures), so *cap less *usage is that room.
-  const uint64_t commit = commit_room();
+  // room the system has left after pinned_left's reserve (host_pinned_budget's figures), so *cap less *usage is that
+  // room.
+  const uint64_t commit = commit_pinned_room();
   const uint64_t bounded = held > UINT64_MAX - commit ? UINT64_MAX : held + commit;
   most = std::min(most, bounded);
   *usage = held;

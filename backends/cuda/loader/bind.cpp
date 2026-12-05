@@ -2535,6 +2535,7 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
                   uint64_t total_vram, flyx_load_estimate* out) try {
   if (!desc || !out) return -1;
   *out = {};
+  if (opts && opts->verbose) set_commit_room_verbose(true);
   BackendOptions bo{};
   const size_t held_pinned = open_models_pinned();
   if (estimate_options(*desc, opts, &bo, held_pinned, free_vram) != 0) return -1;
