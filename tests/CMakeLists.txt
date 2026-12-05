@@ -234,9 +234,11 @@ flyx_add_unit_test(lookup_memory_test core/speculation/lookup_memory_test.cpp)
 flyx_add_unit_test(calibrate_test core/speculation/calibrate_test.cpp)
 flyx_add_unit_test(round_costs_test core/speculation/round_costs_test.cpp)
 flyx_add_unit_test(thinking_budget_test core/exec/thinking_budget_test.cpp)
+flyx_add_unit_test(plan_shadow_json_test core/exec/plan_shadow_json_test.cpp)
 flyx_add_unit_test(budget_test core/plan/budget_test.cpp)
 flyx_add_unit_test(plan_chooser_test core/plan/chooser_test.cpp)
 flyx_add_unit_test(joint_fit_test core/plan/joint_fit_test.cpp)
+flyx_add_unit_test(rank_candidates_test core/plan/rank_candidates_test.cpp)
 flyx_add_unit_test(request_plan_test core/plan/request_plan_test.cpp)
 flyx_add_unit_test(pass_width_test core/plan/pass_width_test.cpp)
 flyx_add_unit_test(load_fit_test core/plan/load_fit_test.cpp)
@@ -586,6 +588,8 @@ add_test(NAME round_costs_plausible COMMAND calibrate_test)
 add_test(NAME round_costs_learned COMMAND round_costs_test)
 # A reply's thinking counted, and closed by the format's marker once the budget is spent (no model).
 add_test(NAME thinking_budget COMMAND thinking_budget_test)
+# The shadow record's JSON omits P0's empty candidate fields and emits them when populated (no model, no GPU).
+add_test(NAME plan_shadow_json COMMAND plan_shadow_json_test)
 # The memory budget: a context the caller did not ask for shrinks to what fits (no model, no GPU).
 add_test(NAME memory_budget COMMAND budget_test)
 # The per-request plan chooser's cost model: candidates' rounds and whole requests on their own layouts (no model).
@@ -593,6 +597,9 @@ add_test(NAME plan_chooser COMMAND plan_chooser_test ${CMAKE_SOURCE_DIR}/tests/c
 # The load's joint fit of expert residency and the session's K/V: copies kept on the GPU where they save the rounds
 # more link bytes than the experts they displace (no model, no GPU).
 add_test(NAME joint_fit COMMAND joint_fit_test)
+# The 2D offload candidate selector's ranking (rows x residency, whole-session time, decode
+# bound, ties, degenerate inputs; no model, no GPU).
+add_test(NAME rank_candidates COMMAND rank_candidates_test)
 # A request's plan: a request priced on two plans by its prefill passes' and decode rounds' link bytes, and the rule
 # that moves to the faster one where it pays for the move (no model, no GPU).
 add_test(NAME request_plan COMMAND request_plan_test)

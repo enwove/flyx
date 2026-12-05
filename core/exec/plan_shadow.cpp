@@ -106,6 +106,50 @@ nlohmann::ordered_json forecast_json(const plan::Forecast& f) {
   return j;
 }
 
+nlohmann::ordered_json offload_candidate_json(const plan::OffloadCandidate& p) {
+  nlohmann::ordered_json j{{"candidate_id", p.candidate_id},
+                           {"gpu_layers", p.gpu_layers},
+                           {"gpu_experts_per_layer", p.gpu_experts_per_layer},
+                           {"rows_per_pass", p.rows_per_pass}};
+  // Totals are absent (null, never 0) where a pass lacked a wall or compute quote.
+  j["whole_ms"] = p.whole_ms ? nlohmann::ordered_json(*p.whole_ms) : nlohmann::ordered_json(nullptr);
+  j["prefill_ms"] = p.prefill_ms ? nlohmann::ordered_json(*p.prefill_ms) : nlohmann::ordered_json(nullptr);
+  j["decode_ms"] = p.decode_ms;
+  j["switch_ms"] = p.switch_ms;
+  j["link_bytes"] = p.link_bytes;
+  j["partial_link_ms"] = p.partial_link_ms;
+  j["covered"] = p.covered;
+  j["compute_quoted"] = p.compute_quoted;
+  j["workspace_quoted"] = p.workspace_quoted;
+  j["timing_looks_wrong"] = p.timing_looks_wrong;
+  return j;
+}
+
+nlohmann::ordered_json timing_anomaly_kind_json(plan::StartupMeasurements::Kind kind) {
+  using Kind = plan::StartupMeasurements::Kind;
+  switch (kind) {
+    case Kind::wall_end_to_end:
+      return "wall_end_to_end";
+    case Kind::compute_only:
+      return "compute_only";
+    case Kind::compute_lower_bound:
+      return "compute_lower_bound";
+  }
+  return "unknown";
+}
+
+nlohmann::ordered_json timing_anomaly_json(const plan::WiderIsSlower& a) {
+  nlohmann::ordered_json j{{"kind", timing_anomaly_kind_json(a.kind)},
+                                {"scope", a.scope},
+                                {"narrower_rows", a.narrower_rows},
+                                {"wider_rows", a.wider_rows},
+                                {"narrower_ms_per_row", a.narrower_ms_per_row},
+                                {"wider_ms_per_row", a.wider_ms_per_row}};
+  j["candidate_id"] = a.candidate_id;
+  j["pass_pos"] = a.pass_pos ? nlohmann::ordered_json(*a.pass_pos) : nlohmann::ordered_json(nullptr);
+  return j;
+}
+
 const char* access_path(int path) {
   // The Multi-GPU RFC's AccessPath names per owner: the mapped path and the hybrid read the GPU's bits over the link
   // (the hybrid an attribute of it); the CPU path computes them.
@@ -267,11 +311,11 @@ bool PlanShadow::init(const LoadState& s) {
             add(c);
           }
         }
-  // The loaded plan first: the incumbent.
+  // The loaded plan first: the current placement.
   const plan::Candidate inc = plan::loaded_candidate(in_);
   candidates_.erase(std::remove(candidates_.begin(), candidates_.end(), inc), candidates_.end());
   candidates_.insert(candidates_.begin(), inc);
-  incumbent_ = applied_ = 0;
+  current_ = applied_ = 0;
 
   // Each candidate's layout: the session account() would place on its room.  The room moves by what its path's load
   // takes beside the loaded path's (weights and the runtime a session needs, from the load's own estimator), by the
@@ -417,7 +461,7 @@ std::vector<plan::Layout> PlanShadow::session_layouts(const flyx_backend_api* ap
   std::map<std::array<int, 6>, flyx_seq_size> sizes;
   for (size_t i = 0; i < candidates_.size(); ++i) {
     const plan::Candidate& c = candidates_[i];
-    if (int(i) == incumbent_ || (c.prefill_path == loaded && !c.drafter_freed &&
+    if (int(i) == current_ || (c.prefill_path == loaded && !c.drafter_freed &&
                                  (c.pass_rows == chunk_ || c.lent_scratch))) {
       const bool refused = ls[i].refused;
       ls[i] = actual;
@@ -425,7 +469,7 @@ std::vector<plan::Layout> PlanShadow::session_layouts(const flyx_backend_api* ap
     } else if (ls[i].fits && actual.ctx < ls[i].ctx) {
       flyx_seq_layout short_layout = placements_[i];
       short_layout.max_ctx = actual.ctx;
-      // An alternate reload sized as STRATA to bypass the incumbent's pinned AUTO switch can end below its switch.
+      // An alternate reload sized as STRATA to bypass the current placement's pinned AUTO switch can end below its switch.
       if (short_layout.method == FLYX_KV_STRATA && ls[i].strata_from >= actual.ctx)
         short_layout.method = FLYX_KV_READ_ALL;
       const std::array<int, 6> key{short_layout.max_ctx, short_layout.device_positions, short_layout.method,
@@ -474,7 +518,7 @@ PlanShadow::Begin PlanShadow::begin(const flyx_backend_api* api, flyx_bmodel* bm
     const int expected = outputs > 0 ? outputs : int(std::lround(outputs_ewma_));
     b.at_start = plan::forecast(in_, basis_, shape_of(prompt_start, prompt_rows, expected), candidates_,
                                 request_layouts(b.layouts, prompt_start, prompt_rows, expected), &basis_layout_);
-    b.choice_at_start = plan::choose(&b.at_start, incumbent_);
+    b.choice_at_start = plan::choose(&b.at_start, current_);
   }
   return b;
 }
@@ -523,7 +567,7 @@ PlanRecord PlanShadow::end(const flyx_backend_api* api, flyx_bmodel* bm, const B
   if (api->plan_facts(bm, &f) != 0) return r;
   r.present = true;
   r.path_vector = {access_path(f.path)};
-  r.incumbent = incumbent_;
+  r.current = current_;
   r.inputs = in_;
   r.machine = f.machine;
   r.facts = f;
@@ -577,10 +621,10 @@ PlanRecord PlanShadow::end(const flyx_backend_api* api, flyx_bmodel* bm, const B
   if (b.choice_at_start >= 0) r.chosen_at_start = plan::candidate_name(b.at_start[size_t(b.choice_at_start)].plan);
   std::lock_guard lock(mu_);
   r.epoch = epoch_;
-  r.ran = plan::candidate_name(candidates_[size_t(applied_ >= 0 ? applied_ : incumbent_)]);
+  r.ran = plan::candidate_name(candidates_[size_t(applied_ >= 0 ? applied_ : current_)]);
   if (o.round_ms > 0) {
     basis_ = o;
-    basis_layout_ = b.layouts[size_t(incumbent_)];
+    basis_layout_ = b.layouts[size_t(current_)];
     rows_ = r.rows;
     tokens_per_round_ = o.tokens_per_round;
     r.gpu_ms = plan::gpu_ms_of(in_, o, basis_layout_);
@@ -620,20 +664,20 @@ PlanRecord PlanShadow::end(const flyx_backend_api* api, flyx_bmodel* bm, const B
       p.fits = lendable(basis_layout_, reach) + double(workspace_) >= p.memory_bytes;
       r.prompt_plans.push_back(p);
     }
-    r.choice = plan::choose(&r.matched, incumbent_);
+    r.choice = plan::choose(&r.matched, current_);
     if (r.choice >= 0) r.chosen = plan::candidate_name(r.matched[size_t(r.choice)].plan);
     // The drafter-free decision, as a diagnostic.
     std::vector<plan::Forecast> plain;
-    int plain_incumbent = -1;
+    int plain_current = -1;
     for (const plan::Forecast& fc : r.matched)
       if (!fc.plan.drafter) {
         if (fc.plan.decode_path == in_.loaded_path && fc.plan.prefill_path == in_.loaded_path &&
             fc.plan.pass_rows == in_.loaded_pass_rows && !fc.plan.drafter_freed && !fc.plan.lent_scratch &&
             fc.plan.rounds == in_.loaded_rounds)
-          plain_incumbent = int(plain.size());
+          plain_current = int(plain.size());
         plain.push_back(fc);
       }
-    const int pc = plan::choose(&plain, plain_incumbent);
+    const int pc = plan::choose(&plain, plain_current);
     if (pc >= 0) r.chosen_plain = plan::candidate_name(plain[size_t(pc)].plan);
   }
   outputs_ewma_ = outputs_ewma_ > 0 ? 0.8 * outputs_ewma_ + 0.2 * new_tokens : new_tokens;
@@ -656,7 +700,7 @@ std::string plan_record_text(const PlanRecord& r) {
                 r.live ? "live" : "shadow", static_cast<unsigned long long>(r.epoch), r.ran.c_str(), r.round_ms, r.tokens_per_round, r.cold_pairs,
                 r.gpu_ms, r.prompt_rows, r.passes, r.prefill_ms, r.chosen.empty() ? "-" : r.chosen.c_str());
   std::string s = buf;
-  // The incumbent's forecast beside the best of each decode path.
+  // The current placement's forecast beside the best of each decode path.
   auto row = [&](const plan::Forecast& f) {
     std::snprintf(buf, sizeof(buf), " | %s: %.2f ms/round %.2f ms/token, prompt %.0f, whole %.0f ms (hosted %d)",
                   plan::candidate_name(f.plan).c_str(), f.round_ms, f.ms_per_token, f.prefill_ms, f.whole_ms,
@@ -669,6 +713,28 @@ std::string plan_record_text(const PlanRecord& r) {
       if (f.feasible && !f.plan.lent_scratch && f.plan.decode_path == path && (!best || f.whole_ms < best->whole_ms))
         best = &f;
     if (best) row(*best);
+  }
+  // rank_candidates' top candidates (P0: recorded only, empty until P1 wires the load path).
+  for (const auto& p : r.top_candidates) {
+    if (p.whole_ms) {
+      std::snprintf(buf, sizeof(buf), " | candidate %s: whole %.0f ms (prefill %.0f, decode %.0f, switch %.0f)%s%s%s",
+                    p.candidate_id.c_str(), *p.whole_ms, p.prefill_ms ? *p.prefill_ms : 0.0, p.decode_ms, p.switch_ms,
+                    p.compute_quoted ? "" : " compute-unquoted", p.covered ? "" : " exposed-or-unknown",
+                    p.timing_looks_wrong ? " timing-looks-wrong" : "");
+    } else {
+      std::snprintf(buf, sizeof(buf), " | candidate %s: partial, link %.0f ms + decode %.0f + switch %.0f (compute unquoted)",
+                    p.candidate_id.c_str(), p.partial_link_ms, p.decode_ms, p.switch_ms);
+    }
+    s += buf;
+  }
+  if (!r.rejected_candidates.empty()) {
+    std::snprintf(buf, sizeof(buf), " | candidate refused %llu", static_cast<unsigned long long>(r.rejected_candidates.size()));
+    s += buf;
+  }
+  if (!r.wider_is_slower.empty()) {
+    std::snprintf(buf, sizeof(buf), " | candidate timing anomalies %llu",
+                  static_cast<unsigned long long>(r.wider_is_slower.size()));
+    s += buf;
   }
   return s;
 }
@@ -732,8 +798,27 @@ std::string plan_record_json(const PlanRecord& r, bool compact) {
     pp.push_back({{"path", plan::cold_path_name(p.path)}, {"order", p.order}, {"rows", p.rows},
                   {"prompt_ms", p.prompt_ms}, {"memory_bytes", p.memory_bytes}, {"fits", p.fits}});
   j["prompt_plans"] = pp;
+  // P0's selector fields stay out of the default record until they carry
+  // data: an empty top_candidates/rejected_candidates/wider_is_slower emits no key, so the default
+  // telemetry payload is unchanged while P1 has not wired the load path.
+  if (!r.top_candidates.empty()) {
+    nlohmann::ordered_json candidates = nlohmann::ordered_json::array();
+    for (const auto& p : r.top_candidates) candidates.push_back(offload_candidate_json(p));
+    j["top_candidates"] = candidates;
+  }
+  if (!r.rejected_candidates.empty()) {
+    nlohmann::ordered_json refusals = nlohmann::ordered_json::array();
+    for (const auto& f : r.rejected_candidates)
+      refusals.push_back({{"candidate_id", f.candidate_id}, {"reason", f.reason}});
+    j["rejected_candidates"] = refusals;
+  }
+  if (!r.wider_is_slower.empty()) {
+    nlohmann::ordered_json anomalies = nlohmann::ordered_json::array();
+    for (const auto& a : r.wider_is_slower) anomalies.push_back(timing_anomaly_json(a));
+    j["wider_is_slower"] = anomalies;
+  }
   if (compact) {
-    // The incumbent, the pick, and each decode path's fastest feasible candidate.
+    // The current placement, the pick, and each decode path's fastest feasible candidate.
     std::vector<plan::Forecast> some;
     auto add = [&](int i) {
       if (i >= 0 && size_t(i) < r.matched.size() &&
@@ -741,7 +826,7 @@ std::string plan_record_json(const PlanRecord& r, bool compact) {
               some.end())
         some.push_back(r.matched[size_t(i)]);
     };
-    add(r.incumbent);
+    add(r.current);
     add(r.choice);
     for (int path : {int(plan::kMapped), int(plan::kHybrid), int(plan::kCpuPath)}) {
       int best = -1;

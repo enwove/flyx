@@ -1,0 +1,1261 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// The 2D offload candidate selector's second cut (core/plan/rank_candidates.h): determinism,
+// strict cost ordering (no tie band, ties by stable candidate_id), the decode
+// bound (bytes/ms over tokens/s, with the ms->s factor), the legal rows grid
+// (multiples of lcm(align, base_rows), never below the base), wall priced
+// once, compute quoted serially unless its width carries overlap evidence,
+// directional switch bytes at their direction's measured rate (only an
+// explicit zero move skips pricing), no compute extrapolation, no guessed
+// inputs (missing means refused, never defaulted; measured zero host room
+// still fits zero need; decode geometry always passed explicitly), zero partial
+// candidates in ranked output (missing passes, empty scopes, and
+// lower-bound-only passes refuse with exact position and diagnostics), one
+// layer/KV scope per call, and per-kind timing-looks-wrong flags that never
+// change the order. Uses a small 8-expert candidate with no K/V so cold bytes
+// alone move the costs; all physics comes from the inputs, never hardcoded.
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "core/plan/rank_candidates.h"
+#include "tests/common/check.h"
+
+using namespace flyx;
+using flyx::test::check;
+
+namespace {
+
+plan::JointShape small_shape() {
+  plan::JointShape s;
+  s.moe_visits = 4;
+  s.topk = 2;
+  s.experts = 8;
+  s.expert_bytes = 1e6;
+  return s;
+}
+
+plan::LedgerQuote::Level level(int layers, int experts, uint64_t device_gb_x10, uint64_t host_gb_x10) {
+  plan::LedgerQuote::Level r;
+  r.gpu_layers = layers;
+  r.gpu_experts_per_layer = experts;
+  r.device_bytes = device_gb_x10 * 100000000ull;
+  r.host_bytes = host_gb_x10 * 100000000ull;
+  return r;
+}
+
+using Kind = plan::StartupMeasurements::Kind;
+
+// One timing entry on the call's scope (or the given scope): kind, width,
+// time, whether the transfer was shown able to run alongside compute, and
+// the full candidate identity (L/E/D/H/S/R) plus pass start position it was
+// measured for. Wall time and overlap credit need exact full identity: an
+// entry without them (or missing /R) never prices wall time and never grants
+// overlap.
+void quote(plan::StartupMeasurements& m, int rows, double ms, Kind kind, bool overlap = false,
+           const std::string& scope = "", const std::string& cid = "", std::optional<int> pos = std::nullopt) {
+  plan::StartupMeasurements::Quote q;
+  q.rows = rows;
+  q.ms = ms;
+  q.kind = kind;
+  q.scope = scope.empty() ? m.scope : scope;
+  q.candidate_id = cid;
+  q.pass_pos = pos;
+  q.overlap_evidenced = overlap;
+  m.quotes.push_back(q);
+}
+
+// Base inputs with an explicit workspace quote (possibly zero bytes) for
+// every grid row: missing rows are unknown, never silently zero. Every rate,
+// room, and geometry is explicit: nothing here relies on a default.
+plan::CandidateInputs base_inputs() {
+  plan::CandidateInputs in;
+  in.shape = small_shape();
+  // 4 levels, 8 to 0 experts at 1 layer; device grows 100 MB an expert.
+  in.ledger.levels = {level(1, 8, 108, 0), level(1, 7, 107, 1), level(1, 4, 104, 4), level(1, 0, 100, 8)};
+  in.ledger.free_vram = 12000000000ull;
+  in.ledger.host_budget = 10000000000ull;
+  in.workload.ctx = 4096;
+  in.workload.prompt_start = 0;
+  in.workload.prompt_rows = 1024;
+  in.workload.decode_tokens = 512;
+  in.workload.plain_decode = true;  // exact 1 token in 1 row, passed explicitly
+  in.measured.link.bytes_per_ms = 16e6;
+  in.measured.link.shrink.bytes_per_ms = 16e6;
+  in.measured.link.grow.bytes_per_ms = 16e6;
+  in.grid.align = 16;
+  in.grid.base_rows = 1024;
+  in.grid.max_rows = 1024;
+  for (int r : plan::candidate_row_grid(in)) in.ledger.workspace.push_back({r, 0});
+  return in;
+}
+
+// Re-quote the workspace for the input's own grid (the grid moves with the
+// base, the prompt and the cap).
+void reworkspace(plan::CandidateInputs& in) {
+  in.ledger.workspace.clear();
+  for (int r : plan::candidate_row_grid(in)) in.ledger.workspace.push_back({r, 0});
+}
+
+const plan::OffloadCandidate* find_rows(const std::vector<plan::OffloadCandidate>& v, int rows_per_pass) {
+  for (const auto& p : v)
+    if (p.rows_per_pass == rows_per_pass) return &p;
+  return nullptr;
+}
+const plan::OffloadCandidate* find_rows(const std::vector<plan::OffloadCandidate>&&, int) = delete;
+
+const plan::OffloadCandidate* find_experts(const std::vector<plan::OffloadCandidate>& v, int experts) {
+  for (const auto& p : v)
+    if (p.gpu_experts_per_layer == experts) return &p;
+  return nullptr;
+}
+const plan::OffloadCandidate* find_experts(const std::vector<plan::OffloadCandidate>&&, int) = delete;
+
+bool near(double a, double b, double eps = 1e-6) {
+  return std::fabs(a - b) <= eps * std::max(1.0, std::fabs(b));
+}
+
+// The minimum engaged whole_ms; candidates with disengaged totals do not move it.
+double min_whole(const std::vector<plan::OffloadCandidate>& v) {
+  double m = 0;
+  bool first = true;
+  for (const auto& p : v) {
+    if (!p.whole_ms) continue;
+    if (first || *p.whole_ms < m) {
+      m = *p.whole_ms;
+      first = false;
+    }
+  }
+  return m;
+}
+
+bool all_priced(const std::vector<plan::OffloadCandidate>& v) {
+  for (const auto& p : v)
+    if (!p.whole_ms || !p.compute_quoted) return false;
+  return !v.empty();
+}
+
+bool refused_with(const std::vector<plan::RejectedCandidate>& refused, const std::string& want) {
+  for (const auto& f : refused)
+    if (f.reason.find(want) != std::string::npos) return true;
+  return false;
+}
+
+}  // namespace
+
+int main() {
+  flyx::test::print_passes = true;
+
+  {  // Determinism: the same inputs rank the same, whatever the level order.
+    auto a = base_inputs(), b = base_inputs();
+    quote(a.measured, 1024, 60.0, Kind::compute_only);
+    quote(b.measured, 1024, 60.0, Kind::compute_only);
+    std::reverse(b.ledger.levels.begin(), b.ledger.levels.end());
+    const auto ra = plan::rank_candidates(a), rb = plan::rank_candidates(b);
+    check(!ra.empty() && ra == rb, "the same inputs rank the same in any level order");
+    check(plan::rank_candidates(a) == ra, "ranking twice gives the identical list");
+  }
+
+  {  // Rows grid: multiples of lcm(align, base_rows) within the cap, never below the base.
+    auto in = base_inputs();
+    quote(in.measured, 1024, 60.0, Kind::compute_only);
+    check(plan::candidate_row_grid(in) == std::vector<int>{1024}, "base 1024 and max 1024 admit the base width alone");
+    const auto ranked_in = plan::rank_candidates(in);
+    check(!ranked_in.empty(), "quoted base width ranks");
+    for (const auto& p : ranked_in) check(p.rows_per_pass == 1024, "every candidate's rows are the legal grid");
+    plan::CandidateInputs narrow = base_inputs();
+    narrow.grid.base_rows = 256;
+    narrow.grid.max_rows = 1024;
+    reworkspace(narrow);
+    check(plan::candidate_row_grid(narrow) == std::vector<int>({256, 512, 768, 1024}),
+          "base 256 admits its multiples up to the cap");
+    for (int r : plan::candidate_row_grid(narrow)) check(r % 256 == 0 && r % 16 == 0, "grid rows are lcm multiples");
+    plan::CandidateInputs tiny = base_inputs();
+    tiny.workload.prompt_rows = 100;
+    reworkspace(tiny);
+    quote(tiny.measured, 100, 10.0, Kind::compute_only);
+    const auto ranked_tiny = plan::rank_candidates(tiny);
+    check(!ranked_tiny.empty(), "short-only quoted prompt ranks at base width");
+    for (const auto& p : ranked_tiny) check(p.rows_per_pass == 1024, "the grid starts at the base, never below");
+  }
+
+  {  // Monotonicity: more VRAM never picks a worse whole time (fully priced).
+    auto tight = base_inputs(), roomy = base_inputs();
+    tight.ledger.free_vram = 10500000000ull;  // holds E<=4 plus session/workspace
+    roomy.ledger.free_vram = 12000000000ull;  // holds every level
+    quote(tight.measured, 1024, 60.0, Kind::compute_only);
+    quote(roomy.measured, 1024, 60.0, Kind::compute_only);
+    const auto rt = plan::rank_candidates(tight), rr = plan::rank_candidates(roomy);
+    check(all_priced(rt) && all_priced(rr), "both budgets rank fully priced candidates");
+    if (all_priced(rt) && all_priced(rr))
+      check(*rr.front().whole_ms <= *rt.front().whole_ms + 1e-9,
+            "more VRAM picks no worse whole time (" + std::to_string(*rr.front().whole_ms) + " vs " +
+                std::to_string(*rt.front().whole_ms) + " ms)");
+  }
+
+  {  // Decode hard bound, in units: rate is bytes/ms, target tok/s, so the
+    // round budget is 1000 * rate * tokens_per_round / target_tok_s bytes.
+    // At 16 GB/ms and 1 token/round, 4000 tok/s allows 4 MB a round: E8, E7
+    // and E4 (0, 1 and 4 MB) rank, E0 (8 MB) is refused.
+    auto in = base_inputs();
+    quote(in.measured, 1024, 60.0, Kind::compute_only);
+    in.workload.target_tok_s = 4000;
+    const auto tight = plan::rank_candidates(in);
+    check(!tight.empty() && tight.front().gpu_experts_per_layer == 8, "a tight decode bound keeps full residency");
+    check(find_experts(tight, 7) && find_experts(tight, 4), "E7 and E4 fit the 4 MB round budget");
+    check(!find_experts(tight, 0), "E0's 8 MB a round exceeds the 4 MB budget");
+    for (const auto& p : tight) check(p.gpu_experts_per_layer >= 4, "nothing below the decode bound ranks");
+    in.workload.target_tok_s = 1;  // loose: every level's rounds fit
+    const auto loose = plan::rank_candidates(in);
+    check(find_experts(loose, 0) && loose.size() > tight.size(), "a loose bound ranks the wider feasible set");
+  }
+
+  {  // Strict cost ordering, no band: a strictly cheaper candidate always
+    // wins, however small the margin (here 0.1%, inside the old 0.5% band).
+    // Width 512 costs 20.0, width 256 costs 2 x 10.01 = 20.02; the link is
+    // zero (no expert bytes) so compute alone decides.
+    plan::CandidateInputs in = base_inputs();
+    in.shape.expert_bytes = 0;
+    in.shape.topk = 0;
+    in.ledger.levels = {level(1, 0, 100, 8)};
+    in.grid.base_rows = 256;
+    in.grid.max_rows = 512;
+    in.workload.prompt_rows = 512;
+    in.workload.decode_tokens = 0;
+    reworkspace(in);
+    quote(in.measured, 256, 10.01, Kind::compute_only);
+    quote(in.measured, 512, 20.0, Kind::compute_only);
+    const auto ranked = plan::rank_candidates(in);
+    check(all_priced(ranked), "the margin fixture ranks fully priced candidates");
+    if (all_priced(ranked)) {
+      check(ranked.front().rows_per_pass == 512, "a 0.1% cheaper candidate wins: no tie band");
+      check(near(*ranked.front().whole_ms, 20.0) && near(*find_rows(ranked, 256)->whole_ms, 20.02),
+            "the margin is 0.1%, inside the old band");
+    }
+  }
+
+  {  // Exact ties sort by stable candidate_id: equal cost, most experts or
+    // not, the lexicographically smaller id ranks first.
+    plan::CandidateInputs in = base_inputs();
+    in.shape.expert_bytes = 0;
+    in.shape.topk = 0;
+    in.grid.base_rows = 256;
+    in.grid.max_rows = 512;
+    in.workload.prompt_rows = 512;
+    in.workload.decode_tokens = 0;
+    reworkspace(in);
+    quote(in.measured, 256, 10.0, Kind::compute_only);
+    quote(in.measured, 512, 20.0, Kind::compute_only);
+    const auto ranked = plan::rank_candidates(in);
+    check(all_priced(ranked), "the tie fixture ranks fully priced candidates");
+    if (all_priced(ranked)) {
+      check(find_rows(ranked, 256) && find_rows(ranked, 512), "both legal widths rank, so the tie is exercised");
+      for (size_t i = 1; i < ranked.size(); ++i)
+        check(*ranked[i - 1].whole_ms <= *ranked[i].whole_ms + 1e-9, "costs ascend without a band");
+      // Every point costs 20.0; candidate_ids ascend, so E0/R256 leads: the
+      // old fuller-then-narrower rule would have led with E8.
+      check(ranked.front().candidate_id == "L1/E0/D0/H0/S0/R256",
+            "equal costs sort by candidate_id, not residency (" + ranked.front().candidate_id + ")");
+      check(find_experts(ranked, 8) != nullptr, "the fullest level still ranks, on cost alone");
+    }
+  }
+
+  {  // One scope per call: several layer groups or K/V layouts are refused.
+    plan::CandidateInputs lay = base_inputs();
+    lay.ledger.levels = {level(1, 8, 108, 0), level(2, 8, 108, 0)};
+    std::vector<plan::RejectedCandidate> refused;
+    check(plan::rank_candidates(lay, &refused).empty(), "mixed layer groups do not rank against each other");
+    check(refused_with(refused, "scope"), "the refusal names the scope precondition");
+    plan::CandidateInputs kv = base_inputs();
+    kv.ledger.levels = {level(1, 8, 108, 0), level(1, 7, 107, 1)};
+    kv.ledger.levels[1].device_positions = 2048;
+    check(plan::rank_candidates(kv).empty(), "mixed K/V layouts do not rank against each other");
+  }
+
+  {  // Strictly cheapest wins with a move priced in: current placement at E0, E8
+    // pays its quoted pages both ways, E0 stays on its explicit zero move.
+    // No band can save the dearer candidate.
+    auto in = base_inputs();
+    in.ledger.levels = {level(1, 8, 108, 0), level(1, 0, 100, 8)};
+    in.ledger.levels[0].download_bytes = 800000000ull;
+    in.ledger.levels[0].upload_bytes = 800000000ull;
+    in.ledger.levels[1].download_bytes = 0;  // explicit zero move: staying prices nothing
+    in.ledger.levels[1].upload_bytes = 0;
+    in.workload.decode_tokens = 0;  // prefill + switch only, so the arithmetic is exact
+    quote(in.measured, 1024, 60.0, Kind::compute_only);
+    in.current.present = true;
+    in.current.gpu_layers = 1;
+    in.current.gpu_experts_per_layer = 0;
+    in.current.device_bytes = 100 * 100000000ull;
+    const auto ranked = plan::rank_candidates(in);
+    check(all_priced(ranked), "the move fixture ranks fully priced candidates");
+    if (all_priced(ranked)) {
+      check(near(*find_experts(ranked, 8)->whole_ms, 60.0 + 100.0),
+            "each quoted direction prices at its own rate (0.8 GB out + 0.8 GB in at 16 GB/s)");
+      check(near(*find_experts(ranked, 0)->whole_ms, 62.0), "the stayer pays compute plus link, no switch");
+      check(ranked.front().gpu_experts_per_layer == 0, "the strictly cheaper candidate wins with a move priced in");
+      check(near(*ranked.front().whole_ms, min_whole(ranked)), "the winner is the minimum whole_ms");
+    }
+    // The invariant holds across budgets, workloads and compute curves, on
+    // fully priced rankings only.
+    for (uint64_t vram : {10500000000ull, 12000000000ull}) {
+      for (int prompt : {1024, 2048}) {
+        auto w = base_inputs();
+        w.ledger.free_vram = vram;
+        w.workload.prompt_rows = prompt;
+        reworkspace(w);
+        quote(w.measured, 1024, 60.0, Kind::compute_only);
+        const auto rr = plan::rank_candidates(w);
+        if (all_priced(rr)) check(near(*rr.front().whole_ms, min_whole(rr)), "cheapest-first invariant holds");
+      }
+    }
+  }
+
+  {  // No extrapolation: grid rows outside the measured compute interval are refused.
+    auto in = base_inputs();
+    in.grid.base_rows = 256;
+    in.grid.max_rows = 1024;
+    quote(in.measured, 1024, 60.0, Kind::compute_only);  // quoted: 1024-row passes alone
+    reworkspace(in);
+    std::vector<plan::RejectedCandidate> refused;
+    const auto ranked = plan::rank_candidates(in, &refused);
+    check(!ranked.empty(), "the quoted width still ranks");
+    for (const auto& p : ranked) check(p.rows_per_pass == 1024, "unmeasured widths are refused, never link-only ranked");
+    check(refused_with(refused, "no timing evidence"),
+          "the refusals name the missing timing evidence");
+  }
+
+  {  // Missing is not zero: rows without a workspace quote are refused.
+    auto in = base_inputs();
+    in.grid.base_rows = 256;
+    in.grid.max_rows = 1024;
+    in.ledger.workspace.clear();
+    in.ledger.workspace.push_back({1024, 0});  // explicit zero quote for 1024 alone
+    quote(in.measured, 1024, 60.0, Kind::compute_only);
+    std::vector<plan::RejectedCandidate> refused;
+    const auto ranked = plan::rank_candidates(in, &refused);
+    for (const auto& p : ranked) check(p.rows_per_pass == 1024 && p.workspace_quoted, "only quoted rows rank");
+    check(!ranked.empty() && refused_with(refused, "no workspace quote"),
+          "unknown workspace is refused and named, never priced as 0");
+  }
+
+  {  // Overlap is per entry: without it a compute quote prices serial, with
+    // it a pass costs max(compute, link) and `covered` reports the fit.
+    auto overlap_inputs = [] {
+      auto in = base_inputs();
+      in.grid.base_rows = 256;
+      in.grid.max_rows = 256;  // the grid is {256} alone
+      in.ledger.levels = {level(1, 0, 100, 8)};  // all cold: 32 MB a 256-row pass, 2 ms
+      in.ledger.workspace.clear();
+      in.workload.prompt_rows = 256;
+      in.workload.decode_tokens = 0;
+      for (int r : plan::candidate_row_grid(in)) in.ledger.workspace.push_back({r, 0});
+      return in;
+    };
+    {
+      // (a) 1 ms compute + 2 ms link without overlap evidence: serial 3 ms.
+      auto in = overlap_inputs();
+      quote(in.measured, 256, 1.0, Kind::compute_only);
+      const auto ranked = plan::rank_candidates(in);
+      const auto* serial = find_rows(ranked, 256);
+      check(serial && serial->compute_quoted && serial->prefill_ms && near(*serial->prefill_ms, 3.0, 1e-3) &&
+                !serial->covered,
+            "1 ms compute + 2 ms link without overlap evidence prices 3 ms serial, coverage unknown");
+    }
+    {
+      // (b) 1 ms compute + 2 ms link with compute-only + overlap evidence:
+      // the pass costs the link, exposed.
+      auto in = overlap_inputs();
+      quote(in.measured, 256, 1.0, Kind::compute_only, true, "", "L1/E0/D0/H0/S0/R256", 0);
+      const auto ranked = plan::rank_candidates(in);
+      const auto* linky = find_rows(ranked, 256);
+      check(linky && linky->compute_quoted && linky->prefill_ms && near(*linky->prefill_ms, 2.0, 1e-3) &&
+                !linky->covered,
+            "1 ms compute + 2 ms link with overlap evidence costs the link, exposed");
+    }
+    {
+      // (c) 10 ms compute over 2 ms link with overlap evidence: covered.
+      auto in = overlap_inputs();
+      quote(in.measured, 256, 10.0, Kind::compute_only, true, "", "L1/E0/D0/H0/S0/R256", 0);
+      const auto ranked = plan::rank_candidates(in);
+      const auto* wide = find_rows(ranked, 256);
+      check(wide && wide->compute_quoted && wide->prefill_ms && near(*wide->prefill_ms, 10.0) && wide->covered,
+            "10 ms compute over 2 ms link with overlap evidence costs compute, covered, quoted");
+    }
+    {
+      // (f) A lower bound never ranks as a partial: it is refused with its
+      // pass position, row count, coverage status (proven vs unknown), and
+      // link subtotal diagnostic.
+      auto in = overlap_inputs();
+      quote(in.measured, 256, 5.0, Kind::compute_lower_bound, true, "", "L1/E0/D0/H0/S0/R256", 0);
+      std::vector<plan::RejectedCandidate> refused;
+      const auto ranked = plan::rank_candidates(in, &refused);
+      check(ranked.empty() && refused_with(refused, "compute lower bound only at position 0 (256 rows)") &&
+                refused_with(refused, "coverage proven") && refused_with(refused, "link subtotal 2.000 ms"),
+            "lower bound with overlap evidence is refused with coverage proven and link subtotal");
+      // Without overlap evidence, or with the bound below the link, coverage stays unknown in the refusal.
+      auto bare2 = overlap_inputs();
+      quote(bare2.measured, 256, 5.0, Kind::compute_lower_bound);
+      std::vector<plan::RejectedCandidate> bare_refused;
+      const auto ranked_noflag = plan::rank_candidates(bare2, &bare_refused);
+      check(ranked_noflag.empty() &&
+                refused_with(bare_refused, "compute lower bound only at position 0 (256 rows)") &&
+                refused_with(bare_refused, "coverage unknown"),
+            "lower bound without overlap evidence is refused with coverage unknown");
+      auto short2 = overlap_inputs();
+      quote(short2.measured, 256, 1.0, Kind::compute_lower_bound, true, "", "L1/E0/D0/H0/S0/R256", 0);
+      std::vector<plan::RejectedCandidate> short_refused;
+      const auto ranked_short = plan::rank_candidates(short2, &short_refused);
+      check(ranked_short.empty() &&
+                refused_with(short_refused, "compute lower bound only at position 0 (256 rows)") &&
+                refused_with(short_refused, "coverage unknown"),
+            "lower bound below the link is refused with coverage unknown");
+    }
+  }
+
+  {  // Wall prices once: a matching scoped wall quote is the pass's whole
+    // cost, never topped up with the transfer it already holds.
+    auto wall_inputs = [] {
+      auto in = base_inputs();
+      in.grid.base_rows = 256;
+      in.grid.max_rows = 256;
+      in.ledger.levels = {level(1, 0, 100, 8)};
+      in.ledger.workspace.clear();
+      in.workload.prompt_rows = 256;
+      in.workload.decode_tokens = 0;
+      for (int r : plan::candidate_row_grid(in)) in.ledger.workspace.push_back({r, 0});
+      return in;
+    };
+    {
+      // (d) Matching scoped wall: priced once.
+      auto in = wall_inputs();
+      quote(in.measured, 256, 10.0, Kind::wall_end_to_end, false, "", "L1/E0/D0/H0/S0/R256", 0);
+      const auto ranked = plan::rank_candidates(in);
+      const auto* wall = find_rows(ranked, 256);
+      check(wall && wall->compute_quoted && wall->prefill_ms && near(*wall->prefill_ms, 10.0, 1e-3) &&
+                !wall->covered,
+            "matching wall prices once: 10 ms, no top-up, coverage unknown");
+    }
+    {
+      // (e) A wall quote from another scope is invisible: zero valid quotes in
+      // scope, so the candidate is refused for missing timing evidence (no partial).
+      auto in = wall_inputs();
+      quote(in.measured, 256, 10.0, Kind::wall_end_to_end, false, "other-scope");
+      std::vector<plan::RejectedCandidate> refused;
+      const auto ranked = plan::rank_candidates(in, &refused);
+      check(ranked.empty() && refused_with(refused, "no timing evidence") &&
+                refused_with(refused, "position 0 (256 rows)") && refused_with(refused, "link subtotal 2.000 ms"),
+            "non-matching wall is not reused and empty scope refuses with position, rows, and link subtotal");
+    }
+  }
+
+  {  // Zero partial candidates in ranked: only fully priced candidates rank;
+    // unquoted tails and empty scopes refuse into rejected_candidates.
+    // Base 512, prompt 1000: 512 leaves a 488-row tail below [512,1024]
+    // (refused at position 512, 488 rows); 1024 covers the prompt in one pass (ranked).
+    auto in = base_inputs();
+    in.grid.base_rows = 512;
+    in.grid.max_rows = 1024;
+    in.ledger.levels = {level(1, 0, 100, 8)};
+    in.workload.prompt_rows = 1000;
+    reworkspace(in);
+    quote(in.measured, 512, 20.0, Kind::compute_only);
+    quote(in.measured, 1024, 40.0, Kind::compute_only);  // equal per row: no width anomaly here
+    std::vector<plan::RejectedCandidate> refused;
+    const auto ranked = plan::rank_candidates(in, &refused);
+    check(ranked.size() == 1 && all_priced(ranked), "only the fully priced candidate ranks (zero partials)");
+    if (ranked.size() == 1) {
+      check(ranked[0].rows_per_pass == 1024 && ranked[0].compute_quoted && ranked[0].whole_ms,
+            "the fully priced candidate orders first, totals engaged");
+    }
+    check(refused_with(refused, "no timing evidence at position 512 (488 rows)"),
+          "the tail-unquoted candidate is refused naming position 512 and 488 rows");
+    // Empty timing scope (zero quotes): refused with position, rows, and link subtotal.
+    auto bare = base_inputs();
+    bare.ledger.levels = {level(1, 0, 100, 8)};
+    bare.workload.prompt_rows = 256;
+    reworkspace(bare);
+    std::vector<plan::RejectedCandidate> bare_refused;
+    const auto bl = plan::rank_candidates(bare, &bare_refused);
+    check(bl.empty() && refused_with(bare_refused, "no timing evidence") &&
+              refused_with(bare_refused, "position 0 (256 rows)") &&
+              refused_with(bare_refused, "link subtotal 2.000 ms"),
+          "empty timing scope ranks nothing and refuses with position, rows, and link subtotal");
+  }
+
+  {  // A same-size exchange still moves data: the net device-byte change is
+    // zero, yet both directions price at their own measured rates.
+    auto in = base_inputs();
+    plan::LedgerQuote::Level swap = level(1, 7, 108, 0);  // same device bytes as the current placement's E8
+    swap.download_bytes = 500000000ull;
+    swap.upload_bytes = 500000000ull;
+    in.ledger.levels = {swap};
+    in.measured.link.shrink.bytes_per_ms = 8e6;
+    in.measured.link.grow.bytes_per_ms = 16e6;
+    in.workload.decode_tokens = 0;
+    quote(in.measured, 1024, 60.0, Kind::compute_only);
+    in.current.present = true;
+    in.current.gpu_layers = 1;
+    in.current.gpu_experts_per_layer = 8;
+    in.current.device_bytes = 108 * 100000000ull;
+    const auto ranked = plan::rank_candidates(in);
+    check(ranked.size() == 1, "the quoted exchange ranks");
+    if (!ranked.empty())
+      check(near(ranked[0].switch_ms, 500000000.0 / 8e6 + 500000000.0 / 16e6, 1e-9),
+            "zero net change still prices both directions (62.5 ms out + 31.25 ms in)");
+  }
+
+  {  // No guessed transitions: a move without quoted bytes, or with quoted
+    // bytes but no measured rate for a moving direction, is refused.
+    auto move_inputs = [] {
+      auto in = base_inputs();
+      plan::LedgerQuote::Level swap = level(1, 7, 108, 0);
+      swap.download_bytes = 500000000ull;
+      swap.upload_bytes = 500000000ull;
+      in.ledger.levels = {swap};
+      quote(in.measured, 1024, 60.0, Kind::compute_only);
+      in.current.present = true;
+      in.current.gpu_layers = 1;
+      in.current.gpu_experts_per_layer = 8;
+      in.current.device_bytes = 108 * 100000000ull;
+      return in;
+    };
+    {
+      auto in = move_inputs();
+      in.ledger.levels[0].download_bytes.reset();
+      std::vector<plan::RejectedCandidate> refused;
+      check(plan::rank_candidates(in, &refused).empty(), "a move without quoted bytes does not rank");
+      check(refused_with(refused, "no transition quote"), "the refusal names the missing transition quote");
+    }
+    {
+      auto in = move_inputs();
+      in.measured.link.grow.bytes_per_ms = 0;  // upload moves, but its rate is unmeasured
+      std::vector<plan::RejectedCandidate> refused;
+      check(plan::rank_candidates(in, &refused).empty(), "a move without its direction's rate does not rank");
+      check(refused_with(refused, "no measured page rate"), "the refusal names the missing directional rate");
+    }
+    {
+      // A quoted zero in a direction that moves nothing needs no rate: a
+      // pure download prices the shrink rate alone.
+      auto in = move_inputs();
+      in.ledger.levels[0].upload_bytes = 0;
+      in.measured.link.grow.bytes_per_ms = 0;
+      const auto ranked = plan::rank_candidates(in);
+      check(ranked.size() == 1 && near(ranked[0].switch_ms, 500000000.0 / 16e6, 1e-9),
+            "a quoted-zero direction moves nothing and needs no rate");
+    }
+  }
+
+  {  // No guessed link, room, or yield: missing inputs refuse, never default.
+    {
+      auto in = base_inputs();  // no link rate: not even the tightest candidate may price a transfer
+      in.measured.link.bytes_per_ms = 0;
+      std::vector<plan::RejectedCandidate> refused;
+      check(plan::rank_candidates(in, &refused).empty(), "no link rate ranks nothing");
+      check(refused_with(refused, "no measured link rate"), "the refusal names the missing link rate");
+    }
+    {
+      auto in = base_inputs();  // unknown host budget: room is unknown, never unbounded
+      in.ledger.host_budget.reset();
+      std::vector<plan::RejectedCandidate> refused;
+      check(plan::rank_candidates(in, &refused).empty(), "no host budget ranks nothing");
+      check(refused_with(refused, "no host budget quote"), "the refusal names the missing host budget");
+    }
+    {
+      // A measured zero budget is real (a cgroup limit): zero host need still fits.
+      auto in = base_inputs();
+      in.ledger.levels = {level(1, 8, 108, 0)};  // device bytes only, no host need
+      quote(in.measured, 1024, 60.0, Kind::compute_only);
+      in.ledger.host_budget = uint64_t{0};
+      check(!plan::rank_candidates(in).empty(), "a measured zero budget fits zero host need");
+    }
+    {
+      // A measured zero budget rejects host need: the E0 level needs 8 GB in host memory.
+      auto in = base_inputs();
+      in.ledger.levels = {level(1, 0, 100, 8)};
+      quote(in.measured, 1024, 60.0, Kind::compute_only);
+      in.ledger.host_budget = uint64_t{0};
+      check(plan::rank_candidates(in).empty(), "a measured zero budget rejects host need");
+    }
+    {
+      // Rows without yield refuse where decode runs.
+      auto in = base_inputs();
+      in.workload.plain_decode = false;
+      in.workload.decode_rows = 1;
+      in.workload.tokens_per_round.reset();
+      std::vector<plan::RejectedCandidate> refused;
+      check(plan::rank_candidates(in, &refused).empty(), "no yield ranks nothing where decode runs");
+      check(refused_with(refused, "no decode geometry quote"), "the refusal names the missing yield");
+    }
+    {
+      // Yield without rows refuses where decode runs.
+      auto in = base_inputs();
+      in.workload.plain_decode = false;
+      in.workload.decode_rows.reset();
+      in.workload.tokens_per_round = 1.0;
+      std::vector<plan::RejectedCandidate> refused;
+      check(plan::rank_candidates(in, &refused).empty(), "no decode rows ranks nothing where decode runs");
+      check(refused_with(refused, "no decode geometry quote"), "the refusal names the missing decode rows");
+    }
+    {
+      // Plain decode beside explicit geometry is contradictory.
+      auto in = base_inputs();
+      in.workload.decode_rows = 1;
+      std::vector<plan::RejectedCandidate> refused;
+      check(plan::rank_candidates(in, &refused).empty(), "plain decode beside explicit rows refuses");
+      check(refused_with(refused, "contradictory decode geometry"), "the refusal names the contradiction");
+    }
+    {
+      // Plain decode's 1 token in 1 row is explicit, never defaulted: the
+      // struct carries no 1/1 defaults, and omitted geometry refuses.
+      check(!plan::CandidateInputs{}.workload.plain_decode &&
+                !plan::CandidateInputs{}.workload.decode_rows &&
+                !plan::CandidateInputs{}.workload.tokens_per_round,
+            "decode geometry defaults to unset, never to plain decode");
+      auto explicit_in = base_inputs();
+      quote(explicit_in.measured, 1024, 60.0, Kind::compute_only);
+      const auto ranked = plan::rank_candidates(explicit_in);
+      check(!ranked.empty(), "explicit plain decode geometry ranks");
+      auto omitted = base_inputs();
+      quote(omitted.measured, 1024, 60.0, Kind::compute_only);
+      omitted.workload.plain_decode = false;
+      std::vector<plan::RejectedCandidate> refused;
+      check(plan::rank_candidates(omitted, &refused).empty(), "omitted geometry refuses where decode runs");
+      check(refused_with(refused, "no decode geometry quote"), "the refusal names the omitted geometry");
+      // And where no decode runs, the geometry is unused and unneeded (both
+      // with prompt_rows > 0 and with prompt_rows == 0 where no prefill runs).
+      auto idle = base_inputs();
+      quote(idle.measured, 1024, 60.0, Kind::compute_only);
+      idle.workload.decode_tokens = 0;
+      idle.workload.plain_decode = false;
+      check(!plan::rank_candidates(idle).empty(), "no decode needs no decode geometry");
+      auto decode_only = base_inputs();
+      decode_only.workload.prompt_rows = 0;
+      check(all_priced(plan::rank_candidates(decode_only)),
+            "prompt_rows == 0 runs zero prefill passes and ranks decode+switch without prefill quotes");
+    }
+  }
+
+  {  // Width anomaly: within one timing kind, a wider width slower per row
+    // than a narrower one is reported as a suspect measurement of that kind,
+    // its candidates are marked, and the order still follows cost alone (the
+    // wider width wins here on fewer passes: no retreat, no narrowing).
+    auto in = base_inputs();
+    in.grid.base_rows = 256;
+    in.grid.max_rows = 512;
+    in.ledger.levels = {level(1, 0, 100, 8)};  // 32 MB (2 ms) a pass whatever its width
+    in.workload.prompt_rows = 512;
+    in.workload.decode_tokens = 0;
+    reworkspace(in);
+    in.measured.scope = "test-passes";   // the input names its timing scope; anomalies echo it
+    quote(in.measured, 256, 10.0, Kind::compute_only);  // 0.0390625 ms/row
+    quote(in.measured, 512, 21.0, Kind::compute_only);  // 0.041015625 ms/row: slower a row, yet 23 ms < 24 ms a prompt
+    std::vector<plan::WiderIsSlower> anomalies;
+    const auto ranked = plan::rank_candidates(in, nullptr, &anomalies);
+    check(plan::StartupMeasurements{}.scope == "prefill_pass_compute", "the timing input names P0's scope by default");
+    check(anomalies.size() == 1, "the inversion is reported once");
+    if (anomalies.size() == 1) {
+      check(anomalies[0].kind == Kind::compute_only, "the anomaly names the quote kind that held it");
+      check(anomalies[0].scope == "test-passes", "the anomaly echoes the input's timing scope");
+      check(anomalies[0].narrower_rows == 256 && anomalies[0].wider_rows == 512,
+            "the anomaly names the offending widths");
+      check(near(anomalies[0].narrower_ms_per_row, 10.0 / 256) && near(anomalies[0].wider_ms_per_row, 21.0 / 512),
+            "the anomaly carries both per-row values");
+    }
+    check(ranked.size() == 2, "both widths still rank");
+    if (ranked.size() == 2) {
+      check(ranked[0].rows_per_pass == 512 && ranked[1].rows_per_pass == 256,
+            "the wider width still wins on cost: the flag never retreats");
+      check(ranked[0].timing_looks_wrong && ranked[1].timing_looks_wrong,
+            "candidates drawing compute from the suspect interval are marked");
+      check(!ranked[0].covered && !ranked[1].covered, "serial prices never claim coverage");
+    }
+    // A monotone curve reports nothing and marks nothing.
+    auto clean = base_inputs();
+    clean.grid.base_rows = 256;
+    clean.grid.max_rows = 512;
+    clean.ledger.levels = {level(1, 0, 100, 8)};
+    clean.workload.prompt_rows = 512;
+    clean.workload.decode_tokens = 0;
+    reworkspace(clean);
+    quote(clean.measured, 256, 10.0, Kind::compute_only);
+    quote(clean.measured, 512, 20.0, Kind::compute_only);  // equal per row: no anomaly
+    quote(clean.measured, 256, 12.0, Kind::wall_end_to_end, false, "", "L1/E0/D0/H0/S0/R256", 0);
+    quote(clean.measured, 512, 24.0, Kind::wall_end_to_end, false, "", "L1/E0/D0/H0/S0/R512", 0);  // equal per row: no anomaly either
+    std::vector<plan::WiderIsSlower> none;
+    const auto tidy = plan::rank_candidates(clean, nullptr, &none);
+    check(none.empty(), "a monotone curve reports no anomaly");
+    for (const auto& p : tidy) check(!p.timing_looks_wrong, "no anomaly marks no candidate");
+  }
+
+  {  // Kinds never compare across: a compute-only sample is a different
+    // quantity than a wall sample, so a narrow compute quote beside a wider
+    // wall quote (or the reverse) flags nothing.
+    auto mixed_inputs = [] {
+      auto in = base_inputs();
+      in.grid.base_rows = 256;
+      in.grid.max_rows = 512;
+      in.ledger.levels = {level(1, 0, 100, 8)};
+      in.workload.prompt_rows = 512;
+      in.workload.decode_tokens = 0;
+      reworkspace(in);
+      return in;
+    };
+    {
+      // Wall inverts, compute is monotone: exactly the wall anomaly.
+      auto in = mixed_inputs();
+      quote(in.measured, 256, 12.0, Kind::wall_end_to_end, false, "", "L1/E0/D0/H0/S0/R256", 0);
+      quote(in.measured, 512, 25.0, Kind::wall_end_to_end, false, "", "L1/E0/D0/H0/S0/R512", 0);  // slower a row
+      quote(in.measured, 256, 10.0, Kind::compute_only);
+      quote(in.measured, 512, 20.0, Kind::compute_only);
+      std::vector<plan::WiderIsSlower> anomalies;
+      const auto ranked = plan::rank_candidates(in, nullptr, &anomalies);
+      check(anomalies.size() == 1 && anomalies[0].kind == Kind::wall_end_to_end,
+            "a wall-only inversion reports one wall anomaly");
+      check(ranked.size() == 2 && ranked[0].timing_looks_wrong && ranked[1].timing_looks_wrong,
+            "full-width wall inversion marks both nominal wall-priced candidates");
+    }
+    {
+      // Compute inverts, wall is monotone: exactly the compute anomaly.
+      auto in = mixed_inputs();
+      quote(in.measured, 256, 12.0, Kind::wall_end_to_end, false, "", "L1/E0/D0/H0/S0/R256", 0);
+      quote(in.measured, 512, 24.0, Kind::wall_end_to_end, false, "", "L1/E0/D0/H0/S0/R512", 0);
+      quote(in.measured, 256, 10.0, Kind::compute_only);
+      quote(in.measured, 512, 21.0, Kind::compute_only);  // slower a row
+      std::vector<plan::WiderIsSlower> anomalies;
+      plan::rank_candidates(in, nullptr, &anomalies);
+      check(anomalies.size() == 1 && anomalies[0].kind == Kind::compute_only,
+            "a compute-only inversion reports one compute anomaly");
+    }
+    {
+      // One point a kind: no adjacency within either kind, no anomaly.
+      auto in = mixed_inputs();
+      quote(in.measured, 256, 10.0, Kind::compute_only);
+      quote(in.measured, 512, 21.0, Kind::wall_end_to_end, false, "", "L1/E0/D0/H0/S0/R512", 0);
+      std::vector<plan::WiderIsSlower> anomalies;
+      plan::rank_candidates(in, nullptr, &anomalies);
+      check(anomalies.empty(), "a narrow compute quote beside a wider wall quote never pairs across kinds");
+    }
+    {
+      // Different scopes never compare: inversions in another scope are invisible.
+      auto in = mixed_inputs();
+      in.measured.scope = "test-passes";
+      quote(in.measured, 256, 10.0, Kind::compute_only, false, "other-scope");
+      quote(in.measured, 512, 21.0, Kind::compute_only, false, "other-scope");  // inverted, elsewhere
+      std::vector<plan::WiderIsSlower> anomalies;
+      plan::rank_candidates(in, nullptr, &anomalies);
+      check(anomalies.empty(), "different-scope entries never compare and never flag");
+    }
+  }
+
+  {  // An equal-count, equal-bytes exchange with quoted bytes still moves
+    // them: equal counts and equal device bytes prove nothing, so both
+    // directions price at their measured rates.
+    auto exchange_inputs = [] {
+      auto in = base_inputs();
+      plan::LedgerQuote::Level same = level(1, 8, 108, 0);  // same counts and bytes as the current placement
+      in.ledger.levels = {same};
+      in.workload.decode_tokens = 0;
+      quote(in.measured, 1024, 60.0, Kind::compute_only);
+      in.current.present = true;
+      in.current.gpu_layers = 1;
+      in.current.gpu_experts_per_layer = 8;
+      in.current.device_bytes = 108 * 100000000ull;
+      return in;
+    };
+    {
+      // (a) Nonzero directional bytes with unverified identity price both ways.
+      auto in = exchange_inputs();
+      in.ledger.levels[0].download_bytes = 500000000ull;
+      in.ledger.levels[0].upload_bytes = 500000000ull;
+      const auto ranked = plan::rank_candidates(in);
+      check(ranked.size() == 1 && near(ranked[0].switch_ms, 500000000.0 / 16e6 * 2, 1e-9),
+            "equal counts and bytes with quoted bytes price both directions (100 ms switch)");
+    }
+    {
+      // (b) Omitted bytes with unverified identity refuse: unknown transition.
+      auto in = exchange_inputs();
+      std::vector<plan::RejectedCandidate> refused;
+      check(plan::rank_candidates(in, &refused).empty(), "omitted bytes with unverified identity refuse");
+      check(refused_with(refused, "no transition quote"), "the refusal names the unknown transition");
+    }
+    {
+      // (c) An explicit zero move skips pricing even with unverified identity.
+      auto in = exchange_inputs();
+      in.ledger.levels[0].download_bytes = 0;
+      in.ledger.levels[0].upload_bytes = 0;
+      const auto ranked = plan::rank_candidates(in);
+      check(ranked.size() == 1 && ranked[0].switch_ms == 0,
+            "an explicit zero move prices no switch (100 ms would prove movement)");
+    }
+    {
+      // (d) A verified identity match with no move prices nothing: no quotes needed.
+      auto in = exchange_inputs();
+      in.current.candidate_id = "L1/E8/D0/H0/S0/R1024";  // the candidate's id, verified out of band
+      const auto ranked = plan::rank_candidates(in);
+      check(ranked.size() == 1 && ranked[0].switch_ms == 0,
+            "a verified identity match with no move prices no switch");
+      // Verified identity with contradictory nonzero bytes still prices them.
+      auto moved = exchange_inputs();
+      moved.current.candidate_id = "L1/E8/D0/H0/S0/R1024";
+      moved.ledger.levels[0].download_bytes = 500000000ull;
+      moved.ledger.levels[0].upload_bytes = 500000000ull;
+      const auto priced = plan::rank_candidates(moved);
+      check(priced.size() == 1 && near(priced[0].switch_ms, 500000000.0 / 16e6 * 2, 1e-9),
+            "verified identity with contradictory bytes still prices both directions");
+    }
+  }
+
+  {  // Duplicate placements collapse by candidate_id to the cheapest quote.
+    auto in = base_inputs();
+    in.ledger.levels = {level(1, 8, 108, 0), level(1, 8, 108, 0)};
+    quote(in.measured, 1024, 60.0, Kind::compute_only);
+    const auto ranked = plan::rank_candidates(in);
+    check(ranked.size() == 1, "duplicate candidate_id collapses to one entry");
+    for (size_t i = 1; i < ranked.size(); ++i)
+      check(!(ranked[i].candidate_id == ranked[0].candidate_id), "no candidate_id ranks twice");
+  }
+
+  {  // Degenerate inputs rank nothing, deterministically.
+    check(plan::rank_candidates(plan::CandidateInputs{}).empty(), "default inputs rank nothing");
+    auto in = base_inputs();
+    in.ledger.levels.clear();
+    check(plan::rank_candidates(in).empty(), "no ledger levels rank nothing");
+    in = base_inputs();
+    in.grid.max_rows = 0;
+    check(plan::rank_candidates(in).empty(), "no pass cap ranks nothing");
+    in = base_inputs();
+    in.workload.ctx = 0;
+    check(plan::rank_candidates(in).empty(), "no context ranks nothing");
+    in = base_inputs();
+    in.ledger.free_vram = 1;  // nothing fits
+    check(plan::rank_candidates(in).empty(), "no feasible candidate ranks nothing");
+  }
+
+  {  // Switch price: with an current the move's quoted pages enter whole_ms.
+    auto in = base_inputs();
+    in.ledger.levels = {level(1, 8, 108, 0), level(1, 0, 100, 8)};
+    for (auto& l : in.ledger.levels) {
+      l.download_bytes = 0;  // staying or shrinking onto free room: priced per direction below
+      l.upload_bytes = 0;
+    }
+    quote(in.measured, 1024, 60.0, Kind::compute_only);
+    in.current.present = true;
+    in.current.gpu_layers = 1;
+    in.current.gpu_experts_per_layer = 8;
+    in.current.device_bytes = 108 * 100000000ull;
+    const auto ranked = plan::rank_candidates(in);
+    const auto* stay = find_rows(ranked, 1024);
+    check(stay && stay->switch_ms == 0, "staying on the current placement moves no pages");
+    // Leaving quotes only the download: 0.8 GB out at the shrink rate.
+    auto away = base_inputs();
+    away.ledger.levels = {level(1, 0, 100, 8)};
+    away.ledger.levels[0].download_bytes = 800000000ull;
+    away.ledger.levels[0].upload_bytes = 0;
+    quote(away.measured, 1024, 60.0, Kind::compute_only);
+    away.current = in.current;
+    const auto moved = plan::rank_candidates(away);
+    check(moved.size() == 1 && near(moved[0].switch_ms, 800000000.0 / 16e6, 1e-9),
+          "leaving the current prices its quoted pages in switch_ms");
+  }
+
+  {  // Wall binds to placement and position: two splits share the scope,
+    // only E8 carries a matching wall quote; E0 must not inherit it.
+    auto in = base_inputs();
+    in.ledger.levels = {level(1, 8, 108, 0), level(1, 0, 100, 8)};
+    in.workload.decode_tokens = 0;  // prefill only, so the arithmetic is exact
+    quote(in.measured, 1024, 60.0, Kind::compute_only);
+    quote(in.measured, 1024, 50.0, Kind::wall_end_to_end, false, "", "L1/E8/D0/H0/S0/R1024", 0);
+    const auto ranked = plan::rank_candidates(in);
+    const auto* e8 = find_experts(ranked, 8);
+    const auto* e0 = find_experts(ranked, 0);
+    check(e8 && e8->compute_quoted && e8->prefill_ms && near(*e8->prefill_ms, 50.0),
+          "the split with the matching wall quote prices it once");
+    check(e0 && e0->compute_quoted && e0->prefill_ms && near(*e0->prefill_ms, 62.0, 1e-3),
+          "the split without a wall quote prices compute plus link, never the other's wall");
+    if (e8 && e0) check(*e8->whole_ms < *e0->whole_ms, "wall-priced E8 wins on its own quote");
+  }
+
+  {  // No wall interpolation: wall quotes at 256 and 1024 rows never price a
+    // 512-row pass, even with exact placement and position.
+    plan::CandidateInputs in = base_inputs();
+    in.shape.expert_bytes = 0;
+    in.shape.topk = 0;  // zero link: compute alone decides
+    in.ledger.levels = {level(1, 0, 100, 8)};
+    in.grid.base_rows = 256;
+    in.grid.max_rows = 1024;
+    in.workload.prompt_rows = 512;
+    in.workload.decode_tokens = 0;
+    reworkspace(in);
+    quote(in.measured, 256, 1000.0, Kind::wall_end_to_end, false, "", "L1/E0/D0/H0/S0/R256", 0);
+    quote(in.measured, 1024, 4000.0, Kind::wall_end_to_end, false, "", "L1/E0/D0/H0/S0/R1024", 0);
+    quote(in.measured, 256, 10.0, Kind::compute_only);
+    quote(in.measured, 1024, 40.0, Kind::compute_only);
+    const auto ranked = plan::rank_candidates(in);
+    const auto* half = find_rows(ranked, 512);
+    check(half && half->compute_quoted && half->prefill_ms && near(*half->prefill_ms, 20.0),
+          "an unmeasured width interpolates compute but never wall (20 ms, not 2000 ms)");
+  }
+
+  {  // Pass position binds: a wall quote for pass_pos 0 never prices the
+    // pass at reused 8192, and overlap evidence elsewhere grants nothing.
+    auto in = base_inputs();
+    in.ledger.levels = {level(1, 0, 100, 8)};
+    in.grid.base_rows = 256;
+    in.grid.max_rows = 256;
+    in.ledger.workspace.clear();
+    in.workload.prompt_start = 8192;
+    in.workload.prompt_rows = 256;
+    in.workload.decode_tokens = 0;
+    for (int r : plan::candidate_row_grid(in)) in.ledger.workspace.push_back({r, 0});
+    quote(in.measured, 256, 10.0, Kind::wall_end_to_end, false, "", "L1/E0/D0/H0/S0/R256", 0);
+    quote(in.measured, 256, 60.0, Kind::compute_only);
+    const auto ranked = plan::rank_candidates(in);
+    const auto* at = find_rows(ranked, 256);
+    check(at && at->compute_quoted && at->prefill_ms && near(*at->prefill_ms, 62.0, 1e-3),
+          "a wall quote for another pass position is a miss: compute plus link prices");
+  }
+
+  {  // Same-sample overlap: two entries at one width never cross-borrow the
+    // flag; the first selected entry without evidence prices serial.
+    auto in = base_inputs();
+    in.ledger.levels = {level(1, 0, 100, 8)};  // all cold: 32 MB (2 ms) a 256-row pass
+    in.grid.base_rows = 256;
+    in.grid.max_rows = 256;
+    in.ledger.workspace.clear();
+    in.workload.prompt_rows = 256;
+    in.workload.decode_tokens = 0;
+    for (int r : plan::candidate_row_grid(in)) in.ledger.workspace.push_back({r, 0});
+    quote(in.measured, 256, 10.0, Kind::compute_only, false, "", "L1/E0/D0/H0/S0/R256", 0);
+    quote(in.measured, 256, 10.0, Kind::compute_only, true, "", "L1/E0/D0/H0/S0/R256", 0);
+    const auto ranked = plan::rank_candidates(in);
+    const auto* serial = find_rows(ranked, 256);
+    check(serial && serial->compute_quoted && serial->prefill_ms && near(*serial->prefill_ms, 12.0, 1e-3) &&
+              !serial->covered,
+          "overlap is not borrowed from an unselected same-width entry: 10 ms compute + 2 ms link serial");
+  }
+
+  {  // Lower bounds never flag: real compute improves 50 to 40 us/row while
+    // two lower bounds rise 10 to 30 us/row: zero WiderIsSlower pairs.
+    auto in = base_inputs();
+    in.shape.expert_bytes = 0;
+    in.shape.topk = 0;  // zero link keeps the arithmetic exact
+    in.ledger.levels = {level(1, 0, 100, 8)};
+    in.grid.base_rows = 256;
+    in.grid.max_rows = 512;
+    in.workload.prompt_rows = 512;
+    in.workload.decode_tokens = 0;
+    reworkspace(in);
+    quote(in.measured, 256, 12.8, Kind::compute_only);   // 50 us/row
+    quote(in.measured, 512, 20.48, Kind::compute_only);  // 40 us/row: improving
+    quote(in.measured, 256, 2.56, Kind::compute_lower_bound);   // 10 us/row
+    quote(in.measured, 512, 15.36, Kind::compute_lower_bound);  // 30 us/row: rising, still a bound
+    std::vector<plan::WiderIsSlower> anomalies;
+    const auto ranked = plan::rank_candidates(in, nullptr, &anomalies);
+    check(anomalies.empty(), "rising lower bounds beside improving compute flag nothing");
+    for (const auto& p : ranked) check(!p.timing_looks_wrong, "no bound ever marks a candidate");
+    // And bounds still work as coverage diagnostics in refused: bound-only
+    // quotes with exact identity and overlap report coverage proven in
+    // rejected_candidates without fabricating a total or entering ranked.
+    auto bare = base_inputs();
+    bare.shape.expert_bytes = 0;
+    bare.shape.topk = 0;
+    bare.ledger.levels = {level(1, 0, 100, 8)};
+    bare.grid.base_rows = 512;
+    bare.grid.max_rows = 512;
+    bare.workload.prompt_rows = 512;
+    bare.workload.decode_tokens = 0;
+    reworkspace(bare);
+    quote(bare.measured, 512, 15.36, Kind::compute_lower_bound, true, "", "L1/E0/D0/H0/S0/R512", 0);
+    std::vector<plan::RejectedCandidate> bare_refused;
+    const auto bl = plan::rank_candidates(bare, &bare_refused);
+    check(bl.empty() && refused_with(bare_refused, "compute lower bound only at position 0 (512 rows)") &&
+              refused_with(bare_refused, "coverage proven"),
+          "an identified bound with overlap evidence is refused with coverage proven and no ranked entry");
+  }
+
+  {  // Full candidate_id binding across /R256 and /R512 on a 600-row prompt:
+    // both candidates reach pass_pos 512 with an 88-row tail, yet a wall or
+    // overlap-evidenced quote bound to /R256 matches ONLY /R256 (and vice versa).
+    auto tail_inputs = [] {
+      auto in = base_inputs();
+      in.ledger.levels = {level(1, 0, 100, 8)};
+      in.grid.base_rows = 256;
+      in.grid.max_rows = 512;
+      in.workload.prompt_start = 0;
+      in.workload.prompt_rows = 600;
+      in.workload.decode_tokens = 0;
+      reworkspace(in);
+      return in;
+    };
+    {
+      // Wall quote bound to /R256 at (pos=512, rows=88) prices ONLY /R256;
+      // /R512 has no quote at (pos=512, rows=88) and is refused (never partial).
+      auto in = tail_inputs();
+      quote(in.measured, 256, 10.0, Kind::wall_end_to_end, false, "", "L1/E0/D0/H0/S0/R256", 0);
+      quote(in.measured, 256, 10.0, Kind::wall_end_to_end, false, "", "L1/E0/D0/H0/S0/R256", 256);
+      quote(in.measured, 88, 4.0, Kind::wall_end_to_end, false, "", "L1/E0/D0/H0/S0/R256", 512);
+      quote(in.measured, 512, 20.0, Kind::wall_end_to_end, false, "", "L1/E0/D0/H0/S0/R512", 0);
+      std::vector<plan::RejectedCandidate> refused;
+      const auto ranked = plan::rank_candidates(in, &refused);
+      const auto* r256 = find_rows(ranked, 256);
+      const auto* r512 = find_rows(ranked, 512);
+      check(r256 && r256->compute_quoted && r256->prefill_ms && near(*r256->prefill_ms, 24.0),
+            "600-row prompt: /R256 wall quote at pos 512 tail 88 prices /R256");
+      check(r512 == nullptr && refused_with(refused, "no timing evidence at position 512 (88 rows)"),
+            "600-row prompt: /R256 wall quote at pos 512 tail 88 does NOT match /R512 (refused)");
+    }
+    {
+      // Reverse: wall quote bound to /R512 at (pos=512, rows=88) prices ONLY /R512.
+      auto in = tail_inputs();
+      quote(in.measured, 256, 10.0, Kind::wall_end_to_end, false, "", "L1/E0/D0/H0/S0/R256", 0);
+      quote(in.measured, 256, 10.0, Kind::wall_end_to_end, false, "", "L1/E0/D0/H0/S0/R256", 256);
+      quote(in.measured, 512, 20.0, Kind::wall_end_to_end, false, "", "L1/E0/D0/H0/S0/R512", 0);
+      quote(in.measured, 88, 4.0, Kind::wall_end_to_end, false, "", "L1/E0/D0/H0/S0/R512", 512);
+      std::vector<plan::RejectedCandidate> refused;
+      const auto ranked = plan::rank_candidates(in, &refused);
+      const auto* r256 = find_rows(ranked, 256);
+      const auto* r512 = find_rows(ranked, 512);
+      check(r512 && r512->compute_quoted && r512->prefill_ms && near(*r512->prefill_ms, 24.0),
+            "600-row prompt: /R512 wall quote at pos 512 tail 88 prices /R512");
+      check(r256 == nullptr && refused_with(refused, "no timing evidence at position 512 (88 rows)"),
+            "600-row prompt: /R512 wall quote at pos 512 tail 88 does NOT match /R256 (refused)");
+    }
+    {
+      // Overlap-evidenced quote bound to /R256 at (pos=512, rows=88) grants
+      // overlap ONLY to /R256; /R512 with generic 88-row compute stays serial.
+      auto in = tail_inputs();
+      quote(in.measured, 256, 10.0, Kind::compute_only, true, "", "L1/E0/D0/H0/S0/R256", 0);
+      quote(in.measured, 256, 10.0, Kind::compute_only, true, "", "L1/E0/D0/H0/S0/R256", 256);
+      quote(in.measured, 88, 10.0, Kind::compute_only, true, "", "L1/E0/D0/H0/S0/R256", 512);
+      quote(in.measured, 512, 20.0, Kind::compute_only, true, "", "L1/E0/D0/H0/S0/R512", 0);
+      quote(in.measured, 88, 10.0, Kind::compute_only);  // generic fallback without overlap
+      const auto ranked = plan::rank_candidates(in);
+      const auto* r256 = find_rows(ranked, 256);
+      const auto* r512 = find_rows(ranked, 512);
+      check(r256 && r256->compute_quoted && r256->covered && r256->prefill_ms && near(*r256->prefill_ms, 30.0),
+            "600-row prompt: /R256 overlap quote at pos 512 tail 88 grants overlap ONLY to /R256");
+      check(r512 && r512->compute_quoted && !r512->covered && r512->prefill_ms && *r512->prefill_ms > 30.5,
+            "600-row prompt: /R512 does NOT inherit /R256 overlap at pos 512 tail 88 (prices serial)");
+    }
+    {
+      // Reverse overlap: bound to /R512 at (pos=512, rows=88) grants overlap ONLY to /R512.
+      auto in = tail_inputs();
+      quote(in.measured, 256, 10.0, Kind::compute_only, true, "", "L1/E0/D0/H0/S0/R256", 0);
+      quote(in.measured, 256, 10.0, Kind::compute_only, true, "", "L1/E0/D0/H0/S0/R256", 256);
+      quote(in.measured, 512, 20.0, Kind::compute_only, true, "", "L1/E0/D0/H0/S0/R512", 0);
+      quote(in.measured, 88, 10.0, Kind::compute_only, true, "", "L1/E0/D0/H0/S0/R512", 512);
+      quote(in.measured, 88, 10.0, Kind::compute_only);  // generic fallback without overlap
+      const auto ranked = plan::rank_candidates(in);
+      const auto* r256 = find_rows(ranked, 256);
+      const auto* r512 = find_rows(ranked, 512);
+      check(r512 && r512->compute_quoted && r512->covered && r512->prefill_ms && near(*r512->prefill_ms, 30.0),
+            "600-row prompt: /R512 overlap quote at pos 512 tail 88 grants overlap ONLY to /R512");
+      check(r256 && r256->compute_quoted && !r256->covered && r256->prefill_ms && *r256->prefill_ms > 30.5,
+            "600-row prompt: /R256 does NOT inherit /R512 overlap at pos 512 tail 88 (prices serial)");
+    }
+    {
+      // Stripped prefix (missing /R), empty candidate_id, or missing pass_pos
+      // remain misses for wall pricing and for overlap evidence.
+      auto wall_miss = tail_inputs();
+      wall_miss.workload.prompt_rows = 256;
+      wall_miss.grid.max_rows = 256;
+      reworkspace(wall_miss);
+      quote(wall_miss.measured, 256, 10.0, Kind::wall_end_to_end, false, "", "L1/E0/D0/H0/S0", 0);  // stripped /R
+      quote(wall_miss.measured, 256, 10.0, Kind::wall_end_to_end, false, "", "", 0);               // empty id
+      quote(wall_miss.measured, 256, 10.0, Kind::wall_end_to_end, false, "", "L1/E0/D0/H0/S0/R256", std::nullopt);
+      std::vector<plan::RejectedCandidate> refused;
+      const auto wall_ranked = plan::rank_candidates(wall_miss, &refused);
+      check(wall_ranked.empty() && refused_with(refused, "no timing evidence"),
+            "stripped prefix, empty candidate_id, and missing pass_pos remain misses for wall");
+
+      auto stripped_bound = wall_miss;
+      stripped_bound.measured.quotes.clear();
+      quote(stripped_bound.measured, 256, 10.0, Kind::compute_lower_bound, true, "", "L1/E0/D0/H0/S0", 0);
+      std::vector<plan::RejectedCandidate> sb_refused;
+      check(plan::rank_candidates(stripped_bound, &sb_refused).empty() &&
+                refused_with(sb_refused, "no timing evidence"),
+            "stripped prefix on bound quote is a miss");
+
+      for (const auto& [cid, pos] :
+           std::vector<std::pair<std::string, std::optional<int>>>{{"", 0}, {"L1/E0/D0/H0/S0/R256", std::nullopt}}) {
+        auto ov_miss = wall_miss;
+        ov_miss.measured.quotes.clear();
+        quote(ov_miss.measured, 256, 10.0, Kind::compute_lower_bound, true, "", cid, pos);
+        std::vector<plan::RejectedCandidate> ov_refused;
+        const auto r = plan::rank_candidates(ov_miss, &ov_refused);
+        check(r.empty() && refused_with(ov_refused, "coverage unknown"),
+              "empty candidate_id or missing pass_pos never grants overlap");
+      }
+    }
+  }
+
+  {  // Short tail under base width: 128-row prompt with base 256 and a valid
+    // full-candidate 128-row wall quote at pos 0 is accepted and priced cleanly
+    // (not refused for lacking a 256-row quote).
+    auto in = base_inputs();
+    in.ledger.levels = {level(1, 0, 100, 8)};
+    in.grid.base_rows = 256;
+    in.grid.max_rows = 512;
+    in.workload.prompt_start = 0;
+    in.workload.prompt_rows = 128;
+    in.workload.decode_tokens = 0;
+    reworkspace(in);
+    quote(in.measured, 128, 5.0, Kind::wall_end_to_end, false, "", "L1/E0/D0/H0/S0/R256", 0);
+    std::vector<plan::RejectedCandidate> refused;
+    const auto ranked = plan::rank_candidates(in, &refused);
+    check(ranked.size() == 1 && refused.empty(), "128-row prompt with base 256 and 128-row wall quote is not refused");
+    if (ranked.size() == 1) {
+      check(ranked[0].candidate_id == "L1/E0/D0/H0/S0/R256" && ranked[0].compute_quoted && ranked[0].prefill_ms &&
+                near(*ranked[0].prefill_ms, 5.0) && ranked[0].whole_ms && near(*ranked[0].whole_ms, 5.0),
+            "128-row prompt with base 256 prices the actual 128-row wall quote cleanly");
+    }
+    // Missing actual-pass quote (only 256-row quote exists when 128 runs) still refuses cleanly.
+    auto miss = in;
+    miss.measured.quotes.clear();
+    quote(miss.measured, 256, 10.0, Kind::wall_end_to_end, false, "", "L1/E0/D0/H0/S0/R256", 0);
+    std::vector<plan::RejectedCandidate> miss_refused;
+    const auto miss_ranked = plan::rank_candidates(miss, &miss_refused);
+    check(miss_ranked.empty() && refused_with(miss_refused, "no timing evidence at position 0 (128 rows)"),
+          "128-row prompt without a 128-row quote still refuses cleanly");
+  }
+
+  {  // Mixed full-pass + tail workloads & empty scope (zero partial candidates
+    // in ranked): every executed pass requires matching wall or compute_only
+    // evidence.
+    auto mixed_600 = [] {
+      auto in = base_inputs();
+      in.ledger.levels = {level(1, 0, 100, 8)};
+      in.grid.base_rows = 512;
+      in.grid.max_rows = 512;
+      in.workload.prompt_start = 0;
+      in.workload.prompt_rows = 600;
+      in.workload.decode_tokens = 0;
+      reworkspace(in);
+      return in;
+    };
+    {
+      // 600-row /R512 with ONLY a tail quote at (pos=512, rows=88) and no
+      // quote for (pos=0, rows=512): refused naming position 0 (512 rows).
+      auto in = mixed_600();
+      quote(in.measured, 88, 4.0, Kind::wall_end_to_end, false, "", "L1/E0/D0/H0/S0/R512", 512);
+      std::vector<plan::RejectedCandidate> refused;
+      const auto ranked = plan::rank_candidates(in, &refused);
+      check(ranked.empty() && refused_with(refused, "no timing evidence at position 0 (512 rows)"),
+            "600-row /R512 with only a tail quote refuses the unquoted 512-row full pass");
+    }
+    {
+      // 600-row /R512 with a valid wall quote at (pos=0, rows=512) and NO
+      // quote for the 88-row tail at (pos=512, rows=88): ranked is empty and
+      // rejected_candidates holds /R512 naming position 512 and 88 rows.
+      auto in = mixed_600();
+      quote(in.measured, 512, 20.0, Kind::wall_end_to_end, false, "", "L1/E0/D0/H0/S0/R512", 0);
+      std::vector<plan::RejectedCandidate> refused;
+      const auto ranked = plan::rank_candidates(in, &refused);
+      check(ranked.empty() && refused.size() == 1 && refused[0].candidate_id == "L1/E0/D0/H0/S0/R512" &&
+                refused_with(refused, "no timing evidence at position 512 (88 rows)"),
+            "600-row /R512 with quoted full pass and unquoted tail refuses naming position 512 and 88 rows");
+    }
+    {
+      // Same 600-row /R512 fixture with an empty timing scope (zero quotes):
+      // ranked is empty and rejected_candidates holds /R512 naming "no timing
+      // evidence", position 0, and 512 rows.
+      auto in = mixed_600();
+      std::vector<plan::RejectedCandidate> refused;
+      const auto ranked = plan::rank_candidates(in, &refused);
+      check(ranked.empty() && refused.size() == 1 && refused[0].candidate_id == "L1/E0/D0/H0/S0/R512" &&
+                refused_with(refused, "no timing evidence") && refused_with(refused, "position 0 (512 rows)"),
+            "600-row /R512 with empty timing scope refuses naming no timing evidence, position 0, and 512 rows");
+    }
+    {
+      // Bound on pass 0 and NO quote on tail pass 1: reports the missing pass
+      // ("no timing evidence at position 512 (88 rows)").
+      auto in = mixed_600();
+      quote(in.measured, 512, 20.0, Kind::compute_lower_bound, true, "", "L1/E0/D0/H0/S0/R512", 0);
+      std::vector<plan::RejectedCandidate> refused;
+      const auto ranked = plan::rank_candidates(in, &refused);
+      check(ranked.empty() && refused_with(refused, "no timing evidence at position 512 (88 rows)"),
+            "bound on pass 0 plus missing tail pass 1 reports the missing pass at position 512 (88 rows)");
+    }
+    {
+      // 1024-row /R512 with a valid wall quote only for (pos=0, rows=512) and
+      // none for (pos=512, rows=512): refused naming position 512 (512 rows).
+      auto in = mixed_600();
+      in.workload.prompt_rows = 1024;
+      reworkspace(in);
+      quote(in.measured, 512, 20.0, Kind::wall_end_to_end, false, "", "L1/E0/D0/H0/S0/R512", 0);
+      std::vector<plan::RejectedCandidate> refused;
+      const auto ranked = plan::rank_candidates(in, &refused);
+      check(ranked.empty() && refused_with(refused, "no timing evidence at position 512 (512 rows)"),
+            "1024-row /R512 missing quote on its second full pass refuses cleanly");
+    }
+  }
+
+  {  // Non-finite timings (NaN, +Inf, -Inf) are rejected everywhere across all
+    // quote kinds, even when another valid quote enables the scope: never
+    // clamped to 0, never granting coverage, never corrupting WiderIsSlower.
+    const double nan_v = std::numeric_limits<double>::quiet_NaN();
+    const double pinf_v = std::numeric_limits<double>::infinity();
+    const double ninf_v = -std::numeric_limits<double>::infinity();
+    for (const double bad_ms : {nan_v, pinf_v, ninf_v}) {
+      for (const Kind kind : {Kind::wall_end_to_end, Kind::compute_only, Kind::compute_lower_bound}) {
+        auto in = base_inputs();
+        in.ledger.levels = {level(1, 0, 100, 8)};
+        in.grid.base_rows = 256;
+        in.grid.max_rows = 512;
+        in.workload.prompt_rows = 512;
+        in.workload.decode_tokens = 0;
+        reworkspace(in);
+        // Enable scope with a valid quote on /R512, and place the bad quote on /R256.
+        quote(in.measured, 512, 20.0, Kind::wall_end_to_end, false, "", "L1/E0/D0/H0/S0/R512", 0);
+        quote(in.measured, 256, bad_ms, kind, true, "", "L1/E0/D0/H0/S0/R256", 0);
+        // Also pair with a valid 128-row quote at the same pass_pos=0 to verify WiderIsSlower ignores bad_ms.
+        quote(in.measured, 128, 5.0, kind, false, "", "L1/E0/D0/H0/S0/R256", 0);
+        std::vector<plan::RejectedCandidate> refused;
+        std::vector<plan::WiderIsSlower> anomalies;
+        const auto ranked = plan::rank_candidates(in, &refused, &anomalies);
+        check(anomalies.empty(), "non-finite quote never corrupts WiderIsSlower");
+        check(find_rows(ranked, 256) == nullptr && refused_with(refused, "no timing evidence"),
+              "non-finite quote is rejected cleanly and never becomes a zero-cost pass");
+        const auto* r512 = find_rows(ranked, 512);
+        check(r512 && r512->whole_ms && near(*r512->whole_ms, 20.0) && !r512->timing_looks_wrong,
+              "valid candidate still ranks cleanly beside non-finite quotes");
+      }
+    }
+    // Non-finite compute_lower_bound with overlap_evidenced alone never grants coverage.
+    for (const double bad_ms : {nan_v, pinf_v, ninf_v}) {
+      auto in = base_inputs();
+      in.ledger.levels = {level(1, 0, 100, 8)};
+      in.grid.base_rows = 256;
+      in.grid.max_rows = 256;
+      in.workload.prompt_rows = 256;
+      in.workload.decode_tokens = 0;
+      reworkspace(in);
+      quote(in.measured, 256, bad_ms, Kind::compute_lower_bound, true, "", "L1/E0/D0/H0/S0/R256", 0);
+      std::vector<plan::RejectedCandidate> refused;
+      std::vector<plan::WiderIsSlower> anomalies;
+      const auto ranked = plan::rank_candidates(in, &refused, &anomalies);
+      check(anomalies.empty(), "alone non-finite bound emits no anomaly");
+      check(ranked.empty() && refused_with(refused, "no timing evidence"),
+            "non-finite bound never grants coverage, never prices 0, and is refused");
+    }
+    // Non-finite link rate, target_tok_s, and tokens_per_round refuse cleanly.
+    for (const double bad_rate : {nan_v, pinf_v, ninf_v}) {
+      auto bad_link = base_inputs();
+      bad_link.measured.link.bytes_per_ms = bad_rate;
+      check(plan::rank_candidates(bad_link).empty(), "non-finite link bytes_per_ms refuses cleanly");
+      auto bad_target = base_inputs();
+      bad_target.workload.target_tok_s = bad_rate;
+      check(plan::rank_candidates(bad_target).empty(), "non-finite target_tok_s refuses cleanly");
+      auto bad_tpr = base_inputs();
+      bad_tpr.workload.plain_decode = false;
+      bad_tpr.workload.decode_rows = 1;
+      bad_tpr.workload.tokens_per_round = bad_rate;
+      check(plan::rank_candidates(bad_tpr).empty(), "non-finite tokens_per_round refuses cleanly");
+    }
+  }
+
+  return flyx::test::finish("rank_candidates_test");
+}
