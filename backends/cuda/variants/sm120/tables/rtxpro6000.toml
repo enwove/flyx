@@ -24,6 +24,12 @@ inherit = "rtx5090"
 # 428.3 from the page's start; at 7 drafts 412.5 and 412.5.  The L40S, H100 and A100 ran these shapes as fast or
 # faster from the page's start as from 2 to 96 KiB on (their tables say none).
 nvfp4_planes_kib = 192
+# wide=auto's wide rounds (rounds of several sessions up to 64 rows, wide lookup rounds) for bf16 projections too, where
+# 24 GB stay free past the weights: Qwen3.8-27B BF16 with EAGLE-4, eight requests at a time at T = 0 (flyx serve
+# --sessions 8, docs/benchmarks.md section 3's requests; 2026-12-03, driver 620.70.06, two rounds in one container):
+# 627.0 and 629.1 tok/s with them, 324.2 and 320.7 with wide=0 (batches of 16 rows), every reply the same.  What they
+# cost each session and the model in memory: docs/server.md's `wide`.
+wide_bf16 = true
 
 [[gemm]]  # qwen3-8b attention q|k|v
 format = "bf16"

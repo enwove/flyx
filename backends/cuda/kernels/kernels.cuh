@@ -650,6 +650,9 @@ bool gemm_tuning_compiled_for(int tuning, int cc);
 // Whether kernels launch as programmatic dependents on the GPU of this table unless the options say.
 bool gemm_tuning_pdl(int tuning);
 int gemm_tuning_expert_prefill(int tuning);
+// Whether wide=auto takes wide rounds on this table's GPU where every projection is NVFP4 or bf16, not only NVFP4
+// (its wide_bf16; false without a table, and for a table that inherits one that says).
+bool gemm_tuning_wide_bf16(int tuning);
 // The most columns of a shape the table (and those it inherits) runs in a split 1..16-row configuration: the
 // columns a scratch holds the chunks' sums of (scratch_bytes); 0: none, and with no table.
 int gemm_split_columns(int tuning);

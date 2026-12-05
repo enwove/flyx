@@ -3712,11 +3712,22 @@ void graph_room_hosted() {
 
 // estimate_load() wide_rows sizing (settle_rows on its shape model, each stack held as lin_stack holds it, in the form
 // of most of its weights): explicit free_vram honors the 24 GB post-weight threshold across 16/24/32/80 GB budgets
-// where every projection is NVFP4 or bf16 (an NVFP4 MLP, a bf16 one, and attention stacks of two formats held in the
-// majority's: NVFP4 or bf16 q beside Q8_0 k and v), and gives 16 rows at every budget where a stack is held as packed
-// blocks (Q8_0 q beside bf16 k and v) and where bf16 GEMMs run beside hyper-connections (parts3_model: an NVFP4 MLP
-// there still reads its weights once); free_vram == 0 (unknown) mirrors open_model()'s live GPU memory minus weights.
+// where every projection is NVFP4 (an NVFP4 MLP, NVFP4 q beside Q8_0 k and v held as NVFP4, an NVFP4 MLP beside
+// hyper-connections) under any table, and where every projection is NVFP4 or bf16 (a bf16 MLP, bf16 q beside Q8_0 k
+// and v held as bf16) only under a table that says wide_bf16 (the RTX PRO 6000 Server Edition's alone): the device's
+// own, and none (tuning=defaults); 16 rows at every budget where a stack is held as packed blocks (Q8_0 q beside bf16
+// k and v) and where bf16 GEMMs run beside hyper-connections (parts3_model); free_vram == 0 (unknown) mirrors
+// open_model()'s live GPU memory minus weights.
 void estimate_load_wide_rows() {
+  require(gemm_tuning_wide_bf16(gemm_tuning_named("rtxpro6000")) &&
+              !gemm_tuning_wide_bf16(gemm_tuning_named("rtxpro6000ws")) &&
+              !gemm_tuning_wide_bf16(gemm_tuning_named("h100sxm")) && !gemm_tuning_wide_bf16(-1),
+          "wide_bf16: the RTX PRO 6000 Server Edition's table alone (not the Workstation Edition's, which inherits "
+          "it)");
+  BackendOptions own;
+  std::string own_why;
+  require(resolve_tuning(&own, &own_why), ("the device's own table: " + own_why).c_str());
+  const bool own_wide = gemm_tuning_wide_bf16(own.kernels.tuning);
   constexpr int H = 2048, I = 8192, V = 1024, kKv = 2, kHd = 128;  // attention: 16 heads of 128 over 2 KV heads
   // Weights 0..5: an NVFP4, a bf16 and a Q8_0 [H, H] (q, o and the MLPs'), then the same three of k and v's [256, H];
   // the NVFP4 ones with their scales.
@@ -3778,42 +3789,55 @@ void estimate_load_wide_rows() {
     return d;
   };
   constexpr uint64_t k24GB = uint64_t(24) * 1000000000;
-  // The estimate's rows under wide=auto at every budget: the wide=1 estimate's session where it reads every projection
-  // once and 24 GB stay free past the weights, else wide=0's.
-  auto check_rows = [&](const flyx_model_desc& desc, bool read_once, const std::string& what) {
-    flyx_open_options opts{};
-    opts.max_ctx = 4096;
-    opts.options = "wide=0";
-    flyx_load_estimate narrow{};
-    require(estimate_load(&desc, &opts, 0, 0, &narrow) == 0 && narrow.session_bytes > 0,
-            (what + ": wide=0 estimate sizes narrow session").c_str());
-    opts.options = "wide=1";
-    flyx_load_estimate wide{};
-    require(estimate_load(&desc, &opts, 0, 0, &wide) == 0 && wide.session_bytes > narrow.session_bytes,
-            (what + ": wide=1 estimate sizes wider session than wide=0").c_str());
-    opts.options = "";
-    for (uint64_t tight : {uint64_t(1), uint64_t(16) * 1000000000, k24GB}) {
-      flyx_load_estimate est{};
-      require(estimate_load(&desc, &opts, tight, tight, &est) == 0 && est.session_bytes == narrow.session_bytes,
-              (what + ": explicit free_vram leaving < 24 GB after weights picks narrow wide_rows").c_str());
+  // What a stack reads once at 17..64 rows: every projection NVFP4, NVFP4 or bf16, or neither.
+  enum class Once { kFp4, kBf16, kNone };
+  // The estimate's rows under wide=auto at every budget, with the device's own table and with none: the wide=1
+  // estimate's session where 24 GB stay free past the weights and the stack reads every projection once as NVFP4, or
+  // as NVFP4 or bf16 under a table that says wide_bf16; else wide=0's (each under the same table).  Returns the
+  // device's own table's wide=0 and wide=1 estimates.
+  auto check_rows = [&](const flyx_model_desc& desc, Once once, const std::string& what) {
+    std::pair<flyx_load_estimate, flyx_load_estimate> own_rows{};
+    for (const bool table : {true, false}) {
+      const std::string tuning = table ? "" : "tuning=defaults";
+      const std::string under = what + (table ? " (the device's own table)" : " (no table)");
+      const std::string narrow_opts = "wide=0" + (table ? "" : "," + tuning);
+      const std::string wide_opts = "wide=1" + (table ? "" : "," + tuning);
+      flyx_open_options opts{};
+      opts.max_ctx = 4096;
+      opts.options = narrow_opts.c_str();
+      flyx_load_estimate narrow{};
+      require(estimate_load(&desc, &opts, 0, 0, &narrow) == 0 && narrow.session_bytes > 0,
+              (under + ": wide=0 estimate sizes narrow session").c_str());
+      opts.options = wide_opts.c_str();
+      flyx_load_estimate wide{};
+      require(estimate_load(&desc, &opts, 0, 0, &wide) == 0 && wide.session_bytes > narrow.session_bytes,
+              (under + ": wide=1 estimate sizes wider session than wide=0").c_str());
+      if (table) own_rows = {narrow, wide};
+      opts.options = tuning.c_str();
+      for (uint64_t tight : {uint64_t(1), uint64_t(16) * 1000000000, k24GB}) {
+        flyx_load_estimate est{};
+        require(estimate_load(&desc, &opts, tight, tight, &est) == 0 && est.session_bytes == narrow.session_bytes,
+                (under + ": explicit free_vram leaving < 24 GB after weights picks narrow wide_rows").c_str());
+      }
+      const bool takes = once == Once::kFp4 || (once == Once::kBf16 && table && own_wide);
+      for (uint64_t roomy : {k24GB + narrow.weights_bytes, uint64_t(32) * 1000000000, uint64_t(80) * 1000000000}) {
+        flyx_load_estimate est{};
+        require(estimate_load(&desc, &opts, roomy, roomy, &est) == 0 &&
+                    est.session_bytes == (takes ? wide : narrow).session_bytes,
+                (under + (takes ? ": explicit free_vram leaving >= 24 GB after weights picks wide wide_rows"
+                                : ": explicit free_vram leaving >= 24 GB after weights keeps narrow wide_rows"))
+                    .c_str());
+      }
     }
-    for (uint64_t roomy : {k24GB + narrow.weights_bytes, uint64_t(32) * 1000000000, uint64_t(80) * 1000000000}) {
-      flyx_load_estimate est{};
-      require(estimate_load(&desc, &opts, roomy, roomy, &est) == 0 &&
-                  est.session_bytes == (read_once ? wide : narrow).session_bytes,
-              (what + (read_once ? ": explicit free_vram leaving >= 24 GB after weights picks wide wide_rows"
-                                 : ": explicit free_vram leaving >= 24 GB after weights keeps narrow wide_rows"))
-                  .c_str());
-    }
-    return std::pair{narrow, wide};
+    return own_rows;
   };
   const std::vector<flyx_block> nvfp4_mlp = {mlp(kFp4)};
   const flyx_model_desc desc = desc_of(nvfp4_mlp);
-  const auto [narrow, wide] = check_rows(desc, true, "NVFP4 MLP");
-  check_rows(desc_of({mlp(kBf16)}), true, "bf16 MLP");
-  check_rows(desc_of({attn(kFp4, kQ8, kFp4)}), true, "NVFP4 q beside Q8_0 k and v (held as NVFP4)");
-  check_rows(desc_of({attn(kBf16, kQ8, kBf16)}), true, "bf16 q beside Q8_0 k and v (held as bf16)");
-  check_rows(desc_of({attn(kQ8, kBf16, kBf16)}), false, "Q8_0 q beside bf16 k and v (held as packed blocks)");
+  const auto [narrow, wide] = check_rows(desc, Once::kFp4, "NVFP4 MLP");
+  check_rows(desc_of({mlp(kBf16)}), Once::kBf16, "bf16 MLP");
+  check_rows(desc_of({attn(kFp4, kQ8, kFp4)}), Once::kFp4, "NVFP4 q beside Q8_0 k and v (held as NVFP4)");
+  check_rows(desc_of({attn(kBf16, kQ8, kBf16)}), Once::kBf16, "bf16 q beside Q8_0 k and v (held as bf16)");
+  check_rows(desc_of({attn(kQ8, kBf16, kBf16)}), Once::kNone, "Q8_0 q beside bf16 k and v (held as packed blocks)");
   // A model with hyper-connections runs its bf16 GEMMs of 1..16 rows on three parts, 16 rows at a time
   // (parts3_model): no wide rows beside them under wide=auto; its NVFP4 GEMMs read their weights once.
   flyx_block hc{};
@@ -3822,8 +3846,8 @@ void estimate_load_wide_rows() {
   hc.hc.hidden = H;
   hc.hc.streams = 4;
   hc.hc.down = hc.hc.up = hc.hc.inject = hc.hc.norm.w = -1;
-  check_rows(desc_of({hc, mlp(kBf16)}), false, "bf16 MLP beside hyper-connections");
-  check_rows(desc_of({hc, mlp(kFp4)}), true, "NVFP4 MLP beside hyper-connections");
+  check_rows(desc_of({hc, mlp(kBf16)}), Once::kNone, "bf16 MLP beside hyper-connections");
+  check_rows(desc_of({hc, mlp(kFp4)}), Once::kFp4, "NVFP4 MLP beside hyper-connections");
 
   flyx_open_options opts{};
   opts.max_ctx = 4096;

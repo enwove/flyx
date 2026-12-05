@@ -1338,14 +1338,16 @@ void settle_rows(flyx_bmodel* m, const flyx_model_desc& d, uint64_t room) {
   for (const GdnDims& gd : m->states.gdn) chunked = chunked && gdn_chunk_takes(gd);
   m->prefill_align = chunked ? gdn_chunk_align() : 1;
   // Wide rounds (up to FLYX_MAX_WIDE_ROWS rows, every row the 1..16-row bits: wide lookup rounds, and rounds of
-  // several sessions as wide, launch_batch): wide=1, or wide=auto where every projection of the stack is NVFP4 or
-  // bf16 (17..64-row GEMMs that read the weights once; GGML blocks take 16-row strips, and a hyper-connected model's
-  // bf16 GEMMs on three parts 16 rows at a time, parts3_model) and 24 GB of the GPU stay free past the weights (`room`)
-  // for the sequences' wider round buffers (what they give Qwen3.8-27B BF16 with EAGLE-4 on an RTX PRO 6000:
-  // docs/server.md's `wide`).
+  // several sessions as wide, launch_batch): wide=1, or wide=auto where 24 GB of the GPU stay free past the weights
+  // (`room`) for the sequences' wider round buffers and every projection of the stack is NVFP4 (17..64-row GEMMs that
+  // read the weights once: RowNeeds::fp4), or NVFP4 or bf16 where the GPU's tuning table says wide rounds pay for bf16
+  // projections there (its wide_bf16, measured on that GPU: Qwen3.8-27B BF16 with EAGLE-4 on an RTX PRO 6000 Server
+  // Edition, docs/server.md's `wide`; RowNeeds::once: GGML blocks take 16-row strips, and a hyper-connected model's
+  // bf16 GEMMs run on three parts 16 rows at a time, parts3_model).
   if (m->opt.wide != 1) {
     const bool roomy = room >= uint64_t(24) * 1000000000;
-    if (m->opt.wide == 2 || (m->need.once && roomy)) m->wide_rows = FLYX_MAX_WIDE_ROWS;  // RowNeeds::once
+    const bool takes = m->need.fp4 || (m->need.once && gemm_tuning_wide_bf16(m->opt.kernels.tuning));
+    if (m->opt.wide == 2 || (takes && roomy)) m->wide_rows = FLYX_MAX_WIDE_ROWS;
   }
   // A model that holds DV drafts its file's tree every round (docs/design/dv.md): where wide=auto gives no wide
   // rows, it has those of DV's widest round (its tree's drafts and the anchor); wide=0 keeps 16, and DV's rounds of

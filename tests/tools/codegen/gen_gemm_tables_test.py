@@ -200,6 +200,15 @@ if text:
     check(kib == ["16", "16", "0", "0"],
           "nvfp4_planes_kib: the table's own, the inherited one, an inheriting table's own, none", kib)
 
+# Wide rounds for bf16 projections by GPU: a table's own alone, none inherited, none where a table says none.
+text, err = generate({"a": 'sku = "a"\nwide_bf16 = true\n', "b": 'sku = "b"\ninherit = "a"\n',
+                      "c": 'sku = "c"\ninherit = "a"\nwide_bf16 = true\n', "d": 'sku = "d"\n'})
+check(text is not None, "tables that say wide_bf16 generate", err)
+if text:
+    wide = re.search(r"kWideBf16\[\] = \{(.*?)\};", text).group(1).split(", ")
+    check(wide == ["true", "false", "true", "false"],
+          "wide_bf16: the table's own, none inherited, an inheriting table's own, none", wide)
+
 # A table that also serves the GPUs of its architectures without one of their own.
 text, err = generate({"a": 'sku = "a"\narchitectures = ["8.6", "8.0"]\n', "b": 'sku = "b"\narchitectures = ["12.0"]\n',
                       "c": 'sku = "c"\n'})
@@ -572,6 +581,7 @@ refusals = {
                                                       "24 query heads over 4"),
     "the 32-key kernel twice for one shape": (GQA32 + GQA32, "duplicate binary16 flash_gqa"),
     "pdl that is not true or false": ('pdl = "yes"\n', "pdl takes true or false"),
+    "wide_bf16 that is not true or false": ('wide_bf16 = 1\n', "wide_bf16 takes true or false"),
     "nvfp4_planes_kib that is not KiB": ('nvfp4_planes_kib = true\n', "nvfp4_planes_kib takes KiB"),
     "nvfp4_planes_kib past a page's half": ('nvfp4_planes_kib = 1025\n', "nvfp4_planes_kib takes KiB"),
     "a pass's rows off the chunked recurrence's alignment": (ROWS.replace("rows = 3968", "rows = 3970"),
