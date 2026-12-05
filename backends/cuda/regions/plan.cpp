@@ -1172,6 +1172,14 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
           p->resident_routes += f->top_k;
   if (p->phase == FLYX_PHASE_ROUND && !(p->tree && !p->drafted_tree)) plan_lowered(m, p.get());
   if (p->phase == FLYX_PHASE_ROUND) m->round_rows = std::max(m->round_rows, std::min(p->max_rows, FLYX_MAX_ROWS));
+  // A round plan's lowering gives the QSA prefill staging back: the load's memory plan then counts the prefill buffers
+  // as a load that ran its rounds before account() always did (the first round releases it, runner.cpp), so the
+  // session's placement does not depend on where the load times its rounds.  A prefill pass takes it again when it
+  // runs (runner.cpp's prefill).
+  if (p->phase == FLYX_PHASE_ROUND && m->qsa_stage_held.load(std::memory_order_acquire) > 0) {
+    std::lock_guard<std::mutex> lock(m->prefill_mu);
+    release_qsa_stage(m);
+  }
   // (a wide tree reads no strata copy: validate_round)
   if (wide && !p->tree) m->wide_round = true;
   *out = p.release();

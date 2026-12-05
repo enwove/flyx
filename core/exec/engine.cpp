@@ -231,7 +231,7 @@ Engine::~Engine() {
       loan_.wide_plan = nullptr;
     }
     loan_.ws_lease.release();
-    plans_.free(api_);
+    free_plans();
     if (bm_) api_->close(bm_);
   }
 }
@@ -826,7 +826,11 @@ bool Engine::layer_major_passes(std::string* err) {
   return true;
 }
 
-bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::string* err) {
+// The plans lowered, not timed: plan::account() sizes a session against the buffers and round graphs the backend
+// reports for the plans lowered so far, so placement needs the lowering only.  Timing the rounds comes after the
+// memory plan has settled (plan_memory), once, so a give-back does not time the whole set again.
+bool Engine::build_plans(std::string* err) {
+  plans_timed_ = false;
   // Prefill passes run whole multiples of the backend's alignment (numerics.md: K).
   prefill_align_ = std::max(1, int(api_->prefill_align(bm_)));
   unmerged_chunk_ = 0;  // passes widen again (widen_prefill) from this attempt's own size, its workspace measured anew
@@ -878,7 +882,24 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
                              ? -1
                              : std::min(plans_.widths[i], chain > 0 ? chain : plans_.widths[i]);
     }
-  *t_plans = os::now_ms();
+  scratch_keep_ = scratch_short_ = 0;
+  calib_pass_ms_ = 0;
+  lookup_ms_.clear();
+  return true;
+}
+
+// The rounds of the plans lowered above, timed and made the costs the controller chooses by.  Called once the memory
+// plan has settled, so the timings are those of the configuration the engine runs: after a give-back the backend's
+// rounds cost more (MTP 15: 44.60 ms against 38.97), and re-timing every one of them was 2.4-2.8 s of a drafter load.
+bool Engine::calibrate_plans(std::string* err) {
+  // The memory the scratch sequence must leave free: what the backend's reserve is at the load's memory now (after the
+  // open, any give-back and the in-place moves), as the timing found it.
+  scratch_keep_ = scratch_short_ = 0;
+  calib_pass_ms_ = 0;
+  if (flyx_memory_info mi{}; api_->memory && api_->memory(bm_, &mi) == 0 && mi.total) {
+    scratch_keep_ = plan::effective_device_reserve(mi.total, os::gpu_memory_paged(), opt_.vram_reserve,
+                                                    mi.reserve_floor, measure_vram_paid_);
+  }
   // The rounds are timed where this prompt ends, on the drafts that follow it.  Prose, not a count: after "1, 2, 3, 4,
   // 5, 6," the drafts are digits and commas, and a sparse-MoE target routes a round of those few tokens to few experts,
   // so its wide rounds timed cheap (Inkling-2-Mini: 2 -> 3 drafts +0.7 ms timed, +1.5 ms on chat prompts).  A tokenizer
@@ -889,16 +910,9 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
   for (int k : plans_.given_widths) given_labels.push_back(std::to_string(k));
   // Every round runs at load, timed where the costs choose among them: a kernel's first launch loads its module, and
   // the first request of a process waited for that (the 27B's 2-bit file, plain decoding: 200 to 350 ms of its first
-  // rounds).  Their scratch sequence leaves the device the reserve the memory plan keeps (checked after this): those
-  // modules and the driver's other allocations need room.
-  scratch_keep_ = scratch_short_ = 0;
-  calib_pass_ms_ = 0;
+  // rounds).  Their scratch sequence leaves the device the reserve the memory plan keeps (read above, when the timing
+  // starts): those modules and the driver's other allocations need room.
   calib_pass_rows_ = static_cast<int>(prompt.size());
-  if (flyx_memory_info mi{}; api_->memory && api_->memory(bm_, &mi) == 0 && mi.total) {
-    scratch_keep_ = plan::effective_device_reserve(mi.total, os::gpu_memory_paged(), opt_.vram_reserve,
-                                                    mi.reserve_floor, measure_vram_paid_);
-  }
-  lookup_ms_.clear();
   if (plans_.widths.size() > 1 || !plans_.given.empty()) {
     // Where a drafter's state follows its own rounds only (DV's canvas: its warm-up among the rounds), the controller
     // enters and leaves it by the rounds' costs at the context they run at: every round timed
@@ -986,28 +1000,60 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
   for (size_t k = 1; k < lookup_narrower.size(); ++k) lookup_narrower[k] = int(k - 1);
   round_costs_.reset(round_ms_, &round_ms_per_token_, round_ms_at_, &narrower);
   lookup_costs_.reset(lookup_ms_, nullptr, round_ms_at_, &lookup_narrower);
-  *t_rounds = os::now_ms();
   return true;
 }
 
-bool Engine::lower_and_time(std::string* err) {
+// Out of GPU memory with nothing left to give back: what would make room (as the budget's).
+bool Engine::plans_oom_advice(std::string* err) {
+  flyx_memory_info mi{};
+  const bool has_others =
+      api_->memory && api_->memory(bm_, &mi) == 0 && mi.total > 0 && plan::closable(plan::held_of(mi));
+  *err += ". " + plan::oom_fix_advice(has_others, model_->drafters() > 0);
+  return false;
+}
+
+// The plans lowered, again after each step of what the backend keeps only to run faster (a second copy of the head:
+// the same output, slower; e.g. an 8 GB card beside a desktop) is given back, where lowering finds no room for the
+// prefill buffers or the round graphs.  The rounds are not timed here: plan_memory times them once, after the
+// give-back loop has settled (the load's second timing of the same plans was 2.4-2.8 s of every drafter load).
+bool Engine::lower_plans(std::string* err) {
+  if (!host_before_plans_) host_before_plans_ = os::host_memory();  // this attempt's window opens at its first lowering
   for (;;) {
     const double t0 = os::now_ms();
-    double t_plans = 0, t_rounds = 0;
-    if (build_and_calibrate_plans(&t_plans, &t_rounds, err)) {
-      lower_ms_ += t_plans - t0;
-      timed_ms_ += t_rounds - t_plans;
+    if (build_plans(err)) {
+      lower_ms_ += os::now_ms() - t0;
       return true;
     }
     lower_ms_ += os::now_ms() - t0;
     if (!plans_.oom) return false;
-    if (!give_back()) {  // out of GPU memory with nothing left to give back: what would make room (as the budget's)
-      flyx_memory_info mi{};
-      const bool has_others =
-          api_->memory && api_->memory(bm_, &mi) == 0 && mi.total > 0 && plan::closable(plan::held_of(mi));
-      *err += ". " + plan::oom_fix_advice(has_others, model_->drafters() > 0);
-      return false;
+    if (!give_back()) return plans_oom_advice(err);
+  }
+}
+
+// The plans' rounds timed, the configuration settled: the memory plan's placement and every give-back done.  A timing
+// that runs out of room gives back a step, lowers again and times again (as the load did before); *re_lowered
+// says so, and the caller places the session again in the room it freed.
+bool Engine::time_plans(std::string* err, bool* re_lowered) {
+  if (re_lowered) *re_lowered = false;
+  timing_failed_ = false;
+  if (!host_before_plans_) host_before_plans_ = os::host_memory();  // no lowering of this attempt's own to bracket
+  for (;;) {
+    const double t0 = os::now_ms();
+    if (calibrate_plans(err)) {
+      timed_ms_ += os::now_ms() - t0;
+      plans_timed_ = true;
+      // The host_keep window covers the timing too: its first launches load modules, instantiate graphs and take the
+      // driver's host allocations, which a first load's reserve must count (host_keep.h).
+      plan::observe_lower(&host_keep_profile_, *host_before_plans_, os::host_memory());
+      host_before_plans_.reset();
+      return true;
     }
+    timed_ms_ += os::now_ms() - t0;
+    if (!plans_.oom) return false;
+    timing_failed_ = true;
+    if (!give_back()) return plans_oom_advice(err);
+    if (!lower_plans(err)) return false;
+    if (re_lowered) *re_lowered = true;
   }
 }
 
@@ -1215,8 +1261,13 @@ int Engine::prefill_end(int pos, int tokens, int next_cut, int most) const {
 bool Engine::give_back() {
   const uint64_t freed = api_->trim ? api_->trim(bm_, 1) : 0;
   given_back_ += freed;
-  if (freed) plans_.free(api_);
+  if (freed) free_plans();
   return freed > 0;
+}
+
+void Engine::free_plans() {
+  plans_.free(api_);
+  plans_timed_ = false;
 }
 
 bool Engine::plan_memory(plan::KvTiers* tiers, int session_limit, int* asked_ctx, std::string* err) {
@@ -1289,7 +1340,7 @@ bool Engine::plan_memory(plan::KvTiers* tiers, int session_limit, int* asked_ctx
     return plan::speed_frees_copies(api_, bm_, *tiers, budget_, mi.speed, copy_round);
   };
   if (!plans_.prefill) {
-    if (!lower_and_time(err)) {
+    if (!lower_plans(err)) {
       budget_.oom = plans_.oom;
       return false;
     }
@@ -1309,9 +1360,24 @@ bool Engine::plan_memory(plan::KvTiers* tiers, int session_limit, int* asked_ctx
         return false;
       }
       opt_.max_ctx = asked;  // account() may have fitted a shorter one
-      if (!lower_and_time(err)) {
+      if (!lower_plans(err)) {
         budget_.oom = plans_.oom;
         return false;
+      }
+    }
+    // The rounds timed once the plans have settled: not before the memory plan (account needs the lowering only), and
+    // not again after a step of what the backend kept for speed went (a drafter load's second timing was 2.4-2.8 s for
+    // costs that barely moved).  A timing that ran out of room gave back a step and lowered again: place the session
+    // once more in what it freed.
+    if (!plans_timed_) {
+      bool re_lowered = false;
+      if (!time_plans(err, &re_lowered)) {
+        budget_.oom = plans_.oom;
+        return false;
+      }
+      if (re_lowered) {
+        opt_.max_ctx = asked;  // account() may have fitted a shorter one; the give-back freed room for the asked context
+        continue;
       }
     }
     // One switch for the load before any second session (which places at it), short session or public session.
@@ -1335,6 +1401,9 @@ bool Engine::plan_memory(plan::KvTiers* tiers, int session_limit, int* asked_ctx
     if (live < budget_.device_reserve && std::exchange(retried_lower_reserve, true)) break;
     opt_.max_ctx = asked;
   }
+  if (opt_.verbose && attempt_open_end_ms_ > 0)
+    log::info("flyx: plans and memory %.2f s from the end of the open (lowering %.2f s, rounds timed %.2f s)",
+              (os::now_ms() - attempt_open_end_ms_) / 1000, lower_ms_ / 1000, timed_ms_ / 1000);
   if (given_back_)
     log::info("flyx: %s of GPU memory the backend kept only for speed given back so that a session fits (the same "
               "output, a little slower; -v says what)", gb(given_back_).c_str());
@@ -1694,7 +1763,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   // load()'s retry without the joint fit comes back with: closed before this load opens another, else both would hold
   // the device and pinned memory, and this load's fit would count what the first holds.
   if (api_) {
-    plans_.free(api_);
+    free_plans();
     if (bm_) {
       api_->close(bm_);
       bm_ = nullptr;
@@ -2746,7 +2815,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   // Passes the cost fit priced stay: its split already gave the experts it judged them worth (shed more instead).
   auto smaller_prefill = [&](bool least = false) {
     if (opt_.prefill_chunk > 0 || cost_rows_ > 0) return false;
-    // The size a pass then takes (a whole multiple of the alignment, as build_and_calibrate_plans makes it): a
+    // The size a pass then takes (a whole multiple of the alignment, as build_plans makes it): a
     // retry only for fewer rows.
     const int min_pf = std::min(kElasticMinPrefill, max_auto_prefill_rows());
     const int cap = least ? min_pf : std::max(min_pf, prefill_chunk_ / 2);
@@ -3082,9 +3151,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     uint64_t wide = 0;  // the shared buffers the wider plan made
     if (flyx_memory_info mi{}; relower && api_->memory && api_->memory(bm_, &mi) == 0) wide = mi.workspace;
     if (relower) {
-      plans_.free(api_);
+      free_plans();
       prefill_cap_ = min_pf;
-      lowered_least = lower_and_time(&why) || (at_least && plans_.prefill != nullptr);
+      lowered_least = lower_plans(&why) || (at_least && plans_.prefill != nullptr);
     }
     uint64_t need = 0;
     if (lowered_least) {
@@ -3115,7 +3184,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       }
     }
     if (relower) {
-      plans_.free(api_);
+      free_plans();
       prefill_cap_ = cap;
       prefill_chunk_ = rows;
     }
@@ -4325,7 +4394,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   // settled (above): the drafter is the load's, no other tried.
   bool restoring = false;  // the list tried: the best loaded is loading again
   auto tear_down = [&] {
-    plans_.free(api_);
+    free_plans();
     if (bm_) {
       api_->close(bm_);
       bm_ = nullptr;
@@ -4650,9 +4719,10 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     if (ok) {
       lower_ms_ = timed_ms_ = 0;
       given_back_ = 0;
-      const os::HostMemory before_lower = os::host_memory();
-      ok = lower_and_time(&attempt_err);
-      if (ok) plan::observe_lower(&host_keep_profile_, before_lower, os::host_memory());
+      host_before_plans_.reset();
+      timing_failed_ = false;
+      attempt_open_end_ms_ = t[5];
+      ok = lower_plans(&attempt_err);
       oom = !ok && plans_.oom;
     }
     bool lowered = ok;
@@ -4890,6 +4960,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     if (ok) {
       attempt_tiers.host_keep_profile = host_keep_profile_;
       ok = plan_memory(&attempt_tiers, session_limit, &asked_ctx, &attempt_err);
+      if (!ok && timing_failed_) lowered = false;  // the plans failed, not the placement: the "plans do not fit" path
       if (opt_.kv_ram < 0 && budget_.ctx_limit == plan::CtxLimit::kHost) {
         const uint64_t before_host = budget_.host_budget;
         const uint64_t before_pg = budget_.host_pageable_budget;
@@ -4906,6 +4977,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           opt_.max_ctx = initial_max_ctx;
           attempt_err.clear();
           ok = plan_memory(&attempt_tiers, session_limit, &asked_ctx, &attempt_err);
+          if (!ok && timing_failed_) lowered = false;
         }
       }
       oom = !ok && budget_.oom;
@@ -5000,6 +5072,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             const uint64_t before = held.weights;
             uint64_t moved = 0;
             const double t0 = os::now_ms();
+            const double timed_at_start = timed_ms_;
             const auto room_start = physical_host_rooms();
             int to = have;
             while (!ok && to > 0) {
@@ -5029,7 +5102,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
               log::info("flyx: a session beside %d-row passes takes %s more GPU memory than the load's estimate left "
                         "it (the round graphs' room, sized once the plans are lowered): %d resident experts a layer "
                         "instead of %d, moved in place in %.0f ms (%.0f MB, %s freed)%s",
-                        prefill_chunk_, gb(session_extra).c_str(), to, have, os::now_ms() - t0, double(moved) / 1e6,
+                        prefill_chunk_, gb(session_extra).c_str(), to, have,
+                        std::max(0.0, os::now_ms() - t0 - (timed_ms_ - timed_at_start)), double(moved) / 1e6,
                         gb(before - std::min(before, held.weights)).c_str(),
                         ok ? "" : "; the session still finds no room: the fit again");
             }
@@ -5147,6 +5221,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           };
           uint64_t moved = 0;
           const double t0 = os::now_ms();
+          const double timed_at_start = timed_ms_;
           int to = had_experts;
           int next = resident_experts;
           bool last_plan_ok = false;
@@ -5189,7 +5264,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             }
             log::info("flyx: context %d tokens of %d asked: %s more GPU memory holds %s; %d resident experts a layer "
                       "instead of %d, moved in place in %.0f ms (%.0f MB, %s freed)%s",
-                      had, asked_ctx, gb(need_more).c_str(), reach.c_str(), to, had_experts, os::now_ms() - t0,
+                      had, asked_ctx, gb(need_more).c_str(), reach.c_str(), to, had_experts,
+                      std::max(0.0, os::now_ms() - t0 - (timed_ms_ - timed_at_start)),
                       double(moved) / 1e6, gb(before - std::min(before, held.weights)).c_str(), kept.c_str());
           }
         }
@@ -5279,7 +5355,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
               break;
             }
             if (!ok) {
-              plans_.free(api_);
+              free_plans();
               if (bm_) {
                 api_->close(bm_);
                 bm_ = nullptr;
@@ -5350,7 +5426,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             upsert_adj("strata_from", "auto", pinned,
                        "K/V read exactly up to " + pinned + " tokens, where the cost fit's split keeps it on the GPU");
           }
-          plans_.free(api_);
+          free_plans();
           if (bm_) {
             api_->close(bm_);
             bm_ = nullptr;
@@ -5409,7 +5485,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             upsert_adj("prefill_chunk", std::to_string(auto_prefill_chunk()), std::to_string(own.rows),
                        "Prefill passes of " + std::to_string(own.rows) + " rows instead of " +
                            std::to_string(auto_prefill_chunk()) + " (a slower prompt)");
-          plans_.free(api_);
+          free_plans();
           if (bm_) {
             api_->close(bm_);
             bm_ = nullptr;
@@ -5426,7 +5502,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       flyx_seq_size sz{};
       const int plain_switch =
           api_->seq_size(bm_, &budget_.layout, &sz) == 0 ? std::min(sz.strata_from, budget_.layout.max_ctx) : -1;
-      plans_.free(api_);
+      free_plans();
       if (bm_) {
         api_->close(bm_);
         bm_ = nullptr;
@@ -5471,7 +5547,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       // Plain decoding's split: given back, and the drafter's own fit next, from there.
       plain_loaded = resident_experts;
       plain_loaded_cpu = plain_loaded >= 0 && opened_expert_fit && opened_expert_fit->cpu_arithmetic;
-      plans_.free(api_);
+      free_plans();
       if (bm_) {
         api_->close(bm_);
         bm_ = nullptr;
@@ -5699,7 +5775,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       if (api_->seq_size(bm_, &on_gpu, &size) == 0) session_host_least = size.host;
     }
     // Tear down partial GPU allocations before stepping down a tier and retrying.
-    plans_.free(api_);
+    free_plans();
     if (bm_) {
       api_->close(bm_);
       bm_ = nullptr;
@@ -5709,13 +5785,16 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
 
     if (retry_prefill || reopen) continue;
     if (refit) {
-      // A cold pass-compute probe runs open()/lower_and_time() (loading decode/runtime modules X that a warm load also
+      // A cold pass-compute probe runs open()/lower_plans() (loading decode/runtime modules X that a warm load also
       // pays before plan_memory()) plus prefill() (lazily loading prefill modules Y that a warm load pays out of
       // device_reserve() on its first prompt).  Across tear_down(), both X and Y persist in the CUDA context:
       //   - fit_before_open() sees free = F0 - X - Y, vs F0 on a warm load -> credit X + Y (refit_vram_paid_).
       //   - plan_memory() / scratch_keep_ see free = F0 - X - Y - W, vs F0 - X - W on a warm load -> credit only Y
       //     (measure_vram_paid_, measured across the probe's prefill calls and clamped to X + Y and cap).
-      // Both stages then budget identical room and leave identical post-prefill headroom as a warm load.
+      // Both stages then budget identical room and leave identical post-prefill headroom as a warm load.  plan_memory()
+      // now runs the round timing (the modules' first launches), but account()'s round-graph captures before it load
+      // the same round kernels' modules (graph_room counts them on every load), so a warm load and a refit load alike
+      // have X before account(): the credit's premise holds with the timing in plan_memory.
       if (compute_refit && !refit_vram_paid_ && !measure_vram_paid_) {
         uint64_t after_free = 0, after_total = 0;
         query_vram(&after_free, &after_total);
@@ -5824,7 +5903,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     // other experts on the CPU.  The load fails naming the split the drafter fits, which --gpu-experts gives both.
     *err = "Not enough VRAM for the target's experts at plain decoding's split beside the drafter." +
            split_for_drafter(resident_experts);
-    plans_.free(api_);
+    free_plans();
     if (bm_) {
       api_->close(bm_);
       bm_ = nullptr;
