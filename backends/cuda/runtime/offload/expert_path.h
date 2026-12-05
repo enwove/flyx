@@ -179,6 +179,9 @@ bool expert_path_ticket_eligible(const flyx_model_desc& d, const BackendOptions&
 // Test hook: when non-null, expert_path_rates returns *rates (with active order/round selection applied) without
 // probing or touching disk.  Pass nullptr to restore normal behavior.
 void expert_path_rates_override_for_test(const PathRates* rates);
+// Test hook: when non-null, commit_headroom() returns *headroom instead of querying the OS; pass nullptr to restore
+// normal behavior.
+void expert_path_commit_headroom_override_for_test(const std::optional<uint64_t>* headroom);
 // Test hook: optional callback invoked inside probe worker threads (stage: 0 = best_pass, 1 = hybrid concurrent,
 // 2 = ticketed visit driver; worker: 0-based worker index).  Pass nullptr to clear.
 using ProbeWorkerHook = void (*)(int stage, int worker, void* ctx);
