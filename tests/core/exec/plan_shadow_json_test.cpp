@@ -20,10 +20,15 @@ int main() {
     check(full.find("top_candidates") == std::string::npos, "empty top_candidates emits no key (full)");
     check(full.find("rejected_candidates") == std::string::npos, "empty rejected_candidates emits no key (full)");
     check(full.find("wider_is_slower") == std::string::npos, "empty wider_is_slower emits no key (full)");
+    check(full.find("planner_comparison") == std::string::npos, "inactive planner_comparison emits no key (full)");
     const std::string compact = plan_record_json(r, true);
     check(compact.find("top_candidates") == std::string::npos, "empty top_candidates emits no key (compact)");
     check(compact.find("rejected_candidates") == std::string::npos, "empty rejected_candidates emits no key (compact)");
     check(compact.find("wider_is_slower") == std::string::npos, "empty wider_is_slower emits no key (compact)");
+    check(compact.find("planner_comparison") == std::string::npos,
+          "inactive planner_comparison emits no key (compact)");
+    const std::string text = plan_record_text(r);
+    check(text.find("planner_comparison") == std::string::npos, "inactive planner_comparison emits no text");
   }
 
   {  // Populated fields are emitted with their entries.
@@ -59,6 +64,25 @@ int main() {
                 j.find("L1/E0/D0/H0/S0") != std::string::npos,
             "populated wider_is_slower is emitted with its kind and placement");
     }
+  }
+
+  {  // Active PlannerComparison is emitted; inactive stays omitted.
+    PlanRecord r;
+    r.present = true;
+    r.planner_comparison.active = true;
+    r.planner_comparison.old_choice = "mapped-1024";
+    r.planner_comparison.new_choice = "L8/E4/D2048/H0/S1024/R1024";
+    r.planner_comparison.agrees = false;
+    for (const bool compact : {false, true}) {
+      const std::string j = plan_record_json(r, compact);
+      check(j.find("\"planner_comparison\"") != std::string::npos, "active planner_comparison emits its key");
+      check(j.find("mapped-1024") != std::string::npos, "active planner_comparison emits old_choice");
+      check(j.find("L8/E4/D2048/H0/S1024/R1024") != std::string::npos,
+            "active planner_comparison emits new_choice");
+      check(j.find("\"agrees\"") != std::string::npos, "active planner_comparison emits agrees");
+    }
+    const std::string text = plan_record_text(r);
+    check(text.find("planner_comparison") != std::string::npos, "active planner_comparison emits text");
   }
 
   return flyx::test::finish("plan_shadow_json_test");

@@ -199,6 +199,8 @@ inline void destroy_side(SideStream& s) {
 //                         copy's scan a warp each, not on the CTA-packed kernel (same bits)
 //   strata_from=N         --kv-method auto: read the copy from position N on (outranks the switch the engine
 //                         sets in each layout and the open's)
+//   kv_full_precision_rows=N  new name for strata_from (same semantics and storage; last value wins
+//                         across both spellings; strata_from stays as the compatibility alias)
 //   strata_profile=auto|off|nocache  --kv-method auto: the switch from one layer's attention measured at load
 //                         (prepare_strata_advice, runtime/strata_probe.cpp) and kept in the user's cache for the next
 //                         load of this machine, model and placement (auto); off: the placement's switch alone (Phase

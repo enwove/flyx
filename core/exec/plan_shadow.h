@@ -21,6 +21,20 @@
 
 namespace flyx {
 
+// Per-request old-vs-new shadow comparison (Track A P1-P3, behind
+// FLYX_USE_NEW_PLANNER; default path leaves it inactive and omits it from
+// JSON so existing plan_shadow_json_test and default telemetry stay
+// unchanged). old_choice is the old chooser's pick (chosen), new_choice the
+// new selector's top candidate_id where quoted (empty where the new planner
+// refused), agrees where they match, active where the new planner ran.
+struct PlannerComparison {
+  std::string old_choice;
+  std::string new_choice;
+  bool agrees = false;
+  bool active = false;
+  bool operator==(const PlannerComparison&) const = default;
+};
+
 // One request's shadow record.
 struct PlanRecord {
   bool present = false;
@@ -58,6 +72,11 @@ struct PlanRecord {
   // than a narrower one in the same scope): diagnosis flags only, never
   // ranking inputs. P0 leaves it empty with top_candidates.
   std::vector<plan::WiderIsSlower> wider_is_slower;
+  // Per-request old-vs-new shadow comparison (see PlannerComparison above).
+  // Inactive (active=false) by default and omitted from JSON; active with
+  // old/new/agrees when FLYX_USE_NEW_PLANNER wires the new selector in
+  // shadow beside the old chooser.
+  PlannerComparison planner_comparison;
   // The prompt's other execution orders, priced (not candidates: nothing runs them yet): passes of other rows on each
   // path, static (the load's workspace grown) or lent (scratch from the unwritten reservation for the prompt), and
   // layer-major MoE (attention in passes, each layer's MoE once over the whole prompt: its cold banks read once).

@@ -309,6 +309,32 @@ inline std::string backend_opt_set(std::string_view opts, std::string_view key, 
   return out;
 }
 
+// kv_full_precision_rows (§11.1) is the new name for the AUTO switch quote-time
+// position; strata_from stays as the compatibility alias. Both spellings park
+// the same hard semantics (a pinned AUTO switch per new sequence; existing
+// sequences keep theirs per §3.3). Last value wins across both spellings, as
+// within one spelling above; unknown keys are untouched here and still fail
+// loudly at the backend's option table (D5).
+inline std::string backend_opt_get_switch(std::string_view opts) {
+  std::string val;
+  size_t i = 0;
+  while (i < opts.size()) {
+    size_t j = opts.find(',', i);
+    if (j == std::string_view::npos) j = opts.size();
+    const std::string_view kv = opts.substr(i, j - i);
+    i = j + 1;
+    const size_t eq = kv.find('=');
+    if (eq == std::string_view::npos) continue;
+    const std::string_view k = kv.substr(0, eq);
+    if (k == "kv_full_precision_rows" || k == "strata_from") val = std::string(kv.substr(eq + 1));
+  }
+  return val;
+}
+
+inline std::string backend_opt_strip_switch(std::string_view opts) {
+  return backend_opt_strip(backend_opt_strip(opts, "strata_from"), "kv_full_precision_rows");
+}
+
 // True when a strata-profile-controlled disk cache may read and write under `dir`: disabled when `dir` is empty or
 // when the last `strata_profile=...` token in `backend_opts` is `off` or `nocache` (case-insensitive, comma/space
 // separated).

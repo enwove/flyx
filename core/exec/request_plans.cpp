@@ -1010,7 +1010,7 @@ bool Engine::plan_seed_link(int seed_step, uint64_t granularity, const flyx_open
     cached = read_residency_rates(path, key);
     growth_key = key + "|growth 2 files " + std::to_string(files_id_) + " " + std::to_string(e) + " " +
                  std::to_string(other) + "|dense " + std::to_string(opened.gpu_layers_plus_one) +
-                 "|opts " + key_field(interfaces::backend_opt_strip(opened.options, "strata_from"));
+                 "|opts " + key_field(interfaces::backend_opt_strip_switch(opened.options));
     growth_path = plan_cache_path(profile_dir, "residency-growth", growth_key);
     cached_sizes = read_residency_sizes(growth_path, growth_key, dyn_.weights_at_load, device_.mem_total);
   }
@@ -2246,7 +2246,7 @@ bool Engine::time_loan_passes(const flyx_open_options& opened) {
       std::to_string(opened.ple_hot_bytes) + "|act " + key_field(opt_.activations) + "|drafter " + key_field(opt_.drafter) +
       " " + std::to_string(opened.draft_weights) + " " + key_field(active_draft_weights_) + "|passes " +
       std::to_string(base) + " " + std::to_string(widest_base) + " " + std::to_string(probe_rows) + "|opts " +
-      key_field(interfaces::backend_opt_strip(opened_text, "strata_from"));
+      key_field(interfaces::backend_opt_strip_switch(opened_text));
   // The scratch sequence has no lease here yet. Even before charging for it, the workspace cannot use more than
   // the ledger's remaining room and every expert page the model could lend.
   uint64_t lendable = budget_.weights.bytes();

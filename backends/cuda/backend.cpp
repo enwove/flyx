@@ -858,6 +858,17 @@ const std::vector<OptionSpec>& option_specs() {
        [](const BackendOptions& o, const BackendOptions&) -> std::string {
          return o.kernels.strata_from >= 0 ? "strata_from=" + std::to_string(o.kernels.strata_from) : "";
        }},
+      {"kv_full_precision_rows",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         // New name for the AUTO switch quote-time position (§11.1); same hard
+         // semantics and storage as strata_from, which stays as the
+         // compatibility alias. Last value wins across both spellings via the
+         // option table's in-order application.
+         return parse_whole_val(key, val, &o->kernels.strata_from, err);
+       },
+       [](const BackendOptions&, const BackendOptions&) -> std::string {
+         return "";
+       }},
       kernel_bool_choice_opt("strata_grid", &KernelOptions::strata_grid, "normal", "range"),
       kernel_bool_choice_opt("strata_scan", &KernelOptions::strata_mma, "mma", "cores"),
       kernel_flag_opt("strata_cta2", &KernelOptions::strata_cta2),

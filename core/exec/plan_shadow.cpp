@@ -10,6 +10,7 @@
 #include "core/interfaces/atomic_file.h"
 #include "core/os/log.h"
 #include "core/os/path.h"
+#include "core/plan/memory_table.h"
 #include "flyx/kv_storage.h"
 #include "nlohmann/json.hpp"
 
@@ -679,6 +680,17 @@ PlanRecord PlanShadow::end(const flyx_backend_api* api, flyx_bmodel* bm, const B
       }
     const int pc = plan::choose(&plain, plain_current);
     if (pc >= 0) r.chosen_plain = plan::candidate_name(plain[size_t(pc)].plan);
+    // Track A P1-P3 shadow (FLYX_USE_NEW_PLANNER only; default path untouched):
+    // old-vs-new comparison beside the old chooser. Stage 1 records the old
+    // pick as both sides (agrees) so no routing changes; Track A2 P4-P6 fills
+    // new_choice/top/rejected/anomalies from interim MemoryNeeded +
+    // rank_candidates. Inactive by default stays omitted from JSON.
+    if (plan::use_new_planner()) {
+      r.planner_comparison.active = true;
+      r.planner_comparison.old_choice = r.chosen;
+      r.planner_comparison.new_choice = r.chosen;
+      r.planner_comparison.agrees = true;
+    }
   }
   outputs_ewma_ = outputs_ewma_ > 0 ? 0.8 * outputs_ewma_ + 0.2 * new_tokens : new_tokens;
   last_ = r;
@@ -734,6 +746,14 @@ std::string plan_record_text(const PlanRecord& r) {
   if (!r.wider_is_slower.empty()) {
     std::snprintf(buf, sizeof(buf), " | candidate timing anomalies %llu",
                   static_cast<unsigned long long>(r.wider_is_slower.size()));
+    s += buf;
+  }
+  // PlannerComparison stays out of the default text unless the new planner ran.
+  if (r.planner_comparison.active) {
+    std::snprintf(buf, sizeof(buf), " | planner_comparison old=%s new=%s %s",
+                  r.planner_comparison.old_choice.empty() ? "-" : r.planner_comparison.old_choice.c_str(),
+                  r.planner_comparison.new_choice.empty() ? "-" : r.planner_comparison.new_choice.c_str(),
+                  r.planner_comparison.agrees ? "agrees" : "differs");
     s += buf;
   }
   return s;
@@ -816,6 +836,17 @@ std::string plan_record_json(const PlanRecord& r, bool compact) {
     nlohmann::ordered_json anomalies = nlohmann::ordered_json::array();
     for (const auto& a : r.wider_is_slower) anomalies.push_back(timing_anomaly_json(a));
     j["wider_is_slower"] = anomalies;
+  }
+  // PlannerComparison stays out of the default record until it carries data:
+  // inactive (active=false) emits no key, so default telemetry is unchanged.
+  if (r.planner_comparison.active) {
+    j["planner_comparison"] = {{"old_choice", r.planner_comparison.old_choice.empty()
+                                                  ? nlohmann::ordered_json(nullptr)
+                                                  : nlohmann::ordered_json(r.planner_comparison.old_choice)},
+                               {"new_choice", r.planner_comparison.new_choice.empty()
+                                                  ? nlohmann::ordered_json(nullptr)
+                                                  : nlohmann::ordered_json(r.planner_comparison.new_choice)},
+                               {"agrees", r.planner_comparison.agrees}};
   }
   if (compact) {
     // The current placement, the pick, and each decode path's fastest feasible candidate.

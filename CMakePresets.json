@@ -145,6 +145,7 @@
         "FLYX_WIDE_PREFILL": "",
         "FLYX_LOAD_READS": "",
         "FLYX_WARM_PREFILL": "",
+        "FLYX_USE_NEW_PLANNER": "",
         "FLYX_API_KEY": "",
         "FLYX_KEY": "",
         "FLYX_MODELS_DIR": "",

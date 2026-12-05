@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 
+#include "core/interfaces/options.h"
 #include "core/plan/memory_table.h"
 #include "core/plan/rank_candidates.h"
 #include "tests/common/check.h"
@@ -211,6 +212,29 @@ int main() {
 
   {  // use_new_planner defaults OFF and reads the environment cleanly.
     check(!plan::use_new_planner(), "FLYX_USE_NEW_PLANNER unset: default OFF, zero behavior change");
+  }
+
+  {  // kv_full_precision_rows alias: both spellings parse to the same switch,
+    // last value wins across both, unknown keys stay distinct (backend fails
+    // them loudly; the alias helpers never swallow them).
+    using interfaces::backend_opt_get;
+    using interfaces::backend_opt_get_switch;
+    using interfaces::backend_opt_strip_switch;
+    check(backend_opt_get_switch("strata_from=1024") == "1024", "strata_from parses as the switch");
+    check(backend_opt_get_switch("kv_full_precision_rows=1024") == "1024",
+          "kv_full_precision_rows parses as the same switch");
+    check(backend_opt_get_switch("strata_from=512,kv_full_precision_rows=1024") == "1024",
+          "last value wins across both spellings (new spelling last)");
+    check(backend_opt_get_switch("kv_full_precision_rows=512,strata_from=1024") == "1024",
+          "last value wins across both spellings (old spelling last)");
+    check(backend_opt_get_switch("").empty(), "no switch: empty, never a default");
+    check(backend_opt_get_switch("unknown_key=1").empty(), "unknown keys are not a switch (backend fails them)");
+    check(backend_opt_get("unknown_key=1", "unknown_key") == "1", "unknown keys still parse distinctly");
+    check(backend_opt_strip_switch("strata_from=1024,other=1") == "other=1", "strip removes old spelling");
+    check(backend_opt_strip_switch("kv_full_precision_rows=1024,other=1") == "other=1",
+          "strip removes new spelling");
+    check(backend_opt_strip_switch("strata_from=1,kv_full_precision_rows=2,other=1") == "other=1",
+          "strip removes both spellings");
   }
 
   return flyx::test::finish("memory_table_test");

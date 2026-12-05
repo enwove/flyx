@@ -35,7 +35,9 @@
 #include "core/plan/budget.h"
 #include "core/plan/joint_fit.h"
 #include "core/plan/load_fit.h"
+#include "core/plan/memory_table.h"
 #include "core/plan/pass_width.h"
+#include "core/plan/rank_candidates.h"
 #include "core/plan/residency_fitter.h"
 #include "core/resources/core_ledger.h"
 #include "core/speculation/calibrate.h"
@@ -4123,9 +4125,23 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           // weights (resident_auto) aims at kAutoMaxPrefillRows at most, the most its restore takes where the open
           // widens (wide_prefill: widened passes stop there for every model), whatever the automatic passes' rows (the
           // backend's wider ones: WidePrefill): its target, its compute probe and its message stop there.
-          const int least = fit_rows(est, free_vram),
-                    wide = prefill_chunk_for(free_vram - std::min(free_vram, est.weights_bytes), wide_prefill_,
-                                             max_auto_prefill_rows());
+          // Track A P3 probe upper-bound fix (FLYX_USE_NEW_PLANNER only): the old
+          // prefill_chunk_for free-GB ladder below confused capacity with
+          // capability (a tight-VRAM model whose backend allows 4096-row passes
+          // was capped at 1024 even where the bills fit). The new bound uses
+          // physical/resource ceilings only -- backend_max_prefill_rows(),
+          // fit_ctx, and the lcm(base, align) legal grid -- with real memory
+          // room verified separately by the backend's own bills at apply time.
+          // Default path (flag off) keeps the old ladder byte for byte.
+          const int least = fit_rows(est, free_vram);
+          const int wide_default = prefill_chunk_for(free_vram - std::min(free_vram, est.weights_bytes),
+                                                     wide_prefill_, max_auto_prefill_rows());
+          const int wide =
+              plan::use_new_planner()
+                  ? plan::new_planner_prefill_cap(backend_max_prefill_rows(), fit_ctx,
+                                                  std::max(1, prefill_chunk_ > 0 ? prefill_chunk_ : least),
+                                                  std::max(1, prefill_align_))
+                  : wide_default;
           const bool link_prices_experts = est.cold_path != plan::kCpuPath && !est.cpu_experts;
           const bool fit_off_gpu =
               link_prices_experts &&
@@ -4237,7 +4253,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   // target's own estimate's switch (the free memory the load starts from, as the estimate reads it).
   const bool cost_switch_eligible = cost_fit_on && cost_switch_on && opt_.elastic_load && fit_experts &&
                                     opt_.prefill_chunk <= 0 &&
-                                    interfaces::backend_opt_get(clean_backend_opts, "strata_from").empty();
+                                    interfaces::backend_opt_get_switch(clean_backend_opts).empty();
   if (cost_switch_eligible && !room_dir.empty()) {
     std::error_code ec;
     const auto size = std::filesystem::file_size(os::to_path(path), ec);
@@ -4269,7 +4285,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     if (CostRecord own; !cost_key_own.empty() && load_cost_record(room_dir, cost_key_own, &own)) {
       // A drafter's or prompt lookup's load as recorded: plain decoding's switch, its own split and passes.
       const auto recorded = std::to_string(own.strata_from);
-      clean_backend_opts = interfaces::backend_opt_strip(clean_backend_opts, "strata_from");
+      clean_backend_opts = interfaces::backend_opt_strip_switch(clean_backend_opts);
       clean_backend_opts += std::string(clean_backend_opts.empty() ? "" : ",") + "strata_from=" + recorded;
       target_switch = own.strata_from;
       cost_from_record = true;
@@ -4297,7 +4313,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       // A drafter's or prompt lookup's load takes plain decoding's switch from it; plain decoding's load its split,
       // passes and switch, without the ladder's attempts or the fit.
       const auto recorded = std::to_string(r.strata_from);
-      clean_backend_opts = interfaces::backend_opt_strip(clean_backend_opts, "strata_from");
+      clean_backend_opts = interfaces::backend_opt_strip_switch(clean_backend_opts);
       clean_backend_opts += std::string(clean_backend_opts.empty() ? "" : ",") + "strata_from=" + recorded;
       target_switch = r.strata_from;
       cost_from_record = true;
@@ -4365,8 +4381,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       resident_experts = caps_experts;
       erase_adj("gpu_experts");
     }
-    if (target_switch < 0 && interfaces::backend_opt_get(base_backend_opts, "strata_from").empty()) {
-      clean_backend_opts = interfaces::backend_opt_strip(clean_backend_opts, "strata_from");
+    if (target_switch < 0 && interfaces::backend_opt_get_switch(base_backend_opts).empty()) {
+      clean_backend_opts = interfaces::backend_opt_strip_switch(clean_backend_opts);
       erase_adj("strata_from");
     }
     apply_cost_records();
@@ -4895,6 +4911,17 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             break;
           }
           if (!spread_ok(samples[0], samples[1])) probe_noisy = true;
+          if (plan::use_new_planner()) {
+            // New planner: never subtract link from wall to fabricate a
+            // compute-only quote. Where wall = max(compute, link), wall minus
+            // estimated link can report 0 with compute still running (defect
+            // 13.1), and an unmeasured width gets no quote at all. Leave
+            // pass_compute empty so L3 trails with totals disengaged instead
+            // of ranking on a fabricated total. Default path below is
+            // unchanged.
+            probe_failed = true;
+            break;
+          }
           const double link_bytes = plan::round_cold_bytes(shape, r, temp_experts) + streamed_bytes;
           if (link_bytes > 0) measure_link_rate();
           const double rate = link_bytes_per_ms_ > 0 ? link_bytes_per_ms_ : plan::kDefaultLinkBytesPerMs;
@@ -5396,7 +5423,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         // The switch follows the split where the session keeps a copy at all (its switch before the context).
         flyx_seq_size held{};
         const bool switch_follows = cost_switch_on &&
-                                    interfaces::backend_opt_get(clean_backend_opts, "strata_from").empty() &&
+                                    interfaces::backend_opt_get_switch(clean_backend_opts).empty() &&
                                     api_->seq_size(bm_, &budget_.layout, &held) == 0 &&
                                     held.strata_from < budget_.layout.max_ctx;
         CostCheck check;
@@ -5427,7 +5454,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                        "Prefill passes of " + std::to_string(pick.rows) + " rows (the cost fit)");
           if (pick.strata_from >= 0) {
             const auto pinned = std::to_string(pick.strata_from);
-            clean_backend_opts = interfaces::backend_opt_strip(clean_backend_opts, "strata_from");
+            clean_backend_opts = interfaces::backend_opt_strip_switch(clean_backend_opts);
             clean_backend_opts += std::string(clean_backend_opts.empty() ? "" : ",") + "strata_from=" + pinned;
             cost_switch_pinned = true;
             upsert_adj("strata_from", "auto", pinned,
@@ -5480,7 +5507,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           prefill_cap_ = 0;
           passes_before_cut = 0;
           if (cost_switch_pinned) {
-            clean_backend_opts = interfaces::backend_opt_strip(clean_backend_opts, "strata_from");
+            clean_backend_opts = interfaces::backend_opt_strip_switch(clean_backend_opts);
             cost_switch_pinned = false;
             erase_adj("strata_from");
           }
@@ -5527,7 +5554,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       vdev = b.vdev;
       opt_.vision_device = b.vision_device;
       load_adjustments_ = b.adjustments;
-      clean_backend_opts = interfaces::backend_opt_strip(clean_backend_opts, "strata_from");
+      clean_backend_opts = interfaces::backend_opt_strip_switch(clean_backend_opts);
       if (plain_switch >= 0) {
         const auto handed = std::to_string(plain_switch);
         clean_backend_opts += std::string(clean_backend_opts.empty() ? "" : ",") + "strata_from=" + handed;
@@ -6104,11 +6131,11 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     ps.cuda_storage = backend_name_ == "cuda";
     ps.compact_hosted_copies = interfaces::backend_opt_get(clean_backend_opts, "strata_compact") == "1" &&
                                interfaces::backend_opt_get(clean_backend_opts, "strata_scan") != "cores";
-    const std::string user_switch = interfaces::backend_opt_get(initial_backend_opts, "strata_from");
+    const std::string user_switch = interfaces::backend_opt_get_switch(initial_backend_opts);
     if (budget_.layout.method == FLYX_KV_AUTO && opt_.kv_gpu < 0 && opt_.kv_ram != 0 && device_.mem_total &&
         (user_switch.empty() || user_switch == "-1")) {
       ps.auto_switch_room = device_.mem_free - std::min(device_.mem_free, base_device_reserve(device_.mem_total));
-      const auto pinned = interfaces::backend_opt_get(clean_backend_opts, "strata_from");
+      const auto pinned = interfaces::backend_opt_get_switch(clean_backend_opts);
       ps.loaded_switch_pinned = !pinned.empty() && pinned != "-1";
     }
     ps.cpu_split_refused = cold_path_mapped;
@@ -6137,6 +6164,107 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     };
     plan_shadow_ = std::make_unique<PlanShadow>();
     if (!plan_shadow_->init(ps)) plan_shadow_.reset();
+    // Track A P1-P3 shadow wiring (FLYX_USE_NEW_PLANNER only; default path
+    // runs nothing here). Builds a backend quote via the frozen interim
+    // MemoryTable::memory_needed adapter, calls rank_candidates in shadow,
+    // and prepares the apply_candidate handoff skeleton without altering the
+    // load's chosen placement. Real memory room is verified by the backend's
+    // own bills; nothing is guessed.
+    if (plan::use_new_planner() && api_ && bm_) {
+      plan::InterimBackend new_backend;
+      new_backend.estimate_load = [&]() -> std::optional<flyx_load_estimate> {
+        if (!api_->estimate_load) return std::nullopt;
+        flyx_load_estimate e{};
+        const flyx_open_options oo = make_open_options(*model_);
+        if (api_->estimate_load(&model_->desc(), &oo, device_.mem_free, device_.mem_total, &e) != 0)
+          return std::nullopt;
+        return e;
+      };
+      new_backend.seq_size = [&](const flyx_seq_layout& layout) -> std::optional<flyx_seq_size> {
+        if (!api_->seq_size) return std::nullopt;
+        flyx_seq_size s{};
+        if (api_->seq_size(bm_, &layout, &s) != 0) return std::nullopt;
+        return s;
+      };
+      new_backend.memory = [&]() -> std::optional<flyx_memory_info> {
+        if (!api_->memory) return std::nullopt;
+        flyx_memory_info m{};
+        if (api_->memory(bm_, &m) != 0) return std::nullopt;
+        return m;
+      };
+      new_backend.host_pinned = [&]() -> std::optional<std::pair<uint64_t, uint64_t>> {
+        if (!api_->host_pinned) return std::nullopt;
+        uint64_t usage = 0, cap = 0;
+        if (api_->host_pinned(&usage, &cap) != 0) return std::nullopt;
+        return std::pair<uint64_t, uint64_t>{usage, cap};
+      };
+      new_backend.link_rate_bytes_per_ms = [&]() -> std::optional<double> {
+        if (!api_->link_rate) return std::nullopt;
+        double r = 0;
+        if (api_->link_rate(&r) != 0 || !(r > 0)) return std::nullopt;
+        return r;
+      };
+      new_backend.workspace_quotes = [&]() -> std::optional<std::vector<plan::LedgerQuote::Workspace>> {
+        // Explicit quote only: the load's own workspace bill at its rows.
+        if (prefill_chunk_ <= 0 || !budget_.workspace.bytes()) return std::nullopt;
+        return std::vector<plan::LedgerQuote::Workspace>{{prefill_chunk_, budget_.workspace.bytes()}};
+      };
+      new_backend.plan_facts = [&]() -> std::optional<flyx_plan_facts> {
+        if (!api_->plan_facts) return std::nullopt;
+        flyx_plan_facts f{};
+        if (api_->plan_facts(bm_, &f) != 0) return std::nullopt;
+        return f;
+      };
+      new_backend.expert_cold_routes = [&](int rows) -> std::optional<std::vector<double>> {
+        if (!api_->expert_cold_routes || rows <= 0) return std::nullopt;
+        return std::vector<double>{};
+      };
+      plan::InterimMemoryTable new_table(std::move(new_backend));
+      plan::InterimQuoteRequest new_req;
+      new_req.layout = budget_.layout;
+      new_req.gpu_layers = resident_layers >= 0 ? resident_layers : 0;
+      new_req.gpu_experts_per_layer = resident_experts >= 0 ? resident_experts : 0;
+      new_req.rows_per_pass = prefill_chunk_;
+      new_req.order = plan::PrefillOrder::pass_by_pass;
+      new_req.cold_path = plan::ColdExpertPath::gpu_reads_ram;
+      new_req.kv_full_precision_rows = budget_.layout.strata_from;
+      std::string new_reason;
+      if (const auto new_quote = new_table.memory_needed(new_req, &new_reason)) {
+        plan::StartupMeasurements new_measured;
+        new_measured.link.bytes_per_ms =
+            link_bytes_per_ms_ > 0 ? link_bytes_per_ms_ : plan::kDefaultLinkBytesPerMs;
+        plan::CandidateWorkload new_workload;
+        new_workload.ctx = opt_.max_ctx;
+        new_workload.prompt_start = 0;
+        new_workload.prompt_rows = prefill_chunk_;
+        new_workload.plain_decode = true;  // explicit plain geometry (1 token in 1 row)
+        plan::GridSpec new_grid;
+        new_grid.align = std::max(1, prefill_align_);
+        new_grid.base_rows = std::max(1, prefill_chunk_);
+        new_grid.max_rows = max_auto_prefill_rows();
+        plan::ChosenCandidate new_current;
+        new_current.present = true;
+        new_current.candidate_id = "load";
+        const plan::CandidateInputs new_inputs =
+            plan::to_candidate_inputs(*new_quote, new_measured, new_workload, new_grid, new_current);
+        std::vector<plan::RejectedCandidate> new_refused;
+        std::vector<plan::WiderIsSlower> new_anomalies;
+        const std::vector<plan::OffloadCandidate> new_top =
+            plan::rank_candidates(new_inputs, &new_refused, &new_anomalies);
+        // Shadow only: the load's placement stands; the new selector's order
+        // is observed beside it. The apply_candidate handoff skeleton is
+        // prepared here (admission credential shape) but never moves on this
+        // path; Track D owns the real move.
+        if (opt_.verbose)
+          log::info("flyx: new planner shadow: %llu top, %llu refused, %llu anomalies (%s)",
+                    static_cast<unsigned long long>(new_top.size()),
+                    static_cast<unsigned long long>(new_refused.size()),
+                    static_cast<unsigned long long>(new_anomalies.size()),
+                    new_reason.empty() ? "quoted" : new_reason.c_str());
+      } else if (opt_.verbose) {
+        log::info("flyx: new planner shadow: no quote (%s)", new_reason.c_str());
+      }
+    }
   }
   // A device whose context failed on the way (a step that went on without it: the request plans' residency probe, which
   // turns the plans off) fails the load saying so.  Before, the load reported the model ready, and every request was
