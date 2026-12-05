@@ -225,6 +225,9 @@ uint64_t g_first_shrink_plateau = 0;
 int g_partial_grows = 0;
 // Residency changes up the driver refuses at their first remap for a moment (WDDM), nothing moved: the next this many.
 int g_remap_refusals = 0;
+// Residency changes up that find the device's context failed (FLYX_ERR_DEVICE, memory() answering it from then on, as
+// the CUDA backend's latch does), nothing moved: the request plans' residency probe's way back.
+bool g_residency_loses_context = false;
 // Queries (set_expert_residency's -1) that fail with an error: the next this many.
 int g_query_errors = 0;
 // Residency changes down whose first host page finds no room (FLYX_ERR_OOM, nothing moved): the next this many.
@@ -796,6 +799,24 @@ void hook_close(flyx_bmodel* m) {
   g_backend->close(m);
 }
 
+// The arithmetic the mocked open applied, for plan_apply: the load trusts the backend's report over the estimate's
+// (engine.cpp's opened_expert_fit), so a test whose estimate and open are mocked must mock this too.  It follows the
+// rule hook_estimate_load gives cpu_experts and hook_open's g_cpu_path_opens observes: every expert resident is no
+// path; otherwise the CPU's arithmetic where g_cpu_experts (with the caps) or expert_path=auto names neither mapped,
+// hybrid nor exact; the mapped path otherwise unless the scenario maps no experts (hook_estimate_load's cold_path).
+int hook_plan_apply(flyx_bmodel*, const flyx_cold_plan*, flyx_cold_state* state) {
+  *state = {};
+  const int kept = g_used_experts ? int(g_used_experts) - 1 : g_model_experts;
+  const bool cold = kept < g_model_experts;
+  const bool auto_path = g_auto_cpu_path && g_opaque_options.find("expert_path=mapped") == std::string::npos &&
+                         g_opaque_options.find("expert_path=hybrid") == std::string::npos &&
+                         g_opaque_options.find("expert_path=exact") == std::string::npos;
+  const bool cpu = cold && ((g_cpu_experts && g_expert_caps) || auto_path);
+  state->path = !cold ? plan::kNoPath : (cpu || !g_mapped_experts) ? plan::kCpuPath : plan::kMapped;
+  state->expert_arithmetic = cpu ? FLYX_EXPERT_ARITHMETIC_SPLIT_DEPENDENT : FLYX_EXPERT_ARITHMETIC_PLACEMENT_INVARIANT;
+  return 0;
+}
+
 int hook_memory(flyx_bmodel* m, flyx_memory_info* out);
 
 int hook_lower(flyx_bmodel* m, const flyx_program* p, flyx_plan** out) {
@@ -1203,6 +1224,10 @@ int hook_set_residency(flyx_bmodel*, int32_t experts, flyx_residency_cost* out) 
     g_err = "set_expert_residency: the driver refused a remap (the test's)";
     return -1;
   }
+  if (g_residency_loses_context && to > now) {
+    g_context_lost = true;
+    return FLYX_ERR_DEVICE;
+  }
   if (g_shrink_refusals > 0 && to < now) {
     --g_shrink_refusals;
     g_err = "set_expert_residency: no host room for the first page (the test's)";
@@ -1594,6 +1619,7 @@ void reset_hooks() {
   g_wide_lower_refusals = 0;
   g_partial_grows = 0;
   g_remap_refusals = 0;
+  g_residency_loses_context = false;
   g_query_errors = 0;
   g_residency_ms = g_seq_ms = g_snapshot_ms = 0.0;
   g_last_snapshot_bytes = 0;
@@ -4836,6 +4862,18 @@ void request_plans_recovery(const std::string& model, flyx_backend_api* delegate
           "the seed's way back refused every time: plans off, the lease following the device (" +
               std::to_string(never.budget().weights.bytes() >> 20) + " MiB, " + std::to_string(lease >> 20) +
               " at the load's split; " + never.plan_dynamic_off() + ")");
+    // The seed's way back finding the device's context failed (FLYX_ERR_DEVICE, memory() answering it from then on):
+    // the load fails with the backend's message.  Before, it loaded with the plans off, and every request to it was
+    // then refused for memory (memory()'s failure counted no room).
+    setup();
+    g_residency_loses_context = true;
+    Engine lost;
+    err.clear();
+    const bool loaded = lost.load(model, options(""), &err);
+    const std::string lost_why =
+        "the GPU failed during the load: the GPU's CUDA context failed (cudaErrorIllegalAddress";
+    check(!loaded && g_context_lost && err.rfind(lost_why, 0) == 0,
+          "the seed's way back finding the device's context failed: the load fails (" + err + ")");
   }
   {  // the options that give the placement keep it
     setup();
@@ -12705,6 +12743,11 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
   // (the device takes six for it, five beside the 30 MiB MTP drafter), so the GPU's bits beside the drafter would give
   // other tokens.  Each load's tokens carry its own cold-expert arithmetic (the CPU path's split, else none): the
   // drafted load decodes plain decoding's tokens, or refuses naming a split both fit.
+  //
+  // The estimate and the bind are the test's here, so plan_apply must report the mocked open's arithmetic (its own
+  // report would be the delegate CUDA backend's view of the tiny model, which has no cold experts).
+  const auto plan_apply_before = delegated.plan_apply;
+  delegated.plan_apply = hook_plan_apply;
   for (int ctx : {128, 1024}) {
     reset_hooks();
     g_expert_caps = g_auto_cpu_path = true;
@@ -12761,6 +12804,7 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
             where + "the drafted load refuses naming a split both fit: " + err);
     }
   }
+  delegated.plan_apply = plan_apply_before;
 
   gate4_bind_arithmetic(model, delegated);
 
@@ -12812,12 +12856,19 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
           "plain decoding alone settles at five here: " + err);
   }
 
-  // Why such a split does not stand: where the device keeps what a refused open held (16 MiB an attempt), the probe of
-  // plain decoding inside the drafter's load starts with less free memory than a load of plain decoding alone and
-  // settles at five experts, where the 30 MiB drafter fits too; plain decoding alone loads at six.  Had the drafter's
-  // load stood at five, the two would decode with other experts on the CPU.  It fails naming five, and at five both
-  // load and give the same tokens.
+  // Why such a split does not stand, from this setup's numbers: free memory less the reserve leaves the target's
+  // 512 MiB runtime and six experts of 64 MiB (404 MiB; six leaves 20 MiB spare, seven's 448 MiB are past it), so
+  // plain decoding's split is six, the split the plain allocator also caps at (g_allocator_experts_plain).  The 30 MiB
+  // drafter does not fit in that 20 MiB spare, so it fits only at five, where it needs 350 MiB of the 404; its own
+  // allocator caps it there too (g_allocator_experts).  The probe of plain decoding inside the drafted load first tries
+  // every expert, which the plain cap of six refuses, holding 16 MiB (g_oom_residue); six still fits what is left with
+  // 4 MiB to spare, so the probe settles at six, and the drafter's open at six is refused by its cap of five before it
+  // loads at five.  Were the load to stand at five, the two would decode with other experts on the CPU: plain decoding
+  // alone loads at six.  It fails naming five, where both fit, and at five both load and give the same tokens.
   {
+    // As above: plan_apply reports this section's mocked arithmetic, not the delegate backend's.
+    const auto plan_apply_before = delegated.plan_apply;
+    delegated.plan_apply = hook_plan_apply;
     const auto setup = [&] {
       reset_hooks();
       g_expert_caps = true;
@@ -12850,7 +12901,7 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
     plain_eo.speculative = false;
     Engine plain;
     check(plain.load(model, plain_eo, &err) && int(g_used_experts) - 1 == 6,
-          "plain decoding alone loads at six, not the five found inside the drafter's load: " + err);
+          "plain decoding alone loads at six, the split the drafted load's probe found: " + err);
     setup();
     plain_eo.gpu_experts = both;
     EngineOptions drafted_eo = eo;
@@ -12893,6 +12944,7 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
       std::error_code ec;
       std::filesystem::remove(packed, ec);
     }
+    delegated.plan_apply = plan_apply_before;
   }
 
   // A load that comes back to an engine with a model open (load()'s retry without the joint fit after an exit that
