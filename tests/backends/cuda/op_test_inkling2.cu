@@ -266,10 +266,11 @@ void test_inkling2_loop_ctrl() {
   float* d_gf = dev<float>(size_t(R) * 2 * H);
   float* d_out = dev<float>(size_t(R) * H);
 
+  // The controller's products on float32 rows (the row path): the kernels around them against float64.
   loop_ctrl_prep(d_cur, d_msg, R, H, d_cat, 0);
-  gemm(d_cat, 2 * H, d_wd, rank, 2 * H, d_gate, rank, R, false, TL);
-  gemm(d_gate, rank, d_wg, H, rank, d_gf, 2 * H, R, false, TL);
-  gemm(d_gate, rank, d_wf, H, rank, d_gf + H, 2 * H, R, false, TL);
+  gemm_rows(d_cat, 2 * H, d_wd, rank, 2 * H, d_gate, rank, R, false, 0);
+  gemm_rows(d_gate, rank, d_wg, H, rank, d_gf, 2 * H, R, false, 0);
+  gemm_rows(d_gate, rank, d_wf, H, rank, d_gf + H, 2 * H, R, false, 0);
   loop_ctrl_apply(d_cur, d_msg, d_gf, 2 * H, d_gf + H, 2 * H, R, H, d_out, 0);
   Vec got = down(d_out, size_t(R) * H);
   expect("loop_ctrl_prep + apply", got, want, 2e-5);
@@ -4952,6 +4953,11 @@ void test_inkling2_sublayer_fusion() {
       {16, 2592, 15, 1, Norm::AttnQ8Split, false, false, false},
       {16, 3072, 17, 3, Norm::AttnQ8Split, true, false, false},
       {16, 5120, 4, 3, Norm::AttnQ8Split, true, false, false},
+      {16, 2304, 9, 1, Norm::AttnQ8F32, false, false, false},
+      {16, 2304, 10, 3, Norm::AttnQ8F32, true, false, false},
+      {16, 2304, 10, 3, Norm::AttnQ8F32, true, false, false, true},
+      {16, 2592, 15, 1, Norm::AttnQ8F32, false, false, false},
+      {16, 5120, 4, 3, Norm::AttnQ8F32, true, false, false},
   };
   // The compact bank makes every legal state count and row count inexpensive to exercise.
   for (int m = 1; m <= 64; ++m)
@@ -5020,6 +5026,10 @@ void test_inkling2_sublayer_fusion() {
       rmsnorm_moe_q8(d_mix_ref, H, d_nw, noff, neps, d_ny_ref, H, R, H, msc_ref, tc.moe_mins, 0);
     else if (tc.norm == Norm::AttnQ8Split)
       rmsnorm_q8_split(d_mix_ref, H, d_nw, noff, neps, R, H, TL);
+    else if (tc.norm == Norm::AttnQ8F32) {  // the 8-bit rows rmsnorm_q8_split writes, rmsnorm's float32 rows
+      rmsnorm_q8_split(d_mix_ref, H, d_nw, noff, neps, R, H, TL);
+      rmsnorm(d_mix_ref, H, d_nw, noff, neps, d_ny_ref, H, R, H, 0);
+    }
 
     // Every prefix has the same causal ShortConv inputs. Only the strides between bank states and
     // between query outputs change. The separately launched operations at R give one oracle for all prefixes, and
@@ -5044,7 +5054,8 @@ void test_inkling2_sublayer_fusion() {
         CK(cudaMemset2D(d_rep_got + ch_off, ch_total * sizeof(float), 0x55, H * sizeof(float), rows));
         if (tc.direct)
           CK(cudaMemset2D(d_win_got + w_stride + ch_off, ch_total * sizeof(float), 0x55, H * sizeof(float), hist));
-        if (tc.norm == Norm::MoeQ8 || tc.norm == Norm::AttnQ8Split) CK(cudaMemset(scratch_mem, 0x55, scratch_size));
+        const bool eight_bits = tc.norm == Norm::MoeQ8 || tc.norm == Norm::AttnQ8Split || tc.norm == Norm::AttnQ8F32;
+        if (eight_bits) CK(cudaMemset(scratch_mem, 0x55, scratch_size));
 
         SublayerPostConv spc{d_raw, d_cw, d_win_got, w_stride, kSlotCur, next_sel, kSkipNever,
                              d_rep_got, r_stride, kSlotCur, ch_off, ch_total, conv, tc.push};
@@ -5080,17 +5091,15 @@ void test_inkling2_sublayer_fusion() {
         }
         for (int q = tc.norm == Norm::None ? 0 : 1; q < nq; ++q)
           check("mix q=" + std::to_string(q), d_mix_got + q * count, d_mix_ref + q * elems, count);
-        if (tc.norm == Norm::F32 || tc.norm == Norm::MoeQ8) check("norm_y", d_ny_got, d_ny_ref, count);
-        if (tc.norm == Norm::MoeQ8 || tc.norm == Norm::AttnQ8Split) {
+        if (tc.norm == Norm::F32 || tc.norm == Norm::MoeQ8 || tc.norm == Norm::AttnQ8F32)
+          check("norm_y", d_ny_got, d_ny_ref, count);
+        if (eight_bits) {
           check("Q8 bytes", scratch.q8, TL.scratch->q8, count);
           check("Q8 scales", scratch.q8_scale, TL.scratch->q8_scale, count / 32);
-          if (tc.moe_mins || tc.norm == Norm::AttnQ8Split)
-            check("Q8 sums", scratch.q8_sums, TL.scratch->q8_sums, count / 16);
+          if (tc.moe_mins || tc.norm != Norm::MoeQ8) check("Q8 sums", scratch.q8_sums, TL.scratch->q8_sums, count / 16);
         }
         if (tc.norm == Norm::AttnQ8Split)
-          for (int i = 0; i < 3; ++i)
-            check("BF16 part " + std::to_string(i), scratch.plane(i, rows, H, "the test"),
-                  TL.scratch->plane(i, rows, H, "the test"), count);
+          check("bf16 rows", scratch.plane(0, rows, H, "the test"), TL.scratch->plane(0, rows, H, "the test"), count);
       }
       if (ok) std::printf("  ok   %-48s bit-identical (clusters of 8, 4, 1)\n", tag.c_str());
       g_fail += !ok;

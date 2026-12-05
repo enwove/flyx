@@ -36,7 +36,10 @@ class BusBill {
   };
   static OpenMaintenance open_session(flyx_bmodel* m, flyx_seq* s);
   void take_open_maintenance(OpenMaintenance& open);
+  // A decoding round's launch: whether its round is audited, its visits charged (a fixed-width one of every interval
+  // launches while the request decodes alone); its sample counts once the round went out (audited).
   bool launch(bool fixed);
+  void audited();
   void submitted(const Pass& ps);
   void committed(int position, int tokens);
   struct Visit {

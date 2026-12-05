@@ -869,15 +869,18 @@ void run_node(const Pass& ps, const flyx_node& n, const Block* b) {
       const float* dp = conf ? s->draft_prob : nullptr;
       const float* dm = conf ? s->draft_margin : nullptr;
       const int w = ps.width();
+      // The commit leaves the gated delta nets' fold of a round with drafts pending, a wide round's aside (commit);
+      // plain rounds wrote their next state in the pass.
+      const bool fold = ps.p->width > 0 && ps.rows <= FLYX_MAX_ROWS && !s->gdn.empty();
       if (ps.p->tree || ps.relaxed) {
         // A wide round's relaxed rules read each draft's logit as its head gathered it (child_logits; ld 0).
         const bool wide = ps.rows > FLYX_MAX_ROWS;
         accept_tree(s->P, s->G, s->drafts, rv.b.choice, w, s->ring_dev, s->reply,
                     ps.p->tree ? s->tree : nullptr, !ps.relaxed ? nullptr : wide ? s->child_z : rv.logits,
-                    wide ? 0 : s->m->vocab, s->accept_stats, st, dp, dm);
+                    wide ? 0 : s->m->vocab, s->accept_stats, st, dp, dm, fold);
         if (ps.p->tree) compact_path(ps);
       } else {
-        accept(s->P, s->G, s->drafts, rv.b.choice, w, s->ring_dev, s->reply, st, dp, dm);
+        accept(s->P, s->G, s->drafts, rv.b.choice, w, s->ring_dev, s->reply, st, dp, dm, fold);
       }
       break;
     }
@@ -963,6 +966,17 @@ void layer_major_depths(const flyx_plan& p, LayerMajor* lm) {
   }
 }
 }  // namespace
+
+// What the round plans lowered and not freed need of a session (flyx_bmodel::round_plans): the widest's rows and
+// whether one is a wide chain.
+static void round_needs(flyx_bmodel* m) {
+  m->round_rows = 1;
+  m->wide_round = false;
+  for (const auto& [plan, need] : m->round_plans) {
+    m->round_rows = std::max(m->round_rows, need.first);
+    m->wide_round = m->wide_round || need.second;
+  }
+}
 
 int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
   if (prog->phase == FLYX_PHASE_VISION) {
@@ -1057,8 +1071,8 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
       const bool eagle = std::holds_alternative<Eagle4Block>(*b);
       if (!v && !eagle && !(f && !f->dspine && f->sel_topk > 1))
         return fail("lower: only DFlash2's block (of more than one candidate a row), EAGLE-4 and DV draft trees");
-      // EAGLE-4's trees verify its chain of kEagleTrunk and branches beside it: of 15 drafts (narrower ones are its
-      // chain with a branch or none, which its chains price better)
+      // EAGLE-4's trees are of 15 drafts (Model::widest_trees), chosen against its chains of 1..15 by the tokens they
+      // give
       if (eagle && prog->width < FLYX_MAX_ROWS - 1)
         return fail("lower: EAGLE-4 drafts trees of " + std::to_string(FLYX_MAX_ROWS - 1) + " drafts");
       p->tree = p->drafted_tree = p->has_draft = true;
@@ -1171,15 +1185,21 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
         if (const auto* f = std::get_if<MoeBlock>(p->block[i]); f && !f->cold_gu && !f->route_histogram)
           p->resident_routes += f->top_k;
   if (p->phase == FLYX_PHASE_ROUND && !(p->tree && !p->drafted_tree)) plan_lowered(m, p.get());
-  if (p->phase == FLYX_PHASE_ROUND) m->round_rows = std::max(m->round_rows, std::min(p->max_rows, FLYX_MAX_ROWS));
   // (a wide tree reads no strata copy: validate_round)
-  if (wide && !p->tree) m->wide_round = true;
+  if (p->phase == FLYX_PHASE_ROUND) {
+    m->round_plans[p.get()] = {std::min(p->max_rows, FLYX_MAX_ROWS), wide && !p->tree};
+    round_needs(m);
+  }
   *out = p.release();
   return 0;
 }
 
 void plan_free(flyx_plan* p) {
-  if (p && p->phase == FLYX_PHASE_ROUND) forget_graphs(p->m, p);
+  if (p && p->phase == FLYX_PHASE_ROUND) {
+    forget_graphs(p->m, p);
+    p->m->round_plans.erase(p);
+    round_needs(p->m);
+  }
   if (p && p->loan_alloc) {
     free_loan_prefill(p->m, p);
   } else if (p && p->phase == FLYX_PHASE_PREFILL && p->m) {  // the buffers keep its rows until a narrower plan is lowered

@@ -8,6 +8,7 @@
 
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
+#include "backends/cuda/kernels/common/sample_order.cuh"
 #include "backends/cuda/kernels/kernels.cuh"
 #include "ops/sampling/sampling.h"
 
@@ -128,14 +129,6 @@ __device__ int block_excl_scan(int v, int* total) {
   return sh[warp] + incl - v;
 }
 
-__device__ __forceinline__ uint32_t zkey(float z) { return ops::float_key(__float_as_uint(z)); }
-
-// Keep a precomputed reciprocal on ordinary rows. Subnormal temperatures can have an infinite reciprocal,
-// even when the centered logit is zero or just one temperature below the maximum.
-__device__ __forceinline__ float scaled_logit(float delta, float temperature, float inverse) {
-  return isinf(inverse) ? __fdiv_rn(delta, temperature) : delta * inverse;
-}
-
 // The block's best (score, index) pair: larger score, lower index on ties; every thread gets it.
 __device__ void block_best(float* best, int* bi) {
   __shared__ float sv[32];
@@ -174,87 +167,235 @@ __device__ void block_best(float* best, int* bi) {
   *bi = ri;
 }
 
-// One block per row.  Deterministic: every sum runs in a fixed order, so the
-// same logits and parameters always give the same token.
-__global__ void __launch_bounds__(kSampleThreads) k_sample(const float* logits, int ld, int V, const DevParams* P,
-                                                           int base_add, const DevGen* G, const uint32_t* mask,
-                                                           float* cz, int* ci, int* out, const TreeRows* tree,
-                                                           int tree_from) {
-  pdl_trigger();
+// scaled_logit's value as the general path stores it: never contracted into a multiply-add with the noise after it.
+__device__ __forceinline__ float scaled_logit_rn(float delta, float temperature, float inverse) {
+  return isinf(inverse) ? __fdiv_rn(delta, temperature) : __fmul_rn(delta, inverse);
+}
+
+constexpr int kSampleList = 2048;  // a row's largest logits a block lists: the top k's and the ones tied at their cut
+
+// One row's token (ops/sampling/sampling.h) by a block.  The general path: every candidate (z > kSampleZMin)
+// compacted into the row's scratch in thread order, the top k and top p cuts by bisection on its keys and masses.
+// kFast: two shortcuts to its token.  0 < top_k <= the block's threads: a list of the row's largest logits, every one
+// from the least whose z has the key of tau's z, tau the k-th largest of the threads' maxima (k threads hold a logit
+// >= tau, so the k-th largest logit L_(k) >= tau; z, the logit less the max over T, is monotone in the logit, so the
+// k-th largest z is L_(k)'s and each kept candidate, a tie at the cut too, is listed), the kept ones the listed at or
+// above z(L_(k)); top_p < 1, the general path's sums in its order (its list holds every candidate in thread order,
+// thread t's v = t, t + nt, ..., a kept one of thread t at off[t] + t's candidates before it; its thread j adds the
+// kept ones at j, j + nt, ...).  The general path where the list cannot say: fewer than k listed (fewer than k logits
+// not NaN), more than kSampleList listed, z(L_(k)) not above kSampleZMin.  Every candidate kept (top_k 0 or at least
+// V, top_p 1): one pass, the noisy argmax in any order (each z rounded before its noise, as the general path stores
+// it).
+template <bool kFast>
+__device__ void sample_row(const float* L, int V, int64_t pos, const DevGen* G, const uint32_t* mk, float* Z, int* I,
+                           int* out) {
   const float T = G->temperature;
-  if (!(T > 0.f)) return;
-  const int r = blockIdx.x, tid = threadIdx.x, nt = blockDim.x;
-  const uint32_t* mk = (G->mask && r == 0) ? mask : nullptr;  // filters first, then the mask
-  const float* L = logits + size_t(r) * ld;
-  float m = -INFINITY;
-  for (int v = tid; v < V; v += nt) m = fmaxf(m, L[v]);
-  m = block_max(m);
+  const int tid = threadIdx.x, nt = blockDim.x;
+  __shared__ float tmax[kSampleThreads];
+  __shared__ float lv[kSampleList], kz[kSampleList];
+  __shared__ int li[kSampleList], kv[kSampleList], ki[kSampleList];
+  __shared__ int n_list, n_kept;
+  __shared__ float tlo_s;
   const float invT = 1.f / T;
-  int cnt = 0;
-  for (int v = tid; v < V; v += nt) cnt += (scaled_logit(L[v] - m, T, invT) > ops::kSampleZMin) ? 1 : 0;
-  int nc = 0;
-  int off = block_excl_scan(cnt, &nc);
-  float* Z = cz + size_t(r) * V;
-  int* I = ci + size_t(r) * V;
-  for (int v = tid; v < V; v += nt) {
-    const float z = scaled_logit(L[v] - m, T, invT);
-    if (z > ops::kSampleZMin) {
-      Z[off] = z;
-      I[off] = v;
-      ++off;
+  float mt = -INFINITY;
+  const bool vec = (V % 4) == 0 && (reinterpret_cast<uintptr_t>(L) % 16) == 0;
+  if (vec) {
+    const float4* L4 = reinterpret_cast<const float4*>(L);
+#pragma unroll 4
+    for (int q = tid; q < V / 4; q += nt) {
+      const float4 x = L4[q];
+      mt = fmaxf(fmaxf(mt, x.x), fmaxf(x.y, fmaxf(x.z, x.w)));
     }
+  } else {
+    for (int v = tid; v < V; v += nt) mt = fmaxf(mt, L[v]);
   }
-  __syncthreads();
-  uint32_t thr = 0;  // keep candidates with zkey(z) >= thr
+  const float m = block_max(mt);  // the row's max (fmaxf: the same value in any order)
   const int k = G->top_k;
-  if (k > 0 && k < nc) {
-    uint32_t lo = 0, hi = 0xFFFFFFFFu;  // largest x with count(key >= x) >= k
-    while (lo < hi) {
-      const uint32_t mid = uint32_t((uint64_t(lo) + hi + 1) >> 1);
-      int c = 0;
-      for (int i = tid; i < nc; i += nt) c += zkey(Z[i]) >= mid ? 1 : 0;
-      c = block_sum_int(c);
-      if (c >= k) lo = mid;
-      else hi = mid - 1;
-    }
-    thr = lo;
-  }
-  if (G->top_p < 1.f) {
-    float ms = 0.f;
-    for (int i = tid; i < nc; i += nt)
-      if (zkey(Z[i]) >= thr) ms += __expf(Z[i]);
-    const float target = G->top_p * block_sum(ms);
-    uint32_t lo = thr, hi = 0xFFFFFFFFu;  // largest x with mass(key >= x) >= target
-    while (lo < hi) {
-      const uint32_t mid = uint32_t((uint64_t(lo) + hi + 1) >> 1);
-      float s = 0.f;
-      for (int i = tid; i < nc; i += nt)
-        if (zkey(Z[i]) >= mid) s += __expf(Z[i]);
-      if (block_sum(s) >= target) lo = mid;
-      else hi = mid - 1;
-    }
-    thr = lo;
-  }
-  // A tree's row: its depth's position (the round's row tree_from + r: a wide round's 16 rows at a time).
-  const int64_t pos = int64_t(P->position) + base_add + tree_depth(tree, tree_from + r) - tree_from;
-  float best = -INFINITY;
   int bi = INT32_MAX;
-  for (int i = tid; i < nc; i += nt) {
-    if (zkey(Z[i]) < thr || !ops::allowed(mk, I[i])) continue;
-    const float u = ops::sample_uniform(G->seed, pos, I[i]);
-    const float s = Z[i] - __logf(-__logf(u));
-    if (s > best || (s == best && I[i] < bi)) {
-      best = s;
-      bi = I[i];
+  bool fast = kFast && k > 0 && k < V && k <= nt;
+  if (fast) {
+    tmax[tid] = mt;
+    bitonic_desc(tmax, kSampleThreads);
+    const float tau = tmax[k - 1];
+    if (tid == 0) {
+      n_list = 0;
+      tlo_s = tau == -INFINITY ? -INFINITY : least_logit_at(zkey(scaled_logit(tau - m, T, invT)), tau, m, T, invT);
+    }
+    __syncthreads();
+    const float tlo = tlo_s;
+    if (vec) {
+      const float4* L4 = reinterpret_cast<const float4*>(L);
+#pragma unroll 4
+      for (int q = tid; q < V / 4; q += nt) {
+        const float4 x4 = L4[q];
+        const float xs[4] = {x4.x, x4.y, x4.z, x4.w};
+#pragma unroll
+        for (int e = 0; e < 4; ++e)
+          if (xs[e] >= tlo) {
+            const int at = atomicAdd(&n_list, 1);
+            if (at < kSampleList) lv[at] = xs[e], li[at] = 4 * q + e;
+          }
+      }
+    } else {
+      for (int v = tid; v < V; v += nt) {
+        const float x = L[v];
+        if (x >= tlo) {
+          const int at = atomicAdd(&n_list, 1);
+          if (at < kSampleList) lv[at] = x, li[at] = v;
+        }
+      }
+    }
+    __syncthreads();
+    const int n = n_list;
+    // Fewer than k listed: fewer than k logits not NaN (tau -inf, every one listed), so every candidate is kept.
+    fast = n >= k && n <= kSampleList;
+    uint32_t thr = 0;
+    if (fast) {
+      int n2 = 1;
+      while (n2 < n) n2 <<= 1;
+      for (int i = tid; i < n2; i += nt) kz[i] = i < n ? lv[i] : -INFINITY;
+      bitonic_desc(kz, n2);
+      const float zt = scaled_logit(kz[k - 1] - m, T, invT);
+      fast = zt > ops::kSampleZMin;  // else fewer candidates than k: every candidate kept (the general way)
+      thr = zkey(zt);
+    }
+    if (fast) {
+      __syncthreads();  // kz is rewritten: the kept candidates
+      if (tid == 0) n_kept = 0;
+      __syncthreads();
+      for (int i = tid; i < n; i += nt) {
+        const float z = scaled_logit(lv[i] - m, T, invT);
+        if (z > ops::kSampleZMin && zkey(z) >= thr) {
+          const int at = atomicAdd(&n_kept, 1);
+          kz[at] = z, kv[at] = li[i];
+        }
+      }
+      __syncthreads();
+      const int nk = n_kept;
+      if (G->top_p < 1.f) {
+        int cnt = 0;
+        for (int v = tid; v < V; v += nt) {
+          const float z = scaled_logit(L[v] - m, T, invT);
+          if (!(z > ops::kSampleZMin)) continue;
+          if (zkey(z) >= thr)
+            for (int j = 0; j < nk; ++j)
+              if (kv[j] == v) ki[j] = cnt;
+          ++cnt;
+        }
+        int total = 0;
+        const int off = block_excl_scan(cnt, &total);
+        for (int j = 0; j < nk; ++j)
+          if (kv[j] % nt == tid) ki[j] += off;
+        __syncthreads();
+        auto mass = [&](uint32_t at_least) {  // the general way's thread tid's sum, in its order, then the block's
+          float s = 0.f;
+          int last = -1;
+          for (;;) {
+            int nx = INT32_MAX, w = -1;
+            for (int j = 0; j < nk; ++j)
+              if (ki[j] % nt == tid && ki[j] > last && ki[j] < nx) nx = ki[j], w = j;
+            if (w < 0) break;
+            if (zkey(kz[w]) >= at_least) s += __expf(kz[w]);
+            last = nx;
+          }
+          return block_sum(s);
+        };
+        const float target = G->top_p * mass(thr);
+        uint32_t lo = thr, hi = 0xFFFFFFFFu;
+        while (lo < hi) {
+          const uint32_t mid = uint32_t((uint64_t(lo) + hi + 1) >> 1);
+          if (mass(mid) >= target) lo = mid;
+          else hi = mid - 1;
+        }
+        thr = lo;
+      }
+      float best = -INFINITY;
+      for (int j = tid; j < nk; j += nt) {
+        if (zkey(kz[j]) < thr || !ops::allowed(mk, kv[j])) continue;
+        const float u = ops::sample_uniform(G->seed, pos, kv[j]);
+        const float s = kz[j] - __logf(-__logf(u));
+        if (s > best || (s == best && kv[j] < bi)) {
+          best = s;
+          bi = kv[j];
+        }
+      }
+      block_best(&best, &bi);
     }
   }
-  block_best(&best, &bi);
+  if (kFast && !fast && !(k > 0 && k < V) && !(G->top_p < 1.f)) {  // every candidate kept: one pass
+    float best = -INFINITY;
+    for (int v = tid; v < V; v += nt) {
+      const float z = scaled_logit_rn(L[v] - m, T, invT);
+      if (!(z > ops::kSampleZMin) || !ops::allowed(mk, v)) continue;
+      const float u = ops::sample_uniform(G->seed, pos, v);
+      const float s = z - __logf(-__logf(u));
+      if (s > best || (s == best && v < bi)) {
+        best = s;
+        bi = v;
+      }
+    }
+    block_best(&best, &bi);
+  } else if (!fast) {
+    int cnt = 0;
+    for (int v = tid; v < V; v += nt) cnt += (scaled_logit(L[v] - m, T, invT) > ops::kSampleZMin) ? 1 : 0;
+    int nc = 0;
+    int off = block_excl_scan(cnt, &nc);
+    for (int v = tid; v < V; v += nt) {
+      const float z = scaled_logit(L[v] - m, T, invT);
+      if (z > ops::kSampleZMin) {
+        Z[off] = z;
+        I[off] = v;
+        ++off;
+      }
+    }
+    __syncthreads();
+    uint32_t thr = 0;  // keep candidates with zkey(z) >= thr
+    if (k > 0 && k < nc) {
+      uint32_t lo = 0, hi = 0xFFFFFFFFu;  // largest x with count(key >= x) >= k
+      while (lo < hi) {
+        const uint32_t mid = uint32_t((uint64_t(lo) + hi + 1) >> 1);
+        int c = 0;
+        for (int i = tid; i < nc; i += nt) c += zkey(Z[i]) >= mid ? 1 : 0;
+        c = block_sum_int(c);
+        if (c >= k) lo = mid;
+        else hi = mid - 1;
+      }
+      thr = lo;
+    }
+    if (G->top_p < 1.f) {
+      float ms = 0.f;
+      for (int i = tid; i < nc; i += nt)
+        if (zkey(Z[i]) >= thr) ms += __expf(Z[i]);
+      const float target = G->top_p * block_sum(ms);
+      uint32_t lo = thr, hi = 0xFFFFFFFFu;  // largest x with mass(key >= x) >= target
+      while (lo < hi) {
+        const uint32_t mid = uint32_t((uint64_t(lo) + hi + 1) >> 1);
+        float s = 0.f;
+        for (int i = tid; i < nc; i += nt)
+          if (zkey(Z[i]) >= mid) s += __expf(Z[i]);
+        if (block_sum(s) >= target) lo = mid;
+        else hi = mid - 1;
+      }
+      thr = lo;
+    }
+    float best = -INFINITY;
+    for (int i = tid; i < nc; i += nt) {
+      if (zkey(Z[i]) < thr || !ops::allowed(mk, I[i])) continue;
+      const float u = ops::sample_uniform(G->seed, pos, I[i]);
+      const float s = Z[i] - __logf(-__logf(u));
+      if (s > best || (s == best && I[i] < bi)) {
+        best = s;
+        bi = I[i];
+      }
+    }
+    block_best(&best, &bi);
+  }
   if (bi == INT32_MAX && mk) {  // no kept token is allowed: the best allowed one of all
     float allowed_max = -INFINITY;
     for (int v = tid; v < V; v += nt)
       if (ops::allowed(mk, v)) allowed_max = fmaxf(allowed_max, L[v]);
     allowed_max = block_max(allowed_max);
-    best = -INFINITY;
+    float best = -INFINITY;
     for (int v = tid; v < V; v += nt) {
       if (!ops::allowed(mk, v)) continue;
       const float u = ops::sample_uniform(G->seed, pos, v);
@@ -266,7 +407,40 @@ __global__ void __launch_bounds__(kSampleThreads) k_sample(const float* logits, 
     }
     block_best(&best, &bi);
   }
-  if (tid == 0) out[r] = bi == INT32_MAX ? 0 : bi;
+  if (tid == 0) *out = bi == INT32_MAX ? 0 : bi;
+}
+
+// One block per row.  Deterministic: every sum runs in a fixed order, so the
+// same logits and parameters always give the same token.
+template <bool kFast>
+__global__ void __launch_bounds__(kSampleThreads) k_sample(const float* logits, int ld, int V, const DevParams* P,
+                                                           int base_add, const DevGen* G, const uint32_t* mask,
+                                                           float* cz, int* ci, int* out, const TreeRows* tree,
+                                                           int tree_from) {
+  pdl_trigger();
+  const float T = G->temperature;
+  if (!(T > 0.f)) return;
+  const int r = blockIdx.x;
+  const uint32_t* mk = (G->mask && r == 0) ? mask : nullptr;  // filters first, then the mask
+  // A tree's row: its depth's position (the round's row tree_from + r: a wide round's 16 rows at a time).
+  const int64_t pos = int64_t(P->position) + base_add + tree_depth(tree, tree_from + r) - tree_from;
+  sample_row<kFast>(logits + size_t(r) * ld, V, pos, G, mk, cz + size_t(r) * V, ci + size_t(r) * V, out + r);
+}
+
+// sample_seqs: the launch's blocks the sequences' rows in turn, block b row r of the sequence whose rows hold it, the
+// token k_sample gives it.
+__global__ void __launch_bounds__(kSampleThreads) k_sample_seqs(const __grid_constant__ SampleSeqs t,
+                                                                const float* logits, int ld, int V) {
+  pdl_trigger();
+  int i = 0, r = int(blockIdx.x);
+  while (i + 1 < t.n && r >= t.s[i].rows) r -= t.s[i++].rows;
+  const SampleSeq& q = t.s[i];
+  const DevGen* G = q.G;
+  if (!(G->temperature > 0.f)) return;
+  const uint32_t* mk = (G->mask && r == 0) ? q.mask : nullptr;
+  const int64_t pos = int64_t(q.P->position) + q.base_add + r;
+  sample_row<true>(logits + size_t(q.first + r) * ld, V, pos, G, mk, q.cz + size_t(r) * V, q.ci + size_t(r) * V,
+                   q.out + r);
 }
 
 // The best (value, index) of a block's candidates, one a thread (score_better's order), and the thread holding it.
@@ -563,16 +737,19 @@ __device__ flyx_round_result* new_entry(DevParams* P, flyx_round_result* ring) {
 }
 
 __global__ void k_accept(DevParams* P, const DevGen* G, const int* drafts, const int* choice, int width,
-                         flyx_round_result* ring, Reply reply, const float* draft_prob, const float* draft_margin) {
+                         flyx_round_result* ring, Reply reply, const float* draft_prob, const float* draft_margin,
+                         int fold) {
   pdl_trigger();
   flyx_round_result* e = new_entry(P, ring);
   if (P->stopped) {
     P->noop = 1;
+    P->fold = 0;  // the round's kernels folded the one before's
     e->stopped = 1;
     e->position = P->position;
     return;
   }
   P->noop = 0;
+  P->fold = fold;
   const int n = ops::accepted_drafts(drafts, choice, width, G->stop, G->n_stop);
   e->n_tokens = n + 1;
   e->n_accepted = n;
@@ -643,17 +820,19 @@ __global__ void k_child_logits(const float* logits, int ld, int from, int rows, 
 // request asks for relaxed rules (stats from k_row_stats, the logits the head chose from).
 __global__ void k_accept_tree(DevParams* P, const DevGen* G, const int* drafts, const int* choice, int width,
                               flyx_round_result* ring, Reply reply, TreeRows* tree, const float* logits, int ld,
-                              const float* stats, const float* draft_prob, const float* draft_margin) {
+                              const float* stats, const float* draft_prob, const float* draft_margin, int fold) {
   pdl_trigger();
   flyx_round_result* e = new_entry(P, ring);
   if (tree) tree->n_taken = 0;
   if (P->stopped) {
     P->noop = 1;
+    P->fold = 0;  // the round's kernels folded the one before's
     e->stopped = 1;
     e->position = P->position;
     return;
   }
   P->noop = 0;
+  P->fold = fold;
   const bool relaxed = logits && (G->accept_min_p > 0.f || G->accept_typical > 0.f);
   const bool on = tree_on(tree);
   auto parent = [&](int c) { return on ? int(tree->path[c][tree->depth[c] - 1]) : c - 1; };
@@ -726,22 +905,47 @@ void argmax_rows(const float* logits, int ld, int V, int* out, int rows, float* 
   k_argmax_final<<<rows, 32, 0, st>>>(scratch, iscratch, chunks, out, nullptr);
 }
 
+void choose_rows_greedy(const float* logits, int ld, int V, int rows, const DevGen* G, const uint32_t* mask,
+                        float* scratch, int* iscratch, int* out, cudaStream_t st) {
+  const int chunks = ceil_div(V, kArgChunk);
+  k_argmax_partial<<<dim3(rows, chunks), 256, 0, st>>>(logits, ld, V, scratch, iscratch, G, mask);
+  k_argmax_final<<<rows, 32, 0, st>>>(scratch, iscratch, chunks, out, G);
+}
+
 void choose_rows(const float* logits, int ld, int V, int rows, const DevParams* P, int base_add, const DevGen* G,
                  const uint32_t* mask, float* cz, int* ci, float* scratch, int* iscratch, int* out, cudaStream_t st,
                  const TreeRows* tree, int tree_from) {
   // Both paths are enqueued so a captured round serves greedy and sampled
   // requests alike; each kernel reads G and returns early when not chosen.
-  const int chunks = ceil_div(V, kArgChunk);
-  k_argmax_partial<<<dim3(rows, chunks), 256, 0, st>>>(logits, ld, V, scratch, iscratch, G, mask);
-  k_argmax_final<<<rows, 32, 0, st>>>(scratch, iscratch, chunks, out, G);
-  k_sample<<<rows, kSampleThreads, 0, st>>>(logits, ld, V, P, base_add, G, mask, cz, ci, out, tree, tree_from);
+  choose_rows_greedy(logits, ld, V, rows, G, mask, scratch, iscratch, out, st);
+  k_sample<true><<<rows, kSampleThreads, 0, st>>>(logits, ld, V, P, base_add, G, mask, cz, ci, out, tree, tree_from);
 }
 
 void sample_rows(const float* logits, int ld, int V, int rows, const DevParams* P, int base_add, const DevGen* G,
                  const uint32_t* mask, float* cz, int* ci, int* out, cudaStream_t st, const TreeRows* tree,
                  int tree_from) {
   if (rows <= 0 || !G || !P) return;
-  k_sample<<<rows, kSampleThreads, 0, st>>>(logits, ld, V, P, base_add, G, mask, cz, ci, out, tree, tree_from);
+  k_sample<true><<<rows, kSampleThreads, 0, st>>>(logits, ld, V, P, base_add, G, mask, cz, ci, out, tree, tree_from);
+}
+
+void sample_rows_generic(const float* logits, int ld, int V, int rows, const DevParams* P, int base_add,
+                         const DevGen* G, const uint32_t* mask, float* cz, int* ci, int* out, cudaStream_t st,
+                         const TreeRows* tree, int tree_from) {
+  if (rows <= 0 || !G || !P) return;
+  k_sample<false><<<rows, kSampleThreads, 0, st>>>(logits, ld, V, P, base_add, G, mask, cz, ci, out, tree, tree_from);
+}
+
+void sample_seqs(const SampleSeq* seqs, int n, const float* logits, int ld, int V, cudaStream_t st) {
+  for (int i0 = 0; i0 < n; i0 += kSampleSeqs) {
+    SampleSeqs t{};
+    t.n = std::min(kSampleSeqs, n - i0);
+    int rows = 0;
+    for (int j = 0; j < t.n; ++j) {
+      t.s[j] = seqs[i0 + j];
+      rows += t.s[j].rows;
+    }
+    if (rows > 0) k_sample_seqs<<<rows, kSampleThreads, 0, st>>>(t, logits, ld, V);
+  }
 }
 
 void penalize_rows(float* logits, int ld, int V, int rows, const DevGen* G, Reply reply, const int* drafts,
@@ -775,15 +979,15 @@ void topk_rows(const float* logits, int ld, int V, int k, int* idx, float* val, 
 
 void accept(DevParams* P, const DevGen* G, const int* drafts, const int* choice, int width,
             flyx_round_result* ring, Reply reply, cudaStream_t st, const float* draft_prob,
-            const float* draft_margin) {
-  k_accept<<<1, 1, 0, st>>>(P, G, drafts, choice, width, ring, reply, draft_prob, draft_margin);
+            const float* draft_margin, bool fold) {
+  k_accept<<<1, 1, 0, st>>>(P, G, drafts, choice, width, ring, reply, draft_prob, draft_margin, int(fold));
 }
 
 void accept_tree(DevParams* P, const DevGen* G, const int* drafts, const int* choice, int width,
                  flyx_round_result* ring, Reply reply, TreeRows* tree, const float* logits, int ld,
-                 const float* stats, cudaStream_t st, const float* draft_prob, const float* draft_margin) {
+                 const float* stats, cudaStream_t st, const float* draft_prob, const float* draft_margin, bool fold) {
   k_accept_tree<<<1, 1, 0, st>>>(P, G, drafts, choice, width, ring, reply, tree, logits, ld, stats, draft_prob,
-                                 draft_margin);
+                                 draft_margin, int(fold));
 }
 
 void prefill_done(DevParams* P, int n, const int* choice, int sample, flyx_round_result* ring, const DevGen* G,

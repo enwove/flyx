@@ -18,6 +18,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -55,7 +56,9 @@ struct RefModel {
   std::unordered_map<int, double> packed_scale;
   std::vector<std::unique_ptr<std::vector<double>>> owned;
   std::vector<std::unique_ptr<flyx_tensor_view>> owned_views;
-  std::unordered_set<const flyx_tensor_view*> a16;   // inputs rounded to bf16 (NVFP4 weights)
+  std::unordered_set<const flyx_tensor_view*> a16;   // inputs rounded to bf16 (NVFP4 weights; float linears, as
+                                                         // the engine's bf16 GEMMs take them)
+  std::unordered_set<const flyx_tensor_view*> a16x2;  // ... or as two bf16 parts (float linears: a routed model's)
   std::unordered_set<const flyx_tensor_view*> a16h;  // ... and held as binary16 over a row's scale (GGML blocks)
   std::unordered_set<const flyx_tensor_view*> q8;    // ... or, in every pass, as 8-bit integers with a scale per
                                                          // 32 values (FLYX_ACT_Q8)
@@ -68,6 +71,14 @@ struct RefModel {
   // Every residual add of the stack a weight with NVFP4 inputs and the embedding a bf16 table: the engine keeps a
   // prefill pass's residual in bf16 (as vLLM, SGLang and basalt do), each sum in float32 then rounded.
   bool res16 = false;
+  // A model with hyper-connections (an HC block): the engine takes its bf16 GEMMs' inputs on three bf16 parts in
+  // every pass (parts3_model), so its float linears' inputs stay exact here (none in a16), its drafters' and DSpine's
+  // bridge's too (DSpineBridge::exact).
+  bool hyper = false;
+  // A model with routed experts and no hyper-connections (an MOE block in its target): the engine takes its bf16
+  // GEMMs' inputs on two bf16 parts in every pass of 1..16 rows (parts2_model), so its float linears' inputs take two
+  // parts here (a16x2 in a16's place), in every pass, its drafters' and DSpine's bridge's too (DSpineBridge::two).
+  bool routed = false;
   // Option profile=1: milliseconds by kind of node, printed when the model closes.
   bool profile = false;
   // Option vision_room=N (tests): the encoder holds N patches of one image, as a GPU short of memory would, so a test
@@ -113,17 +124,19 @@ double residual_add(const RefModel* M, int rows, double x, double y) {
   return rows > FLYX_MAX_ROWS && M->res16 ? flyx::ops::round_bf16(x + y) : x + y;
 }
 
-// A linear layer as the engine runs it: NVFP4 weights see bf16-rounded inputs, GGML block weights those inputs
-// as binary16 over a row's scale, or 8-bit inputs in every pass when the weight says so; NVFP4 weights NVFP4
-// inputs when the weight says so and the engine's GEMM takes more than FLYX_MAX_ROWS rows at once.  This
-// reference computes some layers a row at a time: `rows` are the rows of this call, `gemm_rows` those the engine's
-// GEMM takes together (the pass's, for a layer it runs over the whole pass).
+// A linear layer as the engine runs it: NVFP4 weights and float linears of K % 32 == 0 (the target's, the drafters')
+// see bf16-rounded inputs (a routed model's float linears two bf16 parts of them, a16x2), GGML block weights those
+// inputs as binary16 over a row's scale, or 8-bit inputs in every
+// pass when the weight says so; NVFP4 weights NVFP4 inputs when the weight says so and the engine's GEMM takes more
+// than FLYX_MAX_ROWS rows at once.  This reference computes some layers a row at a time: `rows` are the rows of this
+// call, `gemm_rows` those the engine's GEMM takes together (the pass's, for a layer it runs over the whole pass).
 void lin(const RefModel* M, int wi, const double* x, int rows, int K, int N, double* y, int gemm_rows) {
   const flyx_tensor_view* w = M->w(wi);
   if (M->q8.count(w)) flyx::ops::linear_a8(x, rows, K, w, N, y);
   else if (gemm_rows > FLYX_MAX_ROWS && M->a4.count(w)) flyx::ops::linear_a4(x, rows, K, w, N, y);
   else if (M->a16h.count(w)) flyx::ops::linear_a16h(x, rows, K, w, N, y);
   else if (M->a16.count(w)) flyx::ops::linear_a16(x, rows, K, w, N, y);
+  else if (M->a16x2.count(w)) flyx::ops::linear_a16x2(x, rows, K, w, N, y);
   else flyx::ops::linear(x, rows, K, w, N, y);
 }
 
@@ -140,6 +153,7 @@ void lin_expert(const RefModel* M, int wi, int e, const double* x, int K, int N,
   else if (gemm_rows > FLYX_MAX_ROWS && M->a4.count(w)) flyx::ops::linear_a4(x, 1, K, &slice, N, y);
   else if (M->a16h.count(w)) flyx::ops::linear_a16h(x, 1, K, &slice, N, y);
   else if (M->a16.count(w)) flyx::ops::linear_a16(x, 1, K, &slice, N, y);
+  else if (M->a16x2.count(w)) flyx::ops::linear_a16x2(x, 1, K, &slice, N, y);
   else flyx::ops::linear(x, 1, K, &slice, N, y);
 }
 
@@ -234,9 +248,27 @@ struct RefSeq {
   int head_pos = -1;                   // sequence position head_h was captured for (-1: none)
   Vec head_logits;  // the head's rows of the last pass, vocab each (logits())
   bool stopped = false;
+  // Its round's failure in a batch (launch_batch: its rows' computation failed), the state past its position unknown:
+  // its read, its launches (round_refused) and the calls that read or build on its state (prefill, checkpoint, logits,
+  // replay_head's choice, a delta's snapshot_load) report it until a recovery from a known state: a rewind (the state
+  // reset), a restore of a checkpoint at or before its position, or a whole snapshot's load.
+  std::optional<std::string> failed;
   std::deque<flyx_round_result> ring;
-  // A launch_batch member's failure after a member before it ran: read from it once its rounds before are read.
+  // A launch_batch member that launch() refused after a member before it ran, its state as it was: read from it once
+  // its rounds before are read (failed_launch_ahead: the ring's results when it was refused, counted down as they are
+  // read), a round launched after it read after it; the first such refusal stands while it is unread.
   std::string failed_launch;
+  size_t failed_launch_ahead = 0;
+  void keep_failed_launch(const std::string& why) {
+    if (!failed_launch.empty()) return;
+    failed_launch = why;
+    failed_launch_ahead = ring.size();
+  }
+  bool failed_launch_due() const { return !failed_launch.empty() && failed_launch_ahead == 0; }
+  void clear_failed_launch() {
+    failed_launch.clear();
+    failed_launch_ahead = 0;
+  }
   uint64_t seq_no = 0;
   std::vector<int32_t> oracle;
   std::vector<int> counts;   // how often each token was chosen in this reply (set_reply; for the penalties)
@@ -290,6 +322,7 @@ void reset_state(RefSeq* s) {
   s->prev_pos3d_at = -1;
   s->head_pos = -1;
   s->stopped = false;
+  s->failed.reset();
 }
 
 // residual16: a target pass whose residual is bf16 (residual_add), where an injected row is stored so too.
@@ -1274,8 +1307,10 @@ void dspine_block(RefSeq* s, const flyx_dspine_block& d, int width) {
   ids[0] = s->anchor;
   Vec x;
   embed_rows(s, M->block(d.embed).embed, ids.data(), B, &x);
-  const flyx::ops::DSpineBridge br{H,           d.code,           d.rank,           d.bridge_eps, f64(M, d.codebook),
-                                    f64(M, d.gate), f64(M, d.pred), f64(M, d.prev), M->vec(d.gate_bias).data()};
+  // The bridge's GEMMs on bf16 inputs as the engine's, a hyper-connected model's on exact ones (its three bf16 parts),
+  // a routed one's on two bf16 parts.
+  const flyx::ops::DSpineBridge br{H, d.code, d.rank, d.bridge_eps, f64(M, d.codebook), f64(M, d.gate), f64(M, d.pred),
+                                    f64(M, d.prev), M->vec(d.gate_bias).data(), M->hyper, M->routed};
   Vec before(size_t(B) * H), rms(B), g(size_t(B) * d.rank);
   for (int j = 0; j < d.layers; ++j) {
     const auto& l = slayer(M, d, j);
@@ -2025,6 +2060,73 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     std::unordered_set<int> lookup_tables;
     for (const auto& b : m->blocks)
       if (b.kind == FLYX_BLOCK_PLE) lookup_tables.insert(b.ple.table);
+    // The linears on float weights (bf16, F16, F32, F64 and F8_E4M3 files', and a stack's members held in bf16) of
+    // K % 32 == 0 that the engine runs on its bf16 GEMMs, whose inputs it rounds to bf16 in every pass, as the Python
+    // references round them (python/reference/flyx_ref/load.py a16_of; gemm_rows takes those of other K in float32 at
+    // 1..16 rows): the target's and its drafters' (DSpine's bridge: ops/dspine/ref.h).  Not an output head's (a round's
+    // rows of it take float32, three bf16 parts: heads are read through linear() here), not the matrices the engine
+    // runs in float32 (control projections whose file keeps them in float32, binary16 or float64, loader/bind.cpp
+    // lin_f32; a shared expert's router, a vector; the vision stem, gemm_f32), not the vision encoder's (its 1..16 rows
+    // on three bf16 parts, Launch::parts3), and none of a model with hyper-connections (a Qwen4Exp file's of more than
+    // one stream: the engine takes its 1..16 rows on three bf16 parts in every pass, parts3_model; its DSpine bridge's
+    // exact too, dspine_block).  A model with routed experts (routed) takes them as two bf16 parts (a16x2).
+    std::unordered_set<int> bf16_gemm;
+    auto f32_file = [&](int w) {
+      const flyx_tensor_view* t = w < desc->n_weights ? desc->weights[w].t : nullptr;
+      return t && (t->dtype == FLYX_DT_F32 || t->dtype == FLYX_DT_F16 || t->dtype == FLYX_DT_F64);
+    };
+    m->hyper = std::any_of(m->blocks.begin(), m->blocks.end(),
+                           [](const flyx_block& b) { return b.kind == FLYX_BLOCK_HC; });
+    {
+      std::unordered_set<int> mtp_ffn;  // an MTP layer's FFN block is a drafter's: the target's experts decide
+      for (const flyx_block& b : m->blocks)
+        if (b.kind == FLYX_BLOCK_MTP) mtp_ffn.insert(b.mtp.mlp);
+      for (int i = 0; i < int(m->blocks.size()); ++i)
+        m->routed = m->routed || (m->blocks[size_t(i)].kind == FLYX_BLOCK_MOE && !mtp_ffn.count(i));
+      m->routed = m->routed && !m->hyper;
+    }
+    for (const flyx_block& b : m->blocks) {
+      if (m->hyper) break;
+      std::vector<int> ws;
+      if (b.kind == FLYX_BLOCK_GDN) ws = {b.gdn.qkv, b.gdn.z, b.gdn.b, b.gdn.a, b.gdn.out};
+      else if (b.kind == FLYX_BLOCK_ATTN)
+        ws = {b.attn.q, b.attn.k, b.attn.v, b.attn.o, b.attn.has_indexer ? b.attn.index_q : -1,
+              b.attn.has_indexer ? b.attn.index_k : -1};
+      else if (b.kind == FLYX_BLOCK_MLP) ws = {b.mlp.gate, b.mlp.up, b.mlp.down};
+      else if (b.kind == FLYX_BLOCK_REL_ATTN) {
+        const flyx_rel_attn_block& r = b.rel_attn;
+        ws = {r.q, r.k, r.v, r.o, r.gate, r.rel};
+        for (int w : {r.sink_proj, r.k_conv_proj, r.v_conv_proj})
+          if (w >= 0 && !f32_file(w)) ws.push_back(w);
+      } else if (b.kind == FLYX_BLOCK_MOE) {
+        if (b.moe.router >= 0 && !f32_file(b.moe.router)) ws = {b.moe.router};
+        if (b.moe.has_shared) ws.insert(ws.end(), {b.moe.shared_gate, b.moe.shared_up, b.moe.shared_down});
+      } else if (b.kind == FLYX_BLOCK_PLE) {
+        ws = {b.ple.key, b.ple.value};  // on the table's rows, decoded (its table a lookup's)
+      } else if (b.kind == FLYX_BLOCK_MTP) {
+        ws = {b.mtp.fc};  // its attention and MLP blocks are ATTN and MLP blocks
+      } else if (b.kind == FLYX_BLOCK_DFLASH2) {
+        ws = {b.dflash2.fc, b.dflash2.sel_hid};
+      } else if (b.kind == FLYX_BLOCK_DFLASH2_LAYER) {
+        const flyx_dflash2_layer_block& l = b.dflash2_layer;
+        ws = {l.q, l.k, l.v, l.o, l.gate, l.up, l.down, l.attn_conv_proj, l.mlp_conv_proj};
+      } else if (b.kind == FLYX_BLOCK_DSPINE) {
+        ws = {b.dspine.fc};
+      } else if (b.kind == FLYX_BLOCK_DSPINE_LAYER) {
+        const flyx_dspine_layer_block& l = b.dspine_layer;
+        ws = {l.q, l.k, l.v, l.o, l.gate, l.up, l.down};
+      } else if (b.kind == FLYX_BLOCK_DSPARK) {
+        ws = {b.dspark.joint_proj};  // its Markov head (markov_w2) a head: candidates scored on float32 rows
+      } else if (b.kind == FLYX_BLOCK_DSPARK_LAYER) {
+        const flyx_dspark_layer_block& l = b.dspark_layer;
+        ws = {l.q, l.k, l.v, l.o, l.gate, l.up, l.down, l.k_ctx, l.v_ctx};
+      } else if (b.kind == FLYX_BLOCK_EAGLE4) {
+        const flyx_eagle4_block& e = b.eagle4;
+        ws = {e.fc, e.q, e.k, e.v, e.o, e.gate, e.up, e.down, e.cand_down, e.cand_up};
+      }
+      for (int w : ws)
+        if (w >= 0) bf16_gemm.insert(w);
+    }
     for (int i = 0; i < desc->n_weights; ++i) {
       const flyx_weight& w = desc->weights[i];
       if (!w.t) throw std::runtime_error("weight " + std::to_string(i) + " has no tensor");
@@ -2145,10 +2247,14 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
         if (h.as == Held::kQ8) m->a16h.insert(v.get());
         if (h.as == Held::kQ8 && h.q8) m->q8.insert(v.get());
         if (h.as == Held::kNvfp4) m->a16.insert(v.get());
+        else if (h.as == Held::kBf16 && w.t->shape[1] % 32 == 0 && bf16_gemm.count(i))
+          (m->routed ? m->a16x2 : m->a16).insert(v.get());
         if (h.as == Held::kNvfp4 && h.a4) m->a4.insert(v.get());
       } else {
         if (blocks) m->a16h.insert(v.get());
         if (nvfp4 || q_fp4) m->a16.insert(v.get());
+        else if (floats && !q_q8 && w.t->ndim == 2 && w.t->shape[1] % 32 == 0 && bf16_gemm.count(i))
+          (m->routed ? m->a16x2 : m->a16).insert(v.get());
         if ((blocks && w.activations == FLYX_ACT_Q8) || q_q8) m->q8.insert(v.get());
         if (nvfp4 && w.activations == FLYX_ACT_NVFP4) m->a4.insert(v.get());
       }
@@ -2459,6 +2565,7 @@ int prefill_ex(flyx_plan* bp, flyx_seq* bs, const flyx_prefill_input* in, const 
   RefSeq* s = as_s(bs);
   if (p->phase != FLYX_PHASE_PREFILL) return fail("not a prefill plan");
   if (!in || !in->tokens) return fail("prefill_ex: null input");
+  if (s->failed) return fail(*s->failed);
   const int32_t n = in->n;
   if (n <= 0 || n > p->max_rows) return fail("prefill chunk size out of range");
   if (!flyx_room(s->position + n, s->max_ctx)) return fail("context is full");
@@ -2875,12 +2982,20 @@ void verify_given_tree(RefPlan* plan, RefSeq* s) {
   std::copy(parents.begin(), parents.end(), result.parents);
 }
 
-int launch(flyx_plan* bp, flyx_seq* bs, const flyx_gen_params* g) {
-  RefPlan* p = as_p(bp);
-  RefSeq* s = as_s(bs);
+// What launch() refuses before it runs anything: a sequence that keeps a failure, a plan of no round, relaxed
+// acceptance.
+int round_refused(const RefPlan* p, const RefSeq* s, const flyx_gen_params* g) {
+  if (s->failed) return fail(*s->failed);
   if (p->phase != FLYX_PHASE_ROUND) return fail("not a round plan");
   if (p->width > 0 && (g->accept_min_p > 0.f || g->accept_typical > 0.f))
     return fail("relaxed acceptance: not in this backend");
+  return 0;
+}
+
+int launch(flyx_plan* bp, flyx_seq* bs, const flyx_gen_params* g) {
+  RefPlan* p = as_p(bp);
+  RefSeq* s = as_s(bs);
+  if (const int rc = round_refused(p, s, g)) return rc;
   s->gen = *g;
   s->noop = false;
   try {
@@ -2899,18 +3014,31 @@ int launch(flyx_plan* bp, flyx_seq* bs, const flyx_gen_params* g) {
 
 int read_result(flyx_seq* bs, flyx_round_result* out) {
   RefSeq* s = as_s(bs);
-  if (s->ring.empty() && !s->failed_launch.empty()) return fail(std::exchange(s->failed_launch, std::string()));
+  if (s->failed) {
+    s->ring.clear();  // its rounds' results go with the failure
+    return fail(*s->failed);
+  }
+  if (s->failed_launch_due()) return fail(std::exchange(s->failed_launch, std::string()));
   if (s->ring.empty()) return fail("no round in flight");
   *out = s->ring.front();
   s->ring.pop_front();
+  if (!s->failed_launch.empty()) --s->failed_launch_ahead;
   return 0;
 }
 
 int rewind(flyx_seq* bs, int32_t pos, int32_t anchor) {
   RefSeq* s = as_s(bs);
+  if (s->failed) {  // what its failed round wrote is not known: the state from position 0, no checkpoint standing
+    s->ring.clear();
+    s->clear_failed_launch();
+    for (Ckpt& ck : s->ck) ck.valid = false;
+    reset_state(s);
+    s->anchor = anchor;
+    return pos == 0;
+  }
   if (pos > s->position) return fail("cannot rewind forward");
   s->ring.clear();
-  s->failed_launch.clear();
+  s->clear_failed_launch();
   if (pos == 0) {
     reset_state(s);  // a failed snapshot load may have written state before advancing the position
     s->anchor = anchor;
@@ -2946,6 +3074,7 @@ int rewind(flyx_seq* bs, int32_t pos, int32_t anchor) {
 int checkpoint(flyx_seq* bs, int32_t c) {
   RefSeq* s = as_s(bs);
   if (c < 0 || c >= FLYX_CHECKPOINTS) return fail("bad checkpoint slot");
+  if (s->failed) return fail(*s->failed);
   const Slot& sl = s->slot[cur_slot(s)];
   const bool has_head = s->head_pos == s->position && s->position > 0 && int(s->head_h.size()) == s->m->hidden;
   s->ck[c] = {true, s->position, s->rope_delta, sl.S, sl.conv, sl.sc, {}, has_head, has_head ? s->head_h : Vec{}};
@@ -2959,6 +3088,11 @@ int checkpoint(flyx_seq* bs, int32_t c) {
 int restore(flyx_seq* bs, int32_t c, int32_t anchor) {
   RefSeq* s = as_s(bs);
   if (c < 0 || c >= FLYX_CHECKPOINTS || !s->ck[c].valid) return -1;
+  // After a failed round the positions from the sequence's own on may hold what it wrote: a checkpoint past them needs
+  // them, and those past the one restored go (as the CUDA backend's restore).
+  const bool failed = s->failed.has_value();
+  if (failed && s->ck[c].pos > s->position)
+    return fail("restore after a failed call: a whole snapshot or a rewind to zero recovers its state");
   for (auto& sl : s->slot) sl.replay_valid = false;
   Slot& sl = s->slot[cur_slot(s)];
   sl.S = s->ck[c].S;
@@ -2978,13 +3112,18 @@ int restore(flyx_seq* bs, int32_t c, int32_t anchor) {
               s->hidden_at.begin() + size_t(s->position - 1) * s->m->ring_width);
   s->anchor = anchor;
   s->stopped = false;
+  if (failed)
+    for (Ckpt& ck : s->ck)
+      if (ck.pos > s->position) ck.valid = false;
+  s->failed.reset();
   s->ring.clear();
-  s->failed_launch.clear();
+  s->clear_failed_launch();
   return s->position;
 }
 
 int logits(flyx_seq* bs, int32_t row, float* out) {
   RefSeq* s = as_s(bs);
+  if (s->failed) return fail(*s->failed);
   const size_t V = size_t(s->m->vocab);
   if (row < 0 || s->head_logits.size() < (size_t(row) + 1) * V) return fail("logits: no such row in the last pass");
   for (size_t i = 0; i < V; ++i) out[i] = float(s->head_logits[size_t(row) * V + i]);
@@ -3141,6 +3280,8 @@ int snapshot_load(flyx_seq* bs, const flyx_host_pieces* src, uint64_t bytes, int
           src, bytes, layout_hash(s->m), s->max_ctx, s->position,
           [&](int begin, int pos, int flags) { return snapshot_size(s, begin, pos, flags); }, &h, &err))
     return fail(err);
+  // A delta builds on the state before it, which a failed round left unknown: only a whole snapshot recovers it.
+  if (s->failed && h.begin > 0) return fail(*s->failed);
   HostCursor in{src, sizeof h};
   auto get = [&](double* v, size_t n) { in.get(v, n * sizeof(double)); };
   const auto& states = s->m->states;
@@ -3183,8 +3324,11 @@ int snapshot_load(flyx_seq* bs, const flyx_host_pieces* src, uint64_t bytes, int
   s->prev_pos3d_at = -1;
   s->anchor = anchor;
   s->stopped = false;
+  if (s->failed)  // no checkpoint of the sequence stands after it (as the CUDA backend's load)
+    for (Ckpt& ck : s->ck) ck.valid = false;
+  s->failed.reset();
   s->ring.clear();
-  s->failed_launch.clear();
+  s->clear_failed_launch();
   return s->position;
 }
 
@@ -3192,8 +3336,9 @@ int replay_head(flyx_plan* bp, flyx_seq* bs, const flyx_gen_params* sample) {
   RefPlan* p = as_p(bp);
   RefSeq* s = as_s(bs);
   if (!p || !s) return fail("replay_head: null plan or sequence");
-  if (!sample) return s->head_pos > 0 ? s->head_pos : 0;
+  if (!sample) return s->head_pos > 0 && !s->failed ? s->head_pos : 0;
   if (p->phase != FLYX_PHASE_PREFILL) return fail("replay_head: not a prefill plan");
+  if (s->failed) return fail(*s->failed);
   if (s->head_pos <= 0 || s->head_pos != s->position || int(s->head_h.size()) != s->m->hidden) return 1;
   if (!flyx_room(s->position, s->max_ctx)) return fail("context is full");
   const flyx_head_block* hb = nullptr;
@@ -3221,7 +3366,12 @@ int replay_head(flyx_plan* bp, flyx_seq* bs, const flyx_gen_params* sample) {
   return 0;
 }
 
-// The float64 reference runs each sequence's round in turn: what each gets alone, by definition.
+// The float64 reference runs each sequence's round in turn: what each gets alone, by definition.  A batch of one is
+// launch().  A refused batch is launched again member by member (core/exec/scheduler.cpp), so it fails only before any
+// member's round went out: at a member a failed round left (RefSeq::failed), or where launch() refuses the first one.
+// A later member launch() refuses keeps its state, and its refusal for its read once its rounds before are read
+// (RefSeq::failed_launch); a member whose round ran and failed is its sequence's failure (RefSeq::failed), the state
+// past its position unknown.  The others run.
 int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens,
                  int32_t n) {
   int rows = 0;
@@ -3231,13 +3381,18 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
     rows += as_p(plans[i])->width + 1;
   }
   if (n < 1 || rows > FLYX_MAX_ROWS) return fail("launch_batch: 1 to FLYX_MAX_ROWS rows");
-  // A refused batch is launched again member by member (core/exec/scheduler.cpp): it fails only before any member
-  // ran.  A member that fails after one ran fails alone, its error read from it.
+  if (n == 1) return launch(plans[0], seqs[0], gens[0]);  // a round alone: its failure is the call's
   for (int32_t i = 0; i < n; ++i)
-    if (launch(plans[i], seqs[i], gens[i]) != 0) {
-      if (i == 0) return -1;
-      as_s(seqs[i])->failed_launch = g_error;
+    if (as_s(seqs[i])->failed) return fail(*as_s(seqs[i])->failed);
+  for (int32_t i = 0; i < n; ++i) {
+    RefSeq* s = as_s(seqs[i]);
+    if (const int rc = round_refused(as_p(plans[i]), s, gens[i])) {
+      if (i == 0) return rc;
+      s->keep_failed_launch(g_error);
+    } else if (launch(plans[i], seqs[i], gens[i]) != 0) {
+      s->failed = g_error;
     }
+  }
   return 0;
 }
 
@@ -3273,6 +3428,9 @@ const flyx_backend_api kApi = {
     nullptr,  // seq_limits: a pass is bounded by its plan's rows only
     nullptr,  // keep_lent_pages: it moves no pages
     vision_room,
+    nullptr,  // host_pinned: it pins no host memory
+    nullptr,  // prefill_rows: row by row, a pass of any length runs alike
+    nullptr,  // prefill_reads: every position's drafter context, as the reference computes it
 };
 
 }  // namespace

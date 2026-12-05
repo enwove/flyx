@@ -211,7 +211,7 @@ struct RoundColumns {
 struct RoundGluArgs {
   const float* gu = nullptr;  // null: no SwiGLU
   int ld = 0, I = 0, col0 = 0;
-  Out o{nullptr, nullptr, nullptr, nullptr};
+  Out o{nullptr, nullptr};
 };
 
 // The launch's column of a SwiGLU's group g whose j-th column (0..63: 32 of gate, then 32 of up; the up run alone:

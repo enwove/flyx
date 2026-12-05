@@ -27,6 +27,7 @@
 #include "core/plan/request_plan.h"
 #include "core/os/os.h"
 #include "core/render/chat.h"
+#include "core/speculation/batch_schedule.h"
 #include "core/speculation/calibrate.h"
 #include "core/speculation/controller.h"
 #include "core/speculation/round_costs.h"
@@ -281,7 +282,8 @@ class Engine {
   // drafter's state follows its own rounds only; 0 otherwise, a round costing the same at any context); round_name(i)
   // says so ("mtp 3", "0", "dflash2 tree 11", "dv tree 31", "dv warm-up": a round of no drafts of a drafter,
   // Model::restarts).  round_trunks()[i]: a tree's trunk, the drafter's chain its first drafts are (its widest chain's
-  // width); 0 for a chain; -1 for a tree without one (a drafter that drafts nothing but trees: SpecController).
+  // width); 0 for a chain; -1 for a tree rated by the tokens its rounds give (a drafter that drafts nothing but trees,
+  // or whose trees are rated so, Model::trees_best_first: SpecController).
   const std::vector<int>& widths() const { return plans_.widths; }
   const std::vector<int>& round_drafters() const { return plans_.drafters; }
   const std::vector<bool>& round_trees() const { return plans_.drafter_trees; }
@@ -328,7 +330,15 @@ class Engine {
   flyx_plan* round_plan(size_t i) const { return plans_.rounds[i]; }
   // Rounds whose drafts the engine gives (EngineOptions::lookup): no drafter runs.
   const std::vector<int>& lookup_widths() const { return plans_.given_widths; }
+  // The rows a round of several sessions may hold: FLYX_MAX_ROWS, or where the backend lowers wide rounds of given
+  // drafts (plans' wide_given_widths: its rounds of up to FLYX_MAX_WIDE_ROWS rows, every row its 1..16-row bits) as
+  // many as the widest of them, lookup rounds or not (Plans::batch_rows).
+  int batch_rows() const { return plans_.batch_rows; }
   const std::vector<double>& lookup_ms() const { return lookup_ms_; }
+  // Rounds of several sessions timed at load (time_batches, batch_timing_mixes): the sessions the memory plan seats at
+  // once running each drafter's chains together and the target's rounds at every tile's ends (BatchCostModel::build);
+  // empty where the engine was loaded for one session or the plan seats fewer than two at once.
+  const std::vector<BatchCostModel::Timed>& batch_timings() const { return batch_timings_; }
   flyx_plan* lookup_plan(size_t i) const { return plans_.given[i]; }
   // Rounds that verify a tree of given drafts (gen.parents), where the backend has them; empty: none.
   const std::vector<int>& tree_widths() const { return plans_.tree_widths; }
@@ -359,7 +369,9 @@ class Engine {
   void drop_encoded_images_for_test() const { vision_cache_.clear_embeddings(); }
   // Prefill passes reproduce a longer pass bit for bit when they start at a multiple of this.
   int prefill_align() const { return prefill_align_; }
-  // Rows per prefill pass: the option, as a multiple of prefill_align().
+  // Rows per prefill pass at most: the load's (the option or the automatic size, as a multiple of prefill_align();
+  // wider where the load widens them: widen_prefill, layer_major_passes), or the current request plan's
+  // (set_pass_rows).  A prefill loan's session takes its loan's wider passes (active_prefill_chunk).
   int prefill_chunk() const { return prefill_chunk_; }
   // The load's own pass size, of which wider passes join whole ones (prefill_end): where a prompt's passes end in a
   // pass of a round's rows or fewer (a round's bits, numerics.md: K) goes by it, whatever width the passes join to.
@@ -368,8 +380,12 @@ class Engine {
   int backend_max_prefill_rows() const {
     return device_.max_prefill_rows > 0 ? device_.max_prefill_rows : INT32_MAX;
   }
-  // Where a pass from `pos` ends: at most `most` rows (0: prefill_chunk()), whole passes of prefill_base() joined.
+  // Where the caller's pass from `pos` of a prompt of `tokens` ends before the next cut: at most `most` rows (0:
+  // prefill_chunk()), whole passes of prefill_base() joined (prefill_passes.h caller_pass_end).
   int prefill_end(int pos, int tokens, int next_cut, int most = 0) const;
+  // The rows the backend runs a pass of within prefill_chunk() (flyx_backend_api::prefill_rows; prefill_passes.h); a
+  // session's within its own passes: Session::backend_rows.
+  int prefill_rows() const { return prefill_rows_; }
   // What `s`'s own state lets one prefill pass take (flyx_seq_limits: CUDA's pageable K/V rings bound its rows, its
   // window rings how far a pass runs past the snapshot it keeps); INT32_MAX each where the backend reports none, the
   // session's own passes (Session::pass_rows) each where it fails to.
@@ -379,10 +395,13 @@ class Engine {
   // if another request arrives.  The loan is the session's whose generation took it: only that session's passes run
   // on its wide plan, and only its generation ends it.  Other sessions see the load's plan and pass width.
   flyx_plan* active_prefill_plan(const Session& s) const;
+  // The caller's rows a pass of `s` (prefill_passes.h PassCuts::chunk): a loan's width, else Session::pass_rows; and
+  // the rows the backend runs a pass of within them (PassCuts::rows): a loan's within its width (prefill_rows, asked
+  // when the loan began), else Session::backend_rows.
   int active_prefill_chunk(const Session& s) const;
-  int active_prefill_end(const Session& s, int pos, int tokens, int next_cut) const;
-  // Admit a prepared request, optionally taking a loan. No result means the caller should retry admission.
-  std::optional<int> open_request(Session& s, int from, int to, bool wait, bool* loaned, std::string* note);
+  int active_backend_rows(const Session& s) const;
+  // Admit a prepared request, taking a loan where `lend` allows one. No result means the caller should retry admission.
+  std::optional<int> open_request(Session& s, int from, int to, bool lend, bool wait, bool* loaned, std::string* note);
   // Ends `s`'s loan (nothing for any other session's): frees the wide plan and returns the lent experts.  Inside its
   // request that takes the prefill barrier (request_boundary(seq, 2)); where the backend refuses it (another request
   // open), the experts stay lent and settle_loan_return() finishes the return later.
@@ -593,8 +612,10 @@ class Engine {
   // recorded with the layout's: the layout first, then the rest, one epoch increment for the boundary however many
   // change.  Returns the epoch it records under.
   uint64_t plan_record(PlanChange change);
-  // Compares a clean non-host-K/V prompt within the probed depth range against a disk-cached pass-compute curve,
-  // invalidating the cache file after consecutive large same-direction divergences so the next load re-measures.
+  // Compares a clean non-host-K/V prompt within the probed depth range, prefilled with the device to itself (its
+  // generation the engine's only one from its start to its first token, Generation::finish_prefill), against a
+  // disk-cached pass-compute curve, invalidating the cache file after consecutive large same-direction divergences so
+  // the next load re-measures.
   void observe_prefill_compute(int prompt_tokens, double prefill_ms);
 
  private:
@@ -684,6 +705,7 @@ class Engine {
     std::atomic<bool> yield_requested{false};
     flyx_plan* wide_plan = nullptr;
     int wide_chunk = 0;
+    int wide_rows = 0;         // the backend's rows within wide_chunk (backend_prefill_rows)
     int base_experts = -1;     // the split the loan returns to
     int current_experts = -1;  // the split while lent
     uint64_t lend_bytes = 0;
@@ -750,11 +772,17 @@ class Engine {
   // line through the two nearest measured ones (through 0 and the one where only one is: the buffers grow with the
   // rows).
   uint64_t workspace_at(int rows) const;
+  // What set_pass_rows did: kSet, the passes set; kRoom, not set for want of room (a lowering refused, the buffers
+  // made again for other rows) or set with the workspace's lease past the ledger's budget, which the room a sequence
+  // gives back may change; kRows, not set because the backend names rows no cut takes for them (prefill_rows, asked
+  // before they are lowered and again once they are), which nothing the move frees changes.
+  enum class PassRows { kSet, kRoom, kRows };
   // Prefill passes of `rows` rows from now on (whole passes of the load's joined: the same bits), the shared buffers
   // and the workspace's lease following: lowered wider first (the buffers grow), or after the wider plan went (they
-  // shrink, over VMM).  Only while no request runs (a request's plan, plan_move).  False with *err: the passes as
-  // they were.
-  bool set_pass_rows(int rows, std::string* err);
+  // shrink, over VMM).  Only while no request runs (a request's plan, plan_move).  Not set (*err): the passes as they
+  // were, or as the buffers could be made again; the plan the passes run and the backend's rows for them
+  // (prefill_rows_) always a pair: a refusal of those rows once the passes are lowered puts back the passes they were.
+  PassRows set_pass_rows(int rows, std::string* err);
   std::map<int, uint64_t> workspace_at_;  // the workspace measured with prefill passes of so many rows
   plan::PlanPoint plan_point(const plan::SessionPlan& session, int experts) const;
   // The backend's cold routes a token at every split (expert_cold_routes, ABI 71) into dyn_.shape, where it reports
@@ -826,7 +854,13 @@ class Engine {
   bool load_backend(std::string* err);
   bool build_and_calibrate_plans(double* t_plans, double* t_rounds, std::string* err);
   bool layer_major_passes(std::string* err);  // after the elastic fit: prefill_rows_like
+  int backend_prefill_rows(int most, std::string* err) const;  // the backend's rows within passes of `most`
+  bool settle_prefill_rows(std::string* err);  // prefill_rows_ for prefill_chunk_ (engine.cpp)
   bool round_refused(int rc, std::string* err);
+  // The load found the device's context failed (round_refused of FLYX_ERR_DEVICE, or memory() saying so once a step
+  // went on without it): it ends with that message, nothing more run on the device (load_with_expert_fit loads no more,
+  // and a record of plain decoding's load it took stands).
+  bool load_lost_device_ = false;
   size_t plain_round() const;  // plain decoding's round among plans_.rounds (SIZE_MAX: none)
   // The prompt the load's rounds are timed on (build_and_calibrate_plans), its last 64 tokens at most.
   std::vector<int32_t> calibration_prompt() const;
@@ -839,6 +873,9 @@ class Engine {
   // Of the workspace, what narrower prefill passes keep on the device (memory()'s workspace_kept: the shared buffers'
   // memory a session's strata pool maps), read at each request plan's estimate and move.
   mutable uint64_t ws_kept_ = 0;
+  uint64_t scratch_reserve(const flyx_memory_info& mi) const;  // the plan's reserve from the floors as they stand
+  int sessions_at_once() const;                     // the sessions the memory plan seats at once (time_batches)
+  int time_batches();  // FLYX_ERR_DEVICE where one of its calls found the device's context failed, else 0
   // The plans lowered and their rounds timed (build_and_calibrate_plans), again after each step of what the backend
   // keeps only to run faster (a second copy of the head: the same output, slower; e.g. an 8 GB card beside a desktop)
   // is given back, where lowering finds no room for the prefill buffers; the time over every pass in lower_ms_ and
@@ -884,7 +921,7 @@ class Engine {
   bool roomy_ = false;
   std::unique_ptr<interfaces::Model> model_;          // the file as blocks, with the drafters in use
   flyx_bmodel* bm_ = nullptr;
-  int prefill_align_ = 1, prefill_chunk_ = 1024;
+  int prefill_align_ = 1, prefill_chunk_ = 1024, prefill_rows_ = 1024;
   int unmerged_chunk_ = 0;  // The load's own chunk where wider passes join it (prefill_base()).
   bool layer_major_widened_ = false;  // layer_major_passes widened prefill_chunk_ beyond the plain-pass workspace fit
   int prefill_cap_ = 0;  // the elastic load's cap on prefill passes of an automatic size (0: none)
@@ -896,6 +933,8 @@ class Engine {
   std::vector<double> round_ms_;            // measured cost of each round plan (core/speculation)
   std::vector<bool> round_timed_;           // ... whether each was timed (not time_rounds' 1.0 stand-in)
   std::vector<double> lookup_ms_;           // measured cost of each lookup plan (core/speculation)
+  std::vector<BatchCostModel::Timed> batch_timings_;  // batch_timings()
+  int session_limit_ = 1;                   // load()'s: the sessions the engine may run at once (0: automatic)
   std::vector<double> round_ms_per_token_;  // ... more for every token of context past round_ms_at_
   mutable SharedTokens round_tokens_;
   mutable RoundCosts round_costs_, lookup_costs_;  // round_costs(), lookup_costs()

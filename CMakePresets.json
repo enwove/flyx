@@ -54,6 +54,19 @@
       "cacheVariables": { "FLYX_CUDA": "OFF" }
     },
     {
+      "name": "tsan",
+      "inherits": "dev",
+      "displayName": "ThreadSanitizer on the host C++ code, the CUDA files not (test preset tsan)",
+      "binaryDir": "$env{HOME}/flyx-build-tsan",
+      "condition": { "type": "notEquals", "lhs": "${hostSystemName}", "rhs": "Windows" },
+      "cacheVariables": {
+        "CMAKE_CXX_FLAGS": "-fsanitize=thread -g",
+        "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=thread",
+        "CMAKE_SHARED_LINKER_FLAGS": "-fsanitize=thread",
+        "CMAKE_MODULE_LINKER_FLAGS": "-fsanitize=thread"
+      }
+    },
+    {
       "name": "dev-windows",
       "inherits": "base-windows",
       "displayName": "Development on Windows (Release, tests, MSVC, this machine's GPU)",
@@ -117,6 +130,7 @@
     { "name": "dev", "configurePreset": "dev" },
     { "name": "debug", "configurePreset": "debug" },
     { "name": "cpu", "configurePreset": "cpu" },
+    { "name": "tsan", "configurePreset": "tsan", "targets": ["golden_test", "flyx-cuda"] },
     { "name": "dev-windows", "configurePreset": "dev-windows" },
     { "name": "cpu-windows", "configurePreset": "cpu-windows" },
     { "name": "release-linux", "configurePreset": "release-linux" },
@@ -180,6 +194,12 @@
     { "name": "full", "inherits": "full-base", "configurePreset": "dev-full" },
     { "name": "cpu-quick", "inherits": "quick-base", "configurePreset": "cpu" },
     { "name": "cpu-full", "inherits": "full-base", "configurePreset": "cpu-full" },
+    {
+      "name": "tsan",
+      "inherits": "test-base",
+      "configurePreset": "tsan",
+      "filter": { "include": { "name": "^cuda_graphs_threads$" } }
+    },
     { "name": "quick-windows", "inherits": "quick-base", "configurePreset": "dev-windows" },
     { "name": "gpu-windows", "inherits": "no-dv-base", "configurePreset": "dev-windows" },
     { "name": "full-windows", "inherits": "full-base", "configurePreset": "dev-windows-full" },

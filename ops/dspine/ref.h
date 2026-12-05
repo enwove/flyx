@@ -14,8 +14,12 @@
 //   score(t, e, k) = <x_{t+1} + rms_{t+1} write m(g_{t+1}, e), norm_w * head[cand[t K + k]]>
 //                  = <x_{t+1}, norm_w * head[k]> + rms_{t+1} m(g_{t+1}, e) . (write^T (norm_w * head[k]))
 // with e = sqrt(C) codebook[the draft before it] (the anchor for t = 0), m(g, e) = sigmoid(g + pred e + gate_bias) *
-// (prev e); the first candidate on ties.  A backend computes the second form (the base, then the message against
-// each candidate's head row through write), every sender at once.
+// (prev e); the first candidate on ties, in the second form (the base, then the message against each candidate's head
+// row through write), as a backend computes it, every sender at once.  The products by read, gate, pred, prev and
+// write (and write^T) are GEMMs on bf16 weights: each takes its input as bf16_gemm_input rounds it (K the input's
+// length: hidden, code, rank; hidden for write^T's input norm_w * head[k]), or exact where the bridge is a model's
+// with hyper-connections (DSpineBridge::exact), or as bf16x2_gemm_input does where it is a model's with routed
+// experts (DSpineBridge::two); the rest is exact.
 #pragma once
 
 #include <algorithm>
@@ -24,22 +28,33 @@
 #include <vector>
 
 #include "ops/activation/ref.h"
+#include "ops/linear/ref.h"
 
 namespace flyx::ops {
 
 // The bridge's weights, row-major in float64: codebook [vocab, code], gate / pred / prev [rank, code], gate_bias
-// [rank].
+// [rank].  exact: its GEMMs take their inputs exact, not as bf16_gemm_input rounds them: a model's with
+// hyper-connections, whose bf16 GEMMs the engine takes on three bf16 parts (24 bits: a float32 row's values exactly);
+// two: as two bf16 parts (bf16x2_gemm_input): a model's with routed experts.
 struct DSpineBridge {
   int hidden = 0, code = 0, rank = 0;
   double eps = 0;
   const double *codebook = nullptr, *gate = nullptr, *pred = nullptr, *prev = nullptr, *gate_bias = nullptr;
+  bool exact = false, two = false;
 };
 
-// y[n] = sum_k W[n K + k] x[k], n < N.
-inline void dspine_mv(const double* W, int N, int K, const double* x, double* y) {
+// A value of a bridge GEMM's input of length K as the GEMM takes it.
+inline double dspine_input(const DSpineBridge& b, double v, int K) {
+  return b.exact ? v : b.two ? bf16x2_gemm_input(v, K) : bf16_gemm_input(v, K);
+}
+
+// y[n] = sum_k W[n K + k] x[k], n < N: a GEMM of the bridge's on bf16 weights, x as it takes it (dspine_input).
+inline void dspine_mv(const DSpineBridge& b, const double* W, int N, int K, const double* x, double* y) {
+  std::vector<double> xr(x, x + K);
+  for (double& v : xr) v = dspine_input(b, v, K);
   for (int n = 0; n < N; ++n) {
     double s = 0;
-    for (int k = 0; k < K; ++k) s += W[size_t(n) * size_t(K) + size_t(k)] * x[k];
+    for (int k = 0; k < K; ++k) s += W[size_t(n) * size_t(K) + size_t(k)] * xr[size_t(k)];
     y[n] = s;
   }
 }
@@ -50,15 +65,20 @@ inline double dspine_rms(const double* x, int H) {
   return std::sqrt(s / H);
 }
 
+// A row's code from u = read (x / (rms + eps)), in place: sqrt(code) u / (|u| + eps).
+inline void dspine_code_of(const DSpineBridge& b, double* u) {
+  double n2 = 0;
+  for (int i = 0; i < b.code; ++i) n2 += u[i] * u[i];
+  const double f = std::sqrt(double(b.code)) / (std::sqrt(n2) + b.eps);
+  for (int i = 0; i < b.code; ++i) u[i] *= f;
+}
+
 // A row's code from its residual x (rms its rms), through the layer's read [code, hidden].
 inline void dspine_code(const DSpineBridge& b, const double* read, const double* x, double rms, double* c) {
   std::vector<double> xn(size_t(b.hidden));
   for (int h = 0; h < b.hidden; ++h) xn[size_t(h)] = x[h] / (rms + b.eps);
-  dspine_mv(read, b.code, b.hidden, xn.data(), c);
-  double n2 = 0;
-  for (int i = 0; i < b.code; ++i) n2 += c[i] * c[i];
-  const double f = std::sqrt(double(b.code)) / (std::sqrt(n2) + b.eps);
-  for (int i = 0; i < b.code; ++i) c[i] *= f;
+  dspine_mv(b, read, b.code, b.hidden, xn.data(), c);
+  dspine_code_of(b, c);
 }
 
 // A token's code: sqrt(code) codebook[token].
@@ -67,12 +87,17 @@ inline void dspine_token_code(const DSpineBridge& b, int32_t token, double* c) {
   for (int i = 0; i < b.code; ++i) c[i] = f * b.codebook[size_t(token) * size_t(b.code) + size_t(i)];
 }
 
+// The message to a row of gate projection g (gate c_r) from its sender's pred e and prev e (sp, sv).
+inline void dspine_message_of(const DSpineBridge& b, const double* g, const double* sp, const double* sv, double* m) {
+  for (int i = 0; i < b.rank; ++i) m[i] = sigmoid(g[i] + sp[i] + b.gate_bias[i]) * sv[i];
+}
+
 // The message to a row of gate projection g (gate c_r) from a sender's code e.
 inline void dspine_message(const DSpineBridge& b, const double* g, const double* e, double* m) {
-  std::vector<double> s(size_t(b.rank)), v(size_t(b.rank));
-  dspine_mv(b.pred, b.rank, b.code, e, s.data());
-  dspine_mv(b.prev, b.rank, b.code, e, v.data());
-  for (int i = 0; i < b.rank; ++i) m[i] = sigmoid(g[i] + s[size_t(i)] + b.gate_bias[i]) * v[size_t(i)];
+  std::vector<double> sp(size_t(b.rank)), sv(size_t(b.rank));
+  dspine_mv(b, b.pred, b.rank, b.code, e, sp.data());
+  dspine_mv(b, b.prev, b.rank, b.code, e, sv.data());
+  dspine_message_of(b, g, sp.data(), sv.data(), m);
 }
 
 // A layer's write on `rows` rows x [rows, hidden] in place (read [code, hidden], write [hidden, rank] the layer's).
@@ -86,29 +111,50 @@ inline void dspine_write(const DSpineBridge& b, const double* read, const double
     rms[size_t(r)] = dspine_rms(x + size_t(r) * H, H);
     if (r == 0) dspine_token_code(b, anchor, code.data());
     else dspine_code(b, read, x + size_t(r) * H, rms[size_t(r)], code.data() + size_t(r) * C);
-    dspine_mv(b.gate, R, C, code.data() + size_t(r) * C, g.data() + size_t(r) * R);
+    dspine_mv(b, b.gate, R, C, code.data() + size_t(r) * C, g.data() + size_t(r) * R);
   }
   if (x_before) std::copy(x, x + size_t(rows) * H, x_before);
   for (int r = rows - 1; r >= 1; --r) {  // each row from its sender's code, which the write does not change
     dspine_message(b, g.data() + size_t(r) * R, code.data() + size_t(r - 1) * C, m.data());
-    dspine_mv(write, H, R, m.data(), d.data());
+    dspine_mv(b, write, H, R, m.data(), d.data());
     for (int h = 0; h < H; ++h) x[size_t(r) * H + h] += rms[size_t(r)] * d[size_t(h)];
   }
   if (rms_out) std::copy(rms.begin(), rms.end(), rms_out);
   if (g_out) std::copy(g.begin(), g.end(), g_out);
 }
 
+// write^T s [rank] for a candidate's head row as the norm scales it, s = norm_w * head[k] [hidden]: a GEMM on s (write
+// [hidden, rank] the last layer's, its transpose the weight), s as it takes it (dspine_input).
+inline void dspine_through_write(const DSpineBridge& b, const double* write, const double* s, double* tg) {
+  const int H = b.hidden, R = b.rank;
+  std::vector<double> sr(s, s + H);
+  for (double& v : sr) v = dspine_input(b, v, H);
+  for (int r = 0; r < R; ++r) {
+    double t = 0;
+    for (int h = 0; h < H; ++h) t += write[size_t(h) * size_t(R) + size_t(r)] * sr[size_t(h)];
+    tg[r] = t;
+  }
+}
+
+// score(t, e, k) above for one row from its message m (from the sender's code) and the candidate's s = norm_w *
+// head[k] [hidden] and write^T s (tg): <x, s> + rms m . tg, x and rms the row's from before the last write.
+inline double dspine_score_of(const DSpineBridge& b, const double* x, double rms, const double* m, const double* s,
+                              const double* tg) {
+  double base = 0, msg = 0;
+  for (int h = 0; h < b.hidden; ++h) base += x[h] * s[h];
+  for (int r = 0; r < b.rank; ++r) msg += m[r] * tg[r];
+  return base + rms * msg;
+}
+
 // score(t, e, k) above for one row: x, rms and g the row's from before the last write, e the sender's code, hk the
 // candidate's head row [hidden]; write the last layer's [hidden, rank], nw the final norm's weight.
 inline double dspine_score(const DSpineBridge& b, const double* write, const double* nw, const double* x, double rms,
                            const double* g, const double* e, const double* hk) {
-  const int H = b.hidden, R = b.rank;
-  std::vector<double> m(static_cast<size_t>(R)), d(static_cast<size_t>(H));
+  std::vector<double> s(static_cast<size_t>(b.hidden)), m(static_cast<size_t>(b.rank)), tg(m.size());
+  for (int h = 0; h < b.hidden; ++h) s[size_t(h)] = nw[h] * hk[h];
   dspine_message(b, g, e, m.data());
-  dspine_mv(write, H, R, m.data(), d.data());
-  double s = 0;
-  for (int h = 0; h < H; ++h) s += (x[h] + rms * d[size_t(h)]) * nw[h] * hk[h];
-  return s;
+  dspine_through_write(b, write, s.data(), tg.data());
+  return dspine_score_of(b, x, rms, m.data(), s.data(), tg.data());
 }
 
 // The walk's n drafts (rows 1..n of the block): x [n + 1, hidden], rms [n + 1] and g [n + 1, rank] from before the

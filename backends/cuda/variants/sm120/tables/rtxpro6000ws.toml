@@ -3,7 +3,8 @@
 # 5120x17408 16480x5120 14336x5120 5120x6144 15360x10240 5120x5120 32768x5120 5120x16384 5120x15360` (GB/s of weights
 # streamed in brackets): Qwen3.8-27B's bf16 GEMMs as the engine runs them (mlp gate|up and down, the gated delta net's
 # in-projection, attention q|k|v|gate, both layers' out-projections) and its EAGLE-4 drafter's (q|k|v over the pair,
-# o, gate|up, down, fc over the taps); every other shape and family the Server Edition's.
+# o, gate|up, down, fc over the taps); every other shape and family the Server Edition's but its bf16_fold rules,
+# which serve that GPU alone (a round's GEMMs of 17..64 rows here: k_gemm_skinny_mt on the bf16_rows rules).
 # 2026-11-27, RTX PRO 6000 Blackwell Workstation Edition 96 GB, 600 W, driver 615.71.09, CUDA 13.0.
 sku = "rtxpro6000ws"
 devices = ["NVIDIA RTX PRO 6000 Blackwell Workstation Edition"]
@@ -101,4 +102,16 @@ k = 15360
 rules = [
   { rows = [1, 8], nt = 4, warps = 16, unroll = 4 },  # r1 1542 r4 1535 r8 1515
   { rows = [9, 16], nt = 4, warps = 8, unroll = 4 },  # r16 1449
+]
+
+[rules]
+# Prefill GEMMs: k_gemm_tc's tiles by the rows as the Server Edition measured them, not its TMA configuration's rules
+# (measured on the Server Edition alone); NVFP4 weights the defaults' tile counts.
+prefill_tc = [
+  { format = "bf16", rows = [1, 160], bm = 64, bn = 32, wn = 2, stages = 6 },
+  { format = "bf16", rows = [161, 384], bm = 64, bn = 64, wn = 4, stages = 4 },
+  { format = "bf16", bm = 128, bn = 128, wn = 4, stages = 3 },
+  { format = "nvfp4", sm_tiles_below = 0.5, bm = 64, bn = 32, wn = 2, stages = 2 },
+  { format = "nvfp4", sm_tiles_below = 6, bm = 64, bn = 64, wn = 4, stages = 2 },
+  { format = "nvfp4", bm = 64, bn = 128, wn = 4, stages = 2 },
 ]

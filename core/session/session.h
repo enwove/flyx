@@ -50,6 +50,10 @@ class Session {
   // The rows a prefill pass of this session takes at most: the engine's passes, no wider than its sequence was made
   // for (a request's plan widens them for the sessions made after it: Engine::plan_move).
   int pass_rows() const;
+  // The rows the backend runs a pass of within pass_rows() (flyx_backend_api::prefill_rows, prefill_passes.h): the
+  // engine's (Engine::prefill_rows) where those are the engine's passes, else the ones beside the passes its sequence
+  // was made for.
+  int backend_rows() const;
   int seq_rows() const { return seq_rows_; }  // the engine's prefill rows when its sequence was made (0: none)
   const flyx_seq_size& bytes() const { return plan_.size; }
   Engine* engine() const { return e_; }
@@ -128,14 +132,13 @@ class Session {
   // live state, a rollback inside the last rounds, the newest checkpoint at
   // or before the common prefix, a snapshot in the store (set_store) that
   // holds more of it than those, else nothing.  Returns the number of prompt
-  // tokens in the state, or -1 with *err; *how says which it was.  fresh: how a fresh prefill of `prompt` under the
-  // request's own boundaries ends its passes (round_tail; none: not known).
+  // tokens in the state, or -1 with *err; *how says which it was.
+  // live: the prompt's first read past the live state is at or past live_reads() (one that ends there reads it at its
+  // end); else the live state is not continued (a checkpoint, a snapshot or the start instead).  fresh: how a fresh
+  // prefill of `prompt` under the request's own boundaries ends its passes (round_tail; none: not known).
   int prepare(const std::vector<int32_t>& prompt, std::string* how, std::string* err,
-              const std::vector<interfaces::MediaSpan>* media = nullptr, bool allow_replay = true,
+              const std::vector<interfaces::MediaSpan>* media, bool live, bool allow_replay = true,
               FreshPasses fresh = {});
-  // The rows of the first of passes, each of more than a round's rows and at most `chunk`, that prefill `rows` rows:
-  // as many as it can take while the rest still go in such passes, 0 where no such passes can (numerics.md: K).
-  static int first_long_pass(int64_t rows, int chunk);
   // Save a displaced conversation while preserving the incoming prompt's best stored checkpoint.
   void park_for(const std::vector<int32_t>& prompt, std::string* why,
                 const std::vector<interfaces::MediaSpan>* media = nullptr);
@@ -154,9 +157,13 @@ class Session {
   // A new conversation shares these instructions. Offer its canonical system checkpoint
   // to the other slot through the configured cache, leaving this conversation resident.
   void share_system_checkpoint(const SnapshotStore::Entry* restore);
-  // Prefill brought the state to prompt[0, pos).
-  void advanced(const std::vector<int32_t>& prompt, int pos,
-                const std::vector<interfaces::MediaSpan>* media = nullptr);
+  // Prefill brought the state to prompt[0, pos); a later step reads it at `reads` or past it (live_reads), 0: anywhere.
+  void advanced(const std::vector<int32_t>& prompt, int pos, const std::vector<interfaces::MediaSpan>* media,
+                int reads);
+  // Where a later step may first read the live state, past its position (0: anywhere): a prefill stopped between
+  // passes at P, its last pass told of a read at R that reaches back w (prefill_reads), serves the reads from
+  // min(P + w, R) on.
+  int live_reads() const { return live_reads_; }
   // A ring entry: its tokens follow the sequence, the state holds r.position tokens.  round: the round it was
   // (Engine::round_name's index; -1 a lookup round, -2 a prefill's first token, -3 not known), for trace_rounds.
   void record(const flyx_round_result& r, int round = -3);
@@ -249,7 +256,7 @@ class Session {
   static bool tail_serves(int from, int to, size_t n, int fresh_last);
   // Whether a restart of a round tail's rows at `pos`, from a state a fresh prefill reproduces, serves a prompt of n
   // tokens: where that prompt's fresh prefill ends in a pass longer than a round's rows, the passes from `pos` must
-  // be too, each of a chunk's rows or fewer (first_long_pass; Generation::prefill()).
+  // be too, each of a chunk's rows or fewer (first_long_pass, core/exec/prefill_passes.h).
   bool restart_serves(int pos, size_t n, const FreshPasses& fresh) const;
   // After a restore of checkpoint c: the state's canonical prefix and round tail are the checkpoint's.
   void restored(int c);
@@ -257,6 +264,7 @@ class Session {
   Engine* e_;
   flyx_seq* seq_ = nullptr;
   int seq_rows_ = 0;  // the engine's prefill rows when seq_ was made (0: none made)
+  int seq_backend_rows_ = 0;  // the backend's rows within them then (Engine::prefill_rows)
   std::string init_error_;        // why init failed
   std::vector<int32_t> tokens_;   // every token this session's state has seen or emitted
   std::vector<interfaces::MediaSpan> media_;  // media spans within tokens_
@@ -264,6 +272,7 @@ class Session {
   int tail_from_ = -1, tail_to_ = -1;  // the state's round tail (round_tail); -1: none
   int canon_ = 0;                 // canonical()
   int pass_from_ = 0, pass_to_ = 0;  // the last prefill pass (prefilled())
+  int live_reads_ = 0;            // live_reads()
   std::vector<int32_t> history_;  // prompt + published output of the last generation
   std::string history_text_;      // its text (unexpanded template text + reply for multimodal)
   PromptEncoding history_encoding_;  // how its prompt was read

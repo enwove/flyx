@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -54,6 +55,38 @@ int time_rounds(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill
 // every key), each within `tolerance` of the other round's cost for the timings' own spread.
 bool costs_plausible(const std::vector<double>& at_short, const std::vector<double>& at_long, size_t plain,
                      double tolerance = 0.02);
+
+// Rounds of several sessions timed on `n` scratch sequences at the end of `prompt` (as time_rounds' sequence), made
+// once (prefilled and checkpointed there), each leaving the device `keep_free` (time_rounds'), and restored to the
+// prompt's end before each timing.
+class BatchTimer {
+ public:
+  BatchTimer(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill, int chunk,
+             const std::vector<int32_t>& prompt, int n, uint64_t keep_free = 0);
+  ~BatchTimer();
+  BatchTimer(const BatchTimer&) = delete;
+  BatchTimer& operator=(const BatchTimer&) = delete;
+  // The sequences made: `n`, or as many as the device made before one failed (none without launch_batch).
+  int size() const;
+  // Milliseconds per round of plans[i] on sequence i together (launch_batch; plans.size() sequences, at most size()):
+  // from the prompt's end, three timed after two untimed ones (the batch's graph captured), two in flight.  0 where the
+  // backend refuses the batch or a read fails, every round it can read read back first; a sequence a failed read
+  // leaves with a round in flight stops the timer: 0 from then on, nothing more run on its sequences (and a call that
+  // finds the device's context failed, at once: context_failed).
+  double time(const std::vector<flyx_plan*>& plans);
+  // Whether one of the timer's calls returned FLYX_ERR_DEVICE (the device's context failed): a scratch sequence's
+  // allocation, its prompt's prefill or that pass's read, a batch's launch or a round's read.  That call stops the
+  // timer at once: time() 0 from then on, nothing more run on the device.
+  bool context_failed() const { return context_failed_; }
+
+ private:
+  struct Seqs;
+  const flyx_backend_api* api_;
+  std::unique_ptr<Seqs> seqs_;
+  bool stopped_ = false, context_failed_ = false;
+  // A call's status: FLYX_ERR_DEVICE stops the timer (context_failed).  Whether the timer is so stopped.
+  bool lost(int rc);
+};
 
 // Each of `rounds` once on a scratch sequence that first prefills `prompt` (in passes of `chunk` tokens, the prefill
 // plan's rows), untimed: a kernel's first launch loads its module (CUDA loads them as first used), which would

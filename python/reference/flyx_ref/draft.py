@@ -34,7 +34,7 @@ from dataclasses import dataclass, field
 
 import torch
 
-from .target import attention, rms_norm, rope
+from .target import attention, rms_norm, rope, round_bf16
 
 
 @dataclass
@@ -87,15 +87,21 @@ def grouped_conv(x, delta, base, block, group):
 
 
 class Draft:
-    def __init__(self, cfg: DraftConfig, W: dict, dtype=torch.float64):
+    def __init__(self, cfg: DraftConfig, W: dict, dtype=torch.float64, a16=()):
+        """a16: canonical names of the linears whose inputs the engine rounds to bf16 (load.a16_of)."""
         self.cfg, self.dtype = cfg, dtype
         self.W = {k: v.to(dtype) for k, v in W.items() if k.startswith("draft.")}
+        self.a16 = set(a16)
         # Embedding and head are the target's (full-vocabulary DFlash2).
         self.embed = W["target.embed"].to(dtype)
         self.head = W.get("target.lm_head", W["target.embed"]).to(dtype)
 
     def w(self, name):
         return self.W["draft." + name]
+
+    def _lin(self, x, name):
+        """x times the weight's transpose, x rounded to bf16 where the engine's GEMM takes it so (a16)."""
+        return (round_bf16(x) if "draft." + name in self.a16 else x) @ self.w(name).T
 
     @property
     def block_drafts(self) -> int:
@@ -113,20 +119,20 @@ class Draft:
         """feats: [n, len(taps)*hidden] target taps for positions st.ctx.. (in order)."""
         c = self.cfg
         n = feats.shape[0]
-        h = rms_norm(feats.to(self.dtype) @ self.w("fc").T, self.w("hidden_norm"), c.eps)
+        h = rms_norm(self._lin(feats.to(self.dtype), "fc"), self.w("hidden_norm"), c.eps)
         pos = torch.arange(st.ctx, st.ctx + n)
         for j in range(c.layers):
             p = f"L{j}.attn."
-            k = rms_norm((h @ self.w(p + "k").T).view(n, c.n_kv, c.head_dim), self.w(p + "k_norm"), c.eps)
+            k = rms_norm(self._lin(h, p + "k").view(n, c.n_kv, c.head_dim), self.w(p + "k_norm"), c.eps)
             k = rope(k, pos, c.rope_theta, c.head_dim)
-            v = (h @ self.w(p + "v").T).view(n, c.n_kv, c.head_dim)
+            v = self._lin(h, p + "v").view(n, c.n_kv, c.head_dim)
             st.k[j] = torch.cat([st.k[j], k]); st.v[j] = torch.cat([st.v[j], v])
         st.ctx += n
 
     def _conv(self, name, x):
         c = self.cfg
         G = c.hidden // c.conv_group
-        ker = (x @ self.w(name + ".proj").T).view(x.shape[0], 2, c.conv_taps, G)
+        ker = self._lin(x, name + ".proj").view(x.shape[0], 2, c.conv_taps, G)
         base = self.w(name + ".base")                       # [2, taps, H]
         return grouped_conv(x, ker[:, 0], base[0], c.block, c.conv_group), ker[:, 1], base[1]
 
@@ -151,13 +157,13 @@ class Draft:
             conv = c.conv_taps > 0  # DSpark: plain decoder layers
             if conv:
                 h, ker, base = self._conv(p + "attn_conv", h)
-            q = rms_norm((h @ self.w(p + "attn.q").T).view(B, c.n_heads, c.head_dim), self.w(p + "attn.q_norm"), c.eps)
-            k = rms_norm((h @ self.w(p + "attn.k").T).view(B, c.n_kv, c.head_dim), self.w(p + "attn.k_norm"), c.eps)
-            v = (h @ self.w(p + "attn.v").T).view(B, c.n_kv, c.head_dim)
+            q = rms_norm(self._lin(h, p + "attn.q").view(B, c.n_heads, c.head_dim), self.w(p + "attn.q_norm"), c.eps)
+            k = rms_norm(self._lin(h, p + "attn.k").view(B, c.n_kv, c.head_dim), self.w(p + "attn.k_norm"), c.eps)
+            v = self._lin(h, p + "attn.v").view(B, c.n_kv, c.head_dim)
             q = rope(q, pos, c.rope_theta, c.head_dim)
             k = rope(k, pos, c.rope_theta, c.head_dim)
             K = torch.cat([st.k[j], k]); V = torch.cat([st.v[j], v])   # both ways unless causal (within the window)
-            o = attention(q, K, V, scale, mask).reshape(B, -1) @ self.w(p + "attn.o").T
+            o = self._lin(attention(q, K, V, scale, mask).reshape(B, -1), p + "attn.o")
             if conv:
                 o = grouped_conv(o, ker, base, B, c.conv_group)
             x = r + o
@@ -165,7 +171,8 @@ class Draft:
             h = rms_norm(x, self.w(p + "post_norm"), c.eps)
             if conv:
                 h, ker, base = self._conv(p + "mlp_conv", h)
-            m = (torch.nn.functional.silu(h @ self.w(p + "mlp.gate").T) * (h @ self.w(p + "mlp.up").T)) @ self.w(p + "mlp.down").T
+            m = self._lin(torch.nn.functional.silu(self._lin(h, p + "mlp.gate")) * self._lin(h, p + "mlp.up"),
+                          p + "mlp.down")
             x = r + (grouped_conv(m, ker, base, B, c.conv_group) if conv else m)
         hn = rms_norm(x, self.w("norm"), c.eps)[c.draft_from:]  # rows that predict tokens
         logits = hn @ self.head.T
@@ -176,7 +183,7 @@ class Draft:
         else:
             pred, succ = self.w("sel.pred"), self.w("sel.succ")
         if c.sel_gate:
-            hid = hn @ self.w("sel.hid").T                     # [rows, rank]
+            hid = self._lin(hn, "sel.hid")                     # [rows, rank]
         else:                                                  # DSpark's Markov head: no hidden gate
             hid = torch.ones(hn.shape[0], pred.shape[1], dtype=self.dtype)
         prev, drafts, scores = anchor, [], []

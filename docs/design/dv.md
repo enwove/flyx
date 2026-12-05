@@ -172,18 +172,21 @@ DV still drafts only when named: after long prompts a new engine's first reply m
 ## Rows: the File's Width, and 15
 
 DV drafts trees of its file's width T, min(T, `FLYX_MAX_WIDE_ROWS` - 1): 31 in MiniCPM5-1B's files. Rounds of 1 + 31
-rows run on the rows wide lookup rounds have (ABI 36, `FLYX_MAX_WIDE_ROWS` = 64 rows and round results; chains,
-batching and `flyx_room` keep 16; see [tree verification](tree-verification.md)): on CUDA a model that holds DV has
-the rows of its widest round under `wide=auto`, 64 with `wide=1`, and 16 with `wide=0`, where its rounds of more
+rows run on the rows wide lookup rounds have (ABI 36, `FLYX_MAX_WIDE_ROWS` = 64 rows and round results; a chain's round
+and `flyx_room` keep 16, and a round of several sessions holds as many rows in all, each session's at most 16; see [tree
+verification](tree-verification.md)): on CUDA a model that holds DV has under `wide=auto` the wide rows where 24 GB stay
+free and every projection is NVFP4, or NVFP4 or bf16 on a GPU whose tuning table says `wide_bf16` (NVFP4 with
+hyper-connections), else the rows of its widest round; 64 with `wide=1`, and 16 with `wide=0`, where its rounds of more
 drafts are refused and said. The kernels draft up to 63 drafts over up to 63 depths (`dv_tree_takes`). DV offers two
 widths where its file's is wider than 15: `draft_widths` = {15, min(T, 63)}, each rated by the tokens its own rounds
 give. `--width N` pins the widest at most N.
 
 Such rounds keep every verify row's one-row bits (AGENTS.md gate 4): a round of more than 16 rows runs as a wide lookup
 round does, its GEMMs on the 1..16-row kernels' arithmetic for every 16-row tile (`k_gemm_skinny_mt` for bf16 weights,
-the weights read once for up to four tiles; `gemm_fp4_rows` for NVFP4), its head and choice 16 rows at a time, each
-tree row at its depth's position ([numerics](numerics.md) classes R and C). The canvas pass has no such rule: only
-drafting reads it, so it must be deterministic, not row-count invariant.
+the weights read once for up to four tiles, or `k_gemm_skinny_fold` where the GPU's table has `bf16_fold` rules for
+the shape; `gemm_fp4_rows` for NVFP4), its head and choice 16 rows at a time, each tree row at its depth's position
+([numerics](numerics.md) classes R and C). The canvas pass has no such rule: only drafting reads it, so it must be
+deterministic, not row-count invariant.
 
 Wide lookup rounds and DV: lookup rounds, of any width, run only where the controller would not run DV (no lookup
 round while DV drafts), never batched; a lookup round leaves DV's canvas behind, so DV's next round after one is its
@@ -199,12 +202,13 @@ the plans past 16 rows widen every session, in the session size the session cap 
 ## Numerics
 
 * Verify rows: the target's own kernels in a tree round: plain decoding's bits.
-* The canvas pass: past 16 slots its GEMMs take bf16 inputs (each input rounded once, as prefill's GEMMs round theirs)
-  on `k_gemm_skinny_mt` in one part (`Launch::draft`, `gemm_draft`: float32 sums over K's chunks, 8, or 16 from
-  K = 4096, by K alone on every GPU, so each weight of a grouped launch gets the sums of a launch of its own), the
-  adapters as two more GEMMs whose products add (the `a` product rounded to bf16 as the `b` GEMM's input), the residual
-  context's two products as a round's (three parts), attention over its own key map. Deterministic, the same partition
-  on every GPU; its rounding moves which drafts are accepted, never the output.
+* The canvas pass: past 16 slots its GEMMs take bf16 inputs (each input rounded once, as a round's and prefill's
+  GEMMs round theirs) on `k_gemm_skinny_mt` (`Launch::draft`, `gemm_draft`: float32 sums over K's chunks, 8, or 16
+  from K = 4096, by K alone on every GPU, so each weight of a grouped launch gets the sums of a launch of its own), up
+  to 16 three bf16 parts (`Launch::parts3`), the adapters as two more GEMMs whose products add (the `a` product
+  rounded to bf16 as the `b` GEMM's input past 16 slots), the residual context's two products as a round's in three
+  parts, attention over its own key map. Deterministic, the same partition on every GPU; its rounding moves which
+  drafts are accepted, never the output.
 * The selector's tables `A E` and `B E` ([vocab, rank], float32) are built when a plan first drafts with them; the
   table and the trees in float32 with ties to the lower index (bifill-dv's `torch.topk` leaves them open, so its trees
   and flyx's may differ at exact ties; only aggregates are compared).
@@ -308,9 +312,9 @@ canvas rows run the base linears. flyx does the same:
   DV; `flyx_convert --dv` takes the export's V-LoRA with its DV, `--lora` a V-LoRA alone.
 * **Backends.** `cpu_ref` adds `scale b (a x)` in float64 (`ops::linear_lora`). The CUDA backend runs each block's
   adapters beside its linears on the rows they read (`lora_down`, then `gemm` on its product, after the linear's own),
-  so a round's rows past 16 keep their one-row bits on `k_gemm_skinny_mt`, and a fused region gives the generic one's
-  bits (`test_lora`). Adapters on GGML block weights, on an attention with an output gate, or on an MTP layer are
-  refused.
+  so a round's rows past 16 keep their one-row bits on `k_gemm_skinny_mt` (or `k_gemm_skinny_fold`, where the GPU's
+  table has `bf16_fold` rules for the shape), and a fused region gives the generic one's bits (`test_lora`). Adapters
+  on GGML block weights, on an attention with an output gate, or on an MTP layer are refused.
 * **Numerics.** float32 sums; unmerged, because a bf16 merge `bf16(W + B A)` loses about 70% of the delta.
 
 On GSM8K's 1319 questions with `lora_g_b2h`, plain decoding gives 846 correct answers (bifill-dv's own plain decoding

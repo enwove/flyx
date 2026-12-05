@@ -1870,7 +1870,9 @@ void test_hc() {
           // Gate 2: unfused blocks_stage + gemm_blocks_staged + hc_down_silu_split, and BF16 gemm for inject.
           gemm_blocks_staged(stacked_q8, wide, d_proj_u, down_n, r_rows, false, L);
           hc_down_silu_split(d_proj_u, down_n, d_act_u, d_inj_u, r_rows, rank, streams, 0);
-          gemm(d_srms, wide, d_inj_bf16, streams, wide, d_inj_bf_u, streams, r_rows, false, L);
+          Launch parts3 = L;  // the bf16 GEMMs of a pass that takes the BF16 inject: three bf16 parts
+          parts3.parts3 = true;
+          gemm(d_srms, wide, d_inj_bf16, streams, wide, d_inj_bf_u, streams, r_rows, false, parts3);
           expect(tag + " hc_down_silu_q8 act vs unfused", down(d_act_st, size_t(r_rows) * rank),
                  down(d_act_u, size_t(r_rows) * rank), 1e-5);
           expect(tag + " hc_down_silu_q8 inj_q8 vs unfused", down(d_inj_st, size_t(r_rows) * streams),
@@ -2039,7 +2041,9 @@ void test_hc() {
                   }
               expect(tag + " hc_up_mix bf16 vs float64", got_mix, mix_ref, 1e-5);
             }
-            gemm(d_sact, rank, d_upw, wide, rank, d_alpha_u, wide, r_rows, false, L);
+            Launch parts3 = L;  // the bf16 GEMMs of a pass that takes hc_up_mix: three bf16 parts
+            parts3.parts3 = true;
+            gemm(d_sact, rank, d_upw, wide, rank, d_alpha_u, wide, r_rows, false, parts3);
             hc_rows(FLYX_HC_MIX, d_mix_u, nullptr, d_srms, nullptr, d_alpha_u, r_rows, streams, hidden, 0);
             expect(tag + " hc_up_mix bf16 vs unfused", got_mix, down(d_mix_u, size_t(r_rows) * hidden), 1e-5);
             blocks_stage(d_mix, hidden, hidden, r_rows, L, true);
@@ -2374,6 +2378,394 @@ void test_hc() {
   }
 }
 
+// gdn_round_seqs: several sequences' rounds of one layer in one launch against gdn_round launched for each, byte for
+// byte: every output row (float32 rows; within 16 rows the split in bf16 rows and in 8 bits; past 16, a round's, the
+// bf16 rows a wide batch's GEMM reads, Launch::round_rows) and each sequence's windows, states and replay buffers in
+// every slot.  The output rows are poisoned before each of the two (NaN; in 8 bits integers of -128, which no rounding
+// gives, and NaN scales and sums), every float32 row is written, and the split holds each sequence's rows where the
+// float32 rows of the same launches have them: rows_to_bf16's of those, in 8 bits blocks_stage's.  The sequences take
+// 1 to 8 rows (the 4-row and the 8-row kernel's rows in one launch), their own slots; one decodes plainly (its next
+// window and state written), one has stopped (no buffer written); and more sequences than a launch takes.
+void test_gdn_seqs(const GdnDims d) {
+  std::printf("gated delta net, several sequences in one launch (dk %d, dv %d)\n", d.dk, d.dv);
+  seed("gated delta net seqs", d.nk, d.nv, d.dk, d.dv);
+  const int C = d.C(), vd = d.nv * d.dv, ld = C + vd + 2 * d.nv;
+  const size_t s_stride = size_t(d.nv) * d.dv * d.dk, w_stride = size_t(d.ck - 1) * C;
+  const GdnBufs bf = GdnBufs::round(16, d);
+  const size_t s_floats = FLYX_ROUND_SLOTS * s_stride, w_floats = FLYX_ROUND_SLOTS * w_stride;
+  const size_t b_floats = kGdnReplaySlots * bf.slot_stride;
+  Vec gw = randv(d.dv, 0.3);
+  for (auto& g : gw) g += 1.0;
+  float *dcw = up(randv(size_t(C) * d.ck, 0.5)), *dal = up(randv(d.nv, 0.5)), *ddt = up(randv(d.nv, 0.5));
+  float* dgw = up(gw);
+  struct Seq {
+    int rows, round, next;
+    bool stopped;
+  };
+  struct Bufs {
+    float *S, *W, *B;
+    DevParams* P;
+  };
+  // mode 0: float32 rows; 1: the split (bf16 rows); 2: the split in 8 bits; 3: a round's split past 16 rows (bf16 rows
+  // in abuf, a scratch of its own that holds them)
+  auto run = [&](const std::vector<Seq>& specs, int mode, const std::string& what) {
+    if (mode == 2 && d.dv % 32 != 0) return;
+    const int n = int(specs.size());
+    std::vector<int> first(specs.size());
+    int R = 0;
+    for (int i = 0; i < n; ++i) first[size_t(i)] = R, R += specs[size_t(i)].rows;
+    float* dproj = up(randv(size_t(R) * ld));
+    // one: a launch a sequence; all: gdn_round_seqs; f32: a launch a sequence into float32 rows (the split's modes)
+    std::vector<Bufs> one(specs.size()), all(specs.size()), f32(specs.size());
+    std::vector<GdnSeq> seqs;
+    for (int i = 0; i < n; ++i) {
+      const Seq& q = specs[size_t(i)];
+      const Vec S = randv(s_floats, 0.2), W = randv(w_floats), B = randv(b_floats);
+      DevParams p{};
+      p.round = q.round;
+      p.stopped = q.stopped;
+      for (Bufs* x : {&one[size_t(i)], &all[size_t(i)], &f32[size_t(i)]}) {
+        x->S = up(S);
+        x->W = up(W);
+        x->B = up(B);
+        x->P = dev<DevParams>(1);
+        CK(cudaMemcpy(x->P, &p, sizeof p, cudaMemcpyHostToDevice));
+      }
+      const Bufs& x = all[size_t(i)];
+      seqs.push_back({x.W, x.S, x.B, x.P, first[size_t(i)], q.rows, q.next});
+    }
+    const bool q8 = mode == 2;
+    float *y1 = dev<float>(size_t(R) * vd), *y2 = dev<float>(size_t(R) * vd);
+    CK(cudaMemset(y1, 0xff, size_t(R) * vd * 4));  // NaN until a launch writes the row
+    CK(cudaMemset(y2, 0xff, size_t(R) * vd * 4));
+    Launch L = TL;
+    Scratch wide{};
+    void* wide_mem = nullptr;
+    if (mode == 3) {
+      const size_t bytes = scratch_bytes(R, vd);
+      wide_mem = dev<unsigned char>(bytes);
+      wide = scratch_in(wide_mem, bytes, R, vd);
+      L.scratch = &wide;
+      L.round_rows = true;
+    }
+    // the split as the launches each left it, then as the one launch leaves it, poisoned before each
+    const Scratch& sc = *L.scratch;
+    bf16* const split = mode == 3 ? sc.abuf : mode == 1 ? sc.plane(0, R, vd, "the test") : nullptr;
+    auto poison = [&] {
+      if (mode == 1 || mode == 3) CK(cudaMemset(split, 0xff, size_t(R) * vd * sizeof(bf16)));
+      if (mode == 2) {
+        CK(cudaMemset(sc.q8, 0x80, size_t(R) * vd));
+        CK(cudaMemset(sc.q8_scale, 0xff, size_t(R) * vd / 32 * sizeof(float)));
+        CK(cudaMemset(sc.q8_sums, 0xff, size_t(R) * vd / 16 * sizeof(float)));
+      }
+    };
+    std::vector<bf16> split1(size_t(R) * vd);
+    Q8Rows rows1;
+    // Sequence i's own launch on buffers x: into float32 rows (y1) or into the split.  Mode 0 the first on `one`;
+    // the split's modes the second on `one` and the first on `f32`, copies of the same buffers: the rows the split's
+    // are of.
+    auto launch = [&](int i, const Bufs& x, bool into_f32) {
+      const Seq& q = specs[size_t(i)];
+      GdnBufs b = bf;
+      b.base = x.B;
+      const float* proj = dproj + size_t(first[size_t(i)]) * ld;
+      return into_f32 ? gdn_round(proj, ld, dcw, x.W, w_stride, x.S, s_stride, q.next, dal, ddt, dgw, 1e-6f, b, x.P,
+                                  q.rows, y1 + size_t(first[size_t(i)]) * vd, TL)
+                      : gdn_round(proj, ld, dcw, x.W, w_stride, x.S, s_stride, q.next, dal, ddt, dgw, 1e-6f, b, x.P,
+                                  q.rows, nullptr, L, q8, R, first[size_t(i)]);
+    };
+    poison();
+    for (int i = 0; i < n; ++i)
+      if (!launch(i, one[size_t(i)], mode == 0) || (mode != 0 && !launch(i, f32[size_t(i)], true))) {
+        std::printf("  (gdn_round: not for these shapes)\n");
+        return;
+      }
+    const Vec rows_f32 = down(y1, size_t(R) * vd);
+    expect_same(what + ": every float32 row written",
+                std::none_of(rows_f32.begin(), rows_f32.end(), [](double v) { return std::isnan(v); }));
+    if (mode == 1 || mode == 3) CK(cudaMemcpy(split1.data(), split, size_t(R) * vd * 2, cudaMemcpyDeviceToHost));
+    if (mode == 2) rows1 = q8_rows(R, vd);
+    poison();
+    const bool ran = gdn_round_seqs(seqs.data(), n, dproj, ld, dcw, w_stride, s_stride, dal, ddt, dgw, 1e-6f, bf,
+                                    mode == 0 ? y2 : nullptr, L, q8, R);
+    expect_same(what + ": launched", ran);
+    if (!ran) return;
+    bool same = true;
+    if (mode == 0) {
+      same = same_bytes(y1, y2, size_t(R) * vd * 4);
+    } else if (mode == 1 || mode == 3) {
+      std::vector<bf16> split2(split1.size());
+      CK(cudaDeviceSynchronize());
+      CK(cudaMemcpy(split2.data(), split, size_t(R) * vd * 2, cudaMemcpyDeviceToHost));
+      same = std::memcmp(split1.data(), split2.data(), split1.size() * 2) == 0;
+      expect_same(what + ": the split's rows rows_to_bf16's of the float32 rows", bf16_rows_of(split, y1, vd, R, vd));
+    } else {
+      const Q8Rows rows2 = q8_rows(R, vd);
+      same = rows2 == rows1;
+      blocks_stage(y1, vd, vd, R, TL, true);
+      expect_same(what + ": the split's rows blocks_stage's of the float32 rows", q8_rows(R, vd) == rows2);
+    }
+    expect_same(what + ": output rows", same);
+    bool state = true, window = true, replay = true;
+    for (int i = 0; i < n; ++i) {
+      state = same_bytes(one[size_t(i)].S, all[size_t(i)].S, s_floats * 4) && state;
+      window = same_bytes(one[size_t(i)].W, all[size_t(i)].W, w_floats * 4) && window;
+      replay = same_bytes(one[size_t(i)].B, all[size_t(i)].B, b_floats * 4) && replay;
+    }
+    expect_same(what + ": every state slot", state);
+    expect_same(what + ": every window slot", window);
+    expect_same(what + ": every replay slot", replay);
+    for (std::vector<Bufs>* v : {&one, &all, &f32})
+      for (const Bufs& x : *v) {
+        cudaFree(x.S);
+        cudaFree(x.W);
+        cudaFree(x.B);
+        cudaFree(x.P);
+      }
+    cudaFree(dproj);
+    cudaFree(y1);
+    cudaFree(y2);
+    if (wide_mem) cudaFree(wide_mem);
+  };
+  // 1 to 8 rows at their own slots; plain decoding (one row, the next slot); a stopped sequence
+  const std::vector<Seq> mixed = {{3, 1, -1, false}, {1, 2, kSlotNext, false}, {8, 0, -1, false}, {5, 4, -1, false},
+                                  {2, 1, -1, true},  {4, 3, -1, false},        {7, 5, -1, false}, {1, 0, -1, false}};
+  run(mixed, 0, "1 to 8 rows, float32 rows");
+  run(mixed, 3, "1 to 8 rows, 31 in all: a round's split past 16 rows");
+  const std::vector<Seq> few = {{3, 1, -1, false}, {1, 2, kSlotNext, false}, {4, 0, -1, false}, {2, 1, -1, true},
+                                {4, 5, -1, false}};
+  run(few, 0, "1 to 4 rows (the 4-row kernel)");
+  const std::vector<Seq> split = {{3, 1, -1, false}, {1, 2, kSlotNext, false}, {6, 0, -1, false}, {2, 1, -1, true},
+                                  {4, 3, -1, false}};
+  run(split, 1, "16 rows, into the split");
+  run(split, 2, "16 rows, into the split in 8 bits");
+  std::vector<Seq> many;
+  for (int i = 0; i < kGdnSeqs + 3; ++i) many.push_back({1 + i % 2, i % 5, i % 7 == 3 ? kSlotNext : -1, i % 6 == 5});
+  for (Seq& q : many)
+    if (q.next >= 0) q.rows = 1;
+  run(many, 0, std::to_string(many.size()) + " sequences (more than a launch takes)");
+}
+
+// The last round's pending fold (P->fold) folded first by the kernels of the round after it (kSlotFolded: gdn_round,
+// gdn_round_seqs, the four kernels, a tree's, the generic recurrence), against the commit's fold done apart (gdn_recur
+// and gdn_conv_fold under kSkipUnlessFold; gdn_fold_layers, where the lanes kernels take the shapes, the same bytes)
+// and then the same kernels with no fold pending, byte for byte: the outputs, every state, window and replay slot.
+// The last round's accepted rows 1 to 16 (last_n 0 to 15), and a wide round's 40 and 64 (replay slots of 64 rows),
+// read from its own slots (this round r + 1 after round r: its state from slot r % 3, its rows from replay slot
+// r % 2); this round's 1 (plain decoding: its next window and state), 3 and 8 rows on the one kernel, sequences with a
+// fold pending, without and stopped in one gdn_round_seqs launch, 1, 5, 16 and 40 rows on the four kernels, trees of
+// 5 and 16 rows; a no-op round (P->stopped) folds and writes nothing else.  With none pending (P->fold 0): kSlotFolded
+// reads kSlotCur's bytes, and the folds under kSkipUnlessFold leave every buffer as it was.
+void test_gdn_fold_first(const GdnDims d) {
+  std::printf("gated delta net, the last round's fold first (dk %d, dv %d, ck %d%s)\n", d.dk, d.dv, d.ck,
+              d.sigmoid_output ? ", sigmoid output" : "");
+  seed("gated delta net fold first", d.nk, d.nv, d.dk, d.dv, d.ck, d.sigmoid_output);
+  const int C = d.C(), vd = d.nv * d.dv, ld = C + vd + 2 * d.nv, cap = 64;
+  const size_t s_stride = size_t(d.nv) * d.dv * d.dk, w_stride = size_t(d.ck - 1) * C;
+  GdnBufs bf = GdnBufs::round(cap, d);
+  bf.qn = dev<float>(size_t(cap) * d.nk * d.dk);  // a round's normalised q, apart from its replay slots (alloc_state)
+  const size_t s_floats = FLYX_ROUND_SLOTS * s_stride, w_floats = FLYX_ROUND_SLOTS * w_stride;
+  const size_t b_floats = kGdnReplaySlots * bf.slot_stride;
+  Vec gw = randv(d.dv, 0.3);
+  for (auto& g : gw) g += 1.0;
+  float *dcw = up(randv(size_t(C) * d.ck, 0.5)), *dal = up(randv(d.nv, 0.5)), *ddt = up(randv(d.nv, 0.5));
+  float* dgw = up(gw);
+  // A sequence's buffers (every state, window and replay slot) and what they start from; its parameters with the
+  // last round's fold pending (Pf) and without (P0).
+  struct Start {
+    std::vector<float> S, W, B;
+  };
+  struct Seq {
+    float *S, *W, *B;
+    DevParams *Pf, *P0;
+  };
+  auto start = [&] {
+    return Start{as_f32(randv(s_floats, 0.2)), as_f32(randv(w_floats)), as_f32(randv(b_floats, 0.3))};
+  };
+  auto make = [&](const Start& from, int round, int last_n, bool stopped) {
+    Seq x{dev<float>(s_floats), dev<float>(w_floats), dev<float>(b_floats), dev<DevParams>(1), dev<DevParams>(1)};
+    CK(cudaMemcpy(x.S, from.S.data(), s_floats * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(x.W, from.W.data(), w_floats * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(x.B, from.B.data(), b_floats * 4, cudaMemcpyHostToDevice));
+    DevParams p{};
+    p.round = round + 1;  // after round `round`, whose fold is pending
+    p.last_round = round;
+    p.last_slot = round % FLYX_ROUND_SLOTS;
+    p.last_n = last_n;
+    p.stopped = stopped;
+    p.fold = 1;
+    CK(cudaMemcpy(x.Pf, &p, sizeof p, cudaMemcpyHostToDevice));
+    p.fold = 0;
+    CK(cudaMemcpy(x.P0, &p, sizeof p, cudaMemcpyHostToDevice));
+    return x;
+  };
+  auto release = [](Seq& x) {
+    for (void* q : {static_cast<void*>(x.S), static_cast<void*>(x.W), static_cast<void*>(x.B),
+                    static_cast<void*>(x.Pf), static_cast<void*>(x.P0)})
+      cudaFree(q);
+  };
+  auto bufs = [&](const Seq& x) {
+    GdnBufs b = bf;
+    b.base = x.B;
+    return b;
+  };
+  auto same = [&](const Seq& a, const Seq& b) {
+    return same_bytes(a.S, b.S, s_floats * 4) && same_bytes(a.W, b.W, w_floats * 4) &&
+           same_bytes(a.B, b.B, b_floats * 4);
+  };
+  auto holds = [](const float* p, const std::vector<float>& v) {  // the device's bytes are v's
+    std::vector<float> got(v.size());
+    CK(cudaMemcpy(got.data(), p, v.size() * 4, cudaMemcpyDeviceToHost));
+    return std::memcmp(got.data(), v.data(), v.size() * 4) == 0;
+  };
+  // The commit's fold of the last round apart, under kSkipUnlessFold: the per-layer kernels, or gdn_fold_layers;
+  // finished before what follows (gdn_round, a dependent launch, reads the window before its wait).
+  auto fold_apart = [&](const Seq& x, const DevParams* P, bool layers) {
+    if (!layers) {
+      gdn_recur(x.S, s_stride, kSlotLast, kSlotAfterLast, bufs(x), kSlotLast, P, nullptr, 0, &P->last_n,
+                kSkipUnlessFold, 0);
+      gdn_conv_fold(x.W, w_stride, kSlotLast, kSlotAfterLast, bufs(x), kSlotLast, P, 0, &P->last_n, kSkipUnlessFold,
+                    0);
+      CK(cudaDeviceSynchronize());
+      return;
+    }
+    const GdnLayer one{x.S, x.W, x.B};
+    GdnLayer* table = dev<GdnLayer>(1);
+    CK(cudaMemcpy(table, &one, sizeof one, cudaMemcpyHostToDevice));
+    if (!gdn_fold_layers(table, 1, s_stride, w_stride, bufs(x), kSlotLast, kSlotAfterLast, kSlotLast, P, &P->last_n,
+                         kSkipUnlessFold, 0))
+      ++g_fail;
+    CK(cudaDeviceSynchronize());
+    cudaFree(table);
+  };
+  float *y1 = dev<float>(size_t(cap) * vd), *y2 = dev<float>(size_t(cap) * vd), *o = dev<float>(size_t(cap) * vd);
+  float* dproj = up(randv(size_t(cap) * ld));
+  // The layer's round on x's buffers, the window and state of `sel`: the one kernel, the four kernels or a tree's.
+  enum Path { kOne, kFour, kTree };
+  TreeRows* dtree = dev<TreeRows>(1);
+  auto round = [&](Path path, const Seq& x, const DevParams* P, int sel, int rows, int next, float* y) {
+    CK(cudaMemset(y, 0xff, size_t(cap) * vd * 4));  // NaN where nothing is written
+    if (path == kOne)
+      return gdn_round(dproj, ld, dcw, x.W, w_stride, x.S, s_stride, next, dal, ddt, dgw, 1e-6f, bufs(x), P, rows, y,
+                       TL);
+    const bool tree = path == kTree;
+    gdn_conv(dproj, ld, dcw, x.W, w_stride, sel, next, kSkipIfStopped, bufs(x), kSlotCur, P, rows, 0, -1, -1,
+             tree ? dtree : nullptr);
+    gdn_prep(bufs(x), kSlotCur, dproj + C + vd, dproj + C + vd + d.nv, ld, dal, ddt, P, rows, 0);
+    if (!tree)
+      gdn_recur(x.S, s_stride, sel, next, bufs(x), kSlotCur, P, o, rows, nullptr,
+                next >= 0 ? kSkipIfStopped : kSkipNever, 0);
+    else if (!gdn_recur_tree(x.S, s_stride, sel, bufs(x), kSlotCur, P, o, rows, dtree, 0))
+      return false;
+    gdn_gated_norm(o, dproj + C, ld, dgw, 1e-6f, y, rows, d, 0);
+    return true;
+  };
+  const bool lanes = (d.dk == 16 || d.dk == 32 || d.dk == 64 || d.dk == 128) && s_stride % 4 == 0;
+  bool all = true, layers = true, untouched = true, cur = true;
+  int runs = 0;
+  // rows: this round's; folds: the last round's accepted rows; next: plain decoding's next slot
+  auto check_path = [&](Path path, int rows, int next, const std::vector<int>& folds) {
+    const Start from = start();
+    for (const int F : folds)
+      for (const bool stopped : {false, true}) {
+        Seq a = make(from, F % 5, F - 1, stopped), b = make(from, F % 5, F - 1, stopped);
+        if (round(path, a, a.Pf, kSlotFolded, rows, next, y1)) {
+          ++runs;
+          fold_apart(b, b.Pf, false);
+          round(path, b, b.P0, kSlotFolded, rows, next, y2);
+          all = all && same(a, b) && same_bytes(y1, y2, size_t(rows) * vd * 4);
+          if (lanes) {  // gdn_fold_layers: the per-layer kernels' bytes
+            Seq c = make(from, F % 5, F - 1, stopped), e = make(from, F % 5, F - 1, stopped);
+            fold_apart(c, c.Pf, true);
+            fold_apart(e, e.Pf, false);
+            layers = layers && same(c, e);
+            release(c), release(e);
+          }
+          // None pending: the folds under kSkipUnlessFold touch nothing, kSlotFolded reads kSlotCur's bytes
+          Seq c = make(from, F % 5, F - 1, stopped), e = make(from, F % 5, F - 1, stopped);
+          fold_apart(c, c.P0, false);
+          if (lanes) fold_apart(c, c.P0, true);
+          untouched = untouched && holds(c.S, from.S) && holds(c.W, from.W) && holds(c.B, from.B);
+          round(path, c, c.P0, kSlotFolded, rows, next, y1);
+          round(path, e, e.P0, kSlotCur, rows, next, y2);
+          cur = cur && same(c, e) && same_bytes(y1, y2, size_t(rows) * vd * 4);
+          release(c), release(e);
+        }
+        release(a), release(b);
+      }
+  };
+  std::vector<int> fold_rows;
+  for (int f = 1; f <= 16; ++f) fold_rows.push_back(f);
+  for (const int rows : {1, 3, 8})
+    if (gdn_round_fits(d, rows, nullptr, s_stride, TL)) check_path(kOne, rows, rows == 1 ? kSlotNext : -1, fold_rows);
+  for (const int rows : {1, 5, 16, 40}) check_path(kFour, rows, rows == 1 ? kSlotNext : -1, {1, 7, 16, 40, 64});
+  uint32_t lcg = 2463534242u;
+  for (const int rows : {5, 16}) {  // a tree: each row's parent one of the rows before it
+    TreeRows t{};
+    t.n = rows;
+    for (int r = 1; r < rows; ++r) {
+      lcg = lcg * 1664525u + 1013904223u;
+      const int parent = int((lcg >> 8) % uint32_t(r));
+      t.depth[r] = t.depth[parent] + 1;
+      for (int e = 0; e < t.depth[parent] + 1; ++e) t.path[r][e] = t.path[parent][e];
+      t.path[r][t.depth[r]] = static_cast<unsigned char>(r);
+    }
+    CK(cudaMemcpy(dtree, &t, sizeof t, cudaMemcpyHostToDevice));
+    if (lanes) check_path(kTree, rows, -1, {1, 6, 16, 40});
+  }
+  expect_same("the fold first: the commit's fold apart then the round's bytes (" + std::to_string(runs) +
+                  " rounds: outputs, every state, window and replay slot)", all);
+  if (lanes) expect_same("gdn_fold_layers' fold: the per-layer kernels' bytes", layers);
+  expect_same("none pending: the folds under kSkipUnlessFold leave every buffer as it was", untouched);
+  expect_same("none pending: kSlotFolded reads kSlotCur's bytes", cur);
+  // Several sequences in one launch (gdn_round_seqs): a fold pending or not, stopped or not, plain decoding, a wide
+  // round's rows; each sequence's bytes those of its fold apart then its own gdn_round with none pending.
+  if (gdn_round_fits(d, 8, nullptr, s_stride, TL)) {
+    struct Spec {
+      int rows, folds;  // folds 0: none pending
+      bool stopped;
+    };
+    const std::vector<Spec> specs = {{3, 2, false}, {1, 5, false}, {8, 16, false}, {5, 0, false},
+                                     {2, 1, true},  {4, 9, false}, {7, 3, false},  {6, 0, true},
+                                     {1, 0, false}, {8, 40, false}, {4, 64, true}};
+    std::vector<Seq> fused, apart;
+    std::vector<GdnSeq> seqs;
+    std::vector<int> first;
+    int R = 0;
+    for (size_t i = 0; i < specs.size(); ++i) {
+      const Spec& q = specs[i];
+      const Start from = start();
+      fused.push_back(make(from, int(i), std::max(q.folds, 1) - 1, q.stopped));
+      apart.push_back(make(from, int(i), std::max(q.folds, 1) - 1, q.stopped));
+      const Seq& x = fused.back();
+      seqs.push_back({x.W, x.S, x.B, q.folds ? x.Pf : x.P0, R, q.rows, q.rows == 1 ? kSlotNext : -1});
+      first.push_back(R);
+      R += q.rows;
+    }
+    float *z1 = dev<float>(size_t(R) * vd), *z2 = dev<float>(size_t(R) * vd), *projR = up(randv(size_t(R) * ld));
+    CK(cudaMemset(z1, 0xff, size_t(R) * vd * 4));
+    CK(cudaMemset(z2, 0xff, size_t(R) * vd * 4));
+    bool seqs_same = gdn_round_seqs(seqs.data(), int(seqs.size()), projR, ld, dcw, w_stride, s_stride, dal, ddt, dgw,
+                                    1e-6f, bf, z1, TL);
+    for (size_t i = 0; i < specs.size(); ++i) {
+      const Seq& x = apart[i];
+      if (specs[i].folds) fold_apart(x, x.Pf, false);
+      gdn_round(projR + size_t(first[i]) * ld, ld, dcw, x.W, w_stride, x.S, s_stride,
+                specs[i].rows == 1 ? kSlotNext : -1, dal, ddt, dgw, 1e-6f, bufs(x), x.P0, specs[i].rows,
+                z2 + size_t(first[i]) * vd, TL);
+    }
+    for (size_t i = 0; i < specs.size(); ++i) seqs_same = seqs_same && same(fused[i], apart[i]);
+    seqs_same = seqs_same && same_bytes(z1, z2, size_t(R) * vd * 4);
+    expect_same("gdn_round_seqs, " + std::to_string(specs.size()) + " sequences, folds pending or not, stopped or "
+                "not: each one's fold apart then its own gdn_round's bytes", seqs_same);
+    for (Seq& x : fused) release(x);
+    for (Seq& x : apart) release(x);
+    for (float* q : {z1, z2, projR}) cudaFree(q);
+  }
+  for (float* q : {y1, y2, o, dproj, dcw, dal, ddt, dgw}) cudaFree(q);
+  cudaFree(dtree);
+}
+
 void test_gdn(const GdnDims d, const int rows, const double tol) {
   std::printf("gated delta net (dk %d, dv %d, %d rows)\n", d.dk, d.dv, rows);
   seed("gated delta net", d.nk, d.nv, d.dk, d.dv, rows);
@@ -2452,7 +2844,7 @@ void test_gdn(const GdnDims d, const int rows, const double tol) {
         g_fail += !same8;
       }
       // Into the split (y null), `also` takes the output in float32 beside it, the rows a GDN block's out adapter
-      // reads: the bits of y, whether the split holds bf16 parts or 8 bits; for a batch's slice (row_offset) at the
+      // reads: the bits of y, whether the split holds bf16 rows or 8 bits; for a batch's slice (row_offset) at the
       // slice's rows, those before it untouched.
       const int off = 3, total = rows + off;
       float* dalso = dev<float>(size_t(total) * vd);
@@ -2462,7 +2854,7 @@ void test_gdn(const GdnDims d, const int rows, const double tol) {
           CK(cudaMemset(dalso, 0xff, size_t(total) * vd * 4));  // NaN: what is not written stays so
           gdn_round(dproj, ld, dcw, dW, w_stride, dS, s_stride, -1, dal, ddt, dgw, 1e-6f, bf, P, rows, nullptr, TL, q8,
                     rows + at, at, dalso + size_t(at) * vd);
-          const std::string how = std::string(q8 ? "8 bits" : "bf16 parts") + (at ? ", a slice" : "");
+          const std::string how = std::string(q8 ? "8 bits" : "bf16 rows") + (at ? ", a slice" : "");
           expect("one kernel, also beside the split (" + how + "): the output's bits",
                  down(dalso + size_t(at) * vd, y.size()), y4, 0);
           const Vec before = down(dalso, size_t(at) * vd);

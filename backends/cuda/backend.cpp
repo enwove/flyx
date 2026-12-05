@@ -64,6 +64,11 @@ cudaError_t test_cuda_host_alloc(void** out, size_t bytes, unsigned flags);
 cudaError_t test_cuda_host_register(void* p, size_t bytes, unsigned flags);
 cudaError_t test_cuda_host_device_pointer(void** out, void* p);
 cudaError_t test_cuda_registered_at_host_address(int* yes, int device);
+cudaError_t test_round_graph_launch(cudaGraphExec_t exec, cudaStream_t st);
+bool test_gpu_memory(size_t* free, size_t* total);
+cudaError_t test_round_launch_error();
+cudaError_t test_batch_graph_launch(cudaGraphExec_t exec, cudaStream_t st);
+cudaError_t test_ring_event_record(cudaEvent_t e, cudaStream_t st);
 #endif
 
 cudaError_t create_stream_flags(cudaStream_t* out, unsigned flags) {
@@ -131,6 +136,50 @@ cudaError_t registered_at_host_address(int* yes) {
 #else
   return cudaDeviceGetAttribute(yes, cudaDevAttrCanUseHostPointerForRegisteredMem, device);
 #endif
+}
+
+cudaError_t round_graph_launch(cudaGraphExec_t exec, cudaStream_t st) {
+#ifdef FLYX_TEST_DEVICE_ALLOC
+  return test_round_graph_launch(exec, st);
+#else
+  return cudaGraphLaunch(exec, st);
+#endif
+}
+
+cudaError_t round_launch_error() {
+#ifdef FLYX_TEST_DEVICE_ALLOC
+  return test_round_launch_error();
+#else
+  return cudaGetLastError();
+#endif
+}
+
+cudaError_t batch_graph_launch(cudaGraphExec_t exec, cudaStream_t st) {
+#ifdef FLYX_TEST_DEVICE_ALLOC
+  return test_batch_graph_launch(exec, st);
+#else
+  return cudaGraphLaunch(exec, st);
+#endif
+}
+
+cudaError_t ring_event_record(cudaEvent_t e, cudaStream_t st) {
+#ifdef FLYX_TEST_DEVICE_ALLOC
+  return test_ring_event_record(e, st);
+#else
+  return cudaEventRecord(e, st);
+#endif
+}
+
+uint64_t device_free_memory() {
+  size_t free = 0, total = 0;
+#ifdef FLYX_TEST_DEVICE_ALLOC
+  const bool known = test_gpu_memory(&free, &total);
+#else
+  const bool known = gpu_memory(&free, &total);
+#endif
+  if (known) return free;
+  cudaGetLastError();
+  return 0;
 }
 
 void device_room(size_t bytes, size_t floor) {
@@ -617,6 +666,7 @@ const std::vector<OptionSpec>& option_specs() {
       flag_opt("dv_conditional", &BackendOptions::dv_conditional),
       flag_opt("fusion", &BackendOptions::fusion),
       kernel_flag_opt("gdn_round", &KernelOptions::gdn_round),
+      kernel_flag_opt("seq_batch", &KernelOptions::seq_batch),
       kernel_flag_opt("stacks", &KernelOptions::stacks),
       kernel_flag_opt("round_glu", &KernelOptions::round_glu),
       {"moe_dp4a",
@@ -727,8 +777,8 @@ const std::vector<OptionSpec>& option_specs() {
       bool_choice_opt("draft_head", &BackendOptions::full_draft_head, "full", "pick"),
       {"eagle4_tree",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
-         // STEPS 0 (by the width) or at least the trunk: a shallower tree would cut the chain its trunk is, whose
-         // acceptance the controller counts to its 7th draft (Model::block_drafts)
+         // STEPS 0 (by the width) or at least the trunk: a shallower tree would cut a sampled tree's first drafts, the
+         // coupled chain of kEagleTrunk
          int beam = 0, steps = 0;
          const char *p = val.data(), *end = p + val.size();
          auto r = std::from_chars(p, end, beam);
@@ -830,6 +880,13 @@ const std::vector<OptionSpec>& option_specs() {
          if (o.tuning_defaults) return "tuning=defaults";
          if (!o.tuning_table.empty()) return "tuning=" + o.tuning_table;
          return "";
+       }},
+      {"prefill_rows",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         return parse_whole_val(key, val, &o->prefill_rows, err);
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         return o.prefill_rows != def.prefill_rows ? "prefill_rows=" + std::to_string(o.prefill_rows) : "";
        }},
       kernel_flag_opt("log_shapes", &KernelOptions::log_shapes),
       kernel_whole_opt("strata_denom", &KernelOptions::strata_denom), // 0: no pairs refined (the copy alone)
@@ -1272,7 +1329,7 @@ bool resolve_tuning(BackendOptions* r, std::string* why, int* arch_cc) {
 // The rows a model's passes and rounds size their buffers by, from its bound blocks (or their shapes: the load
 // estimate's sizing, bind.cpp): what the kernels need of a row (row_needs, 8-bit inputs as the file declares them), the
 // passes' alignment and the rounds' widest rows.
-void settle_rows(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint64_t> free_after_weights) {
+void settle_rows(flyx_bmodel* m, const flyx_model_desc& d, uint64_t room) {
   const flyx_model_desc* desc = &d;
   m->need = row_needs(m);
   for (int i = 0; i < desc->n_weights; ++i) m->need.q8 = m->need.q8 || desc->weights[i].activations == FLYX_ACT_Q8;
@@ -1280,15 +1337,17 @@ void settle_rows(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint64_
   bool chunked = !m->states.gdn.empty();
   for (const GdnDims& gd : m->states.gdn) chunked = chunked && gdn_chunk_takes(gd);
   m->prefill_align = chunked ? gdn_chunk_align() : 1;
-  // Wide lookup rounds (up to FLYX_MAX_WIDE_ROWS rows, every row the 1..16-row bits): wide=1, or wide=auto where
-  // every projection of the stack is NVFP4 (17..64-row GEMMs that read the weights once) and 24 GB of the GPU stay
-  // free for the sequences' wider round buffers.
+  // Wide rounds (up to FLYX_MAX_WIDE_ROWS rows, every row the 1..16-row bits: wide lookup rounds, and rounds of
+  // several sessions as wide, launch_batch): wide=1, or wide=auto where 24 GB of the GPU stay free past the weights
+  // (`room`) for the sequences' wider round buffers and every projection of the stack is NVFP4 (17..64-row GEMMs that
+  // read the weights once: RowNeeds::fp4), or NVFP4 or bf16 where the GPU's tuning table says wide rounds pay for bf16
+  // projections there (its wide_bf16, measured on that GPU: Qwen3.8-27B BF16 with EAGLE-4 on an RTX PRO 6000 Server
+  // Edition, docs/server.md's `wide`; RowNeeds::once: GGML blocks take 16-row strips, and a hyper-connected model's
+  // bf16 GEMMs run on three parts 16 rows at a time, parts3_model).
   if (m->opt.wide != 1) {
-    size_t free_b = 0, total_b = 0;
-    const bool have_free =
-        free_after_weights ? (free_b = size_t(*free_after_weights), true) : gpu_memory(&free_b, &total_b);
-    const bool roomy = have_free && free_b >= size_t(24) * 1000000000;
-    if (m->opt.wide == 2 || (m->need.fp4 && roomy)) m->wide_rows = FLYX_MAX_WIDE_ROWS;  // RowNeeds::fp4
+    const bool roomy = room >= uint64_t(24) * 1000000000;
+    const bool takes = m->need.fp4 || (m->need.once && gemm_tuning_wide_bf16(m->opt.kernels.tuning));
+    if (m->opt.wide == 2 || (takes && roomy)) m->wide_rows = FLYX_MAX_WIDE_ROWS;
   }
   // A model that holds DV drafts its file's tree every round (docs/design/dv.md): where wide=auto gives no wide
   // rows, it has those of DV's widest round (its tree's drafts and the anchor); wide=0 keeps 16, and DV's rounds of
@@ -1296,6 +1355,14 @@ void settle_rows(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint64_
   if (m->opt.wide == 0 && m->dv_block >= 0)
     m->wide_rows = std::max(m->wide_rows,
                             std::min(FLYX_MAX_WIDE_ROWS, block<DvBlock>(m, m->dv_block).tree_width + 1));
+}
+
+// The device memory free past a bound model's weights, as its load estimate counts it (free_vram less
+// weights_bytes): the device's free memory and the copies the model holds for speed only (head_speed_bytes,
+// draft_speed_bytes: trim gives them back first, and weights_bytes leaves them out); 0 where the device tells none.
+uint64_t room_past_weights(const flyx_bmodel* m) {
+  const uint64_t free_memory = device_free_memory();
+  return free_memory ? size_add(free_memory, size_add(head_speed_bytes(m), draft_speed_bytes(m))) : 0;
 }
 
 int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_bmodel** out) {
@@ -1484,7 +1551,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
       if (!supported(m.get(), b, &why)) return fail(why);
     make_draft_weights(m.get());
     t[3] = load_clock();
-    settle_rows(m.get(), *desc);
+    settle_rows(m.get(), *desc, room_past_weights(m.get()));  // the drafters' head copies just made count as free
     init_qsa_stage_shape(m.get());
     // The buffers rounds need, before the copies of the head kept only for speed: those take what room is left
     // (device_malloc) and go without where none is.
@@ -1596,6 +1663,42 @@ void close_model(flyx_bmodel* m) {
 const char* last_error() { return g_error.c_str(); }
 
 int32_t prefill_align(flyx_bmodel* m) { return m->prefill_align; }
+
+// The rows of a prefill pass where the caller allows up to `most`: the GPU's table's [[prefill_rows]] rule for the
+// target's attention, every block's heads, head dimension and cache alike, and its projections' weights, all bf16 or
+// all NVFP4 (the MTP layer's apart: it drafts), or option prefill_rows's in place of the rules; else `most`.  None
+// beside a block's adapters: their first product is lora_down_rows' up to kLoraEarlyRows rows a pass and gemm's past
+// them (layers.cpp), so other rows a pass would move a row's bits.  None beside the target's other blocks (relative
+// attention, MoE, hyper-connections, n-gram embedding tables, an indexer's sparse attention): the rules and the
+// option take attention, gated delta net and MLP layers alone.
+int32_t prefill_rows(flyx_bmodel* m, int32_t most) {
+  std::vector<bool> mtp_parts(m->blocks.size(), false);
+  for (const Block& b : m->blocks)
+    if (const auto* t = std::get_if<MtpBlock>(&b)) {
+      if (t->attn >= 0) mtp_parts[size_t(t->attn)] = true;
+      if (t->mlp >= 0) mtp_parts[size_t(t->mlp)] = true;
+    }
+  int nh = -1, nkv = -1, hd = -1, fp8 = -1, weights = -1;
+  auto same = [](int* have, int v) { return (*have < 0 ? *have = v : *have) == v; };
+  auto format = [](const Lin& l) { return l.packed() || (!l.q && !l.w) ? 2 : l.q ? 1 : 0; };
+  auto lins = [&](const Lin& in, const Lin& out) { return same(&weights, format(in)) && same(&weights, format(out)); };
+  bool alike = true;
+  for (size_t i = 0; i < m->blocks.size() && alike; ++i) {
+    const Block& b = m->blocks[i];
+    if (mtp_parts[i]) continue;
+    if (const auto* a = std::get_if<AttnBlock>(&b))
+      alike = !a->lora && a->index_state < 0 && same(&nh, a->nh) && same(&nkv, a->nkv) && same(&hd, a->hd) &&
+              same(&fp8, m->states.kv[size_t(a->kv)].fp8) && lins(a->w_in, a->w_out);
+    else if (const auto* g = std::get_if<GdnBlock>(&b)) alike = !g->lora && lins(g->w_in, g->w_out);
+    else if (const auto* f = std::get_if<MlpBlock>(&b)) alike = !f->lora && lins(f->w_gu, f->w_down);
+    else if (std::holds_alternative<RelAttnBlock>(b) || std::holds_alternative<MoeBlock>(b) ||
+             std::holds_alternative<HcBlock>(b) || std::holds_alternative<PleBlock>(b))
+      alike = false;
+  }
+  if (!alike || nh < 0 || weights > 1) return most;
+  if (m->opt.prefill_rows > 0) return std::min(m->opt.prefill_rows, most);
+  return prefill_rows_rule(m->opt.kernels.tuning, nh, nkv, hd, fp8 == 1, weights, most);
+}
 
 // Page-locked, portable (any context may copy through it): a 32K-token snapshot of the 27B (2.3 GB) moves in about
 // 0.1 s instead of the second or two that fresh pageable memory took.
@@ -1760,8 +1863,14 @@ static int probe_qsa_fetch(int k_row_bytes, int v_row_bytes, int lane_bytes, int
       qsa_fetch_probe(v_host, v_dev, rows_dev, n, v_row_bytes, lane_bytes, stream);
     };
     rows_dev = static_cast<int*>(device_malloc(rows.size() * sizeof(int)));
-    CK(cudaMemcpy(rows_dev, rows.data(), rows.size() * sizeof(int), cudaMemcpyHostToDevice));
     CK(create_stream_flags(&stream, cudaStreamNonBlocking));
+    // The rows go on the probe's own stream: a synchronous copy from pageable memory may return before its DMA has
+    // landed, and nothing orders the legacy stream it runs on before this non-blocking stream's launches.  It is waited
+    // for at once, before anything else can fail: `rows` (pageable, declared after the guard) is gone before the guard
+    // waits for the stream, and fail_exception need not wait for the device first (a device already lost, the
+    // context-health test override).
+    CK(cudaMemcpyAsync(rows_dev, rows.data(), rows.size() * sizeof(int), cudaMemcpyHostToDevice, stream));
+    CK(cudaStreamSynchronize(stream));
     CK(create_event_flags(&t0, cudaEventDefault));
     CK(create_event_flags(&t1, cudaEventDefault));
     fetch();
@@ -1808,7 +1917,7 @@ const flyx_backend_api kApi = {
     encode_vision, prefill_ex, estimate_load, draft_weights_active, replay_head, prepare_strata_advice,
     request_boundary, set_expert_residency, measure_link_rate, plan_facts, plan_apply, prefill_rows_like,
     expert_cold_routes, host_copy_rate, estimate_cold_routes, measure_attention, qsa_fetch_rate, seq_limits,
-    keep_lent_pages, vision_room, host_pinned,
+    keep_lent_pages, vision_room, host_pinned, prefill_rows, prefill_reads,
 };
 
 }  // namespace flyx::cuda

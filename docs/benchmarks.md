@@ -294,9 +294,11 @@ EAGLE-4 against their authors' own implementations in SGLang.
 
 ### Block drafters on Qwen3.8-27B and Qwen3-8B: DSpine, DFlash2, DFlash, MTP
 
-One RTX PRO 6000 Blackwell Server Edition (96 GB, driver `595.112.07`; flyx Release,
+An RTX PRO 6000 Blackwell Server Edition for each table (96 GB; flyx Release,
 `cmake --preset dev -DFLYX_CUDA_ARCHS=120-real` with CUDA 13.0's `nvcc`), greedy, thinking off unless said, up to 1024
-new tokens a prompt, each prompt in a fresh session, every row of both tables from one run of this build:
+new tokens a prompt, each prompt in a fresh session, each table from one run of one build: the Qwen3.8-27B table flyx
+at #9 (74fb8e61) on driver `595.112.07`, the Qwen3-8B table #95's series as it was on 9329c480, on a Modal instance
+(driver `620.70.06`):
 
 - **Qwen3.8-27B**: `QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4` (`4a22293a`, its MTP layer kept; `a07bf63e` changes its README
   alone), converted once with `z-lab/Qwen3.8-27B-DFlash2` (`50307d4c`, block 8) and once with
@@ -373,20 +375,20 @@ Decode `tok/s` (tokens a round). Every drafted answer is plain decoding's, token
 
 | Qwen3-8B | plain | DFlash | DSpine | DFlash, 15 drafts | DSpine, 15 drafts | Tencent's plugin (SGLang), 15 drafts |
 |---|---:|---:|---:|---:|---:|---:|
-| GSM8K | 87.7 | 417.5 (5.86) | 649.5 (9.16) | 428.8 (6.12) | **684.4** (9.92) | 659.2 (10.00) |
-| MATH-500 | 87.9 | 483.5 (6.87) | 581.3 (8.25) | 494.7 (7.06) | **601.1** (8.63) | 592.3 (8.81) |
-| HumanEval | 87.9 | 424.8 (5.98) | 514.0 (7.19) | 434.9 (6.18) | **543.8** (7.81) | 531.3 (7.85) |
-| MBPP | 87.8 | 418.5 (5.89) | 487.1 (6.79) | 431.4 (6.15) | **520.9** (7.50) | 513.5 (7.58) |
-| MT-Bench | 87.6 | 195.8 (2.67) | **262.2** (3.51) | 190.7 (2.71) | 253.1 (3.61) | 242.1 (3.58) |
-| chat | 87.8 | 233.9 (3.20) | 322.9 (4.37) | 230.5 (3.26) | **324.7** (4.62) | 306.1 (4.57) |
-| GSM8K, thinking | 88.2 | 234.4 (3.18) | 301.5 (4.03) | 232.8 (3.28) | **305.0** (4.34) | 294.5 (4.39) |
-| MBPP, thinking | 87.7 | 225.1 (3.06) | **270.2** (3.56) | 221.5 (3.13) | 262.6 (3.73) | 248.5 (3.76) |
+| GSM8K | 96.3 | 470.3 (5.88) | 703.5 (8.73) | 481.6 (6.10) | **768.2** (9.82) | 659.2 (10.00) |
+| MATH-500 | 96.5 | 560.5 (7.11) | 667.7 (8.41) | 570.7 (7.24) | **692.5** (8.77) | 592.3 (8.81) |
+| HumanEval | 96.4 | 480.9 (6.11) | 579.6 (7.27) | 488.7 (6.18) | **611.5** (7.73) | 531.3 (7.85) |
+| MBPP | 96.4 | 474.6 (5.99) | 558.4 (6.95) | 487.2 (6.17) | **596.9** (7.56) | 513.5 (7.58) |
+| MT-Bench | 96.3 | 220.1 (2.67) | **294.9** (3.50) | 214.5 (2.71) | 285.3 (3.58) | 242.1 (3.58) |
+| chat | 96.5 | 262.5 (3.20) | 364.1 (4.37) | 259.4 (3.27) | **365.8** (4.58) | 306.1 (4.57) |
+| GSM8K, thinking | 96.6 | 261.0 (3.17) | 340.3 (4.06) | 260.3 (3.27) | **345.1** (4.32) | 294.5 (4.39) |
+| MBPP, thinking | 96.6 | 249.4 (3.01) | **298.4** (3.50) | 246.2 (3.09) | 293.0 (3.67) | 248.5 (3.76) |
 
-- DFlash's round costs what DSpine's does (the load-time timings: 13.65 / 13.91 / 14.75 ms for 3 / 7 / 15 drafts
-  against 13.06 / 13.30 / 14.55; plain decoding's 11.54), and DSpine accepts 1.2 to 1.6 times as many tokens a round
-  and is that much faster: GSM8K at 15 drafts 9.92 against 6.12 tokens a round, 684.4 against 428.8 tok/s.
-- On GSM8K DSpine accepts about what its authors report (at 15 drafts 9.92 tokens a round from its NVFP4 layer copies,
-  10.03 from its exact weights; theirs 10.55), DFlash too (6.12; theirs 6.32); on MT-Bench both less (3.61 and 2.71
+- DFlash's round costs about what DSpine's does (the load-time timings: 12.36 / 12.63 / 13.34 ms for 3 / 7 / 15 drafts
+  against 11.56 / 11.89 / 13.35; plain decoding's 10.56), and DSpine accepts 1.2 to 1.6 times as many tokens a round
+  and is that much faster: GSM8K at 15 drafts 9.82 against 6.10 tokens a round, 768.2 against 481.6 tok/s.
+- On GSM8K DSpine accepts about what its authors report (at 15 drafts 9.82 tokens a round from its NVFP4 layer copies,
+  9.99 from its exact weights; theirs 10.55), DFlash too (6.10; theirs 6.32); on MT-Bench both less (3.58 and 2.71
   against 5.63 and 4.26), in the same ratio.
 
 **Against Tencent's own implementation.** Their SGLang plugin (`Tencent/DSpine` at `d037a9b`; Python 3.12, CUDA 13.0)
@@ -404,61 +406,156 @@ python -m sglang.launch_server --model-path Qwen3-8B --speculative-algorithm DSP
 python -I bench/ab/sglang_bench.py plain_gsm8k.json --json sglang_gsm8k.json
 ```
 
-Its column was measured on another RTX PRO 6000 Blackwell Server Edition (driver `620.70.06`). flyx on that host,
-DSpine at 15 drafts: GSM8K 682.5, MATH-500 604.2, HumanEval 545.8, MBPP 523.5, MT-Bench 254.4, chat 326.2 tok/s,
-within 0.5% of this table's. Against the plugin at 15 drafts flyx is 1.4-6.1% faster on every set (8.3% on MT-Bench
-with widths chosen every round), at about the same tokens a round: its round is shorter. Every flyx answer is plain decoding's; SGLang's speculative answers were
-its own plain decoding's in 8 of the 30 GSM8K prompts (`--same-as` a run of the server without `--speculative-*`).
+Its column was measured on another RTX PRO 6000 Blackwell Server Edition (driver `620.70.06`, as the flyx rows').
+Against the plugin at 15 drafts flyx is 15.1-19.5% faster on every set (21.8% on MT-Bench with widths chosen every
+round), at about the same tokens a round: its round is shorter. Every flyx answer is plain decoding's; SGLang's
+speculative answers were its own plain decoding's in 8 of the 30 GSM8K prompts (`--same-as` a run of the server
+without `--speculative-*`).
 
-### EAGLE-4 on Qwen3.8-27B BF16 against SGLang's EAGLE-4 (RTX PRO 6000 Workstation)
+This GPU's table (`backends/cuda/variants/sm120/tables/rtxpro6000.toml`, `cuda_bench tune gemm` on the four bf16
+GEMMs Qwen3-8B runs, on bf16 inputs, driver `620.70.06`) gives them rules of their own at 1..16 rows, bit-identical
+configurations: q|k|v, attention out, mlp gate|up and mlp down read 1416, 1360, 1507 and 1431 GB/s at 1 row and 1354,
+1327, 1447 and 1334 at 16 (the mlp down from 9 rows with each column tile's chunks split among four blocks).
 
-One RTX PRO 6000 Blackwell Workstation Edition (96 GB, 600 W, driver `615.71.09`, a rented instance; flyx built with
-`cmake --preset dev` (this GPU's `sm_120`) with CUDA 13.0's `nvcc`, its GEMMs from
-`variants/sm120/tables/rtxpro6000ws.toml`), greedy, thinking off, up to 256 new tokens a prompt, each prompt in a fresh
-session; the six sets of the block-drafter tables above (the same md5s; 174 prompts).
+### EAGLE-4 on Qwen3.8-27B BF16 against SGLang's EAGLE-4 (RTX PRO 6000 Server Edition)
 
-- **Model**: `Qwen/Qwen3.8-27B` (`37561816`, BF16, its MTP layer kept), converted with
-  `EAGLE-Corp/Qwen3.8-27B-EAGLE4` (`f58a5985`, `LlamaForCausalLMEagle4`: one layer over the taps 4, 32 and 60, a
-  rank-128 candidate head).
-- **SGLang**: the EAGLE-4 release's SGLang (`0.5.23.dev252+eagle`, its `EAGLE_HARNESS` worker) on the same GPU and
-  checkpoints, `--speculative-num-steps 12 --speculative-eagle-topk 4 --speculative-num-draft-tokens 16` (its
-  configuration for this drafter), `--disable-overlap-schedule --mem-fraction-static 0.92 --context-length 16384`, fed
-  flyx's own prompt token ids one request at a time (`bench/ab/sglang_bench.py`, which counts decode speed as flyx
-  bench does).
+One RTX PRO 6000 Blackwell Server Edition (96 GB, 600 W, driver `620.70.06`, a Modal instance; flyx built with `cmake
+--preset dev-full` for `sm_120` with CUDA 13.0's `nvcc`, its GEMMs from `variants/sm120/tables/rtxpro6000.toml`); the
+six sets of the block-drafter tables above (the same md5s; 174 prompts: chat 24, the others 30), up to 256 new tokens a
+prompt, thinking off, both engines through their OpenAI `/v1/chat/completions` with the same requests
+(`bench/ab/chat_bench.py`: request i of a set seed 7 + i, in a second round 1007 + i and in a third 2007 + i, top-p 1,
+no penalties), every request once untimed first.
+
+- **Model**: `Qwen/Qwen3.8-27B` (`37561816`, BF16), converted with `EAGLE-Corp/Qwen3.8-27B-EAGLE4` (`f58a5985`).
+- **SGLang**: the EAGLE-4 release's SGLang (`eagle-harness 0.1.5`, `sglang 0.5.23.dev252+eagle.9`, its
+  `EAGLE_HARNESS` worker) on the same GPU and checkpoints, its two documented recipes: the quickstart's
+  (`--disable-overlap-schedule --speculative-num-steps 12 --speculative-eagle-topk 4
+  --speculative-num-draft-tokens 16`, with `--max-running-requests 8 --mem-fraction-static 0.9`: at its defaults the
+  mamba state reservation leaves no KV cache on one 96 GB GPU) and the measured one (`--dtype bfloat16
+  --attention-backend flashinfer --page-size 1 --max-running-requests 32 --cuda-graph-max-bs-decode 32
+  --cuda-graph-backend-decode full --chunked-prefill-size 16384 --mamba-ssm-dtype bfloat16
+  --speculative-draft-model-quantization unquant --speculative-draft-attention-backend flashinfer
+  --speculative-attention-mode prefill`, the same 12 steps, top 4, 16 tokens, `{"mode":"serve"}`), each case
+  against the better of the two. Eight requests at a time both take `--max-mamba-cache-size 24` (and the
+  measured recipe `--mem-fraction-static 0.86`): its mamba state cache holds three states a request, and at its
+  defaults it runs at most 3 requests at once with the measured recipe and 4 with the quickstart's.
 
 ```sh
 PYTHONPATH=python/convert python -m flyx_convert --model Qwen3.8-27B --draft Qwen3.8-27B-EAGLE4 -o q38-e4.flyx
-flyx bench q38-e4.flyx --prompts S -n 256 --json R.json --no-spec                     # plain
-flyx bench q38-e4.flyx --prompts S -n 256 --json R.json --drafter mtp
-flyx bench q38-e4.flyx --prompts S -n 256 --json R.json --drafter eagle4              # its trees and chains
-flyx bench q38-e4.flyx --prompts S -n 256 --json R.json --drafter eagle4 --no-draft-trees
-sglang serve --model-path Qwen3.8-27B --speculative-algorithm EAGLE_HARNESS --speculative-draft-model-path \
-  Qwen3.8-27B-EAGLE4 --speculative-num-steps 12 --speculative-eagle-topk 4 --speculative-num-draft-tokens 16 ...
-python -I bench/ab/sglang_bench.py PLAIN.json --json SGL.json [--same-as SGL_PLAIN.json]
+flyx serve q38-e4.flyx --port 8080 --no-browser --ctx 16384 --presence-penalty 0 --drafter eagle4 --sessions 8
+python -m sglang.launch_server --model-path Qwen3.8-27B --port 30000 --context-length 16384 \
+  --speculative-algorithm EAGLE_HARNESS --speculative-draft-model-path Qwen3.8-27B-EAGLE4 ...   # a recipe above
+python -I bench/ab/chat_bench.py --url URL --conc C --temp T --max-new 256 --json R.json chat_short.jsonl ...
 ```
 
-Decode `tok/s` (tokens a round). Every flyx answer is its plain decoding's, token for token, in every configuration
-(174 of 174); SGLang's EAGLE-4 answers are its own plain decoding's on 123 of 174 (chat 13 of 24, GSM8K 23 of 30,
-HumanEval 30, MATH-500 22, MBPP 26, MT-Bench 9 of 30).
+One request at a time, the two engines in turn in one container (two rounds: SGLang's measured recipe, its quickstart's,
+then flyx), SGLang restarted with the EAGLE-4 caches its first starts there wrote (one start of each recipe, the
+measured one first, serving an untimed pass at each temperature; each recipe's timed starts load the caches its own
+first start wrote): decode `tok/s` (tokens after the first over the time from the first to the last, per request),
+SGLang's measured recipe (its quickstart recipe: 118.6, 113.7 and 106.4 over all at T = 0, 0.7 and 1, ahead of the
+measured one only on HumanEval and MBPP at T = 0.7, 202.0 and 143.6), and the end-to-end throughput (every new token
+over the wall time, time to the first token included).
 
-| Qwen3.8-27B BF16 | flyx plain | flyx MTP | flyx EAGLE-4, chains | flyx EAGLE-4 | SGLang plain | SGLang EAGLE-4 |
+| concurrency 1 | flyx T = 0 | SGLang T = 0 | flyx T = 0.7 | SGLang T = 0.7 | flyx T = 1 | SGLang T = 1 |
 |---|---:|---:|---:|---:|---:|---:|
-| chat (24) | 30.7 | 90.9 (3.48) | 86.8 (3.15) | 97.5 (3.79) | 28.8 | **98.5** (4.09) |
-| GSM8K | 30.7 | 149.0 (6.31) | 163.5 (6.42) | **168.3** (6.70) | 28.8 | 161.2 (7.08) |
-| HumanEval | 30.5 | 225.7 (9.85) | 254.1 (10.35) | **257.7** (10.45) | 28.8 | 225.4 (9.97) |
-| MATH-500 | 30.7 | 137.1 (5.67) | 147.9 (5.72) | **156.5** (6.21) | 28.7 | 147.2 (6.43) |
-| MBPP | 30.4 | 138.1 (5.95) | 161.8 (6.54) | **168.3** (6.88) | 28.8 | 160.0 (7.01) |
-| MT-Bench | 30.7 | 83.2 (3.15) | 81.8 (2.94) | **88.2** (3.38) | 28.8 | 87.2 (3.60) |
-| all 174 | 30.6 | 121.5 | 126.2 | **134.7** | 28.8 | 130.4 |
+| chat (24) | **96.0** | 90.8 | **90.4** | 84.3 | **85.5** | 79.2 |
+| GSM8K | **161.8** | 150.2 | **159.6** | 142.4 | **154.8** | 137.7 |
+| HumanEval | **284.1** | 209.4 | **271.7** | 197.1 | **269.5** | 186.9 |
+| MATH-500 | **151.4** | 138.4 | **149.4** | 133.5 | **141.1** | 127.8 |
+| MBPP | **162.1** | 150.0 | **153.6** | 140.0 | **145.6** | 131.8 |
+| MT-Bench | **88.6** | 80.8 | **85.2** | 77.4 | **79.5** | 74.5 |
+| all 174 | **133.3** | 121.1 | **129.0** | 115.1 | **122.6** | 110.6 |
+| throughput | **129.7** | 118.0 | **125.6** | 112.3 | **119.6** | 108.0 |
 
-flyx's tokens a round include its prompt-lookup rounds; SGLang's are its EAGLE-4 rounds'. flyx's EAGLE-4 drafts are
-NVFP4 (`draft_weights=auto` beside a BF16 target), its trees of 15 drafts (a beam of 4 for 10 steps, the chain of 7
-first), chosen every round with its chains of 1 to 15 and lookup rounds by cost and acceptance; a round of 15 costs
-38.7 ms against plain decoding's 32.5 (SGLang: 34.7 ms a token plain). Pinned to its trees (`--cycle`), chat gives
-99.4 tok/s (3.93); without the chain first in the tree (pure best-first), 100.7 (4.00), which leaves the controller
-nothing to learn the chain's acceptance from. flyx's plain decoding is SGLang's +6% from the bf16 skinny GEMMs' interleaved
-spans (`kernels/gemm_decode.cu`): a block's warps read neighbouring 32-value spans of its rows instead of 16 streams a
-chunk apart, 24.6 -> 30.6 tok/s on this GPU (the 27B's decode GEMMs 1.1-1.35 -> 1.4-1.6 TB/s of 1.65 its copies reach).
+Eight requests at a time (`--sessions 8`; SGLang's measured recipe, its quickstart one 541.8, 513.2 and 490.9 in the
+same rounds, from the caches its own first start wrote): throughput, every new token over the wall time of the 174
+requests, the two engines in turn in one container (three rounds at each temperature, SGLang first in each; the mean of
+the three), SGLang restarted with the EAGLE-4 caches its first start there wrote as above (live costs, served chain
+widths; that first start's own 565.8, 481.5 and 533.6): flyx against SGLang a round 1.044 to 1.052 at T = 0, 1.071 to
+1.075 at 0.7 and 1.071 to 1.116 at 1. A request decodes 2.8% faster on flyx at T = 0 (85.0 against 82.7 tok/s), 5.2%
+faster at 0.7 (81.9 against 77.8) and 6.9% faster at 1 (79.6 against 74.5), and has its first token sooner (108 to 116
+ms against 171 to 182).
+
+| concurrency 8 | flyx | SGLang |
+|---|---:|---:|
+| T = 0 | **626.0** | 598.0 |
+| T = 0.7 | **609.0** | 567.8 |
+| T = 1 | **593.8** | 543.7 |
+
+Greedy, every flyx reply is its plain decoding's, alone and eight at a time; sampled, every reply eight at a time is the
+one it gets alone with the same seed. flyx's drafts are NVFP4 (`draft_weights=auto` beside a BF16 target; `exact`, its
+bf16 weights, 9% slower one at a time on chat and MT-Bench, `q8` 3%), its rounds chosen by cost and acceptance among the
+drafter's chains of 1 to 15, its trees of 15 drafts (a beam of 4 for 10 steps, best first greedy; sampled, the
+candidates scored by how likely each is the target's choice, [tree verification](design/tree-verification.md)) and
+prompt-lookup rounds; eight sessions' rounds are batched up to 64 rows (`wide`; in batches of 16 rows, `wide=0`, 322.5
+tok/s at T = 0, two rounds in another container, 628.1 there with `wide`), the chains drafted in lockstep, trees alone,
+each batch priced by rounds of eight sessions the engine times at load (the target's rows at the first and the last row
+of each tile of 16, of plain decoding and lookup rounds of 3 and 7 drafts, beside a chain of 5 at 16 rows; the chains of
+1, 3, 5 and 7 on every session, a lockstep step and a session's step fitted to them); each session's GDN mixer (where
+every session's rows fit `gdn_round`: 8 at most, the layer without adapters; its blocks fold the state and window to the
+session's last round's accepted rows first, the fold that round's commit leaves pending) and attention, each lockstep
+draft step's own kernels and the sampling of the sessions that sample, one launch for all the sessions (`seq_batch`),
+the head over all the batch's rows at once (the certified head, greedy and sampled from the top k as the server's
+default 20 with top-p 1: an e4m3 screen of the vocabulary, each sampled row's key from the exact scores of the columns
+leading its 40 best warps of lower bounds, the columns that may reach some row's key scored exactly, about 3% of the
+vocabulary for a batch of 48 to 64 rows, and each sampled row's certificate; a sampled row's top-k from a list of its
+largest logits), the GEMMs of 17..64 rows on the bf16 rows their fused producers write where they have them. Its bf16
+GEMMs of rounds take their inputs rounded once to bf16 (against three bf16 parts: KL 0.00010, GSM8K 95.22% against
+95.15%, [numerics](design/numerics.md)), its head three bf16 parts at every row count; most of its GEMMs of 5120 columns
+split a column tile's chunks among four blocks at 9..16 rows (the mlp down from 5 rows: 1365 GB/s at 16), its GEMMs of
+17..64 rows read each span of weights once for every tile of 16 rows, their 16 chunks of K four at a time (the gate|up's
+two past 32 rows), each chunk's sum added to its row's total in chunk order (`k_gemm_skinny_fold`, a block's warps 8
+columns each, from 7 to 11 a block as the shape's tiles fill the 188 SMs, the mlp down's and the out projections'
+weights loaded evicted first, `ld.global.cs`: at 64 rows the gate|up 1486 GB/s, the mlp down 1519, the GDN in 1460,
+q|k|v|gate 1453, the out projections 1439, the kernel alone on the bf16 rows), and its prefill GEMMs on bf16 weights a
+TMA pipeline of 256 x 128 tiles (`k_gemm_tma`, `sm_120a`) where its blocks fill the SMs, else cp.async tiles of 64 rows
+(a chat prompt's first token after about 47 ms).
+
+#### 200,000-token prompts
+
+Four chat prompts of up to 200,000 tokens with the chat template (`bench/prompts/make_long_chat_prompts.py --rev
+86360f0`, MD5 `9bae93700eb1cec1a8629333ab30ed9a`, 199,985 to 199,998 tokens: flyx's C++ and CUDA sources with a
+passphrase at half depth and an ISO 8601 parser to write, its backend's sources with four codes and the files to
+explain, its Python sources with a passphrase and a file to repeat with docstrings, War and Peace with a phrase at three
+quarters and a summary chapter by chapter), one at a time, up to 512 new tokens, the first prompt once untimed first.
+Every timed question starts `[run c1 tT] ` and the untimed one `[warm c1 tT] ` (`--tag`), so neither engine's prefix
+cache serves a timed prompt. flyx runs one session, its K/V binary16 on the GPU (SGLang's: bf16), in passes of 3968 rows
+(`--prefill-chunk 4096` and the table's `[[prefill_rows]]` rule, every row the bits passes of 4096 give it); SGLang one
+request (`--max-running-requests 1 --max-mamba-cache-size 6 --skip-server-warmup`, the measured recipe with
+`--cuda-graph-max-bs-decode 1 --mem-fraction-static 0.86`, the quickstart's with `--mem-fraction-static 0.9`).
+
+```sh
+flyx serve q38-e4.flyx --port 8080 --no-browser --ctx 204800 --presence-penalty 0 --drafter eagle4 --sessions 1 \
+  --kv 16 --kv-method exact --kv-ram 0 --prefill-chunk 4096
+python -m sglang.launch_server --model-path Qwen3.8-27B --port 30000 --context-length 204800 \
+  --max-running-requests 1 --max-mamba-cache-size 6 --skip-server-warmup ...   # a recipe above
+python -I bench/ab/chat_bench.py --url URL --temp T --max-new 512 --warm-first 1 --tag "c1 tT" --json R.json \
+  long200k.jsonl
+```
+
+Decode `tok/s` per request as above; the time to the first token, the mean of the twelve (four a temperature); the
+throughput, every new token (2048) over the wall time. One round at each temperature, the engines in turn in one
+container (each SGLang recipe restarted with the EAGLE-4 caches its own first start there wrote, serving an untimed
+request), flyx's plain decoding after them; SGLang's measured recipe, ahead of its quickstart one in every row (the
+quickstart's 57.3 s, 69.9, 67.8 and 63.3 tok/s, 7.93, 7.90 and 7.84). At T > 0 a round of SGLang's replies is one
+sample: they follow its speculation's state, not the request's seed.
+
+| 200k, one at a time | flyx | SGLang |
+|---|---:|---:|
+| time to the first token | **52.2 s** | 56.6 s |
+| decode, T = 0 | **89.9** | 72.8 |
+| decode, T = 0.7 | **83.3** | 72.4 |
+| decode, T = 1 | **77.6** | 68.8 |
+| throughput, T = 0 | **8.85** | 8.05 |
+| throughput, T = 0.7 | **8.79** | 8.05 |
+| throughput, T = 1 | **8.71** | 8.00 |
+
+Every flyx reply at T = 0, 0.7 and 1 is its plain decoding's (23.0 tok/s at T = 0, the first token after 52.0 s) and
+gives its needles, 7 of 7 (SGLang's measured recipe declined to write one at T = 1, a passphrase; its quickstart one
+gave 7 of 7). flyx's prefill of such a
+prompt (nsys, plain decoding, in another container) runs 49.8 s of kernels: its attention 23.4 s (`k_flash_gqa32`, which
+this GPU's table gives the 27B's shape: about 340 TFLOPS of the 7.9 PFLOP), its GEMMs 24.0 s (`k_gemm_tma`, about 405
+TFLOPS of the 9.7 PFLOP), its gated delta nets 2.0 s, the rest 0.5 s.
 
 ---
 
@@ -528,11 +625,12 @@ done
 | `bench/tiers/run_tiers.sh` + `bench/tiers/tiers_table.py` | One model's quantization tiers against its drafters on those workloads: decode speed, size, peak VRAM, KL against the unquantized model, every drafted text checked against plain decoding; every tier and drafter loaded on a real card of each size, with a display and headless, at each RAM size (`--vram-reserve`; `--ram-reserve` with `--kv-ram auto`, so that K/V and streamed layers share half of it) for the context it gets and timed there (flyx streams layers from RAM to hold a context the card cannot), and two tiers to offer per card, drafted at 100 tok/s or faster (the best KL with 32K of context, the best with the model's own), several models' merged into one card table by perplexity; the recommended tiers packed with their drafters in order (`flyx pack`), checked to decode as their GGUFs do and to load on a real card as measured, and the repository's `flyx-tiers.json` that `flyx run` picks a card's tier by. A configuration file per model (`bench/tiers/models/`); the steps and checks are [`bench/tiers/README.md`](../bench/tiers/README.md). |
 | `bench/prompts/` | Fixed prefill prompt fixtures (`p512.txt`, `long.txt`, `prompt_6k.txt`), and the long chat prompts and the prompt sets DV is measured on. |
 | `bench/replay/agent_replay.py` | Multi-turn tool-using OpenAI replay measuring recomputed prompt tokens and TTFT p50/p95. |
-| `cuda_bench` | Kernel microbenchmarks (`gemm`, `skinny`, `fp4`, `decode`, `tc`, `w4a4`, `w12`, `pick`, `gdn`, `attn`, `flash`, `mlp`, `blocks`, `q8runs`, `rounds`, `moe`, `strata`, `mma`, `host_read`, `graphs`) and tuning table generator (`cuda_bench tune [FAMILIES] [FILE.gguf...] [NxK...]`; NxK: a model's bf16 GEMMs alone, for a table that inherits the rest). |
+| `cuda_bench` | Kernel microbenchmarks (`gemm`, `skinny`, `fp4`, `decode`, `tc`, `w4a4`, `w12`, `head`, `pick`, `gdn`, `attn`, `flash`, `mlp`, `blocks`, `q8runs`, `rounds`, `moe`, `strata`, `mma`, `host_read`, `graphs`) and tuning table generator (`cuda_bench tune [FAMILIES] [FILE.gguf...] [NxK...]`; NxK: a model's linears alone, the shapes `--backend-opt log_shapes=1` prints, of 1..16 rows with `gemm` and of 17..64 with `rows`, for a table that inherits the rest; an output head's 17..64-row rule comes from `cuda_bench head NxK`, on the head's own kernels; `cuda_bench head MODEL ROWS [TOP_K]` the certified head on a `.flyx` file's head and real rows of its input, greedy and top-k sampled: the columns it scores, its time against W12's, its tokens against the full head's). |
 | `tree_bench` | Speculative tree verification latency and acceptance: `tree_bench MODEL [--ctx-at P] [--widths 1,15,31,63] [--drafted T]` (every width timed from the same context; trees of up to 63 drafts where the backend lowers them). |
 | `flyx bench --prompts` | A prompt set (`{"question"}`, `{"messages"}` or `{"ids"}` a line), every prompt's tokens and rounds in the `--json` record: `flyx bench MODEL --prompts FILE.jsonl [--suffix S] [--limit N] --json OUT.json`; `tests/e2e/check_dv.py` scores and compares such records. |
 | `bench/ab/paired_records.sh`, `bench/ab/summarize_records.py`, `bench/ab/same_runs.py` | Two builds' `flyx bench --prompts` runs in turns (waiting for a quiet GPU), their medians, and whether two runs give the same answers and rounds. |
 | `bench/ab/sglang_bench.py` | A `flyx bench --prompts` record's prompts, token for token, through an SGLang server: its decode tok/s as flyx counts it, its tokens a round, and how many answers are the record's (section 3). |
+| `bench/ab/chat_bench.py` | Prompt sets (`{"question"}` a line) through any OpenAI-compatible `/v1/chat/completions` server at a concurrency and a temperature, the same requests for every engine: decode tok/s, time to the first token, throughput (section 3). |
 | `bench/replay/dv_choice` | DV's per-round choice replayed on recorded rounds (`bench/replay/dv_traces/`), each constant set otherwise: `python -I bench/replay/dv_choice.py table BUILD/bin/dv_choice`. |
 | `bench/trace/dv_round_kernels.py` | Where a DV round's time goes, from an `nsys` trace of DV's rounds with graphs off. |
 | `bench/trace/` | CUPTI kernel timeline analysis (`gaps.py`, `layer_times.py`, `per_matrix.py`, `prefill_kinds.py`). |

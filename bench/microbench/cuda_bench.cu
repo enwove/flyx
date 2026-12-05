@@ -3,15 +3,28 @@
 //
 //   cuda_bench gemm        weight bandwidth of each GEMM path by row count
 //   cuda_bench skinny      every compiled skinny configuration, per shape and row count
+//   cuda_bench parts [NxK...]  1..16 rows on one, two and three bf16 parts (gemm_presplit, gemm_skinny2,
+//                          gemm_skinny3), us a call in a graph: the table's configurations and every compiled one
 //   cuda_bench fp4         the same for NVFP4 weights
-//   cuda_bench tune [FAMILIES] [FILE...]  measure every family, print this GPU's tuning table (TOML; tune.cu)
+//   cuda_bench tune [FAMILIES] [FILE...] [NxK...]  measure every family, print this GPU's tuning table (TOML;
+//                          tune.cu; NxK: those bf16 linears alone, of 1..16 rows with gemm, of 17..64 with rows; an
+//                          output head's 17..64-row rule from `cuda_bench head NxK`)
 //   cuda_bench gdn [27b]   a GDN layer between its projections: four kernels or one (the 4B's, or the 27B's)
+//   cuda_bench seqs [CTX [ROWS...] [fold=F,...]]  a round of several sessions on Qwen3.8-27B: each session's GDN
+//                          mixers and attention a launch each, against one launch for all the sessions
+//                          (gdn_round_seqs, attn_prep_seqs and attention_seqs), ms a round; and the mixers with the
+//                          commit's fold of each session's last round of F accepted rows (gdn_fold_layers) against
+//                          the mixers folding it first (kSlotFolded), one session too (its gdn_round or four kernels);
+//                          F up to 64 (past 16 a wide round's, which its commit folds)
 //   cuda_bench decode      the NVFP4 decode GEMMs in graphs, against a read of their bytes
 //   cuda_bench tc          the prefill GEMM's configurations by shape and rows
 //   cuda_bench attn        decode attention by context length, against a read of the K/V
 //   cuda_bench flash       prefill attention of one long prompt in 1024-row passes, per pass and in all
 //   cuda_bench strata a round's strata attention over a long context, ms a layer
 //   cuda_bench w12         the output head in bf16 and in W12 (the same bits), per configuration and row count
+//   cuda_bench head [NxK]  the 27B's output head over 1..64 rows at once and 16 at a time: FP8 scores, the certified
+//                          head, W12 and bf16; `head MODEL ROWS [TOP_K]` a real head and rows: the columns the
+//                          certified head scores, greedy and top-k sampled, its time against W12's, its tokens
 //   cuda_bench pick        the drafts' two-stage head (1-bit rough GEMM, draft_pick) against the NVFP4 head
 //   cuda_bench host_read the GPU reading pinned host memory in place, mapped and write-combined
 //   cuda_bench w4a4        NVFP4 prefill GEMMs: bf16 activations against NVFP4 ones (W4A4, sm_120a)
@@ -35,13 +48,16 @@
 //   cuda_bench graphs [K]  what an instantiated graph takes of the device's memory, by the nodes it holds (graphs.cu)
 //   cuda_bench paging KIND STEP [PIECE [FILL_TO]]  where the driver stops keeping allocations of a size on the GPU
 //                          (Windows pages them to host memory), one cudaMalloc or VMM pieces a step (paging.cu)
-//   cuda_bench mt [ROWS]   bf16 GEMMs of 17..64 rows on MiniCPM5-1B's layers, DV's adapters and head: the prefill
-//                          kernel, the 1..16-row kernel a tile of 16 rows at a time, and every k_gemm_skinny_mt
-//                          configuration (bf16_mt), us and GB/s of weights
-//   cuda_bench planes N K ROWS K_MAX [PAGES [KIB,...]]  the 1..16-row bf16 GEMM (this GPU's table's configuration)
-//                          on the planes a producer leaves it from the start of each of PAGES 2 MiB pages (8),
-//                          plane_gap(K) apart (a session's round set: lay_out) and each spacing listed apart (KiB),
-//                          against planes 16 rows of K_MAX values apart from random 256-byte offsets of the pages
+//   cuda_bench mt [ROWS ...] [NxK ...]  bf16 GEMMs of 17..64 rows (by default 17, 32, 48 and 64) on the shapes given
+//                          (by default MiniCPM5-1B's layers, DV's adapters and head): the prefill kernel, the 1..16-row
+//                          kernel a tile of 16 rows at a time, every k_gemm_skinny_mt configuration (bf16_mt) and
+//                          every k_gemm_skinny_fold one (bf16_fold), those alone on the rows staged in bf16 once, us
+//                          and GB/s of weights
+//   cuda_bench planes N K ROWS K_MAX [PAGES [KIB,...]]  the 1..16-row bf16 GEMM on three bf16 parts (gemm_skinny3,
+//                          the output head's; this GPU's table's w12 configuration) on its planes from the start of
+//                          each of PAGES 2 MiB pages (8), plane_gap(K) apart (a session's round set: lay_out) and each
+//                          spacing listed apart (KiB), against planes 16 rows of K_MAX values apart from random
+//                          256-byte offsets of the pages
 //   cuda_bench planes4 N K ROWS K_MAX [PAGES [KIB,...]]  the same for the NVFP4 GEMM, which reads the high plane
 //                          alone: that plane where an NVFP4 stack's round set has it (lay_out: the GPU's table's
 //                          nvfp4_planes_kib into a page) and at each offset listed from each page's start
@@ -68,6 +84,7 @@
 #include "backends/cuda/kernels/common/device.cuh"
 #include "bench/microbench/bench.cuh"
 #include "bench/microbench/mlp_persistent.h"
+#include "bench/microbench/tune_files.h"
 
 using namespace flyx::cuda;
 using namespace flyx::bench;
@@ -81,17 +98,6 @@ namespace {
 
 const Shape kShapes[] = {{"attn qkv", 10240, 2560}, {"gdn in", 12352, 2560},    {"mlp gate|up", 18432, 2560},
                          {"mlp down", 2560, 9216},  {"attn/gdn out", 2560, 4096}, {"lm_head", 248320, 2560}};
-
-// K/V cache values (binary16) in [lo, lo + span).
-__global__ void k_fill_kv(kv16* p, size_t n, uint32_t seed, float lo, float span) {
-  for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x) {
-    uint32_t h = uint32_t(i) * 2654435761u ^ seed;
-    h ^= h >> 15;
-    h *= 2246822519u;
-    h ^= h >> 13;
-    p[i] = __float2half_rn(lo + span * float(h >> 8) * (1.f / 16777216.f));
-  }
-}
 
 // Random 32-bit words (codes of a low-bit copy).
 __global__ void k_fill_words(uint32_t* p, size_t n, uint32_t seed) {
@@ -176,6 +182,10 @@ void bench_skinny() {
     for (int rows : {1, 4, 8, 16}) {
       std::printf("%-14s r%-4d", s.name, rows);
       for (int c = 0; c < kSkinnyConfigs; ++c) {
+        if (!bench_skinny_cfg_fits(c, s.N, false)) {
+          std::printf("  %6s", "-");
+          continue;
+        }
         double ms = time_ms([&] { gemm_skinny_cfg(c, x, s.K, W.next(), s.N, s.K, y, s.N, rows, false, BL(0)); }, 20);
         std::printf("  %6.0f", gb / (ms / 1e3));
       }
@@ -184,6 +194,91 @@ void bench_skinny() {
     CK(cudaFree(x));
     CK(cudaFree(y));
   }
+}
+
+// `cuda_bench parts [NxK ...]`: a 1..16-row GEMM on bf16 weights on one bf16 part of its rows (the bf16 rows a
+// producer wrote: gemm_presplit), two (gemm_skinny2, split as the kernel loads the float32 rows) and three
+// (gemm_skinny3, on k_split's planes, its launch counted), us a call: the calls of a CUDA graph over enough copies of
+// the weights to read them from DRAM.  Each row count's table line has this GPU's table's configurations; its 1, 2
+// and 3 lines every configuration's ("-": one that does not run them).
+void bench_parts(int argc, char** argv) {
+  header();
+  std::vector<Shape> shapes;
+  for (int i = 2; i < argc; ++i) {
+    int n = 0, k = 0;
+    if (std::sscanf(argv[i], "%dx%d", &n, &k) == 2 && n > 0 && k > 0 && k % 32 == 0) shapes.push_back({argv[i], n, k});
+  }
+  if (shapes.empty()) shapes.assign(std::begin(kShapes), std::end(kShapes));
+  cudaStream_t st;
+  CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+  const Launch L = BL(st);
+  auto graph_us = [&](int calls, auto&& call) {
+    cudaGraph_t g;
+    cudaGraphExec_t ge;
+    CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+    for (int i = 0; i < calls; ++i) call();
+    CK(cudaStreamEndCapture(st, &g));
+    CK(cudaGraphInstantiate(&ge, g, 0));
+    for (int i = 0; i < 3; ++i) CK(cudaGraphLaunch(ge, st));
+    cudaEvent_t a, b;
+    CK(cudaEventCreate(&a));
+    CK(cudaEventCreate(&b));
+    constexpr int kReps = 10;
+    CK(cudaEventRecord(a, st));
+    for (int i = 0; i < kReps; ++i) CK(cudaGraphLaunch(ge, st));
+    CK(cudaEventRecord(b, st));
+    CK(cudaEventSynchronize(b));
+    float ms = 0;
+    CK(cudaEventElapsedTime(&ms, a, b));
+    cudaEventDestroy(a);
+    cudaEventDestroy(b);
+    CK(cudaGraphExecDestroy(ge));
+    CK(cudaGraphDestroy(g));
+    return 1e3 * ms / (kReps * calls);
+  };
+  std::printf("us a call; table: this GPU's table's configuration and time on 1, 2 and 3 parts\n");
+  for (const auto& s : shapes) {
+    Weights W(s, true);
+    const int calls = int(std::min<size_t>(W.copies.size(), 256));
+    float *x, *y;
+    CK(cudaMalloc(&x, size_t(16) * s.K * 4));
+    k_fill_f<<<256, 256>>>(x, size_t(16) * s.K, 7u, -1.f, 2.f);
+    CK(cudaMalloc(&y, size_t(16) * s.N * 4));
+    CK(cudaDeviceSynchronize());
+    for (int rows = 1; rows <= 16; ++rows) {
+      gemm_skinny(x, s.K, W.next(), s.N, s.K, y, s.N, rows, false, L);  // the scratch's bf16 rows, gemm_presplit's
+      CK(cudaStreamSynchronize(st));
+      auto one = [&](int c) {
+        return graph_us(calls, [&] { gemm_skinny_cfg(c, nullptr, s.K, W.next(), s.N, s.K, y, s.N, rows, false, L); });
+      };
+      auto two = [&](int c) {
+        return graph_us(calls, [&] { gemm_skinny2_cfg(c, x, s.K, W.next(), s.N, s.K, y, s.N, rows, false, L); });
+      };
+      auto three = [&](int c) {
+        return graph_us(calls, [&] { gemm_skinny3_cfg(c, x, s.K, W.next(), s.N, s.K, y, s.N, rows, false, L); });
+      };
+      const int c1 = gemm_config(g_bench_opts.tuning, 0, s.N, s.K, rows);
+      const int c2 = gemm_config(g_bench_opts.tuning, 6, s.N, s.K, rows);  // bf16x2
+      const int c3 = gemm_config(g_bench_opts.tuning, 2, s.N, s.K, rows);  // w12
+      std::printf("%-12s r%-2d table | 1: cfg%d %8.2f | 2: cfg%d %8.2f | 3: cfg%d %8.2f\n", s.name, rows, c1, one(c1),
+                  c2, two(c2), c3, three(c3));
+      for (int parts = 1; parts <= 3; ++parts) {
+        std::printf("%-12s r%-2d %d    ", s.name, rows, parts);
+        for (int c = 0; c < kSkinnyConfigs; ++c) {
+          const bool runs = parts == 1
+                                ? bench_skinny_cfg_fits(c, s.N, false) && gemm_skinny_cfg_compiled(c, rows, false)
+                                : kBf16Configs[c].split == 1 && gemm_skinny_cfg_compiled(c, rows, true);
+          if (!runs) std::printf(" %8s", "-");
+          else std::printf(" %8.2f", parts == 1 ? one(c) : parts == 2 ? two(c) : three(c));
+        }
+        std::printf("\n");
+      }
+      std::fflush(stdout);
+    }
+    CK(cudaFree(x));
+    CK(cudaFree(y));
+  }
+  CK(cudaStreamDestroy(st));
 }
 
 // Inkling-2-Mini's MoE layers: a bank of 128 experts, 8 a token (make_moe_routes).
@@ -559,6 +654,245 @@ void bench_fp4() {
 
 void bench_gdn_prefill();
 
+// A round of several sessions on Qwen3.8-27B between the projections: the 48 gated delta nets' mixers and the 16
+// attention layers' rotary, K/V append and attention of each session (its own state, cache and rows), a launch a
+// session against one launch for them all, replayed as CUDA graphs of the whole round; ms a round.  ROWS: each
+// session's rows (default eight EAGLE-4 chains of 5 drafts: 6 rows each); CTX: the sessions' context (each a little
+// past it, so their positions differ).  folds: the last round's accepted rows each session folds (the commit's
+// gdn_fold_layers after the mixers, or the mixers first: kSlotFolded), default 1, 3 and the most rows; up to
+// FLYX_MAX_WIDE_ROWS (past FLYX_MAX_ROWS a wide round's, which its commit folds: the steps of every layer side by side
+// against a layer's after another's).
+void bench_seqs(int ctx, std::vector<int> rows, std::vector<int> folds) {
+  header();
+  if (rows.empty()) rows.assign(8, 6);
+  const int n = int(rows.size());
+  int R = 0;
+  std::vector<int> first;
+  for (int r : rows) first.push_back(R), R += r;
+  const GdnDims d{16, 48, 128, 128, 4};
+  const int gdn_layers = 48, attn_layers = 16, nh = 24, nkv = 4, hd = 256, rot = 64, w = nh * hd, splits = 64;
+  const int C = d.C(), vd = d.nv * d.dv, ld_g = C + vd + 2 * d.nv, ld_a = 2 * w + 2 * nkv * hd;
+  std::printf("Qwen3.8-27B, %d sessions of", n);
+  for (int r : rows) std::printf(" %d", r);
+  std::printf(" rows (%d in all) at a context of about %d\n", R, ctx);
+  const size_t s_stride = size_t(d.nv) * d.dv * d.dk, w_stride = size_t(d.ck - 1) * C;
+  const GdnBufs bf = GdnBufs::round(FLYX_MAX_WIDE_ROWS, d);  // a round's rows, or a wide round's accepted ones
+  auto fill = [](float* p, size_t count, unsigned seed, float scale) {
+    k_fill_f<<<256, 256>>>(p, count, seed, -scale, 2 * scale);
+  };
+  // the sessions' buffers: a state, window and replay buffers a layer; a cache a layer
+  std::vector<float*> S(size_t(n) * gdn_layers), W(S.size()), B(S.size());
+  std::vector<kv16*> K(size_t(n) * attn_layers), V(K.size());
+  std::vector<DevParams*> P(rows.size());
+  for (size_t i = 0; i < S.size(); ++i) {
+    CK(cudaMalloc(&S[i], FLYX_ROUND_SLOTS * s_stride * 4));
+    fill(S[i], FLYX_ROUND_SLOTS * s_stride, 3u + unsigned(i), 0.1f);
+    CK(cudaMalloc(&W[i], FLYX_ROUND_SLOTS * w_stride * 4));
+    fill(W[i], FLYX_ROUND_SLOTS * w_stride, 5u + unsigned(i), 1.f);
+    CK(cudaMalloc(&B[i], kGdnReplaySlots * bf.slot_stride * 4));
+  }
+  const size_t cache = size_t(ctx + 16 * n + 64) * nkv * hd;
+  for (size_t i = 0; i < K.size(); ++i) {
+    CK(cudaMalloc(&K[i], cache * 2));
+    k_fill_kv<<<256, 256>>>(K[i], cache, 7u + unsigned(i), -1.f, 2.f);
+    CK(cudaMalloc(&V[i], cache * 2));
+    k_fill_kv<<<256, 256>>>(V[i], cache, 11u + unsigned(i), -1.f, 2.f);
+  }
+  for (int i = 0; i < n; ++i) {
+    DevParams hp{};
+    hp.position = ctx + 7 * i;
+    hp.round = i;
+    CK(cudaMalloc(&P[size_t(i)], sizeof(DevParams)));
+    CK(cudaMemcpy(P[size_t(i)], &hp, sizeof hp, cudaMemcpyHostToDevice));
+  }
+  float *proj_g, *proj_a, *cw, *al, *dt, *gw, *y, *qb, *out, *part, *qn, *kn;
+  CK(cudaMalloc(&proj_g, size_t(R) * ld_g * 4));
+  fill(proj_g, size_t(R) * ld_g, 13u, 1.f);
+  CK(cudaMalloc(&proj_a, size_t(R) * ld_a * 4));
+  fill(proj_a, size_t(R) * ld_a, 17u, 1.f);
+  CK(cudaMalloc(&cw, size_t(C) * d.ck * 4));
+  fill(cw, size_t(C) * d.ck, 19u, 0.5f);
+  CK(cudaMalloc(&al, d.nv * 4));
+  fill(al, d.nv, 23u, 0.5f);
+  CK(cudaMalloc(&dt, d.nv * 4));
+  fill(dt, d.nv, 29u, 0.5f);
+  CK(cudaMalloc(&gw, d.dv * 4));
+  fill(gw, d.dv, 31u, 1.f);
+  CK(cudaMalloc(&qn, hd * 4));
+  fill(qn, hd, 37u, 0.2f);
+  CK(cudaMalloc(&kn, hd * 4));
+  fill(kn, hd, 41u, 0.2f);
+  CK(cudaMalloc(&y, size_t(R) * vd * 4));
+  CK(cudaMalloc(&qb, size_t(R) * w * 4));
+  CK(cudaMalloc(&out, size_t(R) * w * 4));
+  CK(cudaMalloc(&part, attention_partial_floats(R, nh, hd, splits) * 4));
+  cudaStream_t st;
+  CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+  const Launch L = BL(st);
+  auto graph_ms = [&](auto&& body) {
+    cudaGraph_t g;
+    cudaGraphExec_t ge;
+    CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+    body();
+    CK(cudaStreamEndCapture(st, &g));
+    CK(cudaGraphInstantiate(&ge, g, 0));
+    const double ms = time_ms([&] { CK(cudaGraphLaunch(ge, 0)); }, 20);  // time_ms records on stream 0
+    cudaGraphExecDestroy(ge);
+    cudaGraphDestroy(g);
+    return ms;
+  };
+  auto gdn_seq = [&](int i, int l) {
+    return GdnSeq{W[size_t(i) * gdn_layers + l], S[size_t(i) * gdn_layers + l], B[size_t(i) * gdn_layers + l],
+                  P[size_t(i)], first[size_t(i)], rows[size_t(i)], -1};
+  };
+  const double gdn_each = graph_ms([&] {
+    for (int l = 0; l < gdn_layers; ++l)
+      for (int i = 0; i < n; ++i) {
+        const GdnSeq q = gdn_seq(i, l);
+        GdnBufs b = bf;
+        b.base = q.replay;
+        gdn_round(proj_g + size_t(q.first) * ld_g, ld_g, cw, q.win, w_stride, q.S, s_stride, -1, al, dt, gw, 1e-6f, b,
+                  q.P, q.rows, y + size_t(q.first) * vd, L);
+      }
+  });
+  const double gdn_one = graph_ms([&] {
+    std::vector<GdnSeq> seqs;
+    for (int l = 0; l < gdn_layers; ++l) {
+      seqs.clear();
+      for (int i = 0; i < n; ++i) seqs.push_back(gdn_seq(i, l));
+      gdn_round_seqs(seqs.data(), n, proj_g, ld_g, cw, w_stride, s_stride, al, dt, gw, 1e-6f, bf, y, L);
+    }
+  });
+  auto attn_seq = [&](int i, int l) {
+    return AttnSeq{KvRef{K[size_t(i) * attn_layers + l], V[size_t(i) * attn_layers + l], nullptr, nullptr},
+                   P[size_t(i)], first[size_t(i)], rows[size_t(i)]};
+  };
+  const float scale = 0.0625f;
+  const double attn_each = graph_ms([&] {
+    for (int l = 0; l < attn_layers; ++l)
+      for (int i = 0; i < n; ++i) {
+        const AttnSeq q = attn_seq(i, l);
+        const size_t at = size_t(q.first);
+        attn_prep(proj_a + at * ld_a, ld_a, 0, 2 * w, 2 * w + nkv * hd, qn, kn, 1.f, 1e-6f, 1e7, rot, nh, nkv, hd,
+                  q.rows, q.P, kPosPosition, false, qb + at * w, q.kv, st);
+        attention(qb + at * w, q.kv, nh, nkv, hd, q.rows, true, 0, scale, q.P, proj_a + at * ld_a + w, ld_a,
+                  out + at * w, w, part, splits, L);
+      }
+  });
+  const double attn_one = graph_ms([&] {
+    std::vector<AttnSeq> seqs;
+    for (int l = 0; l < attn_layers; ++l) {
+      seqs.clear();
+      for (int i = 0; i < n; ++i) seqs.push_back(attn_seq(i, l));
+      attn_prep_seqs(seqs.data(), n, proj_a, ld_a, 0, 2 * w, 2 * w + nkv * hd, qn, kn, 1.f, 1e-6f, 1e7, rot, nh, nkv,
+                     hd, qb, st);
+      attention_seqs(seqs.data(), n, qb, nh, nkv, hd, scale, proj_a + w, ld_a, out, w, part, splits, L);
+    }
+  });
+  std::printf("ms a round: %d GDN mixers, a launch a session %.3f, one launch %.3f; %d attention layers, a launch a "
+              "session %.3f, one launch %.3f\n", gdn_layers, gdn_each, gdn_one, attn_layers, attn_each, attn_one);
+
+  // The last round's fold: session i's last round started from slot i % 3 (round i), this one from slot (i + 1) % 3,
+  // where the fold goes; its replay slot i % 2, this round's (i + 1) % 2.  Pc: the commit folds (P->fold 0 for the
+  // mixers, gdn_fold_layers on Pf after them); Pf: the mixers fold it first (kSlotFolded).  The mixers: one launch
+  // for all the sessions where every session's rows fit gdn_round (one session: its gdn_round), else each one's four
+  // kernels, as a round's regions launch them.
+  for (float* p : B) fill(p, kGdnReplaySlots * bf.slot_stride, 43u, 0.1f);
+  std::vector<DevParams*> Pc(rows.size()), Pf(rows.size());
+  std::vector<GdnLayer*> fold_layers(rows.size());
+  for (int i = 0; i < n; ++i) {
+    CK(cudaMalloc(&Pc[size_t(i)], sizeof(DevParams)));
+    CK(cudaMalloc(&Pf[size_t(i)], sizeof(DevParams)));
+    std::vector<GdnLayer> host;
+    for (int l = 0; l < gdn_layers; ++l) {
+      const size_t at = size_t(i) * gdn_layers + l;
+      host.push_back({S[at], W[at], B[at]});
+    }
+    CK(cudaMalloc(&fold_layers[size_t(i)], host.size() * sizeof(GdnLayer)));
+    CK(cudaMemcpy(fold_layers[size_t(i)], host.data(), host.size() * sizeof(GdnLayer), cudaMemcpyHostToDevice));
+  }
+  bool fit = true;
+  int most = 0;
+  for (int i = 0; i < n; ++i) {
+    fit = fit && gdn_round_fits(d, rows[size_t(i)], S[size_t(i) * gdn_layers], s_stride, L);
+    most = std::max(most, rows[size_t(i)]);
+  }
+  float* o = nullptr;
+  CK(cudaMalloc(&o, size_t(R) * vd * 4));
+  auto mixers = [&](const std::vector<DevParams*>& Pv) {
+    std::vector<GdnSeq> seqs;
+    for (int l = 0; l < gdn_layers; ++l) {
+      seqs.clear();
+      for (int i = 0; i < n; ++i) {
+        GdnSeq q = gdn_seq(i, l);
+        q.P = Pv[size_t(i)];
+        q.next_sel = q.rows == 1 ? kSlotNext : -1;
+        seqs.push_back(q);
+      }
+      if (fit && n > 1) {
+        gdn_round_seqs(seqs.data(), n, proj_g, ld_g, cw, w_stride, s_stride, al, dt, gw, 1e-6f, bf, y, L);
+        continue;
+      }
+      for (const GdnSeq& q : seqs) {
+        GdnBufs b = bf;
+        b.base = q.replay;
+        const float* pr = proj_g + size_t(q.first) * ld_g;
+        if (fit) {
+          gdn_round(pr, ld_g, cw, q.win, w_stride, q.S, s_stride, q.next_sel, al, dt, gw, 1e-6f, b, q.P, q.rows,
+                    y + size_t(q.first) * vd, L);
+          continue;
+        }
+        float* oq = o + size_t(q.first) * vd;
+        gdn_conv(pr, ld_g, cw, q.win, w_stride, kSlotFolded, q.next_sel, kSkipIfStopped, b, kSlotCur, q.P, q.rows, st);
+        gdn_prep(b, kSlotCur, pr + C + vd, pr + C + vd + d.nv, ld_g, al, dt, q.P, q.rows, st);
+        gdn_recur(q.S, s_stride, kSlotFolded, q.next_sel, b, kSlotCur, q.P, oq, q.rows, nullptr,
+                  q.next_sel >= 0 ? kSkipIfStopped : kSkipNever, st);
+        gdn_gated_norm(oq, pr + C, ld_g, gw, 1e-6f, y + size_t(q.first) * vd, q.rows, d, st);
+      }
+    }
+  };
+  if (folds.empty()) folds = {1, 3, most};
+  std::printf("the last round's fold of F rows a session (%s): ms a round\n",
+              fit ? (n > 1 ? "gdn_round_seqs" : "gdn_round") : "four kernels");
+  for (const int F : folds) {
+    for (int i = 0; i < n; ++i) {
+      DevParams hp{};
+      hp.position = ctx + 7 * i;
+      hp.round = i + 1;
+      hp.last_round = i;
+      hp.last_slot = i % FLYX_ROUND_SLOTS;
+      hp.last_n = std::clamp(F, 1, FLYX_MAX_WIDE_ROWS) - 1;
+      CK(cudaMemcpy(Pc[size_t(i)], &hp, sizeof hp, cudaMemcpyHostToDevice));
+      hp.fold = 1;
+      CK(cudaMemcpy(Pf[size_t(i)], &hp, sizeof hp, cudaMemcpyHostToDevice));
+    }
+    const double alone = graph_ms([&] { mixers(Pc); });
+    const double commit = graph_ms([&] {
+      mixers(Pc);
+      for (int i = 0; i < n; ++i)
+        gdn_fold_layers(fold_layers[size_t(i)], gdn_layers, s_stride, w_stride, bf, kSlotLast, kSlotAfterLast,
+                        kSlotLast, Pf[size_t(i)], &Pf[size_t(i)]->last_n, kSkipUnlessFold, st);
+    });
+    const double first = graph_ms([&] { mixers(Pf); });
+    std::printf("  F %2d: mixers %.3f (no fold), + the commit's folds %.3f, folding first %.3f: %.3f ms a round "
+                "less\n", F, alone, commit, first, commit - first);
+  }
+  for (int i = 0; i < n; ++i) {
+    cudaFree(Pc[size_t(i)]);
+    cudaFree(Pf[size_t(i)]);
+    cudaFree(fold_layers[size_t(i)]);
+  }
+  cudaFree(o);
+  for (float* p : S) cudaFree(p);
+  for (float* p : W) cudaFree(p);
+  for (float* p : B) cudaFree(p);
+  for (kv16* p : K) cudaFree(p);
+  for (kv16* p : V) cudaFree(p);
+  for (DevParams* p : P) cudaFree(p);
+  for (float* p : {proj_g, proj_a, cw, al, dt, gw, y, qb, out, part, qn, kn}) cudaFree(p);
+  cudaStreamDestroy(st);
+}
+
 // One GDN layer's round path between the projections (Qwen3.5-4B shapes): the
 // four kernels against the one-kernel path, replayed as CUDA graphs of 24
 // layers (so launch gaps count as in a round).
@@ -730,14 +1064,34 @@ void bench_gdn_prefill() {
 }
 
 // The prefill GEMM's configurations (gemm_tc cfg) by shape and rows, TFLOPS,
-// bf16 and NVFP4 weights.  Each call includes the float32 -> bf16 rounding of
-// the activations (k_to_bf16), which a prefill pass mostly leaves to the
-// producer kernels (gemm_tc_staged): the trace of a real pass shows the GEMM
-// alone (bench/trace).
-void bench_tc() {
+// bf16 and NVFP4 weights (the TMA configuration, cfg6: bf16 weights on
+// sm_120a; "-" where a configuration does not run), then the one the GPU's
+// table picks.  Each call includes the float32 -> bf16 rounding of the
+// activations (k_to_bf16), which a prefill pass mostly leaves to the producer
+// kernels (gemm_tc_staged): the trace of a real pass shows the GEMM alone
+// (bench/trace).
+// cuda_bench tc [NxK ...] [rows ...]: the shapes given (default kShapes), the rows given (17..4096; default 24..4096).
+void bench_tc(int argc, char** argv) {
   header();
-  std::printf("prefill GEMM TFLOPS per configuration (bf16 | nvfp4), random weights and activations\n");
-  for (const auto& s : kShapes) {
+  std::printf("prefill GEMM TFLOPS per configuration and the table's (bf16 | nvfp4), random weights and activations\n");
+  const int most = 4096;
+  std::vector<Shape> shapes;
+  std::vector<int> rows_list;
+  for (int i = 2; i < argc; ++i) {
+    int n = 0, k = 0;
+    if (std::sscanf(argv[i], "%dx%d", &n, &k) == 2) shapes.push_back({argv[i], n, k});
+    else if (const int r = std::atoi(argv[i]); r >= 17 && r <= most) rows_list.push_back(r);
+  }
+  if (shapes.empty()) shapes.assign(std::begin(kShapes), std::end(kShapes));
+  if (rows_list.empty()) rows_list = {24, 32, 48, 64, 96, 128, 256, 384, 512, 1024, 1600, 2048, 3392, 3968, 4096};
+  int k_max = 0;
+  for (const auto& s : shapes) k_max = std::max(k_max, s.K);
+  void* mem = nullptr;
+  const size_t bytes = scratch_bytes(most, k_max);
+  CK(cudaMalloc(&mem, bytes));
+  const Scratch scratch = scratch_in(mem, bytes, most, k_max);
+  const Launch L{0, &scratch, &g_bench_opts};
+  for (const auto& s : shapes) {
     if (s.N == 248320) continue;
     Weights W(s, true);
     const size_t qb = size_t(s.N) * s.K / 2, sb = size_t(s.N) * s.K / 16;
@@ -749,19 +1103,25 @@ void bench_tc() {
     k_fill<<<1024, 256>>>(sc, sb, 13u, 0x28, 0x18);  // e4m3 scales around 0.125 .. 1
     CK(cudaMalloc(&rs, size_t(s.N) * 4));
     k_fill_f<<<64, 256>>>(rs, size_t(s.N), 17u, 0.01f, 0.01f);
-    CK(cudaMalloc(&x, size_t(2048) * s.K * 4));
-    k_fill_f<<<1024, 256>>>(x, size_t(2048) * s.K, 19u, -2.f, 4.f);
-    CK(cudaMalloc(&y, size_t(2048) * s.N * 4));
-    for (int rows : {32, 64, 128, 256, 512, 1024, 2048}) {
+    CK(cudaMalloc(&x, size_t(most) * s.K * 4));
+    k_fill_f<<<1024, 256>>>(x, size_t(most) * s.K, 19u, -2.f, 4.f);
+    CK(cudaMalloc(&y, size_t(most) * s.N * 4));
+    for (int rows : rows_list) {
       std::printf("%-14s r%-5d", s.name, rows);
       const double tf = 2.0 * rows * s.N * s.K / 1e12;
       for (int fp4 = 0; fp4 < 2; ++fp4) {
-        for (int c = 0; c < kTcConfigs; ++c) {
+        for (int c = 0; c <= kTcConfigs; ++c) {  // the table's (cfg -1) last
+          const int cfg = c < kTcConfigs ? c : -1;
+          if (cfg >= 0 && !gemm_tc_cfg_runs(cfg, fp4)) {
+            std::printf(" cfg%d     -", cfg);
+            continue;
+          }
           const double ms = time_ms([&] {
-            if (fp4) gemm_fp4_tc(x, s.K, q, sc, rs, s.N, s.K, y, s.N, rows, true, BL(0), c);
-            else gemm_tc(x, s.K, W.next(), s.N, s.K, y, s.N, rows, true, BL(0), c);
+            if (fp4) gemm_fp4_tc(x, s.K, q, sc, rs, s.N, s.K, y, s.N, rows, true, L, cfg);
+            else gemm_tc(x, s.K, W.next(), s.N, s.K, y, s.N, rows, true, L, cfg);
           }, 10);
-          std::printf(" cfg%d %5.1f", c, tf / (ms / 1e3));
+          if (cfg >= 0) std::printf(" cfg%d %5.1f", cfg, tf / (ms / 1e3));
+          else std::printf(" table %5.1f", tf / (ms / 1e3));
         }
         std::printf(fp4 ? "\n" : "  |");
       }
@@ -772,6 +1132,7 @@ void bench_tc() {
     cudaFree(x);
     cudaFree(y);
   }
+  cudaFree(mem);
 }
 
 // NVFP4 prefill GEMMs: bf16 activations on bf16 tensor cores (gemm_fp4_tc,
@@ -1320,8 +1681,9 @@ void bench_mlp() {
 
 // Prefill attention of one long prompt in 1024-row passes (by default Qwen3.5-4B: 16 query heads over 4 KV heads,
 // head dim 256, the 5760-token prefill of the perf records; `cuda_bench flash NH NKV TOKENS CHUNK` another: the 27B
-// 24 4), random queries, keys and values, over a binary16 cache and an FP8 one (e4m3, a scale per position and
-// head: the default); ms per pass and in all.
+// 24 4), random queries, keys and values, over a binary16 cache (the kernels without a table's rules; with six query
+// heads a KV head also k_flash_gqa32, the 32-key softmax a table may give the shape) and an FP8 one (e4m3, a scale
+// per position and head: the default, as this GPU's table runs it); ms per pass and in all.
 void bench_flash(int argc, char** argv) {
   header();
   const int nh = argc > 2 ? std::atoi(argv[2]) : 16, nkv = argc > 3 ? std::atoi(argv[3]) : 4, hd = 256;
@@ -1351,25 +1713,34 @@ void bench_flash(int argc, char** argv) {
   CK(cudaMemset(P, 0, sizeof(DevParams)));
   const float scale = 1.f / 16.f;
   const KvRef caches[2] = {KvRef{K, V, nullptr, nullptr}, KvRef{K8, V8, ks, vs}};
-  double sum[2] = {0, 0};
-  std::printf("prefill attention, %d tokens in %d-row passes: ms per pass (TFLOPS), binary16 | FP8 cache\n", total,
-              chunk);
+  KernelOptions plain = g_bench_opts;
+  plain.tuning = -1;  // no table: the binary16 cache on k_flash_gqa
+  const Launch LP{0, &g_bench_scratch, &plain};
+  const bool gqa32 = nh == 6 * nkv;
+  double sum[3] = {0, 0, 0};
+  std::printf("prefill attention, %d tokens in %d-row passes: ms per pass (TFLOPS), binary16 cache%s | FP8 cache\n",
+              total, chunk, gqa32 ? " | the same on k_flash_gqa32" : "");
   for (int p0 = 0; p0 < total; p0 += chunk) {
     const int rows = std::min(chunk, total - p0);
     const double pairs = double(rows) * p0 + double(rows) * (rows + 1) / 2;  // causal (query, key) pairs
     std::printf("  rows %5d at %5d:", rows, p0);
-    for (int c = 0; c < 2; ++c) {
+    for (int c = 0; c < 3; ++c) {
+      if (c == 1 && !gqa32) continue;
       const double ms = time_ms([&] {
-        attention_flash(q, caches[c], nh, nkv, hd, rows, scale, P, gate, nh * hd, out, nh * hd, BL(0), p0);
+        if (c == 0) attention_flash(q, caches[0], nh, nkv, hd, rows, scale, P, gate, nh * hd, out, nh * hd, LP, p0);
+        else if (c == 1)
+          attention_flash_gqa32(q, caches[0], nh, nkv, hd, rows, scale, P, gate, nh * hd, out, nh * hd, BL(0), p0);
+        else attention_flash(q, caches[1], nh, nkv, hd, rows, scale, P, gate, nh * hd, out, nh * hd, BL(0), p0);
       }, 10);
       std::printf(" %s %7.3f ms (%5.1f TFLOPS)", c ? "|" : "", ms, 4.0 * pairs * hd * nh / (ms * 1e9));
       sum[c] += ms;
     }
     std::printf("\n");
   }
-  const double pairs = double(total) * (total + 1) / 2;
-  std::printf("  all: %.3f ms (%.1f TFLOPS) | %.3f ms (%.1f TFLOPS) a layer\n", sum[0],
-              4.0 * pairs * hd * nh / (sum[0] * 1e9), sum[1], 4.0 * pairs * hd * nh / (sum[1] * 1e9));
+  const double flop = 4.0 * double(total) * (total + 1) / 2 * hd * nh;
+  std::printf("  all: %.3f ms (%.1f TFLOPS)", sum[0], flop / (sum[0] * 1e9));
+  if (gqa32) std::printf(" | %.3f ms (%.1f TFLOPS)", sum[1], flop / (sum[1] * 1e9));
+  std::printf(" | %.3f ms (%.1f TFLOPS) a layer\n", sum[2], flop / (sum[2] * 1e9));
   for (void* p : {(void*)q, (void*)gate, (void*)out, (void*)K, (void*)V, (void*)K8, (void*)V8, (void*)ks, (void*)vs,
                   (void*)P})
     cudaFree(p);
@@ -1894,9 +2265,10 @@ void bench_w12() {
               esc, bad);
   for (int cfg = 0; cfg < kSkinnyConfigs; ++cfg) {
     const auto& b = kBf16Configs[cfg];
+    if (!bench_skinny_cfg_fits(cfg, N, true)) continue;
     std::printf("cfg%d nt%d w%2d u%2d", cfg, b.nt, b.warps, b.unroll);
     for (int rows : {1, 4, 8, 16}) {
-      const double a = time_ms([&] { gemm_skinny_cfg(cfg, x, K, w, N, K, y, N, rows, false, BL(0)); }, 20);
+      const double a = time_ms([&] { gemm_skinny3_cfg(cfg, x, K, w, N, K, y, N, rows, false, BL(0)); }, 20);
       const double d = time_ms([&] { gemm_w12_skinny_cfg(cfg, x, K, c, N, K, y, N, rows, false, BL(0)); }, 20);
       std::printf(" | r%-2d %6.0f %6.0f (%4.0f %4.0f)", rows, a * 1e3, d * 1e3, size_t(N) * K * 2 / (a * 1e6),
                   w12_plane_bytes(N, K) / (d * 1e6));
@@ -1906,6 +2278,339 @@ void bench_w12() {
   for (void* p : {(void*)w, (void*)c.hi, (void*)c.lo, (void*)c.e0, (void*)c.esc_start, (void*)c.esc_k, (void*)c.esc_v,
                   (void*)x, (void*)y})
     cudaFree(p);
+}
+
+// head_certify's scratch for `rows` rows of a vocabulary of V.
+CertScratch bench_cert_scratch(int V, int rows) {
+  CertScratch cs;
+  CK(cudaMalloc(&cs.norms, 2 * size_t(rows) * 4));
+  CK(cudaMalloc(&cs.key, size_t(rows) * 4));
+  CK(cudaMalloc(&cs.cols, size_t(V) * 4));
+  CK(cudaMalloc(&cs.count, 4));
+  CK(cudaMalloc(&cs.wmax, size_t(rows) * size_t((V + 31) / 32) * 4));
+  CK(cudaMalloc(&cs.widx, size_t(rows) * size_t((V + 31) / 32) * 4));
+  CK(cudaMalloc(&cs.cand, size_t(rows) * kCertCands * 4));
+  CK(cudaMalloc(&cs.clist, size_t(rows) * kCertCands * 4));
+  CK(cudaMalloc(&cs.cnum, 4));
+  CK(cudaMalloc(&cs.mark, size_t(V) * 4));
+  CK(cudaMemset(cs.mark, 0, size_t(V) * 4));  // the selection clears what each launch marks
+  CK(cudaMalloc(&cs.full, 4));
+  return cs;
+}
+void bench_free_cert_scratch(const CertScratch& cs) {
+  for (void* p : {(void*)cs.norms, (void*)cs.key, (void*)cs.cols, (void*)cs.count, (void*)cs.wmax, (void*)cs.widx,
+                  (void*)cs.cand, (void*)cs.clist, (void*)cs.cnum, (void*)cs.mark, (void*)cs.full})
+    cudaFree(p);
+}
+
+// Row r of x plus (1 + r / 10) times weight row 997 r: each row a leader, some sharper than others.
+__global__ void k_plant_leaders(float* x, int K, const bf16* w, int N) {
+  const int r = blockIdx.x;
+  const bf16* wr = w + size_t((997 * size_t(r)) % size_t(N)) * K;
+  const float a = 1.f + 0.1f * float(r);
+  for (int k = threadIdx.x; k < K; k += blockDim.x) x[size_t(r) * K + k] += a * __bfloat162float(wr[k]);
+}
+
+// The output head as rounds take it, by default Qwen3.8-27B's (248320 x 5120; `cuda_bench head [NxK]`): us for 1 to 64
+// rows over all of them at once and over groups of 16 (a batch's head a group of whole sequences of at most 16 rows
+// at a time): the FP8 copy's scores (gemm_fp8_skinny_cfg: every configuration), the certified head (those scores and
+// head_certify; each row with a planted leader, the survivors over all the rows), W12 (gemm_w12_rows) and bf16
+// (gemm_skinny3_rows), past 16 rows each also in every bf16_mt configuration of 16 chunks (the head's three-part
+// kernels, k_gemm_w12_mt and k_gemm_skinny3_mt, in its tile and unroll: what a bf16_rows rule for the head's shape
+// chooses).  The weights are read from DRAM: each copy of the head is larger than L2.
+void bench_head_real(const char* model, const char* rows_path, int top_k);
+void bench_head(int argc, char** argv) {
+  if (argc > 3) {
+    const int top_k = argc > 4 ? std::atoi(argv[4]) : 20;
+    if (top_k < 1 || top_k > kCertTopK) {
+      std::printf("usage: cuda_bench head MODEL ROWS [TOP_K]  (1 <= TOP_K <= %d)\n", kCertTopK);
+      return;
+    }
+    bench_head_real(argv[2], argv[3], top_k);
+    return;
+  }
+  header();
+  int N = 248320, K = 5120;
+  if (argc > 2 && (std::sscanf(argv[2], "%dx%d", &N, &K) != 2 || K % 256 || N < 64)) {
+    std::printf("usage: cuda_bench head [NxK]  (K %% 256 == 0) | head MODEL ROWS [TOP_K]\n");
+    return;
+  }
+  bf16* w;
+  CK(cudaMalloc(&w, size_t(N) * K * 2));
+  k_fill_bf16<<<1024, 256>>>(w, size_t(N) * K, 101u, -0.05f, 0.1f);
+  uint8_t* q8;
+  float *rs, *coef;
+  CK(cudaMalloc(&q8, size_t(N) * K));
+  CK(cudaMalloc(&rs, size_t(N) * 4));
+  CK(cudaMalloc(&coef, size_t(2) * N * 4));
+  quantize_fp8_rows(w, N, K, q8, rs, 0);
+  head_cert_coef(w, q8, rs, N, K, coef, 0);
+  W12 c;
+  CK(cudaMalloc(&c.hi, size_t(N) * K));
+  CK(cudaMalloc(&c.lo, size_t(N) * K / 2));
+  CK(cudaMalloc(&c.e0, N));
+  CK(cudaMalloc(&c.esc_start, (size_t(N) + 1) * 4));
+  std::vector<int> starts(size_t(N) + 1);
+  const int esc = w12_encode(w, N, K, &c, starts.data(), 0);
+  CK(cudaMalloc(&c.esc_k, std::max(esc, 1) * 2));
+  CK(cudaMalloc(&c.esc_v, std::max(esc, 1) * 2));
+  const int bad = w12_finish(w, N, K, &c, 0);
+  constexpr int kRows = 64;
+  float *x, *y;
+  CK(cudaMalloc(&x, size_t(kRows) * K * 4));
+  k_fill_f<<<64, 256>>>(x, size_t(kRows) * K, 7u, -1.f, 2.f);
+  k_plant_leaders<<<kRows, 256>>>(x, K, w, N);
+  CK(cudaMalloc(&y, size_t(kRows) * N * 4));
+  const CertScratch cs = bench_cert_scratch(N, kRows);
+  Launch L = BL(0);
+  L.round_rows = true;  // a round's rows, as head_logits takes them
+  std::printf("head %d x %d (bf16 %.2f GB, FP8 %.2f GB, W12 %.2f GB: %d escapes, %d bad groups); us, and in brackets "
+              "GB/s of the copy's bytes\n", N, K, double(N) * K * 2 / 1e9, double(N) * K / 1e9,
+              w12_plane_bytes(N, K) / 1e9, esc, bad);
+  const double gb_bf16 = double(N) * K * 2 / 1e9, gb_fp8 = double(N) * K / 1e9, gb_w12 = w12_plane_bytes(N, K) / 1e9;
+  for (int rows : {1, 8, 16, 32, 48, 64}) {
+    auto cell = [&](const char* what, double ms, double gb) {
+      std::printf(" %s %6.0f (%4.0f)", what, ms * 1e3, gb / (ms / 1e3));
+    };
+    auto groups = [&](auto&& f) {
+      for (int r0 = 0; r0 < rows; r0 += 16) f(r0, std::min(16, rows - r0));
+    };
+    std::printf("r%-2d fp8", rows);
+    for (int cfg = 0; cfg < kFp8Configs; ++cfg) {
+      char what[8];
+      std::snprintf(what, sizeof(what), "c%d", cfg);
+      cell(what, time_ms([&] { gemm_fp8_skinny_cfg(cfg, x, K, q8, rs, N, K, y, N, rows, false, L); }, 10), gb_fp8);
+    }
+    cell("16s", time_ms([&] {
+      groups([&](int r0, int rr) {
+        gemm_fp8_skinny(x + size_t(r0) * K, K, q8, rs, N, K, y + size_t(r0) * N, N, rr, false, L);
+      });
+    }, 10), gb_fp8);
+    std::printf("\n    certified");
+    cell("all", time_ms([&] {
+      gemm_fp8_skinny(x, K, q8, rs, N, K, y, N, rows, false, L);
+      head_certify(x, K, w, coef, N, K, y, N, rows, cs, nullptr, 0, L);
+    }, 10), gb_fp8);
+    int survivors = 0;
+    CK(cudaMemcpy(&survivors, cs.count, 4, cudaMemcpyDeviceToHost));
+    cell("16s", time_ms([&] {
+      groups([&](int r0, int rr) {
+        gemm_fp8_skinny(x + size_t(r0) * K, K, q8, rs, N, K, y + size_t(r0) * N, N, rr, false, L);
+        head_certify(x + size_t(r0) * K, K, w, coef, N, K, y + size_t(r0) * N, N, rr, cs, nullptr, 0, L);
+      });
+    }, 10), gb_fp8);
+    std::printf(" (%d survivors over the rows)", survivors);
+    std::printf("\n    w12");
+    cell("rows", time_ms([&] { gemm_w12_rows(x, K, c, N, K, y, N, rows, false, L); }, 10), gb_w12);
+    cell("16s", time_ms([&] {
+      groups([&](int r0, int rr) {
+        gemm_w12_skinny(x + size_t(r0) * K, K, c, N, K, y + size_t(r0) * N, N, rr, false, L);
+      });
+    }, 10), gb_w12);
+    auto configs = [&](auto&& f, double gb) {  // past 16 rows every configuration of 16 chunks
+      if (rows > 16)
+        for (int m = 0; m < kMtConfigCount; ++m)
+          if (kMtConfigs[m].chunks == 16 && gemm_mt_cfg_compiled(m)) {
+            char what[8];
+            std::snprintf(what, sizeof(what), "mt%d", m);
+            cell(what, time_ms([&] { f(m); }, 10), gb);
+          }
+    };
+    configs([&](int m) { gemm_w12_mt_cfg(m, x, K, c, N, K, y, N, rows, false, L); }, gb_w12);
+    std::printf("\n    bf16");
+    cell("rows", time_ms([&] { gemm_skinny3_rows(x, K, w, N, K, y, N, rows, false, L); }, 10), gb_bf16);
+    cell("16s", time_ms([&] {
+      groups([&](int r0, int rr) {
+        gemm_skinny3(x + size_t(r0) * K, K, w, N, K, y + size_t(r0) * N, N, rr, false, L);
+      });
+    }, 10), gb_bf16);
+    configs([&](int m) { gemm_skinny3_mt_cfg(m, x, K, w, N, K, y, N, rows, false, L); }, gb_bf16);
+    std::printf("\n");
+    std::fflush(stdout);
+  }
+  for (void* p : {(void*)w, (void*)q8, (void*)rs, (void*)coef, (void*)c.hi, (void*)c.lo, (void*)c.e0,
+                  (void*)c.esc_start, (void*)c.esc_k, (void*)c.esc_v, (void*)x, (void*)y})
+    cudaFree(p);
+  bench_free_cert_scratch(cs);
+}
+
+// A request's sampling as the device holds it (DevGen): T, top_k, top_p 1, seed.
+DevGen* bench_gen(float T, int top_k, uint64_t seed) {
+  DevGen g{};
+  g.temperature = T;
+  g.top_p = 1.f;
+  g.top_k = top_k;
+  g.seed = seed;
+  DevGen* d;
+  CK(cudaMalloc(&d, sizeof(DevGen)));
+  CK(cudaMemcpy(d, &g, sizeof(g), cudaMemcpyHostToDevice));
+  return d;
+}
+
+// The certified head on a real model's head and rows, the way rounds of several sessions take it
+// (`cuda_bench head MODEL ROWS [TOP_K]`): MODEL's head (a .flyx file's bf16 target.lm_head), ROWS the head's inputs
+// (float32 rows of its K, in groups of 64: 8 sessions of 8 consecutive positions each).  For 8, 16, 48 and 64 rows (a
+// group's 1, 2, 8 and 8 sessions of 8, 8, 6 and 8 rows), each group: the columns the certified head scores exactly
+// greedy and sampled (TOP_K, default 20: each row's own and the rows' union, and the sampled rows' candidates), us of
+// the FP8 scores, the greedy and the sampled certified head (its survivors' scores alone in each configuration of
+// gemm_skinny_cols), W12 and bf16 (the median over the groups), and each sampled row's token at T 0.7 and 1 (two
+// seeds) from the certified head's logits against the full head's (choose_rows; the fallbacks counted).
+void bench_head_real(const char* model, const char* rows_path, int top_k) {
+  header();
+  std::vector<uint16_t> wh;
+  int N = 0, K = 0;
+  std::string err;
+  if (!file_bf16_matrix(model, "target.lm_head", &wh, &N, &K, &err)) {
+    std::printf("cuda_bench head: %s: %s\n", model, err.c_str());
+    return;
+  }
+  std::vector<float> xs;
+  {
+    FILE* f = std::fopen(rows_path, "rb");
+    if (!f) {
+      std::printf("cuda_bench head: cannot read %s\n", rows_path);
+      return;
+    }
+    std::fseek(f, 0, SEEK_END);
+    const long bytes = std::ftell(f);
+    std::fseek(f, 0, SEEK_SET);
+    xs.resize(size_t(bytes) / 4);
+    const size_t got = std::fread(xs.data(), 4, xs.size(), f);
+    std::fclose(f);
+    if (got != xs.size() || xs.size() % (size_t(64) * K) != 0) {
+      std::printf("cuda_bench head: %s holds no whole groups of 64 rows of %d\n", rows_path, K);
+      return;
+    }
+  }
+  const int groups = int(xs.size() / (size_t(64) * K));
+  bf16* w;
+  CK(cudaMalloc(&w, wh.size() * 2));
+  CK(cudaMemcpy(w, wh.data(), wh.size() * 2, cudaMemcpyHostToDevice));
+  uint8_t* q8;
+  float *rs, *coef;
+  CK(cudaMalloc(&q8, size_t(N) * K));
+  CK(cudaMalloc(&rs, size_t(N) * 4));
+  CK(cudaMalloc(&coef, size_t(2) * N * 4));
+  quantize_fp8_rows(w, N, K, q8, rs, 0);
+  head_cert_coef(w, q8, rs, N, K, coef, 0);
+  W12 c;
+  CK(cudaMalloc(&c.hi, size_t(N) * K));
+  CK(cudaMalloc(&c.lo, size_t(N) * K / 2));
+  CK(cudaMalloc(&c.e0, N));
+  CK(cudaMalloc(&c.esc_start, (size_t(N) + 1) * 4));
+  std::vector<int> starts(size_t(N) + 1);
+  const int esc = w12_encode(w, N, K, &c, starts.data(), 0);
+  CK(cudaMalloc(&c.esc_k, std::max(esc, 1) * 2));
+  CK(cudaMalloc(&c.esc_v, std::max(esc, 1) * 2));
+  const int bad = w12_finish(w, N, K, &c, 0);
+  constexpr int kRows = 64;
+  float *all, *x, *y, *full_y, *cz;
+  int *ci, *tok, *argi;
+  float* argv;
+  CK(cudaMalloc(&all, xs.size() * 4));
+  CK(cudaMemcpy(all, xs.data(), xs.size() * 4, cudaMemcpyHostToDevice));
+  CK(cudaMalloc(&x, size_t(kRows) * K * 4));
+  CK(cudaMalloc(&y, size_t(kRows) * N * 4));
+  CK(cudaMalloc(&full_y, size_t(kRows) * N * 4));
+  CK(cudaMalloc(&cz, size_t(kRows) * N * 4));
+  CK(cudaMalloc(&ci, size_t(kRows) * N * 4));
+  CK(cudaMalloc(&tok, 2 * kRows * 4));
+  CK(cudaMalloc(&argv, size_t(kRows) * 64 * 4));
+  CK(cudaMalloc(&argi, size_t(kRows) * 64 * 4));
+  const CertScratch cs = bench_cert_scratch(N, kRows);
+  DevParams hp{};
+  hp.position = 1000;
+  DevParams* P;
+  CK(cudaMalloc(&P, sizeof(DevParams)));
+  CK(cudaMemcpy(P, &hp, sizeof(hp), cudaMemcpyHostToDevice));
+  Launch L = BL(0);
+  L.round_rows = true;  // a round's rows, as head_logits takes them
+  std::printf("head %d x %d of %s (W12: %d escapes, %d bad groups); %d groups of 64 rows from %s; top_k %d\n", N, K,
+              model, esc, bad, groups, rows_path, top_k);
+  auto median = [](std::vector<double> v) {
+    std::sort(v.begin(), v.end());
+    return v.empty() ? 0.0 : v[v.size() / 2];
+  };
+  auto pct = [](std::vector<double> v, double q) {
+    std::sort(v.begin(), v.end());
+    return v.empty() ? 0.0 : v[std::min(v.size() - 1, size_t(q * double(v.size())))];
+  };
+  auto count_of = [&](const int* d) {
+    int n = 0;
+    CK(cudaMemcpy(&n, d, 4, cudaMemcpyDeviceToHost));
+    return n;
+  };
+  struct Batch {
+    int sessions, per;
+  };
+  for (const Batch sh : {Batch{1, 8}, Batch{2, 8}, Batch{8, 6}, Batch{8, 8}}) {
+    const int rows = sh.sessions * sh.per;
+    std::vector<double> t_fp8, t_greedy, t_sampled, t_w12, t_bf16, t_cols0, t_cols1, u_greedy, u_sampled, u_cands;
+    std::vector<double> own;
+    long differ = 0, tokens = 0, fallbacks = 0, runs = 0;
+    for (int g = 0; g < groups; ++g) {
+      for (int q = 0; q < sh.sessions; ++q)  // session q's first `per` positions
+        CK(cudaMemcpy(x + size_t(q) * sh.per * K, all + (size_t(g) * 64 + size_t(q) * 8) * K,
+                      size_t(sh.per) * K * 4, cudaMemcpyDeviceToDevice));
+      DevGen* G = bench_gen(1.f, top_k, 7 + uint64_t(g));
+      std::vector<CertSeq> seqs;
+      for (int q = 0; q < sh.sessions; ++q) seqs.push_back({G, q * sh.per, sh.per});
+      auto certified = [&](const CertSeq* sq, int n) {
+        gemm_fp8_skinny(x, K, q8, rs, N, K, y, N, rows, false, L);
+        head_certify(x, K, w, coef, N, K, y, N, rows, cs, sq, n, L);
+      };
+      t_fp8.push_back(1e3 * time_ms([&] { gemm_fp8_skinny(x, K, q8, rs, N, K, y, N, rows, false, L); }, 5));
+      t_greedy.push_back(1e3 * time_ms([&] { certified(nullptr, 0); }, 5));
+      u_greedy.push_back(count_of(cs.count));
+      t_sampled.push_back(1e3 * time_ms([&] { certified(seqs.data(), int(seqs.size())); }, 5));
+      u_sampled.push_back(count_of(cs.count));
+      u_cands.push_back(count_of(cs.cnum));
+      for (int cfg : {0, 1})  // the survivors' scores alone, in each configuration
+        (cfg ? t_cols1 : t_cols0).push_back(1e3 * time_ms([&] {
+          gemm_skinny_cols_cfg(cfg, x, K, w, K, cs.cols, cs.count, y, N, rows, L);
+        }, 5));
+      t_w12.push_back(1e3 * time_ms([&] { gemm_w12_rows(x, K, c, N, K, y, N, rows, false, L); }, 5));
+      t_bf16.push_back(1e3 * time_ms([&] { gemm_skinny3_rows(x, K, w, N, K, y, N, rows, false, L); }, 5));
+      for (int r = 0; r < rows; ++r) {  // each row's own survivors
+        const CertSeq one{G, 0, 1};
+        gemm_fp8_skinny(x + size_t(r) * K, K, q8, rs, N, K, y, N, 1, false, L);
+        head_certify(x + size_t(r) * K, K, w, coef, N, K, y, N, 1, cs, &one, 1, L);
+        own.push_back(count_of(cs.count));
+      }
+      CK(cudaFree(G));
+      gemm_w12_rows(x, K, c, N, K, full_y, N, rows, false, L);
+      for (float T : {0.7f, 1.f})
+        for (uint64_t seed : {11u, 12u}) {
+          DevGen* Gs = bench_gen(T, top_k, seed + uint64_t(g));
+          for (CertSeq& q : seqs) q.G = Gs;
+          certified(seqs.data(), int(seqs.size()));
+          fallbacks += count_of(cs.full) > 0;
+          ++runs;
+          choose_rows(y, N, N, rows, P, 1, Gs, nullptr, cz, ci, argv, argi, tok, 0);
+          choose_rows(full_y, N, N, rows, P, 1, Gs, nullptr, cz, ci, argv, argi, tok + kRows, 0);
+          std::vector<int> a(size_t(2) * kRows);
+          CK(cudaMemcpy(a.data(), tok, a.size() * 4, cudaMemcpyDeviceToHost));
+          for (int r = 0; r < rows; ++r) differ += a[size_t(r)] != a[size_t(kRows + r)];
+          tokens += rows;
+          CK(cudaFree(Gs));
+        }
+    }
+    std::printf("r%-2d (%d x %d): columns scored exactly, the rows' union: greedy %.0f (max %.0f), top-%d %.0f "
+                "(max %.0f; candidates %.0f); a row's own top-%d %.0f (p90 %.0f, max %.0f)\n", rows, sh.sessions,
+                sh.per, median(u_greedy), pct(u_greedy, 1.0), top_k, median(u_sampled), pct(u_sampled, 1.0),
+                median(u_cands), top_k, median(own), pct(own, 0.9), pct(own, 1.0));
+    std::printf("    us: fp8 %.0f, certified greedy %.0f, certified top-%d %.0f (its survivors alone: 16 rows at a "
+                "time %.0f, all tiles at once %.0f), w12 %.0f, bf16 %.0f; sampled tokens differing from the full "
+                "head's %ld of %ld, fallbacks %ld of %ld\n", median(t_fp8), median(t_greedy), top_k,
+                median(t_sampled), median(t_cols0), median(t_cols1), median(t_w12), median(t_bf16), differ, tokens,
+                fallbacks, runs);
+    std::fflush(stdout);
+  }
+  for (void* p : {(void*)w, (void*)q8, (void*)rs, (void*)coef, (void*)c.hi, (void*)c.lo, (void*)c.e0,
+                  (void*)c.esc_start, (void*)c.esc_k, (void*)c.esc_v, (void*)all, (void*)x, (void*)y, (void*)full_y,
+                  (void*)cz, (void*)ci, (void*)tok, (void*)argv, (void*)argi, (void*)P})
+    cudaFree(p);
+  bench_free_cert_scratch(cs);
 }
 
 // GEMMs on packed GGML block weights, per block type, on the
@@ -2935,14 +3640,26 @@ const Shape kRowsShapes[] = {{"w_in q|k|v", 2560, 1536}, {"w_out", 1536, 2048}, 
 
 void bench_mt(int argc, char** argv) {
   header();
-  std::vector<int> rows_list = {17, 32, 48, 64};
-  if (argc > 2) rows_list = {std::atoi(argv[2])};
+  std::vector<int> rows_list;
+  std::vector<Shape> shapes;
+  for (int i = 2; i < argc; ++i) {
+    int n = 0, k = 0;
+    if (std::sscanf(argv[i], "%dx%d", &n, &k) == 2) shapes.push_back({argv[i], n, k});
+    else if (const int r = std::atoi(argv[i]); r >= 1 && r <= FLYX_MAX_WIDE_ROWS) rows_list.push_back(r);
+  }
+  if (rows_list.empty()) rows_list = {17, 32, 48, 64};
+  if (shapes.empty()) shapes.assign(std::begin(kRowsShapes), std::end(kRowsShapes));
   std::printf("us (GB/s of weights) per GEMM: prefill = gemm_tc, tiles = the 1..16-row kernel 16 rows at a time; "
-              "mt c = bf16_mt configuration c (nt, chunks, unroll, parts)\n");
+              "mt c = bf16_mt configuration c (nt, chunks, unroll, gemm_skinny_mt_cfg), fold c = bf16_fold "
+              "configuration c (warps, tiles, group, load: gemm_skinny_fold_cfg), the kernel alone on the rows staged "
+              "in bf16 once (as a round's fused producers leave them)\n");
   for (int c = 0; c < kMtConfigCount; ++c)
-    std::printf("  mt %2d: nt %d, chunks %2d, unroll %d, parts %d\n", c, kMtConfigs[c].nt, kMtConfigs[c].chunks,
-                kMtConfigs[c].unroll, kMtConfigs[c].parts);
-  for (const auto& s : kRowsShapes) {
+    std::printf("  mt %2d: nt %d, chunks %2d, unroll %d\n", c, kMtConfigs[c].nt, kMtConfigs[c].chunks,
+                kMtConfigs[c].unroll);
+  for (int c = 0; c < kFoldConfigCount; ++c)
+    std::printf("  fold %d: warps %2d, tiles %d, group %d, load %s\n", c, kFoldConfigs[c].warps, kFoldConfigs[c].tiles,
+                kFoldConfigs[c].group, kFoldConfigs[c].load == kFoldLoadCs ? "cs" : "nc");
+  for (const auto& s : shapes) {
     Weights W(s, true);
     float *x, *y;
     CK(cudaMalloc(&x, size_t(64) * s.K * 4));
@@ -2960,11 +3677,19 @@ void bench_mt(int argc, char** argv) {
           gemm_skinny(x + size_t(r0) * s.K, s.K, w, s.N, s.K, y + size_t(r0) * s.N, s.N, std::min(16, rows - r0),
                       false, BL(0));
       }, 20));
+      stage_bf16(x, s.K, rows, s.K, BL(0));  // the rows the configurations below read (x null: the scratch's)
       std::printf("\n%-38s", "");
       for (int c = 0; c < kMtConfigCount; ++c) {
         std::printf(" mt%d", c);
-        cell(time_ms([&] { gemm_skinny_mt_cfg(c, x, s.K, W.next(), s.N, s.K, y, s.N, rows, false, BL(0)); }, 20));
+        cell(time_ms([&] { gemm_skinny_mt_cfg(c, nullptr, s.K, W.next(), s.N, s.K, y, s.N, rows, false, BL(0)); }, 20));
         if (c % 6 == 5 && c + 1 < kMtConfigCount) std::printf("\n%-38s", "");
+      }
+      std::printf("\n%-38s", "");
+      for (int c = 0; c < kFoldConfigCount; ++c) {
+        std::printf(" fold%d", c);
+        cell(time_ms([&] { gemm_skinny_fold_cfg(c, nullptr, s.K, W.next(), s.N, s.K, y, s.N, rows, false, BL(0)); },
+                     20));
+        if (c % 6 == 5 && c + 1 < kFoldConfigCount) std::printf("\n%-38s", "");
       }
       std::printf("\n");
       std::fflush(stdout);
@@ -2975,13 +3700,13 @@ void bench_mt(int argc, char** argv) {
 }
 
 // The planes' place (lay_out: a session's round set's 1..16-row GEMMs' planes first in its arena, plane_gap(K) apart):
-// the GEMM on inputs a producer left (gemm_presplit) with its planes from the start of each of PAGES 2 MiB pages
-// (physical pages of their own), plane_gap(K) apart and every spacing of the list apart (KiB), against the same planes
-// 16 rows of K_MAX values apart from 24 random 256-byte offsets of each page (a scratch anywhere in a page, its planes
-// one after the other); every placement in a shuffled order, three times, the median of each.  fp4 (planes4): the
-// NVFP4 GEMM (gemm_fp4_presplit), which reads the high plane alone: that plane where an NVFP4 stack's round set has it
-// in a scratch at each page's start (gemm_tuning_nvfp4_planes_at on), and at every offset of the list (KiB) from each
-// page's start.
+// the GEMM on three bf16 parts (gemm_skinny3, the output head's: every block reads the three planes) on the planes as
+// they lie, from the start of each of PAGES 2 MiB pages (physical pages of their own), plane_gap(K) apart and every
+// spacing of the list apart (KiB), against the same planes 16 rows of K_MAX values apart from 24 random 256-byte
+// offsets of each page (a scratch anywhere in a page, its planes one after the other); every placement in a shuffled
+// order, three times, the median of each.  fp4 (planes4): the NVFP4 GEMM (gemm_fp4_presplit), which reads the high
+// plane alone: that plane where an NVFP4 stack's round set has it in a scratch at each page's start
+// (gemm_tuning_nvfp4_planes_at on), and at every offset of the list (KiB) from each page's start.
 void bench_planes(int argc, char** argv, bool fp4) {
   const int N = argc > 2 ? std::atoi(argv[2]) : 0, K = argc > 3 ? std::atoi(argv[3]) : 0;
   const int rows = argc > 4 ? std::atoi(argv[4]) : 0, k_max = argc > 5 ? std::atoi(argv[5]) : 0;
@@ -3068,7 +3793,7 @@ void bench_planes(int argc, char** argv, bool fp4) {
           const size_t c = next++ % copies;
           gemm_fp4_presplit(Q[c], S[c], rs, N, K, y, N, rows, false, L);
         } else {
-          gemm_presplit(W->next(), N, K, y, N, rows, false, L);
+          gemm_skinny3(nullptr, K, W->next(), N, K, y, N, rows, false, L);
         }
       }, 48));
     }
@@ -3085,7 +3810,7 @@ void bench_planes(int argc, char** argv, bool fp4) {
   const double mean = std::accumulate(random.begin(), random.end(), 0.0) / double(random.size());
   auto pct = [&](double t) { return 100.0 * (t / mean - 1.0); };
   const char* table = gemm_tuning_name(g_bench_opts.tuning);
-  const int c = gemm_config(g_bench_opts.tuning, fp4 ? 1 : 0, N, K, rows);
+  const int c = gemm_config(g_bench_opts.tuning, fp4 ? 1 : 2, N, K, rows);  // the w12 rules': gemm_skinny3's
   if (fp4)
     std::printf("%d x %d, %d rows, NVFP4 (table %s: configuration %d): us a launch, the median of 3, on %d pages\n", N,
                 K, rows, table ? table : "defaults", c, pages);
@@ -3134,7 +3859,8 @@ int main(int argc, char** argv) {
   if (what == "tune" && argc > 2 && std::string(argv[2]) == "strata_placement") return tune(argc - 2, argv + 2);
 #if !FLYX_TUNE_CANDIDATES
   if (what == "skinny" || what == "fp4" || what == "fp4cfgs" || what == "fp4rows" || what == "tune" ||
-      what == "w12" || (what == "blocks" && argc > 3) || what == "q8runs" || what == "rounds" || what == "glu") {
+      what == "w12" || what == "head" || (what == "blocks" && argc > 3) || what == "q8runs" || what == "rounds" ||
+      what == "glu") {
     std::fprintf(stderr, "cuda_bench %s requires all tuning candidates; reconfigure with -DFLYX_TUNE_CANDIDATES=ON\n",
                  what.c_str());
     return 2;
@@ -3171,20 +3897,37 @@ int main(int argc, char** argv) {
   if (what == "paging") return bench_paging(argc, argv);  // the device's memory as it is, no scratch beside it
   {
     void* mem = nullptr;
-    // K up to the 27B's MLP down projection (17408).
-    const size_t bytes = scratch_bytes(2048, 17408);
+    // K up to the 27B's MLP down projection (17408); split GEMMs of up to kBenchSplitColumns columns.
+    const size_t bytes = scratch_bytes(2048, 17408, true, false, true, true, kPlanesStaged, kBenchSplitColumns);
     CK(cudaMalloc(&mem, bytes));
-    g_bench_scratch = scratch_in(mem, bytes, 2048, 17408);
+    g_bench_scratch = scratch_in(mem, bytes, 2048, 17408, true, false, kPlanesStaged, kBenchSplitColumns);
   }
   if (what == "gemm") bench_gemm();
   else if (what == "skinny") bench_skinny();
+  else if (what == "parts") bench_parts(argc, argv);
   else if (what == "fp4") bench_fp4();
   else if (what == "tune") return tune(argc - 2, argv + 2);
   else if (what == "gdn") bench_gdn(argc > 2 && std::string(argv[2]) == "27b");
+  else if (what == "seqs") {
+    std::vector<int> rows, folds;
+    for (int i = 3; i < argc; ++i) {
+      const std::string a = argv[i];
+      if (a.rfind("fold=", 0) == 0) {
+        for (size_t at = 5; at < a.size();) {
+          const size_t comma = a.find(',', at);
+          folds.push_back(std::atoi(a.substr(at, comma - at).c_str()));
+          at = comma == std::string::npos ? a.size() : comma + 1;
+        }
+      } else {
+        rows.push_back(std::atoi(argv[i]));
+      }
+    }
+    bench_seqs(argc > 2 ? std::atoi(argv[2]) : 1000, rows, folds);
+  }
   else if (what == "decode") bench_decode();
   else if (what == "fp4cfgs") bench_fp4cfgs(argc, argv);
   else if (what == "fp4rows") bench_fp4rows(argc, argv);
-  else if (what == "tc") bench_tc();
+  else if (what == "tc") bench_tc(argc, argv);
   else if (what == "attn") bench_attn(argc > 2 ? std::atoi(argv[2]) : 16, argc > 3 ? std::atoi(argv[3]) : 32,
                                        argc > 4 ? std::atoi(argv[4]) : 0);
   else if (what == "mlp") bench_mlp();
@@ -3194,6 +3937,7 @@ int main(int argc, char** argv) {
   else if (what == "attnhost") bench_attn_host(argc, argv);
   else if (what == "qsa") bench_qsa(argc, argv);
   else if (what == "w12") bench_w12();
+  else if (what == "head") bench_head(argc, argv);
   else if (what == "pick") bench_pick();
   else if (what == "dots") bench_dots();
   else if (what == "blocks") bench_blocks(argc > 2 ? argv[2] : nullptr, argc > 3);
@@ -3210,10 +3954,9 @@ int main(int argc, char** argv) {
   else if (what == "mt") bench_mt(argc, argv);
   else if (what == "planes" || what == "planes4") bench_planes(argc, argv, what == "planes4");
   else {
-    std::printf("usage: cuda_bench "
-                "gemm|skinny|fp4|fp4cfgs|fp4rows|tune|gdn|decode|tc|attn|flash|strata|mlp|w4a4|w12|pick|dots|blocks|"
-                "q8runs|rounds|"
-                "round|moe|moepf|cold_dot|glu|pass|stack|mma|host_read|stream|graphs|paging|mt|qsa|planes|planes4\n");
+    std::printf("usage: cuda_bench gemm|skinny|fp4|fp4cfgs|fp4rows|tune|gdn|decode|tc|attn|flash|strata|mlp|w4a4|"
+                "w12|head|pick|dots|blocks|q8runs|rounds|round|moe|moepf|cold_dot|glu|pass|stack|mma|host_read|"
+                "stream|graphs|paging|mt|qsa|planes|planes4\n");
     return 2;
   }
   return 0;

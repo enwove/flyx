@@ -37,10 +37,13 @@ void mlp_body(float* x, const MlpBlock& f, int R, float* h, float* proj, int ld_
               const Launch& L, bool fused, bool add16 = false);
 void gdn_out_project(const RowView& v, const GdnBlock& g, int R, bool fused, bool add16 = false);
 void head_norm(const HeadBlock& h, const RowView& v, int r0, int n, float* dst, bool x16 = false);
+// The head's logits of n rows of in (v.b.h where null; into v.logits' rows 0 .. n): the certified head where cert (its
+// scratch cs; the sequences whose rows sample, sampled: n_sampled of them), else the full head.
 void head_gemm(const HeadBlock& h, const RowView& v, int n, bool cert, const CertScratch& cs, const KernelOptions& ko,
-               const float* in = nullptr);
+               const CertSeq* sampled = nullptr, int n_sampled = 0, const float* in = nullptr);
+// head_norm of n rows from r0 into v.b.h, then head_gemm (a head without a norm reads the residual's rows themselves).
 void head_logits(const HeadBlock& h, const RowView& v, int r0, int n, bool cert, const CertScratch& cs,
-                 const KernelOptions& ko, bool x16 = false);
+                 const KernelOptions& ko, const CertSeq* sampled = nullptr, int n_sampled = 0, bool x16 = false);
 // Where a draft head's pick keeps its scores and its choice's scratch: a sequence's own, or (logits given) a batch's
 // scores with one of its sequences' choice scratch, the batch's rows sharing a launch.
 struct DraftPickScratch {
@@ -129,7 +132,7 @@ void draft_context(const Pass& ps, const DFlashBlock& b, bool fused = false);  /
 void dv_draft(flyx_seq* s, const DvBlock& v, int width, const Launch& L);
 void dv_context(const Pass& ps, const DvBlock& v);
 void dv_context_unless_noop(const Pass& ps, const DvBlock& v);
-void commit(const Pass& ps);  // fold the accepted rows into the recurrent state
+void commit(const Pass& ps);  // fold the ShortConvs, and a wide round's gated delta nets, to the accepted rows
 // A tree round's tree (null: a chain round's pass).
 inline const TreeRows* tree_of(const Pass& ps) { return ps.round && ps.p->tree ? ps.s->tree : nullptr; }
 // After a tree round's accept: its accepted path to rows 0 .. n in every cache and buffer read after it.

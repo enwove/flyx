@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <type_traits>
 
 namespace flyx::cuda {
 
@@ -178,15 +179,25 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       if (t->attn >= 0) mtp_parts[size_t(t->attn)] = true;
       if (t->mlp >= 0) mtp_parts[size_t(t->mlp)] = true;
     }
-  n.fp4 = true;
+  n.fp4 = n.once = true;
+  // Read once by a GEMM of 17..64 rows: NVFP4, or bf16 but under Launch::parts3 (parts3_model: hyper-connections),
+  // whose bf16 GEMMs take three parts 16 rows at a time.
+  const bool parts3 = n.hc_streams > 0;
+  auto read_once = [parts3](const Lin& l) { return !l.packed() && (l.q || (l.w && !parts3)); };
+  auto stack = [&](const Lin& in, const Lin& out) {
+    n.fp4 = n.fp4 && in.q && out.q;
+    n.once = n.once && read_once(in) && read_once(out);
+  };
   for (size_t i = 0; i < m->blocks.size(); ++i) {
     if (mtp_parts[i]) continue;
     const Block& b = m->blocks[i];
-    if (const auto* g = std::get_if<GdnBlock>(&b)) n.fp4 = n.fp4 && g->w_in.q && g->w_out.q;
-    else if (const auto* a = std::get_if<AttnBlock>(&b)) n.fp4 = n.fp4 && a->w_in.q && a->w_out.q;
-    else if (const auto* f = std::get_if<MlpBlock>(&b)) n.fp4 = n.fp4 && f->w_gu.q && f->w_down.q;
-    else if (std::holds_alternative<RelAttnBlock>(b) || std::holds_alternative<MoeBlock>(b)) n.fp4 = false;
+    if (const auto* g = std::get_if<GdnBlock>(&b)) stack(g->w_in, g->w_out);
+    else if (const auto* a = std::get_if<AttnBlock>(&b)) stack(a->w_in, a->w_out);
+    else if (const auto* f = std::get_if<MlpBlock>(&b)) stack(f->w_gu, f->w_down);
+    else if (std::holds_alternative<RelAttnBlock>(b) || std::holds_alternative<MoeBlock>(b)) n.fp4 = n.once = false;
+    n.routed = n.routed || std::holds_alternative<MoeBlock>(b);
   }
+  n.split_columns = gemm_split_columns(m->opt.kernels.tuning);
   return n;
 }
 
@@ -259,9 +270,10 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
   const int scratch_rows = n.mtp && n.hc_streams ? std::max(R, n.hc_streams) : R;
   const size_t planes = prefill ? kPlanesStaged : n.fp4 ? gemm_tuning_nvfp4_planes_at(m->opt.kernels.tuning) : 0;
   auto carve_scratch = [&] {
-    const size_t bytes = scratch_bytes(scratch_rows, n.k_max, n.q8, f32_rows, need_glu, f32_rows, planes);
-    b->scratch =
-        scratch_carve(alloc(bytes), bytes, scratch_rows, n.k_max, n.q8, f32_rows, need_glu, f32_rows, planes);
+    const size_t bytes =
+        scratch_bytes(scratch_rows, n.k_max, n.q8, f32_rows, need_glu, f32_rows, planes, n.split_columns);
+    b->scratch = scratch_carve(alloc(bytes), bytes, scratch_rows, n.k_max, n.q8, f32_rows, need_glu, f32_rows, planes,
+                               n.split_columns);
   };
   // A round set's scratch first, its GEMMs' planes first in it (lay_out): a session's arena starts with its round set
   // (build_seq), which puts them at the same places in the arena whatever the context and the passes.
@@ -453,13 +465,31 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
   if (prefill) carve_scratch();
 }
 
+// head_certify's scratch (kernels.cuh), shared in shape by each sequence and by batch rounds: its pieces for `rows`
+// rows, in order, fn(field, bytes) for each.
+template <class Fn>
+void cert_scratch_pieces(const flyx_bmodel* m, CertScratch* c, int rows, Fn&& fn) {
+  const size_t R = size_t(rows), V = size_t(m->vocab), warps = R * size_t((m->vocab + 31) / 32);
+  fn(c->norms, 2 * R * sizeof(float));
+  fn(c->key, R * sizeof(int));
+  fn(c->cols, V * sizeof(int));
+  fn(c->count, sizeof(int));
+  fn(c->wmax, warps * sizeof(float));
+  fn(c->widx, warps * sizeof(int));
+  fn(c->cand, R * kCertCands * sizeof(int));
+  fn(c->clist, R * kCertCands * sizeof(int));
+  fn(c->cnum, sizeof(int));
+  fn(c->mark, V * sizeof(int));  // zeroed, as both allocators give it
+  fn(c->full, sizeof(int));
+}
+
+// The scratch for `rows` rows: a sequence's where a head is certified (has_certified_head), a wide batch's with the
+// certified head's copies (alloc_batch_cert, make_head_fp8).
 template <class Alloc>
-void alloc_cert_scratch(const flyx_bmodel* m, CertScratch* c, Alloc&& alloc) {
-  if (!m->has_certified_head) return;
-  c->norms = static_cast<float*>(alloc(2 * FLYX_MAX_ROWS * sizeof(float)));
-  c->key = static_cast<int*>(alloc(FLYX_MAX_ROWS * sizeof(int)));
-  c->cols = static_cast<int*>(alloc(size_t(m->vocab) * sizeof(int)));
-  c->count = static_cast<int*>(alloc(sizeof(int)));
+void alloc_cert_scratch(const flyx_bmodel* m, CertScratch* c, Alloc&& alloc, int rows = FLYX_MAX_ROWS) {
+  cert_scratch_pieces(m, c, rows, [&](auto*& field, size_t bytes) {
+    field = static_cast<std::remove_reference_t<decltype(field)>>(alloc(bytes));
+  });
 }
 
 RowView rows_of(flyx_seq* s, RowBufs* bufs) {
@@ -473,6 +503,8 @@ RowView rows_of(flyx_seq* s, RowBufs* bufs) {
   v.ld_ckv = s->ld_ckv;
   v.L = Launch{s->st, &b.scratch, &s->m->opt.kernels, nullptr, &s->side};
   v.L.round_rows = bufs == nullptr;  // the sequence's own buffers hold rounds; prefill passes borrow the shared ones
+  v.L.parts3 = parts3_model(s->m);
+  v.L.parts2 = parts2_model(s->m);
   return v;
 }
 
@@ -643,13 +675,10 @@ void carve_prefill_rows(flyx_bmodel* m, int rows, void* base, LayerMajor lm) {
   m->layer_major = lm;
   m->prefill_zero_ptr = nullptr;
   m->prefill_zero_bytes = 0;
-  if (m->prefill_bufs.scratch.row_scale && m->prefill_bufs.scratch.q8) {
-    const uintptr_t lo = reinterpret_cast<uintptr_t>(m->prefill_bufs.scratch.row_scale);
-    const uintptr_t hi = reinterpret_cast<uintptr_t>(m->prefill_bufs.scratch.q8);
-    if (hi > lo) {
-      m->prefill_zero_ptr = m->prefill_bufs.scratch.row_scale;
-      m->prefill_zero_bytes = size_t(hi - lo);
-    }
+  // Its scratch's counters, which prefill_ex zeroes again after other work wrote over the slab (prefill_dirty).
+  if (m->prefill_bufs.scratch.row_scale) {
+    m->prefill_zero_ptr = m->prefill_bufs.scratch.row_scale;
+    m->prefill_zero_bytes = m->prefill_bufs.scratch.counter_bytes;
   }
   if (has_vision_stem(m)) reserve_prefill_inputs(m, rows, rows);
 }
@@ -2482,8 +2511,8 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
     // Checkpoint host buffers are allocated lazily per slot in checkpoint (checkpoint_slot_bytes).
     s->gdn.push_back(b);
   }
-  // The commit's table of layers (layers.cpp: commit): when every gated delta net has the first's dims, strides and
-  // rows, and the lanes kernels' alignment.
+  // The gated delta nets' table of layers (layers.cpp: fold_gdn, compact_path): when every one has the first's dims,
+  // strides and rows, and the lanes kernels' alignment.
   bool alike = !s->gdn.empty();
   for (const GdnBuf& g : s->gdn) {
     const GdnBuf& f = s->gdn[0];
@@ -2587,8 +2616,9 @@ void alloc_dv(const flyx_bmodel* m, const DvBlock& v, flyx_seq* s) {
   d.part = s->alloc<float>(attention_partial_floats(v.slots, nh, hd, d.splits));
   // The GEMM inputs of `slots` rows (prefill's kernels past 16 rows); K up to the adapters' rank too.
   const int k_max = std::max(n.k_max, (rank + 63) / 64 * 64);
-  const size_t bytes = scratch_bytes(v.slots, k_max, n.q8, false);
-  d.scratch = scratch_carve(s->alloc<unsigned char>(bytes), bytes, v.slots, k_max, n.q8, false);
+  const size_t bytes = scratch_bytes(v.slots, k_max, n.q8, false, true, true, kPlanesStaged, n.split_columns);
+  d.scratch = scratch_carve(s->alloc<unsigned char>(bytes), bytes, v.slots, k_max, n.q8, false, true, true,
+                            kPlanesStaged, n.split_columns);
 }
 
 void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
@@ -2849,7 +2879,7 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
     s->ds_bias = s->alloc<float>(size_t(V));
     s->ds_prev = s->alloc<int>(1);
   }
-  alloc_cert_scratch(m, &s->cert, seq_bytes_alloc);
+  if (m->has_certified_head) alloc_cert_scratch(m, &s->cert, seq_bytes_alloc);
   // Drafts by position: the test oracle's and the given drafts of a round
   // (gen.drafts), which a model with no drafter takes too. Mapped host memory:
   // only read when a round carries given drafts or the test oracle.
@@ -2979,37 +3009,104 @@ void seq_free(flyx_seq* s) {
   delete s;
 }
 
+namespace {
+
+// The block whose grouped DFlash rows the batch rounds hold: the model's first DFlash block, where its rounds of
+// several sessions run together (a serial batch model launches no run_batch: none).
+const DFlashBlock* batch_dflash_block(const flyx_bmodel* m) {
+  if (serial_batch_model(m)) return nullptr;
+  for (const Block& blk : m->blocks)
+    if (const auto* d = std::get_if<DFlashBlock>(&blk)) return d;
+  return nullptr;
+}
+
+// The grouped DFlash rows of the batch rounds beside DFlash block d (BatchDFlash), FLYX_MAX_ROWS rows of each of its
+// buffers, each from alloc(bytes), where the block drafts its chains with other sequences' in one pass (groups());
+// DSpine's and a block without convolutions draft a sequence at a time and have none.
+template <class Alloc>
+void alloc_batch_dflash(const DFlashBlock& d, BatchDFlash* f, Alloc&& alloc) {
+  if (!d.groups()) return;
+  const int DH = d.hidden;
+  auto af = [&](size_t count) { return static_cast<float*>(alloc(count * sizeof(float))); };
+  f->dtok = static_cast<int*>(alloc(size_t(FLYX_MAX_ROWS) * sizeof(int)));
+  f->dx = af(size_t(FLYX_MAX_ROWS) * DH);
+  f->dh = af(size_t(FLYX_MAX_ROWS) * DH);
+  f->dhc = af(size_t(FLYX_MAX_ROWS) * DH);
+  f->dtmp = af(size_t(FLYX_MAX_ROWS) * DH);
+  f->ld_dproj = std::max((d.nh + 2 * d.nkv) * d.hd, 2 * d.inter);
+  f->ld_dact = std::max(d.nh * d.hd, d.inter);
+  f->dproj = af(size_t(FLYX_MAX_ROWS) * f->ld_dproj);
+  f->dact = af(size_t(FLYX_MAX_ROWS) * f->ld_dact);
+  f->ddelta = af(size_t(FLYX_MAX_ROWS) * 2 * d.conv_cols());
+  f->dq = af(size_t(FLYX_MAX_ROWS) * d.nh * d.hd);
+  f->cand = static_cast<int*>(alloc(size_t(FLYX_MAX_ROWS) * d.sel_topk * sizeof(int)));
+  f->unary = af(size_t(FLYX_MAX_ROWS) * d.sel_topk);
+  f->hid = af(size_t(FLYX_MAX_ROWS) * d.sel_rank);
+}
+
+}  // namespace
+
+uint64_t batch_dflash_bytes(const flyx_bmodel* m) {
+  const DFlashBlock* d = batch_dflash_block(m);
+  if (!d) return 0;
+  uint64_t bytes = 0;
+  BatchDFlash rows;
+  alloc_batch_dflash(*d, &rows, [&](size_t n) -> void* {
+    bytes += n;
+    return nullptr;
+  });
+  return bytes;
+}
+
+uint64_t batch_logits_bytes(const flyx_bmodel* m) {
+  if (serial_batch_model(m) || m->wide_rows <= FLYX_MAX_ROWS || m->vocab <= 0) return 0;
+  return uint64_t(m->wide_rows) * uint64_t(m->vocab) * sizeof(float);
+}
+
+// The batch rounds' head_certify scratch for m->wide_rows rows, zeroed as a session's is (backend.h).
+void alloc_batch_cert(flyx_bmodel* m) {
+  if (!m->batch || !m->batch->logits || m->batch->cert.cols) return;
+  try {
+    auto alloc = [&](size_t bytes) { return static_cast<void*>(m->alloc<unsigned char>(bytes)); };
+    alloc_cert_scratch(m, &m->batch->cert, alloc, m->wide_rows);
+    cert_scratch_pieces(m, &m->batch->cert, m->wide_rows,
+                        [](auto*& field, size_t bytes) { CK(cudaMemset(field, 0, bytes)); });
+  } catch (...) {
+    release_batch_cert(m);
+    throw;
+  }
+}
+
+// alloc_batch_cert's pieces given back (none where it made none).
+void release_batch_cert(flyx_bmodel* m) {
+  if (!m->batch) return;
+  cert_scratch_pieces(m, &m->batch->cert, m->wide_rows, [&](auto*& field, size_t bytes) {
+    if (field) m->release(field, bytes);
+    field = nullptr;
+  });
+}
+
+uint64_t batch_cert_bytes(const flyx_bmodel* m) {
+  if (!m->batch) return 0;
+  uint64_t n = 0;
+  CertScratch held = m->batch->cert;
+  cert_scratch_pieces(m, &held, m->wide_rows, [&](auto*& field, size_t bytes) { n += field ? bytes : 0; });
+  return n;
+}
+
 void alloc_batch(flyx_bmodel* m) {
   auto B = std::make_unique<BatchRounds>();
+  // A model whose rounds of several sessions run one after the other launches no run_batch: its graphs, stream and
+  // event only (no DFlash rows, no batch head).
   auto alloc = [&](size_t bytes) {
     unsigned char* p = m->alloc<unsigned char>(bytes);
     CK(cudaMemset(p, 0, bytes));
     return static_cast<void*>(p);
   };
-  const DFlashBlock* d = nullptr;
-  for (const Block& blk : m->blocks)
-    if (const auto* df = std::get_if<DFlashBlock>(&blk)) {
-      d = df;
-      break;
-    }
-  if (d && d->groups()) {  // DSpine's and a block without convolutions draft a sequence at a time
-    const int DH = d->hidden;
-    auto af = [&](size_t count) { return static_cast<float*>(alloc(count * sizeof(float))); };
-    B->dflash.dtok = static_cast<int*>(alloc(size_t(FLYX_MAX_ROWS) * sizeof(int)));
-    B->dflash.dx = af(size_t(FLYX_MAX_ROWS) * DH);
-    B->dflash.dh = af(size_t(FLYX_MAX_ROWS) * DH);
-    B->dflash.dhc = af(size_t(FLYX_MAX_ROWS) * DH);
-    B->dflash.dtmp = af(size_t(FLYX_MAX_ROWS) * DH);
-    B->dflash.ld_dproj = std::max((d->nh + 2 * d->nkv) * d->hd, 2 * d->inter);
-    B->dflash.ld_dact = std::max(d->nh * d->hd, d->inter);
-    B->dflash.dproj = af(size_t(FLYX_MAX_ROWS) * B->dflash.ld_dproj);
-    B->dflash.dact = af(size_t(FLYX_MAX_ROWS) * B->dflash.ld_dact);
-    B->dflash.ddelta = af(size_t(FLYX_MAX_ROWS) * 2 * d->conv_cols());
-    B->dflash.dq = af(size_t(FLYX_MAX_ROWS) * d->nh * d->hd);
-    B->dflash.cand = static_cast<int*>(alloc(size_t(FLYX_MAX_ROWS) * d->sel_topk * sizeof(int)));
-    B->dflash.unary = af(size_t(FLYX_MAX_ROWS) * d->sel_topk);
-    B->dflash.hid = af(size_t(FLYX_MAX_ROWS) * d->sel_rank);
-  }
+  if (const DFlashBlock* d = batch_dflash_block(m)) alloc_batch_dflash(*d, &B->dflash, alloc);
+  // A wide batch's head, all its rows at once (head_rows); its certified head's scratch comes with the certified head's
+  // copies (alloc_batch_cert), where one is certified.
+  if (const uint64_t logits = batch_logits_bytes(m)) B->logits = static_cast<float*>(alloc(size_t(logits)));
   CK(create_stream_flags(&B->st, cudaStreamNonBlocking));
   create_side(&B->side);
   CK(create_event_flags(&B->done, cudaEventDisableTiming));

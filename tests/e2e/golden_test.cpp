@@ -11,7 +11,7 @@
 // --device-memory: only that sessions and engines give their device memory
 // back, and that sessions' round graphs stay inside what they lease
 // (device_memory, graph_memory below); --device-memory=graphs, =rooms, =tiers,
-// =dvgraphs: the latter alone, on any model (golden_test ASSET_DIR cuda VARIANT
+// =dvgraphs, =behind, =threads: the round graphs' checks alone, on any model (golden_test ASSET_DIR cuda VARIANT
 // MODEL --device-memory=graphs).  --copy-ring: strata's copies in host memory
 // read through the copy ring at long contexts alone (copy_ring_rounds).
 #include <algorithm>
@@ -50,7 +50,7 @@ namespace {
 // its place; "" for none.
 std::string g_block;
 std::string block_label() { return g_block == "dspine" ? "DSpine" : g_block == "dflash" ? "DFlash" : "DFlash2"; }
-// EAGLE-4's trunk: the chain a tree of its drafts starts with (Model::block_drafts, kEagleTrunk)
+// EAGLE-4's trunk: the chain a sampled tree of its drafts starts with (Model::block_drafts, kEagleTrunk)
 constexpr int kEagleTrunkDrafts = 7;
 
 // Session::init, checked.  A session the engine refuses (no room left for it, as on a GPU other programs hold, or
@@ -292,10 +292,12 @@ void snapshot_through_host(Engine* e, Engine* other, const std::vector<int32_t>&
 }
 
 // Rounds of several sequences: sequences, each at the end of its own prompt, run rounds together
-// (launch_batch) with the plans given, whose drafters and widths may differ; each gets, round after round, the ring
-// entries (tokens, drafts, how many accepted, position) the same rounds give it alone.
+// (launch_batch) with the plans given, whose drafters and widths may differ, each with its own sampling (`own`: greedy
+// for all where empty); each gets, round after round, the ring entries (tokens, drafts, how many accepted, position)
+// the same rounds give it alone.  A sequence its limit stopped goes on in the rounds, doing nothing (the entries after
+// its stop counted in the message).
 void batch_rounds(Engine* e, const std::vector<std::vector<int32_t>>& prompts, const std::vector<size_t>& plan_of,
-                  const std::string& what, int expected_drafts = -1) {
+                  const std::string& what, int expected_drafts = -1, const std::vector<flyx_gen_params>& own = {}) {
   const auto* api = e->api();
   const size_t n = prompts.size();
   std::string err;
@@ -311,15 +313,16 @@ void batch_rounds(Engine* e, const std::vector<std::vector<int32_t>>& prompts, c
     plans.push_back(e->round_plan(plan_of[i]));
     seqs.push_back(together.back()->seq());
   }
-  flyx_gen_params g{};
-  g.top_p = 1.f;
-  const std::vector<const flyx_gen_params*> gens(n, &g);
-  int same = 0, total = 0;
+  flyx_gen_params greedy{};
+  greedy.top_p = 1.f;
+  std::vector<const flyx_gen_params*> gens(n, &greedy);
+  for (size_t i = 0; i < n && i < own.size(); ++i) gens[i] = &own[i];
+  int same = 0, total = 0, idle = 0;
   bool ok = true;
   for (int r = 0; r < 6 && ok; ++r) {
     std::vector<flyx_round_result> a(n), b(n);
     for (size_t i = 0; i < n; ++i)
-      ok = ok && api->launch(plans[i], alone[i]->seq(), &g) == 0 && api->read(alone[i]->seq(), &a[i]) == 0;
+      ok = ok && api->launch(plans[i], alone[i]->seq(), gens[i]) == 0 && api->read(alone[i]->seq(), &a[i]) == 0;
     ok = ok && api->launch_batch(plans.data(), seqs.data(), gens.data(), static_cast<int32_t>(n)) == 0;
     for (size_t i = 0; i < n; ++i) ok = ok && api->read(seqs[i], &b[i]) == 0;
     if (!ok) {
@@ -333,10 +336,35 @@ void batch_rounds(Engine* e, const std::vector<std::vector<int32_t>>& prompts, c
               (expected_drafts < 0 || x.n_drafts == expected_drafts) &&
               std::equal(x.tokens, x.tokens + x.n_tokens, y.tokens) &&
               std::equal(x.drafts, x.drafts + x.n_drafts, y.drafts);
+      idle += y.stopped && y.n_tokens == 0;
     }
   }
-  check(ok && total > 0 && same == total, what + ": each sequence gets what it gets alone (" + std::to_string(same) +
-                                              " of " + std::to_string(total) + " ring entries)");
+  check(ok && total > 0 && same == total,
+        what + ": each sequence gets what it gets alone (" + std::to_string(same) + " of " + std::to_string(total) +
+            " ring entries" + (idle ? ", " + std::to_string(idle) + " after a stop" : std::string()) + ")");
+}
+
+// Each of n sessions its own sampling, a pattern of four: greedy; T 0.7 with its own seed; T 1 under top-p 0.9 and
+// top-k 20 with its own seed; greedy under presence and frequency penalties.
+std::vector<flyx_gen_params> mixed_sampling(size_t n) {
+  std::vector<flyx_gen_params> out(n);
+  for (size_t i = 0; i < n; ++i) {
+    flyx_gen_params& g = out[i];
+    g.top_p = 1.f;
+    if (i % 4 == 1) {
+      g.temperature = 0.7f;
+      g.seed = 11 + i;
+    } else if (i % 4 == 2) {
+      g.temperature = 1.f;
+      g.top_p = 0.9f;
+      g.top_k = 20;
+      g.seed = 23 + i;
+    } else if (i % 4 == 3) {
+      g.presence_penalty = 0.5f;
+      g.frequency_penalty = 0.3f;
+    }
+  }
+  return out;
 }
 
 using TreePlans = std::vector<std::pair<int, flyx_plan*>>;
@@ -896,6 +924,205 @@ void adaptive_stopping(const std::string& model, const std::string& backend, con
                   " drafters planned): the same tokens, greedy and sampled");
 }
 
+// The certified head's sampled rows (runner.cpp's certified(): top_k 1 to 64, top_p 1) at T 1e-3, 0.7, 1 and 2 with
+// top_k 1, 8, 20 and 64: plain decoding, speculative rounds (every drafter, lookup rounds, widths chosen every round),
+// tree rounds, and rounds of several sequences past 16 rows (wide=1: each sequence its own sampling, a greedy one
+// beside them) each give the tokens the full head gives (head_cert=0).  The tiny vocabulary (768 columns) is 24 warps
+// of 32: a row's key is the top_k-th largest of its 24 warps' largest lower bounds, so where top_k is past 24 (64) it
+// stays -inf and every column is scored; the rows of several sequences sample from at most the top 20, each sampled
+// row's key from its own scores (their union of survivors, not the whole vocabulary).
+void certified_sampling(const std::string& model, const std::string& backend, const std::vector<int32_t>& prompt) {
+  struct Pair {
+    std::unique_ptr<Engine> cert, full;
+  };
+  std::vector<Pair> pairs;
+  pairs.push_back({make(model, backend, false), make(model, backend, false, g_block, false, "head_cert=0")});
+  pairs.push_back({make(model, backend, true, "all", false, "", true, 512, -1),
+                   make(model, backend, true, "all", false, "head_cert=0", true, 512, -1)});
+  pairs.push_back({make(model, backend, true, "all", false, "", false, 512, -1, true),
+                   make(model, backend, true, "all", false, "head_cert=0", false, 512, -1, true)});
+  constexpr int kTokens = 40;
+  int cases = 0, same = 0, replays = 0, replayed = 0;
+  for (const Pair& p : pairs)
+    for (float T : {1e-3f, 0.7f, 1.f, 2.f})
+      for (int k : {1, 8, 20, 64}) {
+        SamplingParams sp;
+        sp.temperature = T;
+        sp.top_k = k;
+        sp.seed = uint64_t(100 * k + cases);
+        Session a(p.cert.get()), b(p.full.get());
+        if (!init_checked(a) || !init_checked(b)) return;
+        const std::vector<int32_t> want = gen(b, prompt, kTokens, nullptr, sp).tokens;
+        same += gen(a, prompt, kTokens, nullptr, sp).tokens == want;
+        ++cases;
+        // The same prompt again in a session left at its end (a reply of one token): its first token from the head
+        // replayed there (replay_head), its own key and certificate where it samples.
+        if (&p != &pairs.front()) continue;
+        Session c(p.cert.get());
+        if (!init_checked(c)) return;
+        gen(c, prompt, 1, nullptr, sp);
+        const Out again = gen(c, prompt, kTokens, nullptr, sp);
+        replayed += again.usage.reused_tokens == int(prompt.size()) && again.tokens == want;
+        ++replays;
+      }
+  check(same == cases, "certified head, sampled (top_k 1, 8, 20, 64; T 1e-3, 0.7, 1, 2), plain, every drafter, "
+                       "trees: the full head's tokens (" + std::to_string(same) + " of " + std::to_string(cases) + ")");
+  check(replayed == replays, "certified head, sampled: the prompt again in a session left at its end, its head "
+                             "replayed there, the full head's tokens (" + std::to_string(replayed) + " of " +
+                             std::to_string(replays) + ")");
+  // Rounds of several sequences: the widest chain of each drafter of 16 rows at most (a chain: a drafter's round of
+  // one draft or more; DV's round of none, its warm-up, runs target nodes of its own and batches with no other) and
+  // plain rounds, each round's ring entries the full head's.
+  auto wc = make(model, backend, true, "all", false, "wide=1", true, 512, -1);
+  auto wf = make(model, backend, true, "all", false, "wide=1,head_cert=0", true, 512, -1);
+  size_t plain_round = wc->widths().size();
+  std::vector<size_t> plan_of;
+  for (size_t i = 0; i < wc->widths().size(); ++i)
+    if (wc->widths()[i] == 0 && wc->round_drafters()[i] < 0) plain_round = i;
+  int rows = 0;  // the batch's rows: within batch_rows, past 16
+  for (int d = 0; d < wc->model().drafters(); ++d) {
+    size_t best = wc->widths().size();
+    for (size_t i = 0; i < wc->widths().size(); ++i)
+      if (wc->round_drafters()[i] == d && !wc->round_trees()[i] && wc->widths()[i] > 0 &&
+          wc->widths()[i] + 1 <= FLYX_MAX_ROWS && (best == wc->widths().size() || wc->widths()[i] > wc->widths()[best]))
+        best = i;
+    if (best < wc->widths().size() && rows + wc->widths()[best] + 1 + 3 <= wc->batch_rows()) {
+      plan_of.push_back(best);
+      rows += wc->widths()[best] + 1;
+    }
+  }
+  if (plain_round == wc->widths().size()) {
+    check(false, "certified head, sampled: a plain round");
+    return;
+  }
+  while (plan_of.size() < 5 || (rows <= FLYX_MAX_ROWS && rows < wc->batch_rows())) {
+    plan_of.push_back(plain_round);
+    ++rows;
+  }
+  std::vector<std::vector<int32_t>> prompts;
+  for (size_t i = 0; i < plan_of.size(); ++i) {
+    auto q = prompt;
+    q[0] = (q[0] + 13 * int32_t(i)) % 300;
+    prompts.push_back(q);
+  }
+  std::vector<flyx_gen_params> own(plan_of.size());
+  for (size_t i = 0; i < own.size(); ++i) {
+    own[i].top_p = 1.f;
+    own[i].seed = 41 + i;
+    if (i % 5 == 0) own[i].temperature = 0.7f, own[i].top_k = 20;
+    if (i % 5 == 1) own[i].temperature = 1.f, own[i].top_k = 20;
+    if (i % 5 == 3) own[i].temperature = 2.f, own[i].top_k = 8;
+    if (i % 5 == 4) own[i].temperature = 1.f, own[i].top_k = 1;
+  }
+  auto ring = [&](Engine* e) {  // six rounds of all the sequences together: every round's tokens
+    std::vector<int32_t> out;
+    std::vector<std::unique_ptr<Session>> ss;
+    std::vector<flyx_plan*> plans;
+    std::vector<flyx_seq*> seqs;
+    std::vector<const flyx_gen_params*> gens;
+    for (size_t i = 0; i < prompts.size(); ++i) {
+      ss.push_back(std::make_unique<Session>(e));
+      if (!init_checked(*ss.back())) return out;
+      gen(*ss.back(), prompts[i], 1, nullptr, SamplingParams{own[i].temperature, 1.f, own[i].top_k, own[i].seed});
+      plans.push_back(e->round_plan(plan_of[i]));
+      seqs.push_back(ss.back()->seq());
+      gens.push_back(&own[i]);
+    }
+    for (int r = 0; r < 6; ++r) {
+      if (e->api()->launch_batch(plans.data(), seqs.data(), gens.data(), int32_t(seqs.size())) != 0) return out;
+      for (flyx_seq* q : seqs) {
+        flyx_round_result res{};
+        if (e->api()->read(q, &res) != 0) return out;
+        out.insert(out.end(), res.tokens, res.tokens + res.n_tokens);
+        out.push_back(-1);
+      }
+    }
+    return out;
+  };
+  const std::vector<int32_t> a = ring(wc.get()), b = ring(wf.get());
+  check(!a.empty() && a == b, "certified head, sampled: rounds of " + std::to_string(plan_of.size()) + " sequences (" +
+                                  std::to_string(rows) + " rows), each its own sampling: the full head's tokens");
+  batch_rounds(wc.get(), prompts, plan_of, "certified head, sampled: rounds of several sequences as alone", -1, own);
+  // Lookup rounds of 15 drafts of several sequences at once (up to 64 rows), each its own sampling, the drafts its
+  // plain decoding's continuation on the full head (head_cert=0): every row accepted, so each sequence's every row
+  // gives a token, its own key's and certificate's (batch.cpp: each sampled sequence's rows).
+  auto lk = make(model, backend, true, "none", false, "wide=1", true);  // lookup rounds only
+  size_t k15 = lk->lookup_widths().size();
+  for (size_t k = 0; k < lk->lookup_widths().size(); ++k)
+    if (lk->lookup_widths()[k] == FLYX_MAX_ROWS - 1) k15 = k;
+  if (k15 == lk->lookup_widths().size()) {
+    check(false, "certified head, sampled: a lookup round of 15 drafts");
+    return;
+  }
+  struct Own {
+    float T;
+    int top_k;
+  };
+  const Own owns[] = {{0.7f, 20}, {1.f, 20}, {2.f, 8}, {0.f, 0}};
+  const int n = std::min(4, lk->batch_rows() / FLYX_MAX_ROWS);
+  constexpr int kRounds = 6;
+  auto full = make(model, backend, false, g_block, false, "head_cert=0");
+  std::vector<std::unique_ptr<Session>> lss;
+  std::vector<std::vector<int32_t>> want, qs;
+  std::vector<SamplingParams> sps;
+  for (int i = 0; i < n; ++i) {
+    SamplingParams sp;
+    sp.temperature = owns[i].T;
+    sp.top_k = owns[i].top_k;
+    sp.seed = uint64_t(77 + i);
+    auto q = prompt;
+    q[0] = (q[0] + 29 * (i + 1)) % 300;
+    Session r(full.get());
+    if (!init_checked(r)) return;
+    want.push_back(gen(r, q, 1 + FLYX_MAX_ROWS * kRounds, nullptr, sp).tokens);
+    lss.push_back(std::make_unique<Session>(lk.get()));
+    if (!init_checked(*lss.back())) return;
+    gen(*lss.back(), q, 1, nullptr, sp);  // the prompt and want[0], the first round's anchor
+    qs.push_back(q);
+    sps.push_back(sp);
+  }
+  bool given = true, whole = true;  // every token the plain decoding's, every draft accepted
+  int rounds = 0;
+  for (int r = 0; r < kRounds && given && whole; ++r, ++rounds) {
+    const size_t at = 1 + size_t(FLYX_MAX_ROWS) * size_t(r);  // want[at]: the token after the anchor
+    const size_t ns = static_cast<size_t>(n);
+    std::vector<std::vector<int32_t>> d(ns);
+    std::vector<flyx_gen_params> g(ns);
+    std::vector<flyx_plan*> plans(ns, lk->lookup_plan(k15));
+    std::vector<flyx_seq*> seqs;
+    std::vector<const flyx_gen_params*> gens;
+    for (size_t i = 0; i < ns; ++i) {
+      d[i].assign(want[i].begin() + std::ptrdiff_t(at), want[i].begin() + std::ptrdiff_t(at) + FLYX_MAX_ROWS - 1);
+      g[i].temperature = sps[i].temperature;
+      g[i].top_p = 1.f;
+      g[i].top_k = sps[i].top_k;
+      g[i].seed = sps[i].seed;
+      g[i].drafts = d[i].data();
+      g[i].n_drafts = FLYX_MAX_ROWS - 1;
+      g[i].drafts_at = static_cast<int32_t>(qs[i].size() + at);
+      seqs.push_back(lss[i]->seq());
+      gens.push_back(&g[i]);
+    }
+    if (lk->api()->launch_batch(plans.data(), seqs.data(), gens.data(), n) != 0) {
+      check(false, std::string("certified head, sampled: lookup rounds of several sequences: ") +
+                       lk->api()->last_error());
+      return;
+    }
+    for (size_t i = 0; i < ns; ++i) {
+      flyx_round_result res{};
+      if (lk->api()->read(seqs[i], &res) != 0) {
+        check(false, "certified head, sampled: lookup rounds of several sequences: read");
+        return;
+      }
+      whole = whole && res.n_accepted == FLYX_MAX_ROWS - 1;
+      for (int t = 0; t < res.n_tokens; ++t) given = given && res.tokens[t] == want[i][at + size_t(t)];
+    }
+  }
+  check(given && whole, "certified head, sampled: " + std::to_string(rounds) + " lookup rounds of " +
+                            std::to_string(n) + " sequences of 16 rows at once, each its own sampling, every draft " +
+                            "accepted: the full head's plain decoding" + (given ? "" : " (NOT: a token differs)"));
+}
+
 // The end of the context, the same on every backend (flyx_room): plain
 // decoding of a prompt of n tokens in a sequence of max_ctx stops after
 // max_ctx - FLYX_MAX_ROWS + 2 - n tokens (the prefill's token, then a round
@@ -1113,6 +1340,84 @@ void snapshot_lag(const std::string& model, const std::string& backend, const st
                              "-row pass's end is refused, one " + std::to_string(n - near) + " rows back kept");
 }
 
+// What prefill_snapshot and prefill_reads tell the next prefill call is that call's alone, whether it runs or fails,
+// and a state a rewind, a restore or a snapshot load puts in place forgets it.  Told of a state kept at c (or of none)
+// and of a read past the prompt's end, a pass after (i) a prefill call that fails, (ii) a rewind to the start, (iii) a
+// restore and (iv) a snapshot load keeps the state where a pass after the same calls untold keeps it, every byte of
+// its checkpoint's snapshot that pass's (the state it keeps and, beside an EAGLE-4 drafter's sliding window, the
+// drafter's context: prefill_reads leaves out none of it).
+void prefill_told_once(const std::string& model, const std::string& backend, const std::vector<int32_t>& base) {
+  auto e = make(model, backend, true, g_block, false, "", false, 512, 0, false, -1, "exact", -1, 256);
+  const auto* api = e->api();
+  const int align = e->prefill_align();
+  const bool snaps = align > 1 && api->prefill_snapshot;
+  if (!snaps && !api->prefill_reads) return;
+  const int c = std::max(align, 32);
+  std::vector<int32_t> p;
+  while (int(p.size()) < 3 * c + 5) p.insert(p.end(), base.begin(), base.end());
+  p.resize(size_t(3 * c + 5));
+  const int n = int(p.size());
+  flyx_plan* plan = e->prefill_plan();
+  // checkpoint `slot`'s position and snapshot (every byte), or false
+  auto save = [&](flyx_seq* seq, int slot, int* pos, std::vector<uint8_t>* out) {
+    *pos = api->checkpoint(seq, slot);
+    uint64_t bytes = 0;
+    if (*pos < 0 || api->snapshot_bytes(seq, slot, 0, &bytes) != 0) return false;
+    out->resize(size_t(std::max<uint64_t>(4096, bytes)));
+    void* q = out->data();
+    flyx_host_pieces pieces{&q, 1, 0, out->size()};
+    return api->snapshot_save(seq, slot, 0, &pieces, bytes) == *pos && (out->resize(size_t(bytes)), true);
+  };
+  auto tell = [&](flyx_seq* seq, int32_t at) {
+    bool ok = !snaps || api->prefill_snapshot(seq, at) == 0;
+    if (api->prefill_reads) ok = ok && api->prefill_reads(seq, 1 << 30) >= 0;
+    return ok;
+  };
+  // The state at c, from a pass ending there: what (iv) loads.
+  std::vector<uint8_t> at_c;
+  {
+    Session s(e.get());
+    int pos = -1;
+    if (!init_checked(s) || api->prefill(plan, s.seq(), p.data(), c, nullptr) != 0 || !save(s.seq(), 0, &pos, &at_c) ||
+        pos != c)
+      return check(false, "told once: the state at " + std::to_string(c) + " (" + api->last_error() + ")");
+  }
+  // Case `which` with (told) and without the calls telling: its checkpoint after the pass, its snapshot's bytes.
+  auto run = [&](int which, bool told, int* pos, std::vector<uint8_t>* out) {
+    Session s(e.get());
+    if (!init_checked(s)) return false;
+    flyx_seq* seq = s.seq();
+    bool ok = true;
+    int from = 0;
+    if (which == 0) {  // a prefill call that fails (no rows), then the prompt's pass
+      ok = (!told || tell(seq, c)) && api->prefill(plan, seq, p.data(), 0, nullptr) != 0;
+    } else if (which == 1) {  // a rewind to the start, then the prompt's pass
+      ok = (!told || tell(seq, c)) && api->rewind(seq, 0, 0) == 1;
+    } else if (which == 2) {  // a restore of the state at c, then the rest of the prompt
+      ok = api->prefill(plan, seq, p.data(), c, nullptr) == 0 && api->checkpoint(seq, 0) == c &&
+           (!told || tell(seq, FLYX_PREFILL_SNAP_NONE)) && api->restore(seq, 0, p[size_t(c)]) == c;
+      from = c;
+    } else {  // the state at c loaded, then the rest of the prompt
+      void* q = at_c.data();
+      flyx_host_pieces pieces{&q, 1, 0, std::max<size_t>(4096, at_c.size())};
+      ok = (!told || tell(seq, FLYX_PREFILL_SNAP_NONE)) &&
+           api->snapshot_load(seq, &pieces, at_c.size(), p[size_t(c)]) == c;
+      from = c;
+    }
+    return ok && api->prefill(plan, seq, p.data() + from, n - from, nullptr) == 0 && save(seq, 1, pos, out);
+  };
+  const char* what[4] = {"a prefill call that fails", "a rewind to the start", "a restore", "a snapshot load"};
+  for (int which = 0; which < 4; ++which) {
+    int pos[2] = {-1, -1};
+    std::vector<uint8_t> bytes[2];
+    const bool ok = run(which, false, &pos[0], &bytes[0]) && run(which, true, &pos[1], &bytes[1]);
+    check(ok && pos[1] == pos[0] && bytes[1] == bytes[0],
+          std::string("told once: told of a state kept at ") + std::to_string(c) + " (or of none) and of a read past "
+          "the end, the pass after " + what[which] + " keeps the state at " + std::to_string(pos[1]) + " as untold (" +
+          std::to_string(pos[0]) + "), every byte its own (" + (bytes[1] == bytes[0] ? "the same" : "differ") + ")");
+  }
+}
+
 // Rewinding partway into a committed round must clamp that slot's valid row count so a later prefill + rewind past the
 // cut point never replays stale pre-edit GDN rows.
 void rewind_prefill_rewind(const std::string& model, const std::string& backend, const std::vector<int32_t>& base) {
@@ -1146,6 +1451,377 @@ void rewind_prefill_rewind(const std::string& model, const std::string& backend,
   const int rw2 = ok ? api->rewind(s.seq(), l0 + 3, alt[2]) : -1;
   check(ok && rw1 == 1 && rw2 == 0,
         "rewind clamps round slot rows so prefill + second rewind past the cut refuses stale GDN replay");
+}
+
+// The gated delta nets' fold a round with drafts leaves pending (numerics.md P: the CUDA backend folds it in the next
+// round's kernels, else before what reads the state outside a round), every place a fold may be taken, through the
+// backend's calls, every token plain decoding's: rounds of every kind switching round by round (the drafters' chains
+// and trees, plain rounds, lookup rounds of given drafts, past 16 rows with CUDA's wide rows), alone and in rounds of
+// two sessions, in strata sessions too; a round its limit stops with the next one in flight (a no-op round, which
+// folds it), then the next turn's prefill; a checkpoint right after a chain round, restored after more rounds; rewinds
+// right after a chain round to the position and into the round; the next turn's prefill right after a chain round; a
+// session freed with a fold pending, another made after it; the next turn's prefill, a checkpoint restored and a
+// rewind to the position right after a chain round, alone and in sessions whose every round is a round of two, byte
+// for byte a session's alike without them.
+void pending_folds(const std::string& model, const std::string& backend, const std::vector<int32_t>& prompt) {
+  const bool cuda = backend == "cuda";
+  auto plain = make(model, backend, false);
+  // Every drafter's chains, plain rounds and lookup rounds (CUDA's wide ones past 16 rows); the block drafter's chains
+  // and trees.
+  auto all = make(model, backend, true, "all", false, cuda ? "wide=1" : "", true, 512, -1);
+  auto trees = make(model, backend, true, g_block, false, "", false, 512, -1, true);
+  auto other = prompt;
+  other[0] = (other[0] + 7) % 300;
+  Session ref(plain.get()), ref2(plain.get());
+  if (!init_checked(ref) || !init_checked(ref2)) return;
+  const std::vector<int32_t> want = gen(ref, prompt, 240).tokens, want2 = gen(ref2, other, 240).tokens;
+  // The drafts: plain decoding's continuation, a wrong one every 7 positions (rounds accept runs of every length).
+  auto oracle_of = [](const std::vector<int32_t>& p, const std::vector<int32_t>& w) {
+    std::vector<int32_t> o = p;
+    o.insert(o.end(), w.begin(), w.end());
+    for (size_t i = p.size() + 3; i < o.size(); i += 7) o[i] = (o[i] + 1) % 300;
+    return o;
+  };
+  const std::vector<int32_t> oracle = oracle_of(prompt, want);
+  struct Plans {
+    size_t plain = SIZE_MAX, narrow = SIZE_MAX, wide = SIZE_MAX;  // plain decoding, the narrowest and widest chains
+    std::vector<size_t> trees;
+  };
+  auto plans_of = [](const Engine* e) {
+    Plans p;
+    for (size_t i = 0; i < e->widths().size(); ++i) {
+      const int w = e->widths()[i];
+      if (w == 0) p.plain = i;
+      else if (e->round_trees()[i]) p.trees.push_back(i);
+      else if (w + 1 <= FLYX_MAX_ROWS) {
+        if (p.narrow == SIZE_MAX || w < e->widths()[p.narrow]) p.narrow = i;
+        if (p.wide == SIZE_MAX || w > e->widths()[p.wide]) p.wide = i;
+      }
+    }
+    return p;
+  };
+  const Plans pa = plans_of(all.get()), pt = plans_of(trees.get());
+  if (pa.plain == SIZE_MAX || pa.narrow == SIZE_MAX || pt.narrow == SIZE_MAX) {
+    check(false, "pending folds: the engines' chain and plain rounds");
+    return;
+  }
+  flyx_gen_params greedy{};
+  greedy.top_p = 1.f;
+  // A sequence at the end of its prompt, its tokens so far (the first chosen by its prefill), which must be plain
+  // decoding's (`truth`), its drafts the oracle's.
+  struct Seq {
+    Engine* e;
+    std::unique_ptr<Session> s;
+    const std::vector<int32_t>* truth;
+    size_t prompt;
+    std::vector<int32_t> got;
+    bool ok = true;
+    int folds = 0, most = 0;  // rounds with drafts, and the most rows one accepted (the fold it leaves)
+    int pos() const { return int(prompt + got.size()) - 1; }  // tokens in the state
+    void take(const flyx_round_result& r) {
+      got.insert(got.end(), r.tokens, r.tokens + r.n_tokens);
+      ok = ok && got.size() <= truth->size() && std::equal(got.begin(), got.end(), truth->begin());
+      if (r.n_drafts > 0) ++folds, most = std::max(most, r.n_tokens);
+    }
+  };
+  auto begin = [&](Engine* e, const std::vector<int32_t>& p, const std::vector<int32_t>& truth,
+                   const std::vector<int32_t>& drafts) {
+    Seq q{e, std::make_unique<Session>(e), &truth, p.size(), {}};
+    q.ok = init_checked(*q.s);
+    if (q.ok) q.got = gen(*q.s, p, 1).tokens;  // at the end of the prompt, its first token the next input
+    q.ok = q.ok && q.got.size() == 1 && q.got[0] == truth[0] &&
+           e->api()->set_oracle(q.s->seq(), drafts.data(), int32_t(drafts.size())) == 0;
+    return q;
+  };
+  // A round of plan p, read; given drafts (a lookup plan's): plain decoding's continuation, wrong from `wrong` on.
+  auto round = [&](Seq& q, flyx_plan* p, int given = 0, int wrong = 0) {
+    flyx_gen_params g = greedy;
+    std::vector<int32_t> drafts;
+    if (given > 0) {
+      for (int i = 0; i < given; ++i) {
+        const size_t at = q.got.size() + size_t(i);
+        const int32_t t = at < q.truth->size() ? (*q.truth)[at] : 0;
+        drafts.push_back(i >= wrong ? (t + 1) % 300 : t);
+      }
+      g.drafts = drafts.data();
+      g.n_drafts = given;
+      g.drafts_at = q.pos() + 1;
+    }
+    flyx_round_result r{};
+    q.ok = q.ok && q.e->api()->launch(p, q.s->seq(), &g) == 0 && q.e->api()->read(q.s->seq(), &r) == 0 &&
+           r.n_tokens > 0;
+    if (q.ok) q.take(r);
+  };
+  // The next turn's prefill at the end of what is decoded: its anchor and the n next tokens of plain decoding, the
+  // token after them chosen.
+  auto next_turn = [&](Seq& q, int n) {
+    std::vector<int32_t> t = {q.got.back()};
+    for (int i = 0; i < n; ++i) t.push_back((*q.truth)[q.got.size() + size_t(i)]);
+    flyx_round_result r{};
+    q.ok = q.ok && q.e->api()->prefill(q.e->prefill_plan(), q.s->seq(), t.data(), int32_t(t.size()), &greedy) == 0 &&
+           q.e->api()->read(q.s->seq(), &r) == 0 && r.n_tokens == 1;
+    if (!q.ok) return;
+    q.got.insert(q.got.end(), t.begin() + 1, t.end());
+    q.take(r);
+  };
+  auto room = [&](const Seq& q) { return q.got.size() + FLYX_MAX_WIDE_ROWS < q.truth->size(); };
+
+  // Rounds of every kind on engine e (whose plain decoding gives w and w2), switching round by round: every
+  // drafter's chains, plain rounds and the lookup rounds it takes (past 16 rows with CUDA's wide rows), rounds of two
+  // sessions every few (the other on its own prompt).
+  auto switching = [&](Engine* e, const std::vector<int32_t>& w, const std::vector<int32_t>& w2,
+                       const std::string& label) {
+    const Plans pe = plans_of(e);
+    if (pe.plain == SIZE_MAX || pe.narrow == SIZE_MAX) {
+      check(false, "pending folds" + label + ": the engine's chain and plain rounds");
+      return;
+    }
+    Seq q = begin(e, prompt, w, oracle_of(prompt, w)), b = begin(e, other, w2, oracle_of(other, w2));
+    size_t wide_given = SIZE_MAX, given = SIZE_MAX;
+    for (size_t i = 0; i < e->lookup_widths().size(); ++i) {
+      if (e->lookup_widths()[i] + 1 > FLYX_MAX_ROWS) wide_given = i;
+      else given = i;
+    }
+    int batched = 0, rounds = 0;
+    for (int k = 0; k < 24 && q.ok && b.ok && room(q) && room(b); ++k) {
+      switch (k % 6) {
+        case 0: round(q, e->round_plan(pe.narrow)), ++rounds; break;
+        case 1: round(q, e->round_plan(pe.plain)), ++rounds; break;
+        case 2: round(q, e->round_plan(pe.wide)), ++rounds; break;
+        case 3:
+          if (wide_given != SIZE_MAX)
+            round(q, e->lookup_plan(wide_given), e->lookup_widths()[wide_given], e->lookup_widths()[wide_given] / 2),
+                ++rounds;
+          else if (given != SIZE_MAX)
+            round(q, e->lookup_plan(given), e->lookup_widths()[given], 3), ++rounds;
+          break;
+        case 4: {  // q's chain beside b's, then q's beside b's plain round: within the rows a round holds
+          const auto* api = e->api();
+          const bool both_wide = 2 * e->widths()[pe.wide] + 2 <= e->batch_rows();
+          for (const bool chains : {true, false}) {
+            flyx_plan* plans[2] = {e->round_plan(chains && both_wide ? pe.wide : pe.narrow),
+                                   e->round_plan(chains ? (both_wide ? pe.wide : pe.narrow) : pe.plain)};
+            flyx_seq* seqs[2] = {q.s->seq(), b.s->seq()};
+            const flyx_gen_params* gens[2] = {&greedy, &greedy};
+            flyx_round_result r{}, rb{};
+            const bool ran = api->launch_batch(plans, seqs, gens, 2) == 0 && api->read(seqs[0], &r) == 0 &&
+                             api->read(seqs[1], &rb) == 0;
+            if (!ran) std::printf("  pending folds%s, a round of two sessions: %s\n", label.c_str(), api->last_error());
+            q.ok = q.ok && ran;
+            b.ok = b.ok && ran;
+            if (ran) q.take(r), b.take(rb), ++batched, ++rounds;
+          }
+          break;
+        }
+        default:
+          if (given != SIZE_MAX) round(q, e->lookup_plan(given), e->lookup_widths()[given], 5), ++rounds;
+          break;
+      }
+    }
+    const std::string lookups = wide_given != SIZE_MAX ? "lookup rounds past 16 rows, "
+                                : given != SIZE_MAX    ? "lookup rounds, "
+                                                       : "";
+    check(q.ok && b.ok && batched > 0 && q.most > 3,
+          "pending folds" + label + ": " + std::to_string(rounds) + " rounds of every kind switching round by round (" +
+              lookups + std::to_string(batched) + " rounds of two sessions; " + std::to_string(q.folds) +
+              " folds, of up to " + std::to_string(q.most) + " rows): plain decoding's " +
+              std::to_string(q.got.size()) + " and " + std::to_string(b.got.size()) + " tokens");
+  };
+
+  // Rounds of every kind switching round by round; then the block drafter's chains and trees.
+  {
+    switching(all.get(), want, want2, "");
+    Seq t = begin(trees.get(), prompt, want, oracle);
+    int tree_rounds = 0;
+    for (int k = 0; k < 18 && t.ok && room(t); ++k) {
+      if (k % 3 == 1 && !pt.trees.empty()) {
+        round(t, trees->round_plan(pt.trees[size_t(k / 3) % pt.trees.size()]));
+        ++tree_rounds;
+      } else {
+        round(t, trees->round_plan(k % 3 == 0 ? pt.narrow : pt.plain != SIZE_MAX ? pt.plain : pt.wide));
+      }
+    }
+    // Tree rounds on CUDA (the reference backend has none), of DFlash2 and EAGLE-4 (DFlash, one candidate a row, and
+    // DSpine draft chains only).
+    const bool takes_trees = cuda && (g_block == "dflash2" || g_block == "eagle4");
+    check(t.ok && (tree_rounds > 0 || !takes_trees),
+          "pending folds: the block drafter's chains, trees and plain rounds switching round by round (" +
+              std::to_string(tree_rounds) + " tree rounds; " + std::to_string(t.folds) + " folds, of up to " +
+              std::to_string(t.most) + " rows): plain decoding's " + std::to_string(t.got.size()) + " tokens");
+  }
+
+  // Strata sessions (CUDA): their rounds' attention over the K/V's low-bit copy, the K/V and the copy in host memory;
+  // plain decoding there their truth: rounds of every kind switching round by round; a checkpoint right after a chain
+  // round, restored after more; a rewind to the end of a chain round.
+  if (cuda) {
+    const std::string narrow = "strata_denom=8,strata_least=1";
+    auto splain = make(model, backend, false, "", true, narrow, false, 512, kReferenceWidth, false, 0, "strata", 0);
+    auto sall = make(model, backend, true, "all", true, narrow, false, 512, -1, false, 0, "strata", 0);
+    Session sr(splain.get()), sr2(splain.get());
+    if (!init_checked(sr) || !init_checked(sr2)) return;
+    const std::vector<int32_t> sw = gen(sr, prompt, 240).tokens, sw2 = gen(sr2, other, 240).tokens;
+    switching(sall.get(), sw, sw2, ", strata sessions");
+    const Plans ps = plans_of(sall.get());
+    const auto* api = sall->api();
+    Seq q = begin(sall.get(), prompt, sw, oracle_of(prompt, sw));
+    round(q, sall->round_plan(ps.wide));
+    round(q, sall->round_plan(ps.wide));
+    const int at = q.pos();
+    const size_t kept = q.got.size();
+    const bool taken = q.ok && api->checkpoint(q.s->seq(), FLYX_CHECKPOINTS - 1) == at;
+    for (int k = 0; k < 3 && q.ok; ++k) round(q, sall->round_plan(k % 2 ? ps.plain : ps.narrow));
+    const bool restored = taken && api->restore(q.s->seq(), FLYX_CHECKPOINTS - 1, q.got[kept - 1]) == at;
+    q.got.resize(kept);
+    round(q, sall->round_plan(ps.wide));
+    const bool rewound = q.ok && restored && api->rewind(q.s->seq(), q.pos(), q.got.back()) == 1;
+    for (int k = 0; k < 4 && q.ok && rewound; ++k) round(q, sall->round_plan(k % 2 ? ps.narrow : ps.wide));
+    check(q.ok && taken && restored && rewound,
+          "pending folds, strata sessions: a checkpoint right after a chain round, restored after three more; a "
+          "rewind to the end of a chain round: plain decoding's " + std::to_string(q.got.size()) + " tokens");
+  }
+
+  // A round its limit stops with the next one in flight: the no-op round folds it; then the next turn's prefill
+  // from the end of the reply, and rounds on.
+  {
+    Seq q = begin(all.get(), prompt, want, oracle);
+    const auto* api = all->api();
+    flyx_gen_params lim = greedy;
+    lim.limit = int32_t(prompt.size()) + 20;
+    flyx_round_result r{};
+    bool stopped = false, noop = false;
+    q.ok = q.ok && api->launch(all->round_plan(pa.wide), q.s->seq(), &lim) == 0;
+    while (q.ok && !stopped) {
+      q.ok = api->launch(all->round_plan(pa.wide), q.s->seq(), &lim) == 0 && api->read(q.s->seq(), &r) == 0;
+      if (!q.ok) break;
+      q.take(r);
+      stopped = r.stopped;
+    }
+    q.ok = q.ok && api->read(q.s->seq(), &r) == 0;  // the round launched behind the stop
+    noop = q.ok && r.stopped && r.n_tokens == 0;
+    next_turn(q, 5);
+    for (int k = 0; k < 6 && q.ok; ++k) round(q, all->round_plan(k % 2 ? pa.narrow : pa.wide));
+    check(q.ok && noop, "pending folds: a stop with a round in flight (a no-op round), then the next turn's prefill "
+                        "and rounds: plain decoding's " + std::to_string(q.got.size()) + " tokens");
+  }
+
+  // A checkpoint right after a chain round; more rounds; that checkpoint restored and rounds on from it.
+  {
+    Seq q = begin(all.get(), prompt, want, oracle);
+    const auto* api = all->api();
+    round(q, all->round_plan(pa.wide));
+    round(q, all->round_plan(pa.wide));
+    const int at = q.pos();
+    const size_t kept = q.got.size();
+    const bool taken = q.ok && api->checkpoint(q.s->seq(), FLYX_CHECKPOINTS - 1) == at;
+    for (int k = 0; k < 4 && q.ok; ++k) round(q, all->round_plan(pa.narrow));
+    const bool restored = taken && api->restore(q.s->seq(), FLYX_CHECKPOINTS - 1, q.got[kept - 1]) == at;
+    q.got.resize(kept);
+    for (int k = 0; k < 6 && q.ok && restored; ++k) round(q, all->round_plan(k % 2 ? pa.narrow : pa.wide));
+    check(q.ok && taken && restored, "pending folds: a checkpoint right after a chain round, restored after four "
+                                     "more: plain decoding's " + std::to_string(q.got.size()) + " tokens");
+  }
+
+  // Rewinds right after a chain round: to the position, then a token back (into the round).
+  {
+    Seq q = begin(all.get(), prompt, want, oracle);
+    const auto* api = all->api();
+    round(q, all->round_plan(pa.wide));
+    bool rewound = q.ok && api->rewind(q.s->seq(), q.pos(), q.got.back()) == 1;
+    for (int k = 0; k < 3 && q.ok && rewound; ++k) round(q, all->round_plan(pa.wide));
+    if (q.ok && rewound && q.got.size() >= 2) {
+      rewound = api->rewind(q.s->seq(), q.pos() - 1, q.got[q.got.size() - 2]) == 1;
+      q.got.pop_back();
+    }
+    for (int k = 0; k < 4 && q.ok && rewound; ++k) round(q, all->round_plan(k % 2 ? pa.plain : pa.narrow));
+    check(q.ok && rewound, "pending folds: rewinds right after a chain round, to its end and into it: plain "
+                           "decoding's " + std::to_string(q.got.size()) + " tokens");
+  }
+
+  // The next turn's prefill right after a chain round, and rounds on; then the session freed with a fold pending and
+  // another made in its place.
+  {
+    Seq q = begin(all.get(), prompt, want, oracle);
+    round(q, all->round_plan(pa.wide));
+    round(q, all->round_plan(pa.narrow));
+    next_turn(q, 7);
+    for (int k = 0; k < 4 && q.ok; ++k) round(q, all->round_plan(pa.wide));
+    const bool first = q.ok;
+    q.s.reset();  // freed after a chain round, its fold pending
+    Seq again = begin(all.get(), prompt, want, oracle);
+    for (int k = 0; k < 4 && again.ok; ++k) round(again, all->round_plan(pa.wide));
+    check(first && again.ok, "pending folds: the next turn's prefill right after a chain round; a session freed with a "
+                             "fold pending and another made after it: plain decoding's tokens");
+  }
+
+  // The fold where a round left it pending, outside a round, byte for byte: a session through the next turn's
+  // prefill, a checkpoint restored, or a rewind to the position, right after a chain round, and one alike (the same
+  // prompt, drafts and rounds) without it, alone (launch) or together (launch_batch, sessions whose every round is a
+  // round of two); then a plain round (it leaves no fold pending) and both one checkpoint's bytes, its recurrent
+  // state, the K/V and the drafters' caches: the same.  First FLYX_ROUND_SLOTS + 1 chain rounds, every round slot then
+  // last written by the session's own rounds: a fold left undone would leave an older state of its own there, other
+  // bytes even where the tokens would not tell.  The alike session's prefill follows a rewind to the position (its
+  // fold taken there).
+  {
+    const auto* api = all->api();
+    const size_t chain = 2 * all->widths()[pa.wide] + 2 <= all->batch_rows() ? pa.wide : pa.narrow;
+    const int slot = FLYX_CHECKPOINTS - 1;
+    // A round of plan p for both: each its own (launch), or one round of the two (launch_batch).
+    auto both = [&](Seq& a, Seq& r, size_t p, bool together) {
+      if (!together) {
+        round(a, all->round_plan(p));
+        round(r, all->round_plan(p));
+        return;
+      }
+      flyx_plan* plans[2] = {all->round_plan(p), all->round_plan(p)};
+      flyx_seq* seqs[2] = {a.s->seq(), r.s->seq()};
+      const flyx_gen_params* gens[2] = {&greedy, &greedy};
+      flyx_round_result ra{}, rr{};
+      const bool ran = a.ok && r.ok && api->launch_batch(plans, seqs, gens, 2) == 0 && api->read(seqs[0], &ra) == 0 &&
+                       api->read(seqs[1], &rr) == 0;
+      if (a.ok && r.ok && !ran) std::printf("  pending folds, a round of two sessions: %s\n", api->last_error());
+      a.ok = a.ok && ran;
+      r.ok = r.ok && ran;
+      if (ran) a.take(ra), r.take(rr);
+    };
+    // The bytes of a checkpoint at the position (snapshot_save).
+    auto bytes_at = [&](Seq& q, std::vector<uint8_t>* out) {
+      uint64_t n = 0;
+      if (!q.ok || api->checkpoint(q.s->seq(), slot) != q.pos() || api->snapshot_bytes(q.s->seq(), slot, 0, &n) != 0)
+        return false;
+      out->resize(size_t(n));
+      void* p = out->data();
+      flyx_host_pieces pieces{&p, 1, 0, std::max<uint64_t>(4096, n)};
+      return api->snapshot_save(q.s->seq(), slot, 0, &pieces, n) == q.pos();
+    };
+    const char* ops[3] = {"the next turn's prefill", "a checkpoint restored", "a rewind to the position"};
+    for (const bool together : {false, true}) {
+      for (int op = 0; op < 3; ++op) {
+        Seq a = begin(all.get(), prompt, want, oracle), r = begin(all.get(), prompt, want, oracle);
+        for (int k = 0; k < FLYX_ROUND_SLOTS + 1; ++k) both(a, r, chain, together);
+        bool took = a.ok && r.ok;
+        if (op == 0) {
+          next_turn(a, 5);
+          took = took && api->rewind(r.s->seq(), r.pos(), r.got.back()) == 1;
+          next_turn(r, 5);
+        } else if (op == 1) {
+          const int at = a.pos();
+          took = took && api->checkpoint(a.s->seq(), slot) == at &&
+                 api->restore(a.s->seq(), slot, a.got.back()) == at;
+        } else {
+          took = took && api->rewind(a.s->seq(), a.pos(), a.got.back()) == 1;
+        }
+        for (int k = 0; k < 2; ++k) both(a, r, chain, together);
+        both(a, r, pa.plain, together);
+        std::vector<uint8_t> ba, br;
+        const bool saved = took && bytes_at(a, &ba) && bytes_at(r, &br);
+        check(a.ok && r.ok && saved && ba == br,
+              std::string("pending folds: ") + ops[op] + " right after a chain round, " +
+                  (together ? "in sessions whose every round is a round of two" : "alone") +
+                  ": plain decoding's tokens, and a session alike without it the same checkpoint bytes (" +
+                  std::to_string(ba.size()) + ")");
+      }
+    }
+  }
 }
 
 // A chat whose last message boundary falls inside a prefill pass (the golden engines' passes are 16 rows, the boundary
@@ -1245,8 +1921,11 @@ void dspine_qwen3_checks(const std::string& dir, const std::string& backend) {
     same += sm, total += tt;
   }
   check(tokens, "dspine on Qwen3: transformers' tokens");
-  check(total > 0 && same * 10 >= total * 9, "  its drafts the reference's from transformers' hidden states (" +
-                                                 std::to_string(same) + " / " + std::to_string(total) + ")");
+  // CUDA's 4 in 5, as a DSpine drafter's from exact weights against the reference's (main): 3177 of 3525 agree
+  const bool cuda = backend != "cpu_ref";
+  check(total > 0 && same * (cuda ? 5 : 10) >= total * (cuda ? 4 : 9),
+        "  its drafts the reference's from transformers' hidden states (" + std::to_string(same) + " / " +
+            std::to_string(total) + ")");
 }
 
 // DSpark (DeepSeek's block drafter, models/drafters/dflash2.h: plain layers, every row of its block a draft, a Markov
@@ -1398,6 +2077,25 @@ void dspark_checks(const std::string& dir, const std::string& backend) {
                                " drafted rounds)");
 }
 
+// A DFlash2 block that drafts its chains with other sequences' in one pass (DFlashBlock::groups: convolutions, a gated
+// selector, rows from 1, a block of 8 or less) has the batch rounds' grouped DFlash rows beside its weights
+// (alloc_batch): the load estimate counts them, so memory()'s weights less the copies trim() can give back are the
+// estimate's weights_bytes.
+void batch_dflash_weights(const Engine& e, const std::string& what) {
+  const auto* api = e.api();
+  flyx_memory_info held{};
+  flyx_load_estimate est{};
+  flyx_device_info di{};
+  flyx_open_options opts{};
+  const bool measured = api->memory && api->estimate_load && api->probe(&di) == 0 &&
+                        api->memory(e.bmodel(), &held) == 0 &&
+                        api->estimate_load(&e.model().desc(), &opts, di.mem_free, di.mem_total, &est) == 0;
+  check(measured && held.weights - held.trimmable == est.weights_bytes,
+        what + ": the estimate holds the open's weights, the batch rounds' DFlash rows among them (" +
+            std::to_string(held.weights - held.trimmable) + " bytes beside " + std::to_string(held.trimmable) +
+            " trimmable, estimated " + std::to_string(est.weights_bytes) + ")");
+}
+
 // A DFlash2 drafter whose block (8) is less than a round's rows: its chains of 15 drafts come from a wider block (the
 // backends' wide block, width + 1 mask rows in one pass), at a fixed width and chosen every round; either way the
 // tokens are plain decoding's.
@@ -1431,22 +2129,24 @@ void wide_block(const std::string& model, const std::string& backend,
 // Wide lookup rounds (the backend option wide=1: up to FLYX_MAX_WIDE_ROWS rows, every row a 16-row round's bits):
 // rounds of 31, 47 and 63 given drafts, plain decoding's own continuation so that every row is accepted, give its
 // tokens; so do drafts that go wrong part way, rejected there.  An NVFP4 model takes the 17..64-row GEMMs, a bf16 one
-// 16 rows at a time.
+// 16 rows at a time.  Greedy, or sampled as `sp` asks (the certified head's sampled rows 16 at a time, each part its
+// own key and certificate).
 // `plain`: the engine whose plain decoding they are held to; `wide`: one with wide rows (wide=1) and lookup rounds.
-void wide_rounds_of(Engine* plain, Engine* wide, const std::vector<int32_t>& prompt, const std::string& what) {
+void wide_rounds_of(Engine* plain, Engine* wide, const std::vector<int32_t>& prompt, const std::string& what,
+                    const SamplingParams& sp = {}) {
   std::vector<size_t> ks;
   for (size_t k = 0; k < wide->lookup_widths().size(); ++k)
     if (wide->lookup_widths()[k] > FLYX_MAX_ROWS - 1) ks.push_back(k);
   check(ks.size() == plan::wide_given_widths().size(), what + ": lookup rounds of 31, 47 and 63 drafts lowered");
   if (ks.empty()) return;
   constexpr int kTokens = 320;
-  Session sp(plain);
-  if (!init_checked(sp)) return;
-  const std::vector<int32_t> ref = gen(sp, prompt, kTokens).tokens;
+  Session sp_ref(plain);
+  if (!init_checked(sp_ref)) return;
+  const std::vector<int32_t> ref = gen(sp_ref, prompt, kTokens, nullptr, sp).tokens;
   Session s(wide);
   if (!init_checked(s)) return;
-  gen(s, prompt, 1);  // the prompt and ref[0], the next round's anchor
-  size_t at = 1;      // ref[at]: the token after the anchor
+  gen(s, prompt, 1, nullptr, sp);  // the prompt and ref[0], the next round's anchor
+  size_t at = 1;                   // ref[at]: the token after the anchor
   bool same = true;
   int rounds = 0, longest = 0, cut = 0;
   for (int i = 0; same; ++i) {
@@ -1460,7 +2160,10 @@ void wide_rounds_of(Engine* plain, Engine* wide, const std::vector<int32_t>& pro
       d[j] = d[j] == 1 ? 2 : 1;
     }
     flyx_gen_params g{};
-    g.top_p = 1.f;
+    g.temperature = sp.temperature;
+    g.top_p = sp.top_p;
+    g.top_k = sp.top_k;
+    g.seed = sp.seed;
     g.drafts = d.data();
     g.n_drafts = w;
     g.drafts_at = static_cast<int32_t>(prompt.size() + at);
@@ -1483,10 +2186,19 @@ void wide_rounds_of(Engine* plain, Engine* wide, const std::vector<int32_t>& pro
             " cut at a wrong draft)");
 }
 
+// Greedy, and sampled from the top 20 (T 0.7, top_p 1, its own seed) against plain decoding on the full head
+// (head_cert=0).
 void wide_rounds(const std::string& model, const std::string& backend, const std::vector<int32_t>& prompt) {
   auto plain = make(model, backend, false);
+  auto full = make(model, backend, false, g_block, false, "head_cert=0");
   auto wide = make(model, backend, true, "none", false, "wide=1", true);  // lookup rounds only
   wide_rounds_of(plain.get(), wide.get(), prompt, "wide rounds");
+  SamplingParams top_k;
+  top_k.temperature = 0.7f;
+  top_k.top_k = 20;
+  top_k.seed = 29;
+  wide_rounds_of(full.get(), wide.get(), prompt,
+                 "wide rounds, sampled from the top 20 (the full head's plain decoding)", top_k);
 }
 
 flyx_graph_stats graph_stats(Engine* e, Session& s);
@@ -2542,7 +3254,7 @@ void drafted_trees(const std::string& model, const std::string& backend, const s
   std::vector<size_t> turns;
   for (size_t i = 0; i < trees->widths().size(); ++i)
     if (trees->round_trees()[i]) turns.push_back(i);
-  // EAGLE-4's trees are of 15 drafts (its chain of 7 and branches; narrower ones its chains price better)
+  // EAGLE-4's trees are of 15 drafts (Model::widest_trees)
   check(turns.size() == (g_block == "eagle4" ? 1 : plan::draft_tree_widths().size()),
         who + " drafts trees of every size it has");
   for (size_t i = 0; i < trees->widths().size(); ++i)  // and its chains
@@ -2605,7 +3317,7 @@ void drafted_trees(const std::string& model, const std::string& backend, const s
   check(static_cast<int>(a.size()) == N && sampled(trees.get(), true) == a,
         "  sampled (T=0.8): trees taking turns == plain for one seed");
   if (g_block != "eagle4" || backend != "cuda") return;
-  // EAGLE-4's trunk is its chain, sampling and with penalties too (each trunk node's child the chain's draft there:
+  // A sampled EAGLE-4 tree's trunk is its chain, with penalties too (each trunk node's child the chain's draft there:
   // mtp_choose's choice from the same candidates, counts and noise): from each of 8 prompts, the first round of a
   // tree of 15 drafts the chain of 7's drafts first.
   size_t chain = trees->widths().size();
@@ -3310,7 +4022,7 @@ void dv_rounds(const json& g, const std::string& model, const std::string& backe
   int emptied = 0, emptied_same = 0;  // trees after a round that slid the canvas past every slot
   FreshSame fresh16, fresh16_second, fresh8, fresh8_second, fresh_host, fresh8_host, fresh_generic;
   int fp8_tokens = 0;
-  bool host_tokens = true, host8_tokens = true;
+  bool host_tokens = true, host8_tokens = true, host8_trees = true;
   int k = 0;
   for (const auto& c : g["cases"]) {
     const auto prompt = c["prompt"].get<std::vector<int32_t>>();
@@ -3481,6 +4193,9 @@ void dv_rounds(const json& g, const std::string& model, const std::string& backe
           const DvFresh fh8 = dv_fresh(dv8_host.get(), prompt, t8_ref, width);
           fresh8_host.add(fh8.first, f8.first);
           fresh8_host.add(fh8.second, f8.second);
+          // start for start, out of step with the e4m3 reference's tokens where the device's run is too
+          for (const auto& [a, b] : {std::pair{&fh8.first, &f8.first}, std::pair{&fh8.second, &f8.second}})
+            host8_trees = host8_trees && a->start == b->start && a->drafts == b->drafts && a->parents == b->parents;
         }
       }
     }
@@ -3570,17 +4285,19 @@ void dv_rounds(const json& g, const std::string& model, const std::string& backe
     check(fresh_generic.samples > 0 && fresh_generic.trees == fresh_generic.samples,
           "DV past 16 slots, the generic regions (fusion=0: the canvas's GEMMs one by one, not grouped): every fresh "
           "tree the fused regions' (" + fresh_generic.str() + ")");
-  check(host8_tokens && fresh8_host.samples > 0 && fresh8_host.trees == fresh8_host.samples,
+  check(host8_tokens && fresh8_host.samples > 0 && host8_trees,
         "DV, FP8 K/V all in host memory (the scales past the device part staged with it): plain decoding's tokens, "
         "and every fresh tree the one drafted with the K/V on the GPU (" + fresh8_host.str() + ")");
-  // The reference rounds what this backend rounds (golden_llama_dv.json), so a canvas of 8 slots leaves float32's order
-  // of sums between them, and a tree that turns on it now and then: the first trees after fresh starts are the
-  // reference's 184 of 184 on both 8-slot files, the second ones 180 and 183 (FP8 K/V 183 and 180, 148 and 156, whose
-  // codes 1/16 apart turn on it more), where coverage left out moves 9 of the beam file's first trees, and a wrong
-  // canvas pass, key map, scale or selector all.  Past 16 slots trees deep in a beam of 8 over 15 depths of a random
-  // canvas turn on sibling values float32 cannot tell apart: the reference in float32 keeps 108 of its 184 first
-  // trees in float64 and 85% of their drafts, this backend 106 and 85% (second 74%; FP8 K/V 84% and 67%), a causal
-  // canvas run as a full one 5% of the drafts, so there the drafts are held, at what float32 leaves less a margin.
+  // The reference rounds what this backend rounds (golden_llama_dv.json: the target's linears' inputs in bf16, binary16
+  // K and V), so a canvas of 8 slots leaves float32's order of sums between them, and the target's rows where float32's
+  // value and float64's round to neighbouring bf16 values, on which a tree turns now and then: the first trees after
+  // fresh starts are the reference's 300 of 322 on the 8-slot beam file (97.7% of the drafts), 157 of 184 beside its
+  // V-LoRA (95.4%), the second ones 282 and 144 (95.3% and 91.9%), where a wrong canvas pass, key map, scale or
+  // selector moves all; held there at what they leave less a margin.  Past 16 slots trees deep in a beam of 8 over 15
+  // depths of a random canvas turn on sibling values float32 cannot tell apart: the reference in float32 keeps 108 of
+  // its 184 first trees in float64 and 85% of their drafts, this backend 106 and 85% (second 74%; FP8 K/V 84% and
+  // 67%), a causal canvas run as a full one 5% of the drafts, so there the drafts are held, at what float32 leaves
+  // less a margin.
   // Trees of 31 drafts over 31 depths turn on such values more: the reference in float32 keeps 55 (beam of 8) and 76
   // (pool of 7 ranks) of its 184 first trees in float64, 73% and 78% of their drafts, and 56% and 58% of the second
   // trees' drafts; this backend 72% and 77%, 54% and 57% (FP8 K/V 72% and 75%, 49% and 54%).  The beam's beside a
@@ -3604,17 +4321,13 @@ void dv_rounds(const json& g, const std::string& model, const std::string& backe
               std::to_string(dp) + "% of the drafts, " + std::to_string(step_pct) + "% in step)");
   };
   check(fresh_ref && fp8_ref, "DV: the reference's fresh starts for " + file);
-  held(fresh16, 98, 99, 70, 65, 100, "DV's first trees after fresh starts are the reference's");
-  held(fresh16_second, 95, 98, 60, 45, 95, "DV's second trees after fresh starts are the reference's");
-  // Beside a V-LoRA (tiny_llama_dv_lora.flyx) the FP8 trees turn on float32's rounding more: the e4m3 reference in
-  // float32 keeps 254 and 217 of the float64 one's 276 first and second trees (97.2% and 92.3% of their drafts; on
-  // tiny_llama_dv.flyx, 182 and 157 of 184), this backend 249 and 192 (96.2% and 86.9%); held there at what float32
-  // leaves less a margin (binary16 K/V as every file: 275 and 267 of 276).
-  const json& header = dv->model_file().header();
-  const bool vlora = header.contains("lora") && !header["lora"].is_null();
-  held(fresh8, vlora ? 85 : 95, vlora ? 94 : 98, 70, 65, 90,
-       "FP8 K/V: DV's first trees after fresh starts are the e4m3 reference's");
-  held(fresh8_second, width >= FLYX_MAX_ROWS ? 50 : vlora ? 60 : 70, 85, 55, 40, 90,
+  held(fresh16, 75, 92, 70, 65, 100, "DV's first trees after fresh starts are the reference's");
+  held(fresh16_second, 65, 87, 60, 45, 95, "DV's second trees after fresh starts are the reference's");
+  // FP8 K/V's codes, 1/16 apart, turn on those rows more: the first trees the e4m3 reference's 207 of 314 on the beam
+  // file (89.3% of the drafts), 121 of 179 beside its V-LoRA (87.2%), the second ones 133 and 62 (76.6% and 68.8%);
+  // held there at what they leave less a margin.
+  held(fresh8, 55, 82, 70, 65, 90, "FP8 K/V: DV's first trees after fresh starts are the e4m3 reference's");
+  held(fresh8_second, width >= FLYX_MAX_ROWS ? 50 : 25, 60, 55, 40, 90,
        "FP8 K/V: DV's second trees after fresh starts are the e4m3 reference's");
   if (reference) {
     // Round for round, a tree that differs once changes the canvas the next rounds slide from, and where it accepts
@@ -4081,11 +4794,15 @@ int plain_only(const json& g, const std::string& model, const std::string& backe
                              a.api()->estimate_load(&a.model().desc(), &opts, di.mem_free, di.mem_total, &est_with) == 0 &&
                              b.api()->estimate_load(&b.model().desc(), &opts, di.mem_free, di.mem_total, &est_without) == 0;
       const uint64_t expected_with = runs ? est_with.weights_bytes : est_with.weights_bytes - dv_tables;
-      check(estimated && est_with.draft_weights_bytes == want + dv_tables && with.weights == expected_with &&
-                without.weights == est_without.weights_bytes && with.weights >= without.weights,
-            "DV's weights on the device: " + std::to_string(with.weights) + " bytes (expected " +
-                std::to_string(expected_with) + ", plain " + std::to_string(without.weights) + ", draft " +
-                std::to_string(est_with.draft_weights_bytes) + " vs " + std::to_string(want + dv_tables) + ")");
+      // memory()'s weights hold the copies trim() can give back (trimmable: the head's W12 and certified copies),
+      // which the estimate leaves out: the DSpine check trims them before it measures.
+      const uint64_t held_with = with.weights - with.trimmable, held_without = without.weights - without.trimmable;
+      check(estimated && est_with.draft_weights_bytes == want + dv_tables && held_with == expected_with &&
+                held_without == est_without.weights_bytes && held_with >= held_without,
+            "DV's weights on the device: " + std::to_string(held_with) + " bytes beside " +
+                std::to_string(with.trimmable) + " trimmable (expected " + std::to_string(expected_with) + ", plain " +
+                std::to_string(held_without) + ", draft " + std::to_string(est_with.draft_weights_bytes) + " vs " +
+                std::to_string(want + dv_tables) + ")");
     }
   }
   int k = 0;
@@ -4211,6 +4928,12 @@ int plain_only(const json& g, const std::string& model, const std::string& backe
         tree_rounds(we.get(), prompt, greedy, "tree rounds of 47 and 63 drafts", {.trees = &wide.plans()});
         tree_rounds(we.get(), prompt, sampled, "tree rounds of 47 and 63 drafts, sampling",
                     {.trees = &wide.plans()});
+        // Sampled from the top 20 (top_p 1): the certified head's sampled rows, 16 at a time, each part its own keys
+        // and certificate.
+        SamplingParams top_k = sampled;
+        top_k.top_k = 20;
+        tree_rounds(we.get(), prompt, top_k, "tree rounds of 47 and 63 drafts, sampling from the top 20",
+                    {.trees = &wide.plans()});
         // A round launched while the one before it is in flight, its drafts behind that round's hidden path.
         tree_rounds(we.get(), prompt, sampled, "tree rounds of 47 and 63 drafts two in flight, sampling",
                     {.trees = &wide.plans(), .two_in_flight = true});
@@ -4233,6 +4956,7 @@ int plain_only(const json& g, const std::string& model, const std::string& backe
   context_end(model, backend, g["cases"][0]["prompt"].get<std::vector<int32_t>>());
   adaptive_stopping(model, backend, g["cases"][0]["prompt"].get<std::vector<int32_t>>());
   if (backend == "cuda") wide_rounds(model, backend, g["cases"][0]["prompt"].get<std::vector<int32_t>>());
+  if (backend == "cuda") certified_sampling(model, backend, g["cases"][0]["prompt"].get<std::vector<int32_t>>());
   return flyx::test::finish("golden_test");
 }
 
@@ -4273,11 +4997,14 @@ int64_t device_held(Engine* e) {
   return mi.process ? int64_t(mi.process) : int64_t(mi.total) - int64_t(mi.free);
 }
 
-// Every lookup round of e on s once (launch and read, greedy), after a round of plan 0, its drafts that round's last
-// token.
-bool looked_up(Engine* e, Session& s) {
+// Every lookup round of e on s once (launch and read, greedy unless sampling is given), after a round of plan 0, its
+// drafts that round's last token.
+bool looked_up(Engine* e, Session& s, const SamplingParams& sampling = {}) {
   flyx_gen_params g{};
-  g.top_p = 1.f;
+  g.temperature = sampling.temperature;
+  g.top_p = sampling.top_p;
+  g.top_k = sampling.top_k;
+  g.seed = sampling.seed;
   flyx_round_result r{};
   if (e->api()->launch(e->round_plan(0), s.seq(), &g) != 0 || e->api()->read(s.seq(), &r) != 0) return false;
   for (size_t k = 0; k < e->lookup_widths().size(); ++k) {
@@ -4292,12 +5019,13 @@ bool looked_up(Engine* e, Session& s) {
 
 // The sessions' round graphs inside what they lease.  Sessions kept alive, each having run every kind of round its
 // engine has (every round plan in turn, drafted trees among them where the K/V are read exactly, every lookup round,
-// the rounds the engine chooses on a text that repeats; sampled, with a penalty, with relaxed acceptance: graphs
-// of other heads, for which a session gives up the ones it ran least lately; rounds of two sessions batched, past the
-// hits that capture their graph, a DV file's warm-ups among them; a DV file's rounds hold its canvas pass as the body
-// of a conditional node, counted by the body's nodes), with the K/V on the GPU and MTP's window (mtp_window=32: its
-// draft steps read the last 32 positions past 256), and with the K/V and every layer's low-bit copy in host memory,
-// across auto's switch:
+// the rounds the engine chooses on a text that repeats; sampled, with a penalty, with relaxed acceptance, and every
+// round plan and lookup round sampled from the top 20 (the certified head's key, candidates and certificate: its
+// largest head, 16 rows at a time in a wide lookup round): graphs of other heads, for which a session gives up the
+// ones it ran least lately; rounds of two sessions batched, past the hits that capture their graph, a DV file's
+// warm-ups among them; a DV file's rounds hold its canvas pass as the body of a conditional node, counted by the
+// body's nodes), with the K/V on the GPU and MTP's window (mtp_window=32: its draft steps read the last 32 positions
+// past 256), and with the K/V and every layer's low-bit copy in host memory, across auto's switch:
 //   * the room what the lease with graphs has more than the lease without (the backend's own figure), and the rounds
 //     the sessions ran without a graph few: one in kWithoutPart at most (a room too tight for the rounds a session
 //     runs, which then gives up graphs it needs again, fails here);
@@ -4328,6 +5056,8 @@ void graph_memory(const std::string& model, const std::string& backend, const st
   penalized = sampled;
   penalized.presence_penalty = 0.5f;
   relaxed.accept_min_p = 0.3f;
+  SamplingParams top_k = sampled;  // runner.cpp's certified(): the certified head's sampled rows
+  top_k.top_k = 20;
   struct Case {
     const char* what;
     int kv_gpu;
@@ -4371,6 +5101,11 @@ void graph_memory(const std::string& model, const std::string& backend, const st
         gen(s, twice, 24, nullptr, sampled);
         gen(s, twice, 24, nullptr, penalized);
         gen(s, twice, 24, nullptr, relaxed);
+        s.rounds().cycle(every);
+        gen(s, prompt, int(2 * every.size()) + 8, nullptr, top_k);
+        s.rounds().cycle({});
+        check(looked_up(e.get(), s, top_k),
+              std::string("graph memory, ") + c.what + ": every lookup round launched, sampled from the top 20");
       }
       for (size_t i = 1; i < kept.size(); i += 2)
         check(batched(e.get(), e->round_plan(0), {kept[i - 1].get(), kept[i].get()}, kBatched),
@@ -4502,6 +5237,422 @@ void graph_switching(const std::string& model, const std::string& backend, const
             " the first time, then " + std::to_string(captured) + "; rounds without a graph then " +
             std::to_string(without) + " (" + std::to_string(last.held >> 10) + " KiB held of " +
             std::to_string(last.room >> 10) + ")");
+}
+
+// Batch graphs captured behind batches still running, as the scheduler runs several sessions' rounds (a batch launched
+// while those before it run, two rounds of a session in flight at most, each read after), and dropped once their last
+// launch has ended or after waiting for it (BatchRounds, drop_batch_graph).  Plain decoding, each session at the end
+// of a prompt of its own.  Three pairs' graphs, each captured its kGraphWarmHits-th (8th) time onto an idle stream
+// (launched and read in turn, none before), are what the batches after them queue behind:
+//   * a pair that comes behind them goes out without a graph, and the next time it comes behind them is captured
+//     (kGraphHitsBehind: 2);
+//   * a pair that comes for the first time behind one that went out without a graph (itself behind them) is captured;
+//   * a session freed once another of its graph's sessions has read the graph's last launch, and one freed while none
+//     has (the batch stream waited for): the others' shares of their graphs given back;
+//   * a ring of sessions, each in two pairs, each pair captured onto an idle stream, past BatchRounds::kMaxGraphs (64)
+//     graphs with the first pairs' two that are left: the graph launched least lately gives way (its next batch goes
+//     out without one), the ring's last still runs from its graph;
+//   * a session's pairs captured their second time behind such batches till its room holds the graphs it ran in its
+//     last kGraphRecent rounds: the rest go out without a graph, and within kGraphRecent batches of the last of them a
+//     pair coming first behind a batch without a graph is not captured (room_after), past them one is;
+//   * every session's ring entries those its rounds alone give it, round after round (numerics.md: R);
+//   * with graphs and without, the device memory the sessions took more with them within the rooms they leased
+//     (graph_memory's bound), and each session's graphs within its room.
+// A process of its own (--device-memory=behind; cuda_device_memory_behind): the driver keeps a destroyed graph's
+// memory for the next ones.
+void graph_behind(const std::string& model, const std::string& backend, const std::vector<int32_t>& prompt) {
+  constexpr int kWarm = 8;                // BatchRounds::kGraphWarmHits
+  constexpr int kSeats = 10, kRing = 66;  // the ring's pairs: past kMaxGraphs (64) with the first pairs' two
+  constexpr int64_t kMiB = 1 << 20, kPiece = 2 * kMiB, kOthers = 2 * kMiB;
+  struct Taken {
+    int64_t device = 0, room = 0;
+  };
+  auto take = [&](bool graphs) {
+    Taken t;
+    auto e = make(model, backend, false, "", false, graphs ? "" : "graphs=0", false, 512, 0);
+    const auto* api = e->api();
+    if (!api->graph_stats) return t;
+    flyx_plan* plan = e->round_plan(0);
+    flyx_gen_params g{};
+    g.top_p = 1.f;
+    const std::string at = std::string("graphs behind batches") + (graphs ? "" : " (graphs off)") + ": ";
+    const int64_t held0 = device_held(e.get());
+    struct Seat {
+      std::unique_ptr<Session> s, alone;   // the session, and the seats' rounds alone (not the ring's)
+      std::vector<flyx_round_result> got;  // its batched rounds' entries, in order
+    };
+    std::vector<Seat> seat(kSeats + kRing);
+    for (int i = 0; i < kSeats + kRing; ++i) {
+      std::vector<int32_t> p = prompt;
+      std::rotate(p.begin(), p.begin() + ptrdiff_t(size_t(i) % p.size()), p.end());
+      for (auto* s : {&seat[size_t(i)].s, i < kSeats ? &seat[size_t(i)].alone : nullptr}) {
+        if (!s) continue;
+        *s = std::make_unique<Session>(e.get());
+        if (!init_checked(**s)) return t;
+        gen(**s, p, 1);  // at the end of its prompt
+        t.room += int64_t(graph_stats(e.get(), **s).room);
+      }
+    }
+    bool ok = true;
+    auto launch = [&](const std::vector<int>& who) {
+      const std::vector<flyx_plan*> plans(who.size(), plan);
+      std::vector<flyx_seq*> seqs;
+      for (int i : who) seqs.push_back(seat[size_t(i)].s->seq());
+      const std::vector<const flyx_gen_params*> gens(who.size(), &g);
+      if (ok && api->launch_batch(plans.data(), seqs.data(), gens.data(), int32_t(seqs.size())) != 0) {
+        std::printf("  %slaunch_batch: %s\n", at.c_str(), api->last_error());
+        ok = false;
+      }
+    };
+    auto read = [&](int i) {
+      flyx_round_result r{};
+      if (ok && api->read(seat[size_t(i)].s->seq(), &r) != 0) {
+        std::printf("  %sread: %s\n", at.c_str(), api->last_error());
+        ok = false;
+      }
+      seat[size_t(i)].got.push_back(r);
+    };
+    auto st = [&](int i) { return graph_stats(e.get(), *seat[size_t(i)].s); };
+    auto still = [&](int i) { return api->ready(seat[size_t(i)].s->seq()) == 0; };  // its oldest round not yet run
+    const uint64_t on = graphs ? 1 : 0;
+
+    // The first pairs, launched and read in turn: each captured its kWarm-th time, none before.
+    const std::vector<int> pair[3] = {{0, 1}, {2, 3}, {4, 5}};
+    bool idle = true;
+    for (const auto& f : pair)
+      for (int k = 1; k <= kWarm; ++k) {
+        const flyx_graph_stats b = st(f[0]);
+        launch(f);
+        read(f[0]);
+        read(f[1]);
+        const flyx_graph_stats a = st(f[0]);
+        const uint64_t now = k == kWarm ? on : 0;
+        idle = idle && a.captured - b.captured == now && a.from_graph - b.from_graph == now;
+      }
+    // Their batches from their graphs, `times` each: what the next batch queues behind.
+    auto ahead = [&](int times) {
+      for (int k = 0; k < times; ++k)
+        for (const auto& f : pair) launch(f);
+    };
+    auto read_ahead = [&](int times) {
+      for (int k = 0; k < times; ++k)
+        for (const auto& f : pair) {
+          read(f[0]);
+          read(f[1]);
+        }
+    };
+    auto read_all = [&](const std::vector<int>& who) {
+      for (int i : who) read(i);
+    };
+
+    // {6, 7} behind them twice: without a graph, then captured.
+    const flyx_graph_stats k0 = st(6);
+    ahead(1);
+    launch({6, 7});
+    read_ahead(1);
+    read_all({6, 7});
+    const flyx_graph_stats k1 = st(6);
+    ahead(1);
+    const bool second_behind = still(5);  // {4, 5}'s batch, the one before it, not yet run as it goes out
+    launch({6, 7});
+    read_ahead(1);
+    read_all({6, 7});
+    const flyx_graph_stats k2 = st(6);
+    const bool second = k1.captured == k0.captured && k1.without_graph == k0.without_graph + 1 &&
+                        k2.captured == k1.captured + on && k2.from_graph == k1.from_graph + on;
+
+    // {8, 9} behind them for the first time (no graph), and {6, 8} for the first time behind it: captured.
+    const flyx_graph_stats e0 = st(9), x0 = st(6);
+    ahead(2);
+    launch({8, 9});
+    const bool first_behind = still(9);  // {8, 9}'s batch, the one before it, not yet run as it goes out
+    launch({6, 8});
+    read_ahead(2);
+    read_all({8, 9, 6, 8});
+    const flyx_graph_stats e1 = st(9), x1 = st(6);
+    const bool first = e1.captured == e0.captured && e1.without_graph == e0.without_graph + 1 &&
+                       x1.captured == x0.captured + on && x1.from_graph == x0.from_graph + on;
+
+    // {6, 8} from its graph, 8's round read, and 6 freed: its graphs ({6, 8}'s, whose last launch 8 has read, and
+    // {6, 7}'s, read by both) dropped, 8's and 7's shares of them given back.
+    launch({6, 8});
+    read(8);
+    const uint64_t held7 = st(7).held, held8 = st(8).held;
+    seat[6].s.reset();
+    const bool freed_read = (st(7).held < held7) == graphs && (st(8).held < held8) == graphs;
+    // {4, 5} from its graph behind {0, 1}'s and {2, 3}'s, and 4 freed before any of them is read: its graph dropped
+    // once the batch stream has run it, 5's share given back.
+    const uint64_t from0 = st(0).from_graph;
+    ahead(1);
+    const uint64_t held5 = st(5).held;
+    seat[4].s.reset();
+    const bool freed_unread = (st(5).held < held5) == graphs;
+    read_all({0, 1, 2, 3, 5});
+    const bool from_graphs = st(0).from_graph == from0 + on;
+
+    // The ring: pair j of seats kSeats + j and kSeats + (j + 1) % kRing, each launched and read in turn kWarm times.
+    for (int j = 0; j < kRing; ++j) {
+      const std::vector<int> ring = {kSeats + j, kSeats + (j + 1) % kRing};
+      for (int k = 0; k < kWarm; ++k) {
+        launch(ring);
+        read_all(ring);
+      }
+    }
+    // {0, 1}, launched least lately, gave way; the ring's last pair still runs from its graph.
+    const int end = kSeats + kRing - 1;
+    const flyx_graph_stats f0 = st(0), r0 = st(end);
+    launch(pair[0]);
+    read_all(pair[0]);
+    launch({end, kSeats});
+    read_all({end, kSeats});
+    const flyx_graph_stats f1 = st(0), r1 = st(end);
+    bool ring = from_graphs && f1.without_graph == f0.without_graph + 1 && r1.from_graph == r0.from_graph + on;
+    for (int j = 0; j < kRing; ++j) ring = ring && st(kSeats + j).captured == 2 * on;
+
+    // Captures that find no room: 9 in pairs with six others, each pair its first time behind three of the ring's
+    // batches from their graphs (no graph), then each its second time behind them (captured), till 9's room holds the
+    // graphs it ran in its last kGraphRecent rounds (they stay): the rest without a graph.  Within kGraphRecent batches
+    // of the last of them, a pair coming first behind one without a graph is not captured; past them one is.
+    const std::vector<int> ring_ahead[3] = {{kSeats + 10, kSeats + 11}, {kSeats + 20, kSeats + 21},
+                                            {kSeats + 30, kSeats + 31}};
+    auto behind_ring = [&](const std::vector<int>& who) {
+      for (const auto& f : ring_ahead) launch(f);
+      launch(who);
+    };
+    auto read_ring = [&](const std::vector<int>& who) {
+      for (const auto& f : ring_ahead) read_all(f);
+      read_all(who);
+    };
+    const int partner[] = {0, 1, 2, 3, 5, 7};  // none of them in a pair with 9 before
+    for (int q : partner) {
+      behind_ring({9, q});
+      read_ring({9, q});
+    }
+    const flyx_graph_stats n0 = st(9);
+    int fit = 0, short_of_room = 0;  // second times captured, and then without a graph
+    for (int q : partner) {
+      const flyx_graph_stats b = st(9);
+      behind_ring({9, q});
+      read_ring({9, q});
+      const flyx_graph_stats a = st(9);
+      fit += a.captured > b.captured && short_of_room == 0;
+      short_of_room += a.captured == b.captured && a.without_graph == b.without_graph + 1;
+    }
+    const flyx_graph_stats y0 = st(5);
+    behind_ring({7, 8});  // their first time: no graph
+    launch({5, 8});       // its first time behind one without a graph, within kGraphRecent batches
+    read_ring({7, 8});
+    read_all({5, 8});
+    const flyx_graph_stats y1 = st(5);
+    for (int k = 0; k < 3; ++k) {  // kGraphRecent batches and more
+      for (const auto& f : ring_ahead) launch(f);
+      for (const auto& f : ring_ahead) read_all(f);
+    }
+    const flyx_graph_stats z0 = st(1);
+    behind_ring({0, 2});
+    launch({1, 3});
+    read_ring({0, 2});
+    read_all({1, 3});
+    const flyx_graph_stats z1 = st(1);
+    const bool roomless = fit > 0 && short_of_room > 0 && fit + short_of_room == int(std::size(partner)) &&
+                          n0.captured + uint64_t(fit) == st(9).captured && y1.captured == y0.captured &&
+                          y1.without_graph == y0.without_graph + 1 && z1.captured == z0.captured + on &&
+                          z1.from_graph == z0.from_graph + on;
+
+    // The seats' ring entries those of their rounds alone.
+    int same = 0, total = 0;
+    for (int i = 0; i < kSeats && ok; ++i)
+      for (const flyx_round_result& y : seat[size_t(i)].got) {
+        flyx_seq* s = seat[size_t(i)].alone->seq();
+        flyx_round_result x{};
+        if (api->launch(plan, s, &g) != 0 || api->read(s, &x) != 0) {
+          std::printf("  %sa round alone: %s\n", at.c_str(), api->last_error());
+          ok = false;
+          break;
+        }
+        ++total;
+        same += x.n_tokens == y.n_tokens && x.n_accepted == y.n_accepted && x.position == y.position &&
+                x.stopped == y.stopped && x.n_drafts == y.n_drafts &&
+                std::equal(x.tokens, x.tokens + x.n_tokens, y.tokens) &&
+                std::equal(x.drafts, x.drafts + x.n_drafts, y.drafts);
+      }
+    bool within = true;
+    int64_t held = 0;
+    for (Seat& s : seat)
+      for (Session* q : {s.s.get(), s.alone.get()})
+        if (q) {
+          const flyx_graph_stats x = graph_stats(e.get(), *q);
+          within = within && x.held <= x.room;
+          held += int64_t(x.held);
+        }
+    t.device = device_held(e.get()) - held0;
+    check(ok && total > 0 && same == total, at + "each session's ring entries those of its rounds alone (" +
+                                                std::to_string(same) + " of " + std::to_string(total) + ")");
+    if (!graphs) return t;
+    check(ok && idle, at + "three pairs launched and read in turn: each captured its 8th time, none before");
+    // Where one fails, whether the batch before it had run before it went out (the device ahead of the host, which
+    // the batches queued before it are there to keep from happening).
+    check(ok && second, at + "a pair behind their graphs' batches goes out without a graph, and the next time is "
+                             "captured" + (second || second_behind ? "" : " (the batch before it had run)"));
+    check(ok && first, at + "a pair coming first behind one without a graph (itself behind them) is captured, that "
+                            "one not" + (first || first_behind ? "" : " (the batch before it had run)"));
+    check(ok && freed_read && freed_unread,
+          at + "a session freed once another has read its graph's last launch, and one freed before any has: the "
+               "others' shares of their graphs given back");
+    check(ok && ring, at + "a ring of " + std::to_string(kRing) + " pairs, each captured, past 64 graphs: the one "
+                           "launched least lately gives way, the ring's last still runs from its graph");
+    check(ok && roomless, at + "a session's pairs captured their second time behind graphs' batches till its room "
+                               "holds those it ran lately (" + std::to_string(fit) + "), the rest without a graph (" +
+                               std::to_string(short_of_room) + "); within 8 batches of the last, a pair coming first "
+                               "behind one without a graph is not captured, past them one is");
+    check(within, at + "each session's graphs within its room (" + std::to_string(held >> 10) + " KiB held of " +
+                      std::to_string(t.room >> 10) + ")");
+    return t;
+  };
+  // Graphs off twice, and then on: the first run takes device memory the driver keeps for the runs after it (an RTX
+  // PRO 6000 Server Edition, driver 620.70: 932 MiB from before its sessions to its end, the second 840; graphs on
+  // measured against the first came out 70 MiB short of it).
+  take(false);
+  const Taken off = take(false), on = take(true);
+  const int64_t graphs = on.device - off.device;
+  check(graphs > 0 && graphs <= on.room + kPiece + kOthers,
+        "graphs behind batches: they took " + std::to_string(graphs >> 10) + " KiB of the device's memory past the "
+            "sessions' arenas (" + std::to_string(off.device >> 10) + " KiB with graphs off), within the " +
+            std::to_string(on.room >> 10) + " KiB of rooms they leased");
+}
+
+// A batch graph dropped on one thread while another thread drives one of its sessions (each session may be driven by a
+// thread of its own; drop_batch_graph reads how far each of the graph's sessions has read its rounds, read_no, and
+// gives their shares back, graph_held).  Plain decoding, each session at the end of a prompt of its own.  Two pairs,
+// each captured its kGraphWarmHits-th (8th) time onto an idle stream; then, two threads at once:
+//   * the first pair's session the graph lists first (its sequences by address, launch_batch's key: the one a drop
+//     reads first) runs rounds alone while the other thread frees its partner, whose seq_free drops the pair's graph;
+//   * the second pair's first-listed session runs rounds alone while the other thread runs its partner's rounds with
+//     kPartners new partners in turn, each captured at its eighth batch, the second pair's graph giving way (make_room:
+//     what its partner ran least lately), so that its next batch goes out without a graph;
+//   * every session's ring entries those its rounds alone give it, round after round (numerics.md: R), every call
+//     succeeding, and each session's graphs within its room.
+// A process of its own (--device-memory=threads; cuda_graphs_threads), as graph_behind.  With the host code built with
+// -fsanitize=thread, ThreadSanitizer reports no data race in it.
+void graph_threads(const std::string& model, const std::string& backend, const std::vector<int32_t>& prompt) {
+  constexpr int kWarm = 8;       // BatchRounds::kGraphWarmHits
+  constexpr int kPartners = 4;   // the second pair's other session's new partners: their shares past its room
+  constexpr int kAtLeast = 64;   // rounds alone on the driving thread, and on while the other works
+  constexpr int kAtMost = 320;   // within make's context of 512
+  auto e = make(model, backend, false, "", false, "", false, 512, 0);
+  const auto* api = e->api();
+  if (!api->graph_stats || !api->launch_batch) return;
+  flyx_plan* plan = e->round_plan(0);
+  flyx_gen_params g{};
+  g.top_p = 1.f;
+  const std::string at = "graphs on two threads: ";
+  auto prompt_of = [&](size_t i) {
+    std::vector<int32_t> p = prompt;
+    std::rotate(p.begin(), p.begin() + ptrdiff_t(i % p.size()), p.end());
+    return p;
+  };
+  // Sessions 0 to 3 the two pairs, 4 on their partners; each its ring entries' tokens past its prompt's first.
+  std::vector<std::unique_ptr<Session>> s(4 + kPartners);
+  std::vector<std::vector<int32_t>> got(s.size());
+  for (size_t i = 0; i < s.size(); ++i) {
+    s[i] = std::make_unique<Session>(e.get());
+    if (!init_checked(*s[i])) return;
+    gen(*s[i], prompt_of(i), 1);  // at the end of its prompt
+  }
+  // A round of each of `who` together (launch_batch), each read after; "" or what failed.
+  auto batch = [&](const std::vector<size_t>& who) -> std::string {
+    const std::vector<flyx_plan*> plans(who.size(), plan);
+    std::vector<flyx_seq*> seqs;
+    for (size_t i : who) seqs.push_back(s[i]->seq());
+    const std::vector<const flyx_gen_params*> gens(who.size(), &g);
+    if (api->launch_batch(plans.data(), seqs.data(), gens.data(), int32_t(seqs.size())) != 0)
+      return std::string("launch_batch: ") + api->last_error();
+    for (size_t i : who) {
+      flyx_round_result r{};
+      if (api->read(s[i]->seq(), &r) != 0) return std::string("read: ") + api->last_error();
+      got[i].insert(got[i].end(), r.tokens, r.tokens + r.n_tokens);
+    }
+    return "";
+  };
+  auto alone_one = [&](size_t i) -> std::string {
+    flyx_round_result r{};
+    if (api->launch(plan, s[i]->seq(), &g) != 0 || api->read(s[i]->seq(), &r) != 0)
+      return std::string("a round alone: ") + api->last_error();
+    got[i].insert(got[i].end(), r.tokens, r.tokens + r.n_tokens);
+    return "";
+  };
+  // The pair's session a drop reads first (the lower address), and its partner.
+  auto first_of = [&](size_t a, size_t b) {
+    return uintptr_t(s[a]->seq()) < uintptr_t(s[b]->seq()) ? std::make_pair(a, b) : std::make_pair(b, a);
+  };
+  const size_t lead0 = first_of(0, 1).first, other0 = first_of(0, 1).second;
+  const size_t lead1 = first_of(2, 3).first, other1 = first_of(2, 3).second;
+  std::string why;
+  bool captured = true;
+  for (const auto& pair : {std::vector<size_t>{lead0, other0}, std::vector<size_t>{lead1, other1}})
+    for (int k = 1; k <= kWarm && why.empty(); ++k) {
+      const flyx_graph_stats b = graph_stats(e.get(), *s[pair[0]]);
+      why = batch(pair);
+      const flyx_graph_stats a = graph_stats(e.get(), *s[pair[0]]);
+      captured = captured && a.captured - b.captured == (k == kWarm ? 1u : 0u);
+    }
+  check(why.empty() && captured, at + "two pairs launched and read in turn, each captured its 8th time (" + why + ")");
+  if (!why.empty()) return;
+  // Rounds alone on session i (kAtLeast, and on while `other` works, kAtMost at most) while `other` runs on a thread of
+  // its own; "" or what failed.
+  auto two_threads = [&](size_t i, const std::function<std::string()>& other) {
+    std::atomic<int> started{0};
+    std::atomic<bool> done{false};
+    std::string mine, theirs;
+    std::thread t([&] {
+      started.fetch_add(1);
+      while (started.load() < 2) {
+      }
+      theirs = other();
+      done = true;
+    });
+    started.fetch_add(1);
+    while (started.load() < 2) {
+    }
+    for (int k = 0; mine.empty() && k < kAtMost && (k < kAtLeast || !done.load()); ++k) mine = alone_one(i);
+    t.join();
+    return mine.empty() ? theirs : mine;
+  };
+  // The first pair's partner freed while its lead runs rounds alone.
+  why = two_threads(lead0, [&] {
+    s[other0].reset();
+    return std::string();
+  });
+  check(why.empty(), at + "a pair's session freed on one thread while the other runs rounds alone (" + why + ")");
+  // The second pair's graph giving way to its other session's batches with new partners, its lead running alone.
+  why = two_threads(lead1, [&] {
+    std::string err;
+    for (size_t x = 4; x < s.size() && err.empty(); ++x)
+      for (int k = 0; k < kWarm && err.empty(); ++k) err = batch({other1, x});
+    return err;
+  });
+  const flyx_graph_stats before = graph_stats(e.get(), *s[lead1]);
+  if (why.empty()) why = batch({lead1, other1});
+  const flyx_graph_stats after = graph_stats(e.get(), *s[lead1]);
+  check(why.empty() && after.without_graph == before.without_graph + 1,
+        at + "a pair's graph giving way on one thread to its other session's new pairs while the first runs rounds "
+             "alone, its next batch without a graph (" + std::to_string(after.without_graph - before.without_graph) +
+             why + ")");
+  // Each session's tokens those of its rounds alone; its graphs within its room.
+  for (size_t i : {lead0, lead1, other1}) {
+    Session ref(e.get());
+    if (!init_checked(ref)) return;
+    gen(ref, prompt_of(i), 1);
+    std::vector<int32_t> want;
+    flyx_round_result r{};
+    while (want.size() < got[i].size() && api->launch(plan, ref.seq(), &g) == 0 && api->read(ref.seq(), &r) == 0)
+      want.insert(want.end(), r.tokens, r.tokens + r.n_tokens);
+    const flyx_graph_stats st = graph_stats(e.get(), *s[i]);
+    check(!got[i].empty() && got[i] == want && st.held <= st.room,
+          at + "session " + std::to_string(i) + "'s " + std::to_string(got[i].size()) + " tokens those of its rounds "
+               "alone (" + first_difference(got[i], want) + "), " + std::to_string(st.held >> 10) + " KiB of graphs "
+               "held of its room's " + std::to_string(st.room >> 10));
+  }
 }
 
 // DV's round graphs: n sessions each having run DV's rounds only (its trees and its warm-up, a graph each) on three
@@ -4655,6 +5806,67 @@ void graph_count_capture(const std::string& model, const std::string& backend, c
             std::to_string(run.device) + " bytes a session of 64 tokens");
 }
 
+// A session's room (graph_stats' room: what seq_bytes counts, a kGraphPoolPart-th more than its graphs may hold, the
+// fourth part here) holds a graph of every round plan, adaptive round and lookup round in the largest head's form,
+// sampled from the top 20 (the certified head's key, candidates and certificate for each 16 rows of a round; wide=1:
+// lookup rounds of 32 to 64 rows among them), and beside them a batch graph's share as large as the largest of them
+// (graphs.cpp's graph_keep), each graph captured once and every round run from one.  The rooms count each plan's
+// greedy graph and room for other heads (kGraphHeadNodes for each 16 rows of the round): a count that left out the
+// parts of a wide round (one head's room for its four of 16 rows) fails here.
+void graph_room_heads(const std::string& model, const std::string& backend, const std::vector<int32_t>& prompt) {
+  auto e = make(model, backend, true, "all", false, "wide=1", true, 512, -1);
+  if (!e->api()->graph_stats) return;
+  const auto* api = e->api();
+  Session s(e.get());
+  if (!init_checked(s)) return;
+  SamplingParams top_k;
+  top_k.temperature = 0.8f;
+  top_k.top_k = 20;
+  top_k.seed = 7;
+  gen(s, prompt, 1, nullptr, top_k);  // the prompt: no round yet
+  flyx_gen_params g{};
+  g.temperature = top_k.temperature;
+  g.top_p = 1.f;
+  g.top_k = top_k.top_k;
+  g.seed = top_k.seed;
+  flyx_graph_stats st = graph_stats(e.get(), s);
+  const uint64_t captured0 = st.captured;
+  uint64_t held = st.held, largest = 0;
+  size_t plans = 0, widest = 0;
+  bool ok = true, grew = true;  // each round's graph held beside the ones before it
+  flyx_round_result r{};
+  auto one = [&](flyx_plan* p, const flyx_gen_params& gp, size_t rows) {
+    ok = ok && api->launch(p, s.seq(), &gp) == 0 && api->read(s.seq(), &r) == 0;
+    if (!ok) return;
+    st = graph_stats(e.get(), s);
+    grew = grew && st.held > held;
+    if (st.held > held) largest = std::max(largest, st.held - held);
+    held = st.held;
+    widest = std::max(widest, rows);
+    ++plans;
+  };
+  for (size_t i = 0; i < e->widths().size(); ++i) one(e->round_plan(i), g, size_t(e->widths()[i]) + 1);
+  for (int d = 0; d < e->model().drafters(); ++d)
+    if (flyx_plan* p = e->adaptive_plan(d)) one(p, g, size_t(e->adaptive_checkpoints()[size_t(d)].back()) + 1);
+  for (size_t k = 0; k < e->lookup_widths().size(); ++k) {
+    const std::vector<int32_t> drafts(size_t(e->lookup_widths()[k]), r.n_tokens > 0 ? r.tokens[r.n_tokens - 1] : 0);
+    flyx_gen_params gl = g;
+    gl.drafts = drafts.data();
+    gl.n_drafts = int32_t(drafts.size());
+    gl.drafts_at = r.position;
+    one(e->lookup_plan(k), gl, drafts.size() + 1);
+  }
+  uint64_t keep = st.room - st.room / 5;  // room = keep + keep / 4
+  while (keep > 0 && keep + keep / 4 > st.room) --keep;
+  while (keep + keep / 4 < st.room) ++keep;
+  auto kib = [](uint64_t b) { return std::to_string(b >> 10) + " KiB"; };
+  check(ok && grew && st.captured - captured0 == plans && st.without_graph == 0 && held + largest <= keep,
+        "graph room, sampled from the top 20: a session's " + std::to_string(plans) + " round plans, adaptive " +
+            "rounds and lookup rounds (up to " + std::to_string(widest) + " rows), each captured once, " + kib(held) +
+            " and a batch share of their largest (" + kib(largest) + ") within the " + kib(keep) +
+            " its graphs may hold (" + std::to_string(int64_t(keep) - int64_t(held + largest)) + " bytes left)");
+}
+
 }  // namespace
 
 // Sessions and engines give their device memory back: what this process holds of the device (device_held: its own
@@ -4690,11 +5902,34 @@ int device_memory(const std::string& model, const std::string& backend, const st
   const int64_t e1 = device_held(plain.get());
   check(e1 <= e0 + slack,
         "an engine loaded and unloaded: device memory back (" + std::to_string((e1 - e0) >> 20) + " MB apart)");
+  {
+    // What the backend keeps for speed given back whole (trim): the certified head's copy and, with rounds of several
+    // sessions of up to 64 rows (wide=1), the batch's head_certify scratch with it; the weights then those of an
+    // engine that certifies no head.
+    auto cert = make(model, backend, false, "none", false, "wide=1");
+    auto whole = make(model, backend, false, "none", false, "wide=1,head_cert=0");
+    flyx_memory_info a{}, b{};
+    const auto* api = cert->api();
+    // Before the trim: the two hold the same weights past what they keep for speed (flyx_memory_info::speed).
+    flyx_memory_info held{}, held_whole{};
+    const bool queried = api->memory(cert->bmodel(), &held) == 0 && api->memory(whole->bmodel(), &held_whole) == 0;
+    check(queried && held.weights - held.speed == held_whole.weights - held_whole.speed,
+          "what is kept for speed counts the certified head and a wide batch's scratch for it: " +
+              std::to_string(held.weights - held.speed) + " bytes of weights past it against " +
+              std::to_string(held_whole.weights - held_whole.speed) + " without a certified head");
+    const bool measured = api->trim && api->trim(cert->bmodel(), UINT64_MAX) > 0 &&
+                          (api->trim(whole->bmodel(), UINT64_MAX), true) && api->memory(cert->bmodel(), &a) == 0 &&
+                          api->memory(whole->bmodel(), &b) == 0;
+    check(measured && a.weights == b.weights && a.speed == 0,
+          "trim gives back the certified head and a wide batch's scratch for it: " + std::to_string(a.weights) +
+              " bytes of weights against " + std::to_string(b.weights) + " without a certified head");
+  }
   graph_memory(model, backend, prompt, "all", 0);
   graph_after_batch(model, backend, prompt);
   graph_switching(model, backend, prompt);
   graph_count_capture(model, backend, prompt, false);
   graph_count_capture(model, backend, prompt, true);
+  graph_room_heads(model, backend, prompt);
   if (g_block == "dspine") {
     flyx_memory_info with{}, without{};
     flyx_load_estimate estimate{}, plain_est{};
@@ -4744,11 +5979,13 @@ int main(int argc, char** argv) {
     args.erase(args.begin() + ptrdiff_t(i));
   }
   const bool memory_mode = memory_checks.empty() || memory_checks == "sessions" || memory_checks == "graphs" ||
-                           memory_checks == "rooms" || memory_checks == "tiers" || memory_checks == "dvgraphs";
+                           memory_checks == "rooms" || memory_checks == "tiers" || memory_checks == "dvgraphs" ||
+                           memory_checks == "behind" || memory_checks == "threads";
   if (args.size() < 3 || !memory_mode) {
     std::fprintf(stderr, "usage: golden_test ASSET_DIR BACKEND [VARIANT [MODEL [LORA_DIR|- [REQUIRED_DRAFTER]]]] "
-                         "[--device-memory[=graphs|rooms|tiers|dvgraphs]] [--copy-ring]  (--device-memory: the device "
-                         "memory checks alone; --copy-ring: the copy ring's at long contexts alone)\n");
+                         "[--device-memory[=graphs|rooms|tiers|dvgraphs|behind|threads]] [--copy-ring]  "
+                         "(--device-memory: the device memory checks alone; --copy-ring: the copy ring's at long "
+                         "contexts alone)\n");
     return 2;
   }
   const std::string& dir = args[1];
@@ -4783,8 +6020,12 @@ int main(int argc, char** argv) {
     if (memory_checks == "sessions") return device_memory(model, backend, prompt);
     // The round graphs alone, on any model given, every drafter it has: the K/V on the GPU (graphs; rooms: without
     // the rooms' bound from above, for a model of smaller graphs), or the K/V and the copies in host memory across
-    // auto's switch (tiers); dvgraphs: a DV file's round graphs, its canvas pass conditional and inline.
+    // auto's switch (tiers); dvgraphs: a DV file's round graphs, its canvas pass conditional and inline; behind: batch
+    // graphs captured behind batches still running, and dropped; threads: batch graphs dropped on one thread while
+    // another drives one of their sessions.
     if (memory_checks == "dvgraphs") graph_dv_rounds(model, backend, prompt);
+    else if (memory_checks == "behind") graph_behind(model, backend, prompt);
+    else if (memory_checks == "threads") graph_threads(model, backend, prompt);
     else graph_memory(model, backend, prompt, "all", memory_checks == "tiers" ? 1 : 0, memory_checks != "rooms");
     return flyx::test::finish("golden_test");
   }
@@ -4877,13 +6118,21 @@ int main(int argc, char** argv) {
     std::printf("       drafts equal to the reference: %d / %d\n", same, total);
     if (backend == "cpu_ref") {
       check(same == total, "drafter matches the reference exactly");
-    } else {  // from exact weights: float32 against float64, so nearly all (the keys each row attends, a window's too)
+    } else {
+      // From exact weights: float32 against float64 on inputs rounded alike, so nearly all (the keys each row attends,
+      // a window's too).  DSpine's 4 in 5: its bridge rounds every layer's rows and codes, normalized in float32 here
+      // and in float64 there, to bf16, where a value the two round to neighbouring bf16 values turns a near tie now
+      // and then, and its walk carries a turned draft on (the tiny drafter's chains of 15: 619 to 684 of 705 agree,
+      // its chains of 7 307 to 323 of 329).  The reference's own drafts move as much when its rows move by about
+      // float32's rounding before each bf16 rounding: by 1e-7 of their value 2699 to 2752 of 2820 stay (chains of 7:
+      // 1280 to 1286 of 1316), by 3e-7 2065 to 2589, where DFlash2's keep 2811 to 2816 and 2605 to 2795.
       Session sx(spec_exact.get());
       init_checked(sx);
       std::vector<flyx_round_result> tx;
       const bool same_tokens = gen(sx, prompt, N, &tx).tokens == want;
       drafts_equal(tx, c["rounds"], &same, &total);
-      check(same_tokens && total > 0 && same * 10 >= total * 9,
+      const bool dspine = g_block == "dspine";
+      check(same_tokens && total > 0 && same * (dspine ? 5 : 10) >= total * (dspine ? 4 : 9),
             block_label() + " from exact weights: the reference's tokens, its drafts " + std::to_string(same) + " / " +
                 std::to_string(total));
       Session s4(spec_nvfp4.get()), s8(spec_q8.get());
@@ -4963,6 +6212,120 @@ int main(int argc, char** argv) {
                    pick, "rounds of several sequences, plain and each drafter");
       batch_rounds(E, {prompt, other, twice}, {pick.back(), pick.back(), pick.back()},
                    "rounds of three sequences, one plan");
+      batch_rounds(E, std::vector<std::vector<int32_t>>(prompts.begin(), prompts.begin() + std::ptrdiff_t(pick.size())),
+                   pick, "rounds of several sequences, plain and each drafter, each its own sampling", -1,
+                   mixed_sampling(pick.size()));
+    }
+    if (k == 1 && backend == "cuda") {
+      // Past 16 rows in all (wide rows, lookup's wide rounds lowered beside them: Engine::batch_rows): three sequences'
+      // widest chains, and twenty sequences' plain rounds and MTP chains (more sequences than 16).
+      auto wide = make(model, backend, true, "all", false, "wide=1", true, 512, -1);
+      Engine* W = wide.get();
+      check(W->batch_rows() > FLYX_MAX_ROWS, "wide=1 beside lookup: rounds of several sequences of " +
+                                                 std::to_string(W->batch_rows()) + " rows");
+      size_t plain_round = W->widths().size(), widest = W->widths().size(), mtp1 = W->widths().size();
+      for (size_t i = 0; i < W->widths().size(); ++i) {
+        if (W->widths()[i] == 0 && W->round_drafters()[i] < 0) plain_round = i;
+        if (W->round_drafters()[i] == 0 && !W->round_trees()[i] && W->widths()[i] + 1 <= FLYX_MAX_ROWS &&
+            (widest == W->widths().size() || W->widths()[i] > W->widths()[widest]))
+          widest = i;
+        if (W->round_name(i) == "mtp 1") mtp1 = i;
+      }
+      auto other = prompt;
+      other[0] = (other[0] + 7) % 300;
+      auto twice = prompt;
+      twice.insert(twice.end(), prompt.begin(), prompt.end());
+      if (widest < W->widths().size() && 3 * (W->widths()[widest] + 1) > FLYX_MAX_ROWS) {
+        const std::string rows = std::to_string(3 * (W->widths()[widest] + 1));
+        batch_rounds(W, {prompt, other, twice}, {widest, widest, widest},
+                     "a round of three sequences of " + rows + " rows");
+        batch_rounds(W, {prompt, other, twice}, {widest, widest, widest},
+                     "a round of three sequences of " + rows + " rows, each its own sampling", -1, mixed_sampling(3));
+      }
+      std::vector<std::vector<int32_t>> many;
+      for (int i = 0; i < 20; ++i) {
+        auto p = prompt;
+        p[0] = (p[0] + 11 * i) % 300;
+        many.push_back(p);
+      }
+      check(plain_round < W->widths().size(), "wide=1 beside lookup: a plain round");
+      if (plain_round < W->widths().size()) {
+        batch_rounds(W, many, std::vector<size_t>(many.size(), plain_round), "a round of twenty sequences, plain");
+        batch_rounds(W, many, std::vector<size_t>(many.size(), plain_round),
+                     "a round of twenty sequences, plain, each its own sampling", -1, mixed_sampling(many.size()));
+      }
+      if (mtp1 < W->widths().size())
+        batch_rounds(W, many, std::vector<size_t>(many.size(), mtp1), "a round of twenty sequences, MTP chains of 1");
+      // Sequences of different widths past 16 rows (the head over all of them at once, each sequence's choice its
+      // own): the widest chain twice, the narrowest, plain decoding; greedy (the certified head), then each its own
+      // sampling (penalties too).  Then the first stopped by its limit three tokens on (its rounds then do nothing
+      // beside the others'): all greedy (the certified head); then the second's and the fourth's first token each
+      // round under a grammar's mask (even ids; the second greedy, the fourth sampled), the third greedy under
+      // Qwen3.5's presence penalty without thinking (1.5, serve's for such a checkpoint): the full head for all.
+      size_t narrow = W->widths().size();
+      for (size_t i = 0; i < W->widths().size(); ++i)
+        if (W->round_drafters()[i] == 0 && !W->round_trees()[i] && W->widths()[i] > 0 &&
+            (narrow == W->widths().size() || W->widths()[i] < W->widths()[narrow]))
+          narrow = i;
+      if (widest < W->widths().size() && narrow < W->widths().size() && plain_round < W->widths().size() &&
+          2 * (W->widths()[widest] + 1) + W->widths()[narrow] + 2 > FLYX_MAX_ROWS) {
+        const std::vector<std::vector<int32_t>> four = {prompt, other, twice, many[3]};
+        const std::vector<size_t> mix = {widest, narrow, plain_round, widest};
+        const std::string what = "a round of four sequences of different widths, " +
+                                 std::to_string(2 * (W->widths()[widest] + 1) + W->widths()[narrow] + 2) + " rows";
+        batch_rounds(W, four, mix, what);
+        batch_rounds(W, four, mix, what + ", each its own sampling", -1, mixed_sampling(4));
+        std::vector<flyx_gen_params> own(4);
+        for (flyx_gen_params& g : own) g.top_p = 1.f;
+        own[0].limit = static_cast<int32_t>(prompt.size()) + 3;  // its position at the end of its prompt, plus 3
+        batch_rounds(W, four, mix, what + ", the first stopped", -1, own);
+        const std::vector<uint32_t> even(size_t(W->model().desc().vocab + 31) / 32, 0x55555555u);
+        own[1].mask = own[3].mask = even.data();
+        own[2].presence_penalty = 1.5f;
+        own[3].temperature = 1.f;
+        own[3].top_p = 0.9f;
+        own[3].top_k = 20;
+        own[3].seed = 29;
+        batch_rounds(W, four, mix, what + ", the first stopped, grammar masks, a penalty", -1, own);
+      }
+      // The first drafter's chains of 1, 3, 5 and 7 drafts beside a plain round, 31 rows, each sequence its own
+      // sampling (one Qwen3.5's without thinking, as serve resolves it for such a checkpoint: T 0.7, top-p 0.8, top-k
+      // 20, presence 1.5), one under a grammar's mask, one stopping at its limit within the rounds: what a server's
+      // rounds of several sessions hold (each session's GDN mixer and attention, and the sampling of those that sample,
+      // in one launch for them all, seq_batch).
+      std::vector<size_t> chains;
+      for (int want : {1, 3, 5, 7})
+        for (size_t i = 0; i < W->widths().size(); ++i)
+          if (W->round_drafters()[i] == 0 && !W->round_trees()[i] && W->widths()[i] == want) {
+            chains.push_back(i);
+            break;
+          }
+      if (chains.size() == 4 && plain_round < W->widths().size()) {
+        const std::vector<size_t> plan_of = {chains[0], chains[1], chains[2], chains[3], chains[1], plain_round,
+                                             chains[2]};
+        const std::vector<std::vector<int32_t>> seven(many.begin(), many.begin() + std::ptrdiff_t(plan_of.size()));
+        std::vector<flyx_gen_params> own = mixed_sampling(plan_of.size());
+        std::vector<uint32_t> mask(size_t(W->model().desc().vocab + 31) / 32, 0);
+        for (int v = 0; v < W->model().desc().vocab; v += 3) mask[size_t(v) / 32] |= 1u << (v % 32);
+        own[1].top_p = 0.8f;  // T 0.7: mixed_sampling's
+        own[1].top_k = 20;
+        own[1].presence_penalty = 1.5f;
+        own[4].mask = mask.data();
+        own[6].limit = int32_t(seven[6].size()) + 9;
+        batch_rounds(W, seven, plan_of, "chains of 1, 3, 5 and 7 drafts and a plain round, 31 rows, each its own "
+                     "sampling (one Qwen3.5's without thinking), a mask, a stop", -1, own);
+      }
+      // Without lookup rounds (--no-lookup) the same rows: the backend's wide rounds say them, not the lookup rounds
+      // lowered (Plans::batch_rows); three sequences' widest chains past 16 rows again.
+      auto bare = make(model, backend, true, "all", false, "wide=1", false, 512, -1);
+      Engine* B = bare.get();
+      check(B->lookup_widths().empty() && B->batch_rows() == W->batch_rows() && B->widths() == W->widths() &&
+                B->round_drafters() == W->round_drafters(),
+            "wide=1 without lookup: rounds of several sequences of " + std::to_string(B->batch_rows()) + " rows");
+      if (widest < B->widths().size() && 3 * (B->widths()[widest] + 1) > FLYX_MAX_ROWS)
+        batch_rounds(B, {prompt, other, twice}, {widest, widest, widest},
+                     "a round of three sequences of " + std::to_string(3 * (B->widths()[widest] + 1)) +
+                         " rows without lookup rounds");
     }
     if (k == 1 && backend == "cuda") {  // tree rounds (the reference backend has none)
       SamplingParams greedy, sampled, penalized;
@@ -5626,9 +6989,12 @@ int main(int argc, char** argv) {
   context_end(model, backend, g["cases"][0]["prompt"].get<std::vector<int32_t>>());
   adaptive_stopping(model, backend, g["cases"][0]["prompt"].get<std::vector<int32_t>>());
   if (backend == "cuda") wide_rounds(model, backend, g["cases"][0]["prompt"].get<std::vector<int32_t>>());
+  if (backend == "cuda") certified_sampling(model, backend, g["cases"][0]["prompt"].get<std::vector<int32_t>>());
   if (backend == "cuda") mid_pass_checkpoint(model, backend, g["cases"][0]["prompt"].get<std::vector<int32_t>>());
   if (backend == "cuda") snapshot_lag(model, backend, g["cases"][0]["prompt"].get<std::vector<int32_t>>());
+  if (backend == "cuda") prefill_told_once(model, backend, g["cases"][0]["prompt"].get<std::vector<int32_t>>());
   rewind_prefill_rewind(model, backend, g["cases"][0]["prompt"].get<std::vector<int32_t>>());
+  pending_folds(model, backend, g["cases"][0]["prompt"].get<std::vector<int32_t>>());
   if (variant.empty()) {
     dspark_checks(dir, backend);
     dspine_qwen3_checks(dir, backend);
@@ -5642,6 +7008,7 @@ int main(int argc, char** argv) {
       auto block7 = make(dir + "/tiny_block7.flyx", backend, true, "dflash2", false, "", false, 512, kWidth);
       batch_rounds(block7.get(), {prompts[0], prompts[1]}, {0, 0}, "batched DFlash2 chains of 7 on a block of 7",
                    kWidth);
+      batch_dflash_weights(*block7, "DFlash2 of a block of 7");
     }
   }
   return flyx::test::finish("golden_test");

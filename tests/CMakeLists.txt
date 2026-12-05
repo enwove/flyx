@@ -223,6 +223,7 @@ flyx_add_unit_test(qwen35_format_test models/formats/qwen35_test.cpp)
 flyx_add_unit_test(grammar_test models/formats/grammar_test.cpp)
 flyx_add_unit_test(xgrammar_local_changes_test third_party/xgrammar/local_changes_test.cpp flyx_xgrammar)
 flyx_add_unit_test(telemetry_test core/exec/telemetry_test.cpp)
+flyx_add_unit_test(batch_clock_test core/exec/batch_clock_test.cpp)
 flyx_add_unit_test(cgroup_memory_test core/os/cgroup_memory_test.cpp)
 flyx_add_unit_test(snapshot_store_test core/session/store_test.cpp)
 flyx_add_unit_test(parked_edit_test core/session/parked_edit_test.cpp)
@@ -391,6 +392,8 @@ flyx_add_unit_test(session_budget_test core/session/budget_test.cpp flyx-test-ho
 add_dependencies(session_budget_test flyx-cpu_ref)
 flyx_add_unit_test(generation_test core/exec/generation_test.cpp flyx-test-host-kv)
 add_dependencies(generation_test flyx-cpu_ref)
+flyx_add_unit_test(prefill_passes_test core/exec/prefill_passes_test.cpp flyx-test-host-kv)
+add_dependencies(prefill_passes_test flyx-cpu_ref)
 flyx_add_unit_test(elastic_load_test core/exec/elastic_load_test.cpp flyx-test-host-kv)
 add_dependencies(elastic_load_test flyx-cpu_ref)
 # Its main runner is one function whose blocks MSVC gives each its own stack slots (about 870 KB, an Engine in
@@ -400,6 +403,8 @@ if(MSVC)
 endif()
 flyx_add_unit_test(speed_copies_test core/exec/speed_copies_test.cpp flyx-test-host-kv)
 add_dependencies(speed_copies_test flyx-cpu_ref)
+flyx_add_unit_test(batch_timings_test core/exec/batch_timings_test.cpp flyx-test-host-kv)
+add_dependencies(batch_timings_test flyx-cpu_ref)
 flyx_add_unit_test(plans_test core/plan/plans_test.cpp)
 flyx_add_unit_test(scheduler_test core/exec/scheduler_test.cpp flyx-test-host-kv)
 # A model switch in flyx serve's host: the server's model host and model sources over the tiny model.
@@ -444,10 +449,10 @@ add_test(NAME gguf_qwen2_none COMMAND tokenizer_test ${ASSETS}/qwen2_none.gguf $
 add_test(NAME gguf_cpu_ref COMMAND gguf_e2e_test ${ASSETS} cpu_ref)
 flyx_add_golden_test(golden_cpu_ref_qwen3_gguf ARGS cpu_ref qwen3 ${ASSETS}/tiny_qwen3_gguf.gguf FIXTURES gguf_assets)
 # The tiny Qwen3.5 of GGUF (each head's gate rows after its q rows, value heads tiled) with a PEFT LoRA adapter in
-# Hugging Face's layout beside it (--lora), against transformers with it merged.
+# Hugging Face's layout beside it (--lora), against transformers with it beside its linears.
 flyx_add_golden_test(golden_cpu_ref_qwen35_gguf_lora ARGS cpu_ref qwen35_lora ${ASSETS}/tiny_gguf.gguf
                      ${ASSETS}/peft_qwen35 FIXTURES gguf_assets)
-# The same GGUF file with a PEFT LoRA adapter beside it (--lora), against transformers with it merged.
+# The same GGUF file with a PEFT LoRA adapter beside it (--lora), against transformers with it beside its linears.
 flyx_add_golden_test(golden_cpu_ref_qwen3_gguf_lora ARGS cpu_ref qwen3_lora ${ASSETS}/tiny_qwen3_gguf.gguf
                      ${ASSETS}/peft_qwen3 FIXTURES gguf_assets)
 set_tests_properties(gguf_reader flyx_pack ggml_blocks gguf_models dflash2_models gguf_qwen2_nfc gguf_qwen2_none gguf_cpu_ref
@@ -581,6 +586,9 @@ add_test(NAME lookup_memory COMMAND lookup_memory_test)
 add_test(NAME round_costs_plausible COMMAND calibrate_test)
 # Round costs learned from the rounds read, and the controller choosing by them at the context (no model).
 add_test(NAME round_costs_learned COMMAND round_costs_test)
+# The scheduler's clock for batches of several sessions: what each took from its start to its first result read, a
+# batch read in part counted once, and when the thread looks without sleeping (no model).
+add_test(NAME batch_clock COMMAND batch_clock_test)
 # A reply's thinking counted, and closed by the format's marker once the budget is spent (no model).
 add_test(NAME thinking_budget COMMAND thinking_budget_test)
 # The memory budget: a context the caller did not ask for shrinks to what fits (no model, no GPU).
@@ -705,6 +713,12 @@ add_test(NAME scheduler_session_budget COMMAND scheduler_test ${ASSETS}/tiny.fly
 add_test(NAME scheduler_prewarmed_history COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref history)
 add_test(NAME scheduler_device_failure COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref device-failure)
 add_test(NAME scheduler_seq_refused COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref seq-refused)
+# A batch member whose submission fails after another's round went out, a round of its own unread: its read reports
+# the failure after that round, before the rounds launched since, and its request ends there.
+add_test(NAME scheduler_member_failure COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref member-failure)
+# Rounds of several sessions as each session's alone: none past a request's max_new_tokens, and a reply's opening
+# round masked where its grammar allows one token there.
+add_test(NAME scheduler_batch_limits COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref batch-limits)
 # Raw prompts of different clients (the same text, or one extending another's) each run to their own end; a shared
 # conversation id replaces.
 flyx_register_test(scheduler_raw_clients scheduler_test ${ASSETS}/tiny.flyx cpu_ref raw-clients)
@@ -713,11 +727,20 @@ add_test(NAME scheduler_reassigned_prewarm COMMAND scheduler_test ${ASSETS}/tiny
 add_test(NAME scheduler_repeated_prewarm COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref repeated-prewarm)
 add_test(NAME scheduler_marked_system COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref marked-system)
 add_test(NAME scheduler_session_keys COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref session-keys)
+# A request that starts while others' rounds are in flight at their limit: each of its rounds goes out in the same
+# launch_rounds pass as both of theirs, none alone or while theirs are held.
+add_test(NAME scheduler_newcomer COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref newcomer)
+# A request whose prompt's last pass is on the device while others are in their rounds: theirs go out a batch at a
+# time meanwhile (not through its passes before the last, nor through a prewarm's), and its first round in the next
+# batch once its first token is read.
+add_test(NAME scheduler_newcomer_hold COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref newcomer-hold)
 add_test(NAME session_host_budget COMMAND session_budget_test ${ASSETS}/tiny.flyx)
 # A model switch loads the new model once the old one is closed, not once nobody holds it: the last request lets go
 # of it on its own thread while the backend's close is held up there, and the backend holds one model at a time.
 flyx_register_test(model_host model_host_test ${ASSETS}/tiny.flyx)
 add_test(NAME generation_edges COMMAND generation_test ${ASSETS}/tiny.flyx)
+# Prefill passes by the backend's rows within --prefill-chunk: every row the bits of passes of --prefill-chunk.
+add_test(NAME prefill_passes COMMAND prefill_passes_test ${ASSETS}/tiny.flyx)
 flyx_register_test(elastic_load elastic_load_test ${ASSETS}/tiny.flyx)
 # Per-request plans on the tiny Inkling-2 MoE model (core/exec/request_plans.cpp): a long request moves to fewer experts
 # and its K/V on the GPU, a follow-up stays, the tokens are the load's plan's.
@@ -732,6 +755,9 @@ add_test(NAME qsa_load_plans COMMAND elastic_load_test --qsa ${qwen4exp_assets}/
 set_tests_properties(qsa_load_plans PROPERTIES FIXTURES_REQUIRED qwen4exp_models)
 # The K/V of the context asked for before the copies the backend keeps only for speed (flyx_memory_info::speed).
 flyx_register_test(speed_copies speed_copies_test ${ASSETS}/tiny.flyx)
+# The rounds of several sessions a load times: once, after its memory plan, on the load it keeps, as many as the plan
+# seats at once.
+flyx_register_test(batch_timings batch_timings_test ${ASSETS}/tiny.flyx)
 # The C API: a chat request with the file's template, and with the one the load options give.
 add_test(NAME capi COMMAND capi_test ${ASSETS}/tiny.flyx cpu_ref)
 flyx_add_py_test(python_binding ${CMAKE_CURRENT_SOURCE_DIR}/python/flyx/binding_test.py
@@ -748,14 +774,15 @@ flyx_add_golden_test(golden_cpu_ref_nvfp4 ARGS cpu_ref nvfp4)
 # A second architecture (Qwen3) through models/, against transformers: no backend knows it by name.
 flyx_add_golden_test(golden_cpu_ref_qwen3 ARGS cpu_ref qwen3)
 # The tiny Qwen3 with a LoRA adapter as Hugging Face PEFT saves one (--lora: on some linears of some layers, float32),
-# against transformers with it merged.
+# against transformers with it beside its linears.
 flyx_add_golden_test(golden_cpu_ref_qwen3_lora ARGS cpu_ref qwen3_lora ${ASSETS}/tiny_qwen3.flyx ${ASSETS}/peft_qwen3)
 # The tiny Qwen3.5 (gated attention, gated delta nets, its drafters) with a PEFT LoRA adapter on attention, GDN and
-# MLP linears (--lora), against transformers with it merged; drafting must give the same tokens.
+# MLP linears (--lora), against transformers with it beside its linears; drafting must give the same tokens.
 flyx_add_golden_test(golden_cpu_ref_qwen35_lora ARGS cpu_ref qwen35_lora ${ASSETS}/tiny.flyx ${ASSETS}/peft_qwen35)
 # Llama's attention without q/k norms (MiniCPM5's layers), against transformers.
 flyx_add_golden_test(golden_cpu_ref_llama ARGS cpu_ref llama)
-# The tiny Llama with a V-LoRA of its own (the target's adapters, ABI 43) against transformers with it merged.
+# The tiny Llama with a V-LoRA of its own (the target's adapters, ABI 43) against transformers with it beside its
+# linears.
 flyx_add_golden_test(golden_cpu_ref_llama_lora ARGS cpu_ref llama_lora)
 # GDN heads of 128: the CUDA prefill takes the chunked recurrence.
 flyx_add_golden_test(golden_cpu_ref_gdn128 ARGS cpu_ref gdn128)
@@ -785,14 +812,17 @@ flyx_add_golden_test(golden_cpu_ref_qwen3_dflash ARGS cpu_ref qwen3 ${ASSETS}/ti
 
 set_tests_properties(tokenizer tokenizer_minicpm5 chat chat_qwen35 reply_grammars request reply_text
                      scheduler_cpu_ref scheduler_queue scheduler_prewarmed_history scheduler_raw_clients
+                     scheduler_batch_limits
                      scheduler_interrupted_prewarm scheduler_session_budget scheduler_mixed_capacity
                      scheduler_reassigned_prewarm scheduler_repeated_prewarm scheduler_marked_system scheduler_session_keys
-                     scheduler_device_failure scheduler_seq_refused
-                     session_host_budget generation_edges elastic_load speed_copies capi
+                     scheduler_device_failure scheduler_seq_refused scheduler_member_failure
+                     scheduler_newcomer scheduler_newcomer_hold
+                     session_host_budget generation_edges elastic_load speed_copies batch_timings capi
+                     prefill_passes
                      model_host
                      llama_models PROPERTIES FIXTURES_REQUIRED assets)
-# Its section 14 packs a file from the GGUF assets.
-set_tests_properties(elastic_load PROPERTIES FIXTURES_REQUIRED "assets;gguf_assets")
+# elastic_load's section 14 and batch_timings pack a file from the GGUF assets.
+set_tests_properties(elastic_load batch_timings PROPERTIES FIXTURES_REQUIRED "assets;gguf_assets")
 
 # The tests that need the GPU (label gpu): the ones below, and those above that take the CUDA backend too.
 get_property(flyx_cpu_tests DIRECTORY PROPERTY TESTS)
@@ -813,6 +843,11 @@ if(TARGET flyx-cuda)
   # The page-locked room is the smaller of DXGI's lend and the machine's remaining commit: a session the commit room
   # cannot hold is short of it, so the load places a shorter context instead of reserving one the driver refuses.
   flyx_register_test(cuda_pinned_commit_bound cuda_loader_test pinned-commit)
+  # Refused prefill slabs give the device its memory back, measured by the device's free memory, the whole GPU's: a
+  # process of its own that runs alone (RUN_SERIAL), not beside the other GPU tests.
+  flyx_register_test(cuda_loader_device_memory cuda_loader_test device-memory)
+  set_tests_properties(cuda_loader_device_memory PROPERTIES RUN_SERIAL TRUE)
+  set_property(TEST cuda_loader_device_memory APPEND PROPERTY LABELS gpu_serial)
   # Draft-only experts' description (no device): the weights chosen, their views' sizes, their blocks.
   add_executable(draft_experts_test backends/cuda/draft_experts_test.cpp)
   target_link_libraries(draft_experts_test PRIVATE flyx_cuda_host flyx_core)
@@ -842,6 +877,11 @@ if(TARGET flyx-cuda)
   flyx_register_test(cuda_expert_probe_refused cuda_loader_test probe-refused)
   # The probe refused once for want of host memory: probed again at the next call (a process of its own).
   flyx_register_test(cuda_expert_probe_retry cuda_loader_test probe-retry)
+  # The regions' fused producers under Launch::parts3 and Launch::parts2 (a model with hyper-connections, or one with
+  # routed experts and none): the generic ones' every byte.
+  add_executable(cuda_layers_test backends/cuda/regions/layers_test.cpp ${CMAKE_SOURCE_DIR}/backends/cuda/backend.cpp)
+  target_link_libraries(cuda_layers_test PRIVATE flyx_cuda_host flyx_core)
+  flyx_register_test(cuda_layers cuda_layers_test)
   flyx_register_test(elastic_load_cuda elastic_load_test ${ASSETS}/tiny.flyx cuda)
   set_tests_properties(elastic_load_cuda PROPERTIES FIXTURES_REQUIRED "assets;gguf_assets")
   # The low-bit copies AUTO's switch prices against what CUDA sessions of the tiny Qwen3.5, Inkling-2 and Qwen4Exp take.
@@ -865,6 +905,12 @@ if(TARGET flyx-cuda)
                      ${qwen4exp_assets}/qwen4exp_parent.gguf
                      ${qwen4exp_assets}/qwen4exp_wide.gguf@8)
   set_tests_properties(runtime_estimate_cuda PROPERTIES FIXTURES_REQUIRED "assets;inkling2_models;qwen4exp_models")
+  # EAGLE-4's context of a prefill pass left out where no draft reads it (prefill_reads): every position's drafts.
+  # Passes of the backend's rows (option prefill_rows) against passes of --prefill-chunk, bit for bit (the chunked
+  # GDN recurrence's alignment of 32, and 1); none of its own beside adapters.
+  flyx_register_test(prefill_passes_cuda prefill_passes_test ${ASSETS}/tiny.flyx cuda
+                     ${ASSETS}/tiny_eagle4_window.flyx ${ASSETS}/tiny_gdn128.flyx ${ASSETS}/peft_qwen35)
+  set_tests_properties(prefill_passes_cuda PROPERTIES FIXTURES_REQUIRED assets)
 
   # Packed block weights against the float64 backend on the same files; the generic regions too.  Programmatic
   # dependent launch (each kernel starts while the one before finishes) on and off: the same tokens.  Whatever the
@@ -917,6 +963,12 @@ if(TARGET flyx-cuda)
   add_test(NAME cuda_ops COMMAND cuda_op_test)
   add_dependencies(inkling2_test flyx-cuda)
   flyx_register_test(inkling2_cuda inkling2_test ${CMAKE_BINARY_DIR}/inkling2_assets/cuda cuda)
+  # The shared prefill buffers resized in place give the device its memory back, measured by the device's free
+  # memory, the whole GPU's: a process of its own that runs alone (RUN_SERIAL), not beside the other GPU tests.
+  flyx_register_test(inkling2_cuda_device_memory inkling2_test ${CMAKE_BINARY_DIR}/inkling2_assets/cuda_device_memory
+                     cuda --device-memory)
+  set_tests_properties(inkling2_cuda_device_memory PROPERTIES RUN_SERIAL TRUE)
+  set_property(TEST inkling2_cuda_device_memory APPEND PROPERTY LABELS gpu_serial)
 
   add_test(NAME scheduler_cuda COMMAND scheduler_test ${ASSETS}/tiny.flyx cuda)
   set_tests_properties(scheduler_cuda PROPERTIES FIXTURES_REQUIRED assets)
@@ -960,9 +1012,9 @@ if(TARGET flyx-cuda)
   # The tiny Llama's NVFP4 copy, held to its own plain decoding: tree rounds past 16 rows on gemm_fp4_rows.
   flyx_add_golden_test(golden_cuda_llama_nvfp4 ARGS cuda llama_nvfp4)
   flyx_add_golden_test(golden_cuda_llama_nvfp4_unfused ARGS cuda llama_nvfp4 ENV FLYX_BACKEND_OPTIONS=fusion=0)
-  # A V-LoRA (the target's own adapters, ABI 43) on every pass: against transformers with it merged, with the generic
-  # regions (gate 2) and the verify rows' attention on tensor cores; tree rounds of 31 to 63 drafts give plain
-  # decoding's tokens (gate 4); beside NVFP4 linears, held to its own plain decoding.
+  # A V-LoRA (the target's own adapters, ABI 43) on every pass: against transformers with it beside its linears, with
+  # the generic regions (gate 2) and the verify rows' attention on tensor cores; tree rounds of 31 to 63 drafts give
+  # plain decoding's tokens (gate 4); beside NVFP4 linears, held to its own plain decoding.
   flyx_add_golden_test(golden_cuda_llama_lora ARGS cuda llama_lora)
   flyx_add_golden_test(golden_cuda_llama_lora_unfused ARGS cuda llama_lora ENV FLYX_BACKEND_OPTIONS=fusion=0)
   flyx_add_golden_test(golden_cuda_llama_lora_rows_mma ARGS cuda llama_lora
@@ -1012,6 +1064,14 @@ if(TARGET flyx-cuda)
   # The sessions' round graphs inside what they lease with the K/V and the low-bit copies in host
   # memory, across auto's switch: a process of its own (the driver keeps the graphs' memory of the one before).
   flyx_add_golden_test(cuda_device_memory_tiers ARGS cuda --device-memory=tiers SERIAL)
+  # Batch graphs captured behind batches still running (two batches in flight, as the scheduler keeps them) and
+  # dropped, the batches' rows those of each round alone, the graphs inside the rooms: a process of its own too.
+  flyx_add_golden_test(cuda_device_memory_behind ARGS cuda --device-memory=behind SERIAL)
+  # Batch graphs dropped on one thread while another thread drives one of their sessions (a session freed, a graph
+  # giving way to another pair's): every session's rounds those it runs alone, its graphs inside its room.  Built with
+  # ThreadSanitizer (the tsan presets), a data race it reports ends the run, which fails the test.
+  flyx_add_golden_test(cuda_graphs_threads ARGS cuda --device-memory=threads
+                       ENV "TSAN_OPTIONS=halt_on_error=1:exitcode=66")
   # tree_bench times every width and shape from the same context, the prompt prefilled again before each timing: it
   # exits 1 when a timing's first round starts elsewhere (every one after the first did, each where the last ended).
   add_test(NAME tree_bench_context COMMAND tree_bench ${ASSETS}/tiny_llama.flyx --ctx-at 40 --widths 1,3,7 --rounds 4)
@@ -1071,7 +1131,8 @@ if(TARGET flyx-cuda)
   set_property(TEST gguf_cuda_unfused gguf_cuda_pdl gguf_cuda_no_pdl APPEND PROPERTY LABELS golden)
   set_property(TEST tree_bench_context APPEND PROPERTY LABELS tools)
   set_property(TEST cuda_ops golden_cuda_pdl golden_cuda_qwen3 golden_cuda_qwen3_unfused golden_cuda_llama
-                    golden_cuda_llama_nvfp4 golden_cuda_quant_q4_k inkling2_cuda cuda_loader elastic_load_cuda vision
-                    residual_decision cuda_cpu_profile_identity APPEND PROPERTY LABELS smoke)
+                    golden_cuda_llama_nvfp4 golden_cuda_quant_q4_k inkling2_cuda inkling2_cuda_device_memory cuda_loader
+                    cuda_loader_device_memory elastic_load_cuda vision residual_decision cuda_cpu_profile_identity
+                    APPEND PROPERTY LABELS smoke)
 endif()
 flyx_finish_test_labels()

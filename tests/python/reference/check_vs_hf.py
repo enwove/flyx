@@ -30,7 +30,7 @@ def main():
     from transformers import AutoModelForCausalLM
     dt = getattr(torch, a.dtype)
     hf = AutoModelForCausalLM.from_pretrained(a.hf_dir, dtype=dt).to(a.device).eval()
-    target, _, header, _ = load(a.model, dtype=dt, device=a.device)
+    target, _, header, _ = load(a.model, dtype=dt, device=a.device, bf16_inputs=False)  # transformers' arithmetic
     V = header["config"]["vocab"]
     g = torch.Generator().manual_seed(7)
     ids = torch.randint(0, min(V, 600), (a.tokens,), generator=g)

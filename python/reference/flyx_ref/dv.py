@@ -35,9 +35,10 @@ The first round after the prefill drafts T MASKs under the anchor (a star; the c
 commits the anchor alone.  ``Dv.generate`` follows bifill-dv's evalgen.py mode DV (FAST_STEP's _tree_post) round for
 round, computed in the dtype asked for (float64 for the tiny models' golden drafts, float32 for MiniCPM5 on a CPU,
 bfloat16 like bifill's engine); ties everywhere go to the lower index (torch.topk on a GPU leaves them open).  With
-``kv_round`` and ``canvas_round`` it rounds what flyx's CUDA backend rounds, the rest in its dtype: the K and V the
-attention reads (binary16 caches, or e4m3 ones with a scale per position and head), and the inputs of the canvas's
-linears and head (bf16: its prefill GEMMs, a canvas of more than 16 slots).
+``kv_round``, ``target_round`` and ``canvas_round`` it rounds what flyx's CUDA backend rounds, the rest in its dtype:
+the K and V the attention reads (binary16 caches, or e4m3 ones with a scale per position and head), the inputs of the
+target's linears on its rows (bf16: its bf16 GEMMs, where K % 32 == 0) and those of the canvas's linears and head
+(bf16: a canvas of more than 16 slots).
 
 Weights use the canonical names of python/convert (``target.*``) plus ``dv.L{l}.{q,k,v,o,gate,up,down}.lora_{a,b}``,
 ``dv.L{l}.ln1c``, ``dv.L{l}.ln2c``, ``dv.fnormc``, ``dv.mask_emb``, ``dv.res_in`` [2D, D], ``dv.res_out`` [D, D]
@@ -410,13 +411,14 @@ def round_kv(x, kv_round):
 
 class Dv:
     """A Llama target with DV drafting.  W: canonical weights (target.*, dv.*); dtype of the computation.
-    kv_round: what the attention reads of K and V (round_kv); canvas_round: the dtype the canvas's linears and head
-    take their inputs in (None: as they are)."""
+    kv_round: what the attention reads of K and V (round_kv); target_round: the dtype the target's linears of K % 32
+    == 0 take their inputs in on its rows; canvas_round: the dtype the canvas's linears and head take theirs in (None:
+    as they are)."""
 
     def __init__(self, cfg: LlamaConfig, W: dict, dv: DvConfig, dtype=torch.float64, kv_round=None,
-                 canvas_round=None):
+                 canvas_round=None, target_round=None):
         self.cfg, self.dv, self.dtype = cfg, dv, dtype
-        self.kv_round, self.canvas_round = kv_round, canvas_round
+        self.kv_round, self.canvas_round, self.target_round = kv_round, canvas_round, target_round
         self.W = {k: v.to(dtype) for k, v in W.items() if not k.startswith("dv.sel.")}
         self.embed = self.W["target.embed"]
         self.head = self.W.get("target.lm_head", self.embed)
@@ -432,11 +434,14 @@ class Dv:
         """A canvas linear's input, as canvas_round rounds it."""
         return x if self.canvas_round is None else x.to(self.canvas_round).to(x.dtype)
 
+    def _target_in(self, x, w):
+        """A target linear's input on the target's rows, as target_round rounds it (w's K % 32 == 0)."""
+        return x if self.target_round is None or w.shape[1] % 32 else x.to(self.target_round).to(x.dtype)
+
     # -- one pass of rows: [0, n_v) the target's, [n_v, R) the canvas's -----------------------------------------------
     def _lin(self, h, n_v, l, blk, name):
         w = self.W[f"target.L{l}.{blk}.{name}"]
-        y = F.linear(h, w)
-        parts = [y[:n_v], y[n_v:]]
+        parts = [F.linear(self._target_in(h[:n_v], w), w), F.linear(self._canvas_in(h[n_v:]), w)]
         a = self.W.get(f"target.L{l}.{blk}.{name}.lora_a")
         if a is not None and n_v:  # u = scale (A x) first, as the engine forms it (bifill-dv's scale 1: A x itself)
             u = F.linear(h[:n_v], a)
@@ -444,8 +449,6 @@ class Dv:
             parts[0] = parts[0] + F.linear(u, self.W[f"target.L{l}.{blk}.{name}.lora_b"])
         if n_v < h.shape[0]:
             hc = self._canvas_in(h[n_v:])
-            if self.canvas_round is not None:
-                parts[1] = F.linear(hc, w)
             parts[1] = parts[1] + F.linear(self._canvas_in(F.linear(hc, self.W[f"dv.L{l}.{name}.lora_a"])),
                                            self.W[f"dv.L{l}.{name}.lora_b"])
         return torch.cat(parts)

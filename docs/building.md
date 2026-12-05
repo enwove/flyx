@@ -26,6 +26,7 @@ Defined in [CMakePresets.json](../CMakePresets.json).
 | `dev` | Linux / WSL2 | `~/flyx-build` | Release + tests, auto-detects local GPU arch (`nvidia-smi`; falls back to `sm_120`), keeps tuning candidates & lineinfo |
 | `debug` | Linux / WSL2 | `~/flyx-build-debug` | `RelWithDebInfo` (line info) + tests |
 | `cpu` | Linux / WSL2 | `~/flyx-build-cpu` | CPU-only (`cpu_ref` float64 backend) + tests |
+| `tsan` | Linux | `~/flyx-build-tsan` | ThreadSanitizer on the host C++ code (the CUDA files not); its build preset makes `golden_test` and the CUDA backend, for `ctest --preset tsan` ([testing.md](testing.md), section 2) |
 | `dev-windows` | Windows (MSVC) | `%USERPROFILE%\flyx-build` | Release + tests, local GPU arch |
 | `cpu-windows` | Windows (MSVC) | `%USERPROFILE%\flyx-build-cpu` | CPU-only + tests |
 | `release-linux` | Linux / WSL2 | `~/flyx-build-release` | Static runtime, multi-arch (`sm_80,89,90,100,120` + `compute_120` PTX), compressed fatbins, pruned candidates |

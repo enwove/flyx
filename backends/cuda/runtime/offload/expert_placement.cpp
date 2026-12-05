@@ -200,8 +200,8 @@ HybridPool* OffloadRuntime::hybrid() const { return mapped_ ? mapped_->hybrid() 
 
 bool OffloadRuntime::has_hybrid_down() const { return mapped_ && mapped_->has_hybrid_down(); }
 
-void OffloadRuntime::hybrid_wake(bool hands_off) const {
-  if (auto* pool = hybrid()) pool->wake(hands_off);
+void OffloadRuntime::hybrid_wake(bool hands_off, bool launch) const {
+  if (auto* pool = hybrid()) pool->wake(hands_off, launch);
 }
 
 bool OffloadRuntime::request_boundary(int begin, cudaStream_t stream) {
@@ -219,10 +219,6 @@ int OffloadRuntime::set_expert_residency(flyx_bmodel* m, int experts, flyx_resid
 
 void OffloadRuntime::take_cold_error(const flyx_seq* sequence) {
   if (cold_ && cold_->driver) cold_->driver->take_error(sequence);
-}
-
-bool OffloadRuntime::cold_error_pending(const flyx_seq* sequence) {
-  return cold_ && cold_->driver && cold_->driver->has_error(sequence);
 }
 
 void OffloadRuntime::reset_cold_driver(const flyx_seq* sequence) {

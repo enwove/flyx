@@ -1,10 +1,16 @@
 # Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-# Tuning table for NVIDIA RTX PRO 6000 Blackwell Server Edition, written by `cuda_bench tune gemm 6144x4096 4096x4096
-# 24576x4096 4096x12288` (GB/s of weights streamed in brackets): Qwen3-8B's bf16 GEMMs as the engine runs them
-# (q|k|v, attention out, mlp gate|up, mlp down), every other shape and family the RTX 5090's.
-# 2026-11-25, RTX PRO 6000 Blackwell Server Edition 96 GB, 600 W, driver 620.70.06, CUDA 13.4.
-# Verified on Qwen3-8B (BF16) with DSpine at 15 drafts (docs/benchmarks.md section 3, the same answers): GSM8K 617.6 to
-# 642.6 tok/s, HumanEval 490.8 to 505.0 against the RTX 5090's table.
+# Tuning table for NVIDIA RTX PRO 6000 Blackwell Server Edition (GB/s of weights streamed in brackets), its bf16
+# GEMMs on bf16 inputs, written on a Modal RTX PRO 6000 Blackwell Server Edition (driver 620.70.06), 2026-11-28, by
+# `cuda_bench tune gemm 6144x4096 4096x4096 24576x4096 4096x12288` (Qwen3-8B's q|k|v, attention out, mlp gate|up, mlp
+# down), `cuda_bench tune gemm 34816x5120 5120x17408 16480x5120 14336x5120 5120x6144 15360x10240 5120x5120 32768x5120
+# 5120x16384 5120x15360` (Qwen3.8-27B's and its EAGLE-4 drafter's, the Workstation Edition table's shapes) and
+# `cuda_bench tune rows 34816x5120 5120x17408 16480x5120 14336x5120 5120x6144` (the 27B's GEMMs of 17..64 rows in
+# rounds of several sessions and wide lookup rounds: bf16_rows, which the Workstation Edition's table inherits,
+# 2026-11-29, and this GPU's own bf16_fold, 2026-11-30; its head's, the three-part kernels of its W12 and bf16
+# copies, from `cuda_bench head`, GB/s of the copy's bytes); every other shape and family the RTX 5090's but the
+# prefill GEMMs' (its own prefill_tc rules, below).
+# Verified on Qwen3-8B (BF16) with DSpine at 15 drafts: docs/benchmarks.md section 3's Qwen3-8B table (GSM8K 768.2
+# tok/s, HumanEval 611.5, MT-Bench 285.3, every answer plain decoding's).
 sku = "rtxpro6000"
 devices = ["NVIDIA RTX PRO 6000 Blackwell Server Edition"]
 inherit = "rtx5090"
@@ -18,15 +24,20 @@ inherit = "rtx5090"
 # 428.3 from the page's start; at 7 drafts 412.5 and 412.5.  The L40S, H100 and A100 ran these shapes as fast or
 # faster from the page's start as from 2 to 96 KiB on (their tables say none).
 nvfp4_planes_kib = 192
+# wide=auto's wide rounds (rounds of several sessions up to 64 rows, wide lookup rounds) for bf16 projections too, where
+# 24 GB stay free past the weights: Qwen3.8-27B BF16 with EAGLE-4, eight requests at a time at T = 0 (flyx serve
+# --sessions 8, docs/benchmarks.md section 3's requests; 2026-12-03, driver 620.70.06, two rounds in one container):
+# 627.0 and 629.1 tok/s with them, 324.2 and 320.7 with wide=0 (batches of 16 rows), every reply the same.  What they
+# cost each session and the model in memory: docs/server.md's `wide`.
+wide_bf16 = true
 
 [[gemm]]  # qwen3-8b attention q|k|v
 format = "bf16"
 n = 6144
 k = 4096
 rules = [
-  { rows = [1, 4], nt = 1, warps = 16, unroll = 8 },  # r1 1402 r4 1354
-  { rows = [5, 8], nt = 1, warps = 16, unroll = 16 },  # r8 1251
-  { rows = [9, 16], nt = 2, warps = 16, unroll = 8 },  # r16 1100
+  { rows = [1, 8], nt = 1, warps = 16, unroll = 8 },  # r1 1416 r4 1416 r8 1416
+  { rows = [9, 16], nt = 1, warps = 16, unroll = 4 },  # r16 1354
 ]
 
 [[gemm]]  # qwen3-8b attention out
@@ -34,8 +45,7 @@ format = "bf16"
 n = 4096
 k = 4096
 rules = [
-  { rows = [1, 1], nt = 1, warps = 16, unroll = 16 },  # r1 1340
-  { rows = [2, 16], nt = 4, warps = 16, unroll = 4 },  # r4 1306 r8 1295 r16 1255
+  { rows = [1, 16], nt = 1, warps = 16, unroll = 8 },  # r1 1360 r4 1360 r8 1348 r16 1327
 ]
 
 [[gemm]]  # qwen3-8b mlp gate|up
@@ -43,9 +53,9 @@ format = "bf16"
 n = 24576
 k = 4096
 rules = [
-  { rows = [1, 4], nt = 1, warps = 16, unroll = 4 },  # r1 1505 r4 1420
-  { rows = [5, 8], nt = 4, warps = 16, unroll = 4 },  # r8 1391
-  { rows = [9, 16], nt = 2, warps = 16, unroll = 8 },  # r16 1372
+  { rows = [1, 1], nt = 1, warps = 16, unroll = 4 },  # r1 1507
+  { rows = [2, 8], nt = 1, warps = 16, unroll = 8 },  # r4 1499 r8 1486
+  { rows = [9, 16], nt = 1, warps = 16, unroll = 16 },  # r16 1447
 ]
 
 [[gemm]]  # qwen3-8b mlp down
@@ -53,8 +63,280 @@ format = "bf16"
 n = 4096
 k = 12288
 rules = [
-  { rows = [1, 1], nt = 1, warps = 16, unroll = 8 },  # r1 1032
-  { rows = [2, 4], nt = 2, warps = 16, unroll = 8 },  # r4 1023
-  { rows = [5, 8], nt = 1, warps = 16, unroll = 16 },  # r8 1040
-  { rows = [9, 16], nt = 4, warps = 16, unroll = 4 },  # r16 1008
+  { rows = [1, 1], nt = 1, warps = 16, unroll = 8 },  # r1 1431
+  { rows = [2, 4], nt = 1, warps = 16, unroll = 4 },  # r4 1419
+  { rows = [5, 8], nt = 1, warps = 16, unroll = 8 },  # r8 1394
+  { rows = [9, 16], nt = 4, warps = 4, unroll = 4, split = 4 },  # r16 1334
+]
+
+[[gemm]]  # qwen3.8-27b / its eagle4 drafter, bf16 34816x5120
+format = "bf16"
+n = 34816
+k = 5120
+rules = [
+  { rows = [1, 4], nt = 1, warps = 16, unroll = 8 },  # r1 1520 r4 1510
+  { rows = [5, 16], nt = 1, warps = 16, unroll = 4 },  # r8 1492 r16 1425
+]
+
+[[gemm]]  # qwen3.8-27b / its eagle4 drafter, bf16 5120x17408
+format = "bf16"
+n = 5120
+k = 17408
+rules = [
+  { rows = [1, 1], nt = 1, warps = 16, unroll = 16 },  # r1 1410
+  { rows = [2, 4], nt = 1, warps = 16, unroll = 8 },  # r4 1396
+  { rows = [5, 16], nt = 4, warps = 4, unroll = 4, split = 4 },  # r8 1359 r16 1365
+]
+
+[[gemm]]  # qwen3.8-27b / its eagle4 drafter, bf16 16480x5120
+format = "bf16"
+n = 16480
+k = 5120
+rules = [
+  { rows = [1, 1], nt = 1, warps = 16, unroll = 4 },  # r1 1495
+  { rows = [2, 4], nt = 1, warps = 16, unroll = 16 },  # r4 1489
+  { rows = [5, 8], nt = 1, warps = 16, unroll = 8 },  # r8 1467
+  { rows = [9, 16], nt = 1, warps = 16, unroll = 16 },  # r16 1403
+]
+
+[[gemm]]  # qwen3.8-27b / its eagle4 drafter, bf16 14336x5120
+format = "bf16"
+n = 14336
+k = 5120
+rules = [
+  { rows = [1, 1], nt = 1, warps = 16, unroll = 8 },  # r1 1478
+  { rows = [2, 4], nt = 1, warps = 16, unroll = 16 },  # r4 1472
+  { rows = [5, 8], nt = 1, warps = 16, unroll = 8 },  # r8 1451
+  { rows = [9, 16], nt = 1, warps = 16, unroll = 16 },  # r16 1393
+]
+
+[[gemm]]  # qwen3.8-27b / its eagle4 drafter, bf16 5120x6144
+format = "bf16"
+n = 5120
+k = 6144
+rules = [
+  { rows = [1, 4], nt = 1, warps = 8, unroll = 8 },  # r1 1393 r4 1362
+  { rows = [5, 8], nt = 1, warps = 16, unroll = 16 },  # r8 1307
+  { rows = [9, 16], nt = 4, warps = 4, unroll = 4, split = 4 },  # r16 1288
+]
+
+[[gemm]]  # qwen3.8-27b / its eagle4 drafter, bf16 15360x10240
+format = "bf16"
+n = 15360
+k = 10240
+rules = [
+  { rows = [1, 1], nt = 1, warps = 16, unroll = 4 },  # r1 1496
+  { rows = [2, 4], nt = 1, warps = 16, unroll = 8 },  # r4 1491
+  { rows = [5, 8], nt = 1, warps = 16, unroll = 16 },  # r8 1459
+  { rows = [9, 16], nt = 1, warps = 16, unroll = 8 },  # r16 1336
+]
+
+[[gemm]]  # qwen3.8-27b / its eagle4 drafter, bf16 5120x5120
+format = "bf16"
+n = 5120
+k = 5120
+rules = [
+  { rows = [1, 1], nt = 1, warps = 8, unroll = 8 },  # r1 1388
+  { rows = [2, 4], nt = 1, warps = 16, unroll = 8 },  # r4 1359
+  { rows = [5, 8], nt = 1, warps = 16, unroll = 4 },  # r8 1326
+  { rows = [9, 16], nt = 4, warps = 4, unroll = 4, split = 4 },  # r16 1290
+]
+
+[[gemm]]  # qwen3.8-27b / its eagle4 drafter, bf16 32768x5120
+format = "bf16"
+n = 32768
+k = 5120
+rules = [
+  { rows = [1, 1], nt = 1, warps = 16, unroll = 8 },  # r1 1516
+  { rows = [2, 16], nt = 1, warps = 16, unroll = 4 },  # r4 1510 r8 1493 r16 1428
+]
+
+[[gemm]]  # qwen3.8-27b / its eagle4 drafter, bf16 5120x16384
+format = "bf16"
+n = 5120
+k = 16384
+rules = [
+  { rows = [1, 1], nt = 1, warps = 16, unroll = 8 },  # r1 1434
+  { rows = [2, 8], nt = 2, warps = 16, unroll = 8 },  # r4 1426 r8 1416
+  { rows = [9, 16], nt = 2, warps = 8, unroll = 8 },  # r16 1394
+]
+
+[[gemm]]  # qwen3.8-27b / its eagle4 drafter, bf16 5120x15360
+format = "bf16"
+n = 5120
+k = 15360
+rules = [
+  { rows = [1, 1], nt = 1, warps = 16, unroll = 16 },  # r1 1416
+  { rows = [2, 4], nt = 1, warps = 16, unroll = 4 },  # r4 1395
+  { rows = [5, 16], nt = 4, warps = 4, unroll = 4, split = 4 },  # r8 1361 r16 1361
+]
+
+[[gemm]]  # qwen3.8-27b gate|up, 17..64 rows
+format = "bf16_rows"
+n = 34816
+k = 5120
+rules = [
+  { rows = [17, 32], nt = 2, chunks = 16, unroll = 8 },  # r32 1396 (255.4 us)
+  { rows = [33, 64], nt = 4, chunks = 16, unroll = 2 },  # r48 1359 (262.2 us) r64 1316 (270.8 us)
+]
+
+[[gemm]]  # qwen3.8-27b mlp down, 17..64 rows
+format = "bf16_rows"
+n = 5120
+k = 17408
+rules = [
+  { rows = [17, 32], nt = 2, chunks = 16, unroll = 8 },  # r32 1374 (129.7 us)
+  { rows = [33, 48], nt = 2, chunks = 16, unroll = 4 },  # r48 1277 (139.6 us)
+  { rows = [49, 64], nt = 4, chunks = 16, unroll = 2 },  # r64 1262 (141.2 us)
+]
+
+[[gemm]]  # qwen3.8-27b GDN in, 17..64 rows
+format = "bf16_rows"
+n = 16480
+k = 5120
+rules = [
+  { rows = [17, 32], nt = 4, chunks = 16, unroll = 4 },  # r32 1326 (127.3 us)
+  { rows = [33, 64], nt = 4, chunks = 16, unroll = 2 },  # r48 1299 (129.9 us) r64 1240 (136.1 us)
+]
+
+[[gemm]]  # qwen3.8-27b attention q|k|v|gate, 17..64 rows
+format = "bf16_rows"
+n = 14336
+k = 5120
+rules = [
+  { rows = [17, 32], nt = 2, chunks = 16, unroll = 8 },  # r32 1336 (109.9 us)
+  { rows = [33, 48], nt = 2, chunks = 16, unroll = 4 },  # r48 1277 (115.0 us)
+  { rows = [49, 64], nt = 4, chunks = 16, unroll = 2 },  # r64 1182 (124.2 us)
+]
+
+[[gemm]]  # qwen3.8-27b GDN and attention out, 17..64 rows
+format = "bf16_rows"
+n = 5120
+k = 6144
+rules = [
+  { rows = [17, 32], nt = 2, chunks = 16, unroll = 8 },  # r32 1269 (49.6 us)
+  { rows = [33, 64], nt = 4, chunks = 16, unroll = 2 },  # r48 1217 (51.7 us) r64 1179 (53.4 us)
+]
+
+# A round's GEMMs of 17..64 rows on k_gemm_skinny_fold (bf16_fold, this GPU's alone; the rtxpro6000ws table, which
+# inherits this one, keeps k_gemm_skinny_mt on the bf16_rows rules above): `cuda_bench tune rows 34816x5120 5120x17408
+# 16480x5120 14336x5120 5120x6144` (2026-11-30), each kernel alone on the bf16 rows staged once, as a round's fused
+# producers leave them, a launch the dependent of the one before (its first wave asking L2 for its first step's weights
+# as that one ends): GB/s (us; k_gemm_skinny_mt's fastest GB/s at those rows).  The down and out GEMMs load cs
+# (`cuda_bench mt`, us at 32 and 64 rows against the same blocks loading nc: down 118.4 and 120.2 against 123.0 and
+# 124.2, out 42.3 and 43.6 against 43.8 and 44.5; their wave's blocks end closer together, for no reason known).
+[[gemm]]  # qwen3.8-27b gate|up, 17..64 rows on k_gemm_skinny_fold
+format = "bf16_fold"
+n = 34816
+k = 5120
+rules = [
+  { rows = [17, 32], warps = 8, tiles = 2, group = 4 },  # r32 1507 (236.6 us; 1407)
+  { rows = [33, 64], warps = 8, tiles = 4, group = 2 },  # r48 1495 (238.5 us; 1375) r64 1486 (239.9; 1341)
+]
+
+[[gemm]]  # qwen3.8-27b mlp down, 17..64 rows on k_gemm_skinny_fold
+format = "bf16_fold"
+n = 5120
+k = 17408
+rules = [
+  { rows = [17, 32], warps = 8, tiles = 1, group = 4, load = "cs" },  # r32 1539 (115.8 us; 1419)
+  # r48 1526 (116.8 us; 1321) r64 1519 (117.3; 1330)
+  { rows = [33, 64], warps = 7, tiles = 2, group = 4, load = "cs" },
+]
+
+[[gemm]]  # qwen3.8-27b GDN in, 17..64 rows on k_gemm_skinny_fold
+format = "bf16_fold"
+n = 16480
+k = 5120
+rules = [
+  # r32 1532 (110.2 us; 1363) r48 1475 (114.4; 1326) r64 1460 (115.6; 1277)
+  { rows = [17, 64], warps = 11, tiles = 2, group = 4 },
+]
+
+[[gemm]]  # qwen3.8-27b attention q|k|v|gate, 17..64 rows on k_gemm_skinny_fold
+format = "bf16_fold"
+n = 14336
+k = 5120
+rules = [
+  # r32 1512 (97.1 us; 1364) r48 1464 (100.2; 1301) r64 1453 (101.1; 1206)
+  { rows = [17, 64], warps = 10, tiles = 2, group = 4 },
+]
+
+[[gemm]]  # qwen3.8-27b GDN and attention out, 17..64 rows on k_gemm_skinny_fold
+format = "bf16_fold"
+n = 5120
+k = 6144
+rules = [
+  { rows = [17, 32], warps = 8, tiles = 1, group = 4, load = "cs" },  # r32 1482 (42.5 us; 1316)
+  # r48 1452 (43.3 us; 1262) r64 1439 (43.7; 1212)
+  { rows = [33, 64], warps = 7, tiles = 2, group = 4, load = "cs" },
+]
+
+# The head's: GB/s of its bf16 copy on k_gemm_skinny3_mt and of its W12 copy on k_gemm_w12_mt (`cuda_bench head`), in
+# brackets in the configuration of the defaults' rule (nt 2, unroll 4).
+[[gemm]]  # qwen3.8-27b head, 17..64 rows (a batch's: its copies' three-part kernels, gemm_w12_rows, gemm_skinny3_rows)
+format = "bf16_rows"
+n = 248320
+k = 5120
+rules = [
+  { rows = [17, 32], nt = 4, chunks = 16, unroll = 4 },  # r32 1456 (1310); W12 1245 (917)
+  { rows = [33, 64], nt = 4, chunks = 16, unroll = 2 },  # r48 1368 r64 1126 (957 753); W12 966 714 (689 556)
+]
+
+# Qwen3.8-27B's prefill attention over its binary16 cache (24 query heads over 4 KV heads, head dim 256) on
+# k_flash_gqa32 at every row count (its 32-key softmax decides the bits, so a pass's rows never choose it), ms a layer
+# against k_flash_gqa: `cuda_bench tune flash_gqa` 176.3 against 250.9 (65,536 tokens in 4096-row passes), 15.9
+# against 20.8 (16,384 in 1024 rows), 27.2 against 37.2 (in 256); `cuda_bench flash 24 4 200000 4096` 1610.1 against
+# 2307.4 (3968-row passes 1480.8 against 2387.7).
+[[flash_gqa]]
+fp8 = false
+nh = 24
+nkv = 4
+hd = 256
+kernel = "gqa32"
+
+# Qwen3.8-27B's prefill passes (24 query heads over 4 KV heads at head dim 256, binary16 cache, bf16 projections) in
+# 3968 rows where passes of up to 3968..4096 are asked (every row the bits of passes of --prefill-chunk): the four
+# 200,000-token chat prompts of bench/prompts/make_long_chat_prompts.py reach their first token after 50.5 s against
+# 52.5 in passes of 4096 rows (flyx serve with EAGLE-4, the same build and container, --backend-opt prefill_rows=3968
+# against none), the replies the same.  Those are the rule's own run's (driver 620.70.06), not the run of
+# docs/benchmarks.md section 3's 200,000-token table, whose first token comes after 52.2 s in these passes.
+[[prefill_rows]]
+nh = 24
+nkv = 4
+hd = 256
+fp8 = false
+weights = "bf16"
+most = [3968, 4096]
+rows = 3968
+
+[rules]
+# bf16x2: the 1..16-row GEMMs on two bf16 parts (gemm_skinny2, a model's with routed experts), from `cuda_bench parts`
+# on Inkling-2-Mini BF16's attention GEMMs (6528x2304 1024x2304 2304x3072 32x2304 24x2304) and a one-stream Qwen4
+# MoE's of hidden size 2048 (9216x2048 2048x4096 1024x2048 2048x512), 2026-12-03, us a call summed over the nine:
+# 9 to 16 rows 12.2% less than on the bf16 rules' configuration (nt 2, unroll 4), 1 to 8 rows the same.
+bf16x2 = [{ rows = [1, 16], nt = 1, warps = 16, unroll = 16 }]
+# Prefill GEMMs with bf16 weights, from `cuda_bench tc` at 17..1024 rows (2026-11-29, TFLOPS) on Qwen3.8-27B's shapes
+# (34816x5120 5120x17408 16480x5120 14336x5120 5120x6144), its EAGLE-4 drafter's (15360x10240 5120x5120 32768x5120
+# 5120x16384 5120x15360), Qwen3-8B's (6144x4096 4096x4096 24576x4096 4096x12288) and Qwen3.5-4B's (10240x2560
+# 12352x2560 18432x2560 2560x9216 2560x4096), in order: 64 x 32 of 6 stages up to 192 rows where the GEMM's 64 x 128
+# tiles fill less than half the SMs (5120x17408 at 128 rows 111 against the TMA configuration's 87); past 128 rows
+# 64 x 64 of 4 stages where they fill less than all of them, its own tiles one wave (6144x4096 at 129..192 rows
+# 119-160 against 95-140); the TMA configuration (sm_120a) wherever its walk launches blocks on 0.4 of the SMs or more
+# (24576x4096 at 24 and 128 rows 32 and 157 against 64 x 32's 25 and 104, 10240x2560 at 128 rows 136 against 107,
+# 6144x4096 at 256 rows 185 against 157); else 64 x 64 of 4 where the 64 x 128 tiles fill less than all the SMs
+# (6144x4096 at 128 rows 116 against 99).  Where the TMA configuration does not run, past those, from the same command
+# on the 27B's and its drafter's shapes (2026-11-28): 64 x 32 of 6 stages up to 160 rows, 64 x 64 of 4 up to 384,
+# 128 x 128 beyond (217-330 against the defaults' 174-279 at 512-2048 rows).  NVFP4 weights: the defaults'.
+prefill_tc = [
+  { format = "bf16", rows = [1, 192], sm_tiles_below = 0.5, bm = 64, bn = 32, wn = 2, stages = 6 },
+  { format = "bf16", rows = [129, 2147483647], sm_tiles_below = 1, bm = 64, bn = 64, wn = 4, stages = 4 },
+  { format = "bf16", pipe = "tma", sm_blocks_from = 0.4, bm = 256, bn = 128, wn = 2, stages = 4 },
+  { format = "bf16", sm_tiles_below = 1, bm = 64, bn = 64, wn = 4, stages = 4 },
+  { format = "bf16", rows = [1, 160], bm = 64, bn = 32, wn = 2, stages = 6 },
+  { format = "bf16", rows = [161, 384], bm = 64, bn = 64, wn = 4, stages = 4 },
+  { format = "bf16", bm = 128, bn = 128, wn = 4, stages = 3 },
+  { format = "nvfp4", sm_tiles_below = 0.5, bm = 64, bn = 32, wn = 2, stages = 2 },
+  { format = "nvfp4", sm_tiles_below = 6, bm = 64, bn = 64, wn = 4, stages = 2 },
+  { format = "nvfp4", bm = 64, bn = 128, wn = 4, stages = 2 },
 ]

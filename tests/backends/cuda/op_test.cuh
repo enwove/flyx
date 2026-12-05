@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "backends/cuda/kernels/common/device.cuh"
+#include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/kernels.cuh"
 #include "ops/ops.h"
 
@@ -163,6 +164,28 @@ inline void expect(const std::string& what, const Vec& got, const Vec& want, dou
   if (!ok) ++g_fail;
 }
 
+// Two device buffers byte for byte (memcmp): what a launch for several sequences and their launches of their own leave.
+inline bool same_bytes(const void* a, const void* b, size_t bytes) {
+  CK(cudaDeviceSynchronize());
+  std::vector<unsigned char> x(bytes), y(bytes);
+  CK(cudaMemcpy(x.data(), a, bytes, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(y.data(), b, bytes, cudaMemcpyDeviceToHost));
+  return std::memcmp(x.data(), y.data(), bytes) == 0;
+}
+inline void expect_same(const std::string& what, bool same) {
+  std::printf("  %-4s %-48s\n", same ? "ok" : "FAIL", what.c_str());
+  if (!same) ++g_fail;
+}
+// Whether the bf16 rows `got` [rows][K] on the device are rows_to_bf16's of the float32 rows x [rows][ldx] byte for
+// byte: the rows a generic GEMM stages for itself, which a fused producer writes for the GEMM after it.
+inline bool bf16_rows_of(const bf16* got, const float* x, int ldx, int rows, int K) {
+  bf16* want = dev<bf16>(size_t(rows) * K);
+  rows_to_bf16(x, ldx, rows, K, want, 0);
+  const bool same = same_bytes(got, want, size_t(rows) * K * sizeof(bf16));
+  CK(cudaFree(want));
+  return same;
+}
+
 // Launches of the tests: the default stream, the scratch set up in main(), the default options.
 inline Launch TL;
 
@@ -234,6 +257,9 @@ inline Q8Rows reference_round_q8(const Vec& values, int K) {
   }
   return out;
 }
+
+// A request's sampling as the device holds it (DevGen; op_test_sampling.cu).
+DevGen* gen_params(float T, float top_p, int top_k, uint64_t seed, bool mask = false);
 
 inline DevParams* params(int position, int round = 0) {
   DevParams p{};
@@ -329,9 +355,11 @@ inline flyx_tensor_view view_of(const Vec& w, std::vector<uint16_t>* store, int 
 
 void test_gemm();
 void test_gemm_round();
+void test_gemm_fold();
 void test_gemm_draft_tables();
 void test_gemm_tables_compiled();
 void test_gemm_tuning_auto();
+void test_scratch_counters();
 void test_rmsnorm();
 void test_round_rows_bf16();
 void test_blocks();
@@ -342,6 +370,9 @@ void test_attention(int hd, int rot, int nh, int nkv, int rows, int ctx, bool ca
                     bool qk_norm = true);
 void test_attention_fp8(int hd, int rot, int nh, int nkv, int rows, int ctx, double theta, bool qk_norm = true);
 void test_attention_tree(int hd, int nh, int nkv, int ctx);
+void test_attention_seqs(int hd, int rot, int nh, int nkv, bool fp8);
+void test_attention_seqs_window(int hd, int nh, int nkv);
+void test_attention_gqa32();
 void test_kv16_saturation();
 void test_strata(int hd, int nh, int nkv, int rows, int ctx, int bits, bool fp8);
 void test_strata_cta2_rows(int hd, int nh, int nkv, int ctx);
@@ -359,11 +390,16 @@ void test_qsa_store_bits();
 void test_qsa_fetch_probe();
 void test_ple();
 void test_gdn(const GdnDims d, const int rows, const double tol);
+void test_gdn_seqs(const GdnDims d);
+void test_gdn_fold_first(const GdnDims d);
 void test_gdn_chunk(const GdnDims d, const int rows, const int pos0, const double tol);
 void test_gemm_glu(int M, int I, int K);
+void test_gemm_tc_units();
 void test_gemm_w4a4(int M, int N, int K);
 void test_head_cert(int V, int K);
 void test_head_cert_input_rounding();
+void test_head_cert_sampled(int V, int K);
+void test_head_cert_ties();
 void test_gemm_fp8(int N, int K);
 void test_gemm_w12(int N, int K);
 void test_draft_pick(int V, int K, bool plant, bool pick = true);
@@ -379,7 +415,10 @@ void test_hybrid_gate_up();  // op_test_hybrid.cu
 void test_penalize();
 void test_wide_rows_choice();
 void test_sample();
+void test_sample_topk();
+void test_sample_seqs();
 void test_select();
+void test_draft_seqs();
 void test_stop_decide();
 void test_dv();
 void test_dspine();

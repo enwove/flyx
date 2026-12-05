@@ -25,7 +25,16 @@ table it inherits that has them, else the defaults: a family's rules come whole
 from one place. A GPU's blocks_round list can end with `{ defaults = true }`
 to append the default round rules after its measured type-specific exceptions.
 A table's optional [[flash_gqa]] entries select heads per block
-for FP8 attention by the exact head shape, row count and staged key-window length.
+for FP8 attention by the exact head shape, row count and staged key-window length;
+with fp8 = false and kernel = "gqa32" they give the binary16 head shape of 24
+query heads over 4 KV heads at head dim 256 k_flash_gqa32, whose softmax
+decides the bits, so at every row count (no rows: a pass's bits never depend on
+its length).  Its [[prefill_rows]] entries give the rows of a prefill pass
+(whole waves of its kernels) by the target's attention (every block's query and
+KV heads, head dimension and FP8 or binary16 cache), its projections' weights
+(bf16 or nvfp4) and the rows a pass may have at most (`most`, a range): the
+first that matches (flyx_backend_api::prefill_rows; the engine keeps every
+row's bits, numerics.md: K).
 [[strata_placement]] entries spread the resident low-bit copies across the
 interior layers of a measured host-to-device transfer layout.
 
@@ -42,21 +51,52 @@ every projection is NVFP4 (those GEMMs read the high plane alone):
 ``nvfp4_planes_kib = 16``, KiB into the round set's scratch, inherited the same
 way, else 0 (lay_out in kernels/common/launch.cu).  Neither changes a bit.
 
+A table may also say that wide rounds pay on its GPU where a model's projections
+are bf16 (``wide_bf16 = true``): the backend's ``wide=auto`` takes them where
+every projection is NVFP4 or bf16, as it does where every one is NVFP4
+(settle_rows; every row of a wide round has the bits of a round of 16 rows).  It
+serves that table's GPU alone, not the tables that inherit it: the memory the
+wider rounds take is weighed against their speed on that GPU.
+
+The 1..16-row kernel on two bf16 parts of float32 rows (gemm_skinny2, a routed
+model's GEMMs) takes rules by the rows alone, for every shape (``bf16x2``, a
+family; no shape rules): the nearest table's that has either, its bf16x2 rules
+or, where it has none, its bf16 ones; else the defaults' bf16x2 rules.  Every
+configuration gives the same bits.
+
 Checked here: every rule names a compiled configuration; the rules of a shape
 cover rows 1..16 once; an NVFP4 shape uses one K partition (span, chunks) for
 all its rules, because the partition decides the bits and plain decoding must
 match verification exactly.
 
 bf16 GEMMs of 17..64 rows run on k_gemm_skinny_mt (``bf16_mt``: tile, chunks,
-unroll, input parts), with rules of their own by the rows and, per shape, as
-the formats ``bf16_rows`` (a round's: three parts and 16 chunks, each row the
-bits the 1..16-row kernel gives it, so every such configuration gives the same
-bits) and ``bf16_draft`` (a drafting pass's: one part, bf16 inputs); each
-covers rows 17..64 once.  A drafting pass's chunks change its sums, so they are
-not a table's to choose: K alone fixes them (``draft_chunks``, the same in every
-table and at every row count), so the weights one launch takes on the same rows
-(one K) each get the sums of a launch of their own, and a bf16_draft rule names
-only the tile and the unroll (``nt``, ``unroll``).
+unroll; bf16 inputs), with rules of their own by the rows and, per shape, as
+the formats ``bf16_rows`` (a round's: 16 chunks, the 1..16-row kernel's K
+partition, so each row has the bits the 1..16-row kernel gives it and every
+such configuration gives the same bits; the output head's three-part kernels
+take a rule's tile and unroll for its shape, in the same 16 chunks, its
+1..16-row kernels' partition too; a rule of other chunks is refused) and
+``bf16_draft`` (a drafting pass's); each covers rows 17..64 once.  A drafting
+pass's chunks change its sums, so they are not a table's to choose: K alone
+fixes them (``draft_chunks``, the same in every table and at every row count),
+so the weights one launch takes on the same rows (one K) each get the sums of a
+launch of their own, and a bf16_draft rule names only the tile and the unroll
+(``nt``, ``unroll``).
+
+A round's GEMMs of 17..64 rows on a linear's bf16 weights may run on
+k_gemm_skinny_fold instead (``bf16_fold``: warps of 8 columns a block, tiles of 16
+rows a block, chunks a group, and ``load``, how the weights load: ``nc`` where a
+configuration or rule names none, ``cs`` as ld.global.cs, the same values; its
+two steps' rows within the shared memory a block takes on every release
+architecture, FOLD_SMEM_MOST): the same 16 chunks, each chunk's sum folded into
+its row's total in chunk order, so every configuration gives the bits of the
+16-chunk bf16_mt ones.  Only a table's
+shapes have them (the format
+``bf16_fold``, rules for rows within 17..64, each at most once; no family of
+rules by the rows), and they serve that table's GPU alone, not the tables
+that inherit it (their blocks are chosen for whole waves on its SMs):
+elsewhere, and for the output head's three-part kernels, which take a bf16_rows
+rule's tile and unroll, the bf16_rows rules serve.
 
 The 1..16-row kernel of GGML block weights (``blocks_skinny``: tiles a warp,
 warps that share a window, runs of K at once) has its configurations here and
@@ -70,6 +110,17 @@ and whether a block copies the round's rows to shared memory first) have rules b
 block type, the round's rows and the layer's columns, which may name one of the
 three tensor-core kernels instead (``tensor_cores``); every one gives the same
 bits too.
+
+Prefill GEMMs on the bf16 tensor cores (``prefill_tc``: block tile rows and
+columns, warps along the columns, pipeline stages, and the pipeline: cp.async,
+or ``pipe = "tma"``, gemm_tma.cu's 256 x 128 tiles on sm_120a, for bf16
+weights alone) have rules by the weights' format, the pass's rows, the GEMM's
+64 x 128 tiles per SM (below ``sm_tiles_below``) and the blocks per SM the
+rule's configuration launches (from ``sm_blocks_from``: a cp.async one's tiles,
+the TMA one's walk, a block an SM at most); every one gives the same bits.  A
+rule naming the TMA configuration takes bf16 weights in a table of sm_120, and
+the backend passes over it where the configuration does not run
+(gemm_tc_cfg_runs), so each format's rule for the rest names a cp.async one.
 
 MoE layers' packed expert GEMMs on dp4a (``moe_dp4a``: output columns a warp,
 units a lane has in flight; 0 and 0, the original tiles) have rules for their
@@ -89,16 +140,46 @@ import re
 import sys
 import tomllib
 
-BF16_KEYS = ("nt", "warps", "unroll")
-MT_KEYS = ("nt", "chunks", "unroll", "parts")
+BF16_KEYS = ("nt", "warps", "unroll", "split")
+# split: the blocks a column tile's chunks are shared by (k_gemm_skinny_split; 1, the one block of k_gemm_skinny), for
+# bf16 weights by their shape's own rules (the scratch holds the chunks' sums of the widest, Sku::split_columns).
+
+
+def bf16_key(d: dict) -> tuple:
+    """A 1..16-row bf16 configuration: (tile, warps, unroll, blocks a tile's chunks are shared by)."""
+    return key({"split": 1, **d}, BF16_KEYS)
+MT_KEYS = ("nt", "chunks", "unroll")
+# k_gemm_skinny_fold (bf16_fold): warps a block (8 columns each), tiles of 16 rows a block, chunks a group, and how
+# its weights load (FOLD_LOADS: "nc", where it names none, not kept in L1; "cs", ld.global.cs, evicted first from L1
+# and L2): the same values, so the same bits.
+FOLD_KEYS = ("warps", "tiles", "group", "load")
+FOLD_LOADS = ("nc", "cs")
+# The dynamic shared memory a block may take on every release architecture (sm_86, sm_89 and sm_120 the least): a
+# bf16_fold configuration's two steps' rows, 2 x (2 group) x 16 tiles x 64 bytes, within it.
+FOLD_SMEM_MOST = 99 * 1024
 FP4_KEYS = ("span", "chunks", "nt", "warps", "unroll")
 BLOCKS_KEYS = ("nt", "nw", "kw")
 Q8_KEYS = ("bn", "qk", "bm")
+# Prefill GEMMs on the bf16 tensor cores (k_gemm_tc): block tile rows and columns, warps along the columns, stages;
+# pipe: "cp.async" (k_gemm_tc, the default) or "tma" (gemm_tma.cu: sm_120a, bf16 weights, its one tile).
+TC_KEYS = ("bm", "bn", "wn", "stages")
+TC_PIPES = ("cp.async", "tma")
+TC_TMA = (256, 128, 2, 4)  # the TMA configuration's tile: bm, bn, wn, stages
+TC_TMA_ARCH = 120  # the compute capability of the tables that may name it (its cubin is sm_120a's)
+TC_SMEM = 99 * 1024  # an SM's dynamic shared memory for one block (sm_86 and up: 99 KB)
 ROUND_KEYS = ("rows", "columns", "ahead", "warps", "staged", "parts")
 ROUND_DEFAULTS = {"warps": 8, "staged": 0, "parts": 1}  # a block of 8 warps; the rows read from global memory
 # The types k_round_blocks_warps takes (gemm_blocks_round_impl.cuh: WarpsType).
 WARPS_TYPES = frozenset({"IQ4_XS", "Q4_K", "Q5_K", "Q6_K"})
 ROUND_ROWS = (1, 2, 4, 8, 16)  # the rows a dp4a round kernel holds; a round runs the fewest that take its rows
+
+
+def tc_key(d: dict, where: str) -> tuple:
+    """A prefill_tc configuration: (bm, bn, wn, stages, tma: 0 or 1)."""
+    pipe = d.get("pipe", TC_PIPES[0])
+    if pipe not in TC_PIPES:
+        raise SystemExit(f"{where}: prefill_tc takes pipe {' or '.join(map(repr, TC_PIPES))}: {d}")
+    return (*key(d, TC_KEYS), TC_PIPES.index(pipe))
 
 
 def round_key(d: dict) -> tuple:
@@ -111,17 +192,20 @@ GGML_TYPES = ("Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "Q2_K", "Q3_K", "Q4_K", "Q
 # The families of rules: bit i of a sku's `families` is FAMILIES[i]; the keys each takes in [defaults] or [rules].
 FAMILIES = {"bf16": ("bf16",), "nvfp4": ("nvfp4_k128", "nvfp4_k64"), "blocks": ("blocks",),
             "blocks_q8": ("blocks_q8",), "blocks_q8_runs": ("blocks_q8_runs",), "blocks_round": ("blocks_round",),
-            "bf16_rows": ("bf16_rows",), "bf16_draft": ("bf16_draft",), "moe_gate_up": ("moe_gate_up",)}
+            "bf16_rows": ("bf16_rows",), "bf16_draft": ("bf16_draft",), "moe_gate_up": ("moe_gate_up",),
+            "prefill_tc": ("prefill_tc",), "bf16x2": ("bf16x2",)}
 # MoE layers' packed expert dp4a GEMMs (moe_dp4a): output columns a warp, units a lane has in flight.
 MOE_KEYS = ("columns", "units")
 MOE_ORIGINAL = (0, 0)  # the original tiles, which every block type compiles
 # The types every moe_dp4a configuration is compiled for, the others the original tiles alone (kernels.cuh:
 # kMoeDp4aTypes).
 MOE_DP4A_TYPES = frozenset({"IQ3_XXS", "IQ2_S", "IQ2_XXS", "IQ2_XS", "IQ4_NL", "Q4_K", "NVFP4"})
-# bf16 GEMMs of 17..64 rows on k_gemm_skinny_mt (bf16_mt): a round's in three parts, a drafting pass's in one.
-MT_PARTS = {"bf16_rows": 3, "bf16_draft": 1}
+# bf16 GEMMs of 17..64 rows on k_gemm_skinny_mt (bf16_mt): a round's and a drafting pass's.
+MT_FAMILIES = ("bf16_rows", "bf16_draft")
 MT_ROWS = (17, 64)
-DRAFT_KEYS = ("nt", "unroll")  # a bf16_draft rule's: its chunks are K's, its parts 1
+# The 1..16-row kernel's K partition (gemm_decode.cu kSkinnyChunks): a round's chunks, so every row has its bits.
+SKINNY_CHUNKS = 16
+DRAFT_KEYS = ("nt", "unroll")  # a bf16_draft rule's: its chunks are K's
 # A drafting pass's K partition: 8 chunks, 16 from K = 4096, so that a warp has 8 spans of 32 or more where K has them
 # (at 32 rows MiniCPM5-1B's down GEMM, K = 4608, takes 27% longer in 8 chunks, its GEMMs over K = 1536
 # and 2048 3 to 10% longer in 16).
@@ -139,30 +223,58 @@ def key(d: dict, keys) -> tuple:
     return tuple(int(d[k]) for k in keys)
 
 
+def fold_key(d: dict, where: str) -> tuple:
+    """A bf16_fold configuration: (warps, tiles, group, its load's index in FOLD_LOADS)."""
+    load = d.get("load", FOLD_LOADS[0])
+    if load not in FOLD_LOADS:
+        raise SystemExit(f"{where}: a bf16_fold configuration loads its weights {' or '.join(FOLD_LOADS)}: {d}")
+    return (*key(d, FOLD_KEYS[:3]), FOLD_LOADS.index(load))
+
+
 class Compiled:
     """The configurations candidates.toml compiles, checked."""
 
     def __init__(self, cand: dict, where: str):
-        self.bf16 = [key(c, BF16_KEYS) for c in cand["bf16_skinny"]]
+        self.bf16 = [bf16_key(c) for c in cand["bf16_skinny"]]
         self.fp4 = [key(c, FP4_KEYS) for c in cand["nvfp4_skinny"]]
         for c in self.fp4:
             span, chunks, nt, warps, _ = c
             if span not in (64, 128) or chunks % warps:
                 raise SystemExit(f"{where}: bad nvfp4 configuration {c}")
         for c in self.bf16:
-            if 16 % c[1]:
-                raise SystemExit(f"{where}: bf16 warps must divide 16: {c}")
+            if c[3] not in (1, 2, 4, 8, 16) or 16 % (c[1] * c[3]):
+                raise SystemExit(f"{where}: bf16 warps times split must divide 16 (split 1, 2, 4, 8 or 16): {c}")
+        if len(set(self.bf16)) != len(self.bf16):
+            raise SystemExit(f"{where}: a bf16_skinny configuration listed twice")
+        for m in cand["bf16_mt"]:
+            if set(m) != set(MT_KEYS):
+                raise SystemExit(f"{where}: a bf16_mt configuration names {', '.join(MT_KEYS)}: {m}")
         self.mt = [key(c, MT_KEYS) for c in cand["bf16_mt"]]
-        for nt, chunks, unroll, parts in self.mt:
-            if (nt not in (1, 2, 4) or parts not in (1, 3) or unroll < 1 or (parts == 3 and chunks != 16)
-                    or (parts == 1 and chunks not in DRAFT_CHUNKS)):
-                raise SystemExit(f"{where}: bf16_mt takes nt 1, 2 or 4, parts 3 with chunks 16 (the 1..16-row "
-                                 f"kernel's) or parts 1 with chunks {' or '.join(map(str, DRAFT_CHUNKS))} (a drafting "
-                                 f"pass's partitions): {(nt, chunks, unroll, parts)}")
+        for nt, chunks, unroll in self.mt:
+            if nt not in (1, 2, 4) or unroll < 1 or chunks not in {SKINNY_CHUNKS, *DRAFT_CHUNKS}:
+                raise SystemExit(f"{where}: bf16_mt takes nt 1, 2 or 4 and chunks "
+                                 f"{' or '.join(map(str, sorted({SKINNY_CHUNKS, *DRAFT_CHUNKS})))} (the 1..16-row "
+                                 f"kernel's, a drafting pass's partitions): {(nt, chunks, unroll)}")
         if len(set(self.mt)) != len(self.mt):
             raise SystemExit(f"{where}: a bf16_mt configuration listed twice")
         if len(self.mt) > 32:
             raise SystemExit(f"{where}: at most 32 bf16_mt configurations (kReachBf16Mt holds one bit each)")
+        for f in cand["bf16_fold"]:
+            if not set(FOLD_KEYS[:3]) <= set(f) <= set(FOLD_KEYS):
+                raise SystemExit(f"{where}: a bf16_fold configuration names {', '.join(FOLD_KEYS[:3])} (and load): "
+                                 f"{f}")
+        self.fold = [fold_key(f, where) for f in cand["bf16_fold"]]
+        for warps, tiles, group, _ in self.fold:
+            if not 1 <= warps <= 16 or tiles not in (1, 2, 4) or group not in (1, 2, 4, 8, 16):
+                raise SystemExit(f"{where}: bf16_fold takes warps 1..16, tiles 1, 2 or 4 and a group of chunks that "
+                                 f"divides {SKINNY_CHUNKS}: {(warps, tiles, group)}")
+            smem = 2 * (2 * group) * 16 * tiles * 64
+            if smem > FOLD_SMEM_MOST:
+                raise SystemExit(f"{where}: bf16_fold {(warps, tiles, group)} takes {smem} bytes of shared memory a "
+                                 f"block, more than every release architecture launches ({FOLD_SMEM_MOST})")
+        if len(set(self.fold)) != len(self.fold) or len(self.fold) > 32:
+            raise SystemExit(f"{where}: each bf16_fold configuration once, at most 32 (kReachBf16Fold holds one bit "
+                             f"each)")
         self.blocks = [key(c, BLOCKS_KEYS) for c in cand["blocks_skinny"]]
         for nt, nw, kw in self.blocks:
             if nt not in (1, 2, 4) or kw not in (1, 2, 4) or not 1 <= nw * kw <= 32:
@@ -186,6 +298,22 @@ class Compiled:
                 or any(m != MOE_ORIGINAL and (m[0] not in (1, 2, 4) or m[1] not in (1, 2)) for m in self.moe)):
             raise SystemExit(f"{where}: moe_dp4a takes the original tiles (columns 0, units 0) and columns 1, 2 or 4 "
                              f"with units 1 or 2, each configuration once; got {self.moe}")
+        self.tc = [tc_key(c, where) for c in cand["prefill_tc"]]
+        for bm, bn, wn, st, tma in self.tc:
+            if tma:
+                if (bm, bn, wn, st) != TC_TMA or st * (bm + bn) * 64 > TC_SMEM:
+                    raise SystemExit(f"{where}: the TMA prefill_tc configuration is bm, bn, wn, stages "
+                                     f"{TC_TMA} (gemm_tma.cu); got {(bm, bn, wn, st)}")
+                continue
+            threads = 32 * (bm // 64) * wn
+            if (bm not in (64, 128) or bn not in (16, 32, 64, 128) or bn % (16 * wn) or bm * 4 % threads
+                    or bn * 4 < threads or bn * 4 % threads or bn > threads or not 2 <= st <= 8
+                    or st * (bm + bn) * 64 > TC_SMEM):
+                raise SystemExit(f"{where}: prefill_tc takes bm 64 or 128, bn 16..128 with warp tiles of an even "
+                                 f"number of 8 columns, threads that share the tile's copies evenly and 2..8 stages "
+                                 f"within {TC_SMEM} bytes; got {(bm, bn, wn, st)}")
+        if len(set(self.tc)) != len(self.tc) or not self.tc:
+            raise SystemExit(f"{where}: prefill_tc lists each configuration once")
         for fam, items in (("bf16", self.bf16), ("fp4", self.fp4), ("blocks", self.blocks),
                            ("blocks_q8", self.q8), ("rounds", self.rounds), ("moe_dp4a", self.moe)):
             if len(items) >= 32:
@@ -193,13 +321,15 @@ class Compiled:
 
 
 def bf16_rules(rules, where, c: Compiled):
-    """Rules by the rows alone, for bf16 (and W12) shapes no table lists: (lo, hi, cfg), rows 1..16 once."""
+    """Rules by the rows alone, for bf16 (and W12) shapes no table lists, and for every shape on two bf16 parts
+    (bf16x2): (lo, hi, cfg), rows 1..16 once."""
     out, covered = [], [0] * 17
     for r in rules:
         lo, hi = r["rows"]
-        k = key(r, BF16_KEYS)
-        if not 1 <= lo <= hi <= 16 or k not in c.bf16:
-            raise SystemExit(f"{where}: a bf16 rule takes rows within 1..16 and a compiled configuration: {r}")
+        k = bf16_key(r)
+        if not 1 <= lo <= hi <= 16 or k not in c.bf16 or k[3] != 1:
+            raise SystemExit(f"{where}: a bf16 rule takes rows within 1..16 and a compiled configuration of split 1 "
+                             f"(a split one serves its shapes' own rules): {r}")
         for i in range(lo, hi + 1):
             covered[i] += 1
         out.append((lo, hi, c.bf16.index(k)))
@@ -209,10 +339,10 @@ def bf16_rules(rules, where, c: Compiled):
 
 
 def mt_rules(rules, where, c: Compiled, family: str, k_shape: int | None = None):
-    """bf16 GEMMs of 17..64 rows, rows 17..64 once.  bf16_rows (a round's, three parts): (lo, hi, cfg) of bf16_mt
-    configurations of three parts.  bf16_draft (a drafting pass's, one part): nt and unroll, the chunks K's
-    (draft_chunks): (lo, hi, cfg) for a shape's K, k_shape; for shapes no table lists, (lo, hi, cfg, cfg_long), the
-    configurations of both partitions."""
+    """bf16 GEMMs of 17..64 rows, rows 17..64 once.  bf16_rows (a round's): (lo, hi, cfg) of bf16_mt configurations
+    of the 1..16-row kernel's chunks (SKINNY_CHUNKS), so every row has its bits.  bf16_draft (a drafting pass's): nt
+    and unroll, the chunks K's (draft_chunks): (lo, hi, cfg) for a shape's K, k_shape; for shapes no table lists,
+    (lo, hi, cfg, cfg_long), the configurations of both partitions."""
     lo_all, hi_all = MT_ROWS
     out, covered = [], [0] * (hi_all + 1)
     for r in rules:
@@ -222,26 +352,50 @@ def mt_rules(rules, where, c: Compiled, family: str, k_shape: int | None = None)
         if family == "bf16_draft":
             if set(r) != {"rows", *DRAFT_KEYS}:
                 raise SystemExit(f"{where}: a bf16_draft rule names rows, nt and unroll alone (a drafting pass's "
-                                 f"chunks are K's, draft_chunks; its parts 1): {r}")
+                                 f"chunks are K's, draft_chunks): {r}")
             nt, unroll = key(r, DRAFT_KEYS)
             chunks = DRAFT_CHUNKS if k_shape is None else (draft_chunks(k_shape),)
-            configs = [(nt, ch, unroll, 1) for ch in chunks]
+            configs = [(nt, ch, unroll) for ch in chunks]
             if any(m not in c.mt for m in configs):
-                raise SystemExit(f"{where}: no compiled bf16_mt configuration (nt, chunks, unroll, parts) "
+                raise SystemExit(f"{where}: no compiled bf16_mt configuration (nt, chunks, unroll) "
                                  f"{' and '.join(map(str, configs))} for the bf16_draft rule {r}"
                                  + (" (shapes no table lists: both partitions)" if k_shape is None else ""))
             cfg = tuple(c.mt.index(m) for m in configs)
         else:
+            if set(r) != {"rows", *MT_KEYS}:
+                raise SystemExit(f"{where}: a bf16_rows rule names rows, {', '.join(MT_KEYS)}: {r}")
             k = key(r, MT_KEYS)
-            if k not in c.mt or k[3] != MT_PARTS[family]:
-                raise SystemExit(f"{where}: a {family} rule takes a compiled bf16_mt configuration of "
-                                 f"{MT_PARTS[family]} parts: {r}")
+            if k not in c.mt or k[1] != SKINNY_CHUNKS:
+                raise SystemExit(f"{where}: a bf16_rows rule takes a compiled bf16_mt configuration of "
+                                 f"{SKINNY_CHUNKS} chunks (the 1..16-row kernel's K partition, so a row has the "
+                                 f"bits it has alone): {r}")
             cfg = (c.mt.index(k),)
         for i in range(lo, hi + 1):
             covered[i] += 1
         out.append((lo, hi, *cfg))
     if covered[lo_all:] != [1] * (hi_all - lo_all + 1):
         raise SystemExit(f"{where}: the {family} rules cover rows {lo_all}..{hi_all} once")
+    return out
+
+
+def fold_rules(rules, where, c: Compiled):
+    """A shape's bf16_fold rules: (lo, hi, cfg) of bf16_fold configurations, rows within 17..64 at most once (the
+    others: the shape's bf16_rows rules)."""
+    lo_all, hi_all = MT_ROWS
+    out, covered = [], [0] * (hi_all + 1)
+    for r in rules:
+        if not {"rows", *FOLD_KEYS[:3]} <= set(r) <= {"rows", *FOLD_KEYS}:
+            raise SystemExit(f"{where}: a bf16_fold rule names rows, {', '.join(FOLD_KEYS[:3])} (and load): {r}")
+        lo, hi = r["rows"]
+        k = fold_key(r, where)
+        if not lo_all <= lo <= hi <= hi_all or k not in c.fold:
+            raise SystemExit(f"{where}: a bf16_fold rule takes rows within {lo_all}..{hi_all} and a compiled "
+                             f"bf16_fold configuration: {r}")
+        for i in range(lo, hi + 1):
+            covered[i] += 1
+        out.append((lo, hi, c.fold.index(k)))
+    if max(covered) > 1 or not out:
+        raise SystemExit(f"{where}: the bf16_fold rules take rows within {lo_all}..{hi_all} at most once, some")
     return out
 
 
@@ -413,8 +567,41 @@ def moe_rules(rules, where, c: Compiled):
     return out
 
 
-def family_rules(d: dict, where: str, c: Compiled, every: bool, default_rounds=None) -> dict:
-    """The families of rules in `d` (candidates.toml's [defaults]: every one; a table's [rules]: any), checked."""
+def tc_rules(rules, where, c: Compiled, arch: int):
+    """Prefill GEMMs: the first rule that matches the weights' format (bf16 or nvfp4; none: both), the pass's rows,
+    the GEMM's 64 x 128 tiles per SM (below sm_tiles_below; none: any) and the blocks per SM its configuration
+    launches (from sm_blocks_from; none: any), of a configuration that runs there.  Each format ends at a rule for the
+    rest, a cp.async configuration; the TMA one serves bf16 weights in a table of sm_120 (arch: the table's compute
+    capability, 0 for the defaults).  (fmt: -1 both, 0 bf16, 1 nvfp4; lo, hi, tiles_below, blocks_from, cfg)."""
+    out, ends = [], set()
+    for r in rules:
+        fmt = {None: -1, "bf16": 0, "nvfp4": 1}.get(r.get("format"), -2)
+        lo, hi = r.get("rows", [1, INF])
+        below, frm = float(r.get("sm_tiles_below", 0)), float(r.get("sm_blocks_from", 0))
+        k = tc_key(r, where) if set(TC_KEYS) <= set(r) else None
+        if (fmt == -2 or not 1 <= lo <= hi or ("sm_tiles_below" in r and below <= 0)
+                or ("sm_blocks_from" in r and frm <= 0) or k not in c.tc
+                or set(r) - {"format", "rows", "sm_tiles_below", "sm_blocks_from", "pipe", *TC_KEYS}):
+            raise SystemExit(f"{where}: a prefill_tc rule takes a format (bf16 or nvfp4), rows from 1, "
+                             f"sm_tiles_below > 0, sm_blocks_from > 0 and a compiled configuration: {r}")
+        fmts = {0, 1} if fmt < 0 else {fmt}
+        if fmts <= ends:
+            raise SystemExit(f"{where}: a prefill_tc rule after the rules for the rest of its formats: {r}")
+        rest = (lo, hi) == (1, INF) and not {"sm_tiles_below", "sm_blocks_from"} & set(r)
+        if k[4] and (fmt != 0 or arch != TC_TMA_ARCH or rest):
+            raise SystemExit(f"{where}: a prefill_tc rule naming the TMA configuration takes format = \"bf16\" in a "
+                             f"table of sm_{TC_TMA_ARCH} and leaves the rest to a cp.async one: {r}")
+        if rest:
+            ends |= fmts
+        out.append((fmt, lo, hi, below, frm, c.tc.index(k)))
+    if ends != {0, 1}:
+        raise SystemExit(f"{where}: the prefill_tc rules end, for bf16 and for nvfp4, with a rule for the rest")
+    return out
+
+
+def family_rules(d: dict, where: str, c: Compiled, every: bool, default_rounds=None, arch: int = 0) -> dict:
+    """The families of rules in `d` (candidates.toml's [defaults]: every one; a table's [rules]: any, arch its
+    compute capability), checked."""
     known = {k for keys in FAMILIES.values() for k in keys}
     if set(d) - known:
         raise SystemExit(f"{where}: unknown rules {sorted(set(d) - known)}; the families are {sorted(known)}")
@@ -425,8 +612,8 @@ def family_rules(d: dict, where: str, c: Compiled, every: bool, default_rounds=N
             continue
         if not all(present):
             raise SystemExit(f"{where}: the {family} rules take {', '.join(keys)}")
-        if family == "bf16":
-            out[family] = bf16_rules(d["bf16"], where, c)
+        if family in ("bf16", "bf16x2"):
+            out[family] = bf16_rules(d[family], where, c)
         elif family == "nvfp4":
             out[family] = nvfp4_rules(d, where, c)
         elif family == "blocks":
@@ -435,10 +622,12 @@ def family_rules(d: dict, where: str, c: Compiled, every: bool, default_rounds=N
             out[family] = q8_rules(d["blocks_q8"], where, c)
         elif family == "blocks_q8_runs":
             out[family] = q8_runs_rules(d["blocks_q8_runs"], where)
-        elif family in MT_PARTS:
+        elif family in MT_FAMILIES:
             out[family] = mt_rules(d[family], where, c, family)
         elif family == "moe_gate_up":
             out[family] = moe_rules(d["moe_gate_up"], where, c)
+        elif family == "prefill_tc":
+            out[family] = tc_rules(d["prefill_tc"], where, c, arch)
         else:
             out[family] = round_rules(d["blocks_round"], where, c, default_rounds)
     return out
@@ -446,10 +635,15 @@ def family_rules(d: dict, where: str, c: Compiled, every: bool, default_rounds=N
 
 def shape_rules(path, t, sid, c: Compiled):
     """A table's rules per GEMM shape: (sku, fmt, n, k, lo, hi, cfg); the formats bf16_rows and bf16_draft (fmt 3
-    and 4: 17..64 rows, bf16_mt configurations) as their families' rules have them."""
+    and 4: 17..64 rows, bf16_mt configurations) as their families' rules have them, bf16_fold (fmt 5: 17..64 rows,
+    bf16_fold configurations) as fold_rules."""
     rules = []
     for g in t.get("gemm", []):
-        fmt = {"bf16": 0, "nvfp4": 1, "w12": 2, "bf16_rows": 3, "bf16_draft": 4}[g["format"]]
+        fmt = {"bf16": 0, "nvfp4": 1, "w12": 2, "bf16_rows": 3, "bf16_draft": 4, "bf16_fold": 5}[g["format"]]
+        if fmt == 5:
+            rules += [(sid, fmt, g["n"], g["k"], lo, hi, cfg)
+                      for lo, hi, cfg in fold_rules(g["rules"], f"{path}: bf16_fold {g['n']}x{g['k']}", c)]
+            continue
         if fmt >= 3:
             where = f"{path}: {g['format']} {g['n']}x{g['k']}"
             rules += [(sid, fmt, g["n"], g["k"], lo, hi, cfg)
@@ -464,7 +658,11 @@ def shape_rules(path, t, sid, c: Compiled):
             for i in range(lo, hi + 1):
                 covered[i] += 1
             if fmt != 1:
-                cfg = c.bf16.index(key(r, BF16_KEYS)) if key(r, BF16_KEYS) in c.bf16 else -1
+                k = bf16_key(r)
+                cfg = c.bf16.index(k) if k in c.bf16 else -1
+                if cfg >= 0 and k[3] > 1 and fmt != 0:
+                    raise SystemExit(f"{path}: {g['format']} {g['n']}x{g['k']}: a split configuration serves bf16 "
+                                     f"weights")
             else:
                 k = key(r, FP4_KEYS)
                 cfg = c.fp4.index(k) if k in c.fp4 else -1
@@ -472,8 +670,9 @@ def shape_rules(path, t, sid, c: Compiled):
                 if g["k"] % k[0]:
                     raise SystemExit(f"{path}: span {k[0]} does not divide K={g['k']}")
             if cfg < 0:
+                keys = FP4_KEYS if fmt == 1 else BF16_KEYS
                 raise SystemExit(f"{path}: {g['format']} {g['n']}x{g['k']} rows {r['rows']}: configuration "
-                                 f"{ {k: r[k] for k in (FP4_KEYS if fmt == 1 else BF16_KEYS)} } is not in candidates")
+                                 f"{ {k: r[k] for k in keys if k in r} } is not in candidates")
             rules.append((sid, fmt, g["n"], g["k"], lo, hi, cfg))
         if covered[1:] != [1] * 16:
             raise SystemExit(f"{path}: {g['format']} {g['n']}x{g['k']}: rules must cover rows 1..16 exactly once")
@@ -483,9 +682,22 @@ def shape_rules(path, t, sid, c: Compiled):
 
 
 def flash_gqa_rules(path, table, sid):
-    rules = []
+    """The FP8 rules (heads a block by rows and staged keys) and the binary16 shapes on k_flash_gqa32."""
+    rules, gqa32 = [], []
     fields = ("nh", "nkv", "hd", "rows", "keys", "hb")
     for rule in table.get("flash_gqa", []):
+        if rule.get("fp8") is False:  # its softmax decides the bits: a shape takes it at every row count (K)
+            if set(rule) != {"fp8", "nh", "nkv", "hd", "kernel"} or rule["kernel"] != "gqa32":
+                raise SystemExit(f'{path}: a binary16 flash_gqa takes fp8 = false, nh, nkv, hd and kernel = "gqa32"')
+            if any(type(rule[f]) is not int or not 0 < rule[f] <= INF for f in ("nh", "nkv", "hd")):
+                raise SystemExit(f"{path}: flash_gqa dimensions must be positive integers")
+            shape = (sid, rule["nh"], rule["nkv"], rule["hd"])
+            if shape[1:] != (24, 4, 256):
+                raise SystemExit(f"{path}: k_flash_gqa32 takes 24 query heads over 4 KV heads at head dim 256")
+            if shape in gqa32:
+                raise SystemExit(f"{path}: duplicate binary16 flash_gqa rule for {shape[1:]}")
+            gqa32.append(shape)
+            continue
         if set(rule) != {"fp8", *fields} or rule["fp8"] is not True:
             raise SystemExit(f"{path}: flash_gqa takes fp8 = true and {', '.join(fields)}")
         if any(type(rule[f]) is not int or not 0 < rule[f] <= INF for f in fields):
@@ -497,6 +709,38 @@ def flash_gqa_rules(path, table, sid):
         if any(r[:-1] == shape for r in rules):
             raise SystemExit(f"{path}: duplicate flash_gqa rule for {shape[1:]}")
         rules.append((*shape, hb))
+    return rules, gqa32
+
+
+PREFILL_ROWS_ALIGN = 32  # the chunked GDN recurrence's chunk: the backend's prefill alignment where it takes it
+PREFILL_ROWS_WEIGHTS = {"bf16": 0, "nvfp4": 1}
+
+
+def prefill_rows_rules(path, table, sid):
+    """[[prefill_rows]]: (sku, nh, nkv, hd, fp8, weights, most_lo, most_hi, rows), in the table's order."""
+    rules = []
+    fields = ("nh", "nkv", "hd", "rows")
+    for rule in table.get("prefill_rows", []):
+        if set(rule) != {"fp8", "weights", "most", *fields}:
+            raise SystemExit(f"{path}: prefill_rows takes fp8, weights, most and {', '.join(fields)}: {rule}")
+        if any(type(rule[f]) is not int or not 0 < rule[f] <= INF for f in fields) or type(rule["fp8"]) is not bool:
+            raise SystemExit(f"{path}: prefill_rows takes positive integers for {', '.join(fields)} and fp8 true or "
+                             f"false: {rule}")
+        most = rule["most"]
+        if (not isinstance(most, list) or len(most) != 2 or any(type(v) is not int for v in most)
+                or not 0 < most[0] <= most[1]):
+            raise SystemExit(f"{path}: prefill_rows takes most = [lo, hi], the passes' rows at most: {rule}")
+        if rule["weights"] not in PREFILL_ROWS_WEIGHTS:
+            raise SystemExit(f"{path}: prefill_rows takes weights {' or '.join(PREFILL_ROWS_WEIGHTS)}: {rule}")
+        rows = rule["rows"]
+        # the engine's least rows at that alignment (core/exec/prefill_passes.h: min_prefill_rows)
+        if rows % PREFILL_ROWS_ALIGN or rows < 2 * (16 + PREFILL_ROWS_ALIGN) or rows > most[0]:
+            raise SystemExit(f"{path}: prefill_rows rows {rows} is a multiple of {PREFILL_ROWS_ALIGN} from "
+                             f"{2 * (16 + PREFILL_ROWS_ALIGN)} to the least of most: {rule}")
+        shape = (sid, rule["nh"], rule["nkv"], rule["hd"], int(rule["fp8"]), PREFILL_ROWS_WEIGHTS[rule["weights"]])
+        if any(r[:6] == shape and r[6] <= most[1] and most[0] <= r[7] for r in rules):
+            raise SystemExit(f"{path}: two prefill_rows rules for {rule} take a pass of the same rows at most")
+        rules.append((*shape, most[0], most[1], rows))
     return rules
 
 
@@ -553,6 +797,15 @@ def compute_reachability(c: Compiled, skus, sku_archs, rules, families):
             s = skus[s][2]
         return defaults[family]
 
+    def resolve_bf16x2(sid):  # pick_config's kFmtBf16x2: the nearest table's bf16x2 rules, or its bf16 ones alone
+        s = sid
+        while s >= 0:
+            fam = fam_by_sku.get(s, {})
+            if "bf16x2" in fam or "bf16" in fam:
+                return fam.get("bf16x2", fam.get("bf16"))
+            s = skus[s][2]
+        return defaults["bf16x2"]
+
     def skus_for_bucket(bucket):
         if bucket == 0:
             return list(range(len(skus))) + [-1]
@@ -571,6 +824,7 @@ def compute_reachability(c: Compiled, skus, sku_archs, rules, families):
     w12_mask = [[0, 0] for _ in range(n_b)]
     fp4_mask = [[0, 0] for _ in range(n_b)]
     mt_mask = [0] * n_b  # bf16_mt configurations (k_gemm_skinny_mt, 17..64 rows)
+    fold_mask = [0] * n_b  # bf16_fold configurations (k_gemm_skinny_fold, a table's shapes alone)
     # moe_dp4a configurations for fused gate|up by rows band (0: rows == 1, 1: rows >= 2);
     # the original tiles stay compiled for every type in both bands (and for down / unfused projections).
     orig_bit = 1 << c.moe.index(MOE_ORIGINAL)
@@ -592,6 +846,11 @@ def compute_reachability(c: Compiled, skus, sku_archs, rules, families):
                 if hi > 8:
                     bf16_mask[bi][1] |= 1 << cfg
                     w12_mask[bi][1] |= 1 << cfg
+            for lo, hi, cfg in resolve_bf16x2(sid):  # the two-part kernel takes the three-part ones' mask
+                if lo <= 8:
+                    w12_mask[bi][0] |= 1 << cfg
+                if hi > 8:
+                    w12_mask[bi][1] |= 1 << cfg
             for cfg in resolve(sid, "nvfp4"):
                 fp4_mask[bi][0] |= 1 << cfg
                 fp4_mask[bi][1] |= 1 << cfg
@@ -603,10 +862,14 @@ def compute_reachability(c: Compiled, skus, sku_archs, rules, families):
                     for cfg in cfgs:
                         mt_mask[bi] |= 1 << cfg
             if sid >= 0:
-                # Include inherited shape rules too
+                # Include inherited shape rules too (bf16_fold rules: the table's own alone, as the dispatch takes them)
                 s = sid
                 while s >= 0:
                     for fmt, lo, hi, cfg in rules_by_sku.get(s, ()):
+                        if fmt == 5:
+                            if s == sid:
+                                fold_mask[bi] |= 1 << cfg
+                            continue
                         if fmt >= 3:
                             mt_mask[bi] |= 1 << cfg
                             continue
@@ -676,11 +939,12 @@ def compute_reachability(c: Compiled, skus, sku_archs, rules, families):
     return {
         "round_dp4a": round_dp4a, "round_stack": round_stack, "round_glu": round_glu,
         "round_tc": round_tc, "blocks_q8": blocks_q8, "blocks_skinny": blocks_skinny,
-        "bf16": bf16_mask, "w12": w12_mask, "fp4": fp4_mask, "mt": mt_mask, "moe": moe,
+        "bf16": bf16_mask, "w12": w12_mask, "fp4": fp4_mask, "mt": mt_mask, "fold": fold_mask, "moe": moe,
     }
 
 
-def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_placement=(), sku_archs=None, expert_prefill=()) -> str:
+def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_placement=(), sku_archs=None,
+         expert_prefill=(), flash_gqa32=(), prefill_rows=(), wide_bf16=()) -> str:
     """families: (sku, {family: rules}), the skus' first, the defaults (sku -1) last; archs: (cc, sku)."""
     out = ["// Generated by tools/codegen/gen_gemm_tables.py from backends/cuda/variants: do not edit.", "#pragma once", "",
            '#include "flyx/backend_abi.h"', ""]
@@ -692,13 +956,15 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
         out.append("")
         out.append(f"#define {macro}_COUNT {len(items)}")
 
-    emit_xmacro("FLYX_BF16_SKINNY", "X(index, nt, warps, unroll)", c.bf16)
-    emit_xmacro("FLYX_BF16_MT", "X(index, nt, chunks, unroll, parts)", c.mt)
+    emit_xmacro("FLYX_BF16_SKINNY", "X(index, nt, warps, unroll, split)", c.bf16)
+    emit_xmacro("FLYX_BF16_MT", "X(index, nt, chunks, unroll)", c.mt)
+    emit_xmacro("FLYX_BF16_FOLD", "X(index, warps, tiles, group, load): load 0 nc, 1 cs", c.fold)
     emit_xmacro("FLYX_FP4_SKINNY", "X(index, span, chunks, nt, warps, unroll)", c.fp4)
     emit_xmacro("FLYX_BLOCKS_SKINNY", "X(index, nt, nw, kw)", c.blocks)
     emit_xmacro("FLYX_BLOCKS_Q8", "X(index, bn, qk, bm)", c.q8)
     emit_xmacro("FLYX_BLOCKS_ROUND", "X(index, rows, columns, ahead, warps, staged, parts)", c.rounds)
     emit_xmacro("FLYX_MOE_DP4A", "X(index, columns, units): 0 and 0, the original tiles", c.moe)
+    emit_xmacro("FLYX_PREFILL_TC", "X(index, bm, bn, wn, stages, tma)", c.tc)
     out.append("")
     out.append("namespace flyx::cuda::tables {")
     out.append("// The families of rules a table may have beside its shapes (bit i: the i-th), as the defaults have them.")
@@ -706,21 +972,37 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
     out += [f"  kFamily{''.join(w.capitalize() for w in f.split('_'))} = {1 << i}u," for i, f in enumerate(FAMILIES)]
     out.append("};")
     out.append("// pdl: kernels launch as programmatic dependents on this GPU unless the options say otherwise;")
-    out.append("// nvfp4_planes_kib: an NVFP4 stack's round set has its planes that far into its scratch (lay_out)")
+    out.append("// nvfp4_planes_kib: an NVFP4 stack's round set has its planes that far into its scratch (lay_out);")
+    out.append("// split_columns: the most columns of a shape this table's rules (or those it inherits) run in a split")
+    out.append("// configuration, whose chunks' sums the scratch holds; 0: none.")
     out.append("struct Sku { const char* name; const char* const* devices; int n_devices; int parent; unsigned families; "
-               "bool pdl; int nvfp4_planes_kib; };")
+               "bool pdl; int nvfp4_planes_kib; int split_columns; };")
     for i, (n, devs, _, _, _) in enumerate(skus):
         lst = ", ".join('"' + x.replace('"', '\\"') + '"' for x in devs) or "nullptr"
         out.append(f"inline const char* const kDevices{i}[] = {{{lst}}};")
     has = {sku: sum(1 << i for i, f in enumerate(FAMILIES) if f in fam) for sku, fam in families}
+    split_own = [0] * len(skus)
+    for sku, fmt, n, _, _, _, cfg in rules:
+        if fmt == 0 and c.bf16[cfg][3] > 1:
+            split_own[sku] = max(split_own[sku], n)
+
+    def split_columns(i):
+        cols = 0
+        while i >= 0:
+            cols, i = max(cols, split_own[i]), skus[i][2]
+        return cols
     out.append("inline const Sku kSkus[] = {")
-    out += [f'    {{"{n}", kDevices{i}, {len(devs)}, {p}, {has.get(i, 0)}u, {"true" if pdl else "false"}, {kib}}},'
-            for i, (n, devs, p, pdl, kib) in enumerate(skus)]
+    out += [f'    {{"{n}", kDevices{i}, {len(devs)}, {p}, {has.get(i, 0)}u, {"true" if pdl else "false"}, {kib}, '
+            f'{split_columns(i)}}},' for i, (n, devs, p, pdl, kib) in enumerate(skus)]
     if not skus:
-        out.append('    {"none", nullptr, 0, -1, 0u, false, 0},')
+        out.append('    {"none", nullptr, 0, -1, 0u, false, 0, 0},')
     out.append("};")
     rows_by_sku = expert_prefill or [-1] * max(1, len(skus))
     out.append("inline constexpr int kExpertPrefillRows[] = {" + ", ".join(map(str, rows_by_sku)) + "};")
+    out.append("// wide_bf16: wide=auto takes wide rounds where every projection is NVFP4 or bf16 (that table's GPU")
+    out.append("// alone).")
+    wide_by_sku = ["true" if w else "false" for w in wide_bf16] or ["false"] * max(1, len(skus))
+    out.append("inline constexpr bool kWideBf16[] = {" + ", ".join(wide_by_sku) + "};")
     out.append(f"inline constexpr int kSkuCount = {len(skus)};")
     out.append("// The table of a GPU that has none of its own, by its compute capability (major * 10 + minor).")
     out.append("struct ArchTable { int cc, sku; };")
@@ -737,7 +1019,8 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
     out.append("    if (kSkus[s].families & family) return s;")
     out.append("  return -1;")
     out.append("}")
-    out.append("// fmt: 0 bf16, 1 nvfp4, 2 w12; 3 bf16_rows, 4 bf16_draft (cfg: a bf16_mt configuration)")
+    out.append("// fmt: 0 bf16, 1 nvfp4, 2 w12; 3 bf16_rows, 4 bf16_draft (cfg: a bf16_mt configuration); 5 bf16_fold")
+    out.append("// (cfg: a bf16_fold configuration)")
     out.append("struct Rule { int sku, fmt, n, k, lo, hi, cfg; };")
     out.append("inline const Rule kRules[] = {")
     out += [f"    {{{', '.join(str(v) for v in r)}}}," for r in rules]
@@ -750,6 +1033,21 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
     out += [f"    {{{', '.join(str(v) for v in r)}}}," for r in flash_gqa]
     if not flash_gqa:
         out.append("    {-1, 0, 0, 0, 0, 0, 0},")
+    out.append("};")
+    out.append("struct FlashGqa32Rule { int sku, nh, nkv, hd; };  // binary16 shapes on k_flash_gqa32, every row count")
+    out.append("inline constexpr FlashGqa32Rule kFlashGqa32[] = {")
+    out += [f"    {{{', '.join(str(v) for v in r)}}}," for r in flash_gqa32]
+    if not flash_gqa32:
+        out.append("    {-1, 0, 0, 0},")
+    out.append("};")
+    out.append("// A prefill pass's rows by the target's attention heads, head dimension and cache (fp8 1: FP8), its")
+    out.append("// projections' weights (0 bf16, 1 nvfp4) and the rows a pass may have at most: the first that")
+    out.append("// matches.")
+    out.append("struct PrefillRowsRule { int sku, nh, nkv, hd, fp8, weights, most_lo, most_hi, rows; };")
+    out.append("inline constexpr PrefillRowsRule kPrefillRows[] = {")
+    out += [f"    {{{', '.join(str(v) for v in r)}}}," for r in prefill_rows]
+    if not prefill_rows:
+        out.append("    {-1, 0, 0, 0, 0, 0, 0, 0, 0},")
     out.append("};")
     out.append("struct StrataPlacement { int sku, copies, host, bits, nkv, hd, min_capacity, edge_host; };")
     out.append("inline constexpr StrataPlacement kStrataPlacement[] = {")
@@ -764,6 +1062,10 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
     out.append("struct RowsRule { int sku, lo, hi, cfg; };")
     out.append("inline const RowsRule kBf16Rows[] = {")
     out += [f"    {{{sku}, {lo}, {hi}, {cfg}}}," for sku, (lo, hi, cfg) in rows_of("bf16")]
+    out.append("};")
+    out.append("// every shape on two bf16 parts (gemm_skinny2): by the rows")
+    out.append("inline const RowsRule kBf16x2Rows[] = {")
+    out += [f"    {{{sku}, {lo}, {hi}, {cfg}}}," for sku, (lo, hi, cfg) in rows_of("bf16x2")]
     out.append("};")
     out.append("// bf16 shapes no table lists, 17..64 rows (bf16_mt configurations): a round's")
     out.append("inline const RowsRule kBf16RowsRules[] = {")
@@ -821,6 +1123,16 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
         out += ([f"    {{{sku}, FLYX_DT_GGML_{t}, {lo}, {hi}, {cfg}}}," for t in types]
                 or [f"    {{{sku}, -1, {lo}, {hi}, {cfg}}},"])
     out.append("};")
+    out.append("// Prefill GEMMs on the bf16 tensor cores: weights' format (-1 both, 0 bf16, 1 nvfp4), "
+               "passes of lo..hi")
+    out.append("// rows, fewer 64 x 128 tiles per SM than tiles_below (0: any), at least blocks_from blocks per SM of "
+               "the rule's")
+    out.append("// configuration (0: any); the first rule that matches.")
+    out.append("struct PrefillTcRule { int sku, fmt, lo, hi; double tiles_below, blocks_from; int cfg; };")
+    out.append("inline constexpr PrefillTcRule kPrefillTc[] = {")
+    out += [f"    {{{sku}, {fmt}, {lo}, {hi}, {below!r}, {frm!r}, {cfg}}},"
+            for sku, (fmt, lo, hi, below, frm, cfg) in rows_of("prefill_tc")]
+    out.append("};")
     if sku_archs is None:
         sku_archs = [0] * len(skus)
     reach = compute_reachability(c, skus, sku_archs, rules, families)
@@ -869,6 +1181,8 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
     out.append(f"inline constexpr unsigned kReachBlocksSkinny[{n_buckets}] = {{" +
                ", ".join(f"{v:#x}u" for v in reach["blocks_skinny"]) + "};")
     out.append("inline constexpr unsigned kReachBf16Mt[7] = {" + ", ".join(f"{v:#x}u" for v in reach["mt"]) + "};")
+    out.append(f"inline constexpr unsigned kReachBf16Fold[{n_buckets}] = {{" +
+               ", ".join(f"{v:#x}u" for v in reach["fold"]) + "};")
     for name, key_name in (("kReachBf16Skinny", "bf16"), ("kReachW12Skinny", "w12"), ("kReachFp4Skinny", "fp4")):
         out.append(f"inline constexpr unsigned {name}[{n_buckets}][2] = {{" +
                    ", ".join(f"{{{lo:#x}u, {hi:#x}u}}" for lo, hi in reach[key_name]) + "};")
@@ -893,6 +1207,9 @@ def main(argv=None) -> int:
 
     skus, sku_archs, rules, families, archs, flash_gqa, strata_placement = [], [], [], [], [], [], []
     expert_prefill = []
+    wide_bf16 = []
+    flash_gqa32 = []
+    prefill_rows = []
     tables = [(p, _load_toml(p)) for p in sorted(a.tables)]
     names = [t["sku"] for _, t in tables]
     if len(set(names)) != len(names):
@@ -914,6 +1231,9 @@ def main(argv=None) -> int:
         if type(rows) is not int or ("expert_prefill_rows" in t and rows < 2):
             raise SystemExit(f"{path}: expert_prefill_rows takes an integer of at least two")
         expert_prefill.append(rows)
+        if not isinstance(t.get("wide_bf16", False), bool):
+            raise SystemExit(f"{path}: wide_bf16 takes true or false, not {t['wide_bf16']!r}")
+        wide_bf16.append(t.get("wide_bf16", False))
         kib = t.get("nvfp4_planes_kib")
         if kib is not None and (isinstance(kib, bool) or not isinstance(kib, int) or not 0 <= kib <= 1024):
             raise SystemExit(f"{path}: nvfp4_planes_kib takes KiB from 0 to 1024, not {kib!r}")
@@ -928,9 +1248,13 @@ def main(argv=None) -> int:
                 raise SystemExit(f"{path}: another table already serves compute capability {arch}")
             archs.append((cc, sid))
         rules += shape_rules(path, t, sid, c)
-        flash_gqa += flash_gqa_rules(path, t, sid)
+        fp8_rules, gqa32 = flash_gqa_rules(path, t, sid)
+        flash_gqa += fp8_rules
+        flash_gqa32 += gqa32
         strata_placement += strata_placement_rules(path, t, sid)
-        own = family_rules(t.get("rules", {}), f"{path} [rules]", c, every=False, default_rounds=defaults["blocks_round"])
+        prefill_rows += prefill_rows_rules(path, t, sid)
+        own = family_rules(t.get("rules", {}), f"{path} [rules]", c, every=False,
+                           default_rounds=defaults["blocks_round"], arch=sku_archs[-1])
         if own:
             families.append((sid, own))
     for sid, (_, _, parent, _, _) in enumerate(skus):  # an inheritance chain ends
@@ -954,7 +1278,8 @@ def main(argv=None) -> int:
     families.append((-1, defaults))
 
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
-    text = emit(c, skus, rules, families, archs, flash_gqa, strata_placement, sku_archs, expert_prefill)
+    text = emit(c, skus, rules, families, archs, flash_gqa, strata_placement, sku_archs, expert_prefill, flash_gqa32,
+                prefill_rows, wide_bf16)
     existing = None
     if os.path.exists(a.out):
         with open(a.out, encoding="utf-8") as f:

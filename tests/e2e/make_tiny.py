@@ -49,6 +49,8 @@ tiny_dflash8.flyx and golden_dflash8.json one of a block of 8 (hf_dflash8/).
 tiny_eagle4.flyx, golden_eagle4.json and tiny_draft_eagle4.flyx (hf_eagle4/) with an EAGLE-4 drafter (EAGLE-Corp's
 LlamaForCausalLMEagle4) in place of DFlash2's, its rounds of 7 drafts; tiny_eagle4_window.flyx,
 golden_eagle4_window.json and tiny_draft_eagle4_window.flyx (hf_eagle4_window/) one with a sliding window of 24;
+tiny_gdn128_eagle4_window.flyx that one beside tiny_gdn128.flyx's target (prefill passes that keep a state inside
+them, the chunked recurrence's alignment, beside a drafter whose context a pass may leave out);
 tiny_eagle4_nvfp4.flyx and golden_eagle4_nvfp4.json the drafter
 beside the NVFP4 copy; tiny_qwen3_eagle4.flyx the tiny Qwen3 with one of its own, its tokens golden_qwen3.json's,
 golden_qwen3_eagle4.json its rounds from transformers' own hidden states (write_hf_drafts).
@@ -92,7 +94,8 @@ OUTPUTS = {
              "tiny_dflash.flyx", "golden_dflash.json", "tiny_draft_dflash.flyx", "tiny_qwen3_dflash.flyx",
              "tiny_dflash8.flyx", "golden_dflash8.json", "tiny_eagle4.flyx", "golden_eagle4.json",
              "tiny_draft_eagle4.flyx", "tiny_eagle4_window.flyx", "golden_eagle4_window.json",
-             "tiny_draft_eagle4_window.flyx", "tiny_eagle4_nvfp4.flyx", "golden_eagle4_nvfp4.json",
+             "tiny_draft_eagle4_window.flyx", "tiny_gdn128_eagle4_window.flyx", "tiny_eagle4_nvfp4.flyx",
+             "golden_eagle4_nvfp4.json",
              "tiny_qwen3_eagle4.flyx", "golden_qwen3_eagle4.json"),
     "dv": ("dv_cases.json", "tiny_llama_dv.flyx", "tiny_llama_dv_pool.flyx", "tiny_llama_dv32.flyx",
            "tiny_llama_dv31.flyx", "tiny_llama_dv31_pool.flyx", "tiny_llama_dv31_wide.flyx",
@@ -171,7 +174,8 @@ from flyx_convert.fileformat import Reader  # noqa: E402
 from flyx_convert.tokenizer_export import MINICPM5_NUMBERS, MINICPM5_SPLIT, QWEN35_SPLIT  # noqa: E402
 from flyx_ref import dv  # noqa: E402
 from flyx_ref import greedy_plain, greedy_spec, greedy_spec_mtp  # noqa: E402
-from flyx_ref.load import load, make_draft as reference_draft  # noqa: E402
+from flyx_ref.load import a16_of, load, make_draft as reference_draft  # noqa: E402
+from flyx_ref.target import round_bf16  # noqa: E402
 
 SPECIALS = ["<|endoftext|>", "<|im_start|>", "<|im_end|>", "<|mask|>"]
 ADDED = ["<think>", "</think>"]
@@ -316,6 +320,29 @@ class _HFState:
         return _HFState(list(self.ids))
 
 
+def bf16_linear_inputs(model, adapters=None):
+    """transformers' model with the inputs the engine's bf16 GEMMs round: every linear of its layers (not the head)
+    whose K % 32 == 0 takes its input rounded to bf16 (flyx_ref.load.a16_of, the target's).  adapters: {linear: (a, b,
+    scale)}, each adapter's product added from the linear's input as it is, scale ((x a^T) b^T), as the engine forms
+    it beside the rounded GEMM."""
+    adapters = adapters or {}
+
+    def pre(mod, args):
+        mod.flyx_x = args[0]
+        return (round_bf16(args[0]),) + tuple(args[1:]) if mod.in_features % 32 == 0 else None
+
+    def post(mod, _, out):
+        a, b, scale = adapters[mod]
+        return out + scale * ((mod.flyx_x @ a.T) @ b.T)
+    for layer in model.model.layers:
+        for mod in layer.modules():
+            if isinstance(mod, torch.nn.Linear):
+                mod.register_forward_pre_hook(pre)
+                if mod in adapters:
+                    mod.register_forward_hook(post)
+    return model
+
+
 class _HFTarget:
     """transformers' model (float64) as the reference's Target for greedy_spec: its logits, and its hidden states after
     the layers a drafter taps (hidden_states[t]: after t layers, the last after the final norm), recomputed over the
@@ -337,12 +364,13 @@ class _HFTarget:
 
 def write_hf_drafts(hf_dir: str, flyx_path: str, golden_json: str, out_json: str):
     """A model file's block drafter on a target the reference has no model of (the tiny Qwen3): greedy rounds of its
-    drafts (the reference's drafter) from transformers' own hidden states at its taps, on golden_json's prompts, whose
-    tokens they must give."""
+    drafts (the reference's drafter, its linears on bf16 inputs as the engine's: a16_of) from transformers' own hidden
+    states at its taps (its linears on bf16 inputs too: bf16_linear_inputs), on golden_json's prompts, whose tokens they
+    must give."""
     from transformers import AutoModelForCausalLM
-    target = _HFTarget(AutoModelForCausalLM.from_pretrained(hf_dir, dtype=torch.float64).eval())
+    target = _HFTarget(bf16_linear_inputs(AutoModelForCausalLM.from_pretrained(hf_dir, dtype=torch.float64).eval()))
     with Reader(flyx_path) as r:
-        draft = reference_draft(r.header["draft"], r.all_torch())
+        draft = reference_draft(r.header["draft"], r.all_torch(), a16=a16_of(r.header))
     golden = json.load(open(golden_json, encoding="utf-8"))
     cases = []
     for c in golden["cases"]:
@@ -354,20 +382,22 @@ def write_hf_drafts(hf_dir: str, flyx_path: str, golden_json: str, out_json: str
 
 
 def write_golden_hf(hf_dir: str, out_json: str, prompts, n=48, min_margin=0.02, lora=None):
-    """Greedy tokens from transformers itself (float64 weights and activations), prompts with clear margins.  lora:
-    (an export_dv.py --vlora directory's tensors, or make_qwen3_peft's, and its scale): the target's own adapters merged into its weights in
-    float64, W + scale B A (the same model as the engine's unmerged one, to float64's rounding)."""
+    """Greedy tokens from transformers itself (float64 weights and activations, its linears' inputs rounded to bf16 as
+    the engine's bf16 GEMMs round them: bf16_linear_inputs), prompts with clear margins.  lora: (an export_dv.py
+    --vlora directory's tensors, or make_qwen3_peft's, and its scale): the target's own adapters beside its linears in
+    float64, y = W x + scale B (A x) on the input as it is (the engine's unmerged adapters, to float64's rounding)."""
     from transformers import AutoModelForCausalLM
     model = AutoModelForCausalLM.from_pretrained(hf_dir, dtype=torch.float64).eval()
+    adapters = {}
     if lora:
         tensors, scale = lora
-        with torch.no_grad():
-            for l, layer in enumerate(model.model.layers):
-                for name, (blk, proj) in _HF_LINEARS.items():
-                    if f"L{l}.{name}.lora_a" not in tensors:  # a PEFT adapter's linears: some of them
-                        continue
-                    w = getattr(getattr(layer, blk), proj).weight
-                    w += scale * (tensors[f"L{l}.{name}.lora_b"].double() @ tensors[f"L{l}.{name}.lora_a"].double())
+        for l, layer in enumerate(model.model.layers):
+            for name, (blk, proj) in _HF_LINEARS.items():
+                if f"L{l}.{name}.lora_a" not in tensors:  # a PEFT adapter's linears: some of them
+                    continue
+                adapters[getattr(getattr(layer, blk), proj)] = (tensors[f"L{l}.{name}.lora_a"].double(),
+                                                                 tensors[f"L{l}.{name}.lora_b"].double(), scale)
+    model = bf16_linear_inputs(model, adapters)
     golden = {"eos": [2], "plain_only": True, "cases": []}
     with torch.no_grad():
         for pr in prompts:
@@ -967,6 +997,8 @@ def make_core(out: str):
     goldens.append((write_golden, (ewpath, os.path.join(out, "golden_eagle4_window.json"), prompts + more, vocab, 0.0,
                                    4)))
     convert_draft(ewdir, os.path.join(out, "tiny_draft_eagle4_window.flyx"), log=lambda *_: None)
+    # The same drafter beside the GDN heads of 128 (no golden: prefill_passes_cuda holds its passes to each other).
+    convert(gdir, os.path.join(out, "tiny_gdn128_eagle4_window.flyx"), ewdir, log=lambda *_: None)
     enpath = os.path.join(out, "tiny_eagle4_nvfp4.flyx")
     convert(qdir, enpath, edir, log=lambda *_: None, activations="bf16")  # as tiny_nvfp4.flyx: bf16 inputs
     goldens.append((write_golden, (enpath, os.path.join(out, "golden_eagle4_nvfp4.json"), prompts + more, vocab, 0.05,
@@ -1012,7 +1044,8 @@ def make_core(out: str):
           f"golden_qwen3_dspine.json, tiny_dflash.flyx, golden_dflash.json, tiny_draft_dflash.flyx, "
           f"tiny_qwen3_dflash.flyx, tiny_dflash8.flyx, golden_dflash8.json, tiny_eagle4.flyx, golden_eagle4.json, "
           f"tiny_draft_eagle4.flyx, tiny_eagle4_window.flyx, golden_eagle4_window.json, tiny_draft_eagle4_window.flyx, "
-          f"tiny_eagle4_nvfp4.flyx, golden_eagle4_nvfp4.json, tiny_qwen3_eagle4.flyx, golden_qwen3_eagle4.json")
+          f"tiny_gdn128_eagle4_window.flyx, tiny_eagle4_nvfp4.flyx, golden_eagle4_nvfp4.json, tiny_qwen3_eagle4.flyx, "
+          f"golden_qwen3_eagle4.json")
 
 
 def make_dv(out: str):
@@ -1126,12 +1159,13 @@ def random_vlora(cfg, rank: int, seed: int) -> dict:
 
 
 def vlora_golden(out: str, ldir: str, prompts, export: str, scale: float, golden: str) -> int:
-    """golden: transformers' tokens in float64 with export's V-LoRA merged (write_golden_hf), which must change every
-    case's tokens from the plain model's (golden_llama.json's).  Returns the prompts it kept."""
+    """golden: transformers' tokens in float64 with export's V-LoRA beside its linears (write_golden_hf), which must
+    change every case's tokens from the plain model's (golden_llama.json's), prompts whose margins stay clear of what
+    bf16 inputs turn on the engines (0.05).  Returns the prompts it kept."""
     from safetensors.torch import load_file
     base = [c["tokens"] for c in json.load(open(os.path.join(out, "golden_llama.json"), encoding="utf-8"))["cases"]]
     tensors = load_file(os.path.join(out, "dv_tiny", export, "vlora.safetensors"))
-    kept = write_golden_hf(ldir, os.path.join(out, golden), prompts, lora=(tensors, scale))
+    kept = write_golden_hf(ldir, os.path.join(out, golden), prompts, min_margin=0.05, lora=(tensors, scale))
     tokens = [c["tokens"] for c in json.load(open(os.path.join(out, golden), encoding="utf-8"))["cases"]]
     if not set(map(tuple, tokens)).isdisjoint(set(map(tuple, base))):
         raise RuntimeError(f"{golden}: the V-LoRA leaves some case's tokens the plain model's")
@@ -1143,8 +1177,8 @@ def make_llama_lora(out: str, ldir: str, prompts) -> int:
     through the converter's whole path: bifill-dv's checkpoint format (dv_tiny/vlora16.pt; random_vlora),
     python/convert/export_dv.py --vlora (dv_tiny/export_vlora/: rank 16 with --vlora-scale 0.5, so that the scale's
     path is held too), flyx_convert --lora: tiny_llama_lora.flyx; and its golden tokens from transformers in float64
-    with the adapters merged (golden_llama_lora.json; vlora_golden), which the V-LoRA changes.  Returns the prompts it
-    kept.  Its own generator: nothing above changes.  DV beside a V-LoRA is make_llama_dv_lora's."""
+    with the adapters beside its linears (golden_llama_lora.json; vlora_golden), which the V-LoRA changes.  Returns the
+    prompts it kept.  Its own generator: nothing above changes.  DV beside a V-LoRA is make_llama_dv_lora's."""
     import export_dv
     cfg, _ = dv.hf_llama(ldir)
     ddir = os.path.join(out, "dv_tiny")
@@ -1192,8 +1226,8 @@ def make_qwen3_peft(out: str, q3dir: str, prompts) -> int:
     that is not a multiple of 8, which the CUDA backend widens with zeros, as the Hub's ranks 1, 3 and 4), on
     q, v, o, gate and down of layers 0 to 2, none on k and up nor on layer 3 (a block's linears without one run as
     zeros beside those with one), float32 values that bf16 holds (the engines run adapters in bf16); and its golden
-    tokens from transformers in float64 with it merged (golden_qwen3_lora.json; write_golden_hf).  The adapter changes
-    every case's tokens.  Returns the prompts kept.  Its own generator: nothing above changes."""
+    tokens from transformers in float64 with it beside its linears (golden_qwen3_lora.json; write_golden_hf).  The
+    adapter changes every case's tokens.  Returns the prompts kept.  Its own generator: nothing above changes."""
     from safetensors.torch import save_file
     from transformers import AutoConfig
     cfg = AutoConfig.from_pretrained(q3dir)
@@ -1235,8 +1269,9 @@ def make_qwen35_peft(out: str, tdir: str, prompts) -> int:
     layers' qkv, z, a and out (none on b: zeros beside them), every MLP's gate and down, float32 values that bf16
     holds; tiny.flyx keeps a head's q rows before its gate rows and a key head's value heads together, tiny_gguf.gguf
     each head's gate after its q and the value heads tiled, so the backends' reordering of the adapter's rows to the
-    weights' is held on both.  Its golden tokens from transformers in float64 with it merged (golden_qwen35_lora.json),
-    which change every case's.  Returns the prompts kept.  Its own generator: nothing above changes."""
+    weights' is held on both.  Its golden tokens from transformers in float64 with it beside its linears
+    (golden_qwen35_lora.json; write_golden_hf), which change every case's.  Returns the prompts kept.  Its own
+    generator: nothing above changes."""
     from safetensors.torch import save_file
     from transformers import AutoConfig
     cfg = AutoConfig.from_pretrained(tdir)
@@ -1331,14 +1366,14 @@ def dv_fresh(model, prompt: list, tokens: list) -> list:
 
 def write_dv_rounds(out: str, cases: dict) -> int:
     """golden_llama_dv.json: per DV file, flyx_ref/dv.py in float64 on the file as stored (from_flyx), rounding what
-    the CUDA backend rounds (dv.round_kv: binary16 K and V; past 16 slots, the canvas's linears' inputs in bf16, its
-    prefill GEMMs), so that only the order of float32's sums is left between the two: per case the rounds of DV with
-    the chains above (files: each one's position, its anchor's, drafts, parents and drafts accepted; the reference must
-    emit the case's tokens, transformers', which the CUDA backend's rounds emit too) and DV's first tree after a fresh
-    start at each point (fresh, dv_fresh); and the same fresh starts with FP8 caches (fp8: the e4m3 reference's own
-    greedy tokens, which FP8 caches may change, and its trees along them).  cases: a file's golden cases (its
-    transformers tokens: tiny_llama_dv_lora.flyx's and tiny_llama_dv31_lora.flyx's with their V-LoRA), the others'
-    under "".
+    the CUDA backend rounds (dv.round_kv: binary16 K and V; the inputs of the target's linears in bf16, and past 16
+    slots the canvas's, its bf16 GEMMs'), so that only the order of float32's sums is left between the two: per case
+    the rounds of DV with the chains above (files: each one's position, its anchor's, drafts, parents and drafts
+    accepted; the reference must emit the case's tokens, transformers', which the CUDA backend's rounds emit too) and
+    DV's first tree after a fresh start at each point (fresh, dv_fresh); and the same fresh starts with FP8 caches
+    (fp8: the e4m3 reference's own greedy tokens, which FP8 caches may change, and its trees along them).  cases: a
+    file's golden cases (its transformers tokens: tiny_llama_dv_lora.flyx's and tiny_llama_dv31_lora.flyx's with their
+    V-LoRA), the others' under "".
 
     A file's cases are independent of each other and of the other files', and nearly all of this group's time (a fresh
     start at every point of every case, twice over: three forwards each; the script took the hosted CPU runner 41
@@ -1416,9 +1451,10 @@ def dv_case_rounds(job: tuple) -> tuple:
     anew, no random numbers), so it gives the same rows in a process of its own, whatever ran there before."""
     out, name, c = job
     cfg, W, dvc = dv.from_flyx(os.path.join(out, name))
-    canvas_round = torch.bfloat16 if dvc.slots > 16 else None
-    model = dv.Dv(cfg, W, dvc, torch.float64, kv_round=torch.float16, canvas_round=canvas_round)
-    fp8 = dv.Dv(cfg, W, dvc, torch.float64, kv_round="e4m3", canvas_round=canvas_round)
+    # the CUDA backend's bf16 inputs: the target's linears, and a canvas's of more than 16 slots
+    bf = {"canvas_round": torch.bfloat16 if dvc.slots > 16 else None, "target_round": torch.bfloat16}
+    model = dv.Dv(cfg, W, dvc, torch.float64, kv_round=torch.float16, **bf)
+    fp8 = dv.Dv(cfg, W, dvc, torch.float64, kv_round="e4m3", **bf)
     r = model.generate(c["prompt"], len(c["tokens"]),
                        oracle=dv_chains(len(c["prompt"]), c["tokens"], dvc.width, cfg.vocab,
                                         DV_CHAINS_BY_FILE.get(name, DV_CHAINS)))

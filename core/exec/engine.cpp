@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "core/exec/generation.h"
+#include "core/exec/prefill_passes.h"
 #include "core/interfaces/atomic_file.h"
 #include "core/interfaces/options.h"
 #include "core/modelfile/load_reads.h"
@@ -38,6 +39,7 @@
 #include "core/plan/pass_width.h"
 #include "core/plan/residency_fitter.h"
 #include "core/resources/core_ledger.h"
+#include "core/speculation/batch_schedule.h"
 #include "core/speculation/calibrate.h"
 
 namespace flyx {
@@ -772,9 +774,18 @@ size_t Engine::plain_round() const {
   return SIZE_MAX;
 }
 
+// What a scratch sequence of the load's leaves the device, from its figures `mi`: the memory plan's reserve
+// (effective_device_reserve: the reserve asked for, less the module memory the pass-compute probe's prefills paid,
+// which a warm load pays out of it), never less than the backend's own floor as memory() reports it now.
+uint64_t Engine::scratch_reserve(const flyx_memory_info& mi) const {
+  return plan::effective_device_reserve(mi.total, os::gpu_memory_paged(), opt_.vram_reserve, mi.reserve_floor,
+                                        measure_vram_paid_);
+}
+
 bool Engine::round_refused(int rc, std::string* err) {
   plans_.oom = rc == FLYX_ERR_OOM;
   if (rc == FLYX_ERR_DEVICE) {  // whichever round found it: the backend's message names the first error
+    load_lost_device_ = true;
     const char* why = api_->last_error ? api_->last_error() : nullptr;
     *err = std::string("timing the rounds at load: ") + (why && *why ? why : "the GPU's context failed: restart flyx");
     return false;
@@ -820,9 +831,37 @@ bool Engine::layer_major_passes(std::string* err) {
     workspace_at_.clear();
     if (flyx_memory_info mi{}; api_->memory && api_->memory(bm_, &mi) == 0 && mi.workspace)
       workspace_at_[prefill_chunk_] = mi.workspace;
+    // The backend's rows within the wider passes (prefill_rows): they are the caller's passes, which those cut again.
+    if (!settle_prefill_rows(err)) return false;
   } else {
-    prefill_chunk_ = rows;
+    prefill_chunk_ = rows;  // the passes the plan had (rows is prefill_chunk_): prefill_rows_ as settled for them
   }
+  return true;
+}
+
+// The backend's rows a pass within passes of `most` rows (whole waves of its kernels): runs of passes of more than
+// FLYX_MAX_ROWS rows cut again by them, every row's bits those of the caller's passes (prefill_passes.h).  -1, with
+// *err, where the backend names rows no such cut takes.
+int Engine::backend_prefill_rows(int most, std::string* err) const {
+  const int rows = api_->prefill_rows ? int(api_->prefill_rows(bm_, most)) : most;
+  if (rows != most && (rows % prefill_align_ || rows > most || rows < min_prefill_rows(prefill_align_))) {
+    *err = "backend " + backend_name_ + ": prefill_rows(" + std::to_string(most) + ") gave " + std::to_string(rows) +
+           " rows, not a multiple of " + std::to_string(prefill_align_) + " from " +
+           std::to_string(min_prefill_rows(prefill_align_)) + " to " + std::to_string(most);
+    return -1;
+  }
+  return rows;
+}
+
+// prefill_rows_ for prefill_chunk_: again wherever prefill_chunk_ changes (widen_prefill, layer_major_passes, a
+// request's plan: set_pass_rows).
+bool Engine::settle_prefill_rows(std::string* err) {
+  const int rows = backend_prefill_rows(prefill_chunk_, err);
+  if (rows < 0) return false;
+  prefill_rows_ = rows;
+  if (opt_.verbose && prefill_rows_ != prefill_chunk_)
+    log::info("flyx: prefill passes of up to %d rows run %d at a time (the backend's rows)", prefill_chunk_,
+              prefill_rows_);
   return true;
 }
 
@@ -835,6 +874,7 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
   int chunk = opt_.prefill_chunk > 0 ? opt_.prefill_chunk : cost_rows_ > 0 ? cost_rows_ : auto_prefill_chunk();
   if (prefill_cap_ > 0) chunk = std::min(chunk, prefill_cap_);
   prefill_chunk_ = std::max(prefill_align_, chunk / prefill_align_ * prefill_align_);
+  if (!settle_prefill_rows(err)) return false;
 
   // Lookup rounds are speculation too: none when the caller asks for plain decoding.
   if (!plan::build(api_, bm_, *model_, prefill_chunk_, opt_.width, opt_.lookup && opt_.speculative, opt_.draft_trees,
@@ -870,11 +910,11 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
   round_ms_at_ = round_ms_again_at_ = 0;
   round_trunks_.assign(plans_.widths.size(), 0);
   // A tree's trunk: the chain one pass of its drafter's block makes (ops/draft/ref.h); a drafter that drafts nothing
-  // but trees has none.
+  // but trees, or whose trees are rated by the tokens they give (Model::trees_best_first), has none.
   for (size_t i = 0; i < plans_.widths.size(); ++i)
     if (plans_.drafter_trees[i]) {
       const int chain = model_->block_drafts(plans_.drafters[i]);
-      round_trunks_[i] = model_->drafts_trees(plans_.drafters[i])
+      round_trunks_[i] = model_->drafts_trees(plans_.drafters[i]) || model_->trees_best_first(plans_.drafters[i])
                              ? -1
                              : std::min(plans_.widths[i], chain > 0 ? chain : plans_.widths[i]);
     }
@@ -894,10 +934,8 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
   scratch_keep_ = scratch_short_ = 0;
   calib_pass_ms_ = 0;
   calib_pass_rows_ = static_cast<int>(prompt.size());
-  if (flyx_memory_info mi{}; api_->memory && api_->memory(bm_, &mi) == 0 && mi.total) {
-    scratch_keep_ = plan::effective_device_reserve(mi.total, os::gpu_memory_paged(), opt_.vram_reserve,
-                                                    mi.reserve_floor, measure_vram_paid_);
-  }
+  if (flyx_memory_info mi{}; api_->memory && api_->memory(bm_, &mi) == 0 && mi.total)
+    scratch_keep_ = scratch_reserve(mi);
   lookup_ms_.clear();
   if (plans_.widths.size() > 1 || !plans_.given.empty()) {
     // Where a drafter's state follows its own rounds only (DV's canvas: its warm-up among the rounds), the controller
@@ -988,6 +1026,107 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
   lookup_costs_.reset(lookup_ms_, nullptr, round_ms_at_, &lookup_narrower);
   *t_rounds = os::now_ms();
   return true;
+}
+
+// The sessions the memory plan seats at once: of the placement the shortest request gets (a prompt of one token, one
+// token to generate: plan_for_capacity of its request_capacity, as Scheduler::start places them, the whole context's
+// beside a drafter), as many as the device's room, the host's and the host's pageable room left beside the model hold,
+// each counted as admission counts it (PrefixCache::acquire's three, the leases reserve_session takes; any number where
+// the device reports no budget).
+int Engine::sessions_at_once() const {
+  GenerateRequest shortest;
+  shortest.prompt.assign(1, 0);
+  shortest.max_new_tokens = 1;
+  const plan::SessionPlan p = plan_for_capacity(request_capacity(*this, shortest));
+  uint64_t n = ledger_.budget() && p.size.device ? ledger_.available() / p.size.device : uint64_t(INT32_MAX);
+  if (p.size.host) n = std::min(n, host_ledger_.available() / p.size.host);
+  if (const uint64_t unmapped = p.size.host > p.size.host_mapped ? p.size.host - p.size.host_mapped : 0) {
+    const uint64_t pageable = host_pageable_room(), used = host_unmapped_in_use();
+    n = std::min(n, (pageable > used ? pageable - used : 0) / unmapped);
+  }
+  return static_cast<int>(std::min<uint64_t>(n, INT32_MAX));
+}
+
+// batch_timings(): the sessions the memory plan seats at once (sessions_at_once), at most load()'s limit
+// (kDefaultSessions where it is 0), FLYX_MAX_ROWS and a batch's rows, as many as the device makes scratch sequences
+// for, none where that is under two, at the end of the calibration prompt, running rounds together
+// (batch_timing_mixes): each drafter's chains whose rows fit a round of several sessions (batch_rows) on every session,
+// and the target's rounds, plain decoding and lookup rounds (one session's chain beside them where they make no such
+// rows), at the first and last row of each tile of FLYX_MAX_ROWS rows the sessions reach.  Once, after the load's
+// memory plan: no more scratch sequences than the sessions it seats take the device's room, and a step of what the
+// backend keeps for speed given back, or another drafter tried, times nothing that goes.  A batch the backend refuses
+// (for room, for its shape) or a read that fails leaves that timing out; a call that finds the device's context failed
+// (FLYX_ERR_DEVICE: spec::BatchTimer::context_failed) ends the timing at once, returned (else 0).
+int Engine::time_batches() {
+  batch_timings_.clear();
+  size_t plain = plans_.widths.size();
+  for (size_t i = 0; i < plans_.widths.size(); ++i)
+    if (plans_.widths[i] == 0 && plans_.drafters[i] < 0) plain = i;
+  const int limit = session_limit_ == 0 ? kDefaultSessions : session_limit_;
+  int wanted = std::min({limit, int(FLYX_MAX_ROWS), batch_rows()});
+  if (wanted < 2 || plain == plans_.widths.size()) return 0;
+  wanted = std::min(wanted, sessions_at_once());
+  if (wanted < 2) return 0;
+  // As many scratch sessions as the device makes room for, the engine's at most (each holds the prompt by reference),
+  // each leaving the device the plan's reserve at the backend's floor as memory() reports it now, as plan_memory places
+  // the sessions (that floor may have moved since the calibration's rounds left scratch_keep_).
+  const std::vector<int32_t> prompt = calibration_prompt();
+  uint64_t keep = 0;
+  if (flyx_memory_info mi{}; api_->memory && api_->memory(bm_, &mi) == 0 && mi.total) keep = scratch_reserve(mi);
+  spec::BatchTimer timer(api_, bm_, plans_.prefill, prefill_chunk_, prompt, wanted, keep);
+  if (timer.context_failed()) return FLYX_ERR_DEVICE;
+  const int n = timer.size();
+  if (n < wanted && opt_.verbose)
+    log::warn("flyx: timing rounds of %d sessions: %d scratch sessions made", wanted, n);
+  if (n < 2) return 0;
+  // A session's rounds beside the others' (of up to FLYX_MAX_ROWS rows): plain decoding, the lookup rounds, the chains.
+  std::vector<BatchTimingRound> rounds = {{0, -1}};
+  std::vector<flyx_plan*> plan_of = {plans_.rounds[plain]};
+  std::vector<std::string> name_of = {"0"};
+  for (size_t k = 0; k < plans_.given_widths.size(); ++k)
+    if (plans_.given_widths[k] + 1 <= FLYX_MAX_ROWS) {
+      rounds.push_back({plans_.given_widths[k], -1});
+      plan_of.push_back(plans_.given[k]);
+      name_of.push_back("lookup " + std::to_string(plans_.given_widths[k]));
+    }
+  for (size_t i = 0; i < plans_.widths.size(); ++i)
+    if (plans_.drafters[i] >= 0 && plans_.widths[i] > 0 && !plans_.drafter_trees[i] &&
+        plans_.widths[i] + 1 <= FLYX_MAX_ROWS) {
+      rounds.push_back({plans_.widths[i], plans_.drafters[i]});
+      plan_of.push_back(plans_.rounds[i]);
+      name_of.push_back(round_name(i));
+    }
+  std::vector<int> missed;
+  std::string line;
+  for (const BatchTimingMix& mix : batch_timing_mixes(n, batch_rows(), rounds, &missed)) {
+    std::vector<flyx_plan*> plans;
+    std::string label =
+        mix.shape.members >= 2 ? name_of[size_t(mix.rounds[0])] : std::to_string(mix.shape.rows) + " rows";
+    for (int r : mix.rounds) {
+      plans.push_back(plan_of[size_t(r)]);
+      if (mix.shape.members == 1 && rounds[size_t(r)].drafter >= 0) label += " (" + name_of[size_t(r)] + " on one)";
+    }
+    const double ms = timer.time(plans);
+    if (timer.context_failed()) return FLYX_ERR_DEVICE;  // nothing more runs on the device
+    if (ms <= 0) {
+      if (opt_.verbose) log::warn("flyx: timing %d sessions' rounds of %s failed: %s", n, label.c_str(),
+                                  api_->last_error());
+      continue;
+    }
+    BatchCostModel::Timed t = mix.shape;
+    t.ms = ms;
+    batch_timings_.push_back(t);
+    char buf[128];
+    std::snprintf(buf, sizeof(buf), " %s=%.2f ms", label.c_str(), ms);
+    line += buf;
+  }
+  if (!opt_.verbose) return 0;
+  if (!line.empty()) log::info("flyx: rounds of %d sessions together:%s", n, line.c_str());
+  const int reach = std::min(batch_rows(), n * FLYX_MAX_ROWS);
+  for (int tile : missed)  // the target's rows there priced as one session's rounds rise past the rows timed
+    log::info("flyx: rounds of %d sessions together: no rounds of the target make %d to %d rows, none timed there", n,
+              std::max(n, (tile - 1) * FLYX_MAX_ROWS + 1), std::min(tile * FLYX_MAX_ROWS, reach));
+  return 0;
 }
 
 bool Engine::lower_and_time(std::string* err) {
@@ -1194,22 +1333,12 @@ bool Engine::widen_prefill(const plan::KvTiers& tiers, int keep_sessions, int& r
   unmerged_chunk_ = prefill_chunk_;
   prefill_chunk_ = rows;
   workspace_at_[rows] = budget_.workspace.bytes();
-  return true;
+  return true;  // the backend's rows within the wider passes: settle_prefill_rows, at the call
 }
 
 int Engine::prefill_end(int pos, int tokens, int next_cut, int most) const {
-  const int start = pos / prefill_align_ * prefill_align_;
-  const int limit = start + std::min(most > 0 ? std::min(most, prefill_chunk_) : prefill_chunk_, tokens - start);
-  if (!unmerged_chunk_) return limit;
-  int end = start + std::min(unmerged_chunk_, tokens - start);
-  // Class K covers passes longer than a round. Preserve each original short tail, including
-  // one created by a checkpoint or a reused prefix. Only the last joined pass can contain a cut.
-  while (end - pos > FLYX_MAX_ROWS && end < limit && end < next_cut) {
-    const int next = end + std::min(unmerged_chunk_, tokens - end);
-    if (next > limit || std::min(next, next_cut) - end <= FLYX_MAX_ROWS) break;
-    end = next;
-  }
-  return end;
+  return caller_pass_end(pos, tokens, prefill_align_, most > 0 ? std::min(most, prefill_chunk_) : prefill_chunk_,
+                         unmerged_chunk_, next_cut);
 }
 
 bool Engine::give_back() {
@@ -1485,7 +1614,10 @@ bool Engine::load_with_expert_fit(const std::string& path, const EngineOptions& 
     write_plain_probe(plain_load.cache_dir, plain_load.cache_key, plain_load.record);
     return true;
   };
+  // A load that finds the device's context failed (load_lost_device_) ends there, with that message: nothing more runs
+  // on such a device, and a record of plain decoding's load it took stands (the record did not fail).
   if (load_impl(path, opt, err, session_limit, /*warn_deprecated=*/true, plain_load, expert_fit)) return opened();
+  if (load_lost_device_) return false;
   if (plain_load.cached) {
     // A load that took plain decoding's answer from an earlier load's record and failed: the record goes, and the
     // load runs again as without it, the target alone first.
@@ -1495,6 +1627,7 @@ bool Engine::load_with_expert_fit(const std::string& path, const EngineOptions& 
     plain_load = PlainLoad{};
     plain_load.no_cache = true;
     if (load_impl(path, opt, err, session_limit, /*warn_deprecated=*/false, plain_load, expert_fit)) return opened();
+    if (load_lost_device_) return false;
   }
   if (!joint_lowered_) return false;
   // The joint fit's split did not load (a host or device short of what the session needs beside the experts it moved
@@ -1705,9 +1838,11 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   }
   opt_ = opt;
   joint_lowered_ = false;
+  load_lost_device_ = false;
   link_bytes_per_ms_ = 0;
   link_rate_probed_ = false;
   strata_spent_ms_ = 0;  // one probe budget for the whole load, its retries and reopens included
+  session_limit_ = std::max(0, session_limit);
   load_adjustments_.clear();
   unmerged_chunk_ = prefill_cap_ = 0;
   qsa_auto_rounded_sink_ = 0;
@@ -4713,6 +4848,15 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             probe_failed = true;
             break;
           }
+          // C(r) prices a pass of r rows: a prompt of r rows in the passes a load of r-row passes runs it in (the
+          // backend's rows within them: prefill_rows, prefill_passes.h).
+          PassCuts width;
+          width.n = r;
+          width.align = prefill_align_;
+          width.chunk = r;
+          width.rows = backend_prefill_rows(r, err);
+          if (width.rows < 0) return false;
+          const std::vector<PrefillPass> passes = prefill_passes(width);
           flyx_plan* temp_plan = nullptr;
           flyx_plan* use_plan = nullptr;
           if (r <= prefill_chunk_) {
@@ -4753,14 +4897,20 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           }
           flyx_gen_params g{};
           flyx_round_result rr{};
-          bool pass_ok = (api_->rewind(seq, 0, 0) >= 0 && api_->prefill(use_plan, seq, tok_buf.data(), r, &g) == 0 &&
-                          api_->read(seq, &rr) == 0);
+          auto prefill_width = [&] {  // the passes, the last choosing the first token as a prompt's last does
+            for (size_t i = 0; i < passes.size(); ++i)
+              if (api_->prefill(use_plan, seq, tok_buf.data() + passes[i].begin, passes[i].end - passes[i].begin,
+                                i + 1 == passes.size() ? &g : nullptr) != 0)
+                return false;
+            return api_->read(seq, &rr) == 0;
+          };
+          bool pass_ok = api_->rewind(seq, 0, 0) >= 0 && prefill_width();
           double samples[kPassComputeSamples + 1];
           int n_samples = 0;
           auto time_one = [&](double* out_ms) -> bool {
             if (api_->rewind(seq, 0, 0) < 0) return false;
             const double t0 = os::now_ms();
-            if (api_->prefill(use_plan, seq, tok_buf.data(), r, &g) != 0 || api_->read(seq, &rr) != 0) return false;
+            if (!prefill_width()) return false;
             *out_ms = os::now_ms() - t0;
             return true;
           };
@@ -5557,6 +5707,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     const int max_auto = max_auto_prefill_rows();
     if (ok && (wide_prefill || restore) && (asked_ctx == opt_.max_ctx || priced_cut) &&
         prefill_chunk_ < std::min(opt_.max_ctx, max_auto)) {
+      const int unwidened = prefill_chunk_;
       if (!widen_prefill(attempt_tiers, keep_sessions, retry_wide_rows,
                          wide_prefill ? max_auto : std::min(passes_before_cut, max_auto), price ? &*price : nullptr)) {
         // A wider plan can replace the backend's shared scratch even when lowering fails.
@@ -5574,6 +5725,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                          std::to_string(passes_before_cut) + " (a slower prompt)");
         }
       }
+      // The backend's rows for the passes widen_prefill widened (build_and_calibrate_plans settled those it lowered).
+      if (ok && prefill_chunk_ != unwidened && !settle_prefill_rows(err)) return false;
     }
     if (ok && probe_split) {
       // The drafter loaded at a split this load's retries found, which fails the load below, unless the mapped path
@@ -6030,9 +6183,19 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   // turns the plans off) fails the load saying so.  Before, the load reported the model ready, and every request was
   // then refused for memory: memory() answers the failure, so no room was ever counted.
   if (std::string lost; device_failed(&lost)) {
+    load_lost_device_ = true;  // nothing more loads on it (load_with_expert_fit)
     *err = "the GPU failed during the load: " + lost;
     return false;
   }
+  // The rounds of several sessions, as many as the plan seats at once: timed once, with the plans and the budget the
+  // engine keeps.
+  const double batches_at = os::now_ms();
+  const int batches = time_batches();
+  timed_ms_ += os::now_ms() - batches_at;
+  // A round of several sessions can find the device's context failed, as the calibration's can: by its status (the
+  // timing ended at once at the call that returned it) or with none (memory() asked after the timing): the load fails
+  // with the backend's message, as there (build_and_calibrate_plans); nothing more runs on such a device.
+  if (std::string lost; batches == FLYX_ERR_DEVICE || device_failed(&lost)) return round_refused(FLYX_ERR_DEVICE, err);
   t[6] = os::now_ms();
   if (opt_.verbose)
     log::info("flyx: load %.2f s: file %.2f s (%s), tokenizer and chat template %.2f s, backend library "

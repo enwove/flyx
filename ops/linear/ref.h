@@ -25,10 +25,33 @@ inline void linear(const double* x, int rows, int K, const flyx_tensor_view* W, 
   }
 }
 
+// An input of a GEMM on bf16 weights, as backend_abi.h's FLYX_ACT_FORMAT holds it: rounded to bf16 where K % 32 == 0
+// (the tensor-core kernels), as it is where K is not (a round's 1..16 rows on float32 inputs).
+inline double bf16_gemm_input(double v, int K) { return K % 32 == 0 ? round_bf16(v) : v; }
+
 // linear() of bf16-rounded inputs.
 inline void linear_a16(const double* x, int rows, int K, const flyx_tensor_view* W, int N, double* y) {
   std::vector<double> xr(x, x + size_t(rows) * K);
   for (auto& v : xr) v = round_bf16(v);
+  linear(xr.data(), rows, K, W, N, y);
+}
+
+// An input as two bf16 parts hold it (a model with routed experts' GEMMs on bf16 weights of 1..16 rows,
+// gemm_skinny2): its float32 value's bf16 and the bf16 of what that leaves, 16 significant bits; the subtraction is
+// exact.
+inline double round_bf16x2(double v) {
+  const float f = float(v);
+  const float hi = float(round_bf16(f));
+  return double(hi) + round_bf16(f - hi);
+}
+
+// bf16_gemm_input for two bf16 parts: round_bf16x2 where K % 32 == 0, as it is where K is not.
+inline double bf16x2_gemm_input(double v, int K) { return K % 32 == 0 ? round_bf16x2(v) : v; }
+
+// linear() of inputs as two bf16 parts (round_bf16x2).
+inline void linear_a16x2(const double* x, int rows, int K, const flyx_tensor_view* W, int N, double* y) {
+  std::vector<double> xr(x, x + size_t(rows) * K);
+  for (auto& v : xr) v = round_bf16x2(v);
   linear(xr.data(), rows, K, W, N, y);
 }
 

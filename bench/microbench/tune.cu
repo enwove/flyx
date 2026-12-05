@@ -7,11 +7,12 @@
 // and from the same timings the bf16 and nvfp4 rules for shapes no table lists; with NxK arguments, those bf16 GEMMs
 // alone, shape by shape, for a table that inherits the rest: a model's GEMMs as the engine runs them,
 // --backend-opt log_shapes), rows (bf16 GEMMs of 17..64 rows on
-// MiniCPM5-1B's layers, DV's adapters and head: bf16_rows, a round's in three parts, and bf16_draft, a drafting pass's
-// in one, shape by shape and as rules), blocks, blocks_q8, blocks_q8_runs, blocks_round (the GGML block kernels'
-// rules: candidates.toml's families of those names), flash_gqa (FP8 grouped-query prefill on a full staged
-// window), and moe_gate_up (MoE layers' fused gate|up GEMMs on dp4a: a moe_dp4a configuration by block type and rows).
-// FILE: GGUF files; the
+// MiniCPM5-1B's layers, DV's adapters and head: bf16_rows, a round's in the 1..16-row kernel's chunks, and bf16_draft,
+// a drafting pass's in K's, shape by shape and as rules; a round's shapes on k_gemm_skinny_fold too, bf16_fold rules
+// where it is faster), blocks, blocks_q8, blocks_q8_runs, blocks_round (the GGML
+// block kernels' rules: candidates.toml's families of those names), flash_gqa (FP8 grouped-query prefill on a full
+// staged window, and whether the binary16 24:4 prefill takes k_flash_gqa32), and moe_gate_up (MoE layers' fused
+// gate|up GEMMs on dp4a: a moe_dp4a configuration by block type and rows).  FILE: GGUF files; the
 // block families are measured on their block matrices, each type and shape once, weighed by how many the files hold,
 // and moe_gate_up on their fused gate|up expert matrices (ffn_gate_up_exps).
 // Without files: every block type on Qwen3.8-27B's and Qwen3.5-4B's layers, each as many times as those models have
@@ -626,6 +627,8 @@ void tune_exact(const std::vector<Mat>& mats, Bed& bed) {
 }
 
 // ---- the bf16, NVFP4 and W12 GEMMs of Qwen3.5-4B, and Qwen3.8-27B's NVFP4 ones (gemm) ---------------------------------
+// The bf16 rules serve a model's linears; the output head's 1..16 rows take the w12 rules, in W12 and on its bf16 copy
+// alike (gemm_w12_skinny, gemm_skinny3), so the head is here in W12 alone.
 struct GemmShape {
   int fmt, N, K;  // fmt: 0 bf16, 1 nvfp4, 2 w12
   const char* what;
@@ -633,10 +636,10 @@ struct GemmShape {
 const GemmShape kGemmShapes[] = {
     {1, 10240, 2560, "attention q|k|v"}, {1, 12352, 2560, "gdn in (qkv|z|b|a)"}, {1, 18432, 2560, "mlp gate|up"},
     {1, 2560, 9216, "mlp down"},         {1, 2560, 4096, "attention / gdn out"},
-    {0, 248320, 2560, "lm head"},        {0, 10240, 2560, "mtp q|k|v, dflash2 context k|v"},
-    {0, 18432, 2560, "mtp / dflash2 mlp gate|up"}, {0, 2560, 9216, "mtp / dflash2 mlp down"},
-    {0, 2560, 4096, "mtp / dflash2 attention out"}, {0, 2560, 5120, "mtp fc"}, {0, 6144, 2560, "dflash2 q|k|v"},
-    {0, 640, 2560, "dflash2 conv proj"},  {0, 2560, 12800, "dflash2 fc"}, {0, 256, 2560, "dflash2 selector"},
+    {0, 10240, 2560, "mtp q|k|v, dflash2 context k|v"}, {0, 18432, 2560, "mtp / dflash2 mlp gate|up"},
+    {0, 2560, 9216, "mtp / dflash2 mlp down"},         {0, 2560, 4096, "mtp / dflash2 attention out"},
+    {0, 2560, 5120, "mtp fc"},  {0, 6144, 2560, "dflash2 q|k|v"},  {0, 640, 2560, "dflash2 conv proj"},
+    {0, 2560, 12800, "dflash2 fc"}, {0, 256, 2560, "dflash2 selector"},
     {2, 248320, 2560, "lm head in W12 (the same bits as bf16)"},
     // Qwen3.8-27B in NVFP4 (GGML's, repacked), its stacks as the engine forms them.
     {1, 14336, 5120, "27B attention q|k|v"}, {1, 16480, 5120, "27B gdn in (qkv|z|b|a)"},
@@ -692,7 +695,7 @@ std::vector<std::vector<std::array<double, 4>>> tune_gemm_shapes(const std::vect
     std::vector<std::array<double, 4>> ms(nc);
     size_t it = 0;
     for (int c = 0; c < nc; ++c) {
-      if (fp4 && s.K % kFp4Configs[c].span) {
+      if ((fp4 && s.K % kFp4Configs[c].span) || (!fp4 && !bench_skinny_cfg_fits(c, s.N, s.fmt == 2))) {
         ms[c].fill(1e30);
         continue;
       }
@@ -745,7 +748,9 @@ std::vector<std::vector<std::array<double, 4>>> tune_gemm_shapes(const std::vect
       const int nt = fp4 ? kFp4Configs[c].nt : kBf16Configs[c].nt;
       const int w = fp4 ? kFp4Configs[c].warps : kBf16Configs[c].warps;
       const int u = fp4 ? kFp4Configs[c].unroll : kBf16Configs[c].unroll;
-      std::printf("nt = %d, warps = %d, unroll = %d },  #", nt, w, u);
+      std::printf("nt = %d, warps = %d, unroll = %d", nt, w, u);
+      if (!fp4 && kBf16Configs[c].split > 1) std::printf(", split = %d", kBf16Configs[c].split);
+      std::printf(" },  #");
       for (int k = b; k <= e; ++k) std::printf(" r%d %.0f", kBands[k][2], bytes / 1e9 / (ms[c][k] / 1e3));
       std::printf("\n");
       b = e + 1;
@@ -788,8 +793,8 @@ void print_gemm_rules(const std::vector<std::vector<std::array<double, 4>>>& ms)
   int pick[4];
   for (int b = 0; b < 4; ++b) {
     pick[b] = 0;
-    for (int c = 1; c < kSkinnyConfigs; ++c)
-      if (slowdown(0, c, b, false) < slowdown(0, pick[b], b, false)) pick[b] = c;
+    for (int c = 1; c < kSkinnyConfigs; ++c)  // a split configuration serves its shapes' own rules alone
+      if (kBf16Configs[c].split == 1 && slowdown(0, c, b, false) < slowdown(0, pick[b], b, false)) pick[b] = c;
   }
   for (int b = 0; b < 4;) {
     int e = b;
@@ -871,8 +876,56 @@ void tune_flash_gqa_rows(int rows) {
   CK(cudaFree(cache));
 }
 
+// The binary16 24:4 head dim 256 prefill on k_flash_gqa (16-key softmax steps) and on k_flash_gqa32 (32-key): the
+// passes of a 65,536-token prompt in 4096 rows, and of 16,384 tokens in 1024 and in 256, each pass's two kernels in
+// both orders; the shape takes k_flash_gqa32 (at every row count: its softmax decides the bits) when it takes less
+// time in all.
+void tune_flash_gqa32() {
+  constexpr int nh = 24, nkv = 4, hd = 256, keys = 65536, most = 4096;
+  float *q, *gate, *out;
+  kv16 *K, *V;
+  DevParams* P;
+  CK(cudaMalloc(&q, size_t(most) * nh * hd * sizeof(float)));
+  CK(cudaMalloc(&gate, size_t(most) * nh * hd * sizeof(float)));
+  CK(cudaMalloc(&out, size_t(most) * nh * hd * sizeof(float)));
+  CK(cudaMalloc(&K, size_t(keys) * nkv * hd * sizeof(kv16)));
+  CK(cudaMalloc(&V, size_t(keys) * nkv * hd * sizeof(kv16)));
+  CK(cudaMalloc(&P, sizeof(DevParams)));
+  CK(cudaMemset(P, 0, sizeof(DevParams)));
+  k_fill_f<<<1024, 256>>>(q, size_t(most) * nh * hd, 3u, -2.f, 4.f);
+  k_fill_f<<<1024, 256>>>(gate, size_t(most) * nh * hd, 5u, -2.f, 4.f);
+  k_fill_kv<<<1024, 256>>>(K, size_t(keys) * nkv * hd, 7u, -2.f, 4.f);
+  k_fill_kv<<<1024, 256>>>(V, size_t(keys) * nkv * hd, 11u, -2.f, 4.f);
+  const KvRef kv{K, V, nullptr, nullptr};
+  KernelOptions plain = g_bench_opts;
+  plain.tuning = -1;  // no table: k_flash_gqa
+  const Launch LP{0, &g_bench_scratch, &plain};
+  std::array<double, 3> sum16{}, sum32{};
+  const int chunks[3] = {4096, 1024, 256}, totals[3] = {keys, 16384, 16384};
+  for (int c = 0; c < 3; ++c)
+    for (int p0 = 0; p0 < totals[c]; p0 += chunks[c]) {
+      const int rows = chunks[c];
+      auto hb3 = [&] { attention_flash(q, kv, nh, nkv, hd, rows, 0.0625f, P, gate, nh * hd, out, nh * hd, LP, p0); };
+      auto g32 = [&] {
+        if (!attention_flash_gqa32(q, kv, nh, nkv, hd, rows, 0.0625f, P, gate, nh * hd, out, nh * hd, BL(0), p0))
+          std::exit(2);
+      };
+      const double a = time_ms(hb3, 3), b = time_ms(g32, 3), b2 = time_ms(g32, 3), a2 = time_ms(hb3, 3);
+      sum16[c] += (a + a2) / 2;
+      sum32[c] += (b + b2) / 2;
+    }
+  std::printf("\n# binary16 24:4 HD 256 prefill, ms a layer: k_flash_gqa | k_flash_gqa32\n");
+  for (int c = 0; c < 3; ++c)
+    std::printf("#   %d tokens in %d-row passes: %.3f | %.3f\n", totals[c], chunks[c], sum16[c], sum32[c]);
+  const double all16 = sum16[0] + sum16[1] + sum16[2], all32 = sum32[0] + sum32[1] + sum32[2];
+  if (all32 < all16)
+    std::printf("[[flash_gqa]]\nfp8 = false\nnh = %d\nnkv = %d\nhd = %d\nkernel = \"gqa32\"\n", nh, nkv, hd);
+  for (void* p : {(void*)q, (void*)gate, (void*)out, (void*)K, (void*)V, (void*)P}) CK(cudaFree(p));
+}
+
 void tune_flash_gqa() {
   for (int rows : {256, 1024}) tune_flash_gqa_rows(rows);
+  tune_flash_gqa32();
 }
 
 // ---- MoE layers' fused gate|up GEMMs on dp4a (moe_gate_up) ----------------------------------------------------------
@@ -1126,10 +1179,12 @@ int tune_strata_placement(const char* file) {
   }
   return 0;
 }
-// ---- bf16 GEMMs of 17..64 rows on k_gemm_skinny_mt (rows): bf16_rows and bf16_draft --------------------------------
-// MiniCPM5-1B's layers and head, what a tree round of more than 16 rows verifies (bf16_rows), and the
+// ---- bf16 GEMMs of 17..64 rows on k_gemm_skinny_mt and k_gemm_skinny_fold (rows): bf16_rows, bf16_draft, bf16_fold --
+// MiniCPM5-1B's layers, what a tree round of more than 16 rows verifies (bf16_rows), and the
 // shapes the first weight of each of a DV canvas pass's launches has (bf16_draft: dv_context's gemm_draft picks its
-// tile and unroll by it; the chunks are K's, gemm_draft_chunks, so only those configurations are measured).
+// tile and unroll by it; the chunks are K's, gemm_draft_chunks, so only those configurations are measured).  An output
+// head's bf16_rows rule serves the three-part kernels of its W12 and bf16 copies (k_gemm_w12_mt, k_gemm_skinny3_mt),
+// which `cuda_bench head NxK` times in every configuration of 16 chunks, not k_gemm_skinny_mt: no head here.
 struct MtShape {
   const char* family;
   int N, K;
@@ -1138,20 +1193,25 @@ struct MtShape {
 const MtShape kMtShapes[] = {
     {"bf16_rows", 2560, 1536, "MiniCPM5-1B q|k|v"},        {"bf16_rows", 1536, 2048, "MiniCPM5-1B out"},
     {"bf16_rows", 9216, 1536, "MiniCPM5-1B gate|up"},      {"bf16_rows", 1536, 4608, "MiniCPM5-1B down"},
-    {"bf16_rows", 130560, 1536, "MiniCPM5-1B head"},       {"bf16_draft", 2560, 1536, "DV canvas q|k|v (and a)"},
-    {"bf16_draft", 2048, 256, "DV canvas b of q, k, v"},   {"bf16_draft", 1536, 2048, "DV canvas out (and a)"},
-    {"bf16_draft", 1536, 256, "DV canvas b of out, down"}, {"bf16_draft", 9216, 1536, "DV canvas gate|up (and a)"},
-    {"bf16_draft", 4608, 256, "DV canvas b of gate, up"},  {"bf16_draft", 1536, 4608, "DV canvas down (and a)"},
-    {"bf16_draft", 130560, 1536, "DV canvas head"}};
+    {"bf16_draft", 2560, 1536, "DV canvas q|k|v (and a)"}, {"bf16_draft", 2048, 256, "DV canvas b of q, k, v"},
+    {"bf16_draft", 1536, 2048, "DV canvas out (and a)"},   {"bf16_draft", 1536, 256, "DV canvas b of out, down"},
+    {"bf16_draft", 9216, 1536, "DV canvas gate|up (and a)"}, {"bf16_draft", 4608, 256, "DV canvas b of gate, up"},
+    {"bf16_draft", 1536, 4608, "DV canvas down (and a)"},  {"bf16_draft", 130560, 1536, "DV canvas head"}};
 const int kMtBands[3][3] = {{17, 32, 32}, {33, 48, 48}, {49, 64, 64}};  // lo, hi, rows measured
+// A round's chunks: the 1..16-row kernel's K partition (gemm_decode.cu kSkinnyChunks; gen_gemm_tables.py checks the
+// rules for it).
+constexpr int kRoundMtChunks = 16;
 
-// Per shape and band of rows the fastest configuration of its family's parts (a drafting pass's: of its K's chunks);
-// returns ms[shape][configuration][band] (infinite where it may not serve).
-std::vector<std::vector<std::array<double, 3>>> tune_mt_shapes() {
+// Per shape and band of rows the fastest configuration in its family's chunks (a round's: the 1..16-row kernel's 16;
+// a drafting pass's: its K's), on the bf16 rows staged once in the scratch (as a round's fused producers leave them),
+// the kernel alone; a round's shapes on k_gemm_skinny_fold too: its rules (bf16_fold) for the bands where its fastest
+// configuration is faster than k_gemm_skinny_mt's.  Returns ms[shape][bf16_mt configuration][band] (infinite where it
+// may not serve).
+std::vector<std::vector<std::array<double, 3>>> tune_mt_shapes(const std::vector<MtShape>& shapes) {
   std::vector<std::vector<std::array<double, 3>>> all;
-  for (const MtShape& s : kMtShapes) {
-    const int parts = std::strcmp(s.family, "bf16_rows") == 0 ? 3 : 1;
-    const bool draft = parts == 1;
+  for (const MtShape& s : shapes) {
+    const bool draft = std::strcmp(s.family, "bf16_rows") != 0;
+    const int chunks = draft ? gemm_draft_chunks(s.K) : kRoundMtChunks;
     const size_t bytes = size_t(s.N) * s.K * 2;
     const size_t copies = std::max<size_t>(1, (512ull << 20) / bytes + 1);
     std::vector<bf16*> w(copies);
@@ -1163,26 +1223,39 @@ std::vector<std::vector<std::array<double, 3>>> tune_mt_shapes() {
     CK(cudaMalloc(&x, size_t(64) * s.K * 4));
     k_fill_f<<<64, 256>>>(x, size_t(64) * s.K, 7u, -1.f, 2.f);
     CK(cudaMalloc(&y, size_t(64) * s.N * 4));
-    std::vector<std::array<double, 3>> ms(kMtConfigCount);
+    stage_bf16(x, s.K, 64, s.K, BL(0));  // the rows every timing reads (x null: the scratch's)
     size_t it = 0;
-    for (int c = 0; c < kMtConfigCount; ++c) {
-      ms[c].fill(1e30);
-      if (kMtConfigs[c].parts != parts || (draft && kMtConfigs[c].chunks != gemm_draft_chunks(s.K))) continue;
+    // the median of five means of 10 calls of the kernel at each band's rows
+    auto band_ms = [&](auto run) {
+      std::array<double, 3> t;
       for (int b = 0; b < 3; ++b) {
         std::vector<double> runs;
-        for (int rep = 0; rep < 5; ++rep)
-          runs.push_back(time_ms([&] {
-            gemm_skinny_mt_cfg(c, x, s.K, w[it++ % copies], s.N, s.K, y, s.N, kMtBands[b][2], false, BL(0));
-          }, 10));
+        for (int rep = 0; rep < 5; ++rep) runs.push_back(time_ms([&] { run(w[it++ % copies], kMtBands[b][2]); }, 10));
         std::sort(runs.begin(), runs.end());
-        ms[c][b] = runs[2];
+        t[b] = runs[2];
       }
+      return t;
+    };
+    std::vector<std::array<double, 3>> ms(kMtConfigCount);
+    for (int c = 0; c < kMtConfigCount; ++c) {
+      ms[c].fill(1e30);
+      if (kMtConfigs[c].chunks != chunks) continue;
+      ms[c] = band_ms([&](const bf16* wc, int rows) {
+        gemm_skinny_mt_cfg(c, nullptr, s.K, wc, s.N, s.K, y, s.N, rows, false, BL(0));
+      });
     }
-    int pick[3];
+    std::vector<std::array<double, 3>> fold(draft ? 0 : kFoldConfigCount);
+    for (int c = 0; c < int(fold.size()); ++c)
+      fold[c] = band_ms([&](const bf16* wc, int rows) {
+        gemm_skinny_fold_cfg(c, nullptr, s.K, wc, s.N, s.K, y, s.N, rows, false, BL(0));
+      });
+    int pick[3], fpick[3] = {-1, -1, -1};
     for (int b = 0; b < 3; ++b) {
       pick[b] = 0;
       for (int c = 1; c < kMtConfigCount; ++c)
         if (ms[c][b] < ms[pick[b]][b]) pick[b] = c;
+      for (int c = 0; c < int(fold.size()); ++c)
+        if (fold[c][b] < ms[pick[b]][b] && (fpick[b] < 0 || fold[c][b] < fold[fpick[b]][b])) fpick[b] = c;
     }
     std::printf("\n[[gemm]]  # %s\nformat = \"%s\"\nn = %d\nk = %d\nrules = [\n", s.what, s.family, s.N, s.K);
     for (int b = 0; b < 3;) {
@@ -1192,14 +1265,33 @@ std::vector<std::vector<std::array<double, 3>>> tune_mt_shapes() {
       if (draft)
         std::printf("  { rows = [%d, %d], nt = %d, unroll = %d },  #", kMtBands[b][0], kMtBands[e][1], c.nt, c.unroll);
       else
-        std::printf("  { rows = [%d, %d], nt = %d, chunks = %d, unroll = %d, parts = %d },  #", kMtBands[b][0],
-                    kMtBands[e][1], c.nt, c.chunks, c.unroll, c.parts);
+        std::printf("  { rows = [%d, %d], nt = %d, chunks = %d, unroll = %d },  #", kMtBands[b][0], kMtBands[e][1],
+                    c.nt, c.chunks, c.unroll);
       for (int k = b; k <= e; ++k)
         std::printf(" r%d %.0f (%.1f us)", kMtBands[k][2], bytes / 1e9 / (ms[pick[b]][k] / 1e3), ms[pick[b]][k] * 1e3);
       std::printf("\n");
       b = e + 1;
     }
     std::printf("]\n");
+    if (fpick[0] >= 0 || fpick[1] >= 0 || fpick[2] >= 0) {
+      std::printf("\n[[gemm]]  # %s on k_gemm_skinny_fold (k_gemm_skinny_mt's in brackets)\nformat = \"bf16_fold\"\n"
+                  "n = %d\nk = %d\nrules = [\n", s.what, s.N, s.K);
+      for (int b = 0; b < 3;) {
+        int e = b;
+        while (e + 1 < 3 && fpick[e + 1] == fpick[b]) ++e;
+        if (fpick[b] >= 0) {
+          const FoldConfig& c = kFoldConfigs[fpick[b]];
+          std::printf("  { rows = [%d, %d], warps = %d, tiles = %d, group = %d%s },  #", kMtBands[b][0],
+                      kMtBands[e][1], c.warps, c.tiles, c.group, c.load == kFoldLoadCs ? ", load = \"cs\"" : "");
+          for (int k = b; k <= e; ++k)
+            std::printf(" r%d %.0f (%.1f us; %.0f)", kMtBands[k][2], bytes / 1e9 / (fold[fpick[b]][k] / 1e3),
+                        fold[fpick[b]][k] * 1e3, bytes / 1e9 / (ms[pick[k]][k] / 1e3));
+          std::printf("\n");
+        }
+        b = e + 1;
+      }
+      std::printf("]\n");
+    }
     std::fflush(stdout);
     for (bf16* p : w) cudaFree(p);
     cudaFree(x);
@@ -1209,12 +1301,10 @@ std::vector<std::vector<std::array<double, 3>>> tune_mt_shapes() {
   return all;
 }
 
-// The configuration of bf16_mt with this tile, chunks, unroll and parts, or -1.
-int mt_config(int nt, int chunks, int unroll, int parts) {
+// The configuration of bf16_mt with this tile, chunks and unroll, or -1.
+int mt_config(int nt, int chunks, int unroll) {
   for (int c = 0; c < kMtConfigCount; ++c)
-    if (kMtConfigs[c].nt == nt && kMtConfigs[c].chunks == chunks && kMtConfigs[c].unroll == unroll &&
-        kMtConfigs[c].parts == parts)
-      return c;
+    if (kMtConfigs[c].nt == nt && kMtConfigs[c].chunks == chunks && kMtConfigs[c].unroll == unroll) return c;
   return -1;
 }
 
@@ -1229,7 +1319,7 @@ void print_mt_rules(const std::vector<std::vector<std::array<double, 3>>>& ms) {
     // the shape's K (-1: not compiled).
     auto serves = [&](int c, size_t i) {
       const MtConfig& m = kMtConfigs[c];
-      return draft ? mt_config(m.nt, gemm_draft_chunks(kMtShapes[i].K), m.unroll, 1) : c;
+      return draft ? mt_config(m.nt, gemm_draft_chunks(kMtShapes[i].K), m.unroll) : c;
     };
     int pick[3];
     for (int b = 0; b < 3; ++b) {
@@ -1237,7 +1327,8 @@ void print_mt_rules(const std::vector<std::vector<std::array<double, 3>>>& ms) {
       pick[b] = -1;
       for (int c = 0; c < kMtConfigCount; ++c) {
         const MtConfig& m = kMtConfigs[c];
-        if (draft && (m.parts != 1 || m.chunks != partitions[0] || mt_config(m.nt, partitions[1], m.unroll, 1) < 0))
+        if (draft ? m.chunks != partitions[0] || mt_config(m.nt, partitions[1], m.unroll) < 0
+                  : m.chunks != kRoundMtChunks)
           continue;
         double s = 0;
         for (size_t i = 0; i < std::size(kMtShapes); ++i) {
@@ -1258,8 +1349,8 @@ void print_mt_rules(const std::vector<std::vector<std::array<double, 3>>>& ms) {
       if (draft)
         std::printf("  { rows = [%d, %d], nt = %d, unroll = %d },\n", kMtBands[b][0], kMtBands[e][1], c.nt, c.unroll);
       else
-        std::printf("  { rows = [%d, %d], nt = %d, chunks = %d, unroll = %d, parts = %d },\n", kMtBands[b][0],
-                    kMtBands[e][1], c.nt, c.chunks, c.unroll, c.parts);
+        std::printf("  { rows = [%d, %d], nt = %d, chunks = %d, unroll = %d },\n", kMtBands[b][0], kMtBands[e][1],
+                    c.nt, c.chunks, c.unroll);
       b = e + 1;
     }
     std::printf("]\n");
@@ -1277,7 +1368,7 @@ int tune(int argc, char** argv) {
   }
   std::set<std::string> families;
   std::vector<std::string> files;
-  std::vector<std::string> given;  // NxK: bf16 GEMMs of a model (their comments' text)
+  std::vector<std::string> given;  // NxK: a model's bf16 linears (their comments' text), never its output head
   std::vector<GemmShape> shapes;
   for (int i = 0; i < argc; ++i) {
     std::string a = argv[i];
@@ -1326,8 +1417,8 @@ int tune(int argc, char** argv) {
   std::printf("sku = \"%s\"\ndevices = [\"%s\"]\n", sku.c_str(), p.name);
   std::fflush(stdout);
 
-  if (!shapes.empty() && !want("gemm")) {
-    std::fprintf(stderr, "cuda_bench tune: NxK shapes are the gemm family's: name gemm among the families\n");
+  if (!shapes.empty() && !want("gemm") && !want("rows")) {
+    std::fprintf(stderr, "cuda_bench tune: NxK shapes are the gemm and rows families': name one among the families\n");
     return 2;
   }
   if (want("flash_gqa")) tune_flash_gqa();
@@ -1340,7 +1431,14 @@ int tune(int argc, char** argv) {
     gemm_ms = tune_gemm_shapes(std::vector<GemmShape>(std::begin(kGemmShapes), std::end(kGemmShapes)));
   }
   std::vector<std::vector<std::array<double, 3>>> mt_ms;
-  if (want("rows")) mt_ms = tune_mt_shapes();
+  if (want("rows") && !shapes.empty()) {  // the given shapes' bf16 GEMMs of 17..64 rows (bf16_rows) alone
+    std::vector<MtShape> rows;
+    for (size_t i = 0; i < shapes.size(); ++i)
+      rows.push_back({"bf16_rows", shapes[i].N, shapes[i].K, given[i].c_str()});
+    (void)tune_mt_shapes(rows);
+  } else if (want("rows")) {
+    mt_ms = tune_mt_shapes(std::vector<MtShape>(std::begin(kMtShapes), std::end(kMtShapes)));
+  }
   const bool blocks = want("blocks") || want("blocks_q8") || want("blocks_q8_runs") || want("blocks_round");
   const std::vector<Mat> mats = blocks ? block_matrices(files) : std::vector<Mat>();
   const std::vector<MoeMat> moe = want("moe_gate_up") ? moe_matrices(files) : std::vector<MoeMat>();

@@ -20,6 +20,15 @@ namespace {
 // that feed a sum are rounded explicitly (__fmul_rn / __fmaf_rn): left to
 // contraction, the compiler may fuse differently in two kernels.
 
+// Input j (0 .. ck - 2) of channel c's window after `rows` rows of `mixed` (rows of C, the inputs a round's replay slot
+// keeps before the conv) on from window w: what a fold moves the window to (k_gdn_conv_fold, and a round's kernels
+// folding the last round's pending fold first, folds_first).
+__device__ __forceinline__ float gdn_folded_input(const float* w, const float* mixed, int rows, int C, int ck, int c,
+                                                  int j) {
+  const int pos = rows - (ck - 1) + j;
+  return pos >= 0 ? mixed[size_t(pos) * C + c] : w[size_t(ck - 1 + pos) * C + c];
+}
+
 // Causal conv (+SiLU) of one channel over up to NR rows from r0.
 // x[i] is the input at row r0 - (ck - 1) + i: `mixed`, or before row 0 the
 // window w ([ck - 1][C]).  All loads are issued before any use (a loop that
@@ -46,6 +55,23 @@ struct GdnConvIn {
 #pragma unroll
     for (int i = 0; i < kMaxCk - 1; ++i)
       if (i < ck - 1 && r0 - (ck - 1) + i < 0) x[i] = w[size_t(r0 + i) * C + c];
+  }
+  // load_before's from row 0 with the last round's fold pending: the window after its `rows` accepted rows (`mixed`,
+  // its replay slot's) on from the window it started from (w_from), gdn_folded_input's.
+  __device__ __forceinline__ void load_folded(const float* conv_w, const float* w_from, const float* mixed, int rows,
+                                              int C, int ck, int c) {
+#pragma unroll
+    for (int j = 0; j < kMaxCk; ++j)
+      if (j < ck) cw[j] = conv_w[size_t(c) * ck + j];
+#pragma unroll
+    for (int i = 0; i < kMaxCk - 1; ++i)
+      if (i < ck - 1) x[i] = gdn_folded_input(w_from, mixed, rows, C, ck, c, i);
+  }
+  // The window before row 0 (its ck - 1 inputs) into w_out ([ck - 1][C]).
+  __device__ __forceinline__ void store_before(float* w_out, int C, int ck, int c) const {
+#pragma unroll
+    for (int i = 0; i < kMaxCk - 1; ++i)
+      if (i < ck - 1) w_out[size_t(i) * C + c] = x[i];
   }
   template <class T>
   __device__ __forceinline__ void load_rows(const T* mixed, int ld, int ck, int c, int r0, int n) {
@@ -98,6 +124,20 @@ struct GdnConvStream {
       for (int j = 0; j < ck - 1; ++j) w[j] = w_cur[size_t(j) * C + c];
     }
   }
+  // load_before's with the last round's fold pending: the window after its `rows` accepted rows (`mixed`, its replay
+  // slot's) on from the window it started from (w_from), gdn_folded_input's.
+  __device__ __forceinline__ void load_folded(const float* conv_w, const float* w_from, const float* mixed, int rows,
+                                              int C, int ck, int c) {
+    if constexpr (CK > 0) {
+#pragma unroll
+      for (int j = 0; j < CK; ++j) cw[j] = conv_w[size_t(c) * CK + j];
+#pragma unroll
+      for (int j = 0; j < CK - 1; ++j) w[j] = gdn_folded_input(w_from, mixed, rows, C, CK, c, j);
+    } else {
+      for (int j = 0; j < ck; ++j) cw[j] = conv_w[size_t(c) * ck + j];
+      for (int j = 0; j < ck - 1; ++j) w[j] = gdn_folded_input(w_from, mixed, rows, C, ck, c, j);
+    }
+  }
   __device__ __forceinline__ float step(float x, int ck) {
     if constexpr (CK > 0) {
       float acc = __fmul_rn(x, cw[CK - 1]);
@@ -136,12 +176,22 @@ __device__ __forceinline__ void gdn_gates(float b, float a, float A_log, float d
 // block) or from `mixed` (the others: kConvRows >= ck - 1, so only the first
 // block reads the window).  The first block's thread also writes the advanced
 // window to slot win_out_sel (>= 0; may be win_sel), unless skip says not to.
+// win_sel kSlotFolded (a round's): the first block's threads fold the last
+// round's pending fold into their channel's window first (folds_first), a
+// round that does nothing else (P->stopped) too.
 template <int CK, class TIn = float>
 __global__ void k_gdn_conv(const TIn* __restrict__ mixed, int ld_mixed, const float* __restrict__ conv_w,
                            float* __restrict__ win, size_t win_stride, int win_sel, int win_out_sel, int skip,
-                           GdnBufs bufs, int bufs_sel, const DevParams* P, int rows, int snap_sel, int snap_row) {
+                           GdnBufs bufs, int bufs_sel, const DevParams* P_dev, int rows, int snap_sel, int snap_row) {
   pdl_trigger();
-  if (bufs.slot_stride > 0 && P->stopped) return;  // noop in-flight round must not clobber a prior round's replay slot
+  // P's fields loaded at once: the slots below depend on several of them, and a load behind another (the pending
+  // fold's rows behind P->fold) would hold the state's or the window's read back by a round trip.
+  const DevParams own = *P_dev;
+  const DevParams* P = &own;
+  const int folds = blockIdx.y == 0 ? folds_first(P, win_sel) : 0;
+  // A no-op in-flight round must not clobber a prior round's replay slot.
+  const bool idle = bufs.slot_stride > 0 && P->stopped;
+  if (idle && !folds) return;
   const int C = bufs.d.C(), ck = CK > 0 ? CK : bufs.d.ck;
   const int kd = bufs.d.nk * bufs.d.dk, vd = bufs.d.nv * bufs.d.dv;
   const int c = blockIdx.x * blockDim.x + threadIdx.x;
@@ -155,7 +205,12 @@ __global__ void k_gdn_conv(const TIn* __restrict__ mixed, int ld_mixed, const fl
   float* ws = snap_local >= 0 ? win + size_t(slot_of(P, snap_sel)) * win_stride : nullptr;
 
   GdnConvStream<CK> st;
-  if (blockIdx.y == 0) {
+  if (folds) {  // the window the last round's accepted rows leave, where its commit would have put it
+    st.load_folded(conv_w, win + size_t(slot_of(P, kSlotLast)) * win_stride, slot_base(bufs, P, kSlotLast), folds,
+                   C, ck, c);
+    st.store_window(win + size_t(slot_of(P, kSlotCur)) * win_stride, C, ck, c);
+    if (idle) return;
+  } else if (blockIdx.y == 0) {
     st.load_before(conv_w, w, C, ck, c);
   } else if constexpr (CK > 0) {
 #pragma unroll
@@ -199,16 +254,23 @@ __global__ void k_gdn_conv(const TIn* __restrict__ mixed, int ld_mixed, const fl
   }
 }
 
-// A tree round's rows (rows <= kConvRows; the window is folded at the commit): row r's inputs before it are its
-// ancestors' at the depths above it, then the window's; the same products in the same order as GdnConvIn::out.  The
-// loads go first as in k_gdn_conv; a thread's inputs then sit in shared memory, indexed by the path.  grid
-// ceil(C / 256); block 256.
+// A tree round's rows (rows <= kConvRows; the window goes on to the accepted path's rows after the round, the fold its
+// commit leaves pending): row r's inputs before it are its ancestors' at the depths above it, then the window's; the
+// same products in the same order as GdnConvIn::out.  The loads go first as in k_gdn_conv; a thread's inputs then sit
+// in shared memory, indexed by the path.  grid ceil(C / 256); block 256.  win_sel kSlotFolded: each thread folds the
+// last round's pending fold into its channel's window first, as k_gdn_conv's.
 template <int CK>
-__global__ void k_gdn_conv_tree(const float* mixed, int ld_mixed, const float* conv_w, const float* win,
-                                size_t win_stride, int win_sel, GdnBufs bufs, int bufs_sel, const DevParams* P, int rows,
-                                const TreeRows* tree) {
+__global__ void k_gdn_conv_tree(const float* mixed, int ld_mixed, const float* conv_w, float* win,
+                                size_t win_stride, int win_sel, GdnBufs bufs, int bufs_sel, const DevParams* P_dev,
+                                int rows, const TreeRows* tree) {
   pdl_trigger();
-  if (bufs.slot_stride > 0 && P->stopped) return;
+  // P's fields loaded at once: the slots below depend on several of them, and a load behind another (the pending
+  // fold's rows behind P->fold) would hold the state's or the window's read back by a round trip.
+  const DevParams own = *P_dev;
+  const DevParams* P = &own;
+  const int folds = folds_first(P, win_sel);
+  const bool idle = bufs.slot_stride > 0 && P->stopped;
+  if (idle && !folds) return;
   constexpr int NX = kConvRows + GdnConvIn<CK>::kMaxCk - 1;
   __shared__ float xs[NX][256];
   __shared__ unsigned char t_depth[kConvRows], t_path[kConvRows][kConvRows];
@@ -222,7 +284,15 @@ __global__ void k_gdn_conv_tree(const float* mixed, int ld_mixed, const float* c
   if (c >= C) return;
   const int n = min(kConvRows, rows);
   GdnConvIn<CK> in;
-  in.load(mixed, ld_mixed, conv_w, win + size_t(slot_of(P, win_sel)) * win_stride, C, ck, c, 0, n);
+  if (folds) {  // the window the last round's accepted rows leave, where its commit would have put it
+    in.load_folded(conv_w, win + size_t(slot_of(P, kSlotLast)) * win_stride, slot_base(bufs, P, kSlotLast), folds,
+                   C, ck, c);
+    in.store_before(win + size_t(slot_of(P, kSlotCur)) * win_stride, C, ck, c);
+    if (idle) return;
+    in.load_rows(mixed, ld_mixed, ck, c, 0, n);
+  } else {
+    in.load(mixed, ld_mixed, conv_w, win + size_t(slot_of(P, win_sel)) * win_stride, C, ck, c, 0, n);
+  }
 #pragma unroll
   for (int i = 0; i < NX; ++i) xs[i][threadIdx.x] = in.x[i];  // the thread's own column: no barrier
   float* B = slot_base(bufs, P, bufs_sel);
@@ -248,10 +318,9 @@ __global__ void k_gdn_conv_tree(const float* mixed, int ld_mixed, const float* c
 // eliminates the local-memory shift buffer on the common CK == 4 path.
 template <int CK = 0>
 __global__ void k_gdn_conv_fold(float* win, size_t win_stride, int in_sel, int out_sel, GdnBufs bufs, int bufs_sel,
-                                const DevParams* P, int rows, const int* rows_dev, int skip_if_noop,
-                                const GdnLayer* layers) {
+                                const DevParams* P, int rows, const int* rows_dev, int skip, const GdnLayer* layers) {
   pdl_trigger();
-  if (skip_if_noop && P->noop) return;
+  if (skip_now(skip, P)) return;
   if (layers) {
     win = layers[blockIdx.y].win;
     bufs.base = layers[blockIdx.y].replay;
@@ -265,20 +334,15 @@ __global__ void k_gdn_conv_fold(float* win, size_t win_stride, int in_sel, int o
   float* wo = win + size_t(slot_of(P, out_sel)) * win_stride;
   const float* mixed = slot_base(bufs, P, bufs_sel);
   if constexpr (CK == 4) {
-    const int p0 = rows - 3, p1 = rows - 2, p2 = rows - 1;
-    const float v0 = p0 >= 0 ? mixed[size_t(p0) * C + c] : wi[size_t(3 + p0) * C + c];
-    const float v1 = p1 >= 0 ? mixed[size_t(p1) * C + c] : wi[size_t(3 + p1) * C + c];
-    const float v2 = p2 >= 0 ? mixed[size_t(p2) * C + c] : wi[size_t(3 + p2) * C + c];
+    const float v0 = gdn_folded_input(wi, mixed, rows, C, 4, c, 0), v1 = gdn_folded_input(wi, mixed, rows, C, 4, c, 1),
+                v2 = gdn_folded_input(wi, mixed, rows, C, 4, c, 2);
     wo[size_t(0) * C + c] = v0;
     wo[size_t(1) * C + c] = v1;
     wo[size_t(2) * C + c] = v2;
   } else {
     const int w = ck - 1;
     float hist[7];
-    for (int j = 0; j < w; ++j) {
-      const int pos = rows - w + j;
-      hist[j] = pos >= 0 ? mixed[size_t(pos) * C + c] : wi[size_t(w + pos) * C + c];
-    }
+    for (int j = 0; j < w; ++j) hist[j] = gdn_folded_input(wi, mixed, rows, C, ck, c, j);
     for (int j = 0; j < w; ++j) wo[size_t(j) * C + c] = hist[j];
   }
 }
@@ -332,21 +396,31 @@ __global__ void k_gdn_prep(GdnBufs bufs, int bufs_sel, const TIn* b, const TIn* 
   }
 }
 
-// grid (nv, ceil(dv / 8)); block 256: one warp per state column, 4 key dims per lane (dk <= 128).
+// grid (nv, ceil(dv / 8)); block 256: one warp per state column, 4 key dims per lane (dk <= 128).  in_sel kSlotFolded
+// (a round's): the last round's pending fold first (folds_first), its accepted rows from its replay slot ahead of this
+// pass's rows in the same loop (one copy of the steps' arithmetic: the commit's, gdn_fold_layers' on these shapes),
+// the state after them stored where the commit stores it, whatever the pass then skips.
 __global__ void __launch_bounds__(256) k_gdn_recur(float* S, size_t s_stride, int in_sel, int out_sel, GdnBufs bufs,
-                                                   int bufs_sel, const DevParams* P, float* out, int rows,
+                                                   int bufs_sel, const DevParams* P_dev, float* out, int rows,
                                                    const int* rows_dev, int skip) {
   pdl_trigger();
-  if ((skip == kSkipIfNoop && P->noop) || (skip == kSkipIfStopped && P->stopped)) return;
+  // P's fields loaded at once: the slots below depend on several of them, and a load behind another (the pending
+  // fold's rows behind P->fold) would hold the state's or the window's read back by a round trip.
+  const DevParams own = *P_dev;
+  const DevParams* P = &own;
+  const int folds = folds_first(P, in_sel);
+  const bool skip_rows = skip_now(skip, P);
+  if (skip_rows && !folds) return;
   const GdnDims d = bufs.d;
   const int h = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int j = blockIdx.y * 8 + warp;
   if (j >= d.dv) return;
   if (rows_dev) rows = *rows_dev + 1;
+  if (skip_rows) rows = 0;
   const int kh = d.key_head(h);
-  const float* sin_ = S + size_t(slot_of(P, in_sel)) * s_stride + (size_t(h) * d.dv + j) * d.dk;
+  const float* sin_ = S + size_t(slot_of(P, folds ? kSlotLast : in_sel)) * s_stride + (size_t(h) * d.dv + j) * d.dk;
   const float* B = slot_base(bufs, P, bufs_sel);
-  const float* vbuf = B + bufs.o_v();
+  const float* Bl = slot_base(bufs, P, kSlotLast);
   const int vd = d.nv * d.dv;
   float s[4];
 #pragma unroll
@@ -354,12 +428,15 @@ __global__ void __launch_bounds__(256) k_gdn_recur(float* S, size_t s_stride, in
     const int i = lane + 32 * e;
     s[e] = i < d.dk ? sin_[i] : 0.f;
   }
-  for (int r = 0; r < rows; ++r) {
-    const float* kn = B + bufs.o_kn() + (size_t(r) * d.nk + kh) * d.dk;
-    const float* qn = bufs.qn_ptr(B) + (size_t(r) * d.nk + kh) * d.dk;
-    const float decay = __expf(B[bufs.o_g() + size_t(r) * d.nv + h]);
-    const float beta = B[bufs.o_beta() + size_t(r) * d.nv + h];
-    const float vj = vbuf[size_t(r) * vd + h * d.dv + j];
+  for (int t = 0; t < folds + rows; ++t) {
+    const bool emit = out && t >= folds;  // the fold's rows have no outputs
+    const int r = t < folds ? t : t - folds;
+    const float* R = t < folds ? Bl : B;
+    const float* kn = R + bufs.o_kn() + (size_t(r) * d.nk + kh) * d.dk;
+    const float* qn = bufs.qn_ptr(B) + (size_t(r) * d.nk + kh) * d.dk;  // this pass's rows' (emit), never replayed
+    const float decay = __expf(R[bufs.o_g() + size_t(r) * d.nv + h]);
+    const float beta = R[bufs.o_beta() + size_t(r) * d.nv + h];
+    const float vj = R[bufs.o_v() + size_t(r) * vd + h * d.dv + j];
     float kk[4], mem = 0.f;
 #pragma unroll
     for (int e = 0; e < 4; ++e) {
@@ -374,14 +451,22 @@ __global__ void __launch_bounds__(256) k_gdn_recur(float* S, size_t s_stride, in
     for (int e = 0; e < 4; ++e) {
       const int i = lane + 32 * e;
       s[e] += kk[e] * delta;
-      if (out) o += s[e] * (i < d.dk ? qn[i] : 0.f);
+      if (emit) o += s[e] * (i < d.dk ? qn[i] : 0.f);
     }
-    if (out) {
+    if (emit) {
       o = warp_sum(o);
       if (lane == 0) out[(size_t(r) * d.nv + h) * d.dv + j] = o;
     }
+    if (t + 1 == folds) {  // the fold's state, where the commit puts it
+      float* so = S + size_t(slot_of(P, kSlotCur)) * s_stride + (size_t(h) * d.dv + j) * d.dk;
+#pragma unroll
+      for (int e = 0; e < 4; ++e) {
+        const int i = lane + 32 * e;
+        if (i < d.dk) so[i] = s[e];
+      }
+    }
   }
-  if (out_sel >= 0) {
+  if (out_sel >= 0 && !skip_rows) {
     float* so = S + size_t(slot_of(P, out_sel)) * s_stride + (size_t(h) * d.dv + j) * d.dk;
 #pragma unroll
     for (int e = 0; e < 4; ++e) {
@@ -502,13 +587,22 @@ struct GdnStage<DK, true> {
 // gets the bits of its path decoded alone.
 // FOLD (out == nullptr: commit fold): omits q/kq from shared memory (37 KB -> 20.7 KB) and compiles only the
 // no-output step so 4 blocks/SM fit.
+// in_sel kSlotFolded (a round's pass): the last round's pending fold first (folds_first), whatever the pass then
+// skips: FOLD's steps over its accepted rows from its replay slot, through the same buffers, the state after them
+// stored where the commit stores it (kSlotCur: a tree's rows start again from there); then the pass's rows on.
 template <int DK, bool TREE = false, bool FOLD = false>
 __global__ void __launch_bounds__(128) k_gdn_recur_lanes(float* S, size_t s_stride, int in_sel, int out_sel,
-                                                         GdnBufs bufs, int bufs_sel, const DevParams* P, float* out,
+                                                         GdnBufs bufs, int bufs_sel, const DevParams* P_dev, float* out,
                                                          int rows, const int* rows_dev, int skip,
                                                          const GdnLayer* layers, const TreeRows* tree = nullptr) {
   pdl_trigger();
-  if ((skip == kSkipIfNoop && P->noop) || (skip == kSkipIfStopped && P->stopped)) return;
+  // P's fields loaded at once: the slots below depend on several of them, and a load behind another (the pending
+  // fold's rows behind P->fold) would hold the state's or the window's read back by a round trip.
+  const DevParams own = *P_dev;
+  const DevParams* P = &own;
+  const int folds = FOLD ? 0 : folds_first(P, in_sel);
+  const bool skip_rows = skip_now(skip, P);
+  if (skip_rows && !folds) return;
   if (layers) {
     S = layers[blockIdx.z].S;
     bufs.base = layers[blockIdx.z].replay;
@@ -535,55 +629,77 @@ __global__ void __launch_bounds__(128) k_gdn_recur_lanes(float* S, size_t s_stri
   const int jn = min(kGdnJB, d.dv - j0);
   const bool v_aligned16 = b_aligned16 && ((bufs.o_v() & 3u) == 0) && ((d.dv & 3) == 0) && ((jn & 3) == 0);
 
-  // Copies rows [r0, r0 + n) of the inputs into buffer `buf` (only the rows that exist).
-  auto stage = [&](int buf, int r0, int n) {
+  // Copies rows [r0, r0 + n) of the inputs of replay slot R into buffer `buf` (only the rows that exist; q where the
+  // rows have outputs: this pass's, from the scratch qn_ptr gives, Q, never replayed).  R is a slot of the same
+  // buffers as B: the same alignment.
+  auto stage = [&](int buf, const float* R, int r0, int n, bool with_q) {
     if (k_aligned16) {
       constexpr int DK4 = DK / 4;
       for (int idx = tid; idx < n * DK4; idx += 128) {
         const int r = idx / DK4, i = (idx % DK4) * 4;
         const size_t at = (size_t(r0 + r) * d.nk + kh) * DK + i;
-        cp_async16(&sm[buf].k[r][i], B + bufs.o_kn() + at);
+        cp_async16(&sm[buf].k[r][i], R + bufs.o_kn() + at);
         if constexpr (!FOLD)
-          if (out) cp_async16(&sm[buf].q[r][i], Q + at);
+          if (with_q) cp_async16(&sm[buf].q[r][i], Q + at);
       }
     } else {
       for (int idx = tid; idx < n * DK; idx += 128) {
         const int r = idx / DK, i = idx % DK;
         const size_t at = (size_t(r0 + r) * d.nk + kh) * DK + i;
-        cp_async4(&sm[buf].k[r][i], B + bufs.o_kn() + at);
+        cp_async4(&sm[buf].k[r][i], R + bufs.o_kn() + at);
         if constexpr (!FOLD)
-          if (out) cp_async4(&sm[buf].q[r][i], Q + at);
+          if (with_q) cp_async4(&sm[buf].q[r][i], Q + at);
       }
     }
     if (v_aligned16) {
       constexpr int JB4 = kGdnJB / 4;
       for (int idx = tid; idx < n * JB4; idx += 128) {
         const int r = idx / JB4, c = (idx % JB4) * 4;
-        if (c < jn) cp_async16(&sm[buf].v[r][c], B + bufs.o_v() + size_t(r0 + r) * vd + h * d.dv + j0 + c);
+        if (c < jn) cp_async16(&sm[buf].v[r][c], R + bufs.o_v() + size_t(r0 + r) * vd + h * d.dv + j0 + c);
       }
     } else {
       for (int idx = tid; idx < n * kGdnJB; idx += 128) {
         const int r = idx / kGdnJB, c = idx % kGdnJB;
-        if (c < jn) cp_async4(&sm[buf].v[r][c], B + bufs.o_v() + size_t(r0 + r) * vd + h * d.dv + j0 + c);
+        if (c < jn) cp_async4(&sm[buf].v[r][c], R + bufs.o_v() + size_t(r0 + r) * vd + h * d.dv + j0 + c);
       }
     }
     if (tid < n)
-      cp_async4(&sm[buf].beta[tid], B + bufs.o_beta() + size_t(r0 + tid) * d.nv + h);
+      cp_async4(&sm[buf].beta[tid], R + bufs.o_beta() + size_t(r0 + tid) * d.nv + h);
     else if (tid >= kGdnRT && tid < kGdnRT + n)
-      cp_async4(&sm[buf].g[tid - kGdnRT], B + bufs.o_g() + size_t(r0 + tid - kGdnRT) * d.nv + h);
+      cp_async4(&sm[buf].g[tid - kGdnRT], R + bufs.o_g() + size_t(r0 + tid - kGdnRT) * d.nv + h);
   };
 
-  // Start chunk 0's async copy before loading S so input staging overlaps the DRAM state read.
-  const int chunks = (rows + kGdnRT - 1) / kGdnRT;
-  if (chunks > 0) stage(0, 0, min(kGdnRT, rows));
-  cp_async_commit();
   float s[DK / 16][4];
   const float* s_in = S + size_t(slot_of(P, in_sel)) * s_stride + (size_t(h) * d.dv + (live ? j : 0)) * DK;
-  gdn_state_load<DK>(s, s_in, p);
+  if (folds) {  // the last round's accepted rows: FOLD's steps, chunk 0's copy overlapping the state's read
+    const float* Bl = slot_base(bufs, P, kSlotLast);
+    const int fchunks = (folds + kGdnRT - 1) / kGdnRT;
+    stage(0, Bl, 0, min(kGdnRT, folds), false);
+    cp_async_commit();
+    gdn_state_load<DK>(s, S + size_t(slot_of(P, kSlotLast)) * s_stride + (size_t(h) * d.dv + (live ? j : 0)) * DK, p);
+    for (int ch = 0; ch < fchunks; ++ch) {
+      const int buf = ch & 1, rn = min(kGdnRT, folds - ch * kGdnRT);
+      if (ch + 1 < fchunks) stage(buf ^ 1, Bl, (ch + 1) * kGdnRT, min(kGdnRT, folds - (ch + 1) * kGdnRT), false);
+      cp_async_commit();
+      cp_async_wait<1>();
+      __syncthreads();
+      GdnStage<DK, FOLD>& t = sm[buf];
+      for (int rr = 0; rr < rn; ++rr)
+        gdn_lanes_step<DK, false>(s, t.k[rr], nullptr, t.v[rr][jl], t.beta[rr], t.g[rr], 0.f, p);
+      __syncthreads();  // buf is restaged at ch + 1, or by the pass's rows
+    }
+    if (live) gdn_state_store<DK>(s, S + size_t(slot_of(P, kSlotCur)) * s_stride + (size_t(h) * d.dv + j) * DK, p);
+    if (skip_rows) return;
+  }
+  // Start chunk 0's async copy before loading S so input staging overlaps the DRAM state read.
+  const int chunks = (rows + kGdnRT - 1) / kGdnRT;
+  if (chunks > 0) stage(0, B, 0, min(kGdnRT, rows), out != nullptr);
+  cp_async_commit();
+  if (!folds) gdn_state_load<DK>(s, s_in, p);
   for (int ch = 0; ch < chunks; ++ch) {
     const int buf = ch & 1, rn = min(kGdnRT, rows - ch * kGdnRT);
     if (ch + 1 < chunks)  // buf ^ 1 was released by the barrier ending ch - 1
-      stage(buf ^ 1, (ch + 1) * kGdnRT, min(kGdnRT, rows - (ch + 1) * kGdnRT));
+      stage(buf ^ 1, B, (ch + 1) * kGdnRT, min(kGdnRT, rows - (ch + 1) * kGdnRT), out != nullptr);
     cp_async_commit();
     cp_async_wait<1>();
     __syncthreads();
@@ -624,9 +740,9 @@ __global__ void __launch_bounds__(128) k_gdn_recur_lanes(float* S, size_t s_stri
 }
 
 // After a tree round's accept: the accepted path's rows taken[1 ..] of the round's replay slot (kSlotLast) to rows
-// 1 .. n_taken, where the commit's fold and a rewind read them: the conv inputs and outputs, the normalised k,
-// beta and g.  Rows go in order (taken[d] >= d, so a row is read before anything lands on it).  layers non-null: layer
-// blockIdx.y of them.
+// 1 .. n_taken, where the fold its commit leaves pending and a rewind read them: the conv inputs and outputs, the
+// normalised k, beta and g.  Rows go in order (taken[d] >= d, so a row is read before anything lands on it).  layers
+// non-null: layer blockIdx.y of them.
 __global__ void k_gdn_compact(GdnBufs bufs, const GdnLayer* layers, const DevParams* P, const TreeRows* tree) {
   pdl_trigger();
   if (!tree_on(tree) || P->noop) return;
@@ -706,6 +822,34 @@ __global__ void k_gdn_gated_norm(const float* o, const TZ* z, int ld_z, const fl
 // with the same shuffles, which for values in lanes 0..3 (zeros above) is this.
 __device__ __forceinline__ float block4_sum(const float (&w)[4]) { return (w[0] + w[2]) + (w[1] + w[3]); }
 
+// A block's lane groups' state rows (head h, rows j0 .. j0 + jn - 1) on through the last round's `n` accepted rows (its
+// replay slot Bl): k_gdn_recur_lanes FOLD's steps in its order, their inputs copied CAP rows at a time into shared
+// memory of their own, fk [CAP][DK], fv [CAP][kGdnJB], fb [CAP] and fg [CAP] (a block of 128 threads; CAP <= 64).
+template <int DK, int CAP>
+__device__ __forceinline__ void gdn_fold_rows(float (&s)[DK / 16][4], const float* Bl, const GdnBufs& bufs, int n,
+                                              int h, int kh, int j0, int jn, int jl, int p, float* fk, float* fv,
+                                              float* fb, float* fg) {
+  const GdnDims& d = bufs.d;
+  const int tid = threadIdx.x, vd = d.nv * d.dv;
+  for (int r0 = 0; r0 < n; r0 += CAP) {
+    const int m = min(CAP, n - r0);
+    if (r0) __syncthreads();  // the rows before are stepped
+    for (int i = tid; i < m * DK; i += 128)
+      cp_async4(fk + i, Bl + bufs.o_kn() + (size_t(r0 + i / DK) * d.nk + kh) * DK + i % DK);
+    for (int i = tid; i < m * kGdnJB; i += 128) {
+      const int r = i / kGdnJB, c = i % kGdnJB;
+      if (c < jn) cp_async4(fv + i, Bl + bufs.o_v() + size_t(r0 + r) * vd + size_t(h) * d.dv + j0 + c);
+    }
+    if (tid < m) cp_async4(fb + tid, Bl + bufs.o_beta() + size_t(r0 + tid) * d.nv + h);
+    else if (tid >= 64 && tid < 64 + m) cp_async4(fg + tid - 64, Bl + bufs.o_g() + size_t(r0 + tid - 64) * d.nv + h);
+    cp_async_commit();
+    cp_async_wait<0>();
+    __syncthreads();
+    for (int r = 0; r < m; ++r)
+      gdn_lanes_step<DK, false>(s, fk + r * DK, nullptr, fv[r * kGdnJB + jl], fb[r], fg[r], 0.f, p);
+  }
+}
+
 // A round of up to RT rows (kGdnRoundFew or kGdnRoundRows) of one layer: k_gdn_conv, k_gdn_prep,
 // k_gdn_recur_lanes and k_gdn_gated_norm in one kernel, every value from the
 // same operations in the same order as there (the same bits; cuda_op_test
@@ -716,20 +860,31 @@ __device__ __forceinline__ float block4_sum(const float (&w)[4]) { return (w[0] 
 // outputs adds the cluster's per-block sums, read through distributed shared
 // memory, as k_gdn_gated_norm's block_sum adds its warps' (block y of the
 // cluster holds what warp y there holds).  next_sel >= 0 (plain decoding, one
-// row): the advanced window and state go to that slot, unless P->stopped.
+// row): the advanced window and state go to that slot, unless P->stopped.  A block's work, k_gdn_round's and
+// k_gdn_round_seqs' for its sequence: the same code in both kernels.  The state and window it starts from are
+// kSlotFolded's: with the last round's fold pending (P->fold) the block folds it into its rows first (its state rows,
+// FOLD's steps through buffers of their own; its window channels, k_gdn_conv_fold's copy), stored where the commit
+// stores them, before the wait (only earlier rounds wrote what it reads), a round that does nothing else (P->stopped)
+// too.
 template <int DK, int CK, int RT>
-__global__ void __launch_bounds__(128) k_gdn_round(const float* proj, int ld, const float* conv_w,
-                                                   float* win, size_t win_stride, float* S, size_t s_stride,
-                                                   int next_sel, const float* A_log, const float* dt_bias,
-                                                   const float* gw, float eps, GdnBufs bufs, const DevParams* P,
-                                                   int rows, Out y) {
+__device__ __forceinline__ void gdn_round_block(const float* proj, int ld, const float* conv_w, float* win,
+                                                size_t win_stride, float* S, size_t s_stride, int next_sel,
+                                                const float* A_log, const float* dt_bias, const float* gw, float eps,
+                                                const GdnBufs& bufs, const DevParams* P_dev, int rows,
+                                                const Out& y) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
   __trap();  // clusters are sm_90's: below it gdn_round_supported() runs the layer's kernels one by one instead
 #else
   pdl_trigger();
+  // P's fields loaded at once: the slots below depend on several of them, and a load behind another (the pending
+  // fold's rows behind P->fold) would hold the state's or the window's read back by a round trip.
+  const DevParams own = *P_dev;
+  const DevParams* P = &own;
   __shared__ __align__(16) float sq[RT][DK], sk[RT][DK];
   __shared__ float sv[RT][kGdnJB], so[RT][kGdnJB], sbeta[RT], sg[RT], skq[RT];
   __shared__ float ssq[RT][4], ssk[RT][4], spart[RT];
+  __shared__ __align__(16) float fk[RT][DK];  // a pending fold's rows, RT at a time (gdn_fold_rows)
+  __shared__ float fv[RT][kGdnJB], fb[RT], fg[RT];
   namespace cg = cooperative_groups;
   cg::cluster_group cluster = cg::this_cluster();
   const GdnDims d = bufs.d;
@@ -740,25 +895,48 @@ __global__ void __launch_bounds__(128) k_gdn_round(const float* proj, int ld, co
   const bool lead = d.first_of_key(h) && blockIdx.y == 0;  // writes the key head's q and k
   const bool save_replay = !P->stopped;  // noop in-flight round must not clobber a prior round's replay slot
   const bool advance = next_sel >= 0 && !P->stopped;
+  const int folds = folds_first(P, kSlotFolded);
+  const int cur = slot_of(P, kSlotCur), from = folds ? slot_of(P, kSlotLast) : cur;
   float* B = slot_base(bufs, P, kSlotCur);
-  const float* w_cur = win + size_t(slot_of(P, kSlotCur)) * win_stride;
+  const float* Bl = slot_base(bufs, P, kSlotLast);  // the last round's replay slot: a pending fold's rows
+  const float* w_from = win + size_t(from) * win_stride;
   float* w_next = advance ? win + size_t(slot_of(P, next_sel)) * win_stride : nullptr;
 
-  // The state rows first: their loads overlap the conv.
+  // The conv window and weights, the state rows and the gates' parameters (the round's kernels write none of them) on
+  // their way before the wait, so that only the projection rows are left to come after it: the state's behind the
+  // window's few, which the conv takes first (the state's ahead of them hold them back by the state's bytes).
+  // conv (k_gdn_conv): thread tid takes q and k dim tid, and value channel j0 + tid
+  const int cq = kh * DK + tid, cx = kd + kh * DK + tid, cv = 2 * kd + h * d.dv + j0 + tid;
   const int p = tid & 3, jl = tid >> 2, j = j0 + jl;
   const bool live = jl < jn;
   float s[DK / 16][4];
-  gdn_state_load<DK>(s, S + size_t(slot_of(P, kSlotCur)) * s_stride + (size_t(h) * d.dv + (live ? j : j0)) * DK, p);
-  // Nor are the weights, the conv window or the gates' parameters (the round's kernels write none of them): on their
-  // way before the wait too, so that only the projection rows are left to come after it.
-  // conv (k_gdn_conv): thread tid takes q and k dim tid, and value channel j0 + tid
-  const int cq = kh * DK + tid, cx = kd + kh * DK + tid, cv = 2 * kd + h * d.dv + j0 + tid;
   GdnConvStream<CK> iq, ik, iv;
-  if (tid < DK) {
-    iq.load_before(conv_w, w_cur, C, ck, cq);
-    ik.load_before(conv_w, w_cur, C, ck, cx);
+  if (folds) {  // the last round's rows first, its state rows before the conv's registers are taken
+    gdn_state_load<DK>(s, S + size_t(from) * s_stride + (size_t(h) * d.dv + (live ? j : j0)) * DK, p);
+    gdn_fold_rows<DK, RT>(s, Bl, bufs, folds, h, kh, j0, jn, jl, p, &fk[0][0], &fv[0][0], fb, fg);
+    if (live) gdn_state_store<DK>(s, S + size_t(cur) * s_stride + (size_t(h) * d.dv + j) * DK, p);
+    // the window they leave, stored where the commit stores it
+    float* w_cur = win + size_t(cur) * win_stride;
+    if (tid < DK) {
+      iq.load_folded(conv_w, w_from, Bl, folds, C, ck, cq);
+      ik.load_folded(conv_w, w_from, Bl, folds, C, ck, cx);
+      if (lead) {
+        iq.store_window(w_cur, C, ck, cq);
+        ik.store_window(w_cur, C, ck, cx);
+      }
+    }
+    if (tid < jn) {
+      iv.load_folded(conv_w, w_from, Bl, folds, C, ck, cv);
+      iv.store_window(w_cur, C, ck, cv);
+    }
+  } else {
+    if (tid < DK) {
+      iq.load_before(conv_w, w_from, C, ck, cq);
+      ik.load_before(conv_w, w_from, C, ck, cx);
+    }
+    if (tid < jn) iv.load_before(conv_w, w_from, C, ck, cv);
+    gdn_state_load<DK>(s, S + size_t(cur) * s_stride + (size_t(h) * d.dv + (live ? j : j0)) * DK, p);
   }
-  if (tid < jn) iv.load_before(conv_w, w_cur, C, ck, cv);
   // The gated norm's weights for this block's outputs, and the gates' parameters of the head.
   const float gate_w = lane < jn ? gw[j0 + lane] : 0.f;
   const float a_log = A_log[h], dt_b = dt_bias[h];
@@ -860,6 +1038,34 @@ __global__ void __launch_bounds__(128) k_gdn_round(const float* proj, int ld, co
 #endif
 }
 
+template <int DK, int CK, int RT>
+__global__ void __launch_bounds__(128) k_gdn_round(const float* proj, int ld, const float* conv_w,
+                                                   float* win, size_t win_stride, float* S, size_t s_stride,
+                                                   int next_sel, const float* A_log, const float* dt_bias,
+                                                   const float* gw, float eps, GdnBufs bufs, const DevParams* P,
+                                                   int rows, Out y) {
+  gdn_round_block<DK, CK, RT>(proj, ld, conv_w, win, win_stride, S, s_stride, next_sel, A_log, dt_bias, gw, eps, bufs,
+                              P, rows, y);
+}
+
+// Several sequences' rounds of one layer (gdn_round_seqs): grid (nv, ceil(dv / kGdnJB), sequences), z the sequence;
+// a sequence's blocks are those of k_gdn_round launched for it alone, on its rows of proj and y, its window, state,
+// replay buffers and parameters.
+struct GdnSeqTable {
+  GdnSeq s[kGdnSeqs];
+};
+template <int DK, int CK, int RT>
+__global__ void __launch_bounds__(128) k_gdn_round_seqs(const __grid_constant__ GdnSeqTable t, const float* proj,
+                                                        int ld, const float* conv_w, size_t win_stride,
+                                                        size_t s_stride, const float* A_log, const float* dt_bias,
+                                                        const float* gw, float eps, GdnBufs bufs, Out y) {
+  const GdnSeq& q = t.s[blockIdx.z];
+  GdnBufs b = bufs;
+  b.base = q.replay;
+  gdn_round_block<DK, CK, RT>(proj + size_t(q.first) * ld, ld, conv_w, q.win, win_stride, q.S, s_stride, q.next_sel,
+                              A_log, dt_bias, gw, eps, b, q.P, q.rows, out_from_row(y, q.first, b.d.nv * b.d.dv));
+}
+
 }  // namespace
 
 void gdn_conv(const float* mixed, int ld_mixed, const float* conv_w, float* win, size_t win_stride, int win_sel,
@@ -869,7 +1075,7 @@ void gdn_conv(const float* mixed, int ld_mixed, const float* conv_w, float* win,
   if (snap_row < 0 || snap_row > rows) snap_sel = -1;
   if (tree) {
     if (rows > kConvRows || win_out_sel >= 0 || snap_sel >= 0)
-      throw std::runtime_error("gdn_conv: a tree is a round's rows, its window folded at the commit");
+      throw std::runtime_error("gdn_conv: a tree is a round's rows, its window folded after the round");
     if (bufs.d.ck == 4)
       k_gdn_conv_tree<4><<<ceil_div(bufs.d.C(), 256), 256, 0, st>>>(mixed, ld_mixed, conv_w, win, win_stride, win_sel,
                                                                      bufs, bufs_sel, P, rows, tree);
@@ -923,6 +1129,29 @@ void launch_gdn_round_ck(const GdnDims& d, cudaStream_t st, Args... args) {
   else launch_gdn_round<DK, 0, RT>(d, st, args...);
 }
 
+// k_gdn_round_seqs: launch_gdn_round's grid and clusters, a z for each sequence.
+template <int DK, int CK, int RT>
+void launch_gdn_round_seqs(const GdnDims& d, int n, cudaStream_t st, const GdnSeqTable& t, const float* proj, int ld,
+                           const float* conv_w, size_t win_stride, size_t s_stride, const float* A_log,
+                           const float* dt_bias, const float* gw, float eps, GdnBufs bufs, Out y) {
+  const int ny = ceil_div(d.dv, kGdnJB);
+  cudaLaunchConfig_t cfg{};
+  cfg.gridDim = dim3(d.nv, ny, n);
+  cfg.blockDim = dim3(128);
+  cfg.stream = st;
+  cudaLaunchAttribute at[2]{};
+  at[0].id = cudaLaunchAttributeClusterDimension;
+  at[0].val.clusterDim.x = 1;
+  at[0].val.clusterDim.y = ny;
+  at[0].val.clusterDim.z = 1;
+  at[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  at[1].val.programmaticStreamSerializationAllowed = 1;
+  cfg.attrs = at;
+  cfg.numAttrs = 2;
+  cudaLaunchKernelEx(&cfg, k_gdn_round_seqs<DK, CK, RT>, t, proj, ld, conv_w, win_stride, s_stride, A_log, dt_bias, gw,
+                     eps, bufs, y);
+}
+
 bool gdn_round_fits(const GdnDims& d, int rows, const float* S, size_t s_stride, const Launch& L, bool q8) {
   return gdn_round_supported(opts(L), d, rows, S, s_stride) && (!q8 || d.dv % 32 == 0);
 }
@@ -933,7 +1162,7 @@ bool gdn_round(const float* proj, int ld, const float* conv_w, float* win, size_
                int total_rows, int row_offset, float* also) {
   if (!gdn_round_fits(bufs.d, rows, S, s_stride, L, q8)) return false;
   const cudaStream_t st = L.st;
-  Out out = y ? Out{y, nullptr, nullptr}
+  Out out = y ? Out{y, nullptr}
               : split_out_slice(L, total_rows > 0 ? total_rows : rows, row_offset, bufs.d.nv * bufs.d.dv, q8);
   if (!y) out.also = also;
   auto launch = [&](auto dk) {
@@ -953,6 +1182,46 @@ bool gdn_round(const float* proj, int ld, const float* conv_w, float* win, size_
     case 128: return launch(std::integral_constant<int, 128>{});
     default: return false;
   }
+}
+
+// kGdnSeqs sequences a launch.  RT only sizes the shared rows (every loop runs over the sequence's own rows), so a
+// launch takes the 8-row kernel where any of its sequences has more than 4 rows.
+bool gdn_round_seqs(const GdnSeq* seqs, int n, const float* proj, int ld, const float* conv_w, size_t win_stride,
+                    size_t s_stride, const float* A_log, const float* dt_bias, const float* gw, float eps,
+                    GdnBufs bufs, float* y, const Launch& L, bool q8, int total_rows) {
+  for (int i = 0; i < n; ++i)
+    if (!gdn_round_fits(bufs.d, seqs[i].rows, seqs[i].S, s_stride, L, q8)) return false;
+  if (bufs.d.dk != 16 && bufs.d.dk != 32 && bufs.d.dk != 64 && bufs.d.dk != 128) return false;
+  const Out out = y ? Out{y, nullptr} : split_out(L, total_rows, bufs.d.nv * bufs.d.dv, q8);
+  for (int i0 = 0; i0 < n; i0 += kGdnSeqs) {
+    const int k = std::min(kGdnSeqs, n - i0);
+    GdnSeqTable t{};
+    int most = 0;
+    for (int i = 0; i < k; ++i) {
+      t.s[i] = seqs[i0 + i];
+      most = std::max(most, t.s[i].rows);
+    }
+    auto launch = [&](auto dk, auto rt) {
+      constexpr int DK = decltype(dk)::value, RT = decltype(rt)::value;
+      if (bufs.d.ck == 4)
+        launch_gdn_round_seqs<DK, 4, RT>(bufs.d, k, L.st, t, proj, ld, conv_w, win_stride, s_stride, A_log, dt_bias,
+                                         gw, eps, bufs, out);
+      else
+        launch_gdn_round_seqs<DK, 0, RT>(bufs.d, k, L.st, t, proj, ld, conv_w, win_stride, s_stride, A_log, dt_bias,
+                                         gw, eps, bufs, out);
+    };
+    auto by_rows = [&](auto dk) {
+      if (most <= kGdnRoundFew) launch(dk, std::integral_constant<int, kGdnRoundFew>{});
+      else launch(dk, std::integral_constant<int, kGdnRoundRows>{});
+    };
+    switch (bufs.d.dk) {
+      case 16: by_rows(std::integral_constant<int, 16>{}); break;
+      case 32: by_rows(std::integral_constant<int, 32>{}); break;
+      case 64: by_rows(std::integral_constant<int, 64>{}); break;
+      default: by_rows(std::integral_constant<int, 128>{}); break;
+    }
+  }
+  return true;
 }
 
 void gdn_prep(GdnBufs bufs, int bufs_sel, const float* b, const float* a, int ld_ba, const float* A_log,
@@ -1031,18 +1300,17 @@ void gdn_recur(float* S, size_t s_stride, int in_sel, int out_sel, GdnBufs bufs,
                                                              rows, rows_dev, skip_if_noop);
 }
 
-bool gdn_recur_tree(const float* S, size_t s_stride, int in_sel, GdnBufs bufs, int bufs_sel, const DevParams* P,
+bool gdn_recur_tree(float* S, size_t s_stride, int in_sel, GdnBufs bufs, int bufs_sel, const DevParams* P,
                     float* out, int rows, const TreeRows* tree, cudaStream_t st) {
   // gdn_recur's lanes kernel (the same steps), its TREE instance; the shapes it takes.
   const GdnDims& d = bufs.d;
   const bool aligned = reinterpret_cast<uintptr_t>(S) % 16 == 0 && s_stride % 4 == 0;
   if (!aligned || rows > kGdnRT) return false;
   const dim3 grid(d.nv, ceil_div(d.dv, kGdnJB));
-  float* Sm = const_cast<float*>(S);  // read only: out_sel < 0
 #define FLYX_GDN_TREE(DK)                                                                                          \
   case DK:                                                                                                           \
     lanes_carveout<DK>();                                                                                            \
-    k_gdn_recur_lanes<DK, true><<<grid, 128, 0, st>>>(Sm, s_stride, in_sel, -1, bufs, bufs_sel, P, out, rows, nullptr, \
+    k_gdn_recur_lanes<DK, true><<<grid, 128, 0, st>>>(S, s_stride, in_sel, -1, bufs, bufs_sel, P, out, rows, nullptr,  \
                                                       kSkipNever, nullptr, tree);                                    \
     return true;
   switch (d.dk) {
@@ -1061,51 +1329,51 @@ void gdn_compact(const GdnLayer* layers, int n, GdnBufs bufs, const DevParams* P
 }
 
 void gdn_conv_fold(float* win, size_t win_stride, int in_sel, int out_sel, GdnBufs bufs, int bufs_sel,
-                   const DevParams* P, int rows, const int* rows_dev, bool skip_if_noop, cudaStream_t st) {
+                   const DevParams* P, int rows, const int* rows_dev, int skip, cudaStream_t st) {
   const int blocks = ceil_div(bufs.d.C(), 256);
   if (bufs.d.ck == 4)
     k_gdn_conv_fold<4><<<blocks, 256, 0, st>>>(win, win_stride, in_sel, out_sel, bufs, bufs_sel, P, rows, rows_dev,
-                                               skip_if_noop, nullptr);
+                                               skip, nullptr);
   else
     k_gdn_conv_fold<0><<<blocks, 256, 0, st>>>(win, win_stride, in_sel, out_sel, bufs, bufs_sel, P, rows, rows_dev,
-                                               skip_if_noop, nullptr);
+                                               skip, nullptr);
 }
 
 bool gdn_fold_layers(const GdnLayer* layers, int n, size_t s_stride, size_t w_stride, GdnBufs bufs, int in_sel,
-                     int out_sel, int bufs_sel, const DevParams* P, const int* rows_dev, cudaStream_t st) {
+                     int out_sel, int bufs_sel, const DevParams* P, const int* rows_dev, int skip, cudaStream_t st) {
   const GdnDims& d = bufs.d;
   const dim3 lanes_grid(d.nv, ceil_div(d.dv, kGdnJB), n);
   switch (d.dk) {  // the kernels gdn_recur takes for these key dims (an aligned state: gdn_fold_layers' caller checks)
     case 16:
       lanes_carveout<16>();
       k_gdn_recur_lanes<16, false, true><<<lanes_grid, 128, 0, st>>>(nullptr, s_stride, in_sel, out_sel, bufs, bufs_sel,
-                                                                     P, nullptr, 0, rows_dev, kSkipIfNoop, layers);
+                                                                     P, nullptr, 0, rows_dev, skip, layers);
       break;
     case 32:
       lanes_carveout<32>();
       k_gdn_recur_lanes<32, false, true><<<lanes_grid, 128, 0, st>>>(nullptr, s_stride, in_sel, out_sel, bufs, bufs_sel,
-                                                                     P, nullptr, 0, rows_dev, kSkipIfNoop, layers);
+                                                                     P, nullptr, 0, rows_dev, skip, layers);
       break;
     case 64:
       lanes_carveout<64>();
       k_gdn_recur_lanes<64, false, true><<<lanes_grid, 128, 0, st>>>(nullptr, s_stride, in_sel, out_sel, bufs, bufs_sel,
-                                                                     P, nullptr, 0, rows_dev, kSkipIfNoop, layers);
+                                                                     P, nullptr, 0, rows_dev, skip, layers);
       break;
     case 128:
       lanes_carveout<128>();
       k_gdn_recur_lanes<128, false, true><<<lanes_grid, 128, 0, st>>>(
-          nullptr, s_stride, in_sel, out_sel, bufs, bufs_sel, P, nullptr, 0, rows_dev, kSkipIfNoop, layers);
+          nullptr, s_stride, in_sel, out_sel, bufs, bufs_sel, P, nullptr, 0, rows_dev, skip, layers);
       break;
     default:
       return false;
   }
   const dim3 conv_grid(ceil_div(d.C(), 256), n);
   if (d.ck == 4)
-    k_gdn_conv_fold<4><<<conv_grid, 256, 0, st>>>(nullptr, w_stride, in_sel, out_sel, bufs, bufs_sel, P, 0, rows_dev, 1,
-                                                  layers);
+    k_gdn_conv_fold<4><<<conv_grid, 256, 0, st>>>(nullptr, w_stride, in_sel, out_sel, bufs, bufs_sel, P, 0, rows_dev,
+                                                  skip, layers);
   else
-    k_gdn_conv_fold<0><<<conv_grid, 256, 0, st>>>(nullptr, w_stride, in_sel, out_sel, bufs, bufs_sel, P, 0, rows_dev, 1,
-                                                  layers);
+    k_gdn_conv_fold<0><<<conv_grid, 256, 0, st>>>(nullptr, w_stride, in_sel, out_sel, bufs, bufs_sel, P, 0, rows_dev,
+                                                  skip, layers);
   return true;
 }
 
@@ -1113,7 +1381,7 @@ void gdn_gated_norm(const float* o, const float* z, int ld_z, const float* w, fl
                     GdnDims d, cudaStream_t st) {
   const int r_step = rows >= 64 ? 4 : 1;
   k_gdn_gated_norm<<<dim3(d.nv, ceil_div(rows, r_step)), (d.dv + 31) / 32 * 32, 0, st>>>(
-      o, z, ld_z, w, eps, Out{y, nullptr, nullptr}, d.nv, d.dv, rows, r_step, d.sigmoid_output);
+      o, z, ld_z, w, eps, Out{y, nullptr}, d.nv, d.dv, rows, r_step, d.sigmoid_output);
 }
 
 void gdn_gated_norm_split(const float* o, const float* z, int ld_z, const float* w, float eps, int rows, GdnDims d,

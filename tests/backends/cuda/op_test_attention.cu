@@ -4,6 +4,7 @@
 #include "tests/backends/cuda/op_test.cuh"
 #include "backends/cuda/blocks.h"
 #include "backends/cuda/runtime/strata_snapshot.h"
+#include "flyx/gemm_tables.inc"
 
 namespace flyx::optest {
 
@@ -634,6 +635,272 @@ void test_attention_fp8(int hd, int rot, int nh, int nkv, int rows, int ctx, dou
       CK(cudaFree(dVs_edge));
     }
   }
+}
+
+namespace {
+__device__ uint32_t index_hash(size_t i, uint32_t seed) {
+  uint32_t h = uint32_t(i) * 2654435761u ^ seed;
+  h ^= h >> 15;
+  h *= 2246822519u;
+  h ^= h >> 13;
+  return h;
+}
+// binary16 cache values in [-1, 1) from their index (the long caches of test_attention_gqa32)
+__global__ void k_fill_kv16(kv16* p, size_t n, uint32_t seed) {
+  for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x)
+    p[i] = __float2half_rn(float(index_hash(i, seed) >> 8) * (2.f / 16777216.f) - 1.f);
+}
+// an FP8 cache from the index: e4m3 codes below 2 in magnitude (exponent field at most 7, so never NaN), and its
+// scales in [1/4, 3/4)
+__global__ void k_fill_kv8(uint8_t* p, size_t n, float* scales, size_t ns, uint32_t seed) {
+  for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x) {
+    p[i] = uint8_t(index_hash(i, seed) >> 8) & 0xBF;
+    if (i < ns) scales[i] = 0.25f + float(index_hash(i, ~seed) >> 8) * (0.5f / 16777216.f);
+  }
+}
+__global__ void k_poke_kv16(kv16* p, size_t at, float v) { p[at] = __float2half_rn(v); }
+
+bool same_bits(const void* a, const void* b, size_t bytes) {
+  CK(cudaDeviceSynchronize());
+  std::vector<unsigned char> x(bytes), y(bytes);
+  CK(cudaMemcpy(x.data(), a, bytes, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(y.data(), b, bytes, cudaMemcpyDeviceToHost));
+  return std::memcmp(x.data(), y.data(), bytes) == 0;
+}
+void report(bool ok, const std::string& what) {
+  std::printf("  %-4s %s\n", ok ? "ok" : "FAIL", what.c_str());
+  if (!ok) ++g_fail;
+}
+}  // namespace
+
+// k_flash_gqa32, the 32-key softmax (binary16 K/V, 24 query heads over 4 KV heads at head dim 256) a GPU's table may
+// give the 27B's shape at every row count: against float64 (binary16 q and p, as k_flash_gqa), and the bits K and C
+// promise: a row's whatever pass it is in (split at aligned and unaligned rows, at positions 32 mod 64 and deep in
+// the context), windows of keys with the state carried (one pass's bits), a partial last wave in pieces or whole, the
+// bf16 high part the out-projection reads (the float32 result rounded), with and without the output gate, and with
+// infinities in V (the windows' and the pieces' bits; NaN exactly where k_flash_gqa has it).  And attention_flash as
+// the engine calls it, under a GPU's table (KernelOptions::tuning): the Server Edition's names the shape, so one
+// pass, two passes split at any row and windows of keys give k_flash_gqa32's bits; under every table its bits where
+// the generated tables name the shape and the defaults' (k_flash_gqa's, other bits) elsewhere; an FP8 cache of the
+// shape the defaults' bits under every table.
+void test_attention_gqa32() {
+  constexpr int nh = 24, nkv = 4, hd = 256, most = 4096, cap = 196640 + most + 64;
+  const size_t row = size_t(nkv) * hd, qrow = size_t(nh) * hd;
+  const float sc = 1.f / 16.f;
+  seed("attention gqa32");
+  kv16 *K = dev<kv16>(size_t(cap) * row), *V = dev<kv16>(size_t(cap) * row);
+  k_fill_kv16<<<1024, 256>>>(K, size_t(cap) * row, 7u);
+  k_fill_kv16<<<1024, 256>>>(V, size_t(cap) * row, 11u);
+  const Vec qv = randv(size_t(most) * qrow, 1.5), gv = randv(size_t(most) * qrow);
+  float *q = up(qv), *gate = up(gv);
+  float *out = dev<float>(size_t(most) * qrow), *other = dev<float>(size_t(most) * qrow);
+  float* state = dev<float>(size_t(most) * nh * kFlashStateFloats(hd));
+  kv16 *sk = dev<kv16>(size_t(16384) * row), *sv = dev<kv16>(size_t(16384) * row);
+  DevParams* P0 = params(0);
+  const KvRef kv{K, V, nullptr, nullptr};
+  // one pass of `rows` rows at p0 into dst (pieces false: a partial last wave whole)
+  auto pass = [&](int p0, int rows, const float* g, float* dst, bool pieces = true) {
+    if (!attention_flash_gqa32(q, kv, nh, nkv, hd, rows, sc, P0, g, qrow, dst, qrow, TL, p0, FlashWindow{}, pieces)) {
+      std::printf("  FAIL k_flash_gqa32 not taken\n");
+      ++g_fail;
+    }
+  };
+  // rows [r0, r0 + rows) of a pass at p0 by attention_flash under the options of `on`
+  auto flash = [&](const Launch& on, const KvRef& c, int p0, int r0, int rows, const float* g, float* dst,
+                   const FlashWindow& fw = FlashWindow{}) {
+    const size_t at = size_t(r0) * qrow;
+    if (!attention_flash(q + at, c, nh, nkv, hd, rows, sc, P0, g ? g + at : nullptr, qrow, dst + at, qrow, on,
+                         p0 + r0, fw)) {
+      std::printf("  FAIL attention_flash refused the shape\n");
+      ++g_fail;
+    }
+  };
+  // the keys of a pass a window of `win` at a time, the state carried (the first window where the cache is, the
+  // others staged): run(keys, window) into dst
+  auto windows = [&](int p0, int rows, int win, float* dst, auto run) {
+    const int end = p0 + rows;
+    FlashWindow fw;
+    fw.state = state;
+    CK(cudaMemset(dst, 0xff, size_t(rows) * qrow * sizeof(float)));
+    for (int w0 = 0; w0 < end; w0 += win) {
+      const int w1 = std::min(end, w0 + win);
+      KvRef wk = kv;
+      if (w0 > 0) {
+        CK(cudaMemcpy(sk, K + size_t(w0) * row, size_t(w1 - w0) * row * sizeof(kv16), cudaMemcpyDeviceToDevice));
+        CK(cudaMemcpy(sv, V + size_t(w0) * row, size_t(w1 - w0) * row * sizeof(kv16), cudaMemcpyDeviceToDevice));
+        wk.k = sk - size_t(w0) * row;
+        wk.v = sv - size_t(w0) * row;
+      }
+      fw.k_lo = w0;
+      fw.k_hi = w1;
+      fw.last = w1 == end;
+      fw.history = w1 <= p0;
+      run(wk, fw);
+      fw.first = false;
+    }
+  };
+  struct Case {
+    int p0, rows, split, win;  // split: the rows of the first of two passes; win: windows of that many keys
+    bool gate, inf;
+  };
+  const Case cases[] = {
+      {0, 4096, 2048, 0, true, false},     {5, 4096, 1000, 0, true, false},    {37, 1000, 501, 1024, true, false},
+      {4112, 3000, 1024, 0, false, false}, {4128, 4096, 1999, 1024, true, false}, {3744, 3744, 1872, 0, true, false},
+      {8224, 3000, 640, 1024, true, false}, {11904, 3968, 1984, 0, true, false}, {196608, 4096, 1024, 0, true, false},
+      {196640, 4000, 17, 16384, false, false}, {4128, 17, 0, 0, true, false},   {4128, 100, 33, 0, true, false},
+      {196640, 385, 128, 0, true, false},  {96, 640, 320, 64, true, false},    {77, 4096, 2048, 0, true, true},
+      {4128, 2000, 1024, 1024, true, true}, {32, 3000, 1536, 2048, false, true},
+  };
+  for (const Case& c : cases) {
+    const std::string tag = "P " + std::to_string(c.p0) + " rows " + std::to_string(c.rows) +
+                            (c.gate ? "" : " no gate") + (c.inf ? " infinities in V" : "");
+    const float* g = c.gate ? gate : nullptr;
+    std::vector<size_t> poked;
+    if (c.inf)
+      for (int k = 0; k < 6; ++k) {
+        const int pos = c.p0 + 21 + 397 * k;
+        if (pos >= c.p0 + c.rows) break;
+        poked.push_back((size_t(pos) * nkv + (k & 3)) * hd + 17 * k);
+        k_poke_kv16<<<1, 1>>>(V, poked.back(), k & 1 ? -INFINITY : INFINITY);
+      }
+    const size_t bytes = size_t(c.rows) * qrow * sizeof(float);
+    pass(c.p0, c.rows, g, out);
+    pass(c.p0, c.rows, g, other, false);
+    report(same_bits(out, other, bytes), "k_flash_gqa32, a partial last wave in pieces or whole: same bits " + tag);
+    if (c.split > 0) {  // K: two passes, the first ending at row `split`
+      CK(cudaMemset(other, 0xff, bytes));
+      pass(c.p0, c.split, g, other);
+      if (!attention_flash_gqa32(q + size_t(c.split) * qrow, kv, nh, nkv, hd, c.rows - c.split, sc, P0,
+                                 g ? g + size_t(c.split) * qrow : nullptr, qrow, other + size_t(c.split) * qrow, qrow,
+                                 TL, c.p0 + c.split))
+        ++g_fail;
+      // with infinities in V a pass that ends inside a row group zero-fills the group's later keys, as k_flash_gqa
+      const bool aligned = c.split % 16 == 0;
+      if (!c.inf || aligned)
+        report(same_bits(out, other, bytes),
+               "k_flash_gqa32, the pass split at row " + std::to_string(c.split) + ": same bits " + tag);
+    }
+    if (c.win > 0) {
+      windows(c.p0, c.rows, c.win, other, [&](const KvRef& wk, const FlashWindow& fw) {
+        if (!attention_flash_gqa32(q, wk, nh, nkv, hd, c.rows, sc, P0, g, qrow, other, qrow, TL, c.p0, fw)) ++g_fail;
+      });
+      report(same_bits(out, other, bytes),
+             "k_flash_gqa32 in windows of " + std::to_string(c.win) + " keys: same bits " + tag);
+    }
+    if (c.inf) {  // NaN where k_flash_gqa (no table) has it
+      attention_flash(q, kv, nh, nkv, hd, c.rows, sc, P0, g, qrow, other, qrow, TL, c.p0);
+      const Vec a = down(out, size_t(c.rows) * qrow), b = down(other, size_t(c.rows) * qrow);
+      size_t nans = 0, differ = 0;
+      for (size_t i = 0; i < a.size(); ++i) {
+        nans += std::isnan(a[i]);
+        differ += std::isnan(a[i]) != std::isnan(b[i]);
+      }
+      report(nans > 0 && differ == 0, "k_flash_gqa32 NaN where k_flash_gqa has it (" + std::to_string(nans) +
+                                          " outputs) " + tag);
+      for (size_t at : poked) k_poke_kv16<<<1, 1>>>(V, at, 0.25f);
+    }
+    if (!c.inf && c.rows <= 1024) {  // the out-projection's input: bf16 of the float32 result
+      if (!attention_flash_gqa32(q, kv, nh, nkv, hd, c.rows, sc, P0, g, qrow, nullptr, qrow, TL, c.p0)) ++g_fail;
+      const Vec f = down(out, size_t(c.rows) * qrow), h = down_bf16(TL.scratch->abuf, size_t(c.rows) * qrow);
+      bool same = true;
+      for (size_t i = 0; i < f.size(); ++i) same &= from_bf16(to_bf16(f[i])) == h[i];
+      report(same, "k_flash_gqa32 into the bf16 high part: the float32 result rounded " + tag);
+    }
+  }
+  // against float64 (the cache's first keys to the host)
+  for (const Case& c : {Case{0, 100, 0, 0, true, false}, Case{37, 300, 0, 0, true, false},
+                        Case{2000, 100, 0, 0, false, false}, Case{4128, 64, 0, 0, true, false}}) {
+    const int total = c.p0 + c.rows;
+    const Vec Kh = down_f16(K, size_t(total) * row), Vh = down_f16(V, size_t(total) * row);
+    const Vec qh = down(q, size_t(c.rows) * qrow);
+    Vec want(size_t(c.rows) * qrow);
+    for (int r = 0; r < c.rows; ++r)
+      for (int h = 0; h < nh; ++h) {
+        double* o = &want[(size_t(r) * nh + h) * hd];
+        ops::attend(&qh[(size_t(r) * nh + h) * hd], Kh.data(), Vh.data(), c.p0 + r + 1, nkv, hd, h / (nh / nkv), sc,
+                    o);
+        if (c.gate)
+          for (int d = 0; d < hd; ++d) o[d] *= ops::sigmoid(gv[size_t(r) * qrow + h * hd + d]);
+      }
+    pass(c.p0, c.rows, c.gate ? gate : nullptr, out);
+    expect("attention, k_flash_gqa32 (binary16 q and p) P " + std::to_string(c.p0) + " rows " +
+               std::to_string(c.rows),
+           down(out, want.size()), want, 3e-3);
+  }
+  // attention_flash under the GPU's table: the tables that name the shape (gen_gemm_tables.py, [[flash_gqa]] with
+  // fp8 = false) give it k_flash_gqa32
+  auto names_shape = [&](int sku) {
+    for (const auto& r : tables::kFlashGqa32)
+      if (r.sku == sku && r.nh == nh && r.nkv == nkv && r.hd == hd) return true;
+    return false;
+  };
+  KernelOptions pro;
+  pro.tuning = gemm_tuning_named("rtxpro6000");
+  Launch LP = TL;
+  LP.opt = &pro;
+  report(names_shape(pro.tuning), "the rtxpro6000 table names the shape for k_flash_gqa32");
+  for (const Case& c : {Case{4128, 17, 0, 0, true, false}, Case{37, 1000, 501, 1024, true, false},
+                        Case{11904, 3968, 17, 0, false, false}, Case{196640, 4000, 2000, 16384, true, false}}) {
+    const std::string tag = "P " + std::to_string(c.p0) + " rows " + std::to_string(c.rows) +
+                            (c.gate ? "" : " no gate");
+    const float* g = c.gate ? gate : nullptr;
+    const size_t bytes = size_t(c.rows) * qrow * sizeof(float);
+    pass(c.p0, c.rows, g, out);
+    CK(cudaMemset(other, 0xff, bytes));
+    flash(LP, kv, c.p0, 0, c.rows, g, other);
+    report(same_bits(out, other, bytes), "attention_flash, the rtxpro6000 table: k_flash_gqa32's bits " + tag);
+    if (c.split > 0) {
+      CK(cudaMemset(other, 0xff, bytes));
+      flash(LP, kv, c.p0, 0, c.split, g, other);
+      flash(LP, kv, c.p0, c.split, c.rows - c.split, g, other);
+      report(same_bits(out, other, bytes), "attention_flash, the rtxpro6000 table, the pass split at row " +
+                                               std::to_string(c.split) + ": k_flash_gqa32's bits " + tag);
+    }
+    if (c.win > 0) {
+      windows(c.p0, c.rows, c.win, other,
+              [&](const KvRef& wk, const FlashWindow& fw) { flash(LP, wk, c.p0, 0, c.rows, g, other, fw); });
+      report(same_bits(out, other, bytes), "attention_flash, the rtxpro6000 table, windows of " +
+                                               std::to_string(c.win) + " keys: k_flash_gqa32's bits " + tag);
+    }
+  }
+  {  // every table and the defaults; an FP8 cache of the shape (its grouped kernel's heads a block a table's choice)
+    constexpr int p0 = 4128, cap8 = 8192, rows_most = 1000;
+    uint8_t *K8 = dev<uint8_t>(size_t(cap8) * row), *V8 = dev<uint8_t>(size_t(cap8) * row);
+    float *Ks8 = dev<float>(size_t(cap8) * nkv), *Vs8 = dev<float>(size_t(cap8) * nkv);
+    k_fill_kv8<<<1024, 256>>>(K8, size_t(cap8) * row, Ks8, size_t(cap8) * nkv, 13u);
+    k_fill_kv8<<<1024, 256>>>(V8, size_t(cap8) * row, Vs8, size_t(cap8) * nkv, 17u);
+    const KvRef kv8{K8, V8, Ks8, Vs8};
+    float *dflt = dev<float>(size_t(rows_most) * qrow), *dflt8 = dev<float>(size_t(rows_most) * qrow);
+    for (int rows : {100, rows_most}) {
+      const std::string tag = "P " + std::to_string(p0) + " rows " + std::to_string(rows);
+      const size_t bytes = size_t(rows) * qrow * sizeof(float);
+      pass(p0, rows, gate, out);
+      flash(TL, kv, p0, 0, rows, gate, dflt);
+      flash(TL, kv8, p0, 0, rows, gate, dflt8);
+      report(!same_bits(out, dflt, bytes), "attention_flash, the defaults: not k_flash_gqa32's bits " + tag);
+      int named = 0, wrong = 0;
+      for (int t = 0; t < tables::kSkuCount; ++t) {
+        KernelOptions o;
+        o.tuning = t;
+        Launch L = TL;
+        L.opt = &o;
+        const bool g32 = names_shape(t);
+        named += g32;
+        CK(cudaMemset(other, 0xff, bytes));
+        flash(L, kv, p0, 0, rows, gate, other);
+        bool ok = same_bits(g32 ? out : dflt, other, bytes);
+        CK(cudaMemset(other, 0xff, bytes));
+        flash(L, kv8, p0, 0, rows, gate, other);
+        ok &= same_bits(dflt8, other, bytes);
+        if (!ok && ++wrong <= 4) std::printf("       table %s: other bits\n", tables::kSkus[t].name);
+      }
+      report(wrong == 0, "attention_flash under " + std::to_string(tables::kSkuCount) + " tables: k_flash_gqa32's bits "
+                         "under the " + std::to_string(named) + " naming the shape, the defaults' under the others, "
+                         "an FP8 cache the defaults' under all " + tag);
+    }
+    for (void* x : std::initializer_list<void*>{K8, V8, Ks8, Vs8, dflt, dflt8}) CK(cudaFree(x));
+  }
+  for (void* x : std::initializer_list<void*>{K, V, q, gate, out, other, state, sk, sv, P0}) CK(cudaFree(x));
 }
 
 // Strata attention. attn_prep writes the low-bit copy: every value within half a step of the
@@ -1907,6 +2174,206 @@ void test_attention_tree(int hd, int nh, int nkv, int ctx) {
     CK(cudaFree(dq));
   }
   for (void* p : std::initializer_list<void*>{dK, dV, dKr, dVr, P, dtree, part, part1, dout, d1}) CK(cudaFree(p));
+}
+
+// attn_prep_seqs and attention_seqs: several sequences' round rows (a round of several sessions) in one launch of each
+// kernel against attn_prep and attention launched for each sequence on its own rows, byte for byte: q, the caches (the
+// rows written, binary16 or e4m3 and their scales) and the outputs.  The sequences take 1 to 16 rows at their own
+// positions; with rows_attention_from inside them, a sequence's rows on both the tensor-core and the float32 kernels
+// (FP8: q in e4m3 too); more sequences than a launch takes.
+void test_attention_seqs(int hd, int rot, int nh, int nkv, bool fp8) {
+  std::printf("attention, several sequences in one launch (hd %d, %d heads on %d%s)\n", hd, nh, nkv,
+              fp8 ? ", fp8 cache" : "");
+  seed("attention seqs", hd, rot, nh, nkv, int(fp8));
+  const int w = nh * hd, ld = 2 * w + 2 * nkv * hd, splits = 64;  // q | gate | k | v; a round's splits
+  const double theta = 1e7;
+  const float scale = float(1.0 / std::sqrt(hd));
+  float *dqn = up(randv(hd, 0.2)), *dkn = up(randv(hd, 0.2));
+  struct Seq {
+    int rows, position;
+  };
+  struct Cache {
+    void *k, *v;
+    float *ks, *vs;
+    DevParams* P;
+  };
+  auto run = [&](const std::vector<Seq>& specs, const KernelOptions& o, const std::string& what,
+                 const MRoPE& mr = {}) {
+    Launch LC = TL;
+    LC.opt = &o;
+    const int n = int(specs.size());
+    std::vector<int> first(specs.size());
+    int R = 0;
+    for (int i = 0; i < n; ++i) first[size_t(i)] = R, R += specs[size_t(i)].rows;
+    float* dproj = up(randv(size_t(R) * ld));
+    std::vector<Cache> one(specs.size()), all(specs.size());
+    std::vector<size_t> elems(specs.size());
+    std::vector<AttnSeq> seqs;
+    for (int i = 0; i < n; ++i) {
+      const Seq& q = specs[size_t(i)];
+      const size_t cap = size_t(q.position + q.rows + 16), e = cap * nkv * hd;
+      elems[size_t(i)] = e;
+      std::vector<uint8_t> k8(e), v8(e);
+      std::vector<float> ks(cap * nkv), vs(cap * nkv);
+      std::vector<uint16_t> k16(e), v16(e);
+      std::uniform_int_distribution<int> byte(0, 255);
+      std::uniform_real_distribution<float> sc(0.001f, 0.01f);
+      for (size_t j = 0; j < e; ++j) {  // the cache before the round (e4m3: no NaN code)
+        k8[j] = uint8_t(byte(rng)), v8[j] = uint8_t(byte(rng));
+        if ((k8[j] & 0x7f) == 0x7f) k8[j] ^= 1;
+        if ((v8[j] & 0x7f) == 0x7f) v8[j] ^= 1;
+      }
+      for (size_t j = 0; j < ks.size(); ++j) ks[j] = sc(rng), vs[j] = sc(rng);
+      const Vec kx = randv(e), vx = randv(e);
+      for (size_t j = 0; j < e; ++j) k16[j] = to_f16(kx[j]), v16[j] = to_f16(vx[j]);
+      DevParams p{};
+      p.position = q.position;
+      for (Cache* c : {&one[size_t(i)], &all[size_t(i)]}) {
+        const size_t bytes = e * (fp8 ? 1 : 2);
+        c->k = dev<uint8_t>(bytes);
+        c->v = dev<uint8_t>(bytes);
+        CK(cudaMemcpy(c->k, fp8 ? static_cast<const void*>(k8.data()) : k16.data(), bytes, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(c->v, fp8 ? static_cast<const void*>(v8.data()) : v16.data(), bytes, cudaMemcpyHostToDevice));
+        c->ks = fp8 ? dev<float>(ks.size()) : nullptr;
+        c->vs = fp8 ? dev<float>(vs.size()) : nullptr;
+        if (fp8) {
+          CK(cudaMemcpy(c->ks, ks.data(), ks.size() * 4, cudaMemcpyHostToDevice));
+          CK(cudaMemcpy(c->vs, vs.data(), vs.size() * 4, cudaMemcpyHostToDevice));
+        }
+        c->P = dev<DevParams>(1);
+        CK(cudaMemcpy(c->P, &p, sizeof p, cudaMemcpyHostToDevice));
+      }
+      const Cache& c = all[size_t(i)];
+      seqs.push_back({KvRef{c.k, c.v, c.ks, c.vs}, c.P, first[size_t(i)], q.rows});
+    }
+    float *q1 = dev<float>(size_t(R) * w), *q2 = dev<float>(size_t(R) * w);
+    float *out1 = dev<float>(size_t(R) * w), *out2 = dev<float>(size_t(R) * w);
+    CK(cudaMemset(out1, 0xff, size_t(R) * w * 4));  // NaN: rows no launch writes stay so in both
+    CK(cudaMemset(out2, 0xff, size_t(R) * w * 4));
+    float *part1 = dev<float>(attention_partial_floats(FLYX_MAX_ROWS, nh, hd, splits)),
+          *part2 = dev<float>(attention_partial_floats(R, nh, hd, splits));
+    for (int i = 0; i < n; ++i) {  // a launch each, the partials of one sequence's rows at a time
+      const Seq& q = specs[size_t(i)];
+      const Cache& c = one[size_t(i)];
+      const KvRef kv{c.k, c.v, c.ks, c.vs};
+      const size_t at = size_t(first[size_t(i)]);
+      attn_prep(dproj + at * ld, ld, 0, 2 * w, 2 * w + nkv * hd, dqn, dkn, 1.f, 1e-6f, theta, rot, nh, nkv, hd, q.rows,
+                c.P, kPosPosition, false, q1 + at * w, kv, 0, 0, nullptr, 0, CanvasKeys{}, mr);
+      attention(q1 + at * w, kv, nh, nkv, hd, q.rows, true, 0, scale, c.P, dproj + at * ld + w, ld, out1 + at * w, w,
+                part1, splits, LC);
+    }
+    attn_prep_seqs(seqs.data(), n, dproj, ld, 0, 2 * w, 2 * w + nkv * hd, dqn, dkn, 1.f, 1e-6f, theta, rot, nh, nkv,
+                   hd, q2, 0, 0, mr);
+    const bool ran = attention_seqs(seqs.data(), n, q2, nh, nkv, hd, scale, dproj + w, ld, out2, w, part2, splits, LC);
+    expect_same(what + ": launched", ran);
+    bool cache = true;
+    for (int i = 0; i < n; ++i) {
+      const size_t bytes = elems[size_t(i)] * (fp8 ? 1 : 2), scales = elems[size_t(i)] / hd * 4;
+      cache = same_bytes(one[size_t(i)].k, all[size_t(i)].k, bytes) && cache;
+      cache = same_bytes(one[size_t(i)].v, all[size_t(i)].v, bytes) && cache;
+      if (fp8)
+        cache = same_bytes(one[size_t(i)].ks, all[size_t(i)].ks, scales) &&
+                same_bytes(one[size_t(i)].vs, all[size_t(i)].vs, scales) && cache;
+    }
+    expect_same(what + ": q", same_bytes(q1, q2, size_t(R) * w * 4));
+    expect_same(what + ": the caches", cache);
+    expect_same(what + ": outputs", ran && same_bytes(out1, out2, size_t(R) * w * 4));
+    for (std::vector<Cache>* v : {&one, &all})
+      for (const Cache& c : *v)
+        for (void* p : std::initializer_list<void*>{c.k, c.v, c.ks, c.vs, c.P}) cudaFree(p);
+    for (void* p : std::initializer_list<void*>{dproj, q1, q2, out1, out2, part1, part2}) cudaFree(p);
+  };
+  const std::vector<Seq> mixed = {{3, 120}, {8, 497}, {1, 1000}, {16, 3}, {5, 760}, {2, 499}};
+  KernelOptions cores;  // the default: below 8192 keys every row on the float32 kernel
+  run(mixed, cores, "1 to 16 rows, the float32 kernel");
+  KernelOptions mma;
+  mma.rows_mma_from = 500;  // rows of 500 keys or more on tensor cores: some of a sequence's rows, all of others'
+  run(mixed, mma, "1 to 16 rows, about rows_attention_from");
+  if (fp8) {
+    KernelOptions q8 = mma;
+    q8.rows_mma_q8 = true;
+    q8.fp8_mma = sm90_or_newer();
+    run(mixed, q8, "1 to 16 rows, about rows_attention_from, q in e4m3");
+  }
+  std::vector<Seq> many;
+  for (int i = 0; i < kAttnSeqs + 3; ++i) many.push_back({1 + 3 * (i % 3), 40 + 57 * i});
+  run(many, mma, std::to_string(many.size()) + " sequences (more than a launch takes)");
+  // A block's YaRN rotary scaling (flyx_attn_block::yarn): attn_prep_seqs reads the rotary factors attn_prep reads,
+  // the scaled ones, where the plain ones of the same theta and rot_dim are registered beside them.
+  flyx_rope_yarn yarn_abi{};
+  yarn_abi.factor = 4.0;
+  yarn_abi.orig_ctx = 256;
+  yarn_abi.truncate = 1;
+  yarn_abi.beta_fast = 32.0;
+  yarn_abi.beta_slow = 1.0;
+  yarn_abi.ext_factor = 1.0;
+  MRoPE yarn{};
+  yarn.yarn = RopeYaRN::from(yarn_abi);
+  rope_register(theta, rot);
+  rope_register(theta, rot, yarn.yarn);
+  run(mixed, cores, "1 to 16 rows, YaRN rotary scaling", yarn);
+}
+
+// A lockstep chain's draft step for several sequences (EAGLE-4's drafter: a sliding window over a ring of binary16
+// K/V, rows at P->position + pos_add on) through attn_prep_seqs and attention_seqs, against attn_prep and attention
+// launched for each sequence, byte for byte: q, the rings and the outputs; the sequences' windows wrap their rings.
+void test_attention_seqs_window(int hd, int nh, int nkv) {
+  std::printf("draft step attention, several sequences in one launch (hd %d, %d heads on %d, a sliding window)\n", hd,
+              nh, nkv);
+  seed("attention seqs window", hd, nh, nkv);
+  const int w = nh * hd, ld = w + 2 * nkv * hd, splits = 64, window = 64, ring = 80;
+  const float scale = float(1.0 / std::sqrt(hd));
+  const std::vector<int> rows = {1, 1, 3, 1, 2, 1, 1, 1, 1, 1}, position = {10, 90, 200, 63, 130, 7, 300, 81, 64, 2};
+  for (const int pos_add : {-1, 2}) {  // a chain's first step reads its anchor's row at P->position - 1
+    const int n = int(rows.size());
+    int R = 0;
+    std::vector<int> first;
+    for (int r : rows) first.push_back(R), R += r;
+    float* dproj = up(randv(size_t(R) * ld));
+    std::vector<AttnSeq> seqs;
+    std::vector<KvRef> own;
+    for (int i = 0; i < n; ++i) {
+      const Vec K = randv(size_t(ring) * nkv * hd), Vv = randv(size_t(ring) * nkv * hd);
+      DevParams p{};
+      p.position = position[size_t(i)];
+      DevParams* dP = dev<DevParams>(1);
+      CK(cudaMemcpy(dP, &p, sizeof p, cudaMemcpyHostToDevice));
+      KvRef a{up_f16(K), up_f16(Vv), nullptr, nullptr}, b{up_f16(K), up_f16(Vv), nullptr, nullptr};
+      a.ring = b.ring = ring;
+      own.push_back(a);
+      seqs.push_back({b, dP, first[size_t(i)], rows[size_t(i)]});
+    }
+    float *q1 = dev<float>(size_t(R) * w), *q2 = dev<float>(size_t(R) * w);
+    float *out1 = dev<float>(size_t(R) * w), *out2 = dev<float>(size_t(R) * w);
+    float *part1 = dev<float>(attention_partial_floats(FLYX_MAX_ROWS, nh, hd, splits)),
+          *part2 = dev<float>(attention_partial_floats(R, nh, hd, splits));
+    for (int i = 0; i < n; ++i) {
+      const size_t at = size_t(first[size_t(i)]);
+      attn_prep(dproj + at * ld, ld, 0, w, w + nkv * hd, nullptr, nullptr, 0.f, 0.f, 1e6, hd, nh, nkv, hd,
+                rows[size_t(i)], seqs[size_t(i)].P, kPosPosition, false, q1 + at * w, own[size_t(i)], 0, pos_add);
+      attention(q1 + at * w, own[size_t(i)], nh, nkv, hd, rows[size_t(i)], true, 0, scale, seqs[size_t(i)].P, nullptr,
+                0, out1 + at * w, w, part1, splits, TL, pos_add, window);
+    }
+    attn_prep_seqs(seqs.data(), n, dproj, ld, 0, w, w + nkv * hd, nullptr, nullptr, 0.f, 0.f, 1e6, hd, nh, nkv, hd, q2,
+                   0, pos_add);
+    const bool ran = attention_seqs(seqs.data(), n, q2, nh, nkv, hd, scale, nullptr, 0, out2, w, part2, splits, TL,
+                                    pos_add, window);
+    bool rings = true;
+    const size_t bytes = size_t(ring) * nkv * hd * 2;
+    for (int i = 0; i < n; ++i)
+      rings = same_bytes(own[size_t(i)].k, seqs[size_t(i)].kv.k, bytes) &&
+              same_bytes(own[size_t(i)].v, seqs[size_t(i)].kv.v, bytes) && rings;
+    const std::string at = " (pos_add " + std::to_string(pos_add) + ")";
+    expect_same("launched" + at, ran);
+    expect_same("q" + at, same_bytes(q1, q2, size_t(R) * w * 4));
+    expect_same("the rings" + at, rings);
+    expect_same("outputs" + at, ran && same_bytes(out1, out2, size_t(R) * w * 4));
+    for (int i = 0; i < n; ++i)
+      for (void* p : std::initializer_list<void*>{own[size_t(i)].k, own[size_t(i)].v, seqs[size_t(i)].kv.k,
+                                                  seqs[size_t(i)].kv.v, const_cast<DevParams*>(seqs[size_t(i)].P)})
+        cudaFree(p);
+    for (void* p : std::initializer_list<void*>{dproj, q1, q2, out1, out2, part1, part2}) cudaFree(p);
+  }
 }
 
 }  // namespace flyx::optest

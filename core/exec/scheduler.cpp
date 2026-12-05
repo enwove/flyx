@@ -213,7 +213,20 @@ bool Scheduler::load(std::string* err) {
     engine_ = std::move(e);
   }
   batch_cost_.build(engine_->widths(), engine_->round_drafters(), engine_->round_ms(), engine_->lookup_widths(),
-                    engine_->lookup_ms());
+                    engine_->lookup_ms(), engine_->batch_timings());
+  if (opt_.verbose && batch_cost_.timed_sessions() > 1) {
+    std::string steps;  // the drafters whose chains were timed on every session
+    for (int d = 0; d < engine_->model().drafters(); ++d)
+      if (batch_cost_.lockstep(d)) {
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), " %s %.3f ms a step, %.3f a session's", engine_->model().drafter_name(d),
+                      batch_cost_.step_ms(d), batch_cost_.session_step_ms(d));
+        steps += buf;
+      }
+    if (!steps.empty())
+      log::info("flyx: a batch's lockstep drafting (%d sessions timed):%s", batch_cost_.timed_sessions(),
+                steps.c_str());
+  }
   if (const int rows = engine_->budget().declined_pair_host_rows)
     log::info("flyx: preserving the full-context GPU prefix: a second full session would move %d exact rows "
               "before the Strata switch to host memory; --sessions 2 allows that trade", rows);
@@ -883,29 +896,93 @@ Scheduler::Start Scheduler::start(const std::shared_ptr<Job>& job, std::unique_p
 
 void Scheduler::advance_all() {
   if (running_.size() == 1) {  // alone: wait for the device, as a request always did
+    clock_.reset();  // the batch clock times batches of several sessions only
     running_.front()->gen->set_batched(false);
     running_.front()->gen->set_alone(true);
     running_.front()->gen->advance(true);
     return;
   }
   // Several: the rounds they would launch now go out together, the weights read once for all of them;
-  // then each does what the device is ready for, none waited for.
-  for (auto& r : running_) r->gen->set_alone(false);  // the time between its reads is others' rounds' too
-  bool worked = opt_.batch_rounds && launch_rounds();
+  // then each does what the device is ready for, none waited for.  Every one is batched before any is advanced: one
+  // that launched its own rounds beside the others' (a request just past its prefill) would read the weights again
+  // for its rows alone, and the others' next rounds would wait for its two.
+  for (auto& r : running_) {
+    r->gen->set_alone(false);  // the time between its reads is others' rounds' too
+    r->gen->set_batched(opt_.batch_rounds);
+  }
+  const double pass_at = os::now_ms();
+  bool alone = false;
+  int out = 0, in_flight = rounds_in_flight();
+  const bool launched = opt_.batch_rounds && launch_rounds(&alone, &out);
+  if (out > 0) clock_.launched(out, in_flight, alone, prompt_on_device(), pass_at);
+  bool worked = launched;
+  in_flight = rounds_in_flight();
+  long read = 0;
+  for (auto& r : running_) read -= r->gen->rounds_read();
   for (auto& r : running_)
     if (!r->gen->done() && r->gen->advance(false) != Generation::Progress::kBusy) worked = true;
-  // The device is working for every one of them: look again shortly.
-  if (!worked) os::sleep_us(100);  // on Windows a high-resolution timer, not the OS scheduler's 1 to 16 ms tick
+  for (auto& r : running_) read += r->gen->rounds_read();
+  clock_.read(static_cast<int>(read), in_flight, prompt_on_device(), pass_at);
+  if (read > 0 && !launched && opt_.batch_rounds) {  // with the results read, the next batch goes out at once
+    const double out_at = os::now_ms();
+    in_flight = rounds_in_flight();
+    if (launch_rounds(&alone, &out) && out > 0) clock_.launched(out, in_flight, alone, prompt_on_device(), out_at);
+  }
+  if (!worked) wait_for_device();
 }
 
-// Every running generation's next round, jointly scheduled across sessions into batches of at most FLYX_MAX_ROWS
-// rows (core/speculation/batch_schedule.h). In step: they go out when every generation in its round
-// phase has one to launch (one whose rounds in flight are at its limit reads one soon), so they share rounds rather
-// than each keeping its own two in flight at its own times.
-bool Scheduler::launch_rounds() {
+int Scheduler::rounds_in_flight() const {
+  int n = 0;
+  for (auto& r : running_) n += r->gen->in_flight();
+  return n;
+}
+
+bool Scheduler::prompt_on_device() const {
+  for (auto& r : running_)
+    if (!r->gen->done() && r->gen->prefilling()) return true;
+  return false;
+}
+
+void Scheduler::wait_for_device() {
+  // Every running generation waits for the device.  Where the batch on it is the last (nothing launched behind it, no
+  // prompt's pass: a generation drafting by lookup holds one round in flight), the device idles from its end until the
+  // host has the next one out: from shortly before it is due (BatchClock::window) the thread looks again at once,
+  // yielding, instead of sleeping, so that no sleep's lateness (about 1 ms under gVisor, for 100 us asked) lands in the
+  // turn.  Otherwise the device has work queued, and a late look costs it nothing.  What the look gives and costs:
+  // docs/design/architecture.md, multiple active requests.
+  const double now = os::now_ms();
+  if (clock_.last() && !prompt_on_device() && now >= clock_.window()) {
+    std::this_thread::yield();
+    return;
+  }
+  os::sleep_us(100);  // on Windows a high-resolution timer, not the OS scheduler's 1 to 16 ms tick
+  clock_.slept(os::now_ms() - now);
+}
+
+// Every running generation's next round, jointly scheduled across sessions into batches of at most
+// Engine::batch_rows() rows (core/speculation/batch_schedule.h). In step: they go out when every generation in its
+// round phase has one to launch (one whose rounds in flight are at its limit reads one soon), so they share rounds
+// rather than each keeping its own two in flight at its own times.  While a request's prompt has its last pass on the
+// device, one batch at a time goes out: its first token read, its rounds go out in the next batch to run, not in one
+// queued behind another (a batch round of the 27B with EAGLE-4 on an RTX PRO 6000: about 45 ms; the pass runs beside
+// the batches, and in the turns between them).
+bool Scheduler::launch_rounds(bool* alone, int* rounds) {
+  *rounds = 0;
+  bool due = false, out = false;
   for (auto& r : running_) {
-    r->gen->set_batched(true);
-    if (!r->gen->done() && r->gen->in_rounds() && !r->gen->round_ready()) return false;
+    const Generation& g = *r->gen;
+    if (g.done()) continue;
+    if (g.in_rounds() && !g.round_ready()) return false;
+    due = due || g.first_token_due();
+    out = out || g.in_flight() > 0;
+  }
+  if (due && out) return false;
+  // Whether the batch goes out onto an idle device: it has run every round in flight (at most one a generation, the
+  // batch before's) and has no prompt's pass (advance_all).
+  *alone = true;
+  for (auto& r : running_) {
+    const Generation& g = *r->gen;
+    if (!g.done() && (g.prefilling() || g.in_flight() > 1 || (g.in_flight() == 1 && !g.ran()))) *alone = false;
   }
   batch_ready_.clear();
   size_t idx = 0;
@@ -920,7 +997,7 @@ bool Scheduler::launch_rounds() {
   }
   if (idx == 0) return false;
   batch_cands_.resize(idx);
-  const auto batches = plan_batches(batch_cost_, batch_cands_);
+  const auto batches = plan_batches(batch_cost_, batch_cands_, engine_->batch_rows());
   const auto* api = engine_->api();
   for (const auto& b : batches) {
     const size_t n = b.items.size();
@@ -940,10 +1017,12 @@ bool Scheduler::launch_rounds() {
                                       static_cast<int32_t>(n)) == 0;
     for (size_t i = 0; i < n; ++i) {
       Generation* g = batch_ready_[b.items[i].session];
-      if (ok || (n > 1 && api->launch_batch(&batch_plans_[i], &batch_seqs_[i], &batch_gens_[i], 1) == 0))
+      if (ok || (n > 1 && api->launch_batch(&batch_plans_[i], &batch_seqs_[i], &batch_gens_[i], 1) == 0)) {
         g->launched(batch_nr_[i]);
-      else
+        ++*rounds;
+      } else {
         g->launch_failed(api->last_error());
+      }
     }
   }
   return true;

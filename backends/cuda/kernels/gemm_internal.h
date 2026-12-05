@@ -14,6 +14,16 @@ bool skinny_fits(const float* x, int ldx, const bf16* W, int K);
 void gemm_tc_staged(const bf16* W, const uint8_t* Q, const uint8_t* S, const float* RS, int N, int K, float* y, int ldy,
                     int M, bool accumulate, const Launch& L);
 
+// The bf16 prefill GEMM's TMA configuration (gemm_tma.cu; prefill_tc pipe = "tma"): whether it runs here (an sm_120
+// device of a build with sm_120a; such a device it cannot run on, a broken build or driver, stops the program), the
+// blocks it launches for M rows and N columns (where it runs), and the GEMM on bf16 rows a [M][K] and bf16 weights
+// W [N][K] (16-byte aligned, K % 8 == 0) into y [M][ldy] (=|+=), or with glu the gate|up GEMM's SwiGLU rows
+// [M][N / 2] (W's columns as glu_row): k_gemm_tc's bits.
+bool gemm_tma_supported();
+int gemm_tma_blocks(int M, int N);
+void gemm_tma(const bf16* a, const bf16* W, int N, int K, float* y, int ldy, int M, bool accumulate, bf16* glu,
+              cudaStream_t st);
+
 // What the block-weight kernels decode with (gemm_blocks.cu), built once on
 // the host (gemm_blocks_tables.cu) from ggml's own tables.  Values are
 // binary16 bit patterns of integers: pairs are two in a word (the first in

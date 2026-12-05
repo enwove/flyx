@@ -4,8 +4,10 @@
 // warm-up (a round of no drafts of it) and lookup rounds; a width pinned: the widest it lowers, at most that, alone
 // (no plain or lookup round); every width refused said, those it lowers kept; where it lowers none, or not its
 // warm-up, the rounds are the ones without it and the plans say why; out of GPU memory, the build fails (the load
-// trims and builds again).  A drafter of the usual kind keeps plain decoding beside its widths.  A model and a backend
-// that only describe and lower programs.
+// trims and builds again).  A drafter of the usual kind keeps plain decoding beside its widths.  The rows of a round of
+// several sequences: the widest round of given drafts the backend lowers, with lookup rounds and without (lowered to
+// find out, then freed), 16 where it lowers none past 16 rows.  A model and a backend that only describe and lower
+// programs.
 #include <algorithm>
 #include <cstdio>
 #include <string>
@@ -27,6 +29,8 @@ constexpr int kDrafterBlock = 7;
 bool g_takes_drafter = true;  // the backend lowers the drafter's DRAFT nodes
 bool g_takes_warm_up = true;  // ... and its CONTEXT node in a round of no drafts (its warm-up)
 std::vector<int> g_refuses;   // ... but not of these widths
+int g_rows = FLYX_MAX_WIDE_ROWS;  // the most rows of a round it lowers (its wide rounds')
+int g_lowered = 0, g_freed = 0;   // plans lowered and freed
 std::string g_why = "no rounds of this drafter here";
 int g_fail_rc = -1;
 std::string g_error;
@@ -36,6 +40,7 @@ OptionalPlan g_oom_plan = OptionalPlan::none;
 int lower(flyx_bmodel*, const flyx_program* p, flyx_plan** out) {
   int block = -1, tree = 0;
   if (g_oom_plan == OptionalPlan::adaptive && p->n_checkpoints) return g_error = "optional plan OOM", FLYX_ERR_OOM;
+  if (p->phase == FLYX_PHASE_ROUND && p->max_rows > g_rows) return g_error = "lower: bad row count", -1;
   for (int i = 0; i < p->n_nodes; ++i) {
     const auto& node = p->nodes[i];
     if ((g_oom_plan == OptionalPlan::given_tree && node.kind == FLYX_NODE_GIVEN && node.arg1 == FLYX_GIVEN_TREE) ||
@@ -54,9 +59,13 @@ int lower(flyx_bmodel*, const flyx_program* p, flyx_plan** out) {
     }
   }
   *out = new flyx_plan{p->width, block, tree};
+  ++g_lowered;
   return 0;
 }
-void plan_free(flyx_plan* p) { delete p; }
+void plan_free(flyx_plan* p) {
+  g_freed += p != nullptr;
+  delete p;
+}
 const char* last_error() { return g_error.c_str(); }
 
 // The lookup rounds a backend that lowers every round has: given_widths() and, wide, wide_given_widths().
@@ -147,6 +156,13 @@ int main() {
     Built b = build(chain, -1, true, true, true);
     check(!b.ok && b.plans.oom && b.err.find("optional plan OOM") != std::string::npos,
           "OOM while lowering an optional plan reaches the load retry");
+    b.plans.free(&api);
+  }
+  {
+    g_oom_plan = OptionalPlan::wide_given;
+    Built b = build(chain, -1, false, true, true);
+    check(!b.ok && b.plans.oom && b.err.find("optional plan OOM") != std::string::npos,
+          "  and while lowering the wide round that says a batch's rows without lookup rounds");
     b.plans.free(&api);
   }
   g_oom_plan = OptionalPlan::none;
@@ -251,5 +267,27 @@ int main() {
     check(!b.ok, "  one the backend refuses: the load fails (" + b.err + ")");
     b.plans.free(&api);
   }
+  // The rows of a round of several sequences (launch_batch): the widest round of given drafts the backend lowers, the
+  // lookup rounds' or, without them, one lowered to find out and freed; 16 where it lowers none past 16 rows.
+  for (const int rows : {FLYX_MAX_WIDE_ROWS, 32, FLYX_MAX_ROWS}) {
+    g_rows = rows;
+    std::vector<int> lookup = plan::given_widths();
+    for (int k : plan::wide_given_widths())
+      if (k + 1 <= rows) lookup.push_back(k);
+    for (const bool given : {true, false}) {
+      g_lowered = g_freed = 0;
+      Built b = build(chain, -1, given, false, true);
+      const std::string what = "rounds of up to " + std::to_string(rows) + " rows " + (given ? "beside" : "without");
+      check(b.ok && b.plans.batch_rows == rows && b.plans.widths == std::vector<int>{0, 3, 7, 15} &&
+                b.plans.given_widths == (given ? lookup : std::vector<int>{}),
+            what + " lookup rounds " + str(b.plans.given_widths) + ": a round of several sequences " +
+                std::to_string(b.plans.batch_rows) + " rows");
+      b.plans.free(&api);
+      check(g_lowered == g_freed && b.plans.batch_rows == FLYX_MAX_ROWS,
+            "  every plan lowered freed with the plans (" + std::to_string(g_freed) + " of " +
+                std::to_string(g_lowered) + ")");
+    }
+  }
+  g_rows = FLYX_MAX_WIDE_ROWS;
   return flyx::test::finish("plans_test");
 }

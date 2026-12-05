@@ -89,8 +89,8 @@ void release_sign_head(flyx_bmodel* m, SignHead* sh, int N, int K) {
 // for it (device_malloc) the whole head chooses, the same tokens.
 // A softcapped head (softcap > 0) chooses from cap * tanh(z / cap), and the certificate bounds z: two scores it
 // bounds apart can round or saturate to one capped score, where the choice is the lower token id, a column the screen
-// may have cut.  Such a head chooses from the whole head (no copy for it); with no head to certify, no session takes
-// head_certify's scratch.
+// may have cut.  Such a head chooses from the whole head (no copy for it); with no head to certify, neither a session
+// nor a wide batch takes head_certify's scratch.
 namespace {
 // A full MTP companion may carry its own lm_head block beside the target's; only target heads run head_logits()
 // (head_fp8/head_cert/head_w12), while drafters read draft_head_pick().
@@ -118,7 +118,10 @@ void make_head_fp8(flyx_bmodel* m) {
       try {
         h->w8 = m->alloc<uint8_t>(size_t(h->vocab) * h->hidden);
         h->rs8 = m->alloc<float>(h->vocab);
-        if (ko.head_cert && !ko.head_fp8) h->cert = m->alloc<float>(size_t(h->vocab) * 2);
+        if (ko.head_cert && !ko.head_fp8) {
+          h->cert = m->alloc<float>(size_t(h->vocab) * 2);
+          alloc_batch_cert(m);  // a wide batch's scratch for the head it certifies
+        }
       } catch (const OutOfDeviceMemory& e) {
         if (ko.head_fp8) throw;
         release_cert(m, h);
@@ -139,12 +142,13 @@ void make_head_fp8(flyx_bmodel* m) {
   CK(cudaDeviceSynchronize());
 }
 
-// The target's logits for 1..16 rows from a W12 copy of the head (SpecPilot's
-// lossless 12-bit format, gemm_decode.cu): three quarters of the bytes, the
-// same bits (every weight is decoded and compared here; a mismatch keeps the
-// bf16 path).  The bf16 stays: it is the embedding table (tied) and the head
-// of longer passes.  Option head_w12=0 leaves it out; so does a GPU without room
-// for it (device_malloc).
+// The target's logits for a round's 1..16 rows, and the 17..64 of a round of
+// several sessions at once (gemm_w12_rows), from a W12 copy of the head
+// (SpecPilot's lossless 12-bit format, gemm_decode.cu): three quarters of the
+// bytes, the same bits (every weight is decoded and compared here; a mismatch
+// keeps the bf16 path).  The bf16 stays: it is the embedding table (tied) and the
+// head of longer passes.  Option head_w12=0 leaves it out; so does a GPU without
+// room for it (device_malloc).
 void make_head_w12(flyx_bmodel* m) {
   if (!m->opt.kernels.head_w12) return;
   for (size_t bi = 0; bi < m->blocks.size(); ++bi) {
@@ -215,8 +219,9 @@ uint64_t trim(flyx_bmodel* m, uint64_t bytes) {
     if (w12 >= bytes) return w12;
     if (m->has_certified_head) {
       heads([&](HeadBlock& h) { release_cert(m, &h); });
-      m->has_certified_head =
-          false;  // and no session takes head_certify's scratch (rounds of several borrow a session's)
+      // No session takes head_certify's scratch from here, nor a wide batch: the batch's goes too.
+      m->has_certified_head = false;
+      release_batch_cert(m);
       if (m->verbose)
         std::fprintf(stderr, "flyx-cuda: the certified head given back (%.2f GB): the whole head chooses, the same "
                      "tokens\n", (before - m->bytes - w12) / 1e9);
@@ -250,7 +255,8 @@ uint64_t trim(flyx_bmodel* m, uint64_t bytes) {
   }
 }
 
-// trim()'s first two steps: the head's W12 copies, then the certified head's (the target's rounds alone read them).
+// trim()'s first two steps: the head's W12 copies, then the certified head's and a wide batch's scratch for it (the
+// target's rounds alone read them).
 uint64_t head_speed_bytes(const flyx_bmodel* m) {
   uint64_t n = 0;
   const auto& ko = m->opt.kernels;
@@ -259,6 +265,7 @@ uint64_t head_speed_bytes(const flyx_bmodel* m) {
       n += w12_bytes(h->w12, size_t(h->vocab), size_t(h->hidden), size_t(h->w12_escapes));
       if (ko.head_cert && !ko.head_fp8) n += cert_bytes(*h);
     }
+  if (m->has_certified_head) n += batch_cert_bytes(m);
   return n;
 }
 

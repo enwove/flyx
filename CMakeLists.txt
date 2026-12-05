@@ -203,10 +203,12 @@ add_library(flyx_core STATIC
   core/session/store.cpp
   core/exec/engine.cpp
   core/exec/generation.cpp
+  core/exec/prefill_passes.cpp
   core/exec/request_plans.cpp
   core/exec/request.cpp
   core/exec/reply_text.cpp
   core/exec/thinking_budget.cpp
+  core/exec/batch_clock.cpp
   core/exec/scheduler.cpp
   core/exec/telemetry.cpp
   core/exec/plan_shadow.cpp

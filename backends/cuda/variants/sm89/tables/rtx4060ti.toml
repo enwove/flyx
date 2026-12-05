@@ -84,17 +84,6 @@ rules = [
   { rows = [1, 16], span = 128, chunks = 4, nt = 1, warps = 2, unroll = 4 },  # r1 232 r4 233 r8 232 r16 228
 ]
 
-[[gemm]]  # lm head
-format = "bf16"
-n = 248320
-k = 2560
-rules = [
-  { rows = [1, 1], nt = 1, warps = 8, unroll = 8 },  # r1 274
-  { rows = [2, 4], nt = 1, warps = 16, unroll = 16 },  # r4 274
-  { rows = [5, 8], nt = 1, warps = 16, unroll = 8 },  # r8 274
-  { rows = [9, 16], nt = 2, warps = 16, unroll = 4 },  # r16 266
-]
-
 [[gemm]]  # mtp q|k|v, dflash2 context k|v
 format = "bf16"
 n = 10240
@@ -240,14 +229,16 @@ rules = [
   { rows = [1, 16], span = 128, chunks = 8, nt = 1, warps = 8, unroll = 4 },  # r1 256 r4 257 r8 254 r16 229
 ]
 
+# bf16_rows: the tiles and unrolls below on k_gemm_skinny_mt's bf16 inputs, the MiniCPM5-1B head's on the three-part
+# kernels of its W12 and bf16 copies (k_gemm_w12_mt, k_gemm_skinny3_mt); their rates untimed on this GPU.
 [[gemm]]  # MiniCPM5-1B q|k|v
 format = "bf16_rows"
 n = 2560
 k = 1536
 rules = [
-  { rows = [17, 32], nt = 2, chunks = 16, unroll = 4, parts = 3 },  # r32 202 (39.0 us)
-  { rows = [33, 48], nt = 4, chunks = 16, unroll = 2, parts = 3 },  # r48 155 (50.8 us)
-  { rows = [49, 64], nt = 4, chunks = 16, unroll = 4, parts = 3 },  # r64 126 (62.4 us)
+  { rows = [17, 32], nt = 2, chunks = 16, unroll = 4 },
+  { rows = [33, 48], nt = 4, chunks = 16, unroll = 2 },
+  { rows = [49, 64], nt = 4, chunks = 16, unroll = 4 },
 ]
 
 [[gemm]]  # MiniCPM5-1B out
@@ -255,9 +246,9 @@ format = "bf16_rows"
 n = 1536
 k = 2048
 rules = [
-  { rows = [17, 32], nt = 1, chunks = 16, unroll = 4, parts = 3 },  # r32 214 (29.4 us)
-  { rows = [33, 48], nt = 2, chunks = 16, unroll = 8, parts = 3 },  # r48 163 (38.5 us)
-  { rows = [49, 64], nt = 2, chunks = 16, unroll = 4, parts = 3 },  # r64 141 (44.7 us)
+  { rows = [17, 32], nt = 1, chunks = 16, unroll = 4 },
+  { rows = [33, 48], nt = 2, chunks = 16, unroll = 8 },
+  { rows = [49, 64], nt = 2, chunks = 16, unroll = 4 },
 ]
 
 [[gemm]]  # MiniCPM5-1B gate|up
@@ -265,7 +256,7 @@ format = "bf16_rows"
 n = 9216
 k = 1536
 rules = [
-  { rows = [17, 64], nt = 4, chunks = 16, unroll = 4, parts = 3 },  # r32 235 (120.3 us) r48 199 (141.9 us) r64 163 (173.6 us)
+  { rows = [17, 64], nt = 4, chunks = 16, unroll = 4 },
 ]
 
 [[gemm]]  # MiniCPM5-1B down
@@ -273,7 +264,7 @@ format = "bf16_rows"
 n = 1536
 k = 4608
 rules = [
-  { rows = [17, 64], nt = 2, chunks = 16, unroll = 8, parts = 3 },  # r32 227 (62.4 us) r48 173 (81.8 us) r64 146 (96.8 us)
+  { rows = [17, 64], nt = 2, chunks = 16, unroll = 8 },
 ]
 
 [[gemm]]  # MiniCPM5-1B head
@@ -281,9 +272,9 @@ format = "bf16_rows"
 n = 130560
 k = 1536
 rules = [
-  { rows = [17, 32], nt = 4, chunks = 16, unroll = 4, parts = 3 },  # r32 255 (1575.7 us)
-  { rows = [33, 48], nt = 4, chunks = 16, unroll = 2, parts = 3 },  # r48 231 (1733.7 us)
-  { rows = [49, 64], nt = 4, chunks = 16, unroll = 4, parts = 3 },  # r64 177 (2263.0 us)
+  { rows = [17, 32], nt = 4, chunks = 16, unroll = 4 },
+  { rows = [33, 48], nt = 4, chunks = 16, unroll = 2 },
+  { rows = [49, 64], nt = 4, chunks = 16, unroll = 4 },
 ]
 
 [[gemm]]  # DV canvas q|k|v (and a)
@@ -369,9 +360,9 @@ bf16 = [
 nvfp4_k128 = { span = 128, chunks = 16, nt = 2, warps = 16, unroll = 2 }
 nvfp4_k64 = { span = 64, chunks = 16, nt = 1, warps = 16, unroll = 4 }
 bf16_rows = [
-  { rows = [17, 32], nt = 2, chunks = 16, unroll = 4, parts = 3 },
-  { rows = [33, 48], nt = 4, chunks = 16, unroll = 2, parts = 3 },
-  { rows = [49, 64], nt = 4, chunks = 16, unroll = 4, parts = 3 },
+  { rows = [17, 32], nt = 2, chunks = 16, unroll = 4 },
+  { rows = [33, 48], nt = 4, chunks = 16, unroll = 2 },
+  { rows = [49, 64], nt = 4, chunks = 16, unroll = 4 },
 ]
 bf16_draft = [
   { rows = [17, 32], nt = 1, unroll = 4 },

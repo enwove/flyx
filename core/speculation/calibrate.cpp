@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <memory>
 
 #include "core/os/log.h"
 #include "core/os/os.h"
@@ -271,6 +272,106 @@ bool costs_plausible(const std::vector<double>& at_short, const std::vector<doub
         at_long[plain] > at_long[i] * (1 + tolerance))
       return false;
   return true;
+}
+
+struct BatchTimer::Seqs {
+  std::vector<std::unique_ptr<Scratch>> scratch;
+  std::vector<flyx_seq*> seqs;
+};
+
+BatchTimer::BatchTimer(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill, int chunk,
+                       const std::vector<int32_t>& prompt, int n, uint64_t keep_free)
+    : api_(api), seqs_(std::make_unique<Seqs>()) {
+  if (!api->launch_batch) return;
+  for (int i = 0; i < n; ++i) {
+    seqs_->scratch.push_back(std::make_unique<Scratch>(api, bm, prefill, chunk, prompt, keep_free, nullptr));
+    if (!seqs_->scratch.back()->seq()) {
+      lost(seqs_->scratch.back()->rc());
+      seqs_->scratch.pop_back();
+      break;
+    }
+    seqs_->seqs.push_back(seqs_->scratch.back()->seq());
+  }
+}
+
+BatchTimer::~BatchTimer() = default;
+
+int BatchTimer::size() const { return static_cast<int>(seqs_->seqs.size()); }
+
+bool BatchTimer::lost(int rc) {
+  if (rc == FLYX_ERR_DEVICE) stopped_ = context_failed_ = true;
+  return context_failed_;
+}
+
+double BatchTimer::time(const std::vector<flyx_plan*>& plans) {
+  const int n = static_cast<int>(plans.size());
+  if (n < 1 || n > size() || stopped_) return 0;
+  flyx_gen_params g{};
+  g.limit = 0;
+  const std::vector<const flyx_gen_params*> gens(size_t(n), &g);
+  flyx_seq* const* seqs = seqs_->seqs.data();
+  flyx_round_result r{};
+  // Each sequence's rounds launched and not read, counted apart: a read that fails leaves its round in flight (the
+  // CUDA backend's), so after one the sequences hold different numbers of them.
+  std::vector<int> unread(size_t(n), 0);
+  // Every sequence's round of the oldest batch read back.
+  auto read_oldest = [&] {
+    bool ok = true;
+    for (int i = 0; i < n && !context_failed_; ++i)
+      if (const int rc = api_->read(seqs[i], &r); rc == 0) {
+        --unread[size_t(i)];
+      } else {
+        ok = false;
+        lost(rc);
+      }
+    return ok;
+  };
+  // Every sequence's rounds read back, each till one of its reads fails; one left with a round in flight stops the
+  // timer (the next timing would restore it with that round unread).
+  auto drain = [&] {
+    bool ok = true;
+    for (int i = 0; i < n && !context_failed_; ++i)
+      for (; unread[size_t(i)] > 0; --unread[size_t(i)])
+        if (const int rc = api_->read(seqs[i], &r); rc != 0) {
+          ok = false;
+          lost(rc);
+          break;
+        }
+    for (const int u : unread) stopped_ = stopped_ || u > 0;
+    return ok;
+  };
+  // As time_rounds' rounds: from the prompt's end, untimed batches (modules loaded, the batch's graph captured), then
+  // three timed (time_rounds' three), two in flight.  Two untimed where time_rounds has one: a batch's graph is
+  // captured behind a batch still running (the CUDA backend's BatchRounds: the second time its key comes there,
+  // kGraphHitsBehind), so the first untimed batch, out onto the idle device, runs without one and the second, behind
+  // it, captures it; the timed ones run from it as most of a server's batches do and as time_rounds' rounds run from
+  // theirs, the capture outside the timing.  The restores take most of a timing (the 27B's sequences: 48 ms each on an
+  // RTX PRO 6000 Server Edition, a batch about 45).
+  const int warm = 2, timed = 3;
+  for (int i = 0; i < n; ++i)
+    if (Scratch& s = *seqs_->scratch[size_t(i)]; !s.start(g)) {
+      lost(s.rc());
+      return 0;
+    }
+  double t0 = os::now_ms();
+  for (int k = 0; k < warm + timed; ++k) {
+    if (k == warm) {
+      if (!drain()) return 0;
+      t0 = os::now_ms();
+    }
+    // A batch refused runs nothing: the rounds in flight read back, none left for the next timing's restores.
+    if (const int rc = api_->launch_batch(plans.data(), seqs, gens.data(), n); rc != 0) {
+      if (!lost(rc)) drain();
+      return 0;
+    }
+    for (int& u : unread) ++u;
+    if (unread[0] == FLYX_MAX_IN_FLIGHT && !read_oldest()) {
+      drain();
+      return 0;
+    }
+  }
+  if (!drain()) return 0;
+  return (os::now_ms() - t0) / timed;
 }
 
 int warm_rounds(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill, int chunk,

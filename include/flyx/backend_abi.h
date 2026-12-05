@@ -57,8 +57,13 @@ extern "C" {
  * ABI 83: flyx_seq_size::pinned and optional flyx_backend_api::host_pinned (the page-locked memory a session takes, and
  *         what the process holds and may hold in all).
  * ABI 84: flyx_open_options::file_reads (flyx_file_reads: the core's unbuffered reads of the model file at load).
- * ABI 85: FLYX_ERR_HOST_OOM (seq_new / seq_new_in: the session's page-locked host memory refused). */
-#define FLYX_BACKEND_ABI_VERSION 85u
+ * ABI 85: FLYX_ERR_HOST_OOM (seq_new / seq_new_in: the session's page-locked host memory refused).
+ * ABI 86: flyx_backend_api::launch_batch's rows in all up to the widest round of given drafts the backend lowers
+ *         (FLYX_MAX_WIDE_ROWS at most), each sequence's round at most FLYX_MAX_ROWS rows.
+ * ABI 87: optional flyx_backend_api::prefill_rows (the rows of a prefill pass within the caller's most).
+ * ABI 88: optional flyx_backend_api::prefill_reads (where a later step first reads what the next prefill call
+ *         leaves). */
+#define FLYX_BACKEND_ABI_VERSION 88u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -70,7 +75,8 @@ extern "C" {
 #define FLYX_MAX_ROWS 16       /* rows in one round: the anchor plus up to 15 drafts */
 #define FLYX_DSPINE_MAX_TOPK 16 /* the head's candidates DSpine's walk scores a row, at most (ABI 51) */
 /* Rows of a round whose drafts are given (a lookup round, ABI 36), where the backend lowers such plans: a copy of
- * the context verified up to 63 drafts at once.  A round result holds this many tokens. */
+ * the context verified up to 63 drafts at once; and of a round of several sequences there (launch_batch, ABI 86).
+ * A round result holds this many tokens. */
 #define FLYX_MAX_WIDE_ROWS 64
 #define FLYX_MAX_STOP_IDS 8
 #define FLYX_MAX_STOP_BUCKETS 8 /* sorted verify checkpoints in an adaptive round plan */
@@ -79,7 +85,11 @@ extern "C" {
  * the oldest before it launches another. */
 #define FLYX_MAX_IN_FLIGHT 2
 /* Recurrent-state slots per sequence (> FLYX_MAX_IN_FLIGHT): round r starts
- * from slot flyx_round_slot(r) and its commit writes the next one, so two
+ * from slot flyx_round_slot(r) and its accepted state is in the next one
+ * before anything reads it: its commit folds it there, or leaves the fold to
+ * what reads the state next, which folds it first (the CUDA backend's gated
+ * delta nets after a round of up to FLYX_MAX_ROWS rows: the next round's
+ * kernels, a prefill pass, a checkpoint or a rewind to the position).  So two
  * rounds can stay in flight without overwriting the oldest in-flight round's
  * start state, and rewind() reaches back FLYX_ROUND_SLOTS - 1 rounds. */
 #define FLYX_ROUND_SLOTS 3
@@ -202,7 +212,11 @@ typedef struct {
  * 0032).  models/ fills it from what the file says, so it is the same on
  * every backend and GPU; ops/ holds each rounding in float64. */
 typedef enum {
-  FLYX_ACT_FORMAT = 0,  /* the format's own: bf16 (bf16, F16, F32 and NVFP4 weights); binary16 over a row's
+  FLYX_ACT_FORMAT = 0,  /* the format's own: bf16 (NVFP4 weights; bf16, F16 and F32 ones as ops/linear/ref.h
+                              bf16_gemm_input holds them, float32 in a round where K % 32 != 0; an output head's rows
+                              of a round take float32 there, three bf16 parts, and so do a model's of 1..16 rows in
+                              every pass where it has hyper-connections, FLYX_BLOCK_HC; where it has routed experts
+                              and none, FLYX_BLOCK_MOE, two bf16 parts, bf16x2_gemm_input); binary16 over a row's
                               power-of-two scale (GGML blocks) */
   FLYX_ACT_Q8 = 1,      /* GGML blocks, every pass: 8-bit integers with a scale per 32 values (ops/dtype/ref.h:
                               round_q8).  ABI 18: before, rounds (up to FLYX_MAX_ROWS rows) kept FORMAT */
@@ -293,8 +307,9 @@ typedef enum {
 } flyx_state_kind;
 
 /* Per-sequence state.  Positional state (KV, RING) is rewritten after a
- * rollback; recurrent state (GDN, SHORTCONV) is folded to the accepted rows at
- * commit, rewound inside the last rounds and kept in checkpoints. */
+ * rollback; recurrent state (GDN, SHORTCONV) is folded to the accepted rows
+ * before anything reads it (at commit, or as FLYX_ROUND_SLOTS says), rewound
+ * inside the last rounds and kept in checkpoints. */
 typedef struct {
   int32_t kind;                        /* flyx_state_kind */
   int32_t draft;                       /* only drafting reads it, so it never changes the output */
@@ -916,7 +931,8 @@ typedef enum {
   FLYX_NODE_CONTEXT,     /* drafter `block` takes the pass's rows (a round's: the accepted ones) as context; DV's
                              * (ABI 42): its canvas pass in a round, starting its canvas over in a prefill */
   FLYX_NODE_ACCEPT,      /* compare drafts with the target's choices, advance, emit */
-  FLYX_NODE_COMMIT,      /* fold recurrent state to the accepted rows */
+  FLYX_NODE_COMMIT,      /* fold recurrent state to the accepted rows (or leave the fold to what reads the state
+                             * next, as FLYX_ROUND_SLOTS says) */
   FLYX_NODE_GIVEN,       /* the launch's drafts (gen.drafts) are the round's arg0 drafts; no drafter runs (block -1);
                              * arg1 = FLYX_GIVEN_TREE: they form a tree (gen.parents) */
   /* Depth-residual bank and looped-pass control nodes (ABI 45, pass-local scratch):
@@ -1297,7 +1313,11 @@ enum { FLYX_ESTIMATE_COLD_PATH_RESOLVED = 1 };
 /* Pre-flight device memory estimate before open() allocates (ABI 48).
  * Storage estimates are in bytes for the current device, model and open options. */
 typedef struct {
-  uint64_t weights_bytes;         /* total target + active drafter + resident vision weights on device */
+  /* What the open's flyx_memory_info::weights holds less its trimmable: the target's, the active drafter's and the
+   * resident vision weights on the device, and the buffers the backend keeps for the model beside them (the CUDA
+   * backend: an offload's workspace, a PLE table on the device, the batch rounds' grouped DFlash rows and a wide
+   * batch's head), as its allocator places them. */
+  uint64_t weights_bytes;
   uint64_t draft_weights_bytes;   /* portion of weights_bytes belonging to neural drafter blocks */
   uint64_t draft_compact_savings; /* device bytes saved by stepping draft_weights to NVFP4 (0 if none) */
   uint64_t min_runtime_bytes;     /* minimum non-weight device overhead (context, workspace, tiny KV/graphs) */
@@ -1646,7 +1666,8 @@ typedef struct flyx_backend_api {
    * bytes snapshot_save wrote (`src`, `bytes` of them) the sequence's state,
    * with `anchor` as the next input, as restore() does; returns the position,
    * negative on error or for bytes of another model or layout.  The
-   * sequence's own checkpoints are left as they are.  All wait for the device.
+   * sequence's own checkpoints are left as they are (a failed sequence's are
+   * dropped: launch_batch).  All wait for the device.
    * ABI 32: begin = 0 saves a complete checkpoint. For a delta the caller
    * already holds the unchanged [0, begin) state of this sequence. Save the
    * rows after it, plus the checkpoint's entire recurrent and ring state.
@@ -1657,13 +1678,33 @@ typedef struct flyx_backend_api {
   int (*snapshot_load)(flyx_seq* s, const flyx_host_pieces* src, uint64_t bytes, int32_t anchor);
   /* One round of several sequences (ABI 21): sequence i runs
    * round plan plans[i] with gens[i], its rows after sequence i - 1's, at most
-   * FLYX_MAX_ROWS rows in all; the plans may differ in their drafter and
-   * width only.  Each sequence gets what launch(plans[i], seqs[i], gens[i])
-   * gives it, read with read(); the weights are read once for all of them.
-   * Returns without waiting.  It fails only before any sequence's round
-   * went out (the caller launches a refused batch's rounds again one by
-   * one): a sequence whose round fails after another's went out reports
-   * that failure at its read, after its rounds before. */
+   * FLYX_MAX_ROWS rows a sequence; in all FLYX_MAX_ROWS, or where the backend
+   * lowers rounds of more given drafts, as many rows as the widest of them
+   * (ABI 86; at most FLYX_MAX_WIDE_ROWS).  The plans may differ in their
+   * drafter and width only.  Each sequence gets what launch(plans[i], seqs[i],
+   * gens[i]) gives it, read with read(); the weights are read once for all of
+   * them.  Returns without waiting.  It fails only before any sequence's
+   * round went out (the engine launches a refused batch's rounds again one by
+   * one).  Once a round of it went out it returns 0, the other rounds going
+   * out, and a member's failure is that member's.  One whose round did not go
+   * out (refused, or its submission failed before its work was queued) keeps
+   * its sequence's state as it was: that sequence's read() reports the
+   * failure once, after the rounds it launched before and before those it
+   * launches after.  A round that went out and failed is its sequence's
+   * failure (every member's where the backend has queued the batch's rounds
+   * as one), the state past the sequence's position unknown: that sequence's
+   * read() and launches, and the calls that read or
+   * build on its state (prefill, prefill_ex, replay_head's choice,
+   * checkpoint(), logits(), the load of a snapshot with begin > 0), report
+   * the failure (the CUDA backend's ready(), snapshot_save, set_reply and
+   * set_oracle too) until a recovery from a known state succeeds: a rewind
+   * (the state reset: 1 at position 0, 0 at any other), a restore of a
+   * checkpoint at or before its position (those past it dropped; the CUDA
+   * backend's none where a drafter keeps its window in a ring), or the load
+   * of a whole snapshot (begin = 0; none of the sequence's checkpoints stands
+   * after it).  replay_head's query finds no head on it.  A batch of one
+   * sequence is that sequence's launch(): its error is launch()'s, its round
+   * gone out or not. */
   int (*launch_batch)(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens,
                       int32_t n);
   /* Host memory the device copies to and from at the bus's speed (ABI 22):
@@ -1694,7 +1735,8 @@ typedef struct flyx_backend_api {
   int (*graph_stats)(flyx_seq* s, flyx_graph_stats* out);
   /* Where the next prefill pass keeps the state checkpoint() saves (ABI 38): `pos`, a multiple of prefill_align()
    * the pass crosses, in place of the last one it crosses (a message boundary inside a pass then needs no pass of
-   * its own); -1: the last one.  For the next prefill call only.  NULL: always the last one. */
+   * its own); -1: the last one.  For the next prefill call only, whether it runs or fails; a state a rewind, a
+   * restore or a snapshot load puts in place before it forgets it.  NULL: always the last one. */
   int (*prefill_snapshot)(flyx_seq* s, int32_t pos);
   /* Stateless vision encoder execution (ABI 44): runs a FLYX_PHASE_VISION plan on `in` and writes
    * [n_out_rows, out_hidden] float32 embeddings into `out_embeds` (capacity `out_cap_rows` rows).
@@ -1778,7 +1820,9 @@ typedef struct flyx_backend_api {
    * sub-passes in turn, so that only the rows a layer leaves to the next cost the pass's rows), after a prefill plan
    * was lowered on `m`; `rows` where it runs every pass as one.  `given`: the caller named `rows` (--prefill-chunk),
    * which only the backend's own choice of sub-passes (its option's auto) takes for a pass's memory.  Any pass length
-   * gives the same bits (numerics.md: K).  NULL: the backend has no such passes. */
+   * gives the same bits (numerics.md: K).  Its rows become the engine's passes, no fewer than `rows`; prefill_rows
+   * (ABI 87), within passes of at most so many, names the rows a pass runs as, never the passes themselves.  NULL: the
+   * backend has no such passes. */
   int32_t (*prefill_rows_like)(flyx_bmodel* m, int32_t rows, int32_t given);
   /* ABI 71: optional.  Where the experts are mapped over host pages, the experts off the device that `rows` rows route
    * to, were each layer to keep what set_expert_residency(n) keeps, as the placement ranks them (its routing profile,
@@ -1840,6 +1884,31 @@ typedef struct flyx_backend_api {
    * Callable before any open.  0 with both set; *cap 0: nothing caps it (pinned_short is then always 0).  NULL: nothing
    * caps it. */
   int (*host_pinned)(uint64_t* usage, uint64_t* cap);
+  /* Rows of a prefill pass where the caller allows up to `most` (ABI 87): the backend's choice (whole waves of its
+   * kernels on this GPU), `most` or a multiple of prefill_align() from 2 * (FLYX_MAX_ROWS + prefill_align()) to `most`.
+   * The engine cuts a prompt by `most` first and then each run of passes of more than FLYX_MAX_ROWS rows by these,
+   * so that every row keeps the bits passes of `most` give it (numerics.md: K); a backend names other rows only
+   * where a row's bits are the same in passes of any length past FLYX_MAX_ROWS rows (the CUDA backend: not beside
+   * adapters).  Unlike prefill_rows_like's (ABI 70), which become the engine's passes themselves (wider ones in a plain
+   * pass's memory), these are at most `most`, and they move the caller's pass ends inside such a run only (rows of 3968
+   * within passes of 4096: ends at 3968, 7936, ... in place of 4096, 8192, ...): every checkpoint stays where the
+   * caller's passes keep it, at a pass's end or as the state a pass keeps inside it (prefill_snapshot, within
+   * seq_limits' max_snap_lag of its end), every pass of FLYX_MAX_ROWS rows or fewer stays as it is, and every row
+   * keeps the bits passes of `most` give it.  NULL: `most`. */
+  int32_t (*prefill_rows)(flyx_bmodel* m, int32_t most);
+  /* Where a later step first reads what the next prefill call leaves (ABI 88): `pos`, the first position past the
+   * pass's start at which the engine takes a checkpoint, or the prompt's end, where drafting starts.  What only the
+   * positions before it read may be left out (the CUDA backend: an EAGLE-4 drafter's context of the positions its
+   * sliding window from there, or from the state the pass keeps for checkpoint() where that comes first, does not
+   * reach); never the output.  For the next prefill call only, whether it runs or fails (a state a rewind, a restore
+   * or a snapshot load puts in place before it forgets it); without it every position's.  Returns, where the call
+   * may leave something out, how far back a read reaches (a read at r takes in positions r - reach to r - 1; the
+   * CUDA backend: the EAGLE-4 drafter's sliding window), 0 where it leaves nothing out, negative on an error.  A
+   * prefill the engine stops between passes at P, its last pass told of `pos` and returning w, is continued only by
+   * a prompt whose first read past P is at or past min(P + w, pos) (one that ends at P, its head replayed there,
+   * reads at P); another prompt starts from a checkpoint, a snapshot or the start.  NULL: the backend leaves
+   * nothing out. */
+  int (*prefill_reads)(flyx_seq* s, int32_t pos);
 } flyx_backend_api;
 
 typedef const flyx_backend_api* (*flyx_backend_entry_fn)(void);

@@ -36,6 +36,15 @@ namespace {
 void require(bool ok, const std::string& message) {
   if (!ok) throw std::runtime_error(message);
 }
+// A model of one residual stream, its bf16 GEMMs on bf16 inputs (two bf16 parts where it has routed experts): the KL
+// divergence its logits may have at any position from those of the exact inputs (and CUDA's from cpu_ref's), 0.001,
+// about what FP8 K/V makes on Qwen3.8-27B (0.0009 to 0.0016, numerics.md), a default there.  Measured (RTX PRO 6000
+// Server Edition): qwen4_plain at most 2.7e-4 on both backends (its largest logit error 0.060 of a spread of 1 a
+// position), qwen4_attn 9.0e-5 (0.037 on cpu_ref, 0.043 on CUDA), qwen4_plain_moe 1.7e-10 on cpu_ref and 3.7e-5 on
+// CUDA (3.5e-5 on an A100 and an L4; on one bf16 part a near tie of its last layer's top 8 at position 23 turned there,
+// 0.0023), every position's top token the exact inputs'; CUDA from cpu_ref at most 1.0e-6, 7.7e-5 and 3.7e-5.
+constexpr double kOneStreamKl = 1e-3;
+
 bool same_bits(const std::vector<float>& a, const std::vector<float>& b) {
   return a.size() == b.size() && (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0);
 }
@@ -202,8 +211,30 @@ void fixture(const std::string& stem, bool parent, const std::string& backend, b
     if (decode_baseline.empty()) decode_baseline = decoded;
     else check(same_bits(decoded, decode_baseline), "graph-replayed logits match across every placement");
     const auto* api = engine.api();
+    // A model with hyper-connections keeps its bf16 GEMMs' inputs exact in rounds (three bf16 parts) and cpu_ref in
+    // every pass: cpu_ref within 2e-4 of Transformers' eager logits (wanted), CUDA within 0.04 of both (attention K/V
+    // in binary16, prefill passes of more than 16 rows on bf16 inputs).  A model of one residual stream takes them
+    // rounded once to bf16 on both backends (as two bf16 parts where it has routed experts, CUDA's prefill passes of
+    // more than 16 rows on one), as reference64 (make_qwen4exp.py's plain_logits) does: cpu_ref within 5e-6 of it.
+    // Under that rounding a difference before one rounding (binary16 K/V, float32 sums) moves every rounding after it,
+    // so CUDA's logits are as far from any float64 oracle as the rounding moves them (numerics.md); both backends are
+    // held to the exact inputs' distributions, and CUDA to cpu_ref's, by kOneStreamKl.
+    const bool hc = std::any_of(desc.blocks, desc.blocks + desc.n_blocks,
+                                [](const flyx_block& b) { return b.kind == FLYX_BLOCK_HC; });
+    const auto kl_of = [](auto&& p, auto&& q, size_t V) {  // KL(softmax p || softmax q)
+      auto lse = [V](auto&& x) {
+        double mx = -INFINITY, sum = 0;
+        for (size_t j = 0; j < V; ++j) mx = std::max(mx, double(x(j)));
+        for (size_t j = 0; j < V; ++j) sum += std::exp(double(x(j)) - mx);
+        return mx + std::log(sum);
+      };
+      const double lp = lse(p), lq = lse(q);
+      double kl = 0;
+      for (size_t j = 0; j < V; ++j) kl += std::exp(double(p(j)) - lp) * ((double(p(j)) - lp) - (double(q(j)) - lq));
+      return kl;
+    };
     std::vector<float> trace;
-    double maximum = 0, max_double_error = 0, max_cpu_error = 0;
+    double maximum = 0, max_double_error = 0, max_cpu_error = 0, max_kl = 0, max_cpu_kl = 0;
     for (int chunk : {1, 5, 32}) {
       Session s(&engine);
       require(s.init(&err), err);
@@ -219,16 +250,18 @@ void fixture(const std::string& stem, bool parent, const std::string& backend, b
         require(api->logits(s.seq(), backend == "cuda" ? 0 : n - 1,
                             logits.data()) == 0,
                 api->last_error());
-        const auto& ref = wanted[i + n - 1];
-        for (size_t j = 0; j < logits.size(); ++j) {
+        const size_t V = logits.size(), row = size_t(i + n - 1);
+        const auto& ref = wanted[row];
+        const float* cpu_row = cpu_logits.empty() ? nullptr : cpu_logits.data() + row * V;
+        for (size_t j = 0; j < V; ++j) {
           require(std::isfinite(logits[j]), "finite output logits");
-          if (!cpu_logits.empty())
-            max_cpu_error = std::max(max_cpu_error, std::abs(double(logits[j]) - cpu_logits[(i + n - 1) * logits.size() + j]));
+          if (cpu_row) max_cpu_error = std::max(max_cpu_error, std::abs(double(logits[j]) - cpu_row[j]));
           maximum = std::max(maximum, std::abs(double(logits[j]) - ref[j]));
-          max_double_error =
-              std::max(max_double_error,
-                       std::abs(double(logits[j]) - precise[i + n - 1][j]));
+          max_double_error = std::max(max_double_error, std::abs(double(logits[j]) - precise[row][j]));
         }
+        const auto engine_at = [&](size_t j) { return logits[j]; };
+        max_kl = std::max(max_kl, kl_of([&](size_t j) { return ref[j]; }, engine_at, V));
+        if (cpu_row) max_cpu_kl = std::max(max_cpu_kl, kl_of([&](size_t j) { return cpu_row[j]; }, engine_at, V));
         if (chunk == 1)
           trace.insert(trace.end(), logits.begin(), logits.end());
         else if (backend == "cpu_ref")
@@ -236,17 +269,15 @@ void fixture(const std::string& stem, bool parent, const std::string& backend, b
                 "chunk and step logits match exactly");
       }
     }
-    std::printf("%s tier %d max absolute logits error %.8g\n", stem.c_str(), tier, maximum);
+    std::printf("%s tier %d max absolute logits error %.8g (KL at most %.3g)\n", stem.c_str(), tier, maximum, max_kl);
     std::printf("  float64 reference logits max absolute error %.8g\n", max_double_error);
     if (!cpu_logits.empty()) {
-      std::printf("  cpu_ref logits max absolute error %.8g\n", max_cpu_error);
-      check(max_cpu_error < 0.04, "CUDA logits versus cpu_ref");
+      std::printf("  cpu_ref logits max absolute error %.8g (KL at most %.3g)\n", max_cpu_error, max_cpu_kl);
+      check(hc ? max_cpu_error < 0.04 : max_cpu_kl < kOneStreamKl, "CUDA logits versus cpu_ref");
     }
-    if (backend == "cpu_ref") {
-      check(max_double_error < 5e-6, "float64 reference logits");
-    }
-    // CUDA stores attention K/V in binary16 and wide prefill GEMMs round their inputs.
-    check(maximum < (backend == "cpu_ref" ? 0.0002 : 0.04), "eager Transformers logits");
+    if (backend == "cpu_ref") check(max_double_error < 5e-6, "float64 reference logits");
+    if (hc) check(maximum < (backend == "cpu_ref" ? 0.0002 : 0.04), "eager Transformers logits");
+    else check(max_kl < kOneStreamKl, "the exact inputs' distributions");
     if (baseline.empty())
       baseline = trace;
     else
@@ -373,6 +404,30 @@ GenerateRequest make_multimodal_req(Engine& engine, const interfaces::ImageInput
   return req;
 }
 
+// The device memory a load holds before its sessions (the backend's memory(): its weights and the buffers it keeps).
+uint64_t weight_bytes(const Engine& e) {
+  flyx_memory_info mi{};
+  require(e.api()->memory && e.api()->memory(e.bmodel(), &mi) == 0, "memory() failed");
+  return mi.weights;
+}
+
+// The load estimate of e's description with the options it was opened with against what its open holds: memory()'s
+// weights less what trim() can give back (copies the estimate leaves out).  *same: the two are equal.
+std::string estimate_against_open(const Engine& e, bool* same) {
+  const flyx_backend_api* api = e.api();
+  flyx_memory_info held{};
+  flyx_load_estimate est{};
+  flyx_device_info di{};
+  flyx_open_options opts{};
+  opts.options = e.options().backend_options.c_str();
+  opts.max_ctx = e.options().max_ctx;
+  *same = api->memory && api->estimate_load && api->probe(&di) == 0 && api->memory(e.bmodel(), &held) == 0 &&
+          api->estimate_load(&e.model().desc(), &opts, di.mem_free, di.mem_total, &est) == 0 &&
+          held.weights - held.trimmable == est.weights_bytes;
+  return std::to_string(held.weights - held.trimmable) + " bytes held beside " + std::to_string(held.trimmable) +
+         " trimmable, estimated " + std::to_string(est.weights_bytes);
+}
+
 void load_or_throw(Engine& eng, const std::string& path, const EngineOptions& opt, const std::string& ctx) {
   std::string err;
   if (!eng.load(path, opt, &err)) throw std::runtime_error(ctx + ": " + err);
@@ -479,6 +534,16 @@ void test_drafters(const std::string& dir, const std::string& backend, bool fuse
         check(taps > 0 && bad.empty(), tag + "/" + dc.name + ": " + std::to_string(taps) +
                                            " taps read the next layer's block input" +
                                            (bad.empty() ? "" : ", not at" + bad));
+      }
+      if (backend == "cuda" && dc.name == "dflash2_gguf") {
+        // A hyper-connected model's rounds of several sessions run one after the other (serial_batch_model): its open
+        // makes none of run_batch's buffers, among them the grouped DFlash rows of a DFlash2 that drafts its chains
+        // with other sequences' (DFlashBlock::groups: this one's convolutions, gated selector and block of 8), and the
+        // load estimate counts none (batch_dflash_bytes on the shape model).
+        bool same = false;
+        const std::string held = estimate_against_open(eng, &same);
+        check(same, tag + "/" + dc.name + ": the estimate holds the open's weights, no batch DFlash rows (" + held +
+                        ")");
       }
 
       // Gate 4: greedy and fixed-seed sampled parity.
@@ -737,6 +802,70 @@ void test_drafters(const std::string& dir, const std::string& backend, bool fuse
                 mname + " CUDA vs cpu_ref HC-MTP draft parity (" + std::to_string(same) + "/" + std::to_string(total) +
                     ")");
         }
+      }
+
+      // DSpine on a model with hyper-connections: CUDA's bridge and walk on three bf16 parts (Launch::parts3),
+      // cpu_ref's on exact inputs (ops/dspine/ref.h DSpineBridge::exact).  Each prefix of the prompt of 2 to 16 tokens
+      // (its prefill a round's kernels, on three bf16 parts too) drafts a round from the same state on both: CUDA's
+      // anchors and drafts from exact weights the reference's.
+      if (backend == "cuda") {
+        require(prompt.size() >= 16, "dspine: a prompt of 16 tokens or more");
+        auto dopt = base_opts(backend, fused);
+        dopt.drafter = "dspine";
+        dopt.drafter_files = {dir + "/qwen4exp_dspine_hf"};
+        dopt.backend_options += ",draft_weights=exact";
+        dopt.lookup = false;
+        dopt.lookup_given = true;
+        dopt.adaptive = false;
+        dopt.adaptive_given = true;
+        dopt.width = 7;  // its block of 8
+        auto ropt = dopt;
+        ropt.backend = "cpu_ref";
+        ropt.backend_options.clear();
+        Engine dcuda, dref;
+        load_or_throw(dcuda, model_path, dopt, "dspine cuda w=7");
+        load_or_throw(dref, model_path, ropt, "dspine cpu_ref w=7");
+        auto round_drafts = [](Engine& eng, const std::vector<int32_t>& p) {  // the anchor, then the round's drafts
+          const auto* api = eng.api();
+          Session s(&eng);
+          std::string serr;
+          require(s.init(&serr), serr);
+          flyx_gen_params g{};
+          g.temperature = 0.f;
+          g.top_p = 1.f;
+          require(api->prefill(eng.prefill_plan(), s.seq(), p.data(), int32_t(p.size()), &g) == 0, api->last_error());
+          flyx_round_result r{};
+          require(api->read(s.seq(), &r) == 0, api->last_error());
+          require(r.n_tokens == 1, "dspine: the prefill's token");
+          std::vector<int32_t> out{r.tokens[0]};
+          require(api->launch(eng.round_plan(0), s.seq(), &g) == 0, api->last_error());
+          require(api->read(s.seq(), &r) == 0, api->last_error());
+          out.insert(out.end(), r.drafts, r.drafts + r.n_drafts);
+          return out;
+        };
+        auto text = [](const std::vector<int32_t>& v) {
+          std::string t;
+          for (int32_t x : v) t += (t.empty() ? "" : " ") + std::to_string(x);
+          return t;
+        };
+        int same = 0, total = 0;
+        bool anchors = true;
+        for (size_t n = 2; n <= 16; ++n) {
+          const std::vector<int32_t> p(prompt.begin(), prompt.begin() + std::ptrdiff_t(n));
+          const auto a = round_drafts(dcuda, p), b = round_drafts(dref, p);
+          require(a.size() == 8 && b.size() == 8, "dspine: an anchor and 7 drafts a round");
+          anchors = anchors && a[0] == b[0];
+          int m = 0;
+          for (size_t j = 1; j < a.size(); ++j) m += a[j] == b[j];
+          same += m;
+          total += 7;
+          if (a[0] != b[0] || m < 7)
+            std::printf("  %zu tokens: CUDA %s, cpu_ref %s\n", n, text(a).c_str(), text(b).c_str());
+        }
+        std::printf("%s: DSpine's drafts on CUDA the reference's: %d / %d\n", tag.c_str(), same, total);
+        check(anchors && same * 20 >= total * 19,
+              tag + " DSpine CUDA vs cpu_ref anchors and drafts on three bf16 parts (" + std::to_string(same) + "/" +
+                  std::to_string(total) + ")");
       }
 
       // M2(b): set_oracle forced long-acceptance runs, wide-ring snapshot restore, and rewind after multi-token accept.
@@ -1645,6 +1774,29 @@ void test_qwen4_family(const std::string& dir, const std::string& backend, bool 
     EngineOptions opt = base_opts(backend, fused);
     Engine plain;
     load_or_throw(plain, stem + ".gguf", opt, tag);
+    if (backend == "cuda") {
+      // wide=auto takes wide rows only where every projection's GEMM of 17..64 rows reads its weights once: a
+      // hyper-connected model's bf16 GEMMs run on three bf16 parts 16 rows at a time, so it keeps FLYX_MAX_ROWS (wide=1
+      // still gives it FLYX_MAX_WIDE_ROWS).  A model whose rounds of several sessions run a session at a time
+      // (serial_batch_model's: hyper-connections, QSA, routed experts, PLE) holds no batch head for them, wide or not;
+      // the others hold the logits of a wide batch's rows.
+      check(!z.hc || plain.batch_rows() == FLYX_MAX_ROWS, tag + ": wide=auto keeps 16 rows on hyper-connections");
+      auto rows_of = [&](const char* wide) {
+        EngineOptions w = opt;
+        w.backend_options += std::string(",wide=") + wide;
+        auto e = std::make_unique<Engine>();
+        load_or_throw(*e, stem + ".gguf", w, tag + " wide=" + wide);
+        return e;
+      };
+      const auto wide = rows_of("1"), narrow = rows_of("0");
+      check(wide->batch_rows() == FLYX_MAX_WIDE_ROWS && narrow->batch_rows() == FLYX_MAX_ROWS,
+            tag + ": wide=1 and wide=0 rows");
+      const bool serial = z.hc || z.ple || z.experts > 0 || z.index_states > 0;
+      const uint64_t wide_bytes = weight_bytes(*wide), narrow_bytes = weight_bytes(*narrow);
+      check(serial ? wide_bytes == narrow_bytes : wide_bytes > narrow_bytes,
+            tag + ": a wide batch's head buffers exactly where batches run together (" + std::to_string(wide_bytes) +
+                " bytes with wide=1, " + std::to_string(narrow_bytes) + " with wide=0)");
+    }
     const flyx_model_desc& d = plain.model().desc();
     int hc = 0, mlp = 0, bodies = 0, moe = 0, head = -1, embed = -1;
     for (int i = 0; i < d.n_blocks; ++i) {
@@ -2732,6 +2884,157 @@ void test_qsa_host(const std::string& dir, bool fused) {
   check_stage(FLYX_KV_FP8, ",qsa_host_store=q4_0", "fp8+q4_0");
 }
 
+// Rounds of several sessions on a model whose gated delta nets gate their output by a sigmoid (Qwen4Exp's, a file's
+// default) and whose rounds of several sessions run together (qwen4_gdn: one residual stream, gated delta nets, no QSA,
+// routed experts or PLE): each session's ring entries those of its own rounds alone (AGENTS.md rule 4), greedy and
+// sampled, in batches of plain rounds (2 rows), of lookup rounds past FLYX_MAX_ROWS rows whose sessions each fit
+// gdn_round (3 x 8 rows) and of a 16-row lookup round beside a plain one (17 rows); extra: more backend options
+// (seq_batch=0: each session's mixer a launch of its own, gdn_round; else one for them all, gdn_round_seqs).  The
+// batch's mixers take the block's output gate (regions/batch.cpp), which a sequence's state dims do not hold: on the
+// state's, the batch's gates would be SiLU's.
+void test_batched_sigmoid_gdn(const std::string& dir, bool fused, const std::string& extra) {
+  const std::string stem = dir + "/qwen4_gdn";
+  const auto base_prompt =
+      nlohmann::json::parse(std::ifstream(stem + ".json")).at("prompt").get<std::vector<int32_t>>();
+  EngineOptions opt = base_opts("cuda", fused);
+  opt.backend_options += ",wide=1" + extra;
+  opt.max_ctx = 256;
+  const std::string tag = std::string("qwen4_gdn (cuda") + (fused ? "" : ", unfused") + extra + ")";
+  Engine engine;
+  load_or_throw(engine, stem + ".gguf", opt, tag);
+  const auto* api = engine.api();
+  require(engine.batch_rows() == FLYX_MAX_WIDE_ROWS, tag + ": rounds of several sessions up to 64 rows");
+  const int vocab = engine.model().desc().vocab;
+  auto lookup = [&](int width) {
+    const auto& widths = engine.lookup_widths();
+    const auto it = std::find(widths.begin(), widths.end(), width);
+    require(it != widths.end(), tag + ": a lookup round of " + std::to_string(width) + " drafts");
+    return engine.lookup_plan(size_t(it - widths.begin()));
+  };
+  auto read = [&](Session& s) {
+    flyx_round_result r{};
+    require(api->read(s.seq(), &r) == 0, api->last_error());
+    return r;
+  };
+  // The batches below run their sessions' rounds together (run_batch, the batched GDN mixer), not one after the other
+  // (launch_serial_batch, whose rounds are each a session's own, so that its ring entries are those alone whatever the
+  // batched mixer does): a batch of more rows than the batch's rounds hold (five lookup rounds of 16 rows: 80, past
+  // 64), which a batch run one round after the other runs, is refused.
+  {
+    const size_t n = 5;
+    const int width = 15;
+    const std::vector<int32_t> drafts(size_t(width), 0);
+    std::vector<std::unique_ptr<Session>> sessions;
+    std::vector<flyx_gen_params> gens(n);
+    std::vector<const flyx_gen_params*> gp;
+    std::vector<flyx_seq*> seqs;
+    std::vector<flyx_plan*> plans(n, lookup(width));
+    for (size_t i = 0; i < n; ++i) {
+      sessions.push_back(std::make_unique<Session>(&engine));
+      Session& s = *sessions.back();
+      std::string err;
+      require(s.init(&err), err);
+      flyx_gen_params& g = gens[i];
+      g.top_p = 1;
+      const int at = int(base_prompt.size());
+      require(api->prefill(engine.prefill_plan(), s.seq(), base_prompt.data(), at, &g) == 0, api->last_error());
+      g.drafts = drafts.data();
+      g.n_drafts = width;
+      g.drafts_at = read(s).position + 1;
+      gp.push_back(&g);
+      seqs.push_back(s.seq());
+    }
+    const int rc = api->launch_batch(plans.data(), seqs.data(), gp.data(), int32_t(n));
+    const std::string why = rc ? api->last_error() : "run, a session's round after another's";
+    if (rc == 0)
+      for (auto& s : sessions) read(*s);
+    check(rc != 0 && why.find("more rows than a round holds") != std::string::npos,
+          tag + ": a batch of " + std::to_string(n * size_t(width + 1)) + " rows refused, more than the " +
+              std::to_string(engine.batch_rows()) + " its rounds hold (" + why + ")");
+  }
+  struct Batch {
+    const char* what;
+    std::vector<int> widths;  // each session's drafts a round (0: plain decoding)
+  };
+  const Batch batches[] = {{"plain rounds of two sessions", {0, 0}},
+                           {"lookup rounds of 3 x 8 rows", {7, 7, 7}},
+                           {"a 16-row lookup round beside a plain one", {15, 0}}};
+  for (const Batch& b : batches)
+    for (bool sampled : {false, true}) {
+      const size_t n = b.widths.size();
+      std::vector<flyx_gen_params> gens(n);
+      std::vector<std::vector<int32_t>> prompts(n), want(n);
+      std::vector<std::unique_ptr<Session>> alone, together;
+      std::vector<flyx_plan*> plans;
+      std::vector<flyx_seq*> seqs;
+      std::vector<flyx_round_result> last(n);
+      for (size_t i = 0; i < n; ++i) {
+        flyx_gen_params& g = gens[i];
+        g.temperature = sampled ? .8f : 0.f;
+        g.top_p = 1;
+        g.seed = 1123 + i;
+        prompts[i] = base_prompt;
+        std::rotate(prompts[i].begin(), prompts[i].begin() + 5 * i, prompts[i].end());
+        // The session's own continuation, plain decoding's: the drafts its lookup rounds are given.
+        Session plain(&engine);
+        std::string err;
+        require(plain.init(&err), err);
+        const int at = int(prompts[i].size());
+        require(api->prefill(engine.prefill_plan(), plain.seq(), prompts[i].data(), at, &g) == 0, api->last_error());
+        want[i].push_back(read(plain).tokens[0]);
+        for (int j = 0; j < 100; ++j) {
+          require(api->launch(engine.round_plan(0), plain.seq(), &g) == 0, api->last_error());
+          want[i].push_back(read(plain).tokens[0]);
+        }
+        for (auto* v : {&alone, &together}) {
+          v->push_back(std::make_unique<Session>(&engine));
+          require(v->back()->init(&err), err);
+          require(api->prefill(engine.prefill_plan(), v->back()->seq(), prompts[i].data(), at, &g) == 0,
+                  api->last_error());
+          last[i] = read(*v->back());
+        }
+        plans.push_back(b.widths[i] ? lookup(b.widths[i]) : engine.round_plan(0));
+        seqs.push_back(together.back()->seq());
+      }
+      int same = 0, total = 0;
+      for (int r = 0; r < 6; ++r) {
+        // Each lookup round's drafts the plain continuation from the round's anchor on, its fifth draft another token
+        // in every other round (a draft rejected there).
+        std::vector<std::vector<int32_t>> drafts(n);
+        std::vector<const flyx_gen_params*> gp(n);
+        for (size_t i = 0; i < n; ++i) {
+          const int at = int(prompts[i].size()), from = last[i].position + 1;
+          for (int j = 0; j < b.widths[i]; ++j) {
+            const size_t k = size_t(from + j - at);
+            drafts[i].push_back(k < want[i].size() ? want[i][k] : 0);
+            if (j == 4 && r % 2) drafts[i].back() = (drafts[i].back() + 1) % vocab;
+          }
+          gens[i].drafts = b.widths[i] ? drafts[i].data() : nullptr;
+          gens[i].n_drafts = b.widths[i];
+          gens[i].drafts_at = from;
+          gp[i] = &gens[i];
+        }
+        std::vector<flyx_round_result> a(n), t(n);
+        for (size_t i = 0; i < n; ++i) {
+          require(api->launch(plans[i], alone[i]->seq(), gp[i]) == 0, api->last_error());
+          a[i] = read(*alone[i]);
+        }
+        require(api->launch_batch(plans.data(), seqs.data(), gp.data(), int32_t(n)) == 0, api->last_error());
+        for (size_t i = 0; i < n; ++i) {
+          t[i] = read(*together[i]);
+          ++total;
+          same += a[i].n_tokens == t[i].n_tokens && a[i].n_accepted == t[i].n_accepted &&
+                  a[i].position == t[i].position && a[i].stopped == t[i].stopped &&
+                  std::equal(a[i].tokens, a[i].tokens + a[i].n_tokens, t[i].tokens);
+          last[i] = a[i];
+        }
+      }
+      check(same == total, tag + ", " + b.what + (sampled ? ", sampled" : ", greedy") +
+                               ": each session's rounds together those it runs alone (" + std::to_string(same) +
+                               " of " + std::to_string(total) + " ring entries)");
+    }
+}
+
 // A conversation of one user message.
 std::vector<ChatMessage> user_says(const std::string& text) {
   ChatMessage m;
@@ -3505,6 +3808,8 @@ int main(int argc, char** argv) {
     test_qwen4_family(dir, backend, fused);
     test_qwen4_batch(dir, backend, fused);
     test_official_moe(dir, backend, fused);
+    if (backend == "cuda")
+      for (const char* extra : {"", ",seq_batch=0"}) test_batched_sigmoid_gdn(dir, fused, extra);
     if (backend == "cpu_ref") test_qwen4_chat(dir);
     test_drafters(dir, backend, fused);
     test_vision(dir, backend, fused);

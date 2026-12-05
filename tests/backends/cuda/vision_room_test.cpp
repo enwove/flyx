@@ -63,6 +63,15 @@ cudaError_t test_cuda_host_device_pointer(void** out, void* p) { return cudaHost
 cudaError_t test_cuda_registered_at_host_address(int* yes, int device) {
   return cudaDeviceGetAttribute(yes, cudaDevAttrCanUseHostPointerForRegisteredMem, device);
 }
+cudaError_t test_round_graph_launch(cudaGraphExec_t exec, cudaStream_t st) { return cudaGraphLaunch(exec, st); }
+
+bool test_gpu_memory(size_t* free, size_t* total) { return gpu_memory(free, total); }
+
+cudaError_t test_round_launch_error() { return cudaGetLastError(); }
+
+cudaError_t test_batch_graph_launch(cudaGraphExec_t exec, cudaStream_t st) { return cudaGraphLaunch(exec, st); }
+
+cudaError_t test_ring_event_record(cudaEvent_t e, cudaStream_t st) { return cudaEventRecord(e, st); }
 }  // namespace flyx::cuda
 
 namespace {

@@ -89,13 +89,14 @@ int main(int argc, char** argv) {
   }
   {  // scratch for every GEMM input the tests stage (prefill rows up to 1024, K up to 16384; a small filter's a round's
      // rows of up to 5120 values), the 1..16-row GEMMs' planes first and plane_gap(K) apart as a session's round set
-     // holds them (test_fused_producers takes the other layout too)
+     // holds them (test_fused_producers takes the other layout too), and the sums of split 1..16-row GEMMs of up to
+     // `width` columns
     // the block GEMMs' and the attention's tests stage prompt passes in 8 bits, LoopCtrl's runs a prompt pass's GEMM
     const bool small = filtered_test && filtered_test != test_blocks && filtered_test != test_rel_attention &&
                        filtered_test != test_inkling2_loop_ctrl;
     const int rows = small ? 16 : 1024, width = small ? 5120 : 16384;
-    const size_t bytes = scratch_bytes(rows, width, !small, false, true, true, 0);
-    static Scratch sc = scratch_in(dev<unsigned char>(bytes), bytes, rows, width, !small, false, 0);
+    const size_t bytes = scratch_bytes(rows, width, !small, false, true, true, 0, width);
+    static Scratch sc = scratch_in(dev<unsigned char>(bytes), bytes, rows, width, !small, false, 0, width);
     TL.scratch = &sc;
   }
   // The tests' baseline options: the prompt-pass options that are on by default (each the same bits as its generic
@@ -125,9 +126,11 @@ int main(int argc, char** argv) {
   }
   test_gemm();
   test_gemm_round();
+  test_gemm_fold();
   test_gemm_draft_tables();
   test_gemm_tables_compiled();
   test_gemm_tuning_auto();
+  test_scratch_counters();
   test_blocks();
   test_blocks_round_stacks();
   test_blocks_round_glu();
@@ -158,6 +161,7 @@ int main(int argc, char** argv) {
   // Two query heads a KV head (Qwen3-0.6B, 1.7B): the per-head prefill kernel, a block a head, over several key tiles.
   test_attention(128, 64, 16, 8, 37, 300, true, 1e6);
   test_attention(256, 64, 8, 4, 37, 300, true, 1e7);     // ... at head dim 256
+  test_attention_gqa32();  // the 27B's shape on the 32-key softmax a table may give it
   // No q/k norms (Llama) in MiniCPM5-1B's layer: 16 query heads on 2 KV heads of 128, the whole head
   // rotated.  100 rows give a block three heads, which the barrier standing in for the norm's sum keeps apart.
   test_attention(128, 128, 16, 2, 16, 300, true, 5e6, 0, false);   // verify rows
@@ -184,6 +188,13 @@ int main(int argc, char** argv) {
   test_attention_tree(128, 16, 2, 300);
   test_attention_tree(128, 16, 2, 8180);
   test_attention_tree(64, 16, 4, 1000);
+  // Rounds of several sessions: the 27B's layer (one row a grouped block), four query heads a KV head (two rows).
+  test_attention_seqs(256, 64, 24, 4, false);
+  test_attention_seqs(256, 64, 24, 4, true);
+  test_attention_seqs(128, 64, 16, 4, false);
+  test_attention_seqs(128, 64, 16, 4, true);
+  test_attention_seqs_window(128, 40, 40);  // Qwen3.8-27B's EAGLE-4 drafter
+  test_attention_seqs_window(64, 8, 2);
   std::printf("strata attention\n");
   test_strata(256, 24, 4, 7, 3000, 3, true);   // the 27B's shape, a round of MTP's rows, FP8 cache
   test_strata(256, 24, 4, 1, 257, 3, false);   // single-row 3-bit scan with binary16 K/V and a partial tile
@@ -233,6 +244,15 @@ int main(int argc, char** argv) {
   test_gdn(GdnDims{4, 8, 128, 128, 4, 0, true}, 4, 1e-5);  // one-kernel round path, Qwen4 sigmoid output gate
   test_gdn(GdnDims{2, 4, 64, 48, 4}, 6, 1e-5);     // one-kernel round path, 6 rows, a partial block
   test_gdn(GdnDims{2, 4, 32, 32, 2}, 3, 1e-5);     // one-kernel round path, ck 2
+  test_gdn_seqs(GdnDims{16, 48, 128, 128, 4});     // rounds of several sessions: Qwen3.8-27B's gated delta nets
+  test_gdn_seqs(GdnDims{2, 4, 64, 48, 4});         // a partial block of state rows
+  test_gdn_seqs(GdnDims{2, 4, 32, 32, 2});         // ck 2
+  test_gdn_fold_first(GdnDims{16, 48, 128, 128, 4});  // the last round's fold first: Qwen3.8-27B's gated delta nets
+  test_gdn_fold_first(GdnDims{2, 4, 16, 16, 4});      // the tiny model's
+  test_gdn_fold_first(GdnDims{2, 4, 64, 48, 4});      // a partial block of state rows
+  test_gdn_fold_first(GdnDims{2, 4, 32, 32, 2});      // ck 2
+  test_gdn_fold_first(GdnDims{2, 2, 24, 16, 3});      // the generic kernels (dk not a multiple of 16, ck 3)
+  test_gdn_fold_first(GdnDims{2, 4, 16, 16, 4, 0, true});  // a sigmoid output gate: the four kernels at every row count
   test_gdn_chunk(GdnDims{1, 2, 128, 128, 4}, 300, 0, 1e-2);   // bf16 products (8 bits) into float32, as FLA's
   test_gdn_chunk(GdnDims{1, 2, 128, 128, 4}, 200, 37, 1e-2);  // a pass starting inside a chunk
   test_gdn_chunk(GdnDims{2, 4, 128, 128, 4}, 1024, 0, 1e-2);  // a prefill chunk of the real size
@@ -242,10 +262,19 @@ int main(int argc, char** argv) {
   test_gemm_glu(40, 136, 96);     // a partial tile; NVFP4 scales the slow way (K % 256 != 0)
   test_gemm_glu(200, 384, 512);   // W4A4 too
   test_gemm_glu(300, 1024, 2560);
+  test_gemm_tc_units();
   test_gemm_fp8(1000, 2560);   // a partial column tile
+  test_gemm_fp8(1500, 5120);   // the 27B's K: 20 groups of 256
+  test_gemm_fp8(77, 256);      // one group, a partial tile of every configuration
+  test_gemm_fp8(500, 1056);    // K % 256 != 0: three parts, 16 rows at a time
   test_head_cert(5003, 256);   // a partial column group
   test_head_cert(20000, 2560);
+  test_head_cert(12000, 5120);  // the 27B's K
+  test_head_cert(3001, 1056);   // K % 256 != 0: the three-part screen
   test_head_cert_input_rounding();
+  test_head_cert_sampled(8192, 256);
+  test_head_cert_sampled(5003, 1056);  // a partial column group, the three-part screen
+  test_head_cert_ties();
   test_gemm_w12(1000, 2560);
   test_gemm_w12(64, 256);
   test_draft_pick(20000, 512, true);
@@ -256,10 +285,13 @@ int main(int argc, char** argv) {
   test_quantize_q8_0();
   test_grouped_conv();
   test_select();
+  test_draft_seqs();
   test_stop_decide();
   test_dv();
   test_dspine();
   test_sample();
+  test_sample_topk();
+  test_sample_seqs();
   test_penalize();
   test_wide_rows_choice();
   test_fp4();

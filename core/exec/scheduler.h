@@ -35,6 +35,7 @@
 #include <thread>
 #include <vector>
 
+#include "core/exec/batch_clock.h"
 #include "core/exec/engine.h"
 #include "core/exec/generation.h"
 #include "core/exec/request.h"
@@ -213,7 +214,14 @@ class Scheduler {
   Start start(const std::shared_ptr<Job>& job, std::unique_ptr<Running>* out);
   // One unit of work for every running request the device is ready for.
   void advance_all();
-  bool launch_rounds();  // several running: their next rounds in rounds of several sessions
+  // Several running: their next rounds in rounds of several sessions; *alone: the device had nothing else to run;
+  // *rounds: the rounds that went out.
+  bool launch_rounds(bool* alone, int* rounds);
+  void wait_for_device();  // several running, each waiting for the device: until one may have a result
+  // The running generations' rounds launched and not read, and whether one's prompt has a pass on the device (or one to
+  // go).
+  int rounds_in_flight() const;
+  bool prompt_on_device() const;
   // The last events, the log line and the record of a request that ended.
   void finish(Running& r);
   void failed(Running& r, JobEvent ev);
@@ -264,6 +272,8 @@ class Scheduler {
   std::vector<flyx_plan*> batch_plans_;
   std::vector<flyx_seq*> batch_seqs_;
   std::vector<const flyx_gen_params*> batch_gens_;
+  // The turns between batches (advance_all, wait_for_device), scheduler thread only.
+  BatchClock clock_;
   bool admit_due_ = false;   // the queue or the sessions in use changed since admit() last looked
   bool closed_ = false;      // close(): no new requests
   std::string device_failure_;  // device_failure(): refuses every request from then on

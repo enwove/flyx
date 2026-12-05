@@ -31,7 +31,7 @@ def main(deepspec: str, assets: str) -> int:
     from flyx_ref.generate import _feats  # noqa: E402
     from flyx_ref.load import load  # noqa: E402
 
-    target, draft, _, _ = load(os.path.join(assets, "tiny_dspark.flyx"))
+    target, draft, _, _ = load(os.path.join(assets, "tiny_dspark.flyx"), bf16_inputs=False)  # DeepSpec's arithmetic
     assert draft is not None and draft.cfg.draft_from == 0 and not draft.cfg.sel_gate, \
         "tiny_dspark.flyx holds no DSpark drafter (every row a draft, no selector gate)"
     draft.cfg.sel_topk = draft.head.shape[0]  # the walk over the whole vocabulary: DSpark's exact greedy

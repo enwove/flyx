@@ -90,12 +90,26 @@ __device__ __forceinline__ float softplus(float v) { return v > 20.f ? v : log1p
 
 __device__ __forceinline__ int slot_of(const DevParams* P, int sel) {
   switch (sel) {
-    case kSlotCur: return flyx_round_slot(P->round);
+    case kSlotCur:
+    case kSlotFolded: return flyx_round_slot(P->round);
     case kSlotLast: return P->last_slot;
     case kSlotAfterLast: return flyx_round_slot(P->last_slot + 1);
     case kSlotNext: return flyx_round_slot(P->round + 1);
     default: return sel - kSlotExplicit;
   }
+}
+
+// Whether a kernel's SkipWhen says it does nothing this time.
+__device__ __forceinline__ bool skip_now(int skip, const DevParams* P) {
+  return (skip == kSkipIfNoop && P->noop) || (skip == kSkipIfStopped && P->stopped) ||
+         (skip == kSkipUnlessFold && !P->fold);
+}
+
+// Rows of the last round's pending fold for a state or window read at `sel` (kSlotFolded with P->fold: its accepted
+// rows, P->last_n + 1), else 0.  A pending fold follows a round that accepted (P->noop 0): the slot after the one it
+// started from (kSlotAfterLast) is the next round's (kSlotCur), and its replay slot (kSlotLast) not the next round's.
+__device__ __forceinline__ int folds_first(const DevParams* P, int sel) {
+  return sel == kSlotFolded && P->fold ? P->last_n + 1 : 0;
 }
 
 __device__ __forceinline__ int replay_slot_of(const DevParams* P, int sel) {
@@ -235,16 +249,15 @@ __device__ __forceinline__ int round_q8_at(int unit, int units, int half) {
 }
 
 // Where a producer writes a value bound for a GEMM: float32, or the GEMM's
-// input already rounded at element `at` of rows with stride K: three bf16
-// parts for a skinny GEMM (exactly as k_split would; up to 16 rows), or the
-// high part alone for the prefill GEMM (exactly as rows_to_bf16 would); or, for
-// GGML block weights with 8-bit inputs (q8 non-null), the rows in 8 bits
-// exactly as k_stage_q8 (a prefill pass) or k_stage_q8_round (a round:
-// q8_sums non-null) leaves them, which a warp writes a group of 32 at a time
-// (put_q8, put_q8_pairs).
+// input already rounded at element `at` of rows with stride K: bf16, to
+// nearest (exactly as rows_to_bf16 would: a skinny GEMM's up to 16 rows, a
+// prefill GEMM's more); or, for GGML block weights with 8-bit inputs (q8
+// non-null), the rows in 8 bits exactly as k_stage_q8 (a prefill pass) or
+// k_stage_q8_round (a round: q8_sums non-null) leaves them, which a warp writes
+// a group of 32 at a time (put_q8, put_q8_pairs).
 struct Out {
   float* y;
-  bf16 *hi, *mid, *lo;        // mid null: the high part only
+  bf16* hi;                   // the bf16 rows
   int8_t* q8 = nullptr;       // [rows][K] integers
   float* q8_d = nullptr;      // [rows][K / 32]: a group's scale d
   float* q8_sums = nullptr;   // a round's: d times the sum of each 16 integers, [rows][K / 16]
@@ -258,6 +271,25 @@ struct Out {
   // swiglu_split, gdn_round's gated norm) take those; every other kernel leaves the store out of its code.
   float* also = nullptr;
 };
+
+// o from its row `row` on (rows of K values): a batch's sequence's slice (split_out_slice, gdn_round_seqs).  8 bits:
+// K a multiple of 32.
+__host__ __device__ inline Out out_from_row(Out o, int row, int K) {
+  if (row <= 0) return o;
+  const size_t off = size_t(row) * size_t(K);
+  if (o.y) o.y += off;
+  if (o.also) o.also += off;
+  if (o.q8) {
+    o.q8 += off;
+    o.q8_d += off / 32;
+    if (o.q8_sums) o.q8_sums += off / 16;
+  } else if (o.f32) {
+    o.f32 += off;
+  } else if (o.hi) {
+    o.hi += off;
+  }
+  return o;
+}
 
 // A group of 32 values in 8 bits, as the staging kernels round them (gemm_blocks.cu): d = (their largest
 // magnitude) / 127 and p = the nearest integer of value / d, both in float32, written where the GEMM reads them.
@@ -339,14 +371,7 @@ __device__ __forceinline__ void put(const Out& o, size_t at_y, size_t at_split, 
   if (o.f32) {
     o.f32[at_split] = v;
   } else if (o.hi) {
-    const bf16 h = __float2bfloat16_rn(v);
-    o.hi[at_split] = h;
-    if (o.mid) {
-      const float r = v - __bfloat162float(h);
-      const bf16 m = __float2bfloat16_rn(r);
-      o.mid[at_split] = m;
-      o.lo[at_split] = __float2bfloat16_rn(r - __bfloat162float(m));
-    }
+    o.hi[at_split] = __float2bfloat16_rn(v);
   } else {
     o.y[at_y] = v;
   }
@@ -411,8 +436,10 @@ __device__ inline void block_max_n(float (&v)[N]) {
 // kernel before writes is never read through a const __restrict__ pointer
 // (or __ldg): the compiler takes such data as read-only for the whole kernel
 // and may load it ahead of the wait (seen: k_gdn_round read stale gate
-// inputs, golden_cuda_nvfp4 failed).  (Streaming
-// the next GEMM's weights into L2 during the wait was measured: 4-8% slower.)
+// inputs, golden_cuda_nvfp4 failed).  Weights no kernel writes may be asked of
+// L2 before the wait (prefetch_l2: k_gemm_skinny_fold's first wave, its first
+// step's; more steps than one were slower, and the whole of the next GEMM's
+// weights 4-8% slower).
 __device__ __forceinline__ void pdl_trigger() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.launch_dependents;" ::);
@@ -421,6 +448,15 @@ __device__ __forceinline__ void pdl_trigger() {
 __device__ __forceinline__ void pdl_wait() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+}
+// Asks L2 for `bytes` at p (16-byte aligned, a multiple of 16) ahead of the loads that read them: a hint, nothing
+// reaches the SM (cp.async.bulk.prefetch, sm_90+; nothing below).
+__device__ __forceinline__ void prefetch_l2(const void* p, uint32_t bytes) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(p), "r"(bytes) : "memory");
+#else
+  (void)p, (void)bytes;
 #endif
 }
 
@@ -466,7 +502,7 @@ __device__ __forceinline__ void mma_e4m3(float* c, const uint32_t* a, const uint
 }
 
 // Two values as a bf16x2 word (rounded to nearest), and a split into high
-// parts and remainders (the 1..16-row GEMMs' activations).
+// parts and remainders (the output head's 1..16-row GEMMs' activations).
 __device__ __forceinline__ uint32_t pack_bf16(float lo, float hi) {
   __nv_bfloat162 v = __floats2bfloat162_rn(lo, hi);
   return *reinterpret_cast<uint32_t*>(&v);
@@ -483,9 +519,9 @@ __device__ __forceinline__ void split2(float a, float b, uint32_t* hi, uint32_t*
   *hi = *reinterpret_cast<uint32_t*>(&h);
   *lo = pack_bf16(a - hf.x, b - hf.y);
 }
-// Three parts (the 1..16-row GEMMs' activations): the high parts, their
-// remainders and the remainders' remainders, 24 significant bits together (a
-// float32's); each subtraction is exact.  put() makes the same parts.
+// Three parts (the output head's 1..16-row GEMMs' activations): the high
+// parts, their remainders and the remainders' remainders, 24 significant bits
+// together (a float32's); each subtraction is exact.
 __device__ __forceinline__ void split3(float a, float b, uint32_t* hi, uint32_t* mid, uint32_t* lo) {
   __nv_bfloat162 h = __floats2bfloat162_rn(a, b);
   const float2 hf = __bfloat1622float2(h);
@@ -503,6 +539,12 @@ __device__ __forceinline__ uint4 ldg_stream(const void* p) {
   asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
                : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
                : "l"(p));
+  return v;
+}
+// ... as cache-streaming loads (ld.global.cs: the lines evicted first, in L1 and in L2).
+__device__ __forceinline__ uint4 ldg_cs(const void* p) {
+  uint4 v;
+  asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
   return v;
 }
 

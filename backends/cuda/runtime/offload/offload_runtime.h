@@ -40,15 +40,13 @@ class OffloadRuntime {
   // A failure in the host side of sequence's round visits (expert_cpu_driver, cold_driver.h) since the last call:
   // thrown here, once.
   void take_cold_error(const flyx_seq* sequence);
-  // Whether take_cold_error would throw now; it takes nothing.
-  bool cold_error_pending(const flyx_seq* sequence);
   void reset_cold_driver(const flyx_seq* sequence);
   // expert_cold_routes (ABI 66): entries written, 0 without mapped experts or the CPU path's placement.
   int expert_cold_routes(int rows, double* out, int n_out);
   // The hybrid cold experts' workers (mapped experts with option expert_hybrid): null without them.
   HybridPool* hybrid() const;
   bool has_hybrid_down() const;
-  void hybrid_wake(bool hands_off = true) const;  // HybridPool::wake
+  void hybrid_wake(bool hands_off = true, bool launch = true) const;  // HybridPool::wake
   // Shared while a pass or round is enqueued (ExpertAddressSpace::reading); empty without mapped experts.
   std::shared_lock<std::shared_mutex> expert_reads();
   void report(FILE* file);

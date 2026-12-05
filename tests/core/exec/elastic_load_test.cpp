@@ -193,10 +193,13 @@ int g_wide_lower_refusals = 0;  // the next 1,024-row prefill lowerings the devi
 int g_widest_routes = 0;
 // A device that cannot run the load's prompt: every prefill fails with this status (0: off), as a CUDA fault does.
 int g_prefill_rc = 0;
-// A device whose context fails at this round launch (1: the load's first; 0: never) and says so only to memory(), as
-// the backend's latch answers FLYX_ERR_DEVICE from then on: the launch, its read and the passes after it succeed.
+// A device whose context fails at this round launch (1: the load's first; 0: never) and says so only to memory() and
+// an open after it, as the backend's latch answers FLYX_ERR_DEVICE from then on: the launch, its read and the passes
+// after it succeed.
 int g_lose_context_at_launch = 0, g_launches = 0;
 bool g_context_lost = false;
+constexpr const char* kContextLost = "the GPU's CUDA context failed (cudaErrorIllegalAddress, injected); every later "
+                                     "call on the GPU fails the same way: restart flyx";
 // On the device as memory: the bytes the calibration's scratch sequence (seq_new) holds while it lives, and a device
 // whose kernels fault once less than the engine's reserve is free when they run (the driver's own allocations find no
 // room), every prefill failing after, as a CUDA context does.
@@ -541,6 +544,10 @@ int refused() {
 
 int hook_open(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_bmodel** out) {
   ++g_open_calls;
+  if (g_context_lost) {  // as every other call on it
+    g_err = kContextLost;
+    return FLYX_ERR_DEVICE;
+  }
   g_open_desc_swa_window = desc_max_swa_window(desc);
   g_prefill_rows = 0;
   g_used_experts = opts->gpu_experts_plus_one;
@@ -876,8 +883,7 @@ int hook_prepare(flyx_bmodel*, const flyx_seq_layout* layout, const flyx_strata_
 
 int hook_memory(flyx_bmodel* m, flyx_memory_info* out) {
   if (g_context_lost) {
-    g_err = "the GPU's CUDA context failed (cudaErrorIllegalAddress, injected); every later call on the GPU fails the "
-            "same way: restart flyx";
+    g_err = kContextLost;
     return FLYX_ERR_DEVICE;
   }
   if (g_ws_per_row) {
@@ -1044,6 +1050,17 @@ int hook_set_residency(flyx_bmodel*, int32_t experts, flyx_residency_cost* out) 
 }
 
 int32_t hook_align(flyx_bmodel* m) { return g_align > 0 ? g_align : g_backend->prefill_align(m); }
+
+// The backend's rows a pass (prefill_rows, ABI 87): g_backend_rows where the caller allows g_backend_rows_at, else all;
+// from the g_backend_rows_bad_from-th ask for g_backend_rows_at on (1-indexed, 0: never), g_backend_rows_bad.
+int g_backend_rows_at = 0, g_backend_rows = 0, g_backend_rows_asks = 0, g_backend_rows_bad_from = 0;
+int g_backend_rows_bad = 0;
+int32_t hook_prefill_rows(flyx_bmodel*, int32_t most) {
+  if (most != g_backend_rows_at) return most;
+  ++g_backend_rows_asks;
+  if (g_backend_rows_bad_from > 0 && g_backend_rows_asks >= g_backend_rows_bad_from) return g_backend_rows_bad;
+  return g_backend_rows > 0 ? g_backend_rows : most;
+}
 
 int hook_seq_new(flyx_bmodel* m, int32_t capacity, flyx_seq** out) {
   if (g_scratch_refuse && g_scratch_bytes) {
@@ -1356,6 +1373,7 @@ void reset_hooks() {
   g_residency_ms = g_seq_ms = g_snapshot_ms = 0.0;
   g_last_snapshot_bytes = 0;
   g_shrink_refusals = 0;
+  g_backend_rows_at = g_backend_rows = g_backend_rows_asks = g_backend_rows_bad_from = g_backend_rows_bad = 0;
   g_pass_rows.clear();
   g_split_ws_per_row = 0;
 }
@@ -1703,6 +1721,70 @@ void pass_widths(const std::string& model, flyx_backend_api* delegated) {
               std::to_string(std::get<1>(m1_warm)) + " experts, " + std::to_string(std::get<2>(m1_warm)) +
               " rows, opens " + std::to_string(std::get<3>(m1_warm)) + ", timed passes " +
               std::to_string(std::get<4>(m1_warm)) + "): " + std::get<6>(m1_warm));
+
+    // A width the backend runs in fewer rows a pass (prefill_rows, ABI 87: 928 within 1,024): its C(rows) times the
+    // passes a prompt of 1,024 rows runs at that width, 928 and 96 rows, never one pass of 1,024.  Their mocked times
+    // add up to the non-linear curve's 1,024 (170 ms), so the pick is that curve's (17 experts @ 1,024 rows) on the
+    // cold load and on the warm one, which reads the curve the cold one wrote.
+    {
+      const std::string rows_dir = (std::filesystem::temp_directory_path() / "flyx-pass-compute-rows").string();
+      std::filesystem::remove_all(rows_dir, ec);
+#if defined(_WIN32)
+      _putenv_s(env::kStrataProfileDir, rows_dir.c_str());
+#else
+      setenv(env::kStrataProfileDir, rows_dir.c_str(), 1);
+#endif
+      delegated->prefill_rows = hook_prefill_rows;
+      auto run_rows = [&] {
+        EngineOptions eo = setup(4096);
+        eo.backend_options = "moe_nvfp4=2,rows=928";
+        g_backend_rows_at = 1024;
+        g_backend_rows = 928;
+        g_link_rate_bytes_per_ms = 16e6;
+        g_pass_ms = {{256, 150}, {512, 160}, {928, 110}, {96, 60}};
+        g_pass_ms_mock = true;
+        Engine e;
+        err.clear();
+        const bool loaded = e.load(model, eo, &err);
+        g_pass_ms_mock = false;
+        g_pass_ms.clear();
+        int whole = 0, backend = 0, tail = 0;  // the probe's passes at 1,024 rows: one, or the backend's two
+        for (const int n : g_pass_rows) {
+          whole += n == 1024;
+          backend += n == 928;
+          tail += n == 96;
+        }
+        const std::vector<int32_t> toks = loaded ? tokens(e, 300) : std::vector<int32_t>{};
+        return std::tuple{loaded, int(g_used_experts) - 1, loaded ? e.prefill_chunk() : 0, g_open_calls,
+                          loaded ? e.prefill_rows() : 0, whole, backend, tail, toks, err};
+      };
+      const auto rc = run_rows();
+      const auto rw = run_rows();
+      auto said = [](const auto& r) {
+        return std::to_string(std::get<1>(r)) + " experts, " + std::to_string(std::get<2>(r)) + " rows run " +
+               std::to_string(std::get<4>(r)) + " at a time, opens " + std::to_string(std::get<3>(r)) + ", passes of " +
+               "1,024 / 928 / 96 rows " + std::to_string(std::get<5>(r)) + " / " + std::to_string(std::get<6>(r)) +
+               " / " + std::to_string(std::get<7>(r)) + "): " + std::get<9>(r);
+      };
+      check(std::get<0>(rc) && std::get<1>(rc) == 17 && std::get<2>(rc) == 1024 && std::get<4>(rc) == 928 &&
+                std::get<3>(rc) == 2 && std::get<5>(rc) == 0 && std::get<6>(rc) >= 3 &&
+                std::get<6>(rc) == std::get<7>(rc),
+            "pass compute cold load, the backend's rows within 1,024: C(1,024) times its passes of 928 and 96 rows (" +
+                said(rc));
+      check(std::get<0>(rw) && std::get<1>(rw) == 17 && std::get<2>(rw) == 1024 && std::get<3>(rw) == 1 &&
+                std::get<5>(rw) == 0 && std::get<6>(rw) == 0 && std::get<7>(rw) == 0,
+            "pass compute warm load, the backend's rows within 1,024: the cold load's pick in 1 open, nothing timed (" +
+                said(rw));
+      check(!least_tokens.empty() && std::get<8>(rc) == least_tokens && std::get<8>(rw) == least_tokens,
+            "pass compute, the backend's rows within 1,024: tokens identical to baseline");
+      delegated->prefill_rows = nullptr;
+      std::filesystem::remove_all(rows_dir, ec);
+#if defined(_WIN32)
+      _putenv_s(env::kStrataProfileDir, dir.c_str());
+#else
+      setenv(env::kStrataProfileDir, dir.c_str(), 1);
+#endif
+    }
 
     // Tight VRAM boundary (8 MiB slack) with 40 MiB of persistent driver/module VRAM consumed on the first prefill
     // pass (simulating lazy CUDA kernel module loading): the cold load's workspace restoration must still
@@ -2132,7 +2214,7 @@ void pass_widths(const std::string& model, flyx_backend_api* delegated) {
   // Layer-major widening (prefill_rows_like) must preserve the pre-widening round-tail grid (prefill_base):
   // drafter tap buffers make prefill_rows_like() return a narrower width for DSpark/DFlash2 than for plain
   // (e.g., 585 vs 633 from a 256-row base). Keeping unmerged_chunk_ == 256 lets Generation::fresh_passes() /
-  // Session::first_long_pass() split a 590-token prompt as {590} vs {573, 17} (both > FLYX_MAX_ROWS, no 5-row
+  // first_long_pass() split a 590-token prompt as {590} vs {573, 17} (both > FLYX_MAX_ROWS, no 5-row
   // round tail) while a 260-token prompt keeps {256, 4} on both loads (Gate 4 / Class K).
   {
     delegated->prefill_rows_like = hook_prefill_rows_like;
@@ -2328,8 +2410,11 @@ void qsa_placement(const std::string& model, flyx_backend_api& delegated) {
       return hook_open(d, o, m);
     };
     delegated.lower = [](flyx_bmodel* m, const flyx_program* p, flyx_plan** out) {
-      // Plain loads also attempt given-tree plans. Charge the gather workspace only to lookup's chain plans.
-      for (int i = 0; i < p->n_nodes; ++i)
+      // Plain loads also attempt given-tree plans, and given chains past FLYX_MAX_ROWS rows to find the rows of a
+      // round of several sessions (plan::build's batch_rows, freed at once). Charge the gather workspace only to
+      // lookup's chain plans of up to FLYX_MAX_ROWS rows, the rounds the CUDA backend sizes the mapped experts' gather
+      // by (ExpertAddressSpace::note_rows).
+      for (int i = 0; i < p->n_nodes && p->max_rows <= FLYX_MAX_ROWS; ++i)
         if (p->nodes[i].kind == FLYX_NODE_GIVEN && p->nodes[i].arg1 != FLYX_GIVEN_TREE) wide_round = true;
       return hook_lower(m, p, out);
     };
@@ -2930,6 +3015,25 @@ void qsa_probe_cache(const std::string& model) {
   check(second.loaded && second.drafter == "mtp" && second.out == want && second.opens < first.opens &&
             records() == 1,
         what("second load: the record, one load fewer", second));
+  // A load that takes the record and finds the device's context failed (in its calibration's first round, saying so
+  // only to memory()): it fails at once with the backend's message, after its one open, loading nothing more (not the
+  // target alone on the failed device), and the record stands.
+  {
+    const Kept before = kept();
+    auto lost = setup();
+    g_lose_context_at_launch = 1;
+    const Drafted failed = drafted(lost);
+    const bool context_lost = g_context_lost;
+    g_lose_context_at_launch = g_launches = 0;
+    g_context_lost = false;
+    const Kept after = kept();
+    check(!failed.loaded && context_lost && failed.opens == second.opens && before.ok && after.ok &&
+              after.text == before.text &&
+              failed.err.rfind("timing the rounds at load: the GPU's CUDA context failed (cudaErrorIllegalAddress",
+                               0) == 0,
+          what("a load from the record whose device's context fails", failed) +
+              (after.text == before.text ? "" : " (the record changed)"));
+  }
   // A damaged record is not read: the target loads alone again and the record is written anew.
   for (const auto& e : std::filesystem::directory_iterator(dir, ec)) {
     std::ofstream f(e.path(), std::ios::trunc);
@@ -4612,6 +4716,25 @@ void request_plans_recovery(const std::string& model, flyx_backend_api* delegate
         "the GPU failed during the load: the GPU's CUDA context failed (cudaErrorIllegalAddress";
     check(!loaded && g_context_lost && err.rfind(lost_why, 0) == 0,
           "the seed's way back finding the device's context failed: the load fails (" + err + ")");
+    // The same where the joint fit lowered the split (an explicit context, --joint-fit on): the load fails at once
+    // with that message, not loaded again as without the joint fit on the failed device.
+    setup();
+    g_residency_loses_context = true;
+    EngineOptions joint_eo = options("");
+    joint_eo.ctx_given = true;
+    joint_eo.joint_fit = "on";
+    static int loaded_again = 0;
+    loaded_again = 0;
+    log::set_sink([](log::Level, std::string_view msg) {
+      loaded_again += msg.starts_with("flyx: the joint fit's split did not load");
+    });
+    Engine lost_joint;
+    err.clear();
+    const bool joint_loaded = lost_joint.load(model, joint_eo, &err);
+    log::set_sink(nullptr);
+    check(!joint_loaded && g_context_lost && loaded_again == 0 && err.rfind(lost_why, 0) == 0,
+          "the seed's way back finding the device's context failed beside the joint fit's split: the load fails at "
+          "once (" + std::to_string(loaded_again) + " loads again without the joint fit: " + err + ")");
   }
   {  // the options that give the placement keep it
     setup();
@@ -5518,6 +5641,50 @@ void request_session_bills(const std::string& model, flyx_backend_api* delegated
                 change.epoch == 0 && change.why.find("prefill passes of 1024 rows") != std::string::npos,
             "wider passes refused again: the move undone, the session on the layout it left (" + change.why + ")");
   }
+  // The backend names rows no cut takes for the wider passes beside a session keeping its sequence through a move down
+  // (prefill_rows(1024) 2,048 or 1,025: past the passes' rows): asked before the passes are lowered (its every answer
+  // that), and once they are lowered (its first answer 1,024, or 768, a cut of them, the next the bad one).  No room
+  // the session's sequence gives back changes the answer: the sequence is kept and the passes not asked again, nor the
+  // refusal cleared where the passes were lowered; the move undone and reporting the refusal, the passes and the
+  // backend's rows for them what they were (paired: never the wider passes with the narrower ones' rows, nor the rows
+  // of the first answer installed without the passes).
+  struct Answers {
+    int first, bad_from, bad;  // prefill_rows(1024)'s answers: `first` (0: 1,024) until the bad_from-th, then `bad`
+  };
+  for (const Answers a : {Answers{0, 1, 2048}, Answers{0, 2, 2048}, Answers{0, 1, 1025}, Answers{768, 2, 1025}}) {
+    const int bad_from = a.bad_from;
+    const std::string when = (bad_from == 1 ? "before the passes are lowered (" : "once the passes are lowered (") +
+                             (a.first ? std::to_string(a.first) + ", then " : std::string()) + std::to_string(a.bad) +
+                             ")";
+    const EngineOptions eo = setup(600);
+    delegated->prefill_rows = hook_prefill_rows;
+    Engine e;
+    Session s(&e);
+    if (!e.load(model, eo, &err, 1) || !s.init(&err)) return check(false, "backend rows refused setup: " + err);
+    const int experts = e.plan_facts(s.plan()).experts, rows_had = e.prefill_rows();
+    if (experts < 1 || e.prefill_chunk() != 512)
+      return check(false, "backend rows refused fixture: " + std::to_string(experts) + " experts");
+    g_max_prefill_rows = 0;
+    const flyx_seq* seq = s.seq();
+    const int seqs = g_seq_new_calls;
+    g_backend_rows_at = 1024;
+    g_backend_rows = a.first;
+    g_backend_rows_bad_from = bad_from;
+    g_backend_rows_bad = a.bad;
+    Engine::PlanChange change;
+    move(e, s, experts - 1, 1024, false, &change);
+    check(s.seq() == seq && g_seq_new_calls == seqs,
+          "the backend's rows refused " + when + ": the session's sequence is not released (" +
+              std::to_string(g_seq_new_calls - seqs) + " made again; " + change.why + ")");
+    check(change.epoch == 0 && e.plan_facts(s.plan()).experts == experts &&
+              change.why.find("prefill_rows(1024) gave " + std::to_string(a.bad)) != std::string::npos,
+          "the backend's rows refused " + when + ": the move undone, reporting the refusal (" + change.why + ")");
+    check(e.prefill_chunk() == 512 && e.prefill_rows() == rows_had && g_backend_rows_asks == bad_from,
+          "the backend's rows refused " + when + ": the passes and their backend rows as they were (" +
+              std::to_string(e.prefill_chunk()) + " rows, " + std::to_string(e.prefill_rows()) + " a pass; " +
+              std::to_string(g_backend_rows_asks) + " asks for 1,024)");
+    delegated->prefill_rows = nullptr;
+  }
 }
 
 void request_loan_admission(const std::string& model, flyx_backend_api* delegated) {
@@ -5586,7 +5753,7 @@ void request_loan_admission(const std::string& model, flyx_backend_api* delegate
     if (!fill) return check(false, "measured lend fixture reserve: " + err);
     e.generation_began();
     bool loaned = false;
-    const auto rc = e.open_request(owner, 0, 4096, true, &loaned, &err);
+    const auto rc = e.open_request(owner, 0, 4096, /*lend=*/true, /*wait=*/true, &loaned, &err);
     check(rc == 0 && loaned && g_used_experts == 3,
           "a page plateau preserves the known fitting loan at two experts (" + err + ")");
     e.end_prefill_loan(owner, false);
@@ -5722,7 +5889,7 @@ void request_loan_admission(const std::string& model, flyx_backend_api* delegate
       if (!fill) return check(false, "cached loan split reserve: " + err);
       engine.generation_began();
       bool loaned = false;
-      const auto rc = engine.open_request(owner, 0, 4096, true, &loaned, &err);
+      const auto rc = engine.open_request(owner, 0, 4096, /*lend=*/true, /*wait=*/true, &loaned, &err);
       const auto chosen = std::pair{engine.active_prefill_chunk(owner), int(g_used_experts) - 1};
       check(rc == 0 && loaned && chosen.first >= 1024 && chosen.second < 3,
             "the measured deeper split fits a loan (" + err + ")");
@@ -5781,7 +5948,7 @@ void request_loan_admission(const std::string& model, flyx_backend_api* delegate
   e.generation_began();
   auto open = [&](int expected_rows) {
     bool loaned = false;
-    const auto rc = e.open_request(owner, 0, 4096, true, &loaned, &err);
+    const auto rc = e.open_request(owner, 0, 4096, /*lend=*/true, /*wait=*/true, &loaned, &err);
     check(rc == 0 && loaned && e.active_prefill_chunk(owner) == expected_rows,
           "loan takes " + std::to_string(expected_rows) + " rows (" + err + ")");
   };
@@ -8234,8 +8401,9 @@ void test_pr129_review_fixes(const std::string& model, flyx_backend_api& delegat
               std::get<3>(jf_cold));
   }
 
-  // Item 6a: Runtime staleness self-healing (Engine::observe_prefill_compute): a bogus cached curve (500/600/700 ms)
-  // survives 2 consecutive mismatched clean full-width prompts and is automatically deleted on the 3rd.
+  // Item 6a: Runtime staleness self-healing (Engine::observe_prefill_compute): a bogus cached curve (5000/6000/7000 ms)
+  // survives 2 consecutive mismatched clean full-width prompts and is automatically deleted on the 3rd; prompts
+  // prefilled beside another generation under way are not compared at all.
   {
     const std::string saved_dir = os::getenv_str(env::kStrataProfileDir);
     const std::string dir = (std::filesystem::temp_directory_path() / "flyx-pr129-stale").string();
@@ -8312,6 +8480,22 @@ void test_pr129_review_fixes(const std::string& model, flyx_backend_api& delegat
           GenerateResult res;
           return generate(s, rq, {}, &res, &gerr) == 0;
         };
+        // Beside another generation under way (one begun on another session: a scheduler's second request, a C API
+        // caller's on another thread) the device is not a prefill's alone: three such prompts, each as far from the
+        // curve, count for nothing, the cache stays and the streak below starts from none.
+        bool shared_ok = true;
+        {
+          Session other(&e);
+          GenerateRequest ro;
+          ro.prompt.assign(8, 1);
+          ro.max_new_tokens = 1;
+          Generation running(&other, ro, {});
+          for (int i = 0; i < 3; ++i) shared_ok = shared_ok && run_clean();
+        }
+        const bool exists_shared = std::filesystem::exists(files[0], ec);
+        check(shared_ok && exists_shared,
+              "observe_prefill_compute counts no prompt prefilled beside another generation (exists: " +
+                  std::to_string(exists_shared) + ")");
         const bool p1 = run_clean();
         const bool exists1 = std::filesystem::exists(files[0], ec);
         const bool p2 = run_clean();
@@ -9006,6 +9190,55 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
     check(e.prefill_chunk() == rows[trial] && g_used_experts == 4 && e.options().max_ctx == 4096 &&
               g_open_calls == opens[trial],
           "mapped prefill fits spare workspace or restores the original pass at the same residency");
+  }
+  // Trial 0's load where the backend runs 3,968 rows within passes of 4,096 (prefill_rows, ABI 87; its own 1,024 within
+  // passes of 1,024): the load asks for the backend's rows again once it widens its passes to 4,096
+  // (settle_prefill_rows), the joined passes are cut by them, the 1-to-16-row tails of the load's own passes still a
+  // round's, and every token is that of passes the backend runs whole.
+  {
+    const std::vector<int> lengths = {2049, 2064, 4000};
+    auto load = [&](Engine* e, bool backend_rows) {
+      reset_hooks();
+      g_expert_caps = g_mapped_experts = true;
+      g_total_vram = 16ull << 30;
+      g_free_vram = 15ull << 30;
+      g_session_bytes = 1ull << 30;
+      g_backend_rows_at = 4096;
+      g_backend_rows = 3968;
+      delegated.prefill_rows = backend_rows ? hook_prefill_rows : nullptr;
+      EngineOptions eo;
+      eo.backend = "test-host-kv";
+      eo.max_ctx = 4096;
+      eo.gpu_experts = 3;
+      eo.speculative = false;
+      eo.elastic_load = false;
+      return e->load(model, eo, &err, 1);
+    };
+    std::vector<std::vector<int32_t>> whole_tokens;
+    {
+      Engine whole;
+      check(load(&whole, false) && whole.prefill_chunk() == 4096 && whole.prefill_rows() == 4096,
+            "widened passes the backend runs whole: 4,096 rows at a time");
+      for (const int n : lengths) whole_tokens.push_back(tokens(whole, n));
+    }
+    Engine cut;
+    const bool loaded = load(&cut, true);
+    check(loaded && cut.prefill_chunk() == 4096 && cut.prefill_rows() == 3968,
+          "the backend's rows asked again after the load widens its passes: " +
+              std::to_string(loaded ? cut.prefill_rows() : 0) + " within " +
+              std::to_string(loaded ? cut.prefill_chunk() : 0) + ": " + err);
+    for (size_t i = 0; loaded && i < lengths.size(); ++i) {
+      const int n = lengths[i];
+      g_pass_rows.clear();
+      const std::vector<int32_t> toks = tokens(cut, n);
+      const std::vector<int> want = n == 4000 ? std::vector<int>{3968, 32} : std::vector<int>{2048, n - 2048};
+      std::string passes;
+      for (int r : g_pass_rows) passes += " " + std::to_string(r);
+      check(g_pass_rows == want && !toks.empty() && toks == whole_tokens[i],
+            "joined passes cut by the backend's 3,968 rows, a " + std::to_string(n) + "-token prompt: passes" +
+                passes + ", the tokens of passes the backend runs whole");
+    }
+    delegated.prefill_rows = nullptr;
   }
 
   // Every weight on the device widens its passes into spare room left *after* reserving the default full-context

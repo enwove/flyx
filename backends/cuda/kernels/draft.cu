@@ -252,14 +252,14 @@ __global__ void k_draft_ctx_kv(const float* kv, int ld, const float* k_norms, fl
 constexpr int kMtpThreads = 512;
 constexpr int kMtpCache = 10;  // 512 * 10 = 5120: single-pass register cache covers hidden_dim up to 5120
 
-__global__ void __launch_bounds__(kMtpThreads) k_mtp_gather(const DevParams* P, int pos_sel, int skip_if_noop,
-                                                             const float* h0, const float* hring, const float* hn,
-                                                             int ldh, const int* tokens, const bf16* E,
-                                                             const float* emb, const float* we, const float* wh,
-                                                             float offset, float eps, int H, float* cat) {
+// Row r's block: k_mtp_gather's, and k_mtp_gather_seqs' for its sequence (the same code in both kernels).
+__device__ __forceinline__ void mtp_gather_block(const DevParams* P, int pos_sel, int skip_if_noop, const float* h0,
+                                                 const float* hring, const float* hn, int ldh, const int* tokens,
+                                                 const bf16* E, const float* emb, const float* we, const float* wh,
+                                                 float offset, float eps, int H, float* cat, int r) {
   pdl_trigger();
   if (skip_if_noop && P->noop) return;
-  const int r = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
   const int base = pos_sel == kPosStart ? P->start : P->position;
   const float* h = r > 0 ? hn + size_t(r - 1) * ldh
                  : h0    ? h0
@@ -325,6 +325,27 @@ __global__ void __launch_bounds__(kMtpThreads) k_mtp_gather(const DevParams* P, 
       out[H + c] = h[c] * ih * (offset + wh[c]);
     }
   }
+}
+
+__global__ void __launch_bounds__(kMtpThreads) k_mtp_gather(const DevParams* P, int pos_sel, int skip_if_noop,
+                                                             const float* h0, const float* hring, const float* hn,
+                                                             int ldh, const int* tokens, const bf16* E,
+                                                             const float* emb, const float* we, const float* wh,
+                                                             float offset, float eps, int H, float* cat) {
+  mtp_gather_block(P, pos_sel, skip_if_noop, h0, hring, hn, ldh, tokens, E, emb, we, wh, offset, eps, H, cat,
+                   blockIdx.x);
+}
+
+// mtp_gather_seqs: block j sequence j's draft step row (a launch of its own's row 0: its token mtok[step], its h0 or
+// ring; emb's and cat's row j).
+__global__ void __launch_bounds__(kMtpThreads) k_mtp_gather_seqs(const __grid_constant__ DraftSeqs t, int step,
+                                                                  const bf16* E, const float* emb, const float* we,
+                                                                  const float* wh, float offset, float eps, int H,
+                                                                  float* cat) {
+  const int j = blockIdx.x;
+  const DraftSeq& q = t.s[j];
+  mtp_gather_block(q.P, kPosPosition, 0, q.h0, q.hring, nullptr, 0, q.mtok + step, E, emb + size_t(j) * H, we, wh,
+                   offset, eps, H, cat + size_t(j) * 2 * H, 0);
 }
 
 __global__ void __launch_bounds__(kMtpThreads) k_mtp_gather_hc(const DevParams* P, int pos_sel, int skip_if_noop,
@@ -420,23 +441,34 @@ __global__ void k_hring_put(const DevParams* P, int pos_sel, int skip_if_noop, c
 }
 
 // The hidden row 0 of mtp_gather reads (h0, else the ring's at base - 1) copied to out.
-__global__ void k_pair_hidden(const DevParams* P, int pos_sel, const float* h0, const float* hring, int H, float* out) {
+__device__ __forceinline__ void pair_hidden_block(const DevParams* P, int pos_sel, const float* h0, const float* hring,
+                                                  int H, float* out) {
   pdl_trigger();
   const int base = pos_sel == kPosStart ? P->start : P->position;
   const float* h = h0 ? h0 : hring + size_t(((base - 1) % kHring + kHring) % kHring) * H;
   for (int c = threadIdx.x; c < H; c += blockDim.x) out[c] = h[c];
 }
+__global__ void k_pair_hidden(const DevParams* P, int pos_sel, const float* h0, const float* hring, int H, float* out) {
+  pair_hidden_block(P, pos_sel, h0, hring, H, out);
+}
+__global__ void k_pair_hidden_seqs(const __grid_constant__ DraftSeqs t, int H, float* out) {
+  const DraftSeq& q = t.s[blockIdx.x];
+  pair_hidden_block(q.P, kPosPosition, q.h0, q.hring, H, out + size_t(blockIdx.x) * H);
+}
 
-__global__ void k_mtp_oracle(const DevParams* P, const int* oracle, int step, int* mtok) {
-  pdl_trigger();
+__device__ __forceinline__ void mtp_oracle_block(const DevParams* P, const int* oracle, int step, int* mtok) {
   if (P->oracle_len <= 0) return;
   const int pos = P->position + 1 + step;
   mtok[step + 1] = pos < P->oracle_len ? oracle[pos] : 0;
 }
-
-__global__ void k_mtp_choose(const DevParams* P, const DevGen* G, const int* reply_count, const int* cand,
-                             const float* val, int k, int vocab, int step, int* mtok) {
+__global__ void k_mtp_oracle(const DevParams* P, const int* oracle, int step, int* mtok) {
   pdl_trigger();
+  mtp_oracle_block(P, oracle, step, mtok);
+}
+
+__device__ __forceinline__ void mtp_choose_block(const DevParams* P, const DevGen* G, const int* reply_count,
+                                                 const int* cand, const float* val, int k, int vocab, int step,
+                                                 int* mtok) {
   // each candidate's count as the row verifying this draft counts it: the reply's and the round's drafts before it
   // (a candidate outside the vocabulary is none: draft_choice skips it)
   int count[ops::kMtpCands];
@@ -448,6 +480,41 @@ __global__ void k_mtp_choose(const DevParams* P, const DevGen* G, const int* rep
   }
   mtok[step + 1] = ops::draft_choice(cand, val, pen ? count : nullptr, k, vocab, G->temperature, G->top_p, G->top_k,
                                      G->presence, G->frequency, G->seed, int64_t(P->position) + 1 + step);
+}
+__global__ void k_mtp_choose(const DevParams* P, const DevGen* G, const int* reply_count, const int* cand,
+                             const float* val, int k, int vocab, int step, int* mtok) {
+  pdl_trigger();
+  mtp_choose_block(P, G, reply_count, cand, val, k, vocab, step, mtok);
+}
+// mtp_choose_seqs: block j (one thread) sequence j's step: mtp_choose's on its candidates (rows j of cand and val),
+// then mtp_oracle's, as their launches of its own one after the other.
+__global__ void k_mtp_choose_seqs(const __grid_constant__ DraftSeqs t, const int* cand, const float* val, int k,
+                                  int vocab, int step) {
+  pdl_trigger();
+  const int j = blockIdx.x;
+  const DraftSeq& q = t.s[j];
+  mtp_choose_block(q.P, q.G, q.reply_count, cand + size_t(j) * k, val + size_t(j) * k, k, vocab, step, q.mtok);
+  mtp_oracle_block(q.P, q.oracle, step, q.mtok);
+}
+
+// draft_rows_seqs: block j sequence j's chain start (mtok[0] the anchor: build_rows' row 0) or, copy, its drafts
+// (copy_ints of mtok[1 ..], its width).
+__global__ void k_draft_rows_seqs(const __grid_constant__ DraftSeqs t, int copy) {
+  pdl_trigger();
+  const DraftSeq& q = t.s[blockIdx.x];
+  if (!copy) {
+    if (threadIdx.x == 0) q.mtok[0] = q.P->anchor;
+  } else {
+    for (int i = threadIdx.x; i < q.width; i += blockDim.x) q.drafts[i] = q.mtok[1 + i];
+  }
+}
+
+// The sequences [i0, i0 + kDraftSeqs) of seqs.
+DraftSeqs draft_seqs_from(const DraftSeq* seqs, int n, int i0) {
+  DraftSeqs t{};
+  t.n = std::min(kDraftSeqs, n - i0);
+  for (int i = 0; i < t.n; ++i) t.s[i] = seqs[i0 + i];
+  return t;
 }
 
 __global__ void k_given_drafts(const DevParams* P, const int* oracle, int width, int* drafts) {
@@ -512,6 +579,36 @@ void given_drafts(const DevParams* P, const int* oracle, int width, int* drafts,
 }
 
 void copy_ints(const int* src, int* dst, int n, cudaStream_t st) { k_copy_ints<<<1, 32, 0, st>>>(src, dst, n); }
+
+void mtp_gather_seqs(const DraftSeq* seqs, int n, int step, const bf16* E, const float* emb, const float* we,
+                     const float* wh, float offset, float eps, int H, float* cat, cudaStream_t st) {
+  for (int i0 = 0; i0 < n; i0 += kDraftSeqs) {
+    const DraftSeqs t = draft_seqs_from(seqs, n, i0);
+    k_mtp_gather_seqs<<<t.n, kMtpThreads, 0, st>>>(t, step, E, emb + size_t(i0) * H, we, wh, offset, eps, H,
+                                                   cat + size_t(i0) * 2 * H);
+  }
+}
+
+void pair_hidden_seqs(const DraftSeq* seqs, int n, int H, float* out, cudaStream_t st) {
+  for (int i0 = 0; i0 < n; i0 += kDraftSeqs) {
+    const DraftSeqs t = draft_seqs_from(seqs, n, i0);
+    k_pair_hidden_seqs<<<t.n, 512, 0, st>>>(t, H, out + size_t(i0) * H);
+  }
+}
+
+void mtp_choose_seqs(const DraftSeq* seqs, int n, const int* cand, const float* val, int k, int vocab, int step,
+                     cudaStream_t st) {
+  if (k < 1 || k > ops::kMtpCands || k > vocab) throw std::runtime_error("mtp_choose_seqs: candidates out of range");
+  for (int i0 = 0; i0 < n; i0 += kDraftSeqs) {
+    const DraftSeqs t = draft_seqs_from(seqs, n, i0);
+    k_mtp_choose_seqs<<<t.n, 1, 0, st>>>(t, cand + size_t(i0) * k, val + size_t(i0) * k, k, vocab, step);
+  }
+}
+
+void draft_rows_seqs(const DraftSeq* seqs, int n, bool copy, cudaStream_t st) {
+  for (int i0 = 0; i0 < n; i0 += kDraftSeqs) k_draft_rows_seqs<<<std::min(kDraftSeqs, n - i0), 32, 0, st>>>(
+      draft_seqs_from(seqs, n, i0), int(copy));
+}
 
 void grouped_conv(const float* x, int ldx, const float* delta, int ld_delta, const float* base, int H, int taps,
                   int group, float* y, int ldy, int rows, bool accumulate, cudaStream_t st) {

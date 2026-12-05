@@ -32,6 +32,7 @@
 #include <vector>
 
 #include "core/exec/engine.h"
+#include "core/exec/prefill_passes.h"
 #include "core/exec/reply_text.h"
 #include "core/exec/telemetry.h"
 #include "core/exec/thinking_budget.h"
@@ -199,6 +200,15 @@ class Generation {
   // In the round phase with its reply going on: it will want rounds (round_ready: one now).
   bool in_rounds() const { return phase_ == Phase::kRounds && launching_; }
   bool round_ready() const;
+  // Rounds launched and not yet read, and rounds read since it began; ran: the device has run the oldest one (or, with
+  // none in flight, all it was given).
+  int in_flight() const { return in_flight_; }
+  long rounds_read() const { return rounds_read_; }
+  bool ran() const { return device_ready(); }
+  // Its prompt's passes go to the device (the device has one to run, or is about to); first_token_due: the last one
+  // has gone, the reply's first token not yet read (its rounds begin once it is).
+  bool prefilling() const { return phase_ == Phase::kPrefill || phase_ == Phase::kFinishPrefill; }
+  bool first_token_due() const { return phase_ == Phase::kFinishPrefill && !req_.prefill_only; }
   // False: no round to launch now (not in the round phase, its reply over, or its rounds in flight at the limit).
   bool next_round(NextRound* out);
   // Candidate rounds for joint batch scheduling (core/speculation/batch_schedule.h); does not advance chooser state.
@@ -220,18 +230,33 @@ class Generation {
 
   bool start();
   bool admit(bool wait);
+  // The prompt's passes from `from` (cuts_, passes_) and where a later step reads the state they leave (reads_):
+  // the first such read past `from`.
+  int plan(int from);
+  // The first read past `at`, a position before the prompt's end: reads_ ends at it (plan_reads).
+  int read_past(int at) const;
+  // The checkpoints a pass takes at its start besides the one due from the pass before: an anchor for a prefix a
+  // cache keeps, the last pass's start for a prompt asked again, and (tail_pass: where it may be) a round tail's.
+  Session::Anchor anchor_at(const PrefillPass& p) const;
+  bool before_last(const PrefillPass& p) const;
+  bool tail_pass(const PrefillPass& p) const;
   bool prefill(bool wait);
   bool finish_prefill();
   bool checkpoint_prompt_end();
   // How a fresh prefill of the prompt, under this request's boundaries, ends its passes (no last pass for an
   // alignment above 1 or passes of a round's rows: no round tails there).
   FreshPasses fresh_passes() const;
+  // The passes' split from `from` (prefill_passes.h): the session's passes, or its prefill loan's, at cuts_.
+  PassCuts pass_cuts(int from) const;
+  // reads_ for passes_.
+  void plan_reads();
   bool round(bool wait, bool* busy);
   long ran_as(const RoundChoice& was, const flyx_round_result& r) const;
   bool finish_up();
   // The next call that waits for the device would not wait.
   bool device_ready() const;
-  // The request is over with an error; reset: the device state is unknown.
+  // The request is over with an error; reset: the device state is unknown (the rounds in flight read first, the
+  // session reset).
   bool fail(std::string msg, bool reset);
   bool cancelled() const;
   bool penalized() const { return g_.presence_penalty != 0.f || g_.frequency_penalty != 0.f; }
@@ -274,9 +299,18 @@ class Generation {
   int n_ = 0;                      // prompt tokens
   int max_new_ = 0;
   double started_ms_ = 0, decoding_ms_ = 0;
+  // Engine::generation_epoch() at started_ms_: where it moved by the first token, another generation of the engine
+  // began or ended during the prefill (finish_prefill).
+  uint64_t prefill_epoch_ = 0;
   // prefill
   std::vector<int> cuts_;          // prompt positions where a pass ends and a checkpoint is taken
   size_t cut_ = 0;
+  std::vector<PrefillPass> passes_;  // the prompt's passes (prefill_passes)
+  size_t pass_ = 0;                // the next one
+  std::vector<int> reads_;         // where a later step reads their state (prefill_reads), ascending: n_ the last
+  int from_ = 0;                   // where the passes start (plan)
+  int told_ = 0, reach_ = 0;       // the last pass that may leave something out: its read and reach (prefill_reads)
+  bool live_ok_ = false;           // the live state serves this prompt's reads (start(): Session::prepare's live)
   int pos_ = 0;                    // prompt tokens given to the device
   int keep_ = -1;                  // the cut whose checkpoint is kept
   bool ends_at_boundary_ = false;  // a requested checkpoint is the prompt's end: the last pass's start is kept for it
@@ -302,6 +336,7 @@ class Generation {
   bool stage_due_ = false;         // drain outstanding rounds before reading their state
   bool batched_ = false;           // the scheduler launches its rounds (round_candidates, commit_round)
   int in_flight_ = 0;
+  long rounds_read_ = 0;
   RoundChoice launched_[FLYX_MAX_IN_FLIGHT];  // the rounds in flight, oldest first
   // ... when each was launched (os::now_ms; kUntimed: never timed, the device not this generation's alone), the
   // context it was launched at and whether none was in flight then; when the last round was read (0: none since the

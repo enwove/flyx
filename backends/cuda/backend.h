@@ -84,6 +84,23 @@ cudaError_t host_alloc_mapped(void** out, size_t bytes);
 cudaError_t host_register_mapped(void* p, size_t bytes);
 cudaError_t host_device_pointer(void** out, void* p);
 cudaError_t registered_at_host_address(int* yes);
+// A round's graph launched on its sequence's stream (submit_round): an error here comes before the round's work is
+// queued, so the round did not go out.  cudaGraphLaunch in production, the loader test's (which may refuse a launch,
+// launching nothing) when compiled with FLYX_TEST_DEVICE_ALLOC.
+cudaError_t round_graph_launch(cudaGraphExec_t exec, cudaStream_t st);
+// The error a round's launches left (cudaGetLastError), asked once its work is queued (submit_round, launch_batch's
+// batched path): an error there fails the round after it went out (in a batch past launch_batch's checks, its
+// sequence's failure, or every member's).  The CUDA runtime's in production, the loader test's injected one when
+// compiled with FLYX_TEST_DEVICE_ALLOC.
+cudaError_t round_launch_error();
+// A batch's graph launched on its stream (launch_batch's batched path): an error here comes before the batch's work
+// is queued, so the batch is refused and runs nothing.  cudaGraphLaunch in production, the loader test's (which may
+// refuse a launch, launching nothing) when compiled with FLYX_TEST_DEVICE_ALLOC.
+cudaError_t batch_graph_launch(cudaGraphExec_t exec, cudaStream_t st);
+// The event of a sequence's ring entry, recorded after the work that writes the entry (queue_ring_entry: a round's,
+// a pass's sampled token's).  cudaEventRecord in production, the loader test's (which may fail a record, recording
+// nothing) when compiled with FLYX_TEST_DEVICE_ALLOC.
+cudaError_t ring_event_record(cudaEvent_t e, cudaStream_t st);
 // Records m for last_error(); returns -1 (or FLYX_ERR_OOM for device memory exhaustion).
 int fail(const std::string& m);
 int fail_oom(const std::string& m);
@@ -134,6 +151,9 @@ inline void destroy_side(SideStream& s) {
 //                         skips it after a no-op round (measurement and tests: what the conditional node takes)
 //   fusion=0              the generic implementation of every region, no fused overrides
 //   gdn_round=0           a GDN layer's round as four kernels, not one
+//   seq_batch=0           a round of several sessions launches each session's GDN mixer, attention, draft steps' own
+//                         kernels and sampling on its own, not one launch for those that take one
+//                         (KernelOptions::seq_batch; the same bits)
 //   stacks=0              every run of one block type in a stack its own round launch (gemm_blocks_staged_runs)
 //   round_glu=0           a round's SwiGLU in a kernel of its own, not in the gate|up GEMM (block weights, 8 bits)
 //   side_stream=0         a round's narrow GEMMs of a stack after its wide ones, not beside them on a second stream
@@ -145,7 +165,8 @@ inline void destroy_side(SideStream& s) {
 //                         ~1/4 memory; fp16: half memory; fp32: exact)
 //   gemm=rows             every GEMM on the CUDA-core row path
 //   pdl=0|1 programmatic dependent launch off / on (default: the GPU's table)
-//   head_cert=0 greedy choices read the whole head, not the certified head (a softcapped head is never certified)
+//   head_cert=0 greedy and top-k sampled choices read the whole head, not the certified head (a softcapped head is
+//                         never certified)
 //   wait=spin|poll|auto   wait for the device by spinning (lowest latency, one core busy), by polling with short sleeps
 //                         (the default on Linux), or (auto, the default on Windows) spinning while the last waits for a
 //                         round's result took under 1.5 ms (a sleep ends ~0.5 ms late), polling past that (runner.cpp)
@@ -240,6 +261,8 @@ struct BackendOptions {
 #endif
   bool tuning_defaults = false;  // tuning=defaults
   std::string tuning_table;      // tuning=NAME
+  int prefill_rows = 0;          // prefill_rows=N: N rows a prefill pass where a [[prefill_rows]] rule could apply (0:
+                                 // the table's rules)
   bool pdl_given = false;        // option pdl was given: the GPU table's default does not apply
   bool full_draft_head = false;  // draft_head=full: draft logits from the whole (NVFP4) head, not draft_pick
   // eagle4_tree=BEAMxSTEPS: EAGLE-4's draft trees, the nodes a step keeps and the steps a tree takes (0: as its width
@@ -328,7 +351,7 @@ struct BackendOptions {
   int embed = 0;                 // embed=auto (0: host memory unless the GPU has room, open_model), host (1), gpu (2)
   int vision = FLYX_VISION_DEV_DISK;         // vision=disk (0: temp file, 0 VRAM/RAM), host (1), gpu (2), auto (3)
   int vision_quant = FLYX_VISION_QUANT_Q8;   // vision_quant=q8 (0), exact (1), nvfp4 (2)
-  int wide = 0;                  // wide=auto (0: wide lookup rounds where the GPU has room, open_model), 0 (1), 1 (2)
+  int wide = 0;                  // wide=auto (0: by the weights and the GPU's room, open_model), 0 (1), 1 (2)
   int strata_copy_slots = 2;
   int strata_copy_chunks = 0;  // 0: auto (copy_ring_geometry)
   bool strata_copy_timing = false;
@@ -471,8 +494,13 @@ void ggml_nvfp4_planes(const flyx_tensor_view* v, const std::function<size_t(siz
 void gemm(const float* x, int ldx, const Lin& W, int N, int K, float* y, int ldy, int rows, bool accumulate,
           const Launch& L);
 void gemm_presplit(const Lin& W, int N, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L);
-// Whether gemm reads a round's 1..16 rows of x as three bf16 parts, which a producer may then write itself.
+// Whether gemm reads a round's 1..16 rows of x as bf16 rows on the skinny kernel, which a producer may then write
+// itself.
 bool gemm_reads_split(const float* x, int ldx, const Lin& W, int K, const Launch& L);
+// Whether gemm takes these rows on bf16 weights as bf16 parts of float32 rows (three under Launch::parts3, two under
+// Launch::parts2: 1..16 rows, or a round's): a producer leaves them in float32, never writes bf16 rows for
+// gemm_presplit.
+bool parts3_rows(const Lin& W, int rows, const Launch& L);
 // A prefill MLP (rows > 16): gate|up with SwiGLU in the GEMM's epilogue (the
 // scratch's bf16 rows in, its glu rows out), then a GEMM on those rows.
 void gemm_glu_presplit(const Lin& W, int I, int K, int rows, const Launch& L);
@@ -537,6 +565,7 @@ struct RowNeeds {
   bool mtp = false;                         // MTP context rows (2 x hidden, hidden, hidden)
   bool glu = false;                         // non-packed MLP weights (prefill gemm_glu_staged)
   int k_max = 0;                            // largest GEMM K: the scratch staging GEMM inputs is sized by it
+  int split_columns = 0;                    // the table's split 1..16-row GEMMs' columns (gemm_split_columns)
   bool q8 = false;  // weights with inputs in 8 bits: a prefill scratch holds their GEMMs' runs of K side by side
   int ple_embed = 0, ple_input = 0, ple_heads = 0;
   int hc_streams = 0, index_proj = 0, index_group = 0, index_keep = 0;
@@ -546,17 +575,16 @@ struct RowNeeds {
   bool moe_nvfp4 = false;                   // NVFP4 expert planes: a prefill scratch holds their FP4 inputs
   size_t moe_mmq_inputs = 0;  // largest staged input per prompt token among eligible expert projections
   // every projection of the stack NVFP4 (an MTP layer's aside): its 1..16-row GEMMs read their inputs' high plane alone
-  // (a round set's planes gemm_tuning_nvfp4_planes_at into its scratch: lay_out), its 17..64-row ones the weights once
-  // (wide=auto)
+  // (a round set's planes gemm_tuning_nvfp4_planes_at into its scratch: lay_out), and its 17..64-row GEMMs the weights
+  // once (settle_rows' wide=auto)
   bool fp4 = false;
+  // every projection of the stack (an MTP layer's aside) NVFP4, or bf16 where the model has no hyper-connections
+  // (parts3_model: Launch::parts3 runs its bf16 GEMMs on three parts 16 rows at a time): its 17..64-row GEMMs read
+  // the weights once, where GGML blocks take 16-row strips (settle_rows' wide=auto on a GPU whose table says wide_bf16)
+  bool once = false;
   bool dspark = false;
-};
-
-// option head_cert: head_certify's scratch (row norms, bound keys, surviving columns and their count), shared in shape
-// by each sequence and by batch rounds.
-struct CertScratch {
-  float* norms = nullptr;  // activation norms followed by input rounding residual norms, each [rows]
-  int *key = nullptr, *cols = nullptr, *count = nullptr;
+  // the stack (an MTP layer's aside) has routed experts (parts2_model)
+  bool routed = false;
 };
 
 // Where the load's time went (open_model reports it with verbose): GGML blocks read from the file and laid out
@@ -620,8 +648,11 @@ struct GraphSize {
 // K/V are all on the GPU and read exactly (its first graph, the load's, or one captured on a session of
 // kGraphCountCtx tokens), and what the session's other rounds of it take more, in kernel and copy nodes (measured on
 // the tiny test model's rounds, -v):
-//   kGraphHeadNodes      a plan counted at another head's graph than the one a round runs (heads differ by a few
-//                        kernels: Qwen3-0.6B's greedy round 322, sampled with a penalty 318);
+//   kGraphHeadNodes      a plan counted at another head's graph than the one a round runs, for each 16 rows of the
+//                        round (past 16 rows its head runs 16 rows at a time; heads differ by a few kernels:
+//                        Qwen3-0.6B's greedy round 322, sampled with a penalty 318; the certified head's rows sampled
+//                        from the top k take 7 more than its greedy ones, Qwen3.8-27B's EAGLE-4 round of 16 rows 967
+//                        against 960, its lookup round of 64 rows 1052 against 1024);
 //   kMtpWindowNodes      an MTP draft step where the context holds more than 8 MTP windows (the window's gather: +3);
 //   kTierNodes           a cache in tiers (its stagings: +2);
 //   kStrataNodes         a low-bit copy the session's rounds read (+3; +6 with the copies in host memory or about
@@ -664,7 +695,7 @@ struct BatchKey {
       return flags < o.flags;
     }
   };
-  Entry seqs[FLYX_MAX_ROWS]{};
+  Entry seqs[FLYX_MAX_WIDE_ROWS]{};
   bool operator<(const BatchKey& o) const {
     if (n != o.n) return n < o.n;
     if (cert != o.cert) return cert < o.cert;
@@ -684,28 +715,43 @@ struct BatchDFlash {
   int ld_dproj = 0, ld_dact = 0;
 };
 
-// Rounds of several sequences (runtime/runner.cpp launch_batch, regions/batch.cpp): each sequence's
-// rows after the one before it, at most FLYX_MAX_ROWS in all, borrowing the lead sequence's row/logits/cert buffers on
-// the batch stream (every participating sequence is synchronised on ready_ev / done).  Its graphs are kept by the
-// sequences and plans they ran, each in its sequences' rooms for graphs: an equal share of what it takes in each
-// one's graph_held.
+// Rounds of several sequences (runtime/runner.cpp launch_batch, regions/batch.cpp): each sequence's rows after the one
+// before it, at most FLYX_MAX_ROWS a sequence and wide_rows in all (as many sequences), borrowing the lead sequence's
+// row/logits/cert buffers on the batch stream (every participating sequence is synchronised on ready_ev / done).  Its
+// graphs are kept by the sequences and plans they ran, each in its sequences' rooms for graphs: an equal share of what
+// it takes in each one's graph_held.
 struct BatchRounds {
   static constexpr size_t kMaxGraphs = 64;        // LRU cap on cached batch graphs
-  static constexpr uint32_t kGraphWarmHits = 8;   // capture only once a batch combo repeats (avoids capture stalls)
+  // A batch's graph is captured behind a batch still running, whose time hides the capture and instantiation (4 to 50
+  // ms of the thread), the kGraphHitsBehind-th time its key comes or where the batch before it went out without one
+  // (eager_last: its kernels launched one by one fill CUDA's launch queue, and the next batch's launched so would hold
+  // the thread until the GPU has run most of the batch before; Qwen3.8-27B with EAGLE-4 on an RTX PRO 6000, eight
+  // sessions at T = 0: 896 kernels a batch at the median of their graphs).  Onto an idle stream (the rounds before it
+  // read: a session drafting by lookup holds one round in flight, or rounds launched and read in turn) the batch runs
+  // without a graph until its key has come kGraphWarmHits times.
+  static constexpr uint32_t kGraphWarmHits = 8, kGraphHitsBehind = 2;
   static constexpr size_t kMaxHitEntries = 256;
   struct CachedGraph {
     cudaGraphExec_t exec = nullptr;
-    uint64_t used = 0;   // `launched` at its last launch
+    uint64_t used = 0;   // `launched` at its capture, then at each launch
     size_t share = 0;    // in each of its sequences' graph_held
-    unsigned long long ran[FLYX_MAX_ROWS]{};  // each sequence's seq_no at its last launch (BatchKey::seqs' order)
+    unsigned long long ran[FLYX_MAX_WIDE_ROWS]{};  // each sequence's seq_no at its last launch (BatchKey::seqs' order)
   };
   cudaStream_t st = nullptr;
   SideStream side{};  // the round's narrow GEMMs of a stack beside its wide ones (Launch::side)
-  BatchDFlash dflash{};     // allocated only when the model has a DFlashBlock with 2 * block <= FLYX_MAX_ROWS
+  // run_batch's own buffers, none where a model's batches run a session at a time (serial_batch_model).  The DFlash
+  // rows: where the model has a DFlashBlock with 2 * block <= FLYX_MAX_ROWS.
+  BatchDFlash dflash{};
+  // Where rounds are wide (wide_rows > FLYX_MAX_ROWS): the head's logits of a batch's rows (wide_rows x vocab), all
+  // of them at once, and, where a head is certified, its scratch for as many rows (alloc_batch_cert).
+  float* logits = nullptr;
+  CertScratch cert{};
   cudaEvent_t done = nullptr;  // the last batch round: the sequences' streams wait for it
   std::map<BatchKey, CachedGraph> graphs;
   std::map<BatchKey, uint32_t> hits;  // launches seen before graph capture
   bool graphs_ok = true;
+  bool eager_last = false;  // the last batch went out without a graph
+  long room_after = 0;      // `launched` from which a batch behind one without a graph is captured (after no room)
   long launched = 0, captured = 0, rows = 0, sequences = 0;  // batches of two sequences and more (verbose report)
   std::mutex mu;
   ~BatchRounds() {
@@ -1043,8 +1089,8 @@ struct flyx_bmodel : ModelAllocations {
   std::multiset<int> prefill_plans;  // the rows of every prefill plan alive (lower, plan_free; under prefill_mu)
   int prefill_align = 1;  // gdn_chunk_align() when every GDN block takes the chunked prefill recurrence
   int res16 = -1;         // residual16(): whether the model's prefill passes may keep the residual in bf16 (-1: unknown)
-  // The most rows a round may have: FLYX_MAX_WIDE_ROWS where lookup rounds may be wide (open_model), else
-  // FLYX_MAX_ROWS.  Each sequence's round buffers hold this many rows.
+  // The most rows a round may have, a wide lookup round's or a round of several sequences': FLYX_MAX_WIDE_ROWS where
+  // rounds may be wide (open_model), else FLYX_MAX_ROWS.  Each sequence's round buffers hold this many rows.
   int wide_rows = FLYX_MAX_ROWS;
   // The rows of the widest round plan lowered, FLYX_MAX_ROWS at most (a wider one reads strata attention 16 rows at a
   // time): a session's strata scratch holds this many rows, whose log-sum-exps grow with its context.
@@ -1053,6 +1099,10 @@ struct flyx_bmodel : ModelAllocations {
   // at a time, so a session's copy ring then holds whole copies, each staged once for all of a round's rows
   // (copy_ring_geometry), rather than chunks every 16 rows would copy again.
   bool wide_round = false;
+  // The round plans lowered and not freed, each's rows (at most FLYX_MAX_ROWS) and whether it is a wide chain:
+  // round_rows and wide_round are theirs (plan.cpp round_needs), so a plan lowered and freed again (the engine's probe
+  // of the widest given drafts, plan::build) leaves neither.
+  std::map<const flyx_plan*, std::pair<int, bool>> round_plans;
   flyx::cuda::RowBufs prefill_bufs;  // shared by every session's prefill
   // The prefill buffers' layer-major layout (option prefill_layer_major): sub_rows 0 where passes run as one.
   flyx::cuda::LayerMajor layer_major;
@@ -1062,10 +1112,11 @@ struct flyx_bmodel : ModelAllocations {
   unsigned long long prefill_va = 0;
   size_t prefill_va_bytes = 0;     // mapped at prefill_va (prefill_slab's bytes)
   size_t prefill_va_reserved = 0;  // the addresses reserved there: prefill_vmm_resize widens within them
-  void* prefill_zero_ptr = nullptr;     // scratch counter header re-zeroed after a strata session borrowed the slab
+  void* prefill_zero_ptr = nullptr;     // the scratch's counters (Scratch::counter_bytes), zeroed again once dirty
   size_t prefill_zero_bytes = 0;
   flyx_seq* prefill_owner = nullptr;    // session whose strata pool currently occupies prefill_slab (under prefill_mu)
-  bool prefill_dirty = false;           // true when prefill_slab was written by a strata session since last prefill
+  // The slab written by other work since the last prefill: a strata session's pool, the Strata probe, encode_vision.
+  bool prefill_dirty = false;
   size_t prefill_bytes = 0;
   std::atomic<size_t> loan_prefill_bytes{0}; // temporary plan-owned wide prefill buffers currently allocated
   flyx::cuda::LentPages lent_pages;          // keep_lent_pages: a prefill loan's device pages between its moves
@@ -1268,6 +1319,25 @@ struct flyx_plan {
 
 namespace flyx::cuda {
 
+// A model with hyper-connections (HC blocks: a Qwen4Exp file's of more than one stream) keeps every pass's bf16 GEMMs
+// of 1..16 rows, and a round's of more rows 16 at a time, on three bf16 parts (Launch::parts3, rows_of): on one bf16
+// part their next tokens moved visibly (docs/design/numerics.md, "Against llama.cpp").
+inline bool parts3_model(const flyx_bmodel* m) { return m->need.hc_streams > 0; }
+
+// A model with routed experts and no hyper-connections (MoE blocks: Inkling-2, a Qwen4Exp file of one stream with
+// experts) keeps every pass's bf16 GEMMs of 1..16 rows, and a round's of more rows 16 at a time, on two bf16 parts
+// (Launch::parts2, rows_of): on one bf16 part a near tie of a router's top k turned with the rounding before it
+// (docs/design/numerics.md, "Against llama.cpp").
+inline bool parts2_model(const flyx_bmodel* m) { return m->need.routed && !parts3_model(m); }
+
+// A model whose rounds of several sessions run one after the other (launch_batch's launch_serial_batch): run_batch's
+// row-by-row blocks have no AttnRes bank, hyper-connections, DSpark drafter, QSA indexer (nor its cache of a K/V in
+// host memory), MoE or PLE.  Such a model holds none of run_batch's own buffers (alloc_batch).
+inline bool serial_batch_model(const flyx_bmodel* m) {
+  return m->need.max_bank > 0 || m->need.hc_streams > 0 || m->dspark_block >= 0 || m->need.index_proj > 0 ||
+         m->need.index_group > 0 || m->need.moe_experts > 0 || m->need.ple_embed > 0;
+}
+
 // The first node a round runs after its drafting (its drafter's, or the drafts it is given).
 inline size_t target_start(const flyx_plan* p) {
   size_t i = 0;
@@ -1338,10 +1408,29 @@ struct flyx_seq {
   // Rounds a failed call left unread, dropped by the next rewind, restore or whole snapshot load (check_idle): their
   // writes may have gone past the position the host knows, which those recover from as from a failed PLE read.
   bool unread_dropped = false;
-  bool state_unknown() const { return unread_dropped || ple_failed.load(std::memory_order_acquire); }
-  // A batch member's round that failed after another member's went out (launch_serial_batch): its read reports this
-  // after its rounds before; a rewind, restore or snapshot load clears it.
+  // A failure the sequence keeps until a rewind, restore or whole snapshot load recovers it, every call on it until
+  // then reporting it (check_failed), the state past the position the host knows unknown: a CPU cold-expert visit's,
+  // which the driver hands over once (OffloadRuntime::take_cold_error), or that of its round in a batch once the round
+  // went out (launch_batch: on the serial path its submission's once its work was queued, on the batched one every
+  // member's once the batch's work is queued).
+  std::optional<std::string> failed;
+  bool state_unknown() const { return unread_dropped || failed || ple_failed.load(std::memory_order_acquire); }
+  // A batch member's submission that failed before its round went out, another member's having gone out
+  // (launch_serial_batch's keep(i)): the state is as it was, and its read reports this once, after its rounds before
+  // (failed_launch_ahead: the entries pending when it failed, counted down as they are read), a round launched after it
+  // read after it; the first such failure stands while it is unread, and a rewind, restore or snapshot load clears it.
   std::string failed_launch;
+  size_t failed_launch_ahead = 0;
+  void keep_failed_launch(const std::string& why) {
+    if (!failed_launch.empty()) return;
+    failed_launch = why;
+    failed_launch_ahead = pending.size();
+  }
+  bool failed_launch_due() const { return !failed_launch.empty() && failed_launch_ahead == 0; }
+  void clear_failed_launch() {
+    failed_launch.clear();
+    failed_launch_ahead = 0;
+  }
   int* route_error = nullptr;  // sticky invalid-ID flag for a streamed prefill
   flyx_bmodel* m;
   // rows_cap: the rows one pass writes to a ring at once (a layer-major pass's sub-pass: LayerMajor), which sizes the
@@ -1391,8 +1480,9 @@ struct flyx_seq {
   float* index_scores = nullptr;
   int* index_selected = nullptr;
   void* index_select_scratch = nullptr;
-  // Every gated delta net's state, window and replay buffers on the device, for a round's commit in two launches
-  // (gdn_fold_layers); null where the layers are not alike or their states not 16-byte aligned.
+  // Every gated delta net's state, window and replay buffers on the device, for their fold in two launches
+  // (gdn_fold_layers: a wide round's commit, fold_pending) and a tree round's compaction in one (gdn_compact); null
+  // where the layers are not alike or their states not 16-byte aligned.
   flyx::cuda::GdnLayer* gdn_layers = nullptr;
   // Every ShortConv layer's window and replay buffers on the device, for a round's commit in one launch.
   flyx::cuda::ShortConvLayer* sconv_layers = nullptr;
@@ -1515,6 +1605,9 @@ struct flyx_seq {
 
   // host mirror (valid whenever nothing is in flight)
   int position = 0, round = 0;
+  // A round ran since the last fold_pending or set_params: the device's P->fold may hold the gated delta nets' fold
+  // its commit left pending, which fold_pending folds first.
+  bool fold_unread = false;
   int rope_delta = 0;                 // scalar MRoPE offset for decode / follow-up text turns
   int32_t prev_pos3d[3] = {0, 0, 0};  // last row's 3D position from previous multimodal prefill chunk (for MTP)
   int prev_pos3d_at = -1;             // sequence position that prev_pos3d corresponds to (-1: none)
@@ -1522,9 +1615,14 @@ struct flyx_seq {
   bool head_captured = false;         // set by prefill head node during forward(ps)
   // The GDN state and conv window at the last multiple of prefill_align the
   // last prefill pass crossed (pass_snap: where the pass in progress puts it),
-  // in round slot snap_slot; -1: none.  Valid until the next pass or round.
+  // in round slot snap_slot; -1: none.  Valid until the next pass or the next
+  // round that goes out (submit_round, launch_batch: a refused one leaves it).
   int pass_snap = -1, snap_pos = -1, snap_slot = 0, snap_rope_delta = 0;
-  int want_snap = -1;  // prefill_snapshot's position for the next pass (-1: the last multiple it crosses)
+  // prefill_snapshot's position for the next prefill call (-1: the last multiple its pass crosses), and prefill_reads's
+  // (-1: anywhere): that call takes them whether it runs a pass or fails, and set_params (a reset, a rewind, a restore,
+  // a snapshot load) forgets them.  pass_reads: the pass in progress's, where a later step first reads what it leaves
+  // (eagle4_context), at the state it keeps for checkpoint() (pass_snap, past 0) at the latest.
+  int want_snap = -1, want_reads = -1, pass_reads = -1;
   struct TimedHybridRound {
     cudaEvent_t begin{};
     uint64_t revision = 0;
@@ -1536,7 +1634,10 @@ struct flyx_seq {
   std::unique_ptr<TimedHybridRound[]> hybrid_timing;
   std::unique_ptr<flyx::cuda::BusBill> bus_bill;
   flyx::cuda::BusBill::OpenMaintenance open_maintenance;
-  unsigned long long seq_no = 0, read_no = 0;
+  unsigned long long seq_no = 0;
+  // The last round read: stored once its event is waited for (read_result, drain_failed_ple: release), read by
+  // drop_batch_graph for a batch graph's other sequences (acquire) under BatchRounds::mu, which a read does not take.
+  std::atomic<unsigned long long> read_no{0};
   struct PendingOp {
     char kind = 0;  // 'P' prefill entry, 'R' round entry
     int rows = 0;   // rows the pass may write past `position`
@@ -1568,8 +1669,9 @@ struct flyx_seq {
   } meta[FLYX_ROUND_SLOTS];
 
   bool graphs = true;
-  // A round's graph per plan and what its head does: 1 the certified head
-  // (greedy rounds with head_cert), 2 the penalties before the choice.
+  // A round's graph per plan and what it runs (round_pass' key): 1 the certified head (runner.cpp's certified(): greedy
+  // rows or rows sampling from the top k), 2 the penalties before the choice, 4 relaxed acceptance, the strata phase
+  // << 3, 32 a certified head's sampled rows (its key's and certificate's kernels).
   struct RoundGraph {
     cudaGraphExec_t exec;
     int copy_prefix;              // positions transferred by fixed-size H2D nodes captured in this graph
@@ -1579,8 +1681,9 @@ struct flyx_seq {
     uint64_t gather_gen = 0;      // OffloadRuntime::gather_gen() when this graph was captured
   };
   std::map<std::pair<const flyx_plan*, int>, RoundGraph> graph;
-  // Its graphs' bytes and its shares of batch graphs, within its room.  Atomic: a batch graph dropped
-  // by another batch's capture, on whatever thread drives that batch, gives its share back to every sequence it held.
+  // Its graphs' bytes and its shares of batch graphs, within its room.  Atomic: a batch graph dropped by another
+  // batch's capture, on whatever thread drives that batch, gives its share back to every sequence it held (and reads
+  // how far each has read its rounds: read_no).
   std::atomic<size_t> graph_held{0};
   unsigned long long graph_retry = 0;  // no capture before this seq_no: the last one found no room
   bool graph_short = false;            // a round ran without its graph for want of room (said once, verbose)
@@ -2066,8 +2169,12 @@ struct Pass {
   int rows;              // target rows in this pass
   bool round;            // round (else prefill)
   bool sample_last;      // prefill: head on the last row
-  bool cert = false;     // the head chooses with the certified head (greedy, no mask, option head_cert)
+  bool cert = false;     // the head chooses with the certified head (greedy or top-k sampling, no mask, option
+                         // head_cert: runner.cpp's certified())
   bool pen = false;      // the request has a penalty: the head's logits are penalized before the choice
+  bool sampled = false;  // the request samples (temperature > 0): a batch's head samples its rows (sample_seqs),
+                         // else choose_rows' greedy half alone chooses them (seq_batch, fusion); the certified head
+                         // gives its rows a sampled row's key and certificate
   bool relaxed = false;  // the request asks for relaxed acceptance (a round with drafts)
   bool draft_conf = true;  // s->draft_prob / s->draft_margin were written by this round's drafter
   int strata = 0;        // a round's attention over the caches with a copy (flyx_seq::strata_phase): kStrataNone,
@@ -2135,6 +2242,11 @@ uint64_t draft_speed_bytes(const flyx_bmodel* m);  // trim() steps 3-4: optional
 // regions/linear.cpp (gemm and gemm_presplit above)
 void draft_logits(const HeadBlock& h, const float* x, int ldx, float* y, int rows, const Launch& L);
 
+// regions/layers.cpp: the last round's fold of the gated delta nets where a round may have left it pending
+// (flyx_seq::fold_unread; P->fold says whether one did), queued on s->st: before what reads their state outside a
+// round (a prefill pass, a checkpoint, the state at the position a rewind keeps).
+void fold_pending(flyx_seq* s);
+
 // regions/plan.cpp: which blocks the kernels take, the block a node runs, the
 // implementation lower() picks for it, and running a plan's nodes.
 bool supported(const flyx_bmodel* m, const Block& b, std::string* why);
@@ -2195,11 +2307,17 @@ size_t prefill_rows_bytes(const flyx_bmodel* m, int rows);
 // The options' kernel tuning table (kernels.tuning) for device 0: none with tuning=defaults, the one tuning= names
 // (refused, saying why, where it is no table or not compiled for the loaded code), else the GPU's own or its
 // architecture's (gemm_tuning_auto; *arch_cc where given).  open_model and estimate_load share it, so an estimate sizes
-// a session's round scratch (gemm_tuning_nvfp4_planes_at) as the open does.
+// a session's round scratch (gemm_tuning_nvfp4_planes_at) and the scratches' split 1..16-row configurations' sums
+// (gemm_split_columns) as the open does.
 bool resolve_tuning(BackendOptions* r, std::string* why, int* arch_cc = nullptr);
 // A model's row needs, the passes' alignment and the rounds' widest rows (open, and the load estimate's sizing).
-void settle_rows(flyx_bmodel* m, const flyx_model_desc& d,
-                 std::optional<uint64_t> free_after_weights = std::nullopt);
+// `room`: the device memory free past the model's weights, 0 where none is known (the open's room_past_weights: the
+// device's free memory and the copies kept only for speed; the estimate's free_vram, or the device's free memory, less
+// its weights_bytes): settle_rows reads none itself.
+void settle_rows(flyx_bmodel* m, const flyx_model_desc& d, uint64_t room);
+// The device's free memory as gpu_memory reads it, 0 where it reads none (the query's error cleared): what the open's
+// room past the weights starts from (room_past_weights), and a load estimate's room where it is given no free memory.
+uint64_t device_free_memory();
 // QSA prefill staging shape and lifetime (runtime/state.cpp; ensure/release require m->prefill_mu held).
 void init_qsa_stage_shape(flyx_bmodel* m);
 bool ensure_qsa_stage(flyx_bmodel* m, bool allow_oom);
@@ -2238,6 +2356,21 @@ int seq_size_with_reuse(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_
                         size_t* gather_lse);
 int memory(flyx_bmodel* m, flyx_memory_info* out);
 void alloc_batch(flyx_bmodel* m);  // the batch rounds' buffers, at open
+// The device bytes of the grouped DFlash rows alloc_batch makes beside a model's first DFlash block (BatchDFlash),
+// where its rounds of several sessions run together (not serial_batch_model): the open's, and the load estimate's (its
+// shape model); 0 where the block drafts a sequence at a time.
+uint64_t batch_dflash_bytes(const flyx_bmodel* m);
+// The weights alloc_batch takes for a wide batch's head, its logits (wide_rows x vocab floats), where the model's
+// rounds of several sessions run together (not serial_batch_model): the open's, and the load estimate's (its shape
+// model).  The certified head's scratch beside them is the certified head's, a copy kept for speed (head_speed_bytes)
+// that the estimate leaves out.
+uint64_t batch_logits_bytes(const flyx_bmodel* m);
+// The batch rounds' head_certify scratch for a wide batch's rows: made with the certified head's copies (make_head_fp8)
+// where the batch holds a wide head, none where it holds none or has it already; throws OutOfDeviceMemory where a piece
+// finds no room, the pieces made given back.  Given back with the certified head (trim); and its bytes.
+void alloc_batch_cert(flyx_bmodel* m);
+void release_batch_cert(flyx_bmodel* m);
+uint64_t batch_cert_bytes(const flyx_bmodel* m);
 // Strata attention's scratch for `rows` rows of nh query heads over nkv KV heads (g_hd: query heads a KV head times
 // the head dim, at most; 0: nh / nkv * hd), its selection `st.how` set; s->strata's log-sum-exp bytes in
 // s->strata_lse_bytes.
@@ -2267,7 +2400,8 @@ void forget_graphs(flyx_bmodel* m, const flyx_plan* p);
 size_t graph_keep(const flyx_seq& s, bool count = false);  // what the session's graphs may hold
 size_t graph_room(const flyx_seq& s, bool count = false);  // and the pool's part beside it: what seq_bytes counts
 bool make_graph_room(flyx_seq* s, size_t bytes);
-// A batch graph dropped (once the batch stream is done with it: *synced), its share given back to its sequences
+// A batch graph dropped (once its last launch has ended: read by one of its sequences, else the batch stream waited
+// for, *synced), its share given back to its sequences
 // (`quiet`: a CUDA error let go, not thrown, for seq_free); room for a share of a new one in each of `seqs` (the
 // batch's lock held; false: none, the batch runs without a graph).
 using BatchGraphs = std::map<BatchKey, BatchRounds::CachedGraph>;
@@ -2281,7 +2415,8 @@ void sleep_us(int64_t us);
 int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens,
                  int32_t n);
 void sync_stream(flyx_seq* s);
-void set_params(flyx_seq* s, int position, int anchor, int round);  // and forget_canvas
+// And forget_canvas; it forgets what prefill_snapshot and prefill_reads told the next prefill call.
+void set_params(flyx_seq* s, int position, int anchor, int round);
 void reset_state(flyx_seq* s, int anchor);
 // DV's canvas follows no round (DvCanvas::next_start = -1): its next round drafts DV's first tree and its canvas pass
 // starts from MASK (a prefill's CONTEXT, a rewind, a restore, a snapshot load); queued on st.
@@ -2304,6 +2439,7 @@ int checkpoint(flyx_seq* s, int32_t c);
 int prefill_snapshot(flyx_seq* s, int32_t pos);
 int seq_limits(flyx_seq* s, flyx_seq_limits* out);
 int keep_lent_pages(flyx_bmodel* m, int32_t on);
+int prefill_reads(flyx_seq* s, int32_t pos);
 int restore(flyx_seq* s, int32_t c, int32_t anchor);
 // A checkpoint in host memory and back (runtime/runner.cpp).
 int snapshot_bytes(flyx_seq* s, int32_t c, int32_t begin, uint64_t* out);

@@ -95,11 +95,15 @@ void test_dv_selector_tables(int vocab, int hidden, int rank) {
   for (void* p : std::initializer_list<void*>{dA, dB, dTA, dTB, dE}) CK(cudaFree(p));
 }
 
-// A canvas pass's input rows against ops::canvas_input (the products' inputs as three bf16 parts: float32 sums and
-// silu's rounding only); a slot with z = 0 is its embedding exactly; a round that is not the canvas's starts from
-// mask_emb; the rows past the first 16 alone give the bits they get with them (16-row GEMMs, class R).
+// A canvas pass's input rows against ops::canvas_input (the canvas pass's launch, Launch::parts3: the products' inputs
+// as three bf16 parts, float32 sums and silu's rounding only); a slot with z = 0 is its embedding exactly; a round that
+// is not the canvas's starts from mask_emb; the rows past the first 16 alone give the bits they get with them (16-row
+// GEMMs, class R).
 void test_canvas_input(int slots, int hidden) {
   seed("canvas input", slots, hidden);
+  Launch LC = TL;  // as dv_context launches it
+  LC.draft = true;
+  LC.parts3 = true;
   const int V = 500, mask = V - 1, start = 300;
   Vec E = randv(size_t(V) * hidden), memb = randv(size_t(hidden)), rin = randv(size_t(2 * hidden) * hidden, 0.05),
       rout = randv(size_t(hidden) * hidden, 0.05);
@@ -125,7 +129,7 @@ void test_canvas_input(int slots, int hidden) {
   float *ug = dev<float>(size_t(slots) * 2 * hidden), *x = dev<float>(size_t(slots) * hidden);
   DevParams* P = params_at(start + 4, start);
   put_i(c.next_start, start);
-  canvas_input(P, c, slots, mask, dE, dM, dI, dO, hidden, ug, x, TL);
+  canvas_input(P, c, slots, mask, dE, dM, dI, dO, hidden, ug, x, LC);
   const Vec got = down(x, size_t(slots) * hidden);
   Vec want(got.size());
   std::vector<int32_t> cv32(cv.begin(), cv.end());
@@ -144,13 +148,13 @@ void test_canvas_input(int slots, int hidden) {
     tail.cv += 16;
     tail.z += size_t(16) * hidden;
     float* x2 = dev<float>(size_t(slots - 16) * hidden);
-    canvas_input(P, tail, slots - 16, mask, dE, dM, dI, dO, hidden, ug, x2, TL);
+    canvas_input(P, tail, slots - 16, mask, dE, dM, dI, dO, hidden, ug, x2, LC);
     expect("canvas input, the slots past 16 alone: same bits " + tag, down(x2, size_t(slots - 16) * hidden),
            Vec(got.begin() + size_t(16) * hidden, got.end()), 0);
     CK(cudaFree(x2));
   }
   put_i(c.next_start, -1);  // a round after a reset: every slot MASK, no residual
-  canvas_input(P, c, slots, mask, dE, dM, dI, dO, hidden, ug, x, TL);
+  canvas_input(P, c, slots, mask, dE, dM, dI, dO, hidden, ug, x, LC);
   Vec fresh;
   for (int w = 0; w < slots; ++w) fresh.insert(fresh.end(), memb.begin(), memb.end());
   expect("canvas input, a canvas of another round: mask_emb " + tag, down(x, size_t(slots) * hidden), fresh, 0);

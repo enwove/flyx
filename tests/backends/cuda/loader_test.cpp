@@ -48,6 +48,7 @@ namespace {
 bool refuse_room = false;
 bool room_error = false;  // the room check fails otherwise than for want of memory
 size_t room_calls = 0;    // device_room's checks: device memory asked of the driver
+size_t room_refused_from = 0;  // the room checks refused from this one on (room_calls' count; 0: none)
 cudaError_t allocation_error = cudaSuccess;
 int stream_calls = 0;
 int stream_fail_at = 0;  // 1-indexed call to fail (0 = none)
@@ -77,6 +78,23 @@ int registered_at_host_forced = -1;
 // The device's memory query (cudaMemGetInfo, gpu_memory's first call) refused the next this many times, its error left
 // as the runtime's last, as a driver's refusal leaves it.
 int mem_info_refusals = 0;
+cudaStream_t round_graph_fail_on = nullptr;  // the stream whose next round graph launch is refused, nothing launched
+constexpr cudaError_t kRoundGraphError = cudaErrorMemoryAllocation;  // as a graph's first launch can meet
+int memory_calls = 0;        // the device's free memory asked (device_free_memory)
+int memory_fail_at = 0;      // 1-indexed ask to fail (0 = none)
+uint64_t memory_figure = 0;  // the free memory the device tells (0: its own)
+int launch_error_calls = 0;  // round_launch_error's asks: a round's work queued (submit_round, launch_batch)
+int launch_error_at = 0;     // 1-indexed ask that answers kLaunchError (0 = none)
+// A launch error the context does not keep (fail_exception tells no failed context): round_launch_error's injected one.
+constexpr cudaError_t kLaunchError = cudaErrorLaunchOutOfResources;
+int graph_launch_calls = 0;    // batch_graph_launch's launches: a batch's graph (launch_batch's batched path)
+int graph_launch_fail_at = 0;  // 1-indexed launch refused with kGraphLaunchError, nothing launched (0 = none)
+// A batch graph's first launch uploads it, which may find no device memory: the refusal batch_graph_launch injects.
+constexpr cudaError_t kGraphLaunchError = cudaErrorMemoryAllocation;
+int ring_event_calls = 0;    // ring_event_record's records: a ring entry's event (queue_ring_entry)
+int ring_event_fail_at = 0;  // 1-indexed record failed with kRingEventError, nothing recorded (0 = none)
+// An error the context does not keep (fail_exception tells no failed context): the record ring_event_record fails.
+constexpr cudaError_t kRingEventError = cudaErrorInvalidResourceHandle;
 
 void reset_resource_faults() {
   stream_calls = 0;
@@ -241,6 +259,105 @@ void trimmable_and_granularity() {
   require(memory(&m, &mi) == 0 && mi.speed == 0 && draft_speed_bytes(&m) == 0 && mi.trimmable == 0 &&
               m.bytes == base,
           "after full trim, mi.speed == 0, mi.trimmable == 0, and weights return to base");
+}
+
+// A wide batch's head_certify scratch is made with the certified head's copies (make_head_fp8: alloc_batch_cert), none
+// before a head is certified (alloc_batch makes the batch's logits alone) and none for a head that is not (a softcapped
+// one); a refusal of any of their allocations, or of every allocation past the batch's logits, leaves the head
+// uncertified and nothing made for it held, the open going on; trim's step that gives back the certified head gives the
+// scratch back with it, and while both are held they count as copies kept for speed (head_speed_bytes,
+// flyx_memory_info::speed).
+void batch_cert_scratch() {
+  auto model = [](flyx_bmodel& m, float softcap) {
+    HeadBlock h{};
+    h.hidden = 32;
+    h.vocab = 64;
+    auto* w = m.alloc<bf16>(size_t(h.hidden) * h.vocab);
+    CK(cudaMemset(w, 0, size_t(h.hidden) * h.vocab * sizeof(bf16)));
+    h.w = w;
+    h.softcap = softcap;
+    m.blocks.emplace_back(h);
+    m.vocab = h.vocab;
+    m.wide_rows = FLYX_MAX_WIDE_ROWS;
+  };
+  // No room past the batch's head (the logits): the open's order goes on, no head certified and nothing of a
+  // certificate held, whether the head could be certified or not.
+  for (const float softcap : {1.f, 0.f}) {
+    flyx_bmodel m;
+    model(m, softcap);
+    const size_t before = m.bytes;
+    room_refused_from = room_calls + 2;  // alloc_batch's first allocation, the logits, goes
+    bool unwound = false;
+    try {
+      alloc_batch(&m);
+      make_head_fp8(&m);
+    } catch (const OutOfDeviceMemory&) {
+      unwound = true;
+    }
+    room_refused_from = 0;
+    require(!unwound && m.batch && m.batch->logits && !m.has_certified_head && batch_cert_bytes(&m) == 0 &&
+                m.bytes == before + batch_logits_bytes(&m),
+            "a refusal past the batch's head: the open goes on, no certified head and no scratch for one");
+  }
+  {
+    flyx_bmodel m;
+    model(m, 1.f);
+    const size_t before = m.bytes;
+    alloc_batch(&m);
+    require(m.batch && m.batch->logits && batch_cert_bytes(&m) == 0,
+            "a wide batch's head at open, and no head_certify scratch before a head is certified");
+    make_head_fp8(&m);
+    require(!m.has_certified_head && batch_cert_bytes(&m) == 0 && m.bytes == before + batch_logits_bytes(&m) &&
+                head_speed_bytes(&m) == 0,
+            "a softcapped head: no certified head, nor the batch's scratch for one");
+  }
+  {
+    flyx_bmodel m;
+    model(m, 0.f);
+    alloc_batch(&m);
+    const size_t batched = m.bytes;
+    make_head_fp8(&m);
+    const size_t certified = m.bytes;
+    const uint64_t scratch = batch_cert_bytes(&m);
+    flyx_memory_info mi{};
+    require(m.has_certified_head && scratch > 0 && head_speed_bytes(&m) == certified - batched &&
+                memory(&m, &mi) == 0 && mi.speed == head_speed_bytes(&m),
+            "a certified head: its copies and the batch's scratch made with them, counted for speed");
+    require(trim(&m, UINT64_MAX) == certified - batched && !m.has_certified_head && batch_cert_bytes(&m) == 0 &&
+                head_speed_bytes(&m) == 0 && m.bytes == batched,
+            "trim gives back the certified head and the batch's scratch with it");
+  }
+  // A refusal at each of the certified head's allocations (its copies, the batch's scratch): the head goes without,
+  // and everything made for it is given back.
+  size_t made = 0;
+  {
+    flyx_bmodel m;
+    model(m, 0.f);
+    alloc_batch(&m);
+    const size_t asked = room_calls;
+    make_head_fp8(&m);
+    made = room_calls - asked;
+    require(m.has_certified_head && made > 3, "the certified head's copies and the batch's scratch, one by one");
+  }
+  for (size_t j = 1; j <= made; ++j) {
+    flyx_bmodel m;
+    model(m, 0.f);
+    alloc_batch(&m);
+    const size_t batched = m.bytes;
+    room_refused_from = room_calls + j;
+    bool unwound = false;
+    try {
+      make_head_fp8(&m);
+    } catch (const OutOfDeviceMemory&) {
+      unwound = true;
+    }
+    room_refused_from = 0;
+    require(!unwound && !m.has_certified_head && batch_cert_bytes(&m) == 0 && head_speed_bytes(&m) == 0 &&
+                m.bytes == batched,
+            ("a refusal at the certified head's allocation " + std::to_string(j) + " of " + std::to_string(made) +
+             ": no certified head, everything made for it given back")
+                .c_str());
+  }
 }
 
 void oom_paths() {
@@ -1683,6 +1800,1146 @@ void refused_page_moves() {
   require(calls >= 8, "first two page-move calls refused and a later request boundary exchanged pages");
 }
 
+// n bf16 values in [-0.25, 0.25) from a seeded generator.
+std::vector<uint16_t> random_bf16(size_t n, uint32_t seed) {
+  std::vector<uint16_t> v(n);
+  uint32_t s = seed;
+  for (size_t i = 0; i < n; ++i) {
+    s = s * 1664525u + 1013904223u;
+    const float x = (float(int32_t(s >> 8) & 0xFFFF) / 32768.f - 1.f) * 0.25f;
+    uint32_t bits = 0;
+    std::memcpy(&bits, &x, sizeof(bits));
+    v[i] = uint16_t(bits >> 16);
+  }
+  return v;
+}
+
+// A model of one MoE layer of 32 experts between an embedding and a head, its prefill and round programs, and two
+// prompts of 16 tokens.  Its gate|up in IQ2_XXS, the CPU's type (66 bytes a block of 256: the scale 2^-9 in binary16,
+// then random grid indices, signs and block scales): 2,162,688 bytes, more than a VMM granule.
+struct TinyMoe {
+  static constexpr int H = 256, I = 512, E = 32, V = 64;
+  std::vector<uint8_t> gu_bytes = std::vector<uint8_t>(size_t(E) * 2 * I * (H / 256) * 66);
+  std::vector<uint16_t> embed_w, router_w, down_w, head_w;
+  std::vector<float> norm_w = std::vector<float>(H, 1.f);
+  std::vector<flyx_tensor_view> views;
+  std::vector<flyx_weight> weights;
+  flyx_block blocks[3]{};
+  flyx_model_desc d{};
+  const flyx_node pf_nodes[3] = {{FLYX_NODE_RUN, 0, 0, 0}, {FLYX_NODE_RUN, 1, 0, 0}, {FLYX_NODE_RUN, 2, 1, 0}};
+  const flyx_program pf_prog{FLYX_PHASE_PREFILL, 0, 32, 3, pf_nodes, 0, nullptr, 0};
+  const flyx_node rd_nodes[5] = {{FLYX_NODE_RUN, 0, 0, 0}, {FLYX_NODE_RUN, 1, 0, 0}, {FLYX_NODE_RUN, 2, 0, 0},
+                                 {FLYX_NODE_ACCEPT, -1, 0, 0}, {FLYX_NODE_COMMIT, -1, 0, 0}};
+  const flyx_program rd_prog{FLYX_PHASE_ROUND, 0, 1, 5, rd_nodes, 0, nullptr, 0};
+  std::vector<int32_t> prompts[2] = {std::vector<int32_t>(16), std::vector<int32_t>(16)};
+
+  TinyMoe() {
+    uint32_t seed = 606u;
+    for (size_t b = 0; b < gu_bytes.size(); b += 66) {
+      gu_bytes[b] = 0x00, gu_bytes[b + 1] = 0x18;
+      for (size_t k = 2; k < 66; ++k) gu_bytes[b + k] = uint8_t((seed = seed * 1664525u + 1013904223u) >> 24);
+    }
+    embed_w = random_bf16(size_t(V) * H, 101u);
+    router_w = random_bf16(size_t(E) * H, 202u);
+    down_w = random_bf16(size_t(E) * H * I, 404u);
+    head_w = random_bf16(size_t(V) * H, 505u);
+    // Weights 0..5: the embedding, the MoE block's norm, router, gate|up and down, the head.
+    auto view = [&](const char* name, int dtype, std::vector<int64_t> shape, const void* data, size_t bytes) {
+      flyx_tensor_view v{};
+      v.name = name;
+      v.dtype = dtype;
+      v.ndim = int32_t(shape.size());
+      for (size_t k = 0; k < shape.size(); ++k) v.shape[k] = shape[k];
+      v.data = data;
+      v.nbytes = bytes;
+      views.push_back(v);
+    };
+    view("embed", FLYX_DT_BF16, {V, H}, embed_w.data(), embed_w.size() * 2);
+    view("norm", FLYX_DT_F32, {H}, norm_w.data(), norm_w.size() * 4);
+    view("router", FLYX_DT_BF16, {E, H}, router_w.data(), router_w.size() * 2);
+    view("gate_up", FLYX_DT_GGML_IQ2_XXS, {E, 2 * I, H}, gu_bytes.data(), gu_bytes.size());
+    view("down", FLYX_DT_BF16, {E, H, I}, down_w.data(), down_w.size() * 2);
+    view("head", FLYX_DT_BF16, {V, H}, head_w.data(), head_w.size() * 2);
+    weights.resize(views.size());
+    for (size_t i = 0; i < views.size(); ++i) weights[i].t = &views[i];
+    weights[3].activations = FLYX_ACT_Q8;
+
+    blocks[0].kind = FLYX_BLOCK_EMBED;
+    blocks[0].embed = {H, V, 0, 0, {-1, 0, 0.0, 1e-6}};
+    blocks[1].kind = FLYX_BLOCK_MOE;
+    auto& mb = blocks[1].moe;
+    mb.hidden = H;
+    mb.inter = I;
+    mb.n_experts = E;
+    mb.top_k = 2;
+    mb.gating = 1;
+    mb.norm_weights = 1;
+    mb.route_scale = 1.f;
+    mb.norm_eps = 1e-20f;
+    mb.norm = {1, 0, 0.0, 1e-6};
+    mb.router = 2;
+    mb.router_bias = -1;
+    mb.gate_up = 3;
+    mb.down = 4;
+    mb.post_conv = mb.res_query = mb.sconv = -1;
+    mb.loop_ctrl_down = mb.loop_ctrl_gain = mb.loop_ctrl_forget = -1;
+    blocks[2].kind = FLYX_BLOCK_HEAD;
+    blocks[2].head = {H, V, {1, 0, 0.0, 1e-6}, 5, V, 0.f, 0};
+
+    d.hidden = H;
+    d.vocab = V;
+    d.weights = weights.data();
+    d.n_weights = int32_t(weights.size());
+    d.blocks = blocks;
+    d.n_blocks = 3;
+    for (int i = 0; i < 16; ++i) {
+      prompts[0][size_t(i)] = (i * 5 + 3) % V;
+      prompts[1][size_t(i)] = (i * 11 + 7) % V;
+    }
+  }
+  TinyMoe(const TinyMoe&) = delete;
+  TinyMoe& operator=(const TinyMoe&) = delete;
+};
+
+// A batch whose rounds run one after the other (launch_batch's serial path: routed experts) is one launch to the
+// hybrid experts' CPU workers, after every round is valid, as a launch() round is (HybridPool::launches); a batch
+// refused wakes none, nor counts a launch where its first member's round graph launch is refused, nothing gone out.
+// The workers' part changes no value: two sessions' tokens, batched or each alone, are those of the model without the
+// hybrid.
+void serial_batch_wakes() {
+  if (!vmm_supported() || !expert_pages_supported()) {
+    std::printf("  skip serial_batch_wakes: the driver maps no expert pages\n");
+    return;
+  }
+  constexpr int kRounds = 8;
+  const TinyMoe t;
+  const flyx_model_desc& d = t.d;
+  const flyx_program &pf_prog = t.pf_prog, &rd_prog = t.rd_prog;
+  const std::vector<int32_t>* prompts = t.prompts;
+
+  const flyx_backend_api* api = flyx_backend_get_api();
+  struct Run {
+    std::vector<int32_t> tokens[2];
+    bool hybrid = false;    // the model has the hybrid's workers
+    bool once = true;       // every launch() and launch_batch one launch
+    bool refused = false;   // a batch refused woke none
+    bool graph_refused = false;  // a batch refused at its first member's round graph launch counted no launch
+    uint32_t handed = 0;    // the rounds' visits that handed the CPU host experts
+  };
+  // The two prompts' next kRounds tokens, every round of the two launched together (launch_batch) or each alone.
+  auto run = [&](const std::string& options, bool batched) {
+    Run out;
+    flyx_open_options opts{};
+    opts.options = options.c_str();
+    // Every expert on host pages: a mapped layer's planes take the device pages of whole resident slots of its widest
+    // plane (down's, 256 KiB an expert), so with 8 or more resident gate|up's first page, 31 experts' of a granule of
+    // 2 MiB, is the device's and no expert's gate|up lies on host pages alone (ExpertAddressSpace::cpu_readable).
+    opts.gpu_experts_plus_one = flyx_encode_cap(0);
+    flyx_bmodel* m = nullptr;
+    require(api->open(&d, &opts, &m) == 0 && m != nullptr, ("open the tiny MoE model: " + options).c_str());
+    flyx_plan *pf = nullptr, *rd = nullptr;
+    flyx_seq* seqs[2] = {nullptr, nullptr};
+    auto cleanup = [&]() {
+      for (flyx_seq* s : seqs)
+        if (s) api->seq_free(s);
+      if (rd) api->plan_free(rd);
+      if (pf) api->plan_free(pf);
+      if (m) api->close(m);
+    };
+    try {
+      require(api->lower(m, &pf_prog, &pf) == 0 && api->lower(m, &rd_prog, &rd) == 0, "lower prefill and round plans");
+      for (flyx_seq*& s : seqs) require(api->seq_new(m, 64, &s) == 0 && s != nullptr, "allocate a sequence");
+      const HybridPool* pool = m->offload ? m->offload->hybrid() : nullptr;
+      out.hybrid = pool != nullptr;
+      auto wakes = [&] { return pool ? pool->launches() : 0; };
+      flyx_gen_params gen{};
+      gen.top_p = 1.f;
+      gen.limit = 64;
+      flyx_round_result r{};
+      for (int k = 0; k < 2; ++k) {
+        require(api->prefill(pf, seqs[k], prompts[k].data(), int32_t(prompts[k].size()), &gen) == 0, "prefill");
+        require(api->read(seqs[k], &r) == 0 && r.n_tokens == 1, "read the prefill's token");
+        out.tokens[k].push_back(r.tokens[0]);
+      }
+      flyx_plan* const plans[] = {rd, rd};
+      const flyx_gen_params* const gens[] = {&gen, &gen};
+      for (int round = 0; round < kRounds; ++round) {
+        const uint64_t before = wakes();
+        if (batched) {
+          require(api->launch_batch(plans, seqs, gens, 2) == 0, "launch a batch of two rounds");
+        } else {
+          for (flyx_seq* s : seqs) require(api->launch(rd, s, &gen) == 0, "launch a round");
+        }
+        if (pool) out.once = out.once && wakes() == before + (batched ? 1 : 2);
+        for (int k = 0; k < 2; ++k) {
+          require(api->read(seqs[k], &r) == 0 && r.n_tokens == 1, "read a round's token");
+          out.tokens[k].push_back(r.tokens[0]);
+        }
+      }
+      flyx_seq* const twice[] = {seqs[0], seqs[0]};  // a sequence twice: refused before any round is submitted
+      const uint64_t before = wakes();
+      out.refused = api->launch_batch(plans, twice, gens, 2) != 0 && wakes() == before;
+      if (batched) {  // the first member's round graph launch refused (round_graph_launch, injected): nothing went out
+        round_graph_fail_on = seqs[0]->st;
+        const int rc = api->launch_batch(plans, seqs, gens, 2);
+        out.graph_refused = round_graph_fail_on == nullptr && rc != 0 && wakes() == before;
+        round_graph_fail_on = nullptr;
+      }
+      for (flyx_seq* s : seqs) {
+        HybridVisit v{};
+        if (s->own.hybrid_visit) CK(cudaMemcpy(&v, s->own.hybrid_visit, sizeof(v), cudaMemcpyDeviceToHost));
+        out.handed += v.handed;
+      }
+      cleanup();
+      return out;
+    } catch (...) {
+      cleanup();
+      throw;
+    }
+  };
+  // Expert gathers off: a round that gathers its layer's cold experts hands the CPU none (moe_layer), and the load may
+  // find that single-row rounds' gathers pay (ExpertAddressSpace::select_gather).
+  const std::string base = "head_cert=0,blocks=packed,expert_profile=0,expert_gather=0";
+  const std::string hybrid = base + ",expert_hybrid=1,expert_hybrid_share=100,expert_hybrid_threads=1";
+  const Run alone = run(hybrid, false);
+  if (!alone.hybrid) {
+    std::printf("  skip serial_batch_wakes: host reads on expert pages not supported\n");
+    return;
+  }
+  const Run batched = run(hybrid, true), plain = run(base + ",expert_hybrid=0", true);
+  require(alone.once && batched.once, "the hybrid's workers see one launch a launch() and one a batch of two");
+  require(batched.refused, "a batch refused wakes the hybrid's workers not");
+  require(batched.graph_refused, "a batch refused at its first member's round graph launch counts no launch of theirs");
+  require(batched.handed > 0, "the batches' rounds hand the CPU host experts");
+  require(batched.tokens[0] == plain.tokens[0] && batched.tokens[1] == plain.tokens[1] &&
+              alone.tokens[0] == plain.tokens[0] && alone.tokens[1] == plain.tokens[1],
+          "two sessions batched or alone with the hybrid give the tokens without it");
+}
+
+// The serial path's ordering of a later member's failure (launch_batch's contract): with the first member's round gone
+// out, the second member's submission fails before its round went out (its round's graph launch refused:
+// round_graph_launch, injected, nothing of the round queued).  The batch is not refused (the first member's round would
+// run again); the second member keeps its state and the error for its read, where its round would be read: after the
+// round it launched alone before the batch, before the one it launches after it (before any read, or once that round
+// before is read, as the engine's two rounds in flight do).  Its reads give the round before, then the failure, once,
+// ready() saying so, then the round after, the one it gets alone; it goes on as it would alone: its checkpoint is at
+// the position it read, and its next rounds are those of a sequence the batch never reached.
+void serial_submit_order() {
+  constexpr int kRounds = 4;
+  const TinyMoe t;
+  const flyx_backend_api* api = flyx_backend_get_api();
+  flyx_open_options opts{};
+  opts.options = "head_cert=0,blocks=packed,expert_profile=0";
+  flyx_bmodel* m = nullptr;
+  require(api->open(&t.d, &opts, &m) == 0 && m != nullptr, "open the tiny MoE model, its experts on the device");
+  flyx_plan *pf = nullptr, *rd = nullptr;
+  flyx_seq* seqs[3] = {};  // the batch's two members, and the second one's prompt alone
+  auto cleanup = [&]() {
+    for (flyx_seq* s : seqs)
+      if (s) api->seq_free(s);
+    if (rd) api->plan_free(rd);
+    if (pf) api->plan_free(pf);
+    api->close(m);
+  };
+  try {
+    require(!m->batch || serial_batch_model(m), "the tiny MoE model's batches take the serial path");
+    require(api->lower(m, &t.pf_prog, &pf) == 0 && api->lower(m, &t.rd_prog, &rd) == 0,
+            "lower prefill and round plans");
+    for (flyx_seq*& s : seqs) require(api->seq_new(m, 64, &s) == 0 && s != nullptr, "allocate a sequence");
+    flyx_gen_params gen{};
+    gen.top_p = 1.f;
+    gen.limit = 64;
+    flyx_round_result r{};
+    const std::vector<int32_t>* prompt[3] = {&t.prompts[0], &t.prompts[1], &t.prompts[1]};
+    auto start = [&](int k) {
+      require(api->rewind(seqs[k], 0, 0) == 1, "rewind a sequence to the start");
+      require(api->prefill(pf, seqs[k], prompt[k]->data(), int32_t(prompt[k]->size()), &gen) == 0 &&
+                  api->read(seqs[k], &r) == 0,
+              "prefill a prompt and read its token");
+    };
+    start(2);
+    std::vector<flyx_round_result> want;  // the second prompt's rounds alone
+    for (int round = 0; round < kRounds; ++round) {
+      require(api->launch(rd, seqs[2], &gen) == 0 && api->read(seqs[2], &r) == 0, "a round of the prompt alone");
+      want.push_back(r);
+    }
+    auto same = [](const flyx_round_result& a, const flyx_round_result& b) {
+      return a.position == b.position && a.n_tokens == b.n_tokens && a.n_tokens > 0 && a.tokens[0] == b.tokens[0];
+    };
+    const std::string why = cudaGetErrorString(kRoundGraphError);
+    for (const bool read_before : {false, true}) {
+      start(0);
+      start(1);
+      // The second member's round alone, unread, from its graph: the batch's round of it comes from that graph too.
+      const uint64_t from_graph = seqs[1]->graph_stats.from_graph;
+      require(api->launch(rd, seqs[1], &gen) == 0, "launch the second member's round alone");
+      require(seqs[1]->graph_stats.from_graph == from_graph + 1, "its round launched from its graph");
+      flyx_plan* const plans[] = {rd, rd};
+      flyx_seq* const members[] = {seqs[0], seqs[1]};
+      const flyx_gen_params* const gens[] = {&gen, &gen};
+      round_graph_fail_on = seqs[1]->st;
+      const int rc = api->launch_batch(plans, members, gens, 2);
+      const bool refused = round_graph_fail_on == nullptr;
+      round_graph_fail_on = nullptr;
+      require(refused, "the second member's round graph launch is refused");
+      require(rc == 0, "a later member's submission that fails before its round went out refuses no batch");
+      auto launch_after = [&] {
+        require(api->launch(rd, seqs[1], &gen) == 0, "launch the second member's round after the batch");
+      };
+      if (!read_before) launch_after();
+      require(api->read(seqs[0], &r) == 0 && api->read(seqs[0], &r) < 0, "the first member's round went out once");
+      require(api->read(seqs[1], &r) == 0 && same(r, want[0]),
+              "the second member's read gives the round it launched before the batch first");
+      if (read_before) launch_after();
+      const int due = api->ready(seqs[1]);
+      require(api->read(seqs[1], &r) < 0 && std::strstr(api->last_error(), why.c_str()) != nullptr,
+              "then the failure, naming it, before the round launched after the batch");
+      require(api->read(seqs[1], &r) == 0 && same(r, want[1]),
+              "then the round launched after the batch, the one it gets alone");
+      require(api->read(seqs[1], &r) < 0 && std::strstr(api->last_error(), "no round in flight") != nullptr,
+              "and the failure once");
+      require(due == 1, "its ready() before the failure's read said that read was due");
+      require(api->checkpoint(seqs[1], 0) == want[1].position, "its checkpoint is at the position it read");
+      for (int round = 2; round < kRounds; ++round)
+        require(api->launch(rd, seqs[1], &gen) == 0 && api->read(seqs[1], &r) == 0 && same(r, want[size_t(round)]),
+                "its next rounds are those it gets alone");
+    }
+    cleanup();
+  } catch (...) {
+    cleanup();
+    throw;
+  }
+}
+
+// The bus bill's samples (backend option bus_bill=1: every fixed-width round of a request decoding alone audited, its
+// visits charged): one for each round that went out, counted as it goes out (BusBill::audited).  No launch the test can
+// refuse reaches an audited round before it goes out: the round runs eagerly (its graph's refused launch cannot be
+// its), so what is checked is that a sample still counts once it does, the bill's divisor its rounds.
+void bus_bill_samples() {
+  constexpr int kRounds = 5;
+  const TinyMoe t;
+  const flyx_backend_api* api = flyx_backend_get_api();
+  flyx_open_options opts{};
+  opts.options = "head_cert=0,blocks=packed,expert_profile=0,bus_bill=1";
+  flyx_bmodel* m = nullptr;
+  require(api->open(&t.d, &opts, &m) == 0 && m != nullptr, "open the tiny MoE model, its bus bill every round");
+  flyx_plan *pf = nullptr, *rd = nullptr;
+  flyx_seq* s = nullptr;
+  auto cleanup = [&]() {
+    if (s) api->seq_free(s);
+    if (rd) api->plan_free(rd);
+    if (pf) api->plan_free(pf);
+    api->close(m);
+  };
+  try {
+    require(api->lower(m, &t.pf_prog, &pf) == 0 && api->lower(m, &t.rd_prog, &rd) == 0,
+            "lower prefill and round plans");
+    require(api->seq_new(m, 64, &s) == 0 && s != nullptr, "allocate a sequence");
+    flyx_gen_params gen{};
+    gen.top_p = 1.f;
+    gen.limit = 64;
+    flyx_round_result r{};
+    require(api->request_boundary(s, 1) == 0, "a request begins");
+    require(api->prefill(pf, s, t.prompts[0].data(), int32_t(t.prompts[0].size()), &gen) == 0 && api->read(s, &r) == 0,
+            "prefill a prompt and read its token");
+    for (int round = 0; round < kRounds; ++round)
+      require(api->launch(rd, s, &gen) == 0 && api->read(s, &r) == 0, "a round");
+    require(api->request_boundary(s, 0) == 0, "the request ends: its bill published");
+    flyx_device_stats stats{};
+    require(api->device_stats(&stats) == 0, "the device's stats");
+    char what[160];
+    std::snprintf(what, sizeof(what), "the bill counts a sample for each audited round that went out (%llu samples, "
+                  "%llu rounds, %d launched)", (unsigned long long)stats.bus_bill.samples,
+                  (unsigned long long)stats.bus_bill.rounds, kRounds);
+    require(stats.bus_bill.present && stats.bus_bill.samples == uint64_t(kRounds) &&
+                stats.bus_bill.rounds == uint64_t(kRounds),
+            what);
+    cleanup();
+  } catch (...) {
+    cleanup();
+    throw;
+  }
+}
+
+// A CPU cold-expert visit's failure is its sequence's until a rewind recovers it: a batch with that sequence is refused
+// before any of its rounds goes out, and as the scheduler then launches each round alone the other's goes out once
+// and its own is refused, naming the failure; its ready() and read() report it, the read after a ready() that did
+// too; and every round of the other, and of its own after the rewind, is the one it gets alone.  The failure is a
+// visit posted to the driver for the sequence with no expert its routes can name (cold_rows: "invalid MoE router
+// expert ID"), what a round's visit that failed leaves the driver with (ColdDriver::take_error hands it over once).
+void serial_batch_failure() {
+  constexpr int kRounds = 4;
+  constexpr const char* kWhy = "invalid MoE router expert ID";
+  const TinyMoe t;
+  const flyx_backend_api* api = flyx_backend_get_api();
+  flyx_open_options opts{};
+  opts.options = "head_cert=0,blocks=packed,expert_profile=0,expert_path=cpu";
+  opts.gpu_experts_plus_one = flyx_encode_cap(0);  // every expert the CPU's
+  flyx_bmodel* m = nullptr;
+  require(api->open(&t.d, &opts, &m) == 0 && m != nullptr, "open the tiny MoE model, its experts on the CPU");
+  flyx_plan *pf = nullptr, *rd = nullptr;
+  flyx_seq* seqs[2] = {nullptr, nullptr};
+  auto cleanup = [&]() {
+    for (flyx_seq* s : seqs)
+      if (s) api->seq_free(s);
+    if (rd) api->plan_free(rd);
+    if (pf) api->plan_free(pf);
+    api->close(m);
+  };
+  try {
+    ColdWorkspace* ws = m->offload ? m->offload->experts() : nullptr;
+    if (!ws || !ws->driver) {
+      std::printf("  skip serial_batch_failure: no CPU cold-expert driver\n");
+      cleanup();
+      return;
+    }
+    require(api->lower(m, &t.pf_prog, &pf) == 0 && api->lower(m, &t.rd_prog, &rd) == 0,
+            "lower prefill and round plans");
+    for (flyx_seq*& s : seqs) require(api->seq_new(m, 64, &s) == 0 && s != nullptr, "allocate a sequence");
+    flyx_gen_params gen{};
+    gen.top_p = 1.f;
+    gen.limit = 64;
+    flyx_plan* const plans[] = {rd, rd};
+    const flyx_gen_params* const gens[] = {&gen, &gen};
+    flyx_round_result r{};
+    auto failed_with_why = [&](int rc) { return rc < 0 && std::strstr(api->last_error(), kWhy) != nullptr; };
+    auto read_token = [&](int k, std::vector<int32_t>* got, const char* what) {
+      require(api->read(seqs[k], &r) == 0 && r.n_tokens == 1, what);
+      got->push_back(r.tokens[0]);
+    };
+    auto start = [&](int k, std::vector<int32_t>* got) {
+      require(api->prefill(pf, seqs[k], t.prompts[k].data(), int32_t(t.prompts[k].size()), &gen) == 0, "prefill");
+      read_token(k, got, "read the prefill's token");
+    };
+    auto alone = [&](int k, std::vector<int32_t>* got) {
+      require(api->launch(rd, seqs[k], &gen) == 0, "launch a round");
+      read_token(k, got, "read a round's token");
+    };
+    // What each sequence gets alone: its prompt's token and kRounds rounds'.
+    std::vector<int32_t> want[2];
+    for (int k = 0; k < 2; ++k) {
+      start(k, &want[k]);
+      for (int round = 0; round < kRounds; ++round) alone(k, &want[k]);
+      require(api->rewind(seqs[k], 0, 0) == 1, "rewind to the start");
+    }
+    // As a round's visit that failed leaves it: posted under the lock the rounds post theirs under, its ticket the
+    // last one, which the GPU wrote already (every round of the model's done).
+    auto fail_visit = [&](flyx_seq* s) {
+      std::lock_guard<std::mutex> submit(ws->submit_mutex);
+      ws->driver->drain();
+      MoeBlock none{};  // no expert: its first route names none
+      none.top_k = 1;
+      ws->driver->post({&none, s, s->st, 1, ws->next_ticket, false});
+      ws->driver->drain();
+    };
+    std::vector<int32_t> got[2];
+    for (int k = 0; k < 2; ++k) start(k, &got[k]);
+    fail_visit(seqs[1]);
+    if (api->launch_batch(plans, seqs, gens, 2) != 0) {
+      require(api->read(seqs[0], &r) != 0, "a batch refused ran none of its rounds");
+      require(api->launch(rd, seqs[0], &gen) == 0, "the other sequence's round alone goes out");
+      require(failed_with_why(api->launch(rd, seqs[1], &gen)), "the failed sequence's round alone is refused");
+    } else {
+      require(failed_with_why(api->read(seqs[1], &r)), "the failed sequence's read reports it");
+    }
+    read_token(0, &got[0], "read the other sequence's round");
+    require(api->read(seqs[0], &r) != 0, "the other sequence's round went out once");
+    require(failed_with_why(api->ready(seqs[1])), "ready() reports the failure");
+    require(failed_with_why(api->read(seqs[1], &r)), "read() reports the failure");
+    require(failed_with_why(api->launch_batch(plans, seqs, gens, 2)) && api->read(seqs[0], &r) != 0,
+            "a batch with the failed sequence is refused, naming the failure, and runs nothing");
+    require(api->rewind(seqs[1], 0, 0) == 1, "a rewind to the start recovers the failed sequence");
+    got[1].clear();  // its rounds from the prompt on, as want[1]
+    start(1, &got[1]);
+    alone(1, &got[1]);
+    for (int round = 1; round < kRounds; ++round) {
+      require(api->launch_batch(plans, seqs, gens, 2) == 0, "launch a batch of two rounds");
+      for (int k = 0; k < 2; ++k) read_token(k, &got[k], "read a batch's round");
+    }
+    require(got[0] == want[0] && got[1] == want[1], "every round of the two the one it gets alone");
+    // A round that came back, then a failure of its visits: ready() reports it, and so does the read after it.
+    require(api->launch(rd, seqs[1], &gen) == 0, "launch a round");
+    CK(cudaStreamSynchronize(seqs[1]->st));
+    fail_visit(seqs[1]);
+    require(failed_with_why(api->ready(seqs[1])), "ready() reports the failure of a round that came back");
+    require(failed_with_why(api->read(seqs[1], &r)), "and the read after it reports it too");
+    require(api->rewind(seqs[1], 0, 0) == 1, "a rewind to the start recovers it again");
+    std::vector<int32_t> again;
+    start(1, &again);
+    for (int round = 0; round < kRounds; ++round) alone(1, &again);
+    require(again == want[1], "the recovered sequence's rounds are the ones it gets alone");
+    cleanup();
+  } catch (...) {
+    cleanup();
+    throw;
+  }
+}
+
+// A model of an attention layer (K/V state 0), a gated delta net (state 1) and an MLP layer between an embedding and a
+// head, bf16 weights of seeded values, float32 norms of ones and the delta net's convolution, decay and bias of small
+// seeded values, and its prefill and round programs: no block of it serial_batch_model names, so its rounds of several
+// sessions run together (BatchRounds).  Where its delta net's chunked prefill runs (gdn_chunk_takes) its passes keep
+// the state at a multiple of prefill_align() (32) inside them for checkpoint().
+struct TinyDense {
+  static constexpr int H = 128, I = 256, V = 256, kHeads = 2, kKv = 1, kHd = 64, kDk = 128, kDv = 128, kConv = 4;
+  static constexpr int kMixed = 2 * kDk + kDv;  // the delta net's q|k|v channels (nk = nv = 1)
+  std::vector<uint16_t> embed_w, q_w, k_w, v_w, o_w, qkv_w, z_w, b_w, a_w, out_w, gate_w, up_w, down_w, head_w;
+  std::vector<float> ones = std::vector<float>(H, 1.f), conv_w, a_log = {-1.f}, dt_bias = {0.f};
+  std::vector<flyx_tensor_view> views;
+  std::vector<flyx_weight> weights;
+  flyx_state states[2]{};
+  flyx_block blocks[5]{};
+  flyx_model_desc d{};
+  const flyx_node pf_nodes[5] = {{FLYX_NODE_RUN, 0, 0, 0}, {FLYX_NODE_RUN, 1, 0, 0}, {FLYX_NODE_RUN, 2, 0, 0},
+                                 {FLYX_NODE_RUN, 3, 0, 0}, {FLYX_NODE_RUN, 4, 1, 0}};
+  const flyx_program pf_prog{FLYX_PHASE_PREFILL, 0, 32, 5, pf_nodes, 0, nullptr, 0};
+  const flyx_node rd_nodes[7] = {{FLYX_NODE_RUN, 0, 0, 0},    {FLYX_NODE_RUN, 1, 0, 0},    {FLYX_NODE_RUN, 2, 0, 0},
+                                 {FLYX_NODE_RUN, 3, 0, 0},    {FLYX_NODE_RUN, 4, 0, 0},    {FLYX_NODE_ACCEPT, -1, 0, 0},
+                                 {FLYX_NODE_COMMIT, -1, 0, 0}};
+  const flyx_program rd_prog{FLYX_PHASE_ROUND, 0, 1, 7, rd_nodes, 0, nullptr, 0};
+
+  TinyDense() {
+    auto view = [&](int dtype, int64_t rows, int64_t cols, const void* data, size_t bytes) {
+      flyx_tensor_view v{};
+      v.name = "w";
+      v.dtype = dtype;
+      v.ndim = cols ? 2 : 1;
+      v.shape[0] = rows;
+      v.shape[1] = cols;
+      v.data = data;
+      v.nbytes = bytes;
+      views.push_back(v);
+      return int32_t(views.size() - 1);
+    };
+    auto matrix = [&](std::vector<uint16_t>* w, int64_t rows, int64_t cols, uint32_t seed) {
+      *w = random_bf16(size_t(rows * cols), seed);
+      return view(FLYX_DT_BF16, rows, cols, w->data(), w->size() * 2);
+    };
+    const int32_t norm = view(FLYX_DT_F32, H, 0, ones.data(), ones.size() * 4);
+    blocks[0].kind = FLYX_BLOCK_EMBED;
+    blocks[0].embed = {H, V, matrix(&embed_w, V, H, 111u), 0, {-1, 0, 0.0, 1e-6}};
+    blocks[1].kind = FLYX_BLOCK_ATTN;
+    flyx_attn_block& a = blocks[1].attn;
+    a.hidden = H;
+    a.n_heads = kHeads;
+    a.n_kv = kKv;
+    a.head_dim = a.rot_dim = kHd;
+    a.theta = 10000.0;
+    a.norm = {norm, 0, 0.0, 1e-6};
+    a.q_norm.w = a.k_norm.w = -1;
+    a.q = matrix(&q_w, kHeads * kHd, H, 222u);
+    a.k = matrix(&k_w, kKv * kHd, H, 333u);
+    a.v = matrix(&v_w, kKv * kHd, H, 444u);
+    a.o = matrix(&o_w, H, kHeads * kHd, 555u);
+    a.kv = 0;
+    for (flyx_lora& l : a.lora) l = {-1, -1, 0, 0.f};
+    blocks[2].kind = FLYX_BLOCK_GDN;
+    flyx_gdn_block& g = blocks[2].gdn;
+    g.hidden = H;
+    g.nk = g.nv = 1;
+    g.dk = kDk;
+    g.dv = kDv;
+    g.conv = kConv;
+    g.norm = {norm, 0, 0.0, 1e-6};
+    g.out_norm = {view(FLYX_DT_F32, kDv, 0, ones.data(), size_t(kDv) * 4), 0, 0.0, 1e-6};
+    g.qkv = matrix(&qkv_w, kMixed, H, 1212u);
+    g.z = matrix(&z_w, kDv, H, 1313u);
+    g.b = matrix(&b_w, 1, H, 1414u);
+    g.a = matrix(&a_w, 1, H, 1515u);
+    g.out = matrix(&out_w, H, kDv, 1616u);
+    conv_w.resize(size_t(kMixed) * kConv);
+    for (size_t i = 0; i < conv_w.size(); ++i) conv_w[i] = 0.05f * float(int(i * 7 % 11) - 5) / 5.f;
+    g.conv_w = view(FLYX_DT_F32, kMixed, kConv, conv_w.data(), conv_w.size() * 4);
+    g.A_log = view(FLYX_DT_F32, 1, 0, a_log.data(), 4);
+    g.dt_bias = view(FLYX_DT_F32, 1, 0, dt_bias.data(), 4);
+    g.state = 1;
+    g.head_order = FLYX_GDN_HEADS_GROUPED;
+    g.decay = FLYX_GDN_DECAY_LOG;
+    for (flyx_lora& l : g.lora) l = {-1, -1, 0, 0.f};
+    blocks[3].kind = FLYX_BLOCK_MLP;
+    flyx_mlp_block& f = blocks[3].mlp;
+    f.hidden = H;
+    f.inter = I;
+    f.norm = {norm, 0, 0.0, 1e-6};
+    f.gate = matrix(&gate_w, I, H, 666u);
+    f.up = matrix(&up_w, I, H, 777u);
+    f.down = matrix(&down_w, H, I, 888u);
+    for (flyx_lora& l : f.lora) l = {-1, -1, 0, 0.f};
+    blocks[4].kind = FLYX_BLOCK_HEAD;
+    blocks[4].head = {H, V, {norm, 0, 0.0, 1e-6}, matrix(&head_w, V, H, 999u), V, 0.f, 0};
+    weights.resize(views.size());
+    for (size_t i = 0; i < views.size(); ++i) weights[i].t = &views[i];
+    states[0].kind = FLYX_STATE_KV;
+    states[0].layers = 1;
+    states[0].n_kv = kKv;
+    states[0].head_dim = kHd;
+    states[1].kind = FLYX_STATE_GDN;
+    states[1].nk = states[1].nv = 1;
+    states[1].dk = kDk;
+    states[1].dv = kDv;
+    states[1].conv = kConv;
+    states[1].head_order = FLYX_GDN_HEADS_GROUPED;
+    d.hidden = H;
+    d.vocab = V;
+    d.weights = weights.data();
+    d.n_weights = int32_t(weights.size());
+    d.states = states;
+    d.n_states = 2;
+    d.blocks = blocks;
+    d.n_blocks = 5;
+  }
+  TinyDense(const TinyDense&) = delete;
+  TinyDense& operator=(const TinyDense&) = delete;
+};
+
+// The tiny MoE model's layers with a gated delta net (TinyDense's, at the MoE layer's width) before its MoE layer: its
+// rounds of several sessions run one after the other (serial_batch_model: routed experts), and where the delta net's
+// chunked prefill runs (gdn_chunk_takes) its passes keep the state at a multiple of prefill_align() (32) inside them
+// for checkpoint().
+struct TinyMoeGdn {
+  static constexpr int H = TinyMoe::H, kDk = 128, kDv = 128, kConv = 4;
+  static constexpr int kMixed = 2 * kDk + kDv;  // the delta net's q|k|v channels (nk = nv = 1)
+  const TinyMoe moe;  // the embedding, MoE layer and head, their weights views 0..5
+  std::vector<uint16_t> qkv_w, z_w, b_w, a_w, out_w;
+  std::vector<float> ones = std::vector<float>(H, 1.f), conv_w, a_log = {-1.f}, dt_bias = {0.f};
+  std::vector<flyx_tensor_view> views;
+  std::vector<flyx_weight> weights;
+  flyx_state states[1]{};
+  flyx_block blocks[4]{};
+  flyx_model_desc d{};
+  const flyx_node pf_nodes[4] = {{FLYX_NODE_RUN, 0, 0, 0}, {FLYX_NODE_RUN, 1, 0, 0}, {FLYX_NODE_RUN, 2, 0, 0},
+                                 {FLYX_NODE_RUN, 3, 1, 0}};
+  const flyx_program pf_prog{FLYX_PHASE_PREFILL, 0, 32, 4, pf_nodes, 0, nullptr, 0};
+  const flyx_node rd_nodes[6] = {{FLYX_NODE_RUN, 0, 0, 0}, {FLYX_NODE_RUN, 1, 0, 0},    {FLYX_NODE_RUN, 2, 0, 0},
+                                 {FLYX_NODE_RUN, 3, 0, 0}, {FLYX_NODE_ACCEPT, -1, 0, 0}, {FLYX_NODE_COMMIT, -1, 0, 0}};
+  const flyx_program rd_prog{FLYX_PHASE_ROUND, 0, 1, 6, rd_nodes, 0, nullptr, 0};
+
+  TinyMoeGdn() {
+    views = moe.views;
+    auto view = [&](int dtype, int64_t rows, int64_t cols, const void* data, size_t bytes) {
+      flyx_tensor_view v{};
+      v.name = "w";
+      v.dtype = dtype;
+      v.ndim = cols ? 2 : 1;
+      v.shape[0] = rows;
+      v.shape[1] = cols;
+      v.data = data;
+      v.nbytes = bytes;
+      views.push_back(v);
+      return int32_t(views.size() - 1);
+    };
+    auto matrix = [&](std::vector<uint16_t>* w, int64_t rows, int64_t cols, uint32_t seed) {
+      *w = random_bf16(size_t(rows * cols), seed);
+      return view(FLYX_DT_BF16, rows, cols, w->data(), w->size() * 2);
+    };
+    blocks[0] = moe.blocks[0];
+    blocks[1].kind = FLYX_BLOCK_GDN;
+    flyx_gdn_block& g = blocks[1].gdn;
+    g.hidden = H;
+    g.nk = g.nv = 1;
+    g.dk = kDk;
+    g.dv = kDv;
+    g.conv = kConv;
+    g.norm = {view(FLYX_DT_F32, H, 0, ones.data(), ones.size() * 4), 0, 0.0, 1e-6};
+    g.out_norm = {view(FLYX_DT_F32, kDv, 0, ones.data(), size_t(kDv) * 4), 0, 0.0, 1e-6};
+    g.qkv = matrix(&qkv_w, kMixed, H, 1717u);
+    g.z = matrix(&z_w, kDv, H, 1818u);
+    g.b = matrix(&b_w, 1, H, 1919u);
+    g.a = matrix(&a_w, 1, H, 2020u);
+    g.out = matrix(&out_w, H, kDv, 2121u);
+    conv_w.resize(size_t(kMixed) * kConv);
+    for (size_t i = 0; i < conv_w.size(); ++i) conv_w[i] = 0.05f * float(int(i * 7 % 11) - 5) / 5.f;
+    g.conv_w = view(FLYX_DT_F32, kMixed, kConv, conv_w.data(), conv_w.size() * 4);
+    g.A_log = view(FLYX_DT_F32, 1, 0, a_log.data(), 4);
+    g.dt_bias = view(FLYX_DT_F32, 1, 0, dt_bias.data(), 4);
+    g.state = 0;
+    g.head_order = FLYX_GDN_HEADS_GROUPED;
+    g.decay = FLYX_GDN_DECAY_LOG;
+    for (flyx_lora& l : g.lora) l = {-1, -1, 0, 0.f};
+    blocks[2] = moe.blocks[1];
+    blocks[3] = moe.blocks[2];
+    weights.resize(views.size());
+    for (size_t i = 0; i < views.size(); ++i) {
+      if (i < moe.weights.size()) weights[i] = moe.weights[i];
+      weights[i].t = &views[i];
+    }
+    states[0].kind = FLYX_STATE_GDN;
+    states[0].nk = states[0].nv = 1;
+    states[0].dk = kDk;
+    states[0].dv = kDv;
+    states[0].conv = kConv;
+    states[0].head_order = FLYX_GDN_HEADS_GROUPED;
+    d = moe.d;
+    d.weights = weights.data();
+    d.n_weights = int32_t(weights.size());
+    d.states = states;
+    d.n_states = 1;
+    d.blocks = blocks;
+    d.n_blocks = 4;
+  }
+  TinyMoeGdn(const TinyMoeGdn&) = delete;
+  TinyMoeGdn& operator=(const TinyMoeGdn&) = delete;
+};
+
+// A round that fails once its batch has passed launch_batch's checks: the error its launches left, asked once its work
+// is queued (round_launch_error, here kLaunchError injected), or the event of a member's ring entry, the last step of
+// queueing its round (ring_event_record, here kRingEventError injected, every member idle before it).  On the serial
+// path (launch_serial_batch: a model with routed experts runs a batch's rounds one after the other) the submission of
+// one of three sequences fails, the launch error the second's at two batches and the first's at two (its round gone
+// out, so the batch goes on), the ring event the second's at four, and the failure is that sequence's; on the batched
+// path (BatchRounds: a dense model) it is every member's, the launch error at an eager batch and at one its graph runs,
+// the second member's ring event (by BatchKey's order: the one before it has its round pending, the one after it none)
+// at four batches its graph runs.  The batch went out: launch_batch returns 0, so none of its rounds goes out again
+// (the scheduler launches the rounds of a batch refused one at a time: Scheduler::launch_rounds).  A failed sequence's
+// next ready(), read() and launch(), and its prefill(), checkpoint() and logits(), report the failure until a recovery,
+// and a batch with it is refused and runs nothing; the others' rounds are read, once, and every later pass of theirs is
+// the one each gets alone.  The failed sequences recover by a restore of the checkpoint at the prompt's end (its
+// position), a rewind to the position they read (0: the state past it unknown, the sequence reset and its prompt run
+// again), a load of the whole snapshot of that checkpoint (its position) and a rewind to the start (1): in turn over
+// the launch errors' failed sequences, and each way at one of the ring events' batches (every failed sequence of it).
+// Each recovery leaves read_no at seq_no with no round pending (what a batch graph's drop reads, drop_batch_graph), the
+// first read() after it gives the pass launched after it (not the ring entry a failed round wrote), and every pass of a
+// failed sequence after it is the one it gets alone.  On the batched path a batch whose graph's launch fails
+// (batch_graph_launch, kGraphLaunchError injected) is refused before any of its work is queued: launch_batch returns
+// the error, no member fails (each read() finds no round in flight) and its rounds go out one at a time; it leaves
+// every member as it was: the first sequence, its state just before it from a pass past a multiple of prefill_align(),
+// checkpoints after it the state checkpoint() kept before it (that multiple where the alignment is more than 1, not the
+// pass's end), a restore of that checkpoint before its rounds go out alone gives the round a restore of the one before
+// the refused batch gives, and the batch totals (the verbose report's) and each batch graph's launch records
+// (CachedGraph::used and ran) are what they were.  The contract's checks are made, every one that fails named, before
+// the test fails; the calls that run and read the test's own rounds (a batch that does not fail, a round alone, a
+// read), a recovery and the comparison of a failed sequence's passes with those it gets alone stop it at once.
+void failure_past_checks(const char* path, const flyx_model_desc& d, const flyx_program& pf_prog,
+                         const flyx_program& rd_prog, const char* options, bool serial) {
+  constexpr int kSeqs = 3, kRounds = 20, kPrompt = 32, kCtx = 128;
+  // The batches whose launch fails once queued: on the serial path a sequence's submission (round_launch_error's ask
+  // of the batch's three that is that sequence's: the second sequence's at batches 2 and 8, the first's at 5 and 11),
+  // on the batched path the batch's one ask, at an eager batch and at one from its graph (the eighth batch of a key
+  // onto an idle stream is captured: BatchRounds::kGraphWarmHits); and on the batched path, between those two, the
+  // batch whose graph's launch fails.  Past them, the batches whose second ring event fails (ring_event_record's second
+  // record of the batch's three: on the serial path the second sequence's).
+  const std::vector<int> failing = serial ? std::vector<int>{2, 5, 8, 11} : std::vector<int>{1, 10};
+  const int refused = serial ? -1 : 8;
+  const std::vector<int> event_failing = {12, 14, 16, 18};
+  // A failing batch's failed sequences, and the others: on the serial path the first sequence at an odd batch, the
+  // second at an even one (every ring event's among them).
+  auto lost_at = [&](int round) { return serial ? std::vector<int>{round % 2 ? 0 : 1} : std::vector<int>{0, 1, 2}; };
+  auto kept_at = [&](int round) {
+    std::vector<int> others;
+    const std::vector<int> lost = lost_at(round);
+    for (int k = 0; k < kSeqs; ++k)
+      if (std::find(lost.begin(), lost.end(), k) == lost.end()) others.push_back(k);
+    return others;
+  };
+  bool was_lost[kSeqs] = {};  // the sequences a batch failed
+  // How a failed sequence recovers.
+  enum Recovery { kRestore, kRewindHere, kSnapshotLoad, kRewindStart };
+  const char* const recovery_name[] = {"a restore", "a rewind to its read position", "a whole snapshot load",
+                                       "a rewind to the start"};
+  const flyx_backend_api* api = flyx_backend_get_api();
+  const std::string why_launch = cudaGetErrorString(kLaunchError), why_graph = cudaGetErrorString(kGraphLaunchError);
+  const std::string why_event = cudaGetErrorString(kRingEventError);
+  std::string failed;  // the contract's checks that do not hold
+  auto check = [&](bool ok, const std::string& what) {
+    if (ok) return;
+    std::printf("  FAIL %s path, %s\n", path, what.c_str());
+    failed += "\n  " + what;
+  };
+  flyx_open_options opts{};
+  opts.options = options;
+  flyx_bmodel* m = nullptr;
+  require(api->open(&d, &opts, &m) == 0 && m != nullptr, (std::string("open the ") + path + " path's model").c_str());
+  flyx_plan *pf = nullptr, *rd = nullptr;
+  flyx_seq* seqs[kSeqs] = {};
+  auto cleanup = [&]() {
+    for (flyx_seq* s : seqs)
+      if (s) api->seq_free(s);
+    if (rd) api->plan_free(rd);
+    if (pf) api->plan_free(pf);
+    api->close(m);
+  };
+  try {
+    require(serial == (!m->batch || serial_batch_model(m)), "the model's batches take the path of the test");
+    require(api->lower(m, &pf_prog, &pf) == 0 && api->lower(m, &rd_prog, &rd) == 0, "lower prefill and round plans");
+    for (flyx_seq*& s : seqs) require(api->seq_new(m, kCtx, &s) == 0 && s != nullptr, "allocate a sequence");
+    flyx_gen_params gen{};
+    gen.top_p = 1.f;
+    gen.limit = kCtx;
+    flyx_plan* const plans[kSeqs] = {rd, rd, rd};
+    const flyx_gen_params* const gens[kSeqs] = {&gen, &gen, &gen};
+    flyx_round_result r{};
+    std::vector<float> logits(size_t(d.vocab));
+    using Emitted = std::pair<int32_t, int32_t>;  // a pass's token and the position after it
+    auto read_pass = [&](int k, std::vector<Emitted>* got, const char* what) {
+      require(api->read(seqs[k], &r) == 0 && r.n_tokens == 1, what);
+      got->push_back({r.tokens[0], r.position});
+    };
+    auto prompt_of = [&](int k) {
+      std::vector<int32_t> prompt(kPrompt);
+      for (int i = 0; i < kPrompt; ++i) prompt[size_t(i)] = (i * (5 + 6 * k) + 3 + 4 * k) % d.vocab;
+      return prompt;
+    };
+    auto start = [&](int k, std::vector<Emitted>* got) {
+      const std::vector<int32_t> prompt = prompt_of(k);
+      require(api->prefill(pf, seqs[k], prompt.data(), kPrompt, &gen) == 0, "prefill");
+      read_pass(k, got, "read the prefill's token");
+    };
+    auto alone = [&](int k, std::vector<Emitted>* got) {
+      require(api->launch(rd, seqs[k], &gen) == 0, "launch a round");
+      read_pass(k, got, "read a round's token");
+    };
+    std::string why = why_launch;  // the failure the batch at hand injects
+    auto reports = [&](int rc) { return rc < 0 && std::strstr(api->last_error(), why.c_str()) != nullptr; };
+    // The rounds a sequence has in flight, read until a read fails (none, where the contract holds).
+    auto in_flight = [&](int k) {
+      int n = 0;
+      while (n < 16 && api->read(seqs[k], &r) == 0) ++n;
+      return n;
+    };
+    std::vector<Emitted> want[kSeqs], got[kSeqs];
+    for (int k = 0; k < kSeqs; ++k) {
+      start(k, &want[k]);
+      for (int round = 0; round < kRounds; ++round) alone(k, &want[k]);
+      require(api->rewind(seqs[k], 0, 0) == 1, "rewind to the start");
+    }
+    // Each sequence's state at the prompt's end: checkpoint 0 and, in host memory, the whole snapshot of it.
+    std::vector<uint8_t> snap[kSeqs];
+    uint64_t snap_bytes[kSeqs] = {};
+    auto snap_pieces = [&](int k, void** piece) {
+      *piece = snap[k].data();
+      return flyx_host_pieces{piece, 1, 0, uint64_t(snap[k].size())};
+    };
+    auto keep_prompt = [&](int k) { require(api->checkpoint(seqs[k], 0) == kPrompt, "checkpoint the prompt's end"); };
+    for (int k = 0; k < kSeqs; ++k) {
+      start(k, &got[k]);
+      keep_prompt(k);
+      require(api->snapshot_bytes(seqs[k], 0, 0, &snap_bytes[k]) == 0, "a snapshot's size");
+      snap[k].resize(size_t(std::max<uint64_t>(snap_bytes[k], 4096)));
+      void* piece = nullptr;
+      const flyx_host_pieces pieces = snap_pieces(k, &piece);
+      require(api->snapshot_save(seqs[k], 0, 0, &pieces, snap_bytes[k]) == kPrompt, "save the prompt end's snapshot");
+    }
+    // Checkpoint `slot`'s whole snapshot (its bytes).
+    auto snapshot_of = [&](int k, int slot) {
+      uint64_t bytes = 0;
+      require(api->snapshot_bytes(seqs[k], slot, 0, &bytes) == 0, "a checkpoint's snapshot size");
+      std::vector<uint8_t> out(static_cast<size_t>(bytes));
+      void* piece = out.data();
+      const flyx_host_pieces pieces{&piece, 1, 0, bytes};
+      require(api->snapshot_save(seqs[k], slot, 0, &pieces, bytes) >= 0, "save a checkpoint's snapshot");
+      return out;
+    };
+    int recoveries = 0;
+    for (int round = 0; round < kRounds; ++round) {
+      const std::string at = "batch " + std::to_string(round) + ": ";
+      if (round == refused) {  // its graph's launch fails: refused before any of its work is queued
+        // The first sequence's state from a pass of its own just before it, past a multiple of the alignment (the
+        // state at its position kept in checkpoint 1, to go back to after).
+        const int pos = got[0].back().second, align = int(api->prefill_align(m));
+        const int next = (pos / align + 1) * align, n = std::min(pf_prog.max_rows, next - pos + 8);
+        std::vector<int32_t> pass(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i) pass[size_t(i)] = (7 * i + 5) % d.vocab;
+        require(api->checkpoint(seqs[0], 1) == pos, "checkpoint the first sequence's position");
+        require(api->prefill(pf, seqs[0], pass.data(), n, nullptr) == 0, "a pass past a multiple of the alignment");
+        const int kept_at = api->checkpoint(seqs[0], 2);
+        require(kept_at == (align > 1 ? next : pos + n), "checkpoint() keeps the multiple the pass crossed");
+        const std::vector<uint8_t> kept_state = snapshot_of(0, 2);
+        const BatchRounds& B = *m->batch;
+        auto records = [&] {  // the batch totals, then each batch graph's last launch and its sequences' seq_no there
+          std::vector<unsigned long long> v = {(unsigned long long)B.launched, (unsigned long long)B.rows,
+                                               (unsigned long long)B.sequences};
+          for (const auto& [key, g] : B.graphs) {
+            v.push_back(g.used);
+            v.insert(v.end(), g.ran, g.ran + key.n);
+          }
+          return v;
+        };
+        const std::vector<unsigned long long> before = records();
+        const uint64_t from_graph = seqs[0]->graph_stats.from_graph;
+        const int launches = graph_launch_calls;
+        graph_launch_fail_at = graph_launch_calls + 1;
+        const int rc = api->launch_batch(plans, seqs, gens, kSeqs);
+        graph_launch_fail_at = 0;
+        require(graph_launch_calls == launches + 1 && seqs[0]->graph_stats.from_graph == from_graph,
+                "the refused batch's graph launched once, and not counted as run");
+        check(rc < 0 && std::strstr(api->last_error(), why_graph.c_str()) != nullptr,
+              at + "a batch whose graph's launch fails is refused, naming the failure");
+        for (int k = 0; k < kSeqs; ++k) {
+          const bool none = api->read(seqs[k], &r) < 0 && std::strstr(api->last_error(), "no round in flight");
+          check(none, at + "sequence " + std::to_string(k) + "'s read() finds no round in flight: the refused batch "
+                           "ran nothing and failed no member");
+        }
+        const int after_at = api->checkpoint(seqs[0], 3);
+        check(after_at == kept_at && snapshot_of(0, 3) == kept_state,
+              at + "a checkpoint after the refused batch is the one before it, at " + std::to_string(kept_at) +
+                  " (at " + std::to_string(after_at) + "; the pass ended at " + std::to_string(pos + n) + ")");
+        check(records() == before,
+              at + "the batch totals and each batch graph's launch records do not count the refused batch");
+        // Before its rounds go out alone: a restore of that checkpoint, then a round, as a restore of the one before
+        // the refused batch, then the round (the next input there the pass's).
+        const int32_t anchor = pass[size_t(std::min(kept_at - pos, n - 1))];
+        const int restored = api->restore(seqs[0], 3, anchor);
+        check(restored == kept_at, at + "a restore of it puts the first sequence at " + std::to_string(kept_at) +
+                                       " (at " + std::to_string(restored) + ")");
+        if (restored == kept_at) {
+          flyx_round_result after{}, kept{};
+          require(api->launch(rd, seqs[0], &gen) == 0 && api->read(seqs[0], &after) == 0 &&
+                      api->restore(seqs[0], 2, anchor) == kept_at && api->launch(rd, seqs[0], &gen) == 0 &&
+                      api->read(seqs[0], &kept) == 0,
+                  "a round after each restore");
+          check(after.position == kept.position && after.n_tokens == kept.n_tokens && after.n_tokens > 0 &&
+                    after.tokens[0] == kept.tokens[0],
+                at + "the round after a restore of the checkpoint after the refused batch is the one after a restore "
+                     "of the checkpoint before it");
+        }
+        require(api->restore(seqs[0], 1, got[0].back().first) == pos, "the first sequence back at its position");
+        for (int k = 0; k < kSeqs; ++k) alone(k, &got[k]);  // its rounds one at a time, as the scheduler runs them
+        continue;
+      }
+      const bool fails = std::find(failing.begin(), failing.end(), round) != failing.end();
+      const auto event_at = std::find(event_failing.begin(), event_failing.end(), round);
+      const bool event = event_at != event_failing.end();
+      const uint64_t from_graph = seqs[0]->graph_stats.from_graph;
+      // On the serial path the failing sequence's ask (its submission's, after those of the sequences before it).
+      const int ask = serial ? lost_at(round)[0] + 1 : 1;
+      launch_error_at = fails ? launch_error_calls + ask : 0;
+      ring_event_fail_at = event ? ring_event_calls + 2 : 0;
+      const int rc = api->launch_batch(plans, seqs, gens, kSeqs);
+      launch_error_at = ring_event_fail_at = 0;
+      if (!fails && !event) {
+        require(rc == 0, "launch a batch of three rounds");
+        for (int k = 0; k < kSeqs; ++k) read_pass(k, &got[k], "read a batch's round");
+        continue;
+      }
+      const std::vector<int> lost = lost_at(round), kept = kept_at(round);
+      for (int k : lost) was_lost[k] = true;
+      why = event ? why_event : why_launch;
+      require(serial || (seqs[0]->graph_stats.from_graph > from_graph) == (event || round == failing.back()),
+              "the batched path's first failing batch eager, the later ones from its graph");
+      if (rc != 0)  // refused: each round alone, as the scheduler launches them
+        for (int k = 0; k < kSeqs; ++k) api->launch(rd, seqs[k], &gen);
+      check(rc == 0, at + (event ? "a ring event's failure" : "a launch error") +
+                         " past its checks, the batch went out: launch_batch returns 0");
+      bool once = true;
+      for (int k : kept) {
+        read_pass(k, &got[k], "read another sequence's round");
+        once = in_flight(k) == 0 && once;
+      }
+      if (!kept.empty()) check(once, at + "the others' rounds went out once, each read");
+      // A failed sequence's next calls report the failure: on the batched path the first one a read(), a ready() or
+      // a launch(), one sequence each; on the serial path ready() first.  Then its prefill(), checkpoint() (each
+      // check_idle's) and logits().
+      for (size_t j = 0; j < lost.size(); ++j) {
+        const int k = lost[j], first = serial ? 1 : int(j);  // 0: read() first, 1: ready(), 2: launch()
+        const std::string of = at + "sequence " + std::to_string(k) + "'s ";
+        if (first == 1) {
+          CK(cudaStreamSynchronize(seqs[k]->st));  // its round's work done: ready() answers
+          check(reports(api->ready(seqs[k])), of + "ready() reports the failure");
+        }
+        if (first == 2) check(reports(api->launch(rd, seqs[k], &gen)), of + "launch() is refused, naming the failure");
+        check(reports(api->read(seqs[k], &r)), of + "read() reports the failure");
+        if (first != 2) check(reports(api->launch(rd, seqs[k], &gen)), of + "launch() is refused, naming the failure");
+        const std::vector<int32_t> prompt = prompt_of(k);
+        check(reports(api->prefill(pf, seqs[k], prompt.data(), kPrompt, &gen)), of + "prefill() reports the failure");
+        check(reports(api->checkpoint(seqs[k], 1)), of + "checkpoint() reports the failure");
+        check(reports(api->logits(seqs[k], 0, logits.data())), of + "logits() reports the failure");
+      }
+      const bool refused_batch = reports(api->launch_batch(plans, seqs, gens, kSeqs));
+      bool ran = false;
+      for (int k : kept) ran = in_flight(k) > 0 || ran;
+      check(refused_batch && !ran, at + "a batch with a failed sequence is refused, naming the failure" +
+                                       (kept.empty() ? "" : ", and runs nothing"));
+      for (int k : lost) {
+        const Recovery how = event ? Recovery((event_at - event_failing.begin()) % 4) : Recovery(recoveries++ % 4);
+        const std::string of = at + "sequence " + std::to_string(k) + " after " + recovery_name[how] + ": ";
+        if (how == kRestore || how == kSnapshotLoad) {  // its state at the prompt's end, its prefill's token next
+          void* piece = nullptr;
+          const flyx_host_pieces pieces = snap_pieces(k, &piece);
+          const int pos = how == kRestore ? api->restore(seqs[k], 0, got[k][0].first)
+                                          : api->snapshot_load(seqs[k], &pieces, snap_bytes[k], got[k][0].first);
+          require(pos == kPrompt, (of + "it recovers the failed sequence at the prompt's end").c_str());
+          got[k].resize(1);  // its prefill's pass, then its rounds again
+          if (how == kSnapshotLoad) keep_prompt(k);  // a load after a failure leaves no checkpoint
+        } else {
+          // A rewind to the position it read finds the state past it unknown: the sequence reset (0), as by a rewind
+          // to the start (1).
+          const int32_t pos = how == kRewindHere ? got[k].back().second : 0;
+          require(api->rewind(seqs[k], pos, 0) == int(pos == 0),
+                  (of + (how == kRewindHere ? "the failed sequence reset (0)" : "the failed sequence recovered (1)"))
+                      .c_str());
+          got[k].clear();  // its passes from the prompt on, as want[k]
+        }
+        check(seqs[k]->read_no.load() == seqs[k]->seq_no && seqs[k]->pending.empty(),
+              of + "its read_no is its seq_no (" + std::to_string(seqs[k]->read_no.load()) + " and " +
+                  std::to_string(seqs[k]->seq_no) + "), no round pending");
+        const bool reset = got[k].empty();
+        if (reset) start(k, &got[k]);
+        else alone(k, &got[k]);
+        const size_t pass = got[k].size() - 1;
+        check(got[k][pass] == want[k][pass], of + "its first read() gives the pass launched after it (position " +
+                                                 std::to_string(want[k][pass].second) + ", read " +
+                                                 std::to_string(got[k][pass].second) + ")");
+        if (reset) keep_prompt(k);  // a reset after a failure leaves no checkpoint
+        while (int(got[k].size()) < round + 2) alone(k, &got[k]);  // the rounds the others have read
+      }
+    }
+    bool same = true, others = false;  // the sequences no batch failed
+    for (int k = 0; k < kSeqs; ++k)
+      if (!was_lost[k]) {
+        same = got[k] == want[k] && same;
+        others = true;
+      }
+    if (others) check(same, "every pass of the others the one each gets alone");
+    require(failed.empty(), (std::string(path) + " path: the contract's checks that fail:" + failed).c_str());
+    for (int k = 0; k < kSeqs; ++k)
+      if (was_lost[k])
+        require(got[k] == want[k], "every pass of a failed sequence after its recovery the one it gets alone");
+    cleanup();
+  } catch (...) {
+    cleanup();
+    throw;
+  }
+}
+
+// failure_past_checks on both of launch_batch's paths: the tiny MoE model's experts on the device, rounds one after
+// the other; the tiny dense model's (its attention, gated delta net and MLP layers), together.
+void batch_failure_past_checks() {
+  const TinyMoe moe;
+  failure_past_checks("serial", moe.d, moe.pf_prog, moe.rd_prog, "head_cert=0,blocks=packed,expert_profile=0", true);
+  const TinyDense dense;
+  failure_past_checks("batched", dense.d, dense.pf_prog, dense.rd_prog, "head_cert=0", false);
+}
+
+// A serial batch whose first member's submission fails before its round went out (its round's graph launch refused:
+// round_graph_launch, injected, nothing of the round queued) is refused (launch_serial_batch): launch_batch returns the
+// error and no round goes out (each member's read() finds none in flight).  The first member is as it was (submit_round
+// sets what checkpoint() keeps only once a round went out): its state just before the batch from a pass past a
+// multiple of prefill_align() (the tiny MoE model with a gated delta net, whose chunked prefill keeps the state there),
+// a checkpoint right after the refusal is the one checkpoint() kept before it (that multiple where the alignment is
+// more than 1, not the pass's end; the same bytes), and a restore of it gives the round a restore of the checkpoint
+// before the refusal gives.  Each member's round then goes out alone (the scheduler's way with a refused batch), the
+// one it gets without the refused batch.  The checks are made, every one that fails named, before the test fails.
+void serial_refused_checkpoint() {
+  constexpr int kPrompt = 32, kCtx = 128, kRounds = 8;
+  const TinyMoeGdn t;
+  const flyx_backend_api* api = flyx_backend_get_api();
+  std::string failed;  // the checks that do not hold
+  auto check = [&](bool ok, const std::string& what) {
+    if (ok) return;
+    std::printf("  FAIL serial_refused_checkpoint: %s\n", what.c_str());
+    failed += "\n  " + what;
+  };
+  flyx_open_options opts{};
+  opts.options = "head_cert=0,blocks=packed,expert_profile=0";
+  flyx_bmodel* m = nullptr;
+  require(api->open(&t.d, &opts, &m) == 0 && m != nullptr, "open the tiny MoE model with a gated delta net");
+  flyx_plan *pf = nullptr, *rd = nullptr;
+  flyx_seq* seqs[2] = {};
+  auto cleanup = [&]() {
+    for (flyx_seq* s : seqs)
+      if (s) api->seq_free(s);
+    if (rd) api->plan_free(rd);
+    if (pf) api->plan_free(pf);
+    api->close(m);
+  };
+  try {
+    require(!m->batch || serial_batch_model(m), "the model's batches take the serial path");
+    require(api->lower(m, &t.pf_prog, &pf) == 0 && api->lower(m, &t.rd_prog, &rd) == 0,
+            "lower prefill and round plans");
+    for (flyx_seq*& s : seqs) require(api->seq_new(m, kCtx, &s) == 0 && s != nullptr, "allocate a sequence");
+    flyx_gen_params gen{};
+    gen.top_p = 1.f;
+    gen.limit = kCtx;
+    flyx_round_result r{};
+    auto same = [](const flyx_round_result& a, const flyx_round_result& b) {
+      return a.position == b.position && a.n_tokens == b.n_tokens && a.n_tokens > 0 && a.tokens[0] == b.tokens[0];
+    };
+    auto alone = [&](int k, flyx_round_result* out, const char* what) {
+      require(api->launch(rd, seqs[k], &gen) == 0 && api->read(seqs[k], out) == 0 && out->n_tokens > 0, what);
+    };
+    // A checkpoint's whole snapshot (its bytes).
+    auto snapshot_of = [&](int k, int slot) {
+      uint64_t bytes = 0;
+      require(api->snapshot_bytes(seqs[k], slot, 0, &bytes) == 0, "a checkpoint's snapshot size");
+      std::vector<uint8_t> out(static_cast<size_t>(bytes));
+      void* piece = out.data();
+      const flyx_host_pieces pieces{&piece, 1, 0, bytes};
+      require(api->snapshot_save(seqs[k], slot, 0, &pieces, bytes) >= 0, "save a checkpoint's snapshot");
+      return out;
+    };
+    // Each sequence's prompt and its rounds alone (graphs captured): the first's position past a multiple of 32.
+    flyx_round_result last[2]{};  // each sequence's last round
+    for (int k = 0; k < 2; ++k) {
+      std::vector<int32_t> prompt(kPrompt);
+      for (int i = 0; i < kPrompt; ++i) prompt[size_t(i)] = (i * (5 + 6 * k) + 3 + 4 * k) % t.d.vocab;
+      require(api->prefill(pf, seqs[k], prompt.data(), kPrompt, &gen) == 0 && api->read(seqs[k], &r) == 0,
+              "prefill a prompt and read its token");
+      for (int round = 0; round < kRounds; ++round) alone(k, &last[k], "a round alone");
+    }
+    auto next_input = [](const flyx_round_result& x) { return x.tokens[x.n_tokens - 1]; };
+    // The first sequence's position in checkpoint 1, then a pass past a multiple of the alignment, whose state there
+    // checkpoint() keeps (checkpoint 2); each sequence's next round, the ones the refused batch's are held to: the
+    // first's from that state, the second's from its position (checkpoint 1), each restored after.
+    const int at = api->checkpoint(seqs[0], 1), align = int(api->prefill_align(m));
+    require(at == last[0].position && (align == 1 || at % align != 0),
+            "checkpoint the first sequence's position, past a multiple of the alignment");
+    const int next = (at / align + 1) * align, n = std::min(t.pf_prog.max_rows, next - at + 8);
+    std::vector<int32_t> pass(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) pass[size_t(i)] = (7 * i + 5) % t.d.vocab;
+    require(api->prefill(pf, seqs[0], pass.data(), n, nullptr) == 0, "a pass past a multiple of the alignment");
+    const int kept_at = api->checkpoint(seqs[0], 2);
+    require(kept_at == (align > 1 ? next : at + n), "checkpoint() keeps the multiple the pass crossed");
+    const std::vector<uint8_t> kept_state = snapshot_of(0, 2);
+    const int32_t anchor = pass[size_t(std::min(kept_at - at, n - 1))];  // the next input there: the pass's
+    flyx_round_result want_kept{}, want_second{};
+    require(api->restore(seqs[0], 2, anchor) == kept_at, "restore the state the pass kept");
+    alone(0, &want_kept, "the first sequence's round from the state the pass kept");
+    require(api->checkpoint(seqs[1], 1) == last[1].position, "checkpoint the second sequence's position");
+    alone(1, &want_second, "the second sequence's next round");
+    require(api->restore(seqs[1], 1, next_input(last[1])) == last[1].position, "the second sequence back where it was");
+    // The pass again from the first sequence's position: its state just before the batch a pass's past the multiple.
+    require(api->restore(seqs[0], 1, next_input(last[0])) == at &&
+                api->prefill(pf, seqs[0], pass.data(), n, nullptr) == 0,
+            "the first sequence's pass again from its position");
+    flyx_plan* const plans[] = {rd, rd};
+    const flyx_gen_params* const gens[] = {&gen, &gen};
+    const std::string why = cudaGetErrorString(kRoundGraphError);
+    round_graph_fail_on = seqs[0]->st;
+    const int rc = api->launch_batch(plans, seqs, gens, 2);
+    const bool refused = round_graph_fail_on == nullptr;
+    round_graph_fail_on = nullptr;
+    require(refused, "the first member's round graph launch is refused");
+    check(rc < 0 && std::strstr(api->last_error(), why.c_str()) != nullptr,
+          "the batch is refused, naming the failure (" + std::to_string(rc) + ")");
+    for (int k = 0; k < 2; ++k)
+      check(api->read(seqs[k], &r) < 0 && std::strstr(api->last_error(), "no round in flight") != nullptr,
+            "sequence " + std::to_string(k) + "'s read() finds no round in flight: no round of the batch went out");
+    const int after_at = api->checkpoint(seqs[0], 3);
+    check(after_at == kept_at && snapshot_of(0, 3) == kept_state,
+          "a checkpoint right after the refused batch is the one before it, at " + std::to_string(kept_at) + " (at " +
+              std::to_string(after_at) + "; the pass ended at " + std::to_string(at + n) + ")");
+    const int restored = api->restore(seqs[0], 3, anchor);
+    check(restored == kept_at, "a restore of it puts the first sequence at " + std::to_string(kept_at) + " (at " +
+                                   std::to_string(restored) + ")");
+    if (restored == kept_at) {
+      flyx_round_result got{};
+      alone(0, &got, "the first sequence's round after the restore");
+      check(same(got, want_kept), "the round after a restore of the checkpoint after the refusal is the one after a "
+                                  "restore of the checkpoint before it (position " + std::to_string(got.position) +
+                                      ", " + std::to_string(want_kept.position) + " without the refusal)");
+    }
+    flyx_round_result second{};
+    alone(1, &second, "the second sequence's round alone after the refused batch");
+    check(same(second, want_second), "the second member's round alone after the refused batch is the one it gets "
+                                     "without it");
+    require(failed.empty(), ("serial_refused_checkpoint: the checks that fail:" + failed).c_str());
+    cleanup();
+  } catch (...) {
+    cleanup();
+    throw;
+  }
+}
+
 // The host-page probe (expert_pages_supported) refused by the driver: a model whose experts all stay on the device
 // never probes, and one with cold experts plans the CPU path with the refusal as its reason; neither load fails.
 // Before, the probe's exception failed every CUDA load ("out of host memory: 2 MiB of experts"), dense ones too, and
@@ -1797,7 +3054,8 @@ int probe_retry_main() {
 // A prefill slab whose zeroing the device refuses gives back what it took: its pieces' mappings and its reserved
 // addresses, beside the handles the slab releases.  Before, the throw skipped the unmapping, so every piece stayed
 // mapped (the device keeps a released handle's memory while it is mapped) and the range reserved: each retry took
-// another slab's memory.
+// another slab's memory.  Measured by the device's free memory, the whole GPU's, which the other GPU tests' allocations
+// move: a process of its own that runs alone (cuda_loader_device_memory, RUN_SERIAL).
 void prefill_slab_zero_refused() {
   if (!vmm_supported()) {
     std::printf("  skip prefill slab zeroing: the driver maps no memory\n");
@@ -2452,49 +3710,148 @@ void graph_room_hosted() {
           "sm_8x round-graph room exceeds 2 MiB where sm_90+ stays below it");
 }
 
-// estimate_load() wide_rows sizing for NVFP4 models: explicit free_vram honors the 24 GB post-weight threshold across
-// 16/24/32/80 GB budgets, and free_vram == 0 (unknown) mirrors open_model()'s live GPU memory minus weights.
+// estimate_load() wide_rows sizing (settle_rows on its shape model, each stack held as lin_stack holds it, in the form
+// of most of its weights): explicit free_vram honors the 24 GB post-weight threshold across 16/24/32/80 GB budgets
+// where every projection is NVFP4 (an NVFP4 MLP, NVFP4 q beside Q8_0 k and v held as NVFP4, an NVFP4 MLP beside
+// hyper-connections) under any table, and where every projection is NVFP4 or bf16 (a bf16 MLP, bf16 q beside Q8_0 k
+// and v held as bf16) only under a table that says wide_bf16 (the RTX PRO 6000 Server Edition's alone): the device's
+// own, and none (tuning=defaults); 16 rows at every budget where a stack is held as packed blocks (Q8_0 q beside bf16
+// k and v) and where bf16 GEMMs run beside hyper-connections (parts3_model); free_vram == 0 (unknown) mirrors
+// open_model()'s live GPU memory minus weights.
 void estimate_load_wide_rows() {
-  constexpr int H = 2048, I = 8192, V = 1024;
-  const flyx_tensor_view nvfp4{"nvfp4", FLYX_DT_NVFP4, 2, {H, H}, nullptr, size_t(H) * (H / 2), nullptr, 0, nullptr};
-  const flyx_tensor_view scale{"scale", FLYX_DT_U8, 2, {H, H / 16}, nullptr, size_t(H) * (H / 16), nullptr, 0, nullptr};
-  const flyx_weight weights[] = {{&nvfp4, &scale, nullptr, 0, 0}};
-  flyx_block blocks[1]{};
-  blocks[0].kind = FLYX_BLOCK_MLP;
-  blocks[0].mlp.hidden = H;
-  blocks[0].mlp.inter = I;
-  blocks[0].mlp.gate = blocks[0].mlp.up = blocks[0].mlp.down = 0;
-  flyx_model_desc desc{};
-  desc.hidden = H;
-  desc.vocab = V;
-  desc.weights = weights;
-  desc.n_weights = 1;
-  desc.blocks = blocks;
-  desc.n_blocks = 1;
+  require(gemm_tuning_wide_bf16(gemm_tuning_named("rtxpro6000")) &&
+              !gemm_tuning_wide_bf16(gemm_tuning_named("rtxpro6000ws")) &&
+              !gemm_tuning_wide_bf16(gemm_tuning_named("h100sxm")) && !gemm_tuning_wide_bf16(-1),
+          "wide_bf16: the RTX PRO 6000 Server Edition's table alone (not the Workstation Edition's, which inherits "
+          "it)");
+  BackendOptions own;
+  std::string own_why;
+  require(resolve_tuning(&own, &own_why), ("the device's own table: " + own_why).c_str());
+  const bool own_wide = gemm_tuning_wide_bf16(own.kernels.tuning);
+  constexpr int H = 2048, I = 8192, V = 1024, kKv = 2, kHd = 128;  // attention: 16 heads of 128 over 2 KV heads
+  // Weights 0..5: an NVFP4, a bf16 and a Q8_0 [H, H] (q, o and the MLPs'), then the same three of k and v's [256, H];
+  // the NVFP4 ones with their scales.
+  const int64_t rows[] = {H, H, H, kKv * kHd, kKv * kHd, kKv * kHd};
+  const int dtypes[] = {FLYX_DT_NVFP4, FLYX_DT_BF16, FLYX_DT_GGML_Q8_0};
+  std::vector<flyx_tensor_view> views;
+  for (int i = 0; i < 6; ++i) {
+    const int dtype = dtypes[i % 3];
+    const uint64_t n = uint64_t(rows[i]) * H;
+    views.push_back({"matrix", dtype, 2, {rows[i], H}, nullptr,
+                     size_t(dtype == FLYX_DT_NVFP4 ? n / 2 : dtype == FLYX_DT_BF16 ? 2 * n : n / 32 * 34), nullptr, 0,
+                     nullptr});
+  }
+  for (const int64_t r : {int64_t(H), int64_t(kKv * kHd)})
+    views.push_back({"scale", FLYX_DT_U8, 2, {r, H / 16}, nullptr, size_t(r) * (H / 16), nullptr, 0, nullptr});
+  std::vector<flyx_weight> weights(6);
+  for (size_t i = 0; i < weights.size(); ++i) weights[i].t = &views[i];
+  weights[0].scale = &views[6];
+  weights[3].scale = &views[7];
+  constexpr int kFp4 = 0, kBf16 = 1, kQ8 = 2, kKvOf = 3;  // kKvOf + one of them: k and v's
+  auto mlp = [&](int w) {
+    flyx_block b{};
+    b.kind = FLYX_BLOCK_MLP;
+    b.mlp.hidden = H;
+    b.mlp.inter = I;
+    b.mlp.norm.w = -1;
+    b.mlp.gate = b.mlp.up = b.mlp.down = w;
+    return b;
+  };
+  auto attn = [&](int q, int kv, int o) {
+    flyx_block b{};
+    b.kind = FLYX_BLOCK_ATTN;
+    b.attn.hidden = H;
+    b.attn.n_heads = H / kHd;
+    b.attn.n_kv = kKv;
+    b.attn.head_dim = b.attn.rot_dim = kHd;
+    b.attn.norm.w = b.attn.q_norm.w = b.attn.k_norm.w = -1;
+    b.attn.q = q;
+    b.attn.k = b.attn.v = kKvOf + kv;
+    b.attn.o = o;
+    b.attn.kv = 0;
+    return b;
+  };
+  flyx_state kv{};
+  kv.kind = FLYX_STATE_KV;
+  kv.layers = 1;
+  kv.n_kv = kKv;
+  kv.head_dim = kHd;
+  auto desc_of = [&](const std::vector<flyx_block>& blocks) {
+    flyx_model_desc d{};
+    d.hidden = H;
+    d.vocab = V;
+    d.weights = weights.data();
+    d.n_weights = int32_t(weights.size());
+    d.states = &kv;
+    d.n_states = 1;
+    d.blocks = blocks.data();
+    d.n_blocks = int32_t(blocks.size());
+    return d;
+  };
+  constexpr uint64_t k24GB = uint64_t(24) * 1000000000;
+  // What a stack reads once at 17..64 rows: every projection NVFP4, NVFP4 or bf16, or neither.
+  enum class Once { kFp4, kBf16, kNone };
+  // The estimate's rows under wide=auto at every budget, with the device's own table and with none: the wide=1
+  // estimate's session where 24 GB stay free past the weights and the stack reads every projection once as NVFP4, or
+  // as NVFP4 or bf16 under a table that says wide_bf16; else wide=0's (each under the same table).  Returns the
+  // device's own table's wide=0 and wide=1 estimates.
+  auto check_rows = [&](const flyx_model_desc& desc, Once once, const std::string& what) {
+    std::pair<flyx_load_estimate, flyx_load_estimate> own_rows{};
+    for (const bool table : {true, false}) {
+      const std::string tuning = table ? "" : "tuning=defaults";
+      const std::string under = what + (table ? " (the device's own table)" : " (no table)");
+      const std::string narrow_opts = "wide=0" + (table ? "" : "," + tuning);
+      const std::string wide_opts = "wide=1" + (table ? "" : "," + tuning);
+      flyx_open_options opts{};
+      opts.max_ctx = 4096;
+      opts.options = narrow_opts.c_str();
+      flyx_load_estimate narrow{};
+      require(estimate_load(&desc, &opts, 0, 0, &narrow) == 0 && narrow.session_bytes > 0,
+              (under + ": wide=0 estimate sizes narrow session").c_str());
+      opts.options = wide_opts.c_str();
+      flyx_load_estimate wide{};
+      require(estimate_load(&desc, &opts, 0, 0, &wide) == 0 && wide.session_bytes > narrow.session_bytes,
+              (under + ": wide=1 estimate sizes wider session than wide=0").c_str());
+      if (table) own_rows = {narrow, wide};
+      opts.options = tuning.c_str();
+      for (uint64_t tight : {uint64_t(1), uint64_t(16) * 1000000000, k24GB}) {
+        flyx_load_estimate est{};
+        require(estimate_load(&desc, &opts, tight, tight, &est) == 0 && est.session_bytes == narrow.session_bytes,
+                (under + ": explicit free_vram leaving < 24 GB after weights picks narrow wide_rows").c_str());
+      }
+      const bool takes = once == Once::kFp4 || (once == Once::kBf16 && table && own_wide);
+      for (uint64_t roomy : {k24GB + narrow.weights_bytes, uint64_t(32) * 1000000000, uint64_t(80) * 1000000000}) {
+        flyx_load_estimate est{};
+        require(estimate_load(&desc, &opts, roomy, roomy, &est) == 0 &&
+                    est.session_bytes == (takes ? wide : narrow).session_bytes,
+                (under + (takes ? ": explicit free_vram leaving >= 24 GB after weights picks wide wide_rows"
+                                : ": explicit free_vram leaving >= 24 GB after weights keeps narrow wide_rows"))
+                    .c_str());
+      }
+    }
+    return own_rows;
+  };
+  const std::vector<flyx_block> nvfp4_mlp = {mlp(kFp4)};
+  const flyx_model_desc desc = desc_of(nvfp4_mlp);
+  const auto [narrow, wide] = check_rows(desc, Once::kFp4, "NVFP4 MLP");
+  check_rows(desc_of({mlp(kBf16)}), Once::kBf16, "bf16 MLP");
+  check_rows(desc_of({attn(kFp4, kQ8, kFp4)}), Once::kFp4, "NVFP4 q beside Q8_0 k and v (held as NVFP4)");
+  check_rows(desc_of({attn(kBf16, kQ8, kBf16)}), Once::kBf16, "bf16 q beside Q8_0 k and v (held as bf16)");
+  check_rows(desc_of({attn(kQ8, kBf16, kBf16)}), Once::kNone, "Q8_0 q beside bf16 k and v (held as packed blocks)");
+  // A model with hyper-connections runs its bf16 GEMMs of 1..16 rows on three parts, 16 rows at a time
+  // (parts3_model): no wide rows beside them under wide=auto; its NVFP4 GEMMs read their weights once.
+  flyx_block hc{};
+  hc.kind = FLYX_BLOCK_HC;
+  hc.hc.phase = FLYX_HC_EXPAND;
+  hc.hc.hidden = H;
+  hc.hc.streams = 4;
+  hc.hc.down = hc.hc.up = hc.hc.inject = hc.hc.norm.w = -1;
+  check_rows(desc_of({hc, mlp(kBf16)}), Once::kNone, "bf16 MLP beside hyper-connections");
+  check_rows(desc_of({hc, mlp(kFp4)}), Once::kFp4, "NVFP4 MLP beside hyper-connections");
 
   flyx_open_options opts{};
   opts.max_ctx = 4096;
-  opts.options = "wide=0";
-  flyx_load_estimate narrow{};
-  require(estimate_load(&desc, &opts, 0, 0, &narrow) == 0 && narrow.session_bytes > 0,
-          "NVFP4 wide=0 estimate sizes narrow session");
-  opts.options = "wide=1";
-  flyx_load_estimate wide{};
-  require(estimate_load(&desc, &opts, 0, 0, &wide) == 0 && wide.session_bytes > narrow.session_bytes,
-          "NVFP4 wide=1 estimate sizes wider session than wide=0");
-
   opts.options = "";
-  constexpr uint64_t k24GB = uint64_t(24) * 1000000000;
-  for (uint64_t tight : {uint64_t(1), uint64_t(16) * 1000000000, k24GB}) {
-    flyx_load_estimate est{};
-    require(estimate_load(&desc, &opts, tight, tight, &est) == 0 && est.session_bytes == narrow.session_bytes,
-            "explicit free_vram leaving < 24 GB after weights picks narrow wide_rows");
-  }
-  for (uint64_t roomy : {k24GB + narrow.weights_bytes, uint64_t(32) * 1000000000, uint64_t(80) * 1000000000}) {
-    flyx_load_estimate est{};
-    require(estimate_load(&desc, &opts, roomy, roomy, &est) == 0 && est.session_bytes == wide.session_bytes,
-            "explicit free_vram leaving >= 24 GB after weights picks wide wide_rows");
-  }
   size_t live_free = 0, live_total = 0;
   const bool have_live = gpu_memory(&live_free, &live_total);
   const bool live_roomy = have_live && live_free - std::min<uint64_t>(live_free, narrow.weights_bytes) >= k24GB;
@@ -2502,6 +3859,385 @@ void estimate_load_wide_rows() {
   require(estimate_load(&desc, &opts, 0, 0, &unknown) == 0 &&
               unknown.session_bytes == (live_roomy ? wide.session_bytes : narrow.session_bytes),
           "free_vram == 0 mirrors live GPU free memory minus weights for wide_rows");
+  // free_vram 0 and the device's free memory unread: no room past the weights (16 rows), the device asked once.
+  memory_calls = 0;
+  memory_fail_at = 1;
+  flyx_load_estimate unread{};
+  const int rc = estimate_load(&desc, &opts, 0, 0, &unread);
+  const int asked = memory_calls;
+  memory_fail_at = 0;
+  require(rc == 0 && asked == 1 && unread.session_bytes == narrow.session_bytes,
+          ("free_vram == 0 and the device's free memory unread: no room past the weights, the device asked once (" +
+           std::to_string(asked) + " times)").c_str());
+}
+
+// A wide batch's head (batch_logits_bytes: wide_rows x vocab floats, alloc_batch's at open) in the estimate's weights,
+// beside a vision encoder's block (its session sized as the text model's) and beside the blocks no session is sized
+// with (an adapter, DV and its canvas layers: their sessions and prefill buffers left to min_runtime_bytes,
+// session_bytes 0): wide=1's 64 rows against wide=0's 16 (no head), DV's widest round's rows (its tree's drafts and the
+// anchor) under wide=auto with no room past the weights, the default options' without options; and the open of the
+// model with an adapter holds the head its estimate counts.
+void batch_head_estimates() {
+  constexpr int H = 128, I = 256, V = 512, kRank = 8, kTree = 31;
+  const std::vector<uint16_t> table(size_t(V) * H, 0), proj(size_t(I) * H, 0), lora_a(size_t(kRank) * I, 0),
+      lora_b(size_t(H) * kRank, 0);
+  const std::vector<float> norm(H, 1.f), merge(size_t(3) * 64, 0.f);
+  // Weights 0..8: the embedding, the MLP's norm, gate, up and down, the head, down's adapter (a, b), a vision merge.
+  std::vector<flyx_tensor_view> views;
+  auto view = [&](const char* name, int dtype, int64_t rows, int64_t cols, const void* data, size_t bytes) {
+    flyx_tensor_view v{};
+    v.name = name;
+    v.dtype = dtype;
+    v.ndim = cols ? 2 : 1;
+    v.shape[0] = rows;
+    v.shape[1] = cols;
+    v.data = data;
+    v.nbytes = bytes;
+    views.push_back(v);
+  };
+  view("embed", FLYX_DT_BF16, V, H, table.data(), table.size() * 2);
+  view("norm", FLYX_DT_F32, H, 0, norm.data(), norm.size() * 4);
+  view("gate", FLYX_DT_BF16, I, H, proj.data(), proj.size() * 2);
+  view("up", FLYX_DT_BF16, I, H, proj.data(), proj.size() * 2);
+  view("down", FLYX_DT_BF16, H, I, proj.data(), proj.size() * 2);
+  view("head", FLYX_DT_BF16, V, H, table.data(), table.size() * 2);
+  view("down.lora_a", FLYX_DT_BF16, kRank, I, lora_a.data(), lora_a.size() * 2);
+  view("down.lora_b", FLYX_DT_BF16, H, kRank, lora_b.data(), lora_b.size() * 2);
+  view("vision.merge", FLYX_DT_F32, 3, 64, merge.data(), merge.size() * 4);
+  std::vector<flyx_weight> weights(views.size());
+  for (size_t i = 0; i < views.size(); ++i) weights[i].t = &views[i];
+  // The target: its embedding, an MLP layer and its head; then the variants' blocks.
+  std::vector<flyx_block> target(3);
+  target[0].kind = FLYX_BLOCK_EMBED;
+  target[0].embed = {H, V, 0, 0, {-1, 0, 0.0, 1e-6}};
+  target[1].kind = FLYX_BLOCK_MLP;
+  target[1].mlp.hidden = H;
+  target[1].mlp.inter = I;
+  target[1].mlp.norm = {1, 0, 0.0, 1e-6};
+  target[1].mlp.gate = 2;
+  target[1].mlp.up = 3;
+  target[1].mlp.down = 4;
+  for (flyx_lora& l : target[1].mlp.lora) l = {-1, -1, 0, 0.f};
+  target[2].kind = FLYX_BLOCK_HEAD;
+  target[2].head = {H, V, {1, 0, 0.0, 1e-6}, 5, V, 0.f, 0};
+  std::vector<flyx_block> adapted = target, dv = target, vision = target;
+  adapted[1].mlp.lora[2] = {6, 7, kRank, 1.f};  // on down
+  flyx_block drafter{}, layer{};
+  drafter.kind = FLYX_BLOCK_DV;
+  drafter.dv.hidden = H;
+  drafter.dv.tree_width = kTree;
+  drafter.dv.embed = 0;
+  drafter.dv.head = 2;
+  drafter.dv.first_layer = 4;
+  drafter.dv.layers = 1;
+  drafter.dv.norm.w = drafter.dv.mask_emb = drafter.dv.res_in = drafter.dv.res_out = -1;
+  drafter.dv.sel_a = drafter.dv.sel_h = drafter.dv.sel_b = drafter.dv.sel_alpha = drafter.dv.canvas = -1;
+  layer.kind = FLYX_BLOCK_DV_LAYER;
+  layer.dv_layer.attn = layer.dv_layer.mlp = 1;
+  layer.dv_layer.norm.w = layer.dv_layer.post_norm.w = -1;
+  for (flyx_lora& l : layer.dv_layer.lora) l = {-1, -1, 0, 0.f};
+  dv.push_back(drafter);
+  dv.push_back(layer);
+  flyx_block merge_block{};
+  merge_block.kind = FLYX_BLOCK_VISION_MERGE;
+  merge_block.vision_merge.fc1 = 8;
+  merge_block.vision_merge.fc2 = merge_block.vision_merge.fc1_b = merge_block.vision_merge.fc2_b = -1;
+  merge_block.vision_merge.norm.w = merge_block.vision_merge.norm.b = -1;
+  vision.push_back(merge_block);
+  auto desc_of = [&](const std::vector<flyx_block>& blocks) {
+    flyx_model_desc d{};
+    d.hidden = H;
+    d.vocab = V;
+    d.weights = weights.data();
+    d.n_weights = int32_t(weights.size());
+    d.blocks = blocks.data();
+    d.n_blocks = int32_t(blocks.size());
+    return d;
+  };
+  constexpr uint64_t kRoomy = uint64_t(80) * 1000000000;
+  auto estimate = [&](const flyx_model_desc& d, const char* options, uint64_t free, const std::string& what) {
+    flyx_open_options opts{};
+    opts.max_ctx = 256;
+    opts.options = options;
+    opts.vision_device = FLYX_VISION_DEV_GPU;
+    flyx_load_estimate e{};
+    require(estimate_load(&d, &opts, free, free, &e) == 0, ("estimate " + what).c_str());
+    return e;
+  };
+  const uint64_t wide_head = uint64_t(FLYX_MAX_WIDE_ROWS) * V * sizeof(float);
+  const struct {
+    const char* what;
+    const std::vector<flyx_block>* blocks;
+    bool sized;
+  } models[] = {{"a model whose sessions it sizes", &target, true},
+                {"an MLP layer with an adapter", &adapted, false},
+                {"DV and its canvas layer", &dv, false},
+                {"a vision encoder's block", &vision, true}};
+  for (const auto& model : models) {
+    const flyx_model_desc d = desc_of(*model.blocks);
+    const flyx_load_estimate wide = estimate(d, "wide=1", kRoomy, model.what);
+    const flyx_load_estimate narrow = estimate(d, "wide=0", kRoomy, model.what);
+    require(wide.weights_bytes == narrow.weights_bytes + wide_head,
+            (std::string(model.what) + ": the estimate's weights hold a wide batch's head, 64 rows (" +
+             std::to_string(wide.weights_bytes) + " bytes against " + std::to_string(narrow.weights_bytes) +
+             " at 16 rows)")
+                .c_str());
+    require(model.sized ? wide.session_bytes > 0 && narrow.session_bytes > 0
+                        : wide.session_bytes == 0 && wide.prefill_row_bytes == 0 && narrow.session_bytes == 0,
+            (std::string(model.what) + (model.sized ? ": a session sized" : ": no session sized beside it")).c_str());
+  }
+  // wide=auto with no room past the weights (free memory 1 byte): no wide rows, but a model that holds DV has its
+  // widest round's (its tree's 31 drafts and the anchor: 32).
+  const flyx_model_desc with_dv = desc_of(dv), plain = desc_of(target);
+  require(estimate(with_dv, "", 1, "DV, no room").weights_bytes ==
+                  estimate(with_dv, "wide=0", 1, "DV at wide=0, no room").weights_bytes +
+                      uint64_t(kTree + 1) * V * sizeof(float) &&
+              estimate(plain, "", 1, "no room").weights_bytes == estimate(plain, "wide=0", 1, "wide=0").weights_bytes,
+          "wide=auto without room: the head of DV's widest round's 32 rows, none without DV");
+  // No options: the defaults' (wide=auto: bf16 projections and room, 64 rows).
+  flyx_load_estimate none{};
+  require(estimate_load(&plain, nullptr, kRoomy, kRoomy, &none) == 0 &&
+              none.weights_bytes == estimate(plain, "", kRoomy, "the defaults").weights_bytes &&
+              none.weights_bytes == estimate(plain, "wide=0", kRoomy, "wide=0").weights_bytes + wide_head,
+          "an estimate without options holds the defaults' head");
+  // The open holds the head the estimate counts.
+  const flyx_model_desc with_adapter = desc_of(adapted);
+  flyx_open_options opts{};
+  opts.max_ctx = 256;
+  opts.options = "wide=1";
+  const flyx_backend_api* api = flyx_backend_get_api();
+  flyx_bmodel* m = nullptr;
+  require(api->open(&with_adapter, &opts, &m) == 0 && m, "open the model with an adapter");
+  const bool held = m->batch && m->batch->logits && batch_logits_bytes(m) == wide_head;
+  api->close(m);
+  require(held, "the open of the model with an adapter holds the batch's head of 64 rows");
+  // The open with the device's free memory unread: no room past the weights, no wide rows nor a batch's head, the
+  // device asked once.
+  opts.options = "";
+  memory_calls = 0;
+  memory_fail_at = 1;
+  m = nullptr;
+  const int opened = api->open(&plain, &opts, &m);
+  const int asked = memory_calls;
+  memory_fail_at = 0;
+  require(opened == 0 && m, "open the model, the device's free memory unread");
+  const bool narrow = m->wide_rows == FLYX_MAX_ROWS && !(m->batch && m->batch->logits);
+  api->close(m);
+  require(narrow && asked == 1,
+          ("the open with the device's free memory unread: 16 rows and no batch head, the device asked once (" +
+           std::to_string(asked) + " times)").c_str());
+}
+
+// A model of an attention and an MLP layer between an embedding and a head, with an MTP drafter of an attention and
+// an MLP layer of its own (bf16 weights of zeros, float32 norms of ones): blocks 0 EMBED, 1 ATTN (K/V state 0), 2 MLP,
+// 3 HEAD, 4 the MTP layer's ATTN (the drafter's K/V state 1), 5 its MLP, 6 MTP (the hidden ring, state 2).
+struct TinyMtp {
+  static constexpr int H = 128, I = 256, V = 2048, kHeads = 2, kKv = 1, kHd = 64;
+  std::vector<uint16_t> table = std::vector<uint16_t>(size_t(V) * H, 0);
+  std::vector<uint16_t> proj = std::vector<uint16_t>(size_t(I) * H, 0);  // every other matrix's (I x H at most)
+  std::vector<float> ones = std::vector<float>(H, 1.f);
+  std::vector<flyx_tensor_view> views;
+  std::vector<flyx_weight> weights;
+  flyx_state states[3]{};
+  flyx_block blocks[7]{};
+  flyx_model_desc d{};
+
+  TinyMtp() {
+    auto view = [&](int dtype, int64_t rows, int64_t cols, const void* data, size_t bytes) {
+      flyx_tensor_view v{};
+      v.name = "w";
+      v.dtype = dtype;
+      v.ndim = cols ? 2 : 1;
+      v.shape[0] = rows;
+      v.shape[1] = cols;
+      v.data = data;
+      v.nbytes = bytes;
+      views.push_back(v);
+      return int(views.size() - 1);
+    };
+    auto matrix = [&](int64_t rows, int64_t cols) {
+      return view(FLYX_DT_BF16, rows, cols, rows == V ? table.data() : proj.data(), size_t(rows * cols) * 2);
+    };
+    const int embed = matrix(V, H), norm = view(FLYX_DT_F32, H, 0, ones.data(), ones.size() * 4);
+    auto attn = [&](int b, int kv) {
+      blocks[b].kind = FLYX_BLOCK_ATTN;
+      flyx_attn_block& a = blocks[b].attn;
+      a.hidden = H;
+      a.n_heads = kHeads;
+      a.n_kv = kKv;
+      a.head_dim = a.rot_dim = kHd;
+      a.theta = 10000.0;
+      a.norm = {norm, 0, 0.0, 1e-6};
+      a.q_norm.w = a.k_norm.w = -1;
+      a.q = matrix(kHeads * kHd, H);
+      a.k = matrix(kKv * kHd, H);
+      a.v = matrix(kKv * kHd, H);
+      a.o = matrix(H, kHeads * kHd);
+      a.kv = kv;
+      for (flyx_lora& l : a.lora) l = {-1, -1, 0, 0.f};
+    };
+    auto mlp = [&](int b) {
+      blocks[b].kind = FLYX_BLOCK_MLP;
+      flyx_mlp_block& f = blocks[b].mlp;
+      f.hidden = H;
+      f.inter = I;
+      f.norm = {norm, 0, 0.0, 1e-6};
+      f.gate = matrix(I, H);
+      f.up = matrix(I, H);
+      f.down = matrix(H, I);
+      for (flyx_lora& l : f.lora) l = {-1, -1, 0, 0.f};
+    };
+    blocks[0].kind = FLYX_BLOCK_EMBED;
+    blocks[0].embed = {H, V, embed, 0, {-1, 0, 0.0, 1e-6}};
+    attn(1, 0);
+    mlp(2);
+    blocks[3].kind = FLYX_BLOCK_HEAD;
+    blocks[3].head = {H, V, {norm, 0, 0.0, 1e-6}, matrix(V, H), V, 0.f, 0};
+    attn(4, 1);
+    mlp(5);
+    blocks[6].kind = FLYX_BLOCK_MTP;
+    flyx_mtp_block& x = blocks[6].mtp;
+    x.embed = 0;
+    x.head = 3;
+    x.attn = 4;
+    x.mlp = 5;
+    x.norm_emb = x.norm_hidden = x.norm = {norm, 0, 0.0, 1e-6};
+    x.fc = matrix(H, 2 * H);
+    x.ring = 2;
+    weights.resize(views.size());
+    for (size_t i = 0; i < views.size(); ++i) weights[i].t = &views[i];
+    for (int k = 0; k < 2; ++k) {
+      states[k].kind = FLYX_STATE_KV;
+      states[k].layers = 1;
+      states[k].n_kv = kKv;
+      states[k].head_dim = kHd;
+    }
+    states[1].draft = 1;
+    states[2].kind = FLYX_STATE_RING;
+    states[2].width = H;
+    d.hidden = H;
+    d.vocab = V;
+    d.weights = weights.data();
+    d.n_weights = int32_t(weights.size());
+    d.states = states;
+    d.n_states = 3;
+    d.blocks = blocks;
+    d.n_blocks = 7;
+  }
+  TinyMtp(const TinyMtp&) = delete;
+  TinyMtp& operator=(const TinyMtp&) = delete;
+};
+
+// The open's room for wide rounds is its load estimate's, free_vram less weights_bytes: the copy of the head an MTP
+// drafter keeps for speed only (draft_speed_bytes: its 1-bit copy, or under draft_head=full its NVFP4 one), which
+// weights_bytes leaves out and trim gives back first, counts as free at the open as at the estimate.  The device's
+// free memory past the weights and the copy, as the open reads it (test_gpu_memory's figure): 24 GB past the weights
+// give the open and the estimate 64 rows, a byte fewer both 16.
+void rows_room_with_head_copy() {
+  const TinyMtp t;
+  const flyx_backend_api* api = flyx_backend_get_api();
+  constexpr uint64_t k24GB = uint64_t(24) * 1000000000, kRoomy = uint64_t(80) * 1000000000;
+  for (const std::string copy : {"", "draft_head=full"}) {
+    auto options = [&](const char* more) { return copy.empty() ? std::string(more) : copy + "," + more; };
+    flyx_open_options opts{};
+    opts.max_ctx = 256;
+    auto estimate = [&](const std::string& o, uint64_t free) {
+      opts.options = o.c_str();
+      flyx_load_estimate e{};
+      require(estimate_load(&t.d, &opts, free, free, &e) == 0, ("estimate the MTP model, " + o).c_str());
+      return e;
+    };
+    const flyx_load_estimate narrow = estimate(options("wide=0"), kRoomy), wide = estimate(options("wide=1"), kRoomy);
+    require(wide.weights_bytes > narrow.weights_bytes && wide.session_bytes > narrow.session_bytes,
+            "the MTP model's 64 rows hold a batch's head and wider sessions");
+    // The open's rows, and the bytes of the head copy it makes.
+    auto open = [&](uint64_t figure, uint64_t* copied) {
+      opts.options = copy.c_str();
+      memory_figure = figure;
+      flyx_bmodel* m = nullptr;
+      const int rc = api->open(&t.d, &opts, &m);
+      memory_figure = 0;
+      require(rc == 0 && m, ("open the MTP model, " + copy).c_str());
+      const int rows = m->wide_rows;
+      *copied = draft_speed_bytes(m);
+      api->close(m);
+      return rows;
+    };
+    uint64_t copied = 0;
+    require(open(kRoomy, &copied) == FLYX_MAX_WIDE_ROWS && copied > 0,
+            "the open with room gives 64 rows and copies the drafter's head");
+    for (const uint64_t under : {uint64_t(0), uint64_t(1)}) {
+      const uint64_t room = k24GB - under;
+      uint64_t again = 0;
+      const int rows = open(room - copied, &again);  // the device's free memory past the weights and the copy
+      const flyx_load_estimate e = estimate(copy, narrow.weights_bytes + room);
+      const flyx_load_estimate& want = under ? narrow : wide;
+      require(again == copied && rows == (under ? FLYX_MAX_ROWS : FLYX_MAX_WIDE_ROWS) &&
+                  e.weights_bytes == want.weights_bytes && e.session_bytes == want.session_bytes,
+              ("the open and its estimate " + std::to_string(room) + " bytes past the weights, " +
+               std::to_string(copied) + " of them the head's copy (" + (copy.empty() ? "1-bit" : copy) +
+               "): the open " + std::to_string(rows) + " rows, the estimate " +
+               (e.weights_bytes == wide.weights_bytes ? "64" : "16"))
+                  .c_str());
+    }
+  }
+}
+
+// An MTP block naming no block of its kind (one just past the description's, one of another kind, a negative one, its
+// hyper-connections' past the description, one far past it): the load estimate refuses it in the open's words, with
+// options and a context and without, before its shape model reads a block it names; the open refuses it alike.  The
+// description whose blocks are of their kinds it estimates.
+void mtp_reference_estimates() {
+  const TinyMtp t;
+  constexpr uint64_t kRoomy = uint64_t(80) * 1000000000;
+  flyx_open_options sized{};
+  sized.max_ctx = 256;
+  const flyx_open_options* const options[] = {nullptr, &sized};
+  for (const flyx_open_options* opts : options) {
+    flyx_load_estimate e{};
+    require(estimate_load(&t.d, opts, kRoomy, kRoomy, &e) == 0, "estimate the MTP model");
+  }
+  flyx_block blocks[7];
+  flyx_model_desc d = t.d;
+  d.blocks = blocks;
+  struct Case {
+    const char* what;  // the kind of block it names
+    void (*edit)(flyx_mtp_block*);
+  };
+  const Case cases[] = {
+      {"attention", [](flyx_mtp_block* x) { x->attn = 7; }},
+      {"attention", [](flyx_mtp_block* x) { x->attn = 5; }},
+      {"MLP or MoE", [](flyx_mtp_block* x) { x->mlp = -2; }},
+      {"MLP or MoE", [](flyx_mtp_block* x) { x->mlp = 3; }},
+      {"embedding", [](flyx_mtp_block* x) { x->embed = 2; }},
+      {"head", [](flyx_mtp_block* x) { x->head = 0; }},
+      {"HC attn",
+       [](flyx_mtp_block* x) {
+         x->has_hc = 1;
+         x->hc_attn = x->hc_ffn = x->hc_head = 99;
+       }},
+      {"attention", [](flyx_mtp_block* x) { x->attn = INT32_MAX; }},
+  };
+  for (const Case& c : cases) {
+    const bool first = &c == cases;
+    std::copy(t.blocks, t.blocks + 7, blocks);
+    c.edit(&blocks[6].mtp);
+    const std::string why = std::string("block 6 names no ") + c.what + " block";
+    for (const flyx_open_options* opts : options) {
+      flyx_load_estimate e{};
+      const int rc = estimate_load(&d, opts, kRoomy, kRoomy, &e);
+      require(rc != 0 && g_error.find(why) != std::string::npos,
+              ("the estimate refuses an MTP block that names no " + std::string(c.what) + " block " +
+               (opts ? "(a context)" : "(no options)"))
+                  .c_str());
+    }
+    if (first) {  // attn one past the description's blocks
+      const flyx_backend_api* api = flyx_backend_get_api();
+      flyx_bmodel* m = nullptr;
+      require(api->open(&d, &sized, &m) != 0 && !m && std::strstr(api->last_error(), why.c_str()) != nullptr,
+              "the open refuses an MTP block that names no attention block, in the same words");
+    }
+  }
 }
 
 // A graph's copies priced by where they copy (graph_size): between device buffers GraphPrices::copy, to or from
@@ -4238,11 +5974,13 @@ void env_aliases() {
 // draft-only experts that description (and the blocks' kinds the advice looks at) belongs to the model
 // (draft_experts.h), so reading it after m.reset() is a use after free.  AddressSanitizer reports the read and
 // the debug heap's 0xDD freed fill turns it into a wrong advice; a plain build passes either way.  A mode of
-// its own (main's "drafter-oom") so a sanitizer run sees it without the rest of the fault tests' findings.
+// its own (main's "drafter-oom") so a sanitizer run sees it without the rest of the fault tests' findings.  Its
+// MTP block names the target's embedding and head (a table its head shares), as an open checks before it binds
+// anything (bind.cpp: mtp_layer): what refuses the load is the device's memory, not the description.
 void drafter_oom_names_drafter() {
   const flyx_backend_api* api = flyx_backend_get_api();
   {
-    constexpr int E = 4, MH = 256, MI = 256;
+    constexpr int E = 4, MH = 256, MI = 256, V = 64;
     auto q5k = [](size_t count, uint32_t seed) {
       std::mt19937 rng(seed);
       std::vector<uint8_t> b(count * 176);
@@ -4255,8 +5993,9 @@ void drafter_oom_names_drafter() {
       return b;
     };
     std::vector<uint16_t> square(size_t(MH) * MH, 0x3C00u);  // q, k, v and o, all the one projection
+    std::vector<uint16_t> table(size_t(V) * MH, 0x3C00u);    // the embedding, the head tied to it
     std::vector<std::vector<uint8_t>> mtp_data(3);
-    std::vector<flyx_tensor_view> mtp_views(5);
+    std::vector<flyx_tensor_view> mtp_views(6);
     mtp_views[0].name = "square", mtp_views[0].dtype = FLYX_DT_BF16, mtp_views[0].ndim = 2;
     mtp_views[0].shape[0] = MH, mtp_views[0].shape[1] = MH;
     mtp_views[0].data = square.data(), mtp_views[0].nbytes = square.size() * 2;
@@ -4276,12 +6015,15 @@ void drafter_oom_names_drafter() {
     mtp_views[4].name = "router", mtp_views[4].dtype = FLYX_DT_F32, mtp_views[4].ndim = 2;
     mtp_views[4].shape[0] = E, mtp_views[4].shape[1] = MH;
     mtp_views[4].data = router.data(), mtp_views[4].nbytes = router.size();
-    flyx_weight mtp_weights[5];
-    for (int w = 0; w < 5; ++w) mtp_weights[w] = flyx_weight{&mtp_views[size_t(w)]};
+    mtp_views[5].name = "table", mtp_views[5].dtype = FLYX_DT_BF16, mtp_views[5].ndim = 2;
+    mtp_views[5].shape[0] = V, mtp_views[5].shape[1] = MH;
+    mtp_views[5].data = table.data(), mtp_views[5].nbytes = table.size() * 2;
+    flyx_weight mtp_weights[6];
+    for (int w = 0; w < 6; ++w) mtp_weights[w] = flyx_weight{&mtp_views[size_t(w)]};
     flyx_state mtp_state{};
     mtp_state.kind = FLYX_STATE_KV;
     mtp_state.layers = 1, mtp_state.n_kv = 1, mtp_state.head_dim = MH;
-    flyx_block mtp_blocks[3]{};
+    flyx_block mtp_blocks[5]{};
     mtp_blocks[0].kind = FLYX_BLOCK_ATTN;
     mtp_blocks[0].attn.q = mtp_blocks[0].attn.k = mtp_blocks[0].attn.v = mtp_blocks[0].attn.o = 0;
     mtp_blocks[0].attn.hidden = MH;
@@ -4303,17 +6045,21 @@ void drafter_oom_names_drafter() {
     mtp_blocks[1].moe.post_conv = mtp_blocks[1].moe.res_query = mtp_blocks[1].moe.sconv = -1;
     mtp_blocks[1].moe.shared_router = -1;
     mtp_blocks[2].kind = FLYX_BLOCK_MTP;
-    mtp_blocks[2].mtp.embed = -1, mtp_blocks[2].mtp.head = -1, mtp_blocks[2].mtp.attn = 0;
+    mtp_blocks[2].mtp.embed = 3, mtp_blocks[2].mtp.head = 4, mtp_blocks[2].mtp.attn = 0;
     mtp_blocks[2].mtp.mlp = 1;
     mtp_blocks[2].mtp.norm_emb.w = mtp_blocks[2].mtp.norm_hidden.w = mtp_blocks[2].mtp.norm.w = -1;
     mtp_blocks[2].mtp.fc = -1;
+    mtp_blocks[3].kind = FLYX_BLOCK_EMBED;
+    mtp_blocks[3].embed = {MH, V, 5, 0, {-1, 0, 0.0, 1e-6}};
+    mtp_blocks[4].kind = FLYX_BLOCK_HEAD;
+    mtp_blocks[4].head = {MH, V, {-1, 0, 0.0, 1e-6}, 5, 0, 0.f, 0};
     flyx_model_desc mtp_desc{};
     mtp_desc.hidden = MH;
-    mtp_desc.vocab = 64;
+    mtp_desc.vocab = V;
     mtp_desc.weights = mtp_weights;
-    mtp_desc.n_weights = 5;
+    mtp_desc.n_weights = 6;
     mtp_desc.blocks = mtp_blocks;
-    mtp_desc.n_blocks = 3;
+    mtp_desc.n_blocks = 5;
     mtp_desc.states = &mtp_state;
     mtp_desc.n_states = 1;
     flyx_open_options mtp_opts{};
@@ -7193,7 +8939,8 @@ void probe_capability_failure_and_incomplete_disk_record() {
 
 void test_device_room(size_t) {
   ++room_calls;
-  if (refuse_room) throw OutOfDeviceMemory("injected device reservation refusal");
+  if (refuse_room || (room_refused_from && room_calls >= room_refused_from))
+    throw OutOfDeviceMemory("injected device reservation refusal");
   if (room_error) throw std::runtime_error("injected device reservation error");
 }
 
@@ -7257,6 +9004,40 @@ cudaError_t test_cuda_host_device_pointer(void** out, void* p) {
   if (e == cudaSuccess && device_pointer_moved) *out = static_cast<unsigned char*>(*out) + (64u << 10);
   return e;
 }
+
+cudaError_t test_round_graph_launch(cudaGraphExec_t exec, cudaStream_t st) {
+  if (st == round_graph_fail_on) {  // refused, nothing launched
+    round_graph_fail_on = nullptr;
+    return kRoundGraphError;
+  }
+  return cudaGraphLaunch(exec, st);
+}
+
+bool test_gpu_memory(size_t* free, size_t* total) {
+  ++memory_calls;
+  if (memory_fail_at > 0 && memory_calls == memory_fail_at) return false;
+  if (!gpu_memory(free, total)) return false;
+  if (memory_figure) *free = size_t(memory_figure);
+  return true;
+}
+
+cudaError_t test_round_launch_error() {
+  ++launch_error_calls;
+  if (launch_error_at > 0 && launch_error_calls == launch_error_at) return kLaunchError;
+  return cudaGetLastError();
+}
+
+cudaError_t test_batch_graph_launch(cudaGraphExec_t exec, cudaStream_t st) {
+  ++graph_launch_calls;
+  if (graph_launch_fail_at > 0 && graph_launch_calls == graph_launch_fail_at) return kGraphLaunchError;
+  return cudaGraphLaunch(exec, st);
+}
+
+cudaError_t test_ring_event_record(cudaEvent_t e, cudaStream_t st) {
+  ++ring_event_calls;
+  if (ring_event_fail_at > 0 && ring_event_calls == ring_event_fail_at) return kRingEventError;
+  return cudaEventRecord(e, st);
+}
 }  // namespace flyx::cuda
 
 int main(int argc, char** argv) {
@@ -7283,6 +9064,11 @@ int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "pinned-commit") {
       pinned_commit_bound();
       std::printf("cuda_loader_test pinned-commit: ok\n");
+      return 0;
+    }
+    // device-memory: the checks that read the device's free memory, alone (cuda_loader_device_memory, RUN_SERIAL).
+    if (argc > 1 && std::string(argv[1]) == "device-memory") {
+      prefill_slab_zero_refused();
       return 0;
     }
     if (argc > 1 && (std::string_view(argv[1]) == "stream-hc" || std::string_view(argv[1]) == "stream-indexer")) {
@@ -7334,7 +9120,6 @@ int main(int argc, char** argv) {
     ple_beside_host_embedding();
     layer_estimates();
     staging_rollover();
-    prefill_slab_zero_refused();
     residual_query_extent();
     scratch_planes();
     drafter_dimensions();
@@ -7342,12 +9127,16 @@ int main(int argc, char** argv) {
     staging_file_ranges();
     certified_head_capability();
     trimmable_and_granularity();
+    batch_cert_scratch();
     strata_scratch_rows();
     copy_chunk_plans();
     copy_ring_shapes();
     copy_ring_auto();
     graph_room_hosted();
     estimate_load_wide_rows();
+    batch_head_estimates();
+    rows_room_with_head_copy();
+    mtp_reference_estimates();
     graph_host_copies();
     mapped_plane_alignment();
     single_row_bank_and_gather();
@@ -7363,6 +9152,12 @@ int main(int argc, char** argv) {
     round_planes_placement();
     explicit_pinned_cap_sessions();
     pinned_commit_bound();
+    serial_batch_wakes();
+    serial_batch_failure();
+    serial_submit_order();
+    bus_bill_samples();
+    batch_failure_past_checks();
+    serial_refused_checkpoint();
     quantized_bytes(DraftQuant::kQ8);
     quantized_bytes(DraftQuant::kNvfp4);
     packed_drafter(false);
