@@ -442,7 +442,7 @@ std::vector<OffloadCandidate> rank_candidates(const CandidateInputs& in, std::ve
   span.tokens_per_round = tokens_per_round;
   span.rows = decode_rows;
 
-  std::vector<OffloadCandidate> priced, partial;
+  std::vector<OffloadCandidate> priced;
   for (const LedgerQuote::Level& level : in.ledger.levels) {
     if (level.gpu_experts_per_layer < 0 || level.gpu_layers < 0) continue;
     const std::string level_id = level_id_of(level);
@@ -470,18 +470,16 @@ std::vector<OffloadCandidate> rank_candidates(const CandidateInputs& in, std::ve
       out.workspace_quoted = true;
       double priced_prefill_ms = 0, link_bytes = 0, partial_link_ms = 0;
       bool covered = true, compute_quoted = true, timing_looks_wrong = false;
-      bool any_pass_quoted = false, ran_full_pass = false, missing_full_pass_quote = false;
       bool link_valid = true;
-      int first_unquoted_rows = 0;
-      // Validate and price the actual passes that run (at, tail). Every
-      // executed full pass (tail == rows_per_pass) must have applicable
-      // evidence when the scope holds quotes; a short-only prompt validates
-      // its actual short pass instead, while a quoted full width with an
-      // unquoted prompt-forced tail keeps its partial diagnostic.
+      int first_missing_pos = -1, first_missing_rows = 0;
+      int first_bound_pos = -1, first_bound_rows = 0;
+      // Validate and price every pass that actually executes (at, tail).
+      // Only candidates with matching wall_end_to_end or compute_only timing
+      // for every executed pass enter ranked output; missing passes (including
+      // prompt-forced tails and empty scopes) and lower-bound-only passes
+      // refuse into *refused with exact position, row count, and diagnostics.
       for (int at = reused; at < begin;) {
         const int tail = std::min(rows_per_pass, begin - at);
-        const bool is_full_pass = (tail == rows_per_pass);
-        if (is_full_pass) ran_full_pass = true;
         const double pass_link = prefill_link_bytes(in.shape, rows_per_pass, p, at, at + tail);
         const double pass_link_ms = pass_link / rate;
         if (!std::isfinite(pass_link) || pass_link < 0 || !std::isfinite(pass_link_ms) || pass_link_ms < 0) {
@@ -493,7 +491,6 @@ std::vector<OffloadCandidate> rank_candidates(const CandidateInputs& in, std::ve
         const Sample wall =
             select_wall(in.measured.quotes, in.measured.scope, id, at, tail);
         if (wall.found) {
-          any_pass_quoted = true;
           // An exact wall match (full candidate_id, position, actual rows) is
           // the pass's whole cost, priced once: the wall sample already holds
           // whatever the transfer cost. It proves nothing about coverage, so
@@ -506,7 +503,6 @@ std::vector<OffloadCandidate> rank_candidates(const CandidateInputs& in, std::ve
           const Sample compute = select_compute(in.measured.quotes, Kind::compute_only, in.measured.scope, id,
                                                 at, tail);
           if (compute.found) {
-            any_pass_quoted = true;
             if (compute.overlap) {
               // Evidenced overlap on this exact sample: the transfer can run
               // alongside compute.
@@ -523,22 +519,19 @@ std::vector<OffloadCandidate> rank_candidates(const CandidateInputs& in, std::ve
             const Sample bound = select_compute(in.measured.quotes, Kind::compute_lower_bound, in.measured.scope,
                                                 id, at, tail);
             if (bound.found) {
-              any_pass_quoted = true;
-              // A lower bound proves no exact total: the pass prices nothing,
-              // but coverage is known where the single selected entry carries
-              // overlap evidence and the bound covers the link. The candidate
-              // still trails as a partial. Bounds never mark timing.
+              // A lower bound proves no exact total: coverage is tracked for
+              // diagnostic reporting, and the candidate is refused below.
               if (!(bound.overlap && pass_link <= bound.ms * rate + 1e-6)) covered = false;
+              if (first_bound_pos < 0) {
+                first_bound_pos = at;
+                first_bound_rows = tail;
+              }
               compute_quoted = false;
             } else {
-              // Unmeasured pass (or no curve at all): full-pass misses refuse
-              // below when the scope holds quotes; an unquoted prompt-forced
-              // short tail leaves a link-only partial diagnostic.
-              if (is_full_pass) {
-                missing_full_pass_quote = true;
-                first_unquoted_rows = tail;
-              } else if (first_unquoted_rows == 0) {
-                first_unquoted_rows = tail;
+              // Unmeasured pass (missing quote or empty scope): refused below.
+              if (first_missing_pos < 0) {
+                first_missing_pos = at;
+                first_missing_rows = tail;
               }
               compute_quoted = false;
               covered = false;
@@ -548,9 +541,27 @@ std::vector<OffloadCandidate> rank_candidates(const CandidateInputs& in, std::ve
         at += tail;
       }
       if (!link_valid) continue;
-      if (any_quotes && reused < begin &&
-          ((ran_full_pass && missing_full_pass_quote) || (!ran_full_pass && !any_pass_quoted))) {
-        refuse(id, "no wall, compute, or bound quote for " + std::to_string(first_unquoted_rows) + " rows");
+      if (first_missing_pos >= 0) {
+        char reason[256];
+        if (!any_quotes) {
+          std::snprintf(reason, sizeof(reason),
+                        "no timing evidence (empty scope) at position %d (%d rows); link subtotal %.3f ms",
+                        first_missing_pos, first_missing_rows, partial_link_ms);
+        } else {
+          std::snprintf(reason, sizeof(reason),
+                        "no timing evidence at position %d (%d rows); link subtotal %.3f ms",
+                        first_missing_pos, first_missing_rows, partial_link_ms);
+        }
+        refuse(id, reason);
+        continue;
+      }
+      if (first_bound_pos >= 0) {
+        char reason[256];
+        std::snprintf(
+            reason, sizeof(reason),
+            "compute lower bound only at position %d (%d rows): coverage %s (no exact total for ranking), link subtotal %.3f ms",
+            first_bound_pos, first_bound_rows, covered ? "proven" : "unknown", partial_link_ms);
+        refuse(id, reason);
         continue;
       }
       span.chunk = rows_per_pass;
@@ -605,64 +616,34 @@ std::vector<OffloadCandidate> rank_candidates(const CandidateInputs& in, std::ve
       out.covered = covered;
       out.compute_quoted = compute_quoted;
       out.timing_looks_wrong = timing_looks_wrong;
-      if (compute_quoted) {
-        // Fully priced: the total is commensurate and can order the fallback.
-        if (!std::isfinite(priced_prefill_ms) || priced_prefill_ms < 0) continue;
-        out.prefill_ms = priced_prefill_ms;
-        out.whole_ms = priced_prefill_ms + switch_ms + decode_ms;
-        if (!(*out.whole_ms >= 0) || !std::isfinite(*out.whole_ms)) continue;
-        priced.push_back(out);
-      } else {
-        // Partial: whole_ms and prefill_ms stay disengaged (absent, not 0);
-        // only the link subtotal is known.
-        partial.push_back(out);
-      }
+      if (!compute_quoted || !std::isfinite(priced_prefill_ms) || priced_prefill_ms < 0) continue;
+      out.prefill_ms = priced_prefill_ms;
+      out.whole_ms = priced_prefill_ms + switch_ms + decode_ms;
+      if (!(*out.whole_ms >= 0) || !std::isfinite(*out.whole_ms)) continue;
+      priced.push_back(out);
     }
   }
 
   // Collapse duplicate placements by id (same execution, several quotes):
-  // priced keeps the cheapest engaged whole_ms; partial keeps one diagnostic.
-  auto collapse_priced = [](std::vector<OffloadCandidate>& v) {
-    std::sort(v.begin(), v.end(), [](const OffloadCandidate& a, const OffloadCandidate& b) {
-      if (a.candidate_id != b.candidate_id) return a.candidate_id < b.candidate_id;
-      return *a.whole_ms < *b.whole_ms;
-    });
-    v.erase(std::unique(v.begin(), v.end(),
-                        [](const OffloadCandidate& a, const OffloadCandidate& b) { return a.candidate_id == b.candidate_id; }),
-            v.end());
-  };
-  auto collapse_partial = [](std::vector<OffloadCandidate>& v) {
-    std::sort(v.begin(), v.end(),
-              [](const OffloadCandidate& a, const OffloadCandidate& b) { return a.candidate_id < b.candidate_id; });
-    v.erase(std::unique(v.begin(), v.end(),
-                        [](const OffloadCandidate& a, const OffloadCandidate& b) { return a.candidate_id == b.candidate_id; }),
-            v.end());
-  };
-  collapse_priced(priced);
-  collapse_partial(partial);
-  if (priced.empty() && partial.empty()) return {};
+  // keeps the cheapest engaged whole_ms.
+  std::sort(priced.begin(), priced.end(), [](const OffloadCandidate& a, const OffloadCandidate& b) {
+    if (a.candidate_id != b.candidate_id) return a.candidate_id < b.candidate_id;
+    return *a.whole_ms < *b.whole_ms;
+  });
+  priced.erase(std::unique(priced.begin(), priced.end(),
+                           [](const OffloadCandidate& a, const OffloadCandidate& b) {
+                             return a.candidate_id == b.candidate_id;
+                           }),
+               priced.end());
+  if (priced.empty()) return {};
 
-  // Deterministic total orders. Strictly cheaper wins, however small the
-  // margin; exact ties sort by stable candidate_id. Partial candidates trail by
-  // their known subtotal (decode + switch + link-only prefill): diagnostics,
-  // not commensurate fallbacks.
-  auto by_cost = [](const OffloadCandidate& a, const OffloadCandidate& b) {
+  // Deterministic total order: strictly cheaper whole_ms first, exact ties by
+  // stable candidate_id. Zero partial candidates ever appear in ranked.
+  std::sort(priced.begin(), priced.end(), [](const OffloadCandidate& a, const OffloadCandidate& b) {
     if (*a.whole_ms != *b.whole_ms) return *a.whole_ms < *b.whole_ms;
     return a.candidate_id < b.candidate_id;
-  };
-  auto by_known = [](const OffloadCandidate& a, const OffloadCandidate& b) {
-    const double ka = a.decode_ms + a.switch_ms + a.partial_link_ms;
-    const double kb = b.decode_ms + b.switch_ms + b.partial_link_ms;
-    if (ka != kb) return ka < kb;
-    return a.candidate_id < b.candidate_id;
-  };
-  std::sort(priced.begin(), priced.end(), by_cost);
-  std::sort(partial.begin(), partial.end(), by_known);
-  std::vector<OffloadCandidate> ranked;
-  ranked.reserve(priced.size() + partial.size());
-  for (const auto& c : priced) ranked.push_back(c);
-  for (const auto& c : partial) ranked.push_back(c);
-  return ranked;
+  });
+  return priced;
 }
 
 }  // namespace flyx::plan

@@ -46,26 +46,26 @@
 // dropped first; prefill speed is maximized among the feasible.
 //
 // Quoting (no extrapolation, no guessing, no missing-means-zero):
-// - Compute time is quoted for full or actual pass widths inside its measured
-//   [min,max] rows interval (same candidate/unidentified group and pass
-//   position throughout). Wall time is quoted only at its exact full
+// - Every candidate returned in `ranked` must have matching wall_end_to_end or
+//   compute_only timing for every pass it actually executes (when
+//   prompt_rows == 0, zero prefill passes execute so decode + switch alone is
+//   fully priced). Compute time is quoted for actual pass widths inside its
+//   measured [min,max] rows interval (same candidate/unidentified group and
+//   pass position throughout). Wall time is quoted only at its exact full
 //   candidate_id (L/E/D/H/S/R<rows_per_pass>), pass position, and actual pass
 //   rows: no interpolation, and an unidentified or stripped-prefix wall entry
-//   never prices. A width whose passes match no applicable quote (when the
-//   scope holds quotes) is refused (no optimistic link-only ranking for a
-//   deliberate width choice; cf. the loan's refusal past the widest measured
-//   pass). A prompt-forced tail below the intervals, or no curve at all, leaves
-//   whole_ms and prefill_ms disengaged: the candidate carries only its known
-//   link-only subtotal (partial_link_ms) with coverage unknown, trailing the
-//   fully priced ordering, never interleaved with it.
+//   never prices. Any candidate with an unquoted executed pass (including a
+//   prompt-forced short tail or an empty timing scope) or a lower-bound-only
+//   pass is refused into `refused` with its pass position, row count, and
+//   diagnostics — zero partial candidates appear in the ranked output.
 // - Overlap credit needs its own evidence on the single selected entry
 //   (Quote::overlap_evidenced with exact full candidate_id and pass position):
 //   a compute quote alone prices serial, and an unidentified or stripped
 //   overlap flag is never borrowed across entries, candidates, or positions.
-//   never topped up: a matching wall quote is the pass's whole cost, with
-//   coverage unknown (a wall sample cannot prove the transfer hid inside
-//   compute; a lower bound can prove coverage without pricing an exact
-//   total).
+//   Wall time is never topped up: a matching wall quote is the pass's whole
+//   cost, with coverage unknown (a wall sample cannot prove the transfer hid
+//   inside compute; a lower bound can prove coverage in its refusal reason
+//   without fabricating an exact total or entering `ranked`).
 // - Workspace comes only from explicit Workspace quotes. A missing row is
 //   unknown, never 0: its candidates are refused (VRAM feasibility cannot be
 //   verified). Unknown-quote refusals are reported via `refused` so shadow
@@ -260,25 +260,21 @@ struct OffloadCandidate {
   int gpu_layers = 0;
   int gpu_experts_per_layer = 0;
   int rows_per_pass = 0;
-  // Engaged only where every pass had a compute quote. A missing compute
-  // term is unknown, never 0: incomplete candidates leave these disengaged and
-  // trail the fully priced ordering instead of ranking a link-only total.
+  // Engaged for every ranked candidate (every executed pass has matching wall
+  // or compute_only timing; unquoted or bound-only candidates are refused).
   std::optional<double> whole_ms;
   std::optional<double> prefill_ms;  // priced passes' serial (or evidenced-overlap) sum
   double decode_ms = 0;
   double switch_ms = 0;
   double link_bytes = 0;  // prefill link bytes over the priced passes
-  // The known link-only prefill subtotal (measured link rate, no compute
-  // claim): the partial diagnostic for candidates whose whole_ms is disengaged.
+  // Known link-only prefill subtotal (measured link rate, no compute claim).
   double partial_link_ms = 0;
   // Coverage is known only where every pass had a compute_only quote with
   // overlap evidence for its width and scope, and the link fit the compute
-  // budget. Wall-priced, serial-priced, and lower-bound-priced passes are
-  // never reported as covered — except a lower bound, which can prove
-  // coverage (overlap evidenced, bound above link) without fabricating an
-  // exact total: its candidate still trails with totals disengaged.
+  // budget. Wall-priced and serial-priced passes report coverage unknown;
+  // lower-bound-only candidates are refused with coverage status in `refused`.
   bool covered = false;         // every quoted pass's link fit its evidenced compute budget
-  bool compute_quoted = false;  // every full pass had a wall or compute_only quote (bounds alone disengage)
+  bool compute_quoted = false;  // every executed pass had a wall or compute_only quote (always true in ranked)
   bool workspace_quoted = true;  // the row's workspace came from an explicit quote
   // The candidate's compute came from a suspect timing interval (see
   // WiderIsSlower): a diagnosis flag only, never a ranking input.
@@ -318,13 +314,14 @@ struct WiderIsSlower {
 // multiples of lcm(align, base_rows) within max_rows).
 std::vector<int> candidate_row_grid(const CandidateInputs& in);
 
-// All feasible, quoted candidates, cheapest first (strict whole_ms order, exact
-// ties by candidate_id), followed by partial candidates (whole_ms disengaged)
-// ordered by their known subtotal. Empty where nothing is feasible, the
-// inputs are degenerate, or the levels span more than one layer/KV scope (P0
-// ranks one scope only). Unknown-quote refusals go to *refused where given;
-// timing anomalies go to *anomalies where given (reported even when nothing
-// ranks; they never change the order).
+// All feasible, fully quoted candidates, cheapest first (strict whole_ms order,
+// exact ties by candidate_id). Every ranked candidate has engaged whole_ms and
+// compute_quoted == true (zero partial candidates in ranked). Empty where
+// nothing is feasible and fully quoted, the inputs are degenerate, or the
+// levels span more than one layer/KV scope (P0 ranks one scope only).
+// Unquoted, bound-only, over-budget, and invalid-input refusals go to *refused
+// where given; timing anomalies go to *anomalies where given (reported even
+// when nothing ranks; they never change the order).
 std::vector<OffloadCandidate> rank_candidates(const CandidateInputs& in, std::vector<RejectedCandidate>* refused = nullptr,
                                     std::vector<WiderIsSlower>* anomalies = nullptr);
 

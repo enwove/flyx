@@ -63,7 +63,7 @@ only the chosen option, in its latest wording.
 | # | Decision |
 |---|---|
 | D2 | KL gate: mean <= 0.02 / p99 <= 0.07 as the provisional start on an owner-confirmed paired corpus; GPU evidence required before enabling arithmetic changes or exiting old tests. Old baseline diffs cannot derive a cross-placement tail threshold. |
-| D3 | Interim compute-time source while GPU work is deferred. Wall time, compute, and overlap are separate inputs, each memory_needed carrying its own kind and scope: `PassTimes` enters as scoped wall memory_needed (priced once on a scope match, never topped up, never coverage); a compute-only sample or a defensible compute lower bound establishes compute (priced serially with the transfer, or coverage-only for a bound) but never stands in for wall; only explicit overlap evidence on the entry lets a transfer hide inside compute — the same rule as unknown arithmetic identity counts as a miss. Unmeasured widths get no memory_needed. A compute lower bound needs explicitly approved evidence for each bound. |
+| D3 | Interim compute-time source while GPU work is deferred. Wall time, compute, and overlap are separate inputs, each memory_needed carrying its own kind and scope: `PassTimes` enters as scoped wall memory_needed (priced once on a scope match, never topped up, never coverage); a compute-only sample establishes compute (priced serially with the transfer) and a defensible compute lower bound proves coverage where overlap is evidenced, but neither stands in for wall and a candidate with only a lower bound or missing pass timing is refused into `rejected_candidates` rather than ranked; only explicit overlap evidence on the entry lets a transfer hide inside compute — the same rule as unknown arithmetic identity counts as a miss. Unmeasured widths get no memory_needed. A compute lower bound needs explicitly approved evidence for each bound. |
 | D4 | Any new sequence may take the quoted (as memory_needed) switch at creation; reuse needs exact-row agreement at the saved position plus the other compat checks — on switch values that disagree there, or on arithmetic-identity mismatch, drop the candidate and recompute from a compatible anchor or tokens; unknown arithmetic identity is a miss. |
 | D5 | Placement option migration: translate or deprecate only the explicitly listed old keys, documenting how each formerly-hard constraint keeps its semantics. Unknown keys fail the load today, and typos must stay loud. |
 | D6 | Disk-cache cleanup scope: clean only retired prefixes/versions of flyx-managed files, skip caches/locks/custom dirs still used by other versions; profile path user-specifiable with the existing cross-process lock. |
@@ -344,8 +344,12 @@ whole = prefill + switch + E[decode] + E[future requests]
   extrapolation past the measured interval: unmeasured widths get no memory_needed.
   A lower bound proves coverage where the selected entry carries overlap
   evidence with exact identity and the bound covers the link, but fabricates
-  no exact total: its candidates trail with totals disengaged. That is why
-  uncovered candidates still rank, priced, instead of being excluded.
+  no exact total: any candidate with an unquoted executed pass (including a
+  prompt-forced tail or empty scope) or a lower-bound-only pass is refused into
+  `rejected_candidates` with its position, row count, coverage status, and link
+  subtotal — zero partial candidates enter the ranked output. Uncovered
+  candidates that do have exact compute timing still rank, priced serially,
+  instead of being excluded.
 - **Missing data policy (GPU deferral decided).** The selector runs P0 and
   shadow comparison on given samples: wall memory_needed, compute memory_needed with the
   rows intervals they were measured at, and an explicit overlap-evidence
@@ -835,16 +839,19 @@ path/order/borrowed axes and a real apply/refuse protocol. The selector prices
 a wall pass only on an exact match of full candidate identity (`candidate_id`
 `L/E/D/H/S/R`), pass position, scope, and actual pass rows (no interpolation,
 no wildcard: an unidentified or stripped-prefix wall entry is a miss), requires
-applicable evidence for every executed full-width pass while validating
-short-only workloads against the actual short pass that executes (keeping
-partial diagnostics when executed full passes are quoted and a prompt-forced
-short tail is unquoted), rejects non-finite or negative timings
+matching `wall_end_to_end` or `compute_only` evidence for every executed pass
+(including prompt-forced tails and non-empty scopes; when `prompt_rows == 0`,
+zero prefill passes execute so decode plus switch alone ranks) and refuses
+unquoted-pass, empty-scope, or lower-bound-only candidates into
+`rejected_candidates` with position, row count, and diagnostics (zero partial
+candidates in `top_candidates`), rejects non-finite or negative timings
 everywhere, prices compute plus transfer serially unless the single selected
 entry carries overlap evidence with exact full `candidate_id` and position
 (`StartupMeasurements::Quote` with kind, scope, `candidate_id`, `pass_pos`, and
 `overlap_evidenced`; coverage only where the evidenced link fits the compute
-budget, and a lower bound proves coverage without fabricating a total;
-interpolated widths never claim overlap), prices switches by quoted
+budget, and a lower bound records coverage status in its refusal reason without
+fabricating a total; interpolated widths never claim overlap), prices switches by
+quoted
 directions (`download_bytes` plus `upload_bytes`, each at its directional
 measured rate; only an explicit zero move or a verified `candidate_id`
 match with no contradictory quoted bytes skips pricing), orders strictly by
