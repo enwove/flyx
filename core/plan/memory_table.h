@@ -364,6 +364,7 @@ class MemoryTable {
  protected:
   mutable uint64_t epoch_ = 0;
   void advance_epoch() const { ++epoch_; }
+  virtual bool default_model_set_matches() const { return true; }
 };
 
 // What the frozen conservative interim builder reads from the backend.
@@ -555,6 +556,7 @@ class MemoryTable::Full : public MemoryTable {
   std::optional<MemoryNeeded> enumerate(const flyx_seq_layout& base_layout, std::string* refuse_reason) const;
 
  private:
+  bool default_model_set_matches() const override;
   std::optional<MemoryNeeded> quote_one(const InterimQuoteRequest& req, const ResourceSnapshot& snapshot,
                                         const std::vector<int>& demoted, std::string* refuse_reason) const;
   std::optional<MemoryNeeded> quote_batch(const std::vector<InterimQuoteRequest>& reqs,

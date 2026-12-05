@@ -2940,6 +2940,31 @@ int main() {
         check(!full.is_current(*q_all) && !full.is_current(q_all->epoch),
               "old all-drafter quote fails is_current after demoted enumeration");
         check(full.is_current(*q_demoted), "latest demoted quote is current");
+
+        // Requoting with full.demoted_ ({0} active) after a demoted enumeration ({} active)
+        // must detect the model-set mismatch and refresh at a strictly higher epoch.
+        plan::InterimQuoteRequest req;
+        req.layout = layout;
+        req.gpu_layers = 1;
+        req.gpu_experts_per_layer = 1;
+        req.rows_per_pass = 1024;
+        req.kv_full_precision_rows = 0;
+        std::string requote_reason;
+        auto q_refreshed = full.requote_if_stale(q_demoted->epoch, req, &requote_reason);
+        check(q_refreshed.has_value(),
+              "requote_if_stale refreshes after per-enumeration demotion vs default demoted_");
+        if (q_refreshed) {
+          check(q_refreshed->epoch > q_demoted->epoch &&
+                    q_refreshed->active_drafters == std::vector<int>{0} &&
+                    q_refreshed->candidates[0].device_bytes == 100,
+                "refreshed quote advances epoch and restores default drafter bill (100 bytes)");
+          check(!full.is_current(*q_demoted),
+                "demoted quote fails is_current after default-set requote");
+          plan::MemoryNeeded mixed_epoch_quote = *q_refreshed;
+          mixed_epoch_quote.candidates.push_back(q_demoted->candidates[0]);
+          check(!full.is_current(mixed_epoch_quote),
+                "is_current rejects MemoryNeeded carrying a stale candidate epoch");
+        }
       }
     }
   }

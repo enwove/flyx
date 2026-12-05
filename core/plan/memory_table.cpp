@@ -536,14 +536,14 @@ std::vector<InterimQuoteRequest> MemoryTable::enumerate_requests(const Enumerate
 std::optional<MemoryNeeded> MemoryTable::requote_if_stale(uint64_t quote_epoch, const InterimQuoteRequest& req,
                                                            std::string* refuse_reason) const {
   if (refuse_reason) refuse_reason->clear();
-  if (is_current(quote_epoch)) return std::nullopt;
+  if (is_current(quote_epoch) && default_model_set_matches()) return std::nullopt;
   return memory_needed(req, refuse_reason);
 }
 
 std::optional<MemoryNeeded> MemoryTable::requote_many_if_stale(
     uint64_t quote_epoch, const std::vector<InterimQuoteRequest>& reqs, std::string* refuse_reason) const {
   if (refuse_reason) refuse_reason->clear();
-  if (is_current(quote_epoch)) return std::nullopt;
+  if (is_current(quote_epoch) && default_model_set_matches()) return std::nullopt;
   return memory_needed_many(reqs, refuse_reason);
 }
 
@@ -725,9 +725,16 @@ bool MemoryTable::Full::refresh_epoch(std::string* refuse_reason) const {
   return true;
 }
 
+bool MemoryTable::Full::default_model_set_matches() const {
+  return !last_active_drafters_ || *last_active_drafters_ == compute_active_drafters(entries_, demoted_);
+}
+
 bool MemoryTable::Full::is_current(const MemoryNeeded& quote) const {
   if (!refresh_epoch()) return false;
   if (quote.epoch != epoch_) return false;
+  for (const auto& c : quote.candidates) {
+    if (c.epoch != epoch_) return false;
+  }
   if (!last_snapshot_ || quote.resource_generation != last_snapshot_->resource_generation) return false;
   if (!last_active_drafters_ || quote.active_drafters != *last_active_drafters_) return false;
   return true;
