@@ -169,6 +169,7 @@ add_library(flyx_core STATIC
   core/hub/hub_fetch.cpp
   core/hub/sha256.cpp
   core/modelfile/modelfile.cpp
+  core/modelfile/load_reads.cpp
   core/modelfile/sampling.cpp
   core/modelfile/flyx_format.cpp
   core/modelfile/flyx_pack.cpp

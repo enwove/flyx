@@ -20,11 +20,14 @@
 #include <string_view>
 #include <thread>
 #include <tuple>
+#include <unordered_set>
 #include <utility>
+#include <vector>
 
 #include "core/exec/generation.h"
 #include "core/interfaces/atomic_file.h"
 #include "core/interfaces/options.h"
+#include "core/modelfile/load_reads.h"
 #include "core/os/env.h"
 #include "core/os/log.h"
 #include "core/os/os.h"
@@ -110,9 +113,11 @@ class ReadAhead {
       thread_.join();
     }
   }
+  // Whether this load read the file ahead (it fits in the memory available: the file cache keeps it).
+  bool started() const { return thread_.joinable() || stop_; }
   // For the load's report.
   std::string what() const {
-    return (thread_.joinable() || stop_) ? "read ahead" : "not read ahead: " + gb(available_) + " of memory available";
+    return started() ? "read ahead" : "not read ahead: " + gb(available_) + " of memory available";
   }
 
  private:
@@ -120,6 +125,29 @@ class ReadAhead {
   std::atomic<bool> stop_{false};
   std::thread thread_;
 };
+
+// The bytes of the model's files an open copies: the views its description binds that lie in the files' mappings, each
+// once, less a table it reads rows of on demand after the load (on_demand: a PLE / n-gram table on the disk or in
+// hybrid placement), which the open never reads whole.
+uint64_t open_file_bytes(const flyx_model_desc& d, const std::vector<const os::MappedFile*>& files,
+                         const flyx_tensor_view* on_demand) {
+  auto mapped = [&](const void* p) {
+    const auto at = reinterpret_cast<uintptr_t>(p);
+    for (const os::MappedFile* f : files) {
+      const auto base = reinterpret_cast<uintptr_t>(f->data());
+      if (base && at >= base && at - base < f->size()) return true;
+    }
+    return false;
+  };
+  std::unordered_set<const void*> seen;
+  uint64_t n = 0;
+  for (int i = 0; i < d.n_weights; ++i) {
+    const flyx_tensor_view* v = d.weights[i].t;
+    if (!v || !v->data || (on_demand && v->data == on_demand->data) || !mapped(v->data)) continue;
+    if (seen.insert(v->data).second) n += v->nbytes;
+  }
+  return n;
+}
 
 // The context a round's cost is measured at a second time (its cost per token of context from the two): 1024
 // tokens, a multiple of the prefill alignment (a checkpoint there brings the scratch sequence back), where the
@@ -235,6 +263,9 @@ void apply_environment(EngineOptions* o) {
     o->plan_shadow = o->plan_live = false;
   if (const std::string v = os::getenv_str(env::kWidePrefill); v == "all") o->wide_prefill_cpu = true;
   else if (v == "mapped") o->wide_prefill_cpu = false;
+  if (const std::string v = os::getenv_str(env::kLoadReads); v == "off") o->load_reads = -1;
+  else if (v == "on") o->load_reads = 1;
+  else if (v == "auto") o->load_reads = 0;
   if (o->plan_calibration.empty()) o->plan_calibration = os::getenv_str(env::kPlanCalibration);
 }
 
@@ -2822,9 +2853,25 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   auto mapped_path_refused = [&] {
     return cold_path_auto && !cold_path_mapped && drafter_named && start && plain_cpu_known();
   };
+  // The loop's fast failure: where this drafter can go no further, the load takes the file's next drafter or fails
+  // with it.
+  std::string fast_fail_err;
+  // The mapped path taken on the estimate's word alone (no load of plain decoding yet, neither the probe's nor the
+  // target-only QSA load's) holds only as far as that estimate is the device's: an estimated split can disagree with
+  // the allocator, and plain decoding's own load, short of the room the estimate gave it, would then settle at a split
+  // on auto's CPU path, whose tokens the GPU's bits beside the drafter do not give (Gate 4).  The drafter's own
+  // attempts test it: one refused for memory at the split that estimate fit says it is not the device's here, and
+  // plain decoding's own load decides instead (doubt_mapped_path).  Where they stand, the estimate keeps its word and
+  // no upload of the target alone takes the CPU path for it.
+  bool mapped_by_estimate = false;  // cold_path_mapped stands on the estimate's word alone
+  bool estimate_doubted = false;    // a refused attempt contradicted that word: the mapped path never stands on it again
   auto take_mapped_path = [&](const std::string& why) {
-    if (!cold_path_auto || cold_path_mapped || !drafter_named || !start || plain_cpu_known()) return false;
+    const bool by_estimate = probe == Probe::none && !probe_split && !plain_probe_experts;
+    if (!cold_path_auto || cold_path_mapped || !drafter_named || !start || plain_cpu_known() ||
+        (by_estimate && estimate_doubted))
+      return false;
     cold_path_mapped = true;
+    mapped_by_estimate = by_estimate;
     if (probe == Probe::plain && drafter_model) model_ = std::move(drafter_model);
     resident_experts = start->resident_experts;
     resident_layers = start->resident_layers;
@@ -2950,19 +2997,67 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
 
   // Plain decoding's own load, the target alone, in the drafter's place (Probe::plain): the split it settles at here
   // and, from there, the drafter's own, which the failed load names.
-  auto begin_plain_probe = [&] {
+  auto open_plain_model = [&](std::string* why) {
     interfaces::ModelOptions base = mo;
     base.drafter = "none";
     base.speculative = false;
-    std::string why;
-    auto plain = interfaces::open_model(file_, base, &why);
-    if (!plain) return false;
+    return interfaces::open_model(file_, base, why);
+  };
+  auto start_plain_probe = [&](std::unique_ptr<interfaces::Model> plain) {
     before_probe = ProbeState{resident_layers, prefill_cap_, ple_placement, vdev, opt_.vision_device, load_adjustments_};
     drafter_model = std::move(model_);
     model_ = std::move(plain);
     probe = Probe::plain;
     fitter = plan::ResidencyFitter{};  // retries as plain decoding's own load takes them
     session_host_least = 0;
+  };
+  auto begin_plain_probe = [&] {
+    std::string why;
+    auto plain = open_plain_model(&why);
+    if (!plain) return false;
+    start_plain_probe(std::move(plain));
+    return true;
+  };
+  // The mapped path the estimate alone gave (mapped_by_estimate), after an attempt of the drafter's load on it was
+  // refused for memory (its weights, its plans or a session the GPU limits; not host memory's context): given back
+  // (auto's path, the fit's state at its start), and plain decoding's own load next, as where the drafter's split
+  // leaves plain decoding's (begin_plain_probe).  It decides: on the CPU path the load fails naming the split both fit;
+  // in the GPU's bits the mapped path comes back on its word (the drafter's probe).
+  auto doubt_mapped_path = [&](const std::string& why) {
+    // Not while the cost fit loads the target alone first (cost_drafted holds the drafter's model): that attempt is not
+    // the drafter's.
+    if (!mapped_by_estimate || !cold_path_mapped || probe != Probe::none || cost_drafted) return false;
+    // Plain decoding's model before any state moves.  Without its load nothing says which arithmetic plain decoding's
+    // split takes, and the estimate that said so was just contradicted: the load fails rather than go on with the
+    // drafter on either path (the loop's fast failure: a file's next drafter, else this error).
+    std::string open_why;
+    auto plain = open_plain_model(&open_why);
+    if (!plain) {
+      fast_fail_err = "the device refused the drafter's load on the mapped path the load's estimate gave (" + why +
+                      "), and plain decoding's own load, which says which arithmetic its split takes, could not open "
+                      "the model (" + open_why + ")";
+      return true;
+    }
+    cold_path_mapped = mapped_by_estimate = false;
+    estimate_doubted = true;
+    resident_experts = start->resident_experts;
+    resident_layers = start->resident_layers;
+    prefill_cap_ = start->prefill_cap;
+    ple_placement = start->ple_placement;
+    vdev = start->vdev;
+    opt_.vision_device = start->vision_device;
+    load_adjustments_ = start->adjustments;
+    cur_dw = start->dw;
+    kept_split_for_drafter = true;  // the drafter's fit left plain decoding's split, as when the path was taken
+    plain_experts = plain_probe_experts;
+    fitter = plan::ResidencyFitter{};
+    session_host_least = 0;
+    clean_backend_opts = interfaces::backend_opt_strip(clean_backend_opts, "expert_path");  // auto's (cold_path_auto)
+    log::warn("flyx: tight VRAM during load (%s); retrying with: the target alone, for plain decoding's split (auto's "
+              "cold-expert path again beside --drafter %s: the estimate that kept that split off the CPU path does not "
+              "hold here)",
+              why.c_str(), opt_.drafter.c_str());
+    start_plain_probe(std::move(plain));
     return true;
   };
   // What an attempt whose weights opened lacks for its plans and a session, measured on that open model.  Passes longer
@@ -3555,7 +3650,6 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   // the caller's caps (restart_fit).
   start = StartState{resident_experts, resident_layers, prefill_cap_, ple_placement, vdev, opt_.vision_device,
                      load_adjustments_, cur_dw};
-  std::string fast_fail_err;
   // The drafter is the load's: no other is tried.  A kept MTP (mtp_kept) is a list of one, none after it.
   bool settled = !(recommended || mtp_kept) || !opt_.elastic_load;
   // Where the estimate already puts plain decoding's split on the CPU's arithmetic (or the target-only QSA load did)
@@ -4332,7 +4426,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     joint_lowered_ = false;
     context_trades = 0;
     if (drafter_changed) {
-      cold_path_mapped = false;
+      cold_path_mapped = mapped_by_estimate = false;
       cost_key_own = own_cost_key();
       cost_placed = false;
       cost_check.reset();
@@ -4417,6 +4511,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     bool wide_prefill = false;
     bool fully_resident = false;
     uint64_t open_pinned = 0, open_pageable = 0;
+    bool open_cpu_experts = false;  // the estimate leaves cold experts to the CPU path
     opened_expert_fit.reset();
     {
       // Probe before open: the load estimate tests its host backing against available pinned RAM.
@@ -4445,6 +4540,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         }
         open_pinned = est.offload_pinned_bytes;
         open_pageable = est.offload_pageable_bytes;
+        open_cpu_experts = est.cpu_experts != 0;
         if (!opt_.prefill_chunk && (!prefill_cap_ || priced_cut || retry_wide_rows > prefill_cap_) &&
             probe != Probe::plain) {
           // Mapped experts read a pass's cold banks over the link once a pass; the CPU path stages every cold bank for
@@ -4479,10 +4575,37 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     // the open gets AUTO back, the same estimate's choice with that fallback; the engine counts the table as HOST.
     flyx_open_options open_oo = oo;
     if (ple_host_by_auto) open_oo.ple_placement = FLYX_PLE_AUTO;
+    // A model file core does not read ahead, whose bytes the open copies do not fit beside what the load keeps in host
+    // memory either, is read from the disk past the file cache where the system says that pays
+    // (os::load_reads_unbuffered): the file cache would not keep it for the next load, and a range it does hold is
+    // declined (LoadReads' probe).  The bytes counted are the views the open binds, not a table it reads rows of on
+    // demand later or a companion this load does not bind.  Not where cold experts take the CPU path: CUDA packs their
+    // archive from the mapping, whose page reads wait behind unbuffered reads of the same file in flight
+    // (load_reads.h), a load these reads were not measured on.  FLYX_LOAD_READS=off never, =on on every load with
+    // every range from the disk (a file just written is in the file cache, so the probe would decline all of a test
+    // model's ranges).
+    std::unique_ptr<LoadReads> file_reads;
+    if (opt_.load_reads > 0) {
+      file_reads = std::make_unique<LoadReads>(file_.mapped_files(), LoadReads::Probe::none);
+    } else if (opt_.load_reads == 0 && os::load_reads_unbuffered() && !ahead.started() && !open_cpu_experts) {
+      const bool table_on_demand = ple && (open_oo.ple_placement == FLYX_PLE_DISK ||
+                                           open_oo.ple_placement == FLYX_PLE_HYBRID);
+      const uint64_t copied = open_file_bytes(model_->desc(), file_.mapped_files(), table_on_demand ? ple : nullptr);
+      if (copied + open_pinned + open_pageable > before_open.available)
+        file_reads = std::make_unique<LoadReads>(file_.mapped_files());
+    }
+    open_oo.file_reads = file_reads ? file_reads->abi() : nullptr;
     if (const int rc = api_->open(&model_->desc(), &open_oo, &bm_); rc != 0) {
       attempt_err = std::string("backend open: ") + api_->last_error();
       ok = false;
       oom = rc == FLYX_ERR_OOM;
+    }
+    load_reads_ = LoadReads::Record{};
+    if (file_reads) {
+      load_reads_ = file_reads->record();
+      const LoadReads::Report& r = load_reads_.report;
+      if (opt_.verbose && (r.reads || r.resident || r.failed)) log::info("flyx: load reads: %s", file_reads->what().c_str());
+      file_reads.reset();
     }
     t[5] = os::now_ms();
     opened = ok;
@@ -5616,6 +5739,10 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       continue;
     }
     retry_wide_rows = 0;
+    // The device refused the drafter's load on the mapped path the estimate alone gave (its weights, plans or a session
+    // the GPU limits; not host memory's context): plain decoding's own load decides (doubt_mapped_path), before any
+    // other step down.
+    if (!host_ctx_oom && doubt_mapped_path(attempt_err)) continue;
     if (!host_ctx_oom && ple && ple_placement == FLYX_PLE_AUTO && oo.ple_placement == FLYX_PLE_GPU) {
       ahead.stop();
       // Off the device: the backend's placement for no free VRAM where it gives one (its host room leaves the

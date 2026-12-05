@@ -23,6 +23,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <map>
 #include <memory>
 #include <source_location>
 #include <string>
@@ -567,6 +568,31 @@ int g_reference_width = 15;
 // A PEFT adapter given beside the model (the sixth argument, --lora): every engine of the run loads it.
 std::string g_lora_file;
 
+// FLYX_LOAD_READS=on (the CUDA golden tests *_load_reads): where the model file opens unbuffered here, the backend took
+// its weights from the core's reads, none failed, and no byte was read twice (a range the loader queued ahead and
+// then asked again otherwise, so read once more: its chunk plans' ranges must match exactly).
+void check_load_reads(const Engine& e, const std::string& path, const std::string& backend) {
+  if (backend != "cuda" || os::getenv_str("FLYX_LOAD_READS") != "on") return;
+  static std::map<std::string, bool> unbuffered;  // by path: the file opens unbuffered here
+  if (!unbuffered.count(path)) {
+    os::MappedFile f;
+    std::string err;
+    unbuffered[path] = f.open(path, &err) && f.open_unbuffered() != nullptr;
+  }
+  const LoadReads::Record& rec = e.load_reads();
+  check(rec.offered, "FLYX_LOAD_READS=on: the open was given the core's reads");
+  if (!unbuffered[path]) {
+    std::printf("  --   FLYX_LOAD_READS=on: %s does not open unbuffered here (the mapping served it)\n", path.c_str());
+    return;
+  }
+  const LoadReads::Report& r = rec.report;
+  check(r.reads > 0 && r.failed == 0 && r.repeated == 0 && r.untaken == 0,
+        "FLYX_LOAD_READS=on: " + std::to_string(r.reads) + " reads of " + std::to_string(r.read_bytes) + " bytes, " +
+            std::to_string(r.failed) + " failed, " + std::to_string(r.repeated_bytes) + " bytes read twice, " +
+            std::to_string(r.untaken) + " ranges begun and never taken (" + std::to_string(r.declined) +
+            " ranges declined)");
+}
+
 std::unique_ptr<Engine> make(const std::string& path, const std::string& backend, bool spec,
                              const std::string& drafter = g_block, bool kv_fp8 = false,
                              const std::string& backend_options = "", bool lookup = false, int max_ctx = 512,
@@ -601,6 +627,7 @@ std::unique_ptr<Engine> make(const std::string& path, const std::string& backend
     std::printf("load failed: %s\n", err.c_str());
     std::exit(1);
   }
+  check_load_reads(*e, path, backend);
   return e;
 }
 

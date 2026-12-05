@@ -55,8 +55,9 @@ extern "C" {
  * ABI 81: flyx_seq_size::pinned_short (a session's page-locked host memory past what the process may still pin).
  * ABI 82: optional flyx_backend_api::vision_room.
  * ABI 83: flyx_seq_size::pinned and optional flyx_backend_api::host_pinned (the page-locked memory a session takes, and
- *         what the process holds and may hold in all). */
-#define FLYX_BACKEND_ABI_VERSION 83u
+ *         what the process holds and may hold in all).
+ * ABI 84: flyx_open_options::file_reads (flyx_file_reads: the core's unbuffered reads of the model file at load). */
+#define FLYX_BACKEND_ABI_VERSION 84u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1230,6 +1231,27 @@ typedef enum {
   FLYX_PLE_AUTO = 0, FLYX_PLE_GPU, FLYX_PLE_HOST, FLYX_PLE_DISK, FLYX_PLE_HYBRID
 } flyx_ple_placement;
 
+/* ABI 84: reads of the model file's bytes for open() (flyx_open_options::file_reads), from the disk past the file
+ * cache, a few large reads in flight, where the core finds that pays (Windows: a model file that does not fit in the
+ * memory available; a range found in the file cache is declined).  A backend that copies a range of a view's bytes
+ * (src .. src + bytes inside data .. data + nbytes) may ask for it here rather than read the mapping:
+ *   begin  queues the read and returns a ticket (> 0), or 0 where the core declines it (the backend reads src);
+ *   wait   returns the same bytes as src's, valid until end, or NULL where the core declined or failed the read (the
+ *          backend reads src);
+ *   end    gives the ticket back, waited or not: every ticket begun is ended before open() returns.
+ * Reads are served in the order begun, two or three at once, except that a ticket waited for goes first; a backend
+ * may begin the ranges it will read next before it waits for the one it reads now.  begin declines a range longer
+ * than FLYX_FILE_READS_MAX_BYTES, so that the core's buffers stay a few of that size.  No callback throws. */
+/* 64 MiB: the CUDA loader's staging slot, whose file rows are the longest range it asks for (a GGML block's bytes in
+ * the file are at most its packed bytes and scales on the device; an NVFP4 row's are equal). */
+#define FLYX_FILE_READS_MAX_BYTES ((uint64_t)64 << 20)
+typedef struct {
+  void* ctx;
+  int64_t (*begin)(void* ctx, const void* src, uint64_t bytes);
+  const void* (*wait)(void* ctx, int64_t ticket);
+  void (*end)(void* ctx, int64_t ticket);
+} flyx_file_reads;
+
 typedef struct {
   int32_t max_ctx;              /* tokens per sequence */
   int32_t verbose;
@@ -1264,6 +1286,8 @@ typedef struct {
   /* ABI 76: round_rows is the expected decode rows per round (0 or 1: plain decoding; >1: a drafter's verify round
    * rows, e.g. fixed width + 1 or adaptive median checkpoint + 1) so expert_path=auto prices each path at that shape. */
   int32_t cpu_quota_milli, round_rows;
+  /* ABI 84: the core's reads of the model file during open() (NULL: read the mapping); valid until open() returns. */
+  const flyx_file_reads* file_reads;
 } flyx_open_options;
 
 /* cold_pad value for estimates whose cold_path describes resolved allocations, including fallback. */

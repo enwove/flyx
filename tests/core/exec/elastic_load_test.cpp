@@ -514,6 +514,23 @@ int hook_estimate_load(const flyx_model_desc* desc, const flyx_open_options* opt
 
 const char* hook_draft_weights(flyx_bmodel*) { return g_active_dw.c_str(); }
 
+// The cold-expert arithmetic and path of the last open (hook_plan_apply reports them): the estimate's at the open's own
+// options (hook_estimate_load's cpu_experts and cold_path), so a test's estimate and its bind never disagree.  Taken at
+// the open, whose descriptor is alive then, and without the estimate's records (g_est_calls, g_cost_fit_splits).
+bool g_open_cpu_experts = false;
+int g_open_cold_path = 0;  // plan::ColdPath; kNoPath where every expert is resident
+void open_arithmetic(const flyx_model_desc* desc, const flyx_open_options* opts) {
+  const size_t calls = g_est_calls.size(), splits = g_cost_fit_splits ? g_cost_fit_splits->size() : 0;
+  const bool quiet = std::exchange(g_est_quiet, true);
+  flyx_load_estimate est{};
+  hook_estimate_load(desc, opts, g_free_vram, g_total_vram, &est);
+  g_est_quiet = quiet;
+  g_est_calls.resize(calls);
+  if (g_cost_fit_splits) g_cost_fit_splits->resize(splits);
+  g_open_cpu_experts = est.cpu_experts != 0;
+  g_open_cold_path = est.cold_path;
+}
+
 // A refused open: what it leaves held comes off the free memory (g_oom_residue).
 int refused() {
   g_free_vram -= std::min(g_free_vram, g_oom_residue);
@@ -539,6 +556,7 @@ int hook_open(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_b
   const int32_t dw = opts ? opts->draft_weights : FLYX_DRAFT_WEIGHTS_AUTO;
   g_seen_dw.push_back(dw);
   g_opaque_options = opts->options;
+  open_arithmetic(desc, opts);
   g_cpu_path_opens += g_auto_cpu_path && g_opaque_options.find("expert_path=mapped") == std::string::npos &&
                       g_opaque_options.find("expert_path=hybrid") == std::string::npos &&
                       g_opaque_options.find("expert_path=exact") == std::string::npos;
@@ -657,6 +675,19 @@ void hook_close(flyx_bmodel* m) {
   if (m) g_open_pins = 0;
   if (m && ++g_closes == g_shrink_at_close) g_free_vram -= std::min(g_free_vram, g_shrink_bytes);
   g_backend->close(m);
+}
+
+// The arithmetic the mocked open applied, for plan_apply: the load trusts the backend's report over the estimate's
+// (engine.cpp's opened_expert_fit), so a test whose estimate and open are mocked must mock this too.  It reports the
+// estimate's own at the open's options (open_arithmetic): the CPU's arithmetic where the estimate's cpu_experts says so
+// (g_cpu_experts with the caps; with g_auto_cpu_path, cold experts under an expert_path=auto that names neither mapped,
+// hybrid nor exact, whatever g_cpu_experts says), and the estimate's cold path (none where every expert is resident).
+int hook_plan_apply(flyx_bmodel*, const flyx_cold_plan*, flyx_cold_state* state) {
+  *state = {};
+  state->path = g_open_cold_path;
+  state->expert_arithmetic =
+      g_open_cpu_experts ? FLYX_EXPERT_ARITHMETIC_SPLIT_DEPENDENT : FLYX_EXPERT_ARITHMETIC_PLACEMENT_INVARIANT;
+  return 0;
 }
 
 int hook_memory(flyx_bmodel* m, flyx_memory_info* out);
@@ -9334,23 +9365,34 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
   // beside the drafter: plain decoding's own load keeps its six on the CPU path, so the GPU's bits would change the
   // tokens and the load fails naming the split both fit (below: Gate 4 with the same options); 2: as 0 with
   // expert_path=cpu named, which still fails, naming the splits; 3: as 0 with the tensor cores' rounds named
-  // (moe_nvfp4_rounds=mma), under which the backend takes the mapped path for exact.
+  // (moe_nvfp4_rounds=mma), under which the backend takes the mapped path for exact; 4: the estimate keeps every one
+  // of plain decoding's experts on the GPU (no cold expert: the GPU's bits) and none beside the 30 MiB drafter, so the
+  // load takes the mapped path on the estimate's word, as in 0; but the device then refuses the drafter's split the
+  // estimate fit (seven, where it takes five), which shows the estimate is not the allocator here: plain decoding's
+  // own load decides (on the CPU path at five, where its retries from every expert step past the six the device would
+  // take), and the load fails naming the split both fit, as in 1.  In 0 and 3 the drafter's split stands where the
+  // estimate fit it (three), and the load keeps the estimate's word: no upload takes the CPU path.  plan_apply reports
+  // the mocked open's arithmetic (hook_plan_apply): the delegate backend's own report is of the tiny model, which has
+  // no cold experts, and would put plain decoding's own load (the probes of 1 and 4) in the GPU's bits.
   {
+    const auto plan_apply_before = delegated.plan_apply;
+    delegated.plan_apply = hook_plan_apply;
     const auto assets = std::filesystem::path(model).parent_path();
     for (const char* drafter : {"mtp", "dspark"})
       for (int ctx : {128, 1024, 4096})
-        for (int scenario = 0; scenario < 4; ++scenario) {
+        for (int scenario = 0; scenario < 5; ++scenario) {
           reset_hooks();
           g_expert_caps = g_auto_cpu_path = true;
           g_total_vram = 12ull << 30;
           const uint64_t reserve = plan::device_reserve(g_total_vram, os::gpu_memory_paged());
           g_dflash_savings = 0;  // tiny DSpark's drafter is a DFlash2 block: the MTP layer's bytes for it
           g_dflash_bytes = g_mtp_bytes;
-          if (scenario == 1) {
+          if (scenario == 1 || scenario == 4) {
             g_mtp_bytes = g_dspark_bytes = g_dflash_bytes = 30ull << 20;
             g_allocator_experts = 5;
             g_allocator_experts_plain = 6;
-            g_free_vram = g_target_bytes + (512ull << 20) + reserve + 7 * (64ull << 20) + (40ull << 20);
+            g_free_vram = g_target_bytes + (512ull << 20) + reserve +
+                          (scenario == 1 ? 7 * (64ull << 20) + (40ull << 20) : 8 * (64ull << 20));
           } else {
             g_allocator_experts = 3;
             g_allocator_experts_plain = 6;
@@ -9377,11 +9419,27 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
                   where + "a named expert_path=cpu keeps the CPU path and fails, naming the splits: " + err);
             continue;
           }
-          if (scenario == 1) {
-            check(!loaded && err.find("6 resident experts per layer here") != std::string::npos &&
-                      err.find("--gpu-experts 5 fits both") != std::string::npos,
+          if (scenario == 1 || scenario == 4) {
+            // Plain decoding alone in the same setup: the split the refusal names, on the CPU path (six in 1; in 4 the
+            // fit's retries from every expert step past six to five, as the drafted load's probe of it does).
+            const std::string drafted_err = err;
+            EngineOptions plain_eo = eo;
+            plain_eo.drafter = "none";
+            plain_eo.drafter_files.clear();
+            plain_eo.speculative = false;
+            Engine plain;
+            err.clear();
+            const bool plain_loaded = plain.load(file, plain_eo, &err);
+            const int plain_split = int(g_used_experts) - 1;
+            check(plain_loaded && g_open_cpu_experts && plain_split == (scenario == 1 ? 6 : 5),
+                  where + "plain decoding alone keeps its split on the CPU path (" + std::to_string(plain_split) +
+                      "): " + err);
+            check(!loaded &&
+                      drafted_err.find(std::to_string(plain_split) + " resident experts per layer here") !=
+                          std::string::npos &&
+                      drafted_err.find("--gpu-experts 5 fits both") != std::string::npos,
                   where + "plain decoding's own load on the CPU path keeps the GPU's bits away and names the split: " +
-                      err);
+                      drafted_err);
             continue;
           }
           // The engine names the path (expert_path=exact), the backend the kernels under it (loader_test).
@@ -9405,12 +9463,18 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
           check(plain.load(file, plain_eo, &err) && drafted.size() == 12 && tokens(plain) == drafted,
                 where + "plain decoding with " + taken + " gives the drafter's tokens: " + err);
         }
+    delegated.plan_apply = plan_apply_before;
   }
 
   // The same options with and without the drafter (Gate 4): plain decoding loads six experts on auto's CPU path here
   // (the device takes six for it, five beside the 30 MiB MTP drafter), so the GPU's bits beside the drafter would give
   // other tokens.  Each load's tokens carry its own cold-expert arithmetic (the CPU path's split, else none): the
   // drafted load decodes plain decoding's tokens, or refuses naming a split both fit.
+  //
+  // The estimate and the bind are the test's here, so plan_apply must report the mocked open's arithmetic (its own
+  // report would be the delegate CUDA backend's view of the tiny model, which has no cold experts).
+  const auto plan_apply_before = delegated.plan_apply;
+  delegated.plan_apply = hook_plan_apply;
   for (int ctx : {128, 1024}) {
     reset_hooks();
     g_expert_caps = g_auto_cpu_path = true;
@@ -9467,6 +9531,7 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
             where + "the drafted load refuses naming a split both fit: " + err);
     }
   }
+  delegated.plan_apply = plan_apply_before;
 
   gate4_bind_arithmetic(model, delegated);
 
@@ -9518,12 +9583,19 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
           "plain decoding alone settles at five here: " + err);
   }
 
-  // Why such a split does not stand: where the device keeps what a refused open held (16 MiB an attempt), the probe of
-  // plain decoding inside the drafter's load starts with less free memory than a load of plain decoding alone and
-  // settles at five experts, where the 30 MiB drafter fits too; plain decoding alone loads at six.  Had the drafter's
-  // load stood at five, the two would decode with other experts on the CPU.  It fails naming five, and at five both
-  // load and give the same tokens.
+  // Why such a split does not stand, from this setup's numbers: free memory less the reserve leaves the target's
+  // 512 MiB runtime and six experts of 64 MiB (404 MiB; six leaves 20 MiB spare, seven's 448 MiB are past it), so
+  // plain decoding's split is six, the split the plain allocator also caps at (g_allocator_experts_plain).  The 30 MiB
+  // drafter does not fit in that 20 MiB spare, so it fits only at five, where it needs 350 MiB of the 404; its own
+  // allocator caps it there too (g_allocator_experts).  The probe of plain decoding inside the drafted load first tries
+  // every expert, which the plain cap of six refuses, holding 16 MiB (g_oom_residue); six still fits what is left with
+  // 4 MiB to spare, so the probe settles at six, and the drafter's open at six is refused by its cap of five before it
+  // loads at five.  Were the load to stand at five, the two would decode with other experts on the CPU: plain decoding
+  // alone loads at six.  It fails naming five, where both fit, and at five both load and give the same tokens.
   {
+    // As above: plan_apply reports this section's mocked arithmetic, not the delegate backend's.
+    const auto plan_apply_before = delegated.plan_apply;
+    delegated.plan_apply = hook_plan_apply;
     const auto setup = [&] {
       reset_hooks();
       g_expert_caps = true;
@@ -9556,7 +9628,7 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
     plain_eo.speculative = false;
     Engine plain;
     check(plain.load(model, plain_eo, &err) && int(g_used_experts) - 1 == 6,
-          "plain decoding alone loads at six, not the five found inside the drafter's load: " + err);
+          "plain decoding alone loads at six, the split the drafted load's probe found: " + err);
     setup();
     plain_eo.gpu_experts = both;
     EngineOptions drafted_eo = eo;
@@ -9599,6 +9671,7 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
       std::error_code ec;
       std::filesystem::remove(packed, ec);
     }
+    delegated.plan_apply = plan_apply_before;
   }
 
   // A load that comes back to an engine with a model open (load()'s retry without the joint fit after an exit that
@@ -10871,8 +10944,11 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
               " layers): " + fallen_why);
     // DFlash2 taking the mapped path for its cold experts (auto's CPU path would keep plain decoding's split, which
     // does not fit beside it) and still not loading; MTP, small enough for that split beside it: auto's path again,
-    // not DFlash2's, and reported so.
+    // not DFlash2's, and reported so.  plan_apply reports the mocked open's arithmetic (hook_plan_apply), not the
+    // delegate backend's view of the tiny model.
     {
+      const auto plan_apply_before = delegated.plan_apply;
+      delegated.plan_apply = hook_plan_apply;
       reset_hooks();
       g_expert_caps = g_auto_cpu_path = true;
       g_oom_any_dflash = true;
@@ -10897,6 +10973,7 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
             "the next drafter after one on the mapped path: its own path (" + path + ", options \"" +
                 g_opaque_options + "\", " + std::to_string(g_exact_path_opens) + " opens on the mapped path, " +
                 std::string(loaded ? e.drafter() : "-") + "): " + why);
+      delegated.plan_apply = plan_apply_before;
     }
     std::filesystem::remove(mtp_first);
     std::filesystem::remove(packed);
