@@ -1,0 +1,111 @@
+# Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+#
+# One flyx server per GPU on one host (the CUDA backend serves one device per process), reading the models
+# straight out of the host's Hugging Face cache so no container re-downloads a weight file:
+#
+#   FLYX_HF_CACHE=$HOME/.cache/huggingface/hub \
+#   FLYX_MODEL_1=unsloth/Inkling-2-Mini-GGUF:UD-IQ3_XXS \
+#   FLYX_MODEL_2=unsloth/Inkling-2-Mini-GGUF:UD-IQ3_XXS \
+#   FLYX_MODEL_3=unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_XL \
+#   docker compose -f packaging/docker-compose.multi-gpu.yml up -d
+#
+# Compose reads the .env next to the file it is given, so the variables above come from packaging/.env (the root's
+# .env is the root compose.yaml's); a name on the command line, as here, wins over both.
+#
+# Dashboards and APIs: 18081 on GPU 1, 18082 on GPU 2, 18083 on GPU 3 (CUDA_DEVICE_ORDER=PCI_BUS_ID, from the
+# base compose file's rule, makes those the nvidia-smi numbers).  Every card needs a quantization that fits
+# its own VRAM; the model's name is fetched on the first start, so an offline host needs the cache filled
+# once, with HF_HUB_OFFLINE=1 from then on.
+#
+# The K/V of a session costs real memory, so the sessions a card serves follow from --ctx: an RTX 4080 with
+# Inkling-2-Mini at --ctx 32768 fits 2, at --ctx 16384 it fits 5.  Requests past the sessions queue rather than
+# slow every client down, and one that waits past --queue-timeout is answered 503 - the answer to retry
+# (docs/server.md, "Server stopped serving before the request ran").
+#
+# The server writes to the mounted cache (its download locks, and new files), so the directory must be writable by
+# the container's user: uid 1000, the image's `flyx`.  A cache owned by a different uid means `user: "UID:GID"` on
+# each service (the shell's `$(id -u):$(id -g)`), which makes the server write as you; a cache that must not be
+# written to at all, mount read-only with HF_HUB_OFFLINE=1.
+#
+# Every service publishes its port on every interface, so set FLYX_API_KEY before this host has clients you do not
+# trust: without a key the API is open to the LAN, and with one the dashboard opens as http://<host>:<port>/#key=KEY.
+
+name: flyx-multi
+
+x-flyx: &flyx
+  image: flyx:${FLYX_IMAGE_TAG:-local}
+  restart: unless-stopped
+  # The healthcheck below runs curl in the container, and the server is PID 1 there and reaps no children: left
+  # alone, a day of probes is a day of zombies.  `init` puts a reaper in front of it.
+  init: true
+  environment: &flyx-env
+    HF_HUB_CACHE: /hf
+    HF_HOME: /data/hf
+    CUDA_DEVICE_ORDER: PCI_BUS_ID
+    HF_TOKEN: ${HF_TOKEN:-}
+    FLYX_API_KEY: ${FLYX_API_KEY:-}
+    FLYX_ARGS: ${FLYX_ARGS:---ctx 32768 --kv fp8 --sessions 8}
+  ulimits:
+    memlock:
+      soft: -1
+      hard: -1
+  deploy:
+    resources:
+      reservations:
+        devices:
+          - driver: nvidia
+            count: all
+            capabilities: [gpu]
+  healthcheck:
+    # $$ keeps the port in the container's own shell; ${FLYX_PORT} here would read the host's environment, where it
+    # is unset, and probe every service on 8080 - each one healthy on a port it does not serve.
+    test: ["CMD-SHELL", "curl -fsS \"http://127.0.0.1:$$FLYX_PORT/health\" > /dev/null"]
+    interval: 30s
+    timeout: 5s
+    retries: 3
+    start_period: 900s
+
+services:
+  flyx-gpu1:
+    <<: *flyx
+    environment:
+      <<: *flyx-env
+      FLYX_MODEL: ${FLYX_MODEL_1:?FLYX_MODEL_1=org/repo:QUANT}
+      FLYX_PORT: "18081"
+      CUDA_VISIBLE_DEVICES: "${FLYX_GPU_1:-1}"
+    volumes:
+      - ${FLYX_HF_CACHE:?FLYX_HF_CACHE=the host's huggingface/hub directory}:/hf
+      - flyx-multi-1:/data
+    ports:
+      - "${FLYX_HOST_PORT_1:-18081}:18081"
+
+  flyx-gpu2:
+    <<: *flyx
+    environment:
+      <<: *flyx-env
+      FLYX_MODEL: ${FLYX_MODEL_2:?FLYX_MODEL_2=org/repo:QUANT}
+      FLYX_PORT: "18082"
+      CUDA_VISIBLE_DEVICES: "${FLYX_GPU_2:-2}"
+    volumes:
+      - ${FLYX_HF_CACHE}:/hf
+      - flyx-multi-2:/data
+    ports:
+      - "${FLYX_HOST_PORT_2:-18082}:18082"
+
+  flyx-gpu3:
+    <<: *flyx
+    environment:
+      <<: *flyx-env
+      FLYX_MODEL: ${FLYX_MODEL_3:?FLYX_MODEL_3=org/repo:QUANT}
+      FLYX_PORT: "18083"
+      CUDA_VISIBLE_DEVICES: "${FLYX_GPU_3:-3}"
+    volumes:
+      - ${FLYX_HF_CACHE}:/hf
+      - flyx-multi-3:/data
+    ports:
+      - "${FLYX_HOST_PORT_3:-18083}:18083"
+
+volumes:
+  flyx-multi-1:
+  flyx-multi-2:
+  flyx-multi-3:
