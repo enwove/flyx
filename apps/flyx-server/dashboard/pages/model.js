@@ -4,7 +4,9 @@
 // (context, K/V, drafting) beside the command line that would load the same.  "Model library": where models come from, as a list and the one
 // thing chosen in it: Hugging Face (GET /v1/hub/search, a repository's files from GET /v1/hub/files) or this machine
 // (the cache and the model directories, GET /v1/hub/cached; any folder, GET /v1/hub/dir); one box loads the file
-// chosen (POST /v1/load).  Fields an older server may not send are read defensively.
+// chosen (POST /v1/load), and its gear opens those same settings over the library, so that the first load already
+// takes them (with nothing served they start from the defaults such a load takes; beside "Load the last model again",
+// from that load).  Fields an older server may not send are read defensively.
 import { html, useState, useReducer, useEffect, useRef } from "../lib/html.js";
 import { saved, getJson, call } from "../lib/api.js";
 import { t, tErr } from "../lib/i18n.js";
@@ -144,7 +146,8 @@ const kDrafterLabels = { mtp: "MTP", dflash2: "DFlash2", dflash: "DFlash", dspar
 const drafterLabel = (k) => kDrafterLabels[k] || k;
 
 // What is served and its state, its facts, a fetch's or a load's progress, an error.  With nothing
-// served it is the view's whole content: `again` loads the model the server remembers, `browse` shows the library.
+// served it is the view's whole content: `again` loads the model the server remembers (its gear, `again.settings`,
+// opens the load settings from that load first), `browse` shows the library.
 function Serving({ tm, again, retry, browse, winPaths = null }) {
   const L = tm.load || { state: "none" }, model = tm.model || {}, p = L.progress || {};
   const loadedWant = model.id && L.loaded ? L.loaded : null, busy = busyLoad(L);
@@ -209,8 +212,10 @@ function Serving({ tm, again, retry, browse, winPaths = null }) {
       </div>
       ${idle && again ? html`<div class="srv-last" id="ld-last">${t("Loaded last")} <b>${again.model}</b></div>` : ""}
       ${idle ? html`<div class="srv-go">
-        ${again ? html`<button class="btn primary" id="ld-again" title=${again.model} onClick=${again.load}>
-          <${Icon} name="play"/>${t("Load the last model again")}</button>` : ""}
+        ${again ? html`<span class="btnpair"><button class="btn primary" id="ld-again" title=${again.model} onClick=${again.load}>
+          <${Icon} name="play"/>${t("Load the last model again")}</button>
+          <button class="btn gearbtn" id="ld-again-gear" aria-haspopup="dialog" title=${t("Load settings")} aria-label=${t("Load settings")}
+                  onClick=${again.settings}><${Icon} name="gear"/></button></span>` : ""}
         <button class=${"btn" + (again ? "" : " primary")} id="ld-browse" onClick=${browse}>${t("Explore the model library")}</button></div>` : ""}
       <dl class="stats" id="ld-facts" hidden=${!facts.length}>${facts.map(([k, v, tip]) => html`<div title=${tip || undefined}><dt>${t(k)}</dt><dd>${t(v)}</dd></div>`)}</dl>
       <div class="banner warn" id="ld-degraded" hidden=${!degraded.length}>
@@ -245,6 +250,10 @@ const standalone = (m) => m.kind !== "drafter" && m.kind !== "mmproj" && m.kind 
 // The drafter kinds one drafter file can be (--drafter's words for them).  A drafter's kind is the server's word for
 // it (its file's own fields, GET /v1/hub/drafter), never its name's; unknown, the loader reads it.
 const kFileDrafterKinds = ["mtp", "dflash2", "dflash", "dspark", "dspine", "eagle4"];
+// The settings a drafter or a vision projector picked in a list sets (pickedDrafter, the projector's below).
+const kDraftKeys = ["spec", "draftSource", "savedDraft", "drafter", "drafterKind", "draftPicked"];
+const kMmprojKeys = ["vision", "visionSource", "mmproj", "mmprojPicked"];
+const only = (o, keys) => Object.fromEntries(keys.map((k) => [k, o[k]]));
 const pickedDrafter = (path, kind) => ({
   spec: true, draftSource: "custom", savedDraft: null, drafter: path, drafterKind: kFileDrafterKinds.includes(kind) ? kind : "", draftPicked: true,
 });
@@ -295,7 +304,9 @@ function formOf(w) {
            head: w.draft_head === "full" ? "full" : "", weights: normDraftWeights(w.draft_weights),
            vision: vOn, visionSource: vOn && w.mmproj ? "custom" : "default", mmproj: vOn ? (w.mmproj || "") : "", mmprojPicked: false,
            vision_device: normVisionDev(w.vision_device), vision_quant: normVisionQuant(w.vision_quant),
-           vision_max_tokens: w.vision_max_tokens > 0 ? String(w.vision_max_tokens) : "" };
+           vision_max_tokens: w.vision_max_tokens > 0 ? String(w.vision_max_tokens) : "",
+           // --shard, the model's other files: no control shows them; a load of the same model keeps them
+           shards: Array.isArray(w.shards) ? w.shards.filter((s) => typeof s === "string" && s) : [] };
 }
 const EMPTY_FORM = formOf({});
 
@@ -325,7 +336,7 @@ function loadBody(chosen, f, hasLoaded = false) {
                          kv_gpu: kvGpu >= 0 ? kvGpu : blankReserve,
                          vram_reserve: vramRes >= 0 ? vramRes : blankReserve, ram_reserve: ramRes >= 0 ? ramRes : blankReserve,
                          name: name || null, lora: lora || null, prefer: f.prefer || null, speculative: f.spec },
-                       draft, adv, vis);
+                       draft, adv, vis, f.shards && f.shards.length ? { shards: f.shards } : {});
 }
 
 // The command line that loads the same: what a user can put in a script.
@@ -333,11 +344,12 @@ function commandOf(b, shell) {
   const ps = shell === "powershell";
   // Windows PowerShell 5.1 drops literal double quotes and can consume a trailing backslash
   // when joining native arguments that contain spaces. Pass the native command line in these cases.
-  const strings = [b.model, b.name, b.mmproj, b.lora, ...b.drafters];
+  const strings = [b.model, b.name, b.mmproj, b.lora, ...b.drafters, ...(b.shards || [])];
   const native = ps && strings.some((s) => s && (s.includes('"') || (/\s/.test(s) && s.endsWith("\\"))));
   const nativeQuote = (s) => '"' + s.replace(/(\\*)"/g, '$1$1\\"').replace(/\\+$/, '$&$&') + '"';
   const q = native ? nativeQuote : ps ? psArg : shArg;
   const parts = [b.model ? q(b.model) : "MODEL"];
+  for (const s of b.shards || []) parts.push("--shard " + q(s));
   if (b.ctx) parts.push("--ctx " + b.ctx);
   if (b.kv !== "auto") parts.push("--kv " + b.kv);
   if (b.kv_ram !== "auto") parts.push("--kv-ram " + b.kv_ram);
@@ -500,6 +512,14 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
   useEffect(() => { if (currentAsked) setView("current"); }, [currentAsked]);  // and to the model's card
   const [advOpen, setAdvOpen] = useState(false);
   const [stab, setStab] = useState("general");
+  // The load settings over the library, opened by a gear beside a load: "library" (the load box's), "again" (the load
+  // the server remembers; the settings start from it and go back to what they were when it closes without loading).
+  const [gear, setGear] = useState("");
+  const stash = useRef(null);
+  // Companions picked in a list that the gear moved into the settings: the model they were picked with, the drafter and
+  // projector moved, and the settings they replaced.  Like the list's picks they go with that model's load only: when
+  // another one is chosen, the settings they replaced come back (unless they were changed since).
+  const moved = useRef(null);
   // LoRA adapters on the Hub for the model's base (GET /v1/hub/loras): the base asked for ("": the model card's), the
   // list, and one repository opened (GET /v1/hub/lora: its adapters, each loadable or why not)
   const [loraBase, setLoraBase] = useState("");
@@ -760,11 +780,12 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
       viewed.current = true;
       if (!model.id && !busy && !L.error) setView("library");  // a load that failed shows why first
     }
-    // The settings start from what is loaded, else what the server remembers; and follow a model loaded since, from
-    // this page or from elsewhere.
+    // The settings start from what is loaded, else from the defaults a load from the library takes; and follow a model
+    // loaded since, from this page or from elsewhere, and back to the defaults once none is served.
     const now = loadedWant ? JSON.stringify(loadedWant) : "";
-    if (!filled.current && (L.loaded || L.remembered)) { setF(formOf(L.loaded || L.remembered)); filled.current = true; }
+    if (!filled.current && L.loaded) { setF(formOf(L.loaded)); filled.current = true; }
     else if (now && now !== sawLoaded.current && !busy) setF(formOf(loadedWant));
+    else if (!now && sawLoaded.current && !busy) setF(EMPTY_FORM);
     if (!busy) sawLoaded.current = now;
     if (sawState.current && busyLoad({ state: sawState.current }) && !busy) refreshCached();
     sawState.current = L.state;
@@ -816,31 +837,36 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
     if (hubView.detail) showRepo(hubView.detail.repo, "", hubView.detail.rev);
   }
 
-  // ---- the settings a load takes: those shown with the model served (a change is compared with what it has); with
-  // none served there are none to show, and a load takes the defaults ----
-  const use = model.id ? f : EMPTY_FORM;
+  // ---- the settings a load takes (`f`), and the load they start from (`base`): the model served's; while the
+  // settings beside "Load the last model again" are open, that load's; else none, the defaults a load from the library
+  // takes.  A change is compared with it. ----
+  const againWant = gear === "again" && !loadedWant && L.remembered ? L.remembered : null;
+  const base = loadedWant || againWant;
+  const use = f;
   const diffShown = (a, b) => Object.keys(b).filter((k) => k === "drafter"
     ? a[k].length !== b[k].length || a[k].some((value, i) => value !== b[k][i]) : a[k] !== b[k]);
-  const before = loadedWant ? shown(loadedWant) : null, now = shown(loadBody(loadedWant ? loadedWant.model : "", use, Boolean(loadedWant)));
-  const changed = before ? diffShown(before, now) : [];
+  const before = shown(base || loadBody("", EMPTY_FORM, false)), now = shown(loadBody(base ? base.model : "", use, Boolean(base)));
+  const changed = diffShown(before, now);
   const was = (k) => changed.includes(k) ? (k === "drafter" ? before[k].join(" · ") : before[k]) : null;
   const advChanged = ["width", "head", "weights", "lookup", "trees"].filter((k) => was(k) !== null);
   useEffect(() => { if (advChanged.length) setAdvOpen(true); }, [advChanged.length]);
-  // Companions (custom drafter, vision projector) and a custom API id belong to the model served: do not carry them
-  // onto a different model unless the user edited or picked them for the next load. --prefer, which no control shows,
-  // is the served model's alone: a reload keeps it, a different model takes the server's own.
+  // Companions (custom drafter, vision projector) and a custom API id belong to the model the settings start from: do
+  // not carry them onto a different model unless the user edited or picked them for the next load. --prefer and
+  // --shard, which no control shows, are that model's alone: a reload keeps them, a different model takes the server's
+  // own --prefer and no other files.
   const keepDraft = changed.includes("drafter") || !!use.draftPicked;
   const keepMmproj = changed.includes("mmproj") || !!use.mmprojPicked;
   const keepName = changed.includes("name");
   const keepLora = changed.includes("lora") || !!use.loraPicked;
   function settingsFor(name, overrides) {
     const next = Object.assign({}, use);
-    if (loadedWant && name && name !== loadedWant.model) {
+    if (base && name && name !== base.model) {
       if (!keepDraft) { next.draftSource = "default"; next.savedDraft = null; next.drafter = ""; next.drafterKind = ""; }
       if (!keepMmproj) { next.visionSource = "default"; next.mmproj = ""; }
       if (!keepName) next.name = "";
       if (!keepLora) next.lora = "";
       next.prefer = "";
+      next.shards = [];
     }
     if (overrides && overrides.drafter) Object.assign(next, pickedDrafter(overrides.drafter, overrides.drafterKind));
     if (overrides && overrides.mmproj) {
@@ -851,14 +877,14 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
     }
     return next;
   }
-  const body = (name, overrides) => loadBody(name, settingsFor(name, overrides), Boolean(loadedWant));
+  const body = (name, overrides) => loadBody(name, settingsFor(name, overrides), Boolean(base));
 
-  // Loads `name` with the settings; or `want`, a load the server remembers, as it was.
+  // Loads `name` with the settings; or `want`, a load the server remembers, as it was.  True once the load is asked.
   // same: a reload of the model served (by default, its name the load's; a Hub row says whether its file is the one).
   // fetches: files come from the Hub first (by default, a Hub name the cache has no entry of; the load box knows).
   async function loadModel(name, want, overrides, same = !!loadedWant && name === loadedWant.model,
                            fetches = isHub(name) && !entryOf(name)) {
-    if (!name) { setMsg("Choose a model first."); return; }
+    if (!name) { setMsg("Choose a model first."); return false; }
     const st = tm.state || {}, served = model.id;
     if (served) {
       const lines = [];
@@ -868,19 +894,21 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
       if (fetches) lines.push("The files are fetched first, while " + served + " keeps answering.");
       lines.push("If the new one fails to load, no model is served until another is loaded.");
       if (!await confirmBox(same ? "Reload " + served + " with these settings?" : "Switch to " + (describe(entryOf(name) || { name }, winPaths).quant || name) + "?",
-                            lines, same ? "Reload" : "Switch")) return;
+                            lines, same ? "Reload" : "Switch")) return false;
     }
     setMsg("");
     const reqBody = want || body(name, overrides);
     lastAttempt.current = reqBody;
     const r = await call("POST", "/v1/load", reqBody);
-    if (!r.ok) { setMsg(r.error); return; }
+    if (!r.ok) { setMsg(r.error); return false; }
+    moved.current = null;  // they went with the load they were picked for
     dispatchHub({ type: "clearCompanions" });
     setLocalDraft("");
     setLocalMmproj("");
     setView("current");  // where the fetch's and the load's progress show
     document.getElementById("main").scrollTo({ top: 0 });
     poll();
+    return true;
   }
 
   // The default drafter, as the settings say it: what the server loaded with the model served, when that drafts with
@@ -927,6 +955,48 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
     setView("current");
     setStab("spec");
   };
+  // The load settings over the library, before a load.  From the load box: its companions picked in the list go into
+  // them, so that the settings show what the load takes.  Beside "Load the last model again": from that load, the
+  // settings as they were coming back when they close without loading it.
+  function openGear(mode, overrides, name = "") {
+    setMsg("");
+    if (mode === "again") {
+      if (!L.remembered) return;
+      stash.current = f;
+      setF(formOf(L.remembered));
+    } else if (overrides && (overrides.drafter || overrides.mmproj)) {
+      const next = Object.assign({}, f,
+        overrides.drafter ? pickedDrafter(overrides.drafter, overrides.drafterKind) : {},
+        overrides.mmproj ? { vision: true, visionSource: "custom", mmproj: overrides.mmproj, mmprojPicked: true } : {});
+      const was = moved.current && moved.current.name === name ? moved.current : null;
+      const replaced = Object.assign({}, overrides.drafter ? only(f, kDraftKeys) : {}, overrides.mmproj ? only(f, kMmprojKeys) : {},
+                                     was ? was.replaced : {});  // what the first move replaced stays what comes back
+      moved.current = { name, replaced,
+                        drafter: overrides.drafter ? next.drafter : was ? was.drafter : null,
+                        mmproj: overrides.mmproj ? next.mmproj : was ? was.mmproj : null };
+      setF(next);
+      if (overrides.clear) overrides.clear();
+    }
+    setGear(mode);
+  }
+  function closeGear() {
+    if (gear === "again" && stash.current && !loadedWant) setF(stash.current);
+    stash.current = null;
+    setGear("");
+  }
+  const closeGearRef = useRef(closeGear);
+  closeGearRef.current = closeGear;
+  useEffect(() => {
+    if (!gear) return;
+    const key = (e) => {
+      if (e.key === "Escape" && document.querySelectorAll(".mscrim").length <= 1) { e.stopPropagation(); closeGearRef.current(); }
+    };
+    document.addEventListener("keydown", key, true);
+    const first = document.getElementById("mf-gear-close");
+    if (first) first.focus();
+    return () => document.removeEventListener("keydown", key, true);
+  }, [gear]);
+  useEffect(() => { if (!active && gear) closeGear(); }, [active]);
   const visOff = !f.vision, visCustom = f.visionSource === "custom", mmOwn = f.mmproj.trim();
   const pickVision = (source) => { if (!visOff) setF(Object.assign({}, f, { visionSource: source, mmprojPicked: false })); };
   const visDefault = () => {
@@ -944,7 +1014,8 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
   const loraChg = changed.includes("lora") ? 1 : 0;
   const visChg = ["vision", "mmproj", "vision_device", "vision_quant", "vision_max_tokens"].filter((k) => changed.includes(k)).length;
 
-  function settingsView(cmdModel) {
+  // The load settings for `cmdModel`, in the Current model view or (`dialog`) over the library, by a load's gear.
+  function settingsView(cmdModel, dialog = false) {
     const activeDraft = model.drafter && model.drafter !== "none" ? model.drafter : "";
     const specLoaded = !!activeDraft, visLoaded = !!model.vision;
     // The drafters verified for the model the settings are for: a Hub repository's (GET /v1/hub/files), the served
@@ -976,10 +1047,11 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
     const activeDrafters = model.loaded && !busy ? draftersOf(L).slice() : [];
     if (model.loaded && !busy && activeDraft && /mtp/.test(activeDraft) && !activeDrafters.some((d) => d.kind === "mtp"))
       activeDrafters.unshift({ kind: "mtp", from: "model file" });
+    // With nothing served, the default is what the load finds, not none.
     const specSum = !f.spec ? t("off") : f.draftSource === "custom" && own ? baseName(own, winPaths) : f.draftSource === "saved" ? t("last loaded") :
-                    specLoaded ? t("default") : t("none");
+                    specLoaded || !loadedWant ? t("default") : t("none");
     const visSum = !f.vision ? t("off") : visLoaded ? t(normVisionDev(f.vision_device)) + " · " + normVisionQuant(f.vision_quant) :
-                   visCustom && mmOwn ? baseName(mmOwn, winPaths) : t("none");
+                   visCustom && mmOwn ? baseName(mmOwn, winPaths) : loadedWant ? t("none") : t("auto");
     const loraName = (p) => baseName(trimTrailingSep(p, winPaths), winPaths);
     const loraOwn = (f.lora || "").trim(), loraLoaded = !!(loadedWant && loadedWant.lora);
     const adapters = catalog ? catalog.models.filter((m) => m.kind === "lora") : [];
@@ -987,13 +1059,14 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
     return html`
       <div class="pane lset" id="mf-settings">
         <div class="lset-h">
-          <div><h2>${t("Load settings")}</h2>
-            <p class="lead">${t(loadedWant ? "What the next model loads with. The model being served takes a change when it is reloaded."
-                                           : "What the next model loads with.")}</p></div>
+          <div><h2 id=${dialog ? "mf-gear-title" : undefined}>${t("Load settings")}</h2>
+            <p class="lead">${t(loadedWant && !dialog ? "What the next model loads with. The model being served takes a change when it is reloaded."
+                                                      : "What the next model loads with.")}</p></div>
           ${changed.length ? html`<span class="was">${t(changed.length + " changed")}</span>
-            <button class="linkbtn" id="mf-reset" onClick=${() => { setF(formOf(loadedWant)); setMsg(""); }}>${t("Reset to what is loaded")}</button>
-            <button class="btn primary" id="mf-reload" disabled=${busy} onClick=${() => loadModel(loadedWant.model)}>
-              ${t("Reload with these settings")}</button>` : ""}
+            <button class="linkbtn" id="mf-reset" onClick=${() => { setF(base ? formOf(base) : EMPTY_FORM); setMsg(""); }}>
+              ${t(loadedWant ? "Reset to what is loaded" : base ? "Reset to the last load" : "Reset to the defaults")}</button>
+            ${loadedWant && !dialog ? html`<button class="btn primary" id="mf-reload" disabled=${busy} onClick=${() => loadModel(loadedWant.model)}>
+              ${t("Reload with these settings")}</button>` : ""}` : ""}
         </div>
         ${msg ? html`<div class="banner bad" id="mf-setmsg" style="margin-bottom: 12px">${t(msg)}</div>` : ""}
         <div class="lset-nav">
@@ -1235,6 +1308,9 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
   }
 
   // ---- the rows of what can be loaded, and the box that loads the one chosen ----
+  // The load the library's box would start ({name, label, disabled, run, size, fit}), as this draw made it: the load
+  // settings' own button over the library starts the same.
+  let loadGo = null;
   // rows: {name, title, sub, tags: [[text, tone]], size, off (cannot be chosen), del (a cached model, to delete)}
   function rowsView(rows) {
     const remembered = L.remembered ? L.remembered.model : null;
@@ -1300,6 +1376,7 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
         drafterCached: selDraft ? !!selDraft.cached : true,
         mmprojSize: selMm ? (selMm.size || 0) : 0,
         mmprojCached: selMm ? !!selMm.cached : true,
+        clear: clearPicked,  // once the settings hold them (the load box's gear)
       } : null;
       return { action: null, overrides };
     }
@@ -1361,8 +1438,8 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
     const row = rows.find((r) => r.name === target && !r.off);
     const same = !!row && isServed(row.name, row.disk, row.hub);
     const name = !row ? "" : same ? loadedWant.model : row.name, m = entryOf(name) || (row && entryOf(row.name));
-    const eff = settingsFor(name, overrides), effNow = shown(loadBody(name, eff, Boolean(loadedWant)));
-    const effChanged = before ? diffShown(before, effNow) : [];
+    const eff = settingsFor(name, overrides), effNow = shown(loadBody(name, eff, Boolean(base)));
+    const effChanged = diffShown(before, effNow);
     let label = "Load model", disabled = !name || busy || !!note;
     if (busy) label = L.state === "fetching" ? "Fetching…" : "Loading…";
     else if (same) { label = effChanged.length ? "Reload with these settings" : "Loaded"; disabled = disabled || !effChanged.length; }
@@ -1381,16 +1458,20 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
     const visionBrief = !eff.vision ? "off" : (eff.visionSource === "custom" && eff.mmproj.trim() ? baseName(eff.mmproj.trim(), winPaths) + " · " : "") +
                         t(normVisionDev(eff.vision_device)) + " · " + normVisionQuant(eff.vision_quant);
     const brief = [["context", String(effNow.ctx)], ["KV", effNow.kv], ["drafting", drafting], ["vision", visionBrief]];
+    const run = () => loadModel(name, null, overrides, same, !mainOnDisk || extraFetch > 0);
+    loadGo = { name, label, disabled, run, size: row ? row.size : 0, fit: row ? row.fit : null };
     return html`
       <div class="loadbox" id="mf-loadbox">
         <div class="what">
           ${name ? html`<div class="tn" id="mf-chosen" title=${name}>${name}</div>
-                        <div class="ts" id="mf-chosen-s">${t(what)}<span class="with"> · ${brief.map(([k, v]) => t(k) + " " + t(v)).join(" · ")}${model.id ? " · " : ""}</span>
-                          ${model.id ? html`<button class="linkbtn" id="mf-tosettings" onClick=${() => setView("current")}>${t("Change the settings")}</button>` : ""}</div>`
+                        <div class="ts" id="mf-chosen-s">${t(what)}<span class="with"> · ${brief.map(([k, v]) => t(k) + " " + t(v)).join(" · ")}</span></div>`
                  : html`<div class="ts" id="mf-chosen-s">${t(note || "Choose one of these to load.")}</div>`}
           ${msg ? html`<div class="ts bad" id="mf-msg">${t(msg)}</div>` : ""}
         </div>
-        <button class="btn primary" id="mf-load" disabled=${disabled} onClick=${() => loadModel(name, null, overrides, same, !mainOnDisk || extraFetch > 0)}>${t(label)}</button>
+        <button class=${"btn gearbtn" + (changed.length ? " on" : "")} id="mf-gear" aria-haspopup="dialog"
+                title=${t("Load settings")} aria-label=${t("Load settings")} onClick=${() => openGear("library", overrides, name)}>
+          <${Icon} name="gear"/>${changed.length ? html`<span class="n">${changed.length}</span>` : ""}</button>
+        <button class="btn primary" id="mf-load" disabled=${disabled} onClick=${run}>${t(label)}</button>
       </div>`;
   }
 
@@ -1827,14 +1908,17 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
   };
   const cmdModel = shownRows.includes(target) ? loadNameOf(target, diskOf(target), !!hubRowOf(target))
                  : loadedWant ? loadedWant.model : L.remembered ? L.remembered.model : "";
+  // The model the settings are for: the last load's while its own are open; over the library, the row it has chosen
+  // (none: no model yet); else the one the Current model view shows them for.
+  const panelModel = againWant ? againWant.model : gear ? (shownRows.includes(target) ? cmdModel : "") : cmdModel;
   // The Hub's adapters, asked for when the LoRA tab is shown, again for another model or another base.  A base typed
   // by hand is the model's then shown: another model's is its own again.
-  useEffect(() => setLoraBase(""), [cmdModel]);
-  const loraKey = view === "current" && stab === "lora" ? (loraBase || "model:" + cmdModel) : "";
-  useEffect(() => { if (loraKey) findLoras(loraBase, cmdModel); }, [loraKey]);
+  useEffect(() => setLoraBase(""), [panelModel]);
+  const loraKey = (view === "current" || gear) && stab === "lora" ? (loraBase || "model:" + panelModel) : "";
+  useEffect(() => { if (loraKey) findLoras(loraBase, panelModel); }, [loraKey]);
   // The drafters verified for the model the settings are for, when it is a Hub repository's: offered beside the default.
-  const cmdRepo = cmdModel && isHub(cmdModel) ? repoNameOf(cmdModel) : "";
-  const cmdRev = cmdRepo ? revOf(cmdModel, hubEndpoint) : "";
+  const cmdRepo = panelModel && isHub(panelModel) ? repoNameOf(panelModel) : "";
+  const cmdRev = cmdRepo ? revOf(panelModel, hubEndpoint) : "";
   const cmdRepoKey = cmdRepo ? repoSpec(cmdRepo, cmdRev) : "";
   useEffect(() => {
     if (!cmdRepoKey || verifiedOf[cmdRepoKey]) return;
@@ -1849,7 +1933,8 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
     });
     return () => { live = false; };
   }, [cmdRepoKey, hubView.detail]);
-  const again = L.remembered ? { model: L.remembered.model, load: () => loadModel(L.remembered.model, L.remembered) } : null;
+  const again = L.remembered ? { model: L.remembered.model, load: () => loadModel(L.remembered.model, L.remembered),
+                                 settings: () => openGear("again") } : null;
   const retryWant = L.target
     ? (lastAttempt.current && lastAttempt.current.model === L.target ? lastAttempt.current
        : L.remembered && L.remembered.model === L.target ? L.remembered
@@ -1860,6 +1945,56 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
   const stateTone = L.state === "ready" ? "ok" : L.state === "failed" ? "bad" : busy ? "warn" : "";
   const stateWord = L.state === "fetching" ? t("Fetching") + (L.progress && L.progress.total ? " " + fmt(100 * L.progress.done / L.progress.total) + "%" : "") :
                     L.state === "loading" ? t("Loading") : L.state === "failed" ? t("Failed") : model.id ? model.id : "";
+  const libraryDetail = hubTab ? hubDetail() : pickedModel ? modelDetail(pickedModel) : localDetail();  // sets loadGo
+  // Another model chosen: the companions the gear moved in for the one before leave the settings.
+  const chosenName = loadGo ? loadGo.name : "";
+  useEffect(() => {
+    const m = moved.current;
+    if (!m || m.name === chosenName) return;
+    moved.current = null;
+    setF((current) => {
+      const back = Object.assign({},
+        m.drafter !== null && current.draftPicked && current.drafter === m.drafter ? only(m.replaced, kDraftKeys) : {},
+        m.mmproj !== null && current.mmprojPicked && current.mmproj === m.mmproj ? only(m.replaced, kMmprojKeys) : {});
+      return Object.keys(back).length ? Object.assign({}, current, back) : current;
+    });
+  }, [chosenName]);
+
+  // The load settings over the page, by a load's gear: the same panel as the Current model view's (that view leaves
+  // it out meanwhile, the page holding one of each of its fields), the model they are for and what is known of it
+  // before it loads (its file's size and where it goes, a Hub repository's own context), and the load itself.
+  function gearDialog() {
+    if (!gear) return "";
+    const entry = againWant ? entryOf(againWant.model) : null;
+    const go = againWant
+      ? { name: againWant.model, label: "Load model", disabled: busy, size: entry ? entry.size : 0, fit: entry ? entry.fit : null,
+          run: () => loadModel(againWant.model, null, null, false) }
+      : loadGo;
+    const name = go ? go.name : "";
+    const hubInfo = name && isHub(name) && hubDetailMatch && repoNameOf(name) === hubView.sel ? hubDetailMatch.info || {} : {};
+    const start = async () => { if (go && await go.run()) closeGear(); };
+    return html`
+      <div class="mscrim lset-scrim" id="mf-gear-dialog" onClick=${(e) => { if (e.target === e.currentTarget) closeGear(); }}>
+        <div class="modal lset-modal" role="dialog" aria-modal="true" aria-labelledby="mf-gear-title">
+          <div class="lset-mtop">
+            <div class="lset-mwhat">
+              <div class="lset-mname" id="mf-gear-model" title=${name}>${name || t("Choose a model first.")}</div>
+              ${name ? html`<div class="lset-mfacts" id="mf-gear-facts">
+                ${go.size ? html`<span>${sized(go.size)}</span>` : ""}
+                ${hubInfo.context ? html`<span>${t("context")} ${fmt(hubInfo.context)}</span>` : ""}
+                ${go.size || go.fit ? html`<${FitTag} size=${go.size} fit=${go.fit} serving=${false}/>` : ""}</div>` : ""}
+            </div>
+            <button class="iconbtn" id="mf-gear-close" title=${t("Close")} aria-label=${t("Close")} onClick=${closeGear}><${Icon} name="close"/></button>
+          </div>
+          <div class="lset-mbody">${settingsView(panelModel, true)}</div>
+          <div class="lset-mfoot">
+            <em class="lset-mnote">${t("Auto is decided as the model loads, from the GPU and host memory free then.")}</em>
+            <button class="btn" id="mf-gear-done" onClick=${closeGear}>${t(againWant ? "Cancel" : "Done")}</button>
+            <button class="btn primary" id="mf-gear-load" disabled=${!go || !name || go.disabled} onClick=${start}>${t(go ? go.label : "Load model")}</button>
+          </div>
+        </div>
+      </div>`;
+  }
   return html`
     <div class="tabs mtabs" role="tablist" id="mv-tabs">
       <button role="tab" data-view="current" aria-selected=${String(current)} onClick=${() => setView("current")}>
@@ -1868,7 +2003,7 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
     </div>
     <div class="mview" id="mv-current" hidden=${!current}>
       <div class="sec"><div class="pane statbar"><${Serving} tm=${tm} again=${again} retry=${retry} browse=${() => setView("library")} winPaths=${winPaths}/></div></div>
-      ${model.id ? html`<div class="sec">${settingsView(cmdModel)}</div>` : ""}
+      ${model.id && !gear ? html`<div class="sec">${settingsView(cmdModel)}</div>` : ""}
     </div>
     <div class="sec hubsec" id="mv-library" hidden=${current}>
       <div class="pane hub">
@@ -1913,8 +2048,9 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
           </div>` : null}
         <div class="hub-b">
           <div class="hub-list" id=${hubTab ? "hf-list" : "lc-list"}>${hubTab ? hubList() : localList()}</div>
-          <div class="hub-detail">${hubTab ? hubDetail() : pickedModel ? modelDetail(pickedModel) : localDetail()}</div>
+          <div class="hub-detail">${libraryDetail}</div>
         </div>
       </div>
-    </div>`;
+    </div>
+    ${gearDialog()}`;
 }

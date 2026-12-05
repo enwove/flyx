@@ -341,6 +341,8 @@ add_executable(strata_profile_test backends/cuda/strata_profile_test.cpp
 target_include_directories(strata_profile_test PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include)
 add_executable(copy_calendar_test backends/cuda/copy_calendar_test.cpp)
 target_include_directories(copy_calendar_test PRIVATE ${CMAKE_SOURCE_DIR})
+flyx_add_unit_test(working_set_test backends/cuda/working_set_test.cpp Threads::Threads)
+target_sources(working_set_test PRIVATE ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/working_set.cpp)
 add_executable(gemm_q8_tma_probe_test backends/cuda/gemm_q8_tma_probe_test.cpp)
 target_include_directories(gemm_q8_tma_probe_test PRIVATE ${CMAKE_SOURCE_DIR})
 add_executable(host_link_test backends/cuda/host_link_test.cpp
@@ -470,6 +472,8 @@ flyx_add_py_test(server_ephemeral_port ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-ser
                  ARGS $<TARGET_FILE:flyx-cli> TIMEOUT 45)
 flyx_add_py_test(remembered_model ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/remembered_model.py
                  ARGS $<TARGET_FILE:flyx-cli> ${ASSETS}/tiny.flyx FIXTURES assets)
+flyx_add_py_test(server_load_options ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/load_options.py
+                 ARGS $<TARGET_FILE:flyx-cli> ${ASSETS}/tiny.flyx FIXTURES assets TIMEOUT 90)
 flyx_add_py_test(server_lan_access ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/lan_access.py
                  ARGS $<TARGET_FILE:flyx-cli> ${ASSETS}/tiny.flyx FIXTURES assets)
 flyx_add_py_test(lora_load ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/lora_load.py
@@ -552,6 +556,7 @@ flyx_register_test(draft_ring draft_ring_test)
 flyx_register_test(window_ring window_ring_test)
 flyx_register_test(strata_profile strata_profile_test)
 flyx_register_test(copy_calendar copy_calendar_test)
+flyx_register_test(working_set working_set_test)
 flyx_register_test(gemm_q8_tma_probe gemm_q8_tma_probe_test)
 flyx_register_test(host_link host_link_test)
 add_test(NAME parked_edit COMMAND parked_edit_test ${ASSETS}/tiny.flyx)

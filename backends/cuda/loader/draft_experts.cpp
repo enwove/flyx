@@ -11,6 +11,7 @@
 #include <thread>
 
 #include "backends/cuda/runtime/offload/expert_profile.h"
+#include "backends/cuda/runtime/working_set.h"
 #include "ops/dtype/ggml.h"
 #include "ops/dtype/quantize.h"
 
@@ -208,6 +209,7 @@ bool draft_experts(const flyx_model_desc& d, const BackendOptions& o, bool fill,
       auto& held = de.bytes[i];
       held.resize(v.nbytes);
       requantize(src, dtype, held.data(), std::max<size_t>(1, std::min<size_t>(std::thread::hardware_concurrency(), 32)));
+      trim_mapped_pages(src.data, size_t(src.nbytes));  // bind reads the new blocks, not these
       v.data = held.data();
     }
     de.weights[size_t(ws[i])].t = &v;
