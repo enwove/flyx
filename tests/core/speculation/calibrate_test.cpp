@@ -361,6 +361,25 @@ void skewed_mean_se_and_retry_pairing() {
           "unmeasured long-context placeholders stay implausible with zero slope (plausible=" +
               std::to_string(int(plausible)) + ", slope0=" + std::to_string(per_tok.empty() ? -1.0 : per_tok[0]) + ")");
   }
+  // (e) round_repeats: a kept MTP's round (no Student-t guard reads it) is timed once as without the guard, no SE;
+  // plain decoding's beside it keeps its 5 repetitions, mean and SE.
+  {
+    g = Fake{};
+    g.use_fake_clock = true;
+    g.rep_ms[p0] = {10.0, 10.0, 10.0, 10.0, 50.0};
+    g.rep_ms[p1] = {30.0, 20.0, 20.0, 20.0, 20.0};
+    std::vector<double> ms, se;
+    std::vector<bool> timed;
+    const std::vector<int> once = {0, 1};
+    flyx::spec::TimedGroup grp{&rounds, &labels, "round", &ms, flyx::spec::kOffloadTimingReps, &timed, &se, 3};
+    grp.round_repeats = &once;
+    const int rc = flyx::spec::time_rounds(&api, nullptr, nullptr, 16, prompt, {grp}, 0, 0);
+    check(rc == 0 && timed == std::vector<bool>({true, true}) && std::abs(ms[0] - 18.0) < 1e-6 &&
+              std::abs(se[0] - 8.0) < 1e-6 && std::abs(ms[1] - 30.0) < 1e-6 && se[1] == 0.0 &&
+              g.rep_ms[p1].size() == 4,
+          "round_repeats: the unpriced round timed once (30.0, no SE) beside plain's 5 (18.0 +- 8.0), got " +
+              std::to_string(ms[1]) + " with " + std::to_string(5 - int(g.rep_ms[p1].size())) + " timings");
+  }
   flyx::os::set_now_ms_for_test(prev_clock);
 }
 

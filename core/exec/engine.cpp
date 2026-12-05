@@ -923,12 +923,19 @@ bool Engine::calibrate_round_timings(std::string* err) {
       restarting = restarting || (plans_.drafters[i] >= 0 && plans_.widths[i] == 0);
     // When offloading weights with a drafter or prompt lookup under elastic loading, time kOffloadTimingReps (5)
     // independent repetitions and keep the sample mean + sample-mean SE so offload policy uses a matching Student-t
-    // guard.
+    // guard.  A kept MTP's rounds (drafter_unpriced_) are timed as without that guard: no evaluation reads them.
     const bool offload_multi = offloading_weights_ && (model_->drafters() > 0 || !plans_.given.empty()) &&
                                opt_.elastic_load && opt_.width < 0 && opt_.cycle.empty();
     const int reps = offload_multi ? std::max(restarting ? 2 : 1, spec::kOffloadTimingReps) : (restarting ? 2 : 1);
+    std::vector<int> unpriced_reps;
+    if (offload_multi && drafter_unpriced_) {
+      unpriced_reps.assign(plans_.rounds.size(), 0);
+      for (size_t i = 0; i < plans_.drafters.size() && i < unpriced_reps.size(); ++i)
+        if (plans_.drafters[i] >= 0) unpriced_reps[i] = restarting ? 2 : 1;
+    }
     std::vector<spec::TimedGroup> groups = {{&plans_.rounds, &labels, "round", &round_ms_, reps, &round_timed_,
                                              offload_multi ? &round_ms_se_ : nullptr, 3}};
+    if (!unpriced_reps.empty()) groups[0].round_repeats = &unpriced_reps;
     std::vector<int32_t> lookup_drafts;
     if (!plans_.given.empty()) {
       if (!prompt.empty()) {
@@ -2361,6 +2368,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   const bool mtp_kept = !drafter_named && !recommended && opt_.elastic_load && opt_.speculative && fit_experts &&
                         asked_drafter != interfaces::DrafterMode::kNone && model_->drafters() == 1 &&
                         std::string_view(model_->drafter_name(0)) == "mtp" && expert_plane_stride(*model_) > 0;
+  drafter_unpriced_ = mtp_kept;
   if (mtp_kept) {
     drafter_named = true;
     listed = model_->drafter_name(0);

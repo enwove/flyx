@@ -220,13 +220,15 @@ int time_rounds(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill
       // When grp.se is requested, keep the sample mean across repetitions paired with its sample-mean SE so the
       // Student-t guard uses matching estimators; otherwise keep the fastest repetition as before.
       const int warm = 1, timed = std::max(1, grp.timed_rounds);
-      const int reps = std::max(1, grp.repeats);
+      const bool own_reps = grp.round_repeats && i < grp.round_repeats->size() && (*grp.round_repeats)[i] > 0;
+      const int reps = own_reps ? (*grp.round_repeats)[i] : std::max(1, grp.repeats);
+      const bool with_se = grp.se && !own_reps;
       const bool use_given_drafts = grp.draft_tokens && !grp.draft_tokens->empty() && grp.widths &&
                                     i < grp.widths->size() && (*grp.widths)[i] > 0;
       const int seq_cap = static_cast<int>(prompt.size()) + Scratch::kRoom;
       double best = 0;
       std::vector<double> rep_samples;
-      if (grp.se) rep_samples.reserve(static_cast<size_t>(reps));
+      if (with_se) rep_samples.reserve(static_cast<size_t>(reps));
       for (int rep = 0; ok && rep < reps; ++rep) {
         ok = start();
         int seq_pos = static_cast<int>(prompt.size());
@@ -267,11 +269,11 @@ int time_rounds(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill
         const double t = (os::now_ms() - t0) / timed;
         if (ok) {
           if (rep == 0 || t < best) best = t;
-          if (grp.se) rep_samples.push_back(t);
+          if (with_se) rep_samples.push_back(t);
         }
       }
       if (ok) {
-        if (grp.se && !rep_samples.empty()) {
+        if (with_se && !rep_samples.empty()) {
           const size_t n = rep_samples.size();
           double mean = 0.0;
           for (double v : rep_samples) mean += v;

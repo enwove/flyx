@@ -870,6 +870,7 @@ class Engine {
   std::vector<double> round_ms_se_;         // ... sample SE across timing repetitions (ms; 0 when single rep)
   std::vector<bool> round_timed_;           // ... whether each was timed (not time_rounds' 1.0 stand-in)
   bool offloading_weights_ = false;         // current open offloads target experts or dense layers
+  bool drafter_unpriced_ = false;           // a kept MTP (load_impl's mtp_kept): no load-time evaluation prices it
   std::vector<double> lookup_ms_;           // measured cost of each lookup plan (core/speculation)
   std::vector<double> lookup_ms_se_;        // ... sample SE across timing repetitions (ms; 0 when single rep)
   std::vector<bool> lookup_timed_;          // ... whether each lookup plan was timed
