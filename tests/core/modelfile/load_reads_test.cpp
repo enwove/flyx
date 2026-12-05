@@ -101,6 +101,39 @@ void test_reads(const std::filesystem::path& a_path, const std::filesystem::path
     check(!unbuffered || rep.failed == 0, "no read failed");
   }
 
+  {  // The record: the bytes served as the mappings' address ranges, merged, and a range read again counted again.
+    LoadReads reads({&a}, LoadReads::Probe::none, 6);
+    const flyx_file_reads& r = *reads.abi();
+    auto take = [&](size_t offset, size_t bytes) {
+      const int64_t t = r.begin(r.ctx, a.data() + offset, bytes);
+      const bool same = same_bytes(r, t, a.data() + offset, bytes, nullptr);
+      r.end(r.ctx, t);
+      return same;
+    };
+    check(take(0, 8192) && take(8192, 4096) && take(4096, 4196) && take(65536, 1000), "the record's ranges' bytes");
+    // Begun and ended unwaited: read or not, never served.
+    const int64_t unwaited = r.begin(r.ctx, a.data() + (1 << 20), 4096);
+    check(unwaited > 0, "an unwaited range gets a ticket");
+    r.end(r.ctx, unwaited);
+    const LoadReads::Record rec = reads.record();
+    check(rec.offered, "a record says the reads were offered");
+    if (unbuffered) {
+      // 4096 .. 8292 again: 4096 bytes of the first range and 100 of the second.
+      check(rec.report.reads >= 4 && rec.report.repeated == 1 && rec.report.repeated_bytes == 4196,
+            "a range read again counts its bytes read before (" + std::to_string(rec.report.repeated_bytes) + ")");
+      check(rec.served.size() == 2, "touching ranges merge: 0 .. 12288 and 65536 .. 66536");
+      check(rec.served_within(a.data(), 12288) == 12288 &&
+                rec.served_within(a.data() + 12288, 65536 - 12288) == 0 &&
+                rec.served_within(a.data() + 65000, 2000) == 1000 && rec.served_within(a.data() + 100, 50) == 50,
+            "served_within counts the bytes of a range that were served");
+      check(rec.served_within(a.data() + (1 << 20), 4096) == 0, "a range ended unwaited was not served");
+    } else {
+      check(rec.report.reads == 0 && rec.served.empty(), "nothing read without an unbuffered open");
+    }
+    check(LoadReads::Record{}.served_within(a.data(), 100) == 0 && !LoadReads::Record{}.offered,
+          "an empty record served nothing");
+  }
+
   {  // Waited for out of order: the last one first (past kHeld), ends in another order, and the other file.
     LoadReads reads({&a, &b}, LoadReads::Probe::none, 2);
     const flyx_file_reads& r = *reads.abi();
@@ -198,6 +231,21 @@ void test_reads(const std::filesystem::path& a_path, const std::filesystem::path
   }
 }
 
+// The longest range read (FLYX_FILE_READS_MAX_BYTES) in a file longer than it: one byte more is declined.
+void test_longest(const std::filesystem::path& path) {
+  std::filesystem::resize_file(path, 0);
+  std::filesystem::resize_file(path, FLYX_FILE_READS_MAX_BYTES + 4096);
+  std::string err;
+  MappedFile f;
+  check(f.open(path.string(), &err), "a file past the longest read maps: " + err);
+  LoadReads reads({&f}, LoadReads::Probe::none, 7);
+  const flyx_file_reads& r = *reads.abi();
+  const int64_t longest = r.begin(r.ctx, f.data(), FLYX_FILE_READS_MAX_BYTES);
+  check(longest > 0, "the longest range gets a ticket");
+  r.end(r.ctx, longest);
+  check(r.begin(r.ctx, f.data(), FLYX_FILE_READS_MAX_BYTES + 1) == 0, "one byte more is declined");
+}
+
 }  // namespace
 
 int main() {
@@ -207,6 +255,7 @@ int main() {
   const auto a = dir / ("flyx-load-reads-a-" + pid + ".bin");
   const auto b = dir / ("flyx-load-reads-b-" + pid + ".bin");
   test_reads(a, b);
+  test_longest(a);
   std::error_code ec;
   std::filesystem::remove(a, ec);
   std::filesystem::remove(b, ec);

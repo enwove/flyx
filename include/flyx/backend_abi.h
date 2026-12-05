@@ -1240,7 +1240,11 @@ typedef enum {
  *          backend reads src);
  *   end    gives the ticket back, waited or not: every ticket begun is ended before open() returns.
  * Reads are served in the order begun, two or three at once, except that a ticket waited for goes first; a backend
- * may begin the ranges it will read next before it waits for the one it reads now. */
+ * may begin the ranges it will read next before it waits for the one it reads now.  begin declines a range longer
+ * than FLYX_FILE_READS_MAX_BYTES, so that the core's buffers stay a few of that size.  No callback throws. */
+/* 64 MiB: the CUDA loader's staging slot, whose file rows are the longest range it asks for (a GGML block's bytes in
+ * the file are at most its packed bytes and scales on the device; an NVFP4 row's are equal). */
+#define FLYX_FILE_READS_MAX_BYTES ((uint64_t)64 << 20)
 typedef struct {
   void* ctx;
   int64_t (*begin)(void* ctx, const void* src, uint64_t bytes);

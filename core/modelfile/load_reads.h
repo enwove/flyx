@@ -47,8 +47,10 @@ class LoadReads {
   void end(int64_t ticket);
 
   // Two reads in flight: on Windows NTFS serializes unbuffered reads of a mapped file, so the second keeps the drive
-  // busy across the first one's completion; a single read of 16 MiB or more already fills the drive's queue
-  // (f3: 4.0-4.35 GB/s at 16-64 MiB, against 4.45 without a mapping).
+  // busy across the first one's completion, and more add nothing measurable.  64 MiB reads of a mapped file from one
+  // thread, three runs of each depth interleaved (GB/s): a Crucial P310 1 TB 3.9-4.0 one in flight, 4.0-4.25 two,
+  // 4.15-4.4 three or four, 3.7-4.4 eight; an XG7000 2 TB 3.45-4.4 one, 3.8-4.6 two, 3.9-4.6 three or four, 3.85-4.2
+  // eight (both PCIe 4.0 NVMe, f3).  SATA, USB, RAID and PCIe 5.0 drives are not measured.
   static constexpr int kInFlight = 2;
   // Buffers that hold bytes: the reads in flight and the one the backend works on.  A ticket waited for is read even
   // past it (the backend holds more than one).
@@ -60,7 +62,8 @@ class LoadReads {
     uint64_t declined_bytes = 0;  // declined otherwise: outside the mappings, no unbuffered open, no calibration
     uint64_t failed_bytes = 0;    // a read failed (the backend reads the mapping)
     uint64_t untested_bytes = 0;  // of read_bytes and failed_bytes: read with no probe (reads were in flight)
-    int reads = 0, resident = 0, declined = 0, failed = 0, untested = 0;
+    uint64_t repeated_bytes = 0;  // of read_bytes: bytes an earlier read had read (a range the backend asked twice)
+    int reads = 0, resident = 0, declined = 0, failed = 0, untested = 0, repeated = 0;
     int probes = 0;       // residency probes made (a range probed and then ended unread counts)
     double read_ms = 0;   // wall time with a read in flight
     double probe_ms = 0;  // spent on residency probes and their calibration
@@ -68,6 +71,16 @@ class LoadReads {
   };
   Report report() const;
   std::string what() const;  // one line for the load's report
+
+  // What the reads were, kept past them (Engine::load_reads): the report and the bytes the backend took from them (a
+  // wait that returned a buffer), as address ranges of the mappings, merged.
+  struct Record {
+    bool offered = false;  // the open was given these reads
+    Report report;
+    std::map<uintptr_t, uintptr_t> served;  // first byte -> one past the last
+    uint64_t served_within(const void* src, uint64_t bytes) const;  // of src .. src + bytes, the bytes served
+  };
+  Record record() const;
 
  private:
   struct Buffer {
@@ -83,6 +96,7 @@ class LoadReads {
     bool waited = false;  // a wait() is blocked on it: read before the queue
     bool probed = false;  // resident is a probe's answer
     bool resident = false;
+    bool served = false;  // a wait returned its buffer (Record::served has its bytes)
     Buffer buf;
     size_t lead = 0;  // offset - its page's offset
     std::unique_ptr<os::DirectRead> rd;
@@ -98,9 +112,11 @@ class LoadReads {
   bool probe_ticket(std::unique_lock<std::mutex>& lk, int64_t id);
   void calibrate(size_t file, uint64_t offset);
   const os::DirectFile* direct(size_t file);
-  Buffer take_buffer(size_t bytes);  // under mu_
-  void give_buffer(Buffer b);        // under mu_
+  Buffer take_buffer(size_t bytes, size_t alignment);  // under mu_
+  void give_buffer(Buffer b);                          // under mu_
   uint64_t next_random();
+  // Under mu_: adds first .. end to spans, merged; returns the bytes of it spans held before.
+  static uint64_t add_span(std::map<uintptr_t, uintptr_t>& spans, uintptr_t first, uintptr_t end);
 
   std::vector<const os::MappedFile*> files_;
   std::vector<std::unique_ptr<os::DirectFile>> direct_;  // reader thread only
@@ -121,6 +137,8 @@ class LoadReads {
   int64_t next_ticket_ = 1;
   bool stop_ = false;
   Report report_;
+  std::map<uintptr_t, uintptr_t> read_;    // the bytes read from the disk (Report::repeated_bytes)
+  std::map<uintptr_t, uintptr_t> served_;  // Record::served
   double busy_since_ = -1;
   std::thread thread_;
 };

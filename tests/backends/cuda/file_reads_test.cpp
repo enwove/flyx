@@ -4,6 +4,7 @@
 // LoadReads, the bytes of a model file's mapping whatever the order.
 
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -168,7 +169,17 @@ void test_over_load_reads(const std::filesystem::path& path) {
   }
   check(same, "the loader's ranges over the core's reads are the file's bytes");
   const auto rep = core.report();
-  check(rep.reads + rep.declined + rep.failed > 0, "the core counted the reads");
+  if (!mf.open_unbuffered()) {
+    std::printf("  --   the core's reads: %s does not open unbuffered here (the mapping served every range)\n",
+                path.string().c_str());
+    return;
+  }
+  // Every chunk once and the other weight's range, which repeats 4096 bytes of the first chunk.
+  const int ranges = int((size + chunk - 1) / chunk) + 1;
+  check(rep.reads == ranges && rep.read_bytes == size + 4096 && rep.declined == 0 && rep.failed == 0,
+        "the core read every range asked: " + std::to_string(rep.reads) + " of " + std::to_string(ranges) + ", " +
+            std::to_string(rep.read_bytes) + " bytes");
+  check(rep.repeated == 1 && rep.repeated_bytes == 4096, "and counted the bytes it read twice");
 }
 
 }  // namespace

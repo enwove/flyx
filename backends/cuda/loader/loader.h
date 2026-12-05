@@ -3,8 +3,10 @@
 // keeping transient dedup maps and double-buffered staging scoped to bind() instead of flyx_bmodel.
 #pragma once
 
+#include <algorithm>
 #include <functional>
 #include <memory>
+#include <span>
 #include <unordered_map>
 #include <vector>
 
@@ -179,6 +181,23 @@ class WeightLoader {
   VisionLin vision_lin_stack(const std::vector<int>& ws, int* rows_out = nullptr);
 
  private:
+  // How expert_mat copies a 3D expert weight at a split, and so the file ranges the core's reads are asked for: its
+  // only plan, which expert_ahead queues ahead from and expert_mat's loops take (FileReads matches a range queued
+  // ahead only on its exact start and length).
+  struct ExpertCopy {
+    size_t all = 0, E = 0, N = 0, K = 0;  // experts in the file, experts copied to the device, rows each, columns
+    bool direct = false;                  // mapped experts: every expert's rows copied, the cold ones to host pages
+    std::span<const int> order;           // direct: the experts in the order copied (empty: the file's)
+    // The NVFP4 and GGML-block copies, a staging slot's rows at a time (chunk 0: another format, copied otherwise):
+    // rows copied in all, each file_row bytes of the file from `file` on.
+    const uint8_t* file = nullptr;
+    size_t rows = 0, file_row = 0, chunk = 0;
+    bool reads() const { return chunk && order.empty(); }  // the chunks in the file's order: the core's reads of them
+    const uint8_t* at(size_t r0) const { return file + r0 * file_row; }
+    size_t rows_at(size_t r0) const { return std::min(chunk, rows - r0); }
+  };
+  ExpertCopy expert_copy(int w, int hot, bool mapped) const;
+  void queue_expert_reads(const ExpertCopy& c);  // reads_.ahead of each chunk, where c.reads()
   Lin pack_quantize_nvfp4(const std::vector<int>& ws, int* rows_out, const std::vector<RowOrder>& orders);
   void parallel_rows(size_t n, const std::function<void(size_t, size_t)>& fn);
 

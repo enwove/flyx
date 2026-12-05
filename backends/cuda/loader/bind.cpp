@@ -2007,8 +2007,10 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
   if (m->cpu_expert_arithmetic) say_cpu_path(offload.cpu_why);
   const auto& streamed = offload.stream.blocks;
   if (!streamed.empty() || offload.cold.pairs || offload.direct) m->offload = std::make_unique<OffloadRuntime>();
+  bool experts_reordered = false;  // mapped experts copied in the order of a profile (expert_load_order)
 #ifdef _WIN32
   if (offload.direct && m->opt.expert_load_order && m->opt.expert_adapt && m->opt.expert_profile != "0") {
+    experts_reordered = true;
     // Match the binder's target-then-drafter order for the profile fingerprint and page-score ties.
     for (bool draft : {false, true})
       for (int i = 0; i < d.n_blocks; ++i)
@@ -2042,8 +2044,10 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
   // Where the core reads the file (flyx_file_reads), the target's experts, most of a MoE model's bytes, are queued in
   // the order pass 1 copies them, on the loader that copies them, so that the disk reads them while it binds
   // everything else: the core reads them in turn, as far ahead of their copies as its few buffers allow, and a read
-  // the loader waits for goes first.
-  if (L.reads_file())
+  // the loader waits for goes first.  Not where experts are copied in another order: those come from the mapping,
+  // whose page reads wait behind unbuffered reads of the same file in flight (NTFS: core/modelfile/load_reads.h), so
+  // nothing is queued across tensors then.
+  if (L.reads_file() && !experts_reordered)
     for (int i = 0; i < d.n_blocks; ++i)
       if (!is_draft[size_t(i)] && d.blocks[i].kind == FLYX_BLOCK_MOE)
         moe_ahead(streaming && streamed[size_t(i)] ? *streaming : L, d.blocks[i].moe, offload);

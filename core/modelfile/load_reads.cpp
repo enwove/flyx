@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <iterator>
 
 namespace flyx {
 
@@ -39,10 +40,28 @@ LoadReads::LoadReads(std::vector<const os::MappedFile*> files, Probe probe, uint
       direct_tried_(files_.size(), false),
       probe_(probe),
       rng_(seed ? seed : fresh_seed()) {
+  // Nothing throws across the C ABI: a ticket that cannot be made is declined, a wait that fails reads the mapping.
   abi_.ctx = this;
-  abi_.begin = [](void* c, const void* src, uint64_t bytes) { return static_cast<LoadReads*>(c)->begin(src, bytes); };
-  abi_.wait = [](void* c, int64_t ticket) { return static_cast<LoadReads*>(c)->wait(ticket); };
-  abi_.end = [](void* c, int64_t ticket) { static_cast<LoadReads*>(c)->end(ticket); };
+  abi_.begin = [](void* c, const void* src, uint64_t bytes) -> int64_t {
+    try {
+      return static_cast<LoadReads*>(c)->begin(src, bytes);
+    } catch (...) {
+      return 0;
+    }
+  };
+  abi_.wait = [](void* c, int64_t ticket) -> const void* {
+    try {
+      return static_cast<LoadReads*>(c)->wait(ticket);
+    } catch (...) {
+      return nullptr;
+    }
+  };
+  abi_.end = [](void* c, int64_t ticket) {
+    try {
+      static_cast<LoadReads*>(c)->end(ticket);
+    } catch (...) {
+    }
+  };
   thread_ = std::thread([this] { run(); });
 }
 
@@ -59,7 +78,7 @@ LoadReads::~LoadReads() {
 
 int64_t LoadReads::begin(const void* src, uint64_t bytes) {
   const auto at = reinterpret_cast<uintptr_t>(src);
-  for (size_t i = 0; src && bytes && i < files_.size(); ++i) {
+  for (size_t i = 0; src && bytes && bytes <= FLYX_FILE_READS_MAX_BYTES && i < files_.size(); ++i) {
     const auto base = reinterpret_cast<uintptr_t>(files_[i]->data());
     const uint64_t size = files_[i]->size();
     if (!base || at < base || bytes > size || at - base > size - bytes) continue;
@@ -91,7 +110,13 @@ const void* LoadReads::wait(int64_t ticket) {
     cv_.notify_all();
     cv_.wait(lk, [&] { return !pending(); });
   }
-  return t.state == State::ready ? t.buf.p + t.lead : nullptr;
+  if (t.state != State::ready) return nullptr;
+  if (!t.served) {
+    t.served = true;
+    const uintptr_t first = reinterpret_cast<uintptr_t>(files_[t.file]->data()) + t.offset;
+    add_span(served_, first, first + t.bytes);
+  }
+  return t.buf.p + t.lead;
 }
 
 void LoadReads::end(int64_t ticket) {
@@ -117,6 +142,43 @@ LoadReads::Report LoadReads::report() const {
   return report_;
 }
 
+LoadReads::Record LoadReads::record() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  Record r;
+  r.offered = true;
+  r.report = report_;
+  r.served = served_;
+  return r;
+}
+
+uint64_t LoadReads::Record::served_within(const void* src, uint64_t bytes) const {
+  const auto first = reinterpret_cast<uintptr_t>(src), end = first + bytes;
+  uint64_t n = 0;
+  auto it = served.upper_bound(first);
+  if (it != served.begin()) --it;
+  for (; it != served.end() && it->first < end; ++it) {
+    const uintptr_t a = std::max(it->first, first), b = std::min(it->second, end);
+    if (b > a) n += b - a;
+  }
+  return n;
+}
+
+uint64_t LoadReads::add_span(std::map<uintptr_t, uintptr_t>& spans, uintptr_t first, uintptr_t end) {
+  uint64_t before = 0;
+  uintptr_t lo = first, hi = end;
+  auto it = spans.upper_bound(first);
+  if (it != spans.begin() && std::prev(it)->second >= first) --it;  // reaches first from below
+  while (it != spans.end() && it->first <= end) {
+    const uintptr_t a = std::max(it->first, first), b = std::min(it->second, end);
+    if (b > a) before += b - a;
+    lo = std::min(lo, it->first);
+    hi = std::max(hi, it->second);
+    it = spans.erase(it);
+  }
+  spans[lo] = hi;
+  return before;
+}
+
 std::string LoadReads::what() const {
   const Report r = report();
   auto gb = [](uint64_t b) { return double(b) / 1e9; };
@@ -125,10 +187,11 @@ std::string LoadReads::what() const {
                 "%.2f GB read from the disk unbuffered in %d reads (%.2f GB/s while reading), %.2f GB in %d ranges "
                 "found in the file cache, %.2f GB in %d ranges declined, %.2f GB in %d failed reads; %d residency "
                 "probes with no read in flight, %.0f ms (a page from the disk %.3f ms, from the cache %.3f ms), %.2f GB "
-                "in %d ranges read untested while reads were in flight",
+                "in %d ranges read untested while reads were in flight, %.2f GB read again in %d reads",
                 gb(r.read_bytes), r.reads, r.read_ms > 0 ? gb(r.read_bytes) / (r.read_ms / 1e3) : 0.0,
                 gb(r.resident_bytes), r.resident, gb(r.declined_bytes), r.declined, gb(r.failed_bytes), r.failed,
-                r.probes, r.probe_ms, r.disk_ms, r.hit_ms, gb(r.untested_bytes), r.untested);
+                r.probes, r.probe_ms, r.disk_ms, r.hit_ms, gb(r.untested_bytes), r.untested, gb(r.repeated_bytes),
+                r.repeated);
   return line;
 }
 
@@ -202,10 +265,12 @@ bool LoadReads::probe_ticket(std::unique_lock<std::mutex>& lk, int64_t id) {
   return true;
 }
 
-LoadReads::Buffer LoadReads::take_buffer(size_t bytes) {
+LoadReads::Buffer LoadReads::take_buffer(size_t bytes, size_t alignment) {
   auto best = free_.end();
   for (auto it = free_.begin(); it != free_.end(); ++it)
-    if (it->cap >= bytes && (best == free_.end() || it->cap < best->cap)) best = it;
+    if (it->cap >= bytes && reinterpret_cast<uintptr_t>(it->p) % alignment == 0 &&
+        (best == free_.end() || it->cap < best->cap))
+      best = it;
   if (best != free_.end()) {
     const Buffer b = *best;
     free_.erase(best);
@@ -220,8 +285,9 @@ LoadReads::Buffer LoadReads::take_buffer(size_t bytes) {
     os::DirectFile::free_aligned(largest->p);
     free_.erase(largest);
   }
-  Buffer b;
-  b.p = static_cast<uint8_t*>(os::DirectFile::alloc_aligned(cap, os::DirectFile::kDefaultAlignment));
+  Buffer b;  // at the file's own alignment (its volume's sector size where that is larger than a page)
+  const size_t align = std::max(alignment, os::DirectFile::kDefaultAlignment);
+  b.p = static_cast<uint8_t*>(os::DirectFile::alloc_aligned(cap, align));
   b.cap = b.p ? cap : 0;
   return b;
 }
@@ -267,7 +333,7 @@ void LoadReads::run() {
       const uint64_t at = t.offset / page * page;
       t.lead = size_t(t.offset - at);
       const size_t len = (t.lead + size_t(t.bytes) + page - 1) / page * page;
-      t.buf = take_buffer(len);
+      t.buf = take_buffer(len, page);
       bool begun = false;
       if (t.buf.p) {
         t.rd = std::make_unique<os::DirectRead>();
@@ -307,6 +373,11 @@ void LoadReads::run() {
         t.state = State::ready;
         report_.read_bytes += t.bytes;
         ++report_.reads;
+        const uintptr_t first = reinterpret_cast<uintptr_t>(files_[t.file]->data()) + t.offset;
+        if (const uint64_t before = add_span(read_, first, first + t.bytes)) {
+          report_.repeated_bytes += before;
+          ++report_.repeated;
+        }
       } else {
         give_buffer(t.buf);
         t.buf = {};

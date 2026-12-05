@@ -20,7 +20,9 @@
 #include <string_view>
 #include <thread>
 #include <tuple>
+#include <unordered_set>
 #include <utility>
+#include <vector>
 
 #include "core/exec/generation.h"
 #include "core/interfaces/atomic_file.h"
@@ -123,6 +125,29 @@ class ReadAhead {
   std::atomic<bool> stop_{false};
   std::thread thread_;
 };
+
+// The bytes of the model's files an open copies: the views its description binds that lie in the files' mappings, each
+// once, less a table it reads rows of on demand after the load (on_demand: a PLE / n-gram table on the disk or in
+// hybrid placement), which the open never reads whole.
+uint64_t open_file_bytes(const flyx_model_desc& d, const std::vector<const os::MappedFile*>& files,
+                         const flyx_tensor_view* on_demand) {
+  auto mapped = [&](const void* p) {
+    const auto at = reinterpret_cast<uintptr_t>(p);
+    for (const os::MappedFile* f : files) {
+      const auto base = reinterpret_cast<uintptr_t>(f->data());
+      if (base && at >= base && at - base < f->size()) return true;
+    }
+    return false;
+  };
+  std::unordered_set<const void*> seen;
+  uint64_t n = 0;
+  for (int i = 0; i < d.n_weights; ++i) {
+    const flyx_tensor_view* v = d.weights[i].t;
+    if (!v || !v->data || (on_demand && v->data == on_demand->data) || !mapped(v->data)) continue;
+    if (seen.insert(v->data).second) n += v->nbytes;
+  }
+  return n;
+}
 
 // The context a round's cost is measured at a second time (its cost per token of context from the two): 1024
 // tokens, a multiple of the prefill alignment (a checkpoint there brings the scratch sequence back), where the
@@ -4423,6 +4448,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     bool wide_prefill = false;
     bool fully_resident = false;
     uint64_t open_pinned = 0, open_pageable = 0;
+    bool open_cpu_experts = false;  // the estimate leaves cold experts to the CPU path
     opened_expert_fit.reset();
     {
       // Probe before open: the load estimate tests its host backing against available pinned RAM.
@@ -4451,6 +4477,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         }
         open_pinned = est.offload_pinned_bytes;
         open_pageable = est.offload_pageable_bytes;
+        open_cpu_experts = est.cpu_experts != 0;
         if (!opt_.prefill_chunk && (!prefill_cap_ || priced_cut || retry_wide_rows > prefill_cap_) &&
             probe != Probe::plain) {
           // Mapped experts read a pass's cold banks over the link once a pass; the CPU path stages every cold bank for
@@ -4485,25 +4512,35 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     // the open gets AUTO back, the same estimate's choice with that fallback; the engine counts the table as HOST.
     flyx_open_options open_oo = oo;
     if (ple_host_by_auto) open_oo.ple_placement = FLYX_PLE_AUTO;
-    // A model file core does not read ahead, which does not fit beside what the load keeps in host memory either, is
-    // read from the disk past the file cache where the system says that pays (os::load_reads_unbuffered): the file
-    // cache would not keep it for the next load, and a range it does hold is declined (LoadReads' probe).
-    // FLYX_LOAD_READS=off never, =on on every load with every range from the disk (a file just written is in the
-    // file cache, so the probe would decline all of a test model's ranges).
+    // A model file core does not read ahead, whose bytes the open copies do not fit beside what the load keeps in host
+    // memory either, is read from the disk past the file cache where the system says that pays
+    // (os::load_reads_unbuffered): the file cache would not keep it for the next load, and a range it does hold is
+    // declined (LoadReads' probe).  The bytes counted are the views the open binds, not a table it reads rows of on
+    // demand later or a companion this load does not bind.  Not where cold experts take the CPU path: CUDA packs their
+    // archive from the mapping, whose page reads wait behind unbuffered reads of the same file in flight
+    // (load_reads.h), a load these reads were not measured on.  FLYX_LOAD_READS=off never, =on on every load with
+    // every range from the disk (a file just written is in the file cache, so the probe would decline all of a test
+    // model's ranges).
     std::unique_ptr<LoadReads> file_reads;
-    if (opt_.load_reads > 0)
+    if (opt_.load_reads > 0) {
       file_reads = std::make_unique<LoadReads>(file_.mapped_files(), LoadReads::Probe::none);
-    else if (opt_.load_reads == 0 && os::load_reads_unbuffered() && !ahead.started() &&
-             file_.bytes() + open_pinned + open_pageable > before_open.available)
-      file_reads = std::make_unique<LoadReads>(file_.mapped_files());
+    } else if (opt_.load_reads == 0 && os::load_reads_unbuffered() && !ahead.started() && !open_cpu_experts) {
+      const bool table_on_demand = ple && (open_oo.ple_placement == FLYX_PLE_DISK ||
+                                           open_oo.ple_placement == FLYX_PLE_HYBRID);
+      const uint64_t copied = open_file_bytes(model_->desc(), file_.mapped_files(), table_on_demand ? ple : nullptr);
+      if (copied + open_pinned + open_pageable > before_open.available)
+        file_reads = std::make_unique<LoadReads>(file_.mapped_files());
+    }
     open_oo.file_reads = file_reads ? file_reads->abi() : nullptr;
     if (const int rc = api_->open(&model_->desc(), &open_oo, &bm_); rc != 0) {
       attempt_err = std::string("backend open: ") + api_->last_error();
       ok = false;
       oom = rc == FLYX_ERR_OOM;
     }
+    load_reads_ = LoadReads::Record{};
     if (file_reads) {
-      const LoadReads::Report r = file_reads->report();
+      load_reads_ = file_reads->record();
+      const LoadReads::Report& r = load_reads_.report;
       if (opt_.verbose && (r.reads || r.resident || r.failed)) log::info("flyx: load reads: %s", file_reads->what().c_str());
       file_reads.reset();
     }

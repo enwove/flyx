@@ -913,15 +913,16 @@ if(TARGET flyx-cuda)
 
   flyx_add_golden_test(golden_cuda_nvfp4 ARGS cuda nvfp4)
   # The weights copied from the core's unbuffered reads of the file (FLYX_LOAD_READS=on: every range from the disk,
-  # none tested for the file cache) give the same tokens as through the mapping: bf16 and NVFP4 raw and packed copies,
-  # GGML blocks, and a MoE model's expert planes queued ahead of the weights between them.
+  # none tested for the file cache) give the same tokens as through the mapping, each load reading something and no
+  # byte twice: bf16 and NVFP4 raw and packed copies and GGML blocks of the dense tiny models; and a MoE model's expert
+  # planes queued ahead of the weights between them (qwen4exp load-reads: every expert byte from the core's reads, at
+  # full residency and on the mapped path).
   flyx_add_golden_test(golden_cuda_load_reads ARGS cuda ENV FLYX_LOAD_READS=on)
   flyx_add_golden_test(golden_cuda_nvfp4_load_reads ARGS cuda nvfp4 ENV FLYX_LOAD_READS=on)
   flyx_add_golden_test(golden_cuda_quant_q4_k_load_reads ARGS cuda quant ${ASSETS}/quant_Q4_K.gguf
                        FIXTURES gguf_assets ENV FLYX_LOAD_READS=on)
-  add_test(NAME qwen4exp_cuda_load_reads COMMAND qwen4exp_e2e_test ${qwen4exp_assets} cuda)
-  set_tests_properties(qwen4exp_cuda_load_reads PROPERTIES FIXTURES_REQUIRED qwen4exp_models LABELS "gpu;golden"
-                       ENVIRONMENT FLYX_LOAD_READS=on)
+  add_test(NAME qwen4exp_cuda_load_reads COMMAND qwen4exp_e2e_test ${qwen4exp_assets} cuda load-reads)
+  set_tests_properties(qwen4exp_cuda_load_reads PROPERTIES FIXTURES_REQUIRED qwen4exp_models LABELS "gpu;golden")
   # the generic implementation of every region (no fused overrides) must pass as well
   flyx_add_golden_test(golden_cuda_unfused ARGS cuda nvfp4 ENV FLYX_BACKEND_OPTIONS=fusion=0)
   flyx_add_golden_test(golden_cuda_pdl ARGS cuda ENV FLYX_BACKEND_OPTIONS=pdl=1)
