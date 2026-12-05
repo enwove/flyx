@@ -5912,7 +5912,7 @@ int late_checkpoints(Engine* e, const std::vector<int32_t>& prompt, const std::v
 int main(int argc, char** argv) {
   flyx::test::print_passes = true;
   if (argc < 3) {
-    std::fprintf(stderr, "usage: inkling2_test WORK_DIR cpu_ref|cuda [--layer-major-limit|--device-memory|"
+    std::fprintf(stderr, "usage: inkling2_test WORK_DIR cpu_ref|cuda [--smoke|--layer-major-limit|--device-memory|"
                          "--wide-rounds]\n");
     return 2;
   }
@@ -5937,6 +5937,21 @@ int main(int argc, char** argv) {
       test_wide_rounds(dir, TinySpec{}, prompt);
       return flyx::test::finish("inkling2_wide_rounds");
     }
+    // The CUDA run's cases are two sets: the ones ctest's inkling2_cuda runs, a smoke test (the quick preset takes
+    // it), and the long ones, which quick leaves out: rounds of several sequences, Inkling-2-Mini's head shape, the
+    // file of Q8_0 projections, the loop controllers of gate rank 32, a ring's checkpoints by position and after
+    // the reply.  The run without an argument has both (ctest's inkling2_cuda_pdl and inkling2_cuda_no_pdl); --smoke
+    // leaves the long ones out and says so: a run that names no set is never the short one.  A new case of the CUDA
+    // run goes under `long_cases`.  Arguments that name none of the runs above are refused: they are not this run by
+    // another name.
+    const bool smoke = argc == 4 && backend == "cuda" && std::string_view(argv[3]) == "--smoke";
+    if (argc > 3 && !smoke) {
+      std::string run = backend;
+      for (int i = 3; i < argc; ++i) run += std::string(" ") + argv[i];
+      std::fprintf(stderr, "inkling2_test: no run \"%s\"\n", run.c_str());
+      return 2;
+    }
+    const bool long_cases = !smoke;
     const TinySpec spec;
     const auto bf16_gguf = dir / "tiny_inkling2_bf16.gguf";
     const auto mixed_gguf = dir / "tiny_inkling2_mixed.gguf";
@@ -6258,7 +6273,7 @@ int main(int argc, char** argv) {
       // attn_round_lean and attn_round_ctas); a reply long enough to run the sliding-window rings round, plain and
       // drafted by DSpark, greedy and sampled, token for token in those forms and with the generic layers; rounds
       // of several sequences (k_rel_round_gqa_seqs); and its start against cpu_ref's, teacher-forced.
-      {
+      if (long_cases) {
         TinySpec heads = spec;
         heads.nh = 6, heads.nkv = 2, heads.hd = 128, heads.d_rel = 16;
         const auto heads_gguf = dir / "tiny_inkling2_mini_heads.gguf";
@@ -7068,111 +7083,114 @@ int main(int argc, char** argv) {
         check(same_tokens(after_snap, want_from_261), "snapshot_load after SWA ring wraparound == fresh");
       }
 
-      // A ring's checkpoint is its window by position, not its slots: sessions whose passes take 32 rows (rings of 128
-      // slots) and 128 rows (rings of 192) save the same bytes of the same state (384 tokens, every row in a pass of
-      // more than a round's rows: numerics.md, K), and one loads the other's snapshot and goes on as a fresh session
-      // does.  The target's sliding-window layers, and DSpark's caches beside them; binary16 K/V, and FP8 K/V, whose
-      // scales are kept a position as the values are.
-      auto fp8_dspark = load_engine(bf16_gguf.string(), "cuda",
-                                    {.speculative = true,
-                                     .prefill_chunk = 32,
-                                     .kv = FLYX_KV_FP8,
-                                     .drafter = "dspark",
-                                     .drafter_files = {dspark_bf16.string()}});
-      struct RingSnapshot {
-        const char* what;
-        Engine* narrow;
-        bool drafted;
-        int kv;
-      };
-      for (const RingSnapshot& rs : {RingSnapshot{"plain", cu_plain.get(), false, FLYX_KV_16},
-                                     RingSnapshot{"with DSpark", cu_dspark.get(), true, FLYX_KV_16},
-                                     RingSnapshot{"with DSpark, FP8 K/V", fp8_dspark.get(), true, FLYX_KV_FP8}}) {
-        const std::string what = rs.what;
-        LoadOpts wide_opts{.prefill_chunk = 128, .kv = rs.kv};
-        if (rs.drafted) {
-          wide_opts.speculative = true;
-          wide_opts.drafter = "dspark";
-          wide_opts.drafter_files = {dspark_bf16.string()};
+      if (long_cases) {
+        // A ring's checkpoint is its window by position, not its slots: sessions whose passes take 32 rows (rings of
+        // 128 slots) and 128 rows (rings of 192) save the same bytes of the same state (384 tokens, every row in a pass
+        // of more than a round's rows: numerics.md, K), and one loads the other's snapshot and goes on as a fresh
+        // session does.  The target's sliding-window layers, and DSpark's caches beside them; binary16 K/V, and FP8
+        // K/V, whose scales are kept a position as the values are.
+        auto fp8_dspark = load_engine(bf16_gguf.string(), "cuda",
+                                      {.speculative = true,
+                                       .prefill_chunk = 32,
+                                       .kv = FLYX_KV_FP8,
+                                       .drafter = "dspark",
+                                       .drafter_files = {dspark_bf16.string()}});
+        struct RingSnapshot {
+          const char* what;
+          Engine* narrow;
+          bool drafted;
+          int kv;
+        };
+        for (const RingSnapshot& rs : {RingSnapshot{"plain", cu_plain.get(), false, FLYX_KV_16},
+                                       RingSnapshot{"with DSpark", cu_dspark.get(), true, FLYX_KV_16},
+                                       RingSnapshot{"with DSpark, FP8 K/V", fp8_dspark.get(), true, FLYX_KV_FP8}}) {
+          const std::string what = rs.what;
+          LoadOpts wide_opts{.prefill_chunk = 128, .kv = rs.kv};
+          if (rs.drafted) {
+            wide_opts.speculative = true;
+            wide_opts.drafter = "dspark";
+            wide_opts.drafter_files = {dspark_bf16.string()};
+          }
+          auto wide_eng = load_engine(bf16_gguf.string(), "cuda", wide_opts);
+          Engine& narrow_eng = *rs.narrow;
+          std::vector<int32_t> p385(385);
+          for (int i = 0; i < 385; ++i) p385[size_t(i)] = 5 + (i * 13) % 240;
+          // (the reply of a fresh session over the same K/V format: the narrow engine's own where the caches are FP8)
+          const auto want = fresh_gen(rs.kv == FLYX_KV_16 ? *cu_plain : narrow_eng, p385, 16, false);
+          Session narrow(&narrow_eng), wide(wide_eng.get());
+          std::string err;
+          if (!narrow.init(&err) || !wide.init(&err)) throw std::runtime_error(err);
+          const auto narrow_out = run_gen(narrow, p385, 16, false, {384}, 384);
+          const auto wide_out = run_gen(wide, p385, 16, false, {384}, 384);
+          const auto narrow_state = checkpoint_bytes(narrow, p385, 384), wide_state = checkpoint_bytes(wide, p385, 384);
+          check(same_tokens(narrow_out, want) && same_tokens(wide_out, want) && narrow_state == wide_state,
+                "a ring's snapshot is its window by position: the same " + std::to_string(narrow_state.size()) +
+                    " bytes from passes of 32 and of 128 rows (" + std::to_string(wide_state.size()) + ", " + what +
+                    ")");
+          for (const bool to_wide : {true, false}) {
+            SnapshotStore store(64ull << 20, 64ull << 10);
+            std::string why, how;
+            const int saved = (to_wide ? narrow : wide).save_to(store, &why);
+            Session other(to_wide ? wide_eng.get() : &narrow_eng);
+            if (!other.init(&err)) throw std::runtime_error(err);
+            other.set_store(&store);
+            const int kept = other.prepare(p385, &how, &err);
+            const auto got = run_gen(other, p385, 16, false);
+            other.set_store(nullptr);
+            check(saved >= 384 && kept == 384 && how.find("snapshot") != std::string::npos && same_tokens(got, want),
+                  std::string("  the snapshot of passes of ") +
+                      (to_wide ? "32 rows loads into a session of 128" : "128 rows loads into a session of 32") +
+                      " and goes on as a fresh session (" + how + ", " + why + ", " + what + ")");
+          }
         }
-        auto wide_eng = load_engine(bf16_gguf.string(), "cuda", wide_opts);
-        Engine& narrow_eng = *rs.narrow;
-        std::vector<int32_t> p385(385);
-        for (int i = 0; i < 385; ++i) p385[size_t(i)] = 5 + (i * 13) % 240;
-        // (the reply of a fresh session over the same K/V format: the narrow engine's own where the caches are FP8)
-        const auto want = fresh_gen(rs.kv == FLYX_KV_16 ? *cu_plain : narrow_eng, p385, 16, false);
-        Session narrow(&narrow_eng), wide(wide_eng.get());
-        std::string err;
-        if (!narrow.init(&err) || !wide.init(&err)) throw std::runtime_error(err);
-        const auto narrow_out = run_gen(narrow, p385, 16, false, {384}, 384);
-        const auto wide_out = run_gen(wide, p385, 16, false, {384}, 384);
-        const auto narrow_state = checkpoint_bytes(narrow, p385, 384), wide_state = checkpoint_bytes(wide, p385, 384);
-        check(same_tokens(narrow_out, want) && same_tokens(wide_out, want) && narrow_state == wide_state,
-              "a ring's snapshot is its window by position: the same " + std::to_string(narrow_state.size()) +
-                  " bytes from passes of 32 and of 128 rows (" + std::to_string(wide_state.size()) + ", " + what + ")");
-        for (const bool to_wide : {true, false}) {
-          SnapshotStore store(64ull << 20, 64ull << 10);
-          std::string why, how;
-          const int saved = (to_wide ? narrow : wide).save_to(store, &why);
-          Session other(to_wide ? wide_eng.get() : &narrow_eng);
-          if (!other.init(&err)) throw std::runtime_error(err);
-          other.set_store(&store);
-          const int kept = other.prepare(p385, &how, &err);
-          const auto got = run_gen(other, p385, 16, false);
-          other.set_store(nullptr);
-          check(saved >= 384 && kept == 384 && how.find("snapshot") != std::string::npos && same_tokens(got, want),
-                std::string("  the snapshot of passes of ") +
-                    (to_wide ? "32 rows loads into a session of 128" : "128 rows loads into a session of 32") +
-                    " and goes on as a fresh session (" + how + ", " + why + ", " + what + ")");
-        }
-      }
 
-      // Their rings in host memory after the checkpoint: the bytes and the state of a copy made at once.  260 tokens
-      // (a window across the 128 slots' end), replies of 200.  Plain decoding; DSpark's 7 drafts, over binary16 caches,
-      // over FP8 caches (their scales a position too), and with DSpark's Full layer kept as a ring beside the
-      // sliding-window layers' (mtp_window=16 at a context of 512).
-      late_checkpoints(cu_plain.get(), seeded_prompt(260, 5, 13), seeded_prompt(260, 9, 7), 0, 200,
-                       "Inkling-2 plain decoding");
-      late_checkpoints(cu_dspark.get(), seeded_prompt(260, 5, 13), seeded_prompt(260, 9, 7), 7, 200,
-                       "Inkling-2 with DSpark's 7 drafts");
-      late_checkpoints(fp8_dspark.get(), seeded_prompt(260, 5, 13), seeded_prompt(260, 9, 7), 7, 200,
-                       "Inkling-2 with DSpark's 7 drafts, FP8 K/V");
-      {
-        auto full_ring = load_engine(bf16_gguf.string(), "cuda",
-                                     {.speculative = true,
-                                      .prefill_chunk = 32,
-                                      .drafter = "dspark",
-                                      .drafter_files = {dspark_bf16.string()},
-                                      .backend_opts = "mtp_window=16"});
-        late_checkpoints(full_ring.get(), seeded_prompt(260, 5, 13), seeded_prompt(260, 9, 7), 7, 200,
-                         "Inkling-2 with DSpark's 7 drafts, its Full layer a ring of 16 positions' window");
-      }
-      {
-        // The rounds a reply chooses among (plain decoding first): DSpark's widest, and plain rounds of two sequences.
-        // By the model's own report as it closes, those rounds ran their rows together, and the rings' copies were
-        // made after their checkpoints, none of them given up.
-        StderrCapture log(dir / "late_checkpoints.log");
-        int launched = 0;
+        // Their rings in host memory after the checkpoint: the bytes and the state of a copy made at once.  260 tokens
+        // (a window across the 128 slots' end), replies of 200.  Plain decoding; DSpark's 7 drafts, over binary16
+        // caches, over FP8 caches (their scales a position too), and with DSpark's Full layer kept as a ring beside
+        // the sliding-window layers' (mtp_window=16 at a context of 512).
+        late_checkpoints(cu_plain.get(), seeded_prompt(260, 5, 13), seeded_prompt(260, 9, 7), 0, 200,
+                         "Inkling-2 plain decoding");
+        late_checkpoints(cu_dspark.get(), seeded_prompt(260, 5, 13), seeded_prompt(260, 9, 7), 7, 200,
+                         "Inkling-2 with DSpark's 7 drafts");
+        late_checkpoints(fp8_dspark.get(), seeded_prompt(260, 5, 13), seeded_prompt(260, 9, 7), 7, 200,
+                         "Inkling-2 with DSpark's 7 drafts, FP8 K/V");
         {
-          auto chosen = load_engine(bf16_gguf.string(), "cuda",
-                                    {.speculative = true,
-                                     .prefill_chunk = 32,
-                                     .width = kChosen,
-                                     .drafter = "dspark",
-                                     .drafter_files = {dspark_bf16.string()},
-                                     .verbose = 1});
-          launched = late_checkpoints(chosen.get(), seeded_prompt(260, 5, 13), seeded_prompt(260, 9, 7), -1, 200,
-                                      "Inkling-2 with DSpark's widest round of " +
-                                          std::to_string(chosen->widths().back()) + " drafts");
+          auto full_ring = load_engine(bf16_gguf.string(), "cuda",
+                                       {.speculative = true,
+                                        .prefill_chunk = 32,
+                                        .drafter = "dspark",
+                                        .drafter_files = {dspark_bf16.string()},
+                                        .backend_opts = "mtp_window=16"});
+          late_checkpoints(full_ring.get(), seeded_prompt(260, 5, 13), seeded_prompt(260, 9, 7), 7, 200,
+                           "Inkling-2 with DSpark's 7 drafts, its Full layer a ring of 16 positions' window");
         }
-        const std::string report = log.finish();
-        const long ran = shared_rounds_reported(report);
-        const long copied = reported_before(report, " checkpoints' rings copied after them");
-        const long lost = reported_before(report, " given up at that copy");
-        check(launched > 0 && ran == launched && copied > 0 && lost == 0,
-              "  its rounds of two sequences ran their rows together (" + std::to_string(ran) + " of " +
-                  std::to_string(launched) + "), " + std::to_string(copied) +
-                  " checkpoints' rings copied after them, " + std::to_string(lost) + " given up");
+        {
+          // The rounds a reply chooses among (plain decoding first): DSpark's widest, and plain rounds of two
+          // sequences.  By the model's own report as it closes, those rounds ran their rows together, and the rings'
+          // copies were made after their checkpoints, none of them given up.
+          StderrCapture log(dir / "late_checkpoints.log");
+          int launched = 0;
+          {
+            auto chosen = load_engine(bf16_gguf.string(), "cuda",
+                                      {.speculative = true,
+                                       .prefill_chunk = 32,
+                                       .width = kChosen,
+                                       .drafter = "dspark",
+                                       .drafter_files = {dspark_bf16.string()},
+                                       .verbose = 1});
+            launched = late_checkpoints(chosen.get(), seeded_prompt(260, 5, 13), seeded_prompt(260, 9, 7), -1, 200,
+                                        "Inkling-2 with DSpark's widest round of " +
+                                            std::to_string(chosen->widths().back()) + " drafts");
+          }
+          const std::string report = log.finish();
+          const long ran = shared_rounds_reported(report);
+          const long copied = reported_before(report, " checkpoints' rings copied after them");
+          const long lost = reported_before(report, " given up at that copy");
+          check(launched > 0 && ran == launched && copied > 0 && lost == 0,
+                "  its rounds of two sequences ran their rows together (" + std::to_string(ran) + " of " +
+                    std::to_string(launched) + "), " + std::to_string(copied) +
+                    " checkpoints' rings copied after them, " + std::to_string(lost) + " given up");
+        }
       }
 
       // A rewind into a committed round after prefill passes appended past it: the passes move the position on and
@@ -7325,12 +7343,14 @@ int main(int argc, char** argv) {
               "dual batched Inkling-2 + DSpark sessions via launch_batch (" + std::to_string(batch_calls) +
                   " paired batches) == fresh");
       }
-      test_shared_rounds(dir, bf16_gguf.string(), dspark_bf16.string());
-      test_shared_logits(bf16_gguf.string());
-      test_shared_copy(dir, bf16_gguf.string(), dspark_bf16.string());
-      test_shared_rows_graph(dir, bf16_gguf.string(), dspark_bf16.string());
-      test_shared_in_flight(dir, bf16_gguf.string(), dspark_bf16.string());
-      test_scheduler_shared(dir, bf16_gguf.string(), dspark_bf16.string());
+      if (long_cases) {
+        test_shared_rounds(dir, bf16_gguf.string(), dspark_bf16.string());
+        test_shared_logits(bf16_gguf.string());
+        test_shared_copy(dir, bf16_gguf.string(), dspark_bf16.string());
+        test_shared_rows_graph(dir, bf16_gguf.string(), dspark_bf16.string());
+        test_shared_in_flight(dir, bf16_gguf.string(), dspark_bf16.string());
+        test_scheduler_shared(dir, bf16_gguf.string(), dspark_bf16.string());
+      }
 
       // ---- 4. Mixed quantization GGUF with BF16 and F32 sinks/taps, plus Q8 DSpark ----
       std::printf("Inkling-2 mixed-quant target (NVFP4 + MXFP4 + Q2_0 + Q8_0 + BF16/F32 sinks and taps)\n");
@@ -7384,8 +7404,8 @@ int main(int argc, char** argv) {
 
       // ---- 4b. Every dense projection Q8_0, the sinks and the taps too (ggml-org's Inkling-2-Mini NVFP4): a round's
       // attention inputs staged once and its projections in one launch (option attn_group) ----
-      std::printf("Inkling-2 Q8_0 projections, sinks and taps beside NVFP4 and Q8_0 experts (attn_group)\n");
-      {
+      if (long_cases) {
+        std::printf("Inkling-2 Q8_0 projections, sinks and taps beside NVFP4 and Q8_0 experts (attn_group)\n");
         TinySpec packed = spec;
         packed.gguf_experts = true;
         packed.q8_attn = true;
@@ -7781,7 +7801,7 @@ int main(int argc, char** argv) {
           const auto greedy = fresh_gen(*plain, prompt, 40, false);
           const auto sampled = fresh_gen(*plain, prompt, 40, true);
           check(same_tokens(fresh_gen(*pick, prompt, 40, false), greedy), tag + ": two-stage DSpark greedy == plain");
-          test_shared_drafts(dir, target.string(), drafter.string(), tag, /*in_flight=*/!packed);
+          if (long_cases) test_shared_drafts(dir, target.string(), drafter.string(), tag, /*in_flight=*/!packed);
           check(same_tokens(fresh_gen(*pick, prompt, 40, true), sampled),
                 tag + ": two-stage DSpark sampled+penalties == plain");
           check(same_tokens(fresh_gen(*pick_unfused, prompt, 40, false), greedy),
@@ -7900,7 +7920,7 @@ int main(int argc, char** argv) {
         // each option off, a pass's rows whatever its width, and the generic layers' tokens; and by the backend's
         // own report (verbose, as a model closes) the looped attention blocks ran their controllers as the options
         // say: together, on planes their mixes wrote, or a controller a launch.
-        {
+        if (long_cases) {
           TinySpec ranked = spec;
           ranked.gate_rank = 32;
           TinySpec ranked_q8 = ranked;
@@ -8210,6 +8230,8 @@ int main(int argc, char** argv) {
         }
       }
     }
+    if (smoke)
+      std::printf("inkling2_test --smoke: the long cases did not run (the run without an argument has them)\n");
   } catch (const std::exception& e) {
     std::fprintf(stderr, "FAIL exception: %s\n", e.what());
     return 1;

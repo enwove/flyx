@@ -959,8 +959,12 @@ if(TARGET flyx-cuda)
   set_target_properties(cuda_op_test PROPERTIES CUDA_ARCHITECTURES "${FLYX_CUDA_ARCHS}")
   add_test(NAME cuda_ops COMMAND cuda_op_test)
   add_dependencies(inkling2_test flyx-cuda)
-  flyx_register_test(inkling2_cuda inkling2_test ${CMAKE_BINARY_DIR}/inkling2_assets/cuda cuda)
-  # The same run with programmatic dependent launch on and off in every CUDA load (golden_cuda_pdl's and
+  # A smoke test (quick takes it): the CUDA run without its long cases (--smoke: rounds of several sequences,
+  # Inkling-2-Mini's head shape, the file of Q8_0 projections, the loop controllers of gate rank 32, a ring's
+  # checkpoints by position and after the reply).  The two runs below have them, and whatever the GPU's table makes
+  # the default is one of the two: no third registration.
+  flyx_register_test(inkling2_cuda inkling2_test ${CMAKE_BINARY_DIR}/inkling2_assets/cuda cuda --smoke)
+  # The whole run with programmatic dependent launch on and off in every CUDA load (golden_cuda_pdl's and
   # golden_cuda_no_pdl's pair for this stack's kernels): a kernel that reads what the one before it wrote ahead of
   # its wait fails the run's own checks (fused against generic logits, DSpark against plain decoding, cpu_ref).
   # The run's own variable, not FLYX_BACKEND_OPTIONS: its float64 loads take none of CUDA's options.
