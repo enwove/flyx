@@ -953,9 +953,16 @@ __global__ void __launch_bounds__(128)
 }
 
 // The column sets of 8 a block of the MMA kernel takes (a wide round's 17..64 rows, a pass's with option moe_mmq=0): a
-// wider block stages its tile's rows once for more columns.  MXFP4: 8 (1024 threads; its units decode within the 64
-// registers that leaves; gpt-oss-20b's 145-token prefill pass on this kernel, an RTX PRO 6000: 21 ms against 28 with 2
-// sets, an expert GEMM 291 us against 381 with 4 and 437 with 2); the other types 2, whose units spill at 64 registers.
+// wider block stages its tile's rows once for more columns.  MXFP4: 8 (1024 threads, a block's most: 16 sets would take
+// 2,048; its units decode within the 64 registers that leaves; gpt-oss-20b's 145-token prefill pass on this kernel, an
+// RTX PRO 6000: 21 ms against 28 with 2 sets, an expert GEMM 291 us against 381 with 4 and 437 with 2); the other types
+// 2, whose units spill at 64 registers.  gpt-oss-20b's prompt passes on this kernel (flyx bench --activations q8
+// --backend-opt moe_mmq=0 -n 1 --no-spec, builds alternating; driver 620.70.06 but where named), ms with 8 / 4 / 2
+// sets: the 145-token pass (two prompts, 5 runs) 19.2 / 22.1 / 24.8 on an RTX PRO 6000 Server, 32.2 / 33.0 / 35.5 on
+// an L40S, 105.7 / 108.6 / 121.0 on an L4; GSM8K's 30 prompts in all (3 runs) 553.0 / 646.4 / 721.3, 894.0 / 926.5 /
+// 989.1, 2,925.5 / 3,001.6 / 3,345.6.  8 / 4 sets, 6 runs: an RTX 5090 (driver 595.112.07) GSM8K 525.3 / 610.5, six
+// 145-token prompts 109.0 / 126.0; the RTX PRO 6000 552.4 / 645.7 and 113.4 / 132.7; decode (-n 128, 4 runs) the
+// same, 444.1 against 444.0 tok/s and 400.7 against 400.0.
 template <class F>
 constexpr int kMoeMmaCT = std::is_same_v<F, FMXFP4> ? 8 : 2;
 

@@ -366,6 +366,15 @@ void launch_q8_pass_cfg(const int8_t* xa, const float* xs, const ExpertMat& W, i
 // SM; 64: gate|up 4 warps of 32 x 64, stages of 4, two blocks an SM; down 8 warps of 16 x 64, stages of 8; 32: 8 warps
 // of 16 x 32, stages of 8.  The gate|up kernels that write float32 (unfused, or fused where the down GEMM is not on
 // these kernels) have 32 and 64-row tasks alone (moe_mxfp4_q8_pass_rows).
+//
+// No other shape is faster at every length on an L40S, an L4 and an RTX PRO 6000 Server (Modal, driver 620.70.06,
+// gpt-oss-20b's prefill, flyx bench --activations q8 -n 1 --no-spec at 25 lengths of 256 to 4,096 tokens, 3 runs each,
+// one kernel's shape changed at a time; over the lengths in all the best other shape 1.2%, 0.8% and 0.1% faster, each
+// within the runs' spread): the 64-row gate|up on the down's shape (8 warps of 16 x 64, stages of 8) is 2.8-7.9% faster
+// on the L40S at 384 to 640 tokens and 1.1-2.6% on the L4 at 384 to 576, but 5.8-9.4% slower on the RTX PRO 6000 from
+// 896 tokens and 0.8-4.1% on the L4 from 832; the 128-row down in stages of 4 units is 2.4-3.6% faster end to end on
+// the RTX PRO 6000 from 2,048 tokens and within 2.2% on the L40S and the L4, but 3.0-5.7% slower alone from 256 rows an
+// expert (cuda_bench moe_pass q8 32, uniform routing).
 template <bool FUSE_ACT, bool IS_DOWN, bool ACT8, int TOK>
 void launch_q8_pass(const int8_t* xa, const float* xs, const ExpertMat& W, int N_work, int I_or_H, int K,
                     const MoeScratch& sc, int max_tiles, int top_k, MoeAct mact, float* out, int ld_out,

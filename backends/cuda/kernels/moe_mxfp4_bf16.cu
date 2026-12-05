@@ -477,6 +477,14 @@ __global__ void __launch_bounds__(32 * WM, MINB)
 // 32 x 32 and stages of 4); 64, 128 (4 warps, 32 x 64), stages of 2, 3 blocks an SM; 128, 128 (4 warps, 32 x 128),
 // stages of 2, 2 blocks an SM (at 1,024 rows an expert 4,799 us against 5,209 with 4 warps of 32 x 64 in 3 blocks an
 // SM, 5,699 with 4 warps of 64 x 64, 5,845 with 8 warps of 32 x 128 in one persistent block an SM).
+//
+// No other shape is faster at every length on an L40S, an L4 and an RTX PRO 6000 Server (Modal, driver 620.70.06,
+// gpt-oss-20b's prefill, flyx bench --activations bf16 -n 1 --no-spec at 25 lengths of 256 to 4,096 tokens, 3 runs
+// each, one kernel's shape changed at a time; over the lengths in all the best other shape 1.2%, 0.7% and 0.7% faster
+// on the RTX PRO 6000, the L40S and the L4, each within the runs' spread): the 32-row gate|up in stages of 4 units is
+// 2.8-9.3% faster on the RTX PRO 6000 at 576 to 896 tokens but 7.6% slower at 256, 0.8-9.2% slower on the L40S at 256
+// to 704 and 1.4-3.3% on the L4 at 256 to 576; the 128-row down on 8 warps of 32 x 128, one block an SM, 1.1-2.2%
+// faster on the L4 at 1,536 to 2,560 tokens, within 1.7% on the L40S, 1.8-4.3% slower on the RTX PRO 6000 from 1,536.
 template <bool FUSE_ACT, bool IS_DOWN, int MT, int NT, int WM, int NS, int SU, int MINB>
 void launch_pass_cfg(const bf16* xa, const ExpertMat& W, int N_work, int I_or_H, int K, const MoeScratch& sc,
                      int max_tiles, int top_k, MoeAct mact, float* out, int ld_out, const Launch& L, bf16* out16) {
@@ -515,6 +523,17 @@ void moe_mxfp4_bf16_stage(const float* x, int ldx, int K, int rows, bf16* out, c
   launch_dependent(k_moe_stage_mxfp4_bf16, dim3(rows), dim3(256), L, x, ldx, K, out);
 }
 
+// A round's K-split tasks: 32 rows where the experts average more than 14 rows, else 16 (gpt-oss-20b's rounds reach 8
+// rows an expert: 64 rows, 4 of 32 experts).  us of the K-split kernels alone at a round's rows, 16-row / 32-row tasks
+// (3 runs, driver 620.70.06): an RTX 5090, bf16 inputs (gpt-oss-20b's experts, uniform routing), 8 rows an expert 320 /
+// 414, 14 349 / 433, 16 417 / 448, 20 539 / 474, MXFP8 inputs 8 rows 304 / 306, 12 314 / 312, 16 365 / 325; an RTX PRO
+// 6000 Server bf16 8 rows 342 / 367, 14 365 / 390, 16 414 / 390, MXFP8 12 rows 357 / 342.  A round of gpt-oss-20b's
+// experts (us an expert GEMM, gate|up and down averaged), the two timed call by call: the RTX PRO 6000 at 112 rows (14
+// an expert) 175.6 / 184.5, 128 195.0 / 190.0; an L4 at 16 rows 946 / 1,047, 112 1,435 / 1,474, 128 1,742 / 1,491 (1 to
+// 8 rows within 1.4%); an L40S faster with 32-row tasks at every size (1 row 39.1 / 34.7, 112 385.8 / 372.9, 512 1,134
+// / 847).  gpt-oss-20b's bf16 decode with 32-row tasks throughout (flyx bench --activations bf16 on GSM8K's 30 prompts,
+// -n 128 --no-spec, 4 runs alternating): 5.4% faster on the L40S (203.1 tok/s against 192.6), 0.9% on the L4 (71.8
+// against 71.2), 13.2% slower on the RTX PRO 6000 (317.2 against 365.4).
 int moe_mxfp4_bm(int pairs, int n_experts) { return pairs > 14 * n_experts ? 32 : 16; }
 
 // A pass (moe_gate_up and moe_down): the gate|up kernel writes the activations in bf16, staged for the down kernel
