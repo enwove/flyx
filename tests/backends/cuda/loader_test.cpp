@@ -1938,8 +1938,19 @@ void explicit_pinned_cap_sessions() {
       require(size.pinned_short == 0, ("no pinned shortfall beside the live budget (" + at + ": " +
                                        std::to_string(size.pinned_short) + " bytes short)")
                                           .c_str());
+      // ABI 83: what the session pins, the K/V's pageable layers apart: its checkpoints at least, its host bytes at most.
+      require(size.pinned > 0 && size.pinned <= size.host,
+              ("the session's page-locked bytes (" + at + ": " + std::to_string(size.pinned) + " of " +
+               std::to_string(size.host) + " host bytes)")
+                  .c_str());
     }
   }
+  // host_pinned (ABI 83): a cap exactly where the live budget has one.
+  uint64_t usage = 0, cap = 0;
+  require(host_pinned(&usage, &cap) == 0 && (cap == 0) == (host_pinned_budget() == UINT64_MAX),
+          ("host_pinned's cap where the live budget has one (" + std::to_string(cap >> 20) + " MiB, " +
+           std::to_string(usage >> 20) + " MiB held)")
+              .c_str());
 }
 
 void residual_query_extent() {
