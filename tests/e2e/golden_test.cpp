@@ -4081,11 +4081,15 @@ int plain_only(const json& g, const std::string& model, const std::string& backe
                              a.api()->estimate_load(&a.model().desc(), &opts, di.mem_free, di.mem_total, &est_with) == 0 &&
                              b.api()->estimate_load(&b.model().desc(), &opts, di.mem_free, di.mem_total, &est_without) == 0;
       const uint64_t expected_with = runs ? est_with.weights_bytes : est_with.weights_bytes - dv_tables;
-      check(estimated && est_with.draft_weights_bytes == want + dv_tables && with.weights == expected_with &&
-                without.weights == est_without.weights_bytes && with.weights >= without.weights,
-            "DV's weights on the device: " + std::to_string(with.weights) + " bytes (expected " +
-                std::to_string(expected_with) + ", plain " + std::to_string(without.weights) + ", draft " +
-                std::to_string(est_with.draft_weights_bytes) + " vs " + std::to_string(want + dv_tables) + ")");
+      // memory()'s weights hold the copies trim() can give back (trimmable: the head's W12 and certified copies),
+      // which the estimate leaves out: the DSpine check trims them before it measures.
+      const uint64_t held_with = with.weights - with.trimmable, held_without = without.weights - without.trimmable;
+      check(estimated && est_with.draft_weights_bytes == want + dv_tables && held_with == expected_with &&
+                held_without == est_without.weights_bytes && held_with >= held_without,
+            "DV's weights on the device: " + std::to_string(held_with) + " bytes beside " +
+                std::to_string(with.trimmable) + " trimmable (expected " + std::to_string(expected_with) + ", plain " +
+                std::to_string(held_without) + ", draft " + std::to_string(est_with.draft_weights_bytes) + " vs " +
+                std::to_string(want + dv_tables) + ")");
     }
   }
   int k = 0;
