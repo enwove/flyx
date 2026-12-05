@@ -511,10 +511,15 @@ void gemm_blocks_staged(const BlockMat& W, int K, float* y, int ldy, int rows, b
     std::fprintf(stderr, "flyx-cuda: a SwiGLU in a GEMM that is not a round's in 8 bits, or with a bias\n");
     std::abort();
   }
-  // Q8_0 passes of many rows on gemm_q8_0_pass's tiles (the bias in its epilogue). A pass without a bias goes to option
-  // q8_tma's kernel where it runs (K in whole windows, sm_120a): launch_q8 tries that kernel first, for these passes as
-  // for every other. A linear's bias keeps the pass kernel, which adds it in its epilogue: gpt-oss-20b's out projection
-  // (K 4096) on q8_tma and add_bias took its 4K-, 16K- and 64K-token prompts 4%, 3% and 2% longer (RTX PRO 6000).
+  // Q8_0 passes of many rows on gemm_q8_0_pass's tiles (the bias in its epilogue), whatever a tuning table's blocks_q8
+  // rules give such passes: Qwen3-8B Q8_0's time to the first token (prompts of 3,583 and 17,401 tokens,
+  // `flyx bench -n 1 --no-spec`, driver 620.70.06) against those rules' tiles on an A10 (sm_86) 44% and 38% shorter by
+  // the defaults' rules and 45% and 38% by the RTX 3090's table (tuning=rtx3090, the same GA102 chip), on an L40S
+  // (sm_89) 20% and 16% by its own table and 26% and 21% by the RTX 4090's (the same AD102), on an L4 7% and 7% by its
+  // own; the same bits (test_q8_0_pass). A pass without a bias goes to option q8_tma's kernel where it runs (K in whole
+  // windows, sm_120a): launch_q8 tries that kernel first, for these passes as for every other. A linear's bias keeps
+  // the pass kernel, which adds it in its epilogue: gpt-oss-20b's out projection (K 4096) on q8_tma and add_bias took
+  // its 4K-, 16K- and 64K-token prompts 4%, 3% and 2% longer (RTX PRO 6000).
   if (rows > 16 && W.q8 && gemm_q8_0_pass_takes(W, K, rows) &&
       (bias || !(opts(L).q8_tma && K % kWindow == 0 && gemm_q8_0_tma_supported())))
     return gemm_q8_0_pass(W, K, y, ldy, rows, accumulate, L, -1, 0, bias);
