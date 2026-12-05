@@ -125,15 +125,17 @@
 //   Mixed order and path candidates compare on the same objective with
 //   separate anomaly groups.
 //
-// P6 borrow branch (shadow-only, default off, never executed):
-// - When a quote carries borrow_target, its full borrow lifecycle prices in
-//   shadow: lend move (download and upload bytes at their directional rates)
-//   plus return move (return_bytes at the grow rate) plus explicit workspace
-//   alloc and free cost from CandidateWorkload::borrow_workspace_costs keyed
-//   by candidate_id. Any missing lend or return directional bytes,
-//   directional PageRate, or workspace alloc or free time that is missing,
-//   non-finite, or negative refuses cleanly, never guessed. Strictly cheapest
-//   whole wins with no tie band; borrow candidates never reach apply_candidate.
+// P6 borrow branch (shadow-only, default off via borrow_pricing.enabled,
+// never executed):
+// - When borrow_pricing.enabled is true and a quote carries borrow_target,
+//   its full borrow lifecycle prices in shadow: lend move (download and
+//   upload bytes at their directional rates) plus return move (return_bytes
+//   at the grow rate) plus explicit workspace alloc and free cost from
+//   borrow_pricing.workspace_costs keyed by candidate_id. Any missing lend
+//   or return directional bytes, directional PageRate, or workspace alloc or
+//   free time refuses cleanly, never guessed — even when workspace_costs is
+//   EMPTY. Strictly cheapest whole wins with no tie band; borrow candidates
+//   never reach apply_candidate.
 //
 //
 // Wider-is-slower pairs: within one timing kind (wall or compute only,
@@ -225,17 +227,22 @@ struct CandidateWorkload {
   std::optional<double> cpu_cold_dot_rate;
   std::optional<double> hybrid_cpu_share;
 
-  // P6: shadow-only temporary prefill borrow branch pricing. Default empty
-  // (unknown, never defaulted). When a quote carries borrow_target, its full
-  // borrow lifecycle prices in shadow: lend move plus return move plus
-  // explicit workspace alloc and free cost from this table keyed by
-  // candidate_id. Missing, non-finite, or negative refuses, never guessed.
-  // Borrowing never executes; apply_candidate still refuses borrow candidates.
+  // P6: shadow-only temporary prefill borrow branch pricing. Default off
+  // (unknown, never defaulted). When enabled, every candidate with
+  // borrow_target MUST price its full lifecycle (lend plus return plus
+  // explicit workspace alloc/free from workspace_costs keyed by
+  // candidate_id), refusing cleanly when anything is missing, non-finite,
+  // or negative — even when workspace_costs is EMPTY. Borrowing never
+  // executes; apply_candidate still refuses borrow candidates.
   struct BorrowWorkspaceCosts {
     double alloc_ms = 0;
     double free_ms = 0;
   };
-  std::map<std::string, BorrowWorkspaceCosts> borrow_workspace_costs;
+  struct BorrowPricing {
+    bool enabled = false;
+    std::map<std::string, BorrowWorkspaceCosts> workspace_costs;
+  };
+  BorrowPricing borrow_pricing;
 };
 
 struct ChosenCandidate {

@@ -9,8 +9,10 @@
 
 #include "core/interfaces/atomic_file.h"
 #include "core/os/log.h"
+#include "core/os/os.h"
 #include "core/os/path.h"
 #include "core/plan/memory_table.h"
+#include "core/plan/residency_fitter.h"
 #include "flyx/kv_storage.h"
 #include "nlohmann/json.hpp"
 
@@ -205,10 +207,9 @@ bool PlanShadow::init(const LoadState& s) {
   active_ = false;
   verbose_ = s.verbose;
   live_ = s.live && s.api && s.api->plan_apply;
-  // P6: keep the load-time estimate callback and model for request-boundary
-  // interim quotes (real backend bills, never guessed). Used behind
-  // FLYX_USE_NEW_PLANNER only.
-  estimate_ = s.estimate;
+  // P6: keep the load-time model for request-boundary model-capability flags
+  // (real desc reads, never guessed). The estimate callback is used
+  // synchronously below and never stored (no stack captures escape init).
   model_ = s.model;
   if (!s.api || !s.api->plan_facts || !s.api->seq_size || !s.bm || !s.model || !s.budget || !s.estimate) return false;
   flyx_plan_facts f{};
@@ -429,12 +430,22 @@ bool PlanShadow::init(const LoadState& s) {
 }
 
 void PlanShadow::set_new_planner_resolved(int layers, int experts, plan::PrefillOrder order,
-                                          plan::ColdExpertPath path) {
+                                          plan::ColdExpertPath path, flyx_open_options open_options,
+                                          std::string open_options_text, uint64_t estimate_free,
+                                          uint64_t estimate_total, uint64_t host_reserved, uint64_t ram_reserve,
+                                          plan::HostKeepProfile host_keep_profile) {
   std::lock_guard lock(mu_);
   new_planner_layers_ = layers;
   new_planner_experts_ = experts;
   new_planner_order_ = order;
   new_planner_cold_path_ = path;
+  new_planner_open_ = open_options;
+  new_planner_open_text_ = std::move(open_options_text);
+  new_planner_estimate_free_ = estimate_free;
+  new_planner_estimate_total_ = estimate_total;
+  new_planner_host_reserved_ = host_reserved;
+  new_planner_ram_reserve_ = ram_reserve;
+  new_planner_host_keep_ = host_keep_profile;
 }
 
 std::string PlanShadow::layouts_text() const {
@@ -647,7 +658,7 @@ PlanRecord PlanShadow::end(const flyx_backend_api* api, flyx_bmodel* bm, const B
   r.at_start = b.at_start;
   r.choice_at_start = b.choice_at_start;
   if (b.choice_at_start >= 0) r.chosen_at_start = plan::candidate_name(b.at_start[size_t(b.choice_at_start)].plan);
-  std::lock_guard lock(mu_);
+  std::unique_lock lock(mu_);
   r.epoch = epoch_;
   r.ran = plan::candidate_name(candidates_[size_t(applied_ >= 0 ? applied_ : current_)]);
   if (o.round_ms > 0) {
@@ -728,16 +739,43 @@ PlanRecord PlanShadow::end(const flyx_backend_api* api, flyx_bmodel* bm, const B
       r.planner_comparison.new_choice = "";
       r.planner_comparison.agrees = std::nullopt;
       r.planner_comparison.status = "unknown";
-      if (new_planner_layers_ >= 0 && new_planner_experts_ >= 0 && !placements_.empty() && !b.layouts.empty() &&
-          current_ >= 0 && size_t(current_) < b.layouts.size()) {
+      // Copy owned snapshot state under mu_; backend calls and ranking run
+      // without mu_ (never hold the mutex across api calls).
+      const int snap_layers = new_planner_layers_;
+      const int snap_experts = new_planner_experts_;
+      const plan::PrefillOrder snap_order = new_planner_order_;
+      const plan::ColdExpertPath snap_path = new_planner_cold_path_;
+      const flyx_open_options snap_open_base = new_planner_open_;
+      const std::string snap_open_text = new_planner_open_text_;
+      const uint64_t snap_free = new_planner_estimate_free_;
+      const uint64_t snap_total = new_planner_estimate_total_;
+      const uint64_t snap_host_reserved = new_planner_host_reserved_;
+      const uint64_t snap_ram_reserve = new_planner_ram_reserve_;
+      const plan::HostKeepProfile snap_host_keep = new_planner_host_keep_;
+      const interfaces::Model* snap_model = model_;
+      const bool snap_drafter = in_.loaded_drafter;
+      const int snap_chunk = chunk_;
+      const uint64_t snap_workspace = workspace_;
+      const int snap_current = current_;
+      const std::vector<flyx_seq_layout> snap_placements = placements_;
+      lock.unlock();
+      const bool have_layout =
+          snap_layers >= 0 && snap_experts >= 0 && snap_chunk > 0 && snap_current >= 0 &&
+          size_t(snap_current) < snap_placements.size() && size_t(snap_current) < b.layouts.size();
+      std::vector<plan::OffloadCandidate> shadow_top;
+      std::vector<plan::RejectedCandidate> shadow_refused;
+      std::vector<plan::WiderIsSlower> shadow_anomalies;
+      std::string shadow_reason;
+      bool shadow_quoted = false;
+      if (have_layout) {
         plan::InterimBackend shadow_backend;
         shadow_backend.estimate_load = [&]() -> std::optional<flyx_load_estimate> {
-          if (!estimate_) return std::nullopt;
+          if (!api->estimate_load || !snap_model) return std::nullopt;
+          flyx_open_options oo = snap_open_base;
+          const std::string opts = snap_open_text;
+          oo.options = opts.c_str();
           flyx_load_estimate e{};
-          // Real backend bills via the load-time estimate callback (real
-          // model and options, current device room inside the callback).
-          if (!estimate_("expert_path=" + std::string(plan::cold_path_name(f.path)), false, &e))
-            return std::nullopt;
+          if (api->estimate_load(&snap_model->desc(), &oo, snap_free, snap_total, &e) != 0) return std::nullopt;
           return e;
         };
         shadow_backend.seq_size = [&](const flyx_seq_layout& layout) -> std::optional<flyx_seq_size> {
@@ -763,8 +801,8 @@ PlanRecord PlanShadow::end(const flyx_backend_api* api, flyx_bmodel* bm, const B
           return double(f.link);
         };
         shadow_backend.workspace_quotes = [&]() -> std::optional<std::vector<plan::MemoryNeeded::Workspace>> {
-          if (chunk_ <= 0 || workspace_ == 0) return std::nullopt;
-          return std::vector<plan::MemoryNeeded::Workspace>{{chunk_, workspace_}};
+          if (snap_chunk <= 0 || snap_workspace == 0) return std::nullopt;
+          return std::vector<plan::MemoryNeeded::Workspace>{{snap_chunk, snap_workspace}};
         };
         shadow_backend.plan_facts = [&]() -> std::optional<flyx_plan_facts> { return f; };
         shadow_backend.expert_cold_routes = [](int) -> std::optional<std::vector<double>> { return std::nullopt; };
@@ -773,35 +811,54 @@ PlanRecord PlanShadow::end(const flyx_backend_api* api, flyx_bmodel* bm, const B
                                                                             std::optional<uint64_t>>> {
           return std::nullopt;
         };
-        shadow_backend.os_host_room = []() -> std::optional<uint64_t> { return std::nullopt; };
-        shadow_backend.host_pageable_room = []() -> std::optional<uint64_t> { return std::nullopt; };
+        shadow_backend.os_host_room = [&]() -> std::optional<uint64_t> {
+          const os::HostMemory ram = os::host_memory();
+          if (ram.total == 0) return std::nullopt;
+          return plan::ResidencyFitter::host_rooms(ram, snap_host_reserved, snap_ram_reserve, snap_host_keep).pinned;
+        };
+        shadow_backend.host_pageable_room = [&]() -> std::optional<uint64_t> {
+          const os::HostMemory ram = os::host_memory();
+          if (ram.total == 0) return std::nullopt;
+          const auto rooms =
+              plan::ResidencyFitter::host_rooms(ram, snap_host_reserved, snap_ram_reserve, snap_host_keep);
+          if (rooms.pageable == UINT64_MAX) return std::nullopt;
+          return rooms.pageable;
+        };
         plan::InterimMemoryTable shadow_table(std::move(shadow_backend));
         plan::InterimQuoteRequest normal_req;
-        normal_req.layout = placements_.front();
-        normal_req.gpu_layers = new_planner_layers_;
-        normal_req.gpu_experts_per_layer = new_planner_experts_;
-        normal_req.rows_per_pass = chunk_ > 0 ? chunk_ : 1024;
-        normal_req.order = new_planner_order_;
-        normal_req.cold_path = new_planner_cold_path_;
-        normal_req.kv_full_precision_rows = b.layouts[size_t(current_)].strata_from;
-        plan::InterimQuoteRequest borrow_req = normal_req;
-        borrow_req.borrow_target = std::optional<std::string>("shadow-borrow");
-        std::string shadow_reason;
-        if (const auto shadow_needed = shadow_table.memory_needed_many({normal_req, borrow_req}, &shadow_reason)) {
+        normal_req.layout = snap_placements[size_t(snap_current)];
+        normal_req.layout.max_ctx = b.layouts[size_t(snap_current)].ctx;
+        normal_req.gpu_layers = snap_layers;
+        normal_req.gpu_experts_per_layer = snap_experts;
+        normal_req.rows_per_pass = snap_chunk;
+        normal_req.order = snap_order;
+        normal_req.cold_path = snap_path;
+        normal_req.kv_full_precision_rows = b.layouts[size_t(snap_current)].strata_from;
+        if (const auto shadow_needed = shadow_table.memory_needed(normal_req, &shadow_reason)) {
+          shadow_quoted = true;
           plan::StartupMeasurements shadow_measured;
           shadow_measured.link.bytes_per_ms = double(f.link);
           // No invented timing: empty quotes refuse correctly when evidence is missing.
           // No invented rates: shrink/grow stay 0 (unmeasured) so moves needing them refuse.
           plan::CandidateWorkload shadow_workload;
-          shadow_workload.ctx = b.layouts[size_t(current_)].ctx;
+          shadow_workload.ctx = b.layouts[size_t(snap_current)].ctx;
           shadow_workload.prompt_start = prompt_start;
           shadow_workload.prompt_rows = prompt_rows;
           shadow_workload.decode_tokens = new_tokens;
-          // No invented decode geometry: plain decode needs explicit rows and
-          // yield for speculative; unknown stays unknown and refuses.
+          shadow_workload.borrow_pricing.enabled = true;
+          // Real measured decode geometry: plain only for measured single-row
+          // single-token rounds on a drafter-free load; speculative yield from
+          // the request's own measured rows and tokens; unknown stays unknown.
+          if (!snap_drafter && rounds > 0 && decode_ms > 0 && o.rows == 1 &&
+              std::fabs(o.tokens_per_round - 1.0) < 1e-9) {
+            shadow_workload.plain_decode = true;
+          } else if (rounds > 0 && decode_ms > 0 && o.rows >= 1 && o.tokens_per_round > 0) {
+            shadow_workload.decode_rows = o.rows;
+            shadow_workload.tokens_per_round = o.tokens_per_round;
+          }
           // Real model flags from the loaded model (never guessed).
-          if (model_) {
-            const flyx_model_desc& desc = model_->desc();
+          if (snap_model) {
+            const flyx_model_desc& desc = snap_model->desc();
             for (int i = 0; i < desc.n_blocks; ++i) {
               if (desc.blocks[i].kind == FLYX_BLOCK_GDN) shadow_workload.has_gdn = true;
               if (desc.blocks[i].kind == FLYX_BLOCK_PLE) shadow_workload.has_hc_ple_or_indexer = true;
@@ -809,29 +866,28 @@ PlanRecord PlanShadow::end(const flyx_backend_api* api, flyx_bmodel* bm, const B
               if (desc.blocks[i].kind == FLYX_BLOCK_ATTN && desc.blocks[i].attn.has_indexer)
                 shadow_workload.has_hc_ple_or_indexer = true;
             }
-            if (in_.loaded_drafter) shadow_workload.has_special_drafter = true;
+            if (snap_drafter) shadow_workload.has_special_drafter = true;
           }
           plan::ChosenCandidate shadow_current;
           shadow_current.present = false;
-          std::vector<plan::RejectedCandidate> shadow_refused;
-          std::vector<plan::WiderIsSlower> shadow_anomalies;
-          const auto shadow_top = plan::rank_candidates(*shadow_needed, shadow_measured, shadow_workload,
-                                                        shadow_current, &shadow_refused, &shadow_anomalies);
-          r.top_candidates = shadow_top;
-          r.rejected_candidates = shadow_refused;
-          r.wider_is_slower = shadow_anomalies;
-          if (!shadow_top.empty()) {
-            r.planner_comparison.new_choice = shadow_top.front().candidate_id;
-            r.planner_comparison.agrees = (r.planner_comparison.new_choice == r.planner_comparison.old_choice);
-            r.planner_comparison.status = *r.planner_comparison.agrees ? "agrees" : "differs";
-          } else {
-            r.planner_comparison.new_choice = "";
-            r.planner_comparison.agrees = std::nullopt;
-            r.planner_comparison.status = shadow_reason.empty() ? "unknown" : "unavailable";
-            if (!shadow_refused.empty()) r.planner_comparison.status = "unavailable";
-          }
+          shadow_top = plan::rank_candidates(*shadow_needed, shadow_measured, shadow_workload, shadow_current,
+                                             &shadow_refused, &shadow_anomalies);
+        }
+      }
+      lock.lock();
+      if (have_layout && shadow_quoted) {
+        r.top_candidates = shadow_top;
+        r.rejected_candidates = shadow_refused;
+        r.wider_is_slower = shadow_anomalies;
+        if (!shadow_top.empty()) {
+          r.planner_comparison.new_choice = shadow_top.front().candidate_id;
+          r.planner_comparison.agrees = (r.planner_comparison.new_choice == r.planner_comparison.old_choice);
+          r.planner_comparison.status = *r.planner_comparison.agrees ? "agrees" : "differs";
         } else {
-          r.planner_comparison.status = "unavailable";
+          r.planner_comparison.new_choice = "";
+          r.planner_comparison.agrees = std::nullopt;
+          r.planner_comparison.status = shadow_reason.empty() ? "unknown" : "unavailable";
+          if (!shadow_refused.empty()) r.planner_comparison.status = "unavailable";
         }
       } else {
         r.planner_comparison.status = "unavailable";

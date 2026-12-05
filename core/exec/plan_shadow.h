@@ -16,6 +16,7 @@
 #include "core/interfaces/model.h"
 #include "core/plan/budget.h"
 #include "core/plan/chooser.h"
+#include "core/plan/host_keep.h"
 #include "core/plan/rank_candidates.h"
 #include "flyx/backend_abi.h"
 
@@ -112,7 +113,6 @@ class PlanShadow {
     plan::KvTiers tiers;
     const plan::Budget* budget = nullptr;
     int prefill_chunk = 1024, prefill_align = 1, max_ctx = 0, resident_experts = -1;
-    int resident_layers = -1;
     bool has_drafter = false, prefill_pinned = false;
     bool kv_fp8 = false;
     bool cuda_storage = false, compact_hosted_copies = false;
@@ -126,11 +126,15 @@ class PlanShadow {
   };
   bool init(const LoadState& s);
   bool active() const { return active_; }
-  // P6: records the load-time resolved new-planner placement for
-  // request-boundary shadow ranking (real placement, never invented). Called
+  // P6: records the load-time resolved new-planner placement plus the owned
+  // load snapshot inputs needed for request-boundary interim quotes. Called
   // by the engine behind FLYX_USE_NEW_PLANNER only; default path never calls
-  // it and request-boundary shadow stays inactive.
-  void set_new_planner_resolved(int layers, int experts, plan::PrefillOrder order, plan::ColdExpertPath path);
+  // it and request-boundary shadow stays inactive. All snapshot inputs are
+  // owned by value (copied), never capturing load_impl stack locals.
+  void set_new_planner_resolved(int layers, int experts, plan::PrefillOrder order, plan::ColdExpertPath path,
+                                flyx_open_options open_options, std::string open_options_text,
+                                uint64_t estimate_free, uint64_t estimate_total, uint64_t host_reserved,
+                                uint64_t ram_reserve, plan::HostKeepProfile host_keep_profile);
 
   // A request's bracket: counters at its start; the record at its end (after the backend's request boundary).
   struct Begin {
@@ -174,10 +178,16 @@ class PlanShadow {
   int new_planner_experts_ = -1;
   plan::PrefillOrder new_planner_order_ = plan::PrefillOrder::pass_by_pass;
   plan::ColdExpertPath new_planner_cold_path_ = plan::ColdExpertPath::gpu_reads_ram;
-  // P6: load-time estimate callback and model for request-boundary interim
-  // quotes (real backend bills, never guessed). Stored at init for use in
-  // end() behind FLYX_USE_NEW_PLANNER only.
-  Estimate estimate_;
+  // P6: owned load snapshot inputs for request-boundary interim quotes (copied
+  // by value, never stack captures). The open options text owns the options
+  // string set on the copied struct at use time.
+  flyx_open_options new_planner_open_ = {};
+  std::string new_planner_open_text_;
+  uint64_t new_planner_estimate_free_ = 0;
+  uint64_t new_planner_estimate_total_ = 0;
+  uint64_t new_planner_host_reserved_ = 0;
+  uint64_t new_planner_ram_reserve_ = 0;
+  plan::HostKeepProfile new_planner_host_keep_;
   const interfaces::Model* model_ = nullptr;
   plan::ChooserInputs in_;
   std::vector<plan::Candidate> candidates_;

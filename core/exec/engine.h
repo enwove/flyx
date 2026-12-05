@@ -989,6 +989,12 @@ class Engine {
   void invalidate_new_planner_wall_quotes() {
     ++new_planner_load_attempt_;
     new_planner_wall_quotes_.clear();
+    // A retry or reopen must not leak stale load placement state: the next
+    // shadow quote re-resolves and re-records it, else stays unavailable.
+    new_planner_shadow_layers_ = -1;
+    new_planner_shadow_experts_ = -1;
+    new_planner_shadow_order_ = plan::PrefillOrder::pass_by_pass;
+    new_planner_shadow_cold_path_ = plan::ColdExpertPath::gpu_reads_ram;
   }
   // P6: load-time resolved new-planner placement for request-boundary shadow
   // (real, never invented). Set behind FLYX_USE_NEW_PLANNER only at load;

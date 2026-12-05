@@ -6187,7 +6187,6 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     ps.prefill_align = prefill_align_;
     ps.max_ctx = opt_.max_ctx;
     ps.resident_experts = resident_experts;
-    ps.resident_layers = resident_layers;
     ps.has_drafter = model_->drafters() > 0 && opt_.speculative;
     ps.kv_fp8 = opt_.kv == FLYX_KV_FP8;
     ps.cuda_storage = backend_name_ == "cuda";
@@ -6364,16 +6363,24 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         if (!cold_known) {
           if (opt_.verbose) log::info("flyx: new planner shadow: unavailable (unknown cold path)");
         } else {
-          // P6: keep the load-time resolved placement for request-boundary
-          // shadow (real, never invented). Default path leaves the stored
-          // values inactive; shadow only, never alters the load placement.
+          // P6: keep the load-time resolved placement plus owned snapshot inputs
+          // for request-boundary shadow (real, never invented; all owned by
+          // value, no load_impl stack captures escape). Default path leaves
+          // the stored values inactive; shadow only, never alters the load.
           new_planner_shadow_layers_ = resolved_layers;
           new_planner_shadow_experts_ = resolved_experts;
           new_planner_shadow_order_ = new_req.order;
           new_planner_shadow_cold_path_ = new_req.cold_path;
-          if (plan_shadow_)
-            plan_shadow_->set_new_planner_resolved(resolved_layers, resolved_experts, new_req.order,
-                                                  new_req.cold_path);
+          if (plan_shadow_) {
+            flyx_open_options snap_open = make_open_options(*model_);
+            snap_open.options = nullptr;
+            uint64_t snap_free = 0, snap_total = 0;
+            query_vram(&snap_free, &snap_total);
+            plan_shadow_->set_new_planner_resolved(
+                resolved_layers, resolved_experts, new_req.order, new_req.cold_path, snap_open,
+                clean_backend_opts, snap_free, snap_total, opt_.host_reserved, opt_.ram_reserve,
+                host_keep_profile_);
+          }
           new_req.kv_full_precision_rows = budget_.layout.strata_from;
           std::string new_reason;
           if (const auto new_quote = new_table.memory_needed(new_req, &new_reason)) {
@@ -6394,7 +6401,23 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             // off here until workload data exists: unknown stays unknown,
             // never defaulted. Shadow only: the load's placement stands.
             new_workload.allow_multi_scope = true;
+            // Real model-capability flags from the loaded model (never guessed);
+            // layer-major with a disallowed feature refuses cleanly in shadow.
+            {
+              const flyx_model_desc& desc = model_->desc();
+              for (int i = 0; i < desc.n_blocks; ++i) {
+                if (desc.blocks[i].kind == FLYX_BLOCK_GDN) new_workload.has_gdn = true;
+                if (desc.blocks[i].kind == FLYX_BLOCK_PLE) new_workload.has_hc_ple_or_indexer = true;
+                if (desc.blocks[i].kind == FLYX_BLOCK_HC) new_workload.has_hc_ple_or_indexer = true;
+                if (desc.blocks[i].kind == FLYX_BLOCK_ATTN && desc.blocks[i].attn.has_indexer)
+                  new_workload.has_hc_ple_or_indexer = true;
+              }
+            }
             const bool has_drafter = model_->drafters() > 0 && opt_.speculative;
+            if (has_drafter) new_workload.has_special_drafter = true;
+            // P6 shadow borrow lifecycle is priced (and refused when its return
+            // or workspace quotes are unmeasured, as they are in PR 2).
+            new_workload.borrow_pricing.enabled = true;
             const bool has_lookup = opt_.lookup && opt_.speculative;
             bool geometry_known = false;
             if (!has_drafter && !has_lookup) {

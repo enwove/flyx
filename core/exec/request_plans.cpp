@@ -1133,6 +1133,13 @@ bool Engine::plan_boundary(Session& s, const GenerateRequest& req, int reused, s
     // Copy real dynamic state under lock; backend calls run without holding it.
     plan::LinkModel shadow_link;
     int shadow_experts = -1;
+    bool shadow_widths = false;
+    bool shadow_loan_free = false;
+    {
+      std::lock_guard<std::mutex> lock(loan_mu_);
+      shadow_loan_free = !loan_.return_due && !loan_.active.load(std::memory_order_acquire) &&
+                         !loan_.owner.load(std::memory_order_acquire);
+    }
     flyx_open_options shadow_open{};
     std::string shadow_open_text;
     uint64_t shadow_estimate_free = 0, shadow_estimate_total = 0;
@@ -1140,12 +1147,20 @@ bool Engine::plan_boundary(Session& s, const GenerateRequest& req, int reused, s
       std::lock_guard<std::mutex> lock(plan_mu_);
       shadow_link = dyn_.link;
       shadow_experts = dyn_.experts;
+      shadow_widths = dyn_.widths;
       shadow_open = dyn_.open;
       shadow_open_text = dyn_.open_text;
       shadow_estimate_free = dyn_.estimate_free;
       shadow_estimate_total = dyn_.estimate_total;
     }
     shadow_open.options = shadow_open_text.c_str();
+    // Prefill-loan gate mirrors the request-plan gate below: a wider shadow
+    // borrow candidate is only real when a loan could actually run here.
+    const int shadow_loan_max =
+        std::min({opt_.max_ctx, backend_max_prefill_rows(), pass_limits(s).max_rows});
+    const bool shadow_loan = opt_.prefill_chunk <= 0 && shadow_widths && prefill_base() > FLYX_MAX_ROWS &&
+                             shadow_loan_free && shadow_loan_max > prefill_chunk_;
+    const int shadow_wider = shadow_loan ? shadow_loan_max : 0;
     plan::InterimBackend shadow_backend;
     shadow_backend.estimate_load = [&]() -> std::optional<flyx_load_estimate> {
       if (!api_->estimate_load) return std::nullopt;
@@ -1178,7 +1193,14 @@ bool Engine::plan_boundary(Session& s, const GenerateRequest& req, int reused, s
     };
     shadow_backend.workspace_quotes = [&]() -> std::optional<std::vector<plan::MemoryNeeded::Workspace>> {
       if (prefill_chunk_ <= 0 || !budget_.workspace.bytes()) return std::nullopt;
-      return std::vector<plan::MemoryNeeded::Workspace>{{prefill_chunk_, budget_.workspace.bytes()}};
+      std::vector<plan::MemoryNeeded::Workspace> out{{prefill_chunk_, budget_.workspace.bytes()}};
+      // Wider width comes from the engine's own measured loan-workspace
+      // record (never fabricated); missing stays missing and refuses below.
+      if (shadow_loan && shadow_wider > prefill_chunk_) {
+        const uint64_t wider_bytes = loan_workspace_at(shadow_wider);
+        if (wider_bytes > 0) out.push_back({shadow_wider, wider_bytes});
+      }
+      return out;
     };
     shadow_backend.plan_facts = [&]() -> std::optional<flyx_plan_facts> {
       if (!api_->plan_facts) return std::nullopt;
@@ -1205,21 +1227,26 @@ bool Engine::plan_boundary(Session& s, const GenerateRequest& req, int reused, s
       if (rooms.pageable == UINT64_MAX) return std::nullopt;
       return rooms.pageable;
     };
-    if (new_planner_shadow_layers_ >= 0 && new_planner_shadow_experts_ >= 0) {
+    if (prefill_chunk_ > 0 && new_planner_shadow_layers_ >= 0 && new_planner_shadow_experts_ >= 0) {
       const plan::SessionPlan cur_plan = s.plan();
       plan::InterimQuoteRequest normal_req;
       normal_req.layout = cur_plan.layout;
       normal_req.gpu_layers = new_planner_shadow_layers_;
       normal_req.gpu_experts_per_layer = shadow_experts >= 0 ? shadow_experts : new_planner_shadow_experts_;
-      normal_req.rows_per_pass = prefill_chunk_ > 0 ? prefill_chunk_ : 1024;
+      normal_req.rows_per_pass = prefill_chunk_;
       normal_req.order = new_planner_shadow_order_;
       normal_req.cold_path = new_planner_shadow_cold_path_;
       normal_req.kv_full_precision_rows = cur_plan.layout.strata_from;
-      plan::InterimQuoteRequest borrow_req = normal_req;
-      borrow_req.borrow_target = std::optional<std::string>("shadow-borrow");
+      std::vector<plan::InterimQuoteRequest> shadow_reqs{normal_req};
+      if (shadow_loan && shadow_wider > prefill_chunk_) {
+        plan::InterimQuoteRequest borrow_req = normal_req;
+        borrow_req.rows_per_pass = shadow_wider;
+        borrow_req.borrow_target = std::optional<std::string>("shadow-borrow");
+        shadow_reqs.push_back(borrow_req);
+      }
       plan::InterimMemoryTable shadow_table(std::move(shadow_backend));
       std::string shadow_reason;
-      const auto shadow_needed = shadow_table.memory_needed_many({normal_req, borrow_req}, &shadow_reason);
+      const auto shadow_needed = shadow_table.memory_needed_many(shadow_reqs, &shadow_reason);
       if (shadow_needed) {
         plan::StartupMeasurements shadow_measured;
         shadow_measured.link = shadow_link;
@@ -1250,6 +1277,9 @@ bool Engine::plan_boundary(Session& s, const GenerateRequest& req, int reused, s
             if (has_drafter) shadow_workload.has_special_drafter = true;
             // Adapters and CPU rates stay unknown here (no invented defaults);
             // layer-major with adapters and cpu/hybrid paths refuse correctly.
+            // P6 shadow borrow lifecycle is priced (and refused when its return
+            // or workspace quotes are unmeasured, as they are in PR 2).
+            shadow_workload.borrow_pricing.enabled = true;
             plan::ChosenCandidate shadow_current;
             shadow_current.present = false;
             std::vector<plan::RejectedCandidate> shadow_refused;

@@ -1750,9 +1750,8 @@ int main() {
       const auto ranked = plan::rank_candidates(make_prior_need(), m, w, cur, nullptr);
       check(ranked.size() == 2, "P4: prior with full timing ranks both candidates");
       if (ranked.size() == 2)
-        check(near(*ranked.front().whole_ms, 10.0 * 0.9 + 20.0 * 0.1) ||
-                  near(*ranked.front().whole_ms, 10.0),
-              "P4: prior weighted whole prices both scenarios");
+        check(near(*ranked.front().whole_ms, 11.0),
+              "P4: prior weighted whole prices both scenarios (0.9 chat plus 0.1 long)");
     }
     // Missing timing for long's second pass refuses with scenario reason.
     {
@@ -1777,6 +1776,235 @@ int main() {
       const auto ranked = plan::rank_candidates(make_prior_need(), m, w, cur, &refused);
       check(ranked.empty() && refused_with(refused, "prior scenario 1"),
             "P4: prior scenario missing its pass timing refuses naming the scenario");
+    }
+    // Weighted prior flips the winner: R256 is chat-faster (10.0 vs 10.1 on a
+    // 256-row chat) while R512 is long-faster (38.0 vs 40.0 on a 1024-row
+    // long), so chat-only ranks R256 first but the 0.9/0.1 blend ranks R512.
+    {
+      plan::MemoryNeeded need;
+      need.epoch = 0;
+      need.free_vram = 32ull << 30;
+      need.pinned_host_budget = 16ull << 30;
+      need.pageable_host_budget = 16ull << 30;
+      need.shape = small_shape();
+      need.shape.expert_bytes = 0;
+      need.shape.topk = 0;
+      need.workspace = {{256, 0}, {512, 0}};
+      const std::string id256 = plan::format_candidate_id(1, 0, 0, 0, 0, plan::PrefillOrder::pass_by_pass,
+                                                          plan::ColdExpertPath::gpu_reads_ram, std::nullopt, 256);
+      const std::string id512 = plan::format_candidate_id(1, 0, 0, 0, 0, plan::PrefillOrder::pass_by_pass,
+                                                          plan::ColdExpertPath::gpu_reads_ram, std::nullopt, 512);
+      for (const auto& [id, rows] : {std::pair<std::string, int>{id256, 256}, {id512, 512}}) {
+        plan::MemoryNeeded::CandidateQuote q;
+        q.candidate_id = id;
+        q.epoch = 0;
+        q.rows_per_pass = rows;
+        q.max_ctx = 2048;
+        q.download_bytes = 0;
+        q.upload_bytes = 0;
+        q.gpu_layers = 1;
+        q.gpu_experts_per_layer = 0;
+        need.candidates.push_back(q);
+      }
+      plan::CandidateWorkload::WorkloadPrior blend;
+      blend.enabled = true;
+      plan::CandidateWorkload::PriorScenario chat, lon;
+      chat.prompt_rows = 256;
+      chat.weight = 0.9;
+      lon.prompt_rows = 1024;
+      lon.weight = 0.1;
+      blend.scenarios = {chat, lon};
+      // Chat-only: R256 prices 10.0, R512 prices its 256-row tail at 10.1.
+      {
+        plan::StartupMeasurements m;
+        m.link.bytes_per_ms = 16e6;
+        m.link.shrink.bytes_per_ms = 16e6;
+        m.link.grow.bytes_per_ms = 16e6;
+        quote(m, 256, 10.0, Kind::compute_only);
+        quote(m, 512, 19.0, Kind::compute_only);
+        quote(m, 256, 10.1, Kind::compute_only, false, "", id512, 0);
+        plan::CandidateWorkload w;
+        w.ctx = 2048;
+        w.prompt_rows = 256;
+        w.decode_tokens = 0;
+        plan::ChosenCandidate cur;
+        const auto ranked = plan::rank_candidates(need, m, w, cur, nullptr);
+        check(ranked.size() == 2 && ranked.front().rows_per_pass == 256,
+              "P4: chat-only ranks the chat-faster width first");
+      }
+      // Weighted blend: R256 prices 0.9*10 + 0.1*40 = 13.0, R512 prices
+      // 0.9*10.1 + 0.1*38 = 12.89, so the long-faster width wins overall.
+      {
+        plan::StartupMeasurements m;
+        m.link.bytes_per_ms = 16e6;
+        m.link.shrink.bytes_per_ms = 16e6;
+        m.link.grow.bytes_per_ms = 16e6;
+        quote(m, 256, 10.0, Kind::compute_only);
+        quote(m, 512, 19.0, Kind::compute_only);
+        quote(m, 256, 10.1, Kind::compute_only, false, "", id512, 0);
+        plan::CandidateWorkload w;
+        w.ctx = 2048;
+        w.prompt_rows = 256;
+        w.decode_tokens = 0;
+        w.prior = blend;
+        plan::ChosenCandidate cur;
+        const auto ranked = plan::rank_candidates(need, m, w, cur, nullptr);
+        check(ranked.size() == 2 && ranked.front().rows_per_pass == 512 &&
+                  near(*ranked.front().whole_ms, 12.89),
+              "P4: weighted prior flips the winner to the long-faster width");
+      }
+    }
+    // Prior scenario decode geometry wider than the quote refuses cleanly.
+    {
+      plan::StartupMeasurements m;
+      m.link.bytes_per_ms = 16e6;
+      m.link.shrink.bytes_per_ms = 16e6;
+      m.link.grow.bytes_per_ms = 16e6;
+      quote(m, 256, 10.0, Kind::compute_only);
+      plan::CandidateWorkload::WorkloadPrior prior;
+      prior.enabled = true;
+      plan::CandidateWorkload::PriorScenario s;
+      s.prompt_rows = 0;
+      s.decode_tokens = 10;
+      s.plain_decode = false;
+      s.decode_rows = 2048;
+      s.tokens_per_round = 1.0;
+      s.weight = 1.0;
+      prior.scenarios = {s};
+      plan::CandidateWorkload w;
+      w.ctx = 1024;
+      w.prompt_rows = 0;
+      w.decode_tokens = 0;
+      w.prior = prior;
+      plan::ChosenCandidate cur;
+      std::vector<plan::RejectedCandidate> refused;
+      check(plan::rank_candidates(make_prior_need(), m, w, cur, &refused).empty() &&
+                refused_with(refused, "prior scenario decode_rows exceeds quote max_ctx"),
+            "P4: prior scenario decode wider than the quote refuses cleanly");
+    }
+    // Empty SLO baseline (neither bound engaged) refuses every candidate.
+    {
+      plan::StartupMeasurements m;
+      m.link.bytes_per_ms = 16e6;
+      m.link.shrink.bytes_per_ms = 16e6;
+      m.link.grow.bytes_per_ms = 16e6;
+      quote(m, 256, 10.0, Kind::compute_only);
+      plan::CandidateWorkload w;
+      w.ctx = 1024;
+      w.prompt_rows = 256;
+      w.decode_tokens = 0;
+      w.slo_baseline = plan::CandidateWorkload::SloBaseline{};
+      w.slo_baseline->baseline_candidate_id = "L1/E0/D0/H0/S0/R256";
+      plan::ChosenCandidate cur;
+      std::vector<plan::RejectedCandidate> refused;
+      check(plan::rank_candidates(make_prior_need(), m, w, cur, &refused).empty() &&
+                refused_with(refused, "SLO baseline has neither decode nor TTFT bound"),
+            "P4: empty SLO baseline refuses every candidate");
+    }
+    // Prior-mode SLO: main prompt and decode are both zero, so the ranked
+    // weighted costs are checked (TTFT here; decode covered below).
+    {
+      plan::StartupMeasurements m;
+      m.link.bytes_per_ms = 16e6;
+      m.link.shrink.bytes_per_ms = 16e6;
+      m.link.grow.bytes_per_ms = 16e6;
+      quote(m, 256, 10.0, Kind::compute_only);
+      plan::CandidateWorkload::WorkloadPrior prior;
+      prior.enabled = true;
+      plan::CandidateWorkload::PriorScenario s;
+      s.prompt_rows = 256;
+      s.weight = 1.0;
+      prior.scenarios = {s};
+      // Tight baseline refuses the weighted prefill.
+      {
+        plan::CandidateWorkload w;
+        w.ctx = 1024;
+        w.prompt_rows = 0;
+        w.decode_tokens = 0;
+        w.prior = prior;
+        w.slo_baseline = plan::CandidateWorkload::SloBaseline{};
+        w.slo_baseline->baseline_candidate_id = "L1/E0/D0/H0/S0/R256";
+        w.slo_baseline->baseline_ttft_ms = 9.0;
+        plan::ChosenCandidate cur;
+        std::vector<plan::RejectedCandidate> refused;
+        check(plan::rank_candidates(make_prior_need(), m, w, cur, &refused).empty() &&
+                  refused_with(refused, "TTFT bar (5%)"),
+              "P4: prior-mode SLO checks the weighted prefill");
+      }
+      // Generous baseline ranks on the weighted cost.
+      {
+        plan::CandidateWorkload w;
+        w.ctx = 1024;
+        w.prompt_rows = 0;
+        w.decode_tokens = 0;
+        w.prior = prior;
+        w.slo_baseline = plan::CandidateWorkload::SloBaseline{};
+        w.slo_baseline->baseline_candidate_id = "L1/E0/D0/H0/S0/R256";
+        w.slo_baseline->baseline_ttft_ms = 100.0;
+        plan::ChosenCandidate cur;
+        const auto ranked = plan::rank_candidates(make_prior_need(), m, w, cur, nullptr);
+        check(ranked.size() == 2 && near(*ranked.front().whole_ms, 10.0),
+              "P4: prior-mode SLO passes under a generous baseline");
+      }
+      // Prior-mode decode bar: main decode is zero, the weighted decode runs.
+      {
+        plan::MemoryNeeded need;
+        need.epoch = 0;
+        need.free_vram = 32ull << 30;
+        need.pinned_host_budget = 16ull << 30;
+        need.pageable_host_budget = 16ull << 30;
+        need.shape = small_shape();
+        need.workspace = {{1024, 0}};
+        plan::MemoryNeeded::CandidateQuote e8, e0;
+        e8.candidate_id = plan::format_candidate_id(1, 8, 0, 0, 0, plan::PrefillOrder::pass_by_pass,
+                                                    plan::ColdExpertPath::gpu_reads_ram, std::nullopt, 1024);
+        e8.epoch = 0;
+        e8.rows_per_pass = 1024;
+        e8.max_ctx = 4096;
+        e8.download_bytes = 0;
+        e8.upload_bytes = 0;
+        e8.gpu_layers = 1;
+        e8.gpu_experts_per_layer = 8;
+        e0 = e8;
+        e0.candidate_id = plan::format_candidate_id(1, 0, 0, 0, 0, plan::PrefillOrder::pass_by_pass,
+                                                    plan::ColdExpertPath::gpu_reads_ram, std::nullopt, 1024);
+        e0.gpu_experts_per_layer = 0;
+        need.candidates = {e8, e0};
+        plan::StartupMeasurements dm;
+        dm.link.bytes_per_ms = 16e6;
+        dm.link.shrink.bytes_per_ms = 16e6;
+        dm.link.grow.bytes_per_ms = 16e6;
+        quote(dm, 1024, 60.0, Kind::compute_only);
+        plan::CandidateWorkload::WorkloadPrior dprior;
+        dprior.enabled = true;
+        plan::CandidateWorkload::PriorScenario ds;
+        ds.prompt_rows = 1024;
+        ds.decode_tokens = 512;
+        ds.plain_decode = true;
+        ds.weight = 1.0;
+        dprior.scenarios = {ds};
+        // Read E8's weighted decode as the baseline, then enforce it.
+        plan::CandidateWorkload base_w;
+        base_w.ctx = 4096;
+        base_w.prompt_rows = 0;
+        base_w.decode_tokens = 0;
+        base_w.prior = dprior;
+        plan::ChosenCandidate cur;
+        const auto base_ranked = plan::rank_candidates(need, dm, base_w, cur, nullptr);
+        const auto* base_e8 = find_experts(base_ranked, 8);
+        check(base_e8 != nullptr, "P4: prior-mode baseline E8 ranks to read its decode");
+        if (base_e8 != nullptr) {
+          plan::CandidateWorkload w = base_w;
+          w.slo_baseline = plan::CandidateWorkload::SloBaseline{};
+          w.slo_baseline->baseline_candidate_id = base_e8->candidate_id;
+          w.slo_baseline->baseline_decode_ms = base_e8->decode_ms;
+          std::vector<plan::RejectedCandidate> refused;
+          const auto ranked = plan::rank_candidates(need, dm, w, cur, &refused);
+          check(find_experts(ranked, 8) && !find_experts(ranked, 0) &&
+                    refused_with(refused, "decode bar (1%)"),
+                "P4: prior-mode SLO checks the weighted decode");
+        }
+      }
     }
   }
 
@@ -2025,8 +2253,17 @@ int main() {
     m.link.shrink.bytes_per_ms = 16e6;
     m.link.grow.bytes_per_ms = 16e6;
     m.scope = "test-passes";
-    quote(m, 256, 10.0, Kind::compute_only);
-    quote(m, 512, 21.0, Kind::compute_only);
+    // Candidate-scoped quotes: the pass axis inverts (10.0 vs 21.0 per
+    // 256/512 rows) while the layer axis stays monotone, so exactly one
+    // anomaly reports and only the pass axis flags timing_looks_wrong.
+    quote(m, 256, 10.0, Kind::compute_only, false, "", pass256, 0);
+    quote(m, 512, 21.0, Kind::compute_only, false, "", pass256, 0);
+    quote(m, 256, 10.0, Kind::compute_only, false, "", pass256, 256);
+    quote(m, 256, 10.0, Kind::compute_only, false, "", pass512, 0);
+    quote(m, 512, 20.0, Kind::compute_only, false, "", pass512, 0);
+    quote(m, 256, 10.0, Kind::compute_only, false, "", layer256, 0);
+    quote(m, 256, 10.0, Kind::compute_only, false, "", layer256, 256);
+    quote(m, 512, 20.0, Kind::compute_only, false, "", layer512, 0);
     plan::CandidateWorkload w;
     w.ctx = 1024;
     w.prompt_rows = 512;
@@ -2036,6 +2273,179 @@ int main() {
     const auto ranked = plan::rank_candidates(need, m, w, cur, nullptr, &anomalies);
     check(ranked.size() == 4, "P5: mixed order candidates all rank on the same objective");
     check(anomalies.size() == 1, "P5: one inversion reports one anomaly, never cross-axis");
+    for (const auto& p : ranked) {
+      if (p.candidate_id == pass256)
+        check(p.timing_looks_wrong, "P5: inverted pass axis flags timing_looks_wrong");
+      else
+        check(!p.timing_looks_wrong, "P5: non-inverted axes stay timing_looks_wrong == false");
+    }
+  }
+
+  {  // P5: cold-expert paths with non-zero cold experts price prefill and
+    // decode at their own rates, and the path-aware decode floor binds.
+    auto make_cold_need = [](plan::ColdExpertPath path) {
+      plan::MemoryNeeded need;
+      need.epoch = 0;
+      need.free_vram = 32ull << 30;
+      need.pinned_host_budget = 16ull << 30;
+      need.pageable_host_budget = 16ull << 30;
+      need.shape = small_shape();
+      need.workspace = {{256, 0}};
+      plan::MemoryNeeded::CandidateQuote q;
+      q.candidate_id = plan::format_candidate_id(1, 0, 0, 0, 0, plan::PrefillOrder::pass_by_pass, path,
+                                                std::nullopt, 256);
+      q.epoch = 0;
+      q.rows_per_pass = 256;
+      q.max_ctx = 4096;
+      q.download_bytes = 0;
+      q.upload_bytes = 0;
+      q.gpu_layers = 1;
+      q.gpu_experts_per_layer = 0;
+      q.order = plan::PrefillOrder::pass_by_pass;
+      q.cold_path = path;
+      need.candidates = {q};
+      return need;
+    };
+    // CPU: prefill 10 + 32/8 = 14 ms, decode 64 x 8/8 = 64 ms, whole 78 ms.
+    {
+      plan::StartupMeasurements m;
+      m.link.bytes_per_ms = 16e6;
+      m.link.shrink.bytes_per_ms = 16e6;
+      m.link.grow.bytes_per_ms = 16e6;
+      quote(m, 256, 10.0, Kind::compute_only);
+      plan::CandidateWorkload w;
+      w.ctx = 4096;
+      w.prompt_rows = 256;
+      w.decode_tokens = 64;
+      w.plain_decode = true;
+      w.target_tok_s = 500;
+      w.cpu_cold_bytes_per_ms = 8e6;
+      plan::ChosenCandidate cur;
+      const auto ranked = plan::rank_candidates(make_cold_need(plan::ColdExpertPath::cpu), m, w, cur, nullptr);
+      check(ranked.size() == 1 && near(*ranked.front().whole_ms, 78.0),
+            "P5: cpu path prices cold prefill and decode at the CPU rate");
+    }
+    // GPU on the same quote prices the same cold over the link: 44 ms whole.
+    {
+      plan::StartupMeasurements m;
+      m.link.bytes_per_ms = 16e6;
+      m.link.shrink.bytes_per_ms = 16e6;
+      m.link.grow.bytes_per_ms = 16e6;
+      quote(m, 256, 10.0, Kind::compute_only);
+      plan::CandidateWorkload w;
+      w.ctx = 4096;
+      w.prompt_rows = 256;
+      w.decode_tokens = 64;
+      w.plain_decode = true;
+      w.target_tok_s = 500;
+      plan::ChosenCandidate cur;
+      const auto ranked =
+          plan::rank_candidates(make_cold_need(plan::ColdExpertPath::gpu_reads_ram), m, w, cur, nullptr);
+      check(ranked.size() == 1 && near(*ranked.front().whole_ms, 44.0),
+            "P5: gpu path prices the same cold over the link");
+    }
+    // Tight floor binds per path: cpu 1.0 ms a round exceeds 0.5 ms, gpu 0.5
+    // ms a round still fits.
+    {
+      plan::StartupMeasurements m;
+      m.link.bytes_per_ms = 16e6;
+      m.link.shrink.bytes_per_ms = 16e6;
+      m.link.grow.bytes_per_ms = 16e6;
+      quote(m, 256, 10.0, Kind::compute_only);
+      plan::CandidateWorkload w;
+      w.ctx = 4096;
+      w.prompt_rows = 256;
+      w.decode_tokens = 64;
+      w.plain_decode = true;
+      w.target_tok_s = 2000;
+      w.cpu_cold_bytes_per_ms = 8e6;
+      plan::ChosenCandidate cur;
+      std::vector<plan::RejectedCandidate> refused;
+      check(plan::rank_candidates(make_cold_need(plan::ColdExpertPath::cpu), m, w, cur, &refused).empty() &&
+                refused_with(refused, "decode bound fails"),
+            "P5: path-aware decode floor refuses the cpu path past its rate");
+      check(!plan::rank_candidates(make_cold_need(plan::ColdExpertPath::gpu_reads_ram), m, w, cur, nullptr).empty(),
+            "P5: path-aware decode floor still fits the gpu path");
+    }
+    // Hybrid at an explicit share prices the max of both cold legs.
+    {
+      plan::StartupMeasurements m;
+      m.link.bytes_per_ms = 16e6;
+      m.link.shrink.bytes_per_ms = 16e6;
+      m.link.grow.bytes_per_ms = 16e6;
+      quote(m, 256, 10.0, Kind::compute_only);
+      plan::CandidateWorkload w;
+      w.ctx = 4096;
+      w.prompt_rows = 256;
+      w.decode_tokens = 64;
+      w.plain_decode = true;
+      w.target_tok_s = 500;
+      w.cpu_cold_bytes_per_ms = 8e6;
+      w.hybrid_cpu_share = 0.5;
+      plan::ChosenCandidate cur;
+      const auto ranked =
+          plan::rank_candidates(make_cold_need(plan::ColdExpertPath::gpu_and_cpu), m, w, cur, nullptr);
+      check(ranked.size() == 1 && near(*ranked.front().whole_ms, 44.0),
+            "P5: hybrid path prices the max of its GPU and CPU cold legs");
+    }
+    // An explicitly invalid bytes rate refuses even with a positive dot rate.
+    {
+      plan::StartupMeasurements m;
+      m.link.bytes_per_ms = 16e6;
+      m.link.shrink.bytes_per_ms = 16e6;
+      m.link.grow.bytes_per_ms = 16e6;
+      quote(m, 256, 10.0, Kind::compute_only);
+      plan::CandidateWorkload w;
+      w.ctx = 4096;
+      w.prompt_rows = 256;
+      w.decode_tokens = 0;
+      w.cpu_cold_bytes_per_ms = -5.0;
+      w.cpu_cold_dot_rate = 8e6;
+      plan::ChosenCandidate cur;
+      std::vector<plan::RejectedCandidate> refused;
+      check(plan::rank_candidates(make_cold_need(plan::ColdExpertPath::cpu), m, w, cur, &refused).empty() &&
+                refused_with(refused, "invalid measured CPU cold-expert rate"),
+            "P5: negative cpu bytes rate refuses even with a positive dot rate");
+    }
+    // Multi-pass overlapped layer-major spreads cold across passes by row
+    // share and covers against the whole prompt's compute.
+    {
+      plan::MemoryNeeded need;
+      need.epoch = 0;
+      need.free_vram = 32ull << 30;
+      need.pinned_host_budget = 16ull << 30;
+      need.pageable_host_budget = 16ull << 30;
+      need.shape = small_shape();
+      need.workspace = {{256, 0}};
+      const std::string lid = plan::format_candidate_id(1, 0, 0, 0, 0, plan::PrefillOrder::layer_by_layer,
+                                                        plan::ColdExpertPath::gpu_reads_ram, std::nullopt, 256);
+      plan::MemoryNeeded::CandidateQuote q;
+      q.candidate_id = lid;
+      q.epoch = 0;
+      q.rows_per_pass = 256;
+      q.max_ctx = 1024;
+      q.download_bytes = 0;
+      q.upload_bytes = 0;
+      q.gpu_layers = 1;
+      q.gpu_experts_per_layer = 0;
+      q.order = plan::PrefillOrder::layer_by_layer;
+      q.cold_path = plan::ColdExpertPath::gpu_reads_ram;
+      need.candidates = {q};
+      plan::StartupMeasurements m;
+      m.link.bytes_per_ms = 16e6;
+      m.link.shrink.bytes_per_ms = 16e6;
+      m.link.grow.bytes_per_ms = 16e6;
+      quote(m, 256, 1.0, Kind::compute_only, true, "", lid, 0);
+      quote(m, 256, 1.0, Kind::compute_only, true, "", lid, 256);
+      plan::CandidateWorkload w;
+      w.ctx = 1024;
+      w.prompt_rows = 512;
+      w.decode_tokens = 0;
+      plan::ChosenCandidate cur;
+      const auto ranked = plan::rank_candidates(need, m, w, cur, nullptr);
+      check(ranked.size() == 1 && ranked.front().covered && near(*ranked.front().prefill_ms, 2.0),
+            "P5: multi-pass overlapped layer-major covers its spread cold");
+    }
   }
 
   {  // P6: shadow-only temporary prefill borrow branch pricing. Lend plus
@@ -2093,7 +2503,8 @@ int main() {
       const std::string borrow_id = plan::format_candidate_id(
           1, 0, 0, 0, 0, plan::PrefillOrder::pass_by_pass, plan::ColdExpertPath::gpu_reads_ram,
           std::optional<std::string>("lend1"), 256);
-      w.borrow_workspace_costs[borrow_id] = {1.0, 1.0};
+      w.borrow_pricing.enabled = true;
+      w.borrow_pricing.workspace_costs[borrow_id] = {1.0, 1.0};
       plan::ChosenCandidate cur;
       const auto ranked = plan::rank_candidates(make_borrow_need(true), m, w, cur, nullptr);
       check(ranked.size() == 2, "P6: borrow and normal compare on the same objective in shadow");
@@ -2118,7 +2529,7 @@ int main() {
       w.ctx = 1024;
       w.prompt_rows = 256;
       w.decode_tokens = 0;
-      w.borrow_workspace_costs["other-borrow-id"] = {1.0, 1.0};
+      w.borrow_pricing.enabled = true;
       plan::ChosenCandidate cur;
       std::vector<plan::RejectedCandidate> refused;
       const auto ranked = plan::rank_candidates(make_borrow_need(true), m, w, cur, &refused);
@@ -2139,7 +2550,8 @@ int main() {
       w.prompt_rows = 256;
       w.decode_tokens = 0;
       const std::string borrow_id = need.candidates.back().candidate_id;
-      w.borrow_workspace_costs[borrow_id] = {1.0, 1.0};
+      w.borrow_pricing.enabled = true;
+      w.borrow_pricing.workspace_costs[borrow_id] = {1.0, 1.0};
       plan::ChosenCandidate cur;
       std::vector<plan::RejectedCandidate> refused;
       check(plan::rank_candidates(need, m, w, cur, &refused).size() == 1 &&
@@ -2160,7 +2572,8 @@ int main() {
       const std::string borrow_id = plan::format_candidate_id(
           1, 0, 0, 0, 0, plan::PrefillOrder::pass_by_pass, plan::ColdExpertPath::gpu_reads_ram,
           std::optional<std::string>("lend1"), 256);
-      w.borrow_workspace_costs[borrow_id] = {1.0, 1.0};
+      w.borrow_pricing.enabled = true;
+      w.borrow_pricing.workspace_costs[borrow_id] = {1.0, 1.0};
       plan::ChosenCandidate cur;
       std::vector<plan::RejectedCandidate> refused;
       // Normal also needs grow rate for its upload, so both refuse; check borrow reason present.
