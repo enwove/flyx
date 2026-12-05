@@ -525,12 +525,8 @@ bool moe_mxfp4_bf16_act_staged(const ExpertMat& W, int rows, const Launch& L) {
 // The pass kernels' rows a task by the rows an expert averages (RTX PRO 6000 Server, gpt-oss-20b's experts).  us of
 // the gate|up pass writing the down GEMM's inputs and the down pass, routing uniform at random (cuda_bench moe_pass
 // MODE 32 N): bf16 at 96 rows an expert 885 with 32-row tasks against 931 with 64; at 128 rows 976 with 64 against
-// 1,016 with 128 and 1,151 with 32; at 192 rows 1,135 with either 64 or 128.  MXFP8 at 16 rows 322 with 16 against 352
-// with 64; at 80 rows 503 with 128 against 556 with 64.  In between, prefill ms by the prompts' own routing (flyx bench
-// --activations mxfp8 -n 1 --no-spec): docs/benchmarks.md section 3's six sets' 26 prompts of 160 to 199 tokens (20 to
-// 25 rows an expert) 335.1 in all with 64 against 349.2 with 16; GSM8K's prompts end to end cut at 560 tokens (70 rows)
-// 18.9 with 64 against 20.0 with 128.  The uniform routing puts both crossovers elsewhere (at 24 rows 348 with 16
-// against 360 with 64, at 72 rows 497 with 128 against 530 with 64).  Either kernel gives every shape the same bits.
+// 1,016 with 128 and 1,151 with 32; at 192 rows 1,135 with either 64 or 128.  Either kernel gives every shape the same
+// bits.
 //
 // A bf16 pass of 1,024 rows or more where the experts average 192 rows or fewer takes its tasks by the rows each expert
 // has: up to 112 in tasks of 32 rows (8 warps of 16 weight rows, stages of 8 units: the most weights in flight where
@@ -570,8 +566,23 @@ int moe_task_room(int pairs, int n_experts, int rows) {
   const MoeTaskPlan p = bf16_two_classes(pairs, n_experts);
   return std::max(pairs, p.off[1] + p.cap[1]);
 }
+// MXFP8 passes: tasks of 16 rows where the experts average 16 rows or fewer, of 64 up to 72, of 128 past.  us of the
+// two passes as above (cuda_bench moe_pass mxfp8 32 N, uniform routing, 4 runs), 16 / 64 / 128-row tasks, driver
+// 620.70.06 but where named: an RTX PRO 6000 Server (188 SMs, 128 MB of L2) at 16 rows an expert 323 / 351 / 464, 24
+// 344 / 357 / 466, 72 748 / 512 / 490, 80 824 / 536 / 497; two RTX 5090s (170 SMs, 96 MB of L2; drivers 620.70.06 and
+// 595.112.07) at 16 rows 296 / 323 / 426 and 295 / 321 / 424, 72 772 / 505 / 461 and 760 / 506 / 466.  The routers'
+// choices on real prompts move both crossovers: prefill ms (flyx bench --activations mxfp8 -n 1 --no-spec, the settings
+// alternating) of lp.jsonl's 4K-token prompt cut to 15 to 22 rows an expert, 16 / 64-row tasks: on the RTX 5090 of
+// driver 595.112.07 (6 runs a setting) 9.96 / 10.09 at 15 rows, within the runs' spread at 16 to 18, 11.22 / 11.03 at
+// 19, 11.44 / 11.03 at 20 (the other, 4 runs: 11.61 / 11.25); on the RTX PRO 6000 within the spread from 15 to 22 rows,
+// and gpt-oss-120b's prompts of 17 to 20 rows an expert (544 to 640 tokens) 51.9-56.2 ms with 16 against 47.5-49.7 with
+// 64 (16 rows: 48.8 against 45.4).  64 / 128-row tasks at 72 rows (576 tokens): RTX PRO 6000 18.8 / 18.9, RTX 5090s
+// 18.1 / 17.9 and 17.6 / 17.6.  The sets' prompts (GSM8K's prompts end to end cut at 560 tokens, 6 copies: 70 rows;
+// docs/benchmarks.md section 3's six sets' 26 of 160 to 199 tokens: 20 to 25 rows), ms in all: 560 tokens 113.0 with 64
+// against 113.1 with 128 on the RTX PRO 6000, 106.1 / 105.7 and 104.5 / 104.3 on the RTX 5090s; the 26 prompts 324.9
+// with 64 against 333.8 with 16, 299.1 / 316.7 and 296.7 / 312.5.  Either kernel gives every shape the same bits.
 int moe_mxfp4_mxfp8_pass_rows(int pairs, int n_experts) {
-  return pairs <= 20 * n_experts ? 16 : pairs <= 72 * n_experts ? 64 : 128;
+  return pairs <= 16 * n_experts ? 16 : pairs <= 72 * n_experts ? 64 : 128;
 }
 
 void moe_mxfp4_bf16_mma(bool fuse_act, bool is_down, int bm, const bf16* xa, const ExpertMat& W, int N_work, int I_or_H,

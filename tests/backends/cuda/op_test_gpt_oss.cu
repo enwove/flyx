@@ -587,10 +587,11 @@ void expect_bits(const std::string& what, const float* a, const float* b, size_t
 }
 
 // A pass of R rows on the experts at (E, top_k, H, I) with MXFP8 inputs, on the tiles of `tile` rows its rows an expert
-// take (moe_mxfp4_mxfp8_pass_rows): every output the bits of passes of 17 rows (the smallest tiles) over the same
-// rows, the fused activation that of moe_act_rows on gate|up apart (its tiles of its own), and the down GEMM's output
-// with its inputs staged by the gate|up GEMM that of staging them.  No float64 here: test_gpt_oss's smaller cases check
-// the 17-row passes against it, and its cases at H = I = 576 the 64- and 128-row tiles over several spans.
+// take (moe_mxfp4_mxfp8_pass_rows): every output the bits of passes of 17 rows (the last of up to 33: the smallest
+// tiles) over the same rows, the fused activation that of moe_act_rows on gate|up apart (its tiles of its own), and the
+// down GEMM's output with its inputs staged by the gate|up GEMM that of staging them.  No float64 here:
+// test_gpt_oss's smaller cases check the 17-row passes against it, and its cases at H = I = 576 the 64- and 128-row
+// tiles over several spans.
 void moe_tiles_case(int E, int top_k, int H, int I, int R, In in, int tile) {
   seed("gpt_oss_moe_tiles", E, top_k, H, I, R, int(in));
   const int picked = moe_mxfp4_mxfp8_pass_rows(R * top_k, E);
@@ -619,12 +620,14 @@ void moe_tiles_case(int E, int top_k, int H, int I, int R, In in, int tile) {
   const int grouped = moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, act, true, d_act, I, &msc, TL);
   moe_down(d_act, I, w_dn, d_eidx, d_ew, R, top_k, H, I, d_y, H, false, &msc, TL, nullptr, grouped, d_dnb);
   const int R2 = FLYX_MAX_ROWS + 1;
-  for (int r = 0; r < R; r += R2) {  // R a multiple of 17
+  for (int r = 0; r < R;) {  // passes of 17 rows, the last of 17 to 33 (no round's rows)
+    const int rc = R - r < 2 * R2 ? R - r : R2;
     float* a1 = d_act1 + size_t(r) * top_k * I;
-    const int g1 = moe_gate_up(d_x + size_t(r) * H, H, w_gu, d_eidx + size_t(r) * top_k, R2, top_k, I, H, act, true,
+    const int g1 = moe_gate_up(d_x + size_t(r) * H, H, w_gu, d_eidx + size_t(r) * top_k, rc, top_k, I, H, act, true,
                                a1, I, &msc, TL);
-    moe_down(a1, I, w_dn, d_eidx + size_t(r) * top_k, d_ew + size_t(r) * top_k, R2, top_k, H, I, d_y1 + size_t(r) * H,
+    moe_down(a1, I, w_dn, d_eidx + size_t(r) * top_k, d_ew + size_t(r) * top_k, rc, top_k, H, I, d_y1 + size_t(r) * H,
              H, false, &msc, TL, nullptr, g1, d_dnb);
+    r += rc;
   }
   moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, act, false, d_gu, 2 * I, &msc, TL);
   moe_act_rows(d_gu, 2 * I, I, act, d_eidx, d_act2, I, R * top_k, 0);
@@ -1769,9 +1772,11 @@ void test_gpt_oss() {
     // and of 128 rows)
     for (int R : {3, 300}) moe_case(128, 4, 64, 96, R, in);
     if (in != In::a16h) moe_case(128, 4, 64, 96, 2400, in);
-    // ... in passes on each tile shape: 17, 34 and 102 rows an expert (tiles of 16, 64 and 128 rows)
+    // ... in passes on each tile shape: 16 rows an expert (tiles of 16 rows, the most that take them), 17 and 20
+    // (64), 34 (64) and 102 (128)
     if (in == In::mxfp8 || in == In::mxfp8_q8)
-      for (auto [R, tile] : {std::pair{136, 16}, {272, 64}, {816, 128}}) moe_tiles_case(32, 4, 2880, 2880, R, in, tile);
+      for (auto [R, tile] : {std::pair{128, 16}, {136, 64}, {160, 64}, {272, 64}, {816, 128}})
+        moe_tiles_case(32, 4, 2880, 2880, R, in, tile);
     if (in == In::mxfp8) mxfp8_without_e8_case();
     // Odd expert counts: the grouping into tasks and the work tiles (max_work_tiles) off powers of two, in rounds and
     // in passes on each task size of each pass kernel.  5 experts, 2 pairs a row: 2 to 280 rows an expert (bf16's tasks
@@ -1800,6 +1805,14 @@ void test_gpt_oss() {
   q8_pass_refusals_case();
   staging_helpers_case();
   act_rows_pairs_case();
+  {  // the MXFP8 pass kernels' rows a task at the rule's cuts: 16 up to 16 rows an expert on average, 64 up to 72
+    bool cuts = true;
+    for (int E : {5, 32, 128})
+      cuts = cuts && moe_mxfp4_mxfp8_pass_rows(16 * E, E) == 16 && moe_mxfp4_mxfp8_pass_rows(16 * E + 1, E) == 64 &&
+             moe_mxfp4_mxfp8_pass_rows(72 * E, E) == 64 && moe_mxfp4_mxfp8_pass_rows(72 * E + 1, E) == 128;
+    std::printf("  %-4s %-48s\n", cuts ? "ok" : "FAIL", "MXFP8 passes: 16-row tasks to 16 rows an expert, 64 to 72");
+    g_fail += !cuts;
+  }
   bf16_plan_case();
   {  // MoeScratch::tasks' room: every bf16 plan of a pass of up to its rows fits (more than the pairs: many experts)
     bool fits = true;
