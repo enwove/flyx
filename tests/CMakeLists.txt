@@ -863,6 +863,15 @@ if(TARGET flyx-cuda)
   flyx_register_test(cuda_expert_probe_refused cuda_loader_test probe-refused)
   # The probe refused once for want of host memory: probed again at the next call (a process of its own).
   flyx_register_test(cuda_expert_probe_retry cuda_loader_test probe-retry)
+  # A round of several sequences that fails (launch_batch's contract, by the backend's own fault point): refused whole
+  # before anything of it is out, each sequence's own failure after that, on the tiny Inkling-2 (the rows' pass a graph
+  # of its own) and the tiny Qwen4Exp (whole rounds).  The backend is linked in: the fault point is its own.
+  add_executable(cuda_shared_faults_test backends/cuda/shared_faults_test.cpp
+                 ${CMAKE_SOURCE_DIR}/backends/cuda/backend.cpp)
+  target_link_libraries(cuda_shared_faults_test PRIVATE flyx_cuda_host flyx_core)
+  flyx_register_test(cuda_shared_faults cuda_shared_faults_test ${CMAKE_BINARY_DIR}/inkling2_assets/cpu_ref
+                     ${qwen4exp_assets})
+  set_tests_properties(cuda_shared_faults PROPERTIES FIXTURES_REQUIRED "inkling2_models;qwen4exp_models")
   flyx_register_test(elastic_load_cuda elastic_load_test ${ASSETS}/tiny.flyx cuda)
   set_tests_properties(elastic_load_cuda PROPERTIES FIXTURES_REQUIRED "assets;gguf_assets")
   # The low-bit copies AUTO's switch prices against what CUDA sessions of the tiny Qwen3.5, Inkling-2 and Qwen4Exp take.

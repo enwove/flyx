@@ -2089,6 +2089,13 @@ static int validate_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
   if (!s) return no_sequence("launch");
   if (!p || !g || p->m != s->m) return fail("launch: missing inputs or plan belongs to another model");
   if (p->phase != FLYX_PHASE_ROUND) return fail("not a round plan");
+  // A round with other sequences that failed with work of it out (launch_batch), or rounds a failed call left unread:
+  // no round runs on what they left before a rewind, a restore or a snapshot load recovers the state.  (A round
+  // launched before the failed one is read names that failure here, where its read would.)
+  if (s->unread_dropped)
+    return fail("launch: a failed round left the sequence's state unknown" +
+                (s->failed_launch.empty() ? std::string() : " (" + s->failed_launch + ")") +
+                ": a rewind to zero, a restore or a snapshot load recovers it");
   const int rows = p->width + 1;
   // A wide round's strata attention goes 16 rows at a time as a chain's rows (shift_params): a tree's rows past 16
   // read every position exactly.
@@ -2404,7 +2411,18 @@ RowView slice(const RowView& v, const flyx_bmodel* m, int first) {
   return s;
 }
 
+// batch_fault_for_test's point: the next round of several sequences that comes to it fails there, once, as a driver
+// call refused there would.
+std::atomic<int> g_batch_fault{kBatchFaultNone};
+void batch_fault(int point) {
+  int armed = point;
+  if (g_batch_fault.compare_exchange_strong(armed, kBatchFaultNone, std::memory_order_relaxed))
+    ck(cudaErrorLaunchOutOfResources, "launch_batch (batch_fault_for_test)");
+}
+
 }  // namespace
+
+void batch_fault_for_test(int point) { g_batch_fault.store(point, std::memory_order_relaxed); }
 
 int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens,
                  int32_t n) {
@@ -2459,7 +2477,13 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
     any_shared = any_shared || seqs[ord[i]]->uses_shared_prefill();
     any_qsa = any_qsa || !seqs[ord[i]]->qsa_layers.empty();
   }
-  return guarded([&] {
+  // Whether work of this round is out on the batch's stream.  A failure before that refuses the batch: nothing of the
+  // round ran, and the caller launches its rounds one by one (what went out ahead of it writes no sequence's state:
+  // on the sequences' own streams their requests' parameters and their prefixes' copies, which a round of each alone
+  // sends again; on the batch's stream the round's tables, the model's).  From then on a failure is its sequences'
+  // own (below).
+  bool out = false;
+  const int rc = guarded([&] {
     // Lock order: the expert page lock, then prefill_mu before B.mu (make_graph_room acquires B.mu while launch() may
     // hold prefill_mu).
     auto reads = m->offload ? m->offload->expert_reads() : std::shared_lock<std::shared_mutex>();
@@ -2548,7 +2572,10 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
       run_batch(bp);
       for (int i = 0; i < n; ++i) copy_ring(seqs[ord[i]], B.st);
     };
-    if (rows_only) run_batch(bp, kBatchBefore);
+    if (rows_only) {
+      out = true;  // (each sequence's drafting and its rows' tokens, ahead of the rows)
+      run_batch(bp, kBatchBefore);
+    }
     auto it = any_page_exact ? B.graphs.end() : B.graphs.find(key);
     if (rows_only && it != B.graphs.end() && it->second.kernels != B.seq_kernels) {  // other kernels than these rows'
       bool synced = false;
@@ -2619,12 +2646,17 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
     if (it != B.graphs.end()) {
       it->second.used = uint64_t(B.launched);
       for (int i = 0; i < holders; ++i) it->second.ran[i] = seqs[ord[i]]->seq_no + 1;  // the seq_no this launch takes
-      CK(cudaGraphLaunch(it->second.exec, B.st));
+      batch_fault(kBatchFaultRows);
+      CK(cudaGraphLaunch(it->second.exec, B.st));  // (refused, it launched nothing)
     } else {
+      out = true;  // (kernel by kernel: one that fails comes after others that are out)
+      batch_fault(kBatchFaultRows);
       record();
     }
+    out = true;
     if (rows_only) {
       run_batch(bp, kBatchAfter);
+      batch_fault(kBatchFaultOwn);
       for (int i = 0; i < n; ++i) copy_ring(seqs[ord[i]], B.st);
     }
     if (it != B.graphs.end()) ++B.graphed;
@@ -2638,26 +2670,46 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
       auto& stats = seqs[i]->graph_stats;
       ++(it != B.graphs.end() ? stats.from_graph : stats.without_graph);
     }
+    // The round's events, every driver call of them ahead of the sequences' accounts of the round: a round is each
+    // sequence's to read, or (a failure up to the last of these calls) no sequence's.
+    batch_fault(kBatchFaultDone);
     CK(cudaEventRecord(B.done, B.st));
     for (int i = 0; i < n; ++i) {
       flyx_seq* s = seqs[ord[i]];
-      ++s->seq_no;
-      CK(cudaEventRecord(s->ev[s->seq_no % kRing], B.st));
+      CK(cudaEventRecord(s->ev[(s->seq_no + 1) % kRing], B.st));  // (the entry's, at the seq_no it takes below)
+      CK(cudaStreamWaitEvent(s->st, B.done, 0));  // what the sequence does next, after this round
+    }
+    CK(cudaGetLastError());
+    // No driver call and no launch from here: the accounts are the host's alone (the entry's place among those to
+    // read, which may allocate, comes first for each sequence).
+    for (int i = 0; i < n; ++i) {
+      flyx_seq* s = seqs[ord[i]];
       const auto& phase = bp.seq[size_t(i)];
       s->pending.push_back({'R', phase.rows});
+      ++s->seq_no;
       s->shared_round = B.launched;  // (its head's rows: among the round's, in the lead's logits)
       s->shared_first = bp.first[size_t(i)];
       s->shared_rows = phase.rows;
       if (s->bus_bill) s->bus_bill->submitted(phase);
       if (phase.p->resident_routes) m->offload->count_fully_resident(phase.p->resident_routes * phase.rows);
       s->update_write_hi();
-      CK(cudaStreamWaitEvent(s->st, B.done, 0));  // what the sequence does next, after this round
     }
     B.last_lead = lead;
     B.last_lead_no = lead->seq_no;
-    CK(cudaGetLastError());
     return 0;
   });
+  if (rc == 0 || !out) return rc;
+  // The round failed with work of it out on the batch's stream: some of its sequences may have committed it on the
+  // device, and none has it in its accounts.  A batch refused now would be launched again sequence by sequence on
+  // top of that, so the failure is each sequence's own, as a serial batch's member's is (launch_serial_batch): its
+  // read reports it after its rounds before, and its state is unknown past its position until a rewind, a restore
+  // or a snapshot load recovers it (validate_round refuses its rounds till then).  Nothing of the round still runs
+  // when a sequence recovers: fail_exception waited for the device, or found it lost.
+  for (int i = 0; i < n; ++i) {
+    seqs[i]->failed_launch = g_error;
+    seqs[i]->unread_dropped = true;
+  }
+  return 0;
 }
 
 int read_result(flyx_seq* s, flyx_round_result* out) {

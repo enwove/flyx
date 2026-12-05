@@ -1495,11 +1495,14 @@ struct flyx_seq {
   flyx::cuda::SideStream ple_side{};  // async PLE D2H / issue / collect / H2D stream overlapped with compute
   std::atomic<bool> ple_failed{false};
   // Rounds a failed call left unread, dropped by the next rewind, restore or whole snapshot load (check_idle): their
-  // writes may have gone past the position the host knows, which those recover from as from a failed PLE read.
+  // writes may have gone past the position the host knows, which those recover from as from a failed PLE read.  A
+  // round of several sequences that failed with work of it out (launch_batch) leaves its sequences the same way; no
+  // round is launched on such a sequence before one of those recovers it (validate_round).
   bool unread_dropped = false;
   bool state_unknown() const { return unread_dropped || ple_failed.load(std::memory_order_acquire); }
-  // A batch member's round that failed after another member's went out (launch_serial_batch): its read reports this
-  // after its rounds before; a rewind, restore or snapshot load clears it.
+  // A batch member's round that failed after another member's went out (launch_serial_batch), or a round of several
+  // sequences that failed with work of it out on the batch's stream (launch_batch, which leaves each of its sequences
+  // unread_dropped too): its read reports this after its rounds before; a rewind, restore or snapshot load clears it.
   std::string failed_launch;
   int* route_error = nullptr;  // sticky invalid-ID flag for a streamed prefill
   flyx_bmodel* m;
@@ -2512,6 +2515,14 @@ void sleep_us(int64_t us);
 // runtime/runner.cpp
 int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens,
                  int32_t n);
+// Testing: the next round of several sequences that runs its rows together and comes to `point` fails there, once,
+// as a driver call refused there would.  kBatchFaultRows: the launch of its rows, their graph's or the first of
+// their kernels (a graph of the whole round refused: nothing of the round is out; in every other case work of it
+// is).  kBatchFaultOwn (the rounds whose rows are a graph apart from their sequences' own launches): behind those
+// launches after the rows, each sequence's accept and commit out and its ring entry not copied.  kBatchFaultDone:
+// behind the round's last launch, at its events.  kBatchFaultNone: none.
+enum BatchFault { kBatchFaultNone, kBatchFaultRows, kBatchFaultOwn, kBatchFaultDone };
+void batch_fault_for_test(int point);
 // What a stack's shared rounds ask of a batch (regions/layers.h SharedStack::shares): a request under a relaxed
 // acceptance rule; two round plans that run the same nodes after their drafting, by the same implementations.
 bool relaxed(const flyx_gen_params* g);
