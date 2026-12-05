@@ -1,6 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // A model from its GGUF file is the model.
 //   gguf_e2e_test ASSETS BACKEND [BACKEND_OPTIONS]
+//   gguf_e2e_test ASSETS cuda load-reads
 // * The tiny Qwen3.5 as GGUF (float32 weights in llama.cpp's layout) gives the
 //   golden outputs of the float64 reference, with and without the MTP
 //   drafter; seeded sampling and edited prompts as from its .flyx file.
@@ -21,6 +22,8 @@
 // * gpt-oss's thinking budget through the request path: its analysis closed, the model's own tokens after the
 //   close; what a spent budget refuses, as the tokenizer writes it, and a refusal held there in the model's reply.
 // * gpt-oss's experts on mapped expert pages (CUDA): a split's tokens full residency's.
+// * load-reads (CUDA): gpt-oss's experts copied from the core's reads of the file, at full residency and at 8 of 16
+//   experts on mapped pages: every expert byte from those reads, once, the mapping's tokens.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -69,6 +72,7 @@ struct Load {
   int kv = FLYX_KV_16;  // the golden tokens and drafts are binary16 K/V's
   bool lookup = false;  // prompt lookup's rounds (speculative, drafter "none")
   std::string chat_template{};  // EngineOptions::chat_template ("": the file's)
+  int load_reads = 0;  // EngineOptions::load_reads (1: the core's reads of the file, -1: the mapping)
 };
 
 // The engine; a load that fails throws, or with `failed` says why there.
@@ -89,6 +93,7 @@ std::unique_ptr<Engine> engine(const std::string& path, const std::string& backe
   options.lora_file = how.lora_file;
   options.kv = how.kv;
   options.chat_template = how.chat_template;
+  options.load_reads = how.load_reads;
   auto result = std::make_unique<Engine>();
   std::string error;
   if (!result->load(path, options, &error)) {
@@ -942,6 +947,78 @@ void gpt_oss_mapped(const std::string& dir) {
   check(kept.cpu_experts == 0 && kept.experts_per_layer == 0 && tokens(*whole) == want,
         "tiny gpt_oss wide, expert_direct=0: its layers kept whole (no expert an axis), full residency's tokens");
   check(warm(*whole, 8192, 1, 64) == doubling, "tiny gpt_oss wide, expert_direct=0 (kept whole): the warm-up named");
+}
+
+// gpt-oss's experts from the core's reads of the file at load (EngineOptions::load_reads = 1, as FLYX_LOAD_READS=on:
+// every range from the disk): gate and up stored apart and stacked at load are one expert copy, each staging chunk of
+// it one run of each part's rows in the file (WeightLoader::ExpertCopy::parts), queued ahead with the down (bind's
+// moe_ahead) and taken in that order; the tiny gpt-oss's MXFP4 experts at full residency, and the wide one's at full
+// residency and at 8 of 16 experts on mapped pages.  Every expert tensor's bytes come from the core's reads, none is
+// read twice and every range begun is taken, with the mapping's tokens.  Where the model file does not open
+// unbuffered: skipped.
+void gpt_oss_load_reads(const std::string& dir) {
+  std::vector<int32_t> prompt;
+  for (int i = 0; i < 45; ++i) prompt.push_back(int32_t((i * 37 + 11) % 250));
+  struct Case {
+    std::string file, options;
+    bool mapped;  // the split leaves experts on mapped host pages
+  };
+  const std::vector<Case> cases = {{"tiny_gpt_oss", "", false},
+                                   {"tiny_gpt_oss_wide", "", false},
+                                   {"tiny_gpt_oss_wide", "gpu_experts=8,expert_profile=0", true}};
+  for (const Case& c : cases) {
+    const std::string path = dir + "/" + c.file + ".gguf";
+    {
+      flyx::os::MappedFile f;
+      std::string err;
+      if (!f.open(path, &err)) throw std::runtime_error(path + ": " + err);
+      if (!f.open_unbuffered()) {
+        std::printf("  --   load reads: %s does not open unbuffered here\n", path.c_str());
+        continue;
+      }
+    }
+    const std::string what = c.file + (c.options.empty() ? " at full residency" : ", " + c.options);
+    auto plain = engine(path, "cuda", {.prefill_chunk = 32, .options = c.options, .load_reads = -1});
+    check(!plain->load_reads().offered, what + ": load_reads=-1 reads the mapping");
+    const auto want = tokens_of(*plain, prompt, 24);
+    auto e = engine(path, "cuda", {.prefill_chunk = 32, .options = c.options, .load_reads = 1});
+    if (c.mapped) {
+      flyx_open_options oo{};
+      oo.options = c.options.c_str();
+      flyx_load_estimate est{};
+      if (e->api()->estimate_load(&e->model().desc(), &oo, 8ull << 30, 16ull << 30, &est) != 0)
+        throw std::runtime_error("estimate_load (" + what + "): " + std::string(e->api()->last_error()));
+      if (est.experts_per_layer != 16 || est.cpu_experts) {
+        std::printf("  skip %s: the driver maps no expert pages here\n", what.c_str());
+        continue;
+      }
+    }
+    const LoadReads::Record& rec = e->load_reads();
+    const flyx_model_desc& d = e->model().desc();
+    std::vector<int> experts;
+    for (int i = 0; i < d.n_blocks; ++i) {
+      if (d.blocks[i].kind != FLYX_BLOCK_MOE) continue;
+      const flyx_moe_block& m = d.blocks[i].moe;
+      if (m.gate_up >= 0 || m.separate_gate_up) throw std::runtime_error(what + ": gate and up not stacked at load");
+      for (const int w : {m.gate, m.up, m.down}) experts.push_back(w);
+    }
+    uint64_t bytes = 0, read = 0;
+    for (const int w : experts) {
+      const flyx_tensor_view* v = d.weights[w].t;
+      bytes += uint64_t(v->nbytes);
+      read += rec.served_within(v->data, uint64_t(v->nbytes));
+    }
+    const LoadReads::Report& r = rec.report;
+    check(rec.offered && r.reads > 0 && r.failed == 0,
+          what + ": the core read " + std::to_string(r.reads) + " ranges (" + std::to_string(r.failed) + " failed)");
+    check(!experts.empty() && read == bytes, what + ": every byte of its " + std::to_string(experts.size()) +
+                                                 " expert tensors from the core's reads (" + std::to_string(read) +
+                                                 " of " + std::to_string(bytes) + ")");
+    check(r.repeated == 0 && r.untaken == 0, what + ": no byte read twice (" + std::to_string(r.repeated) +
+                                                 " reads) and every range begun taken (" + std::to_string(r.untaken) +
+                                                 " never taken)");
+    check(same_tokens(tokens_of(*e, prompt, 24), want), what + ": the mapping's greedy tokens");
+  }
 }
 
 // gpt-oss and numerics.md K and F: a prompt's last row gets the same logits, bit for bit, whichever passes of more than
@@ -1817,6 +1894,16 @@ int main(int argc, char** argv) {
   if (argc != 3 && argc != 4) return 2;
   const std::string dir = argv[1], backend = argv[2];
   tested = backend;
+  if (argc > 3 && std::string(argv[3]) == "load-reads") {  // gguf_cuda_load_reads
+    if (backend != "cuda") return 2;
+    try {
+      gpt_oss_load_reads(dir);
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "%s\n", e.what());
+      return 1;
+    }
+    return flyx::test::finish("gguf_e2e_test load reads");
+  }
   if (argc > 3) tested_options = argv[3];
   try {
     golden(dir, backend);

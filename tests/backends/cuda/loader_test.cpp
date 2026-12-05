@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <map>
 #include <mutex>
 #include <random>
 #include <set>
@@ -4191,12 +4192,48 @@ void layer_estimates() {
   require(plan.stream.blocks == std::vector<char>({1, 1, 0, 0, 0}), "DV context projections stay resident");
 }
 
+// A core reader of the model file for the loader's copies (flyx_file_reads): each range served from a copy of its
+// bytes, and what it was asked kept.
+struct FakeFileReads {
+  flyx_file_reads abi{};
+  int64_t next = 1;
+  std::map<int64_t, std::vector<uint8_t>> live;               // begun and not ended
+  std::vector<std::pair<const uint8_t*, uint64_t>> begun;     // the ranges, in the order begun
+  int waits = 0, ended = 0, bad_ends = 0;
+  FakeFileReads() {
+    abi.ctx = this;
+    abi.begin = [](void* c, const void* src, uint64_t bytes) -> int64_t {
+      auto& f = *static_cast<FakeFileReads*>(c);
+      const auto* p = static_cast<const uint8_t*>(src);
+      f.begun.push_back({p, bytes});
+      f.live[f.next] = std::vector<uint8_t>(p, p + bytes);
+      return f.next++;
+    };
+    abi.wait = [](void* c, int64_t t) -> const void* {
+      auto& f = *static_cast<FakeFileReads*>(c);
+      ++f.waits;
+      const auto it = f.live.find(t);
+      return it == f.live.end() ? nullptr : it->second.data();
+    };
+    abi.end = [](void* c, int64_t t) {
+      auto& f = *static_cast<FakeFileReads*>(c);
+      ++f.ended;
+      if (!f.live.erase(t)) ++f.bad_ends;
+    };
+  }
+};
+
 // The planes WeightLoader::expert_mat stages for MXFP4 experts with MXFP8 or 8-bit inputs, as the host packs them:
 // gpt-oss's gate and up stacked expert by expert, random blocks (every exponent), K 2880 (90 units: E8M0 rows of 96
-// bytes, 6 of them zeros), more rows than a staging slot holds in every mode (chunks starting inside an expert, the
-// last one short).  Every pass MXFP8: no scales; 8-bit rounds: the scales beside the exponents; q8: no exponents.
+// bytes, 6 of them zeros), more rows than a staging slot holds in every mode (in each, a chunk starting inside an
+// expert's gate rows and one inside its up rows, the last one short).  Every pass MXFP8: no scales; 8-bit rounds: the
+// scales beside the exponents; q8: no exponents.  Through the mapping and through the core's reads of the file
+// (flyx_file_reads, the stack queued ahead by expert_ahead as bind's moe_ahead queues it; gguf_cuda_load_reads checks
+// that what moe_ahead queues is taken): there each staging chunk is at most one run of gate's rows and one of up's (the
+// last, up's alone), every byte of both read once, every range begun before the copy and taken by it (waited for and
+// given back), and the same planes from the core's bytes alone: the mapping's are inverted while the copy runs.
 void expert_staging() {
-  constexpr size_t E = 4, N = 11000, K = 2880, units = K / 32, pitch = 96, file_row = units * 17, rows = E * 2 * N;
+  constexpr size_t E = 3, N = 14600, K = 2880, units = K / 32, pitch = 96, file_row = units * 17, rows = E * 2 * N;
   require(mxfp4_e8_pitch(int(K)) == int(pitch), "E8M0 rows of 90 units on 96 bytes");
   std::vector<uint8_t> gate(E * N * file_row), up(gate.size());
   uint32_t h = 2166136261u;
@@ -4219,27 +4256,81 @@ void expert_staging() {
     flyx_model_desc d{};
     d.weights = ws;
     d.n_weights = 2;
-    flyx_bmodel m;
-    WeightLoader loader(&m, d);
-    std::shared_ptr<ColdMatrix> cold;
-    const ExpertMat em = loader.expert_mat(std::vector<int>{0, 1}, int(E), false, cold);
-    loader.finish();
-    const size_t slot_rows = (kLoadSlotBytes - (act == FLYX_ACT_Q8 ? 16 : 32)) /
-                             (units * 16 + (act == FLYX_ACT_MXFP8 ? 0 : units * 2) + (act == FLYX_ACT_Q8 ? 0 : pitch));
-    require(rows > 2 * slot_rows && rows % slot_rows && (slot_rows % (2 * N)) % N, "chunks inside the experts");
-    auto plane = [](const void* dev_ptr, size_t bytes) {
-      std::vector<uint8_t> v(bytes);
-      CK(cudaMemcpy(v.data(), dev_ptr, bytes, cudaMemcpyDeviceToHost));
-      return v;
-    };
-    const auto* sb = reinterpret_cast<const uint8_t*>(scales.data());
-    const std::vector<uint8_t> scale_bytes(sb, sb + scales.size() * sizeof(uint16_t));
-    require(size_t(em.n_experts) == E && size_t(em.N) == 2 * N && plane(em.blk.data, codes.size()) == codes,
-            "the staged codes");
-    require(act == FLYX_ACT_MXFP8 ? !em.blk.scales : plane(em.blk.scales, scale_bytes.size()) == scale_bytes,
-            "the staged scales, where rounds read them");
-    require(act == FLYX_ACT_Q8 ? !em.blk.e8 : plane(em.blk.e8, e8.size()) == e8,
-            "the staged E8M0 exponents, rows of 96 bytes ending in zeros");
+    for (const bool core_reads : {false, true}) {
+      const std::string how = core_reads ? ", from the core's reads" : "";
+      FakeFileReads fake;
+      flyx_bmodel m;
+      if (core_reads) m.file_reads = &fake.abi;
+      WeightLoader loader(&m, d);
+      // The core's reads: the stack queued ahead, then the mapping's bytes inverted while the copy runs, so that a
+      // range begun only by the copy or a row read from the mapping stages wrong planes.
+      auto invert = [&] {
+        for (auto* v : {&gate, &up})
+          for (uint8_t& b : *v) b = uint8_t(~b);
+      };
+      std::vector<std::pair<const uint8_t*, uint64_t>> ahead;  // the ranges begun before the copy
+      if (core_reads) {
+        loader.expert_ahead(std::vector<int>{0, 1}, int(E), false);
+        ahead = fake.begun;
+        invert();
+      }
+      std::shared_ptr<ColdMatrix> cold;
+      const ExpertMat em = loader.expert_mat(std::vector<int>{0, 1}, int(E), false, cold);
+      loader.finish();
+      if (core_reads) invert();
+      const size_t slot_rows =
+          (kLoadSlotBytes - (act == FLYX_ACT_Q8 ? 16 : 32)) /
+          (units * 16 + (act == FLYX_ACT_MXFP8 ? 0 : units * 2) + (act == FLYX_ACT_Q8 ? 0 : pitch));
+      bool in_gate = false, in_up = false;  // a chunk starting inside an expert's gate rows, one inside its up rows
+      for (size_t r0 = slot_rows; r0 < rows; r0 += slot_rows) {
+        in_gate = in_gate || (r0 % (2 * N) && r0 % (2 * N) < N);
+        in_up = in_up || r0 % (2 * N) > N;
+      }
+      const size_t last = (rows - 1) / slot_rows * slot_rows;  // the last chunk's first row
+      require(rows > 2 * slot_rows && rows % slot_rows && in_gate && in_up && last % (2 * N) >= N &&
+                  last / (2 * N) == E - 1,
+              "chunks starting inside an expert's gate rows and inside its up rows, the last one up's rows alone");
+      auto plane = [](const void* dev_ptr, size_t bytes) {
+        std::vector<uint8_t> v(bytes);
+        CK(cudaMemcpy(v.data(), dev_ptr, bytes, cudaMemcpyDeviceToHost));
+        return v;
+      };
+      const auto* sb = reinterpret_cast<const uint8_t*>(scales.data());
+      const std::vector<uint8_t> scale_bytes(sb, sb + scales.size() * sizeof(uint16_t));
+      require(size_t(em.n_experts) == E && size_t(em.N) == 2 * N && plane(em.blk.data, codes.size()) == codes,
+              ("the staged codes" + how).c_str());
+      require(act == FLYX_ACT_MXFP8 ? !em.blk.scales : plane(em.blk.scales, scale_bytes.size()) == scale_bytes,
+              ("the staged scales, where rounds read them" + how).c_str());
+      require(act == FLYX_ACT_Q8 ? !em.blk.e8 : plane(em.blk.e8, e8.size()) == e8,
+              ("the staged E8M0 exponents, rows of 96 bytes ending in zeros" + how).c_str());
+      if (!core_reads) continue;
+      // Each chunk's run of gate's rows, then of up's (where it has any: the last chunk is up's rows alone), in the
+      // order begun; each tensor's runs end to end over its bytes.
+      std::vector<std::pair<const uint8_t*, uint64_t>> runs;
+      size_t next[2] = {0, 0};  // each tensor's rows read so far
+      bool tiled = true;
+      for (size_t r0 = 0; r0 < rows; r0 += slot_rows) {
+        for (const int part : {0, 1}) {
+          size_t first = rows, n = 0;
+          for (size_t r = r0; r < std::min(rows, r0 + slot_rows); ++r) {
+            const size_t e = r / (2 * N), j = r % (2 * N);
+            if ((j >= N) != (part == 1)) continue;
+            first = std::min(first, e * N + j % N);
+            ++n;
+          }
+          if (!n) continue;
+          tiled = tiled && first == next[part];
+          next[part] = first + n;
+          runs.push_back({(part ? up : gate).data() + first * file_row, n * file_row});
+        }
+      }
+      require(tiled && next[0] * file_row == gate.size() && next[1] * file_row == up.size() && fake.begun == runs,
+              "the core's reads: each chunk one run of gate's rows and one of up's, every byte of both once");
+      require(ahead == runs, "the core's reads: every range begun before the copy (the stack queued ahead)");
+      require(fake.waits == int(fake.begun.size()) && fake.ended == int(fake.begun.size()) && !fake.bad_ends &&
+                  fake.live.empty(),
+              "the core's reads: each range queued ahead taken (waited for) and given back once");
+    }
   }
 }
 
