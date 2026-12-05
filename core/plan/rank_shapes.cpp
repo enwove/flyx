@@ -24,19 +24,44 @@ bool workspace_at(const ShapeInputs& in, int pass_rows, uint64_t* bytes) {
   return false;
 }
 
-// The measured compute interval; empty where the caller measured nothing.
-bool compute_interval(const PassCompute& compute, int* lo, int* hi) {
-  if (compute.points.empty()) return false;
-  *lo = compute.points.front().rows;
-  *hi = compute.points.back().rows;
-  return true;
+// Quotes of one kind whose scope matches the call, sorted by rows ascending.
+// Other-scope entries are invisible here: a wall sample prices a candidate
+// only on a scope match, and anomaly checks never compare across scopes.
+std::vector<const Measurements::Quote*> matching_quotes(const Measurements& in, Measurements::Kind kind) {
+  std::vector<const Measurements::Quote*> out;
+  for (const auto& q : in.quotes)
+    if (q.kind == kind && q.scope == in.scope && q.rows > 0 && q.ms >= 0) out.push_back(&q);
+  std::sort(out.begin(), out.end(),
+            [](const Measurements::Quote* a, const Measurements::Quote* b) { return a->rows < b->rows; });
+  return out;
 }
 
-// Explicit compute-only evidence for a width: a compute-only sample or an
-// approved compute lower bound. Anything else is end-to-end or unverified.
-bool compute_only_at(const Measurements& measured, int rows) {
-  for (const int r : measured.compute_only_rows)
-    if (r == rows) return true;
+// Whether width rows lies inside the run's quoted [min, max] rows.
+bool run_covers(const std::vector<const Measurements::Quote*>& run, int rows) {
+  return !run.empty() && rows >= run.front()->rows && rows <= run.back()->rows;
+}
+
+// The run's quoted time at rows: the exact point, else linear interpolation
+// between the bracketing points (same kind and scope throughout, mirroring
+// PassCompute::at within the quoted interval).
+double run_at(const std::vector<const Measurements::Quote*>& run, int rows) {
+  // Caller guarantees run_covers(run, rows) and a non-empty run.
+  if (run.size() == 1) return std::max(0.0, run.front()->ms);
+  size_t lo = 0;
+  while (lo + 1 < run.size() - 1 && run[lo + 1]->rows < rows) ++lo;
+  const auto& a = *run[lo];
+  const auto& b = *run[lo + 1];
+  if (rows <= a.rows) return std::max(0.0, a.ms);
+  if (rows >= b.rows) return std::max(0.0, b.ms);
+  const double slope = (b.ms - a.ms) / double(b.rows - a.rows);
+  return std::max(0.0, a.ms + slope * double(rows - a.rows));
+}
+
+// Overlap evidence at an exact width within one kind run: any entry there
+// carries the flag. The flag is per entry, never inferred across widths.
+bool run_overlap(const std::vector<const Measurements::Quote*>& run, int rows) {
+  for (const auto* q : run)
+    if (q->rows == rows && q->overlap_evidenced) return true;
   return false;
 }
 
@@ -66,18 +91,20 @@ std::string placement_id_of(const LedgerQuote::Level& level, int pass_rows) {
   return buf;
 }
 
-bool decode_bound_holds(const JointShape& shape, const PlanPoint& p, const ShapeInputs& in, double rate) {
+bool decode_bound_holds(const JointShape& shape, const PlanPoint& p, const ShapeInputs& in, double rate,
+                        double tokens_per_round, int decode_rows) {
   const double target_tok_s = in.workload.target_tok_s;
   if (!(target_tok_s > 0)) return true;
   // Units: rate is bytes/ms, target is tokens/s, so the round budget is
   // 1000 * rate * tokens_per_round / target_tok_s bytes a round. The caller
-  // refuses unknown decode geometry before this runs, so these are measured.
-  const double tpr = in.workload.tokens_per_round;
+  // resolves the geometry (explicit plain decode or speculative yield) and
+  // refuses unknown geometry before this runs, so these are measured.
+  const double tpr = tokens_per_round;
   const double budget = 1000.0 * tpr * rate / target_tok_s;
   const int begin = in.workload.prompt_start + in.workload.prompt_rows;
   const int end = begin + in.workload.decode_tokens;
   if (end <= begin) return true;
-  const int rows = in.workload.decode_rows;
+  const int rows = decode_rows;
   std::vector<int> at = {begin, end};
   for (const int b : {p.strata_from, p.device_positions, qsa_start_of(shape, p)})
     for (const int d : {-1, 0, 1}) {
@@ -93,15 +120,6 @@ bool decode_bound_holds(const JointShape& shape, const PlanPoint& p, const Shape
   return true;
 }
 
-// A level that differs from the current placement moves pages and needs both
-// directions quoted; staying on the current placement moves nothing and needs
-// no quote.
-bool stays_on(const LedgerQuote::Level& level, const CurrentPlacement& current) {
-  return level.resident_layers == current.resident_layers &&
-         level.resident_experts_per_layer == current.resident_experts_per_layer &&
-         level.device_bytes == current.device_bytes;
-}
-
 // The grid step: lcm(align, base_rows), the smallest width that joins whole
 // base passes on an aligned grid (0 base: align alone). 0 where no legal
 // width exists.
@@ -115,29 +133,31 @@ int64_t grid_step(int align, int base_rows) {
   return step;
 }
 
-// Suspect timing pairs within the input's scope: a wider width slower per row
-// than a narrower one. Less amortization must not cost more a row, so either
-// endpoint (or the interval between them) is unphysical.
-std::vector<TimingAnomaly> find_timing_anomalies(const PassCompute& compute, const std::string& scope) {
+// Suspect timing pairs within one kind run of one scope: a wider width
+// slower per row than a narrower one. Less amortization must not cost more a
+// row, so either endpoint (or the interval between them) is unphysical.
+// Kinds and scopes never compare across.
+std::vector<TimingAnomaly> find_timing_anomalies(const std::vector<const Measurements::Quote*>& run,
+                                                 Measurements::Kind kind, const std::string& scope) {
   std::vector<TimingAnomaly> out;
-  for (size_t i = 1; i < compute.points.size(); ++i) {
-    const auto& narrow = compute.points[i - 1];
-    const auto& wide = compute.points[i];
+  for (size_t i = 1; i < run.size(); ++i) {
+    const auto& narrow = *run[i - 1];
+    const auto& wide = *run[i];
     if (narrow.rows <= 0 || wide.rows <= narrow.rows) continue;
     const double narrow_per_row = narrow.ms / double(narrow.rows);
     const double wide_per_row = wide.ms / double(wide.rows);
     if (wide_per_row > narrow_per_row)
-      out.push_back({scope, narrow.rows, wide.rows, narrow_per_row, wide_per_row});
+      out.push_back({kind, scope, narrow.rows, wide.rows, narrow_per_row, wide_per_row});
   }
   return out;
 }
 
-// Whether a priced pass of `tail` rows draws its compute from a suspect
-// interval: the interpolated (or endpoint) time inside it is unphysical, so
-// the candidate is marked. Marking never changes the order.
-bool uses_suspect_timing(int tail, const std::vector<TimingAnomaly>& anomalies) {
+// Whether a priced pass of `tail` rows draws its cost from a suspect
+// interval of the same timing kind: the quoted (or interpolated) time there
+// is unphysical, so the candidate is marked. Marking never changes the order.
+bool uses_suspect_timing(int tail, const std::vector<TimingAnomaly>& anomalies, Measurements::Kind kind) {
   for (const auto& a : anomalies)
-    if (tail >= a.narrower_rows && tail <= a.wider_rows) return true;
+    if (a.kind == kind && tail >= a.narrower_rows && tail <= a.wider_rows) return true;
   return false;
 }
 
@@ -200,35 +220,59 @@ std::vector<RankedShape> rank_shapes(const ShapeInputs& in, std::vector<ShapeRef
   }
 
   // No guessed rates or rooms: the link rate is measured (0/negative is
-  // unknown, never the old 16 GB/s fallback) and the host budget is measured
-  // (0 is unknown, never unbounded).
+  // unknown, never the old 16 GB/s fallback) and the host budget comes only
+  // from an explicit quote (nullopt is unknown, never unbounded; a measured
+  // 0 is real room, and candidates with no host need still fit).
   if (!(in.measured.link.bytes_per_ms > 0)) {
     refuse("", "no measured link rate: link bytes_per_ms is missing or not positive");
     return {};
   }
-  if (in.ledger.host_budget == 0) {
+  if (!in.ledger.host_budget) {
     refuse("", "no host budget quote: host room is unknown, never unbounded");
     return {};
   }
-  // The decode geometry is an explicit input where decode runs: plain
-  // decode's 1 token in 1 row a round is exact, anything else is measured
-  // yield, never a silent default.
-  if (in.workload.decode_tokens > 0 &&
-      (in.workload.decode_rows < 1 || !(in.workload.tokens_per_round > 0))) {
-    refuse("", "no decode geometry quote: decode_rows and tokens_per_round must be positive where decode runs");
-    return {};
+  // Decode geometry where decode runs: explicit plain decode (exact 1
+  // token in 1 row a round) or explicit speculative geometry (positive
+  // decode_rows and tokens_per_round). Unset means unset: omitted geometry
+  // refuses where decode runs, and plain decode beside explicit rows or
+  // yield is contradictory.
+  double tokens_per_round = 1.0;
+  int decode_rows = 1;
+  if (in.workload.decode_tokens > 0) {
+    if (in.workload.plain_decode) {
+      if (in.workload.decode_rows || in.workload.tokens_per_round) {
+        refuse("", "contradictory decode geometry: plain decode takes no rows or yield");
+        return {};
+      }
+    } else {
+      if (!in.workload.decode_rows || *in.workload.decode_rows < 1 ||
+          !in.workload.tokens_per_round || !(*in.workload.tokens_per_round > 0)) {
+        refuse("", "no decode geometry quote: decode_rows and tokens_per_round must be positive where decode runs");
+        return {};
+      }
+      decode_rows = *in.workload.decode_rows;
+      tokens_per_round = *in.workload.tokens_per_round;
+    }
   }
 
   // Suspect measurements are reported even where nothing ranks; they never
-  // change the order.
-  const std::vector<TimingAnomaly> suspect = find_timing_anomalies(in.measured.compute, in.measured.scope);
+  // change the order. Each kind run in the call's scope is checked within
+  // itself: kinds and scopes never compare across.
+  using Kind = Measurements::Kind;
+  const std::vector<const Measurements::Quote*> wall_run = matching_quotes(in.measured, Kind::wall_end_to_end);
+  const std::vector<const Measurements::Quote*> compute_run = matching_quotes(in.measured, Kind::compute_only);
+  const std::vector<const Measurements::Quote*> bound_run = matching_quotes(in.measured, Kind::compute_lower_bound);
+  std::vector<TimingAnomaly> suspect =
+      find_timing_anomalies(wall_run, Kind::wall_end_to_end, in.measured.scope);
+  for (const auto& a : find_timing_anomalies(compute_run, Kind::compute_only, in.measured.scope))
+    suspect.push_back(a);
+  for (const auto& a : find_timing_anomalies(bound_run, Kind::compute_lower_bound, in.measured.scope))
+    suspect.push_back(a);
   if (anomalies) *anomalies = suspect;
 
   const double rate = in.measured.link.bytes_per_ms;
   const std::vector<int> grid = shape_row_grid(in);
   if (grid.empty()) return {};
-  int compute_lo = 0, compute_hi = 0;
-  const bool have_compute = compute_interval(in.measured.compute, &compute_lo, &compute_hi);
 
   const int ctx = in.workload.ctx;
   const int reused = std::max(0, in.workload.prompt_start);
@@ -238,16 +282,17 @@ std::vector<RankedShape> rank_shapes(const ShapeInputs& in, std::vector<ShapeRef
   span.reused = reused;
   span.begin = begin;
   span.end = std::max(begin, end);
-  span.tokens_per_round = in.workload.tokens_per_round;
-  span.rows = in.workload.decode_rows;
+  span.tokens_per_round = tokens_per_round;
+  span.rows = decode_rows;
 
   std::vector<RankedShape> priced, partial;
   for (const LedgerQuote::Level& level : in.ledger.levels) {
     if (level.resident_experts_per_layer < 0 || level.resident_layers < 0) continue;
     const double qsa_prior = qsa_prior_row_bytes(in.shape, level.device_positions, ctx);
-    // Host feasibility is rows-independent: check once per level.
+    // Host feasibility is rows-independent: check once per level. A missing
+    // budget refused above; a measured 0 fits only zero host need.
     const uint64_t host_need = sat_add(level.host_bytes, in.ledger.session.host_bytes);
-    if (host_need > in.ledger.host_budget) continue;
+    if (host_need > *in.ledger.host_budget) continue;
     for (const int pass_rows : grid) {
       const std::string id = placement_id_of(level, pass_rows);
       uint64_t ws = 0;
@@ -258,11 +303,17 @@ std::vector<RankedShape> rank_shapes(const ShapeInputs& in, std::vector<ShapeRef
       const uint64_t need = sat_add(sat_add(level.device_bytes, in.ledger.session.device_bytes), ws);
       if (need > in.ledger.free_vram) continue;
       const PlanPoint p = plan_of(in, level, pass_rows, qsa_prior);
-      if (!decode_bound_holds(in.shape, p, in, rate)) continue;
-      // Full passes outside the measured compute interval are refused: no
-      // extrapolation for a deliberate width choice.
-      if (have_compute && (pass_rows < compute_lo || pass_rows > compute_hi)) {
-        refuse(id, "no compute quote for " + std::to_string(pass_rows) + " rows");
+      if (!decode_bound_holds(in.shape, p, in, rate, tokens_per_round, decode_rows)) continue;
+      // Full passes outside every matching-scope quoted interval are
+      // refused: no extrapolation for a deliberate width choice. With no
+      // matching quotes at all the width is unquoted, not refused: it
+      // trails as a link-only partial (see below).
+      const bool in_wall = run_covers(wall_run, pass_rows);
+      const bool in_compute = run_covers(compute_run, pass_rows);
+      const bool in_bound = run_covers(bound_run, pass_rows);
+      const bool any_quotes = !wall_run.empty() || !compute_run.empty() || !bound_run.empty();
+      if (any_quotes && !in_wall && !in_compute && !in_bound) {
+        refuse(id, "no wall, compute, or bound quote for " + std::to_string(pass_rows) + " rows");
         continue;
       }
 
@@ -280,19 +331,36 @@ std::vector<RankedShape> rank_shapes(const ShapeInputs& in, std::vector<ShapeRef
         const double pass_link_ms = pass_link / rate;
         partial_link_ms += pass_link_ms;
         link_bytes += pass_link;
-        if (have_compute && tail >= compute_lo && tail <= compute_hi) {
-          const double pass_compute = in.measured.compute.at(tail);
-          if (compute_only_at(in.measured, tail)) {
-            // Evidenced overlap: the transfer hid inside compute.
+        const bool tail_in_wall = run_covers(wall_run, tail);
+        const bool tail_in_compute = run_covers(compute_run, tail);
+        const bool tail_in_bound = run_covers(bound_run, tail);
+        if (tail_in_wall) {
+          // A matching scoped wall quote is the pass's whole cost, priced
+          // once: the wall sample already holds whatever the transfer cost.
+          // It proves nothing about coverage, so coverage stays unknown.
+          priced_prefill_ms += run_at(wall_run, tail);
+          covered = false;
+          if (uses_suspect_timing(tail, suspect, Kind::wall_end_to_end)) suspect_timing = true;
+        } else if (tail_in_compute) {
+          const double pass_compute = run_at(compute_run, tail);
+          if (run_overlap(compute_run, tail)) {
+            // Evidenced overlap: the transfer can run alongside compute.
             priced_prefill_ms += std::max(pass_compute, pass_link_ms);
             if (pass_link > pass_compute * rate + 1e-6) covered = false;
           } else {
-            // End-to-end timing bounds compute from above but never proves
-            // the transfer hid inside it: price serial, coverage unknown.
+            // Unproven overlap: compute plus the candidate's transfer, serial.
             priced_prefill_ms += pass_compute + pass_link_ms;
             covered = false;
           }
-          if (uses_suspect_timing(tail, suspect)) suspect_timing = true;
+          if (uses_suspect_timing(tail, suspect, Kind::compute_only)) suspect_timing = true;
+        } else if (tail_in_bound) {
+          // A lower bound proves no exact total: the pass prices nothing,
+          // but coverage is known where overlap is evidenced and the bound
+          // covers the link. The shape still trails as a partial.
+          if (!(run_overlap(bound_run, tail) && pass_link <= run_at(bound_run, tail) * rate + 1e-6))
+            covered = false;
+          compute_quoted = false;
+          if (uses_suspect_timing(tail, suspect, Kind::compute_lower_bound)) suspect_timing = true;
         } else {
           // Unmeasured tail (or no curve at all): the link subtotal stays
           // known, but no compute term enters the total: coverage unknown.
@@ -305,23 +373,38 @@ std::vector<RankedShape> rank_shapes(const ShapeInputs& in, std::vector<ShapeRef
       const double decode_ms =
           in.workload.decode_tokens > 0 ? request_cost(in.shape, p, span, in.measured.link).decode_ms : 0.0;
       double switch_ms = 0;
-      if (in.current.present && !stays_on(level, in.current)) {
+      if (in.current.present) {
         // Each direction at its own measured rate, from the quote: a
         // same-size page exchange moves both ways on a zero net change, so
-        // the net device-byte change alone never prices a move.
-        if (!level.download_bytes || !level.upload_bytes) {
-          refuse(id, "no transition quote: the move's download/upload bytes are unknown, never netted");
-          continue;
+        // the net device-byte change alone never prices a move. Switch
+        // pricing is skipped only for an explicit zero move (both directions
+        // quoted 0), or for a verified identity match (the current
+        // placement_id equals the candidate's) with no contradictory nonzero
+        // directional bytes quoted. Equal counts and equal device bytes alone
+        // never prove nothing moved.
+        const bool verified =
+            !in.current.placement_id.empty() && in.current.placement_id == id;
+        const bool has_both = level.download_bytes && level.upload_bytes;
+        const bool explicit_zero =
+            has_both && *level.download_bytes == 0 && *level.upload_bytes == 0;
+        const bool contradicts =
+            (level.download_bytes && *level.download_bytes > 0) ||
+            (level.upload_bytes && *level.upload_bytes > 0);
+        if (!explicit_zero && !(verified && !contradicts)) {
+          if (!has_both) {
+            refuse(id, "no transition quote: the move's download/upload bytes are unknown, never netted");
+            continue;
+          }
+          const PageRate& down = in.measured.link.pages(PageWay::shrink);
+          const PageRate& up = in.measured.link.pages(PageWay::grow);
+          if ((*level.download_bytes > 0 && !(down.bytes_per_ms > 0)) ||
+              (*level.upload_bytes > 0 && !(up.bytes_per_ms > 0))) {
+            refuse(id, "no measured page rate for the move's direction: quoted bytes need their direction's rate");
+            continue;
+          }
+          if (*level.download_bytes > 0) switch_ms += pages_ms(*level.download_bytes, in.measured.link, PageWay::shrink);
+          if (*level.upload_bytes > 0) switch_ms += pages_ms(*level.upload_bytes, in.measured.link, PageWay::grow);
         }
-        const PageRate& down = in.measured.link.pages(PageWay::shrink);
-        const PageRate& up = in.measured.link.pages(PageWay::grow);
-        if ((*level.download_bytes > 0 && !(down.bytes_per_ms > 0)) ||
-            (*level.upload_bytes > 0 && !(up.bytes_per_ms > 0))) {
-          refuse(id, "no measured page rate for the move's direction: quoted bytes need their direction's rate");
-          continue;
-        }
-        if (*level.download_bytes > 0) switch_ms += pages_ms(*level.download_bytes, in.measured.link, PageWay::shrink);
-        if (*level.upload_bytes > 0) switch_ms += pages_ms(*level.upload_bytes, in.measured.link, PageWay::grow);
       }
       out.decode_ms = decode_ms;
       out.switch_ms = switch_ms;

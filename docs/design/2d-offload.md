@@ -63,7 +63,7 @@ only the chosen option, in its latest wording.
 | # | Decision |
 |---|---|
 | D2 | KL gate: mean <= 0.02 / p99 <= 0.07 as the provisional start on an owner-confirmed paired corpus; GPU evidence required before enabling arithmetic changes or exiting old tests. Old baseline diffs cannot derive a cross-placement tail threshold. |
-| D3 | Interim compute-time source while GPU work is deferred. `PassTimes` divided by rows bounds compute from above but can never prove a transfer fits under compute; measured bandwidth plus quoted traffic cannot separate compute out of an overlapped pass either. `PassTimes` is only scoped end-to-end timing for ranked shapes; every transfer is priced serial unless a compute-only sample or a defensible compute lower bound evidences overlap — the same rule as unknown arithmetic identity counts as a miss. Unmeasured widths get no overlap credit. A compute lower bound needs explicitly approved evidence for each bound. |
+| D3 | Interim compute-time source while GPU work is deferred. Wall time, compute, and overlap are separate inputs, each quote carrying its own kind and scope: `PassTimes` enters as scoped wall quotes (priced once on a scope match, never topped up, never coverage); a compute-only sample or a defensible compute lower bound establishes compute (priced serially with the transfer, or coverage-only for a bound) but never stands in for wall; only explicit overlap evidence on the entry lets a transfer hide inside compute — the same rule as unknown arithmetic identity counts as a miss. Unmeasured widths get no quote. A compute lower bound needs explicitly approved evidence for each bound. |
 | D4 | Any new sequence may take the quoted switch at creation; reuse needs exact-row agreement at the saved position plus the other compat checks — on switch values that disagree there, or on arithmetic-identity mismatch, drop the candidate and recompute from a compatible anchor or tokens; unknown arithmetic identity is a miss. |
 | D5 | Placement option migration: translate or deprecate only the explicitly listed old keys, documenting how each formerly-hard constraint keeps its semantics. Unknown keys fail the load today, and typos must stay loud. |
 | D6 | Disk-cache cleanup scope: clean only retired prefixes/versions of flyx-managed files, skip caches/locks/custom dirs still used by other versions; profile path user-specifiable with the existing cross-process lock. |
@@ -310,33 +310,45 @@ whole = prefill + switch + E[decode] + E[future requests]
 - **Unreachable targets fail explicitly.** A shape that cannot meet the
   floor is not ranked; where no shape meets it, the load steps down or
   refuses with the feasible alternative — never by silently degrading.
-- **Coverage needs compute-only evidence; otherwise serial.** A pass with
-  compute-only evidence covering its transfer pays no transfer time.
-  Anything else pays its bytes at the measured rate: uncovered, serial, and
-  contended links alike; partial overlap or a contended link pays the
-  measured phase upper bound. Where coverage is unknown, the pass is priced
-  serial — compute plus transfer, no overlap credit — the same way unknown
-  arithmetic identity counts as a miss. That is why uncovered shapes still
-  rank, priced, instead of being excluded. `PassTimes` is a scoped
-  end-to-end timing for the shape and width it measured: ranking measured
-  shapes by that end-to-end time is fine, but it never proves coverage, and
-  measured bandwidth plus quoted traffic cannot separate compute out of an
-  overlapped pass either. No quantity is derived by subtraction (wall minus
-  estimated link) or by extrapolation past the measured interval:
-  unmeasured widths get no quote. Compute evidence is a compute-only sample
-  or an explicitly approved lower bound, one approval per bound.
+- **Wall, compute, and overlap are separate inputs.** A pass with a matching
+  scoped wall-time quote pays that wall time once: the sample already holds
+  whatever the transfer cost, so the candidate's transfer is never added to
+  it. A pass with only a compute quote pays compute plus the candidate's
+  transfer at the measured rate (serial): unproven overlap earns no credit.
+  Only explicit overlap evidence on that entry lets a pass hide its transfer
+  inside compute, and then only where the transfer fits the compute budget —
+  `covered` holds iff `M <= B * (t_row(B) * BW)` for a compute-only `t_row`
+  with overlap evidence. A compute-only sample (or a defensible compute
+  lower bound, one approval per bound) establishes compute; it never stands
+  in for wall time, and a wall sample never proves coverage. Each quote
+  carries its own kind and scope and applies only on a scope match, so a
+  wall sample from another placement is never a candidate's pass price. No
+  quantity is derived by subtraction (wall minus estimated link) or by
+  extrapolation past the measured interval: unmeasured widths get no quote.
+  A lower bound proves coverage where overlap is evidenced and the bound
+  covers the link, but fabricates no exact total: its shapes trail with
+  totals disengaged. That is why uncovered shapes still rank, priced,
+  instead of being excluded.
 - **Missing data policy (GPU deferral decided).** The selector runs P0 and
-  shadow comparison on given samples: existing `PassTimes` plus an
-  externally supplied table. `PassTimes` measures total pass time —
-  compute plus overlapped transfer — not compute-only `t_row`; per-row
-  `PassTimes` is therefore an upper bound on compute, usable for
-  end-to-end ranking, never for overlap credit. Coverage stays unknown
-  until a compute-only sample or a defensible compute lower bound arrives;
-  until then every transfer is priced serial. Boot measurement (L1) and
-  ledger placement probes stay separate operations. Unknown stays unknown:
-  no 16 GB/s link fallback, no unbounded host room on a missing quote, no
-  guessed speculative yield — a candidate that needs an unknown input is
-  unquoted on that term (or explicitly scoped), never defaulted.
+  shadow comparison on given samples: wall quotes, compute quotes with the
+  rows intervals they were measured at, and an explicit overlap-evidence
+  list. `PassTimes` measures total pass time — compute plus overlapped
+  transfer — not compute-only `t_row`; it enters as wall quotes, usable for
+  end-to-end ranking, never for overlap credit and never topped up.
+  Coverage stays unknown until overlap evidence arrives with a compute
+  budget the transfer fits. Boot measurement (L1) and ledger placement
+  probes stay separate operations. Unknown stays unknown:
+  no 16 GB/s link fallback, no unbounded host room on a missing quote (a
+  measured zero is real room, and only an explicit quote counts), no
+  guessed speculative yield and no defaulted decode geometry (plain decode
+  is an explicit flag with exact 1 token in 1 row; speculative decode needs
+  explicit positive rows and yield, and the two together are contradictory)
+  — a candidate that needs
+  an unknown input is unquoted on that term (or explicitly scoped), never
+  defaulted. A move prices only quoted bytes each way: only an explicit zero
+  move or a verified placement-identity match with no contradictory quoted
+  bytes skips pricing — equal counts and equal device bytes alone prove
+  nothing.
 - **Only constraint semantics survive as steady state — picked once, not
   both.** Hard constraints, each with the constraint it encodes: the
   no-slower decode check (never regress decode for a faster prefill:
@@ -800,18 +812,25 @@ the legal `lcm(base, align)` grid, and explicit workspace quotes (missing
 is a refusal, never zero). Its IDs are unique only within one fixed P0
 scope: the selector builds them from the represented fields and
 deduplicates them locally
-(`core/plan/rank_shapes.cpp:61-67,188-200,349-366`). It still lacks
-path/order/lent axes and a real apply/refuse protocol. P0 at `6f01dc752`
-already prices serial (`compute` plus `link`) unless a width carries
-compute-only evidence (`Measurements::compute_only_rows` with explicit
-`Measurements::scope`), prices switches by quoted bytes moved in both
+(`core/plan/rank_shapes.cpp:69-75,196-200,371-388`). It still lacks
+path/order/lent axes and a real apply/refuse protocol. The selector prices
+a matching scoped wall quote once, prices compute plus transfer serially
+unless the entry carries explicit overlap evidence (`Measurements::Quote`
+with kind, scope, and `overlap_evidenced`; coverage only where the
+evidenced link fits the compute budget, and a lower bound proves coverage
+without fabricating a total), prices switches by quoted bytes moved in both
 directions (`download_bytes` plus `upload_bytes`, each at its directional
-measured rate), orders strictly by cost with stable `placement_id` ties
-(no cost band, no residency/width preference), and refuses guessed inputs
-(missing link rate, host budget, decode geometry/speculative yield, or
-transition bytes/rates refuse; exact 1-token-per-row plain decode kept).
-Width timing anomalies are flagged in shadow (`shape_anomalies`,
-`suspect_timing`, `TimingAnomaly`) without altering rank order.
+measured rate; only an explicit zero move or a verified `placement_id`
+match with no contradictory quoted bytes skips pricing), orders strictly by
+cost with stable `placement_id` ties (no cost band, no residency/width
+preference), and refuses guessed inputs (missing link rate, host-budget or
+transition quotes, or decode geometry/speculative yield refuse; a measured
+zero host budget fits zero need; plain decode is an explicit flag,
+speculative geometry explicit positive rows and yield, and the two together
+are contradictory). Width timing anomalies are flagged in shadow per quote
+kind and scope (`shape_anomalies`, `suspect_timing`, `TimingAnomaly` with
+kind) without altering rank order. Empty P0 shadow arrays stay out of the
+telemetry payload until they carry data.
 Owner-confirmed names are `RankedShape`, `SessionBytes`, and
 `CurrentPlacement`; `JointShape` and `strata_from` stay as is for PR 1.
 That selector work runs separately; this spec changes no code. Production needs what section 2

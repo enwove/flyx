@@ -111,7 +111,7 @@ nlohmann::ordered_json ranked_shape_json(const plan::RankedShape& p) {
                            {"resident_layers", p.resident_layers},
                            {"resident_experts_per_layer", p.resident_experts_per_layer},
                            {"pass_rows", p.pass_rows}};
-  // Totals are absent (null, never 0) where a pass lacked a compute quote.
+  // Totals are absent (null, never 0) where a pass lacked a wall or compute quote.
   j["whole_ms"] = p.whole_ms ? nlohmann::ordered_json(*p.whole_ms) : nlohmann::ordered_json(nullptr);
   j["prefill_ms"] = p.prefill_ms ? nlohmann::ordered_json(*p.prefill_ms) : nlohmann::ordered_json(nullptr);
   j["decode_ms"] = p.decode_ms;
@@ -125,8 +125,22 @@ nlohmann::ordered_json ranked_shape_json(const plan::RankedShape& p) {
   return j;
 }
 
+nlohmann::ordered_json timing_anomaly_kind_json(plan::Measurements::Kind kind) {
+  using Kind = plan::Measurements::Kind;
+  switch (kind) {
+    case Kind::wall_end_to_end:
+      return "wall_end_to_end";
+    case Kind::compute_only:
+      return "compute_only";
+    case Kind::compute_lower_bound:
+      return "compute_lower_bound";
+  }
+  return "unknown";
+}
+
 nlohmann::ordered_json timing_anomaly_json(const plan::TimingAnomaly& a) {
-  return nlohmann::ordered_json{{"scope", a.scope},
+  return nlohmann::ordered_json{{"kind", timing_anomaly_kind_json(a.kind)},
+                                {"scope", a.scope},
                                 {"narrower_rows", a.narrower_rows},
                                 {"wider_rows", a.wider_rows},
                                 {"narrower_ms_per_row", a.narrower_ms_per_row},
@@ -781,16 +795,25 @@ std::string plan_record_json(const PlanRecord& r, bool compact) {
     pp.push_back({{"path", plan::cold_path_name(p.path)}, {"order", p.order}, {"rows", p.rows},
                   {"prompt_ms", p.prompt_ms}, {"memory_bytes", p.memory_bytes}, {"fits", p.fits}});
   j["prompt_plans"] = pp;
-  nlohmann::ordered_json shapes = nlohmann::ordered_json::array();
-  for (const auto& p : r.shape_top) shapes.push_back(ranked_shape_json(p));
-  j["shape_top"] = shapes;
-  nlohmann::ordered_json refusals = nlohmann::ordered_json::array();
-  for (const auto& f : r.shape_refused)
-    refusals.push_back({{"placement_id", f.placement_id}, {"reason", f.reason}});
-  j["shape_refused"] = refusals;
-  nlohmann::ordered_json anomalies = nlohmann::ordered_json::array();
-  for (const auto& a : r.shape_anomalies) anomalies.push_back(timing_anomaly_json(a));
-  j["shape_anomalies"] = anomalies;
+  // P0's selector fields stay out of the default record until they carry
+  // data: an empty shape_top/refused/anomalies emits no key, so the default
+  // telemetry payload is unchanged while P1 has not wired the load path.
+  if (!r.shape_top.empty()) {
+    nlohmann::ordered_json shapes = nlohmann::ordered_json::array();
+    for (const auto& p : r.shape_top) shapes.push_back(ranked_shape_json(p));
+    j["shape_top"] = shapes;
+  }
+  if (!r.shape_refused.empty()) {
+    nlohmann::ordered_json refusals = nlohmann::ordered_json::array();
+    for (const auto& f : r.shape_refused)
+      refusals.push_back({{"placement_id", f.placement_id}, {"reason", f.reason}});
+    j["shape_refused"] = refusals;
+  }
+  if (!r.shape_anomalies.empty()) {
+    nlohmann::ordered_json anomalies = nlohmann::ordered_json::array();
+    for (const auto& a : r.shape_anomalies) anomalies.push_back(timing_anomaly_json(a));
+    j["shape_anomalies"] = anomalies;
+  }
   if (compact) {
     // The current placement, the pick, and each decode path's fastest feasible candidate.
     std::vector<plan::Forecast> some;

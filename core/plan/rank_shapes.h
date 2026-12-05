@@ -21,18 +21,22 @@
 //
 // Objective (whole session time):
 //   whole_ms = prefill_ms + switch_ms + decode_ms, where
-//   prefill_ms = sum over passes of (compute_ms + link_bytes/rate)
-//     (serial: a pass pays its transfer at the measured rate on top of its
-//     compute unless that width carries explicit compute-only evidence, in
-//     which case the pass pays max(compute, link)),
+//   prefill_ms = sum over passes of the pass's priced cost: a pass with a
+//     matching scoped wall-time quote pays that wall time once (the wall
+//     sample already holds whatever the transfer cost, so the candidate's
+//     transfer is never added to it); a pass with only a compute quote pays
+//     compute plus the candidate's transfer at the measured rate (serial:
+//     unproven overlap earns no credit), unless that width carries explicit
+//     overlap evidence, in which case the pass pays max(compute, link),
 //   decode_ms  = request_cost decode at the link rate,
 //   switch_ms  = the quoted download bytes at the shrink rate plus the quoted
 //     upload bytes at the grow rate (each direction priced apart: a same-size
 //     page exchange moves both ways on a zero net device-byte change).
-// Per-row compute is a measurement input; nothing hardcodes it. A timing
-// without compute-only evidence is end-to-end (an upper bound on compute,
-// fine for ranking) but never proves the transfer hid inside compute, so it
-// earns no overlap credit: the pass prices serial.
+// Wall time, compute, and overlap are three separate inputs that never stand
+// in for each other. A compute-only sample (or an approved compute lower
+// bound) establishes compute; only overlap evidence lets a pass hide its
+// transfer inside that compute. A wall sample that matches the candidate is
+// priced once, never topped up with the transfer it already contains.
 //
 // Decode hard bound (where target_tok_s > 0):
 //   round_link_bytes(at)/tokens_per_round <= 1000 * rate/target_tok_s
@@ -42,15 +46,20 @@
 // dropped first; prefill speed is maximized among the feasible.
 //
 // Quoting (no extrapolation, no guessing, no missing-means-zero):
-// - Compute is quoted only for full pass widths inside the measured
-//   [min,max] rows interval. A width outside it is refused (no optimistic
-//   link-only ranking for a deliberate width choice; cf. the loan's refusal
-//   past the widest measured pass). A prompt-forced tail below the interval,
-//   or no curve at all, leaves whole_ms and prefill_ms disengaged: the shape
-//   carries only its known link-only subtotal (partial_link_ms) with coverage
-//   unknown, trailing the fully priced ordering, never interleaved with it.
-// - Overlap credit needs explicit compute-only evidence for the width
-//   (Measurements::compute_only_rows). Any other timed width prices serial.
+// - Compute and wall time are quoted only for full pass widths inside their
+//   measured [min,max] rows intervals. A width outside both is refused (no
+//   optimistic link-only ranking for a deliberate width choice; cf. the
+//   loan's refusal past the widest measured pass). A prompt-forced tail below
+//   the intervals, or no curve at all, leaves whole_ms and prefill_ms
+//   disengaged: the shape carries only its known link-only subtotal
+//   (partial_link_ms) with coverage unknown, trailing the fully priced
+//   ordering, never interleaved with it.
+// - Overlap credit needs its own evidence on the entry
+//   (Quote::overlap_evidenced): a compute quote alone prices serial.
+//   Wall time is never topped up: a matching wall quote is the pass's whole
+//   cost, with coverage unknown (a wall sample cannot prove the transfer hid
+//   inside compute; a lower bound can prove coverage without pricing an
+//   exact total).
 // - Workspace comes only from explicit Workspace quotes. A missing row is
 //   unknown, never 0: its candidates are refused (VRAM feasibility cannot be
 //   verified). Unknown-quote refusals are reported via `refused` so shadow
@@ -58,11 +67,13 @@
 // - The link rate, the host budget, the decode geometry (where decode runs),
 //   and a move's per-direction bytes and rates come only from explicit inputs:
 //   a missing rate, budget, geometry, or transition quote refuses the
-//   candidates that need it, never a fabricated default. One token a round in
-//   one row is exact for plain (non-speculative) decode, not a guess.
-// - Switch moves price quoted bytes only: staying on the current placement moves
-//   nothing; any other move needs both directions quoted (an explicit 0 where
-//   a direction genuinely moves nothing).
+//   candidates that need it, never a fabricated default. Plain
+//   (non-speculative) decode's exact 1 token in 1 row a round is passed
+//   explicitly by the caller (no default stands in for it).
+// - Switch moves price quoted bytes only: only an explicit zero move (both
+//   directions quoted 0) skips pricing. Equal counts and equal device bytes
+//   prove nothing: an equal-footprint exchange with quoted bytes prices both
+//   directions at their measured rates.
 //
 // Rows grid (Class K): ranked rows are multiples of lcm(align, base_rows)
 // within max_rows, starting at the base. P0 never narrows below the base:
@@ -76,12 +87,16 @@
 // the fallback order: a rejected point's caller takes the next placement_id.
 // Duplicate placements collapse by placement_id.
 //
-// Suspect measurements: where the same timing scope shows a wider width
-// slower per row than a narrower one, the widths are physically inconsistent
-// (less amortization must not cost more a row). The anomaly is reported via
-// `anomalies` and every priced candidate that draws its compute from the
-// suspect interval is marked (RankedShape::suspect_timing). Marking changes no
-// order: it flags the evidence for diagnosis, never retreats from a width.
+// Suspect measurements: within one timing kind (wall or compute) in the same
+// timing scope, a wider width slower per row than a narrower one is
+// physically inconsistent (less amortization must not cost more a row).
+// Kinds never compare against each other: a compute-only sample is a
+// different quantity than a wall sample at another width, so each quote
+// table is checked within itself. The anomaly is reported via `anomalies`
+// (carrying the kind and scope) and every priced candidate that draws its
+// cost from the suspect interval is marked (RankedShape::suspect_timing).
+// Marking changes no order: it flags the evidence for diagnosis, never
+// retreats from a width.
 //
 // Production checklist (before P1 wires the load path): measured or
 // conservative quotes for every ranked row; unique placement_id per
@@ -130,7 +145,10 @@ struct LedgerQuote {
   std::vector<Level> levels;  // distinct placements; duplicates collapse by placement_id
   SessionBytes session;
   uint64_t free_vram = 0;   // device room for weights + session + workspace
-  uint64_t host_budget = 0;  // host room for weights + session, measured; 0 is unknown, never unbounded
+  // Host room for weights + session, measured; explicit presence only:
+  // nullopt is unknown (refuse), never unbounded. A measured 0 is real (a
+  // cgroup limit): candidates with no host need still fit.
+  std::optional<uint64_t> host_budget;
   struct Workspace {
     int pass_rows = 0;
     uint64_t bytes = 0;
@@ -139,24 +157,33 @@ struct LedgerQuote {
   std::vector<Workspace> workspace;
 };
 
-// The boot measurements: link bandwidth and the per-row compute curve with
-// the rows interval they were measured at (the quoted interval).
+// The boot measurements: link bandwidth plus per-width timing quotes. Wall
+// time, compute, and overlap are separate inputs that never stand in for
+// each other across entries: each quote carries its own kind and scope.
 struct Measurements {
   LinkModel link;
-  PassCompute compute;
-  // The timing scope this curve was measured in: what timed it and under
-  // which placement geometry. P0 has one scope (prefill passes at one fixed
-  // geometry); a caller measuring another scope names it here. The scope is
-  // a provenance label, not a physical quantity: anomaly records echo it so
-  // shadow can tell which timing scope a suspect sample came from.
+  // The comparable workload scope of this call: what timed the quotes it
+  // uses and under which placement geometry. A quote applies to a candidate
+  // only where the quote's scope matches this scope; other-scope entries
+  // are invisible to pricing and anomaly checks alike.
   std::string scope = "prefill_pass_compute";
-  // Compute-only evidence: the widths whose PassCompute time was measured
-  // with the transfer removed (a compute-only sample) or bounded below by
-  // explicitly approved evidence, so a pass at that width may price
-  // max(compute, link). A timed width absent here is end-to-end or
-  // unverified: usable for ranking, but its pass prices serial (compute +
-  // link) with no overlap credit. Unmeasured widths get no overlap credit.
-  std::vector<int> compute_only_rows;
+  // One timing entry's kind. Wall samples hold whatever the transfer cost;
+  // compute-only samples (or approved lower bounds) establish compute alone.
+  enum class Kind { wall_end_to_end, compute_only, compute_lower_bound };
+  struct Quote {
+    int rows = 0;
+    double ms = 0;
+    Kind kind = Kind::wall_end_to_end;
+    // The comparable workload scope this entry was measured in (placement
+    // and workload match info). Applies only where it equals the call's
+    // scope: a wall sample is a candidate's pass price only on a scope
+    // match, and anomaly checks never compare across scopes.
+    std::string scope;
+    // Explicit overlap evidence for this width and scope: the transfer was
+    // shown able to run alongside compute here.
+    bool overlap_evidenced = false;
+  };
+  std::vector<Quote> quotes;
 };
 
 struct ShapeWorkload {
@@ -164,8 +191,14 @@ struct ShapeWorkload {
   int prompt_start = 0;        // reused prefix before the fresh prompt
   int prompt_rows = 0;         // fresh prompt rows to prefill
   int decode_tokens = 0;       // expected output tokens
-  int decode_rows = 1;         // decode rows a round (1 + drafts)
-  double tokens_per_round = 1.0;  // measured yield a round; 1 is exact for plain decode
+  // Decode geometry where decode runs. Either explicit plain decode
+  // (plain_decode: exact 1 token in 1 row a round) or explicit speculative
+  // geometry (positive decode_rows and tokens_per_round); the plain flag
+  // with either optional set is contradictory and refused. Unset means
+  // unset, never 1/1: omitted geometry refuses where decode runs.
+  bool plain_decode = false;
+  std::optional<int> decode_rows;       // decode rows a round (1 + drafts)
+  std::optional<double> tokens_per_round;  // measured yield a round
   double target_tok_s = 0;  // 0: no decode hard bound
 };
 
@@ -181,8 +214,12 @@ struct GridSpec {
 };
 
 // The running shape, for pricing a move's pages. Execution state, not a quote.
+// placement_id carries the current placement's execution identity where the
+// caller verified it (empty: unverified); verified identity plus no
+// contradictory quoted bytes is what lets a zero-move skip pricing.
 struct CurrentPlacement {
   bool present = false;
+  std::string placement_id;
   int resident_layers = 0;
   int resident_experts_per_layer = 0;
   uint64_t device_bytes = 0;
@@ -218,11 +255,14 @@ struct RankedShape {
   // The known link-only prefill subtotal (measured link rate, no compute
   // claim): the partial diagnostic for shapes whose whole_ms is disengaged.
   double partial_link_ms = 0;
-  // Coverage is known only where every pass had a compute quote with
-  // compute-only evidence for its width. Unknown or serial-priced passes are
-  // never reported as covered.
+  // Coverage is known only where every pass had a compute_only quote with
+  // overlap evidence for its width and scope, and the link fit the compute
+  // budget. Wall-priced, serial-priced, and lower-bound-priced passes are
+  // never reported as covered — except a lower bound, which can prove
+  // coverage (overlap evidenced, bound above link) without fabricating an
+  // exact total: its shape still trails with totals disengaged.
   bool covered = false;         // every quoted pass's link fit its evidenced compute budget
-  bool compute_quoted = false;  // every full pass was inside the measured compute interval
+  bool compute_quoted = false;  // every full pass had a wall or compute_only quote (bounds alone disengage)
   bool workspace_quoted = true;  // the row's workspace came from an explicit quote
   // The candidate's compute came from a suspect timing interval (see
   // TimingAnomaly): a diagnosis flag only, never a ranking input.
@@ -238,11 +278,14 @@ struct ShapeRefusal {
   std::string reason;
 };
 
-// One suspect measurement: within a single timing scope, a wider width timed
-// slower per row than a narrower one. Either endpoint (or the interval's
-// interpolation between them) is unphysical; the pair is flagged for
-// diagnosis. Ranking never changes because of an anomaly.
+// One suspect measurement: within one timing kind in one timing scope, a
+// wider width timed slower per row than a narrower one. Either endpoint (or
+// the interval's interpolation between them) is unphysical; the pair is
+// flagged for diagnosis. Kinds and scopes never compare across: a
+// compute-only sample and a wall sample are different quantities. Ranking
+// never changes because of an anomaly.
 struct TimingAnomaly {
+  Measurements::Kind kind;  // which quote table held the inversion
   std::string scope;      // the timing scope the widths were measured in
   int narrower_rows = 0;  // the narrower width of the offending pair
   int wider_rows = 0;     // the wider width, slower per row

@@ -234,6 +234,7 @@ flyx_add_unit_test(lookup_memory_test core/speculation/lookup_memory_test.cpp)
 flyx_add_unit_test(calibrate_test core/speculation/calibrate_test.cpp)
 flyx_add_unit_test(round_costs_test core/speculation/round_costs_test.cpp)
 flyx_add_unit_test(thinking_budget_test core/exec/thinking_budget_test.cpp)
+flyx_add_unit_test(plan_shadow_json_test core/exec/plan_shadow_json_test.cpp)
 flyx_add_unit_test(budget_test core/plan/budget_test.cpp)
 flyx_add_unit_test(plan_chooser_test core/plan/chooser_test.cpp)
 flyx_add_unit_test(joint_fit_test core/plan/joint_fit_test.cpp)
@@ -587,6 +588,8 @@ add_test(NAME round_costs_plausible COMMAND calibrate_test)
 add_test(NAME round_costs_learned COMMAND round_costs_test)
 # A reply's thinking counted, and closed by the format's marker once the budget is spent (no model).
 add_test(NAME thinking_budget COMMAND thinking_budget_test)
+# The shadow record's JSON omits P0's empty shape fields and emits them when populated (no model, no GPU).
+add_test(NAME plan_shadow_json COMMAND plan_shadow_json_test)
 # The memory budget: a context the caller did not ask for shrinks to what fits (no model, no GPU).
 add_test(NAME memory_budget COMMAND budget_test)
 # The per-request plan chooser's cost model: candidates' rounds and whole requests on their own layouts (no model).
