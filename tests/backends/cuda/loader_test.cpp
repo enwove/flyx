@@ -2035,7 +2035,9 @@ int probe_retry_main() {
 // A prefill slab whose zeroing the device refuses gives back what it took: its pieces' mappings and its reserved
 // addresses, beside the handles the slab releases.  Before, the throw skipped the unmapping, so every piece stayed
 // mapped (the device keeps a released handle's memory while it is mapped) and the range reserved: each retry took
-// another slab's memory.
+// another slab's memory.  It compares the device's free memory, the whole GPU's, so it has a run of its own, alone
+// (cuda_loader_test slab-refused, the test cuda_prefill_slab_refused): beside the other tests of a preset their
+// allocations count as its slabs' (a slab's 64 MiB of slack against 0.5 to 1.2 GB taken meanwhile).
 void prefill_slab_zero_refused() {
   if (!vmm_supported()) {
     std::printf("  skip prefill slab zeroing: the driver maps no memory\n");
@@ -8279,6 +8281,11 @@ int main(int argc, char** argv) {
       cpu_profile_estimate_parity();
       return 0;
     }
+    if (argc > 1 && std::string(argv[1]) == "slab-refused") {
+      prefill_slab_zero_refused();
+      std::printf("cuda_loader_test slab-refused: ok\n");
+      return 0;
+    }
     if (argc == 3 && std::string_view(argv[1]) == "stream-qwen4") {
       qwen4_stream_binding(argv[2]);
       return 0;
@@ -8304,7 +8311,6 @@ int main(int argc, char** argv) {
     ple_beside_host_embedding();
     layer_estimates();
     staging_rollover();
-    prefill_slab_zero_refused();
     expert_staging();
     mxfp4_pass_limits();
     wide_prefill_rules();

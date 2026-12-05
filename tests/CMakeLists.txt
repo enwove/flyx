@@ -854,6 +854,11 @@ if(TARGET flyx-cuda)
   flyx_register_test(cuda_sticky_error cuda_loader_test sticky)
   set_tests_properties(cuda_sticky_error PROPERTIES RUN_SERIAL TRUE)
   set_property(TEST cuda_sticky_error APPEND PROPERTY LABELS gpu_serial)
+  # Prefill slabs the device refuses to zero give their memory back: the free memory read around them is the whole
+  # GPU's, so the comparison has a run of its own, alone (RUN_SERIAL).
+  flyx_register_test(cuda_prefill_slab_refused cuda_loader_test slab-refused)
+  set_tests_properties(cuda_prefill_slab_refused PROPERTIES RUN_SERIAL TRUE)
+  set_property(TEST cuda_prefill_slab_refused APPEND PROPERTY LABELS gpu_serial)
   # The driver refusing the host-page probe: no load fails, the CPU path where experts are cold (a process of its own).
   flyx_register_test(cuda_expert_probe_refused cuda_loader_test probe-refused)
   # The probe refused once for want of host memory: probed again at the next call (a process of its own).
