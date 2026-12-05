@@ -610,8 +610,11 @@ bool measure_probe(flyx_bmodel* m, const flyx_seq_layout& layout, const Resolved
     if (w.rows <= 0 || w.rows > rows) throw std::runtime_error("width exceeds round scratch");
     widest = std::max(widest, w.rows);
   }
+  // A probe that only loads the kernels' modules (warm_only) measures nothing and has no deadline: a load owes its
+  // rounds those modules however long a busy host takes to reach them.
+  const bool timed = !probe.warm_only;
   if (!widest || probe.depths.empty() || probe.depths.front() != e.round_at || e.round_at <= 0 ||
-      e.round_at > e.ctx - widest || !(probe.budget_ms > 0) || !std::isfinite(probe.budget_ms))
+      e.round_at > e.ctx - widest || (timed && (!(probe.budget_ms > 0) || !std::isfinite(probe.budget_ms))))
     throw std::runtime_error("invalid Strata probe schedule");
   // The budget is the probe's own time: since `start`, less its kernels' first launches (warm_ms, the warm-up below),
   // which move the deadline as late as they took.
@@ -621,9 +624,9 @@ bool measure_probe(flyx_bmodel* m, const flyx_seq_layout& layout, const Resolved
                                                      : start + std::chrono::duration_cast<Clock::duration>(limit);
   };
   warm_ms = 0;
-  auto deadline = deadline_after(probe.budget_ms);
+  auto deadline = timed ? deadline_after(probe.budget_ms) : Clock::time_point::max();
   auto measuring = [&] { return since(start) - warm_ms; };
-  auto room = [&](double ms = 0) { return measuring() + ms < probe.budget_ms; };
+  auto room = [&](double ms = 0) { return !timed || measuring() + ms < probe.budget_ms; };
   check_deadline(deadline);
 
   Workspace work(m, shapes.size());

@@ -1376,7 +1376,8 @@ int prepare_strata_advice(flyx_bmodel* m, const flyx_seq_layout* layout, const f
   *out = flyx_strata_report{};
   m->strata_evidence.reset();
   m->strata_evidence_geometry.clear();
-  double warm_ms = 0;  // of the call: the probe's kernels' first launches, outside the probe's time
+  double warm_ms = 0;    // of the call: the probe's kernels' first launches, outside the probe's time
+  std::string unloaded;  // why the copy's kernels' modules, owed to the load's rounds, could not be loaded here
   const auto finish = [&](int source, const std::string& why) {
     const bool copy = layout->method == FLYX_KV_AUTO && strata_takes(m, layout->method_arg ? layout->method_arg : 2);
     const int at = !copy ? layout->max_ctx
@@ -1386,7 +1387,8 @@ int prepare_strata_advice(flyx_bmodel* m, const flyx_seq_layout* layout, const f
     out->strata_from = std::min(at, layout->max_ctx);
     out->wall_ms = took();
     out->warm_ms = std::min(warm_ms, out->wall_ms);
-    std::snprintf(out->note, sizeof(out->note), "%s", why.c_str());
+    std::snprintf(out->note, sizeof(out->note), "%s%s%s", why.c_str(),
+                  unloaded.empty() ? "" : "; the copy's kernels not loaded at load: ", unloaded.c_str());
     return 0;
   };
   // Forgetting says whose the switch is then: a backend option's (one at or past the context included, which keeps
@@ -1415,21 +1417,28 @@ int prepare_strata_advice(flyx_bmodel* m, const flyx_seq_layout* layout, const f
           rows.push_back({r, 0.0});
       }
       const int at = std::min(kWarmAt, layout->max_ctx - FLYX_MAX_ROWS);
-      const double spent = std::isfinite(req->spent_ms) ? std::max(0.0, req->spent_ms) : strata_profile::kBudgetMs;
-      const double left = strata_profile::kBudgetMs - spent - took();
+      if (at <= 0) return;
       ResolvedPlacement placed;
-      std::string ignored;
-      if (at > 0 && left > 0 && resolve_placement(m, *layout, &placed, &ignored) && !placed.caches.empty() &&
-          !placed.pageable()) {
-        StrataProbe plan;
-        plan.widths = rows;
-        plan.depths = {at};
-        plan.round_at = at;
-        plan.budget_ms = plan.target_ms = left;
-        plan.warm_only = true;
-        strata_profile::Evidence unused;
-        probe_strata(m, *layout, placed, plan, &unused, &warm_ms, &ignored);
+      std::string why;
+      if (!resolve_placement(m, *layout, &placed, &why)) {
+        unloaded = "the placement: " + why;
+        return;
       }
+      if (placed.caches.empty()) return;  // no cache keeps a copy: no round reads one
+      if (placed.pageable()) {
+        unloaded = "K/V in pageable memory, where no probe runs";
+        return;
+      }
+      // Whatever is left of the load's probe time, none included: that time bounds measuring, and a load that has
+      // spent it, or whose host is too busy to set a probe up within it, owes its rounds the modules all the same.
+      StrataProbe plan;
+      plan.widths = rows;
+      plan.depths = {at};
+      plan.round_at = at;
+      plan.warm_only = true;
+      strata_profile::Evidence unused;
+      // `unloaded` stays empty where the probe ran through the step that asks for its kernels' modules.
+      probe_strata(m, *layout, placed, plan, &unused, &warm_ms, &unloaded);
     };
     const auto unpriced = [&](const char* why, int source = FLYX_STRATA_DEFAULT) {
       load_copy_kernels();

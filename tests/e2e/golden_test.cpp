@@ -1977,6 +1977,16 @@ void strata_rounds(const std::string& model, const std::string& backend, const s
     check(advised && report.source == FLYX_STRATA_DEFAULT && report.warm_ms > 0,
           "a switch no timed round prices still loads the probe's kernels at load (" +
               std::to_string(report.warm_ms) + " ms; " + report.note + ")");
+    // The load's probe time bounds measuring, not that: with all of it spent (earlier passes of the load, or a host
+    // too busy to set a probe up within it) the probe still runs through the step that asks for its kernels' modules
+    // (warm_ms: that step's time, of the call's wall_ms), and the backend's note names nothing left unloaded.
+    rq.spent_ms = 1e9;
+    report = flyx_strata_report{};
+    const bool again = advised && e->api()->prepare_strata_advice(e->bmodel(), &layout, &rq, &report) == 0;
+    check(again && report.source == FLYX_STRATA_DEFAULT && report.warm_ms > 0 &&
+              std::string(report.note).find("not loaded at load") == std::string::npos,
+          "and with the load's probe time spent (" + std::to_string(report.warm_ms) + " ms of " +
+              std::to_string(report.wall_ms) + " ms; " + report.note + ")");
   }
   auto tokens = [&](Engine* e) {
     Session s(e);

@@ -42,7 +42,8 @@ struct StrataProbe {
   int round_at = 0;
   double target_ms = strata_profile::kTargetMs, budget_ms = strata_profile::kBudgetMs;
   // The kernels' modules loaded alone (their launches captured, not run: load_graph_kernels), nothing measured: for a
-  // load whose rounds read the copy although nothing was measured there.
+  // load whose rounds read the copy although nothing was measured there.  Such a probe has no deadline (target_ms and
+  // budget_ms unread): the modules load however long the host takes.
   bool warm_only = false;
 };
 
