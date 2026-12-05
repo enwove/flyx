@@ -493,6 +493,19 @@ void check_idle(flyx_seq* s, bool recover = false) {
   if (!recover) check_ple_io(s);
 }
 
+namespace {
+// The ring entry of a launch of the sequence's own, queued on its stream (a round alone, a prompt pass that chooses a
+// token, replay_head): its seq_no, the entry's event, its place among the entries to read.  Such a launch scored the
+// head's row 0 into the sequence's own logits, so its rows are read there again (read_logits): no longer in the lead
+// of the last round it ran with other sequences (launch_batch, which makes that round's entries itself).
+void own_entry(flyx_seq* s, char kind, int rows) {
+  ++s->seq_no;
+  s->shared_round = 0;
+  CK(cudaEventRecord(s->ev[s->seq_no % kRing], s->st));
+  s->pending.push_back({kind, rows});
+}
+}  // namespace
+
 int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const flyx_gen_params* sample) {
   if (!s) return no_sequence("prefill_ex");
   if (!in || !in->tokens) return fail("prefill_ex: missing tokens");
@@ -682,9 +695,7 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
     s->ring_hi = std::max(s->ring_hi, s->position);
     if (sample_last) {
       copy_ring(s, false);
-      ++s->seq_no;
-      CK(cudaEventRecord(s->ev[s->seq_no % kRing], s->st));
-      s->pending.push_back({'P', 0});
+      own_entry(s, 'P', 0);
     }
     s->update_write_hi();
     // A pass moves the position on and not the round: the rounds before it stay rollback sources, their recurrent
@@ -2289,10 +2300,7 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, boo
       ++s->graph_stats.without_graph;
     }
     if (timed) timed->pending = true;  // the ring's own completion event ends this timing interval
-    ++s->seq_no;
-    s->shared_round = 0;  // (its head's rows: its own)
-    CK(cudaEventRecord(s->ev[s->seq_no % kRing], s->st));
-    s->pending.push_back({'R', ps.rows});
+    own_entry(s, 'R', ps.rows);
     if (s->bus_bill) s->bus_bill->submitted(ps);
     if (p->resident_routes) s->m->offload->count_fully_resident(p->resident_routes * ps.rows);
     s->update_write_hi();
@@ -2710,7 +2718,8 @@ int read_result(flyx_seq* s, flyx_round_result* out) {
 // Row `row` of the last round's head (bench/quality/kld.cpp): the certified head scores only the rows it must.  A
 // round the sequence ran with others (launch_batch) scored every sequence's rows into its lead's logits: the
 // sequence's rows are read from there, for as long as they are that round's (no later round of several sequences,
-// none of the lead's own); after that, and for a row beyond the sequence's, an error.
+// none of the lead's own); after that, and for a row beyond the sequence's, an error.  A launch of the sequence's
+// own since that round scored its head into its own logits (own_entry), which are read as after any such launch.
 int read_logits(flyx_seq* s, int32_t row, float* out) {
   if (!s) return no_sequence("logits");
   if (row < 0 || row >= FLYX_MAX_ROWS) return fail("logits: row out of range");
@@ -3364,9 +3373,7 @@ int replay_head(flyx_plan* p, flyx_seq* s, const flyx_gen_params* sample) {
                 nullptr);
     prefill_done(s->P, 0, rv.b.choice, 1, s->ring_dev, s->G, s->reply, s->st);
     copy_ring(s, false);
-    ++s->seq_no;
-    CK(cudaEventRecord(s->ev[s->seq_no % kRing], s->st));
-    s->pending.push_back({'P', 0});
+    own_entry(s, 'P', 0);
     s->update_write_hi();
     CK(cudaGetLastError());
     return 0;

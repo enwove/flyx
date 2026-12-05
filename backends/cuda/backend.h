@@ -1704,8 +1704,9 @@ struct flyx_seq {
   flyx::cuda::BusBill::OpenMaintenance open_maintenance;
   unsigned long long seq_no = 0, read_no = 0;
   // Its last round ran with other sequences' (launch_batch): that round among the model's (BatchRounds::launched; 0:
-  // its last round was its own) and its rows there, [shared_first, shared_first + shared_rows) of the round's, whose
-  // head rows the round's lead sequence holds (read_logits).
+  // the last launch that scored its head was its own, own_entry: a round alone, a prompt pass that chose a token,
+  // replay_head) and its rows there, [shared_first, shared_first + shared_rows) of the round's, whose head rows the
+  // round's lead sequence holds (read_logits).
   long shared_round = 0;
   int shared_first = 0, shared_rows = 0;
   struct PendingOp {

@@ -4,9 +4,10 @@
 // attention and MoE blocks, backends/cuda/regions/batch_rel.cpp; qwen4exp_test.cpp: hyper-connections,
 // regions/batch_hc.cpp).  The sequences of a round and their twins, which run the same rounds alone: their ring
 // entries, their rows of the head's logits and the bytes of their checkpoints compared (shared_rounds, mixed_rounds,
-// rounds_in_flight); and what the backend's report says, as a model closes, of the rounds it ran with their rows
-// together (shared_rounds_reported, shared_rounds_by_sequence, shared_rounds_graphs), and of the DSpark drafting of
-// those a test counts as it launches them (DraftTally, tally_drafts).
+// rounds_in_flight), and the head's row a sequence reads after a launch of its own that follows such rounds
+// (own_head_after_shared); and what the backend's report says, as a model closes, of the rounds it ran with their
+// rows together (shared_rounds_reported, shared_rounds_by_sequence, shared_rounds_graphs), and of the DSpark
+// drafting of those a test counts as it launches them (DraftTally, tally_drafts).
 #pragma once
 
 #include <algorithm>
@@ -136,10 +137,11 @@ inline int saved_state(const flyx_backend_api* api, flyx_seq* s, std::vector<uin
 }
 
 // A session at the end of `prompt` (passes of the load's rows at most, the last one choosing the first token by g):
-// its position and that token into *position and *next.
+// its position and that token into *position and *next.  end_state: the last pass keeps the state at its end for a
+// checkpoint, where it would keep the one at the last multiple of the passes' alignment it crosses.
 inline std::unique_ptr<Session> prompted_session(Engine* e, const std::vector<int32_t>& prompt,
                                                  const flyx_gen_params& g, const std::string& what, int* position,
-                                                 int32_t* next) {
+                                                 int32_t* next, bool end_state = false) {
   const auto* api = e->api();
   auto must = [&](bool ok, const char* at) {
     if (!ok) throw std::runtime_error(what + ": " + at + ": " + api->last_error());
@@ -152,6 +154,8 @@ inline std::unique_ptr<Session> prompted_session(Engine* e, const std::vector<in
   const int P = int(prompt.size());
   for (int done = 0; done < P;) {
     const int k = std::min(32, P - done);
+    if (end_state && done + k == P && api->prefill_snapshot)
+      must(api->prefill_snapshot(s->seq(), FLYX_PREFILL_SNAP_NONE) == 0, "prefill_snapshot");
     must(api->prefill(e->prefill_plan(), s->seq(), prompt.data() + done, k, done + k == P ? &g : nullptr) == 0,
          "prefill");
     done += k;
@@ -427,6 +431,106 @@ inline int shared_rounds(Engine* e, const std::vector<RoundMember>& members, con
   return launched;
 }
 
+// The head of a sequence's own launch after rounds it ran with others (launch_batch), on an engine that scores every
+// row (backend option head_cert=0): the sequences, each at the end of its own prompt, run `rounds` plain rounds
+// together, whose rows of the head lie in the buffers of the round's lead (the sequence at the lowest address).
+// Then each one in turn, the lead last, launches something of its own that scores its head's row 0: a prompt pass
+// of four more tokens that chooses the next one, and, in a second run of the same rounds, the head replayed at its
+// prompt's end, which a checkpoint taken there restores (the ABI's replay_head).  The row it then reads (the ABI's
+// logits) is that launch's, the bits its twin reads, which ran the same rounds alone: not a row of the round it
+// shared, which the lead's buffers still hold, and no refusal either.  Returns the rounds launched together.
+inline int own_head_after_shared(Engine* e, const std::vector<std::vector<int32_t>>& prompts, const std::string& what,
+                                 int rounds = 3) {
+  const auto* api = e->api();
+  const size_t n = prompts.size();
+  const size_t vocab = size_t(e->model().desc().vocab);
+  auto must = [&](bool ok, const char* at) {
+    if (!ok) throw std::runtime_error(what + ": " + at + ": " + api->last_error());
+  };
+  must(e->widths()[0] == 0, "the engine's first round is plain decoding");
+  flyx_plan* plain = e->round_plan(0);
+  const flyx_gen_params g = greedy_params();
+  struct Seq {
+    std::unique_ptr<Session> s;
+    int position = 0, end = 0;     // the tokens in its state, and at its prompt's end
+    int32_t next = 0, first = 0;   // its next input, and the one its prompt's end chose
+  };
+  int launched = 0, entries = 0, same_entries = 0, heads = 0, same_heads = 0, refused = 0;
+  for (const bool replay : {false, true}) {
+    if (replay && !api->replay_head) continue;
+    std::vector<Seq> alone(n), together(n);
+    std::vector<flyx_plan*> plans(n, plain);
+    std::vector<const flyx_gen_params*> gens(n, &g);
+    std::vector<flyx_seq*> seqs(n);
+    for (size_t i = 0; i < n; ++i) {
+      for (Seq* q : {&alone[i], &together[i]}) {
+        // (the last pass of a prompt whose end is replayed keeps its own end's state for the checkpoint, not the
+        // state at a multiple of the passes' alignment inside it: the head is replayed where the state is)
+        q->s = prompted_session(e, prompts[i], g, what, &q->position, &q->next, replay);
+        q->end = q->position;
+        q->first = q->next;
+        if (replay) must(api->checkpoint(q->s->seq(), 0) == q->end, "a checkpoint at the prompt's end");
+      }
+      seqs[i] = together[i].s->seq();
+    }
+    for (int r = 0; r < rounds; ++r, ++launched) {
+      std::vector<flyx_round_result> a(n), b(n);
+      for (size_t i = 0; i < n; ++i)
+        must(api->launch(plain, alone[i].s->seq(), &g) == 0 && api->read(alone[i].s->seq(), &a[i]) == 0,
+             "a round alone");
+      must(api->launch_batch(plans.data(), seqs.data(), gens.data(), int32_t(n)) == 0, "launch_batch");
+      for (size_t i = 0; i < n; ++i) must(api->read(seqs[i], &b[i]) == 0, "a round's entry");
+      for (size_t i = 0; i < n; ++i, ++entries) {
+        same_entries += same_entry(a[i], b[i]);
+        const std::pair<Seq*, const flyx_round_result*> ends[2] = {{&alone[i], &a[i]}, {&together[i], &b[i]}};
+        for (const auto& [q, res] : ends) {
+          q->position = res->position;
+          if (res->n_tokens > 0) q->next = res->tokens[res->n_tokens - 1];
+        }
+      }
+    }
+    size_t lead = 0;
+    for (size_t i = 1; i < n; ++i)
+      if (std::less<const flyx_seq*>()(seqs[i], seqs[lead])) lead = i;
+    std::vector<size_t> order;
+    for (size_t i = 0; i < n; ++i)
+      if (i != lead) order.push_back(i);
+    order.push_back(lead);
+    for (const size_t i : order) {
+      flyx_round_result chosen[2]{};
+      int k = 0;
+      for (Seq* q : {&alone[i], &together[i]}) {
+        flyx_seq* s = q->s->seq();
+        if (replay) {
+          must(api->restore(s, 0, q->first) == q->end, "the prompt's end restored");
+          must(api->replay_head(e->prefill_plan(), s, &g) == 0, "the head replayed at the prompt's end");
+        } else {
+          const int32_t more[4] = {q->next, 10 + (q->next + 7) % 200, 10 + (q->next + 31) % 200,
+                                   10 + (q->next + 53) % 200};
+          must(api->prefill(e->prefill_plan(), s, more, 4, &g) == 0, "a prompt pass after the rounds");
+        }
+        must(api->read(s, &chosen[k++]) == 0, "the token its own launch chooses");
+      }
+      std::vector<float> la(vocab), lb(vocab);
+      must(api->logits(alone[i].s->seq(), 0, la.data()) == 0, "its twin's logits");
+      const bool read = api->logits(seqs[i], 0, lb.data()) == 0;
+      ++heads;
+      refused += !read;
+      same_heads += read && same_entry(chosen[0], chosen[1]) &&
+                    std::memcmp(la.data(), lb.data(), vocab * sizeof(float)) == 0;
+    }
+  }
+  check(entries > 0 && same_entries == entries,
+        what + ": each sequence gets what it gets alone (" + std::to_string(same_entries) + " of " +
+            std::to_string(entries) + " ring entries)");
+  check(heads > 0 && same_heads == heads,
+        what + ": after a prompt pass of its own that chooses a token, and after the head's replay at its prompt's "
+               "end, a sequence reads that launch's logits, the bits of the same sequence alone (" +
+            std::to_string(same_heads) + " of " + std::to_string(heads) + ", " + std::to_string(refused) +
+            " refused)");
+  return launched;
+}
+
 // The rounds of several sequences a model ran with their rows together, by the backend's own report as its model
 // closes (verbose): 0 where it says none.
 inline long shared_rounds_reported(const std::string& log) {
@@ -643,6 +747,7 @@ using flyx::test::DraftTally;
 using flyx::test::g_draft_tally;
 using flyx::test::tally_drafts;
 using flyx::test::shared_rounds;
+using flyx::test::own_head_after_shared;
 using flyx::test::shared_rounds_reported;
 using flyx::test::shared_rounds_by_sequence;
 using flyx::test::shared_rounds_graphs;

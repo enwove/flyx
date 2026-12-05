@@ -3526,6 +3526,12 @@ void test_qwen4_shared(const std::string& dir, bool fused) {
                                {byte_prompt(16, 30, 11), plain, 0, greedy},
                                {byte_prompt(9, 50, 13), plain, 0, greedy}},
                               tag + ": three plain sequences", rounds, -1, -1, -1, true);
+    // A sequence's own launch after such rounds (a prompt pass that chooses a token, the head replayed at its
+    // prompt's end) scores its head into its own buffers again: the row it then reads.
+    together += own_head_after_shared(&e,
+                                      {byte_prompt(20, 10, 7), byte_prompt(16, 30, 11), byte_prompt(9, 50, 13),
+                                       byte_prompt(14, 70, 17)},
+                                      tag + ": four plain sequences, then each one's own launch");
     std::vector<RoundMember> eight, sixteen;
     for (int i = 0; i < 8; ++i) eight.push_back({byte_prompt(6 + 2 * i, 20 + 9 * i, 5 + 2 * i), plain, 0, greedy});
     together += shared_rounds(&e, eight, tag + ": eight plain sequences", rounds, -1, -1, -1, true);

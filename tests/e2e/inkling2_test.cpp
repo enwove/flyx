@@ -4881,6 +4881,15 @@ void test_shared_logits(const std::string& model) {
                        {seeded_prompt(16, 30, 11), plain, 0, seeded},
                        {seeded_prompt(9, 50, 13), plain, 0, greedy}},
                       "three plain sequences, every row scored (head_cert=0)", 11, -1, -1, -1, true);
+  // A sequence's own launch after such rounds scores its head into its own buffers again: a prompt pass that
+  // chooses a token, the head replayed at its prompt's end (own_head_after_shared).  Two sequences and four, through
+  // the rounds launched kernel by kernel and, with 9 rounds, those from the graph of the round's rows.
+  (void)own_head_after_shared(e.get(), {seeded_prompt(20, 10, 7), seeded_prompt(16, 30, 11)},
+                              "two plain sequences, then each one's own launch (head_cert=0)");
+  (void)own_head_after_shared(e.get(),
+                              {seeded_prompt(20, 10, 7), seeded_prompt(16, 30, 11), seeded_prompt(9, 50, 13),
+                               seeded_prompt(14, 70, 17)},
+                              "four plain sequences, then each one's own launch (head_cert=0)", 9);
 }
 
 // Shared rounds launched before the ones in flight are read (rounds_in_flight).  Plain decoding: ten sequences in
