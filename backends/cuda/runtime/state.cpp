@@ -1499,7 +1499,12 @@ int new_seq(flyx_bmodel* m, const flyx_seq_layout* layout, bool capture_only, fl
     }
   } catch (const std::exception& e) {
     s.reset();
-    return fail_exception(e, "seq_new: ");
+    // The session's page-locked memory refused (OutOfHostMemory: its arena, its pinned buffers) is FLYX_ERR_HOST_OOM:
+    // a server releases a session at rest for it, or answers a request it cannot serve now (503).  Not FLYX_ERR_OOM,
+    // which the load (its calibration's sequence) and a relayout's way back read as the device's room, keeping fewer
+    // experts on it, which asks more of the host; nor anywhere but here (fail_exception's -1 elsewhere).
+    const int rc = fail_exception(e, "seq_new: ");
+    return rc == -1 && dynamic_cast<const OutOfHostMemory*>(&e) ? FLYX_ERR_HOST_OOM : rc;
   }
   *out = s.release();
   return 0;

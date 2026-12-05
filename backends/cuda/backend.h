@@ -73,6 +73,8 @@ void* device_malloc(size_t bytes);
 cudaError_t create_stream_flags(cudaStream_t* out, unsigned flags);
 cudaError_t create_stream_priority(cudaStream_t* out, unsigned flags, int priority);
 cudaError_t create_event_flags(cudaEvent_t* out, unsigned flags);
+// cudaMemGetInfo, or the loader test's fault injection hook when compiled with FLYX_TEST_DEVICE_ALLOC.
+cudaError_t mem_get_info(size_t* free, size_t* total);
 // Mapped page-locked host memory (cudaHostAlloc, cudaHostAllocMapped), pages of the process's own registered as such
 // (cudaHostRegister, cudaHostRegisterMapped), the device's address of either (cudaHostGetDevicePointer), and whether the
 // current device reads registered pages at the host's address (cudaDevAttrCanUseHostPointerForRegisteredMem: 0 on

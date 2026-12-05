@@ -1058,9 +1058,11 @@ void check_device_failure(const char* model, EngineOptions eo, const SchedulerOp
 // the memory is back by then; refused again, that request fails saying why, and the next one runs once it is back.
 std::atomic<int> seq_in_calls{0};
 std::atomic<int> refuse_from{0}, refuse_count{0};  // seq_new_in's calls [from, from + count) refused (1-indexed)
-std::atomic<int> refuse_rc{-1};                     // what a refused call returns (FLYX_ERR_OOM: refused for memory)
+std::atomic<int> refuse_rc{-1};  // what a refused call returns (FLYX_ERR_OOM, FLYX_ERR_HOST_OOM: refused for memory)
 std::atomic<bool> refused_last{false};
+std::atomic<bool> refused_prefixed{false};  // the reason begun "seq_new: ", as CUDA's is
 constexpr const char* kSessionRefused = "the session's page-locked host memory was refused (test)";
+constexpr const char* kSessionRefusedPrefixed = "seq_new: the session's page-locked host memory was refused (test)";
 void check_refused_sessions(const char* model, EngineOptions eo, const SchedulerOptions& so) {
   std::unique_ptr<os::DynLib> lib;
   flyx_device_info device{};
@@ -1076,7 +1078,9 @@ void check_refused_sessions(const char* model, EngineOptions eo, const Scheduler
     }
     return cpu->seq_new_in(m, l, out);
   };
-  refusing.last_error = [] { return refused_last ? kSessionRefused : cpu->last_error(); };
+  refusing.last_error = [] {
+    return refused_last ? (refused_prefixed ? kSessionRefusedPrefixed : kSessionRefused) : cpu->last_error();
+  };
   flyx_test_delegate(&refusing);
   eo.backend = "test-host-kv";
   eo.speculative = false;
@@ -1133,25 +1137,35 @@ void check_refused_sessions(const char* model, EngineOptions eo, const Scheduler
     check(next->done && finished_as(*sched, "next").after == 0,
           "the memory back: the next request makes its session and runs " + next->error);
   }
-  // Refused for memory (FLYX_ERR_OOM) though the admission had room: Windows refused the v0.3.0 re-release's server a
-  // stream for every request for minutes after another program freed the memory it held, and only a restart helped.
-  // The request is one to send again (503), with the backend's reason and the restart, not "Close other apps".
-  {
-    refuse_rc = FLYX_ERR_OOM;
+  // Refused for memory though the admission had room, the device's (FLYX_ERR_OOM) or the session's page-locked host
+  // memory (FLYX_ERR_HOST_OOM, its reason begun "seq_new: " as CUDA's is): Windows refused the v0.3.0 re-release's
+  // server a stream for every request for minutes after another program freed the memory it held, and only a restart
+  // helped.  The request is one to send again (503), with the backend's reason once and the restart, not "Close other
+  // apps".
+  for (const int rc : {FLYX_ERR_OOM, FLYX_ERR_HOST_OOM}) {
+    refuse_rc = rc;
+    refused_prefixed = rc == FLYX_ERR_HOST_OOM;
+    const std::string which = rc == FLYX_ERR_OOM ? "device" : "host";
     auto sched = load(load_calls, 2);  // the load's session and the first request's
     if (!sched->ok(&err)) return check(false, err);
-    auto refused = ask(*sched, "refused_oom");
+    const std::string label = "refused_" + which, next_label = "next_" + which;
+    auto refused = ask(*sched, label.c_str());
+    size_t said = 0;
+    for (size_t at = 0; (at = refused->error.find("seq_new:", at)) != std::string::npos; ++at) ++said;
     check(!refused->done && refused->unavailable && refused->error.find("no session") != std::string::npos &&
-              refused->error.find(kSessionRefused) != std::string::npos &&
+              refused->error.find(kSessionRefused) != std::string::npos && said == 1 &&
               refused->error.find("restart flyx") != std::string::npos &&
               refused->error.find("Close other apps") == std::string::npos,
-          "a session refused for memory: 503, the backend's reason and when to restart flyx (" + refused->error + ")");
-    check(sched->device_failure().empty(), "a refusal for memory latches nothing (" + sched->device_failure() + ")");
-    auto next = ask(*sched, "next_oom");
-    check(next->done && finished_as(*sched, "next_oom").after == 0,
-          "the memory back: the next request makes its session and runs " + next->error);
+          "a session refused for memory (" + which + "): 503, the backend's reason once and when to restart flyx (" +
+              refused->error + ")");
+    check(sched->device_failure().empty(),
+          "a refusal for memory (" + which + ") latches nothing (" + sched->device_failure() + ")");
+    auto next = ask(*sched, next_label.c_str());
+    check(next->done && finished_as(*sched, next_label).after == 0,
+          "the memory back (" + which + "): the next request makes its session and runs " + next->error);
   }
   refuse_rc = -1;
+  refused_prefixed = false;
   refuse_from = refuse_count = 0;
 }
 

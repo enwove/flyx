@@ -54,8 +54,9 @@ class PrefixCache {
     int sibling = 0, share = 0;  // related resident slots, when this conversation has no continuation
     bool busy = false;
     bool pressure = false;
-    // Null from acquire because the backend refused the session's memory (Session::InitFailure::kBackendOom) with no
-    // session at rest left to release for it: the machine's state, not the request's or the server's fault.
+    // Null from acquire because the backend refused the session's memory (Session::InitFailure::kBackendOom or
+    // kHostOom) with no session at rest left to release for it: the machine's state, not the request's or the
+    // server's fault.
     bool refused_memory = false;
     // With pressure: the session's bill (device, host) and what could be had for it (free, and the sessions at rest).
     uint64_t need_device = 0, need_host = 0, room_device = 0, room_host = 0;

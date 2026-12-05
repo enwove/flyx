@@ -74,6 +74,9 @@ void* registered = nullptr;
 int device_pointer_calls = 0;
 bool device_pointer_moved = false;
 int registered_at_host_forced = -1;
+// The device's memory query (cudaMemGetInfo, gpu_memory's first call) refused the next this many times, its error left
+// as the runtime's last, as a driver's refusal leaves it.
+int mem_info_refusals = 0;
 
 void reset_resource_faults() {
   stream_calls = 0;
@@ -95,6 +98,7 @@ void reset_resource_faults() {
   device_pointer_calls = 0;
   device_pointer_moved = false;
   registered_at_host_forced = -1;
+  mem_info_refusals = 0;
 }
 
 // Whether this device reads registered pages at the host's address (cudaDevAttrCanUseHostPointerForRegisteredMem: 1 on
@@ -4270,6 +4274,21 @@ void resource_oom_and_retry() {
     }
   } guard;
 
+  // gpu_memory refused (cudaMemGetInfo: a context that refused a session's stream refused this too, #215's diagnostic
+  // run): false, its error not left as the runtime's last, where the next launch check would read it as its own.
+  {
+    size_t free = 0, total = 0;
+    require(gpu_memory(&free, &total) && total > 0 && cudaPeekAtLastError() == cudaSuccess, "the memory query");
+    mem_info_refusals = 1;
+    const bool answered = gpu_memory(&free, &total);
+    const cudaError_t left = cudaPeekAtLastError();
+    (void)cudaGetLastError();
+    require(!answered && mem_info_refusals == 0 && left == cudaSuccess,
+            (std::string("a refused memory query: not answered, no error left behind (") + cudaGetErrorName(left) +
+             ")").c_str());
+    require(gpu_memory(&free, &total) && total > 0, "the next memory query answers");
+  }
+
   // ck() classifies host pinned-memory OOM separately from device OOM so elastic loading does not offload more to RAM.
   {
     bool host_oom = false;
@@ -4434,15 +4453,16 @@ void resource_oom_and_retry() {
     require(unknown_to_cuda(registered), "the registered pages freed with the sequence");
   } else {
     const std::string why = api->last_error();
-    require(warm_mapped == -1 && host_alloc_calls == 1 && register_calls == 0 && cudaPeekAtLastError() == cudaSuccess &&
+    require(warm_mapped == FLYX_ERR_HOST_OOM && host_alloc_calls == 1 && register_calls == 0 &&
+                cudaPeekAtLastError() == cudaSuccess &&
                 why.find("not tried: the device reads registered pages at another address") != std::string::npos,
             ("an arena refused as already mapped on a device that reads registered pages elsewhere: none registered, "
              "the sequence refused saying so (" + why + ")")
                 .c_str());
   }
   require(host_alloc_left != nullptr && unknown_to_cuda(host_alloc_left), "the refused call's memory freed");
-  // Both refused for want of memory: the sequence refused (-1: host memory, not the device's), saying what was refused,
-  // with nothing left behind; the next sequence is made as before, in the driver's allocation.
+  // Both refused for want of memory: the sequence refused (FLYX_ERR_HOST_OOM: host memory, not the device's), saying
+  // what was refused, with nothing left behind; the next sequence is made as before, in the driver's allocation.
   reset_resource_faults();
   host_alloc_fail_at = 1;
   host_alloc_error = cudaErrorMemoryAllocation;
@@ -4453,7 +4473,7 @@ void resource_oom_and_retry() {
   flyx_seq* refused = reinterpret_cast<flyx_seq*>(uintptr_t(0x1));
   const int refused_rc = api->seq_new_in(m, &layout, &refused);
   const std::string refused_why = api->last_error();
-  require(refused_rc == -1 && refused == nullptr && register_calls == (reads_registered ? 1 : 0) &&
+  require(refused_rc == FLYX_ERR_HOST_OOM && refused == nullptr && register_calls == (reads_registered ? 1 : 0) &&
               cudaPeekAtLastError() == cudaSuccess &&
               refused_why.find("page-locked host memory") != std::string::npos &&
               refused_why.find("refused") != std::string::npos && unknown_to_cuda(host_alloc_left),
@@ -4491,7 +4511,7 @@ void resource_oom_and_retry() {
   refused = reinterpret_cast<flyx_seq*>(uintptr_t(0x1));
   const int moved_rc = api->seq_new_in(m, &layout, &refused);
   const std::string moved_why = api->last_error();
-  require(moved_rc == -1 && refused == nullptr && register_calls == 1 && device_pointer_calls == 1 &&
+  require(moved_rc == FLYX_ERR_HOST_OOM && refused == nullptr && register_calls == 1 && device_pointer_calls == 1 &&
               registered != nullptr && unknown_to_cuda(registered) && cudaPeekAtLastError() == cudaSuccess &&
               moved_why.find("another address") != std::string::npos,
           ("registered pages the device reads at another address: unregistered, freed, the sequence refused (" +
@@ -4616,8 +4636,9 @@ void host_arena_hosted(const char* path) {
       flyx_seq* refused = reinterpret_cast<flyx_seq*>(uintptr_t(0x1));
       const int rc = api->seq_new_in(m, &layout, &refused);
       const std::string why = api->last_error();
-      require(rc == -1 && refused == nullptr && register_calls == 0 && unknown_to_cuda(host_alloc_left) &&
-                  cudaPeekAtLastError() == cudaSuccess && why.find("another address") != std::string::npos,
+      require(rc == FLYX_ERR_HOST_OOM && refused == nullptr && register_calls == 0 &&
+                  unknown_to_cuda(host_alloc_left) && cudaPeekAtLastError() == cudaSuccess &&
+                  why.find("another address") != std::string::npos,
               (label + ": refused, saying the device reads registered pages elsewhere (" + why + ")").c_str());
       reset_resource_faults();
       const auto got = decode();
@@ -7099,6 +7120,15 @@ cudaError_t test_cuda_host_register(void* p, size_t bytes, unsigned flags) {
   const cudaError_t e = cudaHostRegister(p, bytes, flags);
   if (e == cudaSuccess) registered = p;
   return e;
+}
+
+cudaError_t test_cuda_mem_get_info(size_t* free, size_t* total) {
+  if (mem_info_refusals > 0) {
+    --mem_info_refusals;
+    leave_last_error();
+    return cudaPeekAtLastError();
+  }
+  return cudaMemGetInfo(free, total);
 }
 
 cudaError_t test_cuda_registered_at_host_address(int* yes, int device) {

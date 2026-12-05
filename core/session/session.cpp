@@ -54,9 +54,10 @@ bool Session::init(const plan::SessionPlan& requested, std::string* err, InitFai
   if (const int rc = e_->api()->seq_new_in(e_->bmodel(), &plan.layout, &seq_); rc != 0) {
     release_leases(plan.size);
     const char* detail = e_->api()->last_error();
-    const std::string seq_err = detail && *detail ? detail : "backend allocation failed";
-    if (rc == FLYX_ERR_OOM) {
-      if (failure) *failure = InitFailure::kBackendOom;
+    std::string seq_err = detail && *detail ? detail : "backend allocation failed";
+    if (seq_err.rfind("seq_new: ", 0) == 0) seq_err.erase(0, 9);  // the backend's own: said once, below
+    if (rc == FLYX_ERR_OOM || rc == FLYX_ERR_HOST_OOM) {
+      if (failure) *failure = rc == FLYX_ERR_OOM ? InitFailure::kBackendOom : InitFailure::kHostOom;
       // Which memory the device was short of when it refused: the process's page-locked memory beside its cap (at the
       // cap, the process's own pins fill it), and the device's free memory beside its floor (Windows' budget for the
       // process among it).

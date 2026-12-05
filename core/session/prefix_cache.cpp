@@ -286,7 +286,7 @@ Session* PrefixCache::acquire(const plan::SessionPlan& requested, const std::vec
       }
       cache_room(0, 0, restore());
       if (failure == Session::InitFailure::kError) return nullptr;
-      backend_oom = failure == Session::InitFailure::kBackendOom;
+      backend_oom = failure == Session::InitFailure::kBackendOom || failure == Session::InitFailure::kHostOom;
       if (!backend_oom) return wait(device, host < plan.size.host ? host : host_pg);  // concurrent reservation won
     }
 
