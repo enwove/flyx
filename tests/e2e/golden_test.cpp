@@ -4006,6 +4006,48 @@ void repeated_prompt_replay(Engine* plain, Engine* spec, const std::vector<int32
   }
 }
 
+// The head's rows of a round of several sequences (launch_batch) as each sequence reads them (the ABI's logits; on
+// CUDA an engine that scores every row, backend option head_cert=0): its own row of the round, the bits the same
+// round gives it alone, whichever sequence's buffers the backend scored the round's rows into.
+void batch_logits(Engine* e, const std::vector<std::vector<int32_t>>& prompts, size_t plan, const std::string& what) {
+  const auto* api = e->api();
+  const size_t n = prompts.size(), vocab = size_t(e->model().desc().vocab);
+  std::vector<std::unique_ptr<Session>> alone, together;
+  const std::vector<flyx_plan*> plans(n, e->round_plan(plan));
+  std::vector<flyx_seq*> seqs;
+  for (size_t i = 0; i < n; ++i) {
+    alone.push_back(std::make_unique<Session>(e));
+    together.push_back(std::make_unique<Session>(e));
+    if (!init_checked(*alone.back()) || !init_checked(*together.back())) return;
+    gen(*alone.back(), prompts[i], 1);  // at the end of its prompt, its first token the next input
+    gen(*together.back(), prompts[i], 1);
+    seqs.push_back(together.back()->seq());
+  }
+  flyx_gen_params g{};
+  g.top_p = 1.f;
+  const std::vector<const flyx_gen_params*> gens(n, &g);
+  int same = 0, total = 0;
+  bool ok = true;
+  for (int r = 0; r < 3 && ok; ++r) {
+    std::vector<std::vector<float>> la(n, std::vector<float>(vocab)), lb(n, std::vector<float>(vocab));
+    flyx_round_result entry{};
+    for (size_t i = 0; i < n; ++i)
+      ok = ok && api->launch(plans[i], alone[i]->seq(), &g) == 0 && api->read(alone[i]->seq(), &entry) == 0 &&
+           api->logits(alone[i]->seq(), 0, la[i].data()) == 0;
+    ok = ok && api->launch_batch(plans.data(), seqs.data(), gens.data(), static_cast<int32_t>(n)) == 0;
+    for (size_t i = 0; i < n; ++i) ok = ok && api->read(seqs[i], &entry) == 0;
+    if (!ok) {
+      std::printf("  %s: %s\n", what.c_str(), api->last_error());
+      break;
+    }
+    for (size_t i = 0; i < n; ++i, ++total)
+      same += api->logits(seqs[i], 0, lb[i].data()) == 0 && la[i] == lb[i];
+  }
+  check(ok && total > 0 && same == total,
+        what + ": each sequence reads its own row of the round's logits, the bits of its round alone (" +
+            std::to_string(same) + " of " + std::to_string(total) + ")");
+}
+
 int plain_only(const json& g, const std::string& model, const std::string& backend, const std::string& required) {
   auto plain = make(model, backend, false);
   auto plain8 = make(model, backend, false, "", true);
@@ -4215,9 +4257,12 @@ int plain_only(const json& g, const std::string& model, const std::string& backe
       auto twice = prompt;
       twice.insert(twice.end(), prompt.begin(), prompt.end());
       check(round < plain->widths().size(), "rounds of several sequences: a plain round");
-      if (round < plain->widths().size())
+      if (round < plain->widths().size()) {
         batch_rounds(plain.get(), {prompt, other, twice}, {round, round, round},
                      "rounds of three sequences, plain decoding");
+        auto scored = make(model, backend, false, "", false, backend == "cuda" ? "head_cert=0" : "");
+        batch_logits(scored.get(), {prompt, other, twice}, round, "rounds of three sequences, plain decoding");
+      }
     }
     // A gated delta net's tree recurrence stages 16 rows: a file with one (the tiny Qwen3.5 beside a LoRA adapter)
     // lowers no tree past them, which golden.json's checks hold.
