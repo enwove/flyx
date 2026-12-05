@@ -23,6 +23,7 @@
 #include <tuple>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -37,6 +38,7 @@
 #include "core/plan/residency_fitter.h"
 #include "core/session/prefix_cache.h"
 #include "core/session/session.h"
+#include "core/speculation/calibrate.h"
 #include "tests/common/check.h"
 
 #if defined(_WIN32)
@@ -95,6 +97,7 @@ bool g_auto_cpu_path = false;
 bool g_q8x_cpu_path = false;
 int g_cpu_path_opens = 0;
 uint64_t g_dspark_bytes = 300ull << 20;
+uint64_t g_eagle4_bytes = 0;
 uint64_t g_session_bytes = 0;
 uint32_t g_used_experts = 0, g_used_layers = 0;
 int g_open_round_rows = 0;
@@ -334,6 +337,8 @@ uint64_t g_est_oracle_per_tok = 0;
 uint64_t g_est_session_more = 0;
 // Separate per-layer weight size when both g_expert_caps and g_layer_caps are active (hybrid MoE+dense).
 uint64_t g_layer_bytes = 0;
+// Pinned bounce-ring capacity reported in offload_pinned_bytes when pageable dense layers are offloaded.
+uint64_t g_layer_bounce_bytes = 0;
 // Number of prefill hook_lower calls to fail with OOM immediately after hook_trim releases speed memory.
 int g_lower_oom_after_trim = 0;
 double g_link_rate_bytes_per_ms = 0;
@@ -360,6 +365,60 @@ uint64_t g_unestimated_fixed_bytes = 0;
 uint64_t g_est_session_capped_delta = 0;
 // Optional backend prefill row cap reported by hook_probe and enforced in hook_lower (0 = pass through backend).
 int32_t g_max_prefill_rows = 0;
+// Optional pre-open round-graph room reported by hook_estimate_load (ABI 86) and open options observed in hook_open.
+uint64_t g_est_graph_room = 0;
+uint64_t g_est_lookup_graph_bytes = 0;
+uint64_t g_seen_device_reserve = 0;
+int32_t g_seen_prefill_rows = 0;
+int32_t g_seen_lookup_plans = 0;
+uint8_t g_seen_lookup_wide_plans = 0;
+int32_t g_seen_round_fixed_width = 0;
+uint8_t g_seen_round_adaptive_off = 0;
+uint8_t g_seen_device_reserve_set = 0;
+int32_t g_seen_n_round_drafters = 0;
+int32_t g_est_same_model_nolookup_drafters = -1;
+int32_t g_est_same_model_nolookup_round_rows = -1;
+int g_est_same_model_nolookup_calls = 0;
+bool g_est_same_model_nolookup_same_desc = false;
+int g_est_plain_reclaim_calls = 0;
+int32_t g_est_plain_reclaim_round_rows = -1;
+int32_t g_est_plain_reclaim_drafters = -1;
+bool g_est_plain_reclaim_all_match = true;
+bool g_est_row_crossover_cpu_hybrid = false;
+int g_est_plain_cold_path_override = -1;
+bool g_est_plain_cold_pad_unresolved = false;
+bool g_est_all_cold_pad_unresolved = false;
+const flyx_block* g_active_open_blocks = nullptr;
+int32_t g_active_open_n_blocks = 0;
+int32_t g_active_open_round_rows = 0;
+int32_t g_max_drafted_open_round_rows = 0;
+bool g_active_open_has_drafter = false;
+bool g_active_open_lookup_on = false;
+std::vector<std::pair<int, int>> g_est_drafter_tree_counts;  // (first round_drafter block_kind, n_tree_widths)
+flyx_round_drafter_plan g_seen_round_drafters[4]{};
+// Offload drafter evaluation test hooks (ABI 86 mapped read metrics, deterministic per-round delay, adaptive tracking).
+double g_mapped_read_bytes_per_ms = 0.0;
+double g_mapped_cold_host_share = -1.0;
+double g_mapped_resident_visit_ms = 0.0;
+double g_mapped_cold_bytes_per_token = -1.0;
+double g_mapped_resident_ms_per_token = 0.0;
+int32_t g_mapped_resident_ms_valid = 0;
+struct HookPlanMeta {
+  int width = 0;
+  int drafter_kind = 0;  // 0 = plain/given, FLYX_BLOCK_DFLASH2, FLYX_BLOCK_MTP, ...
+  bool is_adaptive = false;
+  bool is_given = false;
+};
+std::vector<int> g_open_block_kinds;
+std::unordered_map<flyx_plan*, HookPlanMeta> g_plan_meta;
+bool g_allow_adaptive_mock = false;
+int g_adaptive_lowered = 0;
+int g_adaptive_freed = 0;
+std::vector<int> g_last_adaptive_checkpoints;
+bool g_size_add_gather = false;
+int g_given_non_null_drafts = 0;
+int g_given_launches = 0;  // prompt lookup rounds launched (timed at load, then drafted)
+std::function<int(int drafter_kind, int width, bool is_adaptive)> g_round_delay_us_fn;
 // Per-request plans with prefill buffers that grow with the rows (g_split_memory's workspace): bytes a row, 0: off.
 uint64_t g_split_ws_per_row = 0;
 // Optional per-row session device growth past 256 prefill rows (SWA rings/stagings; ABI 63 session_row_bytes).
@@ -413,6 +472,7 @@ int hook_estimate_load(const flyx_model_desc* desc, const flyx_open_options* opt
   }
   if (has_mtp) draft_b += g_mtp_bytes;
   if (has_ds) draft_b += g_dspark_bytes;
+  if (has_block(desc, FLYX_BLOCK_EAGLE4)) draft_b += g_eagle4_bytes;
   out->weights_bytes = g_target_bytes + draft_b;
   if (g_expert_caps && g_layer_caps && g_layer_bytes > 0) {
     int kept_e =
@@ -460,7 +520,10 @@ int hook_estimate_load(const flyx_model_desc* desc, const flyx_open_options* opt
     } else {
       out->offload_pageable_bytes = off_bytes;
       if (g_mapped_experts) out->offload_pinned_bytes = off_bytes;
+      if (g_layer_caps && !g_expert_caps && g_layer_bounce_bytes > 0 && off_bytes > 0)
+        out->offload_pinned_bytes = g_layer_bounce_bytes;
     }
+    if (g_layer_caps && !g_expert_caps) out->offload_stream_bytes = off_bytes;
     if (g_round_rows_crossover && opts && opts->round_rows >= 4 && off_bytes > 0) {
       // Simulate crossover at 4r (CPU path adds extra pageable host footprint vs 1r hybrid).
       out->offload_pageable_bytes += 64ull << 20;
@@ -471,8 +534,16 @@ int hook_estimate_load(const flyx_model_desc* desc, const flyx_open_options* opt
       out->cpu_experts = kept < 8 && o.find("expert_path=mapped") == o.npos && o.find("expert_path=hybrid") == o.npos &&
                          o.find("expert_path=exact") == o.npos;
     }
-    if (g_expert_caps && kept < g_model_experts)
-      out->cold_path = out->cpu_experts || !g_mapped_experts ? plan::kCpuPath : plan::kMapped;
+    if (g_expert_caps && kept < g_model_experts) {
+      const bool plain_desc = !has_df && !has_mtp && !has_ds && !has_block(desc, FLYX_BLOCK_EAGLE4);
+      if (plain_desc && g_est_plain_cold_path_override >= 0)
+        out->cold_path = g_est_plain_cold_path_override;
+      else if (g_est_row_crossover_cpu_hybrid)
+        out->cold_path = (opts && opts->round_rows >= 4) ? plan::kCpuPath : plan::kHybrid;
+      else
+        out->cold_path = out->cpu_experts || !g_mapped_experts ? plan::kCpuPath : plan::kMapped;
+      if (g_est_all_cold_pad_unresolved || (plain_desc && g_est_plain_cold_pad_unresolved)) out->cold_pad = 0;
+    }
     if (g_q8x_cpu_path && g_expert_caps && kept < g_model_experts) {
       out->cold_path = plan::kCpuPath;
       out->cpu_experts = 0;
@@ -507,6 +578,39 @@ int hook_estimate_load(const flyx_model_desc* desc, const flyx_open_options* opt
     out->prefill_row_bytes = g_ws_per_row;
     out->session_row_bytes = g_seq_row_bytes;
   }
+  if (!g_est_quiet && g_active_open_blocks != nullptr && desc && desc->blocks && opts) {
+    bool has_d = false;
+    for (int i = 0; i < desc->n_blocks; ++i) {
+      const int k = desc->blocks[i].kind;
+      if (k == FLYX_BLOCK_MTP || k == FLYX_BLOCK_DFLASH2 || k == FLYX_BLOCK_DSPINE || k == FLYX_BLOCK_DSPARK ||
+          k == FLYX_BLOCK_EAGLE4 || k == FLYX_BLOCK_DV) {
+        has_d = true;
+        break;
+      }
+    }
+    if (g_active_open_lookup_on && opts->lookup_plans < 0 && has_d) {
+      if (g_est_same_model_nolookup_calls == 0) {
+        g_est_same_model_nolookup_drafters = opts->n_round_drafters;
+        g_est_same_model_nolookup_round_rows = opts->round_rows;
+        g_est_same_model_nolookup_same_desc =
+            desc->blocks == g_active_open_blocks && desc->n_blocks == g_active_open_n_blocks;
+      }
+      ++g_est_same_model_nolookup_calls;
+    } else if (g_active_open_has_drafter && !has_d) {
+      if (g_est_plain_reclaim_calls == 0) {
+        g_est_plain_reclaim_round_rows = opts->round_rows;
+        g_est_plain_reclaim_drafters = opts->n_round_drafters;
+      }
+      if (opts->round_rows != 1 || opts->n_round_drafters != 0) g_est_plain_reclaim_all_match = false;
+      ++g_est_plain_reclaim_calls;
+    }
+  }
+  if (!g_est_quiet && opts && opts->n_round_drafters > 0) {
+    g_est_drafter_tree_counts.emplace_back(int(opts->round_drafters[0].block_kind),
+                                           int(opts->round_drafters[0].n_tree_widths));
+  }
+  const int32_t lk_plans = opts ? (opts->lookup_plans < 0 ? 0 : (opts->lookup_plans > 0 ? opts->lookup_plans : 3)) : 0;
+  out->graph_room_bytes = g_est_graph_room + uint64_t(lk_plans) * g_est_lookup_graph_bytes;
   out->comfort_margin_bytes = total_vram > 0 ? (1536ull << 20) : 0;
   if (g_est_ple_placement) out->ple_placement = g_est_ple_placement;
   return 0;
@@ -541,6 +645,18 @@ int hook_open(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_b
   ++g_open_calls;
   g_open_desc_swa_window = desc_max_swa_window(desc);
   g_prefill_rows = 0;
+  g_seen_device_reserve = opts ? opts->device_reserve : 0;
+  g_seen_prefill_rows = opts ? opts->prefill_rows : 0;
+  g_seen_lookup_plans = opts ? opts->lookup_plans : 0;
+  g_seen_lookup_wide_plans = opts ? opts->lookup_wide_plans : 0;
+  g_seen_round_fixed_width = opts ? opts->round_fixed_width : 0;
+  g_seen_round_adaptive_off = opts ? opts->round_adaptive_off : 0;
+  g_seen_device_reserve_set = opts ? opts->device_reserve_set : 0;
+  g_seen_n_round_drafters = opts ? opts->n_round_drafters : 0;
+  std::memset(g_seen_round_drafters, 0, sizeof(g_seen_round_drafters));
+  if (opts && opts->n_round_drafters > 0)
+    for (int i = 0; i < std::min<int>(opts->n_round_drafters, 4); ++i)
+      g_seen_round_drafters[i] = opts->round_drafters[i];
   g_used_experts = opts->gpu_experts_plus_one;
   g_used_layers = opts->gpu_layers_plus_one;
   g_open_round_rows = opts->round_rows;
@@ -666,12 +782,37 @@ int hook_open(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_b
   clean.options = "";
   const int rc = g_backend->open(desc, &clean, out);
   if (rc != 0) g_err = g_backend->last_error();
-  if (rc == 0) g_open_most = std::max(g_open_most, ++g_open_now);
+  if (rc == 0) {
+    g_open_most = std::max(g_open_most, ++g_open_now);
+    g_active_open_blocks = desc ? desc->blocks : nullptr;
+    g_active_open_n_blocks = desc ? desc->n_blocks : 0;
+    g_active_open_round_rows = opts ? opts->round_rows : 0;
+    g_active_open_has_drafter = false;
+    g_active_open_lookup_on = opts && opts->lookup_plans >= 0;
+    g_open_block_kinds.resize(size_t(desc->n_blocks));
+    for (int i = 0; i < desc->n_blocks; ++i) {
+      const int k = desc->blocks[i].kind;
+      g_open_block_kinds[size_t(i)] = k;
+      if (k == FLYX_BLOCK_MTP || k == FLYX_BLOCK_DFLASH2 || k == FLYX_BLOCK_DSPINE || k == FLYX_BLOCK_DSPARK ||
+          k == FLYX_BLOCK_EAGLE4 || k == FLYX_BLOCK_DV) {
+        g_active_open_has_drafter = true;
+      }
+    }
+    if (g_active_open_has_drafter)
+      g_max_drafted_open_round_rows = std::max(g_max_drafted_open_round_rows, g_active_open_round_rows);
+  }
   return rc;
 }
 
 void hook_close(flyx_bmodel* m) {
   if (m) --g_open_now;
+  if (g_open_now == 0) {
+    g_active_open_blocks = nullptr;
+    g_active_open_n_blocks = 0;
+    g_active_open_round_rows = 0;
+    g_active_open_has_drafter = false;
+    g_active_open_lookup_on = false;
+  }
   if (m) g_open_pins = 0;
   if (m && ++g_closes == g_shrink_at_close) g_free_vram -= std::min(g_free_vram, g_shrink_bytes);
   g_backend->close(m);
@@ -746,14 +887,45 @@ int hook_lower(flyx_bmodel* m, const flyx_program* p, flyx_plan** out) {
     g_err = "prefill allocation refused";
     return FLYX_ERR_OOM;
   }
-  const int rc = g_backend->lower(m, p, out);
-  if (rc) g_err = g_backend->last_error();
+  const bool adaptive_req = p->phase == FLYX_PHASE_ROUND && p->n_checkpoints > 0;
+  flyx_program stripped = *p;
+  const flyx_program* fwd = p;
+  if (adaptive_req && g_allow_adaptive_mock) {
+    stripped.n_checkpoints = 0;
+    stripped.checkpoints = nullptr;
+    fwd = &stripped;
+  }
+  const int rc = g_backend->lower(m, fwd, out);
+  if (rc) {
+    g_err = g_backend->last_error();
+  } else if (out && *out && p->phase == FLYX_PHASE_ROUND) {
+    HookPlanMeta meta;
+    meta.width = p->width;
+    meta.is_adaptive = adaptive_req;
+    for (int i = 0; i < p->n_nodes; ++i) {
+      if (p->nodes[i].kind == FLYX_NODE_GIVEN) meta.is_given = true;
+      if (p->nodes[i].kind == FLYX_NODE_DRAFT && p->nodes[i].block >= 0 &&
+          size_t(p->nodes[i].block) < g_open_block_kinds.size()) {
+        meta.drafter_kind = g_open_block_kinds[size_t(p->nodes[i].block)];
+        break;
+      }
+    }
+    g_plan_meta[*out] = meta;
+    if (adaptive_req) {
+      ++g_adaptive_lowered;
+      g_last_adaptive_checkpoints.assign(p->checkpoints, p->checkpoints + p->n_checkpoints);
+    }
+  }
   if (!rc && g_wide_session_host_bytes && p->phase == FLYX_PHASE_PREFILL && !p->temporary)
     g_session_prefill_plans.emplace(*out, g_session_prefill_rows.insert(p->max_rows));
   return rc;
 }
 
 void hook_plan_free(flyx_plan* p) {
+  if (auto it = g_plan_meta.find(p); it != g_plan_meta.end()) {
+    if (it->second.is_adaptive) ++g_adaptive_freed;
+    g_plan_meta.erase(it);
+  }
   if (const auto it = g_session_prefill_plans.find(p); it != g_session_prefill_plans.end()) {
     g_session_prefill_rows.erase(it->second);
     g_session_prefill_plans.erase(it);
@@ -765,6 +937,31 @@ void hook_plan_free(flyx_plan* p) {
   g_backend->plan_free(p);
 }
 
+int hook_round_launch(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
+  if (g_lose_context_at_launch > 0 && ++g_launches == g_lose_context_at_launch) g_context_lost = true;
+  HookPlanMeta meta;
+  if (auto it = g_plan_meta.find(p); it != g_plan_meta.end()) meta = it->second;
+  if (meta.is_given && g && g->drafts && g->n_drafts > 0) ++g_given_non_null_drafts;
+  if (meta.is_given) ++g_given_launches;
+  if (g_round_delay_us_fn) {
+    const int delay_us = g_round_delay_us_fn(meta.drafter_kind, meta.width, meta.is_adaptive);
+    if (g_fake_clock.load(std::memory_order_acquire)) {
+      advance_fake_clock(std::max(0.05, double(delay_us) / 1000.0));
+    } else if (delay_us > 0) {
+      const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(delay_us);
+      while (std::chrono::steady_clock::now() < until) {
+      }
+    }
+  } else if (g_fake_clock.load(std::memory_order_acquire)) {
+    advance_fake_clock(0.1);
+  }
+  const int rc = g_backend->launch(p, s, g);
+  if (rc) g_err = g_backend->last_error();
+  return rc;
+}
+
+int g_null_model_size_calls = 0;
+
 int32_t hook_cold_routes(flyx_bmodel*, int32_t rows, double* out, int32_t count) {
   g_widest_routes = std::max(g_widest_routes, int(rows));
   for (int i = 0; i < count; ++i)
@@ -773,6 +970,11 @@ int32_t hook_cold_routes(flyx_bmodel*, int32_t rows, double* out, int32_t count)
 }
 
 int hook_size(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out) {
+  if (!m) {
+    ++g_null_model_size_calls;
+    g_err = "null backend model handle passed to seq_size";
+    return -1;
+  }
   if (g_refusal == Refusal::size && (g_size_max_rows > 0 ? g_prefill_rows > g_size_max_rows : g_open_calls == 1)) {
     g_err = "round graph scratch allocation refused";
     return FLYX_ERR_OOM;
@@ -799,6 +1001,14 @@ int hook_size(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out)
     if (g_seq_row_bytes && g_ws_rows > 256) out->device += uint64_t(g_ws_rows - 256) * g_seq_row_bytes;
   }
   if (!rc && g_session_bytes) out->device = g_session_bytes;
+  if (!rc && g_size_add_gather && g_est_gather_row > 0) {
+    int planned_rows = 0;
+    for (const auto& [_, pm] : g_plan_meta) {
+      const int r = pm.width + 1;
+      if (r >= 1 && r <= FLYX_MAX_ROWS && r > planned_rows) planned_rows = r;
+    }
+    out->device += uint64_t(planned_rows) * g_est_gather_row;
+  }
   if (!rc && g_extra_fn) {
     const uint32_t used = g_layer_caps ? g_used_layers : g_used_experts;
     const int kept = used ? std::min(int(used - 1), g_model_experts) : g_model_experts;
@@ -888,6 +1098,12 @@ int hook_memory(flyx_bmodel* m, flyx_memory_info* out) {
     out->workspace = g_ws_fixed + uint64_t(g_ws_rows) * g_ws_per_row + (g_ws_rows > 256 ? g_widen_extra_ws : 0);
     out->free = g_free_vram - std::min(g_free_vram, out->weights + out->workspace + g_scratch_live + g_seq_alloc_live);
     out->reserve_floor = g_reserve_floor;
+    out->mapped_read_bytes_per_ms = g_mapped_read_bytes_per_ms;
+    out->mapped_cold_host_share = g_mapped_cold_host_share;
+    out->mapped_resident_visit_ms = g_mapped_resident_visit_ms;
+    out->mapped_cold_bytes_per_token = g_mapped_cold_bytes_per_token;
+    out->mapped_resident_ms_per_token = g_mapped_resident_ms_per_token;
+    out->mapped_resident_ms_valid = g_mapped_resident_ms_valid;
     if (g_report_process) out->process = out->weights + out->workspace + g_scratch_live + g_seq_alloc_live;
     return 0;
   }
@@ -903,6 +1119,12 @@ int hook_memory(flyx_bmodel* m, flyx_memory_info* out) {
     out->workspace = (g_split_ws_per_row ? uint64_t(ws_rows) * g_split_ws_per_row : 512ull << 20) + g_temp_live_bytes;
     out->free = g_free_vram - std::min(g_free_vram, out->weights + out->workspace);
     out->reserve_floor = g_reserve_floor;
+    out->mapped_read_bytes_per_ms = g_mapped_read_bytes_per_ms;
+    out->mapped_cold_host_share = g_mapped_cold_host_share;
+    out->mapped_resident_visit_ms = g_mapped_resident_visit_ms;
+    out->mapped_cold_bytes_per_token = g_mapped_cold_bytes_per_token;
+    out->mapped_resident_ms_per_token = g_mapped_resident_ms_per_token;
+    out->mapped_resident_ms_valid = g_mapped_resident_ms_valid;
     return 0;
   }
   if (g_session_bytes) {
@@ -914,9 +1136,27 @@ int hook_memory(flyx_bmodel* m, flyx_memory_info* out) {
     // As a device reports it: no free memory past what it holds (an open past it wrapped around to the overflow
     // error, not the VRAM shortfall).
     out->free = g_free_vram - std::min(g_free_vram, out->weights + out->workspace);
+    out->mapped_read_bytes_per_ms = g_mapped_read_bytes_per_ms;
+    out->mapped_cold_host_share = g_mapped_cold_host_share;
+    out->mapped_resident_visit_ms = g_mapped_resident_visit_ms;
+    out->mapped_cold_bytes_per_token = g_mapped_cold_bytes_per_token;
+    out->mapped_resident_ms_per_token = g_mapped_resident_ms_per_token;
+    out->mapped_resident_ms_valid = g_mapped_resident_ms_valid;
     return 0;
   }
-  if (!g_custom_memory) return g_backend->memory(m, out);
+  if (!g_custom_memory) {
+    const int rc = g_backend->memory(m, out);
+    if (rc == 0) {
+      if (g_mapped_read_bytes_per_ms > 0.0) out->mapped_read_bytes_per_ms = g_mapped_read_bytes_per_ms;
+      if (g_mapped_cold_host_share >= 0.0) out->mapped_cold_host_share = g_mapped_cold_host_share;
+      if (g_mapped_resident_visit_ms > 0.0) out->mapped_resident_visit_ms = g_mapped_resident_visit_ms;
+      if (g_mapped_cold_bytes_per_token >= 0.0) out->mapped_cold_bytes_per_token = g_mapped_cold_bytes_per_token;
+      if (g_mapped_resident_ms_per_token > 0.0 || g_mapped_resident_ms_valid)
+        out->mapped_resident_ms_per_token = g_mapped_resident_ms_per_token;
+      if (g_mapped_resident_ms_valid) out->mapped_resident_ms_valid = g_mapped_resident_ms_valid;
+    }
+    return rc;
+  }
   *out = {};
   const uint64_t drafters = (g_opened_dflash ? g_mem_dflash : 0) + (g_opened_mtp ? g_mem_mtp : 0);
   out->total = g_total_vram;
@@ -924,6 +1164,12 @@ int hook_memory(flyx_bmodel* m, flyx_memory_info* out) {
   out->weights = g_mem_weights + drafters;
   out->workspace = g_mem_workspace;
   out->reserve_floor = g_reserve_floor;
+  out->mapped_read_bytes_per_ms = g_mapped_read_bytes_per_ms;
+  out->mapped_cold_host_share = g_mapped_cold_host_share;
+  out->mapped_resident_visit_ms = g_mapped_resident_visit_ms;
+  out->mapped_cold_bytes_per_token = g_mapped_cold_bytes_per_token;
+  out->mapped_resident_ms_per_token = g_mapped_resident_ms_per_token;
+  out->mapped_resident_ms_valid = g_mapped_resident_ms_valid;
   return 0;
 }
 
@@ -1145,11 +1391,6 @@ int hook_read(flyx_seq* s, flyx_round_result* out) {
 
 const char* hook_last_error() { return g_err.c_str(); }
 
-int hook_launch(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
-  if (g_lose_context_at_launch > 0 && ++g_launches == g_lose_context_at_launch) g_context_lost = true;
-  return g_backend->launch(p, s, g);
-}
-
 // Sequences that take no snapshot of the state, the next this many (as a layout adding or dropping a copy takes none
 // of another's; the layout the snapshot came from takes it).
 int g_refuse_snapshots = 0;
@@ -1243,6 +1484,7 @@ void reset_hooks() {
   g_mapped_experts = g_cpu_experts = g_auto_cpu_path = g_q8x_cpu_path = false;
   g_cpu_path_opens = 0;
   g_dspark_bytes = 300ull << 20;
+  g_eagle4_bytes = 0;
   g_allocator_experts = -1;
   g_allocator_experts_plain = -1;
   g_refused_experts.clear();
@@ -1275,6 +1517,7 @@ void reset_hooks() {
   g_est_oracle_per_tok = 0;
   g_est_session_more = 0;
   g_layer_bytes = 0;
+  g_layer_bounce_bytes = 0;
   g_lower_oom_after_trim = 0;
   g_keep_prefill_buffers = false;
   g_floor_follows_weights = false;
@@ -1302,6 +1545,52 @@ void reset_hooks() {
   g_unestimated_fixed_bytes = 0;
   g_est_session_capped_delta = 0;
   g_max_prefill_rows = 0;
+  g_est_graph_room = 0;
+  g_est_lookup_graph_bytes = 0;
+  g_seen_device_reserve = 0;
+  g_seen_prefill_rows = 0;
+  g_seen_lookup_plans = 0;
+  g_seen_lookup_wide_plans = 0;
+  g_seen_round_fixed_width = 0;
+  g_seen_round_adaptive_off = 0;
+  g_seen_device_reserve_set = 0;
+  g_seen_n_round_drafters = 0;
+  g_est_same_model_nolookup_drafters = -1;
+  g_est_same_model_nolookup_round_rows = -1;
+  g_est_same_model_nolookup_calls = 0;
+  g_est_same_model_nolookup_same_desc = false;
+  g_est_plain_reclaim_calls = 0;
+  g_est_plain_reclaim_round_rows = -1;
+  g_est_plain_reclaim_drafters = -1;
+  g_est_plain_reclaim_all_match = true;
+  g_est_row_crossover_cpu_hybrid = false;
+  g_est_plain_cold_path_override = -1;
+  g_est_plain_cold_pad_unresolved = false;
+  g_est_all_cold_pad_unresolved = false;
+  g_active_open_blocks = nullptr;
+  g_active_open_n_blocks = 0;
+  g_active_open_round_rows = 0;
+  g_max_drafted_open_round_rows = 0;
+  g_active_open_has_drafter = false;
+  g_active_open_lookup_on = false;
+  g_est_drafter_tree_counts.clear();
+  std::memset(g_seen_round_drafters, 0, sizeof(g_seen_round_drafters));
+  g_mapped_read_bytes_per_ms = 0.0;
+  g_mapped_cold_host_share = -1.0;
+  g_mapped_resident_visit_ms = 0.0;
+  g_mapped_cold_bytes_per_token = -1.0;
+  g_mapped_resident_ms_per_token = 0.0;
+  g_mapped_resident_ms_valid = 0;
+  g_open_block_kinds.clear();
+  g_plan_meta.clear();
+  g_allow_adaptive_mock = false;
+  g_adaptive_lowered = 0;
+  g_adaptive_freed = 0;
+  g_last_adaptive_checkpoints.clear();
+  g_size_add_gather = false;
+  g_given_non_null_drafts = 0;
+  g_given_launches = 0;
+  g_round_delay_us_fn = nullptr;
   g_seq_row_bytes = 0;
   g_target_options.clear();
   g_kv_row_bytes = 0;
@@ -1456,6 +1745,7 @@ void pass_widths(const std::string& model, flyx_backend_api* delegated) {
     EngineOptions eo = setup(4096);
     eo.speculative = true;
     eo.lookup = true;
+    eo.lookup_given = true;
     g_est_session_less = 64ull << 20;
     g_est_gather_row = 4ull << 20;
     Engine e;
@@ -2721,13 +3011,15 @@ void qsa_default_mtp(const std::string& model) {
             std::string("default MTP (") + name + "): plain decoding holds six experts: " + err);
     }
     // Where the drafter goes, the load is the one without it: prompt lookup's, whose gathers take room too.
-    int lookup_split = -1;
+    int lookup_split = -1, lookup_given = 0;
     {
       EngineOptions none = eo;
       none.drafter = "none";
       none.speculative = none.lookup = true;
       Engine lookup;
+      g_given_launches = 0;
       if (lookup.load(model, none, &err)) lookup_split = int(g_used_experts) - 1;
+      lookup_given = g_given_launches;
       check(lookup_split > 0 && tokens(lookup) == want,
             std::string("default MTP (") + name + "): prompt lookup alone at " + std::to_string(lookup_split) +
                 " experts: " + err);
@@ -2739,8 +3031,9 @@ void qsa_default_mtp(const std::string& model) {
     eo.speculative = true;
     eo.lookup = true;
     Engine drafted;
+    g_given_launches = 0;
     const bool loaded = drafted.load(model, eo, &err);
-    const int split = int(g_used_experts) - 1;
+    const int split = int(g_used_experts) - 1, drafted_given = g_given_launches;
     bool skipped = false, any_drafter_adj = false;
     for (const LoadAdjustment& a : drafted.load_adjustments()) {
       any_drafter_adj |= a.kind == "drafter";
@@ -2760,6 +3053,12 @@ void qsa_default_mtp(const std::string& model) {
       check(loaded && drafter == "mtp" && !any_drafter_adj && actual == want &&
                 split < (scenario == Case::kept ? plain_split : 5),
             what + " - kept, fewer experts on the GPU");
+    // Kept, neither it nor prompt lookup beside it is evaluated at load: its lookup rounds are timed once each, not
+    // the offload evaluation's kOffloadTimingReps that prompt lookup alone takes at its offloaded split.
+    if (scenario == Case::kept)
+      check(drafted_given > 0 && drafted_given * spec::kOffloadTimingReps <= lookup_given,
+            what + " - its lookup rounds timed without the offload evaluation (" + std::to_string(drafted_given) +
+                " launches against prompt lookup alone's " + std::to_string(lookup_given) + ")");
     g_extra_fn = nullptr;
     g_refused_experts.clear();
   }
@@ -6566,6 +6865,897 @@ void request_admission(const std::string& model, flyx_backend_api* delegated) {
   }
 }
 
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__)
+__attribute__((noinline))
+#endif
+void test_moe_offload_reclaim_m3(const std::string& packed_moe_df, const std::string& packed_moe_ds,
+                                 const std::vector<int32_t>& plain_ref, flyx_backend_api* delegated) {
+  static int s_path = 3;
+  static int s_hybrid_mode = 0;
+  static int s_rounds = 1;
+  static double s_cpu_dot_bps = 0.0;
+  static double s_hybrid_dot_bps = 0.0;
+  static bool s_use_routes = false;
+  auto* orig_pf = delegated->plan_facts;
+  auto* orig_routes = delegated->expert_cold_routes;
+  auto* orig_link = delegated->link_rate;
+  delegated->link_rate = hook_link_rate;
+  delegated->plan_facts = [](flyx_bmodel*, flyx_plan_facts* out) -> int {
+    if (!out) return -1;
+    *out = {};
+    out->path = s_path;
+    out->hybrid_mode = s_hybrid_mode;
+    out->rounds = s_rounds;
+    out->cpu_gpu_order = 1;
+    out->cpu_dot[1] = s_cpu_dot_bps;
+    if (s_rounds >= 0 && s_rounds < 3) out->hybrid_dot[s_rounds] = s_hybrid_dot_bps;
+    return 0;
+  };
+  delegated->expert_cold_routes = [](flyx_bmodel*, int rows, double* out, int n) -> int {
+    if (!s_use_routes || rows != 1 || !out || n < 5) return 0;
+    out[0] = 4.0;
+    out[1] = 3.0;
+    out[2] = 2.0;
+    out[3] = 1.0;
+    out[4] = 0.0;
+    return 5;
+  };
+  auto run_m3 = [&](int path, int hybrid_mode, int rounds, double cpu_dot_bps, double hybrid_dot_bps,
+                    double mapped_bpms, double dma_bpms, bool use_routes, bool want_drop, const char* label) {
+    reset_hooks();
+    delegated->set_expert_residency = nullptr;
+    s_path = path;
+    s_hybrid_mode = hybrid_mode;
+    s_rounds = rounds;
+    s_cpu_dot_bps = cpu_dot_bps;
+    s_hybrid_dot_bps = hybrid_dot_bps;
+    s_use_routes = use_routes;
+    g_total_vram = 16ull << 30;
+    g_expert_caps = true;
+    g_mapped_experts = true;
+    g_model_experts = 4;
+    g_target_bytes = 2ull << 30;
+    g_expert_bytes = 128ull << 20;
+    g_dflash_bytes = 256ull << 20;
+    g_dflash_savings = 0;
+    g_session_bytes = 256ull << 20;
+    g_ws_per_row = 128ull << 10;
+    g_est_runtime = true;
+    g_mapped_read_bytes_per_ms = mapped_bpms;
+    g_link_rate_bytes_per_ms = dma_bpms;
+    g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes + 4 * g_expert_bytes +
+                  g_session_bytes + 256 * g_ws_per_row + (64ull << 20);
+    g_round_delay_us_fn = [](int dk, int w, bool) { return (dk == 0 && w == 0) ? 20000 : 15000; };
+    EngineOptions eo;
+    eo.backend = "test-host-kv";
+    eo.max_ctx = 4096;
+    eo.prefill_chunk = 256;
+    eo.kv_method = "exact";
+    eo.kv_ram = int64_t(4ull << 30);
+    eo.speculative = true;
+    eo.lookup = false;
+    eo.plan_switch = "off";
+    Engine e;
+    std::string err;
+    const bool loaded = e.load(packed_moe_df, eo, &err);
+    const int kept = g_used_experts ? int(g_used_experts) - 1 : g_model_experts;
+    const bool dropped = std::string_view(e.drafter()) == "none";
+    const int want_kept = want_drop ? 4 : 2;
+    check(loaded && dropped == want_drop && kept == want_kept && tokens(e) == plain_ref,
+          std::string("m3 ") + label + " (drafter=" + std::string(e.drafter()) + ", kept=" + std::to_string(kept) +
+              "): " + err);
+  };
+  auto* orig_bytes = delegated->expert_cold_bytes;
+  // (a) Fast PCIe DMA (20 GB/s) + slow CPU cold dots (1e6 B/s = 1e3 B/ms): prices CPU dots, drops 15 ms drafter.
+  //     Uses expert_cold_routes with expert_cold_bytes == nullptr (CPU archive path).
+  delegated->expert_cold_bytes = nullptr;
+  run_m3(/*path=*/3, /*hybrid_mode=*/0, /*rounds=*/1, /*cpu_dot_bps=*/1e6, /*hybrid_dot_bps=*/0.0,
+         /*mapped_bpms=*/0.0, /*dma_bpms=*/20e6, /*use_routes=*/true, /*want_drop=*/true,
+         "cpu cold path slow cpu_dot vs fast dma");
+  // (b) Slow PCIe DMA (1e3 B/ms) + fast CPU cold dots (1e15 B/s): prices CPU dots, keeps 15 ms drafter.
+  run_m3(/*path=*/3, /*hybrid_mode=*/0, /*rounds=*/1, /*cpu_dot_bps=*/1e15, /*hybrid_dot_bps=*/0.0,
+         /*mapped_bpms=*/0.0, /*dma_bpms=*/1e3, /*use_routes=*/true, /*want_drop=*/false,
+         "cpu cold path fast cpu_dot vs slow dma");
+  // (c) CPU cold path with unmeasured cpu_dot + slow DMA: abstains instead of substituting DMA, keeps drafter.
+  run_m3(/*path=*/3, /*hybrid_mode=*/0, /*rounds=*/1, /*cpu_dot_bps=*/0.0, /*hybrid_dot_bps=*/0.0,
+         /*mapped_bpms=*/0.0, /*dma_bpms=*/1e3, /*use_routes=*/true, /*want_drop=*/false,
+         "cpu cold path unmeasured cpu_dot abstains");
+  // Provide a real per-bucket cold-bytes curve for hybrid rate checks (d)-(i) so they test rate math, not null-callback
+  // withholding (tested explicitly in (l) below).
+  delegated->expert_cold_bytes = [](flyx_bmodel*, int32_t /*target_only*/, flyx_cold_bytes_point* out, int n) -> int {
+    if (!out || n < 5) return 0;
+    for (int i = 0; i < 5; ++i) {
+      const double rem = double(4 - i) / 4.0;
+      const double tot = 60000.0 * rem;
+      if (s_path == 2 && s_hybrid_mode == 2) {
+        out[i] = {tot, 0.0, 0.0, 0.0, tot};
+      } else if (s_path == 2 && s_hybrid_mode == 1) {
+        out[i] = {tot, 0.0, 40000.0 * rem, 20000.0 * rem, 0.0};
+      } else {
+        out[i] = {tot, tot, 0.0, 0.0, 0.0};
+      }
+    }
+    return 5;
+  };
+  // (d) Hybrid path with unmeasured mapped_rate and hybrid_dot + slow DMA: abstains, keeps drafter.
+  run_m3(/*path=*/2, /*hybrid_mode=*/1, /*rounds=*/1, /*cpu_dot_bps=*/0.0, /*hybrid_dot_bps=*/0.0,
+         /*mapped_bpms=*/0.0, /*dma_bpms=*/1e3, /*use_routes=*/false, /*want_drop=*/false,
+         "hybrid path unmeasured rates abstains");
+  // (e) Hybrid mode 1 (gate|up only): arbitrarily fast hybrid_dot + cpu_dot cannot eliminate slow mapped down read.
+  run_m3(/*path=*/2, /*hybrid_mode=*/1, /*rounds=*/1, /*cpu_dot_bps=*/1e15, /*hybrid_dot_bps=*/1e15,
+         /*mapped_bpms=*/1e3, /*dma_bpms=*/20e6, /*use_routes=*/false, /*want_drop=*/true,
+         "hybrid mode 1 fast cpu cannot eliminate slow mapped down");
+  // (f) Hybrid mode 2 (whole pairs): fast hybrid_dot overlaps down too, so reclaim saves ~0 ms and keeps drafter.
+  run_m3(/*path=*/2, /*hybrid_mode=*/2, /*rounds=*/2, /*cpu_dot_bps=*/1e6, /*hybrid_dot_bps=*/1e15,
+         /*mapped_bpms=*/1e3, /*dma_bpms=*/20e6, /*use_routes=*/false, /*want_drop=*/false,
+         "hybrid mode 2 fast hybrid_dot overlaps whole pairs");
+  // (g) Hybrid mode 1 uses hybrid_dot (slow) rather than cpu_dot (fast): drops 15 ms drafter.
+  run_m3(/*path=*/2, /*hybrid_mode=*/1, /*rounds=*/2, /*cpu_dot_bps=*/1e15, /*hybrid_dot_bps=*/1e6,
+         /*mapped_bpms=*/1e3, /*dma_bpms=*/20e6, /*use_routes=*/false, /*want_drop=*/true,
+         "hybrid mode 1 prices hybrid_dot not cpu_dot");
+  // (h) Hybrid mode 1 with unmeasured hybrid_dot + slow mapped_rate: withholds estimate instead of using mapped alone.
+  run_m3(/*path=*/2, /*hybrid_mode=*/1, /*rounds=*/1, /*cpu_dot_bps=*/0.0, /*hybrid_dot_bps=*/0.0,
+         /*mapped_bpms=*/1e3, /*dma_bpms=*/20e6, /*use_routes=*/false, /*want_drop=*/false,
+         "hybrid mode 1 missing hybrid_dot withholds");
+  // (i) Hybrid mode 1 with both fast mapped_rate and fast hybrid_dot: tiny reclaim savings, keeps drafter.
+  run_m3(/*path=*/2, /*hybrid_mode=*/1, /*rounds=*/1, /*cpu_dot_bps=*/1e6, /*hybrid_dot_bps=*/1e15,
+         /*mapped_bpms=*/1e9, /*dma_bpms=*/1e3, /*use_routes=*/false, /*want_drop=*/false,
+         "hybrid mode 1 fast mapped and fast hybrid_dot keeps drafter");
+
+  // (j) H3 page plateau: mapped path with slow reads, but expert_cold_bytes shows zero byte delta between
+  //     resident cap 2 and reclaimed cap 4 -> zero latency credit -> keeps winning 15 ms drafter.
+  static bool s_plateau = false;
+  delegated->expert_cold_bytes = [](flyx_bmodel*, int32_t /*target_only*/, flyx_cold_bytes_point* out, int n) -> int {
+    if (!out || n < 5) return 0;
+    if (s_plateau) {
+      for (int i = 0; i < 5; ++i) out[i] = {40000.0, 40000.0, 0.0, 0.0, 0.0};
+    } else {
+      out[0] = {40000.0, 40000.0, 0.0, 0.0, 0.0};
+      out[1] = {40000.0, 40000.0, 0.0, 0.0, 0.0};
+      out[2] = {40000.0, 40000.0, 0.0, 0.0, 0.0};
+      out[3] = {20000.0, 20000.0, 0.0, 0.0, 0.0};
+      out[4] = {0.0, 0.0, 0.0, 0.0, 0.0};
+    }
+    return 5;
+  };
+  s_plateau = true;
+  run_m3(/*path=*/1, /*hybrid_mode=*/0, /*rounds=*/1, /*cpu_dot_bps=*/0.0, /*hybrid_dot_bps=*/0.0,
+         /*mapped_bpms=*/1e3, /*dma_bpms=*/20e6, /*use_routes=*/false, /*want_drop=*/false,
+         "mapped page plateau gives zero credit and keeps drafter");
+  // (k) H3 page boundary: same slow mapped reads, expert_cold_bytes drops from 40000 B at cap 2 to 0 B at cap 4 ->
+  //     reclaim saves 40 ms (> 5 ms drafter gain) -> drops drafter.
+  s_plateau = false;
+  run_m3(/*path=*/1, /*hybrid_mode=*/0, /*rounds=*/1, /*cpu_dot_bps=*/0.0, /*hybrid_dot_bps=*/0.0,
+         /*mapped_bpms=*/1e3, /*dma_bpms=*/20e6, /*use_routes=*/false, /*want_drop=*/true,
+         "mapped page boundary credits cold-byte drop and drops drafter");
+  // (l) Unpriced mapped/hybrid curve: null callback, empty (0), or short (< cand_exp + 1) expert_cold_bytes must
+  //     withhold mapped/hybrid credit instead of falling back to ideal per-expert linear stepping across page plateaus.
+  delegated->expert_cold_bytes = nullptr;
+  run_m3(/*path=*/1, /*hybrid_mode=*/0, /*rounds=*/1, /*cpu_dot_bps=*/0.0, /*hybrid_dot_bps=*/0.0,
+         /*mapped_bpms=*/1e3, /*dma_bpms=*/20e6, /*use_routes=*/false, /*want_drop=*/false,
+         "null expert_cold_bytes callback on mapped path withholds credit instead of linear fallback");
+  run_m3(/*path=*/2, /*hybrid_mode=*/1, /*rounds=*/1, /*cpu_dot_bps=*/1e15, /*hybrid_dot_bps=*/1e15,
+         /*mapped_bpms=*/1e3, /*dma_bpms=*/20e6, /*use_routes=*/false, /*want_drop=*/false,
+         "null expert_cold_bytes callback on hybrid path withholds credit instead of linear fallback");
+  delegated->expert_cold_bytes = [](flyx_bmodel*, int32_t, flyx_cold_bytes_point*, int) -> int { return 0; };
+  run_m3(/*path=*/1, /*hybrid_mode=*/0, /*rounds=*/1, /*cpu_dot_bps=*/0.0, /*hybrid_dot_bps=*/0.0,
+         /*mapped_bpms=*/1e3, /*dma_bpms=*/20e6, /*use_routes=*/false, /*want_drop=*/false,
+         "empty mapped cold curve withholds credit instead of linear fallback");
+  delegated->expert_cold_bytes = [](flyx_bmodel*, int32_t, flyx_cold_bytes_point* out, int n) -> int {
+    if (!out || n < 3) return 0;
+    out[0] = out[1] = out[2] = {40000.0, 40000.0, 0.0, 0.0, 0.0};
+    return 3;  // covers resident cap 2 but stops short of cand cap 4
+  };
+  run_m3(/*path=*/1, /*hybrid_mode=*/0, /*rounds=*/1, /*cpu_dot_bps=*/0.0, /*hybrid_dot_bps=*/0.0,
+         /*mapped_bpms=*/1e3, /*dma_bpms=*/20e6, /*use_routes=*/false, /*want_drop=*/false,
+         "short mapped cold curve missing cand endpoint withholds credit");
+  // (m) M2 target_only split for plain-target reopen: drafted split (target_only=0) is flat at 40000 B across
+  //     caps 0..4, while target-only split (target_only=1) drops to 0 B at cap 4 -> core must query target_only=1
+  //     for the plain-target candidate, credit the 40 ms de-concentration drop, and drop the drafter.
+  static int s_seen_target_only_0 = 0;
+  static int s_seen_target_only_1 = 0;
+  s_seen_target_only_0 = 0;
+  s_seen_target_only_1 = 0;
+  delegated->expert_cold_bytes = [](flyx_bmodel*, int32_t target_only, flyx_cold_bytes_point* out, int n) -> int {
+    if (!out || n < 5) return 0;
+    if (target_only != 0) {
+      ++s_seen_target_only_1;
+      for (int i = 0; i < 5; ++i) out[i] = {0.0, 0.0, 0.0, 0.0, 0.0};
+    } else {
+      ++s_seen_target_only_0;
+      for (int i = 0; i < 5; ++i) out[i] = {40000.0, 40000.0, 0.0, 0.0, 0.0};
+    }
+    return 5;
+  };
+  run_m3(/*path=*/1, /*hybrid_mode=*/0, /*rounds=*/1, /*cpu_dot_bps=*/0.0, /*hybrid_dot_bps=*/0.0,
+         /*mapped_bpms=*/1e3, /*dma_bpms=*/20e6, /*use_routes=*/false, /*want_drop=*/true,
+         "M2 plain-reopen candidate queries target_only=1 curve and credits de-concentration");
+  check(s_seen_target_only_0 > 0 && s_seen_target_only_1 > 0,
+        "M2 core queried both target_only=0 (current) and target_only=1 (plain reopen)");
+
+  // (n) M5 down-only promotion in gate|up-only hybrid: fast CPU hides gate|up (par ~ 0), so promoting 12000 B of
+  //     mapped down alone saves the full 12000 / 1e3 = 12 ms (> 5 ms drafter gain), NOT 12000 / (3e3) = 4 ms -> drops.
+  static flyx_cold_bytes_point s_m5_cur{}, s_m5_cand{};
+  delegated->expert_cold_bytes = [](flyx_bmodel*, int32_t /*target_only*/, flyx_cold_bytes_point* out, int n) -> int {
+    if (!out || n < 5) return 0;
+    out[0] = out[1] = out[2] = s_m5_cur;
+    out[3] = out[4] = s_m5_cand;
+    return 5;
+  };
+  s_m5_cur = {52000.0, 0.0, 40000.0, 12000.0, 0.0};
+  s_m5_cand = {40000.0, 0.0, 40000.0, 0.0, 0.0};
+  run_m3(/*path=*/2, /*hybrid_mode=*/1, /*rounds=*/1, /*cpu_dot_bps=*/1e15, /*hybrid_dot_bps=*/1e15,
+         /*mapped_bpms=*/1e3, /*dma_bpms=*/20e6, /*use_routes=*/false, /*want_drop=*/true,
+         "M5 hybrid down-only promotion gets full mapped_rate credit and drops drafter");
+  // (o) M5 gate|up-only promotion under fast CPU: promoting 40000 B of CPU-hidden gate|up saves ~0 ms -> keeps drafter.
+  s_m5_cur = {52000.0, 0.0, 40000.0, 12000.0, 0.0};
+  s_m5_cand = {12000.0, 0.0, 0.0, 12000.0, 0.0};
+  run_m3(/*path=*/2, /*hybrid_mode=*/1, /*rounds=*/1, /*cpu_dot_bps=*/1e15, /*hybrid_dot_bps=*/1e15,
+         /*mapped_bpms=*/1e3, /*dma_bpms=*/20e6, /*use_routes=*/false, /*want_drop=*/false,
+         "M5 hybrid gate|up-only promotion under fast CPU saves ~0 ms and keeps drafter");
+  // (p) M5 mixed model (mapped_only + hybrid_whole) in mode 2: promoting 12000 B of mapped_only saves 12 ms -> drops,
+  //     while promoting 40000 B of fast-CPU hybrid_whole saves ~0 ms -> keeps drafter.
+  s_m5_cur = {52000.0, 12000.0, 0.0, 0.0, 40000.0};
+  s_m5_cand = {40000.0, 0.0, 0.0, 0.0, 40000.0};
+  run_m3(/*path=*/2, /*hybrid_mode=*/2, /*rounds=*/2, /*cpu_dot_bps=*/1e15, /*hybrid_dot_bps=*/1e15,
+         /*mapped_bpms=*/1e3, /*dma_bpms=*/20e6, /*use_routes=*/false, /*want_drop=*/true,
+         "M5 mixed mapped_only promotion under mode 2 gets full mapped_rate credit and drops drafter");
+  s_m5_cand = {12000.0, 12000.0, 0.0, 0.0, 0.0};
+  run_m3(/*path=*/2, /*hybrid_mode=*/2, /*rounds=*/2, /*cpu_dot_bps=*/1e15, /*hybrid_dot_bps=*/1e15,
+         /*mapped_bpms=*/1e3, /*dma_bpms=*/20e6, /*use_routes=*/false, /*want_drop=*/false,
+         "M5 mixed hybrid_whole promotion under fast CPU saves ~0 ms and keeps drafter");
+  // (q) M5 unpopulated hybrid buckets (total > 0 with all 4 buckets 0) must withhold hybrid credit -> keeps drafter.
+  s_m5_cur = {40000.0, 0.0, 0.0, 0.0, 0.0};
+  s_m5_cand = {0.0, 0.0, 0.0, 0.0, 0.0};
+  run_m3(/*path=*/2, /*hybrid_mode=*/1, /*rounds=*/1, /*cpu_dot_bps=*/1e15, /*hybrid_dot_bps=*/1e15,
+         /*mapped_bpms=*/1e3, /*dma_bpms=*/20e6, /*use_routes=*/false, /*want_drop=*/false,
+         "M5 unpopulated hybrid breakdown withholds credit and keeps drafter");
+  // (r) Round-8 Medium 1: automatic-width CPU-drafted (>=4 rows) -> hybrid-plain (1 row) cold-path crossover.
+  //     When dropping the drafter reclaims 2->3 of 4 experts (leaving cold experts on the plain reopen) and the
+  //     1-row plain estimate resolves to hybrid (path 2) while the active drafted open runs CPU (path 3), core
+  //     must withhold the CPU-path expert credit and keep the drafter. Positive controls:
+  //     (r2) same-path CPU->CPU at 2->3 credits CPU route savings and drops the drafter;
+  //     (r3) full residency 2->4 under the crossover config leaves no cold experts and drops the drafter.
+  delegated->expert_cold_bytes = nullptr;
+  auto run_crossover = [&](bool crossover_to_hybrid, uint64_t draft_bytes, uint64_t exp_budget_slots, bool want_drop,
+                           int want_kept, const char* label) {
+    reset_hooks();
+    delegated->set_expert_residency = nullptr;
+    s_path = plan::kCpuPath;
+    s_hybrid_mode = 0;
+    s_rounds = 1;
+    s_cpu_dot_bps = 1e6;  // slow CPU cold dots -> strong CPU reclaim credit when not withheld
+    s_hybrid_dot_bps = 0.0;
+    s_use_routes = true;
+    g_total_vram = 16ull << 30;
+    g_expert_caps = true;
+    g_mapped_experts = crossover_to_hybrid;
+    g_est_row_crossover_cpu_hybrid = crossover_to_hybrid;
+    g_model_experts = 4;
+    g_target_bytes = 2ull << 30;
+    g_expert_bytes = 128ull << 20;
+    g_dflash_bytes = draft_bytes;
+    g_dflash_savings = 0;
+    g_session_bytes = 256ull << 20;
+    g_ws_per_row = 128ull << 10;
+    g_est_runtime = true;
+    g_mapped_read_bytes_per_ms = 0.0;
+    g_link_rate_bytes_per_ms = 20e6;
+    g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes +
+                  exp_budget_slots * g_expert_bytes + g_session_bytes + 256 * g_ws_per_row + (64ull << 20);
+    g_round_delay_us_fn = [](int dk, int w, bool) { return (dk == 0 && w == 0) ? 20000 : 15000; };
+    EngineOptions eo;
+    eo.backend = "test-host-kv";
+    eo.max_ctx = 4096;
+    eo.prefill_chunk = 256;
+    eo.kv_method = "exact";
+    eo.kv_ram = int64_t(4ull << 30);
+    eo.speculative = true;
+    eo.width = -1;
+    eo.lookup = false;
+    eo.plan_switch = "off";
+    Engine e;
+    std::string err;
+    const bool loaded = e.load(packed_moe_df, eo, &err);
+    const int kept = g_used_experts ? int(g_used_experts) - 1 : g_model_experts;
+    const bool dropped = std::string_view(e.drafter()) == "none";
+    check(loaded && dropped == want_drop && kept == want_kept && g_max_drafted_open_round_rows >= 4 &&
+              (want_drop ? g_active_open_round_rows == 1 : g_active_open_round_rows >= 4) &&
+              g_est_plain_reclaim_calls > 0 && g_est_plain_reclaim_round_rows == 1 &&
+              g_est_plain_reclaim_drafters == 0 && g_est_plain_reclaim_all_match && tokens(e) == plain_ref,
+          std::string("m1-crossover ") + label + " (drafter=" + std::string(e.drafter()) +
+              ", kept=" + std::to_string(kept) + ", draft_rr=" + std::to_string(g_max_drafted_open_round_rows) +
+              ", open_rr=" + std::to_string(g_active_open_round_rows) +
+              ", plain_calls=" + std::to_string(g_est_plain_reclaim_calls) +
+              ", plain_rr=" + std::to_string(g_est_plain_reclaim_round_rows) + "): " + err);
+  };
+  run_crossover(/*crossover_to_hybrid=*/true, /*draft_bytes=*/128ull << 20, /*exp_budget_slots=*/3,
+                /*want_drop=*/false, /*want_kept=*/2,
+                "CPU drafted -> hybrid plain with cold experts withholds credit and keeps drafter");
+  run_crossover(/*crossover_to_hybrid=*/false, /*draft_bytes=*/128ull << 20, /*exp_budget_slots=*/3,
+                /*want_drop=*/true, /*want_kept=*/3,
+                "same-path CPU drafted -> CPU plain with cold experts credits CPU savings and drops drafter");
+  run_crossover(/*crossover_to_hybrid=*/true, /*draft_bytes=*/256ull << 20, /*exp_budget_slots=*/4,
+                /*want_drop=*/true, /*want_kept=*/4,
+                "CPU drafted -> all-resident plain leaves no cold experts and drops drafter");
+  // (s) Round-9 M1 + consistent cold_path==0 / unresolved cold_pad / per-cap negative sentinel checks:
+  //     Automatic-width (width=-1) mapped open at 2/4 experts with expert_path=hybrid requested (ineligible BF16):
+  //     active plan_facts reports mapped (1) and mapped cold curve drops 40000 -> 20000 -> 0 B across caps 2 -> 3 -> 4
+  //     at slow 1e3 B/ms (20 ms saving at 2->3 > 5 ms drafter gain).
+  static bool s_neg_cap3 = false;
+  delegated->expert_cold_bytes = [](flyx_bmodel*, int32_t target_only, flyx_cold_bytes_point* out, int n) -> int {
+    if (!out || n < 5) return 0;
+    out[0] = {40000.0, 40000.0, 0.0, 0.0, 0.0};
+    out[1] = {40000.0, 40000.0, 0.0, 0.0, 0.0};
+    out[2] = {40000.0, 40000.0, 0.0, 0.0, 0.0};
+    out[3] = (target_only != 0 && s_neg_cap3) ? flyx_cold_bytes_point{-1.0, -1.0, -1.0, -1.0, -1.0}
+                                              : flyx_cold_bytes_point{20000.0, 20000.0, 0.0, 0.0, 0.0};
+    out[4] = {0.0, 0.0, 0.0, 0.0, 0.0};
+    return 5;
+  };
+  auto run_r9_path = [&](int active_pf_path, int plain_cold_override, bool plain_unresolved, bool all_unresolved,
+                         bool neg_cap3, uint64_t draft_bytes, uint64_t exp_budget_slots, bool want_drop,
+                         int want_kept, const char* label) {
+    reset_hooks();
+    delegated->set_expert_residency = nullptr;
+    s_path = active_pf_path;
+    s_hybrid_mode = 0;
+    s_rounds = 1;
+    s_cpu_dot_bps = 0.0;
+    s_hybrid_dot_bps = 0.0;
+    s_use_routes = false;
+    s_neg_cap3 = neg_cap3;
+    g_total_vram = 16ull << 30;
+    g_expert_caps = true;
+    g_mapped_experts = true;
+    g_est_plain_cold_path_override = plain_cold_override;
+    g_est_plain_cold_pad_unresolved = plain_unresolved;
+    g_est_all_cold_pad_unresolved = all_unresolved;
+    g_model_experts = 4;
+    g_target_bytes = 2ull << 30;
+    g_expert_bytes = 128ull << 20;
+    g_dflash_bytes = draft_bytes;
+    g_dflash_savings = 0;
+    g_session_bytes = 256ull << 20;
+    g_ws_per_row = 128ull << 10;
+    g_est_runtime = true;
+    g_mapped_read_bytes_per_ms = 1e3;
+    g_link_rate_bytes_per_ms = 20e6;
+    g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes +
+                  exp_budget_slots * g_expert_bytes + g_session_bytes + 256 * g_ws_per_row + (64ull << 20);
+    g_round_delay_us_fn = [](int dk, int w, bool) { return (dk == 0 && w == 0) ? 20000 : 15000; };
+    EngineOptions eo;
+    eo.backend = "test-host-kv";
+    eo.backend_options = "expert_path=hybrid";
+    eo.max_ctx = 4096;
+    eo.prefill_chunk = 256;
+    eo.kv_method = "exact";
+    eo.kv_ram = int64_t(4ull << 30);
+    eo.speculative = true;
+    eo.width = -1;
+    eo.lookup = false;
+    eo.plan_switch = "off";
+    Engine e;
+    std::string err;
+    const bool loaded = e.load(packed_moe_df, eo, &err);
+    const int kept = g_used_experts ? int(g_used_experts) - 1 : g_model_experts;
+    const bool dropped = std::string_view(e.drafter()) == "none";
+    check(loaded && dropped == want_drop && kept == want_kept && g_max_drafted_open_round_rows >= 4 &&
+              (want_drop ? g_active_open_round_rows == 1 : g_active_open_round_rows >= 4) &&
+              g_est_plain_reclaim_calls > 0 && g_est_plain_reclaim_round_rows == 1 &&
+              g_est_plain_reclaim_drafters == 0 && g_est_plain_reclaim_all_match && tokens(e) == plain_ref,
+          std::string("r9-path ") + label + " (drafter=" + std::string(e.drafter()) +
+              ", kept=" + std::to_string(kept) + ", draft_rr=" + std::to_string(g_max_drafted_open_round_rows) +
+              ", open_rr=" + std::to_string(g_active_open_round_rows) + "): " + err);
+  };
+  run_r9_path(/*active_pf_path=*/plan::kMapped, /*plain_cold_override=*/plan::kMapped, /*plain_unresolved=*/false,
+              /*all_unresolved=*/false, /*neg_cap3=*/false, /*draft_bytes=*/128ull << 20, /*exp_budget_slots=*/3,
+              /*want_drop=*/true, /*want_kept=*/3,
+              "same-path mapped->mapped under expert_path=hybrid credits mapped savings and drops drafter");
+  run_r9_path(/*active_pf_path=*/plan::kMapped, /*plain_cold_override=*/plan::kHybrid, /*plain_unresolved=*/false,
+              /*all_unresolved=*/false, /*neg_cap3=*/false, /*draft_bytes=*/128ull << 20, /*exp_budget_slots=*/3,
+              /*want_drop=*/false, /*want_kept=*/2,
+              "mismatched mapped->hybrid candidate with cold experts withholds credit");
+  run_r9_path(/*active_pf_path=*/plan::kMapped, /*plain_cold_override=*/0, /*plain_unresolved=*/false,
+              /*all_unresolved=*/false, /*neg_cap3=*/false, /*draft_bytes=*/128ull << 20, /*exp_budget_slots=*/3,
+              /*want_drop=*/false, /*want_kept=*/2,
+              "unknown candidate cold_path==0 with cold experts withholds credit");
+  run_r9_path(/*active_pf_path=*/plan::kMapped, /*plain_cold_override=*/plan::kMapped, /*plain_unresolved=*/true,
+              /*all_unresolved=*/false, /*neg_cap3=*/false, /*draft_bytes=*/128ull << 20, /*exp_budget_slots=*/3,
+              /*want_drop=*/false, /*want_kept=*/2,
+              "unresolved candidate cold_pad==0 with cold experts withholds credit");
+  run_r9_path(/*active_pf_path=*/0, /*plain_cold_override=*/plan::kMapped, /*plain_unresolved=*/false,
+              /*all_unresolved=*/true, /*neg_cap3=*/false, /*draft_bytes=*/128ull << 20, /*exp_budget_slots=*/3,
+              /*want_drop=*/false, /*want_kept=*/2,
+              "unknown active cold_path==0 withholds credit instead of pricing as mapped");
+  run_r9_path(/*active_pf_path=*/plan::kMapped, /*plain_cold_override=*/plan::kMapped, /*plain_unresolved=*/false,
+              /*all_unresolved=*/false, /*neg_cap3=*/true, /*draft_bytes=*/128ull << 20, /*exp_budget_slots=*/3,
+              /*want_drop=*/false, /*want_kept=*/2,
+              "per-cap negative sentinel at cap=3 withholds mapped credit and keeps drafter");
+  run_r9_path(/*active_pf_path=*/plan::kMapped, /*plain_cold_override=*/plan::kMapped, /*plain_unresolved=*/false,
+              /*all_unresolved=*/false, /*neg_cap3=*/true, /*draft_bytes=*/256ull << 20, /*exp_budget_slots=*/4,
+              /*want_drop=*/true, /*want_kept=*/4,
+              "all-resident cap=4 (0.0) still drops drafter when partial cap=3 carries negative sentinel");
+
+  // (t) Round-10 M4: lookup refits that reclaim VRAM call tear_down() + restart_fit() and must price by the planned
+  //     operation rather than using the in-place curve (mode 0):
+  //     (i) Drafter-free lookup reopen uses FLYX_COLD_BYTES_FRESH_TARGET (1): when mode 0 and mode 2 cap=3 are 0.0
+  //         but mode 1 cap=3 is -1.0, credit is withheld and lookup stays enabled at 2 experts.
+  //     (ii) Drafter-free lookup reopen positive control: when mode 1 cap=3 is 0.0, lookup is disabled and reopen
+  //          reclaims to 3 experts.
+  //     (iii) Drafter-retaining lookup reopen (fast dflash2 kept) uses FLYX_COLD_BYTES_FRESH_FULL (2): when mode 0 and
+  //           mode 1 cap=3 are 0.0 but mode 2 cap=3 is -1.0, credit is withheld and lookup stays enabled at 2 experts.
+  //     (iv) Drafter-retaining lookup reopen positive control: when mode 2 cap=3 is 0.0, lookup is disabled, dflash2
+  //          stays enabled, and reopen reclaims to 3 experts.
+  static int s_lk_neg_mode = -1;
+  static int s_lk_mode_calls[3] = {0, 0, 0};
+  delegated->expert_cold_bytes = [](flyx_bmodel*, int32_t mode, flyx_cold_bytes_point* out, int n) -> int {
+    if (!out || n < 5) return 0;
+    if (mode >= 0 && mode <= 2) ++s_lk_mode_calls[mode];
+    out[0] = {40000.0, 40000.0, 0.0, 0.0, 0.0};
+    out[1] = {40000.0, 40000.0, 0.0, 0.0, 0.0};
+    out[2] = {40000.0, 40000.0, 0.0, 0.0, 0.0};
+    out[3] = (mode == s_lk_neg_mode) ? flyx_cold_bytes_point{-1.0, -1.0, -1.0, -1.0, -1.0}
+                                     : flyx_cold_bytes_point{0.0, 0.0, 0.0, 0.0, 0.0};
+    out[4] = {0.0, 0.0, 0.0, 0.0, 0.0};
+    return 5;
+  };
+  auto run_r10_lookup = [&](const std::string& fixture, const char* drafter_opt, int neg_mode, bool want_lookup,
+                            int want_kept, const char* want_drafter, int want_mode, const char* label) {
+    reset_hooks();
+    delegated->set_expert_residency = nullptr;
+    s_path = plan::kMapped;
+    s_hybrid_mode = 0;
+    s_rounds = 1;
+    s_cpu_dot_bps = 0.0;
+    s_hybrid_dot_bps = 0.0;
+    s_use_routes = false;
+    s_lk_neg_mode = neg_mode;
+    s_lk_mode_calls[0] = s_lk_mode_calls[1] = s_lk_mode_calls[2] = 0;
+    g_total_vram = 16ull << 30;
+    g_expert_caps = true;
+    g_mapped_experts = true;
+    g_model_experts = 4;
+    g_target_bytes = 2ull << 30;
+    g_expert_bytes = 128ull << 20;
+    g_dflash_bytes = 0;
+    g_dspark_bytes = 0;
+    g_dflash_savings = 0;
+    g_session_bytes = 128ull << 20;
+    g_est_session = 128ull << 20;
+    // 16 lookup rows; disabling lookup frees 15 rows (none: 180 MiB) or 8 rows (dspark: 136 MiB),
+    // which fits +1 expert (128 MiB) in both target_fp and the actual reopen (+32 MiB slack < 256 MiB).
+    g_est_gather_row = (std::string_view(drafter_opt) == "none") ? (12ull << 20) : (17ull << 20);
+    g_size_add_gather = true;
+    g_ws_per_row = 128ull << 10;
+    g_est_runtime = true;
+    g_mapped_read_bytes_per_ms = 1e3;  // slow cold reads: 40000 B -> 0 B would save > 15 ms if credited
+    g_link_rate_bytes_per_ms = 20e6;
+    // Fits 2 experts + 16 gather rows (+32 MiB slack), cannot fit 3 experts + 16 rows (+128 > 32),
+    // CAN fit 3 experts without lookup, cannot fit 4 experts even with the +32 MiB slack.
+    g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes + 2 * g_expert_bytes +
+                  g_session_bytes + 16 * g_est_gather_row + 256 * g_ws_per_row + (32ull << 20);
+    // Plain = 20 ms; lookup w=15 blended ~19.5 ms/tok (beats 20 ms without reclaim, loses if +1 expert is credited),
+    // while lookup w<15 is slow so capping is never chosen; neural drafter (dk > 0) = 2 ms so dspark stays enabled.
+    g_round_delay_us_fn = [](int dk, int w, bool) {
+      if (dk > 0) return 2000;
+      if (w == 0) return 20000;
+      if (w < 15) return 50000 * (w + 1);
+      return 10000 + (w + 1) * 14375;
+    };
+    EngineOptions eo;
+    eo.backend = "test-host-kv";
+    eo.max_ctx = 4096;
+    eo.prefill_chunk = 256;
+    eo.kv_method = "exact";
+    eo.kv_ram = int64_t(4ull << 30);
+    eo.speculative = true;
+    eo.drafter = drafter_opt;
+    eo.lookup = true;
+    eo.lookup_given = false;
+    eo.plan_switch = "off";
+    eo.backend_options = "cost_fit=off";
+    Engine e;
+    std::string err;
+    const bool loaded = e.load(fixture, eo, &err);
+    const int kept = g_used_experts ? int(g_used_experts) - 1 : g_model_experts;
+    const bool has_lookup = !e.lookup_widths().empty();
+    const bool mode_ok = s_lk_mode_calls[want_mode] > 0;
+    check(loaded && has_lookup == want_lookup && kept == want_kept && std::string_view(e.drafter()) == want_drafter &&
+              mode_ok && tokens(e) == plain_ref,
+          std::string("r10-m4 ") + label + " (drafter=" + std::string(e.drafter()) +
+              ", has_lookup=" + std::to_string(has_lookup) + ", kept=" + std::to_string(kept) +
+              ", calls=[" + std::to_string(s_lk_mode_calls[0]) + "," + std::to_string(s_lk_mode_calls[1]) + "," +
+              std::to_string(s_lk_mode_calls[2]) + "]): " + err);
+  };
+  run_r10_lookup(packed_moe_df, "none", /*neg_mode=*/FLYX_COLD_BYTES_FRESH_TARGET, /*want_lookup=*/true,
+                 /*want_kept=*/2, "none", FLYX_COLD_BYTES_FRESH_TARGET,
+                 "drafter-free lookup reopen withholds when mode 1 is -1 despite mode 0/2 = 0");
+  run_r10_lookup(packed_moe_df, "none", /*neg_mode=*/-1, /*want_lookup=*/false, /*want_kept=*/3, "none",
+                 FLYX_COLD_BYTES_FRESH_TARGET,
+                 "drafter-free lookup reopen credits valid mode 1 = 0 and reclaims to 3 experts");
+  if (!packed_moe_ds.empty()) {
+    run_r10_lookup(packed_moe_ds, "dspark", /*neg_mode=*/FLYX_COLD_BYTES_FRESH_FULL, /*want_lookup=*/true,
+                   /*want_kept=*/2, "dspark", FLYX_COLD_BYTES_FRESH_FULL,
+                   "drafter-retaining lookup reopen withholds when mode 2 is -1 despite mode 0/1 = 0");
+    run_r10_lookup(packed_moe_ds, "dspark", /*neg_mode=*/-1, /*want_lookup=*/false, /*want_kept=*/3, "dspark",
+                   FLYX_COLD_BYTES_FRESH_FULL,
+                   "drafter-retaining lookup reopen credits valid mode 2 = 0, keeps dspark, and reclaims to 3 experts");
+  }
+
+  delegated->expert_cold_bytes = orig_bytes;
+  delegated->plan_facts = orig_pf;
+  delegated->expert_cold_routes = orig_routes;
+  delegated->link_rate = orig_link;
+}
+
+// Real MoE block (shape.moe_visits > 0) expert reclamation pricing & plain_ms_est non-zero floor check:
+// exercises estimate_reclaimed_plain()'s MoE path on tiny_inkling2_bf16.gguf beside companion dflash2-tiny-q8.gguf.
+void moe_offload_reclamation(const std::string& model, flyx_backend_api* delegated) {
+  const std::filesystem::path draft_path = std::filesystem::path(model).parent_path() / "dflash2-tiny-q8.gguf";
+  if (!std::filesystem::exists(draft_path)) {
+    check(false, "moe_offload_reclamation: missing sibling drafter " + draft_path.string());
+    return;
+  }
+  auto base_opts = [] {
+    EngineOptions eo;
+    eo.backend = "test-host-kv";
+    eo.max_ctx = 4096;
+    eo.prefill_chunk = 256;
+    eo.kv_method = "exact";
+    eo.kv_ram = int64_t(4ull << 30);
+    eo.speculative = true;
+    eo.lookup = false;
+    eo.plan_switch = "off";
+    return eo;
+  };
+  ScopedFakeClock fake_clock;
+  int moe_visits = 0;
+  std::vector<int32_t> plain_ref;
+  {
+    reset_hooks();
+    delegated->set_expert_residency = nullptr;
+    g_total_vram = 16ull << 30;
+    g_free_vram = 15ull << 30;
+    EngineOptions eo = base_opts();
+    eo.speculative = false;
+    eo.drafter = "none";
+    Engine e;
+    std::string err;
+    if (!e.load(model, eo, &err)) return check(false, "moe_offload_reclamation: plain load: " + err);
+    for (int i = 0; i < e.model().desc().n_blocks; ++i)
+      if (e.model().desc().blocks[i].kind == FLYX_BLOCK_MOE) ++moe_visits;
+    check(moe_visits > 0, "moe_offload_reclamation: fixture has real FLYX_BLOCK_MOE (shape.moe_visits > 0)");
+    plain_ref = tokens(e);
+    check(!plain_ref.empty(), "moe_offload_reclamation: plain reference produces tokens");
+  }
+  auto setup_moe = [&](double mapped_rate, int plain_us, int draft_us) {
+    reset_hooks();
+    delegated->set_expert_residency = nullptr;
+    g_total_vram = 16ull << 30;
+    g_expert_caps = true;
+    g_mapped_experts = true;
+    g_model_experts = 4;
+    g_target_bytes = 2ull << 30;
+    g_expert_bytes = 128ull << 20;
+    g_dflash_bytes = 256ull << 20;  // reclaiming DFlash2 recovers 2 experts -> all 4 experts resident (exp_cold_frac=1)
+    g_dflash_savings = 0;
+    g_session_bytes = 256ull << 20;
+    g_ws_per_row = 128ull << 10;
+    g_est_runtime = true;
+    g_mapped_read_bytes_per_ms = mapped_rate;
+    g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes + 4 * g_expert_bytes +
+                  g_session_bytes + 256 * g_ws_per_row + (64ull << 20);
+    g_round_delay_us_fn = [plain_us, draft_us](int dk, int w, bool) {
+      return (dk == 0 && w == 0) ? plain_us : draft_us;
+    };
+  };
+  const std::string packed_moe_df =
+      (std::filesystem::temp_directory_path() /
+       ("elastic_load_moe_df-" + std::to_string(os::process_id()) + ".flyx"))
+          .string();
+  {
+    ModelFile two;
+    std::string werr;
+    if (!(two.open(model, &werr) && two.add(draft_path.string(), &werr, {}, ModelFile::CompanionRole::Drafter) &&
+          modelfile::write_packed(two, {{"recommended", {{"drafter", {"dflash2"}}}}}, packed_moe_df, &werr))) {
+      check(false, "moe_offload_reclamation: write packed fixture: " + werr);
+      return;
+    }
+  }
+  auto* orig_moe_cold_bytes = delegated->expert_cold_bytes;
+  delegated->expert_cold_bytes = [](flyx_bmodel*, int32_t /*target_only*/, flyx_cold_bytes_point* out, int n) -> int {
+    if (!out || n < 5) return 0;
+    const double base_cur = g_mapped_cold_bytes_per_token >= 0.0
+                                ? g_mapped_cold_bytes_per_token
+                                : (g_mapped_cold_host_share >= 0.0 ? g_mapped_cold_host_share * 40000.0 : 40000.0);
+    for (int i = 0; i < 5; ++i) {
+      const double b = i >= 4 ? 0.0 : (i <= 2 ? base_cur : base_cur * 0.5);
+      out[i] = {b, b, 0.0, 0.0, 0.0};
+    }
+    return 5;
+  };
+  std::string err;
+  {  // Finite mapped_rate on real MoE -> saved_ms lowers plain_ms_est below 15 ms drafter -> disables & reclaims 4 exp.
+    setup_moe(1e3, 20000, 15000);
+    EngineOptions eo = base_opts();
+    Engine e;
+    const bool loaded = e.load(packed_moe_df, eo, &err);
+    const int kept = g_used_experts ? int(g_used_experts) - 1 : g_model_experts;
+    check(loaded && std::string_view(e.drafter()) == "none" && kept == 4 && tokens(e) == plain_ref,
+          "real MoE offload reclamation disables slower drafter and reclaims all 4 experts (drafter=" +
+              std::string(e.drafter()) + ", kept=" + std::to_string(kept) + "): " + err);
+  }
+  {  // Negligible saved_ms (1e12 B/ms) on same 15 ms drafter -> stays enabled at 2 resident experts.
+    setup_moe(1e12, 20000, 15000);
+    EngineOptions eo = base_opts();
+    Engine e;
+    const bool loaded = e.load(packed_moe_df, eo, &err);
+    const int kept = g_used_experts ? int(g_used_experts) - 1 : g_model_experts;
+    check(loaded && std::string_view(e.drafter()) != "none" && kept == 2 && tokens(e) == plain_ref,
+          "real MoE offload keeps drafter when saved_ms ~ 0 (drafter=" + std::string(e.drafter()) +
+              ", kept=" + std::to_string(kept) + "): " + err);
+  }
+  {  // Warm-placed cold_host_share (ABI 86): same slow mapped_rate (1e3 B/ms) where uniform routing disabled the 15 ms
+     // drafter, but warm placement leaves only 0.1% cold traffic -> small saved_ms -> drafter stays enabled!
+    setup_moe(1e3, 20000, 15000);
+    g_mapped_cold_host_share = 0.001;
+    EngineOptions eo = base_opts();
+    Engine e;
+    const bool loaded = e.load(packed_moe_df, eo, &err);
+    const int kept = g_used_experts ? int(g_used_experts) - 1 : g_model_experts;
+    check(loaded && std::string_view(e.drafter()) != "none" && kept == 2 && tokens(e) == plain_ref,
+          "real MoE offload prices warm-placed cold_host_share instead of uniform routing (drafter=" +
+              std::string(e.drafter()) + ", kept=" + std::to_string(kept) + "): " + err);
+  }
+  {  // Measured cold_host_share == 0.0 (all routed experts resident): MUST NOT fall back to uniform routing (only
+     // negative values mean unmeasured), so reclaimed cold traffic is 0 ms and the drafter stays enabled in 1 open.
+    setup_moe(1e3, 20000, 15000);
+    g_mapped_cold_host_share = 0.0;
+    EngineOptions eo = base_opts();
+    Engine e;
+    const bool loaded = e.load(packed_moe_df, eo, &err);
+    const int kept = g_used_experts ? int(g_used_experts) - 1 : g_model_experts;
+    check(loaded && std::string_view(e.drafter()) != "none" && kept == 2 && g_open_calls == 1 &&
+              tokens(e) == plain_ref,
+          "real MoE offload treats measured cold_host_share=0.0 as zero cold traffic, not unmeasured (drafter=" +
+              std::string(e.drafter()) + ", kept=" + std::to_string(kept) + ", opens=" + std::to_string(g_open_calls) +
+              "): " + err);
+  }
+  {  // Fallback 90% floor when resident_visit_ms == 0: even with cand_exp == shape.experts (exp_cold_frac == 1.0) and
+     // tiny mapped_rate (1.0 B/ms, raw exp_saved_ms >> plain_ms), 90% fallback keeps plain_ms_est >= 0.1 * plain_ms
+     // (~4.0 ms/tok) so a fast drafter (< 2.5 ms/tok) stays enabled instead of losing to a bogus 0.0 ms/tok floor.
+    setup_moe(1.0, 40000, 100);
+    EngineOptions eo = base_opts();
+    Engine e;
+    const bool loaded = e.load(packed_moe_df, eo, &err);
+    check(loaded && std::string_view(e.drafter()) != "none" && tokens(e) == plain_ref,
+          "real MoE offload fallback 90% floor keeps fast drafter when resident_visit_ms == 0 (drafter=" +
+              std::string(e.drafter()) + "): " + err);
+  }
+  {  // Hardware-derived resident_visit_ms floor (ABI 86):
+     // (a) High resident floor (moe_visits * resident_visit_ms = 18 ms on 20 ms plain) bounds max_reclaim_ms <= 2 ms,
+     //     so the 8 ms drafter stays enabled even with tiny mapped_rate = 1.0 B/ms (where 90% fallback dropped to 2 ms).
+    setup_moe(1.0, 20000, 8000);
+    g_mapped_resident_visit_ms = 18.0 / double(moe_visits);
+    EngineOptions eo = base_opts();
+    Engine e;
+    const bool loaded = e.load(packed_moe_df, eo, &err);
+    const int kept = g_used_experts ? int(g_used_experts) - 1 : g_model_experts;
+    check(loaded && std::string_view(e.drafter()) != "none" && kept == 2 && tokens(e) == plain_ref,
+          "real MoE offload uses resident_visit_ms as high non-offload floor (drafter=" + std::string(e.drafter()) +
+              ", kept=" + std::to_string(kept) + "): " + err);
+  }
+  {  // (b) Low resident floor (moe_visits * resident_visit_ms = 0.01 ms on 40 ms plain) allows reclaiming past the 90%
+     //     fallback cap (plain_ms_est drops to 0.01 ms), disabling the drafter where fallback 90% (4.0 ms) kept it!
+    setup_moe(1.0, 40000, 100);
+    g_mapped_resident_visit_ms = 0.01 / double(moe_visits);
+    EngineOptions eo = base_opts();
+    Engine e;
+    const bool loaded = e.load(packed_moe_df, eo, &err);
+    const int kept = g_used_experts ? int(g_used_experts) - 1 : g_model_experts;
+    check(loaded && std::string_view(e.drafter()) == "none" && kept == 4 && tokens(e) == plain_ref,
+          "real MoE offload uses resident_visit_ms instead of hardcoded 90% floor (drafter=" +
+              std::string(e.drafter()) + ", kept=" + std::to_string(kept) + "): " + err);
+  }
+  {  // M2: mapped_cold_bytes_per_token overrides conditional cold_host_share (e.g., concentrated split where most
+     // banks are fully resident) so tiny true cold bytes keep a beneficial drafter even when cold_host_share is high.
+    setup_moe(1e3, 20000, 15000);
+    g_mapped_cold_host_share = 0.5;
+    g_mapped_cold_bytes_per_token = 100.0;  // 0.1 ms at 1e3 B/ms -> negligible reclaim -> drafter kept
+    EngineOptions eo = base_opts();
+    Engine e;
+    const bool loaded = e.load(packed_moe_df, eo, &err);
+    const int kept = g_used_experts ? int(g_used_experts) - 1 : g_model_experts;
+    check(loaded && std::string_view(e.drafter()) != "none" && kept == 2 && tokens(e) == plain_ref,
+          "m2 mapped_cold_bytes_per_token overrides inflated cold_host_share (drafter=" + std::string(e.drafter()) +
+              ", kept=" + std::to_string(kept) + "): " + err);
+  }
+  {  // M2: mapped_resident_ms_per_token bounds non-offload floor directly (shape-matched lower bound) instead of
+     // multiplying mapped_resident_visit_ms across all MoE visits.
+    setup_moe(1.0, 20000, 8000);
+    g_mapped_resident_visit_ms = 0.01 / double(moe_visits);
+    g_mapped_resident_ms_per_token = 18.0;  // bounds max_reclaim_ms <= 2 ms -> keeps 8 ms drafter
+    EngineOptions eo = base_opts();
+    Engine e;
+    const bool loaded = e.load(packed_moe_df, eo, &err);
+    const int kept = g_used_experts ? int(g_used_experts) - 1 : g_model_experts;
+    check(loaded && std::string_view(e.drafter()) != "none" && kept == 2 && tokens(e) == plain_ref,
+          "m2 mapped_resident_ms_per_token overrides single-layer resident_visit_ms extrapolation (drafter=" +
+              std::string(e.drafter()) + ", kept=" + std::to_string(kept) + "): " + err);
+  }
+  {  // M3: mapped_resident_ms_valid=1 with mapped_resident_ms_per_token=0.0 (e.g., measure_reads timed a differently
+     // shaped bank matching zero target visits) must NOT extrapolate mapped_resident_visit_ms across all target visits.
+    setup_moe(1.0, 20000, 8000);
+    g_mapped_resident_visit_ms = 18.0 / double(moe_visits);  // would cap reclaim <= 2 ms if extrapolated
+    g_mapped_resident_ms_per_token = 0.0;
+    g_mapped_resident_ms_valid = 1;
+    EngineOptions eo = base_opts();
+    Engine e;
+    const bool loaded = e.load(packed_moe_df, eo, &err);
+    const int kept = g_used_experts ? int(g_used_experts) - 1 : g_model_experts;
+    check(loaded && std::string_view(e.drafter()) == "none" && kept == 4 && tokens(e) == plain_ref,
+          "m3 mapped_resident_ms_valid=1 with 0 per-token floor suppresses resident_visit_ms extrapolation (drafter=" +
+              std::string(e.drafter()) + ", kept=" + std::to_string(kept) + "): " + err);
+  }
+  delegated->expert_cold_bytes = orig_moe_cold_bytes;
+  const std::filesystem::path dspark_path = std::filesystem::path(model).parent_path() / "dspark-tiny-q8.gguf";
+  std::string packed_moe_ds;
+  if (std::filesystem::exists(dspark_path)) {
+    packed_moe_ds =
+        (std::filesystem::temp_directory_path() /
+         ("elastic_load_moe_ds-" + std::to_string(os::process_id()) + ".flyx"))
+            .string();
+    ModelFile two;
+    std::string werr;
+    check(two.open(model, &werr) && two.add(dspark_path.string(), &werr, {}, ModelFile::CompanionRole::Drafter) &&
+              modelfile::write_packed(two, {{"recommended", {{"drafter", {"dspark"}}}}}, packed_moe_ds, &werr),
+          "moe_offload_reclamation: write packed dspark fixture: " + werr);
+  }
+  test_moe_offload_reclaim_m3(packed_moe_df, packed_moe_ds, plain_ref, delegated);
+  if (!packed_moe_ds.empty()) {
+    // Issue #1 regression: DSpark (block=8 -> max_drafts=7 -> 8 gather rows) vs uncapped lookup (16 gather rows).
+    // Pass 1 prunes slow DSpark widths (w > 1) and frees its adaptive plan; then check_lookup disables (or caps)
+    // lookup and reopens to reclaim 8 gather rows (kept: 4 -> 6 of 8, still offloaded). Pass 2 must re-run
+    // check_drafter at the new residency so slow DSpark widths and its adaptive plan are NOT resurrected.
+    auto run_dspark_reopen = [&](bool cap_lookup, const std::string& label) {
+      reset_hooks();
+      delegated->set_expert_residency = nullptr;
+      g_total_vram = 16ull << 30;
+      g_expert_caps = true;
+      g_mapped_experts = true;
+      g_model_experts = 8;
+      g_target_bytes = 2ull << 30;
+      g_expert_bytes = 128ull << 20;
+      g_dflash_bytes = 256ull << 20;
+      g_dspark_bytes = 0;
+      g_dflash_savings = 0;
+      g_session_bytes = 256ull << 20;
+      g_est_gather_row = 32ull << 20;  // 16 rows = 512 MiB (4 exp), 8 rows = 256 MiB (2 exp)
+      g_size_add_gather = true;
+      g_ws_per_row = 128ull << 10;
+      g_est_runtime = true;
+      g_mapped_read_bytes_per_ms = 1e12;
+      g_allow_adaptive_mock = true;
+      g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes + 8 * g_expert_bytes +
+                    g_session_bytes + 256 * g_ws_per_row + (64ull << 20);
+      g_round_delay_us_fn = [cap_lookup](int dk, int w, bool) {
+        if (dk == 0 && w == 0) return 2000;
+        if (dk == 0) return (cap_lookup && w <= 3) ? 100 : 50000;
+        return w <= 1 ? 100 : 25000;
+      };
+      EngineOptions eo = base_opts();
+      eo.lookup = true;
+      eo.lookup_given = false;
+      Engine e;
+      const bool loaded = e.load(packed_moe_ds, eo, &err);
+      const int kept = g_used_experts ? int(g_used_experts) - 1 : g_model_experts;
+      int max_kept_w = 0;
+      for (int w : e.widths()) max_kept_w = std::max(max_kept_w, w);
+      const bool lw_ok = cap_lookup ? (e.lookup_widths() == std::vector<int>{3}) : e.lookup_widths().empty();
+      check(loaded && std::string_view(e.drafter()) == "dspark" && kept == 6 && max_kept_w == 1 &&
+                g_adaptive_freed == 2 && lw_ok && tokens(e) == plain_ref,
+            label + " (drafter=" + std::string(e.drafter()) + ", kept=" + std::to_string(kept) +
+                ", max_w=" + std::to_string(max_kept_w) + ", adaptive_freed=" + std::to_string(g_adaptive_freed) +
+                ", n_lw=" + std::to_string(e.lookup_widths().size()) + "): " + err);
+    };
+    run_dspark_reopen(false, "DSpark + lookup disable reopen re-prunes slow widths and frees adaptive plan");
+    run_dspark_reopen(true, "DSpark + lookup cap-to-3 reopen re-prunes slow widths and frees adaptive plan");
+    {  // (3) Widths > 1 slow at 4/8 experts become fast at 6/8 experts after lookup disable reclaims gather buffers ->
+       //     Pass 2 re-evaluates check_drafter at kept=6 and restores full width w=7!
+      reset_hooks();
+      delegated->set_expert_residency = nullptr;
+      g_total_vram = 16ull << 30;
+      g_expert_caps = true;
+      g_mapped_experts = true;
+      g_model_experts = 8;
+      g_target_bytes = 2ull << 30;
+      g_expert_bytes = 128ull << 20;
+      g_dflash_bytes = 256ull << 20;
+      g_dspark_bytes = 0;
+      g_dflash_savings = 0;
+      g_session_bytes = 256ull << 20;
+      g_est_gather_row = 32ull << 20;
+      g_size_add_gather = true;
+      g_ws_per_row = 128ull << 10;
+      g_est_runtime = true;
+      g_mapped_read_bytes_per_ms = 1e12;
+      g_allow_adaptive_mock = true;
+      g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes + 8 * g_expert_bytes +
+                    g_session_bytes + 256 * g_ws_per_row + (64ull << 20);
+      g_round_delay_us_fn = [](int dk, int w, bool) {
+        if (dk == 0 && w == 0) return 5000;
+        if (dk == 0) return 100000;
+        const int cur_exp = g_used_experts ? int(g_used_experts) - 1 : g_model_experts;
+        if (w > 1) return cur_exp < 6 ? 25000 : 0;
+        return 0;
+      };
+      EngineOptions eo = base_opts();
+      eo.lookup = true;
+      eo.lookup_given = false;
+      Engine e;
+      const bool loaded = e.load(packed_moe_ds, eo, &err);
+      const int kept = g_used_experts ? int(g_used_experts) - 1 : g_model_experts;
+      int max_kept_w = 0;
+      for (int w : e.widths()) max_kept_w = std::max(max_kept_w, w);
+      check(loaded && std::string_view(e.drafter()) == "dspark" && kept == 6 && max_kept_w == 7 &&
+                g_adaptive_freed == 1 && e.lookup_widths().empty() && tokens(e) == plain_ref,
+            "DSpark + lookup disable reopen restores w=7 when fast at higher residency (drafter=" +
+                std::string(e.drafter()) + ", kept=" + std::to_string(kept) +
+                ", max_w=" + std::to_string(max_kept_w) + ", adaptive_freed=" + std::to_string(g_adaptive_freed) +
+                "): " + err);
+    }
+    {  // (4) At 4/8 experts w=1 passes (pruned to <=1), then lookup disable reopens at 6/8 where all DSpark widths are
+       //     slower than plain -> Pass 2 re-evaluates check_drafter and disables DSpark completely (reclaiming all 8).
+      reset_hooks();
+      delegated->set_expert_residency = nullptr;
+      g_total_vram = 16ull << 30;
+      g_expert_caps = true;
+      g_mapped_experts = true;
+      g_model_experts = 8;
+      g_target_bytes = 2ull << 30;
+      g_expert_bytes = 128ull << 20;
+      g_dflash_bytes = 256ull << 20;
+      g_dspark_bytes = 0;
+      g_dflash_savings = 0;
+      g_session_bytes = 256ull << 20;
+      g_est_gather_row = 32ull << 20;
+      g_size_add_gather = true;
+      g_ws_per_row = 128ull << 10;
+      g_est_runtime = true;
+      g_mapped_read_bytes_per_ms = 1e12;
+      g_allow_adaptive_mock = true;
+      g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes + 8 * g_expert_bytes +
+                    g_session_bytes + 256 * g_ws_per_row + (64ull << 20);
+      g_round_delay_us_fn = [](int dk, int w, bool) {
+        if (dk == 0 && w == 0) return 2000;
+        if (dk == 0) return 50000;
+        const int cur_exp = g_used_experts ? int(g_used_experts) - 1 : g_model_experts;
+        if (cur_exp < 6) return w <= 1 ? 100 : 25000;
+        return 25000;  // all DSpark widths slower than plain at 6/8
+      };
+      EngineOptions eo = base_opts();
+      eo.lookup = true;
+      eo.lookup_given = false;
+      Engine e;
+      const bool loaded = e.load(packed_moe_ds, eo, &err);
+      const int kept = g_used_experts ? int(g_used_experts) - 1 : g_model_experts;
+      check(loaded && std::string_view(e.drafter()) == "none" && kept == 8 && e.lookup_widths().empty() &&
+                tokens(e) == plain_ref,
+            "DSpark + lookup disable reopen disables drafter when all widths slow at new residency (drafter=" +
+                std::string(e.drafter()) + ", kept=" + std::to_string(kept) + "): " + err);
+    }
+    std::error_code ec;
+    std::filesystem::remove(packed_moe_ds, ec);
+  }
+  {
+    std::error_code ec;
+    std::filesystem::remove(packed_moe_df, ec);
+  }
+}
+
 int run_process(const std::string& exe, const std::vector<std::string>& args) {
   std::fflush(stdout);
 #if defined(_WIN32)
@@ -7938,6 +9128,2130 @@ __declspec(noinline)
 #elif defined(__GNUC__)
 __attribute__((noinline))
 #endif
+void test_graph_room_and_open_options(const std::string& model) {
+  auto setup = [](uint64_t graph_room) {
+    reset_hooks();
+    g_total_vram = 16ull << 30;
+    g_expert_caps = true;
+    g_mapped_experts = true;
+    g_model_experts = 8;
+    g_target_bytes = 2ull << 30;
+    g_expert_bytes = 128ull << 20;
+    g_session_bytes = 256ull << 20;
+    g_ws_per_row = 128ull << 10;  // 256 rows = 32 MiB
+    g_est_runtime = true;
+    g_est_graph_room = graph_room;
+    // All 8 experts + session + 256-row prefill + 64 MiB slack fit without graph_room,
+    // while graph_room = 160 MiB exceeds slack and forces 1 fewer resident expert on the first open.
+    g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes + 8 * g_expert_bytes +
+                  g_session_bytes + 256 * g_ws_per_row + (64ull << 20);
+  };
+  auto opts = []() {
+    EngineOptions eo;
+    eo.backend = "test-host-kv";
+    eo.max_ctx = 4096;
+    eo.prefill_chunk = 256;
+    eo.kv_method = "exact";
+    eo.kv_ram = int64_t(4ull << 30);
+    eo.speculative = false;
+    eo.plan_switch = "off";
+    return eo;
+  };
+  std::string err;
+  {  // Without graph_room_bytes: all 8 experts stay resident in 1 open.
+    setup(0);
+    Engine e;
+    const bool loaded = e.load(model, opts(), &err);
+    const int kept = g_used_experts ? int(g_used_experts) - 1 : g_model_experts;
+    check(loaded && kept == 8 && g_open_calls == 1,
+          "graph_room_bytes=0 keeps all 8 experts in one open (kept " + std::to_string(kept) + ", opens " +
+              std::to_string(g_open_calls) + "): " + err);
+  }
+  {  // With graph_room_bytes=160 MiB on primary shape_runtime() path: offloads 1 expert on open #1.
+    setup(160ull << 20);
+    Engine e;
+    const bool loaded = e.load(model, opts(), &err);
+    const int kept = g_used_experts ? int(g_used_experts) - 1 : g_model_experts;
+    check(loaded && kept == 7 && g_open_calls == 1,
+          "graph_room_bytes=160 MiB reduces resident experts to 7 on first open (kept " + std::to_string(kept) +
+              ", opens " + std::to_string(g_open_calls) + "): " + err);
+  }
+  {  // api_->open() receives effective device_reserve (honoring --vram-reserve) and prefill_rows (honoring --prefill-chunk).
+    setup(0);
+    g_free_vram += 1ull << 30;
+    EngineOptions eo = opts();
+    eo.vram_reserve = int64_t(1024ull << 20);
+    eo.prefill_chunk = 128;
+    Engine e;
+    const bool loaded = e.load(model, eo, &err);
+    const uint64_t want_reserve =
+        plan::effective_device_reserve(g_total_vram, os::gpu_memory_paged(), eo.vram_reserve, g_reserve_floor);
+    check(loaded && g_seen_device_reserve == want_reserve && g_seen_device_reserve_set == 1 &&
+              g_seen_prefill_rows == 128 && g_seen_lookup_plans == -1 && g_seen_round_fixed_width == 0 &&
+              g_seen_round_adaptive_off == 0,
+          "api_->open() receives effective device_reserve (" + std::to_string(g_seen_device_reserve >> 20) +
+              " MiB vs " + std::to_string(want_reserve >> 20) + " MiB), set=" +
+              std::to_string(g_seen_device_reserve_set) + ", prefill_rows (" + std::to_string(g_seen_prefill_rows) +
+              "), lookup_plans=" + std::to_string(g_seen_lookup_plans) +
+              ", fixed_w=" + std::to_string(g_seen_round_fixed_width) +
+              ", adapt_off=" + std::to_string(g_seen_round_adaptive_off) + ": " + err);
+  }
+  {  // M6: explicit --vram-reserve 0 on a zero-floor backend forwards device_reserve=0 with device_reserve_set=1.
+    setup(0);
+    g_reserve_floor = 0;
+    g_free_vram += 1ull << 30;
+    EngineOptions eo = opts();
+    eo.vram_reserve = 0;
+    Engine e;
+    const bool loaded = e.load(model, eo, &err);
+    check(loaded && g_seen_device_reserve == 0 && g_seen_device_reserve_set == 1,
+          "m6 explicit vram_reserve=0 on zero-floor backend forwards device_reserve=0 with device_reserve_set=1 "
+          "(reserve=" +
+              std::to_string(g_seen_device_reserve) + ", set=" + std::to_string(g_seen_device_reserve_set) + "): " +
+              err);
+  }
+  {  // M5: --width 1 --no-adaptive --no-lookup forwards fixed_width=1, adaptive_off=1, lookup_plans=-1; --width 0 -> -1.
+    setup(0);
+    g_free_vram += 1ull << 30;
+    EngineOptions eo = opts();
+    eo.speculative = true;
+    eo.drafter = "mtp";
+    eo.width = 1;
+    eo.adaptive = false;
+    eo.lookup = false;
+    Engine e;
+    const bool loaded = e.load(model, eo, &err);
+    check(loaded && g_seen_round_fixed_width == 1 && g_seen_round_adaptive_off == 1 && g_seen_lookup_plans == -1 &&
+              g_seen_lookup_wide_plans == 0,
+          "m5 --width 1 --no-adaptive --no-lookup forwards round_fixed_width=1, adaptive_off=1, lookup_plans=-1, wide=0: " +
+              err);
+    const auto& rd0 = g_seen_round_drafters[0];
+    check(g_seen_n_round_drafters == 1 && rd0.block_kind == FLYX_BLOCK_MTP && rd0.n_widths == 5 &&
+              rd0.widths[0] == 1 && rd0.widths[1] == 3 && rd0.widths[2] == 5 && rd0.widths[3] == 7 &&
+              rd0.widths[4] == 15 && rd0.adaptive_checkpoints == 5 && rd0.adaptive_max_width == 15 &&
+              rd0.n_tree_widths == 0,
+          "m5 forwards MTP planned width ladder {1,3,5,7,15} and 5 adaptive checkpoints via round_drafters (n=" +
+              std::to_string(g_seen_n_round_drafters) + ", kind=" + std::to_string(rd0.block_kind) + ", nw=" +
+              std::to_string(rd0.n_widths) + ", max_w=" + std::to_string(rd0.widths[4]) + ", cps=" +
+              std::to_string(rd0.adaptive_checkpoints) + ")");
+    setup(0);
+    g_free_vram += 1ull << 30;
+    eo.drafter = "dflash2";
+    eo.width = 0;
+    eo.adaptive = true;
+    eo.lookup = true;
+    Engine e0;
+    const bool loaded0 = e0.load(model, eo, &err);
+    const auto& rdf = g_seen_round_drafters[0];
+    check(loaded0 && g_seen_round_fixed_width == -1 && g_seen_round_adaptive_off == 0 && g_seen_lookup_plans == 3 &&
+              g_seen_lookup_wide_plans == 3 && g_seen_n_round_drafters == 1 && rdf.block_kind == FLYX_BLOCK_DFLASH2 &&
+              rdf.n_widths >= 2 && rdf.adaptive_checkpoints == 0 && rdf.adaptive_max_width == 0 &&
+              rdf.n_tree_widths == 0,
+          "m5 --width 0 forwards round_fixed_width=-1, lookup_plans=3, lookup_wide_plans=3, and dense DFlash2 plan (n=" +
+              std::to_string(g_seen_n_round_drafters) + ", kind=" + std::to_string(rdf.block_kind) + ", nw=" +
+              std::to_string(rdf.n_widths) + ", cps=" + std::to_string(rdf.adaptive_checkpoints) + "): " + err);
+    // H2: draft_trees in auto width mode forwards tree_widths {9, 11, 15} in round_drafters.
+    setup(0);
+    g_free_vram += 1ull << 30;
+    eo.drafter = "dflash2";
+    eo.width = -1;
+    eo.draft_trees = true;
+    eo.draft_trees_given = true;
+    eo.lookup = true;
+    Engine et;
+    const bool loaded_t = et.load(model, eo, &err);
+    const auto& rdt = g_seen_round_drafters[0];
+    check(loaded_t && g_seen_n_round_drafters == 1 && rdt.block_kind == FLYX_BLOCK_DFLASH2 && rdt.n_tree_widths == 3 &&
+              rdt.tree_widths[0] == 9 && rdt.tree_widths[1] == 11 && rdt.tree_widths[2] == 15,
+          "H2 draft_trees forwards DFlash2 tree_widths {9,11,15} via round_drafters (nt=" +
+              std::to_string(rdt.n_tree_widths) + "): " + err);
+    // Implicit default draft_trees on initial fit (DeepSpec DSpark -> n_tree_widths=3) and across recommended
+    // candidate switches (tiny_gguf.gguf + tiny_draft_eagle4.flyx: EAGLE-4 [n_tree_widths=1] <-> MTP [0]).
+    {
+      const auto assets_dir = std::filesystem::path(model).parent_path();
+      const auto tiny_qwen3 = assets_dir / "tiny_qwen3.flyx";
+      const auto tiny_dspark_qwen3 = assets_dir / "tiny_dspark_qwen3.flyx";
+      check(std::filesystem::exists(tiny_qwen3) && std::filesystem::exists(tiny_dspark_qwen3),
+            "default draft_trees DeepSpec DSpark fixtures exist");
+      // (a) Direct first-fit check on DeepSpec DSpark (pure-attention Qwen3) with implicit default draft_trees.
+      {
+        setup(0);
+        g_free_vram += 1ull << 30;
+        EngineOptions eo_ds = opts();
+        eo_ds.speculative = true;
+        eo_ds.drafter = "dspark";
+        eo_ds.drafter_files = {tiny_dspark_qwen3.string()};
+        eo_ds.draft_trees = false;
+        eo_ds.draft_trees_given = false;
+        eo_ds.width = -1;
+        eo_ds.lookup = false;
+        Engine eds;
+        std::string derr;
+        const bool ok_ds = eds.load(tiny_qwen3.string(), eo_ds, &derr);
+        const bool first_has_3 = !g_est_drafter_tree_counts.empty() &&
+                                 (g_est_drafter_tree_counts.front().first == FLYX_BLOCK_DFLASH2 ||
+                                  g_est_drafter_tree_counts.front().first == FLYX_BLOCK_DSPARK) &&
+                                 g_est_drafter_tree_counts.front().second == 3;
+        check(ok_ds && first_has_3,
+              "default draft_trees: DeepSpec DSpark prices 3 tree widths on very first estimate_load (n=" +
+                  std::to_string(g_est_drafter_tree_counts.size()) + ", first_nt=" +
+                  std::to_string(g_est_drafter_tree_counts.empty() ? -1 : g_est_drafter_tree_counts.front().second) +
+                  "): " + derr);
+      }
+      // (b) Recommended candidate switches across differing draft_trees_by_default() values (EAGLE-4 <-> MTP).
+      const auto tiny_gguf = assets_dir / "tiny_gguf.gguf";
+      const auto eagle4_draft = assets_dir / "tiny_draft_eagle4.flyx";
+      check(std::filesystem::exists(tiny_gguf) && std::filesystem::exists(eagle4_draft),
+            "default draft_trees GGUF + EAGLE-4 fixtures exist");
+      const auto tmp = std::filesystem::temp_directory_path();
+      const std::string pid = std::to_string(os::process_id());
+      const std::string packed_e4_mtp = (tmp / ("flyx_m4_e4_mtp_" + pid + ".flyx")).string();
+      const std::string packed_mtp_e4 = (tmp / ("flyx_m4_mtp_e4_" + pid + ".flyx")).string();
+      struct TmpCleanup {
+        std::string a, b;
+        ~TmpCleanup() {
+          std::error_code ec;
+          std::filesystem::remove(a, ec);
+          std::filesystem::remove(b, ec);
+        }
+      } cleanup{packed_e4_mtp, packed_mtp_e4};
+      std::string werr;
+      ModelFile mf;
+      const bool ok_pack =
+          mf.open(tiny_gguf.string(), &werr) &&
+          mf.add(eagle4_draft.string(), &werr, {}, ModelFile::CompanionRole::Drafter) &&
+          modelfile::write_packed(mf, {{"recommended", {{"drafter", {"eagle4", "mtp"}}}}}, packed_e4_mtp, &werr) &&
+          modelfile::write_packed(mf, {{"recommended", {{"drafter", {"mtp", "eagle4"}}}}}, packed_mtp_e4, &werr);
+      check(ok_pack, "default draft_trees GGUF+EAGLE-4 fixture pack: " + werr);
+
+      auto verify_switch = [&](const std::string& file, uint64_t e4_bytes, uint64_t mtp_bytes,
+                               const char* expect_winner, const char* label) {
+        reset_hooks();
+        g_total_vram = 16ull << 30;
+        g_target_bytes = 2ull << 30;
+        g_eagle4_bytes = e4_bytes;
+        g_mtp_bytes = mtp_bytes;
+        g_est_runtime = true;
+        g_gpu_only_kv = true;
+        g_seq_fixed_bytes = 64ull << 20;
+        g_seq_per_ctx_bytes = 256ull << 10;  // 256 KiB/tok -> 4096 tok = 1 GiB
+        g_ws_fixed = 0;
+        g_ws_per_row = 128ull << 10;
+        g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes +
+                      std::min(e4_bytes, mtp_bytes) + g_seq_fixed_bytes + 4096ull * g_seq_per_ctx_bytes +
+                      256ull * g_ws_per_row + (128ull << 20);
+        EngineOptions eo_sw = opts();
+        eo_sw.speculative = true;
+        eo_sw.max_ctx = 4096;
+        eo_sw.drafter = "";
+        eo_sw.draft_trees = false;
+        eo_sw.draft_trees_given = false;
+        eo_sw.width = -1;
+        eo_sw.lookup = false;
+        Engine esw;
+        std::string serr;
+        const bool ok = esw.load(file, eo_sw, &serr);
+        int e4_seen = 0, mtp_seen = 0;
+        bool e4_all_trees = true, mtp_all_zero = true;
+        for (const auto& [kind, nt] : g_est_drafter_tree_counts) {
+          if (kind == FLYX_BLOCK_EAGLE4) {
+            ++e4_seen;
+            if (nt != 1) e4_all_trees = false;
+          } else if (kind == FLYX_BLOCK_MTP) {
+            ++mtp_seen;
+            if (nt != 0) mtp_all_zero = false;
+          }
+        }
+        check(ok && std::string_view(esw.drafter()) == expect_winner && e4_seen > 0 && mtp_seen > 0 &&
+                  e4_all_trees && mtp_all_zero,
+              std::string(label) + " (winner=" + esw.drafter() + ", e4_seen=" + std::to_string(e4_seen) +
+                  ", mtp_seen=" + std::to_string(mtp_seen) + ", e4_trees=" + std::to_string(e4_all_trees) +
+                  ", mtp_zero=" + std::to_string(mtp_all_zero) + "): " + serr);
+      };
+      // First candidate EAGLE-4 (implicit default tree on very first estimate_load) -> switches to MTP (no stale trees).
+      verify_switch(packed_e4_mtp, 900ull << 20, 256ull << 20, "mtp",
+                    "default draft_trees: [eagle4->mtp] prices EAGLE-4 tree on first fit and clears for MTP");
+      // First candidate MTP (no trees) -> switches to EAGLE-4 (resolves default tree on EAGLE-4's first fit).
+      verify_switch(packed_mtp_e4, 256ull << 20, 900ull << 20, "eagle4",
+                    "default draft_trees: [mtp->eagle4] resolves EAGLE-4 default tree on candidate refit");
+
+      // M1: with automatic width (-1) and an auto-selected drafter on an offloaded model, estimate_reclaimed_plain must
+      // build base_oo from make_open_options(target_m): plain target gets round_rows=1 and n_round_drafters=0, while
+      // the same-descriptor lookup-off trial keeps drafted round_rows (> 1) and n_round_drafters=1.
+      setup(0);
+      g_layer_caps = true;
+      g_est_runtime = true;
+      g_est_graph_room = 64ull << 20;
+      g_est_lookup_graph_bytes = 16ull << 20;
+      g_free_vram = (2ull << 30) + 5 * (128ull << 20) + (900ull << 20);
+      g_round_delay_us_fn = [](int drafter_kind, int width, bool /*is_adaptive*/) -> int {
+        if (drafter_kind == FLYX_BLOCK_MTP) return 100;
+        if (width > 0) return 200000;
+        return 3000;
+      };
+      EngineOptions eo_m1 = opts();
+      eo_m1.speculative = true;
+      eo_m1.drafter = "";
+      eo_m1.width = -1;
+      eo_m1.lookup = true;
+      eo_m1.gpu_layers = 4;
+      {
+        Engine em1;
+        const bool loaded_m1 = em1.load(packed_mtp_e4, eo_m1, &err);
+        check(loaded_m1 && g_est_plain_reclaim_calls > 0 && g_est_plain_reclaim_round_rows == 1 &&
+                  g_est_plain_reclaim_drafters == 0 && g_est_plain_reclaim_all_match &&
+                  g_est_same_model_nolookup_calls > 0 && g_est_same_model_nolookup_same_desc &&
+                  g_est_same_model_nolookup_drafters == 1 && g_active_open_round_rows > 1 &&
+                  g_est_same_model_nolookup_round_rows == g_active_open_round_rows &&
+                  std::string_view(em1.drafter()) == "mtp" && em1.lookup_widths().empty(),
+              "M1 estimate_reclaimed_plain recomputes round_rows from target_m (plain_calls=" +
+                  std::to_string(g_est_plain_reclaim_calls) + ", plain_rr=" +
+                  std::to_string(g_est_plain_reclaim_round_rows) + ", plain_d=" +
+                  std::to_string(g_est_plain_reclaim_drafters) + ", plain_all=" +
+                  std::to_string(g_est_plain_reclaim_all_match) + ", sm_calls=" +
+                  std::to_string(g_est_same_model_nolookup_calls) + ", sm_rr=" +
+                  std::to_string(g_est_same_model_nolookup_round_rows) + ", open_rr=" +
+                  std::to_string(g_active_open_round_rows) + ", drafter=" + std::string(em1.drafter()) + "): " + err);
+      }
+    }
+    // H2: same-model lookup candidate evaluation on a drafted offloaded model retains n_round_drafters and drafted
+    // round_rows, while plain-target reclaim evaluation receives round_rows=1 and n_round_drafters=0.
+    setup(0);
+    g_layer_caps = true;
+    g_est_runtime = true;
+    g_est_graph_room = 64ull << 20;
+    g_est_lookup_graph_bytes = 16ull << 20;
+    g_free_vram = (2ull << 30) + 5 * (128ull << 20) + (900ull << 20);
+    g_round_delay_us_fn = [](int drafter_kind, int width, bool /*is_adaptive*/) -> int {
+      if (drafter_kind == FLYX_BLOCK_MTP) return 100;
+      if (width > 0) return 50000;
+      return 300;
+    };
+    EngineOptions eo_sm = opts();
+    eo_sm.speculative = true;
+    eo_sm.drafter = "mtp";
+    eo_sm.width = -1;
+    eo_sm.lookup = true;
+    eo_sm.gpu_layers = 4;
+    {
+      Engine esm;
+      const bool loaded_sm = esm.load(model, eo_sm, &err);
+      check(loaded_sm && g_est_plain_reclaim_calls > 0 && g_est_plain_reclaim_round_rows == 1 &&
+                g_est_plain_reclaim_drafters == 0 && g_est_plain_reclaim_all_match &&
+                g_est_same_model_nolookup_calls > 0 && g_est_same_model_nolookup_same_desc &&
+                g_est_same_model_nolookup_drafters == 1 && g_active_open_round_rows > 1 &&
+                g_est_same_model_nolookup_round_rows == g_active_open_round_rows &&
+                std::string_view(esm.drafter()) == "mtp" && esm.lookup_widths().empty(),
+            "H2 same-model lookup evaluation on drafted offloaded model observes lookup-off estimate with "
+            "n_round_drafters=1 and drafted round_rows (plain_calls=" +
+                std::to_string(g_est_plain_reclaim_calls) + ", plain_rr=" +
+                std::to_string(g_est_plain_reclaim_round_rows) + ", calls=" +
+                std::to_string(g_est_same_model_nolookup_calls) + ", same_desc=" +
+                std::to_string(g_est_same_model_nolookup_same_desc) + ", drafters=" +
+                std::to_string(g_est_same_model_nolookup_drafters) + ", est_rr=" +
+                std::to_string(g_est_same_model_nolookup_round_rows) + ", open_rr=" +
+                std::to_string(g_active_open_round_rows) + ", drafter=" + std::string(esm.drafter()) +
+                ", n_lw=" + std::to_string(esm.lookup_widths().size()) + "): " + err);
+    }
+    setup(0);
+    g_free_vram += 1ull << 30;
+    EngineOptions eo_plain = opts();
+    eo_plain.speculative = false;
+    Engine ep;
+    const bool loaded_p = ep.load(model, eo_plain, &err);
+    check(loaded_p && g_seen_n_round_drafters == 0 && g_seen_lookup_wide_plans == 0,
+          "m5 speculative=false forwards n_round_drafters=0 and lookup_wide_plans=0 (got " +
+              std::to_string(g_seen_n_round_drafters) + "): " + err);
+  }
+  {  // Dense-layer OOM when session_extra (0) < extra (120 MiB) <= graph_room_bytes (160 MiB):
+     // external allocation during open #1 causes session OOM (352 MiB < 376 MiB) while measured extra (120 MiB) is
+     // already covered by graph_room_bytes (160 MiB). Must NOT trigger refit; goes straight to measure_shortfall.
+    reset_hooks();
+    g_total_vram = 16ull << 30;
+    g_layer_caps = true;
+    g_model_experts = 8;
+    g_target_bytes = 2ull << 30;
+    g_expert_bytes = 128ull << 20;
+    g_est_runtime = true;
+    g_est_session = 256ull << 20;
+    g_session_bytes = 376ull << 20;           // extra = 120 MiB <= graph_room_bytes = 160 MiB
+    g_est_graph_room = 160ull << 20;
+    g_external_alloc_on_open = 64ull << 20;   // drops free by 64 MiB on open #1 -> 352 MiB < 376 MiB -> session OOM
+    g_ws_per_row = 128ull << 10;              // 256 rows = 32 MiB
+    g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes + 8 * g_expert_bytes +
+                  g_est_session + g_est_graph_room + 256 * g_ws_per_row;
+    static bool saw_refit = false;
+    saw_refit = false;
+    struct LogGuard {
+      LogGuard() {
+        log::set_sink([](log::Level, std::string_view msg) {
+          if (msg.find("the fit again with it") != std::string_view::npos) saw_refit = true;
+        });
+      }
+      ~LogGuard() { log::set_sink(nullptr); }
+    } lg;
+    Engine e;
+    err.clear();
+    const bool loaded = e.load(model, opts(), &err);
+    const int kept = g_used_layers ? int(g_used_layers) - 1 : g_model_experts;
+    check(loaded && kept == 7 && g_open_calls == 2 && !saw_refit,
+          "session OOM with extra <= graph_room_bytes skips futile refit and lowers layers via shortfall (kept " +
+              std::to_string(kept) + ", opens " + std::to_string(g_open_calls) +
+              ", refit=" + std::to_string(saw_refit) + "): " + err);
+  }
+}
+
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__)
+__attribute__((noinline))
+#endif
+void test_offload_drafter_policy(const std::string& model, flyx_backend_api* delegated) {
+  // 1) Pure unit tests for tree_depth() and evaluate_offload_drafter():
+  //    noise-margin hysteresis, empirical & fallback tree depth pricing, and multi-drafter independence.
+  {
+    const int32_t chain3[3] = {-1, 0, 1};
+    const int32_t bush_d2[5] = {-1, -1, 0, 0, 1};
+    const int32_t tree_15_d3[15] = {-1, -1, -1, 0, 0, 1, 1, 2, 2, 3, 4, 5, 6, 7, 8};
+    check(spec::tree_depth(chain3, 3) == 3 && spec::tree_depth(bush_d2, 5) == 2 &&
+              spec::tree_depth(tree_15_d3, 15) == 3 && spec::tree_depth(nullptr, 0) == 0,
+          "tree_depth computes max root-to-leaf depth");
+  }
+  {
+    // Borderline timing within Student-t margin must NOT flip (hysteresis); clear regression beyond margin DOES drop.
+    spec::OffloadAcceptStats st;
+    st.chain_accepted = {15};
+    st.chain_trials = {30};  // Jeffreys p = 15.5/31 = 0.5 -> w=1 E[T]=1.5, w=3 E[T]=1.875
+    const std::vector<int> widths = {0, 1, 3};
+    const std::vector<int> drafters = {-1, 0, 0};
+    const std::vector<bool> trees = {false, false, false};
+    const std::vector<int> trunks = {0, 0, 0};
+    const std::vector<bool> timed = {true, true, true};
+    // plain = 10.0 ms (SE 0.3).
+    // w=1: ms = 15.6 -> ms/tok = 10.4 (excess 0.4 < Student-t margin) -> KEPT.
+    // w=3: ms = 28.0 -> ms/tok = 14.93 (excess 4.93 > 2.132 * sigma ~ 3.75) -> DROPPED.
+    const std::vector<double> ms = {10.0, 15.6, 28.0};
+    const std::vector<double> se = {0.3, 0.4, 0.3};
+    const auto ev = spec::evaluate_offload_drafter(widths, drafters, trees, trunks, ms, se, timed, 0, 10.0, 1, st);
+    check(ev.keep_round[0] && ev.keep_round[1] && !ev.keep_round[2] && ev.drafters_beating_reclaimed == 1 &&
+              ev.widest_kept_per_drafter[0] == 1 && ev.dropped_any,
+          "evaluate_offload_drafter: Student-t hysteresis keeps borderline w=1 and drops clearly slower w=3");
+  }
+  {
+    // Sample-size-derived Student-t critical multiplier: decreases with reps and exceeds z_0.95 = 1.645.
+    // At kOffloadTimingReps = 5 (df = 4, t_crit = 2.132), a 1.5-sigma excess is kept while a 2.5-sigma excess is dropped.
+    check(spec::offload_t_crit(3) > spec::offload_t_crit(5) && spec::offload_t_crit(5) > spec::offload_t_crit(20) &&
+              spec::offload_t_crit(20) > 1.645 && spec::offload_t_crit(5) > 2.1 && spec::offload_t_crit(5) < 2.2,
+          "offload_t_crit decreases monotonically with sample count and matches one-sided 95% Student-t");
+    spec::OffloadAcceptStats st;
+    st.chain_accepted = {100000};
+    st.chain_trials = {200000};  // E[T] = 1.5 with negligible acceptance SE
+    const std::vector<int> widths = {0, 1, 1};
+    const std::vector<int> drafters = {-1, 0, 0};
+    const std::vector<bool> trees = {false, false, false};
+    const std::vector<int> trunks = {0, 0, 0};
+    const std::vector<bool> timed = {true, true, true};
+    // plain = 10.0 (SE 0). Round 1: ms/tok = 10.6 (SE 0.4 -> 1.5 sigma < 2.132 -> KEPT).
+    // Round 2: ms/tok = 11.0 (SE 0.4 -> 2.5 sigma > 2.132 -> DROPPED).
+    const std::vector<double> ms = {10.0, 15.9, 16.5};
+    const std::vector<double> se = {0.0, 0.6, 0.6};
+    const auto ev = spec::evaluate_offload_drafter(widths, drafters, trees, trunks, ms, se, timed, 0, 10.0, 1, st,
+                                                   spec::kOffloadTimingReps);
+    check(ev.keep_round[1] && !ev.keep_round[2],
+          "evaluate_offload_drafter: Student-t margin at reps=5 keeps 1.5-sigma excess and drops 2.5-sigma excess");
+    const double e3 = 1.0 + 0.75 * 3.0;  // RoundChooser narrow model: 1 + 0.75 * w = 3.25
+    const auto lev_keep = spec::evaluate_offload_lookup({3}, {10.6 * e3}, {0.4 * e3}, {true}, 10.0, 0.0, true, 10.0,
+                                                        {}, 0.10, spec::kOffloadTimingReps);
+    const auto lev_drop = spec::evaluate_offload_lookup({3}, {11.0 * e3}, {0.4 * e3}, {true}, 10.0, 0.0, true, 10.0,
+                                                        {}, 0.10, spec::kOffloadTimingReps);
+    const auto lev_small_n = spec::evaluate_offload_lookup({3}, {11.0 * e3}, {0.4 * e3}, {true}, 10.0, 0.0, true, 10.0,
+                                                           {}, 0.10, 3);
+    check(lev_keep.keep_any && !lev_drop.keep_any && lev_small_n.keep_any,
+          "evaluate_offload_lookup: Student-t margin at reps=5 keeps 1.5-sigma and drops 2.5-sigma (kept at reps=3)");
+  }
+  {
+    // Tree plans:
+    // - Sampled tree (round 1): uses empirical tokens/round (2.0), NOT linear chain sum over 15 nodes.
+    // - Unsampled tree (round 2, width 15, trunk/depth 2): falls back to depth 2 (E[T] = 1 + 0.5 + 0.25 = 1.75),
+    //   NOT linear chain sum over 15 nodes (which would falsely make 22 ms look faster than 10 ms plain!).
+    spec::OffloadAcceptStats st;
+    st.chain_accepted = {40};
+    st.chain_trials = {50};  // p ~ 0.8 (linear sum over 15 nodes would be ~4.82 -> 22/4.82 = 4.6 ms/tok!)
+    st.round_tok_sum = {0.0, 24.0, 0.0};
+    st.round_tok_sq_sum = {0.0, 48.0, 0.0};  // 12 samples of exactly 2.0 tokens -> mean 2.0, SE 0.0
+    st.round_samples = {0, 12, 0};
+    st.tree_depth = {0, 3, 2};  // depth 2 at p=0.8 -> E[T] = 1 + 0.8 + 0.64 = 2.44 -> 26 / 2.44 = 10.66 ms/tok
+    const std::vector<int> widths = {0, 15, 15};
+    const std::vector<int> drafters = {-1, 0, 0};
+    const std::vector<bool> trees = {false, true, true};
+    const std::vector<int> trunks = {0, 3, 2};
+    const std::vector<double> ms = {10.0, 24.0, 32.0};
+    const std::vector<double> se = {0.1, 0.1, 0.1};
+    const std::vector<bool> timed = {true, true, true};
+    const auto ev = spec::evaluate_offload_drafter(widths, drafters, trees, trunks, ms, se, timed, 0, 10.0, 1, st);
+    check(!ev.keep_round[1] && !ev.keep_round[2] && ev.drafters_beating_reclaimed == 0,
+          "evaluate_offload_drafter: tree rounds use empirical tokens / tree depth, never linear node-count sum");
+    // Now make round 1 empirically fast (3.0 tok/round at 24 ms -> 8.0 ms/tok < 10.0 ms plain).
+    st.round_tok_sum[1] = 36.0;
+    st.round_tok_sq_sum[1] = 108.0;
+    const auto ev_fast = spec::evaluate_offload_drafter(widths, drafters, trees, trunks, ms, se, timed, 0, 10.0, 1, st);
+    check(ev_fast.keep_round[1] && !ev_fast.keep_round[2] && ev_fast.drafters_beating_reclaimed == 1,
+          "evaluate_offload_drafter: empirically fast tree round is kept while slow unsampled tree is dropped");
+  }
+  {
+    // Multi-drafter independence: drafter 0 fast, drafter 1 slow (including drafter 1's width-0 warm-up round!).
+    spec::OffloadAcceptStats st;
+    st.chain_accepted = {40, 2};
+    st.chain_trials = {50, 50};
+    const std::vector<int> widths = {0, 3, 0, 3};
+    const std::vector<int> drafters = {-1, 0, 1, 1};
+    const std::vector<bool> trees = {false, false, false, false};
+    const std::vector<int> trunks = {0, 0, 0, 0};
+    const std::vector<double> ms = {10.0, 12.0, 11.0, 25.0};
+    const std::vector<double> se = {0.1, 0.1, 0.1, 0.1};
+    const std::vector<bool> timed = {true, true, true, true};
+    const auto ev = spec::evaluate_offload_drafter(widths, drafters, trees, trunks, ms, se, timed, 0, 10.0, 2, st);
+    check(ev.keep_round[0] && ev.keep_round[1] && !ev.keep_round[2] && !ev.keep_round[3] &&
+              ev.drafters_beating_reclaimed == 1 && ev.widest_kept_per_drafter[0] == 3 &&
+              ev.widest_kept_per_drafter[1] == 0,
+          "evaluate_offload_drafter: evaluates drafters independently and drops slow drafter's warm-up round");
+  }
+
+  // Reference plain greedy tokens for Gate 4 verification across all end-to-end tests below.
+  const auto assets = std::filesystem::path(model).parent_path();
+  const std::string tiny_base = (assets / "tiny_gguf.gguf").string();
+  const std::string tiny_draft = (assets / "tiny_draft_q8.gguf").string();
+  auto base_opts = []() {
+    EngineOptions eo;
+    eo.backend = "test-host-kv";
+    eo.max_ctx = 4096;
+    eo.prefill_chunk = 256;
+    eo.kv_method = "exact";
+    eo.kv_ram = int64_t(4ull << 30);
+    eo.speculative = true;
+    eo.lookup = false;
+    eo.plan_switch = "off";
+    return eo;
+  };
+  std::vector<int32_t> plain_ref_tokens;
+  {
+    reset_hooks();
+    g_total_vram = 16ull << 30;
+    g_free_vram = 15ull << 30;
+    EngineOptions eo = base_opts();
+    eo.speculative = false;
+    eo.drafter = "none";
+    Engine e;
+    std::string err;
+    check(e.load(tiny_base, eo, &err), "offload drafter policy: plain reference load: " + err);
+    plain_ref_tokens = tokens(e);
+    check(!plain_ref_tokens.empty(), "offload drafter policy: plain reference produces tokens");
+  }
+
+  const std::string packed_dflash =
+      (std::filesystem::temp_directory_path() /
+       ("elastic_load_offload_df-" + std::to_string(os::process_id()) + ".flyx"))
+          .string();
+  const std::string packed_mtp =
+      (std::filesystem::temp_directory_path() /
+       ("elastic_load_offload_mtp-" + std::to_string(os::process_id()) + ".flyx"))
+          .string();
+  {
+    ModelFile two;
+    std::string werr;
+    check(two.open(tiny_base, &werr) &&
+              two.add(tiny_draft, &werr, {}, ModelFile::CompanionRole::Drafter) &&
+              modelfile::write_packed(two, {{"recommended", {{"drafter", {"dflash2"}}}}}, packed_dflash, &werr) &&
+              modelfile::write_packed(two, {{"recommended", {{"drafter", {"mtp"}}}}}, packed_mtp, &werr),
+          "write packed recommended fixtures for offload drafter policy: " + werr);
+  }
+
+  // 2) Finite mapped-read rate (ABI 86 mapped_read_bytes_per_ms): saved_ms > 0 decides between keep vs disable.
+  ScopedFakeClock fake_clock;
+  //    With 4 resident experts + 512 MiB DFlash2, reclaiming DFlash2 recovers 4 experts (512 MiB pinned).
+  //    On the virtual clock, plain = 20.0 ms and the slow drafter = 8.0 ms (beats 20.0 ms plain at any p >= 0!).
+  //    - At mapped_read_bytes_per_ms = 35e6 B/ms -> saved_ms = 15.3 ms -> plain_ms_est ~ 4.7 ms ->
+  //      auto-disables drafter and reclaims all 8 experts!
+  //    - At mapped_read_bytes_per_ms = 1e12 B/ms -> saved_ms ~ 0 -> plain_ms_est ~ 20.0 ms -> keeps drafter!
+  //    - Fast drafter (0.1 ms virtual delay) even at 35e6 B/ms -> beats 4.7 ms -> keeps drafter!
+  {
+    auto setup_mapped = [&](double mapped_rate, int draft_us) {
+      reset_hooks();
+      g_total_vram = 16ull << 30;
+      g_expert_caps = true;
+      g_mapped_experts = true;
+      g_model_experts = 8;
+      g_target_bytes = 2ull << 30;
+      g_expert_bytes = 128ull << 20;
+      g_dflash_bytes = 512ull << 20;
+      g_dflash_savings = 0;
+      g_session_bytes = 256ull << 20;
+      g_ws_per_row = 128ull << 10;
+      g_est_runtime = true;
+      g_mapped_read_bytes_per_ms = mapped_rate;
+      // Room for target (2 GiB) + 4 experts (512 MiB) + DFlash2 (512 MiB) + session + 256-row prefill + 64 MiB.
+      // Without DFlash2, all 8 experts fit!
+      g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes + 8 * g_expert_bytes +
+                    g_session_bytes + 256 * g_ws_per_row + (64ull << 20);
+      g_round_delay_us_fn = [draft_us](int dk, int w, bool) {
+        if (dk == 0 && w == 0) return 20000;  // plain ~ 20.3 ms
+        return draft_us;
+      };
+    };
+    std::string err;
+    {  // 2a) Realistic mapped rate -> saved_ms > 0 lowers plain_ms_est -> auto-disables & reclaims all 8 experts.
+      setup_mapped(35e6, 8000);
+      EngineOptions eo = base_opts();
+      Engine e;
+      const bool loaded = e.load(packed_dflash, eo, &err);
+      const int kept = g_used_experts ? int(g_used_experts) - 1 : g_model_experts;
+      check(loaded && std::string_view(e.drafter()) == "none" && kept == 8 && tokens(e) == plain_ref_tokens,
+            "mapped offload with finite mapped_read_bytes_per_ms disables slow drafter, reclaims 8 experts, and "
+            "matches plain tokens (drafter=" +
+                std::string(e.drafter()) + ", kept=" + std::to_string(kept) + "): " + err);
+    }
+    {  // 2b) Same 8 ms drafter with negligible saved_ms (1e12 B/ms) -> stays enabled!
+      setup_mapped(1e12, 8000);
+      EngineOptions eo = base_opts();
+      Engine e;
+      const bool loaded = e.load(packed_dflash, eo, &err);
+      const int kept = g_used_experts ? int(g_used_experts) - 1 : g_model_experts;
+      check(loaded && std::string_view(e.drafter()) == "dflash2" && kept == 4 && tokens(e) == plain_ref_tokens,
+            "same 8 ms drafter stays enabled when saved_ms ~ 0 (drafter=" + std::string(e.drafter()) +
+                ", kept=" + std::to_string(kept) + "): " + err);
+    }
+    {  // 2c) Fast drafter (0.1 ms delay -> ~2.3 ms) beats 5.0 ms plain_ms_est even at 35e6 B/ms -> stays enabled!
+      setup_mapped(35e6, 100);
+      EngineOptions eo = base_opts();
+      Engine e;
+      const bool loaded = e.load(packed_dflash, eo, &err);
+      check(loaded && std::string_view(e.drafter()) == "dflash2" && tokens(e) == plain_ref_tokens,
+            "fast offloaded drafter beats reclaimed plain_ms_est and stays enabled (drafter=" +
+                std::string(e.drafter()) + "): " + err);
+    }
+  }
+
+  // 3) Dense-layer offload (g_layer_caps = true) with finite DMA link_rate -> disables slow drafter & reclaims layers.
+  {
+    reset_hooks();
+    g_total_vram = 16ull << 30;
+    g_layer_caps = true;
+    g_model_experts = 8;
+    g_target_bytes = 2ull << 30;
+    g_expert_bytes = 128ull << 20;  // 8 dense layers * 128 MiB
+    g_dflash_bytes = 256ull << 20;  // reclaiming DFlash2 recovers 2 dense layers (256 MiB pageable)
+    g_dflash_savings = 0;
+    g_session_bytes = 256ull << 20;
+    g_ws_per_row = 128ull << 10;
+    g_est_runtime = true;
+    g_link_rate_bytes_per_ms = 15e6;  // 15 GB/s -> 256 MiB / 15e6 = 17.9 ms saved!
+    delegated->link_rate = hook_link_rate;
+    g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes + 8 * g_expert_bytes +
+                  g_session_bytes + 256 * g_ws_per_row + (64ull << 20);
+    g_round_delay_us_fn = [](int dk, int w, bool) { return (dk == 0 && w == 0) ? 20000 : 8000; };
+    EngineOptions eo = base_opts();
+    Engine e;
+    std::string err;
+    const bool loaded = e.load(packed_dflash, eo, &err);
+    delegated->link_rate = nullptr;
+    const int kept_layers = g_used_layers ? int(g_used_layers) - 1 : 8;
+    check(loaded && std::string_view(e.drafter()) == "none" && kept_layers == 8 && tokens(e) == plain_ref_tokens,
+          "dense-layer offload disables slow drafter via DMA link_rate, reclaims all 8 layers, and matches plain "
+          "tokens (drafter=" +
+              std::string(e.drafter()) + ", layers=" + std::to_string(kept_layers) + "): " + err);
+  }
+
+  // 4) Recommended drafter list (["dflash2", "mtp"]) in packed file:
+  //    - When dflash2 is slow while offloading and mtp is fast -> advances to mtp (NOT straight to none!).
+  //    - When BOTH dflash2 and mtp are slow while offloading -> falls back cleanly to none.
+  {
+    const std::string packed_rec =
+        (std::filesystem::temp_directory_path() /
+         ("elastic_load_offload_rec-" + std::to_string(os::process_id()) + ".flyx"))
+            .string();
+    {
+      ModelFile two;
+      std::string werr;
+      check(two.open(tiny_base, &werr) &&
+                two.add(tiny_draft, &werr, {}, ModelFile::CompanionRole::Drafter) &&
+                modelfile::write_packed(two, {{"recommended", {{"drafter", {"dflash2", "mtp"}}}}}, packed_rec, &werr),
+            "write packed file with recommended [dflash2, mtp]: " + werr);
+    }
+    auto run_rec = [&](int mtp_us, const std::string& label, const std::string& expect_drafter) {
+      reset_hooks();
+      g_total_vram = 16ull << 30;
+      g_expert_caps = true;
+      g_mapped_experts = true;
+      g_model_experts = 8;
+      g_target_bytes = 2ull << 30;
+      g_expert_bytes = 128ull << 20;
+      g_dflash_bytes = 384ull << 20;
+      g_dflash_savings = 0;
+      g_mtp_bytes = 256ull << 20;  // both dflash2 and mtp offload experts (5 and 6 resident respectively)
+      g_session_bytes = 256ull << 20;
+      g_ws_per_row = 128ull << 10;
+      g_est_runtime = true;
+      g_mapped_read_bytes_per_ms = 1e12;
+      g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes + 8 * g_expert_bytes +
+                    g_session_bytes + 256 * g_ws_per_row + (64ull << 20);
+      g_round_delay_us_fn = [mtp_us](int dk, int w, bool) {
+        if (dk == 0 && w == 0) return 2000;
+        if (dk == FLYX_BLOCK_DFLASH2) return 20000;  // guaranteed slower than 2 ms plain
+        return mtp_us;
+      };
+      EngineOptions eo = base_opts();
+      Engine e;
+      std::string err;
+      const bool loaded = e.load(packed_rec, eo, &err);
+      bool bogus_not_load = false;
+      for (const auto& a : e.load_adjustments())
+        if (a.kind == "drafter" && a.detail.find("does not load") != std::string::npos) bogus_not_load = true;
+      check(loaded && e.drafter() == expect_drafter && !bogus_not_load && tokens(e) == plain_ref_tokens,
+            label + " (got drafter=" + std::string(e.drafter()) + "): " + err);
+    };
+    run_rec(400, "recommended [dflash2, mtp]: slow dflash2 falls back to fast mtp before none", "mtp");
+    run_rec(20000, "recommended [dflash2, mtp]: slow dflash2 and slow mtp fall back to none", "none");
+    std::error_code ec;
+    std::filesystem::remove(packed_rec, ec);
+  }
+
+  // 5) Multi-drafter (--drafter all): slow dflash2 pruned, fast mtp kept, e.drafter() updates to "mtp".
+  {
+    reset_hooks();
+    g_total_vram = 16ull << 30;
+    g_expert_caps = true;
+    g_mapped_experts = true;
+    g_model_experts = 8;
+    g_target_bytes = 2ull << 30;
+    g_expert_bytes = 128ull << 20;
+    g_dflash_bytes = 256ull << 20;
+    g_dflash_savings = 0;
+    g_mtp_bytes = 128ull << 20;
+    g_session_bytes = 256ull << 20;
+    g_ws_per_row = 128ull << 10;
+    g_est_runtime = true;
+    g_mapped_read_bytes_per_ms = 1e12;
+    g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes + 8 * g_expert_bytes +
+                  g_session_bytes + 256 * g_ws_per_row + (64ull << 20);
+    g_round_delay_us_fn = [](int dk, int w, bool) {
+      if (dk == 0 && w == 0) return 2000;
+      if (dk == FLYX_BLOCK_DFLASH2) return 20000;  // slow
+      return 400;                                  // mtp fast
+    };
+    EngineOptions eo = base_opts();
+    eo.drafter = "all";
+    eo.gpu_experts = 4;  // offloaded with both drafters fitting in VRAM
+    eo.drafter_files = {tiny_draft};
+    eo.drafter_files_auto = true;
+    Engine e;
+    std::string err;
+    const bool loaded = e.load(tiny_base, eo, &err);
+    check(loaded && std::string_view(e.drafter()) == "mtp" && tokens(e) == plain_ref_tokens,
+          "--drafter all prunes slow dflash2, keeps fast mtp, updates drafter() to mtp, and matches plain tokens "
+          "(drafter=" +
+              std::string(e.drafter()) + "): " + err);
+  }
+
+  // 6) Width-capping + adaptive-plan teardown & re-lowering:
+  //    - Keep only w=1 (1 checkpoint < 2) -> adaptive plan freed and NOT re-lowered.
+  //    - Keep w=1, 3 (2 checkpoints >= 2) -> adaptive plan freed AND re-lowered for {1, 3}.
+  {
+    auto run_cap = [&](int max_fast_w, int expect_lowered, const std::vector<int>& expect_cps, const std::string& label) {
+      reset_hooks();
+      g_total_vram = 16ull << 30;
+      g_expert_caps = true;
+      g_mapped_experts = true;
+      g_model_experts = 8;
+      g_target_bytes = 2ull << 30;
+      g_expert_bytes = 128ull << 20;
+      g_mtp_bytes = 256ull << 20;
+      g_session_bytes = 256ull << 20;
+      g_ws_per_row = 128ull << 10;
+      g_est_runtime = true;
+      g_mapped_read_bytes_per_ms = 1e12;
+      g_allow_adaptive_mock = true;
+      g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes + 8 * g_expert_bytes +
+                    g_session_bytes + 256 * g_ws_per_row + (64ull << 20);
+      g_round_delay_us_fn = [max_fast_w](int dk, int w, bool) {
+        if (dk == 0 && w == 0) return 2000;
+        return w <= max_fast_w ? 400 : 25000;
+      };
+      EngineOptions eo = base_opts();
+      Engine e;
+      std::string err;
+      const bool loaded = e.load(packed_mtp, eo, &err);
+      int max_kept_w = 0;
+      for (int w : e.widths()) max_kept_w = std::max(max_kept_w, w);
+      const bool cps_ok = expect_cps.empty() ? (g_adaptive_lowered == expect_lowered)
+                                             : (g_adaptive_lowered == expect_lowered &&
+                                                g_last_adaptive_checkpoints == expect_cps);
+      check(loaded && std::string_view(e.drafter()) == "mtp" && max_kept_w == max_fast_w && g_adaptive_freed == 1 &&
+                cps_ok && tokens(e) == plain_ref_tokens,
+            label + " (max_w=" + std::to_string(max_kept_w) + ", lowered=" + std::to_string(g_adaptive_lowered) +
+                ", freed=" + std::to_string(g_adaptive_freed) + "): " + err);
+    };
+    run_cap(1, 1, {}, "width cap to w<=1 frees adaptive plan and does not re-lower");
+    run_cap(3, 2, {1, 3}, "width cap to w<=3 frees stale adaptive plan and re-lowers for {1, 3}");
+  }
+
+  // 7) Explicit --drafter-file without --drafter AND explicit --drafter mtp are preserved even when slow;
+  //    auto-attached drafter files (drafter_files_auto = true) are auto-disabled after calibration.
+  {
+    auto run_explicit = [&](const std::string& drafter_opt, bool use_file, bool file_auto, int gpu_exp,
+                            const std::string& expect_drafter, int min_opens, const std::string& label) {
+      reset_hooks();
+      g_total_vram = 16ull << 30;
+      g_expert_caps = true;
+      g_mapped_experts = true;
+      g_model_experts = 8;
+      g_target_bytes = 2ull << 30;
+      g_expert_bytes = 128ull << 20;
+      g_dflash_bytes = 384ull << 20;
+      g_dflash_savings = 0;
+      g_mtp_bytes = 256ull << 20;
+      g_session_bytes = 256ull << 20;
+      g_ws_per_row = 128ull << 10;
+      g_est_runtime = true;
+      g_mapped_read_bytes_per_ms = 1e12;
+      g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes + 8 * g_expert_bytes +
+                    g_session_bytes + 256 * g_ws_per_row + (64ull << 20);
+      g_round_delay_us_fn = [](int dk, int w, bool) { return (dk == 0 && w == 0) ? 2000 : 25000; };
+      EngineOptions eo = base_opts();
+      eo.drafter = drafter_opt;
+      if (gpu_exp >= 0) eo.gpu_experts = gpu_exp;
+      if (use_file) {
+        eo.drafter_files = {tiny_draft};
+        eo.drafter_files_auto = file_auto;
+      }
+      Engine e;
+      std::string err;
+      const bool loaded = e.load(tiny_base, eo, &err);
+      check(loaded && e.drafter() == expect_drafter && g_open_calls >= min_opens && tokens(e) == plain_ref_tokens,
+            label + " (got drafter=" + std::string(e.drafter()) + ", opens=" + std::to_string(g_open_calls) +
+                "): " + err);
+    };
+    run_explicit("", true, false, -1, "mtp+dflash2", 1,
+                 "explicit --drafter-file without --drafter is preserved even when slow");
+    run_explicit("", true, true, 4, "none", 2,
+                 "auto-fetched companion drafter file is auto-disabled after offload calibration");
+    run_explicit("mtp", false, false, -1, "mtp", 1, "explicit --drafter mtp is preserved even when slow");
+
+    // 7b) Partial-slow explicit --drafter and --drafter-file: narrow/one drafter fast, wide/other drafter slow.
+    //     Must NEVER silently width-cap, free adaptive plans, or prune a drafter on explicit selections.
+    {
+      reset_hooks();
+      g_total_vram = 16ull << 30;
+      g_expert_caps = true;
+      g_mapped_experts = true;
+      g_model_experts = 8;
+      g_target_bytes = 2ull << 30;
+      g_expert_bytes = 128ull << 20;
+      g_mtp_bytes = 256ull << 20;
+      g_session_bytes = 256ull << 20;
+      g_ws_per_row = 128ull << 10;
+      g_est_runtime = true;
+      g_mapped_read_bytes_per_ms = 1e12;
+      g_allow_adaptive_mock = true;
+      g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes + 8 * g_expert_bytes +
+                    g_session_bytes + 256 * g_ws_per_row + (64ull << 20);
+      g_round_delay_us_fn = [](int dk, int w, bool) {
+        if (dk == 0 && w == 0) return 2000;
+        return w <= 1 ? 400 : 15000;
+      };
+      EngineOptions eo = base_opts();
+      eo.drafter = "mtp";
+      Engine e;
+      std::string err;
+      const bool loaded = e.load(tiny_base, eo, &err);
+      int max_kept_w = 0;
+      for (int w : e.widths()) max_kept_w = std::max(max_kept_w, w);
+      check(loaded && std::string_view(e.drafter()) == "mtp" && max_kept_w > 1 && g_adaptive_freed == 0 &&
+                tokens(e) == plain_ref_tokens,
+            "explicit --drafter mtp with partial-slow wide rounds is NOT width-capped or adaptive-freed (max_w=" +
+                std::to_string(max_kept_w) + ", adaptive_freed=" + std::to_string(g_adaptive_freed) + "): " + err);
+    }
+    {
+      reset_hooks();
+      g_total_vram = 16ull << 30;
+      g_expert_caps = true;
+      g_mapped_experts = true;
+      g_model_experts = 8;
+      g_target_bytes = 2ull << 30;
+      g_expert_bytes = 128ull << 20;
+      g_dflash_bytes = 256ull << 20;
+      g_dflash_savings = 0;
+      g_mtp_bytes = 128ull << 20;
+      g_session_bytes = 256ull << 20;
+      g_ws_per_row = 128ull << 10;
+      g_est_runtime = true;
+      g_mapped_read_bytes_per_ms = 1e12;
+      g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes + 8 * g_expert_bytes +
+                    g_session_bytes + 256 * g_ws_per_row + (64ull << 20);
+      g_round_delay_us_fn = [](int dk, int w, bool) {
+        if (dk == 0 && w == 0) return 2000;
+        if (dk == FLYX_BLOCK_DFLASH2) return 15000;  // slow dflash2
+        return 400;                                  // fast mtp
+      };
+      EngineOptions eo = base_opts();
+      eo.drafter_files = {tiny_draft};
+      eo.drafter_files_auto = false;
+      Engine e;
+      std::string err;
+      const bool loaded = e.load(tiny_base, eo, &err);
+      check(loaded && std::string_view(e.drafter()) == "mtp+dflash2" && tokens(e) == plain_ref_tokens,
+            "explicit --drafter-file with slow dflash2 and fast mtp is NOT pruned to mtp (got drafter=" +
+                std::string(e.drafter()) + "): " + err);
+    }
+  }
+
+  // 8) Prompt lookup offload evaluation: unit tests for evaluate_offload_lookup() plus end-to-end gather-buffer
+  //    reclamation, narrow width capping, explicit --lookup preservation, and combined drafter+lookup disable.
+  {
+    // 8a) Unit tests for spec::evaluate_offload_lookup().
+    {
+      // Zero displacement penalty (plain_ms_no_lookup == plain_ms): Student-t hysteresis keeps borderline w=3,
+      // drops clearly slower w=7 and w=15, and drops wide w=31 when w=15 is dropped.
+      // 1 + 0.75 * 3 = 3.25 -> 33.3 / 3.25 = 10.25 ms/tok vs plain 10.0 (SE 0.4 -> within margin).
+      // 1 + 0.75 * 7 = 6.25 -> 80.0 / 6.25 = 12.8 ms/tok; 1 + 0.75 * 15 = 12.25 -> 150.0 / 12.25 = 12.24 ms/tok.
+      const std::vector<int> gw = {3, 7, 15, 31};
+      const std::vector<double> lms = {33.3, 80.0, 150.0, 40.0};
+      const std::vector<double> lse = {0.5, 0.3, 0.3, 0.3};
+      const std::vector<bool> ltimed = {true, true, true, true};
+      const auto ev = spec::evaluate_offload_lookup(gw, lms, lse, ltimed, 10.0, 0.4, true, 10.0, {});
+      check(ev.keep_any && ev.dropped_any && ev.max_narrow_width == 3 && ev.keep_width[0] && !ev.keep_width[1] &&
+                !ev.keep_width[2] && !ev.keep_width[3],
+            "evaluate_offload_lookup: Student-t hysteresis keeps borderline w=3 and drops slower w=7/15 and dependent "
+            "wide w=31");
+    }
+    {
+      // Gather-buffer displacement penalty: plain drops from 20.0 ms to 15.0 ms without lookup (5.0 ms penalty).
+      // Even though w=3 hits at 12.0 ms/tok (< 20.0 ms), 10% token share cannot repay displacement penalty ->
+      // disables all lookup widths.
+      const std::vector<int> gw = {3, 7, 15};
+      const std::vector<double> lms = {39.0, 100.0, 180.0};
+      const std::vector<double> lse = {0.2, 0.2, 0.2};
+      const std::vector<bool> ltimed = {true, true, true};
+      const std::vector<double> t_cap = {18.5, 19.2, 20.0};
+      const auto ev = spec::evaluate_offload_lookup(gw, lms, lse, ltimed, 20.0, 0.2, true, 15.0, t_cap);
+      check(!ev.keep_any && ev.dropped_any && ev.max_narrow_width == 0,
+            "evaluate_offload_lookup: permanent gather-buffer displacement penalty disables lookup");
+    }
+    {
+      // Narrower width wins: w=3 is fast (4.0 ms -> ~1.23 ms/tok) and small penalty (0.5 ms vs disabled), while
+      // w=7 (120 ms -> 19.2 ms/tok) and w=15 (240 ms -> 19.6 ms/tok) lose once displacement penalty is priced ->
+      // caps to max_narrow_width == 3.
+      const std::vector<int> gw = {3, 7, 15, 31};
+      const std::vector<double> lms = {4.0, 120.0, 240.0, 80.0};
+      const std::vector<double> lse = {0.1, 0.2, 0.2, 0.2};
+      const std::vector<bool> ltimed = {true, true, true, true};
+      const std::vector<double> t_cap = {18.0, 19.0, 20.0, 20.0};
+      const auto ev = spec::evaluate_offload_lookup(gw, lms, lse, ltimed, 20.0, 0.1, true, 17.5, t_cap);
+      check(ev.keep_any && ev.dropped_any && ev.max_narrow_width == 3 && ev.keep_width[0] && !ev.keep_width[1] &&
+                !ev.keep_width[2] && !ev.keep_width[3],
+            "evaluate_offload_lookup: caps to narrow width w=3 when w=3 beats reclaimed plain and w>=7 lose");
+    }
+    {
+      // Narrow w=15 matches RoundChooser's linear acceptance (1 + 0.75 * 15 = 12.25 tok/hit, NOT geometric ~3.96):
+      // 90 ms at w=15 -> 7.35 ms/tok < 10.0 ms plain -> KEPT, so wide w=31 (180 ms -> ~7.1 ms/tok) survives too!
+      const std::vector<int> gw = {3, 7, 15, 31};
+      const std::vector<double> lms = {25.0, 50.0, 90.0, 180.0};
+      const std::vector<double> lse = {0.2, 0.2, 0.2, 0.2};
+      const std::vector<bool> ltimed = {true, true, true, true};
+      const auto ev = spec::evaluate_offload_lookup(gw, lms, lse, ltimed, 10.0, 0.1, true, 10.0, {});
+      check(ev.keep_any && !ev.dropped_any && ev.max_narrow_width == 15 && ev.keep_width[2] && ev.keep_width[3],
+            "evaluate_offload_lookup: w=15 uses RoundChooser's 1 + 0.75*w (12.25 tok/hit) so fast w=15 and w=31 stay");
+    }
+    {
+      // Token-share blending: at hit_rate = 0.10, w=15 hitting at 10.0 ms/tok (122.5 ms / 12.25) saves 1.0 ms/tok
+      // across the 10% copied token share, which MUST NOT outweigh a 5.0 ms permanent displacement penalty on plain!
+      // (Round-share weighting inflated the hit share with w to 57.6% and falsely kept w=15.)
+      const std::vector<int> gw = {15};
+      const std::vector<double> lms = {122.5};
+      const std::vector<double> lse = {0.2};
+      const std::vector<bool> ltimed = {true};
+      const std::vector<double> t_cap = {20.0};
+      const auto ev = spec::evaluate_offload_lookup(gw, lms, lse, ltimed, 20.0, 0.1, true, 15.0, t_cap, 0.10);
+      check(!ev.keep_any && ev.dropped_any && ev.max_narrow_width == 0,
+            "evaluate_offload_lookup: blends by token share so wide w=15 does not inflate hit share vs displacement");
+    }
+    {
+      // Lowest blended cost wins among passing narrow widths: all of w=3, 7, 15 beat disabled plain (19.6 ms),
+      // yet w=3 has the lowest blend_ms_tok (17.575 vs 18.13 vs 18.5) because it reclaims more resident experts ->
+      // picks max_narrow_width == 3 rather than the widest passing width (15).
+      const std::vector<int> gw = {3, 7, 15, 31};
+      const std::vector<double> lms = {16.25, 31.25, 61.25, 100.0};
+      const std::vector<double> lse = {0.1, 0.1, 0.1, 0.1};
+      const std::vector<bool> ltimed = {true, true, true, true};
+      const std::vector<double> t_cap = {19.0, 19.6, 20.0, 20.0};
+      const auto ev = spec::evaluate_offload_lookup(gw, lms, lse, ltimed, 20.0, 0.1, true, 19.6, t_cap, 0.10);
+      check(ev.keep_any && ev.dropped_any && ev.max_narrow_width == 3 && ev.keep_width[0] && !ev.keep_width[1] &&
+                !ev.keep_width[2] && !ev.keep_width[3],
+            "evaluate_offload_lookup: picks passing narrow width with lowest blend_ms_tok (w=3 over passing w=7/15)");
+    }
+
+    // 8b) End-to-end mapped MoE offload with gather-buffer displacement (36 MiB/row: 16 rows = 576 MiB, 4 rows = 144
+    // MiB, 1 row = 36 MiB under R>=1 gather; freeing 15 rows reclaims 540 MiB >= 4 experts, 12 rows reclaims 432 MiB =
+    // 3 experts).
+    auto setup_lookup = [&](double mapped_rate, std::function<int(int, int, bool)> delay_fn) {
+      reset_hooks();
+      g_total_vram = 16ull << 30;
+      g_expert_caps = true;
+      g_mapped_experts = true;
+      g_model_experts = 8;
+      g_target_bytes = 2ull << 30;
+      g_expert_bytes = 128ull << 20;
+      g_dflash_bytes = 256ull << 20;
+      g_dflash_savings = 0;
+      g_session_bytes = 256ull << 20;
+      g_est_gather_row = 36ull << 20;  // 16 rows = 576 MiB, 4 rows = 144 MiB, 1 row = 36 MiB
+      g_size_add_gather = true;
+      g_ws_per_row = 128ull << 10;
+      g_est_runtime = true;
+      g_mapped_read_bytes_per_ms = mapped_rate;
+      // Room for target (2 GiB) + 8 experts (1 GiB) + session (256 MiB) + 256-row prefill + 96 MiB (1 row = 36 MiB +
+      // 60 MiB slack). With 16-row lookup gather buffers (576 MiB), only 4 experts fit; 4-row cap fits 7; disabled (1
+      // gather row) fits all 8!
+      g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes + 8 * g_expert_bytes +
+                    g_session_bytes + 256 * g_ws_per_row + (96ull << 20);
+      g_round_delay_us_fn = std::move(delay_fn);
+    };
+    auto find_adj = [](const Engine& e, const std::string& kind) -> const LoadAdjustment* {
+      for (const auto& a : e.load_adjustments())
+        if (a.kind == kind) return &a;
+      return nullptr;
+    };
+
+    std::string err;
+    {  // Default lookup=true (auto): slow lookup disabled, reclaims all 16 gather rows -> 8 experts, real drafts sent.
+      setup_lookup(35e6, [](int dk, int w, bool) {
+        if (dk == 0 && w == 0) return 20000;
+        return 40000;
+      });
+      EngineOptions eo = base_opts();
+      eo.drafter = "none";
+      eo.lookup = true;
+      eo.lookup_given = false;
+      Engine e;
+      const bool loaded = e.load(tiny_base, eo, &err);
+      const int kept = g_used_experts ? int(g_used_experts) - 1 : g_model_experts;
+      const LoadAdjustment* la = find_adj(e, "lookup");
+      check(loaded && kept == 8 && e.lookup_widths().empty() && g_given_non_null_drafts > 0 && la && la->from == "on" &&
+                la->to == "off" && tokens(e) == plain_ref_tokens,
+            "offload lookup auto-disables when slower, passes real calibration drafts, reclaims all 8 experts, and "
+            "matches plain tokens (kept=" +
+                std::to_string(kept) + ", drafts=" + std::to_string(g_given_non_null_drafts) + "): " + err);
+    }
+    {  // Narrower lookup width wins: w=3 fast, w>=7 slow -> caps to {3}, shrinks gather buffers -> 7 experts.
+      setup_lookup(200e6, [](int dk, int w, bool) {
+        if (dk == 0 && w == 0) return 20000;
+        if (w <= 3) return 100;
+        return 150000;
+      });
+      EngineOptions eo = base_opts();
+      eo.drafter = "none";
+      eo.lookup = true;
+      eo.lookup_given = false;
+      Engine e;
+      const bool loaded = e.load(tiny_base, eo, &err);
+      const int kept = g_used_experts ? int(g_used_experts) - 1 : g_model_experts;
+      const LoadAdjustment* la = find_adj(e, "lookup");
+      const std::vector<int> expect_w = {3};
+      check(loaded && kept == 7 && e.lookup_widths() == expect_w && la && la->from == "on" && la->to == "max 3" &&
+                tokens(e) == plain_ref_tokens,
+            "offload lookup caps to winning narrow width {3}, shrinks gather buffers to reclaim 7 experts, and "
+            "matches plain tokens (kept=" +
+                std::to_string(kept) + ", n_w=" + std::to_string(e.lookup_widths().size()) + "): " + err);
+    }
+    {  // Explicit --lookup (lookup_given = true): preserved in 1 open even when slow, advisory warning only.
+      setup_lookup(35e6, [](int dk, int w, bool) {
+        if (dk == 0 && w == 0) return 20000;
+        return 40000;
+      });
+      EngineOptions eo = base_opts();
+      eo.drafter = "none";
+      eo.lookup = true;
+      eo.lookup_given = true;
+      Engine e;
+      const bool loaded = e.load(tiny_base, eo, &err);
+      const int kept = g_used_experts ? int(g_used_experts) - 1 : g_model_experts;
+      check(loaded && kept == 4 && !e.lookup_widths().empty() && g_open_calls == 1 && !find_adj(e, "lookup") &&
+                tokens(e) == plain_ref_tokens,
+            "explicit --lookup preserves lookup in 1 open even when slower on offload (kept=" + std::to_string(kept) +
+                ", opens=" + std::to_string(g_open_calls) + "): " + err);
+    }
+    {  // Explicit --lookup partial-slow (w=3 fast, w>=7 slow): preserves all widths in 1 open with advisory warning.
+      setup_lookup(200e6, [](int dk, int w, bool) {
+        if (dk == 0 && w == 0) return 20000;
+        if (w <= 3) return 100;
+        return 120000;
+      });
+      EngineOptions eo = base_opts();
+      eo.drafter = "none";
+      eo.lookup = true;
+      eo.lookup_given = true;
+      Engine e;
+      const bool loaded = e.load(tiny_base, eo, &err);
+      const int kept = g_used_experts ? int(g_used_experts) - 1 : g_model_experts;
+      check(loaded && kept == 4 && e.lookup_widths().size() > 1 && g_open_calls == 1 && !find_adj(e, "lookup") &&
+                tokens(e) == plain_ref_tokens,
+            "explicit --lookup with partial-slow wide widths preserves all widths in 1 open (kept=" +
+                std::to_string(kept) + ", n_w=" + std::to_string(e.lookup_widths().size()) + "): " + err);
+    }
+    {  // Explicit --no-lookup: 0 gather buffers, 8 experts in 1 open.
+      setup_lookup(35e6, [](int dk, int w, bool) { return (dk == 0 && w == 0) ? 20000 : 40000; });
+      EngineOptions eo = base_opts();
+      eo.drafter = "none";
+      eo.lookup = false;
+      eo.lookup_given = true;
+      Engine e;
+      const bool loaded = e.load(tiny_base, eo, &err);
+      const int kept = g_used_experts ? int(g_used_experts) - 1 : g_model_experts;
+      check(loaded && kept == 8 && e.lookup_widths().empty() && g_open_calls == 1 && !find_adj(e, "lookup") &&
+                tokens(e) == plain_ref_tokens,
+            "explicit --no-lookup allocates 0 gather buffers and fits all 8 experts in 1 open (kept=" +
+                std::to_string(kept) + ", opens=" + std::to_string(g_open_calls) + "): " + err);
+    }
+    {  // Lookup round graphs (lookup_plans -> graph_room_bytes) alone displace resident experts even with 0 gather
+       // buffers: disabling default lookup credits graph_room_bytes reclamation and reopens with all 8 experts.
+      setup_lookup(35e6, [](int dk, int w, bool) { return (dk == 0 && w == 0) ? 20000 : 40000; });
+      g_est_gather_row = 0;
+      g_size_add_gather = false;
+      g_est_lookup_graph_bytes = 96ull << 20;  // 3 narrow lookup plans = 288 MiB -> displaces 2 experts (6 vs 8)
+      g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes + 6 * g_expert_bytes +
+                    g_session_bytes + 3 * g_est_lookup_graph_bytes + 256 * g_ws_per_row + (32ull << 20);
+      EngineOptions eo = base_opts();
+      eo.drafter = "none";
+      eo.lookup = true;
+      eo.lookup_given = false;
+      Engine e;
+      const bool loaded = e.load(tiny_base, eo, &err);
+      const int kept = g_used_experts ? int(g_used_experts) - 1 : g_model_experts;
+      check(loaded && kept == 8 && e.lookup_widths().empty() && g_open_calls == 2 && find_adj(e, "lookup") &&
+                tokens(e) == plain_ref_tokens,
+            "lookup_plans graph_room_bytes displacement disables default lookup and reclaims experts (kept=" +
+                std::to_string(kept) + ", opens=" + std::to_string(g_open_calls) + "): " + err);
+    }
+    {  // 8c) Combined slow recommended DFlash2 + slow default lookup -> both disabled, all 8 experts reclaimed,
+       //     and drafter adjustment text updated from "running with prompt lookup" to "running plain decoding".
+      setup_lookup(35e6, [](int dk, int w, bool) {
+        if (dk == 0 && w == 0) return 20000;
+        return 40000;
+      });
+      EngineOptions eo = base_opts();
+      eo.lookup = true;
+      eo.lookup_given = false;
+      Engine e;
+      const bool loaded = e.load(packed_dflash, eo, &err);
+      const int kept = g_used_experts ? int(g_used_experts) - 1 : g_model_experts;
+      const LoadAdjustment* da = find_adj(e, "drafter");
+      const LoadAdjustment* la = find_adj(e, "lookup");
+      const bool stale_lookup_msg = da && da->detail.find("running with prompt lookup") != std::string::npos;
+      check(loaded && std::string_view(e.drafter()) == "none" && kept == 8 && e.lookup_widths().empty() && da && la &&
+                la->to == "off" && !stale_lookup_msg && tokens(e) == plain_ref_tokens,
+            "combined slow recommended drafter + slow default lookup disables both, reclaims all 8 experts, and "
+            "updates drafter adjustment text (drafter=" +
+                std::string(e.drafter()) + ", kept=" + std::to_string(kept) + "): " + err);
+    }
+    {  // 8d) Recommended drafter list [dflash2, mtp]: lookup state & adjustments are isolated across advance() trials
+       //     and restored accurately when advance() rolls back to *longest.
+      const std::string packed_rec_lk =
+          (std::filesystem::temp_directory_path() /
+           ("elastic_load_offload_rec_lk-" + std::to_string(os::process_id()) + ".flyx"))
+              .string();
+      {
+        ModelFile two;
+        std::string werr;
+        check(two.open(tiny_base, &werr) &&
+                  two.add(tiny_draft, &werr, {}, ModelFile::CompanionRole::Drafter) &&
+                  modelfile::write_packed(two, {{"recommended", {{"drafter", {"dflash2", "mtp"}}}}}, packed_rec_lk,
+                                          &werr),
+              "write packed recommended [dflash2, mtp] fixture for lookup isolation: " + werr);
+      }
+      auto setup_rec_lk = [&](uint64_t df_bytes, uint64_t mtp_bytes,
+                              std::function<int(int, int, bool)> delay_fn) {
+        reset_hooks();
+        g_total_vram = 16ull << 30;
+        g_expert_caps = true;
+        g_mapped_experts = true;
+        g_model_experts = 8;
+        g_target_bytes = 2ull << 30;
+        g_expert_bytes = 128ull << 20;
+        g_dflash_bytes = df_bytes;
+        g_dflash_savings = 0;
+        g_mtp_bytes = mtp_bytes;
+        g_ws_per_row = 128ull << 10;
+        g_est_runtime = true;
+        g_mapped_read_bytes_per_ms = 1e12;
+        g_gpu_only_kv = true;
+        g_seq_per_ctx_bytes = 128ull << 10;  // 8192 ctx = 1024 MiB, 4096 = 512 MiB, 2048 = 256 MiB
+        g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes + (1280ull << 20) +
+                      256 * g_ws_per_row + (64ull << 20);
+        g_round_delay_us_fn = std::move(delay_fn);
+      };
+      {  // (1) Trial 1 (dflash2) disables lookup and hits gpu_cut (ctx < 8192) -> advance() to Trial 2 (mtp) resets
+         //     lookup=on and strips Trial 1's lookup adjustment so fast lookup on mtp stays enabled at full 8192 ctx.
+        int dflash_lookup_timed = 0;
+        setup_rec_lk(
+            640ull << 20, 128ull << 20,
+            [&](int dk, int w, bool) {
+              if (dk == 0 && w == 0) return 4000;
+              if (dk == 0) {
+                if (g_opened_dflash) {
+                  ++dflash_lookup_timed;
+                  return 50000;  // slow lookup on dflash2 -> disables lookup on Trial 1
+                }
+                return 1000;  // fast lookup on mtp -> stays enabled (all widths) on Trial 2
+              }
+              return 1000;
+            });
+        EngineOptions eo = base_opts();
+        eo.max_ctx = 8192;
+        eo.kv_ram = 0;
+        eo.lookup = true;
+        eo.lookup_given = false;
+        Engine e;
+        const bool loaded = e.load(packed_rec_lk, eo, &err);
+        check(loaded && dflash_lookup_timed > 0 && std::string_view(e.drafter()) == "mtp" &&
+                  e.options().max_ctx == 8192 && !e.lookup_widths().empty() && !find_adj(e, "lookup") &&
+                  tokens(e) == plain_ref_tokens,
+              "advance() resets lookup state and strips lookup adjustment before trying next recommended drafter "
+              "(drafter=" +
+                  std::string(e.drafter()) + ", ctx=" + std::to_string(e.options().max_ctx) +
+                  ", df_lk=" + std::to_string(dflash_lookup_timed) +
+                  ", n_lw=" + std::to_string(e.lookup_widths().size()) + "): " + err);
+      }
+      {  // (2) Rollback to *longest: Trial 1 (dflash2) caps lookup to {3} and hits gpu_cut with longer ctx (5120);
+         //     Trial 2 (mtp) loads at shorter ctx (4096 >= kMinFittedCtx) and disables lookup -> rollback restores
+         //     dflash2's max 3 (lookup=true, lookup_max_width=3).
+        int mtp_lookup_timed = 0;
+        setup_rec_lk(
+            640ull << 20, 768ull << 20,
+            [&](int dk, int w, bool) {
+              if (dk == 0 && w == 0) return 2000;
+              if (dk == 0) {
+                if (g_opened_dflash) return w <= 3 ? 100 : 50000;  // caps to {3} on dflash2
+                if (g_opened_mtp) {
+                  ++mtp_lookup_timed;
+                  return 50000;  // disables on mtp
+                }
+              }
+              return 100;
+            });
+        EngineOptions eo = base_opts();
+        eo.max_ctx = 8192;
+        eo.kv_ram = 0;
+        eo.lookup = true;
+        eo.lookup_given = false;
+        Engine e;
+        const bool loaded = e.load(packed_rec_lk, eo, &err);
+        const LoadAdjustment* la = find_adj(e, "lookup");
+        const std::vector<int> expect_w = {3};
+        check(loaded && mtp_lookup_timed > 0 && std::string_view(e.drafter()) == "dflash2" &&
+                  e.options().max_ctx < 8192 && e.lookup_widths() == expect_w && la && la->to == "max 3" &&
+                  tokens(e) == plain_ref_tokens,
+              "advance() rollback to *longest restores longest drafter's lookup state (drafter=" +
+                  std::string(e.drafter()) + ", ctx=" + std::to_string(e.options().max_ctx) +
+                  ", mtp_lk=" + std::to_string(mtp_lookup_timed) +
+                  ", n_lw=" + std::to_string(e.lookup_widths().size()) + "): " + err);
+      }
+      {  // (3) Same unequal-context candidates (dflash2 ctx=5120 lookup max 3, mtp ctx=4096 lookup off): when
+         //     restoring the longest candidate (dflash2) fails descriptor open, next_or_longest must skip dflash2 and
+         //     reopen the remaining viable saved candidate (mtp) against mtp's own saved lookup state (off), NOT
+         //     dflash2's saved lookup state (max 3), and record dflash2 as not loading again.
+        int mtp_lookup_timed = 0;
+        setup_rec_lk(
+            640ull << 20, 768ull << 20,
+            [&](int dk, int w, bool) {
+              if (dk == 0 && w == 0) return 2000;
+              if (dk == 0) {
+                if (g_opened_dflash) return w <= 3 ? 100 : 50000;
+                if (g_opened_mtp) {
+                  ++mtp_lookup_timed;
+                  return 50000;
+                }
+              }
+              return 100;
+            });
+        int restore_fails = 0;
+        ScopedOpenModelForTest hook(
+            [&](const ModelFile& f, const interfaces::ModelOptions& mo,
+                std::string* e) -> std::unique_ptr<interfaces::Model> {
+              if (g_open_calls >= 2 && mo.drafter == "dflash2") {
+                ++restore_fails;
+                if (e) *e = "injected longest-candidate restore failure";
+                return nullptr;
+              }
+              return interfaces::open_model(f, mo, e);
+            });
+        EngineOptions eo = base_opts();
+        eo.max_ctx = 8192;
+        eo.kv_ram = 0;
+        eo.lookup = true;
+        eo.lookup_given = false;
+        Engine e;
+        std::string rerr;
+        const bool loaded = e.load(packed_rec_lk, eo, &rerr);
+        const LoadAdjustment* da = find_adj(e, "drafter");
+        check(loaded && mtp_lookup_timed > 0 && restore_fails == 1 && std::string_view(e.drafter()) == "mtp" &&
+                  e.options().max_ctx == 4096 && e.lookup_widths().empty() && da &&
+                  da->detail.find("dflash2 5120, not loading again") != std::string::npos &&
+                  tokens(e) == plain_ref_tokens,
+              "longest-candidate restore descriptor failure falls back to viable saved mtp with mtp's own lookup state "
+              "(loaded=" +
+                  std::to_string(loaded) + ", drafter=" + std::string(e.drafter()) +
+                  ", ctx=" + std::to_string(e.options().max_ctx) +
+                  ", n_lw=" + std::to_string(e.lookup_widths().size()) +
+                  ", restore_fails=" + std::to_string(restore_fails) + "): " + rerr);
+      }
+      {  // (4) When all saved candidates AND plain fallback ("none") fail descriptor open on restore, propagate the
+         //     descriptor failure diagnostic cleanly instead of succeeding or dropping the error.
+        setup_rec_lk(
+            640ull << 20, 768ull << 20,
+            [&](int dk, int w, bool) {
+              if (dk == 0 && w == 0) return 2000;
+              if (dk == 0) return 50000;
+              return 100;
+            });
+        int restore_fails = 0;
+        ScopedOpenModelForTest hook(
+            [&](const ModelFile& f, const interfaces::ModelOptions& mo,
+                std::string* e) -> std::unique_ptr<interfaces::Model> {
+              if (g_open_calls >= 2) {
+                ++restore_fails;
+                if (e) *e = "injected all-restore failure (" + mo.drafter + ")";
+                return nullptr;
+              }
+              return interfaces::open_model(f, mo, e);
+            });
+        EngineOptions eo = base_opts();
+        eo.max_ctx = 8192;
+        eo.kv_ram = 0;
+        eo.lookup = true;
+        eo.lookup_given = false;
+        Engine e;
+        std::string rerr;
+        const bool loaded = e.load(packed_rec_lk, eo, &rerr);
+        check(!loaded && restore_fails == 3 && rerr.find("injected all-restore failure") != std::string::npos,
+              "all saved candidates + none failing descriptor reopen propagates error (loaded=" +
+                  std::to_string(loaded) + ", fails=" + std::to_string(restore_fails) + "): " + rerr);
+      }
+      {  // (5) 3-candidate restore fallback ([dflash2, eagle4, mtp]):
+         //     dflash2 (512 MiB -> ctx=6144, lookup max 3), eagle4 (640 MiB -> ctx=5120, lookup {3, 7}), mtp (768 MiB
+         //     -> ctx=4096, lookup off). When restoring longest dflash2 fails descriptor open, next_or_longest must
+         //     skip dflash2 and restore the 2nd-ranked saved candidate (eagle4, ctx=5120) with eagle4's own lookup
+         //     state ({3, 7}), neither aborting nor inheriting dflash2's max 3 or mtp's lookup off.
+        const std::string eagle4_src =
+            (std::filesystem::path(tiny_base).parent_path() / "tiny_draft_eagle4.flyx").string();
+        const std::string packed_rec_3 =
+            (std::filesystem::temp_directory_path() /
+             ("elastic_load_offload_rec3-" + std::to_string(os::process_id()) + ".flyx"))
+                .string();
+        ModelFile eagle_mf;
+        {
+          ModelFile three;
+          std::string werr;
+          check(three.open(tiny_base, &werr) &&
+                    three.add(tiny_draft, &werr, {}, ModelFile::CompanionRole::Drafter) &&
+                    modelfile::write_packed(three, {{"recommended", {{"drafter", {"dflash2", "eagle4", "mtp"}}}}},
+                                            packed_rec_3, &werr) &&
+                    eagle_mf.open(tiny_base, &werr) &&
+                    eagle_mf.add(eagle4_src, &werr, {}, ModelFile::CompanionRole::Drafter),
+                "write packed 3-candidate [dflash2, eagle4, mtp] fixture: " + werr);
+        }
+        setup_rec_lk(
+            512ull << 20, 768ull << 20,
+            [&](int dk, int w, bool) {
+              if (dk == 0 && w == 0) return 2000;
+              if (dk == 0) {
+                if (g_opened_dflash) return w <= 3 ? 100 : 50000;  // dflash2: lookup max 3
+                if (g_opened_mtp) return 50000;                    // mtp: lookup off
+                return w <= 7 ? 100 : 50000;                       // eagle4: lookup {3, 7}
+              }
+              return 100;
+            });
+        g_eagle4_bytes = 640ull << 20;
+        int df_restore_fails = 0;
+        ScopedOpenModelForTest hook(
+            [&](const ModelFile& f, const interfaces::ModelOptions& mo,
+                std::string* e) -> std::unique_ptr<interfaces::Model> {
+              if (mo.drafter == "eagle4") return interfaces::open_model(eagle_mf, mo, e);
+              if (g_open_calls >= 3 && mo.drafter == "dflash2") {
+                ++df_restore_fails;
+                if (e) *e = "injected 3-cand dflash2 reopen failure";
+                return nullptr;
+              }
+              return interfaces::open_model(f, mo, e);
+            });
+        EngineOptions eo = base_opts();
+        eo.max_ctx = 8192;
+        eo.kv_ram = 0;
+        eo.lookup = true;
+        eo.lookup_given = false;
+        Engine e;
+        std::string rerr;
+        const bool loaded = e.load(packed_rec_3, eo, &rerr);
+        const std::vector<int> expect_w = {3, 7};
+        const LoadAdjustment* da = find_adj(e, "drafter");
+        check(loaded && df_restore_fails == 1 && std::string_view(e.drafter()) == "eagle4" &&
+                  e.options().max_ctx == 5120 && e.lookup_widths() == expect_w && da &&
+                  da->detail.find("dflash2 6144, not loading again") != std::string::npos &&
+                  tokens(e) == plain_ref_tokens,
+              "3-candidate restore skips failed dflash2 and restores 2nd-ranked eagle4 with its own lookup {3,7} "
+              "(loaded=" +
+                  std::to_string(loaded) + ", drafter=" + std::string(e.drafter()) +
+                  ", ctx=" + std::to_string(e.options().max_ctx) +
+                  ", n_lw=" + std::to_string(e.lookup_widths().size()) + "): " + rerr);
+        std::error_code ec3;
+        std::filesystem::remove(packed_rec_3, ec3);
+      }
+      std::error_code ec;
+      std::filesystem::remove(packed_rec_lk, ec);
+    }
+  }
+
+  // 9) In-place set_expert_residency refreshes stale round timings before offload evaluation & runtime scheduling:
+  //    open #1 fits 6 experts (fast drafter 400 us), then session-room refit moves experts in place from 6 -> 5 where
+  //    the drafter becomes slow (15000 us). Without refreshing stale timings, offload evaluation would see 400 us and
+  //    wrongly keep dflash2; with refresh it measures 15000 us, disables dflash2, and updates round_ms() for explicit
+  //    drafters.
+  {
+    auto setup_inplace_stale = [&] {
+      reset_hooks();
+      g_total_vram = 16ull << 30;
+      g_expert_caps = true;
+      g_mapped_experts = true;
+      g_model_experts = 8;
+      g_target_bytes = 2ull << 30;
+      g_expert_bytes = 128ull << 20;
+      g_dflash_bytes = 256ull << 20;
+      g_dflash_savings = 0;
+      g_mtp_bytes = 256ull << 20;
+      g_est_runtime = true;
+      g_est_session = 256ull << 20;
+      g_session_bytes = 320ull << 20;  // +64 MiB past estimate -> triggers in-place set_expert_residency 6 -> 5
+      g_ws_per_row = 128ull << 10;     // 256 rows = 32 MiB
+      g_mapped_read_bytes_per_ms = 1e12;
+      // Room for target (2 GiB) + 8 experts (1 GiB) + est_session (256 MiB) + ws (32 MiB) + 16 MiB slack:
+      // With 256 MiB drafter, fit_before_open picks 6 experts (6*128 + 256 = 1024 MiB), open #1 is 48 MiB short for
+      // 320 MiB actual session, so set_expert_residency moves 6 -> 5 in place!
+      g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes + 8 * g_expert_bytes +
+                    g_est_session + 256 * g_ws_per_row + (16ull << 20);
+      g_round_delay_us_fn = [](int dk, int w, bool) {
+        if (dk == 0 && w == 0) return 2000;
+        const int cur_exp = g_used_experts ? int(g_used_experts) - 1 : g_model_experts;
+        return cur_exp >= 6 ? 400 : 15000;  // fast before in-place move (6 exp), slow after move (5 exp)
+      };
+      delegated->set_expert_residency = hook_set_residency;
+    };
+    std::string err;
+    {  // Auto-recommended dflash2: refreshes timings at 5 experts -> detects 15 ms slow drafter -> disables & reclaims.
+      setup_inplace_stale();
+      EngineOptions eo = base_opts();
+      Engine e;
+      const bool loaded = e.load(packed_dflash, eo, &err);
+      delegated->set_expert_residency = nullptr;
+      check(loaded && g_residency_calls > 0 && std::string_view(e.drafter()) == "none" &&
+                tokens(e) == plain_ref_tokens,
+            "in-place set_expert_residency refreshes stale timings so offload policy disables post-move slow drafter "
+            "(moves=" +
+                std::to_string(g_residency_calls) + ", drafter=" + std::string(e.drafter()) + "): " + err);
+    }
+    {  // Explicit --drafter mtp: kept as requested, and refreshed round_ms() reflects post-move 15 ms timing (> 10 ms).
+      setup_inplace_stale();
+      EngineOptions eo = base_opts();
+      eo.drafter = "mtp";
+      Engine e;
+      const bool loaded = e.load(tiny_base, eo, &err);
+      delegated->set_expert_residency = nullptr;
+      double max_draft_ms = 0.0;
+      for (size_t i = 0; i < e.widths().size(); ++i)
+        if (e.widths()[i] > 0) max_draft_ms = std::max(max_draft_ms, e.round_ms()[i]);
+      check(loaded && g_residency_calls > 0 && g_open_calls == 1 && std::string_view(e.drafter()) == "mtp" &&
+                max_draft_ms > 10.0 && tokens(e) == plain_ref_tokens,
+            "in-place set_expert_residency refreshes Engine::round_ms() to post-move residency (moves=" +
+                std::to_string(g_residency_calls) + ", opens=" + std::to_string(g_open_calls) +
+                ", max_draft_ms=" + std::to_string(max_draft_ms) + "): " + err);
+    }
+  }
+  // 10) B1: Failed plain-model descriptor open during slow-drafter fallback after tear_down() must return false with
+  //     the descriptor error rather than exiting the loop with ok == true and passing bm_ == nullptr to seq_size().
+  {
+    auto setup_slow_drafter = [&] {
+      reset_hooks();
+      g_null_model_size_calls = 0;
+      g_total_vram = 16ull << 30;
+      g_expert_caps = true;
+      g_mapped_experts = true;
+      g_model_experts = 8;
+      g_target_bytes = 2ull << 30;
+      g_expert_bytes = 128ull << 20;
+      g_dflash_bytes = 384ull << 20;
+      g_dflash_savings = 0;
+      g_mtp_bytes = 256ull << 20;
+      g_session_bytes = 256ull << 20;
+      g_ws_per_row = 128ull << 10;
+      g_est_runtime = true;
+      g_mapped_read_bytes_per_ms = 1e12;
+      g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes + 8 * g_expert_bytes +
+                    g_session_bytes + 256 * g_ws_per_row + (64ull << 20);
+      g_round_delay_us_fn = [](int dk, int w, bool) { return (dk == 0 && w == 0) ? 2000 : 25000; };
+    };
+    {  // Settled single recommended drafter fallback to "none" fails descriptor open.
+      setup_slow_drafter();
+      int none_fails = 0;
+      ScopedOpenModelForTest hook(
+          [&](const ModelFile& f, const interfaces::ModelOptions& mo, std::string* e) -> std::unique_ptr<interfaces::Model> {
+            if (g_open_calls >= 1 && mo.drafter == "none") {
+              ++none_fails;
+              if (e) *e = "injected plain fallback failure";
+              return nullptr;
+            }
+            return interfaces::open_model(f, mo, e);
+          });
+      EngineOptions eo = base_opts();
+      Engine e;
+      std::string err;
+      const bool loaded = e.load(packed_dflash, eo, &err);
+      check(!loaded && none_fails >= 1 && g_null_model_size_calls == 0 &&
+                err.find("injected plain fallback failure") != std::string::npos,
+            "settled slow-drafter fallback descriptor failure returns error without calling seq_size(nullptr) "
+            "(loaded=" +
+                std::to_string(loaded) + ", none_fails=" + std::to_string(none_fails) +
+                ", null_size=" + std::to_string(g_null_model_size_calls) + "): " + err);
+    }
+    {  // Unsettled recommended list [dflash2, mtp]: advance() fails to open mtp and fallback "none" fails too.
+      const std::string packed_two_fail =
+          (std::filesystem::temp_directory_path() /
+           ("elastic_load_b1_two-" + std::to_string(os::process_id()) + ".flyx"))
+              .string();
+      {
+        ModelFile mf;
+        std::string werr;
+        check(mf.open(tiny_base, &werr) && mf.add(tiny_draft, &werr, {}, ModelFile::CompanionRole::Drafter) &&
+                  modelfile::write_packed(mf, {{"recommended", {{"drafter", {"dflash2", "mtp"}}}}}, packed_two_fail,
+                                          &werr),
+              "b1 write recommended list: " + werr);
+      }
+      setup_slow_drafter();
+      int injected = 0;
+      ScopedOpenModelForTest hook(
+          [&](const ModelFile& f, const interfaces::ModelOptions& mo, std::string* e) -> std::unique_ptr<interfaces::Model> {
+            if (g_open_calls >= 1 && (mo.drafter == "mtp" || mo.drafter == "none")) {
+              ++injected;
+              if (e) *e = "injected alt fallback failure";
+              return nullptr;
+            }
+            return interfaces::open_model(f, mo, e);
+          });
+      EngineOptions eo = base_opts();
+      Engine e;
+      std::string err;
+      const bool loaded = e.load(packed_two_fail, eo, &err);
+      check(!loaded && injected >= 2 && g_null_model_size_calls == 0 &&
+                err.find("injected alt fallback failure") != std::string::npos,
+            "unsettled slow-drafter fallback descriptor failure returns error without calling seq_size(nullptr) "
+            "(loaded=" +
+                std::to_string(loaded) + ", injected=" + std::to_string(injected) +
+                ", null_size=" + std::to_string(g_null_model_size_calls) + "): " + err);
+      std::error_code ec;
+      std::filesystem::remove(packed_two_fail, ec);
+    }
+  }
+  {
+    std::error_code ec;
+    std::filesystem::remove(packed_dflash, ec);
+    std::filesystem::remove(packed_mtp, ec);
+  }
+}
+
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__)
+__attribute__((noinline))
+#endif
+void test_offload_policy_reopen_invariants(const std::string& model, flyx_backend_api* delegated) {
+  const auto assets = std::filesystem::path(model).parent_path();
+  const std::string tiny_base = (assets / "tiny_gguf.gguf").string();
+  const std::string tiny_draft = (assets / "tiny_draft_q8.gguf").string();
+  ScopedFakeClock fake_clock;
+  const std::string packed_dflash =
+      (std::filesystem::temp_directory_path() / ("elastic_load_h1_df-" + std::to_string(os::process_id()) + ".flyx"))
+          .string();
+  {
+    ModelFile mf;
+    std::string werr;
+    check(mf.open(tiny_base, &werr) && mf.add(tiny_draft, &werr, {}, ModelFile::CompanionRole::Drafter) &&
+              modelfile::write_packed(mf, {{"recommended", {{"drafter", {"dflash2"}}}}}, packed_dflash, &werr),
+          "h1 write packed_dflash: " + werr);
+  }
+  auto base_opts = []() {
+    EngineOptions eo;
+    eo.backend = "test-host-kv";
+    eo.max_ctx = 4096;
+    eo.prefill_chunk = 256;
+    eo.kv_method = "exact";
+    eo.kv_ram = int64_t(4ull << 30);
+    eo.speculative = true;
+    eo.lookup = false;
+    eo.plan_switch = "off";
+    return eo;
+  };
+  // 11) H1: Policy reopens (restart_fit) must preserve the plain target's frozen strata_from switch (fresh and
+  //     recorded cost_fit=on,cost_switch=on) and keep expert_path=exact synchronized with cold_path_mapped.
+  {
+    const std::string h1_dir =
+        (std::filesystem::temp_directory_path() / ("elastic_load_h1-" + std::to_string(os::process_id()))).string();
+    std::error_code ec;
+    std::filesystem::remove_all(h1_dir, ec);
+    std::filesystem::create_directories(h1_dir, ec);
+    const char* prev_dir_env = std::getenv(env::kStrataProfileDir);
+    const std::string prev_dir = prev_dir_env ? prev_dir_env : "";
+    auto set_strata_dir = [](const std::string& v) {
+#if defined(_WIN32)
+      _putenv_s(env::kStrataProfileDir, v.c_str());
+#else
+      if (v.empty()) unsetenv(env::kStrataProfileDir);
+      else setenv(env::kStrataProfileDir, v.c_str(), 1);
+#endif
+    };
+    set_strata_dir(h1_dir);
+    auto setup_h1_cost = [&](int measured_pos, std::function<int(int, int, bool)> delay_fn) {
+      reset_hooks();
+      g_total_vram = 16ull << 30;
+      g_expert_caps = true;
+      g_mapped_experts = true;
+      g_model_experts = 8;
+      g_target_bytes = 2ull << 30;
+      g_expert_bytes = 128ull << 20;
+      g_dflash_bytes = 384ull << 20;
+      g_dflash_savings = 0;
+      g_mtp_bytes = 256ull << 20;
+      g_ws_per_row = 128ull << 10;
+      g_est_runtime = true;
+      g_mapped_read_bytes_per_ms = 1e12;
+      g_strata = true;
+      g_measured = measured_pos;
+      g_kv_row_bytes = g_seq_per_ctx_bytes = 512ull << 10;  // 4096 ctx = 2048 MiB -> auto_from < 4096
+      g_copy_bytes = 64ull << 10;                           // 4096 ctx = 256 MiB copy
+      g_est_gather_row = 32ull << 20;                       // 16 rows = 512 MiB
+      g_size_add_gather = true;
+      g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes + 6 * g_expert_bytes +
+                    (768ull << 20) + 256 * g_ws_per_row + (64ull << 20);
+      g_round_delay_us_fn = std::move(delay_fn);
+    };
+    auto placed_strata = [](Engine& e) {
+      flyx_seq_layout l = e.kv_layout();
+      flyx_seq_size sz{};
+      return e.api()->seq_size(e.bmodel(), &l, &sz) == 0 ? sz.strata_from : -1;
+    };
+    std::string err;
+    std::vector<int32_t> plain_sampled_ref;
+    {  // (a) Fresh cost_fit=on,cost_switch=on with slow recommended drafter -> plain probe pins strata_from=1536,
+       //     then slow-drafter drop calls restart_fit(true) and must keep strata_from=1536 on the reopened plain load.
+      setup_h1_cost(1536, [](int dk, int w, bool) { return (dk == 0 && w == 0) ? 2000 : 25000; });
+      EngineOptions plain_eo = base_opts();
+      plain_eo.max_ctx = 4096;
+      plain_eo.prefill_chunk = 0;
+      plain_eo.kv_method = "auto";
+      plain_eo.drafter = "none";
+      plain_eo.speculative = false;
+      plain_eo.lookup = false;
+      plain_eo.lookup_given = true;
+      plain_eo.backend_options = "strata_from=1536";
+      Engine plain;
+      const bool plain_ok = plain.load(tiny_base, plain_eo, &err);
+      check(plain_ok, "h1 plain reference load: " + err);
+      if (plain_ok) plain_sampled_ref = tokens(plain, 12, /*sampled=*/true);
+
+      setup_h1_cost(1536, [](int dk, int w, bool) { return (dk == 0 && w == 0) ? 2000 : 25000; });
+      // After the plain target probe opens (call 1), raise g_measured so losing strata_from=1536 shifts eff to 3072.
+      EngineOptions eo = base_opts();
+      eo.max_ctx = 4096;
+      eo.prefill_chunk = 0;
+      eo.kv_method = "auto";
+      eo.lookup = false;
+      eo.lookup_given = true;
+      eo.backend_options = "cost_fit=on,cost_switch=on";
+      // Inject plan_facts returning path=3 so cost_fit records plain's CostRecord (strata_from=1536) for (b) too.
+      auto* orig_pf = delegated->plan_facts;
+      delegated->plan_facts = [](flyx_bmodel*, flyx_plan_facts* out) -> int {
+        *out = {};
+        out->path = 3;
+        out->resident = double(g_used_experts ? int(g_used_experts) - 1 : g_model_experts);
+        out->link = 1e12;
+        out->cpu_dot[0] = 1e12;
+        out->cpu_dot[1] = 1e12;
+        if (g_open_calls >= 1) g_measured = 3072;
+        return 0;
+      };
+      Engine e;
+      const bool loaded = e.load(packed_dflash, eo, &err);
+      delegated->plan_facts = orig_pf;
+      const int eff_strata = loaded ? placed_strata(e) : -1;
+      const auto toks = loaded ? tokens(e, 12, /*sampled=*/true) : std::vector<int32_t>{};
+      check(loaded && std::string_view(e.drafter()) == "none" && eff_strata == 1536 &&
+                g_opaque_options.find("strata_from=1536") != std::string::npos && toks == plain_sampled_ref,
+            "h1 fresh cost_switch preserves plain strata_from=1536 across slow-drafter drop reopen (eff=" +
+                std::to_string(eff_strata) + ", opts=" + g_opaque_options + "): " + err);
+    }
+    {  // (b) Recorded cost_fit=on,cost_switch=on + lookup-only reopen: recorded strata_from=1536 must survive
+       //     restart_fit(false) when slow default lookup is disabled to reclaim gather VRAM.
+      setup_h1_cost(3072, [](int dk, int w, bool) { return (dk == 0 && w == 0) ? 2000 : 25000; });
+      EngineOptions eo = base_opts();
+      eo.max_ctx = 4096;
+      eo.prefill_chunk = 0;
+      eo.kv_method = "auto";
+      eo.drafter = "none";
+      eo.lookup = true;
+      eo.lookup_given = false;
+      eo.backend_options = "cost_fit=on,cost_switch=on";
+      Engine e;
+      // Load the same file whose plain cost record was written in (a) so load_cost_record hits strata_from=1536.
+      const bool loaded = e.load(packed_dflash, eo, &err);
+      const int eff_strata = loaded ? placed_strata(e) : -1;
+      const auto toks = loaded ? tokens(e, 12, /*sampled=*/true) : std::vector<int32_t>{};
+      check(loaded && e.lookup_widths().empty() && g_open_calls >= 2 && eff_strata == 1536 &&
+                g_opaque_options.find("strata_from=1536") != std::string::npos && toks == plain_sampled_ref,
+            "h1 recorded cost_switch preserves strata_from=1536 across lookup-only reopen (opens=" +
+                std::to_string(g_open_calls) + ", eff=" + std::to_string(eff_strata) + ", opts=" + g_opaque_options +
+                "): " + err);
+    }
+    {  // (c) expert_path=exact (cold_path_mapped) stays in backend options across lookup-only reopen (!drafter_changed)
+       //     beside a named drafter, keeping fixed-seed output parity with plain decoding on expert_path=exact.
+      reset_hooks();
+      g_expert_caps = g_auto_cpu_path = true;
+      g_mapped_experts = true;
+      g_model_experts = 8;
+      g_total_vram = 12ull << 30;
+      const uint64_t reserve = plan::device_reserve(g_total_vram, os::gpu_memory_paged());
+      g_target_bytes = 2ull << 30;
+      g_expert_bytes = 64ull << 20;
+      g_mtp_bytes = 256ull << 20;
+      g_dflash_savings = 0;
+      g_ws_per_row = 128ull << 10;
+      g_est_runtime = true;
+      g_mapped_read_bytes_per_ms = 1e12;
+      g_est_gather_row = 32ull << 20;
+      g_size_add_gather = true;
+      // The device takes the splits the estimate gives (no allocator limit, and 32 MiB past the 20 MB the mock's
+      // session runs over the estimate's at the drafter's split): the mapped path stands on the estimate's word.  A
+      // refusal at a split that estimate fit would hand it back to plain decoding's own load instead
+      // (doubt_mapped_path), whose CPU path then fails the load naming a split (run_main_elastic_tests' scenario 4).
+      g_free_vram = g_target_bytes + (512ull << 20) + reserve + 8 * g_expert_bytes + (32ull << 20);
+      g_round_delay_us_fn = [](int dk, int w, bool) {
+        if (dk == 0 && w == 0) return 2000;
+        if (dk == 0 && w > 0) return 25000;  // slow lookup -> disabled with gather reclaim
+        return 1000;                         // fast named mtp
+      };
+      EngineOptions eo = base_opts();
+      eo.max_ctx = 128;
+      eo.prefill_chunk = 128;
+      eo.drafter = "mtp";
+      eo.lookup = true;
+      eo.lookup_given = false;
+      Engine e;
+      const bool loaded = e.load(tiny_base, eo, &err);
+      const bool has_ep_adj = std::any_of(e.load_adjustments().begin(), e.load_adjustments().end(),
+                                          [](const LoadAdjustment& a) { return a.kind == "expert_path"; });
+      const bool has_ep_opt = g_opaque_options.find("expert_path=exact") != std::string::npos;
+      const auto draft_toks = loaded ? tokens(e, 12, /*sampled=*/true) : std::vector<int32_t>{};
+      EngineOptions plain_eo = eo;
+      plain_eo.drafter = "none";
+      plain_eo.speculative = false;
+      plain_eo.lookup = false;
+      plain_eo.lookup_given = true;
+      plain_eo.backend_options = "expert_path=exact";
+      Engine plain;
+      const bool plain_ok = plain.load(tiny_base, plain_eo, &err);
+      check(plain_ok, "h1 plain exact load: " + err);
+      const auto plain_toks = plain_ok ? tokens(plain, 12, /*sampled=*/true) : std::vector<int32_t>{};
+      check(loaded && plain_ok && std::string_view(e.drafter()) == "mtp" && e.lookup_widths().empty() &&
+                g_open_calls >= 2 && has_ep_adj && has_ep_opt && draft_toks == plain_toks,
+            "h1 expert_path=exact survives lookup-only reopen beside named drafter (opens=" +
+                std::to_string(g_open_calls) + ", adj=" + std::to_string(has_ep_adj) +
+                ", opts=" + g_opaque_options + "): " + err);
+    }
+    {  // (d1) Fresh probe handoff: seq_size fails right after freeze_auto_switch validated strata_from=1536.
+       //      Must preserve the already-validated 1536 switch instead of stripping strata_from and opening at 3072.
+      std::filesystem::remove_all(h1_dir, ec);
+      std::filesystem::create_directories(h1_dir, ec);
+      setup_h1_cost(1536, [](int dk, int w, bool) { return (dk == 0 && w == 0) ? 2000 : 1000; });
+      EngineOptions eo = base_opts();
+      eo.max_ctx = 4096;
+      eo.prefill_chunk = 0;
+      eo.kv_method = "auto";
+      eo.lookup = false;
+      eo.lookup_given = true;
+      eo.backend_options = "cost_fit=on,cost_switch=on";
+      static bool s_fail_handoff = false;
+      static int s_handoff_fails = 0;
+      static int (*s_orig_sz)(flyx_bmodel*, const flyx_seq_layout*, flyx_seq_size*) = nullptr;
+      s_fail_handoff = false;
+      s_handoff_fails = 0;
+      auto* orig_pf = delegated->plan_facts;
+      s_orig_sz = delegated->seq_size;
+      delegated->plan_facts = [](flyx_bmodel*, flyx_plan_facts*) -> int {
+        if (g_open_calls == 1) {
+          g_measured = 3072;
+          s_fail_handoff = true;
+        }
+        return -1;
+      };
+      delegated->seq_size = [](flyx_bmodel* m, const flyx_seq_layout* l, flyx_seq_size* out) -> int {
+        if (s_fail_handoff && g_open_calls == 1) {
+          ++s_handoff_fails;
+          g_err = "injected handoff seq_size failure";
+          return -1;
+        }
+        return s_orig_sz(m, l, out);
+      };
+      Engine e;
+      err.clear();
+      const bool loaded = e.load(packed_dflash, eo, &err);
+      delegated->plan_facts = orig_pf;
+      delegated->seq_size = s_orig_sz;
+      const int eff_strata = loaded ? placed_strata(e) : -1;
+      check(loaded && s_handoff_fails >= 1 && eff_strata == 1536 &&
+                g_opaque_options.find("strata_from=1536") != std::string::npos,
+            "fresh probe handoff seq_size failure reuses already-validated strata_from=1536 (loaded=" +
+                std::to_string(loaded) + ", fails=" + std::to_string(s_handoff_fails) +
+                ", eff=" + std::to_string(eff_strata) + ", opts=" + g_opaque_options + "): " + err);
+    }
+    {  // (d2) Fresh probe handoff: seq_size fails during freeze_auto_switch too so no validated switch exists.
+       //      Must fail the load instead of stripping strata_from and opening unfrozen at 3072.
+      std::filesystem::remove_all(h1_dir, ec);
+      std::filesystem::create_directories(h1_dir, ec);
+      setup_h1_cost(1536, [](int dk, int w, bool) { return (dk == 0 && w == 0) ? 2000 : 1000; });
+      EngineOptions eo = base_opts();
+      eo.max_ctx = 4096;
+      eo.prefill_chunk = 0;
+      eo.kv_method = "auto";
+      eo.lookup = false;
+      eo.lookup_given = true;
+      eo.backend_options = "cost_fit=on,cost_switch=on";
+      static bool s_fail_after_adv = false;
+      static int s_adv_sz_fails = 0;
+      static int (*s_orig_sz2)(flyx_bmodel*, const flyx_seq_layout*, flyx_seq_size*) = nullptr;
+      static int (*s_orig_prep)(flyx_bmodel*, const flyx_seq_layout*, const flyx_strata_request*,
+                                flyx_strata_report*) = nullptr;
+      s_fail_after_adv = false;
+      s_adv_sz_fails = 0;
+      auto* orig_pf = delegated->plan_facts;
+      s_orig_sz2 = delegated->seq_size;
+      s_orig_prep = delegated->prepare_strata_advice;
+      delegated->prepare_strata_advice = [](flyx_bmodel* m, const flyx_seq_layout* l, const flyx_strata_request* r,
+                                            flyx_strata_report* o) -> int {
+        if (g_open_calls == 1) {
+          g_measured = 3072;
+          s_fail_after_adv = true;
+        }
+        return s_orig_prep ? s_orig_prep(m, l, r, o) : -1;
+      };
+      delegated->plan_facts = [](flyx_bmodel*, flyx_plan_facts*) -> int { return -1; };
+      delegated->seq_size = [](flyx_bmodel* m, const flyx_seq_layout* l, flyx_seq_size* out) -> int {
+        if (s_fail_after_adv && g_open_calls == 1) {
+          ++s_adv_sz_fails;
+          g_err = "injected unfrozen handoff seq_size failure";
+          return -1;
+        }
+        return s_orig_sz2(m, l, out);
+      };
+      Engine e;
+      err.clear();
+      const bool loaded = e.load(packed_dflash, eo, &err);
+      delegated->prepare_strata_advice = s_orig_prep;
+      delegated->plan_facts = orig_pf;
+      delegated->seq_size = s_orig_sz2;
+      check(!loaded && s_adv_sz_fails >= 1 &&
+                err.find("injected unfrozen handoff seq_size failure") != std::string::npos,
+            "fresh probe handoff seq_size failure without validated switch fails load instead of unfreezing precision "
+            "(loaded=" +
+                std::to_string(loaded) + ", fails=" + std::to_string(s_adv_sz_fails) +
+                ", opts=" + g_opaque_options + "): " + err);
+    }
+    set_strata_dir(prev_dir);
+    std::filesystem::remove_all(h1_dir, ec);
+  }
+  {
+    std::error_code ec;
+    std::filesystem::remove(packed_dflash, ec);
+  }
+}
+
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__)
+__attribute__((noinline))
+#endif
+void test_offload_policy_reclaim_h2(const std::string& model) {
+  const auto assets = std::filesystem::path(model).parent_path();
+  const std::string tiny_base = (assets / "tiny_gguf.gguf").string();
+  const std::string tiny_draft = (assets / "tiny_draft_q8.gguf").string();
+  ScopedFakeClock fake_clock;
+  const std::string packed_dflash =
+      (std::filesystem::temp_directory_path() / ("elastic_load_h2_df-" + std::to_string(os::process_id()) + ".flyx"))
+          .string();
+  {
+    ModelFile mf;
+    std::string werr;
+    check(mf.open(tiny_base, &werr) && mf.add(tiny_draft, &werr, {}, ModelFile::CompanionRole::Drafter) &&
+              modelfile::write_packed(mf, {{"recommended", {{"drafter", {"dflash2"}}}}}, packed_dflash, &werr),
+          "h2 write packed_dflash: " + werr);
+  }
+  auto run_dense_reclaim = [&](bool pinned_only, const char* label) {
+    reset_hooks();
+    g_total_vram = 16ull << 30;
+    g_layer_caps = true;
+    g_expert_caps = false;
+    g_pinned_only_offload = pinned_only;
+    g_model_experts = 8;
+    g_target_bytes = 2ull << 30;
+    g_expert_bytes = 256ull << 20;  // 8 dense layers = 2 GiB (256 MiB each)
+    g_dflash_bytes = 512ull << 20;  // displaces 2 dense layers (6 of 8 resident with drafter, 8 of 8 without)
+    g_dflash_savings = 0;
+    g_session_bytes = 256ull << 20;
+    g_ws_per_row = 128ull << 10;
+    g_est_runtime = true;
+    // Room for target (2 GiB) + 8 dense layers (2 GiB) + session (256 MiB) + ws (32 MiB) + 64 MiB slack:
+    // With 512 MiB dflash2, 6 dense layers fit; reclaiming dflash2 promotes layers 6 -> 8 (512 MiB saved, ~26.8 ms at
+    // default 20 GB/s DMA rate). Plain takes 30 ms, dflash2 w=4 takes 75 ms (~22.1 ms/tok at 60% accept): faster than
+    // 30 ms without reclaim credit, much slower than 3.2 ms once pinned dense reclaim is priced!
+    g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes + 8 * g_expert_bytes +
+                  g_session_bytes + 256 * g_ws_per_row + (64ull << 20);
+    g_round_delay_us_fn = [](int dk, int w, bool) { return (dk == 0 && w == 0) ? 30000 : 75000; };
+    EngineOptions eo;
+    eo.backend = "test-host-kv";
+    eo.max_ctx = 4096;
+    eo.prefill_chunk = 256;
+    eo.kv_method = "exact";
+    eo.kv_ram = int64_t(4ull << 30);
+    eo.speculative = true;
+    eo.lookup = false;
+    eo.lookup_given = true;
+    eo.plan_switch = "off";
+    Engine e;
+    std::string err;
+    const bool loaded = e.load(packed_dflash, eo, &err);
+    const int kept_layers = g_used_layers ? int(g_used_layers) - 1 : 8;
+    check(loaded && std::string_view(e.drafter()) == "none" && kept_layers == 8 && g_open_calls == 2,
+          std::string("h2 ") + label + " dense-layer reclaim disables slow drafter and promotes 6->8 layers (drafter=" +
+              std::string(e.drafter()) + ", layers=" + std::to_string(kept_layers) +
+              ", opens=" + std::to_string(g_open_calls) + "): " + err);
+  };
+  run_dense_reclaim(/*pinned_only=*/false, "pageable");
+  run_dense_reclaim(/*pinned_only=*/true, "pinned-only");
+  {  // Pageable dense offload with a pinned bounce ring: promoting the last offloaded layer (7 -> 8) releases both
+     // the 256 MiB pageable image and the 256 MiB pinned bounce ring (512 MiB host capacity), but saves only 256 MiB
+     // (~16.8 ms at default 16 GB/s) of per-token DMA, leaving plain_ms_est ~13.2 ms > 10.0 ms/tok dflash2 -> keeps
+     // drafter. Pricing offload_pinned_bytes + offload_pageable_bytes would double-count the ring (~27.0 ms capped,
+     // plain_ms_est ~3.0 ms) and falsely drop dflash2.
+    reset_hooks();
+    g_total_vram = 16ull << 30;
+    g_layer_caps = true;
+    g_expert_caps = false;
+    g_pinned_only_offload = false;
+    g_model_experts = 8;
+    g_target_bytes = 2ull << 30;
+    g_expert_bytes = 256ull << 20;
+    g_layer_bounce_bytes = 256ull << 20;
+    g_dflash_bytes = 256ull << 20;
+    g_dflash_savings = 0;
+    g_session_bytes = 256ull << 20;
+    g_ws_per_row = 128ull << 10;
+    g_est_runtime = true;
+    g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes + 8 * g_expert_bytes +
+                  g_session_bytes + 256 * g_ws_per_row + (64ull << 20);
+    g_round_delay_us_fn = [](int dk, int w, bool) { return (dk == 0 && w == 0) ? 30000 : 10000; };
+    EngineOptions eo;
+    eo.backend = "test-host-kv";
+    eo.max_ctx = 4096;
+    eo.prefill_chunk = 256;
+    eo.kv_method = "exact";
+    eo.kv_ram = int64_t(4ull << 30);
+    eo.speculative = true;
+    eo.lookup = false;
+    eo.lookup_given = true;
+    eo.plan_switch = "off";
+    Engine e;
+    std::string err;
+    const bool loaded = e.load(packed_dflash, eo, &err);
+    const int kept_layers = g_used_layers ? int(g_used_layers) - 1 : 8;
+    check(loaded && std::string_view(e.drafter()) == "dflash2" && kept_layers == 7 && g_open_calls == 1,
+          "h2 pageable bounce-ring capacity not double-counted as per-token DMA savings (drafter=" +
+              std::string(e.drafter()) + ", layers=" + std::to_string(kept_layers) +
+              ", opens=" + std::to_string(g_open_calls) + "): " + err);
+  }
+  {
+    std::error_code ec;
+    std::filesystem::remove(packed_dflash, ec);
+  }
+}
+
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__)
+__attribute__((noinline))
+#endif
+void test_offload_policy_m1(const std::string& model) {
+  const auto assets = std::filesystem::path(model).parent_path();
+  const std::string tiny_base = (assets / "tiny_gguf.gguf").string();
+  const std::string tiny_draft = (assets / "tiny_draft_q8.gguf").string();
+  ScopedFakeClock fake_clock;
+  const std::string packed_two =
+      (std::filesystem::temp_directory_path() / ("elastic_load_m1_two-" + std::to_string(os::process_id()) + ".flyx"))
+          .string();
+  {
+    ModelFile mf;
+    std::string werr;
+    check(mf.open(tiny_base, &werr) && mf.add(tiny_draft, &werr, {}, ModelFile::CompanionRole::Drafter) &&
+              modelfile::write_packed(mf, {{"recommended", {{"drafter", {"dflash2", "mtp"}}}}}, packed_two, &werr),
+          "m1 write packed_two: " + werr);
+  }
+  const std::string m1_dir =
+      (std::filesystem::temp_directory_path() / ("elastic_load_m1-" + std::to_string(os::process_id()))).string();
+  const char* prev_dir_env = std::getenv(env::kStrataProfileDir);
+  const std::string prev_dir = prev_dir_env ? prev_dir_env : "";
+  auto set_strata_dir = [](const std::string& v) {
+#if defined(_WIN32)
+    _putenv_s(env::kStrataProfileDir, v.c_str());
+#else
+    if (v.empty()) unsetenv(env::kStrataProfileDir);
+    else setenv(env::kStrataProfileDir, v.c_str(), 1);
+#endif
+  };
+  auto run_case = [&](bool lookup, bool lookup_given, bool want_lookup, const char* label) {
+    std::error_code ec;
+    std::filesystem::remove_all(m1_dir, ec);
+    std::filesystem::create_directories(m1_dir, ec);
+    set_strata_dir(m1_dir);
+    reset_hooks();
+    g_total_vram = 16ull << 30;
+    g_expert_caps = true;
+    g_mapped_experts = true;
+    g_model_experts = 8;
+    g_target_bytes = 2ull << 30;
+    g_expert_bytes = 128ull << 20;
+    g_dflash_bytes = 384ull << 20;
+    g_dflash_savings = 0;
+    g_mtp_bytes = 256ull << 20;
+    g_ws_per_row = 128ull << 10;
+    g_est_runtime = true;
+    g_mapped_read_bytes_per_ms = 1e12;
+    g_strata = true;
+    g_measured = 1536;
+    g_kv_row_bytes = g_seq_per_ctx_bytes = 512ull << 10;  // 4096 ctx = 2048 MiB -> auto_from < 4096
+    g_copy_bytes = 64ull << 10;
+    g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes + 6 * g_expert_bytes +
+                  (768ull << 20) + 256 * g_ws_per_row + (64ull << 20);
+    // dflash2 is slow -> advance() switches to mtp (fast); lookup is fast so default lookup stays enabled on mtp.
+    g_round_delay_us_fn = [](int dk, int w, bool) {
+      if (dk == 0 && w == 0) return 2000;
+      if (dk == FLYX_BLOCK_DFLASH2) return 25000;
+      return 300;
+    };
+    EngineOptions eo;
+    eo.backend = "test-host-kv";
+    eo.max_ctx = 4096;
+    eo.prefill_chunk = 0;
+    eo.kv_method = "auto";
+    eo.kv_ram = int64_t(4ull << 30);
+    eo.speculative = true;
+    eo.lookup = lookup;
+    eo.lookup_given = lookup_given;
+    eo.plan_switch = "off";
+    eo.backend_options = "cost_fit=on,cost_switch=on";
+    Engine e;
+    std::string err;
+    const bool loaded = e.load(packed_two, eo, &err);
+    const bool has_lookup = !e.lookup_widths().empty();
+    const bool has_lk_adj = std::any_of(e.load_adjustments().begin(), e.load_adjustments().end(),
+                                        [](const LoadAdjustment& a) { return a.kind == "lookup"; });
+    check(loaded && std::string_view(e.drafter()) == "mtp" && has_lookup == want_lookup && !has_lk_adj,
+          std::string("m1 ") + label + " preserved across cold cost_switch + advance() (drafter=" +
+              std::string(e.drafter()) + ", has_lookup=" + std::to_string(has_lookup) +
+              ", lk_adj=" + std::to_string(has_lk_adj) + "): " + err);
+  };
+  run_case(/*lookup=*/true, /*lookup_given=*/true, /*want_lookup=*/true, "explicit --lookup");
+  run_case(/*lookup=*/false, /*lookup_given=*/true, /*want_lookup=*/false, "explicit --no-lookup");
+  run_case(/*lookup=*/true, /*lookup_given=*/false, /*want_lookup=*/true, "default lookup");
+  set_strata_dir(prev_dir);
+  std::error_code ec;
+  std::filesystem::remove_all(m1_dir, ec);
+  std::filesystem::remove(packed_two, ec);
+}
+
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__)
+__attribute__((noinline))
+#endif
+void test_offload_policy_m4(const std::string& model) {
+  const auto assets = std::filesystem::path(model).parent_path();
+  const std::string tiny_base = (assets / "tiny_gguf.gguf").string();
+  ScopedFakeClock fake_clock;
+  auto run_m4 = [&](int64_t kv_ram, int kv_gpu, bool want_lookup, int want_kept, const char* label) {
+    reset_hooks();
+    g_total_vram = 16ull << 30;
+    g_expert_caps = true;
+    g_mapped_experts = true;
+    g_strata = true;
+    g_model_experts = 8;
+    g_target_bytes = 2ull << 30;
+    g_expert_bytes = 350ull << 20;
+    g_seq_fixed_bytes = 128ull << 20;
+    g_est_session = g_seq_fixed_bytes;
+    g_est_gather_row = 12ull << 20;  // 16 rows = 192 MiB; disabling lookup saves 15*12 = 180 MiB/sess
+    g_size_add_gather = true;
+    g_kv_row_bytes = g_seq_per_ctx_bytes = 256ull << 10;  // 4096 ctx = 1024 MiB -> whole_bytes = 1344 MiB
+    g_ws_per_row = 128ull << 10;
+    g_est_runtime = true;
+    g_mapped_read_bytes_per_ms = 1e3;  // slow cold reads so +1 expert reclaim beats 19.5 ms/tok blended lookup
+    // After 6 experts (2100 MiB) + 32 MiB ws, 660 MiB remains: fits 2 tiered sessions (2 * 320 = 640 MiB)
+    // but < 1 all-GPU session (whole_bytes = 1344 MiB), and cannot fit expert #7 (7*350 + 320 = 2770 > 2760).
+    g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes + 6 * g_expert_bytes +
+                  256 * g_ws_per_row + (660ull << 20);
+    // Plain = 20 ms; lookup hit rate improves with width (w=3: 16.9, w=7: 15.6, w=15: 15.0 ms/tok -> blended 19.5 ms/tok).
+    // 1 session saves 180 MiB (< 350 MiB, 0 experts) -> keeps uncapped lookup at 6 experts; 2 sessions save 360 MiB
+    // (+1 expert, est ~11 ms) -> disables lookup and loads 7 experts.
+    g_round_delay_us_fn = [](int dk, int w, bool) {
+      if (dk == 0 && w == 0) return 20000;
+      return 10000 + (w + 1) * 14375;
+    };
+    EngineOptions eo;
+    eo.backend = "test-host-kv";
+    eo.max_ctx = 4096;
+    eo.prefill_chunk = 256;
+    eo.kv_method = "exact";
+    eo.kv_gpu = kv_gpu;
+    eo.kv_ram = kv_ram;
+    eo.speculative = true;
+    eo.drafter = "none";
+    eo.lookup = true;
+    eo.lookup_given = false;
+    eo.plan_switch = "off";
+    eo.backend_options = "cost_fit=off";
+    Engine e;
+    std::string err;
+    const bool loaded = e.load(tiny_base, eo, &err, /*session_limit=*/2);
+    const int kept = g_used_experts ? int(g_used_experts) - 1 : g_model_experts;
+    const bool has_lookup = !e.lookup_widths().empty();
+    check(loaded && has_lookup == want_lookup && kept == want_kept,
+          std::string("m4 ") + label + " (has_lookup=" + std::to_string(has_lookup) +
+              ", kept=" + std::to_string(kept) + "): " + err);
+  };
+  // (a) 8 GiB host RAM: 2 tiered sessions fit -> 2*180 = 360 MiB reclaimed >= 350 MiB -> disables lookup, loads 7 exp.
+  run_m4(/*kv_ram=*/int64_t(8ull << 30), /*kv_gpu=*/-1, /*want_lookup=*/false, /*want_kept=*/7,
+         "two tiered sessions reclaim expert");
+  // (b) 1500 MiB host RAM with kv_gpu=0: device fits 2 (660/320), host fits 1 (1500/1024) -> 1*180 < 350 -> keeps lookup.
+  run_m4(/*kv_ram=*/int64_t(1500ull << 20), /*kv_gpu=*/0, /*want_lookup=*/true, /*want_kept=*/6,
+         "host budget caps eval_sessions to 1");
+}
+
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__)
+__attribute__((noinline))
+#endif
 void test_pr129_review_fixes(const std::string& model, flyx_backend_api& delegated) {
   const ScopedFakeClock clock;
   auto list_pc_files = [](const std::string& d) {
@@ -8650,7 +11964,7 @@ void test_pr129_review_fixes(const std::string& model, flyx_backend_api& delegat
 }
 
 int run_main_elastic_tests(const char* argv0, const std::string& model, const EngineOptions& probe_eo,
-                           flyx_backend_api& delegated);
+                           flyx_backend_api& delegated, bool* run_trailing_cpu_tests);
 
 int main(int argc, char** argv) {
   flyx::test::print_passes = true;
@@ -8714,6 +12028,7 @@ int main(int argc, char** argv) {
   delegated.close = hook_close;
   delegated.lower = hook_lower;
   delegated.plan_free = hook_plan_free;
+  delegated.launch = hook_round_launch;
   delegated.memory = hook_memory;
   delegated.trim = hook_trim;
   delegated.seq_size = hook_size;
@@ -8721,7 +12036,6 @@ int main(int argc, char** argv) {
   delegated.prefill_align = hook_align;
   delegated.prefill = hook_prefill;
   delegated.read = hook_read;
-  delegated.launch = hook_launch;
   delegated.seq_new = hook_seq_new;
   delegated.seq_free = hook_seq_free;
   delegated.last_error = hook_last_error;
@@ -8776,6 +12090,7 @@ int main(int argc, char** argv) {
     request_session_growth(model, &delegated);
     request_cached_shrink(model, &delegated);
     request_admission(model, &delegated);
+    moe_offload_reclamation(model, &delegated);
     request_session_bills(model, &delegated);
     request_loan_admission(model, &delegated);
     request_live_reserve(model);
@@ -8796,7 +12111,20 @@ int main(int argc, char** argv) {
     qsa_probe_pinned(model);
     return flyx::test::finish("elastic_load_test --qsa");
   }
-  return run_main_elastic_tests(argv[0], model, probe_eo, delegated);
+  bool run_trailing_cpu_tests = false;
+  const int rc = run_main_elastic_tests(argv[0], model, probe_eo, delegated, &run_trailing_cpu_tests);
+  if (!run_trailing_cpu_tests) return rc;
+  test_qsa_fit(model, delegated);
+  test_reclaim_invariants(model, delegated);
+  test_host_keep_engine_path(model);
+  test_graph_room_and_open_options(model);
+  test_offload_drafter_policy(model, &delegated);
+  test_offload_policy_reopen_invariants(model, &delegated);
+  test_offload_policy_reclaim_h2(model);
+  test_offload_policy_m1(model);
+  test_offload_policy_m4(model);
+  test_pr129_review_fixes(model, delegated);
+  return flyx::test::finish("elastic_load_test");
 }
 
 // Gate 4 beside auto's CPU path where plain decoding's own load (the drafted load's probe of it) decides: the
@@ -8928,7 +12256,7 @@ __declspec(noinline)
 __attribute__((noinline))
 #endif
 int run_main_elastic_tests(const char* argv0, const std::string& model, const EngineOptions& probe_eo,
-                           flyx_backend_api& delegated) {
+                           flyx_backend_api& delegated, bool* run_trailing_cpu_tests) {
   std::string err;
   // Reference greedy tokens from plain decoding (Gate 4: degradation never changes output tokens).
   std::vector<int32_t> ref_tokens;
@@ -10847,6 +14175,9 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
       g_seq_per_ctx_bytes = 32ull << 10;  // 4096 positions: 128 MiB
       g_total_vram = 16ull << 30;
       g_free_vram = room + plan::device_reserve(g_total_vram, os::gpu_memory_paged());
+      // Model realistic fast drafters while streaming layers so tiny CPU-ref drafter overhead does not trigger the
+      // offload-slow drafter pruning policy during GPU-layer tie-break tests.
+      g_round_delay_us_fn = [](int dk, int w, bool) { return (dk == 0 && w == 0) ? 20000 : 200; };
       if (more) more();
       EngineOptions eo;
       eo.backend = "test-host-kv";
@@ -10931,6 +14262,67 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
                   std::string::npos,
           "the best loaded again with less of the GPU: reported as loaded (" + moved.drafter + ", " +
               std::to_string(moved.opens) + " opens, " + std::to_string(on_gpu(moved)) + " layers): " + moved_why);
+    // Combined #148 + #128 state machine: equal-context GPU-layer tie-break restores candidate-specific lookup state
+    // (MTP keeps 7 GPU layers and caps lookup to max 3; DFlash2 keeps 1 GPU layer and disables lookup -> restoring MTP
+    // keeps 7 GPU layers, restores max 3 lookup, and reports by_layers).
+    {
+      reset_hooks();
+      g_layer_caps = g_est_runtime = g_gpu_only_kv = true;
+      g_target_bytes = 192ull << 20;
+      g_expert_bytes = 8ull << 20;
+      mtp_best();
+      g_seq_fixed_bytes = 4ull << 20;
+      g_seq_per_ctx_bytes = 32ull << 10;
+      g_total_vram = 16ull << 30;
+      g_free_vram = (380ull << 20) + plan::device_reserve(g_total_vram, os::gpu_memory_paged());
+      int df_lk_timed = 0;
+      g_round_delay_us_fn = [&](int dk, int w, bool) {
+        if (dk == 0 && w == 0) return 20000;
+        if (dk == 0) {
+          if (g_opened_mtp) return w <= 3 ? 200 : 50000;  // caps lookup to {3} on MTP
+          if (g_opened_dflash) {
+            ++df_lk_timed;
+            return 50000;  // disables lookup on DFlash2
+          }
+        }
+        return 200;
+      };
+      EngineOptions eo;
+      eo.backend = "test-host-kv";
+      eo.max_ctx = 4096;
+      eo.ctx_given = eo.ctx_max = true;
+      eo.kv_ram = int64_t(1ull << 30);
+      eo.lookup = true;
+      eo.lookup_given = false;
+      Engine e;
+      std::string why;
+      const bool loaded = e.load(later, eo, &why);
+      const Loaded lr = loaded ? Loaded{e.drafter(), e.options().max_ctx, g_open_calls, e.load_adjustments(), {}, {}}
+                               : Loaded{};
+      const std::string dwhy = adjusted(lr, "drafter");
+      const std::string lwhy = adjusted(lr, "lookup");
+      const std::vector<int> expect_w = {3};
+      check(loaded && df_lk_timed > 0 && lr.drafter == "mtp" && lr.ctx == 4096 && on_gpu(lr) == 7 &&
+                e.lookup_widths() == expect_w && lwhy.find("max 3") != std::string::npos &&
+                dwhy.find("with the most target layers on the GPU") != std::string::npos,
+            "combined equal-context GPU-layer tie-break restores MTP layers and lookup max 3 (drafter=" + lr.drafter +
+                ", layers=" + std::to_string(on_gpu(lr)) + ", n_lw=" + std::to_string(e.lookup_widths().size()) +
+                ", dwhy=" + dwhy + ", lwhy=" + lwhy + "): " + why);
+    }
+    // Combined #148 + #128: MTP slow while offloading (skipped into offload_slow_drafters), next drafter DFlash2
+    // refused by backend -> falls back cleanly to plain decoding ("none") rather than failing with DFlash2's error.
+    {
+      const Loaded slow_refused = streamed(420ull << 20, mtp_first, [] {
+        g_refuse_dflash = true;
+        g_round_delay_us_fn = [](int dk, int w, bool) {
+          if (dk == 0 && w == 0) return 200;
+          return 50000;  // MTP slower than plain while streaming layers
+        };
+      });
+      check(slow_refused.drafter == "none" && slow_refused.ctx == 4096,
+            "offload-slow first drafter followed by backend-refused second falls back to none (" +
+                slow_refused.drafter + ", ctx=" + std::to_string(slow_refused.ctx) + ")");
+    }
     std::filesystem::remove(later);
     // ... and MTP then refused for memory: back to the next best, DFlash2, not the load's error.
     const Loaded fallen = streamed(380ull << 20, mtp_first, [&] {
@@ -11888,6 +15280,7 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
       //     mtp's cache and drops to 7L pre-open in 1 open.
       clear_dir();
       const auto run_advance_canonical = [&](const std::string& force_drafter) {
+        ScopedFakeClock fake_clock;
         device(256ull << 10, 640ull << 20, 0);
         g_expert_caps = g_mapped_experts = false;
         g_layer_caps = true;
@@ -11900,6 +15293,9 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
         g_est_session = 512ull << 20;
         g_est_session_capped_delta = 16ull << 20;
         g_extra_fn = [](int, bool, bool) -> uint64_t { return 128ull << 20; };
+        // Keep recommended mtp faster than plain decoding while offloaded at 7L so offload calibration does not
+        // auto-disable mtp and reclaim layer 8 before the canonical cache-key check.
+        g_round_delay_us_fn = [](int dk, int w, bool) { return (dk == 0 && w == 0) ? 20000 : 100; };
         g_free_vram = g_target_bytes + 8 * g_expert_bytes + g_mtp_bytes +
                       plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + 256 * g_ws_per_row +
                       g_est_session + (80ull << 20);
@@ -12253,11 +15649,6 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
               "more than every expert holds: the shorter context stays (" + std::to_string(e.options().max_ctx) +
                   " tokens, cap " + std::to_string(g_used_experts) + "): " + err);
     }
-    test_qsa_fit(model, delegated);
-    test_reclaim_invariants(model, delegated);
-    test_host_keep_engine_path(model);
-    test_layer_major_tail(model, delegated);
-    test_pr129_review_fixes(model, delegated);
     // Verify Engine passes expected round_rows to open_options: 1 for plain and lookup-only, median+1 for adaptive
     // drafter, and width+1 for pinned drafter width.
     {
@@ -12704,5 +16095,6 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
     }
   }
 
-  return flyx::test::finish("elastic_load_test");
+  if (run_trailing_cpu_tests) *run_trailing_cpu_tests = true;
+  return 0;
 }

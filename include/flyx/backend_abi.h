@@ -56,8 +56,18 @@ extern "C" {
  * ABI 82: optional flyx_backend_api::vision_room.
  * ABI 83: flyx_seq_size::pinned and optional flyx_backend_api::host_pinned (the page-locked memory a session takes, and
  *         what the process holds and may hold in all).
- * ABI 84: flyx_open_options::file_reads (flyx_file_reads: the core's unbuffered reads of the model file at load). */
-#define FLYX_BACKEND_ABI_VERSION 84u
+ * ABI 84: flyx_open_options::file_reads (flyx_file_reads: the core's unbuffered reads of the model file at load).
+ * ABI 86: flyx_open_options::device_reserve, device_reserve_set, prefill_rows, lookup_plans (0 = default, < 0 = off),
+ *         round_fixed_width, round_adaptive_off, n_round_drafters, lookup_wide_plans, and round_drafters (planned
+ *         drafter widths, drafted trees, and adaptive checkpoints); flyx_load_estimate::graph_room_bytes (estimated
+ *         round-graph headroom from graph_prices(cc) and model blocks/drafters/lookup plans) and offload_stream_bytes;
+ *         flyx_memory_info::mapped_read_bytes_per_ms (measured mapped cold-expert read rate in bytes/ms, 0 = none),
+ *         mapped_cold_host_share (actual cold-route share in [0, 1] from placement histograms / decode observations,
+ *         < 0 = unmeasured), mapped_resident_visit_ms (measured 1-row all-device MoE visit time in ms, 0 = unmeasured),
+ *         mapped_cold_bytes_per_token (expected cold expert bytes per token across all MoE layers, < 0 = unmeasured),
+ *         and mapped_resident_ms_per_token (shape-matched all-device 1-row MoE compute floor per token in ms);
+ *         flyx_backend_api::expert_cold_bytes (exact page-aligned cold-byte curve over resident expert caps). */
+#define FLYX_BACKEND_ABI_VERSION 86u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1251,6 +1261,17 @@ typedef struct {
   const void* (*wait)(void* ctx, int64_t ticket);
   void (*end)(void* ctx, int64_t ticket);
 } flyx_file_reads;
+/* Planned drafter widths, drafted tree widths, and adaptive checkpoints for pre-open graph_room_bytes (ABI 86). */
+typedef struct {
+  uint8_t block_kind;           /* FLYX_BLOCK_MTP, FLYX_BLOCK_DFLASH2, FLYX_BLOCK_DSPINE, FLYX_BLOCK_DSPARK,
+                                   FLYX_BLOCK_EAGLE4, or FLYX_BLOCK_DV */
+  uint8_t n_widths;             /* 0..8: entries in widths[], matching Model::draft_widths(d) */
+  uint8_t widths[8];            /* ascending draft widths lowered in auto mode */
+  uint8_t adaptive_checkpoints; /* adaptive checkpoint count (0 or 1 = none; >1 = Model::adaptive_checkpoints(d).size()) */
+  uint8_t adaptive_max_width;   /* widest adaptive checkpoint (0 = none; Model::adaptive_checkpoints(d).back()) */
+  uint8_t n_tree_widths;        /* 0..3: drafted tree widths lowered alongside chains when draft_trees is enabled */
+  uint8_t tree_widths[3];       /* ascending drafted tree widths (e.g. 7, 15) */
+} flyx_round_drafter_plan;
 
 typedef struct {
   int32_t max_ctx;              /* tokens per sequence */
@@ -1288,6 +1309,31 @@ typedef struct {
   int32_t cpu_quota_milli, round_rows;
   /* ABI 84: the core's reads of the model file during open() (NULL: read the mapping); valid until open() returns. */
   const flyx_file_reads* file_reads;
+  /* ABI 86: caller's effective device VRAM reserve (plan::effective_device_reserve: honors Windows WDDM paging,
+   * --vram-reserve, and backend floor) and planned prefill pass width, so optional open-time allocations (such as
+   * 1-bit or NVFP4 draft head copies) stay within the same headroom contract as the planner.  When device_reserve_set
+   * is nonzero, device_reserve is honored even if 0; otherwise 0 falls back to the backend default for direct callers. */
+  uint64_t device_reserve;
+  int32_t prefill_rows;
+  /* ABI 86: prompt-lookup round plans lowered for this load (for pre-open graph_room_bytes):
+   * 0 = default (3 narrow lookup plans, plus wide 31/47/63 when wide_rows allows, when no neural drafter is active),
+   * < 0 = lookup off (0 lookup plans), > 0 = that many narrow lookup plans (paired with lookup_wide_plans). */
+  int32_t lookup_plans;
+  /* ABI 86: round-plan intent for pre-open graph_room_bytes (0 = default/auto):
+   * round_fixed_width: 0 = automatic widths (plain + drafter fixed + drafted trees + adaptive when enabled),
+   *                    > 0 = fixed draft width (--width W: one fixed round per chain drafter, no plain/adaptive),
+   *                    < 0 = plain decoding only (--width 0: one plain round, no drafter/adaptive).
+   * round_adaptive_off: nonzero when adaptive conditional round plans are disabled (--no-adaptive).
+   * device_reserve_set: nonzero when device_reserve was explicitly populated by the caller (allows 0).
+   * n_round_drafters / round_drafters: planned per-drafter width ladders, drafted trees, and adaptive checkpoints from
+   * Model::draft_widths() and Model::adaptive_checkpoints() (0 = infer defaults from the model descriptor).
+   * lookup_wide_plans: 0..3 wide prompt-lookup widths (31, 47, 63) requested when lookup_plans > 0 (capped by wide_rows). */
+  int32_t round_fixed_width;
+  uint8_t round_adaptive_off;
+  uint8_t device_reserve_set;
+  uint8_t n_round_drafters;
+  uint8_t lookup_wide_plans;
+  flyx_round_drafter_plan round_drafters[4];
 } flyx_open_options;
 
 /* cold_pad value for estimates whose cold_path describes resolved allocations, including fallback. */
@@ -1346,6 +1392,15 @@ typedef struct {
   int32_t qsa_tile_rows;
   /* K/V's mapping granularity in bytes (0: unknown), in the former zeroed qsa_tile_pad field. */
   uint32_t kv_mapping_granularity;
+  /* ABI 86: estimated device bytes for a session's round CUDA graphs derived from the device's per-node graph prices
+   * (graph_prices(cc)) and the model's blocks and active drafters, separate from session_bytes (which sizes only the
+   * session's own buffers) and min_runtime_bytes (which AUTO's switch keeps reading).  0 where graphs are off or not
+   * sized. */
+  uint64_t graph_room_bytes;
+  /* ABI 86: logical host bytes of streamed dense-layer weight images transferred per token (excluding pinned
+   * bounce-ring staging capacity and host PLE tables, which remain in offload_pinned_bytes / offload_pageable_bytes
+   * for host-memory admission).  0 when no dense layers are streamed or the backend does not report it separately. */
+  uint64_t offload_stream_bytes;
 } flyx_load_estimate;
 
 /* ABI 62: what a residency change moved (set_expert_residency): the bytes copied between device and host memory, the
@@ -1393,6 +1448,28 @@ typedef struct {
    * session's own use maps (CUDA: the strata pools over the prefill slab).  A narrower width gives back the workspace
    * past max(its own, this).  0: all of it. */
   uint64_t workspace_kept;
+  /* ABI 86: measured in-place zero-copy read throughput of mapped host expert pages during decode, in bytes per
+   * millisecond (0 when unmeasured or no mapped experts). */
+  double mapped_read_bytes_per_ms;
+  /* ABI 86: actual fraction [0, 1] of routed MoE visits hitting host experts at the current residency, weighted
+   * linearly across all target MoE layers (attached mapped layers and unattached fully resident layers) by routed slots
+   * per token and bounded below by observed decode hits (< 0 when unmeasured or no mapped experts; 0.0 means all
+   * scored/observed routes are resident). */
+  double mapped_cold_host_share;
+  /* ABI 86: measured 1-row all-device MoE visit time (gate|up + down with 0 host experts) in milliseconds from
+   * measure_reads() (0 when unmeasured). */
+  double mapped_resident_visit_ms;
+  /* ABI 86: expected cold expert bytes read per target decode token across all MoE layers (< 0 when unmeasured or no
+   * mapped experts; 0.0 means all scored/observed routes are resident). Computed per physical mapped bank using exact
+   * bank visits, top_k, and physical per-expert stride (payload + scales); unattached fully resident layers contribute
+   * 0 cold bytes. */
+  double mapped_cold_bytes_per_token;
+  /* ABI 86: measured lower bound on all-device 1-row MoE compute time per target decode token in milliseconds
+   * (0 when unmeasured or when the timed layer's shape matched zero target visits), summing resident_visit_ms only
+   * across MoE visits matching the timed layer's shape/dtype.  When mapped_resident_ms_valid is nonzero, core trusts
+   * mapped_resident_ms_per_token directly (including a valid 0.0) without extrapolating mapped_resident_visit_ms. */
+  double mapped_resident_ms_per_token;
+  int32_t mapped_resident_ms_valid, mapped_resident_ms_pad;
 } flyx_memory_info;
 
 typedef struct flyx_bmodel flyx_bmodel;
@@ -1546,6 +1623,23 @@ typedef struct {
   int32_t has_snap_rope_delta; /* 1: use snap_rope_delta for an intra-pass checkpoint captured in this pass */
   int32_t snap_rope_delta;     /* model-provided decode rope_delta at the intra-pass checkpoint position */
 } flyx_prefill_input;
+
+/* Query modes for flyx_backend_api::expert_cold_bytes (ABI 86). */
+enum {
+  FLYX_COLD_BYTES_IN_PLACE     = 0, /* active open adjusted in place via set_expert_residency(n) */
+  FLYX_COLD_BYTES_FRESH_TARGET = 1, /* dry-run fresh plain-target reopen at cap n (draft MoE banks removed) */
+  FLYX_COLD_BYTES_FRESH_FULL   = 2  /* dry-run fresh full-descriptor reopen at cap n (retaining drafter) */
+};
+
+/* Per-cap expected target cold host bytes per decoded token, split by cold execution class (ABI 86).
+ * total == mapped_only + hybrid_gu + hybrid_gu_down + hybrid_whole. */
+typedef struct {
+  double total;          /* total expected target cold host bytes/token across all mapped planes */
+  double mapped_only;    /* cold bytes on planes that cannot use CPU hybrid (pure GPU mapped) */
+  double hybrid_gu;      /* cold bytes on CPU-readable gate/up planes of gate|up-only hybrid layers */
+  double hybrid_gu_down; /* cold bytes on mapped down planes of gate|up-only hybrid layers */
+  double hybrid_whole;   /* cold bytes on CPU-readable gate/up/down planes of whole-pair hybrid layers */
+} flyx_cold_bytes_point;
 
 /* All functions return 0 on success unless stated otherwise; on failure
  * last_error() describes what happened.  FLYX_ERR_OOM (-2, ABI 48) signals
@@ -1827,6 +1921,21 @@ typedef struct flyx_backend_api {
    * is *cap less *usage).  Callable before any open.  0 with both set; *cap 0: nothing caps it (pinned_short is then
    * always 0).  NULL: nothing caps it. */
   int (*host_pinned)(uint64_t* usage, uint64_t* cap);
+  /* ABI 86: optional.  Byte-weighted cold-expert host traffic per decoded token at each candidate expert cap
+   * n = 0 .. n_out - 1, split into mapped_only, hybrid_gu, hybrid_gu_down, and hybrid_whole buckets so hybrid pricing
+   * separates gate|up from down and whole-pair from pure-mapped layers.
+   *   mode == FLYX_COLD_BYTES_IN_PLACE (0): active open adjusted in place via set_expert_residency(n) (honors current
+   *     page placement, lent_pages LIFO return, and live route scores).
+   *   mode == FLYX_COLD_BYTES_FRESH_TARGET (1): dry run of a fresh plain-target reopen at cap n (draft MoE banks
+   *     removed) using the open's exact bank split, allocation class, attach order, fingerprint, prior/profile
+   *     resolution, load-time promote(Load), and hybrid eligibility / host-read grant rules.
+   *   mode == FLYX_COLD_BYTES_FRESH_FULL (2): same dry run for a fresh full-descriptor reopen at cap n (retaining the
+   *     active descriptor's draft MoE banks, still pricing target decode traffic only).
+   * Caps where every target expert fits on GPU report all zeros; caps on a page plateau that move no host pages onto
+   * the device report identical values.  A backend that cannot price a cap reports negative sentinel values
+   * (total < 0.0) so callers withhold mapped/hybrid reclaim credit.
+   * Returns entries written (at most n_out; 0 when no mapped expert space is active).  Reads only: no page moves. */
+  int32_t (*expert_cold_bytes)(flyx_bmodel* m, int32_t mode, flyx_cold_bytes_point* out, int32_t n_out);
 } flyx_backend_api;
 
 typedef const flyx_backend_api* (*flyx_backend_entry_fn)(void);

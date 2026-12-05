@@ -1369,6 +1369,7 @@ std::string take_tier_drafter(const Fetched& f, bool drafters_named, EngineOptio
 
 bool fetch_named(std::string* model, EngineOptions* eo, std::string* err, bool choose_tier) {
   auto progress = make_progress_logger("flyx", 2000);
+  const bool had_user_drafters = !eo->drafter_files.empty();
   Fetched f;
   TierChoice tier;
   if (choose_tier) tier = {eo->prefer_quality, [eo] { return this_machine(*eo); }};
@@ -1384,6 +1385,7 @@ bool fetch_named(std::string* model, EngineOptions* eo, std::string* err, bool c
     std::fprintf(stderr, "flyx: %s\n", note.c_str());
   *model = f.model;
   eo->drafter_files = f.drafters;
+  eo->drafter_files_auto = !had_user_drafters && !f.drafters.empty();
   eo->mmproj_file = f.mmproj;
   if (f.lora != eo->lora_file) std::fprintf(stderr, "flyx: %s is %s\n", eo->lora_file.c_str(), f.lora.c_str());
   eo->lora_file = f.lora;

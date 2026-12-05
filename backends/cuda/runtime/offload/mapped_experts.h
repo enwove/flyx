@@ -81,6 +81,7 @@ struct MappedExpertPair {
   // Whole-expert hybrid mode (expert_hybrid>=1 with moe_situ=exact on NVFP4 q8 / Q8_0): down scales and flag.
   const void* down_cpu_scales = nullptr;
   bool hybrid_down = false;
+  bool is_draft = false;
 };
 
 class ExpertAddressSpace {
@@ -93,20 +94,32 @@ public:
                        size_t scales, size_t gains);
   void describe_layer(flyx_bmodel* model, int gate, int down, int resident, size_t experts,
                       const std::array<const flyx_tensor_view*, 4>& views, int up,
-                      const flyx_tensor_view* up_view, const uint16_t* expert_prior);
+                      const flyx_tensor_view* up_view, const uint16_t* expert_prior, bool is_draft = false);
   void prepare_load();
   std::span<const int> load_order(int weight) const;
   // views: router, router bias, gate|up (or gate) and down; up >= 0: the layer's separately stored up (block.up) and
-  // its view; expert_prior: optional model-supplied routing count prior [block.n_experts] (NULL = none).
+  // its view; expert_prior: optional model-supplied routing count prior [block.n_experts] (NULL = none);
+  // is_draft: true when the MoE block belongs to a drafter (e.g. HC/MTP) rather than a target RUN visit.
   void attach(flyx_bmodel* model, MoeBlock& block, int gate, int down, int resident,
               const std::array<const flyx_tensor_view*, 4>& views, int up = -1,
-              const flyx_tensor_view* up_view = nullptr, const uint16_t* expert_prior = nullptr);
+              const flyx_tensor_view* up_view = nullptr, const uint16_t* expert_prior = nullptr,
+              bool is_draft = false);
+  struct ResidentBankSpec {
+    int gate = -1;
+    int down = -1;
+    size_t experts = 0;
+  };
+  // Record an unattached fully resident target MoE layer in a mapped-expert model so cold_host_share() includes its
+  // zero-cold routed slots and resident_ms_per_token() counts matching-shape resident visits.
+  void note_resident_layer(flyx_bmodel* model, const MoeBlock& block, const ResidentBankSpec* spec = nullptr);
   void load_profile();
   // begin 1 or 0: a request's start or end (true).  begin 2: the sole open request's prefill quiescence barrier; false
   // where it is not set (another request open, or no residency changes: set_resident refuses either way).
   bool request_boundary(int begin, cudaStream_t stream);
   // The load's groups of layers (OffloadPlan::groups), whose split set_resident moves the pages to.
   void set_split(std::vector<ExpertGroup> groups) { split_ = std::move(groups); }
+  // Immutable model descriptor captured at bind() for dry-run fresh-open placement in cold_bytes(mode=1,2).
+  void set_spec(MappedModelSpec spec) { spec_ = std::move(spec); }
   // The device keeps `experts` a layer: each plane changes by what the load's formula changes between the count its
   // pages were last set to and this one (mapped_cold_split: each layer's cold experts, and each plane covering the
   // layer's aligned resident slots mapped_layer_resident_slots / mapped_plane_device_pages, a layer the load gave no
@@ -123,10 +136,22 @@ public:
   // layer's scores, summed over a token's visits of the mapped layers (rows 1: its cold routes).  Entries written (0:
   // no mapped layer).
   int cold_routes(int rows, double* out, int n_out);
+  // Reads only (ABI 86, expert_cold_bytes): for n = 0 .. n_out - 1, byte-weighted cold host traffic per decoded token.
+  // mode == FLYX_COLD_BYTES_IN_PLACE (0): in-place set_resident(n) page placement on the live model.
+  // mode == FLYX_COLD_BYTES_FRESH_TARGET (1): dry-run fresh plain-target open at cap n (plan_mapped_open + price).
+  // mode == FLYX_COLD_BYTES_FRESH_FULL (2): dry-run fresh full-descriptor open at cap n (plan_mapped_open + price).
+  int cold_bytes(int cur_cap, int mode, flyx_cold_bytes_point* out, int n_out) const;
   std::shared_lock<std::shared_mutex> reading();
   size_t gather_bytes(int pairs) const;
-  void note_rows(int rows);
-  int planned_rows() const { return max_rows_.load(std::memory_order_relaxed); }
+  void note_rows(int rows, bool drafted = true);
+  void set_rows(int gather_rows, int planned_rows);
+  // Widest lowered round (1..FLYX_MAX_ROWS, 0 before any round is lowered): sizes a session's expert gather buffers
+  // (including R==1 single-row gather).
+  int gather_rows() const { return gather_rows_.load(std::memory_order_relaxed); }
+  // Widest lowered drafted round (1..FLYX_MAX_ROWS, staying 1 when only plain or prompt-lookup plans are lowered):
+  // prices expected decode rows and per-layer gather vs in-place read cost without letting rare lookup rounds
+  // scale plain-decode swap budgets by FLYX_MAX_ROWS.
+  int planned_rows() const { return planned_rows_.load(std::memory_order_relaxed); }
   uint64_t gather_gen() const { return gather_gen_.load(std::memory_order_relaxed); }
   void init_prefill(flyx_bmodel* model, const std::array<size_t, 3>& slots);
   void count_resident(size_t routes);
@@ -170,8 +195,20 @@ public:
   // the GEMM a round runs (a one-row visit, direct and gathered, with and without host experts), for pricing moves
   // and choosing single-row gather.
   void measure_reads(flyx_bmodel* model);
+  double read_ms_per_byte() const { return read_ms_per_byte_; }
   double measured_read_ms_per_byte() const { return read_ms_per_byte_; }
   double measured_host_bytes() const { return measured_host_bytes_; }
+  double resident_visit_ms() const { return resident_visit_ms_; }
+  // Fraction [0, 1] of routed MoE visits hitting host experts across all MoE layers (attached mapped layers and
+  // unattached fully resident layers) from current placement histograms and observed decode hits (-1.0 if unmeasured).
+  double cold_host_share() const;
+  // Expected cold expert bytes read per target decode token across all MoE layers (< 0 if unmeasured; 0.0 if all
+  // scored/observed routes are resident). Computed per physical mapped bank using exact visits, top_k, and stride.
+  double cold_bytes_per_token() const;
+  // Lower bound on all-device 1-row MoE compute time per target decode token (ms), summing resident_visit_ms across
+  // MoE visits matching the timed layer's shape/dtype (0 if unmeasured or when no target visit matches; *valid is true
+  // whenever measure_reads() timed a layer with a recorded shape).
+  double resident_ms_per_token(bool* valid = nullptr) const;
   HybridPool* hybrid() { return hybrid_.get(); }
   bool has_hybrid_down() const { return hybrid_down_; }
   // The widest hybrid layer's inputs and gate|up columns (a sequence's mailbox takes them).
@@ -182,6 +219,7 @@ private:
   struct Plane {
     DevicePieces memory;
     int weight = 0;
+    size_t experts = 0;
     size_t stride = 0;
     size_t layer_max_stride = 0;  // widest expert plane stride of this plane's layer (aligned initial / set_resident sizing)
     size_t payload_stride = 0;    // paired payload plane stride for scale planes (priced residency protection)
@@ -202,7 +240,8 @@ private:
     Plane* plane;
     size_t index;
   };
-  std::pair<std::vector<Page>, std::vector<Page>> rank_pages(bool priced);
+  // promote(Load)'s page exchanges (plan_load_page_swaps), which prepare_load makes in the tables before upload.
+  std::vector<MappedPageSwap> load_page_swaps() const;
   bool read_profile();
   bool preordered_load_ = false;
   // The layer (its histogram's key: gate|up or gate, and down) holds `weight`: one of those two or its separately
@@ -212,6 +251,7 @@ private:
   // Each paged weight's experts on the device at `experts` a layer, and its experts (set_resident's split).
   std::map<int, std::pair<int, int>> split_at(int experts) const;
   std::vector<ExpertGroup> split_;
+  MappedModelSpec spec_;
   // set_resident: the split the pages were last set to (-1: the load's, the open's gpu_experts), each plane's pages a
   // change that stopped part way moved since, and what the plane's range cut off its last target (signed): the
   // formula's change applies from there.  At the ends of the range a split's device bytes are then not split_at's
@@ -234,8 +274,13 @@ private:
     size_t desired = 0;
     std::atomic<bool> gather[2] = {false, false};
     int top_k = 0, visits = 0;  // visits: the program's to the layer (a repeated layer counts each route of each)
+    std::vector<int> target_top_ks;  // per-visit top_k across target RUN visits only (excludes draft-only MTP MoE)
+    bool target = false;  // a target visit described the layer (describe_layer; draft-only MTP MoE: false)
     // The layer's recent decode rows, rows with a host expert, and cold routes (halved as new ones come), for gather.
     double observed_rows = 0, observed_host_rows = 0, observed_cold_routes = 0;
+    // Per-bank decode routed hits/slots and host-page bytes observed under the current placement (reset on moves).
+    uint64_t observed_hits = 0, observed_slots = 0;
+    double observed_host_bytes = 0.0;
     uint8_t* resident = nullptr;     // resident() by physical slot on the device, for the round gathers
     uint8_t* cpu_ok = nullptr;       // cpu_readable(layer, slot, false): gate|up host-readable (hybrid layers)
     uint8_t* cpu_ok_down = nullptr;  // cpu_readable(layer, slot, true): gate|up and down host-readable (hybrid_down)
@@ -247,6 +292,8 @@ private:
     std::vector<double> mix_prompt, mix_prior;
   };
   bool resident(std::pair<int, int> pair, size_t slot) const;
+  size_t slot_host_bytes(std::pair<int, int> pair, size_t slot) const;
+  bool has_host_pages(std::pair<int, int> pair) const;
   bool cpu_readable(const MappedExpertPair& layer, size_t slot, bool whole_pair = false) const;
   // Every page of the slot's gate|up payload on the device.
   bool device_resident(const MappedExpertPair& layer, size_t slot) const;
@@ -325,10 +372,10 @@ private:
   std::atomic<bool> prefill_barrier_{false};
   bool profiles_enabled_ = false, learned_cache_ = false, has_prior_ = false, warm_start_ = false,
        user_started_ = false;
-  std::shared_mutex pages_mu_;  // shared across submission, exclusive across sync, remap and map publication
-  std::mutex mutex_;
+  mutable std::shared_mutex pages_mu_;  // shared across submission, exclusive across sync, remap and map publication
+  mutable std::mutex mutex_;
   std::mutex save_mu_;  // one profile merge at a time (save_profile); taken before mutex_, never while holding it
-  std::atomic<int> max_rows_{0};
+  std::atomic<int> gather_rows_{0}, planned_rows_{0};
   std::unique_ptr<HybridPool> hybrid_;
   // Host copies of small scale planes in device memory, for the CPU's workers: rank_experts moves experts between
   // slots in them too, so promote takes them again before the workers resume.
@@ -360,8 +407,30 @@ private:
   // (measure_copies), single-row gather fixed overhead and per-cold-route saving (measure_reads), a swapped expert
   // byte (the swaps' copies, decaying) and a page pair (copies and remaps averaged over exchanges,
   // pair_time_ / pairs_timed_); 0 until measured.
-  double read_ms_per_byte_ = 0, measured_host_bytes_ = 0, copy_ms_per_byte_ = 0, swap_ms_per_byte_ = 0, pair_ms_ = 0;
+  double read_ms_per_byte_ = 0, measured_host_bytes_ = 0, resident_visit_ms_ = 0, copy_ms_per_byte_ = 0,
+         swap_ms_per_byte_ = 0, pair_ms_ = 0;
   double r1_gather_overhead_ = 0, r1_gather_save_per_cold_ = 0;
   double pair_time_ = 0, pairs_timed_ = 0;
+  struct MoeShapeKey {
+    int hidden = 0;
+    int inter = 0;
+    int top_k = 0;
+    int gate_kind = 0;
+    int down_kind = 0;
+    bool separate = false;
+    bool operator==(const MoeShapeKey&) const = default;
+  };
+  static MoeShapeKey shape_of(const MoeBlock& b);
+  static MoeShapeKey shape_of(const MappedExpertPair& p);
+  struct ResidentBank {
+    int gate = -1;
+    int down = -1;
+    size_t experts = 0;
+  };
+  std::map<std::pair<int, int>, ResidentBank> resident_banks_;
+  uint64_t resident_routed_slots_ = 0;
+  std::vector<MoeShapeKey> resident_shapes_;
+  bool has_measured_shape_ = false;
+  MoeShapeKey measured_shape_{};
 };
 } // namespace flyx::cuda

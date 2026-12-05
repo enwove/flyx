@@ -266,5 +266,117 @@ int main() {
     check(x && y && x->experts == y->experts, "the same inputs give the same split");
   }
 
+  // Prior-weighted cold-tail reclaim fraction: falls back to nullopt without priors, equals uniform ratio on flat
+  // priors, weights the promoted slice higher on skewed priors, deduplicates looped block visits, and hits 1.0 at full.
+  {
+    flyx_block blk{};
+    blk.kind = FLYX_BLOCK_MOE;
+    blk.moe.n_experts = 8;
+    blk.moe.top_k = 2;
+    blk.moe.gate_up = -1;
+    blk.moe.down = -1;
+    blk.moe.gate = -1;
+    blk.moe.up = -1;
+    flyx_model_desc desc{};
+    desc.n_blocks = 1;
+    desc.blocks = &blk;
+    const std::vector<flyx_node> prog = {{FLYX_NODE_RUN, 0, 0, 0}};
+
+    check(!plan::prior_cold_reclaim_fraction(desc, prog, 4, 6).has_value(),
+          "prior_cold_reclaim_fraction returns nullopt when expert_prior is null");
+
+    const uint16_t flat[8] = {10, 10, 10, 10, 10, 10, 10, 10};
+    blk.moe.expert_prior = flat;
+    const auto f_flat = plan::prior_cold_reclaim_fraction(desc, prog, 4, 6);
+    check(f_flat && std::abs(*f_flat - 0.5) < 1e-9, "flat expert_prior matches uniform cold-tail ratio 2/4 = 0.5");
+
+    // Cold tail after top 4 (scores 100, 90, 80, 70) is {40, 30, 10, 0}; promoting 2 removes (40+30)/(40+30+10+0)=7/8.
+    const uint16_t skewed[8] = {0, 100, 10, 90, 30, 80, 40, 70};
+    blk.moe.expert_prior = skewed;
+    const auto f_skew = plan::prior_cold_reclaim_fraction(desc, prog, 4, 6);
+    check(f_skew && std::abs(*f_skew - 0.875) < 1e-9,
+          "skewed expert_prior weights promoted cold-tail slice accurately (7/8 = 0.875)");
+
+    // Looped visits to the same physical MoE block preserve 1 slot per physical expert and exact ratio; non-RUN nodes
+    // referencing the block are ignored.
+    const std::vector<flyx_node> looped = {
+        {FLYX_NODE_RUN, 0, 0, 0}, {FLYX_NODE_TAP, 0, 0, 0}, {FLYX_NODE_RUN, 0, 1, 0}, {FLYX_NODE_RUN, 0, 2, 0}};
+    const auto f_loop = plan::prior_cold_reclaim_fraction(desc, looped, 4, 6);
+    check(f_loop && std::abs(*f_loop - 0.875) < 1e-9,
+          "looped FLYX_NODE_RUN visits to one physical MoE block keep exact 0.875 reclaim fraction");
+
+    // Full promotion hits 1.0 even when remaining cold tail includes zeros.
+    const auto f_full = plan::prior_cold_reclaim_fraction(desc, prog, 4, 8);
+    check(f_full && std::abs(*f_full - 1.0) < 1e-9, "promoting to all experts reclaims 100% of cold tail");
+
+    // Non-RUN nodes alone must not produce visits.
+    const std::vector<flyx_node> non_run = {{FLYX_NODE_TAP, 0, 0, 0}, {FLYX_NODE_ACCEPT, 0, 0, 0}};
+    check(!plan::prior_cold_reclaim_fraction(desc, non_run, 4, 6).has_value(),
+          "non-RUN nodes referencing MoE block are ignored");
+
+    // Aliased physical bank (two logical MoE blocks sharing (gate_up, down) with different priors) beside an
+    // independent physical bank with 2x per-expert byte stride (payload + NVFP4 scale bytes): verifies physical bank
+    // deduplication, density = routes / stride ranking, and byte-budget greedy packing matching rank_experts().
+    // Bank A (blocks 0 & 1 alias weights 0, 1): 4 experts, total = 320 + 80 = 400 B -> stride = 100 B/expert.
+    //   block 0 (2 visits, top_k=1, prior {60,20,15,5} sum 100) + block 1 (1 visit, top_k=1, prior {40,30,20,10} sum 100)
+    //   -> routes A = {1.6, 0.7, 0.5, 0.2}, densities A = {16, 7, 5, 2} * 1e-3, traffic A = {160, 70, 50, 20}.
+    // Bank B (block 2, weights 2, 3): 4 experts, total = 640 + 160 = 800 B -> stride = 200 B/expert.
+    //   block 2 (1 visit, top_k=2, prior {50,30,15,5} sum 100)
+    //   -> routes B = {1.0, 0.6, 0.3, 0.1}, densities B = {5, 3, 1.5, 0.5} * 1e-3, traffic B = {200, 120, 60, 20}.
+    // Sorted by density descending (ties stable): A0(16e-3,100B,160), A1(7e-3,100B,70), A2(5e-3,100B,50),
+    //   B0(5e-3,200B,200), B1(3e-3,200B,120), A3(2e-3,100B,20), B2(1.5e-3,200B,60), B3(0.5e-3,200B,20).
+    // At resident=1 (budget 100+200=300 B): packs A0(100), A1(100), A2(100) -> cold_before = 200+120+20+60+20 = 420.
+    // At cand=2 (budget 200+400=600 B): packs A0(100), A1(100), A2(100), B0(200), skips B1(200 > 100 rem), packs A3(100)
+    //   -> cold_after = B1(120) + B2(60) + B3(20) = 200 -> reclaim = (420 - 200) / 420 = 220 / 420 = 11 / 21.
+    flyx_tensor_view t_a_gu{}, s_a_gu{}, t_a_dn{}, t_b_gu{}, s_b_gu{}, t_b_dn{};
+    t_a_gu.nbytes = 240;
+    s_a_gu.nbytes = 40;
+    t_a_dn.nbytes = 120;
+    t_b_gu.nbytes = 480;
+    s_b_gu.nbytes = 80;
+    t_b_dn.nbytes = 240;
+    flyx_weight weights[4]{};
+    weights[0].t = &t_a_gu;
+    weights[0].scale = &s_a_gu;
+    weights[1].t = &t_a_dn;
+    weights[2].t = &t_b_gu;
+    weights[2].scale = &s_b_gu;
+    weights[3].t = &t_b_dn;
+    const uint16_t pa0[4] = {60, 20, 15, 5};
+    const uint16_t pa1[4] = {40, 30, 20, 10};
+    const uint16_t pb[4] = {50, 30, 15, 5};
+    flyx_block blks[3]{};
+    for (int i = 0; i < 3; ++i) {
+      blks[i].kind = FLYX_BLOCK_MOE;
+      blks[i].moe.n_experts = 4;
+      blks[i].moe.gate = blks[i].moe.up = -1;
+    }
+    blks[0].moe.top_k = 1;
+    blks[0].moe.gate_up = 0;
+    blks[0].moe.down = 1;
+    blks[0].moe.expert_prior = pa0;
+    blks[1].moe.top_k = 1;
+    blks[1].moe.gate_up = 0;
+    blks[1].moe.down = 1;
+    blks[1].moe.expert_prior = pa1;
+    blks[2].moe.top_k = 2;
+    blks[2].moe.gate_up = 2;
+    blks[2].moe.down = 3;
+    blks[2].moe.expert_prior = pb;
+    flyx_model_desc mdesc{};
+    mdesc.n_weights = 4;
+    mdesc.weights = weights;
+    mdesc.n_blocks = 3;
+    mdesc.blocks = blks;
+    const std::vector<flyx_node> mprog = {
+        {FLYX_NODE_RUN, 0, 0, 0}, {FLYX_NODE_RUN, 0, 1, 0}, {FLYX_NODE_RUN, 1, 0, 0}, {FLYX_NODE_RUN, 2, 0, 0},
+        {FLYX_NODE_TAP, 2, 0, 0}};
+    const auto f_mixed = plan::prior_cold_reclaim_fraction(mdesc, mprog, 1, 2);
+    const double want_mixed = 220.0 / 420.0;
+    check(f_mixed && std::abs(*f_mixed - want_mixed) < 1e-9,
+          "aliased bank + unequal byte strides with scale bytes matches byte-budget greedy packing (" +
+              (f_mixed ? std::to_string(*f_mixed) : "nullopt") + " vs " + std::to_string(want_mixed) + ")");
+  }
+
   return flyx::test::finish("joint_fit_test");
 }

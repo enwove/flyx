@@ -89,6 +89,9 @@ struct EngineOptions {
   // layer (unsloth ships Qwen3.8-27B's so: MTP/mtp-*.gguf), a block drafter's file (python/convert --draft
   // alone).  Empty: none.
   std::vector<std::string> drafter_files;
+  // True when `drafter_files` was auto-populated by Hub companion lookup rather than named by the caller via
+  // --drafter-file, so offload drafter policy may step it down automatically while preserving explicit --drafter-file.
+  bool drafter_files_auto = false;
   // More files of a GGUF model (--shard): one of its split's numbered files from another directory, or an extra shard,
   // such as llama.cpp's PLE-only GGUF beside a PLE-less one (convert_hf_to_gguf.py --ple-only / --no-ple), whose
   // table one file may serve to several quantizations of a model (ModelFile::open).  Empty: none.
@@ -825,6 +828,7 @@ class Engine {
   bool joint_lowered_ = false;
   bool load_backend(std::string* err);
   bool build_and_calibrate_plans(double* t_plans, double* t_rounds, std::string* err);
+  bool calibrate_round_timings(std::string* err);
   bool layer_major_passes(std::string* err);  // after the elastic fit: prefill_rows_like
   bool round_refused(int rc, std::string* err);
   size_t plain_round() const;  // plain decoding's round among plans_.rounds (SIZE_MAX: none)
@@ -894,8 +898,14 @@ class Engine {
   std::string active_draft_weights_;        // effective drafter weights precision (nvfp4/q8/exact, or empty)
   std::vector<LoadAdjustment> load_adjustments_;  // automatic VRAM adjustments applied during load()
   std::vector<double> round_ms_;            // measured cost of each round plan (core/speculation)
+  std::vector<double> round_ms_se_;         // ... sample SE across timing repetitions (ms; 0 when single rep)
   std::vector<bool> round_timed_;           // ... whether each was timed (not time_rounds' 1.0 stand-in)
+  bool offloading_weights_ = false;         // current open offloads target experts or dense layers
+  bool mtp_kept_ = false;                   // load_impl's mtp_kept: while that MTP is loaded, no offload evaluation
   std::vector<double> lookup_ms_;           // measured cost of each lookup plan (core/speculation)
+  std::vector<double> lookup_ms_se_;        // ... sample SE across timing repetitions (ms; 0 when single rep)
+  std::vector<bool> lookup_timed_;          // ... whether each lookup plan was timed
+  int lookup_max_width_ = -1;               // active prompt lookup width cap (-1: uncapped, 0: disabled)
   std::vector<double> round_ms_per_token_;  // ... more for every token of context past round_ms_at_
   mutable SharedTokens round_tokens_;
   mutable RoundCosts round_costs_, lookup_costs_;  // round_costs(), lookup_costs()
@@ -977,5 +987,17 @@ class Engine {
 // Registers a backend linked directly into the executable (used by standalone single-file builds).
 // Looked up before dynamic libraries unless --backend-dir / FLYX_BACKEND_DIR is explicitly set.
 void register_builtin_backend(const char* name, flyx_backend_entry_fn entry);
+
+// Test hook overriding interfaces::open_model during Engine::load() for descriptor fault injection.
+using OpenModelFn = std::function<std::unique_ptr<interfaces::Model>(
+    const ModelFile&, const interfaces::ModelOptions&, std::string*)>;
+OpenModelFn set_open_model_for_test(OpenModelFn fn);
+struct ScopedOpenModelForTest {
+  OpenModelFn prev;
+  explicit ScopedOpenModelForTest(OpenModelFn fn) : prev(set_open_model_for_test(std::move(fn))) {}
+  ~ScopedOpenModelForTest() { set_open_model_for_test(std::move(prev)); }
+  ScopedOpenModelForTest(const ScopedOpenModelForTest&) = delete;
+  ScopedOpenModelForTest& operator=(const ScopedOpenModelForTest&) = delete;
+};
 
 }  // namespace flyx

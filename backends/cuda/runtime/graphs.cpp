@@ -245,11 +245,14 @@ void load_graph_kernels(cudaGraph_t g) {
 void plan_lowered(flyx_bmodel* m, const flyx_plan* p) {
   PlanGraph g;
   for (size_t i = 0; i < p->nodes.size(); ++i)
-    if (p->nodes[i].kind == FLYX_NODE_DRAFT && p->block[i] && std::holds_alternative<MtpBlock>(*p->block[i]))
-      g.mtp_steps += std::max(0, p->nodes[i].arg0);
+    if (p->nodes[i].kind == FLYX_NODE_DRAFT) {
+      g.drafted = true;
+      if (p->block[i] && std::holds_alternative<MtpBlock>(*p->block[i]))
+        g.mtp_steps += std::max(0, p->nodes[i].arg0);
+    }
   std::lock_guard<std::mutex> lock(m->graph_mu);
   m->round_graphs[p] = g;
-  if (m->offload && m->offload->maps_experts()) m->offload->mapped_experts().note_rows(p->width + 1);
+  if (m->offload && m->offload->maps_experts()) m->offload->mapped_experts().note_rows(p->width + 1, g.drafted);
 }
 
 void plan_counted(flyx_bmodel* m, const flyx_plan* p, size_t bytes) {
@@ -263,6 +266,17 @@ void plan_counted(flyx_bmodel* m, const flyx_plan* p, size_t bytes) {
 void forget_graphs(flyx_bmodel* m, const flyx_plan* p) {
   std::lock_guard<std::mutex> lock(m->graph_mu);
   m->round_graphs.erase(p);
+  if (m->offload && m->offload->maps_experts()) {
+    int gather = 0, planned = 0;
+    for (const auto& [plan, g] : m->round_graphs) {
+      const int r = plan->width + 1;
+      if (r >= 1 && r <= FLYX_MAX_ROWS) {
+        if (r > gather) gather = r;
+        if ((g.drafted || r == 1) && r > planned) planned = r;
+      }
+    }
+    m->offload->mapped_experts().set_rows(gather, planned);
+  }
 }
 
 namespace {
@@ -352,7 +366,8 @@ size_t graph_keep(const flyx_seq& s, bool count) {
     const bool hybrid_timed =
         m->opt.expert_hybrid_share == -3 && m->offload && m->offload->hybrid() && !m->ddr.points.empty();
     room += (1 + size_t(hybrid_timed) + size_t(hybrid_down)) * round;
-    most = std::max(most, round);
+    // Batch rounds never run tree or adaptive conditional plans (regions/batch.cpp), so omit them from the batch share.
+    if (!plan->adaptive() && !plan->tree) most = std::max(most, round);
   }
   // And a share of a batch graph beside them, so that a session going from rounds alone to rounds with another and
   // back keeps both graphs: a batch graph of n sessions' rounds holds fewer nodes than their n rounds alone (each

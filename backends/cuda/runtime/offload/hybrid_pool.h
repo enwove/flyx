@@ -8,6 +8,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -239,7 +240,9 @@ class HybridPool {
   void set_mode(int rows, bool whole_pair);
   bool down_mode(int rows) const { return down_arm(revision(rows)); }
   // The modes this load can hand visits in: bit 1 gate|up, bit 2 whole pairs (0: no online take).
-  int modes() const { return !share_ ? 0 : both_modes_ ? (1 << 1) | (1 << 2) : 1 << (down_mode_[0] ? 2 : 1); }
+  // Reads the fixed mode through the published atomic revision (down_mode(1)) so concurrent readers never race with
+  // set_mode()/restart() and restart() can still call modes() while holding lead_mu_.
+  int modes() const { return !share_ ? 0 : both_modes_ ? (1 << 1) | (1 << 2) : 1 << (down_mode(1) ? 2 : 1); }
   // The per-token controller (expert_hybrid_share=-3): rounds of each row class timed, and plain rounds at zero.
   bool timed() const { return wide_ != nullptr; }
   // The GPU completion thread's: a timed round ended.  It never waits for the lead; where no worker holds the lead's
@@ -260,6 +263,15 @@ class HybridPool {
   bool seed(int share);
   bool tuned() const { return share_ != nullptr; }
   int ceiling() const { return load_ceiling_; }
+  // Consistent snapshot of the active arm revision and per-slot online shares taken under lead_mu_ so concurrent
+  // estimator queries never race with publish_arm()/measured()/set_share() or tear an arm against a later share write.
+  struct ArmSnapshot {
+    uint64_t revision = 0;
+    std::array<uint8_t, kHybridSlots> shares{};
+    ArmSnapshot() { shares.fill(255); }
+    int share(int slot) const { return (slot >= 0 && slot < kHybridSlots) ? int(shares[size_t(slot)]) : 255; }
+  };
+  ArmSnapshot arm_snapshot(int rows) const;
 
   static constexpr int kAwakeMs = 50, kRoundMaxMs = 1000;
   static constexpr int kDefaultMaxThreads = 16;
@@ -313,7 +325,7 @@ class HybridPool {
   std::vector<std::thread> workers_;
   std::mutex planes_mu_;
   std::vector<Plane> planes_;
-  std::mutex lead_mu_;  // the leader's: starts a visit; add, remove and quiesce take it too
+  mutable std::mutex lead_mu_;  // the leader's: starts a visit; add, remove, quiesce and arm_snapshot take it too
   std::mutex boxes_mu_;
   std::vector<Box> boxes_;
   size_t next_box_ = 0;

@@ -294,6 +294,28 @@ def main(root: str) -> int:
             elif int(m_doc.group(1)) != abi_ver:
                 bad.append(f"{doc}: says backend ABI {m_doc.group(1)}, include/flyx/backend_abi.h is {abi_ver}")
 
+        # Current-version ABI declarations in public design docs must match FLYX_BACKEND_ABI_VERSION.
+        abi_doc_checks = [
+            ("docs/design/architecture.md", r"backend_abi\.h,\s*version\s+(\d+)", "backend_abi.h, version <N>"),
+            ("docs/design/architecture.md", r"backend ABI\s+`(\d+)u`", "backend ABI `<N>u`"),
+            ("docs/design/architecture.md", r"rebuild against ABI\s+`(\d+)u`", "rebuild against ABI `<N>u`"),
+            ("docs/design/weight-offload.md", r"The public backend ABI is version\s+(\d+)", "The public backend ABI is version <N>"),
+        ]
+        doc_cache: dict[str, str] = {}
+        for doc_rel, pat, desc in abi_doc_checks:
+            if doc_rel not in doc_cache:
+                doc_cache[doc_rel] = _read(os.path.join(root, doc_rel))
+            matches = list(re.finditer(pat, doc_cache[doc_rel]))
+            if not matches:
+                bad.append(f"{doc_rel}: missing current backend ABI declaration ({desc})")
+            for m_doc in matches:
+                got = int(m_doc.group(1))
+                if got != abi_ver:
+                    line = doc_cache[doc_rel].count("\n", 0, m_doc.start()) + 1
+                    bad.append(
+                        f"{doc_rel}:{line}: advertises backend ABI {got}, expected FLYX_BACKEND_ABI_VERSION ({abi_ver})"
+                    )
+
     for b in bad:
         print("FAIL", b)
     print("docs: " + ("ok" if not bad else f"{len(bad)} problems"))

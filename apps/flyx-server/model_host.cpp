@@ -50,7 +50,7 @@ ojson want_json(const ModelHost::Want& w) {
           {"ram_reserve", w.eo.ram_reserve < 0 ? ojson("auto") : ojson(double(w.eo.ram_reserve) / 1e9)},
           {"width", w.eo.width < 0 ? ojson(nullptr) : ojson(w.eo.width)},
           {"draft_trees", w.eo.draft_trees_given ? ojson(w.eo.draft_trees) : ojson(nullptr)},  // null: the drafter's default
-          {"lookup", w.eo.lookup},
+          {"lookup", w.eo.lookup_given ? ojson(w.eo.lookup) : ojson(nullptr)},                // null: default (auto under offload)
           {"draft_head", w.draft_head.empty() ? ojson(nullptr) : ojson(w.draft_head)},
           {"draft_weights", w.draft_weights.empty() ? ojson(nullptr) : ojson(w.draft_weights)},
           {"mmproj", w.eo.mmproj_file.empty() ? ojson(nullptr) : ojson(w.eo.mmproj_file)},
@@ -793,6 +793,7 @@ bool ModelHost::work(const Want& w, std::string* err) {
   EngineOptions eo = w.eo;
   if (const std::string note = apps::take_tier_drafter(f, !w.drafters.empty(), &eo); !note.empty())
     std::fprintf(stderr, "flyx-server: %s\n", note.c_str());
+  eo.drafter_files_auto = w.drafters.empty() && !f.drafters.empty();
   auto sched = open(w.model, f, eo, &load_s, &why);
   if (!sched) {
     std::fprintf(stderr, "flyx-server: %s did not load: none served\n", w.model.c_str());

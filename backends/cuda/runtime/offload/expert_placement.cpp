@@ -252,6 +252,10 @@ int OffloadRuntime::expert_cold_routes(int rows, double* out, int n_out) {
   return n;
 }
 
+int OffloadRuntime::expert_cold_bytes(int cur_cap, int mode, flyx_cold_bytes_point* out, int n_out) const {
+  return mapped_ ? mapped_->cold_bytes(cur_cap, mode, out, n_out) : 0;
+}
+
 ExpertResidency::ExpertResidency(const MoeBlock& f)
     : gate_up(f.cold_gu), up(f.cold_up), down(f.cold_down), order(f.n_experts), top_k(f.top_k) {}
 

@@ -152,4 +152,12 @@ std::optional<JointCandidate> joint_fit(const JointShape& shape, const JointRequ
                                         const std::function<std::optional<JointWeights>(int)>& weights_at,
                                         std::vector<JointCandidate>* all = nullptr);
 
+// Fraction of remaining warm-placed cold MoE traffic eliminated by raising residency from `resident_experts` to
+// `cand_experts` per layer, weighted by each visited physical MoE block's `expert_prior` and round program visits
+// (matching global hottest-first placement). Returns nullopt when no visited MoE block supplies a non-zero prior
+// (or remaining cold prior mass is zero while cold experts remain), so callers fall back to the uniform tail ratio.
+std::optional<double> prior_cold_reclaim_fraction(const flyx_model_desc& desc,
+                                                  const std::vector<flyx_node>& round_program, int resident_experts,
+                                                  int cand_experts);
+
 }  // namespace flyx::plan

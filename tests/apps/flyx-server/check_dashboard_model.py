@@ -562,6 +562,33 @@ def check_drafters(page, server, want):
     assert server.posted[-1]["draft_trees"] is None, server.posted[-1]
     page.locator("#mf-reset").click()
 
+    # Prompt lookup: Default (null, auto under weight offload), On (--lookup), or Off (--no-lookup).
+    page.locator('#lset-tabs [data-stab="spec"]').click()
+    if not page.locator("#sd-adv").evaluate("e => e.open"):
+        page.locator("#sd-adv > summary").click()
+    expect(page.locator("#sd-lookup")).to_be_visible()
+    expect(page.locator("#sd-lookup")).to_have_value("off")  # as loaded (lookup=False)
+    page.locator("#sd-lookup").select_option("on")
+    assert "--lookup" in command(page) and "--no-lookup" not in command(page), command(page)
+    confirm(page, "#mf-reload", "Reload")
+    assert server.posted[-1]["lookup"] is True, server.posted[-1]
+    page.locator("#sd-lookup").select_option("")
+    assert "--lookup" not in command(page) and "--no-lookup" not in command(page), command(page)
+    confirm(page, "#mf-reload", "Reload")
+    assert server.posted[-1]["lookup"] is None, server.posted[-1]
+    want.update(lookup=None)
+    page.reload()
+    page.locator('#lset-tabs [data-stab="spec"]').click()
+    if not page.locator("#sd-adv").evaluate("e => e.open"):
+        page.locator("#sd-adv > summary").click()
+    expect(page.locator("#sd-lookup")).to_have_value("")
+    page.locator("#sd-lookup").select_option("off")
+    assert "--no-lookup" in command(page) and "--lookup" not in command(page), command(page)
+    confirm(page, "#mf-reload", "Reload")
+    assert server.posted[-1]["lookup"] is False, server.posted[-1]
+    want.update(lookup=False)
+    page.reload()
+
     # A saved selection carries its header identity across restore. Editing the path drops that identity.
     want.update(drafter="dflash2", drafters=["./helper.gguf"])
     page.reload()

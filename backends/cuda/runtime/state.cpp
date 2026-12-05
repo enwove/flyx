@@ -1637,6 +1637,8 @@ int seq_bytes(flyx_bmodel* m, int32_t max_ctx, uint64_t* out) {
 
 int memory(flyx_bmodel* m, flyx_memory_info* out) {
   *out = {};
+  out->mapped_cold_host_share = -1.0;
+  out->mapped_cold_bytes_per_token = -1.0;
   if (device_lost()) return fail_device_lost();  // an engine asks after a failure (FLYX_ERR_DEVICE)
   out->weights = m->bytes;
   {
@@ -1658,6 +1660,17 @@ int memory(flyx_bmodel* m, flyx_memory_info* out) {
   out->speed = head_speed_bytes(m);
   out->trimmable = out->speed + draft_speed_bytes(m);
   out->granularity = vmm_piece_bytes();
+  if (m->offload && m->offload->maps_experts()) {
+    const auto& me = m->offload->mapped_experts();
+    const double r = me.read_ms_per_byte();
+    if (r > 0.0) out->mapped_read_bytes_per_ms = 1.0 / r;
+    out->mapped_cold_host_share = me.cold_host_share();
+    out->mapped_resident_visit_ms = me.resident_visit_ms();
+    out->mapped_cold_bytes_per_token = me.cold_bytes_per_token();
+    bool resident_ms_valid = false;
+    out->mapped_resident_ms_per_token = me.resident_ms_per_token(&resident_ms_valid);
+    out->mapped_resident_ms_valid = resident_ms_valid ? 1 : 0;
+  }
   return 0;
 }
 
@@ -2666,7 +2679,7 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   // The mapped experts' gather rows before alloc_rows, which sizes gathered, gather_ids and gather_slot by them.
   if (s->own.gather_rows < 0)
     s->own.gather_rows = m->offload && m->offload->maps_experts() && m->opt.expert_gather
-                             ? m->offload->mapped_experts().planned_rows()
+                             ? m->offload->mapped_experts().gather_rows()
                              : 0;
   alloc_rows(m, R, false, &s->own, seq_bytes_alloc);
   s->P = s->alloc<DevParams>(1);
@@ -2680,7 +2693,6 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   s->ring_dev = s->alloc<flyx_round_result>(kRing);
   if (H > 0) s->head_h = s->alloc<float>(size_t(H));
   alloc_state(m, s);
-
   if (m->offload && m->offload->hybrid() && m->need.moe_topk > 0) {
     // The hybrid cold experts' mailbox (mapped host memory, counted with the session's host bytes) and records.
     auto& experts = m->offload->mapped_experts();

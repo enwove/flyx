@@ -291,6 +291,12 @@ flyx_add_unit_test(hybrid_cache_test backends/cuda/hybrid_cache_test.cpp)
 target_sources(hybrid_cache_test PRIVATE ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/hybrid_cache.cpp
                                          ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/expert_profile.cpp)
 flyx_register_test(hybrid_cache hybrid_cache_test)
+flyx_add_unit_test(mapped_placement_test backends/cuda/mapped_placement_test.cpp)
+target_sources(mapped_placement_test PRIVATE ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/mapped_placement.cpp
+                                             ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cpu_gate_up.cpp
+                                             ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/hybrid_cache.cpp
+                                             ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/expert_profile.cpp)
+flyx_register_test(mapped_placement mapped_placement_test)
 flyx_add_unit_test(sums_test ops/sums_test.cpp)
 flyx_add_unit_test(dv_tree_test ops/draft/dv_tree_test.cpp)
 flyx_add_unit_test(canvas_test ops/canvas/canvas_test.cpp)

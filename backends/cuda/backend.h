@@ -633,6 +633,7 @@ struct PlanGraph {
   size_t bytes = 0;       // its counted graph's (graph_size); 0 where its round's capture failed
   int mtp_steps = 0;      // its MTP draft steps
   bool counted = false;
+  bool drafted = false;   // lowers a neural drafter (FLYX_NODE_DRAFT), not prompt lookup (FLYX_NODE_GIVEN)
 };
 // A graph the session launched in its last kGraphRecent rounds stays when another needs room: that round runs without
 // a graph instead, and the session tries no other capture for kGraphRecent rounds (rounds of kinds that alternate
@@ -874,6 +875,16 @@ void expert_page_check(int result, bool host, size_t bytes, const char* what);
 // The CPU's reads of a host-located expert page (the hybrid cold experts' workers), beside the device's access; a
 // remap drops them.  False where the driver refuses.
 bool grant_host_reads(const DevicePieces& pieces, size_t page);
+// Per-device capability for granting CPU reads on host-backed VMM expert pages (grant_host_reads): cached per device
+// ordinal once verified (supported or refused); unknown when the probe could not run (e.g., transient host-memory
+// shortage) rather than guessing.
+enum class HostReadsCap { unknown, supported, refused };
+HostReadsCap expert_host_reads_capability();
+// Tests: force grant_host_reads() to refuse (as a driver denying CPU access to a VMM VA) and clear the cached
+// per-device capability so both estimate_load() and MappedExperts::start_hybrid() observe the refusal.
+void host_reads_refuse_for_test(bool on);
+// Tests: clear the cached per-device host-read capability so the next estimate/probe re-verifies it.
+void host_reads_reset_probe_for_test();
 // Whether the device maps memory in pieces (VMM: its capability and the driver's functions), and the floor
 // device_room keeps below memory made of them: kPiecesFloor for pieces of kPieceBytes at most, kPagedFloor where the
 // granularity is larger or there is no VMM (one allocation instead).
@@ -2105,6 +2116,15 @@ int resolve_vision_device(const flyx_model_desc& desc, const BackendOptions& opt
 // Pre-flight device memory estimate (ABI 48: flyx_backend_api::estimate_load).
 int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, uint64_t free_vram,
                   uint64_t total_vram, flyx_load_estimate* out);
+struct OffloadPlan;
+// Pre-open estimate of a session's round CUDA graph room from graph_prices(cc) and model blocks/drafters/lookup plans.
+uint64_t estimate_graph_room(const flyx_model_desc& desc, const BackendOptions& bo, int cc, bool mapped_experts,
+                             bool allows_batch, int lookup_plans = 0, int round_fixed_width = 0,
+                             bool round_adaptive_off = false, size_t hybrid_mult_override = 0,
+                             const flyx_round_drafter_plan* round_drafters = nullptr, int n_round_drafters = 0,
+                             int ddr_available = -1, int lookup_wide_plans = 0, int wide_rows = FLYX_MAX_ROWS,
+                             bool split_rounds = false, size_t split_spans = 0,
+                             const OffloadPlan* offload = nullptr);
 // The estimate's memo of which float matrices keep a float32 copy (lin_f32), emptied when a model closes.
 void forget_f32_copies();
 // The DV block i's selector token tables (DvBlock::sel_ta, sel_tb: [vocab][sel_rank] float32 each, counted with the
@@ -2113,7 +2133,10 @@ void forget_f32_copies();
 void make_dv_tables(flyx_bmodel* m, int i);
 
 // loader/weights.cpp
-void make_draft_weights(flyx_bmodel* m);
+uint64_t draft_copy_reserve(const flyx_open_options* opts, uint64_t total_vram, uint64_t reserve_floor);
+bool draft_copy_fits(size_t free_vram, uint64_t total_vram, uint64_t reserve_floor, const flyx_open_options* opts,
+                     uint64_t pf_need, uint64_t graph_room, uint64_t need_bytes, uint64_t* out_keep = nullptr);
+void make_draft_weights(flyx_bmodel* m, const flyx_open_options* opts = nullptr, uint64_t graph_room = 0);
 void make_head_fp8(flyx_bmodel* m);
 void make_head_w12(flyx_bmodel* m);
 uint64_t trim(flyx_bmodel* m, uint64_t bytes);  // the ABI's trim: speed-only copies of the head
@@ -2202,6 +2225,7 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out);
 // The hybrid's online take restarted between requests (ABI 68).
 int plan_apply(flyx_bmodel* m, const flyx_cold_plan* plan, flyx_cold_state* state);
 int32_t expert_cold_routes(flyx_bmodel* m, int32_t rows, double* out, int32_t n_out);
+int32_t expert_cold_bytes(flyx_bmodel* m, int32_t mode, flyx_cold_bytes_point* out, int32_t n_out);
 int host_copy_rate(flyx_bmodel* m, double* bytes_per_ms);
 // loader/bind.cpp: estimate_load's companion (ABI 72).
 int32_t estimate_cold_routes(const flyx_model_desc* desc, const flyx_open_options* opts, int32_t rows, double* out,

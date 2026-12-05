@@ -3001,6 +3001,8 @@ const char* last_error() { return g_error.c_str(); }
 
 int memory(flyx_bmodel*, flyx_memory_info* out) {
   *out = {};  // host memory: no device budget to check
+  out->mapped_cold_host_share = -1.0;
+  out->mapped_cold_bytes_per_token = -1.0;
   return 0;
 }
 
@@ -3273,6 +3275,8 @@ const flyx_backend_api kApi = {
     nullptr,  // seq_limits: a pass is bounded by its plan's rows only
     nullptr,  // keep_lent_pages: it moves no pages
     vision_room,
+    nullptr,  // host_pinned: nothing caps its host memory
+    nullptr,  // expert_cold_bytes: it maps no experts
 };
 
 }  // namespace

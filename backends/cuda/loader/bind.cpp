@@ -10,6 +10,8 @@
 #include "backends/cuda/loader/loader.h"
 #include "backends/cuda/loader/ple_budget.h"
 #include "backends/cuda/runtime/offload/offload_plan.h"
+#include "backends/cuda/runtime/offload/cpu_gate_up.h"
+#include "backends/cuda/runtime/offload/ddr_envelope.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/offload/mapped_experts.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
@@ -845,23 +847,32 @@ RelAttnBlock rel_attn(WeightLoader& L, const flyx_rel_attn_block& b, const State
   return a;
 }
 
-void bind_mapped_moe(WeightLoader& L, const flyx_moe_block& b, const OffloadPlan& plan, MoeBlock* block) {
+void bind_mapped_moe(WeightLoader& L, const flyx_moe_block& b, const OffloadPlan& plan, MoeBlock* block,
+                     bool is_draft) {
   if (!plan.direct) return;
   const int gate = b.separate_gate_up ? b.gate : b.gate_up;
   const int up = b.separate_gate_up ? b.up : -1;
   const int hot = plan.hot[gate];
-  if (hot >= b.n_experts) return;
   auto& mapped = L.model()->offload->mapped_experts();
+  if (hot >= b.n_experts) {
+    // A target layer the split keeps whole: counted beside the mapped ones (cold_host_share, resident_ms_per_token).
+    if (block && !is_draft) {
+      ExpertAddressSpace::ResidentBankSpec spec{gate, b.down, size_t(b.n_experts)};
+      mapped.note_resident_layer(L.model(), *block, &spec);
+    }
+    return;
+  }
   const std::array views{L.t(b.router), b.router_bias >= 0 ? L.t(b.router_bias) : nullptr, L.t(gate), L.t(b.down)};
   const auto* up_view = up >= 0 ? L.t(up) : nullptr;
   if (block) {
-    mapped.attach(L.model(), *block, gate, b.down, hot, views, up, up_view, b.expert_prior);
+    mapped.attach(L.model(), *block, gate, b.down, hot, views, up, up_view, b.expert_prior, is_draft);
     return;
   }
   for (int weight : {gate, up, b.down})
     if (weight >= 0)
       L.describe_mapped_expert(weight, plan.hot[weight], plan.layer_max_stride[size_t(weight)]);
-  mapped.describe_layer(L.model(), gate, b.down, hot, size_t(b.n_experts), views, up, up_view, b.expert_prior);
+  mapped.describe_layer(L.model(), gate, b.down, hot, size_t(b.n_experts), views, up, up_view, b.expert_prior,
+                        is_draft);
 }
 
 // Queues the reads of a MoE block's expert tensors as moe() copies them (WeightLoader::expert_ahead).
@@ -874,7 +885,8 @@ void moe_ahead(WeightLoader& L, const flyx_moe_block& b, const OffloadPlan& plan
   }
 }
 
-MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const OffloadPlan& plan) {
+MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const OffloadPlan& plan,
+             bool is_draft = false) {
   MoeBlock f;
   f.hidden = b.hidden;
   f.inter = b.inter;
@@ -905,7 +917,7 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const
     f.down = L.expert_mat(b.down, plan.hot[b.down], plan.direct, f.cold_down, !plan.cold.bounce,
                           plan.layer_max_stride[size_t(b.down)]);
   }
-  bind_mapped_moe(L, b, plan, &f);
+  bind_mapped_moe(L, b, plan, &f, is_draft);
   if (b.has_shared) {
     f.shared_inter = b.shared_inter;
     f.shared_gu = L.lin_stack({b.shared_gate, b.shared_up});
@@ -1799,6 +1811,7 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
 struct RuntimeShape {
   uint64_t session = 0, session_row = 0, prefill_fixed = 0, prefill_row = 0;
   size_t gather_pool = 0, gather_lse = 0;
+  int wide_rows = FLYX_MAX_ROWS;
 };
 
 // The shape model's least session at opts->max_ctx beside 256-row passes and its growth a row past them (a session's
@@ -1845,6 +1858,7 @@ std::optional<RuntimeShape> shape_runtime(const flyx_model_desc& d, BackendOptio
   r.session_row = *at_wide > *at_narrow ? (*at_wide - *at_narrow) / 768 : 0;
   r.gather_pool = gather_pool;
   r.gather_lse = gather_lse;
+  r.wide_rows = m.wide_rows;
   const uint64_t narrow = prefill_rows_bytes(&m, 256), wide = prefill_rows_bytes(&m, 1024);
   r.prefill_row = wide > narrow ? (wide - narrow) / 768 : 0;
   r.prefill_fixed = narrow - std::min<uint64_t>(narrow, 256 * r.prefill_row);
@@ -1943,10 +1957,141 @@ const char* held_precision(const std::vector<const Lin*>& lins) {
 }
 
 
+size_t count_split_spans(const flyx_model_desc& desc, const OffloadPlan& offload) {
+  if (!desc.blocks || desc.n_blocks <= 0) return 0;
+  std::vector<char> is_draft(size_t(desc.n_blocks), 0);
+  for (int i = 0; i < desc.n_blocks; ++i) {
+    const flyx_block& b = desc.blocks[i];
+    if (b.kind == FLYX_BLOCK_MTP) {
+      is_draft[size_t(i)] = 1;
+      for (int ref : {b.mtp.attn, b.mtp.mlp, b.mtp.has_hc ? b.mtp.hc_attn : -1, b.mtp.has_hc ? b.mtp.hc_ffn : -1,
+                      b.mtp.has_hc ? b.mtp.hc_head : -1})
+        if (ref >= 0 && ref < desc.n_blocks) is_draft[size_t(ref)] = 1;
+    } else if (b.kind == FLYX_BLOCK_DFLASH2 || b.kind == FLYX_BLOCK_DFLASH2_LAYER || b.kind == FLYX_BLOCK_DSPARK ||
+               b.kind == FLYX_BLOCK_DSPARK_LAYER || b.kind == FLYX_BLOCK_DSPINE || b.kind == FLYX_BLOCK_DSPINE_LAYER ||
+               b.kind == FLYX_BLOCK_EAGLE4 || b.kind == FLYX_BLOCK_DV || b.kind == FLYX_BLOCK_DV_LAYER) {
+      is_draft[size_t(i)] = 1;
+    }
+  }
+  int target_kv_visits = 0;
+  for (int i = 0; i < desc.n_states; ++i)
+    if (desc.states[i].kind == FLYX_STATE_KV && !desc.states[i].draft)
+      target_kv_visits += std::max(1, desc.states[i].layers);
+  int target_attn_blocks = 0;
+  size_t extra_spans = 0;
+  bool prev_streamed = false;
+  for (int i = 0; i < desc.n_blocks; ++i) {
+    if (is_draft[size_t(i)]) continue;
+    const flyx_block& b = desc.blocks[i];
+    if (b.kind == FLYX_BLOCK_ATTN || b.kind == FLYX_BLOCK_REL_ATTN) ++target_attn_blocks;
+    const bool streamed = size_t(i) < offload.stream.blocks.size() && offload.stream.blocks[size_t(i)] != 0;
+    if (streamed) {
+      ++extra_spans;
+      prev_streamed = true;
+      continue;
+    }
+    if (prev_streamed) {
+      ++extra_spans;
+      prev_streamed = false;
+    }
+    if (!offload.direct && b.kind == FLYX_BLOCK_MOE) {
+      const int fw = b.moe.separate_gate_up ? b.moe.gate : b.moe.gate_up;
+      if (fw >= 0 && size_t(fw) < offload.hot.size() && offload.hot[size_t(fw)] < b.moe.n_experts) ++extra_spans;
+    }
+  }
+  if (prev_streamed) ++extra_spans;  // trailing head/sample span after the last streamed block
+  const int loop_factor =
+      (target_attn_blocks > 0 && target_kv_visits > target_attn_blocks) ? (target_kv_visits / target_attn_blocks) : 1;
+  return extra_spans * size_t(loop_factor);
+}
+
 DraftQuant resolve_hc_quant(const flyx_model_desc& d, const std::vector<char>& draft, const BackendOptions& options) {
   return resolve_hc_quant(options, options.packed_blocks && options.hc_quant < 0
                                        ? target_quant(d, draft, options.packed_blocks)
                                        : TargetQuant::kFloat);
+}
+
+static HybridMatDesc hybrid_mat_desc_of(const flyx_model_desc& desc, int w, bool packed_blocks) {
+  if (w < 0 || w >= desc.n_weights || !desc.weights[w].t) return {};
+  const flyx_weight& wt = desc.weights[w];
+  const flyx_tensor_view& t = *wt.t;
+  if (t.ndim != 3) return {};
+  const int N = int(t.shape[1]), K = int(t.shape[2]);
+  if (t.dtype == FLYX_DT_GGML_NVFP4 && K % 64 == 0) return {false, false, true, t.dtype, N};
+  if (t.dtype == FLYX_DT_NVFP4 && wt.scale != nullptr && wt.scale2 != nullptr && K % 16 == 0)
+    return {false, false, true, t.dtype, N};
+  if (packed_blocks && blocks_supported(t.dtype, K))
+    return {true, wt.activations == FLYX_ACT_Q8, false, t.dtype, N};
+  return {};
+}
+
+static MappedModelSpec build_mapped_model_spec(const flyx_model_desc& d, const BackendOptions& o,
+                                               const std::vector<char>& is_draft) {
+  MappedModelSpec spec;
+  spec.n_weights = d.n_weights;
+  spec.profiles_enabled = o.expert_adapt && o.expert_profile != "0";
+  if (spec.profiles_enabled) spec.profile_dir = expert_profile_folder(o.expert_profile);
+  spec.expert_hybrid = o.expert_hybrid;
+  spec.expert_hybrid_share = o.expert_hybrid_share;
+  const int rounds = nvfp4_rounds_of(o.kernels);
+  spec.nvfp4_vec = rounds == kNvfp4RoundsVec;
+  spec.nvfp4_q8 = rounds == kNvfp4RoundsQ8;
+  spec.situ_exact = o.kernels.moe_situ == kSituExact;
+
+  std::vector<const flyx_moe_block*> visit_blocks;
+  for (int i = 0; i < d.n_blocks; ++i) {
+    if (d.blocks[i].kind != FLYX_BLOCK_MOE) continue;
+    const flyx_moe_block& f = d.blocks[i].moe;
+    MappedMoeVisitSpec v;
+    v.block_index = i;
+    v.n_experts = f.n_experts;
+    v.top_k = f.top_k;
+    v.hidden = f.hidden;
+    v.inter = f.inter;
+    v.separate = f.separate_gate_up != 0;
+    v.gate = v.separate ? f.gate : f.gate_up;
+    v.up = v.separate ? f.up : -1;
+    v.down = f.down;
+    v.is_draft = size_t(i) < is_draft.size() && is_draft[size_t(i)] != 0;
+    if (f.expert_prior && f.n_experts > 0 &&
+        std::any_of(f.expert_prior, f.expert_prior + f.n_experts, [](uint16_t val) { return val != 0; })) {
+      v.prior.assign(f.expert_prior, f.expert_prior + f.n_experts);
+    }
+    const std::vector<int> ws = v.separate ? std::vector<int>{v.gate, v.up, v.down} : std::vector<int>{v.gate, v.down};
+    for (int w : ws) {
+      if (w < 0 || w >= d.n_weights || !d.weights[w].t || spec.weights.count(w) != 0) continue;
+      const auto layout = expert_layout(d.weights[w], o.packed_blocks);
+      MappedWeightSpec mws;
+      mws.total_bytes = layout.bytes();
+      mws.hybrid = hybrid_mat_desc_of(d, w, o.packed_blocks);
+      if (const size_t pb = layout.payload_bytes()) mws.planes.push_back({MappedPlaneRole::kPayload, pb});
+      if (const size_t sb = layout.scale_bytes()) mws.planes.push_back({MappedPlaneRole::kBlockScales, sb});
+      if (const size_t eb = layout.expert_scales * sizeof(float))
+        mws.planes.push_back({MappedPlaneRole::kExpertScales, eb});
+      spec.weights.emplace(w, std::move(mws));
+    }
+    spec.visits.push_back(std::move(v));
+    visit_blocks.push_back(&f);
+  }
+
+  if (spec.profiles_enabled && !spec.profile_dir.empty()) {
+    precompute_mapped_fingerprints(spec, [&](uint64_t h, int vi) -> uint64_t {
+      const flyx_moe_block& f = *visit_blocks[size_t(vi)];
+      const int g = f.separate_gate_up ? f.gate : f.gate_up;
+      const flyx_tensor_view* views[4] = {
+          (f.router >= 0 && f.router < d.n_weights) ? d.weights[f.router].t : nullptr,
+          (f.router_bias >= 0 && f.router_bias < d.n_weights) ? d.weights[f.router_bias].t : nullptr,
+          (g >= 0 && g < d.n_weights) ? d.weights[g].t : nullptr,
+          (f.down >= 0 && f.down < d.n_weights) ? d.weights[f.down].t : nullptr,
+      };
+      for (int k = 0; k < 4; ++k) h = fingerprint_tensor(h, views[k], k < 2);
+      const flyx_tensor_view* up_view =
+          (f.separate_gate_up && f.up >= 0 && f.up < d.n_weights) ? d.weights[f.up].t : nullptr;
+      h = fingerprint_tensor(h, up_view, false);
+      return h;
+    });
+  }
+  return spec;
 }
 
 void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
@@ -2006,7 +2151,10 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
   m->cpu_expert_arithmetic = offload.cold.pairs && cpu_path_moves_tokens(d, m->opt, offload);
   if (m->cpu_expert_arithmetic) say_cpu_path(offload.cpu_why);
   const auto& streamed = offload.stream.blocks;
-  if (!streamed.empty() || offload.cold.pairs || offload.direct) m->offload = std::make_unique<OffloadRuntime>();
+  if (!streamed.empty() || offload.cold.pairs || offload.direct) {
+    m->offload = std::make_unique<OffloadRuntime>();
+    m->offload->set_split_spans(count_split_spans(d, offload));
+  }
   bool experts_reordered = false;  // mapped experts copied in the order of a profile (expert_load_order)
 #ifdef _WIN32
   if (offload.direct && m->opt.expert_load_order && m->opt.expert_adapt && m->opt.expert_profile != "0") {
@@ -2015,7 +2163,7 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
     for (bool draft : {false, true})
       for (int i = 0; i < d.n_blocks; ++i)
         if (bool(is_draft[size_t(i)]) == draft && d.blocks[i].kind == FLYX_BLOCK_MOE)
-          bind_mapped_moe(L, d.blocks[i].moe, offload, nullptr);
+          bind_mapped_moe(L, d.blocks[i].moe, offload, nullptr, draft);
     m->offload->mapped_experts().prepare_load();
     L.forget_read();  // the routers' fingerprints: their blocks read them again (moe)
   }
@@ -2245,7 +2393,9 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
     switch (b.kind) {
       case FLYX_BLOCK_ATTN: put_block(m, i, attention(L, b.attn, sm, carve, q.mtp)); break;
       case FLYX_BLOCK_MLP: put_block(m, i, mlp(L, b.mlp, carve, q.mtp)); break;
-      case FLYX_BLOCK_MOE: put_block(m, i, moe(L, b.moe, sm, offload)); break;  // the plan's, as the target's
+      case FLYX_BLOCK_MOE:
+        put_block(m, i, moe(L, b.moe, sm, offload, /*is_draft=*/true));
+        break;  // the plan's, as the target's, but excluded from target offload metrics
       case FLYX_BLOCK_HC: put_block(m, i, bind_hc(L, b.hc, hc_dq)); break;
       case FLYX_BLOCK_MTP: {
         MtpBlock t;
@@ -2394,6 +2544,7 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
   if (offload.prefill_slots[0]) m->offload->mapped_experts().init_prefill(m, offload.prefill_slots);
   if (m->offload && m->offload->maps_experts()) {
     m->offload->mapped_experts().set_split(std::move(offload.groups));
+    m->offload->mapped_experts().set_spec(build_mapped_model_spec(d, m->opt, is_draft));
     m->offload->mapped_experts().load_profile();
     m->offload->mapped_experts().start_hybrid(m);
     m->offload->mapped_experts().measure_reads(m);
@@ -2530,6 +2681,109 @@ static int estimate_options(const flyx_model_desc& desc, const flyx_open_options
   resolve_expert_path(desc, &bo, nullptr, held_pinned, free_vram);
   return 0;
 }
+
+namespace {
+
+struct HybridLayerAnalysis {
+  bool any_cpu = false;
+  bool any_down = false;
+  bool any_unverified = false;
+};
+
+// Match ExpertAddressSpace::start_hybrid()'s executable cold-layer eligibility predicate from pre-open descriptor,
+// options, proposed cold placement, and the shared per-device host-read (grant_host_reads) capability so both
+// graph-room multiplicity and estimate_load().cold_path match live plan_facts().
+HybridLayerAnalysis analyze_hybrid_layers(const flyx_model_desc& desc, const BackendOptions& bo, bool mapped_experts,
+                                          const OffloadPlan* offload) {
+  if (!mapped_experts || !bo.expert_direct || bo.expert_hybrid <= 0 || !desc.blocks || !desc.weights) return {};
+  const int rounds = nvfp4_rounds_of(bo.kernels);
+  const bool nvfp4_vec = rounds == kNvfp4RoundsVec;
+  const bool nvfp4_q8 = rounds == kNvfp4RoundsQ8;
+  const bool situ_exact = bo.kernels.moe_situ == kSituExact;
+  const size_t gran = offload ? vmm_granularity() : 0;
+  const bool warm_promote = bo.expert_adapt && bo.expert_profile != "0";
+  std::optional<HostReadsCap> host_reads_cap;
+  auto get_host_reads_cap = [&]() -> HostReadsCap {
+    if (!host_reads_cap) host_reads_cap = expert_host_reads_capability();
+    return *host_reads_cap;
+  };
+  struct MatGrantInfo {
+    bool readable = false;
+    bool needs_grant = true;
+  };
+  auto mat_grant_info = [&](int w, int n_experts) -> MatGrantInfo {
+    if (!offload) return {true, true};
+    if (w < 0 || w >= desc.n_weights || !desc.weights[w].t || size_t(w) >= offload->hot.size() || n_experts <= 0)
+      return {false, false};
+    const size_t experts = size_t(n_experts);
+    const size_t hot = std::min(experts, size_t(std::max(0, offload->hot[size_t(w)])));
+    const ExpertLayout layout = expert_layout(desc.weights[w], bo.packed_blocks);
+    const size_t payload_bytes = layout.payload_bytes();
+    const size_t scale_bytes = layout.scale_bytes();
+    if (!payload_bytes || !scale_bytes) return {false, false};
+    if (gran == 0) return {true, true};
+    const size_t max_stride =
+        (size_t(w) < offload->layer_max_stride.size() && offload->layer_max_stride[size_t(w)] > 0)
+            ? offload->layer_max_stride[size_t(w)]
+            : (payload_bytes / experts);
+    const MappedPlanePlan pp_pay = plan_mapped_plane(payload_bytes, experts, hot, max_stride, gran);
+    if (pp_pay.in_model_memory) return {false, false};
+    const MappedPlanePlan pp_scl = plan_mapped_plane(scale_bytes, experts, hot, max_stride, gran);
+    // Small scale planes in model memory are copied to host by start_hybrid(); no VMM grant needed.
+    const bool needs_grant =
+        (pp_pay.device_pages < pp_pay.total_pages) || (!pp_scl.in_model_memory && pp_scl.device_pages < pp_scl.total_pages);
+    return {true, needs_grant};
+  };
+  auto mat_desc = [&](int w) -> HybridMatDesc { return hybrid_mat_desc_of(desc, w, bo.packed_blocks); };
+  HybridLayerAnalysis out;
+  for (int i = 0; i < desc.n_blocks; ++i) {
+    const flyx_block& b = desc.blocks[i];
+    if (b.kind != FLYX_BLOCK_MOE) continue;
+    const flyx_moe_block& f = b.moe;
+    const bool sep = f.separate_gate_up != 0;
+    const int first_w = sep ? f.gate : f.gate_up;
+    if (offload && (first_w < 0 || size_t(first_w) >= offload->hot.size() || offload->hot[size_t(first_w)] >= f.n_experts))
+      continue;
+    const MatGrantInfo g_info = mat_grant_info(first_w, f.n_experts);
+    const MatGrantInfo u_info = sep ? mat_grant_info(f.up, f.n_experts) : MatGrantInfo{true, false};
+    if (!g_info.readable || (sep && !u_info.readable)) continue;
+    const HybridMatDesc g = mat_desc(first_w);
+    const HybridMatDesc u = sep ? mat_desc(f.up) : g;
+    const HybridMatDesc d = mat_desc(f.down);
+    const HybridLayerEligibility elig =
+        hybrid_layer_eligibility(sep, f.hidden, g, u, d, nvfp4_vec, nvfp4_q8, bo.expert_hybrid, situ_exact);
+    if (!elig.gate_up) continue;
+    const bool gu_needs_grant = g_info.needs_grant || (sep && u_info.needs_grant);
+    bool gu_confirmed = false;
+    bool gu_unverified = false;
+    if (!gu_needs_grant) {
+      if (!warm_promote || get_host_reads_cap() == HostReadsCap::supported)
+        gu_confirmed = true;
+      else
+        gu_unverified = true;  // load-time promotion could demote a gate/up page to host before start_hybrid()
+    } else {
+      const HostReadsCap cap = get_host_reads_cap();
+      if (cap == HostReadsCap::supported)
+        gu_confirmed = true;
+      else if (cap == HostReadsCap::unknown)
+        gu_unverified = true;
+    }
+    if (gu_confirmed) {
+      out.any_cpu = true;
+      if (elig.down) {
+        const MatGrantInfo d_info = mat_grant_info(f.down, f.n_experts);
+        if (d_info.readable && (!d_info.needs_grant || get_host_reads_cap() != HostReadsCap::refused))
+          out.any_down = true;
+      }
+    } else if (gu_unverified) {
+      out.any_unverified = true;
+      if (elig.down && mat_grant_info(f.down, f.n_experts).readable) out.any_down = true;
+    }
+  }
+  return out;
+}
+
+}  // namespace
 
 int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, uint64_t free_vram,
                   uint64_t total_vram, flyx_load_estimate* out) try {
@@ -2923,6 +3177,7 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
   out->draft_compact_savings = cur_draft_bytes > nvfp4_draft_bytes ? cur_draft_bytes - nvfp4_draft_bytes : 0;
   out->offload_pinned_bytes = offload.pinned_bytes;
   out->offload_pageable_bytes = offload.pageable_bytes;
+  out->offload_stream_bytes = streamed.host_bytes;
   // ColdShape::include: a layer's cold experts on the CPU, whose own arithmetic makes the tokens depend on the split;
   // not under q8x on an NVFP4 expert file (resolve_nvfp4_decode: the q8 rounds, the exact SiTU and the CPU path in the
   // GPU's order give the GPU's bits at every placement), unless expert_split_strict asks for the report before q8x.
@@ -2994,6 +3249,7 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
       cudaGetLastError();
     }
   }
+  int settled_wide_rows = FLYX_MAX_ROWS;
   if (const auto r = shape_runtime(*desc, bo, opts, out->ple_placement ? out->ple_placement : FLYX_PLE_GPU, q, hc_dq,
                                    is_mtp_blk, free_after_weights)) {
     out->session_bytes = r->session;
@@ -3001,14 +3257,42 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
     out->prefill_fixed_bytes = r->prefill_fixed;
     out->prefill_row_bytes = r->prefill_row;
     out->gather_row_bytes = gather_row_bytes(*desc, offload, bo, r->gather_pool, r->gather_lse);
+    settled_wide_rows = r->wide_rows;
   }
   out->kv_mapping_granularity = uint32_t(vmm_granularity());
-  // ABI 72: the path this plan actually takes (0 when all experts are resident, else mapped/hybrid/cpu including any
-  // mapped -> CPU fallback in plan_offload) and, where auto chose from the machine's rates (kept: no probe here), them.
-  out->cold_pad = FLYX_ESTIMATE_COLD_PATH_RESOLVED;
-  out->cold_path = offload.cold.pairs ? int32_t(ExpertPath::cpu)
-                   : offload.direct   ? int32_t(bo.expert_hybrid ? ExpertPath::hybrid : ExpertPath::mapped)
-                                      : 0;
+  const bool allows_graphs = streamed.host_bytes == 0 && offload.cold.pairs == 0;
+  {
+    cudaDeviceProp prop{};
+    int cc = 90;
+    if (cudaGetDeviceProperties(&prop, 0) == cudaSuccess)
+      cc = prop.major * 10 + prop.minor;
+    else
+      (void)cudaGetLastError();
+    const bool split_rounds = !allows_graphs;
+    const size_t split_spans = split_rounds ? count_split_spans(*desc, offload) : 0;
+    out->graph_room_bytes = estimate_graph_room(*desc, bo, cc, offload.direct, allows_graphs,
+                                                opts ? opts->lookup_plans : 0, opts ? opts->round_fixed_width : 0,
+                                                opts && opts->round_adaptive_off != 0, 0,
+                                                opts ? opts->round_drafters : nullptr,
+                                                opts ? opts->n_round_drafters : 0, -1,
+                                                opts ? opts->lookup_wide_plans : 0, settled_wide_rows, split_rounds,
+                                                split_spans, &offload);
+  }
+  // ABI 72: the executable path this plan actually takes (0 when all experts are resident, else mapped/hybrid/cpu
+  // including any mapped -> CPU fallback in plan_offload and hybrid -> mapped fallback when no cold layer is eligible
+  // for CPU gate|up or grant_host_reads is refused on this device; unresolved when an eligible layer needs a host-read
+  // grant whose device capability could not be verified) and, where auto chose from the machine's rates, them.
+  const HybridLayerAnalysis hybrid_analysis =
+      (offload.direct && bo.expert_hybrid > 0) ? analyze_hybrid_layers(*desc, bo, offload.direct, &offload)
+                                               : HybridLayerAnalysis{};
+  const bool cold_path_unresolved = !offload.cold.pairs && offload.direct && bo.expert_hybrid > 0 &&
+                                    !hybrid_analysis.any_cpu && hybrid_analysis.any_unverified;
+  out->cold_pad = cold_path_unresolved ? 0 : FLYX_ESTIMATE_COLD_PATH_RESOLVED;
+  out->cold_path = offload.cold.pairs        ? int32_t(ExpertPath::cpu)
+                   : !offload.direct         ? 0
+                   : cold_path_unresolved    ? 0
+                   : hybrid_analysis.any_cpu ? int32_t(ExpertPath::hybrid)
+                                             : int32_t(ExpertPath::mapped);
   if (bo.expert_path_chosen) {
     const bool drafter_free = cpu_path_bit_identical(*desc, bo);
     const int round_rows = drafter_free ? std::max(1, bo.round_rows) : 1;
@@ -3024,6 +3308,361 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
   return 0;
 } catch (const std::exception& error) {
   return fail_exception(error, "");
+}
+
+namespace {
+
+// Match runtime/graphs.cpp graph_keep() hybrid round-graph multiplicity (1 + hybrid_timed + hybrid_down) from
+// pre-open descriptor, options, and proposed cold placement using the same layer eligibility predicate as
+// ExpertAddressSpace::start_hybrid().
+size_t estimate_hybrid_graph_mult(const flyx_model_desc& desc, const BackendOptions& bo, bool mapped_experts,
+                                  int ddr_available, const OffloadPlan* offload) {
+  const HybridLayerAnalysis a = analyze_hybrid_layers(desc, bo, mapped_experts, offload);
+  if (!a.any_cpu && !a.any_unverified) return 1;
+  const bool hybrid_timed =
+      bo.expert_hybrid_share == -3 &&
+      (ddr_available >= 0 ? (ddr_available != 0) : (cached_ddr_envelope_available(bo) != 0));
+  return 1 + size_t(hybrid_timed) + size_t(a.any_down);
+}
+
+}  // namespace
+
+uint64_t estimate_graph_room(const flyx_model_desc& desc, const BackendOptions& bo, int cc, bool mapped_experts,
+                             bool allows_batch, int lookup_plans, int round_fixed_width, bool round_adaptive_off,
+                             size_t hybrid_mult_override, const flyx_round_drafter_plan* round_drafters,
+                             int n_round_drafters, int ddr_available, int lookup_wide_plans, int wide_rows,
+                             bool split_rounds, size_t split_spans, const OffloadPlan* offload) {
+  if (!bo.graphs || bo.profile) return 0;
+  const GraphPrices price = graph_prices(cc);
+  const size_t base_spans = split_rounds ? (1 + split_spans) : 1;
+  auto graph_bytes = [&](size_t kernels, size_t forks) -> uint64_t {
+    const size_t first_forks = std::min(base_spans, forks);
+    const uint64_t fork_b =
+        first_forks ? uint64_t(first_forks) * uint64_t(kGraphForkBytes) +
+                          uint64_t(forks - first_forks) * uint64_t(kGraphForkMoreBytes)
+                    : 0;
+    return uint64_t(base_spans) * uint64_t(kGraphBytes) + uint64_t(kernels) * uint64_t(price.kernel) + fork_b;
+  };
+
+  // Mark drafter-owned blocks (MTP's referenced attn/mlp/hc blocks and dedicated drafter blocks) so target pass
+  // kernel counts reflect only target layers.
+  std::vector<char> is_draft(size_t(std::max(0, desc.n_blocks)), 0);
+  for (int i = 0; i < desc.n_blocks; ++i) {
+    const flyx_block& b = desc.blocks[i];
+    if (b.kind == FLYX_BLOCK_MTP) {
+      is_draft[size_t(i)] = 1;
+      for (int ref : {b.mtp.attn, b.mtp.mlp, b.mtp.has_hc ? b.mtp.hc_attn : -1, b.mtp.has_hc ? b.mtp.hc_ffn : -1,
+                      b.mtp.has_hc ? b.mtp.hc_head : -1})
+        if (ref >= 0 && ref < desc.n_blocks) is_draft[size_t(ref)] = 1;
+    } else if (b.kind == FLYX_BLOCK_DFLASH2 || b.kind == FLYX_BLOCK_DFLASH2_LAYER || b.kind == FLYX_BLOCK_DSPARK ||
+               b.kind == FLYX_BLOCK_DSPARK_LAYER || b.kind == FLYX_BLOCK_DSPINE || b.kind == FLYX_BLOCK_DSPINE_LAYER ||
+               b.kind == FLYX_BLOCK_EAGLE4 || b.kind == FLYX_BLOCK_DV || b.kind == FLYX_BLOCK_DV_LAYER) {
+      is_draft[size_t(i)] = 1;
+    }
+  }
+
+  // Looped architectures (e.g. Inkling-2) reuse physical blocks across multiple KV visits: infer the loop count
+  // purely from target KV states vs target attention blocks without architecture-specific logic.
+  int target_kv_visits = 0;
+  for (int i = 0; i < desc.n_states; ++i)
+    if (desc.states[i].kind == FLYX_STATE_KV && !desc.states[i].draft)
+      target_kv_visits += std::max(1, desc.states[i].layers);
+  int target_attn_blocks = 0;
+  size_t target_moe_blocks = 0;
+  size_t target_layer_blocks = 0;
+  size_t layer_kernels = 0, layer_forks = 0;
+  bool target_supports_trees = true;
+  bool has_mtp = false, has_dflash2 = false, has_dspine = false, has_dspark = false, has_eagle4 = false, has_dv = false;
+  int dspark_layers = 0, dspark_block = 0, dflash2_layers = 0, dflash2_block = 0, dflash2_draft_from = 1;
+  int dflash2_sel_topk = 0, dspine_layers = 0, dspine_block = 0, dv_layers = 0;
+  for (int i = 0; i < desc.n_blocks; ++i) {
+    const flyx_block& b = desc.blocks[i];
+    if (is_draft[size_t(i)]) {
+      if (b.kind == FLYX_BLOCK_MTP) has_mtp = true;
+      else if (b.kind == FLYX_BLOCK_DSPARK) {
+        has_dspark = true;
+        dspark_layers = std::max(1, b.dspark.layers);
+        dspark_block = std::max(2, b.dspark.block);
+      } else if (b.kind == FLYX_BLOCK_DFLASH2) {
+        has_dflash2 = true;
+        dflash2_layers = std::max(1, b.dflash2.layers);
+        dflash2_block = b.dflash2.block;
+        dflash2_draft_from = b.dflash2.draft_from == 0 ? 0 : 1;
+        dflash2_sel_topk = b.dflash2.sel_topk;
+      } else if (b.kind == FLYX_BLOCK_DSPINE) {
+        has_dspine = true;
+        dspine_layers = std::max(1, b.dspine.layers);
+        dspine_block = std::max(2, b.dspine.block);
+      } else if (b.kind == FLYX_BLOCK_EAGLE4) {
+        has_eagle4 = true;
+      } else if (b.kind == FLYX_BLOCK_DV) {
+        has_dv = true;
+        dv_layers = std::max(1, b.dv.layers);
+      }
+      continue;
+    }
+    switch (b.kind) {
+      case FLYX_BLOCK_ATTN:
+        ++target_attn_blocks;
+        ++target_layer_blocks;
+        layer_kernels += 12;
+        layer_forks += 2;
+        break;
+      case FLYX_BLOCK_REL_ATTN:
+        ++target_attn_blocks;
+        ++target_layer_blocks;
+        target_supports_trees = false;
+        layer_kernels += 14;
+        layer_forks += 3;
+        break;
+      case FLYX_BLOCK_GDN:
+        ++target_layer_blocks;
+        layer_kernels += 8;
+        layer_forks += 1;
+        break;
+      case FLYX_BLOCK_MLP:
+        ++target_layer_blocks;
+        layer_kernels += 5;
+        layer_forks += 1;
+        break;
+      case FLYX_BLOCK_MOE:
+        ++target_moe_blocks;
+        ++target_layer_blocks;
+        if (b.moe.sconv >= 0) target_supports_trees = false;
+        layer_kernels += mapped_experts ? 14 : 10;
+        layer_forks += mapped_experts ? 4 : 2;
+        break;
+      case FLYX_BLOCK_HC:
+        layer_kernels += 3;
+        break;
+      case FLYX_BLOCK_PLE:
+        layer_kernels += 4;
+        break;
+      default:
+        break;
+    }
+  }
+  // SplitRound::capture() returns false when DV is active (ps.s->dv.body != nullptr).
+  if (split_rounds && has_dv) return 0;
+
+  const int loop_factor =
+      (target_attn_blocks > 0 && target_kv_visits > target_attn_blocks) ? (target_kv_visits / target_attn_blocks) : 1;
+  // Base per-pass kernels (embed, head, sampling/accept/commit, plus kGraphHeadNodes margin as in graph_keep).
+  const size_t target_kernels = 24 + kGraphHeadNodes + layer_kernels * size_t(loop_factor);
+  const size_t target_forks = layer_forks * size_t(loop_factor);
+  const uint64_t plain_graph = graph_bytes(target_kernels, target_forks);
+  // Multi-row verification rounds on mapped MoE models add per-visit gather/overlap kernels and forks beyond 1-row plain.
+  const size_t moe_visits = target_moe_blocks * size_t(loop_factor);
+  const size_t gather_k = (mapped_experts && bo.expert_gather) ? moe_visits * 9 : 0;
+  const size_t gather_f = (mapped_experts && bo.expert_gather) ? moe_visits * 4 : 0;
+  const uint64_t lookup_graph = graph_bytes(target_kernels + gather_k, target_forks + gather_f);
+  // Wide lookup rounds (> FLYX_MAX_ROWS) lower generic regions with slightly more kernels per layer than narrow fused ones.
+  const uint64_t wide_lookup_graph =
+      graph_bytes(target_kernels + gather_k + target_layer_blocks * size_t(loop_factor) * 2, target_forks + gather_f);
+
+  // Sum the round plans lowered by core/plan/plans.cpp: plain (when auto, --width 0, or no drafter), drafter
+  // fixed/tree/adaptive plans according to round_fixed_width / round_adaptive_off / round_drafters, and active narrow
+  // plus wide lookup plans; multiply round graphs by hybrid multiplicity (matching runtime/graphs.cpp graph_keep()),
+  // then add 1 batch-graph share when batched rounds are enabled.
+  uint64_t keep = 0;
+  uint64_t largest_fixed = 0;
+  const bool has_drafter = has_mtp || has_dflash2 || has_dspine || has_dspark || has_eagle4 || has_dv;
+  const bool plain_only = round_fixed_width < 0;
+  const bool fixed_pos = round_fixed_width > 0;
+  const bool auto_widths = round_fixed_width == 0;
+  const bool effective_adaptive_off = round_adaptive_off || split_rounds;
+  if (auto_widths || plain_only || !has_drafter) {
+    keep += plain_graph;
+    largest_fixed = std::max(largest_fixed, plain_graph);
+  }
+  const bool dv_pinned = fixed_pos && has_dv;
+  int max_wide_fit = 0;
+  for (int w : {31, 47, 63})
+    if (w + 1 <= wide_rows) ++max_wide_fit;
+  const int n_lookup =
+      dv_pinned ? 0 : (lookup_plans < 0 ? 0 : (lookup_plans > 0 ? lookup_plans : (has_drafter ? 0 : 3)));
+  const int n_wide_lookup =
+      dv_pinned ? 0
+                : (lookup_plans < 0
+                       ? 0
+                       : (lookup_plans > 0 ? std::min(std::clamp(lookup_wide_plans, 0, 3), max_wide_fit)
+                                           : (has_drafter ? 0 : max_wide_fit)));
+  if (n_lookup > 0) {
+    keep += uint64_t(n_lookup) * lookup_graph;
+    largest_fixed = std::max(largest_fixed, lookup_graph);
+  }
+  if (n_wide_lookup > 0) {
+    keep += uint64_t(n_wide_lookup) * wide_lookup_graph;
+    largest_fixed = std::max(largest_fixed, wide_lookup_graph);
+  }
+  if (has_drafter && !plain_only) {
+    auto find_plan = [&](int32_t kind) -> const flyx_round_drafter_plan* {
+      if (!round_drafters || n_round_drafters <= 0) return nullptr;
+      const int n = std::min(n_round_drafters, 4);
+      for (int i = 0; i < n; ++i)
+        if (round_drafters[i].block_kind == kind) return &round_drafters[i];
+      return nullptr;
+    };
+    auto build_ladder = [](const std::vector<int>& base, int widest, bool stretch) {
+      std::vector<int> out;
+      const int w = std::max(1, widest);
+      for (int k : base)
+        if (k < w) out.push_back(k);
+      out.push_back(w);
+      if (stretch && w < FLYX_MAX_ROWS - 1) out.push_back(FLYX_MAX_ROWS - 1);
+      return out;
+    };
+    auto extract_widths = [](const flyx_round_drafter_plan* p, std::vector<int> fallback) {
+      if (p && p->n_widths > 0) {
+        std::vector<int> out;
+        const int n = std::min<int>(p->n_widths, 8);
+        for (int i = 0; i < n; ++i)
+          if (p->widths[i] > 0) out.push_back(p->widths[i]);
+        if (!out.empty()) return out;
+      }
+      return fallback;
+    };
+    auto add_sequential = [&](int draft_layers, const std::vector<int>& widths, int adaptive_bodies,
+                              int adaptive_max_w, const flyx_round_drafter_plan* p, bool supports_tree,
+                              int min_tree_width) {
+      if (widths.empty()) return;
+      const size_t step_k = size_t(draft_layers) * 18 + 20;
+      const size_t step_f = size_t(draft_layers) * 4 + 4;
+      const int max_steps = std::max(1, widths.back());
+      if (fixed_pos) {
+        const size_t steps = size_t(std::clamp(round_fixed_width, 1, max_steps));
+        const uint64_t fixed_g =
+            graph_bytes(target_kernels + gather_k + steps * step_k, target_forks + gather_f + steps * step_f);
+        keep += fixed_g;
+        largest_fixed = std::max(largest_fixed, fixed_g);
+        return;
+      }
+      for (int w : widths) {
+        const size_t steps = size_t(std::max(1, w));
+        const uint64_t g =
+            graph_bytes(target_kernels + gather_k + steps * step_k, target_forks + gather_f + steps * step_f);
+        keep += g;
+        largest_fixed = std::max(largest_fixed, g);
+      }
+      if (supports_tree && target_supports_trees && p && p->n_tree_widths > 0) {
+        const int nt = std::min<int>(p->n_tree_widths, 3);
+        for (int i = 0; i < nt; ++i) {
+          const int tw = p->tree_widths[i];
+          if (tw < min_tree_width || tw > FLYX_MAX_ROWS - 1) continue;
+          // Drafted tree rounds contribute to room but never inflate the batch-graph share (graphs.cpp:370).
+          keep += graph_bytes(target_kernels + gather_k + size_t(tw) * step_k,
+                              target_forks + gather_f + size_t(tw) * step_f);
+        }
+      }
+      if (!effective_adaptive_off && adaptive_bodies > 1) {
+        // Adaptive conditional round graph: outer draft steps plus one conditional verify body per checkpoint.
+        const size_t ad_steps = size_t(std::max(1, adaptive_max_w > 0 ? adaptive_max_w : max_steps));
+        const uint64_t draft_outer =
+            graph_bytes(ad_steps * step_k + size_t(adaptive_bodies) * 4, ad_steps * step_f);
+        keep += draft_outer + uint64_t(adaptive_bodies) * lookup_graph;
+      }
+    };
+    auto add_block = [&](int draft_layers, const std::vector<int>& widths, int adaptive_bodies, int adaptive_max_w,
+                         size_t per_step_k, const flyx_round_drafter_plan* p, bool supports_tree) {
+      if (widths.empty()) return;
+      const size_t block_k = size_t(draft_layers) * 16 + 24;
+      const size_t block_f = size_t(draft_layers) * 3 + 4;
+      const int max_steps = std::max(1, widths.back());
+      if (fixed_pos) {
+        const size_t steps = size_t(std::clamp(round_fixed_width, 1, max_steps));
+        const uint64_t fixed_g =
+            graph_bytes(target_kernels + gather_k + block_k + steps * per_step_k, target_forks + gather_f + block_f);
+        keep += fixed_g;
+        largest_fixed = std::max(largest_fixed, fixed_g);
+        return;
+      }
+      for (int w : widths) {
+        const size_t steps = size_t(std::max(1, w));
+        const uint64_t g =
+            graph_bytes(target_kernels + gather_k + block_k + steps * per_step_k, target_forks + gather_f + block_f);
+        keep += g;
+        largest_fixed = std::max(largest_fixed, g);
+      }
+      if (supports_tree && target_supports_trees && p && p->n_tree_widths > 0) {
+        const int nt = std::min<int>(p->n_tree_widths, 3);
+        for (int i = 0; i < nt; ++i) {
+          const int tw = p->tree_widths[i];
+          if (tw < 1 || tw > FLYX_MAX_ROWS - 1) continue;
+          keep += graph_bytes(target_kernels + gather_k + block_k + size_t(tw) * per_step_k,
+                              target_forks + gather_f + block_f);
+        }
+      }
+      if (!effective_adaptive_off && adaptive_bodies > 1) {
+        const size_t ad_steps = size_t(std::max(1, adaptive_max_w > 0 ? adaptive_max_w : max_steps));
+        const uint64_t draft_outer =
+            graph_bytes(block_k + ad_steps * per_step_k + size_t(adaptive_bodies) * 4, block_f);
+        keep += draft_outer + uint64_t(adaptive_bodies) * lookup_graph;
+      }
+    };
+    const bool sparse_target = target_moe_blocks > 0;
+    const std::vector<int> block_base = sparse_target ? std::vector<int>{1, 2, 3, 5, 7} : std::vector<int>{3, 7};
+    const std::vector<int> seq_default = {1, 3, 5, 7, FLYX_MAX_ROWS - 1};
+    if (has_dspark) {
+      const auto* p = find_plan(FLYX_BLOCK_DSPARK);
+      const int max_drafts = std::min(FLYX_MAX_ROWS - 1, std::max(1, dspark_block - 1));
+      const std::vector<int> widths = extract_widths(p, build_ladder(block_base, max_drafts, false));
+      const int ad_cps = p ? p->adaptive_checkpoints : (sparse_target && widths.size() > 1 ? int(widths.size()) : 0);
+      const int ad_max = p ? p->adaptive_max_width : max_drafts;
+      add_block(dspark_layers, widths, ad_cps, ad_max, 16, p, false);
+    }
+    if (has_mtp) {
+      const auto* p = find_plan(FLYX_BLOCK_MTP);
+      const std::vector<int> widths = extract_widths(p, seq_default);
+      const int ad_cps = p ? p->adaptive_checkpoints : int(widths.size());
+      const int ad_max = p ? p->adaptive_max_width : widths.back();
+      add_sequential(1, widths, ad_cps, ad_max, p, false, FLYX_MAX_ROWS);
+    }
+    if (has_eagle4) {
+      const auto* p = find_plan(FLYX_BLOCK_EAGLE4);
+      const std::vector<int> widths = extract_widths(p, seq_default);
+      const int ad_cps = p ? p->adaptive_checkpoints : int(widths.size());
+      const int ad_max = p ? p->adaptive_max_width : widths.back();
+      add_sequential(1, widths, ad_cps, ad_max, p, true, FLYX_MAX_ROWS - 1);
+    }
+    if (has_dflash2) {
+      const auto* p = find_plan(FLYX_BLOCK_DFLASH2);
+      const int trained = dflash2_block > 1 ? std::max(1, dflash2_block - dflash2_draft_from) : 7;
+      const int max_drafts = std::min(FLYX_MAX_ROWS - 1, trained);
+      const std::vector<int> widths = extract_widths(p, build_ladder(block_base, max_drafts, true));
+      int fallback_cps = 0;
+      if (sparse_target) {
+        for (int w : widths)
+          if (w <= max_drafts) ++fallback_cps;
+        if (fallback_cps <= 1) fallback_cps = 0;
+      }
+      const int ad_cps = p ? p->adaptive_checkpoints : fallback_cps;
+      const int ad_max = p ? p->adaptive_max_width : max_drafts;
+      add_block(dflash2_layers, widths, ad_cps, ad_max, 0, p, dflash2_sel_topk > 1);
+    }
+    if (has_dspine) {
+      const auto* p = find_plan(FLYX_BLOCK_DSPINE);
+      const int max_drafts = std::min(FLYX_MAX_ROWS - 1, std::max(1, dspine_block - 1));
+      const std::vector<int> widths = extract_widths(p, build_ladder(block_base, max_drafts, false));
+      const int ad_cps = p ? p->adaptive_checkpoints : (sparse_target && widths.size() > 1 ? int(widths.size()) : 0);
+      const int ad_max = p ? p->adaptive_max_width : max_drafts;
+      add_block(dspine_layers, widths, ad_cps, ad_max, 0, p, false);
+    }
+    if (has_dv) {
+      const auto* p = find_plan(FLYX_BLOCK_DV);
+      const size_t dv_k = size_t(dv_layers) * 16 + 32;
+      const uint64_t dv_graph =
+          graph_bytes(target_kernels + gather_k + dv_k, target_forks + gather_f + size_t(dv_layers) * 2);
+      const int n_dv = fixed_pos ? 1 : (p && p->n_widths > 0 ? p->n_widths : 6);
+      keep += uint64_t(n_dv) * dv_graph;
+      if (!dv_pinned) largest_fixed = std::max(largest_fixed, dv_graph);
+    }
+  }
+  const size_t hybrid_mult =
+      hybrid_mult_override > 0 ? hybrid_mult_override
+                               : estimate_hybrid_graph_mult(desc, bo, mapped_experts, ddr_available, offload);
+  keep *= uint64_t(std::max<size_t>(1, hybrid_mult));
+  if (allows_batch && !split_rounds) keep += largest_fixed;
+  return keep + keep / kGraphPoolPart;
 }
 
 int qsa_fetch_rate(const flyx_model_desc* desc, const flyx_open_options* opts, double* bytes_per_ms) try {

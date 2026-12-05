@@ -42,7 +42,8 @@ int lower_prefill(const flyx_backend_api* api, flyx_bmodel* bm, const interfaces
 }
 
 bool build(const flyx_backend_api* api, flyx_bmodel* bm, const interfaces::Model& model, int prefill_chunk,
-           int fixed_width, bool given, bool draft_trees, Plans* out, std::string* err, bool adaptive) {
+           int fixed_width, bool given, bool draft_trees, Plans* out, std::string* err, bool adaptive,
+           int given_max_width) {
   out->oom = false;
   if (const int rc = lower_prefill(api, bm, model, prefill_chunk, &out->prefill); rc != 0) {
     out->oom = rc == FLYX_ERR_OOM;
@@ -214,17 +215,21 @@ bool build(const flyx_backend_api* api, flyx_bmodel* bm, const interfaces::Model
   if (pinned >= 0) {  // a drafter's rounds alone, pinned: no lookup rounds beside them
     return lower_given_trees();
   }
-  if (given) {
+  if (given && given_max_width != 0) {
     for (int k : given_widths()) {
+      if (given_max_width > 0 && k > given_max_width) continue;
       if (!lower_round(k, -1, true, &out->given)) return false;
       out->given_widths.push_back(k);
     }
-    for (int k : wide_given_widths()) {
-      if (auto why = probe_round(k, -1, true, &out->given, false)) {
-        if (why->oom) return out->oom = true, *err = why->msg, false;
-        break;
+    if (given_max_width < 0 || given_max_width >= FLYX_MAX_ROWS - 1) {
+      for (int k : wide_given_widths()) {
+        if (given_max_width > 0 && k > given_max_width) continue;
+        if (auto why = probe_round(k, -1, true, &out->given, false)) {
+          if (why->oom) return out->oom = true, *err = why->msg, false;
+          break;
+        }
+        out->given_widths.push_back(k);
       }
-      out->given_widths.push_back(k);
     }
   }
   if (!lower_given_trees()) return false;

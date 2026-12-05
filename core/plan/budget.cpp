@@ -167,6 +167,20 @@ bool tiered(const flyx_backend_api* api, flyx_bmodel* bm, int ctx, const KvTiers
   flyx_seq_size all{};  // every copy in host memory: how many there are
   int copy_host = 0;
   if (copy && tiers.copy_gpu >= 0 && size_of(0, INT32_MAX, &all)) copy_host = std::max(0, all.copies - tiers.copy_gpu);
+  // Every position asked for on the GPU and no copy in host memory: try the whole-on-GPU layout (INT32_MAX, as
+  // account() places one that fits) before binary-searching tiered placements.  A tiered placement (dev < ctx) adds
+  // host-K/V staging buffers on the GPU, so seq_size(dev) can peak above seq_size(INT32_MAX) at intermediate dev
+  // (e.g. 3072 > 4096) and cause the monotone binary search to stop at a smaller dev even when all ctx positions fit
+  // whole on the GPU.
+  const int cap = std::min(ctx, tiers.gpu >= 0 ? tiers.gpu : ctx);
+  if (min_device_positions <= cap && cap >= ctx && copy_host == 0) {
+    flyx_seq_size whole{};
+    if (fits(INT32_MAX, 0, &whole) && (!copy || tiers.copy_gpu < 0 || whole.copies <= tiers.copy_gpu)) {
+      *layout = {ctx, INT32_MAX, tiers.method, tiers.method_arg, 0, tiers.strata_from};
+      *size = whole;
+      return true;
+    }
+  }
   flyx_seq_size best_size{};
   bool placed = most(copy_host, &best_size);
   if (!placed && copy && tiers.copy_gpu < 0 && fits(min_device_positions, INT32_MAX, &all) && all.copies > 0) {

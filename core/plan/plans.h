@@ -92,7 +92,8 @@ int lower_prefill(const flyx_backend_api* api, flyx_bmodel* bm, const interfaces
 // the ones without it (`refused_drafter`); `refused` says why of every width refused.  A refusal for want of GPU
 // memory fails the build instead (the load gives memory back and builds again).
 bool build(const flyx_backend_api* api, flyx_bmodel* bm, const interfaces::Model& model, int prefill_chunk,
-           int fixed_width, bool given, bool draft_trees, Plans* out, std::string* err, bool adaptive = true);
+           int fixed_width, bool given, bool draft_trees, Plans* out, std::string* err, bool adaptive = true,
+           int given_max_width = -1);
 
 // Expected verify rows per decode round (drafts + 1) for backend cold-path pricing, matching build()'s width and
 // tree-only drafter pinning rules.  Returns 1 for plain decoding, fixed_width == 0, or models with no drafters.

@@ -59,4 +59,60 @@ void cpu_situ_exact_stage_q8(const float* gu, int I, float beta, float linear_be
 // The widest instruction set cpu_gate_up can use here: avx512 when the CPU and the OS have AVX-512 F, BW and VNNI.
 CpuIsa cpu_gate_up_isa();
 
+// Per-matrix representation for hybrid cold-expert eligibility (shared between pre-open graph sizing and live
+// ExpertAddressSpace::start_hybrid so both agree on stacked, separate gate/up, NVFP4, and packed GGML layers).
+struct HybridMatDesc {
+  bool packed = false;        // packed GGML blocks (ExpertMat::packed() / ExpertLayout::ggml_blocks)
+  bool q8 = false;            // 8-bit activations (m.blk.q8 / w.activations == FLYX_ACT_Q8)
+  bool nvfp4_planes = false;  // NVFP4 payload+scale planes (m.q && m.s / ExpertLayout::nvfp4)
+  int dtype = 0;              // raw block dtype when packed (m.blk.dtype / t.dtype)
+  int rows = 0;               // per-expert output rows N (g.N, up.N, d.N)
+};
+
+struct HybridLayerEligibility {
+  bool gate_up = false;
+  bool down = false;
+  int gate_dtype = 0;
+  int up_dtype = 0;
+  int down_dtype = 0;
+};
+
+inline HybridLayerEligibility hybrid_layer_eligibility(bool separate, int hidden, const HybridMatDesc& gate,
+                                                       const HybridMatDesc& up, const HybridMatDesc& down,
+                                                       bool nvfp4_vec, bool nvfp4_q8, int expert_hybrid,
+                                                       bool situ_exact) {
+  HybridLayerEligibility out{};
+  if (expert_hybrid <= 0) return out;
+  auto resolve_dtype = [&](const HybridMatDesc& m) -> int {
+    if (m.packed) return m.q8 ? m.dtype : 0;
+    if (m.nvfp4_planes && (nvfp4_vec || nvfp4_q8)) return nvfp4_q8 ? FLYX_DT_GGML_NVFP4 : FLYX_DT_NVFP4;
+    return 0;
+  };
+  const int dtype = resolve_dtype(gate);
+  const int up_dtype = separate ? resolve_dtype(up) : dtype;
+  if (!cpu_gate_up_type(dtype) ||
+      (separate && (!cpu_gate_up_type(up_dtype) || cpu_gate_up_f32(up_dtype) != cpu_gate_up_f32(dtype) ||
+                    up.rows != gate.rows)) ||
+      hidden <= 0 || hidden % 256 != 0 || hidden > kCpuGateUpMaxK) {
+    return out;
+  }
+  out.gate_up = true;
+  out.gate_dtype = dtype;
+  out.up_dtype = up_dtype;
+  if (expert_hybrid >= 1 && situ_exact && !cpu_gate_up_f32(dtype) && (!separate || up_dtype == dtype)) {
+    const bool down_nvfp4 = !down.packed && down.nvfp4_planes && nvfp4_q8;
+    const int down_dtype = down.packed ? down.dtype : (down_nvfp4 ? FLYX_DT_GGML_NVFP4 : 0);
+    const int I = separate ? gate.rows : gate.rows / 2;
+    const bool down_ok = down_dtype == FLYX_DT_GGML_NVFP4 || down_dtype == FLYX_DT_GGML_Q8_0 ||
+                         down_dtype == FLYX_DT_GGML_Q4_K || down_dtype == FLYX_DT_GGML_IQ3_XXS;
+    const int down_align = (down_dtype == FLYX_DT_GGML_NVFP4 || down_dtype == FLYX_DT_GGML_Q8_0) ? 32 : 256;
+    if (down_ok && (down_nvfp4 || (down.packed && down.q8)) && (separate || gate.rows == 2 * I) && I > 0 &&
+        I % down_align == 0 && I <= kCpuGateUpMaxK) {
+      out.down = true;
+      out.down_dtype = down_dtype;
+    }
+  }
+  return out;
+}
+
 }  // namespace flyx::cuda
