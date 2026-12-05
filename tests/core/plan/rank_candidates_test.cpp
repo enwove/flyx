@@ -1058,6 +1058,7 @@ int main() {
     in.grid.base_rows = 256;
     in.grid.max_rows = 256;
     in.ledger.workspace.clear();
+    in.workload.ctx = 16384;
     in.workload.prompt_start = 8192;
     in.workload.prompt_rows = 256;
     in.workload.decode_tokens = 0;
@@ -1406,6 +1407,85 @@ int main() {
       bad_tpr.workload.decode_rows = 1;
       bad_tpr.workload.tokens_per_round = bad_rate;
       check(rank_via_needed(bad_tpr).empty(), "non-finite tokens_per_round refuses cleanly");
+    }
+  }
+
+  {  // Quote must cover workload + snapshot epoch match (L3).
+    auto make_need = [&](int q_max_ctx, uint64_t needed_epoch, uint64_t q_epoch) {
+      plan::MemoryNeeded need;
+      need.epoch = needed_epoch;
+      need.free_vram = 32ull << 30;
+      need.pinned_host_budget = 16ull << 30;
+      need.pageable_host_budget = 16ull << 30;
+      need.workspace = {{512, 0}};
+      plan::MemoryNeeded::CandidateQuote q;
+      q.candidate_id = plan::format_candidate_id(1, 0, 0, 0, 0, plan::PrefillOrder::pass_by_pass,
+                                                 plan::ColdExpertPath::gpu_reads_ram, std::nullopt, 512);
+      q.epoch = q_epoch;
+      q.rows_per_pass = 512;
+      q.max_ctx = q_max_ctx;
+      q.download_bytes = 0;
+      q.upload_bytes = 0;
+      need.candidates = {q};
+      return need;
+    };
+    plan::StartupMeasurements m;
+    m.link.bytes_per_ms = 3000.0;
+    m.link.shrink.bytes_per_ms = 3000.0;
+    m.link.grow.bytes_per_ms = 3000.0;
+    plan::ChosenCandidate cur;
+
+    {  // q.max_ctx = 1 with workload.ctx = 100 -> refused.
+      plan::CandidateWorkload w;
+      w.ctx = 100;
+      w.prompt_rows = 0;
+      w.decode_tokens = 0;
+      std::vector<plan::RejectedCandidate> refused;
+      auto ranked = plan::rank_candidates(make_need(1, 0, 0), m, w, cur, &refused);
+      check(ranked.empty() && refused_with(refused, "quote max_ctx < workload context"),
+            "quote max_ctx=1 with workload.ctx=100 refuses");
+    }
+    {  // q.max_ctx = 0 -> refused.
+      plan::CandidateWorkload w;
+      w.ctx = 100;
+      w.prompt_rows = 0;
+      w.decode_tokens = 0;
+      std::vector<plan::RejectedCandidate> refused;
+      auto ranked = plan::rank_candidates(make_need(0, 0, 0), m, w, cur, &refused);
+      check(ranked.empty() && refused_with(refused, "missing quote max_ctx"),
+            "quote max_ctx=0 refuses");
+    }
+    {  // q.max_ctx = 500, workload.ctx = 500, prompt_start = 400, prompt_rows = 100, decode_tokens = 50 -> refused.
+      plan::CandidateWorkload w;
+      w.ctx = 500;
+      w.prompt_start = 400;
+      w.prompt_rows = 100;
+      w.decode_tokens = 50;
+      w.plain_decode = true;
+      std::vector<plan::RejectedCandidate> refused;
+      auto ranked = plan::rank_candidates(make_need(500, 0, 0), m, w, cur, &refused);
+      check(ranked.empty() && refused_with(refused, "workload token span exceeds workload.ctx"),
+            "end=550 > workload.ctx=500 refuses");
+    }
+    {  // needed.epoch = 5, candidate A q.epoch = 5, candidate B q.epoch = 4 -> B refused, A ranks.
+      plan::MemoryNeeded need = make_need(512, 5, 5);
+      plan::MemoryNeeded::CandidateQuote b = need.candidates[0];
+      b.candidate_id = plan::format_candidate_id(1, 1, 0, 0, 0, plan::PrefillOrder::pass_by_pass,
+                                                 plan::ColdExpertPath::gpu_reads_ram, std::nullopt, 512);
+      b.epoch = 4;
+      need.candidates.push_back(b);
+      plan::CandidateWorkload w;
+      w.ctx = 512;
+      w.prompt_rows = 0;
+      w.decode_tokens = 0;
+      std::vector<plan::RejectedCandidate> refused;
+      auto ranked = plan::rank_candidates(need, m, w, cur, &refused);
+      check(ranked.size() == 1 && ranked[0].candidate_id == need.candidates[0].candidate_id &&
+                ranked[0].quote_epoch == 5,
+            "matching epoch candidate A ranks");
+      check(refused.size() == 1 && refused[0].candidate_id == b.candidate_id &&
+                refused[0].reason.find("candidate epoch != MemoryNeeded snapshot epoch") != std::string::npos,
+            "mismatched epoch candidate B refuses");
     }
   }
 

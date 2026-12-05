@@ -231,8 +231,18 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
     for (const auto& q : needed.candidates) reject(q.candidate_id, q.epoch, "no session context");
     return {};
   }
+  if (workload.prompt_start < 0) {
+    for (const auto& q : needed.candidates) reject(q.candidate_id, q.epoch, "negative prompt_start");
+    return {};
+  }
   if (workload.prompt_rows < 0 || workload.decode_tokens < 0) {
     for (const auto& q : needed.candidates) reject(q.candidate_id, q.epoch, "negative prompt_rows or decode_tokens");
+    return {};
+  }
+  const int64_t span_end64 =
+      int64_t(workload.prompt_start) + int64_t(workload.prompt_rows) + int64_t(workload.decode_tokens);
+  if (span_end64 > int64_t(workload.ctx)) {
+    for (const auto& q : needed.candidates) reject(q.candidate_id, q.epoch, "workload token span exceeds workload.ctx");
     return {};
   }
   if (!std::isfinite(measured.link.bytes_per_ms) || !(measured.link.bytes_per_ms > 0)) {
@@ -281,14 +291,13 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
   };
   const bool any_quotes = any_scoped_quotes();
   const double rate = measured.link.bytes_per_ms;
-  const int ctx = workload.ctx;
-  const int reused = std::max(0, workload.prompt_start);
+  const int reused = workload.prompt_start;
   const int begin = reused + workload.prompt_rows;
-  const int end = begin + std::max(0, workload.decode_tokens);
+  const int end = int(span_end64);
   RequestSpan span;
   span.reused = reused;
   span.begin = begin;
-  span.end = std::max(begin, end);
+  span.end = end;
   span.tokens_per_round = tokens_per_round;
   span.rows = decode_rows;
   const uint64_t free_vram = needed.free_vram;
@@ -318,6 +327,27 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
     const uint64_t epoch = q.epoch;
     if (id.empty()) {
       reject("", epoch, "empty candidate_id: L2 must issue full identity");
+      continue;
+    }
+    if (q.epoch != needed.epoch) {
+      reject(id, epoch, "candidate epoch != MemoryNeeded snapshot epoch");
+      continue;
+    }
+    if (q.max_ctx <= 0) {
+      reject(id, epoch, "missing quote max_ctx: session capacity unknown, never unbounded");
+      continue;
+    }
+    if (q.max_ctx < workload.ctx || q.max_ctx < end) {
+      reject(id, epoch, "quote max_ctx < workload context: session quote does not cover workload");
+      continue;
+    }
+    if (q.device_positions < 0 || q.device_positions > q.max_ctx || q.hosted_copies < 0 ||
+        q.kv_full_precision_rows < 0) {
+      reject(id, epoch, "invalid candidate KV layout dimensions");
+      continue;
+    }
+    if (workload.decode_tokens > 0 && decode_rows > q.max_ctx) {
+      reject(id, epoch, "decode_rows exceeds quote max_ctx");
       continue;
     }
     if (q.rows_per_pass <= 0) {

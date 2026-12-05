@@ -41,19 +41,24 @@
 // are refused first; prefill speed is maximized among the feasible.
 //
 // Quoting (no extrapolation, no guessing, no missing-means-zero):
-// - Every candidate returned in `ranked` must have matching wall_end_to_end or
-//   compute_only timing for every pass it actually executes (when
-//   prompt_rows == 0, zero prefill passes execute so decode + switch alone is
-//   fully priced). Compute time is quoted for actual pass widths inside its
-//   measured [min,max] rows interval (same candidate/unidentified group and
-//   pass position throughout). Wall time is quoted only at its exact full
-//   candidate_id (lossless L/E/D/H/S/O/P/B/R form), pass position, and actual
-//   pass rows: no interpolation, and an unidentified or stripped-prefix wall
-//   entry never prices. Any candidate with an unquoted executed pass
-//   (including a prompt-forced short tail or an empty timing scope) or a
-//   lower-bound-only pass is refused into `refused` with its pass position,
-//   row count, and diagnostics — zero partial candidates appear in the ranked
-//   output.
+// - Every candidate returned in `ranked` must match the enclosing MemoryNeeded
+//   snapshot epoch (q.epoch == needed.epoch), carry a positive quote max_ctx
+//   covering both workload.ctx and the workload token span
+//   (prompt_start + prompt_rows + decode_tokens), have valid KV layout
+//   dimensions (0 <= device_positions <= max_ctx, hosted_copies >= 0,
+//   kv_full_precision_rows >= 0, and decode_rows <= max_ctx when decoding),
+//   and have matching wall_end_to_end or compute_only timing for every pass
+//   it actually executes (when prompt_rows == 0, zero prefill passes execute
+//   so decode + switch alone is fully priced). Compute time is quoted for
+//   actual pass widths inside its measured [min,max] rows interval (same
+//   candidate/unidentified group and pass position throughout). Wall time is
+//   quoted only at its exact full candidate_id (lossless L/E/D/H/S/O/P/B/R
+//   form), pass position, and actual pass rows: no interpolation, and an
+//   unidentified or stripped-prefix wall entry never prices. Any candidate
+//   with an unquoted executed pass (including a prompt-forced short tail or
+//   an empty timing scope) or a lower-bound-only pass is refused into
+//   `refused` with its pass position, row count, and diagnostics — zero
+//   partial candidates appear in the ranked output.
 // - Overlap credit needs its own evidence on the single selected entry
 //   (Quote::overlap_evidenced with exact full candidate_id and pass position):
 //   a compute quote alone prices serial, and an unidentified or stripped
@@ -167,15 +172,17 @@ struct WiderIsSlower {
 };
 
 // Single frozen entry point: ranks only the legal candidates L2 enumerated in
-// MemoryNeeded, checking each candidate's capacity (including its own session
-// bill) against its own room and pricing with first-principles timing and
-// move rules, passing L2's candidate_id and epoch through unchanged.
+// MemoryNeeded, checking enclosing snapshot epoch match (q.epoch ==
+// needed.epoch), workload and context coverage (q.max_ctx >= max(workload.ctx,
+// end) and valid KV layout dimensions), each candidate's capacity (including
+// its own session bill) against its own room, and pricing with first-principles
+// timing and move rules, passing L2's candidate_id and epoch through unchanged.
 // Every ranked candidate has engaged, finite whole_ms with matching wall or
-// compute_only evidence for every executed pass; missing passes, empty scope,
-// bound-only, over-budget, unsplit-session, missing QSA traffic, missing
-// transition, and decode-bound candidates go to RejectedCandidate with id and
-// epoch. Never synthesizes candidate_ids and never expands widths: only the
-// enumerated rows_per_pass per candidate.
+// compute_only evidence for every executed pass; stale-epoch, uncovered-context,
+// missing passes, empty scope, bound-only, over-budget, unsplit-session,
+// missing QSA traffic, missing transition, and decode-bound candidates go to
+// RejectedCandidate with id and epoch. Never synthesizes candidate_ids and
+// never expands widths: only the enumerated rows_per_pass per candidate.
 std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const StartupMeasurements& measured,
                                               const CandidateWorkload& workload, const ChosenCandidate& current,
                                               std::vector<RejectedCandidate>* refused = nullptr,

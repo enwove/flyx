@@ -76,6 +76,8 @@ std::optional<MemoryNeeded> interim_memory_needed(uint64_t epoch, const InterimB
     if (refuse_reason) *refuse_reason = reason;
     return std::nullopt;
   };
+  if (req.layout.max_ctx <= 0)
+    return refuse("invalid layout max_ctx <= 0: session context must be positive");
   if (!backend.estimate_load || !backend.seq_size || !backend.memory) return refuse("no backend quote entry");
   const std::optional<flyx_load_estimate> est = backend.estimate_load();
   if (!est) return refuse("no estimate_load quote: weights bytes unknown, never guessed");

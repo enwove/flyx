@@ -419,6 +419,7 @@ int main() {
                                                 plan::ColdExpertPath::gpu_reads_ram, std::nullopt, 1024);
     ca.epoch = 0;
     ca.rows_per_pass = 1024;
+    ca.max_ctx = 8192;
     ca.session.device_bytes = 1;
     ca.qsa_round_bytes = 0;
     ca.qsa_prompt_bytes = 0;
@@ -483,7 +484,7 @@ int main() {
     ra.layout.max_ctx = 8192;
     ra.rows_per_pass = 1024;
     plan::InterimQuoteRequest rb = canned_request();
-    rb.layout.max_ctx = 4096;
+    rb.layout.max_ctx = 16384;
     rb.rows_per_pass = 1024;
     std::string reason;
     auto q = table.memory_needed_many({ra, rb}, &reason);
@@ -551,7 +552,7 @@ int main() {
     plan::InterimQuoteRequest pa = canned_request();
     pa.layout.max_ctx = 8192;
     plan::InterimQuoteRequest pb = canned_request();
-    pb.layout.max_ctx = 4096;
+    pb.layout.max_ctx = 16384;
     std::string reason2;
     auto q2 = table2.memory_needed_many({pa, pb}, &reason2);
     check(q2.has_value(), "pinned vs pageable per-candidate sessions quote");
@@ -707,6 +708,7 @@ int main() {
     bad.candidate_id = "";
     bad.epoch = 5;
     bad.rows_per_pass = 1024;
+    bad.max_ctx = 8192;
     bad.device_bytes = 1ull << 30;
     bad.session.device_bytes = 0;
     bad.qsa_round_bytes = 0;
@@ -744,6 +746,7 @@ int main() {
                                                  plan::ColdExpertPath::gpu_reads_ram, std::nullopt, 1024);
       c.epoch = 0;
       c.rows_per_pass = 1024;
+      c.max_ctx = 8192;
       c.workspace_bytes = 0;
       c.device_bytes = 1ull << 30;
       c.session.device_bytes = 0;
@@ -800,6 +803,7 @@ int main() {
                                                  plan::ColdExpertPath::gpu_reads_ram, std::nullopt, 1024);
       c.epoch = 0;
       c.rows_per_pass = 1024;
+      c.max_ctx = 8192;
       c.workspace_bytes = 0;
       c.device_bytes = 1ull << 30;
       c.qsa_round_bytes = 0;
@@ -888,6 +892,47 @@ int main() {
     check(backend_opt_strip_switch("strata_from=1024,other=1") == "other=1", "strip removes old spelling");
     check(backend_opt_strip_switch("kv_full_precision_rows=1024,other=1") == "other=1",
           "strip removes new spelling");
+  }
+
+  {  // L2 layout max_ctx <= 0 refuses; L3 quote coverage & epoch match.
+    auto backend = canned_backend();
+    plan::InterimMemoryTable table(std::move(backend));
+    auto bad_req = canned_request();
+    bad_req.layout.max_ctx = 0;
+    std::string bad_reason;
+    check(!table.memory_needed(bad_req, &bad_reason), "L2 refuses layout.max_ctx <= 0");
+    check(bad_reason.find("max_ctx <= 0") != std::string::npos, "L2 max_ctx <= 0 refusal explains why");
+
+    plan::MemoryNeeded need;
+    need.epoch = 5;
+    need.free_vram = 32ull << 30;
+    need.pinned_host_budget = 16ull << 30;
+    need.pageable_host_budget = 16ull << 30;
+    need.workspace = {{512, 0}};
+    plan::MemoryNeeded::CandidateQuote qa;
+    qa.candidate_id = plan::format_candidate_id(8, 4, 0, 0, 0, plan::PrefillOrder::pass_by_pass,
+                                                plan::ColdExpertPath::gpu_reads_ram, std::nullopt, 512);
+    qa.epoch = 5;
+    qa.rows_per_pass = 512;
+    qa.max_ctx = 512;
+    qa.download_bytes = 0;
+    qa.upload_bytes = 0;
+    plan::MemoryNeeded::CandidateQuote qb = qa;
+    qb.candidate_id = plan::format_candidate_id(4, 4, 0, 0, 0, plan::PrefillOrder::pass_by_pass,
+                                                plan::ColdExpertPath::gpu_reads_ram, std::nullopt, 512);
+    qb.epoch = 4;
+    need.candidates = {qa, qb};
+    plan::StartupMeasurements m;
+    m.link.bytes_per_ms = 3000.0;
+    plan::CandidateWorkload w;
+    w.ctx = 512;
+    plan::ChosenCandidate cur;
+    std::vector<plan::RejectedCandidate> refused;
+    auto ranked = plan::rank_candidates(need, m, w, cur, &refused);
+    check(ranked.size() == 1 && ranked[0].candidate_id == qa.candidate_id,
+          "epoch-matched candidate A ranks while stale candidate B is refused");
+    check(refused_with(refused, "candidate epoch != MemoryNeeded snapshot epoch"),
+          "epoch mismatch refuses with clear reason");
   }
 
   return flyx::test::finish("memory_table_test");
