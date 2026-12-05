@@ -785,6 +785,7 @@ uint64_t Engine::scratch_reserve(const flyx_memory_info& mi) const {
 bool Engine::round_refused(int rc, std::string* err) {
   plans_.oom = rc == FLYX_ERR_OOM;
   if (rc == FLYX_ERR_DEVICE) {  // whichever round found it: the backend's message names the first error
+    load_lost_device_ = true;
     const char* why = api_->last_error ? api_->last_error() : nullptr;
     *err = std::string("timing the rounds at load: ") + (why && *why ? why : "the GPU's context failed: restart flyx");
     return false;
@@ -1608,7 +1609,10 @@ bool Engine::load_with_expert_fit(const std::string& path, const EngineOptions& 
     write_plain_probe(plain_load.cache_dir, plain_load.cache_key, plain_load.record);
     return true;
   };
+  // A load that finds the device's context failed (load_lost_device_) ends there, with that message: nothing more runs
+  // on such a device, and a record of plain decoding's load it took stands (the record did not fail).
   if (load_impl(path, opt, err, session_limit, /*warn_deprecated=*/true, plain_load, expert_fit)) return opened();
+  if (load_lost_device_) return false;
   if (plain_load.cached) {
     // A load that took plain decoding's answer from an earlier load's record and failed: the record goes, and the
     // load runs again as without it, the target alone first.
@@ -1618,6 +1622,7 @@ bool Engine::load_with_expert_fit(const std::string& path, const EngineOptions& 
     plain_load = PlainLoad{};
     plain_load.no_cache = true;
     if (load_impl(path, opt, err, session_limit, /*warn_deprecated=*/false, plain_load, expert_fit)) return opened();
+    if (load_lost_device_) return false;
   }
   if (!joint_lowered_) return false;
   // The joint fit's split did not load (a host or device short of what the session needs beside the experts it moved
@@ -1828,6 +1833,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   }
   opt_ = opt;
   joint_lowered_ = false;
+  load_lost_device_ = false;
   link_bytes_per_ms_ = 0;
   link_rate_probed_ = false;
   strata_spent_ms_ = 0;  // one probe budget for the whole load, its retries and reopens included
@@ -6172,6 +6178,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   // turns the plans off) fails the load saying so.  Before, the load reported the model ready, and every request was
   // then refused for memory: memory() answers the failure, so no room was ever counted.
   if (std::string lost; device_failed(&lost)) {
+    load_lost_device_ = true;  // nothing more loads on it (load_with_expert_fit)
     *err = "the GPU failed during the load: " + lost;
     return false;
   }

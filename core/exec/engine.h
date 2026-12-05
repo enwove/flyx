@@ -857,6 +857,10 @@ class Engine {
   int backend_prefill_rows(int most, std::string* err) const;  // the backend's rows within passes of `most`
   bool settle_prefill_rows(std::string* err);  // prefill_rows_ for prefill_chunk_ (engine.cpp)
   bool round_refused(int rc, std::string* err);
+  // The load found the device's context failed (round_refused of FLYX_ERR_DEVICE, or memory() saying so once a step
+  // went on without it): it ends with that message, nothing more run on the device (load_with_expert_fit loads no more,
+  // and a record of plain decoding's load it took stands).
+  bool load_lost_device_ = false;
   size_t plain_round() const;  // plain decoding's round among plans_.rounds (SIZE_MAX: none)
   // The prompt the load's rounds are timed on (build_and_calibrate_plans), its last 64 tokens at most.
   std::vector<int32_t> calibration_prompt() const;

@@ -193,10 +193,13 @@ int g_wide_lower_refusals = 0;  // the next 1,024-row prefill lowerings the devi
 int g_widest_routes = 0;
 // A device that cannot run the load's prompt: every prefill fails with this status (0: off), as a CUDA fault does.
 int g_prefill_rc = 0;
-// A device whose context fails at this round launch (1: the load's first; 0: never) and says so only to memory(), as
-// the backend's latch answers FLYX_ERR_DEVICE from then on: the launch, its read and the passes after it succeed.
+// A device whose context fails at this round launch (1: the load's first; 0: never) and says so only to memory() and
+// an open after it, as the backend's latch answers FLYX_ERR_DEVICE from then on: the launch, its read and the passes
+// after it succeed.
 int g_lose_context_at_launch = 0, g_launches = 0;
 bool g_context_lost = false;
+constexpr const char* kContextLost = "the GPU's CUDA context failed (cudaErrorIllegalAddress, injected); every later "
+                                     "call on the GPU fails the same way: restart flyx";
 // On the device as memory: the bytes the calibration's scratch sequence (seq_new) holds while it lives, and a device
 // whose kernels fault once less than the engine's reserve is free when they run (the driver's own allocations find no
 // room), every prefill failing after, as a CUDA context does.
@@ -541,6 +544,10 @@ int refused() {
 
 int hook_open(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_bmodel** out) {
   ++g_open_calls;
+  if (g_context_lost) {  // as every other call on it
+    g_err = kContextLost;
+    return FLYX_ERR_DEVICE;
+  }
   g_open_desc_swa_window = desc_max_swa_window(desc);
   g_prefill_rows = 0;
   g_used_experts = opts->gpu_experts_plus_one;
@@ -876,8 +883,7 @@ int hook_prepare(flyx_bmodel*, const flyx_seq_layout* layout, const flyx_strata_
 
 int hook_memory(flyx_bmodel* m, flyx_memory_info* out) {
   if (g_context_lost) {
-    g_err = "the GPU's CUDA context failed (cudaErrorIllegalAddress, injected); every later call on the GPU fails the "
-            "same way: restart flyx";
+    g_err = kContextLost;
     return FLYX_ERR_DEVICE;
   }
   if (g_ws_per_row) {
@@ -3009,6 +3015,25 @@ void qsa_probe_cache(const std::string& model) {
   check(second.loaded && second.drafter == "mtp" && second.out == want && second.opens < first.opens &&
             records() == 1,
         what("second load: the record, one load fewer", second));
+  // A load that takes the record and finds the device's context failed (in its calibration's first round, saying so
+  // only to memory()): it fails at once with the backend's message, after its one open, loading nothing more (not the
+  // target alone on the failed device), and the record stands.
+  {
+    const Kept before = kept();
+    auto lost = setup();
+    g_lose_context_at_launch = 1;
+    const Drafted failed = drafted(lost);
+    const bool context_lost = g_context_lost;
+    g_lose_context_at_launch = g_launches = 0;
+    g_context_lost = false;
+    const Kept after = kept();
+    check(!failed.loaded && context_lost && failed.opens == second.opens && before.ok && after.ok &&
+              after.text == before.text &&
+              failed.err.rfind("timing the rounds at load: the GPU's CUDA context failed (cudaErrorIllegalAddress",
+                               0) == 0,
+          what("a load from the record whose device's context fails", failed) +
+              (after.text == before.text ? "" : " (the record changed)"));
+  }
   // A damaged record is not read: the target loads alone again and the record is written anew.
   for (const auto& e : std::filesystem::directory_iterator(dir, ec)) {
     std::ofstream f(e.path(), std::ios::trunc);
@@ -4691,6 +4716,25 @@ void request_plans_recovery(const std::string& model, flyx_backend_api* delegate
         "the GPU failed during the load: the GPU's CUDA context failed (cudaErrorIllegalAddress";
     check(!loaded && g_context_lost && err.rfind(lost_why, 0) == 0,
           "the seed's way back finding the device's context failed: the load fails (" + err + ")");
+    // The same where the joint fit lowered the split (an explicit context, --joint-fit on): the load fails at once
+    // with that message, not loaded again as without the joint fit on the failed device.
+    setup();
+    g_residency_loses_context = true;
+    EngineOptions joint_eo = options("");
+    joint_eo.ctx_given = true;
+    joint_eo.joint_fit = "on";
+    static int loaded_again = 0;
+    loaded_again = 0;
+    log::set_sink([](log::Level, std::string_view msg) {
+      loaded_again += msg.starts_with("flyx: the joint fit's split did not load");
+    });
+    Engine lost_joint;
+    err.clear();
+    const bool joint_loaded = lost_joint.load(model, joint_eo, &err);
+    log::set_sink(nullptr);
+    check(!joint_loaded && g_context_lost && loaded_again == 0 && err.rfind(lost_why, 0) == 0,
+          "the seed's way back finding the device's context failed beside the joint fit's split: the load fails at "
+          "once (" + std::to_string(loaded_again) + " loads again without the joint fit: " + err + ")");
   }
   {  // the options that give the placement keep it
     setup();
