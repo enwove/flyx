@@ -827,6 +827,10 @@ class Engine {
   bool build_and_calibrate_plans(double* t_plans, double* t_rounds, std::string* err);
   bool layer_major_passes(std::string* err);  // after the elastic fit: prefill_rows_like
   bool round_refused(int rc, std::string* err);
+  // The load found the device's context failed (round_refused of FLYX_ERR_DEVICE, or device_failed() at the load's
+  // end): it ends with that message, nothing more run on the device (load_with_expert_fit loads no more, and a record
+  // of plain decoding's load it took stands).
+  bool load_lost_device_ = false;
   size_t plain_round() const;  // plain decoding's round among plans_.rounds (SIZE_MAX: none)
   // The prompt the load's rounds are timed on (build_and_calibrate_plans), its last 64 tokens at most.
   std::vector<int32_t> calibration_prompt() const;

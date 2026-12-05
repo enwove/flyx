@@ -193,10 +193,13 @@ int g_wide_lower_refusals = 0;  // the next 1,024-row prefill lowerings the devi
 int g_widest_routes = 0;
 // A device that cannot run the load's prompt: every prefill fails with this status (0: off), as a CUDA fault does.
 int g_prefill_rc = 0;
-// A device whose context fails at this round launch (1: the load's first; 0: never) and says so only to memory(), as
-// the backend's latch answers FLYX_ERR_DEVICE from then on: the launch, its read and the passes after it succeed.
+// A device whose context fails at this round launch (1: the load's first; 0: never) and says so only to memory() and
+// an open after it, as the backend's latch answers FLYX_ERR_DEVICE from then on: the launch, its read and the passes
+// after it succeed.
 int g_lose_context_at_launch = 0, g_launches = 0;
 bool g_context_lost = false;
+constexpr const char* kContextLost = "the GPU's CUDA context failed (cudaErrorIllegalAddress, injected); every later "
+                                     "call on the GPU fails the same way: restart flyx";
 // On the device as memory: the bytes the calibration's scratch sequence (seq_new) holds while it lives, and a device
 // whose kernels fault once less than the engine's reserve is free when they run (the driver's own allocations find no
 // room), every prefill failing after, as a CUDA context does.
@@ -539,6 +542,10 @@ int refused() {
 
 int hook_open(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_bmodel** out) {
   ++g_open_calls;
+  if (g_context_lost) {  // as every other call on it
+    g_err = kContextLost;
+    return FLYX_ERR_DEVICE;
+  }
   g_open_desc_swa_window = desc_max_swa_window(desc);
   g_prefill_rows = 0;
   g_used_experts = opts->gpu_experts_plus_one;
@@ -874,8 +881,7 @@ int hook_prepare(flyx_bmodel*, const flyx_seq_layout* layout, const flyx_strata_
 
 int hook_memory(flyx_bmodel* m, flyx_memory_info* out) {
   if (g_context_lost) {
-    g_err = "the GPU's CUDA context failed (cudaErrorIllegalAddress, injected); every later call on the GPU fails the "
-            "same way: restart flyx";
+    g_err = kContextLost;
     return FLYX_ERR_DEVICE;
   }
   if (g_ws_per_row) {
@@ -2831,7 +2837,7 @@ void qsa_kept_mtp_cpu_path(const std::string& model) {
 // files, build and options at free memory within the record's bounds takes it and opens once, with plain decoding's
 // tokens; free memory outside them, a damaged record, or a disabled cache load the target alone first again, and a
 // drafted load that fails leaves no record.
-void qsa_probe_cache(const std::string& model) {
+void qsa_probe_cache(const std::string& model, flyx_backend_api* delegated) {
   const std::string dir = (std::filesystem::temp_directory_path() / "flyx-plain-probe-test").string();
   std::error_code ec;
   std::filesystem::remove_all(dir, ec);
@@ -2925,6 +2931,25 @@ void qsa_probe_cache(const std::string& model) {
   check(second.loaded && second.drafter == "mtp" && second.out == want && second.opens < first.opens &&
             records() == 1,
         what("second load: the record, one load fewer", second));
+  // A load that takes the record and finds the device's context failed (in its calibration's first round, saying so
+  // only to memory()): it fails at once with the backend's message, after its one open, loading nothing more (not the
+  // target alone on the failed device), and the record stands.
+  {
+    const Kept before = kept();
+    auto lost = setup();
+    g_lose_context_at_launch = 1;
+    const Drafted failed = drafted(lost);
+    const bool context_lost = g_context_lost;
+    g_lose_context_at_launch = g_launches = 0;
+    g_context_lost = false;
+    const Kept after = kept();
+    check(!failed.loaded && context_lost && failed.opens == second.opens && before.ok && after.ok &&
+              after.text == before.text &&
+              failed.err.rfind("timing the rounds at load: the GPU's CUDA context failed (cudaErrorIllegalAddress",
+                               0) == 0,
+          what("a load from the record whose device's context fails", failed) +
+              (after.text == before.text ? "" : " (the record changed)"));
+  }
   // A damaged record is not read: the target loads alone again and the record is written anew.
   for (const auto& e : std::filesystem::directory_iterator(dir, ec)) {
     std::ofstream f(e.path(), std::ios::trunc);
@@ -3028,6 +3053,36 @@ void qsa_probe_cache(const std::string& model) {
     g_refuse_mtp = false;
     check(!refused.loaded && left == 0 && !again.loaded && again.opens == refused.opens && records() == 0,
           what("a drafted load the backend refuses", refused) + "; then " + what("again", again));
+  }
+  // A load that takes the record and finds the device's context failed in a step it goes on without, the request
+  // plans' residency probe's way back (FLYX_ERR_DEVICE, memory() answering it from then on): it fails at its end with
+  // the backend's message, after its one open, loading nothing more, and the record stands.  The request plans run
+  // where the backend moves expert residency and the load chooses the K/V's placement.
+  {
+    std::filesystem::remove_all(dir, ec);
+    delegated->set_expert_residency = hook_set_residency;
+    auto planned = [&] {
+      auto o = setup();
+      o.kv_gpu = -1;
+      o.plan_switch = "on";
+      return o;
+    };
+    const Drafted made = drafted(planned());
+    const Drafted taken = drafted(planned());
+    const Kept before = kept();
+    auto lost = planned();
+    g_residency_loses_context = true;
+    const Drafted failed = drafted(lost);
+    const bool context_lost = g_context_lost;
+    g_residency_loses_context = g_context_lost = false;
+    const Kept after = kept();
+    delegated->set_expert_residency = nullptr;
+    check(made.loaded && taken.loaded && taken.opens < made.opens && !failed.loaded && context_lost &&
+              failed.opens == taken.opens && before.ok && after.ok && after.text == before.text &&
+              failed.err.rfind("the GPU failed during the load: the GPU's CUDA context failed (cudaErrorIllegalAddress",
+                               0) == 0,
+          what("a load from the record whose device's context fails in the request plans' residency probe", failed) +
+              (after.text == before.text ? "" : " (the record changed)"));
   }
   // The cache off (FLYX_STRATA_PROFILE_DIR=off): no record is read or written.
   set_profile_dir("off");
@@ -8791,7 +8846,7 @@ int main(int argc, char** argv) {
     qsa_default_mtp(model);
     qsa_kept_mtp_cpu_path(model);
     qsa_ple_auto(model);
-    qsa_probe_cache(model);
+    qsa_probe_cache(model, &delegated);
     qsa_probe_serve(model);
     qsa_probe_pinned(model);
     return flyx::test::finish("elastic_load_test --qsa");
