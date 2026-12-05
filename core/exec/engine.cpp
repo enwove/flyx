@@ -6319,18 +6319,14 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       };
       plan::InterimMemoryTable new_table(std::move(new_backend));
       // Post-open shadow quote only: telemetry-only, never a pre-open load
-      // reservation. Real placement and rates only, never fabricated defaults.
-      // Resolve resident counts from the load's estimate where all-resident.
+      // Resolve resident counts from the single coherent live estimate where
+      // all-resident. No second query_vram/estimate_load: reuse have_est/live_est.
       int resolved_layers = resident_layers;
       int resolved_experts = resident_experts;
       {
-        flyx_load_estimate full{};
-        const flyx_open_options oo = make_open_options(*model_);
-        uint64_t free = 0, total = 0;
-        query_vram(&free, &total);
-        if (api_->estimate_load && api_->estimate_load(&model_->desc(), &oo, free, total, &full) == 0) {
-          if (resolved_layers < 0) resolved_layers = full.dense_layers;
-          if (resolved_experts < 0) resolved_experts = full.experts_per_layer;
+        if (have_est) {
+          if (resolved_layers < 0) resolved_layers = live_est.dense_layers;
+          if (resolved_experts < 0) resolved_experts = live_est.experts_per_layer;
         }
       }
       if (resolved_layers < 0 || resolved_experts < 0) {
@@ -6343,40 +6339,31 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         new_req.rows_per_pass = prefill_chunk_;
         // Real pass order from the load's widening, never a fabricated default.
         new_req.order = layer_major_widened_ ? plan::PrefillOrder::layer_by_layer : plan::PrefillOrder::pass_by_pass;
-        // Real cold path from backend facts or estimate; unknown stays unavailable.
+        // Real cold path from the single coherent live facts/estimate; unknown
+        // stays unavailable. No second plan_facts/estimate_load calls.
         bool cold_known = false;
-        if (api_->plan_facts) {
-          flyx_plan_facts f{};
-          if (api_->plan_facts(bm_, &f) == 0) {
-            if (f.path == plan::kMapped) {
-              new_req.cold_path = plan::ColdExpertPath::gpu_reads_ram;
-              cold_known = true;
-            } else if (f.path == plan::kHybrid) {
-              new_req.cold_path = plan::ColdExpertPath::gpu_and_cpu;
-              cold_known = true;
-            } else if (f.path == plan::kCpuPath) {
-              new_req.cold_path = plan::ColdExpertPath::cpu;
-              cold_known = true;
-            }
+        if (have_facts) {
+          if (live_facts.path == plan::kMapped) {
+            new_req.cold_path = plan::ColdExpertPath::gpu_reads_ram;
+            cold_known = true;
+          } else if (live_facts.path == plan::kHybrid) {
+            new_req.cold_path = plan::ColdExpertPath::gpu_and_cpu;
+            cold_known = true;
+          } else if (live_facts.path == plan::kCpuPath) {
+            new_req.cold_path = plan::ColdExpertPath::cpu;
+            cold_known = true;
           }
         }
-        if (!cold_known) {
-          flyx_load_estimate ce{};
-          const flyx_open_options oo = make_open_options(*model_);
-          uint64_t free = 0, total = 0;
-          query_vram(&free, &total);
-          if (api_->estimate_load && api_->estimate_load(&model_->desc(), &oo, free, total, &ce) == 0 &&
-              ce.cold_pad == FLYX_ESTIMATE_COLD_PATH_RESOLVED) {
-            if (ce.cold_path == plan::kMapped) {
-              new_req.cold_path = plan::ColdExpertPath::gpu_reads_ram;
-              cold_known = true;
-            } else if (ce.cold_path == plan::kHybrid) {
-              new_req.cold_path = plan::ColdExpertPath::gpu_and_cpu;
-              cold_known = true;
-            } else if (ce.cold_path == plan::kCpuPath) {
-              new_req.cold_path = plan::ColdExpertPath::cpu;
-              cold_known = true;
-            }
+        if (!cold_known && have_est && live_est.cold_pad == FLYX_ESTIMATE_COLD_PATH_RESOLVED) {
+          if (live_est.cold_path == plan::kMapped) {
+            new_req.cold_path = plan::ColdExpertPath::gpu_reads_ram;
+            cold_known = true;
+          } else if (live_est.cold_path == plan::kHybrid) {
+            new_req.cold_path = plan::ColdExpertPath::gpu_and_cpu;
+            cold_known = true;
+          } else if (live_est.cold_path == plan::kCpuPath) {
+            new_req.cold_path = plan::ColdExpertPath::cpu;
+            cold_known = true;
           }
         }
         if (!cold_known) {
@@ -6402,7 +6389,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
               wq.rows = s.rows;
               wq.ms = s.ms;
               wq.kind = plan::StartupMeasurements::Kind::wall_end_to_end;
-              wq.scope = "";
+              wq.scope = plan::StartupMeasurements{}.scope;
               wq.candidate_id = s.candidate_id;
               wq.pass_pos = 0;
               wq.overlap_evidenced = false;
@@ -6413,13 +6400,15 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                 clean_backend_opts, opt_.host_reserved, opt_.ram_reserve, host_keep_profile_,
                 std::move(wall_quotes));
           }
-          new_req.kv_full_precision_rows = budget_.layout.strata_from;
+          new_req.kv_full_precision_rows =
+              (have_seq && live_seq.strata_from >= 0) ? live_seq.strata_from : budget_.layout.strata_from;
           // Coherent current placement: the live sequence's device positions
           // and copies with the resolved layers/experts, never a fabricated id.
+          // kv rows above already match live_seq so the id matches new_id.
           if (have_seq && have_est) {
             const std::string current_id = plan::format_candidate_id(
                 resolved_layers, resolved_experts, live_seq.device_positions, live_seq.copies,
-                live_seq.strata_from, new_req.order, new_req.cold_path, std::nullopt, prefill_chunk_);
+                new_req.kv_full_precision_rows, new_req.order, new_req.cold_path, std::nullopt, prefill_chunk_);
             new_req.current_candidate_id = current_id;
           }
           std::string new_reason;

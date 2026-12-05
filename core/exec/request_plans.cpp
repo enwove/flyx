@@ -1240,14 +1240,16 @@ bool Engine::plan_boundary(Session& s, const GenerateRequest& req, int reused, s
       normal_req.rows_per_pass = prefill_chunk_;
       normal_req.order = new_planner_shadow_order_;
       normal_req.cold_path = new_planner_shadow_cold_path_;
-      normal_req.kv_full_precision_rows = cur_plan.layout.strata_from;
+      normal_req.kv_full_precision_rows =
+          (have_seq && live_seq.strata_from >= 0) ? live_seq.strata_from : cur_plan.layout.strata_from;
       // P6 quotes ONLY the normal width: never a borrowed width.
       // Coherent current placement from the live sequence for an explicit
-      // {0,0} stay; unquoted moves stay nullopt and refuse.
+      // {0,0} stay; unquoted moves stay nullopt and refuse. kv rows above
+      // already match live_seq so the id matches new_id.
       if (have_seq && have_est) {
         const std::string current_id = plan::format_candidate_id(
             normal_req.gpu_layers, normal_req.gpu_experts_per_layer, live_seq.device_positions, live_seq.copies,
-            live_seq.strata_from, normal_req.order, normal_req.cold_path, std::nullopt, prefill_chunk_);
+            normal_req.kv_full_precision_rows, normal_req.order, normal_req.cold_path, std::nullopt, prefill_chunk_);
         normal_req.current_candidate_id = current_id;
       }
       plan::InterimMemoryTable shadow_table(std::move(shadow_backend));

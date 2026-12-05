@@ -777,7 +777,9 @@ PlanRecord PlanShadow::end(const flyx_backend_api* api, flyx_bmodel* bm, const B
       flyx_seq_size live_seq{};
       bool have_live_seq = false;
       if (have_layout && api && api->seq_size) {
-        if (api->seq_size(bm, &snap_placements[size_t(snap_current)], &live_seq) == 0) {
+        flyx_seq_layout snap_seq_layout = snap_placements[size_t(snap_current)];
+        snap_seq_layout.max_ctx = b.layouts[size_t(snap_current)].ctx;
+        if (api->seq_size(bm, &snap_seq_layout, &live_seq) == 0) {
           have_live_seq = true;
         }
       }
@@ -864,19 +866,21 @@ PlanRecord PlanShadow::end(const flyx_backend_api* api, flyx_bmodel* bm, const B
         normal_req.rows_per_pass = snap_chunk;
         normal_req.order = snap_order;
         normal_req.cold_path = snap_path;
-        normal_req.kv_full_precision_rows = b.layouts[size_t(snap_current)].strata_from;
+        normal_req.kv_full_precision_rows =
+            (have_live_seq && live_seq.strata_from >= 0) ? live_seq.strata_from
+                                                         : b.layouts[size_t(snap_current)].strata_from;
         // Coherent current placement from the live sequence for explicit {0,0}.
+        // kv_full_precision_rows above already matches live_seq so the id matches new_id.
         std::string shadow_current_id;
         bool have_shadow_current_id = false;
         if (have_live_seq && have_live_est) {
           shadow_current_id = plan::format_candidate_id(
-              snap_layers, snap_experts, live_seq.device_positions, live_seq.copies, live_seq.strata_from,
-              snap_order, snap_path, std::nullopt, snap_chunk);
+              snap_layers, snap_experts, live_seq.device_positions, live_seq.copies,
+              normal_req.kv_full_precision_rows, snap_order, snap_path, std::nullopt, snap_chunk);
           normal_req.current_candidate_id = shadow_current_id;
           have_shadow_current_id = true;
         }
         // Canonical match computed where the winning quote is in scope.
-        std::optional<bool> shadow_match;
         if (const auto shadow_needed = shadow_table.memory_needed(normal_req, &shadow_reason)) {
           shadow_quoted = true;
           plan::StartupMeasurements shadow_measured;
@@ -901,7 +905,9 @@ PlanRecord PlanShadow::end(const flyx_backend_api* api, flyx_bmodel* bm, const B
           // Stored load wall quotes by value, plus this request's own
           // single-pass wall measurement (never divide multi-pass prefill).
           for (const auto& wq : snap_wall_quotes) {
-            shadow_measured.quotes.push_back(wq);
+            auto copy = wq;
+            if (copy.scope.empty()) copy.scope = shadow_measured.scope;
+            shadow_measured.quotes.push_back(copy);
           }
           if (passes == 1 && prompt_rows > 0 && prefill_ms > 0 && have_shadow_current_id) {
             plan::StartupMeasurements::Quote wq;
