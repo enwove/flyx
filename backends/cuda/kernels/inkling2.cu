@@ -3658,11 +3658,31 @@ void linear_f32_pass(const float* x, int ldx, RoundWeight W, int N, int K, float
       k_linear_f32_pass<TR, decltype(v)::value><<<grid, 32 * kPassLinearWarps, 0, st>>>(x, ldx, w, N, K, y, ldy, rows,
                                                                                         acc);
     };
-    // rows a block: enough blocks for the GPU at short passes, the weights read fewer times at long ones (32 for
-    // float32 weights past 4,096 rows; bf16 ones stay at 8, faster there); the scalar loads (K % 8, or rows or weights
-    // off 16 bytes) 2 alone
+    // rows a block: enough blocks for the GPU at short passes, the weights read fewer times at long ones.  Outputs in
+    // more than one block of 32: 2 rows up to 96, 4 up to 160, 8 above; in one: 2 up to 224, 4 up to 512, 8 above;
+    // float32 weights 32 past 4,096 rows (bf16 ones stay at 8, faster there); the scalar loads (K % 8, or rows or
+    // weights off 16 bytes) 2 alone.  us of this alone with 2 / 4 / 8 rows a block, driver 620.70.06, 3 runs, the same
+    // bits: gpt-oss-120b's router (128 bf16 outputs over 2,880) at 128 rows RTX PRO 6000 23.2 / 21.9 / 23.1, L40S 29.2
+    // / 19.9 / 27.8, L4 46.0 / 38.2 / 40.3, at 256 rows 28.3 / 29.6 / 24.2, 44.7 / 33.5 / 28.7, 107.9 / 78.0 / 56.6;
+    // Inkling-2-Mini's (128 float32 over 2,304) at 192 rows 34.5 / 28.9 / 26.7, 42.2 / 34.5 / 24.5, 119.7 / 73.8 /
+    // 43.3; 64 float32 outputs at 96 rows 17.7 / 19.1 / 26.0 on the RTX PRO 6000; 32 bf16 outputs at 384 rows 30.8 /
+    // 23.5 / 23.1, 23.4 / 19.8 / 27.7, 36.4 / 27.2 / 32.1.  This and moe_route on gpt-oss-120b's router (cuda_bench
+    // route 128 2880 4 softmax), an RTX 5090 (driver 620.70.06) at 384 and 512 rows 43.7 and 64.1 with 2 rows a block
+    // against 33.3 and 34.2 with 8 (the RTX PRO 6000 41.4 and 51.9 against 36.5 and 38.5).  The float32 weights' cut at
+    // 4,096 rows: no other as fast on every shape and GPU measured.  us with 8 / 32 rows a block: the RTX PRO 6000's 64
+    // float32 outputs at 2,048 and 3,072 rows 54.7 / 56.4 and 103.9 / 105.0, at 16,384 438.6 / 547.5, where
+    // gpt-oss-120b's router in float32 with moe_route takes 221.1 / 204.3 at 3,072 rows and 293.6 / 215.0 at 4,096 (an
+    // RTX 5090, driver 595.112.07: 225.1 / 170.0 and 292.5 / 219.2); an L40S and an L4 faster with 16 or 32 rows a
+    // block from 1,024 and 2,048 rows.  In Inkling-2-Mini's prefill passes (UD-IQ3_XXS; kernel traces, its router's 48
+    // launches' us with 2 rows a block / this rule's) on an L40S: 128 rows 1,128 / 1,031 (4), 160 1,013 / 1,079 (4),
+    // 192 1,222 / 1,321 (8), 224 1,494 / 1,330 (8), 256 1,647 / 1,334 (8); its prefill end to end against 2 rows a
+    // block up to 512 (flyx bench -n 1 --no-spec, alternating, 3 runs) on the L40S 0.4% and 0.2% slower at 160 and
+    // 192 tokens, past the runs' spread, and within 0.2% at 96 to 128; 0.4-2.4% faster at 128 to 224 on an RTX PRO
+    // 6000, gpt-oss-120b's there within 1% at 96 to 224.  Passes of more than 256 rows come here with option fusion=0
+    // alone.
     if (!vec) run(std::integral_constant<int, 2>{}, std::false_type{});
-    else if (rows <= 512) run(std::integral_constant<int, 2>{}, std::true_type{});
+    else if (rows <= (N > 32 ? 96 : 224)) run(std::integral_constant<int, 2>{}, std::true_type{});
+    else if (rows <= (N > 32 ? 160 : 512)) run(std::integral_constant<int, 4>{}, std::true_type{});
     else if constexpr (std::is_same_v<Weight, float>) {
       if (rows > 4096) run(std::integral_constant<int, 32>{}, std::true_type{});
       else run(std::integral_constant<int, 8>{}, std::true_type{});

@@ -685,15 +685,17 @@ void test_inkling2_loop_control() {
 }
 
 // linear_f32_pass (prefill passes of a router moe_route_pass takes) against ops::linear: gpt-oss-20b's router, 24
-// outputs of Inkling-2's width, sizes off its 8-element chunks; a row the same bits in passes of any length and start
-// (numerics.md K: its 2-, 8- and 32-row blocks and either side of where one gives way to the next), the matrix in 16 or
-// 32 bits, accumulation.
+// outputs of Inkling-2's width, 48 outputs (two blocks of 32, the second part full), Inkling-2's router (128 over
+// 2,304), sizes off its 8-element chunks; a row the same bits in passes of any length and start (numerics.md K: its 2-,
+// 4-, 8- and 32-row blocks and either side of where one gives way to the next, for outputs in one block of 32 and in
+// more), the matrix in 16 or 32 bits, accumulation.
 void test_linear_f32_pass() {
   std::printf("linear_f32_pass\n");
   struct Shape {
     int N, K, R;
   };
-  for (const Shape sh : {Shape{32, 2880, 5000}, Shape{24, 2304, 700}, Shape{37, 101, 300}, Shape{4, 64, 40}}) {
+  for (const Shape sh : {Shape{32, 2880, 5000}, Shape{24, 2304, 700}, Shape{48, 1024, 4200}, Shape{128, 2304, 600},
+                         Shape{37, 101, 300}, Shape{4, 64, 40}}) {
     const int N = sh.N, K = sh.K, R = sh.R;
     seed("linear_f32_pass", N, K, R);
     const std::string at = " " + std::to_string(N) + "x" + std::to_string(K);
@@ -709,13 +711,18 @@ void test_linear_f32_pass() {
     expect("linear_f32_pass" + at + " rows " + std::to_string(R), down(all, want.size()), want, 2e-5);
     linear_f32_pass(dx, K, {nullptr, w.compact}, N, K, part, N, R, false, 0);
     expect_device_bits("linear_f32_pass" + at + ", the matrix in 16 bits: the same bits", part, all, want.size());
+    // either side of each cut (outputs in more than one block of 32: 96, 160; in one: 224, 512; float32 weights:
+    // 4,096), from rows off a block's, the matrix in 32 and in 16 bits
     for (int from : {0, 7, 300}) {
-      for (int rows : {17, 383, 385, 513, 4097}) {
+      for (int rows : {17, 96, 97, 160, 161, 224, 225, 383, 385, 512, 513, 4096, 4097}) {
         if (from + rows > R) continue;
-        linear_f32_pass(dx + size_t(from) * K, K, {w.full}, N, K, part, N, rows, false, 0);
-        expect_device_bits("linear_f32_pass" + at + ": rows " + std::to_string(from) + ".." +
-                               std::to_string(from + rows) + " as a pass of their own",
-                           part, all + size_t(from) * N, size_t(rows) * N);
+        for (bool b16 : {false, true}) {
+          const RoundWeight rw = b16 ? RoundWeight{nullptr, w.compact} : RoundWeight{w.full};
+          linear_f32_pass(dx + size_t(from) * K, K, rw, N, K, part, N, rows, false, 0);
+          expect_device_bits("linear_f32_pass" + at + ": rows " + std::to_string(from) + ".." +
+                                 std::to_string(from + rows) + " as a pass of their own" + (b16 ? ", 16 bits" : ""),
+                             part, all + size_t(from) * N, size_t(rows) * N);
+        }
       }
     }
     CK(cudaMemcpy(part, all, want.size() * sizeof(float), cudaMemcpyDeviceToDevice));
