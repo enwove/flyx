@@ -2822,9 +2822,25 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   auto mapped_path_refused = [&] {
     return cold_path_auto && !cold_path_mapped && drafter_named && start && plain_cpu_known();
   };
+  // The loop's fast failure: where this drafter can go no further, the load takes the file's next drafter or fails
+  // with it.
+  std::string fast_fail_err;
+  // The mapped path taken on the estimate's word alone (no load of plain decoding yet, neither the probe's nor the
+  // target-only QSA load's) holds only as far as that estimate is the device's: an estimated split can disagree with
+  // the allocator, and plain decoding's own load, short of the room the estimate gave it, would then settle at a split
+  // on auto's CPU path, whose tokens the GPU's bits beside the drafter do not give (Gate 4).  The drafter's own
+  // attempts test it: one refused for memory at the split that estimate fit says it is not the device's here, and
+  // plain decoding's own load decides instead (doubt_mapped_path).  Where they stand, the estimate keeps its word and
+  // no upload of the target alone takes the CPU path for it.
+  bool mapped_by_estimate = false;  // cold_path_mapped stands on the estimate's word alone
+  bool estimate_doubted = false;    // a refused attempt contradicted that word: the mapped path never stands on it again
   auto take_mapped_path = [&](const std::string& why) {
-    if (!cold_path_auto || cold_path_mapped || !drafter_named || !start || plain_cpu_known()) return false;
+    const bool by_estimate = probe == Probe::none && !probe_split && !plain_probe_experts;
+    if (!cold_path_auto || cold_path_mapped || !drafter_named || !start || plain_cpu_known() ||
+        (by_estimate && estimate_doubted))
+      return false;
     cold_path_mapped = true;
+    mapped_by_estimate = by_estimate;
     if (probe == Probe::plain && drafter_model) model_ = std::move(drafter_model);
     resident_experts = start->resident_experts;
     resident_layers = start->resident_layers;
@@ -2950,19 +2966,67 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
 
   // Plain decoding's own load, the target alone, in the drafter's place (Probe::plain): the split it settles at here
   // and, from there, the drafter's own, which the failed load names.
-  auto begin_plain_probe = [&] {
+  auto open_plain_model = [&](std::string* why) {
     interfaces::ModelOptions base = mo;
     base.drafter = "none";
     base.speculative = false;
-    std::string why;
-    auto plain = interfaces::open_model(file_, base, &why);
-    if (!plain) return false;
+    return interfaces::open_model(file_, base, why);
+  };
+  auto start_plain_probe = [&](std::unique_ptr<interfaces::Model> plain) {
     before_probe = ProbeState{resident_layers, prefill_cap_, ple_placement, vdev, opt_.vision_device, load_adjustments_};
     drafter_model = std::move(model_);
     model_ = std::move(plain);
     probe = Probe::plain;
     fitter = plan::ResidencyFitter{};  // retries as plain decoding's own load takes them
     session_host_least = 0;
+  };
+  auto begin_plain_probe = [&] {
+    std::string why;
+    auto plain = open_plain_model(&why);
+    if (!plain) return false;
+    start_plain_probe(std::move(plain));
+    return true;
+  };
+  // The mapped path the estimate alone gave (mapped_by_estimate), after an attempt of the drafter's load on it was
+  // refused for memory (its weights, its plans or a session the GPU limits; not host memory's context): given back
+  // (auto's path, the fit's state at its start), and plain decoding's own load next, as where the drafter's split
+  // leaves plain decoding's (begin_plain_probe).  It decides: on the CPU path the load fails naming the split both fit;
+  // in the GPU's bits the mapped path comes back on its word (the drafter's probe).
+  auto doubt_mapped_path = [&](const std::string& why) {
+    // Not while the cost fit loads the target alone first (cost_drafted holds the drafter's model): that attempt is not
+    // the drafter's.
+    if (!mapped_by_estimate || !cold_path_mapped || probe != Probe::none || cost_drafted) return false;
+    // Plain decoding's model before any state moves.  Without its load nothing says which arithmetic plain decoding's
+    // split takes, and the estimate that said so was just contradicted: the load fails rather than go on with the
+    // drafter on either path (the loop's fast failure: a file's next drafter, else this error).
+    std::string open_why;
+    auto plain = open_plain_model(&open_why);
+    if (!plain) {
+      fast_fail_err = "the device refused the drafter's load on the mapped path the load's estimate gave (" + why +
+                      "), and plain decoding's own load, which says which arithmetic its split takes, could not open "
+                      "the model (" + open_why + ")";
+      return true;
+    }
+    cold_path_mapped = mapped_by_estimate = false;
+    estimate_doubted = true;
+    resident_experts = start->resident_experts;
+    resident_layers = start->resident_layers;
+    prefill_cap_ = start->prefill_cap;
+    ple_placement = start->ple_placement;
+    vdev = start->vdev;
+    opt_.vision_device = start->vision_device;
+    load_adjustments_ = start->adjustments;
+    cur_dw = start->dw;
+    kept_split_for_drafter = true;  // the drafter's fit left plain decoding's split, as when the path was taken
+    plain_experts = plain_probe_experts;
+    fitter = plan::ResidencyFitter{};
+    session_host_least = 0;
+    clean_backend_opts = interfaces::backend_opt_strip(clean_backend_opts, "expert_path");  // auto's (cold_path_auto)
+    log::warn("flyx: tight VRAM during load (%s); retrying with: the target alone, for plain decoding's split (auto's "
+              "cold-expert path again beside --drafter %s: the estimate that kept that split off the CPU path does not "
+              "hold here)",
+              why.c_str(), opt_.drafter.c_str());
+    start_plain_probe(std::move(plain));
     return true;
   };
   // What an attempt whose weights opened lacks for its plans and a session, measured on that open model.  Passes longer
@@ -3555,7 +3619,6 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   // the caller's caps (restart_fit).
   start = StartState{resident_experts, resident_layers, prefill_cap_, ple_placement, vdev, opt_.vision_device,
                      load_adjustments_, cur_dw};
-  std::string fast_fail_err;
   // The drafter is the load's: no other is tried.  A kept MTP (mtp_kept) is a list of one, none after it.
   bool settled = !(recommended || mtp_kept) || !opt_.elastic_load;
   // Where the estimate already puts plain decoding's split on the CPU's arithmetic (or the target-only QSA load did)
@@ -4332,7 +4395,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     joint_lowered_ = false;
     context_trades = 0;
     if (drafter_changed) {
-      cold_path_mapped = false;
+      cold_path_mapped = mapped_by_estimate = false;
       cost_key_own = own_cost_key();
       cost_placed = false;
       cost_check.reset();
@@ -5616,6 +5679,10 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       continue;
     }
     retry_wide_rows = 0;
+    // The device refused the drafter's load on the mapped path the estimate alone gave (its weights, plans or a session
+    // the GPU limits; not host memory's context): plain decoding's own load decides (doubt_mapped_path), before any
+    // other step down.
+    if (!host_ctx_oom && doubt_mapped_path(attempt_err)) continue;
     if (!host_ctx_oom && ple && ple_placement == FLYX_PLE_AUTO && oo.ple_placement == FLYX_PLE_GPU) {
       ahead.stop();
       // Off the device: the backend's placement for no free VRAM where it gives one (its host room leaves the
