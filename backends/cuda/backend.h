@@ -436,8 +436,10 @@ uint64_t host_pinned_budget();
 // (os::system_memory's available memory) is what bounds what a load pins there.
 uint64_t pinned_left(uint64_t budget, uint64_t usage);
 // flyx_backend_api::host_pinned (ABI 83): the process's usage of that segment and the most it may hold (the budget less
-// the reserve), from one reading; *cap 0 where nothing caps it.
+// the reserve, and within the machine's remaining commit), from one reading; *cap 0 where nothing caps it.
 int host_pinned(uint64_t* usage, uint64_t* cap);
+// Testing: the machine's remaining commit as commit_room reads it, in place of the system's figure (0: the system's).
+void commit_room_for_test(uint64_t bytes);
 // CUDA VMM allocation granularity (typically 2 MiB; fallback 2 MiB if VMM is unavailable).
 size_t vmm_granularity();
 size_t vmm_piece_bytes();

@@ -803,6 +803,9 @@ if(TARGET flyx-cuda)
   # position and copy of the tiny model's session in host memory, the tokens of the driver's allocation.
   flyx_register_test(cuda_host_arena_hosted cuda_loader_test host-arena-hosted ${ASSETS}/tiny.flyx)
   set_tests_properties(cuda_host_arena_hosted PROPERTIES FIXTURES_REQUIRED assets)
+  # The page-locked room is the smaller of DXGI's lend and the machine's remaining commit: a session the commit room
+  # cannot hold is short of it, so the load places a shorter context instead of reserving one the driver refuses.
+  flyx_register_test(cuda_pinned_commit_bound cuda_loader_test pinned-commit)
   # Draft-only experts' description (no device): the weights chosen, their views' sizes, their blocks.
   add_executable(draft_experts_test backends/cuda/draft_experts_test.cpp)
   target_link_libraries(draft_experts_test PRIVATE flyx_cuda_host flyx_core)
