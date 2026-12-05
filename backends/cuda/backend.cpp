@@ -1774,7 +1774,7 @@ const flyx_backend_api kApi = {
     encode_vision, prefill_ex, estimate_load, draft_weights_active, replay_head, prepare_strata_advice,
     request_boundary, set_expert_residency, measure_link_rate, plan_facts, plan_apply, prefill_rows_like,
     expert_cold_routes, host_copy_rate, estimate_cold_routes, measure_attention, qsa_fetch_rate, seq_limits,
-    keep_lent_pages, vision_room,
+    keep_lent_pages, vision_room, host_pinned,
 };
 
 }  // namespace flyx::cuda

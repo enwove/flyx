@@ -413,16 +413,28 @@ void write_pass_compute(const std::string& dir, const std::string& key, const pl
 // The bounds rest on the placement premise: where plain decoding's placement (its weights and workspace) still fits
 // beside its session, it is the placement plain decoding makes, so the store follows the session's layout alone.  How
 // far that reaches is the backend's own pricing of the session (seq_size) against what the placement left
-// (plain_probe_bounds).
+// (plain_probe_bounds).  Where the process's page-locked memory is capped (Windows' WDDM budget), the session's place
+// follows the cap too: a session that pins past it is not placed (--ctx max steps down, a load of a given context falls
+// back to the GPU's), so a shorter context may sit on the GPU whole and read every position exactly.  pin_need is what
+// that load pins, its own pins and its session's, beside what the process held before it opened; 0 where no cap moves
+// the answer (nothing capped it, or a store that does not round).  runtime: what that load held of the GPU past its
+// weights and workspace (Engine::MemoryBounds), for a drafted load's open to give the free memory plain decoding's would
+// place at (UINT64_MAX: not known).
 struct PlainProbeRecord {
   bool rounded_qsa = false;
   int experts = -1;  // -1: the load reported no expert arithmetic
   bool cpu_arithmetic = false;
-  uint64_t vram_lo = 0, vram_hi = 0, ram_lo = 0, ram_hi = 0;
+  uint64_t vram_lo = 0, vram_hi = 0, ram_lo = 0, ram_hi = 0, pin_need = 0, runtime = UINT64_MAX;
   bool holds(uint64_t vram_now, uint64_t ram_now) const {
     return vram_lo <= vram_now && vram_now <= vram_hi && ram_lo <= ram_now && ram_now <= ram_hi;
   }
 };
+
+// Whether the cap on the process's page-locked memory (cap_now, 0: none) leaves a drafter-free load room for pin_need
+// beside what the process held before it opened (usage_before).
+bool pins_hold(uint64_t pin_need, uint64_t usage_before, uint64_t cap_now) {
+  return pin_need == 0 || cap_now == 0 || (cap_now >= usage_before && cap_now - usage_before >= pin_need);
+}
 
 std::string plain_probe_path(const std::string& dir, const std::string& key) {
   uint64_t h = 1469598103934665603ull;  // FNV-1a
@@ -445,7 +457,9 @@ std::optional<PlainProbeRecord> read_plain_probe(const std::string& dir, const s
   PlainProbeRecord r;
   int rounded = 0, cpu = 0;
   std::string extra;
-  if (!(ls >> rounded >> r.experts >> cpu >> r.vram_lo >> r.vram_hi >> r.ram_lo >> r.ram_hi) || (ls >> extra) ||
+  if (!(ls >> rounded >> r.experts >> cpu >> r.vram_lo >> r.vram_hi >> r.ram_lo >> r.ram_hi >> r.pin_need >>
+        r.runtime) ||
+      (ls >> extra) ||
       (rounded != 0 && rounded != 1) || (cpu != 0 && cpu != 1) || r.experts < -1 || r.vram_lo > r.vram_hi ||
       r.ram_lo > r.ram_hi)
     return std::nullopt;
@@ -455,11 +469,12 @@ std::optional<PlainProbeRecord> read_plain_probe(const std::string& dir, const s
 }
 
 std::string plain_probe_text(const std::string& key, const PlainProbeRecord& r) {
-  char line[160];
-  std::snprintf(line, sizeof(line), "%d %d %d %llu %llu %llu %llu\n", r.rounded_qsa ? 1 : 0, r.experts,
+  char line[224];
+  std::snprintf(line, sizeof(line), "%d %d %d %llu %llu %llu %llu %llu %llu\n", r.rounded_qsa ? 1 : 0, r.experts,
                 r.cpu_arithmetic ? 1 : 0, static_cast<unsigned long long>(r.vram_lo),
                 static_cast<unsigned long long>(r.vram_hi), static_cast<unsigned long long>(r.ram_lo),
-                static_cast<unsigned long long>(r.ram_hi));
+                static_cast<unsigned long long>(r.ram_hi), static_cast<unsigned long long>(r.pin_need),
+                static_cast<unsigned long long>(r.runtime));
   return key + "\n" + line;
 }
 
@@ -1471,17 +1486,22 @@ bool Engine::load_with_expert_fit(const std::string& path, const EngineOptions& 
 // take the placement premise (the record's) with the backend's own prices of one session at the context placed:
 // further sessions take what it leaves and change neither its layout's rounding nor the weights.
 //   GPU, down: to where the session still fits beside the placement with every position in host memory (seq_size,
-//     its copies there too), where no split takes the CPU's arithmetic (a placement made at less memory may hold
-//     fewer experts: any split's tokens are then the store's); else to where it fits as placed.
-//   GPU, up: a rounded store to just short of the room for every position on the GPU (one byte more, it could keep
-//     them all there and read them exactly); a store that never rounds, without end.
+//     its copies there too), where no split takes the CPU's arithmetic and that session fits the page-locked room as
+//     well (a placement made at less memory may hold fewer experts: any split's tokens are then the store's); else to
+//     where it fits as placed.
+//   GPU, up: a rounded store to just short of the room for every position on the GPU, the copies plan_memory gives back
+//     for it counted (flyx_memory_info::speed: one byte more, it could keep them all there and read them exactly); a
+//     store that never rounds, without end.
 //   Host: the host room beside what the load holds and that session's host part, down; up without end where no split
 //     takes the CPU's arithmetic (more host memory only lengthens a context the GPU cannot hold), else as far as down.
+//   Page-locked (a rounded store, where the process's are capped): the load's own pins (at the most a split of no
+//     resident expert takes, where the GPU's bound reaches placements of fewer experts) and that session's beside what
+//     the process held before the load opened (pinned_before): with them pinned, the session is placed as here.
 // Elsewhere (auto's cold-expert path chosen from this machine's measured rates, which no free memory bounds; a store
 // that reads every position exactly because the GPU holds them all, where less room would round; a session the backend
 // does not price) every session the load plans, as many as the caller allows (where it sets none, the most a load
 // plans), and a rounded store not past the free memory it was measured at.
-Engine::MemoryBounds Engine::plain_probe_bounds(uint64_t ram_now, int session_limit) const {
+Engine::MemoryBounds Engine::plain_probe_bounds(uint64_t ram_now, int session_limit, uint64_t pinned_before) const {
   auto times = [](uint64_t n, uint64_t bytes) { return bytes && n > UINT64_MAX / bytes ? UINT64_MAX : n * bytes; };
   auto past = [](uint64_t a, uint64_t b) { return a - std::min(a, b); };
   auto plus = [](uint64_t a, uint64_t b) { return a > UINT64_MAX - b ? UINT64_MAX : a + b; };
@@ -1528,17 +1548,52 @@ Engine::MemoryBounds Engine::plain_probe_bounds(uint64_t ram_now, int session_li
   const bool sized = api_->seq_size && bm_ && api_->seq_size(bm_, &least_l, &least) == 0 &&
                      api_->seq_size(bm_, &whole_l, &whole) == 0;
   const uint64_t room = b.sessions_room;
+  // What this load holds of the GPU past its weights and workspace: the device's free memory and the process's, less
+  // the free figure the bounds are on.  A drafted load's open holds more there (its rounds' graphs among it), so its own
+  // budget sits below plain decoding's at the same free memory; with this, its figures give plain decoding's.
+  flyx_memory_info mi{};
+  const bool reported = api_->memory && bm_ && api_->memory(bm_, &mi) == 0;
   MemoryBounds out;
+  if (reported && mi.process && ledger_.budget() && plus(mi.free, mi.process) >= vram_then)
+    out.runtime = plus(mi.free, mi.process) - vram_then;
+  // The page-locked memory the process holds now and its cap (0: none).  Not known: no record holds under a cap.
+  uint64_t pinned_now = 0, pin_cap = 0;
+  const bool pins_known = host_pinned(&pinned_now, &pin_cap);
+  const bool capped = !pins_known || pin_cap != 0;
+  // What a rounded store's load pins beside what the process held before it opened: its own pins (fewer_experts more
+  // where the bounds reach placements of fewer resident experts) and the session's at the layout the bounds keep.
+  auto pin_need = [&](const flyx_seq_size& session, uint64_t fewer_experts) -> uint64_t {
+    if (!rounded || !capped) return 0;
+    if (!pins_known) return UINT64_MAX;
+    return std::max<uint64_t>(1, plus(plus(past(pinned_now, pinned_before), fewer_experts), session.pinned));
+  };
   if (!by_rates && sized && (rounded || never_rounds)) {
-    const bool down_to_least = !cpu_reachable && plus(host_in_use(), least.host) <= host_room();
+    // Every position in host memory pins the most a session of the context does; where that does not fit the room the
+    // process may still pin, a placement at less memory than this one's would not be placed as here.
+    const bool down_to_least =
+        !cpu_reachable && plus(host_in_use(), least.host) <= host_room() && (!capped || least.pinned_short == 0);
     const flyx_seq_size& kept = down_to_least ? least : full_session_.size;
+    // A placement of fewer resident experts, as far down as the bounds reach, pins their host pages too (none fewer than
+    // this one where the bound is the session as placed: the fitter keeps the split it chose there).
+    uint64_t fewer_experts = 0;
+    if (down_to_least && capped && experts > 0) {
+      flyx_load_estimate none{};
+      fewer_experts = estimate_at(0, &none) ? past(none.offload_pinned_bytes, own.offload_pinned_bytes) : UINT64_MAX;
+    }
     out.vram_lo = past(vram_then, past(room, kept.device));
-    out.vram_hi = never_rounds         ? UINT64_MAX
-                  : whole.device > room ? plus(vram_then, whole.device - room - 1)
-                                        : vram_then;  // held in host memory with room for all: the options' choice
+    // plan_memory gives back the copies only the target's rounds read before it puts any position of the context in
+    // host memory (speed_in_the_way), so a load whose room falls short of every position by that much or less gives
+    // them back and reads every position exactly.  Where it would keep them (an explicit --kv-gpu), a narrower bound:
+    // a probe more, never other tokens.
+    const uint64_t speed = reported ? mi.speed : 0;
+    const uint64_t short_of_all = past(whole.device, plus(room, speed));
+    out.vram_hi = never_rounds   ? UINT64_MAX
+                  : short_of_all ? plus(vram_then, short_of_all - 1)
+                                 : vram_then;  // held in host memory with room for all: the options' choice
     const uint64_t ram_slack = past(host_room(), plus(host_in_use(), kept.host));
     out.ram_lo = past(ram_now, ram_slack);
     out.ram_hi = cpu_reachable ? plus(ram_now, ram_slack) : UINT64_MAX;
+    out.pin_need = pin_need(kept, fewer_experts);
     return out;
   }
   const uint64_t planned =
@@ -1548,7 +1603,42 @@ Engine::MemoryBounds Engine::plain_probe_bounds(uint64_t ram_now, int session_li
   out.vram_hi = rounded ? vram_then : UINT64_MAX;
   out.ram_lo = past(ram_now, ram_slack);
   out.ram_hi = plus(ram_now, ram_slack);
+  out.pin_need = pin_need(full_session_.size, 0);
   return out;
+}
+
+bool Engine::host_pinned(uint64_t* usage, uint64_t* cap) const {
+  *usage = *cap = 0;
+  return !api_ || !api_->host_pinned || api_->host_pinned(usage, cap) == 0;
+}
+
+bool Engine::plain_record_holds_open(const PlainLoad& plain_load, std::string* why) const {
+  const MemoryBounds& r = plain_load.bounds;
+  auto past = [](uint64_t a, uint64_t b) { return a - std::min(a, b); };
+  auto plus = [](uint64_t a, uint64_t b) { return a > UINT64_MAX - b ? UINT64_MAX : a + b; };
+  // The free GPU memory plain decoding's load would place at now: the device's free memory and this process's, less
+  // what that load held past its weights and workspace.  Memory another program took or let go of between the device's
+  // probe and this open moves it.  Where either load's process memory is not told, the probe's check stands alone.
+  flyx_memory_info mi{};
+  std::string vram_note = "not measured";
+  if (r.runtime != UINT64_MAX && api_->memory && bm_ && api_->memory(bm_, &mi) == 0 && mi.process) {
+    const uint64_t vram = past(plus(mi.free, mi.process), r.runtime);
+    vram_note = gb(vram) + " GPU memory free for plain decoding's load, the record's " + gb(r.vram_lo) + " to " +
+                (r.vram_hi == UINT64_MAX ? std::string("any") : gb(r.vram_hi));
+    if (vram < r.vram_lo || vram > r.vram_hi) return *why = vram_note, false;
+  }
+  // The cap now beside what the process held before this load opened: this load's own pins are not plain decoding's.
+  uint64_t usage = 0, cap = 0;
+  const bool known = host_pinned(&usage, &cap);
+  const std::string cap_note = known ? cap ? gb(cap) : std::string("no cap") : std::string("a cap not known");
+  const std::string pin_note = !r.pin_need ? std::string("page-locked memory: any")
+                                           : "page-locked memory: " + cap_note + " the process may hold, " +
+                                                 gb(plain_load.pinned_before) + " held before this load, the record's " +
+                                                 gb(r.pin_need) + " beside it";
+  if (known ? !pins_hold(r.pin_need, plain_load.pinned_before, cap) : r.pin_need != 0)
+    return *why = pin_note, false;
+  *why = vram_note + "; " + pin_note;
+  return true;
 }
 
 void Engine::measure_link_rate() {
@@ -2121,30 +2211,47 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
               "|load " + load_options_key(target_options) + "|opened " + sanitize_key_field(clean_backend_opts);
         }
         const uint64_t ram_now = os::host_memory().available;
+        // The page-locked memory the process holds before this load opens and its cap (0: none): a record of a
+        // rounded store holds where the cap leaves room for what plain decoding's load pins (PlainProbeRecord).
+        uint64_t pinned_before = 0, pin_cap = 0;
+        const bool pins_known = host_pinned(&pinned_before, &pin_cap);
         auto range = [](uint64_t lo, uint64_t hi) {
           return "from " + gb(lo) + (hi == UINT64_MAX ? std::string(" up") : " to " + gb(hi));
         };
+        auto pins = [&](uint64_t need) {
+          if (!need) return std::string("any");
+          return gb(need) + " beside " + gb(pinned_before) + " held, of " +
+                 (pins_known ? pin_cap ? gb(pin_cap) : std::string("no cap") : std::string("a cap not known"));
+        };
         std::optional<PlainProbeRecord> kept;
         if (!plain_load.no_cache) kept = read_plain_probe(plain_load.cache_dir, plain_load.cache_key);
-        if (kept && !kept->cpu_arithmetic && kept->holds(device_.mem_free, ram_now)) {
+        const bool pins_fit =
+            kept && (pins_known ? pins_hold(kept->pin_need, pinned_before, pin_cap) : kept->pin_need == 0);
+        if (kept && !kept->cpu_arithmetic && kept->holds(device_.mem_free, ram_now) && pins_fit) {
           plain_load.rounded_qsa = kept->rounded_qsa;
           if (kept->experts >= 0) plain_load.experts = ExpertArithmetic{kept->experts, kept->cpu_arithmetic};
           plain_load.probed = plain_load.cached = true;
+          plain_load.bounds = {kept->vram_lo, kept->vram_hi, kept->ram_lo, kept->ram_hi, kept->pin_need, kept->runtime};
+          plain_load.pinned_before = pinned_before;
           if (opt_.verbose)
             log::info("flyx: plain decoding's load from this machine's record (%s, QSA K/V %s; %s GPU memory free, "
-                      "the record's %s; %s host memory free, the record's %s): the target is not loaded alone first",
+                      "the record's %s; %s host memory free, the record's %s; page-locked: %s): the target is not "
+                      "loaded alone first",
                       kept->experts >= 0 ? (std::to_string(kept->experts) + " resident experts a layer").c_str()
                                          : "its experts",
                       kept->rounded_qsa ? "rounded in host memory" : "exact", gb(device_.mem_free).c_str(),
                       range(kept->vram_lo, kept->vram_hi).c_str(), gb(ram_now).c_str(),
-                      range(kept->ram_lo, kept->ram_hi).c_str());
+                      range(kept->ram_lo, kept->ram_hi).c_str(), pins(kept->pin_need).c_str());
         } else {
           if (kept && opt_.verbose)
             log::info("flyx: this machine's record of plain decoding's load does not hold here (%s; %s GPU memory free, "
-                      "the record's %s; %s host memory free, the record's %s): the target loads alone first",
-                      kept->cpu_arithmetic ? "the CPU's arithmetic" : "free memory past its bounds",
+                      "the record's %s; %s host memory free, the record's %s; page-locked: %s): the target loads alone "
+                      "first",
+                      kept->cpu_arithmetic ? "the CPU's arithmetic"
+                      : pins_fit           ? "free memory past its bounds"
+                                           : "page-locked memory short of what it pins",
                       gb(device_.mem_free).c_str(), range(kept->vram_lo, kept->vram_hi).c_str(), gb(ram_now).c_str(),
-                      range(kept->ram_lo, kept->ram_hi).c_str());
+                      range(kept->ram_lo, kept->ram_hi).c_str(), pins(kept->pin_need).c_str());
           Engine target_engine;
           if (!target_engine.load_with_expert_fit(path, target_options, err, session_limit, &plain_load.experts))
             return false;
@@ -2154,11 +2261,13 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           r.rounded_qsa = plain_load.rounded_qsa;
           r.experts = plain_load.experts ? plain_load.experts->experts : -1;
           r.cpu_arithmetic = plain_load.experts && plain_load.experts->cpu_arithmetic;
-          const MemoryBounds bounds = target_engine.plain_probe_bounds(ram_now, session_limit);
+          const MemoryBounds bounds = target_engine.plain_probe_bounds(ram_now, session_limit, pinned_before);
           r.vram_lo = bounds.vram_lo;
           r.vram_hi = bounds.vram_hi;
           r.ram_lo = bounds.ram_lo;
           r.ram_hi = bounds.ram_hi;
+          r.pin_need = bounds.pin_need;
+          r.runtime = bounds.runtime;
           // Where the caller leaves the K/V's precision to the free memory (roomy: binary16, else FP8, whose store never
           // rounds), the key holds the caller's choice, not the precision: the record holds on the side of the
           // threshold it was measured on.
@@ -2172,10 +2281,12 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           plain_load.record = plain_probe_text(plain_load.cache_key, r);
           if (opt_.verbose)
             log::info("flyx: plain decoding's load recorded (%s, QSA K/V %s, the %s arithmetic): it holds at GPU memory "
-                      "free %s and host memory free %s",
+                      "free %s, host memory free %s and page-locked memory %s",
                       r.experts >= 0 ? (std::to_string(r.experts) + " resident experts a layer").c_str() : "its experts",
                       r.rounded_qsa ? "rounded in host memory" : "exact", r.cpu_arithmetic ? "CPU's" : "GPU's",
-                      range(r.vram_lo, r.vram_hi).c_str(), range(r.ram_lo, r.ram_hi).c_str());
+                      range(r.vram_lo, r.vram_hi).c_str(), range(r.ram_lo, r.ram_hi).c_str(),
+                      (r.pin_need ? gb(r.pin_need) + " beside what the process held before it" : std::string("of any cap"))
+                          .c_str());
         }
       }
       if (rounds) {
@@ -5656,6 +5767,18 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
            gb(left) + " left" +
            (resident_experts >= 0 || resident_layers >= 0 ? " beside the weights the GPU leaves there)" : ")");
     return false;
+  }
+  // A record of plain decoding's load was taken before this open, by the device's probe and the page-locked memory then:
+  // checked again at what the open measured (memory another program took or let go of in between), before any session
+  // or request plan.  Where it no longer holds, the load fails as one that took the record (load(): the record goes and
+  // the target loads alone first).
+  if (plain_load.cached) {
+    std::string why;
+    if (!plain_record_holds_open(plain_load, &why)) {
+      *err = "the record no longer holds at this open (" + why + ")";
+      return false;
+    }
+    if (opt_.verbose) log::info("flyx: the record of plain decoding's load holds at this open (%s)", why.c_str());
   }
   wanted_ctx_ = asked_ctx;
   if (budget_.layout.device_positions < opt_.max_ctx ||
