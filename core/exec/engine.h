@@ -969,7 +969,7 @@ class Engine {
   // StartupMeasurements quotes recorded in the probe loop with their real
   // timed identity, fed into the shadow StartupMeasurements. Never a
   // compute substitute: wall samples price once and prove no coverage.
-  // Cleared on every retry and reopen via new_planner_load_attempt_.
+  // Generation-checked via shadow_generation_ (bumped on retry/reopen).
   struct NewPlannerWallSample {
     uint64_t load_attempt_id = 0;
     int plan_rows = 0;
@@ -988,22 +988,19 @@ class Engine {
   uint64_t new_planner_load_attempt_ = 0;
   void invalidate_new_planner_wall_quotes() {
     ++new_planner_load_attempt_;
+    ++shadow_generation_;
     new_planner_wall_quotes_.clear();
     // A retry or reopen must not leak stale load placement state: the next
     // shadow quote re-resolves and re-records it, else stays unavailable.
-    new_planner_shadow_layers_ = -1;
-    new_planner_shadow_experts_ = -1;
-    new_planner_shadow_order_ = plan::PrefillOrder::pass_by_pass;
-    new_planner_shadow_cold_path_ = plan::ColdExpertPath::gpu_reads_ram;
+    shadow_snapshot_.valid = false;
+    shadow_snapshot_.gpu_layers = -1;
+    shadow_snapshot_.gpu_experts_per_layer = -1;
   }
-  // P6: load-time resolved new-planner placement for request-boundary shadow
-  // (real, never invented). Set behind FLYX_USE_NEW_PLANNER only at load;
-  // default path leaves it inactive (-1) and request-boundary shadow stays
-  // unavailable. Never alters the load placement.
-  int new_planner_shadow_layers_ = -1;
-  int new_planner_shadow_experts_ = -1;
-  plan::PrefillOrder new_planner_shadow_order_ = plan::PrefillOrder::pass_by_pass;
-  plan::ColdExpertPath new_planner_shadow_cold_path_ = plan::ColdExpertPath::gpu_reads_ram;
+  // ONE owned, generation-checked snapshot for shadow (P6). Bumped on retry/
+  // reopen, live apply, prefill-loan lend/return, and request-boundary
+  // residency change. Default path never touches it.
+  ShadowSnapshot shadow_snapshot_;
+  std::atomic<uint64_t> shadow_generation_{0};
   double strata_spent_ms_ = 0;  // the load's time measuring AUTO's switch so far (flyx_strata_request::spent_ms)
   double lower_ms_ = 0, timed_ms_ = 0;      // the load's lowering and timing of the plans, over every pass
   uint64_t given_back_ = 0;                 // bytes the backend gave back at load (trim)

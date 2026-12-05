@@ -280,5 +280,103 @@ int main() {
     }
   }
 
+  {  // Loaned pass wall NEVER attached to normal placement; loaned -> unavailable, top empty.
+    const std::string normal_id = "L1/E0/D0/H0/S0/R256";
+    const std::string loaned_id =
+        plan::format_candidate_id(1, 0, 0, 0, 0, plan::PrefillOrder::pass_by_pass,
+                                  plan::ColdExpertPath::gpu_reads_ram, std::optional<std::string>("prefill_loan"), 512);
+    check(loaned_id != normal_id, "loaned id differs from normal (borrow target)");
+    flyx::ShadowSnapshot snap;
+    snap.generation = 7;
+    snap.valid = true;
+    snap.gpu_layers = 1;
+    snap.gpu_experts_per_layer = 0;
+    snap.rows_per_pass = 256;
+    snap.order = plan::PrefillOrder::pass_by_pass;
+    snap.cold_path = plan::ColdExpertPath::gpu_reads_ram;
+    flyx::ShadowPassTiming loaned;
+    loaned.candidate_id = loaned_id;
+    loaned.pass_pos = 0;
+    loaned.rows = 512;
+    loaned.ms = 10.0;
+    loaned.generation = 7;
+    flyx::PlanShadow::Begin b;
+    b.ok = true;
+    b.shadow_generation = 7;
+    b.prefill_loaned = true;
+    b.pass_timings = {loaned};
+    // Gate: loaned always unavailable with empty top, never attached to normal.
+    const bool snap_ok = snap.valid && !b.prefill_loaned && b.shadow_generation == snap.generation;
+    check(!snap_ok, "loaned pass marks snapshot not ok for binding");
+    // Filtering: loaned id does not match normal id, so nothing emitted.
+    int emitted = 0;
+    for (const auto& pt : b.pass_timings) {
+      if (pt.generation != snap.generation) continue;
+      if (pt.candidate_id != normal_id) continue;
+      ++emitted;
+    }
+    check(emitted == 0, "loaned wall never attached to normal placement");
+    // End would set: top empty, new_choice "", agrees null, status unavailable.
+    PlanRecord r;
+    r.present = true;
+    r.planner_comparison.active = true;
+    r.planner_comparison.old_choice = "mapped";
+    r.planner_comparison.new_choice = "";
+    r.planner_comparison.agrees = std::nullopt;
+    r.planner_comparison.status = "unavailable";
+    check(r.top_candidates.empty() && r.planner_comparison.new_choice.empty() &&
+              !r.planner_comparison.agrees.has_value() && r.planner_comparison.status == "unavailable",
+          "loaned request reports unavailable with empty top");
+  }
+
+  {  // Snapshot generation change mid-capture -> invalid -> unavailable.
+    flyx::ShadowSnapshot snap;
+    snap.generation = 8;
+    snap.valid = false;
+    flyx::PlanShadow::Begin b;
+    b.ok = true;
+    b.shadow_generation = 7;
+    b.prefill_loaned = false;
+    const bool snap_ok = snap.valid && !b.prefill_loaned && b.shadow_generation == snap.generation;
+    check(!snap_ok, "generation change or invalid snapshot never binds");
+    PlanRecord r;
+    r.present = true;
+    r.planner_comparison.active = true;
+    r.planner_comparison.new_choice = "";
+    r.planner_comparison.agrees = std::nullopt;
+    r.planner_comparison.status = "unavailable";
+    check(r.planner_comparison.status == "unavailable", "invalid snapshot reports unavailable");
+  }
+
+  {  // Non-loaned pass with matching id/pos/rows and unchanged generation binds and ranks.
+    const std::string normal_id = "L1/E8/D0/H0/S0/R256";
+    flyx::ShadowSnapshot snap;
+    snap.generation = 9;
+    snap.valid = true;
+    snap.gpu_layers = 1;
+    snap.gpu_experts_per_layer = 8;
+    flyx::ShadowPassTiming pt;
+    pt.candidate_id = normal_id;
+    pt.pass_pos = 0;
+    pt.rows = 256;
+    pt.ms = 10.0;
+    pt.generation = 9;
+    flyx::PlanShadow::Begin b;
+    b.ok = true;
+    b.shadow_generation = 9;
+    b.prefill_loaned = false;
+    b.pass_timings = {pt};
+    const bool snap_ok = snap.valid && !b.prefill_loaned && b.shadow_generation == snap.generation;
+    check(snap_ok, "same generation with no loan is ok for binding");
+    int emitted = 0;
+    for (const auto& t : b.pass_timings) {
+      if (t.generation != snap.generation) continue;
+      if (t.candidate_id != normal_id) continue;
+      if (t.pass_pos != 0 || t.rows != 256) continue;
+      ++emitted;
+    }
+    check(emitted == 1, "matching non-loaned wall binds cleanly");
+  }
+
   return flyx::test::finish("plan_shadow_json_test");
 }

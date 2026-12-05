@@ -269,6 +269,7 @@ bool decode_bound_holds(const JointShape& shape, const PlanPoint& p, const Candi
     }
   std::sort(at.begin(), at.end());
   at.erase(std::unique(at.begin(), at.end()), at.end());
+  const bool have_link_rate = std::isfinite(rate) && rate > 0.0;
   for (const int v : at) {
     const double other_raw = decode_other_link_bytes_at(shape, p, v);
     if (!std::isfinite(other_raw) || other_raw < 0.0) return false;
@@ -277,20 +278,44 @@ bool decode_bound_holds(const JointShape& shape, const PlanPoint& p, const Candi
     double round_ms = 0;
     if (path == ColdExpertPath::gpu_reads_ram ||
         (path == ColdExpertPath::gpu_and_cpu && cold == 0.0)) {
-      round_ms = (link.cold_cost * cold + other_bytes) / rate;
+      const double link_bytes = link.cold_cost * cold + other_bytes;
+      if (!std::isfinite(link_bytes) || link_bytes < 0.0) return false;
+      if (link_bytes > 0) {
+        if (!have_link_rate) return false;
+        round_ms = link_bytes / rate;
+      }
     } else if (path == ColdExpertPath::cpu ||
                (path == ColdExpertPath::gpu_and_cpu && cold > 0.0)) {
       // Hybrid with cold reaches here only when not offloaded (refused
       // above); with no offload the CPU leg is the only cold leg, priced
       // without assuming overlap.
-      round_ms = cold / *cpu_rate + other_bytes / rate;
+      double cold_part_ms = 0;
+      if (cold > 0) {
+        cold_part_ms = cold / *cpu_rate;
+      }
+      double other_part_ms = 0;
+      if (other_bytes > 0) {
+        if (!have_link_rate) return false;
+        other_part_ms = other_bytes / rate;
+      }
+      if (!std::isfinite(cold_part_ms) || cold_part_ms < 0.0 || !std::isfinite(other_part_ms) ||
+          other_part_ms < 0.0)
+        return false;
+      round_ms = cold_part_ms + other_part_ms;
     } else {
-      round_ms = (link.cold_cost * cold + other_bytes) / rate;
+      const double link_bytes = link.cold_cost * cold + other_bytes;
+      if (!std::isfinite(link_bytes) || link_bytes < 0.0) return false;
+      if (link_bytes > 0) {
+        if (!have_link_rate) return false;
+        round_ms = link_bytes / rate;
+      }
     }
     // Stage 3 traffic hook shares one pricing path with the decode pricers:
     // per-round additional traffic adds its own time on top of the floor.
     const AdditionalTraffic add = candidate_decode_round_additional_traffic(quote, v, rows, rate);
     if (!add.ok) return false;
+    if (add.bytes > 0 && !have_link_rate) return false;
+    if (!std::isfinite(add.bytes) || add.bytes < 0 || !std::isfinite(add.time_ms) || add.time_ms < 0) return false;
     round_ms += add.time_ms;
     if (!std::isfinite(round_ms) || round_ms < 0.0 || round_ms > 1000.0 * tpr / target_tok_s + 1e-9) return false;
   }
@@ -399,9 +424,9 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
     for (const auto& q : needed.candidates) reject(q.candidate_id, q.epoch, "workload token span exceeds workload.ctx");
     return {};
   }
-  if (!std::isfinite(measured.link.bytes_per_ms) || !(measured.link.bytes_per_ms > 0)) {
+  if (!std::isfinite(measured.link.bytes_per_ms) || measured.link.bytes_per_ms < 0) {
     for (const auto& q : needed.candidates)
-      reject(q.candidate_id, q.epoch, "no measured link rate: link bytes_per_ms is missing or not positive");
+      reject(q.candidate_id, q.epoch, "invalid measured link rate: link bytes_per_ms is non-finite or negative");
     return {};
   }
   if (!std::isfinite(measured.link.cold_cost) || measured.link.cold_cost < 0 ||
@@ -436,16 +461,16 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
   // Request-mix validation. Unknown stays unknown: any missing or non-finite
   // mix input refuses every candidate, never defaulted. At most one share
   // may carry is_chat; the speed baseline compares against that share alone.
-  if (workload.request_mix.enabled) {
-    if (workload.request_mix.shares.empty()) {
+  if (workload.request_mix.has_value()) {
+    if (workload.request_mix->shares.empty()) {
       for (const auto& q : needed.candidates)
-        reject(q.candidate_id, q.epoch, "request_mix enabled but no shares quoted: unknown, never defaulted");
+        reject(q.candidate_id, q.epoch, "request_mix present but empty: unknown, never defaulted");
       return {};
     }
     int chat_count = 0;
     double total_weight = 0;
-    for (size_t si = 0; si < workload.request_mix.shares.size(); ++si) {
-      const auto& s = workload.request_mix.shares[si];
+    for (size_t si = 0; si < workload.request_mix->shares.size(); ++si) {
+      const auto& s = workload.request_mix->shares[si];
       if (s.is_chat) ++chat_count;
       if (s.prompt_start < 0 || s.prompt_rows < 0 || s.decode_tokens < 0) {
         for (const auto& q : needed.candidates)
@@ -463,7 +488,7 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
           reject(q.candidate_id, q.epoch, "request_mix share weight is missing, non-finite, or not positive");
         return {};
       }
-      if (!std::isfinite(s.target_tok_s) || s.target_tok_s < 0) {
+      if (!std::isfinite(s.min_tokens_per_second) || s.min_tokens_per_second < 0) {
         for (const auto& q : needed.candidates)
           reject(q.candidate_id, q.epoch, "request_mix share has invalid decode bound");
         return {};
@@ -531,9 +556,9 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
         reject(q.candidate_id, q.epoch, "speed baseline has neither decode nor first-token bound");
       return {};
     }
-    if (workload.request_mix.enabled) {
+    if (workload.request_mix.has_value()) {
       int chat_count = 0;
-      for (const auto& s : workload.request_mix.shares)
+      for (const auto& s : workload.request_mix->shares)
         if (s.is_chat) ++chat_count;
       if (chat_count != 1) {
         for (const auto& q : needed.candidates)
@@ -555,20 +580,11 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
   };
   const bool any_quotes = any_scoped_quotes();
   const double rate = measured.link.bytes_per_ms;
+  const bool have_link_rate = std::isfinite(rate) && rate > 0.0;
   const int reused = workload.prompt_start;
   const int begin = reused + workload.prompt_rows;
   const int end = int(span_end64);
   const uint64_t free_vram = needed.free_vram;
-  // No shared traffic shape across varying gpu_layers: when the batch mixes
-  // gpu_layers, per-candidate transfer must come from matched wall timing or
-  // a per-candidate quote, never from the shared JointShape.
-  bool batch_varies_gpu_layers = false;
-  for (size_t bi = 1; bi < needed.candidates.size(); ++bi) {
-    if (needed.candidates[bi].gpu_layers != needed.candidates.front().gpu_layers) {
-      batch_varies_gpu_layers = true;
-      break;
-    }
-  }
   auto workspace_bytes_for = [&](int rows, uint64_t* out_bytes) -> bool {
     for (const auto& w : needed.workspace)
       if (w.rows_per_pass == rows) {
@@ -632,39 +648,6 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
         out.link_bytes = link_bytes;
         return out;
       }
-      // No shared traffic shape across varying gpu_layers: a non-wall pass
-      // must come from matched wall timing or a per-candidate quote, never
-      // from the shared JointShape.
-      if (batch_varies_gpu_layers) {
-        out.refuse_reason =
-            "no candidate-scoped transfer traffic for varying gpu_layers (need matched wall_end_to_end timing or "
-            "per-candidate traffic quote)";
-        out.partial_link_ms = partial;
-        out.link_bytes = link_bytes;
-        return out;
-      }
-      // Unquoted host offload or host KV has no traffic shape: never guess.
-      if ((quote.host_pinned_bytes > 0 || quote.host_pageable_bytes > 0) && needed.shape.experts == 0) {
-        out.refuse_reason =
-            "candidate has host-offloaded weights without scoped transfer traffic or matched wall_end_to_end timing";
-        out.partial_link_ms = partial;
-        out.link_bytes = link_bytes;
-        return out;
-      }
-      if ((quote.session.host_pinned_bytes > 0 || quote.session.host_pageable_bytes > 0) &&
-          needed.shape.kv_bytes == 0 && needed.shape.copy_bytes == 0 &&
-          quote.qsa_round_bytes.value_or(0) == 0 && quote.qsa_prompt_bytes.value_or(0) == 0) {
-        out.refuse_reason = "candidate has host session KV without KV traffic shape";
-        out.partial_link_ms = partial;
-        out.link_bytes = link_bytes;
-        return out;
-      }
-      if (quote.hosted_copies > 0 && needed.shape.copy_bytes == 0) {
-        out.refuse_reason = "candidate has hosted copies without copy_bytes in shape";
-        out.partial_link_ms = partial;
-        out.link_bytes = link_bytes;
-        return out;
-      }
       const auto measured_cold = measured_cold_bytes(needed.shape, tail, p.experts);
       if (!measured_cold) {
         out.refuse_reason = "no measured cold-expert routing traffic for pass rows: link bytes unknown, never guessed";
@@ -696,15 +679,39 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
       } else {
         pass_cold_bytes = *measured_cold;
       }
+      const AdditionalTraffic add = candidate_pass_additional_traffic(quote, at, tail, rate);
+      if (!add.ok) {
+        out.refuse_reason = add.refuse_reason;
+        out.partial_link_ms = partial;
+        out.link_bytes = link_bytes;
+        return out;
+      }
       double pass_link = 0;
       double pass_link_ms = 0;
       if (path == ColdExpertPath::gpu_reads_ram) {
-        pass_link = pass_cold_bytes + other_per_pass;
-        if (!std::isfinite(pass_link) || pass_link < 0) {
+        const double link_bytes_needed = pass_cold_bytes + other_per_pass + add.bytes;
+        if (!std::isfinite(link_bytes_needed) || link_bytes_needed < 0 ||
+            !std::isfinite(add.bytes) || add.bytes < 0 || !std::isfinite(add.time_ms) || add.time_ms < 0) {
           link_valid = false;
           break;
         }
-        pass_link_ms = pass_link / rate;
+        if (link_bytes_needed > 0 && !have_link_rate) {
+          out.refuse_reason = "no measured link rate: link bytes_per_ms is missing or not positive";
+          out.partial_link_ms = partial;
+          out.link_bytes = link_bytes;
+          return out;
+        }
+        pass_link = link_bytes_needed;
+        double link_part_ms = 0;
+        const double base_link_bytes = pass_cold_bytes + other_per_pass;
+        if (base_link_bytes > 0) {
+          link_part_ms = base_link_bytes / rate;
+        }
+        if (!std::isfinite(pass_link) || pass_link < 0 || !std::isfinite(link_part_ms) || link_part_ms < 0) {
+          link_valid = false;
+          break;
+        }
+        pass_link_ms = link_part_ms + add.time_ms;
       } else {
         if (!cpu_rate.has_value() || !std::isfinite(*cpu_rate) || !(*cpu_rate > 0)) {
           out.refuse_reason =
@@ -714,18 +721,34 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
           out.link_bytes = link_bytes;
           return out;
         }
-        pass_link = other_per_pass;
-        pass_link_ms = pass_cold_bytes / *cpu_rate + other_per_pass / rate;
+        const double link_bytes_needed = other_per_pass + add.bytes;
+        if (!std::isfinite(link_bytes_needed) || link_bytes_needed < 0 ||
+            !std::isfinite(add.bytes) || add.bytes < 0 || !std::isfinite(add.time_ms) || add.time_ms < 0) {
+          link_valid = false;
+          break;
+        }
+        if (link_bytes_needed > 0 && !have_link_rate) {
+          out.refuse_reason = "no measured link rate: link bytes_per_ms is missing or not positive";
+          out.partial_link_ms = partial;
+          out.link_bytes = link_bytes;
+          return out;
+        }
+        pass_link = link_bytes_needed;
+        double cold_part_ms = 0;
+        if (pass_cold_bytes > 0) {
+          cold_part_ms = pass_cold_bytes / *cpu_rate;
+        }
+        double other_part_ms = 0;
+        if (other_per_pass > 0) {
+          other_part_ms = other_per_pass / rate;
+        }
+        if (!std::isfinite(pass_link) || pass_link < 0 || !std::isfinite(cold_part_ms) || cold_part_ms < 0 ||
+            !std::isfinite(other_part_ms) || other_part_ms < 0) {
+          link_valid = false;
+          break;
+        }
+        pass_link_ms = cold_part_ms + other_part_ms + add.time_ms;
       }
-      const AdditionalTraffic add = candidate_pass_additional_traffic(quote, at, tail, rate);
-      if (!add.ok) {
-        out.refuse_reason = add.refuse_reason;
-        out.partial_link_ms = partial;
-        out.link_bytes = link_bytes;
-        return out;
-      }
-      pass_link += add.bytes;
-      pass_link_ms += add.time_ms;
       if (!std::isfinite(pass_link) || pass_link < 0 || !std::isfinite(pass_link_ms) || pass_link_ms < 0) {
         link_valid = false;
         break;
@@ -863,13 +886,24 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
       other_mean /= 8.0;
       if (!std::isfinite(other_mean) || other_mean < 0) return fail("non-finite or negative decode cost term");
     }
-    const double other_time = rounds * other_mean / rate;
+    // Link rate only where transfer actually prices: zero link bytes cost
+    // zero ms without a rate; nonzero bytes refuse without have_link_rate.
+    double other_time = 0.0;
+    if (other_mean > 0) {
+      if (!have_link_rate) return fail("no measured link rate: link bytes_per_ms is missing or not positive");
+      other_time = rounds * other_mean / rate;
+    }
     const double cold_total = rounds * *measured_cold;
     if (!std::isfinite(other_time) || other_time < 0 || !std::isfinite(cold_total) || cold_total < 0)
       return fail("non-finite or negative decode cost term");
     double cold_time = 0.0;
     if (dpath == ColdExpertPath::gpu_reads_ram) {
-      cold_time = measured.link.cold_cost * cold_total / rate;
+      const double cold_bytes = measured.link.cold_cost * cold_total;
+      if (!std::isfinite(cold_bytes) || cold_bytes < 0) return fail("non-finite or negative decode cost term");
+      if (cold_bytes > 0) {
+        if (!have_link_rate) return fail("no measured link rate: link bytes_per_ms is missing or not positive");
+        cold_time = cold_bytes / rate;
+      }
     } else if (dpath == ColdExpertPath::cpu) {
       // Cpu decode needs its explicit rate whenever decode runs, even with
       // zero measured cold: wall-timed prefill without decode is the only
@@ -891,6 +925,10 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
     for (int at = s_begin; at < s_end; at += round_step) {
       const AdditionalTraffic add = candidate_decode_round_additional_traffic(quote, at, s_rows, rate);
       if (!add.ok) return fail(add.refuse_reason);
+      if (add.bytes > 0 && !have_link_rate)
+        return fail("no measured link rate: link bytes_per_ms is missing or not positive");
+      if (!std::isfinite(add.bytes) || add.bytes < 0 || !std::isfinite(add.time_ms) || add.time_ms < 0)
+        return fail("non-finite or negative decode cost term");
       total += add.time_ms;
       if (!std::isfinite(total) || total < 0) return fail("non-finite or negative decode cost term");
     }
@@ -1076,43 +1114,26 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
           std::isfinite(*workload.cpu_cold_expert_bytes_per_ms) && *workload.cpu_cold_expert_bytes_per_ms > 0)
         cpu_rate = *workload.cpu_cold_expert_bytes_per_ms;
     }
-    // No shared traffic shape across varying gpu_layers, and no unquoted
-    // host offload or host KV without its own traffic shape. Decode always
-    // needs its own traffic (no wall pricing for decode), so a varying batch
-    // with any decode refuses; wall-covered prefill without decode still ranks.
+    // Hosted-copy scan in decode needs its traffic shape: if decode actually
+    // scans hosted copies (reaches past the KV strata), copy_bytes must be
+    // present. Explicit zero traffic terms are accepted elsewhere; missing
+    // required terms refuse only this candidate.
     {
-      bool need_decode = workload.decode_tokens > 0;
-      if (!need_decode && workload.request_mix.enabled) {
-        for (const auto& s : workload.request_mix.shares) {
-          if (s.decode_tokens > 0) {
-            need_decode = true;
+      bool decode_scans_hosted = false;
+      if (workload.decode_tokens > 0 && end > q.kv_full_precision_rows) {
+        decode_scans_hosted = true;
+      } else if (workload.request_mix.has_value()) {
+        for (const auto& s : workload.request_mix->shares) {
+          if (s.decode_tokens > 0 &&
+              (s.prompt_start + s.prompt_rows + s.decode_tokens) > q.kv_full_precision_rows) {
+            decode_scans_hosted = true;
             break;
           }
         }
       }
-      if (batch_varies_gpu_layers && need_decode) {
-        reject(id, epoch,
-               "no candidate-scoped transfer traffic for varying gpu_layers (need matched wall_end_to_end timing or "
-               "per-candidate traffic quote)");
+      if (decode_scans_hosted && q.hosted_copies > 0 && needed.shape.copy_bytes == 0) {
+        reject(id, epoch, "candidate has hosted copies without copy_bytes in shape");
         continue;
-      }
-      if (need_decode) {
-        if ((q.host_pinned_bytes > 0 || q.host_pageable_bytes > 0) && needed.shape.experts == 0) {
-          reject(id, epoch,
-                 "candidate has host-offloaded weights without scoped transfer traffic or matched wall_end_to_end "
-                 "timing");
-          continue;
-        }
-        if ((q.session.host_pinned_bytes > 0 || q.session.host_pageable_bytes > 0) &&
-            needed.shape.kv_bytes == 0 && needed.shape.copy_bytes == 0 &&
-            q.qsa_round_bytes.value_or(0) == 0 && q.qsa_prompt_bytes.value_or(0) == 0) {
-          reject(id, epoch, "candidate has host session KV without KV traffic shape");
-          continue;
-        }
-        if (q.hosted_copies > 0 && needed.shape.copy_bytes == 0) {
-          reject(id, epoch, "candidate has hosted copies without copy_bytes in shape");
-          continue;
-        }
       }
     }
     // Cold-path aware decode floor, per slice with order and path fixed.
@@ -1206,14 +1227,14 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
     double chat_decode_ms = 0;
     int chat_decode_tokens = 0;
     bool have_chat = false;
-    if (workload.request_mix.enabled) {
+    if (workload.request_mix.has_value()) {
       double total_weight = 0;
-      for (const auto& s : workload.request_mix.shares) total_weight += s.weight;
+      for (const auto& s : workload.request_mix->shares) total_weight += s.weight;
       double w_prefill = 0, w_decode = 0, w_link = 0, w_partial = 0;
       bool w_covered = true, w_wrong = false;
       bool scenario_failed = false;
-      for (size_t si = 0; si < workload.request_mix.shares.size(); ++si) {
-        const auto& s = workload.request_mix.shares[si];
+      for (size_t si = 0; si < workload.request_mix->shares.size(); ++si) {
+        const auto& s = workload.request_mix->shares[si];
         double s_tpr = 1.0;
         int s_rows = 1;
         if (s.decode_tokens > 0 && !s.plain_decode) {
@@ -1233,7 +1254,7 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
         tmp.plain_decode = s.plain_decode;
         tmp.decode_rows = s.decode_rows;
         tmp.tokens_per_round = s.tokens_per_round;
-        tmp.target_tok_s = s.target_tok_s;
+        tmp.target_tok_s = s.min_tokens_per_second;
         if (!decode_bound_holds(needed.shape, p, tmp, measured.link, rate, s_tpr, s_rows, q.cold_path,
                                 cpu_rate, q)) {
           char reason[256];
@@ -1293,13 +1314,13 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
         continue;
       }
     }
-    out.decode_ms = workload.request_mix.enabled ? final_decode_ms : decode_ms;
+    out.decode_ms = workload.request_mix.has_value() ? final_decode_ms : decode_ms;
     out.switch_ms = switch_ms;
-    out.link_bytes = workload.request_mix.enabled ? final_link_bytes : link_bytes;
-    out.partial_link_ms = workload.request_mix.enabled ? final_partial_link_ms : partial_link_ms;
-    out.covered = workload.request_mix.enabled ? final_covered : covered;
+    out.link_bytes = workload.request_mix.has_value() ? final_link_bytes : link_bytes;
+    out.partial_link_ms = workload.request_mix.has_value() ? final_partial_link_ms : partial_link_ms;
+    out.covered = workload.request_mix.has_value() ? final_covered : covered;
     out.compute_quoted = compute_quoted;
-    out.timing_looks_wrong = workload.request_mix.enabled ? final_timing_wrong : timing_looks_wrong;
+    out.timing_looks_wrong = workload.request_mix.has_value() ? final_timing_wrong : timing_looks_wrong;
     // Borrow candidates never reach here: refused whole above, never priced
     // and never executed.
     // Owner speed bars against the explicit baseline, enforced on the SAME
@@ -1315,7 +1336,7 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
       if (b.baseline_decode_ms.has_value()) {
         double chat_decode_to_check = 0;
         bool have_chat_decode = false;
-        if (!workload.request_mix.enabled) {
+        if (!workload.request_mix.has_value()) {
           if (workload.decode_tokens <= 0) {
             reject(id, epoch, "speed baseline has baseline_decode_ms but workload has no chat decode tokens");
             continue;
@@ -1345,7 +1366,7 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
       }
       if (b.baseline_first_token_ms.has_value()) {
         double chat_first_token_to_check = 0;
-        if (!workload.request_mix.enabled) {
+        if (!workload.request_mix.has_value()) {
           chat_first_token_to_check = priced_prefill_ms + switch_ms;
         } else {
           chat_first_token_to_check = chat_prefill_ms + switch_ms;
@@ -1366,13 +1387,13 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
       reject(id, epoch, "unpriced prefill: missing compute evidence with no exact total");
       continue;
     }
-    if (workload.request_mix.enabled && (!std::isfinite(final_prefill_ms) || final_prefill_ms < 0)) {
+    if (workload.request_mix.has_value() && (!std::isfinite(final_prefill_ms) || final_prefill_ms < 0)) {
       reject(id, epoch, "non-finite weighted request_mix prefill");
       continue;
     }
-    out.prefill_ms = workload.request_mix.enabled ? final_prefill_ms : priced_prefill_ms;
+    out.prefill_ms = workload.request_mix.has_value() ? final_prefill_ms : priced_prefill_ms;
     out.whole_ms =
-        (workload.request_mix.enabled ? final_prefill_ms : priced_prefill_ms) + switch_ms + out.decode_ms;
+        (workload.request_mix.has_value() ? final_prefill_ms : priced_prefill_ms) + switch_ms + out.decode_ms;
     if (!(*out.whole_ms >= 0) || !std::isfinite(*out.whole_ms)) {
       reject(id, epoch, "non-finite whole_ms: decode, switch, or prefill");
       continue;

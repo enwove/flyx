@@ -1231,15 +1231,16 @@ bool Engine::plan_boundary(Session& s, const GenerateRequest& req, int reused, s
       if (rooms.pageable == UINT64_MAX) return std::nullopt;
       return rooms.pageable;
     };
-    if (prefill_chunk_ > 0 && new_planner_shadow_layers_ >= 0 && new_planner_shadow_experts_ >= 0) {
+    if (prefill_chunk_ > 0 && shadow_snapshot_.valid && shadow_snapshot_.gpu_layers >= 0 &&
+        shadow_snapshot_.gpu_experts_per_layer >= 0) {
       const plan::SessionPlan cur_plan = s.plan();
       plan::InterimQuoteRequest normal_req;
       normal_req.layout = cur_plan.layout;
-      normal_req.gpu_layers = new_planner_shadow_layers_;
-      normal_req.gpu_experts_per_layer = shadow_experts >= 0 ? shadow_experts : new_planner_shadow_experts_;
+      normal_req.gpu_layers = shadow_snapshot_.gpu_layers;
+      normal_req.gpu_experts_per_layer = shadow_snapshot_.gpu_experts_per_layer;
       normal_req.rows_per_pass = prefill_chunk_;
-      normal_req.order = new_planner_shadow_order_;
-      normal_req.cold_path = new_planner_shadow_cold_path_;
+      normal_req.order = shadow_snapshot_.order;
+      normal_req.cold_path = shadow_snapshot_.cold_path;
       normal_req.kv_full_precision_rows =
           (have_seq && live_seq.strata_from >= 0) ? live_seq.strata_from : cur_plan.layout.strata_from;
       // P6 quotes ONLY the normal width: never a borrowed width.
@@ -1259,6 +1260,8 @@ bool Engine::plan_boundary(Session& s, const GenerateRequest& req, int reused, s
         plan::StartupMeasurements shadow_measured;
         shadow_measured.link = shadow_link;
         // Real load-attempt wall timing with its OWN identities, never relabeled.
+        // Filtered to the snap generation: only wall timings whose generation
+        // matches the snapshot bind; stale generations never price.
         for (const auto& sw : new_planner_wall_quotes_) {
           if (sw.load_attempt_id != new_planner_load_attempt_) continue;
           plan::StartupMeasurements::Quote wq;
@@ -1271,8 +1274,7 @@ bool Engine::plan_boundary(Session& s, const GenerateRequest& req, int reused, s
           wq.overlap_evidenced = false;
           shadow_measured.quotes.push_back(wq);
         }
-        if (shadow_measured.link.bytes_per_ms > 0) {
-          plan::CandidateWorkload shadow_workload;
+        plan::CandidateWorkload shadow_workload;
           shadow_workload.ctx = cur_plan.layout.max_ctx;
           shadow_workload.prompt_start = reused;
           shadow_workload.prompt_rows = std::max(0, static_cast<int>(req.prompt.size()) - reused);
@@ -1330,11 +1332,8 @@ bool Engine::plan_boundary(Session& s, const GenerateRequest& req, int reused, s
             log::info("flyx: request-boundary new planner shadow: unavailable (no decode geometry)");
           }
         } else if (opt_.verbose) {
-          log::info("flyx: request-boundary new planner shadow: unavailable (no measured link rate)");
+          log::info("flyx: request-boundary new planner shadow: no quote (%s)", shadow_reason.c_str());
         }
-      } else if (opt_.verbose) {
-        log::info("flyx: request-boundary new planner shadow: no quote (%s)", shadow_reason.c_str());
-      }
     } else if (opt_.verbose) {
       log::info("flyx: request-boundary new planner shadow: unavailable (unresolved load placement)");
     }
@@ -1342,6 +1341,11 @@ bool Engine::plan_boundary(Session& s, const GenerateRequest& req, int reused, s
   // The backend route query can wait for an expert residency move by another generation.
   if (generations() != 1) return *note = "kept: other generations run", false;
   plan_refresh_routes();  // the profile the placement ranks by now: the decode rounds' cold routes at every split
+  if (plan::use_new_planner()) {
+    // Request-boundary residency change invalidates bound wall timings.
+    ++shadow_generation_;
+    if (plan_shadow_) plan_shadow_->bump_shadow_generation();
+  }
   const plan::SessionPlan current = s.plan();
   PlanQuery q;
   q.prompt = static_cast<int>(req.prompt.size());
@@ -2185,6 +2189,10 @@ bool Engine::begin_prefill_loan_locked(Session& s, int from, int to, std::string
                       double(loan_.lend_bytes) / 1e9);
         *note = buf;
       }
+      if (plan::use_new_planner()) {
+        ++shadow_generation_;
+        if (plan_shadow_) plan_shadow_->bump_shadow_generation();
+      }
       return true;
     }
     if (wide) api_->plan_free(wide);
@@ -2354,6 +2362,10 @@ void Engine::end_prefill_loan(Session& s, bool inside_request) {
   loan_.yield_requested.store(false, std::memory_order_release);
   loan_.active.store(false, std::memory_order_release);
   loan_.owner.store(nullptr, std::memory_order_release);
+  if (plan::use_new_planner()) {
+    ++shadow_generation_;
+    if (plan_shadow_) plan_shadow_->bump_shadow_generation();
+  }
 }
 
 void Engine::settle_loan_return() {
@@ -2370,6 +2382,10 @@ void Engine::settle_loan_return() {
               back.ms);
   loan_.base_experts = -1;
   loan_.current_experts = -1;
+  if (plan::use_new_planner()) {
+    ++shadow_generation_;
+    if (plan_shadow_) plan_shadow_->bump_shadow_generation();
+  }
 }
 
 void Engine::note_page_price(int from, int to, double ms) {

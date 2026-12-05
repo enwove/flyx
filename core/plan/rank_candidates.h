@@ -172,12 +172,13 @@ struct CandidateWorkload {
   std::optional<double> tokens_per_round;
   double target_tok_s = 0;
 
-  // Named multi-scenario workload mix. Default off. When enabled, prices
-  // explicit weighted scenarios (for example a chat share and a long share)
-  // using measured timing evidence for every scenario's executed passes. Any
-  // scenario missing timing evidence refuses the candidate. Never fabricated.
-  // Exactly one share may carry is_chat = true; that share alone is the chat
-  // workload the speed baseline compares against.
+  // Named multi-scenario workload mix. Absent prices the direct workload.
+  // Present prices explicit weighted shares (for example a chat share and a
+  // long share) using measured timing evidence for every share's executed
+  // passes. Any share missing timing evidence refuses the candidate. Never
+  // fabricated. Exactly one share may carry is_chat = true; that share alone
+  // is the chat workload the speed baseline compares against. Present but
+  // empty refuses every candidate.
   struct RequestShare {
     int prompt_start = 0;
     int prompt_rows = 0;
@@ -185,15 +186,14 @@ struct CandidateWorkload {
     bool plain_decode = false;
     std::optional<int> decode_rows;
     std::optional<double> tokens_per_round;
-    double target_tok_s = 0;
+    double min_tokens_per_second = 0;
     double weight = 0;
     bool is_chat = false;
   };
   struct RequestMix {
-    bool enabled = false;
     std::vector<RequestShare> shares;
   };
-  RequestMix request_mix;
+  std::optional<RequestMix> request_mix;
 
   // Owner speed baseline. When present, enforced against the same chat
   // workload: chat decode at most 1 percent worse and the full first-token

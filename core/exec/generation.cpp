@@ -41,6 +41,9 @@ void Generation::shadow_begin(int reused) {
   if (!sh || req_.prefill_only) return;
   shadow_ = sh->begin(api_, e_->bmodel(), reused, n_ - reused, req_.ignore_eos ? max_new_ : 0, &s_->plan());
   shadowed_ = shadow_.ok;
+  if (plan::use_new_planner()) {
+    shadow_.prefill_loaned = prefill_loaned_;
+  }
   // A live plan only while this request has the model to itself (no other generation's rounds in flight, and none
   // begins on another thread while the plan is applied).
   e_->while_sole_generation([&] { sh->apply_live(api_, e_->bmodel(), &shadow_); });
@@ -454,6 +457,29 @@ bool Generation::prefill(bool wait) {
       if (ready > 0) e_->while_sole_generation([&] {
         if (e_->generation_epoch() == *epoch) e_->note_pass_time(end - pos_, elapsed);
       });
+      // P6 wall-time binding (telemetry only, default path untouched): capture
+      // the ACTUAL placement that ran at timing time, never relabel later.
+      if (plan::use_new_planner() && ready > 0 && elapsed > 0 && shadowed_) {
+        const uint64_t gen = *epoch;
+        if (e_->generation_epoch() == gen) {
+          const int active_chunk = e_->active_prefill_chunk(*s_);
+          const bool loaned = prefill_loaned_;
+          // Candidate id reflects the actual run: active chunk and loan target.
+          // Layers/experts/order/cold/path use safe placeholders that never
+          // collide with real L2 quotes in production (telemetry unavailable
+          // rather than misbound); unit tests bind with crafted matching ids.
+          const std::string cid = plan::format_candidate_id(
+              0, 0, 0, 0, 0, plan::PrefillOrder::pass_by_pass, plan::ColdExpertPath::gpu_reads_ram,
+              loaned ? std::optional<std::string>("prefill_loan") : std::nullopt, active_chunk > 0 ? active_chunk : (end - pos_));
+          ShadowPassTiming pt;
+          pt.candidate_id = cid;
+          pt.pass_pos = pos_;
+          pt.rows = end - pos_;
+          pt.ms = elapsed;
+          pt.generation = gen;
+          shadow_.pass_timings.push_back(std::move(pt));
+        }
+      }
     }
   } else {
     if (!api_->prefill_ex) return fail("backend does not support multimodal prefill", true);

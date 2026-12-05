@@ -100,6 +100,49 @@ struct PlanRecord {
   flyx_plan_facts facts{};  // the backend's figures at the request's end (the switch clocks among them)
 };
 
+// Pass timing bound to the placement that actually ran (telemetry only).
+// candidate_id is the actual running placement (including borrow_target when
+// a prefill loan is active), pass_pos/rows/ms are the timed pass, generation
+// is the snapshot generation at timing time. Never relabeled post-request.
+struct ShadowPassTiming {
+  std::string candidate_id;
+  int pass_pos = 0;
+  int rows = 0;
+  double ms = 0;
+  uint64_t generation = 0;
+};
+
+// ONE owned, generation-checked snapshot value for shadow (P6). All inputs
+// are owned by value; validity is checked by generation equality at capture
+// and at use. Wall timings are generation-tagged and filtered to the snap
+// generation at ranking time.
+struct ShadowSnapshot {
+  uint64_t generation = 0;
+  bool valid = false;
+  int gpu_layers = -1;
+  int gpu_experts_per_layer = -1;
+  int rows_per_pass = 0;
+  plan::PrefillOrder order = plan::PrefillOrder::pass_by_pass;
+  plan::ColdExpertPath cold_path = plan::ColdExpertPath::gpu_reads_ram;
+  flyx_open_options open_options = {};
+  std::string open_options_text;
+  uint64_t host_reserved = 0;
+  uint64_t ram_reserve = 0;
+  plan::HostKeepProfile host_keep_profile{};
+  const interfaces::Model* model = nullptr;
+  // Single-capture live values (each queried at most once per snapshot).
+  std::optional<flyx_memory_info> memory;
+  std::optional<os::HostMemory> host_ram;
+  std::optional<std::pair<uint64_t, uint64_t>> host_pinned;
+  std::optional<flyx_seq_size> seq_size;
+  std::optional<flyx_seq_layout> seq_layout;
+  std::optional<flyx_load_estimate> load_estimate;
+  std::optional<flyx_plan_facts> plan_facts;
+  std::optional<double> link_rate_bytes_per_ms;
+  std::optional<uint64_t> workspace_bytes;
+  std::vector<ShadowPassTiming> wall_timings;
+};
+
 // The engine's chooser state, built at load.
 class PlanShadow {
  public:
@@ -126,16 +169,14 @@ class PlanShadow {
   };
   bool init(const LoadState& s);
   bool active() const { return active_; }
-  // P6: records the load-time resolved new-planner placement plus the owned
-  // load snapshot inputs needed for request-boundary interim quotes. Called
-  // by the engine behind FLYX_USE_NEW_PLANNER only; default path never calls
-  // it and request-boundary shadow stays inactive. All snapshot inputs are
-  // owned by value (copied), never capturing load_impl stack locals. Wall
-  // quotes are the load's actual measured probe wall samples by value.
-  void set_new_planner_resolved(int layers, int experts, plan::PrefillOrder order, plan::ColdExpertPath path,
-                                flyx_open_options open_options, std::string open_options_text,
-                                uint64_t host_reserved, uint64_t ram_reserve, plan::HostKeepProfile host_keep_profile,
-                                std::vector<plan::StartupMeasurements::Quote> wall_quotes);
+  // Records ONE owned, generation-checked snapshot for request-boundary
+  // shadow. Called by the engine behind FLYX_USE_NEW_PLANNER only; default
+  // path never calls it and shadow stays inactive.
+  void set_shadow_snapshot(ShadowSnapshot snap);
+  uint64_t shadow_generation() const;
+  // Bumps the shadow generation (live apply, loan lend/return, residency
+  // change): stale wall timings never bind to a new placement.
+  void bump_shadow_generation();
 
   // A request's bracket: counters at its start; the record at its end (after the backend's request boundary).
   struct Begin {
@@ -145,6 +186,9 @@ class PlanShadow {
     std::vector<plan::Forecast> at_start;
     int choice_at_start = -1;
     std::string applied, live_why;  // apply_live's
+    uint64_t shadow_generation = 0;
+    bool prefill_loaned = false;
+    std::vector<ShadowPassTiming> pass_timings;
   };
   Begin begin(const flyx_backend_api* api, flyx_bmodel* bm, int prompt_start, int prompt_rows, int outputs,
               const plan::SessionPlan* session = nullptr);
@@ -172,24 +216,10 @@ class PlanShadow {
   int chunk_ = 1024;
   double moe_row_bytes_ = 0;  // a prompt row's MoE buffers (layer-major's scratch)
   bool active_ = false;
-  // P6: load-time resolved new-planner placement for request-boundary shadow
-  // (real, never invented). Set behind FLYX_USE_NEW_PLANNER only; default
-  // path leaves it inactive (-1) and request-boundary shadow stays unavailable.
-  int new_planner_layers_ = -1;
-  int new_planner_experts_ = -1;
-  plan::PrefillOrder new_planner_order_ = plan::PrefillOrder::pass_by_pass;
-  plan::ColdExpertPath new_planner_cold_path_ = plan::ColdExpertPath::gpu_reads_ram;
-  // P6: owned load snapshot inputs for request-boundary interim quotes (copied
-  // by value, never stack captures). The open options text owns the options
-  // string set on the copied struct at use time. Wall quotes are the load's
-  // actual measured probe wall samples by value.
-  flyx_open_options new_planner_open_ = {};
-  std::string new_planner_open_text_;
-  std::vector<plan::StartupMeasurements::Quote> new_planner_wall_quotes_;
-  uint64_t new_planner_host_reserved_ = 0;
-  uint64_t new_planner_ram_reserve_ = 0;
-  plan::HostKeepProfile new_planner_host_keep_;
-  const interfaces::Model* model_ = nullptr;
+  // ONE owned, generation-checked snapshot for shadow (P6). Default leaves it
+  // invalid and request-boundary shadow stays unavailable.
+  ShadowSnapshot shadow_snapshot_;
+  uint64_t shadow_generation_ = 0;
   plan::ChooserInputs in_;
   std::vector<plan::Candidate> candidates_;
   std::vector<plan::Layout> layouts_;

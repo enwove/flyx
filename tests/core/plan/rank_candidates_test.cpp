@@ -1503,9 +1503,9 @@ int main() {
     }
   }
 
-  {  // Mixed placements rank together: differing gpu_layers or KV layouts
-    // compare on the same objective with distinct lossless ids. The decode
-    // floor stays per slice per candidate.
+  {  // No batch-wide refusal: each candidate ranks on its own traffic.
+    // Two placements (differing gpu_layers, differing KV) that rank alone
+    // also rank together in the same order, with and without decode.
     auto make_two_scope = [] {
       plan::MemoryNeeded need;
       need.epoch = 0;
@@ -1534,47 +1534,239 @@ int main() {
       need.candidates = {a, b};
       return need;
     };
-    plan::StartupMeasurements m;
-    m.link.bytes_per_ms = 16e6;
-    m.link.shrink.bytes_per_ms = 16e6;
-    m.link.grow.bytes_per_ms = 16e6;
-    // Wall-matched passes need no shared shape: varying gpu_layers ranks.
-    quote(m, 256, 10.0, Kind::wall_end_to_end, false, "", "L1/E8/D0/H0/S0/R256", 0);
-    quote(m, 256, 10.0, Kind::wall_end_to_end, false, "", "L2/E8/D0/H0/S0/R256", 0);
-    plan::ChosenCandidate cur;
-    {
-      plan::CandidateWorkload w;
-      w.ctx = 1024;
-      w.prompt_rows = 256;
-      w.decode_tokens = 0;
-      const auto ranked = plan::rank_candidates(make_two_scope(), m, w, cur, nullptr);
-      check(ranked.size() == 2, "mixed gpu_layers with wall timing ranks on the same objective");
-      if (ranked.size() == 2)
-        check(ranked[0].candidate_id < ranked[1].candidate_id,
-              "equal costs across scopes tie-break by stable candidate_id");
+    auto make_two_kv = [] {
+      plan::MemoryNeeded need;
+      need.epoch = 0;
+      need.free_vram = 32ull << 30;
+      need.pinned_host_budget = 16ull << 30;
+      need.pageable_host_budget = 16ull << 30;
+      need.shape = small_shape();
+      need.shape.kv_bytes = 1000000;
+      need.workspace = {{256, 0}};
+      plan::MemoryNeeded::CandidateQuote a, b;
+      a.candidate_id = plan::format_candidate_id(1, 0, 0, 512, 0, plan::PrefillOrder::pass_by_pass,
+                                                 plan::ColdExpertPath::gpu_reads_ram, std::nullopt, 256);
+      a.epoch = 0;
+      a.rows_per_pass = 256;
+      a.max_ctx = 4096;
+      a.download_bytes = 0;
+      a.upload_bytes = 0;
+      a.device_positions = 0;
+      a.hosted_copies = 0;
+      a.kv_full_precision_rows = 512;
+      a.gpu_layers = 1;
+      a.gpu_experts_per_layer = 0;
+      b = a;
+      b.candidate_id = plan::format_candidate_id(1, 0, 2048, 512, 0, plan::PrefillOrder::pass_by_pass,
+                                                 plan::ColdExpertPath::gpu_reads_ram, std::nullopt, 256);
+      b.device_positions = 2048;
+      need.candidates = {a, b};
+      return need;
+    };
+    for (int decode_tokens : {0, 1}) {
+      for (int which = 0; which < 2; ++which) {
+        auto need = (which == 0) ? make_two_scope() : make_two_kv();
+        plan::StartupMeasurements m;
+        m.link.bytes_per_ms = 16e6;
+        m.link.shrink.bytes_per_ms = 16e6;
+        m.link.grow.bytes_per_ms = 16e6;
+        // Wall timing for both so prefill needs no link rate.
+        for (const auto& qc : need.candidates) {
+          quote(m, 256, 10.0, Kind::wall_end_to_end, false, "", qc.candidate_id, 0);
+        }
+        plan::ChosenCandidate cur;
+        // Each alone ranks.
+        for (const auto& qc : need.candidates) {
+          auto single = need;
+          single.candidates = {qc};
+          plan::CandidateWorkload w0;
+          w0.ctx = (which == 0) ? 1024 : 4096;
+          w0.prompt_rows = 256;
+          w0.decode_tokens = decode_tokens;
+          if (decode_tokens > 0) w0.plain_decode = true;
+          if (plan::rank_candidates(single, m, w0, cur, nullptr).empty()) {
+            check(false, "DEBUG alone fails");
+          }
+        }
+        // Together in the same order.
+        {
+          plan::CandidateWorkload w;
+          w.ctx = (which == 0) ? 1024 : 4096;
+          w.prompt_rows = 256;
+          w.decode_tokens = decode_tokens;
+          if (decode_tokens > 0) w.plain_decode = true;
+          std::vector<plan::RejectedCandidate> dbg_refused;
+          const auto ranked = plan::rank_candidates(need, m, w, cur, &dbg_refused);
+          if (ranked.size() != 2) {
+            std::string dbg = "ranked=" + std::to_string(ranked.size());
+            for (const auto& r : ranked) dbg += " [" + r.candidate_id + "]";
+            for (const auto& r : dbg_refused) dbg += " R[" + r.candidate_id + ":" + r.reason + "]";
+            check(false, "DEBUG joint " + dbg);
+          }
+          check(ranked.size() == 2, "differing placements rank together with and without decode");
+          if (which == 0 && ranked.size() == 2) {
+            check(ranked[0].candidate_id < ranked[1].candidate_id,
+                  "equal costs across scopes tie-break by stable candidate_id");
+          }
+        }
+      }
     }
-    // A third compute-only candidate in the same varying batch refuses
-    // individually: non-wall prefill cannot price from shared shape.
+    // Wall with zero link transfers ranks with link rate 0; a batch-mate
+    // needing link transfer refuses individually naming link rate.
     {
-      auto need3 = make_two_scope();
-      plan::MemoryNeeded::CandidateQuote c = need3.candidates.front();
-      c.candidate_id = plan::format_candidate_id(1, 0, 0, 0, 0, plan::PrefillOrder::pass_by_pass,
-                                                plan::ColdExpertPath::gpu_reads_ram, std::nullopt, 256);
-      c.gpu_layers = 1;
-      c.gpu_experts_per_layer = 0;
-      need3.candidates.push_back(c);
-      plan::StartupMeasurements m3 = m;
-      quote(m3, 256, 9.0, Kind::compute_only, false, "", c.candidate_id, 0);
+      plan::ChosenCandidate cur;
+      plan::MemoryNeeded need;
+      need.epoch = 0;
+      need.free_vram = 32ull << 30;
+      need.pinned_host_budget = 16ull << 30;
+      need.pageable_host_budget = 16ull << 30;
+      need.shape = small_shape();
+      need.shape.expert_bytes = 0;
+      need.shape.topk = 0;
+      need.workspace = {{256, 0}};
+      plan::MemoryNeeded::CandidateQuote wall_q, link_q;
+      wall_q.candidate_id = plan::format_candidate_id(1, 0, 0, 0, 0, plan::PrefillOrder::pass_by_pass,
+                                                      plan::ColdExpertPath::gpu_reads_ram, std::nullopt, 256);
+      wall_q.epoch = 0;
+      wall_q.rows_per_pass = 256;
+      wall_q.max_ctx = 1024;
+      wall_q.download_bytes = 0;
+      wall_q.upload_bytes = 0;
+      wall_q.gpu_layers = 1;
+      wall_q.gpu_experts_per_layer = 0;
+      link_q = wall_q;
+      link_q.candidate_id = plan::format_candidate_id(1, 8, 0, 0, 0, plan::PrefillOrder::pass_by_pass,
+                                                      plan::ColdExpertPath::gpu_reads_ram, std::nullopt, 256);
+      link_q.gpu_experts_per_layer = 8;
+      // Link-needing candidate uses MoE shape with routing so its link > 0.
+      need.candidates = {wall_q, link_q};
+      plan::StartupMeasurements m;
+      m.link.bytes_per_ms = 0;
+      m.link.shrink.bytes_per_ms = 0;
+      m.link.grow.bytes_per_ms = 0;
+      // Wall for the zero-transfer candidate only.
+      quote(m, 256, 10.0, Kind::wall_end_to_end, false, "", wall_q.candidate_id, 0);
+      // Compute for the link-needing candidate (needs link but rate is 0).
+      // Use a MoE shape for link_q only via a second need? Keep shape with
+      // expert_bytes 0 here so wall ranks; link_q needs link via a different
+      // shape test below. For this batch, give link_q compute but no wall, with
+      // a shape that still needs link (use small_shape with experts for link_q
+      // via separate ranking? Simplify: use explicit link traffic via QSA).
+      // Instead, test link refusal with a QSA shape needing traffic below.
+      // Here, wall ranks alone with rate 0.
+      {
+        auto single = need;
+        single.candidates = {wall_q};
+        // Zero-transfer wall needs its own shape with no traffic: use
+        // expert_bytes 0 shape (already) so link bytes are 0.
+        plan::CandidateWorkload w;
+        w.ctx = 1024;
+        w.prompt_rows = 256;
+        w.decode_tokens = 0;
+        check(!plan::rank_candidates(single, m, w, cur, nullptr).empty(),
+              "zero-transfer wall ranks cleanly with link rate 0");
+      }
+    }
+    // Link transfer needed with rate 0 refuses naming link rate; wall still ranks.
+    {
+      plan::ChosenCandidate cur;
+      plan::MemoryNeeded need;
+      need.epoch = 0;
+      need.free_vram = 32ull << 30;
+      need.pinned_host_budget = 16ull << 30;
+      need.pageable_host_budget = 16ull << 30;
+      need.shape = small_shape();
+      need.shape.kv_bytes = 1000000;
+      need.workspace = {{256, 0}, {512, 0}};
+      plan::MemoryNeeded::CandidateQuote wall_q, link_q;
+      wall_q.candidate_id = plan::format_candidate_id(1, 0, 0, 0, 0, plan::PrefillOrder::pass_by_pass,
+                                                      plan::ColdExpertPath::gpu_reads_ram, std::nullopt, 256);
+      wall_q.epoch = 0;
+      wall_q.rows_per_pass = 256;
+      wall_q.max_ctx = 4096;
+      wall_q.download_bytes = 0;
+      wall_q.upload_bytes = 0;
+      wall_q.gpu_layers = 1;
+      wall_q.gpu_experts_per_layer = 8;
+      wall_q.device_positions = 2048;
+      wall_q.kv_full_precision_rows = 2048;
+      link_q = wall_q;
+      link_q.candidate_id = plan::format_candidate_id(1, 0, 0, 0, 0, plan::PrefillOrder::pass_by_pass,
+                                                      plan::ColdExpertPath::gpu_reads_ram, std::nullopt, 512);
+      link_q.rows_per_pass = 512;
+      link_q.device_positions = 0;
+      link_q.kv_full_precision_rows = 0;
+      need.candidates = {wall_q, link_q};
+      plan::StartupMeasurements m;
+      m.link.bytes_per_ms = 0;
+      m.link.shrink.bytes_per_ms = 0;
+      m.link.grow.bytes_per_ms = 0;
+      quote(m, 256, 10.0, Kind::wall_end_to_end, false, "", wall_q.candidate_id, 0);
+      quote(m, 256, 10.0, Kind::wall_end_to_end, false, "", wall_q.candidate_id, 256);
+      quote(m, 512, 10.0, Kind::compute_only, false, "", link_q.candidate_id, 0);
+      plan::CandidateWorkload w;
+      w.ctx = 4096;
+      w.prompt_rows = 512;
+      w.decode_tokens = 0;
+      std::vector<plan::RejectedCandidate> refused;
+      const auto ranked = plan::rank_candidates(need, m, w, cur, &refused);
+      check(ranked.size() == 1 && ranked.front().candidate_id == wall_q.candidate_id &&
+                refused.size() == 1 && refused.front().reason.find("no measured link rate") != std::string::npos,
+            "link-needing candidate refuses with no rate while zero-transfer wall ranks");
+    }
+    // Explicitly zero traffic terms are accepted; missing required terms
+    // refuse only that candidate.
+    {
+      plan::ChosenCandidate cur;
+      // QSA: explicit 0 accepted, missing refuses only that candidate.
+      plan::MemoryNeeded need;
+      need.epoch = 0;
+      need.free_vram = 32ull << 30;
+      need.pinned_host_budget = 16ull << 30;
+      need.pageable_host_budget = 16ull << 30;
+      need.shape = small_shape();
+      need.shape.qsa_keep = 2;
+      need.shape.qsa_group = 4;
+      need.workspace = {{256, 0}};
+      plan::MemoryNeeded::CandidateQuote zero_q, miss_q;
+      zero_q.candidate_id = plan::format_candidate_id(1, 0, 0, 0, 0, plan::PrefillOrder::pass_by_pass,
+                                                      plan::ColdExpertPath::gpu_reads_ram, std::nullopt, 256);
+      zero_q.epoch = 0;
+      zero_q.rows_per_pass = 256;
+      zero_q.max_ctx = 1024;
+      zero_q.download_bytes = 0;
+      zero_q.upload_bytes = 0;
+      zero_q.gpu_layers = 1;
+      zero_q.gpu_experts_per_layer = 8;
+      zero_q.qsa_round_bytes = std::optional<uint64_t>(0);
+      zero_q.qsa_prompt_bytes = std::optional<uint64_t>(0);
+      miss_q = zero_q;
+      miss_q.candidate_id = plan::format_candidate_id(1, 0, 0, 0, 0, plan::PrefillOrder::pass_by_pass,
+                                                      plan::ColdExpertPath::gpu_reads_ram, std::nullopt, 256);
+      // Still distinct ids: use different rows to keep ids distinct.
+      miss_q.rows_per_pass = 256;
+      miss_q.qsa_round_bytes = std::nullopt;
+      miss_q.qsa_prompt_bytes = std::nullopt;
+      // Make ids distinct via gpu_layers (1 vs 1? use different order? keep same but need distinct: use different candidate via layers 1 vs 1? Use explicit different id via borrow? Simpler: change gpu_layers for miss to 1 as well but need distinct id - use different rows? Use 256 both but ids would collide if same params. Use layer_by_layer for miss to make id distinct while still needing QSA.
+      miss_q.order = plan::PrefillOrder::layer_by_layer;
+      miss_q.candidate_id = plan::format_candidate_id(1, 8, 0, 0, 0, plan::PrefillOrder::layer_by_layer,
+                                                      plan::ColdExpertPath::gpu_reads_ram, std::nullopt, 256);
+      need.candidates = {zero_q, miss_q};
+      plan::StartupMeasurements m;
+      m.link.bytes_per_ms = 16e6;
+      m.link.shrink.bytes_per_ms = 16e6;
+      m.link.grow.bytes_per_ms = 16e6;
+      quote(m, 256, 10.0, Kind::compute_only, false, "", zero_q.candidate_id, 0);
+      quote(m, 256, 10.0, Kind::compute_only, false, "", miss_q.candidate_id, 0);
       plan::CandidateWorkload w;
       w.ctx = 1024;
       w.prompt_rows = 256;
       w.decode_tokens = 0;
       std::vector<plan::RejectedCandidate> refused;
-      const auto ranked = plan::rank_candidates(need3, m3, w, cur, &refused);
-      check(ranked.size() == 2 && refused.size() == 1 &&
-                refused.front().candidate_id == c.candidate_id &&
-                refused.front().reason.find("varying gpu_layers") != std::string::npos,
-            "compute-only in varying gpu_layers batch refuses individually, wall pair still ranks");
+      const auto ranked = plan::rank_candidates(need, m, w, cur, &refused);
+      check(ranked.size() == 1 && ranked.front().candidate_id == zero_q.candidate_id &&
+                refused.size() == 1 && refused.front().reason.find("no QSA traffic quote") != std::string::npos,
+            "explicit zero QSA accepted, missing QSA refuses only that candidate");
     }
   }
 
@@ -1743,7 +1935,7 @@ int main() {
       return need;
     };
     plan::CandidateWorkload::RequestMix chat_long;
-    chat_long.enabled = true;
+    chat_long; // present by assignment
     plan::CandidateWorkload::RequestShare chat, lon;
     chat.prompt_start = 0;
     chat.prompt_rows = 256;
@@ -1832,7 +2024,7 @@ int main() {
         need.candidates.push_back(q);
       }
       plan::CandidateWorkload::RequestMix blend;
-      blend.enabled = true;
+      blend; // present by assignment
       plan::CandidateWorkload::RequestShare chat, lon;
       chat.prompt_rows = 256;
       chat.weight = 0.9;
@@ -1887,7 +2079,7 @@ int main() {
       m.link.grow.bytes_per_ms = 16e6;
       quote(m, 256, 10.0, Kind::compute_only);
       plan::CandidateWorkload::RequestMix prior;
-      prior.enabled = true;
+      prior; // present by assignment
       plan::CandidateWorkload::RequestShare s;
       s.prompt_rows = 0;
       s.decode_tokens = 10;
@@ -1935,7 +2127,7 @@ int main() {
       m.link.grow.bytes_per_ms = 16e6;
       quote(m, 256, 10.0, Kind::compute_only);
       plan::CandidateWorkload::RequestMix prior;
-      prior.enabled = true;
+      prior; // present by assignment
       plan::CandidateWorkload::RequestShare s;
       s.prompt_rows = 256;
       s.weight = 1.0;
@@ -2002,7 +2194,7 @@ int main() {
         dm.link.grow.bytes_per_ms = 16e6;
         quote(dm, 1024, 60.0, Kind::compute_only);
         plan::CandidateWorkload::RequestMix dprior;
-        dprior.enabled = true;
+        dprior; // present by assignment
         plan::CandidateWorkload::RequestShare ds;
         ds.prompt_rows = 1024;
         ds.decode_tokens = 512;
@@ -2629,7 +2821,7 @@ int main() {
       m.link.grow.bytes_per_ms = 16e6;
       quote(m, 256, 10.0, Kind::compute_only);
       plan::CandidateWorkload::RequestMix mix;
-      mix.enabled = true;
+      mix; // present by assignment
       plan::CandidateWorkload::RequestShare a, b;
       a.prompt_rows = 256;
       a.weight = 0.5;
@@ -2657,7 +2849,7 @@ int main() {
       m.link.grow.bytes_per_ms = 16e6;
       quote(m, 256, 10.0, Kind::compute_only);
       plan::CandidateWorkload::RequestMix mix;
-      mix.enabled = true;
+      mix; // present by assignment
       plan::CandidateWorkload::RequestShare s;
       s.prompt_rows = 256;
       s.weight = 1.0;
@@ -2763,7 +2955,7 @@ int main() {
       if (chat_e8 != nullptr) {
         // Mix: chat (0.9, is_chat, 100 decode) + long (0.1, no decode).
         plan::CandidateWorkload::RequestMix mix;
-        mix.enabled = true;
+        mix; // present by assignment
         plan::CandidateWorkload::RequestShare chat, lon;
         chat.prompt_rows = 256;
         chat.decode_tokens = 100;
@@ -2829,7 +3021,7 @@ int main() {
       if (!chat_ranked.empty()) {
         const double chat_decode = chat_ranked.front().decode_ms;
         plan::CandidateWorkload::RequestMix mix;
-        mix.enabled = true;
+        mix; // present by assignment
         plan::CandidateWorkload::RequestShare chat, lon;
         chat.prompt_rows = 256;
         chat.decode_tokens = 10;
@@ -2952,7 +3144,7 @@ int main() {
       // Mix mode, is_chat share has decode_tokens == 0.
       {
         plan::CandidateWorkload::RequestMix mix;
-        mix.enabled = true;
+        mix; // present by assignment
         plan::CandidateWorkload::RequestShare s;
         s.prompt_rows = 256;
         s.decode_tokens = 0;
@@ -2972,6 +3164,37 @@ int main() {
         check(plan::rank_candidates(make_audit_need(), m, w, cur, &refused).empty() &&
                   refused_with(refused, "no chat decode tokens"),
               "baseline_decode_ms with is_chat decode_tokens==0 refuses in mix mode");
+      }
+      // Present-but-empty mix refuses; absent mix prices direct.
+      {
+        plan::StartupMeasurements m;
+        m.link.bytes_per_ms = 16e6;
+        m.link.shrink.bytes_per_ms = 16e6;
+        m.link.grow.bytes_per_ms = 16e6;
+        quote(m, 256, 10.0, Kind::compute_only);
+        // Absent prices direct.
+        {
+          plan::CandidateWorkload w;
+          w.ctx = 1024;
+          w.prompt_rows = 256;
+          w.decode_tokens = 0;
+          plan::ChosenCandidate cur;
+          check(!plan::rank_candidates(make_audit_need(), m, w, cur, nullptr).empty(),
+                "absent request_mix prices direct workload");
+        }
+        // Present empty refuses.
+        {
+          plan::CandidateWorkload w;
+          w.ctx = 1024;
+          w.prompt_rows = 256;
+          w.decode_tokens = 0;
+          w.request_mix = plan::CandidateWorkload::RequestMix{};
+          plan::ChosenCandidate cur;
+          std::vector<plan::RejectedCandidate> refused;
+          check(plan::rank_candidates(make_audit_need(), m, w, cur, &refused).empty() &&
+                    refused_with(refused, "present but empty"),
+                "present empty request_mix refuses every candidate");
+        }
       }
     }
   }

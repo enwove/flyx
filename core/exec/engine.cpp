@@ -6369,36 +6369,62 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         if (!cold_known) {
           if (opt_.verbose) log::info("flyx: new planner shadow: unavailable (unknown cold path)");
         } else {
-          // P6: keep the load-time resolved placement plus owned snapshot inputs
-          // for request-boundary shadow (real, never invented; all owned by
-          // value, no load_impl stack captures escape). Default path leaves
-          // the stored values inactive; shadow only, never alters the load.
-          new_planner_shadow_layers_ = resolved_layers;
-          new_planner_shadow_experts_ = resolved_experts;
-          new_planner_shadow_order_ = new_req.order;
-          new_planner_shadow_cold_path_ = new_req.cold_path;
-          if (plan_shadow_) {
-            flyx_open_options snap_open = make_open_options(*model_);
-            snap_open.options = nullptr;
-            // Pass the active load attempt's wall quotes by value for
-            // request-boundary shadow; never relabels identities.
-            std::vector<plan::StartupMeasurements::Quote> wall_quotes;
-            for (const auto& s : new_planner_wall_quotes_) {
-              if (s.load_attempt_id != new_planner_load_attempt_) continue;
-              plan::StartupMeasurements::Quote wq;
-              wq.rows = s.rows;
-              wq.ms = s.ms;
-              wq.kind = plan::StartupMeasurements::Kind::wall_end_to_end;
-              wq.scope = plan::StartupMeasurements{}.scope;
-              wq.candidate_id = s.candidate_id;
-              wq.pass_pos = 0;
-              wq.overlap_evidenced = false;
-              wall_quotes.push_back(wq);
+          // Build ONE owned, generation-checked snapshot for request-boundary
+          // shadow. Generation is current shadow_generation_; validity requires
+          // all live captures plus resolved placement and known cold path.
+          ShadowSnapshot snap;
+          snap.generation = shadow_generation_.load();
+          snap.valid = have_live_mem && have_seq && have_est && have_facts;
+          snap.gpu_layers = resolved_layers;
+          snap.gpu_experts_per_layer = resolved_experts;
+          snap.rows_per_pass = prefill_chunk_;
+          snap.order = new_req.order;
+          snap.cold_path = new_req.cold_path;
+          {
+            flyx_open_options oo = make_open_options(*model_);
+            oo.options = nullptr;
+            snap.open_options = oo;
+          }
+          snap.open_options_text = clean_backend_opts;
+          snap.open_options.options = snap.open_options_text.c_str();
+          snap.host_reserved = opt_.host_reserved;
+          snap.ram_reserve = opt_.ram_reserve;
+          snap.host_keep_profile = host_keep_profile_;
+          snap.model = model_.get();
+          if (have_live_mem) snap.memory = live_mem;
+          snap.host_ram = live_ram;
+          if (have_pinned) snap.host_pinned = std::pair<uint64_t, uint64_t>{pinned_usage, pinned_cap};
+          if (have_seq) {
+            snap.seq_size = live_seq;
+            snap.seq_layout = budget_.layout;
+          }
+          if (have_est) snap.load_estimate = live_est;
+          if (have_facts) snap.plan_facts = live_facts;
+          {
+            double lr = 0;
+            if (api_->link_rate && api_->link_rate(&lr) == 0 && lr > 0) {
+              snap.link_rate_bytes_per_ms = lr;
+            } else if (link_bytes_per_ms_ > 0) {
+              snap.link_rate_bytes_per_ms = link_bytes_per_ms_;
             }
-            plan_shadow_->set_new_planner_resolved(
-                resolved_layers, resolved_experts, new_req.order, new_req.cold_path, snap_open,
-                clean_backend_opts, opt_.host_reserved, opt_.ram_reserve, host_keep_profile_,
-                std::move(wall_quotes));
+          }
+          if (budget_.workspace.bytes() > 0 && prefill_chunk_ > 0) {
+            snap.workspace_bytes = budget_.workspace.bytes();
+          }
+          for (const auto& s : new_planner_wall_quotes_) {
+            if (s.load_attempt_id != new_planner_load_attempt_) continue;
+            ShadowPassTiming pt;
+            pt.candidate_id = s.candidate_id;
+            pt.pass_pos = 0;
+            pt.rows = s.rows;
+            pt.ms = s.ms;
+            pt.generation = snap.generation;
+            snap.wall_timings.push_back(std::move(pt));
+          }
+          snap.valid = snap.valid && resolved_layers >= 0 && resolved_experts >= 0;
+          shadow_snapshot_ = snap;
+          if (plan_shadow_) {
+            plan_shadow_->set_shadow_snapshot(snap);
           }
           new_req.kv_full_precision_rows =
               (have_seq && live_seq.strata_from >= 0) ? live_seq.strata_from : budget_.layout.strata_from;
