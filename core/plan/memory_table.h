@@ -145,6 +145,7 @@ struct MemoryNeeded {
     std::optional<uint64_t> upload_bytes;
     std::optional<uint64_t> return_bytes;  // fenced return space quote
     int max_ctx = 0;                       // layout max_ctx for pre-open math
+    int committed_sessions = 0;            // committed session count for pre-open math
     int gpu_layers = 0;
     int gpu_experts_per_layer = 0;
     int device_positions = 0;
@@ -210,6 +211,7 @@ struct InterimQuoteRequest {
   PrefillOrder order = PrefillOrder::pass_by_pass;
   ColdExpertPath cold_path = ColdExpertPath::gpu_reads_ram;
   int kv_full_precision_rows = 0;
+  int committed_sessions = 0;
   std::optional<std::string> borrow_target;
   std::optional<std::string> current_candidate_id;
   std::optional<uint64_t> return_bytes;  // fenced return space quote for L4

@@ -61,7 +61,8 @@ plan::MemoryReservation reservation_for(const std::string& id, uint64_t device_b
 // Backend with advancing epoch: pre-move reports pre_epoch/before, post-move
 // reports pre_epoch+1/after with large budgets so headroom checks pass.
 plan::ApplyBackend ok_backend(const plan::ChosenCandidate& before, const plan::ChosenCandidate& after,
-                             uint64_t pre_epoch, uint64_t device_free = 32ull << 30) {
+                             uint64_t pre_epoch, uint64_t device_free = 32ull << 30,
+                             int committed_sessions = 1) {
   plan::ApplyBackend b;
   auto moved = std::make_shared<bool>(false);
   b.move = [moved] {
@@ -70,16 +71,18 @@ plan::ApplyBackend ok_backend(const plan::ChosenCandidate& before, const plan::C
   };
   b.verify_old = [] { return true; };
   b.verify_new = [] { return true; };
-  b.current_epoch = [pre_epoch, moved]() -> std::optional<uint64_t> {
-    return *moved ? pre_epoch + 1 : pre_epoch;
+  b.snapshot = [before, after, pre_epoch, device_free, committed_sessions,
+                moved]() -> std::optional<plan::ApplyBackend::Snapshot> {
+    plan::ApplyBackend::Snapshot s;
+    s.epoch = *moved ? pre_epoch + 1 : pre_epoch;
+    s.candidate = *moved ? after : before;
+    s.device_free = device_free;
+    s.host_pinned_free = 16ull << 30;
+    s.host_pageable_free = 16ull << 30;
+    s.committed_sessions = committed_sessions;
+    return s;
   };
-  b.current_candidate = [before, after, moved]() -> std::optional<plan::ChosenCandidate> {
-    return *moved ? after : before;
-  };
-  b.device_free = [device_free]() -> std::optional<uint64_t> { return device_free; };
-  b.host_free = []() -> std::optional<uint64_t> { return 16ull << 30; };
-  b.host_pinned_free = []() -> std::optional<uint64_t> { return 16ull << 30; };
-  b.host_pageable_free = []() -> std::optional<uint64_t> { return 16ull << 30; };
+  b.barrier_held = [] { return true; };
   return b;
 }
 
@@ -199,12 +202,12 @@ int main() {
     req.quiescent = true;
     bool moved = false;
     plan::ApplyBackend b = ok_backend(cur, want, 7);
-    b.current_epoch = nullptr;
+    b.snapshot = nullptr;
     b.move = [&moved] {
       moved = true;
       return 0;
     };
-    check(plan::apply_candidate(req, b).status == plan::ApplyStatus::rejected, "missing backend epoch rejects");
+    check(plan::apply_candidate(req, b).status == plan::ApplyStatus::rejected, "missing backend snapshot rejects");
     check(!moved, "no authoritative state moves nothing");
   }
 
@@ -271,7 +274,14 @@ int main() {
       req.move_requested = true;
       req.quiescent = true;
       plan::ApplyBackend missing = ok_backend(cur, want, 7);
-      missing.device_free = nullptr;
+      missing.snapshot = [cur]() -> std::optional<plan::ApplyBackend::Snapshot> {
+        plan::ApplyBackend::Snapshot s;
+        s.epoch = 7;
+        s.candidate = cur;
+        s.host_pinned_free = 16ull << 30;
+        s.host_pageable_free = 16ull << 30;
+        return s;
+      };
       check(plan::apply_candidate(req, missing).status == plan::ApplyStatus::rejected, "missing budget refuses");
     }
   }
@@ -338,6 +348,7 @@ int main() {
     check(retry.status == plan::ApplyStatus::return_later && retry.return_reserved, "settle retry stays return_later");
     plan::ApplyRequest closing = waiting;
     closing.another_request_open = false;
+    closing.quiescent = true;
     const auto restored = candidate("L8/E4/D2048/H0/S1024", 12ull << 30);
     closing.desired = restored;
     closing.reservation = reservation_for(restored.candidate_id, 12ull << 30, 7);
@@ -381,6 +392,7 @@ int main() {
     full.reservation.device_bytes = 20ull << 30;
     full.quote = quote_for(want.candidate_id, 7, 10ull << 30);
     full.quote->max_ctx = 8192;
+    full.quote->committed_sessions = 1;
     full.quote->return_bytes = 1ull << 30;
     full.quote->session.device_bytes = 1ull << 30;
     full.quote->workspace_bytes = 0;
@@ -441,6 +453,7 @@ int main() {
     fenced.reservation = reservation_for(want.candidate_id, 10ull << 30, 7);
     fenced.quote = quote_for(want.candidate_id, 7, 10ull << 30);
     fenced.move_requested = false;
+    fenced.quiescent = true;
     fenced.another_request_open = false;
     plan::ApplyBackend b = ok_backend(cur, want, 7);
     const plan::ApplyResult r = plan::apply_candidate(fenced, b);
@@ -498,6 +511,7 @@ int main() {
     tiny_ctx.reservation.return_bytes = 1ull << 30;
     tiny_ctx.quote = quote_for(want.candidate_id, 7, 10ull << 30);
     tiny_ctx.quote->max_ctx = 8192;
+    tiny_ctx.quote->committed_sessions = 1;
     tiny_ctx.quote->return_bytes = 1ull << 30;
     tiny_ctx.quote->session.device_bytes = 1ull << 30;
     tiny_ctx.move_requested = true;
@@ -515,6 +529,7 @@ int main() {
     tiny_ret.reservation.return_bytes = 1;
     tiny_ret.quote = quote_for(want.candidate_id, 7, 10ull << 30);
     tiny_ret.quote->max_ctx = 8192;
+    tiny_ret.quote->committed_sessions = 1;
     tiny_ret.quote->return_bytes = 1ull << 30;
     tiny_ret.quote->session.device_bytes = 1ull << 30;
     tiny_ret.move_requested = true;
@@ -536,7 +551,14 @@ int main() {
       req.move_requested = true;
       req.quiescent = true;
       plan::ApplyBackend b = ok_backend(cur, want, 7);
-      b.host_pinned_free = nullptr;
+      b.snapshot = [cur]() -> std::optional<plan::ApplyBackend::Snapshot> {
+        plan::ApplyBackend::Snapshot s;
+        s.epoch = 7;
+        s.candidate = cur;
+        s.device_free = 32ull << 30;
+        s.host_pageable_free = 16ull << 30;
+        return s;
+      };
       bool moved = false;
       b.move = [&moved] {
         moved = true;
@@ -567,8 +589,15 @@ int main() {
       req.quiescent = true;
       plan::ApplyBackend b = ok_backend(cur, want, 7);
       // Force unchanged epoch: after reports same pre epoch.
-      b.current_epoch = [moved = std::make_shared<bool>(false)]() mutable -> std::optional<uint64_t> {
-        return 7;
+      b.snapshot = [cur, want, moved = std::make_shared<bool>(false)]() mutable
+          -> std::optional<plan::ApplyBackend::Snapshot> {
+        plan::ApplyBackend::Snapshot s;
+        s.epoch = 7;
+        s.candidate = *moved ? want : cur;
+        s.device_free = 32ull << 30;
+        s.host_pinned_free = 16ull << 30;
+        s.host_pageable_free = 16ull << 30;
+        return s;
       };
       check(plan::apply_candidate(req, b).status == plan::ApplyStatus::isolated,
             "unchanged epoch after move isolates");
@@ -602,21 +631,25 @@ int main() {
       req.quote = quote_for(want.candidate_id, 7, 10ull << 30);
       req.move_requested = true;
       req.quiescent = true;
-      plan::ApplyBackend b = ok_backend(cur, want, 7);
-      b.host_pageable_free = []() -> std::optional<uint64_t> { return std::nullopt; };
-      // Pre-move readback missing -> rejected (moves nothing) is covered above;
-      // here force post-move missing by returning value pre-move then nullopt.
-      // Simplify: missing pre-move already tested; post-move missing tested via
-      // nullopt device after move below (using custom backend).
-      (void)b;
       plan::ApplyBackend b2 = ok_backend(cur, want, 7);
       bool first = true;
-      b2.host_pinned_free = [&first]() -> std::optional<uint64_t> {
+      b2.snapshot = [cur, want, &first]() -> std::optional<plan::ApplyBackend::Snapshot> {
+        plan::ApplyBackend::Snapshot s;
         if (first) {
           first = false;
-          return 16ull << 30;
+          s.epoch = 7;
+          s.candidate = cur;
+          s.device_free = 32ull << 30;
+          s.host_pinned_free = 16ull << 30;
+          s.host_pageable_free = 16ull << 30;
+        } else {
+          s.epoch = 8;
+          s.candidate = want;
+          s.device_free = 32ull << 30;
+          s.host_pinned_free = std::nullopt;
+          s.host_pageable_free = 16ull << 30;
         }
-        return std::nullopt;
+        return s;
       };
       const plan::ApplyResult r = plan::apply_candidate(req, b2);
       check(r.status == plan::ApplyStatus::isolated, "post-move missing host budget isolates");
@@ -680,7 +713,15 @@ int main() {
       req.another_request_open = false;
       req.quiescent = true;
       plan::ApplyBackend b = ok_backend(cur, want, 7);
-      b.device_free = []() -> std::optional<uint64_t> { return std::nullopt; };
+      b.snapshot = [cur]() -> std::optional<plan::ApplyBackend::Snapshot> {
+        plan::ApplyBackend::Snapshot s;
+        s.epoch = 7;
+        s.candidate = cur;
+        s.device_free = std::nullopt;
+        s.host_pinned_free = 16ull << 30;
+        s.host_pageable_free = 16ull << 30;
+        return s;
+      };
       bool moved = false;
       b.move = [&moved] {
         moved = true;
@@ -690,6 +731,232 @@ int main() {
       check(r.status == plan::ApplyStatus::rejected, "unfenced no-move missing budget rejects");
       check(!moved, "unfenced missing budget moves nothing");
     }
+  }
+
+  {  // Scope decision: borrowing is refused in PR 2 before moving anything.
+    const auto cur = candidate("L8/E4/D2048/H0/S1024", 12ull << 30);
+    const auto want = candidate("L8/E2/D2048/H0/S1024", 10ull << 30);
+    for (const std::string& target : {std::string("experts:0"), std::string("")}) {
+      plan::ApplyRequest req;
+      req.current = cur;
+      req.desired = want;
+      req.reservation = reservation_for(want.candidate_id, 10ull << 30, 7);
+      req.quote = quote_for(want.candidate_id, 7, 10ull << 30);
+      req.quote->borrow_target = target;
+      req.move_requested = true;
+      req.quiescent = true;
+      bool moved = false;
+      plan::ApplyBackend b = ok_backend(cur, want, 7);
+      b.move = [&moved] {
+        moved = true;
+        return 0;
+      };
+      const plan::ApplyResult r = plan::apply_candidate(req, b);
+      check(r.status == plan::ApplyStatus::rejected, "borrowing candidate rejects in PR 2");
+      check(r.reason.find("borrowing is not supported in PR 2") != std::string::npos,
+            "borrow rejection names PR 2 deferral");
+      check(!moved, "borrow rejection moves nothing");
+      check(r.active.candidate_id.empty() && r.published_epoch == 0,
+            "borrow rejection leaves published state clean");
+    }
+  }
+
+  {  // Explicit sole-request barrier: quiescent defaults false, barrier_held mandatory pre & post move.
+    const auto cur = candidate("L8/E4/D2048/H0/S1024", 12ull << 30);
+    const auto want = candidate("L8/E2/D2048/H0/S1024", 10ull << 30);
+    {  // Default-constructed ApplyRequest has quiescent == false -> rejected, moves nothing.
+      plan::ApplyRequest def;
+      check(!def.quiescent, "ApplyRequest::quiescent defaults to false");
+      def.current = cur;
+      def.desired = want;
+      def.reservation = reservation_for(want.candidate_id, 10ull << 30, 7);
+      def.quote = quote_for(want.candidate_id, 7, 10ull << 30);
+      def.move_requested = true;
+      bool moved = false;
+      plan::ApplyBackend b = ok_backend(cur, want, 7);
+      b.move = [&moved] {
+        moved = true;
+        return 0;
+      };
+      check(plan::apply_candidate(def, b).status == plan::ApplyStatus::rejected,
+            "default ApplyRequest (quiescent=false) rejects");
+      check(!moved, "default ApplyRequest moves nothing");
+    }
+    {  // Missing barrier_held callback -> rejected, moves nothing.
+      plan::ApplyRequest req;
+      req.current = cur;
+      req.desired = want;
+      req.reservation = reservation_for(want.candidate_id, 10ull << 30, 7);
+      req.quote = quote_for(want.candidate_id, 7, 10ull << 30);
+      req.move_requested = true;
+      req.quiescent = true;
+      bool moved = false;
+      plan::ApplyBackend b = ok_backend(cur, want, 7);
+      b.barrier_held = nullptr;
+      b.move = [&moved] {
+        moved = true;
+        return 0;
+      };
+      check(plan::apply_candidate(req, b).status == plan::ApplyStatus::rejected,
+            "missing barrier_held callback rejects");
+      check(!moved, "missing barrier_held moves nothing");
+    }
+    {  // barrier_held() == false pre-move -> rejected, moves nothing.
+      plan::ApplyRequest req;
+      req.current = cur;
+      req.desired = want;
+      req.reservation = reservation_for(want.candidate_id, 10ull << 30, 7);
+      req.quote = quote_for(want.candidate_id, 7, 10ull << 30);
+      req.move_requested = true;
+      req.quiescent = true;
+      bool moved = false;
+      plan::ApplyBackend b = ok_backend(cur, want, 7);
+      b.barrier_held = [] { return false; };
+      b.move = [&moved] {
+        moved = true;
+        return 0;
+      };
+      check(plan::apply_candidate(req, b).status == plan::ApplyStatus::rejected,
+            "unheld barrier pre-move rejects");
+      check(!moved, "unheld barrier pre-move moves nothing");
+    }
+    {  // barrier_held() drops mid-move (true before move, false after move) -> isolated, fence intact.
+      plan::ApplyRequest req;
+      req.current = cur;
+      req.desired = want;
+      req.reservation = reservation_for(want.candidate_id, 10ull << 30, 7);
+      req.quote = quote_for(want.candidate_id, 7, 10ull << 30);
+      req.move_requested = true;
+      req.quiescent = true;
+      auto moved = std::make_shared<bool>(false);
+      plan::ApplyBackend b = ok_backend(cur, want, 7);
+      b.move = [moved] {
+        *moved = true;
+        return 0;
+      };
+      b.barrier_held = [moved] { return !*moved; };
+      const plan::ApplyResult r = plan::apply_candidate(req, b);
+      check(r.status == plan::ApplyStatus::isolated, "barrier dropped mid-move isolates");
+      check(r.return_reserved, "barrier dropped mid-move keeps fence intact");
+    }
+    {  // Same mid-move barrier drop in settle_return -> isolated, fence intact.
+      const auto split = candidate("L8/E2/D2048/H0/S1024", 10ull << 30);
+      const auto restored = candidate("L8/E4/D2048/H0/S1024", 12ull << 30);
+      plan::ApplyRequest closing;
+      closing.current = split;
+      closing.desired = restored;
+      closing.reservation = reservation_for(restored.candidate_id, 12ull << 30, 7);
+      closing.quote = quote_for(restored.candidate_id, 7, 12ull << 30);
+      closing.move_requested = false;
+      closing.another_request_open = false;
+      closing.quiescent = true;
+      auto moved = std::make_shared<bool>(false);
+      plan::ApplyBackend b = ok_backend(split, restored, 7);
+      b.move = [moved] {
+        *moved = true;
+        return 0;
+      };
+      b.barrier_held = [moved] { return !*moved; };
+      const plan::ApplyResult r = plan::settle_return(closing, b);
+      check(r.status == plan::ApplyStatus::isolated, "barrier dropped mid-settle isolates");
+      check(r.return_reserved, "barrier dropped mid-settle keeps fence intact");
+    }
+  }
+
+  {  // Pre-open committed session count bound to backend snapshot load requirement + settle_return rejects pre_open.
+    const auto cur = candidate("L8/E4/D2048/H0/S1024", 12ull << 30);
+    const auto want = candidate("L8/E2/D2048/H0/S1024", 10ull << 30);
+    auto make_preopen = [&](int quote_sessions, int res_sessions, uint64_t ctx_bytes, uint64_t dev_bytes) {
+      plan::ApplyRequest req;
+      req.current = cur;
+      req.desired = want;
+      req.reservation = reservation_for(want.candidate_id, dev_bytes, 7);
+      req.reservation.pre_open = true;
+      req.reservation.committed_sessions = res_sessions;
+      req.reservation.full_context_tokens = 8192;
+      req.reservation.full_context_bytes = ctx_bytes;
+      req.reservation.return_bytes = 1ull << 30;
+      req.quote = quote_for(want.candidate_id, 7, 10ull << 30);
+      req.quote->max_ctx = 8192;
+      req.quote->committed_sessions = quote_sessions;
+      req.quote->return_bytes = 1ull << 30;
+      req.quote->session.device_bytes = 1ull << 30;
+      req.move_requested = true;
+      req.quiescent = true;
+      return req;
+    };
+    {  // Snapshot requires 4 sessions; caller claims 1 (quote=1 or quote=4) -> rejected, moves nothing.
+      for (const int q_sess : {1, 4}) {
+        plan::ApplyRequest under = make_preopen(q_sess, 1, 1ull << 30, 11ull << 30);
+        bool moved = false;
+        plan::ApplyBackend b = ok_backend(cur, want, 7, 32ull << 30, /*committed_sessions=*/4);
+        b.move = [&moved] {
+          moved = true;
+          return 0;
+        };
+        check(plan::apply_candidate(under, b).status == plan::ApplyStatus::rejected,
+              "pre-open under-reserved below snapshot committed_sessions=4 rejects");
+        check(!moved, "under-reserved pre-open moves nothing");
+      }
+      // Reserving for all 4 sessions applies cleanly.
+      plan::ApplyRequest full4 = make_preopen(4, 4, 4ull << 30, 14ull << 30);
+      const plan::ApplyResult r =
+          plan::apply_candidate(full4, ok_backend(cur, want, 7, 32ull << 30, /*committed_sessions=*/4));
+      check(r.status == plan::ApplyStatus::applied, "pre-open reserving all 4 required sessions applies");
+    }
+    {  // settle_return rejects pre_open.
+      plan::ApplyRequest pre = make_preopen(1, 1, 1ull << 30, 11ull << 30);
+      check(plan::settle_return(pre, ok_backend(cur, want, 7)).status == plan::ApplyStatus::rejected,
+            "settle_return rejects pre_open reservation");
+    }
+  }
+
+  {  // Single coherent snapshot: post-move snapshot publishes all fields atomically from one snapshot.
+    const auto cur = candidate("L8/E4/D2048/H0/S1024", 12ull << 30);
+    const auto want = candidate("L8/E2/D2048/H0/S1024", 10ull << 30);
+    plan::ApplyRequest req;
+    req.current = cur;
+    req.desired = want;
+    req.reservation = reservation_for(want.candidate_id, 10ull << 30, 7);
+    req.quote = quote_for(want.candidate_id, 7, 10ull << 30);
+    req.move_requested = true;
+    req.quiescent = true;
+    auto moved = std::make_shared<bool>(false);
+    int snapshot_calls = 0;
+    plan::ApplyBackend b;
+    b.move = [moved] {
+      *moved = true;
+      return 0;
+    };
+    b.verify_old = [] { return true; };
+    b.verify_new = [] { return true; };
+    b.barrier_held = [] { return true; };
+    b.snapshot = [cur, want, moved, &snapshot_calls]() -> std::optional<plan::ApplyBackend::Snapshot> {
+      ++snapshot_calls;
+      plan::ApplyBackend::Snapshot s;
+      if (!*moved) {
+        s.epoch = 7;
+        s.candidate = cur;
+        s.device_free = 32ull << 30;
+        s.host_pinned_free = 16ull << 30;
+        s.host_pageable_free = 16ull << 30;
+      } else {
+        s.epoch = 9;
+        s.candidate = want;
+        s.device_free = 21ull << 30;
+        s.host_pinned_free = 11ull << 30;
+        s.host_pageable_free = 13ull << 30;
+      }
+      return s;
+    };
+    const plan::ApplyResult r = plan::apply_candidate(req, b);
+    check(r.status == plan::ApplyStatus::applied, "single coherent snapshot applies");
+    check(snapshot_calls == 2, "exactly one snapshot before move and one after move");
+    check(r.published_epoch == 9 && r.active.candidate_id == want.candidate_id &&
+              r.published_device_free == (21ull << 30) && r.published_host_pinned_free &&
+              *r.published_host_pinned_free == (11ull << 30) && r.published_host_pageable_free &&
+              *r.published_host_pageable_free == (13ull << 30),
+          "all published fields come atomically from the single post-move snapshot");
   }
 
   {  // Zero default behavior change.

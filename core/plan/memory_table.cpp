@@ -206,6 +206,7 @@ std::optional<MemoryNeeded> interim_memory_needed(uint64_t epoch, const InterimB
   qc.upload_bytes = upload_bytes;
   qc.return_bytes = req.return_bytes;
   qc.max_ctx = req.layout.max_ctx;
+  qc.committed_sessions = req.committed_sessions;
   qc.gpu_layers = req.gpu_layers;
   qc.gpu_experts_per_layer = req.gpu_experts_per_layer;
   qc.device_positions = seq->device_positions;

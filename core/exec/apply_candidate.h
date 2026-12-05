@@ -42,15 +42,20 @@ struct ApplyResult {
 };
 
 struct ApplyBackend {
+  struct Snapshot {
+    uint64_t epoch = 0;
+    ChosenCandidate candidate;
+    std::optional<uint64_t> device_free;
+    std::optional<uint64_t> host_pinned_free;
+    std::optional<uint64_t> host_pageable_free;
+    int committed_sessions = 0;  // authoritative load requirement for pre-open
+    bool operator==(const Snapshot&) const = default;
+  };
   std::function<int()> move;
   std::function<bool()> verify_old;
   std::function<bool()> verify_new;
-  std::function<std::optional<uint64_t>()> current_epoch;
-  std::function<std::optional<ChosenCandidate>()> current_candidate;
-  std::function<std::optional<uint64_t>()> device_free;
-  std::function<std::optional<uint64_t>()> host_free;
-  std::function<std::optional<uint64_t>()> host_pinned_free;
-  std::function<std::optional<uint64_t>()> host_pageable_free;
+  std::function<std::optional<Snapshot>()> snapshot;
+  std::function<bool()> barrier_held;
 };
 
 struct ApplyRequest {
@@ -60,7 +65,7 @@ struct ApplyRequest {
   std::optional<MemoryNeeded::CandidateQuote> quote;
   uint64_t current_epoch = 0;
   bool move_requested = false;
-  bool quiescent = true;
+  bool quiescent = false;
   bool another_request_open = false;
 };
 
