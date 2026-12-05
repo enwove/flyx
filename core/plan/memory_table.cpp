@@ -76,14 +76,40 @@ std::string format_candidate_id(int gpu_layers, int gpu_experts_per_layer, int d
   return out + suffix;
 }
 
+namespace {
+
+bool split_seq_host_bytes(const flyx_seq_size& seq, uint64_t* sess_pinned, uint64_t* sess_pageable,
+                          std::string* refuse_reason) {
+  if (seq.pinned > seq.host) {
+    if (refuse_reason) *refuse_reason = "inconsistent backend seq_size: pinned exceeds host";
+    return false;
+  }
+  *sess_pinned = seq.pinned;
+  *sess_pageable = seq.host - seq.pinned;
+  return true;
+}
+
+bool validate_quote_request_common(const InterimQuoteRequest& req, std::string* refuse_reason) {
+  auto fail = [&](const char* msg) {
+    if (refuse_reason) *refuse_reason = msg;
+    return false;
+  };
+  if (req.layout.max_ctx <= 0) return fail("invalid layout max_ctx <= 0: session context must be positive");
+  if (req.committed_sessions < 0) return fail("negative committed_sessions");
+  if (req.current_candidate_id && req.current_candidate_id->empty()) return fail("invalid empty current_candidate_id");
+  return true;
+}
+
+}  // namespace
+
 std::optional<MemoryNeeded> interim_memory_needed(uint64_t epoch, const InterimBackend& backend,
                                                   const InterimQuoteRequest& req, std::string* refuse_reason) {
   auto refuse = [&](const std::string& reason) -> std::optional<MemoryNeeded> {
     if (refuse_reason) *refuse_reason = reason;
     return std::nullopt;
   };
-  if (req.layout.max_ctx <= 0)
-    return refuse("invalid layout max_ctx <= 0: session context must be positive");
+  if (!validate_quote_request_common(req, refuse_reason)) return std::nullopt;
+  if (req.rows_per_pass <= 0) return refuse("no legal rows_per_pass enumerated for candidate");
   if (!backend.estimate_load || !backend.seq_size || !backend.memory) return refuse("no backend quote entry");
   const std::optional<flyx_load_estimate> est = backend.estimate_load();
   if (!est) return refuse("no estimate_load quote: weights bytes unknown, never guessed");
@@ -101,18 +127,14 @@ std::optional<MemoryNeeded> interim_memory_needed(uint64_t epoch, const InterimB
   }
   uint64_t workspace_bytes = 0;
   bool have_workspace = false;
-  if (req.rows_per_pass > 0) {
-    for (const auto& w : workspace) {
-      if (w.rows_per_pass == req.rows_per_pass) {
-        workspace_bytes = w.bytes;
-        have_workspace = true;
-        break;
-      }
+  for (const auto& w : workspace) {
+    if (w.rows_per_pass == req.rows_per_pass) {
+      workspace_bytes = w.bytes;
+      have_workspace = true;
+      break;
     }
-    if (!have_workspace) return refuse("no workspace quote for requested rows: unknown, never 0");
-  } else {
-    have_workspace = true;
   }
+  if (!have_workspace) return refuse("no workspace quote for requested rows: unknown, never 0");
   std::optional<uint64_t> pinned_budget;
   std::optional<uint64_t> total_host_budget;
   if (backend.host_pinned) {
@@ -148,8 +170,9 @@ std::optional<MemoryNeeded> interim_memory_needed(uint64_t epoch, const InterimB
   const uint64_t cand_pinned = est->offload_pinned_bytes;
   const uint64_t cand_pageable = est->offload_pageable_bytes;
   const uint64_t sess_device = seq->device;
-  const uint64_t sess_pinned = std::min(seq->pinned, seq->host);
-  const uint64_t sess_pageable = seq->host > sess_pinned ? seq->host - sess_pinned : 0;
+  uint64_t sess_pinned = 0;
+  uint64_t sess_pageable = 0;
+  if (!split_seq_host_bytes(*seq, &sess_pinned, &sess_pageable, refuse_reason)) return std::nullopt;
   if (sess_pinned > 0 && !pinned_budget)
     return refuse("no host budget quote: pinned host room unknown, never unbounded");
   if (sess_pageable > 0 && !pageable_budget)
@@ -167,8 +190,7 @@ std::optional<MemoryNeeded> interim_memory_needed(uint64_t epoch, const InterimB
                           effective_switch, req.order, req.cold_path, req.borrow_target, req.rows_per_pass);
   std::optional<uint64_t> download_bytes;
   std::optional<uint64_t> upload_bytes;
-  const bool identical =
-      req.current_candidate_id && !req.current_candidate_id->empty() && *req.current_candidate_id == new_id;
+  const bool identical = req.current_candidate_id.has_value() && *req.current_candidate_id == new_id;
   if (identical) {
     download_bytes = 0;
     upload_bytes = 0;
@@ -187,7 +209,7 @@ std::optional<MemoryNeeded> interim_memory_needed(uint64_t epoch, const InterimB
   const bool known_move = (download_bytes && *download_bytes > 0) || (upload_bytes && *upload_bytes > 0);
   if (known_move && (!link_rate || !(*link_rate > 0))) return refuse("no measured link rate: transfer unknown");
   if (backend.plan_facts) (void)backend.plan_facts();
-  if (backend.expert_cold_routes && req.rows_per_pass > 0) (void)backend.expert_cold_routes(req.rows_per_pass);
+  if (backend.expert_cold_routes) (void)backend.expert_cold_routes(req.rows_per_pass);
 
   MemoryNeeded out;
   out.epoch = epoch;
@@ -200,7 +222,7 @@ std::optional<MemoryNeeded> interim_memory_needed(uint64_t epoch, const InterimB
   qc.candidate_id = new_id;
   qc.epoch = epoch;
   qc.rows_per_pass = req.rows_per_pass;
-  qc.workspace_bytes = have_workspace ? workspace_bytes : 0;
+  qc.workspace_bytes = workspace_bytes;
   qc.device_bytes = cand_device;
   qc.host_pinned_bytes = cand_pinned;
   qc.host_pageable_bytes = cand_pageable;
@@ -294,7 +316,7 @@ std::optional<MemoryNeeded::CandidateQuote::AdmissionNeed> MemoryNeeded::Candida
     if (out.quoted_context_bytes == 0) return refuse("pre-open quote missing session context bytes");
     out.return_fence = *return_bytes;
   } else {
-    const uint64_t sessions = effective_sessions > 0 ? uint64_t(effective_sessions) : 1ull;
+    const uint64_t sessions = effective_sessions == 0 ? 1ull : uint64_t(effective_sessions);
     out.session_device = sat_mul(session.device_bytes, sessions);
     out.session_pinned = sat_mul(session.host_pinned_bytes, sessions);
     out.session_pageable = sat_mul(session.host_pageable_bytes, sessions);
@@ -549,34 +571,26 @@ bool MemoryTable::ple_fits(uint64_t bytes, bool is_pageable, std::optional<uint6
     return false;
   };
   if (bytes == 0) return true;
-  const bool pinned_known = pinned_room.has_value();
-  const bool pageable_known = pageable_room.has_value();
-  const uint64_t pinned_cap =
-      !pinned_known ? 0 : (*pinned_room == UINT64_MAX ? UINT64_MAX : *pinned_room);
-  const uint64_t pageable_cap =
-      !pageable_known ? 0 : (*pageable_room == UINT64_MAX ? UINT64_MAX : *pageable_room);
   if (!is_pageable) {
     // A non-pageable PLE table is bounded by both pinned and pageable
     // ceilings (ResidencyFitter HostRoom): pageable RAM cannot take back what
     // a pinned spill needs, and a cgroup reclaim ceiling binds both.
-    if (!pinned_known) return refuse("no host budget quote: pinned host room unknown, never unbounded");
-    if (!pageable_known)
+    if (!pinned_room) return refuse("no host budget quote: pinned host room unknown, never unbounded");
+    if (!pageable_room)
       return refuse("no pageable host budget quote: pageable room unknown, never unbounded");
-    if (pinned_cap != UINT64_MAX && bytes > pinned_cap)
+    if (*pinned_room != UINT64_MAX && bytes > *pinned_room)
       return refuse("PLE table over pinned host budget: non-pageable table bounded by pinned ceiling");
-    if (pageable_cap != UINT64_MAX && bytes > pageable_cap)
+    if (*pageable_room != UINT64_MAX && bytes > *pageable_room)
       return refuse("PLE table over pageable host budget: non-pageable table bounded by pageable ceiling");
     if (total_room && *total_room != UINT64_MAX && bytes > *total_room)
       return refuse("PLE table over OS combined host budget");
     return true;
   }
-  if (!pageable_known) return refuse("no pageable host budget quote: pageable room unknown, never unbounded");
-  if (pageable_cap != UINT64_MAX && bytes > pageable_cap)
+  if (!pageable_room) return refuse("no pageable host budget quote: pageable room unknown, never unbounded");
+  if (*pageable_room != UINT64_MAX && bytes > *pageable_room)
     return refuse("PLE table over pageable host budget");
-  if (total_room && *total_room != UINT64_MAX) {
-    const uint64_t pinned_need = 0;
-    if (pinned_need + bytes > *total_room) return refuse("PLE table over OS combined host budget");
-  }
+  if (total_room && *total_room != UINT64_MAX && bytes > *total_room)
+    return refuse("PLE table over OS combined host budget");
   return true;
 }
 
@@ -867,8 +881,7 @@ std::optional<MemoryNeeded> MemoryTable::Full::quote_one(const InterimQuoteReque
     if (refuse_reason) *refuse_reason = reason;
     return std::nullopt;
   };
-  if (req.layout.max_ctx <= 0)
-    return refuse("invalid layout max_ctx <= 0: session context must be positive");
+  if (!validate_quote_request_common(req, refuse_reason)) return std::nullopt;
   if (req.gpu_layers < 0) return refuse("negative gpu_layers");
   if (req.gpu_experts_per_layer < 0) return refuse("negative gpu_experts_per_layer");
   const int layers = target_weight_layers(entries_);
@@ -897,8 +910,9 @@ std::optional<MemoryNeeded> MemoryTable::Full::quote_one(const InterimQuoteReque
   const uint64_t cand_pinned = target_cap->host_pinned_bytes;
   const uint64_t cand_pageable = target_cap->host_pageable_bytes;
   const uint64_t sess_device = seq->device;
-  const uint64_t sess_pinned = std::min(seq->pinned, seq->host);
-  const uint64_t sess_pageable = seq->host > sess_pinned ? seq->host - sess_pinned : 0;
+  uint64_t sess_pinned = 0;
+  uint64_t sess_pageable = 0;
+  if (!split_seq_host_bytes(*seq, &sess_pinned, &sess_pageable, refuse_reason)) return std::nullopt;
   using TrafficPhase = MemoryNeeded::CandidateQuote::TrafficPhase;
   using TrafficUnit = MemoryNeeded::CandidateQuote::TrafficUnit;
   using TrafficSource = MemoryNeeded::CandidateQuote::TrafficSource;
@@ -909,24 +923,24 @@ std::optional<MemoryNeeded> MemoryTable::Full::quote_one(const InterimQuoteReque
   std::string qsa_decode_scope;
   std::string qsa_prefill_scope;
   if (backend_.qsa_traffic_provenance) {
-    if (auto prov = backend_.qsa_traffic_provenance(req)) {
-      if (prov->decode_source == TrafficSource::measured && prov->decode_scope.empty())
-        return refuse("measured QSA traffic missing scope");
-      if (prov->prefill_source == TrafficSource::measured && prov->prefill_scope.empty())
-        return refuse("measured QSA traffic missing scope");
-      qsa_decode_source = prov->decode_source;
-      qsa_prefill_source = prov->prefill_source;
-      qsa_decode_scope = prov->decode_scope;
-      qsa_prefill_scope = prov->prefill_scope;
-    }
+    auto prov = backend_.qsa_traffic_provenance(req);
+    if (!prov)
+      return refuse("no QSA traffic provenance quote: backend qsa_traffic_provenance returned nullopt");
+    if (prov->decode_source == TrafficSource::measured && prov->decode_scope.empty())
+      return refuse("measured QSA traffic missing scope");
+    if (prov->prefill_source == TrafficSource::measured && prov->prefill_scope.empty())
+      return refuse("measured QSA traffic missing scope");
+    qsa_decode_source = prov->decode_source;
+    qsa_prefill_source = prov->prefill_source;
+    qsa_decode_scope = prov->decode_scope;
+    qsa_prefill_scope = prov->prefill_scope;
   }
   const std::string new_id =
       format_candidate_id(req.gpu_layers, req.gpu_experts_per_layer, seq->device_positions, seq->copies,
                           effective_switch, req.order, req.cold_path, req.borrow_target, req.rows_per_pass);
   std::optional<uint64_t> download_bytes;
   std::optional<uint64_t> upload_bytes;
-  const bool identical =
-      req.current_candidate_id && !req.current_candidate_id->empty() && *req.current_candidate_id == new_id;
+  const bool identical = req.current_candidate_id.has_value() && *req.current_candidate_id == new_id;
   if (identical) {
     download_bytes = 0;
     upload_bytes = 0;
@@ -986,14 +1000,15 @@ std::optional<MemoryNeeded> MemoryTable::Full::quote_one(const InterimQuoteReque
                                "MTP decode_predict_traffic unit invalid for decode phase",
                                "measured MTP traffic missing scope", &term_reason))
       return refuse(term_reason);
-    if (mtp->bills.prefill_kv_bytes > 0 &&
-        (!mtp->prefill_context_traffic->applies || mtp->prefill_context_traffic->bytes != mtp->bills.prefill_kv_bytes))
+    auto mtp_term_consistent = [](uint64_t bill_bytes, const TrafficTerm& term) {
+      if (bill_bytes > 0) return term.applies && term.bytes == bill_bytes;
+      return !term.applies || term.bytes == 0;
+    };
+    if (!mtp_term_consistent(mtp->bills.prefill_kv_bytes, *mtp->prefill_context_traffic))
       return refuse("inconsistent MTP traffic: prefill_context_traffic inconsistent with bills.prefill_kv_bytes");
-    if (mtp->bills.decode_kv_bytes > 0 &&
-        (!mtp->decode_context_traffic->applies || mtp->decode_context_traffic->bytes != mtp->bills.decode_kv_bytes))
+    if (!mtp_term_consistent(mtp->bills.decode_kv_bytes, *mtp->decode_context_traffic))
       return refuse("inconsistent MTP traffic: decode_context_traffic inconsistent with bills.decode_kv_bytes");
-    if (mtp->bills.decode_predict_bytes > 0 &&
-        (!mtp->decode_predict_traffic->applies || mtp->decode_predict_traffic->bytes != mtp->bills.decode_predict_bytes))
+    if (!mtp_term_consistent(mtp->bills.decode_predict_bytes, *mtp->decode_predict_traffic))
       return refuse("inconsistent MTP traffic: decode_predict_traffic inconsistent with bills.decode_predict_bytes");
     const bool mtp_needs_rate = needs_measured_link_rate(*mtp->prefill_context_traffic) ||
                                 needs_measured_link_rate(*mtp->decode_context_traffic) ||
@@ -1063,7 +1078,9 @@ std::optional<MemoryNeeded> MemoryTable::Full::quote_one(const InterimQuoteReque
     if (!backend_.ple_quote) return refuse("no PLE quote: table cells present, backend ple_quote missing");
     auto ple = backend_.ple_quote(req);
     if (!ple) return refuse("no PLE quote for candidate: table bytes unknown, never guessed");
-    if (has_ram_offgpu_table && (!ple->prefill_link_traffic || !ple->decode_link_traffic))
+    const bool needs_ram_link_traffic =
+        has_ram_offgpu_table || ple->host_pinned_bytes > 0 || ple->host_pageable_bytes > 0;
+    if (needs_ram_link_traffic && (!ple->prefill_link_traffic || !ple->decode_link_traffic))
       return refuse("missing PLE link traffic quote: off-GPU RAM tables need prefill and decode link traffic");
     if (ple->prefill_link_traffic.has_value() != ple->decode_link_traffic.has_value())
       return refuse("incomplete PLE traffic quote: both prefill and decode phases must be stated explicitly");
@@ -1084,7 +1101,10 @@ std::optional<MemoryNeeded> MemoryTable::Full::quote_one(const InterimQuoteReque
         return refuse(term_reason);
       ple_decode_traffic = ple->decode_link_traffic;
     }
-    if (has_disk_table) {
+    const bool needs_disk_reads = has_disk_table || ple->disk_bytes > 0 ||
+                                  ple->disk_staging_device_bytes > 0 || ple->disk_staging_pinned_bytes > 0 ||
+                                  ple->disk_staging_pageable_bytes > 0;
+    if (needs_disk_reads) {
       if (!ple->prefill_disk_reads || !ple->decode_disk_reads)
         return refuse("missing PLE disk read quote: disk tables need prefill and decode disk reads");
       if (!snapshot.disk_staging_budget)
@@ -1176,7 +1196,7 @@ std::optional<MemoryNeeded> MemoryTable::Full::quote_one(const InterimQuoteReque
   // staging byte (capacity and session). Missing pinned/pageable rooms refuse
   // where the folded need is nonzero; non-pageable PLE and combined OS room
   // are checked with the multi-session multiplier.
-  const uint64_t sessions = req.committed_sessions > 0 ? uint64_t(req.committed_sessions) : 1ull;
+  const uint64_t sessions = req.committed_sessions == 0 ? 1ull : uint64_t(req.committed_sessions);
   auto sat_mul_u64 = [](uint64_t a, uint64_t b) {
     if (a == 0 || b == 0) return uint64_t{0};
     return a > UINT64_MAX / b ? UINT64_MAX : a * b;

@@ -206,13 +206,10 @@ ApplyResult apply_candidate(const ApplyRequest& req, const ApplyBackend& backend
           req.reservation.host_pageable_bytes <= *before->host_pageable_free))
       return rejected("pre-open pageable headroom short");
   } else {
-    bool dev_ok = false;
-    if (q.upload_bytes) {
-      dev_ok = sat_add(*q.upload_bytes, req.reservation.return_bytes) <= *before->device_free;
-    } else {
-      dev_ok = sat_add(req.reservation.device_bytes, req.reservation.return_bytes) <= *before->device_free;
-    }
-    if (!dev_ok) return rejected("device headroom short: reservation plus return exceeds backend");
+    if (!q.upload_bytes.has_value())
+      return rejected("unknown upload_bytes: non-pre-open move requires explicit quoted upload_bytes");
+    if (sat_add(*q.upload_bytes, req.reservation.return_bytes) > *before->device_free)
+      return rejected("device headroom short: upload plus return exceeds backend");
     if (!(*before->host_pinned_free == UINT64_MAX || req.reservation.host_pinned_bytes <= *before->host_pinned_free))
       return rejected("pinned headroom short");
     if (!(*before->host_pageable_free == UINT64_MAX ||
@@ -300,6 +297,8 @@ ApplyResult settle_return(const ApplyRequest& req, const ApplyBackend& backend) 
   if (!before->candidate.present) return rejected("no active placement in backend snapshot to settle return from");
   if (!before->device_free || !before->host_pinned_free || !before->host_pageable_free)
     return rejected("backend cannot report pre-settle budgets");
+  if (!q.return_bytes.has_value())
+    return rejected("unknown return_bytes: settle_return requires explicit quoted return_bytes");
   if (req.reservation.return_bytes == 0) return rejected("no return space fenced: nothing to settle");
 
   const auto need = q.required_admission(&err);
@@ -319,12 +318,10 @@ ApplyResult settle_return(const ApplyRequest& req, const ApplyBackend& backend) 
     out.return_reserved = true;
     return out;
   }
-  if (q.upload_bytes) {
-    if (*q.upload_bytes > *before->device_free)
-      return rejected("settle device headroom short: upload exceeds backend");
-  } else if (req.reservation.device_bytes > *before->device_free) {
-    return rejected("settle device headroom short: reservation exceeds backend");
-  }
+  if (!q.upload_bytes.has_value())
+    return rejected("unknown upload_bytes: settle_return requires explicit quoted upload_bytes");
+  if (*q.upload_bytes > *before->device_free)
+    return rejected("settle device headroom short: upload exceeds backend");
   if (!(*before->host_pinned_free == UINT64_MAX || req.reservation.host_pinned_bytes <= *before->host_pinned_free))
     return rejected("settle pinned headroom short");
   if (!(*before->host_pageable_free == UINT64_MAX ||

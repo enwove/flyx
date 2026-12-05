@@ -3126,6 +3126,8 @@ int main() {
         auto be = base_be();
         be.mtp_quote = [](const plan::InterimQuoteRequest&) {
           plan::MemoryTable::Full::MtpQuote q;
+          q.bills.prefill_kv_bytes = 10;
+          q.bills.decode_kv_bytes = 20;
           q.prefill_context_traffic = {10, TP::prefill, TU::bytes_per_row, TS::backend_exact, ""};
           q.decode_context_traffic = {20, TP::decode, TU::bytes_per_row, TS::backend_exact, ""};
           q.decode_predict_traffic = TT::not_applicable(TP::decode);
@@ -3411,6 +3413,8 @@ int main() {
       };
       be.mtp_quote = [](const plan::InterimQuoteRequest&) -> std::optional<plan::MemoryTable::Full::MtpQuote> {
         plan::MemoryTable::Full::MtpQuote m;
+        m.bills.decode_kv_bytes = 64;
+        m.bills.decode_predict_bytes = 128;
         m.prefill_context_traffic = TT{0, TP::prefill, TU::bytes_per_pass, TS::backend_exact, ""};
         m.decode_context_traffic = TT{64, TP::decode, TU::bytes_per_round, TS::backend_exact, ""};
         m.decode_predict_traffic = TT{128, TP::decode, TU::bytes_per_step, TS::backend_exact, ""};
@@ -3587,6 +3591,227 @@ int main() {
         check(!interim.resolve_quote(qi1->epoch, c.quote_id).has_value(),
               "InterimMemoryTable::resolve_quote refuses stale epoch after drift");
       }
+    }
+  }
+
+  {  // Round 7: Fallback sweep refusals across interim_memory_needed and MemoryTable::Full.
+    using TP = plan::MemoryNeeded::CandidateQuote::TrafficPhase;
+    using TU = plan::MemoryNeeded::CandidateQuote::TrafficUnit;
+    using TS = plan::MemoryNeeded::CandidateQuote::TrafficSource;
+    using DRT = plan::MemoryNeeded::CandidateQuote::DiskReadTerm;
+
+    // Interim: rows_per_pass <= 0, seq->pinned > seq->host, committed_sessions < 0, empty current_candidate_id.
+    {
+      plan::InterimMemoryTable interim(canned_backend());
+      auto bad_rows = canned_request();
+      bad_rows.rows_per_pass = 0;
+      std::string r_rows;
+      check(!interim.memory_needed(bad_rows, &r_rows).has_value() &&
+                r_rows.find("rows_per_pass") != std::string::npos,
+            "interim_memory_needed refuses rows_per_pass <= 0");
+
+      auto neg_sess = canned_request();
+      neg_sess.committed_sessions = -1;
+      std::string r_sess;
+      check(!interim.memory_needed(neg_sess, &r_sess).has_value() &&
+                r_sess.find("committed_sessions") != std::string::npos,
+            "interim_memory_needed refuses negative committed_sessions");
+
+      auto empty_cur = canned_request();
+      empty_cur.current_candidate_id = std::string("");
+      std::string r_cur;
+      check(!interim.memory_needed(empty_cur, &r_cur).has_value() &&
+                r_cur.find("current_candidate_id") != std::string::npos,
+            "interim_memory_needed refuses empty current_candidate_id");
+
+      auto bad_seq_be = canned_backend();
+      bad_seq_be.seq_size = [](const flyx_seq_layout&) -> std::optional<flyx_seq_size> {
+        flyx_seq_size s = canned_seq();
+        s.host = 100;
+        s.pinned = 200;
+        return s;
+      };
+      plan::InterimMemoryTable bad_seq(std::move(bad_seq_be));
+      std::string r_pin;
+      check(!bad_seq.memory_needed(canned_request(), &r_pin).has_value() &&
+                r_pin.find("pinned exceeds host") != std::string::npos,
+            "interim_memory_needed refuses seq->pinned > seq->host");
+    }
+
+    // Full: pinned > host, qsa_traffic_provenance nullopt, negative committed_sessions, empty current_candidate_id,
+    // MTP zero bill vs nonzero traffic, PLE host bytes without RAM tag, PLE disk_staging without disk tag.
+    auto make_full_base = []() {
+      plan::MemoryTable::Full::Backend be;
+      be.resource_snapshot = []() -> std::optional<plan::MemoryTable::Full::ResourceSnapshot> {
+        plan::MemoryTable::Full::ResourceSnapshot s;
+        s.free_vram = 32ull << 30;
+        s.pinned_host_budget = 16ull << 30;
+        s.pageable_host_budget = 16ull << 30;
+        s.total_host_budget = 32ull << 30;
+        s.disk_staging_budget = 8ull << 30;
+        s.link_rate_bytes_per_ms = 3000.0;
+        return s;
+      };
+      be.target_capacity = [](const plan::InterimQuoteRequest&)
+          -> std::optional<plan::MemoryTable::Full::TargetCapacity> {
+        return plan::MemoryTable::Full::TargetCapacity{100, 0, 0};
+      };
+      be.seq_size = [](const plan::InterimQuoteRequest&) -> std::optional<flyx_seq_size> {
+        flyx_seq_size s{};
+        s.device_positions = 2048;
+        return s;
+      };
+      be.workspace_quote = [](const plan::InterimQuoteRequest&) -> std::optional<uint64_t> { return 0; };
+      return be;
+    };
+    auto base_entries = []() {
+      plan::MemoryEntry e;
+      e.layer = 0;
+      e.expert = 0;
+      e.kind = plan::MemoryEntry::Kind::moe_expert;
+      return std::vector<plan::MemoryEntry>{e};
+    };
+    auto base_req = []() {
+      auto r = canned_request();
+      r.gpu_layers = 1;
+      r.gpu_experts_per_layer = 1;
+      r.rows_per_pass = 1024;
+      r.kv_full_precision_rows = 0;
+      return r;
+    };
+
+    {
+      auto be = make_full_base();
+      plan::MemoryTable::Full full(std::move(be));
+      full.set_entries(base_entries());
+      auto neg_sess = base_req();
+      neg_sess.committed_sessions = -2;
+      std::string r1;
+      check(!full.memory_needed(neg_sess, &r1).has_value() && r1.find("committed_sessions") != std::string::npos,
+            "Full refuses negative committed_sessions");
+
+      auto empty_cur = base_req();
+      empty_cur.current_candidate_id = std::string("");
+      std::string r2;
+      check(!full.memory_needed(empty_cur, &r2).has_value() && r2.find("current_candidate_id") != std::string::npos,
+            "Full refuses empty current_candidate_id");
+    }
+    {
+      auto be = make_full_base();
+      be.seq_size = [](const plan::InterimQuoteRequest&) -> std::optional<flyx_seq_size> {
+        flyx_seq_size s{};
+        s.host = 50;
+        s.pinned = 100;
+        s.device_positions = 2048;
+        return s;
+      };
+      plan::MemoryTable::Full full(std::move(be));
+      full.set_entries(base_entries());
+      std::string r;
+      check(!full.memory_needed(base_req(), &r).has_value() && r.find("pinned exceeds host") != std::string::npos,
+            "Full refuses seq->pinned > seq->host");
+    }
+    {
+      auto be = make_full_base();
+      be.qsa_traffic_provenance = [](const plan::InterimQuoteRequest&)
+          -> std::optional<plan::MemoryTable::Full::Backend::QsaTrafficProvenance> { return std::nullopt; };
+      plan::MemoryTable::Full full(std::move(be));
+      full.set_entries(base_entries());
+      std::string r;
+      check(!full.memory_needed(base_req(), &r).has_value() && r.find("QSA traffic provenance") != std::string::npos,
+            "Full refuses when installed qsa_traffic_provenance returns nullopt");
+    }
+    {
+      auto be = make_full_base();
+      be.mtp_quote = [](const plan::InterimQuoteRequest&) {
+        plan::MemoryTable::Full::MtpQuote m;
+        // bills left 0, yet decode_predict_traffic carries nonzero bytes!
+        m.prefill_context_traffic = {0, TP::prefill, TU::bytes_per_pass, TS::backend_exact, ""};
+        m.decode_context_traffic = {0, TP::decode, TU::bytes_per_round, TS::backend_exact, ""};
+        m.decode_predict_traffic = {64, TP::decode, TU::bytes_per_step, TS::backend_exact, ""};
+        return m;
+      };
+      plan::MemoryTable::Full full(std::move(be));
+      auto entries = base_entries();
+      plan::MemoryEntry mtp;
+      mtp.layer = 1;
+      mtp.kind = plan::MemoryEntry::Kind::mtp_tail;
+      entries.push_back(mtp);
+      full.set_entries(entries);
+      std::string r;
+      check(!full.memory_needed(base_req(), &r).has_value() &&
+                r.find("inconsistent MTP traffic") != std::string::npos,
+            "Full refuses MTP bills == 0 paired with nonzero traffic");
+    }
+    {
+      // PLE reports host_pinned_bytes > 0 on a GPU-tagged table entry without link traffic -> must refuse!
+      auto be = make_full_base();
+      be.ple_quote = [](const plan::InterimQuoteRequest&) {
+        plan::MemoryTable::Full::PleQuote p;
+        p.host_pinned_bytes = 64;
+        return p;
+      };
+      plan::MemoryTable::Full full(std::move(be));
+      auto entries = base_entries();
+      plan::MemoryEntry tbl;
+      tbl.layer = -1;
+      tbl.table = 0;
+      tbl.kind = plan::MemoryEntry::Kind::table_cell;
+      tbl.location = plan::MemoryLocation::gpu;
+      entries.push_back(tbl);
+      full.set_entries(entries);
+      std::string r;
+      check(!full.memory_needed(base_req(), &r).has_value() &&
+                r.find("missing PLE link traffic") != std::string::npos,
+            "Full refuses PLE host bytes without link traffic even without RAM table tag");
+    }
+    {
+      // PLE reports disk_staging_device_bytes > 0 on a GPU-tagged table entry without disk reads -> must refuse!
+      auto be = make_full_base();
+      be.ple_quote = [](const plan::InterimQuoteRequest&) {
+        plan::MemoryTable::Full::PleQuote p;
+        p.disk_staging_device_bytes = 64;
+        return p;
+      };
+      plan::MemoryTable::Full full(std::move(be));
+      auto entries = base_entries();
+      plan::MemoryEntry tbl;
+      tbl.layer = -1;
+      tbl.table = 0;
+      tbl.kind = plan::MemoryEntry::Kind::table_cell;
+      tbl.location = plan::MemoryLocation::gpu;
+      entries.push_back(tbl);
+      full.set_entries(entries);
+      std::string r;
+      check(!full.memory_needed(base_req(), &r).has_value() &&
+                r.find("missing PLE disk read") != std::string::npos,
+            "Full refuses PLE disk staging bytes without disk reads even without disk table tag");
+
+      // And with disk reads present but missing disk_staging_budget -> must refuse!
+      auto be2 = make_full_base();
+      be2.resource_snapshot = []() -> std::optional<plan::MemoryTable::Full::ResourceSnapshot> {
+        plan::MemoryTable::Full::ResourceSnapshot s;
+        s.free_vram = 32ull << 30;
+        s.pinned_host_budget = 16ull << 30;
+        s.pageable_host_budget = 16ull << 30;
+        s.total_host_budget = 32ull << 30;
+        s.disk_staging_budget = std::nullopt;
+        s.link_rate_bytes_per_ms = 3000.0;
+        return s;
+      };
+      be2.ple_quote = [](const plan::InterimQuoteRequest&) {
+        plan::MemoryTable::Full::PleQuote p;
+        p.disk_staging_device_bytes = 64;
+        p.prefill_disk_reads = DRT::not_applicable(TP::prefill);
+        p.decode_disk_reads = DRT::not_applicable(TP::decode);
+        return p;
+      };
+      plan::MemoryTable::Full full2(std::move(be2));
+      full2.set_entries(entries);
+      std::string r2;
+      check(!full2.memory_needed(base_req(), &r2).has_value() &&
+                r2.find("missing disk staging budget") != std::string::npos,
+            "Full refuses PLE disk staging bytes when disk_staging_budget is nullopt");
     }
   }
 
