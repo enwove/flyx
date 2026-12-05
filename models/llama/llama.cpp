@@ -342,19 +342,29 @@ interfaces::LayerWork llama_layer_work(const interfaces::LayerWorkInput& in, con
     return out;
   }
   auto elem_bytes = [](flyx_dtype dtype) -> double {
+    // Block-quantized dtypes bill their logical per-element bytes from the
+    // block geometry (include/flyx/backend_abi.h), matching SpeedTable::
+    // dtype_bytes; dense dtypes use their element width.
+    const int32_t values = flyx_block_values(int32_t(dtype));
+    const int32_t bytes = flyx_block_bytes(int32_t(dtype));
+    if (values > 0 && bytes > 0) return double(bytes) / double(values);
     switch (dtype) {
       case FLYX_DT_BF16:
       case FLYX_DT_F16:
         return 2.0;
       case FLYX_DT_F32:
+      case FLYX_DT_I32:
+      case FLYX_DT_U32:
         return 4.0;
       case FLYX_DT_F64:
+      case FLYX_DT_I64:
         return 8.0;
       case FLYX_DT_U8:
       case FLYX_DT_F8E4M3:
         return 1.0;
       case FLYX_DT_NVFP4:
-        return 0.5625;
+      case FLYX_DT_GGML_MXFP4:
+        return 0.5625;  // 4.5 bits: value bits plus amortized scales
       default:
         break;
     }
@@ -473,13 +483,12 @@ interfaces::LayerWork llama_layer_work(const interfaces::LayerWorkInput& in, con
     out.stages[size_t(cpu)].needs_sync = true;
     if (d2h >= 0) out.stages[size_t(cpu)].depends_on.push_back(d2h);
   }
-  // GPU attention segment over the tiled KV.
+  // GPU attention segment over the tiled KV (scores and context; the output
+  // projection is its own stage below so 100% CPU attention never drops it).
   int gpu = -1;
   if (gpu_pairs > 0 || cpu_pairs == 0) {
-    gpu = add_stage("attn_gpu", WorkStage::Device::gpu,
-                    tiled_gpu_kv + 2.0 * double(r) * double(H) * cb + o_params * wb,
-                    4.0 * gpu_pairs * double(nh) * double(hd) + 2.0 * double(r) * o_params,
-                    in.shape.compute_dtype);
+    gpu = add_stage("attn_gpu", WorkStage::Device::gpu, tiled_gpu_kv + 2.0 * double(r) * double(H) * cb,
+                    4.0 * gpu_pairs * double(nh) * double(hd), in.shape.compute_dtype);
     out.stages[size_t(gpu)].depends_on.push_back(front);
   }
   // Partial-result return and GPU merge of the two segments.
@@ -495,7 +504,18 @@ interfaces::LayerWork llama_layer_work(const interfaces::LayerWorkInput& in, con
     if (h2d >= 0) out.stages[size_t(merge)].depends_on.push_back(h2d);
     if (gpu >= 0) out.stages[size_t(merge)].depends_on.push_back(gpu);
   }
-  const int attn_done = merge >= 0 ? merge : (gpu >= 0 ? gpu : front);
+  // Output projection after the merge (or directly after the GPU segment):
+  // the GPU follow-up that the attention merge feeds.
+  int attn_o = add_stage("attn_o", WorkStage::Device::gpu, o_params * wb + 2.0 * double(r) * double(H) * cb,
+                         2.0 * double(r) * o_params, in.shape.compute_dtype);
+  if (merge >= 0) {
+    out.stages[size_t(attn_o)].depends_on.push_back(merge);
+  } else if (gpu >= 0) {
+    out.stages[size_t(attn_o)].depends_on.push_back(gpu);
+  } else {
+    out.stages[size_t(attn_o)].depends_on.push_back(front);
+  }
+  const int attn_done = attn_o;
 
   // Newly produced KV write-back, emitted ONCE.
   int wback = add_stage("kv_writeback", WorkStage::Device::gpu, kv_new_bytes, 0, in.shape.kv_dtype);

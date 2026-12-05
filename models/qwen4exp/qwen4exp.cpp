@@ -791,19 +791,29 @@ interfaces::LayerWork qwen4exp_layer_work(const interfaces::LayerWorkInput& in, 
     return out;
   }
   auto elem_bytes = [](flyx_dtype dtype) -> double {
+    // Block-quantized dtypes bill their logical per-element bytes from the
+    // block geometry (include/flyx/backend_abi.h), matching SpeedTable::
+    // dtype_bytes; dense dtypes use their element width.
+    const int32_t values = flyx_block_values(int32_t(dtype));
+    const int32_t bytes = flyx_block_bytes(int32_t(dtype));
+    if (values > 0 && bytes > 0) return double(bytes) / double(values);
     switch (dtype) {
       case FLYX_DT_BF16:
       case FLYX_DT_F16:
         return 2.0;
       case FLYX_DT_F32:
+      case FLYX_DT_I32:
+      case FLYX_DT_U32:
         return 4.0;
       case FLYX_DT_F64:
+      case FLYX_DT_I64:
         return 8.0;
       case FLYX_DT_U8:
       case FLYX_DT_F8E4M3:
         return 1.0;
       case FLYX_DT_NVFP4:
-        return 0.5625;
+      case FLYX_DT_GGML_MXFP4:
+        return 0.5625;  // 4.5 bits: value bits plus amortized scales
       default:
         break;
     }
@@ -945,10 +955,8 @@ interfaces::LayerWork qwen4exp_layer_work(const interfaces::LayerWorkInput& in, 
   }
   int gpu = -1;
   if (gpu_pairs > 0 || cpu_pairs == 0) {
-    gpu = add_stage("attn_gpu", WorkStage::Device::gpu,
-                    tiled_gpu_kv + 2.0 * double(r) * double(H) * cb + o_params * wb,
-                    4.0 * gpu_pairs * double(nh) * double(hd) + 2.0 * double(r) * o_params,
-                    in.shape.compute_dtype);
+    gpu = add_stage("attn_gpu", WorkStage::Device::gpu, tiled_gpu_kv + 2.0 * double(r) * double(H) * cb,
+                    4.0 * gpu_pairs * double(nh) * double(hd), in.shape.compute_dtype);
     out.stages[size_t(gpu)].depends_on.push_back(front);
   }
   int h2d = -1, merge = -1;
@@ -963,7 +971,18 @@ interfaces::LayerWork qwen4exp_layer_work(const interfaces::LayerWorkInput& in, 
     if (h2d >= 0) out.stages[size_t(merge)].depends_on.push_back(h2d);
     if (gpu >= 0) out.stages[size_t(merge)].depends_on.push_back(gpu);
   }
-  const int attn_done = merge >= 0 ? merge : (gpu >= 0 ? gpu : front);
+  // Output projection after the merge (or directly after the GPU segment):
+  // the GPU follow-up that the attention merge feeds.
+  int attn_o = add_stage("attn_o", WorkStage::Device::gpu, o_params * wb + 2.0 * double(r) * double(H) * cb,
+                         2.0 * double(r) * o_params, in.shape.compute_dtype);
+  if (merge >= 0) {
+    out.stages[size_t(attn_o)].depends_on.push_back(merge);
+  } else if (gpu >= 0) {
+    out.stages[size_t(attn_o)].depends_on.push_back(gpu);
+  } else {
+    out.stages[size_t(attn_o)].depends_on.push_back(front);
+  }
+  const int attn_done = attn_o;
 
   int wback = add_stage("kv_writeback", WorkStage::Device::gpu, kv_new_bytes, 0, in.shape.kv_dtype);
   if (in.placement.write_kv_to_host) {
@@ -1007,7 +1026,7 @@ interfaces::LayerWork qwen4exp_layer_work(const interfaces::LayerWorkInput& in, 
   }
   const bool cold_on_cpu = cold_rows > 0 && in.placement.cold_path != interfaces::ColdPath::gpu_reads_ram;
 
-  int moe_d2h = -1, moe_cpu = -1, moe_h2d = -1, moe_merge = -1, moe_gpu = -1;
+  int moe_d2h = -1, moe_cpu = -1, moe_h2d = -1, moe_merge = -1, moe_gpu = -1, moe_cold_h2d = -1;
   if (cold_on_cpu) {
     moe_d2h = add_stage("moe_d2h", WorkStage::Device::pcie_d2h, cold_rows * double(H) * cb, 0,
                         in.shape.compute_dtype);
@@ -1033,31 +1052,37 @@ interfaces::LayerWork qwen4exp_layer_work(const interfaces::LayerWorkInput& in, 
     out.stages[size_t(moe_h2d)].needs_copy_start = cold_rows > 0;
     out.stages[size_t(moe_h2d)].depends_on.push_back(moe_cpu);
   }
-  // Hot experts (and cold ones where the GPU reads host RAM) on the GPU.
+  // Hot experts on the GPU. Mapped cold experts (gpu_reads_ram): only active
+  // experts (rows_e > 0) are read at all; their weights transfer over PCIe
+  // H2D in moe_cold_h2d, and their FLOPs join moe_gpu without double-counting
+  // the cold weight bytes as VRAM reads.
   {
     double hot_bytes = 0;
     double hot_flops = 0;
     for (int e = 0; e < E; ++e) {
-      if (!expert_hot(e)) continue;
+      if (!expert_hot(e) || rows_e[size_t(e)] <= 0) continue;
       hot_bytes += expert_w_one;
       hot_flops += EI > 0 ? 6.0 * rows_e[size_t(e)] * double(H) * double(EI) : 0;
     }
     if (in.placement.cold_path == interfaces::ColdPath::gpu_reads_ram && has_gpu_list) {
-      // Mapped cold experts: their weights read from host RAM through a
-      // host staging stage, then GPU compute.
-      double mapped_bytes = 0;
+      double cold_active_bytes = 0;
+      double cold_active_flops = 0;
       for (int e = 0; e < E; ++e) {
-        if (!is_hot[size_t(e)]) mapped_bytes += EI > 0 ? 3.0 * double(H) * double(EI) * wb : 0;
+        if (is_hot[size_t(e)] || rows_e[size_t(e)] <= 0) continue;
+        cold_active_bytes += EI > 0 ? 3.0 * double(H) * double(EI) * wb : 0;
+        cold_active_flops += EI > 0 ? 6.0 * rows_e[size_t(e)] * double(H) * double(EI) : 0;
       }
-      if (mapped_bytes > 0) {
-        const int host_read =
-            add_stage("moe_host_read", WorkStage::Device::host_ram_stage, mapped_bytes, 0, in.shape.weight_dtype);
-        out.stages[size_t(host_read)].depends_on.push_back(router);
-        hot_bytes += mapped_bytes;
+      if (cold_active_bytes > 0) {
+        moe_cold_h2d = add_stage("moe_cold_h2d", WorkStage::Device::pcie_h2d, cold_active_bytes, 0,
+                                 in.shape.weight_dtype);
+        out.stages[size_t(moe_cold_h2d)].pinned_host = true;
+        out.stages[size_t(moe_cold_h2d)].needs_copy_start = true;
+        out.stages[size_t(moe_cold_h2d)].depends_on.push_back(router);
         moe_gpu = add_stage("moe_gpu", WorkStage::Device::gpu,
-                            hot_bytes + 2.0 * double(r) * double(H) * cb, hot_flops, in.shape.compute_dtype);
+                            hot_bytes + 2.0 * double(r) * double(H) * cb, hot_flops + cold_active_flops,
+                            in.shape.compute_dtype);
         out.stages[size_t(moe_gpu)].depends_on.push_back(router);
-        out.stages[size_t(moe_gpu)].depends_on.push_back(host_read);
+        out.stages[size_t(moe_gpu)].depends_on.push_back(moe_cold_h2d);
       } else {
         moe_gpu = add_stage("moe_gpu", WorkStage::Device::gpu,
                             hot_bytes + 2.0 * double(r) * double(H) * cb, hot_flops, in.shape.compute_dtype);

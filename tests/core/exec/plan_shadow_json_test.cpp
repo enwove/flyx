@@ -33,7 +33,7 @@ int main() {
     plan::OffloadCandidate s;
     s.candidate_id = "L2/E8/R1024";
     s.quote_epoch = 3;
-    s.quote_id = 7;
+    s.quote_id = "q7";
     s.whole_ms = 60.0;
     s.prefill_ms = 40.0;
     s.decode_ms = 15.0;
@@ -58,8 +58,10 @@ int main() {
     for (const bool compact : {false, true}) {
       const std::string j = plan_record_json(r, compact);
       check(j.find("\"top_candidates\"") != std::string::npos &&
-                j.find("L2/E8/R1024") != std::string::npos,
-            "populated top_candidates is emitted with its candidate_id");
+                j.find("L2/E8/R1024") != std::string::npos &&
+                j.find("\"quote_id\"") != std::string::npos && j.find("q7") != std::string::npos &&
+                j.find("\"prefill\"") != std::string::npos && j.find("\"decode\"") != std::string::npos,
+            "populated top_candidates is emitted with its candidate_id, string quote_id, and placements");
       check(j.find("\"rejected_candidates\"") != std::string::npos &&
                 j.find("incomplete estimate") != std::string::npos,
             "populated rejected_candidates is emitted with its reason");

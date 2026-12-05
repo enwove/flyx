@@ -29,8 +29,8 @@ one shared interface in `core/interfaces/`), and outputs an ordered list of
 dependent stages. A background hardware table (`SpeedTable`, L1) records only
 uniformly measured rates and fixed costs, each labeled how it was established
 (`TimeCountedBy`: `measurement`, `physics_estimate`, `unknown`). L2 quotes
-bytes, fit, and switch feasibility per candidate (`CandidateQuote`, fake in
-PR 1). L3 combines work with rates through dependency-ordered stage
+bytes, fit, and switch feasibility per candidate (fake in PR 1; PR 2 owns
+`MemoryTable` and `CandidateQuote`). L3 combines work with rates through dependency-ordered stage
 scheduling, ranks, and serves microsecond lookups from an immutable
 `BestCandidateTable` via `pick_candidate`. L4 applies the winning quote.
 Estimates rank labeled; only measurements (or provable conservative bounds)
@@ -48,7 +48,7 @@ reason to fall back. `WiderIsSlower` pairs are that defect signal.
 |---|---|---|
 | Per-layer work `layer_work` (model code, `models/`) | Given L2 placement, rows `r`, context position `p`, and per-expert rows: the ordered dependent stages, each with device, precision, bytes, and flops | Hardware rates; placement decisions |
 | L1 `SpeedTable` (`core/plan/speed_table.h`) | Uniform hardware rates and fixed costs, each labeled `measurement` / `physics_estimate` / `unknown`; staged samples `measured_stage_ms` | Fit; choices |
-| L2 MemoryTable / `CandidateQuote` | Bytes, fit, and switch feasibility per candidate; one immutable `(epoch, quote_id)` binding every executed edge | Speed |
+| L2 MemoryTable (PR 2 owns it and `CandidateQuote`) | Bytes, fit, and switch feasibility per candidate; one immutable `(epoch, quote_id)` binding every executed edge (PR 1's minimal pricing input `RankCandidateQuote`) | Speed |
 | L3 ranking (`core/plan/rank_candidates.h`) | Dependency-ordered pricing, ordering, anti-flap, `BestCandidateTable` / `pick_candidate` | Layer-kind branches (zero `if kind` in L3); device access |
 | L4 `apply_candidate` | Applies the chosen candidate under its quote | Re-ranking |
 
@@ -79,16 +79,21 @@ by `SpeedTable` and is gone.
 
 ## 2. One candidate: prefill + decode + the switches
 
-`OffloadCandidate` names the execution identity; `CandidateQuote` carries its
-one immutable `(epoch, quote_id)` binding every edge that will actually
-execute:
+`OffloadCandidate` names the execution identity and carries BOTH priced
+placements (`prefill` and `decode`, kept distinct) plus the priced totals.
+PR 2 owns `CandidateQuote` and `MemoryTable`. PR 1 defines the minimal
+pricing input `RankCandidateQuote`: its one immutable `(epoch, quote_id)`
+(string `quote_id`) binding every edge that will actually execute:
 
 1. `current_to_prefill` (present whenever the current placement differs from
    prefill's),
 2. `prefill`,
-3. `prefill_to_prefill`... `prefill_to_decode` (present whenever prefill's
-   placement differs from decode's),
+3. `prefill_to_decode` (present whenever prefill's placement differs from
+   decode's),
 4. `decode`.
+
+Zero rate fields live on the workload, the phase quotes, the switch edges,
+or the quote: all rates live solely in `SpeedTable`.
 
 A `Placement` fixes `gpu_layers`, `gpu_experts_per_layer`, `rows_per_pass`,
 `order` (`pass_by_pass` / `layer_by_layer`), `cold_path`
@@ -281,6 +286,7 @@ Types are `CamelCase`; fields, functions, and files are `snake_case`. No
 | `pick_candidate` | Microsecond winning-candidate lookup |
 
 Kept: `pcie_bytes_per_ms`, `disk_read_bytes_per_ms`, `BytesCountedBy`
-(`backend_formula` / `measurement` / `estimate`), `CandidateQuote`,
-`min_tokens_per_second`, `OffloadCandidate`, `RejectedCandidate`,
-`WiderIsSlower`.
+(`backend_formula` / `measurement` / `estimate`), `RankCandidateQuote`
+(PR 1's minimal pricing input; PR 2 owns `CandidateQuote`),
+`min_tokens_per_second`, `OffloadCandidate` (carrying `prefill` and `decode`
+placements), `RejectedCandidate`, `WiderIsSlower`.

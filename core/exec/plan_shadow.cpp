@@ -112,7 +112,9 @@ nlohmann::ordered_json offload_candidate_json(const plan::OffloadCandidate& p) {
                            {"gpu_experts_per_layer", p.gpu_experts_per_layer},
                            {"rows_per_pass", p.rows_per_pass},
                            {"quote_epoch", p.quote_epoch},
-                           {"quote_id", p.quote_id}};
+                           {"quote_id", p.quote_id},
+                           {"prefill", plan::placement_key(p.prefill)},
+                           {"decode", plan::placement_key(p.decode)}};
   // Totals are absent (null, never 0) where a pass lacked evidence; ranked
   // output never holds them that way.
   j["whole_ms"] = p.whole_ms ? nlohmann::ordered_json(*p.whole_ms) : nlohmann::ordered_json(nullptr);

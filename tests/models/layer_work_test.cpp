@@ -220,13 +220,16 @@ int main() {
     const int router = stage_index(w, "moe_router");
     const int cpu = stage_index(w, "moe_cpu");
     const int gpu = stage_index(w, "moe_gpu");
+    const int attn_o = stage_index(w, "attn_o");
     check(merge < 0, "no CPU attention segment: no attn_merge stage");
     check(router >= 0 && cpu >= 0 && gpu >= 0, "router and both expert paths emitted");
+    check(attn_o >= 0, "combined layer emits attn_o after the GPU segment");
     if (router >= 0) {
       bool after_attn = false;
       for (int dep : w.stages[size_t(router)].depends_on) {
         const std::string& id = w.stages[size_t(dep)].stage_id;
-        if (id == "attn_gpu" || id == "attn_merge" || id == "kv_writeback") after_attn = true;
+        if (id == "attn_gpu" || id == "attn_merge" || id == "attn_o" || id == "kv_writeback")
+          after_attn = true;
       }
       check(after_attn, "moe_router depends on attention completion");
       check(router < cpu && router < gpu, "experts run after the router");
@@ -258,6 +261,90 @@ int main() {
     for (const auto& s : resident.stages) resident_bytes += s.bytes;
     for (const auto& s : streamed.stages) streamed_bytes += s.bytes;
     check(streamed_bytes != resident_bytes, "byte totals differ across placements");
+  }
+
+  {  // 100% CPU attention still emits attn_o after attn_merge.
+    auto in = llama_input(64, 4096);
+    in.placement.cpu_kv_begin = 0;
+    in.placement.cpu_kv_end = 1 << 20;  // every pair on the CPU
+    const auto w = models::llama::llama_layer_work(in, llama_dims());
+    check(w.gpu_attention_pairs == 0 && w.cpu_attention_pairs > 0, "100% CPU attention serves no GPU pairs");
+    check(!find_stage(w, "attn_gpu"), "no GPU segment emits no attn_gpu stage");
+    const interfaces::WorkStage* o = find_stage(w, "attn_o");
+    check(o, "100% CPU attention still emits attn_o after attn_merge");
+    if (o) {
+      bool after_merge = false;
+      for (int dep : o->depends_on) {
+        if (w.stages[size_t(dep)].stage_id == "attn_merge") after_merge = true;
+      }
+      check(after_merge, "attn_o is the GPU follow-up the merge feeds");
+    }
+  }
+
+  {  // Mapped cold experts (gpu_reads_ram): PCIe H2D transfer plus cold
+    // FLOPs in moe_gpu, zero-row experts unread.
+    models::qwen4exp::Qwen4ExpLayerDims d;
+    d.hidden = 512;
+    d.n_heads = 8;
+    d.n_kv = 2;
+    d.head_dim = 64;
+    d.n_experts = 8;
+    d.top_k = 2;
+    d.expert_inter = 256;
+    interfaces::ExpertRowCounts routed;
+    // Expert 7 serves zero rows: never read.
+    routed.rows_per_expert = {{64.0, 64.0, 64.0, 64.0, 64.0, 64.0, 64.0, 0.0}};
+    interfaces::LayerWorkInput in;
+    in.layer_index = 0;
+    in.shape.rows = 256;
+    in.shape.attention_q_tile_rows = 64;
+    in.placement.cold_path = interfaces::ColdPath::gpu_reads_ram;
+    in.placement.gpu_experts = {0, 1, 2, 3};
+    in.placement.cold_expert_indices = {4, 5, 6, 7};
+    in.expert_rows = &routed;
+    const auto w = models::qwen4exp::qwen4exp_layer_work(in, d);
+    const interfaces::WorkStage* h2d = find_stage(w, "moe_cold_h2d");
+    check(h2d && h2d->device == interfaces::WorkStage::Device::pcie_h2d,
+          "mapped cold experts emit moe_cold_h2d over PCIe H2D");
+    if (h2d) {
+      // Active cold experts 4-6 only: 3 experts' weights.
+      check(near(h2d->bytes, 3.0 * 3.0 * 512.0 * 256.0 * 2.0), "zero-row cold experts are not read");
+      check(h2d->pinned_host && h2d->needs_copy_start, "cold transfer is pinned with a copy start");
+      bool after_router = false;
+      for (int dep : h2d->depends_on) {
+        if (w.stages[size_t(dep)].stage_id == "moe_router") after_router = true;
+      }
+      check(after_router, "moe_cold_h2d follows the router");
+    }
+    const interfaces::WorkStage* mgpu = find_stage(w, "moe_gpu");
+    check(mgpu, "moe_gpu computes hot and mapped-cold experts");
+    if (mgpu) {
+      // Hot 0-3 (64 rows each) + mapped-cold 4-6 (64 rows each): 7 experts.
+      const double expert_flops = 6.0 * 64.0 * 512.0 * 256.0;
+      check(near(mgpu->flops, 7.0 * expert_flops), "moe_gpu includes cold FLOPs without VRAM double count");
+      bool after_cold = false;
+      for (int dep : mgpu->depends_on) {
+        if (w.stages[size_t(dep)].stage_id == "moe_cold_h2d") after_cold = true;
+      }
+      check(after_cold, "moe_gpu waits for the cold transfer");
+    }
+  }
+
+  {  // Quantized GGML dtypes bill sub-2-byte weights (block geometry, not 2.0).
+    auto in = llama_input(64, 1024);
+    const auto bf16 = models::llama::llama_layer_work(in, llama_dims());
+    in.shape.weight_dtype = FLYX_DT_GGML_Q4_K;
+    const auto q4k = models::llama::llama_layer_work(in, llama_dims());
+    const interfaces::WorkStage* f16 = find_stage(bf16, "ffn");
+    const interfaces::WorkStage* f4 = find_stage(q4k, "ffn");
+    check(f16 && f4, "FFN stages exist under both dtypes");
+    if (f16 && f4) {
+      // Weights bill block bytes, activations stay dense: exact by dtype.
+      const double acts = 2.0 * 64.0 * 512.0 * 2.0 + 64.0 * 1024.0 * 2.0;
+      check(near(f4->bytes, 3.0 * 512.0 * 1024.0 * 0.5625 + acts, 1e-6),
+            "GGML Q4_K weights bill block bytes (0.5625/B), not a flat 2.0");
+      check(near(f4->flops, f16->flops, 1e-9), "quantized weights change bytes, never FLOPs");
+    }
   }
 
   return flyx::test::finish("layer_work_test");
