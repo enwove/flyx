@@ -937,6 +937,129 @@ int main() {
     }
   }
 
+  {  // Full-span barrier verification: barrier released inside pre-move, post-move, or unfenced snapshot.
+    const auto cur = candidate("L8/E4/D2048/H0/S1024", 12ull << 30);
+    const auto want = candidate("L8/E2/D2048/H0/S1024", 10ull << 30);
+    {  // Barrier released inside pre-move snapshot() -> rejected, move() never called.
+      plan::ApplyRequest req;
+      req.current = cur;
+      req.desired = want;
+      req.reservation = reservation_for(want.candidate_id, 10ull << 30, 7);
+      req.quote = quote_for(want.candidate_id, 7, 10ull << 30);
+      req.move_requested = true;
+      req.quiescent = true;
+      bool held = true;
+      bool moved = false;
+      plan::ApplyBackend b = ok_backend(cur, want, 7);
+      b.barrier_held = [&held] { return held; };
+      b.move = [&moved] {
+        moved = true;
+        return 0;
+      };
+      auto orig_snap = b.snapshot;
+      b.snapshot = [&held, orig_snap]() {
+        held = false;
+        return orig_snap();
+      };
+      const plan::ApplyResult r = plan::apply_candidate(req, b);
+      check(r.status == plan::ApplyStatus::rejected,
+            "barrier released inside pre-move snapshot rejects");
+      check(!moved, "barrier lost during pre-move snapshot never calls move");
+    }
+    {  // Barrier released inside post-move snapshot() on apply_candidate -> isolated, keeps fence, never applied.
+      plan::ApplyRequest req;
+      req.current = cur;
+      req.desired = want;
+      req.reservation = reservation_for(want.candidate_id, 10ull << 30, 7);
+      req.quote = quote_for(want.candidate_id, 7, 10ull << 30);
+      req.move_requested = true;
+      req.quiescent = true;
+      bool held = true;
+      bool moved = false;
+      plan::ApplyBackend b;
+      b.verify_old = [] { return true; };
+      b.verify_new = [] { return true; };
+      b.barrier_held = [&held] { return held; };
+      b.move = [&moved] {
+        moved = true;
+        return 0;
+      };
+      b.snapshot = [cur, want, &held, &moved]() -> std::optional<plan::ApplyBackend::Snapshot> {
+        plan::ApplyBackend::Snapshot s;
+        s.epoch = moved ? 8 : 7;
+        s.candidate = moved ? want : cur;
+        s.device_free = 32ull << 30;
+        s.host_pinned_free = 16ull << 30;
+        s.host_pageable_free = 16ull << 30;
+        if (moved) held = false;  // release barrier inside post-move snapshot()
+        return s;
+      };
+      const plan::ApplyResult r = plan::apply_candidate(req, b);
+      check(r.status == plan::ApplyStatus::isolated,
+            "barrier released inside post-move snapshot isolates (never publishes applied)");
+      check(r.return_reserved, "post-move snapshot barrier loss keeps return fence intact");
+    }
+    {  // Barrier released inside post-move snapshot() on settle_return -> isolated, keeps fence.
+      const auto split = candidate("L8/E2/D2048/H0/S1024", 10ull << 30);
+      const auto restored = candidate("L8/E4/D2048/H0/S1024", 12ull << 30);
+      plan::ApplyRequest closing;
+      closing.current = split;
+      closing.desired = restored;
+      closing.reservation = reservation_for(restored.candidate_id, 12ull << 30, 7);
+      closing.quote = quote_for(restored.candidate_id, 7, 12ull << 30);
+      closing.move_requested = false;
+      closing.another_request_open = false;
+      closing.quiescent = true;
+      bool held = true;
+      bool moved = false;
+      plan::ApplyBackend b;
+      b.verify_old = [] { return true; };
+      b.verify_new = [] { return true; };
+      b.barrier_held = [&held] { return held; };
+      b.move = [&moved] {
+        moved = true;
+        return 0;
+      };
+      b.snapshot = [split, restored, &held, &moved]() -> std::optional<plan::ApplyBackend::Snapshot> {
+        plan::ApplyBackend::Snapshot s;
+        s.epoch = moved ? 8 : 7;
+        s.candidate = moved ? restored : split;
+        s.device_free = 32ull << 30;
+        s.host_pinned_free = 16ull << 30;
+        s.host_pageable_free = 16ull << 30;
+        if (moved) held = false;  // release barrier inside post-move snapshot()
+        return s;
+      };
+      const plan::ApplyResult r = plan::settle_return(closing, b);
+      check(r.status == plan::ApplyStatus::isolated,
+            "settle_return: barrier released inside post-move snapshot isolates");
+      check(r.return_reserved, "settle_return: post-move snapshot barrier loss keeps fence intact");
+    }
+    {  // Barrier released inside unfenced no-move snapshot() -> rejected, never applied.
+      plan::ApplyRequest req;
+      req.current = cur;
+      req.desired = cur;
+      req.reservation = reservation_for(cur.candidate_id, 12ull << 30, 7);
+      req.reservation.return_bytes = 0;
+      req.quote = quote_for(cur.candidate_id, 7, 12ull << 30);
+      req.quote->return_bytes = std::nullopt;
+      req.move_requested = false;
+      req.another_request_open = false;
+      req.quiescent = true;
+      bool held = true;
+      plan::ApplyBackend b = ok_backend(cur, cur, 7);
+      b.barrier_held = [&held] { return held; };
+      auto orig_snap = b.snapshot;
+      b.snapshot = [&held, orig_snap]() {
+        held = false;
+        return orig_snap();
+      };
+      const plan::ApplyResult r = plan::apply_candidate(req, b);
+      check(r.status == plan::ApplyStatus::rejected,
+            "unfenced no-move: barrier released inside snapshot rejects (never applies)");
+    }
+  }
+
   {  // Single coherent snapshot: post-move snapshot publishes all fields atomically from one snapshot.
     const auto cur = candidate("L8/E4/D2048/H0/S1024", 12ull << 30);
     const auto want = candidate("L8/E2/D2048/H0/S1024", 10ull << 30);

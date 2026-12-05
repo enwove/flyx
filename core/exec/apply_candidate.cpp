@@ -75,11 +75,19 @@ ApplyResult apply_candidate(const ApplyRequest& req, const ApplyBackend& backend
   const auto& q = *req.quote;
   if (req.reservation.pre_open && !req.move_requested)
     return rejected("pre-open reservation requires move_requested to open and publish");
+  if (!req.move_requested && !req.another_request_open && req.reservation.return_bytes > 0)
+    return settle_return(req, backend);
+
+  const bool applying_path = req.move_requested || !req.another_request_open;
+  if (applying_path && (!req.quiescent || !backend.barrier_held()))
+    return rejected("non-quiescent apply without held sole-request barrier");
 
   const std::optional<ApplyBackend::Snapshot> before = backend.snapshot();
   if (!before) return rejected("backend cannot report authoritative pre-move state");
   out.active = before->candidate;
   out.published_epoch = before->epoch;
+  if (applying_path && !backend.barrier_held())
+    return rejected("sole-request barrier lost during pre-move snapshot: nothing moved");
   if (req.reservation.quote_epoch != before->epoch)
     return rejected("stale quote epoch: reservation at " + std::to_string(req.reservation.quote_epoch) +
                     ", backend at " + std::to_string(before->epoch) + "; L2 re-quotes");
@@ -124,12 +132,7 @@ ApplyResult apply_candidate(const ApplyRequest& req, const ApplyBackend& backend
     out.return_reserved = true;
     return out;
   }
-  if (!req.quiescent || !backend.barrier_held())
-    return rejected("non-quiescent apply without held sole-request barrier");
   if (!req.move_requested) {
-    if (req.reservation.return_bytes > 0 && !req.reservation.pre_open) {
-      return settle_return(req, backend);
-    }
     if (!before->candidate.present || before->candidate.candidate_id != req.desired.candidate_id)
       return rejected("no move requested but backend active candidate != desired");
     if (!(*before->host_pinned_free == UINT64_MAX || req.reservation.host_pinned_bytes <= *before->host_pinned_free))
@@ -137,6 +140,8 @@ ApplyResult apply_candidate(const ApplyRequest& req, const ApplyBackend& backend
     if (!(*before->host_pageable_free == UINT64_MAX ||
           req.reservation.host_pageable_bytes <= *before->host_pageable_free))
       return rejected("pageable headroom short: reservation exceeds backend");
+    if (!backend.barrier_held())
+      return rejected("sole-request barrier lost during apply: nothing moved");
     publish_from_snapshot(*before, "no move requested and no request open: placement unchanged", &out);
     return out;
   }
@@ -166,7 +171,8 @@ ApplyResult apply_candidate(const ApplyRequest& req, const ApplyBackend& backend
   const int rc = backend.move();
   if (rc == 1 || rc == 2) {
     const bool intact = backend.verify_old();
-    if (!intact) return isolated("backend refusal with old placement unverifiable: nothing committable");
+    if (!intact || !backend.barrier_held())
+      return isolated("backend refusal with old placement unverifiable or barrier lost: nothing committable");
     return rejected("backend retryable refusal rc=" + std::to_string(rc) + ": old placement intact");
   }
   if (rc != 0) {
@@ -175,6 +181,8 @@ ApplyResult apply_candidate(const ApplyRequest& req, const ApplyBackend& backend
   if (!backend.verify_new()) return isolated("torn or unverifiable move: success reported but state does not verify");
   if (!backend.barrier_held()) return isolated("sole-request barrier lost during apply: nothing committable");
   const std::optional<ApplyBackend::Snapshot> after = backend.snapshot();
+  if (!backend.barrier_held())
+    return isolated("sole-request barrier lost during post-move snapshot: nothing committable");
   if (!after) return isolated("post-move snapshot missing: possibly torn, nothing committable");
   if (!(after->epoch > before->epoch))
     return isolated("post-move epoch not strictly advanced: possibly torn, nothing committable");
@@ -208,10 +216,16 @@ ApplyResult settle_return(const ApplyRequest& req, const ApplyBackend& backend) 
   const auto& q = *req.quote;
   if (req.reservation.pre_open || q.pre_open) return rejected("pre-open reservation cannot call settle_return");
 
+  const bool settling_physically = !req.another_request_open;
+  if (settling_physically && (!req.quiescent || !backend.barrier_held()))
+    return rejected("non-quiescent return settlement without held sole-request barrier");
+
   const std::optional<ApplyBackend::Snapshot> before = backend.snapshot();
   if (!before) return rejected("backend cannot report authoritative pre-settle state");
   out.active = before->candidate;
   out.published_epoch = before->epoch;
+  if (settling_physically && !backend.barrier_held())
+    return rejected("sole-request barrier lost during pre-settle snapshot: nothing moved");
   if (req.reservation.quote_epoch != before->epoch)
     return rejected("stale quote epoch at settle: reservation at " + std::to_string(req.reservation.quote_epoch) +
                     ", backend at " + std::to_string(before->epoch) + "; L2 re-quotes");
@@ -236,8 +250,6 @@ ApplyResult settle_return(const ApplyRequest& req, const ApplyBackend& backend) 
     out.return_reserved = true;
     return out;
   }
-  if (!req.quiescent || !backend.barrier_held())
-    return rejected("non-quiescent return settlement without held sole-request barrier");
   if (q.upload_bytes) {
     if (*q.upload_bytes > *before->device_free)
       return rejected("settle device headroom short: upload exceeds backend");
@@ -250,7 +262,8 @@ ApplyResult settle_return(const ApplyRequest& req, const ApplyBackend& backend) 
   if (!backend.move) return rejected("no backend move entry: nothing settled");
   const int rc = backend.move();
   if (rc == 1 || rc == 2) {
-    if (!backend.verify_old()) return isolated("settle refusal with old placement unverifiable");
+    if (!backend.verify_old() || !backend.barrier_held())
+      return isolated("settle refusal with old placement unverifiable or barrier lost");
     out.status = ApplyStatus::return_later;
     out.reason = "return still due: backend holds lent pages (rc=" + std::to_string(rc) + ")";
     out.return_reserved = true;
@@ -260,6 +273,8 @@ ApplyResult settle_return(const ApplyRequest& req, const ApplyBackend& backend) 
   if (!backend.verify_new()) return isolated("torn return: restored placement does not verify");
   if (!backend.barrier_held()) return isolated("sole-request barrier lost during apply: nothing committable");
   const std::optional<ApplyBackend::Snapshot> after = backend.snapshot();
+  if (!backend.barrier_held())
+    return isolated("sole-request barrier lost during post-move snapshot: nothing committable");
   if (!after) return isolated("settle post-move snapshot missing: possibly torn, nothing committable");
   if (!(after->epoch > before->epoch))
     return isolated("settle epoch not strictly advanced: possibly torn, nothing committable");
