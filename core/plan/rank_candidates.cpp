@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-#include "core/plan/rank_shapes.h"
+#include "core/plan/rank_candidates.h"
 
 #include <algorithm>
 #include <cmath>
@@ -14,10 +14,10 @@ uint64_t sat_add(uint64_t a, uint64_t b) {
   return a > UINT64_MAX - b ? UINT64_MAX : a + b;
 }
 
-// Explicit workspace quote for pass_rows; missing is unknown (never 0).
-bool workspace_at(const ShapeInputs& in, int pass_rows, uint64_t* bytes) {
+// Explicit workspace quote for rows_per_pass; missing is unknown (never 0).
+bool workspace_at(const CandidateInputs& in, int rows_per_pass, uint64_t* bytes) {
   for (const auto& w : in.ledger.workspace)
-    if (w.pass_rows == pass_rows) {
+    if (w.rows_per_pass == rows_per_pass) {
       *bytes = w.bytes;
       return true;
     }
@@ -27,24 +27,24 @@ bool workspace_at(const ShapeInputs& in, int pass_rows, uint64_t* bytes) {
 // Quotes of one kind whose scope matches the call, sorted by rows ascending.
 // Other-scope entries are invisible here: a wall sample prices a candidate
 // only on a scope match, and anomaly checks never compare across scopes.
-std::vector<const Measurements::Quote*> matching_quotes(const Measurements& in, Measurements::Kind kind) {
-  std::vector<const Measurements::Quote*> out;
+std::vector<const StartupMeasurements::Quote*> matching_quotes(const StartupMeasurements& in, StartupMeasurements::Kind kind) {
+  std::vector<const StartupMeasurements::Quote*> out;
   for (const auto& q : in.quotes)
     if (q.kind == kind && q.scope == in.scope && q.rows > 0 && q.ms >= 0) out.push_back(&q);
   std::sort(out.begin(), out.end(),
-            [](const Measurements::Quote* a, const Measurements::Quote* b) { return a->rows < b->rows; });
+            [](const StartupMeasurements::Quote* a, const StartupMeasurements::Quote* b) { return a->rows < b->rows; });
   return out;
 }
 
 // Whether width rows lies inside the run's quoted [min, max] rows.
-bool run_covers(const std::vector<const Measurements::Quote*>& run, int rows) {
+bool run_covers(const std::vector<const StartupMeasurements::Quote*>& run, int rows) {
   return !run.empty() && rows >= run.front()->rows && rows <= run.back()->rows;
 }
 
 // The run's quoted time at rows: the exact point, else linear interpolation
 // between the bracketing points (same kind and scope throughout, mirroring
 // PassCompute::at within the quoted interval).
-double run_at(const std::vector<const Measurements::Quote*>& run, int rows) {
+double run_at(const std::vector<const StartupMeasurements::Quote*>& run, int rows) {
   // Caller guarantees run_covers(run, rows) and a non-empty run.
   if (run.size() == 1) return std::max(0.0, run.front()->ms);
   size_t lo = 0;
@@ -59,7 +59,7 @@ double run_at(const std::vector<const Measurements::Quote*>& run, int rows) {
 
 // Overlap evidence at an exact width within one kind run: any entry there
 // carries the flag. The flag is per entry, never inferred across widths.
-bool run_overlap(const std::vector<const Measurements::Quote*>& run, int rows) {
+bool run_overlap(const std::vector<const StartupMeasurements::Quote*>& run, int rows) {
   for (const auto* q : run)
     if (q->rows == rows && q->overlap_evidenced) return true;
   return false;
@@ -70,28 +70,28 @@ int qsa_start_of(const JointShape& shape, const PlanPoint& p) {
   return sink > 0 ? sink : p.device_positions;
 }
 
-PlanPoint plan_of(const ShapeInputs& in, const LedgerQuote::Level& level, int pass_rows, double qsa_prior) {
+PlanPoint plan_of(const CandidateInputs& in, const LedgerQuote::Level& level, int rows_per_pass, double qsa_prior) {
   PlanPoint p;
-  p.experts = level.resident_experts_per_layer;
+  p.experts = level.gpu_experts_per_layer;
   p.device_positions = level.device_positions;
   p.hosted = level.hosted_copies;
   p.strata_from = level.strata_from;
-  p.rows = pass_rows;
+  p.rows = rows_per_pass;
   p.qsa_round = qsa_prior;
   p.qsa_prompt = qsa_prior;
   p.max_ctx = in.workload.ctx;
   return p;
 }
 
-std::string placement_id_of(const LedgerQuote::Level& level, int pass_rows) {
+std::string candidate_id_of(const LedgerQuote::Level& level, int rows_per_pass) {
   char buf[160];
-  std::snprintf(buf, sizeof(buf), "L%d/E%d/D%d/H%d/S%d/R%d", level.resident_layers,
-                level.resident_experts_per_layer, level.device_positions, level.hosted_copies,
-                level.strata_from, pass_rows);
+  std::snprintf(buf, sizeof(buf), "L%d/E%d/D%d/H%d/S%d/R%d", level.gpu_layers,
+                level.gpu_experts_per_layer, level.device_positions, level.hosted_copies,
+                level.strata_from, rows_per_pass);
   return buf;
 }
 
-bool decode_bound_holds(const JointShape& shape, const PlanPoint& p, const ShapeInputs& in, double rate,
+bool decode_bound_holds(const JointShape& shape, const PlanPoint& p, const CandidateInputs& in, double rate,
                         double tokens_per_round, int decode_rows) {
   const double target_tok_s = in.workload.target_tok_s;
   if (!(target_tok_s > 0)) return true;
@@ -137,9 +137,9 @@ int64_t grid_step(int align, int base_rows) {
 // slower per row than a narrower one. Less amortization must not cost more a
 // row, so either endpoint (or the interval between them) is unphysical.
 // Kinds and scopes never compare across.
-std::vector<TimingAnomaly> find_timing_anomalies(const std::vector<const Measurements::Quote*>& run,
-                                                 Measurements::Kind kind, const std::string& scope) {
-  std::vector<TimingAnomaly> out;
+std::vector<WiderIsSlower> find_timing_anomalies(const std::vector<const StartupMeasurements::Quote*>& run,
+                                                 StartupMeasurements::Kind kind, const std::string& scope) {
+  std::vector<WiderIsSlower> out;
   for (size_t i = 1; i < run.size(); ++i) {
     const auto& narrow = *run[i - 1];
     const auto& wide = *run[i];
@@ -155,7 +155,7 @@ std::vector<TimingAnomaly> find_timing_anomalies(const std::vector<const Measure
 // Whether a priced pass of `tail` rows draws its cost from a suspect
 // interval of the same timing kind: the quoted (or interpolated) time there
 // is unphysical, so the candidate is marked. Marking never changes the order.
-bool uses_suspect_timing(int tail, const std::vector<TimingAnomaly>& anomalies, Measurements::Kind kind) {
+bool uses_timing_looks_wrong(int tail, const std::vector<WiderIsSlower>& anomalies, StartupMeasurements::Kind kind) {
   for (const auto& a : anomalies)
     if (a.kind == kind && tail >= a.narrower_rows && tail <= a.wider_rows) return true;
   return false;
@@ -163,9 +163,9 @@ bool uses_suspect_timing(int tail, const std::vector<TimingAnomaly>& anomalies, 
 
 }  // namespace
 
-std::string ranked_shape_name(const RankedShape& p) { return p.placement_id; }
+std::string offload_candidate_name(const OffloadCandidate& p) { return p.candidate_id; }
 
-std::vector<int> shape_row_grid(const ShapeInputs& in) {
+std::vector<int> candidate_row_grid(const CandidateInputs& in) {
   const int align = std::max(1, in.grid.align);
   if (in.grid.max_rows <= 0 || in.workload.ctx <= 0) return {};
   const int64_t step = grid_step(align, in.grid.base_rows);
@@ -184,8 +184,8 @@ std::vector<int> shape_row_grid(const ShapeInputs& in) {
   return grid;
 }
 
-std::vector<RankedShape> rank_shapes(const ShapeInputs& in, std::vector<ShapeRefusal>* refused,
-                                    std::vector<TimingAnomaly>* anomalies) {
+std::vector<OffloadCandidate> rank_candidates(const CandidateInputs& in, std::vector<RejectedCandidate>* refused,
+                                    std::vector<WiderIsSlower>* anomalies) {
   auto refuse = [&](const std::string& id, const std::string& reason) {
     if (refused) refused->push_back({id, reason});
   };
@@ -212,7 +212,7 @@ std::vector<RankedShape> rank_shapes(const ShapeInputs& in, std::vector<ShapeRef
   // traffic, which the shared byte model does not supply.
   for (size_t i = 1; i < in.ledger.levels.size(); ++i) {
     const auto& a = in.ledger.levels.front(), &b = in.ledger.levels[i];
-    if (a.resident_layers != b.resident_layers || a.device_positions != b.device_positions ||
+    if (a.gpu_layers != b.gpu_layers || a.device_positions != b.device_positions ||
         a.hosted_copies != b.hosted_copies || a.strata_from != b.strata_from) {
       refuse("", "mixed layer/KV scope: P0 ranks one layer placement and K/V layout only");
       return {};
@@ -258,11 +258,11 @@ std::vector<RankedShape> rank_shapes(const ShapeInputs& in, std::vector<ShapeRef
   // Suspect measurements are reported even where nothing ranks; they never
   // change the order. Each kind run in the call's scope is checked within
   // itself: kinds and scopes never compare across.
-  using Kind = Measurements::Kind;
-  const std::vector<const Measurements::Quote*> wall_run = matching_quotes(in.measured, Kind::wall_end_to_end);
-  const std::vector<const Measurements::Quote*> compute_run = matching_quotes(in.measured, Kind::compute_only);
-  const std::vector<const Measurements::Quote*> bound_run = matching_quotes(in.measured, Kind::compute_lower_bound);
-  std::vector<TimingAnomaly> suspect =
+  using Kind = StartupMeasurements::Kind;
+  const std::vector<const StartupMeasurements::Quote*> wall_run = matching_quotes(in.measured, Kind::wall_end_to_end);
+  const std::vector<const StartupMeasurements::Quote*> compute_run = matching_quotes(in.measured, Kind::compute_only);
+  const std::vector<const StartupMeasurements::Quote*> bound_run = matching_quotes(in.measured, Kind::compute_lower_bound);
+  std::vector<WiderIsSlower> suspect =
       find_timing_anomalies(wall_run, Kind::wall_end_to_end, in.measured.scope);
   for (const auto& a : find_timing_anomalies(compute_run, Kind::compute_only, in.measured.scope))
     suspect.push_back(a);
@@ -271,7 +271,7 @@ std::vector<RankedShape> rank_shapes(const ShapeInputs& in, std::vector<ShapeRef
   if (anomalies) *anomalies = suspect;
 
   const double rate = in.measured.link.bytes_per_ms;
-  const std::vector<int> grid = shape_row_grid(in);
+  const std::vector<int> grid = candidate_row_grid(in);
   if (grid.empty()) return {};
 
   const int ctx = in.workload.ctx;
@@ -285,49 +285,49 @@ std::vector<RankedShape> rank_shapes(const ShapeInputs& in, std::vector<ShapeRef
   span.tokens_per_round = tokens_per_round;
   span.rows = decode_rows;
 
-  std::vector<RankedShape> priced, partial;
+  std::vector<OffloadCandidate> priced, partial;
   for (const LedgerQuote::Level& level : in.ledger.levels) {
-    if (level.resident_experts_per_layer < 0 || level.resident_layers < 0) continue;
+    if (level.gpu_experts_per_layer < 0 || level.gpu_layers < 0) continue;
     const double qsa_prior = qsa_prior_row_bytes(in.shape, level.device_positions, ctx);
     // Host feasibility is rows-independent: check once per level. A missing
     // budget refused above; a measured 0 fits only zero host need.
     const uint64_t host_need = sat_add(level.host_bytes, in.ledger.session.host_bytes);
     if (host_need > *in.ledger.host_budget) continue;
-    for (const int pass_rows : grid) {
-      const std::string id = placement_id_of(level, pass_rows);
+    for (const int rows_per_pass : grid) {
+      const std::string id = candidate_id_of(level, rows_per_pass);
       uint64_t ws = 0;
-      if (!workspace_at(in, pass_rows, &ws)) {
-        refuse(id, "no workspace quote for " + std::to_string(pass_rows) + " rows");
+      if (!workspace_at(in, rows_per_pass, &ws)) {
+        refuse(id, "no workspace quote for " + std::to_string(rows_per_pass) + " rows");
         continue;
       }
       const uint64_t need = sat_add(sat_add(level.device_bytes, in.ledger.session.device_bytes), ws);
       if (need > in.ledger.free_vram) continue;
-      const PlanPoint p = plan_of(in, level, pass_rows, qsa_prior);
+      const PlanPoint p = plan_of(in, level, rows_per_pass, qsa_prior);
       if (!decode_bound_holds(in.shape, p, in, rate, tokens_per_round, decode_rows)) continue;
       // Full passes outside every matching-scope quoted interval are
       // refused: no extrapolation for a deliberate width choice. With no
       // matching quotes at all the width is unquoted, not refused: it
       // trails as a link-only partial (see below).
-      const bool in_wall = run_covers(wall_run, pass_rows);
-      const bool in_compute = run_covers(compute_run, pass_rows);
-      const bool in_bound = run_covers(bound_run, pass_rows);
+      const bool in_wall = run_covers(wall_run, rows_per_pass);
+      const bool in_compute = run_covers(compute_run, rows_per_pass);
+      const bool in_bound = run_covers(bound_run, rows_per_pass);
       const bool any_quotes = !wall_run.empty() || !compute_run.empty() || !bound_run.empty();
       if (any_quotes && !in_wall && !in_compute && !in_bound) {
-        refuse(id, "no wall, compute, or bound quote for " + std::to_string(pass_rows) + " rows");
+        refuse(id, "no wall, compute, or bound quote for " + std::to_string(rows_per_pass) + " rows");
         continue;
       }
 
-      RankedShape out;
-      out.placement_id = id;
-      out.resident_layers = level.resident_layers;
-      out.resident_experts_per_layer = level.resident_experts_per_layer;
-      out.pass_rows = pass_rows;
+      OffloadCandidate out;
+      out.candidate_id = id;
+      out.gpu_layers = level.gpu_layers;
+      out.gpu_experts_per_layer = level.gpu_experts_per_layer;
+      out.rows_per_pass = rows_per_pass;
       out.workspace_quoted = true;
       double priced_prefill_ms = 0, link_bytes = 0, partial_link_ms = 0;
-      bool covered = true, compute_quoted = true, suspect_timing = false;
+      bool covered = true, compute_quoted = true, timing_looks_wrong = false;
       for (int at = reused; at < begin;) {
-        const int tail = std::min(pass_rows, begin - at);
-        const double pass_link = prefill_link_bytes(in.shape, pass_rows, p, at, at + tail);
+        const int tail = std::min(rows_per_pass, begin - at);
+        const double pass_link = prefill_link_bytes(in.shape, rows_per_pass, p, at, at + tail);
         const double pass_link_ms = pass_link / rate;
         partial_link_ms += pass_link_ms;
         link_bytes += pass_link;
@@ -340,7 +340,7 @@ std::vector<RankedShape> rank_shapes(const ShapeInputs& in, std::vector<ShapeRef
           // It proves nothing about coverage, so coverage stays unknown.
           priced_prefill_ms += run_at(wall_run, tail);
           covered = false;
-          if (uses_suspect_timing(tail, suspect, Kind::wall_end_to_end)) suspect_timing = true;
+          if (uses_timing_looks_wrong(tail, suspect, Kind::wall_end_to_end)) timing_looks_wrong = true;
         } else if (tail_in_compute) {
           const double pass_compute = run_at(compute_run, tail);
           if (run_overlap(compute_run, tail)) {
@@ -352,15 +352,15 @@ std::vector<RankedShape> rank_shapes(const ShapeInputs& in, std::vector<ShapeRef
             priced_prefill_ms += pass_compute + pass_link_ms;
             covered = false;
           }
-          if (uses_suspect_timing(tail, suspect, Kind::compute_only)) suspect_timing = true;
+          if (uses_timing_looks_wrong(tail, suspect, Kind::compute_only)) timing_looks_wrong = true;
         } else if (tail_in_bound) {
           // A lower bound proves no exact total: the pass prices nothing,
           // but coverage is known where overlap is evidenced and the bound
-          // covers the link. The shape still trails as a partial.
+          // covers the link. The candidate still trails as a partial.
           if (!(run_overlap(bound_run, tail) && pass_link <= run_at(bound_run, tail) * rate + 1e-6))
             covered = false;
           compute_quoted = false;
-          if (uses_suspect_timing(tail, suspect, Kind::compute_lower_bound)) suspect_timing = true;
+          if (uses_timing_looks_wrong(tail, suspect, Kind::compute_lower_bound)) timing_looks_wrong = true;
         } else {
           // Unmeasured tail (or no curve at all): the link subtotal stays
           // known, but no compute term enters the total: coverage unknown.
@@ -369,7 +369,7 @@ std::vector<RankedShape> rank_shapes(const ShapeInputs& in, std::vector<ShapeRef
         }
         at += tail;
       }
-      span.chunk = pass_rows;
+      span.chunk = rows_per_pass;
       const double decode_ms =
           in.workload.decode_tokens > 0 ? request_cost(in.shape, p, span, in.measured.link).decode_ms : 0.0;
       double switch_ms = 0;
@@ -379,11 +379,11 @@ std::vector<RankedShape> rank_shapes(const ShapeInputs& in, std::vector<ShapeRef
         // the net device-byte change alone never prices a move. Switch
         // pricing is skipped only for an explicit zero move (both directions
         // quoted 0), or for a verified identity match (the current
-        // placement_id equals the candidate's) with no contradictory nonzero
+        // candidate_id equals the candidate's) with no contradictory nonzero
         // directional bytes quoted. Equal counts and equal device bytes alone
         // never prove nothing moved.
         const bool verified =
-            !in.current.placement_id.empty() && in.current.placement_id == id;
+            !in.current.candidate_id.empty() && in.current.candidate_id == id;
         const bool has_both = level.download_bytes && level.upload_bytes;
         const bool explicit_zero =
             has_both && *level.download_bytes == 0 && *level.upload_bytes == 0;
@@ -412,7 +412,7 @@ std::vector<RankedShape> rank_shapes(const ShapeInputs& in, std::vector<ShapeRef
       out.partial_link_ms = partial_link_ms;
       out.covered = covered;
       out.compute_quoted = compute_quoted;
-      out.suspect_timing = suspect_timing;
+      out.timing_looks_wrong = timing_looks_wrong;
       if (compute_quoted) {
         // Fully priced: the total is commensurate and can order the fallback.
         out.prefill_ms = priced_prefill_ms;
@@ -429,20 +429,20 @@ std::vector<RankedShape> rank_shapes(const ShapeInputs& in, std::vector<ShapeRef
 
   // Collapse duplicate placements by id (same execution, several quotes):
   // priced keeps the cheapest engaged whole_ms; partial keeps one diagnostic.
-  auto collapse_priced = [](std::vector<RankedShape>& v) {
-    std::sort(v.begin(), v.end(), [](const RankedShape& a, const RankedShape& b) {
-      if (a.placement_id != b.placement_id) return a.placement_id < b.placement_id;
+  auto collapse_priced = [](std::vector<OffloadCandidate>& v) {
+    std::sort(v.begin(), v.end(), [](const OffloadCandidate& a, const OffloadCandidate& b) {
+      if (a.candidate_id != b.candidate_id) return a.candidate_id < b.candidate_id;
       return *a.whole_ms < *b.whole_ms;
     });
     v.erase(std::unique(v.begin(), v.end(),
-                        [](const RankedShape& a, const RankedShape& b) { return a.placement_id == b.placement_id; }),
+                        [](const OffloadCandidate& a, const OffloadCandidate& b) { return a.candidate_id == b.candidate_id; }),
             v.end());
   };
-  auto collapse_partial = [](std::vector<RankedShape>& v) {
+  auto collapse_partial = [](std::vector<OffloadCandidate>& v) {
     std::sort(v.begin(), v.end(),
-              [](const RankedShape& a, const RankedShape& b) { return a.placement_id < b.placement_id; });
+              [](const OffloadCandidate& a, const OffloadCandidate& b) { return a.candidate_id < b.candidate_id; });
     v.erase(std::unique(v.begin(), v.end(),
-                        [](const RankedShape& a, const RankedShape& b) { return a.placement_id == b.placement_id; }),
+                        [](const OffloadCandidate& a, const OffloadCandidate& b) { return a.candidate_id == b.candidate_id; }),
             v.end());
   };
   collapse_priced(priced);
@@ -450,22 +450,22 @@ std::vector<RankedShape> rank_shapes(const ShapeInputs& in, std::vector<ShapeRef
   if (priced.empty() && partial.empty()) return {};
 
   // Deterministic total orders. Strictly cheaper wins, however small the
-  // margin; exact ties sort by stable placement_id. Partial shapes trail by
+  // margin; exact ties sort by stable candidate_id. Partial candidates trail by
   // their known subtotal (decode + switch + link-only prefill): diagnostics,
   // not commensurate fallbacks.
-  auto by_cost = [](const RankedShape& a, const RankedShape& b) {
+  auto by_cost = [](const OffloadCandidate& a, const OffloadCandidate& b) {
     if (*a.whole_ms != *b.whole_ms) return *a.whole_ms < *b.whole_ms;
-    return a.placement_id < b.placement_id;
+    return a.candidate_id < b.candidate_id;
   };
-  auto by_known = [](const RankedShape& a, const RankedShape& b) {
+  auto by_known = [](const OffloadCandidate& a, const OffloadCandidate& b) {
     const double ka = a.decode_ms + a.switch_ms + a.partial_link_ms;
     const double kb = b.decode_ms + b.switch_ms + b.partial_link_ms;
     if (ka != kb) return ka < kb;
-    return a.placement_id < b.placement_id;
+    return a.candidate_id < b.candidate_id;
   };
   std::sort(priced.begin(), priced.end(), by_cost);
   std::sort(partial.begin(), partial.end(), by_known);
-  std::vector<RankedShape> ranked;
+  std::vector<OffloadCandidate> ranked;
   ranked.reserve(priced.size() + partial.size());
   for (const auto& c : priced) ranked.push_back(c);
   for (const auto& c : partial) ranked.push_back(c);

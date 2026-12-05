@@ -34,11 +34,11 @@ same matrix, and candidates move both at once: which layer groups go to
 which tier, with which experts of those layers resident. MTP layers are the
 matrix's last rows; external drafters are independent models sharing the
 budget. The work is split into four layers with narrow interfaces:
-measurement produces unit-typed values; the backend ledger owns the matrix,
-per-sequence KV, shared tables, and resource quotes; a pure selector orders
-candidate IDs from quotes, measurements, and workload; execution moves pages
+measurement produces unit-typed values; the backend MemoryTable owns the matrix,
+per-sequence KV, shared tables, and resource memory_needed; a pure selector orders
+candidate IDs from memory_needed, measurements, and workload; execution moves pages
 and publishes results atomically. A cover inequality decides whether a
-shape's transfers hide inside its compute; the objective is whole-session
+candidate's transfers hide inside its compute; the objective is whole-session
 time with a decode residency floor. Gate 4 is fully released: the KL bar,
 CPU-CI exact tests, and clean snapshot failure semantics hold the line.
 The AUTO switch freeze is deleted; switch values reuse a snapshot only
@@ -63,13 +63,13 @@ only the chosen option, in its latest wording.
 | # | Decision |
 |---|---|
 | D2 | KL gate: mean <= 0.02 / p99 <= 0.07 as the provisional start on an owner-confirmed paired corpus; GPU evidence required before enabling arithmetic changes or exiting old tests. Old baseline diffs cannot derive a cross-placement tail threshold. |
-| D3 | Interim compute-time source while GPU work is deferred. Wall time, compute, and overlap are separate inputs, each quote carrying its own kind and scope: `PassTimes` enters as scoped wall quotes (priced once on a scope match, never topped up, never coverage); a compute-only sample or a defensible compute lower bound establishes compute (priced serially with the transfer, or coverage-only for a bound) but never stands in for wall; only explicit overlap evidence on the entry lets a transfer hide inside compute — the same rule as unknown arithmetic identity counts as a miss. Unmeasured widths get no quote. A compute lower bound needs explicitly approved evidence for each bound. |
-| D4 | Any new sequence may take the quoted switch at creation; reuse needs exact-row agreement at the saved position plus the other compat checks — on switch values that disagree there, or on arithmetic-identity mismatch, drop the candidate and recompute from a compatible anchor or tokens; unknown arithmetic identity is a miss. |
+| D3 | Interim compute-time source while GPU work is deferred. Wall time, compute, and overlap are separate inputs, each memory_needed carrying its own kind and scope: `PassTimes` enters as scoped wall memory_needed (priced once on a scope match, never topped up, never coverage); a compute-only sample or a defensible compute lower bound establishes compute (priced serially with the transfer, or coverage-only for a bound) but never stands in for wall; only explicit overlap evidence on the entry lets a transfer hide inside compute — the same rule as unknown arithmetic identity counts as a miss. Unmeasured widths get no memory_needed. A compute lower bound needs explicitly approved evidence for each bound. |
+| D4 | Any new sequence may take the quoted (as memory_needed) switch at creation; reuse needs exact-row agreement at the saved position plus the other compat checks — on switch values that disagree there, or on arithmetic-identity mismatch, drop the candidate and recompute from a compatible anchor or tokens; unknown arithmetic identity is a miss. |
 | D5 | Placement option migration: translate or deprecate only the explicitly listed old keys, documenting how each formerly-hard constraint keeps its semantics. Unknown keys fail the load today, and typos must stay loud. |
 | D6 | Disk-cache cleanup scope: clean only retired prefixes/versions of flyx-managed files, skip caches/locks/custom dirs still used by other versions; profile path user-specifiable with the existing cross-process lock. |
 | D7 | Telemetry/dashboard migration order: stabilize machine-readable fields first and schedule consumer migration, then change display sentences. |
 | D8 | Published artifacts, in three items: regenerate tiers after the planner lands, re-emit pack metadata on repack, and compare first cold boot against no-local-profile before deciding prior removal. Built-in priors are routing statistics; generation with old parameters does not prove lossless removal. |
-| D9 | Guarantee interval, target-rate source, and the single fallback order when unreachable. Interval = full context x committed sessions x unknown reply length (first-token pricing plus the no-slower rule); rate defaults to the load's measured plain-decode tok/s on the most-resident shape the ledger can quote — independent of the chosen split — with an override flag; fallback in order: narrower shape meeting the floor, then reduce sellable context/sessions with an explicit message, never a silent target change. |
+| D9 | Guarantee interval, target-rate source, and the single fallback order when unreachable. Interval = full context x committed sessions x unknown reply length (first-token pricing plus the no-slower rule); rate defaults to the load's measured plain-decode tok/s on the most-resident candidate the MemoryTable can quote as memory_needed — independent of the chosen split — with an override flag; fallback in order: narrower candidate meeting the floor, then reduce sellable context/sessions with an explicit message, never a silent target change. |
 | D10 | No new PRs open until the owner approves an implementation plan. The candidates once listed here move to the "Future merge/enable conditions" subsection of section 12. |
 
 D10 is history, not edited: the owner has since approved a PR plan (4 PRs,
@@ -102,28 +102,41 @@ decision for it.
 The skeleton of the whole refactor. Every later section hangs under one of
 these layers; no structure or function carries two layers' duties. Layer
 dependencies point strictly inward (`AGENTS.md:9-20`): the selector depends
-on the ledger's quote types and the measurement types, never on CUDA
+on the MemoryTable's memory_needed types and the measurement types, never on CUDA
 internals; CUDA never depends on `core` planning types. Interfaces live in
 the ABI or the shared declaration layer.
 
 | Layer | Outputs | Must NOT know or do | Who holds what power |
 |---|---|---|---|
 | L1 boot measurement | A table of unit-typed values with scope and validity on every timing and rate (bytes/ms link rates at measured scope, per-row compute times at measured widths, OS memory boundaries); missing or out-of-scope stays unquoted | No requests, no placement decisions | Measures once per machine/configuration; caches by versioned key |
-| L2 backend ledger | Resource quotes and candidate IDs for a given shape: measured bills, per-placement traffic, move direction and cost, identity; each quote carries its ledger epoch | No sorting, no ranking; no scheduler admission | Holds the matrix, pages, layer groups, per-sequence KV, and actual usage; serves the read entry (quote) |
-| L3 pure selector | Ordered candidate IDs for given quotes, measurements, and request: compares valid, commensurate quotes only, no magic margins | No device access; no page or lease changes; cost breakdown in quote terms only (bytes, ms, steady states), never execution internals | Consumes L1 + L2, returns order only |
-| L4 execution | Given a candidate plus a reservation credential: committed, refused, deferred-return, or isolated — typed outcomes with quiescence before remap and rollback on torn state | No re-ranking | Serves the write entry (commit): `core` holds admission, the backend holds moves and rollback; the commit return is the single publication point |
+| L2 backend MemoryTable | Resource memory_needed and candidate IDs for a given candidate: measured bills, per-candidate traffic, move direction and cost, identity; each memory_needed carries its MemoryTable epoch | No sorting, no ranking; no scheduler admission | Holds the matrix, pages, layer groups, per-sequence KV, and actual usage; serves the read entry (memory_needed) |
+| L3 pure selector | Ordered candidate IDs for given memory_needed, measurements, and request: compares valid, commensurate memory_needed only, no magic margins | No device access; no page or lease changes; cost breakdown in memory_needed terms only (bytes, ms, steady states), never execution internals | Consumes L1 + L2, returns order only |
+| L4 execution | Given a candidate plus a reservation credential: applied, rejected, return_later, or isolated — typed outcomes with quiescence before remap and rollback on torn state | No re-ranking | Serves the write entry (apply_candidate): `core` holds admission, the backend holds moves and rollback; the apply_candidate return is the single publication point |
 
-Naming (spec names; implementations map to them): `pass_rows` for rows per
-prefill pass, `resident_experts_per_layer` for the split,
-`placement_id` for a candidate's execution identity, `ByteModel` for the
-ledger's byte model (today `JointShape` in `core/plan/joint_fit.h`, renamed
-on the move into the ledger in PR 2). `widen` and `lent` are
-execution diagnostics, not selector inputs: L4 needs the actual lend
+Naming (spec names; implementations map to them): `rows_per_pass` for rows per
+prefill pass, `gpu_experts_per_layer` for the split,
+`candidate_id` for a candidate's execution identity, `MemorySizeCalculator` for the
+MemoryTable's byte model (today `JointShape` in `core/plan/joint_fit.h`, renamed
+on the move into the MemoryTable in PR 2). `widen` and `borrowed` are
+execution diagnostics, not selector inputs: L4 needs the actual borrow
 targets and return state, L3 needs neither. A candidate's cost diagnosis is
-reported beside its ID, never inside it.
+reported beside its ID, never inside it. PR 1 code still calls the link model
+`LinkModel` and the pass compute helper `PassCompute`; they will be renamed to
+`CopySpeed` and `RowComputeTime` when their last old caller is removed. PR 2
+renames the ledger to `MemoryTable` (today the ledger types), its per-candidate
+quote to `memory_needed` / `MemoryNeeded` (today `quote` / `LedgerQuote`), its
+write entry to `apply_candidate` returning `ApplyResult` with `ApplyStatus`
+(`applied` / `rejected` / `return_later` / `isolated`; today `commit` with
+`committed` / `refused` / `deferred-return` / `isolated`), its switch field to
+`kv_full_precision_rows` (today `strata_from`, whose old user option keeps
+working per section 11.1), and its planner flag to `FLYX_USE_NEW_PLANNER`
+(today `FLYX_PLAN_SHAPE`). PR 3 renames `loan` / `lent` / `prefill_loan` to
+`borrow` / `borrowed` / `prefill_borrow`, and `loan_fixture.h` /
+`elastic_fake` / `loan_mock` to `borrow_test_helpers.h` (`tests/common/loan_fixture.h`)
+/ `fake_backend` / `fake_borrow`.
 
 Money is counted once: workspace, session, and weight bytes are mutually
-exclusive line items. QSA traffic quotes (`qsa_round_bytes`,
+exclusive line items. QSA traffic memory_needed (`qsa_round_bytes`,
 `qsa_prompt_bytes`: expected host-read bytes per decode row and prompt row,
 `include/flyx/backend_abi.h:1453-1457`) are a separate book from KV
 capacity (`flyx_load_estimate` sizes: `backend_abi.h:1300-1327`); the
@@ -133,36 +146,36 @@ Leases today: `core` holds the admission leases (device, host, and pageable
 ledgers, `core/exec/engine.h:939-954`) while the backend does the actual
 mapping and usage. That split stays, with one atomic publish boundary: no
 available room is published before the physical pages have moved *and* the
-ledger has been updated (section 7). If a later change moves lease
+MemoryTable has been updated (section 7). If a later change moves lease
 ownership, it must name the single state and the atomic publish boundary
 first — silent re-billing is a corruption bug, not a refactor detail.
 
-One call chain from candidate generation to commit:
+One call chain from candidate generation to apply_candidate:
 
-1. L2 enumerates the legal shapes from the matrix (today grouped per
+1. L2 enumerates the legal candidates from the matrix (today grouped per
    `(n_experts, top_k)` with per-group layers:
    `backends/cuda/runtime/offload/offload_plan.cpp:420-447`). L3 never
-   invents shapes; it only orders what L2 can quote.
-2. L2 issues a `placement_id` per quote: the shape plus the ledger epoch it
-   was priced at. A quote carries the effective lend/return costs and the
-   before/after steady states L3 compares on. A quote that goes stale
+   invents candidates; it only orders what L2 can quote as memory_needed.
+2. L2 issues a `candidate_id` per memory_needed: the candidate plus the MemoryTable epoch it
+   was priced at. A memory_needed carries the effective borrow/return costs and the
+   before/after steady states L3 compares on. A memory_needed that goes stale
    (resource or state change) is re-quoted by L2 on demand — refreshed or
    refused — never patched by L3.
-3. L3 returns ordered IDs. L4 commits with `(placement_id, admission
-   token)`. The backend has exactly two entries: quote (read) and commit
-   (write). The commit return carries the result, the new shape, and the
+3. L3 returns ordered IDs. L4 apply_candidate with `(candidate_id, admission
+   token)`. The backend has exactly two entries: memory_needed (read) and apply_candidate
+   (write). The apply_candidate return carries the result, the new candidate, and the
    new budget in one publication; `core` applies that publication to its
-   ledger mirror and publishes nothing of its own.
+   MemoryTable mirror and publishes nothing of its own.
 4. Each credential lives in exactly one place: the admission token in
-   `core`, the commit result in the backend, the post-commit budget in the
-   commit return. Sizes come from `seq_size`
+   `core`, the apply_candidate result in the backend, the post-apply budget in the
+   apply_candidate return. Sizes come from `seq_size`
    (`include/flyx/backend_abi.h:1686`); moves obey the residency contract
    (`backend_abi.h:1749-1762`); leases are recomputed from the load's
    figures, never step by step (`engine.h:615-621`).
 
 ---
 
-## 3. Ledger (L2): matrix, KV, snapshots
+## 3. MemoryTable (L2): matrix, KV, snapshots
 
 ### 3.1 The layer-by-expert matrix
 
@@ -179,20 +192,20 @@ a pure expert move, or both. L2 enumerates the legal candidates first (per
 `offload_plan.cpp:420-447`); per-pass coverage checks then score them.
 How layer positions change inside a joint candidate is bounded twice: by
 the backend's independent capability (a prefill loan today lends resident
-expert pages only, and KV cells are never lent) and by what the commit
+expert pages only, and KV cells are never borrowed) and by what the apply_candidate
 scope can move without reopening (expert-only moves in place where mapped
 experts are already active and dense layers did not move:
 `engine.cpp:5130-5136`).
 
 Two row counts are kept apart. Prompt-new rows (`prompt_new_rows`):
-the unrepeated input rows that decide *which shapes are compared*. Pass
-rows (`pass_rows`): the rows one pass takes, which price *that pass*.
+the unrepeated input rows that decide *which candidates are compared*. Pass
+rows (`rows_per_pass`): the rows one pass takes, which price *that pass*.
 Conflating them reprices every candidate at the wrong width.
 
 Held by the backend (`LayerRing` layers plus the mapped-expert workspace:
 `backends/cuda/runtime/offload/offload_runtime.h:70-81`). Read by the
 planner (bytes, rates, routing ranks), the scheduler (admission against the
-ledgers), and telemetry (one `placement_id` per request). Written only
+ledgers), and telemetry (one `candidate_id` per request). Written only
 through the section 7 entry point. Inside a cell, VMM pages stay the
 backend's business.
 
@@ -217,8 +230,8 @@ cells. A drafter may be refused or demoted under pressure; a layer may not.
 KV bytes are cells attributed to their layer: exact positions, low-bit
 copies, grouped index keys, per-position scales. The two host budgets stay
 separate ceilings. KV cells never temporarily unload with weights in
-prefill: a prefill loan lends resident expert pages only, and the cover
-inequality prices the loan with KV where it is.
+prefill: a prefill borrow lends (today loan) resident expert pages only, and the cover
+inequality prices the borrow with KV where it is.
 
 The AUTO switch changes tokens, so it is snapshot
 identity — but identity is finer than "one switch per load":
@@ -230,7 +243,7 @@ identity — but identity is finer than "one switch per load":
   expert arithmetic (cpu_ref's hash mixes even less:
   `backends/cpu_ref/cpu_ref.cpp:3062-3068`).
 - Two switches may therefore stay compatible below their divergence: a new
-  sequence may take the quoted switch, an existing sequence keeps its
+  sequence may take the quoted (as memory_needed) switch, an existing sequence keeps its
   layout (per-sequence resolution exists today:
   `backends/cuda/runtime/state.cpp:1122-1133`).
 - One rule for both: reuse iff the two sides' exact-rows agree at the
@@ -264,8 +277,8 @@ latches are reused (`backends/cuda/runtime/ple_io.h:8-18`).
 
 ### 3.5 Byte truth
 
-The backend reports every byte; `core` never sums sizes. Capacity quotes
-(estimate struct) and traffic quotes (QSA bytes) are separate books
+The backend reports every byte; `core` never sums sizes. Capacity memory_needed
+(estimate struct) and traffic memory_needed (QSA bytes) are separate books
 (section 2). Session, row-growth, and prefill-buffer bills come from the
 backend's own session sizing; the planner prices splits by `weights_bytes`
 as `memory()` reports them, never by floors it cannot move. Failure reasons
@@ -273,11 +286,11 @@ name the missing resource and the feasible alternative.
 
 ---
 
-## 4. Selector (L3): objective and quotes
+## 4. Selector (L3): objective and memory_needed
 
 Candidates are generated from `prompt_new_rows`, including mixed
-layer-group plus in-layer-expert shapes and single-axis degradations. Each
-actual pass is then verified on its own: for one pass of `B` pass_rows with
+layer-group plus in-layer-expert candidates and single-axis degradations. Each
+actual pass is then verified on its own: for one pass of `B` rows_per_pass with
 that pass's traffic `M`, `transfer = M / BW`, and covered iff the transfer
 hides inside that pass's compute. Coverage needs compute-only evidence:
 `covered` holds iff `M <= B * (t_row(B) * BW)` for a compute-only `t_row`,
@@ -286,7 +299,7 @@ Without either, coverage is unknown. Monotonic scaling is a validation
 criterion for comparable compute, not a curve fit: with equivalent work
 per row and reusable setup, `T(B)/B` carries an amortized term proportional
 to `1/B`, so a wider pass must not average slower per row. Raw evidence is
-kept; an unexplained regression is flagged, its performance quote withheld
+kept; an unexplained regression is flagged, its performance memory_needed withheld
 from production until diagnosed, and a narrower winner caused by the
 anomaly is a defect signal (section 13). Scoped `PassTimes` stay available
 for shadow observation. This is a feasibility condition,
@@ -305,48 +318,48 @@ whole = prefill + switch + E[decode] + E[future requests]
   `experts >= f(rows)` is computed per slice with the other variables
   fixed: filter the decode interval first (piecewise check at switch,
   device-position, and QSA-start boundaries:
-  `core/plan/request_plan.cpp:67-86`), then sort the feasible shapes by
+  `core/plan/request_plan.cpp:67-86`), then sort the feasible candidates by
   session cost including prefill, both move directions, and decode.
-- **Unreachable targets fail explicitly.** A shape that cannot meet the
-  floor is not ranked; where no shape meets it, the load steps down or
+- **Unreachable targets fail explicitly.** A candidate that cannot meet the
+  floor is not ranked; where no candidate meets it, the load steps down or
   refuses with the feasible alternative — never by silently degrading.
 - **Wall, compute, and overlap are separate inputs.** A pass with a matching
-  scoped wall-time quote pays that wall time once: the sample already holds
+  scoped wall-time memory_needed pays that wall time once: the sample already holds
   whatever the transfer cost, so the candidate's transfer is never added to
-  it. A pass with only a compute quote pays compute plus the candidate's
+  it. A pass with only a compute memory_needed pays compute plus the candidate's
   transfer at the measured rate (serial): unproven overlap earns no credit.
   Only explicit overlap evidence on that entry lets a pass hide its transfer
   inside compute, and then only where the transfer fits the compute budget —
   `covered` holds iff `M <= B * (t_row(B) * BW)` for a compute-only `t_row`
   with overlap evidence. A compute-only sample (or a defensible compute
   lower bound, one approval per bound) establishes compute; it never stands
-  in for wall time, and a wall sample never proves coverage. Each quote
+  in for wall time, and a wall sample never proves coverage. Each memory_needed
   carries its own kind and scope and applies only on a scope match, so a
-  wall sample from another placement is never a candidate's pass price. No
+  wall sample from another candidate is never a candidate's pass price. No
   quantity is derived by subtraction (wall minus estimated link) or by
-  extrapolation past the measured interval: unmeasured widths get no quote.
+  extrapolation past the measured interval: unmeasured widths get no memory_needed.
   A lower bound proves coverage where overlap is evidenced and the bound
-  covers the link, but fabricates no exact total: its shapes trail with
-  totals disengaged. That is why uncovered shapes still rank, priced,
+  covers the link, but fabricates no exact total: its candidates trail with
+  totals disengaged. That is why uncovered candidates still rank, priced,
   instead of being excluded.
 - **Missing data policy (GPU deferral decided).** The selector runs P0 and
-  shadow comparison on given samples: wall quotes, compute quotes with the
+  shadow comparison on given samples: wall memory_needed, compute memory_needed with the
   rows intervals they were measured at, and an explicit overlap-evidence
   list. `PassTimes` measures total pass time — compute plus overlapped
-  transfer — not compute-only `t_row`; it enters as wall quotes, usable for
+  transfer — not compute-only `t_row`; it enters as wall memory_needed, usable for
   end-to-end ranking, never for overlap credit and never topped up.
   Coverage stays unknown until overlap evidence arrives with a compute
-  budget the transfer fits. Boot measurement (L1) and ledger placement
+  budget the transfer fits. Boot measurement (L1) and MemoryTable
   probes stay separate operations. Unknown stays unknown:
-  no 16 GB/s link fallback, no unbounded host room on a missing quote (a
-  measured zero is real room, and only an explicit quote counts), no
+  no 16 GB/s link fallback, no unbounded host room on a missing memory_needed (a
+  measured zero is real room, and only an explicit memory_needed counts), no
   guessed speculative yield and no defaulted decode geometry (plain decode
   is an explicit flag with exact 1 token in 1 row; speculative decode needs
   explicit positive rows and yield, and the two together are contradictory)
   — a candidate that needs
   an unknown input is unquoted on that term (or explicitly scoped), never
   defaulted. A move prices only quoted bytes each way: only an explicit zero
-  move or a verified placement-identity match with no contradictory quoted
+  move or a verified candidate-identity match with no contradictory quoted
   bytes skips pricing — equal counts and equal device bytes alone prove
   nothing.
 - **Only constraint semantics survive as steady state — picked once, not
@@ -355,10 +368,10 @@ whole = prefill + switch + E[decode] + E[future requests]
   `request_plan.cpp:67-86`); the owner-bar load guards (chat decode at most
   1% worse, TTFT at most 5% worse — section 1.1 policy knobs). A switch is
   priced by its measured cost inside the objective — uploads, downloads,
-  relower, and graph work in both directions from the quote, never the net
+  relower, and graph work in both directions from the memory_needed, never the net
   device-byte change. No 10% hysteresis, no 2% admission gain, no 0.5% tie
   band, no fuller/narrower preference: equal costs sort by stable
-  `placement_id`. Shadow-only (old-policy comparisons, never steady state):
+  `candidate_id`. Shadow-only (old-policy comparisons, never steady state):
   the EWMA expected-gain blend (`request_plan.cpp:244-251`), the
   judge_switch margin/reversal/horizon accounting (`:261-281`), and the
   horizon/dwell/cost-factor knobs as such — deleted with Track A.
@@ -368,8 +381,9 @@ whole = prefill + switch + E[decode] + E[future requests]
   candidate's widths, scores the L2-enumerated candidates — pure
   layer-group moves, pure expert moves, or both — plus single-axis
   degradations as ordinary candidates where a real resource bound rules the
-  other shape out (section 8). Widths stay
-  on the `lcm(base, align)` grid (`prefill_loan.cpp:176-184`) under the
+  other candidate out (section 8). Widths stay
+  on the `lcm(base, align)` grid (`prefill_borrow.cpp:176-184`, today
+  `prefill_loan.cpp:176-184`) under the
   Class K constraints (section 9).
 
 ---
@@ -396,9 +410,9 @@ the fixed arithmetic, and the fault injection. `cpu_ref` (whose offload entries 
 same-order replay, comparing logits, snapshots, sequence positions, and
 accepted tokens. The fake-backend fixture injects, per stage: cancels,
 partial moves, return refusals, late results, and device loss — asserting
-exact page IDs and ownership, lease balances, commit counts, slot
+exact page IDs and ownership, lease balances, apply counts, slot
 generation, and the next request's result. Different sentinel pages or
-session data per test single-step wrong-page reads and double commits, the
+session data per test single-step wrong-page reads and double applies, the
 small-KL bugs a threshold cannot see. CUDA same-path equivalence and
 mailbox race tests migrate too; the CPU fixture does not cover the GPU.
 There is no automated hosted GPU check, so the KL gate never runs as one:
@@ -457,7 +471,7 @@ CPU/GPU-bit tests (`op_test_hybrid.cu` bit-identity ranges;
 `cpu_gate_up_test.cpp`; `cold_dot_test.cpp:1368-1760`); width/chunk
 equality (`elastic_load_test.cpp:1453,1571,2173-2178`;
 `inkling2_test.cpp:1711,1885-1891`); plain-vs-drafted, checkpoint,
-multi-session, post-loan equality (`inkling2_test.cpp:4566,4625-4633,
+multi-session, post-borrow equality (`inkling2_test.cpp:4566,4625-4633,
 1259-1295,2467-2478,3542`; `golden_test.cpp:894,1323,5161-5366,4120-5130`).
 Kept exact and re-homed: lend/return states, session and reserve
 guarantees, OOM taxonomy, drafter ladder, fast-fail discipline, and the
@@ -503,28 +517,28 @@ graphs (`offload_runtime.h:24-25`).
 
 ---
 
-## 7. Execution (L4): lend/return as verifiable states
+## 7. Execution (L4): borrow/return as verifiable states
 
 Four states, no others. No mid-way preemption (owner-decided): admission waits for the
-pass/batch boundary, and a cancelled loan settles when the last request
+pass/batch boundary, and a cancelled borrow settles when the last request
 closes.
 
-| State | Physical shape | What may run | Next action |
+| State (`ApplyStatus`) | Physical candidate | What may run | Next action |
 |---|---|---|---|
-| Committed | new shape wholly moved, leases re-based, budget published together | new-shape work | serve on the new shape |
-| Refused-retryable | nothing moved, reason named, old shape and ledger verified | work fitting the unchanged shape | take the next candidate; transient refusals deduped per round |
-| Deferred-return | lent pages still out at the recorded split (`loan_.current_experts`, while `dyn_.experts` tracks what the device holds until the return is made: `request_plans.cpp:2097-2111`) | all work, including new admissions after the yield, fits the recorded lent split and keeps the return reservation intact; decode needing the restored residency waits | two distinct returns: at the sole-request barrier the loan returns in place (`request_boundary(s, 2)`), otherwise the return stays due with `ws_lease` retained and settles only after the last request closes (`settle_loan_return`: `request_plans.cpp:2134-2147`); the lease releases only after the physical return and the ledger update |
-| Isolated | possibly partially moved, unverifiable (device loss is one example; any negative ABI return may leave moved pages standing) | nothing committable | fail the load cleanly; reset or discard the partial sequence |
+| applied | new candidate wholly moved, leases re-based, budget published together | new-candidate work | serve on the new candidate |
+| rejected | nothing moved, reason named, old candidate and MemoryTable verified | work fitting the unchanged candidate | take the next candidate; transient refusals deduped per round |
+| return_later | borrowed pages still out at the recorded split (`loan_.current_experts`, while `dyn_.experts` tracks what the device holds until the return is made: `request_plans.cpp:2097-2111`) | all work, including new admissions after the yield, fits the recorded borrowed split and keeps the return reservation intact; decode needing the restored residency waits | two distinct returns: at the sole-request barrier the borrow returns in place (`request_boundary(s, 2)`), otherwise the return stays due with `ws_lease` retained and settles only after the last request closes (`settle_loan_return`: `request_plans.cpp:2134-2147`); the lease releases only after the physical return and the MemoryTable update |
+| isolated | possibly partially moved, unverifiable (device loss is one example; any negative ABI return may leave moved pages standing) | nothing to apply | fail the load cleanly; reset or discard the partial sequence |
 
 Rules, all verified in current code and preserved before the old fallback
 branches are deleted: drain submitted prefill work first
 (`request_plans.cpp:2076-2080`); the sole-request barrier lets one
 request's own return through (`request_boundary(s, 2)` at `:2100`), pages
-stay lent while another request is open (`:2097-2111`); waiting requests
+stay borrowed while another request is open (`:2097-2111`); waiting requests
 are admitted only after the yield at the next pass boundary
 (`generation.cpp:333-339`; `scheduler.cpp:699-700`); return-page memory
 is retained (`KeepLentPages` at `:2083`, `ws_lease` at `:2106-2110`); lock
-order is loan-then-session (`open_request` at `:2053-2069`,
+order is borrow-then-session (today `loan-then-session`: `open_request` at `:2053-2069`,
 `end_prefill_loan` at `:2072-2074`, `settle_loan_return` at `:2134-2147`
 settles at the last request's close); admission never spends return space
 (`ledger_.reserve` for workspace and restore at `:1912-1929`);
@@ -532,22 +546,22 @@ split-unknown and torn moves land in the old `split_known=false` /
 `plans_off` paths (`:2041-2049`) and must become unreachable before those
 branches are deleted; refused copies stop the move with pages as the tables
 say (`tiers.cpp:494-506`). The next candidate is tried only after the old
-shape and the ledger verify. Transient refusals are deduped per round.
+candidate and the MemoryTable verify. Transient refusals are deduped per round.
 Address preservation covers existing expert VMM moves only; width, order,
 or graph-capacity changes re-verify or rebuild graphs.
 
 ---
 
-## 8. Load: quote first, readiness second (decided)
+## 8. Load: memory_needed first, readiness second (decided)
 
 The load publishes the decode-steady-state context cap and defers only
-weight upload. Before publishing it quotes and reserves the full context,
+weight upload. Before publishing it quotes as memory_needed and reserves the full context,
 the committed session count, and the return space
 (`engine.cpp:5556,6114-6116`; the workspace-plus-restore reservation
 pattern at `request_plans.cpp:1912-1929`). The first request waits for the
 layers and weights it actually accesses — readiness is per accessed layer,
 never inferred from row counts. Where the first request may take a new
-switch, the initial quote covers the allowed layouts. Three timestamps are
+switch, the initial memory_needed covers the allowed layouts. Three timestamps are
 new telemetry fields, recorded separately: load-complete, weights-ready,
 first-request TTFT. Tier tooling keeps parsing the existing fit logs
 (`tiers_table.py:398-420` reads context, GPU positions, dropped flags, and
@@ -557,7 +571,7 @@ the cold-start latency it causes; it is
 not free.
 
 Typed outcomes (what the ranked-candidate list absorbs): the feasible set
-is quoted up front — the ranked shape plus single-axis and optional-drafter
+is quoted up front — the ranked candidate plus single-axis and optional-drafter
 candidates wherever genuinely resource-feasible. Changed resources get a
 new epoch and a requote: estimate-miss before open, pass floor + split
 step-down, context-for-VRAM trades, and the default-off joint fit go to
@@ -565,7 +579,7 @@ the next candidate; a VRAM/host shortfall (including PLE moves off device,
 `engine.cpp:5746-5757`) requotes under the new epoch where the backend can
 migrate within the existing layout, else refuses cleanly with the feasible
 alternative — never a silent target change. An unchanged-epoch violation
-(a reserved, valid quote refused at the same allocator epoch) reports the
+(a reserved, valid memory_needed refused at the same allocator epoch) reports the
 defect and keeps safe state: same-resource retries after `session_extra`
 (`engine.cpp:2498`), `widen_prefill` refusal (`engine.cpp:1041`), or
 PLE/open failures are removed, not retried. Estimate-passed-but-open-OOM,
@@ -596,7 +610,7 @@ Each entry: what it guarantees, and who guarantees it after.
    `strata_snapshot.h:12-19`): different switch values may
    reuse a snapshot only where their exact-row counts agree at its saved
    position, else the restore fails cleanly, never silently (section 3.3).
-4. **Ledger invariants.** Leases before allocation, never shrunk silently
+4. **MemoryTable invariants.** Leases before allocation, never shrunk silently
    (`ledger.h:6-8`); recompute-from-load-values (`engine.h:617`); host
    pinned/pageable ceilings; the process-kill ceiling.
 5. **`host_keep` OS facts.** CMA, cgroup v2, WDDM commit, driver-pool
@@ -605,12 +619,12 @@ Each entry: what it guarantees, and who guarantees it after.
    never a startup-only check.
 7. **Session guarantees and full-context room.** Caps (`engine.h:55-60`),
    never-without-sequence, plans never consuming session room, admission in
-   the ledger.
+   the MemoryTable.
 8. **Elastic drafter ladder.** `refused_drafter` with reasons
    (`plans.h:35-38`); named drafters never silently dropped; non-OOM errors never retried as OOM.
 9. **OOM taxonomy.** Host-vs-device wording, feasible-context reporting,
    zero/retry open discipline.
-10. **Fake-backend fault hooks.** Re-homed to `apply_shape`; the fixture
+10. **Fake-backend fault hooks.** Re-homed to `apply_candidate`; the fixture
     from section 12 lands before track D.
 11. **QSA staging as a backend option.** Chosen by options, never toggled
     per request.
@@ -644,17 +658,17 @@ after. No line counts, no totals.
 
 | File | Guarantees today | New owner |
 |---|---|---|
-| `core/exec/request_plans.cpp` | per-request moves, loan orchestration, measured price bounds | planner + L4 entry; bounds stay in `PassPrice` |
+| `core/exec/request_plans.cpp` | per-request moves, borrow orchestration (today loan), measured price bounds | planner + L4 entry; bounds stay in `PassPrice` |
 | `core/exec/engine.cpp` + `engine.h` | probe fits, width ladder, cost/joint fits, reopen loop, pass-compute probe | rank-ordered selector, sections 4/8, L4 entry; `unmerged_chunk_` restore kept per item 13 |
 | `core/plan/chooser.h` + `chooser.cpp` | shadow selection, hybrid seeding, calibration I/O | selector; hybrid seeding moves to section 6 load logic |
 | `core/exec/plan_shadow.h` + `plan_shadow.cpp` | old-vs-new per-request comparison | nothing (tooling); deleted last |
 | `tools/plan_calibrate.py` | offline 19-parameter fit | nothing; replaced by L1 probes |
-| `core/plan/prefill_loan.h` + `prefill_loan.cpp` | loan candidate grid + measured bounds | selector `lent` branch; bounds kept |
+| `core/plan/prefill_loan.h` + `prefill_loan.cpp` | borrow candidate grid + measured bounds (today loan) | selector `borrowed` branch (today `lent`); bounds kept |
 | `core/plan/request_plan.h` + `request_plan.cpp` | per-request cost, EWMA/dwell/guards | section 4 objective (constraints only; old policy math runs in shadow) |
 | `core/plan/joint_fit.h` + `joint_fit.cpp` | decode-steady-state split | section 4 floor + margins |
 | `core/plan/load_fit.h` + `load_fit.cpp` | load-time chat/long blend | section 4 prior (same blend, one caller) |
 | `core/plan/pass_width.h` + `pass_width.cpp` | width candidates | section 4 grid |
-| `core/plan/residency_fitter.h` | host-room trial fits | track B: ledger + byte truth |
+| `core/plan/residency_fitter.h` | host-room trial fits | track B: MemoryTable + byte truth |
 | `core/plan/budget.h` + `budget.cpp` | fit orchestration | selector; freeze deleted, clean failure kept (section 9 item 3) |
 | `core/plan/host_keep.h` + `host_keep.cpp` | keep (item 5) | facts interface |
 | `core/plan/plans.h` + `plans.cpp` | keep | program lowering container |
@@ -699,7 +713,7 @@ verified by the re-homed fault tests.
 
 ### Track E: tests (migrate by invariant, 5.5)
 
-Whole-file deletes: the four fit/width/plan test files, the loan, chooser,
+Whole-file deletes: the four fit/width/plan test files, the borrow (today loan), chooser,
 calibration, hybrid-cache, `cpu_gate_up`, and hybrid op-test files (the
 hybrid op test replaced by a small single-executor test;
 `op_test.cu:63,288` updated in the same PR). The elastic, loader,
@@ -724,11 +738,11 @@ kernel keys still fail the load.
 | `gpu_layers` / `gpu_experts` | pin resident layers / experts per layer | selector hint (upper bound), never a placement |
 | `prefill_layer_major` | pass order mode | selector order input, subject to the refusal rules |
 | `expert_path`, `expert_hybrid*` | compute-path mode | path shortlist for the selector; online share publishing deleted (section 6) |
-| `strata_from` | pinned AUTO switch | quote-time switch per new sequence; existing sequences keep theirs (section 3.3) |
-| `qsa_host` / `qsa_stage`, `pageable_kv` | KV tiering | ledger tier inputs |
+| `strata_from` | pinned AUTO switch | `kv_full_precision_rows` quote-time switch per new sequence (old `strata_from` user option keeps working per this row); existing sequences keep theirs (section 3.3) |
+| `qsa_host` / `qsa_stage`, `pageable_kv` | KV tiering | MemoryTable tier inputs |
 | `draft_weights` / `draft_experts` | drafter arithmetic | drafter matrix inputs |
 | `wide` | verification width | round-shape input to path pricing |
-| `expert_cpu_order`, `moe_situ`, `expert_path_cache`, `expert_hybrid_cache`, `expert_profile`, `strata_profile` | bit-exact CPU alignment, cached rates/switches | deleted with their code; rates come from L1 probes, switches from quotes |
+| `expert_cpu_order`, `moe_situ`, `expert_path_cache`, `expert_hybrid_cache`, `expert_profile`, `strata_profile` | bit-exact CPU alignment, cached rates/switches | deleted with their code; rates come from L1 probes, switches from memory_needed |
 
 ### 11.2 Caches (D6)
 
@@ -739,7 +753,7 @@ with a live holder, or a custom directory the user configured. Everything
 unidentifiable is left alone. The profile path is user-specifiable and
 guarded by the existing cross-process lock
 (`expert_profile.cpp:37-53,143-159`). Rate sources after deletion: L1
-probes (replacing the path/takes tables) and the L4 ledger (replacing the
+probes (replacing the path/takes tables) and the L4 MemoryTable (replacing the
 move-time records). `drafter_speeds.json` and `serve.json` are untouched
 except for the key migration in 11.1.
 
@@ -773,14 +787,14 @@ Stage 0 (no implementation code)
   0c  close the section 13 list by read-only audit
    |
    v
-Track A first half (P0-P3: rank_shapes + shadow + L4 skeleton,
+Track A first half (P0-P3: rank_candidates + shadow + L4 skeleton,
                      default-off, probe upper-bound fix;
                      P0 limits: decode-rate unit, missing workspace quote,
                      unmeasured widths — shadow-output limits, not evidence)
   + Track E head start: port the fake-backend fault hooks first
    |
    v
-Track B (ledger + byte truth)  ||  Track A second half (P4-P6, shadow-only)
+Track B (MemoryTable + byte truth)  ||  Track A second half (P4-P6, shadow-only)
    |                                   (cost/joint merge, order axis)
    v
 Track C (needs section 6 + PR #70 note below)
@@ -790,7 +804,7 @@ Track D (needs B interfaces + section 7 states verified)
    |
    v
 P7 in-place replacement (accepted only after B byte truth and D safe
-commit; never parallel with either)
+apply_candidate; never parallel with either)
    |
    v
 Track E completes per-PR throughout; plan_shadow deleted last
@@ -806,40 +820,40 @@ snapshot identity (§3.3) and the A4 switch tests; leaving it open lets
 tracks A/B assume different restoral semantics.
 
 **In-flight gaps to close before production wiring.** The in-flight
-`rank_shapes` (branch `pmzzs/2d-p0-rank-shapes`, `6f01dc752`) already
-carries KV/switch identity in quotes (`placement_id` `L/E/D/H/S/R`),
+`rank_candidates` (branch `pmzzs/2d-p0-rank-shapes`, `6f01dc752`) already
+carries KV/switch identity in memory_needed (`candidate_id` `L/E/D/H/S/R`),
 the legal `lcm(base, align)` grid, and explicit workspace quotes (missing
 is a refusal, never zero). Its IDs are unique only within one fixed P0
 scope: the selector builds them from the represented fields and
 deduplicates them locally
-(`core/plan/rank_shapes.cpp:69-75,196-200,371-388`). It still lacks
-path/order/lent axes and a real apply/refuse protocol. The selector prices
-a matching scoped wall quote once, prices compute plus transfer serially
-unless the entry carries explicit overlap evidence (`Measurements::Quote`
+(`core/plan/rank_candidates.cpp:69-75,196-200,371-388`). It still lacks
+path/order/borrowed axes and a real apply/refuse protocol. The selector prices
+a matching scoped wall memory_needed once, prices compute plus transfer serially
+unless the entry carries explicit overlap evidence (`StartupMeasurements::Quote`
 with kind, scope, and `overlap_evidenced`; coverage only where the
 evidenced link fits the compute budget, and a lower bound proves coverage
 without fabricating a total), prices switches by quoted bytes moved in both
 directions (`download_bytes` plus `upload_bytes`, each at its directional
-measured rate; only an explicit zero move or a verified `placement_id`
+measured rate; only an explicit zero move or a verified `candidate_id`
 match with no contradictory quoted bytes skips pricing), orders strictly by
-cost with stable `placement_id` ties (no cost band, no residency/width
+cost with stable `candidate_id` ties (no cost band, no residency/width
 preference), and refuses guessed inputs (missing link rate, host-budget or
-transition quotes, or decode geometry/speculative yield refuse; a measured
+transition memory_needed, or decode geometry/speculative yield refuse; a measured
 zero host budget fits zero need; plain decode is an explicit flag,
 speculative geometry explicit positive rows and yield, and the two together
-are contradictory). Width timing anomalies are flagged in shadow per quote
-kind and scope (`shape_anomalies`, `suspect_timing`, `TimingAnomaly` with
+are contradictory). Wider-is-slower pairs are flagged in shadow per memory_needed
+kind and scope (`wider_is_slower`, `timing_looks_wrong`, `WiderIsSlower` with
 kind) without altering rank order. Empty P0 shadow arrays stay out of the
 telemetry payload until they carry data.
-Owner-confirmed names are `RankedShape`, `SessionBytes`, and
-`CurrentPlacement`; `JointShape` and `strata_from` stay as is for PR 1.
+Owner-confirmed names are `OffloadCandidate`, `SessionMemoryUse`, and
+`ChosenCandidate`; `JointShape` and `strata_from` stay as is for PR 1.
 That selector work runs separately; this spec changes no code. Production needs what section 2
-lines 114-119 specify: unique, ledger-issued IDs that include the quote
+lines 114-119 specify: unique, MemoryTable-issued IDs that include the memory_needed
 epoch and the full placement identity, plus measured or conservative
-resource quotes and the real apply/refuse protocol. The ledger's byte
-truth (B) and safe commit (D) precede in-place replacement (P7); P4-P6
+resource memory_needed and the real apply/refuse protocol. The MemoryTable's byte
+truth (B) and safe apply_candidate (D) precede in-place replacement (P7); P4-P6
 compare in shadow first. The shared fixture
-(`tests/common/loan_fixture.h`: partial-move/lost-device hooks plus
+(`borrow_test_helpers.h`, today `tests/common/loan_fixture.h`: partial-move/lost-device hooks plus
 request-barrier/temp-plan/page-retention hooks) keeps both test classes;
 track D adds the combination faults (e.g. partial return during deferral);
 pure-success mocks never prove atomicity.
@@ -872,7 +886,7 @@ P0 and fixture work proceed meanwhile.
 
 Five anomaly entries. Each states what physics predicts, what was
 observed, where to look, and how to confirm once GPU measurement resumes.
-Until an entry is confirmed and fixed, the affected performance quote is
+Until an entry is confirmed and fixed, the affected performance memory_needed is
 withheld from production (section 4); the raw evidence stays for shadow.
 
 1. **Compute-probe bias (~3x gap).** Subtraction cannot separate compute
@@ -900,16 +914,16 @@ withheld from production (section 4); the raw evidence stays for shadow.
    schedule support; serial phases sum. Observed: max-overlap credited
    universally with link-only partial totals, and net device bytes priced
    as moved pages — yet a same-size page exchange still moves data.
-   (`rank_shapes.cpp:203-242`, `:223-229` on branch `pmzzs/2d-p0-rank-
+   (`rank_candidates.cpp:203-242`, `:223-229` on branch `pmzzs/2d-p0-rank-
    shapes`.) Look: scope-tagged predictions against event traces and
    directional transfer counters, including unknown tails, contended
-   copies, and zero-net-byte swaps. Fix the quote fields and the pricing,
+   copies, and zero-net-byte swaps. Fix the memory_needed fields and the pricing,
    not the width grid.
-4. **Quote/commit mismatch.** A reserved, valid quote at an unchanged
+4. **memory_needed/apply_candidate mismatch.** A reserved, valid memory_needed at an unchanged
    allocator epoch must cover peak allocation. Observed: same-resource
    retries after `session_extra`, widen refusal, and PLE/open failures.
    Look: graph capture, scratch/temporary plans, page rounding, driver
-   reserves, concurrent use. Confirm: rerun quote→reserve→commit at
+   reserves, concurrent use. Confirm: rerun memory_needed→reserve→apply_candidate at
    identical and deliberately changed headroom; require a match or a typed,
    explained resource transition. Retries that conceal underbilling are
    removed (section 8).
@@ -931,16 +945,16 @@ token/media prefix and head/checkpoint checks
 restore checks the layout hash
 (`backends/cuda/runtime/runner.cpp:3189-3192`) — this is implementation
 work; (b) the concurrency proof for the four restore paths under
-concurrent requests (settler: `loan_fixture` combination faults, e.g.
+concurrent requests (settler: `borrow_test_helpers.h` (today `loan_fixture`) combination faults, e.g.
 partial return during deferral, plus a targeted concurrency test — the
-fixture verifies transaction semantics); the in-flight `rank_shapes`
-path/order/lent axes and the real apply/refuse protocol (settler: read
+fixture verifies transaction semantics); the in-flight `rank_candidates`
+path/order/borrowed axes and the real apply/refuse protocol (settler: read
 the landing PR — align on landing). Closed in stage 0c by reading:
 recheck-attributed test line ranges, `expert_order` fitter internals,
 cache writer sites, `tunables`/probe bodies, `tests/CMakeLists.txt`
 entries, per-point estimate cost (corrected below), and the fixture
 contents (`tests/common/loan_fixture.h` on `pmzzs/2d-loan-fixture`,
-`97c3af01`). A cap quote can call `estimate_load` once at the caller,
+`97c3af01`). A cap memory_needed can call `estimate_load` once at the caller,
 but the CUDA estimate is neither generally CPU-only nor linear: it calls
 `plan_offload` (`backends/cuda/loader/bind.cpp:2633-2635`), which sorts
 expert groups (`backends/cuda/runtime/offload/offload_plan.cpp:420-447`)

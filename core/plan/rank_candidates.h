@@ -1,21 +1,21 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// The 2D offload shape selector's first cut (P0): ledger + measurements +
+// The 2D offload candidate selector's first cut (P0): ledger + measurements +
 // workload in, an ordered list of placement identities out. A pure function:
 // deterministic, no backend, no VMM, no pages, no leases.
 //
 // Layer map (one layer, one job; dependencies point down only):
-//   boot measurements -> Measurements: physical quantities with units and
+//   boot measurements -> StartupMeasurements: physical quantities with units and
 //     their quoted ranges. They never decide a placement.
-//   backend ledger    -> JointShape (the byte model) + LedgerQuote (per-shape
+//   backend ledger    -> JointShape (the byte model) + LedgerQuote (per-candidate
 //     device/host bytes and K/V placement, bytes owned by the backend). It
 //     never sorts and never takes the scheduler's admission.
-//   this selector     -> ranked placement_ids from quotes, measurements and
+//   this selector     -> ranked candidate_ids from quotes, measurements and
 //     workload. It never touches the device and never mutates pages/leases.
-//   execution (P1)    -> applies one placement_id through the backend's atomic
+//   execution (P1)    -> applies one candidate_id through the backend's atomic
 //     ops (drain, barriers, deferred returns, isolation). Not this cut.
 //
-// What P0 ranks: the layer x expert matrix (resident_layers,
-// resident_experts_per_layer) by caller-measured bytes, leaving room for MTP
+// What P0 ranks: the layer x expert matrix (gpu_layers,
+// gpu_experts_per_layer) by caller-measured bytes, leaving room for MTP
 // tail layers, K/V and PLE rows to share the ledger type later. This cut only
 // needs the existing model to be expressible.
 //
@@ -42,7 +42,7 @@
 //   round_link_bytes(at)/tokens_per_round <= 1000 * rate/target_tok_s
 // (rate is bytes/ms, target is tokens/s: the 1000 converts ms to s).
 // Checked at the interval's ends and either side of the switch/device/QSA
-// breaks (round_link_bytes is piecewise linear there). Infeasible shapes are
+// breaks (round_link_bytes is piecewise linear there). Infeasible candidates are
 // dropped first; prefill speed is maximized among the feasible.
 //
 // Quoting (no extrapolation, no guessing, no missing-means-zero):
@@ -51,7 +51,7 @@
 //   optimistic link-only ranking for a deliberate width choice; cf. the
 //   loan's refusal past the widest measured pass). A prompt-forced tail below
 //   the intervals, or no curve at all, leaves whole_ms and prefill_ms
-//   disengaged: the shape carries only its known link-only subtotal
+//   disengaged: the candidate carries only its known link-only subtotal
 //   (partial_link_ms) with coverage unknown, trailing the fully priced
 //   ordering, never interleaved with it.
 // - Overlap credit needs its own evidence on the entry
@@ -82,10 +82,10 @@
 // committing.
 //
 // Ranking: strictly cheapest whole_ms first; exact ties break by stable
-// placement_id. There is no cost band and no residency/width preference: a
+// candidate_id. There is no cost band and no residency/width preference: a
 // cheaper candidate always wins, however small the margin. The list order is
-// the fallback order: a rejected point's caller takes the next placement_id.
-// Duplicate placements collapse by placement_id.
+// the fallback order: a rejected point's caller takes the next candidate_id.
+// Duplicate placements collapse by candidate_id.
 //
 // Suspect measurements: within one timing kind (wall or compute) in the same
 // timing scope, a wider width slower per row than a narrower one is
@@ -94,12 +94,12 @@
 // different quantity than a wall sample at another width, so each quote
 // table is checked within itself. The anomaly is reported via `anomalies`
 // (carrying the kind and scope) and every priced candidate that draws its
-// cost from the suspect interval is marked (RankedShape::suspect_timing).
+// cost from the suspect interval is marked (OffloadCandidate::timing_looks_wrong).
 // Marking changes no order: it flags the evidence for diagnosis, never
 // retreats from a width.
 //
 // Production checklist (before P1 wires the load path): measured or
-// conservative quotes for every ranked row; unique placement_id per
+// conservative quotes for every ranked row; unique candidate_id per
 // placement; a legal grid; a real apply/refuse protocol with the backend
 // (drain, sole-request barrier, deferred returns, isolation). P0 only ranks
 // offline and records shadow fields.
@@ -117,18 +117,18 @@
 namespace flyx::plan {
 
 // One session's bill at the workload's context (backend seq_size).
-struct SessionBytes {
+struct SessionMemoryUse {
   uint64_t device_bytes = 0;
   uint64_t host_bytes = 0;
 };
 
-// The backend ledger's resource quote: per-shape device/host bytes and the
+// The backend ledger's resource quote: per-candidate device/host bytes and the
 // K/V placement the quote was sized with. Bytes are the backend's; the
 // selector never sums weights itself.
 struct LedgerQuote {
   struct Level {
-    int resident_layers = 0;              // MoE layers this level covers
-    int resident_experts_per_layer = 0;   // resident experts per layer
+    int gpu_layers = 0;              // MoE layers this level covers
+    int gpu_experts_per_layer = 0;   // resident experts per layer
     uint64_t device_bytes = 0;            // weights + runtime on the device
     uint64_t host_bytes = 0;              // weights + runtime in host memory
     int device_positions = 0;             // exact K/V positions on the device
@@ -142,15 +142,15 @@ struct LedgerQuote {
     std::optional<uint64_t> download_bytes;  // device -> host pages the move writes out
     std::optional<uint64_t> upload_bytes;    // host -> device pages the move reads in
   };
-  std::vector<Level> levels;  // distinct placements; duplicates collapse by placement_id
-  SessionBytes session;
+  std::vector<Level> levels;  // distinct placements; duplicates collapse by candidate_id
+  SessionMemoryUse session;
   uint64_t free_vram = 0;   // device room for weights + session + workspace
   // Host room for weights + session, measured; explicit presence only:
   // nullopt is unknown (refuse), never unbounded. A measured 0 is real (a
   // cgroup limit): candidates with no host need still fit.
   std::optional<uint64_t> host_budget;
   struct Workspace {
-    int pass_rows = 0;
+    int rows_per_pass = 0;
     uint64_t bytes = 0;
   };
   // Explicit quotes only: a row missing here is unknown, never 0.
@@ -160,7 +160,7 @@ struct LedgerQuote {
 // The boot measurements: link bandwidth plus per-width timing quotes. Wall
 // time, compute, and overlap are separate inputs that never stand in for
 // each other across entries: each quote carries its own kind and scope.
-struct Measurements {
+struct StartupMeasurements {
   LinkModel link;
   // The comparable workload scope of this call: what timed the quotes it
   // uses and under which placement geometry. A quote applies to a candidate
@@ -186,7 +186,7 @@ struct Measurements {
   std::vector<Quote> quotes;
 };
 
-struct ShapeWorkload {
+struct CandidateWorkload {
   int ctx = 0;                 // session context (placement's capacity)
   int prompt_start = 0;        // reused prefix before the fresh prompt
   int prompt_rows = 0;         // fresh prompt rows to prefill
@@ -213,39 +213,39 @@ struct GridSpec {
   int max_rows = 0;   // backend/session pass cap
 };
 
-// The running shape, for pricing a move's pages. Execution state, not a quote.
-// placement_id carries the current placement's execution identity where the
+// The running candidate, for pricing a move's pages. Execution state, not a quote.
+// candidate_id carries the current placement's execution identity where the
 // caller verified it (empty: unverified); verified identity plus no
 // contradictory quoted bytes is what lets a zero-move skip pricing.
-struct CurrentPlacement {
+struct ChosenCandidate {
   bool present = false;
-  std::string placement_id;
-  int resident_layers = 0;
-  int resident_experts_per_layer = 0;
+  std::string candidate_id;
+  int gpu_layers = 0;
+  int gpu_experts_per_layer = 0;
   uint64_t device_bytes = 0;
 };
 
-struct ShapeInputs {
+struct CandidateInputs {
   JointShape shape;  // the ledger's byte model (P1: filled by the ledger layer)
   LedgerQuote ledger;
-  Measurements measured;
-  ShapeWorkload workload;
+  StartupMeasurements measured;
+  CandidateWorkload workload;
   GridSpec grid;
-  CurrentPlacement current;
+  ChosenCandidate current;
 };
 
-// One ranked shape. placement_id is the execution identity within one fixed
+// One offload candidate. candidate_id is the execution identity within one fixed
 // scope: one path, one order, one loan target, one canonical placement per
 // expert count, and a fixed layer placement (P0 ranks the experts axis only;
-// see the scope precondition in rank_shapes). Execution applies the id;
+// see the scope precondition in rank_candidates). Execution applies the id;
 // everything below it is cost diagnostics, never execution parameters.
-struct RankedShape {
-  std::string placement_id;
-  int resident_layers = 0;
-  int resident_experts_per_layer = 0;
-  int pass_rows = 0;
+struct OffloadCandidate {
+  std::string candidate_id;
+  int gpu_layers = 0;
+  int gpu_experts_per_layer = 0;
+  int rows_per_pass = 0;
   // Engaged only where every pass had a compute quote. A missing compute
-  // term is unknown, never 0: incomplete shapes leave these disengaged and
+  // term is unknown, never 0: incomplete candidates leave these disengaged and
   // trail the fully priced ordering instead of ranking a link-only total.
   std::optional<double> whole_ms;
   std::optional<double> prefill_ms;  // priced passes' serial (or evidenced-overlap) sum
@@ -253,28 +253,28 @@ struct RankedShape {
   double switch_ms = 0;
   double link_bytes = 0;  // prefill link bytes over the priced passes
   // The known link-only prefill subtotal (measured link rate, no compute
-  // claim): the partial diagnostic for shapes whose whole_ms is disengaged.
+  // claim): the partial diagnostic for candidates whose whole_ms is disengaged.
   double partial_link_ms = 0;
   // Coverage is known only where every pass had a compute_only quote with
   // overlap evidence for its width and scope, and the link fit the compute
   // budget. Wall-priced, serial-priced, and lower-bound-priced passes are
   // never reported as covered — except a lower bound, which can prove
   // coverage (overlap evidenced, bound above link) without fabricating an
-  // exact total: its shape still trails with totals disengaged.
+  // exact total: its candidate still trails with totals disengaged.
   bool covered = false;         // every quoted pass's link fit its evidenced compute budget
   bool compute_quoted = false;  // every full pass had a wall or compute_only quote (bounds alone disengage)
   bool workspace_quoted = true;  // the row's workspace came from an explicit quote
   // The candidate's compute came from a suspect timing interval (see
-  // TimingAnomaly): a diagnosis flag only, never a ranking input.
-  bool suspect_timing = false;
-  bool operator==(const RankedShape&) const = default;
+  // WiderIsSlower): a diagnosis flag only, never a ranking input.
+  bool timing_looks_wrong = false;
+  bool operator==(const OffloadCandidate&) const = default;
 };
-std::string ranked_shape_name(const RankedShape& p);
+std::string offload_candidate_name(const OffloadCandidate& p);
 
 // A refused (level, rows) pair and why: unknown quotes, over budget, or the
 // decode bound. Unknown-quote refusals are what shadow watches for.
-struct ShapeRefusal {
-  std::string placement_id;
+struct RejectedCandidate {
+  std::string candidate_id;
   std::string reason;
 };
 
@@ -284,28 +284,28 @@ struct ShapeRefusal {
 // flagged for diagnosis. Kinds and scopes never compare across: a
 // compute-only sample and a wall sample are different quantities. Ranking
 // never changes because of an anomaly.
-struct TimingAnomaly {
-  Measurements::Kind kind;  // which quote table held the inversion
+struct WiderIsSlower {
+  StartupMeasurements::Kind kind;  // which quote table held the inversion
   std::string scope;      // the timing scope the widths were measured in
   int narrower_rows = 0;  // the narrower width of the offending pair
   int wider_rows = 0;     // the wider width, slower per row
   double narrower_ms_per_row = 0;
   double wider_ms_per_row = 0;
-  bool operator==(const TimingAnomaly&) const = default;
+  bool operator==(const WiderIsSlower&) const = default;
 };
 
-// The rows grid rank_shapes prices (deterministic, ascending, all legal:
+// The rows grid rank_candidates prices (deterministic, ascending, all legal:
 // multiples of lcm(align, base_rows) within max_rows).
-std::vector<int> shape_row_grid(const ShapeInputs& in);
+std::vector<int> candidate_row_grid(const CandidateInputs& in);
 
-// All feasible, quoted shapes, cheapest first (strict whole_ms order, exact
-// ties by placement_id), followed by partial shapes (whole_ms disengaged)
+// All feasible, quoted candidates, cheapest first (strict whole_ms order, exact
+// ties by candidate_id), followed by partial candidates (whole_ms disengaged)
 // ordered by their known subtotal. Empty where nothing is feasible, the
 // inputs are degenerate, or the levels span more than one layer/KV scope (P0
 // ranks one scope only). Unknown-quote refusals go to *refused where given;
 // timing anomalies go to *anomalies where given (reported even when nothing
 // ranks; they never change the order).
-std::vector<RankedShape> rank_shapes(const ShapeInputs& in, std::vector<ShapeRefusal>* refused = nullptr,
-                                    std::vector<TimingAnomaly>* anomalies = nullptr);
+std::vector<OffloadCandidate> rank_candidates(const CandidateInputs& in, std::vector<RejectedCandidate>* refused = nullptr,
+                                    std::vector<WiderIsSlower>* anomalies = nullptr);
 
 }  // namespace flyx::plan
