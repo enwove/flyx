@@ -130,11 +130,12 @@ class PlanShadow {
   // load snapshot inputs needed for request-boundary interim quotes. Called
   // by the engine behind FLYX_USE_NEW_PLANNER only; default path never calls
   // it and request-boundary shadow stays inactive. All snapshot inputs are
-  // owned by value (copied), never capturing load_impl stack locals.
+  // owned by value (copied), never capturing load_impl stack locals. Wall
+  // quotes are the load's actual measured probe wall samples by value.
   void set_new_planner_resolved(int layers, int experts, plan::PrefillOrder order, plan::ColdExpertPath path,
                                 flyx_open_options open_options, std::string open_options_text,
-                                uint64_t estimate_free, uint64_t estimate_total, uint64_t host_reserved,
-                                uint64_t ram_reserve, plan::HostKeepProfile host_keep_profile);
+                                uint64_t host_reserved, uint64_t ram_reserve, plan::HostKeepProfile host_keep_profile,
+                                std::vector<plan::StartupMeasurements::Quote> wall_quotes);
 
   // A request's bracket: counters at its start; the record at its end (after the backend's request boundary).
   struct Begin {
@@ -180,11 +181,11 @@ class PlanShadow {
   plan::ColdExpertPath new_planner_cold_path_ = plan::ColdExpertPath::gpu_reads_ram;
   // P6: owned load snapshot inputs for request-boundary interim quotes (copied
   // by value, never stack captures). The open options text owns the options
-  // string set on the copied struct at use time.
+  // string set on the copied struct at use time. Wall quotes are the load's
+  // actual measured probe wall samples by value.
   flyx_open_options new_planner_open_ = {};
   std::string new_planner_open_text_;
-  uint64_t new_planner_estimate_free_ = 0;
-  uint64_t new_planner_estimate_total_ = 0;
+  std::vector<plan::StartupMeasurements::Quote> new_planner_wall_quotes_;
   uint64_t new_planner_host_reserved_ = 0;
   uint64_t new_planner_ram_reserve_ = 0;
   plan::HostKeepProfile new_planner_host_keep_;
@@ -212,6 +213,17 @@ class PlanShadow {
   double outputs_ewma_ = 0;
   PlanRecord last_;
 };
+
+// Canonical old-vs-new placement comparison (telemetry only, never a decision).
+// Compares the old chooser's Forecast against the winning L2 CandidateQuote on
+// canonical axes only: gpu_layers, gpu_experts, device positions, hosted
+// copies, KV strata, order, cold path, pass rows, and no borrow. Display
+// strings (candidate_name vs candidate_id) never compare. Returns nullopt
+// where the old placement is unknown (negative layers/experts, kNoPath or
+// unknown cold path).
+std::optional<bool> canonical_placements_match(const plan::Forecast& old_choice, int old_gpu_layers,
+                                               int old_gpu_experts, plan::PrefillOrder old_order,
+                                               const plan::MemoryNeeded::CandidateQuote& new_quote);
 
 // One line of a record for the verbose log; its JSON for telemetry and bench records.
 std::string plan_record_text(const PlanRecord& r);

@@ -1538,9 +1538,9 @@ int main() {
     m.link.bytes_per_ms = 16e6;
     m.link.shrink.bytes_per_ms = 16e6;
     m.link.grow.bytes_per_ms = 16e6;
-    // Timing for both candidates at their single 256-row pass.
-    quote(m, 256, 10.0, Kind::compute_only, false, "", "L1/E8/D0/H0/S0/R256", 0);
-    quote(m, 256, 10.0, Kind::compute_only, false, "", "L2/E8/D0/H0/S0/R256", 0);
+    // Wall-matched passes need no shared shape: varying gpu_layers ranks.
+    quote(m, 256, 10.0, Kind::wall_end_to_end, false, "", "L1/E8/D0/H0/S0/R256", 0);
+    quote(m, 256, 10.0, Kind::wall_end_to_end, false, "", "L2/E8/D0/H0/S0/R256", 0);
     plan::ChosenCandidate cur;
     {
       plan::CandidateWorkload w;
@@ -1548,10 +1548,33 @@ int main() {
       w.prompt_rows = 256;
       w.decode_tokens = 0;
       const auto ranked = plan::rank_candidates(make_two_scope(), m, w, cur, nullptr);
-      check(ranked.size() == 2, "mixed gpu_layers ranks on the same objective");
+      check(ranked.size() == 2, "mixed gpu_layers with wall timing ranks on the same objective");
       if (ranked.size() == 2)
         check(ranked[0].candidate_id < ranked[1].candidate_id,
               "equal costs across scopes tie-break by stable candidate_id");
+    }
+    // A third compute-only candidate in the same varying batch refuses
+    // individually: non-wall prefill cannot price from shared shape.
+    {
+      auto need3 = make_two_scope();
+      plan::MemoryNeeded::CandidateQuote c = need3.candidates.front();
+      c.candidate_id = plan::format_candidate_id(1, 0, 0, 0, 0, plan::PrefillOrder::pass_by_pass,
+                                                plan::ColdExpertPath::gpu_reads_ram, std::nullopt, 256);
+      c.gpu_layers = 1;
+      c.gpu_experts_per_layer = 0;
+      need3.candidates.push_back(c);
+      plan::StartupMeasurements m3 = m;
+      quote(m3, 256, 9.0, Kind::compute_only, false, "", c.candidate_id, 0);
+      plan::CandidateWorkload w;
+      w.ctx = 1024;
+      w.prompt_rows = 256;
+      w.decode_tokens = 0;
+      std::vector<plan::RejectedCandidate> refused;
+      const auto ranked = plan::rank_candidates(need3, m3, w, cur, &refused);
+      check(ranked.size() == 2 && refused.size() == 1 &&
+                refused.front().candidate_id == c.candidate_id &&
+                refused.front().reason.find("varying gpu_layers") != std::string::npos,
+            "compute-only in varying gpu_layers batch refuses individually, wall pair still ranks");
     }
   }
 
@@ -1604,7 +1627,6 @@ int main() {
       w.decode_tokens = 0;
       w.speed_baseline = plan::CandidateWorkload::SpeedBaseline{};
       w.speed_baseline->baseline_candidate_id = "L1/E0/D0/H0/S0/R512";
-      w.speed_baseline->baseline_decode_ms = 1000.0;
       w.speed_baseline->baseline_first_token_ms = 1000.0;
       plan::ChosenCandidate cur;
       const auto ranked = plan::rank_candidates(make_slo_need(), m, w, cur, nullptr);
@@ -2103,7 +2125,7 @@ int main() {
       plan::ChosenCandidate cur;
       std::vector<plan::RejectedCandidate> refused;
       const auto ranked = plan::rank_candidates(make_layer_need(), m, w, cur, &refused);
-      const char* want = which == 0   ? "GDN"
+      const char* want = which == 0   ? "gated delta net"
                          : which == 1 ? "special drafter"
                          : which == 2 ? "per-layer embeddings"
                          : which == 3 ? "hyper-connections"
@@ -2694,6 +2716,263 @@ int main() {
       check(plan::rank_candidates(need, m, w, cur, &refused).empty() &&
                 refused_with(refused, "first-token bar (5%)"),
             "first-token bar counts prefill plus switch, not prefill alone");
+    }
+    // Speed baseline compares the SAME chat workload, never the weighted mix:
+    // chat decode >1% worse fails even when long is faster (weighted below).
+    {
+      plan::MemoryNeeded need;
+      need.epoch = 0;
+      need.free_vram = 32ull << 30;
+      need.pinned_host_budget = 16ull << 30;
+      need.pageable_host_budget = 16ull << 30;
+      need.shape = small_shape();
+      need.shape.kv_bytes = 1000000;
+      need.workspace = {{256, 0}};
+      plan::MemoryNeeded::CandidateQuote e8, e0;
+      e8.candidate_id = plan::format_candidate_id(1, 8, 0, 0, 1024, plan::PrefillOrder::pass_by_pass,
+                                                  plan::ColdExpertPath::gpu_reads_ram, std::nullopt, 256);
+      e8.epoch = 0;
+      e8.rows_per_pass = 256;
+      e8.max_ctx = 4096;
+      e8.download_bytes = 0;
+      e8.upload_bytes = 0;
+      e8.gpu_layers = 1;
+      e8.gpu_experts_per_layer = 8;
+      e8.device_positions = 0;
+      e8.kv_full_precision_rows = 1024;
+      e0 = e8;
+      e0.candidate_id = plan::format_candidate_id(1, 0, 0, 0, 1024, plan::PrefillOrder::pass_by_pass,
+                                                  plan::ColdExpertPath::gpu_reads_ram, std::nullopt, 256);
+      e0.gpu_experts_per_layer = 0;
+      need.candidates = {e8, e0};
+      plan::StartupMeasurements m;
+      m.link.bytes_per_ms = 16e6;
+      m.link.shrink.bytes_per_ms = 16e6;
+      m.link.grow.bytes_per_ms = 16e6;
+      quote(m, 256, 10.0, Kind::compute_only);
+      // Direct chat geometry to read E8 chat decode as baseline.
+      plan::CandidateWorkload chat_w;
+      chat_w.ctx = 4096;
+      chat_w.prompt_rows = 256;
+      chat_w.decode_tokens = 100;
+      chat_w.plain_decode = true;
+      plan::ChosenCandidate cur;
+      const auto chat_ranked = plan::rank_candidates(need, m, chat_w, cur, nullptr);
+      const auto* chat_e8 = find_experts(chat_ranked, 8);
+      check(chat_e8 != nullptr, "chat baseline E8 ranks to read its chat decode");
+      if (chat_e8 != nullptr) {
+        // Mix: chat (0.9, is_chat, 100 decode) + long (0.1, no decode).
+        plan::CandidateWorkload::RequestMix mix;
+        mix.enabled = true;
+        plan::CandidateWorkload::RequestShare chat, lon;
+        chat.prompt_rows = 256;
+        chat.decode_tokens = 100;
+        chat.plain_decode = true;
+        chat.weight = 0.9;
+        chat.is_chat = true;
+        lon.prompt_rows = 256;
+        lon.decode_tokens = 0;
+        lon.weight = 0.1;
+        mix.shares = {chat, lon};
+        plan::CandidateWorkload w;
+        w.ctx = 4096;
+        w.prompt_rows = 0;
+        w.decode_tokens = 0;
+        w.request_mix = mix;
+        w.speed_baseline = plan::CandidateWorkload::SpeedBaseline{};
+        w.speed_baseline->baseline_candidate_id = chat_e8->candidate_id;
+        // Baseline 5% below E8 chat would still pass E8 (equal) but E0 chat
+        // (slower) fails even though its weighted (0.9*chat) dips below.
+        w.speed_baseline->baseline_decode_ms = chat_e8->decode_ms * 0.95;
+        std::vector<plan::RejectedCandidate> refused;
+        const auto ranked = plan::rank_candidates(need, m, w, cur, &refused);
+        const auto* e8r = find_experts(ranked, 8);
+        const auto* e0r = find_experts(ranked, 0);
+        check(e8r == nullptr && e0r == nullptr,
+              "chat >1% worse fails even when weighted long pulls below baseline");
+      }
+    }
+    // Same chat passes even when weighted long pushes above baseline.
+    {
+      plan::MemoryNeeded need;
+      need.epoch = 0;
+      need.free_vram = 32ull << 30;
+      need.pinned_host_budget = 16ull << 30;
+      need.pageable_host_budget = 16ull << 30;
+      need.shape = small_shape();
+      need.shape.kv_bytes = 1000000;
+      need.workspace = {{256, 0}};
+      plan::MemoryNeeded::CandidateQuote e8;
+      e8.candidate_id = plan::format_candidate_id(1, 8, 0, 0, 0, plan::PrefillOrder::pass_by_pass,
+                                                  plan::ColdExpertPath::gpu_reads_ram, std::nullopt, 256);
+      e8.epoch = 0;
+      e8.rows_per_pass = 256;
+      e8.max_ctx = 4096;
+      e8.download_bytes = 0;
+      e8.upload_bytes = 0;
+      e8.gpu_layers = 1;
+      e8.gpu_experts_per_layer = 8;
+      need.candidates = {e8};
+      plan::StartupMeasurements m;
+      m.link.bytes_per_ms = 16e6;
+      m.link.shrink.bytes_per_ms = 16e6;
+      m.link.grow.bytes_per_ms = 16e6;
+      quote(m, 256, 10.0, Kind::compute_only);
+      plan::CandidateWorkload chat_w;
+      chat_w.ctx = 4096;
+      chat_w.prompt_rows = 256;
+      chat_w.decode_tokens = 10;
+      chat_w.plain_decode = true;
+      plan::ChosenCandidate cur;
+      const auto chat_ranked = plan::rank_candidates(need, m, chat_w, cur, nullptr);
+      check(!chat_ranked.empty(), "chat-only E8 ranks to read its chat decode");
+      if (!chat_ranked.empty()) {
+        const double chat_decode = chat_ranked.front().decode_ms;
+        plan::CandidateWorkload::RequestMix mix;
+        mix.enabled = true;
+        plan::CandidateWorkload::RequestShare chat, lon;
+        chat.prompt_rows = 256;
+        chat.decode_tokens = 10;
+        chat.plain_decode = true;
+        chat.weight = 0.9;
+        chat.is_chat = true;
+        lon.prompt_rows = 256;
+        lon.decode_tokens = 1000;
+        lon.plain_decode = true;
+        lon.weight = 0.1;
+        mix.shares = {chat, lon};
+        plan::CandidateWorkload w;
+        w.ctx = 4096;
+        w.prompt_rows = 0;
+        w.decode_tokens = 0;
+        w.request_mix = mix;
+        w.speed_baseline = plan::CandidateWorkload::SpeedBaseline{};
+        w.speed_baseline->baseline_candidate_id = e8.candidate_id;
+        w.speed_baseline->baseline_decode_ms = chat_decode;
+        const auto ranked = plan::rank_candidates(need, m, w, cur, nullptr);
+        check(ranked.size() == 1,
+              "chat <=1% worse passes even when weighted long pushes above baseline");
+      }
+    }
+    // First-token 1ms prefill + 100ms switch fails a 1ms baseline; cached
+    // 0ms prefill + 2ms switch also fails a 1ms baseline.
+    {
+      auto make_switch_need = [](uint64_t down, uint64_t up) {
+        plan::MemoryNeeded need;
+        need.epoch = 0;
+        need.free_vram = 32ull << 30;
+        need.pinned_host_budget = 16ull << 30;
+        need.pageable_host_budget = 16ull << 30;
+        need.shape = small_shape();
+        need.shape.expert_bytes = 0;
+        need.shape.topk = 0;
+        need.workspace = {{256, 0}};
+        plan::MemoryNeeded::CandidateQuote q;
+        q.candidate_id = plan::format_candidate_id(1, 0, 0, 0, 0, plan::PrefillOrder::pass_by_pass,
+                                                  plan::ColdExpertPath::gpu_reads_ram, std::nullopt, 256);
+        q.epoch = 0;
+        q.rows_per_pass = 256;
+        q.max_ctx = 1024;
+        q.download_bytes = down;
+        q.upload_bytes = up;
+        q.gpu_layers = 1;
+        q.gpu_experts_per_layer = 0;
+        need.candidates = {q};
+        return need;
+      };
+      // 1ms prefill (10ms compute? use 1ms wall) + 100ms switch vs 1ms baseline.
+      {
+        plan::StartupMeasurements m;
+        m.link.bytes_per_ms = 16e6;
+        m.link.shrink.bytes_per_ms = 16e6;
+        m.link.grow.bytes_per_ms = 16e6;
+        // Wall 1ms for the single 256 pass.
+        const std::string wid = plan::format_candidate_id(1, 0, 0, 0, 0, plan::PrefillOrder::pass_by_pass,
+                                                          plan::ColdExpertPath::gpu_reads_ram, std::nullopt, 256);
+        quote(m, 256, 1.0, Kind::wall_end_to_end, false, "", wid, 0);
+        plan::CandidateWorkload w;
+        w.ctx = 1024;
+        w.prompt_rows = 256;
+        w.decode_tokens = 0;
+        w.speed_baseline = plan::CandidateWorkload::SpeedBaseline{};
+        w.speed_baseline->baseline_candidate_id = wid;
+        w.speed_baseline->baseline_first_token_ms = 1.0;
+        plan::ChosenCandidate cur;
+        std::vector<plan::RejectedCandidate> refused;
+        // 800MB each way at 16GB/s = 50ms+50ms=100ms switch +1ms prefill.
+        auto need = make_switch_need(800000000ull, 800000000ull);
+        check(plan::rank_candidates(need, m, w, cur, &refused).empty() &&
+                  refused_with(refused, "first-token bar (5%)"),
+              "1ms prefill + 100ms switch fails a 1ms first-token baseline");
+      }
+      // Cached prompt (0 rows) + 2ms switch vs 1ms baseline.
+      {
+        plan::StartupMeasurements m;
+        m.link.bytes_per_ms = 16e6;
+        m.link.shrink.bytes_per_ms = 16e6;
+        m.link.grow.bytes_per_ms = 16e6;
+        plan::CandidateWorkload w;
+        w.ctx = 1024;
+        w.prompt_rows = 0;
+        w.decode_tokens = 0;
+        w.speed_baseline = plan::CandidateWorkload::SpeedBaseline{};
+        w.speed_baseline->baseline_candidate_id = "L1/E0/D0/H0/S0/R256";
+        w.speed_baseline->baseline_first_token_ms = 1.0;
+        plan::ChosenCandidate cur;
+        std::vector<plan::RejectedCandidate> refused;
+        // 16MB each way at 16GB/s = 1ms+1ms=2ms switch, 0 prefill.
+        auto need = make_switch_need(16000000ull, 16000000ull);
+        check(plan::rank_candidates(need, m, w, cur, &refused).empty() &&
+                  refused_with(refused, "first-token bar (5%)"),
+              "0ms prefill + 2ms switch fails a 1ms first-token baseline");
+      }
+    }
+    // Baseline decode with no chat decode refuses, never silently passes.
+    {
+      plan::StartupMeasurements m;
+      m.link.bytes_per_ms = 16e6;
+      m.link.shrink.bytes_per_ms = 16e6;
+      m.link.grow.bytes_per_ms = 16e6;
+      quote(m, 256, 10.0, Kind::compute_only);
+      // Direct mode, decode_tokens == 0.
+      {
+        plan::CandidateWorkload w;
+        w.ctx = 1024;
+        w.prompt_rows = 256;
+        w.decode_tokens = 0;
+        w.speed_baseline = plan::CandidateWorkload::SpeedBaseline{};
+        w.speed_baseline->baseline_candidate_id = "L1/E0/D0/H0/S0/R256";
+        w.speed_baseline->baseline_decode_ms = 10.0;
+        plan::ChosenCandidate cur;
+        std::vector<plan::RejectedCandidate> refused;
+        check(plan::rank_candidates(make_audit_need(), m, w, cur, &refused).empty() &&
+                  refused_with(refused, "no chat decode tokens"),
+              "baseline_decode_ms with decode_tokens==0 refuses in direct mode");
+      }
+      // Mix mode, is_chat share has decode_tokens == 0.
+      {
+        plan::CandidateWorkload::RequestMix mix;
+        mix.enabled = true;
+        plan::CandidateWorkload::RequestShare s;
+        s.prompt_rows = 256;
+        s.decode_tokens = 0;
+        s.weight = 1.0;
+        s.is_chat = true;
+        mix.shares = {s};
+        plan::CandidateWorkload w;
+        w.ctx = 1024;
+        w.prompt_rows = 0;
+        w.decode_tokens = 0;
+        w.request_mix = mix;
+        w.speed_baseline = plan::CandidateWorkload::SpeedBaseline{};
+        w.speed_baseline->baseline_candidate_id = "L1/E0/D0/H0/S0/R256";
+        w.speed_baseline->baseline_decode_ms = 10.0;
+        plan::ChosenCandidate cur;
+        std::vector<plan::RejectedCandidate> refused;
+        check(plan::rank_candidates(make_audit_need(), m, w, cur, &refused).empty() &&
+                  refused_with(refused, "no chat decode tokens"),
+              "baseline_decode_ms with is_chat decode_tokens==0 refuses in mix mode");
+      }
     }
   }
 

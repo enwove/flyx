@@ -6232,32 +6232,45 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     // load's chosen placement. Real memory room is verified by the backend's
     // own bills; nothing is guessed.
     if (plan::use_new_planner() && api_ && bm_) {
-      plan::InterimBackend new_backend;
-      new_backend.estimate_load = [&]() -> std::optional<flyx_load_estimate> {
-        if (!api_->estimate_load) return std::nullopt;
-        flyx_load_estimate e{};
+      // ONE coherent live snapshot outside locks: memory, host, pinned,
+      // facts, seq, and estimate are each queried once and the frozen values
+      // are returned from the shadow backend below. Never mixes load-time
+      // dyn_.estimate_free/total with live calls.
+      flyx_memory_info live_mem{};
+      bool have_live_mem = api_->memory && api_->memory(bm_, &live_mem) == 0;
+      const os::HostMemory live_ram = os::host_memory();
+      uint64_t pinned_usage = 0, pinned_cap = 0;
+      bool have_pinned = api_->host_pinned && api_->host_pinned(&pinned_usage, &pinned_cap) == 0;
+      flyx_plan_facts live_facts{};
+      bool have_facts = api_->plan_facts && api_->plan_facts(bm_, &live_facts) == 0;
+      flyx_seq_size live_seq{};
+      bool have_seq = api_->seq_size && api_->seq_size(bm_, &budget_.layout, &live_seq) == 0;
+      flyx_load_estimate live_est{};
+      bool have_est = false;
+      if (api_->estimate_load && have_live_mem) {
         const flyx_open_options oo = make_open_options(*model_);
-        if (api_->estimate_load(&model_->desc(), &oo, device_.mem_free, device_.mem_total, &e) != 0)
-          return std::nullopt;
-        return e;
+        if (api_->estimate_load(&model_->desc(), &oo, live_mem.free, live_mem.total, &live_est) == 0) {
+          have_est = true;
+        }
+      }
+      plan::InterimBackend new_backend;
+      new_backend.estimate_load = [&, have_est, live_est]() -> std::optional<flyx_load_estimate> {
+        if (!have_est) return std::nullopt;
+        return live_est;
       };
-      new_backend.seq_size = [&](const flyx_seq_layout& layout) -> std::optional<flyx_seq_size> {
-        if (!api_->seq_size) return std::nullopt;
-        flyx_seq_size s{};
-        if (api_->seq_size(bm_, &layout, &s) != 0) return std::nullopt;
-        return s;
+      new_backend.seq_size = [&, have_seq, live_seq](const flyx_seq_layout& layout) -> std::optional<flyx_seq_size> {
+        (void)layout;
+        if (!have_seq) return std::nullopt;
+        return live_seq;
       };
-      new_backend.memory = [&]() -> std::optional<flyx_memory_info> {
-        if (!api_->memory) return std::nullopt;
-        flyx_memory_info m{};
-        if (api_->memory(bm_, &m) != 0) return std::nullopt;
-        return m;
+      new_backend.memory = [&, have_live_mem, live_mem]() -> std::optional<flyx_memory_info> {
+        if (!have_live_mem) return std::nullopt;
+        return live_mem;
       };
-      new_backend.host_pinned = [&]() -> std::optional<std::pair<uint64_t, uint64_t>> {
-        if (!api_->host_pinned) return std::nullopt;
-        uint64_t usage = 0, cap = 0;
-        if (api_->host_pinned(&usage, &cap) != 0) return std::nullopt;
-        return std::pair<uint64_t, uint64_t>{usage, cap};
+      new_backend.host_pinned = [&, have_pinned, pinned_usage, pinned_cap]()
+          -> std::optional<std::pair<uint64_t, uint64_t>> {
+        if (!have_pinned) return std::nullopt;
+        return std::pair<uint64_t, uint64_t>{pinned_usage, pinned_cap};
       };
       new_backend.link_rate_bytes_per_ms = [&]() -> std::optional<double> {
         if (!api_->link_rate) return std::nullopt;
@@ -6270,31 +6283,37 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         if (prefill_chunk_ <= 0 || !budget_.workspace.bytes()) return std::nullopt;
         return std::vector<plan::MemoryNeeded::Workspace>{{prefill_chunk_, budget_.workspace.bytes()}};
       };
-      new_backend.plan_facts = [&]() -> std::optional<flyx_plan_facts> {
-        if (!api_->plan_facts) return std::nullopt;
-        flyx_plan_facts f{};
-        if (api_->plan_facts(bm_, &f) != 0) return std::nullopt;
-        return f;
+      new_backend.plan_facts = [&, have_facts, live_facts]() -> std::optional<flyx_plan_facts> {
+        if (!have_facts) return std::nullopt;
+        return live_facts;
       };
-      new_backend.expert_cold_routes = [&](int) -> std::optional<std::vector<double>> {
-        // No unqueried stub: without a real backend query there is no evidence.
-        return std::nullopt;
+      new_backend.expert_cold_routes = [&](int rows) -> std::optional<std::vector<double>> {
+        if (!api_->expert_cold_routes || !bm_) return std::nullopt;
+        // Ask for up to 257 resident counts (0..256 experts); the backend
+        // reports how many it wrote. Empty or non-finite stays unknown.
+        std::vector<double> out(257, 0.0);
+        const int32_t n = api_->expert_cold_routes(bm_, rows, out.data(), int(out.size()));
+        if (n <= 0 || n > int(out.size())) return std::nullopt;
+        out.resize(size_t(n));
+        for (double v : out) {
+          if (!std::isfinite(v) || v < 0) return std::nullopt;
+        }
+        if (out.empty()) return std::nullopt;
+        return out;
       };
       // OS combined host ceiling and explicit pageable room for the frozen
       // split budgets. Nullopt where the machine reports no RAM, never
-      // fabricated room.
-      new_backend.os_host_room = [&]() -> std::optional<uint64_t> {
-        const os::HostMemory ram = os::host_memory();
-        if (ram.total == 0) return std::nullopt;
+      // fabricated room. Uses the single coherent live_ram snapshot above.
+      new_backend.os_host_room = [&, live_ram]() -> std::optional<uint64_t> {
+        if (live_ram.total == 0) return std::nullopt;
         const plan::ResidencyFitter::HostRoom rooms = plan::ResidencyFitter::host_rooms(
-            ram, opt_.host_reserved, opt_.ram_reserve, host_keep_profile_);
+            live_ram, opt_.host_reserved, opt_.ram_reserve, host_keep_profile_);
         return rooms.pinned;
       };
-      new_backend.host_pageable_room = [&]() -> std::optional<uint64_t> {
-        const os::HostMemory ram = os::host_memory();
-        if (ram.total == 0) return std::nullopt;
+      new_backend.host_pageable_room = [&, live_ram]() -> std::optional<uint64_t> {
+        if (live_ram.total == 0) return std::nullopt;
         const plan::ResidencyFitter::HostRoom rooms = plan::ResidencyFitter::host_rooms(
-            ram, opt_.host_reserved, opt_.ram_reserve, host_keep_profile_);
+            live_ram, opt_.host_reserved, opt_.ram_reserve, host_keep_profile_);
         if (rooms.pageable == UINT64_MAX) return std::nullopt;
         return rooms.pageable;
       };
@@ -6374,14 +6393,35 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           if (plan_shadow_) {
             flyx_open_options snap_open = make_open_options(*model_);
             snap_open.options = nullptr;
-            uint64_t snap_free = 0, snap_total = 0;
-            query_vram(&snap_free, &snap_total);
+            // Pass the active load attempt's wall quotes by value for
+            // request-boundary shadow; never relabels identities.
+            std::vector<plan::StartupMeasurements::Quote> wall_quotes;
+            for (const auto& s : new_planner_wall_quotes_) {
+              if (s.load_attempt_id != new_planner_load_attempt_) continue;
+              plan::StartupMeasurements::Quote wq;
+              wq.rows = s.rows;
+              wq.ms = s.ms;
+              wq.kind = plan::StartupMeasurements::Kind::wall_end_to_end;
+              wq.scope = "";
+              wq.candidate_id = s.candidate_id;
+              wq.pass_pos = 0;
+              wq.overlap_evidenced = false;
+              wall_quotes.push_back(wq);
+            }
             plan_shadow_->set_new_planner_resolved(
                 resolved_layers, resolved_experts, new_req.order, new_req.cold_path, snap_open,
-                clean_backend_opts, snap_free, snap_total, opt_.host_reserved, opt_.ram_reserve,
-                host_keep_profile_);
+                clean_backend_opts, opt_.host_reserved, opt_.ram_reserve, host_keep_profile_,
+                std::move(wall_quotes));
           }
           new_req.kv_full_precision_rows = budget_.layout.strata_from;
+          // Coherent current placement: the live sequence's device positions
+          // and copies with the resolved layers/experts, never a fabricated id.
+          if (have_seq && have_est) {
+            const std::string current_id = plan::format_candidate_id(
+                resolved_layers, resolved_experts, live_seq.device_positions, live_seq.copies,
+                live_seq.strata_from, new_req.order, new_req.cold_path, std::nullopt, prefill_chunk_);
+            new_req.current_candidate_id = current_id;
+          }
           std::string new_reason;
           if (const auto new_quote = new_table.memory_needed(new_req, &new_reason)) {
             plan::StartupMeasurements new_measured;
@@ -6441,7 +6481,15 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                 new_measured.quotes.push_back(wq);
               }
               plan::ChosenCandidate new_current;
-              new_current.present = false;  // unverified current, never a fabricated id
+              if (new_req.current_candidate_id.has_value() && have_est) {
+                new_current.present = true;
+                new_current.candidate_id = *new_req.current_candidate_id;
+                new_current.gpu_layers = resolved_layers;
+                new_current.gpu_experts_per_layer = resolved_experts;
+                new_current.device_bytes = live_est.weights_bytes;
+              } else {
+                new_current.present = false;  // unverified current, never a fabricated id
+              }
               std::vector<plan::RejectedCandidate> new_refused;
               std::vector<plan::WiderIsSlower> new_anomalies;
               const std::vector<plan::OffloadCandidate> new_top = plan::rank_candidates(

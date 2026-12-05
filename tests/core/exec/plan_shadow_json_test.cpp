@@ -179,5 +179,106 @@ int main() {
     }
   }
 
+  {  // Canonical placement comparison: display strings never compare.
+    auto make_old = [] {
+      plan::Forecast f;
+      f.plan.prefill_path = plan::kMapped;
+      f.plan.decode_path = plan::kMapped;
+      f.plan.pass_rows = 1024;
+      f.plan.lent_scratch = false;
+      f.layout.device_positions = 0;
+      f.layout.hosted = 0;
+      f.layout.strata_from = 0;
+      return f;
+    };
+    auto make_new = [] {
+      plan::MemoryNeeded::CandidateQuote q;
+      q.candidate_id = "L1/E8/D0/H0/S0/R1024";
+      q.gpu_layers = 1;
+      q.gpu_experts_per_layer = 8;
+      q.device_positions = 0;
+      q.hosted_copies = 0;
+      q.kv_full_precision_rows = 0;
+      q.order = plan::PrefillOrder::pass_by_pass;
+      q.cold_path = plan::ColdExpertPath::gpu_reads_ram;
+      q.rows_per_pass = 1024;
+      q.borrow_target = std::nullopt;
+      return q;
+    };
+    // Agrees despite different label vs ID strings.
+    {
+      const auto old = make_old();
+      auto nq = make_new();
+      const auto m = flyx::canonical_placements_match(old, 1, 8, plan::PrefillOrder::pass_by_pass, nq);
+      check(m.has_value() && *m == true, "canonical agrees despite label vs id strings");
+    }
+    // Differs on rows.
+    {
+      auto old = make_old();
+      auto nq = make_new();
+      nq.rows_per_pass = 512;
+      const auto m = flyx::canonical_placements_match(old, 1, 8, plan::PrefillOrder::pass_by_pass, nq);
+      check(m.has_value() && *m == false, "canonical differs on rows");
+    }
+    // Differs on cold path.
+    {
+      auto old = make_old();
+      auto nq = make_new();
+      nq.cold_path = plan::ColdExpertPath::gpu_and_cpu;
+      const auto m = flyx::canonical_placements_match(old, 1, 8, plan::PrefillOrder::pass_by_pass, nq);
+      check(m.has_value() && *m == false, "canonical differs on cold path");
+    }
+    // Differs on KV (device positions).
+    {
+      auto old = make_old();
+      auto nq = make_new();
+      nq.device_positions = 512;
+      const auto m = flyx::canonical_placements_match(old, 1, 8, plan::PrefillOrder::pass_by_pass, nq);
+      check(m.has_value() && *m == false, "canonical differs on KV device positions");
+    }
+    // Differs on split prefill-decode path.
+    {
+      auto old = make_old();
+      old.plan.decode_path = plan::kHybrid;
+      auto nq = make_new();
+      const auto m = flyx::canonical_placements_match(old, 1, 8, plan::PrefillOrder::pass_by_pass, nq);
+      check(m.has_value() && *m == false, "canonical differs on split prefill-decode path");
+    }
+    // Differs on lent scratch.
+    {
+      auto old = make_old();
+      old.plan.lent_scratch = true;
+      auto nq = make_new();
+      const auto m = flyx::canonical_placements_match(old, 1, 8, plan::PrefillOrder::pass_by_pass, nq);
+      check(m.has_value() && *m == false, "canonical differs on lent scratch");
+    }
+    // Differs on order.
+    {
+      auto old = make_old();
+      auto nq = make_new();
+      nq.order = plan::PrefillOrder::layer_by_layer;
+      const auto m = flyx::canonical_placements_match(old, 1, 8, plan::PrefillOrder::pass_by_pass, nq);
+      check(m.has_value() && *m == false, "canonical differs on order");
+    }
+    // Unknown on kNoPath.
+    {
+      auto old = make_old();
+      old.plan.prefill_path = plan::kNoPath;
+      old.plan.decode_path = plan::kNoPath;
+      auto nq = make_new();
+      const auto m = flyx::canonical_placements_match(old, 1, 8, plan::PrefillOrder::pass_by_pass, nq);
+      check(!m.has_value(), "canonical unknown on kNoPath");
+    }
+    // Unknown on negative layers/experts.
+    {
+      auto old = make_old();
+      auto nq = make_new();
+      check(!flyx::canonical_placements_match(old, -1, 8, plan::PrefillOrder::pass_by_pass, nq).has_value(),
+            "canonical unknown on negative layers");
+      check(!flyx::canonical_placements_match(old, 1, -1, plan::PrefillOrder::pass_by_pass, nq).has_value(),
+            "canonical unknown on negative experts");
+    }
+  }
+
   return flyx::test::finish("plan_shadow_json_test");
 }
