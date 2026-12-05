@@ -11,37 +11,48 @@ uint64_t sat_add(uint64_t a, uint64_t b) {
 }
 
 bool validate_request_and_backend(const ApplyRequest& req, const ApplyBackend& backend, bool allow_borrow,
-                                  std::string* reason) {
+                                  MemoryNeeded::CandidateQuote* resolved_quote, std::string* reason) {
   auto fail = [&](const std::string& msg) {
     if (reason) *reason = msg;
     return false;
   };
-  if (!req.quote.has_value()) return fail("missing L2 quote: admission binds to a CandidateQuote");
-  const auto& q = *req.quote;
-  if (q.candidate_id.empty()) return fail("unbound quote: no quoted candidate_id");
-  if (q.quote_id.empty()) return fail("unbound quote: missing immutable quote_id");
-  if (q.quote_id != q.canonical_quote_id())
-    return fail("inconsistent or mutated quote_id: does not match quote placement and capacity scope");
-  if (!allow_borrow && q.borrow_target.has_value())
-    return fail("borrowing is not supported in PR 2 (deferred to PR 3 Track D): candidate carries borrow_target");
   if (!req.reservation.valid) return fail("invalid MemoryReservation: admission credential not valid");
   if (req.reservation.candidate_id.empty())
     return fail("unbound MemoryReservation: no quoted candidate_id");
-  if (req.reservation.candidate_id != q.candidate_id)
-    return fail("reservation candidate_id '" + req.reservation.candidate_id + "' != quote '" + q.candidate_id + "'");
   if (req.reservation.quote_id.empty()) return fail("unbound MemoryReservation: missing quote_id");
-  if (req.reservation.quote_id != q.quote_id)
-    return fail("reservation quote_id '" + req.reservation.quote_id + "' != quote '" + q.quote_id + "'");
-  if (req.desired.candidate_id != q.candidate_id)
-    return fail("desired candidate_id '" + req.desired.candidate_id + "' != quote '" + q.candidate_id + "'");
-  if (req.reservation.quote_epoch != q.epoch) return fail("reservation quote_epoch != quote epoch");
-  if (q.pre_open != req.reservation.pre_open)
-    return fail("pre-open mismatch between quote and reservation");
+  if (!backend.resolve_quote)
+    return fail("no backend L2 resolve_quote entry: refusing without authoritative L2 bill lookup");
   if (!backend.verify_old || !backend.verify_new)
     return fail("no backend verifiers: refusing without verify_old and verify_new");
   if (!backend.snapshot) return fail("no backend authoritative snapshot: refusing without snapshot readback");
   if (!backend.barrier_held)
     return fail("no backend barrier_held callback: refusing without explicit sole-request barrier");
+  std::string resolve_err;
+  const auto resolved = backend.resolve_quote(req.reservation.quote_epoch, req.reservation.quote_id, &resolve_err);
+  if (!resolved) {
+    return fail(resolve_err.empty()
+                    ? "unknown or stale quote reference: L2 could not resolve (quote_epoch, quote_id)"
+                    : resolve_err);
+  }
+  const auto& q = *resolved;
+  if (q.candidate_id.empty()) return fail("unbound quote: no quoted candidate_id");
+  if (q.quote_id.empty()) return fail("unbound quote: missing immutable quote_id");
+  if (q.quote_id != q.canonical_quote_id())
+    return fail("inconsistent or mutated quote_id: does not match quote placement and capacity scope");
+  if (q.epoch != req.reservation.quote_epoch) return fail("reservation quote_epoch != quote epoch");
+  if (q.quote_id != req.reservation.quote_id)
+    return fail("reservation quote_id '" + req.reservation.quote_id + "' != quote '" + q.quote_id + "'");
+  if (q.candidate_id != req.reservation.candidate_id)
+    return fail("reservation candidate_id '" + req.reservation.candidate_id + "' != quote '" + q.candidate_id + "'");
+  if (req.desired.candidate_id != q.candidate_id)
+    return fail("desired candidate_id '" + req.desired.candidate_id + "' != quote '" + q.candidate_id + "'");
+  if (q.pre_open != req.reservation.pre_open)
+    return fail("pre-open mismatch between quote and reservation");
+  if (!allow_borrow && q.borrow_target.has_value())
+    return fail("borrowing is not supported in PR 2 (deferred to PR 3 Track D): candidate carries borrow_target");
+  if (req.quote.has_value() && *req.quote != q)
+    return fail("caller-supplied quote differs from L2 issued bill: tampered or stale bill refused");
+  if (resolved_quote) *resolved_quote = q;
   return true;
 }
 
@@ -77,9 +88,9 @@ ApplyResult apply_candidate(const ApplyRequest& req, const ApplyBackend& backend
     return out;
   };
 
+  MemoryNeeded::CandidateQuote q;
   std::string err;
-  if (!validate_request_and_backend(req, backend, /*allow_borrow=*/false, &err)) return rejected(err);
-  const auto& q = *req.quote;
+  if (!validate_request_and_backend(req, backend, /*allow_borrow=*/false, &q, &err)) return rejected(err);
   if (req.reservation.pre_open && !req.move_requested)
     return rejected("pre-open reservation requires move_requested to open and publish");
   if (!req.move_requested && !req.another_request_open && req.reservation.return_bytes > 0)
@@ -98,6 +109,16 @@ ApplyResult apply_candidate(const ApplyRequest& req, const ApplyBackend& backend
   if (req.reservation.quote_epoch != before->epoch)
     return rejected("stale quote epoch: reservation at " + std::to_string(req.reservation.quote_epoch) +
                     ", backend at " + std::to_string(before->epoch) + "; L2 re-quotes");
+  {
+    std::string recheck_err;
+    const auto rechecked =
+        backend.resolve_quote(req.reservation.quote_epoch, req.reservation.quote_id, &recheck_err);
+    if (!rechecked || *rechecked != q) {
+      return rejected(rechecked
+                          ? "L2 issued bill changed before move: nothing moved"
+                          : (recheck_err.empty() ? "L2 quote became stale before move: nothing moved" : recheck_err));
+    }
+  }
   if (!before->device_free || !before->host_pinned_free || !before->host_pageable_free)
     return rejected("backend cannot report pre-move budgets");
 
@@ -222,9 +243,9 @@ ApplyResult settle_return(const ApplyRequest& req, const ApplyBackend& backend) 
     return out;
   };
 
+  MemoryNeeded::CandidateQuote q;
   std::string err;
-  if (!validate_request_and_backend(req, backend, /*allow_borrow=*/true, &err)) return rejected(err);
-  const auto& q = *req.quote;
+  if (!validate_request_and_backend(req, backend, /*allow_borrow=*/true, &q, &err)) return rejected(err);
   if (req.reservation.pre_open || q.pre_open) return rejected("pre-open reservation cannot call settle_return");
 
   const bool settling_physically = !req.another_request_open;
@@ -240,6 +261,16 @@ ApplyResult settle_return(const ApplyRequest& req, const ApplyBackend& backend) 
   if (req.reservation.quote_epoch != before->epoch)
     return rejected("stale quote epoch at settle: reservation at " + std::to_string(req.reservation.quote_epoch) +
                     ", backend at " + std::to_string(before->epoch) + "; L2 re-quotes");
+  {
+    std::string recheck_err;
+    const auto rechecked =
+        backend.resolve_quote(req.reservation.quote_epoch, req.reservation.quote_id, &recheck_err);
+    if (!rechecked || *rechecked != q) {
+      return rejected(rechecked ? "L2 issued bill changed before settle: nothing settled"
+                                : (recheck_err.empty() ? "L2 quote became stale before settle: nothing settled"
+                                                       : recheck_err));
+    }
+  }
   if (!before->device_free || !before->host_pinned_free || !before->host_pageable_free)
     return rejected("backend cannot report pre-settle budgets");
   if (req.reservation.return_bytes == 0) return rejected("no return space fenced: nothing to settle");

@@ -2849,8 +2849,8 @@ int main() {
       full.set_entries(weight_only());
       auto req = single_req();
       auto q0 = full.memory_needed(req, nullptr);
-      check(q0.has_value() && q0->free_vram == 100 && q0->resource_generation == 0,
-            "initial quote stamps free_vram and resource_generation");
+      check(q0.has_value() && q0->free_vram == 100,
+            "initial quote stamps free_vram");
       if (q0) {
         std::string stale_reason = "dirty";
         check(!full.requote_if_stale(q0->epoch, req, &stale_reason).has_value() && stale_reason.empty(),
@@ -2870,7 +2870,8 @@ int main() {
           *gen_state = 7;
           std::string r2;
           auto q2 = full.requote_many_if_stale(q1->epoch, {req}, &r2);
-          check(q2.has_value() && q2->epoch > q1->epoch && q2->resource_generation == 7,
+          check(q2.has_value() && q2->epoch > q1->epoch &&
+                    !full.resolve_quote(q1->epoch, q1->candidates[0].quote_id).has_value(),
                 "requote_many_if_stale reads backend first and detects resource_generation bump");
           check(!full.is_current(*q1), "is_current(quote) rejects stale resource_generation");
         }
@@ -3355,12 +3356,237 @@ int main() {
       std::string drift_reason;
       auto qd_refused = drift_table.memory_needed(r_4k, &drift_reason);
       check(!qd_refused.has_value() &&
-                drift_reason.find("bill changed for identical quote_id") != std::string::npos,
+                drift_reason.find("bill content changed for identical quote_id") != std::string::npos,
             "silent backend bill drift for same quote_id+epoch refuses and advances epoch");
       auto qd2 = drift_table.memory_needed(r_4k, nullptr);
       check(qd2.has_value() && qd1 && qd2->epoch > qd1->epoch &&
                 qd2->candidates[0].session.device_bytes == 512,
             "re-quote after silent drift succeeds at strictly higher epoch with new bill");
+    }
+  }
+
+  {  // Round 5: L2 immutable issued bill + resolve_quote + Reviewer Cases A & B.
+    using TP = plan::MemoryNeeded::CandidateQuote::TrafficPhase;
+    using TU = plan::MemoryNeeded::CandidateQuote::TrafficUnit;
+    using TS = plan::MemoryNeeded::CandidateQuote::TrafficSource;
+    using TT = plan::MemoryNeeded::CandidateQuote::TrafficTerm;
+    using DRT = plan::MemoryNeeded::CandidateQuote::DiskReadTerm;
+
+    auto make_rich_table = [](std::shared_ptr<uint64_t> qsa_round_bytes,
+                              std::shared_ptr<uint64_t> free_vram,
+                              std::shared_ptr<uint64_t> gen_state) {
+      plan::MemoryTable::Full::Backend be;
+      be.resource_snapshot = [free_vram, gen_state]() -> std::optional<plan::MemoryTable::Full::ResourceSnapshot> {
+        plan::MemoryTable::Full::ResourceSnapshot s;
+        s.free_vram = *free_vram;
+        s.pinned_host_budget = 16ull << 30;
+        s.pageable_host_budget = 16ull << 30;
+        s.total_host_budget = 32ull << 30;
+        s.disk_staging_budget = 8ull << 30;
+        s.link_rate_bytes_per_ms = 3000.0;
+        s.resource_generation = *gen_state;
+        return s;
+      };
+      be.target_capacity = [](const plan::InterimQuoteRequest&)
+          -> std::optional<plan::MemoryTable::Full::TargetCapacity> {
+        plan::MemoryTable::Full::TargetCapacity tc;
+        tc.device_bytes = 100;
+        return tc;
+      };
+      be.seq_size = [qsa_round_bytes](const plan::InterimQuoteRequest&) -> std::optional<flyx_seq_size> {
+        flyx_seq_size s = canned_seq();
+        s.device = 10;
+        s.host = 0;
+        s.pinned = 0;
+        s.device_positions = 2048;
+        s.copies = 0;
+        s.strata_from = 0;
+        s.qsa_round_bytes = *qsa_round_bytes;
+        s.qsa_prompt_bytes = 512;
+        return s;
+      };
+      be.workspace_quote = [](const plan::InterimQuoteRequest&) -> std::optional<uint64_t> { return 0; };
+      be.move_bytes = [](const plan::InterimQuoteRequest&) {
+        return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{128, 64};
+      };
+      be.mtp_quote = [](const plan::InterimQuoteRequest&) -> std::optional<plan::MemoryTable::Full::MtpQuote> {
+        plan::MemoryTable::Full::MtpQuote m;
+        m.prefill_context_traffic = TT{0, TP::prefill, TU::bytes_per_pass, TS::backend_exact, ""};
+        m.decode_context_traffic = TT{64, TP::decode, TU::bytes_per_round, TS::backend_exact, ""};
+        m.decode_predict_traffic = TT{128, TP::decode, TU::bytes_per_step, TS::backend_exact, ""};
+        return m;
+      };
+      be.drafter_quote = [](int, const plan::InterimQuoteRequest&) -> std::optional<plan::MemoryTable::Full::DrafterQuote> {
+        plan::MemoryTable::Full::DrafterQuote d;
+        d.prefill_traffic = TT{0, TP::prefill, TU::bytes_per_pass, TS::backend_exact, ""};
+        d.decode_traffic = TT{32, TP::decode, TU::bytes_per_step, TS::backend_exact, ""};
+        return d;
+      };
+      be.ple_quote = [](const plan::InterimQuoteRequest&) -> std::optional<plan::MemoryTable::Full::PleQuote> {
+        plan::MemoryTable::Full::PleQuote p;
+        p.disk_bytes = 256;
+        p.prefill_link_traffic = TT::not_applicable(TP::prefill);
+        p.decode_link_traffic = TT::not_applicable(TP::decode);
+        p.prefill_disk_reads = DRT{512, TP::prefill, TU::bytes_per_pass, TS::measured, "ple", 500.0};
+        p.decode_disk_reads = DRT::not_applicable(TP::decode);
+        return p;
+      };
+      return be;
+    };
+
+    auto rich_entries = []() {
+      plan::MemoryEntry w;
+      w.layer = 0;
+      w.expert = 0;
+      w.kind = plan::MemoryEntry::Kind::moe_expert;
+      plan::MemoryEntry m;
+      m.layer = 1;
+      m.kind = plan::MemoryEntry::Kind::mtp_tail;
+      plan::MemoryEntry d;
+      d.layer = 0;
+      d.kind = plan::MemoryEntry::Kind::drafter_cell;
+      d.drafter_id = 1;
+      d.demotable = true;
+      plan::MemoryEntry p;
+      p.layer = -1;
+      p.table = 0;
+      p.kind = plan::MemoryEntry::Kind::table_cell;
+      p.location = plan::MemoryLocation::disk;
+      return std::vector<plan::MemoryEntry>{w, m, d, p};
+    };
+
+    auto rich_req = []() {
+      auto r = canned_request();
+      r.gpu_layers = 1;
+      r.gpu_experts_per_layer = 1;
+      r.rows_per_pass = 1024;
+      r.kv_full_precision_rows = 0;
+      r.layout.strata_from = 0;
+      r.layout.max_ctx = 8192;
+      return r;
+    };
+
+    // Reviewer Case A: Mutated bill copy (device_bytes 100 -> 1 or ANY bill field) fails is_current.
+    {
+      auto qsa = std::make_shared<uint64_t>(4096);
+      auto free_vram = std::make_shared<uint64_t>(32ull << 30);
+      auto gen = std::make_shared<uint64_t>(0);
+      plan::MemoryTable::Full full(make_rich_table(qsa, free_vram, gen));
+      full.set_entries(rich_entries());
+      auto req = rich_req();
+      auto quoted = full.memory_needed(req, nullptr);
+      check(quoted.has_value() && quoted->candidates.size() == 1 && quoted->candidates[0].device_bytes == 100,
+            "Round 5 rich baseline quotes device_bytes = 100");
+      if (quoted) {
+        const auto& orig = quoted->candidates[0];
+        check(full.is_current(*quoted) && full.is_current(orig), "unmodified issued quote passes both is_current overloads");
+        auto resolved = full.resolve_quote(quoted->epoch, orig.quote_id, nullptr);
+        check(resolved.has_value() && *resolved == orig, "resolve_quote returns exact authoritative CandidateQuote");
+        std::string bad_reason;
+        check(!full.resolve_quote(quoted->epoch, "Q|UNKNOWN", &bad_reason).has_value() &&
+                  bad_reason.find("unknown quote_id") != std::string::npos,
+              "resolve_quote refuses unknown quote_id");
+
+        // Case A exact mutation: device_bytes 100 -> 1.
+        auto mut_dev = *quoted;
+        mut_dev.candidates[0].device_bytes = 1;
+        check(!full.is_current(mut_dev) && !full.is_current(mut_dev.candidates[0]),
+              "Case A: mutating device_bytes 100->1 fails both is_current(MemoryNeeded) and is_current(CandidateQuote)");
+
+        // Mutating session, download_bytes, QSA decode traffic, MTP, drafter traffic, PLE disk reads, or free_vram.
+        auto check_cand_mutation = [&](auto mutate_fn, const char* label) {
+          auto copy_needed = *quoted;
+          mutate_fn(copy_needed.candidates[0]);
+          check(!full.is_current(copy_needed) && !full.is_current(copy_needed.candidates[0]), label);
+        };
+        check_cand_mutation([](auto& c) { c.session.device_bytes = 1; }, "mutating session fails is_current");
+        check_cand_mutation([](auto& c) { c.download_bytes = 0; }, "mutating download_bytes fails is_current");
+        check_cand_mutation([](auto& c) { c.qsa_decode_traffic->bytes = 1; },
+                            "mutating qsa_decode_traffic fails is_current");
+        check_cand_mutation([](auto& c) { c.mtp_decode_predict_traffic->bytes = 1; },
+                            "mutating mtp_decode_predict_traffic fails is_current");
+        check_cand_mutation([](auto& c) { c.drafter_traffic[0].decode.bytes = 1; },
+                            "mutating drafter_traffic fails is_current");
+        check_cand_mutation([](auto& c) { c.ple_prefill_disk_reads->bytes = 1; },
+                            "mutating ple_prefill_disk_reads fails is_current");
+
+        auto mut_vram = *quoted;
+        mut_vram.free_vram = 1;
+        check(!full.is_current(mut_vram), "mutating top-level free_vram fails is_current(MemoryNeeded)");
+
+        // Bumping resource_generation invalidates resolve_quote for old epoch.
+        *gen = 1;
+        std::string stale_err;
+        check(!full.resolve_quote(quoted->epoch, orig.quote_id, &stale_err).has_value() &&
+                  stale_err.find("stale quote epoch") != std::string::npos,
+              "resolve_quote refuses stale epoch after resource_generation bump");
+      }
+    }
+
+    // Reviewer Case B: Backend QSA traffic changes 4,096 -> 8,192 without snapshot change.
+    {
+      auto qsa = std::make_shared<uint64_t>(4096);
+      auto free_vram = std::make_shared<uint64_t>(32ull << 30);
+      auto gen = std::make_shared<uint64_t>(0);
+      plan::MemoryTable::Full full(make_rich_table(qsa, free_vram, gen));
+      full.set_entries(rich_entries());
+      auto req = rich_req();
+      auto q1 = full.memory_needed(req, nullptr);
+      check(q1.has_value() && q1->candidates[0].qsa_round_bytes == 4096 &&
+                q1->candidates[0].qsa_decode_traffic && q1->candidates[0].qsa_decode_traffic->bytes == 4096,
+            "Case B baseline quotes qsa_round_bytes = 4096");
+      if (q1) {
+        const uint64_t E = q1->epoch;
+        const std::string qid = q1->candidates[0].quote_id;
+        *qsa = 8192;
+        std::string why;
+        auto q_collision = full.memory_needed(req, &why);
+        check(!q_collision.has_value() &&
+                  why.find("bill content changed for identical quote_id") != std::string::npos,
+              "Case B: 4096->8192 QSA drift at same (epoch, quote_id) refuses instead of emitting conflicting bill");
+        check(!full.is_current(*q1) && !full.is_current(q1->candidates[0]),
+              "Case B: old 4096 quote is no longer current after drift refusal");
+        check(!full.resolve_quote(E, qid).has_value(),
+              "Case B: resolve_quote refuses old (E, quote_id) after epoch advance");
+        auto q2 = full.memory_needed(req, nullptr);
+        check(q2.has_value() && q2->epoch == E + 1 && q2->candidates[0].qsa_round_bytes == 8192 &&
+                  q2->candidates[0].qsa_decode_traffic && q2->candidates[0].qsa_decode_traffic->bytes == 8192 &&
+                  full.resolve_quote(q2->epoch, q2->candidates[0].quote_id) == q2->candidates[0],
+              "Case B: next quote at E+1 succeeds with 8192 and updates resolve_quote");
+      }
+    }
+
+    // InterimMemoryTable resolve_quote + is_current(CandidateQuote) + drift enforcement.
+    {
+      auto ib_qsa = std::make_shared<uint64_t>(4096);
+      auto ib = canned_backend();
+      ib.seq_size = [ib_qsa](const flyx_seq_layout&) -> std::optional<flyx_seq_size> {
+        flyx_seq_size s = canned_seq();
+        s.qsa_round_bytes = *ib_qsa;
+        s.qsa_prompt_bytes = 0;
+        return s;
+      };
+      plan::InterimMemoryTable interim(std::move(ib));
+      auto qi1 = interim.memory_needed(canned_request(), nullptr);
+      check(qi1.has_value(), "InterimMemoryTable baseline quote succeeds");
+      if (qi1) {
+        const auto& c = qi1->candidates[0];
+        check(interim.is_current(c), "InterimMemoryTable::is_current(CandidateQuote) accepts authoritative bill");
+        auto mut_c = c;
+        mut_c.device_bytes = 1;
+        check(!interim.is_current(mut_c), "InterimMemoryTable::is_current rejects mutated CandidateQuote");
+        auto r = interim.resolve_quote(qi1->epoch, c.quote_id, nullptr);
+        check(r.has_value() && *r == c, "InterimMemoryTable::resolve_quote returns exact issued bill");
+
+        *ib_qsa = 8192;
+        std::string why;
+        auto qi_drift = interim.memory_needed(canned_request(), &why);
+        check(!qi_drift.has_value() &&
+                  why.find("bill content changed for identical quote_id") != std::string::npos,
+              "InterimMemoryTable refuses QSA traffic drift under same (epoch, quote_id) and advances epoch");
+        check(!interim.resolve_quote(qi1->epoch, c.quote_id).has_value(),
+              "InterimMemoryTable::resolve_quote refuses stale epoch after drift");
+      }
     }
   }
 

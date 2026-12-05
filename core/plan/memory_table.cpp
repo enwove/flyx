@@ -234,13 +234,16 @@ std::optional<MemoryNeeded> interim_memory_needed(uint64_t epoch, const InterimB
   qc.order = req.order;
   qc.cold_path = req.cold_path;
   qc.borrow_target = req.borrow_target;
+  qc.source_candidate_id = req.current_candidate_id;
   qc.quote_id = qc.canonical_quote_id();
   out.candidates = {qc};
   return out;
 }
 
 std::string MemoryNeeded::CandidateQuote::canonical_quote_id() const {
-  std::vector<int> sorted_drafters = active_drafters;
+  std::vector<int> sorted_drafters;
+  sorted_drafters.reserve(drafter_traffic.size());
+  for (const auto& d : drafter_traffic) sorted_drafters.push_back(d.drafter_id);
   std::sort(sorted_drafters.begin(), sorted_drafters.end());
   sorted_drafters.erase(std::unique(sorted_drafters.begin(), sorted_drafters.end()), sorted_drafters.end());
   std::string out = "Q|C" + std::to_string(max_ctx) + "|KV" + std::to_string(kv_storage_method) + ":" +
@@ -255,6 +258,8 @@ std::string MemoryNeeded::CandidateQuote::canonical_quote_id() const {
       out += std::to_string(sorted_drafters[i]);
     }
   }
+  out += "|SRC" + (source_candidate_id.has_value() ? ("v:" + percent_encode_borrow(*source_candidate_id))
+                                                 : std::string("none"));
   out += "|ID" + candidate_id;
   return out;
 }
@@ -303,19 +308,74 @@ std::optional<MemoryNeeded::CandidateQuote::AdmissionNeed> MemoryNeeded::Candida
   return out;
 }
 
+namespace {
+
+void sync_ledger_epoch(uint64_t current_epoch, uint64_t* ledger_epoch,
+                       std::map<std::string, MemoryNeeded::CandidateQuote>* ledger) {
+  if (*ledger_epoch != current_epoch) {
+    ledger->clear();
+    *ledger_epoch = current_epoch;
+  }
+}
+
+std::optional<MemoryNeeded::CandidateQuote> resolve_from_ledger(
+    const MemoryTable& table, uint64_t quote_epoch, const std::string& quote_id, uint64_t* ledger_epoch,
+    std::map<std::string, MemoryNeeded::CandidateQuote>* ledger, std::string* refuse_reason) {
+  auto refuse = [&](const std::string& reason) -> std::optional<MemoryNeeded::CandidateQuote> {
+    if (refuse_reason) *refuse_reason = reason;
+    return std::nullopt;
+  };
+  if (!table.refresh_epoch(refuse_reason)) return std::nullopt;
+  sync_ledger_epoch(table.epoch(), ledger_epoch, ledger);
+  if (quote_epoch != table.epoch()) {
+    return refuse("stale quote epoch: quote at " + std::to_string(quote_epoch) + ", table at " +
+                  std::to_string(table.epoch()));
+  }
+  if (quote_id.empty()) return refuse("empty quote_id");
+  const auto it = ledger->find(quote_id);
+  if (it == ledger->end()) return refuse("unknown quote_id: not issued by L2 at current epoch");
+  return it->second;
+}
+
+}  // namespace
+
+void InterimMemoryTable::sync_issued_quotes_epoch() const {
+  sync_ledger_epoch(epoch_, &issued_quotes_epoch_, &issued_quotes_);
+}
+
+std::optional<MemoryNeeded::CandidateQuote> InterimMemoryTable::resolve_quote(
+    uint64_t quote_epoch, const std::string& quote_id, std::string* refuse_reason) const {
+  return resolve_from_ledger(*this, quote_epoch, quote_id, &issued_quotes_epoch_, &issued_quotes_, refuse_reason);
+}
+
 std::optional<MemoryNeeded> InterimMemoryTable::memory_needed(const InterimQuoteRequest& req,
                                                               std::string* refuse_reason) const {
-  return interim_memory_needed(epoch_, backend_, req, refuse_reason);
+  sync_issued_quotes_epoch();
+  auto quoted = interim_memory_needed(epoch_, backend_, req, refuse_reason);
+  if (!quoted) return std::nullopt;
+  const auto& qc = quoted->candidates.front();
+  if (const auto it = issued_quotes_.find(qc.quote_id); it != issued_quotes_.end() && it->second != qc) {
+    advance_epoch();
+    sync_issued_quotes_epoch();
+    if (refuse_reason)
+      *refuse_reason = "bill content changed for identical quote_id at same epoch: epoch advanced, re-quote required";
+    return std::nullopt;
+  }
+  issued_quotes_[qc.quote_id] = qc;
+  return quoted;
 }
 
 std::optional<MemoryNeeded> InterimMemoryTable::memory_needed_many(const std::vector<InterimQuoteRequest>& reqs,
                                                                    std::string* refuse_reason) const {
-  if (reqs.empty()) {
-    if (refuse_reason) *refuse_reason = "no candidate requests to quote";
+  auto refuse = [&](const std::string& reason) -> std::optional<MemoryNeeded> {
+    if (refuse_reason) *refuse_reason = reason;
     return std::nullopt;
-  }
+  };
+  if (reqs.empty()) return refuse("no candidate requests to quote");
+  sync_issued_quotes_epoch();
   MemoryNeeded merged;
   merged.epoch = epoch_;
+  std::map<std::string, MemoryNeeded::CandidateQuote> batch_quotes;
   std::string last_reason;
   bool any = false;
   for (const auto& req : reqs) {
@@ -325,11 +385,23 @@ std::optional<MemoryNeeded> InterimMemoryTable::memory_needed_many(const std::ve
       last_reason = reason;
       continue;
     }
+    const auto& qc = one->candidates.front();
+    if (const auto it = issued_quotes_.find(qc.quote_id); it != issued_quotes_.end() && it->second != qc) {
+      advance_epoch();
+      sync_issued_quotes_epoch();
+      return refuse("bill content changed for identical quote_id at same epoch: epoch advanced, re-quote required");
+    }
+    if (const auto it = batch_quotes.find(qc.quote_id); it != batch_quotes.end() && it->second != qc) {
+      advance_epoch();
+      sync_issued_quotes_epoch();
+      return refuse("bill content changed for identical quote_id at same epoch: epoch advanced, re-quote required");
+    }
+    batch_quotes[qc.quote_id] = qc;
     if (!any) {
       merged = std::move(*one);
       any = true;
     } else {
-      merged.candidates.push_back(one->candidates.front());
+      merged.candidates.push_back(qc);
       for (const auto& w : one->workspace) {
         const bool known = std::any_of(merged.workspace.begin(), merged.workspace.end(),
                                        [&](const MemoryNeeded::Workspace& v) {
@@ -339,9 +411,9 @@ std::optional<MemoryNeeded> InterimMemoryTable::memory_needed_many(const std::ve
       }
     }
   }
-  if (!any) {
-    if (refuse_reason) *refuse_reason = last_reason.empty() ? "no quotable candidate" : last_reason;
-    return std::nullopt;
+  if (!any) return refuse(last_reason.empty() ? "no quotable candidate" : last_reason);
+  for (const auto& c : merged.candidates) {
+    issued_quotes_[c.quote_id] = c;
   }
   return merged;
 }
@@ -733,6 +805,7 @@ bool MemoryTable::Full::refresh_epoch(std::string* refuse_reason) const {
     if (last_snapshot_) {
       advance_epoch();
       last_snapshot_.reset();
+      sync_issued_quotes_epoch();
     }
     return refuse("no resource snapshot quote: machine room unknown, never unbounded");
   }
@@ -741,12 +814,14 @@ bool MemoryTable::Full::refresh_epoch(std::string* refuse_reason) const {
     if (last_snapshot_) {
       advance_epoch();
       last_snapshot_.reset();
+      sync_issued_quotes_epoch();
     }
     return refuse("no resource snapshot quote: machine room unknown, never unbounded");
   }
   if (last_snapshot_ && *last_snapshot_ != *snap) {
     advance_epoch();
     last_snapshot_ = snap;
+    sync_issued_quotes_epoch();
   } else if (!last_snapshot_) {
     last_snapshot_ = snap;
   }
@@ -757,34 +832,29 @@ bool MemoryTable::Full::default_model_set_matches() const {
   return !last_active_drafters_ || *last_active_drafters_ == compute_active_drafters(entries_, demoted_);
 }
 
-MemoryTable::Full::BillSignature MemoryTable::Full::bill_signature(const MemoryNeeded::CandidateQuote& q) {
-  BillSignature s;
-  s.device_bytes = q.device_bytes;
-  s.host_pinned_bytes = q.host_pinned_bytes;
-  s.host_pageable_bytes = q.host_pageable_bytes;
-  s.session = q.session;
-  s.workspace_bytes = q.workspace_bytes;
-  s.return_bytes = q.return_bytes;
-  return s;
+void MemoryTable::Full::sync_issued_quotes_epoch() const {
+  sync_ledger_epoch(epoch_, &issued_quotes_epoch_, &issued_quotes_);
 }
 
-void MemoryTable::Full::sync_issued_bills_epoch() const {
-  if (issued_bills_epoch_ != epoch_) {
-    issued_bills_.clear();
-    issued_bills_epoch_ = epoch_;
-  }
+std::optional<MemoryNeeded::CandidateQuote> MemoryTable::Full::resolve_quote(
+    uint64_t quote_epoch, const std::string& quote_id, std::string* refuse_reason) const {
+  return resolve_from_ledger(*this, quote_epoch, quote_id, &issued_quotes_epoch_, &issued_quotes_, refuse_reason);
 }
 
 bool MemoryTable::Full::is_current(const MemoryNeeded& quote) const {
   if (!refresh_epoch()) return false;
+  sync_issued_quotes_epoch();
   if (quote.epoch != epoch_) return false;
-  if (!last_snapshot_ || quote.resource_generation != last_snapshot_->resource_generation) return false;
+  if (quote.candidates.empty()) return false;
   if (!last_active_drafters_ || quote.active_drafters != *last_active_drafters_) return false;
+  if (!last_snapshot_ || quote.free_vram != last_snapshot_->free_vram ||
+      quote.pinned_host_budget != last_snapshot_->pinned_host_budget ||
+      quote.pageable_host_budget != last_snapshot_->pageable_host_budget ||
+      quote.total_host_budget != last_snapshot_->total_host_budget)
+    return false;
   for (const auto& c : quote.candidates) {
-    if (c.epoch != epoch_) return false;
-    if (c.quote_id.empty() || c.quote_id != c.canonical_quote_id()) return false;
-    if (c.resource_generation != quote.resource_generation) return false;
-    if (c.active_drafters != quote.active_drafters) return false;
+    const auto it = issued_quotes_.find(c.quote_id);
+    if (it == issued_quotes_.end() || it->second != c) return false;
   }
   return true;
 }
@@ -1050,7 +1120,6 @@ std::optional<MemoryNeeded> MemoryTable::Full::quote_one(const InterimQuoteReque
   }
   MemoryNeeded out;
   out.epoch = epoch_;
-  out.resource_generation = snapshot.resource_generation;
   out.active_drafters = active_drafters;
   out.free_vram = snapshot.free_vram;
   out.pinned_host_budget = snapshot.pinned_host_budget;
@@ -1061,7 +1130,6 @@ std::optional<MemoryNeeded> MemoryTable::Full::quote_one(const InterimQuoteReque
   MemoryNeeded::CandidateQuote qc;
   qc.candidate_id = new_id;
   qc.epoch = epoch_;
-  qc.resource_generation = snapshot.resource_generation;
   qc.rows_per_pass = req.rows_per_pass;
   qc.workspace_bytes = *workspace_bytes;
   qc.device_bytes = sat_add_u64(sat_add_u64(cand_device, extra_device), ple_device);
@@ -1091,7 +1159,6 @@ std::optional<MemoryNeeded> MemoryTable::Full::quote_one(const InterimQuoteReque
   qc.kv_storage_method = req.layout.method;
   qc.kv_storage_method_argument = req.layout.method_arg;
   qc.kv_copy_host = req.layout.copy_host;
-  qc.active_drafters = active_drafters;
   qc.committed_sessions = req.committed_sessions;
   qc.pre_open = req.pre_open;
   qc.gpu_layers = req.gpu_layers;
@@ -1102,6 +1169,7 @@ std::optional<MemoryNeeded> MemoryTable::Full::quote_one(const InterimQuoteReque
   qc.order = req.order;
   qc.cold_path = req.cold_path;
   qc.borrow_target = req.borrow_target;
+  qc.source_candidate_id = req.current_candidate_id;
   qc.quote_id = qc.canonical_quote_id();
   out.candidates = {qc};
   // Full host totals AFTER folding every target, MTP, drafter, PLE, and disk
@@ -1187,7 +1255,7 @@ std::optional<MemoryNeeded> MemoryTable::Full::memory_needed(const InterimQuoteR
   } else if (!last_active_drafters_) {
     last_active_drafters_ = active_drafters;
   }
-  sync_issued_bills_epoch();
+  sync_issued_quotes_epoch();
   std::string reason;
   auto quoted = quote_one(req, *snapshot_before, demoted_, &reason);
   if (!quoted) {
@@ -1195,7 +1263,7 @@ std::optional<MemoryNeeded> MemoryTable::Full::memory_needed(const InterimQuoteR
     if (!snapshot_after || *snapshot_after != *snapshot_before) {
       advance_epoch();
       last_snapshot_ = snapshot_after;
-      sync_issued_bills_epoch();
+      sync_issued_quotes_epoch();
       return refuse("resource snapshot changed during quote: epoch advanced, re-quote required");
     }
     if (refuse_reason) *refuse_reason = reason;
@@ -1205,17 +1273,16 @@ std::optional<MemoryNeeded> MemoryTable::Full::memory_needed(const InterimQuoteR
   if (!snapshot_after || *snapshot_after != *snapshot_before) {
     advance_epoch();
     last_snapshot_ = snapshot_after;
-    sync_issued_bills_epoch();
+    sync_issued_quotes_epoch();
     return refuse("resource snapshot changed during quote: epoch advanced, re-quote required");
   }
   const auto& qc = quoted->candidates.front();
-  const BillSignature sig = bill_signature(qc);
-  if (const auto it = issued_bills_.find(qc.quote_id); it != issued_bills_.end() && it->second != sig) {
+  if (const auto it = issued_quotes_.find(qc.quote_id); it != issued_quotes_.end() && it->second != qc) {
     advance_epoch();
-    sync_issued_bills_epoch();
-    return refuse("bill changed for identical quote_id at same epoch: epoch advanced, re-quote required");
+    sync_issued_quotes_epoch();
+    return refuse("bill content changed for identical quote_id at same epoch: epoch advanced, re-quote required");
   }
-  issued_bills_[qc.quote_id] = sig;
+  issued_quotes_[qc.quote_id] = qc;
   return quoted;
 }
 
@@ -1254,17 +1321,16 @@ std::optional<MemoryNeeded> MemoryTable::Full::quote_batch(const std::vector<Int
   } else if (!last_active_drafters_) {
     last_active_drafters_ = active_drafters;
   }
-  sync_issued_bills_epoch();
+  sync_issued_quotes_epoch();
   MemoryNeeded merged;
   merged.epoch = epoch_;
-  merged.resource_generation = snapshot_before->resource_generation;
   merged.active_drafters = active_drafters;
   merged.shape = shape_;
   merged.free_vram = snapshot_before->free_vram;
   merged.pinned_host_budget = snapshot_before->pinned_host_budget;
   merged.pageable_host_budget = snapshot_before->pageable_host_budget;
   merged.total_host_budget = snapshot_before->total_host_budget;
-  std::map<std::string, BillSignature> batch_bills;
+  std::map<std::string, MemoryNeeded::CandidateQuote> batch_quotes;
   std::string last_reason;
   bool any = false;
   for (const auto& req : reqs) {
@@ -1275,19 +1341,18 @@ std::optional<MemoryNeeded> MemoryTable::Full::quote_batch(const std::vector<Int
       continue;
     }
     const auto& qc = one->candidates.front();
-    const BillSignature sig = bill_signature(qc);
-    if (const auto it = issued_bills_.find(qc.quote_id); it != issued_bills_.end() && it->second != sig) {
+    if (const auto it = issued_quotes_.find(qc.quote_id); it != issued_quotes_.end() && it->second != qc) {
       advance_epoch();
-      sync_issued_bills_epoch();
-      return refuse("bill changed for identical quote_id at same epoch: epoch advanced, re-quote required");
+      sync_issued_quotes_epoch();
+      return refuse("bill content changed for identical quote_id at same epoch: epoch advanced, re-quote required");
     }
-    if (const auto it = batch_bills.find(qc.quote_id); it != batch_bills.end() && it->second != sig) {
+    if (const auto it = batch_quotes.find(qc.quote_id); it != batch_quotes.end() && it->second != qc) {
       advance_epoch();
-      sync_issued_bills_epoch();
-      return refuse("bill changed for identical quote_id at same epoch: epoch advanced, re-quote required");
+      sync_issued_quotes_epoch();
+      return refuse("bill content changed for identical quote_id at same epoch: epoch advanced, re-quote required");
     }
     if (!any) {
-      batch_bills[qc.quote_id] = sig;
+      batch_quotes[qc.quote_id] = qc;
       merged = std::move(*one);
       any = true;
     } else {
@@ -1305,8 +1370,8 @@ std::optional<MemoryNeeded> MemoryTable::Full::quote_batch(const std::vector<Int
         last_reason = "conflicting workspace bytes for same rows_per_pass in batch";
         continue;
       }
-      batch_bills[qc.quote_id] = sig;
-      merged.candidates.push_back(one->candidates.front());
+      batch_quotes[qc.quote_id] = qc;
+      merged.candidates.push_back(qc);
       for (const auto& w : one->workspace) {
         bool known = false;
         for (const auto& v : merged.workspace) {
@@ -1324,7 +1389,7 @@ std::optional<MemoryNeeded> MemoryTable::Full::quote_batch(const std::vector<Int
     if (!snapshot_after || *snapshot_after != *snapshot_before) {
       advance_epoch();
       last_snapshot_ = snapshot_after;
-      sync_issued_bills_epoch();
+      sync_issued_quotes_epoch();
       return refuse("resource snapshot changed during quote: epoch advanced, re-quote required");
     }
     if (refuse_reason) *refuse_reason = last_reason.empty() ? "no quotable candidate" : last_reason;
@@ -1334,11 +1399,11 @@ std::optional<MemoryNeeded> MemoryTable::Full::quote_batch(const std::vector<Int
   if (!snapshot_after || *snapshot_after != *snapshot_before) {
     advance_epoch();
     last_snapshot_ = snapshot_after;
-    sync_issued_bills_epoch();
+    sync_issued_quotes_epoch();
     return refuse("resource snapshot changed mid-batch: epoch advanced, re-quote required");
   }
   for (const auto& c : merged.candidates) {
-    issued_bills_[c.quote_id] = bill_signature(c);
+    issued_quotes_[c.quote_id] = c;
   }
   return merged;
 }

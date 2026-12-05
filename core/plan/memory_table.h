@@ -221,7 +221,6 @@ struct MemoryNeeded {
     std::string candidate_id;
     std::string quote_id;  // immutable canonical quote identity encoding placement and bill-sizing inputs
     uint64_t epoch = 0;
-    uint64_t resource_generation = 0;  // backend resource generation at quote time
     int rows_per_pass = 0;
     uint64_t workspace_bytes = 0;
     uint64_t device_bytes = 0;         // weights + runtime on the device
@@ -247,7 +246,6 @@ struct MemoryNeeded {
     int kv_storage_method = 0;             // KV storage method (req.layout.method) that sized this session bill
     int kv_storage_method_argument = 0;    // KV storage method argument (req.layout.method_arg)
     int kv_copy_host = 0;                  // KV host copy mode (req.layout.copy_host)
-    std::vector<int> active_drafters;      // sorted deduplicated external drafter IDs included in this bill
     int committed_sessions = 0;            // committed session count for pre-open math
     bool pre_open = false;                 // pre-open multi-session + return-fence quote
     int gpu_layers = 0;
@@ -258,6 +256,7 @@ struct MemoryNeeded {
     PrefillOrder order = PrefillOrder::pass_by_pass;
     ColdExpertPath cold_path = ColdExpertPath::gpu_reads_ram;
     std::optional<std::string> borrow_target;
+    std::optional<std::string> source_candidate_id;  // prior placement ID that sized move_bytes
     std::string canonical_quote_id() const;
     struct AdmissionNeed {
       uint64_t device_admission = 0;
@@ -275,7 +274,6 @@ struct MemoryNeeded {
     bool operator==(const CandidateQuote&) const = default;
   };
   uint64_t epoch = 0;
-  uint64_t resource_generation = 0;
   std::vector<int> active_drafters;
   MemorySizeCalculator shape;
   uint64_t free_vram = 0;  // device room for weights + session + workspace
@@ -374,7 +372,13 @@ class MemoryTable {
     (void)refuse_reason;
     return true;
   }
+  virtual std::optional<MemoryNeeded::CandidateQuote> resolve_quote(
+      uint64_t quote_epoch, const std::string& quote_id, std::string* refuse_reason = nullptr) const = 0;
   bool is_current(uint64_t quote_epoch) const { return refresh_epoch() && quote_epoch == epoch_; }
+  bool is_current(const MemoryNeeded::CandidateQuote& presented) const {
+    const auto authoritative = resolve_quote(presented.epoch, presented.quote_id);
+    return authoritative.has_value() && *authoritative == presented;
+  }
   std::optional<MemoryNeeded> requote_if_stale(uint64_t quote_epoch, const InterimQuoteRequest& req,
                                                std::string* refuse_reason) const;
   std::optional<MemoryNeeded> requote_many_if_stale(uint64_t quote_epoch,
@@ -449,16 +453,26 @@ std::optional<MemoryNeeded> interim_memory_needed(uint64_t epoch, const InterimB
 class InterimMemoryTable : public MemoryTable {
  public:
   explicit InterimMemoryTable(InterimBackend backend) : backend_(std::move(backend)) {}
+  std::optional<MemoryNeeded::CandidateQuote> resolve_quote(
+      uint64_t quote_epoch, const std::string& quote_id, std::string* refuse_reason = nullptr) const override;
   std::optional<MemoryNeeded> memory_needed(const InterimQuoteRequest& req,
                                             std::string* refuse_reason) const override;
   std::optional<MemoryNeeded> memory_needed_many(const std::vector<InterimQuoteRequest>& reqs,
                                                  std::string* refuse_reason) const override;
   std::vector<MemoryEntry> entries() const override { return entries_; }
-  void set_entries(std::vector<MemoryEntry> entries) { entries_ = std::move(entries); }
+  void set_entries(std::vector<MemoryEntry> entries) {
+    entries_ = std::move(entries);
+    advance_epoch();
+    issued_quotes_.clear();
+    issued_quotes_epoch_ = epoch_;
+  }
 
  private:
+  void sync_issued_quotes_epoch() const;
   InterimBackend backend_;
   std::vector<MemoryEntry> entries_;
+  mutable uint64_t issued_quotes_epoch_ = UINT64_MAX;
+  mutable std::map<std::string, MemoryNeeded::CandidateQuote> issued_quotes_;
 };
 
 // Concrete backend-driven full matrix table. Every bill comes from the
@@ -567,6 +581,8 @@ class MemoryTable::Full : public MemoryTable {
       std::string* refuse_reason = nullptr);
   using MemoryTable::is_current;
   bool refresh_epoch(std::string* refuse_reason = nullptr) const override;
+  std::optional<MemoryNeeded::CandidateQuote> resolve_quote(
+      uint64_t quote_epoch, const std::string& quote_id, std::string* refuse_reason = nullptr) const override;
   bool is_current(const MemoryNeeded& quote) const;
   std::optional<MemoryNeeded> memory_needed(const InterimQuoteRequest& req,
                                             std::string* refuse_reason) const override;
@@ -578,24 +594,24 @@ class MemoryTable::Full : public MemoryTable {
     advance_epoch();
     last_snapshot_.reset();
     last_active_drafters_.reset();
-    issued_bills_.clear();
-    issued_bills_epoch_ = epoch_;
+    issued_quotes_.clear();
+    issued_quotes_epoch_ = epoch_;
   }
   void set_shape(MemorySizeCalculator shape) {
     shape_ = std::move(shape);
     advance_epoch();
     last_snapshot_.reset();
     last_active_drafters_.reset();
-    issued_bills_.clear();
-    issued_bills_epoch_ = epoch_;
+    issued_quotes_.clear();
+    issued_quotes_epoch_ = epoch_;
   }
   void set_demoted_drafters(std::vector<int> ids) {
     demoted_ = std::move(ids);
     advance_epoch();
     last_snapshot_.reset();
     last_active_drafters_.reset();
-    issued_bills_.clear();
-    issued_bills_epoch_ = epoch_;
+    issued_quotes_.clear();
+    issued_quotes_epoch_ = epoch_;
   }
   const MemorySizeCalculator& shape() const { return shape_; }
   std::optional<std::string> check_matrix() const { return check_entries(entries_); }
@@ -604,17 +620,7 @@ class MemoryTable::Full : public MemoryTable {
   std::optional<MemoryNeeded> enumerate(const flyx_seq_layout& base_layout, std::string* refuse_reason) const;
 
  private:
-  struct BillSignature {
-    uint64_t device_bytes = 0;
-    uint64_t host_pinned_bytes = 0;
-    uint64_t host_pageable_bytes = 0;
-    SessionMemoryUse session;
-    uint64_t workspace_bytes = 0;
-    std::optional<uint64_t> return_bytes;
-    bool operator==(const BillSignature&) const = default;
-  };
-  static BillSignature bill_signature(const MemoryNeeded::CandidateQuote& q);
-  void sync_issued_bills_epoch() const;
+  void sync_issued_quotes_epoch() const;
   bool default_model_set_matches() const override;
   std::optional<MemoryNeeded> quote_one(const InterimQuoteRequest& req, const ResourceSnapshot& snapshot,
                                         const std::vector<int>& demoted, std::string* refuse_reason) const;
@@ -626,8 +632,8 @@ class MemoryTable::Full : public MemoryTable {
   std::vector<int> demoted_;
   mutable std::optional<ResourceSnapshot> last_snapshot_;
   mutable std::optional<std::vector<int>> last_active_drafters_;
-  mutable uint64_t issued_bills_epoch_ = UINT64_MAX;
-  mutable std::map<std::string, BillSignature> issued_bills_;
+  mutable uint64_t issued_quotes_epoch_ = UINT64_MAX;
+  mutable std::map<std::string, MemoryNeeded::CandidateQuote> issued_quotes_;
 };
 
 int new_planner_prefill_cap(int backend_max_rows, int fit_ctx, int base_rows, int align_rows);

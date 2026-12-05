@@ -59,6 +59,19 @@ struct ApplyBackend {
   std::function<bool()> verify_new;
   std::function<std::optional<Snapshot>()> snapshot;
   std::function<bool()> barrier_held;
+  // Authoritative L2 bill lookup by (quote_epoch, quote_id). Must resolve
+  // from L2's issued record (e.g. MemoryTable::resolve_quote); nullopt
+  // means unknown or stale and refuses before any move.
+  std::function<std::optional<MemoryNeeded::CandidateQuote>(
+      uint64_t quote_epoch, const std::string& quote_id, std::string* refuse_reason)>
+      resolve_quote;
+  static std::function<std::optional<MemoryNeeded::CandidateQuote>(
+      uint64_t quote_epoch, const std::string& quote_id, std::string* refuse_reason)>
+  quote_resolver(const MemoryTable& table) {
+    return [&table](uint64_t quote_epoch, const std::string& quote_id, std::string* refuse_reason) {
+      return table.resolve_quote(quote_epoch, quote_id, refuse_reason);
+    };
+  }
 };
 
 struct ApplyRequest {
