@@ -341,11 +341,12 @@ double BatchTimer::time(const std::vector<flyx_plan*>& plans) {
     return ok;
   };
   // As time_rounds' rounds: from the prompt's end, untimed batches (modules loaded, the batch's graph captured), then
-  // three timed, two in flight.  The second untimed batch goes out behind the first, where the CUDA backend captures a
-  // batch's graph (the second time its key comes behind a batch still running), so that the timed ones run from it as
-  // most of a server's batches do and as time_rounds' rounds run from theirs, the capture outside the timing.  The
-  // restores take most of a timing (the 27B's sequences: 48 ms each on an RTX PRO 6000 Server Edition, a batch about
-  // 45).
+  // three timed (time_rounds' three), two in flight.  Two untimed where time_rounds has one: a batch's graph is
+  // captured behind a batch still running (the CUDA backend's BatchRounds: the second time its key comes there,
+  // kGraphHitsBehind), so the first untimed batch, out onto the idle device, runs without one and the second, behind
+  // it, captures it; the timed ones run from it as most of a server's batches do and as time_rounds' rounds run from
+  // theirs, the capture outside the timing.  The restores take most of a timing (the 27B's sequences: 48 ms each on an
+  // RTX PRO 6000 Server Edition, a batch about 45).
   const int warm = 2, timed = 3;
   for (int i = 0; i < n; ++i)
     if (Scratch& s = *seqs_->scratch[size_t(i)]; !s.start(g)) {
