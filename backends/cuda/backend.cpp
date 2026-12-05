@@ -1486,6 +1486,14 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     const bool mem_ok = gpu_memory(&free, &total) && total > 0;
     const size_t process = gpu_process_memory();
     const size_t held = m->bytes;
+    // From the description: a drafter's layers may come before its block, and run out of memory before it is bound.
+    // Read before m.reset(): with draft-only experts desc is the description they hold, and the model owns it.
+    bool drafter = false;
+    for (int i = 0; i < desc->n_blocks; ++i)
+      for (int k : {FLYX_BLOCK_MTP, FLYX_BLOCK_DFLASH2, FLYX_BLOCK_DFLASH2_LAYER, FLYX_BLOCK_DV, FLYX_BLOCK_DV_LAYER,
+                    FLYX_BLOCK_DSPARK, FLYX_BLOCK_DSPARK_LAYER, FLYX_BLOCK_DSPINE, FLYX_BLOCK_DSPINE_LAYER,
+                    FLYX_BLOCK_EAGLE4})
+        drafter = drafter || desc->blocks[i].kind == k;
     m.reset();
     if (device_lost()) return fail_device_lost();
     if (std::string device; context_failed(&device)) return fail_exception(e, "uploading weights: ");
@@ -1494,13 +1502,6 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     const size_t others = mem_ok && total > free && total - free > own ? total - free - own : 0;
     const bool has_others =
         others >= (runtime_known ? interfaces::kClosableOthersKnownBytes : interfaces::kClosableOthersUnknownBytes);
-    // From the description: a drafter's layers may come before its block, and run out of memory before it is bound.
-    bool drafter = false;
-    for (int i = 0; i < desc->n_blocks; ++i)
-      for (int k : {FLYX_BLOCK_MTP, FLYX_BLOCK_DFLASH2, FLYX_BLOCK_DFLASH2_LAYER, FLYX_BLOCK_DV, FLYX_BLOCK_DV_LAYER,
-                    FLYX_BLOCK_DSPARK, FLYX_BLOCK_DSPARK_LAYER, FLYX_BLOCK_DSPINE, FLYX_BLOCK_DSPINE_LAYER,
-                    FLYX_BLOCK_EAGLE4})
-        drafter = drafter || desc->blocks[i].kind == k;
     char head[160] = "Not enough VRAM while loading weights.";
     if (has_others)
       std::snprintf(head, sizeof(head), "Not enough VRAM while loading weights: %.2f / %.2f GB used by other apps.",

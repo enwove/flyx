@@ -11,6 +11,7 @@
 #include <cstring>
 #include <filesystem>
 #include <mutex>
+#include <random>
 #include <set>
 #include <string>
 #include <string_view>
@@ -19,6 +20,9 @@
 #include <vector>
 
 #include <cuda.h>
+#if defined(_DEBUG)
+#include <crtdbg.h>
+#endif
 
 #include "backends/common/packed_rows.h"
 #include "backends/cuda/loader/loader.h"
@@ -32,6 +36,7 @@
 #include "core/os/os.h"
 #include "core/plan/budget.h"
 #include "core/speculation/calibrate.h"
+#include "ops/dtype/ggml.h"
 #include "models/model.h"
 #include "models/qwen4exp/qwen4exp.h"
 
@@ -4112,9 +4117,112 @@ void env_aliases() {
   put("FLYX_WARM", "");
 }
 
+// A drafter's load out of memory names the drafter, from a description read before the model is released: with
+// draft-only experts that description (and the blocks' kinds the advice looks at) belongs to the model
+// (draft_experts.h), so reading it after m.reset() is a use after free.  AddressSanitizer reports the read and
+// the debug heap's 0xDD freed fill turns it into a wrong advice; a plain build passes either way.  A mode of
+// its own (main's "drafter-oom") so a sanitizer run sees it without the rest of the fault tests' findings.
+void drafter_oom_names_drafter() {
+  const flyx_backend_api* api = flyx_backend_get_api();
+  {
+    constexpr int E = 4, MH = 256, MI = 256;
+    auto q5k = [](size_t count, uint32_t seed) {
+      std::mt19937 rng(seed);
+      std::vector<uint8_t> b(count * 176);
+      for (auto& v : b) v = uint8_t(rng());
+      for (size_t k = 0; k < count; ++k) {
+        const uint16_t d = ops::float_to_f16_bits(0.0005f), dmin = ops::float_to_f16_bits(0.0004f);
+        std::memcpy(&b[k * 176], &d, 2);
+        std::memcpy(&b[k * 176 + 2], &dmin, 2);
+      }
+      return b;
+    };
+    std::vector<uint16_t> square(size_t(MH) * MH, 0x3C00u);  // q, k, v and o, all the one projection
+    std::vector<std::vector<uint8_t>> mtp_data(3);
+    std::vector<flyx_tensor_view> mtp_views(5);
+    mtp_views[0].name = "square", mtp_views[0].dtype = FLYX_DT_BF16, mtp_views[0].ndim = 2;
+    mtp_views[0].shape[0] = MH, mtp_views[0].shape[1] = MH;
+    mtp_views[0].data = square.data(), mtp_views[0].nbytes = square.size() * 2;
+    for (int w = 0; w < 3; ++w) {
+      const bool down = w == 2;
+      const size_t rows = size_t(E) * (down ? MH : MI), K = down ? MI : MH;
+      mtp_data[size_t(w)] = q5k(rows * K / 256, 501u + uint32_t(w));
+      flyx_tensor_view& v = mtp_views[size_t(w) + 1];
+      v.name = "experts";
+      v.dtype = FLYX_DT_GGML_Q5_K;
+      v.ndim = 3;
+      v.shape[0] = E, v.shape[1] = int64_t(down ? MH : MI), v.shape[2] = int64_t(K);
+      v.data = mtp_data[size_t(w)].data();
+      v.nbytes = mtp_data[size_t(w)].size();
+    }
+    std::vector<uint8_t> router(size_t(E) * MH * 4, 0);
+    mtp_views[4].name = "router", mtp_views[4].dtype = FLYX_DT_F32, mtp_views[4].ndim = 2;
+    mtp_views[4].shape[0] = E, mtp_views[4].shape[1] = MH;
+    mtp_views[4].data = router.data(), mtp_views[4].nbytes = router.size();
+    flyx_weight mtp_weights[5];
+    for (int w = 0; w < 5; ++w) mtp_weights[w] = flyx_weight{&mtp_views[size_t(w)]};
+    flyx_state mtp_state{};
+    mtp_state.kind = FLYX_STATE_KV;
+    mtp_state.layers = 1, mtp_state.n_kv = 1, mtp_state.head_dim = MH;
+    flyx_block mtp_blocks[3]{};
+    mtp_blocks[0].kind = FLYX_BLOCK_ATTN;
+    mtp_blocks[0].attn.q = mtp_blocks[0].attn.k = mtp_blocks[0].attn.v = mtp_blocks[0].attn.o = 0;
+    mtp_blocks[0].attn.hidden = MH;
+    mtp_blocks[0].attn.n_heads = mtp_blocks[0].attn.n_kv = 1;
+    mtp_blocks[0].attn.head_dim = MH;
+    mtp_blocks[0].attn.theta = 10000.0;
+    mtp_blocks[0].attn.body_only = 1;  // no input norm, so nothing to name
+    mtp_blocks[0].attn.q_norm.w = mtp_blocks[0].attn.k_norm.w = -1;
+    mtp_blocks[0].attn.kv = 0;
+    mtp_blocks[1].kind = FLYX_BLOCK_MOE;
+    mtp_blocks[1].moe.hidden = MH;
+    mtp_blocks[1].moe.inter = MI;
+    mtp_blocks[1].moe.n_experts = E;
+    mtp_blocks[1].moe.top_k = 2;
+    mtp_blocks[1].moe.separate_gate_up = 1;
+    mtp_blocks[1].moe.gate = 1, mtp_blocks[1].moe.up = 2, mtp_blocks[1].moe.down = 3, mtp_blocks[1].moe.gate_up = -1;
+    mtp_blocks[1].moe.router = 4, mtp_blocks[1].moe.router_bias = -1;
+    mtp_blocks[1].moe.norm.w = -1;
+    mtp_blocks[1].moe.post_conv = mtp_blocks[1].moe.res_query = mtp_blocks[1].moe.sconv = -1;
+    mtp_blocks[1].moe.shared_router = -1;
+    mtp_blocks[2].kind = FLYX_BLOCK_MTP;
+    mtp_blocks[2].mtp.embed = -1, mtp_blocks[2].mtp.head = -1, mtp_blocks[2].mtp.attn = 0;
+    mtp_blocks[2].mtp.mlp = 1;
+    mtp_blocks[2].mtp.norm_emb.w = mtp_blocks[2].mtp.norm_hidden.w = mtp_blocks[2].mtp.norm.w = -1;
+    mtp_blocks[2].mtp.fc = -1;
+    flyx_model_desc mtp_desc{};
+    mtp_desc.hidden = MH;
+    mtp_desc.vocab = 64;
+    mtp_desc.weights = mtp_weights;
+    mtp_desc.n_weights = 5;
+    mtp_desc.blocks = mtp_blocks;
+    mtp_desc.n_blocks = 3;
+    mtp_desc.states = &mtp_state;
+    mtp_desc.n_states = 1;
+    flyx_open_options mtp_opts{};
+    mtp_opts.options = "draft_experts=q4_k";  // the MTP layer's experts held in 4 bits, whatever the free memory
+#if defined(_DEBUG)
+    const int crt_flags = _CrtSetDbgFlag(_CRTDBG_REPORT_FLAG);
+    _CrtSetDbgFlag(crt_flags | _CRTDBG_DELAY_FREE_MEM_DF);
+#endif
+    reset_resource_faults();
+    refuse_room = true;  // the model's first device allocation, inside bind
+    flyx_bmodel* bad = reinterpret_cast<flyx_bmodel*>(uintptr_t(0x1));
+    const int rc = api->open(&mtp_desc, &mtp_opts, &bad);
+    refuse_room = false;
+#if defined(_DEBUG)
+    _CrtSetDbgFlag(crt_flags);
+#endif
+    require(rc == FLYX_ERR_OOM && bad == nullptr, "a drafter's OOM returns FLYX_ERR_OOM and no model");
+    require(g_error.find("speculative decoding") != std::string::npos,
+            "a drafter's OOM names the drafter, from a description read before its model was released");
+  }
+}
+
 // Stream and event creation OOM in open_model, seq_new / seq_new_in, and warm_rounds must return FLYX_ERR_OOM with
 // partial resources torn down cleanly so the elastic load ladder can retry, while a broken CUDA context takes
 // precedence and returns FLYX_ERR_DEVICE.
+
 void resource_oom_and_retry() {
   struct Guard {
     ~Guard() {
@@ -4197,6 +4305,8 @@ void resource_oom_and_retry() {
     require(rc == FLYX_ERR_OOM && bad == nullptr, "open_model event OOM returns FLYX_ERR_OOM and null model");
     require(open_models_pinned() == pinned_before, "failed open_model on event OOM cleans up cleanly");
   }
+
+  drafter_oom_names_drafter();
 
   // Retry open_model cleanly after faults clear.
   reset_resource_faults();
@@ -6979,6 +7089,11 @@ int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "resource-retry") {
       resource_oom_and_retry();
       std::printf("cuda_loader_test resource-retry: ok\n");
+      return 0;
+    }
+    if (argc > 1 && std::string(argv[1]) == "drafter-oom") {
+      drafter_oom_names_drafter();
+      std::printf("cuda_loader_test drafter-oom: ok\n");
       return 0;
     }
     if (argc > 1 && (std::string_view(argv[1]) == "stream-hc" || std::string_view(argv[1]) == "stream-indexer")) {
