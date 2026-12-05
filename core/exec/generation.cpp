@@ -46,7 +46,11 @@ void Generation::shadow_begin(int reused) {
   }
   // A live plan only while this request has the model to itself (no other generation's rounds in flight, and none
   // begins on another thread while the plan is applied).
+  const uint64_t shadow_gen_before = sh->shadow_generation();
   e_->while_sole_generation([&] { sh->apply_live(api_, e_->bmodel(), &shadow_); });
+  if (sh->shadow_generation() != shadow_gen_before) {
+    e_->note_live_plan_applied();
+  }
   shadow_epoch_ = e_->generation_epoch();
 }
 

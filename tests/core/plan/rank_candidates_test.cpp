@@ -1575,44 +1575,36 @@ int main() {
           quote(m, 256, 10.0, Kind::wall_end_to_end, false, "", qc.candidate_id, 0);
         }
         plan::ChosenCandidate cur;
-        // Each alone ranks.
+        plan::CandidateWorkload w;
+        w.ctx = (which == 0) ? 1024 : 4096;
+        w.prompt_rows = 256;
+        w.decode_tokens = decode_tokens;
+        if (decode_tokens > 0) w.plain_decode = true;
+
+        std::vector<plan::OffloadCandidate> alone_sorted;
         for (const auto& qc : need.candidates) {
           auto single = need;
           single.candidates = {qc};
-          plan::CandidateWorkload w0;
-          w0.ctx = (which == 0) ? 1024 : 4096;
-          w0.prompt_rows = 256;
-          w0.decode_tokens = decode_tokens;
-          if (decode_tokens > 0) w0.plain_decode = true;
-          if (plan::rank_candidates(single, m, w0, cur, nullptr).empty()) {
-            check(false, "alone fails");
-          }
+          const auto single_ranked = plan::rank_candidates(single, m, w, cur, nullptr);
+          check(single_ranked.size() == 1 && single_ranked[0].whole_ms.has_value(),
+                "differing placement ranks alone");
+          if (single_ranked.size() == 1) alone_sorted.push_back(single_ranked[0]);
         }
-        // Together in the same order.
-        {
-          plan::CandidateWorkload w;
-          w.ctx = (which == 0) ? 1024 : 4096;
-          w.prompt_rows = 256;
-          w.decode_tokens = decode_tokens;
-          if (decode_tokens > 0) w.plain_decode = true;
-          std::vector<plan::RejectedCandidate> dbg_refused;
-          const auto ranked = plan::rank_candidates(need, m, w, cur, &dbg_refused);
-          if (ranked.size() != 2) {
-            std::string dbg = "ranked=" + std::to_string(ranked.size());
-            for (const auto& r : ranked) dbg += " [" + r.candidate_id + "]";
-            for (const auto& r : dbg_refused) dbg += " R[" + r.candidate_id + ":" + r.reason + "]";
-            check(false, "joint fails " + dbg);
-          }
-          check(ranked.size() == 2, "differing placements rank together with and without decode");
-          if (which == 0 && ranked.size() == 2) {
-            check(ranked[0].candidate_id < ranked[1].candidate_id,
-                  "equal costs across scopes tie-break by stable candidate_id");
-          }
-        }
+        std::sort(alone_sorted.begin(), alone_sorted.end(),
+                  [](const plan::OffloadCandidate& a, const plan::OffloadCandidate& b) {
+                    if (*a.whole_ms != *b.whole_ms) return *a.whole_ms < *b.whole_ms;
+                    return a.candidate_id < b.candidate_id;
+                  });
+        const auto ranked = plan::rank_candidates(need, m, w, cur, nullptr);
+        check(ranked.size() == 2 && alone_sorted.size() == 2 &&
+                  ranked[0].candidate_id == alone_sorted[0].candidate_id &&
+                  ranked[1].candidate_id == alone_sorted[1].candidate_id &&
+                  near(*ranked[0].whole_ms, *alone_sorted[0].whole_ms) &&
+                  near(*ranked[1].whole_ms, *alone_sorted[1].whole_ms),
+              "differing placements rank together in the exact same order and whole_ms as alone");
       }
     }
-    // Wall with zero link transfers ranks with link rate 0; a batch-mate
-    // needing link transfer refuses individually naming link rate.
+    // Zero-transfer wall ranks cleanly with measured link rate 0.
     {
       plan::ChosenCandidate cur;
       plan::MemoryNeeded need;
@@ -1624,7 +1616,7 @@ int main() {
       need.shape.expert_bytes = 0;
       need.shape.topk = 0;
       need.workspace = {{256, 0}};
-      plan::MemoryNeeded::CandidateQuote wall_q, link_q;
+      plan::MemoryNeeded::CandidateQuote wall_q;
       wall_q.candidate_id = plan::format_candidate_id(1, 0, 0, 0, 0, plan::PrefillOrder::pass_by_pass,
                                                       plan::ColdExpertPath::gpu_reads_ram, std::nullopt, 256);
       wall_q.epoch = 0;
@@ -1634,38 +1626,18 @@ int main() {
       wall_q.upload_bytes = 0;
       wall_q.gpu_layers = 1;
       wall_q.gpu_experts_per_layer = 0;
-      link_q = wall_q;
-      link_q.candidate_id = plan::format_candidate_id(1, 8, 0, 0, 0, plan::PrefillOrder::pass_by_pass,
-                                                      plan::ColdExpertPath::gpu_reads_ram, std::nullopt, 256);
-      link_q.gpu_experts_per_layer = 8;
-      // Link-needing candidate uses MoE shape with routing so its link > 0.
-      need.candidates = {wall_q, link_q};
+      need.candidates = {wall_q};
       plan::StartupMeasurements m;
       m.link.bytes_per_ms = 0;
       m.link.shrink.bytes_per_ms = 0;
       m.link.grow.bytes_per_ms = 0;
-      // Wall for the zero-transfer candidate only.
       quote(m, 256, 10.0, Kind::wall_end_to_end, false, "", wall_q.candidate_id, 0);
-      // Compute for the link-needing candidate (needs link but rate is 0).
-      // Use a MoE shape for link_q only via a second need? Keep shape with
-      // expert_bytes 0 here so wall ranks; link_q needs link via a different
-      // shape test below. For this batch, give link_q compute but no wall, with
-      // a shape that still needs link (use small_shape with experts for link_q
-      // via separate ranking? Simplify: use explicit link traffic via QSA).
-      // Instead, test link refusal with a QSA shape needing traffic below.
-      // Here, wall ranks alone with rate 0.
-      {
-        auto single = need;
-        single.candidates = {wall_q};
-        // Zero-transfer wall needs its own shape with no traffic: use
-        // expert_bytes 0 shape (already) so link bytes are 0.
-        plan::CandidateWorkload w;
-        w.ctx = 1024;
-        w.prompt_rows = 256;
-        w.decode_tokens = 0;
-        check(!plan::rank_candidates(single, m, w, cur, nullptr).empty(),
-              "zero-transfer wall ranks cleanly with link rate 0");
-      }
+      plan::CandidateWorkload w;
+      w.ctx = 1024;
+      w.prompt_rows = 256;
+      w.decode_tokens = 0;
+      check(!plan::rank_candidates(need, m, w, cur, nullptr).empty(),
+            "zero-transfer wall ranks cleanly with link rate 0");
     }
     // Link transfer needed with rate 0 refuses naming link rate; wall still ranks.
     {

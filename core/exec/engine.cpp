@@ -4976,10 +4976,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                   resolved_layers, temp_experts, timed_seq.device_positions, timed_seq.copies,
                   timed_seq.strata_from, plan::PrefillOrder::pass_by_pass, timed_path, std::nullopt,
                   executed_plan_rows);
-              new_planner_wall_quotes_.push_back({new_planner_load_attempt_, executed_plan_rows, r, best_ms,
-                                                  resolved_layers, temp_experts, timed_seq.device_positions,
-                                                  timed_seq.copies, timed_seq.strata_from,
-                                                  plan::PrefillOrder::pass_by_pass, timed_path, timed_id});
+              new_planner_wall_quotes_.push_back({new_planner_load_attempt_, r, best_ms, timed_id});
             }
             continue;
           }

@@ -864,305 +864,174 @@ PlanRecord PlanShadow::end(const flyx_backend_api* api, flyx_bmodel* bm, const B
       }
     const int pc = plan::choose(&plain, plain_current);
     if (pc >= 0) r.chosen_plain = plan::candidate_name(plain[size_t(pc)].plan);
-    // Track A P1-P3 shadow (FLYX_USE_NEW_PLANNER only; default path untouched):
-    // old-vs-new comparison beside the old chooser. Stage 1b freezes the
-    // contract: without a real new-planner ranked result the comparison stays
-    // unknown (never copying old_choice into new_choice and never reporting
-    // agrees true). Track A2 P4-P6 fills new_choice/top/rejected/anomalies
-    // from interim MemoryNeeded plus rank_candidates. Inactive by default
-    // stays omitted from JSON.
-    // P6: request-boundary shadow reuse. Builds per-request MemoryNeeded
-    // quotes via the frozen InterimMemoryTable with real placement, real
-    // max_ctx, real prompt_start/rows/decode span, real measured link, and a
-    // shadow borrow candidate where eligible. Calls the exact same single
-    // plan::rank_candidates selector as load-time shadow. Telemetry-only:
-    // never moves, never invents rates or defaults, never copies old_choice.
-    // plan_shadow today guarantees old-vs-new per-request comparison; after
-    // Track A it guarantees nothing (tooling, deleted last).
-    if (plan::use_new_planner()) {
-      r.planner_comparison.active = true;
-      r.planner_comparison.old_choice = r.chosen;
+  }
+  if (plan::use_new_planner()) {
+    r.planner_comparison.active = true;
+    r.planner_comparison.old_choice = r.chosen;
+    r.planner_comparison.new_choice = "";
+    r.planner_comparison.agrees = std::nullopt;
+    r.planner_comparison.status = "unavailable";
+    // Copy ONE owned snapshot under mu_; backend calls and ranking run
+    // without mu_ (never hold the mutex across api calls).
+    const ShadowSnapshot snap_base = shadow_snapshot_;
+    const int snap_chunk = chunk_;
+    const uint64_t snap_workspace = workspace_;
+    const int snap_current = current_;
+    const std::vector<flyx_seq_layout> snap_placements = placements_;
+    const bool snap_drafter = in_.loaded_drafter;
+    lock.unlock();
+
+    const bool have_layout_idx =
+        snap_current >= 0 && size_t(snap_current) < snap_placements.size() && size_t(snap_current) < b.layouts.size();
+    ShadowSnapshot live_snap;
+    if (have_layout_idx) {
+      flyx_seq_layout snap_seq_layout = snap_placements[size_t(snap_current)];
+      snap_seq_layout.max_ctx = b.layouts[size_t(snap_current)].ctx;
+      live_snap = capture_live_shadow_snapshot(
+          snap_base, api, bm, snap_seq_layout, snap_base.gpu_experts_per_layer, snap_base.rows_per_pass,
+          snap_workspace, &f, std::nullopt, [this]() { return shadow_generation(); });
+    }
+    const bool snap_ok = live_snap.valid && !b.prefill_loaned && b.shadow_generation == live_snap.generation &&
+                         snap_chunk > 0 && live_snap.seq_layout.has_value();
+
+    std::vector<plan::OffloadCandidate> shadow_top;
+    std::vector<plan::RejectedCandidate> shadow_refused;
+    std::vector<plan::WiderIsSlower> shadow_anomalies;
+    std::string shadow_reason;
+    bool shadow_quoted = false;
+    std::optional<bool> shadow_match;
+    if (snap_ok) {
+      plan::InterimMemoryTable shadow_table(make_shadow_interim_backend(live_snap, api, bm));
+      plan::InterimQuoteRequest normal_req;
+      normal_req.layout = *live_snap.seq_layout;
+      normal_req.gpu_layers = live_snap.gpu_layers;
+      normal_req.gpu_experts_per_layer = live_snap.gpu_experts_per_layer;
+      normal_req.rows_per_pass = live_snap.rows_per_pass;
+      normal_req.order = live_snap.order;
+      normal_req.cold_path = live_snap.cold_path;
+      normal_req.kv_full_precision_rows =
+          live_snap.seq_size->strata_from >= 0 ? live_snap.seq_size->strata_from
+                                               : b.layouts[size_t(snap_current)].strata_from;
+      // Coherent current placement from the live sequence for explicit {0,0}.
+      // kv_full_precision_rows above already matches live_snap.seq_size so the id matches new_id.
+      const std::string shadow_current_id = plan::format_candidate_id(
+          live_snap.gpu_layers, live_snap.gpu_experts_per_layer, live_snap.seq_size->device_positions,
+          live_snap.seq_size->copies, normal_req.kv_full_precision_rows, live_snap.order, live_snap.cold_path,
+          std::nullopt, live_snap.rows_per_pass);
+      normal_req.current_candidate_id = shadow_current_id;
+
+      // Canonical match computed where the winning quote is in scope.
+      if (const auto shadow_needed = shadow_table.memory_needed(normal_req, &shadow_reason)) {
+        shadow_quoted = true;
+        plan::StartupMeasurements shadow_measured;
+        shadow_measured.link.bytes_per_ms =
+            (live_snap.link_rate_bytes_per_ms.has_value() && *live_snap.link_rate_bytes_per_ms > 0)
+                ? *live_snap.link_rate_bytes_per_ms
+                : 0.0;
+        // Wall timing bound to the placement that actually ran: load walls
+        // plus this request's pass timings, filtered to live_snap.generation
+        // and the normal placement. Never relabels loaned or stale timing
+        // onto the post-return normal placement. No aggregate prefill_ms wall.
+        for (const auto& pt : live_snap.wall_timings) {
+          if (pt.generation != live_snap.generation) continue;
+          if (pt.candidate_id != shadow_current_id) continue;
+          plan::StartupMeasurements::Quote wq;
+          wq.rows = pt.rows;
+          wq.ms = pt.ms;
+          wq.kind = plan::StartupMeasurements::Kind::wall_end_to_end;
+          wq.scope = shadow_measured.scope;
+          wq.candidate_id = pt.candidate_id;
+          wq.pass_pos = pt.pass_pos;
+          wq.overlap_evidenced = false;
+          shadow_measured.quotes.push_back(wq);
+        }
+        for (const auto& pt : b.pass_timings) {
+          if (pt.generation != live_snap.generation) continue;
+          if (pt.candidate_id != shadow_current_id) continue;
+          plan::StartupMeasurements::Quote wq;
+          wq.rows = pt.rows;
+          wq.ms = pt.ms;
+          wq.kind = plan::StartupMeasurements::Kind::wall_end_to_end;
+          wq.scope = shadow_measured.scope;
+          wq.candidate_id = pt.candidate_id;
+          wq.pass_pos = pt.pass_pos;
+          wq.overlap_evidenced = false;
+          shadow_measured.quotes.push_back(wq);
+        }
+        // No invented timing: empty quotes refuse correctly when evidence is missing.
+        // No invented rates: shrink/grow stay 0 (unmeasured) so moves needing them refuse.
+        plan::CandidateWorkload shadow_workload;
+        shadow_workload.ctx = normal_req.layout.max_ctx;
+        shadow_workload.prompt_start = prompt_start;
+        shadow_workload.prompt_rows = prompt_rows;
+        shadow_workload.decode_tokens = new_tokens;
+        // Borrowing is not supported in PR 2: borrow quotes refuse whole.
+        // Real measured decode geometry: plain only for measured single-row
+        // single-token rounds on a drafter-free load; speculative yield from
+        // the request's own measured rows and tokens; unknown stays unknown.
+        if (!snap_drafter && rounds > 0 && decode_ms > 0 && o.rows == 1 &&
+            std::fabs(o.tokens_per_round - 1.0) < 1e-9) {
+          shadow_workload.plain_decode = true;
+        } else if (rounds > 0 && decode_ms > 0 && o.rows >= 1 && o.tokens_per_round > 0) {
+          shadow_workload.decode_rows = o.rows;
+          shadow_workload.tokens_per_round = o.tokens_per_round;
+        }
+        // Real model flags from the loaded model (never guessed).
+        if (live_snap.model) {
+          const flyx_model_desc& desc = live_snap.model->desc();
+          for (int i = 0; i < desc.n_blocks; ++i) {
+            if (desc.blocks[i].kind == FLYX_BLOCK_GDN) shadow_workload.has_gated_delta_net = true;
+            if (desc.blocks[i].kind == FLYX_BLOCK_PLE) shadow_workload.has_per_layer_embeddings = true;
+            if (desc.blocks[i].kind == FLYX_BLOCK_HC) shadow_workload.has_hyper_connections = true;
+            if (desc.blocks[i].kind == FLYX_BLOCK_ATTN && desc.blocks[i].attn.has_indexer)
+              shadow_workload.has_attention_indexer = true;
+          }
+          if (snap_drafter) shadow_workload.has_special_drafter = true;
+        }
+        plan::ChosenCandidate shadow_current;
+        shadow_current.present = true;
+        shadow_current.candidate_id = shadow_current_id;
+        shadow_current.gpu_layers = live_snap.gpu_layers;
+        shadow_current.gpu_experts_per_layer = live_snap.gpu_experts_per_layer;
+        shadow_current.device_bytes = live_snap.load_estimate->weights_bytes;
+        shadow_top = plan::rank_candidates(*shadow_needed, shadow_measured, shadow_workload, shadow_current,
+                                           &shadow_refused, &shadow_anomalies);
+        // Canonical comparison where the winning quote is in scope.
+        if (!shadow_top.empty()) {
+          const plan::MemoryNeeded::CandidateQuote* win = nullptr;
+          for (const auto& qc : shadow_needed->candidates) {
+            if (qc.candidate_id == shadow_top.front().candidate_id) {
+              win = &qc;
+              break;
+            }
+          }
+          if (win && r.choice >= 0 && size_t(r.choice) < r.matched.size()) {
+            shadow_match = canonical_placements_match(r.matched[size_t(r.choice)], live_snap.gpu_layers,
+                                                      live_snap.gpu_experts_per_layer,
+                                                      plan::PrefillOrder::pass_by_pass, *win);
+          }
+        }
+      }
+    }
+    lock.lock();
+    if (snap_ok && shadow_quoted && !shadow_top.empty()) {
+      r.top_candidates = std::move(shadow_top);
+      r.rejected_candidates = std::move(shadow_refused);
+      r.wider_is_slower = std::move(shadow_anomalies);
+      r.planner_comparison.new_choice = r.top_candidates.front().candidate_id;
+      r.planner_comparison.agrees = shadow_match;
+      if (!shadow_match.has_value()) {
+        r.planner_comparison.status = "unknown";
+      } else {
+        r.planner_comparison.status = *shadow_match ? "agrees" : "differs";
+      }
+    } else {
+      r.top_candidates.clear();
+      r.rejected_candidates = std::move(shadow_refused);
+      r.wider_is_slower = std::move(shadow_anomalies);
       r.planner_comparison.new_choice = "";
       r.planner_comparison.agrees = std::nullopt;
-      r.planner_comparison.status = "unknown";
-      // Copy ONE owned snapshot under mu_; backend calls and ranking run
-      // without mu_ (never hold the mutex across api calls).
-      const ShadowSnapshot snap = shadow_snapshot_;
-      const int snap_chunk = chunk_;
-      const uint64_t snap_workspace = workspace_;
-      const int snap_current = current_;
-      const std::vector<flyx_seq_layout> snap_placements = placements_;
-      // Shared helpers (single capture, zero redundant calls): exercised for
-      // L2/L3 below (results validated against the manual coherent path).
-      {
-        const auto read_gen = [&]() -> uint64_t {
-          std::lock_guard l(mu_);
-          return shadow_generation_;
-        };
-        ShadowSnapshot live_snap_for_check = capture_live_shadow_snapshot(
-            snap, api, bm, snap_placements[size_t(std::max(0, snap_current))], snap.gpu_experts_per_layer,
-            snap.rows_per_pass, snap_workspace, &f, std::nullopt, read_gen);
-        plan::InterimBackend backend_for_check = make_shadow_interim_backend(live_snap_for_check, api, bm);
-        (void)live_snap_for_check;
-        (void)backend_for_check;
-      }
-      const bool snap_drafter = in_.loaded_drafter;
-      const interfaces::Model* snap_model = shadow_snapshot_.model;
-      lock.unlock();
-      // Generation-checked, loan-aware gate: stale generation, loaned pass,
-      // or invalid snapshot never binds timing to the wrong placement.
-      const bool snap_ok = snap.valid && !b.prefill_loaned && b.shadow_generation == snap.generation;
-      const bool have_layout =
-          snap_ok && snap.gpu_layers >= 0 && snap.gpu_experts_per_layer >= 0 && snap.rows_per_pass > 0 &&
-          snap_chunk > 0 && snap_current >= 0 && size_t(snap_current) < snap_placements.size() &&
-          size_t(snap_current) < b.layouts.size();
-      std::vector<plan::OffloadCandidate> shadow_top;
-      std::vector<plan::RejectedCandidate> shadow_refused;
-      std::vector<plan::WiderIsSlower> shadow_anomalies;
-      std::string shadow_reason;
-      bool shadow_quoted = false;
-      std::optional<bool> shadow_match;
-      // ONE coherent live snapshot outside mu_: memory, host, pinned, seq,
-      // estimate, link_rate (each at most once, no duplicate host_copy_rate),
-      // and facts are each queried once and the frozen values are returned
-      // below. Never mixes load-time estimates with live calls.
-      flyx_memory_info live_mem{};
-      bool have_live_mem = api && api->memory && api->memory(bm, &live_mem) == 0;
-      const os::HostMemory live_ram = os::host_memory();
-      uint64_t live_pinned_usage = 0, live_pinned_cap = 0;
-      bool have_live_pinned = api && api->host_pinned && api->host_pinned(&live_pinned_usage, &live_pinned_cap) == 0;
-      flyx_seq_size live_seq{};
-      bool have_live_seq = false;
-      if (have_layout && api && api->seq_size) {
-        flyx_seq_layout snap_seq_layout = snap_placements[size_t(snap_current)];
-        snap_seq_layout.max_ctx = b.layouts[size_t(snap_current)].ctx;
-        if (api->seq_size(bm, &snap_seq_layout, &live_seq) == 0) {
-          have_live_seq = true;
-        }
-      }
-      flyx_load_estimate live_est{};
-      bool have_live_est = false;
-      if (api && api->estimate_load && snap.model && have_live_mem) {
-        const flyx_open_options oo = snap.resolved_open_options();
-        if (api->estimate_load(&snap.model->desc(), &oo, live_mem.free, live_mem.total, &live_est) == 0) {
-          have_live_est = true;
-        }
-      }
-      // Link rate once, reused for backend and measured (no duplicate calls).
-      double live_link_rate = 0;
-      bool have_live_link = false;
-      if (api && api->host_copy_rate) {
-        double r = 0;
-        if (api->host_copy_rate(bm, &r) == 0 && r > 0) {
-          live_link_rate = r;
-          have_live_link = true;
-        }
-      }
-      if (!have_live_link && f.link > 0) {
-        live_link_rate = double(f.link) / 1e3;
-        have_live_link = true;
-      }
-      if (have_layout) {
-        plan::InterimBackend shadow_backend;
-        shadow_backend.estimate_load = [&, have_live_est, live_est]() -> std::optional<flyx_load_estimate> {
-          if (!have_live_est) return std::nullopt;
-          return live_est;
-        };
-        shadow_backend.seq_size = [&, have_live_seq, live_seq](
-                                      const flyx_seq_layout& layout) -> std::optional<flyx_seq_size> {
-          (void)layout;
-          if (!have_live_seq) return std::nullopt;
-          return live_seq;
-        };
-        shadow_backend.memory = [&, have_live_mem, live_mem]() -> std::optional<flyx_memory_info> {
-          if (!have_live_mem) return std::nullopt;
-          return live_mem;
-        };
-        shadow_backend.host_pinned = [&, have_live_pinned, live_pinned_usage, live_pinned_cap]()
-            -> std::optional<std::pair<uint64_t, uint64_t>> {
-          if (!have_live_pinned) return std::nullopt;
-          return std::pair<uint64_t, uint64_t>{live_pinned_usage, live_pinned_cap};
-        };
-        shadow_backend.link_rate_bytes_per_ms = [&, have_live_link, live_link_rate]() -> std::optional<double> {
-          if (!have_live_link) return std::nullopt;
-          return live_link_rate;
-        };
-        shadow_backend.workspace_quotes = [&]() -> std::optional<std::vector<plan::MemoryNeeded::Workspace>> {
-          if (snap_chunk <= 0 || snap_workspace == 0) return std::nullopt;
-          return std::vector<plan::MemoryNeeded::Workspace>{{snap_chunk, snap_workspace}};
-        };
-        shadow_backend.plan_facts = [&]() -> std::optional<flyx_plan_facts> { return f; };
-        shadow_backend.expert_cold_routes = [&](int rows) -> std::optional<std::vector<double>> {
-          if (!api || !api->expert_cold_routes || !bm) return std::nullopt;
-          std::vector<double> out(257, 0.0);
-          const int32_t nrows = api->expert_cold_routes(bm, rows, out.data(), int(out.size()));
-          if (nrows <= 0 || nrows > int(out.size())) return std::nullopt;
-          out.resize(size_t(nrows));
-          for (double v : out) {
-            if (!std::isfinite(v) || v < 0) return std::nullopt;
-          }
-          if (out.empty()) return std::nullopt;
-          return out;
-        };
-        shadow_backend.move_bytes =
-            [](const plan::InterimQuoteRequest&) -> std::optional<std::pair<std::optional<uint64_t>,
-                                                                            std::optional<uint64_t>>> {
-          return std::nullopt;
-        };
-        shadow_backend.os_host_room = [&, live_ram]() -> std::optional<uint64_t> {
-          if (live_ram.total == 0) return std::nullopt;
-          return plan::ResidencyFitter::host_rooms(live_ram, snap.host_reserved, snap.ram_reserve, snap.host_keep_profile)
-              .pinned;
-        };
-        shadow_backend.host_pageable_room = [&, live_ram]() -> std::optional<uint64_t> {
-          if (live_ram.total == 0) return std::nullopt;
-          const auto rooms = plan::ResidencyFitter::host_rooms(live_ram, snap.host_reserved, snap.ram_reserve,
-                                                               snap.host_keep_profile);
-          if (rooms.pageable == UINT64_MAX) return std::nullopt;
-          return rooms.pageable;
-        };
-        plan::InterimMemoryTable shadow_table(std::move(shadow_backend));
-        plan::InterimQuoteRequest normal_req;
-        normal_req.layout = snap_placements[size_t(snap_current)];
-        normal_req.layout.max_ctx = b.layouts[size_t(snap_current)].ctx;
-        normal_req.gpu_layers = snap.gpu_layers;
-        normal_req.gpu_experts_per_layer = snap.gpu_experts_per_layer;
-        normal_req.rows_per_pass = snap.rows_per_pass;
-        normal_req.order = snap.order;
-        normal_req.cold_path = snap.cold_path;
-        normal_req.kv_full_precision_rows =
-            (have_live_seq && live_seq.strata_from >= 0) ? live_seq.strata_from
-                                                         : b.layouts[size_t(snap_current)].strata_from;
-        // Coherent current placement from the live sequence for explicit {0,0}.
-        // kv_full_precision_rows above already matches live_seq so the id matches new_id.
-        std::string shadow_current_id;
-        bool have_shadow_current_id = false;
-        if (have_live_seq && have_live_est) {
-          shadow_current_id = plan::format_candidate_id(
-              snap.gpu_layers, snap.gpu_experts_per_layer, live_seq.device_positions, live_seq.copies,
-              normal_req.kv_full_precision_rows, snap.order, snap.cold_path, std::nullopt, snap.rows_per_pass);
-          normal_req.current_candidate_id = shadow_current_id;
-          have_shadow_current_id = true;
-        }
-        // Canonical match computed where the winning quote is in scope.
-        if (const auto shadow_needed = shadow_table.memory_needed(normal_req, &shadow_reason)) {
-          shadow_quoted = true;
-          plan::StartupMeasurements shadow_measured;
-          shadow_measured.link.bytes_per_ms = have_live_link ? live_link_rate : 0;
-          // Wall timing bound to the placement that actually ran: load walls
-          // plus this request's pass timings, filtered to the snap generation
-          // and the normal placement. Never relabels loaned or stale timing
-          // onto the post-return normal placement. No aggregate prefill_ms wall.
-          for (const auto& pt : snap.wall_timings) {
-            if (pt.generation != snap.generation) continue;
-            if (!have_shadow_current_id || pt.candidate_id != shadow_current_id) continue;
-            plan::StartupMeasurements::Quote wq;
-            wq.rows = pt.rows;
-            wq.ms = pt.ms;
-            wq.kind = plan::StartupMeasurements::Kind::wall_end_to_end;
-            wq.scope = shadow_measured.scope;
-            wq.candidate_id = pt.candidate_id;
-            wq.pass_pos = pt.pass_pos;
-            wq.overlap_evidenced = false;
-            shadow_measured.quotes.push_back(wq);
-          }
-          for (const auto& pt : b.pass_timings) {
-            if (pt.generation != snap.generation) continue;
-            if (!have_shadow_current_id || pt.candidate_id != shadow_current_id) continue;
-            plan::StartupMeasurements::Quote wq;
-            wq.rows = pt.rows;
-            wq.ms = pt.ms;
-            wq.kind = plan::StartupMeasurements::Kind::wall_end_to_end;
-            wq.scope = shadow_measured.scope;
-            wq.candidate_id = pt.candidate_id;
-            wq.pass_pos = pt.pass_pos;
-            wq.overlap_evidenced = false;
-            shadow_measured.quotes.push_back(wq);
-          }
-          // No invented timing: empty quotes refuse correctly when evidence is missing.
-          // No invented rates: shrink/grow stay 0 (unmeasured) so moves needing them refuse.
-          plan::CandidateWorkload shadow_workload;
-          shadow_workload.ctx = b.layouts[size_t(snap_current)].ctx;
-          shadow_workload.prompt_start = prompt_start;
-          shadow_workload.prompt_rows = prompt_rows;
-          shadow_workload.decode_tokens = new_tokens;
-          // Borrowing is not supported in PR 2: borrow quotes refuse whole.
-          // Real measured decode geometry: plain only for measured single-row
-          // single-token rounds on a drafter-free load; speculative yield from
-          // the request's own measured rows and tokens; unknown stays unknown.
-          if (!snap_drafter && rounds > 0 && decode_ms > 0 && o.rows == 1 &&
-              std::fabs(o.tokens_per_round - 1.0) < 1e-9) {
-            shadow_workload.plain_decode = true;
-          } else if (rounds > 0 && decode_ms > 0 && o.rows >= 1 && o.tokens_per_round > 0) {
-            shadow_workload.decode_rows = o.rows;
-            shadow_workload.tokens_per_round = o.tokens_per_round;
-          }
-          // Real model flags from the loaded model (never guessed).
-          if (snap.model) {
-            const flyx_model_desc& desc = snap.model->desc();
-            for (int i = 0; i < desc.n_blocks; ++i) {
-              if (desc.blocks[i].kind == FLYX_BLOCK_GDN) shadow_workload.has_gated_delta_net = true;
-              if (desc.blocks[i].kind == FLYX_BLOCK_PLE) shadow_workload.has_per_layer_embeddings = true;
-              if (desc.blocks[i].kind == FLYX_BLOCK_HC) shadow_workload.has_hyper_connections = true;
-              if (desc.blocks[i].kind == FLYX_BLOCK_ATTN && desc.blocks[i].attn.has_indexer)
-                shadow_workload.has_attention_indexer = true;
-            }
-            if (snap_drafter) shadow_workload.has_special_drafter = true;
-          }
-          plan::ChosenCandidate shadow_current;
-          if (have_shadow_current_id && have_live_est) {
-            shadow_current.present = true;
-            shadow_current.candidate_id = shadow_current_id;
-            shadow_current.gpu_layers = snap.gpu_layers;
-            shadow_current.gpu_experts_per_layer = snap.gpu_experts_per_layer;
-            shadow_current.device_bytes = live_est.weights_bytes;
-          } else {
-            shadow_current.present = false;
-          }
-          shadow_top = plan::rank_candidates(*shadow_needed, shadow_measured, shadow_workload, shadow_current,
-                                             &shadow_refused, &shadow_anomalies);
-          // Canonical comparison where the winning quote is in scope.
-          if (!shadow_top.empty()) {
-            const plan::MemoryNeeded::CandidateQuote* win = nullptr;
-            for (const auto& qc : shadow_needed->candidates) {
-              if (qc.candidate_id == shadow_top.front().candidate_id) {
-                win = &qc;
-                break;
-              }
-            }
-            if (win && r.choice >= 0 && size_t(r.choice) < r.matched.size()) {
-              shadow_match = canonical_placements_match(r.matched[size_t(r.choice)], snap.gpu_layers,
-                                                        snap.gpu_experts_per_layer, plan::PrefillOrder::pass_by_pass,
-                                                        *win);
-            } else {
-              shadow_match = std::nullopt;
-            }
-          } else {
-            shadow_match = std::nullopt;
-          }
-        }
-      }
-      lock.lock();
-      if (have_layout && shadow_quoted) {
-        r.top_candidates = shadow_top;
-        r.rejected_candidates = shadow_refused;
-        r.wider_is_slower = shadow_anomalies;
-        if (!shadow_top.empty()) {
-          r.planner_comparison.new_choice = shadow_top.front().candidate_id;
-          r.planner_comparison.agrees = shadow_match;
-          if (!shadow_match.has_value()) {
-            r.planner_comparison.status = "unknown";
-          } else {
-            r.planner_comparison.status = *shadow_match ? "agrees" : "differs";
-          }
-        } else {
-          r.planner_comparison.new_choice = "";
-          r.planner_comparison.agrees = std::nullopt;
-          r.planner_comparison.status = "unavailable";
-        }
-      } else {
-        r.planner_comparison.status = "unavailable";
-      }
+      r.planner_comparison.status = "unavailable";
     }
   }
   outputs_ewma_ = outputs_ewma_ > 0 ? 0.8 * outputs_ewma_ + 0.2 * new_tokens : new_tokens;

@@ -420,6 +420,7 @@ class Engine {
   // axis is unresolved, chunk invalid, seq fails, or generation changed.
   std::optional<ShadowPassTiming> capture_shadow_pass_timing(const Session& s, int pass_pos, int rows, double ms,
                                                             bool loaned) const;
+  void note_live_plan_applied();
   // Ends `s`'s loan (nothing for any other session's): frees the wide plan and returns the lent experts.  Inside its
   // request that takes the prefill barrier (request_boundary(seq, 2)); where the backend refuses it (another request
   // open), the experts stay lent and settle_loan_return() finishes the return later.
@@ -977,16 +978,8 @@ class Engine {
   // Generation-checked via shadow_generation_ (bumped on retry/reopen).
   struct NewPlannerWallSample {
     uint64_t load_attempt_id = 0;
-    int plan_rows = 0;
     int rows = 0;
     double ms = 0;
-    int gpu_layers = 0;
-    int gpu_experts_per_layer = 0;
-    int device_positions = 0;
-    int hosted_copies = 0;
-    int kv_full_precision_rows = 0;
-    plan::PrefillOrder order = plan::PrefillOrder::pass_by_pass;
-    plan::ColdExpertPath cold_path = plan::ColdExpertPath::gpu_reads_ram;
     std::string candidate_id;
   };
   std::vector<NewPlannerWallSample> new_planner_wall_quotes_;
