@@ -103,12 +103,14 @@ const plan::OffloadCandidate* find_rows(const std::vector<plan::OffloadCandidate
     if (p.rows_per_pass == rows_per_pass) return &p;
   return nullptr;
 }
+const plan::OffloadCandidate* find_rows(const std::vector<plan::OffloadCandidate>&&, int) = delete;
 
 const plan::OffloadCandidate* find_experts(const std::vector<plan::OffloadCandidate>& v, int experts) {
   for (const auto& p : v)
     if (p.gpu_experts_per_layer == experts) return &p;
   return nullptr;
 }
+const plan::OffloadCandidate* find_experts(const std::vector<plan::OffloadCandidate>&&, int) = delete;
 
 bool near(double a, double b, double eps = 1e-6) {
   return std::fabs(a - b) <= eps * std::max(1.0, std::fabs(b));
@@ -385,12 +387,14 @@ int main() {
       // Without overlap evidence, or with the bound below the link, coverage stays unknown.
       auto bare2 = overlap_inputs();
       quote(bare2.measured, 256, 5.0, Kind::compute_lower_bound);
-      const auto* noflag = find_rows(plan::rank_candidates(bare2), 256);
+      const auto ranked_noflag = plan::rank_candidates(bare2);
+      const auto* noflag = find_rows(ranked_noflag, 256);
       check(noflag && !noflag->covered && !noflag->whole_ms,
             "lower bound without overlap evidence leaves coverage unknown and totals disengaged");
       auto short2 = overlap_inputs();
       quote(short2.measured, 256, 1.0, Kind::compute_lower_bound, true, "", "L1/E0/D0/H0/S0/R256", 0);
-      const auto* short_bound = find_rows(plan::rank_candidates(short2), 256);
+      const auto ranked_short = plan::rank_candidates(short2);
+      const auto* short_bound = find_rows(ranked_short, 256);
       check(short_bound && !short_bound->covered && !short_bound->whole_ms,
             "lower bound below the link leaves coverage unknown and totals disengaged");
     }
