@@ -26,6 +26,7 @@
 #include "core/os/env.h"
 #include "core/os/os.h"
 #include "core/plan/joint_fit.h"
+#include "core/plan/memory_size_calculator.h"
 #include "core/plan/request_plan.h"
 #include "flyx/backend_abi.h"
 
@@ -171,7 +172,7 @@ struct MemoryNeeded {
     bool operator==(const CandidateQuote&) const = default;
   };
   uint64_t epoch = 0;
-  JointShape shape;
+  MemorySizeCalculator shape;
   uint64_t free_vram = 0;  // device room for weights + session + workspace
   std::optional<uint64_t> pinned_host_budget;    // nullopt unknown, UINT64_MAX uncapped
   std::optional<uint64_t> pageable_host_budget;  // nullopt unknown, UINT64_MAX uncapped

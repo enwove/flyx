@@ -193,6 +193,7 @@ add_library(flyx_core STATIC
   core/plan/chooser.cpp
   core/plan/host_keep.cpp
   core/plan/joint_fit.cpp
+  core/plan/memory_size_calculator.cpp
   core/plan/pass_width.cpp
   core/plan/rank_candidates.cpp
   core/plan/memory_table.cpp
