@@ -1308,6 +1308,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
   if (!out) return fail("missing model output");
   *out = nullptr;
   if (device_lost()) return fail_device_lost();
+  set_commit_room_verbose(opts && opts->verbose);
   std::shared_ptr<DraftExperts> held_draft_experts;  // the model keeps them (flyx_bmodel::draft_experts)
   DraftExperts* draft_blocks = nullptr;               // theirs, released once bind has copied them
   if (!desc || desc->n_weights < 0 || (desc->n_weights && !desc->weights) || desc->n_blocks < 0 ||

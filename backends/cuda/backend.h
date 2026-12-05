@@ -430,7 +430,8 @@ uint64_t wddm_budget_reserve(uint64_t free, uint64_t allocator_floor);
 // What this process holds of that device as the system counts it (flyx_memory_info.process): the models, their
 // sequences, and the CUDA context with its kernels' modules.  0 where the system does not tell a process's share.
 size_t gpu_process_memory();
-// Remaining WDDM non-local (page-locked host) GPU memory budget on Windows, less a safety reserve; UINT64_MAX elsewhere.
+// Remaining page-locked host memory room on Windows (the smaller of WDDM's non-local budget less usage and reserve,
+// and the machine's reachable commit room less the same reserve); UINT64_MAX where neither caps it.
 uint64_t host_pinned_budget();
 // That budget's arithmetic (interfaces::pinned_left, which the model library's fit counts too): the non-local
 // segment's budget less the process's usage and a reserve of max(512 MiB, budget / 16).  The budget is Windows' lend to the process (about half the RAM), not the RAM free: 15.92 GB on a 32 GB
@@ -438,8 +439,15 @@ uint64_t host_pinned_budget();
 // (os::system_memory's available memory) is what bounds what a load pins there.
 uint64_t pinned_left(uint64_t budget, uint64_t usage);
 // flyx_backend_api::host_pinned (ABI 83): the process's usage of that segment and the most it may hold (the budget less
-// the reserve), from one reading; *cap 0 where nothing caps it.
+// the reserve, and within the machine's reachable commit room less the same reserve), from one reading; *cap 0 where
+// nothing caps it.
 int host_pinned(uint64_t* usage, uint64_t* cap);
+// Machine-wide reachable commit room (Windows: current headroom plus reachable page-file growth; UINT64_MAX elsewhere).
+uint64_t commit_room();
+// Testing: the machine's remaining commit as commit_room reads it, in place of the system's figure (0: the system's).
+void commit_room_for_test(uint64_t bytes);
+// Controls whether a page-file/volume query fallback logs a -v diagnostic line to stderr.
+void set_commit_room_verbose(bool verbose);
 // CUDA VMM allocation granularity (typically 2 MiB; fallback 2 MiB if VMM is unavailable).
 size_t vmm_granularity();
 size_t vmm_piece_bytes();

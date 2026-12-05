@@ -31,6 +31,7 @@
 #include <type_traits>
 
 #include "backends/cuda/backend.h"
+#include "backends/cuda/runtime/commit_room.h"
 #include "backends/cuda/runtime/prefill_slab.h"
 
 using namespace flyx::cuda;
@@ -1133,6 +1134,14 @@ void* flyx_seq::host_arena_alloc(size_t bytes) {
   using namespace flyx::cuda;
   host_allocs.reserve(host_allocs.size() + 1);
   host_pages.reserve(host_pages.size() + 1);
+  if (!ensure_commit_headroom(bytes)) {
+    char size[32];
+    std::snprintf(size, sizeof(size), "%.2f GB", bytes / 1e9);
+    throw OutOfHostMemory(std::string("the session's ") + size +
+                          " of page-locked host memory the GPU reads (K/V past its part, checkpoints) could not be "
+                          "committed (system commit limit reached). The machine's commit memory is short now: a later "
+                          "request tries again; a shorter context (--ctx) needs less");
+  }
   void* p = nullptr;
   const cudaError_t first = host_alloc_mapped(&p, bytes);
   if (first == cudaSuccess) {

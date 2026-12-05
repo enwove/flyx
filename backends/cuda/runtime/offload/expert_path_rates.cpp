@@ -1178,23 +1178,17 @@ void resolve_nvfp4_decode(const flyx_model_desc& d, BackendOptions* o, std::stri
 }
 
 namespace {
-// The commit this process may still charge (Windows: the commit limit less the commit charge, GlobalMemoryStatusEx's
-// ullAvailPageFile); nullopt elsewhere, where device memory is not charged to host commit.
-std::optional<uint64_t> commit_headroom() {
-#ifdef _WIN32
-  MEMORYSTATUSEX s{};
-  s.dwLength = sizeof(s);
-  if (GlobalMemoryStatusEx(&s)) return uint64_t(s.ullAvailPageFile);
-#endif
-  return std::nullopt;
-}
-
+// The commit this process may still charge: test override if set, else the shared growth-aware commit_room() reading
+// (Windows: current commit headroom plus reachable page-file growth; nullopt elsewhere, where device memory is not
+// charged to host commit).
 std::optional<uint64_t> test_or_live_commit_headroom() {
   {
     std::lock_guard lock(g_commit_headroom_override_mu);
     if (g_commit_headroom_override_set) return g_commit_headroom_override;
   }
-  return commit_headroom();
+  const uint64_t room = commit_room();
+  if (room == UINT64_MAX) return std::nullopt;
+  return room;
 }
 }  // namespace
 

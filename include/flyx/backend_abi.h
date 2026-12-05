@@ -1456,10 +1456,12 @@ typedef struct {
    * qsa_prompt_bytes: the same for a row of a prompt pass (measured on prompt passes' tiles). */
   uint64_t qsa_round_bytes, qsa_prompt_bytes;
   /* ABI 81: of host, the page-locked bytes the session would take past what the process may still pin now (Windows:
-   * WDDM's budget for the process less its usage and a reserve, interfaces::pinned_left; not a backend option's cap
-   * on the K/V's pinned part, which the split already keeps to), which no spill to pageable memory takes back (the
-   * low-bit copies its rounds stream, its checkpoints and staging).  A session of the layout cannot be made while it
-   * is nonzero.  0: it fits, or the backend caps no page-locked memory. */
+   * the smaller of WDDM's budget for the process less its usage and a reserve, and the machine's reachable commit room
+   * — current commit headroom plus each page file's room to grow within its maximum size and volume free space — less
+   * the same interfaces::pinned_left reserve, CUDA's host_pinned_budget; not a backend option's cap on the K/V's pinned
+   * part, which the split already keeps to), which no spill to pageable memory takes back (the low-bit copies its
+   * rounds stream, its checkpoints and staging).  A session of the layout cannot be made while it is nonzero.  0: it
+   * fits, or the backend caps no page-locked memory. */
   uint64_t pinned_short;
   /* ABI 83: of host, the page-locked bytes the session takes, its K/V's pinned and pageable layers split as for the
    * room the process may still pin now (the bytes pinned_short counts past that room).  A caller that knows the room
@@ -1832,9 +1834,11 @@ typedef struct flyx_backend_api {
   int (*vision_room)(flyx_plan* vision_plan, int32_t* out_patches);
   /* ABI 83: optional.  The page-locked host memory the process holds for the device, all of it, as the system counts
    * it (*usage: flyx_device_stats::process_host's figure), and the most it may hold (*cap: Windows' WDDM budget for the
-   * process less the reserve interfaces::pinned_left keeps; what flyx_seq_size::pinned_short counts a session against
-   * is *cap less *usage).  Callable before any open.  0 with both set; *cap 0: nothing caps it (pinned_short is then
-   * always 0).  NULL: nothing caps it. */
+   * process less the reserve interfaces::pinned_left keeps, and within the machine's reachable commit room — including
+   * page-file growth within maximum size and volume free space — less the same reserve, since a mapped allocation's
+   * pages are committed pages; what flyx_seq_size::pinned_short counts a session against is *cap less *usage).
+   * Callable before any open.  0 with both set; *cap 0: nothing caps it (pinned_short is then always 0).  NULL: nothing
+   * caps it. */
   int (*host_pinned)(uint64_t* usage, uint64_t* cap);
 } flyx_backend_api;
 

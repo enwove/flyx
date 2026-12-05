@@ -36,6 +36,7 @@
 #include <string>
 
 #include "backends/cuda/backend.h"
+#include "backends/cuda/runtime/commit_room.h"
 #include "core/interfaces/options.h"
 
 namespace flyx::cuda {
@@ -240,9 +241,20 @@ size_t gpu_process_memory() {
 
 uint64_t pinned_left(uint64_t budget, uint64_t usage) { return interfaces::pinned_left(budget, usage); }
 
-// Remaining page-locked (WDDM non-local) host memory budget for this device, less a safety reserve so DWM, driver
-// pools and lazy checkpoints stay inside WDDM's 50% shared-memory cap.  UINT64_MAX where no WDDM cap applies.
+namespace {
+// Reachable commit room with the same pinned_left reserve as DXGI's lend, so commit stays for pageable K/V layers,
+// lazy checkpoints and other allocations. UINT64_MAX where no host commit cap applies.
+uint64_t commit_pinned_room() {
+  const uint64_t commit = commit_room();
+  return commit == UINT64_MAX ? UINT64_MAX : pinned_left(commit, 0);
+}
+}  // namespace
+
+// Remaining page-locked host memory room for this device on Windows: the smaller of WDDM's non-local budget less this
+// process's usage and pinned_left's reserve, and the machine's reachable commit room (commit limit plus reachable
+// page-file growth, minus committed bytes) less the same reserve. UINT64_MAX where neither caps it.
 uint64_t host_pinned_budget() {
+  uint64_t room = UINT64_MAX;
 #if defined(_WIN32)
   std::lock_guard<std::mutex> lock(g_nvml_mu);
   if (!g_adapter_tried && g_has_luid) {
@@ -252,14 +264,14 @@ uint64_t host_pinned_budget() {
   DXGI_QUERY_VIDEO_MEMORY_INFO info{};
   if (g_adapter && SUCCEEDED(g_adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &info)) &&
       info.Budget > 0)
-    return pinned_left(uint64_t(info.Budget), uint64_t(info.CurrentUsage));
+    room = pinned_left(uint64_t(info.Budget), uint64_t(info.CurrentUsage));
 #endif
-  return UINT64_MAX;
+  return std::min(room, commit_pinned_room());
 }
 
 int host_pinned(uint64_t* usage, uint64_t* cap) {
   if (!usage || !cap) return -1;  // the backend's error string is not touched here (above)
-  *usage = *cap = 0;
+  uint64_t held = 0, most = UINT64_MAX;  // held: what the process pins; most: the most it may (UINT64_MAX: uncapped)
 #if defined(_WIN32)
   std::lock_guard<std::mutex> lock(g_nvml_mu);
   if (!g_adapter_tried && g_has_luid) {
@@ -269,10 +281,18 @@ int host_pinned(uint64_t* usage, uint64_t* cap) {
   DXGI_QUERY_VIDEO_MEMORY_INFO info{};
   if (g_adapter && SUCCEEDED(g_adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &info)) &&
       info.Budget > 0) {
-    *usage = uint64_t(info.CurrentUsage);
-    *cap = pinned_left(uint64_t(info.Budget), 0);  // what host_pinned_budget leaves, the usage added back
+    held = uint64_t(info.CurrentUsage);
+    most = pinned_left(uint64_t(info.Budget), 0);  // what host_pinned_budget leaves, the usage added back
   }
 #endif
+  // The commit is shared with the rest of the machine: the most this process may still pin is what it holds plus the
+  // room the system has left after pinned_left's reserve (host_pinned_budget's figures), so *cap less *usage is that
+  // room.
+  const uint64_t commit = commit_pinned_room();
+  const uint64_t bounded = held > UINT64_MAX - commit ? UINT64_MAX : held + commit;
+  most = std::min(most, bounded);
+  *usage = held;
+  *cap = most == UINT64_MAX ? 0 : most;  // 0: nothing caps it
   return 0;
 }
 

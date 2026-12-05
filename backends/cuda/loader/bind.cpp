@@ -9,6 +9,7 @@
 #include "backends/cuda/loader/draft_experts.h"
 #include "backends/cuda/loader/loader.h"
 #include "backends/cuda/loader/ple_budget.h"
+#include "backends/cuda/runtime/commit_room.h"
 #include "backends/cuda/runtime/offload/offload_plan.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/offload/mapped_experts.h"
@@ -2005,6 +2006,53 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
   m->layer_major_model_refusal = offload.layer_major_refusal;
   m->cpu_expert_arithmetic = offload.cold.pairs && cpu_path_moves_tokens(d, m->opt, offload);
   if (m->cpu_expert_arithmetic) say_cpu_path(offload.cpu_why);
+  // Pre-grow the page file once for the load's planned page-locked bytes (offload plan, host embedding, and any
+  // pinned PLE table) before the first page-locked allocation, matching the growth-inclusive budget they were planned
+  // against so WDDM does not refuse an allocation mid-load before Windows extends the page file.
+  size_t embed_pins = 0;
+  for (int i = 0; i < d.n_blocks; ++i) {
+    if (is_draft[size_t(i)] || d.blocks[i].kind != FLYX_BLOCK_EMBED) continue;
+    const int w = d.blocks[i].embed.table;
+    if (m->opt.embed != 1 || head_reads(d, w)) continue;
+    const auto* t = L.t(w);
+    if (L.packable(w)) {
+      const BlockLayout lo = blocks_layout(t->dtype);
+      const size_t per_row = size_t(t->shape[1]) / size_t(lo.values);
+      embed_pins = size_add(embed_pins,
+                            size_mul(size_mul(size_t(t->shape[0]), per_row),
+                                     size_t(lo.stride) + size_t(lo.scales) * sizeof(uint16_t)));
+    } else {
+      size_t nel = 1;
+      for (int dim = 0; dim < t->ndim; ++dim) nel = size_mul(nel, size_t(std::max<int64_t>(0, t->shape[dim])));
+      embed_pins = size_add(embed_pins, size_mul(nel, sizeof(bf16)));
+    }
+  }
+  const size_t required_pinned = size_add(offload.pinned_bytes, embed_pins);
+  size_t ple_pins = 0;
+  if (m->ple_placement == FLYX_PLE_HOST) {
+    uint64_t ple_room = ple_pinned_room(query_pinned_budget(m->opt), 0, required_pinned);
+    for (int i = 0; i < d.n_blocks; ++i) {
+      if (is_draft[size_t(i)] || d.blocks[i].kind != FLYX_BLOCK_PLE) continue;
+      const uint64_t nb = L.t(d.blocks[i].ple.table)->nbytes;
+      if (nb <= ple_room) {
+        ple_pins = size_add(ple_pins, size_t(nb));
+        if (ple_room != UINT64_MAX) ple_room -= nb;
+      }
+    }
+  }
+  const size_t planned_pinned = size_add(required_pinned, ple_pins);
+  bool ple_commit_ok = true;
+  if (planned_pinned > 0 && !ensure_commit_headroom(planned_pinned)) {
+    if (ple_pins > 0 && (required_pinned == 0 || ensure_commit_headroom(required_pinned))) {
+      ple_commit_ok = false;
+    } else {
+      char size[32];
+      std::snprintf(size, sizeof(size), "%.2f GB", double(required_pinned) / 1e9);
+      throw OutOfHostMemory(std::string("out of host memory: ") + size +
+                            " of page-locked host memory for this model could not be committed (system commit limit "
+                            "reached). Close other programs to free commit memory, or use a smaller quantization");
+    }
+  }
   const auto& streamed = offload.stream.blocks;
   if (!streamed.empty() || offload.cold.pairs || offload.direct) m->offload = std::make_unique<OffloadRuntime>();
   bool experts_reordered = false;  // mapped experts copied in the order of a profile (expert_load_order)
@@ -2196,7 +2244,7 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
     const uint64_t pinned_room = ple_pinned_room(
         query_pinned_budget(m->opt), 0, m->opt.pinned_host_mb >= 0 ? size_add(m->pinned_bytes, owed) : owed);
     int placement = m->ple_placement;
-    if (placement == FLYX_PLE_HOST && t.nbytes <= pinned_room) {
+    if (placement == FLYX_PLE_HOST && ple_commit_ok && t.nbytes <= pinned_room) {
       void* host = nullptr;
       if (cudaHostAlloc(&host, t.nbytes, cudaHostAllocMapped) == cudaSuccess) {
         m->host_allocs.push_back(host);
@@ -2535,6 +2583,7 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
                   uint64_t total_vram, flyx_load_estimate* out) try {
   if (!desc || !out) return -1;
   *out = {};
+  if (opts && opts->verbose) set_commit_room_verbose(true);
   BackendOptions bo{};
   const size_t held_pinned = open_models_pinned();
   if (estimate_options(*desc, opts, &bo, held_pinned, free_vram) != 0) return -1;

@@ -2057,6 +2057,67 @@ void explicit_pinned_cap_sessions() {
               .c_str());
 }
 
+// The page-locked room is the smaller of Windows' lend to this process (DXGI's non-local budget less this process's
+// usage and pinned_left's reserve) and the machine's reachable commit room less the same pinned_left reserve: a mapped
+// cudaHostAlloc's pages are committed pages, and WDDM charges the process's device allocations to the commit too, so a
+// machine busy with other programs can refuse a session whose room the lend alone says it has (serve's first start on a
+// PC running other builds: 6.52 GB asked, DXGI's room 7.0 GB, the driver out of memory (2)).  A commit room below what
+// a session pins is a pinned shortfall (pinned_short), which the load answers with a shorter context (plan::account;
+// budget_test's "the longest context whose session the process can pin") instead of reserving a session the driver will
+// refuse.  The CPU-path commit guard (check_cpu_path_host_commit) reads the same commit_room().
+void pinned_commit_bound() {
+  CK(cudaSetDevice(0));
+  remember_device(0);  // DXGI's lend of this device (not Windows: none)
+  BackendOptions options;
+  flyx_bmodel m(options);
+  m.hidden = 64;
+  m.vocab = 4096;
+  m.states.kv = {KvSpec{1, 2, 64}};
+  m.states.sconv = {ShortConvSpec{4, 64}};
+  const flyx_seq_layout layout{4096, INT32_MAX, FLYX_KV_READ_ALL, 0, 0, FLYX_STRATA_INHERIT};
+  // The lend alone (no commit bound): what DXGI and pinned_left's reserve leave.
+  commit_room_for_test(UINT64_MAX);
+  const uint64_t lend = host_pinned_budget();
+  const uint64_t base = lend == UINT64_MAX ? (8ull << 30) : lend;  // a machine with no DXGI cap (not Windows)
+  // Cover: (1) commit room well below lend; (2) commit room slightly above lend so pinned_left's reserve pulls it below
+  // lend (when lend is finite); (3) commit room well above lend so lend binds on Windows.
+  const uint64_t rooms[] = {base / 2, base + (256ull << 20), base + (base < (1ull << 62) ? base : 0) + (1ull << 30)};
+  for (const uint64_t forced : rooms) {
+    commit_room_for_test(forced);
+    const uint64_t room = host_pinned_budget();
+    const uint64_t expected = std::min(lend, pinned_left(forced, 0));
+    const std::string at = "a commit room of " + std::to_string(forced >> 20) + " MiB beside a lend of " +
+                           std::to_string(lend >> 20) + " MiB";
+    require(room == expected, ("the page-locked room is the smaller of the two (" + at + ")").c_str());
+    uint64_t usage = 0, cap = 0;
+    require(host_pinned(&usage, &cap) == 0 && (room == UINT64_MAX ? cap == 0 : cap >= usage && cap - usage == room),
+            ("host_pinned's cap less its usage is that room (" + at + ": " + std::to_string(cap >> 20) + " MiB, " +
+             std::to_string(usage >> 20) + " MiB held)")
+                .c_str());
+  }
+  // A session the commit room holds, and one it cannot: the shortfall the load's placement reads.
+  commit_room_for_test(16ull << 30);
+  flyx_seq_size whole{};
+  require(seq_size(&m, &layout, &whole) == 0 && whole.pinned > 0 && whole.pinned_short == 0,
+          ("16 GiB of commit holds the session (" + std::to_string(whole.pinned_short) + " bytes short)").c_str());
+  commit_room_for_test(1);
+  flyx_seq_size tight{};
+  require(seq_size(&m, &layout, &tight) == 0 && tight.pinned_short > 0,
+          ("one byte of commit leaves the session short of it (" + std::to_string(tight.pinned_short) + " bytes short)")
+              .c_str());
+  // The CPU-path commit guard reads the same commit_room() (75% rule, no pinned_left reserve).
+  BackendOptions guard_opts;
+  guard_opts.host_room = 0;
+  std::string guard_why;
+  commit_room_for_test(10ull << 30);
+  require(!check_cpu_path_host_commit(guard_opts, 4ull << 30, 4ull << 30, &guard_why) && !guard_why.empty(),
+          "CPU-path commit guard rejects 8 GiB at 10 GiB forced commit room");
+  commit_room_for_test(20ull << 30);
+  require(check_cpu_path_host_commit(guard_opts, 4ull << 30, 4ull << 30, &guard_why),
+          "CPU-path commit guard accepts 8 GiB at 20 GiB forced commit room");
+  commit_room_for_test(0);
+}
+
 void residual_query_extent() {
   RelAttnBlock a;
   a.hidden = 2304;
@@ -7219,6 +7280,11 @@ int main(int argc, char** argv) {
       std::printf("cuda_loader_test drafter-oom: ok\n");
       return 0;
     }
+    if (argc > 1 && std::string(argv[1]) == "pinned-commit") {
+      pinned_commit_bound();
+      std::printf("cuda_loader_test pinned-commit: ok\n");
+      return 0;
+    }
     if (argc > 1 && (std::string_view(argv[1]) == "stream-hc" || std::string_view(argv[1]) == "stream-indexer")) {
       qwen4_stream_estimate(std::string_view(argv[1]) == "stream-hc");
       return 0;
@@ -7296,6 +7362,7 @@ int main(int argc, char** argv) {
     refused_page_moves();
     round_planes_placement();
     explicit_pinned_cap_sessions();
+    pinned_commit_bound();
     quantized_bytes(DraftQuant::kQ8);
     quantized_bytes(DraftQuant::kNvfp4);
     packed_drafter(false);
