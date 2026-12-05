@@ -7380,7 +7380,17 @@ void tuning_resolved() {
     require(resolve_tuning(&named, &why) && named.kernels.tuning == o.kernels.tuning &&
                 named.kernels.tuning_arch == 0,
             "a table the options name is not run as an architecture's");
+    require(own_table(named.kernels) == o.kernels.tuning, "own_table: a table the options name");
   }
+  // own_table: what a launch asks a table's own rules by.
+  KernelOptions k;
+  require(own_table(k) == -1 && own_table(none.kernels) == -1 &&
+              own_table(o.kernels) == (arch_cc ? -1 : o.kernels.tuning),
+          "own_table: none without a table, this device's table only where the table names it");
+  k.tuning = 3, k.tuning_arch = 0;
+  require(own_table(k) == 3, "own_table: the GPU's own table");
+  k.tuning_arch = 120;
+  require(own_table(k) == -1, "own_table: none where the GPU runs the table as its architecture's");
 }
 }  // namespace
 

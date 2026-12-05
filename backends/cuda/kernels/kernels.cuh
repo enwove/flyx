@@ -668,6 +668,10 @@ int gemm_tuning_auto(const char* device_name, int device_cc, int code_cc, int* a
 // table by architecture which one: "(this architecture's: sm_120)" on a device of that architecture, "(the loaded
 // code's architecture's: sm_80)" on another.
 std::string gemm_tuning_label(int tuning, int arch_cc, int device_cc);
+// The table whose own rules a launch's GPU takes (one GPU's measurements, which no table inherits and which a launch
+// reads by the table): its tuning table, or -1, none, where the GPU runs that table as an architecture's
+// (KernelOptions::tuning_arch).
+inline int own_table(const KernelOptions& o) { return o.tuning_arch ? -1 : o.tuning; }
 // The configuration index a GEMM gets (fmt 0 = bf16, 1 = nvfp4, 2 = w12; 17..64 rows on k_gemm_skinny_mt, a
 // kMtConfigs index: 3 = a round's, 4 = a drafting pass's) with a tuning table.
 int gemm_config(int tuning, int fmt, int N, int K, int rows);
