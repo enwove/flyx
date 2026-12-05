@@ -10364,7 +10364,7 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
     const bool init_ok = failed.init(&init_err);
     check(!init_ok && init_err.find("seq_new:") != std::string::npos &&
               init_err.find("simulated late VMM fallback OOM") != std::string::npos &&
-              init_err.find("smaller quantization") != std::string::npos,
+              init_err.find("restart flyx") != std::string::npos,
           "late seq_new_in OOM refuses cleanly with actionable advice: " + init_err);
     check(g_seq_new_calls == 1 && e.options().max_ctx == 8192 && e.budget().device_reserve == (256ull << 20) &&
               e.session_bytes() == expected_session && e.ledger().used() == expected_fixed,

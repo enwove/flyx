@@ -3,6 +3,7 @@
 
 #include <algorithm>
 
+#include "core/os/log.h"
 #include "core/os/os.h"
 #include "core/vision/media_span.h"
 
@@ -56,8 +57,22 @@ bool Session::init(const plan::SessionPlan& requested, std::string* err, InitFai
     const std::string seq_err = detail && *detail ? detail : "backend allocation failed";
     if (rc == FLYX_ERR_OOM) {
       if (failure) *failure = InitFailure::kBackendOom;
-      return refused("seq_new: " + seq_err + ". " +
-                     plan::oom_fix_advice(plan::closable(e_->budget().held), std::string_view(e_->drafter()) != "none"));
+      // Which memory the device was short of when it refused: the process's page-locked memory beside its cap (at the
+      // cap, the process's own pins fill it), and the device's free memory beside its floor (Windows' budget for the
+      // process among it).
+      uint64_t pinned = 0, cap = 0;
+      const std::string pins = e_->host_pinned(&pinned, &cap)
+                                   ? gb(pinned) + " held of " + (cap ? gb(cap) : std::string("no cap"))
+                                   : std::string("not known");
+      flyx_memory_info mi{};
+      const std::string device =
+          e_->api()->memory && e_->api()->memory(e_->bmodel(), &mi) == 0 && mi.total
+              ? gb(mi.free) + " free of " + gb(mi.total) + ", " + gb(mi.process) + " this process's, floor " +
+                    gb(mi.reserve_floor)
+              : std::string("not known");
+      log::warn("flyx: a session refused for memory (%s): page-locked host memory %s; GPU %s", seq_err.c_str(),
+                pins.c_str(), device.c_str());
+      return refused("seq_new: " + seq_err + ". " + kRefusedAdvice);
     }
     return refused("seq_new: " + seq_err);
   }

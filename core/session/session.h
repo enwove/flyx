@@ -37,6 +37,11 @@ class Session {
   ~Session();
   bool init(std::string* err) { return init(e_->full_session(), err); }
   enum class InitFailure { kError, kBudget, kBackendOom };
+  // A request's advice where the backend refused a session the admission had room for (kBackendOom): closing other
+  // programs gives memory they hold back, and where it does not (Windows kept refusing the process after the other
+  // program had freed its memory), only a restart did.
+  static constexpr const char* kRefusedAdvice =
+      "If this keeps happening after other programs close, restart flyx (with a shorter --ctx if it happens again).";
   bool init(const plan::SessionPlan& plan, std::string* err, InitFailure* failure = nullptr);
   int capacity() const { return plan_.layout.max_ctx; }
   // The rows a prefill pass of this session takes at most: the engine's passes, no wider than its sequence was made

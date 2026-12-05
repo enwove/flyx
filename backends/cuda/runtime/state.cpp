@@ -2896,8 +2896,10 @@ void seq_free(flyx_seq* s) {
   if (s && s->m && !s->dry && s->st && !s->qsa_layers.empty()) {
     try {
       s->qsa_collect();
-    } catch (const std::exception&) {
+    } catch (const std::exception& e) {
       (void)cudaGetLastError();  // the session's last reuse counts are not added
+      if (s->m->verbose)
+        std::fprintf(stderr, "flyx-cuda: a session freed without its QSA caches' last reuse counts (%s)\n", e.what());
     }
   }
   if (s && s->m && (s->m->opt.qsa_stats || s->m->opt.qsa_trace > 0) && !s->dry && s->st && !s->qsa_layers.empty()) {
