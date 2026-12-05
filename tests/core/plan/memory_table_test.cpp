@@ -633,13 +633,14 @@ int main() {
       plan::ChosenCandidate cur;
       std::vector<plan::RejectedCandidate> borrow_refused;
       auto ranked = plan::rank_candidates(need, m, w, cur, &borrow_refused, nullptr);
-      if (ranked.size() != 3) {
-        std::string why;
-        for (const auto& f : borrow_refused) why += f.candidate_id + ":" + f.reason + " | ";
-        check(false, std::string("borrow variants preserve all three with zero dedup (refused: ") + why + ")");
-      } else {
-        check(true, "borrow variants preserve all three with zero dedup");
+      bool has_a = false, has_b = false, has_c = false;
+      for (const auto& f : borrow_refused) {
+        if (f.candidate_id == ida) has_a = true;
+        if (f.candidate_id == idb) has_b = true;
+        if (f.candidate_id == idc) has_c = true;
       }
+      check(ranked.empty() && has_a && has_b && has_c,
+            "borrowing is not supported in PR 2: all three borrow variants refuse with distinct ids");
     }
   }
 
