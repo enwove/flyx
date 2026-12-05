@@ -911,6 +911,12 @@ if(TARGET flyx-cuda)
   add_test(NAME cuda_ops COMMAND cuda_op_test)
   add_dependencies(inkling2_test flyx-cuda)
   flyx_register_test(inkling2_cuda inkling2_test ${CMAKE_BINARY_DIR}/inkling2_assets/cuda cuda)
+  # The shared prefill buffers resized in place give the device its memory back, measured by the device's free
+  # memory, the whole GPU's: a process of its own that runs alone (RUN_SERIAL), not beside the other GPU tests.
+  flyx_register_test(inkling2_cuda_device_memory inkling2_test ${CMAKE_BINARY_DIR}/inkling2_assets/cuda_device_memory
+                     cuda --device-memory)
+  set_tests_properties(inkling2_cuda_device_memory PROPERTIES RUN_SERIAL TRUE)
+  set_property(TEST inkling2_cuda_device_memory APPEND PROPERTY LABELS gpu_serial)
 
   add_test(NAME scheduler_cuda COMMAND scheduler_test ${ASSETS}/tiny.flyx cuda)
   set_tests_properties(scheduler_cuda PROPERTIES FIXTURES_REQUIRED assets)
@@ -1065,7 +1071,7 @@ if(TARGET flyx-cuda)
   set_property(TEST gguf_cuda_unfused gguf_cuda_pdl gguf_cuda_no_pdl APPEND PROPERTY LABELS golden)
   set_property(TEST tree_bench_context APPEND PROPERTY LABELS tools)
   set_property(TEST cuda_ops golden_cuda_pdl golden_cuda_qwen3 golden_cuda_qwen3_unfused golden_cuda_llama
-                    golden_cuda_llama_nvfp4 golden_cuda_quant_q4_k inkling2_cuda cuda_loader elastic_load_cuda vision
-                    residual_decision cuda_cpu_profile_identity APPEND PROPERTY LABELS smoke)
+                    golden_cuda_llama_nvfp4 golden_cuda_quant_q4_k inkling2_cuda inkling2_cuda_device_memory cuda_loader
+                    elastic_load_cuda vision residual_decision cuda_cpu_profile_identity APPEND PROPERTY LABELS smoke)
 endif()
 flyx_finish_test_labels()
