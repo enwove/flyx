@@ -1457,7 +1457,14 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     if (m->opt.ddr_probe || (m->opt.expert_hybrid && m->opt.expert_hybrid_share == -3))
       m->ddr = machine_ddr_envelope(m->opt, m->verbose);
     t[1] = load_clock();
-    bind(m.get(), *desc, &load_times);
+    {
+      struct Reads {  // the core's, for bind's copies only
+        flyx_bmodel* m;
+        ~Reads() { m->file_reads = nullptr; }
+      } reads{m.get()};
+      m->file_reads = opts ? opts->file_reads : nullptr;
+      bind(m.get(), *desc, &load_times);
+    }
     t[2] = load_clock();
     if (m->verbose)  // the bf16 residual (residual16): a stack of W4A4 residual adds and no adapters
       std::fprintf(stderr, "flyx-cuda: prefill passes of more than 16 rows keep the residual in %s\n",
@@ -1549,9 +1556,9 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     const auto& L = load_times;
     std::fprintf(stderr,
                  "flyx-cuda: load %.2f s: the GPU's context %.2f s; weights %.2f s (GGML blocks: %.2f GB read and laid "
-                 "out in %.2f s, waits for their copies %.2f s); drafting copies %.2f s; round buffers %.2f s; "
-                 "head copies %.2f s\n",
-                 t[5] - t[0], t[1] - t[0], t[2] - t[1], L.file_bytes / 1e9, L.pack_s, L.copy_s, t[3] - t[2],
+                 "out in %.2f s, waits for their copies %.2f s, for the core's reads of the file %.2f s); drafting "
+                 "copies %.2f s; round buffers %.2f s; head copies %.2f s\n",
+                 t[5] - t[0], t[1] - t[0], t[2] - t[1], L.file_bytes / 1e9, L.pack_s, L.copy_s, L.read_s, t[3] - t[2],
                  t[4] - t[3], t[5] - t[4]);
   }
   note_open_model(m.get(), true);

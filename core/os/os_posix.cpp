@@ -225,6 +225,34 @@ bool DirectFile::read_pages_batch(const PageRead* reqs, size_t count, std::strin
   return true;
 }
 
+struct DirectRead::State {
+  bool begun = false;  // begin_read read the pages, and no end_read yet
+};
+
+DirectRead::DirectRead() : s_(std::make_unique<State>()) {}
+DirectRead::~DirectRead() = default;
+bool DirectRead::pending() const { return s_->begun; }
+
+bool DirectFile::begin_read(uint64_t aligned_offset, void* aligned_buf, size_t aligned_bytes, DirectRead* r,
+                            std::string* err) const {
+  if (!r || r->pending()) {
+    set_err(err, path_ + ": a read already in flight");
+    return false;
+  }
+  // Read here and now: a read that fails is refused as begin_read's own (nothing in flight).
+  r->s_->begun = read_pages(aligned_offset, aligned_buf, aligned_bytes, nullptr, err);
+  return r->s_->begun;
+}
+
+bool DirectFile::end_read(DirectRead* r, std::string* err) const {
+  if (!r || !r->pending()) {
+    set_err(err, path_ + ": no read in flight");
+    return false;
+  }
+  r->s_->begun = false;
+  return true;
+}
+
 bool DirectFile::read_at(uint64_t offset, void* dst, size_t bytes, std::string* err) const {
   if (fd_ < 0) {
     set_err(err, path_ + ": direct file not open");
@@ -374,6 +402,26 @@ const DirectFile* MappedFile::ensure_direct() const {
     if (df->open(path_, nullptr) && df->same_file(fd_)) direct_ = std::move(df);
   });
   return direct_.get();
+}
+
+std::unique_ptr<DirectFile> MappedFile::open_unbuffered() const {
+  if (path_.empty() || fd_ < 0) return nullptr;
+  auto df = std::make_unique<DirectFile>();
+  if (!df->open(path_, nullptr, DirectFile::kUnbuffered) || !df->is_direct() || !df->same_file(fd_)) return nullptr;
+  return df;
+}
+
+double MappedFile::cached_page_read_ms(uint64_t offset) const {
+  if (offset >= size_ || fd_ < 0) return -1;
+  const size_t page = DirectFile::kDefaultAlignment;
+  thread_local ThreadBounce bounce;
+  uint8_t* buf = bounce.ensure(page, page);
+  if (!buf) return -1;
+  const uint64_t at = offset / page * page;
+  std::string err;
+  const double t0 = now_ms();
+  const bool ok = read_exact(fd_, at, buf, size_t(std::min<uint64_t>(page, size_ - at)), &err);  // fd_ reads cached
+  return ok ? now_ms() - t0 : -1;
 }
 
 bool MappedFile::read_direct(uint64_t offset, void* data, size_t n) const {
@@ -658,6 +706,8 @@ double system_cpu_seconds() {
 }
 
 void release_working_set() {}
+
+bool load_reads_unbuffered() { return false; }
 
 int process_id() { return static_cast<int>(getpid()); }
 

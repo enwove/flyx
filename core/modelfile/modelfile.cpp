@@ -151,6 +151,14 @@ std::vector<std::string> ModelFile::own_paths() const {
   return out;
 }
 
+std::vector<const os::MappedFile*> ModelFile::mapped_files() const {
+  std::vector<const os::MappedFile*> out;
+  for (const auto& m : maps_) out.push_back(m.get());
+  for (const auto& c : companions_)
+    for (const auto& m : c->maps) out.push_back(m.get());
+  return out;
+}
+
 uint64_t ModelFile::bytes() const {
   uint64_t n = 0;
   for (const auto& m : maps_) n += m->size();

@@ -4,11 +4,13 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -3361,18 +3363,116 @@ void test_default_expert_prior(const std::string& dir) {
   check(moe_blocks > 0 && all_null, "synthetic tiny qwen4exp leaves flyx_moe_block::expert_prior NULL");
 }
 
+// The core's reads of the file at load (EngineOptions::load_reads = 1, as FLYX_LOAD_READS=on: every range from the
+// disk) on MoE experts, where expert_ahead queues expert_mat's chunks before pass 1 and expert_mat takes them: the
+// separately stored GGML-block experts of qwen4exp_wide at full residency and on the mapped path (planes of a 2 MiB
+// page and more: no CPU path, so no host-commit guard), and qwen4exp_nvfp4's NVFP4 experts at full residency.  Every
+// expert tensor's bytes come from the core's reads and no byte is read twice (a chunk queued ahead and then asked
+// otherwise is read again), with the mapping's tokens.  Where the model file does not open unbuffered: skipped.
+void test_load_reads(const std::string& dir) {
+  std::vector<int32_t> prompt;
+  for (int i = 0; i < 45; ++i) prompt.push_back((i * 37 + 11) % 250);
+  const auto greedy = make_text_req(prompt, 24, false);
+  struct Case {
+    std::string file, options;
+    bool mapped;  // the split leaves experts on mapped host pages
+  };
+  const std::vector<Case> cases = {{"qwen4exp_wide", "", false},
+                                   {"qwen4exp_wide", ",gpu_experts=8", true},
+                                   {"qwen4exp_wide", ",gpu_experts=0", true},
+                                   {"qwen4exp_nvfp4", "", false}};
+  std::string want_file;
+  std::vector<int32_t> want;
+  for (const Case& c : cases) {
+    const std::string path = dir + "/" + c.file + ".gguf";
+    {
+      os::MappedFile f;
+      std::string err;
+      require(f.open(path, &err), c.file + " maps: " + err);
+      if (!f.open_unbuffered()) {
+        std::printf("  --   load reads: %s does not open unbuffered here\n", path.c_str());
+        continue;
+      }
+    }
+    auto load = [&](Engine& e, int reads) {
+      EngineOptions opt;
+      opt.backend = "cuda";
+      opt.backend_options = "head_cert=0,expert_profile=0" + c.options;
+      opt.prefill_chunk = 32;
+      opt.max_ctx = 128;
+      opt.load_reads = reads;
+      load_or_throw(e, path, opt, c.file + c.options + (reads > 0 ? ", the core's reads" : ", the mapping"));
+    };
+    if (want_file != c.file) {  // the mapping's tokens at full residency
+      Engine plain;
+      load(plain, -1);
+      check(!plain.load_reads().offered, c.file + ": load_reads=-1 reads the mapping");
+      want = fresh_generate(plain, greedy);
+      want_file = c.file;
+    }
+    Engine e;
+    load(e, 1);
+    const std::string what = c.file + (c.options.empty() ? " at full residency" : c.options);
+    if (c.mapped) {
+      flyx_open_options oo{};
+      const std::string all = "head_cert=0,expert_profile=0" + c.options;
+      oo.options = all.c_str();
+      flyx_load_estimate est{};
+      require(e.api()->estimate_load && e.api()->estimate_load(&e.model().desc(), &oo, 8ull << 30, 16ull << 30,
+                                                               &est) == 0,
+              "estimate_load (" + what + ")");
+      check(est.experts_per_layer > 0 && !est.cpu_experts, what + ": mapped pages, not the CPU path");
+    }
+    const LoadReads::Record& rec = e.load_reads();
+    const flyx_model_desc& d = e.model().desc();
+    std::set<int> experts;
+    for (int i = 0; i < d.n_blocks; ++i) {
+      if (d.blocks[i].kind != FLYX_BLOCK_MOE) continue;
+      const flyx_moe_block& m = d.blocks[i].moe;
+      for (const int w : {m.gate, m.up, m.down, m.gate_up})
+        if (w >= 0 && w < d.n_weights && d.weights[w].t) experts.insert(w);
+    }
+    uint64_t bytes = 0, read = 0;
+    for (const int w : experts) {
+      const flyx_tensor_view* v = d.weights[w].t;
+      bytes += uint64_t(v->nbytes);
+      read += rec.served_within(v->data, uint64_t(v->nbytes));
+    }
+    const LoadReads::Report& r = rec.report;
+    check(rec.offered && r.reads > 0 && r.failed == 0,
+          what + ": the core read " + std::to_string(r.reads) + " ranges, " + std::to_string(r.read_bytes) + " bytes (" +
+              std::to_string(r.failed) + " failed, " + std::to_string(r.declined) + " declined)");
+    check(!experts.empty() && read == bytes, what + ": every byte of its " + std::to_string(experts.size()) +
+                                                 " expert tensors from the core's reads (" + std::to_string(read) +
+                                                 " of " + std::to_string(bytes) + ")");
+    check(r.repeated == 0, what + ": no byte read twice (" + std::to_string(r.repeated_bytes) + " bytes in " +
+                               std::to_string(r.repeated) + " reads)");
+    // A range queued ahead that no copy takes (the two of expert_ahead and expert_mat disagreeing) is given back
+    // unwaited: a get of another range misses it, whatever the reader got to by then.
+    check(r.untaken == 0, what + ": every range begun was taken (" + std::to_string(r.untaken) + " ranges, " +
+                              std::to_string(r.untaken_bytes) + " bytes, never taken)");
+    check(fresh_generate(e, greedy) == want, what + ": the mapping's greedy tokens");
+  }
+}
+
 }  // namespace
 int main(int argc, char** argv) {
   if (argc < 2 || argc > 4) return 2;
   const std::string backend = argc >= 3 ? argv[2] : "cpu_ref";
   const bool qsa_only = argc == 4 && std::string(argv[3]) == "qsa-layout";
-  if (argc == 4 && std::string(argv[3]) != "unfused" && !qsa_only) return 2;
+  const bool reads_only = argc == 4 && std::string(argv[3]) == "load-reads";
+  if (argc == 4 && std::string(argv[3]) != "unfused" && !qsa_only && !reads_only) return 2;
   const bool fused = argc < 4;
   try {
     const std::string dir = argv[1];
     if (qsa_only) {
       test_qsa_layout_and_lag(dir, true);
       return flyx::test::finish("qsa-layout");
+    }
+    if (reads_only) {
+      if (backend != "cuda") return 2;
+      test_load_reads(dir);
+      return flyx::test::finish("qwen4exp load reads");
     }
     if (backend == "cpu_ref") test_default_expert_prior(dir);
     fixture(dir + "/qwen4exp_coder", false, backend, fused);

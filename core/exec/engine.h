@@ -17,6 +17,7 @@
 #include "core/exec/telemetry.h"
 #include "core/grammar/grammar.h"
 #include "core/interfaces/model.h"
+#include "core/modelfile/load_reads.h"
 #include "core/modelfile/modelfile.h"
 #include "core/plan/budget.h"
 #include "core/plan/joint_fit.h"
@@ -201,6 +202,10 @@ struct EngineOptions {
   std::string plan_calibration;  // a per-machine calibration file (core/plan/chooser.h); "" none
   // Prompt passes widen into the room the load leaves for the CPU cold-expert path too, not only mapped experts.
   bool wide_prefill_cpu = false;
+  // FLYX_LOAD_READS: the core reads the model file for the backend's open past the file cache (LoadReads) where the
+  // system says that pays and the file cache would not keep the file (0), never (-1), or on every load with every
+  // range from the disk, none tested for the file cache (1: to measure the reads, and for tests).
+  int load_reads = 0;
   // Optional authorization predicate evaluated BEFORE opening or inspecting derived files (split GGUF shards,
   // PEFT adapter files, drafter directory configs/safetensors). Empty: unrestricted.
   PathAllowFn allow_path;
@@ -463,6 +468,9 @@ class Engine {
   // The host memory the open's split put the model in (the estimate's offloaded weights, pinned and pageable, a PLE
   // table kept there included), and what a switch to another model gives back with the sessions' host leases.
   uint64_t host_weight_bytes() const { return host_weight_bytes_; }
+  // The core's reads of the model file at the last backend open (LoadReads; offered false where it read none): the
+  // `*_load_reads` tests check that the backend took its weights from them (Record::served), each byte read once.
+  const LoadReads::Record& load_reads() const { return load_reads_; }
   uint64_t host_pageable_room() const {
     std::lock_guard lock(session_mu_);
     return host_pageable_budget_;
@@ -951,6 +959,7 @@ class Engine {
   std::atomic<int> session_allocations_{0};
   std::atomic<uint64_t> host_mapped_{0};
   uint64_t host_weight_bytes_ = 0;  // host_weight_bytes()
+  LoadReads::Record load_reads_;    // load_reads()
   std::unique_ptr<PlanShadow> plan_shadow_;
   mutable std::mutex host_keep_mu_;
   plan::HostKeepProfile host_keep_profile_;

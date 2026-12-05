@@ -71,6 +71,8 @@ class ModelFile {
   std::vector<std::string> mapped_paths() const;
   // The files mapped for this file alone (a split GGUF's shards and the extra ones given with it), as opened.
   std::vector<std::string> own_paths() const;
+  // The mappings of this file and its companions, as mapped_paths() names them.
+  std::vector<const os::MappedFile*> mapped_files() const;
   // Reads this file and then its companions from disk, front to back a piece at a time (os::MappedFile::read_ahead),
   // until done or `stop`: on a thread of its own while a backend reads the weights.
   void read_ahead(const std::atomic<bool>& stop) const;
