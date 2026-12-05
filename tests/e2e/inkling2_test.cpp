@@ -5572,16 +5572,16 @@ int main(int argc, char** argv) {
         // a rewind (test_fused_rounds); 150 tokens, plain and drafted by DSpark, greedy and sampled, token for token
         // with the generic layers; rounds of several sequences against each sequence alone.
         {
-          const std::string far = "attn_round_far=1";
+          const std::string far_opt = "attn_round_far=1";
           const std::vector<int32_t> past = seeded_prompt(56, 11, 7);
-          test_fused_rounds(heads_gguf, what + ", far tiles", past, 1e-6, kCpuKlBf16Trunk, far + ",", false, false, 64);
-          auto far_plain = load_engine(heads_gguf.string(), "cuda", {.backend_opts = far});
-          auto far_generic = load_engine(heads_gguf.string(), "cuda", {.backend_opts = far + ",fusion=0"});
+          test_fused_rounds(heads_gguf, what + ", far tiles", past, 1e-6, kCpuKlBf16Trunk, far_opt + ",", false, false, 64);
+          auto far_plain = load_engine(heads_gguf.string(), "cuda", {.backend_opts = far_opt});
+          auto far_generic = load_engine(heads_gguf.string(), "cuda", {.backend_opts = far_opt + ",fusion=0"});
           auto far_drafted = load_engine(heads_gguf.string(), "cuda",
                                          {.speculative = true,
                                           .drafter = "dspark",
                                           .drafter_files = {heads_dspark.string()},
-                                          .backend_opts = far});
+                                          .backend_opts = far_opt});
           for (bool sampled : {false, true}) {
             const auto want = fresh_gen(*far_generic, prompt, 150, sampled);
             const std::string how = sampled ? " (sampled)" : " (greedy)";
@@ -5591,23 +5591,23 @@ int main(int argc, char** argv) {
                   what + ", far tiles: DSpark's rounds == plain decoding" + how);
           }
           // An FP8 cache's far tiles (its keys and values rounded to binary16 a tile at a time).
-          auto far_fp8 = load_engine(heads_gguf.string(), "cuda", {.kv = FLYX_KV_FP8, .backend_opts = far});
+          auto far_fp8 = load_engine(heads_gguf.string(), "cuda", {.kv = FLYX_KV_FP8, .backend_opts = far_opt});
           auto far_fp8_generic =
-              load_engine(heads_gguf.string(), "cuda", {.kv = FLYX_KV_FP8, .backend_opts = far + ",fusion=0"});
+              load_engine(heads_gguf.string(), "cuda", {.kv = FLYX_KV_FP8, .backend_opts = far_opt + ",fusion=0"});
           auto far_fp8_drafted = load_engine(heads_gguf.string(), "cuda",
                                              {.speculative = true,
                                               .kv = FLYX_KV_FP8,
                                               .drafter = "dspark",
                                               .drafter_files = {heads_dspark.string()},
-                                              .backend_opts = far});
+                                              .backend_opts = far_opt});
           const auto want_fp8 = fresh_gen(*far_fp8_generic, prompt, 150, false);
           check(want_fp8.size() == 150 && same_tokens(fresh_gen(*far_fp8, prompt, 150, false), want_fp8) &&
                     same_tokens(fresh_gen(*far_fp8_drafted, prompt, 150, false), want_fp8),
                 what + ", far tiles, FP8 K/V: 150 tokens, the fused layers == the generic layers == DSpark's rounds");
-          test_shared_rounds(dir, heads_gguf.string(), heads_dspark.string(), far);
+          test_shared_rounds(dir, heads_gguf.string(), heads_dspark.string(), far_opt);
           // Without the GPU's tuning table (tuning=defaults: programmatic dependent launches off, as on a GPU whose
           // table does not turn them on): the float32 kernel after the far kernel.
-          const std::string plain_table = far + ",tuning=defaults";
+          const std::string plain_table = far_opt + ",tuning=defaults";
           test_fused_rounds(heads_gguf, what + ", far tiles, no GPU table", past, 1e-6, kCpuKlBf16Trunk,
                             plain_table + ",", false, false, 64);
           auto untabled = load_engine(heads_gguf.string(), "cuda", {.backend_opts = plain_table + ",fusion=0"});
@@ -5622,7 +5622,7 @@ int main(int argc, char** argv) {
                 what + ", far tiles, no GPU table: DSpark's rounds == the generic layers' plain decoding");
           // A wide lookup round's rows (17 to 64 of one sequence, which the far kernel takes 16 at a time), with far
           // tiles from the first and without the far kernel.
-          test_wide_round_rows(heads_gguf, what + ", far tiles", past, far);
+          test_wide_round_rows(heads_gguf, what + ", far tiles", past, far_opt);
           test_wide_round_rows(heads_gguf, what + ", no far tiles", past, "attn_round_far=0");
         }
         // The same head shape on the layout of ggml-org's Inkling-2-Mini NVFP4 file (every dense projection, sink and
@@ -5639,12 +5639,12 @@ int main(int argc, char** argv) {
           write_tiny_inkling2(q8_gguf, packed, true, 2008);
           write_tiny_dspark(q8_dspark, heads, true, 4005);
           const std::string q8x = "moe_nvfp4_rounds=q8,moe_situ=exact,expert_cpu_order=gpu,";
-          const std::string far = "attn_round_far=1";
+          const std::string far_opt = "attn_round_far=1";
           const std::vector<int32_t> past = seeded_prompt(56, 11, 7);
           const std::string q8_what = what + ", Q8_0 projections";
           test_fused_rounds(q8_gguf, q8_what, prompt, 0, 0, q8x, true);
-          test_fused_rounds(q8_gguf, q8_what + ", far tiles", past, 0, 0, q8x + far + ",", true, true, 64);
-          for (const std::string opts : {std::string(), far}) {
+          test_fused_rounds(q8_gguf, q8_what + ", far tiles", past, 0, 0, q8x + far_opt + ",", true, true, 64);
+          for (const std::string opts : {std::string(), far_opt}) {
             const std::string how = opts.empty() ? "" : ", far tiles";
             auto generic = load_engine(q8_gguf.string(), "cuda",
                                        {.backend_opts = opts.empty() ? "fusion=0" : opts + ",fusion=0"});
@@ -5662,7 +5662,7 @@ int main(int argc, char** argv) {
                         (sampled ? " (sampled)" : " (greedy)"));
             }
           }
-          test_wide_round_rows(q8_gguf, q8_what + ", far tiles", past, far);
+          test_wide_round_rows(q8_gguf, q8_what + ", far tiles", past, far_opt);
         }
         // Its prompt passes (the kernels of this head shape through the layers), on this file and on one with its
         // heads whose every dense projection is Q8_0 beside NVFP4 and Q8_0 experts: over FP8 caches that file's

@@ -243,7 +243,7 @@ struct Bench {
 
 struct Form {
   std::string name;
-  int lean, ctas, far;
+  int lean, ctas, far_least;
 };
 
 // A round of `seqs` sequences: one launch of each kernel a visit for the rows of them all.
@@ -323,7 +323,7 @@ void relround_seqs(int ctx, int flush_mb, int reps, const std::vector<Form>& for
           for (const Form& f : forms) {
             g_bench_opts.attn_round_lean = f.lean != 0;
             g_bench_opts.attn_round_ctas = f.ctas;
-            if (f.far >= 0) g_bench_opts.attn_round_far = f.far;
+            if (f.far_least >= 0) g_bench_opts.attn_round_far = f.far_least;
             const double us = attn_us();
             std::printf(" %9.2f%c", us, b.outputs_seqs(tables[0], dev[0], kind.window) == want ? '=' : '!');
             g_bench_opts = as_set;
@@ -349,8 +349,8 @@ void bench_relround(int argc, char** argv) {
     const char* end = c;
     while (*end && *end != ',') ++end;
     f.name.assign(c, end);
-    f.far = -1;
-    if (std::sscanf(f.name.c_str(), "L%dC%dF%d", &f.lean, &f.ctas, &f.far) < 2 || f.lean < 0 || f.lean > 1 ||
+    f.far_least = -1;
+    if (std::sscanf(f.name.c_str(), "L%dC%dF%d", &f.lean, &f.ctas, &f.far_least) < 2 || f.lean < 0 || f.lean > 1 ||
         f.ctas < 0) {
       std::printf("relround: a form is L<0|1>C<blocks> or L<0|1>C<blocks>F<tiles>, not %s\n", f.name.c_str());
       return;
@@ -416,7 +416,7 @@ void bench_relround(int argc, char** argv) {
           for (const Form& f : forms) {
             g_bench_opts.attn_round_lean = f.lean != 0;
             g_bench_opts.attn_round_ctas = f.ctas;
-            if (f.far >= 0) g_bench_opts.attn_round_far = f.far;
+            if (f.far_least >= 0) g_bench_opts.attn_round_far = f.far_least;
             const double us = per_visit(b.graph_us([&] {
               for (const Visit& v : visits) b.flush_bytes(), b.attend(v, kind.window, rows);
             }, n));

@@ -2073,12 +2073,12 @@ void test_inkling2_rel_attn() {
       if (c.hd == 128 && c.nh == 3 * c.nkv && c.window == 0) {
         const size_t state_n = size_t(c.rows) * c.nh * kFlashStateFloats(c.hd);
         float* d_fs = dev<float>(state_n);
-        RelWindow far;
-        far.far_state = d_fs;
+        RelWindow lent;
+        lent.far_state = d_fs;
         auto with_far = [&](const char* what) {
           CK(cudaMemset(d_fs, 0xFF, state_n * sizeof(float)));
           rel_attention(d_qout, d_rout, kv, d_rb, d_sink, c.nh, d_gate, q_dim, c.nh, c.nkv, c.hd, c.d_rel,
-                        c.rel_extent, c.window, c.rows, P, d_os, q_dim, d_part, splits, Ls, 0, far);
+                        c.rel_extent, c.window, c.rows, P, d_os, q_dim, d_part, splits, Ls, 0, lent);
           expect_bits(std::string("rel_attn ") + what + " == generic " + c.name, down(d_os, size_t(c.rows) * q_dim),
                       got_o);
         };
@@ -2106,7 +2106,7 @@ void test_inkling2_rel_attn() {
             const int count = start == 0 ? far_cut : c.rows - far_cut;
             rel_attention(d_qout + start * q_dim, d_rout + start * c.nh * c.d_rel, kv, d_rb, d_sink + start * c.nh,
                           c.nh, d_gate + start * q_dim, q_dim, c.nh, c.nkv, c.hd, c.d_rel, c.rel_extent, c.window,
-                          count, P, d_os + start * q_dim, q_dim, d_part, splits, Ls, start, far);
+                          count, P, d_os + start * q_dim, q_dim, d_part, splits, Ls, start, lent);
           }
           expect_bits(std::string("rel_attn attn_far_tiles cut vs whole ") + c.name, down(d_os, got_o.size()), got_o);
         }
@@ -2138,8 +2138,8 @@ void test_inkling2_rel_attn() {
         staged.attn_rb_stage = staged.attn_kv_prefetch = staged.attn_full_tiles = staged.attn_far_tiles = true;
         staged.attn_gqa_block = 1;
         float* d_fs = dev<float>(size_t(c.rows) * c.nh * kFlashStateFloats(c.hd));
-        RelWindow far;  // the far kernel too, where the case has its tiles
-        far.far_state = d_fs;
+        RelWindow lent;  // the far kernel too, where the case has its tiles
+        lent.far_state = d_fs;
         KernelOptions wide = staged;  // the wide kernel (three query heads a KV head: else the group's options)
         wide.attn_gqa_block = 2;
         Launch Lw = TL;
@@ -2150,9 +2150,9 @@ void test_inkling2_rel_attn() {
           const char* what;
         } q8_runs[] = {{&TL, nullptr, "no options"},
                        {&Ls, nullptr, "every attention option"},
-                       {&Ls, &far, "every attention option, far state lent"},
+                       {&Ls, &lent, "every attention option, far state lent"},
                        {&Lw, nullptr, "attn_gqa_block=2"},
-                       {&Lw, &far, "attn_gqa_block=2, far state lent"}};
+                       {&Lw, &lent, "attn_gqa_block=2, far state lent"}};
         for (const auto& run : q8_runs) {
           CK(cudaMemset(TL.scratch->q8, 0x55, n));
           CK(cudaMemset(TL.scratch->q8_scale, 0xFF, n / 32 * 4));
@@ -7780,10 +7780,10 @@ void seqs_expect(const std::string& what, bool same) {
 
 // One launch of each kernel for the sequences of `specs` against a launch a sequence (the launch's options o;
 // counters: with the scratch whose counters the round kernel's last block reduces by, else its reducer kernel).
-// far: option attn_round_far (-1: its default); pdl: programmatic dependent launches, with which the float32 round
+// far_least: option attn_round_far (-1: its default); pdl: programmatic dependent launches, with which the float32 round
 // kernel starts abreast of the far kernel.
 void rel_seqs_case(const RelSeqsShape& c, bool fp8, bool fused_sc, bool counters, const std::vector<RelSeqSpec>& specs,
-                   const std::string& sets, int far = -1, bool pdl = true) {
+                   const std::string& sets, int far_least = -1, bool pdl = true) {
   const int nh = c.nh, nkv = c.nkv, hd = c.hd, dr = c.d_rel, q_dim = nh * hd, kv_dim = nkv * hd;
   const int conv = 4, hist = conv - 1, ch_total = 2 * kv_dim + 64, splits = 64;
   const bool is_swa = c.window > 0;
@@ -7791,12 +7791,12 @@ void rel_seqs_case(const RelSeqsShape& c, bool fp8, bool fused_sc, bool counters
   const int log_floor = 32;
   const std::string what = std::string(c.name) + (fp8 ? " fp8" : " f16") + (fused_sc ? "" : ", no fused ShortConv") +
                            (counters ? "" : ", reducer kernel") + ", " + sets +
-                           (far >= 0 ? ", far tiles from " + std::to_string(far) + " on" : "") +
+                           (far_least >= 0 ? ", far tiles from " + std::to_string(far_least) + " on" : "") +
                            (pdl ? "" : ", no dependent launch");
   seed("inkling2_rel_seqs", hd, c.window, int(fp8), int(fused_sc), int(specs.size()), specs[0].rows);
   KernelOptions o = opts(TL);
   if (c.per_head) o.attention = kAttnPerHead;
-  if (far >= 0) o.attn_round_far = far;  // -1: the option's default
+  if (far_least >= 0) o.attn_round_far = far_least;  // -1: the option's default
   o.pdl = pdl;
   Launch LC = TL;
   LC.opt = &o;
@@ -8260,15 +8260,15 @@ struct RelRoundCase {
   int nkv, rel_extent, window, ring, ring_pad, splits;
 };
 
-// far: 0, the float32 kernel's forms with every key its own (option attn_round_far=0); more, test_inkling2_rel_round_far's
+// far_least: 0, the float32 kernel's forms with every key its own (option attn_round_far=0); more, test_inkling2_rel_round_far's
 // checks with that many far tiles the least a row takes on tensor cores.  rows: a round's 1 to 16, or a wide round's
 // up to FLYX_MAX_WIDE_ROWS (float32 rows only: the fused 8-bit rows are a round's of 16 rows or fewer).
-void rel_round_case(const RelRoundCase& c, bool fp8, int position, int rows, bool sink_inf = false, int far = 0) {
+void rel_round_case(const RelRoundCase& c, bool fp8, int position, int rows, bool sink_inf = false, int far_least = 0) {
   constexpr int hd = 128, dr = 16;
   const int nkv = c.nkv, nh = 3 * nkv, q_dim = nh * hd, kv_dim = nkv * hd;
   const std::string what = std::string(c.name) + (fp8 ? " fp8, " : " f16, ") + std::to_string(rows) + " rows at " +
                            std::to_string(position) + (sink_inf ? ", a sink of +inf" : "") +
-                           (far ? ", far tiles from " + std::to_string(far) + " on" : "");
+                           (far_least ? ", far tiles from " + std::to_string(far_least) + " on" : "");
   seed("inkling2_rel_round", c.window, c.ring, c.splits, int(fp8), position, rows);
   const size_t cap = c.ring > 0 ? size_t(c.ring) : size_t(position + rows + 16), e = cap * kv_dim;
   // the cache: every slot a key (e4m3: no NaN code)
@@ -8374,12 +8374,12 @@ void rel_round_case(const RelRoundCase& c, bool fp8, int position, int rows, boo
   // the far kernel on a layer without a window, over a cache of a slot a position, with room for the far partials.
   auto far_tiles = [&](int p) {
     const int tiles = (p - c.rel_extent + 1) / 32;
-    return c.window <= 0 && c.ring <= 0 && c.splits >= 64 && tiles >= far ? tiles : 0;
+    return c.window <= 0 && c.ring <= 0 && c.splits >= 64 && tiles >= far_least ? tiles : 0;
   };
   Got got_far;
   int rows_far = 0;
-  if (far > 0) {
-    least = far;
+  if (far_least > 0) {
+    least = far_least;
     got_far = run(true, 0, true, 0, rows, P);
     bool forms = same(run(false, 48, true, 0, rows, P), got_far);
     for (int ctas : {1, 5}) forms = same(run(true, ctas, true, 0, rows, P), got_far) && forms;
@@ -8391,7 +8391,7 @@ void rel_round_case(const RelRoundCase& c, bool fp8, int position, int rows, boo
                 in_turn);
     seqs_expect(what + ": with the reducer kernel, both loops",
                 run(true, 0, false, 0, rows, P).f32 == got_far.f32 && run(false, 48, false, 0, rows, P).f32 == got_far.f32);
-    bool row_alone = true, near = true;
+    bool row_alone = true, near_same = true;
     for (int i = 0; i < rows; ++i) {
       DevParams* Pi = params(position + i);
       const Got one = run(true, 0, true, i, 1, Pi);
@@ -8399,12 +8399,12 @@ void rel_round_case(const RelRoundCase& c, bool fp8, int position, int rows, boo
       row_alone = row_alone && std::memcmp(one.f32.data(), got_far.f32.data() + at, n) == 0;
       cudaFree(Pi);
       if (far_tiles(position + i) > 0) ++rows_far;
-      else near = near && std::memcmp(got_far.f32.data() + at, want.f32.data() + at, n) == 0;
+      else near_same = near_same && std::memcmp(got_far.f32.data() + at, want.f32.data() + at, n) == 0;
     }
     seqs_expect(what + ": each row alone == the row in the round", row_alone);
     seqs_expect(what + ": the " + std::to_string(rows - rows_far) + " rows without far tiles the bytes of the float32 " +
                     "kernel alone, " + std::to_string(rows_far) + " rows with",
-                near);
+                near_same);
     const auto after = down_i(TL.scratch->round_count, size_t(rows) * nkv);
     seqs_expect(what + ": the split counters zero after the launches",
                 std::all_of(after.begin(), after.end(), [](int v) { return v == 0; }));
@@ -8433,9 +8433,9 @@ void rel_round_case(const RelRoundCase& c, bool fp8, int position, int rows, boo
     const Vec q32 = down(d_q, size_t(rows) * q_dim), r32 = down(d_r, size_t(rows) * nh * dr);
     const Vec s32 = down(d_sink, size_t(rows) * nh), g32 = down(d_gate, size_t(rows) * q_dim);
     const Vec rb32 = down(d_rb, size_t(c.rel_extent) * dr);
-    std::vector<float> got(size_t(rows) * q_dim), got2(far > 0 ? got.size() : 0);
+    std::vector<float> got(size_t(rows) * q_dim), got2(far_least > 0 ? got.size() : 0);
     std::memcpy(got.data(), want.f32.data(), got.size() * 4);
-    if (far > 0) std::memcpy(got2.data(), got_far.f32.data(), got2.size() * 4);
+    if (far_least > 0) std::memcpy(got2.data(), got_far.f32.data(), got2.size() * 4);
     const double scale = 1.0 / std::sqrt(double(hd));
     // worst: the float32 kernel's rows; worst_far: the rows with far tiles in the launch with the far kernel
     double worst = 0.0, worst_far = 0.0;
@@ -8449,7 +8449,7 @@ void rel_round_case(const RelRoundCase& c, bool fp8, int position, int rows, boo
         for (int d = 0; d < hd; ++d) ref[size_t(hh) * hd + d] *= ops::sigmoid(g32[size_t(i) * q_dim + hh * hd + d]);
       }
       worst = std::max(worst, relative_error(have, ref));
-      if (far > 0 && far_tiles(position + i) > 0)
+      if (far_least > 0 && far_tiles(position + i) > 0)
         worst_far = std::max(worst_far, relative_error(Vec(got2.begin() + ptrdiff_t(i) * q_dim,
                                                            got2.begin() + ptrdiff_t(i + 1) * q_dim),
                                                        ref));

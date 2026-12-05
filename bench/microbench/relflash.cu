@@ -209,10 +209,10 @@ void bench_relflash(int argc, char** argv) {
       std::printf("%-28s %10.3f (%6.1f)    %10.3f (%6.1f)    %10.3f (%6.1f)   ", s.name, swa, flop_swa / (swa * 1e9),
                   global, flop_global / (global * 1e9), split, flop_global / (split * 1e9));
       if (far_keys > 0) {
-        const RelWindow far{0, far_keys, state, true, false};
+        const RelWindow far_win{0, far_keys, state, true, false};
         const double ms = time_ms([&] {
           rel_attention(q, r, kv, bias, sink, nh, nullptr, 0, nh, nkv, hd, d_rel, extent, 0, rows, P, nullptr,
-                        nh * hd, nullptr, 8, s.L, 0, far);
+                        nh * hd, nullptr, 8, s.L, 0, far_win);
         }, 3);
         std::printf(" %10.3f (%6.1f)", ms, flop_far / (ms * 1e9));
       }
