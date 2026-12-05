@@ -54,6 +54,7 @@ cudaError_t test_cuda_stream_create(cudaStream_t* out, unsigned flags, int prior
 }
 
 cudaError_t test_cuda_event_create(cudaEvent_t* out, unsigned flags) { return cudaEventCreateWithFlags(out, flags); }
+cudaError_t test_cuda_mem_get_info(size_t* free, size_t* total) { return cudaMemGetInfo(free, total); }
 
 // A session's host arena as in production (flyx_seq::host_arena_alloc): the runtime's own calls.
 cudaError_t test_cuda_host_alloc(void** out, size_t bytes, unsigned flags) { return cudaHostAlloc(out, bytes, flags); }

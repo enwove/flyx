@@ -9,6 +9,7 @@
 #include "backends/cuda/loader/draft_experts.h"
 #include "backends/cuda/loader/loader.h"
 #include "backends/cuda/loader/ple_budget.h"
+#include "backends/cuda/runtime/commit_room.h"
 #include "backends/cuda/runtime/offload/offload_plan.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/offload/mapped_experts.h"
@@ -862,6 +863,16 @@ void bind_mapped_moe(WeightLoader& L, const flyx_moe_block& b, const OffloadPlan
     if (weight >= 0)
       L.describe_mapped_expert(weight, plan.hot[weight], plan.layer_max_stride[size_t(weight)]);
   mapped.describe_layer(L.model(), gate, b.down, hot, size_t(b.n_experts), views, up, up_view, b.expert_prior);
+}
+
+// Queues the reads of a MoE block's expert tensors as moe() copies them (WeightLoader::expert_ahead).
+void moe_ahead(WeightLoader& L, const flyx_moe_block& b, const OffloadPlan& plan) {
+  if (b.separate_gate_up) {
+    for (const int w : {b.gate, b.up, b.down}) L.expert_ahead(w, plan.hot[b.gate], plan.direct);
+  } else {
+    L.expert_ahead(b.gate_up, plan.hot[b.gate_up], plan.direct);
+    L.expert_ahead(b.down, plan.hot[b.down], plan.direct);
+  }
 }
 
 MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const OffloadPlan& plan) {
@@ -1995,10 +2006,59 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
   m->layer_major_model_refusal = offload.layer_major_refusal;
   m->cpu_expert_arithmetic = offload.cold.pairs && cpu_path_moves_tokens(d, m->opt, offload);
   if (m->cpu_expert_arithmetic) say_cpu_path(offload.cpu_why);
+  // Pre-grow the page file once for the load's planned page-locked bytes (offload plan, host embedding, and any
+  // pinned PLE table) before the first page-locked allocation, matching the growth-inclusive budget they were planned
+  // against so WDDM does not refuse an allocation mid-load before Windows extends the page file.
+  size_t embed_pins = 0;
+  for (int i = 0; i < d.n_blocks; ++i) {
+    if (is_draft[size_t(i)] || d.blocks[i].kind != FLYX_BLOCK_EMBED) continue;
+    const int w = d.blocks[i].embed.table;
+    if (m->opt.embed != 1 || head_reads(d, w)) continue;
+    const auto* t = L.t(w);
+    if (L.packable(w)) {
+      const BlockLayout lo = blocks_layout(t->dtype);
+      const size_t per_row = size_t(t->shape[1]) / size_t(lo.values);
+      embed_pins = size_add(embed_pins,
+                            size_mul(size_mul(size_t(t->shape[0]), per_row),
+                                     size_t(lo.stride) + size_t(lo.scales) * sizeof(uint16_t)));
+    } else {
+      size_t nel = 1;
+      for (int dim = 0; dim < t->ndim; ++dim) nel = size_mul(nel, size_t(std::max<int64_t>(0, t->shape[dim])));
+      embed_pins = size_add(embed_pins, size_mul(nel, sizeof(bf16)));
+    }
+  }
+  const size_t required_pinned = size_add(offload.pinned_bytes, embed_pins);
+  size_t ple_pins = 0;
+  if (m->ple_placement == FLYX_PLE_HOST) {
+    uint64_t ple_room = ple_pinned_room(query_pinned_budget(m->opt), 0, required_pinned);
+    for (int i = 0; i < d.n_blocks; ++i) {
+      if (is_draft[size_t(i)] || d.blocks[i].kind != FLYX_BLOCK_PLE) continue;
+      const uint64_t nb = L.t(d.blocks[i].ple.table)->nbytes;
+      if (nb <= ple_room) {
+        ple_pins = size_add(ple_pins, size_t(nb));
+        if (ple_room != UINT64_MAX) ple_room -= nb;
+      }
+    }
+  }
+  const size_t planned_pinned = size_add(required_pinned, ple_pins);
+  bool ple_commit_ok = true;
+  if (planned_pinned > 0 && !ensure_commit_headroom(planned_pinned)) {
+    if (ple_pins > 0 && (required_pinned == 0 || ensure_commit_headroom(required_pinned))) {
+      ple_commit_ok = false;
+    } else {
+      char size[32];
+      std::snprintf(size, sizeof(size), "%.2f GB", double(required_pinned) / 1e9);
+      throw OutOfHostMemory(std::string("out of host memory: ") + size +
+                            " of page-locked host memory for this model could not be committed (system commit limit "
+                            "reached). Close other programs to free commit memory, or use a smaller quantization");
+    }
+  }
   const auto& streamed = offload.stream.blocks;
   if (!streamed.empty() || offload.cold.pairs || offload.direct) m->offload = std::make_unique<OffloadRuntime>();
+  bool experts_reordered = false;  // mapped experts copied in the order of a profile (expert_load_order)
 #ifdef _WIN32
   if (offload.direct && m->opt.expert_load_order && m->opt.expert_adapt && m->opt.expert_profile != "0") {
+    experts_reordered = true;
     // Match the binder's target-then-drafter order for the profile fingerprint and page-score ties.
     for (bool draft : {false, true})
       for (int i = 0; i < d.n_blocks; ++i)
@@ -2029,6 +2089,16 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
   std::vector<int> host_ple;                            // PLE blocks whose table stays off the GPU
   const uint64_t pinned_before_bind = m->pinned_bytes;  // what the plan's pinned pages add from here
   uint64_t unplanned_pins = 0;                          // and pins the plan leaves out (an embedding in host memory)
+  // Where the core reads the file (flyx_file_reads), the target's experts, most of a MoE model's bytes, are queued in
+  // the order pass 1 copies them, on the loader that copies them, so that the disk reads them while it binds
+  // everything else: the core reads them in turn, as far ahead of their copies as its few buffers allow, and a read
+  // the loader waits for goes first.  Not where experts are copied in another order: those come from the mapping,
+  // whose page reads wait behind unbuffered reads of the same file in flight (NTFS: core/modelfile/load_reads.h), so
+  // nothing is queued across tensors then.
+  if (L.reads_file() && !experts_reordered)
+    for (int i = 0; i < d.n_blocks; ++i)
+      if (!is_draft[size_t(i)] && d.blocks[i].kind == FLYX_BLOCK_MOE)
+        moe_ahead(streaming && streamed[size_t(i)] ? *streaming : L, d.blocks[i].moe, offload);
   // Pass 1: target, DV, and vision blocks.
   for (int i = 0; i < d.n_blocks; ++i) {
     if (is_draft[size_t(i)]) continue;
@@ -2174,7 +2244,7 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
     const uint64_t pinned_room = ple_pinned_room(
         query_pinned_budget(m->opt), 0, m->opt.pinned_host_mb >= 0 ? size_add(m->pinned_bytes, owed) : owed);
     int placement = m->ple_placement;
-    if (placement == FLYX_PLE_HOST && t.nbytes <= pinned_room) {
+    if (placement == FLYX_PLE_HOST && ple_commit_ok && t.nbytes <= pinned_room) {
       void* host = nullptr;
       if (cudaHostAlloc(&host, t.nbytes, cudaHostAllocMapped) == cudaSuccess) {
         m->host_allocs.push_back(host);
@@ -2381,6 +2451,7 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
     if (streaming) {
       times->pack_s += streaming->times().pack_s;
       times->copy_s += streaming->times().copy_s;
+      times->read_s += streaming->times().read_s;
       times->file_bytes += streaming->times().file_bytes;
     }
   }
@@ -2512,6 +2583,7 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
                   uint64_t total_vram, flyx_load_estimate* out) try {
   if (!desc || !out) return -1;
   *out = {};
+  if (opts && opts->verbose) set_commit_room_verbose(true);
   BackendOptions bo{};
   const size_t held_pinned = open_models_pinned();
   if (estimate_options(*desc, opts, &bo, held_pinned, free_vram) != 0) return -1;

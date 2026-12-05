@@ -53,8 +53,12 @@ extern "C" {
  * ABI 79: flyx_model_desc::instance (what a backend read from a model's weights is kept for its lifetime).
  * ABI 80: flyx_dflash2_block::causal (a DFlash2 block whose rows attend causally within it).
  * ABI 81: flyx_seq_size::pinned_short (a session's page-locked host memory past what the process may still pin).
- * ABI 82: optional flyx_backend_api::vision_room. */
-#define FLYX_BACKEND_ABI_VERSION 82u
+ * ABI 82: optional flyx_backend_api::vision_room.
+ * ABI 83: flyx_seq_size::pinned and optional flyx_backend_api::host_pinned (the page-locked memory a session takes, and
+ *         what the process holds and may hold in all).
+ * ABI 84: flyx_open_options::file_reads (flyx_file_reads: the core's unbuffered reads of the model file at load).
+ * ABI 85: FLYX_ERR_HOST_OOM (seq_new / seq_new_in: the session's page-locked host memory refused). */
+#define FLYX_BACKEND_ABI_VERSION 85u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1228,6 +1232,27 @@ typedef enum {
   FLYX_PLE_AUTO = 0, FLYX_PLE_GPU, FLYX_PLE_HOST, FLYX_PLE_DISK, FLYX_PLE_HYBRID
 } flyx_ple_placement;
 
+/* ABI 84: reads of the model file's bytes for open() (flyx_open_options::file_reads), from the disk past the file
+ * cache, a few large reads in flight, where the core finds that pays (Windows: a model file that does not fit in the
+ * memory available; a range found in the file cache is declined).  A backend that copies a range of a view's bytes
+ * (src .. src + bytes inside data .. data + nbytes) may ask for it here rather than read the mapping:
+ *   begin  queues the read and returns a ticket (> 0), or 0 where the core declines it (the backend reads src);
+ *   wait   returns the same bytes as src's, valid until end, or NULL where the core declined or failed the read (the
+ *          backend reads src);
+ *   end    gives the ticket back, waited or not: every ticket begun is ended before open() returns.
+ * Reads are served in the order begun, two or three at once, except that a ticket waited for goes first; a backend
+ * may begin the ranges it will read next before it waits for the one it reads now.  begin declines a range longer
+ * than FLYX_FILE_READS_MAX_BYTES, so that the core's buffers stay a few of that size.  No callback throws. */
+/* 64 MiB: the CUDA loader's staging slot, whose file rows are the longest range it asks for (a GGML block's bytes in
+ * the file are at most its packed bytes and scales on the device; an NVFP4 row's are equal). */
+#define FLYX_FILE_READS_MAX_BYTES ((uint64_t)64 << 20)
+typedef struct {
+  void* ctx;
+  int64_t (*begin)(void* ctx, const void* src, uint64_t bytes);
+  const void* (*wait)(void* ctx, int64_t ticket);
+  void (*end)(void* ctx, int64_t ticket);
+} flyx_file_reads;
+
 typedef struct {
   int32_t max_ctx;              /* tokens per sequence */
   int32_t verbose;
@@ -1262,6 +1287,8 @@ typedef struct {
   /* ABI 76: round_rows is the expected decode rows per round (0 or 1: plain decoding; >1: a drafter's verify round
    * rows, e.g. fixed width + 1 or adaptive median checkpoint + 1) so expert_path=auto prices each path at that shape. */
   int32_t cpu_quota_milli, round_rows;
+  /* ABI 84: the core's reads of the model file during open() (NULL: read the mapping); valid until open() returns. */
+  const flyx_file_reads* file_reads;
 } flyx_open_options;
 
 /* cold_pad value for estimates whose cold_path describes resolved allocations, including fallback. */
@@ -1429,11 +1456,18 @@ typedef struct {
    * qsa_prompt_bytes: the same for a row of a prompt pass (measured on prompt passes' tiles). */
   uint64_t qsa_round_bytes, qsa_prompt_bytes;
   /* ABI 81: of host, the page-locked bytes the session would take past what the process may still pin now (Windows:
-   * WDDM's budget for the process less its usage and a reserve, interfaces::pinned_left; not a backend option's cap
-   * on the K/V's pinned part, which the split already keeps to), which no spill to pageable memory takes back (the
-   * low-bit copies its rounds stream, its checkpoints and staging).  A session of the layout cannot be made while it
-   * is nonzero.  0: it fits, or the backend caps no page-locked memory. */
+   * the smaller of WDDM's budget for the process less its usage and a reserve, and the machine's reachable commit room
+   * — current commit headroom plus each page file's room to grow within its maximum size and volume free space — less
+   * the same interfaces::pinned_left reserve, CUDA's host_pinned_budget; not a backend option's cap on the K/V's pinned
+   * part, which the split already keeps to), which no spill to pageable memory takes back (the low-bit copies its
+   * rounds stream, its checkpoints and staging).  A session of the layout cannot be made while it is nonzero.  0: it
+   * fits, or the backend caps no page-locked memory. */
   uint64_t pinned_short;
+  /* ABI 83: of host, the page-locked bytes the session takes, its K/V's pinned and pageable layers split as for the
+   * room the process may still pin now (the bytes pinned_short counts past that room).  A caller that knows the room
+   * at another time (host_pinned) prices the session there with them: where they fit, so do the bytes no spill to
+   * pageable memory takes back.  0: none. */
+  uint64_t pinned;
 } flyx_seq_size;
 
 /* FLYX_KV_AUTO's measured advice (ABI 60, prepare_strata_advice): the load's rounds as the engine timed them, for a
@@ -1524,9 +1558,17 @@ typedef struct {
  * the call that found it and every later one that touches the device return
  * it, memory() among them, so an engine can ask after any failure; only a new
  * process serves again.  A backend that never returns it is still conforming
- * (an engine treats it as any other error). */
+ * (an engine treats it as any other error).  FLYX_ERR_HOST_OOM (-4, ABI 85):
+ * seq_new or seq_new_in refused for want of host memory (the session's
+ * page-locked memory): a session that cannot be made now, as for FLYX_ERR_OOM,
+ * but no reason to keep less on the device, which would ask more of the host
+ * (an engine that does not know it treats it as any other error).  CUDA makes
+ * seq_size's counting sequence (seq_new_capture, for the round graphs' size)
+ * the same way, and seq_size returns that sequence's host refusal as any other
+ * error (-1), not FLYX_ERR_HOST_OOM. */
 #define FLYX_ERR_OOM (-2)
 #define FLYX_ERR_DEVICE (-3)
+#define FLYX_ERR_HOST_OOM (-4)
 typedef struct flyx_backend_api {
   uint32_t abi_version;
   uint32_t struct_size;
@@ -1790,6 +1832,14 @@ typedef struct flyx_backend_api {
    * memory past the floor device_malloc keeps): 0 with *out_patches set (0: none fits).  A caller encodes an image at
    * fewer patches rather than have it refused.  NULL: no bound but the plan's rows. */
   int (*vision_room)(flyx_plan* vision_plan, int32_t* out_patches);
+  /* ABI 83: optional.  The page-locked host memory the process holds for the device, all of it, as the system counts
+   * it (*usage: flyx_device_stats::process_host's figure), and the most it may hold (*cap: Windows' WDDM budget for the
+   * process less the reserve interfaces::pinned_left keeps, and within the machine's reachable commit room — including
+   * page-file growth within maximum size and volume free space — less the same reserve, since a mapped allocation's
+   * pages are committed pages; what flyx_seq_size::pinned_short counts a session against is *cap less *usage).
+   * Callable before any open.  0 with both set; *cap 0: nothing caps it (pinned_short is then always 0).  NULL: nothing
+   * caps it. */
+  int (*host_pinned)(uint64_t* usage, uint64_t* cap);
 } flyx_backend_api;
 
 typedef const flyx_backend_api* (*flyx_backend_entry_fn)(void);

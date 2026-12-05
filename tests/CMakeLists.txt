@@ -250,6 +250,8 @@ flyx_add_unit_test(qwen4exp_ops_test ops/ple/qwen4exp_test.cpp)
 add_test(NAME qwen4exp_ops COMMAND qwen4exp_ops_test)
 flyx_add_unit_test(direct_file_test core/os/direct_file_test.cpp)
 add_test(NAME direct_file COMMAND direct_file_test)
+flyx_add_unit_test(load_reads_test core/modelfile/load_reads_test.cpp)
+add_test(NAME load_reads COMMAND load_reads_test)
 flyx_add_unit_test(packed_rows_test backends/common/packed_rows_test.cpp)
 add_test(NAME packed_rows COMMAND packed_rows_test)
 flyx_add_unit_test(qwen4exp_e2e_test e2e/qwen4exp_test.cpp)
@@ -289,6 +291,9 @@ flyx_add_unit_test(hybrid_cache_test backends/cuda/hybrid_cache_test.cpp)
 target_sources(hybrid_cache_test PRIVATE ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/hybrid_cache.cpp
                                          ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/expert_profile.cpp)
 flyx_register_test(hybrid_cache hybrid_cache_test)
+flyx_add_unit_test(commit_room_test backends/cuda/commit_room_test.cpp)
+target_sources(commit_room_test PRIVATE ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/commit_room.cpp)
+flyx_register_test(commit_room commit_room_test)
 flyx_add_unit_test(sums_test ops/sums_test.cpp)
 flyx_add_unit_test(dv_tree_test ops/draft/dv_tree_test.cpp)
 flyx_add_unit_test(canvas_test ops/canvas/canvas_test.cpp)
@@ -342,6 +347,7 @@ target_include_directories(strata_profile_test PRIVATE ${CMAKE_SOURCE_DIR} ${CMA
 add_executable(copy_calendar_test backends/cuda/copy_calendar_test.cpp)
 target_include_directories(copy_calendar_test PRIVATE ${CMAKE_SOURCE_DIR})
 flyx_add_unit_test(working_set_test backends/cuda/working_set_test.cpp Threads::Threads)
+flyx_add_unit_test(file_reads_test backends/cuda/file_reads_test.cpp)
 target_sources(working_set_test PRIVATE ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/working_set.cpp)
 add_executable(gemm_q8_tma_probe_test backends/cuda/gemm_q8_tma_probe_test.cpp)
 target_include_directories(gemm_q8_tma_probe_test PRIVATE ${CMAKE_SOURCE_DIR})
@@ -557,6 +563,7 @@ flyx_register_test(window_ring window_ring_test)
 flyx_register_test(strata_profile strata_profile_test)
 flyx_register_test(copy_calendar copy_calendar_test)
 flyx_register_test(working_set working_set_test)
+flyx_register_test(file_reads file_reads_test)
 flyx_register_test(gemm_q8_tma_probe gemm_q8_tma_probe_test)
 flyx_register_test(host_link host_link_test)
 add_test(NAME parked_edit COMMAND parked_edit_test ${ASSETS}/tiny.flyx)
@@ -803,6 +810,9 @@ if(TARGET flyx-cuda)
   # position and copy of the tiny model's session in host memory, the tokens of the driver's allocation.
   flyx_register_test(cuda_host_arena_hosted cuda_loader_test host-arena-hosted ${ASSETS}/tiny.flyx)
   set_tests_properties(cuda_host_arena_hosted PROPERTIES FIXTURES_REQUIRED assets)
+  # The page-locked room is the smaller of DXGI's lend and the machine's remaining commit: a session the commit room
+  # cannot hold is short of it, so the load places a shorter context instead of reserving one the driver refuses.
+  flyx_register_test(cuda_pinned_commit_bound cuda_loader_test pinned-commit)
   # Draft-only experts' description (no device): the weights chosen, their views' sizes, their blocks.
   add_executable(draft_experts_test backends/cuda/draft_experts_test.cpp)
   target_link_libraries(draft_experts_test PRIVATE flyx_cuda_host flyx_core)
@@ -815,6 +825,10 @@ if(TARGET flyx-cuda)
   set_tests_properties(cuda_vision_room PROPERTIES SKIP_RETURN_CODE 77)
   flyx_register_test(cuda_stream_qwen4_bind cuda_loader_test stream-qwen4 ${qwen4exp_assets}/qwen4_27b.gguf)
   set_tests_properties(cuda_stream_qwen4_bind PROPERTIES FIXTURES_REQUIRED qwen4exp_models)
+  # A session with QSA caches freed while the device refuses its reuse counts' copy: let go, not thrown through
+  # seq_free (a destructor's call), and the next session made.
+  flyx_register_test(cuda_qsa_free_refused cuda_loader_test qsa-free ${qwen4exp_assets}/qwen4_moe.gguf)
+  set_tests_properties(cuda_qsa_free_refused PROPERTIES FIXTURES_REQUIRED qwen4exp_models)
   flyx_register_test(cuda_cpu_profile_identity cuda_loader_test cpu-profile)
   flyx_register_test(cuda_official_moe_hold cuda_loader_test official-moe-plan
                      ${qwen4exp_assets}/qwen4exp_official_moe.gguf gpu-hold)
@@ -908,6 +922,16 @@ if(TARGET flyx-cuda)
   set_tests_properties(scheduler_cuda PROPERTIES FIXTURES_REQUIRED assets)
 
   flyx_add_golden_test(golden_cuda_nvfp4 ARGS cuda nvfp4)
+  # The weights copied from the core's unbuffered reads of the file (FLYX_LOAD_READS=on: every range from the disk,
+  # none tested for the file cache) give the same tokens as through the mapping. Each load reads something, no byte
+  # twice, and takes every range it begins. Covered: the GGML blocks the tiny Q4_K model packs, and a MoE model's
+  # expert planes queued ahead of the weights between them (qwen4exp load-reads: every expert byte from the core's
+  # reads, at full residency and on the mapped path). The bf16 and NVFP4 tiny models make no read: every tensor of
+  # theirs is under upload_staged's 1 MiB cut, copied from the mapping.
+  flyx_add_golden_test(golden_cuda_quant_q4_k_load_reads ARGS cuda quant ${ASSETS}/quant_Q4_K.gguf
+                       FIXTURES gguf_assets ENV FLYX_LOAD_READS=on)
+  add_test(NAME qwen4exp_cuda_load_reads COMMAND qwen4exp_e2e_test ${qwen4exp_assets} cuda load-reads)
+  set_tests_properties(qwen4exp_cuda_load_reads PROPERTIES FIXTURES_REQUIRED qwen4exp_models LABELS "gpu;golden")
   # the generic implementation of every region (no fused overrides) must pass as well
   flyx_add_golden_test(golden_cuda_unfused ARGS cuda nvfp4 ENV FLYX_BACKEND_OPTIONS=fusion=0)
   flyx_add_golden_test(golden_cuda_pdl ARGS cuda ENV FLYX_BACKEND_OPTIONS=pdl=1)

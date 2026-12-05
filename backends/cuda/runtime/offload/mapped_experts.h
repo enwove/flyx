@@ -218,6 +218,9 @@ private:
   // exactly; the engine's ledger follows the bytes memory() reports, not the estimate.
   int count_ = -1;
   std::vector<int64_t> stopped_pages_, clamped_pages_;
+  // set_resident: pages moved since the device's residency tables were last published (a publish refused, as WDDM
+  // refuses copies while the machine's memory is short): the next change publishes them, moving pages or not.
+  bool unpublished_ = false;
   struct Histogram {
     explicit Histogram(size_t n) : order(n), decode(n), recorded(n), heat(n), unsaved(n) {}
     ExpertOrder order;

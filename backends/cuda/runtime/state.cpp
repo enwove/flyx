@@ -1499,7 +1499,12 @@ int new_seq(flyx_bmodel* m, const flyx_seq_layout* layout, bool capture_only, fl
     }
   } catch (const std::exception& e) {
     s.reset();
-    return fail_exception(e, "seq_new: ");
+    // The session's page-locked memory refused (OutOfHostMemory: its arena, its pinned buffers) is FLYX_ERR_HOST_OOM:
+    // a server releases a session at rest for it, or answers a request it cannot serve now (503).  Not FLYX_ERR_OOM,
+    // which the load (its calibration's sequence) and a relayout's way back read as the device's room, keeping fewer
+    // experts on it, which asks more of the host; nor anywhere but here (fail_exception's -1 elsewhere).
+    const int rc = fail_exception(e, "seq_new: ");
+    return rc == -1 && dynamic_cast<const OutOfHostMemory*>(&e) ? FLYX_ERR_HOST_OOM : rc;
   }
   *out = s.release();
   return 0;
@@ -1613,6 +1618,7 @@ int seq_size_with_reuse(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_
   const uint64_t pinned_room = host_pinned_budget();
   const uint64_t locked = s.dry_host_bytes - std::min(s.dry_host_bytes, s.dry_pageable_bytes);
   out->pinned_short = pinned_room != UINT64_MAX && locked > pinned_room ? locked - pinned_room : 0;
+  out->pinned = locked;
   out->device_positions = std::min(s.device_positions, layout->max_ctx);
   out->strata_from = s.kv_method == FLYX_KV_STRATA ? s.strata_from : layout->max_ctx;
   out->copies = s.copies;
@@ -2888,7 +2894,21 @@ void seq_free(flyx_seq* s) {
   // qsa_stats=1: each QSA layer's cache, what it found, fetched and copied to host memory over the session.
   // qsa_trace=N: its last N tiles' selections, qsa-trace-kvK.bin in the working directory (int32: keep, group, tiles,
   // the first tile's index; then a tile's position and its first row's keep groups, in the order they ran).
-  if (s && s->m && !s->dry && s->st && !s->qsa_layers.empty()) s->qsa_collect();
+  // The QSA caches' reuse counts are collected with a copy the device can refuse, and the error is let go as every
+  // other here is: seq_free is called from destructors (Session's), where an exception ends the process.  WDDM refused
+  // that copy for memory as Qwen4-35B's first request freed the 1M-context session held at load for it, while another
+  // process had held most of the machine's free memory pinned, and the server exited (0xC0000409).
+  if (s && s->m && !s->dry && s->st && !s->qsa_layers.empty()) {
+    try {
+      s->qsa_collect();
+    } catch (const std::exception& e) {
+      // A non-sticky error CK left as the runtime's last error (it clears out of memory itself); the session's last
+      // reuse counts are not added.
+      (void)cudaGetLastError();
+      if (s->m->verbose)
+        std::fprintf(stderr, "flyx-cuda: a session freed without its QSA caches' last reuse counts (%s)\n", e.what());
+    }
+  }
   if (s && s->m && (s->m->opt.qsa_stats || s->m->opt.qsa_trace > 0) && !s->dry && s->st && !s->qsa_layers.empty()) {
     cudaStreamSynchronize(s->st);
     for (int idx : s->qsa_layers) {

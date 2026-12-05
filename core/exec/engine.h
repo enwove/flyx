@@ -17,6 +17,7 @@
 #include "core/exec/telemetry.h"
 #include "core/grammar/grammar.h"
 #include "core/interfaces/model.h"
+#include "core/modelfile/load_reads.h"
 #include "core/modelfile/modelfile.h"
 #include "core/plan/budget.h"
 #include "core/plan/joint_fit.h"
@@ -201,6 +202,10 @@ struct EngineOptions {
   std::string plan_calibration;  // a per-machine calibration file (core/plan/chooser.h); "" none
   // Prompt passes widen into the room the load leaves for the CPU cold-expert path too, not only mapped experts.
   bool wide_prefill_cpu = false;
+  // FLYX_LOAD_READS: the core reads the model file for the backend's open past the file cache (LoadReads) where the
+  // system says that pays and the file cache would not keep the file (0), never (-1), or on every load with every
+  // range from the disk, none tested for the file cache (1: to measure the reads, and for tests).
+  int load_reads = 0;
   // Optional authorization predicate evaluated BEFORE opening or inspecting derived files (split GGUF shards,
   // PEFT adapter files, drafter directory configs/safetensors). Empty: unrestricted.
   PathAllowFn allow_path;
@@ -463,6 +468,9 @@ class Engine {
   // The host memory the open's split put the model in (the estimate's offloaded weights, pinned and pageable, a PLE
   // table kept there included), and what a switch to another model gives back with the sessions' host leases.
   uint64_t host_weight_bytes() const { return host_weight_bytes_; }
+  // The core's reads of the model file at the last backend open (LoadReads; offered false where it read none): the
+  // `*_load_reads` tests check that the backend took its weights from them (Record::served), each byte read once.
+  const LoadReads::Record& load_reads() const { return load_reads_; }
   uint64_t host_pageable_room() const {
     std::lock_guard lock(session_mu_);
     return host_pageable_budget_;
@@ -771,6 +779,15 @@ class Engine {
       return cpu_arithmetic == other.cpu_arithmetic && (!cpu_arithmetic || experts == other.experts);
     }
   };
+  // The free GPU and host memory a loaded drafter-free load's answer holds at (engine.cpp's PlainProbeRecord), from its
+  // own placement; ram_now: the available host memory the caller measured before the load.  pin_need: the page-locked
+  // memory that load takes beside what the process held before it opened (its own pins and its session's), which the
+  // process's cap must leave room for (flyx_backend_api::host_pinned); 0 where nothing capped it.  runtime: the GPU
+  // memory that load held past its weights and workspace (the device's free memory and the process's, less the free
+  // figure the GPU bounds are on), so that another load's figures give plain decoding's; UINT64_MAX: not known.
+  struct MemoryBounds {
+    uint64_t vram_lo = 0, vram_hi = 0, ram_lo = 0, ram_hi = 0, pin_need = 0, runtime = UINT64_MAX;
+  };
   struct PlainLoad {
     bool probed = false, rounded_qsa = false;
     std::optional<ExpertArithmetic> experts;
@@ -781,7 +798,21 @@ class Engine {
     // The drafter-free load's answer as its record holds it, kept once the load it was taken for opens (a load that
     // fails leaves no record to fail with again).
     std::string record;
+    // A cached answer's bounds, and the page-locked memory the process held before this load opened: checked again
+    // once the drafted load has opened (Engine::plain_record_holds_open).
+    MemoryBounds bounds;
+    uint64_t pinned_before = 0;
   };
+  // pinned_before: the page-locked memory the process held before the load opened (host_pinned's usage).
+  MemoryBounds plain_probe_bounds(uint64_t ram_now, int session_limit, uint64_t pinned_before) const;
+  // The process's page-locked memory and its cap (flyx_backend_api::host_pinned; cap 0: nothing caps it).  false: not
+  // known (the backend failed to tell).
+  bool host_pinned(uint64_t* usage, uint64_t* cap) const;
+  // Whether a cached answer still holds at the memory this opened load measures: the free GPU memory plain decoding's
+  // load would place at now (the device's free memory and the process's, less what that load held past its weights and
+  // workspace) and the page-locked cap now beside what the process held before this load opened.  *why: what does not
+  // hold, or with -v what does.
+  bool plain_record_holds_open(const PlainLoad& plain_load, std::string* why) const;
   // The target-only QSA probe also returns the expert arithmetic of the load it kept.
   bool load_with_expert_fit(const std::string& path, const EngineOptions& opt, std::string* err, int session_limit,
                             std::optional<ExpertArithmetic>* expert_fit);
@@ -911,6 +942,10 @@ class Engine {
   plan::SessionPlan full_session_;
   uint64_t session_bill_epoch_ = 0;
   int qsa_auto_rounded_sink_ = 0;
+  // The open options the load's estimates took once it fitted (make_open_options; their backend options apart, the
+  // pointer set where they are used): what is asked of its placement after the load (the plain-probe record's bounds).
+  flyx_open_options loaded_open_{};
+  std::string loaded_open_text_;
   bool qsa_rounds(const flyx_seq_layout& l) const {
     return qsa_auto_rounded_sink_ > 0 && l.max_ctx > qsa_auto_rounded_sink_ && l.device_positions < l.max_ctx;
   }
@@ -924,6 +959,7 @@ class Engine {
   std::atomic<int> session_allocations_{0};
   std::atomic<uint64_t> host_mapped_{0};
   uint64_t host_weight_bytes_ = 0;  // host_weight_bytes()
+  LoadReads::Record load_reads_;    // load_reads()
   std::unique_ptr<PlanShadow> plan_shadow_;
   mutable std::mutex host_keep_mu_;
   plan::HostKeepProfile host_keep_profile_;

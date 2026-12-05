@@ -73,6 +73,8 @@ void* device_malloc(size_t bytes);
 cudaError_t create_stream_flags(cudaStream_t* out, unsigned flags);
 cudaError_t create_stream_priority(cudaStream_t* out, unsigned flags, int priority);
 cudaError_t create_event_flags(cudaEvent_t* out, unsigned flags);
+// cudaMemGetInfo, or the loader test's fault injection hook when compiled with FLYX_TEST_DEVICE_ALLOC.
+cudaError_t mem_get_info(size_t* free, size_t* total);
 // Mapped page-locked host memory (cudaHostAlloc, cudaHostAllocMapped), pages of the process's own registered as such
 // (cudaHostRegister, cudaHostRegisterMapped), the device's address of either (cudaHostGetDevicePointer), and whether the
 // current device reads registered pages at the host's address (cudaDevAttrCanUseHostPointerForRegisteredMem: 0 on
@@ -91,10 +93,11 @@ struct InvalidDeviceMapping : std::runtime_error {
 };
 // A call that threw: FLYX_ERR_DEVICE where the device's context failed (told by the device, not the message: past
 // the error it still fails to synchronize twice over, the second time with any error the context does not keep
-// cleared first), else FLYX_ERR_OOM for device memory, else -1; `what` before the exception's message.  The probe
-// runs only here, on a call that already failed: a call that succeeds waits for nothing more.  The failed context
-// is latched for the process (device_lost), its first error kept for every later message. An address mapping that
-// could not be restored also latches the device before any later launch can use the address.
+// cleared first, and not for out of memory: a device short of it), else FLYX_ERR_OOM for device memory, else -1;
+// `what` before the exception's message.  The probe runs only here, on a call that already failed: a call that
+// succeeds waits for nothing more.  The failed context is latched for the process (device_lost), its first error kept
+// for every later message. An address mapping that could not be restored also latches the device before any later
+// launch can use the address.
 int fail_exception(const std::exception& e, const std::string& what = {});
 // Whether the device's context failed earlier in this process (fail_exception); fail_device_lost() records the
 // message naming its first error and returns FLYX_ERR_DEVICE.
@@ -102,6 +105,9 @@ bool device_lost();
 int fail_device_lost();
 // Testing: what fail_exception's probe answers (1 failed, 0 working), as if the device had said so; -1 the device's own.
 void device_lost_for_test(int answer);
+// Testing: the error fail_exception's probe hears from each of its waits for the device (a cudaError_t, as a device
+// short of memory or a failed context answers them), after the device's own wait; 0 the device's own answer.
+void device_sync_fault_for_test(int error);
 // The pinned host bytes the models open in this process hold (flyx_bmodel::pinned_bytes, open_model to close_model):
 // what an estimate taken with a model open adds back to the pinned budget they count against (plan_offload).
 uint64_t open_models_pinned();
@@ -424,13 +430,24 @@ uint64_t wddm_budget_reserve(uint64_t free, uint64_t allocator_floor);
 // What this process holds of that device as the system counts it (flyx_memory_info.process): the models, their
 // sequences, and the CUDA context with its kernels' modules.  0 where the system does not tell a process's share.
 size_t gpu_process_memory();
-// Remaining WDDM non-local (page-locked host) GPU memory budget on Windows, less a safety reserve; UINT64_MAX elsewhere.
+// Remaining page-locked host memory room on Windows (the smaller of WDDM's non-local budget less usage and reserve,
+// and the machine's reachable commit room less the same reserve); UINT64_MAX where neither caps it.
 uint64_t host_pinned_budget();
 // That budget's arithmetic (interfaces::pinned_left, which the model library's fit counts too): the non-local
 // segment's budget less the process's usage and a reserve of max(512 MiB, budget / 16).  The budget is Windows' lend to the process (about half the RAM), not the RAM free: 15.92 GB on a 32 GB
 // machine with 4.16 GB available (RTX 5070 Ti, Windows 11 26300, driver 610.88), so the engine's host room
 // (os::system_memory's available memory) is what bounds what a load pins there.
 uint64_t pinned_left(uint64_t budget, uint64_t usage);
+// flyx_backend_api::host_pinned (ABI 83): the process's usage of that segment and the most it may hold (the budget less
+// the reserve, and within the machine's reachable commit room less the same reserve), from one reading; *cap 0 where
+// nothing caps it.
+int host_pinned(uint64_t* usage, uint64_t* cap);
+// Machine-wide reachable commit room (Windows: current headroom plus reachable page-file growth; UINT64_MAX elsewhere).
+uint64_t commit_room();
+// Testing: the machine's remaining commit as commit_room reads it, in place of the system's figure (0: the system's).
+void commit_room_for_test(uint64_t bytes);
+// Controls whether a page-file/volume query fallback logs a -v diagnostic line to stderr.
+void set_commit_room_verbose(bool verbose);
 // CUDA VMM allocation granularity (typically 2 MiB; fallback 2 MiB if VMM is unavailable).
 size_t vmm_granularity();
 size_t vmm_piece_bytes();
@@ -546,6 +563,7 @@ struct CertScratch {
 // on the host, and copied to the device.
 struct LoadTimes {
   double pack_s = 0, copy_s = 0;
+  double read_s = 0;  // waits for the core's reads of the file (flyx_file_reads), apart from pack_s
   uint64_t file_bytes = 0;
 };
 
@@ -813,7 +831,9 @@ void exchange_expert_backing(DevicePieces& a, size_t ai, DevicePieces& b, size_t
 // location, the bytes copied into it, the page's own address remapped onto it and the old piece released.  The address
 // stays, so captured graphs stay valid.  Throws OutOfDeviceMemory where the device has no room for the piece.  Only
 // at quiescence (no round reads the page).  `lent` (keep_lent_pages): a page to the device takes a kept page before a
-// new one, and one to host memory leaves its device page kept, not freed, while it keeps pages.
+// new one, and one to host memory leaves its device page kept, not freed, while it keeps pages.  A copy the device
+// refuses for memory throws OutOfDeviceMemory (to_device) or OutOfHostMemory with the page as it was, as a refused
+// piece does: CUDA keeps no such error, and WDDM refuses a copy while the machine's memory is short.
 void relocate_expert_page(DevicePieces& pieces, size_t page, bool to_device, LentPages* lent = nullptr);
 // The batch's VA remains owned by the model if cleanup is refused. Its mapped pages form a prefix.
 struct ExpertRelocationStaging {
@@ -828,7 +848,8 @@ struct ExpertRelocationStaging {
 };
 // Relocate a plane's pages in order, reducing the batch size if its staging reservation is refused.
 // The callback publishes a committed page's residency and prompt aliases.
-// On failure, changing is the page whose original VA or aliases need repair, or SIZE_MAX if none do.
+// On failure, changing is the page whose original VA or aliases need repair, or SIZE_MAX if none do.  A batch's copy
+// the device refuses for memory throws as relocate_expert_page's does, the batch's pages as they were.
 void relocate_expert_pages(DevicePieces& pieces, std::span<const size_t> pages, bool to_device, LentPages* lent,
                            ExpertRelocationStaging& staging, size_t& changing,
                            const std::function<void(size_t)>& committed);
@@ -844,6 +865,15 @@ void vmm_fault_for_test(int first, int count, int result);
 int vmm_fault_calls_for_test();
 // Testing: refuse batched staging reservations larger than this many pages. Zero disarms and resets the count.
 void vmm_limit_expert_staging_for_test(size_t pages);
+// Testing (a relocation's copy refused, as WDDM refuses one while the machine's memory is short): the waits for
+// relocate_expert_page's and relocate_expert_pages' copies, numbered from 1 once armed, waits `first` to
+// `first + count - 1` answer `error` (a cudaError_t) after the copies ran; `count` 0 disarms.
+void expert_copy_fault_for_test(int first, int count, int error);
+// Testing (a copy refused, as WDDM refuses one while the machine's memory is short): the next flyx_seq::qsa_collect
+// answers `error` (a cudaError_t) after its copies ran, once; 0 disarms.  cudaErrorMemoryAllocation and
+// cudaErrorInvalidValue come from calls the runtime refuses, so its last error is what a real refusal leaves (CK clears
+// out of memory; it keeps an invalid value).
+void qsa_collect_fault_for_test(int error);
 size_t vmm_expert_staging_refusals_for_test();
 // Testing: every request boundary that moves mapped expert pages exchanges at least `pairs` page pairs, the best by
 // what they save even where they save nothing, so a test can count on a page move whatever the moves would repay; 0
@@ -952,6 +982,9 @@ struct ModelAllocations {
 
 struct flyx_bmodel : ModelAllocations {
   bool cpu_expert_arithmetic = false;
+  // ABI 84: the core's reads of the model file (flyx_open_options::file_reads) while bind copies the weights; null
+  // outside open_model, and where the core gives none (the loader reads the mapping).
+  const flyx_file_reads* file_reads = nullptr;
   int ple_placement = FLYX_PLE_AUTO;
   bool ple_auto = false;  // ple_placement is auto's choice (the estimate's), not the options'
   uint64_t ple_hot_bytes = 0;
