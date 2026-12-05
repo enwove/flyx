@@ -2,6 +2,8 @@
 // Every CUDA kernel against the float64 reference ops (ops/ops.h).
 //
 //   cuda_op_test            run all checks, exit 1 on any failure
+//   cuda_op_test --smoke    all but the long families (ctest's cuda_ops, a smoke test: the quick preset takes it)
+//   cuda_op_test --filter inkling2_rounds          the long families (ctest's cuda_ops_inkling2_rounds)
 //   cuda_op_test --filter ple                      hash, packed row decoding and PLE fusion
 //   cuda_op_test --filter attn_res_mix              AttnRes mixes (standalone)
 //   cuda_op_test --filter shortconv_res_mix_norm    fused sublayer boundaries
@@ -40,6 +42,17 @@ void test_sublayer_boundary() {
   test_inkling2_sublayer_seqs();
 }
 
+// The run's long families, Inkling-2's rounds: the sublayer boundary and the relative attention on the rows of
+// rounds of several sequences, and a round's relative attention with the lean key loop and with far key tiles.
+// --smoke runs every family but these and --filter inkling2_rounds these alone, so the two together are the run
+// without an argument.  A new long family goes into this list (or one like it), not among main()'s calls.
+void test_inkling2_rounds() {
+  test_inkling2_sublayer_seqs();
+  test_inkling2_rel_seqs();
+  test_inkling2_rel_round();
+  test_inkling2_rel_round_far();
+}
+
 void test_qsa_all() {
   test_sparse_index();
   for (bool rotary : {false, true}) {
@@ -67,11 +80,13 @@ int report_result() {
 
 int main(int argc, char** argv) {
   void (*filtered_test)() = nullptr;
+  const bool smoke = argc == 2 && std::strcmp(argv[1], "--smoke") == 0;
   if (argc == 3 && std::strcmp(argv[1], "--filter") == 0) {
     if (std::strcmp(argv[2], "ple") == 0) filtered_test = test_ple;
     if (std::strcmp(argv[2], "attn_res_mix") == 0) filtered_test = test_inkling2_attn_res;
     if (std::strcmp(argv[2], "shortconv_res_mix_norm") == 0) filtered_test = test_sublayer_boundary;
     if (std::strcmp(argv[2], "inkling2_rel_attn") == 0) filtered_test = test_rel_attention;
+    if (std::strcmp(argv[2], "inkling2_rounds") == 0) filtered_test = test_inkling2_rounds;
     if (std::strcmp(argv[2], "inkling2_moe") == 0) filtered_test = test_inkling2_moe;
     if (std::strcmp(argv[2], "inkling2_loop_ctrl") == 0) filtered_test = test_inkling2_loop_ctrl;
     if (std::strcmp(argv[2], "inkling2_shortconv") == 0) filtered_test = test_shortconv;
@@ -84,9 +99,10 @@ int main(int argc, char** argv) {
     if (std::strcmp(argv[2], "hc") == 0) filtered_test = test_hc;
     if (std::strcmp(argv[2], "gpt_oss") == 0) filtered_test = test_gpt_oss;
   }
-  if (argc != 1 && !filtered_test) {
+  if (argc != 1 && !filtered_test && !smoke) {
     std::fprintf(stderr,
-                 "usage: cuda_op_test [--filter ple|attn_res_mix|shortconv_res_mix_norm|inkling2_rel_attn|inkling2_moe|"
+                 "usage: cuda_op_test [--smoke|--filter inkling2_rounds|"
+                 "ple|attn_res_mix|shortconv_res_mix_norm|inkling2_rel_attn|inkling2_moe|"
                  "inkling2_loop_ctrl|inkling2_shortconv|moe_prompt_fast|"
                  "separate_gate_up|hybrid_gate_up|qsa|blocks|blocks_round_wide|hc|gpt_oss]\n");
     return 2;
@@ -112,7 +128,8 @@ int main(int argc, char** argv) {
     // the block GEMMs' and the attention's tests stage prompt passes in 8 bits, LoopCtrl's runs a prompt pass's GEMM,
     // gpt_oss's takes the whole of it for its passes
     const bool small = filtered_test && filtered_test != test_blocks && filtered_test != test_rel_attention &&
-                       filtered_test != test_inkling2_loop_ctrl && filtered_test != test_gpt_oss;
+                       filtered_test != test_inkling2_loop_ctrl && filtered_test != test_gpt_oss &&
+                       filtered_test != test_inkling2_rounds;
     const int rows = small ? 16 : 1024, width = small ? 5120 : 16384;
     const size_t bytes = scratch_bytes(rows, width, !small, false, true, true, 0);
     static Scratch sc = scratch_in(dev<unsigned char>(bytes), bytes, rows, width, !small, false, 0);
@@ -309,8 +326,10 @@ int main(int argc, char** argv) {
   test_linear_f32_pass();
   test_shortconv();
   test_inkling2_sublayer_fusion();
-  test_inkling2_sublayer_seqs();
-  test_rel_attention();
+  test_inkling2_rel_prep_kv_sc();
+  test_inkling2_rel_attn();
+  if (smoke) std::printf("cuda_op_test --smoke: the families of --filter inkling2_rounds do not run\n");
+  else test_inkling2_rounds();
   test_inkling2_rel_strata();
   test_inkling2_moe();
   test_moe_prompt_fast();

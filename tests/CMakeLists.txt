@@ -957,7 +957,11 @@ if(TARGET flyx-cuda)
   target_include_directories(cuda_op_test PRIVATE ${CUDAToolkit_INCLUDE_DIRS})  # cold_driver.cpp's runtime calls
   add_dependencies(cuda_op_test flyx_gemm_tables)  # op_test_gemm.cu reads the generated tables
   set_target_properties(cuda_op_test PROPERTIES CUDA_ARCHITECTURES "${FLYX_CUDA_ARCHS}")
-  add_test(NAME cuda_ops COMMAND cuda_op_test)
+  # cuda_ops, a smoke test (quick takes it): every family of the op tests but the long ones (--smoke), which
+  # cuda_ops_inkling2_rounds runs: Inkling-2's sublayer boundary and relative attention on the rows of rounds of
+  # several sequences, a round's relative attention with the lean key loop and with far key tiles.
+  add_test(NAME cuda_ops COMMAND cuda_op_test --smoke)
+  add_test(NAME cuda_ops_inkling2_rounds COMMAND cuda_op_test --filter inkling2_rounds)
   add_dependencies(inkling2_test flyx-cuda)
   # A smoke test (quick takes it): the CUDA run without its long cases (--smoke: rounds of several sequences,
   # Inkling-2-Mini's head shape, the file of Q8_0 projections, the loop controllers of gate rank 32, a ring's
@@ -1135,6 +1139,7 @@ endif()
 # against float64 (gate 1), the tiny Qwen3.5 (MTP, DFlash2, sampling: gates 3 and 4), Qwen3 against transformers
 # fused and generic (gates 2 and 3), Llama against transformers and its NVFP4 copy (NVFP4 on CUDA: gate 3), packed
 # GGML blocks in tree rounds, Inkling-2 (fused == generic, DSpark == plain: gates 2 and 4) and the loader.
+# cuda_ops and inkling2_cuda run without their long families and cases (--smoke), which tests outside quick run.
 set_property(TEST make_assets APPEND PROPERTY LABELS tiny)          # makes the tiny models (no fixture before it)
 set_property(TEST gguf_cpu_ref APPEND PROPERTY LABELS golden)       # gguf_e2e_test: the golden outputs from GGUF
 set_property(TEST golden_cpu_ref_qwen3 golden_cpu_ref_qwen3_gguf APPEND PROPERTY LABELS smoke)
