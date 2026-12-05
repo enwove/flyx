@@ -5121,9 +5121,9 @@ void test_wide_rounds(const std::filesystem::path& dir, const TinySpec& spec, co
     write_tiny_inkling2(target, heads, true, 2008);
     write_tiny_dspark(drafter, heads, true, 4005);
     for (const int kv : {FLYX_KV_16, FLYX_KV_FP8})
-      for (const std::string far : {"attn_round_far=1", "attn_round_far=0"}) {
-        test_wide_shared_rounds(dir, target.string(), drafter.string(), "round_wide=32," + far, kv, true, false, 48);
-        test_batch_rows_rounds(dir, target.string(), drafter.string(), false, far, kv, 48);
+      for (const std::string far_opt : {"attn_round_far=1", "attn_round_far=0"}) {
+        test_wide_shared_rounds(dir, target.string(), drafter.string(), "round_wide=32," + far_opt, kv, true, false, 48);
+        test_batch_rows_rounds(dir, target.string(), drafter.string(), false, far_opt, kv, 48);
       }
   }
 }
