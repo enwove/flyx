@@ -7746,8 +7746,7 @@ void tuning_unlisted_device() {
     require(moe_expert_tasks(by_pro, nvfp4, 2, 2304) && !any,
             "an unlisted GPU: no whole-expert task (the dp4a tile's tasks at every row count)");
   }
-  // (This is the list of what an sm_120 GPU without a table does not take: another own-table key or list of rules
-  // adds its require here, `named` against `unlisted` as above.)
+  // (Every own-table key and rule list of the tables is held here, `named` against `unlisted`.)
   // a wide round's launches: the rows a launch of its packed GEMMs takes, the blocks its relative attention gives a
   // row and KV head
   require(named.kernels.round_wide == 32 && named.kernels.rel_wide_waves == 3 && named.kernels.rel_wide_least == 5 &&
