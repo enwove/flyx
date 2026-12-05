@@ -834,9 +834,11 @@ deduplicates them locally
 path/order/borrowed axes and a real apply/refuse protocol. The selector prices
 a wall pass only on an exact match of full candidate identity (`candidate_id`
 `L/E/D/H/S/R`), pass position, scope, and actual pass rows (no interpolation,
-no wildcard: an unidentified or stripped-prefix wall entry is a miss), validates
-quotes against the passes that actually run rather than nominal width alone
-when only a short tail executes, rejects non-finite or negative timings
+no wildcard: an unidentified or stripped-prefix wall entry is a miss), requires
+applicable evidence for every executed full-width pass while validating
+short-only workloads against the actual short pass that executes (keeping
+partial diagnostics when executed full passes are quoted and a prompt-forced
+short tail is unquoted), rejects non-finite or negative timings
 everywhere, prices compute plus transfer serially unless the single selected
 entry carries overlap evidence with exact full `candidate_id` and position
 (`StartupMeasurements::Quote` with kind, scope, `candidate_id`, `pass_pos`, and

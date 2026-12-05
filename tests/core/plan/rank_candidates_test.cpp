@@ -1088,6 +1088,60 @@ int main() {
           "128-row prompt without a 128-row quote still refuses cleanly");
   }
 
+  {  // Mixed full-pass + tail workloads: every executed full-width pass requires
+    // evidence; a tail quote alone never admits a candidate whose full pass has
+    // no quote, while a quoted full pass with an unquoted prompt-forced tail
+    // keeps its partial diagnostic.
+    auto mixed_600 = [] {
+      auto in = base_inputs();
+      in.ledger.levels = {level(1, 0, 100, 8)};
+      in.grid.base_rows = 512;
+      in.grid.max_rows = 512;
+      in.workload.prompt_start = 0;
+      in.workload.prompt_rows = 600;
+      in.workload.decode_tokens = 0;
+      reworkspace(in);
+      return in;
+    };
+    {
+      // 600-row /R512 with ONLY a tail quote at (pos=512, rows=88) and no
+      // quote for (pos=0, rows=512): refused, zero ranked candidates.
+      auto in = mixed_600();
+      quote(in.measured, 88, 4.0, Kind::wall_end_to_end, false, "", "L1/E0/D0/H0/S0/R512", 512);
+      std::vector<plan::RejectedCandidate> refused;
+      const auto ranked = plan::rank_candidates(in, &refused);
+      check(ranked.empty() && refused_with(refused, "no wall, compute, or bound quote for 512 rows"),
+            "600-row /R512 with only a tail quote refuses the unquoted 512-row full pass");
+    }
+    {
+      // 600-row /R512 with a valid quote for (pos=0, rows=512) and no quote for
+      // (pos=512, rows=88): keeps the partial diagnostic (totals disengaged).
+      auto in = mixed_600();
+      quote(in.measured, 512, 20.0, Kind::wall_end_to_end, false, "", "L1/E0/D0/H0/S0/R512", 0);
+      std::vector<plan::RejectedCandidate> refused;
+      const auto ranked = plan::rank_candidates(in, &refused);
+      check(ranked.size() == 1 && refused.empty(),
+            "600-row /R512 with quoted full pass and unquoted tail is not refused");
+      if (ranked.size() == 1) {
+        check(!ranked[0].compute_quoted && !ranked[0].whole_ms && !ranked[0].prefill_ms &&
+                  ranked[0].partial_link_ms > 0,
+              "600-row /R512 with quoted full pass and unquoted tail keeps partial diagnostic");
+      }
+    }
+    {
+      // 1024-row /R512 with a valid wall quote only for (pos=0, rows=512) and
+      // none for (pos=512, rows=512): refused because the second full pass lacks evidence.
+      auto in = mixed_600();
+      in.workload.prompt_rows = 1024;
+      reworkspace(in);
+      quote(in.measured, 512, 20.0, Kind::wall_end_to_end, false, "", "L1/E0/D0/H0/S0/R512", 0);
+      std::vector<plan::RejectedCandidate> refused;
+      const auto ranked = plan::rank_candidates(in, &refused);
+      check(ranked.empty() && refused_with(refused, "no wall, compute, or bound quote for 512 rows"),
+            "1024-row /R512 missing quote on its second full pass refuses cleanly");
+    }
+  }
+
   {  // Non-finite timings (NaN, +Inf, -Inf) are rejected everywhere across all
     // quote kinds, even when another valid quote enables the scope: never
     // clamped to 0, never granting coverage, never corrupting WiderIsSlower.

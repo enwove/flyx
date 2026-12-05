@@ -470,15 +470,18 @@ std::vector<OffloadCandidate> rank_candidates(const CandidateInputs& in, std::ve
       out.workspace_quoted = true;
       double priced_prefill_ms = 0, link_bytes = 0, partial_link_ms = 0;
       bool covered = true, compute_quoted = true, timing_looks_wrong = false;
-      bool any_pass_quoted = false, link_valid = true;
+      bool any_pass_quoted = false, ran_full_pass = false, missing_full_pass_quote = false;
+      bool link_valid = true;
       int first_unquoted_rows = 0;
-      // Validate and price the actual passes that run (at, tail). Nominal
-      // rows_per_pass is checked only where a full pass actually executes: a
-      // short-tail prompt looks up its actual pass width instead. Where the
-      // scope holds valid quotes and no pass matches any wall, compute, or
-      // bound quote, refuse the width (never fabricating zero or guessing).
+      // Validate and price the actual passes that run (at, tail). Every
+      // executed full pass (tail == rows_per_pass) must have applicable
+      // evidence when the scope holds quotes; a short-only prompt validates
+      // its actual short pass instead, while a quoted full width with an
+      // unquoted prompt-forced tail keeps its partial diagnostic.
       for (int at = reused; at < begin;) {
         const int tail = std::min(rows_per_pass, begin - at);
+        const bool is_full_pass = (tail == rows_per_pass);
+        if (is_full_pass) ran_full_pass = true;
         const double pass_link = prefill_link_bytes(in.shape, rows_per_pass, p, at, at + tail);
         const double pass_link_ms = pass_link / rate;
         if (!std::isfinite(pass_link) || pass_link < 0 || !std::isfinite(pass_link_ms) || pass_link_ms < 0) {
@@ -528,9 +531,15 @@ std::vector<OffloadCandidate> rank_candidates(const CandidateInputs& in, std::ve
               if (!(bound.overlap && pass_link <= bound.ms * rate + 1e-6)) covered = false;
               compute_quoted = false;
             } else {
-              // Unmeasured tail (or no curve at all): the link subtotal stays
-              // known, but no compute term enters the total: coverage unknown.
-              if (first_unquoted_rows == 0) first_unquoted_rows = tail;
+              // Unmeasured pass (or no curve at all): full-pass misses refuse
+              // below when the scope holds quotes; an unquoted prompt-forced
+              // short tail leaves a link-only partial diagnostic.
+              if (is_full_pass) {
+                missing_full_pass_quote = true;
+                first_unquoted_rows = tail;
+              } else if (first_unquoted_rows == 0) {
+                first_unquoted_rows = tail;
+              }
               compute_quoted = false;
               covered = false;
             }
@@ -539,7 +548,8 @@ std::vector<OffloadCandidate> rank_candidates(const CandidateInputs& in, std::ve
         at += tail;
       }
       if (!link_valid) continue;
-      if (any_quotes && reused < begin && !any_pass_quoted) {
+      if (any_quotes && reused < begin &&
+          ((ran_full_pass && missing_full_pass_quote) || (!ran_full_pass && !any_pass_quoted))) {
         refuse(id, "no wall, compute, or bound quote for " + std::to_string(first_unquoted_rows) + " rows");
         continue;
       }
