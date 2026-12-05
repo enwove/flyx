@@ -5053,15 +5053,18 @@ void test_scheduler_shared(const std::filesystem::path& dir, const std::string& 
 
 // Gates 2 and 3 on the prompt passes of a file with Inkling-2-Mini's heads (head dim 128, three query heads a KV head,
 // relative dim 16), whose layers take kernels no other tiny file reaches.  A 2,100-token prompt in passes of 1,024
-// rows: the second pass is far enough into a layer without a sliding window for the layer to lend its rows' softmax
-// state to the far kernel (rows x keys beyond the bias extent >= 2^20: rel_far_pass), the first pass and the last
-// (52 rows) run on one kernel.  And in passes of 1,000 rows, where a row's group of 16 rows, and so the key tiles the
-// far kernel takes of it, are others.  In each size, against the default options (the KV head's group a block of 32
-// rows, the far kernel, the warp prep): the far kernel off (attn_far_tiles=0), a head a block (attn_gqa_block=0), the
-// wide kernel's blocks of 12 warps (attn_gqa_block=2) and the block prep (attn_prep_warp=0) give the logits after 16
-// greedy tokens bit for bit, those tokens, and the bytes of the checkpoint at the prompt's end (every position's K
-// and V of every visit, which a row's attention in the visits before it decides); the generic layers (fusion=0) the
-// tokens; and the two pass sizes each other's logits and tokens (contract K).  Over binary16 and FP8 caches.
+// rows, the far kernel in the passes of 2^20 rows times far keys or more (option attn_far_pairs, named here: a GPU's
+// own table names its count, and a GPU without one runs no far kernel): the second pass is far enough into a layer
+// without a sliding window for the layer to lend its rows' softmax state to the far kernel (rel_far_pass), the first
+// pass and the last (52 rows) run on one kernel.  And in passes of 1,000 rows, where a row's group of 16 rows, and so
+// the key tiles the far kernel takes of it, are others.  In each size, against the options' defaults with that count
+// (the KV head's group a block of 32 rows or the GPU's table's block, the far kernel, the warp prep): the far kernel
+// off (attn_far_tiles=0) and in every pass whose last row has a far key (attn_far_pairs=1: the first pass, which
+// starts before the bias extent, and the last), a head a block (attn_gqa_block=0), the wide kernel's blocks of 12
+// warps (attn_gqa_block=2) and the block prep (attn_prep_warp=0) give the logits after 16 greedy tokens bit for bit,
+// those tokens, and the bytes of the checkpoint at the prompt's end (every position's K and V of every visit, which
+// a row's attention in the visits before it decides); the generic layers (fusion=0) the tokens; and the two pass
+// sizes each other's logits and tokens (contract K).  Over binary16 and FP8 caches.
 void test_heads_prompt_passes(const std::string& model, const std::string& what) {
   std::vector<int32_t> prompt(2100);
   for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = int32_t(10 + (i * 37 + (i / 17) * 13) % 240);
@@ -5070,8 +5073,13 @@ void test_heads_prompt_passes(const std::string& model, const std::string& what)
     std::vector<float> logits;
     std::vector<uint8_t> state;
   };
+  const std::string pairs = "attn_far_pairs=1048576";  // the far kernel's passes, on any GPU
   auto run = [&](int kv, int chunk, const std::string& opts) {
-    const LoadOpts o{.max_ctx = 2304, .prefill_chunk = chunk, .kv = kv, .kv_method = "exact", .backend_opts = opts};
+    const LoadOpts o{.max_ctx = 2304,
+                     .prefill_chunk = chunk,
+                     .kv = kv,
+                     .kv_method = "exact",
+                     .backend_opts = opts.empty() ? pairs : pairs + "," + opts};
     auto e = load_engine(model, "cuda", o);
     if (e->prefill_chunk() != chunk) throw std::runtime_error("prefill_chunk " + std::to_string(chunk) + " not taken");
     Session s(e.get());
@@ -5095,10 +5103,12 @@ void test_heads_prompt_passes(const std::string& model, const std::string& what)
       const std::string rows = std::to_string(chunk) + "-row passes";
       const Passes want = run(kv, chunk, "");
       check(want.tokens.size() == 16 && !want.state.empty(), tag + ": a 2,100-token prompt in " + rows);
-      for (const char* opt : {"attn_far_tiles=0", "attn_gqa_block=0", "attn_gqa_block=2", "attn_prep_warp=0"}) {
+      for (const char* opt :
+           {"attn_far_tiles=0", "attn_far_pairs=1", "attn_gqa_block=0", "attn_gqa_block=2", "attn_prep_warp=0"}) {
         const Passes got = run(kv, chunk, opt);
         check(same_logits(got, want) && same_tokens(got.tokens, want.tokens) && got.state == want.state,
-              tag + ", " + rows + ": " + opt + " == the default options, logits, tokens and the checkpoint's bytes");
+              tag + ", " + rows + ": " + opt + " == the options' defaults with " + pairs +
+                  ", logits, tokens and the checkpoint's bytes");
       }
       check(same_tokens(run(kv, chunk, "fusion=0").tokens, want.tokens),
             tag + ", " + rows + " Gate 2: fusion=0 == fusion=1");

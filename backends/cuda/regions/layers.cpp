@@ -2336,7 +2336,7 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
         // A prompt pass far into a global layer lends its rows' softmax state to the far key tiles' kernel (option
         // attn_far_tiles).
         RelWindow lent;
-        if (!ps.round && rv.b.attn_state && rel_far_pass(s->position, R, a.rel_extent, a.window))
+        if (!ps.round && rv.b.attn_state && rel_far_pass(L, s->position, R, a.rel_extent, a.window))
           lent.far_state = rv.b.attn_state;
         rel_attention(rv.b.qbuf, rv.b.rel_q, (kb.vk && !direct_kv) ? kb.staged() : kb.ref(), a.rel_bias, rv.b.sink,
                       nh, rv.b.proj + q_dim, rv.ld_proj, nh, nkv, hd, dr, a.rel_extent, a.window, R, s->P,

@@ -309,7 +309,10 @@ struct KernelOptions {
                                    // logits without a branch a pair
   bool attn_far_tiles = true;      // ... a global layer's key tiles beyond the bias extent on a kernel without the bias
                                    // (12 warps a block), its softmax state handed to the other (RelWindow::far_state)
-  bool attn_prep_warp = true;      // ... its prep (clips, norms, K/V cache writes, a low-bit copy on the range grid):
+  int attn_far_pairs = 0;          // ... in the passes whose rows times the keys their last row has beyond the bias
+                                   // extent number this many or more (rel_far_pass); 0: in no pass.  The backend: the
+                                   // GPU's own table's (gemm_tuning_attn_far) unless option attn_far_pairs says
+  bool attn_prep_warp = true;     // ... its prep (clips, norms, K/V cache writes, a low-bit copy on the range grid):
                                    // a warp a (row, head), no barriers
   bool attn_out_q8 = true;         // ... FP8 caches: the flash kernel writes the out projection's 8-bit rows
   bool attn_res_lean = true;       // Inkling-2 prompt passes: the Block Attention Residuals mixes of four queries in
@@ -2658,13 +2661,11 @@ struct RelWindow {
   // (option attn_far_tiles; rel_far_pass says which passes gain).  Null: every tile on one kernel.  The same bits.
   float* far_state = nullptr;
 };
-// Whether a prompt pass of `rows` rows from `position` gains from the far kernel: its rows times the keys its last
-// row has beyond the bias extent are kRelFarPairs or more.  The second launch costs what about a third of that many
-// pairs gain (RTX PRO 6000 Blackwell: 12 us; a pass of 64 rows 2048 positions in is 8% slower with it, one of 838
-// rows at 4096 30% faster; RTX 5090, behind the group's block and a head's: 7 and 20% slower, 31 and 17% faster),
-// and a group of 16 rows without far keys takes no part in it.
-constexpr long long kRelFarPairs = 1ll << 20;
-bool rel_far_pass(int position, int rows, int rel_extent, int window);
+// Whether a prompt pass of `rows` rows from `position` takes the far kernel on the launch's GPU: its rows times the
+// keys its last row has beyond the bias extent are the launch's attn_far_pairs or more (KernelOptions: the pairs
+// from which the second launch pays on that GPU, its own table's; 0: no pass does).  A group of 16 rows without far
+// keys takes no part in it.
+bool rel_far_pass(const Launch& L, int position, int rows, int rel_extent, int window);
 // The splits of a round's partials with which rel_attention's kernel at head dim 128 has room for a row's far key
 // tiles (option attn_round_far): its 48 near splits and the 16 far ones after them.
 constexpr int kRelRoundPartSplits = 64;

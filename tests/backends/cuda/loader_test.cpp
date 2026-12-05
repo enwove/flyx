@@ -7404,25 +7404,28 @@ BackendOptions settled_on(const char* device, int cc, const char* text = nullptr
   return o;
 }
 
-// A round's far key tiles of relative-position attention go on binary16 tensor cores from the count of the GPU's
-// own table (gemm_tuning_attn_far, take_table_counts; option attn_round_far): other bits for such a row than the
-// float32 kernel's, so off on every GPU whose own table names none.  The two GPUs the kernel was measured on take
-// their tables'; the Workstation Edition, whose table inherits the Server Edition's, a GPU that runs a table as its
-// architecture's and a GPU of any other table or of none take none; an option given stands on any GPU, a 0 against
-// a table's count too; and the options' line says what a load runs.
+// The far key tiles of relative-position attention are the counts of a GPU's own table (gemm_tuning_attn_far,
+// take_table_counts): the tiles from which a round's row takes them on binary16 tensor cores (option attn_round_far:
+// other bits for such a row than the float32 kernel's, so off on every GPU whose own table names none) and the rows
+// times far keys from which a prompt pass takes them on a kernel of their own (option attn_far_pairs).  The two GPUs
+// they were measured on take their tables'; the Workstation Edition, whose table inherits the Server Edition's, a
+// GPU that runs a table as its architecture's and a GPU of any other table or of none take neither; an option given
+// stands on any GPU, a 0 against a table's count too; and the options' line says what a load runs.
 void tuning_attn_far() {
   const KernelOptions own;  // the options' defaults
-  require(own.attn_round_far == 0, "the options' own: no far tile on tensor cores in a round");
+  require(own.attn_round_far == 0 && own.attn_far_pairs == 0,
+          "the options' own: no far tile on tensor cores in a round, no far kernel in a prompt pass");
   const BackendOptions pro = settled_on("NVIDIA RTX PRO 6000 Blackwell Server Edition", 120);
   const BackendOptions rtx5090 = settled_on("NVIDIA GeForce RTX 5090", 120);
   require(pro.kernels.tuning == gemm_tuning_named("rtxpro6000") && pro.kernels.tuning_arch == 0 &&
-              pro.kernels.attn_round_far == 128,
-          "the RTX PRO 6000 Blackwell Server Edition takes its table's far tiles: a round's row from 128");
+              pro.kernels.attn_round_far == 128 && pro.kernels.attn_far_pairs == 1 << 20,
+          "the RTX PRO 6000 Blackwell Server Edition takes its table's far tiles: a round's row from 128, a prompt "
+          "pass from 2^20 rows times far keys");
   require(rtx5090.kernels.tuning == gemm_tuning_named("rtx5090") && rtx5090.kernels.tuning_arch == 0 &&
-              rtx5090.kernels.attn_round_far == 128,
+              rtx5090.kernels.attn_round_far == 128 && rtx5090.kernels.attn_far_pairs == 1 << 20,
           "the RTX 5090 takes its table's far tiles");
-  // No other table names a count (a new one comes with its GPU's measurement and its accuracy), and a table run by
-  // a GPU it does not name gives none.
+  // No other table names a count (a new one comes with its GPU's measurement and, for attn_round_far, its accuracy),
+  // and a table run by a GPU it does not name gives none.
   const std::string names = gemm_tuning_names();
   for (size_t at = 0; at < names.size();) {
     const size_t end = std::min(names.find(", ", at), names.size());
@@ -7432,7 +7435,7 @@ void tuning_attn_far() {
     int round_far = -1, far_pairs = -1;
     gemm_tuning_attn_far(tuning, 0, &round_far, &far_pairs);
     const bool measured = name == "rtxpro6000" || name == "rtx5090";
-    require(measured ? round_far > 0 : round_far == 0,
+    require(measured ? round_far > 0 && far_pairs > 0 : round_far == 0 && far_pairs == 0,
             ("table " + name + ": far tiles on the GPUs they were measured on alone").c_str());
     gemm_tuning_attn_far(tuning, 120, &round_far, &far_pairs);
     require(round_far == 0 && far_pairs == 0, ("table " + name + " as an architecture's: no far tiles").c_str());
@@ -7459,22 +7462,41 @@ void tuning_attn_far() {
     const BackendOptions o = settled_on(d.name, d.cc);
     require(o.kernels.tuning == (d.table ? gemm_tuning_named(d.table) : -1) && o.kernels.tuning_arch == d.arch,
             (std::string(d.name) + ": the table it runs").c_str());
-    require(o.kernels.attn_round_far == 0 && describe(o) == "defaults",
-            (std::string(d.name) + ": no far tile on tensor cores").c_str());
-    const BackendOptions given = settled_on(d.name, d.cc, "attn_round_far=96");
-    require(given.kernels.attn_round_far == 96, (std::string(d.name) + ": the options' far tiles").c_str());
+    require(o.kernels.attn_round_far == 0 && o.kernels.attn_far_pairs == 0 && describe(o) == "defaults",
+            (std::string(d.name) + ": no far tile on tensor cores, no far kernel in a prompt pass").c_str());
+    const BackendOptions given = settled_on(d.name, d.cc, "attn_round_far=96,attn_far_pairs=4096");
+    require(given.kernels.attn_round_far == 96 && given.kernels.attn_far_pairs == 4096,
+            (std::string(d.name) + ": the options' far tiles").c_str());
   }
-  // The option given: over a table's count, a 0 too, and said in the options' line; the table's count is said there
-  // as well (what the load runs).
-  const BackendOptions off = settled_on("NVIDIA GeForce RTX 5090", 120, "attn_round_far=0");
-  require(off.attn_round_far_given && off.kernels.attn_round_far == 0 &&
-              describe(off).find("attn_round_far=0") != std::string::npos,
-          "attn_round_far=0 stands against the table's count, and is said");
+  // The options given: over a table's counts, a 0 too, and said in the options' line; the tables' counts are said
+  // there as well (what the load runs).
+  const BackendOptions off = settled_on("NVIDIA GeForce RTX 5090", 120, "attn_round_far=0,attn_far_pairs=0");
+  require(off.attn_round_far_given && off.attn_far_pairs_given && off.kernels.attn_round_far == 0 &&
+              off.kernels.attn_far_pairs == 0 &&
+              describe(off).find("attn_round_far=0") != std::string::npos &&
+              describe(off).find("attn_far_pairs=0") != std::string::npos,
+          "attn_round_far=0 and attn_far_pairs=0 stand against the table's counts, and are said");
   const BackendOptions more = settled_on("NVIDIA RTX PRO 6000 Blackwell Server Edition", 120, "attn_round_far=1");
-  require(more.kernels.attn_round_far == 1, "attn_round_far given");
-  require(!resolved(nullptr, {}).attn_round_far_given &&
-              describe(pro).find("attn_round_far=128") != std::string::npos,
+  require(more.kernels.attn_round_far == 1 && more.kernels.attn_far_pairs == 1 << 20,
+          "attn_round_far given, attn_far_pairs the table's");
+  require(!resolved(nullptr, {}).attn_round_far_given && !resolved(nullptr, {}).attn_far_pairs_given &&
+              describe(pro).find("attn_round_far=128") != std::string::npos &&
+              describe(pro).find("attn_far_pairs=1048576") != std::string::npos,
           "a table's far tiles in the options' line");
+  // What takes a prompt pass to the far kernel: the launch's count against the pass's rows times the keys its last
+  // row has beyond the bias extent; never without a count, on a sliding-window layer or before the extent.
+  KernelOptions k;
+  Launch L;
+  L.opt = &k;
+  require(!rel_far_pass(L, 1 << 20, 4096, 1024, 0), "no count: no pass takes the far kernel");
+  k.attn_far_pairs = 1 << 20;
+  require(rel_far_pass(L, 1024, 1024, 1024, 0) && !rel_far_pass(L, 1023, 1024, 1024, 0) &&
+              rel_far_pass(L, 0, 4096, 1024, 0) && !rel_far_pass(L, 2048, 64, 1024, 0) &&
+              !rel_far_pass(L, 1 << 20, 4096, 1024, 1024) && !rel_far_pass(L, 0, 1024, 1024, 0),
+          "a pass takes the far kernel from the count's rows times far keys on, on a layer without a sliding window");
+  k.attn_far_pairs = 1;
+  require(rel_far_pass(L, 1024, 17, 1024, 0) && !rel_far_pass(L, 1000, 24, 1024, 0),
+          "a count of 1: every pass whose last row has a key beyond the bias extent");
 }
 }  // namespace
 

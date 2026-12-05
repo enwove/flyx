@@ -84,6 +84,12 @@ rel_round_wide_least = 5
 # GPU's alone, as the RTX PRO 6000 Blackwell Server Edition's is that GPU's: no table inherits it, and an sm_120
 # GPU that runs this table as its architecture's takes none and keeps the float32 kernel alone.
 attn_round_far = 128
+# Its prompt passes (more than 16 rows) take those tiles on a kernel of their own, which carries no bias and hands
+# its softmax state to the pass's other kernel (k_rel_flash_prefill_far; option attn_far_tiles), where the pass's
+# rows times the keys its last row has beyond the bias extent number 2^20 or more (rel_far_pass; option
+# attn_far_pairs): from there the second launch pays on this GPU.  The same bits whatever the count.  A table's own
+# count as well: a GPU without one keeps every pass on one kernel.
+attn_far_pairs = 1048576
 
 # Inkling-2-Mini's relative-position attention in prompt passes (24 query heads over 8 KV heads, head dim 128): a head
 # a block.  `cuda_bench tune rel_flash`, 2026-12-03, RTX 5090 32 GB, driver 595.112.07, a sliding-window pass of 4096

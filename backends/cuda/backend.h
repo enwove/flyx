@@ -254,6 +254,7 @@ struct BackendOptions {
   bool prefetch_k_given = false; // counts of guessed experts do not apply
   bool ahead_blocks_given = false;  // ... option ahead_blocks: nor its count of blocks that ask L2 ahead
   bool attn_round_far_given = false;  // ... option attn_round_far: nor its far key tiles of a round's row
+  bool attn_far_pairs_given = false;  // ... option attn_far_pairs: nor its rows times far keys of a prompt pass
   bool round_wide_given = false; // option round_wide was given: the GPU table's blocks_round_wide does not apply
   bool full_draft_head = false;  // draft_head=full: draft logits from the whole (NVFP4) head, not draft_pick
   // eagle4_tree=BEAMxSTEPS: EAGLE-4's draft trees, the nodes a step keeps and the steps a tree takes (0: as its width
@@ -2418,10 +2419,10 @@ size_t prefill_rows_bytes(const flyx_bmodel* m, int rows);
 // does.
 bool resolve_tuning(BackendOptions* r, std::string* why, int* arch_cc = nullptr);
 // The counts of the options' table into the options, where the options name none: its guessed experts (guess_experts,
-// prefetch_experts) and its far key tiles of relative-position attention (attn_round_far, a round's row).  A count
-// is the measurement of the GPUs the table names, so a GPU that runs the table as its architecture's (arch_cc, as
-// resolve_tuning gives it: no table of its own) keeps the options' own: no far tile on tensor cores in a round,
-// whose rows then have the float32 kernel's bits on every such GPU.
+// prefetch_experts) and its far key tiles of relative-position attention (attn_round_far, a round's row; and
+// attn_far_pairs, a prompt pass).  A count is the measurement of the GPUs the table names, so a GPU that runs the
+// table as its architecture's (arch_cc, as resolve_tuning gives it: no table of its own) keeps the options' own:
+// no far tile on tensor cores in a round, whose rows then have the float32 kernel's bits on every such GPU.
 void take_table_counts(BackendOptions* r, int arch_cc);
 // A model's row needs, the passes' alignment and the rounds' widest rows (open, and the load estimate's sizing).
 void settle_rows(flyx_bmodel* m, const flyx_model_desc& d,

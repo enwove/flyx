@@ -968,6 +968,17 @@ const std::vector<OptionSpec>& option_specs() {
       kernel_int_choice_opt("attn_gqa_block", &KernelOptions::attn_gqa_block, {"0", "1", "2"}),
       kernel_flag_opt("attn_full_tiles", &KernelOptions::attn_full_tiles),
       kernel_flag_opt("attn_far_tiles", &KernelOptions::attn_far_tiles),
+      {"attn_far_pairs",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         if (!parse_whole_val(key, val, &o->kernels.attn_far_pairs, err)) return false;
+         o->attn_far_pairs_given = true;
+         return true;
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         return o.attn_far_pairs_given || o.kernels.attn_far_pairs != def.kernels.attn_far_pairs
+                    ? "attn_far_pairs=" + std::to_string(o.kernels.attn_far_pairs)
+                    : "";
+       }},
       kernel_flag_opt("attn_prep_warp", &KernelOptions::attn_prep_warp),
       kernel_flag_opt("proj_norm_q8", &KernelOptions::proj_norm_q8),
       kernel_flag_opt("attn_out_q8", &KernelOptions::attn_out_q8),
@@ -1417,6 +1428,7 @@ void take_table_counts(BackendOptions* r, int arch_cc) {
   int round_far = 0, far_pairs = 0;
   gemm_tuning_attn_far(r->kernels.tuning, arch_cc, &round_far, &far_pairs);
   if (!r->attn_round_far_given) r->kernels.attn_round_far = round_far;
+  if (!r->attn_far_pairs_given) r->kernels.attn_far_pairs = far_pairs;
   if (arch_cc) return;
   if (const int n = gemm_tuning_guess_experts(r->kernels.tuning); n > 0 && !r->guess_k_given) r->kernels.guess_k = n;
   if (const int n = gemm_tuning_prefetch_experts(r->kernels.tuning); n > 0 && !r->prefetch_k_given)
