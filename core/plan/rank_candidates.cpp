@@ -25,10 +25,9 @@ bool workspace_at(const CandidateInputs& in, int rows_per_pass, uint64_t* bytes)
   return false;
 }
 
-// Placement identity of a level: the L/E/D/H/S prefix of a candidate_id
-// (no /R rows suffix; rows bind separately). Timing quotes carry this
-// identity plus their width and pass position; wall time and overlap need
-// all three exact, compute serial pricing accepts unidentified entries.
+// Placement prefix (L/E/D/H/S, without /R): used ONLY to group full-width
+// passes across nominal widths in WiderIsSlower; wall and overlap quotes bind
+// strictly to the full candidate_id including /R<rows_per_pass>.
 std::string level_id_of(const LedgerQuote::Level& level) {
   char buf[160];
   std::snprintf(buf, sizeof(buf), "L%d/E%d/D%d/H%d/S%d", level.gpu_layers, level.gpu_experts_per_layer,
@@ -36,79 +35,99 @@ std::string level_id_of(const LedgerQuote::Level& level) {
   return buf;
 }
 
+// Parses a full candidate_id (".../R<nominal>") into its placement prefix and
+// positive nominal rows_per_pass. Returns false if /R is absent or malformed.
+bool parse_nominal_rows(const std::string& candidate_id, std::string* level_prefix, int* nominal_rows) {
+  const size_t pos = candidate_id.rfind("/R");
+  if (pos == std::string::npos || pos == 0 || pos + 2 >= candidate_id.size()) return false;
+  int64_t val = 0;
+  for (size_t i = pos + 2; i < candidate_id.size(); ++i) {
+    const char c = candidate_id[i];
+    if (c < '0' || c > '9') return false;
+    val = val * 10 + (c - '0');
+    if (val > INT32_MAX) return false;
+  }
+  if (val <= 0) return false;
+  if (level_prefix) *level_prefix = candidate_id.substr(0, pos);
+  if (nominal_rows) *nominal_rows = int(val);
+  return true;
+}
+
+// Quote sanity: matching scope, positive rows, and finite non-negative timing.
+// Non-finite (NaN / +-Inf) or negative timings are rejected everywhere.
+bool valid_quote(const StartupMeasurements::Quote& q, const std::string& scope) {
+  return q.scope == scope && q.rows > 0 && std::isfinite(q.ms) && q.ms >= 0.0;
+}
+
 // One selected sample: the entry's ms plus whether THAT entry grants
 // overlap. Overlap is never borrowed from a second entry and never inferred
-// across widths: it holds only where the single selected entry carries
-// overlap_evidenced with exact placement and pass position.
+// across widths or candidates: it holds only where the single selected entry
+// carries overlap_evidenced with exact full candidate_id and pass position.
 struct Sample {
   double ms = 0;
   bool overlap = false;
   bool found = false;
 };
 
-// Whether an entry may price serial compute for this placement and pass: an
-// entry set for another placement or position never prices here (unknown
+// Whether an entry may price serial compute for this full candidate and pass:
+// an entry set for another candidate or position never prices here (unknown
 // identity on the entry is the legacy fallback and may price serially, but
 // never wall time and never overlap credit).
-bool serial_compatible(const StartupMeasurements::Quote& q, const std::string& scope, const std::string& level_id,
+bool serial_compatible(const StartupMeasurements::Quote& q, const std::string& scope, const std::string& id,
                        int at) {
-  if (q.scope != scope || q.rows <= 0 || q.ms < 0) return false;
-  if (!q.candidate_id.empty() && q.candidate_id != level_id) return false;
+  if (!valid_quote(q, scope)) return false;
+  if (!q.candidate_id.empty() && q.candidate_id != id) return false;
   if (q.pass_pos && *q.pass_pos != at) return false;
   return true;
 }
 
-// Exact wall price for this placement, pass, and width: non-empty exact
-// placement match, explicit exact pass position, exact measured width. No
-// interpolation, no wildcard: an untargeted wall entry is a miss.
+// Exact wall price for this full candidate_id, pass position, and actual pass
+// rows: non-empty exact full candidate_id match, explicit exact pass position,
+// exact measured rows. No interpolation, no wildcard: an untargeted or
+// stripped-prefix wall entry is a miss.
 Sample select_wall(const std::vector<StartupMeasurements::Quote>& quotes, const std::string& scope,
-                   const std::string& level_id, int at, int rows_per_pass) {
+                   const std::string& id, int at, int pass_rows) {
   for (const auto& q : quotes) {
-    if (q.kind != StartupMeasurements::Kind::wall_end_to_end) continue;
-    if (q.scope != scope || q.rows <= 0 || q.ms < 0) continue;
-    if (q.candidate_id.empty() || q.candidate_id != level_id) continue;
+    if (q.kind != StartupMeasurements::Kind::wall_end_to_end || !valid_quote(q, scope)) continue;
+    if (q.candidate_id.empty() || q.candidate_id != id) continue;
     if (!q.pass_pos || *q.pass_pos != at) continue;
-    if (q.rows != rows_per_pass) continue;
-    return {std::max(0.0, q.ms), false, true};
+    if (q.rows != pass_rows) continue;
+    return {q.ms, false, true};
   }
   return {};
 }
 
-// Compute (or bound) price for this placement, pass, and width: the exact
-// entry where one carries this placement and position, else linear
-// interpolation between bracketing entries of one compatible identity
-// group (most identified first). Overlap comes only from a single exact
-// entry unanimously carrying it with exact identity; interpolated widths
+// Compute (or bound) price for this full candidate_id, pass position, and
+// actual pass rows: the exact entry where one carries this full candidate_id
+// and position, else linear interpolation between bracketing entries of one
+// compatible identity group (most identified first). Overlap comes only from a
+// strict exact-identity match unanimously carrying it; interpolated widths
 // never claim overlap.
 Sample select_compute(const std::vector<StartupMeasurements::Quote>& quotes, StartupMeasurements::Kind kind,
-                      const std::string& scope, const std::string& level_id, int at, int rows_per_pass) {
+                      const std::string& scope, const std::string& id, int at, int pass_rows) {
   std::vector<const StartupMeasurements::Quote*> exact;
   for (const auto& q : quotes) {
     if (q.kind != kind) continue;
-    if (!serial_compatible(q, scope, level_id, at)) continue;
-    if (q.rows == rows_per_pass) exact.push_back(&q);
+    if (!serial_compatible(q, scope, id, at)) continue;
+    if (q.rows == pass_rows) exact.push_back(&q);
   }
   if (!exact.empty()) {
-    // Prefer identified entries over the legacy fallback; overlap only on
-    // unanimous evidence with exact placement and position throughout.
+    // Prefer exact full candidate_id + pass_pos over less-identified entries;
+    // overlap holds only where strict matches unanimously carry overlap_evidenced.
     const StartupMeasurements::Quote* strict = nullptr;
-    for (const auto* q : exact)
-      if (!q->candidate_id.empty() && q->candidate_id == level_id && q->pass_pos && *q->pass_pos == at) {
-        strict = q;
-        break;
+    bool overlap = true;
+    for (const auto* q : exact) {
+      if (!q->candidate_id.empty() && q->candidate_id == id && q->pass_pos && *q->pass_pos == at) {
+        if (!strict) strict = q;
+        if (!q->overlap_evidenced) overlap = false;
       }
-    bool overlap = false;
-    if (strict) {
-      overlap = true;
-      for (const auto* q : exact)
-        if (!(!q->candidate_id.empty() && q->candidate_id == level_id && q->pass_pos && *q->pass_pos == at &&
-               q->overlap_evidenced)) {
-          overlap = false;
-          break;
-        }
-      return {std::max(0.0, strict->ms), overlap, true};
     }
-    return {std::max(0.0, exact.front()->ms), false, true};
+    if (strict) return {strict->ms, overlap, true};
+    for (const auto* q : exact)
+      if (q->candidate_id == id) return {q->ms, false, true};
+    for (const auto* q : exact)
+      if (q->pass_pos && *q->pass_pos == at) return {q->ms, false, true};
+    return {exact.front()->ms, false, true};
   }
   // Interpolation groups, most identified first; endpoints must share one
   // compatible identity group, and interpolated widths earn no overlap.
@@ -116,21 +135,22 @@ Sample select_compute(const std::vector<StartupMeasurements::Quote>& quotes, Sta
     std::string id;
     std::optional<int> pos;
   };
-  const Key keys[] = {{level_id, at}, {level_id, std::nullopt}, {"", at}, {"", std::nullopt}};
+  const Key keys[] = {{id, at}, {id, std::nullopt}, {"", at}, {"", std::nullopt}};
   for (const auto& key : keys) {
     const StartupMeasurements::Quote* lo = nullptr;
     const StartupMeasurements::Quote* hi = nullptr;
     for (const auto& q : quotes) {
       if (q.kind != kind) continue;
-      if (!serial_compatible(q, scope, level_id, at)) continue;
+      if (!serial_compatible(q, scope, id, at)) continue;
       if (q.candidate_id != key.id) continue;
       if (q.pass_pos != key.pos) continue;
-      if (q.rows < rows_per_pass && (!lo || q.rows > lo->rows)) lo = &q;
-      if (q.rows > rows_per_pass && (!hi || q.rows < hi->rows)) hi = &q;
+      if (q.rows < pass_rows && (!lo || q.rows > lo->rows)) lo = &q;
+      if (q.rows > pass_rows && (!hi || q.rows < hi->rows)) hi = &q;
     }
     if (lo && hi) {
       const double slope = (hi->ms - lo->ms) / double(hi->rows - lo->rows);
-      return {std::max(0.0, lo->ms + slope * double(rows_per_pass - lo->rows)), false, true};
+      const double ms = lo->ms + slope * double(pass_rows - lo->rows);
+      if (std::isfinite(ms) && ms >= 0.0) return {ms, false, true};
     }
   }
   return {};
@@ -172,6 +192,7 @@ bool decode_bound_holds(const JointShape& shape, const PlanPoint& p, const Candi
   // refuses unknown geometry before this runs, so these are measured.
   const double tpr = tokens_per_round;
   const double budget = 1000.0 * tpr * rate / target_tok_s;
+  if (!std::isfinite(budget) || budget < 0.0) return false;
   const int begin = in.workload.prompt_start + in.workload.prompt_rows;
   const int end = begin + in.workload.decode_tokens;
   if (end <= begin) return true;
@@ -186,7 +207,7 @@ bool decode_bound_holds(const JointShape& shape, const PlanPoint& p, const Candi
   at.erase(std::unique(at.begin(), at.end()), at.end());
   for (const int v : at) {
     const double bytes = round_link_bytes(shape, rows, p, v, in.measured.link.cold_cost, in.measured.link.other_cost);
-    if (bytes > budget + 1e-6) return false;
+    if (!std::isfinite(bytes) || bytes < 0.0 || bytes > budget + 1e-6) return false;
   }
   return true;
 }
@@ -204,12 +225,14 @@ int64_t grid_step(int align, int base_rows) {
   return step;
 }
 
-// Wider-is-slower pairs within one kind, scope, placement, and pass
-// position: a wider width slower per row than a narrower one. Less
-// amortization must not cost more a row, so either endpoint (or the
-// interval between them) is unphysical. Kinds, scopes, placements, and
-// positions never compare across. Lower bounds are coverage evidence only
-// and are never checked here.
+// Wider-is-slower pairs within one kind, scope, comparable identity, and pass
+// position: a wider width slower per row than a narrower one. Quotes compare
+// within the same exact candidate_id (e.g. tail vs full pass on one candidate,
+// or unidentified compute curves), and full-width passes (q.rows == nominal
+// rows of .../R<nominal>) also compare across nominal widths of the same
+// placement prefix and pass position. Kinds, scopes, placements, and positions
+// never compare across. Lower bounds are coverage evidence only and are never
+// checked here.
 std::vector<WiderIsSlower> find_timing_anomalies(const std::vector<StartupMeasurements::Quote>& quotes,
                                                  StartupMeasurements::Kind kind, const std::string& scope) {
   struct Key {
@@ -221,38 +244,64 @@ std::vector<WiderIsSlower> find_timing_anomalies(const std::vector<StartupMeasur
     }
   };
   std::map<Key, std::vector<const StartupMeasurements::Quote*>> groups;
+  std::map<Key, std::vector<const StartupMeasurements::Quote*>> full_width_groups;
   for (const auto& q : quotes) {
-    if (q.kind != kind || q.scope != scope || q.rows <= 0 || q.ms < 0) continue;
+    if (q.kind != kind || !valid_quote(q, scope)) continue;
+    std::string level_prefix;
+    int nominal_rows = 0;
+    const bool has_full_id = parse_nominal_rows(q.candidate_id, &level_prefix, &nominal_rows);
+    if (kind == StartupMeasurements::Kind::wall_end_to_end) {
+      if (!has_full_id || !q.pass_pos) continue;
+    } else {
+      if (!q.candidate_id.empty() && !has_full_id) continue;
+    }
     groups[{q.candidate_id, q.pass_pos}].push_back(&q);
-  }
-  std::vector<WiderIsSlower> out;
-  for (auto& [key, run] : groups) {
-    std::sort(run.begin(), run.end(),
-              [](const StartupMeasurements::Quote* a, const StartupMeasurements::Quote* b) { return a->rows < b->rows; });
-    for (size_t i = 1; i < run.size(); ++i) {
-      const auto& narrow = *run[i - 1];
-      const auto& wide = *run[i];
-      if (narrow.rows <= 0 || wide.rows <= narrow.rows) continue;
-      const double narrow_per_row = narrow.ms / double(narrow.rows);
-      const double wide_per_row = wide.ms / double(wide.rows);
-      if (wide_per_row > narrow_per_row)
-        out.push_back({kind, scope, key.id, key.pos, narrow.rows, wide.rows, narrow_per_row, wide_per_row});
+    if (has_full_id && q.rows == nominal_rows) {
+      full_width_groups[{level_prefix, q.pass_pos}].push_back(&q);
     }
   }
+  std::vector<WiderIsSlower> out;
+  auto check_groups = [&](std::map<Key, std::vector<const StartupMeasurements::Quote*>>& map) {
+    for (auto& [key, run] : map) {
+      std::stable_sort(run.begin(), run.end(), [](const StartupMeasurements::Quote* a, const StartupMeasurements::Quote* b) {
+        return a->rows < b->rows;
+      });
+      run.erase(std::unique(run.begin(), run.end(),
+                            [](const StartupMeasurements::Quote* a, const StartupMeasurements::Quote* b) {
+                              return a->rows == b->rows;
+                            }),
+                run.end());
+      for (size_t i = 1; i < run.size(); ++i) {
+        const auto& narrow = *run[i - 1];
+        const auto& wide = *run[i];
+        if (narrow.rows <= 0 || wide.rows <= narrow.rows) continue;
+        const double narrow_per_row = narrow.ms / double(narrow.rows);
+        const double wide_per_row = wide.ms / double(wide.rows);
+        if (std::isfinite(narrow_per_row) && std::isfinite(wide_per_row) && wide_per_row > narrow_per_row)
+          out.push_back({kind, scope, key.id, key.pos, narrow.rows, wide.rows, narrow_per_row, wide_per_row});
+      }
+    }
+  };
+  check_groups(groups);
+  check_groups(full_width_groups);
   return out;
 }
 
 // Whether a priced pass of `tail` rows draws its cost from a suspect
-// interval of the same timing kind, placement, and pass position: the
-// quoted (or interpolated) time there is unphysical, so the candidate is
+// interval of the same timing kind, candidate/placement, and pass position:
+// the quoted (or interpolated) time there is unphysical, so the candidate is
 // marked. Marking never changes the order.
-bool uses_timing_looks_wrong(int tail, const std::vector<WiderIsSlower>& anomalies, StartupMeasurements::Kind kind,
-                             const std::string& level_id, int at) {
+bool uses_timing_looks_wrong(int tail, int rows_per_pass, const std::vector<WiderIsSlower>& anomalies,
+                             StartupMeasurements::Kind kind, const std::string& id, const std::string& level_id,
+                             int at) {
   for (const auto& a : anomalies) {
     if (a.kind != kind) continue;
-    if (!a.candidate_id.empty() && a.candidate_id != level_id) continue;
     if (a.pass_pos && *a.pass_pos != at) continue;
-    if (tail >= a.narrower_rows && tail <= a.wider_rows) return true;
+    if (a.candidate_id.empty() || a.candidate_id == id) {
+      if (tail >= a.narrower_rows && tail <= a.wider_rows) return true;
+    } else if (a.candidate_id == level_id) {
+      if (tail == rows_per_pass && (tail == a.narrower_rows || tail == a.wider_rows)) return true;
+    }
   }
   return false;
 }
@@ -319,8 +368,17 @@ std::vector<OffloadCandidate> rank_candidates(const CandidateInputs& in, std::ve
   // unknown, never the old 16 GB/s fallback) and the host budget comes only
   // from an explicit quote (nullopt is unknown, never unbounded; a measured
   // 0 is real room, and candidates with no host need still fit).
-  if (!(in.measured.link.bytes_per_ms > 0)) {
+  if (!std::isfinite(in.measured.link.bytes_per_ms) || !(in.measured.link.bytes_per_ms > 0)) {
     refuse("", "no measured link rate: link bytes_per_ms is missing or not positive");
+    return {};
+  }
+  if (!std::isfinite(in.measured.link.cold_cost) || in.measured.link.cold_cost < 0 ||
+      !std::isfinite(in.measured.link.other_cost) || in.measured.link.other_cost < 0) {
+    refuse("", "invalid link cost multiplier: cold_cost and other_cost must be finite and non-negative");
+    return {};
+  }
+  if (!std::isfinite(in.workload.target_tok_s) || in.workload.target_tok_s < 0) {
+    refuse("", "invalid decode bound: target_tok_s must be finite and non-negative");
     return {};
   }
   if (!in.ledger.host_budget) {
@@ -342,7 +400,8 @@ std::vector<OffloadCandidate> rank_candidates(const CandidateInputs& in, std::ve
       }
     } else {
       if (!in.workload.decode_rows || *in.workload.decode_rows < 1 ||
-          !in.workload.tokens_per_round || !(*in.workload.tokens_per_round > 0)) {
+          !in.workload.tokens_per_round || !std::isfinite(*in.workload.tokens_per_round) ||
+          !(*in.workload.tokens_per_round > 0)) {
         refuse("", "no decode geometry quote: decode_rows and tokens_per_round must be positive where decode runs");
         return {};
       }
@@ -353,8 +412,8 @@ std::vector<OffloadCandidate> rank_candidates(const CandidateInputs& in, std::ve
 
   // Wider-is-slower pairs are reported even where nothing ranks; they never
   // change the order. Wall and compute quotes are checked within their own
-  // kind, scope, placement, and pass position; lower bounds are coverage
-  // evidence only and never flag.
+  // kind, scope, comparable identity, and pass position; lower bounds are
+  // coverage evidence only and never flag.
   using Kind = StartupMeasurements::Kind;
   std::vector<WiderIsSlower> suspect =
       find_timing_anomalies(in.measured.quotes, Kind::wall_end_to_end, in.measured.scope);
@@ -363,7 +422,7 @@ std::vector<OffloadCandidate> rank_candidates(const CandidateInputs& in, std::ve
   if (anomalies) *anomalies = suspect;
   auto any_scoped_quotes = [&] {
     for (const auto& q : in.measured.quotes)
-      if (q.scope == in.measured.scope && q.rows > 0 && q.ms >= 0) return true;
+      if (valid_quote(q, in.measured.scope)) return true;
     return false;
   };
   const bool any_quotes = any_scoped_quotes();
@@ -403,34 +462,6 @@ std::vector<OffloadCandidate> rank_candidates(const CandidateInputs& in, std::ve
       if (need > in.ledger.free_vram) continue;
       const PlanPoint p = plan_of(in, level, rows_per_pass, qsa_prior);
       if (!decode_bound_holds(in.shape, p, in, rate, tokens_per_round, decode_rows)) continue;
-      // The pass starts this width takes. A width prices no pass anywhere
-      // without a quote matching that pass's placement, position, and width
-      // (wall), or a compatible compute/bound quote: no extrapolation for a
-      // deliberate width choice. With no matching quotes at all the width is
-      // unquoted, not refused: it trails as a link-only partial (see below).
-      std::vector<int> starts;
-      for (int at = reused; at < begin;) {
-        starts.push_back(at);
-        at += std::min(rows_per_pass, begin - at);
-      }
-      if (starts.empty()) starts.push_back(reused);
-      bool width_quoted = false;
-      for (int st : starts) {
-        if (select_wall(in.measured.quotes, in.measured.scope, level_id, st, rows_per_pass).found ||
-            select_compute(in.measured.quotes, Kind::compute_only, in.measured.scope, level_id, st, rows_per_pass)
-                .found ||
-            select_compute(in.measured.quotes, Kind::compute_lower_bound, in.measured.scope, level_id, st,
-                           rows_per_pass)
-                .found) {
-          width_quoted = true;
-          break;
-        }
-      }
-      if (any_quotes && !width_quoted) {
-        refuse(id, "no wall, compute, or bound quote for " + std::to_string(rows_per_pass) + " rows");
-        continue;
-      }
-
       OffloadCandidate out;
       out.candidate_id = id;
       out.gpu_layers = level.gpu_layers;
@@ -439,26 +470,40 @@ std::vector<OffloadCandidate> rank_candidates(const CandidateInputs& in, std::ve
       out.workspace_quoted = true;
       double priced_prefill_ms = 0, link_bytes = 0, partial_link_ms = 0;
       bool covered = true, compute_quoted = true, timing_looks_wrong = false;
+      bool any_pass_quoted = false, link_valid = true;
+      int first_unquoted_rows = 0;
+      // Validate and price the actual passes that run (at, tail). Nominal
+      // rows_per_pass is checked only where a full pass actually executes: a
+      // short-tail prompt looks up its actual pass width instead. Where the
+      // scope holds valid quotes and no pass matches any wall, compute, or
+      // bound quote, refuse the width (never fabricating zero or guessing).
       for (int at = reused; at < begin;) {
         const int tail = std::min(rows_per_pass, begin - at);
         const double pass_link = prefill_link_bytes(in.shape, rows_per_pass, p, at, at + tail);
         const double pass_link_ms = pass_link / rate;
+        if (!std::isfinite(pass_link) || pass_link < 0 || !std::isfinite(pass_link_ms) || pass_link_ms < 0) {
+          link_valid = false;
+          break;
+        }
         partial_link_ms += pass_link_ms;
         link_bytes += pass_link;
         const Sample wall =
-            select_wall(in.measured.quotes, in.measured.scope, level_id, at, tail);
+            select_wall(in.measured.quotes, in.measured.scope, id, at, tail);
         if (wall.found) {
-          // An exact wall match (placement, position, width) is the pass's
-          // whole cost, priced once: the wall sample already holds whatever
-          // the transfer cost. It proves nothing about coverage, so coverage
-          // stays unknown.
+          any_pass_quoted = true;
+          // An exact wall match (full candidate_id, position, actual rows) is
+          // the pass's whole cost, priced once: the wall sample already holds
+          // whatever the transfer cost. It proves nothing about coverage, so
+          // coverage stays unknown.
           priced_prefill_ms += wall.ms;
           covered = false;
-          if (uses_timing_looks_wrong(tail, suspect, Kind::wall_end_to_end, level_id, at)) timing_looks_wrong = true;
+          if (uses_timing_looks_wrong(tail, rows_per_pass, suspect, Kind::wall_end_to_end, id, level_id, at))
+            timing_looks_wrong = true;
         } else {
-          const Sample compute = select_compute(in.measured.quotes, Kind::compute_only, in.measured.scope, level_id,
+          const Sample compute = select_compute(in.measured.quotes, Kind::compute_only, in.measured.scope, id,
                                                 at, tail);
           if (compute.found) {
+            any_pass_quoted = true;
             if (compute.overlap) {
               // Evidenced overlap on this exact sample: the transfer can run
               // alongside compute.
@@ -469,11 +514,13 @@ std::vector<OffloadCandidate> rank_candidates(const CandidateInputs& in, std::ve
               priced_prefill_ms += compute.ms + pass_link_ms;
               covered = false;
             }
-            if (uses_timing_looks_wrong(tail, suspect, Kind::compute_only, level_id, at)) timing_looks_wrong = true;
+            if (uses_timing_looks_wrong(tail, rows_per_pass, suspect, Kind::compute_only, id, level_id, at))
+              timing_looks_wrong = true;
           } else {
             const Sample bound = select_compute(in.measured.quotes, Kind::compute_lower_bound, in.measured.scope,
-                                                level_id, at, tail);
+                                                id, at, tail);
             if (bound.found) {
+              any_pass_quoted = true;
               // A lower bound proves no exact total: the pass prices nothing,
               // but coverage is known where the single selected entry carries
               // overlap evidence and the bound covers the link. The candidate
@@ -483,12 +530,18 @@ std::vector<OffloadCandidate> rank_candidates(const CandidateInputs& in, std::ve
             } else {
               // Unmeasured tail (or no curve at all): the link subtotal stays
               // known, but no compute term enters the total: coverage unknown.
+              if (first_unquoted_rows == 0) first_unquoted_rows = tail;
               compute_quoted = false;
               covered = false;
             }
           }
         }
         at += tail;
+      }
+      if (!link_valid) continue;
+      if (any_quotes && reused < begin && !any_pass_quoted) {
+        refuse(id, "no wall, compute, or bound quote for " + std::to_string(first_unquoted_rows) + " rows");
+        continue;
       }
       span.chunk = rows_per_pass;
       const double decode_ms =
@@ -518,14 +571,22 @@ std::vector<OffloadCandidate> rank_candidates(const CandidateInputs& in, std::ve
           }
           const PageRate& down = in.measured.link.pages(PageWay::shrink);
           const PageRate& up = in.measured.link.pages(PageWay::grow);
-          if ((*level.download_bytes > 0 && !(down.bytes_per_ms > 0)) ||
-              (*level.upload_bytes > 0 && !(up.bytes_per_ms > 0))) {
+          if ((*level.download_bytes > 0 &&
+               (!std::isfinite(down.bytes_per_ms) || !(down.bytes_per_ms > 0) ||
+                !std::isfinite(down.fixed_ms) || down.fixed_ms < 0)) ||
+              (*level.upload_bytes > 0 &&
+               (!std::isfinite(up.bytes_per_ms) || !(up.bytes_per_ms > 0) ||
+                !std::isfinite(up.fixed_ms) || up.fixed_ms < 0))) {
             refuse(id, "no measured page rate for the move's direction: quoted bytes need their direction's rate");
             continue;
           }
           if (*level.download_bytes > 0) switch_ms += pages_ms(*level.download_bytes, in.measured.link, PageWay::shrink);
           if (*level.upload_bytes > 0) switch_ms += pages_ms(*level.upload_bytes, in.measured.link, PageWay::grow);
         }
+      }
+      if (!std::isfinite(decode_ms) || decode_ms < 0 || !std::isfinite(switch_ms) || switch_ms < 0 ||
+          !std::isfinite(link_bytes) || link_bytes < 0 || !std::isfinite(partial_link_ms) || partial_link_ms < 0) {
+        continue;
       }
       out.decode_ms = decode_ms;
       out.switch_ms = switch_ms;
@@ -536,6 +597,7 @@ std::vector<OffloadCandidate> rank_candidates(const CandidateInputs& in, std::ve
       out.timing_looks_wrong = timing_looks_wrong;
       if (compute_quoted) {
         // Fully priced: the total is commensurate and can order the fallback.
+        if (!std::isfinite(priced_prefill_ms) || priced_prefill_ms < 0) continue;
         out.prefill_ms = priced_prefill_ms;
         out.whole_ms = priced_prefill_ms + switch_ms + decode_ms;
         if (!(*out.whole_ms >= 0) || !std::isfinite(*out.whole_ms)) continue;

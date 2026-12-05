@@ -334,10 +334,12 @@ whole = prefill + switch + E[decode] + E[future requests]
   with overlap evidence on the single selected entry. A compute-only sample (or a defensible compute
   lower bound, one approval per bound) establishes compute; it never stands
   in for wall time, and a wall sample never proves coverage. Each memory_needed
-  carries its own kind, scope, placement (`candidate_id`), and pass position
-  (`pass_pos`); wall time applies only on an exact match of all four at the
-  measured width (no interpolation, no wildcard), so a wall sample from
-  another candidate or pass is never a candidate's pass price. No
+  carries its own kind, scope, full candidate identity (`candidate_id`
+  `L/E/D/H/S/R`), and pass position (`pass_pos`); wall time applies only on
+  an exact match of all four at the actual pass rows (no interpolation, no
+  wildcard, and non-finite or negative timings are rejected everywhere), so a
+  wall sample from another candidate or pass is never a candidate's pass
+  price. No
   quantity is derived by subtraction (wall minus estimated link) or by
   extrapolation past the measured interval: unmeasured widths get no memory_needed.
   A lower bound proves coverage where the selected entry carries overlap
@@ -830,14 +832,17 @@ scope: the selector builds them from the represented fields and
 deduplicates them locally
 (`core/plan/rank_candidates.cpp:69-75,196-200,371-388`). It still lacks
 path/order/borrowed axes and a real apply/refuse protocol. The selector prices
-a wall pass only on an exact match of placement (`candidate_id` L/E/D/H/S),
-pass position, scope, and measured width (no interpolation, no wildcard: an
-unidentified wall entry is a miss), prices compute plus transfer serially
-unless the single selected entry carries overlap evidence with exact placement
-and position (`StartupMeasurements::Quote` with kind, scope, `candidate_id`,
-`pass_pos`, and `overlap_evidenced`; coverage only where the evidenced link
-fits the compute budget, and a lower bound proves coverage without fabricating
-a total; interpolated widths never claim overlap), prices switches by quoted
+a wall pass only on an exact match of full candidate identity (`candidate_id`
+`L/E/D/H/S/R`), pass position, scope, and actual pass rows (no interpolation,
+no wildcard: an unidentified or stripped-prefix wall entry is a miss), validates
+quotes against the passes that actually run rather than nominal width alone
+when only a short tail executes, rejects non-finite or negative timings
+everywhere, prices compute plus transfer serially unless the single selected
+entry carries overlap evidence with exact full `candidate_id` and position
+(`StartupMeasurements::Quote` with kind, scope, `candidate_id`, `pass_pos`, and
+`overlap_evidenced`; coverage only where the evidenced link fits the compute
+budget, and a lower bound proves coverage without fabricating a total;
+interpolated widths never claim overlap), prices switches by quoted
 directions (`download_bytes` plus `upload_bytes`, each at its directional
 measured rate; only an explicit zero move or a verified `candidate_id`
 match with no contradictory quoted bytes skips pricing), orders strictly by
@@ -847,7 +852,7 @@ transition memory_needed, or decode geometry/speculative yield refuse; a measure
 zero host budget fits zero need; plain decode is an explicit flag,
 speculative geometry explicit positive rows and yield, and the two together
 are contradictory). Wider-is-slower pairs are flagged in shadow per quote
-kind, scope, placement, and pass position (`wider_is_slower`,
+kind, scope, candidate or placement, and pass position (`wider_is_slower`,
 `timing_looks_wrong`, `WiderIsSlower` with kind; wall and compute only, never
 lower bounds) without altering rank order. Empty P0 shadow arrays stay out of the
 telemetry payload until they carry data.

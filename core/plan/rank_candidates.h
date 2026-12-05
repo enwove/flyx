@@ -46,21 +46,22 @@
 // dropped first; prefill speed is maximized among the feasible.
 //
 // Quoting (no extrapolation, no guessing, no missing-means-zero):
-// - Compute time is quoted for full pass widths inside its measured
-//   [min,max] rows interval (same placement and pass position throughout).
-//   Wall time is quoted only at its exact measured width, placement and pass
-//   position: no interpolation, and an unidentified wall entry never prices.
-//   A width outside every applicable quote is refused (no optimistic
-//   link-only ranking for a deliberate width choice; cf. the loan's refusal
-//   past the widest measured pass). A prompt-forced tail below the
-//   intervals, or no curve at all, leaves whole_ms and prefill_ms
-//   disengaged: the candidate carries only its known link-only subtotal
-//   (partial_link_ms) with coverage unknown, trailing the fully priced
-//   ordering, never interleaved with it.
+// - Compute time is quoted for full or actual pass widths inside its measured
+//   [min,max] rows interval (same candidate/unidentified group and pass
+//   position throughout). Wall time is quoted only at its exact full
+//   candidate_id (L/E/D/H/S/R<rows_per_pass>), pass position, and actual pass
+//   rows: no interpolation, and an unidentified or stripped-prefix wall entry
+//   never prices. A width whose passes match no applicable quote (when the
+//   scope holds quotes) is refused (no optimistic link-only ranking for a
+//   deliberate width choice; cf. the loan's refusal past the widest measured
+//   pass). A prompt-forced tail below the intervals, or no curve at all, leaves
+//   whole_ms and prefill_ms disengaged: the candidate carries only its known
+//   link-only subtotal (partial_link_ms) with coverage unknown, trailing the
+//   fully priced ordering, never interleaved with it.
 // - Overlap credit needs its own evidence on the single selected entry
-//   (Quote::overlap_evidenced with exact placement and pass position): a
-//   compute quote alone prices serial, and an unidentified overlap flag is
-//   never borrowed across entries, placements, or positions. Wall time is
+//   (Quote::overlap_evidenced with exact full candidate_id and pass position):
+//   a compute quote alone prices serial, and an unidentified or stripped
+//   overlap flag is never borrowed across entries, candidates, or positions.
 //   never topped up: a matching wall quote is the pass's whole cost, with
 //   coverage unknown (a wall sample cannot prove the transfer hid inside
 //   compute; a lower bound can prove coverage without pricing an exact
@@ -185,10 +186,9 @@ struct StartupMeasurements {
     // scope: a wall sample is a candidate's pass price only on a scope
     // match, and anomaly checks never compare across scopes.
     std::string scope;
-    // The placement identity this entry was measured for: the L/E/D/H/S
-    // prefix of a candidate_id (no /R rows suffix; rows bind via `rows`
-    // below). Empty means unidentified: never matches wall time and never
-    // grants overlap credit (unknown identity is a miss).
+    // The full candidate identity this entry was measured for
+    // (L/E/D/H/S/R<rows_per_pass>). Empty (or missing /R) never matches wall
+    // time and never grants overlap credit (unknown identity is a miss).
     std::string candidate_id;
     // The pass start position this entry was measured for (the pass's `at`
     // in [reused, begin)). Nullopt means unidentified: never matches wall
@@ -305,7 +305,7 @@ struct RejectedCandidate {
 struct WiderIsSlower {
   StartupMeasurements::Kind kind;  // which quote table held the inversion
   std::string scope;      // the timing scope the widths were measured in
-  std::string candidate_id;       // the placement identity compared (L/E/D/H/S; empty: unidentified)
+  std::string candidate_id;       // the candidate or placement compared (L/E/D/H/S/R or L/E/D/H/S; empty: unidentified)
   std::optional<int> pass_pos;    // the pass position compared (nullopt: unidentified)
   int narrower_rows = 0;  // the narrower width of the offending pair
   int wider_rows = 0;     // the wider width, slower per row
