@@ -56,7 +56,7 @@
   - **Faster MTP** — the MTP drafter's experts are held in 4 bits for drafting: UD-IQ4_XS decodes at **126.7 tok/s** on chat against 111.0 plain on a 16 GB RTX 5070 Ti, with the same tokens. A shipped routing prior makes the first request about **9%** faster at a 16 GB split.
   - **Causal DFlash2** — RadixArk's drafter for Qwen4-35B-A3B, downloaded from its author (its model card states no license), writes code at **205–210 tok/s** on a 16 GB RTX 5070 Ti: **+57–61%** over plain decoding.
   - **Faster prompts** — int8 prompt passes for the experts' GGUF types: a 32K prompt is **1.43×** (UD-IQ4_XS) and **1.94×** (UD-Q4_K_XL) faster on a 16 GB RTX 5070 Ti.
-  - **Faster loads** — a repeat load with MTP opens the model once: **23.6 s** instead of 41.6 s for UD-IQ4_XS on a 16 GB card (Windows).
+  - **Faster loads** — a repeat load with MTP opens the model once when the machine's free memory is about where it was at the last load: **23.6 s** instead of 41.6 s for UD-IQ4_XS on a 16 GB card (Windows).
   - **Long prompts under offload** — each request's plan prices the whole request: Inkling-2-Mini NVFP4's 128K prefill is **19%** faster on 16 GB.
 - **`v0.3.0`** — **Models larger than the GPU, Qwen4, and Flash-Next at 352K**:
   - **CPU/host offload** — MoE cold experts stay in host memory (read over PCIe, computed on the CPU, or both, chosen per machine) and dense layers stream from RAM. Inkling-2-Mini NVFP4 (17.5 GB) decodes at **101.6 tok/s** plain and **129.9 tok/s** with DSpark on a 16 GB RTX 5070 Ti, with the same tokens on every path.
