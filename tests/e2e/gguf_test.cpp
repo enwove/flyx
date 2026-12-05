@@ -1403,7 +1403,7 @@ void mtp_ring(const std::string& dir, const std::string& backend, const std::vec
       Load small_load = ring_load;
       small_load.prefill_chunk = 64;
       auto small_eng = engine(model, backend, small_load);
-      Session small(small_eng.get()), sized_at(small_eng.get());
+      Session small_dst(small_eng.get()), sized_at(small_eng.get());
       const auto* small_api = small_eng->api();
       const uint64_t head_bytes = inside ? uint64_t(ring_eng->model().desc().hidden) * sizeof(float) : 0;
       uint64_t small_sb = 0;
@@ -1413,8 +1413,9 @@ void mtp_ring(const std::string& dir, const std::string& backend, const std::vec
                              small_api->snapshot_bytes(sized_at.seq(), 0, 0, &small_sb) == 0 &&
                              small_sb == sb + head_bytes;
       std::vector<int32_t> other, other_dr;
-      ok = ok && small.init(&err) && small_api->snapshot_load(small.seq(), &pieces, sb, prompt[size_t(at)]) == at &&
-           decode_from(*small_eng, small, prompt[size_t(at)], 24, &other, &other_dr);
+      ok = ok && small_dst.init(&err) &&
+           small_api->snapshot_load(small_dst.seq(), &pieces, sb, prompt[size_t(at)]) == at &&
+           decode_from(*small_eng, small_dst, prompt[size_t(at)], 24, &other, &other_dr);
       check(ok && same_size && same(other, other_dr, want_at, want_at_dr),
             "  loaded into a session of passes of 64 rows (a ring of other slots; a checkpoint's " +
                 std::to_string(small_sb) + " bytes there, " + std::to_string(sb) +
