@@ -2618,6 +2618,14 @@ void flyx_seq::qsa_resync(int committed, int pos, int reload) {
   }
 }
 
+namespace {
+std::atomic<int> g_qsa_collect_fault{0};  // qsa_collect_fault_for_test
+}  // namespace
+
+void flyx::cuda::qsa_collect_fault_for_test(int error) {
+  g_qsa_collect_fault.store(error, std::memory_order_relaxed);
+}
+
 void flyx_seq::qsa_collect() {
   if (qsa_layers.empty() || dry || capture_only) return;
   qsa_seen.resize(qsa_layers.size());
@@ -2625,6 +2633,7 @@ void flyx_seq::qsa_collect() {
   for (size_t i = 0; i < qsa_layers.size(); ++i)
     CK(cudaMemcpyAsync(&now[i], kv[size_t(qsa_layers[i])].qsa.ctl, sizeof(QsaCtl), cudaMemcpyDeviceToHost, st));
   CK(cudaStreamSynchronize(st));
+  if (const int fault = g_qsa_collect_fault.exchange(0, std::memory_order_relaxed)) CK(cudaError_t(fault));
   flyx_bmodel::QsaReuse add, prompt;
   for (size_t i = 0; i < qsa_layers.size(); ++i) {
     const QsaCtl &a = now[i], &b = qsa_seen[i];

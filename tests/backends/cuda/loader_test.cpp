@@ -3628,6 +3628,44 @@ void qwen4_stream_estimate(bool hc) {
   }
 }
 
+// seq_free on a session with QSA caches collects their reuse counts (qsa_collect) with a copy the device can refuse.
+// WDDM refused it for memory as Qwen4-35B's first request freed the 1M-context session held at load for it, the
+// exception went out through seq_free and Session's destructor, and the server exited (0xC0000409).  seq_free lets the
+// error go, as it does its others, nothing kept, and the next session is made.
+void qsa_free_refused(const char* path) {
+  struct Guard {
+    ~Guard() { qsa_collect_fault_for_test(0); }
+  } guard;
+  ModelFile file;
+  std::string err;
+  require(file.open(path, &err), err.c_str());
+  const auto model = models::open(file, interfaces::ModelOptions{}, &err);
+  require(model != nullptr, err.c_str());
+  const flyx_model_desc& d = model->desc();
+  const flyx_backend_api* api = flyx_backend_get_api();
+  flyx_open_options opts{};
+  opts.options = "qsa_host=1";
+  flyx_bmodel* m = nullptr;
+  require(api->open(&d, &opts, &m) == 0 && m != nullptr,
+          (std::string("open the QSA model: ") + (api->last_error() ? api->last_error() : "")).c_str());
+  flyx_seq* seq = nullptr;
+  require(api->seq_new(m, 1024, &seq) == 0 && seq != nullptr && !seq->qsa_layers.empty(),
+          "a session with QSA caches");
+  qsa_collect_fault_for_test(int(cudaErrorMemoryAllocation));
+  std::string thrown;
+  try {
+    api->seq_free(seq);
+  } catch (const std::exception& e) {
+    thrown = e.what();
+  }
+  require(thrown.empty() && cudaGetLastError() == cudaSuccess,
+          ("seq_free lets a copy refused for memory go (" + thrown + ")").c_str());
+  seq = nullptr;
+  require(api->seq_new(m, 1024, &seq) == 0 && seq != nullptr, "the next session is made");
+  api->seq_free(seq);
+  api->close(m);
+}
+
 void qwen4_stream_binding(const char* path) {
   ModelFile file;
   std::string err;
@@ -6959,6 +6997,10 @@ int main(int argc, char** argv) {
     }
     if (argc == 3 && std::string_view(argv[1]) == "stream-qwen4") {
       qwen4_stream_binding(argv[2]);
+      return 0;
+    }
+    if (argc == 3 && std::string_view(argv[1]) == "qsa-free") {
+      qsa_free_refused(argv[2]);
       return 0;
     }
     expert_page_refusals();
