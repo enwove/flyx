@@ -1560,7 +1560,10 @@ typedef struct {
  * seq_new or seq_new_in refused for want of host memory (the session's
  * page-locked memory): a session that cannot be made now, as for FLYX_ERR_OOM,
  * but no reason to keep less on the device, which would ask more of the host
- * (an engine that does not know it treats it as any other error). */
+ * (an engine that does not know it treats it as any other error).  CUDA makes
+ * seq_size's counting sequence (seq_new_capture, for the round graphs' size)
+ * the same way, and seq_size returns that sequence's host refusal as any other
+ * error (-1), not FLYX_ERR_HOST_OOM. */
 #define FLYX_ERR_OOM (-2)
 #define FLYX_ERR_DEVICE (-3)
 #define FLYX_ERR_HOST_OOM (-4)
