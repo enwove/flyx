@@ -732,7 +732,7 @@ struct BatchRounds {
   static constexpr size_t kMaxHitEntries = 256;
   struct CachedGraph {
     cudaGraphExec_t exec = nullptr;
-    uint64_t used = 0;   // `launched` at its last launch
+    uint64_t used = 0;   // `launched` at its capture, then at each launch
     size_t share = 0;    // in each of its sequences' graph_held
     unsigned long long ran[FLYX_MAX_WIDE_ROWS]{};  // each sequence's seq_no at its last launch (BatchKey::seqs' order)
   };
