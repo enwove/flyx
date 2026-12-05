@@ -1519,7 +1519,8 @@ struct flyx_seq {
   // Rounds a failed call left unread, dropped by the next rewind, restore or whole snapshot load (check_idle): their
   // writes may have gone past the position the host knows, which those recover from as from a failed PLE read.  A
   // round of several sequences that failed with work of it out (launch_batch) leaves its sequences the same way; no
-  // round is launched on such a sequence before one of those recovers it (validate_round).
+  // round is launched on such a sequence (validate_round) and no row of its logits is read (read_logits) before one
+  // of those recovers it.
   bool unread_dropped = false;
   bool state_unknown() const { return unread_dropped || ple_failed.load(std::memory_order_acquire); }
   // A batch member's round that failed after another member's went out (launch_serial_batch), or a round of several

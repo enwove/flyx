@@ -7,8 +7,11 @@
 //   - A round that fails with work of it out is not launch_batch's failure but each of its sequences' own: the
 //     sequence's read reports it, after its rounds before, and once.  The round is in no sequence's accounts, and
 //     what it wrote of a sequence's state is unknown: no round is launched on it (launch and launch_batch refuse the
-//     sequence) before its state is recovered, by a rewind to zero and its prompt again or by a checkpoint restored.
-//     Its rounds after that, with the other sequences again, are those of a sequence that never failed.
+//     sequence) and no row of its logits is read (on an engine that scores every row, backend option head_cert=0:
+//     logits refuses the sequence, the round's lead too, whose buffers hold the failed round's rows) before its
+//     state is recovered, by a rewind to zero and its prompt again or by a checkpoint restored.  Its rounds after
+//     that, with the other sequences again, are those of a sequence that never failed, and the row it reads after
+//     its prompt again is its twin's.
 // The sequences' twins run every round alone and never fail: a sequence is held to its twin's ring entries, each
 // draft's probability and margin among them (a sequence that drafts in a shared round drafts by its own plan's node).
 // On a stack of relative-position attention (regions/batch_rel.cpp: the rows' pass a graph of its own between the
@@ -19,6 +22,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <initializer_list>
 #include <memory>
 #include <stdexcept>
@@ -61,6 +65,10 @@ struct Case {
   bool own = true;     // the failure is the sequences' own (false: launch_batch's, nothing of the round out)
   bool unread = false; // a round of theirs before the failing one is still unread when it fails
   Recovery recovery = Recovery::kRewind;
+  // The engine scores every row (backend option head_cert=0): each sequence's row 0 of the head's logits is asked
+  // for after the failure, and again once a rewind to zero and its prompt again have recovered it (that prompt's
+  // last pass scores the row).
+  bool logits = false;
 };
 
 // Two ring entries of one round: the same tokens, drafts, accepted count, position and stop (same_entry), and the
@@ -157,6 +165,10 @@ void failed_round(Engine* e, const Case& c) {
 
   if ((c.rows == Rows::kKernels && (c.before != 0 || c.unread)) || (c.rows == Rows::kGraph && c.before < 9))
     throw std::logic_error(c.what + ": the case's rounds before the failing one do not give its rows that launch");
+  if (c.logits && (!c.own || restores || seqs[0]->m->has_certified_head))
+    throw std::logic_error(c.what + ": logits are asked for where the failure is the sequences' own, a rewind "
+                                    "recovers them and the engine scores every row");
+  std::vector<float> row(c.logits ? size_t(e->model().desc().vocab) : 0), twin_row(row.size());
   const long launched = B->launched;
   Tally t = same_rounds(c.before);
   if (c.before > 0)
@@ -219,6 +231,12 @@ void failed_round(Engine* e, const Case& c) {
     check(refused == int(n) && batch_refused,
           c.what + ": no round is launched on what the failed round left, alone (" + of(refused, n) +
               " refused) or together (" + (batch_refused ? "refused" : "launched") + ")");
+    if (c.logits) {
+      int unknown = 0;
+      for (size_t i = 0; i < n; ++i) unknown += api->logits(seqs[i], 0, row.data()) != 0 && said("failed round");
+      check(unknown == int(n), c.what + ": no row of the logits is read of what the failed round left (" +
+                                   of(unknown, n) + " refused)");
+    }
     // Each sequence's state recovered, and its twin's brought to the same place the same way.
     for (size_t i = 0; i < n; ++i)
       for (Seq* q : {&alone[i], &together[i]}) {
@@ -230,6 +248,15 @@ void failed_round(Engine* e, const Case& c) {
           prompt_again(e, s, c.members[i].prompt, g, c.what);
         }
       }
+    if (c.logits) {
+      int own_rows = 0;
+      for (size_t i = 0; i < n; ++i)
+        own_rows += api->logits(alone[i].s->seq(), 0, twin_row.data()) == 0 &&
+                    api->logits(seqs[i], 0, row.data()) == 0 &&
+                    std::memcmp(row.data(), twin_row.data(), row.size() * sizeof(float)) == 0;
+      check(own_rows == int(n), c.what + ": after a rewind to zero and its prompt again a sequence reads that "
+                                    "prompt's row of the logits, its twin's bits (" + of(own_rows, n) + ")");
+    }
   }
   t = same_rounds(3);
   check(t.holds(),
@@ -312,6 +339,28 @@ void rel_stack(const std::string& model, const std::string& dspark) {
           Rows::kEither, true, false, Recovery::kRestore},
          {t + "four plain sequences, the rows' graph refused, a round before it unread", four, 9,
           cuda::kBatchFaultRows, Rows::kGraph, true, true, Recovery::kRestore}});
+  }
+  {
+    EngineOptions opt;
+    opt.max_ctx = 512;
+    opt.lookup = false;
+    opt.speculative = false;
+    opt.drafter = "none";
+    opt.width = 0;
+    opt.backend_options = "head_cert=0";
+    auto e = load(model, opt, "relative attention, every row scored");
+    // The sequences' first round together, failed behind its last launch: until then each one's logits were its own
+    // (its prompt's last pass scored them), and the lead's now hold the failed round's rows.
+    run(e.get(), {{"relative attention, every row scored (head_cert=0): two plain sequences, refused at the round's "
+                   "events, its first round",
+                   {{p1, 0}, {p2, 0}},
+                   0,
+                   cuda::kBatchFaultDone,
+                   Rows::kEither,
+                   true,
+                   false,
+                   Recovery::kRewind,
+                   true}});
   }
 }
 

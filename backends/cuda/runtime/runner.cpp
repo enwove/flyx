@@ -2873,8 +2873,14 @@ int read_result(flyx_seq* s, flyx_round_result* out) {
 // sequence's rows are read from there, for as long as they are that round's (no later round of several sequences,
 // none of the lead's own); after that, and for a row beyond the sequence's, an error.  A launch of the sequence's
 // own since that round scored its head into its own logits (own_entry), which are read as after any such launch.
+// A sequence whose state a failed round left unknown (unread_dropped) reads no row before a rewind, a restore or a
+// snapshot load recovers it: its buffers, or its last round's lead's, may hold rows of the round that is in no
+// sequence's accounts.
 int read_logits(flyx_seq* s, int32_t row, float* out) {
   if (!s) return no_sequence("logits");
+  if (s->unread_dropped)
+    return fail("logits: a failed round left the sequence's state unknown: a rewind to zero, a restore or a snapshot "
+                "load recovers it");
   if (row < 0 || row >= FLYX_MAX_ROWS) return fail("logits: row out of range");
   if (s->m->has_certified_head)
     return fail("logits: the certified head scores only the rows it must (backend option head_cert=0)");
