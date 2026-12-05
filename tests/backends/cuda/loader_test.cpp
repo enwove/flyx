@@ -7677,9 +7677,10 @@ void tuning_attn_far() {
 // rules, and takes none of the rules that are the measurements of the GPUs a table names: no far tile on tensor
 // cores and no far kernel in a prompt pass (attn_round_far, attn_far_pairs), the options' own counts of guessed
 // experts (guess_experts, prefetch_experts), no block that asks L2 ahead (ahead_blocks), the kernel's rule for the
-// loop gate's outputs (loop_gate_two, loop_gate_four), and no [[rel_flash]] entry: the prompt-pass kernel's block
-// is a KV head's group with 32 rows of each head, as on a GPU without a table.  The RTX 5090 itself, by its name,
-// takes each of them from the same table.
+// loop gate's outputs (loop_gate_two, loop_gate_four), no [[rel_flash]] entry (the prompt-pass kernel's block is a
+// KV head's group with 32 rows of each head, as on a GPU without a table), the options' own launches of a wide
+// round (blocks_round_wide, rel_round_wide_waves, rel_round_wide_least) and FLYX_MAX_ROWS rows a round of several
+// sequences (batch_rows).  The RTX 5090 itself, by its name, takes each of them from the same table.
 void tuning_unlisted_device() {
   const int table = gemm_tuning_named("rtx5090");
   const KernelOptions own;  // the options' defaults
@@ -7718,6 +7719,16 @@ void tuning_unlisted_device() {
   }
   // (This is the list of what an sm_120 GPU without a table does not take: another own-table key or list of rules
   // adds its require here, `named` against `unlisted` as above.)
+  // a wide round's launches: the rows a launch of its packed GEMMs takes, the blocks its relative attention gives a
+  // row and KV head
+  require(named.kernels.round_wide == 32 && named.kernels.rel_wide_waves == 3 && named.kernels.rel_wide_least == 5 &&
+              unlisted.kernels.round_wide == own.round_wide && unlisted.kernels.rel_wide_waves == own.rel_wide_waves &&
+              unlisted.kernels.rel_wide_least == own.rel_wide_least,
+          "an unlisted GPU: the options' own launches of a wide round");
+  // the rows a round of several sequences takes in all: the RTX 5090's table names none, the RTX PRO 6000's 32
+  require(settled_on("NVIDIA RTX PRO 6000 Blackwell Server Edition", 120).batch_rows == 32 &&
+              named.batch_rows == FLYX_MAX_ROWS && unlisted.batch_rows == FLYX_MAX_ROWS,
+          "an unlisted GPU: FLYX_MAX_ROWS rows a round of several sequences");
   // the same on the other architectures' tables that serve unlisted GPUs: none names an entry, and none is taken
   for (const auto& [device, cc] : {std::pair{"An sm_89 GPU no table names", 89}, std::pair{"An sm_86 GPU", 86},
                                    std::pair{"An sm_80 GPU", 80}}) {
