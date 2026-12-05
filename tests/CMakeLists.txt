@@ -803,6 +803,11 @@ if(TARGET flyx-cuda)
   target_compile_definitions(cuda_loader_test PRIVATE FLYX_TEST_DEVICE_ALLOC)
   target_link_libraries(cuda_loader_test PRIVATE flyx_cuda_host flyx_core)
   flyx_register_test(cuda_loader cuda_loader_test)
+  # Refused prefill slabs give the device its memory back, measured by the device's free memory, the whole GPU's: a
+  # process of its own that runs alone (RUN_SERIAL), not beside the other GPU tests.
+  flyx_register_test(cuda_loader_device_memory cuda_loader_test device-memory)
+  set_tests_properties(cuda_loader_device_memory PROPERTIES RUN_SERIAL TRUE)
+  set_property(TEST cuda_loader_device_memory APPEND PROPERTY LABELS gpu_serial)
   # A session's host arena in registered pages (the driver's mapped allocation refused), read by kernels in place: every
   # position and copy of the tiny model's session in host memory, the tokens of the driver's allocation.
   flyx_register_test(cuda_host_arena_hosted cuda_loader_test host-arena-hosted ${ASSETS}/tiny.flyx)
@@ -1065,7 +1070,7 @@ if(TARGET flyx-cuda)
   set_property(TEST gguf_cuda_unfused gguf_cuda_pdl gguf_cuda_no_pdl APPEND PROPERTY LABELS golden)
   set_property(TEST tree_bench_context APPEND PROPERTY LABELS tools)
   set_property(TEST cuda_ops golden_cuda_pdl golden_cuda_qwen3 golden_cuda_qwen3_unfused golden_cuda_llama
-                    golden_cuda_llama_nvfp4 golden_cuda_quant_q4_k inkling2_cuda cuda_loader elastic_load_cuda vision
-                    residual_decision cuda_cpu_profile_identity APPEND PROPERTY LABELS smoke)
+                    golden_cuda_llama_nvfp4 golden_cuda_quant_q4_k inkling2_cuda cuda_loader cuda_loader_device_memory
+                    elastic_load_cuda vision residual_decision cuda_cpu_profile_identity APPEND PROPERTY LABELS smoke)
 endif()
 flyx_finish_test_labels()

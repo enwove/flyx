@@ -1786,7 +1786,8 @@ int probe_retry_main() {
 // A prefill slab whose zeroing the device refuses gives back what it took: its pieces' mappings and its reserved
 // addresses, beside the handles the slab releases.  Before, the throw skipped the unmapping, so every piece stayed
 // mapped (the device keeps a released handle's memory while it is mapped) and the range reserved: each retry took
-// another slab's memory.
+// another slab's memory.  Measured by the device's free memory, the whole GPU's, which the other GPU tests' allocations
+// move: a process of its own that runs alone (cuda_loader_device_memory, RUN_SERIAL).
 void prefill_slab_zero_refused() {
   if (!vmm_supported()) {
     std::printf("  skip prefill slab zeroing: the driver maps no memory\n");
@@ -7114,6 +7115,12 @@ int main(int argc, char** argv) {
       std::printf("cuda_loader_test drafter-oom: ok\n");
       return 0;
     }
+    // device-memory: the checks that read the device's free memory, alone (cuda_loader_device_memory, RUN_SERIAL).
+    if (argc > 1 && std::string(argv[1]) == "device-memory") {
+      prefill_slab_zero_refused();
+      std::printf("cuda_loader_test device-memory: ok\n");
+      return 0;
+    }
     if (argc > 1 && (std::string_view(argv[1]) == "stream-hc" || std::string_view(argv[1]) == "stream-indexer")) {
       qwen4_stream_estimate(std::string_view(argv[1]) == "stream-hc");
       return 0;
@@ -7163,7 +7170,6 @@ int main(int argc, char** argv) {
     ple_beside_host_embedding();
     layer_estimates();
     staging_rollover();
-    prefill_slab_zero_refused();
     residual_query_extent();
     scratch_planes();
     drafter_dimensions();
