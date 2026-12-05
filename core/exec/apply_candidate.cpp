@@ -21,10 +21,11 @@ std::optional<ChosenCandidate> backend_candidate_of(const ApplyBackend& backend)
 
 ApplyResult apply_candidate(const ApplyRequest& req, const ApplyBackend& backend) {
   ApplyResult out;
-  // Tentative: caller hints, replaced by backend-confirmed values on applied.
-  // Never published until the backend confirms them after a verified move.
-  out.active = req.current;
-  out.published_epoch = req.current_epoch;
+  // Never trust caller hints: leave active and epoch empty until the
+  // backend's authoritative state is read. Early rejects carry empty state;
+  // post-readback rejects carry authoritative state, never caller values.
+  out.active = ChosenCandidate{};
+  out.published_epoch = 0;
   out.return_reserved = req.reservation.return_bytes > 0 && req.reservation.valid;
   auto rejected = [&](const std::string& reason) {
     out.status = ApplyStatus::rejected;
@@ -66,6 +67,9 @@ ApplyResult apply_candidate(const ApplyRequest& req, const ApplyBackend& backend
   const std::optional<uint64_t> backend_epoch = backend_epoch_of(backend);
   const std::optional<ChosenCandidate> backend_before = backend_candidate_of(backend);
   if (!backend_epoch || !backend_before) return rejected("backend cannot report authoritative pre-move state");
+  // Populate authoritative state now so even post-readback rejects carry it.
+  out.active = *backend_before;
+  out.published_epoch = *backend_epoch;
   if (req.reservation.quote_epoch != *backend_epoch)
     return rejected("stale quote epoch: reservation at " + std::to_string(req.reservation.quote_epoch) +
                     ", backend at " + std::to_string(*backend_epoch) + "; L2 re-quotes");
@@ -90,13 +94,20 @@ ApplyResult apply_candidate(const ApplyRequest& req, const ApplyBackend& backend
     out.status = ApplyStatus::return_later;
     out.reason = "lent pages stay at recorded split: another request open, return due after last close";
     out.return_reserved = true;
-    out.active = *backend_before;
-    out.published_epoch = *backend_epoch;
     return out;
   }
   if (!req.move_requested) {
-    // No move and no other request: idempotent no-op publishing the
-    // backend-confirmed placement, epoch, and budgets.
+    // No move and no other request: delegate fenced returns to the explicit
+    // settler so physical return plus verification are mandatory before the
+    // fence releases. Unfenced no-ops require the backend's active placement
+    // to already match desired.
+    if (req.reservation.return_bytes > 0 && !req.reservation.pre_open) {
+      return settle_return(req, backend);
+    }
+    if (!backend_before->present || backend_before->candidate_id != req.desired.candidate_id)
+      return rejected("no move requested but backend active candidate != desired");
+    // Idempotent no-op publishing the backend-confirmed placement, epoch, and
+    // budgets.
     const std::optional<uint64_t> dev = backend.device_free ? backend.device_free() : std::nullopt;
     if (!dev) return isolated("post-move budget missing: backend confirms no device budget");
     out.status = ApplyStatus::applied;
@@ -120,21 +131,23 @@ ApplyResult apply_candidate(const ApplyRequest& req, const ApplyBackend& backend
     if (!intact) return isolated("backend refusal with old placement unverifiable: nothing committable");
     return rejected("backend retryable refusal rc=" + std::to_string(rc) + ": old placement intact");
   }
-  if (rc < 0) {
-    // Any negative ABI error may leave moved pages standing (device loss is
-    // one example): unverifiable, nothing committable. The caller fails
-    // cleanly and resets or discards the partial sequence.
-    return isolated("backend ABI error rc=" + std::to_string(rc) + ": possibly torn, nothing committable");
+  if (rc != 0) {
+    // Any other non-zero (negative ABI errors, device loss, or unexpected
+    // positive codes) may leave pages standing: unverifiable, isolate rather
+    // than falling through into the success path.
+    return isolated("backend move rc=" + std::to_string(rc) + ": possibly torn, nothing committable");
   }
   // Reported success still verifies: split-unknown and torn moves must never
   // publish. Missing or false verification isolates, never publishes.
   if (!backend.verify_new) return isolated("no verify_new after move: nothing committable");
   if (!backend.verify_new()) return isolated("torn or unverifiable move: success reported but state does not verify");
   // Atomic single publication of backend-confirmed candidate, epoch, and
-  // budgets. Missing post-move confirmation isolates.
+  // budgets. Missing or mismatched post-move confirmation isolates.
   const std::optional<uint64_t> after_epoch = backend_epoch_of(backend);
   const std::optional<ChosenCandidate> after_candidate = backend_candidate_of(backend);
   if (!after_epoch || !after_candidate) return isolated("post-move backend confirmation missing");
+  if (!after_candidate->present || after_candidate->candidate_id != req.desired.candidate_id)
+    return isolated("post-move backend candidate mismatch: possibly torn, nothing committable");
   const std::optional<uint64_t> after_dev = backend.device_free ? backend.device_free() : std::nullopt;
   if (!after_dev) return isolated("post-move device budget missing");
   out.status = ApplyStatus::applied;
@@ -151,8 +164,8 @@ ApplyResult apply_candidate(const ApplyRequest& req, const ApplyBackend& backend
 
 ApplyResult settle_return(const ApplyRequest& req, const ApplyBackend& backend) {
   ApplyResult out;
-  out.active = req.current;
-  out.published_epoch = req.current_epoch;
+  out.active = ChosenCandidate{};
+  out.published_epoch = 0;
   out.return_reserved = true;
   auto rejected = [&](const std::string& reason) {
     out.status = ApplyStatus::rejected;
@@ -180,6 +193,8 @@ ApplyResult settle_return(const ApplyRequest& req, const ApplyBackend& backend) 
   const std::optional<uint64_t> backend_epoch = backend_epoch_of(backend);
   const std::optional<ChosenCandidate> backend_before = backend_candidate_of(backend);
   if (!backend_epoch || !backend_before) return rejected("backend cannot report authoritative pre-settle state");
+  out.active = *backend_before;
+  out.published_epoch = *backend_epoch;
   if (req.reservation.quote_epoch != *backend_epoch)
     return rejected("stale quote epoch at settle: reservation at " + std::to_string(req.reservation.quote_epoch) +
                     ", backend at " + std::to_string(*backend_epoch) + "; L2 re-quotes");
@@ -202,15 +217,15 @@ ApplyResult settle_return(const ApplyRequest& req, const ApplyBackend& backend) 
     out.status = ApplyStatus::return_later;
     out.reason = "return still due: backend holds lent pages (rc=" + std::to_string(rc) + ")";
     out.return_reserved = true;
-    out.active = *backend_before;
-    out.published_epoch = *backend_epoch;
     return out;
   }
-  if (rc < 0) return isolated("settle ABI error rc=" + std::to_string(rc) + ": possibly torn, nothing committable");
+  if (rc != 0) return isolated("settle move rc=" + std::to_string(rc) + ": possibly torn, nothing committable");
   if (!backend.verify_new()) return isolated("torn return: restored placement does not verify");
   const std::optional<uint64_t> after_epoch = backend_epoch_of(backend);
   const std::optional<ChosenCandidate> after_candidate = backend_candidate_of(backend);
   if (!after_epoch || !after_candidate) return isolated("settle confirmation missing");
+  if (!after_candidate->present || after_candidate->candidate_id != req.desired.candidate_id)
+    return isolated("settle backend candidate mismatch: possibly torn, nothing committable");
   const std::optional<uint64_t> after_dev = backend.device_free ? backend.device_free() : std::nullopt;
   if (!after_dev) return isolated("settle device budget missing");
   out.status = ApplyStatus::applied;

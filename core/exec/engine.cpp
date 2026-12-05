@@ -4919,15 +4919,28 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             // New planner: never subtract link from wall to fabricate a
             // compute-only quote, and never discard the scoped wall sample.
             // Where wall = max(compute, link), wall minus estimated link can
-            // report 0 with compute still running (defect 13.1), and an
-            // unmeasured width gets no quote at all. Record best_ms as a real
-            // scoped wall quote bound to this probe width and placement, and
-            // leave pass_compute empty so L3 trails with totals disengaged
-            // instead of ranking on a fabricated total. Default path below is
+            // report 0 with compute still running (defect 13.1). Record
+            // best_ms as a real scoped wall quote bound to this probe width
+            // and placement (temp_experts while lent, plus the probe's actual
+            // device positions, hosted copies, and switch); unquoted passes
+            // are refused instead of fabricated. Default path below is
             // unchanged.
             const int resolved_layers = resident_layers >= 0 ? resident_layers : now.dense_layers;
-            const int resolved_experts = active_experts;
-            new_planner_wall_quotes_.push_back({r, best_ms, resolved_layers, resolved_experts});
+            int probe_positions = 0, probe_hosted = 0, probe_switch = 0;
+            bool have_probe_seq = false;
+            if (api_->seq_size) {
+              flyx_seq_size probe_seq{};
+              if (api_->seq_size(bm_, &budget_.layout, &probe_seq) == 0) {
+                probe_positions = probe_seq.device_positions;
+                probe_hosted = probe_seq.copies;
+                probe_switch = probe_seq.strata_from;
+                have_probe_seq = true;
+              }
+            }
+            if (have_probe_seq) {
+              new_planner_wall_quotes_.push_back({r, best_ms, resolved_layers, temp_experts, probe_positions,
+                                                  probe_hosted, probe_switch, plan::PrefillOrder::pass_by_pass});
+            }
             continue;
           }
           const double link_bytes = plan::round_cold_bytes(shape, r, temp_experts) + streamed_bytes;
@@ -6223,9 +6236,27 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         if (api_->plan_facts(bm_, &f) != 0) return std::nullopt;
         return f;
       };
-      new_backend.expert_cold_routes = [&](int rows) -> std::optional<std::vector<double>> {
-        if (!api_->expert_cold_routes || rows <= 0) return std::nullopt;
-        return std::vector<double>{};
+      new_backend.expert_cold_routes = [&](int) -> std::optional<std::vector<double>> {
+        // No unqueried stub: without a real backend query there is no evidence.
+        return std::nullopt;
+      };
+      // OS combined host ceiling and explicit pageable room for the frozen
+      // split budgets. Nullopt where the machine reports no RAM, never
+      // fabricated room.
+      new_backend.os_host_room = [&]() -> std::optional<uint64_t> {
+        const os::HostMemory ram = os::host_memory();
+        if (ram.total == 0) return std::nullopt;
+        const plan::ResidencyFitter::HostRoom rooms = plan::ResidencyFitter::host_rooms(
+            ram, opt_.host_reserved, opt_.ram_reserve, host_keep_profile_);
+        return rooms.pinned;
+      };
+      new_backend.host_pageable_room = [&]() -> std::optional<uint64_t> {
+        const os::HostMemory ram = os::host_memory();
+        if (ram.total == 0) return std::nullopt;
+        const plan::ResidencyFitter::HostRoom rooms = plan::ResidencyFitter::host_rooms(
+            ram, opt_.host_reserved, opt_.ram_reserve, host_keep_profile_);
+        if (rooms.pageable == UINT64_MAX) return std::nullopt;
+        return rooms.pageable;
       };
       plan::InterimMemoryTable new_table(std::move(new_backend));
       // Post-open shadow quote only: telemetry-only, never a pre-open load
@@ -6316,35 +6347,31 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
               if (opt_.verbose) log::info("flyx: new planner shadow: unavailable (no decode geometry)");
             } else {
               // Scoped wall samples from the probe loop, bound to this quote's
-              // real candidate_id where placement and rows match.
+              // real candidate_id only where every axis matches.
               for (const auto& s : new_planner_wall_quotes_) {
-                if (s.gpu_layers != new_req.gpu_layers ||
-                    s.gpu_experts_per_layer != new_req.gpu_experts_per_layer)
-                  continue;
-                if (s.rows != new_req.rows_per_pass) continue;
                 if (new_quote->candidates.empty()) continue;
+                const auto& qc = new_quote->candidates.front();
+                if (s.gpu_layers != qc.gpu_layers || s.gpu_experts_per_layer != qc.gpu_experts_per_layer ||
+                    s.device_positions != qc.device_positions || s.hosted_copies != qc.hosted_copies ||
+                    s.kv_full_precision_rows != qc.kv_full_precision_rows || s.order != qc.order ||
+                    s.rows != qc.rows_per_pass)
+                  continue;
                 plan::StartupMeasurements::Quote wq;
                 wq.rows = s.rows;
                 wq.ms = s.ms;
                 wq.kind = plan::StartupMeasurements::Kind::wall_end_to_end;
                 wq.scope = new_measured.scope;
-                wq.candidate_id = new_quote->candidates.front().candidate_id;
+                wq.candidate_id = qc.candidate_id;
                 wq.pass_pos = 0;
                 wq.overlap_evidenced = false;
                 new_measured.quotes.push_back(wq);
               }
-              plan::GridSpec new_grid;
-              new_grid.align = std::max(1, prefill_align_);
-              new_grid.base_rows = std::max(1, prefill_chunk_);
-              new_grid.max_rows = max_auto_prefill_rows();
               plan::ChosenCandidate new_current;
               new_current.present = false;  // unverified current, never a fabricated id
-              const plan::CandidateInputs new_inputs =
-                  plan::to_candidate_inputs(*new_quote, new_measured, new_workload, new_grid, new_current);
               std::vector<plan::RejectedCandidate> new_refused;
               std::vector<plan::WiderIsSlower> new_anomalies;
-              const std::vector<plan::OffloadCandidate> new_top =
-                  plan::rank_candidates(new_inputs, &new_refused, &new_anomalies);
+              const std::vector<plan::OffloadCandidate> new_top = plan::rank_candidates(
+                  *new_quote, new_measured, new_workload, new_current, &new_refused, &new_anomalies);
               // Shadow only (telemetry-only): the load's placement stands; the
               // new selector's order is observed beside it. The apply_candidate
               // handoff skeleton is prepared here (admission credential shape)

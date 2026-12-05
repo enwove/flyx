@@ -334,9 +334,13 @@ int main() {
     check(retry.status == plan::ApplyStatus::return_later && retry.return_reserved,
           "settle retry while open stays return_later");
     // Last request closes and the backend physically returns the pages.
+    // Settlement aims for the restored placement, so its desired and
+    // reservation bind to restored, not the lent split.
     plan::ApplyRequest closing = waiting;
     closing.another_request_open = false;
     const auto restored = candidate("L8/E4/D2048/H0/S1024", 12ull << 30);
+    closing.desired = restored;
+    closing.reservation = reservation_for(restored.candidate_id, 12ull << 30, 7);
     plan::ApplyBackend cb = ok_backend(split, restored, 7);
     const plan::ApplyResult done = plan::settle_return(closing, cb);
     check(done.status == plan::ApplyStatus::applied, "last close plus physical return applies");
@@ -390,6 +394,102 @@ int main() {
     plan::ApplyBackend b = ok_backend(cur, want, 7);
     b.move = [] { return -3; };
     check(plan::apply_candidate(req, b).status == plan::ApplyStatus::isolated, "negative ABI error isolates");
+  }
+
+  {  // Untrusted hints never publish: early rejects stay empty, post-readback
+    // rejects carry authoritative state, never caller spoofs.
+    const auto real_cur = candidate("L8/E4/D2048/H0/S1024", 12ull << 30);
+    const auto want = candidate("L8/E2/D2048/H0/S1024", 10ull << 30);
+    plan::ApplyRequest early;
+    early.current = candidate("SPOOFED", 999);
+    early.desired = want;
+    early.reservation = reservation_for("", 10ull << 30, 7);
+    early.current_epoch = 999;
+    early.move_requested = true;
+    early.quiescent = true;
+    const plan::ApplyResult er = plan::apply_candidate(early, ok_backend(real_cur, want, 7));
+    check(er.status == plan::ApplyStatus::rejected, "early reject without authoritative read");
+    check(er.active.candidate_id.empty() && er.published_epoch == 0, "early reject leaves empty state");
+    plan::ApplyRequest late;
+    late.current = candidate("SPOOFED", 999);
+    late.desired = want;
+    late.reservation = reservation_for(want.candidate_id, 10ull << 30, 6);
+    late.current_epoch = 999;
+    late.move_requested = true;
+    late.quiescent = true;
+    const plan::ApplyResult lr = plan::apply_candidate(late, ok_backend(real_cur, want, 7));
+    check(lr.status == plan::ApplyStatus::rejected, "stale rejects post-readback");
+    check(lr.active.candidate_id == real_cur.candidate_id && lr.published_epoch == 7,
+          "post-readback reject carries authoritative state");
+  }
+
+  {  // Fenced no-move delegates to settle_return; mismatched backend active rejects.
+    const auto cur = candidate("L8/E2/D2048/H0/S1024", 10ull << 30);
+    const auto want = candidate("L8/E2/D2048/H0/S1024", 10ull << 30);
+    plan::ApplyRequest fenced;
+    fenced.current = cur;
+    fenced.desired = want;
+    fenced.reservation = reservation_for(want.candidate_id, 10ull << 30, 7);
+    fenced.move_requested = false;
+    fenced.another_request_open = false;
+    bool moved = false;
+    plan::ApplyBackend b = ok_backend(cur, want, 7);
+    b.move = [&moved] {
+      moved = true;
+      return 0;
+    };
+    const plan::ApplyResult r = plan::apply_candidate(fenced, b);
+    check(r.status == plan::ApplyStatus::applied, "fenced no-move settles via physical return");
+    check(moved, "delegation performs a physical move before releasing");
+    check(!r.return_reserved, "delegation releases only after physical return");
+    plan::ApplyRequest mismatch = fenced;
+    mismatch.reservation.return_bytes = 0;
+    plan::ApplyBackend other = ok_backend(candidate("OTHER", 9ull << 30), want, 7);
+    check(plan::apply_candidate(mismatch, other).status == plan::ApplyStatus::rejected,
+          "unfenced no-move with mismatched backend active rejects");
+  }
+
+  {  // Unexpected rc and post-move mismatch isolate, never fall through.
+    const auto cur = candidate("L8/E4/D2048/H0/S1024", 12ull << 30);
+    const auto want = candidate("L8/E2/D2048/H0/S1024", 10ull << 30);
+    for (const int rc : {3, 99}) {
+      plan::ApplyRequest req;
+      req.current = cur;
+      req.desired = want;
+      req.reservation = reservation_for(want.candidate_id, 10ull << 30, 7);
+      req.move_requested = true;
+      req.quiescent = true;
+      plan::ApplyBackend b = ok_backend(cur, want, 7);
+      b.move = [rc] { return rc; };
+      check(plan::apply_candidate(req, b).status == plan::ApplyStatus::isolated,
+            "unexpected rc isolates without success path");
+    }
+    {
+      plan::ApplyRequest req;
+      req.current = cur;
+      req.desired = want;
+      req.reservation = reservation_for(want.candidate_id, 10ull << 30, 7);
+      req.move_requested = true;
+      req.quiescent = true;
+      plan::ApplyBackend b = ok_backend(cur, candidate("WRONG", 10ull << 30), 7);
+      check(plan::apply_candidate(req, b).status == plan::ApplyStatus::isolated,
+            "post-move candidate mismatch isolates");
+    }
+    {
+      plan::ApplyRequest req;
+      req.current = cur;
+      req.desired = want;
+      req.reservation = reservation_for(want.candidate_id, 10ull << 30, 7);
+      req.move_requested = false;
+      req.another_request_open = false;
+      plan::ApplyBackend b = ok_backend(cur, candidate("WRONG", 10ull << 30), 7);
+      b.move = [] { return 0; };
+      // Fenced path delegates to settle, whose mismatch also isolates.
+      plan::ApplyRequest fenced = req;
+      fenced.reservation.return_bytes = 1ull << 30;
+      check(plan::settle_return(fenced, b).status == plan::ApplyStatus::isolated,
+            "settle mismatch isolates");
+    }
   }
 
   {  // Zero default behavior change: the entry only runs when called; the

@@ -18,22 +18,49 @@
 namespace flyx::plan {
 namespace {
 
-// Placement identity prefix: the L/E/D/H/S part of a candidate_id (no /R
-// rows suffix; rows bind via rows_per_pass).
+// Sanitizes a borrow target for candidate_id: '/' would split the id, so it
+// becomes '_'. Empty stays empty (no /B suffix).
+std::string sanitize_borrow(const std::string& b) {
+  std::string out = b;
+  for (char& c : out)
+    if (c == '/') c = '_';
+  return out;
+}
+
+// Placement identity prefix: the L/E/D/H/S part plus non-default axes, no /R
+// rows suffix; rows bind via rows_per_pass. Default axes
+// (pass_by_pass, gpu_reads_ram, no borrow) keep exact L/E/D/H/S for PR1
+// compatibility; any non-default axis appends /O, /P, /B before /R so
+// (L, E, D, H, S, order, cold_path, borrow_target, R) <-> id stays 1-to-1.
 std::string level_id_of(int gpu_layers, int gpu_experts, int device_positions, int hosted_copies,
-                         int kv_full_precision_rows) {
-  char buf[160];
+                         int kv_full_precision_rows,
+                         PrefillOrder order = PrefillOrder::pass_by_pass,
+                         ColdExpertPath cold_path = ColdExpertPath::gpu_reads_ram,
+                         const std::optional<std::string>& borrow_target = std::nullopt) {
+  char buf[256];
   std::snprintf(buf, sizeof(buf), "L%d/E%d/D%d/H%d/S%d", gpu_layers, gpu_experts, device_positions, hosted_copies,
                 kv_full_precision_rows);
-  return buf;
+  std::string out = buf;
+  if (order == PrefillOrder::layer_by_layer) out += "/Olayer_by_layer";
+  if (cold_path == ColdExpertPath::gpu_and_cpu) {
+    out += "/Pgpu_and_cpu";
+  } else if (cold_path == ColdExpertPath::cpu) {
+    out += "/Pcpu";
+  }
+  if (borrow_target && !borrow_target->empty()) out += "/B" + sanitize_borrow(*borrow_target);
+  return out;
 }
 
 std::string full_id_of(int gpu_layers, int gpu_experts, int device_positions, int hosted_copies,
-                        int kv_full_precision_rows, int rows_per_pass) {
-  char buf[192];
-  std::snprintf(buf, sizeof(buf), "L%d/E%d/D%d/H%d/S%d/R%d", gpu_layers, gpu_experts, device_positions, hosted_copies,
-                kv_full_precision_rows, rows_per_pass);
-  return buf;
+                        int kv_full_precision_rows, int rows_per_pass,
+                        PrefillOrder order = PrefillOrder::pass_by_pass,
+                        ColdExpertPath cold_path = ColdExpertPath::gpu_reads_ram,
+                        const std::optional<std::string>& borrow_target = std::nullopt) {
+  std::string base = level_id_of(gpu_layers, gpu_experts, device_positions, hosted_copies, kv_full_precision_rows,
+                                 order, cold_path, borrow_target);
+  char suffix[64];
+  std::snprintf(suffix, sizeof(suffix), "/R%d", rows_per_pass);
+  return base + suffix;
 }
 
 }  // namespace
@@ -85,23 +112,32 @@ std::optional<MemoryNeeded> interim_memory_needed(uint64_t epoch, const InterimB
   // the room is uncapped (OS room where explicitly provided, else
   // UINT64_MAX), never 0 - usage = 0. Only cap > 0 computes cap - usage.
   // Pageable room comes only from an explicit pageable callback: nullopt is
-  // unknown, never unbounded.
+  // unknown, never unbounded. total_host_budget is the OS combined ceiling
+  // (os_host_room) distinct from the CUDA pinned cap.
   std::optional<uint64_t> pinned_budget;
+  std::optional<uint64_t> total_host_budget;
   if (backend.host_pinned) {
     if (const auto pinned = backend.host_pinned()) {
       const uint64_t usage = pinned->first, cap = pinned->second;
+      std::optional<uint64_t> os_room;
+      if (backend.os_host_room) os_room = backend.os_host_room();
       if (cap == 0) {
-        if (backend.os_host_room) {
-          if (const auto os_room = backend.os_host_room()) {
-            pinned_budget = *os_room;
-          } else {
-            pinned_budget = UINT64_MAX;  // uncapped, OS-bounded
-          }
+        if (os_room) {
+          pinned_budget = *os_room;
+          total_host_budget = *os_room;
         } else {
           pinned_budget = UINT64_MAX;  // uncapped, OS-bounded
+          total_host_budget = std::nullopt;
         }
       } else {
-        pinned_budget = cap > usage ? cap - usage : 0;
+        const uint64_t cap_room = cap > usage ? cap - usage : 0;
+        if (os_room) {
+          pinned_budget = std::min(cap_room, *os_room);
+          total_host_budget = *os_room;
+        } else {
+          pinned_budget = cap_room;
+          total_host_budget = std::nullopt;
+        }
       }
     }
   }
@@ -124,19 +160,12 @@ std::optional<MemoryNeeded> interim_memory_needed(uint64_t epoch, const InterimB
   // never unbounded. Zero need fits even unknown or zero room.
   if (sess_pinned > 0 && !pinned_budget)
     return refuse("no host budget quote: pinned host room unknown, never unbounded");
-  if (sess_pageable > 0 && !pageable_budget) {
-    // Where only a single pinned ceiling was ever reported, keep the legacy
-    // bridge working: pageable need without a pageable quote is unknown.
-    // L3's split path refuses it; the legacy path carries the sum for PR1
-    // evidence. Refuse here only where the candidate itself also needs host
-    // room and no room of either kind is known.
-    if (!pinned_budget && (cand_pinned + cand_pageable > 0))
-      return refuse("no host budget quote: host room unknown, never unbounded");
-    // Otherwise leave pageable unknown for L3 to refuse per-kind; the legacy
-    // ledger still carries the sum so the PR1 bridge keeps its shape.
-  }
+  if (sess_pageable > 0 && !pageable_budget)
+    return refuse("no pageable host budget quote: pageable room unknown, never unbounded");
   if ((cand_pinned > 0 || sess_pinned > 0) && !pinned_budget)
     return refuse("no host budget quote: pinned host room unknown, never unbounded");
+  if ((cand_pageable > 0 || sess_pageable > 0) && !pageable_budget)
+    return refuse("no pageable host budget quote: pageable room unknown, never unbounded");
   // Link rate where a move needs it: a move prices only quoted bytes each
   // way at their directional measured rates. Without a measured rate the
   // transfer cannot be priced, so a candidate that moves bytes refuses
@@ -147,9 +176,9 @@ std::optional<MemoryNeeded> interim_memory_needed(uint64_t epoch, const InterimB
   // verified placement quotes explicit 0; any other placement without a
   // backend move-bytes quote stays nullopt per direction so L3 refuses
   // cleanly. Explicit 0 only for verified identical placement.
-  const std::string new_id =
-      full_id_of(req.gpu_layers, req.gpu_experts_per_layer, seq->device_positions, seq->copies,
-                 req.kv_full_precision_rows, req.rows_per_pass);
+  const std::string new_id = full_id_of(req.gpu_layers, req.gpu_experts_per_layer, seq->device_positions,
+                                        seq->copies, req.kv_full_precision_rows, req.rows_per_pass, req.order,
+                                        req.cold_path, req.borrow_target);
   std::optional<uint64_t> download_bytes;
   std::optional<uint64_t> upload_bytes;
   const bool identical =
@@ -213,7 +242,7 @@ std::optional<MemoryNeeded> interim_memory_needed(uint64_t epoch, const InterimB
   out.cold_path = {req.cold_path};
   out.kv_full_precision_rows = {req.kv_full_precision_rows};
   out.candidate_ids = {level_id_of(req.gpu_layers, req.gpu_experts_per_layer, seq->device_positions, seq->copies,
-                                   req.kv_full_precision_rows)};
+                                   req.kv_full_precision_rows, req.order, req.cold_path, req.borrow_target)};
   out.borrow_target = req.borrow_target;
   // QSA traffic book: expected host-read bytes per decode/prompt row, kept
   // apart from the capacity bytes above.
@@ -244,6 +273,7 @@ std::optional<MemoryNeeded> interim_memory_needed(uint64_t epoch, const InterimB
   out.candidates = {qc};
   out.pinned_host_budget = pinned_budget;
   out.pageable_host_budget = pageable_budget;
+  out.total_host_budget = total_host_budget;
   return out;
 }
 

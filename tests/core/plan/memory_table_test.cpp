@@ -58,6 +58,7 @@ plan::InterimBackend canned_backend() {
   b.host_pinned = []() -> std::optional<std::pair<uint64_t, uint64_t>> {
     return std::pair<uint64_t, uint64_t>{1ull << 30, 8ull << 30};
   };
+  b.host_pageable_room = []() -> std::optional<uint64_t> { return 16ull << 30; };
   b.link_rate_bytes_per_ms = []() -> std::optional<double> { return 3000.0; };
   b.workspace_quotes = []() -> std::optional<std::vector<plan::LedgerQuote::Workspace>> {
     return std::vector<plan::LedgerQuote::Workspace>{{1024, 256ull << 20}, {4096, 1ull << 30}};
@@ -143,6 +144,7 @@ int main() {
   {  // Missing host budget where the session needs host refuses; zero need still fits a measured zero.
     auto backend = canned_backend();
     backend.host_pinned = []() -> std::optional<std::pair<uint64_t, uint64_t>> { return std::nullopt; };
+    backend.host_pageable_room = []() -> std::optional<uint64_t> { return std::nullopt; };
     plan::InterimMemoryTable table(std::move(backend));
     std::string reason;
     check(!table.memory_needed(canned_request(), &reason), "host-needing quote without host budget refuses");
@@ -151,9 +153,11 @@ int main() {
     backend2.seq_size = [](const flyx_seq_layout&) -> std::optional<flyx_seq_size> {
       flyx_seq_size s = canned_seq();
       s.host = 0;
+      s.pinned = 0;
       return s;
     };
     backend2.host_pinned = []() -> std::optional<std::pair<uint64_t, uint64_t>> { return std::nullopt; };
+    backend2.host_pageable_room = []() -> std::optional<uint64_t> { return std::nullopt; };
     plan::InterimMemoryTable table2(std::move(backend2));
     // The interim builder still needs a host budget decision: with zero host
     // need it may quote with nullopt host_budget (rank_candidates then fits
@@ -456,6 +460,224 @@ int main() {
               "L3 passes L2 epoch through unchanged");
       }
     }
+  }
+
+  {  // Axes in the id: order, path, and borrow target make distinct ids.
+    auto backend = canned_backend();
+    backend.memory = []() -> std::optional<flyx_memory_info> {
+      flyx_memory_info m = canned_mem();
+      m.free = 32ull << 30;
+      m.total = 48ull << 30;
+      return m;
+    };
+    plan::InterimMemoryTable table(std::move(backend));
+    plan::InterimQuoteRequest base = canned_request();
+    plan::InterimQuoteRequest o_layer = base;
+    o_layer.order = plan::PrefillOrder::layer_by_layer;
+    plan::InterimQuoteRequest p_hybrid = base;
+    p_hybrid.cold_path = plan::ColdExpertPath::gpu_and_cpu;
+    plan::InterimQuoteRequest p_cpu = base;
+    p_cpu.cold_path = plan::ColdExpertPath::cpu;
+    plan::InterimQuoteRequest with_borrow = base;
+    with_borrow.borrow_target = std::string("pages/0");
+    std::string r0, r1, r2, r3, r4;
+    auto q0 = table.memory_needed(base, &r0);
+    auto q1 = table.memory_needed(o_layer, &r1);
+    auto q2 = table.memory_needed(p_hybrid, &r2);
+    auto q3 = table.memory_needed(p_cpu, &r3);
+    auto q4 = table.memory_needed(with_borrow, &r4);
+    check(q0 && q1 && q2 && q3 && q4, "axis-varying quotes succeed");
+    if (q0 && q1 && q2 && q3 && q4) {
+      const std::string id0 = q0->candidates[0].candidate_id;
+      const std::string id1 = q1->candidates[0].candidate_id;
+      const std::string id2 = q2->candidates[0].candidate_id;
+      const std::string id3 = q3->candidates[0].candidate_id;
+      const std::string id4 = q4->candidates[0].candidate_id;
+      check(id0 != id1 && id0 != id2 && id0 != id3 && id0 != id4, "non-default axes change the id");
+      check(id1.find("/Olayer_by_layer") != std::string::npos, "layer_by_layer encodes as /Olayer_by_layer");
+      check(id1.find("/R1024") != std::string::npos, "suffix stays trailing /R rows");
+      check(id2.find("/Pgpu_and_cpu") != std::string::npos, "hybrid encodes as /Pgpu_and_cpu");
+      check(id3.find("/Pcpu") != std::string::npos, "cpu encodes as /Pcpu");
+      check(id4.find("/Bpages_0") != std::string::npos, "borrow slash sanitizes to underscore");
+      check(id0.find("/O") == std::string::npos && id0.find("/P") == std::string::npos &&
+                id0.find("/B") == std::string::npos,
+            "default axes keep exact PR1 L/E/D/H/S/R form");
+      // L3 must not collapse axis-differing candidates as duplicates.
+      plan::MemoryNeeded both = *q0;
+      both.candidates.push_back(q1->candidates[0]);
+      both.ledger.levels.push_back(q1->ledger.levels[0]);
+      both.order.push_back(q1->order[0]);
+      both.cold_path.push_back(q1->cold_path[0]);
+      both.kv_full_precision_rows.push_back(q1->kv_full_precision_rows[0]);
+      both.candidate_ids.push_back(q1->candidate_ids[0]);
+      plan::StartupMeasurements m;
+      m.link.bytes_per_ms = 3000.0;
+      m.link.shrink.bytes_per_ms = 3000.0;
+      m.link.grow.bytes_per_ms = 3000.0;
+      for (const auto& c : both.candidates) {
+        plan::StartupMeasurements::Quote wq;
+        wq.rows = 1024;
+        wq.ms = 10.0;
+        wq.kind = plan::StartupMeasurements::Kind::wall_end_to_end;
+        wq.scope = m.scope;
+        wq.candidate_id = c.candidate_id;
+        wq.pass_pos = 0;
+        m.quotes.push_back(wq);
+      }
+      plan::CandidateWorkload w;
+      w.ctx = 8192;
+      w.prompt_rows = 1024;
+      w.decode_tokens = 0;
+      plan::ChosenCandidate cur;
+      auto ranked = plan::rank_candidates(both, m, w, cur, nullptr, nullptr);
+      check(ranked.size() == 2, "axis-differing candidates do not collapse");
+    }
+  }
+
+  {  // CUDA pinned cap vs OS combined room: pinned cap never stands in for OS RAM.
+    // (a) 2 GiB CUDA cap + 32 GiB OS + 32 GiB pageable admits 1+4, rejects 3+1.
+    auto backend = canned_backend();
+    backend.estimate_load = []() -> std::optional<flyx_load_estimate> {
+      flyx_load_estimate e = canned_estimate();
+      e.weights_bytes = 1ull << 30;
+      e.offload_pinned_bytes = 1ull << 30;
+      e.offload_pageable_bytes = 4ull << 30;
+      return e;
+    };
+    backend.seq_size = [](const flyx_seq_layout&) -> std::optional<flyx_seq_size> {
+      flyx_seq_size s = canned_seq();
+      s.device = 1ull << 30;
+      s.host = 0;
+      s.pinned = 0;
+      return s;
+    };
+    backend.host_pinned = []() -> std::optional<std::pair<uint64_t, uint64_t>> {
+      return std::pair<uint64_t, uint64_t>{0, 2ull << 30};  // CUDA cap 2 GiB, empty
+    };
+    backend.os_host_room = []() -> std::optional<uint64_t> { return 32ull << 30; };
+    backend.host_pageable_room = []() -> std::optional<uint64_t> { return 32ull << 30; };
+    backend.memory = []() -> std::optional<flyx_memory_info> {
+      flyx_memory_info m = canned_mem();
+      m.free = 32ull << 30;
+      m.total = 48ull << 30;
+      return m;
+    };
+    plan::InterimMemoryTable table(std::move(backend));
+    std::string reason;
+    auto q = table.memory_needed(canned_request(), &reason);
+    check(q.has_value(), "small pinned plus large pageable quotes with OS room");
+    if (q) {
+      check(q->pinned_host_budget && *q->pinned_host_budget == (2ull << 30), "pinned is min of CUDA cap and OS");
+      check(q->total_host_budget && *q->total_host_budget == (32ull << 30), "total is OS room, not CUDA cap");
+      plan::StartupMeasurements m;
+      m.link.bytes_per_ms = 3000.0;
+      m.link.shrink.bytes_per_ms = 3000.0;
+      m.link.grow.bytes_per_ms = 3000.0;
+      plan::CandidateWorkload w;
+      w.ctx = 8192;
+      w.prompt_rows = 0;
+      w.decode_tokens = 0;
+      plan::ChosenCandidate cur;
+      auto ranked = plan::rank_candidates(*q, m, w, cur, nullptr, nullptr);
+      check(!ranked.empty(), "1 GiB pinned + 4 GiB pageable fits 2 GiB cap with 32 GiB OS");
+      plan::MemoryNeeded tight = *q;
+      tight.candidates[0].host_pinned_bytes = 3ull << 30;
+      auto ranked2 = plan::rank_candidates(tight, m, w, cur, nullptr, nullptr);
+      check(ranked2.empty(), "3 GiB pinned over 2 GiB CUDA cap rejects even with 32 GiB OS");
+    }
+    // (b) 16 GiB CUDA cap + 8 GiB OS + 8 GiB pageable rejects 6+4 via OS room.
+    auto backend2 = canned_backend();
+    backend2.estimate_load = []() -> std::optional<flyx_load_estimate> {
+      flyx_load_estimate e = canned_estimate();
+      e.weights_bytes = 1ull << 30;
+      e.offload_pinned_bytes = 6ull << 30;
+      e.offload_pageable_bytes = 4ull << 30;
+      return e;
+    };
+    backend2.seq_size = [](const flyx_seq_layout&) -> std::optional<flyx_seq_size> {
+      flyx_seq_size s = canned_seq();
+      s.device = 1ull << 30;
+      s.host = 0;
+      s.pinned = 0;
+      return s;
+    };
+    backend2.host_pinned = []() -> std::optional<std::pair<uint64_t, uint64_t>> {
+      return std::pair<uint64_t, uint64_t>{0, 16ull << 30};
+    };
+    backend2.os_host_room = []() -> std::optional<uint64_t> { return 8ull << 30; };
+    backend2.host_pageable_room = []() -> std::optional<uint64_t> { return 8ull << 30; };
+    backend2.memory = []() -> std::optional<flyx_memory_info> {
+      flyx_memory_info m = canned_mem();
+      m.free = 32ull << 30;
+      m.total = 48ull << 30;
+      return m;
+    };
+    plan::InterimMemoryTable table2(std::move(backend2));
+    std::string reason2;
+    auto q2 = table2.memory_needed(canned_request(), &reason2);
+    check(q2.has_value(), "OS-capped quote succeeds at L2");
+    if (q2) {
+      check(q2->pinned_host_budget && *q2->pinned_host_budget == (8ull << 30),
+            "pinned is min of 16 GiB cap and 8 GiB OS");
+      plan::StartupMeasurements m;
+      m.link.bytes_per_ms = 3000.0;
+      m.link.shrink.bytes_per_ms = 3000.0;
+      m.link.grow.bytes_per_ms = 3000.0;
+      plan::CandidateWorkload w;
+      w.ctx = 8192;
+      w.prompt_rows = 0;
+      w.decode_tokens = 0;
+      plan::ChosenCandidate cur;
+      auto ranked = plan::rank_candidates(*q2, m, w, cur, nullptr, nullptr);
+      check(ranked.empty(), "6 GiB pinned + 4 GiB pageable rejects via 8 GiB OS room");
+    }
+  }
+
+  {  // Frozen overload small fixes: empty id, unsplit session, and no silent skips.
+    plan::MemoryNeeded need;
+    need.epoch = 5;
+    need.ledger.free_vram = 32ull << 30;
+    need.ledger.session.device_bytes = 1ull << 30;
+    need.ledger.session.host_pinned_bytes = 0;
+    need.ledger.session.host_pageable_bytes = 1ull << 30;
+    need.pinned_host_budget = 16ull << 30;
+    need.pageable_host_budget = 16ull << 30;
+    need.total_host_budget = 32ull << 30;
+    plan::MemoryNeeded::CandidateQuote bad;
+    bad.candidate_id = "";
+    bad.epoch = 5;
+    bad.rows_per_pass = 1024;
+    bad.workspace_bytes = 0;
+    bad.device_bytes = 1ull << 30;
+    need.candidates = {bad};
+    plan::StartupMeasurements m;
+    m.link.bytes_per_ms = 3000.0;
+    plan::CandidateWorkload w;
+    w.ctx = 8192;
+    plan::ChosenCandidate cur;
+    std::vector<plan::RejectedCandidate> refused;
+    check(plan::rank_candidates(need, m, w, cur, &refused).empty(), "empty candidate_id ranks nothing");
+    check(!refused.empty() && refused[0].reason.find("empty candidate_id") != std::string::npos,
+          "empty id refuses explicitly");
+    plan::MemoryNeeded unsplit;
+    unsplit.epoch = 5;
+    unsplit.ledger.free_vram = 32ull << 30;
+    unsplit.ledger.session.device_bytes = 1ull << 30;
+    unsplit.ledger.session.host_bytes = 2ull << 30;
+    unsplit.ledger.session.host_pinned_bytes = 0;
+    unsplit.ledger.session.host_pageable_bytes = 0;
+    unsplit.pinned_host_budget = 16ull << 30;
+    unsplit.pageable_host_budget = 16ull << 30;
+    plan::MemoryNeeded::CandidateQuote good;
+    good.candidate_id = "L8/E4/D2048/H0/S1024/R1024";
+    good.epoch = 5;
+    good.rows_per_pass = 1024;
+    good.device_bytes = 1ull << 30;
+    unsplit.candidates = {good};
+    std::vector<plan::RejectedCandidate> refused2;
+    check(plan::rank_candidates(unsplit, m, w, cur, &refused2).empty(), "unsplit session ranks nothing");
+    check(!refused2.empty() && refused2[0].reason.find("unsplit") != std::string::npos,
+          "unsplit session refuses explicitly");
   }
 
   {  // kv_full_precision_rows alias: both spellings parse to the same switch,

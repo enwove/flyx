@@ -974,6 +974,10 @@ class Engine {
     double ms = 0;
     int gpu_layers = 0;
     int gpu_experts_per_layer = 0;
+    int device_positions = 0;
+    int hosted_copies = 0;
+    int kv_full_precision_rows = 0;
+    plan::PrefillOrder order = plan::PrefillOrder::pass_by_pass;
   };
   std::vector<NewPlannerWallSample> new_planner_wall_quotes_;
   double strata_spent_ms_ = 0;  // the load's time measuring AUTO's switch so far (flyx_strata_request::spent_ms)

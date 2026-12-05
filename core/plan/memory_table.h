@@ -261,6 +261,10 @@ struct MemoryNeeded {
   // bridge.
   std::optional<uint64_t> pinned_host_budget;
   std::optional<uint64_t> pageable_host_budget;
+  // OS combined host ceiling (os_host_room) distinct from the CUDA pinned cap.
+  // Nullopt where the backend reports no OS room. L3 checks the combined
+  // HostRoom ceiling only where this is present.
+  std::optional<uint64_t> total_host_budget;
 };
 
 // Narrow L2 interface. The backend owns the matrix, pages, layer groups,

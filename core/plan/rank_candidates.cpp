@@ -730,33 +730,44 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
   span.end = std::max(begin, end);
   span.tokens_per_round = tokens_per_round;
   span.rows = decode_rows;
-  // Split session line item from the ledger (pinned vs pageable).
+  // Split session line item from the ledger (pinned vs pageable). Unsplittable
+  // legacy sessions are rejected explicitly, never stuffed into one room.
   uint64_t sess_device = 0, sess_pinned = 0, sess_pageable = 0;
   {
     const SessionMemoryUse& s = needed.ledger.session;
+    if (s.host_bytes > 0 && s.host_pinned_bytes == 0 && s.host_pageable_bytes == 0) {
+      for (const auto& qc : needed.candidates)
+        reject(qc.candidate_id, qc.epoch,
+               "unsplit session host_bytes: split pinned and pageable bytes required");
+      return {};
+    }
     sess_device = s.device_bytes;
     sess_pinned = s.host_pinned_bytes;
     sess_pageable = s.host_pageable_bytes;
-    if (sess_pinned + sess_pageable == 0 && s.host_bytes > 0) {
-      // Legacy-only session (no split populated): treat the sum as pinned
-      // for the legacy bridge, but the frozen path refuses per-kind where
-      // the split is missing and need exists.
-      sess_pinned = s.host_bytes;
-    }
   }
   const uint64_t free_vram = needed.ledger.free_vram;
   std::vector<OffloadCandidate> priced;
   for (const MemoryNeeded::CandidateQuote& q : needed.candidates) {
     const std::string& id = q.candidate_id;
     const uint64_t epoch = q.epoch;
+    if (id.empty()) {
+      reject("", epoch, "empty candidate_id: L2 must issue full identity");
+      continue;
+    }
     if (q.rows_per_pass <= 0) {
       reject(id, epoch, "no legal rows_per_pass enumerated for candidate");
       continue;
     }
-    char prefix_buf[160];
-    std::snprintf(prefix_buf, sizeof(prefix_buf), "L%d/E%d/D%d/H%d/S%d", q.gpu_layers, q.gpu_experts_per_layer,
-                  q.device_positions, q.hosted_copies, q.kv_full_precision_rows);
-    const std::string level_id = prefix_buf;
+    // Derive the placement prefix from the L2-issued id itself, never by
+    // rebuilding L/E/D/H/S via snprintf, so order, path, and borrow axes in
+    // the id stay authoritative for anomaly grouping.
+    std::string level_id;
+    int parsed_rows = 0;
+    if (parse_nominal_rows(id, &level_id, &parsed_rows)) {
+      // Full id carries its rows; prefix is everything before /R.
+    } else {
+      level_id = id;
+    }
     // Capacity against its own room: device + session + workspace vs VRAM,
     // pinned vs pinned budget, pageable vs pageable budget, plus the
     // combined HostRoom::fits ceiling where both exist. Every infeasibility
@@ -805,15 +816,17 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
         continue;
       }
     }
-    if ((budget_has(needed.pinned_host_budget) || pinned_uncapped) &&
-        (budget_has(needed.pageable_host_budget) || pageable_uncapped)) {
-      const uint64_t pinned_room =
-          pinned_uncapped ? UINT64_MAX : *needed.pinned_host_budget;
-      const uint64_t pageable_room =
-          pageable_uncapped ? UINT64_MAX : *needed.pageable_host_budget;
-      const ResidencyFitter::HostRoom room{pinned_room, pageable_room};
-      if (!room.fits(total_pinned, total_pageable)) {
-        reject(id, epoch, "over combined host budget: pinned and pageable exceed HostRoom ceilings");
+    // Combined OS ceiling only where the OS reports one. HostRoom.pinned is
+    // total OS RAM, not the CUDA pinned cap, so the CUDA cap never stands in
+    // for it here.
+    if (needed.total_host_budget) {
+      const uint64_t pageable_room = (needed.pageable_host_budget &&
+                                      *needed.pageable_host_budget != UINT64_MAX)
+                                         ? *needed.pageable_host_budget
+                                         : UINT64_MAX;
+      const ResidencyFitter::HostRoom os_room{*needed.total_host_budget, pageable_room};
+      if (!os_room.fits(total_pinned, total_pageable)) {
+        reject(id, epoch, "over OS combined host budget");
         continue;
       }
     }
@@ -824,8 +837,18 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
     p.hosted = q.hosted_copies;
     p.strata_from = q.kv_full_precision_rows;
     p.rows = q.rows_per_pass;
-    p.qsa_round = qsa_prior;
-    p.qsa_prompt = qsa_prior;
+    // Per-candidate QSA traffic where quoted, else the shape prior where the
+    // shape hosts QSA. Never substitutes capacity for traffic.
+    if (q.qsa_round_bytes != 0 || q.qsa_prompt_bytes != 0) {
+      p.qsa_round = double(q.qsa_round_bytes);
+      p.qsa_prompt = double(q.qsa_prompt_bytes);
+    } else if (needed.shape.qsa_sink() > 0) {
+      p.qsa_round = qsa_prior;
+      p.qsa_prompt = qsa_prior;
+    } else {
+      p.qsa_round = 0;
+      p.qsa_prompt = 0;
+    }
     p.max_ctx = workload.ctx;
     CandidateInputs bound_in;
     bound_in.shape = needed.shape;
@@ -899,7 +922,10 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
       }
       at += tail;
     }
-    if (!link_valid) continue;
+    if (!link_valid) {
+      reject(id, epoch, "invalid link bytes: non-finite or negative prefill link");
+      continue;
+    }
     if (first_missing_pos >= 0) {
       char reason[256];
       if (!any_quotes) {
@@ -954,6 +980,7 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
     }
     if (!std::isfinite(decode_ms) || decode_ms < 0 || !std::isfinite(switch_ms) || switch_ms < 0 ||
         !std::isfinite(link_bytes) || link_bytes < 0 || !std::isfinite(partial_link_ms) || partial_link_ms < 0) {
+      reject(id, epoch, "non-finite or negative cost term: decode, switch, or link");
       continue;
     }
     out.decode_ms = decode_ms;
@@ -963,10 +990,16 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
     out.covered = covered;
     out.compute_quoted = compute_quoted;
     out.timing_looks_wrong = timing_looks_wrong;
-    if (!compute_quoted || !std::isfinite(priced_prefill_ms) || priced_prefill_ms < 0) continue;
+    if (!compute_quoted || !std::isfinite(priced_prefill_ms) || priced_prefill_ms < 0) {
+      reject(id, epoch, "unpriced prefill: missing compute evidence with no exact total");
+      continue;
+    }
     out.prefill_ms = priced_prefill_ms;
     out.whole_ms = priced_prefill_ms + switch_ms + decode_ms;
-    if (!(*out.whole_ms >= 0) || !std::isfinite(*out.whole_ms)) continue;
+    if (!(*out.whole_ms >= 0) || !std::isfinite(*out.whole_ms)) {
+      reject(id, epoch, "non-finite whole_ms: decode, switch, or prefill");
+      continue;
+    }
     priced.push_back(out);
   }
   // Collapse duplicate placements by id, keeping the cheapest engaged whole_ms.
