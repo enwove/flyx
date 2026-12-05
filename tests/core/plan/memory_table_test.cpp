@@ -214,6 +214,245 @@ int main() {
     check(!plan::use_new_planner(), "FLYX_USE_NEW_PLANNER unset: default OFF, zero behavior change");
   }
 
+  {  // Session is not double-counted: candidate weights carry only weights
+    // plus non-session runtime, never session bytes. Money is counted once.
+    auto backend = canned_backend();
+    plan::InterimMemoryTable table(std::move(backend));
+    std::string reason;
+    auto q = table.memory_needed(canned_request(), &reason);
+    check(q.has_value(), "double-count check quotes");
+    if (q) {
+      // est weights 12 GiB, seq device 1 GiB, offload pinned 0, pageable 2 GiB.
+      check(q->ledger.levels[0].device_bytes == (12ull << 30),
+            "candidate device carries weights only, never session device");
+      check(q->ledger.levels[0].host_pinned_bytes == 0, "candidate pinned is estimate only");
+      check(q->ledger.levels[0].host_pageable_bytes == (2ull << 30),
+            "candidate pageable is estimate only");
+      check(q->ledger.session.device_bytes == (1ull << 30), "session device lives only in session");
+      check(q->candidates[0].device_bytes == (12ull << 30), "per-candidate device excludes session");
+      // Legacy sum bridges PR1 evidence; split fields carry the frozen truth.
+      check(q->ledger.levels[0].host_bytes ==
+                q->ledger.levels[0].host_pinned_bytes + q->ledger.levels[0].host_pageable_bytes,
+            "legacy host sum equals split parts");
+    }
+  }
+
+  {  // Pinned vs pageable bytes compare against their own rooms, never lumped.
+    auto backend = canned_backend();
+    backend.estimate_load = []() -> std::optional<flyx_load_estimate> {
+      flyx_load_estimate e = canned_estimate();
+      e.weights_bytes = 10ull << 30;
+      e.offload_pinned_bytes = 1ull << 30;
+      e.offload_pageable_bytes = 6ull << 30;
+      return e;
+    };
+    backend.seq_size = [](const flyx_seq_layout&) -> std::optional<flyx_seq_size> {
+      flyx_seq_size s = canned_seq();
+      s.device = 1ull << 30;
+      s.host = 1ull << 30;
+      s.pinned = 0;
+      return s;
+    };
+    backend.host_pinned = []() -> std::optional<std::pair<uint64_t, uint64_t>> {
+      return std::pair<uint64_t, uint64_t>{1ull << 30, 16ull << 30};  // room 15 GiB pinned
+    };
+    backend.host_pageable_room = []() -> std::optional<uint64_t> { return 10ull << 30; };
+    backend.memory = []() -> std::optional<flyx_memory_info> {
+      flyx_memory_info m = canned_mem();
+      m.free = 32ull << 30;
+      m.total = 48ull << 30;
+      return m;
+    };
+    plan::InterimMemoryTable table(std::move(backend));
+    std::string reason;
+    auto q = table.memory_needed(canned_request(), &reason);
+    check(q.has_value(), "split-room quote succeeds");
+    if (q) {
+      check(q->pinned_host_budget && *q->pinned_host_budget == (15ull << 30), "pinned room is cap minus usage");
+      check(q->pageable_host_budget && *q->pageable_host_budget == (10ull << 30), "pageable room explicit");
+      check(q->candidates[0].host_pinned_bytes == (1ull << 30), "candidate pinned split");
+      check(q->candidates[0].host_pageable_bytes == (6ull << 30), "candidate pageable split");
+      // L3 split path: high pageable plus low pinned passes strictly per its own room.
+      plan::StartupMeasurements m;
+      m.link.bytes_per_ms = 3000.0;
+      m.link.shrink.bytes_per_ms = 3000.0;
+      m.link.grow.bytes_per_ms = 3000.0;
+      plan::CandidateWorkload w;
+      w.ctx = 8192;
+      w.prompt_rows = 0;
+      w.decode_tokens = 0;
+      plan::ChosenCandidate cur;
+      std::vector<plan::RejectedCandidate> refused;
+      auto ranked = plan::rank_candidates(*q, m, w, cur, &refused);
+      check(!ranked.empty(), "split rooms fit: pinned 1 GiB in 15 GiB and pageable 7 GiB in 10 GiB ranks");
+      // Tighten pageable below need: same pinned room, pageable short.
+      plan::MemoryNeeded tight = *q;
+      tight.pageable_host_budget = 6ull << 30;  // need 7 GiB (6 + 1 session) exceeds 6
+      auto ranked2 = plan::rank_candidates(tight, m, w, cur, &refused);
+      check(ranked2.empty(), "pageable short refuses even where pinned room suffices");
+    }
+  }
+
+  {  // host_pinned cap == 0 is uncapped, never 0 room; cap == usage is real 0 room.
+    auto uncapped = canned_backend();
+    uncapped.host_pinned = []() -> std::optional<std::pair<uint64_t, uint64_t>> {
+      return std::pair<uint64_t, uint64_t>{2ull << 30, 0};  // ABI: cap 0 caps nothing
+    };
+    plan::InterimMemoryTable t1(std::move(uncapped));
+    std::string r1;
+    auto q1 = t1.memory_needed(canned_request(), &r1);
+    check(q1.has_value(), "cap 0 quotes (uncapped, never 0 room)");
+    if (q1) {
+      check(q1->pinned_host_budget && *q1->pinned_host_budget == UINT64_MAX,
+            "cap 0 leaves pinned uncapped, never 0 - usage");
+    }
+    auto capped = canned_backend();
+    capped.host_pinned = []() -> std::optional<std::pair<uint64_t, uint64_t>> {
+      return std::pair<uint64_t, uint64_t>{100, 100};  // room 0, real cgroup limit
+    };
+    // Zero host need still fits measured zero room.
+    capped.seq_size = [](const flyx_seq_layout&) -> std::optional<flyx_seq_size> {
+      flyx_seq_size s = canned_seq();
+      s.device = 1ull << 30;
+      s.host = 0;
+      s.pinned = 0;
+      return s;
+    };
+    capped.estimate_load = []() -> std::optional<flyx_load_estimate> {
+      flyx_load_estimate e = canned_estimate();
+      e.offload_pinned_bytes = 0;
+      e.offload_pageable_bytes = 0;
+      return e;
+    };
+    plan::InterimMemoryTable t2(std::move(capped));
+    std::string r2;
+    auto q2 = t2.memory_needed(canned_request(), &r2);
+    check(q2.has_value(), "measured zero room fits zero host need");
+    if (q2) check(q2->pinned_host_budget && *q2->pinned_host_budget == 0, "cap == usage is real 0 room");
+  }
+
+  {  // Directional move bytes are quoted, never hardcoded 0.
+    // Non-identical placement without a move-bytes quote stays nullopt.
+    auto backend = canned_backend();
+    plan::InterimMemoryTable table(std::move(backend));
+    auto req = canned_request();
+    req.current_candidate_id = std::string("L0/E0/D0/H0/S0/R512");  // different placement
+    std::string reason;
+    auto q = table.memory_needed(req, &reason);
+    check(q.has_value(), "non-identical without move quote still quotes (L3 refuses per direction)");
+    if (q) {
+      check(!q->candidates[0].download_bytes && !q->candidates[0].upload_bytes,
+            "unknown move directions stay nullopt, never fabricated 0");
+      check(!q->ledger.levels[0].download_bytes && !q->ledger.levels[0].upload_bytes,
+            "legacy move directions stay nullopt too");
+    }
+    // Verified identical placement quotes explicit 0 without a callback.
+    auto backend2 = canned_backend();
+    plan::InterimMemoryTable table2(std::move(backend2));
+    auto req2 = canned_request();
+    // Compute the new id by quoting once without identity, then requote as identical.
+    std::string tmp_reason;
+    auto tmp = table2.memory_needed(canned_request(), &tmp_reason);
+    check(tmp.has_value(), "baseline quote for identical check");
+    if (tmp) {
+      req2.current_candidate_id = tmp->candidates[0].candidate_id;
+      std::string reason2;
+      auto q2 = table2.memory_needed(req2, &reason2);
+      check(q2.has_value(), "identical placement quotes");
+      if (q2) {
+        check(q2->candidates[0].download_bytes && *q2->candidates[0].download_bytes == 0,
+              "identical placement quotes explicit 0 download");
+        check(q2->candidates[0].upload_bytes && *q2->candidates[0].upload_bytes == 0,
+              "identical placement quotes explicit 0 upload");
+      }
+    }
+    // Backend move-bytes callback quotes real directional bytes.
+    auto backend3 = canned_backend();
+    backend3.move_bytes = [](const plan::InterimQuoteRequest&) -> std::optional<
+        std::pair<std::optional<uint64_t>, std::optional<uint64_t>>> {
+      return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{1ull << 20, 2ull << 20};
+    };
+    plan::InterimMemoryTable table3(std::move(backend3));
+    auto req3 = canned_request();
+    req3.current_candidate_id = std::string("L0/E0/D0/H0/S0/R512");
+    std::string reason3;
+    auto q3 = table3.memory_needed(req3, &reason3);
+    check(q3.has_value(), "move-bytes callback quotes");
+    if (q3) {
+      check(q3->candidates[0].download_bytes && *q3->candidates[0].download_bytes == (1ull << 20),
+            "real download bytes quoted");
+      check(q3->candidates[0].upload_bytes && *q3->candidates[0].upload_bytes == (2ull << 20),
+            "real upload bytes quoted");
+    }
+  }
+
+  {  // L2 enumerates legal candidates with full id plus epoch; L3 passes them
+    // through unchanged without inventing IDs or expanding widths.
+    auto backend = canned_backend();
+    backend.host_pageable_room = []() -> std::optional<uint64_t> { return 16ull << 30; };
+    backend.memory = []() -> std::optional<flyx_memory_info> {
+      flyx_memory_info m = canned_mem();
+      m.free = 32ull << 30;
+      m.total = 48ull << 30;
+      return m;
+    };
+    plan::InterimMemoryTable table(std::move(backend));
+    table.bump_epoch();
+    table.bump_epoch();
+    const uint64_t at_epoch = table.epoch();
+    plan::InterimQuoteRequest r1 = canned_request();
+    r1.gpu_layers = 8;
+    r1.rows_per_pass = 1024;
+    plan::InterimQuoteRequest r2 = canned_request();
+    r2.gpu_layers = 4;
+    r2.rows_per_pass = 1024;
+    std::string reason;
+    auto q = table.memory_needed_many({r1, r2}, &reason);
+    check(q.has_value(), "batch enumerates legal candidates");
+    if (q) {
+      check(q->candidates.size() == 2, "two legal candidates enumerated, not hard-coded to 1");
+      check(q->candidates[0].candidate_id != q->candidates[1].candidate_id,
+            "each enumerated candidate carries a unique full candidate_id");
+      check(q->candidates[0].epoch == at_epoch && q->candidates[1].epoch == at_epoch,
+            "each carries the table epoch");
+      check(q->epoch == at_epoch, "quote carries the table epoch");
+      // L3 ranks only these, passing id and epoch through unchanged.
+      plan::StartupMeasurements m;
+      m.link.bytes_per_ms = 3000.0;
+      m.link.shrink.bytes_per_ms = 3000.0;
+      m.link.grow.bytes_per_ms = 3000.0;
+      // Wall quotes bound to each full id so both price without GridSpec.
+      for (const auto& c : q->candidates) {
+        plan::StartupMeasurements::Quote wq;
+        wq.rows = 1024;
+        wq.ms = 10.0;
+        wq.kind = plan::StartupMeasurements::Kind::wall_end_to_end;
+        wq.scope = m.scope;
+        wq.candidate_id = c.candidate_id;
+        wq.pass_pos = 0;
+        m.quotes.push_back(wq);
+      }
+      plan::CandidateWorkload w;
+      w.ctx = 8192;
+      w.prompt_rows = 1024;
+      w.decode_tokens = 0;
+      plan::ChosenCandidate cur;
+      std::vector<plan::RejectedCandidate> refused;
+      std::vector<plan::WiderIsSlower> anomalies;
+      auto ranked = plan::rank_candidates(*q, m, w, cur, &refused, &anomalies);
+      check(ranked.size() == 2, "L3 ranks exactly the enumerated candidates, never expanding widths");
+      if (ranked.size() == 2) {
+        bool first_ok = (ranked[0].candidate_id == q->candidates[0].candidate_id ||
+                         ranked[0].candidate_id == q->candidates[1].candidate_id);
+        bool second_ok = (ranked[1].candidate_id == q->candidates[0].candidate_id ||
+                          ranked[1].candidate_id == q->candidates[1].candidate_id);
+        check(first_ok && second_ok, "L3 passes L2 candidate_ids through unchanged");
+        check(ranked[0].quote_epoch == at_epoch && ranked[1].quote_epoch == at_epoch,
+              "L3 passes L2 epoch through unchanged");
+      }
+    }
+  }
+
   {  // kv_full_precision_rows alias: both spellings parse to the same switch,
     // last value wins across both, unknown keys stay distinct (backend fails
     // them loudly; the alias helpers never swallow them).

@@ -4,11 +4,12 @@
 // deterministic, no backend, no VMM, no pages, no leases.
 //
 // Layer map (one layer, one job; dependencies point down only):
-//   boot measurements -> StartupMeasurements: physical quantities with units and
-//     their quoted ranges. They never decide a placement.
-//   backend ledger    -> JointShape (the byte model) + LedgerQuote (per-candidate
-//     device/host bytes and K/V placement, bytes owned by the backend). It
-//     never sorts and never takes the scheduler's admission.
+//   boot measurements -> StartupMeasurements (L1, in memory_table.h): physical
+//     quantities with units and their quoted ranges. They never decide a placement.
+//   backend ledger    -> JointShape (the byte model) + LedgerQuote + MemoryNeeded
+//     (L2, in memory_table.h: per-candidate device/host bytes and K/V placement,
+//     bytes owned by the backend). It never sorts and never takes the scheduler's
+//     admission.
 //   this selector     -> ranked candidate_ids from quotes, measurements and
 //     workload. It never touches the device and never mutates pages/leases.
 //   execution (P1)    -> applies one candidate_id through the backend's atomic
@@ -110,6 +111,13 @@
 // placement; a legal grid; a real apply/refuse protocol with the backend
 // (drain, sole-request barrier, deferred returns, isolation). P0 only ranks
 // offline and records shadow fields.
+//
+// What this file guarantees today: the PR1 CandidateInputs evidence path
+// below is untouched (same strict ordering, same refusal reasons, same
+// anomaly flags), so PR1 tests and rebases stay clean. The frozen L2-fed
+// overload beside it ranks only L2-enumerated MemoryNeeded candidates,
+// passing their candidate_id and epoch through unchanged. Stage 2 Track A2
+// fills the shadow from the L2-fed overload; Track B owns the byte truth.
 #pragma once
 
 #include <cstdint>
@@ -118,89 +126,11 @@
 #include <vector>
 
 #include "core/plan/joint_fit.h"
+#include "core/plan/memory_table.h"
 #include "core/plan/pass_width.h"
 #include "core/plan/request_plan.h"
 
 namespace flyx::plan {
-
-// One session's bill at the workload's context (backend seq_size).
-struct SessionMemoryUse {
-  uint64_t device_bytes = 0;
-  uint64_t host_bytes = 0;
-};
-
-// The backend ledger's resource quote: per-candidate device/host bytes and the
-// K/V placement the quote was sized with. Bytes are the backend's; the
-// selector never sums weights itself.
-struct LedgerQuote {
-  struct Level {
-    int gpu_layers = 0;              // MoE layers this level covers
-    int gpu_experts_per_layer = 0;   // resident experts per layer
-    uint64_t device_bytes = 0;            // weights + runtime on the device
-    uint64_t host_bytes = 0;              // weights + runtime in host memory
-    int device_positions = 0;             // exact K/V positions on the device
-    int hosted_copies = 0;                // low-bit copies in host memory
-    int strata_from = 0;                  // AUTO switch (the context or past: all exact)
-    // The move's bytes each way from the call's current placement to this level,
-    // quoted by the ledger, never derived from the net device-byte change
-    // (a same-size page exchange moves both ways on a zero net change).
-    // Nullopt where the ledger did not quote that direction; an explicit 0
-    // where the direction genuinely moves nothing.
-    std::optional<uint64_t> download_bytes;  // device -> host pages the move writes out
-    std::optional<uint64_t> upload_bytes;    // host -> device pages the move reads in
-  };
-  std::vector<Level> levels;  // distinct placements; duplicates collapse by candidate_id
-  SessionMemoryUse session;
-  uint64_t free_vram = 0;   // device room for weights + session + workspace
-  // Host room for weights + session, measured; explicit presence only:
-  // nullopt is unknown (refuse), never unbounded. A measured 0 is real (a
-  // cgroup limit): candidates with no host need still fit.
-  std::optional<uint64_t> host_budget;
-  struct Workspace {
-    int rows_per_pass = 0;
-    uint64_t bytes = 0;
-  };
-  // Explicit quotes only: a row missing here is unknown, never 0.
-  std::vector<Workspace> workspace;
-};
-
-// The boot measurements: link bandwidth plus per-width timing quotes. Wall
-// time, compute, and overlap are separate inputs that never stand in for
-// each other across entries: each quote carries its own kind and scope.
-struct StartupMeasurements {
-  LinkModel link;
-  // The comparable workload scope of this call: what timed the quotes it
-  // uses and under which placement geometry. A quote applies to a candidate
-  // only where the quote's scope matches this scope; other-scope entries
-  // are invisible to pricing and anomaly checks alike.
-  std::string scope = "prefill_pass_compute";
-  // One timing entry's kind. Wall samples hold whatever the transfer cost;
-  // compute-only samples (or approved lower bounds) establish compute alone.
-  enum class Kind { wall_end_to_end, compute_only, compute_lower_bound };
-  struct Quote {
-    int rows = 0;
-    double ms = 0;
-    Kind kind = Kind::wall_end_to_end;
-    // The comparable workload scope this entry was measured in (placement
-    // and workload match info). Applies only where it equals the call's
-    // scope: a wall sample is a candidate's pass price only on a scope
-    // match, and anomaly checks never compare across scopes.
-    std::string scope;
-    // The full candidate identity this entry was measured for
-    // (L/E/D/H/S/R<rows_per_pass>). Empty (or missing /R) never matches wall
-    // time and never grants overlap credit (unknown identity is a miss).
-    std::string candidate_id;
-    // The pass start position this entry was measured for (the pass's `at`
-    // in [reused, begin)). Nullopt means unidentified: never matches wall
-    // time and never grants overlap credit.
-    std::optional<int> pass_pos;
-    // Explicit overlap evidence for this width, placement and position: the
-    // transfer was shown able to run alongside compute here. Granted only
-    // from the single selected sample carrying it with exact identity.
-    bool overlap_evidenced = false;
-  };
-  std::vector<Quote> quotes;
-};
 
 struct CandidateWorkload {
   int ctx = 0;                 // session context (placement's capacity)
@@ -250,13 +180,33 @@ struct CandidateInputs {
   ChosenCandidate current;
 };
 
+// Clean conversion/bridge to CandidateInputs so rank_candidates.cpp's
+// timing-matching code needs no edits in Stage 1. Fills inputs.ledger
+// and inputs.shape from the quote; the caller supplies the L1 measurements,
+// workload, grid, and current placement (execution state, not a quote).
+inline CandidateInputs to_candidate_inputs(const MemoryNeeded& needed, const StartupMeasurements& measured,
+                                           const CandidateWorkload& workload, const GridSpec& grid,
+                                           const ChosenCandidate& current) {
+  CandidateInputs in;
+  in.shape = needed.shape;
+  in.ledger = needed.ledger;
+  in.measured = measured;
+  in.workload = workload;
+  in.grid = grid;
+  in.current = current;
+  return in;
+}
+
 // One offload candidate. candidate_id is the execution identity within one fixed
 // scope: one path, one order, one loan target, one canonical placement per
 // expert count, and a fixed layer placement (P0 ranks the experts axis only;
 // see the scope precondition in rank_candidates). Execution applies the id;
 // everything below it is cost diagnostics, never execution parameters.
+// quote_epoch is L2's epoch carried through unchanged from MemoryNeeded;
+// PR1 evidence leaves it 0.
 struct OffloadCandidate {
   std::string candidate_id;
+  uint64_t quote_epoch = 0;  // L2 epoch passed through from MemoryNeeded
   int gpu_layers = 0;
   int gpu_experts_per_layer = 0;
   int rows_per_pass = 0;
@@ -285,8 +235,10 @@ std::string offload_candidate_name(const OffloadCandidate& p);
 
 // A refused (level, rows) pair and why: unknown quotes, over budget, or the
 // decode bound. Unknown-quote refusals are what shadow watches for.
+// quote_epoch is L2's epoch carried through unchanged from MemoryNeeded.
 struct RejectedCandidate {
   std::string candidate_id;
+  uint64_t quote_epoch = 0;  // L2 epoch passed through from MemoryNeeded
   std::string reason;
 };
 
@@ -319,10 +271,29 @@ std::vector<int> candidate_row_grid(const CandidateInputs& in);
 // compute_quoted == true (zero partial candidates in ranked). Empty where
 // nothing is feasible and fully quoted, the inputs are degenerate, or the
 // levels span more than one layer/KV scope (P0 ranks one scope only).
-// Unquoted, bound-only, over-budget, and invalid-input refusals go to *refused
-// where given; timing anomalies go to *anomalies where given (reported even
-// when nothing ranks; they never change the order).
+// Unquoted, bound-only, and invalid-input refusals go to *refused where given;
+// over-budget (host, VRAM, decode bound) candidates skip silently with no
+// refusal entry, matching the existing host and VRAM checks that continue
+// without refusing; timing anomalies go to *anomalies where given (reported
+// even when nothing ranks; they never change the order).
 std::vector<OffloadCandidate> rank_candidates(const CandidateInputs& in, std::vector<RejectedCandidate>* refused = nullptr,
                                     std::vector<WiderIsSlower>* anomalies = nullptr);
+
+// Frozen L2-fed entry point: ranks only the legal candidates L2 enumerated in
+// MemoryNeeded, checking each candidate's capacity against its own room and
+// pricing with the same first-principles timing and move rules, passing L2's
+// candidate_id and epoch through unchanged on OffloadCandidate and
+// RejectedCandidate. Every ranked candidate has engaged, finite whole_ms with
+// matching wall or compute_only evidence for every executed pass; missing
+// passes, empty scope, bound-only, over-budget, and decode-bound candidates go
+// to RejectedCandidate with id and epoch. Never synthesizes candidate_ids and
+// never expands widths via GridSpec: there is no grid here, only the
+// enumerated rows_per_pass per candidate. The PR1 CandidateInputs overload
+// above keeps its legacy silent-skip for over-budget; this overload reports
+// every infeasibility explicitly for shadow.
+std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const StartupMeasurements& measured,
+                                              const CandidateWorkload& workload, const ChosenCandidate& current,
+                                              std::vector<RejectedCandidate>* refused = nullptr,
+                                              std::vector<WiderIsSlower>* anomalies = nullptr);
 
 }  // namespace flyx::plan
