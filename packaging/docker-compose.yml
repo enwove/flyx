@@ -11,7 +11,9 @@
 # FLYX_PUBLISH_ADDR=0.0.0.0 in packaging/.env to publish every interface.  Either way the server runs with a key:
 # FLYX_API_KEY if you set one, and a random one the entrypoint prints (and keeps in the volume) if you do not, because
 # a request that arrives through a published port is not localhost to the server (docs/building.md's Docker section).
-# Serving several cards means one service per card: the process takes a single device.
+# Serving several cards means one service per card: the process takes a single device.  Several servers read one
+# Hub cache when FLYX_HF_CACHE names the host's `huggingface/hub` directory (the volume block has the mount), so
+# a second card does not download the first one's weights again.
 
 services:
   flyx:
@@ -43,6 +45,8 @@ services:
       CUDA_DEVICE_ORDER: PCI_BUS_ID
       HF_TOKEN: ${HF_TOKEN:-}
       HF_ENDPOINT: ${HF_ENDPOINT:-}
+      # Set together with the cache mount in volumes below; it names the shared cache inside the container.
+      # HF_HUB_CACHE: /hf
     ports:
       - "${FLYX_PUBLISH_ADDR:-127.0.0.1}:${FLYX_PORT:-8080}:${FLYX_PORT:-8080}"
     volumes:
@@ -51,6 +55,11 @@ services:
       # (/models/<file>.gguf; a bare name resolves against /data, then the Hub).  Uncommented,
       # MODELS_DIR also lands in the image's build context, which packaging/Dockerfile.server.dockerignore excludes.
       # - ${MODELS_DIR:-./data/models}:/models:ro
+      # One Hub cache for the servers of a box: N cards mean N servers, and each one's flyx-data downloads the
+      # same tens of GB on its own.  Name the host's `huggingface/hub` directory in FLYX_HF_CACHE and mount it
+      # here, with HF_HUB_CACHE above; the server takes download locks in its cache, so a writable mount belongs
+      # to uid 1000 (the user below) - `:/hf:ro` with HF_HUB_OFFLINE=1 serves a cache no container writes.
+      # - ${FLYX_HF_CACHE}:/hf
     healthcheck:
       # The first model of tens of GB downloads on first use, so /health stays green long after the port opens.
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:${FLYX_PORT:-8080}/health"]
