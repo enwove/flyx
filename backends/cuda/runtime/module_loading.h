@@ -67,4 +67,8 @@ constexpr int loader_threads(int cpus) { return cpus < 1 ? 1 : cpus > kMaxLoader
 // and whose it is, for a load's log.
 const char* configure_module_loading();
 
+// Null, or what to tell the user once: flyx named the threads after CUDA had started in this process (a host that
+// used CUDA before it asked for the backend), where the driver keeps the count it started with.
+const char* module_loading_warning();
+
 }  // namespace flyx::cuda

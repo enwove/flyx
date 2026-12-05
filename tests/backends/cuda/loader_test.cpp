@@ -2160,12 +2160,37 @@ int module_loading_main(bool given) {
               (said.find("the environment's") != std::string::npos) == given &&
               (said.find("set by flyx:") != std::string::npos) == !given,
           "a load's log says what the driver was given and by whom");
+  require(!module_loading_warning(), "named before CUDA started in the process: nothing to tell the user");
   setenv(kVariable, "5", 1);
   flyx_backend_get_api();
   require(held() == "5" && said == configure_module_loading(), "named once a process: a later call changes nothing");
   g_error.clear();
 #else
   (void)given;
+  std::printf("  skip module loading: the backend names the driver's loader threads on Linux alone\n");
+#endif
+  return 0;
+}
+
+// A host that used CUDA before it asked for the backend's API: the driver read its environment when it started, so
+// the threads flyx names then come too late.  The load's log says so instead of claiming them, and the backend has a
+// line for the user (cuda_loader_test module-loading late: a run of its own, CUDA started by a call of the test's).
+int module_loading_late_main() {
+#if defined(__linux__)
+  constexpr char kVariable[] = "CUDA_BINARY_LOADER_THREAD_COUNT";
+  unsetenv(kVariable);
+  int devices = 0;
+  CK(cudaGetDeviceCount(&devices));
+  flyx_backend_get_api();
+  const std::string said = configure_module_loading();
+  const char* warning = module_loading_warning();
+  g_error = "the backend says: " + said + "; its warning: " + (warning ? warning : "(none)");
+  require(said.find("after CUDA had started") != std::string::npos && said.find("set by flyx:") == std::string::npos,
+          "a load's log says that the threads were named after CUDA had started");
+  require(warning && std::string(warning).find(kVariable) != std::string::npos,
+          "the backend's line for the user names the variable to set");
+  g_error.clear();
+#else
   std::printf("  skip module loading: the backend names the driver's loader threads on Linux alone\n");
 #endif
   return 0;
@@ -8485,6 +8510,8 @@ cudaError_t test_cuda_host_device_pointer(void** out, void* p) {
 int main(int argc, char** argv) {
   using namespace flyx::cuda;
   try {
+    if (argc > 2 && std::string(argv[1]) == "module-loading" && std::string(argv[2]) == "late")
+      return module_loading_late_main();
     if (argc > 1 && std::string(argv[1]) == "module-loading") return module_loading_main(argc > 2);
     if (argc > 1 && std::string(argv[1]) == "sticky") return sticky_main();
     if (argc > 1 && std::string(argv[1]) == "probe-refused") return probe_refused_main();

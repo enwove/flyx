@@ -1090,9 +1090,11 @@ if(TARGET flyx-cuda)
   flyx_register_test(cuda_stream_hc_plan cuda_loader_test stream-hc)
   flyx_register_test(cuda_stream_indexer_plan cuda_loader_test stream-indexer)
   # The driver's loader threads, named by the backend's first call unless the environment names them: once a process,
-  # so a process each.
+  # so a process each.  The third starts CUDA before it asks for the backend: a GPU test.
   flyx_register_test(cuda_module_loading cuda_loader_test module-loading)
   flyx_register_test(cuda_module_loading_given cuda_loader_test module-loading given)
+  flyx_register_test(cuda_module_loading_late cuda_loader_test module-loading late)
+  set_property(TEST cuda_module_loading_late APPEND PROPERTY LABELS gpu)
 endif()
 
 # On Windows these programs read their files by UTF-8 paths as flyx does (a build tree under a user folder named in

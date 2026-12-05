@@ -1629,6 +1629,10 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     m->kv_fp8 = opts && opts->kv_fp8;
     m->max_ctx = opts ? opts->max_ctx : 0;
     m->graph_prices = graph_prices(dev_cc);
+    if (const char* late = module_loading_warning()) {
+      static std::once_flag told;  // once a process: every load of it runs on the same count
+      std::call_once(told, [late] { std::fprintf(stderr, "flyx-cuda: %s\n", late); });
+    }
     if (m->verbose) {
       const std::string table = gemm_tuning_label(m->opt.kernels.tuning, arch_cc, dev_cc);
       std::fprintf(stderr, "flyx-cuda: options %s; tuning table %s\n", describe(m->opt).c_str(), table.c_str());
