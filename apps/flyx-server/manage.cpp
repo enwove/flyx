@@ -539,9 +539,7 @@ ojson repo_json(const hub::Repo& r, const apps::PathAllowFn& allow = {}, const p
   // serves neither), and a companion its file name (what its name below says after the colon) selects no other.
   auto choices = apps::hub_ggufs(r, allow);
   std::erase_if(choices, [&r](const apps::HubGguf& item) {
-    const auto& parts = item.choice.parts;
-    if (std::any_of(parts.begin(), parts.end(), [&r](const hub::RepoFile& p) { return hub::is_aliased(r, p.path); }))
-      return true;
+    if (apps::aliased(r, item)) return true;
     if (item.cls.kind.empty() || item.cls.kind == "gguf") return false;
     const std::string& path = item.choice.file.path;
     hub::Name name;

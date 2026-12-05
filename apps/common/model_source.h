@@ -208,6 +208,9 @@ struct HubGguf {
   std::string header_drafter_kind() const { return cached ? drafter_mode_of(cls) : ""; }
 };
 std::vector<HubGguf> hub_ggufs(const hub::Repo& repo, const PathAllowFn& allow_path = {});
+// Whether no name serves item: one of its files is one name with another of repo's paths on a case-insensitive file
+// system (hub::is_aliased), which hub::fetch refuses.
+bool aliased(const hub::Repo& repo, const HubGguf& item);
 // The companion of `kind` ("mmproj", "mtp", "dflash2" or "dspark") a repository offers first: the Hub's preferred
 // projector or MTP file (hub::mmproj_file, hub::mtp_file), the default DSpark drafter (hub::companion_files), else
 // the first complete one listed.
