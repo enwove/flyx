@@ -16,6 +16,7 @@
 #include "core/interfaces/model.h"
 #include "core/plan/budget.h"
 #include "core/plan/chooser.h"
+#include "core/plan/rank_shapes.h"
 #include "flyx/backend_abi.h"
 
 namespace flyx {
@@ -45,6 +46,10 @@ struct PlanRecord {
   double bus_cold = -1, bus_scan = -1, bus_exact = -1;
   std::vector<plan::Forecast> matched;   // every candidate, predicted from this request's measurements
   std::vector<plan::Forecast> at_start;  // ... from the basis it started with (empty for a process's first request)
+  // rank_shapes' top-3 for this request's shape (P0: recorded, not wired).
+  // P1 fills it when the load path calls the selector; the old chooser above
+  // stays the decision until then, so this changes no routing. Empty today.
+  std::vector<plan::ShapePoint> shape_top;
   // The prompt's other execution orders, priced (not candidates: nothing runs them yet): passes of other rows on each
   // path, static (the load's workspace grown) or lent (scratch from the unwritten reservation for the prompt), and
   // layer-major MoE (attention in passes, each layer's MoE once over the whole prompt: its cold banks read once).

@@ -106,6 +106,18 @@ nlohmann::ordered_json forecast_json(const plan::Forecast& f) {
   return j;
 }
 
+nlohmann::ordered_json shape_point_json(const plan::ShapePoint& p) {
+  return nlohmann::ordered_json{{"layers", p.layers},
+                                {"experts", p.experts},
+                                {"rows", p.rows},
+                                {"whole_ms", p.whole_ms},
+                                {"prefill_ms", p.prefill_ms},
+                                {"decode_ms", p.decode_ms},
+                                {"switch_ms", p.switch_ms},
+                                {"link_bytes", p.link_bytes},
+                                {"covered", p.covered}};
+}
+
 const char* access_path(int path) {
   // The Multi-GPU RFC's AccessPath names per owner: the mapped path and the hybrid read the GPU's bits over the link
   // (the hybrid an attribute of it); the CPU path computes them.
@@ -670,6 +682,12 @@ std::string plan_record_text(const PlanRecord& r) {
         best = &f;
     if (best) row(*best);
   }
+  // rank_shapes' top shapes (P0: recorded only, empty until P1 wires the load path).
+  for (const auto& p : r.shape_top) {
+    std::snprintf(buf, sizeof(buf), " | shape %s: whole %.0f ms (prefill %.0f, decode %.0f, switch %.0f)",
+                  plan::shape_point_name(p).c_str(), p.whole_ms, p.prefill_ms, p.decode_ms, p.switch_ms);
+    s += buf;
+  }
   return s;
 }
 
@@ -732,6 +750,9 @@ std::string plan_record_json(const PlanRecord& r, bool compact) {
     pp.push_back({{"path", plan::cold_path_name(p.path)}, {"order", p.order}, {"rows", p.rows},
                   {"prompt_ms", p.prompt_ms}, {"memory_bytes", p.memory_bytes}, {"fits", p.fits}});
   j["prompt_plans"] = pp;
+  nlohmann::ordered_json shapes = nlohmann::ordered_json::array();
+  for (const auto& p : r.shape_top) shapes.push_back(shape_point_json(p));
+  j["shape_top"] = shapes;
   if (compact) {
     // The incumbent, the pick, and each decode path's fastest feasible candidate.
     std::vector<plan::Forecast> some;
