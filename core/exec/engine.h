@@ -972,6 +972,7 @@ class Engine {
   // Cleared on every retry and reopen via new_planner_load_attempt_.
   struct NewPlannerWallSample {
     uint64_t load_attempt_id = 0;
+    int plan_rows = 0;
     int rows = 0;
     double ms = 0;
     int gpu_layers = 0;

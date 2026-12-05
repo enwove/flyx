@@ -935,5 +935,56 @@ int main() {
           "epoch mismatch refuses with clear reason");
   }
 
+  {  // Wall sample tagged with executed plan width /R1024 and rows=512 at pass_pos=0:
+    // never prices /R512 (missing timing evidence) and does price /R1024 on a 512-row prompt.
+    plan::MemoryNeeded need;
+    need.epoch = 1;
+    need.free_vram = 32ull << 30;
+    need.pinned_host_budget = 16ull << 30;
+    need.pageable_host_budget = 16ull << 30;
+    need.workspace = {{512, 0}, {1024, 0}};
+    plan::MemoryNeeded::CandidateQuote c512;
+    c512.candidate_id = plan::format_candidate_id(8, 4, 0, 0, 0, plan::PrefillOrder::pass_by_pass,
+                                                  plan::ColdExpertPath::gpu_reads_ram, std::nullopt, 512);
+    c512.epoch = 1;
+    c512.rows_per_pass = 512;
+    c512.max_ctx = 8192;
+    c512.download_bytes = 0;
+    c512.upload_bytes = 0;
+    plan::MemoryNeeded::CandidateQuote c1024 = c512;
+    c1024.candidate_id = plan::format_candidate_id(8, 4, 0, 0, 0, plan::PrefillOrder::pass_by_pass,
+                                                   plan::ColdExpertPath::gpu_reads_ram, std::nullopt, 1024);
+    c1024.rows_per_pass = 1024;
+    need.candidates = {c512, c1024};
+
+    plan::StartupMeasurements m;
+    m.link.bytes_per_ms = 3000.0;
+    m.link.shrink.bytes_per_ms = 3000.0;
+    m.link.grow.bytes_per_ms = 3000.0;
+    plan::StartupMeasurements::Quote wq;
+    wq.rows = 512;
+    wq.ms = 12.5;
+    wq.kind = plan::StartupMeasurements::Kind::wall_end_to_end;
+    wq.scope = m.scope;
+    wq.candidate_id = c1024.candidate_id;  // /R1024 (executed plan width)
+    wq.pass_pos = 0;
+    m.quotes.push_back(wq);
+
+    plan::CandidateWorkload w;
+    w.ctx = 8192;
+    w.prompt_start = 0;
+    w.prompt_rows = 512;
+    w.decode_tokens = 0;
+    plan::ChosenCandidate cur;
+    std::vector<plan::RejectedCandidate> refused;
+    auto ranked = plan::rank_candidates(need, m, w, cur, &refused);
+    check(ranked.size() == 1 && ranked[0].candidate_id == c1024.candidate_id && ranked[0].prefill_ms &&
+              *ranked[0].prefill_ms == 12.5,
+          "/R1024 wall sample with rows=512 prices /R1024 on a 512-row prompt");
+    check(refused.size() == 1 && refused[0].candidate_id == c512.candidate_id &&
+              refused[0].reason.find("no timing evidence") != std::string::npos,
+          "/R1024 wall sample never prices /R512");
+  }
+
   return flyx::test::finish("memory_table_test");
 }

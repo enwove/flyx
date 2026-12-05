@@ -4824,6 +4824,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           }
           flyx_plan* temp_plan = nullptr;
           flyx_plan* use_plan = nullptr;
+          const int executed_plan_rows = (r <= prefill_chunk_) ? prefill_chunk_ : r;
           if (r <= prefill_chunk_) {
             use_plan = plans_.prefill;
           } else {
@@ -4970,14 +4971,15 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             // refused instead of fabricated. Default path below is unchanged.
             // (timed_seq, timed_path, timed_cold_known captured before free.)
             const int resolved_layers = resident_layers >= 0 ? resident_layers : now.dense_layers;
-            if (have_timed_seq && timed_cold_known) {
+            if (have_timed_seq && timed_cold_known && executed_plan_rows > 0) {
               const std::string timed_id = plan::format_candidate_id(
                   resolved_layers, temp_experts, timed_seq.device_positions, timed_seq.copies,
-                  timed_seq.strata_from, plan::PrefillOrder::pass_by_pass, timed_path, std::nullopt, r);
-              new_planner_wall_quotes_.push_back({new_planner_load_attempt_, r, best_ms, resolved_layers,
-                                                  temp_experts, timed_seq.device_positions, timed_seq.copies,
-                                                  timed_seq.strata_from, plan::PrefillOrder::pass_by_pass,
-                                                  timed_path, timed_id});
+                  timed_seq.strata_from, plan::PrefillOrder::pass_by_pass, timed_path, std::nullopt,
+                  executed_plan_rows);
+              new_planner_wall_quotes_.push_back({new_planner_load_attempt_, executed_plan_rows, r, best_ms,
+                                                  resolved_layers, temp_experts, timed_seq.device_positions,
+                                                  timed_seq.copies, timed_seq.strata_from,
+                                                  plan::PrefillOrder::pass_by_pass, timed_path, timed_id});
             }
             continue;
           }
