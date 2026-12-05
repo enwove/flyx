@@ -216,17 +216,19 @@ void write_residency_rates(const std::string& path, const std::string& key, cons
   interfaces::write_file_atomic(os::to_path(path), key + line);
 }
 
-std::optional<ResidencySizes> read_residency_sizes(const std::string& path, const std::string& key, uint64_t home_bytes,
-                                                   uint64_t device_bytes) {
+// The bytes the seed's step took between the two splits, the only part of its measurement a later load can reuse.  The
+// absolute bill at either split follows the load's own placement (a draft head given back for speed, pages the driver
+// placed in place), so it varies between loads with the same expert count; the step's delta does not.
+std::optional<uint64_t> read_residency_step(const std::string& path, const std::string& key, uint64_t device_bytes) {
   const auto text = interfaces::read_small_file(os::to_path(path), kMaxLoanProbeFileBytes);
   if (!text) return std::nullopt;
   std::istringstream in(*text);
   std::string header, end, extra;
-  ResidencySizes sizes;
-  if (!std::getline(in, header) || header != key || !(in >> sizes.away >> sizes.home >> end) || end != "end" ||
-      (in >> extra) || sizes.away == 0 || sizes.away > device_bytes || sizes.home == 0 || sizes.home != home_bytes)
+  uint64_t took = 0;
+  if (!std::getline(in, header) || header != key || !(in >> took >> end) || end != "end" || (in >> extra) ||
+      took > device_bytes)
     return std::nullopt;
-  return sizes;
+  return took;
 }
 
 std::string plan_cache_machine(const flyx_device_info& device, const std::string& backend, const std::string& build) {
@@ -990,7 +992,7 @@ bool Engine::plan_seed_link(int seed_step, uint64_t granularity, const flyx_open
   const int other = e > 0 ? std::max(0, e - std::max(1, seed_step)) : std::min(dyn_.high, std::max(1, seed_step));
   std::string key, path, growth_key, growth_path;
   std::optional<ResidencyRates> cached;
-  std::optional<ResidencySizes> cached_sizes;
+  std::optional<uint64_t> cached_step;
   if (interfaces::strata_cache_enabled(profile_dir, opened.options) && std::isfinite(dyn_.link.bytes_per_ms) &&
       dyn_.link.bytes_per_ms > 0) {
     flyx_device_stats stats{};
@@ -1008,11 +1010,11 @@ bool Engine::plan_seed_link(int seed_step, uint64_t granularity, const flyx_open
           "|os " + key_field(os::os_release()) + "|paged " + std::to_string(os::gpu_memory_paged());
     path = plan_cache_path(profile_dir, "residency-seed", key);
     cached = read_residency_rates(path, key);
-    growth_key = key + "|growth 2 files " + std::to_string(files_id_) + " " + std::to_string(e) + " " +
+    growth_key = key + "|growth 3 files " + std::to_string(files_id_) + " " + std::to_string(e) + " " +
                  std::to_string(other) + "|dense " + std::to_string(opened.gpu_layers_plus_one) +
                  "|opts " + key_field(interfaces::backend_opt_strip(opened.options, "strata_from"));
     growth_path = plan_cache_path(profile_dir, "residency-growth", growth_key);
-    cached_sizes = read_residency_sizes(growth_path, growth_key, dyn_.weights_at_load, device_.mem_total);
+    cached_step = read_residency_step(growth_path, growth_key, device_.mem_total);
   }
   auto record_sizes = [&](ResidencySizes sizes) {
     note_weight_bytes(other, sizes.away);
@@ -1023,14 +1025,25 @@ bool Engine::plan_seed_link(int seed_step, uint64_t granularity, const flyx_open
     const uint64_t took = a - std::min(a, b);
     dyn_.overshoot = took - std::min(took, hi->first - lo->first);
   };
+  // The cached step's delta on this load's own weights: the home side is what the load holds, the away side its
+  // difference from the step.  Only prices follow, so the step need not be measured again while the layout matches.
+  auto record_cached = [&](uint64_t took) {
+    const uint64_t home = dyn_.weights_at_load;
+    const uint64_t away = e > other ? (home > took ? home - took : 0) : home + took;
+    note_weight_bytes(e, home);
+    note_weight_bytes(other, away);
+    const auto lo = plan_weights_at(std::min(e, other)), hi = plan_weights_at(std::max(e, other));
+    if (!lo || !hi || hi->first < lo->first) return;
+    dyn_.overshoot = took - std::min(took, hi->first - lo->first);
+  };
   double seed_ms = 0;
   if (cached) {
     dyn_.link.shrink = cached->shrink;
     dyn_.link.grow = cached->grow;
   }
-  if (cached_sizes) record_sizes(*cached_sizes);
+  if (cached_step) record_cached(*cached_step);
   // A machine's move rates can be shared. Actual weights at the two splits belong to the model's placement.
-  if ((!cached || !cached_sizes) && e >= 0 && other >= 0 && other <= dyn_.high && other != e) {
+  if ((!cached || !cached_step) && e >= 0 && other >= 0 && other <= dyn_.high && other != e) {
     flyx_residency_cost down{}, up{};
     const double t_d0 = os::now_ms();
     const int rd = api_->set_expert_residency(bm_, other, &down);
@@ -1059,9 +1072,11 @@ bool Engine::plan_seed_link(int seed_step, uint64_t granularity, const flyx_open
     }
     if (sized_away && away.weights && api_->memory(bm_, &home) == 0 && home.weights) {
       record_sizes({away.weights, home.weights});
-      if (!growth_path.empty() && home.weights == dyn_.weights_at_load) {
-        const std::string body = growth_key + "\n" + std::to_string(away.weights) + " " +
-                                 std::to_string(home.weights) + "\nend\n";
+      if (!growth_path.empty()) {
+        // The step's delta, not the two bills: the return may leave the load's own bill by a page placed in place,
+        // and the next load's bill may differ by a copy given back before the seed.  The delta is what carries over.
+        const uint64_t a = e > other ? home.weights : away.weights, b = e > other ? away.weights : home.weights;
+        const std::string body = growth_key + "\n" + std::to_string(a - std::min(a, b)) + "\nend\n";
         interfaces::write_file_atomic(os::to_path(growth_path), body);
       }
     }
