@@ -917,12 +917,11 @@ if(TARGET flyx-cuda)
 
   flyx_add_golden_test(golden_cuda_nvfp4 ARGS cuda nvfp4)
   # The weights copied from the core's unbuffered reads of the file (FLYX_LOAD_READS=on: every range from the disk,
-  # none tested for the file cache) give the same tokens as through the mapping, each load reading something and no
-  # byte twice: bf16 and NVFP4 raw and packed copies and GGML blocks of the dense tiny models; and a MoE model's expert
-  # planes queued ahead of the weights between them (qwen4exp load-reads: every expert byte from the core's reads, at
-  # full residency and on the mapped path).
-  flyx_add_golden_test(golden_cuda_load_reads ARGS cuda ENV FLYX_LOAD_READS=on)
-  flyx_add_golden_test(golden_cuda_nvfp4_load_reads ARGS cuda nvfp4 ENV FLYX_LOAD_READS=on)
+  # none tested for the file cache) give the same tokens as through the mapping. Each load reads something, no byte
+  # twice, and takes every range it begins. Covered: the GGML blocks the tiny Q4_K model packs, and a MoE model's
+  # expert planes queued ahead of the weights between them (qwen4exp load-reads: every expert byte from the core's
+  # reads, at full residency and on the mapped path). The bf16 and NVFP4 tiny models make no read: every tensor of
+  # theirs is under upload_staged's 1 MiB cut, copied from the mapping.
   flyx_add_golden_test(golden_cuda_quant_q4_k_load_reads ARGS cuda quant ${ASSETS}/quant_Q4_K.gguf
                        FIXTURES gguf_assets ENV FLYX_LOAD_READS=on)
   add_test(NAME qwen4exp_cuda_load_reads COMMAND qwen4exp_e2e_test ${qwen4exp_assets} cuda load-reads)

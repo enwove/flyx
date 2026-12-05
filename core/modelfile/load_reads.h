@@ -63,7 +63,8 @@ class LoadReads {
     uint64_t failed_bytes = 0;    // a read failed (the backend reads the mapping)
     uint64_t untested_bytes = 0;  // of read_bytes and failed_bytes: read with no probe (reads were in flight)
     uint64_t repeated_bytes = 0;  // of read_bytes: bytes an earlier read had read (a range the backend asked twice)
-    int reads = 0, resident = 0, declined = 0, failed = 0, untested = 0, repeated = 0;
+    uint64_t untaken_bytes = 0;   // tickets ended with no wait: ranges begun (queued ahead) the backend never took
+    int reads = 0, resident = 0, declined = 0, failed = 0, untested = 0, repeated = 0, untaken = 0;
     int probes = 0;       // residency probes made (a range probed and then ended unread counts)
     double read_ms = 0;   // wall time with a read in flight
     double probe_ms = 0;  // spent on residency probes and their calibration
@@ -97,6 +98,7 @@ class LoadReads {
     bool probed = false;  // resident is a probe's answer
     bool resident = false;
     bool served = false;  // a wait returned its buffer (Record::served has its bytes)
+    bool taken = false;   // wait() was called on it (Report::untaken counts the tickets ended without)
     Buffer buf;
     size_t lead = 0;  // offset - its page's offset
     std::unique_ptr<os::DirectRead> rd;

@@ -104,6 +104,7 @@ const void* LoadReads::wait(int64_t ticket) {
   const auto it = tickets_.find(ticket);
   if (it == tickets_.end()) return nullptr;
   Ticket& t = it->second;
+  t.taken = true;
   auto pending = [&] { return t.state == State::queued || t.state == State::reading; };
   if (pending()) {
     t.waited = true;
@@ -124,6 +125,10 @@ void LoadReads::end(int64_t ticket) {
   const auto it = tickets_.find(ticket);
   if (it == tickets_.end()) return;
   Ticket& t = it->second;
+  if (!t.taken) {
+    report_.untaken_bytes += t.bytes;
+    ++report_.untaken;
+  }
   if (t.state == State::queued) {
     queue_.erase(std::find(queue_.begin(), queue_.end(), ticket));
   } else {
@@ -187,11 +192,12 @@ std::string LoadReads::what() const {
                 "%.2f GB read from the disk unbuffered in %d reads (%.2f GB/s while reading), %.2f GB in %d ranges "
                 "found in the file cache, %.2f GB in %d ranges declined, %.2f GB in %d failed reads; %d residency "
                 "probes with no read in flight, %.0f ms (a page from the disk %.3f ms, from the cache %.3f ms), %.2f GB "
-                "in %d ranges read untested while reads were in flight, %.2f GB read again in %d reads",
+                "in %d ranges read untested while reads were in flight, %.2f GB read again in %d reads, %.2f GB in %d "
+                "ranges begun and never taken",
                 gb(r.read_bytes), r.reads, r.read_ms > 0 ? gb(r.read_bytes) / (r.read_ms / 1e3) : 0.0,
                 gb(r.resident_bytes), r.resident, gb(r.declined_bytes), r.declined, gb(r.failed_bytes), r.failed,
                 r.probes, r.probe_ms, r.disk_ms, r.hit_ms, gb(r.untested_bytes), r.untested, gb(r.repeated_bytes),
-                r.repeated);
+                r.repeated, gb(r.untaken_bytes), r.untaken);
   return line;
 }
 

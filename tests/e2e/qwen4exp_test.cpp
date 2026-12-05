@@ -3447,6 +3447,10 @@ void test_load_reads(const std::string& dir) {
                                                  " of " + std::to_string(bytes) + ")");
     check(r.repeated == 0, what + ": no byte read twice (" + std::to_string(r.repeated_bytes) + " bytes in " +
                                std::to_string(r.repeated) + " reads)");
+    // A range queued ahead that no copy takes (the two of expert_ahead and expert_mat disagreeing) is given back
+    // unwaited: a get of another range misses it, whatever the reader got to by then.
+    check(r.untaken == 0, what + ": every range begun was taken (" + std::to_string(r.untaken) + " ranges, " +
+                              std::to_string(r.untaken_bytes) + " bytes, never taken)");
     check(fresh_generate(e, greedy) == want, what + ": the mapping's greedy tokens");
   }
 }

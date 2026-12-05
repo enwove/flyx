@@ -586,10 +586,11 @@ void check_load_reads(const Engine& e, const std::string& path, const std::strin
     return;
   }
   const LoadReads::Report& r = rec.report;
-  check(r.reads > 0 && r.failed == 0 && r.repeated == 0,
+  check(r.reads > 0 && r.failed == 0 && r.repeated == 0 && r.untaken == 0,
         "FLYX_LOAD_READS=on: " + std::to_string(r.reads) + " reads of " + std::to_string(r.read_bytes) + " bytes, " +
-            std::to_string(r.failed) + " failed, " + std::to_string(r.repeated_bytes) + " bytes read twice (" +
-            std::to_string(r.declined) + " ranges declined)");
+            std::to_string(r.failed) + " failed, " + std::to_string(r.repeated_bytes) + " bytes read twice, " +
+            std::to_string(r.untaken) + " ranges begun and never taken (" + std::to_string(r.declined) +
+            " ranges declined)");
 }
 
 std::unique_ptr<Engine> make(const std::string& path, const std::string& backend, bool spec,

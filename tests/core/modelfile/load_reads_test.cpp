@@ -117,6 +117,9 @@ void test_reads(const std::filesystem::path& a_path, const std::filesystem::path
     r.end(r.ctx, unwaited);
     const LoadReads::Record rec = reads.record();
     check(rec.offered, "a record says the reads were offered");
+    check(rec.report.untaken == 1 && rec.report.untaken_bytes == 4096,
+          "the ticket ended with no wait counts as untaken, the waited ones do not (" +
+              std::to_string(rec.report.untaken) + ")");
     if (unbuffered) {
       // 4096 .. 8292 again: 4096 bytes of the first range and 100 of the second.
       check(rec.report.reads >= 4 && rec.report.repeated == 1 && rec.report.repeated_bytes == 4196,
