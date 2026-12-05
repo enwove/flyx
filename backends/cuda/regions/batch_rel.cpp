@@ -53,6 +53,23 @@ const RelSeq* table_of(const BatchPass& bp, const RelSeq* tables, int sconv) {
 void seq_tables(BatchRounds& B, BatchPass* bp) {
   if (!B.seq_dev) return;
   const flyx_bmodel* m = bp->seq[0].s->m;
+  // What the round's launches refuse of one of its sequences is refused here, ahead of the round (launch_batch calls
+  // this before anything of the round is launched, so the batch is refused whole): a sequence without its parameters
+  // or without a window of a ShortConv state, one whose round writes the window it reads (the launches read
+  // kSlotCur), and states laid out differently (shortconv_pass_seqs, shortconv_res_mix_norm_seqs,
+  // rel_attn_prep_seqs, whose launches take the strides and channels from the first sequence).  The launches' other
+  // refusals are of the model's blocks, the same for any sequences.
+  for (size_t state = 0; state < m->states.sconv.size(); ++state) {
+    const RoundConv c0 = round_conv(bp->seq[0], int(state));
+    for (const Pass& q : bp->seq) {
+      const RoundConv c = round_conv(q, int(state));
+      if (!q.s->P || !c.win || c.next_sel == kSlotCur)
+        throw std::logic_error("seq_tables: a sequence without its parameters or a ShortConv window, or one that "
+                               "writes the window it reads");
+      if (c.w_stride != c0.w_stride || c.r_stride != c0.r_stride || c.channels != c0.channels)
+        throw std::logic_error("seq_tables: sequences whose ShortConv state is laid out differently");
+    }
+  }
   // A slot the device is done with: its last upload has run (a launch's copy leaves the host when the batch's stream
   // comes to it).
   const int slot = B.seq_slot++ % BatchRounds::kSeqSlots;
@@ -65,12 +82,9 @@ void seq_tables(BatchRounds& B, BatchPass* bp) {
   const size_t stride = size_t(B.seq_rows);  // a state's entries
   for (size_t state = 0; state < m->states.sconv.size(); ++state) {
     RelSeq* t = host + state * stride;
-    const RoundConv c0 = round_conv(bp->seq[0], int(state));
     for (size_t i = 0; i < bp->seq.size(); ++i) {
       const Pass& q = bp->seq[i];
       const RoundConv c = round_conv(q, int(state));
-      if (c.w_stride != c0.w_stride || c.r_stride != c0.r_stride || c.channels != c0.channels)
-        throw std::logic_error("seq_tables: sequences whose ShortConv state is laid out differently");
       const RelSeq e{KvRef{}, q.s->P, c.win, c.replay, bp->first[i], q.rows, c.next_sel, c.skip};
       for (int r = 0; r < q.rows; ++r) t[bp->first[i] + r] = e;
     }
