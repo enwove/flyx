@@ -1,5 +1,10 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Frozen conservative interim byte-quote builder (see memory_table.h).
+// Frozen conservative interim byte-quote builder plus the full L2 matrix
+// (see memory_table.h): unified layer-by-expert cells, MTP tail rows with
+// two-bill accounting, independent external-drafter sub-matrices, KV cells
+// that are never borrowable, PLE/vision tables across all four tiers, and
+// on-demand re-quoting. All capacity bytes come from backend ABI quotes;
+// core never sums raw weight bytes.
 #include "core/plan/memory_table.h"
 
 #include <algorithm>
@@ -318,6 +323,279 @@ int new_planner_prefill_cap(int backend_max_rows, int fit_ctx, int base_rows, in
   const int64_t cap = std::min<int64_t>(backend_cap, fit_ctx);
   if (cap < step) return 0;
   return int(cap / step * step);
+}
+
+// Full L2 matrix: structural checks, two-bill MTP, drafter independence,
+// dual host ceilings, legal widths, enumeration, and on-demand re-quoting.
+// All bytes are backend-quoted; missing quotes refuse naming the resource.
+
+std::optional<std::string> MemoryTable::check_entry(const MemoryEntry& e) {
+  if (e.kind == MemoryEntry::Kind::kv_cell && e.borrowable)
+    return std::string("KV cells are never borrowable: layer ") + std::to_string(e.layer);
+  if (e.kind == MemoryEntry::Kind::drafter_cell && e.drafter_id < 0)
+    return std::string("external drafter cell must carry a drafter id");
+  if (e.drafter_id >= 0 && !e.demotable)
+    return std::string("external drafter cell must be marked demotable while target layers never are");
+  if (e.drafter_id < 0 && e.demotable) return std::string("target layers are never demoted or dropped");
+  if (e.kind == MemoryEntry::Kind::dense_row && e.expert != -1)
+    return std::string("dense layers are single-column rows (expert == -1)");
+  if (e.kind == MemoryEntry::Kind::table_cell && e.table < 0)
+    return std::string("PLE/vision table cell must carry a table id");
+  if (e.kind == MemoryEntry::Kind::mtp_tail && e.drafter_id >= 0)
+    return std::string("MTP tail rows belong to the target matrix, never a drafter");
+  if (e.layer_group < 0) return std::string("negative layer group");
+  return std::nullopt;
+}
+
+bool MemoryEntry::valid(std::string* reason) const {
+  if (const auto bad = MemoryTable::check_entry(*this)) {
+    if (reason) *reason = *bad;
+    return false;
+  }
+  return true;
+}
+
+std::optional<std::string> MemoryTable::check_entries(const std::vector<MemoryEntry>& entries) {
+  for (const auto& e : entries) {
+    if (const auto bad = check_entry(e)) return bad;
+  }
+  std::string why;
+  if (!drafter_independent(entries, &why)) return why;
+  // MTP tail rows are the matrix last rows: no target non-MTP row past the
+  // first MTP row.
+  int mtp_first = INT32_MAX;
+  for (const auto& e : entries) {
+    if (e.drafter_id >= 0) continue;
+    if (e.kind == MemoryEntry::Kind::mtp_tail) mtp_first = std::min(mtp_first, e.layer);
+  }
+  if (mtp_first != INT32_MAX) {
+    for (const auto& e : entries) {
+      if (e.drafter_id >= 0) continue;
+      if (e.layer >= mtp_first && e.kind != MemoryEntry::Kind::mtp_tail)
+        return std::string("MTP tail rows must be the matrix last rows");
+    }
+  }
+  return std::nullopt;
+}
+
+MemoryTable::MtpBills MemoryTable::mtp_bills(uint64_t context_bytes, uint64_t predict_bytes_per_depth,
+                                             int speculative_depth) {
+  MtpBills out;
+  // Prefill runs MTP context/KV updates after every pass and no draft-predict
+  // steps (no DRAFT nodes in the prefill program): zero predict work.
+  out.prefill_kv_bytes = context_bytes;
+  out.prefill_predict_bytes = 0;
+  // Decode runs both at the speculative depth.
+  out.decode_kv_bytes = context_bytes;
+  const int depth = std::max(0, speculative_depth);
+  out.decode_predict_bytes =
+      depth > 0 && predict_bytes_per_depth > 0
+          ? (predict_bytes_per_depth > UINT64_MAX / uint64_t(depth) ? UINT64_MAX
+                                                                     : predict_bytes_per_depth * uint64_t(depth))
+          : 0;
+  return out;
+}
+
+bool MemoryTable::drafter_independent(const std::vector<MemoryEntry>& entries, std::string* reason) {
+  // Target cells (drafter_id < 0) and drafter cells (drafter_id >= 0) must
+  // never share a matrix coordinate.
+  for (size_t i = 0; i < entries.size(); ++i) {
+    for (size_t j = i + 1; j < entries.size(); ++j) {
+      const auto& a = entries[i];
+      const auto& b = entries[j];
+      const bool cross = (a.drafter_id < 0) != (b.drafter_id < 0);
+      if (!cross) continue;
+      if (a.layer == b.layer && a.expert == b.expert && a.table == b.table) {
+        if (reason)
+          *reason = "external drafter shares target matrix cells: independent sub-matrices never share cells";
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+bool MemoryTable::ple_fits(uint64_t bytes, bool is_pageable, std::optional<uint64_t> pinned_room,
+                            std::optional<uint64_t> pageable_room, std::optional<uint64_t> total_room,
+                            std::string* reason) {
+  auto refuse = [&](const std::string& msg) {
+    if (reason) *reason = msg;
+    return false;
+  };
+  if (bytes == 0) return true;
+  const bool pinned_known = pinned_room.has_value();
+  const bool pageable_known = pageable_room.has_value();
+  const uint64_t pinned_cap =
+      !pinned_known ? 0 : (*pinned_room == UINT64_MAX ? UINT64_MAX : *pinned_room);
+  const uint64_t pageable_cap =
+      !pageable_known ? 0 : (*pageable_room == UINT64_MAX ? UINT64_MAX : *pageable_room);
+  if (!is_pageable) {
+    // A non-pageable PLE table is bounded by both pinned and pageable
+    // ceilings (ResidencyFitter HostRoom): pageable RAM cannot take back what
+    // a pinned spill needs, and a cgroup reclaim ceiling binds both.
+    if (!pinned_known) return refuse("no host budget quote: pinned host room unknown, never unbounded");
+    if (!pageable_known)
+      return refuse("no pageable host budget quote: pageable room unknown, never unbounded");
+    if (pinned_cap != UINT64_MAX && bytes > pinned_cap)
+      return refuse("PLE table over pinned host budget: non-pageable table bounded by pinned ceiling");
+    if (pageable_cap != UINT64_MAX && bytes > pageable_cap)
+      return refuse("PLE table over pageable host budget: non-pageable table bounded by pageable ceiling");
+    if (total_room && *total_room != UINT64_MAX && bytes > *total_room)
+      return refuse("PLE table over OS combined host budget");
+    return true;
+  }
+  if (!pageable_known) return refuse("no pageable host budget quote: pageable room unknown, never unbounded");
+  if (pageable_cap != UINT64_MAX && bytes > pageable_cap)
+    return refuse("PLE table over pageable host budget");
+  if (total_room && *total_room != UINT64_MAX) {
+    const uint64_t pinned_need = 0;
+    if (pinned_need + bytes > *total_room) return refuse("PLE table over OS combined host budget");
+  }
+  return true;
+}
+
+std::vector<int> MemoryTable::legal_widths(int base_rows, int align_rows, int max_rows) {
+  if (base_rows <= 0 || max_rows <= 0) return {};
+  const int64_t a = std::max<int64_t>(1, align_rows);
+  const int64_t b = base_rows;
+  const int64_t g = std::gcd(a, b);
+  const int64_t step = a / g * b;
+  if (step <= 0 || step > INT32_MAX || step > max_rows) return {};
+  std::vector<int> out;
+  for (int64_t r = step; r <= max_rows; r += step) out.push_back(int(r));
+  return out;
+}
+
+std::vector<InterimQuoteRequest> MemoryTable::enumerate_requests(const EnumerateOptions& opts,
+                                                                 const flyx_seq_layout& base_layout) const {
+  std::vector<InterimQuoteRequest> out;
+  if (opts.gpu_layers.empty() || opts.gpu_experts.empty()) return out;
+  if (opts.orders.empty() || opts.paths.empty() || opts.kv_rows.empty()) return out;
+  const std::vector<int> widths = legal_widths(opts.base_rows, opts.align_rows, opts.max_rows);
+  if (widths.empty()) return out;
+  for (int gl : opts.gpu_layers) {
+    for (int ge : opts.gpu_experts) {
+      for (int rows : widths) {
+        for (PrefillOrder order : opts.orders) {
+          for (ColdExpertPath path : opts.paths) {
+            for (int kv : opts.kv_rows) {
+              if (gl < 0 || ge < 0 || rows <= 0 || kv < 0) continue;
+              InterimQuoteRequest req;
+              req.layout = base_layout;
+              req.layout.strata_from = kv;
+              req.gpu_layers = gl;
+              req.gpu_experts_per_layer = ge;
+              req.rows_per_pass = rows;
+              req.order = order;
+              req.cold_path = path;
+              req.kv_full_precision_rows = kv;
+              req.committed_sessions = opts.committed_sessions;
+              req.pre_open = opts.pre_open;
+              req.borrow_target = opts.borrow_target;
+              req.return_bytes = opts.return_bytes;
+              out.push_back(req);
+            }
+          }
+        }
+      }
+    }
+  }
+  return out;
+}
+
+std::optional<MemoryNeeded> MemoryTable::requote_if_stale(uint64_t quote_epoch, const InterimQuoteRequest& req,
+                                                           std::string* refuse_reason) const {
+  if (is_current(quote_epoch)) return std::nullopt;
+  return memory_needed(req, refuse_reason);
+}
+
+std::optional<MemoryNeeded> MemoryTable::requote_many_if_stale(
+    uint64_t quote_epoch, const std::vector<InterimQuoteRequest>& reqs, std::string* refuse_reason) const {
+  if (is_current(quote_epoch)) return std::nullopt;
+  return memory_needed_many(reqs, refuse_reason);
+}
+
+std::optional<MemoryNeeded> MemoryTable::Full::memory_needed(const InterimQuoteRequest& req,
+                                                             std::string* refuse_reason) const {
+  if (const auto bad = check_entries(entries_)) {
+    if (refuse_reason) *refuse_reason = std::string("full matrix invalid: ") + *bad;
+    return std::nullopt;
+  }
+  auto quoted = interim_memory_needed(epoch_, backend_, req, refuse_reason);
+  if (!quoted) return std::nullopt;
+  quoted->shape = shape_;
+  // Non-pageable PLE tables are bounded by both host ceilings at quote time.
+  for (const auto& e : entries_) {
+    if (e.kind != MemoryEntry::Kind::table_cell) continue;
+    const bool pageable =
+        e.location == MemoryLocation::pageable_ram || e.location == MemoryLocation::disk;
+    if (e.location == MemoryLocation::disk) continue;  // disk tier streams, no host room
+    if (e.location == MemoryLocation::gpu) continue;   // device room priced in L3 against free_vram
+    std::string why;
+    if (!ple_fits(e.bytes, pageable, quoted->pinned_host_budget, quoted->pageable_host_budget,
+                  quoted->total_host_budget, &why)) {
+      if (refuse_reason) *refuse_reason = why;
+      return std::nullopt;
+    }
+  }
+  return quoted;
+}
+
+std::optional<MemoryNeeded> MemoryTable::Full::memory_needed_many(const std::vector<InterimQuoteRequest>& reqs,
+                                                                  std::string* refuse_reason) const {
+  if (reqs.empty()) {
+    if (refuse_reason) *refuse_reason = "no candidate requests to quote";
+    return std::nullopt;
+  }
+  if (const auto bad = check_entries(entries_)) {
+    if (refuse_reason) *refuse_reason = std::string("full matrix invalid: ") + *bad;
+    return std::nullopt;
+  }
+  MemoryNeeded merged;
+  merged.epoch = epoch_;
+  merged.shape = shape_;
+  std::string last_reason;
+  bool any = false;
+  for (const auto& req : reqs) {
+    std::string reason;
+    auto one = memory_needed(req, &reason);
+    if (!one) {
+      last_reason = reason;
+      continue;
+    }
+    if (!any) {
+      merged = std::move(*one);
+      any = true;
+    } else {
+      // Money counted once per candidate: each quote carries its own session
+      // bill, never shared across the batch.
+      merged.candidates.push_back(one->candidates.front());
+      for (const auto& w : one->workspace) {
+        const bool known = std::any_of(merged.workspace.begin(), merged.workspace.end(),
+                                       [&](const MemoryNeeded::Workspace& v) {
+                                         return v.rows_per_pass == w.rows_per_pass;
+                                       });
+        if (!known) merged.workspace.push_back(w);
+      }
+    }
+  }
+  if (!any) {
+    if (refuse_reason) *refuse_reason = last_reason.empty() ? "no quotable candidate" : last_reason;
+    return std::nullopt;
+  }
+  return merged;
+}
+
+std::optional<MemoryNeeded> MemoryTable::Full::enumerate(const EnumerateOptions& opts,
+                                                         const flyx_seq_layout& base_layout,
+                                                         std::string* refuse_reason) const {
+  const std::vector<InterimQuoteRequest> reqs = enumerate_requests(opts, base_layout);
+  if (reqs.empty()) {
+    if (refuse_reason)
+      *refuse_reason = "no legal candidates to enumerate: empty options or no lcm(base, align) width in range";
+    return std::nullopt;
+  }
+  return memory_needed_many(reqs, refuse_reason);
 }
 
 }  // namespace flyx::plan

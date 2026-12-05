@@ -14,7 +14,12 @@
 // books, counts money once per candidate (each CandidateQuote carries its own
 // session bill, never shared across a batch), keeps pinned and pageable host
 // bytes apart against their own rooms, treats host_pinned cap == 0 as
-// uncapped, and quotes real directional move bytes.
+// uncapped, and quotes real directional move bytes. The full matrix below
+// adds the unified layer-by-expert representation, MTP tail rows with
+// two-bill accounting, independent external-drafter sub-matrices, KV cells
+// that are never borrowable, PLE/vision tables across all four tiers, and
+// on-demand re-quoting, all from the same backend quotes with the same
+// separate-books rule.
 #pragma once
 
 #include <cstdint>
@@ -61,6 +66,9 @@ enum class ColdExpertPath { gpu_reads_ram, gpu_and_cpu, cpu };
 
 // One matrix cell's identity and backend-reported bytes. Bytes are the
 // backend's own (estimate_load / seq_size); core never sums weights itself.
+//
+// L2 full-matrix extensions keep Stage 1e defaults identical: a default
+// entry is a target MoE cell, borrowable, in group 0, with no drafter.
 struct MemoryEntry {
   int layer = -1;          // matrix row; -1 for non-layer tables (PLE, vision)
   int expert = -1;         // matrix column; -1 for dense layers / tables
@@ -68,7 +76,26 @@ struct MemoryEntry {
   MemoryLocation location = MemoryLocation::gpu;
   uint64_t bytes = 0;      // backend-reported capacity bytes for this cell
   ColdExpertPath path = ColdExpertPath::gpu_reads_ram;
+  // Cell role in the unified matrix. moe_expert and dense_row are target
+  // weights; mtp_tail are the matrix last rows; drafter_cell is an external
+  // drafter sub-matrix cell; kv_cell is K/V attributed to its layer;
+  // table_cell is PLE/vision/embed.
+  enum class Kind { moe_expert, dense_row, mtp_tail, drafter_cell, kv_cell, table_cell };
+  Kind kind = Kind::moe_expert;
+  bool borrowable = true;   // prefill may temporarily lend resident experts; KV never
+  int layer_group = 0;      // (n_experts, top_k) group from the backend plan
+  int drafter_id = -1;      // -1: target matrix, >= 0: external drafter sub-matrix
+  bool demotable = false;   // external drafters may be refused/demoted; target never
   bool operator==(const MemoryEntry&) const = default;
+  bool is_target() const { return drafter_id < 0; }
+  bool is_drafter() const { return kind == Kind::drafter_cell || drafter_id >= 0; }
+  bool is_mtp() const { return kind == Kind::mtp_tail; }
+  bool is_kv() const { return kind == Kind::kv_cell; }
+  bool is_table() const { return kind == Kind::table_cell; }
+  bool can_borrow() const { return borrowable && kind != Kind::kv_cell; }
+  // Structural invariant: KV never borrowable, drafter cells carry a
+  // drafter id and never share target cells, target cells never demotable.
+  bool valid(std::string* reason = nullptr) const;
 };
 
 // One session's bill at the workload's context (backend seq_size). Money is
@@ -181,6 +208,9 @@ struct MemoryNeeded {
   std::vector<CandidateQuote> candidates;        // one per legal candidate
 };
 
+struct InterimBackend;
+struct InterimQuoteRequest;
+
 // Narrow L2 interface. The backend owns the matrix, pages, layer groups,
 // per-sequence KV, and actual usage; this serves the read entry
 // (memory_needed). No sorting, no ranking, no scheduler admission.
@@ -194,6 +224,101 @@ class MemoryTable {
   virtual std::optional<MemoryNeeded> memory_needed_many(const std::vector<struct InterimQuoteRequest>& reqs,
                                                          std::string* refuse_reason) const = 0;
   virtual std::vector<MemoryEntry> entries() const = 0;
+
+  // L2 full-matrix views (nested, plain English): layer groups per
+  // (n_experts, top_k), external drafters, MTP two-bill accounting, KV cells,
+  // and PLE/vision tables. All bytes they carry are backend-reported; core
+  // never sums raw weights itself.
+  struct LayerGroup {
+    int group = 0;
+    int n_experts = 0;
+    int top_k = 0;
+    std::vector<int> layers;
+    bool operator==(const LayerGroup&) const = default;
+  };
+  struct DrafterView {
+    int drafter_id = -1;
+    bool demotable = true;
+    uint64_t link_bytes = 0;  // shares the load link budget, backend-quoted
+    bool operator==(const DrafterView&) const = default;
+  };
+  // MTP two bills: prefill prices KV/context updates with zero predict work
+  // (no DRAFT nodes in the prefill program); decode prices both KV/context
+  // and draft-predict work at the speculative depth.
+  struct MtpBills {
+    uint64_t prefill_kv_bytes = 0;
+    uint64_t prefill_predict_bytes = 0;  // always zero in prefill
+    uint64_t decode_kv_bytes = 0;
+    uint64_t decode_predict_bytes = 0;
+    bool operator==(const MtpBills&) const = default;
+  };
+  struct KvView {
+    int layer = -1;
+    int device_positions = 0;
+    int hosted_copies = 0;
+    int kv_full_precision_rows = 0;
+    uint64_t pinned_bytes = 0;
+    uint64_t pageable_bytes = 0;
+    bool operator==(const KvView&) const = default;
+  };
+  struct TableView {
+    int table = -1;
+    MemoryLocation location = MemoryLocation::gpu;
+    uint64_t bytes = 0;
+    bool pageable = false;  // true where the table may use pageable host
+    bool operator==(const TableView&) const = default;
+  };
+  // What the full table enumerates: layer-group and expert choices, the
+  // legal lcm(base, align) width grid, pass order and cold path axes, and
+  // the K/V switch. Product covers pure layer-group moves, pure expert
+  // moves, joint 2D moves, and single-axis degradations as ordinary
+  // candidates; L3 never invents shapes or expands widths.
+  struct EnumerateOptions {
+    std::vector<int> gpu_layers;
+    std::vector<int> gpu_experts;
+    int base_rows = 1024;
+    int align_rows = 16;
+    int max_rows = 1024;
+    std::vector<PrefillOrder> orders = {PrefillOrder::pass_by_pass};
+    std::vector<ColdExpertPath> paths = {ColdExpertPath::gpu_reads_ram};
+    std::vector<int> kv_rows = {0};
+    int committed_sessions = 0;
+    bool pre_open = false;
+    std::optional<uint64_t> return_bytes;
+    std::optional<std::string> borrow_target;
+    bool operator==(const EnumerateOptions&) const = default;
+  };
+
+  // Quote epochs: a bump invalidates prior quotes; re-quote refreshes at the
+  // new epoch or refuses explicitly, never patched by L3.
+  bool is_current(uint64_t quote_epoch) const { return quote_epoch == epoch_; }
+  std::optional<MemoryNeeded> requote_if_stale(uint64_t quote_epoch, const InterimQuoteRequest& req,
+                                               std::string* refuse_reason) const;
+  std::optional<MemoryNeeded> requote_many_if_stale(uint64_t quote_epoch,
+                                                    const std::vector<InterimQuoteRequest>& reqs,
+                                                    std::string* refuse_reason) const;
+  // Legal pass widths: multiples of lcm(base, align) up to max_rows.
+  static std::vector<int> legal_widths(int base_rows, int align_rows, int max_rows);
+  // Build quote requests from the matrix options and a base K/V layout.
+  std::vector<InterimQuoteRequest> enumerate_requests(const EnumerateOptions& opts,
+                                                     const flyx_seq_layout& base_layout) const;
+  // Matrix validation: KV never borrowable, drafter independence, MTP tail
+  // placement, demotable flags, dual host ceilings.
+  static std::optional<std::string> check_entry(const MemoryEntry& entry);
+  static std::optional<std::string> check_entries(const std::vector<MemoryEntry>& entries);
+  // Two-bill MTP accounting from backend-quoted bytes (never summed here).
+  static MtpBills mtp_bills(uint64_t context_bytes, uint64_t predict_bytes_per_depth, int speculative_depth);
+  // External drafters share link and session room but never target cells.
+  static bool drafter_independent(const std::vector<MemoryEntry>& entries, std::string* reason = nullptr);
+  // PLE/vision table room: a non-pageable table is bounded by both pinned
+  // and pageable ceilings (ResidencyFitter HostRoom); unknown room refuses
+  // where bytes are needed, uncapped (UINT64_MAX) never counts as zero room.
+  static bool ple_fits(uint64_t bytes, bool pageable, std::optional<uint64_t> pinned_room,
+                       std::optional<uint64_t> pageable_room, std::optional<uint64_t> total_room,
+                       std::string* reason = nullptr);
+
+  // Concrete full matrix table (Stage 3 swaps InterimMemoryTable to this).
+  class Full;
 
  protected:
   uint64_t epoch_ = 0;
@@ -249,6 +374,34 @@ class InterimMemoryTable : public MemoryTable {
  private:
   InterimBackend backend_;
   std::vector<MemoryEntry> entries_;
+};
+
+// Concrete backend-driven full matrix table. Same backend quotes as the
+// interim builder (estimate_load, seq_size, memory, host_pinned,
+// os_host_room, host_pageable_room, workspace_quotes, move_bytes,
+// plan_facts, expert_cold_routes); core never sums raw weight bytes. The
+// matrix is validated (KV never borrowable, drafter independence, MTP tail
+// rows last, PLE dual ceilings) before quoting; missing quotes refuse naming
+// the missing resource.
+class MemoryTable::Full : public MemoryTable {
+ public:
+  explicit Full(InterimBackend backend) : backend_(std::move(backend)) {}
+  std::optional<MemoryNeeded> memory_needed(const InterimQuoteRequest& req,
+                                            std::string* refuse_reason) const override;
+  std::optional<MemoryNeeded> memory_needed_many(const std::vector<InterimQuoteRequest>& reqs,
+                                                 std::string* refuse_reason) const override;
+  std::vector<MemoryEntry> entries() const override { return entries_; }
+  void set_entries(std::vector<MemoryEntry> entries) { entries_ = std::move(entries); }
+  void set_shape(MemorySizeCalculator shape) { shape_ = std::move(shape); }
+  const MemorySizeCalculator& shape() const { return shape_; }
+  std::optional<std::string> check_matrix() const { return check_entries(entries_); }
+  std::optional<MemoryNeeded> enumerate(const EnumerateOptions& opts, const flyx_seq_layout& base_layout,
+                                        std::string* refuse_reason) const;
+
+ private:
+  InterimBackend backend_;
+  std::vector<MemoryEntry> entries_;
+  MemorySizeCalculator shape_;
 };
 
 int new_planner_prefill_cap(int backend_max_rows, int fit_ctx, int base_rows, int align_rows);

@@ -1104,5 +1104,410 @@ int main() {
     }
   }
 
+  {  // Full unified matrix: MoE cells by layer group and dense single-column rows.
+    plan::MemoryEntry moe;
+    moe.layer = 2;
+    moe.expert = 3;
+    moe.location = plan::MemoryLocation::pinned_ram;
+    moe.bytes = 1ull << 20;
+    moe.kind = plan::MemoryEntry::Kind::moe_expert;
+    moe.layer_group = 1;
+    check(moe.valid(), "MoE cell validates");
+    check(moe.is_target() && !moe.is_drafter() && moe.can_borrow(), "MoE target borrowable");
+    plan::MemoryEntry dense;
+    dense.layer = 0;
+    dense.expert = -1;
+    dense.kind = plan::MemoryEntry::Kind::dense_row;
+    dense.layer_group = 0;
+    check(dense.valid(), "dense single-column row validates");
+    plan::MemoryEntry bad_dense = dense;
+    bad_dense.expert = 1;
+    check(!bad_dense.valid(), "dense row with expert != -1 is invalid");
+    check(plan::MemoryTable::check_entries({moe, dense}) == std::nullopt, "MoE plus dense matrix validates");
+    auto backend = canned_backend();
+    backend.memory = []() -> std::optional<flyx_memory_info> {
+      flyx_memory_info m = canned_mem();
+      m.free = 32ull << 30;
+      return m;
+    };
+    plan::MemoryTable::Full full(std::move(backend));
+    full.set_entries({moe, dense});
+    std::string reason;
+    auto q = full.memory_needed(canned_request(), &reason);
+    check(q.has_value(), "full matrix with MoE and dense quotes");
+    if (q) {
+      check(q->epoch == full.epoch(), "full quote stamped with table epoch");
+      check(q->candidates[0].epoch == full.epoch(), "full candidate carries table epoch");
+    }
+  }
+
+  {  // Full MTP tail rows: last rows with two-bill accounting.
+    plan::MemoryEntry w0;
+    w0.layer = 0;
+    w0.expert = 0;
+    w0.kind = plan::MemoryEntry::Kind::moe_expert;
+    plan::MemoryEntry mtp;
+    mtp.layer = 8;
+    mtp.expert = -1;
+    mtp.kind = plan::MemoryEntry::Kind::mtp_tail;
+    check(plan::MemoryTable::check_entries({w0, mtp}) == std::nullopt, "MTP tail as last row validates");
+    plan::MemoryEntry early_mtp = mtp;
+    early_mtp.layer = 0;
+    plan::MemoryEntry late_w = w0;
+    late_w.layer = 9;
+    check(plan::MemoryTable::check_entries({early_mtp, late_w}) != std::nullopt,
+          "MTP tail not last refuses");
+    const auto bills = plan::MemoryTable::mtp_bills(1ull << 20, 1ull << 18, 4);
+    check(bills.prefill_kv_bytes == (1ull << 20) && bills.prefill_predict_bytes == 0,
+          "prefill bills MTP KV/context with zero predict work");
+    check(bills.decode_kv_bytes == (1ull << 20) && bills.decode_predict_bytes == (4ull << 18),
+          "decode bills both KV/context and predict at speculative depth");
+    const auto zero = plan::MemoryTable::mtp_bills(100, 50, 0);
+    check(zero.prefill_predict_bytes == 0 && zero.decode_predict_bytes == 0,
+          "zero depth predicts nothing");
+  }
+
+  {  // Full external drafters: independent sub-matrices, demotable while target is not.
+    plan::MemoryEntry target;
+    target.layer = 0;
+    target.expert = 0;
+    target.kind = plan::MemoryEntry::Kind::moe_expert;
+    target.drafter_id = -1;
+    target.demotable = false;
+    plan::MemoryEntry drafter;
+    drafter.layer = 0;
+    drafter.expert = 0;
+    drafter.kind = plan::MemoryEntry::Kind::drafter_cell;
+    drafter.drafter_id = 0;
+    drafter.demotable = true;
+    drafter.bytes = 1ull << 20;
+    // Same coordinates but different sub-matrices: independent check sees
+    // sharing and refuses (never share target cells).
+    check(!plan::MemoryTable::drafter_independent({target, drafter}), "shared coordinates are not independent");
+    plan::MemoryEntry drafter_elsewhere = drafter;
+    drafter_elsewhere.layer = 99;
+    check(plan::MemoryTable::drafter_independent({target, drafter_elsewhere}),
+          "disjoint drafter sub-matrix is independent");
+    check(!target.demotable && drafter_elsewhere.demotable, "drafter demotable while target never is");
+    plan::MemoryEntry bad_drafter = drafter_elsewhere;
+    bad_drafter.demotable = false;
+    check(!bad_drafter.valid(), "drafter cell without demotable is invalid");
+    plan::MemoryEntry bad_target = target;
+    bad_target.demotable = true;
+    check(!bad_target.valid(), "target cell marked demotable is invalid");
+    auto backend = canned_backend();
+    backend.memory = []() -> std::optional<flyx_memory_info> {
+      flyx_memory_info m = canned_mem();
+      m.free = 32ull << 30;
+      return m;
+    };
+    plan::MemoryTable::Full sharing(std::move(backend));
+    sharing.set_entries({target, drafter});
+    std::string reason;
+    check(!sharing.memory_needed(canned_request(), &reason), "shared drafter/target cells refuse");
+    check(!reason.empty(), "sharing refusal names the resource");
+  }
+
+  {  // Full KV cells: attributed to layer, separate ceilings, never borrowable.
+    plan::MemoryEntry kv;
+    kv.layer = 3;
+    kv.expert = -1;
+    kv.kind = plan::MemoryEntry::Kind::kv_cell;
+    kv.borrowable = false;
+    kv.location = plan::MemoryLocation::pinned_ram;
+    kv.bytes = 1ull << 20;
+    check(kv.valid() && kv.is_kv() && !kv.can_borrow(), "KV cell validates and never borrows");
+    plan::MemoryEntry bad_kv = kv;
+    bad_kv.borrowable = true;
+    check(!bad_kv.valid(), "borrowable KV is invalid by construction");
+    check(plan::MemoryTable::check_entry(bad_kv).has_value(), "borrowable KV names the invariant");
+    auto backend = canned_backend();
+    backend.memory = []() -> std::optional<flyx_memory_info> {
+      flyx_memory_info m = canned_mem();
+      m.free = 32ull << 30;
+      return m;
+    };
+    plan::MemoryTable::Full full(std::move(backend));
+    full.set_entries({kv});
+    std::string reason;
+    check(full.memory_needed(canned_request(), &reason).has_value(), "valid KV matrix quotes");
+    plan::MemoryTable::Full bad(std::move(canned_backend()));
+    // canned backend needs large free for the quote below; fix it up.
+    bad.set_entries({bad_kv});
+    std::string bad_reason;
+    // Replace backend memory via a fresh table with large free: rebuild.
+    auto backend2 = canned_backend();
+    backend2.memory = []() -> std::optional<flyx_memory_info> {
+      flyx_memory_info m = canned_mem();
+      m.free = 32ull << 30;
+      return m;
+    };
+    plan::MemoryTable::Full bad2(std::move(backend2));
+    bad2.set_entries({bad_kv});
+    check(!bad2.memory_needed(canned_request(), &bad_reason), "borrowable KV matrix refuses");
+    check(bad_reason.find("borrowable") != std::string::npos, "KV refusal names borrowable invariant");
+  }
+
+  {  // Full PLE/vision tables across four tiers with dual host ceilings.
+    for (auto loc :
+         {plan::MemoryLocation::gpu, plan::MemoryLocation::pinned_ram, plan::MemoryLocation::pageable_ram,
+          plan::MemoryLocation::disk}) {
+      plan::MemoryEntry t;
+      t.layer = -1;
+      t.table = 7;
+      t.kind = plan::MemoryEntry::Kind::table_cell;
+      t.location = loc;
+      t.bytes = 1ull << 20;
+      check(t.valid() && t.is_table(), "PLE table cell validates at every tier");
+    }
+    plan::MemoryEntry bad_table;
+    bad_table.kind = plan::MemoryEntry::Kind::table_cell;
+    bad_table.table = -1;
+    check(!bad_table.valid(), "table cell without table id is invalid");
+    // Non-pageable PLE bounded by both ceilings.
+    check(plan::MemoryTable::ple_fits(1ull << 30, false, 2ull << 30, 2ull << 30, 4ull << 30),
+          "1 GiB non-pageable table fits 2 GiB pinned and pageable");
+    std::string why;
+    check(!plan::MemoryTable::ple_fits(3ull << 30, false, 2ull << 30, 4ull << 30, 8ull << 30, &why),
+          "3 GiB non-pageable table over 2 GiB pinned refuses");
+    check(why.find("pinned") != std::string::npos, "pinned refusal names the ceiling");
+    check(!plan::MemoryTable::ple_fits(3ull << 30, false, 4ull << 30, 2ull << 30, 8ull << 30, &why),
+          "3 GiB non-pageable table over 2 GiB pageable refuses");
+    check(why.find("pageable") != std::string::npos, "pageable refusal names the ceiling");
+    check(!plan::MemoryTable::ple_fits(1ull << 30, false, std::nullopt, 2ull << 30, 4ull << 30, &why),
+          "unknown pinned room refuses");
+    check(why.find("pinned") != std::string::npos, "unknown pinned refusal names the budget");
+    check(plan::MemoryTable::ple_fits(0, false, std::nullopt, std::nullopt, std::nullopt),
+          "zero bytes fit unknown room");
+    check(plan::MemoryTable::ple_fits(1ull << 30, false, UINT64_MAX, UINT64_MAX, UINT64_MAX),
+          "uncapped host room fits (cap 0 means uncapped, never zero room)");
+  }
+
+  {  // Full backend byte truth: separate books, per-candidate sessions, explicit refusals.
+    auto backend = canned_backend();
+    backend.memory = []() -> std::optional<flyx_memory_info> {
+      flyx_memory_info m = canned_mem();
+      m.free = 32ull << 30;
+      m.total = 48ull << 30;
+      return m;
+    };
+    plan::MemoryTable::Full full(std::move(backend));
+    plan::MemoryEntry kv;
+    kv.layer = 1;
+    kv.kind = plan::MemoryEntry::Kind::kv_cell;
+    kv.borrowable = false;
+    full.set_entries({kv});
+    full.set_shape(plan::MemorySizeCalculator{});
+    std::string reason;
+    auto q = full.memory_needed(canned_request(), &reason);
+    check(q.has_value(), "full byte-truth quote succeeds");
+    if (q) {
+      check(q->candidates[0].device_bytes == (12ull << 30), "weights bytes from estimate_load only");
+      check(q->candidates[0].session.device_bytes == (1ull << 30), "session bytes from seq_size only");
+      check(q->candidates[0].qsa_round_bytes && q->candidates[0].qsa_prompt_bytes,
+            "QSA traffic in its own optional book, never capacity");
+      check(q->candidates[0].qsa_round_bytes != q->candidates[0].session.device_bytes,
+            "traffic never substituted for capacity");
+      check(q->shape.valid(), "full shape validates via L2 owner");
+    }
+    // Missing backend quotes refuse naming the resource.
+    for (int missing = 0; missing < 4; ++missing) {
+      auto b = canned_backend();
+      b.memory = []() -> std::optional<flyx_memory_info> {
+        flyx_memory_info m = canned_mem();
+        m.free = 32ull << 30;
+        return m;
+      };
+      if (missing == 0)
+        b.estimate_load = []() -> std::optional<flyx_load_estimate> { return std::nullopt; };
+      else if (missing == 1)
+        b.seq_size = [](const flyx_seq_layout&) -> std::optional<flyx_seq_size> { return std::nullopt; };
+      else if (missing == 2)
+        b.memory = []() -> std::optional<flyx_memory_info> { return std::nullopt; };
+      else
+        b.workspace_quotes = []() -> std::optional<std::vector<plan::MemoryNeeded::Workspace>> {
+          return std::nullopt;
+        };
+      plan::MemoryTable::Full t(std::move(b));
+      std::string r;
+      check(!t.memory_needed(canned_request(), &r), "missing backend quote refuses");
+      check(!r.empty(), "refusal names the missing resource");
+    }
+    // Per-candidate sessions never shared across a batch.
+    {
+      auto b = canned_backend();
+      b.estimate_load = []() -> std::optional<flyx_load_estimate> {
+        flyx_load_estimate e = canned_estimate();
+        e.weights_bytes = 0;
+        e.offload_pinned_bytes = 0;
+        e.offload_pageable_bytes = 0;
+        return e;
+      };
+      b.seq_size = [](const flyx_seq_layout& layout) -> std::optional<flyx_seq_size> {
+        flyx_seq_size s = canned_seq();
+        s.host = 0;
+        s.pinned = 0;
+        s.qsa_round_bytes = 0;
+        s.qsa_prompt_bytes = 0;
+        s.device = (layout.max_ctx == 8192) ? 1 : 100;
+        return s;
+      };
+      b.memory = []() -> std::optional<flyx_memory_info> {
+        flyx_memory_info m = canned_mem();
+        m.free = 50;
+        m.total = 64;
+        return m;
+      };
+      b.workspace_quotes = []() -> std::optional<std::vector<plan::MemoryNeeded::Workspace>> {
+        return std::vector<plan::MemoryNeeded::Workspace>{{1024, 0}};
+      };
+      b.move_bytes = [](const plan::InterimQuoteRequest&) -> std::optional<
+          std::pair<std::optional<uint64_t>, std::optional<uint64_t>>> {
+        return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{0, 0};
+      };
+      plan::MemoryTable::Full t(std::move(b));
+      plan::InterimQuoteRequest ra = canned_request();
+      ra.layout.max_ctx = 8192;
+      ra.return_bytes = std::nullopt;
+      plan::InterimQuoteRequest rb = canned_request();
+      rb.layout.max_ctx = 16384;
+      rb.return_bytes = std::nullopt;
+      std::string r;
+      auto qq = t.memory_needed_many({ra, rb}, &r);
+      check(qq.has_value() && qq->candidates.size() == 2, "full batch quotes two per-candidate sessions");
+      if (qq) {
+        check(qq->candidates[0].session.device_bytes == 1 && qq->candidates[1].session.device_bytes == 100,
+              "each full candidate carries its own session bill, never shared");
+      }
+    }
+  }
+
+  {  // Full enumeration, lossless ids, epochs, and on-demand re-quote end to end.
+    check(plan::MemoryTable::legal_widths(1024, 16, 1024) == std::vector<int>{1024},
+          "legal widths hold the backend cap on the lcm grid");
+    check(plan::MemoryTable::legal_widths(256, 16, 1024) == std::vector<int>({256, 512, 768, 1024}),
+          "legal widths cover base multiples up to the cap");
+    check(plan::MemoryTable::legal_widths(1024, 16, 512).empty(), "below-step cap is no width");
+    auto backend = canned_backend();
+    backend.memory = []() -> std::optional<flyx_memory_info> {
+      flyx_memory_info m = canned_mem();
+      m.free = 32ull << 30;
+      m.total = 48ull << 30;
+      return m;
+    };
+    backend.workspace_quotes = []() -> std::optional<std::vector<plan::MemoryNeeded::Workspace>> {
+      return std::vector<plan::MemoryNeeded::Workspace>{{256, 64ull << 20}, {512, 128ull << 20}};
+    };
+    plan::MemoryTable::Full full(std::move(backend));
+    plan::MemoryEntry moe;
+    moe.layer = 0;
+    moe.expert = 0;
+    moe.kind = plan::MemoryEntry::Kind::moe_expert;
+    full.set_entries({moe});
+    plan::MemoryTable::EnumerateOptions opts;
+    opts.gpu_layers = {8, 4};   // pure layer-group axis
+    opts.gpu_experts = {4, 2};  // pure expert axis; product is joint 2D
+    opts.base_rows = 256;
+    opts.align_rows = 16;
+    opts.max_rows = 512;  // {256, 512}
+    opts.orders = {plan::PrefillOrder::pass_by_pass, plan::PrefillOrder::layer_by_layer};
+    opts.paths = {plan::ColdExpertPath::gpu_reads_ram, plan::ColdExpertPath::cpu};
+    opts.kv_rows = {0, 1024};
+    flyx_seq_layout base_layout{8192, 2048, FLYX_KV_AUTO, 2, 0, 1024};
+    const auto reqs = full.enumerate_requests(opts, base_layout);
+    check(reqs.size() == 2 * 2 * 2 * 2 * 2 * 2, "enumeration covers 2D joint plus single-axis degradations");
+    for (const auto& r : reqs) {
+      check(r.rows_per_pass == 256 || r.rows_per_pass == 512, "enumerated widths stay on the legal grid");
+      check(r.kv_full_precision_rows == 0 || r.kv_full_precision_rows == 1024, "enumerated K/V switches quoted");
+    }
+    // Single-axis degradations appear as ordinary requests: layer-only and
+    // expert-only moves beside the joint move in the generated grid.
+    {
+      bool layer_only = false, expert_only = false, joint = false;
+      for (const auto& r : reqs) {
+        if (r.gpu_layers == 4 && r.gpu_experts_per_layer == 4) layer_only = true;
+        if (r.gpu_layers == 8 && r.gpu_experts_per_layer == 2) expert_only = true;
+        if (r.gpu_layers == 4 && r.gpu_experts_per_layer == 2) joint = true;
+      }
+      check(layer_only && expert_only && joint, "layer-group, expert, and joint 2D moves enumerated");
+    }
+    std::string reason;
+    auto need = full.enumerate(opts, base_layout, &reason);
+    check(need.has_value(), "full enumeration quotes");
+    if (need) {
+      check(need->epoch == full.epoch(), "enumerated snapshot carries the table epoch");
+      for (const auto& c : need->candidates) check(c.epoch == full.epoch(), "each enumerated quote carries epoch");
+      for (size_t i = 0; i < need->candidates.size(); ++i) {
+        for (size_t j = i + 1; j < need->candidates.size(); ++j)
+          check(need->candidates[i].candidate_id != need->candidates[j].candidate_id,
+                "enumerated candidate_ids are lossless and unique");
+      }
+      check(need->candidates[0].max_ctx == 8192, "enumerated quotes carry max_ctx");
+    }
+    // One L3 scope per call: fix layers and K/V for end-to-end ranking
+    // (experts, rows, order, and path vary inside the scope).
+    plan::MemoryTable::EnumerateOptions rank_opts;
+    rank_opts.gpu_layers = {8};
+    rank_opts.gpu_experts = {4, 2};
+    rank_opts.base_rows = 256;
+    rank_opts.align_rows = 16;
+    rank_opts.max_rows = 512;
+    rank_opts.orders = {plan::PrefillOrder::pass_by_pass, plan::PrefillOrder::layer_by_layer};
+    rank_opts.paths = {plan::ColdExpertPath::gpu_reads_ram, plan::ColdExpertPath::cpu};
+    rank_opts.kv_rows = {1024};
+    const auto rank_reqs = full.enumerate_requests(rank_opts, base_layout);
+    check(rank_reqs.size() == 1 * 2 * 2 * 2 * 2 * 1, "single-scope enumeration keeps layers and K/V fixed");
+    auto rank_need = full.enumerate(rank_opts, base_layout, &reason);
+    check(rank_need.has_value(), "single-scope enumeration quotes");
+    if (rank_need) {
+      for (auto& c : rank_need->candidates) {
+        c.download_bytes = 0;
+        c.upload_bytes = 0;
+      }
+      plan::StartupMeasurements m;
+      m.link.bytes_per_ms = 3000.0;
+      m.link.shrink.bytes_per_ms = 3000.0;
+      m.link.grow.bytes_per_ms = 3000.0;
+      for (const auto& c : rank_need->candidates) {
+        plan::StartupMeasurements::Quote wq;
+        wq.rows = c.rows_per_pass;
+        wq.ms = 10.0;
+        wq.kind = plan::StartupMeasurements::Kind::wall_end_to_end;
+        wq.scope = m.scope;
+        wq.candidate_id = c.candidate_id;
+        wq.pass_pos = 0;
+        m.quotes.push_back(wq);
+      }
+      plan::CandidateWorkload w;
+      w.ctx = 8192;
+      w.prompt_rows = 0;
+      w.decode_tokens = 0;
+      plan::ChosenCandidate cur;
+      auto ranked = plan::rank_candidates(*rank_need, m, w, cur, nullptr, nullptr);
+      check(!ranked.empty(), "enumerated MemoryNeeded ranks end to end in L3");
+      // Epoch invalidation and clean on-demand re-quote.
+      const uint64_t stale = rank_need->epoch;
+      full.bump_epoch();
+      check(!full.is_current(stale), "bump invalidates prior quotes");
+      check(full.is_current(full.epoch()), "current epoch matches");
+      check(full.requote_if_stale(full.epoch(), rank_reqs.front(), nullptr) == std::nullopt,
+            "current quote needs no re-quote");
+      std::string re_reason;
+      auto refreshed = full.requote_if_stale(stale, rank_reqs.front(), &re_reason);
+      check(refreshed.has_value() && refreshed->epoch == full.epoch(),
+            "stale quote refreshes at the new epoch");
+      if (refreshed) check(refreshed->candidates[0].epoch == full.epoch(), "refreshed candidate carries new epoch");
+      // A stale batch re-quotes too.
+      auto refreshed_many = full.requote_many_if_stale(stale, rank_reqs, &re_reason);
+      check(refreshed_many.has_value() && refreshed_many->epoch == full.epoch(),
+            "stale batch refreshes at the new epoch");
+    }
+    // Interim stays compiling for Stage 3's swap.
+    {
+      plan::InterimMemoryTable interim(canned_backend());
+      check(interim.epoch() == 0, "interim still starts at epoch 0");
+    }
+  }
+
   return flyx::test::finish("memory_table_test");
 }
