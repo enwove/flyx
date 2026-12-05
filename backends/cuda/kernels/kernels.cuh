@@ -522,6 +522,11 @@ bool gemm_tuning_compiled_for(int tuning, int cc);
 // Whether kernels launch as programmatic dependents on the GPU of this table unless the options say.
 bool gemm_tuning_pdl(int tuning);
 int gemm_tuning_expert_prefill(int tuning);
+// Automatic prefill passes wider than the engine's own for a model of MXFP4 pass experts (mxfp4_pass_model) on the
+// GPU of this table (its wide_prefill rules, inherited as a family): the rule an expert's rows of such a pass fall in
+// (rows * top_k / n_experts on average), its passes' rows and the device memory the weights must leave for them, in
+// bytes.  false: none.
+bool gemm_tuning_wide_prefill(int tuning, int top_k, int n_experts, int* rows, uint64_t* free_bytes);
 // The table a device runs unless the options name one or none (option tuning=table; the engine and cuda_bench alike):
 // the device's own (gemm_tuning_for, by its name, else by its compute capability device_cc), where the loaded code
 // (compute capability code_cc, compiled_arch) has its kernels; else the loaded code's architecture's table, where it

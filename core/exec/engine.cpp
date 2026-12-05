@@ -875,6 +875,14 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
   workspace_at_.clear();
   int chunk = opt_.prefill_chunk > 0 ? opt_.prefill_chunk : cost_rows_ > 0 ? cost_rows_ : auto_prefill_chunk();
   if (prefill_cap_ > 0) chunk = std::min(chunk, prefill_cap_);
+  // Where the backend names wider passes, what they were held against (its tuning table's memory)
+  if (opt_.verbose && opt_.prefill_chunk <= 0 && cost_rows_ <= 0 && wide_prefill_.rows > 0) {
+    flyx_memory_info info{};
+    if (api_->memory && api_->memory(bm_, &info) == 0 && info.total)
+      log::info("flyx: automatic prefill passes of %d rows, %.2f GB left after the weights (the backend's %d rows "
+                "from %.2f GB)",
+                chunk, double(info.free) / 1e9, wide_prefill_.rows, double(wide_prefill_.free) / 1e9);
+  }
   prefill_chunk_ = std::max(prefill_align_, chunk / prefill_align_ * prefill_align_);
 
   // Lookup rounds are speculation too: none when the caller asks for plain decoding.
@@ -1052,72 +1060,25 @@ bool Engine::lower_and_time(std::string* err) {
   }
 }
 
-namespace {
-
-// An MoE block whose experts (gate|up, or gate apart, and down) are MXFP4 weights of desc (an index past the table or
-// without a view: not).
-bool mxfp4_moe(const flyx_model_desc& desc, const flyx_block& b) {
-  auto mxfp4 = [&](int32_t w) {
-    return w >= 0 && w < desc.n_weights && desc.weights[w].t && desc.weights[w].t->dtype == FLYX_DT_GGML_MXFP4;
-  };
-  return b.kind == FLYX_BLOCK_MOE && mxfp4(b.moe.gate_up >= 0 ? b.moe.gate_up : b.moe.gate) && mxfp4(b.moe.down);
-}
-
-}  // namespace
-
-bool mxfp4_experts(const flyx_model_desc& desc) {
-  for (int i = 0; i < desc.n_blocks; ++i)
-    if (mxfp4_moe(desc, desc.blocks[i])) return true;
-  return false;
-}
-
 // Passes of 4096 rows where the weights leave the device 16 GB or more, 2048 from 8 GB, else 1024: the K/V and the
 // passes' buffers (about 1.5 GB for the 27B at 4096 rows) still fit beside them, and a prompt's rows take fewer
 // passes, each reading every weight once and each a prefix checkpoint for the server.  An RTX PRO 6000 (96 GB),
-// QUASAR's NVFP4 27B through the server: a 3.6K-token prompt 295 ms with 4096 against 350-390 with 1024.  A model
-// with a sparse MoE block of MXFP4 experts takes 8192 from 48 GB: gpt-oss-20b on the RTX PRO 6000, a 16K-token
-// prompt, q8 544 ms with 8192 against 561 with 4096, bf16 577 against 593, mxfp8 430 against 442.  Other models keep
-// 4096 there, where 8192 gains little or loses: Qwen3.8-27B UD-IQ3_XXS and QUASAR's NVFP4 27B, prompts of 15K and 62K
-// tokens with 8192 against 4096, +2.7%/+1.3% and +2.8%/+1.3% on an A100 80GB, -1.4%/-1.0% and +1.2%/+1.1% on an H100
-// 80GB; on the RTX PRO 6000 prompts of 6K to 24K tokens up to 0.3% (the 27B) and 1.5% (QUASAR) longer, past
-// 32K faster (64K: -1.2% and -2.0%).  A model whose MXFP4 experts get fewer than 256 rows of a 4096-row pass on
-// average (4096 top_k / n_experts) takes 8192 from 24 GB: the MXFP4 expert pass kernels are short of rows at 4096, and
-// its passes' buffers double (the shared ones, and a sliding-window layer's ring in each session).  gpt-oss-120b (128
-// experts, 4 a token: 128 rows) on an RTX PRO 6000 (driver 620.70.06), where its weights leave 30 to 38 GB, one prompt
-// of 16K/64K/128K tokens each (no prefix cache, the mean of two): bf16 681/4093/11947 ms with 8192 against
-// 841/4669/13065 with 4096, q8 691/4093/11863 against 738/4264/12195, mxfp8 527/3452/10604 against 600/3707/11086,
-// mxfp8/q8 525/3440/10572 against 600/3694/11044; its passes' buffers 2.15 GB against 1.07 (bf16 inputs: 2.21 against
-// 1.10), a session's 5.22 GB against 5.07 at 131072 tokens.  At 24 to 48 GB other models gain nothing or lose:
-// gpt-oss-20b (MXFP4 experts at 512 rows) on an L40S, 34 GB left, 16K/64K q8 718/4798 ms against 728/4782, bf16
-// 715/4776 against 727/4776; Qwen3.8-27B BF16, 30 GB left, on an A100 7858/44271 against 6901/41410, on an H100
-// 4196/22828 against 4138/22651; Qwen3.8-Flash-Next (GGML experts at 80 rows: its passes bound elsewhere) on an
-// RTX PRO 6000, 4K/16K/64K 7710/44674/275226 ms against 7729/44771/276610, its buffers 3.91 GB against 1.96.  On a
-// Hopper GPU (sm_90) such a model takes 8192 from 16 GB: gpt-oss-120b on an H100 80 GB, its weights leaving 17.75 GB,
-// 16K/64K/128K q8 984/5420/15044 ms with 8192 against 1100/5869/15897 with 4096, bf16 773/4696/13643 against
-// 884/5052/14330, its passes' buffers 2.15 GB against 1.07 (bf16 inputs: 2.21 against 1.10).  The same bits at any pass
-// length (numerics.md: K).
-int auto_max_prefill_rows(const flyx_model_desc& desc) {
-  return mxfp4_experts(desc) ? kAutoMaxMxfp4PrefillRows : kAutoMaxPrefillRows;
-}
+// QUASAR's NVFP4 27B through the server: a 3.6K-token prompt 350-390 -> 295 ms.  Wider ones only where the backend
+// names them for the model and device, with the room the weights must leave for them (WidePrefill: what its kernels
+// were measured to gain from).  The same bits at any pass length (numerics.md: K).
+int auto_max_prefill_rows(const WidePrefill& wide) { return std::max(kAutoMaxPrefillRows, wide.rows); }
 
-int prefill_chunk_for(uint64_t free_bytes, const flyx_model_desc& desc, int sm_major, int max_rows) {
-  bool few_rows = false;  // an MoE block's MXFP4 experts under 256 rows a 4096-row pass on average
-  for (int i = 0; i < desc.n_blocks; ++i)
-    if (const flyx_block& b = desc.blocks[i]; mxfp4_moe(desc, b))
-      few_rows = few_rows || int64_t(4096) * b.moe.top_k < int64_t(256) * b.moe.n_experts;
-  const int most = auto_max_prefill_rows(desc);
+int prefill_chunk_for(uint64_t free_bytes, const WidePrefill& wide, int max_rows) {
+  const int most = auto_max_prefill_rows(wide);
   const int cap = max_rows > 0 ? std::min(most, max_rows) : most;
   const double free_gb = double(free_bytes) / 1e9;
-  const double few_rows_gb = sm_major == 9 ? 16 : 24;
-  const int rows = free_gb >= 48 || (few_rows && free_gb >= few_rows_gb) ? most
-                   : free_gb >= 16                                       ? kAutoMaxPrefillRows
-                   : free_gb >= 8                                        ? 2048
-                                                                         : 1024;
+  int rows = free_gb >= 16 ? kAutoMaxPrefillRows : free_gb >= 8 ? 2048 : 1024;
+  if (wide.rows > rows && free_bytes >= wide.free) rows = wide.rows;
   return std::min(rows, cap);
 }
 
 int Engine::max_auto_prefill_rows() const {
-  const int most = auto_max_prefill_rows(model_->desc());
+  const int most = auto_max_prefill_rows(wide_prefill_);
   return device_.max_prefill_rows > 0 ? std::min(most, int(device_.max_prefill_rows)) : most;
 }
 
@@ -1125,7 +1086,7 @@ int Engine::auto_prefill_chunk() const {
   const int cap = max_auto_prefill_rows();
   flyx_memory_info info{};
   if (!api_->memory || api_->memory(bm_, &info) != 0 || info.total == 0) return std::min(1024, cap);
-  return prefill_chunk_for(info.free, model_->desc(), device_.sm_major, cap);
+  return prefill_chunk_for(info.free, wide_prefill_, cap);
 }
 
 // Spend only the room left after placing the experts, K/V and `keep_sessions` full-context sessions, on passes of at
@@ -1803,6 +1764,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   strata_spent_ms_ = 0;  // one probe budget for the whole load, its retries and reopens included
   load_adjustments_.clear();
   unmerged_chunk_ = prefill_cap_ = 0;
+  wide_prefill_ = {};
   qsa_auto_rounded_sink_ = 0;
   layer_major_widened_ = false;
   workspace_at_.clear();
@@ -2293,6 +2255,16 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     const bool kv_by_room = opt_.kv == FLYX_KV_DEFAULT && target.kv_fp8_by_default();
     if (opt_.kv == FLYX_KV_DEFAULT)
       opt_.kv = roomy() || !target.kv_fp8_by_default() ? FLYX_KV_16 : FLYX_KV_FP8;
+    // The backend's wider automatic prefill passes for the target on this device (its estimate's wide_prefill_rows and
+    // wide_prefill_free), from here on the load's: the target alone's, so plain decoding and every drafter's load
+    // take one rule.
+    if (api_->estimate_load) {
+      const flyx_open_options oo = make_open_options(target);
+      flyx_load_estimate est{};
+      if (api_->estimate_load(&target.desc(), &oo, device_.mem_free, device_.mem_total, &est) == 0 &&
+          est.wide_prefill_rows > 0)
+        wide_prefill_ = {int(est.wide_prefill_rows), est.wide_prefill_free};
+    }
     const auto qsa_host = interfaces::backend_opt_get(clean_backend_opts, "qsa_host");
     const auto qsa_store = interfaces::backend_opt_get(clean_backend_opts, "qsa_host_store");
     const int sink = first_qsa_sink(target.desc());
@@ -2506,8 +2478,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           t.target_kv_bytes_per_position > 0) {
         const int max_rows = max_auto_prefill_rows();
         const int min_pf = std::min(kElasticMinPrefill, max_rows);
-        const int t_wide = prefill_chunk_for(device_.mem_free - std::min(device_.mem_free, t.weights_bytes),
-                                             target.desc(), device_.sm_major, max_rows);
+        const int t_wide =
+            prefill_chunk_for(device_.mem_free - std::min(device_.mem_free, t.weights_bytes), wide_prefill_, max_rows);
         if (min_pf < std::min(t_wide, joint_ctx)) {
           auto target_rt = [&](int rows) -> uint64_t {
             const int64_t sess =
@@ -2595,7 +2567,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     if (opt_.prefill_chunk > 0) return opt_.prefill_chunk;
     const int max_rows = max_auto_prefill_rows();
     return drafter_named && !target_resident_auto
-               ? prefill_chunk_for(free - std::min(free, e.weights_bytes), model_->desc(), device_.sm_major, max_rows)
+               ? prefill_chunk_for(free - std::min(free, e.weights_bytes), wide_prefill_, max_rows)
                : std::min(kElasticMinPrefill, max_rows);
   };
   // What a session takes past the estimate's, measured on an open of this load (the round graphs' room, which only
@@ -4149,11 +4121,11 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           // and 2,048 positions on the GPU, by a few MB of free memory).  Not where cold experts run on the CPU (no
           // price: their passes' cost is not link bytes), nor on a split the caller gave.  A cut priced for resident
           // weights (resident_auto) aims at kAutoMaxPrefillRows at most, the most its restore takes where the open
-          // widens (wide_prefill: widened passes stop there for every model), whatever the automatic passes' rows (a
-          // model of MXFP4 experts' 8192): its target, its compute probe and its message stop there.
+          // widens (wide_prefill: widened passes stop there for every model), whatever the automatic passes' rows (the
+          // backend's wider ones: WidePrefill): its target, its compute probe and its message stop there.
           const int least = fit_rows(est, free_vram),
-                    wide = prefill_chunk_for(free_vram - std::min(free_vram, est.weights_bytes), model_->desc(),
-                                             device_.sm_major, max_auto_prefill_rows());
+                    wide = prefill_chunk_for(free_vram - std::min(free_vram, est.weights_bytes), wide_prefill_,
+                                             max_auto_prefill_rows());
           const bool link_prices_experts = est.cold_path != plan::kCpuPath && !est.cpu_experts;
           const bool fit_off_gpu =
               link_prices_experts &&
@@ -5667,9 +5639,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         session_limit > 0 ? session_limit : fully_resident ? kDefaultSessions : kOffloadDefaultSessions;
     const int max_auto = max_auto_prefill_rows();
     // Widened passes stop at kAutoMaxPrefillRows for every model, and so do the ones a cut priced for resident weights
-    // restores (priced_cut: its target is no wider, fit_before_open): a model of MXFP4 experts takes 8192 rows from the
-    // automatic size alone, where the room the weights leave asks for it (prefill_chunk_for: gpt-oss-20b gained nothing
-    // from 8192 at 34 GB).
+    // restores (priced_cut: its target is no wider, fit_before_open): the backend's wider passes come from the
+    // automatic size alone, where the room the weights leave is what the backend names for them (prefill_chunk_for).
     if (ok && (wide_prefill || restore) && (asked_ctx == opt_.max_ctx || priced_cut) &&
         prefill_chunk_ < std::min(opt_.max_ctx, max_auto)) {
       if (!widen_prefill(attempt_tiers, keep_sessions, retry_wide_rows,

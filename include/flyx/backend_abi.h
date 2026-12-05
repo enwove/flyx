@@ -62,7 +62,8 @@ extern "C" {
  *         act_limit, gate and up apart and stacked at load, gate_b / up_b / down_b and router_logit_b (gpt-oss).
  * ABI 87: flyx_activations named as PREFILL/DECODE (FLYX_ACT_NVFP4_BF16), and FLYX_ACT_BF16, FLYX_ACT_MXFP8 and
  *         FLYX_ACT_MXFP8_Q8 for MXFP4 weights (--activations).
- * ABI 88: optional flyx_backend_api::warm_prefill_rows (the passes of the load's prefill warm-up). */
+ * ABI 88: flyx_load_estimate::wide_prefill_rows / wide_prefill_free and optional
+ *         flyx_backend_api::warm_prefill_rows. */
 #define FLYX_BACKEND_ABI_VERSION 88u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
@@ -1097,7 +1098,7 @@ typedef struct {
    * beside the allocator's floor. The planner clamps any smaller --vram-reserve to this value for the initial fit. */
   uint64_t reserve_floor;
   /* Maximum rows a FLYX_PHASE_PREFILL program accepts in lower() (ABI 66; 0 = unlimited).  Filled by probe().
-   * Core clamps automatic and widened prefill pass widths to min(auto_max_prefill_rows, max_prefill_rows) when > 0. */
+   * Core clamps automatic and widened prefill pass widths to it when > 0. */
   int32_t max_prefill_rows;
   /* The card as a model repository's flyx-tiers.json names the cards it was measured on (ABI 78): whether a display
    * is active on it (1), none is (0) or that is unknown (-1), and its whole memory as nvidia-smi's memory.total says
@@ -1380,6 +1381,12 @@ typedef struct {
   int32_t qsa_tile_rows;
   /* K/V's mapping granularity in bytes (0: unknown), in the former zeroed qsa_tile_pad field. */
   uint32_t kv_mapping_granularity;
+  /* ABI 88: prefill passes of an automatic size wider than the engine's own rule gives (core/exec/engine.h:
+   * prefill_chunk_for) that this backend's kernels run faster on this model and device under these options:
+   * wide_prefill_rows rows, where the weights leave the device wide_prefill_free bytes or more (rows 0: none; CUDA:
+   * the GPU's tuning table, backends/cuda/variants).  The same bits at any pass length (numerics.md: K). */
+  int32_t wide_prefill_rows, wide_prefill_pad;
+  uint64_t wide_prefill_free;
 } flyx_load_estimate;
 
 /* ABI 62: what a residency change moved (set_expert_residency): the bytes copied between device and host memory, the

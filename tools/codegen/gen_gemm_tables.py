@@ -78,6 +78,15 @@ original tiles are the one configuration every block type compiles, the others
 are compiled for MOE_DP4A_TYPES alone, so only the rules naming those types may
 pick another.  Every one gives the same bits.
 
+Prefill passes of an automatic size wider than the engine's own
+(``wide_prefill``, flyx_load_estimate::wide_prefill_rows): for a model whose
+MoE layers' experts take the MXFP4 expert pass kernels (backend.h:
+mxfp4_pass_model), passes of ``rows`` rows where an expert gets ``expert_rows``
+= [lo, hi] rows of such a pass on average (rows * top_k / n_experts), from
+``free_gb`` GB (10^9 bytes) of device memory the weights leave: a point
+measured on the GPU, the rules' ranges apart.  The defaults have none.  Any
+pass length gives the same bits.
+
 Output: X-macros listing the configurations (template instances), the sku
 list with parents and the families each table has, and the rules.
 """
@@ -111,7 +120,8 @@ GGML_TYPES = ("Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "Q2_K", "Q3_K", "Q4_K", "Q
 # The families of rules: bit i of a sku's `families` is FAMILIES[i]; the keys each takes in [defaults] or [rules].
 FAMILIES = {"bf16": ("bf16",), "nvfp4": ("nvfp4_k128", "nvfp4_k64"), "blocks": ("blocks",),
             "blocks_q8": ("blocks_q8",), "blocks_q8_runs": ("blocks_q8_runs",), "blocks_round": ("blocks_round",),
-            "bf16_rows": ("bf16_rows",), "bf16_draft": ("bf16_draft",), "moe_gate_up": ("moe_gate_up",)}
+            "bf16_rows": ("bf16_rows",), "bf16_draft": ("bf16_draft",), "moe_gate_up": ("moe_gate_up",),
+            "wide_prefill": ("wide_prefill",)}
 # MoE layers' packed expert dp4a GEMMs (moe_dp4a): output columns a warp, units a lane has in flight.
 MOE_KEYS = ("columns", "units")
 MOE_ORIGINAL = (0, 0)  # the original tiles, which every block type compiles
@@ -128,6 +138,8 @@ DRAFT_KEYS = ("nt", "unroll")  # a bf16_draft rule's: its chunks are K's, its pa
 DRAFT_LONG_K = 4096
 DRAFT_CHUNKS = (8, 16)  # below DRAFT_LONG_K, from it
 INF = 2**31 - 1
+WIDE_PREFILL_KEYS = ("expert_rows", "rows", "free_gb")
+MAX_PREFILL_ROWS = 16384  # a pass's rows at most (the CUDA backend's kMaxPrefillRows)
 
 
 def draft_chunks(k: int) -> int:
@@ -413,6 +425,27 @@ def moe_rules(rules, where, c: Compiled):
     return out
 
 
+def wide_prefill_rules(rules, where):
+    """Prefill passes of an automatic size wider than the engine's own, for a model of MXFP4 pass experts: (lo, hi,
+    rows, free bytes), the passes' rows where an expert gets lo..hi rows of such a pass on average (rows * top_k /
+    n_experts) and the weights leave the device free bytes or more; ranges apart, so a model takes one rule at most."""
+    out = []
+    for r in rules:
+        if not isinstance(r, dict) or set(r) != set(WIDE_PREFILL_KEYS):
+            raise SystemExit(f"{where}: a wide_prefill rule names expert_rows, rows and free_gb: {r}")
+        span, rows, free = r["expert_rows"], r["rows"], r["free_gb"]
+        if (not isinstance(span, list) or len(span) != 2 or any(type(v) is not int for v in span)
+                or not 1 <= span[0] <= span[1] or type(rows) is not int or not 256 <= rows <= MAX_PREFILL_ROWS
+                or rows % 256 or isinstance(free, bool) or not isinstance(free, (int, float)) or not 0 < free < 1e6):
+            raise SystemExit(f"{where}: a wide_prefill rule takes expert_rows [lo, hi] (1 <= lo <= hi), rows a "
+                             f"multiple of 256 up to {MAX_PREFILL_ROWS} and free_gb above 0: {r}")
+        lo, hi = span
+        if any(lo <= h and l <= hi for l, h, _, _ in out):
+            raise SystemExit(f"{where}: the wide_prefill rules' expert_rows overlap: {r}")
+        out.append((lo, hi, rows, int(round(free * 1e9))))
+    return out
+
+
 def family_rules(d: dict, where: str, c: Compiled, every: bool, default_rounds=None) -> dict:
     """The families of rules in `d` (candidates.toml's [defaults]: every one; a table's [rules]: any), checked."""
     known = {k for keys in FAMILIES.values() for k in keys}
@@ -439,6 +472,8 @@ def family_rules(d: dict, where: str, c: Compiled, every: bool, default_rounds=N
             out[family] = mt_rules(d[family], where, c, family)
         elif family == "moe_gate_up":
             out[family] = moe_rules(d["moe_gate_up"], where, c)
+        elif family == "wide_prefill":
+            out[family] = wide_prefill_rules(d["wide_prefill"], where)
         else:
             out[family] = round_rules(d["blocks_round"], where, c, default_rounds)
     return out
@@ -821,6 +856,18 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
         out += ([f"    {{{sku}, FLYX_DT_GGML_{t}, {lo}, {hi}, {cfg}}}," for t in types]
                 or [f"    {{{sku}, -1, {lo}, {hi}, {cfg}}},"])
     out.append("};")
+    wide = rows_of("wide_prefill")
+    out.append("// Prefill passes of an automatic size wider than the engine's own for a model of MXFP4 pass experts:")
+    out.append("// an expert getting lo..hi rows of a pass of `rows` rows on average (rows * top_k / n_experts),")
+    out.append("// passes of `rows` rows where the weights leave the device `free` bytes or more (wide_prefill; no")
+    out.append("// two of a sku overlap).")
+    out.append("struct WidePrefillRule { int sku, lo, hi, rows; unsigned long long free; };")
+    out.append("inline constexpr WidePrefillRule kWidePrefill[] = {")
+    out += [f"    {{{sku}, {lo}, {hi}, {rows}, {free}ull}}," for sku, (lo, hi, rows, free) in wide]
+    if not wide:
+        out.append("    {-2, 0, 0, 0, 0ull},")
+    out.append("};")
+    out.append(f"inline constexpr int kWidePrefillCount = {len(wide)};")
     if sku_archs is None:
         sku_archs = [0] * len(skus)
     reach = compute_reachability(c, skus, sku_archs, rules, families)

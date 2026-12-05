@@ -527,3 +527,15 @@ blocks = [
 moe_gate_up = [
   { columns = 0, units = 0 },
 ]
+# Prefill passes of an automatic size wider than the engine's own (4,096 rows), for a model whose every MoE layer's
+# experts take the MXFP4 expert pass kernels (gpt-oss's: MXFP4 with the clamped SwiGLU): none here.  A GPU whose
+# table names them measured them faster, from the device memory its rule names (free_gb: the least memory left that
+# measured so).  Where they measured no faster the engine's rule stands: gpt-oss-20b on an L40S, 34 GB left, 8192
+# rows against 4096 at 16K/64K tokens q8 718/4798 ms against 728/4782, bf16 715/4776 against 727/4776; and for every
+# other model, of which none takes such passes: Qwen3.8-27B UD-IQ3_XXS and QUASAR's NVFP4 27B, prompts of 15K and 62K
+# tokens, +2.7%/+1.3% and +2.8%/+1.3% on an A100 80GB, -1.4%/-1.0% and +1.2%/+1.1% on an H100 80GB, on an RTX PRO
+# 6000 prompts of 6K to 24K tokens up to 0.3% (the 27B) and 1.5% (QUASAR) longer, past 32K faster (64K: -1.2% and
+# -2.0%); Qwen3.8-27B BF16 with 30 GB left, 16K/64K, an A100 7858/44271 against 6901/41410, an H100 4196/22828
+# against 4138/22651; Qwen3.8-Flash-Next UD-Q3_K_XL (GGML experts, 80 rows an expert a 4096-row pass) on an RTX PRO
+# 6000, 4K/16K/64K 7710/44674/275226 against 7729/44771/276610, its passes' buffers 3.91 GB against 1.96.
+wide_prefill = []

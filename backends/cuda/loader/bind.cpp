@@ -2724,6 +2724,13 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
   if (desc->n_weights < 0 || (desc->n_weights && !desc->weights) || desc->n_blocks < 0 ||
       (desc->n_blocks && !desc->blocks))
     return fail("invalid model tables");
+  // The automatic prefill passes wider than the engine's own that this GPU's table names for the model (ABI 88).
+  int32_t wide_rows = 0;
+  uint64_t wide_free = 0;
+  if (wide_prefill_for(*desc, bo, &wide_rows, &wide_free)) {
+    out->wide_prefill_rows = wide_rows;
+    out->wide_prefill_free = wide_free;
+  }
   const int nw = desc->n_weights;
   std::vector<char> is_vis, is_drafter(size_t(nw), 0), is_dv_w(size_t(nw), 0), is_host_embed(size_t(nw), 0);
   std::vector<std::optional<DraftQuant>> linear_quant(static_cast<size_t>(nw));

@@ -408,6 +408,13 @@ bool resolve_options(const char* text, BackendOptions* o, std::string* err, EnvL
 // of another activation (SwiGLU, SiTU), gate and up run apart, experts of other types or decoded at load take the
 // GGML blocks' expert kernels, as every MoE layer of a model with one such layer does (RowNeeds::moe_mxfp4).
 bool mxfp4_pass_moe(const flyx_model_desc& desc, const flyx_moe_block& f, bool packed_blocks);
+// Whether every MoE block of `desc` is one, and there is one: bind's RowNeeds::moe_mxfp4 for the description.
+bool mxfp4_pass_model(const flyx_model_desc& desc, bool packed_blocks);
+// The automatic prefill passes wider than the engine's own that the options' tuning table names for the model
+// (flyx_load_estimate::wide_prefill_rows and wide_prefill_free, ABI 88): only for a model of MXFP4 pass experts
+// (mxfp4_pass_model) whose MoE blocks are of one shape, by the rows an expert gets (gemm_tuning_wide_prefill); false:
+// none, the engine's own rule.
+bool wide_prefill_for(const flyx_model_desc& desc, const BackendOptions& o, int32_t* rows, uint64_t* free_bytes);
 // The weights that take bf16 or MXFP8 inputs (FLYX_ACT_BF16, FLYX_ACT_MXFP8, _MXFP8_Q8): the experts of MXFP4 pass
 // experts' MoE blocks alone (mxfp4_pass_moe: kept packed), which the bf16 tensor-core kernels (moe_mxfp4_bf16.cu) and
 // the block-scaled ones (moe_mxfp4_mxfp8.cu, sm_120) take; refused here otherwise rather than computed another way.

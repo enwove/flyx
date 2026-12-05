@@ -198,6 +198,20 @@ size_t gemm_tuning_nvfp4_planes_at(int tuning) {
   return tuning >= 0 && tuning < tables::kSkuCount ? size_t(tables::kSkus[tuning].nvfp4_planes_kib) << 10 : 0;
 }
 
+bool gemm_tuning_wide_prefill(int tuning, int top_k, int n_experts, int* rows, uint64_t* free_bytes) {
+  if (top_k < 1 || n_experts < 1) return false;
+  const int s = tables::rules_sku(tuning, tables::kFamilyWidePrefill);
+  for (int i = 0; i < tables::kWidePrefillCount; ++i) {
+    const tables::WidePrefillRule& r = tables::kWidePrefill[i];
+    const int64_t pairs = int64_t(r.rows) * top_k;  // an expert's rows of such a pass, n_experts times
+    if (r.sku != s || pairs < int64_t(r.lo) * n_experts || pairs > int64_t(r.hi) * n_experts) continue;
+    *rows = r.rows;
+    *free_bytes = uint64_t(r.free);
+    return true;
+  }
+  return false;
+}
+
 int gemm_tuning_auto(const char* device_name, int device_cc, int code_cc, int* arch_cc,
                      bool (*compiled)(int tuning, int cc)) {
   if (!compiled) compiled = gemm_tuning_compiled_for;

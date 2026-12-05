@@ -62,8 +62,9 @@ typedef struct {
                                rounds, the model decodes as without it (plain decoding and lookup rounds) and says
                                why; named here ("dv"), the load fails instead */
   int32_t width;            /* drafts per round; 0 = choose each round (default) */
-  int32_t prefill_chunk;    /* prompt rows per prefill pass; 0 = by the device memory the weights leave and the
-                               model's sparse MoE blocks of MXFP4 experts (1024 to 8192) */
+  int32_t prefill_chunk;    /* prompt rows per prefill pass; 0 = by the device memory the weights leave (1024 to
+                               4096), wider where the backend names wider passes for the model and device (gpt-oss
+                               on an RTX PRO 6000 or H100: 8192) */
   int32_t kv;               /* the K/V cache: FLYX_KV_DEFAULT (0: binary16 where 32 GB of GPU memory are left after
                                the weights or on Llama, Qwen4Exp and gpt-oss models, else FP8), FLYX_KV_FP8 (e4m3, a
                                scale per position and head: half the memory) or FLYX_KV_16 (binary16, llama.cpp's) */

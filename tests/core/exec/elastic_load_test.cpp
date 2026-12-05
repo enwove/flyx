@@ -263,6 +263,9 @@ struct ScopedFakeClock {
 };
 std::vector<int> g_pass_rows;  // the rows of every prefill pass since the last clear
 std::vector<int> g_unsampled_passes;  // ... of those with no token chosen (the warm-up's: spec::warm_prefill)
+// The backend's wider automatic prefill passes, as hook_estimate_load reports them (ABI 88: rows 0, none).
+int32_t g_wide_rows = 0;
+uint64_t g_wide_free = 0;
 // The estimate sizes the runtime (ABI 63) as the device here takes it: a session g_session_bytes, a prefill pass
 // g_ws_per_row bytes a row.  False: it leaves them to min_runtime_bytes.
 bool g_est_runtime = false;
@@ -512,6 +515,8 @@ int hook_estimate_load(const flyx_model_desc* desc, const flyx_open_options* opt
   }
   out->comfort_margin_bytes = total_vram > 0 ? (1536ull << 20) : 0;
   if (g_est_ple_placement) out->ple_placement = g_est_ple_placement;
+  out->wide_prefill_rows = g_wide_rows;
+  out->wide_prefill_free = g_wide_free;
   return 0;
 }
 
@@ -1214,6 +1219,8 @@ void reset_hooks() {
   g_prefill_module_bytes = 0;
   g_prefill_module_charged = false;
   g_unsampled_passes.clear();
+  g_wide_rows = 0;
+  g_wide_free = 0;
   g_size_max_rows = g_prefill_rows = g_align = 0;
   g_custom_memory = false;
   g_mem_weights = 0;
@@ -8058,6 +8065,64 @@ void test_prefill_warm_up(const std::string& model, flyx_backend_api& delegated)
   check(direct("warm_prefill=128:384", false).empty(), "cpu_ref's option with warm_prefill off: no warm-up");
 }
 
+// The backend's wider automatic prefill passes (the estimate's wide_prefill_rows and wide_prefill_free, ABI 88) are
+// read from the text target's estimate alone, so a drafter's load takes plain decoding's rule (Gate 4): a backend
+// naming 8192 rows from 48 GB for the model without its drafter (as CUDA names none for a model with a drafter's MoE
+// layer its MXFP4 pass kernels do not take) gives plain decoding and MTP 8192-row passes where the weights leave 64 GB
+// (64.4 GB beside plain decoding, 64.1 beside MTP), and 4096 where its rule asks for more than they leave; one naming
+// them for the model with its drafter alone gives both 4096.
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__)
+__attribute__((noinline))
+#endif
+void test_wide_prefill_target(const std::string& model, flyx_backend_api& delegated) {
+  const auto saved = delegated.estimate_load;
+  static bool rule_with_drafter = false;  // the rule on the descriptions with a drafter alone, else on the others
+  delegated.estimate_load = [](const flyx_model_desc* d, const flyx_open_options* o, uint64_t free, uint64_t total,
+                               flyx_load_estimate* out) {
+    const int rc = hook_estimate_load(d, o, free, total, out);
+    const bool drafter =
+        has_block(d, FLYX_BLOCK_MTP) || has_block(d, FLYX_BLOCK_DFLASH2) || has_block(d, FLYX_BLOCK_DSPARK);
+    if (drafter != rule_with_drafter) out->wide_prefill_rows = 0, out->wide_prefill_free = 0;
+    return rc;
+  };
+  auto load = [&](const std::string& drafter, uint64_t rule_free) {
+    reset_hooks();
+    g_custom_memory = true;
+    g_total_vram = 96ull << 30;
+    g_target_bytes = g_mem_weights = 4ull << 30;
+    g_mem_mtp = g_mtp_bytes;
+    g_free_vram = 60ull << 30;  // left after the weights (MTP's take g_mem_mtp of it)
+    g_wide_rows = 8192;
+    g_wide_free = rule_free;
+    EngineOptions eo;
+    eo.backend = "test-host-kv";
+    eo.max_ctx = 16384;
+    eo.ctx_given = true;
+    eo.drafter = drafter;
+    eo.speculative = drafter != "none";
+    Engine e;
+    std::string err;
+    const bool loaded = e.load(model, eo, &err);
+    const std::string got = loaded ? std::string(e.drafter()) : std::string();
+    return std::tuple{loaded && got == drafter ? e.prefill_chunk() : 0, got + ": " + err};
+  };
+  auto both = [&](uint64_t rule_free, int want, const std::string& what) {
+    const auto [plain, plain_why] = load("none", rule_free);
+    const auto [mtp, mtp_why] = load("mtp", rule_free);
+    check(plain == want && mtp == want, what + " (plain decoding " + std::to_string(plain) + " rows, MTP " +
+                                            std::to_string(mtp) + "): " + plain_why + " / " + mtp_why);
+  };
+  rule_with_drafter = false;
+  both(48'000'000'000ull, 8192, "the backend's 8192 rows for the target alone: plain decoding's and MTP's passes");
+  both(70'000'000'000ull, 4096, "the backend's 8192 rows from more than the weights leave: 4096 for both");
+  rule_with_drafter = true;
+  both(48'000'000'000ull, 4096, "8192 rows named for the model with its drafter alone: 4096 for both");
+  rule_with_drafter = false;
+  delegated.estimate_load = saved;
+}
+
 #if defined(_MSC_VER)
 __declspec(noinline)
 #elif defined(__GNUC__)
@@ -8287,10 +8352,10 @@ void test_pr129_review_fixes(const std::string& model, flyx_backend_api& delegat
               std::to_string(loaded ? e.prefill_chunk() : -1) + "): " + err);
   }
 
-  // Item 2d: a model of MXFP4 experts (the tiny gpt-oss) whose 8192 automatic rows (49.4 GB left after its weights) leave
-  // too little beside them for its K/V (resident_auto): the cut aims at 4096 rows, the widest its restore takes
-  // (widen_prefill: kAutoMaxPrefillRows for every model), so its compute probe measures 256 to 4096 rows, nothing past
-  // them, and no message says 8192.
+  // Item 2d: a model whose backend names automatic passes of 8192 rows (the tiny gpt-oss; the estimate's
+  // wide_prefill_rows, from 48 GB: 49.4 GB left after its weights) that leave too little beside them for its K/V
+  // (resident_auto): the cut aims at 4096 rows, the widest its restore takes (widen_prefill: kAutoMaxPrefillRows for
+  // every model), so its compute probe measures 256 to 4096 rows, nothing past them, and no message says 8192.
   {
     const std::string saved_dir = os::getenv_str(env::kStrataProfileDir);
     const std::string dir = (std::filesystem::temp_directory_path() / "flyx-mxfp4-priced-cut").string();
@@ -8311,6 +8376,8 @@ void test_pr129_review_fixes(const std::string& model, flyx_backend_api& delegat
     g_link_rate_bytes_per_ms = 50e6;
     g_pass_ms = {{256, 10}, {512, 11}, {1024, 12}, {2048, 14}, {4096, 18}, {8192, 26}};
     g_pass_ms_mock = true;
+    g_wide_rows = 8192;
+    g_wide_free = 48'000'000'000ull;
     EngineOptions eo;
     eo.backend = "test-host-kv";
     eo.max_ctx = 16384;
@@ -8337,8 +8404,8 @@ void test_pr129_review_fixes(const std::string& model, flyx_backend_api& delegat
         names_8192 = a.from == "8192" || a.detail.find("8192") != std::string::npos;
       }
     check(loaded && widest == 4096 && !names_8192 && e.prefill_chunk() <= 4096,
-          "MXFP4 experts under resident_auto: the cut aims at 4096 rows, probed up to them (widest pass " +
-              std::to_string(widest) + ", chunk " + std::to_string(loaded ? e.prefill_chunk() : -1) + ", " +
+          "a backend's 8192-row passes under resident_auto: the cut aims at 4096 rows, probed up to them (widest "
+          "pass " + std::to_string(widest) + ", chunk " + std::to_string(loaded ? e.prefill_chunk() : -1) + ", " +
               (said.empty() ? std::string("no prefill_chunk adjustment") : said) + "): " + err);
   }
 
@@ -12438,6 +12505,7 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
     test_host_keep_engine_path(model);
     test_layer_major_tail(model, delegated);
     test_prefill_warm_up(model, delegated);
+    test_wide_prefill_target(model, delegated);
     test_pr129_review_fixes(model, delegated);
     // Verify Engine passes expected round_rows to open_options: 1 for plain and lookup-only, median+1 for adaptive
     // drafter, and width+1 for pinned drafter width.

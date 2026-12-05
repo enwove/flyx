@@ -205,8 +205,10 @@ std::string engine_flags_help(int ctx) {
           : "  --ctx N|max          context per session (default max: the model's own context, or the longest the\n"
             "                       GPU and host memory hold together when that does not fit)\n";
   return ctx_line +
-         "  --prefill-chunk N    prompt rows per prefill pass (default 1024 to 8192 by the GPU memory the weights leave\n"
-         "                       and their MoE experts; up to the backend's pass limit, which a longer one names at load)\n"
+         "  --prefill-chunk N    prompt rows per prefill pass (default 1024 to 4096 by the GPU memory the weights\n"
+         "                       leave, wider where the backend names wider passes for the model and GPU: gpt-oss\n"
+         "                       8192 on an RTX PRO 6000 or H100; more is faster, up to the backend's pass limit,\n"
+         "                       which a longer one names at load)\n"
          "  --kv fp8|16          the K/V cache: fp8 (e4m3, a scale per position and head: half the memory and\n"
          "                       attention reads) or 16 (binary16, llama.cpp's); default 16 where 32 GB of GPU\n"
          "                       memory are left after the weights or on Llama models such as MiniCPM5 (where fp8\n"

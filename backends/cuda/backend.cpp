@@ -1187,6 +1187,36 @@ bool mxfp4_pass_moe(const flyx_model_desc& desc, const flyx_moe_block& f, bool p
          (f.gate_up >= 0 ? mxfp4(f.gate_up) : mxfp4(f.gate) && mxfp4(f.up)) && mxfp4(f.down);
 }
 
+bool mxfp4_pass_model(const flyx_model_desc& desc, bool packed_blocks) {
+  bool any = false;
+  for (int i = 0; i < desc.n_blocks; ++i) {
+    if (desc.blocks[i].kind != FLYX_BLOCK_MOE) continue;
+    if (!mxfp4_pass_moe(desc, desc.blocks[i].moe, packed_blocks)) return false;
+    any = true;
+  }
+  return any;
+}
+
+bool wide_prefill_for(const flyx_model_desc& desc, const BackendOptions& o, int32_t* rows, uint64_t* free_bytes) {
+  *rows = 0;
+  *free_bytes = 0;
+  if (!mxfp4_pass_model(desc, o.packed_blocks)) return false;
+  int top_k = 0, experts = 0;  // the MoE blocks' one shape
+  for (int i = 0; i < desc.n_blocks; ++i) {
+    const flyx_block& b = desc.blocks[i];
+    if (b.kind != FLYX_BLOCK_MOE) continue;
+    if (top_k && (b.moe.top_k != top_k || b.moe.n_experts != experts)) return false;
+    top_k = b.moe.top_k;
+    experts = b.moe.n_experts;
+  }
+  int wide = 0;
+  uint64_t free = 0;
+  if (!gemm_tuning_wide_prefill(o.kernels.tuning, top_k, experts, &wide, &free)) return false;
+  *rows = wide;
+  *free_bytes = free;
+  return true;
+}
+
 bool mxfp4_inputs(const flyx_model_desc& desc, bool packed_blocks, std::string* err) {
   // The experts of the MoE blocks the MXFP4 expert pass kernels take (mxfp4_pass_moe, the packing apart: said below)
   std::vector<char> pass_experts(size_t(std::max(0, desc.n_weights)), 0);

@@ -316,6 +316,49 @@ if text and base:
                   ar[i][1][s] == (b[i][1][s] | (add_r2 if i >= 5 else 0)) for i in range(7)),
               "architecture-scoped MoE rules add reachability only on sm_120 (bucket 5) and any (bucket 6)",
               [(hex(row[0][s]), hex(row[1][s])) for row in ar])
+# Automatic prefill passes wider than the engine's own (wide_prefill): a GPU's rules by the rows an expert gets, in
+# bytes; a table that inherits takes them from its parent (rules_sku); the defaults have none.
+WIDE = """
+sku = "a"
+[rules]
+wide_prefill = [
+  { expert_rows = [256, 256], rows = 8192, free_gb = 24.69 },
+  { expert_rows = [1024, 1024], rows = 8192, free_gb = 17.75 },
+]
+"""
+text, err = generate({"a": WIDE, "b": INHERITS})
+check(text is not None, "a table with wide_prefill rules generates", err)
+if text and base:
+    wide_bit = 1 << list(gen.FAMILIES).index("wide_prefill")
+    check(entries(text, "kWidePrefill") ==
+          ["{0, 256, 256, 8192, 24690000000ull}", "{0, 1024, 1024, 8192, 17750000000ull}"],
+          "the GPU's wide_prefill rules: expert rows, the passes' rows and the memory in bytes (rounded)",
+          entries(text, "kWidePrefill"))
+    check("kWidePrefillCount = 2;" in text, "two rules counted")
+    check(entries(text, "kSkus")[0] == f'{{"a", kDevices0, 0, -1, {wide_bit}u, false, 0}}' and
+          entries(text, "kSkus")[1] == '{"b", kDevices1, 1, 0, 0u, false, 0}',
+          "the table says it has the family; the one that inherits has none of its own and names its parent",
+          entries(text, "kSkus")[:2])
+    check(entries(base, "kWidePrefill") == ["{-2, 0, 0, 0, 0ull}"] and "kWidePrefillCount = 0;" in base,
+          "the defaults name no wider passes (a placeholder no sku reaches)", entries(base, "kWidePrefill"))
+wide_refusals = {
+    "a wide_prefill rule without its memory": ("{ expert_rows = [256, 256], rows = 8192 }", "names expert_rows"),
+    "a wide_prefill rule with a key it does not take": (
+        "{ expert_rows = [256, 256], rows = 8192, free_gb = 30, types = [\"MXFP4\"] }", "names expert_rows"),
+    "passes that are no whole 256 rows": (
+        "{ expert_rows = [256, 256], rows = 8000, free_gb = 30 }", "a multiple of 256"),
+    "passes past the backend's limit": (
+        "{ expert_rows = [256, 256], rows = 32768, free_gb = 30 }", "a multiple of 256"),
+    "no memory named": ("{ expert_rows = [256, 256], rows = 8192, free_gb = 0 }", "free_gb above 0"),
+    "memory as true": ("{ expert_rows = [256, 256], rows = 8192, free_gb = true }", "free_gb above 0"),
+    "expert rows backwards": ("{ expert_rows = [512, 256], rows = 8192, free_gb = 30 }", "1 <= lo <= hi"),
+    "expert rows of one number": ("{ expert_rows = [256], rows = 8192, free_gb = 30 }", "1 <= lo <= hi"),
+    "overlapping expert rows": ("{ expert_rows = [128, 512], rows = 8192, free_gb = 30 }, "
+                                "{ expert_rows = [256, 1024], rows = 16384, free_gb = 60 }", "overlap"),
+}
+for what, (rules, says) in wide_refusals.items():
+    _, err = generate({"a": f'sku = "a"\n[rules]\nwide_prefill = [{rules}]\n'})
+    check(err is not None and says in err, "refused: " + what, err)
 with open(CANDIDATES, encoding="utf-8") as f:
     no_original = f.read().replace("[[moe_dp4a]]\ncolumns = 0\nunits = 0\n", "", 1)
 with tempfile.TemporaryDirectory() as d:

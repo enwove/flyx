@@ -59,11 +59,10 @@ inline constexpr int kDefaultSessions = 8;
 // Sessions kept by default when --sessions is unset on an offloaded model (before widening prefill passes or growing
 // resident experts for per-request plans): two active conversations fit while giving spare VRAM to prompt speed.
 inline constexpr int kOffloadDefaultSessions = 2;
-// Upper bound on automatic prefill passes (auto_max_prefill_rows): kAutoMaxPrefillRows, and kAutoMaxMxfp4PrefillRows
-// for a model with a sparse MoE block of MXFP4 experts; on widened ones kAutoMaxPrefillRows for every model (a prefill
-// loan's wider passes run on a temporary plan of their own: core/plan/prefill_loan.h).
+// Upper bound on automatic and widened prefill passes (same ceiling as prefill_chunk_for), but for the automatic passes
+// of a model the backend names wider ones for (WidePrefill); widened passes stop here for every model (a prefill loan's
+// wider passes run on a temporary plan of their own: core/plan/prefill_loan.h).
 inline constexpr int kAutoMaxPrefillRows = 4096;
-inline constexpr int kAutoMaxMxfp4PrefillRows = 8192;
 // Step divisor when a widened prefill pass is refused by the exact workspace/session bill: retry a quarter narrower
 // (rounded down to whole base passes, at least one base pass), so intermediate widths such as 3,072 are checked
 // before dropping to half.
@@ -121,7 +120,7 @@ struct EngineOptions {
   int verbose = 0;
   // Prompt rows per prefill pass: the buffers for one chunk are shared by all sessions, and a sliding-window
   // layer's ring in each session holds a chunk more than its window.
-  // 0: by the device memory the weights leave and the model's sparse MoE blocks of MXFP4 experts
+  // 0: by the device memory the weights leave, and the wider passes the backend names for the model and device
   // (prefill_chunk_for).
   int prefill_chunk = 0;
   // Target K/V cache: FLYX_KV_FP8 (e4m3, a scale per position and head: half the memory and the attention reads, the
@@ -247,16 +246,20 @@ bool open_backend(const EngineOptions& o, std::unique_ptr<os::DynLib>* lib, cons
 // The device a model would run on, before one is named (flyx serve: which files fit).  The library stays loaded for
 // the process: an engine opening it later shares it.
 bool probe_device(const EngineOptions& o, std::string* backend, flyx_device_info* info, std::string* err);
-// Whether the model desc describes has a sparse MoE block whose experts (gate|up, or gate apart, and down) are MXFP4
-// weights (gpt-oss): its prefill passes of an automatic size (prefill_chunk_for) go by it.
-bool mxfp4_experts(const flyx_model_desc& desc);
-// The upper bound on automatic prefill passes of the model desc describes: kAutoMaxMxfp4PrefillRows where it has MXFP4
-// experts, else kAutoMaxPrefillRows.
-int auto_max_prefill_rows(const flyx_model_desc& desc);
-// The rows of a prefill pass of an automatic size (EngineOptions::prefill_chunk 0): by the device memory the weights
-// leave, free_bytes, the sparse MoE blocks of MXFP4 experts of the model desc describes and the GPU's compute
-// capability major, sm_major (engine.cpp says why), at most max_rows where positive.
-int prefill_chunk_for(uint64_t free_bytes, const flyx_model_desc& desc, int sm_major, int max_rows = 0);
+// Prefill passes of an automatic size wider than the engine's own rule gives that the backend's kernels run faster on
+// a model and device (flyx_load_estimate::wide_prefill_rows and wide_prefill_free, ABI 88): passes of `rows` rows where
+// the weights leave the device `free` bytes or more; rows 0: none.
+struct WidePrefill {
+  int rows = 0;
+  uint64_t free = 0;
+};
+// The upper bound on automatic prefill passes: the backend's wider passes' rows where it names wider ones than
+// kAutoMaxPrefillRows, else kAutoMaxPrefillRows.
+int auto_max_prefill_rows(const WidePrefill& wide);
+// The rows of a prefill pass of an automatic size (EngineOptions::prefill_chunk 0) where the weights leave the device
+// free_bytes: 4096 from 16 GB, 2048 from 8 GB, else 1024 (engine.cpp says why), or wide.rows where that is more and
+// free_bytes is wide.free or more; at most auto_max_prefill_rows(wide), and max_rows where positive.
+int prefill_chunk_for(uint64_t free_bytes, const WidePrefill& wide = {}, int max_rows = 0);
 
 class Engine {
  public:
@@ -920,6 +923,10 @@ class Engine {
   bool layer_major_widened_ = false;  // layer_major_passes widened prefill_chunk_ beyond the plain-pass workspace fit
   int prefill_cap_ = 0;  // the elastic load's cap on prefill passes of an automatic size (0: none)
   int cost_rows_ = 0;    // the cost fit's prefill pass rows (cost_fit=on, core/plan/load_fit.h; 0: the automatic size)
+  // The backend's wider automatic prefill passes for the load's target on this device (its estimate's, ABI 88), which
+  // prefill_chunk_for and max_auto_prefill_rows take: the target alone's, so plain decoding and every drafter's load
+  // take one rule; none without an estimate.
+  WidePrefill wide_prefill_;
   plan::Plans plans_;
   std::string drafter_ = "none";            // drafter(): the model's drafters whose rounds the plans have
   std::string active_draft_weights_;        // effective drafter weights precision (nvfp4/q8/exact, or empty)

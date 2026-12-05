@@ -4337,6 +4337,115 @@ void mxfp8_limits() {
           "... its gate MXFP4 beside an up of Q8_0: not the pass kernels' (the up checked too), bf16 inputs refused");
 }
 
+// The MoE layers the MXFP4 expert pass kernels take (mxfp4_pass_moe: gpt-oss's, MXFP4 experts with the clamped
+// SwiGLU, gate and up stacked or fused), and the automatic prefill passes wider than the engine's own the tuning tables
+// name for them (wide_prefill_for, the load estimate's wide_prefill_rows / wide_prefill_free, ABI 88): gpt-oss-120b's
+// shape (128 experts, 4 a token: 256 rows an expert of an 8192-row pass) and gpt-oss-20b's (32, 4: 1024 rows) on the
+// RTX PRO 6000 (its workstation edition inheriting it) and the H100; none on the GPUs whose tables name none (the RTX
+// 5090, the L40S, the A100, the defaults), and none for every other MoE model whatever its shape: a Qwen4-35B-A3B
+// MXFP4_MOE file's (SwiGLU, gate and up run apart, 256 experts, 8 a token: 256 rows too), SiTU or SwiGLU experts at
+// gpt-oss's shape, a gate of MXFP4 beside an up of Q8_0, a down of Q8_0, experts decoded at load (blocks=bf16), a model
+// with one such layer among others, and layers of two shapes.  Descriptions alone.
+void wide_prefill_rules() {
+  // The least memory gpt-oss's weights left where its 8192-row passes measured faster (rtxpro6000.toml, h100sxm.toml).
+  constexpr double kRtxPro6000Oss120Gb = 24.69, kRtxPro6000Oss20Gb = 48.42, kH100Oss120Gb = 16.2, kH100Oss20Gb = 48.23;
+  flyx_tensor_view mxfp4{"mxfp4", FLYX_DT_GGML_MXFP4, 3, {128, 64, 64}};
+  flyx_tensor_view q8{"q8", FLYX_DT_GGML_Q8_0, 3, {128, 64, 64}};
+  const flyx_weight ws[2] = {{&mxfp4}, {&q8}};
+  enum : int32_t { kMx = 0, kQ8 = 1 };
+  // A layer of e experts, k a token: gate and up stacked at load (apart, not run apart), fused (gate_up), or run
+  // apart.
+  auto layer = [](int e, int k, int act, int32_t gate, int32_t up, int32_t down, bool fused = false,
+                  bool separate = false) {
+    flyx_block b{};
+    b.kind = FLYX_BLOCK_MOE;
+    b.moe.n_experts = e;
+    b.moe.top_k = k;
+    b.moe.act = act;
+    b.moe.separate_gate_up = separate;
+    b.moe.gate_up = fused ? gate : -1;
+    b.moe.gate = fused ? -1 : gate;
+    b.moe.up = fused ? -1 : up;
+    b.moe.down = down;
+    return b;
+  };
+  auto desc_of = [&](const std::vector<flyx_block>& blocks) {
+    flyx_model_desc d{};
+    d.weights = ws;
+    d.n_weights = 2;
+    d.blocks = blocks.data();
+    d.n_blocks = int(blocks.size());
+    return d;
+  };
+  const int oai = FLYX_MOE_SWIGLU_OAI;
+  flyx_block attn{};
+  attn.kind = FLYX_BLOCK_ATTN;
+  const flyx_block l120 = layer(128, 4, oai, kMx, kMx, kMx), l20 = layer(32, 4, oai, kMx, kMx, kMx);
+  const std::vector<flyx_block> oss120 = {attn, l120, attn, l120}, oss20 = {attn, l20, attn, l20};
+  const std::vector<flyx_block> fused = {layer(128, 4, oai, kMx, -1, kMx, true)};
+  struct Other {
+    const char* what;
+    std::vector<flyx_block> blocks;
+  };
+  const Other others[] = {
+      {"a Qwen4-35B-A3B MXFP4_MOE file's layers (SwiGLU, gate and up run apart; 256 experts, 8 a token)",
+       {layer(256, 8, FLYX_MOE_SWIGLU, kMx, kMx, kMx, false, true),
+        layer(256, 8, FLYX_MOE_SWIGLU, kMx, kMx, kMx, false, true)}},
+      {"SiTU experts (Inkling-2's activation) at gpt-oss-120b's shape",
+       {layer(128, 4, FLYX_MOE_SITU, kMx, -1, kMx, true)}},
+      {"SwiGLU experts stacked at load at gpt-oss-120b's shape", {layer(128, 4, FLYX_MOE_SWIGLU, kMx, kMx, kMx)}},
+      {"the clamped SwiGLU with gate and up run apart", {layer(128, 4, oai, kMx, kMx, kMx, false, true)}},
+      {"an MXFP4 gate beside a Q8_0 up", {layer(128, 4, oai, kMx, kQ8, kMx)}},
+      {"a Q8_0 gate beside an MXFP4 up", {layer(128, 4, oai, kQ8, kMx, kMx)}},
+      {"a Q8_0 down", {layer(128, 4, oai, kMx, kMx, kQ8)}},
+      {"one such layer among others", {l120, layer(128, 4, FLYX_MOE_SWIGLU, kMx, kMx, kMx)}},
+      {"no MoE layer", {attn}},
+  };
+  for (const Other& o : others)
+    require(!mxfp4_pass_model(desc_of(o.blocks), true), (std::string(o.what) + ": the GGML blocks' kernels").c_str());
+  require(mxfp4_pass_model(desc_of(oss120), true) && mxfp4_pass_model(desc_of(oss20), true) &&
+              mxfp4_pass_model(desc_of(fused), true),
+          "gpt-oss's layers (gate and up stacked at load, or fused): the MXFP4 expert pass kernels");
+  require(!mxfp4_pass_model(desc_of(oss120), false), "gpt-oss's layers decoded at load (blocks=bf16): not");
+
+  auto wide = [&](const std::vector<flyx_block>& blocks, const char* table, bool packed = true) {
+    BackendOptions o;
+    o.packed_blocks = packed;
+    o.kernels.tuning = table ? gemm_tuning_named(table) : -1;
+    require(!table || o.kernels.tuning >= 0, (std::string("the table ") + (table ? table : "") + " exists").c_str());
+    int32_t rows = -1;
+    uint64_t free_bytes = 1;
+    const bool named = wide_prefill_for(desc_of(blocks), o, &rows, &free_bytes);
+    require(named == (rows > 0) && (named || (rows == 0 && free_bytes == 0)), "none is rows 0 and 0 bytes");
+    return std::pair<int32_t, uint64_t>{rows, free_bytes};
+  };
+  const auto gb = [](double g) { return uint64_t(std::llround(g * 1e9)); };
+  for (const char* rtx : {"rtxpro6000", "rtxpro6000ws"}) {
+    require(wide(oss120, rtx) == std::pair<int32_t, uint64_t>{8192, gb(kRtxPro6000Oss120Gb)},
+            (std::string(rtx) + ": gpt-oss-120b 8192 rows from the memory measured").c_str());
+    require(wide(oss20, rtx) == std::pair<int32_t, uint64_t>{8192, gb(kRtxPro6000Oss20Gb)},
+            (std::string(rtx) + ": gpt-oss-20b 8192 rows from the memory measured").c_str());
+  }
+  require(wide(oss120, "h100sxm") == std::pair<int32_t, uint64_t>{8192, gb(kH100Oss120Gb)},
+          "h100sxm: gpt-oss-120b from the memory measured");
+  require(wide(oss20, "h100sxm") == std::pair<int32_t, uint64_t>{8192, gb(kH100Oss20Gb)},
+          "h100sxm: gpt-oss-20b from the memory measured");
+  require(wide(fused, "rtxpro6000").first == 8192,
+          "gpt-oss-120b's shape with gate|up fused in the file: the same rule");
+  for (const char* none : {"rtx5090", "l40s", "a100pcie40gb", "l4", "rtx4090", static_cast<const char*>(nullptr)})
+    require(wide(oss120, none).first == 0 && wide(oss20, none).first == 0,
+            (std::string(none ? none : "the defaults") + ": no wider passes for gpt-oss").c_str());
+  for (const Other& o : others)
+    for (const char* t : {"rtxpro6000", "h100sxm"})
+      require(wide(o.blocks, t).first == 0, (std::string(o.what) + " on " + t + ": the engine's own rule").c_str());
+  require(wide(oss120, "rtxpro6000", false).first == 0, "blocks=bf16: the engine's own rule");
+  const std::vector<flyx_block> two_shapes = {layer(128, 4, oai, kMx, kMx, kMx), layer(32, 4, oai, kMx, kMx, kMx)};
+  require(mxfp4_pass_model(desc_of(two_shapes), true) && wide(two_shapes, "rtxpro6000").first == 0,
+          "MXFP4 pass layers of two shapes: the engine's own rule");
+  const std::vector<flyx_block> between = {layer(96, 4, oai, kMx, kMx, kMx)};  // 341.3 rows an expert
+  require(wide(between, "rtxpro6000").first == 0, "a shape between the rules' (96 experts, 4 a token): none");
+}
+
 // RowNeeds::moe_mxfp4 (a pass's rows through the experts at once, on the MXFP4 pass kernels: MoeScratch::mxfp4_passes)
 // for bound blocks of gpt-oss's alone: a qwen4exp-shaped MXFP4 layer (SwiGLU, gate and up run apart) and SiTU experts
 // keep the GGML blocks' kernels in chunks of 256 rows, as a model with one such layer among gpt-oss's does.
@@ -7812,6 +7921,7 @@ int main(int argc, char** argv) {
     prefill_slab_zero_refused();
     expert_staging();
     mxfp8_limits();
+    wide_prefill_rules();
     mxfp4_pass_needs();
     residual_query_extent();
     scratch_planes();
