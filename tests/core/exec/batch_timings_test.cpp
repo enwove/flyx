@@ -7,7 +7,8 @@
 // prefill passes' buffers where a case gives them bytes), a session's bytes by its positions on it, the copies trim()
 // gives back, and each launch_batch the load makes (its sessions, and the trims and opens before it).  A device whose
 // context fails in the rounds timed fails the load with the backend's message, at once where a call's status says so
-// (a batch's launch, a round's read); a batch the backend refuses otherwise leaves that timing out.
+// (a batch's launch, a round's read, a scratch sequence's allocation or its prompt's prefill); a batch the backend
+// refuses otherwise leaves that timing out.
 #include <algorithm>
 #include <cstdio>
 #include <filesystem>
@@ -56,6 +57,10 @@ constexpr const char* kLostContext = "the GPU's context failed (injected): resta
 // No later call says so (memory() among them): what the load does with it is the status's alone.
 int g_batch_fails = 0, g_read_fails_after = 0, g_fail_rc = 0;
 std::string g_fail_said;  // the message of the failure injected last ("": none)
+// The load's sequences that live, and a call of the batch timing's scratch sequences failing so (0: none): the
+// allocation of one while this many live (seq_new: the batch timer makes its sequences one after the other, the
+// calibration's live one at a time), or a prefill while this many live (the batch timer's first, its prompt's).
+int g_live = 0, g_seq_fails_live = 0, g_prefill_fails_live = 0;
 
 uint64_t speed() { return std::accumulate(g_copies.begin(), g_copies.end(), uint64_t(0)); }
 
@@ -117,6 +122,37 @@ int counted_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen
     return g_fail_rc;
   }
   return g_cpu->launch_batch(plans, seqs, gens, n);
+}
+
+int counted_seq_new(flyx_bmodel* m, int32_t max_ctx, flyx_seq** out) {
+  if (g_seq_fails_live > 0 && g_live == g_seq_fails_live) {
+    g_fail_said = "seq_new: injected, " + std::to_string(g_live) + " live";
+    g_seq_fails_live = 0;
+    return g_fail_rc;
+  }
+  const int rc = g_cpu->seq_new(m, max_ctx, out);
+  g_live += rc == 0;
+  return rc;
+}
+
+int counted_seq_new_in(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq** out) {
+  const int rc = g_cpu->seq_new_in(m, layout, out);
+  g_live += rc == 0;
+  return rc;
+}
+
+void counted_seq_free(flyx_seq* s) {
+  --g_live;
+  g_cpu->seq_free(s);
+}
+
+int counted_prefill(flyx_plan* p, flyx_seq* s, const int32_t* tokens, int32_t n, const flyx_gen_params* g) {
+  if (g_prefill_fails_live > 0 && g_live >= g_prefill_fails_live) {
+    g_fail_said = "prefill: injected, " + std::to_string(g_live) + " live";
+    g_prefill_fails_live = 0;
+    return g_fail_rc;
+  }
+  return g_cpu->prefill(p, s, tokens, n, g);
 }
 
 int counted_read(flyx_seq* s, flyx_round_result* out) {
@@ -248,6 +284,10 @@ int main(int argc, char** argv) {
   delegated.seq_size = fake_size;
   delegated.launch_batch = counted_batch;
   delegated.read = counted_read;
+  delegated.seq_new = counted_seq_new;
+  delegated.seq_new_in = counted_seq_new_in;
+  delegated.seq_free = counted_seq_free;
+  delegated.prefill = counted_prefill;
   delegated.last_error = fake_last_error;
   flyx_test_delegate(&delegated);
   const std::string model = argv[1];
@@ -340,6 +380,24 @@ int main(int argc, char** argv) {
             timed_as(retried, 6, 0),
         "a load again after its memory plan ran short: the rounds of several sessions timed once, after it (" +
             std::to_string(retried.prefill) + " rows a pass; " + said(retried) + ")");
+
+  // A batch timing's scratch sequence whose allocation returns FLYX_ERR_DEVICE (the second, the first one living), or
+  // its prompt's prefill (the first sequence's, all three living), no later call saying so: the timing ends at that
+  // call, no batch launched, and the load fails with that message, after one open.
+  for (const bool at_prefill : {false, true}) {
+    const std::string where = at_prefill ? "a scratch sequence's prompt prefill" : "a scratch sequence's allocation";
+    g_fail_rc = FLYX_ERR_DEVICE;
+    (at_prefill ? g_prefill_fails_live : g_seq_fails_live) = at_prefill ? 3 : 1;
+    const Loaded failed = load(model, 1058 * kMiB, {}, 0, 0);
+    const std::string said = at_prefill ? "prefill: injected, 3 live" : "seq_new: injected, 1 live";
+    g_seq_fails_live = g_prefill_fails_live = g_fail_rc = 0;
+    check(!failed.ok && failed.opens == three.opens && failed.batches.empty() &&
+              failed.err == "timing the rounds at load: " + said,
+          where + " in the batch timing that finds the device's context failed fails the load at once with the "
+                  "backend's message (" + std::to_string(failed.opens) + " opens, " +
+              std::to_string(failed.batches.size()) + " batches launched): " + (failed.ok ? std::string("loaded") :
+                                                                                       failed.err));
+  }
 
   // A device whose context fails in the first round of several sessions the load times, saying so only to memory():
   // the load fails with the backend's message once those rounds are timed, after one open, as one whose calibration
