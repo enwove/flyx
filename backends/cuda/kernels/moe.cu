@@ -2527,6 +2527,23 @@ bool moe_route_pass(const float* x, int ldx, RoundWeight W, int rows, int n_expe
                             dim3(256), route_pass_smem<TR, KS>(), L, x, ldx, w, n_experts, K, rows, logit_bias, bias,
                             top_k, int(gating_sigmoid), int(norm_weights), norm_eps, route_scale, idx_out, w_out);
     };
+    // 16 rows a block, steps of 128, from 2,048 rows; below, 4 rows, steps of 256, weights ahead (the same bits).  us
+    // with 4 / 16 rows a block (cuda_bench route 32 2880 4 softmax: gpt-oss-20b's router, bf16 values; driver
+    // 620.70.06, 3 runs): RTX PRO 6000 1,504 rows 32.0 / 38.1, 1,536 46.6 / 41.4; L40S 1,120 27.3 / 32.6, 1,152 43.6 /
+    // 32.7; L4 464 28.8 / 38.0, 480 47.7 / 38.1; an RTX 5090 1,024 24.6 / 30.9, 1,536 41.7 / 36.6, 2,048 44.9 / 45.2,
+    // 8,192 128.6 / 75.6, the RTX PRO 6000 in the same runs 25.8 / 36.0, 44.8 / 41.0, 48.1 / 49.2, 132.4 / 86.9; again:
+    // RTX PRO 6000 1,505 rows 39.4 / 42.4, 1,536 46.4 / 41.3, 2,047 50.1 / 50.5; L40S 1,137 37.2 / 32.4, 2,047 47.4 /
+    // 34.3; L4 465 42.9 / 38.1, 2,047 128.4 / 78.7.  That bench reads one router's weights launch after launch, from
+    // L2; in gpt-oss-20b's prefill passes, whose routers' weights are each read once a pass (8-bit inputs; kernel
+    // traces, the 24 launches' us with 4 / 16 rows a block; the RTX 5090 on driver 595.112.07), the RTX PRO 6000 and
+    // the RTX 5090 take the long shape slower, the L40S and the L4 faster: RTX PRO 6000 1,505 rows 1,084 / 1,921, 1,536
+    // 1,172 / 1,432, 1,792 1,310 / 1,991, 2,047 1,345 / 1,355; RTX 5090 1,361 871 / 1,544, 1,536 1,017 / 1,067, 1,920
+    // 1,076 / 1,343; L40S 1,137 1,038 / 1,009, 1,536 1,352 / 1,079, 2,047 1,443 / 1,200; L4 465 1,491 / 1,453, 1,024
+    // 3,070 / 2,233, 2,047 5,159 / 3,054.  The long shape past 8 rows an SM (1,504 rows on an RTX PRO 6000's 188 SMs,
+    // 1,360 on an RTX 5090's 170, 1,136 on an L40S's 142, 464 on an L4's 58) against this cut, that prefill end to end
+    // (flyx bench -n 1 --no-spec, alternating): RTX PRO 6000 (6 runs) 2.4%, 1.8% and 1.8% slower at 1,505, 1,536 and
+    // 1,792 tokens; RTX 5090 (4 runs) 2.2%, 2.4%, 2.0%, 0.7% and 1.6% at 1,361, 1,376, 1,408, 1,536 and 1,792; L40S
+    // (1,137 to 1,792 tokens) and L4 (465 to 1,024) within 1.7% either way (3 runs).
     auto pick = [&](const auto* w) {
       if (rows >= 2048)
         run(std::integral_constant<int, 16>{}, std::integral_constant<int, 128>{}, std::false_type{}, w);
@@ -2541,7 +2558,15 @@ bool moe_route_pass(const float* x, int ldx, RoundWeight W, int rows, int n_expe
   // experts and weights), their weights spread over more SMs than k_moe_route_pass128's rows can be.  RTX PRO 6000,
   // gpt-oss-120b's router (bf16 values), us (cuda_bench route 128 2880 4 softmax), against the bf16 GEMM and moe_route
   // after it: 17 rows 15.6 (29.0), 256 33.5 (33.0); 512 35.1 (35.1) on 8 rows a block, 1024 46.0 (40.3); 2048 57.9
-  // (51.0) on 16; 4096 79.5 (79.0), 8192 151.8 (169.9), 16384 301.2 (350.1) on 24.
+  // (51.0) on 16; 4096 79.5 (79.0), 8192 151.8 (169.9), 16384 301.2 (350.1) on 24.  The same bench, driver 620.70.06, 3
+  // runs: the cut at 256 rows with linear_f32_pass's 8 rows a block past 160 (us of linear_f32_pass and moe_route /
+  // k_moe_route_pass128 of 8 rows a block): RTX PRO 6000 256 rows 28.9 / 38.9, 320 31.8 / 38.9; L40S 256 32.7 / 36.1,
+  // 288 39.1 / 36.1; an L4's k_moe_route_pass128 the faster from 192 rows (192: 47.2 / 44.1, where the RTX PRO 6000
+  // takes 27.0 / 38.7).  An RTX 5090 with linear_f32_pass's 2 rows a block at 192 and 256 rows 37.7 and 38.7 against
+  // 31.8 (the RTX PRO 6000 30.2 and 32.2 against 37.4 and 37.5); and the rows a block of k_moe_route_pass128 there: 768
+  // rows 37.7 with 8 against 43.3 with 16, 2,048 51.1 with 16 against 57.3 with 24, 3,072 60.8 with 24 against 95.1
+  // with 16, 4,096 119.9 with 24 against 103.9 with 16 (171 blocks of 24 rows for 170 SMs; the RTX PRO 6000 73.5
+  // against 115.1; an L40S 143.2 against 115.6): no other cut at 1,536 and 3,072 rows the faster on every GPU measured.
   if (rows <= 256) {
     linear_f32_pass(x, ldx, W, n_experts, K, logits, n_experts, rows, false, L.st);
     moe_route(logits, bias, rows, n_experts, top_k, gating_sigmoid, norm_weights, norm_eps, route_scale, idx_out, w_out,

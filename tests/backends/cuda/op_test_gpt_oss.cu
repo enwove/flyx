@@ -1881,6 +1881,9 @@ void test_gpt_oss() {
     route_pass_case(32, 2880, 300, 4, false, b16);
     route_pass_case(32, 2880, 5000, 4, false, b16);
   }
+  // either side of the cut between the 32-expert pass's shapes (4 rows a block below 2,048 rows, 16 from it)
+  for (bool b16 : {false, true})
+    for (int R : {2047, 2048}) route_pass_case(32, 2880, R, 4, false, b16);
   route_pass_case(8, 64, 40, 2, true, false);
   route_pass_case(32, 2880, 17, 1, false, false);
   route_pass_case(32, 2880, 16, 4, false, false);
