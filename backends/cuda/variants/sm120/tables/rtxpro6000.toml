@@ -299,7 +299,8 @@ kernel = "gqa32"
 # 3968 rows where passes of up to 3968..4096 are asked (every row the bits of passes of --prefill-chunk): the four
 # 200,000-token chat prompts of bench/prompts/make_long_chat_prompts.py reach their first token after 50.5 s against
 # 52.5 in passes of 4096 rows (flyx serve with EAGLE-4, the same build and container, --backend-opt prefill_rows=3968
-# against none), the replies the same.
+# against none), the replies the same.  Those are the rule's own run's (driver 620.70.06), not the run of
+# docs/benchmarks.md section 3's 200,000-token table, whose first token comes after 52.2 s in these passes.
 [[prefill_rows]]
 nh = 24
 nkv = 4
