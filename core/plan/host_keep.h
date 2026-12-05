@@ -23,7 +23,7 @@ namespace flyx::plan {
 // Transient per-load fields (not persisted; ground the cold-start floor before a measurement exists):
 // - exec_working_set: file-backed executable/shared-library RSS sampled before mapping model weights, which
 //   MemAvailable and cgroup_available treat as reclaimable even though evicting it thrashes or OOMs the process.
-// - load_runtime_growth: peak non-weight anonymous + shared runtime growth observed across open() + lower_and_time()
+// - load_runtime_growth: peak non-weight anonymous + shared runtime growth observed across open() and the plans' lowering and timing
 //   for any single load attempt (retries replace the attempt's counters instead of summing across attempts).
 struct HostKeepProfile {
   bool has_measurement = false;
@@ -72,7 +72,7 @@ uint64_t sample_exec_working_set(const os::HostMemory& before_model);
 bool observe_open(HostKeepProfile* profile, const os::HostMemory& before_open, const os::HostMemory& after_open,
                   uint64_t offloaded_pinned_bytes, uint64_t offloaded_pageable_bytes);
 
-// Update cold-start runtime growth across lower_and_time() (CUDA graphs, workspaces, driver init) for the current
+// Update cold-start runtime growth across the plans' lowering and timing (CUDA graphs, workspaces, driver init) for the current
 // attempt without summing across retries.
 void observe_lower(HostKeepProfile* profile, const os::HostMemory& before_lower, const os::HostMemory& after_lower);
 

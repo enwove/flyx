@@ -843,14 +843,22 @@ class Engine {
   // The plans lowered (build_plans), again after each step of what the backend keeps only to run faster (a second copy
   // of the head: the same output, slower; e.g. an 8 GB card beside a desktop) is given back, where lowering finds no
   // room for the prefill buffers or the round graphs, and their rounds timed once the memory plan has settled
-  // (calibrate_plans); the time over every pass in lower_ms_ and timed_ms_.
+  // (calibrate_plans); the time over every pass in lower_ms_ and timed_ms_.  host_before_plans_ is this attempt's host
+  // memory before its first lowering, for the host_keep window across lowering and timing; timing_failed_ says a
+  // timing ran out of room (the attempt's plans failed, not its placement).
   bool lower_plans(std::string* err);
   bool time_plans(std::string* err, bool* re_lowered);
+  std::optional<os::HostMemory> host_before_plans_;
+  bool timing_failed_ = false;
+  // The open's end for this attempt, for the wall from the open to plan_memory's end (-v).
+  double attempt_open_end_ms_ = 0;
   // Out of GPU memory with nothing left to give back: what would make room, said in *err (lower_plans, time_plans).
   bool plans_oom_advice(std::string* err);
   // One step of what the backend keeps for speed given back (flyx_backend_api::trim, counted in given_back_), the
   // plans freed to be lowered again; false when nothing is left to give.
   bool give_back();
+  // plans_.free() with the timing state: the plans lowered are gone, so their rounds are not timed.
+  void free_plans();
   bool plan_memory(plan::KvTiers* tiers, int session_limit, int* asked_ctx, std::string* err);
   // What widen_prefill prices passes the ladder shortened by, where they would take room the session's placement
   // holds: the model's shape (plan::request_cost), the split's resident experts a layer, the bytes every prefill pass

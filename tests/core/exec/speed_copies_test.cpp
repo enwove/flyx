@@ -36,6 +36,7 @@ std::vector<uint64_t> g_copies;     // the copies kept for speed, in the order t
 uint64_t g_freed = 0;
 int g_trims = 0;
 int g_seq_news = 0;  // sequences made during a load: the calibration's own, one a set of timings
+std::vector<char> g_order;  // 'T' a trim that gave a copy back, 'S' a sequence made, in order
 
 uint64_t speed() { return std::accumulate(g_copies.begin(), g_copies.end(), uint64_t(0)); }
 
@@ -56,11 +57,13 @@ uint64_t fake_trim(flyx_bmodel*, uint64_t bytes) {
   }
   g_freed += freed;
   g_trims += freed > 0;
+  if (freed) g_order.push_back('T');
   return freed;
 }
 
 int fake_seq_new(flyx_bmodel* m, int32_t max_ctx, flyx_seq** out) {
   ++g_seq_news;
+  g_order.push_back('S');
   return g_cpu->seq_new(m, max_ctx, out);
 }
 
@@ -79,6 +82,7 @@ int fake_size(flyx_bmodel*, const flyx_seq_layout* l, flyx_seq_size* out) {
 struct Loaded {
   bool ok = false;
   int device_positions = 0, ctx = 0, trims = 0, seq_news = 0;
+  bool timing_before_trim = false;  // a sequence made before the copy was given back (a timing that ran before it)
   uint64_t speed_left = 0;
   std::vector<int32_t> tokens;
 };
@@ -90,6 +94,7 @@ Loaded load(const std::string& model, uint64_t room, std::vector<uint64_t> copie
   g_freed = 0;
   g_trims = 0;
   g_seq_news = 0;
+  g_order.clear();
   EngineOptions o;
   o.backend = "test-host-kv";
   o.max_ctx = kCtx;
@@ -110,6 +115,8 @@ Loaded load(const std::string& model, uint64_t room, std::vector<uint64_t> copie
   r.ctx = e.kv_layout().max_ctx;
   r.trims = g_trims;
   r.seq_news = g_seq_news;
+  const auto first_trim = std::find(g_order.begin(), g_order.end(), 'T');
+  r.timing_before_trim = first_trim != g_order.end() && std::find(g_order.begin(), first_trim, 'S') != first_trim;
   r.speed_left = speed();
   Session s(&e);
   GenerateRequest rq;
@@ -170,9 +177,14 @@ int main(int argc, char** argv) {
         "a copy beside the whole context stays");
   // The rounds are timed once, not once more after a give-back (each timing set is one scratch sequence): the second
   // set was 2.4-2.8 s of every drafter load, and the load that gave a copy back must make as many as one that did not.
+  // The timing's sequence comes after the trim: nothing makes one before the copy is given back.
+  check(given.seq_news > 0 && beside.seq_news > 0,
+        "a load times its rounds (" + std::to_string(given.seq_news) + " sequence(s) made)");
   check(given.seq_news == beside.seq_news,
         "a give-back times the rounds once: " + std::to_string(given.seq_news) + " sequence(s) made, " +
             std::to_string(beside.seq_news) + " beside the copy");
+  check(given.trims == 1 && !given.timing_before_trim,
+        "the timings come after the give-back (no sequence made before the copy went)");
 
   // A drafter's load (MTP, the model's default) times its rounds once too: nine graphs, 0.22 GB of room on the 16 GB
   // card, where the give-back came before the timings.
@@ -181,6 +193,8 @@ int main(int argc, char** argv) {
   check(drafted.ok && drafted.trims == 1 && drafted.seq_news == drafted_beside.seq_news,
         "a drafter load times its rounds once: " + std::to_string(drafted.seq_news) + " sequence(s) made, " +
             std::to_string(drafted_beside.seq_news) + " beside the copy");
+  check(drafted.seq_news > 0 && !drafted.timing_before_trim,
+        "and its timings come after the give-back");
   check(drafted.tokens == given.tokens, "and its tokens are plain decoding's");
 
   // Without the copy the context would not fit the GPU either: the copy stays, the K/V in tiers as before.
