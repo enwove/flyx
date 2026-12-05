@@ -776,6 +776,10 @@ refusals = {
     "moe_expert_spread past a task's pairs": ('moe_expert_spread = { NVFP4 = 33 }\n',
                                               "moe_expert_spread takes the pairs"),
     "moe_expert_spread that is no table": ('moe_expert_spread = 5\n', "moe_expert_spread takes a table"),
+    "moe_expert_tasks in a table that serves an architecture's GPUs": (
+        'architectures = ["12.0"]\nmoe_expert_tasks = { NVFP4 = 2 }\n', "moe_expert_tasks is one GPU's measurement"),
+    "moe_expert_spread in a table that serves an architecture's GPUs": (
+        'architectures = ["12.0"]\nmoe_expert_spread = { NVFP4 = 2 }\n', "moe_expert_spread is one GPU's measurement"),
     "blocks_round_wide that the split kernel does not hold": ('blocks_round_wide = 24\n',
                                                               "blocks_round_wide takes the rows"),
     "blocks_round_wide of no rows": ('blocks_round_wide = 0\n', "blocks_round_wide takes the rows"),

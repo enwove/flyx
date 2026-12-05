@@ -69,7 +69,10 @@ which no table inherits (they are one GPU's measurements); a type the table
 does not name, or a GPU whose table names none, 0 (never: the dp4a tile's tasks
 of four pairs); and the pairs from which such a task can take its task slots in
 parts (kernels/moe.cu: moe_expert_spread), ``moe_expert_spread = { NVFP4 = 2
-}``, a table's own the same way, else 0 (one slot a task).  And the rows of a
+}``, a table's own the same way, else 0 (one slot a task).  The kernels read
+both by the table a GPU runs, so a table that also serves an architecture's
+other GPUs (``architectures``) names neither: those GPUs would take one GPU's
+measurement.  And the rows of a
 wide round (17 and more) one launch of a GEMM on packed weights with 8-bit
 inputs takes, ``blocks_round_wide = 32`` (the split kernel's launch, a slice of
 16 rows an MMA: kernels/gemm_blocks_round.cu): a table's own, which no table
@@ -1295,6 +1298,11 @@ def main(argv=None) -> int:
                 for k, n in by_type.items():
                     if isinstance(n, bool) or not isinstance(n, int) or not (n == 0 or lo <= n <= hi):
                         raise SystemExit(f"{path}: {key} takes {what} ({lo} to {hi}) or 0 for {k}, not {n!r}")
+                # kernels/moe.cu reads these rules by the table a GPU runs, its own or its architecture's.
+                if any(by_type.values()) and t.get("architectures"):
+                    raise SystemExit(f"{path}: {key} is one GPU's measurement, which the kernels read by the table: a "
+                                     f"table that also serves an architecture's GPUs (architectures = "
+                                     f"{t['architectures']!r}) names none")
             expert_by_type[key].append(by_type)
         kib = t.get("nvfp4_planes_kib")
         if kib is not None and (isinstance(kib, bool) or not isinstance(kib, int) or not 0 <= kib <= 1024):

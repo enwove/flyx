@@ -7683,7 +7683,9 @@ void tuning_attn_far() {
 
 // A GPU no table names runs the table that serves its architecture (an sm_120 one the RTX 5090's) for its GEMM
 // rules, and takes none of the rules that are the measurements of the GPUs a table names: no far tile on tensor
-// cores and no far kernel in a prompt pass (attn_round_far, attn_far_pairs), the options' own counts of guessed
+// cores and no far kernel in a prompt pass (attn_round_far, attn_far_pairs), no whole-expert task of the staged
+// expert GEMMs (moe_expert_tasks, moe_expert_spread: a table that serves an architecture's GPUs names none, the
+// generator refuses it), the options' own counts of guessed
 // experts (guess_experts, prefetch_experts), no block that asks L2 ahead (ahead_blocks), the kernel's rule for the
 // loop gate's outputs (loop_gate_two, loop_gate_four), no [[rel_flash]] entry (the prompt-pass kernel's block is a
 // KV head's group with 32 rows of each head, as on a GPU without a table), the options' own launches of a wide
@@ -7726,6 +7728,23 @@ void tuning_unlisted_device() {
     require(rel_flash_heads(unlisted.kernels.tuning, fp8, 24, 8, 128) == 1 &&
                 rel_flash_heads(unlisted.kernels, fp8, 24, 8, 128) == 0,
             "an unlisted GPU: no [[rel_flash]] entry of the table it runs (the group's block of 32 rows)");
+  }
+  // the whole-expert tasks of the staged expert GEMMs, which moe_expert_tasks reads by the table a launch's GPU runs:
+  // the RTX PRO 6000 Blackwell Server Edition's table names NVFP4's from two rows, the table an unlisted GPU runs none
+  {
+    ExpertMat nvfp4{};
+    nvfp4.blk.data = reinterpret_cast<const uint8_t*>(&nvfp4);  // a packed 8-bit matrix of the type: never read
+    nvfp4.blk.dtype = FLYX_DT_GGML_NVFP4;
+    nvfp4.blk.q8 = true;
+    const BackendOptions pro = settled_on("NVIDIA RTX PRO 6000 Blackwell Server Edition", 120);
+    Launch by_pro, by_unlisted;
+    by_pro.opt = &pro.kernels;
+    by_unlisted.opt = &unlisted.kernels;
+    bool any = false;
+    for (int rows = 1; rows <= FLYX_MAX_WIDE_ROWS; ++rows)
+      any = any || moe_expert_tasks(by_unlisted, nvfp4, rows, 2304);
+    require(moe_expert_tasks(by_pro, nvfp4, 2, 2304) && !any,
+            "an unlisted GPU: no whole-expert task (the dp4a tile's tasks at every row count)");
   }
   // (This is the list of what an sm_120 GPU without a table does not take: another own-table key or list of rules
   // adds its require here, `named` against `unlisted` as above.)
