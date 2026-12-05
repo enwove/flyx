@@ -7709,13 +7709,15 @@ void tuning_unlisted_device() {
   require(two == 0 && four == 0, "an unlisted GPU: no count for the loop gate's outputs");
   gemm_tuning_loop_gate(table, named.kernels.tuning_arch, &two, &four);
   require(two == 6 && four == 16, "the RTX 5090: its table's counts for the loop gate's outputs");
-  // the prompt-pass kernel's block at Inkling-2-Mini's head shape (24 query heads over 8 KV heads of 128)
+  // the prompt-pass kernel's block at Inkling-2-Mini's head shape (24 query heads over 8 KV heads of 128), asked as
+  // launch_rel_flash asks it, by the launch's options: the table has the entry, an unlisted GPU does not take it
   for (bool fp8 : {false, true}) {
     int rows = -1;
-    require(rel_flash_heads(own_table(named.kernels), fp8, 24, 8, 128, &rows) == 1 && rows == 64,
+    require(rel_flash_heads(named.kernels, fp8, 24, 8, 128, &rows) == 1 && rows == 64,
             "the RTX 5090: its table's [[rel_flash]] entry, a head a block");
-    require(rel_flash_heads(own_table(unlisted.kernels), fp8, 24, 8, 128) == 0,
-            "an unlisted GPU: no [[rel_flash]] entry (the group's block of 32 rows)");
+    require(rel_flash_heads(unlisted.kernels.tuning, fp8, 24, 8, 128) == 1 &&
+                rel_flash_heads(unlisted.kernels, fp8, 24, 8, 128) == 0,
+            "an unlisted GPU: no [[rel_flash]] entry of the table it runs (the group's block of 32 rows)");
   }
   // (This is the list of what an sm_120 GPU without a table does not take: another own-table key or list of rules
   // adds its require here, `named` against `unlisted` as above.)

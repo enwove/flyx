@@ -2723,10 +2723,14 @@ void rel_bias_table(const float* r_q, const float* rel_bias, int nh, int d_rel, 
 // The query heads a block of rel_attention's prompt-pass kernel takes at a head shape, over binary16 caches or FP8
 // ones, on the GPU of tuning table `tuning`, where that table names the shape ([[rel_flash]]: 1, or a KV head's whole
 // group, 3), and in *rows the rows of each head a block (64 a head alone; the group 32, or 64: the wide kernel); 0:
-// it names none (or `tuning` is no table: a launch asks with own_table, so a GPU that runs a table as its
-// architecture's takes none of its entries), and the kernel takes what option attn_gqa_block says.  Every choice
-// gives the same bits.
+// it names none (or `tuning` is no table), and the kernel takes what option attn_gqa_block says.  Every choice gives
+// the same bits.
 int rel_flash_heads(int tuning, bool fp8, int nh, int nkv, int hd, int* rows = nullptr);
+// The same for a launch's options, which is what launch_rel_flash asks: the entry of the table whose own rules the
+// launch's GPU takes (own_table), so a GPU that runs a table as its architecture's takes none of that table's entries.
+inline int rel_flash_heads(const KernelOptions& o, bool fp8, int nh, int nkv, int hd, int* rows = nullptr) {
+  return rel_flash_heads(own_table(o), fp8, nh, nkv, hd, rows);
+}
 // Prefill window state for windowed host-RAM staged rel_attention (mirrors FlashWindow).
 struct RelWindow {
   int k_lo = 0, k_hi = INT_MAX;
