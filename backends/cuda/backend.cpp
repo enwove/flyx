@@ -1760,8 +1760,10 @@ static int probe_qsa_fetch(int k_row_bytes, int v_row_bytes, int lane_bytes, int
       qsa_fetch_probe(v_host, v_dev, rows_dev, n, v_row_bytes, lane_bytes, stream);
     };
     rows_dev = static_cast<int*>(device_malloc(rows.size() * sizeof(int)));
-    CK(cudaMemcpy(rows_dev, rows.data(), rows.size() * sizeof(int), cudaMemcpyHostToDevice));
     CK(create_stream_flags(&stream, cudaStreamNonBlocking));
+    // The rows go on the fetch's stream: a cudaMemcpy from pageable memory can return before the device has them, and
+    // the kernels on this non-blocking stream do not wait for the legacy stream's copy.
+    CK(cudaMemcpyAsync(rows_dev, rows.data(), rows.size() * sizeof(int), cudaMemcpyHostToDevice, stream));
     CK(create_event_flags(&t0, cudaEventDefault));
     CK(create_event_flags(&t1, cudaEventDefault));
     fetch();
