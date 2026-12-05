@@ -835,6 +835,11 @@ if(TARGET flyx-cuda)
   # The page-locked room is the smaller of DXGI's lend and the machine's remaining commit: a session the commit room
   # cannot hold is short of it, so the load places a shorter context instead of reserving one the driver refuses.
   flyx_register_test(cuda_pinned_commit_bound cuda_loader_test pinned-commit)
+  # Refused prefill slabs give the device its memory back, measured by the device's free memory, the whole GPU's: a
+  # process of its own that runs alone (RUN_SERIAL), not beside the other GPU tests.
+  flyx_register_test(cuda_loader_device_memory cuda_loader_test device-memory)
+  set_tests_properties(cuda_loader_device_memory PROPERTIES RUN_SERIAL TRUE)
+  set_property(TEST cuda_loader_device_memory APPEND PROPERTY LABELS gpu_serial)
   # Draft-only experts' description (no device): the weights chosen, their views' sizes, their blocks.
   add_executable(draft_experts_test backends/cuda/draft_experts_test.cpp)
   target_link_libraries(draft_experts_test PRIVATE flyx_cuda_host flyx_core)
@@ -1119,6 +1124,7 @@ if(TARGET flyx-cuda)
   set_property(TEST tree_bench_context APPEND PROPERTY LABELS tools)
   set_property(TEST cuda_ops golden_cuda_pdl golden_cuda_qwen3 golden_cuda_qwen3_unfused golden_cuda_llama
                     golden_cuda_llama_nvfp4 golden_cuda_quant_q4_k inkling2_cuda inkling2_cuda_device_memory cuda_loader
-                    elastic_load_cuda vision residual_decision cuda_cpu_profile_identity APPEND PROPERTY LABELS smoke)
+                    cuda_loader_device_memory elastic_load_cuda vision residual_decision cuda_cpu_profile_identity
+                    APPEND PROPERTY LABELS smoke)
 endif()
 flyx_finish_test_labels()
