@@ -83,7 +83,19 @@ loop_gate_outs), by a launch's rows times its controllers: the products from
 which a block takes two outputs and four, ``loop_gate_two = 6`` and
 ``loop_gate_four = 18``, a table's own counts, which no table inherits and no
 GPU that runs the table as its architecture's takes (a GPU without them keeps
-the kernel's rule).  None of them changes a bit.
+the kernel's rule).  None of them changes a bit.  And the far key tiles of
+relative-position attention on a layer without a sliding window (the tiles of
+32 keys that lie wholly beyond the bias extent of their rows; kernels/
+inkling2.cu): the tiles from which a round's row takes them on binary16
+tensor cores, ``attn_round_far = 128`` (k_rel_round_far; a row's own position
+decides, so its bits are the same in a round of any rows), and the rows times
+far keys from which a prompt pass takes them on a kernel of their own,
+``attn_far_pairs = 1048576`` (k_rel_flash_prefill_far: rel_far_pass); each a
+table's own count, which no table inherits and no GPU that runs the table as
+its architecture's takes, else 0 (never).  attn_far_pairs changes no bit.
+attn_round_far is the one key of a table that does (the float32 kernel's bits
+without it): a table names it for the GPUs it was measured on and its
+accuracy held on (docs/design/numerics.md), and every other GPU keeps 0.
 
 Checked here: every rule names a compiled configuration; the rules of a shape
 cover rows 1..16 once; an NVFP4 shape uses one K partition (span, chunks) for
@@ -188,7 +200,9 @@ FAMILIES = {"bf16": ("bf16",), "nvfp4": ("nvfp4_k128", "nvfp4_k64"), "blocks": (
 # rows of a wide round one launch of a packed GEMM in 8 bits takes (0: 16 rows a launch); the waves of blocks a wide
 # round's relative attention launch takes and the least blocks it gives a row and KV head (0 waves: the rule of a
 # round of 16 rows or fewer); the rows times controllers of a loop_control launch (up to 64 rows of three) from which
-# a block of its gate kernel takes two outputs, and four (0: the table names none).
+# a block of its gate kernel takes two outputs, and four (0: the table names none); the far key tiles of relative
+# attention from which a round's row takes them on binary16 tensor cores (0: never; the one count that changes bits)
+# and the rows times far keys from which a prompt pass takes them on a kernel of their own (0: never).
 SKU_COUNTS = (("guess_experts", "kGuessExperts", 256, "experts"),
               ("prefetch_experts", "kPrefetchExperts", 256, "experts"),
               ("ahead_blocks", "kAheadBlocks", 64, "blocks"),
@@ -196,7 +210,9 @@ SKU_COUNTS = (("guess_experts", "kGuessExperts", 256, "experts"),
               ("rel_round_wide_waves", "kRelRoundWideWaves", 16, "waves"),
               ("rel_round_wide_least", "kRelRoundWideLeast", 64, "blocks"),
               ("loop_gate_two", "kLoopGateTwo", 192, "rows times controllers"),
-              ("loop_gate_four", "kLoopGateFour", 192, "rows times controllers"))
+              ("loop_gate_four", "kLoopGateFour", 192, "rows times controllers"),
+              ("attn_round_far", "kAttnRoundFar", 1 << 20, "far key tiles"),
+              ("attn_far_pairs", "kAttnFarPairs", 1 << 30, "rows times far keys"))
 # The rows blocks_round_wide takes: those a launch of the split kernel holds, 16 a slice (kernels.cuh:
 # kRoundWideRows).
 ROUND_WIDE_ROWS = (32,)
@@ -969,7 +985,9 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
                "the rows of a wide round one launch of a packed GEMM in 8 bits takes (0: 16 rows a launch); the waves "
                "of blocks a wide round's relative attention launch takes (0: the rule of 16 rows) and the least blocks "
                "it gives a row and KV head; the rows times controllers of a loop_control launch from which a gate "
-               "block takes two outputs, and four (0: the table names none).")
+               "block takes two outputs, and four (0: the table names none); the far key tiles of relative attention "
+               "from which a round's row takes them on binary16 tensor cores (0: never) and the rows times far keys "
+               "from which a prompt pass takes them on a kernel of their own (0: never).")
     for key, array, *_ in SKU_COUNTS:
         counts = (sku_counts or {}).get(key) or [0] * max(1, len(skus))
         out.append(f"inline constexpr int {array}[] = {{" + ", ".join(map(str, counts)) + "};")

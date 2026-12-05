@@ -645,6 +645,13 @@ int gemm_tuning_prefetch_experts(int tuning);
 // the rule its visits were timed with.  0, no count: without a table, where it names none, and on a GPU that runs the
 // table as an architecture's (arch_cc: gemm_tuning_auto's).
 void gemm_tuning_loop_gate(int tuning, int arch_cc, int* two, int* four);
+// The far key tiles of relative-position attention on the GPU this table names: the tiles from which a round's row
+// takes them on binary16 tensor cores (its attn_round_far: other bits for such a row, so a table names it for the
+// GPUs it was measured and its accuracy held on, and for no other) and the rows times far keys from which a prompt
+// pass takes them on a kernel of their own (its attn_far_pairs: the same bits).  A table's own counts, which no
+// table inherits.  0, never: without a table, where it names none, and on a GPU that runs the table as an
+// architecture's (arch_cc: gemm_tuning_auto's).
+void gemm_tuning_attn_far(int tuning, int arch_cc, int* round_far, int* far_pairs);
 // The table a device runs unless the options name one or none (option tuning=table; the engine and cuda_bench alike):
 // the device's own (gemm_tuning_for, by its name, else by its compute capability device_cc), where the loaded code
 // (compute capability code_cc, compiled_arch) has its kernels; else the loaded code's architecture's table, where it

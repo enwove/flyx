@@ -264,6 +264,12 @@ void gemm_tuning_loop_gate(int tuning, int arch_cc, int* two, int* four) {
   *four = own ? tables::kLoopGateFour[tuning] : 0;
 }
 
+void gemm_tuning_attn_far(int tuning, int arch_cc, int* round_far, int* far_pairs) {
+  const bool own = !arch_cc && tuning >= 0 && tuning < tables::kSkuCount;
+  *round_far = own ? tables::kAttnRoundFar[tuning] : 0;
+  *far_pairs = own ? tables::kAttnFarPairs[tuning] : 0;
+}
+
 int gemm_tuning_auto(const char* device_name, int device_cc, int code_cc, int* arch_cc,
                      bool (*compiled)(int tuning, int cc)) {
   if (!compiled) compiled = gemm_tuning_compiled_for;
