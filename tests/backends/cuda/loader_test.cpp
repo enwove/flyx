@@ -25,6 +25,7 @@
 #endif
 
 #include "backends/common/packed_rows.h"
+#include "backends/cuda/kernels/block_layout.h"
 #include "backends/cuda/loader/loader.h"
 #include "backends/cuda/runtime/offload/cold_pool.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
@@ -2085,6 +2086,23 @@ void drafter_dimensions() {
   require(kernel_limits(desc, &why), "largest padded DSpine tap row");
   ++desc.hidden;
   require(!kernel_limits(desc, &why), "DSpine tap padding would overflow");
+}
+
+// A staging slot's chunk of GGML-block rows (pack_rows, expert_mat) is at most the slot in the file too, so the core's
+// reads take every range the loader asks for (flyx_file_reads declines one past FLYX_FILE_READS_MAX_BYTES).
+void staging_file_ranges() {
+  int types = 0;
+  for (int dtype = 0; dtype <= FLYX_DT_GGML_Q2_0; ++dtype) {
+    const BlockLayout l = blocks_layout(dtype);
+    if (!l.values) continue;
+    ++types;
+    const std::string what = "block type " + std::to_string(dtype) + ": " + std::to_string(l.bytes) +
+                             " file bytes within its " + std::to_string(l.stride) + " payload bytes and " +
+                             std::to_string(l.scales) + " scales";
+    require(l.bytes <= l.stride + 2 * l.scales, what.c_str());
+  }
+  require(types >= 20, "every block type the kernels take checked");
+  require(kLoadSlotBytes <= FLYX_FILE_READS_MAX_BYTES, "a staging slot is a range the core reads");
 }
 
 void staging_width() {
@@ -7150,6 +7168,7 @@ int main(int argc, char** argv) {
     scratch_planes();
     drafter_dimensions();
     staging_width();
+    staging_file_ranges();
     certified_head_capability();
     trimmable_and_granularity();
     strata_scratch_rows();

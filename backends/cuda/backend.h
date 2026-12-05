@@ -553,6 +553,7 @@ struct CertScratch {
 // on the host, and copied to the device.
 struct LoadTimes {
   double pack_s = 0, copy_s = 0;
+  double read_s = 0;  // waits for the core's reads of the file (flyx_file_reads), apart from pack_s
   uint64_t file_bytes = 0;
 };
 
@@ -969,6 +970,9 @@ struct ModelAllocations {
 
 struct flyx_bmodel : ModelAllocations {
   bool cpu_expert_arithmetic = false;
+  // ABI 84: the core's reads of the model file (flyx_open_options::file_reads) while bind copies the weights; null
+  // outside open_model, and where the core gives none (the loader reads the mapping).
+  const flyx_file_reads* file_reads = nullptr;
   int ple_placement = FLYX_PLE_AUTO;
   bool ple_auto = false;  // ple_placement is auto's choice (the estimate's), not the options'
   uint64_t ple_hot_bytes = 0;

@@ -250,6 +250,8 @@ flyx_add_unit_test(qwen4exp_ops_test ops/ple/qwen4exp_test.cpp)
 add_test(NAME qwen4exp_ops COMMAND qwen4exp_ops_test)
 flyx_add_unit_test(direct_file_test core/os/direct_file_test.cpp)
 add_test(NAME direct_file COMMAND direct_file_test)
+flyx_add_unit_test(load_reads_test core/modelfile/load_reads_test.cpp)
+add_test(NAME load_reads COMMAND load_reads_test)
 flyx_add_unit_test(packed_rows_test backends/common/packed_rows_test.cpp)
 add_test(NAME packed_rows COMMAND packed_rows_test)
 flyx_add_unit_test(qwen4exp_e2e_test e2e/qwen4exp_test.cpp)
@@ -342,6 +344,7 @@ target_include_directories(strata_profile_test PRIVATE ${CMAKE_SOURCE_DIR} ${CMA
 add_executable(copy_calendar_test backends/cuda/copy_calendar_test.cpp)
 target_include_directories(copy_calendar_test PRIVATE ${CMAKE_SOURCE_DIR})
 flyx_add_unit_test(working_set_test backends/cuda/working_set_test.cpp Threads::Threads)
+flyx_add_unit_test(file_reads_test backends/cuda/file_reads_test.cpp)
 target_sources(working_set_test PRIVATE ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/working_set.cpp)
 add_executable(gemm_q8_tma_probe_test backends/cuda/gemm_q8_tma_probe_test.cpp)
 target_include_directories(gemm_q8_tma_probe_test PRIVATE ${CMAKE_SOURCE_DIR})
@@ -557,6 +560,7 @@ flyx_register_test(window_ring window_ring_test)
 flyx_register_test(strata_profile strata_profile_test)
 flyx_register_test(copy_calendar copy_calendar_test)
 flyx_register_test(working_set working_set_test)
+flyx_register_test(file_reads file_reads_test)
 flyx_register_test(gemm_q8_tma_probe gemm_q8_tma_probe_test)
 flyx_register_test(host_link host_link_test)
 add_test(NAME parked_edit COMMAND parked_edit_test ${ASSETS}/tiny.flyx)
@@ -912,6 +916,16 @@ if(TARGET flyx-cuda)
   set_tests_properties(scheduler_cuda PROPERTIES FIXTURES_REQUIRED assets)
 
   flyx_add_golden_test(golden_cuda_nvfp4 ARGS cuda nvfp4)
+  # The weights copied from the core's unbuffered reads of the file (FLYX_LOAD_READS=on: every range from the disk,
+  # none tested for the file cache) give the same tokens as through the mapping. Each load reads something, no byte
+  # twice, and takes every range it begins. Covered: the GGML blocks the tiny Q4_K model packs, and a MoE model's
+  # expert planes queued ahead of the weights between them (qwen4exp load-reads: every expert byte from the core's
+  # reads, at full residency and on the mapped path). The bf16 and NVFP4 tiny models make no read: every tensor of
+  # theirs is under upload_staged's 1 MiB cut, copied from the mapping.
+  flyx_add_golden_test(golden_cuda_quant_q4_k_load_reads ARGS cuda quant ${ASSETS}/quant_Q4_K.gguf
+                       FIXTURES gguf_assets ENV FLYX_LOAD_READS=on)
+  add_test(NAME qwen4exp_cuda_load_reads COMMAND qwen4exp_e2e_test ${qwen4exp_assets} cuda load-reads)
+  set_tests_properties(qwen4exp_cuda_load_reads PROPERTIES FIXTURES_REQUIRED qwen4exp_models LABELS "gpu;golden")
   # the generic implementation of every region (no fused overrides) must pass as well
   flyx_add_golden_test(golden_cuda_unfused ARGS cuda nvfp4 ENV FLYX_BACKEND_OPTIONS=fusion=0)
   flyx_add_golden_test(golden_cuda_pdl ARGS cuda ENV FLYX_BACKEND_OPTIONS=pdl=1)

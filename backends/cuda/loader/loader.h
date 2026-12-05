@@ -3,12 +3,15 @@
 // keeping transient dedup maps and double-buffered staging scoped to bind() instead of flyx_bmodel.
 #pragma once
 
+#include <algorithm>
 #include <functional>
 #include <memory>
+#include <span>
 #include <unordered_map>
 #include <vector>
 
 #include "backends/cuda/backend.h"
+#include "backends/cuda/loader/file_reads.h"
 #include "backends/cuda/loader/layout.h"
 #include "backends/cuda/runtime/working_set.h"
 
@@ -105,6 +108,8 @@ class WeightLoader {
   // Clears those notes, trimming nothing: for weights a block's binding reads again (and so notes again).
   void forget_read();
 
+  // Weight w's tensor, noted as asked for and read (asked_, read_, noted_).  Only on the thread that binds: those
+  // notes are not synchronized.
   const flyx_tensor_view* t(int w) const;
   // Whether a block's binding read weight w (anything the loader was asked for).  One that none read is a program
   // node's (FLYX_NODE_RES_MIX names its vector by weight index).
@@ -144,6 +149,10 @@ class WeightLoader {
   ExpertMat expert_mat(int w, int hot, bool mapped, std::shared_ptr<ColdMatrix>& cold, bool pinned_archive = true,
                        size_t layer_max_stride = 0);
   void describe_mapped_expert(int w, int hot, size_t layer_max_stride);
+  // Queues the core's reads of the file ranges expert_mat(w, hot, mapped, ...) copies (where the core reads the file:
+  // FileReads), so that the disk reads them while the load works on the blocks before.
+  void expert_ahead(int w, int hot, bool mapped);
+  bool reads_file() const { return reads_.active(); }
   // Drafter linear with zero-spike GPU streaming quantization directly into NVFP4 or Q8_0 when requested.
   Lin lin_quant(int w, DraftQuant q) { return lin_stack_quant({w}, q); }
   Lin lin_stack_quant(const std::vector<int>& ws, DraftQuant q, int* rows_out = nullptr,
@@ -172,6 +181,23 @@ class WeightLoader {
   VisionLin vision_lin_stack(const std::vector<int>& ws, int* rows_out = nullptr);
 
  private:
+  // How expert_mat copies a 3D expert weight at a split, and so the file ranges the core's reads are asked for: its
+  // only plan, which expert_ahead queues ahead from and expert_mat's loops take (FileReads matches a range queued
+  // ahead only on its exact start and length).
+  struct ExpertCopy {
+    size_t all = 0, E = 0, N = 0, K = 0;  // experts in the file, experts copied to the device, rows each, columns
+    bool direct = false;                  // mapped experts: every expert's rows copied, the cold ones to host pages
+    std::span<const int> order;           // direct: the experts in the order copied (empty: the file's)
+    // The NVFP4 and GGML-block copies, a staging slot's rows at a time (chunk 0: another format, copied otherwise):
+    // rows copied in all, each file_row bytes of the file from `file` on.
+    const uint8_t* file = nullptr;
+    size_t rows = 0, file_row = 0, chunk = 0;
+    bool reads() const { return chunk && order.empty(); }  // the chunks in the file's order: the core's reads of them
+    const uint8_t* at(size_t r0) const { return file + r0 * file_row; }
+    size_t rows_at(size_t r0) const { return std::min(chunk, rows - r0); }
+  };
+  ExpertCopy expert_copy(int w, int hot, bool mapped) const;
+  void queue_expert_reads(const ExpertCopy& c);  // reads_.ahead of each chunk, where c.reads()
   Lin pack_quantize_nvfp4(const std::vector<int>& ws, int* rows_out, const std::vector<RowOrder>& orders);
   void parallel_rows(size_t n, const std::function<void(size_t, size_t)>& fn);
 
@@ -193,6 +219,7 @@ class WeightLoader {
   std::unique_ptr<PackedQuantScratch> packed_scratch_;
   std::unique_ptr<LoadStaging> staging_;     // destroyed before packed_scratch_ (syncs st before scratch frees)
   std::unique_ptr<RowPool> pool_;            // destroyed before staging_ if unwinding without finish()
+  FileReads reads_;                          // the core's reads of the file for the copies (flyx_bmodel::file_reads)
   LoadTimes times_{};
 };
 
