@@ -149,6 +149,7 @@ The following tests FAILED:
 | Test(s) | Scope |
 |---|---|
 | `layering`, `numerics`, `docs` | Static gates: directory include boundaries (`tools/check_layering.py`), `docs/design/numerics.md` launcher/test coverage (`tools/check_numerics.py`), public doc links and hygiene (`tools/check_docs.py`). |
+| `check_ptx` | `tools/check_ptx.py`'s scan (section 4) on PTX the test writes: the miscompiled staging destination's read, ahead of a loop and in its body, any read no path has written, and an address's that only a loop's earlier iteration has written (a memory operand's, an inner loop's), found; a read some path has written (a branch's either side, a predicated write, a function's other blocks; a loop's earlier iteration, of a value but an address, a predicate, or an address written ahead of the loop too) not; destinations and reads by the instruction's form (vectors, pairs, sinks, memory operands, barriers, calls, inline asm, `brx.idx`'s targets, line directives); a finding's line; a build tree's compile command made into one PTX command an architecture (a launcher left out, `--arch`, `--nvcc`). No toolkit. |
 | `gpu_preflight` | Before every GPU test (their fixture): fails, naming the processes, when the GPU already has more than `FLYX_TEST_GPU_MAX_USED_MIB` (2560) in use; skipped without `nvidia-smi` (section 2). |
 | `make_assets`, `make_gguf_assets` | Fixture generators: tiny Qwen3.5 + DFlash2 (BF16/NVFP4), + DFlash, + DSpine (and with a window of 8) and a tiny DSpark as DeepSpec saves one, with float64 reference golden outputs, tiny Qwen3 with `transformers` golden outputs, and GGUF fixtures across all GGML block types. |
 | `reference_vs_transformers` | Checks `python/reference` float64 reference against HuggingFace `transformers`. |
@@ -185,7 +186,62 @@ The following tests FAILED:
 
 ---
 
-## 4. CUDA Graph Tracing on Windows (CUPTI)
+## 4. The PTX Scan (a New CUDA Toolkit)
+
+`tools/check_ptx.py` compiles the CUDA units of a configured build tree to PTX and finds a register read before its
+function computes it. CUDA 13.4's NVVM (its straight-line strength reduction) based `k_moe_mxfp4_mxfp8_mma`'s staging
+destination `&S.rows[r]` on `&sm.rids[r]` and issued the sum before computing `&sm.rids[r]`, so its `cp.async` wrote
+outside the tiles; the MoE and flash kernels' staging loops index their destinations through `opaque()`
+([device.cuh](../backends/cuda/kernels/common/device.cuh)) against it. A finding is a read of a register the function
+writes somewhere:
+
+- where no path from the function's entry has written it: 13.4's sum, ahead of the staging loop;
+- where only a loop's earlier iteration has written it, in an address (the register in a memory operand, or read by an
+  instruction an address is computed from): the same misorder in a loop's body, which gives the first iteration a
+  garbage address and every other the iteration before's (`k_moe_blocks_q8_mmq`'s staging computes its destinations
+  in its loop's body).
+
+What the scan cannot tell from a correct read it does not find: a register the function never writes (an undefined
+value, read where any value serves); a value other than an address, or a predicate, that only a loop's earlier
+iteration has written (NVVM leaves values undefined on a loop's first iteration that uses them from the second alone:
+the GGML block GEMMs' float32 accumulators, thousands of such reads); and a misordered read of a register that a path
+taking no loop round has written (ahead of the loop, say), which reads that value as a value carried round the loop
+does. Run it when the CUDA toolkit changes (the release's, CI's, a machine's `nvcc`), and after writing a staging loop
+that indexes two shared arrays with one index:
+
+```sh
+cmake --preset dev -B ~/flyx-ptx -DFLYX_CUDA_ARCHS='80-real;89-real;90-real;100-real;120-real'   # configured, not built
+python tools/check_ptx.py ~/flyx-ptx                                        # the toolkit the tree was configured with
+python tools/check_ptx.py ~/flyx-ptx --nvcc /usr/local/cuda-13.4/bin/nvcc   # another toolkit's
+```
+
+Each unit's compile command (`ninja -t commands`) runs with `-ptx` once for each architecture the unit is built for
+(`--arch 120`: that one alone; a unit of an architecture-specific target, sm_120a's, keeps its own), after the commands
+that generate the headers the units include; nothing else is built. A `dev` tree of the release's five architectures,
+the tests' and benchmarks' units with the backend's, is 77 units and 369 PTX files: about 3.5 minutes with CUDA 13.4
+on 64 cores, 3 with CUDA 13.0 (`-j`, every core by default). With nothing found it ends
+
+```text
+check_ptx: 0 findings in 369 PTX files of 77 units
+```
+
+and exits 0. A finding is a line of its own (the PTX file and line, the function, the register, `read where no path has
+written it` or `read into an address where only a loop's earlier iteration has written it`, the instruction, a line
+that writes the register), and the exit status 1; 2 when a unit did not compile. With the `opaque()` of
+`moe_mxfp4_mxfp8.cu`'s row staging taken out (`&S.rows[r][16 * c]`), CUDA 13.4 gives six, one for each instance of
+`k_moe_mxfp4_mxfp8_mma` (`--units moe_mxfp4_mxfp8 --keep /work/ptx_s`); CUDA 13.0 none:
+
+```text
+/work/ptx_s/flyx_cuda_sm120a__kernels_moe_mxfp4_mxfp8.compute_120a.ptx:183: _ZN4flyx4cuda51_GLOBAL__N__477f70b1_18_moe_mxfp4_mxfp8_cu_5c27de6621k_moe_mxfp4_mxfp8_mmaILb0ELb1ELi32ELi8EEEvPKhS4_S4_S4_iPKfiiiPKNS0_7MoeTaskEPKiSB_iNS0_6MoeActEPfi: %r15 read where no path has written it: mad.lo.s32 %r70, %r8, 540, %r15 (written at line 188)
+```
+
+`--keep DIR` keeps the PTX, `--units REGEX` scans the units whose object path matches, `--ptx FILE...` scans PTX made
+otherwise (`nvcc -keep`). It is no ctest, needing a toolkit and minutes of compiling; the ctest `check_ptx`
+([check_ptx_test.py](../tests/tools/check_ptx_test.py)) checks the scan on PTX it writes, no toolkit needed.
+
+---
+
+## 5. CUDA Graph Tracing on Windows (CUPTI)
 
 When configured with `FLYX_TESTS=ON` and CUPTI headers + `cupti.lib` present (optional `cufilt.lib` + `nv_decode.h` for symbol demangling), CMake builds `flyx-trace`. Place the matching CUPTI runtime DLL on `PATH`:
 
@@ -202,7 +258,7 @@ The TSV logs GPU kernel, copy, and memset intervals (`%p` expands PID for multi-
 
 ---
 
-## 5. Coding Agent & Dashboard Checks
+## 6. Coding Agent & Dashboard Checks
 
 ### Dashboard Tests
 
