@@ -10833,9 +10833,11 @@ void test_offload_policy_reopen_invariants(const std::string& model, flyx_backen
       g_mapped_read_bytes_per_ms = 1e12;
       g_est_gather_row = 32ull << 20;
       g_size_add_gather = true;
-      g_allocator_experts = 3;
-      g_allocator_experts_plain = 6;
-      g_free_vram = g_target_bytes + (512ull << 20) + reserve + 8 * g_expert_bytes;
+      // The device takes the splits the estimate gives (no allocator limit, and 32 MiB past the 20 MB the mock's
+      // session runs over the estimate's at the drafter's split): the mapped path stands on the estimate's word.  A
+      // refusal at a split that estimate fit would hand it back to plain decoding's own load instead
+      // (doubt_mapped_path), whose CPU path then fails the load naming a split (run_main_elastic_tests' scenario 4).
+      g_free_vram = g_target_bytes + (512ull << 20) + reserve + 8 * g_expert_bytes + (32ull << 20);
       g_round_delay_us_fn = [](int dk, int w, bool) {
         if (dk == 0 && w == 0) return 2000;
         if (dk == 0 && w > 0) return 25000;  // slow lookup -> disabled with gather reclaim
