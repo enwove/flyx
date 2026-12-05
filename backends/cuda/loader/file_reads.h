@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// The core's reads of the model file during open (flyx_file_reads, ABI 83) for the loader's copies: a range's bytes
+// The core's reads of the model file during open (flyx_file_reads, ABI 84) for the loader's copies: a range's bytes
 // from the core's buffer where the core read them from the disk, from the mapping where it declined (the same bytes).
 #pragma once
 

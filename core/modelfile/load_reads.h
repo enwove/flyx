@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// The core's reads of a model file's bytes while a backend opens the model (flyx_file_reads, ABI 83): from the disk
+// The core's reads of a model file's bytes while a backend opens the model (flyx_file_reads, ABI 84): from the disk
 // past the file cache, two large reads in flight, rather than through the mapping a page fault at a time.
 #pragma once
 

@@ -155,7 +155,7 @@ export default {
     "List files": "列出文件", "Path on the server's machine": "服务器上的路径",
     "A .gguf or .flyx file, loaded as it is. To list a folder's models here, start flyx serve with --models-dir FOLDER.":
     "一个 .gguf 或 .flyx 文件，直接加载。想在这里列出某个文件夹里的模型，用 --models-dir 文件夹 启动 flyx serve。",
-    "Load settings": "加载设置", "Reset to what is loaded": "恢复为当前加载的设置", "Choose a model on the left": "在左侧选择一个模型",
+    "Load settings": "加载设置", "Reset to what is loaded": "恢复为当前加载的设置", "Reset to the defaults": "恢复为默认设置", "Reset to the last load": "恢复为上次加载的设置", "Auto is decided as the model loads, from the GPU and host memory free then.": "自动项在模型加载时决定，依据当时空闲的显存和内存。", "Choose a model on the left": "在左侧选择一个模型",
     "This is the model being served.": "这是正在服务的模型。", "A file on the server's machine.": "服务器上的一个文件。",
     "From Hugging Face: fetched first if it is not on this machine.": "来自 Hugging Face：本机没有的话先下载。",
     "Tokens. Auto: 32,768, or what fits.": "Token 数。自动：32,768，或放得下的最大值。", "KV cache": "KV 缓存",
@@ -182,7 +182,7 @@ export default {
     // model page: the status bar, the places models come from, the box that loads
     "Drafting": "投机解码", "Load the last model again": "重新加载上次的模型", "Loaded last": "上次加载",
     "Pick one in the model library: from Hugging Face, or one on this machine.": "到「模型库」里选一个：来自 Hugging Face，或者本机已有的。",
-    "Current model": "当前模型", "Model library": "模型库", "Explore the model library": "浏览模型库", "Change the settings": "修改设置",
+    "Current model": "当前模型", "Model library": "模型库", "Explore the model library": "浏览模型库",
     "What the next model loads with. The model being served takes a change when it is reloaded.": "下一次加载模型时使用这些设置。正在服务的模型要重新加载后才生效。",
     "What the next model loads with.": "下一次加载模型时使用这些设置。",
     "Search Hugging Face, or give a repository: org/name": "搜索 Hugging Face，或直接填仓库名：org/name",

@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// The CUDA loader's FileReads over flyx_file_reads (ABI 83): every ticket begun is ended once, a range queued ahead is
+// The CUDA loader's FileReads over flyx_file_reads (ABI 84): every ticket begun is ended once, a range queued ahead is
 // the one a get takes, ranges passed over are given back, a declined range reads the mapping; and over the core's
 // LoadReads, the bytes of a model file's mapping whatever the order.
 

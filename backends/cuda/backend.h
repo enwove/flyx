@@ -431,6 +431,9 @@ uint64_t host_pinned_budget();
 // machine with 4.16 GB available (RTX 5070 Ti, Windows 11 26300, driver 610.88), so the engine's host room
 // (os::system_memory's available memory) is what bounds what a load pins there.
 uint64_t pinned_left(uint64_t budget, uint64_t usage);
+// flyx_backend_api::host_pinned (ABI 83): the process's usage of that segment and the most it may hold (the budget less
+// the reserve), from one reading; *cap 0 where nothing caps it.
+int host_pinned(uint64_t* usage, uint64_t* cap);
 // CUDA VMM allocation granularity (typically 2 MiB; fallback 2 MiB if VMM is unavailable).
 size_t vmm_granularity();
 size_t vmm_piece_bytes();
@@ -953,7 +956,7 @@ struct ModelAllocations {
 
 struct flyx_bmodel : ModelAllocations {
   bool cpu_expert_arithmetic = false;
-  // ABI 83: the core's reads of the model file (flyx_open_options::file_reads) while bind copies the weights; null
+  // ABI 84: the core's reads of the model file (flyx_open_options::file_reads) while bind copies the weights; null
   // outside open_model, and where the core gives none (the loader reads the mapping).
   const flyx_file_reads* file_reads = nullptr;
   int ple_placement = FLYX_PLE_AUTO;

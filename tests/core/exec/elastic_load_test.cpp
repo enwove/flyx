@@ -289,6 +289,20 @@ bool g_pinned_only_offload = false;
 uint64_t g_expert_pin_budget = 0;
 bool g_pin_fallback_cpu = false;
 int g_model_dense_layers = 8;
+// The process's page-locked memory (flyx_backend_api::host_pinned, Windows' WDDM budget), where g_pin_cap is nonzero:
+// the most it may hold (g_pin_cap), what it holds beside the open model (g_pin_other), and the open model's own pins (a
+// mapped split's cold experts' host pages, as its estimate prices them: offload_pinned_bytes).  A session pins its host
+// bytes (flyx_seq_size::pinned), and one past the room left (cap less usage) is short (pinned_short), as CUDA's.
+// g_pin_cap_at_open: the cap an open leaves behind it (another program's pins taken or let go of during it).
+uint64_t g_pin_cap = 0, g_pin_other = 0, g_open_pins = 0, g_pin_cap_at_open = 0;
+// flyx_memory_info::process as a system that tells a process's share: all the device memory the process holds.
+bool g_report_process = false;
+
+int hook_host_pinned(uint64_t* usage, uint64_t* cap) {
+  *usage = g_pin_cap ? g_pin_other + g_open_pins : 0;
+  *cap = g_pin_cap;
+  return 0;
+}
 
 int desc_max_swa_window(const flyx_model_desc* desc) {
   int w = 0;
@@ -618,6 +632,14 @@ int hook_open(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_b
     g_free_vram -= std::min(g_free_vram, g_external_alloc_on_open);
     g_external_alloc_on_open = 0;
   }
+  if (g_pin_cap) {
+    flyx_load_estimate est{};
+    g_est_quiet = true;
+    hook_estimate_load(desc, opts, g_free_vram, g_total_vram, &est);
+    g_est_quiet = false;
+    g_open_pins = est.offload_pinned_bytes;
+  }
+  if (g_pin_cap_at_open) g_pin_cap = std::exchange(g_pin_cap_at_open, 0);
   // Forward to cpu_ref without CUDA-specific backend options (cpu_ref rejects unknown keys).
   flyx_open_options clean = *opts;
   clean.options = "";
@@ -629,6 +651,7 @@ int hook_open(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_b
 
 void hook_close(flyx_bmodel* m) {
   if (m) --g_open_now;
+  if (m) g_open_pins = 0;
   if (m && ++g_closes == g_shrink_at_close) g_free_vram -= std::min(g_free_vram, g_shrink_bytes);
   g_backend->close(m);
 }
@@ -759,6 +782,11 @@ int hook_size(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out)
     out->host += g_session_host_bytes + (width > 512 ? g_wide_session_host_bytes : 0) +
                  uint64_t(std::max(layout->max_ctx, 0)) * g_session_host_per_ctx;
   }
+  if (!rc) {
+    out->pinned = out->host;
+    const uint64_t used = g_pin_other + g_open_pins, room = g_pin_cap > used ? g_pin_cap - used : 0;
+    out->pinned_short = g_pin_cap && out->pinned > room ? out->pinned - room : 0;
+  }
   if (!rc && g_seq_qsa_round_bytes) out->qsa_round_bytes = g_seq_qsa_round_bytes;
   if (!rc && g_seq_qsa_prompt_bytes) out->qsa_prompt_bytes = g_seq_qsa_prompt_bytes;
   if (!rc && g_auto_switch >= 0 && layout->method == FLYX_KV_AUTO) out->strata_from = g_auto_switch;
@@ -826,6 +854,7 @@ int hook_memory(flyx_bmodel* m, flyx_memory_info* out) {
     out->workspace = g_ws_fixed + uint64_t(g_ws_rows) * g_ws_per_row + (g_ws_rows > 256 ? g_widen_extra_ws : 0);
     out->free = g_free_vram - std::min(g_free_vram, out->weights + out->workspace + g_scratch_live + g_seq_alloc_live);
     out->reserve_floor = g_reserve_floor;
+    if (g_report_process) out->process = out->weights + out->workspace + g_scratch_live + g_seq_alloc_live;
     return 0;
   }
   if (g_split_memory) {
@@ -1198,6 +1227,8 @@ void reset_hooks() {
   g_gpu_only_kv = false;
   g_expert_pin_budget = 0;
   g_pin_fallback_cpu = false;
+  g_pin_cap = g_pin_other = g_open_pins = g_pin_cap_at_open = 0;
+  g_report_process = false;
   g_model_dense_layers = 8;
   g_window_kv_row_bytes = 0;
   g_swa_window = 0;
@@ -2866,9 +2897,11 @@ void qsa_probe_cache(const std::string& model) {
             after.out == want && after.opens == second.opens,
         what("a damaged record", damaged) + "; then " + what("rewritten", after));
   // The record's free GPU memory bounds, at each edge and just past it, for plain decoding reading every QSA position
-  // exactly and rounding the ones it keeps in host memory, with one session and four: from what plain decoding's
-  // placement left unused beside every session it plans below the record's free memory, up (exact) or up to the
-  // record's free memory (rounded).  At every point the drafted load gives the tokens of a drafter-free load there; it
+  // exactly and rounding the ones it keeps in host memory, with one session and four.  Exact (every position on the
+  // GPU, where less room would round): from what plain decoding's placement left unused beside every session it plans,
+  // up.  Rounded: from where its session still fits with every position in host memory (no split takes the CPU's
+  // arithmetic here), up to just short of the room for every position on the GPU, whatever the sessions
+  // (Engine::plain_probe_bounds).  At every point the drafted load gives the tokens of a drafter-free load there; it
   // takes the record (left as it was) within the bounds and loads the target alone first past them (a new record).
   for (const bool exact : {true, false}) {
     for (const int sessions : {1, 4}) {
@@ -2891,13 +2924,19 @@ void qsa_probe_cache(const std::string& model) {
       const Drafted made = drafted(at(base), sessions);
       const Kept rec = kept();
       check(made.loaded && made.drafter == "mtp" && made.out == plain_tokens(at(base), sessions) && rec.ok &&
-                rec.rounded == !exact && rec.lo <= base && rec.hi == (exact ? UINT64_MAX : base),
+                rec.rounded == !exact && rec.lo <= base &&
+                (exact ? rec.hi == UINT64_MAX : rec.lo < base && base < rec.hi && rec.hi != UINT64_MAX),
             what(("bounds made, " + where).c_str(), made) + " [" + std::to_string(rec.lo) + ", " +
                 std::to_string(rec.hi) + "] at " + std::to_string(base));
       std::vector<std::pair<uint64_t, bool>> points = {{rec.lo, true}, {base, true}};
       if (rec.lo > 0) points.emplace_back(rec.lo - 1, false);
-      if (exact) points.emplace_back(base + 2 * g_expert_bytes, true);
-      else points.emplace_back(base + 1, false);
+      if (exact) {
+        points.emplace_back(base + 2 * g_expert_bytes, true);
+      } else if (rec.hi != UINT64_MAX) {
+        points.emplace_back(base + 1, true);
+        points.emplace_back(rec.hi, true);
+        points.emplace_back(rec.hi + 1, false);
+      }
       for (const auto& [free, within] : points) {
         put(rec);
         const auto want_there = plain_tokens(at(free), sessions);
@@ -2957,6 +2996,384 @@ void qsa_probe_cache(const std::string& model) {
   check(off.loaded && off.out == want && off.opens == first.opens,
         what("records off", off));
   std::filesystem::remove_all(dir, ec);
+}
+
+// flyx serve's defaults on a QSA MoE model (v0.3.1's load profile, gap 1): the model's own MTP, --ctx max, K/V host
+// memory as the machine leaves it, the sessions a load plans by default.  The record's bounds were the room left
+// beside every session such a load plans, eight full-context bills, which none left: a record held only at the very
+// free memory it was made at, and every start loaded the target alone first (Qwen4-35B UD-IQ4_XS on an RTX 5070 Ti:
+// 16-18 s a start).  A record made at one free GPU and host memory holds near it, the drafted load opening once with
+// the QSA store a drafter-free load there gives (the copied choice: qsa_host=1, rounded, or qsa_host_store=exact) and
+// its tokens; where the GPU could hold every position, so that plain decoding reads them all exactly, it does not
+// hold and the target loads alone first again.  Where a split past the pinned budget would take the CPU's arithmetic,
+// the bounds keep to the session as plain decoding placed it, and host memory is bounded above as below.  Where the
+// target keeps head copies only its rounds read (flyx_memory_info::speed), plain decoding gives them back once its
+// room falls short of every position by that much or less (plan_memory: speed_in_the_way) and reads them all exactly:
+// the GPU's upper bound stops that much lower (PR #206 review, M1).
+void qsa_probe_serve(const std::string& model) {
+  const std::string dir = (std::filesystem::temp_directory_path() / "flyx-plain-probe-serve").string();
+  const std::string fresh_dir = dir + "-fresh";
+  std::error_code ec;
+  static uint64_t ram_free;  // the host memory the machine reports available
+  const os::ScopedHostMemoryForTest host([] {
+    os::HostMemory m;
+    m.total = m.host_total = 64ull << 30;
+    m.available = m.host_available = ram_free;
+    return m;
+  });
+  // The model's 128 positions (its context, --ctx max's) take 8 MiB each on the GPU, a GiB for all of them, past the
+  // room plain decoding's split of six experts leaves: the rest in host memory, rounded.
+  static uint64_t pin_budget, speed;
+  auto at = [](uint64_t vram, uint64_t ram) {
+    auto eo = pass_width_setup(4096);
+    g_model_experts = 8;
+    g_expert_bytes = 256ull << 20;
+    g_mtp_bytes = 160ull << 20;
+    g_qsa_host_row = 4096;
+    g_max_prefill_rows = 1024;
+    g_session_bytes = 0;
+    g_seq_per_ctx_bytes = g_kv_row_bytes = 8ull << 20;
+    g_strata = true;
+    g_expert_pin_budget = pin_budget;
+    g_pin_fallback_cpu = pin_budget != 0;
+    g_speed_bytes = speed;
+    eo.backend_options = "expert_path=mapped,qsa_stage=0";
+    eo.joint_fit = eo.plan_switch = "off";
+    eo.kv = FLYX_KV_DEFAULT;
+    eo.ctx_max = true;
+    eo.ctx_given = false;
+    eo.kv_gpu = -1;
+    eo.kv_ram = -1;
+    eo.ram_reserve = 0;
+    eo.drafter = "";  // the model's own
+    eo.speculative = eo.lookup = true;
+    g_free_vram = vram;
+    ram_free = ram;
+    return eo;
+  };
+  // The one record (in `in`, else dir): its text (key and line), its bounds and store; its file in *file.
+  auto record = [&](uint64_t* lo, uint64_t* hi, uint64_t* ram_lo, uint64_t* ram_hi, int* rounded,
+                    std::filesystem::path* file = nullptr, const std::string& in = std::string()) {
+    std::string text;
+    for (const auto& e : std::filesystem::directory_iterator(in.empty() ? dir : in, ec))
+      if (e.path().filename().string().rfind("plain-probe-", 0) == 0) {
+        std::ifstream f(e.path(), std::ios::binary);
+        text.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+        if (file) *file = e.path();
+      }
+    const size_t eol = text.find('\n');
+    std::istringstream line(eol == std::string::npos ? std::string() : text.substr(eol + 1));
+    int experts = 0, cpu = 0;
+    unsigned long long l = 0, h = 0, rl = 0, rh = 0;
+    *rounded = -1;
+    if (line >> *rounded >> experts >> cpu >> l >> h >> rl >> rh) *lo = l, *hi = h, *ram_lo = rl, *ram_hi = rh;
+    return text;
+  };
+  struct Start {
+    bool loaded = false;
+    int opens = 0;
+    std::string drafter, copied, err;
+    int ctx = 0;
+    std::vector<int32_t> out;
+  };
+  // A serve start: the drafted load, its opens, the QSA store it copied from plain decoding's answer, its tokens.
+  auto start = [&](uint64_t vram, uint64_t ram, const std::string& in) {
+    set_profile_dir(in);
+    Start s;
+    auto eo = at(vram, ram);
+    g_open_calls = 0;
+    Engine e;
+    s.loaded = e.load(model, eo, &s.err, 0);
+    s.opens = g_open_calls;
+    s.copied = "qsa_host=" + interfaces::backend_opt_get(g_opaque_options, "qsa_host") +
+               " qsa_host_store=" + interfaces::backend_opt_get(g_opaque_options, "qsa_host_store");
+    if (s.loaded) s.drafter = e.drafter(), s.ctx = e.options().max_ctx, s.out = tokens(e);
+    set_profile_dir(dir);
+    return s;
+  };
+  // A drafter-free load there (plain decoding's tokens) and a drafted load with no record (a fresh probe's choice).
+  auto plain_tokens = [&](uint64_t vram, uint64_t ram) {
+    auto eo = at(vram, ram);
+    eo.drafter = "none";
+    eo.speculative = eo.lookup = false;
+    std::string err;
+    Engine e;
+    return e.load(model, eo, &err, 0) ? tokens(e) : std::vector<int32_t>{};
+  };
+  auto fresh = [&](uint64_t vram, uint64_t ram) {
+    std::filesystem::remove_all(fresh_dir, ec);
+    return start(vram, ram, fresh_dir);
+  };
+  enum class Case { serve, cpu_split, speed };
+  for (const Case c : {Case::serve, Case::cpu_split, Case::speed}) {
+    std::filesystem::remove_all(dir, ec);
+    const bool pinned_short = c == Case::cpu_split;
+    pin_budget = pinned_short ? 1ull << 30 : 0;  // two cold experts pin, eight do not: the CPU's arithmetic
+    // Head copies of 512 MiB, kept: every expert resident (more free memory goes to the passes and the session's room,
+    // not to more experts) and 256 MiB of room more, so that the copies leave a session of its least device part.
+    speed = c == Case::speed ? 512ull << 20 : 0;
+    at(0, 0);
+    const uint64_t vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes +
+                          (c == Case::speed ? 8 : 6) * g_expert_bytes + (128ull << 20) + 256 * g_ws_per_row +
+                          (128ull << 20) + (c == Case::speed ? speed + (256ull << 20) : 0);
+    const uint64_t ram = 24ull << 30;
+    const std::string name = pinned_short     ? "serve defaults, a split past the pinned budget"
+                             : c == Case::speed ? "serve defaults, head copies plain decoding gives back"
+                                                : "serve defaults";
+    const Start made = start(vram, ram, dir);
+    uint64_t lo = 0, hi = 0, ram_lo = 0, ram_hi = 0;
+    int rounded = -1;
+    std::filesystem::path rec_file;
+    const std::string rec = record(&lo, &hi, &ram_lo, &ram_hi, &rounded, &rec_file);
+    // Where a split could take the CPU's arithmetic, host memory above is bounded as below (the 128 positions are placed
+    // in 1,024-position steps: none on the GPU here, so the session as placed is the one with every position in host
+    // memory, and the GPU's bound below is the same).
+    check(made.loaded && made.drafter == "mtp" && made.opens >= 2 && made.ctx == 128 && rounded == 1 &&
+              lo + (64ull << 20) < vram && vram < hi && hi != UINT64_MAX && ram_lo < ram &&
+              (ram_hi == UINT64_MAX) != pinned_short && made.copied == "qsa_host=1 qsa_host_store=",
+          name + ": the first start loads the target alone first and records its rounded store (" +
+              std::to_string(made.opens) + " opens, context " + std::to_string(made.ctx) + ", " + made.copied + ") [" +
+              std::to_string(lo) + ", " + std::to_string(hi) + "] at " + std::to_string(vram) + ": " + made.err);
+    if (c == Case::speed) {
+      // The same placement and room with no copies (free memory that much less): plan_memory gives the copies back
+      // once the room falls short of every position by them or less (speed_in_the_way), and a fresh load there reads
+      // every position exactly where the GPU then holds them; the upper bound stops that much lower than without them
+      // (PR #206 review, M1).  This fake's placer puts positions on the GPU only with room for more than one whole
+      // session, so no free memory reaches that window here: the bound itself is what holds it.
+      const std::string bare_dir = dir + "-bare";
+      std::filesystem::remove_all(bare_dir, ec);
+      speed = 0;
+      const Start bare = start(vram - (512ull << 20), ram, bare_dir);
+      speed = 512ull << 20;
+      uint64_t bare_lo = 0, bare_hi = 0, bare_ram_lo = 0, bare_ram_hi = 0;
+      int bare_rounded = -1;
+      record(&bare_lo, &bare_hi, &bare_ram_lo, &bare_ram_hi, &bare_rounded, nullptr, bare_dir);
+      const uint64_t bare_vram = vram - (512ull << 20);
+      check(bare.loaded && bare_rounded == 1 && bare_hi != UINT64_MAX && bare_hi > bare_vram && hi > vram &&
+                bare_hi - bare_vram == hi - vram + speed && bare_vram - bare_lo == vram - lo,
+            name + ": the upper bound stops the copies' bytes lower than the same room's without them (" +
+                std::to_string(hi - vram) + " past the free memory with them, " + std::to_string(bare_hi - bare_vram) +
+                " without; lower bounds " + std::to_string(vram - lo) + " and " + std::to_string(bare_vram - bare_lo) +
+                " below): " + bare.err);
+      std::filesystem::remove_all(bare_dir, ec);
+    }
+    // Later starts at the free memory another program's use moves: one open fewer, the copied choice and the tokens a
+    // drafter-free load there gives.  On the GPU's side 64 MiB either way (eight positions; plain decoding's split
+    // keeps a different count of them on the GPU), the record's own edges; on the host's, 2 GiB either way.
+    struct Point {
+      uint64_t vram, ram;
+      bool within;
+    };
+    std::vector<Point> points = {{vram, ram, true},
+                                 {vram + (64ull << 20), ram, true},
+                                 {hi, ram, true},
+                                 {hi + 1, ram, false},
+                                 {lo, ram, true},
+                                 {lo - 1, ram, false},
+                                 {vram, ram + (2ull << 30), true},
+                                 {vram, ram - (2ull << 30), true}};
+    points.push_back({vram - (64ull << 20), ram, true});
+    if (pinned_short) points.push_back({vram, ram_hi + 1, false});
+    else points.push_back({vram, ram + (16ull << 30), true});
+    // Where the room holds every position (eight experts and the GiB of positions): plain decoding reads them exactly.
+    points.push_back({hi + 1 + 8 * g_expert_bytes, ram, false});
+    for (const Point& p : points) {
+      // The record as the first start made it, alone.
+      std::filesystem::remove_all(dir, ec);
+      std::filesystem::create_directories(dir, ec);
+      std::ofstream(rec_file, std::ios::binary) << rec;
+      const Start fresh_start = fresh(p.vram, p.ram);
+      const auto want = plain_tokens(p.vram, p.ram);
+      const Start s = start(p.vram, p.ram, dir);
+      uint64_t l2 = 0, h2 = 0, r2 = 0, rh2 = 0;
+      int rounded2 = -1;
+      const std::string after = record(&l2, &h2, &r2, &rh2, &rounded2);
+      const std::string step = name + ": a start at " + std::to_string(p.vram) + " GPU (" +
+                               (p.vram >= vram ? "+" + std::to_string(p.vram - vram) : "-" + std::to_string(vram - p.vram)) +
+                               "), " + std::to_string(p.ram >> 20) + " MiB host free, " +
+                               (p.within ? "within" : "past") + " the record's bounds: " + std::to_string(s.opens) +
+                               " opens (fresh " + std::to_string(fresh_start.opens) + "), " + s.copied + " (fresh " +
+                               fresh_start.copied + ")";
+      check(s.loaded && fresh_start.loaded && want.size() == 12 && s.out == want && fresh_start.out == want &&
+                s.copied == fresh_start.copied && s.ctx == fresh_start.ctx && (after == rec) == p.within &&
+                (p.within ? s.opens < fresh_start.opens : s.opens == fresh_start.opens),
+            step + ": " + s.err);
+    }
+  }
+  pin_budget = speed = 0;
+  std::filesystem::remove_all(dir, ec);
+  std::filesystem::remove_all(fresh_dir, ec);
+}
+
+// The cap on the process's page-locked memory (Windows' WDDM budget: flyx_backend_api::host_pinned) moves plain
+// decoding's session as well (PR #206 review, M2): a session that pins past what the process may still pin is not
+// placed, and a load of the default context then fits the longest the GPU holds alone, which reads every QSA position
+// exactly.  A record of a rounded store holds where the cap leaves room for what plain decoding's load pins beside what
+// the process held before it (its own pins and its session's): at that room exactly the drafted load takes it, a byte
+// less it loads the target alone first.  The record is checked again once the drafted load has opened, at the open's
+// own figures: a cap lowered, or GPU memory let go of, during the open (another program's) fails that load, and the
+// target loads alone first.  Every start gives the copied store, the context and the tokens a start with no record
+// gives there.
+void qsa_probe_pinned(const std::string& model) {
+  const std::string dir = (std::filesystem::temp_directory_path() / "flyx-plain-probe-pinned").string();
+  const std::string fresh_dir = dir + "-fresh";
+  std::error_code ec;
+  const os::ScopedHostMemoryForTest host([] {
+    os::HostMemory m;
+    m.total = m.host_total = 64ull << 30;
+    m.available = m.host_available = 24ull << 30;
+    return m;
+  });
+  // The default context (8192 positions asked, 4096 at least: not --ctx max), 64 KiB a position on the GPU: the 320 MiB
+  // of room beside plain decoding's split of six experts holds 5120 of them, the rest in host memory (rounded), or 5120
+  // on the GPU alone.  The process holds 1 GiB page-locked beside the load; the cap is the test's.  The system tells
+  // the process's GPU memory (flyx_memory_info::process), which the check after the open reads.
+  struct Mem {
+    uint64_t vram, cap, cap_at_open = 0, freed_at_open = 0;
+  };
+  auto at = [](const Mem& m) {
+    auto eo = pass_width_setup(8192);
+    g_model_experts = 8;
+    g_expert_bytes = 256ull << 20;
+    g_mtp_bytes = 160ull << 20;
+    g_qsa_host_row = 4096;
+    g_max_prefill_rows = 1024;
+    g_session_bytes = 0;
+    g_seq_per_ctx_bytes = g_kv_row_bytes = 64ull << 10;
+    g_strata = true;
+    g_report_process = true;
+    g_pin_cap = m.cap;
+    g_pin_other = 1ull << 30;
+    g_pin_cap_at_open = m.cap_at_open;
+    g_external_free_on_open = m.freed_at_open;
+    eo.backend_options = "expert_path=mapped,qsa_stage=0";
+    eo.joint_fit = eo.plan_switch = "off";
+    eo.kv = FLYX_KV_16;
+    eo.ctx_given = false;
+    eo.kv_gpu = -1;
+    eo.kv_ram = -1;
+    eo.ram_reserve = 0;
+    g_free_vram = m.vram;
+    return eo;
+  };
+  // The one record's text, its GPU bounds and its page-locked need; its file in *file.
+  auto record = [&](uint64_t* lo, uint64_t* hi, uint64_t* need, std::filesystem::path* file = nullptr) {
+    std::string text;
+    for (const auto& e : std::filesystem::directory_iterator(dir, ec))
+      if (e.path().filename().string().rfind("plain-probe-", 0) == 0) {
+        std::ifstream f(e.path(), std::ios::binary);
+        text.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+        if (file) *file = e.path();
+      }
+    const size_t eol = text.find('\n');
+    std::istringstream line(eol == std::string::npos ? std::string() : text.substr(eol + 1));
+    int rounded = 0, experts = 0, cpu = 0;
+    unsigned long long l = 0, h = 0, rl = 0, rh = 0, n = 0;
+    *lo = *hi = *need = 0;
+    if (line >> rounded >> experts >> cpu >> l >> h >> rl >> rh >> n && rounded == 1) *lo = l, *hi = h, *need = n;
+    return text;
+  };
+  struct Start {
+    bool loaded = false;
+    int opens = 0, ctx = 0;
+    std::string drafter, copied, err;
+    std::vector<int32_t> out;
+  };
+  auto start = [&](const Mem& m, const std::string& in) {
+    set_profile_dir(in);
+    Start s;
+    auto eo = at(m);
+    eo.drafter = "";  // the model's own MTP
+    eo.speculative = eo.lookup = true;
+    g_open_calls = 0;
+    Engine e;
+    s.loaded = e.load(model, eo, &s.err, 1);
+    s.opens = g_open_calls;
+    s.copied = "qsa_host=" + interfaces::backend_opt_get(g_opaque_options, "qsa_host") +
+               " qsa_host_store=" + interfaces::backend_opt_get(g_opaque_options, "qsa_host_store");
+    if (s.loaded) s.drafter = e.drafter(), s.ctx = e.options().max_ctx, s.out = tokens(e);
+    set_profile_dir(dir);
+    return s;
+  };
+  auto fresh = [&](const Mem& m) {
+    std::filesystem::remove_all(fresh_dir, ec);
+    return start(m, fresh_dir);
+  };
+  auto plain_tokens = [&](const Mem& m) {
+    auto eo = at(m);
+    std::string err;
+    Engine e;
+    return e.load(model, eo, &err, 1) ? tokens(e) : std::vector<int32_t>{};
+  };
+  at({0, 0});
+  const uint64_t vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes +
+                        6 * g_expert_bytes + (128ull << 20) + 256 * g_ws_per_row + (192ull << 20);
+  const uint64_t other = 1ull << 30;
+  // Roomy: every position in host memory (8192, 512 MiB) pins within the cap, so the GPU's bound reaches it, and the
+  // record keeps what a split of no resident expert pins as well.  Tight: beside the two cold experts' pages (512 MiB)
+  // a byte less than that, so only the session as placed (fewer positions in host memory) fits, and a byte short of the
+  // record's need plain decoding falls back to the context the GPU holds alone and reads every position exactly.
+  for (const bool tight : {false, true}) {
+    std::filesystem::remove_all(dir, ec);
+    const uint64_t cap0 = tight ? other + (512ull << 20) + (512ull << 20) - 1 : 16ull << 30;
+    const std::string name = std::string("page-locked cap (") + (tight ? "tight" : "roomy") + ")";
+    const Start made = start({vram, cap0}, dir);
+    uint64_t lo = 0, hi = 0, need = 0;
+    std::filesystem::path rec_file;
+    const std::string rec = record(&lo, &hi, &need, &rec_file);
+    check(made.loaded && made.drafter == "mtp" && made.opens >= 2 && made.copied == "qsa_host=1 qsa_host_store=" &&
+              lo <= vram && vram < hi && hi != UINT64_MAX && need > 0 && other + need <= cap0 &&
+              (tight ? need < (1ull << 30) : need > (2ull << 30)),
+          name + ": the first start loads the target alone first and records its rounded store (" +
+              std::to_string(made.opens) + " opens, context " + std::to_string(made.ctx) + ", " + made.copied + ") [" +
+              std::to_string(lo) + ", " + std::to_string(hi) + "] at " + std::to_string(vram) + ", pinning " +
+              std::to_string(need) + ": " + made.err);
+    struct Point {
+      const char* what;
+      Mem mem;
+      bool takes;  // the drafted load opens once, from the record
+    };
+    const Point points[] = {
+        {"the cap as it was", {vram, cap0}, true},
+        {"the cap leaving just what plain decoding pins", {vram, other + need}, true},
+        {"the cap a byte short of it", {vram, other + need - 1}, false},
+        {"the cap lowered to a byte short during the drafted open", {vram, cap0, other + need - 1}, false},
+        {"GPU memory let go of during the drafted open, past the record's bound", {vram, cap0, 0, hi + 1 - vram},
+         false},
+    };
+    for (const Point& p : points) {
+      if (!hi || !need) break;  // no rounded record (reported above)
+      std::filesystem::remove_all(dir, ec);
+      std::filesystem::create_directories(dir, ec);
+      std::ofstream(rec_file, std::ios::binary) << rec;
+      // A start with no record at the memory the drafted load ends up with.
+      const Mem after_open{p.mem.vram + p.mem.freed_at_open, p.mem.cap_at_open ? p.mem.cap_at_open : p.mem.cap};
+      const Start fresh_start = fresh(after_open);
+      const auto want = plain_tokens(after_open);
+      const Start s = start(p.mem, dir);
+      uint64_t l2 = 0, h2 = 0, n2 = 0;
+      const std::string after = record(&l2, &h2, &n2);
+      const bool raced = p.mem.cap_at_open || p.mem.freed_at_open;
+      // Where the cap is a byte short of a tight record's need, plain decoding reads every position exactly (gate 4:
+      // a drafted load that copied the rounded store would not).
+      const bool exact_there = tight && !p.takes && p.mem.freed_at_open == 0;
+      const std::string step = name + ", " + p.what + ": " + std::to_string(s.opens) + " opens (fresh " +
+                               std::to_string(fresh_start.opens) + "), " + s.copied + " (fresh " +
+                               fresh_start.copied + "), context " + std::to_string(s.ctx) + " (fresh " +
+                               std::to_string(fresh_start.ctx) + ")";
+      check(s.loaded && fresh_start.loaded && want.size() == 12 && s.out == want && fresh_start.out == want &&
+                s.copied == fresh_start.copied && s.ctx == fresh_start.ctx && (!p.takes || after == rec) &&
+                (!exact_there || fresh_start.copied == "qsa_host= qsa_host_store=exact") &&
+                (p.takes ? s.opens < fresh_start.opens
+                 : raced ? s.opens > fresh_start.opens  // the drafted open, then the target alone and again
+                         : s.opens == fresh_start.opens),
+            step + ": " + s.err);
+    }
+  }
+  g_pin_cap = g_pin_other = g_pin_cap_at_open = 0;
+  g_report_process = false;
+  std::filesystem::remove_all(dir, ec);
+  std::filesystem::remove_all(fresh_dir, ec);
 }
 
 void request_plans_recovery(const std::string& model, flyx_backend_api* delegated);
@@ -8241,6 +8658,7 @@ int main(int argc, char** argv) {
   delegated.name = "test_gpu";
   delegated.probe = hook_probe;
   delegated.device_stats = hook_device_stats;
+  delegated.host_pinned = hook_host_pinned;
   delegated.open = hook_open;
   delegated.close = hook_close;
   delegated.lower = hook_lower;
@@ -8323,6 +8741,8 @@ int main(int argc, char** argv) {
     qsa_kept_mtp_cpu_path(model);
     qsa_ple_auto(model);
     qsa_probe_cache(model);
+    qsa_probe_serve(model);
+    qsa_probe_pinned(model);
     return flyx::test::finish("elastic_load_test --qsa");
   }
   return run_main_elastic_tests(argv[0], model, probe_eo, delegated);
