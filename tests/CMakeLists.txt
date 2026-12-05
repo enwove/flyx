@@ -815,6 +815,10 @@ if(TARGET flyx-cuda)
   set_tests_properties(cuda_vision_room PROPERTIES SKIP_RETURN_CODE 77)
   flyx_register_test(cuda_stream_qwen4_bind cuda_loader_test stream-qwen4 ${qwen4exp_assets}/qwen4_27b.gguf)
   set_tests_properties(cuda_stream_qwen4_bind PROPERTIES FIXTURES_REQUIRED qwen4exp_models)
+  # A session with QSA caches freed while the device refuses its reuse counts' copy: let go, not thrown through
+  # seq_free (a destructor's call), and the next session made.
+  flyx_register_test(cuda_qsa_free_refused cuda_loader_test qsa-free ${qwen4exp_assets}/qwen4_moe.gguf)
+  set_tests_properties(cuda_qsa_free_refused PROPERTIES FIXTURES_REQUIRED qwen4exp_models)
   flyx_register_test(cuda_cpu_profile_identity cuda_loader_test cpu-profile)
   flyx_register_test(cuda_official_moe_hold cuda_loader_test official-moe-plan
                      ${qwen4exp_assets}/qwen4exp_official_moe.gguf gpu-hold)

@@ -949,6 +949,42 @@ void mapped_plane_alignment() {
     api->close(m);
   }
 
+  {  // A shrink whose page copy the device refuses for memory (WDDM, while the machine's memory is short) stops there
+     // as at the pinned cap: FLYX_ERR_OOM, the pages before it moved, nothing latched, and the placement takes the way
+     // back to 6 and the shrink to 3 again.  Before, the refusal failed the placement for good (every later change 2,
+     // every round "mapped expert placement failed"), and on Windows the device's context with it.  Pages one by one,
+     // and on Windows a plane's pages in one batch (expert_relocate_batch).
+    for (const bool batched : {false, true}) {
+#ifndef _WIN32
+      if (batched) continue;
+#endif
+      const std::string o = std::string("head_cert=0,blocks=packed,expert_profile=0,embed=gpu") +
+                            (batched ? ",expert_relocate_batch=1" : "");
+      flyx_open_options opts{};
+      opts.options = o.c_str();
+      opts.gpu_experts_plus_one = flyx_encode_cap(6);
+      flyx_bmodel* m = nullptr;
+      require(api->open(&d, &opts, &m) == 0 && m != nullptr, "open a mapped model at 6 experts for a refused copy");
+      const size_t pinned6 = m->pinned_bytes, bytes6 = m->bytes;
+      flyx_residency_cost cost{};
+      expert_copy_fault_for_test(2, 1, int(cudaErrorMemoryAllocation));  // the second page's (or plane's) copy
+      const int rc = api->set_expert_residency(m, 3, &cost);
+      const std::string why = api->last_error() ? api->last_error() : "";
+      expert_copy_fault_for_test(0, 0, 0);
+      require(rc == FLYX_ERR_OOM && !device_lost() && cudaGetLastError() == cudaSuccess && cost.pages >= 1 &&
+                  m->pinned_bytes == pinned6 + size_t(cost.pages) * gran,
+              ("a shrink whose copy the device refuses for memory stops there, the pages before it moved (" +
+               std::to_string(rc) + ", " + std::to_string(cost.pages) + " pages" + (batched ? ", batched" : "") +
+               "; " + why + ")")
+                  .c_str());
+      require(api->set_expert_residency(m, -1, &cost) == 0, "the placement still takes changes");
+      require(api->set_expert_residency(m, 6, &cost) == 0 && m->pinned_bytes == pinned6 && m->bytes == bytes6,
+              "the stopped shrink grows back to 6 experts");
+      require(api->set_expert_residency(m, 3, &cost) == 0 && cost.pages > 1, "and shrinks to 3 unrefused");
+      api->close(m);
+    }
+  }
+
   {  // keep_lent_pages (ABI 75), as a prefill loan calls it: the lend's shrink keeps the device pages it frees, a
      // temporary plan's buffers map them and ask the device for no room, the rest is freed; its plan_free keeps them
      // again and the return's grow takes them back, asking room only for the pages the buffers did not hold.  Without
@@ -1387,6 +1423,41 @@ void page_move_faults() {
             "a refused relocation keeps the page's handle");
     require(remap_expert_page(first, 1, host) && reads(a + gran, 0x33), "a refused relocation's page mapped back");
   }
+  // A copy the device refuses for memory (WDDM, while the machine's memory is short): OutOfDeviceMemory to the device,
+  // OutOfHostMemory to host memory, the page's handle and bytes as they were with no remap, and no error left for a
+  // later call; any other error a plain failure (fail_exception's to tell).  Before, every one was a plain failure,
+  // which failed the mapped placement for good.
+  for (const bool to_device : {true, false}) {
+    const size_t pg = to_device ? 1 : 0;  // page 1 to the device, page 0 (the exchange's: 0x98) to host memory
+    const auto handle = first.handles[pg];
+    expert_copy_fault_for_test(1, 1, int(cudaErrorMemoryAllocation));
+    bool memory = false;
+    try {
+      relocate_expert_page(first, pg, to_device);
+    } catch (const OutOfDeviceMemory&) {
+      memory = to_device;
+    } catch (const OutOfHostMemory&) {
+      memory = !to_device;
+    }
+    expert_copy_fault_for_test(0, 0, 0);
+    require(memory && first.handles[pg] == handle && cudaGetLastError() == cudaSuccess &&
+                reads(a + pg * gran, pg ? 0x33 : 0x98),
+            "a copy refused for memory: the memory's refusal, the page's handle and bytes as they were");
+  }
+  {
+    const auto handle = first.handles[1];
+    expert_copy_fault_for_test(1, 1, int(cudaErrorLaunchOutOfResources));
+    bool plain = false;
+    try {
+      relocate_expert_page(first, 1, true);
+    } catch (const CudaError&) {
+    } catch (const PageMoveRefused&) {
+    } catch (const std::runtime_error&) {
+      plain = true;
+    }
+    expert_copy_fault_for_test(0, 0, 0);
+    require(plain && first.handles[1] == handle && reads(a + gran, 0x33), "a copy refused otherwise: a plain failure");
+  }
   const auto host = first.handles[1];
   relocate_expert_page(first, 1, true);
   require(first.handles[1] != host && reads(a + gran, 0x33), "the relocation, unrefused, keeps the page's bytes");
@@ -1423,6 +1494,22 @@ void page_move_faults() {
           "the refused page can be retried and all loan handles are used");
   for (size_t i = 0; i < 3; ++i)
     require(batch.handles[i] != original[i] && reads(base + i * gran, int(0x40 + i)), "batched relocation keeps bytes");
+  {  // A batch's copy refused for memory: OutOfHostMemory (to host memory), no page committed, the staging cleared.
+    const auto before = batch.handles;
+    std::vector<size_t> done;
+    expert_copy_fault_for_test(1, 1, int(cudaErrorMemoryAllocation));
+    bool memory = false;
+    try {
+      relocate_expert_pages(batch, order, false, nullptr, staging, changing, [&](size_t i) { done.push_back(i); });
+    } catch (const OutOfHostMemory&) {
+      memory = true;
+    }
+    expert_copy_fault_for_test(0, 0, 0);
+    require(memory && done.empty() && changing == SIZE_MAX && staging.address == 0 && batch.handles == before &&
+                cudaGetLastError() == cudaSuccess,
+            "a batch's copy refused for memory: the memory's refusal, no page committed, the staging cleared");
+    for (size_t i = 0; i < 3; ++i) require(reads(base + i * gran, int(0x40 + i)), "a refused batch's pages read");
+  }
 #endif
   DevicePieces view;
   auto* v = static_cast<uint8_t*>(expert_page_view({first.handles[0], first.handles[1]}, &view));
@@ -3550,6 +3637,44 @@ void qwen4_stream_estimate(bool hc) {
           require(bool(stream.host_weight[size_t(w)]) == streamed, "indexer weights are accounted by their placement");
     }
   }
+}
+
+// seq_free on a session with QSA caches collects their reuse counts (qsa_collect) with a copy the device can refuse.
+// WDDM refused it for memory as Qwen4-35B's first request freed the 1M-context session held at load for it, the
+// exception went out through seq_free and Session's destructor, and the server exited (0xC0000409).  seq_free lets the
+// error go, as it does its others, nothing kept, and the next session is made.
+void qsa_free_refused(const char* path) {
+  struct Guard {
+    ~Guard() { qsa_collect_fault_for_test(0); }
+  } guard;
+  ModelFile file;
+  std::string err;
+  require(file.open(path, &err), err.c_str());
+  const auto model = models::open(file, interfaces::ModelOptions{}, &err);
+  require(model != nullptr, err.c_str());
+  const flyx_model_desc& d = model->desc();
+  const flyx_backend_api* api = flyx_backend_get_api();
+  flyx_open_options opts{};
+  opts.options = "qsa_host=1";
+  flyx_bmodel* m = nullptr;
+  require(api->open(&d, &opts, &m) == 0 && m != nullptr,
+          (std::string("open the QSA model: ") + (api->last_error() ? api->last_error() : "")).c_str());
+  flyx_seq* seq = nullptr;
+  require(api->seq_new(m, 1024, &seq) == 0 && seq != nullptr && !seq->qsa_layers.empty(),
+          "a session with QSA caches");
+  qsa_collect_fault_for_test(int(cudaErrorMemoryAllocation));
+  std::string thrown;
+  try {
+    api->seq_free(seq);
+  } catch (const std::exception& e) {
+    thrown = e.what();
+  }
+  require(thrown.empty() && cudaGetLastError() == cudaSuccess,
+          ("seq_free lets a copy refused for memory go (" + thrown + ")").c_str());
+  seq = nullptr;
+  require(api->seq_new(m, 1024, &seq) == 0 && seq != nullptr, "the next session is made");
+  api->seq_free(seq);
+  api->close(m);
 }
 
 void qwen4_stream_binding(const char* path) {
@@ -6173,6 +6298,27 @@ void probe_worker_exception_handling() {
   }
 }
 
+// fail_exception's probe hearing out of memory from both its waits for the device (WDDM answers it to every wait while
+// the machine's memory is short): no failed context, nothing latched, -1.  An error the context keeps (an illegal
+// address) still latches FLYX_ERR_DEVICE.  Before, a page copy refused while another process pinned 13 GiB latched the
+// device for the process ("restart flyx"), and the server it loaded refused every request.
+void probe_out_of_memory() {
+  struct Guard {
+    ~Guard() {
+      device_sync_fault_for_test(0);
+      device_lost_for_test(-1);
+    }
+  } guard;
+  device_sync_fault_for_test(int(cudaErrorMemoryAllocation));
+  const int rc = fail_exception(std::runtime_error("copying a relocated expert page: out of memory"), "test: ");
+  require(rc == -1 && !device_lost() && cudaGetLastError() == cudaSuccess,
+          "out of memory at both of the probe's waits: no failed context, nothing latched");
+  device_sync_fault_for_test(int(cudaErrorIllegalAddress));
+  require(fail_exception(std::runtime_error("a kernel: an illegal address"), "test: ") == FLYX_ERR_DEVICE &&
+              device_lost(),
+          "an error the context keeps at both waits: FLYX_ERR_DEVICE, latched");
+}
+
 // Context-fatal CUDA error codes (including cudaErrorInvalidAddressSpace=717 and cudaErrorInvalidPc=718) must not be
 // swallowed by probes or collapsed to generic -1 in plan_facts/plan_apply: they must throw CudaContextFatal and route
 // through fail_exception to FLYX_ERR_DEVICE with device_lost latched.
@@ -6864,6 +7010,10 @@ int main(int argc, char** argv) {
       qwen4_stream_binding(argv[2]);
       return 0;
     }
+    if (argc == 3 && std::string_view(argv[1]) == "qsa-free") {
+      qsa_free_refused(argv[2]);
+      return 0;
+    }
     expert_page_refusals();
     vision_estimates();
     vision_session_estimates();
@@ -6922,6 +7072,7 @@ int main(int argc, char** argv) {
     ddr_handoff_bounded_cancel();
     probe_worker_exception_handling();
     probe_fatal_cuda_error_routing();
+    probe_out_of_memory();
     host_commit_guard_all_formats_and_profiled_auto();
     estimate_cold_path_and_fallback_routes();
     ticket_handoff_probe_eligibility();

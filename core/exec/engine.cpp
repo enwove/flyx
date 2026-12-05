@@ -5899,6 +5899,13 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     plan_shadow_ = std::make_unique<PlanShadow>();
     if (!plan_shadow_->init(ps)) plan_shadow_.reset();
   }
+  // A device whose context failed on the way (a step that went on without it: the request plans' residency probe, which
+  // turns the plans off) fails the load saying so.  Before, the load reported the model ready, and every request was
+  // then refused for memory: memory() answers the failure, so no room was ever counted.
+  if (std::string lost; device_failed(&lost)) {
+    *err = "the GPU failed during the load: " + lost;
+    return false;
+  }
   t[6] = os::now_ms();
   if (opt_.verbose)
     log::info("flyx: load %.2f s: file %.2f s (%s), tokenizer and chat template %.2f s, backend library "

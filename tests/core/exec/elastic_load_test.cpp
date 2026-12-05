@@ -222,6 +222,9 @@ uint64_t g_first_shrink_plateau = 0;
 int g_partial_grows = 0;
 // Residency changes up the driver refuses at their first remap for a moment (WDDM), nothing moved: the next this many.
 int g_remap_refusals = 0;
+// Residency changes up that find the device's context failed (FLYX_ERR_DEVICE, memory() answering it from then on, as
+// the CUDA backend's latch does), nothing moved: the request plans' residency probe's way back.
+bool g_residency_loses_context = false;
 // Queries (set_expert_residency's -1) that fail with an error: the next this many.
 int g_query_errors = 0;
 // Residency changes down whose first host page finds no room (FLYX_ERR_OOM, nothing moved): the next this many.
@@ -959,6 +962,10 @@ int hook_set_residency(flyx_bmodel*, int32_t experts, flyx_residency_cost* out) 
     g_err = "set_expert_residency: the driver refused a remap (the test's)";
     return -1;
   }
+  if (g_residency_loses_context && to > now) {
+    g_context_lost = true;
+    return FLYX_ERR_DEVICE;
+  }
   if (g_shrink_refusals > 0 && to < now) {
     --g_shrink_refusals;
     g_err = "set_expert_residency: no host room for the first page (the test's)";
@@ -1308,6 +1315,7 @@ void reset_hooks() {
   g_wide_lower_refusals = 0;
   g_partial_grows = 0;
   g_remap_refusals = 0;
+  g_residency_loses_context = false;
   g_query_errors = 0;
   g_residency_ms = g_seq_ms = g_snapshot_ms = 0.0;
   g_last_snapshot_bytes = 0;
@@ -4549,6 +4557,18 @@ void request_plans_recovery(const std::string& model, flyx_backend_api* delegate
           "the seed's way back refused every time: plans off, the lease following the device (" +
               std::to_string(never.budget().weights.bytes() >> 20) + " MiB, " + std::to_string(lease >> 20) +
               " at the load's split; " + never.plan_dynamic_off() + ")");
+    // The seed's way back finding the device's context failed (FLYX_ERR_DEVICE, memory() answering it from then on):
+    // the load fails with the backend's message.  Before, it loaded with the plans off, and every request to it was
+    // then refused for memory (memory()'s failure counted no room).
+    setup();
+    g_residency_loses_context = true;
+    Engine lost;
+    err.clear();
+    const bool loaded = lost.load(model, options(""), &err);
+    const std::string lost_why =
+        "the GPU failed during the load: the GPU's CUDA context failed (cudaErrorIllegalAddress";
+    check(!loaded && g_context_lost && err.rfind(lost_why, 0) == 0,
+          "the seed's way back finding the device's context failed: the load fails (" + err + ")");
   }
   {  // the options that give the placement keep it
     setup();
