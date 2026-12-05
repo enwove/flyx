@@ -279,6 +279,90 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
       tokens_per_round = *workload.tokens_per_round;
     }
   }
+  // P4: prior validation. Unknown stays unknown: any missing or non-finite
+  // prior input refuses every candidate, never defaulted.
+  if (workload.prior.enabled) {
+    if (workload.prior.scenarios.empty()) {
+      for (const auto& q : needed.candidates)
+        reject(q.candidate_id, q.epoch, "prior enabled but no scenarios quoted: unknown, never defaulted");
+      return {};
+    }
+    double total_weight = 0;
+    for (size_t si = 0; si < workload.prior.scenarios.size(); ++si) {
+      const auto& s = workload.prior.scenarios[si];
+      if (s.prompt_start < 0 || s.prompt_rows < 0 || s.decode_tokens < 0) {
+        for (const auto& q : needed.candidates)
+          reject(q.candidate_id, q.epoch, "prior scenario has negative prompt_start, prompt_rows, or decode_tokens");
+        return {};
+      }
+      const int64_t s_end = int64_t(s.prompt_start) + int64_t(s.prompt_rows) + int64_t(s.decode_tokens);
+      if (s_end > int64_t(workload.ctx)) {
+        for (const auto& q : needed.candidates)
+          reject(q.candidate_id, q.epoch, "prior scenario token span exceeds workload.ctx");
+        return {};
+      }
+      if (!std::isfinite(s.weight) || !(s.weight > 0)) {
+        for (const auto& q : needed.candidates)
+          reject(q.candidate_id, q.epoch, "prior scenario weight is missing, non-finite, or not positive");
+        return {};
+      }
+      if (!std::isfinite(s.target_tok_s) || s.target_tok_s < 0) {
+        for (const auto& q : needed.candidates)
+          reject(q.candidate_id, q.epoch, "prior scenario has invalid decode bound");
+        return {};
+      }
+      if (s.decode_tokens > 0) {
+        if (s.plain_decode) {
+          if (s.decode_rows || s.tokens_per_round) {
+            for (const auto& q : needed.candidates)
+              reject(q.candidate_id, q.epoch,
+                     "prior scenario contradictory decode geometry: plain decode takes no rows or yield");
+            return {};
+          }
+        } else {
+          if (!s.decode_rows || *s.decode_rows < 1 || !s.tokens_per_round ||
+              !std::isfinite(*s.tokens_per_round) || !(*s.tokens_per_round > 0)) {
+            for (const auto& q : needed.candidates)
+              reject(q.candidate_id, q.epoch,
+                     "prior scenario has no decode geometry quote: decode_rows and tokens_per_round must be positive");
+            return {};
+          }
+        }
+      }
+      total_weight += s.weight;
+      if (!std::isfinite(total_weight) || total_weight <= 0) {
+        for (const auto& q : needed.candidates)
+          reject(q.candidate_id, q.epoch, "prior scenario weights are non-finite or not positive");
+        return {};
+      }
+    }
+    if (!std::isfinite(total_weight) || !(total_weight > 0)) {
+      for (const auto& q : needed.candidates)
+        reject(q.candidate_id, q.epoch, "prior scenario weights are non-finite or not positive");
+      return {};
+    }
+  }
+  // P4: SLO baseline validation. Unknown stays unknown.
+  if (workload.slo_baseline.has_value()) {
+    const auto& b = *workload.slo_baseline;
+    if (b.baseline_candidate_id.empty()) {
+      for (const auto& q : needed.candidates)
+        reject(q.candidate_id, q.epoch, "SLO baseline is missing its baseline candidate_id");
+      return {};
+    }
+    if (b.baseline_decode_ms.has_value() &&
+        (!std::isfinite(*b.baseline_decode_ms) || *b.baseline_decode_ms < 0)) {
+      for (const auto& q : needed.candidates)
+        reject(q.candidate_id, q.epoch, "SLO baseline decode time is non-finite or negative");
+      return {};
+    }
+    if (b.baseline_ttft_ms.has_value() &&
+        (!std::isfinite(*b.baseline_ttft_ms) || *b.baseline_ttft_ms < 0)) {
+      for (const auto& q : needed.candidates)
+        reject(q.candidate_id, q.epoch, "SLO baseline TTFT time is non-finite or negative");
+      return {};
+    }
+  }
   using Kind = StartupMeasurements::Kind;
   std::vector<WiderIsSlower> suspect =
       find_timing_anomalies(measured.quotes, Kind::wall_end_to_end, measured.scope);
@@ -309,16 +393,143 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
       }
     return false;
   };
-  // One scope per call: L2 enumerates one layer placement and K/V layout;
-  // differing layers, device positions, hosted copies, or switches are not
-  // commensurate (experts, rows, order, path, and borrow may differ).
-  for (size_t i = 1; i < needed.candidates.size(); ++i) {
-    const auto& a = needed.candidates.front();
-    const auto& b = needed.candidates[i];
-    if (a.gpu_layers != b.gpu_layers || a.device_positions != b.device_positions ||
-        a.hosted_copies != b.hosted_copies || a.kv_full_precision_rows != b.kv_full_precision_rows) {
-      for (const auto& q : needed.candidates) reject(q.candidate_id, q.epoch, "mixed layer/KV scope");
-      return {};
+  // P4: prices one prompt interval [scenario_reused, scenario_begin) at the
+  // candidate's rows_per_pass with measured timing evidence only. Mirrors the
+  // main prefill loop exactly so prior scenarios and the main workload share
+  // one first-principles rule. Zero passes (empty interval) prices zero with
+  // no timing needed. Missing or bound-only passes report their position,
+  // row count, and link subtotal for refusal, never a partial total.
+  struct PrefillPrice {
+    double prefill_ms = 0;
+    double link_bytes = 0;
+    double partial_link_ms = 0;
+    bool covered = true;
+    bool compute_quoted = true;
+    bool timing_looks_wrong = false;
+    bool ok = false;
+    std::string refuse_reason;
+  };
+  auto price_prefill_range = [&](int scenario_reused, int scenario_begin, int rows_per_pass,
+                                 const std::string& id, const std::string& level_id,
+                                 const PlanPoint& p) -> PrefillPrice {
+    PrefillPrice out;
+    double priced = 0, link_bytes = 0, partial = 0;
+    bool covered = true, compute_quoted = true, wrong = false;
+    bool link_valid = true;
+    int first_missing_pos = -1, first_missing_rows = 0;
+    int first_bound_pos = -1, first_bound_rows = 0;
+    for (int at = scenario_reused; at < scenario_begin;) {
+      const int tail = std::min(rows_per_pass, scenario_begin - at);
+      const double pass_link = prefill_link_bytes(needed.shape, rows_per_pass, p, at, at + tail);
+      const double pass_link_ms = pass_link / rate;
+      if (!std::isfinite(pass_link) || pass_link < 0 || !std::isfinite(pass_link_ms) || pass_link_ms < 0) {
+        link_valid = false;
+        break;
+      }
+      partial += pass_link_ms;
+      link_bytes += pass_link;
+      const Sample wall = select_wall(measured.quotes, measured.scope, id, at, tail);
+      if (wall.found) {
+        priced += wall.ms;
+        covered = false;
+        if (uses_timing_looks_wrong(tail, rows_per_pass, suspect, Kind::wall_end_to_end, id, level_id, at))
+          wrong = true;
+      } else {
+        const Sample compute = select_compute(measured.quotes, Kind::compute_only, measured.scope, id, at, tail);
+        if (compute.found) {
+          if (compute.overlap) {
+            priced += std::max(compute.ms, pass_link_ms);
+            if (pass_link > compute.ms * rate + 1e-6) covered = false;
+          } else {
+            priced += compute.ms + pass_link_ms;
+            covered = false;
+          }
+          if (uses_timing_looks_wrong(tail, rows_per_pass, suspect, Kind::compute_only, id, level_id, at))
+            wrong = true;
+        } else {
+          const Sample bound =
+              select_compute(measured.quotes, Kind::compute_lower_bound, measured.scope, id, at, tail);
+          if (bound.found) {
+            if (!(bound.overlap && pass_link <= bound.ms * rate + 1e-6)) covered = false;
+            if (first_bound_pos < 0) {
+              first_bound_pos = at;
+              first_bound_rows = tail;
+            }
+            compute_quoted = false;
+          } else {
+            if (first_missing_pos < 0) {
+              first_missing_pos = at;
+              first_missing_rows = tail;
+            }
+            compute_quoted = false;
+            covered = false;
+          }
+        }
+      }
+      at += tail;
+    }
+    if (!link_valid) {
+      out.refuse_reason = "invalid link bytes: non-finite or negative prefill link";
+      out.partial_link_ms = partial;
+      out.link_bytes = link_bytes;
+      return out;
+    }
+    if (first_missing_pos >= 0) {
+      char reason[256];
+      if (!any_quotes) {
+        std::snprintf(reason, sizeof(reason),
+                      "no timing evidence (empty scope) at position %d (%d rows); link subtotal %.3f ms",
+                      first_missing_pos, first_missing_rows, partial);
+      } else {
+        std::snprintf(reason, sizeof(reason), "no timing evidence at position %d (%d rows); link subtotal %.3f ms",
+                      first_missing_pos, first_missing_rows, partial);
+      }
+      out.refuse_reason = reason;
+      out.partial_link_ms = partial;
+      out.link_bytes = link_bytes;
+      return out;
+    }
+    if (first_bound_pos >= 0) {
+      char reason[256];
+      std::snprintf(reason, sizeof(reason),
+                    "compute lower bound only at position %d (%d rows): coverage %s (no exact total for ranking), "
+                    "link subtotal %.3f ms",
+                    first_bound_pos, first_bound_rows, covered ? "proven" : "unknown", partial);
+      out.refuse_reason = reason;
+      out.partial_link_ms = partial;
+      out.link_bytes = link_bytes;
+      return out;
+    }
+    if (!compute_quoted || !std::isfinite(priced) || priced < 0) {
+      out.refuse_reason = "unpriced prefill: missing compute evidence with no exact total";
+      out.partial_link_ms = partial;
+      out.link_bytes = link_bytes;
+      return out;
+    }
+    out.prefill_ms = priced;
+    out.link_bytes = link_bytes;
+    out.partial_link_ms = partial;
+    out.covered = covered;
+    out.compute_quoted = compute_quoted;
+    out.timing_looks_wrong = wrong;
+    out.ok = true;
+    return out;
+  };
+  // One scope per call unless P4 multi-scope is opted in: L2 enumerates one
+  // layer placement and K/V layout; differing layers, device positions,
+  // hosted copies, or switches are not commensurate (experts, rows, order,
+  // path, and borrow may differ). allow_multi_scope lets load-time and shadow
+  // 2D ranking compare across gpu_layers and KV layouts on the same objective.
+  // The decode floor stays per slice per candidate either way.
+  if (!workload.allow_multi_scope) {
+    for (size_t i = 1; i < needed.candidates.size(); ++i) {
+      const auto& a = needed.candidates.front();
+      const auto& b = needed.candidates[i];
+      if (a.gpu_layers != b.gpu_layers || a.device_positions != b.device_positions ||
+          a.hosted_copies != b.hosted_copies || a.kv_full_precision_rows != b.kv_full_precision_rows) {
+        for (const auto& q : needed.candidates) reject(q.candidate_id, q.epoch, "mixed layer/KV scope");
+        return {};
+      }
     }
   }
   std::vector<OffloadCandidate> priced;
@@ -580,19 +791,136 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
       reject(id, epoch, "non-finite or negative cost term: decode, switch, or link");
       continue;
     }
-    out.decode_ms = decode_ms;
+    // P4: owner SLO bars against the explicit baseline. Chat decode at most
+    // 1 percent worse, TTFT at most 5 percent worse. Violations refuse with a
+    // reason naming the bar. Strictly cheapest still wins when bars hold.
+    if (workload.slo_baseline.has_value()) {
+      const auto& b = *workload.slo_baseline;
+      if (b.baseline_decode_ms.has_value() && workload.decode_tokens > 0) {
+        const double baseline = *b.baseline_decode_ms;
+        if (decode_ms > baseline * 1.01 + 1e-9) {
+          char reason[320];
+          std::snprintf(reason, sizeof(reason),
+                        "decode bar (1%%): decode %.3f ms exceeds baseline %.3f ms by more than 1%% (candidate %s vs "
+                        "baseline %s)",
+                        decode_ms, baseline, id.c_str(), b.baseline_candidate_id.c_str());
+          reject(id, epoch, reason);
+          continue;
+        }
+      }
+      if (b.baseline_ttft_ms.has_value() && workload.prompt_rows > 0) {
+        const double baseline = *b.baseline_ttft_ms;
+        if (priced_prefill_ms > baseline * 1.05 + 1e-9) {
+          char reason[320];
+          std::snprintf(reason, sizeof(reason),
+                        "TTFT bar (5%%): prefill %.3f ms exceeds baseline %.3f ms by more than 5%% (candidate %s vs "
+                        "baseline %s)",
+                        priced_prefill_ms, baseline, id.c_str(), b.baseline_candidate_id.c_str());
+          reject(id, epoch, reason);
+          continue;
+        }
+      }
+    }
+    // P4: prior-weighted pricing. When disabled, the main workload alone
+    // decides. When enabled, every scenario prices with measured evidence for
+    // its own executed passes (missing timing refuses), its own decode floor
+    // per slice, and its own decode cost; the weighted whole wins.
+    double final_prefill_ms = priced_prefill_ms;
+    double final_decode_ms = decode_ms;
+    double final_link_bytes = link_bytes;
+    double final_partial_link_ms = partial_link_ms;
+    bool final_covered = covered;
+    bool final_timing_wrong = timing_looks_wrong;
+    if (workload.prior.enabled) {
+      double total_weight = 0;
+      for (const auto& s : workload.prior.scenarios) total_weight += s.weight;
+      double w_prefill = 0, w_decode = 0, w_link = 0, w_partial = 0;
+      bool w_covered = true, w_wrong = false;
+      bool scenario_failed = false;
+      for (size_t si = 0; si < workload.prior.scenarios.size(); ++si) {
+        const auto& s = workload.prior.scenarios[si];
+        double s_tpr = 1.0;
+        int s_rows = 1;
+        if (s.decode_tokens > 0 && !s.plain_decode) {
+          s_rows = *s.decode_rows;
+          s_tpr = *s.tokens_per_round;
+        }
+        CandidateWorkload tmp;
+        tmp.ctx = workload.ctx;
+        tmp.prompt_start = s.prompt_start;
+        tmp.prompt_rows = s.prompt_rows;
+        tmp.decode_tokens = s.decode_tokens;
+        tmp.plain_decode = s.plain_decode;
+        tmp.decode_rows = s.decode_rows;
+        tmp.tokens_per_round = s.tokens_per_round;
+        tmp.target_tok_s = s.target_tok_s;
+        if (!decode_bound_holds(needed.shape, p, tmp, measured.link, rate, s_tpr, s_rows)) {
+          char reason[256];
+          std::snprintf(reason, sizeof(reason),
+                        "prior scenario %llu decode bound fails: round link bytes exceed its target rate",
+                        static_cast<unsigned long long>(si));
+          reject(id, epoch, reason);
+          scenario_failed = true;
+          break;
+        }
+        const PrefillPrice sp = price_prefill_range(s.prompt_start, s.prompt_start + s.prompt_rows,
+                                                    rows_per_pass, id, level_id, p);
+        if (!sp.ok) {
+          reject(id, epoch, "prior scenario " + std::to_string(si) + ": " + sp.refuse_reason);
+          scenario_failed = true;
+          break;
+        }
+        RequestSpan s_span;
+        s_span.reused = s.prompt_start;
+        s_span.begin = s.prompt_start + s.prompt_rows;
+        s_span.end = s.prompt_start + s.prompt_rows + s.decode_tokens;
+        s_span.tokens_per_round = s_tpr;
+        s_span.rows = s_rows;
+        s_span.chunk = rows_per_pass;
+        const double s_decode =
+            s.decode_tokens > 0 ? request_cost(needed.shape, p, s_span, measured.link).decode_ms : 0.0;
+        if (!std::isfinite(s_decode) || s_decode < 0) {
+          reject(id, epoch, "prior scenario has non-finite or negative decode cost");
+          scenario_failed = true;
+          break;
+        }
+        w_prefill += s.weight * sp.prefill_ms;
+        w_decode += s.weight * s_decode;
+        w_link += s.weight * sp.link_bytes;
+        w_partial += s.weight * sp.partial_link_ms;
+        if (!sp.covered) w_covered = false;
+        if (sp.timing_looks_wrong) w_wrong = true;
+      }
+      if (scenario_failed) continue;
+      final_prefill_ms = w_prefill / total_weight;
+      final_decode_ms = w_decode / total_weight;
+      final_link_bytes = w_link / total_weight;
+      final_partial_link_ms = w_partial / total_weight;
+      final_covered = covered && w_covered;
+      final_timing_wrong = timing_looks_wrong || w_wrong;
+      if (!std::isfinite(final_prefill_ms) || !std::isfinite(final_decode_ms) ||
+          !std::isfinite(final_link_bytes) || !std::isfinite(final_partial_link_ms)) {
+        reject(id, epoch, "non-finite weighted prior cost");
+        continue;
+      }
+    }
+    out.decode_ms = workload.prior.enabled ? final_decode_ms : decode_ms;
     out.switch_ms = switch_ms;
-    out.link_bytes = link_bytes;
-    out.partial_link_ms = partial_link_ms;
-    out.covered = covered;
+    out.link_bytes = workload.prior.enabled ? final_link_bytes : link_bytes;
+    out.partial_link_ms = workload.prior.enabled ? final_partial_link_ms : partial_link_ms;
+    out.covered = workload.prior.enabled ? final_covered : covered;
     out.compute_quoted = compute_quoted;
-    out.timing_looks_wrong = timing_looks_wrong;
+    out.timing_looks_wrong = workload.prior.enabled ? final_timing_wrong : timing_looks_wrong;
     if (!compute_quoted || !std::isfinite(priced_prefill_ms) || priced_prefill_ms < 0) {
       reject(id, epoch, "unpriced prefill: missing compute evidence with no exact total");
       continue;
     }
-    out.prefill_ms = priced_prefill_ms;
-    out.whole_ms = priced_prefill_ms + switch_ms + decode_ms;
+    if (workload.prior.enabled && (!std::isfinite(final_prefill_ms) || final_prefill_ms < 0)) {
+      reject(id, epoch, "non-finite weighted prior prefill");
+      continue;
+    }
+    out.prefill_ms = workload.prior.enabled ? final_prefill_ms : priced_prefill_ms;
+    out.whole_ms = (workload.prior.enabled ? final_prefill_ms : priced_prefill_ms) + switch_ms + out.decode_ms;
     if (!(*out.whole_ms >= 0) || !std::isfinite(*out.whole_ms)) {
       reject(id, epoch, "non-finite whole_ms: decode, switch, or prefill");
       continue;

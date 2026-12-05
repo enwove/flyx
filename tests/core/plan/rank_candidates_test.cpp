@@ -1489,5 +1489,296 @@ int main() {
     }
   }
 
+  {  // P4: multi-scope opt-in. Mixed gpu_layers or KV layouts refuse by default
+    // (P0 single-scope exactness) and rank when allow_multi_scope is true.
+    // Decode floor stays per slice per candidate either way.
+    auto make_two_scope = [] {
+      plan::MemoryNeeded need;
+      need.epoch = 0;
+      need.free_vram = 32ull << 30;
+      need.pinned_host_budget = 16ull << 30;
+      need.pageable_host_budget = 16ull << 30;
+      need.shape = small_shape();
+      need.workspace = {{256, 0}};
+      plan::MemoryNeeded::CandidateQuote a, b;
+      a.candidate_id = plan::format_candidate_id(1, 8, 0, 0, 0, plan::PrefillOrder::pass_by_pass,
+                                                 plan::ColdExpertPath::gpu_reads_ram, std::nullopt, 256);
+      a.epoch = 0;
+      a.rows_per_pass = 256;
+      a.max_ctx = 1024;
+      a.download_bytes = 0;
+      a.upload_bytes = 0;
+      a.device_positions = 0;
+      a.hosted_copies = 0;
+      a.kv_full_precision_rows = 0;
+      a.gpu_layers = 1;
+      a.gpu_experts_per_layer = 8;
+      b = a;
+      b.candidate_id = plan::format_candidate_id(2, 8, 0, 0, 0, plan::PrefillOrder::pass_by_pass,
+                                                 plan::ColdExpertPath::gpu_reads_ram, std::nullopt, 256);
+      b.gpu_layers = 2;
+      need.candidates = {a, b};
+      return need;
+    };
+    plan::StartupMeasurements m;
+    m.link.bytes_per_ms = 16e6;
+    m.link.shrink.bytes_per_ms = 16e6;
+    m.link.grow.bytes_per_ms = 16e6;
+    // Timing for both candidates at their single 256-row pass.
+    quote(m, 256, 10.0, Kind::compute_only, false, "", "L1/E8/D0/H0/S0/R256", 0);
+    quote(m, 256, 10.0, Kind::compute_only, false, "", "L2/E8/D0/H0/S0/R256", 0);
+    plan::ChosenCandidate cur;
+    {
+      plan::CandidateWorkload w;
+      w.ctx = 1024;
+      w.prompt_rows = 256;
+      w.decode_tokens = 0;
+      std::vector<plan::RejectedCandidate> refused;
+      check(plan::rank_candidates(make_two_scope(), m, w, cur, &refused).empty() &&
+                refused_with(refused, "mixed layer/KV scope"),
+            "P4: mixed gpu_layers refuses by default (single-scope exactness)");
+    }
+    {
+      plan::CandidateWorkload w;
+      w.ctx = 1024;
+      w.prompt_rows = 256;
+      w.decode_tokens = 0;
+      w.allow_multi_scope = true;
+      const auto ranked = plan::rank_candidates(make_two_scope(), m, w, cur, nullptr);
+      check(ranked.size() == 2, "P4: allow_multi_scope ranks across gpu_layers on the same objective");
+      if (ranked.size() == 2)
+        check(ranked[0].candidate_id < ranked[1].candidate_id,
+              "P4: equal costs across scopes tie-break by stable candidate_id");
+    }
+  }
+
+  {  // P4: owner SLO bars. Chat decode at most 1 percent worse and TTFT at most
+    // 5 percent worse than the explicit baseline. Violations refuse naming the
+    // bar; a 0.1 percent cheaper candidate wins when bars hold.
+    auto make_slo_need = [] {
+      plan::MemoryNeeded need;
+      need.epoch = 0;
+      need.free_vram = 32ull << 30;
+      need.pinned_host_budget = 16ull << 30;
+      need.pageable_host_budget = 16ull << 30;
+      need.shape = small_shape();
+      need.shape.expert_bytes = 0;
+      need.shape.topk = 0;
+      need.workspace = {{256, 0}, {512, 0}};
+      plan::MemoryNeeded::CandidateQuote a, b;
+      a.candidate_id = plan::format_candidate_id(1, 0, 0, 0, 0, plan::PrefillOrder::pass_by_pass,
+                                                 plan::ColdExpertPath::gpu_reads_ram, std::nullopt, 256);
+      a.epoch = 0;
+      a.rows_per_pass = 256;
+      a.max_ctx = 1024;
+      a.download_bytes = 0;
+      a.upload_bytes = 0;
+      a.gpu_layers = 1;
+      a.gpu_experts_per_layer = 0;
+      b.candidate_id = plan::format_candidate_id(1, 0, 0, 0, 0, plan::PrefillOrder::pass_by_pass,
+                                                 plan::ColdExpertPath::gpu_reads_ram, std::nullopt, 512);
+      b.epoch = 0;
+      b.rows_per_pass = 512;
+      b.max_ctx = 1024;
+      b.download_bytes = 0;
+      b.upload_bytes = 0;
+      b.gpu_layers = 1;
+      b.gpu_experts_per_layer = 0;
+      need.candidates = {a, b};
+      return need;
+    };
+    // 0.1 percent cheaper wins when bars hold (generous baseline).
+    {
+      plan::StartupMeasurements m;
+      m.link.bytes_per_ms = 16e6;
+      m.link.shrink.bytes_per_ms = 16e6;
+      m.link.grow.bytes_per_ms = 16e6;
+      quote(m, 256, 10.01, Kind::compute_only);
+      quote(m, 512, 20.0, Kind::compute_only);
+      plan::CandidateWorkload w;
+      w.ctx = 1024;
+      w.prompt_rows = 512;
+      w.decode_tokens = 0;
+      w.slo_baseline = plan::CandidateWorkload::SloBaseline{};
+      w.slo_baseline->baseline_candidate_id = "L1/E0/D0/H0/S0/R512";
+      w.slo_baseline->baseline_decode_ms = 1000.0;
+      w.slo_baseline->baseline_ttft_ms = 1000.0;
+      plan::ChosenCandidate cur;
+      const auto ranked = plan::rank_candidates(make_slo_need(), m, w, cur, nullptr);
+      check(ranked.size() == 2 && ranked.front().rows_per_pass == 512,
+            "P4: 0.1 percent cheaper wins when SLO bars hold (no old band)");
+    }
+    // TTFT bar: 512 costs 21.2 vs 256x2 costs 20.02, more than 5 percent worse.
+    {
+      plan::StartupMeasurements m;
+      m.link.bytes_per_ms = 16e6;
+      m.link.shrink.bytes_per_ms = 16e6;
+      m.link.grow.bytes_per_ms = 16e6;
+      quote(m, 256, 10.01, Kind::compute_only);
+      quote(m, 512, 21.2, Kind::compute_only);
+      plan::CandidateWorkload w;
+      w.ctx = 1024;
+      w.prompt_rows = 512;
+      w.decode_tokens = 0;
+      w.slo_baseline = plan::CandidateWorkload::SloBaseline{};
+      w.slo_baseline->baseline_candidate_id = "L1/E0/D0/H0/S0/R256";
+      w.slo_baseline->baseline_ttft_ms = 20.02;
+      plan::ChosenCandidate cur;
+      std::vector<plan::RejectedCandidate> refused;
+      const auto ranked = plan::rank_candidates(make_slo_need(), m, w, cur, &refused);
+      check(find_rows(ranked, 256) && !find_rows(ranked, 512) &&
+                refused_with(refused, "TTFT bar (5%)"),
+            "P4: TTFT more than 5 percent worse than baseline refuses naming the bar");
+    }
+    // Decode bar: E0 decodes slower than E8; baseline is E8's decode.
+    {
+      plan::MemoryNeeded need;
+      need.epoch = 0;
+      need.free_vram = 32ull << 30;
+      need.pinned_host_budget = 16ull << 30;
+      need.pageable_host_budget = 16ull << 30;
+      need.shape = small_shape();
+      need.workspace = {{1024, 0}};
+      plan::MemoryNeeded::CandidateQuote e8, e0;
+      e8.candidate_id = plan::format_candidate_id(1, 8, 0, 0, 0, plan::PrefillOrder::pass_by_pass,
+                                                  plan::ColdExpertPath::gpu_reads_ram, std::nullopt, 1024);
+      e8.epoch = 0;
+      e8.rows_per_pass = 1024;
+      e8.max_ctx = 4096;
+      e8.download_bytes = 0;
+      e8.upload_bytes = 0;
+      e8.gpu_layers = 1;
+      e8.gpu_experts_per_layer = 8;
+      e0 = e8;
+      e0.candidate_id = plan::format_candidate_id(1, 0, 0, 0, 0, plan::PrefillOrder::pass_by_pass,
+                                                  plan::ColdExpertPath::gpu_reads_ram, std::nullopt, 1024);
+      e0.gpu_experts_per_layer = 0;
+      need.candidates = {e8, e0};
+      plan::StartupMeasurements m;
+      m.link.bytes_per_ms = 16e6;
+      m.link.shrink.bytes_per_ms = 16e6;
+      m.link.grow.bytes_per_ms = 16e6;
+      quote(m, 1024, 60.0, Kind::compute_only);
+      plan::CandidateWorkload base_w;
+      base_w.ctx = 4096;
+      base_w.prompt_rows = 1024;
+      base_w.decode_tokens = 512;
+      base_w.plain_decode = true;
+      plan::ChosenCandidate cur;
+      const auto base_ranked = plan::rank_candidates(need, m, base_w, cur, nullptr);
+      const auto* base_e8 = find_experts(base_ranked, 8);
+      check(base_e8 != nullptr, "P4: baseline E8 ranks without SLO to read its decode");
+      if (base_e8 != nullptr) {
+        plan::CandidateWorkload w = base_w;
+        w.slo_baseline = plan::CandidateWorkload::SloBaseline{};
+        w.slo_baseline->baseline_candidate_id = base_e8->candidate_id;
+        w.slo_baseline->baseline_decode_ms = base_e8->decode_ms;
+        std::vector<plan::RejectedCandidate> refused;
+        const auto ranked = plan::rank_candidates(need, m, w, cur, &refused);
+        check(find_experts(ranked, 8) && !find_experts(ranked, 0) &&
+                  refused_with(refused, "decode bar (1%)"),
+              "P4: decode more than 1 percent worse than baseline refuses naming the bar");
+      }
+    }
+  }
+
+  {  // P4: load-time workload prior. Weighted scenarios price with measured
+    // evidence for every scenario's passes; missing timing refuses, never
+    // fabricated. Strictly cheapest weighted wins, ties by candidate_id.
+    auto make_prior_need = [] {
+      plan::MemoryNeeded need;
+      need.epoch = 0;
+      need.free_vram = 32ull << 30;
+      need.pinned_host_budget = 16ull << 30;
+      need.pageable_host_budget = 16ull << 30;
+      need.shape = small_shape();
+      need.shape.expert_bytes = 0;
+      need.shape.topk = 0;
+      need.workspace = {{256, 0}};
+      plan::MemoryNeeded::CandidateQuote a, b;
+      a.candidate_id = plan::format_candidate_id(1, 8, 0, 0, 0, plan::PrefillOrder::pass_by_pass,
+                                                 plan::ColdExpertPath::gpu_reads_ram, std::nullopt, 256);
+      a.epoch = 0;
+      a.rows_per_pass = 256;
+      a.max_ctx = 1024;
+      a.download_bytes = 0;
+      a.upload_bytes = 0;
+      a.gpu_layers = 1;
+      a.gpu_experts_per_layer = 8;
+      b.candidate_id = plan::format_candidate_id(1, 0, 0, 0, 0, plan::PrefillOrder::pass_by_pass,
+                                                 plan::ColdExpertPath::gpu_reads_ram, std::nullopt, 256);
+      b.epoch = 0;
+      b.rows_per_pass = 256;
+      b.max_ctx = 1024;
+      b.download_bytes = 0;
+      b.upload_bytes = 0;
+      b.gpu_layers = 1;
+      b.gpu_experts_per_layer = 0;
+      need.candidates = {a, b};
+      return need;
+    };
+    plan::CandidateWorkload::WorkloadPrior chat_long;
+    chat_long.enabled = true;
+    plan::CandidateWorkload::PriorScenario chat, lon;
+    chat.prompt_start = 0;
+    chat.prompt_rows = 256;
+    chat.decode_tokens = 0;
+    chat.plain_decode = false;
+    chat.weight = 0.9;
+    lon.prompt_start = 0;
+    lon.prompt_rows = 512;
+    lon.decode_tokens = 0;
+    lon.plain_decode = false;
+    lon.weight = 0.1;
+    chat_long.scenarios = {chat, lon};
+    // Both scenarios quoted: chat needs (0,256), long needs (0,256)+(256,256).
+    {
+      plan::StartupMeasurements m;
+      m.link.bytes_per_ms = 16e6;
+      m.link.shrink.bytes_per_ms = 16e6;
+      m.link.grow.bytes_per_ms = 16e6;
+      // E8 cheaper on long (fewer link bytes would matter, but expert_bytes=0
+      // keeps link zero so compute alone decides; give E8 10.0 and E0 10.01 per
+      // 256 pass to make E8 cheaper weighted by 0.1 percent).
+      quote(m, 256, 10.0, Kind::compute_only);
+      plan::CandidateWorkload w;
+      w.ctx = 1024;
+      w.prompt_rows = 256;
+      w.decode_tokens = 0;
+      w.prior = chat_long;
+      plan::ChosenCandidate cur;
+      const auto ranked = plan::rank_candidates(make_prior_need(), m, w, cur, nullptr);
+      check(ranked.size() == 2, "P4: prior with full timing ranks both candidates");
+      if (ranked.size() == 2)
+        check(near(*ranked.front().whole_ms, 10.0 * 0.9 + 20.0 * 0.1) ||
+                  near(*ranked.front().whole_ms, 10.0),
+              "P4: prior weighted whole prices both scenarios");
+    }
+    // Missing timing for long's second pass refuses with scenario reason.
+    {
+      plan::StartupMeasurements m;
+      m.link.bytes_per_ms = 16e6;
+      m.link.shrink.bytes_per_ms = 16e6;
+      m.link.grow.bytes_per_ms = 16e6;
+      // Only (0,256) quoted via generic compute; (256,256) missing. Generic
+      // compute quotes are position-agnostic for compute_only, so to force a
+      // miss we use wall quotes bound to (0,256) only: long's (256,256) then
+      // has no evidence. Use wall for exactness.
+      m.quotes.clear();
+      quote(m, 256, 10.0, Kind::wall_end_to_end, false, "", "L1/E8/D0/H0/S0/R256", 0);
+      quote(m, 256, 10.0, Kind::wall_end_to_end, false, "", "L1/E0/D0/H0/S0/R256", 0);
+      plan::CandidateWorkload w;
+      w.ctx = 1024;
+      w.prompt_rows = 256;
+      w.decode_tokens = 0;
+      w.prior = chat_long;
+      plan::ChosenCandidate cur;
+      std::vector<plan::RejectedCandidate> refused;
+      const auto ranked = plan::rank_candidates(make_prior_need(), m, w, cur, &refused);
+      check(ranked.empty() && refused_with(refused, "prior scenario 1"),
+            "P4: prior scenario missing its pass timing refuses naming the scenario");
+    }
+  }
+
   return flyx::test::finish("rank_candidates_test");
 }

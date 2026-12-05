@@ -90,6 +90,26 @@
 // Duplicate placements collapse by candidate_id (lossless ids keep
 // axis-differing candidates distinct).
 //
+// P4 cost and joint constraint merge (shadow-only, default off):
+// - Decode floor is per slice with (gpu_layers, device positions,
+//   hosted copies, kv_full_precision_rows, PrefillOrder, ColdExpertPath,
+//   borrow_target) fixed: piecewise at switch, device-position, and QSA-start
+//   boundaries. Infeasible candidates filter first with an explicit reason.
+//   No expert-count monotonicity is assumed across slices.
+// - Load-time prior is opt-in (CandidateWorkload::prior, default off): when
+//   enabled, explicit weighted scenarios (for example chat 0.9 and long 0.1)
+//   price with measured timing evidence for every scenario's executed passes;
+//   any scenario missing timing refuses, never fabricated. Weighted whole_ms
+//   wins; exact ties break by stable candidate_id.
+// - Owner SLO bars are opt-in (CandidateWorkload::slo_baseline, default
+//   absent): chat decode at most 1 percent worse and TTFT at most 5 percent
+//   worse than the explicit baseline candidate's measured times. Violations
+//   refuse with a reason naming the bar.
+// - Multi-scope ranking is opt-in (allow_multi_scope, default false): false
+//   keeps P0 single-scope exactness (mixed layer or KV layouts refuse); true
+//   lets load-time and shadow 2D ranking compare across gpu_layers and KV
+//   layouts on the same objective.
+//
 // Wider-is-slower pairs: within one timing kind (wall or compute only,
 // never lower bounds) in the same timing scope, placement, and pass
 // position, a wider width slower per row than a narrower one is physically
@@ -123,6 +143,42 @@ struct CandidateWorkload {
   std::optional<int> decode_rows;
   std::optional<double> tokens_per_round;
   double target_tok_s = 0;
+
+  // P4: opt-in multi-scope ranking. Default false preserves P0 single-scope
+  // exactness (mixed gpu_layers or KV layouts refuse). Load-time and shadow
+  // 2D ranking opts in to compare across gpu_layers and KV layouts.
+  bool allow_multi_scope = false;
+
+  // P4: load-time workload prior. Default off. When enabled, prices explicit
+  // weighted scenarios (for example chat 0.9 and long 0.1) using measured
+  // timing evidence for every scenario's executed passes. Any scenario missing
+  // timing evidence refuses the candidate. Never fabricated.
+  struct PriorScenario {
+    int prompt_start = 0;
+    int prompt_rows = 0;
+    int decode_tokens = 0;
+    bool plain_decode = false;
+    std::optional<int> decode_rows;
+    std::optional<double> tokens_per_round;
+    double target_tok_s = 0;
+    double weight = 0;
+  };
+  struct WorkloadPrior {
+    bool enabled = false;
+    std::vector<PriorScenario> scenarios;
+  };
+  WorkloadPrior prior;
+
+  // P4: owner SLO bars. When present, enforced against the main workload's
+  // measured costs: chat decode at most 1 percent worse and TTFT at most
+  // 5 percent worse than the explicit baseline candidate's measured times.
+  // Violations refuse with a reason naming the bar. Unknown stays unknown.
+  struct SloBaseline {
+    std::string baseline_candidate_id;
+    std::optional<double> baseline_decode_ms;
+    std::optional<double> baseline_ttft_ms;
+  };
+  std::optional<SloBaseline> slo_baseline;
 };
 
 struct ChosenCandidate {

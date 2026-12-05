@@ -6377,6 +6377,12 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             new_workload.ctx = opt_.max_ctx;
             new_workload.prompt_start = 0;
             new_workload.prompt_rows = prefill_chunk_;
+            // P4: load-time and shadow 2D ranking compares across gpu_layers
+            // and KV layouts on the same objective. Default false preserves P0
+            // single-scope exactness; shadow opts in. Prior and SLO bars stay
+            // off here until workload data exists: unknown stays unknown,
+            // never defaulted. Shadow only: the load's placement stands.
+            new_workload.allow_multi_scope = true;
             const bool has_drafter = model_->drafters() > 0 && opt_.speculative;
             const bool has_lookup = opt_.lookup && opt_.speculative;
             bool geometry_known = false;
