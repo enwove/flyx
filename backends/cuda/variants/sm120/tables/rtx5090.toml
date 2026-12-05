@@ -97,17 +97,28 @@ rel_round_wide_least = 5
 # (620.3 -> 623.4 at 250K keys); two rows 3 to 17% faster from 32 tiles, four 24 to 47% from 128, sixteen 58 to 85%.
 # A row's count cannot go by its round's rows (the row would have other bits drafted than plain), so the count is the
 # one the rounds of two rows and more gain from.
+# Verified end to end on Inkling-2-Mini-NVFP4 (ggml-org's GGUF), FP8 caches: `flyx bench MODEL [--no-spec] --prompts
+# DOCUMENTS --backend cuda --no-vision --ctx max --temperature 0 -n 128` with and without `--backend-opt
+# attn_round_far=0`, one build, the two taking turns, two or three pairs, four documents after a warm-up, 2026-12-05,
+# driver 595.112.07, tok/s of the decode without the count -> with it.  After documents of 28K to 47K tokens: with the
+# DSpark drafter 274.8 -> 318.3 (10.2 -> 9.6 ms a round; the other bits give other answers, of 2.81 -> 3.05 tokens a
+# round), plain (`--no-spec`) 208.2 -> 206.4 (the pairs -0.9%, -1.6%, +1.4%).  After documents of 113K to 167K tokens
+# read exactly (`--kv-method exact --ctx 262144`): with the drafter 206.8 -> 291.4, plain 152.7 -> 152.0.  By default
+# (`--kv-method auto`) a load with the drafter reads K/V exactly up to 65,536 tokens without the count and up to
+# 141,950 with it, a plain load up to 141,950 either way, and three of those four documents are longer: with the
+# drafter 286.1 -> 296.9 (the document of 113K tokens 245.8 -> 279.1), plain 168.8 -> 169.0.
 attn_round_far = 128
 # Its prompt passes (more than 16 rows) take those tiles on a kernel of their own, which carries no bias and hands its
 # softmax state to the pass's other kernel (k_rel_flash_prefill_far; option attn_far_tiles), where the pass's rows
 # times the keys its last row has beyond the bias extent number 2^20 or more (rel_far_pass; option attn_far_pairs).
 # The same bits whatever the count.  A table's own count as well: a GPU without one keeps every pass on one kernel.
-# The count is the one this GPU's prefill is fastest with end to end, held against 2^27: `flyx bench MODEL --no-spec
-# --ctx max -n 128` on Inkling-2-Mini-NVFP4 (ggml-org's GGUF), FP8 caches, the build with 2^20 and the build with 2^27
-# taking turns, two pairs, the same answers in every run, 2026-12-05, RTX 5090 32 GB, driver 595.112.07: prompt
-# processing of four documents of 3.6K to 5.1K tokens 932.1 against 940.4 ms, of 28K to 47K tokens 9,239.8 against
-# 9,520.0 ms, of 113K to 167K tokens 53,687.9 against 53,926.3 ms; with the DSpark drafter loaded 999.5 against
-# 1,002.8, 9,784.6 against 10,173.1 and 56,112.2 against 57,314.2 ms.  The kernels alone, `cuda_bench relflash ROWS
+# With this count the GPU's prefill is faster end to end than with 2^27 (`--backend-opt attn_far_pairs=134217728`):
+# `flyx bench MODEL [--no-spec] --prompts DOCUMENTS --backend cuda --no-vision --ctx max --temperature 0 -n 128` on
+# Inkling-2-Mini-NVFP4 (ggml-org's GGUF), FP8 caches, a build of each count taking turns, two pairs, the same answers
+# in every run, 2026-12-05, RTX 5090 32 GB, driver 595.112.07, 2^20 against 2^27: prompt processing of four documents
+# of 3.6K to 5.1K tokens 932.1 against 940.4 ms, of 28K to 47K tokens 9,239.8 against 9,520.0 ms, of 113K to 167K
+# tokens 53,687.9 against 53,926.3 ms; with the DSpark drafter loaded 999.5 against 1,002.8, 9,784.6 against 10,173.1
+# and 56,112.2 against 57,314.2 ms.  The kernels alone, `cuda_bench relflash ROWS
 # POSITION` (a pass of ROWS rows whose last row has POSITION + ROWS - 1024 far keys; passes of 32 to 4,096 rows, 64 to
 # 131,072 far keys), the same day and card, the median of three runs, ms a global visit on one kernel -> with the far
 # kernel beside it, behind this table's block (a head a block), FP8 caches: 1,024 rows at 1,024 / 2,048 / 4,096 /
@@ -131,6 +142,9 @@ attn_far_pairs = 1048576
 # --ctx max -n 128`, FP8 caches, the build with this entry and the build without it taking turns, two pairs, the same
 # answers in every run): prompt processing of four documents of 3.6K to 5.1K tokens 1,177.5 -> 1,070.0 ms, of 28K to
 # 47K tokens 11,224.5 -> 10,176.8 ms, of 113K to 167K tokens 61,745 -> 57,546 ms.
+# The RTX 5090's own entries, both: no table inherits them, and an sm_120 GPU that runs this table as its
+# architecture's takes neither (rel_flash_heads by the launch's options) and keeps a KV head's group with 32 rows of
+# each head a block, as a GPU without a table does (`attn_gqa_block=1`).
 [[rel_flash]]
 fp8 = false
 nh = 24
