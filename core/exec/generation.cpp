@@ -28,6 +28,7 @@ Generation::Generation(Session* s, const GenerateRequest& req, TextSink sink)
 }
 
 Generation::~Generation() {
+  clear_pending_shadow_pass();
   e_->end_prefill_loan(*s_, request_started_);
   if (request_started_) api_->request_boundary(s_->seq(), 0);
   e_->settle_loan_return();  // a loan's return the backend refused while this request was open
@@ -56,6 +57,18 @@ void Generation::shadow_begin(int reused) {
 
 // After the backend's request boundary (the mapped path counts the request's routes there): the record, unless
 // another request shared the device meanwhile (the counters would mix them).
+void Generation::complete_pending_shadow_pass() {
+  if (!pending_shadow_pass_.active) return;
+  const PendingShadowPass pending = std::exchange(pending_shadow_pass_, {});
+  if (!plan::use_new_planner() || !shadowed_ || failed_) return;
+  const int ready = api_->ready ? api_->ready(s_->seq()) : 1;
+  if (ready <= 0) return;
+  const double elapsed = os::now_ms() - pending.submitted_ms;
+  if (auto pt = e_->finish_shadow_pass_timing(pending.sub, elapsed)) {
+    shadow_.pass_timings.push_back(std::move(*pt));
+  }
+}
+
 void Generation::shadow_end() {
   PlanShadow* sh = e_->plan_shadow();
   if (!sh || !shadowed_ || failed_ || e_->generation_epoch() != shadow_epoch_) return;
@@ -128,6 +141,7 @@ std::string prompt_too_long(size_t tokens, int max_ctx) {
 }
 
 bool Generation::fail(std::string msg, bool reset) {
+  clear_pending_shadow_pass();
   e_->end_prefill_loan(*s_, request_started_);
   error_ = std::move(msg);
   failed_ = true;
@@ -331,6 +345,7 @@ bool Generation::prefill(bool wait) {
   const auto& prompt = req_.prompt;
   const auto* media = req_.media_spans.empty() ? nullptr : &req_.media_spans;
   if (cancelled()) {  // between passes: only expose live state if it does not split a MediaSpan
+    clear_pending_shadow_pass();
     e_->end_prefill_loan(*s_, request_started_);
     if (vision::inside_media_span(req_.media_spans, pos_)) {
       s_->reset_after_error();
@@ -344,6 +359,7 @@ bool Generation::prefill(bool wait) {
     phase_ = Phase::kDone;
     return false;
   }
+  complete_pending_shadow_pass();
   // Between-pass preemption return: when another request arrived while a prefill loan is active, synchronize the
   // completed pass, free the temporary wide workspace, return lent experts, and yield so the scheduler admits
   // waiting requests immediately before remaining passes continue on the base plan.
@@ -448,7 +464,12 @@ bool Generation::prefill(bool wait) {
       if (e_->can_time_loan_pass(*s_, end)) epoch = e_->generation_epoch();
     });
   }
-  const double submitted = epoch ? os::now_ms() : 0;
+  std::optional<ShadowPassSubmission> shadow_sub;
+  if (plan::use_new_planner() && shadowed_ && !multimodal && end > pos_) {
+    shadow_sub =
+        e_->begin_shadow_pass_timing(*s_, pos_, end - pos_, prefill_loaned_, shadow_.shadow_generation);
+  }
+  const double submitted = (epoch || shadow_sub) ? os::now_ms() : 0;
   if (!multimodal) {
     ++shadow_passes_;
     if (api_->prefill(e_->active_prefill_plan(*s_), s_->seq(), prompt.data() + pos_, end - pos_, sample ? &g_ : nullptr) !=
@@ -461,13 +482,27 @@ bool Generation::prefill(bool wait) {
       if (ready > 0) e_->while_sole_generation([&] {
         if (e_->generation_epoch() == *epoch) e_->note_pass_time(end - pos_, elapsed);
       });
-      // P6 wall-time binding (telemetry only, default path untouched): capture
-      // the ACTUAL placement that ran at timing time via the engine helper,
-      // never relabeling loaned or stale timing later.
-      if (plan::use_new_planner() && ready > 0 && elapsed > 0 && shadowed_) {
-        if (auto pt = e_->capture_shadow_pass_timing(*s_, pos_, end - pos_, elapsed, prefill_loaned_)) {
+      if (shadow_sub && ready > 0) {
+        if (auto pt = e_->finish_shadow_pass_timing(*shadow_sub, elapsed)) {
           shadow_.pass_timings.push_back(std::move(*pt));
         }
+      }
+    } else if (shadow_sub) {
+      if (wait || !api_->ready) {
+        int ready = 1;
+        if (api_->ready) {
+          while ((ready = api_->ready(s_->seq())) == 0) os::sleep_us(50);
+        }
+        const double elapsed = os::now_ms() - submitted;
+        if (ready > 0) {
+          if (auto pt = e_->finish_shadow_pass_timing(*shadow_sub, elapsed)) {
+            shadow_.pass_timings.push_back(std::move(*pt));
+          }
+        }
+      } else {
+        pending_shadow_pass_.sub = std::move(*shadow_sub);
+        pending_shadow_pass_.submitted_ms = submitted;
+        pending_shadow_pass_.active = true;
       }
     }
   } else {
@@ -644,6 +679,8 @@ bool Generation::checkpoint_prompt_end() {
 }
 
 bool Generation::finish_prefill() {
+  if (cancelled()) clear_pending_shadow_pass();
+  else complete_pending_shadow_pass();
   if (req_.prefill_only) {
     // No ring entry was requested. Capturing the end checkpoint waits for the last prefill pass.
     if (!checkpoint_prompt_end()) return fail("could not checkpoint the prefilled prompt", true);

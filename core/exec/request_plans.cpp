@@ -1132,11 +1132,13 @@ bool Engine::plan_boundary(Session& s, const GenerateRequest& req, int reused, s
     ShadowSnapshot snap_base;
     plan::LinkModel shadow_link;
     int shadow_experts = -1;
+    uint64_t bound_gen = 0;
     {
       std::lock_guard<std::mutex> lock(plan_mu_);
       snap_base = shadow_snapshot_;
       shadow_link = dyn_.link;
       shadow_experts = dyn_.experts;
+      bound_gen = shadow_generation_.load();
       if (!dyn_.open_text.empty()) {
         snap_base.open_options = dyn_.open;
         snap_base.open_options.options = nullptr;
@@ -1149,7 +1151,8 @@ bool Engine::plan_boundary(Session& s, const GenerateRequest& req, int reused, s
         budget_.workspace.bytes(), nullptr,
         shadow_link.bytes_per_ms > 0 ? std::optional<double>(shadow_link.bytes_per_ms) : std::nullopt,
         [this]() { return shadow_generation_.load(); });
-    if (prefill_chunk_ > 0 && live_snap.valid && live_snap.seq_layout.has_value()) {
+    if (prefill_chunk_ > 0 && live_snap.valid && live_snap.generation == bound_gen &&
+        live_snap.seq_layout.has_value()) {
       plan::InterimQuoteRequest normal_req;
       normal_req.layout = *live_snap.seq_layout;
       normal_req.gpu_layers = live_snap.gpu_layers;
@@ -1172,16 +1175,19 @@ bool Engine::plan_boundary(Session& s, const GenerateRequest& req, int reused, s
       plan::InterimMemoryTable shadow_table(make_shadow_interim_backend(live_snap, api_, bm_));
       std::string shadow_reason;
       const auto shadow_needed = shadow_table.memory_needed(normal_req, &shadow_reason);
-      if (shadow_needed) {
+      if (shadow_generation_.load() != bound_gen) {
+        if (opt_.verbose)
+          log::info("flyx: request-boundary new planner shadow: unavailable (generation changed during quote)");
+      } else if (shadow_needed) {
         plan::StartupMeasurements shadow_measured;
         shadow_measured.link = shadow_link;
         if (live_snap.link_rate_bytes_per_ms.has_value() && *live_snap.link_rate_bytes_per_ms > 0) {
           shadow_measured.link.bytes_per_ms = *live_snap.link_rate_bytes_per_ms;
         }
         // Real load-attempt wall timing with its OWN identities, never relabeled.
-        // Already filtered to live_snap.generation by capture_live_shadow_snapshot.
+        // Already filtered to bound_gen by capture_live_shadow_snapshot.
         for (const auto& sw : live_snap.wall_timings) {
-          if (sw.generation != live_snap.generation) continue;
+          if (sw.generation != bound_gen) continue;
           plan::StartupMeasurements::Quote wq;
           wq.rows = sw.rows;
           wq.ms = sw.ms;
@@ -1234,14 +1240,21 @@ bool Engine::plan_boundary(Session& s, const GenerateRequest& req, int reused, s
           shadow_current.device_bytes = live_snap.load_estimate->weights_bytes;
           std::vector<plan::RejectedCandidate> shadow_refused;
           std::vector<plan::WiderIsSlower> shadow_anomalies;
-          const auto shadow_top = plan::rank_candidates(*shadow_needed, shadow_measured, shadow_workload,
-                                                        shadow_current, &shadow_refused, &shadow_anomalies);
-          if (opt_.verbose)
+          auto shadow_top = plan::rank_candidates(*shadow_needed, shadow_measured, shadow_workload,
+                                                  shadow_current, &shadow_refused, &shadow_anomalies);
+          if (shadow_generation_.load() != bound_gen) {
+            shadow_top.clear();
+            shadow_refused.clear();
+            shadow_anomalies.clear();
+            if (opt_.verbose)
+              log::info("flyx: request-boundary new planner shadow: unavailable (generation changed before publish)");
+          } else if (opt_.verbose) {
             log::info("flyx: request-boundary new planner shadow (telemetry-only): %llu top, %llu refused, %llu "
                       "anomalies",
                       static_cast<unsigned long long>(shadow_top.size()),
                       static_cast<unsigned long long>(shadow_refused.size()),
                       static_cast<unsigned long long>(shadow_anomalies.size()));
+          }
         } else if (opt_.verbose) {
           log::info("flyx: request-boundary new planner shadow: unavailable (no decode geometry)");
         }
@@ -1921,15 +1934,23 @@ int Engine::active_prefill_chunk(const Session& s) const {
   return loan_.wide_chunk > own ? loan_.wide_chunk : own;
 }
 
-std::optional<ShadowPassTiming> Engine::capture_shadow_pass_timing(const Session& s, int pass_pos, int rows,
-                                                                  double ms, bool loaned) const {
+std::optional<ShadowPassSubmission> Engine::begin_shadow_pass_timing(const Session& s, int pass_pos, int rows,
+                                                                     bool loaned, uint64_t expected_generation) const {
+  if (!plan::use_new_planner()) return std::nullopt;
+  bool sole = false;
+  uint64_t submit_epoch = 0;
+  while_sole_generation([&] {
+    sole = true;
+    submit_epoch = generation_epoch();
+  });
+  if (!sole) return std::nullopt;
   const uint64_t gen_before = shadow_generation_.load();
+  if (gen_before != expected_generation) return std::nullopt;
   int resolved_layers = -1, non_loaned_experts = -1;
   plan::PrefillOrder resolved_order = plan::PrefillOrder::pass_by_pass;
   plan::ColdExpertPath resolved_path = plan::ColdExpertPath::gpu_reads_ram;
   {
     std::lock_guard<std::mutex> lock(plan_mu_);
-    // Prefer the live coherent snapshot where valid; else unresolved.
     if (shadow_snapshot_.valid) {
       resolved_layers = shadow_snapshot_.gpu_layers;
       resolved_order = shadow_snapshot_.order;
@@ -1944,7 +1965,7 @@ std::optional<ShadowPassTiming> Engine::capture_shadow_pass_timing(const Session
   }
   if (resolved_layers < 0 || active_experts < 0) return std::nullopt;
   const int active_chunk = active_prefill_chunk(s);
-  if (active_chunk <= 0 || rows <= 0 || !(ms > 0)) return std::nullopt;
+  if (active_chunk <= 0 || rows <= 0) return std::nullopt;
   const flyx_seq_layout cur_layout = s.plan().layout;
   if (cur_layout.max_ctx <= 0) return std::nullopt;
   flyx_seq_size live_seq{};
@@ -1954,14 +1975,47 @@ std::optional<ShadowPassTiming> Engine::capture_shadow_pass_timing(const Session
   const std::string cid = plan::format_candidate_id(
       resolved_layers, active_experts, live_seq.device_positions, live_seq.copies, kv_rows, resolved_order,
       resolved_path, loaned ? std::optional<std::string>("prefill_loan") : std::nullopt, active_chunk);
-  if (shadow_generation_.load() != gen_before) return std::nullopt;
+  bool still_stable = false;
+  while_sole_generation([&] {
+    still_stable = (generation_epoch() == submit_epoch) && (shadow_generation_.load() == gen_before);
+  });
+  if (!still_stable) return std::nullopt;
+  ShadowPassSubmission sub;
+  sub.candidate_id = cid;
+  sub.pass_pos = pass_pos;
+  sub.rows = rows;
+  sub.generation = gen_before;
+  sub.epoch = submit_epoch;
+  return sub;
+}
+
+std::optional<ShadowPassTiming> Engine::finish_shadow_pass_timing(const ShadowPassSubmission& sub, double ms) const {
+  if (!plan::use_new_planner()) return std::nullopt;
+  if (!std::isfinite(ms) || ms < 0.0 || sub.rows <= 0 || sub.candidate_id.empty()) return std::nullopt;
+  bool ok = false;
+  while_sole_generation([&] {
+    if (generation_epoch() == sub.epoch && shadow_generation_.load() == sub.generation) {
+      ok = true;
+    }
+  });
+  if (!ok) return std::nullopt;
   ShadowPassTiming pt;
-  pt.candidate_id = cid;
-  pt.pass_pos = pass_pos;
-  pt.rows = rows;
+  pt.candidate_id = sub.candidate_id;
+  pt.pass_pos = sub.pass_pos;
+  pt.rows = sub.rows;
   pt.ms = ms;
-  pt.generation = gen_before;
+  pt.generation = sub.generation;
   return pt;
+}
+
+void Engine::bump_shadow_generation(bool invalidate_placement) {
+  if (!plan::use_new_planner()) return;
+  ++shadow_generation_;
+  if (invalidate_placement) {
+    std::lock_guard<std::mutex> lock(plan_mu_);
+    shadow_snapshot_.valid = false;
+  }
+  if (plan_shadow_) plan_shadow_->bump_shadow_generation(invalidate_placement);
 }
 
 void Engine::note_live_plan_applied() {

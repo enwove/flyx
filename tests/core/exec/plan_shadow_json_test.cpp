@@ -331,6 +331,7 @@ int main() {
     struct FakeBackendState {
       PlanShadow* ps = nullptr;
       bool bump_in_memory = false;
+      bool bump_in_cold_routes = false;
       int host_copy_rate_calls = 0;
     };
     static FakeBackendState g_fake;
@@ -387,6 +388,14 @@ int main() {
       *bytes_per_ms = 16e6;
       return 0;
     };
+    auto fake_expert_cold_routes = [](flyx_bmodel*, int32_t, double* out, int32_t n_out) -> int32_t {
+      if (g_fake.bump_in_cold_routes && g_fake.ps) {
+        g_fake.ps->bump_shadow_generation();
+        g_fake.bump_in_cold_routes = false;
+      }
+      if (out && n_out > 0) out[0] = 0.0;
+      return n_out > 0 ? 1 : 0;
+    };
 
     flyx_backend_api api{};
     api.abi_version = FLYX_BACKEND_ABI_VERSION;
@@ -398,6 +407,7 @@ int main() {
     api.host_pinned = fake_host_pinned;
     api.estimate_load = fake_estimate_load;
     api.host_copy_rate = fake_host_copy_rate;
+    api.expert_cold_routes = fake_expert_cold_routes;
     flyx_bmodel* fake_bm = reinterpret_cast<flyx_bmodel*>(uintptr_t(1));
 
     StubModel stub_model;
@@ -512,6 +522,41 @@ int main() {
                 (r.planner_comparison.status == "agrees" || r.planner_comparison.status == "differs"),
             "real PlanShadow::end binds matching non-loaned pass timing and ranks normal candidate");
       check(g_fake.host_copy_rate_calls <= 1, "PlanShadow::end calls host_copy_rate at most once");
+    }
+
+    // (e) Generation changes DURING L2 quote (inside api.expert_cold_routes) -> unavailable, empty top.
+    {
+      g_fake = {};
+      PlanShadow ps;
+      check(ps.init(ls), "PlanShadow::init succeeds (case e)");
+      ps.set_shadow_snapshot(base_snap);
+      auto b = ps.begin(&api, fake_bm, 0, 256, 0);
+      b.prefill_loaned = false;
+      b.pass_timings = {{normal_id, 0, 256, 10.0, 7}};
+      g_fake.ps = &ps;
+      g_fake.bump_in_cold_routes = true;
+      const PlanRecord r = ps.end(&api, fake_bm, b, 0, 256, 1, 10.0, 1, 2, 1, 5.0);
+      check(r.present && r.top_candidates.empty() && r.rejected_candidates.empty() &&
+                r.planner_comparison.active && r.planner_comparison.new_choice.empty() &&
+                !r.planner_comparison.agrees.has_value() && r.planner_comparison.status == "unavailable",
+            "real PlanShadow::end rejects generation bump during L2 expert_cold_routes as unavailable");
+    }
+
+    // (f) Generation changes BETWEEN ranking and publication (via set_before_publish_hook) -> unavailable, empty top.
+    {
+      g_fake = {};
+      PlanShadow ps;
+      check(ps.init(ls), "PlanShadow::init succeeds (case f)");
+      ps.set_shadow_snapshot(base_snap);
+      auto b = ps.begin(&api, fake_bm, 0, 256, 0);
+      b.prefill_loaned = false;
+      b.pass_timings = {{normal_id, 0, 256, 10.0, 7}};
+      ps.set_before_publish_hook([&]() { ps.bump_shadow_generation(); });
+      const PlanRecord r = ps.end(&api, fake_bm, b, 0, 256, 1, 10.0, 1, 2, 1, 5.0);
+      check(r.present && r.top_candidates.empty() && r.rejected_candidates.empty() &&
+                r.planner_comparison.active && r.planner_comparison.new_choice.empty() &&
+                !r.planner_comparison.agrees.has_value() && r.planner_comparison.status == "unavailable",
+            "real PlanShadow::end rejects generation bump between ranking and publication as unavailable");
     }
   }
 

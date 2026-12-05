@@ -120,11 +120,14 @@ int qsa_start_of(const JointShape& shape, const PlanPoint& p) {
 // Local first-principles traffic: measured cold-expert routing only, never a
 // uniform-routing fallback and never an extrapolated width. Unknown,
 // out-of-range, or ill-formed routing evidence stays unknown.
+// ONLY zero-expert models (shape.experts <= 0) or all-resident splits
+// (experts >= shape.experts) return 0.0; offloaded MoE with missing or zero
+// parameters (moe_visits, topk, expert_bytes, cold_rows/cold_touched) returns
+// nullopt so missing traffic never passes as zero.
 std::optional<double> measured_cold_bytes(const JointShape& shape, int rows, int experts) {
-  if (shape.experts <= 0 || shape.moe_visits <= 0 || shape.topk <= 0 || shape.expert_bytes == 0.0 ||
-      experts >= shape.experts)
-    return 0.0;
-  if (experts < 0 || rows <= 0 || !std::isfinite(shape.expert_bytes) || shape.expert_bytes < 0)
+  if (shape.experts <= 0 || experts >= shape.experts) return 0.0;
+  if (experts < 0 || rows <= 0 || shape.moe_visits <= 0 || shape.topk <= 0 || !std::isfinite(shape.expert_bytes) ||
+      !(shape.expert_bytes > 0.0))
     return std::nullopt;
   if (shape.cold_rows.size() != shape.cold_touched.size() || shape.cold_rows.empty()) return std::nullopt;
   for (size_t i = 0; i < shape.cold_rows.size(); ++i) {
@@ -165,10 +168,11 @@ std::optional<double> measured_cold_bytes(const JointShape& shape, int rows, int
 }
 
 // The exact positions before `at` past the device's part that a read of [0, at)
-// takes over the link (AUTO: those below the switch alone, past it the copy
-// stands in). Candidate's own KV bill only, never a shape prior.
+// takes over the link (AUTO with hosted copies: those below the switch alone,
+// past it the copy stands in; without hosted copies, exact host KV reads
+// through `at`). Candidate's own KV bill only, never a shape prior.
 double exact_host_bytes_at(const JointShape& shape, const PlanPoint& p, int at, bool through_copy) {
-  const int end = through_copy ? std::min(at, p.strata_from) : at;
+  const int end = (through_copy && p.hosted > 0) ? std::min(at, p.strata_from) : at;
   const uint64_t exact = shape.kv_bytes - std::min(shape.kv_bytes, shape.qsa_bytes);
   return end > p.device_positions ? double(end - p.device_positions) * double(exact) : 0.0;
 }
@@ -232,10 +236,109 @@ AdditionalTraffic candidate_decode_round_additional_traffic(const MemoryNeeded::
   return {};
 }
 
+enum class TrafficPhase { prefill_pass, decode_span };
+
+struct ActiveTrafficCheck {
+  bool ok = true;
+  std::optional<double> cold_bytes;
+  std::string refuse_reason;
+};
+
+// Centralized active-traffic check (Stage 3 swaps the evidence source onto
+// Track B's typed TrafficTerm/DiskReadTerm without duplicating control flow).
+// Every active off-GPU source on a non-wall prefill pass or decode span must
+// carry positive measured/quoted traffic; explicit zero is accepted only when
+// the quote proves that source is inactive or explicitly quoted as 0 (QSA).
+ActiveTrafficCheck validate_active_traffic(const JointShape& shape, const MemoryNeeded::CandidateQuote& q,
+                                           TrafficPhase phase, int span_begin, int span_end, int rows) {
+  ActiveTrafficCheck res;
+  auto fail = [&](std::string msg) {
+    res.ok = false;
+    res.refuse_reason = std::move(msg);
+    return res;
+  };
+  const bool is_prefill = (phase == TrafficPhase::prefill_pass);
+  const int sink = shape.qsa_sink() > 0 ? shape.qsa_sink() : q.device_positions;
+  const bool stage = is_prefill && shape.qsa_stage && shape.hosts_qsa(q.device_positions, q.max_ctx);
+  const int pass_rows = span_end - span_begin;
+  const bool uses_qsa_staging = is_prefill && stage && pass_rows > FLYX_MAX_ROWS && span_begin > sink;
+  const bool qsa_active = shape.qsa_sink() > 0 || shape.qsa_bytes > 0 || shape.hosts_qsa(q.device_positions, q.max_ctx);
+
+  // (d) QSA reads.
+  bool qsa_quoted_for_phase = false;
+  if (is_prefill) {
+    if (uses_qsa_staging) {
+      if (shape.qsa_states <= 0 || shape.qsa_kv_bytes == 0) {
+        return fail("no QSA traffic quote: staged QSA prefill needs positive qsa_states and qsa_kv_bytes");
+      }
+      qsa_quoted_for_phase = true;
+    } else if (qsa_active) {
+      if (!q.qsa_prompt_bytes.has_value()) {
+        return fail("no QSA traffic quote: QSA prompt bytes unknown, never substituted with a prior");
+      }
+      qsa_quoted_for_phase = true;
+    } else {
+      qsa_quoted_for_phase = q.qsa_prompt_bytes.has_value();
+    }
+  } else if (span_end > span_begin) {
+    if (qsa_active && !q.qsa_round_bytes.has_value()) {
+      return fail("no QSA traffic quote: QSA round bytes unknown, never substituted with a prior");
+    }
+    qsa_quoted_for_phase = q.qsa_round_bytes.has_value();
+  }
+
+  // (a) Host exact KV rows.
+  const bool host_kv_placed = q.session.host_pinned_bytes > 0 || q.session.host_pageable_bytes > 0;
+  const uint64_t exact_kv_per_pos = shape.kv_bytes - std::min(shape.kv_bytes, shape.qsa_bytes);
+  const bool all_qsa = shape.kv_bytes > 0 && shape.qsa_bytes >= shape.kv_bytes && shape.qsa_sink() > 0 &&
+                       qsa_quoted_for_phase;
+  bool reads_exact_host_kv = false;
+  if (host_kv_placed && !all_qsa) {
+    if (is_prefill) {
+      reads_exact_host_kv = span_end > q.device_positions;
+    } else if (span_end > span_begin) {
+      if (q.hosted_copies == 0) {
+        reads_exact_host_kv = span_end > q.device_positions;
+      } else {
+        reads_exact_host_kv = std::min(span_end, q.kv_full_precision_rows) > q.device_positions;
+      }
+    }
+  }
+  if (reads_exact_host_kv && exact_kv_per_pos == 0) {
+    return fail("missing host exact KV traffic: host-backed KV positions need positive exact kv_bytes");
+  }
+
+  // (b) Hosted low-bit KV copies (decode / decode-bound only).
+  if (!is_prefill && span_end > span_begin && q.hosted_copies > 0) {
+    const bool reaches_copy = span_end > q.kv_full_precision_rows || span_begin >= q.kv_full_precision_rows;
+    if (reaches_copy && shape.copy_bytes == 0) {
+      return fail("missing hosted-copy traffic: hosted copies need positive copy_bytes in shape");
+    }
+  }
+
+  // (c) Host experts and general / non-expert host-offloaded weights.
+  const bool has_offloaded_experts = shape.experts > 0 && q.gpu_experts_per_layer < shape.experts;
+  res.cold_bytes = (rows > 0) ? measured_cold_bytes(shape, rows, q.gpu_experts_per_layer) : std::optional<double>(0.0);
+  if (has_offloaded_experts && !res.cold_bytes) {
+    return fail(is_prefill ? "no measured cold-expert routing traffic for pass rows: link bytes unknown, never guessed"
+                           : "no measured cold-expert routing traffic for decode rows: link bytes unknown, never guessed");
+  }
+  const bool has_host_weights = q.host_pinned_bytes > 0 || q.host_pageable_bytes > 0;
+  if (has_host_weights && (!has_offloaded_experts || !res.cold_bytes)) {
+    return fail("missing host-weight traffic: host-offloaded weights have no measured transfer traffic");
+  }
+
+  return res;
+}
+
 bool decode_bound_holds(const JointShape& shape, const PlanPoint& p, const CandidateWorkload& workload,
                         const LinkModel& link, double rate, double tokens_per_round, int decode_rows,
                         ColdExpertPath path, std::optional<double> cpu_rate,
-                        const MemoryNeeded::CandidateQuote& quote) {
+                        const MemoryNeeded::CandidateQuote& quote, std::string* err = nullptr) {
+  auto fail = [&](const std::string& m) {
+    if (err) *err = m;
+    return false;
+  };
   const double target_tok_s = workload.target_tok_s;
   if (!(target_tok_s > 0)) return true;
   const double tpr = tokens_per_round;
@@ -244,10 +347,11 @@ bool decode_bound_holds(const JointShape& shape, const PlanPoint& p, const Candi
   const int end = begin + workload.decode_tokens;
   if (end <= begin) return true;
   const int rows = decode_rows;
-  // Measured cold only: unknown routing refuses the floor, never a uniform
-  // fallback. Hybrid with offloaded cold experts refuses: overlap is never
-  // assumed, so no floor can be proven.
-  const auto measured_cold = measured_cold_bytes(shape, rows, p.experts);
+  // Active traffic & measured cold routing: unknown traffic refuses with its exact reason.
+  const ActiveTrafficCheck traffic =
+      validate_active_traffic(shape, quote, TrafficPhase::decode_span, begin, end, rows);
+  if (!traffic.ok) return fail(traffic.refuse_reason);
+  const auto measured_cold = traffic.cold_bytes;
   if (!measured_cold) return false;
   const double cold = *measured_cold;
   if (!std::isfinite(cold) || cold < 0.0) return false;
@@ -648,7 +752,15 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
         out.link_bytes = link_bytes;
         return out;
       }
-      const auto measured_cold = measured_cold_bytes(needed.shape, tail, p.experts);
+      const ActiveTrafficCheck traffic =
+          validate_active_traffic(needed.shape, quote, TrafficPhase::prefill_pass, at, at + tail, tail);
+      if (!traffic.ok) {
+        out.refuse_reason = traffic.refuse_reason;
+        out.partial_link_ms = partial;
+        out.link_bytes = link_bytes;
+        return out;
+      }
+      const auto measured_cold = traffic.cold_bytes;
       if (!measured_cold) {
         out.refuse_reason = "no measured cold-expert routing traffic for pass rows: link bytes unknown, never guessed";
         out.partial_link_ms = partial;
@@ -859,7 +971,10 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
     if (s_end <= s_begin) return 0.0;
     if (s_rows < 1 || !std::isfinite(s_tpr) || !(s_tpr > 0))
       return fail("no decode geometry quote: decode_rows and tokens_per_round must be positive");
-    const auto measured_cold = measured_cold_bytes(needed.shape, s_rows, dp.experts);
+    const ActiveTrafficCheck traffic =
+        validate_active_traffic(needed.shape, quote, TrafficPhase::decode_span, s_begin, s_end, s_rows);
+    if (!traffic.ok) return fail(traffic.refuse_reason);
+    const auto measured_cold = traffic.cold_bytes;
     if (!measured_cold)
       return fail("no measured cold-expert routing traffic for decode rows: link bytes unknown, never guessed");
     if (dpath == ColdExpertPath::gpu_and_cpu) {
@@ -1056,11 +1171,6 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
         continue;
       }
     }
-    // QSA traffic: unknown stays unknown, never a shape prior.
-    if (needed.shape.qsa_sink() > 0 && (!q.qsa_round_bytes || !q.qsa_prompt_bytes)) {
-      reject(id, epoch, "no QSA traffic quote: QSA round/prompt bytes unknown, never substituted with a prior");
-      continue;
-    }
     // Layer-major full refusal (section 9 item 14). Any layer_by_layer
     // candidate refuses whole when any model-capability flag is true, naming
     // the disallowed feature. Never guessed.
@@ -1083,13 +1193,8 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
     p.hosted = q.hosted_copies;
     p.strata_from = q.kv_full_precision_rows;
     p.rows = q.rows_per_pass;
-    if (needed.shape.qsa_sink() > 0) {
-      p.qsa_round = double(*q.qsa_round_bytes);
-      p.qsa_prompt = double(*q.qsa_prompt_bytes);
-    } else {
-      p.qsa_round = double(q.qsa_round_bytes.value_or(0));
-      p.qsa_prompt = double(q.qsa_prompt_bytes.value_or(0));
-    }
+    p.qsa_round = double(q.qsa_round_bytes.value_or(0));
+    p.qsa_prompt = double(q.qsa_prompt_bytes.value_or(0));
     p.max_ctx = workload.ctx;
     // Explicitly invalid CPU rates refuse up front; missing rates are
     // demanded lazily where CPU work actually prices (non-wall prefill,
@@ -1114,33 +1219,11 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
           std::isfinite(*workload.cpu_cold_expert_bytes_per_ms) && *workload.cpu_cold_expert_bytes_per_ms > 0)
         cpu_rate = *workload.cpu_cold_expert_bytes_per_ms;
     }
-    // Hosted-copy scan in decode needs its traffic shape: if decode actually
-    // scans hosted copies (reaches at or past the KV strata), copy_bytes must
-    // be present. Explicit zero traffic terms are accepted elsewhere; missing
-    // required terms refuse only this candidate.
-    {
-      bool decode_scans_hosted = false;
-      if (workload.decode_tokens > 0 && end >= q.kv_full_precision_rows) {
-        decode_scans_hosted = true;
-      }
-      if (workload.request_mix.has_value()) {
-        for (const auto& s : workload.request_mix->shares) {
-          if (s.decode_tokens > 0 &&
-              (s.prompt_start + s.prompt_rows + s.decode_tokens) >= q.kv_full_precision_rows) {
-            decode_scans_hosted = true;
-            break;
-          }
-        }
-      }
-      if (decode_scans_hosted && q.hosted_copies > 0 && needed.shape.copy_bytes == 0) {
-        reject(id, epoch, "candidate has hosted copies without copy_bytes in shape");
-        continue;
-      }
-    }
     // Cold-path aware decode floor, per slice with order and path fixed.
+    std::string bound_err;
     if (!decode_bound_holds(needed.shape, p, workload, measured.link, rate, tokens_per_round, decode_rows,
-                            q.cold_path, cpu_rate, q)) {
-      reject(id, epoch, "decode bound fails: round link bytes exceed the target rate");
+                            q.cold_path, cpu_rate, q, &bound_err)) {
+      reject(id, epoch, bound_err.empty() ? "decode bound fails: round link bytes exceed the target rate" : bound_err);
       continue;
     }
     OffloadCandidate out;
@@ -1153,6 +1236,15 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
     out.order = q.order;
     out.cold_path = q.cold_path;
     out.workspace_quoted = true;
+    // When a zero-work probe (prompt_rows == 0 && decode_tokens == 0) has no active phase,
+    // still require explicit QSA quotes whenever QSA sink hosting is present.
+    if (begin <= reused && workload.decode_tokens <= 0 && !workload.request_mix.has_value() &&
+        (needed.shape.qsa_sink() > 0 || needed.shape.hosts_qsa(q.device_positions, q.max_ctx)) &&
+        (!q.qsa_round_bytes.has_value() || !q.qsa_prompt_bytes.has_value())) {
+      reject(id, epoch,
+             "no QSA traffic quote: host-stored QSA requires explicit per-candidate qsa_round_bytes and qsa_prompt_bytes");
+      continue;
+    }
     // Main prefill shares the single price_prefill_range helper with prior
     // scenarios: one first-principles rule, zero duplication.
     const int rows_per_pass = q.rows_per_pass;
@@ -1256,13 +1348,18 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
         tmp.decode_rows = s.decode_rows;
         tmp.tokens_per_round = s.tokens_per_round;
         tmp.target_tok_s = s.min_tokens_per_second;
+        std::string s_bound_err;
         if (!decode_bound_holds(needed.shape, p, tmp, measured.link, rate, s_tpr, s_rows, q.cold_path,
-                                cpu_rate, q)) {
-          char reason[256];
-          std::snprintf(reason, sizeof(reason),
-                        "request_mix share %llu decode bound fails: round link bytes exceed its target rate",
-                        static_cast<unsigned long long>(si));
-          reject(id, epoch, reason);
+                                cpu_rate, q, &s_bound_err)) {
+          if (!s_bound_err.empty()) {
+            reject(id, epoch, "request_mix share " + std::to_string(si) + ": " + s_bound_err);
+          } else {
+            char reason[256];
+            std::snprintf(reason, sizeof(reason),
+                          "request_mix share %llu decode bound fails: round link bytes exceed its target rate",
+                          static_cast<unsigned long long>(si));
+            reject(id, epoch, reason);
+          }
           scenario_failed = true;
           break;
         }

@@ -415,11 +415,13 @@ class Engine {
   int active_prefill_end(const Session& s, int pos, int tokens, int next_cut) const;
   // Admit a prepared request, optionally taking a loan. No result means the caller should retry admission.
   std::optional<int> open_request(Session& s, int from, int to, bool wait, bool* loaned, std::string* note);
-  // Captures a prefill pass timing bound to the actual placement that ran
-  // (telemetry only, behind FLYX_USE_NEW_PLANNER). Returns nullopt where any
-  // axis is unresolved, chunk invalid, seq fails, or generation changed.
-  std::optional<ShadowPassTiming> capture_shadow_pass_timing(const Session& s, int pass_pos, int rows, double ms,
-                                                            bool loaned) const;
+  // Captures submission-time pass identity/epoch before prefill runs and
+  // finalizes it on completion only when generation and epoch stayed unchanged
+  // (telemetry only, behind FLYX_USE_NEW_PLANNER).
+  std::optional<ShadowPassSubmission> begin_shadow_pass_timing(const Session& s, int pass_pos, int rows, bool loaned,
+                                                               uint64_t expected_generation) const;
+  std::optional<ShadowPassTiming> finish_shadow_pass_timing(const ShadowPassSubmission& sub, double ms) const;
+  void bump_shadow_generation(bool invalidate_placement = false);
   void note_live_plan_applied();
   // Ends `s`'s loan (nothing for any other session's): frees the wide plan and returns the lent experts.  Inside its
   // request that takes the prefill barrier (request_boundary(seq, 2)); where the backend refuses it (another request

@@ -112,6 +112,16 @@ struct ShadowPassTiming {
   uint64_t generation = 0;
 };
 
+// Submission-time pass identity and epoch captured before prefill runs;
+// finalized on completion only when generation and epoch stayed unchanged.
+struct ShadowPassSubmission {
+  std::string candidate_id;
+  int pass_pos = 0;
+  int rows = 0;
+  uint64_t generation = 0;
+  uint64_t epoch = 0;
+};
+
 // ONE owned, generation-checked snapshot value for shadow (P6). All inputs
 // are owned by value; validity is checked by generation equality at capture
 // and at use. Wall timings are generation-tagged and filtered to the snap
@@ -201,6 +211,9 @@ class PlanShadow {
   // apply, retry/reopen): stale wall timings never bind to a new placement.
   // Only invalidates the snapshot when placement must be re-resolved.
   void bump_shadow_generation(bool invalidate_placement = false);
+  // Test hook invoked outside mu_ immediately after rank_candidates and before
+  // re-locking mu_ to check generation and publish (no-op when unset).
+  void set_before_publish_hook(std::function<void()> hook);
 
   // A request's bracket: counters at its start; the record at its end (after the backend's request boundary).
   struct Begin {
@@ -266,6 +279,7 @@ class PlanShadow {
   double rows_ = 1, tokens_per_round_ = 1;
   double outputs_ewma_ = 0;
   PlanRecord last_;
+  std::function<void()> before_publish_hook_;
 };
 
 // Canonical old-vs-new placement comparison (telemetry only, never a decision).

@@ -383,9 +383,10 @@ int main() {
     // Width 512 costs 20.0, width 256 costs 2 x 10.01 = 20.02; the link is
     // zero (no expert bytes) so compute alone decides.
     OldInputs in = base_inputs();
+    in.shape.experts = 0;
     in.shape.expert_bytes = 0;
     in.shape.topk = 0;
-    in.ledger.levels = {level(1, 0, 100, 8)};
+    in.ledger.levels = {level(1, 0, 100, 0)};
     in.grid.base_rows = 256;
     in.grid.max_rows = 512;
     in.workload.prompt_rows = 512;
@@ -405,8 +406,10 @@ int main() {
   {  // Exact ties sort by stable candidate_id: equal cost, most experts or
     // not, the lexicographically smaller id ranks first.
     OldInputs in = base_inputs();
+    in.shape.experts = 0;
     in.shape.expert_bytes = 0;
     in.shape.topk = 0;
+    in.ledger.levels = {level(1, 8, 108, 0), level(1, 7, 107, 0), level(1, 4, 104, 0), level(1, 0, 100, 0)};
     in.grid.base_rows = 256;
     in.grid.max_rows = 512;
     in.workload.prompt_rows = 512;
@@ -1047,9 +1050,10 @@ int main() {
   {  // No wall interpolation: wall quotes at 256 and 1024 rows never price a
     // 512-row pass, even with exact placement and position.
     OldInputs in = base_inputs();
+    in.shape.experts = 0;
     in.shape.expert_bytes = 0;
     in.shape.topk = 0;  // zero link: compute alone decides
-    in.ledger.levels = {level(1, 0, 100, 8)};
+    in.ledger.levels = {level(1, 0, 100, 0)};
     in.grid.base_rows = 256;
     in.grid.max_rows = 1024;
     in.workload.prompt_rows = 512;
@@ -1107,9 +1111,10 @@ int main() {
   {  // Lower bounds never flag: real compute improves 50 to 40 us/row while
     // two lower bounds rise 10 to 30 us/row: zero WiderIsSlower pairs.
     auto in = base_inputs();
+    in.shape.experts = 0;
     in.shape.expert_bytes = 0;
     in.shape.topk = 0;  // zero link keeps the arithmetic exact
-    in.ledger.levels = {level(1, 0, 100, 8)};
+    in.ledger.levels = {level(1, 0, 100, 0)};
     in.grid.base_rows = 256;
     in.grid.max_rows = 512;
     in.workload.prompt_rows = 512;
@@ -1127,9 +1132,10 @@ int main() {
     // quotes with exact identity and overlap report coverage proven in
     // rejected_candidates without fabricating a total or entering ranked.
     auto bare = base_inputs();
+    bare.shape.experts = 0;
     bare.shape.expert_bytes = 0;
     bare.shape.topk = 0;
-    bare.ledger.levels = {level(1, 0, 100, 8)};
+    bare.ledger.levels = {level(1, 0, 100, 0)};
     bare.grid.base_rows = 512;
     bare.grid.max_rows = 512;
     bare.workload.prompt_rows = 512;
@@ -1613,6 +1619,7 @@ int main() {
       need.pinned_host_budget = 16ull << 30;
       need.pageable_host_budget = 16ull << 30;
       need.shape = small_shape();
+      need.shape.experts = 0;
       need.shape.expert_bytes = 0;
       need.shape.topk = 0;
       need.workspace = {{256, 0}};
@@ -1752,6 +1759,7 @@ int main() {
       need.pinned_host_budget = 16ull << 30;
       need.pageable_host_budget = 16ull << 30;
       need.shape = small_shape();
+      need.shape.experts = 0;
       need.shape.expert_bytes = 0;
       need.shape.topk = 0;
       need.workspace = {{256, 0}, {512, 0}};
@@ -1881,6 +1889,7 @@ int main() {
       need.pinned_host_budget = 16ull << 30;
       need.pageable_host_budget = 16ull << 30;
       need.shape = small_shape();
+      need.shape.experts = 0;
       need.shape.expert_bytes = 0;
       need.shape.topk = 0;
       need.workspace = {{256, 0}};
@@ -1976,6 +1985,7 @@ int main() {
       need.pinned_host_budget = 16ull << 30;
       need.pageable_host_budget = 16ull << 30;
       need.shape = small_shape();
+      need.shape.experts = 0;
       need.shape.expert_bytes = 0;
       need.shape.topk = 0;
       need.workspace = {{256, 0}, {512, 0}};
@@ -2318,6 +2328,7 @@ int main() {
       need.pinned_host_budget = 16ull << 30;
       need.pageable_host_budget = 16ull << 30;
       need.shape = small_shape();
+      need.shape.experts = 0;
       need.shape.expert_bytes = 0;
       need.shape.topk = 0;
       need.workspace = {{256, 0}};
@@ -2418,6 +2429,7 @@ int main() {
     need.pinned_host_budget = 16ull << 30;
     need.pageable_host_budget = 16ull << 30;
     need.shape = small_shape();
+    need.shape.experts = 0;
     need.shape.expert_bytes = 0;
     need.shape.topk = 0;
     need.workspace = {{256, 0}, {512, 0}};
@@ -2656,6 +2668,7 @@ int main() {
       need.pinned_host_budget = 16ull << 30;
       need.pageable_host_budget = 16ull << 30;
       need.shape = small_shape();
+      need.shape.experts = 0;
       need.shape.expert_bytes = 0;
       need.shape.topk = 0;
       need.workspace = {{256, 0}};
@@ -2732,6 +2745,7 @@ int main() {
       need.pinned_host_budget = 16ull << 30;
       need.pageable_host_budget = 16ull << 30;
       need.shape = small_shape();
+      need.shape.experts = 0;
       need.shape.expert_bytes = 0;
       need.shape.topk = 0;
       need.workspace = {{256, 0}};
@@ -2849,6 +2863,7 @@ int main() {
       need.pinned_host_budget = 16ull << 30;
       need.pageable_host_budget = 16ull << 30;
       need.shape = small_shape();
+      need.shape.experts = 0;
       need.shape.expert_bytes = 0;
       need.shape.topk = 0;
       need.workspace = {{256, 0}};
@@ -3028,6 +3043,7 @@ int main() {
         need.pinned_host_budget = 16ull << 30;
         need.pageable_host_budget = 16ull << 30;
         need.shape = small_shape();
+        need.shape.experts = 0;
         need.shape.expert_bytes = 0;
         need.shape.topk = 0;
         need.workspace = {{256, 0}};
@@ -3207,6 +3223,302 @@ int main() {
                 "joint order matches sorted alone order");
         }
       }
+    }
+  }
+
+  {  // Round 4 Fix 1: Missing traffic is not zero traffic.
+    // Reviewer's exact case: host-backed exact-KV quote with compute_only
+    // timing and shape.kv_bytes == 0 refuses naming missing host exact KV.
+    auto make_host_kv_need = [](int kv_full_precision_rows, uint64_t kv_bytes) {
+      plan::MemoryNeeded need;
+      need.epoch = 0;
+      need.free_vram = 32ull << 30;
+      need.pinned_host_budget = 16ull << 30;
+      need.pageable_host_budget = 16ull << 30;
+      need.shape = plan::JointShape{};
+      need.shape.kv_bytes = kv_bytes;
+      need.workspace = {{256, 0}};
+      plan::MemoryNeeded::CandidateQuote q;
+      q.candidate_id = plan::format_candidate_id(1, 0, 0, 0, kv_full_precision_rows,
+                                                 plan::PrefillOrder::pass_by_pass,
+                                                 plan::ColdExpertPath::gpu_reads_ram, std::nullopt, 256);
+      q.epoch = 0;
+      q.rows_per_pass = 256;
+      q.max_ctx = 8192;
+      q.gpu_layers = 1;
+      q.gpu_experts_per_layer = 0;
+      q.device_positions = 0;
+      q.hosted_copies = 0;
+      q.kv_full_precision_rows = kv_full_precision_rows;
+      q.session.host_pinned_bytes = 64ull << 20;
+      q.download_bytes = 0;
+      q.upload_bytes = 0;
+      need.candidates = {q};
+      return need;
+    };
+
+    for (int strata_rows : {4096, 0}) {
+      for (int decode_toks : {0, 64}) {
+        auto need = make_host_kv_need(strata_rows, 0);
+        plan::StartupMeasurements m;
+        m.link.bytes_per_ms = 16e6;
+        m.link.shrink.bytes_per_ms = 16e6;
+        m.link.grow.bytes_per_ms = 16e6;
+        quote(m, 256, 10.0, Kind::compute_only, false, "", need.candidates[0].candidate_id, 0);
+        plan::CandidateWorkload w;
+        w.ctx = 8192;
+        w.prompt_rows = 256;
+        w.decode_tokens = decode_toks;
+        if (decode_toks > 0) w.plain_decode = true;
+        plan::ChosenCandidate cur;
+        std::vector<plan::RejectedCandidate> refused;
+        const auto ranked = plan::rank_candidates(need, m, w, cur, &refused);
+        check(ranked.empty() && refused_with(refused, "missing host exact KV traffic"),
+              "host-backed exact-KV with kv_bytes==0 and compute_only refuses naming host exact KV");
+      }
+      // Control: wall_end_to_end with decode_tokens == 0 ranks.
+      {
+        auto need = make_host_kv_need(strata_rows, 0);
+        plan::StartupMeasurements m;
+        m.link.bytes_per_ms = 16e6;
+        quote(m, 256, 10.0, Kind::wall_end_to_end, false, "", need.candidates[0].candidate_id, 0);
+        plan::CandidateWorkload w;
+        w.ctx = 8192;
+        w.prompt_rows = 256;
+        w.decode_tokens = 0;
+        plan::ChosenCandidate cur;
+        check(plan::rank_candidates(need, m, w, cur, nullptr).size() == 1,
+              "host-backed exact-KV wall_end_to_end with decode_tokens==0 ranks");
+      }
+      // Control: wall_end_to_end with decode_tokens > 0 still refuses decode when kv_bytes == 0.
+      {
+        auto need = make_host_kv_need(strata_rows, 0);
+        plan::StartupMeasurements m;
+        m.link.bytes_per_ms = 16e6;
+        quote(m, 256, 10.0, Kind::wall_end_to_end, false, "", need.candidates[0].candidate_id, 0);
+        plan::CandidateWorkload w;
+        w.ctx = 8192;
+        w.prompt_rows = 256;
+        w.decode_tokens = 64;
+        w.plain_decode = true;
+        plan::ChosenCandidate cur;
+        std::vector<plan::RejectedCandidate> refused;
+        check(plan::rank_candidates(need, m, w, cur, &refused).empty() &&
+                  refused_with(refused, "missing host exact KV traffic"),
+              "host-backed exact-KV wall prefill still refuses decode when kv_bytes==0");
+      }
+      // Control: measured kv_bytes > 0 with positive link rate ranks with non-zero link bytes and non-zero decode_ms.
+      {
+        auto need = make_host_kv_need(strata_rows, 1000000);
+        plan::StartupMeasurements m;
+        m.link.bytes_per_ms = 16e6;
+        quote(m, 256, 10.0, Kind::compute_only, false, "", need.candidates[0].candidate_id, 0);
+        plan::CandidateWorkload w;
+        w.ctx = 8192;
+        w.prompt_rows = 256;
+        w.decode_tokens = 64;
+        w.plain_decode = true;
+        plan::ChosenCandidate cur;
+        const auto ranked = plan::rank_candidates(need, m, w, cur, nullptr);
+        check(ranked.size() == 1 && ranked[0].link_bytes > 0 && ranked[0].decode_ms > 0,
+              "host-backed exact-KV with kv_bytes>0 ranks with non-zero link_bytes and decode_ms");
+      }
+    }
+
+    // Hosted low-bit copy without copy_bytes in decode refuses naming missing hosted-copy traffic.
+    {
+      plan::MemoryNeeded need;
+      need.epoch = 0;
+      need.free_vram = 32ull << 30;
+      need.pinned_host_budget = 16ull << 30;
+      need.pageable_host_budget = 16ull << 30;
+      need.shape = plan::JointShape{};
+      need.workspace = {{256, 0}};
+      plan::MemoryNeeded::CandidateQuote q;
+      q.candidate_id = plan::format_candidate_id(1, 0, 0, 1, 0, plan::PrefillOrder::pass_by_pass,
+                                                 plan::ColdExpertPath::gpu_reads_ram, std::nullopt, 256);
+      q.epoch = 0;
+      q.rows_per_pass = 256;
+      q.max_ctx = 1024;
+      q.gpu_layers = 1;
+      q.hosted_copies = 1;
+      q.kv_full_precision_rows = 0;
+      q.download_bytes = 0;
+      q.upload_bytes = 0;
+      need.candidates = {q};
+      plan::StartupMeasurements m;
+      m.link.bytes_per_ms = 16e6;
+      quote(m, 256, 10.0, Kind::wall_end_to_end, false, "", q.candidate_id, 0);
+      plan::CandidateWorkload w;
+      w.ctx = 1024;
+      w.prompt_rows = 256;
+      w.decode_tokens = 16;
+      w.plain_decode = true;
+      plan::ChosenCandidate cur;
+      std::vector<plan::RejectedCandidate> refused;
+      check(plan::rank_candidates(need, m, w, cur, &refused).empty() &&
+                refused_with(refused, "missing hosted-copy traffic"),
+            "hosted_copies > 0 without copy_bytes refuses in decode");
+    }
+
+    // Offloaded MoE with expert_bytes == 0 refuses naming missing cold-expert traffic.
+    {
+      plan::MemoryNeeded need;
+      need.epoch = 0;
+      need.free_vram = 32ull << 30;
+      need.pinned_host_budget = 16ull << 30;
+      need.pageable_host_budget = 16ull << 30;
+      need.shape = small_shape();
+      need.shape.expert_bytes = 0;
+      need.workspace = {{256, 0}};
+      plan::MemoryNeeded::CandidateQuote q;
+      q.candidate_id = plan::format_candidate_id(1, 0, 0, 0, 0, plan::PrefillOrder::pass_by_pass,
+                                                 plan::ColdExpertPath::gpu_reads_ram, std::nullopt, 256);
+      q.epoch = 0;
+      q.rows_per_pass = 256;
+      q.max_ctx = 1024;
+      q.gpu_layers = 1;
+      q.gpu_experts_per_layer = 0;
+      q.download_bytes = 0;
+      q.upload_bytes = 0;
+      need.candidates = {q};
+      plan::StartupMeasurements m;
+      m.link.bytes_per_ms = 16e6;
+      quote(m, 256, 10.0, Kind::compute_only, false, "", q.candidate_id, 0);
+      plan::CandidateWorkload w;
+      w.ctx = 1024;
+      w.prompt_rows = 256;
+      w.decode_tokens = 0;
+      plan::ChosenCandidate cur;
+      std::vector<plan::RejectedCandidate> refused;
+      check(plan::rank_candidates(need, m, w, cur, &refused).empty() &&
+                refused_with(refused, "no measured cold-expert routing traffic"),
+            "offloaded MoE with expert_bytes==0 refuses naming missing cold-expert traffic");
+    }
+
+    // Per-candidate cost test (zero shared shape): distinct QSA costs + decode_tokens > 0.
+    {
+      plan::MemoryNeeded need;
+      need.epoch = 0;
+      need.free_vram = 32ull << 30;
+      need.pinned_host_budget = 16ull << 30;
+      need.pageable_host_budget = 16ull << 30;
+      need.shape = plan::JointShape{};
+      need.shape.qsa_keep = 2;
+      need.shape.qsa_group = 4;  // qsa_sink() = 12
+      need.workspace = {{256, 0}};
+      plan::MemoryNeeded::CandidateQuote qa, qb;
+      qa.candidate_id = plan::format_candidate_id(1, 0, 0, 0, 0, plan::PrefillOrder::pass_by_pass,
+                                                  plan::ColdExpertPath::gpu_reads_ram, std::nullopt, 256);
+      qa.epoch = 0;
+      qa.rows_per_pass = 256;
+      qa.max_ctx = 2048;
+      qa.gpu_layers = 1;
+      qa.qsa_prompt_bytes = 160000;
+      qa.qsa_round_bytes = 320000;
+      qa.download_bytes = 0;
+      qa.upload_bytes = 0;
+      qb = qa;
+      qb.candidate_id = plan::format_candidate_id(2, 0, 0, 0, 0, plan::PrefillOrder::pass_by_pass,
+                                                  plan::ColdExpertPath::gpu_reads_ram, std::nullopt, 256);
+      qb.gpu_layers = 2;
+      qb.qsa_prompt_bytes = 320000;
+      qb.qsa_round_bytes = 640000;
+      need.candidates = {qa, qb};
+      plan::StartupMeasurements m;
+      m.link.bytes_per_ms = 16e6;
+      quote(m, 256, 15.0, Kind::compute_only, false, "", qa.candidate_id, 0);
+      quote(m, 256, 10.0, Kind::compute_only, false, "", qb.candidate_id, 0);
+      plan::CandidateWorkload w;
+      w.ctx = 2048;
+      w.prompt_rows = 256;
+      w.decode_tokens = 64;
+      w.plain_decode = true;
+      plan::ChosenCandidate cur;
+      std::vector<plan::OffloadCandidate> alone;
+      for (const auto& qc : need.candidates) {
+        auto single = need;
+        single.candidates = {qc};
+        const auto sr = plan::rank_candidates(single, m, w, cur, nullptr);
+        check(sr.size() == 1, "per-candidate QSA candidate ranks alone");
+        if (sr.size() == 1) alone.push_back(sr[0]);
+      }
+      std::sort(alone.begin(), alone.end(), [](const plan::OffloadCandidate& x, const plan::OffloadCandidate& y) {
+        if (*x.whole_ms != *y.whole_ms) return *x.whole_ms < *y.whole_ms;
+        return x.candidate_id < y.candidate_id;
+      });
+      const auto ranked = plan::rank_candidates(need, m, w, cur, nullptr);
+      check(ranked.size() == 2 && alone.size() == 2 && ranked[0].candidate_id == alone[0].candidate_id &&
+                ranked[1].candidate_id == alone[1].candidate_id && near(*ranked[0].whole_ms, *alone[0].whole_ms) &&
+                near(*ranked[1].whole_ms, *alone[1].whole_ms),
+            "per-candidate QSA batch matches standalone whole_ms and order");
+    }
+
+    // Per-candidate cost batch: host-offloaded wall + zero-offload compute + host-offloaded compute (refused).
+    {
+      plan::MemoryNeeded need;
+      need.epoch = 0;
+      need.free_vram = 32ull << 30;
+      need.pinned_host_budget = 16ull << 30;
+      need.pageable_host_budget = 16ull << 30;
+      need.shape = plan::JointShape{};
+      need.workspace = {{256, 0}};
+      plan::MemoryNeeded::CandidateQuote host_wall, gpu_comp, host_comp;
+      host_wall.candidate_id = plan::format_candidate_id(1, 0, 0, 0, 0, plan::PrefillOrder::pass_by_pass,
+                                                         plan::ColdExpertPath::gpu_reads_ram, std::nullopt, 256);
+      host_wall.epoch = 0;
+      host_wall.rows_per_pass = 256;
+      host_wall.max_ctx = 1024;
+      host_wall.gpu_layers = 1;
+      host_wall.host_pinned_bytes = 800ull << 20;
+      host_wall.download_bytes = 0;
+      host_wall.upload_bytes = 0;
+
+      gpu_comp = host_wall;
+      gpu_comp.candidate_id = plan::format_candidate_id(2, 0, 0, 0, 0, plan::PrefillOrder::pass_by_pass,
+                                                        plan::ColdExpertPath::gpu_reads_ram, std::nullopt, 256);
+      gpu_comp.gpu_layers = 2;
+      gpu_comp.host_pinned_bytes = 0;
+
+      host_comp = host_wall;
+      host_comp.candidate_id = plan::format_candidate_id(3, 0, 0, 0, 0, plan::PrefillOrder::pass_by_pass,
+                                                         plan::ColdExpertPath::gpu_reads_ram, std::nullopt, 256);
+      host_comp.gpu_layers = 3;
+      host_comp.host_pinned_bytes = 800ull << 20;
+
+      need.candidates = {host_wall, gpu_comp, host_comp};
+      plan::StartupMeasurements m;
+      m.link.bytes_per_ms = 16e6;
+      quote(m, 256, 12.0, Kind::wall_end_to_end, false, "", host_wall.candidate_id, 0);
+      quote(m, 256, 10.0, Kind::compute_only, false, "", gpu_comp.candidate_id, 0);
+      quote(m, 256, 8.0, Kind::compute_only, false, "", host_comp.candidate_id, 0);
+
+      plan::CandidateWorkload w;
+      w.ctx = 1024;
+      w.prompt_rows = 256;
+      w.decode_tokens = 0;
+      plan::ChosenCandidate cur;
+      std::vector<plan::OffloadCandidate> alone;
+      for (const auto& qc : {host_wall, gpu_comp}) {
+        auto single = need;
+        single.candidates = {qc};
+        const auto sr = plan::rank_candidates(single, m, w, cur, nullptr);
+        check(sr.size() == 1, "eligible per-candidate member ranks alone");
+        if (sr.size() == 1) alone.push_back(sr[0]);
+      }
+      std::sort(alone.begin(), alone.end(), [](const plan::OffloadCandidate& x, const plan::OffloadCandidate& y) {
+        if (*x.whole_ms != *y.whole_ms) return *x.whole_ms < *y.whole_ms;
+        return x.candidate_id < y.candidate_id;
+      });
+      std::vector<plan::RejectedCandidate> refused;
+      const auto ranked = plan::rank_candidates(need, m, w, cur, &refused);
+      check(ranked.size() == 2 && alone.size() == 2 && ranked[0].candidate_id == alone[0].candidate_id &&
+                ranked[1].candidate_id == alone[1].candidate_id && near(*ranked[0].whole_ms, *alone[0].whole_ms) &&
+                near(*ranked[1].whole_ms, *alone[1].whole_ms),
+            "host-wall + gpu-compute batch ranks matching standalone order and whole_ms");
+      check(refused.size() == 1 && refused[0].candidate_id == host_comp.candidate_id &&
+                refused[0].reason.find("missing host-weight traffic") != std::string::npos,
+            "host-offloaded compute_only sibling refuses individually naming missing host-weight traffic");
     }
   }
 

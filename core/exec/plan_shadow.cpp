@@ -445,6 +445,11 @@ void PlanShadow::bump_shadow_generation(bool invalidate_placement) {
   if (invalidate_placement) shadow_snapshot_.valid = false;
 }
 
+void PlanShadow::set_before_publish_hook(std::function<void()> hook) {
+  std::lock_guard lock(mu_);
+  before_publish_hook_ = std::move(hook);
+}
+
 ShadowSnapshot capture_live_shadow_snapshot(
     const ShadowSnapshot& base, const flyx_backend_api* api, flyx_bmodel* bm, const flyx_seq_layout& layout,
     int live_experts_override, int live_rows_per_pass, uint64_t live_workspace_bytes,
@@ -871,34 +876,38 @@ PlanRecord PlanShadow::end(const flyx_backend_api* api, flyx_bmodel* bm, const B
     r.planner_comparison.new_choice = "";
     r.planner_comparison.agrees = std::nullopt;
     r.planner_comparison.status = "unavailable";
-    // Copy ONE owned snapshot under mu_; backend calls and ranking run
-    // without mu_ (never hold the mutex across api calls).
+    // Bind ONE generation from input capture under mu_ all the way to
+    // publication under mu_; backend calls and ranking run without mu_.
+    const uint64_t bound_gen = b.shadow_generation;
     const ShadowSnapshot snap_base = shadow_snapshot_;
     const int snap_chunk = chunk_;
     const uint64_t snap_workspace = workspace_;
     const int snap_current = current_;
     const std::vector<flyx_seq_layout> snap_placements = placements_;
     const bool snap_drafter = in_.loaded_drafter;
+    const bool gen_match_before = !b.prefill_loaned && snap_base.valid && (shadow_generation_ == bound_gen);
+    const std::function<void()> before_publish = before_publish_hook_;
     lock.unlock();
 
     const bool have_layout_idx =
         snap_current >= 0 && size_t(snap_current) < snap_placements.size() && size_t(snap_current) < b.layouts.size();
     ShadowSnapshot live_snap;
-    if (have_layout_idx) {
+    if (gen_match_before && have_layout_idx) {
       flyx_seq_layout snap_seq_layout = snap_placements[size_t(snap_current)];
       snap_seq_layout.max_ctx = b.layouts[size_t(snap_current)].ctx;
       live_snap = capture_live_shadow_snapshot(
           snap_base, api, bm, snap_seq_layout, snap_base.gpu_experts_per_layer, snap_base.rows_per_pass,
           snap_workspace, &f, std::nullopt, [this]() { return shadow_generation(); });
     }
-    const bool snap_ok = live_snap.valid && !b.prefill_loaned && b.shadow_generation == live_snap.generation &&
-                         snap_chunk > 0 && live_snap.seq_layout.has_value();
+    const bool snap_ok = gen_match_before && have_layout_idx && live_snap.valid && !b.prefill_loaned &&
+                         live_snap.generation == bound_gen && snap_chunk > 0 && live_snap.seq_layout.has_value();
 
     std::vector<plan::OffloadCandidate> shadow_top;
     std::vector<plan::RejectedCandidate> shadow_refused;
     std::vector<plan::WiderIsSlower> shadow_anomalies;
     std::string shadow_reason;
     bool shadow_quoted = false;
+    bool gen_stale = !snap_ok;
     std::optional<bool> shadow_match;
     if (snap_ok) {
       plan::InterimMemoryTable shadow_table(make_shadow_interim_backend(live_snap, api, bm));
@@ -920,8 +929,10 @@ PlanRecord PlanShadow::end(const flyx_backend_api* api, flyx_bmodel* bm, const B
           std::nullopt, live_snap.rows_per_pass);
       normal_req.current_candidate_id = shadow_current_id;
 
-      // Canonical match computed where the winning quote is in scope.
-      if (const auto shadow_needed = shadow_table.memory_needed(normal_req, &shadow_reason)) {
+      const auto shadow_needed = shadow_table.memory_needed(normal_req, &shadow_reason);
+      if (shadow_generation() != bound_gen) {
+        gen_stale = true;
+      } else if (shadow_needed) {
         shadow_quoted = true;
         plan::StartupMeasurements shadow_measured;
         shadow_measured.link.bytes_per_ms =
@@ -929,11 +940,11 @@ PlanRecord PlanShadow::end(const flyx_backend_api* api, flyx_bmodel* bm, const B
                 ? *live_snap.link_rate_bytes_per_ms
                 : 0.0;
         // Wall timing bound to the placement that actually ran: load walls
-        // plus this request's pass timings, filtered to live_snap.generation
+        // plus this request's pass timings, filtered to bound_gen
         // and the normal placement. Never relabels loaned or stale timing
         // onto the post-return normal placement. No aggregate prefill_ms wall.
         for (const auto& pt : live_snap.wall_timings) {
-          if (pt.generation != live_snap.generation) continue;
+          if (pt.generation != bound_gen) continue;
           if (pt.candidate_id != shadow_current_id) continue;
           plan::StartupMeasurements::Quote wq;
           wq.rows = pt.rows;
@@ -946,7 +957,7 @@ PlanRecord PlanShadow::end(const flyx_backend_api* api, flyx_bmodel* bm, const B
           shadow_measured.quotes.push_back(wq);
         }
         for (const auto& pt : b.pass_timings) {
-          if (pt.generation != live_snap.generation) continue;
+          if (pt.generation != bound_gen) continue;
           if (pt.candidate_id != shadow_current_id) continue;
           plan::StartupMeasurements::Quote wq;
           wq.rows = pt.rows;
@@ -1013,8 +1024,10 @@ PlanRecord PlanShadow::end(const flyx_backend_api* api, flyx_bmodel* bm, const B
         }
       }
     }
+    if (before_publish) before_publish();
     lock.lock();
-    if (snap_ok && shadow_quoted && !shadow_top.empty()) {
+    const bool gen_still_bound = !gen_stale && (shadow_generation_ == bound_gen);
+    if (gen_still_bound && snap_ok && shadow_quoted && !shadow_top.empty()) {
       r.top_candidates = std::move(shadow_top);
       r.rejected_candidates = std::move(shadow_refused);
       r.wider_is_slower = std::move(shadow_anomalies);
@@ -1027,8 +1040,13 @@ PlanRecord PlanShadow::end(const flyx_backend_api* api, flyx_bmodel* bm, const B
       }
     } else {
       r.top_candidates.clear();
-      r.rejected_candidates = std::move(shadow_refused);
-      r.wider_is_slower = std::move(shadow_anomalies);
+      if (!gen_still_bound) {
+        r.rejected_candidates.clear();
+        r.wider_is_slower.clear();
+      } else {
+        r.rejected_candidates = std::move(shadow_refused);
+        r.wider_is_slower = std::move(shadow_anomalies);
+      }
       r.planner_comparison.new_choice = "";
       r.planner_comparison.agrees = std::nullopt;
       r.planner_comparison.status = "unavailable";
