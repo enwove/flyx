@@ -1600,6 +1600,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
       return fail_exception(e, "open_model: ");
     }
     if (!nvfp4_inputs(*desc, &resolved.kernels.prefill_fp4, &err)) return fail(err);
+    resolved.kernels.verbose = opts && opts->verbose;  // a launcher's fallback is said once (launch_took)
     if (resolved.embed == 0) {
       // embed=auto: host memory frees the table's GPU memory for a few kilobytes of reads a token; where 32 GB stay
       // free after the weights the memory is not missed, and a prefill pass reads its rows faster on the GPU (the

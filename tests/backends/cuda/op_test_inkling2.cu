@@ -5,6 +5,7 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <string_view>
 #include <tuple>
 #include "backends/cuda/kernels/block_layout.h"
 #include "backends/cuda/kernels/common/launch.h"
@@ -35,6 +36,30 @@ bool bits_equal(const Vec& a, const Vec& b) {
 void expect_bits(const std::string& what, const Vec& a, const Vec& b) {
   const bool ok = bits_equal(a, b);
   std::printf("  %-4s %-48s %s\n", ok ? "ok" : "FAIL", what.c_str(), ok ? "bit-identical" : "BIT MISMATCH");
+  if (!ok) ++g_fail;
+}
+
+// moe_w4a4's launches by the kernel each took (launch_took's counts): option moe_w4a4_tma's ring with the experts'
+// scales in TMA boxes, the ring with them by cp.async, the cp.async tiles; and those of them that were fallbacks.
+struct W4a4Paths {
+  long boxes = 0, cp = 0, tiles = 0, fell_back = 0;
+};
+W4a4Paths w4a4_paths() {
+  const PathTaken b = path_taken(kMoeW4a4Ring), c = path_taken(kMoeW4a4RingCp), t = path_taken(kMoeW4a4Tiles);
+  return {b.launches, c.launches, t.launches, b.fell_back + c.fell_back + t.fell_back};
+}
+// The launches since `then` held to one kernel: there were some, each took `path`, none as a fallback.  The bits of
+// the ring and of the cp.async tiles are the same, so only the launcher's count says which of them a check ran.
+void expect_w4a4_path(const std::string& what, const W4a4Paths& then, const char* path) {
+  const W4a4Paths now = w4a4_paths();
+  const long boxes = now.boxes - then.boxes, cp = now.cp - then.cp, tiles = now.tiles - then.tiles;
+  const std::string_view name = path;
+  const long on = name == kMoeW4a4Ring ? boxes : name == kMoeW4a4RingCp ? cp : tiles;
+  const bool ok = on > 0 && on == boxes + cp + tiles && now.fell_back == then.fell_back;
+  std::printf("  %-4s %s: %ld launches, each %s (the ring with the scales in TMA boxes %ld, with them by cp.async "
+              "%ld, the cp.async tiles %ld; fallbacks %ld)\n",
+              ok ? "ok" : "FAIL", what.c_str(), boxes + cp + tiles, path, boxes, cp, tiles,
+              now.fell_back - then.fell_back);
   if (!ok) ++g_fail;
 }
 
@@ -5361,6 +5386,7 @@ void test_inkling2_moe() {
       float* raw = dev<float>(size_t(R) * top_k * 2 * I);
       float* y = dev<float>(size_t(R) * H);
       float* d_want_in = up(want_act);
+      const W4a4Paths before_tiles = w4a4_paths();
       moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb}, true, act, I, &m, L4);
       moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb}, false, raw, 2 * I, &m, L4);
       situ_rows(raw, 2 * I, I, beta, lb, act_u, I, R * top_k, TL.st);
@@ -5372,11 +5398,15 @@ void test_inkling2_moe() {
       expect("moe_nvfp4=2 down vs float64", down(y, size_t(R) * H), want_out, 3e-5);
       moe_down(act, I, nvfp4_down, d_eidx, d_ew, R, top_k, H, I, y, H, false, &m, L4);
       const Vec y37 = down(y, size_t(R) * H);
-      {  // option moe_w4a4_tma (the ring's tiles): the same against float64, and the cp.async tiles' bits
+      expect_w4a4_path("moe_nvfp4=2 gate|up and down", before_tiles, kMoeW4a4Tiles);
+      {  // option moe_w4a4_tma (the ring's tiles): the same against float64, and the cp.async tiles' bits; every
+         // launch on the ring, the experts' scales in TMA boxes (K = 256)
         KernelOptions tma_opts = a4_opts;
         tma_opts.moe_w4a4_tma = true;
+        tma_opts.verbose = true;  // a launch that leaves the ring says why, above the count that fails for it
         Launch LT = L4;
         LT.opt = &tma_opts;
+        const W4a4Paths before_ring = w4a4_paths();
         moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb}, false, raw, 2 * I, &m, LT);
         expect("moe_nvfp4=2 moe_w4a4_tma gate|up raw vs float64", down(raw, size_t(R) * top_k * 2 * I), want_gu, 3e-5);
         moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb}, true, act_u, I, &m, LT);
@@ -5387,6 +5417,7 @@ void test_inkling2_moe() {
         expect("moe_nvfp4=2 moe_w4a4_tma down vs float64", down(y, size_t(R) * H), want_out, 3e-5);
         moe_down(act, I, nvfp4_down, d_eidx, d_ew, R, top_k, H, I, y, H, false, &m, LT);
         expect_bits("moe_nvfp4=2 moe_w4a4_tma down == the cp.async tiles", down(y, size_t(R) * H), y37);
+        expect_w4a4_path("moe_nvfp4=2 moe_w4a4_tma gate|up and down", before_ring, kMoeW4a4Ring);
       }
       // Class K: the same rows' bits in other passes and calls.
       float* act_s = dev<float>(size_t(R) * top_k * I);
@@ -6117,20 +6148,32 @@ void test_moe_prompt_fast() {
         float* act = dev<float>(size_t(R) * top_k * I);
         float* raw = dev<float>(size_t(R) * top_k * 2 * I);
         float* y = dev<float>(size_t(R) * H);
+        const std::string tag = "moe_w4a4_tma H=" + std::to_string(H) + " I=" + std::to_string(I);
+        // Every launch on the kernel its options name (the two give the same bits: the launcher's counts tell them
+        // apart): the cp.async tiles with the option off, the ring with it on, the experts' scales in TMA boxes
+        // where a row of them is a multiple of 16 bytes (K a multiple of 256) and by cp.async elsewhere.
+        auto path_of = [](bool tma, int K) {
+          return !tma ? kMoeW4a4Tiles : K % 256 == 0 ? kMoeW4a4Ring : kMoeW4a4RingCp;
+        };
         auto run = [&](bool tma) {
           KernelOptions o = opts(TL);
           o.moe_nvfp4 = 2;
           o.moe_w4a4_tma = tma;
+          o.verbose = tma;  // a launch that leaves the ring says why, above the count that fails for it
           Launch L = TL;
           L.opt = &o;
           L.pass_rows = R;
           std::vector<Vec> got;
+          const std::string with = tma ? "" : ", the option off";
+          W4a4Paths then = w4a4_paths();
           moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, MoeAct{FLYX_MOE_SITU, 0.6f, 0.1f}, true, act, I, &sc, L);
           got.push_back(down(act, size_t(R) * top_k * I));
           moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, MoeAct{FLYX_MOE_SITU, 0.6f, 0.1f}, false, raw, 2 * I, &sc,
                       L);
           got.push_back(down(raw, size_t(R) * top_k * 2 * I));
+          expect_w4a4_path(tag + " gate|up" + with, then, path_of(tma, H));
           if (sh.with_down) {
+            then = w4a4_paths();
             moe_down(act, I, w_dn, d_eidx, d_ew, R, top_k, H, I, y, H, false, &sc, L);
             got.push_back(down(y, size_t(R) * H));
             KernelOptions o16 = o;
@@ -6142,17 +6185,55 @@ void test_moe_prompt_fast() {
             CK(cudaMemset(y, 0xFF, size_t(R) * H * sizeof(float)));
             moe_down(act, I, w_dn, d_eidx, d_ew, R, top_k, H, I, y, H, false, &s16, L16);
             got.push_back(down(y, size_t(R) * H));
+            expect_w4a4_path(tag + " down" + with, then, path_of(tma, I));
           }
           CK(cudaGetLastError());
           return got;
         };
         const std::vector<Vec> want = run(false), got = run(true);
-        const std::string tag = "moe_w4a4_tma H=" + std::to_string(H) + " I=" + std::to_string(I);
         expect_bits(tag + " gate|up fused SiTU", got[0], want[0]);
         expect_bits(tag + " gate|up raw columns", got[1], want[1]);
         if (sh.with_down) {
           expect_bits(tag + " down, float32 pairs", got[2], want[2]);
           expect_bits(tag + " down, binary16 pairs", got[3], want[3]);
+        }
+        // The experts' scales off a 16-byte boundary where K is a multiple of 256: the boxes do not take their plane
+        // (a tensor map's is 16-byte aligned) and the ring takes them by cp.async, a fallback: the tiles' bits, every
+        // such launch counted as one, and said once a process, by the first whose options are a verbose load's.
+        if (H == 768) {
+          const size_t scales = size_t(E) * w_gu.N * (H / 16);
+          uint8_t* shifted = dev<uint8_t>(scales + 16);
+          CK(cudaMemcpy(shifted + 8, w_gu.s, scales, cudaMemcpyDeviceToDevice));
+          ExpertMat w_off = w_gu;
+          w_off.s = shifted + 8;
+          auto fused = [&](bool verbose) {
+            KernelOptions o = opts(TL);
+            o.moe_nvfp4 = 2;
+            o.moe_w4a4_tma = true;
+            o.verbose = verbose;
+            Launch L = TL;
+            L.opt = &o;
+            L.pass_rows = R;
+            moe_gate_up(d_x, H, w_off, d_eidx, R, top_k, I, H, MoeAct{FLYX_MOE_SITU, 0.6f, 0.1f}, true, act, I, &sc, L);
+            return down(act, size_t(R) * top_k * I);
+          };
+          const W4a4Paths w0 = w4a4_paths();
+          const PathTaken p0 = path_taken(kMoeW4a4RingCp);
+          const Vec quiet = fused(false);
+          const PathTaken p1 = path_taken(kMoeW4a4RingCp);
+          const Vec first = fused(true), second = fused(true);
+          const PathTaken p2 = path_taken(kMoeW4a4RingCp);
+          const W4a4Paths w2 = w4a4_paths();
+          expect_bits(tag + " gate|up, the scales off a 16-byte boundary", quiet, want[0]);
+          const long launches = p2.launches - p0.launches;
+          const bool counted = bits_equal(first, want[0]) && bits_equal(second, want[0]) && launches >= 3 &&
+                               p2.fell_back - p0.fell_back == launches && w2.boxes == w0.boxes && w2.tiles == w0.tiles;
+          const bool said = !p0.said && !p1.said && p2.said;
+          std::printf("  %-4s %s gate|up, the scales off a 16-byte boundary: %s, each of %ld launches a fallback, said "
+                      "by a verbose load's launch alone\n",
+                      counted && said ? "ok" : "FAIL", tag.c_str(), kMoeW4a4RingCp, launches);
+          g_fail += !(counted && said);
+          cudaFree(shifted);
         }
         std::vector<const void*> frees = {d_x,  sc.pairs, sc.tasks, sc.n_tasks, sc.down_buf, sc.a4,  act,
                                           raw,  y,        w_gu.q,   w_gu.s,     w_gu.rs,     w_dn.q, w_dn.s,

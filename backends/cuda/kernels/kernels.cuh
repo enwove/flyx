@@ -162,6 +162,8 @@ struct KernelOptions {
   int lora_lanes = 0;         // measurement: an adapter's second product with this many lanes an output (lora_lanes)
   bool lora_glu = true;       // the SwiGLU takes gate's and up's adapter products, for ranks of one lane (LoraGlu)
   bool log_shapes = false;    // the backend prints every GEMM shape once
+  bool verbose = false;       // a verbose load's launches: a launcher that leaves an option's kernel for its
+                              // fallback says so once (launch_took); set from the load, not an option
   bool prefill_fp4 = false;   // NVFP4 weights in prefill GEMMs take NVFP4 activations (W4A4, sm_120a; gemm_w4a4):
                               // set from the model's weights (FLYX_ACT_NVFP4_BF16), not an option
   bool head_fp8 = false;      // the target's output head in FP8 (e4m3 per row; gemm_fp8_skinny)
@@ -472,6 +474,19 @@ struct Launch {
 };
 // The launch's options (the defaults when it has none).
 const KernelOptions& opts(const Launch& L);
+// Which kernel a launcher with a fallback launched.  A launcher that has an option's kernel and another for where
+// the device, the driver or the launch's planes do not take it counts each launch under the name of the path it
+// took (launch_took), with the reason where the launch left the option's kernel (`why`): the first such
+// launch of a path whose options are a verbose load's (KernelOptions::verbose) is said on stderr, once a process:
+// "flyx-cuda: <path>, a fallback: <why>".  A test holds a launch to the kernel it means to check by the
+// counts (path_taken).  A launch captured in a graph counts at its capture, not when the graph runs.
+struct PathTaken {
+  long launches = 0;   // the launches counted under the path
+  long fell_back = 0;  // those of them that left an option's kernel for it
+  bool said = false;   // one of those was said
+};
+void launch_took(const Launch& L, const char* path, const char* why = nullptr);
+PathTaken path_taken(const char* path);
 // The scratch whose 8-bit rows are the SwiGLU a gate|up GEMM left (Launch::glu): the down GEMM's input.  Its
 // q8_round_cap is those rows' room (Scratch::q8_glu_cap).
 Scratch glu_inputs(const Scratch& s);
@@ -2921,6 +2936,14 @@ struct MoeAct;
 void moe_w4a4(bool paired, bool is_down, const uint8_t* planes, int a_rows, const ExpertMat& W, int I_or_H, int K,
               int top_k, const MoeAct& mact, bool fuse, float* out, int ld_out, const MoeScratch* sc, int max_tiles,
               const Launch& L, bool out16 = false);
+// The kernel a moe_w4a4 launch took (launch_took's paths): option moe_w4a4_tma's ring with the experts' scales in
+// TMA boxes (K a multiple of 256) or through cp.async, or the cp.async tiles: the option off, or a fallback where
+// the driver or the device does not run the ring, the experts' codes do not fit its boxes or the GEMM fuses an
+// activation the ring has no kernel of (gpt-oss's: moe_act_base).  The ring with the scales through cp.async is a
+// fallback where K is a multiple of 256 and the boxes do not take their plane.
+inline constexpr const char* kMoeW4a4Ring = "moe_w4a4 on the ring with the experts' scales in TMA boxes";
+inline constexpr const char* kMoeW4a4RingCp = "moe_w4a4 on the ring with the experts' scales by cp.async";
+inline constexpr const char* kMoeW4a4Tiles = "moe_w4a4 on its cp.async tiles";
 // The rows of x in 8 bits where the expert GEMMs on packed blocks read them (sc.q8_a): a scale per 32 values and
 // the integers in place, not in round_q8_at's order; mins: also the scale times the sum of each 16 integers, which
 // a format with minima takes (moe_q8_mins).

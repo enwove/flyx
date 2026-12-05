@@ -795,22 +795,33 @@ bool ring_prepare() {
          ring_prepare_one<TERMS, false, false>() && ring_prepare_one<TERMS, false, true>();
 }
 
-// The ring's launch of launch_terms' call.  false (nothing launched): the weights' plane or K does not fit its TMA
-// boxes, or the driver has no entry point for them.
+// The ring's launch of launch_terms' call.  A reason (nothing launched): the driver has no entry point for its TMA
+// boxes, the device does not take its kernels, or the weights' plane or K does not fit the boxes; null: launched,
+// and counted by where the weights' scales come from (launch_took).
 template <int TERMS>
-bool ring_launch(bool paired, const uint8_t* q, const uint8_t* s, const float* inv, int a_rows, const ExpertMat& W,
-                 int I_or_H, int K, int pairs_a_row, float beta, float lbeta, bool fuse, float* out, int ld_out,
-                 const MoeScratch* sc, int max_tiles, const Launch& L, bool out16) {
+const char* ring_launch(bool paired, const uint8_t* q, const uint8_t* s, const float* inv, int a_rows,
+                        const ExpertMat& W, int I_or_H, int K, int pairs_a_row, float beta, float lbeta, bool fuse,
+                        float* out, int ld_out, const MoeScratch* sc, int max_tiles, const Launch& L, bool out16) {
   static const bool ready = ring_prepare<TERMS>();
-  if (!ready || (reinterpret_cast<uintptr_t>(W.q) & 15) || K % (2 * kKB)) return false;
+  if (!ready)
+    return ring_encode_fn() ? "the device does not take the ring's kernels"
+                            : "the driver has no cuTensorMapEncodeTiled for the ring's boxes";
+  if (reinterpret_cast<uintptr_t>(W.q) & 15) return "the experts' codes are not 16-byte aligned, as TMA boxes are";
+  if (K % (2 * kKB)) return "K is not a multiple of the ring's stage of 128 values";
   ring::Params p{};
   const size_t w_rows = size_t(W.n_experts) * W.N;
   const int box_rows = paired ? kBN / 2 : kBN;
-  if (!ring_map(&p.b_codes, W.q, size_t(K / 2), w_rows, kKB, box_rows, true)) return false;
+  if (!ring_map(&p.b_codes, W.q, size_t(K / 2), w_rows, kKB, box_rows, true))
+    return "the driver refuses the tensor map of the experts' codes";
   // The weights' scales in boxes where a row of them is a multiple of 16 bytes (a tensor map's stride) in an aligned
-  // plane; else by cp.async.
-  p.sb_boxes = int((K / 16) % 16 == 0 && !(reinterpret_cast<uintptr_t>(W.s) & 15) &&
-                   ring_map(&p.b_scales, W.s, size_t(K / 16), w_rows, 16, box_rows, false));
+  // plane; else by cp.async, a fallback where their rows are such a multiple (no_boxes: why).
+  const char* no_boxes = nullptr;
+  if ((K / 16) % 16 == 0) {
+    if (reinterpret_cast<uintptr_t>(W.s) & 15) no_boxes = "the scales' plane is not 16-byte aligned, as TMA boxes are";
+    else if (!ring_map(&p.b_scales, W.s, size_t(K / 16), w_rows, 16, box_rows, false))
+      no_boxes = "the driver refuses the tensor map of the scales";
+    else p.sb_boxes = 1;
+  }
   p.Aq = q, p.As = s, p.Ar = inv, p.S = W.s, p.RS = W.rs;
   p.tasks = sc->tasks, p.n_tasks = sc->n_tasks, p.pairs = sc->pairs, p.out = out;
   p.a_rows = a_rows, p.N_exp = W.N, p.I_or_H = I_or_H, p.K = K, p.pairs_a_row = pairs_a_row;
@@ -821,7 +832,8 @@ bool ring_launch(bool paired, const uint8_t* q, const uint8_t* s, const float* i
   if (paired) launch_dependent_smem(ring::k_moe_w4a4_ring<TERMS, true, false>, grid, block, smem, L, p);
   else if (out16) launch_dependent_smem(ring::k_moe_w4a4_ring<TERMS, false, true>, grid, block, smem, L, p);
   else launch_dependent_smem(ring::k_moe_w4a4_ring<TERMS, false, false>, grid, block, smem, L, p);
-  return true;
+  launch_took(L, p.sb_boxes ? kMoeW4a4Ring : kMoeW4a4RingCp, no_boxes);
+  return nullptr;
 }
 
 // mact: the block's activation, as SiTU's two betas (kernels.cuh moe_situ_beta) where the fused one is not gpt-oss's
@@ -831,14 +843,22 @@ void launch_terms(bool paired, bool is_down, const uint8_t* q, const uint8_t* s,
                   const ExpertMat& W, int I_or_H, int K, int top_k, const MoeAct& mact, bool fuse, float* out,
                   int ld_out, const MoeScratch* sc, int max_tiles, const Launch& L, bool out16) {
   const int N_work = paired ? I_or_H : W.N;
+  // Option moe_w4a4_tma: the ring's tiles where its TMA boxes fit the planes; the same bits.  Where the ring does
+  // not take the launch the cp.async tiles do, as a fallback (no_ring: why).
   const float beta = moe_situ_beta(mact), lbeta = moe_situ_linear_beta(mact);
-  // Option moe_w4a4_tma: the ring's tiles where its TMA boxes fit the planes; the same bits.  The ring's epilogue
-  // is SiTU's of the two betas: a fused activation of another kind (moe_act_base: gpt-oss's) keeps the cp.async
-  // tiles, whose MACT instance computes it.
-  if (opts(L).moe_w4a4_tma && (!fuse || moe_act_base(mact)) &&
-      ring_launch<TERMS>(paired, q, s, inv, a_rows, W, I_or_H, K, is_down ? 1 : top_k, beta, lbeta, fuse, out, ld_out,
-                         sc, max_tiles, L, out16))
-    return;
+  const char* no_ring = nullptr;
+  if (opts(L).moe_w4a4_tma) {
+    // The ring's epilogue is SiTU's of the two betas: a fused activation of another kind (moe_act_base: gpt-oss's)
+    // is the cp.async tiles', whose MACT instance computes it.
+    if (fuse && !moe_act_base(mact)) {
+      no_ring = "the ring has no kernel of the block's activation";
+    } else {
+      no_ring = ring_launch<TERMS>(paired, q, s, inv, a_rows, W, I_or_H, K, is_down ? 1 : top_k, beta, lbeta, fuse,
+                                   out, ld_out, sc, max_tiles, L, out16);
+      if (!no_ring) return;
+    }
+  }
+  launch_took(L, kMoeW4a4Tiles, no_ring);
   const dim3 grid(ceil_div(N_work, paired ? kBN / 2 : kBN), max_tiles);
   const size_t smem = sizeof(Smem<TERMS>);
   auto go = [&](auto kernel) {

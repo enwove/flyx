@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <vector>
 
 namespace flyx::cuda {
 
@@ -12,6 +13,41 @@ namespace flyx::cuda {
 const KernelOptions& opts(const Launch& L) {
   static const KernelOptions defaults;
   return L.opt ? *L.opt : defaults;
+}
+
+// ---- which kernel a launcher with a fallback launched -----------------------------------
+namespace {
+struct PathRecord {
+  std::string path;
+  PathTaken taken;
+};
+std::mutex g_paths_mu;
+// The process's paths, a handful: found by name under g_paths_mu.
+PathRecord* path_record(const char* path, bool make) {
+  static std::vector<PathRecord> records;
+  for (PathRecord& r : records)
+    if (r.path == path) return &r;
+  if (!make) return nullptr;
+  records.push_back({path, {}});
+  return &records.back();
+}
+}  // namespace
+
+void launch_took(const Launch& L, const char* path, const char* why) {
+  std::lock_guard<std::mutex> lock(g_paths_mu);
+  PathTaken& t = path_record(path, true)->taken;
+  ++t.launches;
+  if (!why) return;
+  ++t.fell_back;
+  if (t.said || !opts(L).verbose) return;
+  t.said = true;
+  std::fprintf(stderr, "flyx-cuda: %s, a fallback: %s\n", path, why);
+}
+
+PathTaken path_taken(const char* path) {
+  std::lock_guard<std::mutex> lock(g_paths_mu);
+  const PathRecord* r = path_record(path, false);
+  return r ? r->taken : PathTaken{};
 }
 
 const Scratch& scratch(const Launch& L) {
