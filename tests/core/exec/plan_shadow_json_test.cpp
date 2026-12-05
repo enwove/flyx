@@ -118,5 +118,31 @@ int main() {
     }
   }
 
+  {  // P5: order and path telemetry keeps "passes" and "layer_major" strings.
+    // Omitted with empty top_candidates so default OFF JSON stays unchanged.
+    PlanRecord r;
+    r.present = true;
+    plan::OffloadCandidate pass;
+    pass.candidate_id = "L1/E8/D0/H0/S0/R1024";
+    pass.order = plan::PrefillOrder::pass_by_pass;
+    pass.cold_path = plan::ColdExpertPath::gpu_reads_ram;
+    plan::OffloadCandidate layer;
+    layer.candidate_id = "L1/E8/D0/H0/S0/Olayer_by_layer/R1024";
+    layer.order = plan::PrefillOrder::layer_by_layer;
+    layer.cold_path = plan::ColdExpertPath::gpu_reads_ram;
+    r.top_candidates.push_back(pass);
+    r.top_candidates.push_back(layer);
+    for (const bool compact : {false, true}) {
+      const std::string j = plan_record_json(r, compact);
+      check(j.find("\"order\":\"passes\"") != std::string::npos, "passes order emits its shadow string");
+      check(j.find("\"order\":\"layer_major\"") != std::string::npos, "layer-major order emits its shadow string");
+      check(j.find("L1/E8/D0/H0/S0/Olayer_by_layer/R1024") != std::string::npos,
+            "layer-major id stays lossless beside its shadow string");
+    }
+    const std::string text = plan_record_text(r);
+    check(text.find("passes") != std::string::npos && text.find("layer_major") != std::string::npos,
+          "candidate text carries both shadow order strings");
+  }
+
   return flyx::test::finish("plan_shadow_json_test");
 }

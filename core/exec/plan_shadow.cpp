@@ -112,6 +112,19 @@ nlohmann::ordered_json offload_candidate_json(const plan::OffloadCandidate& p) {
                            {"gpu_layers", p.gpu_layers},
                            {"gpu_experts_per_layer", p.gpu_experts_per_layer},
                            {"rows_per_pass", p.rows_per_pass}};
+  // P5: shadow telemetry strings keep "passes" and "layer_major" for
+  // compatibility. Omitted only via empty top_candidates (default OFF JSON
+  // stays byte-for-byte unchanged); when a candidate is present its order and
+  // path are explicit, never defaulted in shadow.
+  j["order"] =
+      p.order == plan::PrefillOrder::layer_by_layer ? nlohmann::ordered_json("layer_major")
+                                                   : nlohmann::ordered_json("passes");
+  if (p.cold_path == plan::ColdExpertPath::cpu)
+    j["cold_path"] = "cpu";
+  else if (p.cold_path == plan::ColdExpertPath::gpu_and_cpu)
+    j["cold_path"] = "gpu_and_cpu";
+  else
+    j["cold_path"] = "gpu_reads_ram";
   // Totals are absent (null, never 0) where a pass lacked a wall or compute quote.
   j["whole_ms"] = p.whole_ms ? nlohmann::ordered_json(*p.whole_ms) : nlohmann::ordered_json(nullptr);
   j["prefill_ms"] = p.prefill_ms ? nlohmann::ordered_json(*p.prefill_ms) : nlohmann::ordered_json(nullptr);
@@ -730,15 +743,19 @@ std::string plan_record_text(const PlanRecord& r) {
     if (best) row(*best);
   }
   // rank_candidates' top candidates (P0: recorded only, empty until P1 wires the load path).
+  // P5: order uses shadow strings "passes" and "layer_major" for compatibility.
   for (const auto& p : r.top_candidates) {
+    const char* order_str = p.order == plan::PrefillOrder::layer_by_layer ? "layer_major" : "passes";
     if (p.whole_ms) {
-      std::snprintf(buf, sizeof(buf), " | candidate %s: whole %.0f ms (prefill %.0f, decode %.0f, switch %.0f)%s%s%s",
-                    p.candidate_id.c_str(), *p.whole_ms, p.prefill_ms ? *p.prefill_ms : 0.0, p.decode_ms, p.switch_ms,
+      std::snprintf(buf, sizeof(buf),
+                    " | candidate %s (%s): whole %.0f ms (prefill %.0f, decode %.0f, switch %.0f)%s%s%s", p.candidate_id.c_str(),
+                    order_str, *p.whole_ms, p.prefill_ms ? *p.prefill_ms : 0.0, p.decode_ms, p.switch_ms,
                     p.compute_quoted ? "" : " compute-unquoted", p.covered ? "" : " exposed-or-unknown",
                     p.timing_looks_wrong ? " timing-looks-wrong" : "");
     } else {
-      std::snprintf(buf, sizeof(buf), " | candidate %s: partial, link %.0f ms + decode %.0f + switch %.0f (compute unquoted)",
-                    p.candidate_id.c_str(), p.partial_link_ms, p.decode_ms, p.switch_ms);
+      std::snprintf(buf, sizeof(buf),
+                    " | candidate %s (%s): partial, link %.0f ms + decode %.0f + switch %.0f (compute unquoted)",
+                    p.candidate_id.c_str(), order_str, p.partial_link_ms, p.decode_ms, p.switch_ms);
     }
     s += buf;
   }

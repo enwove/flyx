@@ -399,6 +399,7 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
   // one first-principles rule. Zero passes (empty interval) prices zero with
   // no timing needed. Missing or bound-only passes report their position,
   // row count, and link subtotal for refusal, never a partial total.
+  // P5: order and path aware (layer-major cold once, CPU and hybrid rates).
   struct PrefillPrice {
     double prefill_ms = 0;
     double link_bytes = 0;
@@ -410,18 +411,75 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
     std::string refuse_reason;
   };
   auto price_prefill_range = [&](int scenario_reused, int scenario_begin, int rows_per_pass,
-                                 const std::string& id, const std::string& level_id,
-                                 const PlanPoint& p) -> PrefillPrice {
+                                 const std::string& id, const std::string& level_id, const PlanPoint& p,
+                                 PrefillOrder order, ColdExpertPath path,
+                                 std::optional<double> cpu_rate,
+                                 std::optional<double> hybrid_share) -> PrefillPrice {
     PrefillPrice out;
     double priced = 0, link_bytes = 0, partial = 0;
     bool covered = true, compute_quoted = true, wrong = false;
     bool link_valid = true;
     int first_missing_pos = -1, first_missing_rows = 0;
     int first_bound_pos = -1, first_bound_rows = 0;
+    const int total_rows = scenario_begin - scenario_reused;
+    const double cold_once =
+        (order == PrefillOrder::layer_by_layer && total_rows > 0)
+            ? round_cold_bytes(needed.shape, total_rows, p.experts)
+            : 0.0;
+    if (order == PrefillOrder::layer_by_layer && total_rows > 0 &&
+        (!std::isfinite(cold_once) || cold_once < 0)) {
+      out.refuse_reason = "invalid link bytes: non-finite or negative prefill link";
+      return out;
+    }
     for (int at = scenario_reused; at < scenario_begin;) {
       const int tail = std::min(rows_per_pass, scenario_begin - at);
-      const double pass_link = prefill_link_bytes(needed.shape, rows_per_pass, p, at, at + tail);
-      const double pass_link_ms = pass_link / rate;
+      const double pass_total = prefill_link_bytes(needed.shape, rows_per_pass, p, at, at + tail);
+      const double cold_per_pass = round_cold_bytes(needed.shape, tail, p.experts);
+      double other_per_pass = pass_total - cold_per_pass;
+      if (!std::isfinite(other_per_pass) || other_per_pass < 0) {
+        if (other_per_pass < 0 && other_per_pass > -1e-6)
+          other_per_pass = 0;
+        else {
+          link_valid = false;
+          break;
+        }
+      }
+      double pass_cold_bytes = (order == PrefillOrder::layer_by_layer)
+                                   ? ((at == scenario_reused) ? cold_once : 0.0)
+                                   : cold_per_pass;
+      double pass_link = 0;
+      double pass_link_ms = 0;
+      if (path == ColdExpertPath::gpu_reads_ram) {
+        pass_link = pass_cold_bytes + other_per_pass;
+        if (!std::isfinite(pass_link) || pass_link < 0) {
+          link_valid = false;
+          break;
+        }
+        pass_link_ms = pass_link / rate;
+      } else if (path == ColdExpertPath::cpu) {
+        if (!cpu_rate.has_value()) {
+          out.refuse_reason =
+              "no measured CPU cold-expert rate: cpu path needs explicit cpu_cold_bytes_per_ms (or "
+              "cpu_cold_dot_rate) positive and finite, never guessed";
+          out.partial_link_ms = partial;
+          out.link_bytes = link_bytes;
+          return out;
+        }
+        pass_link = other_per_pass;
+        pass_link_ms = pass_cold_bytes / *cpu_rate + other_per_pass / rate;
+      } else {
+        if (!cpu_rate.has_value() || !hybrid_share.has_value()) {
+          out.refuse_reason = "no measured hybrid share/rate: gpu_and_cpu needs explicit hybrid_cpu_share and CPU rate";
+          out.partial_link_ms = partial;
+          out.link_bytes = link_bytes;
+          return out;
+        }
+        const double share = *hybrid_share;
+        const double gpu_cold_ms = (1.0 - share) * pass_cold_bytes / rate;
+        const double cpu_cold_ms = share * pass_cold_bytes / *cpu_rate;
+        pass_link_ms = std::max(gpu_cold_ms, cpu_cold_ms) + other_per_pass / rate;
+        pass_link = (1.0 - share) * pass_cold_bytes + other_per_pass;
+      }
       if (!std::isfinite(pass_link) || pass_link < 0 || !std::isfinite(pass_link_ms) || pass_link_ms < 0) {
         link_valid = false;
         break;
@@ -439,7 +497,11 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
         if (compute.found) {
           if (compute.overlap) {
             priced += std::max(compute.ms, pass_link_ms);
-            if (pass_link > compute.ms * rate + 1e-6) covered = false;
+            if (path == ColdExpertPath::gpu_reads_ram) {
+              if (pass_link > compute.ms * rate + 1e-6) covered = false;
+            } else {
+              if (pass_link_ms > compute.ms + 1e-9) covered = false;
+            }
           } else {
             priced += compute.ms + pass_link_ms;
             covered = false;
@@ -450,7 +512,11 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
           const Sample bound =
               select_compute(measured.quotes, Kind::compute_lower_bound, measured.scope, id, at, tail);
           if (bound.found) {
-            if (!(bound.overlap && pass_link <= bound.ms * rate + 1e-6)) covered = false;
+            if (path == ColdExpertPath::gpu_reads_ram) {
+              if (!(bound.overlap && pass_link <= bound.ms * rate + 1e-6)) covered = false;
+            } else {
+              if (!(bound.overlap && pass_link_ms <= bound.ms + 1e-9)) covered = false;
+            }
             if (first_bound_pos < 0) {
               first_bound_pos = at;
               first_bound_rows = tail;
@@ -648,6 +714,20 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
       reject(id, epoch, "no QSA traffic quote: QSA round/prompt bytes unknown, never substituted with a prior");
       continue;
     }
+    // P5: layer-major full refusal (section 9 item 14). Any layer_by_layer
+    // candidate refuses whole when any model-capability flag is true, naming
+    // the disallowed feature. Never guessed.
+    if (q.order == PrefillOrder::layer_by_layer) {
+      std::string why;
+      if (workload.has_gdn) why += "GDN; ";
+      if (workload.has_special_drafter) why += "special drafter; ";
+      if (workload.has_hc_ple_or_indexer) why += "HC/PLE/indexer; ";
+      if (workload.has_adapters) why += "adapters; ";
+      if (!why.empty()) {
+        reject(id, epoch, "layer_major full refusal (section 9 item 14): " + why + "refuses layer_by_layer");
+        continue;
+      }
+    }
     PlanPoint p;
     p.experts = q.gpu_experts_per_layer;
     p.device_positions = q.device_positions;
@@ -672,7 +752,49 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
     out.gpu_layers = q.gpu_layers;
     out.gpu_experts_per_layer = q.gpu_experts_per_layer;
     out.rows_per_pass = q.rows_per_pass;
+    // P5: execution axes from the L2 quote (lossless ids keep them distinct).
+    out.order = q.order;
+    out.cold_path = q.cold_path;
     out.workspace_quoted = true;
+    // P5: path rate validation. Unknown stays unknown: cpu needs an explicit
+    // measured CPU cold rate; hybrid needs a share plus both GPU-link and CPU
+    // rates. Missing, non-positive, non-finite, or out-of-range refuses the
+    // candidates that need it, never guessed.
+    std::optional<double> cpu_rate;
+    if (workload.cpu_cold_bytes_per_ms.has_value() &&
+        std::isfinite(*workload.cpu_cold_bytes_per_ms) && *workload.cpu_cold_bytes_per_ms > 0)
+      cpu_rate = *workload.cpu_cold_bytes_per_ms;
+    else if (workload.cpu_cold_dot_rate.has_value() && std::isfinite(*workload.cpu_cold_dot_rate) &&
+             *workload.cpu_cold_dot_rate > 0)
+      cpu_rate = *workload.cpu_cold_dot_rate;
+    if (q.cold_path == ColdExpertPath::cpu && !cpu_rate.has_value()) {
+      reject(id, epoch,
+             "no measured CPU cold-expert rate: cpu path needs explicit cpu_cold_bytes_per_ms (or cpu_cold_dot_rate) "
+             "positive and finite, never guessed");
+      continue;
+    }
+    std::optional<double> hybrid_share;
+    if (q.cold_path == ColdExpertPath::gpu_and_cpu) {
+      if (!cpu_rate.has_value()) {
+        reject(id, epoch,
+               "no measured CPU cold-expert rate: hybrid path needs explicit cpu_cold_bytes_per_ms (or "
+               "cpu_cold_dot_rate) positive and finite, never guessed");
+        continue;
+      }
+      if (!workload.hybrid_cpu_share.has_value() || !std::isfinite(*workload.hybrid_cpu_share) ||
+          *workload.hybrid_cpu_share <= 0 || *workload.hybrid_cpu_share >= 1) {
+        reject(id, epoch,
+               "no measured hybrid share: gpu_and_cpu needs explicit hybrid_cpu_share in (0, 1), finite, never guessed");
+        continue;
+      }
+      hybrid_share = *workload.hybrid_cpu_share;
+    }
+    // P5: layer-major cold once over the whole prompt (JointShape bytes).
+    // Pass-by-pass reads cold per pass; layer-major reads each layer's MoE
+    // cold banks once. Other (exact and QSA) stays per pass.
+    const int total_prompt_rows = begin - reused;
+    const double cold_once_bytes =
+        total_prompt_rows > 0 ? round_cold_bytes(needed.shape, total_prompt_rows, p.experts) : 0.0;
     double priced_prefill_ms = 0, link_bytes = 0, partial_link_ms = 0;
     bool covered = true, compute_quoted = true, timing_looks_wrong = false;
     bool link_valid = true;
@@ -681,14 +803,55 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
     const int rows_per_pass = q.rows_per_pass;
     for (int at = reused; at < begin;) {
       const int tail = std::min(rows_per_pass, begin - at);
-      const double pass_link = prefill_link_bytes(needed.shape, rows_per_pass, p, at, at + tail);
-      const double pass_link_ms = pass_link / rate;
+      // First-principles link for this pass at this candidate's order and path.
+      const double pass_total = prefill_link_bytes(needed.shape, rows_per_pass, p, at, at + tail);
+      const double cold_per_pass = round_cold_bytes(needed.shape, tail, p.experts);
+      double other_per_pass = pass_total - cold_per_pass;
+      if (!std::isfinite(other_per_pass) || other_per_pass < 0) {
+        if (other_per_pass < 0 && other_per_pass > -1e-6)
+          other_per_pass = 0;
+        else {
+          link_valid = false;
+          break;
+        }
+      }
+      double pass_cold_bytes = 0;
+      if (q.order == PrefillOrder::layer_by_layer) {
+        pass_cold_bytes = (at == reused) ? cold_once_bytes : 0.0;
+      } else {
+        pass_cold_bytes = cold_per_pass;
+      }
+      double pass_link = 0;
+      double pass_link_ms = 0;
+      double pass_link_bytes_for_bill = 0;
+      if (q.cold_path == ColdExpertPath::gpu_reads_ram) {
+        pass_link = pass_cold_bytes + other_per_pass;
+        if (!std::isfinite(pass_link) || pass_link < 0) {
+          link_valid = false;
+          break;
+        }
+        pass_link_ms = pass_link / rate;
+        pass_link_bytes_for_bill = pass_link;
+      } else if (q.cold_path == ColdExpertPath::cpu) {
+        const double cpu_r = *cpu_rate;
+        pass_link = other_per_pass;  // cold on host, not over the link
+        pass_link_ms = pass_cold_bytes / cpu_r + other_per_pass / rate;
+        pass_link_bytes_for_bill = other_per_pass;
+      } else {
+        const double cpu_r = *cpu_rate;
+        const double share = *hybrid_share;
+        const double gpu_cold_ms = (1.0 - share) * pass_cold_bytes / rate;
+        const double cpu_cold_ms = share * pass_cold_bytes / cpu_r;
+        pass_link_ms = std::max(gpu_cold_ms, cpu_cold_ms) + other_per_pass / rate;
+        pass_link = (1.0 - share) * pass_cold_bytes + other_per_pass;
+        pass_link_bytes_for_bill = pass_link;
+      }
       if (!std::isfinite(pass_link) || pass_link < 0 || !std::isfinite(pass_link_ms) || pass_link_ms < 0) {
         link_valid = false;
         break;
       }
       partial_link_ms += pass_link_ms;
-      link_bytes += pass_link;
+      link_bytes += pass_link_bytes_for_bill;
       const Sample wall = select_wall(measured.quotes, measured.scope, id, at, tail);
       if (wall.found) {
         priced_prefill_ms += wall.ms;
@@ -700,7 +863,14 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
         if (compute.found) {
           if (compute.overlap) {
             priced_prefill_ms += std::max(compute.ms, pass_link_ms);
-            if (pass_link > compute.ms * rate + 1e-6) covered = false;
+            // P5: coverage needs the transfer to fit the compute budget at
+            // this candidate's path rates. GPU compares bytes at the link
+            // rate; CPU and hybrid compare adjusted link time.
+            if (q.cold_path == ColdExpertPath::gpu_reads_ram) {
+              if (pass_link > compute.ms * rate + 1e-6) covered = false;
+            } else {
+              if (pass_link_ms > compute.ms + 1e-9) covered = false;
+            }
           } else {
             priced_prefill_ms += compute.ms + pass_link_ms;
             covered = false;
@@ -711,7 +881,11 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
           const Sample bound =
               select_compute(measured.quotes, Kind::compute_lower_bound, measured.scope, id, at, tail);
           if (bound.found) {
-            if (!(bound.overlap && pass_link <= bound.ms * rate + 1e-6)) covered = false;
+            if (q.cold_path == ColdExpertPath::gpu_reads_ram) {
+              if (!(bound.overlap && pass_link <= bound.ms * rate + 1e-6)) covered = false;
+            } else {
+              if (!(bound.overlap && pass_link_ms <= bound.ms + 1e-9)) covered = false;
+            }
             if (first_bound_pos < 0) {
               first_bound_pos = at;
               first_bound_rows = tail;
@@ -756,8 +930,42 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
       continue;
     }
     span.chunk = rows_per_pass;
-    const double decode_ms =
+    double decode_ms =
         workload.decode_tokens > 0 ? request_cost(needed.shape, p, span, measured.link).decode_ms : 0.0;
+    // P5: cold-path aware decode. GPU reads cold over the link as priced;
+    // CPU computes cold on the host at the explicit CPU rate; hybrid shares
+    // the cold visit (max of GPU and CPU shares) plus other reads over the
+    // link. Requires explicit rates, never guessed.
+    if (workload.decode_tokens > 0 && q.cold_path != ColdExpertPath::gpu_reads_ram) {
+      const double cold_per_round = round_cold_bytes(needed.shape, decode_rows, p.experts);
+      const double rounds =
+          double(std::max(1, end - begin)) / std::max(1.0, tokens_per_round);
+      const double cold_total = rounds * cold_per_round;
+      if (!std::isfinite(cold_per_round) || cold_per_round < 0 || !std::isfinite(cold_total) ||
+          cold_total < 0 || !std::isfinite(rounds) || !(rounds > 0)) {
+        reject(id, epoch, "non-finite or negative decode cold bytes");
+        continue;
+      }
+      const double cold_link_time = measured.link.cold_cost * cold_total / rate;
+      double other_time = decode_ms - cold_link_time;
+      if (other_time < 0 && other_time > -1e-6) other_time = 0;
+      if (!std::isfinite(other_time) || other_time < 0) {
+        reject(id, epoch, "non-finite or negative decode other time");
+        continue;
+      }
+      if (q.cold_path == ColdExpertPath::cpu) {
+        decode_ms = cold_total / *cpu_rate + other_time;
+      } else {
+        const double share = *hybrid_share;
+        const double gpu_cold = (1.0 - share) * cold_total * measured.link.cold_cost / rate;
+        const double cpu_cold = share * cold_total / *cpu_rate;
+        decode_ms = std::max(gpu_cold, cpu_cold) + other_time;
+      }
+      if (!std::isfinite(decode_ms) || decode_ms < 0) {
+        reject(id, epoch, "non-finite or negative decode cost term");
+        continue;
+      }
+    }
     double switch_ms = 0;
     {
       const bool verified_same = current.present && !current.candidate_id.empty() && current.candidate_id == id;
@@ -864,7 +1072,8 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
           break;
         }
         const PrefillPrice sp = price_prefill_range(s.prompt_start, s.prompt_start + s.prompt_rows,
-                                                    rows_per_pass, id, level_id, p);
+                                                    rows_per_pass, id, level_id, p, q.order, q.cold_path, cpu_rate,
+                                                    hybrid_share);
         if (!sp.ok) {
           reject(id, epoch, "prior scenario " + std::to_string(si) + ": " + sp.refuse_reason);
           scenario_failed = true;
@@ -877,12 +1086,44 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
         s_span.tokens_per_round = s_tpr;
         s_span.rows = s_rows;
         s_span.chunk = rows_per_pass;
-        const double s_decode =
+        double s_decode =
             s.decode_tokens > 0 ? request_cost(needed.shape, p, s_span, measured.link).decode_ms : 0.0;
         if (!std::isfinite(s_decode) || s_decode < 0) {
           reject(id, epoch, "prior scenario has non-finite or negative decode cost");
           scenario_failed = true;
           break;
+        }
+        if (s.decode_tokens > 0 && q.cold_path != ColdExpertPath::gpu_reads_ram) {
+          const double s_cold_per_round = round_cold_bytes(needed.shape, s_rows, p.experts);
+          const double s_rounds =
+              double(std::max(1, s_span.end - s_span.begin)) / std::max(1.0, s_tpr);
+          const double s_cold_total = s_rounds * s_cold_per_round;
+          if (!std::isfinite(s_cold_total) || s_cold_total < 0) {
+            reject(id, epoch, "prior scenario has non-finite or negative decode cold bytes");
+            scenario_failed = true;
+            break;
+          }
+          const double s_cold_link = measured.link.cold_cost * s_cold_total / rate;
+          double s_other = s_decode - s_cold_link;
+          if (s_other < 0 && s_other > -1e-6) s_other = 0;
+          if (!std::isfinite(s_other) || s_other < 0) {
+            reject(id, epoch, "prior scenario has non-finite or negative decode other time");
+            scenario_failed = true;
+            break;
+          }
+          if (q.cold_path == ColdExpertPath::cpu) {
+            s_decode = s_cold_total / *cpu_rate + s_other;
+          } else {
+            const double share = *hybrid_share;
+            const double s_gpu = (1.0 - share) * s_cold_total * measured.link.cold_cost / rate;
+            const double s_cpu = share * s_cold_total / *cpu_rate;
+            s_decode = std::max(s_gpu, s_cpu) + s_other;
+          }
+          if (!std::isfinite(s_decode) || s_decode < 0) {
+            reject(id, epoch, "prior scenario has non-finite or negative decode cost");
+            scenario_failed = true;
+            break;
+          }
         }
         w_prefill += s.weight * sp.prefill_ms;
         w_decode += s.weight * s_decode;

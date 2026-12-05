@@ -1780,5 +1780,263 @@ int main() {
     }
   }
 
+  {  // P5: layer_by_layer wins on a cold-heavy prompt when legal and quoted.
+    plan::MemoryNeeded need;
+    need.epoch = 0;
+    need.free_vram = 32ull << 30;
+    need.pinned_host_budget = 16ull << 30;
+    need.pageable_host_budget = 16ull << 30;
+    need.shape = small_shape();
+    need.workspace = {{512, 0}};
+    plan::MemoryNeeded::CandidateQuote pass, layer;
+    pass.candidate_id = plan::format_candidate_id(1, 0, 0, 0, 0, plan::PrefillOrder::pass_by_pass,
+                                                  plan::ColdExpertPath::gpu_reads_ram, std::nullopt, 512);
+    pass.epoch = 0;
+    pass.rows_per_pass = 512;
+    pass.max_ctx = 2048;
+    pass.download_bytes = 0;
+    pass.upload_bytes = 0;
+    pass.gpu_layers = 1;
+    pass.gpu_experts_per_layer = 0;
+    pass.order = plan::PrefillOrder::pass_by_pass;
+    pass.cold_path = plan::ColdExpertPath::gpu_reads_ram;
+    layer = pass;
+    layer.candidate_id = plan::format_candidate_id(1, 0, 0, 0, 0, plan::PrefillOrder::layer_by_layer,
+                                                  plan::ColdExpertPath::gpu_reads_ram, std::nullopt, 512);
+    layer.order = plan::PrefillOrder::layer_by_layer;
+    need.candidates = {pass, layer};
+    plan::StartupMeasurements m;
+    m.link.bytes_per_ms = 16e6;
+    m.link.shrink.bytes_per_ms = 16e6;
+    m.link.grow.bytes_per_ms = 16e6;
+    quote(m, 512, 20.0, Kind::compute_only);
+    plan::CandidateWorkload w;
+    w.ctx = 2048;
+    w.prompt_rows = 1024;
+    w.decode_tokens = 0;
+    plan::ChosenCandidate cur;
+    const auto ranked = plan::rank_candidates(need, m, w, cur, nullptr);
+    check(ranked.size() == 2, "P5: mixed order candidates compare on the same objective");
+    if (ranked.size() == 2) {
+      check(ranked.front().order == plan::PrefillOrder::layer_by_layer,
+            "P5: layer_by_layer wins on a cold-heavy prompt when legal and quoted");
+      check(ranked.front().candidate_id.find("/Olayer_by_layer") != std::string::npos,
+            "P5: layer-major id carries its lossless order axis");
+      check(ranked[0].order != ranked[1].order, "P5: order propagates from the L2 quote");
+    }
+  }
+
+  {  // P5: section 9 item 14 full refusals for GDN, special drafters,
+    // HC/PLE/indexer, and adapters.
+    auto make_layer_need = [] {
+      plan::MemoryNeeded need;
+      need.epoch = 0;
+      need.free_vram = 32ull << 30;
+      need.pinned_host_budget = 16ull << 30;
+      need.pageable_host_budget = 16ull << 30;
+      need.shape = small_shape();
+      need.workspace = {{256, 0}};
+      plan::MemoryNeeded::CandidateQuote q;
+      q.candidate_id = plan::format_candidate_id(1, 0, 0, 0, 0, plan::PrefillOrder::layer_by_layer,
+                                                plan::ColdExpertPath::gpu_reads_ram, std::nullopt, 256);
+      q.epoch = 0;
+      q.rows_per_pass = 256;
+      q.max_ctx = 1024;
+      q.download_bytes = 0;
+      q.upload_bytes = 0;
+      q.gpu_layers = 1;
+      q.gpu_experts_per_layer = 0;
+      q.order = plan::PrefillOrder::layer_by_layer;
+      q.cold_path = plan::ColdExpertPath::gpu_reads_ram;
+      need.candidates = {q};
+      return need;
+    };
+    plan::StartupMeasurements m;
+    m.link.bytes_per_ms = 16e6;
+    m.link.shrink.bytes_per_ms = 16e6;
+    m.link.grow.bytes_per_ms = 16e6;
+    quote(m, 256, 10.0, Kind::compute_only);
+    for (int which = 0; which < 4; ++which) {
+      plan::CandidateWorkload w;
+      w.ctx = 1024;
+      w.prompt_rows = 256;
+      w.decode_tokens = 0;
+      if (which == 0) w.has_gdn = true;
+      if (which == 1) w.has_special_drafter = true;
+      if (which == 2) w.has_hc_ple_or_indexer = true;
+      if (which == 3) w.has_adapters = true;
+      plan::ChosenCandidate cur;
+      std::vector<plan::RejectedCandidate> refused;
+      const auto ranked = plan::rank_candidates(make_layer_need(), m, w, cur, &refused);
+      const char* want = which == 0   ? "GDN"
+                         : which == 1 ? "special drafter"
+                         : which == 2 ? "HC/PLE/indexer"
+                                      : "adapters";
+      check(ranked.empty() && refused_with(refused, want) &&
+                refused_with(refused, "layer_major full refusal"),
+            std::string("P5: layer-major refuses whole with ") + want);
+    }
+    {  // Legal layer-major (no flags) ranks.
+      plan::CandidateWorkload w;
+      w.ctx = 1024;
+      w.prompt_rows = 256;
+      w.decode_tokens = 0;
+      plan::ChosenCandidate cur;
+      check(!plan::rank_candidates(make_layer_need(), m, w, cur, nullptr).empty(),
+            "P5: legal layer-major ranks when no refusal flag is set");
+    }
+  }
+
+  {  // P5: cpu and hybrid path pricing plus missing-rate refusals.
+    auto make_path_need = [](plan::ColdExpertPath path) {
+      plan::MemoryNeeded need;
+      need.epoch = 0;
+      need.free_vram = 32ull << 30;
+      need.pinned_host_budget = 16ull << 30;
+      need.pageable_host_budget = 16ull << 30;
+      need.shape = small_shape();
+      need.shape.expert_bytes = 0;
+      need.shape.topk = 0;
+      need.workspace = {{256, 0}};
+      plan::MemoryNeeded::CandidateQuote q;
+      q.candidate_id = plan::format_candidate_id(1, 0, 0, 0, 0, plan::PrefillOrder::pass_by_pass, path,
+                                                std::nullopt, 256);
+      q.epoch = 0;
+      q.rows_per_pass = 256;
+      q.max_ctx = 1024;
+      q.download_bytes = 0;
+      q.upload_bytes = 0;
+      q.gpu_layers = 1;
+      q.gpu_experts_per_layer = 0;
+      q.order = plan::PrefillOrder::pass_by_pass;
+      q.cold_path = path;
+      need.candidates = {q};
+      return need;
+    };
+    // CPU with explicit rate ranks; without it refuses naming the rate.
+    {
+      plan::StartupMeasurements m;
+      m.link.bytes_per_ms = 16e6;
+      m.link.shrink.bytes_per_ms = 16e6;
+      m.link.grow.bytes_per_ms = 16e6;
+      quote(m, 256, 10.0, Kind::compute_only);
+      plan::CandidateWorkload w;
+      w.ctx = 1024;
+      w.prompt_rows = 256;
+      w.decode_tokens = 0;
+      w.cpu_cold_bytes_per_ms = 8e6;
+      plan::ChosenCandidate cur;
+      const auto ranked = plan::rank_candidates(make_path_need(plan::ColdExpertPath::cpu), m, w, cur, nullptr);
+      check(!ranked.empty() && ranked.front().cold_path == plan::ColdExpertPath::cpu,
+            "P5: cpu path with explicit CPU rate ranks and propagates its path");
+    }
+    {
+      plan::StartupMeasurements m;
+      m.link.bytes_per_ms = 16e6;
+      m.link.shrink.bytes_per_ms = 16e6;
+      m.link.grow.bytes_per_ms = 16e6;
+      quote(m, 256, 10.0, Kind::compute_only);
+      plan::CandidateWorkload w;
+      w.ctx = 1024;
+      w.prompt_rows = 256;
+      w.decode_tokens = 0;
+      plan::ChosenCandidate cur;
+      std::vector<plan::RejectedCandidate> refused;
+      check(plan::rank_candidates(make_path_need(plan::ColdExpertPath::cpu), m, w, cur, &refused).empty() &&
+                refused_with(refused, "no measured CPU cold-expert rate"),
+            "P5: cpu path without a CPU rate refuses explicitly, never guessed");
+    }
+    // Hybrid with share and both rates ranks; missing share or rate refuses.
+    {
+      plan::StartupMeasurements m;
+      m.link.bytes_per_ms = 16e6;
+      m.link.shrink.bytes_per_ms = 16e6;
+      m.link.grow.bytes_per_ms = 16e6;
+      quote(m, 256, 10.0, Kind::compute_only);
+      plan::CandidateWorkload w;
+      w.ctx = 1024;
+      w.prompt_rows = 256;
+      w.decode_tokens = 0;
+      w.cpu_cold_bytes_per_ms = 8e6;
+      w.hybrid_cpu_share = 0.5;
+      plan::ChosenCandidate cur;
+      const auto ranked =
+          plan::rank_candidates(make_path_need(plan::ColdExpertPath::gpu_and_cpu), m, w, cur, nullptr);
+      check(!ranked.empty() && ranked.front().cold_path == plan::ColdExpertPath::gpu_and_cpu,
+            "P5: hybrid path with share and both rates ranks and propagates its path");
+    }
+    {
+      plan::StartupMeasurements m;
+      m.link.bytes_per_ms = 16e6;
+      m.link.shrink.bytes_per_ms = 16e6;
+      m.link.grow.bytes_per_ms = 16e6;
+      quote(m, 256, 10.0, Kind::compute_only);
+      plan::CandidateWorkload w;
+      w.ctx = 1024;
+      w.prompt_rows = 256;
+      w.decode_tokens = 0;
+      w.cpu_cold_bytes_per_ms = 8e6;
+      plan::ChosenCandidate cur;
+      std::vector<plan::RejectedCandidate> refused;
+      check(plan::rank_candidates(make_path_need(plan::ColdExpertPath::gpu_and_cpu), m, w, cur, &refused).empty() &&
+                refused_with(refused, "hybrid"),
+            "P5: hybrid path without a share refuses explicitly");
+    }
+  }
+
+  {  // P5: distinct ids and zero cross-axis anomaly pollution across order and
+    // path pairs. An inversion on one axis flags only that axis.
+    plan::MemoryNeeded need;
+    need.epoch = 0;
+    need.free_vram = 32ull << 30;
+    need.pinned_host_budget = 16ull << 30;
+    need.pageable_host_budget = 16ull << 30;
+    need.shape = small_shape();
+    need.shape.expert_bytes = 0;
+    need.shape.topk = 0;
+    need.workspace = {{256, 0}, {512, 0}};
+    const std::string pass256 = plan::format_candidate_id(1, 0, 0, 0, 0, plan::PrefillOrder::pass_by_pass,
+                                                           plan::ColdExpertPath::gpu_reads_ram, std::nullopt, 256);
+    const std::string pass512 = plan::format_candidate_id(1, 0, 0, 0, 0, plan::PrefillOrder::pass_by_pass,
+                                                           plan::ColdExpertPath::gpu_reads_ram, std::nullopt, 512);
+    const std::string layer256 = plan::format_candidate_id(1, 0, 0, 0, 0, plan::PrefillOrder::layer_by_layer,
+                                                           plan::ColdExpertPath::gpu_reads_ram, std::nullopt, 256);
+    const std::string layer512 = plan::format_candidate_id(1, 0, 0, 0, 0, plan::PrefillOrder::layer_by_layer,
+                                                           plan::ColdExpertPath::gpu_reads_ram, std::nullopt, 512);
+    check(pass256 != layer256 && pass256 != pass512 && layer256 != layer512,
+          "P5: mixed order candidates carry distinct lossless ids");
+    for (const auto& id : {pass256, pass512, layer256, layer512}) {
+      plan::MemoryNeeded::CandidateQuote q;
+      q.candidate_id = id;
+      q.epoch = 0;
+      q.max_ctx = 1024;
+      q.download_bytes = 0;
+      q.upload_bytes = 0;
+      q.gpu_layers = 1;
+      q.gpu_experts_per_layer = 0;
+      q.order = id.find("/Olayer_by_layer") != std::string::npos ? plan::PrefillOrder::layer_by_layer
+                                                                 : plan::PrefillOrder::pass_by_pass;
+      q.cold_path = plan::ColdExpertPath::gpu_reads_ram;
+      q.rows_per_pass = id.back() == '6' ? 256 : 512;
+      need.candidates.push_back(q);
+    }
+    plan::StartupMeasurements m;
+    m.link.bytes_per_ms = 16e6;
+    m.link.shrink.bytes_per_ms = 16e6;
+    m.link.grow.bytes_per_ms = 16e6;
+    m.scope = "test-passes";
+    quote(m, 256, 10.0, Kind::compute_only);
+    quote(m, 512, 21.0, Kind::compute_only);
+    plan::CandidateWorkload w;
+    w.ctx = 1024;
+    w.prompt_rows = 512;
+    w.decode_tokens = 0;
+    plan::ChosenCandidate cur;
+    std::vector<plan::WiderIsSlower> anomalies;
+    const auto ranked = plan::rank_candidates(need, m, w, cur, nullptr, &anomalies);
+    check(ranked.size() == 4, "P5: mixed order candidates all rank on the same objective");
+    check(anomalies.size() == 1, "P5: one inversion reports one anomaly, never cross-axis");
+  }
+
   return flyx::test::finish("rank_candidates_test");
 }

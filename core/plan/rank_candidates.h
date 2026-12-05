@@ -110,6 +110,21 @@
 //   lets load-time and shadow 2D ranking compare across gpu_layers and KV
 //   layouts on the same objective.
 //
+// P5 order and cold-path axes (shadow-only, default off):
+// - OffloadCandidate carries PrefillOrder order and ColdExpertPath cold_path
+//   from the L2 quote (lossless ids keep axis-differing candidates distinct).
+// - Layer-major full refusal (section 9 item 14): any layer_by_layer
+//   candidate refuses whole when has_gdn, has_special_drafter,
+//   has_hc_ple_or_indexer, or has_adapters is true, naming the feature.
+// - First-principles pricing: layer_by_layer reads each layer's MoE cold
+//   banks once over the whole prompt (JointShape bytes plus explicit timing
+//   for that candidate_id; missing timing or workspace refuses); gpu_reads_ram
+//   prices at the link rate as today; cpu needs an explicit measured CPU cold
+//   rate; gpu_and_cpu needs an explicit hybrid share plus both GPU-link and
+//   CPU rates. Missing, non-positive, non-finite, or out-of-range refuses.
+//   Mixed order and path candidates compare on the same objective with
+//   separate anomaly groups.
+//
 // Wider-is-slower pairs: within one timing kind (wall or compute only,
 // never lower bounds) in the same timing scope, placement, and pass
 // position, a wider width slower per row than a narrower one is physically
@@ -179,6 +194,24 @@ struct CandidateWorkload {
     std::optional<double> baseline_ttft_ms;
   };
   std::optional<SloBaseline> slo_baseline;
+
+  // P5: model-capability refusal flags for layer-major full refusal (section 9
+  // item 14). Default all false so existing callers stay compatible. Any
+  // candidate with order layer_by_layer refuses whole when any flag is true,
+  // naming the disallowed feature. Never guessed.
+  bool has_gdn = false;
+  bool has_special_drafter = false;
+  bool has_hc_ple_or_indexer = false;
+  bool has_adapters = false;
+
+  // P5: explicit measured CPU cold-expert rate and hybrid share. Default
+  // absent (unknown, never defaulted). The cpu path needs a CPU rate; the
+  // hybrid path needs a share plus both GPU-link and CPU rates. Missing,
+  // non-positive, non-finite, or out-of-range refuses the candidates that
+  // need it.
+  std::optional<double> cpu_cold_bytes_per_ms;
+  std::optional<double> cpu_cold_dot_rate;
+  std::optional<double> hybrid_cpu_share;
 };
 
 struct ChosenCandidate {
@@ -195,6 +228,11 @@ struct OffloadCandidate {
   int gpu_layers = 0;
   int gpu_experts_per_layer = 0;
   int rows_per_pass = 0;
+  // P5: execution axes carried from the L2 quote (format_candidate_id already
+  // encodes both losslessly). Mixed order and path candidates compare on the
+  // same objective with distinct ids and separate anomaly groups.
+  PrefillOrder order = PrefillOrder::pass_by_pass;
+  ColdExpertPath cold_path = ColdExpertPath::gpu_reads_ram;
   std::optional<double> whole_ms;
   std::optional<double> prefill_ms;
   double decode_ms = 0;
