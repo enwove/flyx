@@ -28,6 +28,7 @@
 #include "backends/common/packed_rows.h"
 #include "backends/cuda/kernels/block_layout.h"
 #include "backends/cuda/loader/loader.h"
+#include "backends/cuda/runtime/module_loading.h"
 #include "backends/cuda/runtime/offload/cold_pool.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/offload/expert_placement.h"
@@ -2129,6 +2130,44 @@ int sticky_main() {
   require(fail_exception(std::runtime_error("a later failure"), "test: ") == FLYX_ERR_DEVICE && g_error == first,
           "a later failure: the first error's message");
   std::printf("cuda_loader_test sticky: %s\n", first.c_str());
+  return 0;
+}
+
+// The driver's loader threads (runtime/module_loading.h): a host's first call for the backend's API names them, the
+// count of the hardware threads the process may run on, in an environment that names none, and leaves an
+// environment's own count alone; named once a process, so a run of its own each (cuda_loader_test module-loading
+// [given]).  What the environment holds is read right after that first call, before any call of the test's own.
+// Nothing of the device is touched.  The backend names them on Linux alone.
+int module_loading_main(bool given) {
+  static_assert(loader_threads(0) == 1 && loader_threads(1) == 1 && loader_threads(6) == 6 &&
+                loader_threads(kMaxLoaderThreads) == kMaxLoaderThreads && loader_threads(64) == kMaxLoaderThreads);
+#if defined(__linux__)
+  constexpr char kVariable[] = "CUDA_BINARY_LOADER_THREAD_COUNT";
+  const auto held = [&] {
+    const char* v = std::getenv(kVariable);
+    return std::string(v ? v : "(unset)");
+  };
+  if (given) setenv(kVariable, "3", 1);
+  else unsetenv(kVariable);
+  flyx_backend_get_api();
+  const std::string after_entry = held();
+  const std::string want = given ? "3" : std::to_string(loader_threads(loader_cpus()));
+  const std::string said = configure_module_loading();
+  g_error = std::string(kVariable) + " " + after_entry + " after the backend's first call, which says: " + said;
+  require(after_entry == want, given ? "the environment's loader threads stay"
+                                     : "the backend's first call names the count of the process's hardware threads");
+  require(said.find(std::string(kVariable) + "=" + want + " ") == 0 &&
+              (said.find("the environment's") != std::string::npos) == given &&
+              (said.find("set by flyx:") != std::string::npos) == !given,
+          "a load's log says what the driver was given and by whom");
+  setenv(kVariable, "5", 1);
+  flyx_backend_get_api();
+  require(held() == "5" && said == configure_module_loading(), "named once a process: a later call changes nothing");
+  g_error.clear();
+#else
+  (void)given;
+  std::printf("  skip module loading: the backend names the driver's loader threads on Linux alone\n");
+#endif
   return 0;
 }
 
@@ -8446,6 +8485,7 @@ cudaError_t test_cuda_host_device_pointer(void** out, void* p) {
 int main(int argc, char** argv) {
   using namespace flyx::cuda;
   try {
+    if (argc > 1 && std::string(argv[1]) == "module-loading") return module_loading_main(argc > 2);
     if (argc > 1 && std::string(argv[1]) == "sticky") return sticky_main();
     if (argc > 1 && std::string(argv[1]) == "probe-refused") return probe_refused_main();
     if (argc > 1 && std::string(argv[1]) == "probe-retry") return probe_retry_main();

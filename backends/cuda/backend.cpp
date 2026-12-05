@@ -13,6 +13,7 @@
 #include "backends/cuda/backend.h"
 #include "backends/cuda/loader/draft_experts.h"
 #include "backends/cuda/runtime/host_link.h"
+#include "backends/cuda/runtime/module_loading.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
 #include "backends/cuda/regions/layers.h"
@@ -1633,6 +1634,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
       std::fprintf(stderr, "flyx-cuda: options %s; tuning table %s\n", describe(m->opt).c_str(), table.c_str());
       if (!nvfp4_decode.empty()) std::fprintf(stderr, "flyx-cuda: NVFP4 decode %s\n", nvfp4_decode.c_str());
       if (!expert_path.empty()) std::fprintf(stderr, "flyx-cuda: expert path %s\n", expert_path.c_str());
+      std::fprintf(stderr, "flyx-cuda: kernel modules loaded with %s\n", configure_module_loading());
     }
   }
   // The kernels' hard limits, before anything is allocated for the model.
@@ -2018,12 +2020,15 @@ const flyx_backend_api kApi = {
 
 }  // namespace flyx::cuda
 
+// A host's first call into the backend, before any of CUDA's: the driver's loader threads are named here.
 #ifdef FLYX_STATIC_BACKEND
 extern "C" const flyx_backend_api* flyx_backend_get_api_cuda(void) {
+  flyx::cuda::configure_module_loading();
   return &flyx::cuda::kApi;
 }
 #else
 extern "C" FLYX_BACKEND_EXPORT const flyx_backend_api* flyx_backend_get_api(void) {
+  flyx::cuda::configure_module_loading();
   return &flyx::cuda::kApi;
 }
 #endif

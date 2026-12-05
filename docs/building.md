@@ -50,7 +50,7 @@ Build outputs in `<build-dir>/bin`: `flyx` (CLI + `flyx serve`; `flyx-server` sy
 | `FLYX_TESTS` | `ON` (`dev`) / `OFF` (`release-windows`) | Build unit, op, golden, and server tests (plus `flyx-trace` when CUPTI is present). |
 | `FLYX_STATIC_RUNTIME` | `OFF` / `ON` | Statically link C++/CUDA runtimes for portable release binaries. |
 | `FLYX_STANDALONE_EXE` | `OFF` | Also build a single-file `flyx-standalone` executable with `cuda` and `cpu_ref` backends linked in. |
-| `FLYX_CUDA_LINEINFO` | `ON` / `OFF` | Emit `-lineinfo` for profilers. |
+| `FLYX_CUDA_LINEINFO` | `ON` / `OFF` | Emit `-lineinfo` for profilers. The line tables and the PTX text they point into are most of the device code's bytes (the kernels NVFP4 Inkling-2-Mini with DSpark uses: 284 MB with them, 86 MB without, 79 MB without the tuning candidates too), and the NVIDIA driver handles them with the code at every load and keeps them in its compute cache, which holds 1 GiB by default (`CUDA_CACHE_MAXSIZE`) and drops its oldest entries first: three such builds used in turns on Qwen3.8-Flash-Next (431 to 443 MB each) kept evicting each other's kernels, and each finalized them again at its next load ([`CUDA_BINARY_LOADER_THREAD_COUNT`](server.md#4-environment-variables)). |
 | `FLYX_CUDA_COMPRESS` | empty (`nvcc`'s default) / `size` | `nvcc --compress-mode` of the CUDA fatbins. |
 | `FLYX_TUNE_CANDIDATES` | `ON` / `OFF` | Compile all tuning candidates (`OFF` prunes to active GPU table entries). |
 | `FLYX_COMPILER_CACHE` | `ON` (Linux) / `OFF` (Win) | Auto-use `sccache` (C++ & `nvcc`) or `ccache` (C++) if on `PATH`. |
