@@ -20,8 +20,8 @@ bool drain_failed_ple(Sequence* s, Sync sync) {
 // round went out: every member is validated before the first is submitted, including when each round will use its own
 // stream, and the first member's failed submission refuses it (submit(i) fails only where member i's round did not go
 // out: one that went out and failed is its sequence's own failure).  A member whose submission fails after another's
-// went out fails alone, its state as it was (keep(i) leaves its error for its read, after its rounds before), and the
-// members after it are submitted as they would be alone.
+// went out fails alone, its state as it was (keep(i) leaves its error for its read, after its rounds before and before
+// any launched after it), and the members after it are submitted as they would be alone.
 template <class Validate, class Submit, class Keep>
 int launch_serial_batch(int n, Validate validate, Submit submit, Keep keep) {
   for (int i = 0; i < n; ++i)

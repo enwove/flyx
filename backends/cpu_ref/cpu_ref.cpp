@@ -255,8 +255,20 @@ struct RefSeq {
   std::optional<std::string> failed;
   std::deque<flyx_round_result> ring;
   // A launch_batch member that launch() refused after a member before it ran, its state as it was: read from it once
-  // its rounds before are read.
+  // its rounds before are read (failed_launch_ahead: the ring's results when it was refused, counted down as they are
+  // read), a round launched after it read after it; the first such refusal stands while it is unread.
   std::string failed_launch;
+  size_t failed_launch_ahead = 0;
+  void keep_failed_launch(const std::string& why) {
+    if (!failed_launch.empty()) return;
+    failed_launch = why;
+    failed_launch_ahead = ring.size();
+  }
+  bool failed_launch_due() const { return !failed_launch.empty() && failed_launch_ahead == 0; }
+  void clear_failed_launch() {
+    failed_launch.clear();
+    failed_launch_ahead = 0;
+  }
   uint64_t seq_no = 0;
   std::vector<int32_t> oracle;
   std::vector<int> counts;   // how often each token was chosen in this reply (set_reply; for the penalties)
@@ -3006,10 +3018,11 @@ int read_result(flyx_seq* bs, flyx_round_result* out) {
     s->ring.clear();  // its rounds' results go with the failure
     return fail(*s->failed);
   }
-  if (s->ring.empty() && !s->failed_launch.empty()) return fail(std::exchange(s->failed_launch, std::string()));
+  if (s->failed_launch_due()) return fail(std::exchange(s->failed_launch, std::string()));
   if (s->ring.empty()) return fail("no round in flight");
   *out = s->ring.front();
   s->ring.pop_front();
+  if (!s->failed_launch.empty()) --s->failed_launch_ahead;
   return 0;
 }
 
@@ -3017,7 +3030,7 @@ int rewind(flyx_seq* bs, int32_t pos, int32_t anchor) {
   RefSeq* s = as_s(bs);
   if (s->failed) {  // what its failed round wrote is not known: the state from position 0, no checkpoint standing
     s->ring.clear();
-    s->failed_launch.clear();
+    s->clear_failed_launch();
     for (Ckpt& ck : s->ck) ck.valid = false;
     reset_state(s);
     s->anchor = anchor;
@@ -3025,7 +3038,7 @@ int rewind(flyx_seq* bs, int32_t pos, int32_t anchor) {
   }
   if (pos > s->position) return fail("cannot rewind forward");
   s->ring.clear();
-  s->failed_launch.clear();
+  s->clear_failed_launch();
   if (pos == 0) {
     reset_state(s);  // a failed snapshot load may have written state before advancing the position
     s->anchor = anchor;
@@ -3104,7 +3117,7 @@ int restore(flyx_seq* bs, int32_t c, int32_t anchor) {
       if (ck.pos > s->position) ck.valid = false;
   s->failed.reset();
   s->ring.clear();
-  s->failed_launch.clear();
+  s->clear_failed_launch();
   return s->position;
 }
 
@@ -3315,7 +3328,7 @@ int snapshot_load(flyx_seq* bs, const flyx_host_pieces* src, uint64_t bytes, int
     for (Ckpt& ck : s->ck) ck.valid = false;
   s->failed.reset();
   s->ring.clear();
-  s->failed_launch.clear();
+  s->clear_failed_launch();
   return s->position;
 }
 
@@ -3375,7 +3388,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
     RefSeq* s = as_s(seqs[i]);
     if (const int rc = round_refused(as_p(plans[i]), s, gens[i])) {
       if (i == 0) return rc;
-      s->failed_launch = g_error;
+      s->keep_failed_launch(g_error);
     } else if (launch(plans[i], seqs[i], gens[i]) != 0) {
       s->failed = g_error;
     }

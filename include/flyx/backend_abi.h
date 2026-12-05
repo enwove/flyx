@@ -1689,10 +1689,11 @@ typedef struct flyx_backend_api {
    * out, and a member's failure is that member's.  One whose round did not go
    * out (refused, or its submission failed before its work was queued) keeps
    * its sequence's state as it was: that sequence's read() reports the
-   * failure once, after the rounds it launched before.  A round that went out
-   * and failed is its sequence's failure (every member's where the backend has
-   * queued the batch's rounds as one), the state past the sequence's position
-   * unknown: that sequence's read() and launches, and the calls that read or
+   * failure once, after the rounds it launched before and before those it
+   * launches after.  A round that went out and failed is its sequence's
+   * failure (every member's where the backend has queued the batch's rounds
+   * as one), the state past the sequence's position unknown: that sequence's
+   * read() and launches, and the calls that read or
    * build on its state (prefill, prefill_ex, replay_head's choice,
    * checkpoint(), logits(), the load of a snapshot with begin > 0), report
    * the failure (the CUDA backend's ready(), snapshot_save, set_reply and

@@ -121,8 +121,9 @@ bool batch_recovery(Engine& engine, bool cuda_backend, std::string* err) {
   // A batch with a member the backend refuses (a prefill plan in a round's place).  CUDA validates every member before
   // the first goes out, so the batch runs none of its rounds.  The reference backend runs each member's round in turn
   // and refuses the batch only at its first member: with the first member's round gone out, the second keeps its
-  // state, and its refusal for its read, which gives the round it launched alone before the batch first, then the
-  // refusal, once (an earlier unread round, then the later failure).
+  // state, and its refusal for its read, where its round would be read: its reads give the round it launched alone
+  // before the batch first, then the refusal, once, then the round it launched after the batch (before any read), the
+  // one it gets alone.
   {
     flyx_plan* mixed_plans[] = {plan, engine.prefill_plan()};
     flyx_seq* mixed[] = {healthy.seq(), reference.seq()};
@@ -131,18 +132,24 @@ bool batch_recovery(Engine& engine, bool cuda_backend, std::string* err) {
       check(backend->launch_batch(mixed_plans, mixed, mixed_gens, 2) != 0, "a batch with a prefill plan is refused");
       check(backend->read(healthy.seq(), &result) != 0, "a refused batch ran no round of its first member");
     } else {
-      flyx_round_result first{}, earlier{};
+      flyx_round_result first{}, earlier{}, second{}, later{};
       if (backend->launch(plan, reference.seq(), &gen)) return *err = backend->last_error(), false;
       check(backend->launch_batch(mixed_plans, mixed, mixed_gens, 2) == 0,
             "a batch whose second member is refused once its first ran returns 0 (that round would run again)");
+      if (backend->launch(plan, reference.seq(), &gen)) return *err = backend->last_error(), false;
       check(backend->read(healthy.seq(), &first) == 0 && backend->read(healthy.seq(), &result) != 0,
             "its first member reads its round, once");
+      if (backend->launch(plan, healthy.seq(), &gen) || backend->read(healthy.seq(), &second))
+        return *err = backend->last_error(), false;  // the first member's next round alone
       check(backend->read(reference.seq(), &earlier) == 0 && earlier.position == first.position &&
                 earlier.n_tokens == 1 && earlier.tokens[0] == first.tokens[0],
             "the refused member's read gives the round it launched before the batch first");
       check(backend->read(reference.seq(), &result) != 0 &&
                 std::string(backend->last_error()).find("not a round plan") != std::string::npos,
-            "then its refusal");
+            "then its refusal, before the round it launched after the batch");
+      check(backend->read(reference.seq(), &later) == 0 && later.position == second.position &&
+                later.n_tokens == 1 && later.tokens[0] == second.tokens[0],
+            "then that round, the one it gets alone");
       check(backend->read(reference.seq(), &result) != 0 &&
                 std::string(backend->last_error()).find("no round in flight") != std::string::npos,
             "and its refusal once");

@@ -2010,11 +2010,13 @@ void serial_batch_wakes() {
 // The serial path's ordering of a later member's failure (launch_batch's contract): with the first member's round gone
 // out, the second member's submission fails before its round went out (its round's graph launch refused:
 // round_graph_launch, injected, nothing of the round queued).  The batch is not refused (the first member's round would
-// run again); the second member keeps its state and the error for its read, which gives the round it launched alone
-// before the batch first, then the failure, once.  It goes on as it would alone: its checkpoint is at the position it
-// read, and its next rounds are those of a sequence the batch never reached.
+// run again); the second member keeps its state and the error for its read, where its round would be read: after the
+// round it launched alone before the batch, before the one it launches after it (before any read, or once that round
+// before is read, as the engine's two rounds in flight do).  Its reads give the round before, then the failure, once,
+// ready() saying so, then the round after, the one it gets alone; it goes on as it would alone: its checkpoint is at
+// the position it read, and its next rounds are those of a sequence the batch never reached.
 void serial_submit_order() {
-  constexpr int kRounds = 3;
+  constexpr int kRounds = 4;
   const TinyMoe t;
   const flyx_backend_api* api = flyx_backend_get_api();
   flyx_open_options opts{};
@@ -2040,10 +2042,13 @@ void serial_submit_order() {
     gen.limit = 64;
     flyx_round_result r{};
     const std::vector<int32_t>* prompt[3] = {&t.prompts[0], &t.prompts[1], &t.prompts[1]};
-    for (int k = 0; k < 3; ++k)
+    auto start = [&](int k) {
+      require(api->rewind(seqs[k], 0, 0) == 1, "rewind a sequence to the start");
       require(api->prefill(pf, seqs[k], prompt[k]->data(), int32_t(prompt[k]->size()), &gen) == 0 &&
                   api->read(seqs[k], &r) == 0,
               "prefill a prompt and read its token");
+    };
+    start(2);
     std::vector<flyx_round_result> want;  // the second prompt's rounds alone
     for (int round = 0; round < kRounds; ++round) {
       require(api->launch(rd, seqs[2], &gen) == 0 && api->read(seqs[2], &r) == 0, "a round of the prompt alone");
@@ -2052,31 +2057,44 @@ void serial_submit_order() {
     auto same = [](const flyx_round_result& a, const flyx_round_result& b) {
       return a.position == b.position && a.n_tokens == b.n_tokens && a.n_tokens > 0 && a.tokens[0] == b.tokens[0];
     };
-    // The second member's round alone, unread, from its graph: the batch's round of it comes from that graph too.
-    const uint64_t from_graph = seqs[1]->graph_stats.from_graph;
-    require(api->launch(rd, seqs[1], &gen) == 0, "launch the second member's round alone");
-    require(seqs[1]->graph_stats.from_graph == from_graph + 1, "its round launched from its graph");
-    flyx_plan* const plans[] = {rd, rd};
-    flyx_seq* const members[] = {seqs[0], seqs[1]};
-    const flyx_gen_params* const gens[] = {&gen, &gen};
-    round_graph_fail_on = seqs[1]->st;
-    const int rc = api->launch_batch(plans, members, gens, 2);
-    const bool refused = round_graph_fail_on == nullptr;
-    round_graph_fail_on = nullptr;
-    require(refused, "the second member's round graph launch is refused");
-    require(rc == 0, "a later member's submission that fails before its round went out refuses no batch");
     const std::string why = cudaGetErrorString(kRoundGraphError);
-    require(api->read(seqs[0], &r) == 0 && api->read(seqs[0], &r) < 0, "the first member's round went out once");
-    require(api->read(seqs[1], &r) == 0 && same(r, want[0]),
-            "the second member's read gives the round it launched before the batch first");
-    require(api->read(seqs[1], &r) < 0 && std::strstr(api->last_error(), why.c_str()) != nullptr,
-            "then the failure, naming it");
-    require(api->read(seqs[1], &r) < 0 && std::strstr(api->last_error(), "no round in flight") != nullptr,
-            "and the failure once");
-    require(api->checkpoint(seqs[1], 0) == want[0].position, "its checkpoint is at the position it read");
-    for (int round = 1; round < kRounds; ++round)
-      require(api->launch(rd, seqs[1], &gen) == 0 && api->read(seqs[1], &r) == 0 && same(r, want[size_t(round)]),
-              "its next rounds are those it gets alone");
+    for (const bool read_before : {false, true}) {
+      start(0);
+      start(1);
+      // The second member's round alone, unread, from its graph: the batch's round of it comes from that graph too.
+      const uint64_t from_graph = seqs[1]->graph_stats.from_graph;
+      require(api->launch(rd, seqs[1], &gen) == 0, "launch the second member's round alone");
+      require(seqs[1]->graph_stats.from_graph == from_graph + 1, "its round launched from its graph");
+      flyx_plan* const plans[] = {rd, rd};
+      flyx_seq* const members[] = {seqs[0], seqs[1]};
+      const flyx_gen_params* const gens[] = {&gen, &gen};
+      round_graph_fail_on = seqs[1]->st;
+      const int rc = api->launch_batch(plans, members, gens, 2);
+      const bool refused = round_graph_fail_on == nullptr;
+      round_graph_fail_on = nullptr;
+      require(refused, "the second member's round graph launch is refused");
+      require(rc == 0, "a later member's submission that fails before its round went out refuses no batch");
+      auto launch_after = [&] {
+        require(api->launch(rd, seqs[1], &gen) == 0, "launch the second member's round after the batch");
+      };
+      if (!read_before) launch_after();
+      require(api->read(seqs[0], &r) == 0 && api->read(seqs[0], &r) < 0, "the first member's round went out once");
+      require(api->read(seqs[1], &r) == 0 && same(r, want[0]),
+              "the second member's read gives the round it launched before the batch first");
+      if (read_before) launch_after();
+      const int due = api->ready(seqs[1]);
+      require(api->read(seqs[1], &r) < 0 && std::strstr(api->last_error(), why.c_str()) != nullptr,
+              "then the failure, naming it, before the round launched after the batch");
+      require(api->read(seqs[1], &r) == 0 && same(r, want[1]),
+              "then the round launched after the batch, the one it gets alone");
+      require(api->read(seqs[1], &r) < 0 && std::strstr(api->last_error(), "no round in flight") != nullptr,
+              "and the failure once");
+      require(due == 1, "its ready() before the failure's read said that read was due");
+      require(api->checkpoint(seqs[1], 0) == want[1].position, "its checkpoint is at the position it read");
+      for (int round = 2; round < kRounds; ++round)
+        require(api->launch(rd, seqs[1], &gen) == 0 && api->read(seqs[1], &r) == 0 && same(r, want[size_t(round)]),
+                "its next rounds are those it gets alone");
+    }
     cleanup();
   } catch (...) {
     cleanup();

@@ -1749,6 +1749,185 @@ void check_refused_sessions(const char* model, EngineOptions eo, const Scheduler
   refuse_from = refuse_count = 0;
 }
 
+// A member of a batch of two sessions whose submission fails after the other member's round went out (the reference
+// backend's launch_batch refuses it: the engine's prefill plan in its round plan's place, "not a round plan"), in the
+// engine's batches with each request two rounds deep (a round's result held for kHeldMs while its sequence has no
+// other unread, as limits:: does), a round of its own unread at the failure.  Its read reports the failure where the
+// failed round would be read: the reads between the failure and the report give the rounds it had unread then, none
+// launched after it, and its request ends there, failing with the backend's message (what it streamed before is what
+// it gives alone), no round of it going out after; the other request gives what it gives alone.
+namespace member_failure {
+constexpr int32_t kTokens[2] = {81, 82};
+constexpr double kHeldMs = 20;
+constexpr int kAfter = 6;  // the batches of the two sessions before the one the failure goes into
+std::mutex mu;
+flyx_plan* prefill_plan = nullptr;  // the engine's, from a request's prompt pass
+struct Seq {
+  int32_t who = -1;
+  int unread = 0;          // its rounds that went out and are unread
+  double launched_at = 0;  // its last round's
+};
+std::map<const flyx_seq*, Seq> seqs;
+int batches = 0;
+const flyx_seq* failed = nullptr;  // the member whose submission failed
+int unread_at_failure = -1;
+int rounds_between = 0;  // its reads that gave a round between the failure and its report
+bool reported = false;
+std::string error;
+int out_after = 0;  // its rounds that went out after the report
+
+void reset() {
+  std::lock_guard<std::mutex> lock(mu);
+  seqs.clear();
+  prefill_plan = nullptr;
+  failed = nullptr;
+  batches = rounds_between = out_after = 0;
+  unread_at_failure = -1;
+  reported = false;
+  error.clear();
+}
+int prefill(flyx_plan* p, flyx_seq* s, const int32_t* t, int32_t n, const flyx_gen_params* g) {
+  {
+    std::lock_guard<std::mutex> lock(mu);
+    if (n > 0 && (t[0] == kTokens[0] || t[0] == kTokens[1])) {
+      seqs[s] = Seq{t[0]};
+      prefill_plan = p;
+    }
+  }
+  return cpu->prefill(p, s, t, n, g);
+}
+void went_out(const flyx_seq* s) {
+  const auto it = seqs.find(s);
+  if (it == seqs.end()) return;
+  ++it->second.unread;
+  it->second.launched_at = os::now_ms();
+  if (s == failed && reported) ++out_after;
+}
+int launch(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
+  const int rc = cpu->launch(p, s, g);
+  std::lock_guard<std::mutex> lock(mu);
+  if (rc == 0) went_out(s);
+  return rc;
+}
+int launch_batch(flyx_plan* const* p, flyx_seq* const* s, const flyx_gen_params* const* g, int32_t n) {
+  std::vector<flyx_plan*> plans(p, p + n);
+  int refused = -1;
+  {
+    std::lock_guard<std::mutex> lock(mu);
+    if (n > 1) ++batches;
+    if (n > 1 && !failed && batches > kAfter && prefill_plan) {
+      const auto it = seqs.find(s[1]);
+      if (it != seqs.end() && it->second.unread > 0) {
+        refused = 1;
+        plans[1] = prefill_plan;
+      }
+    }
+  }
+  const int rc = cpu->launch_batch(plans.data(), s, g, n);
+  std::lock_guard<std::mutex> lock(mu);
+  if (rc != 0) return rc;
+  for (int32_t i = 0; i < n; ++i) {
+    if (i != refused) {
+      went_out(s[i]);
+    } else {  // its round did not go out: its error is kept for its read
+      failed = s[i];
+      unread_at_failure = seqs[s[i]].unread;
+    }
+  }
+  return rc;
+}
+int ready(flyx_seq* s) {
+  {
+    std::lock_guard<std::mutex> lock(mu);
+    const auto it = seqs.find(s);
+    if (it != seqs.end() && it->second.unread == 1 && os::now_ms() - it->second.launched_at < kHeldMs) return 0;
+  }
+  return cpu->ready(s);
+}
+int read(flyx_seq* s, flyx_round_result* out) {
+  const int rc = cpu->read(s, out);
+  const std::string why = rc != 0 ? cpu->last_error() : "";
+  std::lock_guard<std::mutex> lock(mu);
+  const auto it = seqs.find(s);
+  if (it == seqs.end()) return rc;
+  if (rc == 0 && it->second.unread > 0) --it->second.unread;  // a round's (none: the prompt's first token)
+  if (s == failed && !reported) {
+    if (rc == 0) {
+      ++rounds_between;
+    } else {
+      reported = true;
+      error = why;
+    }
+  }
+  return rc;
+}
+}  // namespace member_failure
+
+void check_member_failure(const char* model, EngineOptions eo, SchedulerOptions so) {
+  std::unique_ptr<os::DynLib> lib;
+  flyx_device_info device{};
+  std::string err;
+  if (!open_backend(eo, &lib, &cpu, &device, &err)) return check(false, err);
+  auto held = *cpu;
+  held.prefill = member_failure::prefill;
+  held.launch = member_failure::launch;
+  held.launch_batch = member_failure::launch_batch;
+  held.ready = member_failure::ready;
+  held.read = member_failure::read;
+  flyx_test_delegate(&held);
+  eo.backend = "test-host-kv";
+  eo.lookup = false;  // lookup rounds hold one round in flight of their own
+  eo.lookup_given = true;
+  eo.adaptive = false;
+  eo.speculative = false;
+  so.max_sessions = 2;
+  constexpr int kLimit = 96;
+  auto request = [](int i) {
+    Request r;
+    r.label = std::to_string(member_failure::kTokens[i]);
+    r.chat = false;
+    r.tokens.assign(64, member_failure::kTokens[i]);
+    r.gen.max_new_tokens = kLimit;
+    r.gen.ignore_eos = true;
+    return r;
+  };
+  std::string alone[2];
+  {  // each alone first, on a scheduler of its own
+    Scheduler sched(model, eo, so);
+    if (!sched.ok(&err)) return check(false, err);
+    for (int i = 0; i < 2; ++i) {
+      auto r = send(sched, request(i));
+      r->wait();
+      alone[i] = r->text;
+    }
+  }
+  member_failure::reset();  // the plans that scheduler lowered are gone
+  Scheduler sched(model, eo, so);
+  if (!sched.ok(&err)) return check(false, err);
+  std::unique_ptr<Reply> r[2];
+  for (int i = 0; i < 2; ++i) r[i] = send(sched, request(i));
+  for (auto& x : r) x->wait();
+  std::lock_guard<std::mutex> lock(member_failure::mu);
+  namespace mf = member_failure;
+  const int who = mf::failed ? mf::seqs[mf::failed].who : -1;
+  const int f = who == mf::kTokens[0] ? 0 : who == mf::kTokens[1] ? 1 : -1;
+  check(f >= 0 && mf::unread_at_failure > 0,
+        "a batch member's submission fails with a round of its own unread (" + std::to_string(mf::batches) +
+            " batches of the two; " + std::to_string(mf::unread_at_failure) + " unread)");
+  if (f < 0) return;
+  check(r[1 - f]->done && r[1 - f]->text == alone[1 - f], "the other request gives what it gives alone " +
+                                                               r[1 - f]->error);
+  check(mf::reported && mf::rounds_between == mf::unread_at_failure,
+        "its read reports the failure after the rounds it had unread then, not after rounds launched since (" +
+            std::to_string(mf::rounds_between) + " reads gave a round between the failure and its report, " +
+            std::to_string(mf::unread_at_failure) + " unread at the failure; reported: " + mf::error + ")");
+  check(!r[f]->done && r[f]->error.find("not a round plan") != std::string::npos && mf::out_after == 0 &&
+            r[f]->text.size() < alone[f].size() && alone[f].compare(0, r[f]->text.size(), r[f]->text) == 0,
+        "its request ends there with the backend's message, what it streamed before being what it gives alone (" +
+            std::to_string(r[f]->text.size()) + " of " + std::to_string(alone[f].size()) + " characters; " +
+            std::to_string(mf::out_after) + " rounds out after the report): " + r[f]->error);
+}
+
 // A DV file's rounds in requests that run at once: every round DV's warm-up (EngineOptions::cycle),
 // so that the sessions' rounds of several sessions are all warm-ups (launch_batch: plain decoding's rows together,
 // the canvas pass a sequence at a time); a cycle of its warm-up, its trees and plain decoding (the trees alone, the
@@ -1900,6 +2079,10 @@ int main(int argc, char** argv) {
   if (mode == "seq-refused") {
     check_refused_sessions(argv[1], eo, so);
     return flyx::test::finish("scheduler refused sessions");
+  }
+  if (mode == "member-failure") {
+    check_member_failure(argv[1], eo, so);
+    return flyx::test::finish("scheduler member failure");
   }
   if (mode == "newcomer-hold") {
     check_newcomer_hold(argv[1], eo, so);
