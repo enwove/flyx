@@ -107,6 +107,10 @@ void say_graph(const flyx_bmodel* m, const char* what, int rows, int key, const 
                g.bytes / 1024.0);
 }
 
+// The window the rows of a ring of slots read (KvBuf::swa_ring): the state table's, or the one the load's options
+// gave the cache (the MTP layer's, DSpark's Full layer's).
+int64_t ring_window(const KvBuf& b, const KvSpec& k) { return b.window > 0 ? b.window : k.window; }
+
 void ensure_checkpoint_slot(flyx_seq* s, int c) {
   if (s->ckp_arena[c] || s->ckp_slot_bytes == 0) return;
   void* p = nullptr;
@@ -133,9 +137,11 @@ void ensure_checkpoint_slot(flyx_seq* s, int c) {
     ib.ckp_tail[c] = take(size_mul(size_mul(size_t(ib.group), size_t(ib.dim + 3)), sizeof(float)));
   for (size_t i = 0; i < s->kv.size(); ++i) {
     auto& kb = s->kv[i];
-    const int rows = kb.swa_ring ? kb.ring : kb.qsa_ckp_rows();
-    if (rows <= 0) continue;
     const KvSpec& ks = s->m->states.kv[i];
+    // A ring's sink and window (window_ring_keep), not its slots: what the rows after a restore read of it.
+    const int rows =
+        kb.swa_ring ? window_ring_keep_rows(kb.ring, kb.sink, ring_window(kb, ks)) : kb.qsa_ckp_rows();
+    if (rows <= 0) continue;
     const size_t elem = ks.fp8 ? 1 : sizeof(kv16);
     const size_t bytes = size_mul(size_mul(size_mul(rows, ks.nkv), ks.hd), elem);
     kb.ckp_k[c] = take_raw(bytes);
@@ -157,11 +163,52 @@ void ensure_checkpoint_slot(flyx_seq* s, int c) {
   s->ckp_arena[c] = base;
 }
 
-void copy_checkpoint_state(flyx_seq* s, int c, int sl, int pos, bool save, bool snap = false) {
+// A cache kept as a ring of slots (KvBuf::swa_ring), cache i of the state table: its sink and the window before pos
+// between the ring and checkpoint slot c's host copy (`move`: copy_checkpoint_state's, by its direction), in the
+// order of their positions (window_ring_keep): the slot's rows [0, sink_n) the sink's, the next n the window's, from
+// the one or two runs of slots that hold them.
+template <class Move>
+void copy_ring_window(flyx_seq* s, int c, size_t i, int pos, Move&& move) {
+  KvBuf& kb = s->kv[i];
+  const KvSpec& ks = s->m->states.kv[i];
+  const WindowKeep keep = window_ring_keep(pos, kb.sink, ring_window(kb, ks));
+  if (keep.rows() <= 0) return;
+  const size_t elem = ks.fp8 ? 1 : sizeof(kv16);
+  const size_t row = size_t(ks.nkv) * size_t(ks.hd) * elem, scales = size_t(ks.nkv) * sizeof(float);
+  auto rows = [&](int host_row, int slot, int n) {
+    if (n <= 0) return;
+    auto at = [](void* p, size_t off) { return static_cast<void*>(static_cast<uint8_t*>(p) + off); };
+    move(at(kb.ckp_k[c], size_t(host_row) * row), at(kb.k, size_t(slot) * row), size_t(n) * row);
+    move(at(kb.ckp_v[c], size_t(host_row) * row), at(kb.v, size_t(slot) * row), size_t(n) * row);
+    if (ks.fp8) {
+      move(at(kb.ckp_ks[c], size_t(host_row) * scales), at(kb.ks, size_t(slot) * scales), size_t(n) * scales);
+      move(at(kb.ckp_vs[c], size_t(host_row) * scales), at(kb.vs, size_t(slot) * scales), size_t(n) * scales);
+    }
+  };
+  rows(0, 0, keep.sink_n);
+  const RingRuns runs = window_ring_runs(keep.lo, keep.n, kb.ring, kb.sink);
+  rows(keep.sink_n, runs.slot[0], runs.n[0]);
+  rows(keep.sink_n + runs.n[0], runs.slot[1], runs.n[1]);
+}
+
+// The part of a checkpoint copy_checkpoint_state moves: all of it; what checkpoint() copies at once where the rest
+// goes later (the recurrent state, which the rounds after it overwrite within FLYX_ROUND_SLOTS rounds, and a ring
+// whose entries lag, KvBuf::lags); or that rest (the other rings' sinks and windows: flyx_seq::ckp_late).
+enum class CkpPart { all, now, late };
+
+void copy_checkpoint_state(flyx_seq* s, int c, int sl, int pos, bool save, bool snap = false,
+                           CkpPart part = CkpPart::all) {
   auto move = [&](void* host, void* dev, size_t bytes) {
     if (bytes == 0) return;
     CK(cudaMemcpyAsync(save ? host : dev, save ? dev : host, bytes, cudaMemcpyDefault, s->st));
   };
+  // The part that goes later is those rings' sinks and windows and nothing else: whatever state a checkpoint holds
+  // beside them is copied below, by the other two parts.
+  if (part == CkpPart::late) {
+    for (size_t i = 0; i < s->kv.size(); ++i)
+      if (s->kv[i].swa_ring && !s->kv[i].lags) copy_ring_window(s, c, i, pos, move);
+    return;
+  }
   for (auto& g : s->gdn) {
     move(g.ckp_S[c], g.S + sl * g.s_stride, g.s_stride * sizeof(float));
     move(g.ckp_win[c], g.win + sl * g.w_stride, g.w_stride * sizeof(float));
@@ -177,18 +224,7 @@ void copy_checkpoint_state(flyx_seq* s, int c, int sl, int pos, bool save, bool 
   for (size_t i = 0; i < s->kv.size(); ++i) {
     auto& kb = s->kv[i];
     if (kb.swa_ring) {
-      const int n_slots = std::min(pos, kb.ring);
-      if (n_slots <= 0) continue;
-      const KvSpec& ks = s->m->states.kv[i];
-      const size_t elem = ks.fp8 ? 1 : sizeof(kv16);
-      const size_t bytes = size_t(n_slots) * size_t(ks.nkv) * size_t(ks.hd) * elem;
-      move(kb.ckp_k[c], kb.k, bytes);
-      move(kb.ckp_v[c], kb.v, bytes);
-      if (ks.fp8) {
-        const size_t sbytes = size_t(n_slots) * size_t(ks.nkv) * sizeof(float);
-        move(kb.ckp_ks[c], kb.ks, sbytes);
-        move(kb.ckp_vs[c], kb.vs, sbytes);
-      }
+      if (part == CkpPart::all || kb.lags) copy_ring_window(s, c, i, pos, move);
     } else if (kb.qsa_ckp_rows() > 0) {
       const QsaCache& qc = kb.qsa;
       const int win_lo = std::max(qc.sink, pos - qc.exact_window);
@@ -227,6 +263,57 @@ void copy_checkpoint_state(flyx_seq* s, int c, int sl, int pos, bool save, bool 
   const bool copy_head = save ? (!snap && s->head_pos == pos && pos > 0) : s->ckp[c].has_head;
   if (copy_head && s->head_h && s->head_ckp[c])
     move(s->head_ckp[c], s->head_h, size_t(s->m->hidden) * sizeof(float));
+}
+
+// ---- a checkpoint's rings, after the reply ------------------------------------------------------------------------
+// checkpoint() copies a checkpoint's recurrent state at once and leaves the sinks and windows of its rings
+// (CkpPart::late, flyx_seq::ckp_late) to the copies below, on the session's stream as every copy of a checkpoint is.
+// A ring holds what a checkpoint at pos copies of it until a row at pos + ckp_room is written (window_ring_keeps): the
+// passes and rounds from pos write its other slots.  So the copy waits, and goes
+//   * at the request's end (request_boundary), while the host reads the next request;
+//   * ahead of a launch whose rows would reach pos + ckp_room (late_before): a pass of that many rows, the rounds of
+//     a reply that long;
+//   * ahead of whatever else reads a checkpoint's copy or writes a ring (late_flush from check_idle: a restore, a
+//     rewind, a snapshot's save or load).
+// The bytes are those of a copy made at once.  A checkpoint kept inside a pass (snap) is copied whole at once: the
+// pass has gone on past its position.
+// Every launch that writes a ring's rows asks late_before first.  One that did not shows here: the rows launched
+// since the checkpoint (the host's position and the rounds in flight; nothing rewinds or restores before these
+// copies) reach past what the rings keep, so the copy would hold later rows.  It is not made: the checkpoint is
+// given up, a restore of it finds none and the caller computes its state again (flyx_bmodel::late_lost counts it).
+void late_copy(flyx_seq* s, int c) {
+  const flyx_seq::LateCopy late = s->ckp_late[c];
+  s->ckp_late[c] = {};
+  if (!late.on || !s->ckp[c].valid) return;  // (a checkpoint given up since has no rings to copy)
+  s->ckp[c].valid = false;  // a checkpoint again once its rings are queued too: a copy that fails leaves none
+  const long long written = (long long)s->position + s->in_flight_rows();
+  if (!window_ring_keeps(late.pos, s->ckp_room, written)) {
+    s->m->late_lost.fetch_add(1, std::memory_order_relaxed);
+    if (s->m->verbose)
+      std::fprintf(stderr, "flyx-cuda: checkpoint %d at %d given up: rows to %lld were launched before its rings' "
+                           "copy, which keep it for %d rows\n", c, late.pos, written, s->ckp_room);
+    return;
+  }
+  copy_checkpoint_state(s, c, 0, late.pos, true, false, CkpPart::late);
+  s->ckp[c].valid = true;
+  s->m->late_copies.fetch_add(1, std::memory_order_relaxed);
+}
+
+void late_flush(flyx_seq* s) {
+  for (int c = 0; c < FLYX_CHECKPOINTS; ++c) late_copy(s, c);
+}
+
+// Ahead of a launch that may write rows up to position `end` (one past the last).
+void late_before(flyx_seq* s, long long end) {
+  for (int c = 0; c < FLYX_CHECKPOINTS; ++c)
+    if (s->ckp_late[c].on && !window_ring_keeps(s->ckp_late[c].pos, s->ckp_room, end)) late_copy(s, c);
+}
+
+// The rows a round of `rows` rows launched now may write, one past the last: from the position the host last read,
+// behind the rounds in flight, its own rows and the rows its drafter's block writes past them for the next round
+// (DSpark's block attention: KvBuf::draft_ref).
+long long round_write_end(const flyx_seq* s, int rows) {
+  return (long long)s->position + s->in_flight_rows() + rows + std::max(FLYX_MAX_ROWS, s->m->wide_rows);
 }
 
 // Before the shared prefill slab goes to another borrower: its owner's copy goes home, and prefill_ev marks the
@@ -341,7 +428,7 @@ void reset_state(flyx_seq* s, int anchor) {
   s->rope_delta = 0;
   s->prev_pos3d_at = -1;
   s->head_pos = -1;
-  s->ring_hi = 0;  // the rings are written again from position 0, in order
+  s->ring_hi = s->ring_from = 0;  // the rings are written again from position 0, in order
   s->dring.reset();
   s->qsa_resync(0, 0, 0);  // QSA layers' K/V in host memory: no cached group, none there yet
   set_params(s, 0, anchor, 0);
@@ -471,8 +558,10 @@ void check_ple_io(flyx_seq* s) {
 // recover (rewind, restore, a whole snapshot's load): what a failed call left behind is dropped.  Rounds no one read
 // are waited for, so that an error of the device's that ended them is this call's error (sync_stream throws it, and
 // fail_exception tells a failed context), then dropped; the state is then unknown past the host's position
-// (state_unknown), which the caller recovers from.
-void check_idle(flyx_seq* s, bool recover = false) {
+// (state_unknown), which the caller recovers from.  The rings of checkpoints still to copy (flyx_seq::ckp_late) go to
+// host memory ahead of what the caller does with a checkpoint or a ring; keep_late: not here (checkpoint() and a
+// prefill pass, which leave them for later where the rings hold them).
+void check_idle(flyx_seq* s, bool recover = false, bool keep_late = false) {
   if (recover && !s->pending.empty() && !s->ple_stages.empty())
     sync_stream(s);  // the callback may not have reported its failure yet
   if (recover) drain_failed_ple(s, sync_stream);
@@ -488,10 +577,24 @@ void check_idle(flyx_seq* s, bool recover = false) {
   if (recover && s->hybrid_timing)
     for (int i = 0; i < kRing; ++i) s->hybrid_timing[i].pending = false;
   if (!s->pending.empty()) throw std::runtime_error("rounds still in flight");
+  if (!keep_late) late_flush(s);
   sync_stream(s);
   if (recover && s->m->offload) s->m->offload->reset_cold_driver(s);
   if (!recover) check_ple_io(s);
 }
+
+namespace {
+// The ring entry of a launch of the sequence's own, queued on its stream (a round alone, a prompt pass that chooses a
+// token, replay_head): its seq_no, the entry's event, its place among the entries to read.  Such a launch scored the
+// head's row 0 into the sequence's own logits, so its rows are read there again (read_logits): no longer in the lead
+// of the last round it ran with other sequences (launch_batch, which makes that round's entries itself).
+void own_entry(flyx_seq* s, char kind, int rows) {
+  ++s->seq_no;
+  s->shared_round = 0;
+  CK(cudaEventRecord(s->ev[s->seq_no % kRing], s->st));
+  s->pending.push_back({kind, rows});
+}
+}  // namespace
 
 int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const flyx_gen_params* sample) {
   if (!s) return no_sequence("prefill_ex");
@@ -517,7 +620,8 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
   if (in->n_embeds < 0 || in->n_embeds > n) return fail("prefill_ex: n_embeds out of range");
   if (in->n_embeds > 0 && (!in->embeds || !in->embed_rows)) return fail("prefill_ex: missing embeds or embed_rows");
   return guarded([&] {
-    check_idle(s);  // also guarantees the staging buffer is free
+    check_idle(s, false, /*keep_late=*/true);  // also guarantees the staging buffer is free
+    late_before(s, (long long)s->position + n);  // a checkpoint's rings this pass's rows would reach, ahead of it
     if (!flyx_room(s->position + n, s->max_ctx)) return fail("context is full");
     if (sample) set_gen(s, sample);
     // Borrow the model's prefill buffers (or this plan's temporary loan buffers) for this pass.
@@ -682,9 +786,7 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
     s->ring_hi = std::max(s->ring_hi, s->position);
     if (sample_last) {
       copy_ring(s, false);
-      ++s->seq_no;
-      CK(cudaEventRecord(s->ev[s->seq_no % kRing], s->st));
-      s->pending.push_back({'P', 0});
+      own_entry(s, 'P', 0);
     }
     s->update_write_hi();
     // A pass moves the position on and not the round: the rounds before it stay rollback sources, their recurrent
@@ -725,6 +827,9 @@ int request_boundary(flyx_seq* s, int32_t begin) {
     return guarded([&] { return s->m->offload->request_boundary(2, s->st) ? 0 : 1; });
   }
   if (!s->qsa_layers.empty()) guarded([&] { return s->qsa_collect(), 0; });  // the last request's reuse distances
+  // A request's end: its checkpoints' rings still to copy go to host memory now, the reply out and the host on its
+  // way to the next request (a copy that fails gives its checkpoint up: the request's end below goes on).
+  if (!begin) guarded([&] { return late_flush(s), 0; });
   return guarded([&] {
     if (begin && s->m->opt.bus_bill) {
       const auto* o = s->m->offload.get();
@@ -1625,14 +1730,15 @@ void flyx_seq::forget_hot() {
 
 // The highest floor of the rings of slots checkpointed on host (KvBuf::swa_ring, the MTP layer's too:
 // window_ring_floor).  One keeps its first `sink` positions for good and the others in turn (KvRef::slot_of), of those
-// the ring_hi - (ring - sink) latest.
+// the ring_hi - (ring - sink) latest, and since a restore or a snapshot's load the window before its position alone
+// (ring_from).
 int flyx_seq::rewind_floor() const {
   int64_t first = 0;
   for (size_t i = 0; i < kv.size(); ++i) {
     const flyx::cuda::KvBuf& b = kv[i];
     if (b.swa_ring) {
       const int64_t window = b.window > 0 ? b.window : m->states.kv[i].window;
-      first = std::max(first, flyx::cuda::window_ring_floor(ring_hi, b.ring, b.sink, window));
+      first = std::max({first, flyx::cuda::window_ring_floor(ring_hi, b.ring, b.sink, window), int64_t(ring_from)});
     } else if (b.qsa_ckp_rows() > 0) {
       const flyx::cuda::QsaCache& qc = b.qsa;
       first = std::max(first, flyx::cuda::window_ring_floor(ring_hi, qc.sink + qc.tail, qc.sink, qc.exact_window + 1));
@@ -2078,6 +2184,13 @@ static int validate_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
   if (!s) return no_sequence("launch");
   if (!p || !g || p->m != s->m) return fail("launch: missing inputs or plan belongs to another model");
   if (p->phase != FLYX_PHASE_ROUND) return fail("not a round plan");
+  // A round with other sequences that failed with work of it out (launch_batch), or rounds a failed call left unread:
+  // no round runs on what they left before a rewind, a restore or a snapshot load recovers the state.  (A round
+  // launched before the failed one is read names that failure here, where its read would.)
+  if (s->unread_dropped)
+    return fail("launch: a failed round left the sequence's state unknown" +
+                (s->failed_launch.empty() ? std::string() : " (" + s->failed_launch + ")") +
+                ": a rewind to zero, a restore or a snapshot load recovers it");
   const int rows = p->width + 1;
   // A wide round's strata attention goes 16 rows at a time as a chain's rows (shift_params): a tree's rows past 16
   // read every position exactly.
@@ -2120,6 +2233,8 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, boo
     const bool shared = s->uses_shared_prefill();
     std::unique_lock<std::mutex> prefill_lock(s->m->prefill_mu, std::defer_lock);
     if (shared) prefill_lock.lock();
+    // A checkpoint's rings this round's rows would reach (a tree's: the plan's most) go to host memory ahead of it.
+    late_before(s, round_write_end(s, std::max(p->width + 1, p->max_rows)));
     if (!s->qsa_layers.empty()) {
       s->qsa_round_dirty = true;
       if (s->m->qsa_stage_held.load(std::memory_order_acquire) > 0) {
@@ -2289,9 +2404,7 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, boo
       ++s->graph_stats.without_graph;
     }
     if (timed) timed->pending = true;  // the ring's own completion event ends this timing interval
-    ++s->seq_no;
-    CK(cudaEventRecord(s->ev[s->seq_no % kRing], s->st));
-    s->pending.push_back({'R', ps.rows});
+    own_entry(s, 'R', ps.rows);
     if (s->bus_bill) s->bus_bill->submitted(ps);
     if (p->resident_routes) s->m->offload->count_fully_resident(p->resident_routes * ps.rows);
     s->update_write_hi();
@@ -2306,8 +2419,6 @@ int launch(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
 }
 
 // ---- rounds of several sequences ---------------------------------------------------------------------
-namespace {
-
 // Two round plans that run the same nodes after their drafting, by the same implementations (accept takes each
 // plan's own width).
 bool same_target(const flyx_plan* a, const flyx_plan* b) {
@@ -2320,6 +2431,50 @@ bool same_target(const flyx_plan* a, const flyx_plan* b) {
       return false;
   }
   return true;
+}
+
+namespace {
+
+// Whether a round's rows run apart from what is launched on the sequences' own state (run_batch's parts): the plan's
+// target is the rows' nodes (rows_node: blocks, taps, the AttnRes bank's and the loop's) up to the head, then the
+// sequences' own nodes, and its blocks between the embedding and the head are relative attention and MoE blocks
+// that run fused, their launches on a sequence's state through the round's tables.
+bool rows_apart(const flyx_plan* p) {
+  bool head = false, own = false;
+  for (size_t k = target_start(p); k < p->nodes.size(); ++k) {
+    const flyx_node& n = p->nodes[k];
+    if (!rows_node(n)) {
+      own = true;
+      continue;
+    }
+    if (head || own) return false;  // (a node of the rows after the head, or after one of a sequence's own)
+    const Block* b = p->block[k];
+    if (n.kind != FLYX_NODE_RUN || !b) continue;
+    if (std::holds_alternative<HeadBlock>(*b)) head = true;
+    else if (std::holds_alternative<EmbedBlock>(*b)) continue;
+    else if (generic_impl(p->impl[k]) ||
+             !(std::holds_alternative<RelAttnBlock>(*b) || std::holds_alternative<MoeBlock>(*b)))
+      return false;
+  }
+  return head;
+}
+
+// The class of a round plan's target among the model's round plans: the plans whose rounds run the same nodes after
+// their drafting (same_target) share one number, which no later plan is given once they are freed.  0: a plan the
+// model keeps no count of.
+int target_class(flyx_bmodel* m, const flyx_plan* p) {
+  std::lock_guard<std::mutex> lock(m->graph_mu);
+  const auto it = m->round_graphs.find(p);
+  if (it == m->round_graphs.end()) return 0;
+  if (!it->second.target) {
+    for (const auto& [q, g] : m->round_graphs)
+      if (g.target && same_target(q, p)) {
+        it->second.target = g.target;
+        break;
+      }
+    if (!it->second.target) it->second.target = ++m->targets;
+  }
+  return it->second.target;
 }
 
 // A sequence's slice of the batch's rows, from row `first`; the scratch buffers (attention partials, the GEMM
@@ -2343,15 +2498,34 @@ RowView slice(const RowView& v, const flyx_bmodel* m, int first) {
   if (s.b.mx) s.b.mx += r * H;
   if (s.b.mhn) s.b.mhn += r * H;
   if (s.b.lora) s.b.lora += r * size_t(n.lora);
+  if (s.b.hc_wide) {  // a stack of hyper-connections: its wide residual, the mixes' norms and injections
+    const size_t W = size_t(n.hc_streams) * H;
+    s.b.hc_wide += r * W;
+    s.b.hc_norm += r * W;
+    s.b.hc_inject += r * size_t(n.hc_streams);
+  }
   s.logits += r * size_t(m->vocab);
   return s;
 }
 
+// batch_fault_for_test's point: the next round of several sequences that comes to it fails there, once, as a driver
+// call refused there would.
+std::atomic<int> g_batch_fault{kBatchFaultNone};
+void batch_fault(int point) {
+  int armed = point;
+  if (g_batch_fault.compare_exchange_strong(armed, kBatchFaultNone, std::memory_order_relaxed))
+    ck(cudaErrorLaunchOutOfResources, "launch_batch (batch_fault_for_test)");
+}
+
 }  // namespace
+
+void batch_fault_for_test(int point) { g_batch_fault.store(point, std::memory_order_relaxed); }
 
 int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens,
                  int32_t n) {
-  if (!plans || !seqs || !gens || n < 1 || n > FLYX_MAX_ROWS) return fail("launch_batch: invalid batch");
+  if (!plans || !seqs || !gens || n < 1) return fail("launch_batch: invalid batch");
+  // (the round's tables and its graphs' keys hold that many sequences; the engine plans no batch of more)
+  if (n > FLYX_MAX_ROWS) return fail("launch_batch: more than FLYX_MAX_ROWS sequences");
   for (int i = 0; i < n; ++i) {
     if (!seqs[i]) return no_sequence("launch_batch");
     if (!plans[i] || seqs[i]->m != plans[i]->m) return fail("launch_batch: invalid plan");
@@ -2369,11 +2543,13 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
       return fail("launch_batch: a sequence whose cold experts failed");
     return validate_round(plans[i], seqs[i], gens[i]);
   };
-  // Offloaded models submit on each sequence's stream so every round uses its host or copy dependencies, and
-  // run_batch's row-by-row blocks have no QSA indexer (nor its cache of a K/V in host memory), MoE or PLE: such
-  // models' rounds run one after the other, as do those of a block batch_takes refuses.
-  if (!m->batch || m->need.max_bank > 0 || m->need.hc_streams > 0 || m->dspark_block >= 0 || m->need.index_proj > 0 ||
-      m->need.index_group || m->need.moe_experts > 0 || m->need.ple_embed > 0 || !batch_takes(plans[0]))
+  // Offloaded models without batched rounds (no BatchRounds: streamed layers, cold experts) submit on each sequence's
+  // stream so every round uses its host or copy dependencies, and a serial batch model's rounds (serial_batch_model)
+  // run one after the other too; so do the rounds that share none on the model's stack (shares_round).
+  // (run_batch's own rows, in a model without a stack of relative-position attention or of hyper-connections:
+  // the rounds of a plan with a block they do not take run one after the other too, batch_takes.)
+  if (!m->batch || serial_batch_model(m) || !shares_round(plans, seqs, gens, n) ||
+      (m->need.max_bank == 0 && m->need.hc_streams == 0 && !batch_takes(plans[0])))
     return launch_serial_batch(
         n, validate, [&](int i) { return submit_round(plans[i], seqs[i], gens[i], false); },
         [&](int i) { seqs[i]->failed_launch = g_error; });
@@ -2385,7 +2561,10 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
       return fail("launch_batch: tree, adaptive, and relaxed rounds run alone");
     rows += plans[i]->width + 1;
   }
-  if (rows > FLYX_MAX_ROWS) return fail("launch_batch: more than FLYX_MAX_ROWS rows");
+  // (a stack of relative-position attention that shares the round: its SharedStack::shares held the rows to its
+  // tables')
+  if (rows > (m->batch->seq_dev ? m->batch->seq_rows : FLYX_MAX_ROWS))
+    return fail("launch_batch: more rows than a round of several sequences takes");
   // Canonicalize sequence order by pointer so equivalent batches share one cached graph regardless of caller order.
   int ord[FLYX_MAX_ROWS];
   for (int i = 0; i < n; ++i) ord[i] = i;
@@ -2397,7 +2576,14 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
     any_shared = any_shared || seqs[ord[i]]->uses_shared_prefill();
     any_qsa = any_qsa || !seqs[ord[i]]->qsa_layers.empty();
   }
-  return guarded([&] {
+  // Whether this round is out on the batch's stream: once its launches there begin (a first launch that is refused
+  // counts too: an error does not say how far the launches came; a graph of the whole round that is refused launched
+  // nothing and leaves it unset).  A failure before that refuses the batch: nothing of the round ran, and the caller
+  // launches its rounds one by one (what went out ahead of it writes no sequence's state: on the sequences' own
+  // streams their requests' parameters and their prefixes' copies, which a round of each alone sends again; on the
+  // batch's stream the round's tables, the model's).  From then on a failure is its sequences' own (below).
+  bool out = false;
+  const int rc = guarded([&] {
     // Lock order: the expert page lock, then prefill_mu before B.mu (make_graph_room acquires B.mu while launch() may
     // hold prefill_mu).
     auto reads = m->offload ? m->offload->expert_reads() : std::shared_lock<std::shared_mutex>();
@@ -2424,6 +2610,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
     bp.v.ld_feats = m->need.feats;
     bp.v.ld_ckv = m->need.ckv;
     bp.v.L = Launch{B.st, &lead->own.scratch, &m->opt.kernels, nullptr, &B.side};
+    bp.v.L.round_rows = true;  // a round's rows, as each sequence's own launch has them (rows_of)
     BatchKey key;
     key.n = n;
     bool prefill_claimed = false;
@@ -2445,6 +2632,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
       const int copy_epoch = s->copy_ring > 0 && strata == kStrataAll ? s->position / kCopyPrefixSpan : -1;
       copy_for(s, strata, seq_rows, copy_epoch < 0 ? 0 : copy_epoch * kCopyPrefixSpan, allow_shared,
                any_shared);  // on the sequence's stream, before the batch's waits
+      late_before(s, round_write_end(s, seq_rows));  // (a checkpoint's rings these rows would reach: ahead too)
       // The batch's stream after everything on the sequence's (its rounds in flight, the uploads above).
       CK(cudaEventRecord(s->ready_ev, s->st));
       CK(cudaStreamWaitEvent(B.st, s->ready_ev, 0));
@@ -2460,25 +2648,53 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
                          ((copy_epoch + 1) << 5)};
     }
     key.cert = bp.cert;
+    seq_tables(B, &bp);  // (a stack of relative-position attention: its sequences' tables, ahead of the round)
     ++B.launched;
     B.rows += rows;
     B.sequences += n;
+    // A stack whose rows' pass launches nothing of a sequence's own (its tables give every such kernel one launch
+    // for all the rows): that pass is a graph of its own, kept by the lead sequence (whose buffers hold the rows),
+    // the rows and the plans' target, whichever sequences the rows are; what is launched on the sequences' own
+    // state (their drafting and their rows' tokens before, their choice, accept, commit and context after) is
+    // launched around it.
+    // Kept for other sequences, it serves these where their caches pick the same kernels (BatchRounds::seq_kernels).
+    bool rows_only = B.rows_graphs && bp.seqs && !any_page_exact && rows_apart(plans[ord[0]]);
+    for (const signed char kernels : B.seq_kernels) rows_only = rows_only && kernels >= 0;
+    const int target = rows_only ? target_class(m, plans[ord[0]]) : 0;
+    rows_only = target > 0;
+    const int holders = rows_only ? 1 : n;  // the sequences in whose rooms the graph is held
+    if (rows_only) {
+      key = BatchKey{};
+      key.n = 1;
+      key.cert = bp.cert;
+      key.seqs[0] = {uintptr_t(lead), uintptr_t(target), rows | kRowsGraph};
+    }
     auto record = [&] {
+      if (rows_only) return run_batch(bp, kBatchRows);
       run_batch(bp);
       for (int i = 0; i < n; ++i) copy_ring(seqs[ord[i]], B.st);
     };
+    if (rows_only) {
+      out = true;  // (each sequence's drafting and its rows' tokens, ahead of the rows)
+      run_batch(bp, kBatchBefore);
+    }
     auto it = any_page_exact ? B.graphs.end() : B.graphs.find(key);
+    if (rows_only && it != B.graphs.end() && it->second.kernels != B.seq_kernels) {  // other kernels than these rows'
+      bool synced = false;
+      drop_batch_graph(B, it, &synced);
+      it = B.graphs.end();
+    }
     if (it == B.graphs.end() && !any_page_exact && B.graphs_ok && m->allows_graphs()) {
       // Only capture once a batch key repeats enough to amortize graph instantiation cost.
       if (B.hits.size() >= BatchRounds::kMaxHitEntries && B.hits.find(key) == B.hits.end()) B.hits.clear();
       const uint32_t seen = ++B.hits[key];
-      if (seen >= BatchRounds::kGraphWarmHits) {
+      if (seen >= (rows_only ? BatchRounds::kRowsGraphWarmHits : BatchRounds::kGraphWarmHits)) {
         B.hits.erase(key);
         ++B.captured;
         Captured c;
         cudaGraphExec_t exec = nullptr;
         std::vector<flyx_seq*> members;
-        for (int i = 0; i < n; ++i) members.push_back(seqs[ord[i]]);
+        for (int i = 0; i < holders; ++i) members.push_back(seqs[ord[i]]);
         // DV's canvas passes inline in every member's rounds from now on (as launch does for one sequence): where a
         // conditional one was refused or its body not given, before the batches give up their graphs.
         auto inline_canvas = [&] {
@@ -2487,6 +2703,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
             if (q->dv.body && q->dv.skip_noop) q->dv.skip_noop = false, any = true;
           return any;
         };
+        bp.rows_graph = rows_only;  // (the capture of the rows alone refuses a sequence's own launch: own_launch)
         bool ok = capture_graph(B.st, record, &c.graph);
         GraphSize size = ok ? graph_size(c.graph, m->graph_prices) : GraphSize{};
         if ((!ok || size.bodies_unknown) && inline_canvas()) {
@@ -2495,10 +2712,16 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
           ok = capture_graph(B.st, record, &c.graph);
           size = ok ? graph_size(c.graph, m->graph_prices) : GraphSize{};
         }
+        bp.rows_graph = false;
+        // A pass of the rows that came to a sequence's own launch after all (a layer that is not fused, a kernel
+        // without a launch for all rows) made no graph, and is not captured again: the model's rounds keep their
+        // whole graphs.
+        const bool keeps = !(rows_only && bp.own_refused);
+        if (!keeps) B.rows_graphs = false;
         // A share of what it takes in each sequence's room for graphs; no room: this batch without
-        // (it comes kGraphWarmHits times more before the next capture).
-        const size_t share = (size.bytes + size_t(n) - 1) / size_t(n);
-        const bool room = ok && make_batch_room(B, members.data(), n, share);
+        // (it comes its warm hits more before the next capture).
+        const size_t share = (size.bytes + size_t(holders) - 1) / size_t(holders);
+        const bool room = ok && keeps && make_batch_room(B, members.data(), holders, share);
         if (room && B.graphs.size() >= BatchRounds::kMaxGraphs) {  // before the new one is made: nothing to leak
           auto victim = B.graphs.begin();
           for (auto g = B.graphs.begin(); g != B.graphs.end(); ++g)
@@ -2508,43 +2731,87 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
         }
         if (room && instantiate(c, &exec)) {
           it = B.graphs.emplace(key, BatchRounds::CachedGraph{exec, uint64_t(B.launched), share}).first;
+          it->second.by_sequence = bp.by_sequence;
+          it->second.drafted = bp.drafted;
+          if (rows_only) it->second.kernels = B.seq_kernels;
           for (flyx_seq* s : members) {
             s->graph_held += share;
             note_graph(s, size);
           }
-          say_graph(m, "batch round", rows, int(key.cert), size);
-        } else if ((!ok || room) && !inline_canvas()) {  // refused (no room: this batch without); a conditional
-          B.graphs_ok = false;                              // canvas pass: the next capture with it inline
+          say_graph(m, rows_only ? "batch rows" : "batch round", rows, int(key.cert), size);
+        } else if (keeps && (!ok || room) && !inline_canvas()) {  // refused (no room: this batch without); a
+          B.graphs_ok = false;                                     // conditional canvas pass: the next capture inline
           if (m->verbose) std::fprintf(stderr, "flyx-cuda: batch graph capture failed, running batches eagerly\n");
         }
       }
     }
     if (it != B.graphs.end()) {
       it->second.used = uint64_t(B.launched);
-      for (int i = 0; i < n; ++i) it->second.ran[i] = seqs[ord[i]]->seq_no + 1;  // the seq_no this launch takes
-      CK(cudaGraphLaunch(it->second.exec, B.st));
+      for (int i = 0; i < holders; ++i) it->second.ran[i] = seqs[ord[i]]->seq_no + 1;  // the seq_no this launch takes
+      batch_fault(kBatchFaultRows);
+      CK(cudaGraphLaunch(it->second.exec, B.st));  // (refused, it launched nothing)
     } else {
+      out = true;  // (kernel by kernel: out once its launches begin, whichever of them fails)
+      batch_fault(kBatchFaultRows);
       record();
     }
+    out = true;
+    if (rows_only) {
+      run_batch(bp, kBatchAfter);
+      batch_fault(kBatchFaultOwn);
+      for (int i = 0; i < n; ++i) copy_ring(seqs[ord[i]], B.st);
+    }
+    if (it != B.graphs.end()) ++B.graphed;
+    if (it != B.graphs.end() ? it->second.by_sequence : bp.by_sequence) ++B.by_sequence;
+    // (the round's drafting: this launch ran it, but for a graph of the whole round, which holds its capture's)
+    const DraftGroups& drafted = it != B.graphs.end() && !rows_only ? it->second.drafted : bp.drafted;
+    B.draft_seqs += drafted.seqs;
+    B.draft_groups += drafted.groups;
+    B.draft_side += drafted.side;
     for (int i = 0; i < n; ++i) {
       auto& stats = seqs[i]->graph_stats;
       ++(it != B.graphs.end() ? stats.from_graph : stats.without_graph);
     }
+    // The round's events, every driver call of them ahead of the sequences' accounts of the round: a round is each
+    // sequence's to read, or (a failure up to the last of these calls) no sequence's.
+    batch_fault(kBatchFaultDone);
     CK(cudaEventRecord(B.done, B.st));
     for (int i = 0; i < n; ++i) {
       flyx_seq* s = seqs[ord[i]];
-      ++s->seq_no;
-      CK(cudaEventRecord(s->ev[s->seq_no % kRing], B.st));
-      const auto& phase = bp.seq[size_t(i)];
-      s->pending.push_back({'R', phase.rows});
-      if (s->bus_bill) s->bus_bill->submitted(phase);
-      if (phase.p->resident_routes) m->offload->count_fully_resident(phase.p->resident_routes * phase.rows);
-      s->update_write_hi();
+      CK(cudaEventRecord(s->ev[(s->seq_no + 1) % kRing], B.st));  // (the entry's, at the seq_no it takes below)
       CK(cudaStreamWaitEvent(s->st, B.done, 0));  // what the sequence does next, after this round
     }
     CK(cudaGetLastError());
+    // No driver call and no launch from here: the accounts are the host's alone (the entry's place among those to
+    // read, which may allocate, comes first for each sequence).
+    for (int i = 0; i < n; ++i) {
+      flyx_seq* s = seqs[ord[i]];
+      const auto& phase = bp.seq[size_t(i)];
+      s->pending.push_back({'R', phase.rows});
+      ++s->seq_no;
+      s->shared_round = B.launched;  // (its head's rows: among the round's, in the lead's logits)
+      s->shared_first = bp.first[size_t(i)];
+      s->shared_rows = phase.rows;
+      if (s->bus_bill) s->bus_bill->submitted(phase);
+      if (phase.p->resident_routes) m->offload->count_fully_resident(phase.p->resident_routes * phase.rows);
+      s->update_write_hi();
+    }
+    B.last_lead = lead;
+    B.last_lead_no = lead->seq_no;
     return 0;
   });
+  if (rc == 0 || !out) return rc;
+  // The round failed with work of it out on the batch's stream: some of its sequences may have committed it on the
+  // device, and none has it in its accounts.  A batch refused now would be launched again sequence by sequence on
+  // top of that, so the failure is each sequence's own, as a serial batch's member's is (launch_serial_batch): its
+  // read reports it after its rounds before, and its state is unknown past its position until a rewind, a restore
+  // or a snapshot load recovers it (validate_round refuses its rounds till then).  Nothing of the round still runs
+  // when a sequence recovers: fail_exception waited for the device, or found it lost.
+  for (int i = 0; i < n; ++i) {
+    seqs[i]->failed_launch = g_error;
+    seqs[i]->unread_dropped = true;
+  }
+  return 0;
 }
 
 int read_result(flyx_seq* s, flyx_round_result* out) {
@@ -2602,16 +2869,36 @@ int read_result(flyx_seq* s, flyx_round_result* out) {
   });
 }
 
-// Row `row` of the last round's head (bench/quality/kld.cpp): the certified head scores only the rows it must.
+// Row `row` of the last round's head (bench/quality/kld.cpp): the certified head scores only the rows it must.  A
+// round the sequence ran with others (launch_batch) scored every sequence's rows into its lead's logits: the
+// sequence's rows are read from there, for as long as they are that round's (no later round of several sequences,
+// none of the lead's own); after that, and for a row beyond the sequence's, an error.  A launch of the sequence's
+// own since that round scored its head into its own logits (own_entry), which are read as after any such launch.
+// A sequence whose state a failed round left unknown (unread_dropped) reads no row before a rewind, a restore or a
+// snapshot load recovers it: its buffers, or its last round's lead's, may hold rows of the round that is in no
+// sequence's accounts.
 int read_logits(flyx_seq* s, int32_t row, float* out) {
   if (!s) return no_sequence("logits");
+  if (s->unread_dropped)
+    return fail("logits: a failed round left the sequence's state unknown: a rewind to zero, a restore or a snapshot "
+                "load recovers it");
   if (row < 0 || row >= FLYX_MAX_ROWS) return fail("logits: row out of range");
   if (s->m->has_certified_head)
     return fail("logits: the certified head scores only the rows it must (backend option head_cert=0)");
   return guarded([&] {
     sync_stream(s);
     check_ple_io(s);
-    CK(cudaMemcpy(out, s->logits + size_t(row) * s->m->vocab, sizeof(float) * size_t(s->m->vocab),
+    const float* rows = s->logits;
+    std::unique_lock<std::mutex> lock;
+    if (s->shared_round) {
+      BatchRounds& B = *s->m->batch;
+      lock = std::unique_lock<std::mutex>(B.mu);
+      if (row >= s->shared_rows) return fail("logits: a row beyond the sequence's rows of its last round");
+      if (B.launched != s->shared_round || !B.last_lead || B.last_lead->seq_no != B.last_lead_no)
+        return fail("logits: a later round took the rows of the round the sequence ran with other sequences");
+      rows = B.last_lead->logits + size_t(s->shared_first) * s->m->vocab;
+    }
+    CK(cudaMemcpy(out, rows + size_t(row) * s->m->vocab, sizeof(float) * size_t(s->m->vocab),
                   cudaMemcpyDeviceToHost));
     return 0;
   });
@@ -2738,7 +3025,8 @@ int checkpoint(flyx_seq* s, int32_t c) {
   if (!s) return no_sequence("checkpoint");
   if (c < 0 || c >= FLYX_CHECKPOINTS) return fail("bad checkpoint slot");
   return guarded([&] {
-    check_idle(s);
+    check_idle(s, false, /*keep_late=*/true);
+    s->ckp_late[c] = {};  // the slot's last checkpoint, its rings copied or not, gives way to this one
     ensure_checkpoint_slot(s, c);
     const bool snap = s->snap_pos >= 0;
     const int pos = snap ? s->snap_pos : s->position;
@@ -2759,7 +3047,11 @@ int checkpoint(flyx_seq* s, int32_t c) {
         s->qsa_join();
       }
     }
-    copy_checkpoint_state(s, c, sl, pos, true, snap);
+    // The recurrent state now; the rings' sinks and windows later where the rings hold them meanwhile (late_*), which
+    // a pass that went on past the position (snap) no longer promises.
+    const bool late = !snap && s->ckp_room > 0;
+    copy_checkpoint_state(s, c, sl, pos, true, snap, late ? CkpPart::now : CkpPart::all);
+    if (late) s->ckp_late[c] = {true, pos};
     s->dring.keep(c, pos);
     s->ckp[c].valid = true;
     s->ckp[c].has_head = !snap && s->head_pos == pos && pos > 0 && s->head_h && s->head_ckp[c];
@@ -2804,9 +3096,9 @@ int restore(flyx_seq* s, int32_t c, int32_t anchor) {
     s->rope_delta = s->ckp[c].rope_delta;
     s->prev_pos3d_at = -1;
     s->head_pos = s->ckp[c].has_head ? s->ckp[c].pos : -1;
-    // The rings as the checkpoint saved them, at most a pass past its position (which their headroom covers); the
-    // rounds rewinds go back to are those after it.
-    s->ring_hi = s->ckp[c].pos;
+    // The rings hold the checkpoint's window and sink again (window_ring_keep), which is all the rows from its position
+    // on read of them; the rounds rewinds go back to are those after it.
+    s->ring_hi = s->ring_from = s->ckp[c].pos;
     set_params(s, s->ckp[c].pos, anchor, s->round);
     s->dring.restored(c);
     s->reload_page_ring(s->position);
@@ -2822,8 +3114,10 @@ int restore(flyx_seq* s, int32_t c, int32_t anchor) {
 
 // ---- snapshots: a checkpoint in host memory ---------------------------------------------------------
 // A header, then per K/V cache of the state table and per stacked layer the positions [begin, pos) of k and v (and of
-// their FP8 scales), then per gated delta net the checkpoint's state and convolution window, then the hidden ring's
-// row before pos, and (when kSnapshotHasHead is set) the post-norm pre-head hidden vector at pos.
+// their FP8 scales; of a cache kept as a ring of slots whose checkpoints copy it, KvBuf::swa_ring, the sink's
+// positions and the window before pos, window_ring_keep, whatever `begin`), then per gated delta net the checkpoint's
+// state and convolution window, then the hidden ring's row before pos, and (when kSnapshotHasHead is set) the
+// post-norm pre-head hidden vector at pos.
 // The header names the layout (the state table's dimensions and formats); loading checks it.
 namespace {
 
@@ -2849,7 +3143,12 @@ uint64_t layout_hash(const flyx_seq* s, int pos) {
     mix(k.fp8);
     const KvBuf& b = s->kv[i];
     if (k.window) mix(uint64_t(k.window) << 32 | 79);
-    if (b.ring) mix(uint64_t(b.ring) << 32 | 75);  // a ring of slots: saved as its slots are
+    if (b.swa_ring) {  // a ring whose window and sink are saved by position: any ring of that window and sink loads it
+      mix(uint64_t(ring_window(b, k)) << 32 | 80);
+      mix(uint64_t(b.sink) << 32 | 81);
+    } else if (b.ring) {
+      mix(uint64_t(b.ring) << 32 | 75);  // a drafter's context ring: saved as its slots are
+    }
     if (k.sparse) {
       // Legacy emulated stores shared the untagged exact payload. Tag exact QSA as well so it cannot load them.
       const int store = b.qsa_host() ? b.qsa.host_store : 0;
@@ -2912,6 +3211,8 @@ uint64_t snapshot_size(const flyx_seq* s, int begin, int pos, int flags) {
       const int win_lo = std::max(qc.sink, pos - qc.exact_window);
       const uint64_t win_n = pos > win_lo ? uint64_t(pos - win_lo) : 0;
       n += sink_n * exact_per_pos + host_n * host_per_pos + win_n * exact_per_pos;
+    } else if (b.swa_ring) {
+      n += 2 * uint64_t(window_ring_keep(pos, b.sink, ring_window(b, k)).rows()) * per_pos;
     } else {
       n += 2 * uint64_t(k.layers) * uint64_t(b.ring ? std::min(pos, b.ring) : pos - begin) * per_pos;
     }
@@ -2956,7 +3257,8 @@ void snapshot_parts(flyx_seq* s, int c, int begin, int pos, int flags, HostCurso
   for (size_t i = 0; i < s->kv.size(); ++i) {
     const KvSpec& k = s->m->states.kv[i];
     const KvBuf& b = s->kv[i];
-    // A ring as its slots are: position p in slot p % ring, the last ring positions there.
+    // A drafter's context ring (no checkpoint copies it) as its slots are: position p in slot p % ring, the last ring
+    // positions there.
     const int first = b.ring ? 0 : begin, end = b.ring ? std::min(pos, b.ring) : pos;
     const int slots = b.ring ? b.ring : s->cap;
     const size_t elem = k.fp8 ? 1 : sizeof(kv16), width = size_t(k.nkv) * k.hd;
@@ -3042,14 +3344,32 @@ void snapshot_parts(flyx_seq* s, int c, int begin, int pos, int flags, HostCurso
       }
       continue;
     }
-    if (b.swa_ring && save) {
-      const size_t bytes = size_t(end - first) * width * elem;
-      copy(b.ckp_k[c], bytes);
-      copy(b.ckp_v[c], bytes);
-      if (k.fp8) {
-        const size_t sbytes = size_t(end - first) * k.nkv * sizeof(float);
-        copy(b.ckp_ks[c], sbytes);
-        copy(b.ckp_vs[c], sbytes);
+    if (b.swa_ring) {
+      // A ring's sink and the window before pos, by position (window_ring_keep): saved from the checkpoint's copy,
+      // which holds them in that order; loaded to the slots this session's ring keeps those positions in.
+      const WindowKeep keep = window_ring_keep(pos, b.sink, ring_window(b, k));
+      const size_t row = width * elem, scales = size_t(k.nkv) * sizeof(float);
+      if (save) {
+        copy(b.ckp_k[c], size_t(keep.rows()) * row);
+        copy(b.ckp_v[c], size_t(keep.rows()) * row);
+        if (k.fp8) {
+          copy(b.ckp_ks[c], size_t(keep.rows()) * scales);
+          copy(b.ckp_vs[c], size_t(keep.rows()) * scales);
+        }
+      } else {
+        const RingRuns runs = window_ring_runs(keep.lo, keep.n, b.ring, b.sink);
+        auto load = [&](void* dev, size_t unit) {
+          auto* at = static_cast<uint8_t*>(dev);
+          if (keep.sink_n > 0) copy(at, size_t(keep.sink_n) * unit);
+          for (int j = 0; j < 2; ++j)
+            if (runs.n[j] > 0) copy(at + size_t(runs.slot[j]) * unit, size_t(runs.n[j]) * unit);
+        };
+        load(b.k, row);
+        load(b.v, row);
+        if (k.fp8) {
+          load(b.ks, scales);
+          load(b.vs, scales);
+        }
       }
     } else {
       for (int l = 0; l < k.layers; ++l) {
@@ -3141,7 +3461,7 @@ int snapshot_bytes(flyx_seq* s, int32_t c, int32_t begin, uint64_t* out) {
   if (!s) return no_sequence("snapshot_bytes");
   if (c < 0 || c >= FLYX_CHECKPOINTS || !s->ckp[c].valid) return fail("no checkpoint in that slot");
   if (begin < 0 || begin > s->ckp[c].pos) return fail("snapshot starts outside the checkpoint");
-  // A ring is saved as its slots are now: the checkpoint's window must still be there.
+  // A drafter's context ring is saved as its slots are now: the checkpoint's window must still be there.
   if (!s->dring.kept(c)) return fail("snapshot: the drafter's window of that checkpoint is no longer in its ring");
   const int flags = s->ckp[c].has_head ? kSnapshotHasHead : 0;
   *out = snapshot_size(s, begin, s->ckp[c].pos, flags);
@@ -3202,7 +3522,7 @@ int snapshot_load(flyx_seq* s, const flyx_host_pieces* src, uint64_t bytes, int3
     s->rope_delta = h.rope_delta;
     s->prev_pos3d_at = -1;
     s->head_pos = (h.flags & kSnapshotHasHead) && h.pos > 0 ? h.pos : -1;
-    s->ring_hi = h.pos;  // as restore: the rings the snapshot's checkpoint saved
+    s->ring_hi = s->ring_from = h.pos;  // as restore: the rings hold the snapshot's window and sink
     set_params(s, h.pos, anchor, s->round);
     s->dring.loaded(h.pos);
     sync_stream(s);  // the bytes are the caller's
@@ -3246,9 +3566,7 @@ int replay_head(flyx_plan* p, flyx_seq* s, const flyx_gen_params* sample) {
                 nullptr);
     prefill_done(s->P, 0, rv.b.choice, 1, s->ring_dev, s->G, s->reply, s->st);
     copy_ring(s, false);
-    ++s->seq_no;
-    CK(cudaEventRecord(s->ev[s->seq_no % kRing], s->st));
-    s->pending.push_back({'P', 0});
+    own_entry(s, 'P', 0);
     s->update_write_hi();
     CK(cudaGetLastError());
     return 0;

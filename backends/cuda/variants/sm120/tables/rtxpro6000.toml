@@ -19,6 +19,193 @@ inherit = "rtx5090"
 # 428.3 from the page's start; at 7 drafts 412.5 and 412.5.  The L40S, H100 and A100 ran these shapes as fast or
 # faster from the page's start as from 2 to 96 KiB on (their tables say none).
 nvfp4_planes_kib = 192
+# The experts a round asks L2 for ahead of a sparse MoE (regions/layers.cpp: rel_attn_layer), measured on
+# Inkling-2-Mini NVFP4 (ggml-org's GGUF) with its DSpark drafter, 2026-12-04, driver 620.70.06: `FLYX_ADAPTIVE=0 flyx
+# bench MODEL --backend cuda --no-vision --ctx max --prompts bench/prompts/inkling2_think8.jsonl -n 256 --temperature
+# 0 --cycle K --backend-opt OPTION=N`, the settings taking turns in every repetition, in reverse order in every other
+# one; ms a round, the median, and a setting against another run by run; the same answers in every run.
+# One-row rounds (--cycle 0), six repetitions, guess_k 3 / 4 / 5 / 6: 4.739 / 4.689 / 4.664 / 4.693 (5.005 with
+# guess=0): 5 is 0.22 to 0.97% under 4 and 0.23 to 1.16% under 6 in every repetition.  The same requests held until
+# the output projection is done (expert_prefetch=1 with prefetch=5 and prefetch_k=4 or 5): 4.708 with 4 experts (0.06
+# to 0.78% over 4 as the attention ends), 4.675 with 5 (-0.17 to +0.73% of 5).
+# Rounds of 2 / 4 / 8 rows (--cycle 1 / 3 / 5), four repetitions, keep the options' own, every top_k expert's gate|up
+# planes (prefetch_k 8, prefetch=3): 6.084 / 7.734 / 10.202, against 6.065 / 7.750 / 10.197 with 6 experts (0 to 0.41%
+# under at 2 rows, 0 to 0.24% over at 4, within 0.11% at 8: no count for them here), 6.094 / 7.771 / 10.211 with the
+# codes alone (prefetch=1: -0.13 to +0.95%), 6.163 / 7.855 / 10.349 with all four planes (prefetch=15: 1.0 to 1.8%
+# over) and 6.437 / 8.108 / 10.472 with expert_prefetch=0 (2.6 to 6.5% over).
+guess_experts = 5
+# The blocks a launch's weights are asked of L2 from ahead of it (blocks_ahead; regions/layers.cpp: rel_attn_layer asks
+# for a relative attention block's input projections as the block starts, while the sublayer boundary's kernel, the
+# loop controllers and the norms leave the bus idle).  A block's requests reach L2 one after another, about 0.13 TB/s
+# from one SM (128 pieces of 16 KB in 16 us), and the bus brings 1.53 TB/s: 8 blocks ask at two thirds of its rate,
+# and the launch that reads the weights brings the rest itself.  Measured on Inkling-2-Mini NVFP4 (ggml-org's GGUF:
+# 21 MB of Q8_0 projections a block) with its DSpark drafter, 2026-12-04, driver 620.70.06, CUDA 13.0:
+# `FLYX_ADAPTIVE=0 flyx bench MODEL --ctx max --prompts SET -n 256 --temperature 0 --cycle K --backend-opt
+# ahead_blocks=N` (SET: the first two prompts of bench/prompts/chat_short.jsonl and of each of the five sets
+# bench/prompts/eval_sets.py writes, as token ids with thinking on; K = 0, 1, 3 and 5: rounds of 1, 2, 4 and 8 rows;
+# the counts in turns, three times, the same answers), ms a round, the mean of the three.  N = 0 / 6 / 8 / 11, rounds
+# of 1 row: 4.561 / 4.352 / 4.286 / 4.328; 2 rows: 5.908 / 5.750 / 5.675 / 5.735; 4 rows: 7.428 / 7.257 / 7.222 /
+# 7.265; 8 rows: 9.676 / 9.364 / 9.349 / 9.435.
+ahead_blocks = 8
+# The rows from which a staged expert dp4a GEMM takes whole experts as its tasks (kernels/moe.cu: moe_expert_tasks), and
+# the pairs from which such a task takes a second task slot where the grid has one without a task (moe_expert_spread).
+# Measured on Inkling-2-Mini NVFP4 (ggml-org's GGUF: NVFP4 experts in its MoE layers 0 to 19, Q8_0 ones in 20 to 23),
+# 2026-12-04, driver 620.70.06, CUDA 13.0.  The routes of its decode rows, ROUTES: `flyx serve MODEL --no-spec
+# --sessions 1 --gpu-experts 71 --backend-opt expert_path=mapped --backend-opt expert_profile=DIR` and
+# `bench/microbench/round_routes.py --profile DIR --depths 64,128,256,384 --windows 1,2,3,4,5,6,8,16,32,48` over the six
+# prompt sets of docs/benchmarks.md section 3 (8 prompts of each).  `cuda_bench roundexp ROUTES n=N w=W [layers=q8]
+# [mix=2] expert=0,2 spread=0,2`: the expert GEMMs of a round of N sessions x W rows as the round launches them (the
+# fused layer's pair up to 16 rows, the generic layer's above), us a visit from the grouping to the weighted sum, each
+# number the median of three passes over all the rows: the dp4a tile's tasks / whole experts in a slot each / with a
+# second slot from 2 pairs.  NVFP4 planes in 8 bits: 1 x 2 rows 54.0 / 53.4 / 53.4, 1 x 3 69.3 / 67.4 / 66.7, 1 x 4 83.3
+# / 81.0 / 79.5, 1 x 8 123.0 / 121.0 / 115.8, 4 x 2 131.5 / 130.1 / 125.9, 4 x 3 166.8 / 164.6 / 157.1, 1 x 16 191.8 /
+# 185.6 / 173.1, 4 x 4 198.3 / 193.5 / 183.3, 8 x 2 200.5 / 196.5 / 185.9; more than 16 rows: 4 x 6 234.9 / 237.4 /
+# 222.6, 8 x 3 235.4 / 239.1 / 223.9, 1 x 32 258.7 / 246.8 / 231.1, 4 x 8 269.6 / 258.7 / 244.9, 8 x 4 273.7 / 262.8 /
+# 249.7, 8 x 5 310.3 / 291.1 / 278.8, 1 x 48 344.2 / 307.5 / 293.8, 8 x 6 352.7 / 318.9 / 309.7; the sessions of a visit
+# at different depths (mix=2): 4 x 3 172.1 / 170.8 / 164.1, 4 x 4 203.3 / 199.9 / 190.3, 8 x 2 201.8 / 198.3 / 188.2, 8
+# x 3 235.5 / 236.4 / 225.0, 8 x 4 274.2 / 264.1 / 251.8, 8 x 5 311.6 / 292.6 / 281.2, 8 x 6 354.4 / 320.0 / 312.1.
+# Q8_0 (the first number from 32 rows: the 16-row tensor-core tasks a dense round takes there, k_moe_blocks_q8_mma): 4 x
+# 3 258.9 / 257.9 / 256.1, 4 x 4 311.6 / 307.1 / 303.4, 8 x 2 329.4 / 326.7 / 323.2, 8 x 3 395.7 / 389.9 / 383.6, 1 x 32
+# 529.3 / 380.5 / 377.6, 8 x 4 637.2 / 445.8 / 441.6, 8 x 6 730.2 / 533.5 / 530.6; whole experts give its four visits of
+# a round 1.1 to 2.6% up to 16 rows and a second slot 0.5 to 1.6% past them: from 17 rows, one slot.  A round of 2 rows
+# gains 1.0 to 1.2% in the passes (`flyx bench` in fixed rounds of 2 rows: 291.5 tok/s on the tile, 294.5 on whole
+# experts), one of 3 rows 3.7 to 3.8%: the rule starts at 2 rows.  Verified end to end, the same replies with the rules
+# and without (`--backend-opt moe_expert_tasks=0`): `flyx serve MODEL --ctx 140000 --no-lookup --width W` with its
+# DSpark drafter, the six sets' 174 prompts (thinking on, 512 new tokens) N at a time, twice over, tok/s of all requests
+# together without / with the rules (NVFP4's from 3 rows in these runs).  N = 8, W = 1 (rounds of up to 16 rows): 815.9
+# / 843.6 greedy and 769.4 / 793.8 at temperature 1; N = 4, W = 2 (up to 12 rows): 629.1 / 646.7 greedy and 593.1 /
+# 609.1 at temperature 1; N = 4, W = 3 (up to 16 rows): 636.6 / 664.7 greedy and 594.8 / 620.0 at temperature 1.
+moe_expert_tasks = { NVFP4 = 2, Q8_0 = 17 }
+moe_expert_spread = { NVFP4 = 2 }
+# A wide round's rows (17 to 64: one session's given rows, or several sessions' together) on Inkling-2-Mini NVFP4's
+# Q8_0 projections, 2026-12-04, driver 620.70.06, CUDA 13.0, us.  The GEMMs on packed weights with 8-bit inputs, 32
+# rows a launch and then the rest against 16 rows a launch (`cuda_bench group Q8_0 2304 6528:0,24:0,1024:1,1024:2
+# ROWS`, `cuda_bench round Q8_0 SHAPE ROWS`): the attention's group at 24 / 32 / 48 rows 27.7 / 29.2 / 45.2 against
+# 33.5 / 36.0 / 52.2; 6528x2304 18.1 / 18.5 / 31.5 against 27.6 / 29.3 / 43.0; the head 201024x2304 440 / 446 / 845
+# against 813 / 790 / 1,188; other types at 32 rows of 12288x5120: Q4_K 37.0 against 58.2, IQ4_XS 36.4 against 61.4,
+# Q6_K 45.6 against 80.9, IQ3_XXS 33.5 against 55.8.  A table's own rows, which no table inherits: the Workstation
+# Edition's says none.
+blocks_round_wide = 32
+# The relative attention's blocks a row and KV head in a wide round: as many as three waves of the 376 blocks that
+# run at once hold, 4 at least (5 at 24 rows, 4 from 30 rows on), and no block of the grid beyond them.  `cuda_bench
+# relround POSITION 12 100 L1C4,L1C5,L1C8 all KV 8` (8 sequences) against the same with `FLYX_BENCH_TUNING=rtxpro6000ws`
+# (this table without the two keys: the rule of a round of 16 rows), us a visit of a sliding-window layer / of a
+# global layer, 2026-12-04, driver 620.70.06, CUDA 13.0.  Binary16 K/V, position 500: 24 rows 38.5 / 39.7 against
+# 39.4 / 42.5, 32 rows 46.5 / 48.1 against 51.0 / 55.4, 40 rows 54.7 / 58.4 against 62.4 / 67.0, 48 rows 68.8 / 73.9
+# against 75.3 / 79.4; position 2000 (1,024 / 2,001 keys): 24 rows 60.1 / 95.9 against 59.9 / 95.9, 32 rows 73.5 /
+# 116.4 against 76.3 / 116.3, 40 rows 88.6 / 147.3 against 94.2 / 147.4, 48 rows 113.4 / 180.5 against 127.9 / 205.9;
+# positions 8000 and 37000: within 0.5% at 24 rows, 4 to 11% faster on a sliding-window layer from 32 rows, a global
+# layer within 1% up to 40 rows and 1 to 4% faster at 48 (the far key tiles' kernel takes most of those keys).  FP8
+# K/V, position 500: 24 rows 38.8 / 43.5 against 41.4 / 46.3, 32 rows 47.0 / 53.1 against 53.9 / 60.1, 48 rows 72.4 /
+# 80.2 against 80.3 / 88.0.  At 32 rows 5 blocks give 46.8 / 50.6 and 8 give 47.8 / 51.7 (position 500, binary16); at
+# 24 rows 4 give 42.4 / 43.1.  A table's own values, which no table inherits: the Workstation Edition's says none.
+rel_round_wide_waves = 3
+rel_round_wide_least = 4
+# The outputs a block of loop_control's gate kernel takes (kernels/inkling2.cu: loop_gate_outs), by a launch's rows
+# times its controllers: two from 6, four from 18.  Every block reads its rows of the residual and of the loop
+# message, so a launch's time goes with its blocks, and a block's with the weights it asks for.  `cuda_bench loopctl
+# 1,2,3,4,6,8,12,16,24,32,48` (Inkling-2-Mini's shape, bf16 values: the gate and the apply of a visit as a round's
+# graph launches them, programmatic dependents of a kernel that writes their rows, 200 MB read between two visits),
+# 2026-12-04, driver 620.70.06, us a visit with 1 / 2 / 4 outputs a block (a second run within 0.05 us from 8 rows
+# and 0.4 us below, the same order).  An attention block's three controllers on 1 row 4.0 / 4.0 / 4.4, 2 rows 5.0 /
+# 4.6 / 4.9, 3 rows 6.1 / 5.9 / 6.3, 4 rows 6.8 / 6.2 / 6.5, 6 rows 8.0 / 7.5 / 6.9, 8 rows 9.0 / 7.5 / 7.0, 12 rows
+# 13.9 / 10.1 / 9.5, 16 rows 16.9 / 13.5 / 11.4, 32 rows 29.1 / 23.5 / 20.0, 48 rows 39.8 / 31.8 / 27.3.  A MoE block's
+# one controller on 4 rows 4.9 / 5.1 / 5.6, 6 rows 5.6 / 5.7 / 5.6, 8 rows 5.8 / 5.6 / 5.8, 12 rows 7.1 / 6.4 / 6.5,
+# 16 rows 7.6 / 6.5 / 6.9, 24 rows 9.2 / 7.5 / 7.0, 32 rows 12.3 / 9.8 / 8.9, 48 rows 16.7 / 13.1 / 11.1.
+loop_gate_two = 6
+loop_gate_four = 18
+# A round's relative-position attention on a layer without a sliding window (Inkling-2-Mini's head shape, a cache of a
+# slot a position): a row takes its key tiles of 32 keys that lie wholly beyond the bias extent on binary16 tensor
+# cores where they number 128 or more (kernels/inkling2.cu: k_rel_round_far; option attn_round_far).  The one key of a
+# table that changes output bits: such a row has other bits than the float32 kernel gives it.  So a table names it
+# only for a GPU the kernel was timed on, with the count its accuracy was held with (docs/design/numerics.md), no
+# table inherits it (the Workstation Edition's says none) and no GPU that runs a table as its architecture's takes
+# it: every other GPU keeps the float32 kernel alone.  With 128 on this GPU, Inkling-2-Mini-NVFP4 against the BF16
+# release over the last 512 positions of twelve documents of 28K to 250K tokens: KL 0.00377 against 0.00385 with the
+# float32 kernel alone over binary16 caches, 0.00478 against 0.00487 over FP8 caches (numerics.md has the rest).
+# `cuda_bench relround CTX 0 200 L1C0F0,L1C0F1 global all` (a round of 1, 2, 4, 8 and 16 rows whose first row has
+# (CTX - 1023) / 32 far tiles: the float32 kernel alone against every far tile on tensor cores), 2026-12-05, driver
+# 620.70.06, 600 W, the clock at a case's start 2,317 to 2,422 MHz at 49 to 69 C, the median of three runs (their
+# ratios 0.6 points apart at most), us a global visit, alone -> with the far tiles.
+# Binary16 caches (this GPU's), one row: 64 tiles 13.82 -> 13.87, 96 tiles 16.43 -> 15.75, 128 tiles 25.90 ->
+# 22.98, from 160 tiles to 250K keys within 2% (691.1 -> 688.4 at 250K); two rows gain from 48 tiles (17.35 -> 16.37;
+# 29.29 -> 23.31 at 128; 9% at 250K), four from 48 (1% at 32), eight from 16, sixteen from 4 (108.58 -> 50.73 at 128
+# tiles, 3,695.6 -> 705.9 at 250K keys).  FP8 caches, one row: 9 to 13% slower up to 128 tiles (16.90 -> 18.43 at
+# 128), level at 160, 14% faster at 256 and 19 to 22% from 384 tiles on (536.8 -> 432.4 at 250K keys); two rows gain
+# from 64 tiles (23.45 -> 21.26 at 128), four from 48, eight from 16, sixteen from 4. 128 tiles: where one row over
+# binary16 caches gains as well as every round of more rows.
+# Verified end to end on Inkling-2-Mini-NVFP4 (ggml-org's GGUF) with its DSpark drafter through the server (`flyx
+# serve MODEL --ctx max --no-vision --top-k 0 --kv-method exact --sessions 1 --host-cache 0 --prefill-chunk 6016` with
+# and without `--backend-opt attn_round_far=0`, a server process each; four documents a size, one at a time, twice,
+# 128 new tokens after each, greedy), driver 620.70.06: the decode after documents of 28K to 47K tokens 330.0 -> 358.5
+# tok/s and of 113K to 167K tokens 254.7 -> 315.8 (2026-12-04), of 250K tokens 188.4 -> 255.5 (2026-12-03).
+attn_round_far = 128
+# Its prompt passes (more than 16 rows) take those tiles on a kernel of their own, which carries no bias and hands its
+# softmax state to the pass's other kernel (k_rel_flash_prefill_far; option attn_far_tiles), where the pass's rows
+# times the keys its last row has beyond the bias extent number 2^20 or more (rel_far_pass; option attn_far_pairs).
+# The same bits whatever the count.  A table's own count as well: a GPU without one keeps every pass on one kernel.
+# `cuda_bench relflash ROWS POSITION` (a pass of ROWS rows whose last row has POSITION + ROWS - 1024 far keys; passes
+# of 32 to 4,096 rows, 64 to 131,072 far keys), the same day and card, the clock at a case's start 2,227 to 2,422 MHz
+# (the passes of 1,024 rows at 512 to 2,048 far keys, which decide the count, at 2,295 to 2,302 MHz and 41 to 45 C; a
+# case's two sides in one process), the median of three runs, ms a global visit on one kernel -> with the far kernel
+# beside it, behind this table's block (the wide kernel), binary16 caches:
+# 1,024 rows at 512 / 1,024 / 2,048 / 4,096 / 32,768 far keys 0.175 -> 0.181 / 0.213 -> 0.210 / 0.287 -> 0.266 / 0.438
+# -> 0.376 / 2.377 -> 1.796; 64 rows 0.169 -> 0.174 / 0.206 -> 0.201 / 0.279 -> 0.255 / 0.426 -> 0.362 / 2.473 ->
+# 1.862; 4,096 rows at 4,096 / 32,768 far keys 0.931 -> 0.893 / 6.818 -> 5.241; FP8 caches within 3 points of these.
+# Every measured pass of 2^20 pairs or more gains (1.4% at 1,024 rows x 1,024 far keys; from 4,096 far keys on 14 to
+# 26% in passes of 1,024 rows and fewer, 12 to 26% in passes of 2,048 rows and 4 to 25% in passes of 4,096), and the
+# largest product that loses is 1,024 rows x 512 far keys (3.4%): the smallest count without a loss.  Verified end to
+# end on Inkling-2-Mini-NVFP4 (`flyx bench MODEL --no-spec --no-vision --ctx max -n 16` with and without the far
+# kernel, `--backend-opt attn_far_tiles=0`, three pairs of runs in turns, the same answers in every run, 2026-12-03):
+# the prefill of prompts of 4.9K, 37K and 149K tokens 275.2 -> 273.3, 2,149.6 -> 2,074.9, 11,863.0 -> 10,679.5 ms.  On
+# this GPU the gain goes by the far keys more than by the product (32 rows gain 4.6% at 1,024 far keys and 22.6% at
+# 16,384), so a pass of fewer than 1,024 rows between 1,024 far keys and 2^20 pairs stays on one kernel where the far
+# kernel would gain.
+attn_far_pairs = 1048576
+# The rows a round of several sessions takes in all (16 of a session at most), where the model's shared rounds take
+# a wide round's rows: the sessions are laid out for them and the engine plans its batches within them (the ABI's
+# batch_rows).  Measured on Inkling-2-Mini NVFP4 (ggml-org's GGUF) with its DSpark Q8_0 drafter, 2026-12-05, driver
+# 620.70.06, CUDA 13.0: `flyx serve MODEL --no-vision --top-k 0 --ctx 140000 [--backend-opt batch_rows=N]`, requests
+# of 512 new tokens with thinking on, eight or four at a time, greedy and at temperature 1 with a seed, the row
+# limits in turns, a server process each; tok/s of all requests together, the mean of a limit's processes.  The 24
+# prompts of bench/prompts/chat_short.jsonl and the 30 of each of the five sets bench/prompts/eval_sets.py writes,
+# twice (348 requests), two processes a limit, at 16 / 32 rows: eight at once 845 / 904 greedy and 791 / 823 at
+# temperature 1, the first token after 112 / 117 ms; four at once 655 / 655 greedy and 616 / 609 at temperature 1
+# (four sessions' rounds take up to 32 rows as well: there the same tokens a round, in rounds of more rows); a
+# session of 140,000 tokens 5.78 / 5.85 GB.  The gain is where drafts are accepted: eight at once greedy, the math
+# and code sets +10 to +15%, the two chat sets -2 to -1%.  32 rather than 24, on the sets' first 12 prompts (72
+# requests): the rounds the engine chooses do not tell the two apart (eight at once at 16 / 24 / 32 rows 814 / 857
+# / 865 greedy and 772 / 796 / 786 at temperature 1, two processes each; four at once 634 / 634 / 634 and 584 / 591
+# / 585, four each), but with every session at three drafts (`--width 3 --no-lookup`: eight sessions' 32 rows in one
+# round) 931 / 854 tok/s against 914 / 849 at two drafts in 24 rows, and sixteen sessions of two rows are one round
+# of 32.  The same replies at every limit.  A table's own value, which no table inherits: the Workstation Edition's
+# says none.
+batch_rows = 32
+
+# Inkling-2-Mini's relative-position attention in prompt passes (24 query heads over 8 KV heads, head dim 128): a KV
+# head's three query heads with 64 rows of each a block (the wide kernel, 12 warps).  `cuda_bench tune rel_flash`,
+# 2026-12-03, driver 620.70.06, a sliding-window pass of 4096 rows, the median of six samples of 20 launches:
+# binary16 caches 0.427 ms a launch, against 0.622 to 0.623 with a head a block and 1.124 with 32 rows of the three
+# heads; FP8 caches 0.475 to 0.485, against 0.638 to 0.639 and 1.090 to 1.091 (two runs).
+# Verified end to end on Inkling-2-Mini-NVFP4 against a head a block, the next best (`flyx bench --no-spec --ctx max
+# -n 16` with and without `--backend-opt attn_gqa_block=0`, three pairs of runs in turns, the same answers): the
+# prefill of prompts of 4.9K, 37K and 149K tokens 297.9 to 288.1, 2,279.0 to 2,166.8 and 11,488.7 to 11,024.6 ms over
+# binary16 caches, 298.3 to 293.1, 2,299.6 to 2,219.2 and 11,774.0 to 11,429.6 ms over FP8 caches (`--kv fp8`).
+[[rel_flash]]
+fp8 = false
+nh = 24
+nkv = 8
+hd = 128
+heads = 3
+rows = 64
+
+[[rel_flash]]
+fp8 = true
+nh = 24
+nkv = 8
+hd = 128
+heads = 3
+rows = 64
 
 [[gemm]]  # qwen3-8b attention q|k|v
 format = "bf16"

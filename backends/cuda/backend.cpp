@@ -13,6 +13,7 @@
 #include "backends/cuda/backend.h"
 #include "backends/cuda/loader/draft_experts.h"
 #include "backends/cuda/runtime/host_link.h"
+#include "backends/cuda/runtime/module_loading.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
 #include "backends/cuda/regions/layers.h"
@@ -646,6 +647,8 @@ const std::vector<OptionSpec>& option_specs() {
          if (o.kernels.moe_dp4a == def.kernels.moe_dp4a) return "";
          return std::string("moe_dp4a=") + moe_dp4a_name(o.kernels.moe_dp4a);
        }},
+      kernel_whole_opt("moe_expert_tasks", &KernelOptions::moe_expert_tasks, 0, FLYX_MAX_WIDE_ROWS),
+      kernel_whole_opt("moe_expert_spread", &KernelOptions::moe_expert_spread, 0, 32),
       kernel_flag_opt("side_stream", &KernelOptions::side_stream),
       kernel_int_choice_opt("lora_lanes", &KernelOptions::lora_lanes, {"0", "1", "2", "4", "8"}),
       kernel_flag_opt("lora_glu", &KernelOptions::lora_glu),
@@ -922,6 +925,21 @@ const std::vector<OptionSpec>& option_specs() {
       kernel_flag_opt("dflash_ring", &KernelOptions::dflash_ring),
       // Inkling-2's rounds (kEnvAliases: the environment spellings they had before they were options).
       kernel_int_choice_opt("sc_cluster", &KernelOptions::sc_cluster, {"1", "4", "8"}),
+      kernel_int_choice_opt("loop_gate_outs", &KernelOptions::loop_gate_outs, {"0", "1", "2", "4"}),
+      kernel_flag_opt("attn_round_lean", &KernelOptions::attn_round_lean),
+      kernel_whole_opt("attn_round_ctas", &KernelOptions::attn_round_ctas, 0, 48),
+      {"attn_round_far",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         if (!parse_whole_val(key, val, &o->kernels.attn_round_far, err)) return false;
+         o->attn_round_far_given = true;
+         return true;
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         // (given: a 0 that turns a GPU table's tiles off is said too)
+         return o.attn_round_far_given || o.kernels.attn_round_far != def.kernels.attn_round_far
+                    ? "attn_round_far=" + std::to_string(o.kernels.attn_round_far)
+                    : "";
+       }},
       kernel_flag_opt("moe_vec", &KernelOptions::moe_vec),
       // auto (the default): resolve_nvfp4_decode's choice at load (q8 and exact on an NVFP4 expert file, else mma and
       // fast).
@@ -943,16 +961,31 @@ const std::vector<OptionSpec>& option_specs() {
       kernel_flag_opt("moe_stage_once", &KernelOptions::moe_stage_once),
       kernel_flag_opt("moe_q8_fast", &KernelOptions::moe_q8_fast),
       kernel_flag_opt("moe_w4a4_fast", &KernelOptions::moe_w4a4_fast),
+      kernel_flag_opt("moe_w4a4_tma", &KernelOptions::moe_w4a4_tma),
       kernel_flag_opt("moe_group_wide", &KernelOptions::moe_group_wide),
       kernel_flag_opt("prefill_proj_fuse", &KernelOptions::prefill_proj_fuse),
       kernel_flag_opt("attn_rb_stage", &KernelOptions::attn_rb_stage),
       kernel_flag_opt("attn_kv_prefetch", &KernelOptions::attn_kv_prefetch),
-      kernel_flag_opt("attn_gqa_block", &KernelOptions::attn_gqa_block),
+      kernel_int_choice_opt("attn_gqa_block", &KernelOptions::attn_gqa_block, {"0", "1", "2"}),
       kernel_flag_opt("attn_full_tiles", &KernelOptions::attn_full_tiles),
+      kernel_flag_opt("attn_far_tiles", &KernelOptions::attn_far_tiles),
+      {"attn_far_pairs",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         if (!parse_whole_val(key, val, &o->kernels.attn_far_pairs, err)) return false;
+         o->attn_far_pairs_given = true;
+         return true;
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         return o.attn_far_pairs_given || o.kernels.attn_far_pairs != def.kernels.attn_far_pairs
+                    ? "attn_far_pairs=" + std::to_string(o.kernels.attn_far_pairs)
+                    : "";
+       }},
       kernel_flag_opt("attn_prep_warp", &KernelOptions::attn_prep_warp),
       kernel_flag_opt("proj_norm_q8", &KernelOptions::proj_norm_q8),
       kernel_flag_opt("attn_out_q8", &KernelOptions::attn_out_q8),
       kernel_flag_opt("loop_ctrl_up_fuse", &KernelOptions::loop_ctrl_up_fuse),
+      kernel_flag_opt("loop_ctrl_stack", &KernelOptions::loop_ctrl_stack),
+      kernel_flag_opt("attn_res_planes", &KernelOptions::attn_res_planes),
       kernel_flag_opt("attn_res_lean", &KernelOptions::attn_res_lean),
       {"moe_pairs_f16",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
@@ -986,10 +1019,70 @@ const std::vector<OptionSpec>& option_specs() {
        }},
       kernel_int_choice_opt("expert_prefetch", &KernelOptions::expert_prefetch, {"0", "1", "2"}),
       kernel_whole_opt("guess", &KernelOptions::guess, 0, 15),
-      kernel_whole_opt("guess_k", &KernelOptions::guess_k),
+      {"guess_k",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         o->guess_k_given = true;
+         return parse_whole_val(key, val, &o->kernels.guess_k, err);
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         return o.kernels.guess_k != def.kernels.guess_k ? "guess_k=" + std::to_string(o.kernels.guess_k) : "";
+       }},
+      kernel_whole_opt("prefetch", &KernelOptions::prefetch, 0, 15),
+      {"prefetch_k",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         if (!parse_whole_val(key, val, &o->kernels.prefetch_k, err)) return false;
+         if (o->kernels.prefetch_k > 256) return *err = key + " takes 0 to 256", false;
+         o->prefetch_k_given = true;
+         return true;
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         return o.kernels.prefetch_k != def.kernels.prefetch_k ? "prefetch_k=" + std::to_string(o.kernels.prefetch_k)
+                                                               : "";
+       }},
+      {"round_wide",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         if (!parse_whole_val(key, val, &o->kernels.round_wide, err)) return false;
+         if (o->kernels.round_wide != 16 && o->kernels.round_wide != kRoundWideRows)
+           return *err = key + " takes 16 or " + std::to_string(kRoundWideRows), false;
+         o->round_wide_given = true;
+         return true;
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         return o.round_wide_given && o.kernels.round_wide != def.kernels.round_wide
+                    ? "round_wide=" + std::to_string(o.kernels.round_wide)
+                    : "";
+       }},
+      {"batch_rows",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         if (!parse_whole_val(key, val, &o->batch_rows, err)) return false;
+         if (o->batch_rows < FLYX_MAX_ROWS || o->batch_rows > FLYX_MAX_WIDE_ROWS)
+           return *err = key + " takes " + std::to_string(FLYX_MAX_ROWS) + " to " + std::to_string(FLYX_MAX_WIDE_ROWS),
+                  false;
+         o->batch_rows_given = true;
+         return true;
+       },
+       [](const BackendOptions& o, const BackendOptions&) -> std::string {
+         return o.batch_rows_given ? "batch_rows=" + std::to_string(o.batch_rows) : "";
+       }},
       kernel_flag_opt("side_loop_msg", &KernelOptions::side_loop_msg),
       kernel_flag_opt("side_companion", &KernelOptions::side_companion),
       kernel_flag_opt("side_kv", &KernelOptions::side_kv),
+      kernel_flag_opt("side_drafts", &KernelOptions::side_drafts),
+      kernel_whole_opt("draft_group_rows", &KernelOptions::draft_group_rows, 1, kDraftGroupRows),
+      kernel_flag_opt("attn_group", &KernelOptions::attn_group),
+      {"ahead_blocks",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         if (!parse_whole_val(key, val, &o->kernels.ahead_blocks, err)) return false;
+         if (o->kernels.ahead_blocks > 64) return *err = key + " takes 0 to 64", false;
+         o->ahead_blocks_given = true;
+         return true;
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         // (given: a 0 that turns a GPU table's count off is said too)
+         return o.ahead_blocks_given || o.kernels.ahead_blocks != def.kernels.ahead_blocks
+                    ? "ahead_blocks=" + std::to_string(o.kernels.ahead_blocks)
+                    : "";
+       }},
       {"pageable_kv",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
          if (!check_choice(key, val, {"auto", "on", "off"}, err)) return false;
@@ -1086,7 +1179,11 @@ const EnvAlias kEnvAliases[] = {
     {"FLYX_EXPERT_PREFETCH", "expert_prefetch",
      [](BackendOptions* o, int v) { o->kernels.expert_prefetch = v == 0 || v == 2 ? v : 1; }},
     {"FLYX_GUESS", "guess", [](BackendOptions* o, int v) { o->kernels.guess = v > 0 ? v & 15 : 0; }},
-    {"FLYX_GUESS_K", "guess_k", [](BackendOptions* o, int v) { o->kernels.guess_k = std::max(v, 0); }},
+    {"FLYX_GUESS_K", "guess_k",
+     [](BackendOptions* o, int v) {
+       o->kernels.guess_k = std::max(v, 0);
+       o->guess_k_given = true;
+     }},
     {"FLYX_SIDE_LOOP_MSG", "side_loop_msg", [](BackendOptions* o, int v) { o->kernels.side_loop_msg = v != 0; }},
     {"FLYX_SIDE_COMPANION", "side_companion", [](BackendOptions* o, int v) { o->kernels.side_companion = v != 0; }},
     {"FLYX_SIDE_KV", "side_kv", [](BackendOptions* o, int v) { o->kernels.side_kv = v != 0; }},
@@ -1322,6 +1419,7 @@ bool resolve_tuning(BackendOptions* r, std::string* why, int* arch_cc) {
     return *why = "cannot query device 0", false;
   }
   const int dev_cc = prop.major * 10 + prop.minor, code_cc = compiled_arch();
+  r->kernels.tuning_arch = 0;
   if (r->tuning_defaults) {
     r->kernels.tuning = -1;
   } else if (!r->tuning_table.empty()) {
@@ -1333,14 +1431,65 @@ bool resolve_tuning(BackendOptions* r, std::string* why, int* arch_cc) {
                     std::to_string(code_cc) + " code in this release build",
              false;
   } else {
-    r->kernels.tuning = gemm_tuning_auto(prop.name, dev_cc, code_cc, arch_cc);
+    r->kernels.tuning = gemm_tuning_auto(prop.name, dev_cc, code_cc, &r->kernels.tuning_arch);
   }
+  if (arch_cc) *arch_cc = r->kernels.tuning_arch;
+  return true;
+}
+
+void take_table_counts(BackendOptions* r, int arch_cc) {
+  int round_far = 0, far_pairs = 0;
+  gemm_tuning_attn_far(r->kernels.tuning, arch_cc, &round_far, &far_pairs);
+  if (!r->attn_round_far_given) r->kernels.attn_round_far = round_far;
+  if (!r->attn_far_pairs_given) r->kernels.attn_far_pairs = far_pairs;
+  if (arch_cc) return;
+  if (const int n = gemm_tuning_guess_experts(r->kernels.tuning); n > 0 && !r->guess_k_given) r->kernels.guess_k = n;
+  if (const int n = gemm_tuning_prefetch_experts(r->kernels.tuning); n > 0 && !r->prefetch_k_given)
+    r->kernels.prefetch_k = n;
+  if (!r->round_wide_given) r->kernels.round_wide = gemm_tuning_round_wide(r->kernels.tuning);
+  r->kernels.rel_wide_waves = gemm_tuning_rel_round_wide_waves(r->kernels.tuning);
+  r->kernels.rel_wide_least = gemm_tuning_rel_round_wide_least(r->kernels.tuning);
+  if (!r->batch_rows_given) r->batch_rows = gemm_tuning_batch_rows(r->kernels.tuning);
+}
+
+// Whether a model's head scores a wide round's rows at once: its round GEMM is its packed blocks' with inputs in 8
+// bits (no FP8, certified or W12 copy beside them: head_gemm), whose launches take a wide round's rows
+// (gemm_blocks_staged).
+static bool head_scores_wide(const flyx_bmodel* m) {
+  for (const Block& b : m->blocks)
+    if (const auto* h = std::get_if<HeadBlock>(&b))
+      if (!h->wb.data || !h->wb.q8 || h->w8 || h->cert || h->w12.hi) return false;
+  return true;
+}
+
+// The rows of a wide round a model's head scores at once: the round's widest where its head scores a wide round's
+// rows at once; else 16, the head 16 rows at a time.
+static int head_wide_rows(const flyx_bmodel* m) {
+  return m->wide_rows > FLYX_MAX_ROWS && head_scores_wide(m) ? m->wide_rows : FLYX_MAX_ROWS;
+}
+
+bool rel_round_model(const flyx_bmodel* m) {
+  if (m->need.max_bank <= 0 || m->states.sconv.empty() || serial_batch_model(m)) return false;
+  std::vector<bool> named(m->states.sconv.size(), false);
+  for (const Block& b : m->blocks)
+    if (const auto* a = std::get_if<RelAttnBlock>(&b)) {
+      if (a->sconv < 0 || named[size_t(a->sconv)]) return false;
+      named[size_t(a->sconv)] = true;
+    }
+  return true;
+}
+
+bool shares_wide_rounds(const flyx_bmodel* m) {
+  if (!rel_round_model(m) || !head_scores_wide(m)) return false;
+  for (const Block& b : m->blocks)
+    if (const auto* f = std::get_if<MoeBlock>(&b); f && !f->wide_fused()) return false;
   return true;
 }
 
 // The rows a model's passes and rounds size their buffers by, from its bound blocks (or their shapes: the load
 // estimate's sizing, bind.cpp): what the kernels need of a row (row_needs, 8-bit inputs as the file declares them), the
-// passes' alignment and the rounds' widest rows.
+// passes' alignment, the widest rows of a sequence's own round and of a round of several sequences, and those of
+// them the head scores at once.
 void settle_rows(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint64_t> free_after_weights) {
   const flyx_model_desc* desc = &d;
   m->need = row_needs(m);
@@ -1367,6 +1516,17 @@ void settle_rows(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint64_
   if (m->opt.wide == 0 && m->dv_block >= 0)
     m->wide_rows = std::max(m->wide_rows,
                             std::min(FLYX_MAX_WIDE_ROWS, block<DvBlock>(m, m->dv_block).tree_width + 1));
+  // Those are the rows of one sequence's round.  A round of several sequences takes the options' batch_rows in all
+  // (the GPU's own table's, or the option's) where the model's shared rounds take a wide round's rows: the sessions
+  // hold that many (the round's rows lie in one session's buffers), and no sequence's own round is wider for it.
+  // Any other model's take FLYX_MAX_ROWS, its sessions as they are (an option that asked for more: said with -v).
+  m->given_rows = m->wide_rows;
+  m->batch_rows = m->opt.batch_rows > FLYX_MAX_ROWS && shares_wide_rounds(m) ? m->opt.batch_rows : FLYX_MAX_ROWS;
+  if (m->verbose && m->opt.batch_rows_given && m->batch_rows != m->opt.batch_rows)
+    std::fprintf(stderr, "flyx-cuda: batch_rows=%d: this model's rounds of several sequences take %d rows\n",
+                 m->opt.batch_rows, m->batch_rows);
+  m->wide_rows = std::max(m->given_rows, m->batch_rows);
+  m->head_once_rows = head_wide_rows(m);
 }
 
 int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_bmodel** out) {
@@ -1440,6 +1600,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
       return fail_exception(e, "open_model: ");
     }
     if (!nvfp4_inputs(*desc, &resolved.kernels.prefill_fp4, &err)) return fail(err);
+    resolved.kernels.verbose = opts && opts->verbose;  // a launcher's fallback is said once (launch_took)
     if (resolved.embed == 0) {
       // embed=auto: host memory frees the table's GPU memory for a few kilobytes of reads a token; where 32 GB stay
       // free after the weights the memory is not missed, and a prefill pass reads its rows faster on the GPU (the
@@ -1497,6 +1658,16 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     if (resolved.expert_prefill_min < 0)
       resolved.expert_prefill_min = gemm_tuning_expert_prefill(resolved.kernels.tuning);
     if (!resolved.pdl_given) resolved.kernels.pdl = gemm_tuning_pdl(resolved.kernels.tuning);
+    gemm_tuning_loop_gate(resolved.kernels.tuning, arch_cc, &resolved.kernels.loop_gate_two,
+                          &resolved.kernels.loop_gate_four);
+    take_table_counts(&resolved, arch_cc);
+    if (!resolved.ahead_blocks_given)
+      resolved.kernels.ahead_blocks = gemm_tuning_ahead_blocks(resolved.kernels.tuning, arch_cc);
+    // The rows a launch of a wide round takes: the GPU's own table's (take_table_counts), or the option's where the
+    // loaded code has the kernel of a wide launch (a release build compiles it, for every block type, where a GPU
+    // table of its architecture names blocks_round_wide); 16 where it has none.
+    if (resolved.round_wide_given && !gemm_blocks_round_kernel_compiled(FLYX_DT_GGML_Q8_0, 3, kRoundWideRows))
+      resolved.kernels.round_wide = 16;
     m = std::make_unique<flyx_bmodel>(std::move(resolved));
     m->draft_experts = std::move(held_draft_experts);
     m->auto_from = auto_from;
@@ -1507,11 +1678,16 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     m->kv_fp8 = opts && opts->kv_fp8;
     m->max_ctx = opts ? opts->max_ctx : 0;
     m->graph_prices = graph_prices(dev_cc);
+    if (const char* late = module_loading_warning()) {
+      static std::once_flag told;  // once a process: every load of it runs on the same count
+      std::call_once(told, [late] { std::fprintf(stderr, "flyx-cuda: %s\n", late); });
+    }
     if (m->verbose) {
       const std::string table = gemm_tuning_label(m->opt.kernels.tuning, arch_cc, dev_cc);
       std::fprintf(stderr, "flyx-cuda: options %s; tuning table %s\n", describe(m->opt).c_str(), table.c_str());
       if (!nvfp4_decode.empty()) std::fprintf(stderr, "flyx-cuda: NVFP4 decode %s\n", nvfp4_decode.c_str());
       if (!expert_path.empty()) std::fprintf(stderr, "flyx-cuda: expert path %s\n", expert_path.c_str());
+      std::fprintf(stderr, "flyx-cuda: kernel modules loaded with %s\n", configure_module_loading());
     }
   }
   // The kernels' hard limits, before anything is allocated for the model.
@@ -1644,13 +1820,37 @@ void close_model(flyx_bmodel* m) {
   if (!m) return;
   note_open_model(m, false);
   const auto& batch = m->batch;
-  if (batch && m->verbose && batch->launched)
+  // (tests/e2e/shared_rounds.h reads this line: the rounds of several sequences, those from graphs and the graphs,
+  // those a launch a sequence, and a DSpark drafter's groups)
+  if (batch && m->verbose && batch->launched) {
     std::fprintf(stderr,
-                 "flyx-cuda: %ld rounds of several sequences (%.2f sequences, %.1f rows each), %ld graphs "
-                 "captured\n",
+                 "flyx-cuda: %ld rounds of several sequences (%.2f sequences, %.1f rows each), %ld of them from "
+                 "the %ld graphs captured",
                  batch->launched, double(batch->sequences) / batch->launched, double(batch->rows) / batch->launched,
-                 batch->captured);
+                 batch->graphed, batch->captured);
+    // A stack whose rounds have their tables (BatchRounds::seq_dev): the rounds that still launched a sequence's
+    // own state a sequence at a time.
+    if (batch->seq_dev)
+      std::fprintf(stderr, ", %ld of them a launch a sequence on its own state", batch->by_sequence);
+    // A drafter whose sequences draft together a group at a time (BatchRounds::dspark): how they did.
+    if (batch->dspark.prev)
+      std::fprintf(stderr, ", %ld drafting sequences in %ld groups of them, %ld of those on the side stream",
+                   batch->draft_seqs, batch->draft_groups, batch->draft_side);
+    std::fprintf(stderr, "\n");
+  }
+  // (tests/e2e/inkling2_test.cpp reads this line too: how prompt passes ran their looped attention blocks' loop gate
+  // controllers)
+  if (m->verbose && (m->loop_together.load() || m->loop_each.load()))
+    std::fprintf(stderr,
+                 "flyx-cuda: prompt passes: %ld looped attention blocks' controllers together (%ld on planes their "
+                 "mixes wrote), %ld a controller a launch\n",
+                 m->loop_together.load(), m->loop_mix_planes.load(), m->loop_each.load());
   if (m->offload) m->offload->report(stderr);
+  // (tests/e2e/inkling2_test.cpp reads this line: the checkpoints whose rings went to host memory after them,
+  // runner.cpp's late_copy, and those given up there)
+  if (const uint64_t copied = m->late_copies.load(), lost = m->late_lost.load(); m->verbose && (copied || lost))
+    std::fprintf(stderr, "flyx-cuda: %llu checkpoints' rings copied after them, %llu given up at that copy\n",
+                 static_cast<unsigned long long>(copied), static_cast<unsigned long long>(lost));
   if (m->opt.bus_bill) forget_bus_bill(m);
   delete m;
   forget_f32_copies();
@@ -1659,6 +1859,11 @@ void close_model(flyx_bmodel* m) {
 const char* last_error() { return g_error.c_str(); }
 
 int32_t prefill_align(flyx_bmodel* m) { return m->prefill_align; }
+
+// The ABI's batch_rows: launch_batch's limit, the rows a round of several sequences takes in all.
+int32_t batch_rows(flyx_bmodel* m) {
+  return m && m->batch && m->batch->seq_dev ? m->batch->seq_rows : FLYX_MAX_ROWS;
+}
 
 // Page-locked, portable (any context may copy through it): a 32K-token snapshot of the 27B (2.3 GB) moves in about
 // 0.1 s instead of the second or two that fresh pageable memory took.
@@ -1873,17 +2078,20 @@ const flyx_backend_api kApi = {
     encode_vision, prefill_ex, estimate_load, draft_weights_active, replay_head, prepare_strata_advice,
     request_boundary, set_expert_residency, measure_link_rate, plan_facts, plan_apply, prefill_rows_like,
     expert_cold_routes, host_copy_rate, estimate_cold_routes, measure_attention, qsa_fetch_rate, seq_limits,
-    keep_lent_pages, vision_room, host_pinned, warm_prefill_rows,
+    keep_lent_pages, vision_room, host_pinned, warm_prefill_rows, batch_rows,
 };
 
 }  // namespace flyx::cuda
 
+// A host's first call into the backend, before any of CUDA's: the driver's loader threads are named here.
 #ifdef FLYX_STATIC_BACKEND
 extern "C" const flyx_backend_api* flyx_backend_get_api_cuda(void) {
+  flyx::cuda::configure_module_loading();
   return &flyx::cuda::kApi;
 }
 #else
 extern "C" FLYX_BACKEND_EXPORT const flyx_backend_api* flyx_backend_get_api(void) {
+  flyx::cuda::configure_module_loading();
   return &flyx::cuda::kApi;
 }
 #endif

@@ -213,7 +213,8 @@ class Scheduler {
   Start start(const std::shared_ptr<Job>& job, std::unique_ptr<Running>* out);
   // One unit of work for every running request the device is ready for.
   void advance_all();
-  bool launch_rounds();  // several running: their next rounds in rounds of several sessions
+  // Several running: their next rounds in rounds of several sessions; *alone: no round was in flight behind them.
+  bool launch_rounds(bool* alone);
   // The last events, the log line and the record of a request that ended.
   void finish(Running& r);
   void failed(Running& r, JobEvent ev);
@@ -257,6 +258,17 @@ class Scheduler {
   std::deque<std::shared_ptr<Job>> queue_;
   // The scheduler thread changes it under mu_; other threads read it under mu_.
   std::vector<std::unique_ptr<Running>> running_;
+  // The rounds of several sessions launch_rounds() sent, and those of them the backend refused, whose sessions'
+  // rounds then went out one at a time (the scheduler thread only; -v says both as the scheduler ends).
+  long shared_rounds_ = 0, refused_rounds_ = 0;
+  // The host's turn between rounds of several sessions (turn_ms(); the scheduler thread only): moving averages of
+  // the host's own part (from the first read of the rounds launched last to a launch with none in flight behind
+  // it) and of what the scheduler sleeps between two looks at the device.
+  double turn_ms() const;
+  double turn_host_ms_ = 0, sleep_ms_ = 0;
+  double first_read_ms_ = 0;                // when a round of the last ones launched was first read (0: none yet)
+  // launch_rounds()' launches of rounds of several sessions, and those of them with none in flight behind them
+  long launches_ = 0, alone_launches_ = 0;
   // Reusable scratch buffers for launch_rounds() (scheduler thread only), avoiding per-round heap allocations.
   std::vector<Generation*> batch_ready_;
   std::vector<std::vector<RoundCandidate>> batch_cands_;

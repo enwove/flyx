@@ -307,6 +307,10 @@ class Engine {
   const std::string& refused() const { return plans_.refused; }
   const EngineOptions& options() const { return opt_; }
   int width() const { return plans_.widest(); }  // the widest round
+  // The rows a round of several sessions of the loaded model takes in all (a session's own round FLYX_MAX_ROWS at
+  // most): what the backend says of the model it opened (flyx_backend_api::batch_rows, asked once a load;
+  // FLYX_MAX_ROWS to FLYX_MAX_WIDE_ROWS), FLYX_MAX_ROWS where it says nothing.
+  int batch_rows() const { return batch_rows_; }
   // The rounds to choose from: round i verifies widths()[i] drafts of drafter round_drafters()[i] (-1: none), as a
   // tree when round_trees()[i], and costs round_ms()[i] at a context of round_ms_at() tokens and
   // round_ms_per_token()[i] more for every token past it (from a second timing at round_ms_again_at() tokens where a
@@ -934,6 +938,7 @@ class Engine {
   std::vector<double> round_ms_;            // measured cost of each round plan (core/speculation)
   std::vector<bool> round_timed_;           // ... whether each was timed (not time_rounds' 1.0 stand-in)
   std::vector<double> lookup_ms_;           // measured cost of each lookup plan (core/speculation)
+  int batch_rows_ = FLYX_MAX_ROWS;          // batch_rows()
   std::vector<double> round_ms_per_token_;  // ... more for every token of context past round_ms_at_
   mutable SharedTokens round_tokens_;
   mutable RoundCosts round_costs_, lookup_costs_;  // round_costs(), lookup_costs()

@@ -66,11 +66,15 @@ inline void draft_head_pick(const HeadBlock& head, const float* x, int nr, int k
 }
 // Shared two-stage rough+exact pick for additive draft heads: softcap(head(x_base) + extra(x_extra) + bias).
 bool draft_head_additive_ready(const HeadBlock& head, const Lin& extra, const SignHead& extra_coarse, int K_extra);
+// A step of it for `rows` sequences, a row a sequence (row r: seqs.e[first + r]; x_base the head's width apart,
+// x_extra K_extra, the candidate rows ld, scratch_add kDraftCandCap): each row's best candidate into idx_out[r],
+// chosen at its sequence's position + pos_add, its confidence and margin into the sequence's prob[at] and
+// margin[at].  A row is the row a launch of its sequence alone gives.
 void draft_head_pick_additive_step(const HeadBlock& head, const float* x_base, const Lin& extra,
                                    const SignHead& extra_coarse, const float* extra_bias, const float* x_extra,
-                                   int K_extra, float softcap, float* cand_row, int ld, float* scratch_add, int k,
-                                   int* idx_out, float* val_out, float* prob_out, float* margin_out, const Launch& L,
-                                   const DevParams* P = nullptr, int pos_add = 0, const DevGen* G = nullptr);
+                                   int K_extra, float softcap, float* cand_rows, int ld, float* scratch_add, int rows,
+                                   const DSparkSeqs& seqs, int first, int pos_add, int at, int* idx_out,
+                                   const Launch& L);
 
 // Drafting works on the sequence's own buffers and scratch, on the stream of L (the sequence's, or a batch round's).
 // DFlash2: one block of drafts; tree: `width` of its candidates as a tree (FLYX_DRAFT_TREE), the TreeRows with them
@@ -100,8 +104,164 @@ void hc_layer(const Pass& ps, const HcBlock& hc, bool fused = false);
 void flush_pending_hc_scatter(const Pass& ps);
 void moe_layer(const Pass& ps, const MoeBlock& f, bool fused = false);
 void flush_pending_post_conv(const Pass& ps, bool require_in_x = true);
+// regions/batch_rel.cpp: a round of several sequences through relative-position attention and MoE blocks.  Their
+// layers run once on every row of the round (rel_attn_layer and moe_layer on SharedRows::all, a pass with
+// Pass::batch set); what reads or writes a sequence's own state runs for each sequence on its rows of that pass, in
+// one launch for all of them (one_launch: the fused layers; the round's table says which sequence a row is, seq_tables)
+// or a launch a sequence (the generic ones):
+// shortconv_seqs: the ShortConv of rows x (ldx apart; C channels from ch_off of the ShortConv state `sconv`; dyn: a
+// global layer's taps, n_heads x conv a row) into out, each sequence's rows through its own window and replay as its
+// own round's shortconv_pass takes them (plain decoding writes the next window, a round with drafts the replay);
+// sublayer_seqs: the fused sublayer boundary (shortconv_res_mix_norm: the pending ShortConv `sc` of state `sconv`,
+// the residual's step from x_src to x_dst, the bank's push, the mix by `queries` and the norm) on every row of the
+// round in one launch, each sequence's rows through its own window and replay; with the round's tables only
+// (BatchPass::seqs), the bank and its depth the pass's;
+// rel_attn_seqs: rel_attn_prep and rel_attention on each sequence's rows of the round's projections (k_dyn, v_dyn: a
+// global layer's taps; kv_conv: K's and V's ShortConv in the prep kernel, rel_attn_layer's fuse_kv_sc), its K/V
+// written to and read from its own cache at its positions.  The attention's rows: float32 in the round's act (false),
+// or where one launch writes every sequence's, the out projection's own input rows in the scratch (true: its 8-bit
+// rows with q8_rows, else with split_rows its three bf16 parts).
+void shortconv_seqs(const Pass& ps, int sconv, const float* x, int ldx, const float* w, const float* dyn, int n_heads,
+                    int ch_off, int C, int conv, float* out, int ldo, bool accumulate, const float* res_src,
+                    bool one_launch);
+void sublayer_seqs(const Pass& ps, int sconv, const SublayerPostConv& sc, const float* x_src, float* x_dst,
+                   const float* queries, int n_queries, float* mix_out, SublayerNorm norm_mode, const Norm& norm,
+                   float* norm_y, const MoeScratch* msc, bool moe_mins);
+bool rel_attn_seqs(const Pass& ps, const RelAttnBlock& a, const float* k_dyn, const float* v_dyn, bool kv_conv,
+                   bool one_launch, bool q8_rows, bool split_rows);
+// regions/batch_hc.cpp: a round of several sequences through a stack of hyper-connections.  Its layers run once on
+// every row of the round (hc_layer, gdn_layer, attn_layer, ple_layer, mlp_layer and moe_layer on SharedRows::all, a
+// pass with Pass::batch set); what reads or writes a sequence's own state runs for each sequence on its rows of that
+// pass, a launch a sequence, with the launchers of a round of its own; the fused layers' on a stream a sequence
+// (BatchRounds::seq_sides: forked from the round's stream and joined back, so the round's graph runs the sequences
+// abreast), the generic layers' one after the other on the round's stream:
+// gdn_seqs: each sequence's gated delta net on its rows of the round's in-projection (proj): gdn_round into its rows
+// of the out projection's staged input where every sequence's rows take it (true), else its convolution, gates and
+// recurrence into its rows of the round's gdn_o (false: the gated norm and the out projection as gdn_out_project
+// runs them);
+// attn_seqs: rotary and the K/V append of each sequence's rows of the round's projections at its positions, then its
+// attention over its own cache into its float32 rows of the round's act: through its own index keys, group scores
+// and selection where the block has a QSA indexer (the round's index_proj), else over every position;
+// ple_hash_seqs, ple_convolve_seqs: a PLE block's table rows of each sequence's tokens and their convolution into
+// its rows of the wide residual, through its own token window (plain decoding writes the next window).
+// abreast: the launches of n of the round's sequences on their own state (each(j, st): the j-th one's, on st),
+// between a fork from the round's stream and a join back to it: the first one's on the round's stream, each
+// other's on a stream of its own, so that the round's graph runs them side by side.  They read and write nothing
+// of one another: each its rows of the round's buffers, its own state and its own scratch.  beside false, or a
+// model without those streams (any other stack): one after the other on the round's stream.
+void abreast(const BatchPass& bp, size_t n, bool beside, const std::function<void(size_t, cudaStream_t)>& each);
+bool gdn_seqs(const Pass& ps, const GdnBlock& g, bool fused);
+void attn_seqs(const Pass& ps, const AttnBlock& a, bool fused);
+void ple_hash_seqs(const Pass& ps, const PleBlock& b);
+void ple_convolve_seqs(const Pass& ps, const PleBlock& b);
+// The round's tables for regions/batch_rel.cpp's launches, an entry a row for each ShortConv state (the state of a
+// relative attention block's visit: its K/V cache too): written for this round's sequences and sent to the device on
+// the batch's stream ahead of the round (launch_batch, before the round's kernels or its graph); bp->seqs and
+// seqs_dev name them.  Nothing where the model has none (BatchRounds::seq_dev).
+void seq_tables(BatchRounds& B, BatchPass* bp);
+// The stack of a shared round: the layers a round of several sequences runs on every row at once in one pass of
+// all its rows (SharedRows::all), and the drafter beside them.  A stack's hooks are one of these, in a file of its
+// own: kRelStack (regions/batch_rel.cpp: relative-position attention and MoE blocks with their AttnRes bank, and
+// DSpark), kHcStack (regions/batch_hc.cpp: hyper-connections, and their MTP layer).  shared_stack chooses a model's
+// by what the model needs; run_batch reaches the hooks through SharedRows, launch_batch through shares_round.
+// A stack has more than its hooks, each part where these two have theirs: its line in shared_stack and in
+// serial_batch_model (backend.h: the models whose rounds are never shared); the branch of its layers that takes a
+// round's rows (Pass::batch, regions/layers.cpp) and what the model keeps for it (alloc_batch); in run_batch, its
+// blocks that the chain of blocks runs on SharedRows::all (relative attention and MoE blocks) and its nodes among
+// the rows' (rows_node: the AttnRes bank's and the loop's); in launch_batch, a sequence's rows of its buffers
+// (slice), its tables of a round (seq_tables) and the graph of its rows alone (rows_apart).
+//   shares: whether these sequences' rounds run as one; the rounds that share none run one after the other.  It
+//     runs before launch_batch validates the sequences.  Given: two sequences or more, each with a plan of its own
+//     model, the first one's model with BatchRounds and no serial_batch_model.  Not checked by then: that a round
+//     has its request (it shares none, and is refused where the rounds are then validated), that the plans are
+//     rounds', that the sequences are one model's and each there once.  It holds a round to what the stack takes
+//     (its rows, its plans' nodes, no tree, adaptive or relaxed round): launch_batch's own checks of these after
+//     it fail no round of a stack, and are what holds a model without one.
+//   before: forward_nodes' steps ahead of node k of the round's plan p: what an earlier node left for a later one
+//     lands, unless node k is the one that takes it.
+//   node: a node of the stack's on every row of the round, or a node of each sequence's own state that the stack
+//     runs in one launch for all the sequences (false for any other node: run_batch's own blocks, or each
+//     sequence's own).
+//   drafts: takes sequence i's drafting from its plan's own node, for the stack's drafter (false: the node runs
+//     as it is).
+//   draft: the stack's drafter for those sequences together, each one's drafts what its own node drafts; it marks
+//     in conf the sequences whose drafts it leaves without a probability and margin, for the accept of a whole
+//     round.  A round whose rows run apart (launch_batch, by rows_apart) is three calls of run_batch, and its
+//     accept sees no mark of its drafting: the drafter of a stack with such rounds leaves every draft's probability
+//     and margin (rel_draft).
+//   context: the stack's drafter's context node, `at` nodes past the plans' targets' first, for the round's
+//     sequences (false for any other node).
+// before is also where a stack tells its layers the block after node k (Pass::next_block, next_fused, next_moe:
+// hc_before, for what a layer stages for the next one; rel_before tells none).  No hook follows the last node:
+// forward_nodes' steps after a pass's nodes (the joins of its side streams, what is still pending, its stages'
+// ends) have no place in a shared round, whose layers leave nothing for them.
+struct SharedRows;
+struct SharedStack {
+  bool (*shares)(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens, int n);
+  void (*before)(SharedRows& sr, const flyx_plan* p, size_t k);
+  bool (*node)(SharedRows& sr, const flyx_node& n, const Block* b, bool fused);
+  bool (*drafts)(SharedRows& sr, size_t i);
+  void (*draft)(SharedRows& sr, std::vector<bool>* conf);
+  bool (*context)(SharedRows& sr, const flyx_node& n, const Block* b, size_t at);
+};
+extern const SharedStack kRelStack;
+extern const SharedStack kHcStack;
+// A model's stack of a shared round: the one of its AttnRes bank, else the one of its hyper-connection streams;
+// null for a model with neither, whose rounds are run_batch's own row-by-row blocks from end to end.
+const SharedStack* shared_stack(const flyx_bmodel* m);
+// Whether these sequences' rounds run as one: the model's stack says (SharedStack::shares); without a stack,
+// run_batch's own blocks take any rounds launch_batch validates.
+bool shares_round(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens, int n);
+// The round's rows all together, for a call of run_batch (a whole round, or one of the three parts of a round whose
+// rows run apart: each part has its own, and none sees what another kept): the pass its row-by-row layers take
+// (all: every row, Pass::batch set) and the model's stack with what it keeps through the call: the residual's
+// state between the nodes as a sequence's own pass keeps it (forward_nodes' ResState), the drafter the round's
+// drafting sequences share and those sequences.  before, node, drafts, draft and context are the stack's hooks;
+// without a stack each does nothing, and says false.
+struct SharedRows {
+  explicit SharedRows(const BatchPass& bp);
+  SharedRows(const SharedRows&) = delete;
+  SharedRows& operator=(const SharedRows&) = delete;
+  void before(const flyx_plan* p, size_t k) {
+    if (stack) stack->before(*this, p, k);
+  }
+  bool node(const flyx_node& n, const Block* b, bool fused) { return stack && stack->node(*this, n, b, fused); }
+  bool drafts(size_t i) { return stack && stack->drafts(*this, i); }
+  void draft(std::vector<bool>* conf) {
+    if (stack) stack->draft(*this, conf);
+  }
+  bool context(const flyx_node& n, const Block* b, size_t at) { return stack && stack->context(*this, n, b, at); }
+  const BatchPass& bp;
+  const SharedStack* const stack;
+  ResState res{};
+  Pass all;
+  const Block* drafter = nullptr;  // the stack's drafter, where sequences of the round draft with it together
+  std::vector<size_t> drafting;    // those sequences
+};
 void dspark_draft(flyx_seq* s, const DSparkBlock& b, int width, const Launch& L, bool fused = false, int start = 0,
                   int total_width = -1);
+// The sequences whose DSpark draft steps run together, a launch of each of a step's kernels for all of them (one
+// sequence: its own draft; a group of a round of several: regions/batch_rel.cpp), and where their steps' state lies,
+// a row a sequence.  Their order: the most drafts first, so that the sequences of a step are the first ones.
+struct DSparkSteps {
+  int n = 0;
+  flyx_seq* seq[kDraftGroupSeqs]{};
+  int end[kDraftGroupSeqs]{};  // each one's drafts: its steps are start .. end - 1
+  // [n] rows: the last token, the Markov state (rank), the joint row (2 rank + 2 hidden), its projection (3 rank), the
+  // Markov vector (rank), the Markov head's candidate scores (kDraftCandCap; one sequence whose heads are read whole:
+  // the vocabulary).
+  int* prev = nullptr;
+  float *state = nullptr, *joint = nullptr, *jout = nullptr, *markov = nullptr, *bias = nullptr;
+  // [n][rank]: the Markov embedding's rows of the last tokens.  Null (one sequence): read into its joint row.
+  float* w1 = nullptr;
+};
+// DSpark's draft steps from `start` of sequences whose block has run.  Step 0's rows of the block's normed rows hn
+// (hidden apart) and of the head's scores of them (ld apart) are the sequences' in their order; a later step's
+// follow the step's before it, a row for each sequence that has the step, in their order: one sequence's step i is
+// row i (the rows dspark_draft keeps in the sequence's own buffers).  Each sequence gets its draft of every step,
+// its confidence and margin, what its steps alone give it.
+void dspark_draft_steps(const DSparkBlock& b, const DSparkSteps& g, int start, const float* hn, float* scores,
+                        const Launch& L);
 void dspark_context(const Pass& ps, const DSparkBlock& b, bool fused = false);
 // A block's own adapters (ABI 43) on its last linear (x its float32 input rows, ldx apart), added to rv.b.x; ldu:
 // RowNeeds::lora.  lora_begin then lora_in_end does the same for the linears that read one input,

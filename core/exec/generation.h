@@ -211,12 +211,15 @@ class Generation {
   // In the round phase with its reply going on: it will want rounds (round_ready: one now).
   bool in_rounds() const { return phase_ == Phase::kRounds && launching_; }
   bool round_ready() const;
+  // Rounds launched and not yet read.
+  int in_flight() const { return in_flight_; }
   // False: no round to launch now (not in the round phase, its reply over, or its rounds in flight at the limit).
   bool next_round(NextRound* out);
   // Candidate rounds for joint batch scheduling (core/speculation/batch_schedule.h); does not advance chooser state.
-  // Follow with commit_round() for the selected candidate before launching.
+  // Follow with commit_round() for the selected candidate before launching (room: RoundChooser::commit's, the rows
+  // the batch it goes out in leaves a lookup round of this generation's).
   bool round_candidates(std::vector<RoundCandidate>* out);
-  void commit_round(const RoundChoice& choice, NextRound* out);
+  void commit_round(const RoundChoice& choice, NextRound* out, int room);
   void launched(const NextRound& r) {
     launch_ms_[in_flight_] = kUntimed;  // batched: the time between reads is the batch's
     launch_at_[in_flight_] = 0;
@@ -235,6 +238,9 @@ class Generation {
   bool prefill(bool wait);
   bool finish_prefill();
   bool checkpoint_prompt_end();
+  // The session's chooser with the engine's rounds, and whether this reply's rounds may look drafts up in the sequence.
+  RoundChooser& rounds_configured();
+  bool lookup_rounds() const;
   // How a fresh prefill of the prompt, under this request's boundaries, ends its passes (no last pass for an
   // alignment above 1 or passes of a round's rows: no round tails there).
   FreshPasses fresh_passes() const;

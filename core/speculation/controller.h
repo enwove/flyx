@@ -227,6 +227,11 @@ class SpecController {
   double expected_tokens(int drafter, int width, bool drafter_estimate = false) const;
   // Tokens round i is expected to give (a tree: its trunk's and its branches'; a tree without a trunk: its own).
   double round_tokens(size_t round, bool drafter_estimate = false) const;
+  // The acceptance of drafter's draft at `position` (its drafts before it accepted): the moving average's, or the
+  // drafter estimate's.
+  double acceptance(int drafter, int position, bool drafter_estimate = false) const {
+    return accept_at(drafter, position, drafter_estimate);
+  }
   // Round i's cost at a context of `context` tokens: the cost model's (reset's `costs`), else the load's; kLeastMs at
   // least (the rates divide by it).
   static constexpr double kLeastMs = 1e-3;

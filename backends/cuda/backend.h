@@ -137,6 +137,11 @@ inline void destroy_side(SideStream& s) {
 //   stacks=0              every run of one block type in a stack its own round launch (gemm_blocks_staged_runs)
 //   round_glu=0           a round's SwiGLU in a kernel of its own, not in the gate|up GEMM (block weights, 8 bits)
 //   side_stream=0         a round's narrow GEMMs of a stack after its wide ones, not beside them on a second stream
+//   round_wide=16|32      a wide round's rows of a GEMM on packed weights in 8 bits a launch takes (the GPU table's
+//                         blocks_round_wide, else 16); the same bits
+//   batch_rows=16..64     the rows a round of several sequences takes in all (the GPU's own table's batch_rows, else
+//                         16), on a model whose shared rounds take a wide round's rows: its sessions are laid out
+//                         for them (16 on any other model, whatever the option says); the same bits
 //   lora_lanes=1|2|4|8    measurement: an adapter's second product with that many lanes an output (or the most below
 //                         it its rank divides into), not lora_lanes' choice; other bits
 //   lora_glu=0            gate's and up's adapter products in lora_up, not taken by the SwiGLU (one-lane ranks)
@@ -214,6 +219,13 @@ inline void destroy_side(SideStream& s) {
 //                         build compiles non-original configurations only for fused gate|up in the row bands and
 //                         architectures its tables reach, so forcing a non-original override requires
 //                         FLYX_TUNE_CANDIDATES=ON.
+//   moe_expert_tasks=N    the rows from which a staged expert dp4a GEMM takes whole experts as its tasks (NVFP4's
+//                         planes in 8 bits and Q8_0: an expert's weights read and decoded once for all its pairs);
+//                         0: never; without the option the GPU's tuning table's, by block type.  The same bits.
+//   moe_expert_spread=N   the pairs from which such a task can take two task slots, each half of the grid's column
+//                         blocks (an expert of more pairs than most of the call's: its blocks, which last longer,
+//                         start early in the grid); 0: one slot a task; without the option the GPU's tuning
+//                         table's.  The same bits.
 enum class WaitMode { poll, spin, automatic };  // option wait=poll|spin|auto
 enum class PageableKvMode { off, on, automatic };  // option pageable_kv=off|on|auto
 struct BackendOptions {
@@ -222,8 +234,9 @@ struct BackendOptions {
   int bus_bill = 0;  // measure one fixed-width round per this many decode launches
   // At a request's end, pin this many more of the session's checkpoint slots (the ones its next checkpoints take),
   // between requests, rather than at the next request's first checkpoints on its way to the first token (cudaHostAlloc
-  // of a slot: 14-67 ms for Inkling-2-Mini's 107-205 MiB).  0: each slot at its first checkpoint.  The bytes are the
-  // ones the session's budget counts already (dry_host_bytes); the bits are the same.
+  // of a slot: 10-35 ms for Inkling-2-Mini's 160 MiB, 188 MiB with DSpark's caches, on RTX PRO 6000 hosts).  0: each
+  // slot at its first checkpoint.  The bytes are the ones the session's budget counts already (dry_host_bytes); the
+  // bits are the same.
   int checkpoint_ahead = 0;
   bool profile = false, graphs = true, fusion = true;
   interfaces::DraftWeightsMode draft_weights = interfaces::DraftWeightsMode::kAuto;
@@ -241,6 +254,13 @@ struct BackendOptions {
   bool tuning_defaults = false;  // tuning=defaults
   std::string tuning_table;      // tuning=NAME
   bool pdl_given = false;        // option pdl was given: the GPU table's default does not apply
+  bool guess_k_given = false;    // ... option guess_k (or its environment spelling), prefetch_k: the GPU table's
+  bool prefetch_k_given = false; // counts of guessed experts do not apply
+  bool ahead_blocks_given = false;  // ... option ahead_blocks: nor its count of blocks that ask L2 ahead
+  bool attn_round_far_given = false;  // ... option attn_round_far: nor its far key tiles of a round's row
+  bool attn_far_pairs_given = false;  // ... option attn_far_pairs: nor its rows times far keys of a prompt pass
+  bool round_wide_given = false; // option round_wide was given: the GPU table's blocks_round_wide does not apply
+  bool batch_rows_given = false; // option batch_rows was given: nor the GPU table's batch_rows
   bool full_draft_head = false;  // draft_head=full: draft logits from the whole (NVFP4) head, not draft_pick
   // eagle4_tree=BEAMxSTEPS: EAGLE-4's draft trees, the nodes a step keeps and the steps a tree takes (0: as its width
   // asks, eagle4_tree_steps(): 2 width / 3)
@@ -329,6 +349,9 @@ struct BackendOptions {
   int vision = FLYX_VISION_DEV_DISK;         // vision=disk (0: temp file, 0 VRAM/RAM), host (1), gpu (2), auto (3)
   int vision_quant = FLYX_VISION_QUANT_Q8;   // vision_quant=q8 (0), exact (1), nvfp4 (2)
   int wide = 0;                  // wide=auto (0: wide lookup rounds where the GPU has room, open_model), 0 (1), 1 (2)
+  // batch_rows=N: the rows a round of several sequences takes in all where the model's shared rounds take a wide
+  // round's rows (settle_rows); take_table_counts: the GPU's own table's unless the option was given.
+  int batch_rows = FLYX_MAX_ROWS;
   int strata_copy_slots = 2;
   int strata_copy_chunks = 0;  // 0: auto (copy_ring_geometry)
   bool strata_copy_timing = false;
@@ -492,6 +515,14 @@ void gemm_presplit(const Lin& W, int N, int K, float* y, int ldy, int rows, bool
                    const float* bias = nullptr);
 // Whether gemm reads a round's 1..16 rows of x as three bf16 parts, which a producer may then write itself.
 bool gemm_reads_split(const float* x, int ldx, const Lin& W, int K, const Launch& L);
+// A round's projections on packed weights of one type whose inputs, in 8 bits, are in the launch's scratch already,
+// one input after the other (gemm_blocks_round_group): each run the bits of gemm_presplit on its input's rows.
+void gemm_group(const RoundGroupRun* runs, int n, int inputs, int K, int rows, const Launch& L, bool asked = false);
+// A sparse MoE's router logits y = x W^T where gemm reads W's exact float32 values (a round's rows, a pass of 16 or
+// fewer) and the router has more than 128 outputs: gemm's bits from a launch that asks for the weights ahead of the
+// rows (router_f32).  False where gemm reads W otherwise and for 128 outputs or fewer (linear_f32's kernel of eight
+// warps an output, whose order of sums is not router_f32's): nothing is launched.
+bool gemm_router(const float* x, int ldx, const Lin& W, int N, int K, float* y, int ldy, int rows, const Launch& L);
 // A prefill MLP (rows > 16): gate|up with SwiGLU in the GEMM's epilogue (the
 // scratch's bf16 rows in, its glu rows out), then a GEMM on those rows.
 void gemm_glu_presplit(const Lin& W, int I, int K, int rows, const Launch& L);
@@ -534,7 +565,8 @@ struct RowBufs {
   HybridVisit* hybrid_visit = nullptr;
   int *hybrid_ids = nullptr, *hybrid_copy = nullptr;
   float* moe_guess = nullptr;  // rounds: the experts' scores moe_prefetch guesses from (n_experts floats), then
-                              // the mixed row moe_guess_scores reads (hidden floats)
+                              // the rows' mixed residual, the first of which moe_guess_scores reads (hidden floats
+                              // a row, up to FLYX_MAX_ROWS rows)
   // moe_act: the activations in float32, or in bf16 where a fused round's gate|up GEMM writes the down GEMM's input
   float *moe_w = nullptr, *moe_gu = nullptr, *moe_act = nullptr;
   MoeScratch moe_sc{};  // the expert GEMMs' staged inputs, their grouping and the down projection's slots
@@ -557,6 +589,8 @@ struct RowNeeds {
   bool glu = false;                         // non-packed MLP weights (prefill gemm_glu_staged)
   int k_max = 0;                            // largest GEMM K: the scratch staging GEMM inputs is sized by it
   bool q8 = false;  // weights with inputs in 8 bits: a prefill scratch holds their GEMMs' runs of K side by side
+  size_t round_q8 = 0;  // the 8-bit values a round's group launch stages at most (RelAttnBlock::in_group: its three
+                        // inputs of FLYX_MAX_ROWS rows), which a round set's scratch holds (scratch_bytes)
   int ple_embed = 0, ple_input = 0, ple_heads = 0;
   int hc_streams = 0, index_proj = 0, index_group = 0, index_keep = 0;
   int max_bank = 0, max_loop_rank = 0;      // Inkling-2 AttnRes bank depth & loop gate rank
@@ -666,13 +700,17 @@ struct PlanGraph {
   size_t bytes = 0;       // its counted graph's (graph_size); 0 where its round's capture failed
   int mtp_steps = 0;      // its MTP draft steps
   bool counted = false;
+  int target = 0;         // the class of its target among the model's round plans (runner.cpp target_class); 0: none yet
 };
 // A graph the session launched in its last kGraphRecent rounds stays when another needs room: that round runs without
 // a graph instead, and the session tries no other capture for kGraphRecent rounds (rounds of kinds that alternate
 // never take each other's place, round after round).
 constexpr unsigned long long kGraphRecent = 8;
 
-// Fixed-capacity graph cache key for a batch round (no heap allocation per launch).
+// Fixed-capacity graph cache key for a batch round (no heap allocation per launch).  A graph of a round's rows alone
+// (launch_batch: a stack whose rows' pass launches nothing of a sequence's own) has one entry: the lead sequence,
+// whose buffers hold the rows, the target's class in `plan` and the rows with kRowsGraph in `flags`.
+constexpr int kRowsGraph = 1 << 30;
 struct BatchKey {
   int n = 0;
   bool cert = false;
@@ -707,34 +745,106 @@ struct BatchDFlash {
   int ld_dproj = 0, ld_dact = 0;
 };
 
+// A round's sequences that draft with DSpark together (regions/batch_rel.cpp; the sequences of a group in one
+// launch of each kernel).  Their block rows, `rows` of them: the rows of a round of several sequences
+// (BatchRounds::seq_rows), a group's after the rows of the groups before it: the residual, the normed rows, the
+// projections (ld_proj a row), the attention's and SwiGLU's rows (ld_act), the queries, the drafts' normed rows and
+// the attention's partials.  `seqs` rows, a row a sequence (a drafting sequence has two block rows and more, and a
+// round FLYX_MAX_ROWS sequences at most): its anchor and the anchor's embedding (the target's hidden width); the
+// draft steps' state: its last token, its Markov state and vector (the Markov rank), its joint row (2 rank + 2
+// hidden) and that row's projection (3 rank), the Markov head's candidate scores (kDraftCandCap) and the Markov
+// embedding's row (rank).
+struct BatchDSpark {
+  int rows = 0, seqs = 0;
+  float *x = nullptr, *h = nullptr, *proj = nullptr, *act = nullptr, *q = nullptr, *hn = nullptr, *part = nullptr;
+  int ld_proj = 0, ld_act = 0;
+  int *tok = nullptr, *prev = nullptr;
+  float *emb = nullptr, *state = nullptr, *joint = nullptr, *jout = nullptr, *markov = nullptr, *bias = nullptr,
+        *w1 = nullptr;
+};
+
+// A round's drafting by its stack's drafter for the sequences that draft with it together (regions/batch_rel.cpp
+// rel_draft), for the model's report: those sequences, the groups they drafted in, and the groups of them that ran
+// on the round's side stream.
+struct DraftGroups {
+  int seqs = 0, groups = 0, side = 0;
+};
+
 // Rounds of several sequences (runtime/runner.cpp launch_batch, regions/batch.cpp): each sequence's
-// rows after the one before it, at most FLYX_MAX_ROWS in all, borrowing the lead sequence's row/logits/cert buffers on
-// the batch stream (every participating sequence is synchronised on ready_ev / done).  Its graphs are kept by the
-// sequences and plans they ran, each in its sequences' rooms for graphs: an equal share of what it takes in each
-// one's graph_held.
+// rows after the one before it, at most FLYX_MAX_ROWS sequences and seq_rows rows in all, borrowing the lead
+// sequence's row/logits/cert buffers on the batch stream (every participating sequence is synchronised on ready_ev /
+// done).  Its graphs are kept by the sequences and plans they ran, each in its sequences' rooms for graphs: an equal
+// share of what it takes in each one's graph_held; a graph of a round's rows alone (kRowsGraph) by the lead
+// sequence, the rows and the target, in the lead's room.
 struct BatchRounds {
-  static constexpr size_t kMaxGraphs = 64;        // LRU cap on cached batch graphs
+  // LRU cap on cached batch graphs: a graph of the rows alone for every count of rows a round takes
+  // (FLYX_MAX_WIDE_ROWS) of eight leads.  The sequences' rooms bound what the graphs hold; the cap only keeps their
+  // number finite, and a graph it drops costs a wait for the batch stream (drop_batch_graph).
+  static constexpr size_t kMaxGraphs = 8 * FLYX_MAX_WIDE_ROWS;
   static constexpr uint32_t kGraphWarmHits = 8;   // capture only once a batch combo repeats (avoids capture stalls)
+  // ... a graph of the rows alone at its key's second launch: its key is a lead and a count of rows, which come again
+  // for as long as that sequence leads rounds, whichever sequences the rows are and however they divide them (the
+  // sessions' widths change round by round: every count of rows the scheduler plans is such a key).
+  static constexpr uint32_t kRowsGraphWarmHits = 2;
   static constexpr size_t kMaxHitEntries = 256;
   struct CachedGraph {
     cudaGraphExec_t exec = nullptr;
     uint64_t used = 0;   // `launched` at its last launch
     size_t share = 0;    // in each of its sequences' graph_held
     unsigned long long ran[FLYX_MAX_ROWS]{};  // each sequence's seq_no at its last launch (BatchKey::seqs' order)
+    bool by_sequence = false;  // BatchPass::by_sequence of the round it holds
+    DraftGroups drafted{};     // BatchPass::drafted of the round it holds (a graph of a whole round: its drafting too)
+    std::vector<signed char> kernels;  // a graph of rows alone: BatchRounds::seq_kernels of the round it was made of
   };
   cudaStream_t st = nullptr;
-  SideStream side{};  // the round's narrow GEMMs of a stack beside its wide ones (Launch::side)
+  // The round's narrow GEMMs of a stack beside its wide ones (Launch::side); ahead of the rows' pass, every other
+  // group of the sequences that draft together (regions/batch_rel.cpp rel_draft).
+  SideStream side{};
   BatchDFlash dflash{};     // allocated only when the model has a DFlashBlock with 2 * block <= FLYX_MAX_ROWS
+  BatchDSpark dspark{};     // allocated only when the model has a DSparkBlock and its rounds the tables below
+  // A stack of relative-position attention (regions/batch_rel.cpp): the round's tables on the device, seq_entries
+  // RelSeq (seq_rows a ShortConv state: a row's sequence in that state's launches), written for each round from
+  // one of kSeqSlots page-locked copies in turn; seq_ev: a slot's last upload has run.  Null: none.
+  // seq_rows: the most rows such a round takes, every sequence's together (flyx_bmodel::batch_rows: the round's
+  // rows lie in its lead sequence's buffers and logits, which hold that many).
+  static constexpr int kSeqSlots = 4;
+  RelSeq *seq_dev = nullptr, *seq_host = nullptr;
+  size_t seq_entries = 0;
+  int seq_rows = FLYX_MAX_ROWS;
+  unsigned seq_slot = 0;
+  cudaEvent_t seq_ev[kSeqSlots]{};
+  // What picks the kernels of the round's attention launches, a value a relative attention block (seq_tables writes
+  // them with the tables: rel_seqs_kernels; -1: sequences a launch does not take together), and whether the rows'
+  // pass of this model's rounds is kept as a graph of its own (false once such a pass launched a sequence's own).
+  std::vector<signed char> seq_kernels;
+  bool rows_graphs = true;
+  // A stack of hyper-connections (regions/batch_hc.cpp): a stream a sequence past the round's first, on which that
+  // sequence's launches on its own state run beside the other sequences' (forked from the round's stream and joined
+  // back to it: seq_sides[0].fork, each one's join).  seq_abreast: the most of them the model's rounds take (0: none,
+  // its sequences launch one after the other); they are made as rounds of more sequences come (abreast).
+  std::vector<SideStream> seq_sides;
+  int seq_abreast = 0;
   cudaEvent_t done = nullptr;  // the last batch round: the sequences' streams wait for it
+  // The last batch round's lead sequence, whose logits hold the head's rows of all its sequences, and the lead's
+  // seq_no after it: the rows are that round's until the lead launches again (read_logits).  Null: none, or freed.
+  flyx_seq* last_lead = nullptr;
+  unsigned long long last_lead_no = 0;
   std::map<BatchKey, CachedGraph> graphs;
   std::map<BatchKey, uint32_t> hits;  // launches seen before graph capture
   bool graphs_ok = true;
-  long launched = 0, captured = 0, rows = 0, sequences = 0;  // batches of two sequences and more (verbose report)
+  // batches of two sequences and more (verbose report); graphed: those launched from a graph; by_sequence: those
+  // with a launch a sequence of a kernel on the sequences' own state (BatchPass::by_sequence); drafted: their
+  // drafting by the stack's drafter, summed (BatchPass::drafted)
+  long launched = 0, captured = 0, rows = 0, sequences = 0, graphed = 0, by_sequence = 0;
+  long draft_seqs = 0, draft_groups = 0, draft_side = 0;
   std::mutex mu;
   ~BatchRounds() {
     for (auto& g : graphs) cudaGraphExecDestroy(g.second.exec);
+    for (cudaEvent_t e : seq_ev)
+      if (e) cudaEventDestroy(e);
     if (done) cudaEventDestroy(done);
     destroy_side(side);
+    for (SideStream& s : seq_sides) destroy_side(s);
     if (st) cudaStreamDestroy(st);
   }
 };
@@ -1066,9 +1176,19 @@ struct flyx_bmodel : ModelAllocations {
   std::multiset<int> prefill_plans;  // the rows of every prefill plan alive (lower, plan_free; under prefill_mu)
   int prefill_align = 1;  // gdn_chunk_align() when every GDN block takes the chunked prefill recurrence
   int res16 = -1;         // residual16(): whether the model's prefill passes may keep the residual in bf16 (-1: unknown)
-  // The most rows a round may have: FLYX_MAX_WIDE_ROWS where lookup rounds may be wide (open_model), else
-  // FLYX_MAX_ROWS.  Each sequence's round buffers hold this many rows.
+  // The rows each sequence's round buffers hold (settle_rows): the most of given_rows and batch_rows.
   int wide_rows = FLYX_MAX_ROWS;
+  // The most rows one sequence's round may have: FLYX_MAX_WIDE_ROWS where lookup rounds may be wide (open_model) or
+  // DV's widest tree's, else FLYX_MAX_ROWS.
+  int given_rows = FLYX_MAX_ROWS;
+  // The rows a round of several sequences takes in all (the ABI's batch_rows; launch_batch's limit): the options'
+  // batch_rows (the GPU's own table's, or the option's) where the model's shared rounds take a wide round's rows
+  // (shares_wide_rounds), else FLYX_MAX_ROWS.
+  int batch_rows = FLYX_MAX_ROWS;
+  // The rows of a wide round the head scores at once (settle_rows): wide_rows where the head's round GEMM is its
+  // packed blocks' with inputs in 8 bits, whose launches take a wide round's rows; else FLYX_MAX_ROWS, the head 16
+  // rows at a time.  A session's logits hold them (flyx_seq::logit_rows).
+  int head_once_rows = FLYX_MAX_ROWS;
   // The rows of the widest round plan lowered, FLYX_MAX_ROWS at most (a wider one reads strata attention 16 rows at a
   // time): a session's strata scratch holds this many rows, whose log-sum-exps grow with its context.
   int round_rows = 1;
@@ -1133,12 +1253,20 @@ struct flyx_bmodel : ModelAllocations {
   std::string active_draft_weights;  // effective drafter precision ("nvfp4", "q8", "exact", or "" when none)
   std::shared_ptr<const void> draft_experts;  // the requantized draft-only experts' views (draft_experts.h)
   std::unique_ptr<flyx::cuda::BatchRounds> batch;  // rounds of several sequences
+  // Prompt passes' looped attention blocks by how their three loop gate controllers ran (the verbose report as the
+  // model closes): together (option loop_ctrl_stack), of those the ones on planes the block's mixes wrote (option
+  // attn_res_planes), and a controller a launch.
+  std::atomic<long> loop_together{0}, loop_mix_planes{0}, loop_each{0};
   // Round graphs: every round plan lowered (plan_free forgets it) and its graph's size, counted when a
   // session's room for graphs is first asked after it was lowered (graph_room, which seq_bytes counts).
   std::mutex graph_mu;
+  int targets = 0;  // the classes given to round plans' targets so far (PlanGraph::target; graph_mu)
   // Round graphs captured and instantiated, and the seconds they took (plan_facts: a switch's recapture).
   std::atomic<uint64_t> graph_captures{0}, graph_capture_ns{0};
   std::atomic<uint64_t> plan_epoch{0};  // the last plan plan_apply applied (ABI 64)
+  // Checkpoints whose rings went to host memory after them (runtime/runner.cpp: late_copy), and those given up there
+  // because rows had been launched past what the rings keep: close_model's verbose report.
+  std::atomic<uint64_t> late_copies{0}, late_lost{0};
   // Cached machine rates and key for plan_facts(): populated once per model so per-request calls do not re-probe.
   std::mutex plan_rates_mu;
   bool plan_rates_ready = false;
@@ -1291,6 +1419,34 @@ struct flyx_plan {
 
 namespace flyx::cuda {
 
+// A stack of hyper-connections whose sequences share a round (regions/batch_hc.cpp): its mixes, bodies' projections,
+// routed experts and head run once on every row, each sequence's gated delta nets, attention (QSA indexers and groups
+// included) and PLE window on its own rows.  Every layer and expert resident on the device (no offload runtime), a
+// PLE table the kernels read where it is (on the device, or in mapped host memory: not one fetched through a
+// sequence's stage), no adapters, and no drafter but the stack's own MTP layer.
+inline bool hc_round_model(const flyx_bmodel* m) {
+  if (m->need.hc_streams == 0 || m->offload || m->need.lora > 0) return false;
+  if (m->dflash_block >= 0 || m->dv_block >= 0 || m->eagle4_block >= 0 || m->dspark_block >= 0) return false;
+  for (const Block& b : m->blocks)
+    if (const auto* p = std::get_if<PleBlock>(&b); p && !p->table) return false;
+  return true;
+}
+
+// A model whose rounds of several sessions run one after the other (launch_batch's launch_serial_batch): run_batch's
+// row-by-row blocks have no QSA indexer (nor its cache of a K/V in host memory) or PLE outside a stack of
+// hyper-connections, which shares a round where hc_round_model says so.  A stack of relative-position attention
+// with its AttnRes bank, its MoE blocks and a DSpark drafter's taps and context share a round
+// (regions/batch_rel.cpp) where every layer and expert is resident on the device (no offload runtime: nothing
+// streamed, mapped or left to the CPU) and DSpark is the only drafter; MoE blocks or DSpark beside any other stack
+// do not.
+inline bool serial_batch_model(const flyx_bmodel* m) {
+  if (m->need.hc_streams > 0) return !hc_round_model(m);
+  if (m->need.index_proj > 0 || m->need.index_group > 0 || m->need.ple_embed > 0) return true;
+  if (m->need.max_bank > 0)
+    return m->offload || m->mtp_block >= 0 || m->dflash_block >= 0 || m->dv_block >= 0 || m->eagle4_block >= 0;
+  return m->need.moe_experts > 0 || m->dspark_block >= 0;
+}
+
 // The first node a round runs after its drafting (its drafter's, or the drafts it is given).
 inline size_t target_start(const flyx_plan* p) {
   size_t i = 0;
@@ -1299,8 +1455,10 @@ inline size_t target_start(const flyx_plan* p) {
 }
 
 // Key splits of a round's attention (the partials' slots): the tensor-core kernel uses up to 64, the float32 ones up
-// to kAttnCoresSplits (fewer at short contexts).
+// to kAttnCoresSplits (fewer at short contexts); a relative attention's round kernel its 48 and the 16 of its far
+// key tiles after them (kRelRoundPartSplits).
 constexpr int kRoundSplits = 64;
+static_assert(kRoundSplits >= kRelRoundPartSplits, "a round's partials hold rel_attention's far partials too");
 // What a round's attention reads of a cache with a low-bit copy: the cache (every position), the
 // copy (strata attention), or both, the copy's output replacing the rows at the switch or past it.
 enum StrataPhase { kStrataNone, kStrataAll, kStrataBoth };
@@ -1359,11 +1517,17 @@ struct flyx_seq {
   flyx::cuda::SideStream ple_side{};  // async PLE D2H / issue / collect / H2D stream overlapped with compute
   std::atomic<bool> ple_failed{false};
   // Rounds a failed call left unread, dropped by the next rewind, restore or whole snapshot load (check_idle): their
-  // writes may have gone past the position the host knows, which those recover from as from a failed PLE read.
+  // writes may have gone past the position the host knows, which those recover from as from a failed PLE read.  A
+  // round of several sequences that failed with work of it out (launch_batch) leaves its sequences the same way; no
+  // round is launched on such a sequence (validate_round) and no row of its logits is read (read_logits) before one
+  // of those recovers it.  A prompt pass or replay_head on such a sequence is the caller's error: neither is refused
+  // (after a failed PLE read both are: check_ple_io), and the device's position, round and seq_no may be ahead of
+  // the host's.
   bool unread_dropped = false;
   bool state_unknown() const { return unread_dropped || ple_failed.load(std::memory_order_acquire); }
-  // A batch member's round that failed after another member's went out (launch_serial_batch): its read reports this
-  // after its rounds before; a rewind, restore or snapshot load clears it.
+  // A batch member's round that failed after another member's went out (launch_serial_batch), or a round of several
+  // sequences that failed with work of it out on the batch's stream (launch_batch, which leaves each of its sequences
+  // unread_dropped too): its read reports this after its rounds before; a rewind, restore or snapshot load clears it.
   std::string failed_launch;
   int* route_error = nullptr;  // sticky invalid-ID flag for a streamed prefill
   flyx_bmodel* m;
@@ -1381,6 +1545,9 @@ struct flyx_seq {
   flyx::cuda::SideStream side{};  // a round's narrow GEMMs of a stack beside its wide ones (Launch::side)
   // A round's expert reads ahead (moe_prefetch): a stream of its own, so they never queue before Launch::side's GEMMs.
   flyx::cuda::SideStream expert_side{};
+  // A round's attention weights asked of L2 ahead of their launches (blocks_ahead): a stream of its own, so they
+  // queue neither before the experts' reads ahead nor before Launch::side's GEMMs.
+  flyx::cuda::SideStream ahead_side{};
   // Gathered rounds: the host-resident experts' copies beside the device-resident experts' GEMMs (gather_gate: the
   // gate|up copies are in).
   flyx::cuda::SideStream gather_side{};
@@ -1480,13 +1647,16 @@ struct flyx_seq {
   // The driver refused this session's adaptive conditional graph: its adaptive rounds run as flat rounds of the
   // checkpoint their policy prefers before any draft (runner.cpp: stops_on_device).
   bool stop_graph_failed = false;
-  // A wide round's relaxed acceptance (its logits held 16 rows at a time): each draft's logit in its parent's row
+  // A wide round's relaxed acceptance (its logits read 16 rows at a time): each draft's logit in its parent's row
   // (child_logits), FLYX_MAX_WIDE_ROWS - 1 of them; null without wide rows.
   float* child_z = nullptr;
 
   // scratch (head, sampling, DFlash2 drafter)
   int *drafts = nullptr, *dtok = nullptr, *cand = nullptr, *argi = nullptr;
   float *logits = nullptr, *argv = nullptr, *unary = nullptr, *hid = nullptr;
+  // The rows `logits` holds of a round's head: a round's 16 (or a block drafter's rows), or a wide round's where the
+  // head scores them at once (flyx_bmodel::head_once_rows).
+  int logit_rows = FLYX_MAX_ROWS;
   float* topv = nullptr;  // topk_rows' slices' candidates: top_rows x kTopkParts x 16
   int* topi = nullptr;
   int top_rows = 0;
@@ -1561,6 +1731,12 @@ struct flyx_seq {
   std::unique_ptr<flyx::cuda::BusBill> bus_bill;
   flyx::cuda::BusBill::OpenMaintenance open_maintenance;
   unsigned long long seq_no = 0, read_no = 0;
+  // Its last round ran with other sequences' (launch_batch): that round among the model's (BatchRounds::launched; 0:
+  // the last launch that scored its head was its own, own_entry: a round alone, a prompt pass that chose a token,
+  // replay_head) and its rows there, [shared_first, shared_first + shared_rows) of the round's, whose head rows the
+  // round's lead sequence holds (read_logits).
+  long shared_round = 0;
+  int shared_first = 0, shared_rows = 0;
   struct PendingOp {
     char kind = 0;  // 'P' prefill entry, 'R' round entry
     int rows = 0;   // rows the pass may write past `position`
@@ -1575,10 +1751,14 @@ struct flyx_seq {
   void update_write_hi() { write_hi.store(position + in_flight_rows(), std::memory_order_release); }
   // One past the highest position a pass or a round read since has written to the caches kept in a ring of slots
   // (KvBuf::swa_ring: the target's sliding-window layers, DSpark's, the MTP layer's, whose entries are a position
-  // behind), since a reset, restore or snapshot load set it to the position: such a ring holds
-  // [ring_hi - (ring - sink), ring_hi), the positions before that overwritten.  Prefill passes advance it without a
-  // round, past what the rounds' rollback span keeps (rewind_floor).
+  // behind), since a reset, restore or snapshot load set it to the position: such a ring holds no position before
+  // ring_hi - (ring - sink), those overwritten (a restore or a snapshot's load puts back the window before its
+  // position and the sink, no more: window_ring_keep).  Prefill passes advance it without a round, past what the
+  // rounds' rollback span keeps (rewind_floor).
   int ring_hi = 0;
+  // The position a restore or a snapshot's load last set the sequence to (0 since a reset): such a ring holds the
+  // window of no row before it.
+  int ring_from = 0;
   // The first position a rewind can return to: from there on, every ring still holds the window the row at that
   // position reads ([pos - window + 1, pos)).  A rewind to before it is outside the rollback window.
   int rewind_floor() const;
@@ -1627,6 +1807,7 @@ struct flyx_seq {
     if (stage_side.st) cudaStreamSynchronize(stage_side.st);
     if (side.st) cudaStreamSynchronize(side.st);
     if (expert_side.st) cudaStreamSynchronize(expert_side.st);
+    if (ahead_side.st) cudaStreamSynchronize(ahead_side.st);
     if (gather_side.st) cudaStreamSynchronize(gather_side.st);
     if (qsa_side.st) cudaStreamSynchronize(qsa_side.st);
     if (qsa_stage_side.st) cudaStreamSynchronize(qsa_stage_side.st);
@@ -1665,6 +1846,7 @@ struct flyx_seq {
     flyx::cuda::destroy_side(side);
     if (expert_read) cudaEventDestroy(expert_read);
     flyx::cuda::destroy_side(expert_side);
+    flyx::cuda::destroy_side(ahead_side);
     if (gather_gate) cudaEventDestroy(gather_gate);
     flyx::cuda::destroy_side(gather_side);
     flyx::cuda::destroy_side(qsa_side);
@@ -1694,6 +1876,20 @@ struct flyx_seq {
   // pinning hundreds of MB of host RAM at session creation.
   size_t ckp_slot_bytes = 0;
   unsigned char* ckp_arena[FLYX_CHECKPOINTS]{};
+  // A checkpoint whose rings' sinks and windows are still to be copied to host memory (runtime/runner.cpp: late_*):
+  // checkpoint() copies the recurrent state at once and leaves the rings' part for the request's end, so that
+  // neither a reply's first token nor its rounds wait for it.  `pos`: the checkpoint's position.  The rings hold what
+  // it copies until a row at pos + ckp_room is written (window_ring_keeps: the rounds and passes from pos write the
+  // slots past the window), and no launch writes that far while it is still to copy (late_before; a copy that finds
+  // rows launched that far all the same is not made, and its checkpoint is given up).
+  struct LateCopy {
+    bool on = false;
+    int pos = 0;
+  };
+  LateCopy ckp_late[FLYX_CHECKPOINTS]{};
+  // The rows every ring a checkpoint copies late holds beside its sink and its window (the fewest of them); -1: no
+  // such ring.  Without one, or with a ring that has no room (0), every checkpoint is copied whole at once.
+  int ckp_room = -1;
   // K/V positions [0, device_positions) in device memory, the rest in host memory: the caches whose
   // device part is shorter than the context are address ranges mapped from both (tiered_alloc), each with a view
   // whose rest is a device staging the caches of its role share (an attention reads one layer's at a time).
@@ -2070,6 +2266,7 @@ struct ResState {
   float* x_cur = nullptr;            // active residual buffer (rv.b.x or rv.b.post_out)
   PendingPostConv pending{};         // deferred post_conv to fuse into next sublayer
   bool expert_work = false;          // this pass forked onto expert_side and must rejoin before leaving capture
+  bool ahead_work = false;           // ... onto ahead_side, likewise
   const PleBlock* pass_ple = nullptr;  // first disk-backed PLE block in this pass for early prefetch
   bool ple_prefetched = false;       // this pass forked onto ple_side and must rejoin before leaving capture
   int ple_prefetched_state = -1;     // sconv state index of the prefetched PleBlock
@@ -2085,6 +2282,7 @@ struct ResState {
   const AttnBlock* normed = nullptr;  // the attention whose norm's 8-bit rows the node before it wrote (moe_layer)
 };
 
+struct BatchPass;
 struct Pass {
   flyx_plan* p;
   flyx_seq* s;
@@ -2113,6 +2311,10 @@ struct Pass {
   bool next_fused = false;                  // whether that next node uses a fused override
   SplitRound* split = nullptr;  // records host boundaries during split capture
   BusBill* audit = nullptr;
+  // A round of several sequences whose every row this pass holds (run_batch's pass of the layers that run row by row
+  // on the model's stack of a shared round, regions/layers.h SharedRows::all): what reads or writes a sequence's own
+  // state runs for each of its sequences on its rows.  Null: the pass of one sequence, s.
+  const BatchPass* batch = nullptr;
   // Row classes (bit 0: fewer than kHybridTakeWideRows rows, bit 1: more) whose rounds the per-token hybrid runs
   // plain: their MoE layers record none of the hand-off (hybrid_round).
   uint8_t hybrid_plain = 0;
@@ -2186,8 +2388,38 @@ struct BatchPass {
   RowView v;               // all the rows
   int rows = 0;
   bool cert = false;       // every sequence chooses with the certified head
+  // A stack of relative-position attention: this round's tables (seq_tables), the host's copy and the device's,
+  // seq_rows entries a ShortConv state (BatchRounds::seq_rows).
+  const RelSeq *seqs = nullptr, *seqs_dev = nullptr;
+  int seq_rows = FLYX_MAX_ROWS;
+  // run_batch says so: a kernel on a sequence's own state ran a launch a sequence (the generic layers; caches one
+  // launch does not take together) where the round's tables give one launch for every sequence's rows.
+  mutable bool by_sequence = false;
+  // The stack's drafter says so: the round's sequences that drafted with it together, their groups and the groups on
+  // the side stream (regions/batch_rel.cpp rel_draft).
+  mutable DraftGroups drafted{};
+  // launch_batch sets rows_graph while it captures the rows' pass as a graph of the rows alone, which the rounds of
+  // other sequences launch too: nothing one sequence launches for itself may be in it.  What launches such a thing in
+  // run_batch calls own_launch first: in that capture it throws (the capture ends without a graph) and own_refused
+  // says so.
+  bool rows_graph = false;
+  mutable bool own_refused = false;
+  void own_launch() const {
+    if (!rows_graph) return;
+    own_refused = true;
+    throw std::logic_error("run_batch: a sequence's own launch in a graph of the round's rows");
+  }
 };
-void run_batch(const BatchPass& bp);
+// run_batch's parts: the whole round, or its three parts apart, for a round whose rows' pass launches nothing of a
+// sequence's own (a stack of relative-position attention with its tables: launch_batch keeps that pass as a graph
+// of the rows alone): what is launched on the sequences' own state ahead of the rows (their drafting, their rows'
+// tokens), the rows' pass up to the head's logits, and what is launched on it after the rows (their choice, accept
+// and commit; a drafter's context).
+enum BatchPart { kBatchRound, kBatchBefore, kBatchRows, kBatchAfter };
+void run_batch(const BatchPass& bp, BatchPart part = kBatchRound);
+// Whether a target's node is of the rows' pass (kBatchRows): a block on every row, a tap of the rows, the AttnRes
+// bank's and the loop's nodes.  The others are each sequence's own (its accept and commit, a drafter's context).
+bool rows_node(const flyx_node& n);
 // Whether run_batch computes a plan's target nodes: embeddings, gated delta nets, attention without gpt-oss's biases,
 // sinks or window, MLPs and the head (a sparse MoE, gpt-oss's attention: each sequence's round alone).  Checked before
 // anything of the batch is queued.
@@ -2229,9 +2461,29 @@ void free_loan_prefill(flyx_bmodel* m, flyx_plan* p);
 size_t prefill_rows_bytes(const flyx_bmodel* m, int rows);
 // The options' kernel tuning table (kernels.tuning) for device 0: none with tuning=defaults, the one tuning= names
 // (refused, saying why, where it is no table or not compiled for the loaded code), else the GPU's own or its
-// architecture's (gemm_tuning_auto; *arch_cc where given).  open_model and estimate_load share it, so an estimate sizes
-// a session's round scratch (gemm_tuning_nvfp4_planes_at) as the open does.
+// architecture's (gemm_tuning_auto; kernels.tuning_arch says which, and *arch_cc where given).  open_model and
+// estimate_load share it, so an estimate sizes a session's round scratch (gemm_tuning_nvfp4_planes_at) as the open
+// does.
 bool resolve_tuning(BackendOptions* r, std::string* why, int* arch_cc = nullptr);
+// The counts of the options' table into the options, where the options name none: its guessed experts (guess_experts,
+// prefetch_experts), its far key tiles of relative-position attention (attn_round_far, a round's row; and
+// attn_far_pairs, a prompt pass), the rows a launch of a wide round's packed GEMMs takes (blocks_round_wide), the
+// blocks a wide round's relative attention gives a row and KV head (rel_round_wide_waves, rel_round_wide_least) and
+// the rows a round of several sequences takes (batch_rows).  A count is the measurement of the GPUs the table names,
+// so a GPU that runs the table as its architecture's (arch_cc, as resolve_tuning gives it: no table of its own)
+// keeps the options' own: no far tile on tensor cores in a round, whose rows then have the float32 kernel's bits on
+// every such GPU.  open_model and estimate_load share it, so an estimate sizes a session's rows (settle_rows) as the
+// open does.
+void take_table_counts(BackendOptions* r, int arch_cc);
+// Whether a model's rounds of several sequences take a wide round's rows (more than FLYX_MAX_ROWS in all): a stack
+// of relative-position attention that shares rounds (rel_round_model), a head that scores a wide round's rows at
+// once (its round GEMM its packed blocks' with inputs in 8 bits) and every MoE block on its fused layer for such
+// rows (MoeBlock::wide_fused: the generic layer launches a sequence at a time, which no rows' graph holds).
+bool shares_wide_rounds(const flyx_bmodel* m);
+// A stack of relative-position attention whose sequences share rounds (regions/batch_rel.cpp): its AttnRes bank, each
+// attention block's visit a ShortConv state of its own (a state's table holds the K/V cache of the one block whose
+// visit the state is), and batches that do not run a sequence at a time (serial_batch_model).
+bool rel_round_model(const flyx_bmodel* m);
 // A model's row needs, the passes' alignment and the rounds' widest rows (open, and the load estimate's sizing).
 void settle_rows(flyx_bmodel* m, const flyx_model_desc& d,
                  std::optional<uint64_t> free_after_weights = std::nullopt);
@@ -2319,6 +2571,18 @@ void sleep_us(int64_t us);
 // runtime/runner.cpp
 int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens,
                  int32_t n);
+// Testing: the next round of several sequences that runs its rows together and comes to `point` fails there, once,
+// as a driver call refused there would.  kBatchFaultRows: the launch of its rows, their graph's or the first of
+// their kernels (a graph of the whole round refused: nothing of the round is out; in every other case the round
+// is, out once its launches begin).  kBatchFaultOwn (the rounds whose rows are a graph apart from their sequences'
+// own launches): behind those launches after the rows, each sequence's accept and commit out and its ring entry not
+// copied.  kBatchFaultDone: behind the round's last launch, at its events.  kBatchFaultNone: none.
+enum BatchFault { kBatchFaultNone, kBatchFaultRows, kBatchFaultOwn, kBatchFaultDone };
+void batch_fault_for_test(int point);
+// What a stack's shared rounds ask of a batch (regions/layers.h SharedStack::shares): a request under a relaxed
+// acceptance rule; two round plans that run the same nodes after their drafting, by the same implementations.
+bool relaxed(const flyx_gen_params* g);
+bool same_target(const flyx_plan* a, const flyx_plan* b);
 void sync_stream(flyx_seq* s);
 void set_params(flyx_seq* s, int position, int anchor, int round);  // and forget_canvas
 void reset_state(flyx_seq* s, int anchor);

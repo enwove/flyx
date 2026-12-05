@@ -3352,6 +3352,7 @@ const flyx_backend_api kApi = {
     vision_room,
     nullptr,  // host_pinned: it pins no memory for a device
     warm_prefill_rows,
+    nullptr,  // batch_rows: a round of several sequences takes FLYX_MAX_ROWS rows in all (launch_batch)
 };
 
 }  // namespace

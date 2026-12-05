@@ -19,7 +19,6 @@ void RoundChooser::configure(const std::vector<int>* widths, const std::vector<i
   lookup_widths_ = lookup_widths;
   lookup_cost_ = lookup_cost_ms;
   lookup_costs_ = lookup_costs;
-  lookup_accept_ = 0.75;
   shared_ = shared;
   int n_drafters = 0;
   for (size_t i = 0; i < widths->size(); ++i) n_drafters = std::max(n_drafters, (*drafters)[i] + 1);
@@ -33,6 +32,15 @@ void RoundChooser::configure(const std::vector<int>* widths, const std::vector<i
   ratio_sum_.assign(size_t(n_drafters), 0.0);
   ratio_n_.assign(size_t(n_drafters), 0.0);
   spec_.reset(widths, drafters, cost_ms, trunks, cost_per_token, cost_at, shared, &priced_);
+  narrowest_.assign(size_t(n_drafters), -1);
+  unread_.assign(size_t(n_drafters), {});
+  for (size_t i = 0; i < widths->size(); ++i) {
+    const int d = (*drafters)[i];
+    if (d < 0 || (*widths)[i] < 1 || (*widths)[i] + 1 > FLYX_MAX_ROWS || spec_.is_tree(i) || spec_.keeps_state(i))
+      continue;
+    int& n = narrowest_[size_t(d)];
+    if (n < 0 || (*widths)[i] < (*widths)[size_t(n)]) n = static_cast<int>(i);
+  }
   stoppers_.clear();
   if (adaptive_checkpoints && !adaptive_checkpoints->empty()) {
     double plain_ms = 1.0;
@@ -64,6 +72,7 @@ void RoundChooser::configure(const std::vector<int>* widths, const std::vector<i
 void RoundChooser::begin(bool lookup, bool wide, bool adaptive) {
   lookup_on_ = lookup && lookup_widths_ && !lookup_widths_->empty();
   lookup_mode_ = false;
+  passed_ = 0;
   rests_until_ = 0;
   wide_ok_ = wide;
   adaptive_on_ = adaptive;
@@ -87,11 +96,14 @@ const flyx_stop_policy* RoundChooser::stop_policy(int drafter) const {
   return stoppers_[size_t(drafter)].ready() ? &stoppers_[size_t(drafter)].policy() : nullptr;
 }
 
-double RoundChooser::lookup_rate(size_t k) const {
-  const double p = std::clamp(1.0 - miss_ / look_, 0.0, 1.0 - 1e-9);
+double RoundChooser::lookup_tokens(size_t k, bool probe) const {
+  const double missed = probe ? kLookPriorMisses / kLookPriorDrafts : miss_ / look_;
+  const double p = std::clamp(1.0 - missed, 0.0, 1.0 - 1e-9);
   const int w = (*lookup_widths_)[k];
-  return (1.0 + p * (1.0 - std::pow(p, w)) / (1.0 - p)) / lookup_cost(k);
+  return 1.0 + p * (1.0 - std::pow(p, w)) / (1.0 - p);
 }
+
+double RoundChooser::lookup_rate(size_t k) const { return lookup_tokens(k, false) / lookup_cost(k); }
 
 double RoundChooser::lookup_cost(size_t k) const {
   if (lookup_costs_ && lookup_cost_ && k < lookup_cost_->size())
@@ -126,12 +138,34 @@ double RoundChooser::Priced::unscaled(size_t round, int context) const {
 
 double RoundChooser::Priced::cost(size_t round, int context) const {
   const int d = (*drafters)[round];
-  const bool chain = d >= 0 && !(trunks && (*trunks)[round] != 0);
+  const bool chain = !shared && d >= 0 && !(trunks && (*trunks)[round] != 0);
   return unscaled(round, context) * (chain && size_t(d) < scale.size() ? scale[size_t(d)] : 1.0);
 }
 
 bool RoundChooser::looks_up(size_t context) const {
   return lookup_on_ && context >= rests_until_ && !spec_.keeps_state(size_t(spec_.peek(int(context))));
+}
+
+double RoundChooser::shared_tokens(size_t i, bool plain) const {
+  const int d = (*drafters_)[i];
+  const int w = (*widths_)[i];
+  if (d < 0 || size_t(d) >= unread_.size() || spec_.is_tree(i) || spec_.keeps_state(i)) return spec_.round_tokens(i);
+  // The drafter's first draft that has gone unread; round i the narrowest that puts it to the test?
+  int first = plain ? 0 : FLYX_MAX_ROWS;
+  for (int k = 0; k < first; ++k)
+    if (unread_[size_t(d)][size_t(k)] >= kUnreadRounds) first = k;
+  if (w <= first || w + 1 > FLYX_MAX_ROWS) return spec_.round_tokens(i);
+  for (size_t j = 0; j < widths_->size(); ++j)
+    if ((*drafters_)[j] == d && (*widths_)[j] > first && (*widths_)[j] < w && !spec_.is_tree(j) &&
+        !spec_.keeps_state(j))
+      return spec_.round_tokens(i);
+  double e = 1, p = 1;  // (SpecController::expected_tokens' sum)
+  for (int k = 0; k < w; ++k) {
+    const double a = spec_.acceptance(d, k);
+    p *= k < first ? a : std::max(a, spec_.acceptance(d, k, true));
+    e += p;
+  }
+  return e;
 }
 
 void RoundChooser::candidates(const std::vector<int32_t>& tokens, int in_flight, std::vector<RoundCandidate>* out) {
@@ -145,14 +179,22 @@ void RoundChooser::candidates(const std::vector<int32_t>& tokens, int in_flight,
         if ((*lookup_widths_)[k] <= static_cast<int>(proposal_.size())) max_lookup = static_cast<int>(k);
   }
   const int look = max_lookup >= 0 ? lookup_pick(max_lookup) : -1;
-  if (look >= 0 && lookup_due(size_t(look), context_)) {  // else the controller's round (lookup_pays)
+  // A lookup round where one is due (lookup_due; else the controller's round alone): the lookup rounds first, the
+  // one to launch the preferred one, each rated as lookup_due rates it (a reply's probe as before any lookup round
+  // was read: a copy expected); then the controller's rounds as the scheduler's other choices, for a round of
+  // several sessions that does not take the lookup round (none of them preferred, and no adaptive round: commit()
+  // rests the lookup that was passed over).
+  const bool looked_up = look >= 0 && lookup_due(size_t(look), context_);
+  offered_lookup_ = looked_up;
+  if (looked_up) {
     for (int k = 0; k <= max_lookup; ++k) {
       const int w = (*lookup_widths_)[size_t(k)];
       const bool wide = w > FLYX_MAX_ROWS - 1;
       if (wide && k != look) continue;
-      out->push_back({{true, size_t(k), w, -1}, 1.0 + lookup_accept_ * w, lookup_cost(size_t(k)), !wide, k == look});
+      out->push_back({{true, size_t(k), w, -1}, lookup_tokens(size_t(k), !probed_), lookup_cost(size_t(k)), !wide,
+                      k == look});
     }
-    return;
+    if (!cycle_.empty()) return;
   }
   // A round that runs alone: a tree's (launch_batch), or one of more rows than a round of several sessions holds.  (A
   // drafter's warm-up is no tree: it may go out with other sessions' rounds, its canvas pass a sequence at a time.)
@@ -165,6 +207,7 @@ void RoundChooser::candidates(const std::vector<int32_t>& tokens, int in_flight,
                     !alone(i), true});
     return;
   }
+  const bool preferred = !looked_up;  // (beside lookup rounds none of the controller's is the preferred round)
   bool forced = false, untried = false;
   size_t pref = static_cast<size_t>(spec_.preview(context_, FLYX_MAX_ROWS - 1, true, &forced, &untried));
   bool widened = false;
@@ -186,6 +229,9 @@ void RoundChooser::candidates(const std::vector<int32_t>& tokens, int in_flight,
     pref = wider;
   }
   const int pref_drafter = (*drafters_)[pref];
+  // Plain decoding is the controller's round: the scheduler's other choices are rated by the drafter estimate
+  // (shared_tokens).
+  const bool plain = pref_drafter < 0;
   // An intra-round stopping plan (adaptive) for a model drafter's chains; never DV's, whose rounds are trees and its
   // warm-up, and whose canvas follows its own rounds (keeps_state).  A run widened past what the drafter's adaptive
   // round reaches (e.g., a stretched DFlash2 width past its trained block) keeps its fixed width while the run holds.
@@ -194,8 +240,8 @@ void RoundChooser::candidates(const std::vector<int32_t>& tokens, int in_flight,
                   size_t(pref_drafter) < stoppers_.size() && run_width_ > stoppers_[size_t(pref_drafter)].max_width());
   const bool past_adaptive = in_wide_run && pref_drafter >= 0 && size_t(pref_drafter) < stoppers_.size() &&
                              (*widths_)[pref] > stoppers_[size_t(pref_drafter)].max_width();
-  const bool use_adaptive = adaptive_on_ && pref_drafter >= 0 && !spec_.is_tree(pref) && !spec_.keeps_state(pref) &&
-                            stop_policy(pref_drafter) != nullptr && !past_adaptive;
+  const bool use_adaptive = adaptive_on_ && preferred && pref_drafter >= 0 && !spec_.is_tree(pref) &&
+                            !spec_.keeps_state(pref) && stop_policy(pref_drafter) != nullptr && !past_adaptive;
   if (use_adaptive) {
     // Scored as the widest plan it reaches where the controller prefers a wider one: it verifies no more drafts.
     const int reach = stoppers_[size_t(pref_drafter)].max_width();
@@ -206,31 +252,64 @@ void RoundChooser::candidates(const std::vector<int32_t>& tokens, int in_flight,
     out->push_back({{false, pref, reach, pref_drafter, true}, spec_.round_tokens(scored), spec_.cost(scored, context_),
                     false, true});
     // Still offer the fixed preferred width as batchable so concurrent scheduling can batch cleanly.
-    out->push_back({{false, pref, (*widths_)[pref], pref_drafter, false}, spec_.round_tokens(pref),
+    out->push_back({{false, pref, (*widths_)[pref], pref_drafter, false}, shared_tokens(pref, plain),
                     spec_.cost(pref, context_), true, false});
   } else {
-    out->push_back({{false, pref, (*widths_)[pref], pref_drafter, false}, spec_.round_tokens(pref),
-                    spec_.cost(pref, context_), !alone(pref), true});
+    out->push_back({{false, pref, (*widths_)[pref], pref_drafter, false}, shared_tokens(pref, plain),
+                    spec_.cost(pref, context_), !alone(pref), preferred});
   }
-  // Probes, plain-best rounds and a drafter's that keeps a state keep their exact solo choice.
-  if (forced || pref_drafter < 0 || spec_.keeps_state(pref)) return;
+  // Probes and a drafter's rounds that keep a state keep their exact solo choice.
+  if (!forced && !spec_.keeps_state(pref)) alternates(pref, pref_drafter, untried, plain, out);
+}
+
+void RoundChooser::alternates(size_t pref, int pref_drafter, bool untried, bool plain,
+                              std::vector<RoundCandidate>* out) const {
+  auto alone = [&](size_t i) {
+    return ((*widths_)[i] > 0 && spec_.is_tree(i)) || (*widths_)[i] + 1 > FLYX_MAX_ROWS;
+  };
+  if (pref_drafter < 0) {
+    // Plain decoding is the better round at the session's own prices.  Among several sessions' rounds a row costs
+    // far less than a round of its own, so the scheduler may take a drafter's narrowest round instead.
+    for (const int i : narrowest_)
+      if (i >= 0)
+        out->push_back({{false, size_t(i), (*widths_)[size_t(i)], (*drafters_)[size_t(i)], false},
+                        shared_tokens(size_t(i), plain), spec_.cost(size_t(i), context_), true, false});
+    return;
+  }
   for (size_t i = 0; i < widths_->size(); ++i) {
     if (i == pref || alone(i) || spec_.keeps_state(i)) continue;  // DV's rounds never in place of another's
     const int d = (*drafters_)[i];
     // For an untried drafter, keep only its own widths so it still drafts once on round 1; otherwise also allow plain.
     if (d != pref_drafter && (untried || d >= 0)) continue;
-    out->push_back({{false, i, (*widths_)[i], d, false}, spec_.round_tokens(i), spec_.cost(i, context_), true, false});
+    out->push_back({{false, i, (*widths_)[i], d, false}, shared_tokens(i, plain), spec_.cost(i, context_), true,
+                    false});
   }
 }
 
-void RoundChooser::commit(const RoundChoice& choice, int in_flight) {
+void RoundChooser::commit(const RoundChoice& choice, int in_flight, int room) {
+  room_ = room;
   if (choice.lookup) {
     lookup_mode_ = true;
     probed_ = true;
+    passed_ = 0;
     spec_.restart();  // a round of none of the controller's plans: a drafter's state that follows its own is behind
     return;
   }
   if (in_flight == 0) lookup_mode_ = false;
+  // The drafts this round puts to the test: its drafter's first `width`; every other draft goes unread once more.
+  for (size_t d = 0; d < unread_.size(); ++d)
+    for (int k = 0; k < FLYX_MAX_ROWS; ++k) {
+      int& n = unread_[d][size_t(k)];
+      n = static_cast<int>(d) == choice.drafter && k < choice.width ? 0 : std::min(n + 1, kUnreadRounds);
+    }
+  // A lookup round was there to take and the scheduler took another of the session's rounds (the sessions' batch had
+  // no rows for it, or was the better batch without it): lookup rests as after a chance match, twice as long for
+  // every one passed over in a row, the session's rounds two in flight meanwhile.  It was not read: what the lookup
+  // rounds have shown stays as it is, and a reply's probe is still to come (probed_).
+  if (offered_lookup_) {
+    rests_until_ = size_t(context_) + (size_t(kLookupRest) << std::min(passed_, kPassedMost));
+    ++passed_;
+  }
   if (!cycle_.empty()) {
     ++cycled_;
     return;
@@ -287,10 +366,6 @@ void RoundChooser::result(const RoundChoice& round, bool emitted, int accepted, 
           wide_rounds_ = 0;
           wide_tokens_ = wide_ms_ = 0;
         }
-      }
-      if (round.width > 0) {
-        const double frac = static_cast<double>(std::min(accepted, round.width)) / round.width;
-        lookup_accept_ = 0.9 * lookup_accept_ + 0.1 * frac;
       }
       const int worth = std::min(kLookupWorth, round.width);
       if (accepted < worth) {  // a rest: the drafter's rounds, two in flight
@@ -354,8 +429,9 @@ void RoundChooser::result(const RoundChoice& round, bool emitted, int accepted, 
     run_width_ = run ? eff_w : 0;
   }
   // Text that also appears earlier, where a lookup round pays: launch nothing more until the round ahead is read,
-  // then draft by lookup from where it ends.
-  if (learn && in_flight > 0 && !lookup_mode_ && looks_up(tokens.size())) {
+  // then draft by lookup from where it ends.  Not where the session's rounds go out among other sessions' and those
+  // leave a lookup round no rows.
+  if (learn && in_flight > 0 && !lookup_mode_ && looks_up(tokens.size()) && lookup_widths_->front() + 1 <= room_) {
     lookup_.sync(tokens);
     int max_lookup = -1;
     if (lookup_.propose(tokens, lookup_widths_->back(), &proposal_) > 0)

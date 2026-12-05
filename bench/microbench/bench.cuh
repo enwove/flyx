@@ -56,6 +56,13 @@ static __global__ void k_fill_f(float* p, size_t n, uint32_t seed, float lo, flo
     p[i] = lo + span * float(h >> 8) * (1.f / 16777216.f);
   }
 }
+// K/V cache values (binary16) in [lo, lo + span).
+static __global__ void k_fill_kv(kv16* p, size_t n, uint32_t seed, float lo, float span) {
+  for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x) {
+    const uint32_t h = weight_hash(i, seed);
+    p[i] = __float2half_rn(lo + span * float(h >> 8) * (1.f / 16777216.f));
+  }
+}
 // bf16 values in [lo, lo + span).
 static __global__ void k_fill_bf16(bf16* p, size_t n, uint32_t seed, float lo, float span) {
   for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x) {
@@ -69,6 +76,21 @@ static __global__ void k_fill_bf16(bf16* p, size_t n, uint32_t seed, float lo, f
 extern Scratch g_bench_scratch;
 extern KernelOptions g_bench_opts;
 inline Launch BL(cudaStream_t st) { return Launch{st, &g_bench_scratch, &g_bench_opts}; }
+
+// The most rows of a wide round the benchmarks take (several sequences' rows together, or one sequence's given
+// drafts; the engine's most: FLYX_MAX_WIDE_ROWS).
+constexpr int kWideBenchRows = 48;
+// A scratch of its own (in *mem, for cudaFree) whose rounds stage up to `values` values in 8 bits, K up to k_max,
+// and hold the partial sums of a wide round's launch (kRoundWideRows rows).
+inline Scratch round_scratch(size_t values, int k_max, void** mem) {
+  ScratchRoom room;
+  room.round_q8 = values;
+  room.wide_rows = kRoundWideRows;
+  const size_t bytes = scratch_bytes(16, k_max, true, false, true, true, kPlanesStaged, room);
+  CK(cudaMalloc(mem, bytes));
+  CK(cudaMemset(*mem, 0, bytes));  // the tiles' counters start at zero
+  return scratch_carve(*mem, bytes, 16, k_max, true, false, true, true, kPlanesStaged, room);
+}
 
 // ms a call of f: three calls first, then the mean of `reps`.
 template <class F>
@@ -189,6 +211,12 @@ struct MoeBenchBuffers {
 // cuda_bench tune [FAMILIES] [FILE...] (tune.cu): this GPU's tuning table.
 int tune(int argc, char** argv);
 void bench_graphs(int argc, char** argv);  // graphs.cu
+void bench_loopstack(int argc, char** argv);  // loopstack.cu
 int bench_paging(int argc, char** argv);   // paging.cu
+void bench_relflash(int argc, char** argv);  // relflash.cu
+void bench_relround(int argc, char** argv);  // relround.cu
+void bench_sublayer(int argc, char** argv);  // sublayer.cu
+void bench_roundexp(int argc, char** argv);  // roundexp.cu
+void bench_loopctl(int argc, char** argv);  // loopctl.cu
 
 }  // namespace flyx::bench

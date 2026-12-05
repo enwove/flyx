@@ -412,6 +412,11 @@ Scheduler::~Scheduler() {
   }
   cv_.notify_all();
   if (thread_.joinable()) thread_.join();
+  if (opt_.verbose && shared_rounds_ > 0)
+    log::info("flyx: %ld rounds of several sessions, %ld of them refused by the backend (their sessions' rounds then "
+              "went out one at a time); %ld launches of such rounds, %ld of them with no round in flight behind them "
+              "(the host's turn: %.2f ms)",
+              shared_rounds_, refused_rounds_, launches_, alone_launches_, turn_ms());
   telemetry_->unloaded();  // its model's sessions and memory go with it; the server's telemetry counts on
 }
 
@@ -883,6 +888,7 @@ Scheduler::Start Scheduler::start(const std::shared_ptr<Job>& job, std::unique_p
 
 void Scheduler::advance_all() {
   if (running_.size() == 1) {  // alone: wait for the device, as a request always did
+    first_read_ms_ = 0;
     running_.front()->gen->set_batched(false);
     running_.front()->gen->set_alone(true);
     running_.front()->gen->advance(true);
@@ -891,18 +897,37 @@ void Scheduler::advance_all() {
   // Several: the rounds they would launch now go out together, the weights read once for all of them;
   // then each does what the device is ready for, none waited for.
   for (auto& r : running_) r->gen->set_alone(false);  // the time between its reads is others' rounds' too
-  bool worked = opt_.batch_rounds && launch_rounds();
-  for (auto& r : running_)
-    if (!r->gen->done() && r->gen->advance(false) != Generation::Progress::kBusy) worked = true;
+  bool alone = false;
+  bool worked = opt_.batch_rounds && launch_rounds(&alone);
+  for (auto& r : running_) {
+    if (r->gen->done()) continue;
+    const int in_flight = r->gen->in_flight();
+    if (r->gen->advance(false) != Generation::Progress::kBusy) worked = true;
+    if (first_read_ms_ == 0 && r->gen->in_flight() < in_flight) first_read_ms_ = os::now_ms();  // (launch_rounds)
+  }
   // The device is working for every one of them: look again shortly.
-  if (!worked) os::sleep_us(100);  // on Windows a high-resolution timer, not the OS scheduler's 1 to 16 ms tick
+  if (!worked) {
+    const double now = os::now_ms();
+    os::sleep_us(100);  // on Windows a high-resolution timer, not the OS scheduler's 1 to 16 ms tick
+    const double slept = os::now_ms() - now;
+    sleep_ms_ = sleep_ms_ > 0 ? 0.9 * sleep_ms_ + 0.1 * slept : slept;
+  }
 }
 
-// Every running generation's next round, jointly scheduled across sessions into batches of at most FLYX_MAX_ROWS
-// rows (core/speculation/batch_schedule.h). In step: they go out when every generation in its round
+// The host's turn between two rounds of several sessions (BatchCostModel::turn_ms): what the device waits from a
+// round's end to the launch of the next where the next goes out with none in flight behind it.  Measured: from the
+// first read of the rounds launched last to such a launch (the host's own part), and half of what the scheduler
+// sleeps between its looks at the device while it only waits (it sees a round's end that long after it, on
+// average).
+double Scheduler::turn_ms() const { return turn_host_ms_ + 0.5 * sleep_ms_; }
+
+// Every running generation's next round, jointly scheduled across sessions into batches of at most the rows a
+// round of several sessions of the model takes (Engine::batch_rows(); core/speculation/batch_schedule.h). In step:
+// they go out when every generation in its round
 // phase has one to launch (one whose rounds in flight are at its limit reads one soon), so they share rounds rather
-// than each keeping its own two in flight at its own times.
-bool Scheduler::launch_rounds() {
+// than each keeping its own two in flight at its own times.  *alone: they go out with no round in flight behind
+// them.
+bool Scheduler::launch_rounds(bool* alone) {
   for (auto& r : running_) {
     r->gen->set_batched(true);
     if (!r->gen->done() && r->gen->in_rounds() && !r->gen->round_ready()) return false;
@@ -920,17 +945,33 @@ bool Scheduler::launch_rounds() {
   }
   if (idx == 0) return false;
   batch_cands_.resize(idx);
-  const auto batches = plan_batches(batch_cost_, batch_cands_);
+  batch_cost_.set_turn(turn_ms());
+  const int most_rows = engine_->batch_rows();
+  const auto batches = plan_batches(batch_cost_, batch_cands_, most_rows);
+  // These go out with none in flight behind them (every session's rounds read): the device has waited for the host
+  // since the last ones ended (turn_ms).
+  *alone = true;
+  for (auto& r : running_)
+    if (!r->gen->done() && r->gen->in_flight() > 0) *alone = false;
+  if (const double waited = os::now_ms() - first_read_ms_;
+      *alone && first_read_ms_ > 0 && waited < batch_cost_.target_ms(1))  // (longer: no turn, the sessions paused)
+    turn_host_ms_ = turn_host_ms_ > 0 ? 0.9 * turn_host_ms_ + 0.1 * waited : waited;
+  first_read_ms_ = 0;
   const auto* api = engine_->api();
+  bool shared = false;
   for (const auto& b : batches) {
     const size_t n = b.items.size();
     batch_nr_.resize(n);
     batch_plans_.resize(n);
     batch_seqs_.resize(n);
     batch_gens_.resize(n);
+    int rows = 0;
+    for (size_t i = 0; i < n; ++i) rows += b.items[i].choice.width + 1;
     for (size_t i = 0; i < n; ++i) {
       Generation* g = batch_ready_[b.items[i].session];
-      g->commit_round(b.items[i].choice, &batch_nr_[i]);
+      // The rows this batch leaves a lookup round of the session's: a batch's rows less the other sessions' rows.
+      const int room = n > 1 ? most_rows - (rows - (b.items[i].choice.width + 1)) : RoundChooser::kAnyRoom;
+      g->commit_round(b.items[i].choice, &batch_nr_[i], room);
       batch_plans_[i] = batch_nr_[i].plan;
       batch_seqs_[i] = g->session()->seq();
       batch_gens_[i] = &batch_nr_[i].g;
@@ -938,6 +979,11 @@ bool Scheduler::launch_rounds() {
     // A batch the backend refuses (it checks before it runs anything): each round on its own.
     const bool ok = api->launch_batch(batch_plans_.data(), batch_seqs_.data(), batch_gens_.data(),
                                       static_cast<int32_t>(n)) == 0;
+    if (n > 1) {
+      shared = true;
+      ++shared_rounds_;
+      refused_rounds_ += !ok;
+    }
     for (size_t i = 0; i < n; ++i) {
       Generation* g = batch_ready_[b.items[i].session];
       if (ok || (n > 1 && api->launch_batch(&batch_plans_[i], &batch_seqs_[i], &batch_gens_[i], 1) == 0))
@@ -945,6 +991,10 @@ bool Scheduler::launch_rounds() {
       else
         g->launch_failed(api->last_error());
     }
+  }
+  if (shared) {
+    ++launches_;
+    alone_launches_ += *alone;
   }
   return true;
 }

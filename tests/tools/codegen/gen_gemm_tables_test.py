@@ -61,6 +61,12 @@ def generate(tables):
         return open(out, encoding="utf-8").read(), None
 
 
+def expert_task_rows(text, array="kMoeExpertTasks"):
+    """A by-block-type array's rows (kMoeExpertTasks, kMoeExpertSpread), a GPU each: '{values by block type}'."""
+    body = re.search(r"inline constexpr int %s\[\]\[\d+\] = \{(.*?)\n\};" % array, text, re.S).group(1)
+    return [line.strip().rstrip(",") for line in body.strip().splitlines()]
+
+
 def entries(text, array):
     body = re.search(r"inline (?:const|constexpr) \w+ %s\[\] = \{(.*?)\};" % array, text, re.S).group(1)
     return [line.strip().rstrip(",") for line in body.strip().splitlines()]
@@ -111,6 +117,24 @@ hb = 2
 text, err = generate({"a": OWN + FLASH, "b": INHERITS})
 check(text and entries(text, "kFlashGqa") == ["{0, 24, 4, 256, 128, 1024, 2}"],
       "a staged FP8 attention rule names one SKU and one shape", err)
+
+REL_FLASH = """
+[[rel_flash]]
+fp8 = false
+nh = 24
+nkv = 8
+hd = 128
+heads = 1
+"""
+REL_FLASH_FP8 = REL_FLASH.replace("fp8 = false", "fp8 = true").replace("heads = 1", "heads = 3")
+text, err = generate({"a": OWN + REL_FLASH + REL_FLASH_FP8, "b": INHERITS})
+check(text and entries(text, "kRelFlash") == ["{0, 0, 24, 8, 128, 1, 64}", "{0, 1, 24, 8, 128, 3, 32}"],
+      "a relative-position attention rule names one SKU, one cache type and one head shape", err)
+text, err = generate({"a": OWN + REL_FLASH.replace("heads = 1", "heads = 3\nrows = 64")})
+check(text and entries(text, "kRelFlash") == ["{0, 0, 24, 8, 128, 3, 64}"],
+      "a relative-position attention rule may give the group 64 rows of each head", err)
+text, err = generate({"a": OWN, "b": INHERITS})
+check(text and entries(text, "kRelFlash") == ["{-1, 0, 0, 0, 0, 0, 0}"], "tables without such a rule leave none", err)
 
 PLACEMENT = """
 [[strata_placement]]
@@ -170,6 +194,139 @@ if text:
     kib = [s.rsplit(", ", 1)[1].rstrip("}") for s in entries(text, "kSkus")]
     check(kib == ["16", "16", "0", "0"],
           "nvfp4_planes_kib: the table's own, the inherited one, an inheriting table's own, none", kib)
+
+# The guessed experts a round prefetches, by GPU: a table's own alone (a table that inherits takes none), else none (0).
+text, err = generate({"a": 'sku = "a"\nprefetch_experts = 8\nguess_experts = 6\n', "b": 'sku = "b"\ninherit = "a"\n',
+                      "c": 'sku = "c"\ninherit = "b"\nprefetch_experts = 6\n', "d": 'sku = "d"\n'})
+check(text is not None, "tables that say prefetch_experts and guess_experts generate", err)
+if text:
+    experts = entries(text, "kPrefetchExperts")[0].split(", ")
+    check(experts == ["8", "0", "6", "0"],
+          "prefetch_experts: the table's own, none inherited, an inheriting table's own, none", experts)
+    experts = entries(text, "kGuessExperts")[0].split(", ")
+    check(experts == ["6", "0", "0", "0"], "guess_experts: the table's own, none inherited by a child or its child, none",
+          experts)
+    check(all(set(row.strip("{}").split(", ")) == {"0"} for row in expert_task_rows(text)),
+          "moe_expert_tasks: none says", expert_task_rows(text))
+
+# The rows from which the expert dp4a GEMMs take whole experts as their tasks, by GPU and block type: a table's own
+# rules, else none (0): no table inherits them.
+text, err = generate({"a": 'sku = "a"\nmoe_expert_tasks = { NVFP4 = 2, Q8_0 = 17 }\n',
+                      "b": 'sku = "b"\ninherit = "a"\n',
+                      "c": 'sku = "c"\ninherit = "b"\nmoe_expert_tasks = { NVFP4 = 9 }\n', "d": 'sku = "d"\n'})
+check(text is not None, "tables that say moe_expert_tasks generate", err)
+if text:
+    rows = [[int(v) for v in row.strip("{}").split(", ")] for row in expert_task_rows(text)]
+    nv, q8 = gen.GGML_TYPES.index("NVFP4"), gen.GGML_TYPES.index("Q8_0")
+    got = [(r[nv], r[q8], sum(r) - r[nv] - r[q8]) for r in rows]
+    check(got == [(2, 17, 0), (0, 0, 0), (9, 0, 0), (0, 0, 0)],
+          "moe_expert_tasks: the table's own, none inherited, an inheriting table's own, none", got)
+    check(all(set(row.strip("{}").split(", ")) == {"0"} for row in expert_task_rows(text, "kMoeExpertSpread")),
+          "moe_expert_spread: none says", expert_task_rows(text, "kMoeExpertSpread"))
+
+# The pairs from which a whole-expert task takes its task slots in parts, by GPU and block type, a table's own the
+# same way, beside moe_expert_tasks.
+text, err = generate({"a": 'sku = "a"\nmoe_expert_tasks = { NVFP4 = 2 }\nmoe_expert_spread = { NVFP4 = 5, Q8_0 = 8 }\n',
+                      "b": 'sku = "b"\ninherit = "a"\nmoe_expert_spread = { Q8_0 = 0 }\n',
+                      "c": 'sku = "c"\ninherit = "a"\n'})
+check(text is not None, "tables that say moe_expert_spread generate", err)
+if text:
+    nv, q8 = gen.GGML_TYPES.index("NVFP4"), gen.GGML_TYPES.index("Q8_0")
+    rows = [[int(v) for v in row.strip("{}").split(", ")] for row in expert_task_rows(text, "kMoeExpertSpread")]
+    got = [(r[nv], r[q8], sum(r) - r[nv] - r[q8]) for r in rows]
+    check(got == [(5, 8, 0), (0, 0, 0), (0, 0, 0)],
+          "moe_expert_spread: the table's own, an inheriting table's own, none inherited", got)
+    rows = [[int(v) for v in row.strip("{}").split(", ")] for row in expert_task_rows(text)]
+    check([r[nv] for r in rows] == [2, 0, 0], "moe_expert_tasks beside moe_expert_spread: none inherited", rows)
+
+# From how many blocks a launch's weights are asked of L2 ahead of it, by GPU: a table's own count, else none (0):
+# no table inherits one.
+text, err = generate({"a": 'sku = "a"\nahead_blocks = 11\n', "b": 'sku = "b"\ninherit = "a"\n',
+                      "c": 'sku = "c"\ninherit = "b"\nahead_blocks = 6\n', "d": 'sku = "d"\n',
+                      "e": 'sku = "e"\ninherit = "a"\nahead_blocks = 0\n'})
+check(text is not None, "tables that say ahead_blocks generate", err)
+if text:
+    blocks = entries(text, "kAheadBlocks")[0].split(", ")
+    check(blocks == ["11", "0", "6", "0", "0"],
+          "ahead_blocks: the table's own, none inherited, an inheriting table's own, none, a table's 0", blocks)
+
+# The rows of a wide round a launch of a packed GEMM in 8 bits takes, by GPU: a table's own, else none (0: 16 rows a
+# launch): no table inherits them; the split kernel that takes them (bit 8 of a type's tensor-core kernels) is
+# compiled for an architecture where a table of it says so.
+def wide_split(text):
+    """Whether each row of kReachRoundTc (an architecture's tables; the last: every table's) has bit 8 for every
+    type."""
+    body = re.search(r"kReachRoundTc\[\d+\]\[\d+\] = \{(.*?)\};", text, re.S).group(1)
+    return [all(int(v, 16) & 0x100 for v in re.findall(r"0x[0-9a-f]+", row)) for row in body.strip().splitlines()]
+
+
+text, err = generate({"a": 'sku = "a"\narchitectures = ["12.0"]\nblocks_round_wide = 32\n',
+                      "b": 'sku = "b"\ninherit = "a"\n', "c": 'sku = "c"\narchitectures = ["8.9"]\n',
+                      "d": 'sku = "d"\ninherit = "b"\narchitectures = ["9.0"]\nblocks_round_wide = 32\n'})
+check(text is not None, "tables that say blocks_round_wide generate", err)
+if text:
+    wide = entries(text, "kBlocksRoundWide")[0].split(", ")
+    check(wide == ["32", "0", "0", "32"],
+          "blocks_round_wide: the table's own, none inherited, none, an inheriting table's own", wide)
+    by_arch = dict(zip(gen.ARCH_BUCKETS, wide_split(text)))
+    others = any(by_arch[cc] for cc in (80, 86, 89, 100))
+    check(by_arch[120] and by_arch[90] and by_arch[0] and not others,
+          "blocks_round_wide: the wide split kernel is compiled for the architectures of the tables that say so",
+          by_arch)
+text, err = generate({"a": 'sku = "a"\n'})
+if text:
+    check(not any(wide_split(text)), "blocks_round_wide: no wide split kernel where no table says so")
+
+# The waves of blocks a wide round's relative attention launch takes and the least blocks it gives a row and KV
+# head: a table's own, else none (0 waves: the rule of 16 rows or fewer): no table inherits them.
+text, err = generate({"a": 'sku = "a"\nrel_round_wide_waves = 5\nrel_round_wide_least = 4\n',
+                      "b": 'sku = "b"\ninherit = "a"\n', "c": 'sku = "c"\ninherit = "a"\nrel_round_wide_waves = 2\n'})
+check(text is not None, "tables that say rel_round_wide_waves generate", err)
+if text:
+    waves = entries(text, "kRelRoundWideWaves")[0].split(", ")
+    least = entries(text, "kRelRoundWideLeast")[0].split(", ")
+    check(waves == ["5", "0", "2"] and least == ["4", "0", "0"],
+          "rel_round_wide_waves and rel_round_wide_least: the table's own, none inherited, an inheriting table's own",
+          (waves, least))
+
+# The rows times controllers from which a block of loop_control's gate kernel takes two outputs and four, by GPU: a
+# table's own counts, else none (0): no table inherits them.
+text, err = generate({"a": 'sku = "a"\nloop_gate_two = 5\nloop_gate_four = 25\n', "b": 'sku = "b"\ninherit = "a"\n',
+                      "c": 'sku = "c"\ninherit = "a"\nloop_gate_four = 12\n', "d": 'sku = "d"\n'})
+check(text is not None, "tables that say loop_gate_two and loop_gate_four generate", err)
+if text:
+    two = entries(text, "kLoopGateTwo")[0].split(", ")
+    four = entries(text, "kLoopGateFour")[0].split(", ")
+    check(two == ["5", "0", "0", "0"] and four == ["25", "0", "12", "0"],
+          "loop_gate_two, loop_gate_four: the table's own, none inherited, an inheriting table's own, none", (two, four))
+
+# The far key tiles of relative-position attention, by GPU: the tiles from which a round's row takes them on tensor
+# cores (the one count of a table that changes bits) and the rows times far keys from which a prompt pass takes them
+# on a kernel of their own: a table's own counts, else none (0, never): no table inherits them, a table that serves an
+# architecture's other GPUs included.
+text, err = generate({"a": 'sku = "a"\narchitectures = ["12.0"]\nattn_round_far = 128\nattn_far_pairs = 1048576\n',
+                      "b": 'sku = "b"\ninherit = "a"\n', "c": 'sku = "c"\ninherit = "a"\nattn_far_pairs = 4096\n',
+                      "d": 'sku = "d"\n', "e": 'sku = "e"\ninherit = "a"\nattn_round_far = 0\n'})
+check(text is not None, "tables that say attn_round_far and attn_far_pairs generate", err)
+if text:
+    tiles = entries(text, "kAttnRoundFar")[0].split(", ")
+    pairs = entries(text, "kAttnFarPairs")[0].split(", ")
+    check(tiles == ["128", "0", "0", "0", "0"] and pairs == ["1048576", "0", "4096", "0", "0"],
+          "attn_round_far, attn_far_pairs: the table's own, none inherited, an inheriting table's own, none, a "
+          "table's 0", (tiles, pairs))
+base, _ = generate({"d": 'sku = "d"\n'})
+check(base and entries(base, "kAttnRoundFar") == ["0"] and entries(base, "kAttnFarPairs") == ["0"],
+      "attn_round_far, attn_far_pairs: 0 where no table says")
+
+# The rows a round of several sequences takes in all: a table's own, else none (0: FLYX_MAX_ROWS): no table inherits
+# them.
+text, err = generate({"a": 'sku = "a"\nbatch_rows = 32\n', "b": 'sku = "b"\ninherit = "a"\n',
+                      "c": 'sku = "c"\ninherit = "a"\nbatch_rows = 17\n', "d": 'sku = "d"\nbatch_rows = 64\n'})
+check(text is not None, "tables that say batch_rows generate", err)
+if text:
+    rows = entries(text, "kBatchRows")[0].split(", ")
+    check(rows == ["32", "0", "17", "64"],
+          "batch_rows: the table's own, none inherited, an inheriting table's own, a wide round's most", rows)
 
 # A table that also serves the GPUs of its architectures without one of their own.
 text, err = generate({"a": 'sku = "a"\narchitectures = ["8.6", "8.0"]\n', "b": 'sku = "b"\narchitectures = ["12.0"]\n',
@@ -584,9 +741,57 @@ refusals = {
     "a false default marker": ("[rules]\nblocks_round = [{ defaults = false }]\n", "must end"),
     "a grouped attention configuration that is not compiled": (FLASH.replace("hb = 2", "hb = 4"), "not compiled"),
     "two grouped attention winners for one shape": (FLASH + FLASH.replace("hb = 2", "hb = 6"), "duplicate flash_gqa"),
+    "a relative-position attention block shape that is not compiled": (REL_FLASH.replace("heads = 1", "heads = 2"),
+                                                                       "rel_flash configuration is not compiled"),
+    "a relative-position attention block of a head with 32 rows": (REL_FLASH + "rows = 32\n",
+                                                                   "rel_flash configuration is not compiled"),
+    "a relative-position attention rule for a head shape without its kernels": (
+        REL_FLASH.replace("nkv = 8", "nkv = 6"), "rel_flash configuration is not compiled"),
+    "two relative-position attention rules for one shape and cache type": (
+        REL_FLASH + REL_FLASH.replace("heads = 1", "heads = 3"), "duplicate rel_flash"),
+    "a relative-position attention rule without its cache type": (REL_FLASH.replace("fp8 = false\n", ""),
+                                                                  "rel_flash takes fp8"),
     "pdl that is not true or false": ('pdl = "yes"\n', "pdl takes true or false"),
     "nvfp4_planes_kib that is not KiB": ('nvfp4_planes_kib = true\n', "nvfp4_planes_kib takes KiB"),
     "nvfp4_planes_kib past a page's half": ('nvfp4_planes_kib = 1025\n', "nvfp4_planes_kib takes KiB"),
+    "prefetch_experts that is no count": ('prefetch_experts = "all"\n', "prefetch_experts takes a count"),
+    "prefetch_experts past every bank": ('prefetch_experts = 257\n', "prefetch_experts takes a count"),
+    "ahead_blocks that is no count": ('ahead_blocks = 1.5\n', "ahead_blocks takes a count"),
+    "ahead_blocks past the blocks a launch asks from": ('ahead_blocks = 65\n', "ahead_blocks takes a count"),
+    "loop_gate_two that is no count": ('loop_gate_two = "rows"\n', "loop_gate_two takes a count"),
+    "loop_gate_four past the rows of three controllers": ('loop_gate_four = 193\n', "loop_gate_four takes a count"),
+    "loop_gate_four under loop_gate_two": ('loop_gate_two = 12\nloop_gate_four = 8\n',
+                                           "loop_gate_four takes no less than loop_gate_two"),
+    "guess_experts that is no count": ('guess_experts = true\n', "guess_experts takes a count"),
+    "attn_round_far that is no count": ('attn_round_far = true\n', "attn_round_far takes a count"),
+    "attn_round_far below none": ('attn_round_far = -1\n', "attn_round_far takes a count"),
+    "attn_round_far past any context's tiles": (f'attn_round_far = {(1 << 20) + 1}\n', "attn_round_far takes a count"),
+    "attn_far_pairs that is no count": ('attn_far_pairs = "2^20"\n', "attn_far_pairs takes a count"),
+    "attn_far_pairs past a pass's pairs": (f'attn_far_pairs = {(1 << 30) + 1}\n', "attn_far_pairs takes a count"),
+    "moe_expert_tasks of one row": ('moe_expert_tasks = { NVFP4 = 1 }\n', "moe_expert_tasks takes the rows"),
+    "moe_expert_tasks that is no table": ('moe_expert_tasks = 2\n', "moe_expert_tasks takes a table"),
+    "moe_expert_tasks of a type without the kernel": ('moe_expert_tasks = { Q4_K = 2 }\n',
+                                                      "moe_expert_tasks takes a table"),
+    "moe_expert_spread of one pair": ('moe_expert_spread = { NVFP4 = 1 }\n', "moe_expert_spread takes the pairs"),
+    "moe_expert_spread past a task's pairs": ('moe_expert_spread = { NVFP4 = 33 }\n',
+                                              "moe_expert_spread takes the pairs"),
+    "moe_expert_spread that is no table": ('moe_expert_spread = 5\n', "moe_expert_spread takes a table"),
+    "moe_expert_tasks in a table that serves an architecture's GPUs": (
+        'architectures = ["12.0"]\nmoe_expert_tasks = { NVFP4 = 2 }\n', "moe_expert_tasks is one GPU's measurement"),
+    "moe_expert_spread in a table that serves an architecture's GPUs": (
+        'architectures = ["12.0"]\nmoe_expert_spread = { NVFP4 = 2 }\n', "moe_expert_spread is one GPU's measurement"),
+    "blocks_round_wide that the split kernel does not hold": ('blocks_round_wide = 24\n',
+                                                              "blocks_round_wide takes the rows"),
+    "blocks_round_wide of no rows": ('blocks_round_wide = 0\n', "blocks_round_wide takes the rows"),
+    "blocks_round_wide past a launch's rows": ('blocks_round_wide = 48\n', "blocks_round_wide takes a count"),
+    "rel_round_wide_waves past a launch's waves": ('rel_round_wide_waves = 17\n',
+                                                   "rel_round_wide_waves takes a count"),
+    "rel_round_wide_least without the waves": ('rel_round_wide_least = 4\n',
+                                               "rel_round_wide_least goes with rel_round_wide_waves"),
+    "batch_rows of a round's 16 rows": ('batch_rows = 16\n', "batch_rows takes the rows"),
+    "batch_rows of no rows": ('batch_rows = 0\n', "batch_rows takes the rows"),
+    "batch_rows past a wide round's rows": ('batch_rows = 65\n', "batch_rows takes a count"),
+    "batch_rows that is no count": ('batch_rows = true\n', "batch_rows takes a count"),
     "a drafting rule that names its chunks": (
         "[rules]\nbf16_draft = [{ rows = [17, 64], nt = 1, chunks = 4, unroll = 4, parts = 1 }]\n",
         "names rows, nt and unroll alone"),
