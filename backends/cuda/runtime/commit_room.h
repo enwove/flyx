@@ -57,9 +57,10 @@ void commit_room_for_test(uint64_t bytes);
 void set_commit_room_verbose(bool verbose);
 
 // Windows: if current commit headroom (ullAvailPageFile) is below `bytes`, synchronously extend the page file via an
-// untouched VirtualAlloc(MEM_RESERVE | MEM_COMMIT) + VirtualFree before a large mapped cudaHostAlloc. Prevents WDDM
-// from failing the allocation while the page file grows and poisoning retries with CUDA 208 (resource already mapped).
-// Returns false only if Windows refuses to commit `bytes` at all (so the caller skips cudaHostAlloc cleanly).
+// untouched VirtualAlloc(MEM_RESERVE | MEM_COMMIT) + VirtualFree before large page-locked host allocations (model
+// load and session host arena). Prevents WDDM from failing an allocation while the page file grows and poisoning
+// retries with CUDA 208 (resource already mapped).
+// Returns false only if Windows refuses to commit `bytes` at all (so the caller skips the allocation cleanly).
 // Always returns true off Windows or when ullAvailPageFile already covers `bytes`.
 bool ensure_commit_headroom(size_t bytes);
 
