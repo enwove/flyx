@@ -539,3 +539,39 @@ moe_gate_up = [
 # against 4138/22651; Qwen3.8-Flash-Next UD-Q3_K_XL (GGML experts, 80 rows an expert a 4096-row pass) on an RTX PRO
 # 6000, 4K/16K/64K 7710/44674/275226 against 7729/44771/276610, its passes' buffers 3.91 GB against 1.96.
 wide_prefill = []
+# The bf16 MXFP4 expert passes' tasks (gpt-oss's experts with bf16 inputs, moe_mxfp4_bf16_pass_plan): one class by the
+# rows an expert averages, 32-row tasks up to 112, 64 up to 160, 128 past; two classes by the rows each expert has
+# (up to 112 in tasks of 32, the others in tasks of 128, a launch each) in passes of 896 rows or more whose experts
+# average up to 240.  The routers' choices on real prompts leave most experts few rows and a few many (gpt-oss-120b,
+# lp.jsonl's 4K-token prompt in a pass: the median expert 44 rows, a tenth past 320, the busiest 1,472).  Measured on an
+# RTX PRO 6000 Server, an L40S and an L4 (driver 620.70.06), gpt-oss-20b-MXFP4 and gpt-oss-120b-MXFP4:
+# - One size: cuda_bench moe_pass bf16 32 N (uniform routing, us of gate|up + down) on the RTX PRO 6000, 96 rows an
+#   expert 885 with 32-row tasks against 931 with 64, 128 rows 976 with 64 against 1,016 with 128 and 1,151 with 32,
+#   192 rows 1,135 with either 64 or 128.
+# - The two classes, the passes' own routing replayed (RTX PRO 6000, ms of both GEMMs over a prompt's 36 or 24 layers,
+#   one size by the average / the two): gpt-oss-120b's passes of 1,024 rows 55.9 / 54.7, 2,048 89.6 / 77.1, 4,096
+#   142.7 / 116.7 (its 16K-token prompt's four 579.4 / 477.9), 8,192 (256 rows an expert) 414.7 / 405.7, 16,384 373.9
+#   / 378.8; gpt-oss-20b's of 1,024 24.1 / 22.1, 2,048 35.2 / 35.1, 4,096 68.2 / 68.6.
+# - Their cuts, prefill end to end (flyx bench --activations bf16 -n 1 --no-spec, the settings alternating), one size
+#   against the two: gpt-oss-20b's 896 to 1,023 tokens (112 to 128 rows an expert, 4 runs) 3.1-10.1% faster with the
+#   two on the RTX PRO 6000, 6.4-19.3% on the L40S, 9.1-15.3% on the L4; 1,600 to 1,920 (200 to 240, 5 runs) within
+#   0.8% on the RTX PRO 6000, 2.5-5.9% faster on the L40S, 1.3-2.4% on the L4; 1,984 and 2,048 (248, 256) 2.1-2.2%
+#   slower on the RTX PRO 6000.  gpt-oss-120b's on the RTX PRO 6000: 896 to 1,023 tokens within 1.4% but 960 and 992,
+#   3.4% and 8.5% faster with the two (4 runs); 6,400 to 7,680 (200 to 240 rows an expert) 2.2-4.4% faster (3 runs);
+#   640 to 832 1.1-4.3% slower with the two (3 runs), where gpt-oss-20b's 704 to 880 are 2.5-17% faster with them on
+#   all three.  Shorter passes (GSM8K's prompts) one size: the two take 896.0 against 892.3 ms in all on gpt-oss-120b,
+#   249.7 against 241.6 on gpt-oss-20b (RTX PRO 6000), 1.0% and 0.4% longer on gpt-oss-20b on the L40S and the L4.
+# - Against two classes from 1,024 rows up to 192 rows an expert (gpt-oss-20b, flyx bench --activations bf16 -n 1
+#   --no-spec, alternating, 3 runs; both settings measured with the 32-expert route pass's long shape past 8 rows an SM,
+#   where moe_route_pass keeps its cut at 2,048 rows): 896 to 1,023 tokens 2.9-12.1% faster on the RTX PRO 6000,
+#   8.4-17.9% on the L40S, 10.3-15.6% on the L4; 1,600 to 1,920 tokens 3.0-6.8% faster on the L40S, 1.5% and 1.9% on the
+#   L4 at 1,792 and 1,920, 0.2-2.6% slower on the RTX PRO 6000 (6 runs), where kernel traces of the passes put its MoE
+#   GEMMs at 32.38 / 32.87 ms with one size of 128 / the two classes at 1,600 tokens, 35.26 / 35.48 at 1,792, 35.90 /
+#   36.13 at 1,856, 35.92 / 36.73 at 1,920.
+# Two RTX 5090s order the sizes otherwise: their table's rules (sm120/tables/rtx5090.toml).
+mxfp4_bf16_pass = [
+  { rows = [896, 2147483647], expert_rows_max = 240, tasks = [32, 128] },
+  { expert_rows_max = 112, tasks = 32 },
+  { expert_rows_max = 160, tasks = 64 },
+  { tasks = 128 },
+]

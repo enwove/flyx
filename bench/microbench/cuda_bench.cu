@@ -526,9 +526,9 @@ __global__ void k_fill_mxfp4_exps(uint8_t* e8, int pitch, uint16_t* scales, size
 // MODE mxfp8, bf16 or q8 (--activations); E experts (32: gpt-oss-20b's, 128: gpt-oss-120b's) of H = I = 2880 in the
 // planes the loader makes for MODE; N rows an expert on average (N E / 4 rows, each routed to 4 experts drawn at random,
 // the same draws every run).  The rows staged as moe_gate_up stages them, the tasks a tile each as moe_gate_up groups
-// them (bf16: also in the plan's classes, a launch a class); then per tile the gate|up pass writing the down pass's
-// inputs (moe_gate_up's act8 / act_bf16) and the down pass, in turn, 10 times after 3: us a call of each and their sum,
-// * the tasks the rule picks.
+// them (bf16: also as the table's plan groups them, a launch a class); then per tile the gate|up pass writing the down
+// pass's inputs (moe_gate_up's act8 / act_bf16) and the down pass, in turn, 10 times after 3: us a call of each and
+// their sum, * the tasks the rule picks.
 void bench_moe_pass(int argc, char** argv) {
   const std::string mode = argc > 2 ? argv[2] : "";
   const int E = argc > 3 ? std::atoi(argv[3]) : 32;
@@ -584,7 +584,8 @@ void bench_moe_pass(int argc, char** argv) {
   const int R_max = most * E / top_k, M_max = R_max * top_k;
   MoeScratch sc{};
   sc.pairs = static_cast<int*>(alloc(size_t(M_max) * 4));
-  sc.tasks = static_cast<MoeTask*>(alloc(size_t(moe_task_room(M_max, E, R_max)) * sizeof(MoeTask)));
+  const int room = moe_task_room(g_bench_opts.tuning, M_max, E, R_max);  // the table's plans' (FLYX_BENCH_TUNING)
+  sc.tasks = static_cast<MoeTask*>(alloc(size_t(room) * sizeof(MoeTask)));
   sc.n_tasks = static_cast<int*>(alloc(kMoeTaskClasses * sizeof(int)));
   sc.down_buf = static_cast<float*>(alloc(size_t(M_max) * 2 * I * 4));
   sc.stage_elems = std::max(size_t(R_max) * H, size_t(M_max) * I);
@@ -698,8 +699,8 @@ void bench_moe_pass(int argc, char** argv) {
       const int k_max = std::min(E, M);
       run_plan(moe_task_plan(tok, k_max + (M - k_max) / tok), std::to_string(tok), tok == rule);
     }
-    if (b16) {  // the experts in classes by their rows, each class's tasks of its own rows, a launch a class
-      const MoeTaskPlan plan = moe_mxfp4_bf16_pass_plan(M, E, R);
+    if (b16) {  // the table's plan: one class, or the experts in classes by their rows, a launch a class
+      const MoeTaskPlan plan = moe_mxfp4_bf16_pass_plan(g_bench_opts.tuning, M, E, R);
       std::string label;
       for (int k = 0; k < plan.n; ++k) label += (k ? "/" : "") + std::to_string(plan.tok[k]);
       run_plan(plan, label, true);

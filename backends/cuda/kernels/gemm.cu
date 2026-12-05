@@ -212,6 +212,24 @@ bool gemm_tuning_wide_prefill(int tuning, int top_k, int n_experts, int* rows, u
   return false;
 }
 
+int gemm_tuning_bf16_pass_tasks(int tuning, int pairs, int n_experts, int rows) {
+  const int s = tables::rules_sku(tuning, tables::kFamilyMxfp4Bf16Pass);
+  for (int i = 0; i < tables::kMxfp4Bf16PassCount; ++i) {
+    const tables::Mxfp4Bf16PassRule& r = tables::kMxfp4Bf16Pass[i];
+    if (r.sku == s && rows >= r.lo && rows <= r.hi && int64_t(pairs) <= int64_t(r.e_max) * n_experts) return r.tasks;
+  }
+  return 128;  // not reached: every list ends with a rule for every pass (gen_gemm_tables.py)
+}
+
+bool gemm_tuning_bf16_pass_classes(int tuning, int rows) {
+  const int s = tables::rules_sku(tuning, tables::kFamilyMxfp4Bf16Pass);
+  for (int i = 0; i < tables::kMxfp4Bf16PassCount; ++i) {
+    const tables::Mxfp4Bf16PassRule& r = tables::kMxfp4Bf16Pass[i];
+    if (r.sku == s && r.tasks == 0 && r.lo <= rows) return true;
+  }
+  return false;
+}
+
 int gemm_tuning_auto(const char* device_name, int device_cc, int code_cc, int* arch_cc,
                      bool (*compiled)(int tuning, int cc)) {
   if (!compiled) compiled = gemm_tuning_compiled_for;

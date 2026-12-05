@@ -378,7 +378,7 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
     // moe_chunk_rows rows.
     b->moe_sc.pairs = static_cast<int*>(alloc(size_t(R) * size_t(n.moe_topk) * sizeof(int)));
     b->moe_sc.tasks = static_cast<MoeTask*>(
-        alloc(size_t(moe_task_room(R * n.moe_topk, n.moe_experts, R)) * sizeof(MoeTask)));
+        alloc(size_t(moe_task_room(m->opt.kernels.tuning, R * n.moe_topk, n.moe_experts, R)) * sizeof(MoeTask)));
     b->moe_sc.n_tasks = static_cast<int*>(alloc(kMoeTaskClasses * sizeof(int)));
     b->moe_sc.down_buf = b->moe_gu;
     const MoeStage stage = moe_stage_size(m, R, prefill);

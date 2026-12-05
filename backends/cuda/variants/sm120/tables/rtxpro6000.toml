@@ -94,3 +94,6 @@ wide_prefill = [
   { expert_rows = [256, 256], rows = 8192, free_gb = 24.69 },
   { expert_rows = [1024, 1024], rows = 8192, free_gb = 48.42 },
 ]
+# The bf16 MXFP4 expert passes' tasks: the defaults' (candidates.toml, measured on this GPU, an L40S and an L4), not the
+# RTX 5090's this table inherits otherwise.
+mxfp4_bf16_pass = [{ defaults = true }]

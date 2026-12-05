@@ -359,6 +359,92 @@ wide_refusals = {
 for what, (rules, says) in wide_refusals.items():
     _, err = generate({"a": f'sku = "a"\n[rules]\nwide_prefill = [{rules}]\n'})
     check(err is not None and says in err, "refused: " + what, err)
+# The bf16 MXFP4 expert passes' tasks (mxfp4_bf16_pass): the first rule whose pass rows and rows an expert averages hold
+# a pass; tasks of 32, 64 or 128 rows, 0 the two classes; the defaults have rules (two classes from 896 rows up to 240
+# rows an expert, one size by 112 / 160); a table's list can end with the defaults' rules ({ defaults = true }); a table
+# that inherits takes its parent's.
+BF16_PASS = """
+sku = "a"
+[rules]
+mxfp4_bf16_pass = [
+  { rows = [1024, 4096], expert_rows_max = 200, tasks = [32, 128] },
+  { expert_rows_max = 80, tasks = 32 },
+  { tasks = 64 },
+]
+"""
+text, err = generate({"a": BF16_PASS, "b": INHERITS})
+check(text is not None, "a table with mxfp4_bf16_pass rules generates", err)
+if text and base:
+    bf16_bit = 1 << list(gen.FAMILIES).index("mxfp4_bf16_pass")
+    own = [e for e in entries(text, "kMxfp4Bf16Pass") if e.startswith("{0,")]
+    check(own == ["{0, 1024, 4096, 200, 0}", f"{{0, 0, {INF}, 80, 32}}", f"{{0, 0, {INF}, {INF}, 64}}"],
+          "the GPU's rules: its passes' rows (any: 0 to INF), the rows an expert averages at most, the tasks (0: the two "
+          "classes)", own)
+    check(entries(text, "kSkus")[0] == f'{{"a", kDevices0, 0, -1, {bf16_bit}u, false, 0}}' and
+          entries(text, "kSkus")[1] == '{"b", kDevices1, 1, 0, 0u, false, 0}',
+          "the table says it has the family; the one that inherits has none of its own and names its parent",
+          entries(text, "kSkus")[:2])
+    defaults = ["{-1, 896, %d, 240, 0}" % INF, f"{{-1, 0, {INF}, 112, 32}}", f"{{-1, 0, {INF}, 160, 64}}",
+                f"{{-1, 0, {INF}, {INF}, 128}}"]
+    check(entries(base, "kMxfp4Bf16Pass") == defaults and "kMxfp4Bf16PassCount = 4;" in base,
+          "the defaults: two classes from 896 rows where the experts average up to 240, else one size by 112 / 160",
+          entries(base, "kMxfp4Bf16Pass"))
+text, err = generate({"a": 'sku = "a"\n[rules]\nmxfp4_bf16_pass = [{ expert_rows_max = 64, tasks = 32 }, '
+                           '{ defaults = true }]\n'})
+check(text is not None and [e for e in entries(text, "kMxfp4Bf16Pass") if e.startswith("{0,")] ==
+      [f"{{0, 0, {INF}, 64, 32}}"] + [e.replace("{-1,", "{0,", 1) for e in entries(base, "kMxfp4Bf16Pass")],
+      "a table's own rule before the defaults' ({ defaults = true })", err)
+text, err = generate({"a": 'sku = "a"\n[rules]\nmxfp4_bf16_pass = [{ defaults = true }]\n'})
+check(text is not None and [e for e in entries(text, "kMxfp4Bf16Pass") if e.startswith("{0,")] ==
+      [e.replace("{-1,", "{0,", 1) for e in entries(base, "kMxfp4Bf16Pass")],
+      "{ defaults = true } alone: the defaults' rules as the table's own (where the table it inherits has others)", err)
+bf16_refusals = {
+    "tasks of 16 rows": ("{ tasks = 16 }", "tasks are 32, 64 or 128"),
+    "two classes of other sizes": ("{ tasks = [32, 64] }", "tasks are 32, 64 or 128"),
+    "tasks as true": ("{ tasks = true }", "tasks are 32, 64 or 128"),
+    "a rule without tasks": ("{ expert_rows_max = 80 }, { tasks = 64 }", "names tasks"),
+    "a rule with a key it does not take": ("{ tasks = 64, n_max = 64 }", "names tasks"),
+    "a round's rows": ("{ rows = [16, 4096], tasks = [32, 128] }, { tasks = 64 }", "17 <= lo <= hi"),
+    "rows backwards": ("{ rows = [4096, 1024], tasks = [32, 128] }, { tasks = 64 }", "17 <= lo <= hi"),
+    "rows of one number": ("{ rows = [1024], tasks = [32, 128] }, { tasks = 64 }", "17 <= lo <= hi"),
+    "no rows an expert": ("{ expert_rows_max = 0, tasks = 32 }, { tasks = 64 }", "1 or more"),
+    "rows an expert as a fraction": ("{ expert_rows_max = 80.5, tasks = 32 }, { tasks = 64 }", "1 or more"),
+    "no rule for every pass": ("{ expert_rows_max = 80, tasks = 32 }", "end with a rule for every pass"),
+    "the defaults before a rule of its own": ("{ defaults = true }, { tasks = 64 }", "ends a GPU's"),
+    "a false defaults marker": ("{ defaults = false }", "ends a GPU's"),
+    "no rules": ("", "takes a list of rules"),
+}
+for what, (rules, says) in bf16_refusals.items():
+    _, err = generate({"a": f'sku = "a"\n[rules]\nmxfp4_bf16_pass = [{rules}]\n'})
+    check(err is not None and says in err, "refused: " + what, err)
+
+
+def defaults_refused(edit):
+    """The generator's refusal of candidates.toml with its text edited (None: generated)."""
+    with open(CANDIDATES, encoding="utf-8") as f:
+        text = edit(f.read())
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "candidates.toml")
+        open(path, "w", encoding="utf-8").write(text)
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                gen.main(["--candidates", path, "--out", os.path.join(d, "out.inc")])
+        except SystemExit as e:
+            return str(e)
+    return None
+
+
+def bf16_defaults(text, rules):  # candidates.toml with its mxfp4_bf16_pass list replaced
+    start = text.index("mxfp4_bf16_pass = [")
+    end = text.index("\n]\n", start) + 3
+    return text[:start] + rules + text[end:]
+
+
+err = defaults_refused(lambda t: bf16_defaults(t, ""))
+check(err is not None and "the mxfp4_bf16_pass rules take mxfp4_bf16_pass" in err,
+      "refused: the defaults without mxfp4_bf16_pass rules", err)
+err = defaults_refused(lambda t: bf16_defaults(t, "mxfp4_bf16_pass = [{ defaults = true }]\n"))
+check(err is not None and "ends a GPU's" in err, "refused: { defaults = true } in the defaults", err)
 with open(CANDIDATES, encoding="utf-8") as f:
     no_original = f.read().replace("[[moe_dp4a]]\ncolumns = 0\nunits = 0\n", "", 1)
 with tempfile.TemporaryDirectory() as d:

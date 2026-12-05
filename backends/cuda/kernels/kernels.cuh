@@ -527,6 +527,12 @@ int gemm_tuning_expert_prefill(int tuning);
 // (rows * top_k / n_experts on average), its passes' rows and the device memory the weights must leave for them, in
 // bytes.  false: none.
 bool gemm_tuning_wide_prefill(int tuning, int top_k, int n_experts, int* rows, uint64_t* free_bytes);
+// The bf16 MXFP4 expert passes' tasks on the GPU of this table (its mxfp4_bf16_pass rules, inherited as a family, else
+// the defaults'), for `pairs` (row, expert) pairs over n_experts in a pass of `rows` rows: 32, 64 or 128 rows a task
+// for every expert, 0 the two classes (moe_mxfp4_bf16_pass_plan); and whether a pass of `rows` rows or fewer may take
+// the two classes (moe_task_room).
+int gemm_tuning_bf16_pass_tasks(int tuning, int pairs, int n_experts, int rows);
+bool gemm_tuning_bf16_pass_classes(int tuning, int rows);
 // The table a device runs unless the options name one or none (option tuning=table; the engine and cuda_bench alike):
 // the device's own (gemm_tuning_for, by its name, else by its compute capability device_cc), where the loaded code
 // (compute capability code_cc, compiled_arch) has its kernels; else the loaded code's architecture's table, where it
@@ -2377,7 +2383,7 @@ inline int moe_task_plan_code(const MoeTaskPlan& p) {
 }
 struct MoeScratch {
   int* pairs = nullptr;        // [max(chunk_rows, group_rows) * max_top_k]
-  MoeTask* tasks = nullptr;    // [moe_task_room(that many pairs, max_experts, those rows)] (compacted tasks)
+  MoeTask* tasks = nullptr;    // [moe_task_room(the table, that many pairs, max_experts, those rows)] (compacted tasks)
   int* n_tasks = nullptr;      // [kMoeTaskClasses]
   float* down_buf = nullptr;   // [max(chunk_rows, group_rows) * max_top_k * H]
   // A prompt pass's down pairs in binary16 (option moe_pairs_f16; null: float32 in down_buf): at down_buf's address,
@@ -2634,13 +2640,14 @@ void moe_mxfp4_q8_pass(bool fuse_act, bool is_down, int tok, const int8_t* xa, c
 // (moe_gate_up's and moe_down's act8; the same bits as staging them).
 bool moe_mxfp4_act8_staged(const ExpertMat& W, int rows, const Launch& L, const MoeScratch* sc);
 // The tasks of the MXFP4 pass kernels for `pairs` (row, expert) pairs over n_experts in a pass of `rows` rows:
-// moe_mxfp4_bf16_pass's by the rows each expert has (passes of 1,024 rows or more whose experts average 192 rows or
-// fewer: experts of up to 112 rows in tasks of 32, the others in tasks of 128; other passes one class, 32, 64 or 128 by
-// the rows an expert averages), moe_mxfp4_mxfp8_pass's by the rows an expert averages (16, 64 or 128).
-MoeTaskPlan moe_mxfp4_bf16_pass_plan(int pairs, int n_experts, int rows);
-// The most tasks any plan above makes for up to `pairs` pairs over n_experts in passes of up to `rows` rows: the
-// pairs' count, or moe_mxfp4_bf16_pass_plan's two classes' caps where those are more (MoeScratch::tasks' room).
-int moe_task_room(int pairs, int n_experts, int rows);
+// moe_mxfp4_bf16_pass's by the GPU's tuning table (`tuning`, gemm_tuning_bf16_pass_tasks): one class, 32, 64 or 128
+// rows a task by the rows an expert averages, or two classes by the rows each expert has, experts of up to 112 rows in
+// tasks of 32, the others in tasks of 128; moe_mxfp4_mxfp8_pass's by the rows an expert averages (16, 64 or 128).
+MoeTaskPlan moe_mxfp4_bf16_pass_plan(int tuning, int pairs, int n_experts, int rows);
+// The most tasks any plan above makes on the GPU of `tuning` for up to `pairs` pairs over n_experts in passes of up to
+// `rows` rows: the pairs' count, or moe_mxfp4_bf16_pass_plan's two classes' caps where those are more and its table
+// gives such passes the two classes (MoeScratch::tasks' room).
+int moe_task_room(int tuning, int pairs, int n_experts, int rows);
 int moe_mxfp4_mxfp8_pass_rows(int pairs, int n_experts);
 // Weighted down-projection: out[r, n] (=|+=) sum_{k=0..top_k-1} ew[r, k] * (down_{eidx[r, k]}(act[r * top_k + k])[n]
 // + bias[eidx[r, k], n]) (bias [E, H], null: none).

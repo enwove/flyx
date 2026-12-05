@@ -921,10 +921,10 @@ bool tiles_serve(int grouped, int bm, int rows) {
   return grouped != 0 && (grouped == bm || (grouped > 0 && bm > 0 && grouped >= rows && bm >= rows));
 }
 
-// The tasks of MXFP4 experts with bf16 inputs: a pass's by their experts' rows (moe_mxfp4_bf16_pass_plan), a round's
-// (the K-split kernels) bm rows a task (moe_mxfp4_bm).
-MoeTaskPlan mxfp4_bf16_plan(bool pass, int M, int E, int rows) {
-  if (pass) return moe_mxfp4_bf16_pass_plan(M, E, rows);
+// The tasks of MXFP4 experts with bf16 inputs: a pass's by their experts' rows and the GPU's table `tuning`
+// (moe_mxfp4_bf16_pass_plan), a round's (the K-split kernels) bm rows a task (moe_mxfp4_bm).
+MoeTaskPlan mxfp4_bf16_plan(bool pass, int tuning, int M, int E, int rows) {
+  if (pass) return moe_mxfp4_bf16_pass_plan(tuning, M, E, rows);
   const int bm = moe_mxfp4_bm(M, E);
   return moe_task_plan(bm, max_work_tiles(M, E, bm));
 }
@@ -3188,7 +3188,7 @@ int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eid
       if (sc->stage_elems < size_t(rc) * size_t(K)) throw std::runtime_error("moe_gate_up: bf16 rows past the scratch");
       // a prefill pass the pass kernels (one sum an output in K's order, any tile), its experts' classes a launch
       // each; a round the K-split ones
-      const MoeTaskPlan plan = mxfp4_bf16_plan(pass, M, W.n_experts, rc);
+      const MoeTaskPlan plan = mxfp4_bf16_plan(pass, opts(L).tuning, M, W.n_experts, rc);
       moe_mxfp4_bf16_stage(x + size_t(r0) * ldx, ldx, K, rc, sc->bf16_a, L);
       group_tasks(eidx + size_t(r0) * top_k, M, W.n_experts, plan, sc, st, first);
       grouped = rc == rows ? moe_task_plan_code(plan) : 0;
@@ -3400,7 +3400,7 @@ bool moe_down_rows(const float* act, int ld_act, const ExpertMat& W, const int* 
       const int rc = std::min(chunk, rows - r0), M = rc * top_k;
       if (sc->stage_elems < size_t(M) * size_t(K)) throw std::runtime_error("moe_down: bf16 rows past the scratch");
       const int* ec = eidx + size_t(r0) * top_k;
-      const MoeTaskPlan plan = mxfp4_bf16_plan(pass, M, W.n_experts, rc);
+      const MoeTaskPlan plan = mxfp4_bf16_plan(pass, opts(L).tuning, M, W.n_experts, rc);
       // the rows in bf16: as moe_gate_up wrote them (act_bf16), else staged here
       const bf16* xa = act_bf16 ? act_bf16 + size_t(r0) * top_k * K : sc->bf16_a;
       if (!act_bf16) moe_mxfp4_bf16_stage(act + size_t(r0) * top_k * ld_act, ld_act, K, M, sc->bf16_a, L);

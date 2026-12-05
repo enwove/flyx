@@ -4608,6 +4608,55 @@ void wide_prefill_rules() {
   require(wide(between, "rtxpro6000").first == 0, "a shape between the rules' (96 experts, 4 a token): none");
 }
 
+// The bf16 MXFP4 expert passes' tasks the tuning tables name (mxfp4_bf16_pass: moe_mxfp4_bf16_pass_plan, and
+// moe_task_room, which sizes MoeScratch::tasks at load by the same rule), at gpt-oss-20b's shape (32 experts, 4 a
+// token) and gpt-oss-120b's (128): the defaults' (two classes in passes of 896 rows or more whose experts average up to
+// 240 rows, else one size, 32-row tasks up to 112 rows an expert, 64 up to 160, 128 past) on every GPU whose table
+// names none, the RTX PRO 6000's (its table naming the defaults over the RTX 5090's it inherits) and its workstation
+// edition's; the RTX 5090's (one size, 32 up to 80 rows an expert, 64 past: no two classes, no 128-row tasks) on it and
+// the RTX 5070, whose table inherits it.
+void bf16_pass_rules() {
+  struct Want {
+    int n, tok;  // the plan's classes; one class's rows a task
+  };
+  auto plan = [](int t, int rows, int experts) {
+    const MoeTaskPlan p = moe_mxfp4_bf16_pass_plan(t, rows * 4, experts, rows);
+    return Want{p.n, p.n == 1 ? p.tok[0] : 0};
+  };
+  auto same = [](Want a, Want b) { return a.n == b.n && a.tok == b.tok; };
+  const Want two{2, 0}, t32{1, 32}, t64{1, 64}, t128{1, 128};
+  for (const char* name : {static_cast<const char*>(nullptr), "rtxpro6000", "rtxpro6000ws", "l40s", "l4", "rtx4090",
+                           "rtx4080super", "rtx4070tisuper", "rtx4060ti", "rtx3090", "rtx3080", "rtx3060",
+                           "a100pcie40gb", "h100sxm", "rtx5080", "rtx5070ti", "rtx5060ti"}) {
+    const int t = name ? gemm_tuning_named(name) : -1;
+    const std::string what = name ? name : "the defaults";
+    require(!name || t >= 0, (what + ": the table exists").c_str());
+    require(same(plan(t, 895, 32), t32) && same(plan(t, 896, 32), two) && same(plan(t, 1920, 32), two) &&
+                same(plan(t, 1922, 32), t128) && same(plan(t, 800, 32), t32) && same(plan(t, 600, 16), t64) &&
+                same(plan(t, 600, 8), t128),
+            (what + ": gpt-oss-20b's passes, two classes from 896 rows to 240 rows an expert, else 32 / 64 / 128 by "
+                    "112 / 160")
+                .c_str());
+    require(same(plan(t, 4096, 128), two) && same(plan(t, 8192, 128), t128) && same(plan(t, 640, 128), t32),
+            (what + ": gpt-oss-120b's passes of 4,096 rows two classes, 8,192 tasks of 128, 640 of 32").c_str());
+    require(moe_task_room(t, 1024, 1024, 1024) > 1024 && moe_task_room(t, 895, 1024, 895) == 895 &&
+                gemm_tuning_bf16_pass_classes(t, 896) && !gemm_tuning_bf16_pass_classes(t, 895),
+            (what + ": MoeScratch::tasks' room for the two classes from passes of 896 rows").c_str());
+  }
+  for (const char* name : {"rtx5090", "rtx5070"}) {
+    const int t = gemm_tuning_named(name);
+    const std::string what = name;
+    require(t >= 0, (what + ": the table exists").c_str());
+    require(same(plan(t, 640, 32), t32) && same(plan(t, 648, 32), t64) && same(plan(t, 896, 32), t64) &&
+                same(plan(t, 1700, 32), t64) && same(plan(t, 4096, 32), t64) && same(plan(t, 4096, 128), t64) &&
+                same(plan(t, 8192, 128), t64) && same(plan(t, 600, 8), t64),
+            (what + ": one size, 32-row tasks up to 80 rows an expert, 64 past").c_str());
+    require(moe_task_room(t, 1024, 1024, 1024) == 1024 && moe_task_room(t, 16384 * 4, 128, 16384) == 16384 * 4 &&
+                !gemm_tuning_bf16_pass_classes(t, 16384),
+            (what + ": no two classes, MoeScratch::tasks' room the pairs").c_str());
+  }
+}
+
 // RowNeeds::moe_mxfp4 (a pass's rows through the experts at once, on the MXFP4 pass kernels: MoeScratch::mxfp4_passes)
 // for bound blocks of gpt-oss's alone: a qwen4exp-shaped MXFP4 layer (SwiGLU, gate and up run apart) and SiTU experts
 // keep the GGML blocks' kernels in chunks of 256 rows, as a model with one such layer among gpt-oss's does.
@@ -8084,6 +8133,7 @@ int main(int argc, char** argv) {
     expert_staging();
     mxfp4_pass_limits();
     wide_prefill_rules();
+    bf16_pass_rules();
     mxfp4_pass_needs();
     residual_query_extent();
     scratch_planes();

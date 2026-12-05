@@ -93,6 +93,17 @@ mxfp4_pass_model), passes of ``rows`` rows where an expert gets ``expert_rows``
 measured on the GPU, the rules' ranges apart.  The defaults have none.  Any
 pass length gives the same bits.
 
+The bf16 MXFP4 expert passes' tasks (``mxfp4_bf16_pass``,
+moe_mxfp4_bf16_pass_plan: gpt-oss's experts with bf16 inputs): the first rule
+whose ``rows`` = [lo, hi] (a pass's rows; none: any) and ``expert_rows_max``
+(the rows its experts average, pairs / experts, at most; none: any) hold the
+pass gives ``tasks``: 32, 64 or 128 rows a task for every expert, or
+[32, 128], two classes by the rows each expert has (up to 112 in tasks of 32,
+the others in tasks of 128, a launch each).  The list ends with a rule for
+every pass; a GPU's list can end with ``{ defaults = true }``, the defaults'
+rules after its own (alone: the defaults' where the table it inherits has
+others).  Every task size gives the same bits.
+
 Output: X-macros listing the configurations (template instances), the sku
 list with parents and the families each table has, and the rules.
 """
@@ -127,7 +138,7 @@ GGML_TYPES = ("Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "Q2_K", "Q3_K", "Q4_K", "Q
 FAMILIES = {"bf16": ("bf16",), "nvfp4": ("nvfp4_k128", "nvfp4_k64"), "blocks": ("blocks",),
             "blocks_q8": ("blocks_q8",), "blocks_q8_runs": ("blocks_q8_runs",), "blocks_round": ("blocks_round",),
             "bf16_rows": ("bf16_rows",), "bf16_draft": ("bf16_draft",), "moe_gate_up": ("moe_gate_up",),
-            "wide_prefill": ("wide_prefill",)}
+            "wide_prefill": ("wide_prefill",), "mxfp4_bf16_pass": ("mxfp4_bf16_pass",)}
 # MoE layers' packed expert dp4a GEMMs (moe_dp4a): output columns a warp, units a lane has in flight.
 MOE_KEYS = ("columns", "units")
 MOE_ORIGINAL = (0, 0)  # the original tiles, which every block type compiles
@@ -146,6 +157,8 @@ DRAFT_CHUNKS = (8, 16)  # below DRAFT_LONG_K, from it
 INF = 2**31 - 1
 WIDE_PREFILL_KEYS = ("expert_rows", "rows", "free_gb")
 MAX_PREFILL_ROWS = 16384  # a pass's rows at most (the CUDA backend's kMaxPrefillRows)
+BF16_PASS_KEYS = ("rows", "expert_rows_max", "tasks")
+BF16_PASS_TASKS = {32: 32, 64: 64, 128: 128, (32, 128): 0}  # a rule's tasks -> the generated code: 0 the two classes
 
 
 def draft_chunks(k: int) -> int:
@@ -452,6 +465,44 @@ def wide_prefill_rules(rules, where):
     return out
 
 
+def mxfp4_bf16_pass_rules(rules, where, default_rules=None):
+    """The bf16 MXFP4 expert passes' tasks: the first rule whose rows (lo..hi; none: any) and expert_rows_max (the rows
+    the pass's experts average at most; none: any) hold the pass.  (lo, hi, e_max, tasks): lo 0 and hi, e_max INF where
+    the rule names none, tasks 0 for the two classes.  `{ defaults = true }` ending a GPU's list: the defaults' rules
+    (default_rules) after its own.  The list ends with a rule for every pass."""
+    if not isinstance(rules, list) or not rules:
+        raise SystemExit(f"{where}: mxfp4_bf16_pass takes a list of rules")
+    out = []
+    for i, r in enumerate(rules):
+        if isinstance(r, dict) and "defaults" in r:
+            if set(r) != {"defaults"} or r["defaults"] is not True or default_rules is None or i != len(rules) - 1:
+                raise SystemExit(f"{where}: {{ defaults = true }} ends a GPU's mxfp4_bf16_pass rules: {r}")
+            out.extend(default_rules)
+            break
+        if not isinstance(r, dict) or "tasks" not in r or set(r) - set(BF16_PASS_KEYS):
+            raise SystemExit(f"{where}: an mxfp4_bf16_pass rule names tasks, maybe rows and expert_rows_max: {r}")
+        tasks = tuple(r["tasks"]) if isinstance(r["tasks"], list) else r["tasks"]
+        if isinstance(tasks, bool) or tasks not in BF16_PASS_TASKS:
+            raise SystemExit(f"{where}: an mxfp4_bf16_pass rule's tasks are 32, 64 or 128 rows, or [32, 128] (two "
+                             f"classes): {r}")
+        lo, hi = 0, INF
+        if "rows" in r:
+            span = r["rows"]
+            if (not isinstance(span, list) or len(span) != 2 or any(type(v) is not int for v in span)
+                    or not 17 <= span[0] <= span[1]):
+                raise SystemExit(f"{where}: an mxfp4_bf16_pass rule's rows are a pass's, [lo, hi] with 17 <= lo <= "
+                                 f"hi: {r}")
+            lo, hi = span
+        e_max = r.get("expert_rows_max", INF)
+        if type(e_max) is not int or not 1 <= e_max <= INF:
+            raise SystemExit(f"{where}: an mxfp4_bf16_pass rule's expert_rows_max is a count of rows, 1 or more: {r}")
+        out.append((lo, hi, e_max, BF16_PASS_TASKS[tasks]))
+    if out[-1][:3] != (0, INF, INF):
+        raise SystemExit(f"{where}: the mxfp4_bf16_pass rules end with a rule for every pass (no rows, no "
+                         f"expert_rows_max)")
+    return out
+
+
 def q8_groups(rules) -> list:
     """A blocks_q8 list's lists of types: (types, its consecutive rules naming them), in order; () every other type."""
     groups = []
@@ -480,8 +531,9 @@ def q8_compose(base: list, own: list, where: str) -> list:
     return out
 
 
-def family_rules(d: dict, where: str, c: Compiled, every: bool, default_rounds=None) -> dict:
-    """The families of rules in `d` (candidates.toml's [defaults]: every one; a table's [rules]: any), checked."""
+def family_rules(d: dict, where: str, c: Compiled, every: bool, defaults=None) -> dict:
+    """The families of rules in `d` (candidates.toml's [defaults]: every one; a table's [rules]: any), checked;
+    defaults: the defaults' families, which a table's blocks_round and mxfp4_bf16_pass rules can end with."""
     known = {k for keys in FAMILIES.values() for k in keys}
     if set(d) - known:
         raise SystemExit(f"{where}: unknown rules {sorted(set(d) - known)}; the families are {sorted(known)}")
@@ -508,8 +560,11 @@ def family_rules(d: dict, where: str, c: Compiled, every: bool, default_rounds=N
             out[family] = moe_rules(d["moe_gate_up"], where, c)
         elif family == "wide_prefill":
             out[family] = wide_prefill_rules(d["wide_prefill"], where)
+        elif family == "mxfp4_bf16_pass":
+            out[family] = mxfp4_bf16_pass_rules(d["mxfp4_bf16_pass"], where,
+                                                defaults["mxfp4_bf16_pass"] if defaults else None)
         else:
-            out[family] = round_rules(d["blocks_round"], where, c, default_rounds)
+            out[family] = round_rules(d["blocks_round"], where, c, defaults["blocks_round"] if defaults else None)
     return out
 
 
@@ -902,6 +957,15 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
         out.append("    {-2, 0, 0, 0, 0ull},")
     out.append("};")
     out.append(f"inline constexpr int kWidePrefillCount = {len(wide)};")
+    bf16_pass = rows_of("mxfp4_bf16_pass")
+    out.append("// The bf16 MXFP4 expert passes' tasks: a sku's first rule whose rows lo..hi hold the pass's and whose e_max")
+    out.append("// the rows its experts average (pairs <= e_max * n_experts): tasks of `tasks` rows for every expert, 0 two")
+    out.append("// classes (experts of up to 112 rows in tasks of 32, the others in tasks of 128: moe_mxfp4_bf16_pass_plan).")
+    out.append("struct Mxfp4Bf16PassRule { int sku, lo, hi, e_max, tasks; };")
+    out.append("inline constexpr Mxfp4Bf16PassRule kMxfp4Bf16Pass[] = {")
+    out += [f"    {{{sku}, {lo}, {hi}, {e_max}, {tasks}}}," for sku, (lo, hi, e_max, tasks) in bf16_pass]
+    out.append("};")
+    out.append(f"inline constexpr int kMxfp4Bf16PassCount = {len(bf16_pass)};")
     if sku_archs is None:
         sku_archs = [0] * len(skus)
     reach = compute_reachability(c, skus, sku_archs, rules, families)
@@ -1042,7 +1106,7 @@ def main(argv=None) -> int:
             del rules_d["blocks_q8_of"]
             rules_d["blocks_q8"] = q8_list(t["sku"], by_sku, cand["defaults"]["blocks_q8"], path)
             where += f" (blocks_q8: {of}'s, with this table's lists of types)"
-        own = family_rules(rules_d, where, c, every=False, default_rounds=defaults["blocks_round"])
+        own = family_rules(rules_d, where, c, every=False, defaults=defaults)
         if own:
             families.append((sid, own))
     for sid, (_, _, parent, _, _) in enumerate(skus):  # an inheritance chain ends

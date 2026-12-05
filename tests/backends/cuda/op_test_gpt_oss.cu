@@ -32,7 +32,8 @@ void round_q8_row(double* row, int K) {
 MoeScratch moe_scratch(int R, int top_k, int E, int H, int I) {
   MoeScratch msc{};
   msc.pairs = dev<int>(size_t(R) * top_k);
-  msc.tasks = dev<MoeTask>(size_t(moe_task_room(R * top_k, E, R)));
+  // the defaults' room (the tests' options), the most any table's plans take: one size's tasks need only the pairs
+  msc.tasks = dev<MoeTask>(size_t(moe_task_room(-1, R * top_k, E, R)));
   msc.n_tasks = dev<int>(kMoeTaskClasses);
   msc.down_buf = dev<float>(size_t(R) * top_k * std::max(H, 2 * I));
   msc.stage_elems = std::max(size_t(R) * H, size_t(R) * top_k * I);
@@ -1244,15 +1245,22 @@ void act_rows_pairs_case() {
   free_experts(w_gu);
 }
 
-// A bf16 pass's experts in classes by the rows each has (moe_mxfp4_bf16_pass_plan, 1,024 rows or more: tasks of 32
-// rows for experts of up to 112, of 128 for the others, a launch a class, as moe_gate_up and moe_down group and run
-// them) against one class of tasks of 64 rows on the same pass kernels: the gate|up GEMM's activations (bf16, staged
-// for the down GEMM) and the down GEMM's outputs, every one the same bits.  The routing counted so each class holds
-// experts and each task size part-full tasks: 10 of 230 rows (128-row tasks: one full, one of 102), 24 of
-// 100 and 8 of 64 (32-row tasks, the last of 4 and full), the others 1 to 32 rows.
-void bf16_plan_case() {
-  const int E = 128, top_k = 4, H = 128, I = 96, R = 1700, M = R * top_k;
+// A bf16 pass's tasks as the tuning table `table` plans them (moe_mxfp4_bf16_pass_plan; null: the defaults),
+// moe_gate_up and moe_down grouping and running them under its options: the classes by the rows each expert has (the
+// defaults' in a pass of 896 rows or more: tasks of 32 rows for experts of up to 112, of 128 for the others, a launch a
+// class) or one class (the RTX 5090's: 32 or 64 rows a task by the rows an expert averages; want_tok its rows a task)
+// against one class of tasks of 64 rows (32 where the plan's are 64) on the same pass kernels: the gate|up GEMM's
+// activations (bf16, staged for the down GEMM) and the down GEMM's outputs, every one the same bits.  The routing
+// counted so each class holds experts and each task size part-full tasks: 10 of 230 rows (128-row tasks: one full, one
+// of 102), 24 of 100 and 8 of 64 (32-row tasks, the last of 4 and full), the others the rest.
+void bf16_plan_case(const char* table, int R, int want_classes, int want_tok) {
+  const int E = 128, top_k = 4, H = 128, I = 96, M = R * top_k;
   seed("gpt_oss_bf16_plan", E, top_k, H, I, R);
+  const int tuning = table ? gemm_tuning_named(table) : -1;
+  KernelOptions ko = TL.opt ? *TL.opt : KernelOptions{};
+  ko.tuning = tuning;
+  Launch Lt = TL;
+  Lt.opt = &ko;
   const BlockType& bt = block_type(FLYX_DT_GGML_MXFP4);
   const ExpertMat w_gu = expert_mat(E, 2 * I, H, random_blocks(bt, size_t(E) * 2 * I * (H / 32)), In::bf16);
   const ExpertMat w_dn = expert_mat(E, H, I, random_blocks(bt, size_t(E) * H * (I / 32)), In::bf16);
@@ -1274,22 +1282,23 @@ void bf16_plan_case() {
   MoeScratch msc = moe_scratch(R, top_k, E, H, I), sref = moe_scratch(R, top_k, E, H, I);
   bf16* a16 = dev<bf16>(size_t(M) * I);
   bf16* a16_ref = dev<bf16>(size_t(M) * I);
-  // the engine's: classes
-  const MoeTaskPlan plan = moe_mxfp4_bf16_pass_plan(M, E, R);
-  const int grouped = moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, act, true, nullptr, I, &msc, TL, false, a16);
+  // the engine's: the table's plan
+  const MoeTaskPlan plan = moe_mxfp4_bf16_pass_plan(tuning, M, E, R);
+  const int grouped = moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, act, true, nullptr, I, &msc, Lt, false, a16);
   std::vector<int> per(static_cast<size_t>(kMoeTaskClasses), 0);
   CK(cudaMemcpy(per.data(), msc.n_tasks, per.size() * sizeof(int), cudaMemcpyDeviceToHost));
-  moe_down(nullptr, I, w_dn, d_eidx, d_ew, R, top_k, H, I, d_y, H, false, &msc, TL, a16, grouped, nullptr);
-  // one class of 64-row tasks, ascending experts, an expert's pairs in order
+  moe_down(nullptr, I, w_dn, d_eidx, d_ew, R, top_k, H, I, d_y, H, false, &msc, Lt, a16, grouped, nullptr);
+  // one class of ref-row tasks, ascending experts, an expert's pairs in order
+  const int ref = plan.n == 1 && plan.tok[0] == 64 ? 32 : 64;
   std::vector<int> pairs;
   std::vector<MoeTask> tasks;
   for (int e = 0; e < E; ++e) {
     std::vector<int> ps;
     for (int q = 0; q < M; ++q)
       if (eidx[size_t(q)] == e) ps.push_back(q);
-    for (size_t a = 0; a < ps.size(); a += 64) {
-      tasks.push_back(MoeTask{e, int(pairs.size()), int(std::min(ps.size() - a, size_t(64)))});
-      pairs.insert(pairs.end(), ps.begin() + ptrdiff_t(a), ps.begin() + ptrdiff_t(std::min(ps.size(), a + 64)));
+    for (size_t a = 0; a < ps.size(); a += size_t(ref)) {
+      tasks.push_back(MoeTask{e, int(pairs.size()), int(std::min(ps.size() - a, size_t(ref)))});
+      pairs.insert(pairs.end(), ps.begin() + ptrdiff_t(a), ps.begin() + ptrdiff_t(std::min(ps.size(), a + ref)));
     }
   }
   const int n_tasks = int(tasks.size());
@@ -1297,16 +1306,20 @@ void bf16_plan_case() {
   CK(cudaMemcpy(sref.tasks, tasks.data(), tasks.size() * sizeof(MoeTask), cudaMemcpyHostToDevice));
   CK(cudaMemcpy(sref.n_tasks, &n_tasks, sizeof(int), cudaMemcpyHostToDevice));
   moe_mxfp4_bf16_stage(d_x, H, H, R, sref.bf16_a, TL);
-  moe_mxfp4_bf16_pass(true, false, 64, sref.bf16_a, w_gu, I, I, H, sref, n_tasks, top_k, act, nullptr, I, TL, a16_ref);
-  moe_mxfp4_bf16_pass(false, true, 64, a16_ref, w_dn, H, H, I, sref, n_tasks, top_k, MoeAct{}, sref.down_buf, H, TL);
+  moe_mxfp4_bf16_pass(true, false, ref, sref.bf16_a, w_gu, I, I, H, sref, n_tasks, top_k, act, nullptr, I, TL, a16_ref);
+  moe_mxfp4_bf16_pass(false, true, ref, a16_ref, w_dn, H, H, I, sref, n_tasks, top_k, MoeAct{}, sref.down_buf, H, TL);
   CK(cudaGetLastError());
-  const bool classes = plan.n == 2 && per[0] > 0 && per[1] > 0;
+  const bool classes = plan.n == want_classes && (plan.n == 2 ? per[0] > 0 && per[1] > 0
+                                                              : plan.tok[0] == want_tok && per[0] > 0);
   const Vec acts = down_bf16(a16, size_t(M) * I), acts_ref = down_bf16(a16_ref, size_t(M) * I);
   const bool same_act = acts == acts_ref;
   const bool same_dn = down(msc.down_buf, size_t(M) * H) == down(sref.down_buf, size_t(M) * H);
-  std::printf("  %-4s %-48s (tasks %d / %d)%s%s\n", classes && same_act && same_dn ? "ok" : "FAIL",
-              "bf16 pass's experts in classes of 32 and 128 rows a task: one class's bits", per[0], per[1],
-              same_act ? "" : " activations differ", same_dn ? "" : " down differs");
+  const std::string who = table ? std::string(table) + "'s" : std::string("the defaults'");
+  const std::string what = "bf16 pass, " + who + " plan at " + std::to_string(R) + " rows (" +
+                           (plan.n == 2 ? std::string("classes of 32 and 128") : std::to_string(plan.tok[0])) +
+                           " rows a task): " + std::to_string(ref) + "-row tasks' bits";
+  std::printf("  %-4s %-48s (tasks %d / %d)%s%s\n", classes && same_act && same_dn ? "ok" : "FAIL", what.c_str(),
+              per[0], per[1], same_act ? "" : " activations differ", same_dn ? "" : " down differs");
   g_fail += !(classes && same_act && same_dn);
   for (void* q : {static_cast<void*>(d_eidx), static_cast<void*>(d_x), static_cast<void*>(d_gub),
                   static_cast<void*>(d_ew), static_cast<void*>(d_y), static_cast<void*>(a16),
@@ -1827,21 +1840,37 @@ void test_gpt_oss() {
     std::printf("  %-4s %-48s\n", cuts ? "ok" : "FAIL", "8-bit passes: 32-row tasks to 44 rows an expert, 64 to 256");
     g_fail += !cuts;
   }
-  bf16_plan_case();
-  {  // MoeScratch::tasks' room: every bf16 plan of a pass of up to its rows fits (more than the pairs: many experts)
+  // the defaults' two classes; the RTX 5090's one size, 32 rows a task up to 80 rows an expert, 64 past (its rule run
+  // on this GPU)
+  bf16_plan_case(nullptr, 1700, 2, 0);
+  bf16_plan_case("rtx5090", 1700, 1, 32);
+  bf16_plan_case("rtx5090", 2800, 1, 64);
+  {  // MoeScratch::tasks' room under every table: every bf16 plan of a pass of up to its rows fits (more than the
+     // pairs: many experts, where the table gives such passes the two classes)
+    std::vector<int> tunings = {-1};
+    const std::string names = gemm_tuning_names();
+    for (size_t i = 0; i < names.size();) {
+      const size_t e = std::min(names.find(", ", i), names.size());
+      if (const int t = gemm_tuning_named(names.substr(i, e - i).c_str()); t >= 0) tunings.push_back(t);
+      i = e + 2;
+    }
     bool fits = true;
-    for (int E : {32, 128, 1024})
-      for (int top_k : {1, 4, 8})
-        for (int R : {17, 1000, 1024, 1500, 4096, 16384}) {
-          const int room = moe_task_room(R * top_k, E, R);
-          for (int r : {R / 2, R - 1, R}) {
-            if (r <= FLYX_MAX_ROWS) continue;
-            const MoeTaskPlan p = moe_mxfp4_bf16_pass_plan(r * top_k, E, r);
-            fits = fits && p.off[p.n - 1] + p.cap[p.n - 1] <= room;
+    for (int t : tunings)
+      for (int E : {32, 128, 1024})
+        for (int top_k : {1, 4, 8})
+          for (int R : {17, 895, 896, 1000, 1024, 1500, 4096, 16384}) {
+            const int room = moe_task_room(t, R * top_k, E, R);
+            for (int r : {R / 2, R - 1, R}) {
+              if (r <= FLYX_MAX_ROWS) continue;
+              const MoeTaskPlan p = moe_mxfp4_bf16_pass_plan(t, r * top_k, E, r);
+              fits = fits && p.off[p.n - 1] + p.cap[p.n - 1] <= room;
+            }
           }
-        }
-    fits = fits && moe_task_room(1024, 1024, 1024) > 1024 && moe_task_room(4096 * 4, 128, 4096) == 4096 * 4;
-    std::printf("  %-4s %-48s\n", fits ? "ok" : "FAIL", "moe_task_room: every bf16 pass plan's tasks fit");
+    const int t5090 = gemm_tuning_named("rtx5090");
+    fits = fits && moe_task_room(-1, 1024, 1024, 1024) > 1024 && moe_task_room(-1, 4096 * 4, 128, 4096) == 4096 * 4 &&
+           t5090 >= 0 && moe_task_room(t5090, 1024, 1024, 1024) == 1024;
+    std::printf("  %-4s moe_task_room: every bf16 pass plan's tasks fit, %zu tables\n", fits ? "ok" : "FAIL",
+                tunings.size());
     g_fail += !fits;
   }
   // Rounds and prefills, with and without sinks, the grouped kernel's 8 heads of 64 a KV head, and a sliding window of
