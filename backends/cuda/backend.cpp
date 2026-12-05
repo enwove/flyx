@@ -1384,6 +1384,7 @@ bool resolve_tuning(BackendOptions* r, std::string* why, int* arch_cc) {
     return *why = "cannot query device 0", false;
   }
   const int dev_cc = prop.major * 10 + prop.minor, code_cc = compiled_arch();
+  r->kernels.tuning_arch = 0;
   if (r->tuning_defaults) {
     r->kernels.tuning = -1;
   } else if (!r->tuning_table.empty()) {
@@ -1395,7 +1396,8 @@ bool resolve_tuning(BackendOptions* r, std::string* why, int* arch_cc) {
                     std::to_string(code_cc) + " code in this release build",
              false;
   } else {
-    r->kernels.tuning = gemm_tuning_auto(prop.name, dev_cc, code_cc, arch_cc);
+    r->kernels.tuning = gemm_tuning_auto(prop.name, dev_cc, code_cc, &r->kernels.tuning_arch);
+    if (arch_cc) *arch_cc = r->kernels.tuning_arch;
   }
   return true;
 }

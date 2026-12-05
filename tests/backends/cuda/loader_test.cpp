@@ -7357,6 +7357,31 @@ void cpu_profile_estimate_parity(bool plans_only = false) {
     check_case("separate_gate_up", d, true, 3, 5, 7, 9);
   }
 }
+
+// resolve_tuning leaves in the options how the GPU came by its table (kernels.tuning_arch), on this device: the
+// compute capability whose table it runs as an architecture's, as *arch_cc says, and 0 for its own table, for a
+// table the options name and for none.  A launch tells a table's own rules from an architecture's by it.
+void tuning_resolved() {
+  std::string why;
+  int arch_cc = -1;
+  BackendOptions o = resolved(nullptr, {});
+  o.kernels.tuning_arch = 77;
+  require(resolve_tuning(&o, &why, &arch_cc) && arch_cc >= 0 && o.kernels.tuning_arch == arch_cc &&
+              (o.kernels.tuning >= 0 || arch_cc == 0),
+          "resolve_tuning: the options say whether the GPU runs its table as its architecture's");
+  BackendOptions none = resolved("tuning=defaults", {});
+  none.kernels.tuning_arch = 77;
+  require(resolve_tuning(&none, &why) && none.kernels.tuning == -1 && none.kernels.tuning_arch == 0,
+          "tuning=defaults: no table, and none run as an architecture's");
+  if (o.kernels.tuning >= 0) {
+    // the same table named by the options: the options' own, whatever GPU runs it
+    BackendOptions named = resolved(("tuning=" + std::string(gemm_tuning_name(o.kernels.tuning))).c_str(), {});
+    named.kernels.tuning_arch = 77;
+    require(resolve_tuning(&named, &why) && named.kernels.tuning == o.kernels.tuning &&
+                named.kernels.tuning_arch == 0,
+            "a table the options name is not run as an architecture's");
+  }
+}
 }  // namespace
 
 cudaError_t ddr_mapped_read(const void* mapped, size_t bytes, unsigned* check, int sms, cudaStream_t st);
@@ -8321,6 +8346,7 @@ int main(int argc, char** argv) {
     scratch_planes();
     scratch_group_room();
     tuning_ahead_blocks();
+    tuning_resolved();
     drafter_dimensions();
     staging_width();
     staging_file_ranges();

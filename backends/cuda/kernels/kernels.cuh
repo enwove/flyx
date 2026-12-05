@@ -139,7 +139,11 @@ constexpr int kDraftGroupRows = 16;
 constexpr int kDraftGroupSeqs = kDraftGroupRows / 2;
 struct KernelOptions {
   int tuning = -1;            // GEMM tuning table (gemm_tuning_for), -1 = the defaults
-  bool row_gemms = false;     // every GEMM on the CUDA-core row path (debugging)
+  int tuning_arch = 0;        // the compute capability whose table `tuning` is where the GPU runs it as an
+                              // architecture's (gemm_tuning_auto's arch_cc: a GPU no table names); 0: the GPU's own
+                              // table, or the one the options name.  A table's rules that are its own GPU's
+                              // measurements hold only then
+  bool row_gemms = false;    // every GEMM on the CUDA-core row path (debugging)
   int attention = kAttnAuto;  // kAttnSplit: no tensor-core prefill; kAttnPerHead: no KV-head grouping (and no FP8 K/V)
   bool pdl = false;           // programmatic dependent launch (launch_dependent); the backend: the GPU table's
                               // default (gemm_tuning_pdl) unless option pdl says

@@ -2412,8 +2412,9 @@ void free_loan_prefill(flyx_bmodel* m, flyx_plan* p);
 size_t prefill_rows_bytes(const flyx_bmodel* m, int rows);
 // The options' kernel tuning table (kernels.tuning) for device 0: none with tuning=defaults, the one tuning= names
 // (refused, saying why, where it is no table or not compiled for the loaded code), else the GPU's own or its
-// architecture's (gemm_tuning_auto; *arch_cc where given).  open_model and estimate_load share it, so an estimate sizes
-// a session's round scratch (gemm_tuning_nvfp4_planes_at) as the open does.
+// architecture's (gemm_tuning_auto; kernels.tuning_arch says which, and *arch_cc where given).  open_model and
+// estimate_load share it, so an estimate sizes a session's round scratch (gemm_tuning_nvfp4_planes_at) as the open
+// does.
 bool resolve_tuning(BackendOptions* r, std::string* why, int* arch_cc = nullptr);
 // The counts of guessed experts of the options' table (its guess_experts, prefetch_experts) into the options, where
 // the options name none: a count is the measurement of the GPUs the table names, so a GPU that runs the table as its

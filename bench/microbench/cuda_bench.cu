@@ -3771,6 +3771,7 @@ int main(int argc, char** argv) {
       }
     }
     // Kernels launch as the engine launches them on this GPU; FLYX_BENCH_PDL=0|1 says otherwise.
+    g_bench_opts.tuning_arch = arch_cc;
     g_bench_opts.pdl = gemm_tuning_pdl(g_bench_opts.tuning);
     if (const char* e = std::getenv("FLYX_BENCH_PDL")) g_bench_opts.pdl = std::string(e) == "1";
     gemm_tuning_loop_gate(g_bench_opts.tuning, arch_cc, &g_bench_opts.loop_gate_two, &g_bench_opts.loop_gate_four);
