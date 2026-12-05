@@ -1613,6 +1613,7 @@ int seq_size_with_reuse(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_
   const uint64_t pinned_room = host_pinned_budget();
   const uint64_t locked = s.dry_host_bytes - std::min(s.dry_host_bytes, s.dry_pageable_bytes);
   out->pinned_short = pinned_room != UINT64_MAX && locked > pinned_room ? locked - pinned_room : 0;
+  out->pinned = locked;
   out->device_positions = std::min(s.device_positions, layout->max_ctx);
   out->strata_from = s.kv_method == FLYX_KV_STRATA ? s.strata_from : layout->max_ctx;
   out->copies = s.copies;

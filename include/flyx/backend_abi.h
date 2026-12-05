@@ -53,8 +53,10 @@ extern "C" {
  * ABI 79: flyx_model_desc::instance (what a backend read from a model's weights is kept for its lifetime).
  * ABI 80: flyx_dflash2_block::causal (a DFlash2 block whose rows attend causally within it).
  * ABI 81: flyx_seq_size::pinned_short (a session's page-locked host memory past what the process may still pin).
- * ABI 82: optional flyx_backend_api::vision_room. */
-#define FLYX_BACKEND_ABI_VERSION 82u
+ * ABI 82: optional flyx_backend_api::vision_room.
+ * ABI 83: flyx_seq_size::pinned and optional flyx_backend_api::host_pinned (the page-locked memory a session takes, and
+ *         what the process holds and may hold in all). */
+#define FLYX_BACKEND_ABI_VERSION 83u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1434,6 +1436,11 @@ typedef struct {
    * low-bit copies its rounds stream, its checkpoints and staging).  A session of the layout cannot be made while it
    * is nonzero.  0: it fits, or the backend caps no page-locked memory. */
   uint64_t pinned_short;
+  /* ABI 83: of host, the page-locked bytes the session takes, its K/V's pinned and pageable layers split as for the
+   * room the process may still pin now (the bytes pinned_short counts past that room).  A caller that knows the room
+   * at another time (host_pinned) prices the session there with them: where they fit, so do the bytes no spill to
+   * pageable memory takes back.  0: none. */
+  uint64_t pinned;
 } flyx_seq_size;
 
 /* FLYX_KV_AUTO's measured advice (ABI 60, prepare_strata_advice): the load's rounds as the engine timed them, for a
@@ -1790,6 +1797,12 @@ typedef struct flyx_backend_api {
    * memory past the floor device_malloc keeps): 0 with *out_patches set (0: none fits).  A caller encodes an image at
    * fewer patches rather than have it refused.  NULL: no bound but the plan's rows. */
   int (*vision_room)(flyx_plan* vision_plan, int32_t* out_patches);
+  /* ABI 83: optional.  The page-locked host memory the process holds for the device, all of it, as the system counts
+   * it (*usage: flyx_device_stats::process_host's figure), and the most it may hold (*cap: Windows' WDDM budget for the
+   * process less the reserve interfaces::pinned_left keeps; what flyx_seq_size::pinned_short counts a session against
+   * is *cap less *usage).  Callable before any open.  0 with both set; *cap 0: nothing caps it (pinned_short is then
+   * always 0).  NULL: nothing caps it. */
+  int (*host_pinned)(uint64_t* usage, uint64_t* cap);
 } flyx_backend_api;
 
 typedef const flyx_backend_api* (*flyx_backend_entry_fn)(void);
