@@ -35,6 +35,7 @@ uint64_t g_room = 0;                // the sessions' room beside the weights and
 std::vector<uint64_t> g_copies;     // the copies kept for speed, in the order trim() gives them back
 uint64_t g_freed = 0;
 int g_trims = 0;
+int g_seq_news = 0;  // sequences made during a load: the calibration's own, one a set of timings
 
 uint64_t speed() { return std::accumulate(g_copies.begin(), g_copies.end(), uint64_t(0)); }
 
@@ -58,6 +59,11 @@ uint64_t fake_trim(flyx_bmodel*, uint64_t bytes) {
   return freed;
 }
 
+int fake_seq_new(flyx_bmodel* m, int32_t max_ctx, flyx_seq** out) {
+  ++g_seq_news;
+  return g_cpu->seq_new(m, max_ctx, out);
+}
+
 // A position on the GPU takes a row; one in host memory a quarter of one on the GPU (its staging) and a row there.
 int fake_size(flyx_bmodel*, const flyx_seq_layout* l, flyx_seq_size* out) {
   const int dev = std::min(l->device_positions, l->max_ctx);
@@ -72,21 +78,23 @@ int fake_size(flyx_bmodel*, const flyx_seq_layout* l, flyx_seq_size* out) {
 
 struct Loaded {
   bool ok = false;
-  int device_positions = 0, ctx = 0, trims = 0;
+  int device_positions = 0, ctx = 0, trims = 0, seq_news = 0;
   uint64_t speed_left = 0;
   std::vector<int32_t> tokens;
 };
 
-Loaded load(const std::string& model, uint64_t room, std::vector<uint64_t> copies, int kv_gpu = -1) {
+Loaded load(const std::string& model, uint64_t room, std::vector<uint64_t> copies, int kv_gpu = -1,
+            bool drafter = false) {
   g_room = room;
   g_copies = std::move(copies);
   g_freed = 0;
   g_trims = 0;
+  g_seq_news = 0;
   EngineOptions o;
   o.backend = "test-host-kv";
   o.max_ctx = kCtx;
   o.ctx_given = true;
-  o.speculative = false;
+  o.speculative = drafter;
   o.kv_method = "exact";
   o.kv_gpu = kv_gpu;
   o.kv_ram = int64_t(2) << 30;
@@ -101,6 +109,7 @@ Loaded load(const std::string& model, uint64_t room, std::vector<uint64_t> copie
   r.device_positions = std::min(e.kv_layout().device_positions, e.kv_layout().max_ctx);
   r.ctx = e.kv_layout().max_ctx;
   r.trims = g_trims;
+  r.seq_news = g_seq_news;
   r.speed_left = speed();
   Session s(&e);
   GenerateRequest rq;
@@ -137,6 +146,7 @@ int main(int argc, char** argv) {
   delegated.memory = fake_memory;
   delegated.trim = fake_trim;
   delegated.seq_size = fake_size;
+  delegated.seq_new = fake_seq_new;
   flyx_test_delegate(&delegated);
   const std::string model = argv[1];
   const uint64_t whole = kFixed + kCtx * kRow;  // 528 MiB
@@ -158,6 +168,20 @@ int main(int argc, char** argv) {
   const Loaded beside = load(model, whole + 8 * kMiB, {640 * kMiB});
   check(beside.ok && beside.device_positions == kCtx && beside.trims == 0 && beside.speed_left == 640 * kMiB,
         "a copy beside the whole context stays");
+  // The rounds are timed once, not once more after a give-back (each timing set is one scratch sequence): the second
+  // set was 2.4-2.8 s of every drafter load, and the load that gave a copy back must make as many as one that did not.
+  check(given.seq_news == beside.seq_news,
+        "a give-back times the rounds once: " + std::to_string(given.seq_news) + " sequence(s) made, " +
+            std::to_string(beside.seq_news) + " beside the copy");
+
+  // A drafter's load (MTP, the model's default) times its rounds once too: nine graphs, 0.22 GB of room on the 16 GB
+  // card, where the give-back came before the timings.
+  const Loaded drafted = load(model, 300 * kMiB, {640 * kMiB}, -1, /*drafter=*/true);
+  const Loaded drafted_beside = load(model, whole + 8 * kMiB, {640 * kMiB}, -1, /*drafter=*/true);
+  check(drafted.ok && drafted.trims == 1 && drafted.seq_news == drafted_beside.seq_news,
+        "a drafter load times its rounds once: " + std::to_string(drafted.seq_news) + " sequence(s) made, " +
+            std::to_string(drafted_beside.seq_news) + " beside the copy");
+  check(drafted.tokens == given.tokens, "and its tokens are plain decoding's");
 
   // Without the copy the context would not fit the GPU either: the copy stays, the K/V in tiers as before.
   const Loaded tiers = load(model, 300 * kMiB, {100 * kMiB});
