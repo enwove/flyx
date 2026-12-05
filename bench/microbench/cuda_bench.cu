@@ -95,6 +95,7 @@
 #include <vector>
 
 #include "backends/cuda/kernels/common/device.cuh"
+#include "backends/cuda/runtime/module_loading.h"
 #include "bench/microbench/bench.cuh"
 #include "bench/microbench/mlp_persistent.h"
 
@@ -3744,6 +3745,7 @@ int cold_dot_bench(int argc, char** argv);
 }
 
 int main(int argc, char** argv) {
+  configure_module_loading();  // the driver's loader threads, before the first CUDA call (module_loading.h)
   std::string what = argc > 1 ? argv[1] : "gemm";
   // This tuning family uses the recorded decode timings from real model runs.
   if (what == "cold_dot") return flyx::bench::cold_dot_bench(argc - 2, argv + 2);

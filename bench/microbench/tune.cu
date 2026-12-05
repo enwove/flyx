@@ -50,6 +50,7 @@
 #include <tuple>
 #include <vector>
 
+#include "backends/cuda/runtime/module_loading.h"
 #include "bench/microbench/bench.cuh"
 #include "bench/microbench/tune_files.h"
 
@@ -1417,6 +1418,8 @@ int tune(int argc, char** argv) {
   std::printf("# Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0\n");
   std::printf("# Tuning table for %s, written by `cuda_bench tune%s` (GB/s of weights streamed in brackets).\n", p.name,
               args.c_str());
+  // How the driver loaded the kernels the table was measured on (as built past its time for finalizing: slower).
+  std::printf("# Kernel modules loaded with %s.\n", flyx::cuda::configure_module_loading());
   std::printf("sku = \"%s\"\ndevices = [\"%s\"]\n", sku.c_str(), p.name);
   std::fflush(stdout);
 
