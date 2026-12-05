@@ -205,10 +205,11 @@ std::string engine_flags_help(int ctx) {
           : "  --ctx N|max          context per session (default max: the model's own context, or the longest the\n"
             "                       GPU and host memory hold together when that does not fit)\n";
   return ctx_line +
-         "  --prefill-chunk N    prompt rows per prefill pass at most (default 1024 to 4096 by free GPU memory;\n"
-         "                       more is faster, up to the backend's pass limit, which a longer one names at load);\n"
-         "                       the GPU's table may run fewer and backend option prefill_layer_major more in the\n"
-         "                       memory of these where N is more than 16, the same results\n"
+         "  --prefill-chunk N    the most prompt rows a prefill pass takes (default 1024 to 4096 by free GPU memory);\n"
+         "                       more is faster, up to the backend's limit (a larger N is refused at load, the limit\n"
+         "                       named).  Past 16 rows the GPU's table may run fewer rows a pass, and layer-major\n"
+         "                       passes (backend option prefill_layer_major) more in the same memory; every token's\n"
+         "                       result is the one passes of N rows give\n"
          "  --kv fp8|16          the K/V cache: fp8 (e4m3, a scale per position and head: half the memory and\n"
          "                       attention reads) or 16 (binary16, llama.cpp's); default 16 where 32 GB of GPU\n"
          "                       memory are left after the weights or on Llama models such as MiniCPM5 (where fp8\n"
