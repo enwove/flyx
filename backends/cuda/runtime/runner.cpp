@@ -2576,11 +2576,12 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
     any_shared = any_shared || seqs[ord[i]]->uses_shared_prefill();
     any_qsa = any_qsa || !seqs[ord[i]]->qsa_layers.empty();
   }
-  // Whether work of this round is out on the batch's stream.  A failure before that refuses the batch: nothing of the
-  // round ran, and the caller launches its rounds one by one (what went out ahead of it writes no sequence's state:
-  // on the sequences' own streams their requests' parameters and their prefixes' copies, which a round of each alone
-  // sends again; on the batch's stream the round's tables, the model's).  From then on a failure is its sequences'
-  // own (below).
+  // Whether this round is out on the batch's stream: once its launches there begin (a first launch that is refused
+  // counts too: an error does not say how far the launches came; a graph of the whole round that is refused launched
+  // nothing and leaves it unset).  A failure before that refuses the batch: nothing of the round ran, and the caller
+  // launches its rounds one by one (what went out ahead of it writes no sequence's state: on the sequences' own
+  // streams their requests' parameters and their prefixes' copies, which a round of each alone sends again; on the
+  // batch's stream the round's tables, the model's).  From then on a failure is its sequences' own (below).
   bool out = false;
   const int rc = guarded([&] {
     // Lock order: the expert page lock, then prefill_mu before B.mu (make_graph_room acquires B.mu while launch() may
@@ -2750,7 +2751,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
       batch_fault(kBatchFaultRows);
       CK(cudaGraphLaunch(it->second.exec, B.st));  // (refused, it launched nothing)
     } else {
-      out = true;  // (kernel by kernel: one that fails comes after others that are out)
+      out = true;  // (kernel by kernel: out once its launches begin, whichever of them fails)
       batch_fault(kBatchFaultRows);
       record();
     }

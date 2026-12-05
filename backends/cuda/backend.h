@@ -2573,10 +2573,10 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
                  int32_t n);
 // Testing: the next round of several sequences that runs its rows together and comes to `point` fails there, once,
 // as a driver call refused there would.  kBatchFaultRows: the launch of its rows, their graph's or the first of
-// their kernels (a graph of the whole round refused: nothing of the round is out; in every other case work of it
-// is).  kBatchFaultOwn (the rounds whose rows are a graph apart from their sequences' own launches): behind those
-// launches after the rows, each sequence's accept and commit out and its ring entry not copied.  kBatchFaultDone:
-// behind the round's last launch, at its events.  kBatchFaultNone: none.
+// their kernels (a graph of the whole round refused: nothing of the round is out; in every other case the round
+// is, out once its launches begin).  kBatchFaultOwn (the rounds whose rows are a graph apart from their sequences'
+// own launches): behind those launches after the rows, each sequence's accept and commit out and its ring entry not
+// copied.  kBatchFaultDone: behind the round's last launch, at its events.  kBatchFaultNone: none.
 enum BatchFault { kBatchFaultNone, kBatchFaultRows, kBatchFaultOwn, kBatchFaultDone };
 void batch_fault_for_test(int point);
 // What a stack's shared rounds ask of a batch (regions/layers.h SharedStack::shares): a request under a relaxed

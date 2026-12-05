@@ -4,14 +4,15 @@
 // its sequences' accept and commit, or at its events.  What the ABI says of it:
 //   - launch_batch fails only before anything of the round is out.  Its caller then launches the batch's rounds one
 //     by one, and each sequence gets what it gets alone: nothing of the refused round ran.
-//   - A round that fails with work of it out is not launch_batch's failure but each of its sequences' own: the
-//     sequence's read reports it, after its rounds before, and once.  The round is in no sequence's accounts, and
-//     what it wrote of a sequence's state is unknown: no round is launched on it (launch and launch_batch refuse the
-//     sequence) and no row of its logits is read (on an engine that scores every row, backend option head_cert=0:
-//     logits refuses the sequence, the round's lead too, whose buffers hold the failed round's rows) before its
-//     state is recovered, by a rewind to zero and its prompt again or by a checkpoint restored.  Its rounds after
-//     that, with the other sequences again, are those of a sequence that never failed, and the row it reads after
-//     its prompt again is its twin's.
+//   - A round is out once its launches begin (a first kernel's refusal too: a graph of the whole round that is
+//     refused is the one launch that leaves nothing out).  A round that fails once it is out is not launch_batch's
+//     failure but each of its sequences' own: the sequence's read reports it, after its rounds before, and once.
+//     The round is in no sequence's accounts, and what it wrote of a sequence's state is unknown: no round is
+//     launched on it (launch and launch_batch refuse the sequence) and no row of its logits is read (on an engine
+//     that scores every row, backend option head_cert=0: logits refuses the sequence, the round's lead too, whose
+//     buffers hold the failed round's rows) before its state is recovered, by a rewind to zero and its prompt again
+//     or by a checkpoint restored.  Its rounds after that, with the other sequences again, are those of a sequence
+//     that never failed, and the row it reads after its prompt again is its twin's.
 // The sequences' twins run every round alone and never fail: a sequence is held to its twin's ring entries, each
 // draft's probability and margin among them (a sequence that drafts in a shared round drafts by its own plan's node).
 // On a stack of relative-position attention (regions/batch_rel.cpp: the rows' pass a graph of its own between the
@@ -192,7 +193,7 @@ void failed_round(Engine* e, const Case& c) {
           c.what + (c.rows == Rows::kGraph ? ": the failing round comes to its graph's launch"
                                            : ": the failing round's rows are launched kernel by kernel"));
   check((rc == 0) == c.own,
-        c.what + (c.own ? ": a round that fails with work of it out is not launch_batch's failure"
+        c.what + (c.own ? ": a round that fails once its launches have begun is not launch_batch's failure"
                         : ": a round refused before anything of it is out is launch_batch's failure") +
             " (it returned " + std::to_string(rc) +
             (at_graph ? "; its rows from their graph)" : "; its rows kernel by kernel)"));
