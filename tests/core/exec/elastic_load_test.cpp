@@ -215,6 +215,9 @@ bool g_scratch_refuse = false;
 // leaves on the device besides (a backend whose way back is not exact; a change down takes them off).
 int g_fail_seqs_on_move = 0, g_seq_failures = 0;
 uint64_t g_sticky_bytes = 0, g_weights_extra = 0;
+// Bytes a load gave back for speed before the request plans' seed (a draft head's 1-bit copy, a W12 head): the
+// absolute weight bill differs from a load's that kept them, while its expert pages and a residency step do not.
+uint64_t g_give_back_bytes = 0;
 uint64_t g_shrink_shortfall_per_expert = 0;
 uint64_t g_first_shrink_plateau = 0;
 // Residency changes up that move half the way, then find the device short (FLYX_ERR_OOM, the pages moved standing),
@@ -864,7 +867,7 @@ int hook_memory(flyx_bmodel* m, flyx_memory_info* out) {
     out->free = g_free_vram;
     out->weights = g_target_bytes + uint64_t(kept) * g_expert_bytes + g_weights_extra - g_partial_lent_bytes +
                    uint64_t(std::max(0, g_allocator_experts - kept)) * g_shrink_shortfall_per_expert +
-                   (kept == g_allocator_experts - 1 ? g_first_shrink_plateau : 0);
+                   (kept == g_allocator_experts - 1 ? g_first_shrink_plateau : 0) - g_give_back_bytes;
     const int ws_rows = g_layer_major_base ? std::min(g_layer_major_base, g_ws_rows) : g_ws_rows;
     out->workspace = (g_split_ws_per_row ? uint64_t(ws_rows) * g_split_ws_per_row : 512ull << 20) + g_temp_live_bytes;
     out->free = g_free_vram - std::min(g_free_vram, out->weights + out->workspace);
@@ -1303,6 +1306,7 @@ void reset_hooks() {
   g_context_lost = false;
   g_fail_seqs_on_move = g_seq_failures = 0;
   g_sticky_bytes = g_weights_extra = 0;
+  g_give_back_bytes = 0;
   g_shrink_shortfall_per_expert = 0;
   g_first_shrink_plateau = 0;
   g_wide_lower_refusals = 0;
@@ -5952,6 +5956,80 @@ void request_cached_shrink(const std::string& model, flyx_backend_api* delegated
   std::filesystem::remove_all(dir, ec);
 }
 
+// The residency seed's growth record keeps the step's delta, not the two splits' weight bills: a load that gave a copy
+// back before the seed has a smaller bill than the load that wrote the record, and the step must still hit; another
+// layout (a different split) must miss and measure.  The recorded step is the "down and back" line's time.
+void request_residency_growth_record(const std::string& model, flyx_backend_api* delegated) {
+  const auto dir =
+      std::filesystem::temp_directory_path() / ("flyx-residency-growth-record-" + std::to_string(os::process_id()));
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+  std::filesystem::create_directories(dir);
+  const std::string old_dir = os::getenv_str(env::kStrataProfileDir);
+  const auto old_rate = delegated->link_rate;
+  set_profile_dir(dir.string());
+  delegated->link_rate = hook_link_rate;
+  delegated->set_expert_residency = hook_set_residency;
+  const ScopedFakeClock clock;
+  // The seed line: "a step of N experts a layer down and back in T ms".  T is 0 when the record hit and the legs ran
+  // at the fake clock's 1 ms each otherwise.
+  static std::string captured;
+  auto load = [&](uint64_t give_back, int allocator_experts, std::string* seed_line) {
+    reset_hooks();
+    g_expert_caps = g_mapped_experts = g_split_memory = true;
+    g_strata = true;
+    g_model_experts = 5;
+    g_allocator_experts = allocator_experts;
+    g_give_back_bytes = give_back;
+    g_link_rate_bytes_per_ms = 16e6;
+    g_target_bytes = 1ull << 30;
+    g_expert_bytes = 256ull << 20;
+    g_split_ws_per_row = 1ull << 20;
+    g_seq_per_ctx_bytes = 512ull << 10;
+    g_kv_row_bytes = 512ull << 10;
+    g_total_vram = 16ull << 30;
+    g_free_vram = g_target_bytes + 4 * g_expert_bytes + (512ull << 20) + (64ull << 20) + 1024 * g_seq_per_ctx_bytes +
+                  (16ull << 20) + plan::device_reserve(g_total_vram, os::gpu_memory_paged());
+    EngineOptions eo;
+    eo.backend = "test-host-kv";
+    eo.max_ctx = 4096;
+    eo.kv_method = "exact";
+    eo.kv_ram = 32ll << 30;
+    eo.speculative = false;
+    eo.verbose = true;
+    captured.clear();
+    log::set_sink([](log::Level, std::string_view msg) {
+      if (msg.find(" down and back in ") != std::string_view::npos) captured = std::string(msg);
+    });
+    std::string err;
+    Engine e;
+    const bool loaded = e.load(model, eo, &err) && e.plan_dynamic();
+    log::set_sink(nullptr);
+    *seed_line = captured;
+    if (!loaded) check(false, "residency growth record: load: " + err);
+    return loaded;
+  };
+  auto step_ms = [](const std::string& line) -> long long {
+    const std::string marker = " down and back in ";
+    const size_t at = line.find(marker);
+    return at == std::string::npos ? -1 : std::atoll(line.c_str() + at + marker.size());
+  };
+  std::string first, same_bill, other_split;
+  const uint64_t given_back = 64ull << 20;
+  const bool seeded = load(0, 4, &first);
+  const bool hit = load(given_back, 4, &same_bill);
+  const bool miss = load(given_back, 3, &other_split);
+  check(seeded && step_ms(first) > 0,
+        "residency growth record: the first load measures the step (" + first + ")");
+  check(hit && step_ms(same_bill) == 0,
+        "residency growth record: a load whose bill a give-back shrank hits it (" + same_bill + ")");
+  check(miss && step_ms(other_split) > 0,
+        "residency growth record: another split misses it and measures (" + other_split + ")");
+  delegated->link_rate = old_rate;
+  set_profile_dir(old_dir);
+  std::filesystem::remove_all(dir, ec);
+}
+
 // After a request's plan moved, or a move was undone, the next request is admitted at once: admission sizes a new or
 // grown session by the load's placement (full_session, plan_for_capacity), so a plan never takes the room the load
 // planned for its full-context sessions (a 128K-token conversation on Q2_K_XL waited 600 s in the queue after its plan
@@ -8724,6 +8802,7 @@ int main(int argc, char** argv) {
     request_widths_long(model);
     request_session_growth(model, &delegated);
     request_cached_shrink(model, &delegated);
+    request_residency_growth_record(model, &delegated);
     request_admission(model, &delegated);
     request_session_bills(model, &delegated);
     request_loan_admission(model, &delegated);
