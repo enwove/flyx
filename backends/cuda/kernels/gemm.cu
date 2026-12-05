@@ -1,6 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // GEMM dispatch (path by rows and shape, configuration from the tuning tables), NVFP4 quantization.
 #include <algorithm>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -228,6 +229,13 @@ bool gemm_tuning_bf16_pass_classes(int tuning, int rows) {
     if (r.sku == s && r.tasks == 0 && r.lo <= rows) return true;
   }
   return false;
+}
+
+int gemm_tuning_q8_0_pass_rows(int tuning) {
+  const int s = tables::rules_sku(tuning, tables::kFamilyQ80Pass);
+  for (int i = 0; i < tables::kQ8_0PassCount; ++i)
+    if (tables::kQ8_0Pass[i].sku == s) return tables::kQ8_0Pass[i].rows;
+  return INT_MAX;  // not reached: the defaults have the rule (gen_gemm_tables.py)
 }
 
 int gemm_tuning_auto(const char* device_name, int device_cc, int code_cc, int* arch_cc,

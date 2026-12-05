@@ -379,11 +379,23 @@ void launch_cfg(const BlockMat& W, int K, float* y, int ldy, int rows, bool accu
 
 }  // namespace
 
-bool gemm_q8_0_pass_takes(const BlockMat& W, int K, int rows) {
-  // narrow matrices leave its tiles' columns idle (RTX PRO 6000, 200 columns at 600 rows: twice k_gemm_blocks_q8's
-  // time); K % 64 == 0, the shapes it is measured and tested at (its copies take any whole blocks of 32: 16-byte rows,
-  // scales one by one)
-  return W.q8 && W.dtype == FLYX_DT_GGML_Q8_0 && rows >= kQ8_0PassRows && W.rows >= 1024 && K % 64 == 0;
+// Passes from the GPU's table's rows (q8_0_pass; candidates.toml and the tables carry the measurements) on weights of
+// 1,024 columns or more.  Where the pass pays moves with the columns and K: roughly where its tiles of 128 x 128 reach
+// 0.3 to 0.5 of the GPU's SMs.  ms of one GEMM, this kernel against the table's blocks_q8 tiles (cuda_bench, the two
+// alternating, driver 620.70.06): 1,024 columns over 2,880 on an RTX PRO 6000 Server 0.0504 / 0.0244 at 256 rows,
+// 0.0516 / 0.0512 at 1,024, 0.0654 / 0.0929 at 2,048; on an L40S 0.0534 / 0.0248 at 256, 0.0645 / 0.0635 at 1,024,
+// 0.0877 / 0.1190 at 2,048; on an L4 0.0663 / 0.0555 at 256, 0.0773 / 0.0893 at 512.  gpt-oss-20b's out projection
+// (2,880 columns over 4,096) on the RTX PRO 6000 0.0601 / 0.0309 at 256 rows, 0.0639 / 0.0951 at 600; its q|k|v (5,120
+// over 2,880) 0.0514 / 0.0522 at 256, 0.0506 / 0.0854 at 320.  Narrower weights take it faster only in long passes (768
+// columns from 600 rows on the L4 and 2,048 on the RTX PRO 6000 and the L40S, 16-43%; 512 from 1,024 and 4,096 rows;
+// 200 columns at no row count measured: on the RTX PRO 6000 twice the tiles' time at 600 rows, 0.0487 / 0.0470 at
+// 4,096), and 1,024 to 2,048 columns lose 3-116% to the tiles at 256 to 768 rows on the RTX PRO 6000 and the L40S: no
+// one count of columns or rows is as good on every shape and GPU, and gpt-oss-20b's prompts take the same time with the
+// cut at 512 columns (two RTX 5090s and the RTX PRO 6000, 96 to 4,096 tokens, within 1%).  K % 64 == 0: the shapes it
+// is measured and tested at (its copies take any whole blocks of 32: 16-byte rows, scales one by one).
+bool gemm_q8_0_pass_takes(int tuning, const BlockMat& W, int K, int rows) {
+  return W.q8 && W.dtype == FLYX_DT_GGML_Q8_0 && rows >= gemm_tuning_q8_0_pass_rows(tuning) && W.rows >= 1024 &&
+         K % 64 == 0;
 }
 
 void gemm_q8_0_pass(const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L, int mbar,

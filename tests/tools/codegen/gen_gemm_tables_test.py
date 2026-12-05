@@ -445,6 +445,32 @@ check(err is not None and "the mxfp4_bf16_pass rules take mxfp4_bf16_pass" in er
       "refused: the defaults without mxfp4_bf16_pass rules", err)
 err = defaults_refused(lambda t: bf16_defaults(t, "mxfp4_bf16_pass = [{ defaults = true }]\n"))
 check(err is not None and "ends a GPU's" in err, "refused: { defaults = true } in the defaults", err)
+# Q8_0 linears' prompt passes on gemm_q8_0_pass's tiles from a table's rows (q8_0_pass): the defaults' 256, a table's
+# own, inherited as a family; rows a prompt pass's (17 to 16384), the one key.
+text, err = generate({"a": 'sku = "a"\n[rules]\nq8_0_pass = { rows = 288 }\n', "b": INHERITS})
+check(text is not None, "a table with a q8_0_pass rule generates", err)
+if text and base:
+    q8_bit = 1 << list(gen.FAMILIES).index("q8_0_pass")
+    check(entries(text, "kQ8_0Pass") == ["{0, 288}", "{-1, 256}"] and "kQ8_0PassCount = 2;" in text,
+          "the GPU's rows, then the defaults' 256", entries(text, "kQ8_0Pass"))
+    check(entries(text, "kSkus")[0] == f'{{"a", kDevices0, 0, -1, {q8_bit}u, false, 0}}' and
+          entries(text, "kSkus")[1] == '{"b", kDevices1, 1, 0, 0u, false, 0}',
+          "the table says it has the family; the one that inherits has none of its own", entries(text, "kSkus")[:2])
+    check(entries(base, "kQ8_0Pass") == ["{-1, 256}"], "the defaults: passes from 256 rows", entries(base, "kQ8_0Pass"))
+q8_0_refusals = {
+    "a round's rows": ("{ rows = 16 }", "17 to 16384"),
+    "more rows than a pass has": ("{ rows = 16385 }", "17 to 16384"),
+    "rows as a fraction": ("{ rows = 256.5 }", "17 to 16384"),
+    "rows as true": ("{ rows = true }", "17 to 16384"),
+    "no rows": ("{}", "takes { rows = R }"),
+    "a key it does not take": ("{ rows = 256, columns = 1024 }", "takes { rows = R }"),
+    "a list of rules": ("[{ rows = 256 }]", "takes { rows = R }"),
+}
+for what, (rule, says) in q8_0_refusals.items():
+    _, err = generate({"a": f'sku = "a"\n[rules]\nq8_0_pass = {rule}\n'})
+    check(err is not None and says in err, "refused: q8_0_pass " + what, err)
+err = defaults_refused(lambda t: t.replace("q8_0_pass = { rows = 256 }\n", ""))
+check(err is not None and "the q8_0_pass rules take q8_0_pass" in err, "refused: the defaults without q8_0_pass", err)
 with open(CANDIDATES, encoding="utf-8") as f:
     no_original = f.read().replace("[[moe_dp4a]]\ncolumns = 0\nunits = 0\n", "", 1)
 with tempfile.TemporaryDirectory() as d:

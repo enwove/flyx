@@ -91,8 +91,9 @@ void q8_0_bias_case(int N, int K, int R) {
   const BlockType& bt = block_type(FLYX_DT_GGML_Q8_0);
   BlockMat W = up_blocks(bt.dtype, random_blocks(bt, size_t(N) * K / 32), N);
   W.q8 = true;
-  const int runs = gemm_blocks_q8_runs(TL.opt ? TL.opt->tuning : -1, N, K);
-  const bool pass = gemm_q8_0_pass_takes(W, K, R);
+  const int tuning = TL.opt ? TL.opt->tuning : -1;
+  const int runs = gemm_blocks_q8_runs(tuning, N, K);
+  const bool pass = gemm_q8_0_pass_takes(tuning, W, K, R);
   const std::string tag = std::to_string(R) + " rows " + std::to_string(N) + "x" + std::to_string(K) + ", " +
                           std::to_string(runs) + (runs == 1 ? " run" : " runs") +
                           (pass ? ", gemm_q8_0_pass" : ", k_gemm_blocks_q8");
@@ -140,7 +141,7 @@ void q8_0_bias_case(int N, int K, int R) {
 
 // Its stages handed over either way (a barrier a span on every GPU, mbarriers from sm_90 on); runs of K forced to 3
 // and 5; K of one span and of a short one; an odd count of columns into rows of odd ldy from a y off 8 bytes (the runs
-// added a column at a time).
+// added a column at a time); the passes either side of each tuning table's rows (q8_0_pass), under its options.
 void test_q8_0_pass() {
   std::printf("Q8_0 passes of many rows (gemm_q8_0_pass)\n");
   seed("q8_0_pass");
@@ -161,8 +162,11 @@ void test_q8_0_pass() {
   ops::linear_a8(x.data(), R, K, &view, N, want.data());
   float* dx = up(x);
   float* dy = dev<float>(want.size());
-  const bool takes = gemm_q8_0_pass_takes(W, K, R) && !gemm_q8_0_pass_takes(W, K, kQ8_0PassRows - 1);
-  std::printf("  %-4s %d rows take it, %d do not\n", takes ? "ok" : "FAIL", R, kQ8_0PassRows - 1);
+  const int tuning = TL.opt ? TL.opt->tuning : -1, from = gemm_tuning_q8_0_pass_rows(tuning);
+  const bool takes = gemm_q8_0_pass_takes(tuning, W, K, R) && gemm_q8_0_pass_takes(tuning, W, K, from) &&
+                     !gemm_q8_0_pass_takes(tuning, W, K, from - 1);
+  std::printf("  %-4s %d and %d rows take it, %d do not (the defaults' rows)\n", takes ? "ok" : "FAIL", R, from,
+              from - 1);
   g_fail += !takes;
   CK(cudaMemset(dy, 0xFF, want.size() * sizeof(float)));
   gemm_blocks(dx, K, W, K, dy, N, R, false, TL);
@@ -272,7 +276,7 @@ void test_q8_0_pass() {
     };
     const std::string tag = "Q8_0 " + std::to_string(r2) + " rows, N " + std::to_string(n2) + ", K " +
                             std::to_string(k2) + ", ldy " + std::to_string(ld2) + (off ? ", y off 8 bytes" : "");
-    bool bits = gemm_q8_0_pass_takes(W2, k2, r2);
+    bool bits = gemm_q8_0_pass_takes(tuning, W2, k2, r2);
     for (bool acc : {false, true}) {
       const Vec ref = into(acc, [&](bool a) { gemm_q8_0_pass(W2, k2, y2, ld2, r2, a, TL); });
       if (!acc) {
@@ -296,11 +300,52 @@ void test_q8_0_pass() {
     CK(cudaFree(const_cast<uint8_t*>(W2.data)));
     CK(cudaFree(const_cast<uint16_t*>(W2.scales)));
   }
-  const int short_rows = kQ8_0PassRows - 1;  // k_gemm_blocks_q8's pass
+  const int short_rows = from - 1;  // k_gemm_blocks_q8's pass
   CK(cudaMemset(dy, 0xFF, want.size() * sizeof(float)));
   gemm_blocks(dx, K, W, K, dy, N, short_rows, false, TL);
   expect("Q8_0 " + std::to_string(short_rows) + " rows of it: the bits of 600", down(dy, size_t(short_rows) * N),
          Vec(got.begin(), got.begin() + size_t(short_rows) * N), 0);
+  // Each tuning table's rows (its q8_0_pass rule, else the defaults'): a pass of that many rows takes gemm_q8_0_pass
+  // and one row fewer k_gemm_blocks_q8, each row the bits of a 600-row pass under the table's options (its runs of K
+  // decide them); the tables whose kernels this build has for this GPU
+  {
+    int dev = 0, major = 0, minor = 0;
+    CK(cudaGetDevice(&dev));
+    CK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
+    CK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev));
+    const std::string names = gemm_tuning_names();
+    std::vector<int> tables = {-1};
+    for (size_t i = 0; i < names.size();) {
+      const size_t e = std::min(names.find(", ", i), names.size());
+      if (const int t = gemm_tuning_named(names.substr(i, e - i).c_str()); t >= 0) tables.push_back(t);
+      i = e + 2;
+    }
+    int checked = 0;
+    std::string fails;
+    for (int t : tables) {
+      if (t >= 0 && !gemm_tuning_compiled_for(t, major * 10 + minor)) continue;
+      KernelOptions ko = TL.opt ? *TL.opt : KernelOptions{};
+      ko.tuning = t;
+      Launch Lt = TL;
+      Lt.opt = &ko;
+      const int at = gemm_tuning_q8_0_pass_rows(t);
+      bool ok = at > 16 && at < R && gemm_q8_0_pass_takes(t, W, K, at) && !gemm_q8_0_pass_takes(t, W, K, at - 1);
+      CK(cudaMemset(dy, 0xFF, want.size() * sizeof(float)));
+      gemm_blocks(dx, K, W, K, dy, N, R, false, Lt);
+      const Vec all = down(dy, want.size());
+      for (int rows : {at - 1, at}) {
+        CK(cudaMemset(dy, 0xFF, want.size() * sizeof(float)));
+        gemm_blocks(dx, K, W, K, dy, N, rows, false, Lt);
+        ok = ok && down(dy, size_t(rows) * N) == Vec(all.begin(), all.begin() + size_t(rows) * N);
+      }
+      CK(cudaGetLastError());
+      ++checked;
+      if (!ok) fails += std::string(" ") + (t >= 0 ? gemm_tuning_name(t) : "defaults") + "@" + std::to_string(at);
+    }
+    std::printf("  %-4s Q8_0 passes either side of each table's rows (%d tables): the bits of 600 rows%s\n",
+                fails.empty() ? "ok" : "FAIL", checked, fails.c_str());
+    g_fail += !fails.empty();
+  }
   CK(cudaFree(dx));
   CK(cudaFree(dy));
   CK(cudaFree(const_cast<uint8_t*>(W.data)));
@@ -309,7 +354,7 @@ void test_q8_0_pass() {
   // K, 4096, on 5,184 columns), and the pass's rows k_gemm_blocks_q8 runs, the bias after it
   q8_0_bias_case(N, K, R);
   q8_0_bias_case(5184, 4096, 300);
-  q8_0_bias_case(N, K, kQ8_0PassRows - 1);
+  q8_0_bias_case(N, K, from - 1);
 }
 
 // Every type: the weights the kernels decode are the reference's, bit for bit;

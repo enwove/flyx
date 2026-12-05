@@ -486,6 +486,15 @@ blocks_q8 = [
 ]
 # blocks_q8, passes of 32, 64 and 128 rows: 432306 us with these rules, 444548 with the defaults (-2.8%), 432268 with the best for each
 # blocks_q8, passes of 512 rows: 739248 us with these rules, 844484 with the defaults (-12.5%), 735551 with the best for each
+# Q8_0 linears' prompt passes on gemm_q8_0_pass's tiles from 192 rows (the defaults: 256).  gpt-oss-20b-MXFP4's
+# attention (Q8_0) with inputs in 8 bits, lp.jsonl's prompt cut to N tokens in one pass after a 512-token one (flyx
+# bench --activations q8 -n 1 --no-spec, the settings alternating, 4 runs), prefill ms with the pass from 256 rows
+# (Modal, driver 620.70.06): 192 tokens 70.24, 4.5% less with it from 192 rows (67.06); 224 73.48, 5.2% less from 192;
+# 256 75.02, 5.1% more without it; 1,024 180.28, 5.9% more without.  Below 192 rows no prompt length was measured
+# alone; GSM8K's prompts (38 to 200 tokens) in all 1,818.2 ms with the pass from 128 rows against 1,886.0 from 256.
+# With it from 256 / from 192 rows (3 runs): gpt-oss-20b 160 tokens 67.60 / 67.72, 192 69.13 / 66.23, 224 73.36 / 69.65,
+# 256 75.95 / 76.34.
+q8_0_pass = { rows = 192 }
 # Rounds of one row: the RTX 4080 SUPER's rules (IQ3_XXS's own among them); this table's own read the 27B's plain
 # decoding 1.3% slower in the A/B.
 blocks_round = [

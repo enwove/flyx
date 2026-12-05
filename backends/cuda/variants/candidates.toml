@@ -575,3 +575,13 @@ mxfp4_bf16_pass = [
   { expert_rows_max = 160, tasks = 64 },
   { tasks = 128 },
 ]
+# Q8_0 linears' prompt passes with inputs in 8 bits take gemm_q8_0_pass's tiles of 128 x 128 from 256 rows
+# (gemm_q8_0_pass_takes, which also asks for weights of 1,024 columns or more and K a multiple of 64), fewer rows the
+# blocks_q8 rules' tiles: the same bits either way.  gpt-oss-20b-MXFP4's attention (Q8_0) with inputs in 8 bits,
+# lp.jsonl's prompt cut to N tokens in one pass (flyx bench --activations q8 -n 1 --no-spec, the settings alternating),
+# prefill ms with the pass from 256 rows / from 128 / without it, two RTX 5090s (RunPod; drivers 620.70.06 and
+# 595.112.07; 4 runs): 128 tokens 10.87 / 11.71 / 10.81 and 10.69 / 11.64 / 10.71, 192 12.53 / 12.80 / 12.55 and 12.26
+# / 12.55 / 12.30, 256 14.30 / 14.26 / 14.32 and 14.00 / 14.01 / 13.96, 512 19.13 / 19.19 / 20.25 and 18.60 / 18.57 /
+# 19.57, 4,096 102.84 / 102.93 / 109.16 and 100.80 / 100.90 / 106.84; the second (6 runs) 13.34 at 224 tokens with the
+# pass and without, 14.67 against 14.87 at 288.  The RTX PRO 6000, the L40S and the L4 take their tables' rows.
+q8_0_pass = { rows = 256 }

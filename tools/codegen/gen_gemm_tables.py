@@ -104,6 +104,12 @@ every pass; a GPU's list can end with ``{ defaults = true }``, the defaults'
 rules after its own (alone: the defaults' where the table it inherits has
 others).  Every task size gives the same bits.
 
+Q8_0 linears' prompt passes with inputs in 8 bits on gemm_q8_0_pass's tiles
+(``q8_0_pass = { rows = R }``, gemm_q8_0_pass_takes): passes of R rows or
+more (17 to 16384) on weights of 1,024 columns or more and K a multiple of
+64; fewer rows take the blocks_q8 rules' tiles.  Either gives every row the
+same bits.
+
 Output: X-macros listing the configurations (template instances), the sku
 list with parents and the families each table has, and the rules.
 """
@@ -138,7 +144,7 @@ GGML_TYPES = ("Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "Q2_K", "Q3_K", "Q4_K", "Q
 FAMILIES = {"bf16": ("bf16",), "nvfp4": ("nvfp4_k128", "nvfp4_k64"), "blocks": ("blocks",),
             "blocks_q8": ("blocks_q8",), "blocks_q8_runs": ("blocks_q8_runs",), "blocks_round": ("blocks_round",),
             "bf16_rows": ("bf16_rows",), "bf16_draft": ("bf16_draft",), "moe_gate_up": ("moe_gate_up",),
-            "wide_prefill": ("wide_prefill",), "mxfp4_bf16_pass": ("mxfp4_bf16_pass",)}
+            "wide_prefill": ("wide_prefill",), "mxfp4_bf16_pass": ("mxfp4_bf16_pass",), "q8_0_pass": ("q8_0_pass",)}
 # MoE layers' packed expert dp4a GEMMs (moe_dp4a): output columns a warp, units a lane has in flight.
 MOE_KEYS = ("columns", "units")
 MOE_ORIGINAL = (0, 0)  # the original tiles, which every block type compiles
@@ -159,6 +165,7 @@ WIDE_PREFILL_KEYS = ("expert_rows", "rows", "free_gb")
 MAX_PREFILL_ROWS = 16384  # a pass's rows at most (the CUDA backend's kMaxPrefillRows)
 BF16_PASS_KEYS = ("rows", "expert_rows_max", "tasks")
 BF16_PASS_TASKS = {32: 32, 64: 64, 128: 128, (32, 128): 0}  # a rule's tasks -> the generated code: 0 the two classes
+MIN_PASS_ROWS = 17  # a prompt pass's rows at least (16 or fewer: a round's kernels)
 
 
 def draft_chunks(k: int) -> int:
@@ -503,6 +510,18 @@ def mxfp4_bf16_pass_rules(rules, where, default_rules=None):
     return out
 
 
+def q8_0_pass_rules(rule, where):
+    """Q8_0 linears' prompt passes on gemm_q8_0_pass's tiles from `rows` rows: [(rows,)]."""
+    if not isinstance(rule, dict) or set(rule) != {"rows"}:
+        raise SystemExit(f"{where}: q8_0_pass takes {{ rows = R }}, the passes' rows from which gemm_q8_0_pass runs "
+                         f"them: {rule}")
+    rows = rule["rows"]
+    if type(rows) is not int or not MIN_PASS_ROWS <= rows <= MAX_PREFILL_ROWS:
+        raise SystemExit(f"{where}: q8_0_pass's rows are a prompt pass's, {MIN_PASS_ROWS} to {MAX_PREFILL_ROWS}: "
+                         f"{rule}")
+    return [(rows,)]
+
+
 def q8_groups(rules) -> list:
     """A blocks_q8 list's lists of types: (types, its consecutive rules naming them), in order; () every other type."""
     groups = []
@@ -563,6 +582,8 @@ def family_rules(d: dict, where: str, c: Compiled, every: bool, defaults=None) -
         elif family == "mxfp4_bf16_pass":
             out[family] = mxfp4_bf16_pass_rules(d["mxfp4_bf16_pass"], where,
                                                 defaults["mxfp4_bf16_pass"] if defaults else None)
+        elif family == "q8_0_pass":
+            out[family] = q8_0_pass_rules(d["q8_0_pass"], where)
         else:
             out[family] = round_rules(d["blocks_round"], where, c, defaults["blocks_round"] if defaults else None)
     return out
@@ -966,6 +987,14 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
     out += [f"    {{{sku}, {lo}, {hi}, {e_max}, {tasks}}}," for sku, (lo, hi, e_max, tasks) in bf16_pass]
     out.append("};")
     out.append(f"inline constexpr int kMxfp4Bf16PassCount = {len(bf16_pass)};")
+    q8_0_pass = rows_of("q8_0_pass")
+    out.append("// Q8_0 linears' prompt passes with inputs in 8 bits on gemm_q8_0_pass's tiles from `rows` rows")
+    out.append("// (q8_0_pass, gemm_q8_0_pass_takes; a sku's one rule).")
+    out.append("struct Q8_0PassRule { int sku, rows; };")
+    out.append("inline constexpr Q8_0PassRule kQ8_0Pass[] = {")
+    out += [f"    {{{sku}, {rows}}}," for sku, (rows,) in q8_0_pass]
+    out.append("};")
+    out.append(f"inline constexpr int kQ8_0PassCount = {len(q8_0_pass)};")
     if sku_archs is None:
         sku_archs = [0] * len(skus)
     reach = compute_reachability(c, skus, sku_archs, rules, families)

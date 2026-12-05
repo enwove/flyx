@@ -97,3 +97,16 @@ wide_prefill = [
 # The bf16 MXFP4 expert passes' tasks: the defaults' (candidates.toml, measured on this GPU, an L40S and an L4), not the
 # RTX 5090's this table inherits otherwise.
 mxfp4_bf16_pass = [{ defaults = true }]
+# Q8_0 linears' prompt passes on gemm_q8_0_pass's tiles from 257 rows, past 256 (the defaults: from 256).  gpt-oss-20b's
+# MXFP4 attention (Q8_0) with inputs in 8 bits, lp.jsonl's prompt cut to N tokens in one pass (flyx bench --activations
+# q8 -n 1 --no-spec, the settings alternating), prefill ms with the pass from 256 rows against without it, RTX PRO 6000
+# Server (Modal, driver 620.70.06): 6 runs, 224 tokens 13.52 / 13.68, 256 15.46 / 14.64 (from 288 rows: 14.67), 288
+# 16.18 / 16.76 (from 288: 16.10), 320 16.78 / 17.92, 352 17.81 / 18.75; 4 runs, 128 12.48 / 12.39 (from 128: 13.54),
+# 1,024 28.47 / 30.72, 4,096 92.29 / 101.25.  Again after a 512-token prompt (4 runs): 256 tokens 15.47 with the pass,
+# 5.2% less without; 288 15.62, 7.1% more without; the pass from 192 rows 7.7% slower at 224 tokens.
+# Against the pass from 256 rows again (6 runs, ms with it from 256 / from 288): 256 tokens 15.68 / 14.66, 264 15.84 /
+# 16.60, 272 16.02 / 16.82, 280 16.48 / 16.74, 287 16.23 / 17.04, 288 16.60 / 16.36, 320 17.07 / 17.18 (3 runs before
+# them: 272 15.94 / 16.81, 287 16.86 / 16.77).  So 256 rows themselves the faster without the pass, every pass from 264
+# rows with it.  Linears without a bias whose K fills whole windows (Qwen3-8B Q8_0's) take q8_tma here whatever the
+# rule.
+q8_0_pass = { rows = 257 }

@@ -4657,6 +4657,37 @@ void bf16_pass_rules() {
   }
 }
 
+// The rows from which Q8_0 linears' prompt passes take gemm_q8_0_pass (q8_0_pass: gemm_tuning_q8_0_pass_rows, read by
+// gemm_q8_0_pass_takes): the RTX PRO 6000's 257 (its workstation edition inherits them), the L40S's 224, the L4's 192,
+// the defaults' 256 on every other GPU (the RTX 5090 among them) and with no table; the weights' other conditions
+// (Q8_0 in 8 bits, 1,024 columns or more, K a multiple of 64) whatever the table.
+void q8_0_pass_rules() {
+  const std::vector<std::pair<const char*, int>> want = {
+      {nullptr, 256},      {"rtxpro6000", 257},   {"rtxpro6000ws", 257},   {"l40s", 224},       {"l4", 192},
+      {"rtx5090", 256},    {"rtx5080", 256},      {"rtx5070ti", 256},      {"rtx5070", 256},    {"rtx5060ti", 256},
+      {"rtx4090", 256},    {"rtx4080super", 256}, {"rtx4070tisuper", 256}, {"rtx4060ti", 256},  {"rtx3090", 256},
+      {"rtx3080", 256},    {"rtx3060", 256},      {"a100pcie40gb", 256},   {"h100sxm", 256}};
+  BlockMat w;
+  w.dtype = FLYX_DT_GGML_Q8_0;
+  w.rows = 1024;
+  w.q8 = true;
+  for (const auto& [name, rows] : want) {
+    const int t = name ? gemm_tuning_named(name) : -1;
+    const std::string what = name ? name : "the defaults";
+    require(!name || t >= 0, (what + ": the table exists").c_str());
+    require(gemm_tuning_q8_0_pass_rows(t) == rows && gemm_q8_0_pass_takes(t, w, 2880, rows) &&
+                !gemm_q8_0_pass_takes(t, w, 2880, rows - 1),
+            (what + ": Q8_0 passes take gemm_q8_0_pass from " + std::to_string(rows) + " rows").c_str());
+    BlockMat narrow = w, no_q8 = w, q4 = w;
+    narrow.rows = 1023;
+    no_q8.q8 = false;
+    q4.dtype = FLYX_DT_GGML_Q4_0;
+    require(!gemm_q8_0_pass_takes(t, narrow, 2880, 4096) && !gemm_q8_0_pass_takes(t, w, 2880 + 32, 4096) &&
+                !gemm_q8_0_pass_takes(t, no_q8, 2880, 4096) && !gemm_q8_0_pass_takes(t, q4, 2880, 4096),
+            (what + ": none on 1,023 columns, K off 64, inputs not in 8 bits or other blocks").c_str());
+  }
+}
+
 // RowNeeds::moe_mxfp4 (a pass's rows through the experts at once, on the MXFP4 pass kernels: MoeScratch::mxfp4_passes)
 // for bound blocks of gpt-oss's alone: a qwen4exp-shaped MXFP4 layer (SwiGLU, gate and up run apart) and SiTU experts
 // keep the GGML blocks' kernels in chunks of 256 rows, as a model with one such layer among gpt-oss's does.
@@ -8134,6 +8165,7 @@ int main(int argc, char** argv) {
     mxfp4_pass_limits();
     wide_prefill_rules();
     bf16_pass_rules();
+    q8_0_pass_rules();
     mxfp4_pass_needs();
     residual_query_extent();
     scratch_planes();

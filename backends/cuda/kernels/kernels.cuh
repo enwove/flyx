@@ -533,6 +533,9 @@ bool gemm_tuning_wide_prefill(int tuning, int top_k, int n_experts, int* rows, u
 // the two classes (moe_task_room).
 int gemm_tuning_bf16_pass_tasks(int tuning, int pairs, int n_experts, int rows);
 bool gemm_tuning_bf16_pass_classes(int tuning, int rows);
+// The rows from which Q8_0 linears' prompt passes with 8-bit inputs take gemm_q8_0_pass on the GPU of this table (its
+// q8_0_pass rule, inherited as a family, else the defaults').
+int gemm_tuning_q8_0_pass_rows(int tuning);
 // The table a device runs unless the options name one or none (option tuning=table; the engine and cuda_bench alike):
 // the device's own (gemm_tuning_for, by its name, else by its compute capability device_cc), where the loaded code
 // (compute capability code_cc, compiled_arch) has its kernels; else the loaded code's architecture's table, where it
@@ -675,16 +678,16 @@ bool gemm_blocks_cfg_compiled(int cfg);
 // adds a layer of N columns up in (fixed per shape), and the configuration a pass of `rows` rows runs by default on a
 // layer of block type `dtype`.
 int gemm_blocks_q8_runs(int tuning, int N, int K);
-// Prefill passes of kQ8_0PassRows rows or more on Q8_0 weights with 8-bit inputs (gemm_q8_0_pass.cu; gemm_blocks_staged
-// leaves to option q8_tma's kernel those it runs): k_gemm_blocks_q8's sums bit for bit (each block of 32 values of K an
-// exact integer sum, fmaf'd in K's order, the shape's runs of K added onto y in order) on tiles of 128 x 128 that keep
-// the tensor cores busier; the rows as blocks_stage(..., true) leaves them in the scratch.  For the tests, as
-// gemm_blocks_q8_cfg's: mbar 1 the stages handed over by mbarriers (sm_90 on, refused below), 0 by a barrier a span, -1
-// the device's (mbarriers from sm_90 on); runs 0 the shape's (gemm_blocks_q8_runs), more that many (at most a run a
-// window).  The same bits either way at the same runs.  bias (N values, or null): added onto y after the last run,
-// add_bias's add.
-constexpr int kQ8_0PassRows = 256;
-bool gemm_q8_0_pass_takes(const BlockMat& W, int K, int rows);
+// Prefill passes on Q8_0 weights with 8-bit inputs (gemm_q8_0_pass.cu), those gemm_q8_0_pass_takes on the GPU of tuning
+// table `tuning` (-1 the defaults): from its q8_0_pass rows (gemm_tuning_q8_0_pass_rows) on weights of 1,024 columns or
+// more, K a multiple of 64 (gemm_blocks_staged leaves to option q8_tma's kernel those it runs).  k_gemm_blocks_q8's
+// sums bit for bit (each block of 32 values of K an exact integer sum, fmaf'd in K's order, the shape's runs of K added
+// onto y in order) on tiles of 128 x 128 that keep the tensor cores busier; the rows as blocks_stage(..., true) leaves
+// them in the scratch.  For the tests, as gemm_blocks_q8_cfg's: mbar 1 the stages handed over by mbarriers (sm_90 on,
+// refused below), 0 by a barrier a span, -1 the device's (mbarriers from sm_90 on); runs 0 the shape's
+// (gemm_blocks_q8_runs), more that many (at most a run a window).  The same bits either way at the same runs.  bias (N
+// values, or null): added onto y after the last run, add_bias's add.
+bool gemm_q8_0_pass_takes(int tuning, const BlockMat& W, int K, int rows);
 void gemm_q8_0_pass(const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L,
                     int mbar = -1, int runs = 0, const float* bias = nullptr);
 int gemm_blocks_q8_default(int tuning, int dtype, int N, int rows);
