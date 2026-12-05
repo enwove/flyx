@@ -1762,7 +1762,9 @@ void test_gpt_oss() {
     for (int R : {40, 100, 300}) moe_case(4, 2, 576, 576, R, in);
     // 170 rows an expert: the bf16 and MXFP8 passes' widest tiles (bf16's K over two stages), the 8-bit ones' of 64
     moe_case(4, 2, 128, 96, 340, in);
-    if (in == In::q8) moe_case(4, 2, 64, 96, 500, in);  // 250: the 8-bit passes' widest
+    // 256 rows an expert: the 8-bit passes' 64-row tasks (the most that take them); 257: their widest
+    if (in == In::q8)
+      for (int R : {512, 514}) moe_case(4, 2, 64, 96, R, in);
     // tasks ending at every count of their n8 tiles, at each task size of the bf16 passes (32, 64 and 128 rows) and
     // the MXFP8 passes' of 64 and 128; an odd count of units in the down GEMM (scales one by one)
     if (in != In::a16h)
@@ -1811,6 +1813,18 @@ void test_gpt_oss() {
       cuts = cuts && moe_mxfp4_mxfp8_pass_rows(16 * E, E) == 16 && moe_mxfp4_mxfp8_pass_rows(16 * E + 1, E) == 64 &&
              moe_mxfp4_mxfp8_pass_rows(72 * E, E) == 64 && moe_mxfp4_mxfp8_pass_rows(72 * E + 1, E) == 128;
     std::printf("  %-4s %-48s\n", cuts ? "ok" : "FAIL", "MXFP8 passes: 16-row tasks to 16 rows an expert, 64 to 72");
+    g_fail += !cuts;
+  }
+  {  // the 8-bit pass kernels' rows a task at the rule's cuts: 32 up to 44 rows an expert, 64 up to 256; a gate|up pass
+     // writing float32 32 up to 52
+    bool cuts = true;
+    for (int E : {5, 32, 128}) {
+      auto rows = [&](int per_expert, bool f32) { return moe_mxfp4_q8_pass_rows(per_expert * E, E, f32); };
+      auto past = [&](int per_expert, bool f32) { return moe_mxfp4_q8_pass_rows(per_expert * E + 1, E, f32); };
+      cuts = cuts && rows(44, false) == 32 && past(44, false) == 64 && rows(256, false) == 64 &&
+             past(256, false) == 128 && rows(52, true) == 32 && past(52, true) == 64 && rows(1000, true) == 64;
+    }
+    std::printf("  %-4s %-48s\n", cuts ? "ok" : "FAIL", "8-bit passes: 32-row tasks to 44 rows an expert, 64 to 256");
     g_fail += !cuts;
   }
   bf16_plan_case();

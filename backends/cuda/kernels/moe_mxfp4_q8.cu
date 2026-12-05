@@ -389,14 +389,29 @@ void launch_q8_pass(const int8_t* xa, const float* xs, const ExpertMat& W, int N
 
 }  // namespace
 
-// The rows a task by the rows an expert averages, from gate|up + down on an RTX PRO 6000 at gpt-oss-20b's experts with
-// its router's choices on real prompts of 1K to 16K tokens (passes of their first and of their last rows): each size
-// the faster at every pass but at 40 and 224 rows an expert, where the passes are split between the two sizes.  The
-// gate|up kernels writing float32 the same way: 32 rows a task the faster at every pass up to 48 rows an expert, 64
-// from 64 (at 56 the unfused kernel's passes split).  Every shape gives the same bits.
+// The rows a task by the rows an expert averages: 32 up to 44, 64 up to 256, 128 past; a gate|up pass writing float32
+// 32 up to 52, 64 past.  From gate|up + down on an RTX PRO 6000 at gpt-oss-20b's experts with its router's choices on
+// real prompts of 1K to 16K tokens (passes of their first and of their last rows): each size the faster at every pass
+// but at 40 and 224 rows an expert, where the passes are split between the two sizes.  64 rows up to 256 an expert from
+// gpt-oss-20b's prefill end to end (flyx bench --activations q8 -n 1 --no-spec, driver 620.70.06, the settings
+// alternating, ms with 128 / 64 rows a task, 5 runs): 1,984 tokens (248 rows an expert) RTX PRO 6000 51.3 / 48.8, L40S
+// 86.8 / 83.9, L4 304.3 / 307.3 (within its runs' spread); 2,048 tokens (256) 52.0 / 49.9, 87.4 / 85.6, 322.6 / 322.3;
+// two RTX 5090s (drivers 620.70.06 and 595.112.07, lp.jsonl's 4K-token prompt cut, 4 runs) 55.9 / 56.3 and 55.1 / 54.8
+// at 2,048 tokens, 128 the faster from 288 rows (2,304 tokens: 61.3 / 62.2 and 60.3 / 60.7), as on the L4 (2,304 tokens
+// 2.2% slower with 64 to 288 rows).  The split at 44 the RTX PRO 6000's: an L40S takes 32 rows faster up to 52 an
+// expert (384 tokens 29.6 ms with 32 against 30.6 with 64, 416 31.8 against 32.7), an L4 64 from 40 (320 tokens 83.8
+// with 64 against 86.5 with 32, 352 86.6 against 90.2), the RTX 5090s within 0.8% at 44 (352 tokens 16.58 / 16.49 and
+// 16.25 / 16.13 with 32 / 64; uniform routing, cuda_bench moe_pass q8 32 N, us, 463 / 462 and 455 / 456, 64 the faster
+// from 48).  The gate|up kernels writing float32 the same way: 32 rows a task the faster at every pass up to 48 rows an
+// expert, 64 from 64 (at 56 the unfused kernel's passes split; an L40S's fused ones at 56 2.4% faster with 32, at 64
+// 1.9% slower; option fusion=0 on the RTX 5090s 18.46 ms with 32 against 18.72 with 64 at 52 rows, 56 within 1% either
+// way).  At 256 rows an expert again (2,048 tokens, 128 / 64 rows a task, 3 or 4 runs): RTX PRO 6000 54.45 / 52.06 ms,
+// L40S 86.30 / 84.46, L4 290.29 / 293.76 (within its runs' spread), an RTX 5090 (driver 595.112.07) 55.85 / 56.03 and
+// 55.43 / 56.28, under a kernel trace 55.07 / 55.97 with the kernels' summed time 57.23 / 57.13 ms (their overlap 0.9
+// ms less).  Every shape gives the same bits.
 int moe_mxfp4_q8_pass_rows(int pairs, int n_experts, bool f32_gate_up) {
   if (f32_gate_up) return pairs <= 52 * n_experts ? 32 : 64;
-  return pairs <= 44 * n_experts ? 32 : pairs <= 240 * n_experts ? 64 : 128;
+  return pairs <= 44 * n_experts ? 32 : pairs <= 256 * n_experts ? 64 : 128;
 }
 
 void moe_mxfp4_q8_pass(bool fuse_act, bool is_down, int tok, const int8_t* xa, const float* xs, const ExpertMat& W,
