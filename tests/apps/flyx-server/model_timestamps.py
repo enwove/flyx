@@ -240,6 +240,24 @@ def check_listing(url, file):
         "mtp-vision.gguf": (repo + ":mtp-vision.gguf", "mmproj")}, details
     assert not any("disk" in c for c in details["companions"]), details
     assert details["mmproj"]["path"] == "mtp-vision.gguf" and details["mtp"] is None, details
+    # A model whose MTP file and projector are each one name with another of the repository's paths: a load passes
+    # them over, so the cache's listing names neither beside it.
+    arepo = root / "hub" / "models--acme--Aliased-Companions"
+    asnap = arepo / "snapshots" / commit
+    asnap.mkdir(parents=True)
+    (arepo / "refs").mkdir()
+    (arepo / "refs" / "main").write_text(commit, encoding="ascii")
+    (asnap / "Model-Q8_0.gguf").write_bytes(gguf(0, "qwen35"))
+    (asnap / "mtp-aliased.gguf").write_bytes(gguf(1, "qwen35"))
+    (asnap / "mmproj-aliased.gguf").write_bytes(gguf(0, "clip"))
+    (arepo / "flyx-aliased").mkdir()
+    (arepo / "flyx-aliased" / commit).write_text(
+        json.dumps(["mtp-aliased.gguf", "MTP-ALIASED.gguf", "mmproj-aliased.gguf", "MMPROJ-ALIASED.gguf"]),
+        encoding="ascii")
+    with urlopen(url + "/v1/hub/cached", timeout=5) as response:
+        listed = [m for m in json.load(response)["models"] if m["repo"] == "acme/Aliased-Companions"]
+    model = next(m for m in listed if m["file"] == "Model-Q8_0.gguf")
+    assert (model["mtp"], model["mmproj"]) == (None, None), model
 
 
 def table_split(data_bytes):

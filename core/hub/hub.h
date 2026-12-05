@@ -230,7 +230,8 @@ bool fetch(const Repo& r, const std::vector<RepoFile>& files, std::vector<std::s
 // A safetensors file's header (its JSON) at r.commit without the file: two ranged requests (its length, then the
 // header, at most 16 MiB); from the cache where fetch would serve its entry there as the file (from the Hub's listing,
 // a link to its blob; from the cache alone, its length).  false, with *err, when neither has it, or where fetch
-// refuses the file (a name a case-insensitive file system gives another of r's paths).
+// refuses the file, in its words (a name a case-insensitive file system gives another of r's paths, or a blob whose
+// path the policy refuses).
 bool safetensors_header(const Repo& r, const RepoFile& f, std::string* header, std::string* err,
                         const PathAllowFn& allow_path = {});
 // Best-effort bounded metadata prefix of an uncached GGUF. Empty when offline or the range is unavailable.

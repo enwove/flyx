@@ -1983,6 +1983,23 @@ void previews(const fs::path& tmp) {
         "fetched: its config and header: " + err);
   if (linked) check(hub.storage == asked, "fetched: both read from the entries, the files' blobs, with no request");
   else std::printf("note: %s holds copies, not links: both read from the Hub\n", from_path(snap).c_str());
+  // A path policy that refuses the blobs' paths: fetch refuses their load, so these reads refuse them too, in its
+  // words, rather than read the Hub's bytes.
+  const flyx::hub::PathAllowFn no_blobs = [](std::string_view p) {
+    return to_path(std::string(p)).parent_path().filename() != "blobs";
+  };
+  std::string fetch_err;
+  check(!flyx::hub::fetch(r, {config}, &paths, {}, nullptr, &fetch_err, no_blobs) &&
+            fetch_err.find("path is not allowed by remote path policy") != std::string::npos,
+        "the blobs' paths refused by the policy: fetch refuses the load: " + fetch_err);
+  err.clear();
+  ok = flyx::hub::read_text(r, config, kMax, &text, &err, no_blobs);
+  check(!ok && err == fetch_err, "and read_text refuses the config in fetch's words: " + err);
+  err.clear();
+  ok = flyx::hub::safetensors_header(r, weights, &header, &err, no_blobs);
+  check(!ok && err.find("path is not allowed by remote path policy") != std::string::npos &&
+            err.find(sha(st, true)) != std::string::npos,
+        "and safetensors_header refuses the weights, their blob named: " + err);
   // A folder's config and weights, each one name with another's on a case-insensitive file system: refused, as
   // fetch refuses them.
   check(!flyx::hub::read_text(r, file(r, "Cased/adapter_config.json"), kMax, &text, &err) &&

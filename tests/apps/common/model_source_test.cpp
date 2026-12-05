@@ -360,7 +360,7 @@ int main(int argc, char** argv) {
 
   // A companion one name with another of the repository's paths on a case-insensitive file system (the Hub's paths
   // kept beside the cache, flyx-aliased/<commit>, the cache holding one spelling): no name serves it (fetch refuses
-  // it), so the load passes it over for the next of its kind and says so, as GET /v1/hub/files lists none.
+  // it), so the load passes it over for the next of its kind, as GET /v1/hub/files lists none.
   const auto aliased_companions = [&](const std::string& name, const std::string& record,
                                       const std::vector<std::string>& mtps, const std::vector<std::string>& dsparks,
                                       const std::vector<std::string>& projectors = {}) {
@@ -382,33 +382,29 @@ int main(int argc, char** argv) {
   ok = flyx::apps::fetch_model(mtp_repo + ":Q4_K_M", {}, true, {}, nullptr, &f, &err, "", false, false);
   check(ok && f.drafters.size() == 1 && to_path(f.drafters[0]).filename() == "mtp-Ink-Tiny-Q8_0.gguf" &&
             f.drafter_sources.size() == 1 && f.drafter_sources[0].kind == "mtp" &&
-            f.drafter_sources[0].from == mtp_repo + "/MTP/mtp-Ink-Tiny-Q8_0.gguf" &&
-            noted("skipping " + mtp_repo + "/MTP/mtp-Ink-Tiny-Q4_0.gguf: on a case-insensitive file system"),
-        "an MTP file one name with another: passed over for the next, said so" + (ok ? "" : ": " + err));
+            f.drafter_sources[0].from == mtp_repo + "/MTP/mtp-Ink-Tiny-Q8_0.gguf",
+        "an MTP file one name with another: passed over for the next" + (ok ? "" : ": " + err));
   const std::string lone_mtp =
       aliased_companions("Ink-Aliased-Lone-MTP-GGUF", R"(["MTP/mtp-Ink-Tiny-Q4_0.gguf","MTP/MTP-INK-TINY-Q4_0.GGUF"])",
                          {"MTP/mtp-Ink-Tiny-Q4_0.gguf"}, {});
   ok = flyx::apps::fetch_model(lone_mtp + ":Q4_K_M", {}, true, {}, nullptr, &f, &err, "", false, false);
-  check(ok && f.drafters.empty() && f.drafter_sources.empty() &&
-            noted("skipping " + lone_mtp + "/MTP/mtp-Ink-Tiny-Q4_0.gguf: on a case-insensitive file system"),
-        "the only MTP file one name with another: the model loads without it, said so" + (ok ? "" : ": " + err));
+  check(ok && f.drafters.empty() && f.drafter_sources.empty(),
+        "the only MTP file one name with another: the model loads without it" + (ok ? "" : ": " + err));
   const std::string dspark_repo =
       aliased_companions("Ink-Aliased-DSpark-GGUF", R"(["DSPARK-INK-TINY-Q8_0.GGUF","dspark-Ink-Tiny-Q8_0.gguf"])", {},
                          {"dspark-Ink-Tiny-Q8_0.gguf", "dspark-Ink-Tiny-Z.gguf"});
   ok = fetched(dspark_repo + ":Q4_K_M", {}, true, &f, &err);
   check(ok && f.drafter_sources.size() == 1 && f.drafter_sources[0].kind == "dspark" &&
-            f.drafter_sources[0].from == dspark_repo + "/dspark-Ink-Tiny-Z.gguf" &&
-            noted("skipping " + dspark_repo + "/dspark-Ink-Tiny-Q8_0.gguf: on a case-insensitive file system"),
-        "the default DSpark file one name with another: passed over for the next, said so" + (ok ? "" : ": " + err));
+            f.drafter_sources[0].from == dspark_repo + "/dspark-Ink-Tiny-Z.gguf",
+        "the default DSpark file one name with another: passed over for the next" + (ok ? "" : ": " + err));
   // The projector the repository prefers (BF16 before F16, hub::mmproj_file) one name with another: the F16 one.
   const std::string mmproj_repo =
       aliased_companions("Ink-Aliased-Mmproj-GGUF", R"(["MMPROJ-INK-TINY-BF16.GGUF","mmproj-Ink-Tiny-BF16.gguf"])", {},
                          {}, {"mmproj-Ink-Tiny-BF16.gguf", "mmproj-Ink-Tiny-F16.gguf"});
   ok = flyx::apps::fetch_model(mmproj_repo + ":Q4_K_M", {}, false, {}, nullptr, &f, &err, "", true, false);
   check(ok && to_path(f.mmproj).filename() == "mmproj-Ink-Tiny-F16.gguf" &&
-            f.mmproj_source == mmproj_repo + "/mmproj-Ink-Tiny-F16.gguf" &&
-            noted("skipping " + mmproj_repo + "/mmproj-Ink-Tiny-BF16.gguf: on a case-insensitive file system"),
-        "the preferred projector one name with another: passed over for the next, said so" + (ok ? "" : ": " + err));
+            f.mmproj_source == mmproj_repo + "/mmproj-Ink-Tiny-F16.gguf",
+        "the preferred projector one name with another: passed over for the next" + (ok ? "" : ": " + err));
 
   // A remote listing and a cold snapshot. Local blobs stand in for completed transfers to keep this test offline.
   const auto split_repo = cached_repo("Ink-Split-GGUF", {});

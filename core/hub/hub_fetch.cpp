@@ -720,14 +720,18 @@ std::string aliased_why(const Repo& r, const std::string& path) {
          "trailing spaces or dots): neither is served";
 }
 
-// Whether a read of f's bytes without fetching it (read_text, safetensors_header) takes the cache's entry, local:
-// where fetch would serve that entry as the file (placed), its blob a path allowed; else the Hub's bytes are read.
-bool reads_entry(const Repo& r, const RepoFile& f, const fs::path& local, const PathAllowFn& allow_path) {
-  if (r.from_cache) return placed(r, local, f, {});
+// A read of f's bytes without fetching it (read_text, safetensors_header), as fetch would serve f: false, with *err,
+// where fetch refuses it (a name a case-insensitive file system gives another of r's paths, or its blob a path the
+// policy refuses); else *entry, whether the cache's entry, local, is the file (placed), the Hub's bytes read if not.
+bool readable(const Repo& r, const RepoFile& f, const fs::path& local, const PathAllowFn& allow_path, bool* entry,
+              std::string* err) {
+  if (is_aliased(r, f.path)) return *err = aliased_why(r, f.path), false;
   const std::string id = blob_name(f);
-  if (!detail::hex_id(id)) return false;
-  const fs::path blob = detail::repo_dir(r.id) / "blobs" / id;
-  return (!allow_path || allow_path(from_path(blob))) && placed(r, local, f, blob);
+  const fs::path blob = r.from_cache || !detail::hex_id(id) ? fs::path() : detail::repo_dir(r.id) / "blobs" / id;
+  if (!blob.empty() && allow_path && !allow_path(from_path(blob)))
+    return *err = from_path(blob) + ": path is not allowed by remote path policy", false;
+  *entry = placed(r, local, f, blob);
+  return true;
 }
 }  // namespace
 
@@ -739,8 +743,9 @@ bool read_text(const Repo& r, const RepoFile& f, uint64_t max, std::string* text
   if (f.size > max) return *err = f.path + ": " + std::to_string(f.size) + " bytes, more than " + std::to_string(max), false;
   if (allow_path && !allow_path(from_path(local)))
     return *err = from_path(local) + ": path is not allowed by remote path policy", false;
-  if (is_aliased(r, f.path)) return *err = aliased_why(r, f.path), false;  // as fetch refuses it
-  if (reads_entry(r, f, local, allow_path)) {
+  bool entry = false;
+  if (!readable(r, f, local, allow_path, &entry, err)) return false;
+  if (entry) {
     std::ifstream in(local, std::ios::binary);
     text->assign(size_t(f.size), '\0');
     if (!in.read(text->data(), std::streamsize(f.size))) return *err = f.path + ": cannot read it", false;
@@ -776,9 +781,10 @@ bool safetensors_header(const Repo& r, const RepoFile& f, std::string* header, s
   if (!file_of(r, f, &local, &file, err)) return false;
   if (allow_path && !allow_path(from_path(local)))
     return *err = from_path(local) + ": path is not allowed by remote path policy", false;
-  if (is_aliased(r, f.path)) return *err = aliased_why(r, f.path), false;  // as fetch refuses it
+  bool entry = false;
+  if (!readable(r, f, local, allow_path, &entry, err)) return false;
   constexpr uint64_t kMax = modelfile::kSafetensorsHeaderMaxBytes;  // what a load of the file reads
-  if (reads_entry(r, f, local, allow_path)) {
+  if (entry) {
     std::ifstream in(local, std::ios::binary);
     uint64_t n = 0;
     if (!in.read(reinterpret_cast<char*>(&n), 8) || n > kMax || n + 8 > f.size)

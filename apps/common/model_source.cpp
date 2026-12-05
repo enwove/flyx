@@ -1200,17 +1200,8 @@ bool fetch_model(const std::string& model, const std::vector<std::string>& draft
   if (need_mmproj || need_mtp || need_dspark)
     ggufs = local ? dspark_beside(out->model, allow_path) : hub_ggufs(repo, allow_path);
   // A companion no name serves (hub::fetch refuses it) is passed over for the next of its kind, as GET /v1/hub/files
-  // lists none, rather than failing the load; one of a kind looked for is noted.
-  if (!local)
-    std::erase_if(ggufs, [&](const HubGguf& item) {
-      if (!aliased(repo, item)) return false;
-      const auto is = [&](const char* kind) { return item.cls.kind == kind || item.cls.drafter_kind == kind; };
-      const bool wanted = (need_mmproj && is("mmproj")) || (need_mtp && is("mtp")) || (need_dspark && is("dspark"));
-      if (wanted && item.choice.complete)
-        out->notes.push_back("skipping " + repo.id + "/" + item.choice.file.path + ": on a case-insensitive file " +
-                             "system it is one name with another of the repository's paths (neither is served)");
-      return true;
-    });
+  // lists none, rather than failing the load.
+  if (!local) std::erase_if(ggufs, [&](const HubGguf& item) { return aliased(repo, item); });
   auto check_paths = [&](const std::vector<std::string>& paths) -> bool {
     if (!allow_path) return true;
     for (const std::string& p : paths)
