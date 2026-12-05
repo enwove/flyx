@@ -68,6 +68,8 @@ void* registered = nullptr;
 int device_pointer_calls = 0;
 bool device_pointer_moved = false;
 int registered_at_host_forced = -1;
+cudaStream_t round_graph_fail_on = nullptr;  // the stream whose next round graph launch is refused, nothing launched
+constexpr cudaError_t kRoundGraphError = cudaErrorMemoryAllocation;  // as a graph's first launch can meet
 
 void reset_resource_faults() {
   stream_calls = 0;
@@ -6962,6 +6964,14 @@ cudaError_t test_cuda_host_device_pointer(void** out, void* p) {
   const cudaError_t e = cudaHostGetDevicePointer(out, p, 0);
   if (e == cudaSuccess && device_pointer_moved) *out = static_cast<unsigned char*>(*out) + (64u << 10);
   return e;
+}
+
+cudaError_t test_round_graph_launch(cudaGraphExec_t exec, cudaStream_t st) {
+  if (st == round_graph_fail_on) {  // refused, nothing launched
+    round_graph_fail_on = nullptr;
+    return kRoundGraphError;
+  }
+  return cudaGraphLaunch(exec, st);
 }
 }  // namespace flyx::cuda
 

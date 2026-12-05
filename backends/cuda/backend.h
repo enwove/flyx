@@ -82,6 +82,10 @@ cudaError_t host_alloc_mapped(void** out, size_t bytes);
 cudaError_t host_register_mapped(void* p, size_t bytes);
 cudaError_t host_device_pointer(void** out, void* p);
 cudaError_t registered_at_host_address(int* yes);
+// A round's graph launched on its sequence's stream (submit_round): an error here comes before the round's work is
+// queued, so the round did not go out.  cudaGraphLaunch in production, the loader test's (which may refuse a launch,
+// launching nothing) when compiled with FLYX_TEST_DEVICE_ALLOC.
+cudaError_t round_graph_launch(cudaGraphExec_t exec, cudaStream_t st);
 // Records m for last_error(); returns -1 (or FLYX_ERR_OOM for device memory exhaustion).
 int fail(const std::string& m);
 int fail_oom(const std::string& m);

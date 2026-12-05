@@ -63,6 +63,7 @@ cudaError_t test_cuda_host_alloc(void** out, size_t bytes, unsigned flags);
 cudaError_t test_cuda_host_register(void* p, size_t bytes, unsigned flags);
 cudaError_t test_cuda_host_device_pointer(void** out, void* p);
 cudaError_t test_cuda_registered_at_host_address(int* yes, int device);
+cudaError_t test_round_graph_launch(cudaGraphExec_t exec, cudaStream_t st);
 #endif
 
 cudaError_t create_stream_flags(cudaStream_t* out, unsigned flags) {
@@ -121,6 +122,14 @@ cudaError_t registered_at_host_address(int* yes) {
   return test_cuda_registered_at_host_address(yes, device);
 #else
   return cudaDeviceGetAttribute(yes, cudaDevAttrCanUseHostPointerForRegisteredMem, device);
+#endif
+}
+
+cudaError_t round_graph_launch(cudaGraphExec_t exec, cudaStream_t st) {
+#ifdef FLYX_TEST_DEVICE_ALLOC
+  return test_round_graph_launch(exec, st);
+#else
+  return cudaGraphLaunch(exec, st);
 #endif
 }
 

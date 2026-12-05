@@ -2286,7 +2286,7 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, boo
         it->second.split->launch(ps);
         copy_ring(s);
       } else {
-        CK(cudaGraphLaunch(it->second.exec, s->st));
+        CK(round_graph_launch(it->second.exec, s->st));
       }
       it->second.used = s->seq_no + 1;
       ++s->graph_stats.from_graph;
