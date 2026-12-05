@@ -3275,6 +3275,7 @@ const flyx_backend_api kApi = {
     nullptr,  // seq_limits: a pass is bounded by its plan's rows only
     nullptr,  // keep_lent_pages: it moves no pages
     vision_room,
+    nullptr,  // host_pinned: nothing caps its host memory
     nullptr,  // expert_cold_bytes: it maps no experts
 };
 

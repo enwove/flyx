@@ -257,6 +257,25 @@ uint64_t host_pinned_budget() {
   return UINT64_MAX;
 }
 
+int host_pinned(uint64_t* usage, uint64_t* cap) {
+  if (!usage || !cap) return -1;  // the backend's error string is not touched here (above)
+  *usage = *cap = 0;
+#if defined(_WIN32)
+  std::lock_guard<std::mutex> lock(g_nvml_mu);
+  if (!g_adapter_tried && g_has_luid) {
+    g_adapter_tried = true;
+    g_adapter = find_adapter();
+  }
+  DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+  if (g_adapter && SUCCEEDED(g_adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &info)) &&
+      info.Budget > 0) {
+    *usage = uint64_t(info.CurrentUsage);
+    *cap = pinned_left(uint64_t(info.Budget), 0);  // what host_pinned_budget leaves, the usage added back
+  }
+#endif
+  return 0;
+}
+
 uint64_t wddm_budget_reserve(uint64_t free, uint64_t budget, uint64_t used, uint64_t allocator_floor) {
   if (!budget) return allocator_floor;
   const uint64_t available = budget - std::min(budget, used);

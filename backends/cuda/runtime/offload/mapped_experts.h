@@ -136,7 +136,7 @@ public:
   // layer's scores, summed over a token's visits of the mapped layers (rows 1: its cold routes).  Entries written (0:
   // no mapped layer).
   int cold_routes(int rows, double* out, int n_out);
-  // Reads only (ABI 83, expert_cold_bytes): for n = 0 .. n_out - 1, byte-weighted cold host traffic per decoded token.
+  // Reads only (ABI 84, expert_cold_bytes): for n = 0 .. n_out - 1, byte-weighted cold host traffic per decoded token.
   // mode == FLYX_COLD_BYTES_IN_PLACE (0): in-place set_resident(n) page placement on the live model.
   // mode == FLYX_COLD_BYTES_FRESH_TARGET (1): dry-run fresh plain-target open at cap n (plan_mapped_open + price).
   // mode == FLYX_COLD_BYTES_FRESH_FULL (2): dry-run fresh full-descriptor open at cap n (plan_mapped_open + price).
