@@ -47,7 +47,7 @@ MoeScratch moe_scratch(int R, int top_k, int E, int H, int I) {
   msc.chunk_rows = R;
   msc.max_experts = E;
   msc.max_top_k = top_k;
-  msc.mxfp4_passes = true;  // a model of MXFP4 experts alone: its passes' pass kernels (state.cpp)
+  msc.mxfp4_passes = true;  // every MoE layer gpt-oss's (RowNeeds::moe_mxfp4): its passes' pass kernels (state.cpp)
   return msc;
 }
 void free_scratch(const MoeScratch& msc) {  // q8_a: the staging buffer's start

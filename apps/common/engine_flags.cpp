@@ -287,8 +287,8 @@ std::string engine_flags_help(int ctx) {
          "  --cycle I,J,...      measurements: launch these rounds in turn (indices into the rounds -v lists),\n"
          "                       no lookup round, instead of choosing\n"
          "  --activations P[/D]  the inputs of prefill passes / of rounds (D = P where left out): q8 (GGML\n"
-         "                       blocks, their default: llama.cpp's), bf16 or mxfp8 or mxfp8/q8 (MXFP4 experts: as\n"
-         "                       vLLM, as SGLang (sm_120), or SGLang's prefill with llama.cpp's rounds),\n"
+         "                       blocks, their default: llama.cpp's), bf16 or mxfp8 or mxfp8/q8 (gpt-oss's MXFP4\n"
+         "                       experts: as vLLM, as SGLang (sm_120), or SGLang's prefill with llama.cpp's rounds),\n"
          "                       nvfp4/bf16 or nvfp4 (NVFP4 weights' NVFP4 prefill whatever the file says),\n"
          "                       exact (every format's own rounding everywhere); default: as the file has it\n"
          "  --chat-template F    a Jinja chat template file instead of the model's\n";

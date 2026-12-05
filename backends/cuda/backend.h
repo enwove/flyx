@@ -402,9 +402,15 @@ void apply_env_aliases(BackendOptions* o, EnvLookup lookup = nullptr);
 // The options a load runs with: those environment spellings, then `text` (FLYX_BACKEND_OPTIONS and --backend-opt),
 // which overrides them.
 bool resolve_options(const char* text, BackendOptions* o, std::string* err, EnvLookup lookup = nullptr);
-// The weights that take bf16 or MXFP8 inputs (FLYX_ACT_BF16, FLYX_ACT_MXFP8, _MXFP8_Q8): MXFP4 experts alone, kept
-// packed (BackendOptions::packed_blocks), which the bf16 tensor-core kernels (moe_mxfp4_bf16.cu) and the block-scaled
-// ones (moe_mxfp4_mxfp8.cu, sm_120) take; refused here otherwise rather than computed another way.
+// An MoE block whose experts the MXFP4 expert pass kernels take in prompt passes (moe_mxfp4_q8.cu, moe_mxfp4_bf16.cu,
+// moe_mxfp4_mxfp8.cu): gpt-oss's, its gate and up stacked (in the file, or apart there and stacked at load) and its
+// down MXFP4 weights of `desc`, kept packed (packed_blocks), with the clamped SwiGLU (FLYX_MOE_SWIGLU_OAI).  Experts
+// of another activation (SwiGLU, SiTU), gate and up run apart, experts of other types or decoded at load take the
+// GGML blocks' expert kernels, as every MoE layer of a model with one such layer does (RowNeeds::moe_mxfp4).
+bool mxfp4_pass_moe(const flyx_model_desc& desc, const flyx_moe_block& f, bool packed_blocks);
+// The weights that take bf16 or MXFP8 inputs (FLYX_ACT_BF16, FLYX_ACT_MXFP8, _MXFP8_Q8): the experts of MXFP4 pass
+// experts' MoE blocks alone (mxfp4_pass_moe: kept packed), which the bf16 tensor-core kernels (moe_mxfp4_bf16.cu) and
+// the block-scaled ones (moe_mxfp4_mxfp8.cu, sm_120) take; refused here otherwise rather than computed another way.
 bool mxfp4_inputs(const flyx_model_desc& desc, bool packed_blocks, std::string* err);
 
 // The backend currently opens on the first CUDA-visible device. Pre-open probes and model work share this selection.
@@ -551,7 +557,9 @@ struct RowNeeds {
   int moe_experts = 0, moe_topk = 0, moe_inter = 0;
   bool moe_nvfp4 = false;                   // NVFP4 expert planes: a prefill scratch holds their FP4 inputs
   size_t moe_mmq_inputs = 0;  // largest staged input per prompt token among eligible expert projections
-  bool moe_mxfp4 = false;  // every sparse MoE's experts MXFP4 (gpt-oss): a pass's rows through the experts at once
+  // every MoE block's experts MXFP4 pass experts (mxfp4_pass_moe: gpt-oss's): a pass's rows through the experts at
+  // once, on the MXFP4 pass kernels (MoeScratch::mxfp4_passes)
+  bool moe_mxfp4 = false;
   bool moe_bf16 = false;   // MXFP4 experts with bf16 inputs (FLYX_ACT_BF16): the MoE stage holds their rows in bf16
   // every projection of the stack NVFP4 (an MTP layer's aside): its 1..16-row GEMMs read their inputs' high plane alone
   // (a round set's planes gemm_tuning_nvfp4_planes_at into its scratch: lay_out), its 17..64-row ones the weights once

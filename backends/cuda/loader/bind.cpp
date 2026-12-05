@@ -1662,6 +1662,7 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
         f.top_k = x.top_k;
         f.conv = x.conv;
         f.body_only = x.body_only != 0;
+        f.act.kind = x.act;  // its experts' kernels, as bind gives them (RowNeeds::moe_mxfp4)
         f.separate_gate_up = x.separate_gate_up != 0;
         if (f.separate_gate_up) {
           f.gate_up = shape_experts(d, o, x.gate, x.n_experts);

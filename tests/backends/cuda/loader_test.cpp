@@ -4257,6 +4257,9 @@ void mxfp8_limits() {
   b.moe.top_k = 4;
   b.moe.gate_up = 0, b.moe.down = 1;
   b.moe.gate = b.moe.up = b.moe.post_conv = -1;
+  b.moe.act = FLYX_MOE_SWIGLU_OAI;  // gpt-oss's
+  b.moe.act_alpha = 1.702f;
+  b.moe.act_limit = 7.f;
   flyx_model_desc d{};
   d.weights = ws;
   d.n_weights = 2;
@@ -4284,7 +4287,102 @@ void mxfp8_limits() {
             "bf16 and MXFP8 inputs on MXFP4 experts decoded at load (blocks=bf16): refused");
     require(mxfp4_inputs(d, true, &why) == (act == FLYX_ACT_BF16 || moe_mxfp4_mxfp8_supported()),
             "bf16 and MXFP8 inputs on MXFP4 experts kept packed");
+    // Other models' MXFP4 experts take the GGML blocks' expert kernels, which take neither: refused at load, saying
+    // so (main had no such inputs for them).
+    for (const int other : {FLYX_MOE_SWIGLU, FLYX_MOE_SITU}) {
+      b.moe.act = other;
+      why.clear();
+      require(!mxfp4_inputs(d, true, &why) && why.find("gpt-oss's MXFP4 experts' alone") != std::string::npos &&
+                  why.find("GGML blocks' expert kernels") != std::string::npos,
+              "bf16 and MXFP8 inputs on MXFP4 experts of SwiGLU or SiTU (Qwen4's, Inkling-2's): refused");
+    }
+    b.moe.act = FLYX_MOE_SWIGLU_OAI;
   }
+  // Gate and up run apart (separate_gate_up: a Qwen4-35B-A3B MXFP4_MOE file's), MXFP4 all three: refused too.
+  flyx_tensor_view gate{"gate", FLYX_DT_GGML_MXFP4, 3, {256, 512, 2048}};
+  flyx_tensor_view up{"up", FLYX_DT_GGML_MXFP4, 3, {256, 512, 2048}};
+  flyx_tensor_view down{"down", FLYX_DT_GGML_MXFP4, 3, {256, 2048, 512}};
+  flyx_weight apart[3] = {{&gate, nullptr, nullptr, FLYX_ACT_BF16}, {&up, nullptr, nullptr, FLYX_ACT_BF16},
+                          {&down, nullptr, nullptr, FLYX_ACT_BF16}};
+  flyx_block q{};
+  q.kind = FLYX_BLOCK_MOE;
+  q.moe.hidden = 2048;
+  q.moe.inter = 512;
+  q.moe.n_experts = 256;
+  q.moe.top_k = 8;
+  q.moe.separate_gate_up = 1;
+  q.moe.gate = 0, q.moe.up = 1, q.moe.down = 2;
+  q.moe.gate_up = q.moe.post_conv = -1;
+  flyx_model_desc qd{};
+  qd.weights = apart;
+  qd.n_weights = 3;
+  qd.blocks = &q;
+  qd.n_blocks = 1;
+  require(!mxfp4_inputs(qd, true, &why) && why.find("gpt-oss's MXFP4 experts' alone") != std::string::npos,
+          "bf16 inputs on a Qwen4-35B-A3B-shaped MXFP4 MoE layer (SwiGLU, gate and up run apart): refused");
+  for (auto& w : apart) w.activations = FLYX_ACT_Q8;
+  require(mxfp4_inputs(qd, true, &why), "... its 8-bit inputs (the GGML blocks' kernels) load");
+  // gpt-oss's layer as its file stores it, gate and up apart (stacked at load): the pass kernels' where its up is MXFP4
+  // as well as its gate, not beside an up of Q8_0.
+  q.moe.act = FLYX_MOE_SWIGLU_OAI;
+  q.moe.separate_gate_up = 0;
+  for (auto& w : apart) w.activations = FLYX_ACT_BF16;
+  require(mxfp4_pass_moe(qd, q.moe, true) && mxfp4_inputs(qd, true, &why),
+          "the clamped SwiGLU, gate and up apart in the file, all three MXFP4: the pass kernels, bf16 inputs load");
+  flyx_tensor_view up_q8{"up", FLYX_DT_GGML_Q8_0, 3, {256, 512, 2048}};
+  apart[1] = {&up_q8, nullptr, nullptr, FLYX_ACT_Q8};
+  why.clear();
+  require(!mxfp4_pass_moe(qd, q.moe, true) && !mxfp4_inputs(qd, true, &why) &&
+              why.find("gpt-oss's MXFP4 experts' alone") != std::string::npos,
+          "... its gate MXFP4 beside an up of Q8_0: not the pass kernels' (the up checked too), bf16 inputs refused");
+}
+
+// RowNeeds::moe_mxfp4 (a pass's rows through the experts at once, on the MXFP4 pass kernels: MoeScratch::mxfp4_passes)
+// for bound blocks of gpt-oss's alone: a qwen4exp-shaped MXFP4 layer (SwiGLU, gate and up run apart) and SiTU experts
+// keep the GGML blocks' kernels in chunks of 256 rows, as a model with one such layer among gpt-oss's does.
+void mxfp4_pass_needs() {
+  static const uint8_t payload[16] = {};
+  auto experts = [](int dtype) {
+    ExpertMat w;
+    w.n_experts = 8;
+    w.N = 64;
+    w.blk.data = payload;
+    w.blk.dtype = dtype;
+    w.blk.q8 = true;
+    return w;
+  };
+  auto block = [&](int act, bool separate, int gate_dtype, int down_dtype) {
+    MoeBlock f;
+    f.hidden = 64;
+    f.inter = 64;
+    f.n_experts = 8;
+    f.top_k = 2;
+    f.act.kind = act;
+    f.separate_gate_up = separate;
+    f.gate_up = experts(gate_dtype);
+    if (separate) f.up = experts(gate_dtype);
+    f.down = experts(down_dtype);
+    return f;
+  };
+  auto needs = [](std::vector<Block> blocks) {
+    flyx_bmodel m;
+    m.hidden = 64;
+    m.blocks = std::move(blocks);
+    return row_needs(&m).moe_mxfp4;
+  };
+  const int mx = FLYX_DT_GGML_MXFP4, q8 = FLYX_DT_GGML_Q8_0;
+  require(needs({block(FLYX_MOE_SWIGLU_OAI, false, mx, mx), block(FLYX_MOE_SWIGLU_OAI, false, mx, mx)}),
+          "gpt-oss's layers: the MXFP4 pass kernels, a pass at once");
+  require(!needs({block(FLYX_MOE_SWIGLU, true, mx, mx)}), "a qwen4exp-shaped MXFP4 layer: the GGML blocks' kernels");
+  require(!needs({block(FLYX_MOE_SITU, false, mx, mx)}), "SiTU MXFP4 experts: the GGML blocks' kernels");
+  require(!needs({block(FLYX_MOE_SWIGLU, false, mx, mx)}), "SwiGLU MXFP4 experts stacked: the GGML blocks' kernels");
+  require(!needs({block(FLYX_MOE_SWIGLU_OAI, false, q8, mx)}), "the clamped SwiGLU on a Q8_0 gate|up: not");
+  require(!needs({block(FLYX_MOE_SWIGLU_OAI, false, mx, mx), block(FLYX_MOE_SWIGLU, true, mx, mx)}),
+          "gpt-oss's layer beside a qwen4exp-shaped one: the GGML blocks' kernels for both");
+  MoeBlock decoded = block(FLYX_MOE_SWIGLU_OAI, false, mx, mx);
+  decoded.gate_up.blk = {};
+  decoded.down.blk = {};
+  require(!needs({decoded}), "gpt-oss's experts decoded at load (blocks=bf16): not");
 }
 
 void packed_drafter(bool compact) {
@@ -7714,6 +7812,7 @@ int main(int argc, char** argv) {
     prefill_slab_zero_refused();
     expert_staging();
     mxfp8_limits();
+    mxfp4_pass_needs();
     residual_query_extent();
     scratch_planes();
     drafter_dimensions();

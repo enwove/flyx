@@ -1178,7 +1178,24 @@ bool nvfp4_inputs(const flyx_model_desc& desc, bool* on, std::string* err) {
   return true;
 }
 
+bool mxfp4_pass_moe(const flyx_model_desc& desc, const flyx_moe_block& f, bool packed_blocks) {
+  auto mxfp4 = [&](int32_t w) {
+    return w >= 0 && w < desc.n_weights && desc.weights[w].t && desc.weights[w].t->dtype == FLYX_DT_GGML_MXFP4 &&
+           desc.weights[w].t->ndim == 3;
+  };
+  return packed_blocks && f.act == FLYX_MOE_SWIGLU_OAI && !f.separate_gate_up &&
+         (f.gate_up >= 0 ? mxfp4(f.gate_up) : mxfp4(f.gate) && mxfp4(f.up)) && mxfp4(f.down);
+}
+
 bool mxfp4_inputs(const flyx_model_desc& desc, bool packed_blocks, std::string* err) {
+  // The experts of the MoE blocks the MXFP4 expert pass kernels take (mxfp4_pass_moe, the packing apart: said below)
+  std::vector<char> pass_experts(size_t(std::max(0, desc.n_weights)), 0);
+  for (int i = 0; i < desc.n_blocks; ++i) {
+    const flyx_block& b = desc.blocks[i];
+    if (b.kind != FLYX_BLOCK_MOE || !mxfp4_pass_moe(desc, b.moe, true)) continue;
+    for (const int32_t w : {b.moe.gate_up, b.moe.gate, b.moe.up, b.moe.down})
+      if (w >= 0 && w < desc.n_weights) pass_experts[size_t(w)] = 1;
+  }
   for (int i = 0; i < desc.n_weights; ++i) {
     const flyx_weight& w = desc.weights[i];
     const bool mxfp8 = w.activations == FLYX_ACT_MXFP8 || w.activations == FLYX_ACT_MXFP8_Q8;
@@ -1186,6 +1203,11 @@ bool mxfp4_inputs(const flyx_model_desc& desc, bool packed_blocks, std::string* 
     const char* what = w.activations == FLYX_ACT_BF16 ? "bf16" : "MXFP8";
     if (w.t->dtype != FLYX_DT_GGML_MXFP4 || w.t->ndim != 3)
       return *err = std::string(w.t->name) + ": " + what + " inputs on CUDA are MXFP4 experts' alone", false;
+    if (!pass_experts[size_t(i)])
+      return *err = std::string(w.t->name) + ": " + what + " inputs on CUDA are gpt-oss's MXFP4 experts' alone (the "
+                    "clamped SwiGLU, gate and up stacked), which the MXFP4 expert pass kernels take; this model's "
+                    "MXFP4 experts take the GGML blocks' expert kernels, whose inputs are 8-bit (--activations q8)",
+             false;
     if (!packed_blocks)
       return *err = std::string(w.t->name) + ": " + what + " inputs on MXFP4 experts kept packed alone (the option "
                     "blocks=bf16 decodes them, whose kernels take float32 inputs)", false;

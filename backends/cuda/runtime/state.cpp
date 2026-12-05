@@ -17,12 +17,21 @@
 
 namespace flyx::cuda {
 
+namespace {
+// A bound MoE block of MXFP4 pass experts (mxfp4_pass_moe as bind leaves it): gpt-oss's clamped SwiGLU, gate|up (one
+// matrix: stacked at load, or fused in the file) and down packed MXFP4 blocks.
+bool mxfp4_pass_block(const MoeBlock& f) {
+  auto mxfp4 = [](const ExpertMat& w) { return w.packed() && w.blk.dtype == FLYX_DT_GGML_MXFP4; };
+  return f.act.kind == FLYX_MOE_SWIGLU_OAI && !f.separate_gate_up && mxfp4(f.gate_up) && mxfp4(f.down);
+}
+}  // namespace
+
 RowNeeds row_needs(const flyx_bmodel* m) {
   RowNeeds n;
   int k = 0;  // largest GEMM K
   int pass0_pushes = 0;
   bool has_rel_attn = false;
-  bool mxfp4_moe = false, other_moe = false;  // sparse MoEs with MXFP4 experts, and with others
+  bool mxfp4_moe = false, other_moe = false;  // sparse MoEs of MXFP4 pass experts, and the others
   auto ks = [&](std::initializer_list<int> l) { k = std::max(k, std::max(l)); };
   // lora_down_rows' slice sums a row: the stacked a's (`linears` of them on the block's input, K `in`), the last's (K
   // `last_in`)
@@ -123,7 +132,7 @@ RowNeeds row_needs(const flyx_bmodel* m) {
         if (mmq(e->down) || cold_mmq(e->cold_down))
           n.moe_mmq_inputs = std::max(n.moe_mmq_inputs, size_mul(size_t(e->top_k), size_t(e->inter)));
       }
-      (e->down.packed() && e->down.blk.dtype == FLYX_DT_GGML_MXFP4 ? mxfp4_moe : other_moe) = true;
+      (mxfp4_pass_block(*e) ? mxfp4_moe : other_moe) = true;
       n.max_loop_rank = std::max(n.max_loop_rank, e->loop_rank);
       ks({e->hidden, e->inter, 2 * e->hidden, e->loop_rank});
     } else if (const auto* h = std::get_if<HeadBlock>(&blk)) {
@@ -207,21 +216,21 @@ int max_drafts(const Block& drafter) {
 namespace {
 // The MoE stage buffer of a set of R rows: one buffer whose views alias (q8_a with q8_d and q8_s, bf16_a, a4), as big
 // as the most any expert kernel stages at once.  Every kernel that stages takes a chunk's rows (moe_chunk_rows: 256,
-// the whole pass where every expert is MXFP4), in 8 bits or bf16 (stage_elems values); a prompt pass of a model with
-// NVFP4 experts more: the bf16 rows of the whole pass for the 16-row kernel (moe_nvfp4=1, or 2 where moe_w4a4 does not
-// run), or the FP4 input planes of the whole pass (moe_nvfp4=2 on sm_120a: moe_a4_bytes of gate|up's rows and of down's
-// pairs, in turn).  A model of MXFP4 experts alone stages bf16 rows only where they take bf16 inputs
-// (RowNeeds::moe_bf16); in 8 bits or MXFP8 its rows are q8_a's and q8_d's, and it has no bf16_a.  Part of the prefill
-// scratch: ensure_prefill_rows allocates (and the fit sees) what this says, for any R.
+// the whole pass where every MoE layer is gpt-oss's, RowNeeds::moe_mxfp4), in 8 bits or bf16 (stage_elems values); a
+// prompt pass of a model with NVFP4 experts more: the bf16 rows of the whole pass for the 16-row kernel (moe_nvfp4=1,
+// or 2 where moe_w4a4 does not run), or the FP4 input planes of the whole pass (moe_nvfp4=2 on sm_120a: moe_a4_bytes of
+// gate|up's rows and of down's pairs, in turn).  A model whose every MoE layer is gpt-oss's stages bf16 rows only where
+// they take bf16 inputs (RowNeeds::moe_bf16); in 8 bits or MXFP8 its rows are q8_a's and q8_d's, and it has no bf16_a.
+// Part of the prefill scratch: ensure_prefill_rows allocates (and the fit sees) what this says, for any R.
 struct MoeStage {
   size_t elems = 0, q8_elems = 0, q8_d_at = 0, q8_s_at = 0, bytes = 0;
   bool a4 = false;
   bool bf16 = true;  // bf16_a: stage_elems bf16 values
 };
 // The rows a chunk of the expert GEMMs takes: 256 (the scratch's size bounded), a pass's rows at once where every
-// expert is MXFP4 (gpt-oss), whose kernels give a row the same bits at any rows an expert gets
-// (moe_mxfp4_mxfp8_pass, moe_mxfp4_bf16_pass, moe_mxfp4_q8_pass): each expert's weights read once a pass, not
-// once every 256 rows.
+// MoE block's experts are MXFP4 pass experts (RowNeeds::moe_mxfp4: gpt-oss's), whose kernels give a row the same bits
+// at any rows an expert gets (moe_mxfp4_mxfp8_pass, moe_mxfp4_bf16_pass, moe_mxfp4_q8_pass): each expert's weights
+// read once a pass, not once every 256 rows.
 int moe_chunk_rows(const flyx_bmodel* m, int R) { return m->need.moe_mxfp4 ? R : std::min(R, 256); }
 MoeStage moe_stage_size(const flyx_bmodel* m, int R, bool prefill) {
   const RowNeeds& n = m->need;

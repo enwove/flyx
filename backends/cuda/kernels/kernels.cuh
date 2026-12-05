@@ -2390,7 +2390,7 @@ struct MoeScratch {
   int chunk_rows = 0;
   int max_experts = 0;
   int max_top_k = 0;
-  // Every MoE layer's down experts MXFP4 (flyx_bmodel's need.moe_mxfp4: gpt-oss; chunk_rows the whole pass): a pass of
+  // Every MoE layer gpt-oss's (flyx_bmodel's need.moe_mxfp4: mxfp4_pass_moe; chunk_rows the whole pass): a pass of
   // more than FLYX_MAX_ROWS rows on MXFP4 experts with 8-bit inputs takes moe_mxfp4_q8_pass (option moe_mmq=1).  The
   // MXFP4 layers of other models take the 64-row kernel of every moe_mmq_type, with option moe_mmq=0 the 16-row one.
   bool mxfp4_passes = false;
