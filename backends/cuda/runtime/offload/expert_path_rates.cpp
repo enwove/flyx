@@ -956,6 +956,9 @@ PathRates measure_rates(const BackendOptions& o, bool* complete, std::optional<b
 }
 std::mutex g_rates_override_mu;
 std::optional<PathRates> g_rates_override;
+std::mutex g_commit_headroom_override_mu;
+bool g_commit_headroom_override_set = false;
+std::optional<uint64_t> g_commit_headroom_override;
 }  // namespace
 
 void expert_path_rates_override_for_test(const PathRates* rates) {
@@ -964,6 +967,17 @@ void expert_path_rates_override_for_test(const PathRates* rates) {
     g_rates_override = *rates;
   else
     g_rates_override.reset();
+}
+
+void expert_path_commit_headroom_override_for_test(const std::optional<uint64_t>* headroom) {
+  std::lock_guard lock(g_commit_headroom_override_mu);
+  if (headroom) {
+    g_commit_headroom_override_set = true;
+    g_commit_headroom_override = *headroom;
+  } else {
+    g_commit_headroom_override_set = false;
+    g_commit_headroom_override.reset();
+  }
 }
 
 void expert_path_probe_worker_hook_for_test(ProbeWorkerHook hook, void* ctx) {
@@ -1174,6 +1188,14 @@ std::optional<uint64_t> commit_headroom() {
 #endif
   return std::nullopt;
 }
+
+std::optional<uint64_t> test_or_live_commit_headroom() {
+  {
+    std::lock_guard lock(g_commit_headroom_override_mu);
+    if (g_commit_headroom_override_set) return g_commit_headroom_override;
+  }
+  return commit_headroom();
+}
 }  // namespace
 
 bool check_cpu_path_host_commit(const BackendOptions& o, uint64_t bytes, uint64_t device_vram, std::string* why) {
@@ -1192,7 +1214,7 @@ bool check_cpu_path_host_commit(const BackendOptions& o, uint64_t bytes, uint64_
     }
     return false;
   }
-  const std::optional<uint64_t> commit = commit_headroom();
+  const std::optional<uint64_t> commit = test_or_live_commit_headroom();
   if (commit.has_value()) {
     // Where device memory is charged to host commit (Windows), the VRAM the load may take: the caller's hypothetical
     // free_vram during estimate_load, else live free VRAM.
@@ -1257,7 +1279,7 @@ void resolve_expert_path(const flyx_model_desc& d, BackendOptions* o, std::strin
         r.link,
         r.link_mapped > 0 ? r.link_mapped : r.link, r.cpu, r.cpu_r1, r.cpu_r4, kPathProbeWideRows, r.cpu_threads,
         r.hybrid_link, r.hybrid_exact, r.hybrid_threads, 1 / mapped, 1 / hybrid, 1 / cpu);
-    const bool check_guard = path == ExpertPath::cpu && (o->host_room || commit_headroom().has_value());
+    const bool check_guard = path == ExpertPath::cpu && (o->host_room || test_or_live_commit_headroom().has_value());
     if (check_guard) {
       // Price the CPU path's host bytes with the same profiling / profile mode as the final plan_offload: with
       // unequal per-expert sizes across layers, expert_cpu_profile >= 2 can leave different cold bytes than the
