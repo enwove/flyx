@@ -182,5 +182,24 @@ int main() {
     check(bad.load() == 0, "concurrent RequestLog writers and readers produce valid JSON");
   }
 
+  // A finished request's images, the GPU's memory having capped one of them: their tokens beside the uncapped ones,
+  // under usage; a request without images has no such field.
+  for (const bool with_images : {true, false}) {
+    RequestLog log(true);
+    auto rec = log.start("chat", "img-1", "m", false, ojson::object(), {});
+    flyx::JobEvent done{flyx::JobEvent::kDone};
+    done.result.usage.prompt_tokens = 1300;
+    if (with_images) done.result.images = {2, 1, 1269 + 64, 2006 + 64};
+    rec->see(done);
+    rec->finish();
+    const auto usage = ojson::parse(log.snapshot(1).json_response(true))["requests"][0]["usage"];
+    if (with_images)
+      check(usage["prompt_tokens"] == 1300 && usage["images"] == ojson({{"count", 2}, {"capped", 1}, {"tokens", 1333},
+                                                                         {"tokens_uncapped", 2070}}),
+            "the request log gives a request's image tokens beside the uncapped ones: " + usage.dump());
+    else
+      check(!usage.contains("images"), "a request without images has no usage.images");
+  }
+
   return flyx::test::finish("request_log_test");
 }

@@ -515,6 +515,24 @@ RowBufs layer_major_slot(const flyx_bmodel* m, const RowBufs& b, int slot, int f
   return v;
 }
 
+namespace {
+constexpr size_t kPosition3dInts = 6;  // a row's 3-D positions: two sets of three
+
+bool has_vision_stem(const flyx_bmodel* m) {
+  for (const Block& b : m->blocks)
+    if (std::holds_alternative<VisionStemBlock>(b)) return true;
+  return false;
+}
+
+// The multimodal staging carve_prefill_rows reserves beside passes of `rows` rows where the model has a vision
+// encoder (reserve_prefill_inputs, as memory() counts it in the workspace); 0 without one.
+size_t prefill_inputs_bytes(const flyx_bmodel* m, int rows) {
+  if (rows <= 0 || !has_vision_stem(m)) return 0;
+  const size_t r = size_t(rows);
+  return r * size_t(m->hidden) * sizeof(float) + r * sizeof(int32_t) + r * kPosition3dInts * sizeof(int32_t);
+}
+}  // namespace
+
 // The model's buffers for a multimodal pass's inputs, grown to hold embed_rows embedding rows with their row
 // indices and position_rows rows of 3-D positions (two sets of three); 0 leaves a buffer as it is.  Under
 // prefill_mu.
@@ -534,7 +552,7 @@ void reserve_prefill_inputs(flyx_bmodel* m, size_t embed_rows, size_t position_r
     m->prefill_embed_rows = static_cast<int32_t*>(device_malloc(embed_rows * sizeof(int32_t)));
     m->prefill_embed_rows_cap = embed_rows;
   }
-  const size_t need_p = position_rows * 6;
+  const size_t need_p = position_rows * kPosition3dInts;
   if (need_p > m->prefill_pos3d_cap) {
     if (m->prefill_pos3d) CK(cudaFree(m->prefill_pos3d));
     m->prefill_pos3d = nullptr;
@@ -633,11 +651,7 @@ void carve_prefill_rows(flyx_bmodel* m, int rows, void* base, LayerMajor lm) {
       m->prefill_zero_bytes = size_t(hi - lo);
     }
   }
-  for (const Block& b : m->blocks)
-    if (std::holds_alternative<VisionStemBlock>(b)) {
-      reserve_prefill_inputs(m, rows, rows);
-      break;
-    }
+  if (has_vision_stem(m)) reserve_prefill_inputs(m, rows, rows);
 }
 
 // The addresses a slab reserves: room for passes of 4,096 rows (the widest a request's plan takes on its own), or of
@@ -837,7 +851,8 @@ bool ensure_qsa_stage(flyx_bmodel* m, bool allow_oom) {
 
 size_t prefill_rows_bytes(const flyx_bmodel* m, int rows) {
   const size_t gran = vmm_granularity();
-  return (prefill_set_bytes(m, rows, 0) + gran - 1) / gran * gran + m->qsa_stage_cap_bytes;
+  return (prefill_set_bytes(m, rows, 0) + gran - 1) / gran * gran + m->qsa_stage_cap_bytes +
+         prefill_inputs_bytes(m, rows);
 }
 
 int32_t prefill_rows_like(flyx_bmodel* m, int32_t rows, int32_t given) {
@@ -1587,6 +1602,17 @@ int seq_size_with_reuse(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_
   out->device = s.dry_bytes + arena_pad + s.page_spill_vram + room;
   out->host = s.dry_host_bytes + s.page_spill_host;
   out->host_mapped = s.dry_mapped_bytes;
+  // What the session pins past the room the process may still pin: its host bytes but the K/V's pageable layers (the
+  // split above already put as many K/V layers there as it takes to fit, so the rest is what no spill gives back: the
+  // low-bit copies its rounds stream, the checkpoints and the staging).  seq_new's cudaHostAlloc of them fails there:
+  // Qwen4-35B UD-Q5_K_XL under `flyx serve` defaults on an RTX 5070 Ti with 32 GB of RAM left 0 to 665 MB of Windows'
+  // budget after the expert pages and published 391K to 1M tokens, whose session no request could make.  The room is
+  // the live budget (Windows' lend less the process's usage, the weights' pins among it; unlimited elsewhere), never
+  // an explicit pinned_host_mb: that caps the K/V's page-locked layers (kv_pinned_budget, the split above), not the
+  // checkpoints and staging every session pins, so pinned_host_mb=0 off Windows refused every context.
+  const uint64_t pinned_room = host_pinned_budget();
+  const uint64_t locked = s.dry_host_bytes - std::min(s.dry_host_bytes, s.dry_pageable_bytes);
+  out->pinned_short = pinned_room != UINT64_MAX && locked > pinned_room ? locked - pinned_room : 0;
   out->device_positions = std::min(s.device_positions, layout->max_ctx);
   out->strata_from = s.kv_method == FLYX_KV_STRATA ? s.strata_from : layout->max_ctx;
   out->copies = s.copies;
@@ -1629,6 +1655,7 @@ int memory(flyx_bmodel* m, flyx_memory_info* out) {
   out->total = tot;
   out->process = gpu_process_memory();
   out->reserve_floor = device_reserve_floor();
+  if (m->opt.wddm_budget) out->reserve_floor = wddm_budget_reserve(fr, out->reserve_floor);
   out->speed = head_speed_bytes(m);
   out->trimmable = out->speed + draft_speed_bytes(m);
   out->granularity = vmm_piece_bytes();
@@ -2629,12 +2656,7 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
       s->dev_arena_cap = s->arena_dev_bytes;
     }
     if (s->arena_host_bytes > 0) {
-      s->host_allocs.reserve(s->host_allocs.size() + 1);
-      void* p = nullptr;
-      CK(cudaHostAlloc(&p, s->arena_host_bytes, cudaHostAllocMapped));
-      std::memset(p, 0, s->arena_host_bytes);
-      s->host_allocs.push_back(p);
-      s->host_arena = static_cast<unsigned char*>(p);
+      s->host_arena = static_cast<unsigned char*>(s->host_arena_alloc(s->arena_host_bytes));
       s->host_arena_cap = s->arena_host_bytes;
     }
   }

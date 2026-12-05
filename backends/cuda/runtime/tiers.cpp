@@ -20,7 +20,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cstdio>
 #include <cstring>
+#include <exception>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -437,6 +440,8 @@ namespace {
 
 // vmm_fault_for_test: page moves' driver calls numbered from 1 once armed; those in [first, first + count) fail.
 std::atomic<int> g_fault_call{0}, g_fault_first{0}, g_fault_count{0}, g_fault_result{0};
+std::atomic<size_t> g_staging_page_limit{0}, g_staging_refusals{0};
+constexpr int kVmmRemapAttempts = 3;
 
 CUresult injected() {
   const int count = g_fault_count.load(std::memory_order_relaxed);
@@ -474,6 +479,13 @@ CUresult move_access(const Vmm& v, CUdeviceptr at) {
 
 int vmm_fault_calls_for_test() { return g_fault_call.load(std::memory_order_relaxed); }
 
+void vmm_limit_expert_staging_for_test(size_t pages) {
+  g_staging_refusals.store(0, std::memory_order_relaxed);
+  g_staging_page_limit.store(pages, std::memory_order_relaxed);
+}
+
+size_t vmm_expert_staging_refusals_for_test() { return g_staging_refusals.load(std::memory_order_relaxed); }
+
 void vmm_fault_for_test(int first, int count, int result) {
   g_fault_count.store(0, std::memory_order_relaxed);
   g_fault_call.store(0, std::memory_order_relaxed);
@@ -488,7 +500,7 @@ bool remap_expert_page(DevicePieces& pieces, size_t page, unsigned long long han
   CUmemAccessDesc access{};
   access.location = {CU_MEM_LOCATION_TYPE_DEVICE, v.device};
   access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-  for (int attempt = 0; attempt < 3; ++attempt) {
+  for (int attempt = 0; attempt < kVmmRemapAttempts; ++attempt) {
     v.unmap(at, v.gran);  // what is there, if anything (a refused move may have left it mapped, or not)
     if (v.map(at, v.gran, 0, CUmemGenericAllocationHandle(handle), 0) != CUDA_SUCCESS) continue;
     if (v.set_access(at, v.gran, &access, 1) == CUDA_SUCCESS) return true;
@@ -518,32 +530,56 @@ void exchange_expert_backing(DevicePieces& a, size_t ai, DevicePieces& b, size_t
   std::swap(a.handles[ai], b.handles[bi]);  // the tables follow only a whole exchange
 }
 
+namespace {
+struct FreshExpertPage {
+  const Vmm& v;
+  CUmemGenericAllocationHandle h = 0;
+  LentPages* return_to = nullptr;
+
+  explicit FreshExpertPage(const Vmm& v) : v(v) {}
+  void allocate(bool to_device, LentPages* lent) {
+    unsigned long long kept = 0;
+    if (to_device && lent && lent->take(&kept)) {
+      h = CUmemGenericAllocationHandle(kept);
+      return_to = lent;
+      return;
+    }
+    if (to_device) device_room(v.gran, floor_of(v));
+    CUmemAllocationProp prop{};
+    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location = to_device ? CUmemLocation{CU_MEM_LOCATION_TYPE_DEVICE, v.device}
+                              : CUmemLocation{CU_MEM_LOCATION_TYPE_HOST, 0};
+    CUmemGenericAllocationHandle fresh{};
+    expert_page_check(v.create(&fresh, v.gran, &prop, 0), !to_device, v.gran, "allocating a relocated expert page");
+    h = fresh;
+  }
+  FreshExpertPage(const FreshExpertPage&) = delete;
+  FreshExpertPage& operator=(const FreshExpertPage&) = delete;
+  FreshExpertPage(FreshExpertPage&& other) noexcept
+      : v(other.v), h(std::exchange(other.h, 0)), return_to(other.return_to) {}
+  ~FreshExpertPage() {
+    if (h && (!return_to || !return_to->keep(h))) v.release(h);
+  }
+};
+
+void commit_expert_page(const Vmm& v, DevicePieces& pieces, size_t page, FreshExpertPage& fresh, bool to_device,
+                        LentPages* lent) {
+  const CUdeviceptr at = CUdeviceptr(pieces.va + page * v.gran);
+  if (const CUresult r = move_unmap(v, at)) refused("unmapping an expert page to relocate", r);
+  if (const CUresult r = move_map(v, at, fresh.h)) refused("remapping a relocated expert page", r);
+  if (const CUresult r = move_access(v, at)) refused("access to a relocated expert page", r);
+  // A device page leaving: kept for the loan's workspace while the lent pages keep them.
+  if (to_device || !lent || !lent->keep(pieces.handles[page]))
+    v.release(CUmemGenericAllocationHandle(pieces.handles[page]));
+  pieces.handles[page] = std::exchange(fresh.h, 0);
+}
+}  // namespace
+
 void relocate_expert_page(DevicePieces& pieces, size_t page, bool to_device, LentPages* lent) {
   const Vmm& v = vmm();
   const CUdeviceptr at = CUdeviceptr(pieces.va + page * v.gran);
-  CUmemAllocationProp prop{};
-  prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
-  prop.location = to_device ? CUmemLocation{CU_MEM_LOCATION_TYPE_DEVICE, v.device}
-                            : CUmemLocation{CU_MEM_LOCATION_TYPE_HOST, 0};
-  CUmemGenericAllocationHandle fresh{};
-  unsigned long long kept = 0;
-  const bool from_lent = to_device && lent && lent->take(&kept);  // a device page a loan's lend kept
-  if (from_lent) {
-    fresh = CUmemGenericAllocationHandle(kept);
-  } else {
-    if (to_device) device_room(v.gran, floor_of(v));
-    expert_page_check(v.create(&fresh, v.gran, &prop, 0), !to_device, v.gran, "allocating a relocated expert page");
-  }
-  // The new piece goes back on any refusal below (a kept one to the lent pages); the old one only once the page's
-  // address holds the new.
-  struct Fresh {
-    const Vmm& v;
-    CUmemGenericAllocationHandle h;
-    LentPages* lent;
-    ~Fresh() {
-      if (h && (!lent || !lent->keep(h))) v.release(h);
-    }
-  } owned{v, fresh, from_lent ? lent : nullptr};
+  FreshExpertPage fresh(v);
+  fresh.allocate(to_device, lent);
   // The page's bytes into the new piece through a temporary address, then the page's own address onto the piece.
   CUdeviceptr tmp = 0;
   if (const CUresult r = v.reserve(&tmp, v.gran, v.gran, 0, 0)) refused("an address for a relocated expert page", r);
@@ -556,27 +592,124 @@ void relocate_expert_page(DevicePieces& pieces, size_t page, bool to_device, Len
       v.address_free(at, v.gran);
     }
   } staging{v, tmp};
-  if (const CUresult r = move_map(v, tmp, fresh)) refused("mapping a relocated expert page", r);
+  if (const CUresult r = move_map(v, tmp, fresh.h)) refused("mapping a relocated expert page", r);
   staging.mapped = true;
   if (const CUresult r = move_access(v, tmp)) refused("access to a relocated expert page", r);
   copy_page_bytes(reinterpret_cast<void*>(tmp), reinterpret_cast<const void*>(at), v.gran, nullptr);
   const cudaError_t copied = cudaStreamSynchronize(nullptr);
   if (copied != cudaSuccess)
     throw std::runtime_error(std::string("copying a relocated expert page: ") + cudaGetErrorString(copied));
-  if (const CUresult r = move_unmap(v, at)) refused("unmapping an expert page to relocate", r);
-  if (const CUresult r = move_map(v, at, fresh)) refused("remapping a relocated expert page", r);
-  if (const CUresult r = move_access(v, at)) refused("access to a relocated expert page", r);
-  // A device page leaving: kept for the loan's workspace while the lent pages keep them.
-  if (to_device || !lent || !lent->keep(pieces.handles[page]))
-    v.release(CUmemGenericAllocationHandle(pieces.handles[page]));
-  pieces.handles[page] = fresh;
-  owned.h = 0;
+  commit_expert_page(v, pieces, page, fresh, to_device, lent);
+}
+
+int ExpertRelocationStaging::clear() {
+  if (!address) return CUDA_SUCCESS;
+  const Vmm& v = vmm();
+  // Unmap from the end so a refusal leaves a prefix to try again, and release the VA only once no alias remains.
+  while (mapped) {
+    CUresult r;
+    int attempts = 0;
+    do {
+      r = move_unmap(v, CUdeviceptr(address) + mapped - v.gran);
+    } while (r != CUDA_SUCCESS && ++attempts < kVmmRemapAttempts);
+    if (r != CUDA_SUCCESS) return r;
+    mapped -= v.gran;
+  }
+  if (const CUresult r = v.address_free(CUdeviceptr(address), bytes)) return r;
+  address = 0;
+  bytes = 0;
+  return CUDA_SUCCESS;
+}
+
+ExpertRelocationStaging::~ExpertRelocationStaging() {
+  if (const int r = clear())
+    std::fprintf(stderr, "flyx-cuda: the driver still refused expert staging cleanup at close (%d)\n", r);
+}
+
+void ExpertRelocationStaging::release() {
+  if (const auto r = CUresult(clear())) refused("cleaning up expert relocation staging", r);
+}
+
+void relocate_expert_pages(DevicePieces& pieces, std::span<const size_t> pages, bool to_device, LentPages* lent,
+                           ExpertRelocationStaging& staging, size_t& changing,
+                           const std::function<void(size_t)>& committed) {
+  changing = SIZE_MAX;
+  staging.release();
+  if (pages.empty()) return;
+  const Vmm& v = vmm();
+  std::vector<FreshExpertPage> fresh;
+  fresh.reserve(pages.size());
+  size_t batch = pages.size();
+  for (size_t first = 0; first < pages.size(); first += batch) {
+    batch = std::min(batch, pages.size() - first);
+    for (;;) {
+      const size_t bytes = size_mul(batch, v.gran);
+      CUdeviceptr tmp = 0;
+      CUresult r;
+      const size_t limit = g_staging_page_limit.load(std::memory_order_relaxed);
+      if (limit && batch > limit) {
+        g_staging_refusals.fetch_add(1, std::memory_order_relaxed);
+        r = CUDA_ERROR_OUT_OF_MEMORY;
+      } else {
+        r = v.reserve(&tmp, bytes, v.gran, 0, 0);
+      }
+      if (r == CUDA_SUCCESS) {
+        staging.address = tmp;
+        staging.bytes = bytes;
+        break;
+      }
+      if (batch == 1) refused("an address for a relocated expert page", r);
+      batch /= 2;
+    }
+    std::exception_ptr failure;
+    size_t ready = 0;
+    try {
+      for (; ready < batch; ++ready) {
+        auto& page = fresh.emplace_back(v);
+        page.allocate(to_device, lent);
+        const auto at = CUdeviceptr(staging.address) + ready * v.gran;
+        if (const CUresult r = move_map(v, at, page.h)) refused("mapping a relocated expert page", r);
+        staging.mapped += v.gran;
+        if (const CUresult r = move_access(v, at)) refused("access to a relocated expert page", r);
+      }
+    } catch (...) {
+      failure = std::current_exception();
+    }
+    if (ready) {
+      try {
+        for (size_t i = 0; i < ready; ++i)
+          copy_page_bytes(reinterpret_cast<void*>(staging.address + i * v.gran),
+                          reinterpret_cast<const void*>(pieces.va + pages[first + i] * v.gran), v.gran, nullptr);
+        const cudaError_t copied = cudaStreamSynchronize(nullptr);
+        if (copied != cudaSuccess)
+          throw std::runtime_error(std::string("copying relocated expert pages: ") + cudaGetErrorString(copied));
+      } catch (...) {
+        (void)cudaStreamSynchronize(nullptr);
+        staging.clear();
+        throw;
+      }
+    }
+    // The fresh handles retain the copies. Clear staging before publishing any remaps so a failed cleanup
+    // can leave the batch uncommitted, including when its handles came from the prefill loan pool.
+    staging.release();
+    for (size_t i = 0; i < ready; ++i) {
+      changing = pages[first + i];
+      commit_expert_page(v, pieces, changing, fresh[i], to_device, lent);
+      committed(first + i);
+      changing = SIZE_MAX;
+    }
+    // A refused allocation or staging map leaves that page alone. Any prepared prefix has already been committed.
+    if (failure) std::rethrow_exception(failure);
+    fresh.clear();
+  }
 }
 
 namespace {
 std::mutex g_probe_mu;
 int g_probe = -1;                    // under g_probe_mu: 1 the driver maps expert pages, 0 it does not, -1 not known yet
-int g_probe_short = 0;               // under g_probe_mu: probes refused for want of host memory so far
+bool g_probe_short = false;          // under g_probe_mu: the last probe refused for want of host memory
+std::chrono::steady_clock::time_point g_probe_short_at;  // under g_probe_mu: when it refused
+std::atomic<int> g_probe_retry_ms{5000};  // how long such a refusal stands (expert_pages_retry_for_test)
 std::string g_expert_pages_refusal;  // under g_probe_mu: why the probe refused
 std::unordered_map<int, HostReadsCap> g_host_reads_cap;  // under g_probe_mu: per-device grant_host_reads capability
 std::atomic<bool> g_host_reads_refuse_for_test{false};
@@ -617,13 +750,13 @@ void expert_page_check(int result, bool host, size_t bytes, const char* what) {
   piece_check(CUresult(result), what, bytes);
 }
 
-void* expert_pages(size_t bytes, size_t resident, DevicePieces* out) {
+void* expert_pages(size_t bytes, size_t resident, DevicePieces* out, std::span<const uint8_t> placement) {
   return map_range(bytes, out, [&](const Vmm& v, CUdeviceptr va, size_t total) {
     out->granule_mappings = true; // each mapping occupies one granule
     out->handles.reserve(total / v.gran);
     if (resident) device_room(resident, floor_of(v));
     for (size_t offset = 0; offset < total; offset += v.gran) {
-      const bool host = offset >= resident;
+      const bool host = placement.empty() ? offset >= resident : !placement[offset / v.gran];
       CUmemAllocationProp prop{};
       prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
       prop.location = host ? CUmemLocation{CU_MEM_LOCATION_TYPE_HOST, 0}
@@ -640,19 +773,26 @@ void* expert_pages(size_t bytes, size_t resident, DevicePieces* out) {
   }, /*device_only=*/false);
 }
 
+void expert_pages_retry_for_test(int ms) { g_probe_retry_ms.store(ms, std::memory_order_relaxed); }
+
 // The driver's answer is probed once it is wanted and kept once it is definite; a later refusal of device pieces turns
 // VMM off for the process (map_range sets g_vmm_fallback), and then expert_pages maps nothing either, so the plan takes
 // the CPU path rather than fail to load.  A probe the driver refuses is the same, no mapped experts and its reason kept
-// for expert_pages_refusal, never an error of the load; but a refusal for want of host memory may be a moment's (another
-// program's), so a later call probes again, up to kProbeShortTries refusals in all, then that answer is kept too.
+// for expert_pages_refusal, never an error of the load; but a refusal for want of host memory says nothing of the device
+// and may be a moment's (another program's), so it is not kept for the process: it stands five seconds, and the first
+// call after them probes again, the first the host has room for mapping expert pages.  Standing, it keeps the many
+// estimates of one fit (thousands in a Qwen4-35B load, each asking) to one answer and off the driver.
 bool expert_pages_supported() {
   if (!vmm_supported()) return false;
-  constexpr int kProbeShortTries = 3;
   std::lock_guard<std::mutex> lock(g_probe_mu);
   if (g_probe < 0) {
+    if (g_probe_short && std::chrono::steady_clock::now() - g_probe_short_at <
+                             std::chrono::milliseconds(g_probe_retry_ms.load(std::memory_order_relaxed)))
+      return false;
     try {
       DevicePieces probe;
       g_probe = expert_pages(vmm_granularity(), 0, &probe) != nullptr ? 1 : 0;
+      g_probe_short = false;
       if (g_probe) {
         g_expert_pages_refusal.clear();
         const Vmm& v = vmm();
@@ -660,7 +800,8 @@ bool expert_pages_supported() {
       }
     } catch (const OutOfHostMemory& e) {
       g_expert_pages_refusal = std::string("the driver refused a host-backed page of experts: ") + e.what();
-      if (++g_probe_short >= kProbeShortTries) g_probe = 0;
+      g_probe_short = true;
+      g_probe_short_at = std::chrono::steady_clock::now();
       return false;
     } catch (const std::exception& e) {
       g_expert_pages_refusal = std::string("the driver refused a host-backed page of experts: ") + e.what();
@@ -704,10 +845,10 @@ void vmm_fallback_for_test(bool on) { g_vmm_fallback.store(on, std::memory_order
 
 std::string expert_pages_refusal() {
   {
-    // A refusal for want of host memory not kept yet is the reason of the plan just made without mapped experts: asked
+    // A refusal for want of host memory (never kept) is the reason of the plan just made without mapped experts: asked
     // for it, the driver is not probed again (the next plan's probe is), so the reason and the plan agree.
     std::lock_guard<std::mutex> lock(g_probe_mu);
-    if (g_probe < 0 && g_probe_short > 0) return g_expert_pages_refusal;
+    if (g_probe < 0 && g_probe_short) return g_expert_pages_refusal;
   }
   if (expert_pages_supported()) return {};
   if (const Vmm& v = vmm(); !v.missing.empty()) return v.missing + " (no virtual memory management)";
@@ -773,6 +914,12 @@ void prefill_vmm_free(flyx_bmodel* m) {
   m->prefill_dirty = false;
 }
 
+namespace {
+std::atomic<int> g_prefill_zero_fault{0};  // prefill_zero_fault_for_test's error, taken by the next slab's zeroing
+}  // namespace
+
+void prefill_zero_fault_for_test(int error) { g_prefill_zero_fault.store(error, std::memory_order_relaxed); }
+
 void* prefill_vmm_alloc(flyx_bmodel* m, size_t bytes, size_t* actual_bytes, size_t reserve) {
   const Vmm& v = vmm();
   if (!v.missing.empty() || bytes == 0) return nullptr;
@@ -813,7 +960,13 @@ void* prefill_vmm_alloc(flyx_bmodel* m, size_t bytes, size_t* actual_bytes, size
     cleanup();
     return nullptr;
   }
-  CK(cudaMemset(reinterpret_cast<void*>(va), 0, bytes));
+  // Refused here, the mappings and the reserved range are this call's to give back (the slab releases its handles).
+  const int fault = g_prefill_zero_fault.exchange(0, std::memory_order_relaxed);
+  const cudaError_t zeroed = fault ? cudaError_t(fault) : cudaMemset(reinterpret_cast<void*>(va), 0, bytes);
+  if (zeroed != cudaSuccess) {
+    cleanup();
+    ck(zeroed, "cudaMemset(prefill slab)");
+  }
   m->prefill_va = va;
   m->prefill_va_bytes = total;
   m->prefill_va_reserved = reserved;
@@ -875,7 +1028,7 @@ bool prefill_vmm_resize(flyx_bmodel* m, size_t bytes, size_t* fresh) {
     access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
     // Kept pieces back first (a pool's: not zeroed), then new ones; refused part way, the slab as it was.
     std::vector<unsigned long long> made;
-    size_t reused = 0, mapped = have;
+    size_t reused = 0, mapped = have, first_new = 0;
     auto undo = [&] {
       for (size_t i = have; i < mapped; ++i) v.unmap(va + i * g, g);
       for (unsigned long long h : made) v.release(CUmemGenericAllocationHandle(h));
@@ -901,6 +1054,15 @@ bool prefill_vmm_resize(flyx_bmodel* m, size_t bytes, size_t* fresh) {
       }
       if (v.set_access(va + have * g, (want - have) * g, &access, 1) != CUDA_SUCCESS)
         throw std::runtime_error("prefill buffers: granting access to a wider slab");
+      // The new pieces zeroed before the slab takes them: refused, they go back with the rest (undo), where zeroed
+      // after, they stayed mapped past prefill_va_bytes, which prefill_vmm_free unmaps to.
+      first_new = (have + reused) * g;
+      if (total > first_new) {
+        const int fault = g_prefill_zero_fault.exchange(0, std::memory_order_relaxed);
+        ck(fault ? cudaError_t(fault)
+                 : cudaMemset(reinterpret_cast<void*>(va + first_new), 0, total - first_new),
+           "cudaMemset(wider prefill slab)");
+      }
     } catch (...) {
       undo();
       throw;
@@ -908,9 +1070,7 @@ bool prefill_vmm_resize(flyx_bmodel* m, size_t bytes, size_t* fresh) {
     for (size_t i = 0; i < reused; ++i) slab->handles.push_back(slab->kept[i]);
     slab->kept.erase(slab->kept.begin(), slab->kept.begin() + std::ptrdiff_t(reused));
     slab->handles.insert(slab->handles.end(), made.begin(), made.end());
-    const size_t first_new = (have + reused) * g;
     if (fresh) *fresh = first_new;
-    if (total > first_new) CK(cudaMemset(reinterpret_cast<void*>(va + first_new), 0, total - first_new));
   }
   slab->bytes = total;
   m->prefill_va_bytes = total;
@@ -922,6 +1082,7 @@ bool prefill_vmm_resize(flyx_bmodel* m, size_t bytes, size_t* fresh) {
 void* flyx_seq::pageable_alloc_raw(size_t bytes) {
   if (dry) {
     dry_host_bytes += bytes;
+    dry_pageable_bytes += bytes;
     return reinterpret_cast<void*>(uintptr_t(256));
   }
   if (bytes == 0) return nullptr;
@@ -937,6 +1098,118 @@ void* flyx_seq::pageable_alloc_raw(size_t bytes) {
 #endif
   pageable_allocs.push_back({p, bytes});
   return p;
+}
+
+namespace {
+
+// Pages of the process's own (committed, zeroed by the system) for a host arena the driver's allocation refused.
+void* own_pages(size_t bytes) {
+#if defined(_WIN32)
+  return VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#else
+  void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  return p == MAP_FAILED ? nullptr : p;
+#endif
+}
+
+void free_own_pages(void* p, size_t bytes) {
+#if defined(_WIN32)
+  (void)bytes;
+  VirtualFree(p, 0, MEM_RELEASE);
+#else
+  munmap(p, bytes);
+#endif
+}
+
+// Pages at an address the driver would not map: their memory given back, the addresses kept for the process, so
+// that no later allocation lands there.  The addresses stay reserved for the life of the process, as intended: no
+// memory behind them, and at most kOwnPageAddresses arena sizes of addresses for each refused arena.
+void set_aside(void* p, size_t bytes) {
+#if defined(_WIN32)
+  VirtualFree(p, bytes, MEM_DECOMMIT);
+#else
+  mmap(p, bytes, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+#endif
+}
+
+std::string refusal(cudaError_t e) { return std::string(cudaGetErrorString(e)) + " (" + std::to_string(int(e)) + ")"; }
+
+// The addresses host_arena_alloc's own pages try after the driver's allocation was refused.
+constexpr int kOwnPageAddresses = 2;
+
+}  // namespace
+
+// The driver's allocation first.  A refused call leaves nothing behind: what it returned is freed, and its error
+// cleared (the runtime keeps it as the last error, which a later check would read as its own).  After a refused mapped
+// allocation the driver can refuse the next one at the address it picks again ("resource already mapped": Windows,
+// v0.3.0's re-release, the session the load could not reserve and then the first request's), which a retry of the same
+// call would meet again; so pages of the process's own, registered, at an address it chooses, one the driver will not
+// map set aside while the next is tried.  Only where the device reads registered pages at the host's address: on
+// Windows' WDDM driver it does not, and the refused call is cleaned up and refused, the next request trying again.
+void* flyx_seq::host_arena_alloc(size_t bytes) {
+  using namespace flyx::cuda;
+  host_allocs.reserve(host_allocs.size() + 1);
+  host_pages.reserve(host_pages.size() + 1);
+  void* p = nullptr;
+  const cudaError_t first = host_alloc_mapped(&p, bytes);
+  if (first == cudaSuccess) {
+    std::memset(p, 0, bytes);
+    host_allocs.push_back(p);
+    return p;
+  }
+  if (p) (void)cudaFreeHost(p);
+  (void)cudaGetLastError();
+  std::string own = "the system gave none";
+  int at_host = 0;  // the device reads registered pages at the host's address (not on Windows' WDDM driver)
+  if (registered_at_host_address(&at_host) != cudaSuccess || !at_host) {
+    (void)cudaGetLastError();
+    own = "not tried: the device reads registered pages at another address than the host's";
+  }
+  for (int at = 0; at_host && at < kOwnPageAddresses; ++at) {
+    void* pages = own_pages(bytes);
+    if (!pages) break;
+    const cudaError_t r = host_register_mapped(pages, bytes);
+    if (r == cudaSuccess) {
+      // Kernels read the arena at its host address (a copy kept in host memory, positions past the device's part).
+      // The driver's mapped allocation is there under UVA; registered pages are only where the device can use the
+      // host's pointer for registered memory (the attribute asked above), else at another address: refused then, as no
+      // arena, rather than faulted at the first round that reads it.
+      void* at_device = nullptr;
+      const cudaError_t d = host_device_pointer(&at_device, pages);
+      if (d == cudaSuccess && at_device == pages) {
+        host_pages.push_back({pages, bytes});
+        return pages;
+      }
+      (void)cudaHostUnregister(pages);
+      (void)cudaGetLastError();
+      free_own_pages(pages, bytes);
+      own = d == cudaSuccess ? "the device reads registered pages at another address than the host's"
+                             : "its device address refused, " + refusal(d);
+      break;
+    }
+    (void)cudaGetLastError();
+    own = refusal(r);
+    if (r != cudaErrorAlreadyMapped && r != cudaErrorHostMemoryAlreadyRegistered) {
+      free_own_pages(pages, bytes);
+      break;
+    }
+    set_aside(pages, bytes);  // the address refused: the next pages elsewhere
+  }
+  char size[32];
+  std::snprintf(size, sizeof(size), "%.2f GB", bytes / 1e9);
+  throw OutOfHostMemory(std::string("the session's ") + size +
+                        " of page-locked host memory the GPU reads (K/V past its part, checkpoints) was refused: "
+                        "allocated, " + refusal(first) + "; registered, " + own +
+                        ". The machine's page-locked memory is short now: a later request tries again; a shorter "
+                        "context (--ctx) needs less");
+}
+
+void flyx_seq::release_host_pages() {
+  for (const auto& [p, bytes] : host_pages) {
+    cudaHostUnregister(p);
+    free_own_pages(p, bytes);
+  }
+  host_pages.clear();
 }
 
 flyx_seq::Tiered flyx_seq::tiered_alloc(size_t positions, size_t row, int role, int parity, int scale_floats,
@@ -1761,15 +2034,105 @@ size_t flyx::cuda::pool_owned(size_t need, size_t staging_bytes, size_t prefill_
   return std::max(staging_bytes, need);
 }
 
-bool flyx::cuda::copy_ring_buys(size_t positions_bytes, size_t whole_more, size_t copy_bytes) {
-  return positions_bytes < std::min(whole_more, copy_bytes);
+namespace {
+
+CopyRingTiming measure_copy_graphs(int chunks) {
+  constexpr size_t bytes = 16ull << 20;  // the host link probe's smaller transfer
+  void *host = nullptr, *device = nullptr;
+  cudaStream_t stream = nullptr;
+  cudaEvent_t begin = nullptr, end = nullptr;
+  CopyRingTiming out;
+  if (cudaHostAlloc(&host, bytes, cudaHostAllocDefault) == cudaSuccess &&
+      cudaMalloc(&device, 2 * bytes) == cudaSuccess &&
+      cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) == cudaSuccess &&
+      cudaEventCreate(&begin) == cudaSuccess && cudaEventCreate(&end) == cudaSuccess) {
+    std::memset(host, 0, bytes);
+    auto time_graph = [&](int copies, bool compute) {
+      cudaGraph_t graph = nullptr;
+      cudaGraphExec_t exec = nullptr;
+      double best = 0;
+      if (cudaGraphCreate(&graph, 0) != cudaSuccess) return best;
+      bool ok = true;
+      cudaGraphNode_t tail = nullptr;
+      for (int i = 0; ok && i < copies; ++i) {
+        cudaGraphNode_t node = nullptr;
+        const size_t part = bytes / copies, offset = part * i;
+        ok = cudaGraphAddMemcpyNode1D(&node, graph, tail ? &tail : nullptr, tail ? 1 : 0,
+                                      static_cast<char*>(device) + offset, static_cast<char*>(host) + offset,
+                                      part, cudaMemcpyHostToDevice) == cudaSuccess;
+        tail = node;
+      }
+      // Repeated device writes provide a second lane with work between copies. Compare the same lane alone and
+      // running independently of the copy, so neither its launch overhead nor its bandwidth is assumed.
+      tail = nullptr;
+      for (int i = 0; ok && compute && i < chunks; ++i) {
+        cudaGraphNode_t node = nullptr;
+        cudaMemsetParams fill{};
+        fill.dst = static_cast<char*>(device) + bytes;
+        fill.elementSize = 4;
+        fill.width = bytes / 4;
+        fill.height = 1;
+        ok = cudaGraphAddMemsetNode(&node, graph, tail ? &tail : nullptr, tail ? 1 : 0, &fill) == cudaSuccess;
+        tail = node;
+      }
+      ok = ok && cudaGraphInstantiate(&exec, graph, 0) == cudaSuccess &&
+           cudaGraphLaunch(exec, stream) == cudaSuccess && cudaStreamSynchronize(stream) == cudaSuccess;
+      for (int i = 0; ok && i < 3; ++i) {
+        float ms = 0;
+        ok = cudaEventRecord(begin, stream) == cudaSuccess && cudaGraphLaunch(exec, stream) == cudaSuccess &&
+             cudaEventRecord(end, stream) == cudaSuccess && cudaEventSynchronize(end) == cudaSuccess &&
+             cudaEventElapsedTime(&ms, begin, end) == cudaSuccess;
+        if (ok && ms > 0 && (best == 0 || ms < best)) best = ms;
+      }
+      cudaStreamSynchronize(stream);
+      if (exec) cudaGraphExecDestroy(exec);
+      cudaGraphDestroy(graph);
+      return best;
+    };
+    const double whole = time_graph(1, false), split = time_graph(chunks, false);
+    const double device_only = time_graph(0, true), overlapped = time_graph(1, true);
+    if (whole > 0 && split > 0 && device_only > 0 && overlapped > 0)
+      out = {bytes / whole, std::max(0.0, (split - whole) / (chunks - 1)),
+             std::clamp((whole + device_only - overlapped) / std::min(whole, device_only), 0.0, 1.0)};
+  }
+  if (end) cudaEventDestroy(end);
+  if (begin) cudaEventDestroy(begin);
+  if (stream) cudaStreamDestroy(stream);
+  if (device) cudaFree(device);
+  if (host) cudaFreeHost(host);
+  cudaGetLastError();
+  return out;
+}
+
+}  // namespace
+
+CopyRingTiming flyx::cuda::copy_ring_timing(int chunks) {
+  static const CopyRingTiming timing = measure_copy_graphs(chunks);
+  return timing;
+}
+
+bool flyx::cuda::copy_ring_buys(size_t positions_bytes, size_t whole_more, size_t copy_bytes, int hosted, int copies,
+                                int chunks, bool stage_ahead, CopyRingTiming timing) {
+  if (positions_bytes >= std::min(whole_more, copy_bytes)) return false;
+  if (timing.bytes_per_ms <= 0 || hosted >= copies) return true;  // no timing, or no more copies can move to the host
+  const size_t short_bytes = whole_more - positions_bytes;
+  const int additional = int(std::min<size_t>(copies - hosted, 1 + (short_bytes - 1) / copy_bytes));
+  const int whole_copies = hosted + additional;
+  const double dma_ms = double(copy_bytes) / timing.bytes_per_ms;
+  const double overlap = stage_ahead ? timing.overlap : 0;
+  const double whole_ms = (whole_copies - (whole_copies - 1) * overlap) * dma_ms;
+  // K/V codes and their two grids each add one copy node per chunk. Only whole copies can start on the stage
+  // lane between layers; the chunked path must hand back space as chunks are consumed.
+  const double ring_ms = hosted * (dma_ms + 4 * (chunks - 1) * timing.extra_node_ms);
+  return ring_ms < whole_ms;
 }
 
 void flyx::cuda::copy_ring_geometry(const flyx_bmodel* m, flyx_seq* s) {
   const int splits = strata_scan_splits(kRoundSplits, m->opt.kernels.strata_mma);
-  int hosted = 0;
+  int hosted = 0, copies = 0;
   size_t copy_bytes = 0, positions_bytes = 0;  // a copy's on the device; the layout's positions' on the device
   for (const KvBuf& b : s->kv) {
+    copies += b.q_bytes > 0;
     if (b.copy_hosted) {
       ++hosted;
       copy_bytes = std::max(copy_bytes, 2 * b.q_span() + 2 * b.grid_span());
@@ -1814,7 +2177,14 @@ void flyx::cuda::copy_ring_geometry(const flyx_bmodel* m, flyx_seq* s) {
     return pool_owned(s->copy_bytes + size_t(buffers) * span, s->staging_bytes, prefill_avail, gran);
   };
   const size_t ring = owned(s->copy_ring, chunk_span), all = owned(whole_ring, whole_span);
-  if (!copy_ring_buys(positions_bytes, all > ring ? all - ring : 0, copy_bytes)) whole();
+  const size_t whole_more = all > ring ? all - ring : 0;
+  if (!copy_ring_buys(positions_bytes, whole_more, copy_bytes)) return whole();
+  if (m->opt.strata_copy_timing && hosted < copies) {
+    const auto timing = copy_ring_timing(kCopyChunksAuto);
+    if (!copy_ring_buys(positions_bytes, whole_more, copy_bytes, hosted, copies, chunks,
+                       m->opt.kernels.stage_ahead, timing))
+      whole();
+  }
 }
 
 void flyx_seq::plan_copies(int anchor) {

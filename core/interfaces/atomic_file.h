@@ -24,15 +24,22 @@ namespace flyx::interfaces {
 
 // Reads a small binary/text payload from `in`, rejecting empty streams, streams larger than
 // `max_bytes` (without buffering past `max_bytes + 1`), or stream I/O errors (`in.bad()`). Never throws.
+// Reads in 64 KiB chunks, so a small payload costs its own size, not `max_bytes`.
 inline std::optional<std::string> read_small_stream(std::istream& in, size_t max_bytes) noexcept {
-  if (!in || max_bytes == 0) return std::nullopt;
+  if (!in || max_bytes == 0 || max_bytes == SIZE_MAX) return std::nullopt;
   try {
-    std::string text(max_bytes + 1, '\0');
-    in.read(text.data(), std::streamsize(max_bytes + 1));
-    if (in.bad()) return std::nullopt;
-    const std::streamsize got = in.gcount();
-    if (got <= 0 || size_t(got) > max_bytes) return std::nullopt;
-    text.resize(size_t(got));
+    constexpr size_t kChunk = size_t(64) << 10;
+    std::string text;
+    for (;;) {
+      const size_t at = text.size(), want = std::min(kChunk, max_bytes + 1 - at);
+      text.resize(at + want);
+      in.read(text.data() + at, std::streamsize(want));
+      if (in.bad()) return std::nullopt;
+      text.resize(at + size_t(in.gcount()));
+      if (text.size() > max_bytes) return std::nullopt;
+      if (text.size() < at + want) break;  // the end
+    }
+    if (text.empty()) return std::nullopt;
     return text;
   } catch (...) {
     return std::nullopt;

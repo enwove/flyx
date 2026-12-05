@@ -71,8 +71,10 @@ class Session {
   // detach saves the state to host memory and releases the sequence and its leases (false: nothing changed, the
   // session where it was); attach creates the sequence of `to` and loads the state.  Between them the session has no
   // sequence.  attach refused (false, seq() null: `to` could not be created, or takes no snapshot of the state) leaves
-  // the state parked and the session's history as it was, for another layout; abandon gives them up where none can
-  // be made.
+  // the state parked and the session's history as it was, for another layout (*failure: kBackendOom where the device
+  // refused a sequence its ledger had room for); abandon gives them up where none can be made.  detach is save_state
+  // then release_sequence: between those the session keeps its sequence and serves on it as before (only the slot the
+  // save used is forgotten), the parked state then dropped.
   struct Parked {
     static constexpr uint64_t kPiece = SnapshotStore::kPieceBytes;
     std::vector<HostBuffer> pieces;
@@ -82,9 +84,13 @@ class Session {
     plan::SessionPlan plan; // the plan it left
     double t0 = 0;
   };
-  bool detach(Parked* out, std::string* err);
+  // host_room: the host memory the state may take; a checkpoint larger than it is refused before any of it is
+  // allocated (the session keeps its sequence).
+  bool detach(Parked* out, std::string* err, uint64_t host_room = UINT64_MAX);
+  bool save_state(Parked* out, std::string* err, uint64_t host_room = UINT64_MAX);
+  void release_sequence();
   bool attach(const plan::SessionPlan& to, Parked& parked, const std::vector<int32_t>& next, Relayout* out,
-              std::string* err);
+              std::string* err, InitFailure* failure = nullptr);
   void abandon(Parked& parked);
 
   // ---- what a new prompt can keep of this session ----------------------------------------
@@ -215,7 +221,8 @@ class Session {
   // -1 where all are.
   int checkpoint_slot() const;
   void share_checkpoint(int slot, bool spare_only, const SnapshotStore::Entry* restore = nullptr);
-  // Slot and position of the longest local checkpoint the prompt can resume; {-1, 0} when none matches.
+  // Slot and position of the longest local checkpoint the prompt can resume; {-1, 0} when none matches.  One kept
+  // inside a longer prefill pass only where more than a round's rows follow it (kept_state_serves).
   // `restart`: only checkpoints a restart serves (restart_serves), as a stored snapshot load_snapshot gives.
   std::pair<int, int> checkpoint_for(const std::vector<int32_t>& prompt, int limit,
                                      const std::vector<interfaces::MediaSpan>& media, bool require_head = false,
@@ -248,6 +255,7 @@ class Session {
   int state_pos_ = 0;             // tokens processed into the device state
   int tail_from_ = -1, tail_to_ = -1;  // the state's round tail (round_tail); -1: none
   int canon_ = 0;                 // canonical()
+  int pass_from_ = 0, pass_to_ = 0;  // the last prefill pass (prefilled())
   std::vector<int32_t> history_;  // prompt + published output of the last generation
   std::string history_text_;      // its text (unexpanded template text + reply for multimodal)
   PromptEncoding history_encoding_;  // how its prompt was read
@@ -271,6 +279,7 @@ class Session {
     bool has_head = false;        // checkpoint holds the prompt-end pre-head hidden vector for replay_head
     int tail_from = -1;           // >= 0: it ends a round tail [tail_from, pos) (round_tail): for a prompt of pos tokens
     int canon = 0;                // the state's canonical() when it was taken, at most pos
+    bool in_pass = false;         // kept inside a longer prefill pass, its rows past it that pass's (kept_state_serves)
   } ck_[FLYX_CHECKPOINTS];
   uint64_t ck_clock_ = 0;
 };

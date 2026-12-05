@@ -276,7 +276,7 @@ using HybridPolicyLookup =
     std::function<PlannedHybridPolicy(const PlannedMappedPair& pair, const PlannedMappedBank& bank,
                                       double host_route_share)>;
 
-// Prices expected target-token cold host traffic from a PlannedMappedOpen across the four ABI 78 buckets
+// Prices expected target-token cold host traffic from a PlannedMappedOpen across the four ABI 83 buckets
 // (mapped_only, hybrid_gu, hybrid_gu_down, hybrid_whole).
 flyx_cold_bytes_point price_mapped_open(const PlannedMappedOpen& plan, bool hybrid_active_1,
                                         const HybridPolicyLookup& hybrid_policy = {});

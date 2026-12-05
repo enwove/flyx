@@ -574,6 +574,26 @@ div.prow { cursor: pointer; }
 .loadbox .ts .with { color: var(--faint); }
 .loadbox .ts.warn { color: var(--warning); }
 .loadbox .ts.bad { color: var(--danger); }
+/* A load's gear: its settings, before it starts; marked, with their count, while some differ from where they start. */
+.gearbtn { padding: 0 9px; gap: 5px; color: var(--muted); }
+.gearbtn svg.i { width: 16px; height: 16px; flex: none; }
+.gearbtn:hover { color: var(--text); }
+.gearbtn.on { border-color: var(--accent); color: var(--accent); background: var(--primary-soft); }
+.gearbtn .n { font-family: var(--mono); font-size: 11px; font-weight: 600; }
+.btnpair { display: inline-flex; gap: 6px; }
+.srv-go .btnpair .gearbtn { padding: 0 10px; }
+/* The load settings over the page: the model they are for above, the same panel as the Current model view's, its load
+   below; only the panel scrolls. */
+.modal.lset-modal { width: min(1000px, 100%); max-height: calc(100vh - 32px); padding: 0; display: flex; flex-direction: column; overflow: hidden; }
+.lset-mtop { display: flex; align-items: flex-start; gap: 12px; padding: 14px 16px 12px 24px; border-bottom: 1px solid var(--border); }
+.lset-mwhat { flex: 1; min-width: 0; }
+.lset-mname { font-family: var(--mono); font-size: 13px; font-weight: 700; overflow-wrap: anywhere; }
+.lset-mfacts { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; margin-top: 4px; font-size: 12px; color: var(--muted); }
+.lset-mbody { flex: 1 1 auto; min-height: 0; overflow-y: auto; }
+[data-style] .lset-mbody .pane.lset { box-shadow: none; border-radius: 0; }
+.lset-mfoot { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; justify-content: flex-end; padding: 12px 16px 14px 24px;
+              border-top: 1px solid var(--border); background: color-mix(in srgb, var(--frame) 50%, var(--surface)); }
+.lset-mnote { flex: 1 1 260px; font-style: normal; font-size: 12px; color: var(--faint); }
 .tag2 { font-size: 11px; padding: 1px 6px; border-radius: var(--r-xs); background: var(--surface-2); color: var(--muted); white-space: nowrap; }
 .tag2.ok { background: var(--primary-soft); color: var(--success); }
 .tag2.live { background: var(--primary); color: var(--on-primary); }
@@ -1004,6 +1024,10 @@ td.txt1.muted { color: var(--muted); }
   .now { grid-template-columns: minmax(0, 1fr); }
   .now .side-t { text-align: left; }
   .ep .body { padding-left: 16px; }
+  .mscrim.lset-scrim { padding: 8px; }
+  .modal.lset-modal { max-height: calc(100vh - 16px); }
+  .lset-mtop { padding: 12px 10px 10px 16px; }
+  .lset-mfoot { padding: 10px 16px 12px; }
 }
 
 /* Starting an agent from the Integration page: a button beside the client's link, the project folder asked in a

@@ -88,6 +88,15 @@ class ExpertAddressSpace {
 public:
   void* allocate(flyx_bmodel* model, int weight, size_t bytes, size_t experts, size_t hot,
                  size_t layer_max_stride = 0);
+  // Describe the mapped planes and the layer keys in bind order. prepare_load sets their slot and backing tables
+  // before allocate or attach publishes any of them.
+  void describe_weight(int weight, size_t experts, size_t hot, size_t layer_max_stride, size_t payload,
+                       size_t scales, size_t gains);
+  void describe_layer(flyx_bmodel* model, int gate, int down, int resident, size_t experts,
+                      const std::array<const flyx_tensor_view*, 4>& views, int up,
+                      const flyx_tensor_view* up_view, const uint16_t* expert_prior, bool is_draft = false);
+  void prepare_load();
+  std::span<const int> load_order(int weight) const;
   // views: router, router bias, gate|up (or gate) and down; up >= 0: the layer's separately stored up (block.up) and
   // its view; expert_prior: optional model-supplied routing count prior [block.n_experts] (NULL = none);
   // is_draft: true when the MoE block belongs to a drafter (e.g. HC/MTP) rather than a target RUN visit.
@@ -127,7 +136,7 @@ public:
   // layer's scores, summed over a token's visits of the mapped layers (rows 1: its cold routes).  Entries written (0:
   // no mapped layer).
   int cold_routes(int rows, double* out, int n_out);
-  // Reads only (ABI 78, expert_cold_bytes): for n = 0 .. n_out - 1, byte-weighted cold host traffic per decoded token.
+  // Reads only (ABI 83, expert_cold_bytes): for n = 0 .. n_out - 1, byte-weighted cold host traffic per decoded token.
   // mode == FLYX_COLD_BYTES_IN_PLACE (0): in-place set_resident(n) page placement on the live model.
   // mode == FLYX_COLD_BYTES_FRESH_TARGET (1): dry-run fresh plain-target open at cap n (plan_mapped_open + price).
   // mode == FLYX_COLD_BYTES_FRESH_FULL (2): dry-run fresh full-descriptor open at cap n (plan_mapped_open + price).
@@ -224,6 +233,17 @@ private:
     bool host_reads = false;  // its host pages readable by the CPU (start_hybrid, promote)
     std::vector<MappedExpertPair::PromptPlane*> views;
   };
+  Plane& describe_plane(int weight, size_t bytes, size_t experts, size_t hot, size_t layer_max_stride);
+  struct Page {
+    double frequency;
+    size_t order;
+    Plane* plane;
+    size_t index;
+  };
+  // promote(Load)'s page exchanges (plan_load_page_swaps), which prepare_load makes in the tables before upload.
+  std::vector<MappedPageSwap> load_page_swaps() const;
+  bool read_profile();
+  bool preordered_load_ = false;
   // The layer (its histogram's key: gate|up or gate, and down) holds `weight`: one of those two or its separately
   // stored up.  Every page move and expert move of a layer takes all of its weights' planes.
   bool holds(std::pair<int, int> layer, int weight) const;
@@ -252,6 +272,7 @@ private:
     std::atomic<bool> gather[2] = {false, false};
     int top_k = 0, visits = 0;  // visits: the program's to the layer (a repeated layer counts each route of each)
     std::vector<int> target_top_ks;  // per-visit top_k across target RUN visits only (excludes draft-only MTP MoE)
+    bool target = false;  // a target visit described the layer (describe_layer; draft-only MTP MoE: false)
     // The layer's recent decode rows, rows with a host expert, and cold routes (halved as new ones come), for gather.
     double observed_rows = 0, observed_host_rows = 0, observed_cold_routes = 0;
     // Per-bank decode routed hits/slots and host-page bytes observed under the current placement (reset on moves).
@@ -299,7 +320,7 @@ private:
   bool moves_due();
   void move_refused(const PageMoveRefused& e);
   unsigned refused_moves_ = 0, moves_wait_ = 0;
-  void rank_experts(bool all);
+  void rank_experts(bool upload);
   // ColdPrompt's swaps: in each layer, the experts in slots whose pages are all on the device for higher scoring ones
   // in slots that are not, the swaps `rows` rows repay; the bytes swapped.
   size_t exchange_experts(double rows);
@@ -325,6 +346,7 @@ private:
   double read_ms_per_byte(const Histogram& h) const;
   std::array<DevicePieces, 3> prefill_backing_;
   std::deque<Plane> planes_;
+  ExpertRelocationStaging relocation_staging_;
   std::deque<MappedExpertPair> pairs_;
   StagingRing<3> prefill_ring_;  // drains before the views or their backing are released
   struct PrefillHold {
@@ -380,8 +402,8 @@ private:
   double move_rows_ = 0;
   // Measured on this machine: ms a host page byte takes decode to read in place (measure_reads) and a kernel to copy
   // (measure_copies), single-row gather fixed overhead and per-cold-route saving (measure_reads), a swapped expert
-  // byte (the swaps' copies, decaying) and a page pair (copies and remaps: every exchange's time over its pairs since
-  // the load, pair_time_ / pairs_timed_); 0 until measured.
+  // byte (the swaps' copies, decaying) and a page pair (copies and remaps averaged over exchanges,
+  // pair_time_ / pairs_timed_); 0 until measured.
   double read_ms_per_byte_ = 0, measured_host_bytes_ = 0, resident_visit_ms_ = 0, copy_ms_per_byte_ = 0,
          swap_ms_per_byte_ = 0, pair_ms_ = 0;
   double r1_gather_overhead_ = 0, r1_gather_save_per_cold_ = 0;

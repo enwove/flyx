@@ -101,7 +101,7 @@
 
 从 [GitHub Releases](https://github.com/enwove/flyx/releases) 下载对应平台包，只需 NVIDIA 驱动（≥ 580）：
 
-- **Windows**：下载单个 `flyx-0.2.3-windows-x86_64-cuda13.exe`，**双击即启动服务并打开浏览器面板**（若 8080 端口被占会自动顺延空闲端口）；也可在 PowerShell 中运行 `.\flyx-0.2.3-windows-x86_64-cuda13.exe serve`。
+- **Windows**：下载单个 `flyx-0.3.0-windows-x86_64-cuda13.exe`，**双击即启动服务并打开浏览器面板**（若 8080 端口被占会自动顺延空闲端口）；也可在 PowerShell 中运行 `.\flyx-0.3.0-windows-x86_64-cuda13.exe serve`。
 - **Linux / WSL2**：解压发布包后运行：
 
 ```sh

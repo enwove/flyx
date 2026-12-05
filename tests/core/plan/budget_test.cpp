@@ -1298,6 +1298,57 @@ int main() {
           "host-RAM-limited explicit --ctx reports CtxLimit::kHost and max context (" + std::to_string(named) + "): " +
               err);
   }
+  {  // A session that pins more than the process may still pin (flyx_seq_size::pinned_short; Windows' WDDM budget left
+     // beside the offloaded weights): no session of it can be made, whatever host memory is free (Qwen4-35B
+     // UD-Q5_K_XL under `flyx serve` defaults on an RTX 5070 Ti with 32 GB published 391K-1M tokens, every request
+     // then 500).  Here 64 GiB of host memory hold 262,144 positions, but every host byte is pinned and 3 GiB are
+     // left to pin: about 49,000 positions past the GPU's.
+    flyx_backend_api api_pin = fake();
+    api_pin.seq_size = [](flyx_bmodel* bm, const flyx_seq_layout* l, flyx_seq_size* out) {
+      seq_size(bm, l, out);
+      out->pinned_short = out->host > 3 * kGiB ? out->host - 3 * kGiB : 0;
+      return 0;
+    };
+    const plan::KvTiers tiers{-1, int64_t(64 * kGiB)};
+    ResourceLedger ledger;
+    plan::Budget b;
+    std::string err;
+    int longest = 262144;
+    const bool ok = plan::account(&api_pin, nullptr, false, false, &longest, 0, tiers, &ledger, &b, &err, true);
+    flyx_seq_size at{}, next{};
+    flyx_seq_layout more = b.layout;
+    more.max_ctx += 1024;
+    api_pin.seq_size(nullptr, &b.layout, &at);
+    api_pin.seq_size(nullptr, &more, &next);
+    const std::string why = plan::ctx_limit_note(b);
+    check(ok && longest < 262144 && longest > 65536 && b.layout.max_ctx == longest && at.pinned_short == 0 &&
+              next.pinned_short > 0 && b.ctx_limit == plan::CtxLimit::kHost && b.pinned_limited &&
+              why.find("the host memory the process may pin limits the context to " + std::to_string(longest)) !=
+                  std::string::npos &&
+              why.find("--kv-ram") == std::string::npos,
+          "--ctx max: the longest context whose session the process can pin (" + std::to_string(longest) + "): " +
+              why);
+    // Asked for, the whole context is refused naming the pinned budget and the context that pins.
+    ResourceLedger ledger2;
+    plan::Budget b2;
+    std::string err2;
+    int ctx = 262144;
+    const bool ok2 = plan::account(&api_pin, nullptr, false, false, &ctx, 0, tiers, &ledger2, &b2, &err2);
+    const size_t named_at = err2.find("Max supported context: ");
+    const int named = named_at == std::string::npos ? 0 : std::atoi(err2.c_str() + named_at + 23);
+    check(!ok2 && b2.ctx_limit == plan::CtxLimit::kHost && b2.pinned_limited && named == longest &&
+              err2.find("Not enough pinned host memory for 262144-token context") != std::string::npos &&
+              err2.find("--kv-ram") == std::string::npos,
+          "an explicit context past the pinned budget is refused naming it (" + std::to_string(named) + "): " + err2);
+    // A request's own placement (place_in_room, request plans) keeps the backend's word for the session it replaces,
+    // whose pins the backend counts as held: the pinned shortfall is not its refusal.
+    flyx_seq_layout placed{};
+    flyx_seq_size size{};
+    check(plan::place_in_room(&api_pin, nullptr, tiers, b, b.sessions_room, 64 * kGiB, &placed, &size, 131072,
+                              b.layout.strata_from, std::nullopt) &&
+              placed.max_ctx == 131072 && size.pinned_short > 0,
+          "a request plan's placement does not count the pinned shortfall");
+  }
   {  // the copy: 300,000 positions' copies take 4.6 GiB on the GPU, more than the 4.1 GiB left beside
      // the fixed state; with 4 in host memory the other 12 and two stagings take 4.0 GiB, with 3 4.3 GiB
     flyx_backend_api api_copy = fake();

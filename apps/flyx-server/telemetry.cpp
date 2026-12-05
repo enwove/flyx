@@ -21,6 +21,7 @@
 // per-request plan chooser's shadow record of the last request that ran alone: the plan that ran, its measurements,
 // every candidate's forecast, the path per owner and the epoch; null without one).
 #include <algorithm>
+#include <optional>
 
 #include "apps/common/chat_options.h"
 #include "apps/common/version.h"
@@ -28,8 +29,10 @@
 #include "apps/flyx-server/gpu_apps.h"
 #include "apps/flyx-server/server.h"
 #include "core/document/document.h"
+#include "core/interfaces/options.h"
 #include "core/os/os.h"
 #include "core/plan/budget.h"
+#include "core/plan/residency_fitter.h"
 
 namespace flyx::server {
 
@@ -255,6 +258,7 @@ ojson snapshot_json(const Server& s, int recent) {
                {"tool_calls", r.tool_calls},
                {"grammar_fixes", r.grammar_fixes}};
     if (!r.response_id.empty()) j["id"] = r.response_id;
+    if (r.images.images > 0) j["images"] = image_rows_json(r.images);
     if (!r.error.empty()) j["error"] = r.error;
     if (r.superseded) j["cancel_reason"] = "superseded";
     if (!r.session_key.empty()) {
@@ -311,6 +315,7 @@ ojson snapshot_json(const Server& s, int recent) {
                       {"prompt_tokens", tt.prompt_tokens}, {"reused_tokens", tt.reused_tokens},
                       {"output_tokens", tt.output_tokens}, {"tool_calls", tt.tool_calls},
                       {"grammar_fixes", tt.grammar_fixes},
+                      {"images", {{"count", tt.images}, {"capped", tt.images_capped}}},
                       {"session_keys", {{"requests", tt.keyed}, {"own", tt.keyed_own}, {"adopted", tt.keyed_adopted},
                                         {"other", tt.keyed_other}}},
                       {"documents", {{"read", docs.parsed}, {"cache_hits", docs.hits}, {"cached", docs.entries},
@@ -320,6 +325,68 @@ ojson snapshot_json(const Server& s, int recent) {
 }
 
 }  // namespace
+
+namespace {
+// The page-locked memory the next load may pin on the GPU `hint` names (Windows: what DXGI's non-local segment lends,
+// as the CUDA backend's pinned budget counts it, interfaces::pinned_left), with the served model's pins (of
+// `served_host`, what it holds in host memory) given back as a switch does (plan_offload's held_pinned).  UINT64_MAX
+// where no cap applies or none is read.
+uint64_t page_locked_room(const std::string& hint, uint64_t served_host) {
+  uint64_t budget = 0, usage = 0;
+  if (!page_locked_memory(hint, &budget, &usage)) return UINT64_MAX;
+  return interfaces::pinned_left(budget, usage - std::min(usage, served_host));
+}
+}  // namespace
+
+plan::FitRoom fit_room(const Server& s) {
+  plan::FitRoom room;
+  room.ple_hot_bytes = s.base.ple_hot_bytes;
+  const ModelHost::Served served = s.host->served();
+  TelemetrySnapshot t;
+  if (served.sched) {
+    flyx_device_stats d{};
+    bool device_ok = false;
+    served.sched->telemetry(&t, &d, &device_ok);
+  }
+  if (const std::optional<SwitchRelease> r = switch_release(t)) {
+    // Both rooms count the served model as gone, as a switch retires it before the next load opens: the ledger's
+    // budget for the GPU, host memory with what it holds there now given back, under the profile its load measured.
+    room.gpu = r->gpu_budget;
+    room.host = plan::host_room_after_switch(os::host_memory(), r->host_held, s.base.host_reserved, s.base.ram_reserve,
+                                             r->host_keep_profile);
+    room.pinned = page_locked_room(r->device, r->host_held);
+    return room;
+  }
+  // No model (none served, or a keep-alive unload released it): the host memory as a load reads it, its working set
+  // sampled as Engine's constructor does.
+  {
+    const os::HostMemory mem = os::host_memory();
+    plan::HostKeepProfile profile;
+    profile.exec_working_set = plan::sample_exec_working_set(mem);
+    room.host = plan::ResidencyFitter::ple_host_room(mem, s.base.host_reserved, s.base.ram_reserve, profile);
+  }
+  // No model: the device's free memory less the planner's reserve, from NVML alone as snapshot_json reads it.
+  uint64_t total = 0, used = 0;
+  bool used_known = false;
+  std::string hint;
+  if (s.device_probe.is_object()) {
+    const auto mem_total = s.device_probe.find("mem_total");
+    if (mem_total != s.device_probe.end() && mem_total->is_number_unsigned()) total = mem_total->get<uint64_t>();
+    const int64_t fresh = s.probe_mem_used.load(std::memory_order_relaxed);
+    if (fresh >= 0) used = uint64_t(fresh), used_known = true;
+    const auto name = s.device_probe.find("name");
+    if (name != s.device_probe.end() && name->is_string()) hint = name->get<std::string>();
+  }
+  room.pinned = page_locked_room(hint, 0);
+  flyx_device_stats d{};
+  if (nvml_device_stats(hint, &d) && d.mem_total) total = d.mem_total, used = d.mem_used, used_known = true;
+  if (!total || !used_known) return room;  // gpu 0: unknown
+  const uint64_t reserve =
+      plan::effective_device_reserve(total, os::gpu_memory_paged(), s.base.vram_reserve, s.device_reserve_floor);
+  const uint64_t taken = std::min(total, used + reserve);
+  room.gpu = total - taken;
+  return room;
+}
 
 void add_telemetry_routes(httplib::Server& http, Server* s) {
   http.Get("/v1/telemetry", [s](const httplib::Request& q, httplib::Response& r) {

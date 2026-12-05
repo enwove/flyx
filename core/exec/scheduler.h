@@ -149,7 +149,8 @@ class Scheduler {
   // request is invalid (400) or the queue is full (503).  Any thread.
   // arrived_at is the caller's monotonic receipt time in ms, or submit time when omitted.
   std::shared_ptr<Job> submit(Request in, std::string* err, int* status, double arrived_at = -1);
-  // Tokens of a request's prompt (Anthropic count_tokens; works while unloaded).
+  // Tokens of a request's prompt (Anthropic count_tokens; works while unloaded), each image at its token budget: an
+  // upper bound where the GPU's memory caps an image at encode (Engine::encode_image).
   int count_tokens(const Request& in, std::string* err);
   // Tokens of a piece of text, e.g. a reply's thinking (any thread).
   int count_text_tokens(const std::string& text) const { return static_cast<int>(tok_.encode(text).size()); }
@@ -223,6 +224,9 @@ class Scheduler {
   void cancel_all_locked(bool closing = false);  // mu_ held: marks all queued and running jobs cancelled and cancels running sessions
   bool load(std::string* err);  // scheduler thread (or the constructor)
   void publish_model();  // the loaded model, to the telemetry
+  // Its memory and sessions as they are now, to the telemetry (the host memory held with them: sessions grow it).
+  void publish_memory(std::vector<TelemetrySnapshot::Slot> sessions);
+  uint64_t host_held() const;  // TelemetrySnapshot::host_held: the offloaded weights and the sessions' host leases
   void unload();
 
   std::string model_;
@@ -238,6 +242,7 @@ class Scheduler {
   mutable std::shared_mutex engine_mu_;
   std::shared_ptr<Telemetry> telemetry_;
   double load_s_ = 0;   // the last load took
+  std::string unreserved_;  // ModelInfo::unreserved: the last load's
   std::atomic<int> ctx_{0};  // the loaded engine's context (eo_'s, or the longest that fit)
   // Before prefix_cache_: the snapshots outlive the prefix cache and the engine (a reload of the same model reads
   // them).

@@ -4,6 +4,7 @@
 #   core/modelfile/      the GGUF reader (the container); make_gguf.py writes the GGUF fixtures with the gguf package;
 #                        the .flyx reader on files that are wrong (write_flyx.h writes them)
 #   ops/dtype/           GGML block weights as float64 vs the gguf package's decoder
+#                        and float weights to Q4_K and IQ4_XS blocks (draft-only experts) read back through it
 #   ops/                 the float64 references' sums side by side: each output the bits of its sum alone; DV's
 #                        trees, selector table (ops/draft/) and canvas (ops/canvas/) vs the Python reference
 #   models/              a model's description from a GGUF file means the one from its .flyx file; DV's description
@@ -228,6 +229,7 @@ flyx_add_unit_test(parked_edit_test core/session/parked_edit_test.cpp)
 flyx_add_unit_test(request_test core/exec/request_test.cpp)
 flyx_add_unit_test(reply_text_test core/exec/reply_text_test.cpp)
 flyx_add_unit_test(chooser_test core/speculation/chooser_test.cpp)
+flyx_add_unit_test(lookup_memory_test core/speculation/lookup_memory_test.cpp)
 flyx_add_unit_test(calibrate_test core/speculation/calibrate_test.cpp)
 flyx_add_unit_test(round_costs_test core/speculation/round_costs_test.cpp)
 flyx_add_unit_test(thinking_budget_test core/exec/thinking_budget_test.cpp)
@@ -237,10 +239,13 @@ flyx_add_unit_test(joint_fit_test core/plan/joint_fit_test.cpp)
 flyx_add_unit_test(request_plan_test core/plan/request_plan_test.cpp)
 flyx_add_unit_test(pass_width_test core/plan/pass_width_test.cpp)
 flyx_add_unit_test(load_fit_test core/plan/load_fit_test.cpp)
+flyx_add_unit_test(file_fit_test core/plan/file_fit_test.cpp)
 flyx_add_unit_test(prefill_loan_test core/plan/prefill_loan_test.cpp)
 flyx_add_unit_test(golden_test e2e/golden_test.cpp)
 flyx_add_unit_test(gguf_test core/modelfile/gguf_test.cpp)
 flyx_add_unit_test(ggml_test ops/dtype/ggml_test.cpp)
+flyx_add_unit_test(quantize_test ops/dtype/quantize_test.cpp)
+add_test(NAME dtype_quantize COMMAND quantize_test)
 flyx_add_unit_test(qwen4exp_ops_test ops/ple/qwen4exp_test.cpp)
 add_test(NAME qwen4exp_ops COMMAND qwen4exp_ops_test)
 flyx_add_unit_test(direct_file_test core/os/direct_file_test.cpp)
@@ -325,6 +330,8 @@ add_executable(model_source_test apps/common/model_source_test.cpp ${CMAKE_SOURC
 target_link_libraries(model_source_test PRIVATE flyx_core)
 add_executable(known_drafters_test apps/common/known_drafters_test.cpp ${CMAKE_SOURCE_DIR}/apps/common/model_source.cpp)
 target_link_libraries(known_drafters_test PRIVATE flyx_core)
+add_executable(pick_tier_test apps/common/pick_tier_test.cpp ${CMAKE_SOURCE_DIR}/apps/common/model_source.cpp)
+target_link_libraries(pick_tier_test PRIVATE flyx_core)
 add_executable(drafter_speeds_test apps/flyx-server/drafter_speeds_test.cpp ${CMAKE_SOURCE_DIR}/apps/flyx-server/drafter_speeds.cpp)
 target_link_libraries(drafter_speeds_test PRIVATE flyx_core)
 add_executable(hub_search_test apps/flyx-server/hub_search_test.cpp ${CMAKE_SOURCE_DIR}/apps/flyx-server/hub_search.cpp)
@@ -340,6 +347,8 @@ add_executable(strata_profile_test backends/cuda/strata_profile_test.cpp
 target_include_directories(strata_profile_test PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include)
 add_executable(copy_calendar_test backends/cuda/copy_calendar_test.cpp)
 target_include_directories(copy_calendar_test PRIVATE ${CMAKE_SOURCE_DIR})
+flyx_add_unit_test(working_set_test backends/cuda/working_set_test.cpp Threads::Threads)
+target_sources(working_set_test PRIVATE ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/working_set.cpp)
 add_executable(gemm_q8_tma_probe_test backends/cuda/gemm_q8_tma_probe_test.cpp)
 target_include_directories(gemm_q8_tma_probe_test PRIVATE ${CMAKE_SOURCE_DIR})
 add_executable(host_link_test backends/cuda/host_link_test.cpp
@@ -384,6 +393,11 @@ flyx_add_unit_test(generation_test core/exec/generation_test.cpp flyx-test-host-
 add_dependencies(generation_test flyx-cpu_ref)
 flyx_add_unit_test(elastic_load_test core/exec/elastic_load_test.cpp flyx-test-host-kv)
 add_dependencies(elastic_load_test flyx-cpu_ref)
+# Its main runner is one function whose blocks MSVC gives each its own stack slots (about 870 KB, an Engine in
+# most): a load called from it overran Windows' 1 MB default stack (0xC00000FD), where Linux gives 8 MB; 8 MB here too.
+if(MSVC)
+  target_link_options(elastic_load_test PRIVATE /STACK:8388608)
+endif()
 flyx_add_unit_test(speed_copies_test core/exec/speed_copies_test.cpp flyx-test-host-kv)
 add_dependencies(speed_copies_test flyx-cpu_ref)
 flyx_add_unit_test(plans_test core/plan/plans_test.cpp)
@@ -464,12 +478,17 @@ flyx_add_py_test(server_ephemeral_port ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-ser
                  ARGS $<TARGET_FILE:flyx-cli> TIMEOUT 45)
 flyx_add_py_test(remembered_model ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/remembered_model.py
                  ARGS $<TARGET_FILE:flyx-cli> ${ASSETS}/tiny.flyx FIXTURES assets)
+flyx_add_py_test(server_load_options ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/load_options.py
+                 ARGS $<TARGET_FILE:flyx-cli> ${ASSETS}/tiny.flyx FIXTURES assets TIMEOUT 90)
 flyx_add_py_test(server_lan_access ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/lan_access.py
                  ARGS $<TARGET_FILE:flyx-cli> ${ASSETS}/tiny.flyx FIXTURES assets)
 flyx_add_py_test(lora_load ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/lora_load.py
                  ARGS $<TARGET_FILE:flyx-cli> ${ASSETS}/tiny_qwen3_gguf.gguf ${ASSETS}/peft_qwen3 FIXTURES gguf_assets
                  TIMEOUT 120)
 flyx_add_py_test(shard_load ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/shard_load.py
+                 ARGS $<TARGET_FILE:flyx-cli> ${qwen4exp_assets} FIXTURES qwen4exp_models
+                 TIMEOUT 120)
+flyx_add_py_test(server_image_usage ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/image_usage.py
                  ARGS $<TARGET_FILE:flyx-cli> ${qwen4exp_assets} FIXTURES qwen4exp_models
                  TIMEOUT 120)
 flyx_add_py_test(queued_request_ttft ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/queued_request_ttft.py
@@ -523,6 +542,8 @@ flyx_add_py_test(auto_dspark_fetch ${CMAKE_CURRENT_SOURCE_DIR}/apps/common/auto_
                  SKIP_RETURN_CODE 77 TIMEOUT 90)
 add_test(NAME known_drafters COMMAND known_drafters_test)
 set_tests_properties(known_drafters PROPERTIES ENVIRONMENT "HF_HUB_OFFLINE=1")  # no network
+# A repository's flyx-tiers.json choosing its .flyx tier for a card, a display on it or none, and the host's RAM.
+add_test(NAME pick_tier COMMAND pick_tier_test)
 add_test(NAME drafter_speeds COMMAND drafter_speeds_test)
 # GET /v1/hub/search's pages for a query: GGUF repositories and safetensors drafters paged together (a stand-in Hub).
 add_test(NAME hub_search COMMAND hub_search_test)
@@ -541,6 +562,7 @@ flyx_register_test(draft_ring draft_ring_test)
 flyx_register_test(window_ring window_ring_test)
 flyx_register_test(strata_profile strata_profile_test)
 flyx_register_test(copy_calendar copy_calendar_test)
+flyx_register_test(working_set working_set_test)
 flyx_register_test(gemm_q8_tma_probe gemm_q8_tma_probe_test)
 flyx_register_test(host_link host_link_test)
 add_test(NAME parked_edit COMMAND parked_edit_test ${ASSETS}/tiny.flyx)
@@ -552,6 +574,8 @@ add_test(NAME gpu_apps COMMAND gpu_apps_test)
 add_test(NAME http_util COMMAND http_util_test)
 # Which round next: the drafter's widths by acceptance, lookup rounds, the rest after a poor one (no model).
 add_test(NAME round_chooser COMMAND chooser_test)
+# A long prompt's lookup index that host memory refuses: no lookup rounds, nothing thrown to the scheduler (no model).
+add_test(NAME lookup_memory COMMAND lookup_memory_test)
 # Round costs timed at load at two contexts: what a device takes, not what another program's work made them (no model).
 add_test(NAME round_costs_plausible COMMAND calibrate_test)
 # Round costs learned from the rounds read, and the controller choosing by them at the context (no model).
@@ -574,6 +598,10 @@ add_test(NAME pass_width COMMAND pass_width_test)
 # The load's cost fit where cold experts run on the CPU path: the split and pass rows a request of the context runs
 # fastest on, a short request's decode and prompt kept within the bar (no model, no GPU).
 add_test(NAME load_fit COMMAND load_fit_test)
+# The model library's fit for a file not yet fetched: Qwen4-35B-A3B's real split files (its n-gram table found by its
+# file's header, kept in host memory or mapped from the disk; the weights past the GPU in host memory) on 16 GB cards
+# with 32 and 64 GB of RAM (no model, no GPU).
+add_test(NAME file_fit COMMAND file_fit_test)
 # Prefill loans: temporarily lending cold resident experts during prefill to widen passes, priced with separate lend
 # and return rates, workspace alloc/free overhead, host budget, and kJointTie (no model, no GPU).
 add_test(NAME prefill_loan COMMAND prefill_loan_test)
@@ -675,6 +703,7 @@ add_test(NAME scheduler_mixed_capacity COMMAND scheduler_test ${ASSETS}/tiny.fly
 add_test(NAME scheduler_session_budget COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref session-budget)
 add_test(NAME scheduler_prewarmed_history COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref history)
 add_test(NAME scheduler_device_failure COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref device-failure)
+add_test(NAME scheduler_seq_refused COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref seq-refused)
 # Raw prompts of different clients (the same text, or one extending another's) each run to their own end; a shared
 # conversation id replaces.
 flyx_register_test(scheduler_raw_clients scheduler_test ${ASSETS}/tiny.flyx cpu_ref raw-clients)
@@ -731,6 +760,8 @@ flyx_add_golden_test(golden_cpu_ref_llama_lora ARGS cpu_ref llama_lora)
 flyx_add_golden_test(golden_cpu_ref_gdn128 ARGS cpu_ref gdn128)
 # A DFlash2 drafter whose layers attend a sliding window (z-lab's 27B drafter's), shorter than its block here.
 flyx_add_golden_test(golden_cpu_ref_window ARGS cpu_ref window)
+# The same window with causal attention within the block (RadixArk's Qwen4-35B-A3B drafter's).
+flyx_add_golden_test(golden_cpu_ref_causal ARGS cpu_ref causal)
 # A DSpine drafter in place of DFlash2's (the whole battery: its rounds, oracle runs, rollback, sampling, ...), and one
 # whose layers attend a causal sliding window of 8 (the 27B's drafter's), shorter than its block.
 flyx_add_golden_test(golden_cpu_ref_dspine ARGS cpu_ref dspine)
@@ -755,7 +786,7 @@ set_tests_properties(tokenizer tokenizer_minicpm5 chat chat_qwen35 reply_grammar
                      scheduler_cpu_ref scheduler_queue scheduler_prewarmed_history scheduler_raw_clients
                      scheduler_interrupted_prewarm scheduler_session_budget scheduler_mixed_capacity
                      scheduler_reassigned_prewarm scheduler_repeated_prewarm scheduler_marked_system scheduler_session_keys
-                     scheduler_device_failure
+                     scheduler_device_failure scheduler_seq_refused
                      session_host_budget generation_edges elastic_load speed_copies capi
                      model_host
                      llama_models PROPERTIES FIXTURES_REQUIRED assets)
@@ -774,6 +805,20 @@ if(TARGET flyx-cuda)
   target_compile_definitions(cuda_loader_test PRIVATE FLYX_TEST_DEVICE_ALLOC)
   target_link_libraries(cuda_loader_test PRIVATE flyx_cuda_host flyx_core)
   flyx_register_test(cuda_loader cuda_loader_test)
+  # A session's host arena in registered pages (the driver's mapped allocation refused), read by kernels in place: every
+  # position and copy of the tiny model's session in host memory, the tokens of the driver's allocation.
+  flyx_register_test(cuda_host_arena_hosted cuda_loader_test host-arena-hosted ${ASSETS}/tiny.flyx)
+  set_tests_properties(cuda_host_arena_hosted PROPERTIES FIXTURES_REQUIRED assets)
+  # Draft-only experts' description (no device): the weights chosen, their views' sizes, their blocks.
+  add_executable(draft_experts_test backends/cuda/draft_experts_test.cpp)
+  target_link_libraries(draft_experts_test PRIVATE flyx_cuda_host flyx_core)
+  flyx_register_test(cuda_draft_experts draft_experts_test)
+  # vision_room against encode_vision's allocations on the tiny VLM, the device's free memory set (the same hooks).
+  add_executable(cuda_vision_room_test backends/cuda/vision_room_test.cpp ${CMAKE_SOURCE_DIR}/backends/cuda/backend.cpp)
+  target_compile_definitions(cuda_vision_room_test PRIVATE FLYX_TEST_DEVICE_ALLOC)
+  target_link_libraries(cuda_vision_room_test PRIVATE flyx_cuda_host flyx_core)
+  flyx_register_test(cuda_vision_room cuda_vision_room_test)
+  set_tests_properties(cuda_vision_room PROPERTIES SKIP_RETURN_CODE 77)
   flyx_register_test(cuda_stream_qwen4_bind cuda_loader_test stream-qwen4 ${qwen4exp_assets}/qwen4_27b.gguf)
   set_tests_properties(cuda_stream_qwen4_bind PROPERTIES FIXTURES_REQUIRED qwen4exp_models)
   flyx_register_test(cuda_cpu_profile_identity cuda_loader_test cpu-profile)
@@ -910,6 +955,8 @@ if(TARGET flyx-cuda)
   flyx_add_golden_test(golden_cuda_gdn128 ARGS cuda gdn128)
   flyx_add_golden_test(golden_cuda_gdn128_unfused ARGS cuda gdn128 ENV FLYX_BACKEND_OPTIONS=fusion=0)
   flyx_add_golden_test(golden_cuda_window ARGS cuda window)
+  flyx_add_golden_test(golden_cuda_causal ARGS cuda causal)
+  flyx_add_golden_test(golden_cuda_causal_unfused ARGS cuda causal ENV FLYX_BACKEND_OPTIONS=fusion=0)
   flyx_add_golden_test(golden_cuda_dspine ARGS cuda dspine)
   flyx_add_golden_test(golden_cuda_dspine_unfused ARGS cuda dspine ENV FLYX_BACKEND_OPTIONS=fusion=0)
   flyx_add_golden_test(golden_cuda_dspine_window ARGS cuda dspine_window)

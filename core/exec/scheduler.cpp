@@ -15,7 +15,7 @@ namespace {
 
 bool same_message(const ChatMessage& a, const ChatMessage& b) {
   if (a.role != b.role || a.content != b.content || a.reasoning != b.reasoning ||
-      a.tool_call_id != b.tool_call_id || a.parts.size() != b.parts.size() ||
+      a.reasoning_json != b.reasoning_json || a.tool_call_id != b.tool_call_id || a.parts.size() != b.parts.size() ||
       !std::equal(a.tool_calls.begin(), a.tool_calls.end(), b.tool_calls.begin(), b.tool_calls.end(),
                   [](const ToolCall& x, const ToolCall& y) {
                     return x.id == y.id && x.name == y.name && x.arguments == y.arguments;
@@ -229,6 +229,7 @@ bool Scheduler::load(std::string* err) {
   ctx_ = engine_->options().max_ctx;
   load_s_ = (os::now_ms() - t0) / 1000;
   last_active_ = os::now_ms();
+  unreserved_.clear();
   publish_model();  // the load's plan (its full-context sessions), before the reserved session's lease
   reserve_session();
   if (opt_.verbose || thread_.joinable())
@@ -275,6 +276,12 @@ bool gpu_part_of(const Engine& engine, const plan::SessionPlan& like, uint64_t r
 // - where part of it would be host memory (K/V past the GPU's part, copies kept there), only its GPU memory is held,
 //   in a session with every position on the GPU that no request runs in (PrefixCache::hold), given back as the first
 //   request asks for its session, which is then made in that memory.
+// The backend can refuse what the plan counted on: Windows' driver gives page-locked memory by the machine's free
+// memory, which another program's build held in run 1 of v0.3.0's re-release (the 6.52 GB of host memory a 1M
+// context's held session takes, refused while 7.17 GB were counted free).  The backend tries pages of its own at a fresh
+// address itself where the device reads them (flyx_seq::host_arena_alloc); one still refused leaves the load with no
+// session reserved, said plainly (a log line, ModelInfo::unreserved: the server's load lines and /v1/load notes), and
+// the first request makes its own, which tries again then.
 void Scheduler::reserve_session() {
   GenerateRequest unbounded;
   unbounded.prompt = {0};
@@ -286,11 +293,15 @@ void Scheduler::reserve_session() {
   std::string err;
   plan::SessionPlan part;
   const uint64_t room = engine_->ledger().budget() ? engine_->ledger().available() : UINT64_MAX;
-  const Session* s = on_gpu                                           ? prefix_cache_->reserve(wanted, &err)
+  const Session* s = on_gpu                                             ? prefix_cache_->reserve(wanted, &err)
                      : gpu_part_of(*engine_, wanted, room, &part, &err) ? prefix_cache_->hold(part, &err)
                                                                         : nullptr;
   if (!s) {
-    log::warn("flyx: no session reserved at load (%s): the first request makes its own", err.c_str());
+    unreserved_ = err;
+    log::warn("flyx: no session reserved at load (%s): the first request makes its own session, and is refused if "
+              "this memory is refused again then",
+              err.c_str());
+    publish_model();
     return;
   }
   if (on_gpu) {
@@ -304,7 +315,7 @@ void Scheduler::reserve_session() {
               gb(s->bytes().device).c_str(), gb(s->bytes().host).c_str(), os::now_ms() - t0, wanted.layout.max_ctx,
               gb(wanted.size.device).c_str(), gb(wanted.size.host).c_str());
   }
-  telemetry_->memory(engine_->ledger().used(), engine_->host_mapped_in_use(), session_slots(*prefix_cache_));
+  publish_memory(session_slots(*prefix_cache_));
 }
 
 void Scheduler::publish_model() {
@@ -329,8 +340,10 @@ void Scheduler::publish_model() {
   m.full_context_sessions = std::min(max_sessions_, engine_->sessions_that_fit());
   m.ledger_budget = engine_->ledger().budget();
   m.device_reserve = engine_->budget().device_reserve;
+  m.host_keep_profile = engine_->host_keep_profile();
   m.load_s = load_s_;
   m.load_adjustments = engine_->load_adjustments();
+  m.unreserved = unreserved_;
   m.ctx_limit = engine_->budget().ctx_limit;
   m.wanted_ctx = engine_->wanted_ctx();
   m.kv_gpu_tokens = std::max(0, std::min(engine_->budget().layout.device_positions, m.max_ctx));
@@ -339,7 +352,13 @@ void Scheduler::publish_model() {
   m.host_budget = engine_->host_budget();
   m.ctx_need_more = engine_->budget().ctx_need_more;
   m.held = engine_->budget().held;
-  telemetry_->loaded(m, engine_->ledger().used());
+  telemetry_->loaded(m, engine_->ledger().used(), host_held());
+}
+
+uint64_t Scheduler::host_held() const { return engine_->host_weight_bytes() + engine_->host_in_use(); }
+
+void Scheduler::publish_memory(std::vector<TelemetrySnapshot::Slot> sessions) {
+  telemetry_->memory(engine_->ledger().used(), engine_->host_mapped_in_use(), host_held(), std::move(sessions));
 }
 
 void Scheduler::unload() {
@@ -574,7 +593,7 @@ void Scheduler::loop() {
             idle > opt_.idle_unload_ms) {
           const uint64_t before = engine_->ledger().used();
           prefix_cache_->clear();
-          telemetry_->memory(engine_->ledger().used(), engine_->host_mapped_in_use(), {});
+          publish_memory({});
           log::info("flyx: idle for %d s: sessions freed (%s)", opt_.idle_unload_ms / 1000,
                     gb(before - engine_->ledger().used()).c_str());
         }
@@ -795,7 +814,7 @@ Scheduler::Start Scheduler::start(const std::shared_ptr<Job>& job, std::unique_p
   }
   Session* s = prefix_cache_->acquire(plan, gen.prompt, gen.media_spans, &choice, &err);
   if (!s) {
-    telemetry_->memory(engine_->ledger().used(), engine_->host_mapped_in_use(), session_slots(*prefix_cache_));
+    publish_memory(session_slots(*prefix_cache_));
     if (choice.busy || choice.pressure) {
       job->pending_ = std::make_unique<Job::Pending>(Job::Pending{std::move(r->prepared), plan});
       if (choice.pressure) {
@@ -835,7 +854,7 @@ Scheduler::Start Scheduler::start(const std::shared_ptr<Job>& job, std::unique_p
   const int id = r->telemetry_id = telemetry_->start(in.label, r->rec.session, r->rec.prompt_tokens, gen.max_new_tokens,
                                                     in.response_id);
   // The session taken holds its device memory from now: monitors count it as flyx's, not another program's.
-  telemetry_->memory(engine_->ledger().used(), engine_->host_mapped_in_use(), session_slots(*prefix_cache_));
+  publish_memory(session_slots(*prefix_cache_));
   gen.on_prefill = [this, id, job, first = true](int done, int total) mutable {
     if (first) {
       job->prompt_ready(total, done);  // the first progress update counts the tokens the session reused
@@ -930,7 +949,7 @@ void Scheduler::finish(Running& r) {
   if (r.gen->failed()) {
     log::error("flyx: %s failed: %s", in.label.c_str(), r.gen->error().c_str());
     failed(r, r.gen->error());
-    telemetry_->memory(engine_->ledger().used(), engine_->host_mapped_in_use(), session_slots(*prefix_cache_));
+    publish_memory(session_slots(*prefix_cache_));
     return;
   }
   const GenerateResult& res = r.gen->result();
@@ -971,6 +990,7 @@ void Scheduler::finish(Running& r) {
   rec.accepted_drafts = u.accepted_drafts;
   rec.tool_calls = tool_calls;
   rec.grammar_fixes = res.grammar_fixes;
+  rec.images = r.prepared.images;
   rec.superseded = u.finish_reason == FLYX_FINISH_CANCEL && r.job->superseded_.load();
   rec.plan_epoch = res.plan.epoch;
   rec.plan_experts = res.plan.experts;
@@ -980,10 +1000,11 @@ void Scheduler::finish(Running& r) {
   rec.plan_note = res.plan_note;
   telemetry_->finish(r.telemetry_id, rec);
   if (opt_.on_finished) opt_.on_finished(rec);
-  telemetry_->memory(engine_->ledger().used(), engine_->host_mapped_in_use(), session_slots(*prefix_cache_));
+  publish_memory(session_slots(*prefix_cache_));
   JobEvent done{};
   done.kind = JobEvent::kDone;
   done.result = res;
+  done.result.images = rec.images;
   done.tool_calls = tool_calls;
   done.queue_ms = rec.queue_ms;
   done.tokens_per_round = rec.tokens_per_round;

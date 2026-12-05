@@ -4,7 +4,9 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -246,7 +248,8 @@ void direct_straddling_and_async(const std::filesystem::path& path, const std::f
   std::string err;
   if (!direct_src.mapping.open(path.string(), &err)) throw std::runtime_error(err);
 #ifdef _WIN32
-  check(direct_src.mapping.direct_active(), "PackedRows direct test runs on real Windows NTFS unbuffered path");
+  // Through the file cache: NTFS serializes unbuffered reads of a mapped file (MappedFile::read_direct).
+  check(!direct_src.mapping.direct_active(), "PackedRows reads a mapped Windows file through the file cache");
 #endif
 
   flyx_tensor_view direct_table{};
@@ -454,6 +457,194 @@ void pending_batch_teardown(const std::filesystem::path& path) {
   check(out == content, "PackedRows destruction drains in-flight AsyncBatch cleanly before workers exit");
 }
 
+
+// A batch's misses are read all at once where the options let the pool grow to its pages (io_depth).  The gate holds
+// each read until every reader of the pool is reading or no page of the batch is left to start, and counts the reads
+// that start only after another has finished (`late`: a page that waited for a reader to free).  Every check below
+// counts; none times.  With io_depth the twelve pages are read together and none is late; with the four readers alone
+// four are read together and the other eight are late.
+void all_misses_in_flight(const std::filesystem::path& path) {
+  constexpr size_t kStride = 4096;
+  constexpr int kRows = 12;
+  std::vector<uint8_t> content(size_t(kRows) * kStride);
+  for (size_t i = 0; i < content.size(); ++i) content[i] = static_cast<uint8_t>((i * 31 + 7) & 0xFFu);
+  {
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    f.write(reinterpret_cast<const char*>(content.data()), std::streamsize(content.size()));
+  }
+  struct Gate {
+    flyx::os::MappedFile mapping;
+    std::mutex mu;
+    std::condition_variable cv;
+    const PackedRows* store = nullptr;  // whose readers a held read waits for
+    bool hold = false;
+    int pages = 0, started = 0, finished = 0, reading = 0, most = 0, late = 0;
+    void expect(const PackedRows& s, int batch_pages) {
+      std::lock_guard<std::mutex> lk(mu);
+      store = &s;
+      hold = true;
+      pages = batch_pages;
+      started = finished = reading = most = late = 0;
+    }
+    void let_through() {
+      std::lock_guard<std::mutex> lk(mu);
+      hold = false;
+    }
+    // A free reader takes the batch's next page, so a held read ends once every reader is reading or every page has
+    // started: no read waits on a clock.
+    static int read(const void* ctx, uint64_t at, void* dst, size_t n) {
+      auto& g = *const_cast<Gate*>(static_cast<const Gate*>(ctx));
+      {
+        std::unique_lock<std::mutex> lk(g.mu);
+        if (g.finished > 0) ++g.late;
+        ++g.started;
+        g.most = std::max(g.most, ++g.reading);
+        g.cv.notify_all();
+        g.cv.wait(lk, [&] {
+          return !g.hold || g.started >= g.pages || uint64_t(g.reading) >= g.store->stats().readers;
+        });
+      }
+      const bool ok = g.mapping.read_direct(at, dst, n);
+      std::lock_guard<std::mutex> lk(g.mu);
+      --g.reading;
+      ++g.finished;
+      return ok ? 0 : -1;
+    }
+  } gate;
+  std::string err;
+  if (!gate.mapping.open(path.string(), &err)) throw std::runtime_error(err);
+  flyx_tensor_view table{};
+  table.file = &gate;
+  table.read_at = Gate::read;
+  table.ndim = 2;
+  table.shape[0] = kRows;
+  table.shape[1] = kStride;
+  table.dtype = FLYX_DT_U8;
+  table.nbytes = content.size();
+  std::vector<int32_t> ids(kRows);
+  std::iota(ids.begin(), ids.end(), 0);
+  // A hang guard, not a bound: a passing run never waits on this clock.  A reader that never took a queued page would
+  // hold the gather for good, with nothing to join, so the test ends there.
+  const auto gather = [](PackedRows& s, const int32_t* rows, size_t n, uint8_t* dst, const std::string& what) {
+    auto read = std::async(std::launch::async, [&] { s.gather(rows, n, dst); });
+    if (read.wait_for(std::chrono::seconds(120)) != std::future_status::ready) {
+      check(false, what + " (the gather had not returned after 120 s)");
+      std::fflush(nullptr);
+      std::_Exit(1);
+    }
+    read.get();
+  };
+
+  PackedRows::Options opts;
+  opts.io_depth = kRows;
+  PackedRows store(table, FLYX_PLE_DISK, 0, 0, opts);
+  gate.expect(store, kRows);
+  std::vector<uint8_t> out(content.size(), 0);
+  gather(store, ids.data(), ids.size(), out.data(), "a batch read all at once returns");
+  check(out == content, "a batch read all at once gives its rows");
+  check(gate.most == kRows, "every page of a batch is read at once where io_depth allows");
+  check(gate.late == 0, "a batch read all at once waits for no reader to free: " + std::to_string(gate.late) + " late");
+  const auto st = store.stats();
+  check(st.pages_read == uint64_t(kRows) && st.in_flight_most == uint64_t(kRows) && st.readers == uint64_t(kRows),
+        "the stats count the pages, the reads in flight and the readers");
+  check(st.read_ns > 0 && st.waits == 1 && st.wait_ns > 0, "the stats time the reads and the gather's wait");
+  check(store.storage_bytes() == size_t(kRows) * PackedRows::kPageSize, "each reader holds one page");
+  // The pool grown for that batch stays; a later batch of two pages wakes two of its readers, not all twelve (a
+  // spurious wake or two aside).  The readers settle into their wait first, so that waking them all would show; a
+  // reader that has not settled yet takes a page without a wake, which only lowers the count.
+  gate.let_through();
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  const uint64_t woken = store.stats().wakeups;
+  std::vector<uint8_t> two(2 * kStride, 0);
+  gather(store, ids.data() + 3, 2, two.data(), "a two-page batch returns");
+  const uint64_t woke = store.stats().wakeups - woken;
+  check(std::equal(two.begin(), two.end(), content.begin() + 3 * kStride), "a two-page batch gives its rows");
+  check(woke <= 4, "a two-page batch wakes about two readers of twelve: " + std::to_string(woke));
+
+  PackedRows four(table, FLYX_PLE_DISK, 0, 0);  // io_depth 0: the four readers only
+  gate.expect(four, kRows);
+  gather(four, ids.data(), ids.size(), out.data(), "a batch read by four readers returns");
+  check(out == content && gate.most == 4 && four.stats().readers == 4, "without io_depth four reads are in flight");
+  check(gate.late == kRows - 4, "with four readers the other eight pages wait for a reader to free: " +
+                                    std::to_string(gate.late) + " late");
+}
+
+// A reader the pool cannot start (its page or its thread cannot be had) fails no batch and leaves none behind: where
+// none starts the caller's thread reads the pages (a reader that had exited would leave the batch waiting for ever),
+// where growth stops the readers there are read them (the batch was queued before the growth that threw, against a
+// buffer the caller no longer waited for), and the host memory counted at load covers every reader the pool may grow
+// to (bind.cpp counts storage_bytes() once).
+void readers_that_cannot_start(const std::filesystem::path& path) {
+  constexpr size_t kStride = 4096;
+  constexpr int kRows = 12;
+  std::vector<uint8_t> content(size_t(kRows) * kStride);
+  for (size_t i = 0; i < content.size(); ++i) content[i] = static_cast<uint8_t>((i * 29 + 5) & 0xFFu);
+  {
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    f.write(reinterpret_cast<const char*>(content.data()), std::streamsize(content.size()));
+  }
+  Source src;
+  std::string err;
+  if (!src.mapping.open(path.string(), &err)) throw std::runtime_error(err);
+  flyx_tensor_view table{};
+  table.file = &src;
+  table.read_at = Source::read;
+  table.ndim = 2;
+  table.shape[0] = kRows;
+  table.shape[1] = kStride;
+  table.dtype = FLYX_DT_U8;
+  table.nbytes = content.size();
+  std::vector<int32_t> ids(kRows);
+  std::iota(ids.begin(), ids.end(), 0);
+
+  {
+    PackedRows::Options opts;
+    opts.io_threads = opts.io_depth = 1;
+    PackedRows::fail_reader_starts_for_test(1);
+    PackedRows store(table, FLYX_PLE_DISK, 0, 0, opts);
+    std::vector<uint8_t> out(content.size(), 0);
+    auto read = std::async(std::launch::async, [&] { store.gather(ids.data(), 1, out.data()); });
+    if (read.wait_for(std::chrono::seconds(20)) != std::future_status::ready) {
+      check(false, "a store whose only reader could not start still reads a miss (it waited 20 s)");
+      std::fflush(nullptr);
+      std::_Exit(1);  // the gather waits on a batch no reader will take: nothing to join
+    }
+    read.get();
+    PackedRows::fail_reader_starts_for_test(0);
+    check(std::equal(out.begin(), out.begin() + kStride, content.begin()),
+          "a store whose only reader could not start reads its miss on the caller's thread");
+  }
+  {
+    PackedRows::Options opts;
+    opts.io_threads = 1;
+    opts.io_depth = kRows;
+    PackedRows store(table, FLYX_PLE_DISK, 0, 0, opts);
+    std::vector<uint8_t> out(content.size(), 0);
+    PackedRows::fail_reader_starts_for_test(1);
+    bool threw = false;
+    PackedRows::AsyncBatch batch;
+    try {
+      batch = store.issue(ids.data(), ids.size(), out.data());
+    } catch (const std::exception&) {
+      threw = true;
+    }
+    PackedRows::fail_reader_starts_for_test(0);
+    check(!threw, "a reader the pool cannot grow by fails no batch");
+    if (!threw) store.collect(batch);
+    check(!threw && out == content && store.stats().readers == 1, "the reader there is reads the batch whole");
+  }
+  {
+    PackedRows::Options opts;
+    opts.io_depth = kRows;
+    PackedRows store(table, FLYX_PLE_DISK, 0, 0, opts);
+    const size_t at_load = store.storage_bytes();
+    std::vector<uint8_t> out(content.size(), 0);
+    store.gather(ids.data(), ids.size(), out.data());
+    check(out == content && store.stats().readers == uint64_t(kRows), "a batch grows the pool to its pages");
+    check(at_load >= store.stats().readers * PackedRows::kPageSize && at_load == store.storage_bytes(),
+          "the host memory counted at load covers the readers' pages the pool grows to: " + std::to_string(at_load));
+  }
+}
 }  // namespace
 
 int main() {
@@ -467,6 +658,8 @@ int main() {
   direct_straddling_and_async(file, big_file);
   keepalive_and_teardown(file);
   pending_batch_teardown(file);
+  all_misses_in_flight(file);
+  readers_that_cannot_start(file);
   std::filesystem::remove(file);
   std::filesystem::remove(big_file);
   return flyx::test::finish("packed_rows");

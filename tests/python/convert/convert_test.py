@@ -526,8 +526,19 @@ def draft_taps():
     zlab = dict(drafter, num_target_layers=64,
                 dflash_config={"block_size": 8, "mask_token_id": 3, "target_layer_ids": [5, 19, 33, 47, 61]})
     d = canonical_draft_config(zlab, None)
-    check(d["taps"] == [6, 20, 34, 48, 62] and "softcap" not in d and "softcap_mode" not in d,
-          "target_layer_ids below num_target_layers: the state after each layer, no soft cap")
+    check(d["taps"] == [6, 20, 34, 48, 62] and "softcap" not in d and "softcap_mode" not in d
+          and d["causal"] is False, "target_layer_ids below num_target_layers: the state after each layer, no soft "
+          "cap, the block attending both ways")
+    # RadixArk's for Qwen4-35B-A3B: causal sliding layers (is_causal true; without the key, sliding layers are causal,
+    # as z-lab's code has it).
+    sliding = {"layer_types": ["sliding_attention"] * 2, "sliding_window": 2048}
+    radix = dict(zlab, **sliding, is_causal=True)
+    d = canonical_draft_config(radix, None)
+    check(d["causal"] is True and d["window"] == 2048, "is_causal true: a causal block with its window")
+    d = canonical_draft_config({k: v for k, v in radix.items() if k != "is_causal"}, None)
+    check(d["causal"] is True, "no is_causal, sliding layers: causal")
+    check(canonical_draft_config(dict(radix, is_causal=False), None)["causal"] is False,
+          "is_causal false, sliding layers: both ways")
     # Inco's for Inkling-2-Mini: four of 48 visits' hidden states, the last the final norm's output.
     inco = dict(drafter, num_target_layers=48,
                 dflash_config={"block_size": 8, "mask_token_id": 3, "target_layer_ids": [5, 23, 41, 48],

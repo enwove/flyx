@@ -31,7 +31,8 @@ class LookupDrafter {
   // The sequence was cut back to n tokens: entries past it would hide earlier
   // occurrences of their n-grams, so the index starts over (on the next sync).
   void cut(size_t n);
-  // Index the sequence up to (not including) its last token, after it grew.
+  // Index the sequence up to (not including) its last token, after it grew.  Where host memory refuses the index,
+  // the sequence drafts no lookup rounds until reset() (propose() finds nothing).
   void sync(const std::vector<int32_t>& seq);
   // The draft after the sequence's end, `max` tokens (a repeat goes on as one); returns the
   // length of the matched n-gram (0: no earlier occurrence, *out empty).
@@ -55,6 +56,7 @@ class LookupDrafter {
   size_t count_ = 0;         // live entries in the current generation
   uint32_t gen_ = 1;         // slots with slot.gen == gen_ are occupied
   size_t indexed_ = 0;       // n-grams ending at positions < indexed_ are in slots_
+  bool refused_ = false;     // host memory refused the index: no lookup until reset()
   // kLocalN-grams: the latest end position (in slots_, key of length kLocalN) and, per end position, the one before
   // with the same tokens (-1: none), so every occurrence is reachable from the latest.
   std::vector<int32_t> prev_local_;

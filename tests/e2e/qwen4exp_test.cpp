@@ -376,6 +376,35 @@ void load_or_throw(Engine& eng, const std::string& path, const EngineOptions& op
   if (!eng.load(path, opt, &err)) throw std::runtime_error(ctx + ": " + err);
 }
 
+// The tapped drafter's (DFlash2's block, DSpine, EAGLE-4) taps of the layers before the last read the next layer's
+// block input, as SGLang's Qwen4 capture trains them (RadixArk's DFlash2): a plain copy right after a layer's
+// attention-side read (its MIX) and before its mixer, never the streams' mean.  Returns the taps that do.
+int block_input_taps(const interfaces::Model& m, std::string* bad) {
+  const flyx_model_desc& d = m.desc();
+  const std::vector<flyx_node> prog = m.prefill_program();
+  const auto run_of = [&](size_t j, int kind) {
+    return j < prog.size() && prog[j].kind == FLYX_NODE_RUN && d.blocks[prog[j].block].kind == kind;
+  };
+  int taps = 0;
+  for (size_t i = 0; i < prog.size(); ++i) {
+    const flyx_node& n = prog[i];
+    if (n.kind != FLYX_NODE_TAP || n.arg1 == FLYX_TAP_NORMED) continue;
+    const int kind = d.blocks[n.block].kind;
+    if (kind != FLYX_BLOCK_DFLASH2 && kind != FLYX_BLOCK_DSPINE && kind != FLYX_BLOCK_EAGLE4) continue;
+    size_t first = i, last = i;  // the taps beside it
+    while (first > 0 && prog[first - 1].kind == FLYX_NODE_TAP) --first;
+    while (last + 1 < prog.size() && prog[last + 1].kind == FLYX_NODE_TAP) ++last;
+    const bool after_read = first > 0 && run_of(first - 1, FLYX_BLOCK_HC) &&
+                            d.blocks[prog[first - 1].block].hc.phase == FLYX_HC_MIX;
+    const bool before_mixer = run_of(last + 1, FLYX_BLOCK_ATTN) || run_of(last + 1, FLYX_BLOCK_GDN);
+    if (n.arg1 != 0 || !after_read || !before_mixer)
+      *bad += " node " + std::to_string(i) + " (flag " + std::to_string(n.arg1) + ")";
+    else
+      ++taps;
+  }
+  return taps;
+}
+
 void test_drafters(const std::string& dir, const std::string& backend, bool fused) {
   const auto golden = nlohmann::json::parse(std::ifstream(dir + "/qwen4exp_parent.json"));
   const auto prompt = golden.at("prompt").get<std::vector<int32_t>>();
@@ -442,6 +471,13 @@ void test_drafters(const std::string& dir, const std::string& backend, bool fuse
       load_or_throw(eng, path, opt, tag + "/" + dc.name + " load");
       if (dc.drafter == "all" || dc.drafter.empty())
         check(eng.model().drafters() == 2, tag + "/" + dc.name + " loaded 2 drafters");
+      if (dc.drafter == "dflash2" || dc.drafter == "dspine" || dc.drafter == "eagle4" || dc.name == "dspark_hf") {
+        std::string bad;
+        const int taps = block_input_taps(eng.model(), &bad);
+        check(taps > 0 && bad.empty(), tag + "/" + dc.name + ": " + std::to_string(taps) +
+                                           " taps read the next layer's block input" +
+                                           (bad.empty() ? "" : ", not at" + bad));
+      }
 
       // Gate 4: greedy and fixed-seed sampled parity.
       const auto got_greedy = fresh_generate(eng, make_text_req(prompt, 12, false));
@@ -504,6 +540,75 @@ void test_drafters(const std::string& dir, const std::string& backend, bool fuse
               "mtp_full PLE tier " + std::to_string(tier) + " greedy == plain");
       }
 
+      // An adaptive MTP round beside a PLE table off the GPU verifies the checkpoint its policy rates best.  Where the
+      // table is a store (disk, hybrid), host calls gather its rows, and no conditional graph body may hold one: the
+      // round runs flat at the checkpoint the policy picks before any draft.  Before, such a round drafted and verified
+      // the widest checkpoint every time (Qwen4-35B-A3B UD-IQ4_XS on an RTX 5070 Ti 16 GB under Windows, its table a
+      // store: 16 rows a round for 2.2 tokens, 45 tok/s against plain's 124).  A policy whose lambda prices every draft
+      // past the first checkpoint above what it can give stops there; one at 0, at the last.  Either way the tokens
+      // are plain decoding's.
+      if (backend == "cuda") {
+        const auto want48 = fresh_generate(plain, make_text_req(prompt, 48, false));
+        require(want48.size() == 48, "plain 48-token reference");
+        for (int tier : {FLYX_PLE_HOST, FLYX_PLE_DISK, FLYX_PLE_HYBRID}) {
+          auto opt = base_opts(backend, fused);
+          opt.drafter = "mtp";
+          opt.drafter_files = {dir + "/qwen4exp_mtp_full.gguf"};
+          opt.ple_placement = tier;
+          opt.ple_hot_bytes = 1024;
+          opt.lookup = false;
+          opt.lookup_given = true;
+          opt.adaptive = true;
+          opt.adaptive_given = true;
+          Engine eng;
+          const std::string what = "mtp adaptive beside PLE tier " + std::to_string(tier);
+          load_or_throw(eng, model_path, opt, what);
+          flyx_plan* ap = eng.adaptive_plan(0);
+          require(ap && eng.adaptive_checkpoints().size() == 1 && eng.adaptive_checkpoints()[0].size() >= 2,
+                  what + ": an adaptive plan");
+          const std::vector<int> cps = eng.adaptive_checkpoints()[0];
+          const auto* api = eng.api();
+          for (const bool first : {true, false}) {
+            flyx_stop_policy pol{};
+            pol.enabled = 1;
+            pol.n_buckets = int(cps.size());
+            for (size_t b = 0; b < cps.size(); ++b) {
+              pol.widths[b] = cps[b];
+              pol.costs[b] = 1.f + float(b);
+            }
+            for (float& p : pol.p_pos) p = 0.9f;
+            pol.lambda = first ? 1e6f : 0.f;
+            Session s(&eng);
+            std::string serr;
+            require(s.init(&serr), serr);
+            flyx_gen_params g{};
+            g.temperature = 0.f;
+            g.top_p = 1.f;
+            require(api->prefill(eng.prefill_plan(), s.seq(), prompt.data(), int32_t(prompt.size()), &g) == 0,
+                    api->last_error());
+            flyx_round_result r{};
+            require(api->read(s.seq(), &r) == 0, api->last_error());
+            std::vector<int32_t> tokens(r.tokens, r.tokens + r.n_tokens);
+            g.stop_policy = &pol;
+            bool widths_ok = true;
+            for (int k = 0; k < 3; ++k) {
+              require(api->launch(ap, s.seq(), &g) == 0, api->last_error());
+              require(api->read(s.seq(), &r) == 0, api->last_error());
+              widths_ok = widths_ok && r.n_drafts == (first ? cps.front() : cps.back());
+              tokens.insert(tokens.end(), r.tokens, r.tokens + r.n_tokens);
+            }
+            const std::string how = what + (first ? " stopped at its first checkpoint" : " run to its last");
+            check(widths_ok, how + ": the drafts each round verified");
+            const size_t n = std::min(tokens.size(), want48.size());
+            check(n > 3 && std::equal(tokens.begin(), tokens.begin() + long(n), want48.begin()),
+                  how + ": tokens == plain (Gate 4)");
+          }
+          check(fresh_generate(eng, make_text_req(prompt, 12, false)) == want_greedy &&
+                    fresh_generate(eng, make_text_req(prompt, 12, true)) == want_sampled,
+                what + ": greedy and sampled == plain (Gate 4)");
+        }
+      }
+
       // M2(c): choose_drafters excludes MTP when llama.cpp DSpark GGUF is selected (single FLYX_STATE_RING).
       for (const std::string& mtp_name : {"qwen4exp_mtp_full.gguf", "qwen4exp_mtp_shared.gguf"}) {
         auto opt = base_opts(backend, fused);
@@ -517,6 +622,25 @@ void test_drafters(const std::string& dir, const std::string& backend, bool fuse
               "dspark_gguf ring-excl (" + mtp_name + ") greedy == plain (Gate 4)");
         check(fresh_generate(eng, make_text_req(prompt, 12, true)) == want_sampled,
               "dspark_gguf ring-excl (" + mtp_name + ") sampled == plain (Gate 4)");
+      }
+      // EAGLE-4 and the DSpark GGUF both given: each keeps a sequence's one hidden ring, so a load drafts with the one
+      // the caller names, and without a name (auto, all) it says to name one instead of asking for two rings.
+      for (const std::string& mode : {"", "all", "eagle4", "dspark"}) {
+        auto opt = base_opts(backend, fused);
+        opt.drafter = mode;
+        opt.drafter_files = {dir + "/qwen4exp_eagle4_hf", dir + "/qwen4exp_dspark.gguf"};
+        Engine eng;
+        std::string err;
+        const bool loaded = eng.load(model_path, opt, &err);
+        const std::string what = "EAGLE-4 beside the DSpark GGUF, drafter '" + mode + "'";
+        if (mode.empty() || mode == "all") {
+          check(!loaded && err.find("name one drafter") != std::string::npos, what + ": refused, naming both: " + err);
+          continue;
+        }
+        check(loaded && eng.model().drafters() == 1 && std::string(eng.drafter()) == mode,
+              what + ": loads and drafts with it (" + err + ")");
+        if (loaded)
+          check(fresh_generate(eng, make_text_req(prompt, 12, false)) == want_greedy, what + ": greedy == plain");
       }
 
       // H1 + M2(a): direct HC-MTP draft-level checks (width prefix consistency, segmented adaptive vs unsegmented on
@@ -694,6 +818,143 @@ void test_drafters(const std::string& dir, const std::string& backend, bool fuse
       }
     }
   }
+}
+
+// A backend whose vision encoder holds `room` patches (vision_room) and refuses, for memory, an encode of more than
+// `refuse_above`, around cpu_ref's encoder.
+struct VisionRoomMock {
+  const flyx_backend_api* cpu = nullptr;
+  int32_t room = INT32_MAX, refuse_above = INT32_MAX;
+  int encodes = 0, refused = 0;
+};
+VisionRoomMock g_vroom;
+flyx_backend_api g_vroom_api;
+void (*g_vroom_refuse_hook)() = nullptr;  // run at each refusal: memory taken meanwhile
+
+int vroom_room(flyx_plan*, int32_t* out_patches) {
+  *out_patches = g_vroom.room;
+  return 0;
+}
+
+int vroom_encode(flyx_plan* p, const flyx_vision_input* in, float* out, int32_t cap_rows, int32_t* out_rows) {
+  ++g_vroom.encodes;
+  if (in->n_patches > g_vroom.refuse_above) {
+    ++g_vroom.refused;
+    if (g_vroom_refuse_hook) g_vroom_refuse_hook();
+    return FLYX_ERR_OOM;
+  }
+  return g_vroom.cpu->encode_vision(p, in, out, cap_rows, out_rows);
+}
+
+const flyx_backend_api* vroom_entry() { return &g_vroom_api; }
+
+// An image takes no more patches than the encoder holds (vision_room), nor than an encode refused for memory leaves:
+// it is encoded at fewer tokens, exactly as at a budget of those tokens, and the request is not refused.
+void test_vision_room(const std::string& dir) {
+  const std::string model_path = dir + "/qwen4exp_parent.gguf";
+  auto opt = base_opts("cpu_ref", true);
+  opt.mmproj_file = dir + "/qwen4exp_mmproj.gguf";
+  Engine ref;
+  load_or_throw(ref, model_path, opt, "vision room reference load");
+  g_vroom.cpu = ref.api();
+  g_vroom_api = *g_vroom.cpu;
+  g_vroom_api.name = "test-vision-room";
+  g_vroom_api.vision_room = vroom_room;
+  g_vroom_api.encode_vision = vroom_encode;
+  register_builtin_backend("test-vision-room", vroom_entry);
+  auto room_opt = opt;
+  room_opt.backend = "test-vision-room";
+  Engine roomy;
+  load_or_throw(roomy, model_path, room_opt, "vision room mock load");
+
+  using Cached = std::shared_ptr<const vision::CachedVision>;
+  auto encode = [](Engine& e, const interfaces::ImageInput& img, int budget) {
+    Cached cv;
+    std::string err;
+    require(e.encode_image(img, budget, &cv, &err), "encode_image: " + err);
+    return cv;
+  };
+  auto patches = [](const Cached& cv) {
+    int64_t n = 0;
+    for (size_t g = 0; g + 2 < cv->grid_thw.size(); g += 3)
+      n += int64_t(cv->grid_thw[g]) * cv->grid_thw[g + 1] * cv->grid_thw[g + 2];
+    return n;
+  };
+  auto same = [](const Cached& a, const Cached& b) {
+    return a->n_embeds == b->n_embeds && a->tokens == b->tokens && a->grid_thw == b->grid_thw &&
+           a->embeds.size() == b->embeds.size() &&
+           std::memcmp(a->embeds.data(), b->embeds.data(), a->embeds.size() * sizeof(float)) == 0;
+  };
+  const int budget = 64;
+  const auto img_full = make_test_ppm(256, 256, 3);
+  const Cached full = encode(ref, *img_full, budget);
+  const int64_t full_patches = patches(full);
+  require(full->n_embeds > 16 && full_patches > full->n_embeds, "a 256x256 image takes more than 16 tokens");
+
+  // Room for all its patches: as without a bound.
+  g_vroom = {g_vroom.cpu, int32_t(full_patches), INT32_MAX, 0, 0};
+  check(same(encode(roomy, *img_full, budget), full) && g_vroom.encodes == 1,
+        "an image within the encoder's room is encoded as asked");
+
+  // Room for a third: fewer tokens, the same as asking for them.
+  const auto img_room = make_test_ppm(256, 256, 41);
+  g_vroom = {g_vroom.cpu, int32_t(full_patches / 3), INT32_MAX, 0, 0};
+  const Cached capped = encode(roomy, *img_room, budget);
+  check(capped->n_embeds < full->n_embeds && patches(capped) <= full_patches / 3 && g_vroom.encodes == 1,
+        "an image past the encoder's room is encoded at fewer tokens (" + std::to_string(capped->n_embeds) + " of " +
+            std::to_string(full->n_embeds) + "), once");
+  check(same(capped, encode(ref, *img_room, capped->n_embeds)),
+        "the capped image is encoded as at a budget of its tokens");
+  check(same(encode(roomy, *img_room, budget), capped) && g_vroom.encodes == 1,
+        "the capped image is cached under the budget asked");
+  check(capped->full_embeds == full->n_embeds && full->full_embeds == full->n_embeds,
+        "a capped image records the tokens it takes uncapped");
+
+  // Evicted from the cache and encoded again where the encoder holds every patch: the budget it got, not more, so a
+  // conversation holding it keeps its tokens.  Another budget asked for the same image is its own.
+  g_vroom = {g_vroom.cpu, int32_t(full_patches), INT32_MAX, 0, 0};
+  roomy.drop_encoded_images_for_test();
+  const Cached again = encode(roomy, *img_room, budget);
+  check(same(again, capped) && again->full_embeds == full->n_embeds && g_vroom.encodes == 1,
+        "an image capped before is encoded again, after the cache evicts it, at the tokens it got (" +
+            std::to_string(again->n_embeds) + ")");
+  check(encode(roomy, *img_room, budget - 8)->n_embeds > capped->n_embeds,
+        "another budget for the capped image is not held to its grant");
+
+  // Room said, the encode refused for memory all the same: measured again, and 7/8 of the patches refused at most
+  // until one is not refused.  Refused only above the image's own patches less one, it loses one step, not half.
+  const auto img_once = make_test_ppm(256, 256, 63);
+  g_vroom = {g_vroom.cpu, INT32_MAX, int32_t(full_patches - 1), 0, 0};
+  const Cached once = encode(roomy, *img_once, budget);
+  check(g_vroom.refused == 1 && g_vroom.encodes == 2 && patches(once) < full_patches &&
+            patches(once) > full_patches / 2,
+        "an encode refused once for memory is encoded again at 7/8 of its patches at most, not half (" +
+            std::to_string(patches(once)) + " of " + std::to_string(full_patches) + ")");
+  check(same(once, encode(ref, *img_once, once->n_embeds)), "and as at a budget of its tokens");
+  const auto img_refused = make_test_ppm(256, 256, 87);
+  g_vroom = {g_vroom.cpu, INT32_MAX, int32_t(full_patches / 3), 0, 0};
+  const Cached after = encode(roomy, *img_refused, budget);
+  check(after->n_embeds < full->n_embeds && patches(after) <= full_patches / 3 && g_vroom.refused >= 1 &&
+            g_vroom.encodes == g_vroom.refused + 1,
+        "an encode refused for memory is encoded again at fewer tokens (" + std::to_string(after->n_embeds) +
+            " after " + std::to_string(g_vroom.refused) + " refused)");
+  check(same(after, encode(ref, *img_refused, after->n_embeds)),
+        "the image encoded after a refusal is as at a budget of its tokens");
+  // A room measured after the refusal that is below 7/8 of the patches refused is taken.
+  const auto img_measured = make_test_ppm(256, 256, 101);
+  g_vroom = {g_vroom.cpu, INT32_MAX, int32_t(full_patches - 1), 0, 0};
+  g_vroom_refuse_hook = [] { g_vroom.room = g_vroom.refuse_above / 4; };
+  const Cached measured = encode(roomy, *img_measured, budget);
+  g_vroom_refuse_hook = nullptr;
+  check(g_vroom.refused == 1 && patches(measured) <= (full_patches - 1) / 4,
+        "an encode refused for memory takes the room measured after it (" + std::to_string(patches(measured)) +
+            " patches)");
+
+  // No room at all: one token, not a refused request.
+  const auto img_none = make_test_ppm(256, 256, 129);
+  g_vroom = {g_vroom.cpu, 0, INT32_MAX, 0, 0};
+  const Cached one = encode(roomy, *img_none, budget);
+  check(one->n_embeds == 1 && same(one, encode(ref, *img_none, 1)), "an encoder with no room encodes one token");
 }
 
 void test_vision(const std::string& dir, const std::string& backend, bool fused) {
@@ -1431,6 +1692,25 @@ void test_qwen4_family(const std::string& dir, const std::string& backend, bool 
       check(fresh_generate(mtp, make_text_req(prompt, 12, false)) == want_greedy, tag + ": MTP greedy == plain");
       check(fresh_generate(mtp, make_text_req(prompt, 12, true)) == want_sampled, tag + ": MTP sampled == plain");
     }
+    if (std::string_view(z.stem) == "qwen4_plain") {
+      // Its MTP layer in a file of its own beside its trunk, with an embedding and an output head of its own: a head
+      // with no norm (models/qwen4exp), whose rows the MTP layer reads as they are, as the reference reads them.
+      Engine trunk, own;
+      load_or_throw(trunk, stem + "-no-mtp.gguf", base_opts(backend, fused), tag + " trunk");
+      auto own_opt = base_opts(backend, fused);
+      own_opt.drafter = "mtp";
+      own_opt.drafter_files = {dir + "/mtp-qwen4_plain-own-head.gguf"};
+      load_or_throw(own, stem + "-no-mtp.gguf", own_opt, tag + " + an MTP file with its own head");
+      const flyx_model_desc& od = own.model().desc();
+      bool normless = false;
+      for (int i = 0; i < od.n_blocks; ++i)
+        if (od.blocks[i].kind == FLYX_BLOCK_MTP) normless = od.blocks[od.blocks[i].mtp.head].head.norm.w < 0;
+      check(own.model().drafters() == 1 && normless, tag + ": the MTP file's own head, without a norm, drafts");
+      for (const bool sampled : {false, true})
+        check(fresh_generate(own, make_text_req(prompt, 12, sampled)) ==
+                  fresh_generate(trunk, make_text_req(prompt, 12, sampled)),
+              tag + ": an MTP file with its own head, " + (sampled ? "sampled" : "greedy") + " == plain (Gate 4)");
+    }
   }
   if (backend == "cpu_ref") {
     for (const auto& [file, why] : std::vector<std::pair<std::string, std::string>>{
@@ -1541,6 +1821,52 @@ void test_qwen4_passes(const std::string& dir, const std::string& backend, bool 
   check(fresh_generate(engine, make_text_req(prompt, 12, true)) ==
             fresh_generate(plain, make_text_req(prompt, 12, true)),
         "qwen4_wide MTP sampled == plain (Gate 4)");
+}
+
+// Prompt passes of more than two n-gram chunks (kPleStage rows each): read from the file (disk, hybrid), their rows go
+// through the side stream's two staging buffers in turn, each chunk read while the one before it decodes.  The same
+// last logits, bit for bit, as from the table on the device, for each way of passing the prompt (passes that split
+// chunks too).
+void test_ple_long_passes(const std::string& dir, bool fused) {
+  const std::string file = dir + "/qwen4exp_parent.gguf";
+  std::vector<int32_t> prompt(320);
+  const std::vector<std::vector<int>> splits{{320}, {200, 120}, {97, 223}};
+  std::vector<std::vector<float>> want(splits.size());
+  for (int tier : {FLYX_PLE_GPU, FLYX_PLE_DISK, FLYX_PLE_HYBRID}) {
+    EngineOptions opt;
+    opt.backend = "cuda";
+    opt.backend_options = fused ? "head_cert=0,index_prec=fp32" : "head_cert=0,index_prec=fp32,fusion=0";
+    opt.prefill_chunk = int(prompt.size());
+    opt.max_ctx = 512;
+    opt.ple_placement = tier;
+    opt.ple_hot_bytes = 1024;
+    opt.drafter = "none";
+    Engine engine;
+    load_or_throw(engine, file, opt, "qwen4exp_parent, PLE tier " + std::to_string(tier));
+    const auto* api = engine.api();
+    const int vocab = engine.model().desc().vocab;
+    for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = int32_t((i * 7919 + 13) % size_t(vocab - 2));
+    for (size_t k = 0; k < splits.size(); ++k) {
+      const auto& passes = splits[k];
+      Session s(&engine);
+      std::string err;
+      require(s.init(&err), err);
+      flyx_gen_params gen{};
+      int at = 0;
+      for (int n : passes) {
+        require(api->prefill(engine.prefill_plan(), s.seq(), prompt.data() + at, n, &gen) == 0, api->last_error());
+        flyx_round_result r{};
+        require(api->read(s.seq(), &r) == 0, api->last_error());
+        at += n;
+      }
+      std::vector<float> last(static_cast<size_t>(vocab));
+      require(api->logits(s.seq(), 0, last.data()) == 0, api->last_error());
+      if (tier == FLYX_PLE_GPU) want[k] = last;
+      else
+        check(same_bits(last, want[k]), "PLE tier " + std::to_string(tier) + ", " + std::to_string(passes.size()) +
+                                            " passes: the device table's last logits bit for bit");
+    }
+  }
 }
 
 // Two concurrent sessions launched together through api->launch_batch (exercising runner.cpp's MoE/QSA/PLE/HC
@@ -3004,8 +3330,20 @@ void test_default_expert_prior(const std::string& dir) {
   check(models::qwen4exp::default_expert_scores(known_router_first + 1, 512).empty() &&
             models::qwen4exp::default_expert_scores(known_router_first, 256).empty(),
         "unrecognized router or expert count returns empty prior");
+  // Qwen4-35B-A3B's table: layer 0's router and the MTP layer's (unsloth's UD-IQ4_XS, UD-Q4_K_XL and UD-Q5_K_XL store
+  // the routers as the same F32 bytes, so one row set covers them).
+  constexpr uint64_t qwen4_35b_first = 0xf8fd99ce409b9975ull;
+  constexpr uint64_t qwen4_35b_mtp = 0xde6ec50937659975ull;
+  for (uint64_t fp : {qwen4_35b_first, qwen4_35b_mtp}) {
+    const auto prior = models::qwen4exp::default_expert_scores(fp, 256);
+    check(prior.size() == 256 && std::any_of(prior.begin(), prior.end(), [](uint16_t n) { return n > 0; }),
+          "Qwen4-35B-A3B router has trained routing count prior in models/qwen4exp/");
+  }
+  check(models::qwen4exp::default_expert_scores(qwen4_35b_first, 512).empty() &&
+            models::qwen4exp::default_expert_scores(qwen4_35b_first + 1, 256).empty(),
+        "a Qwen4-35B-A3B router at another expert count, or an unknown 256-expert router, returns empty prior");
 
-  // Synthetic tiny Qwen4Exp model must not spuriously match Flash-Next's routers.
+  // Synthetic tiny Qwen4Exp model must not spuriously match a bundled router.
   ModelFile mf;
   std::string err;
   require(mf.open(dir + "/qwen4exp_parent.gguf", &err), "open tiny qwen4exp_parent ModelFile: " + err);
@@ -3062,6 +3400,7 @@ int main(int argc, char** argv) {
     if (backend == "cuda") {
       test_qsa_layout_and_lag(dir, fused);
       test_qsa_host(dir, fused);
+      test_ple_long_passes(dir, fused);
     }
     test_qwen4_family(dir, backend, fused);
     test_qwen4_batch(dir, backend, fused);
@@ -3069,6 +3408,7 @@ int main(int argc, char** argv) {
     if (backend == "cpu_ref") test_qwen4_chat(dir);
     test_drafters(dir, backend, fused);
     test_vision(dir, backend, fused);
+    if (backend == "cpu_ref") test_vision_room(dir);
     if (backend == "cuda") test_mapped_separate(dir, fused);
   } catch (const std::exception& ex) {
     std::fprintf(stderr, "%s\n", ex.what());

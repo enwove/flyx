@@ -64,6 +64,21 @@ int qsa_start(const JointShape& shape, const PlanPoint& p) {
 
 double round_cold_bytes(const JointShape& shape, int rows, int experts) { return cold_bytes(shape, rows, experts); }
 
+bool decode_no_slower(const JointShape& shape, int rows, const PlanPoint& now, const PlanPoint& p, int begin, int end,
+                      double cold_cost, double other_cost) {
+  end = std::max(begin, end);
+  std::vector<int> at = {begin, end};
+  for (const PlanPoint* q : {&now, &p})
+    for (const int b : {q->strata_from, q->device_positions, qsa_start(shape, *q)})
+      for (const int d : {-1, 0, 1})
+        if (b + d > begin && b + d < end) at.push_back(b + d);
+  for (const int a : at)
+    if (round_link_bytes(shape, rows, p, a, cold_cost, other_cost) >
+        round_link_bytes(shape, rows, now, a, cold_cost, other_cost))
+      return false;
+  return true;
+}
+
 double round_link_bytes(const JointShape& shape, int rows, const PlanPoint& p, int at, double cold_cost,
                         double other_cost) {
   const double scan = at >= p.strata_from ? double(p.hosted) * double(shape.copy_bytes) * double(at) : 0.0;
@@ -108,6 +123,23 @@ RoundFit fit_rounds(const RoundSample* s, int n) {
       cold2 += s[i].cold_ms * s[i].cold_ms, other2 += s[i].other_ms * s[i].other_ms;
     }
   if (rows.empty()) return fit;
+  // Rounds that all read the same priced bytes (one split, one row count, the same reads past the switch) cannot tell
+  // slower reads from more compute: which part takes their remainder would be the ridges' choice alone.  The reads keep
+  // their price, the measured link rate's, and the remainder is compute, until rounds whose reads differ say otherwise.
+  // On Inkling-2-Mini NVFP4 at 4K (RTX 5070 Ti) the ridges put half of one request's 9.0 ms rounds beside 1.2 ms of
+  // priced cold reads into the reads, pricing each cold read 3.2x, where the backend times reads in place at 44.9 GB/s
+  // against 48.6 GB/s copies; the next request then chose 102 experts and 1,024-row passes over 95 and 2,048, every
+  // request after it 0.1 s slower.  A remainder below 0 is fitted as before (reads cheaper than priced).
+  bool same_reads = true;
+  double remainder = 0;
+  for (const RoundSample& r : rows) {
+    same_reads = same_reads && r.cold_ms == rows.front().cold_ms && r.other_ms == rows.front().other_ms;
+    remainder += r.round_ms - r.cold_ms - r.other_ms;
+  }
+  if (same_reads && remainder >= 0) {
+    fit.compute_ms = remainder / double(rows.size());
+    return fit;
+  }
   // A ridge towards the prices (cold 1, other 1) of one weight for both, 0.3 of a sample at the larger part's size: a
   // residual goes mostly to the part that dominates the rounds, a part they barely hold stays near its price.  A
   // compute towards 0 at 0.3 of a sample.
@@ -204,11 +236,16 @@ double switch_ms(uint64_t bytes, const LinkModel& link, PageWay way, uint64_t st
 
 double expected_gain(const JointShape& shape, const PlanPoint& now, const PlanPoint& next, const RequestSpan* recent,
                      int n, const LinkModel& link, double ewma, double back_ms) {
+  return expected_gain(recent, n, ewma, back_ms, [&](const RequestSpan& s) {
+    return request_cost(shape, now, s, link).total() - request_cost(shape, next, s, link).total();
+  });
+}
+
+double expected_gain(const RequestSpan* recent, int n, double ewma, double back_ms,
+                     const std::function<double(const RequestSpan&)>& gain) {
   double sum = 0, weights = 0, w = 1;
   for (int i = 0; i < n; ++i, w *= 1.0 - std::clamp(ewma, 0.0, 1.0)) {
-    const double gain =
-        request_cost(shape, now, recent[i], link).total() - request_cost(shape, next, recent[i], link).total();
-    sum += w * std::max(gain, -std::max(0.0, back_ms));
+    sum += w * std::max(gain(recent[i]), -std::max(0.0, back_ms));
     weights += w;
   }
   return weights > 0 ? sum / weights : 0.0;
@@ -217,12 +254,17 @@ double expected_gain(const JointShape& shape, const PlanPoint& now, const PlanPo
 SwitchVerdict judge_switch(const JointShape& shape, const PlanPoint& now, const PlanPoint& next,
                            const RequestSpan& span, uint64_t switch_bytes, double later_ms, const LinkModel& link,
                            const SwitchPolicy& policy, bool reverses, uint64_t state_bytes) {
+  return judge_switch(request_cost(shape, now, span, link), request_cost(shape, next, span, link), switch_bytes,
+                      page_way(now.experts, next.experts), later_ms, link, policy, reverses, state_bytes);
+}
+
+SwitchVerdict judge_switch(RequestCost a, RequestCost b, uint64_t switch_bytes, PageWay way, double later_ms,
+                           const LinkModel& link, const SwitchPolicy& policy, bool reverses, uint64_t state_bytes) {
   SwitchVerdict v;
-  const RequestCost a = request_cost(shape, now, span, link), b = request_cost(shape, next, span, link);
   v.request_ms = a.total();
   v.gain_ms = a.total() - b.total();
   v.later_ms = later_ms;
-  v.cost_ms = switch_ms(switch_bytes, link, page_way(now.experts, next.experts), state_bytes);
+  v.cost_ms = switch_ms(switch_bytes, link, way, state_bytes);
   const double margin = (reverses ? 2.0 : 1.0) * policy.cost_factor;
   const int later = std::max(1, policy.horizon) - 1;
   const double over_horizon = v.gain_ms + double(later) * later_ms;

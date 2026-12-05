@@ -1,6 +1,6 @@
 # Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 cmake_minimum_required(VERSION 3.24)
-project(flyx VERSION 0.2.3 LANGUAGES C CXX)
+project(flyx VERSION 0.3.0 LANGUAGES C CXX)
 
 option(FLYX_CUDA "Build the CUDA backend (needs CUDA 13)" ON)
 option(FLYX_TESTS "Build tests" ON)
@@ -196,6 +196,7 @@ add_library(flyx_core STATIC
   core/plan/prefill_loan.cpp
   core/plan/request_plan.cpp
   core/plan/load_fit.cpp
+  core/plan/file_fit.cpp
   core/session/session.cpp
   core/session/prefix_cache.cpp
   core/session/store.cpp

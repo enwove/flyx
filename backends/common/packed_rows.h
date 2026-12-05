@@ -34,6 +34,10 @@ struct PackedRowsOptions {
   // Heuristic worker count: 4 concurrent 4 KiB unbuffered readers saturate typical NVMe random-read
   // latency hiding without oversubscribing small host CPUs (0 runs page reads inline on caller thread).
   size_t io_threads = 4;
+  // Readers a batch may grow the pool to, so that all of its page reads are in flight at once (a miss costs one read's
+  // latency, not one per io_threads of them), up to this many; 0: io_threads only.  The caller derives it from the
+  // pages one decode round can read.
+  size_t io_depth = 0;
   // Opt-in only (default off so idle servers never defeat NVMe APST sleep or poll network storage).
   bool keepalive = false;
   // Heuristic idle interval matching common NVMe APST power-state transitions when keepalive is enabled.
@@ -57,6 +61,12 @@ class PackedRows {
     uint64_t pages_read = 0;       // unique 4 KiB pages read from storage
     uint64_t batches = 0;          // issue() calls
     uint64_t keepalive_reads = 0;  // idle keep-alive 4 KiB reads issued
+    uint64_t read_ns = 0;          // time the page reads took, summed over pages
+    uint64_t wait_ns = 0;          // time collect() waited for page reads, summed
+    uint64_t waits = 0;            // collect() calls that waited
+    uint64_t readers = 0;          // reader threads
+    uint64_t wakeups = 0;          // times a reader woke to look for pages
+    uint64_t in_flight_most = 0;   // most page reads in flight at once
   };
 
  private:
@@ -206,13 +216,10 @@ class PackedRows {
     }
     try {
       io_threads_ = opts.io_threads;
+      io_depth_ = opts.io_threads > 0 ? std::max(opts.io_depth, opts.io_threads) : 0;
       if (io_threads_ > 0) {
-        if (!slab_.allocate(io_threads_ * kPageSize, kPageSize))
-          throw std::runtime_error("PLE: failed to allocate aligned page slab");
-        workers_.reserve(io_threads_);
-        for (size_t w = 0; w < io_threads_; ++w) {
-          workers_.emplace_back([this, w] { worker_loop(w); });
-        }
+        std::lock_guard<std::mutex> lk(queue_mu_);
+        grow_readers(io_threads_);
       }
       last_io_ns_.store(steady_now_ns(), std::memory_order_relaxed);
       if (opts.keepalive) set_keepalive(true, opts.keepalive_interval_ms);
@@ -228,7 +235,9 @@ class PackedRows {
   PackedRows& operator=(const PackedRows&) = delete;
 
   size_t stride() const { return stride_; }
-  size_t storage_bytes() const { return resident_.size() + payload_.size() + sets_ * sizeof(Set) + slab_.bytes; }
+  // The host memory the store holds or may come to hold: its copy or row cache, and a page for each reader the pool
+  // may grow to (io_depth), counted whole at load rather than as batches grow it.
+  size_t storage_bytes() const { return resident_.size() + payload_.size() + sets_ * sizeof(Set) + io_depth_ * kPageSize; }
   bool is_disk_backed() const { return resident_.empty(); }
   int cache_ways() const { return kWays; }
   size_t cache_sets() const { return sets_; }
@@ -241,6 +250,12 @@ class PackedRows {
     s.pages_read = pages_read_.load(std::memory_order_relaxed);
     s.batches = batches_.load(std::memory_order_relaxed);
     s.keepalive_reads = keepalive_reads_.load(std::memory_order_relaxed);
+    s.read_ns = read_ns_.load(std::memory_order_relaxed);
+    s.wait_ns = wait_ns_.load(std::memory_order_relaxed);
+    s.waits = waits_.load(std::memory_order_relaxed);
+    s.readers = readers_.load(std::memory_order_relaxed);
+    s.wakeups = wakeups_.load(std::memory_order_relaxed);
+    s.in_flight_most = in_flight_most_.load(std::memory_order_relaxed);
     return s;
   }
 
@@ -250,6 +265,11 @@ class PackedRows {
     pages_read_.store(0, std::memory_order_relaxed);
     batches_.store(0, std::memory_order_relaxed);
     keepalive_reads_.store(0, std::memory_order_relaxed);
+    read_ns_.store(0, std::memory_order_relaxed);
+    wait_ns_.store(0, std::memory_order_relaxed);
+    waits_.store(0, std::memory_order_relaxed);
+    wakeups_.store(0, std::memory_order_relaxed);
+    in_flight_most_.store(0, std::memory_order_relaxed);
   }
 
   // Starts or stops periodic 4 KiB aligned keep-alive reads during idle periods to prevent NVMe APST sleep.
@@ -366,31 +386,46 @@ class PackedRows {
       state->pages.push_back(PageTask{p, begin, s});
     }
 
-    if (workers_.empty()) {
+    // One reader woken per page, not every idle reader: a pool grown for a prompt's batches would otherwise wake whole
+    // for each decode round's few pages, on the cores the CPU expert path runs on.  A reader still busy takes the
+    // queue's next page before it waits again, so a wake that finds no reader waiting loses no page.  The pool grows
+    // before the batch is queued, and the batch is queued only where a reader will take it: a reader that could not
+    // start leaves nothing queued against `dst` that the caller holds no handle to wait for.
+    const size_t n_pages = state->pages.size();
+    size_t wake = 0;
+    {
+      std::lock_guard<std::mutex> lk(queue_mu_);
+      if (workers_.size() < io_depth_) grow_readers(std::min(io_depth_, n_pages));
+      if (!workers_.empty()) {
+        queue_.push_back(state);
+        wake = std::min(n_pages, workers_.size());
+      }
+    }
+    if (wake == 0) {  // no reader (io_threads 0, or none could start): the caller's thread reads the pages
       AlignedSlab local_page;
       if (!local_page.allocate(kPageSize, kPageSize))
         throw std::runtime_error("PLE: failed to allocate aligned page buffer");
       for (size_t p = 0; p < state->pages.size(); ++p) process_page(*state, p, local_page.data());
       return AsyncBatch(std::move(state));
     }
-
-    const size_t n_pages = state->pages.size();
-    {
-      std::lock_guard<std::mutex> lk(queue_mu_);
-      queue_.push_back(state);
-    }
-    if (n_pages == 1)
-      queue_cv_.notify_one();
-    else
-      queue_cv_.notify_all();
+    for (size_t i = 0; i < wake; ++i) queue_cv_.notify_one();
     return AsyncBatch(std::move(state));
   }
+
+  // Test seam: the next `n` readers the pool starts fail to start, as one does where its page or its thread cannot be
+  // had (tests/backends/common/packed_rows_test.cpp).
+  static void fail_reader_starts_for_test(int n) { reader_start_failures().store(n, std::memory_order_relaxed); }
 
   // Waits for an in-flight AsyncBatch and propagates any storage I/O error.
   void collect(AsyncBatch& batch) {
     if (!batch.state_) return;
     auto state = std::move(batch.state_);
-    state->wait();
+    if (state->done_pages.load(std::memory_order_acquire) < state->pages.size()) {
+      const int64_t t0 = steady_now_ns();
+      state->wait();
+      wait_ns_.fetch_add(uint64_t(steady_now_ns() - t0), std::memory_order_relaxed);
+      waits_.fetch_add(1, std::memory_order_relaxed);
+    }
     if (state->failed.load(std::memory_order_acquire)) {
       std::lock_guard<std::mutex> lk(state->mu);
       throw std::runtime_error(state->error.empty() ? "PLE: failed to read packed rows" : state->error);
@@ -423,7 +458,15 @@ class PackedRows {
       const uint64_t page_off = task.page_index * kPageSize;
       const size_t read_len =
           page_off < table_end_ ? size_t(std::min<uint64_t>(kPageSize, table_end_ - page_off)) : kPageSize;
-      if (table_.read_at(table_.file, page_off, page_buf, read_len) != 0) {
+      const uint64_t reading = reading_.fetch_add(1, std::memory_order_relaxed) + 1;
+      for (uint64_t most = in_flight_most_.load(std::memory_order_relaxed);
+           reading > most && !in_flight_most_.compare_exchange_weak(most, reading, std::memory_order_relaxed);) {
+      }
+      const int64_t t0 = steady_now_ns();
+      const int rc = table_.read_at(table_.file, page_off, page_buf, read_len);
+      read_ns_.fetch_add(uint64_t(steady_now_ns() - t0), std::memory_order_relaxed);
+      reading_.fetch_sub(1, std::memory_order_relaxed);
+      if (rc != 0) {
         std::lock_guard<std::mutex> lk(batch.mu);
         if (!batch.failed.exchange(true, std::memory_order_acq_rel)) {
           const int32_t first_row = batch.rows[batch.slices[task.slice_begin].miss_index].id;
@@ -450,8 +493,31 @@ class PackedRows {
     }
   }
 
-  void worker_loop(size_t worker_idx) {
-    uint8_t* page_buf = slab_.data() + worker_idx * kPageSize;
+  static std::atomic<int>& reader_start_failures() {
+    static std::atomic<int> n{0};
+    return n;
+  }
+
+  // Readers up to `n` (queue_mu_ held), each started with its own aligned page, so that every reader in workers_ runs
+  // until shutdown.  Growth stops at the first reader that cannot start (no page, no thread): the batches go to the
+  // readers there are, or to the caller's thread where there are none.
+  void grow_readers(size_t n) noexcept {
+    while (workers_.size() < n) {
+      if (reader_start_failures().load(std::memory_order_relaxed) > 0 &&
+          reader_start_failures().fetch_sub(1, std::memory_order_relaxed) > 0)
+        return;
+      AlignedSlab page;
+      if (!page.allocate(kPageSize, kPageSize)) return;
+      try {
+        workers_.emplace_back([this, page = std::move(page)]() mutable { worker_loop(page.data()); });
+      } catch (...) {
+        return;
+      }
+      readers_.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+
+  void worker_loop(uint8_t* page_buf) {
     for (;;) {
       std::shared_ptr<BatchState> batch;
       size_t page_idx = 0;
@@ -471,7 +537,8 @@ class PackedRows {
           }
           if (batch) break;
           if (stop_workers_) return;
-          queue_cv_.wait(lk, [&] { return stop_workers_ || !queue_.empty(); });
+          queue_cv_.wait(lk);
+          wakeups_.fetch_add(1, std::memory_order_relaxed);
         }
       }
       process_page(*batch, page_idx, page_buf);
@@ -570,11 +637,11 @@ class PackedRows {
   size_t stride_ = 0;
   size_t sets_ = 0;
   size_t io_threads_ = 0;
+  size_t io_depth_ = 0;
   std::vector<uint8_t> resident_;
   std::vector<uint8_t> payload_;
   std::unique_ptr<Set[]> cache_;
 
-  AlignedSlab slab_;
   std::mutex queue_mu_;
   std::condition_variable queue_cv_;
   std::deque<std::shared_ptr<BatchState>> queue_;
@@ -594,6 +661,13 @@ class PackedRows {
   std::atomic<uint64_t> pages_read_{0};
   std::atomic<uint64_t> batches_{0};
   std::atomic<uint64_t> keepalive_reads_{0};
+  std::atomic<uint64_t> read_ns_{0};
+  std::atomic<uint64_t> wait_ns_{0};
+  std::atomic<uint64_t> waits_{0};
+  std::atomic<uint64_t> readers_{0};
+  std::atomic<uint64_t> wakeups_{0};
+  std::atomic<uint64_t> reading_{0};
+  std::atomic<uint64_t> in_flight_most_{0};
 };
 
 }  // namespace flyx::backends

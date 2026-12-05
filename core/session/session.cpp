@@ -49,6 +49,7 @@ bool Session::init(const plan::SessionPlan& requested, std::string* err, InitFai
     ~PendingAllocation() { --count; }
   } pending(e_->session_allocations_);
   admission_lock.unlock();
+  const double made_from = os::now_ms();
   if (const int rc = e_->api()->seq_new_in(e_->bmodel(), &plan.layout, &seq_); rc != 0) {
     release_leases(plan.size);
     const char* detail = e_->api()->last_error();
@@ -60,6 +61,7 @@ bool Session::init(const plan::SessionPlan& requested, std::string* err, InitFai
     }
     return refused("seq_new: " + seq_err);
   }
+  e_->note_sequence_made(os::now_ms() - made_from);
   if (hk_before) e_->observe_session_alloc(plan, *hk_before);
   plan_ = plan;
   seq_rows_ = rows;
@@ -71,7 +73,13 @@ int Session::pass_rows() const {
   return seq_rows_ > 0 ? std::min(seq_rows_, e_->prefill_chunk()) : e_->prefill_chunk();
 }
 
-bool Session::detach(Parked* out, std::string* err) {
+bool Session::detach(Parked* out, std::string* err, uint64_t host_room) {
+  if (!save_state(out, err, host_room)) return false;
+  release_sequence();
+  return true;
+}
+
+bool Session::save_state(Parked* out, std::string* err, uint64_t host_room) {
   *out = {};
   out->from = out->at = state_pos_;
   out->plan = plan_;
@@ -93,6 +101,13 @@ bool Session::detach(Parked* out, std::string* err) {
     if (at > 0) {
       uint64_t bytes = 0;
       if (api->snapshot_bytes(seq_, slot, 0, &bytes) != 0) return *err = backend_error("snapshot_bytes"), false;
+      // The whole checkpoint (recurrent state, window K/V and all), not the K/V a plan priced it at.  Refused here, the
+      // slot's older checkpoint is gone (its record cleared above, the backend's slot written over): the session
+      // decodes on without it.
+      if (bytes > host_room)
+        return *err = "relayout: the state's checkpoint (" + gb(bytes) + ") does not fit in the host memory free (" +
+                      gb(host_room) + ")",
+               false;
       for (uint64_t off = 0; off < bytes; off += Parked::kPiece) {
         out->pieces.emplace_back(api, std::min(Parked::kPiece, bytes - off));
         if (!out->pieces.back().get()) {
@@ -112,22 +127,27 @@ bool Session::detach(Parked* out, std::string* err) {
   } else {
     out->at = 0;
   }
-  // The sequence and its leases go: the next layout may need their room.
-  api->seq_free(seq_);
-  seq_ = nullptr;
-  release_leases(plan_.size);
-  init_error_ = "the session is between layouts";
   return true;
 }
 
+void Session::release_sequence() {
+  if (!seq_) return;
+  // The sequence and its leases go: the next layout may need their room.
+  e_->api()->seq_free(seq_);
+  seq_ = nullptr;
+  release_leases(plan_.size);
+  init_error_ = "the session is between layouts";
+}
+
 bool Session::attach(const plan::SessionPlan& to, Parked& parked, const std::vector<int32_t>& next, Relayout* out,
-                     std::string* err) {
+                     std::string* err, InitFailure* failure) {
   *out = {};
   out->from = out->at = parked.from;
+  if (failure) *failure = InitFailure::kError;
   if (seq_) return *err = "relayout: the session already has a sequence", false;
   const auto* api = e_->api();
   std::string refused;
-  if (!init(to, &refused)) {
+  if (!init(to, &refused, failure)) {
     // Nothing placed: the state stays parked, and the session's history with it, for another layout.
     out->ms = os::now_ms() - parked.t0;
     return *err = "relayout: " + refused, false;
@@ -360,6 +380,8 @@ bool Session::restart_serves(int pos, size_t n, const FreshPasses& fresh) const 
 void Session::prefilled(int from, int to) {
   // A pass of a round's rows or fewer moves it on only where every pass is one (a fresh prefill's too).
   if (canon_ == from && (to - from > FLYX_MAX_ROWS || e_->prefill_chunk() <= FLYX_MAX_ROWS)) canon_ = to;
+  pass_from_ = from;
+  pass_to_ = to;
 }
 
 void Session::restored(int c) {
@@ -460,13 +482,24 @@ bool Session::take_checkpoint(const std::vector<int32_t>& prompt, int pos, bool 
     for (auto& c : ck_) c.system = false;
   const bool has_head = anchor != Anchor::Staging && api->replay_head != nullptr && at > 0 &&
                         api->replay_head(e_->prefill_plan(), seq_, nullptr) == at;
+  // An aligned backend's state at a multiple of its alignment that the last pass, of more than a round's rows, ran on
+  // past (checkpoint()): the rows after it took that pass's bits, which a restart of a round's rows or fewer from it
+  // does not give (kept_state_serves).  The same state where a pass ended (the same bits, numerics.md: K) is marked so
+  // too, here and in the store, whichever came first.
+  bool in_pass = at < pos && pos == pass_to_ && pass_from_ < at && pass_to_ - pass_from_ > FLYX_MAX_ROWS;
+  for (const auto& c : ck_)
+    in_pass = in_pass || (c.valid && c.in_pass && c.prefix.size() == size_t(at) &&
+                          std::equal(c.prefix.begin(), c.prefix.end(), prompt.begin()));
   ck_[slot] = {true, {prompt.begin(), prompt.begin() + at}, vision::slice_media_prefix(pm, size_t(at)),
-               ++ck_clock_, keep, anchor == Anchor::System, has_head, tail_from, std::min(canon_, at)};
+               ++ck_clock_, keep, anchor == Anchor::System, has_head, tail_from, std::min(canon_, at), in_pass};
+  if (in_pass)
+    for (auto& c : ck_)
+      if (c.valid && c.prefix == ck_[slot].prefix) c.in_pass = true;
   if (anchor != Anchor::None && disk_cache() && at > 0) {
     std::string why;
     store_->put(api, seq_, slot, ck_[slot].prefix, &why,
                 {.disk_tip = &disk_tip_, .staging_only = anchor == Anchor::Staging, .has_head = has_head,
-                 .media = &ck_[slot].media});
+                 .in_pass = in_pass, .media = &ck_[slot].media});
   } else if (share) {
     share_checkpoint(slot, true);
   }
@@ -519,7 +552,8 @@ void Session::share_checkpoint(int slot, bool spare_only, const SnapshotStore::E
   if (spare_only && (e_->api()->snapshot_bytes(seq_, slot, 0, &bytes) != 0 ||
                      !store_->fits_without_eviction(bytes))) return;
   std::string why;
-  store_->put(e_->api(), seq_, slot, prefix, &why, {.has_head = has_head, .restore = restore, .media = &media});
+  store_->put(e_->api(), seq_, slot, prefix, &why,
+              {.has_head = has_head, .in_pass = ck_[slot].in_pass, .restore = restore, .media = &media});
 }
 
 int Session::save_to(SnapshotStore& store, std::string* why, const SnapshotStore::Entry* restore) {
@@ -555,7 +589,7 @@ int Session::save_to(SnapshotStore& store, std::string* why, const SnapshotStore
     uint64_t tip = current_tip ? store.ancestor(current_tip, ck_[c].prefix.size()) : 0;
     const bool ok = store.put(e_->api(), seq_, c, ck_[c].prefix, &w,
                               {.history = history, .on_disk = &on_disk, .disk_tip = &tip, .has_head = ck_[c].has_head,
-                               .restore = restore, .media = &ck_[c].media});
+                               .in_pass = ck_[c].in_pass, .restore = restore, .media = &ck_[c].media});
     if (ok && (c == newest || !current_tip)) current_tip = tip;
     if (ok) longest = std::max(longest, static_cast<int>(ck_[c].prefix.size()));
     *why += (why->empty() ? "" : "; ") + (ok ? "kept " + std::to_string(ck_[c].prefix.size()) + " tokens " +
@@ -637,6 +671,7 @@ std::pair<int, int> Session::checkpoint_for(const std::vector<int32_t>& prompt, 
     const auto& ck = ck_[c];
     const int pos = static_cast<int>(ck.prefix.size());
     if (!ck.valid || pos <= 0 || (require_head && !ck.has_head) || pos > limit || pos < best_pos ||
+        !kept_state_serves(ck.in_pass, size_t(pos), prompt.size()) ||
         !tail_serves(ck.tail_from, pos, prompt.size(), fresh.last) ||
         (restart && !restart_serves(pos, prompt.size(), fresh)))
       continue;

@@ -11,6 +11,7 @@
 //   committing the accepted rows and rolling back inside the last rounds are
 //   both folds of a saved state, never a recompute of the prompt.
 #include "backends/cuda/backend.h"
+#include "backends/cuda/loader/draft_experts.h"
 #include "backends/cuda/runtime/host_link.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
@@ -54,9 +55,14 @@ static std::string asked(size_t bytes) {
 #ifdef FLYX_TEST_DEVICE_ALLOC
 // Only the loader test executable supplies these. The production module always calls the driver.
 void test_device_room(size_t bytes);
+size_t test_device_spare(size_t spare);  // what device_spare reports, given what the device says
 cudaError_t test_cuda_malloc(void** ptr, size_t bytes);
 cudaError_t test_cuda_stream_create(cudaStream_t* out, unsigned flags, int priority, bool with_priority);
 cudaError_t test_cuda_event_create(cudaEvent_t* out, unsigned flags);
+cudaError_t test_cuda_host_alloc(void** out, size_t bytes, unsigned flags);
+cudaError_t test_cuda_host_register(void* p, size_t bytes, unsigned flags);
+cudaError_t test_cuda_host_device_pointer(void** out, void* p);
+cudaError_t test_cuda_registered_at_host_address(int* yes, int device);
 #endif
 
 cudaError_t create_stream_flags(cudaStream_t* out, unsigned flags) {
@@ -83,6 +89,41 @@ cudaError_t create_event_flags(cudaEvent_t* out, unsigned flags) {
 #endif
 }
 
+cudaError_t host_alloc_mapped(void** out, size_t bytes) {
+#ifdef FLYX_TEST_DEVICE_ALLOC
+  return test_cuda_host_alloc(out, bytes, cudaHostAllocMapped);
+#else
+  return cudaHostAlloc(out, bytes, cudaHostAllocMapped);
+#endif
+}
+
+cudaError_t host_register_mapped(void* p, size_t bytes) {
+#ifdef FLYX_TEST_DEVICE_ALLOC
+  return test_cuda_host_register(p, bytes, cudaHostRegisterMapped);
+#else
+  return cudaHostRegister(p, bytes, cudaHostRegisterMapped);
+#endif
+}
+
+cudaError_t host_device_pointer(void** out, void* p) {
+#ifdef FLYX_TEST_DEVICE_ALLOC
+  return test_cuda_host_device_pointer(out, p);
+#else
+  return cudaHostGetDevicePointer(out, p, 0);
+#endif
+}
+
+cudaError_t registered_at_host_address(int* yes) {
+  *yes = 0;
+  int device = 0;
+  if (const cudaError_t e = cudaGetDevice(&device); e != cudaSuccess) return e;
+#ifdef FLYX_TEST_DEVICE_ALLOC
+  return test_cuda_registered_at_host_address(yes, device);
+#else
+  return cudaDeviceGetAttribute(yes, cudaDevAttrCanUseHostPointerForRegisteredMem, device);
+#endif
+}
+
 void device_room(size_t bytes, size_t floor) {
 #ifdef FLYX_TEST_DEVICE_ALLOC
   test_device_room(bytes);
@@ -102,6 +143,23 @@ void device_room(size_t bytes, size_t floor) {
 #else
   (void)bytes;
   (void)floor;
+#endif
+}
+
+size_t device_spare(size_t floor) {
+  size_t free = 0, total = 0;
+#if defined(_WIN32)
+  if (!gpu_memory(&free, &total)) CK(cudaMemGetInfo(&free, &total));
+  const size_t spare = free > floor ? free - floor : 0;
+#else
+  (void)floor;
+  CK(cudaMemGetInfo(&free, &total));
+  const size_t spare = free;
+#endif
+#ifdef FLYX_TEST_DEVICE_ALLOC
+  return test_device_spare(spare);
+#else
+  return spare;
 #endif
 }
 
@@ -222,7 +280,7 @@ void note_open_model(const flyx_bmodel* m, bool open) {
 uint64_t open_models_pinned() {
   std::lock_guard<std::mutex> lock(g_open_models_mu);
   uint64_t held = 0;
-  for (const flyx_bmodel* m : g_open_models) held += m->pinned_bytes;
+  for (const flyx_bmodel* m : g_open_models) held += m->pinned_bytes.load(std::memory_order_relaxed);
   return held;
 }
 
@@ -527,6 +585,8 @@ const std::vector<OptionSpec>& option_specs() {
       flag_opt("expert_cpu_handoff", &BackendOptions::expert_cpu_handoff),
       flag_opt("expert_cpu_driver", &BackendOptions::expert_cpu_driver),
       flag_opt("expert_adapt", &BackendOptions::expert_adapt),
+      flag_opt("expert_load_order", &BackendOptions::expert_load_order),
+      flag_opt("expert_relocate_batch", &BackendOptions::expert_relocate_batch),
       flag_opt("profile", &BackendOptions::profile),
       flag_opt("graphs", &BackendOptions::graphs),
       flag_opt("dv_conditional", &BackendOptions::dv_conditional),
@@ -620,6 +680,22 @@ const std::vector<OptionSpec>& option_specs() {
          return o.draft_weights != def.draft_weights
                     ? std::string("draft_weights=") + interfaces::draft_weights_name(o.draft_weights)
                     : "";
+       }},
+      {"draft_experts",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         if (!check_choice(key, val, {"auto", "exact", "q4_k", "iq4_xs"}, err)) return false;
+         o->draft_experts = val == "auto"   ? -1
+                            : val == "q4_k" ? int(FLYX_DT_GGML_Q4_K)
+                            : val == "iq4_xs" ? int(FLYX_DT_GGML_IQ4_XS)
+                                              : 0;
+         return true;
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         if (o.draft_experts == def.draft_experts) return "";
+         return std::string("draft_experts=") + (o.draft_experts < 0                        ? "auto"
+                                                 : o.draft_experts == FLYX_DT_GGML_Q4_K   ? "q4_k"
+                                                 : o.draft_experts == FLYX_DT_GGML_IQ4_XS ? "iq4_xs"
+                                                                                          : "exact");
        }},
       kernel_int_choice_opt("act_group", &KernelOptions::act_group, {"32", "64", "128", "256"}),
       kernel_int_choice_opt("act_fp4", &KernelOptions::act_fp4, {"0", "1", "2"}),
@@ -764,8 +840,11 @@ const std::vector<OptionSpec>& option_specs() {
       flag_opt("stage_dma", &BackendOptions::stage_dma),
       flag_opt("strata_compact", &BackendOptions::strata_compact),
       flag_opt("copy_calendar", &BackendOptions::copy_calendar),
+      flag_opt("strata_copy_timing", &BackendOptions::strata_copy_timing),
+      flag_opt("wddm_budget", &BackendOptions::wddm_budget),
       whole_opt("copy_lead", &BackendOptions::copy_lead),
       whole_opt("copy_dma_us", &BackendOptions::copy_dma_us),
+      whole_opt("ple_io_depth", &BackendOptions::ple_io_depth),
       {"strata_copy_slots",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
          if (!parse_whole_val(key, val, &o->strata_copy_slots, err)) return false;
@@ -973,19 +1052,20 @@ const std::vector<OptionSpec>& option_specs() {
 struct EnvAlias {
   const char* env;
   const char* option;
-  void (*set)(KernelOptions* k, int v);
+  void (*set)(BackendOptions* o, int v);
 };
 const EnvAlias kEnvAliases[] = {
-    {"FLYX_SC_CLUSTER", "sc_cluster", [](KernelOptions* k, int v) { k->sc_cluster = v == 4 || v == 8 ? v : 1; }},
-    {"FLYX_MOE_VEC", "moe_vec", [](KernelOptions* k, int v) { k->moe_vec = v != 0; }},
-    {"FLYX_WARM", "warm", [](KernelOptions* k, int v) { k->warm = v & kWarmAll; }},
+    {"FLYX_SC_CLUSTER", "sc_cluster", [](BackendOptions* o, int v) { o->kernels.sc_cluster = v == 4 || v == 8 ? v : 1; }},
+    {"FLYX_MOE_VEC", "moe_vec", [](BackendOptions* o, int v) { o->kernels.moe_vec = v != 0; }},
+    {"FLYX_WARM", "warm", [](BackendOptions* o, int v) { o->kernels.warm = v & kWarmAll; }},
     {"FLYX_EXPERT_PREFETCH", "expert_prefetch",
-     [](KernelOptions* k, int v) { k->expert_prefetch = v == 0 || v == 2 ? v : 1; }},
-    {"FLYX_GUESS", "guess", [](KernelOptions* k, int v) { k->guess = v > 0 ? v & 15 : 0; }},
-    {"FLYX_GUESS_K", "guess_k", [](KernelOptions* k, int v) { k->guess_k = std::max(v, 0); }},
-    {"FLYX_SIDE_LOOP_MSG", "side_loop_msg", [](KernelOptions* k, int v) { k->side_loop_msg = v != 0; }},
-    {"FLYX_SIDE_COMPANION", "side_companion", [](KernelOptions* k, int v) { k->side_companion = v != 0; }},
-    {"FLYX_SIDE_KV", "side_kv", [](KernelOptions* k, int v) { k->side_kv = v != 0; }},
+     [](BackendOptions* o, int v) { o->kernels.expert_prefetch = v == 0 || v == 2 ? v : 1; }},
+    {"FLYX_GUESS", "guess", [](BackendOptions* o, int v) { o->kernels.guess = v > 0 ? v & 15 : 0; }},
+    {"FLYX_GUESS_K", "guess_k", [](BackendOptions* o, int v) { o->kernels.guess_k = std::max(v, 0); }},
+    {"FLYX_SIDE_LOOP_MSG", "side_loop_msg", [](BackendOptions* o, int v) { o->kernels.side_loop_msg = v != 0; }},
+    {"FLYX_SIDE_COMPANION", "side_companion", [](BackendOptions* o, int v) { o->kernels.side_companion = v != 0; }},
+    {"FLYX_SIDE_KV", "side_kv", [](BackendOptions* o, int v) { o->kernels.side_kv = v != 0; }},
+    {"FLYX_WDDM_BUDGET", "wddm_budget", [](BackendOptions* o, int v) { o->wddm_budget = v != 0; }},
 };
 
 }  // namespace
@@ -1002,7 +1082,7 @@ void apply_env_aliases(BackendOptions* o, EnvLookup lookup) {
                    text, a.option);
       continue;
     }
-    a.set(&o->kernels, v);
+    a.set(o, v);
   }
 }
 
@@ -1121,12 +1201,23 @@ int probe(flyx_device_info* out) {
   out->mem_free = fr;
   out->mem_total = tot;
   out->reserve_floor = device_reserve_floor();
+#if defined(_WIN32)
+  BackendOptions probe_options;
+  apply_env_aliases(&probe_options, nullptr);
+  if (probe_options.wddm_budget) {
+    const uint64_t floor = out->reserve_floor;
+    out->reserve_floor = wddm_budget_reserve(fr, floor);
+    std::fprintf(stderr, "flyx-cuda: WDDM budget reserve %.0f MiB with %.0f MiB free (allocator floor %.0f MiB)\n",
+                 double(out->reserve_floor) / (1 << 20), double(fr) / (1 << 20), double(floor) / (1 << 20));
+  }
+#endif
   // A pass's rows (kMaxPrefillRows, 16,384): within CUDA's 65,535 on grid.y / grid.z, where per-row prefill kernels
   // put rows (k_round_rows_bf16, k_attention_combine, k_hc_rows, write_index/selected_attention,
   // k_rel_attention_combine/k_rel_bias_table/k_softcap_rows, ple, k_moe_weighted_sum; MoE tile groups keep
   // max_work_tiles within it), and past the widest pass a prefill loan took on real checkpoints: 13,312 rows (Flash-Next
   // UD-IQ2_XS at 128K on a 32 GB RTX 5090, the same width under a 65,535-row cap), 11,264 on a 16 GB RTX 5070 Ti.
   out->max_prefill_rows = kMaxPrefillRows;
+  card_of(&out->mem_card, &out->display);
   return 0;
 }
 
@@ -1192,6 +1283,8 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
   if (!out) return fail("missing model output");
   *out = nullptr;
   if (device_lost()) return fail_device_lost();
+  std::shared_ptr<DraftExperts> held_draft_experts;  // the model keeps them (flyx_bmodel::draft_experts)
+  DraftExperts* draft_blocks = nullptr;               // theirs, released once bind has copied them
   if (!desc || desc->n_weights < 0 || (desc->n_weights && !desc->weights) || desc->n_blocks < 0 ||
       (desc->n_blocks && !desc->blocks))
     return fail("invalid model tables");
@@ -1218,6 +1311,23 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     }
     if (!resolve_options(opts ? opts->options : nullptr, &resolved, &err)) return fail("options: " + err);
     if (!apply_weight_caps(opts, &resolved)) return fail("GPU residency cap exceeds INT_MAX");
+    // Draft-only experts held in fewer bits: everything below (the estimate, the plan, bind) reads their new views.
+    try {
+      auto de = std::make_shared<DraftExperts>();
+      const double t0 = load_clock();
+      if (draft_experts(*desc, resolved, true, de.get())) {
+        desc = &de->desc;
+        if (opts && opts->verbose)
+          std::fprintf(stderr,
+                       "flyx-cuda: draft-only experts: %d tensors, %.0f MiB as stored -> %.0f MiB as %s (%.2f s)\n",
+                       de->tensors, double(de->file_bytes) / (1 << 20), double(de->held_bytes) / (1 << 20),
+                       de->dtype == FLYX_DT_GGML_Q4_K ? "Q4_K" : "IQ4_XS", load_clock() - t0);
+        draft_blocks = de.get();
+        held_draft_experts = std::move(de);
+      }
+    } catch (const std::exception& e) {
+      return fail_exception(e, "open_model: draft-only experts: ");
+    }
     if (opts) {  // the core's CPU ledger (ABI 69): what the CPU pools take, and the machine's CPU
       resolved.cpu_cap = opts->cpu_cap;
       resolved.cpu_brand = opts->cpu_brand ? opts->cpu_brand : "";
@@ -1291,8 +1401,10 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
       resolved.expert_prefill_min = gemm_tuning_expert_prefill(resolved.kernels.tuning);
     if (!resolved.pdl_given) resolved.kernels.pdl = gemm_tuning_pdl(resolved.kernels.tuning);
     m = std::make_unique<flyx_bmodel>(std::move(resolved));
+    m->draft_experts = std::move(held_draft_experts);
     m->auto_from = auto_from;
     m->ple_placement = ple_placement;
+    m->ple_auto = !opts || opts->ple_placement == FLYX_PLE_AUTO;
     m->ple_hot_bytes = ple_hot_bytes;
     m->verbose = opts ? opts->verbose : 0;
     m->kv_fp8 = opts && opts->kv_fp8;
@@ -1320,6 +1432,12 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
   LoadTimes load_times{};
   try {
     CK(cudaSetDevice(kBackendDevice));
+    if (m->opt.strata_copy_timing && !m->opt.strata_copy_chunks) {
+      const auto timing = copy_ring_timing(kCopyChunksAuto);
+      if (m->verbose && timing.bytes_per_ms > 0)
+        std::fprintf(stderr, "flyx-cuda: copy timing %.1f GB/s, %.2f us per added node, %.0f%% overlap\n",
+                     timing.bytes_per_ms / 1e6, 1000 * timing.extra_node_ms, 100 * timing.overlap);
+    }
     CK(cudaFree(nullptr));  // the context, here rather than in the first upload
     if (m->opt.ddr_probe || (m->opt.expert_hybrid && m->opt.expert_hybrid_share == -3))
       m->ddr = machine_ddr_envelope(m->opt, m->verbose);
@@ -1396,6 +1514,15 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
   } catch (const std::exception& e) {
     m.reset();
     return fail_exception(e, "uploading weights: ");
+  }
+  // Bind copied the draft-only experts' blocks to the GPU and to the offload's own host pages (which the estimate's
+  // host bytes count) and reads none of them later: their heap copy goes, so the model holds no host memory the
+  // estimate leaves out.
+  if (draft_blocks) {
+    const uint64_t freed = draft_blocks->release_blocks();
+    if (m->verbose)
+      std::fprintf(stderr, "flyx-cuda: draft-only experts: %.0f MiB of re-quantized blocks released after bind\n",
+                   double(freed) / (1 << 20));
   }
   if (m->verbose) {
     std::fprintf(stderr, "flyx-cuda: weights %.2f GB on the GPU", m->bytes / 1e9);
@@ -1660,7 +1787,7 @@ const flyx_backend_api kApi = {
     encode_vision, prefill_ex, estimate_load, draft_weights_active, replay_head, prepare_strata_advice,
     request_boundary, set_expert_residency, measure_link_rate, plan_facts, plan_apply, prefill_rows_like,
     expert_cold_routes, host_copy_rate, estimate_cold_routes, measure_attention, qsa_fetch_rate, seq_limits,
-    keep_lent_pages, expert_cold_bytes,
+    keep_lent_pages, vision_room, expert_cold_bytes,
 };
 
 }  // namespace flyx::cuda

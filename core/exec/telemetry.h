@@ -7,12 +7,19 @@
 #include <cstdint>
 #include <deque>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "core/plan/budget.h"
 
 namespace flyx {
+
+// A request's images: how many, how many of them the GPU's memory capped (Engine::encode_image), the embedding rows
+// they took in its prompt, and the rows they take at their token budgets (more than `rows` where one was capped).
+struct ImageRows {
+  int images = 0, capped = 0, rows = 0, full_rows = 0;
+};
 
 // One finished request.
 struct RequestRecord {
@@ -27,6 +34,7 @@ struct RequestRecord {
   double tokens_per_round = 0;
   int drafted = 0, accepted_drafts = 0;  // drafts its rounds verified, and of them the ones accepted
   int tool_calls = 0, grammar_fixes = 0;
+  ImageRows images;               // its images (PreparedRequest::images)
   bool superseded = false;        // a newer request for the conversation cancelled this one
   std::string response_id;
   // A request that named its session (Request::session_key): the key's first 8 hex digits, and which slot it ran in.
@@ -60,8 +68,12 @@ struct ModelInfo {
   int max_ctx = 0, max_sessions = 0, full_context_sessions = 0;
   uint64_t ledger_budget = 0;     // device bytes the engine may use (0 = unknown)
   uint64_t device_reserve = 0;    // effective device VRAM reserve held back outside the ledger
+  plan::HostKeepProfile host_keep_profile;  // the load's measured host keep profile (what the next load's room reads)
   double load_s = 0;
   std::vector<LoadAdjustment> load_adjustments;
+  // Why the load reserved no session for the first request (Scheduler::reserve_session; empty: it did, or held its
+  // GPU memory): that request makes its own, and is refused where the memory is still refused then.
+  std::string unreserved;
   // Where memory cut the context under the one wanted (Engine::budget): which memory, the context wanted, whether
   // the one it has is short (kShortCtx), and the figures behind it: the GPU's part the sessions share and what holds
   // the rest, the host memory K/V may take.
@@ -101,6 +113,9 @@ struct TelemetrySnapshot {
   ModelInfo model;
   uint64_t ledger_used = 0;       // device bytes leased (weights, workspace, sessions)
   uint64_t host_mapped = 0;       // host bytes the sessions' K/V hold mapped for the device only (Engine)
+  // Host memory the model holds now that a switch to another gives back: its offloaded weights
+  // (Engine::host_weight_bytes) and its sessions' host leases (Engine::host_in_use, which grow as sessions are made).
+  uint64_t host_held = 0;
   struct Slot {
     int id = 0, tokens = 0, capacity = 0;
     uint64_t device_bytes = 0, host_bytes = 0;
@@ -117,6 +132,7 @@ struct TelemetrySnapshot {
   struct Totals {
     int64_t requests = 0, errors = 0, cancelled = 0, prompt_tokens = 0, reused_tokens = 0, output_tokens = 0,
             tool_calls = 0, grammar_fixes = 0;
+    int64_t images = 0, images_capped = 0;  // requests' images, and those the GPU's memory capped (ImageRows)
     // Requests that named a session and ran: on a slot their key last ran, on another key's slot whose whole
     // history they continue, on any other slot (a new one, one of no key, or one reclaimed from another key).
     int64_t keyed = 0, keyed_own = 0, keyed_adopted = 0, keyed_other = 0;
@@ -131,13 +147,24 @@ struct TelemetrySnapshot {
 // The names of FLYX_CLOCK_* bits ("power cap, thermal"); "" when none is set.
 std::string clock_limit_names(uint32_t bits);
 
+// What a switch to another model gives back of the one a snapshot shows, as the next load's room counts it: the GPU's
+// ledger budget for a model and the host memory it holds now.  None while no model is loaded: a keep-alive unload
+// gave its memory back already, which the free memory counts (the room is read as with no model served).
+struct SwitchRelease {
+  std::string device;
+  uint64_t gpu_budget = 0, host_held = 0;
+  plan::HostKeepProfile host_keep_profile;
+};
+std::optional<SwitchRelease> switch_release(const TelemetrySnapshot& t);
+
 class Telemetry {
  public:
   Telemetry();
   void loading();
-  void loaded(const ModelInfo& m, uint64_t ledger_used);
+  void loaded(const ModelInfo& m, uint64_t ledger_used, uint64_t host_held);
   void unloaded();
-  void memory(uint64_t ledger_used, uint64_t host_mapped, std::vector<TelemetrySnapshot::Slot> sessions);
+  void memory(uint64_t ledger_used, uint64_t host_mapped, uint64_t host_held,
+              std::vector<TelemetrySnapshot::Slot> sessions);
   // A request starts running; the id names it in the calls below.
   int start(const std::string& label, int session, int prompt_tokens, int max_new_tokens, std::string response_id = {});
   // Prompt tokens submitted so far (the first call: those reused, nothing submitted yet).

@@ -511,6 +511,94 @@ void test_max_rows_cap() {
   CHECK(c.go && c.rows <= 4096, "chosen rows must never exceed backend max_rows");
 }
 
+void test_request_cost_after_return() {
+  LoanRequest req = flash_next_request(131072);
+  const LoanChoice loan = plan_prefill_loan(req);
+  CHECK(loan.go, "the measured wide passes fund a round-trip loan");
+  if (!loan.go) return;
+  const PlanPoint permanent{loan.experts, req.base_point.device_positions, 0, req.base_point.strata_from, loan.rows};
+  RequestSpan span{req.from, req.to, req.to + 1, req.base_chunk, 1, 1.0};
+  const double move = loan_lend_ms(loan.lend_bytes, req.link) + loan.candidates.front().alloc_free_ms;
+  CHECK(loan_request_ms(req, loan, span) == loan.loan_ms +
+            request_cost(req.shape, req.base_point, span, req.link).decode_ms,
+        "the restored split prices decode and both residency legs remain in the loan bill");
+  const auto short_cost = measured_request_cost(req, permanent, span);
+  const double short_loan = loan_request_ms(req, loan, span);
+  span.end += 32768;
+  const auto long_cost = measured_request_cost(req, permanent, span);
+  CHECK(short_cost && long_cost && short_loan > short_cost->total() + move &&
+            loan_request_ms(req, loan, span) < long_cost->total() + move,
+        "a long reply can repay restoring residency where a short reply cannot");
+}
+
+void test_long_prompt_host_reads() {
+  PassTimes times;
+  times.add({512, 97, 350}, true);
+  times.add({2048, 97, 470}, true);
+  times.add({4096, 97, 950}, true);
+  LoanRequest req;
+  req.shape.experts = 128;
+  req.shape.topk = 8;
+  req.shape.moe_visits = 24;
+  req.shape.expert_bytes = 2000;
+  req.shape.kv_bytes = 1000;
+  req.shape.copy_bytes = 40;
+  req.base_point = {97, 24576, 0, 65536, 512};
+  req.to = 128000;
+  req.base_chunk = 512;
+  req.max_rows = 4096;
+  req.host_free = 10'000'000;
+  req.link.bytes_per_ms = 1'000'000;
+  req.workspace.measured = true;
+  req.weights_at = [](int e) { return std::make_pair(1'000'000ull * e, 1'000'000ull * (128 - e)); };
+  req.workspace_at = [](int rows) { return 1000ull * rows; };
+  req.pass_times = &times;
+  const RequestSpan span{0, req.to, req.to + 128, req.base_chunk, 1, 1.0};
+  PlanPoint permanent = req.base_point;
+  permanent.experts = 89;
+  permanent.rows = 2048;
+  const auto loan = plan_prefill_loan(req);
+  const auto kept = measured_request_cost(req, permanent, span);
+  CHECK(loan.go && loan.rows == 4096 && kept && kept->total() > loan_request_ms(req, loan, span),
+        "comparable host reads favor a wide loan and restored decode at the same placement");
+
+  req.base_point.hosted = 8;
+  permanent.hosted = 3;
+  const auto fewer_copies = measured_request_cost(req, permanent, span);
+  const RequestCost baseline{loan.loan_ms, request_cost(req.shape, req.base_point, span, req.link).decode_ms};
+  CHECK(fewer_copies && judge_switch(baseline, *fewer_copies, 8'000'000, PageWay::shrink, 0, req.link, {}, false).go,
+        "avoiding hosted copies can still pay for a permanent move");
+  permanent.rows = 8192;
+  CHECK(!measured_request_cost(req, permanent, span), "a width without a measured upper bound cannot beat the loan");
+}
+
+void test_measured_cost_of_other_requests() {
+  // The requests after this one are priced on the same timed passes (plan_estimate's horizon): each by its own prompt,
+  // not the one the loan request was built for.  The base's 512-row pass, 350 ms timed with no K/V in host memory.
+  PassTimes times;
+  times.add({512, 97, 350}, true);
+  LoanRequest req;
+  req.shape.experts = 128;
+  req.shape.topk = 8;
+  req.shape.moe_visits = 24;
+  req.shape.expert_bytes = 2000;
+  req.shape.kv_bytes = 1000;
+  req.base_point = {97, 1 << 20, 0, 1 << 20, 512};
+  req.from = 0;
+  req.to = 128000;  // the request the estimate is for
+  req.base_chunk = 512;
+  req.link.bytes_per_ms = 1'000'000;
+  req.pass_times = &times;
+  const RequestSpan four_k{0, 4096, 4096 + 64, 512, 1, 1.0}, follow_up{3072, 4096, 4096 + 64, 512, 1, 1.0};
+  const auto a = measured_request_cost(req, req.base_point, four_k);
+  const auto b = measured_request_cost(req, req.base_point, follow_up);
+  CHECK(a && std::fabs(a->prefill_ms - 8 * 350.0) < 1e-6,
+        "a 4,096-token request: eight 512-row passes at the timed 350 ms each");
+  CHECK(b && std::fabs(b->prefill_ms - 2 * 350.0) < 1e-6, "its follow-up reusing 3,072 tokens: two passes");
+  CHECK(a && std::fabs(a->decode_ms - request_cost(req.shape, req.base_point, four_k, req.link).decode_ms) < 1e-9,
+        "its decode as the link model prices the span's rounds");
+}
+
 }  // namespace
 
 int main() {
@@ -528,6 +616,9 @@ int main() {
   test_link_bound_base();
   test_streamed_layers();
   test_max_rows_cap();
+  test_request_cost_after_return();
+  test_long_prompt_host_reads();
+  test_measured_cost_of_other_requests();
   if (fails) {
     std::fprintf(stderr, "prefill_loan_test: %d failures\n", fails);
     return 1;

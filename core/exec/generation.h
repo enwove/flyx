@@ -33,6 +33,7 @@
 
 #include "core/exec/engine.h"
 #include "core/exec/reply_text.h"
+#include "core/exec/telemetry.h"
 #include "core/exec/thinking_budget.h"
 #include "core/session/session.h"
 #include "core/speculation/chooser.h"
@@ -120,6 +121,9 @@ struct GenerateResult {
   // first comes with the prompt's prefill, every other from a round: decode_rate and tokens a round count those.
   int output_tokens() const { return usage.new_tokens + (stop_token >= 0 ? 1 : 0); }
   std::string reuse;                      // how the prompt prefix was reused, or why it was not
+  // Its prompt's images: what the GPU's memory left them (Engine::encode_image), which a reply whose image was
+  // capped gives in its usage (PreparedRequest::images; the scheduler sets it as the request finishes).
+  ImageRows images;
   // The plan it ran on (Engine::plan_facts: the epoch, resident experts, the session's layout) and what its boundary
   // decided (Engine::plan_boundary: kept, why, or moved from and to).
   Engine::PlanFacts plan;

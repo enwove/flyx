@@ -7,6 +7,7 @@
 #include "backends/cuda/loader/ple_budget.h"
 #include "backends/cuda/runtime/ple_io.h"
 #include "core/exec/generation.h"
+#include "core/interfaces/options.h"
 #include "core/session/session.h"
 #include "tests/common/check.h"
 
@@ -19,6 +20,8 @@ const flyx_backend_api* backend;
 flyx_tensor_view table;
 decltype(table.read_at) read_row;
 std::atomic<bool> fail_next{false};
+std::atomic<int> reads{0};
+std::atomic<int> fail_after{-1};  // the reads to let through before one fails (negative: none fails)
 bool observed_reset = false;
 std::atomic<bool> read_failed{false};
 
@@ -31,7 +34,8 @@ int open_table(const flyx_model_desc* d, const flyx_open_options* opts, flyx_bmo
     table = *weight.t;
     read_row = table.read_at;
     table.read_at = [](const void* file, uint64_t at, void* dst, size_t bytes) {
-      if (fail_next.exchange(false)) {
+      ++reads;
+      if (fail_next.exchange(false) || fail_after.fetch_sub(1) == 0) {
         read_failed = true;
         return -1;
       }
@@ -77,6 +81,28 @@ void budget_boundaries() {
     check(!cuda::ple_fits_gpu(required - 1, total, weights, 131072, 8192), "one byte short falls back");
   }
   check(!cuda::ple_fits_gpu(UINT64_MAX, UINT64_MAX, 1, UINT64_MAX, 2), "oversized K/V does not wrap");
+
+  // Off the GPU: a whole table on the host only where it fits the host room and the pinned memory the plan's pinned
+  // pages leave.  The owner's 16 GB card and 32 GB desktop with Qwen4-35B-A3B UD-IQ4_XS: an 11.52 GB table, 6.63 GB of
+  // pinned expert pages, Windows' page-locked budget 15.92 GB less its reserve; 12.4 GB of host room left.
+  constexpr uint64_t gb = 1000000000ull;
+  const uint64_t table = 11520 * (gb / 1000), experts = 6630 * (gb / 1000), budget = 14920 * (gb / 1000);
+  const uint64_t room = cuda::ple_pinned_room(budget, 0, experts);
+  check(room == budget - experts, "the experts' pinned pages come out of the table's pinned room");
+  check(interfaces::host_ple_placement(table, true, 12400 * (gb / 1000), 64 * mib, room) == FLYX_PLE_HYBRID,
+        "a table past the pinned room is read from its file, through its row cache");
+  check(interfaces::host_ple_placement(table, true, 12400 * (gb / 1000), 0, room) == FLYX_PLE_DISK,
+        "and without a row cache, from its file alone");
+  check(interfaces::host_ple_placement(table, false, 12400 * (gb / 1000), 64 * mib, room) == FLYX_PLE_HOST,
+        "a table with no file to read stays whole on the host");
+  check(interfaces::host_ple_placement(table, true, table, 0, cuda::ple_pinned_room(budget, 0, 0)) == FLYX_PLE_HOST,
+        "with no pinned experts it fits both rooms whole");
+  check(interfaces::host_ple_placement(table, true, table - 1, 0, UINT64_MAX) == FLYX_PLE_DISK,
+        "the host room still bounds it where no pinned budget does");
+  check(cuda::ple_pinned_room(UINT64_MAX, 0, experts) == UINT64_MAX, "no pinned budget: no pinned bound");
+  check(cuda::ple_pinned_room(budget, experts, experts) == budget, "pins the open releases come back first");
+  check(cuda::ple_pinned_room(budget, 0, UINT64_MAX) == 0, "owing more than the budget leaves none");
+  check(cuda::ple_pinned_room(UINT64_MAX - 1, UINT64_MAX, 0) == UINT64_MAX - 1, "released pins do not wrap");
 }
 
 bool batch_recovery(Engine& engine, bool cuda_backend, std::string* err) {
@@ -101,7 +127,7 @@ bool batch_recovery(Engine& engine, bool cuda_backend, std::string* err) {
   // sequences and known failure; on CUDA the host callback owns the actual sticky error.
   int rc = cuda_backend ? backend->launch_batch(plans, seqs, gens, 2) :
       cuda::launch_serial_batch(2, [&](int i) { return i == 1 && fault ? -1 : 0; },
-                                [&](int i) { return backend->launch(plans[i], seqs[i], gens[i]); });
+                                [&](int i) { return backend->launch(plans[i], seqs[i], gens[i]); }, [](int) {});
   check(rc != 0, "latched error rejects the two-sequence batch");
   check(backend->read(healthy.seq(), &result) != 0, "batch rejection queued no round on the healthy sequence");
   for (int round = 0; round < 6; ++round) {
@@ -113,6 +139,93 @@ bool batch_recovery(Engine& engine, bool cuda_backend, std::string* err) {
     check(result.position == expected.position && result.n_tokens == 1 && result.tokens[0] == expected.tokens[0],
           "individual retry matches the control sequence");
   }
+  return true;
+}
+
+// A batch member whose round fails after another member's ran (cpu_ref computes each in turn: the second one's row
+// read fails): the batch is not refused, since the scheduler launches a refused batch's rounds again one by one and
+// the round that ran would run twice; the failure is the member's own, read from it.
+bool late_member_failure(Engine& engine, std::string* err) {
+  Session a(&engine), b(&engine), reference(&engine);
+  for (Session* s : {&a, &b, &reference})
+    if (!s->init(err)) return false;
+  const int32_t prompt[] = {42, 43, 44};
+  flyx_gen_params gen{};
+  auto* plan = engine.round_plan(0);
+  flyx_round_result want{};
+  for (Session* s : {&a, &b, &reference})
+    if (backend->prefill(engine.prefill_plan(), s->seq(), prompt, 3, &gen) || backend->read(s->seq(), &want))
+      return *err = backend->last_error(), false;
+  reads = 0;  // the reads one round makes: the reference's, as a's will be
+  if (backend->launch(plan, reference.seq(), &gen) || backend->read(reference.seq(), &want))
+    return *err = backend->last_error(), false;
+  const int per_round = reads.load();
+  check(per_round > 0, "a round reads its rows from the table's file");
+  read_failed = false;
+  fail_after = per_round;  // a's reads go through, b's first one fails
+  flyx_plan* plans[] = {plan, plan};
+  flyx_seq* seqs[] = {a.seq(), b.seq()};
+  const flyx_gen_params* gens[] = {&gen, &gen};
+  const int rc = backend->launch_batch(plans, seqs, gens, 2);
+  fail_after = -1;
+  check(read_failed, "the second member's row read failed");
+  check(rc == 0, "a member failing after another ran does not refuse the batch (its rounds would run again)");
+  flyx_round_result got{};
+  check(backend->read(a.seq(), &got) == 0 && got.position == want.position && got.n_tokens == want.n_tokens &&
+            got.tokens[0] == want.tokens[0],
+        "the member that ran reads its round");
+  check(backend->read(a.seq(), &got) != 0, "and that round only");
+  const bool b_failed = backend->read(b.seq(), &got) != 0;
+  check(b_failed && std::string(backend->last_error()).find("PLE") != std::string::npos,
+        "the member that failed reads its own failure");
+  return true;
+}
+
+// CUDA's serial batch (offloaded and PLE models) with its second member's submission failing after the first one's
+// round went out, as a refused graph, an expert page move or the launch itself can (a fake failure here): the batch is
+// not refused, since the scheduler launches a refused batch's rounds again one by one and the first member's would run
+// twice; the failure is kept for the failing member's read, and the member after it goes out as it would alone.
+bool serial_late_submit_failure(Engine& engine, std::string* err) {
+  Session a(&engine), b(&engine), c(&engine);
+  for (Session* s : {&a, &b, &c})
+    if (!s->init(err)) return false;
+  const int32_t prompt[] = {42, 43, 44};
+  flyx_gen_params gen{};
+  auto* plan = engine.round_plan(0);
+  flyx_round_result got{};
+  for (Session* s : {&a, &b, &c})
+    if (backend->prefill(engine.prefill_plan(), s->seq(), prompt, 3, &gen) || backend->read(s->seq(), &got))
+      return *err = backend->last_error(), false;
+  flyx_seq* seqs[] = {a.seq(), b.seq(), c.seq()};
+  std::vector<int> submitted, kept;
+  auto no_refusal = [](int) { return 0; };
+  auto keep = [&](int i) { kept.push_back(i); };
+  const int rc = cuda::launch_serial_batch(
+      3, no_refusal,
+      [&](int i) {
+        submitted.push_back(i);
+        return i == 1 ? -1 : backend->launch(plan, seqs[i], &gen);
+      },
+      keep);
+  check(rc == 0, "a member failing after another's round went out does not refuse the batch (it would run twice)");
+  check(submitted == std::vector<int>{0, 1, 2}, "the member after the failing one is submitted as it would be alone");
+  check(kept == std::vector<int>{1}, "the failure is kept for the failing member's own read");
+  for (Session* s : {&a, &c}) {
+    check(backend->read(s->seq(), &got) == 0, "a member that went out reads its round");
+    check(backend->read(s->seq(), &got) != 0, "and that round only");
+  }
+  check(backend->read(b.seq(), &got) != 0, "the failing member has no round to read");
+  submitted.clear();
+  kept.clear();
+  check(cuda::launch_serial_batch(
+            3, no_refusal,
+            [&](int i) {
+              submitted.push_back(i);
+              return -1;
+            },
+            keep) != 0 &&
+            submitted == std::vector<int>{0} && kept.empty(),
+        "the first member's failure refuses the batch before the next goes out");
   return true;
 }
 
@@ -162,7 +275,65 @@ bool session_recovery(const char* file, const char* backend_name, std::string* e
   if (run(session, recovered) || run(fresh, expected)) return false;
   check(session.seq() == original_seq && recovered.size() == 6 && recovered == expected,
         "a subsequent request on the original sequence matches a fresh session");
-  return batch_recovery(engine, std::string(backend_name) == "cuda", err);
+  const bool cuda_backend = std::string(backend_name) == "cuda";
+  if (!batch_recovery(engine, cuda_backend, err) || !serial_late_submit_failure(engine, err)) return false;
+  // CUDA reads a round's rows on its own stream after the launch (a failure latched for its read): no launch fails.
+  return cuda_backend || late_member_failure(engine, err);
+}
+
+// The engine resolves AUTO itself (the backend's estimate, or the host's room where the backend has none) and opens
+// with AUTO where that put the table in host memory: the backend then pins it where page-locked memory has room and
+// otherwise reads it from its file, where a table the options keep in host memory is copied whole (CUDA's bind.cpp).
+int open_placement = -1;
+int open_recording(const flyx_model_desc* d, const flyx_open_options* opts, flyx_bmodel** model) {
+  open_placement = opts ? opts->ple_placement : -1;
+  return open_table(d, opts, model);
+}
+// A device short of room for the table: AUTO's estimate puts it in host memory.
+int estimate_on_host(const flyx_model_desc* d, const flyx_open_options* opts, uint64_t free, uint64_t total,
+                     flyx_load_estimate* out) {
+  const int rc = backend->estimate_load(d, opts, free, total, out);
+  if (rc == 0 && opts && opts->ple_placement == FLYX_PLE_AUTO) out->ple_placement = FLYX_PLE_HOST;
+  return rc;
+}
+bool auto_keeps_fallback(const char* file, const char* backend_name, std::string* err) {
+  EngineOptions options;
+  options.backend = backend_name;
+  std::unique_ptr<os::DynLib> lib;
+  flyx_device_info device{};
+  if (!open_backend(options, &lib, &backend, &device, err)) return false;
+  auto delegated = *backend;
+  delegated.open = open_recording;
+  if (delegated.estimate_load) delegated.estimate_load = estimate_on_host;
+  flyx_test_delegate(&delegated);
+  options.backend = "test-host-kv";
+  options.max_ctx = 128;
+  options.speculative = false;
+  fail_after = -1;
+  for (const int placement : {int(FLYX_PLE_AUTO), int(FLYX_PLE_HOST)}) {
+    options.ple_placement = placement;
+    open_placement = -1;
+    Engine engine;
+    if (!engine.load(file, options, err)) return false;
+    check(open_placement == placement, placement == FLYX_PLE_AUTO
+                                           ? "a table AUTO puts in host memory opens as AUTO, its file the fallback"
+                                           : "a table the options keep in host memory opens as HOST");
+    Session session(&engine);
+    if (!session.init(err)) return false;
+    GenerateRequest request;
+    request.prompt = {42, 43, 44};
+    request.max_new_tokens = 2;
+    request.ignore_eos = true;
+    GenerateResult result;
+    int n = 0;
+    auto count = [&](std::string_view, const int32_t*, int tokens) {
+      n += tokens;
+      return true;
+    };
+    if (generate(session, request, count, &result, err)) return false;
+    check(n == 2, "and it generates");
+  }
+  return true;
 }
 }  // namespace
 
@@ -173,5 +344,7 @@ int main(int argc, char** argv) {
   std::string err;
   const bool ok = session_recovery(argv[1], argv[2], &err);
   check(ok, err);
+  err.clear();
+  check(auto_keeps_fallback(argv[1], argv[2], &err), err);
   return test::finish("ple_recovery");
 }

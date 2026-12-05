@@ -325,23 +325,27 @@ void bench_moe() {
   bench_moe_projection(FLYX_DT_GGML_Q4_K, true);
 }
 
-// Inkling-2-Mini's prefill MoE projections on GGML block experts and NVFP4 ones (GGML NVFP4's planes, random codes):
-// cuda_bench moepf [TYPE|all] [ROWS] [gu|down|both] [mmq|mma16|fp4] (mmq: the prompt passes' kernels; mma16: options
-// moe_mmq=0 and moe_nvfp4=0, the 16-row kernels with the rounds' bits; fp4: NVFP4 experts with NVFP4 inputs).
-// A bank of 128 experts, 8 a row, rows routed with a fixed skew (Zipf 0.8 over a shuffled bank, as real routers
-// favour some experts); gate|up K = 2304 with fused SiTU in float32, down K = 1152 into its slots and the weighted
-// sum.  3 warm-up and 10 timed calls, and the FNV-1a hash of the outputs (a kernel change that keeps the bits keeps
-// it).
+// Inkling-2-Mini's (or Qwen4-35B-A3B's) prefill MoE projections on GGML block experts and NVFP4 ones (GGML NVFP4's
+// planes, random codes): cuda_bench moepf [TYPE|all] [ROWS] [gu|down|both] [mmq|mma16|fp4] [inkling|qwen4] (mmq: the
+// prompt passes' kernels; mma16: options moe_mmq=0 and moe_nvfp4=0, the 16-row kernels with the rounds' bits; fp4:
+// NVFP4 experts with NVFP4 inputs).  Inkling-2-Mini: a bank of 128 experts, 8 a row, gate|up K = 2304 with fused SiTU
+// in float32, down K = 1152 into its slots and the weighted sum; Qwen4-35B-A3B: 256 experts, 8 a row, gate|up
+// K = 2048, down K = 512.  Rows routed with a fixed skew (Zipf 0.8 over a shuffled bank, as real routers favour some
+// experts); a type whose blocks do not divide K is skipped.  3 warm-up and 10 timed calls, and the FNV-1a hash of the
+// outputs (a kernel change that keeps the bits keeps it).
 void bench_moe_prefill(int argc, char** argv) {
-  constexpr int H = 2304, I = 1152, E = kMoeExperts, top = kMoeTopK;
   const std::string type = argc > 2 ? argv[2] : "all";
   const int rows = argc > 3 ? std::atoi(argv[3]) : 1024;
   const std::string which = argc > 4 ? argv[4] : "both";
   const std::string kernel = argc > 5 ? argv[5] : "mmq";
-  if (rows < 17 || rows > 4096 || (kernel != "mmq" && kernel != "mma16" && kernel != "fp4")) {
-    std::printf("usage: cuda_bench moepf [TYPE|all] [ROWS 17..4096] [gu|down|both] [mmq|mma16|fp4]\n");
+  const std::string shape = argc > 6 ? argv[6] : "inkling";
+  if (rows < 17 || rows > 4096 || (kernel != "mmq" && kernel != "mma16" && kernel != "fp4") ||
+      (shape != "inkling" && shape != "qwen4")) {
+    std::printf("usage: cuda_bench moepf [TYPE|all] [ROWS 17..4096] [gu|down|both] [mmq|mma16|fp4] [inkling|qwen4]\n");
     std::exit(2);
   }
+  const bool qwen4 = shape == "qwen4";
+  const int H = qwen4 ? 2048 : 2304, I = qwen4 ? 512 : 1152, E = qwen4 ? 256 : kMoeExperts, top = kMoeTopK;
   struct Case {
     int dtype;
     const char* name;
@@ -353,10 +357,15 @@ void bench_moe_prefill(int argc, char** argv) {
                         {FLYX_DT_GGML_Q2_0, "Q2_0", true},        {FLYX_DT_GGML_MXFP4, "MXFP4", true},
                         {FLYX_DT_GGML_IQ4_NL, "IQ4_NL", true},    {FLYX_DT_GGML_Q8_0, "Q8_0", false},
                         {FLYX_DT_GGML_Q8_0, "Q8_0", true},        {FLYX_DT_GGML_NVFP4, "NVFP4", false},
-                        {FLYX_DT_GGML_NVFP4, "NVFP4", true}};
+                        {FLYX_DT_GGML_NVFP4, "NVFP4", true},      {FLYX_DT_GGML_IQ4_XS, "IQ4_XS", false},
+                        {FLYX_DT_GGML_Q5_K, "Q5_K", false},       {FLYX_DT_GGML_IQ3_S, "IQ3_S", false},
+                        {FLYX_DT_GGML_Q3_K, "Q3_K", false},       {FLYX_DT_GGML_Q6_K, "Q6_K", false},
+                        {FLYX_DT_GGML_Q4_K, "Q4_K", true},        {FLYX_DT_GGML_Q5_K, "Q5_K", true},
+                        {FLYX_DT_GGML_Q6_K, "Q6_K", true},        {FLYX_DT_GGML_IQ4_XS, "IQ4_XS", true}};
   header();
-  std::printf("Inkling-2-Mini prefill experts, E=%d top=%d, %d rows, Zipf 0.8 routes\n"
-              "op      format    rows       us   eff_TOPS  checksum\n", E, top, rows);
+  std::printf("%s prefill experts, H=%d I=%d E=%d top=%d, %d rows, Zipf 0.8 routes\n"
+              "op      format    rows       us   eff_TOPS  checksum\n",
+              qwen4 ? "Qwen4-35B-A3B" : "Inkling-2-Mini", H, I, E, top, rows);
   blocks_init();
   // Routes: each row takes `top` distinct experts drawn with weights 1 / (rank + 1)^0.8 of a shuffled bank.
   std::vector<int> routes(size_t(rows) * top);

@@ -25,9 +25,16 @@ int main() {
   m.device = "test device";
   m.max_ctx = 1024;
   const double before_load = os::unix_seconds();
-  t.loaded(m, 123);
-  t.memory(456, 789, {{2, 300}, {1, 40}});
+  m.ledger_budget = 1000;
+  t.loaded(m, 123, 50);
   t.snapshot(&s);
+  check(s.host_held == 50 && switch_release(s) && switch_release(s)->host_held == 50 &&
+            switch_release(s)->gpu_budget == 1000 && switch_release(s)->device == "test device",
+        "loaded: what a switch gives back, the host memory held at the load");
+  t.memory(456, 789, 4096 + 50, {{2, 300}, {1, 40}});
+  t.snapshot(&s);
+  check(s.host_held == 4096 + 50 && switch_release(s)->host_held == 4096 + 50,
+        "a session's host lease made since the load: a switch gives it back too");
   check(s.loaded_at >= before_load && s.loaded_at <= os::unix_seconds(), "loaded: when, for the last request's figures");
   check(s.phase == TelemetrySnapshot::kIdle && s.loaded && s.model.device == "test device" && s.ledger_used == 456 &&
             s.host_mapped == 789 &&
@@ -182,6 +189,10 @@ int main() {
   check(s.phase == TelemetrySnapshot::kUnloaded && !s.loaded && s.sessions.empty() && s.host_mapped == 0 &&
             s.totals.requests == 3 && s.loaded_at == 0,
         "unloaded: no sessions, totals kept");
+  // A keep-alive unload keeps the model's description (the dashboard names it): its memory is back, and nothing a
+  // switch would give back is left to count (its budget and host memory counted again, the next model looked to fit).
+  check(s.model.device == "test device" && s.model.ledger_budget == 1000 && s.host_held == 0 && !switch_release(s),
+        "unloaded: the model described, nothing for a switch to give back");
 
   return flyx::test::finish("telemetry_test");
 }

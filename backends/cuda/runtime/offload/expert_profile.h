@@ -27,6 +27,10 @@ uint64_t fingerprint_bytes(uint64_t h, const void* data, size_t bytes);
 // A tensor's part of the fingerprint: its format, shape and size, and its bytes: all of them (whole), else the first
 // and last 64 KiB.
 uint64_t fingerprint_tensor(uint64_t h, const flyx_tensor_view* v, bool whole);
+// A view a load holds in place of its file's (loader/draft_experts.h: draft-only experts in another block type), read
+// by fingerprint_tensor as that file's view, so a model's profiles keep their names whatever type those are held in,
+// and an estimate (whose views still point at the file's bytes) names the ones its open reads.  source null forgets.
+void hold_view_source(const flyx_tensor_view* held, const flyx_tensor_view* source);
 
 std::filesystem::path expert_profile_folder(const std::string& option);
 std::filesystem::path expert_profile_file(const std::filesystem::path& folder, uint64_t fingerprint);

@@ -1,7 +1,8 @@
 # Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 """Check the Model page with Playwright against a stubbed server: the model served with its load settings (what a
-reload posts, the command line as real shells read it), a context memory cut short and why, the library (Hugging
-Face; this machine's folders with their models), a server with nothing loaded, and the Overview's way to the library.
+reload posts, --prefer kept, the command line as real shells read it), a context memory cut short and why, the
+library (Hugging Face; this machine's folders with their models), a server with nothing loaded, the load settings a
+load's gear opens before it starts (what the first load posts), and the Overview's way to the library.
 Use --browser msedge for Edge."""
 import argparse
 import base64
@@ -111,8 +112,9 @@ FOUND_PAGE2 = {"query": "", "family": True, "architectures": ["qwen35", "qwen3",
 DRAFTER_KINDS = {"./another.gguf": "mtp", "./new-mtp.gguf": "mtp", "./drafts/Speedy": "dspark"}
 
 
-def repository(repo_spec, helper_cached=False, mtp_read=True):
-    """GET /v1/hub/files: REPO as this build runs it, a dflash GGUF drafter repo, a safetensors drafter repo, or unsupported."""
+def repository(repo_spec, helper_cached=False, mtp_read=True, uncached=()):
+    """GET /v1/hub/files: REPO as this build runs it, a dflash GGUF drafter repo, a safetensors drafter repo, or unsupported.
+    uncached: REPO's quantizations not in the cache at the revision asked for."""
     repo, _, rev = repo_spec.partition("@")
     rev_sfx = f"@{rev}" if rev and rev != "main" else ""
     if repo == "acme/Model-DFlash2-GGUF":
@@ -122,12 +124,12 @@ def repository(repo_spec, helper_cached=False, mtp_read=True):
                 "companions": [{"name": repo + ":helper.gguf" + rev_sfx, "path": "helper.gguf",
                                 "file": "helper.gguf", "kind": "dspark" if helper_cached else "drafter",
                                 "drafter_kind": "dspark" if helper_cached else "",
-                                "size": int(0.5 * GB), "cached": helper_cached, "disk": None, "default": True},
+                                "size": int(0.5 * GB), "cached": helper_cached, "default": True},
                                # Named as DSpark's, its header not read (not in the cache): listed by its name, its
                                # mode left to the loader (drafter_kind empty).
                                {"name": repo + ":dspark-Misnamed-Q8_0.gguf" + rev_sfx, "path": "dspark-Misnamed-Q8_0.gguf",
                                 "file": "dspark-Misnamed-Q8_0.gguf", "kind": "dspark", "drafter_kind": "",
-                                "size": int(0.4 * GB), "cached": False, "disk": None, "default": False}],
+                                "size": int(0.4 * GB), "cached": False, "default": False}],
                 "info": {"downloads": 12, "likes": 1, "updated": "2026-11-24T02:15:52.000Z", "license": "apache-2.0",
                          "pipeline": "text-generation", "gated": False, "architecture": "dflash",
                          "context": 1048576, "parameters": 495000000}}
@@ -170,18 +172,17 @@ def repository(repo_spec, helper_cached=False, mtp_read=True):
             "mmproj": {"path": "mmproj-BF16.gguf", "size": int(0.9 * GB), "cached": True} if runs else None,
             "companions": [
                 {"name": repo + ":mtp.gguf" + rev_sfx, "path": "MTP/mtp.gguf", "file": "mtp.gguf", "kind": "mtp",
-                 "drafter_kind": "mtp" if mtp_read else "", "size": int(0.6 * GB), "cached": True, "disk": None,
-                 "default": True},
+                 "drafter_kind": "mtp" if mtp_read else "", "size": int(0.6 * GB), "cached": True, "default": True},
                 {"name": repo + ":mmproj-BF16.gguf" + rev_sfx, "path": "mmproj-BF16.gguf", "file": "mmproj-BF16.gguf", "kind": "mmproj",
-                 "size": int(0.9 * GB), "cached": True, "disk": None, "default": True},
+                 "size": int(0.9 * GB), "cached": True, "default": True},
                 {"name": repo + ":mmproj-F16.gguf" + rev_sfx, "path": "mmproj-F16.gguf", "file": "mmproj-F16.gguf", "kind": "mmproj",
-                 "size": int(0.9 * GB), "cached": False, "disk": None, "default": False},
+                 "size": int(0.9 * GB), "cached": False, "default": False},
             ] if runs else [],
             "info": {"downloads": 7383193, "likes": 6300, "updated": "2026-11-12T02:15:52.000Z", "license": "apache-2.0", "pipeline": None,
                      "gated": False, "architecture": "qwen35" if runs else "gemma4", "context": 262144, "parameters": 27320697856},
             "ggufs": [{"name": repo + ":" + q + rev_sfx, "quant": q, "size": int(s * GB), "split": False, "parts": 1, "complete": True, "cached": c and runs,
                        "disk": CACHE + "\\" + repo.split("/")[1].replace("-GGUF", "") + "-" + q + ".gguf" if c and runs else None}
-                      for q, s, c in quants]}
+                      for q, s, c in ((q, s, c and q not in uncached) for q, s, c in quants)]}
 
 
 LISTING = {"path": PICKED, "parent": "E:\\", "kind": "dir", "dirs": [],
@@ -219,6 +220,7 @@ class Server:
 
     def __init__(self, page, tm, dialog=(200, LISTING), gpu_apps=None, catalog=None, folders=None):
         self.tm, self.dialog, self.posted, self.deleted, self.dialogs = tm, dialog, [], [], []
+        self.load_error = None  # what POST /v1/load refuses with (HTTP 400), when set
         self.gpu_apps = copy.deepcopy(gpu_apps) if gpu_apps is not None else None
         self.catalog = catalog if catalog is not None else CATALOG
         self.folders = folders if folders is not None else FOLDERS
@@ -239,6 +241,8 @@ class Server:
         query = parse_qs(urlparse(url).query)
         if method == "POST" and url.endswith("/v1/load"):
             self.posted.append(route.request.post_data_json)
+            if self.load_error:
+                return route.fulfill(status=400, json={"error": {"message": self.load_error, "type": "invalid_request_error"}})
             return route.fulfill(json={})
         if method == "GET" and "/v1/device/processes" in url:
             kind = query.get("kind", ["vram"])[0]
@@ -331,7 +335,8 @@ class Server:
             if self.files_fail:
                 status, msg = self.files_fail
                 return route.fulfill(status=status, json={"error": {"message": msg}})
-            res = repository(query["repo"][0], getattr(self, "helper_cached", False), getattr(self, "mtp_read", True))
+            res = repository(query["repo"][0], getattr(self, "helper_cached", False), getattr(self, "mtp_read", True),
+                             getattr(self, "uncached", ()))
             res["endpoint"] = self.hub_endpoint
             return route.fulfill(json=res)
         if "/v1/hub/dir" in url:
@@ -487,6 +492,19 @@ def check_commands(page, open_page, want):
         sh_text = p2.locator("#mf-cmd").inner_text()
         assert sh_text.startswith(want_sh), sh_text
         p2.close()
+
+
+def check_prefer(open_page, want):
+    """A load's --prefer (the tier a repository's flyx-tiers.json picks) kept by a reload of other settings."""
+    for prefer in ("quality", "context", None):
+        loaded = dict(want, prefer=prefer) if prefer else dict(want)
+        page, server = open_page(telemetry(loaded))
+        page.locator("#mf-ctx").fill("4096")
+        args = command(page)
+        assert (args[args.index("--prefer") + 1] if "--prefer" in args else None) == prefer, args
+        confirm(page, "#mf-reload", "Reload")
+        assert server.posted[-1]["prefer"] == prefer, server.posted[-1]
+        page.close()
 
 
 def check_drafters(page, server, want):
@@ -1180,8 +1198,9 @@ def check_local(page, server):
 
 
 def check_switch_companions(open_page, want):
-    """Switching to another model drops the served model's companions and API id unless picked or edited for the switch."""
-    served = dict(want, model=FOLDER + "\\Qwen3.8-27B.gguf", name="served-alias",
+    """Switching to another model drops the served model's companions, API id and --prefer unless picked or edited for
+    the switch."""
+    served = dict(want, model=FOLDER + "\\Qwen3.8-27B.gguf", name="served-alias", prefer="quality",
                   drafter="dflash2", drafters=["acme/Tiny-27B-DFlash2"],
                   mmproj=FOLDER + "\\mmproj-Qwen3.8.gguf",
                   vision_device="host", vision_quant="nvfp4", vision_max_tokens=1024)
@@ -1198,7 +1217,8 @@ def check_switch_companions(open_page, want):
     confirm(page, "#mf-load", "Switch")
     body = server.posted[-1]
     assert body["model"] == FOLDER + "\\Other-12B-Q5_K_M.gguf", body
-    assert (body["mmproj"], body["drafter"], body["drafters"], body["name"]) == (None, "", [], None), body
+    assert (body["mmproj"], body["drafter"], body["drafters"], body["name"], body["prefer"]) == (
+        None, "", [], None, None), body
     assert (body["ctx"], body["kv"], body["kv_gpu"], body["kv_ram"], body["speculative"]) == (
         want["ctx"], want["kv"], want["kv_gpu"], want["kv_ram"], True), body
     assert (body["vision"], body["vision_device"], body["vision_quant"], body["vision_max_tokens"]) == (
@@ -1206,7 +1226,7 @@ def check_switch_companions(open_page, want):
     # The command line for the chosen other model agrees: no stale companion or alias flags.
     args = command(page)
     assert args[2] == FOLDER + "\\Other-12B-Q5_K_M.gguf", args
-    assert not ({"--mmproj", "--drafter", "--drafter-file", "--name"} & set(args)), args
+    assert not ({"--mmproj", "--drafter", "--drafter-file", "--name", "--prefer"} & set(args)), args
     # Switching to a Hugging Face model likewise drops stale companions.
     view(page, "library")
     page.locator('#src-seg [data-src="hub"]').click()
@@ -1214,7 +1234,8 @@ def check_switch_companions(open_page, want):
     confirm(page, "#mf-load", "Switch")
     body = server.posted[-1]
     assert body["model"] == REPO + ":Q5_K_M", body
-    assert (body["mmproj"], body["drafter"], body["drafters"], body["name"]) == (None, "", [], None), body
+    assert (body["mmproj"], body["drafter"], body["drafters"], body["name"], body["prefer"]) == (
+        None, "", [], None, None), body
     # Explicitly picking a new projector for the switch keeps that projector while still dropping stale drafter/name.
     view(page, "library")
     page.locator('#src-seg [data-src="local"]').click()
@@ -1278,23 +1299,33 @@ def check_switch_companions(open_page, want):
     page.close()
 
 
+# What a load from the library posts with nothing served and its settings never opened: the defaults, as before the
+# settings could be opened first.  kv "auto": the engine's default, not the server's --kv (null would keep that);
+# kv_gpu, vram_reserve and ram_reserve null, so that the server's --kv-gpu, --vram-reserve and --ram-reserve hold.
+DEFAULT_LOAD = {"ctx": None, "kv": "auto", "kv_ram": "auto", "kv_gpu": None, "vram_reserve": None, "ram_reserve": None,
+                "name": None, "lora": None, "prefer": None, "speculative": True, "drafter": "", "drafters": [],
+                "width": None, "draft_trees": None, "lookup": True, "draft_head": None, "draft_weights": None,
+                "vision": True, "mmproj": None, "vision_device": "disk", "vision_quant": "q8", "vision_max_tokens": None}
+
+
+def posting(page, button):
+    """Clicks `button` and waits for the POST /v1/load it makes."""
+    with page.expect_request(lambda r: r.method == "POST" and r.url.endswith("/v1/load")):
+        page.locator(button).click()
+
+
 def check_nothing_served(page, server, remembered):
-    """No model: the library first; no settings to show, so a load takes the defaults; the last load as it was."""
+    """No model: the library first; a load whose settings were never opened takes the defaults; the last load as it
+    was."""
     expect(page.locator("#mv-library")).to_be_visible()
     expect(page.locator("#mv-state")).to_have_count(0)
     page.locator('#mf-files .mrow[data-name$=":Q5_K_M"]').click()
     expect(page.locator("#mf-load")).to_have_text("Load model")
-    expect(page.locator("#mf-tosettings")).to_have_count(0)
+    expect(page.locator("#mf-gear")).to_be_visible()
     expect(page.locator("#hf-drafters .btn")).to_have_count(0)
-    with page.expect_request(lambda r: r.method == "POST" and r.url.endswith("/v1/load")):
-        page.locator("#mf-load").click()
+    posting(page, "#mf-load")
     expect(page.locator("#mv-current")).to_be_visible()
-    body = server.posted[-1]
-    # kv "auto": the engine's default, not the server's --kv (null would keep that);
-    # vram_reserve/ram_reserve stay null so CLI --vram-reserve / --ram-reserve are preserved on first load.
-    assert (body["model"], body["ctx"], body["kv"], body["kv_ram"], body["kv_gpu"], body["speculative"], body["drafter"], body["drafters"]) == \
-        (REPO + ":Q5_K_M", None, "auto", "auto", None, True, "", []), body
-    assert body["vram_reserve"] is None and body["ram_reserve"] is None, body
+    assert server.posted[-1] == dict(DEFAULT_LOAD, model=REPO + ":Q5_K_M"), server.posted[-1]
     expect(page.locator("#mf-settings")).to_have_count(0)
     expect(page.locator("#ld-reload")).to_be_hidden()
     expect(page.locator("#ld-unload")).to_be_hidden()
@@ -1311,6 +1342,183 @@ def check_nothing_served(page, server, remembered):
     page.locator("#act-explore").click()
     expect(page.locator("#tab-model")).to_be_visible()
     expect(page.locator("#mv-library")).to_be_visible()
+
+
+def check_settings_before_load(open_page, remembered):
+    """Nothing served: a load's gear opens the same load settings over the library, from the defaults such a load takes
+    and with what is known of the model before it loads; what is chosen there goes with that first load, in its one
+    POST /v1/load, and a field the server refuses says why there.  Beside "Load the last model again" they start from
+    that load, which goes as it was when they are left unloaded."""
+    page, server = open_page(telemetry(None, remembered))
+    expect(page.locator("#mv-library")).to_be_visible()
+    page.locator('#mf-files .mrow[data-name$=":Q5_K_M"]').click()
+    gear, dialog = page.locator("#mf-gear"), page.locator("#mf-gear-dialog")
+    expect(gear).not_to_have_class(re.compile(r"\bon\b"))
+    gear.click()
+    expect(dialog).to_be_visible()
+    expect(page.locator("#mf-gear-model")).to_have_text(REPO + ":Q5_K_M")
+    facts = page.locator("#mf-gear-facts")  # the file's size, the repository's own context, the fit the server counted
+    expect(facts).to_contain_text("19.4 GB")
+    expect(facts).to_contain_text("262,144")
+    expect(facts.locator(".tag2")).to_have_count(1)
+    expect(dialog.locator("#mf-settings")).to_have_count(1)
+    expect(page.locator("#mf-settings")).to_have_count(1)  # the one panel, no copy of it elsewhere on the page
+    expect(page.locator("#mf-ctx")).to_have_value("")
+    expect(page.locator("#mf-reset")).to_have_count(0)  # the defaults: nothing changed
+    expect(page.locator("#mf-reload")).to_have_count(0)
+    page.locator("#mf-ctx").fill("4096")
+    page.locator("#mf-kv").select_option("16")
+    page.locator("#mf-name").fill("tiny-chat")
+    expect(page.locator('[data-k="ctx"] .was')).to_have_text("was auto")
+    page.locator('#lset-tabs [data-stab="spec"]').click()
+    expect(page.locator("#sd-base")).to_be_visible()  # the drafters verified for the model chosen, offered before it loads
+    page.locator("#sd-on").uncheck(force=True)
+    expect(page.locator('#lset-tabs [data-stab="spec"] .sum')).to_have_text("off")
+    for flag in ("--ctx 4096", "--kv 16", "--no-spec", "--name tiny-chat"):
+        expect(page.locator("#mf-cmd")).to_contain_text(flag)
+    expect(page.locator("#mf-reset")).to_have_text("Reset to the defaults")
+    page.locator("#mf-gear-done").click()
+    expect(dialog).to_have_count(0)
+    expect(gear).to_have_class(re.compile(r"\bon\b"))
+    expect(gear.locator(".n")).to_have_text("4")
+    for said in ("context 4096", "KV 16-bit", "drafting off"):
+        expect(page.locator("#mf-chosen-s")).to_contain_text(said)
+    # A field the server refuses: its reason in the settings, which stay open for the fix.
+    gear.click()
+    page.locator('#lset-tabs [data-stab="vision"]').click()
+    page.locator("#vs-maxtok").fill("8")
+    server.load_error = '"vision_max_tokens": 16 to 1048576, or null for auto'
+    page.locator("#mf-gear-load").click()
+    expect(page.locator("#mf-setmsg")).to_have_text(server.load_error)
+    expect(dialog).to_be_visible()
+    assert server.posted[-1]["vision_max_tokens"] == 8, server.posted[-1]
+    server.load_error = None
+    page.locator("#vs-maxtok").fill("")
+    posted = len(server.posted)
+    posting(page, "#mf-gear-load")
+    expect(dialog).to_have_count(0)
+    expect(page.locator("#mv-current")).to_be_visible()
+    assert len(server.posted) == posted + 1, server.posted[posted:]
+    assert server.posted[-1] == dict(DEFAULT_LOAD, model=REPO + ":Q5_K_M", ctx=4096, kv="16", name="tiny-chat",
+                                     speculative=False), server.posted[-1]
+    # Beside "Load the last model again": that load's settings; left without loading it, nothing of them stays.
+    page.locator("#ld-again-gear").click()
+    expect(dialog).to_be_visible()
+    expect(page.locator("#mf-gear-model")).to_have_text(remembered["model"])
+    expect(page.locator('#lset-tabs [data-stab="vision"]')).to_have_attribute("aria-selected", "true")  # as left
+    page.locator('#lset-tabs [data-stab="general"]').click()
+    expect(page.locator("#mf-ctx")).to_have_value("8192")
+    expect(page.locator("#mf-kv")).to_have_value("fp8")
+    expect(page.locator("#mf-kvgpu")).to_have_value("0")
+    expect(page.locator("#mf-reset")).to_have_count(0)
+    page.locator("#mf-ctx").fill("16384")
+    expect(page.locator('[data-k="ctx"] .was')).to_have_text("was 8192")
+    expect(page.locator("#mf-reset")).to_have_text("Reset to the last load")
+    expect(page.locator("#mf-gear-done")).to_have_text("Cancel")
+    page.keyboard.press("Escape")
+    expect(dialog).to_have_count(0)
+    posting(page, "#ld-again")
+    assert server.posted[-1] == remembered, server.posted[-1]
+    page.locator("#ld-again-gear").click()
+    expect(page.locator("#mf-ctx")).to_have_value("8192")
+    page.locator("#mf-ctx").fill("16384")
+    posting(page, "#mf-gear-load")
+    expect(dialog).to_have_count(0)
+    body = server.posted[-1]
+    assert {k: body[k] for k in remembered} == dict(remembered, ctx=16384), body
+    view(page, "library")  # the library's settings as they were before
+    expect(page.locator("#mf-chosen-s")).to_contain_text("context 4096")
+    page.close()
+
+    # Companions picked in the list go into the settings the gear opens, and the load takes them from there.
+    page, server = open_page(telemetry(None, remembered))
+    page.locator('#mf-files .mrow[data-name$=":Q5_K_M"]').click()
+    page.locator('#hf-companions .mrow[data-comp$=":mtp.gguf"]').click()
+    page.locator('#hf-companions .mrow[data-comp$=":mmproj-F16.gguf"]').click()
+    page.locator("#mf-gear").click()
+    page.locator('#lset-tabs [data-stab="spec"]').click()
+    expect(page.locator("#sd-file")).to_have_value(REPO + ":mtp.gguf")
+    page.locator('#lset-tabs [data-stab="vision"]').click()
+    expect(page.locator("#vs-file")).to_have_value(REPO + ":mmproj-F16.gguf")
+    page.locator("#mf-gear-close").click()
+    expect(page.locator("#hf-companions .mrow.sel")).to_have_count(0)
+    posting(page, "#mf-load")
+    body = server.posted[-1]
+    assert (body["drafter"], body["drafters"], body["mmproj"]) == ("mtp", [REPO + ":mtp.gguf"], REPO + ":mmproj-F16.gguf"), body
+    page.close()
+
+    # Like the list's picks, those companions go with that model's load only: another model chosen (another
+    # quantization, another model on this machine), they leave the settings and its load takes the defaults again; a
+    # drafter typed in the settings since is a setting, and stays.
+    page, server = open_page(telemetry(None, remembered))
+    gear_on = re.compile(r"\bon\b")
+    other = "acme/Tiny-4B-GGUF:Q8_0"
+
+    def move_companions():
+        row = page.locator('#mf-files .mrow[data-name$=":Q5_K_M"]')
+        if row.get_attribute("aria-selected") != "true":  # a click on the row chosen unchooses it
+            row.click()
+        expect(row).to_have_attribute("aria-selected", "true")
+        page.locator('#hf-companions .mrow[data-comp$=":mtp.gguf"]').click()
+        page.locator('#hf-companions .mrow[data-comp$=":mmproj-F16.gguf"]').click()
+        page.locator("#mf-gear").click()
+        page.locator('#lset-tabs [data-stab="spec"]').click()
+        expect(page.locator("#sd-file")).to_have_value(REPO + ":mtp.gguf")
+        page.locator("#mf-gear-done").click()
+        expect(page.locator("#mf-gear")).to_have_class(gear_on)
+
+    move_companions()
+    page.locator('#mf-files .mrow[data-name$=":Q4_K_M"]').click()
+    expect(page.locator("#mf-gear")).not_to_have_class(gear_on)
+    page.locator('#mf-files .mrow[data-name$=":Q5_K_M"]').click()  # back: they went, as from the list's own
+    expect(page.locator("#mf-gear")).not_to_have_class(gear_on)
+    posting(page, "#mf-load")
+    assert server.posted[-1] == dict(DEFAULT_LOAD, model=REPO + ":Q5_K_M"), server.posted[-1]
+    view(page, "library")
+    move_companions()
+    page.locator("#mf-gear").click()
+    page.locator('#lset-tabs [data-stab="spec"]').click()
+    page.locator("#sd-file").fill("./another.gguf")
+    page.locator("#mf-gear-done").click()
+    page.locator('#mf-files .mrow[data-name$=":Q4_K_M"]').click()
+    posting(page, "#mf-load")
+    body = server.posted[-1]
+    assert (body["model"], body["drafters"], body["mmproj"]) == (REPO + ":Q4_K_M", ["./another.gguf"], None), body
+    page.close()
+    page, server = open_page(telemetry(None, remembered))
+    move_companions()
+    page.locator('#src-seg [data-src="local"]').click()
+    page.locator('#lc-list .prow.model[data-model="' + other + '"]').click()
+    expect(page.locator("#mf-chosen")).to_have_text(other)
+    expect(page.locator("#mf-gear")).not_to_have_class(gear_on)
+    posting(page, "#mf-load")
+    assert server.posted[-1] == dict(DEFAULT_LOAD, model=other), server.posted[-1]
+    page.close()
+
+
+def check_settings_over_library(open_page, want):
+    """A model served: the gear opens the same panel over the library, a change counted from what is loaded, and the
+    Current model view leaves its copy out meanwhile; the switch it starts takes the settings."""
+    page, server = open_page(telemetry(want))
+    view(page, "library")
+    page.locator('#mf-files .mrow[data-name$=":Q5_K_M"]').click()
+    page.locator("#mf-gear").click()
+    expect(page.locator("#mf-gear-dialog")).to_be_visible()
+    expect(page.locator("#mf-settings")).to_have_count(1)
+    expect(page.locator("#mf-kvgpu")).to_have_value("0")
+    page.locator("#mf-ctx").fill("4096")
+    expect(page.locator('[data-k="ctx"] .was')).to_have_text("was 8192")
+    expect(page.locator("#mf-reset")).to_have_text("Reset to what is loaded")
+    expect(page.locator("#mf-reload")).to_have_count(0)
+    expect(page.locator("#mf-gear-load")).to_have_text("Switch to this model")
+    page.locator("#mf-gear-load").click()
+    with page.expect_request(lambda r: r.method == "POST" and r.url.endswith("/v1/load")):
+        page.locator(".modal:not(.lset-modal)").get_by_role("button", name="Switch").click()
+    body = server.posted[-1]
+    assert (body["model"], body["ctx"], body["kv"], body["kv_gpu"]) == (REPO + ":Q5_K_M", 4096, "fp8", 0), body
+    expect(page.locator("#mf-gear-dialog")).to_have_count(0)
+    expect(page.locator("#mv-current #mf-settings")).to_be_visible()
+    page.close()
 
 
 def check_fit(open_page, remembered):
@@ -1364,7 +1572,7 @@ def check_fit(open_page, remembered):
     # A model served, loaded by the repository's name alone: the others against its budget (the engine's, other
     # programs and the reserve out); its own row (the file GET /v1/load says it serves) by the engine's own bill, as
     # the one served.  11.9 GB of the 12 GB budget used: the ledger takes no more than its budget.
-    served = dict(remembered, model=REPO, lora="acme/Tiny-27B-coder-lora", name="tiny-api",
+    served = dict(remembered, model=REPO, lora="acme/Tiny-27B-coder-lora", name="tiny-api", prefer="quality",
                   mmproj=REPO + ":mmproj-BF16.gguf", drafter="mtp", drafters=[REPO + ":mtp.gguf"])
     tm = telemetry(served)
     tm["load"]["loaded_file"] = CACHE + "\\Tiny-27B-Q4_K_M.gguf"
@@ -1378,19 +1586,132 @@ def check_fit(open_page, remembered):
     title_has(page, "Q4_K_M", "11.1", "11.2 GiB")
     expect(page.locator('#mf-files .mrow[data-name$=":Q4_K_M"] .tag2.live')).to_have_count(1)  # "serving"
     # Its row chosen: the model served, nothing to switch to; a setting changed, a reload of the load as it was asked
-    # (by the repository's name), its LoRA, projector, drafter and API name kept.
+    # (by the repository's name), its LoRA, projector, drafter, API name and --prefer kept, the command line the same.
     page.locator('#mf-files .mrow[data-name$=":Q4_K_M"]').click()
     expect(page.locator("#mf-load")).to_have_text("Loaded")
     expect(page.locator("#mf-load")).to_be_disabled()
     expect(page.locator("#mf-chosen-s")).to_contain_text("This is the model being served.")
     view(page, "current")
     page.locator("#mf-ctx").fill("4096")
+    args = command(page)
+    assert args[2] == REPO and args[args.index("--prefer") + 1] == "quality" and "4096" in args, args
     view(page, "library")
     expect(page.locator("#mf-load")).to_have_text("Reload with these settings")
     confirm(page, "#mf-load", "Reload")
     body = server.posted[-1]
-    assert (body["model"], body["ctx"], body["lora"], body["name"], body["mmproj"], body["drafter"], body["drafters"]) == (
-        REPO, 4096, served["lora"], "tiny-api", served["mmproj"], "mtp", served["drafters"]), body
+    assert (body["model"], body["ctx"], body["lora"], body["name"], body["mmproj"], body["drafter"], body["drafters"],
+            body["prefer"]) == (REPO, 4096, served["lora"], "tiny-api", served["mmproj"], "mtp", served["drafters"],
+                                "quality"), body
+    page.close()
+    # The file served an older commit's (the cache's copy of it, loaded_file), the Hub's row of the same name another
+    # commit's file: that row is another file, so a switch to it, with the server's --prefer, not a reload of the load.
+    old = CACHE + "\\oldrev\\Tiny-27B-Q4_K_M.gguf"
+    stale = copy.deepcopy(CATALOG)
+    next(m for m in stale["models"] if m["name"] == REPO + ":Q4_K_M")["path"] = old
+    tm["load"]["loaded_file"] = old
+    page, server = open_page(tm, catalog=stale)
+    view(page, "library")
+    page.locator('#hf-list .prow[data-repo="%s"]' % REPO).click()
+    page.locator('#mf-files .mrow[data-name$=":Q4_K_M"]').click()
+    expect(page.locator("#mf-load")).to_have_text("Switch to this model")
+    view(page, "current")
+    args = command(page)
+    assert args[2] == REPO + ":Q4_K_M" and "--prefer" not in args, args
+    view(page, "library")
+    confirm(page, "#mf-load", "Switch")
+    assert (server.posted[-1]["model"], server.posted[-1]["prefer"]) == (REPO + ":Q4_K_M", None), server.posted[-1]
+    page.close()
+    # The Hub's main moved on and the cache holds no copy of its Q4_K_M (disk null), only the older commit's of the same
+    # name, the one served: the row is not that copy, so not served, nothing of it to delete, its file to download
+    # first; a switch to it, without the server's --prefer.
+    page, server = open_page(tm, catalog=stale)
+    server.uncached = {"Q4_K_M"}
+    view(page, "library")
+    page.locator('#hf-list .prow[data-repo="%s"]' % REPO).click()
+    row = page.locator('#mf-files .mrow[data-name$=":Q4_K_M"]')
+    expect(row.locator(".tag2.info")).to_have_count(0)  # not "downloaded"
+    expect(row.locator(".tag2.live")).to_have_count(0)
+    expect(row.locator("button.del")).to_have_count(0)
+    expect(page.locator('#mf-files .mrow[data-name$=":IQ3_XXS"] button.del')).to_have_count(1)  # its cached file's
+    row.click()
+    expect(page.locator("#mf-load")).to_have_text("Switch to this model")
+    expect(page.locator("#mf-chosen-s")).to_contain_text("17.6 GB to download first")
+    view(page, "current")
+    args = command(page)
+    assert args[2] == REPO + ":Q4_K_M" and "--prefer" not in args, args
+    page.close()
+    # Loaded by the row's own name, the file served an older commit's copy: main's row of that name is another file,
+    # uncached (disk null) or cached in main's snapshot alike, so not the one served; a switch to it, not "Loaded".
+    by_quant = telemetry(dict(served, model=REPO + ":Q4_K_M"))
+    by_quant["load"]["loaded_file"] = old
+    by_quant["memory"] = tm["memory"]
+    for uncached, catalog, fetch in (({"Q4_K_M"}, stale, "17.6 GB to download first"), ((), CATALOG, "on disk")):
+        page, server = open_page(by_quant, catalog=catalog)
+        server.uncached = uncached
+        view(page, "library")
+        page.locator('#hf-list .prow[data-repo="%s"]' % REPO).click()
+        row = page.locator('#mf-files .mrow[data-name$=":Q4_K_M"]')
+        expect(row.locator(".tag2.live")).to_have_count(0)
+        row.click()
+        expect(page.locator("#mf-load")).to_have_text("Switch to this model")
+        expect(page.locator("#mf-load")).to_be_enabled()
+        expect(page.locator("#mf-chosen-s")).not_to_contain_text("This is the model being served.")
+        expect(page.locator("#mf-chosen-s")).to_contain_text(fetch)
+        view(page, "current")
+        assert command(page)[2] == REPO + ":Q4_K_M", command(page)
+        view(page, "library")
+        # The confirmation says the files come first where the load box does, a stale copy of the name or not.
+        page.locator("#mf-load").click()
+        modal = page.locator(".modal")
+        expect(modal).to_contain_text("no model is served until another is loaded")
+        fetched = expect(modal).to_contain_text if uncached else expect(modal).not_to_contain_text
+        fetched("The files are fetched first")
+        with page.expect_request(lambda r: r.method == "POST" and r.url.endswith("/v1/load")):
+            modal.get_by_role("button", name="Switch").click()
+        assert server.posted[-1]["model"] == REPO + ":Q4_K_M", server.posted[-1]
+        page.close()
+    # On this machine alike: the cache's newer copy, listed by the name loaded, is another file than the one served.
+    page, server = open_page(by_quant)
+    view(page, "library")
+    page.locator('#src-seg [data-src="local"]').click()
+    newer = page.locator('#lc-list .prow.model[data-model="%s:Q4_K_M"]' % REPO)
+    expect(newer).to_have_count(1)
+    expect(newer.locator(".tag2.live")).to_have_count(0)
+    newer.click()
+    expect(page.locator("#mf-load")).to_have_text("Switch to this model")
+    expect(page.locator("#mf-load")).to_be_enabled()
+    page.close()
+    check_local_fit(open_page, remembered)
+
+
+def check_local_fit(open_page, remembered):
+    """This machine's models (GET /v1/hub/cached and /v1/hub/dir rows) tagged by the server's count of where a load
+    puts them, as a Hub file is, in their detail and in the cache's rows: a 36.24 GB split with its 11.52 GB table in a
+    file of its own fits with RAM on 16 GB + 32 GB, where its size alone against the GPU's budget said "file too big".
+    A split whose other part's header was not read, its table unknown: "?", no verdict."""
+    room = {"gpu_room": int(14.8 * 2**30), "host_room": int(24.2 * 2**30), "pinned_room": None, "past_pinned": False}
+    big = dict(hub_model("acme/Big-35B-GGUF", "UD-Q4_K_XL", int(36.24 * GB)), parts=2, table_size=int(11.52 * GB),
+               fit=dict(room, kind="host", gpu_bytes=int(15.14 * GB), host_bytes=int(9.58 * GB),
+                        disk_bytes=int(11.52 * GB)))
+    unread = dict(dir_model(FOLDER, "Split-IQ4_XS-00001-of-00002.gguf", int(32.04 * GB), quant="IQ4_XS"), parts=2,
+                  table_size=None,
+                  fit=dict(room, kind="unknown", gpu_bytes=int(15.14 * GB), host_bytes=int(16.9 * GB), disk_bytes=0))
+    tm = telemetry(None, remembered)
+    tm["device"] = {"name": "GPU", "mem_total": 16 * 2**30, "mem_used": 2**30}
+    tm["memory"] = {"sessions": [], "device_reserve": 2**29}  # 14.5 GiB for a model: the files alone are too big
+    page, _ = open_page(tm, catalog=dict(CATALOG, models=[big, unread]))
+    view(page, "library")
+    page.locator('#src-seg [data-src="local"]').click()
+    cases = ((big["name"], "fits with RAM", ("15.1 GB", "9.6 GB", "11.5 GB")),
+             (unread["name"], "?", ("was not read", "architecture is not known", "could not be read")))
+    for name, tag, figures in cases:
+        page.locator('#lc-list .prow.model[data-model="%s"]' % name.replace("\\", "\\\\")).click()
+        detail = page.locator("#lc-detail .dchips .tag2").last
+        expect(detail).to_have_text(tag)
+        title = detail.get_attribute("title")
+        assert all(f in title for f in figures), (name, figures, title)
+    page.locator('#lc-list .prow.folder[data-place="dir:%s"]' % CACHE.replace("\\", "\\\\")).click()
+    expect(page.locator('#mf-cached .mrow[data-name="%s"] .fit .tag2' % big["name"])).to_have_text("fits with RAM")
     page.close()
 
 
@@ -1798,6 +2119,7 @@ def check(browser):
     check_drafters(page, server, want)
     check_vision(page, server, open_page, want)
     page.close()
+    check_prefer(open_page, want)
     check_context_limit(open_page, want)
     check_degraded_and_draft_weights(open_page, want)
     check_vram_apps(open_page, want)
@@ -1816,6 +2138,8 @@ def check(browser):
     page, server = open_page(telemetry(None, remembered))
     check_nothing_served(page, server, remembered)
     page.close()
+    check_settings_before_load(open_page, remembered)
+    check_settings_over_library(open_page, plain)
     check_fit(open_page, remembered)
     assert not errors, errors
 

@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <deque>
@@ -69,6 +70,9 @@ struct RefModel {
   bool res16 = false;
   // Option profile=1: milliseconds by kind of node, printed when the model closes.
   bool profile = false;
+  // Option vision_room=N (tests): the encoder holds N patches of one image, as a GPU short of memory would, so a test
+  // caps an image without one (vision_room).  -1: no bound, its buffers being host memory.
+  int vision_room = -1;
   mutable std::unordered_map<std::string, double> profile_ms;
   mutable std::mutex mu;  // cache and profile_ms: sessions may run on several threads
 
@@ -231,6 +235,8 @@ struct RefSeq {
   Vec head_logits;  // the head's rows of the last pass, vocab each (logits())
   bool stopped = false;
   std::deque<flyx_round_result> ring;
+  // A launch_batch member's failure after a member before it ran: read from it once its rounds before are read.
+  std::string failed_launch;
   uint64_t seq_no = 0;
   std::vector<int32_t> oracle;
   std::vector<int> counts;   // how often each token was chosen in this reply (set_reply; for the penalties)
@@ -1058,7 +1064,8 @@ void draft_block(RefSeq* s, const flyx_dflash2_block& d, int width) {
   Vec x;
   embed_rows(s, M->block(d.embed).embed, ids.data(), B, &x);
   for (int j = 0; j < d.layers; ++j)
-    block_layer(M, d, dlayer(M, d, j), s->K[size_t(d.kv)][size_t(j)], s->V[size_t(d.kv)][size_t(j)], ctx, B, false, x);
+    block_layer(M, d, dlayer(M, d, j), s->K[size_t(d.kv)][size_t(j)], s->V[size_t(d.kv)][size_t(j)], ctx, B,
+                d.causal != 0, x);
   const auto& head = M->block(d.head).head;
   const int V = head.vocab_out > 0 ? head.vocab_out : head.vocab;  // the candidates: no padding row
   const int K = d.sel_topk, Rk = d.sel_rank;
@@ -1890,10 +1897,11 @@ int probe(flyx_device_info* out) {
   std::snprintf(out->name, sizeof(out->name), "cpu (float64 reference)");
   out->fp4_inputs = 1;  // round_nvfp4, in float64
   out->max_prefill_rows = 0;  // unlimited
+  out->display = -1;    // no card
   return 0;
 }
 
-// Backend options, "K=V,K=V": profile=0|1.
+// Backend options, "K=V,K=V": profile=0|1, vision_room=N.
 bool read_options(const char* options, RefModel* m) {
   const std::string all = options ? options : "";
   for (size_t at = 0; at < all.size();) {
@@ -1903,8 +1911,15 @@ bool read_options(const char* options, RefModel* m) {
     at = end + 1;
     if (kv == "profile=1" || kv == "profile=0") {
       m->profile = kv.back() == '1';
+    } else if (kv.rfind("vision_room=", 0) == 0) {
+      const std::string n = kv.substr(12);
+      if (n.empty() || n.size() > 9 || n.find_first_not_of("0123456789") != std::string::npos) {
+        fail("cpu_ref: vision_room takes a count of patches, not \"" + n + "\"");
+        return false;
+      }
+      m->vision_room = std::stoi(n);
     } else if (!kv.empty()) {
-      fail("cpu_ref: unknown option \"" + kv + "\" (it takes profile=0|1)");
+      fail("cpu_ref: unknown option \"" + kv + "\" (it takes profile=0|1, vision_room=N)");
       return false;
     }
   }
@@ -2763,6 +2778,15 @@ void run_vision_merge(const RefModel* M, const flyx_vision_merge_block& B, Visio
   vs->x = std::move(proj);
 }
 
+// The most patches of one image encode_vision encodes: any number (host memory), or the option vision_room's.
+int vision_room(flyx_plan* bp, int32_t* out_patches) {
+  RefPlan* p = as_p(bp);
+  if (!p || p->phase != FLYX_PHASE_VISION) return fail("vision_room: not a vision plan");
+  if (!out_patches) return fail("vision_room: null output");
+  *out_patches = p->m->vision_room >= 0 ? p->m->vision_room : INT32_MAX;
+  return 0;
+}
+
 int encode_vision(flyx_plan* bp, const flyx_vision_input* in, float* out_embeds, int32_t out_cap_rows,
                   int32_t* out_rows) {
   RefPlan* p = as_p(bp);
@@ -2875,6 +2899,7 @@ int launch(flyx_plan* bp, flyx_seq* bs, const flyx_gen_params* g) {
 
 int read_result(flyx_seq* bs, flyx_round_result* out) {
   RefSeq* s = as_s(bs);
+  if (s->ring.empty() && !s->failed_launch.empty()) return fail(std::exchange(s->failed_launch, std::string()));
   if (s->ring.empty()) return fail("no round in flight");
   *out = s->ring.front();
   s->ring.pop_front();
@@ -2885,6 +2910,7 @@ int rewind(flyx_seq* bs, int32_t pos, int32_t anchor) {
   RefSeq* s = as_s(bs);
   if (pos > s->position) return fail("cannot rewind forward");
   s->ring.clear();
+  s->failed_launch.clear();
   if (pos == 0) {
     reset_state(s);  // a failed snapshot load may have written state before advancing the position
     s->anchor = anchor;
@@ -2953,6 +2979,7 @@ int restore(flyx_seq* bs, int32_t c, int32_t anchor) {
   s->anchor = anchor;
   s->stopped = false;
   s->ring.clear();
+  s->failed_launch.clear();
   return s->position;
 }
 
@@ -3159,6 +3186,7 @@ int snapshot_load(flyx_seq* bs, const flyx_host_pieces* src, uint64_t bytes, int
   s->anchor = anchor;
   s->stopped = false;
   s->ring.clear();
+  s->failed_launch.clear();
   return s->position;
 }
 
@@ -3205,8 +3233,13 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
     rows += as_p(plans[i])->width + 1;
   }
   if (n < 1 || rows > FLYX_MAX_ROWS) return fail("launch_batch: 1 to FLYX_MAX_ROWS rows");
+  // A refused batch is launched again member by member (core/exec/scheduler.cpp): it fails only before any member
+  // ran.  A member that fails after one ran fails alone, its error read from it.
   for (int32_t i = 0; i < n; ++i)
-    if (launch(plans[i], seqs[i], gens[i]) != 0) return -1;
+    if (launch(plans[i], seqs[i], gens[i]) != 0) {
+      if (i == 0) return -1;
+      as_s(seqs[i])->failed_launch = g_error;
+    }
   return 0;
 }
 
@@ -3241,6 +3274,7 @@ const flyx_backend_api kApi = {
     nullptr,  // qsa_fetch_rate: no host store
     nullptr,  // seq_limits: a pass is bounded by its plan's rows only
     nullptr,  // keep_lent_pages: it moves no pages
+    vision_room,
     nullptr,  // expert_cold_bytes: it maps no experts
 };
 

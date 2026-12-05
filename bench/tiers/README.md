@@ -275,8 +275,8 @@ refused by every phase. Copy `$OUT/pack/` home before destroying the machine (no
 did not match). Uploading the files to the Hub is the people's decision: say where they are and their sizes in
 `results.md`.
 
-Then write the repository's manifest, `flyx-tiers.json`, for `flyx run <org>/<name>` to pick the tier for the user's
-card (flyx reads it from a follow-up pull request on; until then a tier is named, `<org>/<name>:UD-IQ3_S`):
+Then write the repository's manifest, `flyx-tiers.json`, which `flyx run <org>/<name>` picks the tier for the user's
+card by ([models](../../docs/models.md#choosing-a-tier-by-the-card-flyx-tiersjson): its format and the choice):
 
 ```
 bash bench/tiers/run_tiers.sh manifest bench/tiers/models/<model>.sh
@@ -285,18 +285,11 @@ bash bench/tiers/run_tiers.sh manifest bench/tiers/models/<model>.sh
 It writes `$OUT/pack/flyx-tiers.json` from `$OUT/cards.json`, and names on stderr the `.flyx` files it refers to:
 publish them first, then it beside them at the repository's top (a manifest naming a file the repository does not hold
 is refused whole). It refuses while a `speed-header.txt` in `$OUT` (the timing GPU's, a card's `speed.<V>G/`) is not
-closed: a `speed` run begun since `table`, its commit not the picks'. Format 1:
-
-| Field | Meaning |
-|---|---|
-| `format` | 1. |
-| `model`, `measured` | What was measured: the flyx commits (the timing GPU's and every real card's), the date, `min_ctx`, `vram_others_gib`, the GPU each card was timed on (`16h`: a headless one) and the timing GPU. For the reader. |
-| `rams` | The RAM sizes (GiB) fit loaded each card in, ascending. |
-| `smaller` | Optional (`SMALLER` in the configuration): a smaller model's repository, for a card no entry suits. |
-| `cards[]` | One entry a card of the table: `vram_gb` (its size as sold), `card_mib` (the smallest card of that size, `nvidia-smi`'s `memory.total`), `headless`, and its picks `quality` and `long_context` (both the same where the table has one row). |
-| pick | `file` (the `.flyx` tier), `drafter` (its `--drafter` word; `none` where the pick is plain decoding, a tier no drafter runs on: measured with `--no-spec`, and flyx loads it so, no drafter and no prompt lookup), `tok_s` with `tok_s_card` (false: the timing GPU's, the card did not time it), and `ctx`: the context it gets at each of `rams` (a string key; `0`: it does not load). |
-
-The "no drafter" rows are the table's alone: decoding plainly is the user's choice (`--no-spec`), not flyx's.
+closed: a `speed` run begun since `table`, its commit not the picks'. Per card of the table (with a display and
+headless) it gives the quality and long-context tiers, their drafter's `--drafter` word (`none`: plain decoding) and
+tok/s (`tok_s_card` false: the timing GPU's), and the context each gets at every RAM size; `SMALLER` in the
+configuration names the smaller model's repository, for a card no entry suits. The "no drafter" rows are the table's
+alone: decoding plainly is the user's choice (`--no-spec`), not flyx's.
 
 ## 8. Check on a real card
 

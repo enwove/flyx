@@ -771,6 +771,11 @@ void check_idle_hold(const char* model, EngineOptions eo, flyx_backend_api mock)
             " bytes held, " + std::to_string(idle - kModel) + " left)");
   while (sched.is_loaded() && os::now_ms() - t0 < 8000) std::this_thread::sleep_for(std::chrono::milliseconds(50));
   const bool unloaded = !sched.is_loaded();
+  // The model described still (the dashboard names it), but nothing of it for a switch to give back: its memory is
+  // free again, which the next load's room reads.  Before, its budget and host memory were counted a second time.
+  const TelemetrySnapshot gone = state();
+  check(unloaded && !gone.loaded && gone.model.ledger_budget > 0 && gone.host_held == 0 && !switch_release(gone),
+        "a keep-alive unload: nothing left for a switch to give back");
   // A request the context cannot take reloads the model and is refused before it asks for a session.
   Request too_long;
   too_long.chat = false;
@@ -782,6 +787,21 @@ void check_idle_hold(const char* model, EngineOptions eo, flyx_backend_api mock)
   check(unloaded && !r->done && sched.is_loaded() && sched.engine()->ledger().used() == loaded &&
             state().sessions.empty(),
         "a keep-alive reload holds that memory again: " + r->error);
+  // A session made with host K/V (no max_tokens: the context's, 3,072 of its positions in host memory): what a switch
+  // gives back grows by its host lease.  Before, the figure was the load's, taken before any session was made.
+  const uint64_t at_load = state().host_held;
+  auto whole = send(sched, raw(sched, "host K/V", "Tell me about two birds", 4000));
+  whole->wait_started();
+  whole->job->cancel();
+  whole->wait();
+  const uint64_t now = sched.engine()->host_weight_bytes() + sched.engine()->host_in_use();
+  TelemetrySnapshot held = state();
+  for (const double t1 = os::now_ms(); held.host_held != now && os::now_ms() - t1 < 2000; held = state())
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));  // published as the request ends
+  check(whole->done && sched.engine()->host_in_use() > 0 && held.host_held == now && now > at_load &&
+            switch_release(held) && switch_release(held)->host_held == now,
+        "a session's host lease made after the load: a switch gives it back too (" + std::to_string(held.host_held) +
+            " of " + std::to_string(now) + " bytes counted)");
 }
 
 void check_mixed_capacity(const char* model, EngineOptions eo) {
@@ -1031,6 +1051,90 @@ void check_device_failure(const char* model, EngineOptions eo, const SchedulerOp
   context_failed = false;
 }
 
+// A backend that refuses sessions' memory for a while: Windows' driver refused the 6.52 GB of page-locked host memory a
+// 1M context's session takes at the load of v0.3.0's re-release (another program's build held the machine's memory),
+// and the first request's after it.  A session the load could not reserve (Scheduler::reserve_session: one try, the
+// backend's own retry inside it) is said plainly (ModelInfo::unreserved), and the first request makes its own: run where
+// the memory is back by then; refused again, that request fails saying why, and the next one runs once it is back.
+std::atomic<int> seq_in_calls{0};
+std::atomic<int> refuse_from{0}, refuse_count{0};  // seq_new_in's calls [from, from + count) refused (1-indexed)
+std::atomic<bool> refused_last{false};
+constexpr const char* kSessionRefused = "the session's page-locked host memory was refused (test)";
+void check_refused_sessions(const char* model, EngineOptions eo, const SchedulerOptions& so) {
+  std::unique_ptr<os::DynLib> lib;
+  flyx_device_info device{};
+  std::string err;
+  if (!open_backend(eo, &lib, &cpu, &device, &err)) return check(false, err);
+  auto refusing = *cpu;
+  refusing.seq_new_in = [](flyx_bmodel* m, const flyx_seq_layout* l, flyx_seq** out) {
+    const int call = ++seq_in_calls;
+    refused_last = call >= refuse_from && call < refuse_from + refuse_count;
+    if (refused_last) {
+      *out = nullptr;
+      return -1;
+    }
+    return cpu->seq_new_in(m, l, out);
+  };
+  refusing.last_error = [] { return refused_last ? kSessionRefused : cpu->last_error(); };
+  flyx_test_delegate(&refusing);
+  eo.backend = "test-host-kv";
+  eo.speculative = false;
+  auto unreserved = [](const Scheduler& sched) {
+    TelemetrySnapshot t;
+    flyx_device_stats d{};
+    bool device_ok = false;
+    sched.telemetry(&t, &d, &device_ok);
+    return t.model.unreserved;
+  };
+  auto ask = [](Scheduler& sched, const char* label) {
+    auto r = send(sched, raw(sched, label, "Write a short line.", 4));
+    r->wait();
+    return r;
+  };
+  auto load = [&](int from, int count) {
+    seq_in_calls = 0;
+    refuse_from = from;
+    refuse_count = count;
+    return std::make_unique<Scheduler>(model, eo, so);
+  };
+  // The load's sequences made in its layouts, the last the session it reserves.
+  int load_calls = 0;
+  {
+    auto sched = load(0, 0);
+    if (!sched->ok(&err)) return check(false, err);
+    load_calls = seq_in_calls;
+    auto first = ask(*sched, "baseline");
+    check(load_calls >= 1 && first->done && seq_in_calls == load_calls && unreserved(*sched).empty() &&
+              finished_as(*sched, "baseline").record.session == 1,
+          "the load reserves a session and the first request runs in it " + first->error);
+  }
+  {
+    auto sched = load(load_calls, 1);  // the load's session only
+    if (!sched->ok(&err)) return check(false, err);
+    const std::string why = unreserved(*sched);
+    check(seq_in_calls == load_calls && why.find(kSessionRefused) != std::string::npos,
+          "the session refused at the load: tried once, the load says why (" + why + ")");
+    auto first = ask(*sched, "once");
+    check(first->done && seq_in_calls == load_calls + 1 && finished_as(*sched, "once").after == 0,
+          "the memory back by the first request: it makes its own session and runs " + first->error);
+  }
+  {
+    auto sched = load(load_calls, 2);  // the load's session and the first request's
+    if (!sched->ok(&err)) return check(false, err);
+    const std::string why = unreserved(*sched);
+    check(seq_in_calls == load_calls && why.find(kSessionRefused) != std::string::npos,
+          "the session refused at the load: the load says why (" + why + ")");
+    auto refused = ask(*sched, "refused");
+    check(!refused->done && refused->error.find("no session") != std::string::npos &&
+              refused->error.find(kSessionRefused) != std::string::npos,
+          "a request whose session is refused fails saying why (" + refused->error + ")");
+    auto next = ask(*sched, "next");
+    check(next->done && finished_as(*sched, "next").after == 0,
+          "the memory back: the next request makes its session and runs " + next->error);
+  }
+  refuse_from = refuse_count = 0;
+}
+
 // A DV file's rounds in requests that run at once: every round DV's warm-up (EngineOptions::cycle),
 // so that the sessions' rounds of several sessions are all warm-ups (launch_batch: plain decoding's rows together,
 // the canvas pass a sequence at a time); a cycle of its warm-up, its trees and plain decoding (the trees alone, the
@@ -1170,6 +1274,10 @@ int main(int argc, char** argv) {
   if (mode == "device-failure") {
     check_device_failure(argv[1], eo, so);
     return flyx::test::finish("scheduler device failure");
+  }
+  if (mode == "seq-refused") {
+    check_refused_sessions(argv[1], eo, so);
+    return flyx::test::finish("scheduler refused sessions");
   }
   if (mode == "raw-clients") so.max_sessions = 1;
   if (mode == "interrupted-prewarm" || mode == "reassigned-prewarm" || mode == "repeated-prewarm") {

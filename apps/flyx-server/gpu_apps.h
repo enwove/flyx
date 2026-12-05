@@ -102,6 +102,10 @@ bool readings_unique(bool adapter_unique, std::optional<bool> nvml_unique);
 // server that unloaded its model is to give the GPU back).  The device `device_hint` names (match_device: the only one
 // without a hint); *name its name.  False where NVML is missing or names no such device.
 bool nvml_device_stats(const std::string& device_hint, flyx_device_stats* out, std::string* name = nullptr);
+// Windows' page-locked host memory for the adapter `device_hint` names (DXGI's non-local segment, which the CUDA
+// backend's pinned budget reads): what Windows lends this process (*budget, about half the RAM) and what the process
+// uses of it now (*usage).  False where no such cap applies (not Windows) or DXGI does not say.
+bool page_locked_memory(const std::string& device_hint, uint64_t* budget, uint64_t* usage);
 bool is_system_gpu_process(const std::string& proc_name, const std::string& exe_path);
 std::string clean_gpu_app_name(const std::string& proc_name, const std::string& product_name,
                                const std::string& file_desc);

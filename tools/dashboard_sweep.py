@@ -10,8 +10,8 @@ built ones, so a change to the page is seen without a rebuild (flyx serve --dash
 
 It walks the same states twice, in English and in --lang: each page; a chat reply; a request opened, with each of its
 tabs; the model page's two views: the model served with the load settings (advanced options, a custom drafter typed
-in), and the library (Hugging Face, this machine and a folder of it, a file chosen); the model menu; the reload and unload
-confirmations (cancelled); the collapsed sidebar.  A string shown in --lang exactly as it is in English, and made of
+in), and the library (Hugging Face, this machine and a folder of it, a file chosen, the load settings its gear opens);
+the model menu; the reload and unload confirmations (cancelled); the collapsed sidebar.  A string shown in --lang exactly as it is in English, and made of
 words, is reported, with where it showed.  Text kept as written by design (model output, prompts, code, names, log
 lines, the API reference) is left out; words the languages keep as they are (GPU, TTFT, Chat, ...) are not reported.
 It sends one short chat message and changes nothing else on the server.  Exit status 1 if a page script raised.
@@ -31,7 +31,7 @@ COLLECT = r"""() => {
              + ".logline td.tm, td.txt1, .mname, .mchip-name, .tmodel, .srv-name, .srv-src, .q, .fn, #mf-cmd, .rbody pre, "
              + "textarea, .mm-sub, #mm-name, #r-model, svg, .word, [data-lang], .path, .method, kbd, .doc .ep, "
              + ".doc table, #d-endpoints, #d-fields, #d-sampling, #d-flags, #d-telemetry, .cv-chips, .srv-dr .f, .tn, "
-             + ".srv-last b, .ht, .pn, .ps, .dh-t, .dchips, .fchips, .stats.small dd, #mf-path";
+             + ".srv-last b, .ht, .pn, .ps, .dh-t, .dchips, .fchips, .stats.small dd, #mf-path, .lset-mname";
   const out = new Set();
   const w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
   for (let n; (n = w.nextNode());) {
@@ -131,6 +131,9 @@ def walk(pg, lang: str, shots: str | None) -> dict[str, str]:
         rows = pg.locator(".hub-detail .mrow:not(.off)")
         if rows.count():
             rows.first.click(); pg.wait_for_timeout(300); look("model, a file chosen")
+            if pg.locator("#mf-gear").count():  # the load settings before the load, closed without loading
+                pg.click("#mf-gear"); pg.wait_for_timeout(400); look("model, the load settings of a file chosen")
+                pg.keyboard.press("Escape"); pg.wait_for_timeout(300)
     pg.click('#mv-tabs [data-view="current"]')
     go("logs"); look("logs"); shot("logs")
     go("integration"); look("integration"); shot("integration")

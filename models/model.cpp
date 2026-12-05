@@ -2,6 +2,7 @@
 #include "models/model.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
@@ -173,6 +174,7 @@ std::vector<std::string> Model::drafter_fallbacks() const {
     }
   }
   if (tapped || drafters_.size() > 1) modes.emplace_back(models::drafter_name(Drafter::kMtp));
+  for (const Drafter d : passed_over_) modes.emplace_back(models::drafter_name(d));
   return modes;
 }
 
@@ -183,8 +185,10 @@ void Model::add_drafter(Drafter kind, int block, DrafterReach reach) {
     drafter_names_ += (drafter_names_.empty() ? "" : "+") + std::string(models::drafter_name(d.kind));
 }
 
-bool choose_drafters(const ModelOptions& o, const DrafterSources& has, std::vector<Drafter>* out, std::string* err) {
+bool choose_drafters(const ModelOptions& o, const DrafterSources& has, std::vector<Drafter>* out, std::string* err,
+                     std::vector<Drafter>* passed_over) {
   out->clear();
+  if (passed_over) passed_over->clear();
   interfaces::DrafterMode mode = interfaces::DrafterMode::kAuto;
   if (!interfaces::parse_drafter_mode(o.drafter, &mode))
     return *err = "unknown drafter '" + o.drafter + "' (" + interfaces::drafter_mode_words() + ")", false;
@@ -228,7 +232,12 @@ bool choose_drafters(const ModelOptions& o, const DrafterSources& has, std::vect
     }
   }
   // EAGLE-4 and llama.cpp's DSpark GGUF keep per-position state in the one ring a sequence has, where an MTP layer
-  // keeps the target's hidden: a model drafts with one of them, the companion when both are there (auto, all).
+  // keeps the target's hidden: a model drafts with one of them, the companion when both are there (auto, all).  Of
+  // the two companions none was measured against the other here: the caller names one.
+  if (block && has.block == Drafter::kEagle4 && dspark_gguf)
+    return *err = "EAGLE-4 and llama.cpp's DSpark GGUF each keep a sequence's one hidden ring: name one drafter "
+                  "(eagle4 or dspark)",
+           false;
   if ((block && has.block == Drafter::kEagle4) || dspark_gguf) mtp = false;
   // DV's canvas follows its own rounds only, and the controller weighs its warm-up against plain decoding's and
   // lookup's rounds alone: no drafter beside it.
@@ -237,6 +246,10 @@ bool choose_drafters(const ModelOptions& o, const DrafterSources& has, std::vect
   if (block) out->push_back(has.block);  // its drafter of the target's taps
   if (dspark_gguf) out->push_back(Drafter::kDSpark);
   if (dv) out->push_back(Drafter::kDv);
+  // The model file's own drafter of the target's taps where AUTO keeps its MTP layer instead: the load tries it where
+  // the MTP layer does not fit (Model::drafter_fallbacks).
+  if (passed_over && mode == interfaces::DrafterMode::kAuto && mtp && !block && has_block && !has.block_beside)
+    passed_over->push_back(has.block);
   return true;
 }
 
@@ -504,7 +517,11 @@ int Tables::mlp_block(const std::string& prefix, int hidden, int inter, double n
 }
 
 void Model::finish(int hidden, int vocab) {
+  // Each description its own instance, never one another model of the process had: the file's bytes its weights
+  // point at stay mapped, unchanged, while this model lives, so a backend may keep what it read from them under it.
+  static std::atomic<uint64_t> instances{0};
   desc_ = {};
+  desc_.instance = instances.fetch_add(1, std::memory_order_relaxed) + 1;
   desc_.hidden = hidden;
   desc_.vocab = vocab;
   desc_.n_weights = int32_t(tables_.weights.size());
@@ -661,6 +678,11 @@ namespace flyx::interfaces {
 const flyx_tensor_view* ple_table(const ModelFile& file) {
   const models::ArchEntry* entry = models::find_architecture(file.arch());
   return entry && entry->ple_table ? file.tensor(entry->ple_table) : nullptr;
+}
+
+std::string ple_table_name(std::string_view arch) {
+  const models::ArchEntry* entry = models::find_architecture(arch);
+  return entry && entry->ple_table ? entry->ple_table : "";
 }
 
 std::unique_ptr<Model> open_model(const ModelFile& file, const ModelOptions& o, std::string* err) {

@@ -7,6 +7,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <mutex>
+#include <unordered_map>
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -88,16 +90,47 @@ uint64_t add_routes(uint64_t a, uint64_t b) {
 
 uint64_t fingerprint_bytes(uint64_t h, const void* data, size_t bytes) {
   const auto* p = static_cast<const unsigned char*>(data);
-  for (size_t i = 0; i < bytes; i += 8) {
+  size_t i = 0;
+  // Whole words by a copy of a fixed size, which the compiler makes one load: with the size min(8, left) MSVC called
+  // memcpy for each word (Qwen4-35B-A3B's 86 MB fingerprint: 9.7 ms in place of about 14).
+  for (; bytes - i >= 8; i += 8) {
+    uint64_t word;
+    std::memcpy(&word, p + i, 8);
+    h = (h ^ word) * 1099511628211ull;
+  }
+  if (i < bytes) {
     uint64_t word = 0;
-    std::memcpy(&word, p + i, std::min<size_t>(8, bytes - i));
+    std::memcpy(&word, p + i, bytes - i);
     h = (h ^ word) * 1099511628211ull;
   }
   return h;
 }
 
+namespace {
+std::mutex& view_sources_mutex() {
+  static std::mutex mu;
+  return mu;
+}
+std::unordered_map<const flyx_tensor_view*, const flyx_tensor_view*>& view_sources() {
+  static std::unordered_map<const flyx_tensor_view*, const flyx_tensor_view*> sources;
+  return sources;
+}
+}  // namespace
+
+void hold_view_source(const flyx_tensor_view* held, const flyx_tensor_view* source) {
+  std::lock_guard lock(view_sources_mutex());
+  if (source)
+    view_sources()[held] = source;
+  else
+    view_sources().erase(held);
+}
+
 uint64_t fingerprint_tensor(uint64_t h, const flyx_tensor_view* v, bool whole) {
   if (!v) return h;
+  {
+    std::lock_guard lock(view_sources_mutex());
+    if (const auto it = view_sources().find(v); it != view_sources().end()) v = it->second;
+  }
   const int64_t meta[6] = {v->dtype, v->ndim, v->shape[0], v->shape[1], v->shape[2], int64_t(v->nbytes)};
   h = fingerprint_bytes(h, meta, sizeof(meta));
   if (!v->data) return h;

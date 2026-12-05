@@ -5,7 +5,8 @@ Behaviour follows the published DFlash / DFlash2 description (z-lab DFlash,
 vllm-project/speculators ``dflash2``): a few attention layers whose
 keys/values for the context come from target hidden states (several taps,
 concatenated, projected by ``fc`` and normalised), a query block of
-``[anchor, mask * (B-1)]`` attending bidirectionally to itself and to the
+``[anchor, mask * (B-1)]`` attending bidirectionally to itself (causal: each
+row to the rows up to its own, RadixArk's Qwen4-35B-A3B drafter's) and to the
 context before the anchor (all of it, or with a sliding window the positions
 less than ``window`` from the query's, both ways, as z-lab's mask has it),
 token-conditioned grouped causal convolutions around attention and MLP, and a
@@ -56,11 +57,12 @@ class DraftConfig:
     draft_from: int                 # the block's first row that drafts: 1, or 0 (DSpark: the anchor's)
     sel_gate: bool                  # the selector's hidden gate (sel.hid); DSpark's Markov head has none (a unit gate)
     window: int                     # positions attend to positions less than this far from them (0: all)
+    causal: bool = False            # the block's rows attend to the rows up to their own only
 
 
 def draft_config_from_canonical(c: dict) -> DraftConfig:
     keys = DraftConfig.__dataclass_fields__.keys()
-    return DraftConfig(**{k: c[k] for k in keys})
+    return DraftConfig(**{k: c[k] for k in keys if k in c})  # causal: absent from configs written before it
 
 
 @dataclass
@@ -136,8 +138,12 @@ class Draft:
         x = self.embed[ids]
         pos = torch.arange(st.ctx, st.ctx + B)
         scale = 1.0 / math.sqrt(c.head_dim)
-        # keys: the context's positions 0..ctx-1, then the block's
-        mask = (pos[:, None] - torch.arange(st.ctx + B)[None, :]).abs() < c.window if c.window else None
+        # keys: the context's positions 0..ctx-1, then the block's; causal: none after the query's own
+        keys = torch.arange(st.ctx + B)[None, :]
+        mask = (pos[:, None] - keys).abs() < c.window if c.window else None
+        if c.causal:
+            before = keys <= pos[:, None]
+            mask = before if mask is None else mask & before
         for j in range(c.layers):
             p = f"L{j}."
             r = x
@@ -150,7 +156,7 @@ class Draft:
             v = (h @ self.w(p + "attn.v").T).view(B, c.n_kv, c.head_dim)
             q = rope(q, pos, c.rope_theta, c.head_dim)
             k = rope(k, pos, c.rope_theta, c.head_dim)
-            K = torch.cat([st.k[j], k]); V = torch.cat([st.v[j], v])   # bidirectional (within the window)
+            K = torch.cat([st.k[j], k]); V = torch.cat([st.v[j], v])   # both ways unless causal (within the window)
             o = attention(q, K, V, scale, mask).reshape(B, -1) @ self.w(p + "attn.o").T
             if conv:
                 o = grouped_conv(o, ker, base, B, c.conv_group)
