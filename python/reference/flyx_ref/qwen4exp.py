@@ -97,6 +97,24 @@ def _rope_yarn(x, pos, rp, rot_dim):
     return torch.cat([x1 * c - x2 * s, x2 * c + x1 * s, x[..., rot_dim:]], dim=-1)
 
 
+def _indexer_blocks(ix):
+    """Blocks a QSA row keeps. transformers named the kept window `block_topk` (blocks) through 5.25 and
+    `token_budget` (tokens) from 5.26; the engine reads the latter and divides by the group size, which is
+    the block this derives."""
+    topk = getattr(ix, "block_topk", None)
+    if topk is not None:
+        return topk
+    budget = getattr(ix, "token_budget", None)
+    if budget is None:
+        from importlib.metadata import version
+
+        raise SystemExit(
+            "flyx_ref: the QSA indexer exposes neither block_topk (transformers <= 5.25) nor token_budget "
+            f"(>= 5.26); found transformers {version('transformers')}"
+        )
+    return budget // ix.compress_ratio
+
+
 def _attention(x, a, cfg):
     t, dim = len(x), a.head_dim
     pos = torch.arange(t)
@@ -111,7 +129,8 @@ def _attention(x, a, cfg):
     mask = pos[:, None] >= pos
     ix = a.indexer
     group = ix.compress_ratio
-    if t >= (ix.block_topk + 1) * group:
+    topk = _indexer_blocks(ix)
+    if t >= (topk + 1) * group:
         d = ix.index_head_dim
         iq, raw = _linear(x, ix.index_qk_proj).reshape(t, -1, d).split([ix.index_n_heads, ix.index_kv_heads], 1)
         iq = rotate(_norm(iq, ix.q_layernorm), pos)
@@ -120,10 +139,10 @@ def _attention(x, a, cfg):
         keys = rotate(_norm(pooled, ix.k_layernorm), starts)
         for i in range(t):
             count = (i + 1) // group
-            if count <= ix.block_topk:
+            if count <= topk:
                 continue
             scores = (iq[i] @ keys[:count, 0].T).relu().sum(0)
-            keep = scores.argsort(descending=True, stable=True)[:ix.block_topk]
+            keep = scores.argsort(descending=True, stable=True)[:topk]
             mask[i, :count * group] = False
             mask[i, (group * keep[:, None] + torch.arange(group)).flatten()] = True
     y = attention(q, k, v, dim ** -0.5, mask) * gate.sigmoid()
