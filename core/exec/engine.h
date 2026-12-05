@@ -628,6 +628,11 @@ class Engine {
     plan::LinkModel link;
     // Prompt passes timed from position 0 (time_loan_passes at load, then each fresh prompt's first: note_pass_time).
     plan::PassTimes pass_times;
+    // The rows' own compute the load measured (PassCompute: each width's whole pass less its cold reads), for
+    // request_cost to price a prompt pass by its rows in place of link.pass_ms.  A drafted load whose own probe ran
+    // none takes the drafter-free load's curve from this process (PlainLoad).  Empty where no probe ran: link-only
+    // prices.  link.compute points here.
+    plan::PassCompute compute;
     double streamed_bytes = 0;  // per-pass streamed dense-layer bytes when dense layers are offloaded
     // A prefill loan's temporary workspace: its lowering and its free, each a line in its bytes through the load's
     // timed temporary plans (time_loan_passes) and the recent loans' own (bytes, ms); the bytes each width's took.
@@ -726,7 +731,8 @@ class Engine {
   void plan_remember_refused(const PlanEstimate& target, int from_experts, int from_rows,
                              const plan::SessionPlan& session, bool short_of_room = false);
   void setup_request_plans(const plan::KvTiers& tiers, int resident_experts, bool fit_experts, bool requested,
-                           const flyx_open_options& estimate, const flyx_open_options& opened, int session_limit);
+                           const flyx_open_options& estimate, const flyx_open_options& opened, int session_limit,
+                           const plan::PassCompute& compute);
   // The engine's plan for a request with `span` on `session`, by the estimates (no move): the plan point and the
   // session's plan there; false where none fits.
   // own_held: the session's leases are still held (its own room counts as free for it). keep: keep its placement.
@@ -783,6 +789,10 @@ class Engine {
   struct PlainLoad {
     bool probed = false, rounded_qsa = false;
     std::optional<ExpertArithmetic> experts;
+    // The drafter-free load's measured pass compute (a whole pass less its cold reads, by rows), for this load's
+    // request plans where its own probe measured none: the same model, device and options, its prefill plan the
+    // target's plus the drafter's own nodes, whose time this load's calibration pass leaves in pass_ms.  Empty: none.
+    plan::PassCompute compute;
     // The answer came from an earlier load's record (cache_dir, cache_key), not from a drafter-free load this time;
     // no_cache: load the target alone whatever the records hold (a load that took a record and failed).
     bool cached = false, no_cache = false;

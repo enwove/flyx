@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <vector>
 
+#include "core/plan/pass_width.h"
 #include "flyx/backend_abi.h"
 
 namespace flyx::plan {
@@ -197,7 +198,19 @@ RequestCost request_cost(const JointShape& shape, const PlanPoint& p, const Requ
   RequestCost c;
   const int rows = std::max(1, p.rows > 0 ? p.rows : span.chunk);
   c.prefill_ms = prefill_link_bytes(shape, rows, p, span.reused, span.begin) / rate;
-  if (span.begin > span.reused) c.prefill_ms += double((span.begin - span.reused + rows - 1) / rows) * link.pass_ms;
+  // Each pass costs its rows' own compute from the load's measured curve: a point is a whole pass of those rows less
+  // its cold reads, so it already holds that width's fixed work (launches, boundaries); adding pass_ms on top would
+  // charge it twice.  Without a curve, the link's reads and pass_ms (the load's calibration pass less its cold reads)
+  // price every pass alike, as they always have.
+  const bool measured = link.compute && !link.compute->empty();
+  for (int at = span.reused; at < span.begin;) {
+    const int end = std::min(span.begin, at + rows);
+    if (measured)
+      c.prefill_ms += link.compute->at(end - at);
+    else
+      c.prefill_ms += link.pass_ms;
+    at = end;
+  }
   // Decode: the rounds' bytes averaged over eight stretches of [begin, end] (their ends, each half weighed: the
   // trapezoid rule on bytes that grow in pieces linear in the position).
   const int begin = std::max(0, span.begin), end = std::max(begin, span.end);
@@ -272,6 +285,10 @@ SwitchVerdict judge_switch(RequestCost a, RequestCost b, uint64_t switch_bytes, 
   if (v.gain_ms <= 0 || v.gain_ms < policy.min_gain * v.request_ms) {
     std::snprintf(why, sizeof why, "gain %.0f ms of %.0f ms, under %.0f%%", v.gain_ms, v.request_ms,
                   policy.min_gain * 100);
+  } else if (v.gain_ms < v.cost_ms) {
+    // The move must repay itself here before the later requests' gains are counted: paying more for the pages than
+    // this request saves is a loss the requests after it merely may win back.
+    std::snprintf(why, sizeof why, "gain %.0f ms, under the switch's %.0f ms", v.gain_ms, v.cost_ms);
   } else if (over_horizon < margin * v.cost_ms) {
     std::snprintf(why, sizeof why,
                   "gain %.0f ms and %.0f ms each for %d requests like the recent ones, under %.1fx the switch's %.0f ms",
