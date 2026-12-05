@@ -990,6 +990,14 @@ class Engine {
     ++new_planner_load_attempt_;
     new_planner_wall_quotes_.clear();
   }
+  // P6: load-time resolved new-planner placement for request-boundary shadow
+  // (real, never invented). Set behind FLYX_USE_NEW_PLANNER only at load;
+  // default path leaves it inactive (-1) and request-boundary shadow stays
+  // unavailable. Never alters the load placement.
+  int new_planner_shadow_layers_ = -1;
+  int new_planner_shadow_experts_ = -1;
+  plan::PrefillOrder new_planner_shadow_order_ = plan::PrefillOrder::pass_by_pass;
+  plan::ColdExpertPath new_planner_shadow_cold_path_ = plan::ColdExpertPath::gpu_reads_ram;
   double strata_spent_ms_ = 0;  // the load's time measuring AUTO's switch so far (flyx_strata_request::spent_ms)
   double lower_ms_ = 0, timed_ms_ = 0;      // the load's lowering and timing of the plans, over every pass
   uint64_t given_back_ = 0;                 // bytes the backend gave back at load (trim)

@@ -6187,6 +6187,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     ps.prefill_align = prefill_align_;
     ps.max_ctx = opt_.max_ctx;
     ps.resident_experts = resident_experts;
+    ps.resident_layers = resident_layers;
     ps.has_drafter = model_->drafters() > 0 && opt_.speculative;
     ps.kv_fp8 = opt_.kv == FLYX_KV_FP8;
     ps.cuda_storage = backend_name_ == "cuda";
@@ -6363,6 +6364,16 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         if (!cold_known) {
           if (opt_.verbose) log::info("flyx: new planner shadow: unavailable (unknown cold path)");
         } else {
+          // P6: keep the load-time resolved placement for request-boundary
+          // shadow (real, never invented). Default path leaves the stored
+          // values inactive; shadow only, never alters the load placement.
+          new_planner_shadow_layers_ = resolved_layers;
+          new_planner_shadow_experts_ = resolved_experts;
+          new_planner_shadow_order_ = new_req.order;
+          new_planner_shadow_cold_path_ = new_req.cold_path;
+          if (plan_shadow_)
+            plan_shadow_->set_new_planner_resolved(resolved_layers, resolved_experts, new_req.order,
+                                                  new_req.cold_path);
           new_req.kv_full_precision_rows = budget_.layout.strata_from;
           std::string new_reason;
           if (const auto new_quote = new_table.memory_needed(new_req, &new_reason)) {

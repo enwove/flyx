@@ -125,6 +125,17 @@
 //   Mixed order and path candidates compare on the same objective with
 //   separate anomaly groups.
 //
+// P6 borrow branch (shadow-only, default off, never executed):
+// - When a quote carries borrow_target, its full borrow lifecycle prices in
+//   shadow: lend move (download and upload bytes at their directional rates)
+//   plus return move (return_bytes at the grow rate) plus explicit workspace
+//   alloc and free cost from CandidateWorkload::borrow_workspace_costs keyed
+//   by candidate_id. Any missing lend or return directional bytes,
+//   directional PageRate, or workspace alloc or free time that is missing,
+//   non-finite, or negative refuses cleanly, never guessed. Strictly cheapest
+//   whole wins with no tie band; borrow candidates never reach apply_candidate.
+//
+//
 // Wider-is-slower pairs: within one timing kind (wall or compute only,
 // never lower bounds) in the same timing scope, placement, and pass
 // position, a wider width slower per row than a narrower one is physically
@@ -139,6 +150,7 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
@@ -212,6 +224,18 @@ struct CandidateWorkload {
   std::optional<double> cpu_cold_bytes_per_ms;
   std::optional<double> cpu_cold_dot_rate;
   std::optional<double> hybrid_cpu_share;
+
+  // P6: shadow-only temporary prefill borrow branch pricing. Default empty
+  // (unknown, never defaulted). When a quote carries borrow_target, its full
+  // borrow lifecycle prices in shadow: lend move plus return move plus
+  // explicit workspace alloc and free cost from this table keyed by
+  // candidate_id. Missing, non-finite, or negative refuses, never guessed.
+  // Borrowing never executes; apply_candidate still refuses borrow candidates.
+  struct BorrowWorkspaceCosts {
+    double alloc_ms = 0;
+    double free_ms = 0;
+  };
+  std::map<std::string, BorrowWorkspaceCosts> borrow_workspace_costs;
 };
 
 struct ChosenCandidate {

@@ -112,6 +112,7 @@ class PlanShadow {
     plan::KvTiers tiers;
     const plan::Budget* budget = nullptr;
     int prefill_chunk = 1024, prefill_align = 1, max_ctx = 0, resident_experts = -1;
+    int resident_layers = -1;
     bool has_drafter = false, prefill_pinned = false;
     bool kv_fp8 = false;
     bool cuda_storage = false, compact_hosted_copies = false;
@@ -125,6 +126,11 @@ class PlanShadow {
   };
   bool init(const LoadState& s);
   bool active() const { return active_; }
+  // P6: records the load-time resolved new-planner placement for
+  // request-boundary shadow ranking (real placement, never invented). Called
+  // by the engine behind FLYX_USE_NEW_PLANNER only; default path never calls
+  // it and request-boundary shadow stays inactive.
+  void set_new_planner_resolved(int layers, int experts, plan::PrefillOrder order, plan::ColdExpertPath path);
 
   // A request's bracket: counters at its start; the record at its end (after the backend's request boundary).
   struct Begin {
@@ -161,6 +167,18 @@ class PlanShadow {
   int chunk_ = 1024;
   double moe_row_bytes_ = 0;  // a prompt row's MoE buffers (layer-major's scratch)
   bool active_ = false;
+  // P6: load-time resolved new-planner placement for request-boundary shadow
+  // (real, never invented). Set behind FLYX_USE_NEW_PLANNER only; default
+  // path leaves it inactive (-1) and request-boundary shadow stays unavailable.
+  int new_planner_layers_ = -1;
+  int new_planner_experts_ = -1;
+  plan::PrefillOrder new_planner_order_ = plan::PrefillOrder::pass_by_pass;
+  plan::ColdExpertPath new_planner_cold_path_ = plan::ColdExpertPath::gpu_reads_ram;
+  // P6: load-time estimate callback and model for request-boundary interim
+  // quotes (real backend bills, never guessed). Stored at init for use in
+  // end() behind FLYX_USE_NEW_PLANNER only.
+  Estimate estimate_;
+  const interfaces::Model* model_ = nullptr;
   plan::ChooserInputs in_;
   std::vector<plan::Candidate> candidates_;
   std::vector<plan::Layout> layouts_;

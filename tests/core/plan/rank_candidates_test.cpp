@@ -2038,5 +2038,137 @@ int main() {
     check(anomalies.size() == 1, "P5: one inversion reports one anomaly, never cross-axis");
   }
 
+  {  // P6: shadow-only temporary prefill borrow branch pricing. Lend plus
+    // return plus workspace alloc and free price in shadow; missing quotes,
+    // rates, or workspace costs refuse cleanly, never guessed. Strictly
+    // cheapest wins with no tie band; borrow never reaches apply_candidate.
+    auto make_borrow_need = [](bool with_borrow) {
+      plan::MemoryNeeded need;
+      need.epoch = 0;
+      need.free_vram = 32ull << 30;
+      need.pinned_host_budget = 16ull << 30;
+      need.pageable_host_budget = 16ull << 30;
+      need.shape = small_shape();
+      need.shape.expert_bytes = 0;
+      need.shape.topk = 0;
+      need.workspace = {{256, 0}};
+      plan::MemoryNeeded::CandidateQuote normal;
+      normal.candidate_id = plan::format_candidate_id(1, 0, 0, 0, 0, plan::PrefillOrder::pass_by_pass,
+                                                      plan::ColdExpertPath::gpu_reads_ram, std::nullopt, 256);
+      normal.epoch = 0;
+      normal.rows_per_pass = 256;
+      normal.max_ctx = 1024;
+      normal.download_bytes = 800000000ull;
+      normal.upload_bytes = 800000000ull;
+      normal.gpu_layers = 1;
+      normal.gpu_experts_per_layer = 0;
+      normal.order = plan::PrefillOrder::pass_by_pass;
+      normal.cold_path = plan::ColdExpertPath::gpu_reads_ram;
+      need.candidates.push_back(normal);
+      if (with_borrow) {
+        plan::MemoryNeeded::CandidateQuote borrow = normal;
+        borrow.candidate_id = plan::format_candidate_id(1, 0, 0, 0, 0, plan::PrefillOrder::pass_by_pass,
+                                                        plan::ColdExpertPath::gpu_reads_ram,
+                                                        std::optional<std::string>("lend1"), 256);
+        borrow.borrow_target = std::optional<std::string>("lend1");
+        borrow.download_bytes = 100000000ull;
+        borrow.upload_bytes = 100000000ull;
+        borrow.return_bytes = 100000000ull;
+        need.candidates.push_back(borrow);
+      }
+      return need;
+    };
+    // Borrow wins when its full lifecycle (lend plus return plus workspace)
+    // is strictly cheaper than the normal switch, with no tie band.
+    {
+      plan::StartupMeasurements m;
+      m.link.bytes_per_ms = 16e6;
+      m.link.shrink.bytes_per_ms = 16e6;
+      m.link.grow.bytes_per_ms = 16e6;
+      quote(m, 256, 10.0, Kind::compute_only);
+      plan::CandidateWorkload w;
+      w.ctx = 1024;
+      w.prompt_rows = 256;
+      w.decode_tokens = 0;
+      const std::string borrow_id = plan::format_candidate_id(
+          1, 0, 0, 0, 0, plan::PrefillOrder::pass_by_pass, plan::ColdExpertPath::gpu_reads_ram,
+          std::optional<std::string>("lend1"), 256);
+      w.borrow_workspace_costs[borrow_id] = {1.0, 1.0};
+      plan::ChosenCandidate cur;
+      const auto ranked = plan::rank_candidates(make_borrow_need(true), m, w, cur, nullptr);
+      check(ranked.size() == 2, "P6: borrow and normal compare on the same objective in shadow");
+      if (ranked.size() == 2) {
+        // Normal switch 1.6 GB at 16 GB/s = 100 ms; borrow lend 0.2 GB = 12.5 ms
+        // plus return 0.1 GB = 6.25 ms plus workspace 2 ms = 20.75 ms, so borrow wins.
+        check(ranked.front().candidate_id == borrow_id,
+              "P6: strictly cheapest borrow lifecycle wins in shadow with no tie band");
+        check(ranked.front().candidate_id.find("/Blend1") != std::string::npos,
+              "P6: borrow id stays lossless with its borrow target");
+      }
+    }
+    // Missing workspace costs refuse cleanly (P6 shadow opt-in with a table,
+    // but this borrow id has no entry).
+    {
+      plan::StartupMeasurements m;
+      m.link.bytes_per_ms = 16e6;
+      m.link.shrink.bytes_per_ms = 16e6;
+      m.link.grow.bytes_per_ms = 16e6;
+      quote(m, 256, 10.0, Kind::compute_only);
+      plan::CandidateWorkload w;
+      w.ctx = 1024;
+      w.prompt_rows = 256;
+      w.decode_tokens = 0;
+      w.borrow_workspace_costs["other-borrow-id"] = {1.0, 1.0};
+      plan::ChosenCandidate cur;
+      std::vector<plan::RejectedCandidate> refused;
+      const auto ranked = plan::rank_candidates(make_borrow_need(true), m, w, cur, &refused);
+      check(find_rows(ranked, 256) && refused_with(refused, "no borrow workspace cost quote"),
+            "P6: borrow without workspace alloc and free quote refuses, never defaulted");
+    }
+    // Missing return bytes refuse cleanly.
+    {
+      plan::MemoryNeeded need = make_borrow_need(true);
+      need.candidates.back().return_bytes = std::nullopt;
+      plan::StartupMeasurements m;
+      m.link.bytes_per_ms = 16e6;
+      m.link.shrink.bytes_per_ms = 16e6;
+      m.link.grow.bytes_per_ms = 16e6;
+      quote(m, 256, 10.0, Kind::compute_only);
+      plan::CandidateWorkload w;
+      w.ctx = 1024;
+      w.prompt_rows = 256;
+      w.decode_tokens = 0;
+      const std::string borrow_id = need.candidates.back().candidate_id;
+      w.borrow_workspace_costs[borrow_id] = {1.0, 1.0};
+      plan::ChosenCandidate cur;
+      std::vector<plan::RejectedCandidate> refused;
+      check(plan::rank_candidates(need, m, w, cur, &refused).size() == 1 &&
+                refused_with(refused, "no borrow return quote"),
+            "P6: borrow without return bytes refuses");
+    }
+    // Missing directional rate refuses cleanly.
+    {
+      plan::StartupMeasurements m;
+      m.link.bytes_per_ms = 16e6;
+      m.link.shrink.bytes_per_ms = 16e6;
+      m.link.grow.bytes_per_ms = 0;
+      quote(m, 256, 10.0, Kind::compute_only);
+      plan::CandidateWorkload w;
+      w.ctx = 1024;
+      w.prompt_rows = 256;
+      w.decode_tokens = 0;
+      const std::string borrow_id = plan::format_candidate_id(
+          1, 0, 0, 0, 0, plan::PrefillOrder::pass_by_pass, plan::ColdExpertPath::gpu_reads_ram,
+          std::optional<std::string>("lend1"), 256);
+      w.borrow_workspace_costs[borrow_id] = {1.0, 1.0};
+      plan::ChosenCandidate cur;
+      std::vector<plan::RejectedCandidate> refused;
+      // Normal also needs grow rate for its upload, so both refuse; check borrow reason present.
+      plan::rank_candidates(make_borrow_need(true), m, w, cur, &refused);
+      check(refused_with(refused, "no measured page rate") || refused_with(refused, "no measured page rate for borrow"),
+            "P6: borrow without its return direction rate refuses");
+    }
+  }
+
   return flyx::test::finish("rank_candidates_test");
 }

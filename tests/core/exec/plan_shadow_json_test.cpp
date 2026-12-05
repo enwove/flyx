@@ -144,5 +144,40 @@ int main() {
           "candidate text carries both shadow order strings");
   }
 
+  {  // P6: request-boundary comparison with unavailable quotes stays null.
+    // Real agrees and differs already covered above; unavailable keeps
+    // new_choice null and agrees null with status unavailable, never copying.
+    PlanRecord r;
+    r.present = true;
+    r.planner_comparison.active = true;
+    r.planner_comparison.old_choice = "mapped-1024";
+    r.planner_comparison.new_choice = "";
+    r.planner_comparison.agrees = std::nullopt;
+    r.planner_comparison.status = "unavailable";
+    for (const bool compact : {false, true}) {
+      const std::string j = plan_record_json(r, compact);
+      check(j.find("\"planner_comparison\"") != std::string::npos, "unavailable comparison emits its key");
+      check(j.find("\"new_choice\":null") != std::string::npos, "unavailable emits null new_choice");
+      check(j.find("\"agrees\":null") != std::string::npos, "unavailable emits null agrees");
+      check(j.find("\"unavailable\"") != std::string::npos, "unavailable emits unavailable status");
+    }
+    const std::string text = plan_record_text(r);
+    check(text.find("unavailable") != std::string::npos, "unavailable text never claims agrees");
+  }
+
+  {  // P6: borrow candidate in shadow keeps its lossless /B target id.
+    PlanRecord r;
+    r.present = true;
+    plan::OffloadCandidate b;
+    b.candidate_id = "L1/E0/D0/H0/S0/Blend1/R256";
+    b.order = plan::PrefillOrder::pass_by_pass;
+    b.cold_path = plan::ColdExpertPath::gpu_reads_ram;
+    r.top_candidates.push_back(b);
+    for (const bool compact : {false, true}) {
+      const std::string j = plan_record_json(r, compact);
+      check(j.find("Blend1") != std::string::npos, "borrow shadow keeps its lossless borrow target");
+    }
+  }
+
   return flyx::test::finish("plan_shadow_json_test");
 }

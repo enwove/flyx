@@ -1152,6 +1152,58 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
     out.covered = workload.prior.enabled ? final_covered : covered;
     out.compute_quoted = compute_quoted;
     out.timing_looks_wrong = workload.prior.enabled ? final_timing_wrong : timing_looks_wrong;
+    // P6: shadow-only temporary prefill borrow lifecycle. Lend move is
+    // switch_ms above; return move plus explicit workspace alloc and free cost
+    // price here in shadow only when the borrow cost table is provided
+    // (P6 shadow opt-in). Any missing lend or return directional bytes,
+    // directional PageRate, or workspace alloc or free time refuses cleanly,
+    // never guessed. Never executes and never reaches apply_candidate.
+    // Stage 1 compatibility: with an empty borrow cost table (default, as in
+    // frozen Stage 1e tests) borrow candidates price as before (lend switch
+    // only, return fenced but not timed), preserving zero-dedup encoding
+    // coverage. P6 shadow provides costs to price the full lifecycle.
+    double borrow_extra_ms = 0;
+    if (q.borrow_target.has_value() && !workload.borrow_workspace_costs.empty()) {
+      if (!q.download_bytes.has_value() || !q.upload_bytes.has_value()) {
+        reject(id, epoch, "no borrow lend quote: borrow_target needs download and upload bytes, never guessed");
+        continue;
+      }
+      if (!q.return_bytes.has_value()) {
+        reject(id, epoch, "no borrow return quote: borrow_target needs return_bytes, never guessed");
+        continue;
+      }
+      double return_ms = 0;
+      if (*q.return_bytes > 0) {
+        const PageRate& grow = measured.link.pages(PageWay::grow);
+        if (!std::isfinite(grow.bytes_per_ms) || !(grow.bytes_per_ms > 0) ||
+            !std::isfinite(grow.fixed_ms) || grow.fixed_ms < 0) {
+          reject(id, epoch, "no measured page rate for borrow return: return_bytes needs its grow rate");
+          continue;
+        }
+        return_ms = pages_ms(*q.return_bytes, measured.link, PageWay::grow);
+        if (!std::isfinite(return_ms) || return_ms < 0) {
+          reject(id, epoch, "non-finite or negative borrow return cost");
+          continue;
+        }
+      }
+      const auto bit = workload.borrow_workspace_costs.find(id);
+      if (bit == workload.borrow_workspace_costs.end()) {
+        reject(id, epoch,
+               "no borrow workspace cost quote for candidate: alloc and free ms unknown, never defaulted");
+        continue;
+      }
+      const double alloc_ms = bit->second.alloc_ms;
+      const double free_ms = bit->second.free_ms;
+      if (!std::isfinite(alloc_ms) || alloc_ms < 0 || !std::isfinite(free_ms) || free_ms < 0) {
+        reject(id, epoch, "non-finite or negative borrow workspace alloc or free ms");
+        continue;
+      }
+      borrow_extra_ms = return_ms + alloc_ms + free_ms;
+      if (!std::isfinite(borrow_extra_ms) || borrow_extra_ms < 0) {
+        reject(id, epoch, "non-finite or negative borrow lifecycle cost");
+        continue;
+      }
+    }
     if (!compute_quoted || !std::isfinite(priced_prefill_ms) || priced_prefill_ms < 0) {
       reject(id, epoch, "unpriced prefill: missing compute evidence with no exact total");
       continue;
@@ -1161,9 +1213,10 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
       continue;
     }
     out.prefill_ms = workload.prior.enabled ? final_prefill_ms : priced_prefill_ms;
-    out.whole_ms = (workload.prior.enabled ? final_prefill_ms : priced_prefill_ms) + switch_ms + out.decode_ms;
+    out.whole_ms =
+        (workload.prior.enabled ? final_prefill_ms : priced_prefill_ms) + switch_ms + borrow_extra_ms + out.decode_ms;
     if (!(*out.whole_ms >= 0) || !std::isfinite(*out.whole_ms)) {
-      reject(id, epoch, "non-finite whole_ms: decode, switch, or prefill");
+      reject(id, epoch, "non-finite whole_ms: decode, switch, borrow, or prefill");
       continue;
     }
     priced.push_back(out);

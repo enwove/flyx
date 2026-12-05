@@ -33,6 +33,8 @@
 #include "core/os/log.h"
 #include "core/os/os.h"
 #include "core/os/path.h"
+#include "core/plan/memory_table.h"
+#include "core/plan/rank_candidates.h"
 #include "core/plan/residency_fitter.h"
 #include "core/session/session.h"
 
@@ -1113,6 +1115,165 @@ bool Engine::plan_boundary(Session& s, const GenerateRequest& req, int reused, s
     std::lock_guard<std::mutex> lock(plan_mu_);
     ++dyn_.boundary;
     if (!dyn_.on || !s.seq()) return false;
+  }
+  // P6: request-boundary shadow (FLYX_USE_NEW_PLANNER only; default path runs
+  // nothing here). Builds per-request MemoryNeeded quotes via the frozen
+  // InterimMemoryTable with real placement, real max_ctx, real
+  // prompt_start/rows/decode span, real measured StartupMeasurements, and a
+  // shadow borrow candidate where eligible. Calls the exact same single
+  // plan::rank_candidates selector as load-time shadow (unified selector
+  // reuse). Telemetry-only: never alters the plan decision, never moves
+  // pages, never invents rates or defaults, never copies old_choice.
+  // plan_shadow today guarantees old-vs-new per-request comparison; after
+  // Track A it guarantees nothing (tooling, deleted last). request_plans
+  // today guarantees per-request moves, borrow orchestration, and measured
+  // price bounds; after Track A the planner plus L4 entry guarantees them
+  // with bounds kept in PassPrice. This block only observes.
+  if (plan::use_new_planner() && api_ && bm_ && model_) {
+    // Copy real dynamic state under lock; backend calls run without holding it.
+    plan::LinkModel shadow_link;
+    int shadow_experts = -1;
+    flyx_open_options shadow_open{};
+    std::string shadow_open_text;
+    uint64_t shadow_estimate_free = 0, shadow_estimate_total = 0;
+    {
+      std::lock_guard<std::mutex> lock(plan_mu_);
+      shadow_link = dyn_.link;
+      shadow_experts = dyn_.experts;
+      shadow_open = dyn_.open;
+      shadow_open_text = dyn_.open_text;
+      shadow_estimate_free = dyn_.estimate_free;
+      shadow_estimate_total = dyn_.estimate_total;
+    }
+    shadow_open.options = shadow_open_text.c_str();
+    plan::InterimBackend shadow_backend;
+    shadow_backend.estimate_load = [&]() -> std::optional<flyx_load_estimate> {
+      if (!api_->estimate_load) return std::nullopt;
+      flyx_load_estimate e{};
+      if (api_->estimate_load(&model_->desc(), &shadow_open, shadow_estimate_free, shadow_estimate_total, &e) != 0)
+        return std::nullopt;
+      return e;
+    };
+    shadow_backend.seq_size = [&](const flyx_seq_layout& layout) -> std::optional<flyx_seq_size> {
+      if (!api_->seq_size) return std::nullopt;
+      flyx_seq_size sz{};
+      if (api_->seq_size(bm_, &layout, &sz) != 0) return std::nullopt;
+      return sz;
+    };
+    shadow_backend.memory = [&]() -> std::optional<flyx_memory_info> {
+      if (!api_->memory) return std::nullopt;
+      flyx_memory_info m{};
+      if (api_->memory(bm_, &m) != 0) return std::nullopt;
+      return m;
+    };
+    shadow_backend.host_pinned = [&]() -> std::optional<std::pair<uint64_t, uint64_t>> {
+      if (!api_->host_pinned) return std::nullopt;
+      uint64_t usage = 0, cap = 0;
+      if (api_->host_pinned(&usage, &cap) != 0) return std::nullopt;
+      return std::pair<uint64_t, uint64_t>{usage, cap};
+    };
+    shadow_backend.link_rate_bytes_per_ms = [&]() -> std::optional<double> {
+      if (!(shadow_link.bytes_per_ms > 0)) return std::nullopt;
+      return shadow_link.bytes_per_ms;
+    };
+    shadow_backend.workspace_quotes = [&]() -> std::optional<std::vector<plan::MemoryNeeded::Workspace>> {
+      if (prefill_chunk_ <= 0 || !budget_.workspace.bytes()) return std::nullopt;
+      return std::vector<plan::MemoryNeeded::Workspace>{{prefill_chunk_, budget_.workspace.bytes()}};
+    };
+    shadow_backend.plan_facts = [&]() -> std::optional<flyx_plan_facts> {
+      if (!api_->plan_facts) return std::nullopt;
+      flyx_plan_facts f{};
+      if (api_->plan_facts(bm_, &f) != 0) return std::nullopt;
+      return f;
+    };
+    shadow_backend.expert_cold_routes = [](int) -> std::optional<std::vector<double>> { return std::nullopt; };
+    shadow_backend.move_bytes =
+        [](const plan::InterimQuoteRequest&) -> std::optional<std::pair<std::optional<uint64_t>,
+                                                                        std::optional<uint64_t>>> {
+      return std::nullopt;
+    };
+    shadow_backend.os_host_room = [&]() -> std::optional<uint64_t> {
+      const os::HostMemory ram = os::host_memory();
+      if (ram.total == 0) return std::nullopt;
+      return plan::ResidencyFitter::host_rooms(ram, opt_.host_reserved, opt_.ram_reserve, host_keep_profile_).pinned;
+    };
+    shadow_backend.host_pageable_room = [&]() -> std::optional<uint64_t> {
+      const os::HostMemory ram = os::host_memory();
+      if (ram.total == 0) return std::nullopt;
+      const auto rooms =
+          plan::ResidencyFitter::host_rooms(ram, opt_.host_reserved, opt_.ram_reserve, host_keep_profile_);
+      if (rooms.pageable == UINT64_MAX) return std::nullopt;
+      return rooms.pageable;
+    };
+    if (new_planner_shadow_layers_ >= 0 && new_planner_shadow_experts_ >= 0) {
+      const plan::SessionPlan cur_plan = s.plan();
+      plan::InterimQuoteRequest normal_req;
+      normal_req.layout = cur_plan.layout;
+      normal_req.gpu_layers = new_planner_shadow_layers_;
+      normal_req.gpu_experts_per_layer = shadow_experts >= 0 ? shadow_experts : new_planner_shadow_experts_;
+      normal_req.rows_per_pass = prefill_chunk_ > 0 ? prefill_chunk_ : 1024;
+      normal_req.order = new_planner_shadow_order_;
+      normal_req.cold_path = new_planner_shadow_cold_path_;
+      normal_req.kv_full_precision_rows = cur_plan.layout.strata_from;
+      plan::InterimQuoteRequest borrow_req = normal_req;
+      borrow_req.borrow_target = std::optional<std::string>("shadow-borrow");
+      plan::InterimMemoryTable shadow_table(std::move(shadow_backend));
+      std::string shadow_reason;
+      const auto shadow_needed = shadow_table.memory_needed_many({normal_req, borrow_req}, &shadow_reason);
+      if (shadow_needed) {
+        plan::StartupMeasurements shadow_measured;
+        shadow_measured.link = shadow_link;
+        if (shadow_measured.link.bytes_per_ms > 0) {
+          plan::CandidateWorkload shadow_workload;
+          shadow_workload.ctx = cur_plan.layout.max_ctx;
+          shadow_workload.prompt_start = reused;
+          shadow_workload.prompt_rows = std::max(0, static_cast<int>(req.prompt.size()) - reused);
+          shadow_workload.decode_tokens = req.max_new_tokens > 0 ? req.max_new_tokens : 0;
+          const bool has_drafter = model_->drafters() > 0 && opt_.speculative;
+          const bool has_lookup = opt_.lookup && opt_.speculative;
+          bool geometry_known = false;
+          if (shadow_workload.decode_tokens == 0) {
+            geometry_known = true;
+          } else if (!has_drafter && !has_lookup) {
+            shadow_workload.plain_decode = true;
+            geometry_known = true;
+          }
+          if (geometry_known) {
+            const flyx_model_desc& desc = model_->desc();
+            for (int i = 0; i < desc.n_blocks; ++i) {
+              if (desc.blocks[i].kind == FLYX_BLOCK_GDN) shadow_workload.has_gdn = true;
+              if (desc.blocks[i].kind == FLYX_BLOCK_PLE) shadow_workload.has_hc_ple_or_indexer = true;
+              if (desc.blocks[i].kind == FLYX_BLOCK_HC) shadow_workload.has_hc_ple_or_indexer = true;
+              if (desc.blocks[i].kind == FLYX_BLOCK_ATTN && desc.blocks[i].attn.has_indexer)
+                shadow_workload.has_hc_ple_or_indexer = true;
+            }
+            if (has_drafter) shadow_workload.has_special_drafter = true;
+            // Adapters and CPU rates stay unknown here (no invented defaults);
+            // layer-major with adapters and cpu/hybrid paths refuse correctly.
+            plan::ChosenCandidate shadow_current;
+            shadow_current.present = false;
+            std::vector<plan::RejectedCandidate> shadow_refused;
+            std::vector<plan::WiderIsSlower> shadow_anomalies;
+            const auto shadow_top = plan::rank_candidates(*shadow_needed, shadow_measured, shadow_workload,
+                                                          shadow_current, &shadow_refused, &shadow_anomalies);
+            if (opt_.verbose)
+              log::info("flyx: request-boundary new planner shadow (telemetry-only): %llu top, %llu refused, %llu "
+                        "anomalies",
+                        static_cast<unsigned long long>(shadow_top.size()),
+                        static_cast<unsigned long long>(shadow_refused.size()),
+                        static_cast<unsigned long long>(shadow_anomalies.size()));
+          } else if (opt_.verbose) {
+            log::info("flyx: request-boundary new planner shadow: unavailable (no decode geometry)");
+          }
+        } else if (opt_.verbose) {
+          log::info("flyx: request-boundary new planner shadow: unavailable (no measured link rate)");
+        }
+      } else if (opt_.verbose) {
+        log::info("flyx: request-boundary new planner shadow: no quote (%s)", shadow_reason.c_str());
+      }
+    } else if (opt_.verbose) {
+      log::info("flyx: request-boundary new planner shadow: unavailable (unresolved load placement)");
+    }
   }
   // The backend route query can wait for an expert residency move by another generation.
   if (generations() != 1) return *note = "kept: other generations run", false;
