@@ -985,6 +985,10 @@ class Engine {
   };
   std::vector<NewPlannerWallSample> new_planner_wall_quotes_;
   uint64_t new_planner_load_attempt_ = 0;
+  void invalidate_new_planner_wall_quotes() {
+    ++new_planner_load_attempt_;
+    new_planner_wall_quotes_.clear();
+  }
   double strata_spent_ms_ = 0;  // the load's time measuring AUTO's switch so far (flyx_strata_request::spent_ms)
   double lower_ms_ = 0, timed_ms_ = 0;      // the load's lowering and timing of the plans, over every pass
   uint64_t given_back_ = 0;                 // bytes the backend gave back at load (trim)

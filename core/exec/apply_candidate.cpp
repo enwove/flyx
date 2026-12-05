@@ -122,7 +122,11 @@ ApplyResult apply_candidate(const ApplyRequest& req, const ApplyBackend& backend
     const std::optional<uint64_t> dev = backend.device_free ? backend.device_free() : std::nullopt;
     const std::optional<uint64_t> ppin = backend.host_pinned_free ? backend.host_pinned_free() : std::nullopt;
     const std::optional<uint64_t> ppg = backend.host_pageable_free ? backend.host_pageable_free() : std::nullopt;
-    if (!dev || !ppin || !ppg) return isolated("post-move budget missing: backend confirms no budgets");
+    if (!dev || !ppin || !ppg) return rejected("backend cannot report budgets: nothing moved");
+    if (!(*ppin == UINT64_MAX || req.reservation.host_pinned_bytes <= *ppin))
+      return rejected("pinned headroom short: reservation exceeds backend");
+    if (!(*ppg == UINT64_MAX || req.reservation.host_pageable_bytes <= *ppg))
+      return rejected("pageable headroom short: reservation exceeds backend");
     out.status = ApplyStatus::applied;
     out.reason = "no move requested and no request open: placement unchanged";
     out.published_device_free = *dev;
@@ -244,6 +248,45 @@ ApplyResult settle_return(const ApplyRequest& req, const ApplyBackend& backend) 
     return rejected("stale quote epoch at settle: reservation at " + std::to_string(req.reservation.quote_epoch) +
                     ", backend at " + std::to_string(*backend_epoch) + "; L2 re-quotes");
   if (req.reservation.return_bytes == 0) return rejected("no return space fenced: nothing to settle");
+  // Quote-bound admission for settlement: same needs as apply, never caller hints.
+  {
+    uint64_t need_dev = 0, need_pin = 0, need_pg = 0;
+    if (req.reservation.pre_open) {
+      if (!req.move_requested) return rejected("pre-open settlement requires move_requested");
+      if (req.reservation.committed_sessions < 1)
+        return rejected("under-reserved pre-open: committed_sessions >= 1 required");
+      if (q.max_ctx <= 0) return rejected("under-reserved pre-open: quote max_ctx missing");
+      if (req.reservation.full_context_tokens != q.max_ctx)
+        return rejected("under-reserved pre-open: full_context_tokens != quote max_ctx");
+      const uint64_t sessions = uint64_t(req.reservation.committed_sessions);
+      const uint64_t sess_dev = sat_mul(q.session.device_bytes, sessions);
+      const uint64_t sess_pin = sat_mul(q.session.host_pinned_bytes, sessions);
+      const uint64_t sess_pg = sat_mul(q.session.host_pageable_bytes, sessions);
+      const uint64_t quoted_ctx = sat_add(sat_add(sess_dev, sess_pin), sess_pg);
+      if (quoted_ctx == 0) return rejected("under-reserved pre-open: quoted context empty");
+      if (req.reservation.full_context_bytes < quoted_ctx)
+        return rejected("under-reserved pre-open: full_context_bytes below quote");
+      if (!q.return_bytes.has_value() || *q.return_bytes == 0)
+        return rejected("under-reserved pre-open: quote return_bytes missing");
+      if (req.reservation.return_bytes < *q.return_bytes)
+        return rejected("under-reserved pre-open: return_bytes below quote");
+      need_dev = sat_add(sat_add(q.device_bytes, sess_dev), q.workspace_bytes);
+      need_pin = sat_add(q.host_pinned_bytes, sess_pin);
+      need_pg = sat_add(q.host_pageable_bytes, sess_pg);
+    } else {
+      need_dev = sat_add(sat_add(q.device_bytes, q.session.device_bytes), q.workspace_bytes);
+      need_pin = sat_add(q.host_pinned_bytes, q.session.host_pinned_bytes);
+      need_pg = sat_add(q.host_pageable_bytes, q.session.host_pageable_bytes);
+      if (q.return_bytes.has_value() && req.reservation.return_bytes < *q.return_bytes)
+        return rejected("insufficient return reservation: below quote return_bytes");
+    }
+    if (req.reservation.device_bytes < need_dev)
+      return rejected("insufficient device reservation: admitted below quote need");
+    if (req.reservation.host_pinned_bytes < need_pin)
+      return rejected("insufficient pinned reservation: admitted below quote need");
+    if (req.reservation.host_pageable_bytes < need_pg)
+      return rejected("insufficient pageable reservation: admitted below quote need");
+  }
   if (req.another_request_open) {
     out.status = ApplyStatus::return_later;
     out.reason = "lent pages stay at recorded split: another request open, return due after last close";
@@ -258,6 +301,13 @@ ApplyResult settle_return(const ApplyRequest& req, const ApplyBackend& backend) 
       backend.host_pageable_free ? backend.host_pageable_free() : std::nullopt;
   if (!pre_dev || !pre_pinned || !pre_pageable)
     return rejected("backend cannot report pre-settle budgets");
+  if (q.upload_bytes) {
+    if (*q.upload_bytes > *pre_dev) return rejected("settle device headroom short: upload exceeds backend");
+  }
+  if (!(*pre_pinned == UINT64_MAX || req.reservation.host_pinned_bytes <= *pre_pinned))
+    return rejected("settle pinned headroom short");
+  if (!(*pre_pageable == UINT64_MAX || req.reservation.host_pageable_bytes <= *pre_pageable))
+    return rejected("settle pageable headroom short");
   if (!backend.move) return rejected("no backend move entry: nothing settled");
   const int rc = backend.move();
   if (rc == 1 || rc == 2) {

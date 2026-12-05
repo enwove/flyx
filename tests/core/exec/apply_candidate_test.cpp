@@ -622,6 +622,74 @@ int main() {
       check(r.status == plan::ApplyStatus::isolated, "post-move missing host budget isolates");
       check(r.return_reserved, "isolated keeps fence");
     }
+    {
+      // settle_return rejects under-reserved host/quote without moving.
+      const auto split = candidate("L8/E2/D2048/H0/S1024", 10ull << 30);
+      plan::ApplyRequest req;
+      req.current = split;
+      req.desired = split;
+      req.reservation = reservation_for(split.candidate_id, 1ull << 30, 7);
+      req.quote = quote_for(split.candidate_id, 7, 10ull << 30);
+      req.move_requested = false;
+      req.another_request_open = false;
+      req.quiescent = true;
+      bool moved = false;
+      plan::ApplyBackend b = ok_backend(split, split, 7);
+      b.move = [&moved] {
+        moved = true;
+        return 0;
+      };
+      check(plan::settle_return(req, b).status == plan::ApplyStatus::rejected,
+            "settle under-reserved device rejects without moving");
+      check(!moved, "settle under-reserved moves nothing");
+    }
+    {
+      // settle_return rejects host-readback shortfall without moving.
+      const auto split = candidate("L8/E2/D2048/H0/S1024", 10ull << 30);
+      plan::ApplyRequest req;
+      req.current = split;
+      req.desired = split;
+      req.reservation = reservation_for(split.candidate_id, 10ull << 30, 7);
+      req.reservation.host_pinned_bytes = 20ull << 30;
+      req.quote = quote_for(split.candidate_id, 7, 1ull << 30);
+      req.move_requested = false;
+      req.another_request_open = false;
+      req.quiescent = true;
+      bool moved = false;
+      plan::ApplyBackend b = ok_backend(split, split, 7);
+      b.move = [&moved] {
+        moved = true;
+        return 0;
+      };
+      check(plan::settle_return(req, b).status == plan::ApplyStatus::rejected,
+            "settle pinned shortfall rejects without moving");
+      check(!moved, "settle shortfall moves nothing");
+    }
+    {
+      // Unfenced no-move missing budget rejects (not isolates), nothing moved.
+      const auto cur = candidate("L8/E4/D2048/H0/S1024", 12ull << 30);
+      const auto want = candidate("L8/E4/D2048/H0/S1024", 12ull << 30);
+      plan::ApplyRequest req;
+      req.current = cur;
+      req.desired = want;
+      req.reservation = reservation_for(want.candidate_id, 12ull << 30, 7);
+      req.reservation.return_bytes = 0;
+      req.quote = quote_for(want.candidate_id, 7, 12ull << 30);
+      req.quote->return_bytes = std::nullopt;
+      req.move_requested = false;
+      req.another_request_open = false;
+      req.quiescent = true;
+      plan::ApplyBackend b = ok_backend(cur, want, 7);
+      b.device_free = []() -> std::optional<uint64_t> { return std::nullopt; };
+      bool moved = false;
+      b.move = [&moved] {
+        moved = true;
+        return 0;
+      };
+      const plan::ApplyResult r = plan::apply_candidate(req, b);
+      check(r.status == plan::ApplyStatus::rejected, "unfenced no-move missing budget rejects");
+      check(!moved, "unfenced missing budget moves nothing");
+    }
   }
 
   {  // Zero default behavior change.

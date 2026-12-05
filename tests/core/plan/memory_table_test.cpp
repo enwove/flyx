@@ -81,6 +81,12 @@ plan::InterimQuoteRequest canned_request() {
 
 }  // namespace
 
+bool refused_with(const std::vector<plan::RejectedCandidate>& refused, const std::string& want) {
+  for (const auto& f : refused)
+    if (f.reason.find(want) != std::string::npos) return true;
+  return false;
+}
+
 int main() {
   flyx::test::print_passes = true;
 
@@ -437,6 +443,133 @@ int main() {
           "per-candidate session: 1-byte fits 50 free, 100-byte does not");
   }
 
+  {  // End-to-end per-candidate session via memory_needed_many: seq_size varies per request.
+    auto backend = canned_backend();
+    backend.estimate_load = []() -> std::optional<flyx_load_estimate> {
+      flyx_load_estimate e = canned_estimate();
+      e.weights_bytes = 0;
+      e.offload_pinned_bytes = 0;
+      e.offload_pageable_bytes = 0;
+      return e;
+    };
+    backend.seq_size = [](const flyx_seq_layout& layout) -> std::optional<flyx_seq_size> {
+      flyx_seq_size s = canned_seq();
+      s.host = 0;
+      s.pinned = 0;
+      s.qsa_round_bytes = 0;
+      s.qsa_prompt_bytes = 0;
+      if (layout.max_ctx == 8192) {
+        s.device = 1;
+      } else {
+        s.device = 100;
+      }
+      return s;
+    };
+    backend.memory = []() -> std::optional<flyx_memory_info> {
+      flyx_memory_info m = canned_mem();
+      m.free = 50;
+      m.total = 64;
+      return m;
+    };
+    backend.workspace_quotes = []() -> std::optional<std::vector<plan::MemoryNeeded::Workspace>> {
+      return std::vector<plan::MemoryNeeded::Workspace>{{1024, 0}};
+    };
+    backend.move_bytes = [](const plan::InterimQuoteRequest&) -> std::optional<
+        std::pair<std::optional<uint64_t>, std::optional<uint64_t>>> {
+      return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{0, 0};
+    };
+    plan::InterimMemoryTable table(std::move(backend));
+    plan::InterimQuoteRequest ra = canned_request();
+    ra.layout.max_ctx = 8192;
+    ra.rows_per_pass = 1024;
+    plan::InterimQuoteRequest rb = canned_request();
+    rb.layout.max_ctx = 4096;
+    rb.rows_per_pass = 1024;
+    std::string reason;
+    auto q = table.memory_needed_many({ra, rb}, &reason);
+    check(q.has_value(), "memory_needed_many quotes per-candidate sessions end-to-end");
+    if (q) {
+      check(q->candidates.size() == 2, "two per-candidate sessions enumerated");
+      check(q->candidates[0].session.device_bytes == 1 && q->candidates[1].session.device_bytes == 100,
+            "each candidate carries its own session bill, never shared");
+      plan::StartupMeasurements m;
+      m.link.bytes_per_ms = 3000.0;
+      m.link.shrink.bytes_per_ms = 3000.0;
+      m.link.grow.bytes_per_ms = 3000.0;
+      plan::CandidateWorkload w;
+      w.ctx = 8192;
+      w.prompt_rows = 0;
+      w.decode_tokens = 0;
+      plan::ChosenCandidate cur;
+      std::vector<plan::RejectedCandidate> refused;
+      auto ranked = plan::rank_candidates(*q, m, w, cur, &refused);
+      check(ranked.size() == 1 && ranked[0].candidate_id == q->candidates[0].candidate_id,
+            "end-to-end: 1-byte session ranks, 100-byte refused as over device budget");
+      check(refused_with(refused, "over device budget"), "over-budget session refused explicitly");
+    }
+    // Per-candidate pinned vs pageable differing across two requests.
+    auto backend2 = canned_backend();
+    backend2.estimate_load = []() -> std::optional<flyx_load_estimate> {
+      flyx_load_estimate e = canned_estimate();
+      e.weights_bytes = 0;
+      e.offload_pinned_bytes = 0;
+      e.offload_pageable_bytes = 0;
+      return e;
+    };
+    backend2.seq_size = [](const flyx_seq_layout& layout) -> std::optional<flyx_seq_size> {
+      flyx_seq_size s = canned_seq();
+      s.device = 0;
+      s.qsa_round_bytes = 0;
+      s.qsa_prompt_bytes = 0;
+      if (layout.max_ctx == 8192) {
+        s.host = 2ull << 30;
+        s.pinned = 1ull << 30;
+      } else {
+        s.host = 20ull << 30;
+        s.pinned = 1ull << 30;
+      }
+      return s;
+    };
+    backend2.memory = []() -> std::optional<flyx_memory_info> {
+      flyx_memory_info m = canned_mem();
+      m.free = 32ull << 30;
+      m.total = 48ull << 30;
+      return m;
+    };
+    backend2.workspace_quotes = []() -> std::optional<std::vector<plan::MemoryNeeded::Workspace>> {
+      return std::vector<plan::MemoryNeeded::Workspace>{{1024, 0}};
+    };
+    backend2.host_pinned = []() -> std::optional<std::pair<uint64_t, uint64_t>> {
+      return std::pair<uint64_t, uint64_t>{0, 16ull << 30};
+    };
+    backend2.host_pageable_room = []() -> std::optional<uint64_t> { return 10ull << 30; };
+    backend2.move_bytes = [](const plan::InterimQuoteRequest&) -> std::optional<
+        std::pair<std::optional<uint64_t>, std::optional<uint64_t>>> {
+      return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{0, 0};
+    };
+    plan::InterimMemoryTable table2(std::move(backend2));
+    plan::InterimQuoteRequest pa = canned_request();
+    pa.layout.max_ctx = 8192;
+    plan::InterimQuoteRequest pb = canned_request();
+    pb.layout.max_ctx = 4096;
+    std::string reason2;
+    auto q2 = table2.memory_needed_many({pa, pb}, &reason2);
+    check(q2.has_value(), "pinned vs pageable per-candidate sessions quote");
+    if (q2) {
+      plan::StartupMeasurements m;
+      m.link.bytes_per_ms = 3000.0;
+      m.link.shrink.bytes_per_ms = 3000.0;
+      m.link.grow.bytes_per_ms = 3000.0;
+      plan::CandidateWorkload w;
+      w.ctx = 8192;
+      w.prompt_rows = 0;
+      w.decode_tokens = 0;
+      plan::ChosenCandidate cur;
+      auto ranked2 = plan::rank_candidates(*q2, m, w, cur, nullptr, nullptr);
+      check(ranked2.size() == 1, "pageable differing sessions rank only the fitting one");
+    }
+  }
+
   {  // Lossless borrow encoding: a/b vs a_b vs a%2Fb are three distinct ids.
     auto backend = canned_backend();
     backend.memory = []() -> std::optional<flyx_memory_info> {
@@ -470,7 +603,7 @@ int main() {
       need.free_vram = 32ull << 30;
       need.pinned_host_budget = 16ull << 30;
       need.pageable_host_budget = 16ull << 30;
-      need.workspace = {{1024, 0}};
+      need.workspace = {{1024, 256ull << 20}};
       need.candidates = {qa->candidates[0], qb->candidates[0], qc->candidates[0]};
       for (auto& c : need.candidates) {
         c.download_bytes = 0;
@@ -495,8 +628,15 @@ int main() {
       w.prompt_rows = 1024;
       w.decode_tokens = 0;
       plan::ChosenCandidate cur;
-      auto ranked = plan::rank_candidates(need, m, w, cur, nullptr, nullptr);
-      check(ranked.size() == 3, "borrow variants preserve all three with zero dedup");
+      std::vector<plan::RejectedCandidate> borrow_refused;
+      auto ranked = plan::rank_candidates(need, m, w, cur, &borrow_refused, nullptr);
+      if (ranked.size() != 3) {
+        std::string why;
+        for (const auto& f : borrow_refused) why += f.candidate_id + ":" + f.reason + " | ";
+        check(false, std::string("borrow variants preserve all three with zero dedup (refused: ") + why + ")");
+      } else {
+        check(true, "borrow variants preserve all three with zero dedup");
+      }
     }
   }
 
@@ -583,6 +723,152 @@ int main() {
     check(plan::rank_candidates(need, m, w, cur, &refused).empty(), "empty candidate_id ranks nothing");
     check(!refused.empty() && refused[0].reason.find("empty candidate_id") != std::string::npos,
           "empty id refuses explicitly");
+  }
+
+  {  // QSA unknown vs explicit zero (shape with sink > 0).
+    // Craft a shape with sink>0 via qsa_keep/group: sink = (1+1)*8 = 16.
+    plan::JointShape qs;
+    qs.qsa_keep = 1;
+    qs.qsa_group = 8;
+    qs.qsa_sink();  // 16 > 0
+    auto make_qsa_need = [&](std::optional<uint64_t> qr, std::optional<uint64_t> qp) {
+      plan::MemoryNeeded need;
+      need.epoch = 0;
+      need.shape = qs;
+      need.free_vram = 32ull << 30;
+      need.pinned_host_budget = 16ull << 30;
+      need.pageable_host_budget = 16ull << 30;
+      need.workspace = {{1024, 0}};
+      plan::MemoryNeeded::CandidateQuote c;
+      c.candidate_id = plan::format_candidate_id(8, 4, 0, 0, 0, plan::PrefillOrder::pass_by_pass,
+                                                 plan::ColdExpertPath::gpu_reads_ram, std::nullopt, 1024);
+      c.epoch = 0;
+      c.rows_per_pass = 1024;
+      c.workspace_bytes = 0;
+      c.device_bytes = 1ull << 30;
+      c.session.device_bytes = 0;
+      c.qsa_round_bytes = qr;
+      c.qsa_prompt_bytes = qp;
+      c.download_bytes = 0;
+      c.upload_bytes = 0;
+      need.candidates = {c};
+      return need;
+    };
+    {
+      plan::MemoryNeeded need = make_qsa_need(std::nullopt, std::nullopt);
+      plan::StartupMeasurements m;
+      m.link.bytes_per_ms = 3000.0;
+      m.link.shrink.bytes_per_ms = 3000.0;
+      m.link.grow.bytes_per_ms = 3000.0;
+      plan::CandidateWorkload w;
+      w.ctx = 8192;
+      w.prompt_rows = 0;
+      w.decode_tokens = 0;
+      plan::ChosenCandidate cur;
+      std::vector<plan::RejectedCandidate> refused;
+      check(plan::rank_candidates(need, m, w, cur, &refused).empty(), "QSA nullopt with sink refuses");
+      check(!refused.empty() && refused[0].reason.find("no QSA traffic quote") != std::string::npos,
+            "QSA unknown refuses explicitly");
+    }
+    {
+      plan::MemoryNeeded need = make_qsa_need(uint64_t{0}, uint64_t{0});
+      plan::StartupMeasurements m;
+      m.link.bytes_per_ms = 3000.0;
+      m.link.shrink.bytes_per_ms = 3000.0;
+      m.link.grow.bytes_per_ms = 3000.0;
+      plan::CandidateWorkload w;
+      w.ctx = 8192;
+      w.prompt_rows = 0;
+      w.decode_tokens = 0;
+      plan::ChosenCandidate cur;
+      auto ranked = plan::rank_candidates(need, m, w, cur, nullptr, nullptr);
+      check(!ranked.empty(), "explicit QSA zero uses 0 traffic and ranks");
+    }
+  }
+
+  {  // Absent current must not skip move pricing.
+    auto make_move_need = [&](std::optional<uint64_t> down, std::optional<uint64_t> up) {
+      plan::MemoryNeeded need;
+      need.epoch = 0;
+      need.shape = plan::JointShape{};
+      need.free_vram = 32ull << 30;
+      need.pinned_host_budget = 16ull << 30;
+      need.pageable_host_budget = 16ull << 30;
+      need.workspace = {{1024, 0}};
+      plan::MemoryNeeded::CandidateQuote c;
+      c.candidate_id = plan::format_candidate_id(8, 4, 0, 0, 0, plan::PrefillOrder::pass_by_pass,
+                                                 plan::ColdExpertPath::gpu_reads_ram, std::nullopt, 1024);
+      c.epoch = 0;
+      c.rows_per_pass = 1024;
+      c.workspace_bytes = 0;
+      c.device_bytes = 1ull << 30;
+      c.qsa_round_bytes = 0;
+      c.qsa_prompt_bytes = 0;
+      c.download_bytes = down;
+      c.upload_bytes = up;
+      need.candidates = {c};
+      return need;
+    };
+    {
+      plan::MemoryNeeded need = make_move_need(std::nullopt, std::nullopt);
+      plan::StartupMeasurements m;
+      m.link.bytes_per_ms = 3000.0;
+      m.link.shrink.bytes_per_ms = 3000.0;
+      m.link.grow.bytes_per_ms = 3000.0;
+      plan::CandidateWorkload w;
+      w.ctx = 8192;
+      w.prompt_rows = 0;
+      w.decode_tokens = 0;
+      plan::ChosenCandidate cur;  // absent
+      std::vector<plan::RejectedCandidate> refused;
+      check(plan::rank_candidates(need, m, w, cur, &refused).empty(), "absent current with nullopt refuses");
+      check(!refused.empty() && refused[0].reason.find("no transition quote") != std::string::npos,
+            "absent current nullopt refuses explicitly");
+    }
+    {
+      plan::MemoryNeeded need = make_move_need(uint64_t{0}, uint64_t{0});
+      plan::StartupMeasurements m;
+      m.link.bytes_per_ms = 3000.0;
+      m.link.shrink.bytes_per_ms = 3000.0;
+      m.link.grow.bytes_per_ms = 3000.0;
+      plan::CandidateWorkload w;
+      w.ctx = 8192;
+      w.prompt_rows = 0;
+      w.decode_tokens = 0;
+      plan::ChosenCandidate cur;
+      auto ranked = plan::rank_candidates(need, m, w, cur, nullptr, nullptr);
+      check(!ranked.empty() && ranked[0].switch_ms == 0, "absent current with explicit 0 prices 0 and ranks");
+    }
+    {
+      plan::MemoryNeeded need = make_move_need(uint64_t{1ull << 20}, uint64_t{2ull << 20});
+      plan::StartupMeasurements m;
+      m.link.bytes_per_ms = 3000.0;
+      m.link.shrink.bytes_per_ms = 3000.0;
+      m.link.grow.bytes_per_ms = 3000.0;
+      plan::CandidateWorkload w;
+      w.ctx = 8192;
+      w.prompt_rows = 0;
+      w.decode_tokens = 0;
+      plan::ChosenCandidate cur;
+      auto ranked = plan::rank_candidates(need, m, w, cur, nullptr, nullptr);
+      check(!ranked.empty() && ranked[0].switch_ms > 0, "absent current with nonzero quotes prices moves");
+    }
+    {
+      plan::MemoryNeeded need = make_move_need(uint64_t{1ull << 20}, uint64_t{2ull << 20});
+      plan::StartupMeasurements m;
+      m.link.bytes_per_ms = 3000.0;
+      m.link.shrink.bytes_per_ms = 0;  // missing shrink rate
+      m.link.grow.bytes_per_ms = 3000.0;
+      plan::CandidateWorkload w;
+      w.ctx = 8192;
+      w.prompt_rows = 0;
+      w.decode_tokens = 0;
+      plan::ChosenCandidate cur;
+      std::vector<plan::RejectedCandidate> refused;
+      check(plan::rank_candidates(need, m, w, cur, &refused).empty(), "missing direction rate refuses");
+      check(!refused.empty() && refused[0].reason.find("no measured page rate") != std::string::npos,
+            "missing rate refuses explicitly");
+    }
   }
 
   {  // kv_full_precision_rows alias.

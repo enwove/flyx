@@ -292,9 +292,12 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
   span.tokens_per_round = tokens_per_round;
   span.rows = decode_rows;
   const uint64_t free_vram = needed.free_vram;
-  auto has_workspace = [&](int rows) {
+  auto workspace_bytes_for = [&](int rows, uint64_t* out_bytes) -> bool {
     for (const auto& w : needed.workspace)
-      if (w.rows_per_pass == rows) return true;
+      if (w.rows_per_pass == rows) {
+        if (out_bytes) *out_bytes = w.bytes;
+        return true;
+      }
     return false;
   };
   // One scope per call: L2 enumerates one layer placement and K/V layout;
@@ -331,9 +334,14 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
     const uint64_t sess_device = q.session.device_bytes;
     const uint64_t sess_pinned = q.session.host_pinned_bytes;
     const uint64_t sess_pageable = q.session.host_pageable_bytes;
-    if (!has_workspace(q.rows_per_pass)) {
+    uint64_t table_workspace = 0;
+    if (!workspace_bytes_for(q.rows_per_pass, &table_workspace)) {
       reject(id, epoch,
              "no workspace quote for " + std::to_string(q.rows_per_pass) + " rows: unknown, never 0");
+      continue;
+    }
+    if (q.workspace_bytes != table_workspace) {
+      reject(id, epoch, "inconsistent workspace quote: candidate workspace_bytes != table workspace");
       continue;
     }
     const uint64_t need_device = sat_add(sat_add(q.device_bytes, sess_device), q.workspace_bytes);

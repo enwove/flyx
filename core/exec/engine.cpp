@@ -274,9 +274,7 @@ Engine::~Engine() {
     loan_.ws_lease.release();
     plans_.free(api_);
     if (bm_) {
-      ++new_planner_load_attempt_;
-      new_planner_wall_quotes_.clear();
-      api_->close(bm_);
+      invalidate_new_planner_wall_quotes(); api_->close(bm_);
     }
   }
 }
@@ -1752,17 +1750,14 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                        bool warn_deprecated, PlainLoad& plain_load, std::optional<ExpertArithmetic>* expert_fit) {
   // Invalidate opt-in wall samples on every load attempt, retry, and reopen
   // so no sample from a previous backend open can survive.
-  ++new_planner_load_attempt_;
-  new_planner_wall_quotes_.clear();
+  invalidate_new_planner_wall_quotes();
   // A model a failed load left open (its exits after the open: the session's bill, host memory, its size), which
   // load()'s retry without the joint fit comes back with: closed before this load opens another, else both would hold
   // the device and pinned memory, and this load's fit would count what the first holds.
   if (api_) {
     plans_.free(api_);
     if (bm_) {
-      ++new_planner_load_attempt_;
-      new_planner_wall_quotes_.clear();
-      ++new_planner_load_attempt_; new_planner_wall_quotes_.clear(); api_->close(bm_);
+      invalidate_new_planner_wall_quotes(); api_->close(bm_);
       bm_ = nullptr;
     }
     budget_ = plan::Budget{};
@@ -4440,9 +4435,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   auto tear_down = [&] {
     plans_.free(api_);
     if (bm_) {
-      ++new_planner_load_attempt_;
-      new_planner_wall_quotes_.clear();
-      ++new_planner_load_attempt_; new_planner_wall_quotes_.clear(); api_->close(bm_);
+      invalidate_new_planner_wall_quotes(); api_->close(bm_);
       bm_ = nullptr;
     }
     budget_ = plan::Budget{};
@@ -4710,8 +4703,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         file_reads = std::make_unique<LoadReads>(file_.mapped_files());
     }
     open_oo.file_reads = file_reads ? file_reads->abi() : nullptr;
-    ++new_planner_load_attempt_;
-    new_planner_wall_quotes_.clear();
+    invalidate_new_planner_wall_quotes();
     if (const int rc = api_->open(&model_->desc(), &open_oo, &bm_); rc != 0) {
       attempt_err = std::string("backend open: ") + api_->last_error();
       ok = false;
@@ -4738,9 +4730,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     }
     if (ok && plain_probe_experts && probe == Probe::none && guards_spec_experts() &&
         (!opened_expert_fit || !plain_probe_experts->matches(*opened_expert_fit))) {
-      ++new_planner_load_attempt_;
-      new_planner_wall_quotes_.clear();
-      ++new_planner_load_attempt_; new_planner_wall_quotes_.clear(); api_->close(bm_);
+      invalidate_new_planner_wall_quotes(); api_->close(bm_);
       bm_ = nullptr;
       if (restart_mapped(split_name(plain_probe_experts->experts) + ", whose arithmetic the retained placement changes"))
         continue;
@@ -4931,8 +4921,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                 }
               }
             }
-            if (!timed_cold_known && (now.cold_path == plan::kMapped || now.cold_path == plan::kHybrid ||
-                                      now.cold_path == plan::kCpuPath)) {
+            if (!timed_cold_known && now.cold_pad == FLYX_ESTIMATE_COLD_PATH_RESOLVED &&
+                (now.cold_path == plan::kMapped || now.cold_path == plan::kHybrid ||
+                 now.cold_path == plan::kCpuPath)) {
               if (now.cold_path == plan::kMapped)
                 timed_path = plan::ColdExpertPath::gpu_reads_ram;
               else if (now.cold_path == plan::kHybrid)
@@ -5459,7 +5450,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             if (!ok) {
               plans_.free(api_);
               if (bm_) {
-                ++new_planner_load_attempt_; new_planner_wall_quotes_.clear(); api_->close(bm_);
+                invalidate_new_planner_wall_quotes(); api_->close(bm_);
                 bm_ = nullptr;
               }
               budget_ = plan::Budget{};
@@ -5530,7 +5521,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           }
           plans_.free(api_);
           if (bm_) {
-            ++new_planner_load_attempt_; new_planner_wall_quotes_.clear(); api_->close(bm_);
+            invalidate_new_planner_wall_quotes(); api_->close(bm_);
             bm_ = nullptr;
           }
           budget_ = plan::Budget{};
@@ -5589,7 +5580,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                            std::to_string(auto_prefill_chunk()) + " (a slower prompt)");
           plans_.free(api_);
           if (bm_) {
-            ++new_planner_load_attempt_; new_planner_wall_quotes_.clear(); api_->close(bm_);
+            invalidate_new_planner_wall_quotes(); api_->close(bm_);
             bm_ = nullptr;
           }
           budget_ = plan::Budget{};
@@ -5606,7 +5597,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           api_->seq_size(bm_, &budget_.layout, &sz) == 0 ? std::min(sz.strata_from, budget_.layout.max_ctx) : -1;
       plans_.free(api_);
       if (bm_) {
-        ++new_planner_load_attempt_; new_planner_wall_quotes_.clear(); api_->close(bm_);
+        invalidate_new_planner_wall_quotes(); api_->close(bm_);
         bm_ = nullptr;
       }
       budget_ = plan::Budget{};
@@ -5651,7 +5642,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       plain_loaded_cpu = plain_loaded >= 0 && opened_expert_fit && opened_expert_fit->cpu_arithmetic;
       plans_.free(api_);
       if (bm_) {
-        ++new_planner_load_attempt_; new_planner_wall_quotes_.clear(); api_->close(bm_);
+        invalidate_new_planner_wall_quotes(); api_->close(bm_);
         bm_ = nullptr;
       }
       budget_ = plan::Budget{};
@@ -5883,7 +5874,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     // Tear down partial GPU allocations before stepping down a tier and retrying.
     plans_.free(api_);
     if (bm_) {
-      ++new_planner_load_attempt_; new_planner_wall_quotes_.clear(); api_->close(bm_);
+      invalidate_new_planner_wall_quotes(); api_->close(bm_);
       bm_ = nullptr;
     }
     budget_ = plan::Budget{};
@@ -6008,7 +5999,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
            split_for_drafter(resident_experts);
     plans_.free(api_);
     if (bm_) {
-      ++new_planner_load_attempt_; new_planner_wall_quotes_.clear(); api_->close(bm_);
+      invalidate_new_planner_wall_quotes(); api_->close(bm_);
       bm_ = nullptr;
     }
     budget_ = plan::Budget{};
@@ -6353,7 +6344,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           const flyx_open_options oo = make_open_options(*model_);
           uint64_t free = 0, total = 0;
           query_vram(&free, &total);
-          if (api_->estimate_load && api_->estimate_load(&model_->desc(), &oo, free, total, &ce) == 0) {
+          if (api_->estimate_load && api_->estimate_load(&model_->desc(), &oo, free, total, &ce) == 0 &&
+              ce.cold_pad == FLYX_ESTIMATE_COLD_PATH_RESOLVED) {
             if (ce.cold_path == plan::kMapped) {
               new_req.cold_path = plan::ColdExpertPath::gpu_reads_ram;
               cold_known = true;
