@@ -197,20 +197,34 @@ std::atomic<bool> g_device_lost{false};
 std::mutex g_device_lost_mu;
 std::string g_device_lost_why;  // under g_device_lost_mu: the message naming the first error
 std::atomic<int> g_device_lost_answer{-1};
+std::atomic<int> g_device_sync_fault{0};  // device_sync_fault_for_test
+
+// The probe's wait for the device: its answer, else the test's.
+cudaError_t probe_wait() {
+  const cudaError_t e = cudaDeviceSynchronize();
+  const int fault = g_device_sync_fault.load(std::memory_order_relaxed);
+  return fault ? cudaError_t(fault) : e;
+}
 
 // Whether the device's context failed: a sticky error (cudaErrorIllegalAddress, cudaErrorLaunchFailure,
 // cudaErrorUnknown, ...) comes back from every call after it, so the device still fails to synchronize once an error
-// the context does not keep (cleared by cudaGetLastError) is gone.  *why: the device's error.
+// the context does not keep (cleared by cudaGetLastError) is gone.  Out of memory is not one (CUDA keeps no such
+// error: is_cuda_context_fatal): WDDM answers it to every wait while the machine's memory is short, and takes work
+// again once it is not, so the device is short now, not failed.  *why: the device's error.
 bool context_failed(std::string* why) {
   if (const int answer = g_device_lost_answer.load(std::memory_order_relaxed); answer >= 0) {
     *why = "the device's error (test)";
     return answer == 1;
   }
   (void)cudaGetLastError();
-  if (cudaDeviceSynchronize() == cudaSuccess) return false;
+  if (probe_wait() == cudaSuccess) return false;
   (void)cudaGetLastError();
-  const cudaError_t again = cudaDeviceSynchronize();
+  const cudaError_t again = probe_wait();
   if (again == cudaSuccess) return false;
+  if (again == cudaErrorMemoryAllocation) {
+    (void)cudaGetLastError();
+    return false;
+  }
   *why = std::string(cudaGetErrorName(again)) + ": " + cudaGetErrorString(again);
   return true;
 }
@@ -256,6 +270,8 @@ int fail_exception(const std::exception& e, const std::string& what) {
   if (dynamic_cast<const OutOfDeviceMemory*>(&e)) return fail_oom(what + e.what());
   return fail(what + e.what());
 }
+
+void device_sync_fault_for_test(int error) { g_device_sync_fault.store(error, std::memory_order_relaxed); }
 
 void device_lost_for_test(int answer) {
   g_device_lost_answer.store(answer, std::memory_order_relaxed);
@@ -1477,6 +1493,14 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     const bool mem_ok = gpu_memory(&free, &total) && total > 0;
     const size_t process = gpu_process_memory();
     const size_t held = m->bytes;
+    // From the description: a drafter's layers may come before its block, and run out of memory before it is bound.
+    // Read before m.reset(): with draft-only experts desc is the description they hold, and the model owns it.
+    bool drafter = false;
+    for (int i = 0; i < desc->n_blocks; ++i)
+      for (int k : {FLYX_BLOCK_MTP, FLYX_BLOCK_DFLASH2, FLYX_BLOCK_DFLASH2_LAYER, FLYX_BLOCK_DV, FLYX_BLOCK_DV_LAYER,
+                    FLYX_BLOCK_DSPARK, FLYX_BLOCK_DSPARK_LAYER, FLYX_BLOCK_DSPINE, FLYX_BLOCK_DSPINE_LAYER,
+                    FLYX_BLOCK_EAGLE4})
+        drafter = drafter || desc->blocks[i].kind == k;
     m.reset();
     if (device_lost()) return fail_device_lost();
     if (std::string device; context_failed(&device)) return fail_exception(e, "uploading weights: ");
@@ -1485,13 +1509,6 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     const size_t others = mem_ok && total > free && total - free > own ? total - free - own : 0;
     const bool has_others =
         others >= (runtime_known ? interfaces::kClosableOthersKnownBytes : interfaces::kClosableOthersUnknownBytes);
-    // From the description: a drafter's layers may come before its block, and run out of memory before it is bound.
-    bool drafter = false;
-    for (int i = 0; i < desc->n_blocks; ++i)
-      for (int k : {FLYX_BLOCK_MTP, FLYX_BLOCK_DFLASH2, FLYX_BLOCK_DFLASH2_LAYER, FLYX_BLOCK_DV, FLYX_BLOCK_DV_LAYER,
-                    FLYX_BLOCK_DSPARK, FLYX_BLOCK_DSPARK_LAYER, FLYX_BLOCK_DSPINE, FLYX_BLOCK_DSPINE_LAYER,
-                    FLYX_BLOCK_EAGLE4})
-        drafter = drafter || desc->blocks[i].kind == k;
     char head[160] = "Not enough VRAM while loading weights.";
     if (has_others)
       std::snprintf(head, sizeof(head), "Not enough VRAM while loading weights: %.2f / %.2f GB used by other apps.",

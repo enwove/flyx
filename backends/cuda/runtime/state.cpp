@@ -2889,7 +2889,17 @@ void seq_free(flyx_seq* s) {
   // qsa_stats=1: each QSA layer's cache, what it found, fetched and copied to host memory over the session.
   // qsa_trace=N: its last N tiles' selections, qsa-trace-kvK.bin in the working directory (int32: keep, group, tiles,
   // the first tile's index; then a tile's position and its first row's keep groups, in the order they ran).
-  if (s && s->m && !s->dry && s->st && !s->qsa_layers.empty()) s->qsa_collect();
+  // The QSA caches' reuse counts are collected with a copy the device can refuse, and the error is let go as every
+  // other here is: seq_free is called from destructors (Session's), where an exception ends the process.  WDDM refused
+  // that copy for memory as Qwen4-35B's first request freed the 1M-context session held at load for it, while another
+  // process had held most of the machine's free memory pinned, and the server exited (0xC0000409).
+  if (s && s->m && !s->dry && s->st && !s->qsa_layers.empty()) {
+    try {
+      s->qsa_collect();
+    } catch (const std::exception&) {
+      (void)cudaGetLastError();  // the session's last reuse counts are not added
+    }
+  }
   if (s && s->m && (s->m->opt.qsa_stats || s->m->opt.qsa_trace > 0) && !s->dry && s->st && !s->qsa_layers.empty()) {
     cudaStreamSynchronize(s->st);
     for (int idx : s->qsa_layers) {

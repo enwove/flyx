@@ -474,7 +474,44 @@ CUresult move_access(const Vmm& v, CUdeviceptr at) {
   throw PageMoveRefused(std::string("the driver refused ") + what + " (" + std::to_string(int(r)) + ")");
 }
 
+// expert_copy_fault_for_test: the waits for relocation copies numbered from 1 once armed; those in [first, first +
+// count) answer the error.
+std::atomic<int> g_copy_wait{0}, g_copy_fault_first{0}, g_copy_fault_count{0}, g_copy_fault_error{0};
+
+// A relocation's copies waited for (the null stream's): the device's answer, else the test's.
+cudaError_t copies_done() {
+  const cudaError_t done = cudaStreamSynchronize(nullptr);
+  const int count = g_copy_fault_count.load(std::memory_order_relaxed);
+  if (done != cudaSuccess || !count) return done;
+  const int wait = g_copy_wait.fetch_add(1, std::memory_order_relaxed) + 1;
+  const int first = g_copy_fault_first.load(std::memory_order_relaxed);
+  return wait >= first && wait < first + count ? cudaError_t(g_copy_fault_error.load(std::memory_order_relaxed))
+                                               : cudaSuccess;
+}
+
+// A relocation's copy the device refused, before any page took its new backing: for want of memory, the move stops
+// there as a refused piece does (the new pieces released, each page as the tables say).  CUDA keeps no such error
+// (no failure of the context: is_cuda_context_fatal), and WDDM refuses a copy while the machine's memory is short:
+// Qwen4-35B on a 16 GB card, with another process holding most of the machine's free memory pinned while a load's
+// residency probe moved pages, latched a lost context there (fail_exception's probe still heard out of memory) and the
+// server refused every request.  Any other error is fail_exception's to tell.
+[[noreturn]] void copy_refused(const char* what, cudaError_t e, bool to_device) {
+  const std::string why = std::string(what) + ": " + cudaGetErrorString(e);
+  if (e != cudaErrorMemoryAllocation) throw std::runtime_error(why);
+  (void)cudaGetLastError();
+  if (to_device) throw OutOfDeviceMemory(why + ", refused by the device for memory");
+  throw OutOfHostMemory(why + ", refused by the device for memory");
+}
+
 }  // namespace
+
+void expert_copy_fault_for_test(int first, int count, int error) {
+  g_copy_fault_count.store(0, std::memory_order_relaxed);
+  g_copy_wait.store(0, std::memory_order_relaxed);
+  g_copy_fault_first.store(first, std::memory_order_relaxed);
+  g_copy_fault_error.store(error, std::memory_order_relaxed);
+  g_copy_fault_count.store(std::max(count, 0), std::memory_order_relaxed);
+}
 
 int vmm_fault_calls_for_test() { return g_fault_call.load(std::memory_order_relaxed); }
 
@@ -595,9 +632,8 @@ void relocate_expert_page(DevicePieces& pieces, size_t page, bool to_device, Len
   staging.mapped = true;
   if (const CUresult r = move_access(v, tmp)) refused("access to a relocated expert page", r);
   copy_page_bytes(reinterpret_cast<void*>(tmp), reinterpret_cast<const void*>(at), v.gran, nullptr);
-  const cudaError_t copied = cudaStreamSynchronize(nullptr);
-  if (copied != cudaSuccess)
-    throw std::runtime_error(std::string("copying a relocated expert page: ") + cudaGetErrorString(copied));
+  if (const cudaError_t copied = copies_done(); copied != cudaSuccess)
+    copy_refused("copying a relocated expert page", copied, to_device);
   commit_expert_page(v, pieces, page, fresh, to_device, lent);
 }
 
@@ -679,11 +715,11 @@ void relocate_expert_pages(DevicePieces& pieces, std::span<const size_t> pages, 
         for (size_t i = 0; i < ready; ++i)
           copy_page_bytes(reinterpret_cast<void*>(staging.address + i * v.gran),
                           reinterpret_cast<const void*>(pieces.va + pages[first + i] * v.gran), v.gran, nullptr);
-        const cudaError_t copied = cudaStreamSynchronize(nullptr);
-        if (copied != cudaSuccess)
-          throw std::runtime_error(std::string("copying relocated expert pages: ") + cudaGetErrorString(copied));
+        if (const cudaError_t copied = copies_done(); copied != cudaSuccess)
+          copy_refused("copying relocated expert pages", copied, to_device);
       } catch (...) {
-        (void)cudaStreamSynchronize(nullptr);
+        // Drained before the staging goes; out of memory again is no error for a later call to read as its own.
+        if (cudaStreamSynchronize(nullptr) == cudaErrorMemoryAllocation) (void)cudaGetLastError();
         staging.clear();
         throw;
       }
@@ -2582,6 +2618,14 @@ void flyx_seq::qsa_resync(int committed, int pos, int reload) {
   }
 }
 
+namespace {
+std::atomic<int> g_qsa_collect_fault{0};  // qsa_collect_fault_for_test
+}  // namespace
+
+void flyx::cuda::qsa_collect_fault_for_test(int error) {
+  g_qsa_collect_fault.store(error, std::memory_order_relaxed);
+}
+
 void flyx_seq::qsa_collect() {
   if (qsa_layers.empty() || dry || capture_only) return;
   qsa_seen.resize(qsa_layers.size());
@@ -2589,6 +2633,7 @@ void flyx_seq::qsa_collect() {
   for (size_t i = 0; i < qsa_layers.size(); ++i)
     CK(cudaMemcpyAsync(&now[i], kv[size_t(qsa_layers[i])].qsa.ctl, sizeof(QsaCtl), cudaMemcpyDeviceToHost, st));
   CK(cudaStreamSynchronize(st));
+  if (const int fault = g_qsa_collect_fault.exchange(0, std::memory_order_relaxed)) CK(cudaError_t(fault));
   flyx_bmodel::QsaReuse add, prompt;
   for (size_t i = 0; i < qsa_layers.size(); ++i) {
     const QsaCtl &a = now[i], &b = qsa_seen[i];

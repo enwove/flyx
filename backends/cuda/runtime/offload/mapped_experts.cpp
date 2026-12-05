@@ -1348,15 +1348,21 @@ int ExpertAddressSpace::set_resident(flyx_bmodel* model, int experts, flyx_resid
         stopped_pages_[i] +=
             int64_t(std::count(planes_[i].hot.begin(), planes_[i].hot.end(), uint8_t(1))) - int64_t(had[i]);
   }
-  if (moved) {
+  // The pages moved reported before the tables are published, which can fail as the copy that stopped the change did:
+  // the caller then still knows the pages moved (a way back), and the next change publishes them.  Until then the
+  // tables name an expert's old place, which picks a path (gather, the CPU's share, which asks the pages' host reads
+  // itself), never where a page is read: every page at its own address.
+  out->pages = moved;
+  out->bytes = uint64_t(moved) * granule_;
+  if (moved || unpublished_) {
+    unpublished_ = true;
     for (auto& [pair, h] : histograms_) publish_residency(pair, h);
     CK(cudaStreamSynchronize(nullptr));
+    unpublished_ = false;
     // promote's rule: on a warm start the loader's verification gather (and hybrid) choice stands until real rows
     // were served; single-row gather flags still track the updated residency.
     select_gather(warm_start_ && !observed_rows_);
   }
-  out->pages = moved;
-  out->bytes = uint64_t(moved) * granule_;
   out->ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
   if (verbose_)
     std::fprintf(stderr, "flyx-cuda: %u expert pages moved for %d resident experts a layer in %.1f ms\n", moved,
