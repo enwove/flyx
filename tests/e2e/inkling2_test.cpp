@@ -6316,7 +6316,8 @@ int main(int argc, char** argv) {
         {
           const std::string far_opt = "attn_round_far=1";
           const std::vector<int32_t> past = seeded_prompt(56, 11, 7);
-          test_fused_rounds(heads_gguf, what + ", far tiles", past, 1e-6, kCpuKlBf16Trunk, far_opt + ",", false, false, 64);
+          test_fused_rounds(heads_gguf, what + ", far tiles", past, 1e-6, kCpuKlBf16Trunk, far_opt + ",", false, false,
+                            64);
           auto far_plain = load_engine(heads_gguf.string(), "cuda", {.backend_opts = far_opt});
           auto far_generic = load_engine(heads_gguf.string(), "cuda", {.backend_opts = far_opt + ",fusion=0"});
           auto far_drafted = load_engine(heads_gguf.string(), "cuda",

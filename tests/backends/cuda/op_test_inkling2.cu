@@ -7780,8 +7780,8 @@ void seqs_expect(const std::string& what, bool same) {
 
 // One launch of each kernel for the sequences of `specs` against a launch a sequence (the launch's options o;
 // counters: with the scratch whose counters the round kernel's last block reduces by, else its reducer kernel).
-// far_least: option attn_round_far (-1: its default); pdl: programmatic dependent launches, with which the float32 round
-// kernel starts abreast of the far kernel.
+// far_least: option attn_round_far (-1: its default); pdl: programmatic dependent launches, with which the float32
+// round kernel starts abreast of the far kernel.
 void rel_seqs_case(const RelSeqsShape& c, bool fp8, bool fused_sc, bool counters, const std::vector<RelSeqSpec>& specs,
                    const std::string& sets, int far_least = -1, bool pdl = true) {
   const int nh = c.nh, nkv = c.nkv, hd = c.hd, dr = c.d_rel, q_dim = nh * hd, kv_dim = nkv * hd;
@@ -8286,10 +8286,10 @@ struct RelRoundCase {
   int nkv, rel_extent, window, ring, ring_pad, splits;
 };
 
-// far_least: 0, the float32 kernel's forms with every key its own (option attn_round_far=0); more, test_inkling2_rel_round_far's
-// checks with that many far tiles the least a row takes on tensor cores.  rows: a round's 1 to 16, or a wide round's
-// up to FLYX_MAX_WIDE_ROWS (the float32 rows and the fused 8-bit rows of either: a wide round's output projection
-// reads its rows in 8 bits where the scratch holds them).
+// far_least: 0, the float32 kernel's forms with every key its own (option attn_round_far=0); more,
+// test_inkling2_rel_round_far's checks with that many far tiles the least a row takes on tensor cores.  rows: a
+// round's 1 to 16, or a wide round's up to FLYX_MAX_WIDE_ROWS (the float32 rows and the fused 8-bit rows of either: a
+// wide round's output projection reads its rows in 8 bits where the scratch holds them).
 void rel_round_case(const RelRoundCase& c, bool fp8, int position, int rows, bool sink_inf = false, int far_least = 0) {
   constexpr int hd = 128, dr = 16;
   const int nkv = c.nkv, nh = 3 * nkv, q_dim = nh * hd, kv_dim = nkv * hd;

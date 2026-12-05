@@ -4405,8 +4405,8 @@ __device__ __forceinline__ RelRoundSpan rel_round_span(int p, int rel_extent, in
 // theirs (k_rel_round_far's partials, complete before a warp gets here): the near partials in their order, then
 // the far ones in theirs.
 __device__ __forceinline__ void rel_round_output(const float* part, const float* gate, int ld_gate, int nh, int row,
-                                                 int h, int splits, int used, const float* far_part, int far_used, Out out,
-                                                 int ld_out) {
+                                                 int h, int splits, int used, const float* far_part, int far_used,
+                                                 Out out, int ld_out) {
   constexpr int hd = 128;
   const int lane = threadIdx.x & 31;
   const float* pr = part + (size_t(row) * nh + h) * splits * (hd + 2);
@@ -4457,8 +4457,8 @@ __device__ __forceinline__ void rel_round_output(const float* part, const float*
 }
 
 __global__ void k_rel_round_combine(const float* part, const float* gate, int ld_gate, int nh, int rel_extent,
-                                    int window, int splits, const DevParams* P, int pos_add, RelRoundFar round_far, Out out,
-                                    int ld_out) {
+                                    int window, int splits, const DevParams* P, int pos_add, RelRoundFar round_far,
+                                    Out out, int ld_out) {
   pdl_trigger();
   const int row = blockIdx.y, warp = threadIdx.x >> 5;
   const int p = P->position + pos_add + row;
@@ -4666,9 +4666,10 @@ __device__ __forceinline__ void rel_round_keys(RelRoundHead (&head)[3], const fl
 // the others two at a time by rel_round_keys, their slots in the cache stepped from key to key instead of divided
 // out (caches whose slots step so: rel_round_steps).  The same operations on the same values in the same order as
 // the loop with its tests: the same bits.
-// round_far: in a launch with the far kernel (option attn_round_far) a row whose far tiles that kernel took starts at the
-// key after them (rel_round_span), and the warps that finish it merge its far partials after these (rel_round_output);
-// where the launch is a programmatic dependent of the far kernel's, they wait for that kernel first (pdl_wait).
+// round_far: in a launch with the far kernel (option attn_round_far) a row whose far tiles that kernel took starts at
+// the key after them (rel_round_span), and the warps that finish it merge its far partials after these
+// (rel_round_output); where the launch is a programmatic dependent of the far kernel's, they wait for that kernel
+// first (pdl_wait).
 // Everything a block reads before that wait is written before the far kernel starts (dispatch_rel_attention: the
 // far kernel is an ordinary launch after the prep), and the far partials are read after it alone.
 template <bool FP8, bool Lean>
@@ -4677,7 +4678,8 @@ __device__ __forceinline__ void rel_round_gqa_block(const float* q, const float*
                                                     const float* gate, int ld_gate, int nh, int nkv, int rel_extent,
                                                     int window, float scale, const DevParams* P, int pos_add,
                                                     float* part, int splits, int* counts, const Out& out, int ld_out,
-                                                    int row, int kvh, int cta, RelRoundCtas dealt, RelRoundFar round_far) {
+                                                    int row, int kvh, int cta, RelRoundCtas dealt,
+                                                    RelRoundFar round_far) {
   pdl_trigger();
   constexpr int hd = 128, heads = 3;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -4967,8 +4969,8 @@ static_assert(rel_round_far_smem() <= 48 * 1024,
 // the tiles its own position gives it (rel_round_far_tiles): in a tile another row of the group has and it has not,
 // its weights are zero and its maximum, sum and numerators stay as they were, so a row's partial is the same
 // whatever rows share its block (an MMA's sum for a row and a key reads that row and that key alone).  The block
-// leaves each of its rows that has a tile of the split one partial a head in `round_far` (maximum, sum, 128 numerators);
-// rel_round_output merges them after the near keys' partials.
+// leaves each of its rows that has a tile of the split one partial a head in `round_far` (maximum, sum, 128
+// numerators); rel_round_output merges them after the near keys' partials.
 template <bool FP8>
 __device__ __forceinline__ void rel_round_far_block(unsigned char* sm_raw, const float* q, const KvRef& kv,
                                                     const float* sink, int ld_sink, int nh, int nkv, int rel_extent,
@@ -5487,10 +5489,11 @@ void dispatch_rel_attention(const float* q, const float* r, KvRef kv, const floa
       const RelRoundCtas dealt = rel_round_ctas(L, kv.fp8(), lean, rows, nkv, slots);
       const dim3 grid(rows, nkv, std::max(dealt.brief, dealt.stream));
       const int least = rel_round_far_least(L, kv.ring <= 0, rel_extent, window, splits, slots);
-      const RelRoundFar round_far = kv.fp8() ? launch_rel_round_far<true>(q, kv, sink, ld_sink, nh, nkv, rel_extent, rows,
-                                                                    scale, P, pos_add, partial, slots, least, L)
-                                       : launch_rel_round_far<false>(q, kv, sink, ld_sink, nh, nkv, rel_extent, rows,
-                                                                     scale, P, pos_add, partial, slots, least, L);
+      const RelRoundFar round_far =
+          kv.fp8() ? launch_rel_round_far<true>(q, kv, sink, ld_sink, nh, nkv, rel_extent, rows, scale, P, pos_add,
+                                                partial, slots, least, L)
+                   : launch_rel_round_far<false>(q, kv, sink, ld_sink, nh, nkv, rel_extent, rows, scale, P, pos_add,
+                                                 partial, slots, least, L);
       // Abreast of the far kernel where programmatic dependent launches are on (KernelOptions::pdl: the GPU's
       // table, or the option), a dependent of it: the blocks that merge a row wait for that kernel
       // (rel_round_gqa_block).  The far kernel itself is an ordinary launch, so the rows the prep wrote (q, r, the
@@ -5593,10 +5596,11 @@ void dispatch_rel_attention_seqs(const RelSeq* seqs, bool fp8, const float* q, c
       const RelRoundCtas dealt = rel_round_ctas(L, fp8, lean, rows, nkv, slots);
       const dim3 grid(rows, nkv, std::max(dealt.brief, dealt.stream));
       const int least = rel_round_far_least(L, slot_a_position, rel_extent, window, splits, slots);
-      const RelRoundFar round_far = fp8 ? launch_rel_round_far_seqs<true>(seqs, q, sink, ld_sink, nh, nkv, rel_extent, rows,
-                                                                    scale, partial, slots, least, L)
-                                  : launch_rel_round_far_seqs<false>(seqs, q, sink, ld_sink, nh, nkv, rel_extent, rows,
-                                                                     scale, partial, slots, least, L);
+      const RelRoundFar round_far =
+          fp8 ? launch_rel_round_far_seqs<true>(seqs, q, sink, ld_sink, nh, nkv, rel_extent, rows, scale, partial,
+                                                slots, least, L)
+              : launch_rel_round_far_seqs<false>(seqs, q, sink, ld_sink, nh, nkv, rel_extent, rows, scale, partial,
+                                                 slots, least, L);
       const bool abreast = round_far.least > 0 && counts && opts(L).pdl;  // as dispatch_rel_attention
 #define FLYX_REL_ROUND_SEQS(FP8_, LEAN_)                                                                               \
   launch_dependent_if(abreast, k_rel_round_gqa_seqs<FP8_, LEAN_>, grid, dim3(32 * kRelRoundWarps), 0, L.st, seqs, q,  \
