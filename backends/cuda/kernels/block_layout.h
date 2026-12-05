@@ -13,4 +13,8 @@ struct BlockLayout {
 };
 BlockLayout blocks_layout(int dtype);  // values 0: not a type the kernels take
 
+// MXFP4 weights that take MXFP8 inputs (BlockMat::e8): their blocks' E8M0 exponents, a byte a block, in rows of K / 32
+// bytes on a 16-byte stride (moe_mxfp4_mxfp8.cu reads a row's 4, 8 or 16 units at once, aligned).
+constexpr int mxfp4_e8_pitch(int K) { return (K / 32 + 15) / 16 * 16; }
+
 }  // namespace flyx::cuda

@@ -215,6 +215,19 @@ bool cpu_path_fits_commit(uint64_t cpu_host_bytes, uint64_t device_bytes, uint64
          double(cpu_host_bytes) + double(device_bytes) <= kCpuPathHostShare * double(commit_headroom);
 }
 
+// A layer the CPU path computes (offload_plan.h cpu_computes_experts): a stored gate|up, or gate and up run apart, of
+// SiTU or SwiGLU with no expert bias, its experts taking their format's inputs or 8-bit ones.  The others (gpt-oss's)
+// keep every expert on the GPU off mapped pages (OffloadPlan::kept_whole).
+static bool cpu_path_layer(const flyx_model_desc& d, const flyx_moe_block& f) {
+  auto inputs = [&](int w) {
+    const int a = w >= 0 && w < d.n_weights ? d.weights[w].activations : FLYX_ACT_FORMAT;
+    return a == FLYX_ACT_FORMAT || a == FLYX_ACT_Q8;
+  };
+  return (f.gate_up >= 0 || f.separate_gate_up) && (f.act == FLYX_MOE_SITU || f.act == FLYX_MOE_SWIGLU) &&
+         f.gate_b < 0 && f.up_b < 0 && f.down_b < 0 && inputs(f.gate_up < 0 ? f.gate : f.gate_up) &&
+         (f.gate_up >= 0 || inputs(f.up)) && inputs(f.down);
+}
+
 bool nvfp4_expert_offload(const flyx_model_desc& d, int gpu_experts) {
   size_t nvfp4 = 0, all = 0;
   bool cold = false;
@@ -222,8 +235,9 @@ bool nvfp4_expert_offload(const flyx_model_desc& d, int gpu_experts) {
   for (int i = 0; i < d.n_blocks; ++i) {
     if (d.blocks[i].kind != FLYX_BLOCK_MOE) continue;
     const auto& f = d.blocks[i].moe;
+    if (!cpu_path_layer(d, f)) continue;
     cold |= gpu_experts < f.n_experts;
-    for (int w : {f.separate_gate_up ? f.gate : f.gate_up, f.separate_gate_up ? f.up : -1, f.down}) {
+    for (int w : {f.gate_up < 0 ? f.gate : f.gate_up, f.gate_up < 0 ? f.up : -1, f.down}) {
       if (w < 0 || w >= d.n_weights || !d.weights[w].t) continue;
       const size_t bytes = d.weights[w].t->nbytes;
       all += bytes;
@@ -242,7 +256,7 @@ double nvfp4_expert_gu_share(const flyx_model_desc& d, int gpu_experts, bool pac
   auto layer_bytes = [&](const flyx_moe_block& f) -> size_t {
     return (f.separate_gate_up ? (wbytes(f.gate) + wbytes(f.up)) : wbytes(f.gate_up)) + wbytes(f.down);
   };
-  // Mirror offload_plan.cpp:408-438: group distinct MoE layers by (n_experts, top_k), sort descending by total
+  // Mirror offload_plan.cpp:440-479: group distinct MoE layers by (n_experts, top_k), sort descending by total
   // projection bytes (larger layers evicted first), and compute mapped_cold_split per group.
   std::set<int> seen;
   std::map<std::pair<int, int>, std::vector<const flyx_moe_block*>> groups;
@@ -327,7 +341,11 @@ bool nvfp4_expert_file(const flyx_model_desc& d, std::optional<bool> packed_bloc
   for (int i = 0; i < d.n_blocks; ++i) {
     if (d.blocks[i].kind != FLYX_BLOCK_MOE) continue;
     const auto& f = d.blocks[i].moe;
-    for (int w : {f.separate_gate_up ? f.gate : f.gate_up, f.separate_gate_up ? f.up : -1, f.down}) {
+    // q8x (the q8 rounds, the exact SiTU and the CPU path in the GPU's order) is SwiGLU's and SiTU's with no expert
+    // bias: the CPU path computes no other activation nor biases, and the exact SiTU has no form of another.
+    if ((f.act != FLYX_MOE_SWIGLU && f.act != FLYX_MOE_SITU) || f.gate_b >= 0 || f.up_b >= 0 || f.down_b >= 0)
+      return false;
+    for (int w : {f.gate_up < 0 ? f.gate : f.gate_up, f.gate_up < 0 ? f.up : -1, f.down}) {
       if (w < 0) continue;
       if (w >= d.n_weights || !d.weights[w].t) return false;
       const auto& t = *d.weights[w].t;

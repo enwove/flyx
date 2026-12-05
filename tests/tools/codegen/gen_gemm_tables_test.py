@@ -316,6 +316,161 @@ if text and base:
                   ar[i][1][s] == (b[i][1][s] | (add_r2 if i >= 5 else 0)) for i in range(7)),
               "architecture-scoped MoE rules add reachability only on sm_120 (bucket 5) and any (bucket 6)",
               [(hex(row[0][s]), hex(row[1][s])) for row in ar])
+# Automatic prefill passes wider than the engine's own (wide_prefill): a GPU's rules by the rows an expert gets, in
+# bytes; a table that inherits takes them from its parent (rules_sku); the defaults have none.
+WIDE = """
+sku = "a"
+[rules]
+wide_prefill = [
+  { expert_rows = [256, 256], rows = 8192, free_gb = 24.69 },
+  { expert_rows = [1024, 1024], rows = 8192, free_gb = 17.75 },
+]
+"""
+text, err = generate({"a": WIDE, "b": INHERITS})
+check(text is not None, "a table with wide_prefill rules generates", err)
+if text and base:
+    wide_bit = 1 << list(gen.FAMILIES).index("wide_prefill")
+    check(entries(text, "kWidePrefill") ==
+          ["{0, 256, 256, 8192, 24690000000ull}", "{0, 1024, 1024, 8192, 17750000000ull}"],
+          "the GPU's wide_prefill rules: expert rows, the passes' rows and the memory in bytes (rounded)",
+          entries(text, "kWidePrefill"))
+    check("kWidePrefillCount = 2;" in text, "two rules counted")
+    check(entries(text, "kSkus")[0] == f'{{"a", kDevices0, 0, -1, {wide_bit}u, false, 0}}' and
+          entries(text, "kSkus")[1] == '{"b", kDevices1, 1, 0, 0u, false, 0}',
+          "the table says it has the family; the one that inherits has none of its own and names its parent",
+          entries(text, "kSkus")[:2])
+    check(entries(base, "kWidePrefill") == ["{-2, 0, 0, 0, 0ull}"] and "kWidePrefillCount = 0;" in base,
+          "the defaults name no wider passes (a placeholder no sku reaches)", entries(base, "kWidePrefill"))
+wide_refusals = {
+    "a wide_prefill rule without its memory": ("{ expert_rows = [256, 256], rows = 8192 }", "names expert_rows"),
+    "a wide_prefill rule with a key it does not take": (
+        "{ expert_rows = [256, 256], rows = 8192, free_gb = 30, types = [\"MXFP4\"] }", "names expert_rows"),
+    "passes that are no whole 256 rows": (
+        "{ expert_rows = [256, 256], rows = 8000, free_gb = 30 }", "a multiple of 256"),
+    "passes past the backend's limit": (
+        "{ expert_rows = [256, 256], rows = 32768, free_gb = 30 }", "a multiple of 256"),
+    "no memory named": ("{ expert_rows = [256, 256], rows = 8192, free_gb = 0 }", "free_gb above 0"),
+    "memory as true": ("{ expert_rows = [256, 256], rows = 8192, free_gb = true }", "free_gb above 0"),
+    "expert rows backwards": ("{ expert_rows = [512, 256], rows = 8192, free_gb = 30 }", "1 <= lo <= hi"),
+    "expert rows of one number": ("{ expert_rows = [256], rows = 8192, free_gb = 30 }", "1 <= lo <= hi"),
+    "overlapping expert rows": ("{ expert_rows = [128, 512], rows = 8192, free_gb = 30 }, "
+                                "{ expert_rows = [256, 1024], rows = 16384, free_gb = 60 }", "overlap"),
+}
+for what, (rules, says) in wide_refusals.items():
+    _, err = generate({"a": f'sku = "a"\n[rules]\nwide_prefill = [{rules}]\n'})
+    check(err is not None and says in err, "refused: " + what, err)
+# The bf16 MXFP4 expert passes' tasks (mxfp4_bf16_pass): the first rule whose pass rows and rows an expert averages hold
+# a pass; tasks of 32, 64 or 128 rows, 0 the two classes; the defaults have rules (two classes from 896 rows up to 240
+# rows an expert, one size by 112 / 160); a table's list can end with the defaults' rules ({ defaults = true }); a table
+# that inherits takes its parent's.
+BF16_PASS = """
+sku = "a"
+[rules]
+mxfp4_bf16_pass = [
+  { rows = [1024, 4096], expert_rows_max = 200, tasks = [32, 128] },
+  { expert_rows_max = 80, tasks = 32 },
+  { tasks = 64 },
+]
+"""
+text, err = generate({"a": BF16_PASS, "b": INHERITS})
+check(text is not None, "a table with mxfp4_bf16_pass rules generates", err)
+if text and base:
+    bf16_bit = 1 << list(gen.FAMILIES).index("mxfp4_bf16_pass")
+    own = [e for e in entries(text, "kMxfp4Bf16Pass") if e.startswith("{0,")]
+    check(own == ["{0, 1024, 4096, 200, 0}", f"{{0, 0, {INF}, 80, 32}}", f"{{0, 0, {INF}, {INF}, 64}}"],
+          "the GPU's rules: its passes' rows (any: 0 to INF), the rows an expert averages at most, the tasks (0: the two "
+          "classes)", own)
+    check(entries(text, "kSkus")[0] == f'{{"a", kDevices0, 0, -1, {bf16_bit}u, false, 0}}' and
+          entries(text, "kSkus")[1] == '{"b", kDevices1, 1, 0, 0u, false, 0}',
+          "the table says it has the family; the one that inherits has none of its own and names its parent",
+          entries(text, "kSkus")[:2])
+    defaults = ["{-1, 896, %d, 240, 0}" % INF, f"{{-1, 0, {INF}, 112, 32}}", f"{{-1, 0, {INF}, 160, 64}}",
+                f"{{-1, 0, {INF}, {INF}, 128}}"]
+    check(entries(base, "kMxfp4Bf16Pass") == defaults and "kMxfp4Bf16PassCount = 4;" in base,
+          "the defaults: two classes from 896 rows where the experts average up to 240, else one size by 112 / 160",
+          entries(base, "kMxfp4Bf16Pass"))
+text, err = generate({"a": 'sku = "a"\n[rules]\nmxfp4_bf16_pass = [{ expert_rows_max = 64, tasks = 32 }, '
+                           '{ defaults = true }]\n'})
+check(text is not None and [e for e in entries(text, "kMxfp4Bf16Pass") if e.startswith("{0,")] ==
+      [f"{{0, 0, {INF}, 64, 32}}"] + [e.replace("{-1,", "{0,", 1) for e in entries(base, "kMxfp4Bf16Pass")],
+      "a table's own rule before the defaults' ({ defaults = true })", err)
+text, err = generate({"a": 'sku = "a"\n[rules]\nmxfp4_bf16_pass = [{ defaults = true }]\n'})
+check(text is not None and [e for e in entries(text, "kMxfp4Bf16Pass") if e.startswith("{0,")] ==
+      [e.replace("{-1,", "{0,", 1) for e in entries(base, "kMxfp4Bf16Pass")],
+      "{ defaults = true } alone: the defaults' rules as the table's own (where the table it inherits has others)", err)
+bf16_refusals = {
+    "tasks of 16 rows": ("{ tasks = 16 }", "tasks are 32, 64 or 128"),
+    "two classes of other sizes": ("{ tasks = [32, 64] }", "tasks are 32, 64 or 128"),
+    "tasks as true": ("{ tasks = true }", "tasks are 32, 64 or 128"),
+    "a rule without tasks": ("{ expert_rows_max = 80 }, { tasks = 64 }", "names tasks"),
+    "a rule with a key it does not take": ("{ tasks = 64, n_max = 64 }", "names tasks"),
+    "a round's rows": ("{ rows = [16, 4096], tasks = [32, 128] }, { tasks = 64 }", "17 <= lo <= hi"),
+    "rows backwards": ("{ rows = [4096, 1024], tasks = [32, 128] }, { tasks = 64 }", "17 <= lo <= hi"),
+    "rows of one number": ("{ rows = [1024], tasks = [32, 128] }, { tasks = 64 }", "17 <= lo <= hi"),
+    "no rows an expert": ("{ expert_rows_max = 0, tasks = 32 }, { tasks = 64 }", "1 or more"),
+    "rows an expert as a fraction": ("{ expert_rows_max = 80.5, tasks = 32 }, { tasks = 64 }", "1 or more"),
+    "no rule for every pass": ("{ expert_rows_max = 80, tasks = 32 }", "end with a rule for every pass"),
+    "the defaults before a rule of its own": ("{ defaults = true }, { tasks = 64 }", "ends a GPU's"),
+    "a false defaults marker": ("{ defaults = false }", "ends a GPU's"),
+    "no rules": ("", "takes a list of rules"),
+}
+for what, (rules, says) in bf16_refusals.items():
+    _, err = generate({"a": f'sku = "a"\n[rules]\nmxfp4_bf16_pass = [{rules}]\n'})
+    check(err is not None and says in err, "refused: " + what, err)
+
+
+def defaults_refused(edit):
+    """The generator's refusal of candidates.toml with its text edited (None: generated)."""
+    with open(CANDIDATES, encoding="utf-8") as f:
+        text = edit(f.read())
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "candidates.toml")
+        open(path, "w", encoding="utf-8").write(text)
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                gen.main(["--candidates", path, "--out", os.path.join(d, "out.inc")])
+        except SystemExit as e:
+            return str(e)
+    return None
+
+
+def bf16_defaults(text, rules):  # candidates.toml with its mxfp4_bf16_pass list replaced
+    start = text.index("mxfp4_bf16_pass = [")
+    end = text.index("\n]\n", start) + 3
+    return text[:start] + rules + text[end:]
+
+
+err = defaults_refused(lambda t: bf16_defaults(t, ""))
+check(err is not None and "the mxfp4_bf16_pass rules take mxfp4_bf16_pass" in err,
+      "refused: the defaults without mxfp4_bf16_pass rules", err)
+err = defaults_refused(lambda t: bf16_defaults(t, "mxfp4_bf16_pass = [{ defaults = true }]\n"))
+check(err is not None and "ends a GPU's" in err, "refused: { defaults = true } in the defaults", err)
+# Q8_0 linears' prompt passes on gemm_q8_0_pass's tiles from a table's rows (q8_0_pass): the defaults' 256, a table's
+# own, inherited as a family; rows a prompt pass's (17 to 16384), the one key.
+text, err = generate({"a": 'sku = "a"\n[rules]\nq8_0_pass = { rows = 288 }\n', "b": INHERITS})
+check(text is not None, "a table with a q8_0_pass rule generates", err)
+if text and base:
+    q8_bit = 1 << list(gen.FAMILIES).index("q8_0_pass")
+    check(entries(text, "kQ8_0Pass") == ["{0, 288}", "{-1, 256}"] and "kQ8_0PassCount = 2;" in text,
+          "the GPU's rows, then the defaults' 256", entries(text, "kQ8_0Pass"))
+    check(entries(text, "kSkus")[0] == f'{{"a", kDevices0, 0, -1, {q8_bit}u, false, 0}}' and
+          entries(text, "kSkus")[1] == '{"b", kDevices1, 1, 0, 0u, false, 0}',
+          "the table says it has the family; the one that inherits has none of its own", entries(text, "kSkus")[:2])
+    check(entries(base, "kQ8_0Pass") == ["{-1, 256}"], "the defaults: passes from 256 rows", entries(base, "kQ8_0Pass"))
+q8_0_refusals = {
+    "a round's rows": ("{ rows = 16 }", "17 to 16384"),
+    "more rows than a pass has": ("{ rows = 16385 }", "17 to 16384"),
+    "rows as a fraction": ("{ rows = 256.5 }", "17 to 16384"),
+    "rows as true": ("{ rows = true }", "17 to 16384"),
+    "no rows": ("{}", "takes { rows = R }"),
+    "a key it does not take": ("{ rows = 256, columns = 1024 }", "takes { rows = R }"),
+    "a list of rules": ("[{ rows = 256 }]", "takes { rows = R }"),
+}
+for what, (rule, says) in q8_0_refusals.items():
+    _, err = generate({"a": f'sku = "a"\n[rules]\nq8_0_pass = {rule}\n'})
+    check(err is not None and says in err, "refused: q8_0_pass " + what, err)
+err = defaults_refused(lambda t: t.replace("q8_0_pass = { rows = 256 }\n", ""))
+check(err is not None and "the q8_0_pass rules take q8_0_pass" in err, "refused: the defaults without q8_0_pass", err)
 with open(CANDIDATES, encoding="utf-8") as f:
     no_original = f.read().replace("[[moe_dp4a]]\ncolumns = 0\nunits = 0\n", "", 1)
 with tempfile.TemporaryDirectory() as d:
@@ -328,6 +483,76 @@ with tempfile.TemporaryDirectory() as d:
     except SystemExit as e:
         err = str(e)
 check(err is not None and "the original tiles" in err, "refused: MoE configurations without the original tiles", err)
+
+# blocks_q8_of: a GPU's blocks_q8 list another table's, with lists of types of its own each in place of that table's
+# list of the same types, and one naming types that table names in no list before its rules for every other type: the
+# tables generate what they generate with the whole list written out.
+Q8_BASE = """
+sku = "base"
+devices = ["GPU Base"]
+[rules]
+blocks_q8 = [
+  { types = ["Q4_1"], rows = [17, 128], bn = 64, qk = 128, bm = 64 },
+  { types = ["Q4_1"], bn = 128, qk = 64, bm = 128 },
+  { types = ["Q8_0"], rows = [17, 128], bn = 64, qk = 128, bm = 64 },
+  { types = ["Q8_0"], bn = 128, qk = 64, bm = 128 },
+  { rows = [17, 128], bn = 128, qk = 256, bm = 64 },
+  { bn = 128, qk = 64, bm = 128 },
+]
+"""
+Q8_OWN = """
+  { types = ["Q8_0"], bn = 128, qk = 256, bm = 64 },
+  { types = ["IQ4_XS"], rows = [17, 64], bn = 64, qk = 128, bm = 64 },
+  { types = ["IQ4_XS"], bn = 128, qk = 64, bm = 128 },
+"""
+Q8_WHOLE = """
+  { types = ["Q4_1"], rows = [17, 128], bn = 64, qk = 128, bm = 64 },
+  { types = ["Q4_1"], bn = 128, qk = 64, bm = 128 },
+  { types = ["Q8_0"], bn = 128, qk = 256, bm = 64 },
+  { types = ["IQ4_XS"], rows = [17, 64], bn = 64, qk = 128, bm = 64 },
+  { types = ["IQ4_XS"], bn = 128, qk = 64, bm = 128 },
+  { rows = [17, 128], bn = 128, qk = 256, bm = 64 },
+  { bn = 128, qk = 64, bm = 128 },
+"""
+
+
+def q8_of(sku, of, rules, inherit=""):
+    return (f'sku = "{sku}"\ndevices = ["GPU {sku}"]\n' + (f'inherit = "{inherit}"\n' if inherit else "") +
+            "[rules]\n" + (f'blocks_q8_of = "{of}"\n' if of else "") + f"blocks_q8 = [{rules}]\n")
+
+
+composed, err = generate({"base": Q8_BASE, "gpu": q8_of("gpu", "base", Q8_OWN)})
+check(composed is not None, "a table whose blocks_q8 is another table's with lists of its own generates", err)
+whole, err = generate({"base": Q8_BASE, "gpu": q8_of("gpu", "", Q8_WHOLE)})
+check(composed is not None and composed == whole,
+      "blocks_q8_of: the other table's lists, this table's in their place and before the rules for every other type",
+      composed and whole and [e for e in entries(composed, "kBlocksQ8") if e not in entries(whole, "kBlocksQ8")])
+# ... of a table that inherits its list, through it to the table it inherits, and through another blocks_q8_of
+inherits = 'sku = "mid"\ndevices = ["GPU Mid"]\ninherit = "base"\n'
+composed, err = generate({"base": Q8_BASE, "mid": inherits, "gpu": q8_of("gpu", "mid", Q8_OWN)})
+whole, _ = generate({"base": Q8_BASE, "mid": inherits, "gpu": q8_of("gpu", "", Q8_WHOLE)})
+check(composed is not None and composed == whole, "blocks_q8_of a table that inherits its blocks_q8", err)
+twice = q8_of("mid", "base", '{ types = ["Q4_1"], bn = 128, qk = 256, bm = 64 },')
+composed, err = generate({"base": Q8_BASE, "mid": twice, "gpu": q8_of("gpu", "mid", Q8_OWN)})
+whole, _ = generate({"base": Q8_BASE, "mid": twice, "gpu": q8_of("gpu", "", Q8_WHOLE.replace(
+    '{ types = ["Q4_1"], rows = [17, 128], bn = 64, qk = 128, bm = 64 },\n  { types = ["Q4_1"], bn = 128, qk = 64, bm = 128 },',
+    '{ types = ["Q4_1"], bn = 128, qk = 256, bm = 64 },'))})
+check(composed is not None and composed == whole, "blocks_q8_of a table whose own list is another's composed", err)
+for what, tables, says in (
+        ("blocks_q8_of an unknown table", {"gpu": q8_of("gpu", "nowhere", Q8_OWN)}, "another table's sku"),
+        ("blocks_q8_of its own table", {"gpu": q8_of("gpu", "gpu", Q8_OWN)}, "another table's sku"),
+        ("blocks_q8_of without rules of its own", {"base": Q8_BASE,
+                                                   "gpu": 'sku = "gpu"\n[rules]\nblocks_q8_of = "base"\n'},
+         "takes blocks_q8 rules of this table's own"),
+        ("tables whose blocks_q8_of go round", {"one": q8_of("one", "two", Q8_OWN), "two": q8_of("two", "one", Q8_OWN)},
+         "goes round"),
+        ("a list of types given twice", {"base": Q8_BASE, "gpu": q8_of("gpu", "base", Q8_OWN + Q8_OWN)},
+         "each list of types once"),
+        ("a list naming a type another list of the other table's names",
+         {"base": Q8_BASE, "gpu": q8_of("gpu", "base", '{ types = ["Q8_0", "Q4_1"], bn = 128, qk = 256, bm = 64 },')},
+         "a type is named once")):
+    _, err = generate(tables)
+    check(err is not None and says in err, "refused: " + what, err)
 
 MOE_REST = "{ columns = 0, units = 0 }"
 refusals = {

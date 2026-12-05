@@ -7,6 +7,7 @@
 //   cuda_op_test --filter shortconv_res_mix_norm    fused sublayer boundaries
 //   cuda_op_test --filter inkling2_rel_attn         relative attention and its K/V preparation
 //   cuda_op_test --filter inkling2_moe              MoE routing, expert GEMMs and their dp4a configurations
+//   cuda_op_test --filter gpt_oss                   gpt-oss's experts, attention sinks and windows, YaRN
 //
 // Inputs are random; weights and caches go through bf16 on both sides, so
 // the remaining difference is float32 arithmetic (and bf16 activations in the
@@ -64,12 +65,13 @@ int main(int argc, char** argv) {
     if (std::strcmp(argv[2], "qsa") == 0) filtered_test = test_qsa_all;
     if (std::strcmp(argv[2], "blocks") == 0) filtered_test = test_blocks;
     if (std::strcmp(argv[2], "hc") == 0) filtered_test = test_hc;
+    if (std::strcmp(argv[2], "gpt_oss") == 0) filtered_test = test_gpt_oss;
   }
   if (argc != 1 && !filtered_test) {
     std::fprintf(stderr,
                  "usage: cuda_op_test [--filter ple|attn_res_mix|shortconv_res_mix_norm|inkling2_rel_attn|inkling2_moe|"
                  "inkling2_loop_ctrl|inkling2_shortconv|moe_prompt_fast|"
-                 "separate_gate_up|hybrid_gate_up|qsa|blocks|hc]\n");
+                 "separate_gate_up|hybrid_gate_up|qsa|blocks|hc|gpt_oss]\n");
     return 2;
   }
   // A nonfinite element between two matching ones must not disappear in the max-error reduction.
@@ -90,9 +92,10 @@ int main(int argc, char** argv) {
   {  // scratch for every GEMM input the tests stage (prefill rows up to 1024, K up to 16384; a small filter's a round's
      // rows of up to 5120 values), the 1..16-row GEMMs' planes first and plane_gap(K) apart as a session's round set
      // holds them (test_fused_producers takes the other layout too)
-    // the block GEMMs' and the attention's tests stage prompt passes in 8 bits, LoopCtrl's runs a prompt pass's GEMM
+    // the block GEMMs' and the attention's tests stage prompt passes in 8 bits, LoopCtrl's runs a prompt pass's GEMM,
+    // gpt_oss's takes the whole of it for its passes
     const bool small = filtered_test && filtered_test != test_blocks && filtered_test != test_rel_attention &&
-                       filtered_test != test_inkling2_loop_ctrl;
+                       filtered_test != test_inkling2_loop_ctrl && filtered_test != test_gpt_oss;
     const int rows = small ? 16 : 1024, width = small ? 5120 : 16384;
     const size_t bytes = scratch_bytes(rows, width, !small, false, true, true, 0);
     static Scratch sc = scratch_in(dev<unsigned char>(bytes), bytes, rows, width, !small, false, 0);
@@ -129,6 +132,7 @@ int main(int argc, char** argv) {
   test_gemm_tables_compiled();
   test_gemm_tuning_auto();
   test_blocks();
+  test_q8_0_pass();
   test_blocks_round_stacks();
   test_blocks_round_glu();
   test_blocks_round_side();
@@ -278,6 +282,7 @@ int main(int argc, char** argv) {
   test_inkling2_loop_ctrl();
   test_inkling2_loop_control();
   test_inkling2_linear_f32();
+  test_linear_f32_pass();
   test_inkling2_shortconv();
   test_inkling2_sublayer_fusion();
   test_rel_attention();
@@ -287,5 +292,6 @@ int main(int argc, char** argv) {
   test_moe_separate_gate_up();
   test_hybrid_gate_up();
   test_dspark();
+  test_gpt_oss();
   return report_result();
 }

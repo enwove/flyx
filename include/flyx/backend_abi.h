@@ -57,8 +57,14 @@ extern "C" {
  * ABI 83: flyx_seq_size::pinned and optional flyx_backend_api::host_pinned (the page-locked memory a session takes, and
  *         what the process holds and may hold in all).
  * ABI 84: flyx_open_options::file_reads (flyx_file_reads: the core's unbuffered reads of the model file at load).
- * ABI 85: FLYX_ERR_HOST_OOM (seq_new / seq_new_in: the session's page-locked host memory refused). */
-#define FLYX_BACKEND_ABI_VERSION 85u
+ * ABI 85: FLYX_ERR_HOST_OOM (seq_new / seq_new_in: the session's page-locked host memory refused).
+ * ABI 86: flyx_attn_block's q/k/v/o biases, sinks and window; flyx_moe_block's act (flyx_moe_act), act_alpha /
+ *         act_limit, gate and up apart and stacked at load, gate_b / up_b / down_b and router_logit_b (gpt-oss).
+ * ABI 87: flyx_activations named as PREFILL/DECODE (FLYX_ACT_NVFP4_BF16), and FLYX_ACT_BF16, FLYX_ACT_MXFP8 and
+ *         FLYX_ACT_MXFP8_Q8 for MXFP4 weights (--activations).
+ * ABI 88: flyx_load_estimate::wide_prefill_rows / wide_prefill_free and optional
+ *         flyx_backend_api::warm_prefill_rows. */
+#define FLYX_BACKEND_ABI_VERSION 88u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -202,13 +208,19 @@ typedef struct {
  * 0032).  models/ fills it from what the file says, so it is the same on
  * every backend and GPU; ops/ holds each rounding in float64. */
 typedef enum {
-  FLYX_ACT_FORMAT = 0,  /* the format's own: bf16 (bf16, F16, F32 and NVFP4 weights); binary16 over a row's
-                              power-of-two scale (GGML blocks) */
-  FLYX_ACT_Q8 = 1,      /* GGML blocks, every pass: 8-bit integers with a scale per 32 values (ops/dtype/ref.h:
-                              round_q8).  ABI 18: before, rounds (up to FLYX_MAX_ROWS rows) kept FORMAT */
-  FLYX_ACT_NVFP4 = 2,   /* NVFP4 weights, passes of more rows: NVFP4 as well (e2m1 values, an e4m3 scale per 16, a
-                              scale per row; ops/dtype/ref.h: round_nvfp4).  ABI 17: a backend built before would
-                              not know it and compute bf16 */
+  /* Each as PREFILL/DECODE: the inputs of passes of more than FLYX_MAX_ROWS rows / of rounds and shorter passes
+   * (--activations names them so). */
+  FLYX_ACT_FORMAT = 0,    /* the format's own in both: bf16 (bf16, F16, F32 and NVFP4 weights); binary16 over a row's
+                             power-of-two scale (GGML blocks) */
+  FLYX_ACT_Q8 = 1,        /* GGML blocks, q8/q8: 8-bit integers with a scale per 32 values (ops/dtype/ref.h:
+                             round_q8), llama.cpp's q8_1 */
+  FLYX_ACT_NVFP4_BF16 = 2,     /* NVFP4 weights, nvfp4/bf16: e2m1 values, an e4m3 scale per 16 and a scale per row
+                             (ops/dtype/ref.h: round_nvfp4), then bf16 */
+  FLYX_ACT_BF16 = 3,      /* MXFP4 weights, bf16/bf16: round_bf16 of the float32 values, the weights' values exact in
+                             bf16 as well (vLLM's MXFP4 experts, Marlin) */
+  FLYX_ACT_MXFP8 = 4,     /* MXFP4 weights, mxfp8/mxfp8: e4m3 values with a power-of-two scale per 32 (ops/dtype/ref.h:
+                             round_mxfp8) on block-scaled tensor cores (SGLang's, FlashInfer's CUTLASS kernels) */
+  FLYX_ACT_MXFP8_Q8 = 5,  /* MXFP4 weights, mxfp8/q8: FLYX_ACT_MXFP8's in prefill, FLYX_ACT_Q8's in rounds */
 } flyx_activations;
 
 /* Host memory in pieces of one size (ABI 22): bytes go piece after piece, so
@@ -433,6 +445,13 @@ typedef struct {
   int32_t group_size, token_budget, index_state;
   flyx_norm index_q_norm, index_k_norm;
   flyx_rope_yarn yarn;                 /* ABI 77: YaRN rotary scaling (factor <= 1.0: plain RoPE) */
+  /* ABI 86 (gpt-oss): biases added to q, k, v and o's outputs (-1: none); sinks [n_heads]: a logit per head in the
+   * denominator of every softmax of that head, its value read by none (-1: none); window: 0, every position up to
+   * the query's, or > 0, the window positions up to it (the query's own included), its K/V state then a ring of
+   * that window (flyx_state.window). */
+  int32_t q_b, k_b, v_b, o_b;
+  int32_t sinks;
+  int32_t window;
 } flyx_attn_block;
 
 /* Gated delta net, as ops/ops.h: from h = norm(x), mixed = qkv(h) through
@@ -811,9 +830,15 @@ typedef struct {
   int32_t kv, sconv;                   /* state indices: FLYX_STATE_KV and FLYX_STATE_SHORTCONV */
 } flyx_rel_attn_block;
 
+/* An expert's activation on its gate and up rows (ABI 86).  SWIGLU: silu(gate) * up.  SITU: Inkling-2's
+ * (situ_beta, situ_linear_beta).  SWIGLU_OAI (gpt-oss): g = min(gate, act_limit), u = clamp(up, -act_limit,
+ * act_limit), (u + 1) * g * sigmoid(act_alpha * g).  ops/activation/ref.h. */
+typedef enum { FLYX_MOE_SWIGLU = 0, FLYX_MOE_SITU = 1, FLYX_MOE_SWIGLU_OAI = 2 } flyx_moe_act;
+
 /* Sparse Mixture-of-Experts block (ABI 45): optional depth-residual mix and cross-pass FFN controller,
  * RMSNorm, F32 router (softmax or sigmoid + optional bias), top-k routing with optional normalization & scale,
- * 3D fused gate_up [E, 2*I, H] + SiTU (situ_beta > 0) or SwiGLU + 3D down [E, H, I], optional post-FFN shortconv. */
+ * 3D gate and up [E, I, H] (fused [E, 2*I, H], or apart, ABI 86) + the activation + 3D down [E, H, I], optional
+ * post-FFN shortconv. */
 typedef struct {
   int32_t hidden, inter, n_experts, top_k, conv;
   int32_t gating;                      /* 0 = softmax, 1 = sigmoid */
@@ -827,6 +852,8 @@ typedef struct {
   int32_t loop_rank;                   /* 0 on pass 0 */
   int32_t loop_ctrl_down, loop_ctrl_gain, loop_ctrl_forget;
   int32_t sconv, sconv_offset;         /* FLYX_STATE_SHORTCONV index and channel offset */
+  /* gate_up -1: gate and up apart as two [E, I, H] weights; separate_gate_up runs them as two GEMMs, each in its
+   * own dtype, else they are stacked at load into one [E, 2*I, H]. */
   int32_t body_only, separate_gate_up, gate, up;
   int32_t has_shared, shared_inter, shared_gate, shared_up, shared_down, shared_router;
   /* ABI 66: optional routing count prior per expert, [n_experts] non-negative counts
@@ -834,6 +861,13 @@ typedef struct {
    * NULL = none).  Used only as an initial placement hint for expert offloading; never
    * affects math.  Model-owned until close (matching flyx_ple_block::multipliers). */
   const uint16_t* expert_prior;
+  /* ABI 86 (gpt-oss): the activation (flyx_moe_act) and SWIGLU_OAI's alpha and limit; biases added to an expert's
+   * gate, up ([E, I]) and down ([E, H]) outputs (-1: none); router_logit_b [E] added to the router's logits before
+   * the gating (router_bias shifts the selection alone). */
+  int32_t act;
+  float act_alpha, act_limit;
+  int32_t gate_b, up_b, down_b;
+  int32_t router_logit_b;
 } flyx_moe_block;
 
 /* One layer of a DSpark parallel block drafter (ABI 45): per-layer context tap mix + K/V projection,
@@ -1056,7 +1090,7 @@ typedef struct {
 typedef struct {
   char name[96];
   int32_t sm_major, sm_minor, sm_count;
-  /* Whether the backend computes NVFP4 inputs (FLYX_ACT_NVFP4) on this device (ABI 25): the engine opens a model
+  /* Whether the backend computes NVFP4 inputs (FLYX_ACT_NVFP4_BF16) on this device (ABI 25): the engine opens a model
    * whose file says NVFP4 inputs with bf16 ones where it does not. */
   int32_t fp4_inputs;
   uint64_t mem_total, mem_free;
@@ -1064,7 +1098,7 @@ typedef struct {
    * beside the allocator's floor. The planner clamps any smaller --vram-reserve to this value for the initial fit. */
   uint64_t reserve_floor;
   /* Maximum rows a FLYX_PHASE_PREFILL program accepts in lower() (ABI 66; 0 = unlimited).  Filled by probe().
-   * Core clamps automatic and widened prefill pass widths to min(kAutoMaxPrefillRows, max_prefill_rows) when > 0. */
+   * Core clamps automatic and widened prefill pass widths to it when > 0. */
   int32_t max_prefill_rows;
   /* The card as a model repository's flyx-tiers.json names the cards it was measured on (ABI 78): whether a display
    * is active on it (1), none is (0) or that is unknown (-1), and its whole memory as nvidia-smi's memory.total says
@@ -1347,6 +1381,12 @@ typedef struct {
   int32_t qsa_tile_rows;
   /* K/V's mapping granularity in bytes (0: unknown), in the former zeroed qsa_tile_pad field. */
   uint32_t kv_mapping_granularity;
+  /* ABI 88: prefill passes of an automatic size wider than the engine's own rule gives (core/exec/engine.h:
+   * prefill_chunk_for) that this backend's kernels run faster on this model and device under these options:
+   * wide_prefill_rows rows, where the weights leave the device wide_prefill_free bytes or more (rows 0: none; CUDA:
+   * the GPU's tuning table, backends/cuda/variants).  The same bits at any pass length (numerics.md: K). */
+  int32_t wide_prefill_rows, wide_prefill_pad;
+  uint64_t wide_prefill_free;
 } flyx_load_estimate;
 
 /* ABI 62: what a residency change moved (set_expert_residency): the bytes copied between device and host memory, the
@@ -1840,6 +1880,16 @@ typedef struct flyx_backend_api {
    * Callable before any open.  0 with both set; *cap 0: nothing caps it (pinned_short is then always 0).  NULL: nothing
    * caps it. */
   int (*host_pinned)(uint64_t* usage, uint64_t* cap);
+  /* ABI 88: optional.  The prefill passes the engine runs once on the open model after its load, untimed, on a scratch
+   * sequence (core/speculation/calibrate.h: warm_prefill), given the load's longest pass (`longest`: its passes' rows,
+   * or the context's longest prompt where that is shorter), the passes' alignment (`align`) and the rows the load's
+   * rounds already prefilled (`prefilled`): their rows into out[0 .. n_out - 1], ascending, each a multiple of align,
+   * more than prefilled and at most longest.  A backend names passes where its kernels for this model change with a
+   * pass's rows and load their modules on their first launch, and only under a placement in which such a pass costs
+   * what a request's would (no expert or layer a pass moves over the link).  Returns the passes written (0: none).
+   * NULL: none. */
+  int32_t (*warm_prefill_rows)(flyx_bmodel* m, int32_t longest, int32_t align, int32_t prefilled, int32_t* out,
+                               int32_t n_out);
 } flyx_backend_api;
 
 typedef const flyx_backend_api* (*flyx_backend_entry_fn)(void);

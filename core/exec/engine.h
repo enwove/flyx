@@ -15,6 +15,7 @@
 
 #include "core/exec/plan_shadow.h"
 #include "core/exec/telemetry.h"
+#include "core/exec/thinking_budget.h"
 #include "core/grammar/grammar.h"
 #include "core/interfaces/model.h"
 #include "core/modelfile/load_reads.h"
@@ -58,7 +59,9 @@ inline constexpr int kDefaultSessions = 8;
 // Sessions kept by default when --sessions is unset on an offloaded model (before widening prefill passes or growing
 // resident experts for per-request plans): two active conversations fit while giving spare VRAM to prompt speed.
 inline constexpr int kOffloadDefaultSessions = 2;
-// Upper bound on automatic and widened prefill passes (same ceiling as auto_prefill_rows).
+// Upper bound on automatic and widened prefill passes (same ceiling as prefill_chunk_for), but for the automatic passes
+// of a model the backend names wider ones for (WidePrefill); widened passes stop here for every model (a prefill loan's
+// wider passes run on a temporary plan of their own: core/plan/prefill_loan.h).
 inline constexpr int kAutoMaxPrefillRows = 4096;
 // Step divisor when a widened prefill pass is refused by the exact workspace/session bill: retry a quarter narrower
 // (rounded down to whole base passes, at least one base pass), so intermediate widths such as 3,072 are checked
@@ -115,15 +118,17 @@ struct EngineOptions {
   // Optional cap on merged visual tokens per image (0 = auto by context size and detail level).
   int vision_max_tokens = 0;
   int verbose = 0;
-  // Prompt rows per prefill pass.  Larger chunks keep the GEMMs busier; the
-  // buffers for one chunk are shared by all sessions.
-  // 0: by the device memory the weights leave (Engine::auto_prefill_chunk).
+  // Prompt rows per prefill pass: the buffers for one chunk are shared by all sessions, and a sliding-window
+  // layer's ring in each session holds a chunk more than its window.
+  // 0: by the device memory the weights leave, and the wider passes the backend names for the model and device
+  // (prefill_chunk_for).
   int prefill_chunk = 0;
   // Target K/V cache: FLYX_KV_FP8 (e4m3, a scale per position and head: half the memory and the attention reads, the
   // next-token distributions as close to binary16's as the 8-bit inputs of the weights already make them),
   // FLYX_KV_16 (binary16, llama.cpp's), or FLYX_KV_DEFAULT: binary16 where the device has room for it (Engine::load:
   // 32 GB or more left after the weights), which is finer and faster to fill, or where the model asks for it
-  // (interfaces::Model::kv_fp8_by_default: binary16 on Llama, whose next tokens FP8 moves visibly), else FP8.
+  // (interfaces::Model::kv_fp8_by_default: binary16 on Llama, whose next tokens FP8 moves visibly, on Qwen4Exp and on
+  // gpt-oss), else FP8.
   int kv = FLYX_KV_DEFAULT;
   // Where the K/V caches go: GPU memory first, then page-locked host memory the GPU reads over the
   // bus (the same bits; decoding past the GPU's part reads the rest over the bus every step).  kv_gpu: positions
@@ -162,9 +167,10 @@ struct EngineOptions {
   std::vector<size_t> cycle;
   // Backend options, "key=value,..." (backends/<name> documents them), passed through to the backend.
   std::string backend_options;
-  // How linears round their inputs: "" = as each weight's file has it (GGML block weights: 8-bit inputs in
-  // prefill passes); "exact" = the formats' own rounding in every pass; "nvfp4" = NVFP4 weights
-  // take NVFP4 inputs in prefill passes whatever the file says (a backend that cannot compute them refuses).
+  // How linears round their inputs, PREFILL[/DECODE]: the inputs of prefill passes, then of rounds (the same where left
+  // out); "" = as each weight's file has it (GGML block weights: 8-bit inputs in prefill passes).  The modes are
+  // interfaces::ModelOptions::activations' ("nvfp4" alone is "nvfp4/bf16"; docs/models.md, Precision); a backend that
+  // cannot compute one refuses the model.
   std::string activations;
   // A Jinja chat template to use instead of the one in the model file (its source, not a path).
   std::string chat_template;
@@ -190,6 +196,12 @@ struct EngineOptions {
   // timings throughout.  FLYX_LEARN_COSTS=0 turns it off.  The output is the same either way.
   bool learn_costs = true;
   bool learn_costs_given = false;
+  // Once a load succeeds: the prefill passes the backend names for it (flyx_backend_api::warm_prefill_rows; CUDA:
+  // gpt-oss's experts with every expert and layer on the GPU, 256 rows and twice as many up to the longest), untimed,
+  // so a prompt's first pass of a length waits for no kernel's module.  FLYX_WARM_PREFILL=0 turns them off.  The output
+  // is the same either way.
+  bool warm_prefill = true;
+  bool warm_prefill_given = false;
   // Automatically step down VRAM-heavy optional features on tight GPUs (vision gpu->disk, draft_weights->nvfp4,
   // drop DFlash2 keeping MTP, drop drafters keeping prompt lookup). Never changes target output tokens.
   // Benchmarks set this to false so measurements never silently alter configuration.
@@ -234,6 +246,20 @@ bool open_backend(const EngineOptions& o, std::unique_ptr<os::DynLib>* lib, cons
 // The device a model would run on, before one is named (flyx serve: which files fit).  The library stays loaded for
 // the process: an engine opening it later shares it.
 bool probe_device(const EngineOptions& o, std::string* backend, flyx_device_info* info, std::string* err);
+// Prefill passes of an automatic size wider than the engine's own rule gives that the backend's kernels run faster on
+// a model and device (flyx_load_estimate::wide_prefill_rows and wide_prefill_free, ABI 88): passes of `rows` rows where
+// the weights leave the device `free` bytes or more; rows 0: none.
+struct WidePrefill {
+  int rows = 0;
+  uint64_t free = 0;
+};
+// The upper bound on automatic prefill passes: the backend's wider passes' rows where it names wider ones than
+// kAutoMaxPrefillRows, else kAutoMaxPrefillRows.
+int auto_max_prefill_rows(const WidePrefill& wide);
+// The rows of a prefill pass of an automatic size (EngineOptions::prefill_chunk 0) where the weights leave the device
+// free_bytes: 4096 from 16 GB, 2048 from 8 GB, else 1024 (engine.cpp says why), or wide.rows where that is more and
+// free_bytes is wide.free or more; at most auto_max_prefill_rows(wide), and max_rows where positive.
+int prefill_chunk_for(uint64_t free_bytes, const WidePrefill& wide = {}, int max_rows = 0);
 
 class Engine {
  public:
@@ -244,6 +270,12 @@ class Engine {
   const Tokenizer& tokenizer() const { return tok_; }
   // The chat template (check ok(): a file without one still runs raw prompts).
   const ChatTemplate& chat() const { return chat_; }
+  // What a spent thinking budget refuses as this model's tokenizer has it (ChatTemplate::spent_budget with each
+  // token's text, the vocabulary read once, at load), for a request whose reply may call tools (calls) or one whose
+  // reply may not; null where the format refuses nothing.
+  std::shared_ptr<const ThinkingBudget::Refusals> thinking_refusals(bool calls) const {
+    return thinking_refusals_[calls ? 1 : 0];
+  }
   const ModelFile& model_file() const { return file_; }
   const flyx_backend_api* api() const { return api_; }
   const std::string& backend_name() const { return backend_name_; }
@@ -424,9 +456,9 @@ class Engine {
     return owns_prefill_loan(s) && loan_.yield_requested.load(std::memory_order_acquire);
   }
   bool roomy() const { return roomy_; }  // at least 32 GB free after the text target weights
-  int max_auto_prefill_rows() const;  // min(kAutoMaxPrefillRows, device_.max_prefill_rows) when backend caps rows
-  int auto_prefill_chunk() const;  // opt_.prefill_chunk == 0: by the device memory left
-  static int auto_prefill_rows(uint64_t free_after_weights, int max_rows = kAutoMaxPrefillRows);  // same rule, capped
+  // auto_max_prefill_rows, at most device_.max_prefill_rows where the backend caps rows
+  int max_auto_prefill_rows() const;
+  int auto_prefill_chunk() const;  // opt_.prefill_chunk == 0: prefill_chunk_for the device memory left
   const std::vector<int32_t>& eos() const { return eos_; }
   // A reply's limit where its request names none (EngineOptions::max_new_tokens, else the model file's); 0: none,
   // the context's end.
@@ -828,7 +860,8 @@ class Engine {
   bool layer_major_passes(std::string* err);  // after the elastic fit: prefill_rows_like
   bool round_refused(int rc, std::string* err);
   size_t plain_round() const;  // plain decoding's round among plans_.rounds (SIZE_MAX: none)
-  // The prompt the load's rounds are timed on (build_and_calibrate_plans), its last 64 tokens at most.
+  // The prompt the load's rounds are timed on (build_and_calibrate_plans) and its prefill warm-up runs on, its last 64
+  // tokens at most.
   std::vector<int32_t> calibration_prompt() const;
   // What the calibration's scratch sequence must leave the device (the memory plan's reserve), and what it lacked.
   uint64_t scratch_keep_ = 0, scratch_short_ = 0;
@@ -877,6 +910,7 @@ class Engine {
   ModelFile file_;
   Tokenizer tok_;
   ChatTemplate chat_;
+  std::shared_ptr<const ThinkingBudget::Refusals> thinking_refusals_[2];  // without calls, with
   std::unique_ptr<os::DynLib> lib_;
   const flyx_backend_api* api_ = nullptr;
   std::string backend_name_;
@@ -889,6 +923,10 @@ class Engine {
   bool layer_major_widened_ = false;  // layer_major_passes widened prefill_chunk_ beyond the plain-pass workspace fit
   int prefill_cap_ = 0;  // the elastic load's cap on prefill passes of an automatic size (0: none)
   int cost_rows_ = 0;    // the cost fit's prefill pass rows (cost_fit=on, core/plan/load_fit.h; 0: the automatic size)
+  // The backend's wider automatic prefill passes for the load's target on this device (its estimate's, ABI 88), which
+  // prefill_chunk_for and max_auto_prefill_rows take: the target alone's, so plain decoding and every drafter's load
+  // take one rule; none without an estimate.
+  WidePrefill wide_prefill_;
   plan::Plans plans_;
   std::string drafter_ = "none";            // drafter(): the model's drafters whose rounds the plans have
   std::string active_draft_weights_;        // effective drafter weights precision (nvfp4/q8/exact, or empty)

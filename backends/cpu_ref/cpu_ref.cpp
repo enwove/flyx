@@ -22,6 +22,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -60,6 +61,8 @@ struct RefModel {
   std::unordered_set<const flyx_tensor_view*> q8;    // ... or, in every pass, as 8-bit integers with a scale per
                                                          // 32 values (FLYX_ACT_Q8)
   std::unordered_set<const flyx_tensor_view*> a4;    // NVFP4 weights whose inputs are NVFP4 in those passes
+  std::unordered_set<const flyx_tensor_view*> amxfp8;  // MXFP4 weights whose inputs are MXFP8 (FLYX_ACT_MXFP8)
+  std::unordered_set<const flyx_tensor_view*> amxfp8_q8;  // ... MXFP8 in passes of more rows, 8 bits in rounds
   mutable std::unordered_map<int, Vec> cache;
   int dflash = -1;  // the tapped drafter's block (DFlash2's, DSpine's or EAGLE-4's), -1: none
   int dspark = -1;  // the DSpark drafter block, -1: none
@@ -73,6 +76,10 @@ struct RefModel {
   // Option vision_room=N (tests): the encoder holds N patches of one image, as a GPU short of memory would, so a test
   // caps an image without one (vision_room).  -1: no bound, its buffers being host memory.
   int vision_room = -1;
+  // Option warm_prefill=R:R:... (tests): the prefill passes the load runs once after it (warm_prefill_rows), as a GPU
+  // backend names them for a model whose kernels load on their first launch; none without it, there being nothing to
+  // load here.
+  std::vector<int32_t> warm_prefill;
   mutable std::unordered_map<std::string, double> profile_ms;
   mutable std::mutex mu;  // cache and profile_ms: sessions may run on several threads
 
@@ -117,10 +124,14 @@ double residual_add(const RefModel* M, int rows, double x, double y) {
 // as binary16 over a row's scale, or 8-bit inputs in every pass when the weight says so; NVFP4 weights NVFP4
 // inputs when the weight says so and the engine's GEMM takes more than FLYX_MAX_ROWS rows at once.  This
 // reference computes some layers a row at a time: `rows` are the rows of this call, `gemm_rows` those the engine's
-// GEMM takes together (the pass's, for a layer it runs over the whole pass).
+// GEMM takes together (the pass's, for a layer it runs over the whole pass).  This backend lowers no wide rounds (a
+// round has at most FLYX_MAX_ROWS rows): more rows than that are a prefill pass's.
 void lin(const RefModel* M, int wi, const double* x, int rows, int K, int N, double* y, int gemm_rows) {
   const flyx_tensor_view* w = M->w(wi);
   if (M->q8.count(w)) flyx::ops::linear_a8(x, rows, K, w, N, y);
+  else if (M->amxfp8.count(w)) flyx::ops::linear_amxfp8(x, rows, K, w, N, y);
+  else if (M->amxfp8_q8.count(w) && gemm_rows > FLYX_MAX_ROWS) flyx::ops::linear_amxfp8(x, rows, K, w, N, y);
+  else if (M->amxfp8_q8.count(w)) flyx::ops::linear_a8(x, rows, K, w, N, y);
   else if (gemm_rows > FLYX_MAX_ROWS && M->a4.count(w)) flyx::ops::linear_a4(x, rows, K, w, N, y);
   else if (M->a16h.count(w)) flyx::ops::linear_a16h(x, rows, K, w, N, y);
   else if (M->a16.count(w)) flyx::ops::linear_a16(x, rows, K, w, N, y);
@@ -137,6 +148,9 @@ void lin_expert(const RefModel* M, int wi, int e, const double* x, int K, int N,
   slice.data = static_cast<const double*>(w->data) + size_t(e) * size_t(N) * size_t(K);
   slice.nbytes = uint64_t(N) * uint64_t(K) * sizeof(double);
   if (M->q8.count(w)) flyx::ops::linear_a8(x, 1, K, &slice, N, y);
+  else if (M->amxfp8.count(w)) flyx::ops::linear_amxfp8(x, 1, K, &slice, N, y);
+  else if (M->amxfp8_q8.count(w) && gemm_rows > FLYX_MAX_ROWS) flyx::ops::linear_amxfp8(x, 1, K, &slice, N, y);
+  else if (M->amxfp8_q8.count(w)) flyx::ops::linear_a8(x, 1, K, &slice, N, y);
   else if (gemm_rows > FLYX_MAX_ROWS && M->a4.count(w)) flyx::ops::linear_a4(x, 1, K, &slice, N, y);
   else if (M->a16h.count(w)) flyx::ops::linear_a16h(x, 1, K, &slice, N, y);
   else if (M->a16.count(w)) flyx::ops::linear_a16(x, 1, K, &slice, N, y);
@@ -565,6 +579,14 @@ void attn_mixer(RefSeq* s, const flyx_attn_block& B) {
   lora(M, B.lora[FLYX_LIN_Q], h.data(), R, H, qw, qg.data());  // q's and the gate's rows, the weight's layout (open)
   lora(M, B.lora[FLYX_LIN_K], h.data(), R, H, nkv * hd, k.data());
   lora(M, B.lora[FLYX_LIN_V], h.data(), R, H, nkv * hd, v.data());
+  if (B.q_b >= 0 && B.gate) throw std::runtime_error("q biases on a gated attention block");
+  for (auto [bw, y, n] : {std::tuple{B.q_b, &qg, nh * hd}, {B.k_b, &k, nkv * hd}, {B.v_b, &v, nkv * hd}})
+    if (bw >= 0) {
+      const Vec& b = M->vec(bw);
+      for (int r = 0; r < R; ++r)
+        for (int c = 0; c < n; ++c) (*y)[size_t(r) * n + c] += b[size_t(c)];
+    }
+  const double* sinks = B.sinks >= 0 ? M->vec(B.sinks).data() : nullptr;
   Vec& KC = s->K[size_t(B.kv)][0];
   Vec& VC = s->V[size_t(B.kv)][0];
   Vec tmp(hd);
@@ -597,9 +619,16 @@ void attn_mixer(RefSeq* s, const flyx_attn_block& B) {
     }
     for (int hh = 0; hh < nh; ++hh) {
       prep_head(M, B, B.q_norm, &qg[size_t(r) * qw + q_at(B, hh)], rope_pos, q.data(), p3);
-      attend(q.data(), selected.empty() ? KC.data() : selected_k.data(), selected.empty() ? VC.data() : selected_v.data(),
-             selected.empty() ? pos + 1 : int(selected.size()), nkv, hd, hh / (nh / nkv), 1.0 / std::sqrt(double(hd)),
-             &o[size_t(hh) * hd]);
+      const int from = B.window > 0 ? std::max(0, pos + 1 - B.window) : 0;  // a sliding window's first position
+      if (!selected.empty())
+        attend(q.data(), selected_k.data(), selected_v.data(), int(selected.size()), nkv, hd, hh / (nh / nkv),
+               1.0 / std::sqrt(double(hd)), &o[size_t(hh) * hd]);
+      else if (sinks)
+        attend_range_sink(q.data(), KC.data(), VC.data(), from, pos + 1, nkv, hd, hh / (nh / nkv),
+                          1.0 / std::sqrt(double(hd)), sinks[hh], &o[size_t(hh) * hd]);
+      else
+        attend_range(q.data(), KC.data(), VC.data(), from, pos + 1, nkv, hd, hh / (nh / nkv),
+                     1.0 / std::sqrt(double(hd)), &o[size_t(hh) * hd]);
     }
     if (B.gate)
       for (int hh = 0; hh < nh; ++hh) {
@@ -608,6 +637,8 @@ void attn_mixer(RefSeq* s, const flyx_attn_block& B) {
       }
     lin(M, B.o, o.data(), 1, nh * hd, H, y.data(), R);
     lora(M, B.lora[FLYX_LIN_O], o.data(), 1, nh * hd, H, y.data());
+    if (B.o_b >= 0)
+      for (int c = 0; c < H; ++c) y[c] += M->vec(B.o_b)[size_t(c)];
     for (int c = 0; c < H; ++c) {
       auto& dst = s->x[size_t(r) * H + c];
       dst = B.body_only ? y[c] : residual_add(M, R, dst, y[c]);
@@ -796,9 +827,17 @@ void rel_attn_mixer(RefSeq* s, const flyx_rel_attn_block& B, bool verify) {
 
 void moe_row(const RefModel* M, const flyx_moe_block& B, const double* hr, double* dst, int gemm_rows) {
   const int H = B.hidden, I = B.inter, E = B.n_experts, K = B.top_k;
+  if ((B.gate_up >= 0) == (B.gate >= 0) || (B.gate >= 0) != (B.up >= 0))
+    throw std::runtime_error("an MoE block names its gate and up fused or apart, one way");
+  if (B.act == FLYX_MOE_SITU ? !(B.situ_beta > 0.f) : B.act != FLYX_MOE_SWIGLU && B.act != FLYX_MOE_SWIGLU_OAI)
+    throw std::runtime_error("an MoE block's activation out of range");
   Vec r_logits(static_cast<size_t>(E));
   lin(M, B.router, hr, 1, H, E, r_logits.data(), gemm_rows);
+  if (B.router_logit_b >= 0)
+    for (int e = 0; e < E; ++e) r_logits[size_t(e)] += M->vec(B.router_logit_b)[size_t(e)];
   const double* r_bias = B.router_bias >= 0 ? M->vec(B.router_bias).data() : nullptr;
+  // an expert's bias row (b [E, n]), none where the block names none
+  auto bias = [&](int bw, int e, int n) { return bw >= 0 ? M->vec(bw).data() + size_t(e) * size_t(n) : nullptr; };
   std::vector<int32_t> eidx(static_cast<size_t>(K));
   Vec ew(static_cast<size_t>(K)), gu(static_cast<size_t>(2 * I)), act(static_cast<size_t>(I)),
       down_out(static_cast<size_t>(H));
@@ -806,16 +845,25 @@ void moe_row(const RefModel* M, const flyx_moe_block& B, const double* hr, doubl
             ew.data());
   std::fill_n(dst, H, 0.0);
   for (int k = 0; k < K; ++k) {
-    if (B.separate_gate_up) {
-      lin_expert(M, B.gate, eidx[k], hr, H, I, gu.data(), gemm_rows);
-      lin_expert(M, B.up, eidx[k], hr, H, I, gu.data() + I, gemm_rows);
+    const int e = eidx[size_t(k)];
+    if (B.gate_up >= 0) {
+      lin_expert(M, B.gate_up, e, hr, H, 2 * I, gu.data(), gemm_rows);
     } else {
-      lin_expert(M, B.gate_up, eidx[k], hr, H, 2 * I, gu.data(), gemm_rows);
+      lin_expert(M, B.gate, e, hr, H, I, gu.data(), gemm_rows);
+      lin_expert(M, B.up, e, hr, H, I, gu.data() + I, gemm_rows);
     }
-    for (int i = 0; i < I; ++i)
-      act[size_t(i)] = B.situ_beta > 0.f ? situ(gu[size_t(i)], gu[size_t(I + i)], B.situ_beta, B.situ_linear_beta)
-                                         : silu(gu[size_t(i)]) * gu[size_t(I + i)];
-    lin_expert(M, B.down, eidx[size_t(k)], act.data(), I, H, down_out.data(), gemm_rows);
+    for (auto [b, off] : {std::pair{bias(B.gate_b, e, I), 0}, {bias(B.up_b, e, I), I}})
+      if (b)
+        for (int i = 0; i < I; ++i) gu[size_t(off + i)] += b[i];
+    for (int i = 0; i < I; ++i) {
+      const double g = gu[size_t(i)], u = gu[size_t(I + i)];
+      act[size_t(i)] = B.act == FLYX_MOE_SITU ? situ(g, u, B.situ_beta, B.situ_linear_beta)
+                       : B.act == FLYX_MOE_SWIGLU_OAI ? swiglu_oai(g, u, B.act_alpha, B.act_limit)
+                                                      : silu(g) * u;
+    }
+    lin_expert(M, B.down, e, act.data(), I, H, down_out.data(), gemm_rows);
+    if (const double* b = bias(B.down_b, e, H))
+      for (int c = 0; c < H; ++c) down_out[size_t(c)] += b[c];
     const double w = ew[size_t(k)];
     for (int c = 0; c < H; ++c) dst[c] += w * down_out[size_t(c)];
   }
@@ -1901,7 +1949,7 @@ int probe(flyx_device_info* out) {
   return 0;
 }
 
-// Backend options, "K=V,K=V": profile=0|1, vision_room=N.
+// Backend options, "K=V,K=V": profile=0|1, vision_room=N, warm_prefill=R:R:...
 bool read_options(const char* options, RefModel* m) {
   const std::string all = options ? options : "";
   for (size_t at = 0; at < all.size();) {
@@ -1918,8 +1966,22 @@ bool read_options(const char* options, RefModel* m) {
         return false;
       }
       m->vision_room = std::stoi(n);
+    } else if (kv.rfind("warm_prefill=", 0) == 0) {
+      m->warm_prefill.clear();
+      const std::string rows = kv.substr(13);
+      for (size_t from = 0; from <= rows.size();) {
+        size_t to = rows.find(':', from);
+        if (to == std::string::npos) to = rows.size();
+        const std::string n = rows.substr(from, to - from);
+        if (n.empty() || n.size() > 9 || n.find_first_not_of("0123456789") != std::string::npos || std::stoi(n) < 1) {
+          fail("cpu_ref: warm_prefill takes the rows of passes, R:R:..., not \"" + rows + "\"");
+          return false;
+        }
+        m->warm_prefill.push_back(std::stoi(n));
+        from = to + 1;
+      }
     } else if (!kv.empty()) {
-      fail("cpu_ref: unknown option \"" + kv + "\" (it takes profile=0|1, vision_room=N)");
+      fail("cpu_ref: unknown option \"" + kv + "\" (it takes profile=0|1, vision_room=N, warm_prefill=R:R:...)");
       return false;
     }
   }
@@ -2003,7 +2065,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
         for (int w : ws) {
           mixed = mixed || form(w) != major;
           if (form(w) == major && first < 0) first = w;
-          a4 = a4 || desc->weights[w].activations == FLYX_ACT_NVFP4;
+          a4 = a4 || desc->weights[w].activations == FLYX_ACT_NVFP4_BF16;
         }
         if (!mixed) return;
         q8 = desc->weights[first].activations == FLYX_ACT_Q8;
@@ -2147,10 +2209,15 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
         if (h.as == Held::kNvfp4) m->a16.insert(v.get());
         if (h.as == Held::kNvfp4 && h.a4) m->a4.insert(v.get());
       } else {
-        if (blocks) m->a16h.insert(v.get());
-        if (nvfp4 || q_fp4) m->a16.insert(v.get());
+        const bool bf16_in = blocks && w.activations == FLYX_ACT_BF16;  // MXFP4 weights asked for bf16 inputs
+        const bool mxfp8_in = blocks && w.activations == FLYX_ACT_MXFP8;  // ... or MXFP8 ones
+        const bool mxfp8_q8_in = blocks && w.activations == FLYX_ACT_MXFP8_Q8;  // ... in prefill, 8 bits in rounds
+        if (blocks && !bf16_in && !mxfp8_in && !mxfp8_q8_in) m->a16h.insert(v.get());
+        if (nvfp4 || q_fp4 || bf16_in) m->a16.insert(v.get());
+        if (mxfp8_in) m->amxfp8.insert(v.get());
+        if (mxfp8_q8_in) m->amxfp8_q8.insert(v.get());
         if ((blocks && w.activations == FLYX_ACT_Q8) || q_q8) m->q8.insert(v.get());
-        if (nvfp4 && w.activations == FLYX_ACT_NVFP4) m->a4.insert(v.get());
+        if (nvfp4 && w.activations == FLYX_ACT_NVFP4_BF16) m->a4.insert(v.get());
       }
       m->owned.push_back(std::move(data));
       m->owned_views.push_back(std::move(v));
@@ -2787,6 +2854,16 @@ int vision_room(flyx_plan* bp, int32_t* out_patches) {
   return 0;
 }
 
+// The passes a load runs after it: the option warm_prefill's, as given (none without it).
+int32_t warm_prefill_rows(flyx_bmodel* bm, int32_t /*longest*/, int32_t /*align*/, int32_t /*prefilled*/, int32_t* out,
+                          int32_t n_out) {
+  const RefModel* m = as_m(bm);
+  if (!m || !out || n_out < 1) return 0;
+  const int32_t n = std::min<int32_t>(n_out, int32_t(m->warm_prefill.size()));
+  std::copy_n(m->warm_prefill.begin(), n, out);
+  return n;
+}
+
 int encode_vision(flyx_plan* bp, const flyx_vision_input* in, float* out_embeds, int32_t out_cap_rows,
                   int32_t* out_rows) {
   RefPlan* p = as_p(bp);
@@ -3273,6 +3350,8 @@ const flyx_backend_api kApi = {
     nullptr,  // seq_limits: a pass is bounded by its plan's rows only
     nullptr,  // keep_lent_pages: it moves no pages
     vision_room,
+    nullptr,  // host_pinned: it pins no memory for a device
+    warm_prefill_rows,
 };
 
 }  // namespace

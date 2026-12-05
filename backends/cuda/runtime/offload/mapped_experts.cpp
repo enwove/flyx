@@ -28,12 +28,14 @@ void expert_move_pairs_for_test(int pairs) { g_forced_pairs.store(std::max(pairs
 
 size_t MappedExpertPair::Projection::gather_bytes(int pairs) const {
   return checkpoint_align(size_mul(pairs, payload / mat.n_experts)) +
-         checkpoint_align(size_mul(pairs, scales / mat.n_experts)) + pairs * sizeof(float);
+         checkpoint_align(size_mul(pairs, scales / mat.n_experts)) +
+         checkpoint_align(size_mul(pairs, e8 / mat.n_experts)) + pairs * sizeof(float);
 }
 
 size_t ExpertAddressSpace::gather_bytes(int pairs) const {
   size_t max = 0;
   for (const auto& layer : pairs_) {
+    if (layer.biased) continue;  // never gathers
     max = std::max({max, layer.gate.gather_bytes(pairs), layer.down.gather_bytes(pairs)});
     if (layer.separate) max = std::max(max, layer.up.gather_bytes(pairs));
   }
@@ -58,15 +60,17 @@ ExpertMat MappedExpertPair::Projection::copies(uint8_t* buffer, int pairs, Gathe
     planes.blocks += blocks;
     ptr = reinterpret_cast<std::remove_reference_t<decltype(ptr)>>(buffer + offset);
   };
-  const size_t data = payload / mat.n_experts, scale = scales / mat.n_experts;
+  const size_t data = payload / mat.n_experts, scale = scales / mat.n_experts, exps = e8 / mat.n_experts;
   const size_t scale_at = checkpoint_align(size_mul(data, pairs));
-  const size_t gains_at = scale_at + checkpoint_align(size_mul(scale, pairs));
+  const size_t e8_at = scale_at + checkpoint_align(size_mul(scale, pairs));
+  const size_t gains_at = e8_at + checkpoint_align(size_mul(exps, pairs));
   auto staged = mat;
   copy(staged.w, data, 0);
   copy(staged.q, data, 0);
   copy(staged.blk.data, data, 0);
   copy(staged.s, scale, scale_at);
   copy(staged.blk.scales, scale, scale_at);
+  copy(staged.blk.e8, exps, e8_at);
   copy(staged.rs, sizeof(float), gains_at);
   staged.n_experts = pairs;
   if (staged.blk.data) staged.blk.rows = pairs * staged.N;
@@ -137,6 +141,7 @@ void ExpertAddressSpace::init_prefill(flyx_bmodel* model, const std::array<size_
       bind(mat.blk.data, projection.payload, 0);
       bind(mat.s, projection.scales, 1);
       bind(mat.blk.scales, projection.scales, 1);
+      bind(mat.blk.e8, projection.e8, 2);
     }
   }
 }
@@ -192,16 +197,18 @@ void ExpertAddressSpace::prefill(const Pass& ps, const MoeBlock& f, const MoeScr
     }
     if (k < 2 && separate) {
       // moe_layer's: each projection writes I raw rows of its own dtype into one half of [R, K, 2I], then SwiGLU.
-      grouped = moe_gate_up(b.h, H, mat, b.moe_idx, R, K, I, H, 0, 0, false, b.moe_gu + (k ? I : 0), 2 * I, sc, launch);
+      grouped = moe_gate_up(b.h, H, mat, b.moe_idx, R, K, I, H, f.act, false, b.moe_gu + (k ? I : 0), 2 * I, sc,
+                            launch);
       if (k) swiglu(b.moe_gu, 2 * I, I, b.moe_act, I, R * K, launch.st);
     } else if (!k) {
-      grouped = moe_gate_up(b.h, H, mat, b.moe_idx, R, K, I, H, f.situ_beta, f.situ_linear_beta, fused,
-                            fused ? b.moe_act : b.moe_gu, fused ? I : 2 * I, sc, launch);
+      grouped = moe_gate_up(b.h, H, mat, b.moe_idx, R, K, I, H, f.act, fused, fused ? b.moe_act : b.moe_gu,
+                            fused ? I : 2 * I, sc, launch);
       if (!fused)
-        situ_rows(b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, b.moe_act, I, R * K, launch.st,
-                  moe_situ_exact(launch, R, mat));
+        moe_act_rows(b.moe_gu, 2 * I, I, f.act, b.moe_idx, b.moe_act, I, R * K, launch.st,
+                     moe_situ_exact(launch, R, mat));
     } else {
-      moe_down(b.moe_act, I, mat, b.moe_idx, b.moe_w, R, K, H, I, out, H, accumulate, sc, launch, nullptr, grouped);
+      moe_down(b.moe_act, I, mat, b.moe_idx, b.moe_w, R, K, H, I, out, H, accumulate, sc, launch, nullptr, grouped,
+               f.down_b);
     }
     if (lease) lease->release();
     else if (ps.sub + 1 == ps.subs && hold_.pipe->pending(slot)) hold_.pipe->release(slot);
@@ -270,6 +277,16 @@ void* ExpertAddressSpace::allocate(flyx_bmodel* model, int weight, size_t bytes,
   return address;
 }
 
+void* ExpertAddressSpace::rows(flyx_bmodel* model, int weight, size_t bytes, size_t experts) {
+  if (!bytes) return nullptr;
+  granule_ = vmm_granularity();  // the step of the moves' copies
+  auto& plane = planes_.emplace_back();
+  plane.weight = weight;
+  plane.stride = bytes / experts;
+  plane.data = model->alloc<uint8_t>(bytes);
+  return plane.data;
+}
+
 void ExpertAddressSpace::describe_layer(flyx_bmodel* model, int gate, int down, int resident, size_t n,
                                         const std::array<const flyx_tensor_view*, 4>& views, int up,
                                         const flyx_tensor_view* up_view, const uint16_t* expert_prior) {
@@ -295,7 +312,7 @@ void ExpertAddressSpace::describe_layer(flyx_bmodel* model, int gate, int down, 
     if (!profile_.empty()) {
       for (size_t i = 0; i < views.size(); ++i)
         fingerprint_ = fingerprint_tensor(fingerprint_, views[i], i < 2);
-      fingerprint_ = fingerprint_tensor(fingerprint_, up_view, false);  // none where gate|up are stacked
+      fingerprint_ = fingerprint_tensor(fingerprint_, up_view, false);  // none where gate|up is one stored tensor
     }
   }
 }
@@ -328,11 +345,12 @@ void ExpertAddressSpace::attach(flyx_bmodel* model, MoeBlock& block, int gate, i
           payload_stride = plane.stride;
         }
         if (addr == mat.s || addr == mat.blk.scales) result.scales = bytes;
+        if (addr == mat.blk.e8) result.e8 = bytes;
       }
       for (auto& plane : planes_) {
         if (plane.weight != weight) continue;
         const void* addr = plane.data;
-        if (addr == mat.s || addr == mat.blk.scales || addr == mat.rs) {
+        if (addr == mat.s || addr == mat.blk.scales || addr == mat.blk.e8 || addr == mat.rs) {
           plane.is_scale = true;
           plane.payload_stride = payload_stride;
         }
@@ -354,18 +372,22 @@ void ExpertAddressSpace::attach(flyx_bmodel* model, MoeBlock& block, int gate, i
     mapped.weights = {gate, down};
     mapped.hidden = block.hidden;
     mapped.top_k = block.top_k;
-    mapped.situ_beta = block.situ_beta;
-    mapped.situ_linear_beta = block.situ_linear_beta;
+    mapped.situ_beta = moe_situ_beta(block.act);
+    mapped.situ_linear_beta = moe_situ_linear_beta(block.act);
+    mapped.base_act = moe_act_base(block.act);
     mapped.owner = this;
     mapped.gather = h.gather;
     mapped.resident = h.resident;
+    mapped.biased = block.act.bias || block.down_b;
     block.mapped = &mapped;
     h.top_k = block.top_k;
     ++h.visits;
+    h.biased = h.biased || mapped.biased;
+    const bool cold_routes = expects_cold_route(block.n_experts, block.n_experts - resident, block.top_k);
     h.gather[0] = false;
-    h.gather[1] = expects_cold_route(block.n_experts, block.n_experts - resident, block.top_k);
+    h.gather[1] = cold_routes && !h.biased;
     const int configured = model->opt.expert_prefill_min;
-    if (model->opt.keep_expert_archive && h.gather[1])
+    if (model->opt.keep_expert_archive && cold_routes)
       mapped.stage_min_rows =
           std::max(2, configured < 0 ? rows_per_expert_route(block.n_experts, block.top_k) : configured);
   }
@@ -491,9 +513,9 @@ void ExpertAddressSpace::select_gather(bool r1_only) {
         cold_routes = double(h.top_k) * double(cold_slots) / double(h.order.slot.size());
       }
     }
-    if (!r1_only && share >= 0) set_flag(h.gather[1], share >= kGatherRowShare);
+    if (!r1_only && share >= 0) set_flag(h.gather[1], !h.biased && share >= kGatherRowShare);
     const bool r1 = r1_gather_save_per_cold_ > 0 && cold_routes * r1_gather_save_per_cold_ >= r1_gather_overhead_;
-    set_flag(h.gather[0], r1);
+    set_flag(h.gather[0], !h.biased && r1);
   }
   if (changed) gather_gen_.fetch_add(1, std::memory_order_relaxed);
   if (verbose_) {
@@ -641,7 +663,8 @@ void ExpertAddressSpace::rank_experts(bool upload) {
     const int desired = int(h.desired);
     auto exchange = [&](int a, int b) {
       if (!upload) return;
-      // Every projection of the layer, its separately stored up included: the slots the routes map to move whole.
+      // Every plane of the layer, its separately stored up and its experts' rows included: the slots the routes map to
+      // move whole.
       for (const auto& plane : planes_) {
         if (!holds(pair, plane.weight)) continue;
         for (size_t i = 0; i < plane.stride; i += granule_) {
@@ -938,7 +961,7 @@ size_t ExpertAddressSpace::exchange_experts(double rows) {
     if (uses[pair.first] != 1 || uses[pair.second] != 1 || (up != ups_.end() && uses[up->second] != 1)) continue;
     size_t expert = 0, paged = 0;
     for (const auto& plane : planes_)
-      if (holds(pair, plane.weight)) {  // every projection of the layer, a separately stored up included
+      if (holds(pair, plane.weight)) {  // every plane of the layer, a separately stored up and rows included
         expert += plane.stride;
         if (!plane.hot.empty()) paged += plane.stride;
       }
@@ -1798,6 +1821,8 @@ void ExpertAddressSpace::start_hybrid(flyx_bmodel* model) {
     std::lock_guard lock(mutex_);
     for (auto& layer : pairs_) {
       const ExpertMat& g = layer.gate.mat;
+      // The hybrid's finish applies SiTU or SwiGLU with no biases: none of a layer of another activation (base_act),
+      // nor of one with expert biases (its GEMM leaves the CPU's experts out as a bank, which takes no bias).
       // GGML blocks on 8-bit inputs (dp4a rounds), or NVFP4 with its rounds on the vector kernels
       // (moe_nvfp4_rounds=vec) or on 8-bit inputs (q8: FLYX_DT_GGML_NVFP4): the GPU kernels the CPU reproduces
       // (cpu_gate_up.h); the tensor-core rounds (mma) it cannot.
@@ -1810,7 +1835,7 @@ void ExpertAddressSpace::start_hybrid(flyx_bmodel* model) {
       };
       const int dtype = mat_dtype(g);
       const int up_dtype = layer.separate ? mat_dtype(layer.up.mat) : dtype;
-      if (!cpu_gate_up_type(dtype) ||
+      if (!layer.base_act || layer.biased || !cpu_gate_up_type(dtype) ||
           (layer.separate && (!cpu_gate_up_type(up_dtype) || cpu_gate_up_f32(up_dtype) != cpu_gate_up_f32(dtype) ||
                               layer.up.mat.N != g.N)) ||
           layer.hidden % 256 || layer.hidden > kCpuGateUpMaxK)
@@ -2251,6 +2276,10 @@ void ExpertAddressSpace::measure_reads(flyx_bmodel* model) {
   const ExpertMat& g = layer->gate.mat;
   const ExpertMat& d = layer->down.mat;
   const int K = layer->hidden, I = layer->separate ? g.N : g.N / 2, E = g.n_experts, top_k = layer->top_k;
+  // The layer's SiTU or SwiGLU (MappedExpertPair's betas), as its rounds' fused kernels apply it; SwiGLU with no
+  // biases on a layer of another activation (base_act false: the clamped SwiGLU), reading the same experts' weights.
+  const MoeAct layer_act{layer->situ_beta > 0.f ? FLYX_MOE_SITU : FLYX_MOE_SWIGLU, layer->situ_beta,
+                         layer->situ_linear_beta, nullptr};
   // The visit decode runs: one row, its top_k routes, as many of them on host experts as the placement's scores send
   // there (at least one), against the same visit with all on device experts: gate/up with activation, then down.
   const int n = have_both ? std::clamp(int(std::lround(top_k * host_share)), 1, top_k) : top_k;
@@ -2275,7 +2304,9 @@ void ExpertAddressSpace::measure_reads(flyx_bmodel* model) {
       }
     if (timed_routes) host_bytes /= double(timed_routes);
   }
-  const bool can_gather = model->opt.expert_gather && top_k <= E;
+  // A layer with expert biases never gathers: its copies have no room in gather_bytes, and its single-row gather is not
+  // timed (select_gather keeps it off whatever another layer's timing finds).
+  const bool can_gather = model->opt.expert_gather && top_k <= E && !layer->biased;
   const bool use_overlap = can_gather && model->opt.expert_overlap && layer->resident && top_k <= kGatherPlanPairs;
   std::vector<void*> buffers;
   cudaStream_t st = nullptr;
@@ -2352,15 +2383,16 @@ void ExpertAddressSpace::measure_reads(flyx_bmodel* model) {
           const bool sep_q8 = fused && moe_round_q8(g, 1, top_k, K, &sc, L) &&
                               moe_round_q8(layer->up.mat, 1, top_k, K, &sc, L);
           const bool sep_fuse = sep_q8 && g.blk.dtype == layer->up.mat.blk.dtype && g.N == I &&
-                                layer->up.mat.N == I && layer->situ_beta == 0.f && layer->situ_linear_beta == 0.f;
+                                layer->up.mat.N == I && layer->base_act && layer->situ_beta == 0.f &&
+                                layer->situ_linear_beta == 0.f;
           if (sep_fuse) {
             act_bf16 = moe_round_bf16_down(d, 1, top_k, I, &sc, L) ? reinterpret_cast<bf16*>(act) : nullptr;
-            grouped = moe_gate_up(x, K, g, ids, 1, top_k, I, K, 0.f, 0.f, true, act, I, &sc, L, false, act_bf16,
-                                  &layer->up.mat);
+            grouped = moe_gate_up(x, K, g, ids, 1, top_k, I, K, MoeAct{}, true, act, I, &sc, L, false, act_bf16,
+                                  nullptr, &layer->up.mat);
           } else if (sep_q8) {
             moe_stage_q8(x, K, K, 1, sc, moe_q8_mins(g) || moe_q8_mins(layer->up.mat), st);
-            moe_gate_up(x, K, g, ids, 1, top_k, I, K, 0.f, 0.f, false, gu, 2 * I, &sc, L, true);
-            grouped = moe_gate_up(x, K, layer->up.mat, ids, 1, top_k, I, K, 0.f, 0.f, false, gu + I, 2 * I, &sc, L,
+            moe_gate_up(x, K, g, ids, 1, top_k, I, K, MoeAct{}, false, gu, 2 * I, &sc, L, true);
+            grouped = moe_gate_up(x, K, layer->up.mat, ids, 1, top_k, I, K, MoeAct{}, false, gu + I, 2 * I, &sc, L,
                                   true);
             if (moe_round_q8_down(d, 1, top_k, I, &sc, L)) {
               swiglu_moe_q8(gu, 2 * I, I, top_k, sc, moe_q8_mins(d), st);
@@ -2369,22 +2401,21 @@ void ExpertAddressSpace::measure_reads(flyx_bmodel* model) {
               swiglu(gu, 2 * I, I, act, I, top_k, st);
             }
           } else {
-            moe_gate_up(x, K, g, ids, 1, top_k, I, K, 0.f, 0.f, false, gu, 2 * I, &sc, L);
-            grouped = moe_gate_up(x, K, layer->up.mat, ids, 1, top_k, I, K, 0.f, 0.f, false, gu + I, 2 * I, &sc, L);
+            moe_gate_up(x, K, g, ids, 1, top_k, I, K, MoeAct{}, false, gu, 2 * I, &sc, L);
+            grouped = moe_gate_up(x, K, layer->up.mat, ids, 1, top_k, I, K, MoeAct{}, false, gu + I, 2 * I, &sc, L);
             swiglu(gu, 2 * I, I, act, I, top_k, st);
           }
         } else if (fused) {
           act_bf16 = moe_round_q8(g, 1, top_k, K, &sc, L) && moe_round_bf16_down(d, 1, top_k, I, &sc, L)
                          ? reinterpret_cast<bf16*>(act)
                          : nullptr;
-          grouped = moe_gate_up(x, K, g, ids, 1, top_k, I, K, layer->situ_beta, layer->situ_linear_beta, true, act, I,
-                                &sc, L, false, act_bf16);
+          grouped = moe_gate_up(x, K, g, ids, 1, top_k, I, K, layer_act, true, act, I, &sc, L, false, act_bf16);
         } else {
-          grouped = moe_gate_up(x, K, g, ids, 1, top_k, I, K, layer->situ_beta, layer->situ_linear_beta, false, gu,
-                                2 * I, &sc, L);
+          grouped = moe_gate_up(x, K, g, ids, 1, top_k, I, K, layer_act, false, gu, 2 * I, &sc, L);
           situ_rows(gu, 2 * I, I, layer->situ_beta, layer->situ_linear_beta, act, I, top_k, st);
         }
-        moe_down(act, I, d, ids, weights, 1, top_k, K, I, y, K, false, &sc, L, act_bf16, grouped, down_q8_ready);
+        moe_down(act, I, d, ids, weights, 1, top_k, K, I, y, K, false, &sc, L, act_bf16, grouped, nullptr, nullptr, {},
+                 down_q8_ready);
       }, before, kMeasureReps);
     };
     auto gather_ms = [&](int on_host) {
@@ -2412,16 +2443,16 @@ void ExpertAddressSpace::measure_reads(flyx_bmodel* model) {
             copy_beside(gate_planes, gather_gate);
             if (gate_q8 || up_q8)
               moe_stage_q8(x, K, K, 1, sc, (gate_q8 && moe_q8_mins(g)) || (up_q8 && moe_q8_mins(layer->up.mat)), st);
-            moe_bank_gate_up(x, K, g, gather_ids, 1, top_k, I, K, 0.f, 0.f, false, gu, 2 * I, &sc, L, gate_q8,
+            moe_bank_gate_up(x, K, g, gather_ids, 1, top_k, I, K, MoeAct{}, false, gu, 2 * I, &sc, L, gate_q8,
                              nullptr, in_place);
             CK(cudaStreamWaitEvent(st, gather_gate, 0));
-            moe_bank_gate_up(x, K, gate_copies, gather_ids, 1, top_k, I, K, 0.f, 0.f, false, gu, 2 * I, &sc, L,
+            moe_bank_gate_up(x, K, gate_copies, gather_ids, 1, top_k, I, K, MoeAct{}, false, gu, 2 * I, &sc, L,
                              gate_q8, nullptr, copied);
             copy_beside(up_planes, gather_gate);
-            moe_bank_gate_up(x, K, layer->up.mat, gather_ids, 1, top_k, I, K, 0.f, 0.f, false, gu + I, 2 * I, &sc, L,
+            moe_bank_gate_up(x, K, layer->up.mat, gather_ids, 1, top_k, I, K, MoeAct{}, false, gu + I, 2 * I, &sc, L,
                              up_q8, nullptr, in_place);
             CK(cudaStreamWaitEvent(st, gather_gate, 0));
-            moe_bank_gate_up(x, K, up_copies, gather_ids, 1, top_k, I, K, 0.f, 0.f, false, gu + I, 2 * I, &sc, L,
+            moe_bank_gate_up(x, K, up_copies, gather_ids, 1, top_k, I, K, MoeAct{}, false, gu + I, 2 * I, &sc, L,
                              up_q8, nullptr, copied);
             copy_beside(down_planes, gs.join);
             swiglu(gu, 2 * I, I, act, I, top_k, st);
@@ -2432,17 +2463,17 @@ void ExpertAddressSpace::measure_reads(flyx_bmodel* model) {
             copy_beside(gate_planes, gather_gate);
             if (g_q8) moe_stage_q8(x, K, K, 1, sc, moe_q8_mins(g), st);
             if (fused) {
-              moe_bank_gate_up(x, K, g, gather_ids, 1, top_k, I, K, layer->situ_beta, layer->situ_linear_beta, true,
-                               act, I, &sc, L, g_q8, act_bf16, in_place);
+              moe_bank_gate_up(x, K, g, gather_ids, 1, top_k, I, K, layer_act, true, act, I, &sc, L, g_q8, act_bf16,
+                               in_place);
               CK(cudaStreamWaitEvent(st, gather_gate, 0));
-              moe_bank_gate_up(x, K, gate_copies, gather_ids, 1, top_k, I, K, layer->situ_beta, layer->situ_linear_beta,
-                               true, act, I, &sc, L, g_q8, act_bf16, copied);
+              moe_bank_gate_up(x, K, gate_copies, gather_ids, 1, top_k, I, K, layer_act, true, act, I, &sc, L, g_q8,
+                               act_bf16, copied);
             } else {
-              moe_bank_gate_up(x, K, g, gather_ids, 1, top_k, I, K, layer->situ_beta, layer->situ_linear_beta, false,
-                               gu, 2 * I, &sc, L, g_q8, nullptr, in_place);
+              moe_bank_gate_up(x, K, g, gather_ids, 1, top_k, I, K, layer_act, false, gu, 2 * I, &sc, L, g_q8, nullptr,
+                               in_place);
               CK(cudaStreamWaitEvent(st, gather_gate, 0));
-              moe_bank_gate_up(x, K, gate_copies, gather_ids, 1, top_k, I, K, layer->situ_beta, layer->situ_linear_beta,
-                               false, gu, 2 * I, &sc, L, g_q8, nullptr, copied);
+              moe_bank_gate_up(x, K, gate_copies, gather_ids, 1, top_k, I, K, layer_act, false, gu, 2 * I, &sc, L,
+                               g_q8, nullptr, copied);
             }
             copy_beside(down_planes, gs.join);
             if (!fused) situ_rows(gu, 2 * I, I, layer->situ_beta, layer->situ_linear_beta, act, I, top_k, st);
@@ -2458,19 +2489,18 @@ void ExpertAddressSpace::measure_reads(flyx_bmodel* model) {
           int grouped = 0;
           bf16* act_bf16 = nullptr;
           if (layer->separate) {
-            moe_gate_up(x, K, gate_s, gather_ids, 1, top_k, I, K, 0.f, 0.f, false, gu, 2 * I, &sc, L);
+            moe_gate_up(x, K, gate_s, gather_ids, 1, top_k, I, K, MoeAct{}, false, gu, 2 * I, &sc, L);
             const ExpertMat up_s = layer->up.gather(gathered, ids, gather_ids, top_k, st);
-            grouped = moe_gate_up(x, K, up_s, gather_ids, 1, top_k, I, K, 0.f, 0.f, false, gu + I, 2 * I, &sc, L);
+            grouped = moe_gate_up(x, K, up_s, gather_ids, 1, top_k, I, K, MoeAct{}, false, gu + I, 2 * I, &sc, L);
             swiglu(gu, 2 * I, I, act, I, top_k, st);
           } else if (fused) {
             act_bf16 = moe_round_q8(gate_s, 1, top_k, K, &sc, L) && moe_round_bf16_down(d, 1, top_k, I, &sc, L)
                            ? reinterpret_cast<bf16*>(act)
                            : nullptr;
-            grouped = moe_gate_up(x, K, gate_s, gather_ids, 1, top_k, I, K, layer->situ_beta, layer->situ_linear_beta,
-                                  true, act, I, &sc, L, false, act_bf16);
+            grouped =
+                moe_gate_up(x, K, gate_s, gather_ids, 1, top_k, I, K, layer_act, true, act, I, &sc, L, false, act_bf16);
           } else {
-            grouped = moe_gate_up(x, K, gate_s, gather_ids, 1, top_k, I, K, layer->situ_beta, layer->situ_linear_beta,
-                                  false, gu, 2 * I, &sc, L);
+            grouped = moe_gate_up(x, K, gate_s, gather_ids, 1, top_k, I, K, layer_act, false, gu, 2 * I, &sc, L);
             situ_rows(gu, 2 * I, I, layer->situ_beta, layer->situ_linear_beta, act, I, top_k, st);
           }
           const ExpertMat down_s = layer->down.gather(gathered, ids, gather_ids, top_k, st);
@@ -2644,10 +2674,10 @@ HybridTake ExpertAddressSpace::calibrate_take(flyx_bmodel* model, const MappedEx
           st,
           [&] {
             if (up && !fused) {
-              moe_gate_up(x, K, g, ids, rows, top_k, I, K, 0.f, 0.f, false, gu, ld, &sc, L, true);
-              moe_gate_up(x, K, *up, ids, rows, top_k, I, K, 0.f, 0.f, false, gu + I, ld, &sc, L, true);
+              moe_gate_up(x, K, g, ids, rows, top_k, I, K, MoeAct{}, false, gu, ld, &sc, L, true);
+              moe_gate_up(x, K, *up, ids, rows, top_k, I, K, MoeAct{}, false, gu + I, ld, &sc, L, true);
             } else {
-              moe_gate_up(x, K, g, ids, rows, top_k, I, K, 0.f, 0.f, fused, gu, ld, &sc, L, true, nullptr, up);
+              moe_gate_up(x, K, g, ids, rows, top_k, I, K, MoeAct{}, fused, gu, ld, &sc, L, true, nullptr, nullptr, up);
             }
           },
           route_for, 9);
@@ -2714,9 +2744,9 @@ HybridTake ExpertAddressSpace::calibrate_take(flyx_bmodel* model, const MappedEx
             [&] {
               hybrid_publish(a, st);
               if (up && !fused) {
-                moe_bank_gate_up(x, K, g, ids_out, rows, top_k, I, K, 0.f, 0.f, false, gu, ld, &sc, L, true, nullptr,
+                moe_bank_gate_up(x, K, g, ids_out, rows, top_k, I, K, MoeAct{}, false, gu, ld, &sc, L, true, nullptr,
                                  range);
-                moe_bank_gate_up(x, K, *up, ids_out, rows, top_k, I, K, 0.f, 0.f, false, gu + I, ld, &sc, L, true,
+                moe_bank_gate_up(x, K, *up, ids_out, rows, top_k, I, K, MoeAct{}, false, gu + I, ld, &sc, L, true,
                                  nullptr, range);
                 hybrid_wait(box, visit, wait_us, st);
                 hybrid_finish(f, g.blk.dtype, false, pairs, st);
@@ -2729,8 +2759,8 @@ HybridTake ExpertAddressSpace::calibrate_take(flyx_bmodel* model, const MappedEx
                 fu.out = gu + I;
                 hybrid_finish(fu, up->blk.dtype, false, pairs, st);
               } else {
-                moe_bank_gate_up(x, K, g, ids_out, rows, top_k, I, K, 0.f, 0.f, fused, gu, ld, &sc, L, true, nullptr,
-                                 range, up);
+                moe_bank_gate_up(x, K, g, ids_out, rows, top_k, I, K, MoeAct{}, fused, gu, ld, &sc, L, true, nullptr,
+                                 range, nullptr, up);
                 hybrid_wait(box, visit, wait_us, st);
                 hybrid_finish(f, g.blk.dtype, fused, pairs, st);
               }

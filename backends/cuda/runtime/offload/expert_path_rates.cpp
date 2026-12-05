@@ -1021,7 +1021,7 @@ bool expert_path_ticket_eligible(const flyx_model_desc& d, const BackendOptions&
     if (rows * top_k > 128) continue;
     const int cold = experts - o.gpu_experts;
     if (cold <= 0) continue;
-    // Under CPU-path consolidation (offload_plan.cpp:439-446), top_k >= 2 keeps hot >= 1 on every cold layer;
+    // Under CPU-path consolidation (offload_plan.cpp:480-487), top_k >= 2 keeps hot >= 1 on every cold layer;
     // top_k == 1 packs whole layers all-cold and leaves a partial-hot layer only when (layers * cold) % experts != 0.
     if (top_k >= 2) return true;
     if ((layers * size_t(cold)) % size_t(experts) != 0) return true;

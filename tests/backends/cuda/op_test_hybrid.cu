@@ -142,7 +142,8 @@ void hybrid_case(int dtype, int K, int I, int R, bool gains) {
   float* out = dev<float>(size_t(M) * ld);
   CK(cudaMemset(out, 0xff, size_t(M) * ld * sizeof(float)));
   KernelOptions rounds;
-  moe_gate_up(x, ldx, w, eidx, R, top_k, I, K, 6.f, 8.f, false, out, ld, &sc, paired_rounds(dtype, &rounds));
+  moe_gate_up(x, ldx, w, eidx, R, top_k, I, K, MoeAct{FLYX_MOE_SITU, 6.f, 8.f}, false, out, ld, &sc,
+              paired_rounds(dtype, &rounds));
   CK(cudaDeviceSynchronize());
 
   const auto gpu = fetch(out, size_t(M) * ld);
@@ -263,7 +264,7 @@ void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode, HybridRoun
   KernelOptions rounds;
   const Launch paired = paired_rounds(dtype, &rounds);
   if (!f32) moe_stage_q8(x, ldx, K, R, sc, moe_q8_mins(w), TL.st);
-  moe_gate_up(x, ldx, w, eidx, R, top_k, I, K, beta, lb, fused, want_d, ld, &sc, paired, !f32);
+  moe_gate_up(x, ldx, w, eidx, R, top_k, I, K, MoeAct{FLYX_MOE_SITU, beta, lb}, fused, want_d, ld, &sc, paired, !f32);
   CK(cudaDeviceSynchronize());
   const auto want = fetch(want_d, size_t(M) * ld);
 
@@ -370,8 +371,8 @@ void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode, HybridRoun
     a.visit = b.visit;
     a.ids_out = b.ids;
     hybrid_publish(a, L.st);
-    moe_bank_gate_up(x, ldx, w, b.ids, R, top_k, I, K, beta, lb, fused, b.out, ld, &b.sc, L, !f32, nullptr,
-                     R > 1 ? BankRange{0, E} : BankRange{});
+    moe_bank_gate_up(x, ldx, w, b.ids, R, top_k, I, K, MoeAct{FLYX_MOE_SITU, beta, lb}, fused, b.out, ld, &b.sc, L,
+                     !f32, nullptr, R > 1 ? BankRange{0, E} : BankRange{});
     hybrid_wait(b.box, b.visit, wait_us, L.st);
     HybridFinish f;
     f.box = b.box;
@@ -765,7 +766,7 @@ void hybrid_whole_expert_case(int dtype, int R, bool late, HybridRoundShape shap
 
   // Baseline GPU-only whole expert.
   moe_stage_q8(x, K, K, R, sc, moe_q8_mins(gate.w), TL.st);
-  moe_gate_up(x, K, gate.w, eidx, R, top_k, I, K, beta, lb, true, act, I, &sc, paired, true);
+  moe_gate_up(x, K, gate.w, eidx, R, top_k, I, K, MoeAct{FLYX_MOE_SITU, beta, lb}, true, act, I, &sc, paired, true);
   moe_down(act, I, down.w, eidx, ew, R, top_k, H, I, want_out_d, H, false, &sc, paired);
   CK(cudaDeviceSynchronize());
   const auto want_slots = fetch(sc.down_buf, size_t(M) * H);
@@ -840,7 +841,8 @@ void hybrid_whole_expert_case(int dtype, int R, bool late, HybridRoundShape shap
 
   const BankRange every = R > 1 ? BankRange{0, E} : BankRange{};
   const int grouped =
-      moe_bank_gate_up(x, K, gate.w, ids_out, R, top_k, I, K, beta, lb, true, act, I, &sc, paired, true, nullptr, every);
+      moe_bank_gate_up(x, K, gate.w, ids_out, R, top_k, I, K, MoeAct{FLYX_MOE_SITU, beta, lb}, true, act, I, &sc,
+                       paired, true, nullptr, every);
   moe_bank_down(act, I, down.w, ids_out, ew, R, top_k, H, I, got_out_d, H, false, &sc, paired, nullptr, grouped,
                 {every, true});
   hybrid_wait(box, visit, late ? 10 : 500000, TL.st);
@@ -965,10 +967,11 @@ void hybrid_separate_round_case(int gate_dtype, int up_dtype, int R, bool fused,
   const Launch paired = paired_rounds(gate_dtype, &rounds);
   if (!f32) moe_stage_q8(x, K, K, R, sc, moe_q8_mins(gate.w) || moe_q8_mins(up_e.w), TL.st);
   if (can_fuse) {
-    moe_gate_up(x, K, gate.w, eidx, R, top_k, I, K, beta, lb, true, want_d, ld, &sc, paired, true, nullptr, &up_e.w);
+    moe_gate_up(x, K, gate.w, eidx, R, top_k, I, K, MoeAct{}, true, want_d, ld, &sc, paired, true, nullptr, nullptr,
+                &up_e.w);
   } else {
-    moe_gate_up(x, K, gate.w, eidx, R, top_k, I, K, 0.f, 0.f, false, want_d, ld, &sc, paired, !f32);
-    moe_gate_up(x, K, up_e.w, eidx, R, top_k, I, K, 0.f, 0.f, false, want_d + I, ld, &sc, paired, !f32);
+    moe_gate_up(x, K, gate.w, eidx, R, top_k, I, K, MoeAct{}, false, want_d, ld, &sc, paired, !f32);
+    moe_gate_up(x, K, up_e.w, eidx, R, top_k, I, K, MoeAct{}, false, want_d + I, ld, &sc, paired, !f32);
   }
   CK(cudaDeviceSynchronize());
   const auto want = fetch(want_d, size_t(M) * ld);
@@ -1038,12 +1041,12 @@ void hybrid_separate_round_case(int gate_dtype, int up_dtype, int R, bool fused,
 
   const BankRange every = R > 1 ? BankRange{0, E} : BankRange{};
   if (can_fuse) {
-    moe_bank_gate_up(x, K, gate.w, ids_out, R, top_k, I, K, beta, lb, true, got_d, ld, &sc, paired, true, nullptr,
-                     every, &up_e.w);
+    moe_bank_gate_up(x, K, gate.w, ids_out, R, top_k, I, K, MoeAct{}, true, got_d, ld, &sc, paired, true, nullptr,
+                     every, nullptr, &up_e.w);
   } else {
-    moe_bank_gate_up(x, K, gate.w, ids_out, R, top_k, I, K, 0.f, 0.f, false, got_d, ld, &sc, paired, !f32, nullptr,
+    moe_bank_gate_up(x, K, gate.w, ids_out, R, top_k, I, K, MoeAct{}, false, got_d, ld, &sc, paired, !f32, nullptr,
                      every);
-    moe_bank_gate_up(x, K, up_e.w, ids_out, R, top_k, I, K, 0.f, 0.f, false, got_d + I, ld, &sc, paired, !f32, nullptr,
+    moe_bank_gate_up(x, K, up_e.w, ids_out, R, top_k, I, K, MoeAct{}, false, got_d + I, ld, &sc, paired, !f32, nullptr,
                      every);
   }
   hybrid_wait(box, visit, late ? 10 : 500000, TL.st);
@@ -1180,7 +1183,8 @@ void hybrid_separate_whole_expert_case(int dtype, int R, bool late) {
 
   // Baseline GPU-only whole expert.
   moe_stage_q8(x, K, K, R, sc, moe_q8_mins(gate.w), TL.st);
-  moe_gate_up(x, K, gate.w, eidx, R, top_k, I, K, beta, lb, true, act, I, &sc, paired, true, nullptr, &up_e.w);
+  moe_gate_up(x, K, gate.w, eidx, R, top_k, I, K, MoeAct{}, true, act, I, &sc, paired, true, nullptr, nullptr,
+              &up_e.w);
   moe_down(act, I, down.w, eidx, ew, R, top_k, H, I, want_out_d, H, false, &sc, paired);
   CK(cudaDeviceSynchronize());
   const auto want_slots = fetch(sc.down_buf, size_t(M) * H);
@@ -1262,8 +1266,8 @@ void hybrid_separate_whole_expert_case(int dtype, int R, bool late) {
   hybrid_publish(pub, TL.st);
 
   const BankRange every = R > 1 ? BankRange{0, E} : BankRange{};
-  const int grouped = moe_bank_gate_up(x, K, gate.w, ids_out, R, top_k, I, K, beta, lb, true, act, I, &sc, paired,
-                                       true, nullptr, every, &up_e.w);
+  const int grouped = moe_bank_gate_up(x, K, gate.w, ids_out, R, top_k, I, K, MoeAct{}, true, act, I, &sc, paired,
+                                       true, nullptr, every, nullptr, &up_e.w);
   moe_bank_down(act, I, down.w, ids_out, ew, R, top_k, H, I, got_out_d, H, false, &sc, paired, nullptr, grouped,
                 {every, true});
   hybrid_wait(box, visit, late ? 10 : 500000, TL.st);
@@ -1429,7 +1433,7 @@ void hybrid_mode_switch_case(int dtype, int R) {
   paired.pass_rows = R;
 
   moe_stage_q8(x, K, K, R, sc, moe_q8_mins(gate.w), TL.st);
-  moe_gate_up(x, K, gate.w, eidx, R, top_k, I, K, beta, lb, true, act, I, &sc, paired, true);
+  moe_gate_up(x, K, gate.w, eidx, R, top_k, I, K, MoeAct{FLYX_MOE_SITU, beta, lb}, true, act, I, &sc, paired, true);
   moe_down(act, I, down.w, eidx, ew, R, top_k, H, I, want_out_d, H, false, &sc, paired);
   CK(cudaDeviceSynchronize());
   const auto want_out = fetch(want_out_d, size_t(R) * H);
@@ -1521,8 +1525,8 @@ void hybrid_mode_switch_case(int dtype, int R) {
     pub.ids_out = ids_out;
     hybrid_publish(pub, TL.st);
 
-    const int grouped = moe_bank_gate_up(x, K, gate.w, ids_out, R, top_k, I, K, beta, lb, true, act, I, &sc, paired,
-                                         true, nullptr, every);
+    const int grouped = moe_bank_gate_up(x, K, gate.w, ids_out, R, top_k, I, K, MoeAct{FLYX_MOE_SITU, beta, lb}, true,
+                                         act, I, &sc, paired, true, nullptr, every);
     if (!use_down) {
       hybrid_wait(box, visit, 500000, TL.st);
       const ExpertMat blocks = nvfp4_q8_view(gate.w);

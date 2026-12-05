@@ -425,7 +425,6 @@ void blocks_pack(int dtype, const uint8_t* file, size_t n, uint8_t* payload, uin
   for (size_t i = 0; i < n; ++i) {
     const uint8_t* b = file + i * size_t(l.bytes);
     uint8_t* p = payload + i * size_t(l.stride);
-    uint16_t* s = scales + i * size_t(l.scales);
     if (dtype == FLYX_DT_GGML_IQ4_XS) {  // the codes lane-major (FIQ4_XS)
       for (int G = 0; G < 8; ++G)
         for (int j = 0; j < 16; ++j) p[FIQ4_XS::lane_major(G, j)] = b[skip + 16 * G + j];
@@ -438,6 +437,8 @@ void blocks_pack(int dtype, const uint8_t* file, size_t n, uint8_t* payload, uin
       std::memcpy(p, b + skip, kept);
       std::memset(p + kept, 0, size_t(l.stride) - kept);  // IQ3_S, Q3_K: 108 bytes in 112
     }
+    if (!scales) continue;
+    uint16_t* s = scales + i * size_t(l.scales);
     if (head) {  // the block's head: its scales and their bits (kHeadInScales)
       std::memcpy(s, b + s0, 2 * size_t(l.scales));
       continue;
@@ -486,6 +487,10 @@ void blocks_unpack(int dtype, const uint8_t* payload, const uint16_t* scales, si
   }
 }
 
+void blocks_e8m0(const uint8_t* file, size_t n, uint8_t* e8) {
+  for (size_t i = 0; i < n; ++i) e8[i] = file[i * sizeof(block_mxfp4) + offsetof(block_mxfp4, e)];
+}
+
 void blocks_stage(const float* x, int ldx, int K, int rows, const Launch& L, bool q8) {
   check_input(x, ldx, K);
   stage<true>(x, ldx, K, rows, q8, L);
@@ -498,25 +503,39 @@ void blocks_stage_presplit(int K, int rows, const Launch& L, bool q8) {
   stage<false>(rows <= 16 ? sc.plane(0, rows, K, "a GEMM on block weights") : sc.abuf, K, K, rows, q8, L);
 }
 
-void gemm_blocks_staged(const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L) {
+void gemm_blocks_staged(const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L,
+                        const float* bias) {
   const BlockOps& ops = ops_of(W.dtype, "a GEMM");
   const int tuning = opts(L).tuning;
-  if (L.glu && (rows > 16 || !W.q8)) {  // gemm_blocks_round_glu_takes said so
-    std::fprintf(stderr, "flyx-cuda: a SwiGLU in a GEMM that is not a round's in 8 bits\n");
+  if (L.glu && (rows > 16 || !W.q8 || bias)) {  // gemm_blocks_round_glu_takes said so
+    std::fprintf(stderr, "flyx-cuda: a SwiGLU in a GEMM that is not a round's in 8 bits, or with a bias\n");
     std::abort();
   }
+  // Q8_0 passes from the table's q8_0_pass rows on gemm_q8_0_pass's tiles (the bias in its epilogue), whatever its
+  // blocks_q8 rules give such passes: Qwen3-8B Q8_0's time to the first token (prompts of 3,583 and 17,401 tokens,
+  // `flyx bench -n 1 --no-spec`, driver 620.70.06) against those rules' tiles on an A10 (sm_86) 44% and 38% shorter by
+  // the defaults' rules and 45% and 38% by the RTX 3090's table (tuning=rtx3090, the same GA102 chip), on an L40S
+  // (sm_89) 20% and 16% by its own table and 26% and 21% by the RTX 4090's (the same AD102), on an L4 7% and 7% by its
+  // own; the same bits (test_q8_0_pass). A pass without a bias goes to option q8_tma's kernel where it runs (K in whole
+  // windows, sm_120a): launch_q8 tries that kernel first, for these passes as for every other. A linear's bias keeps
+  // the pass kernel, which adds it in its epilogue: gpt-oss-20b's out projection (K 4096) on q8_tma and add_bias took
+  // its 4K-, 16K- and 64K-token prompts 4%, 3% and 2% longer (RTX PRO 6000).
+  if (rows > 16 && W.q8 && gemm_q8_0_pass_takes(tuning, W, K, rows) &&
+      (bias || !(opts(L).q8_tma && K % kWindow == 0 && gemm_q8_0_tma_supported())))
+    return gemm_q8_0_pass(W, K, y, ldy, rows, accumulate, L, -1, 0, bias);
   if (rows > 16 && W.q8)
     ops.q8(default_q8_config(tuning, W.dtype, W.rows, rows), W, K, y, ldy, rows, accumulate, L, -1, 0);
   else if (rows > 16) ops.rows(W, K, y, ldy, rows, accumulate, L);
   else if (W.q8) gemm_blocks_round_q8(W, K, y, ldy, rows, accumulate, L);
   else if (!ops.skinny(default_config(tuning, W.rows, rows), W, K, y, ldy, rows, accumulate, L)) unfit(W.rows, rows);
+  if (bias) add_bias(y, ldy, bias, rows, W.rows, L.st);
 }
 
 // The runs in launches: alone, or two or three neighbours in one where a round's launch takes them.  The fewest
 // launches; of those, the one whose narrowest launch is widest (a narrow run is the costly one alone: GDN qkv, z,
 // b|a as qkv alone, then z with b|a, rather than qkv with z, then b|a alone).
 void gemm_blocks_staged_runs(const BlockMat* W, int n, int K, float* y, int ldy, int rows, bool accumulate,
-                             const Launch& L) {
+                             const Launch& L, const float* bias) {
   struct Plan {
     int launches = 0, narrowest = 0, take = 1;  // the runs from i on; take: how many its first launch takes
   };
@@ -546,8 +565,10 @@ void gemm_blocks_staged_runs(const BlockMat* W, int n, int K, float* y, int ldy,
     go.push_back(g);
   }
   auto launch = [&](const Go& g, const Launch& on) {
-    if (g.take == 1) gemm_blocks_staged(W[g.i], K, y + g.n0, ldy, rows, accumulate, on);
-    else gemm_blocks_round_q8_stack(W + g.i, g.take, K, y + g.n0, ldy, rows, accumulate, on);
+    const float* b = bias ? bias + g.n0 : nullptr;
+    if (g.take == 1) return gemm_blocks_staged(W[g.i], K, y + g.n0, ldy, rows, accumulate, on, b);
+    gemm_blocks_round_q8_stack(W + g.i, g.take, K, y + g.n0, ldy, rows, accumulate, on);
+    if (b) add_bias(y + g.n0, ldy, b, rows, g.columns, on.st);
   };
   // A round's narrow launches beside its wide ones, on the side stream: alone after a wide launch (the split kernel
   // takes no stack) the GDN's b|a, 96 columns, added 9.3 us a layer to a 10-row round.

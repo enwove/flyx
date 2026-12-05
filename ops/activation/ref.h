@@ -2,6 +2,7 @@
 // Pointwise activations.
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 
 #include "flyx/backend_abi.h"
@@ -17,6 +18,15 @@ inline double situ(double gate, double up, double beta, double linear_beta) {
   const double act = beta * std::tanh(gate / beta) * sigmoid(gate);
   const double lin = linear_beta > 0.0 ? linear_beta * std::tanh(up / linear_beta) : up;
   return act * lin;
+}
+
+// gpt-oss's expert activation (flyx_moe_act FLYX_MOE_SWIGLU_OAI): g = min(gate, limit), u = clamp(up, -limit,
+// limit), (u + 1) * g * sigmoid(alpha * g).  A NaN gate or up stays NaN here (std::min and std::clamp, as HF's
+// torch.clamp); the CUDA kernels clamp with fminf and fmaxf, as llama.cpp's kernel does, so a NaN input gives a finite
+// value there (docs/design/numerics.md, moe_act_rows).  NaN inputs are outside the op tests.
+inline double swiglu_oai(double gate, double up, double alpha, double limit) {
+  const double g = std::min(gate, limit), u = std::clamp(up, -limit, limit);
+  return (u + 1.0) * g * sigmoid(alpha * g);
 }
 
 // Exact Gaussian Error Linear Unit (PyTorch nn.GELU(approximate='none')).

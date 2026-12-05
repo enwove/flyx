@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <climits>
+#include <cstdint>
 
 namespace flyx::cuda {
 
@@ -67,8 +68,8 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
     if (m->states.kv[size_t(a->kv)].fp8 && a->index_state < 0 && !kv_fp8_supported(m->opt.kernels, a->nh, a->nkv, a->hd))
       return no(m->opt.kernels.attention == kAttnPerHead
                     ? "the option attention=head reads binary16 K/V caches only (--kv 16)"
-                    : "an FP8 KV cache needs 1, 2 or 4 query heads per KV head, or 6 or 8 at head dim 128 or 256 "
-                      "(binary16 K/V: --kv 16)");
+                    : "an FP8 KV cache needs 1, 2 or 4 query heads per KV head, 6 at head dim 128 or 256, or 8 at "
+                      "head dim 64, 128 or 256 (binary16 K/V: --kv 16)");
   } else if (const auto* r = std::get_if<RelAttnBlock>(&blk)) {
     if (!attention_head_dim(r->hd) || r->nkv < 1 || r->nh % r->nkv || r->d_rel < 1 || r->conv < 2 || r->conv > 64)
       return no("rel_attn dimensions outside what the CUDA kernels take (head dim 32, 64, 128 or 256, conv 2..64)");
@@ -144,15 +145,26 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
 }
 
 // The kernels' hard limits on a model description, before the load allocates anything (supported() checks the bound
-// blocks again): MoE routing (moe_route), the AttnRes bank's depth (row_needs: max_bank, which attn_res_mix and
-// shortconv_res_mix_norm read with the current state), the ShortConvs' taps.  Counts in 64 bits: a description's
-// int32 fields can multiply past an int.
+// blocks again): MoE routing (moe_route), the MXFP4 expert passes' 32-bit offsets (MXFP8, bf16 and 8-bit inputs), the
+// AttnRes bank's depth (row_needs: max_bank, which attn_res_mix and shortconv_res_mix_norm read with the current
+// state), the ShortConvs' taps.  Counts in 64 bits: a description's int32 fields can multiply past an int.
 bool kernel_limits(const flyx_model_desc& d, std::string* why) {
   auto no = [&](const std::string& w) { return *why = w, false; };
   if (d.n_blocks < 0 || (d.n_blocks > 0 && !d.blocks)) return no("a model description without its blocks");
   int64_t tap_stride = 0;
   long long pass0_pushes = 0;
   bool rel_attn = false;
+  int max_top_k = 0;  // a pass's MoE scratch holds this many pairs a row, for every MoE block (MoeScratch::max_top_k)
+  // Every MoE block's down experts MXFP4: RowNeeds::moe_mxfp4 of the description (the bound model's also needs them
+  // kept packed), the models whose prefill passes moe_mxfp4_q8_pass may take (MoeScratch::mxfp4_passes).  Another
+  // model's MXFP4 experts with 8-bit inputs take the GGML blocks kernels, of 64-bit offsets.
+  bool mxfp4_downs = true;
+  for (int i = 0; i < d.n_blocks; ++i)
+    if (const flyx_block& b = d.blocks[i]; b.kind == FLYX_BLOCK_MOE) {
+      max_top_k = std::max(max_top_k, b.moe.top_k);
+      const flyx_tensor_view* t = b.moe.down >= 0 && b.moe.down < d.n_weights ? d.weights[b.moe.down].t : nullptr;
+      mxfp4_downs = mxfp4_downs && t && t->dtype == FLYX_DT_GGML_MXFP4 && t->ndim == 3;
+    }
   for (int i = 0; i < d.n_blocks; ++i) {
     const flyx_block& b = d.blocks[i];
     if (b.kind == FLYX_BLOCK_DFLASH2 || b.kind == FLYX_BLOCK_DSPINE || b.kind == FLYX_BLOCK_DSPARK ||
@@ -176,6 +188,40 @@ bool kernel_limits(const flyx_model_desc& d, std::string* why) {
       if (e.post_conv >= 0 && (e.conv < 2 || e.conv > 64))
         return no("MoE block " + std::to_string(i) + ": ShortConv of " + std::to_string(e.conv) +
                   " taps, where the CUDA kernels take 2..64");
+      // MXFP4 experts with MXFP8 inputs: the pass kernels' 32-bit offsets (moe_mxfp4_mxfp8_pass) into the experts'
+      // codes (gate|up's E x 2 I rows of H / 2 bytes, as many as down's) and into the rows a prefill pass stages for
+      // them (gate|up's of H bytes, top_k as many of I for down)
+      bool mxfp8 = false;
+      for (int w : {e.gate_up, e.gate, e.up, e.down})
+        mxfp8 = mxfp8 || (w >= 0 && w < d.n_weights && (d.weights[w].activations == FLYX_ACT_MXFP8 ||
+                                                        d.weights[w].activations == FLYX_ACT_MXFP8_Q8));
+      const int64_t plane = int64_t(e.inter) * e.hidden;  // n_experts: at most kMoeRouteMaxExperts (above)
+      const int64_t codes = plane > INT64_MAX / kMoeRouteMaxExperts ? INT64_MAX : plane * e.n_experts;
+      const int64_t staged = int64_t(kMaxPrefillRows) * std::max<int64_t>(e.hidden, int64_t(e.top_k) * e.inter);
+      if (mxfp8 && std::max(codes, staged) > int64_t(UINT32_MAX))
+        return no("MoE block " + std::to_string(i) + ": MXFP8 inputs on experts of " + std::to_string(codes) +
+                  " bytes of codes, " + std::to_string(staged) + " of a prefill pass's staged rows: past the kernels' "
+                  "32-bit offsets");
+      // MXFP4 experts with bf16 inputs, and with 8-bit ones in a model of MXFP4 down experts alone (mxfp4_downs): the
+      // pass kernels' 32-bit offsets (moe_mxfp4_bf16_pass, moe_mxfp4_q8_pass: moe_mxfp4_pass_offsets_fit) into the
+      // experts' units of 32 values (gate|up's E x 2 I rows of H values, down's E x H of I) and into the rows a prefill
+      // pass stages for them (at most kMaxPrefillRows rows of as many pairs as the model's largest top_k, H values each
+      // for gate|up, I for down)
+      for (int w : {e.gate_up, e.gate, e.up, e.down}) {
+        if (w < 0 || w >= d.n_weights) continue;
+        const flyx_weight& wt = d.weights[w];
+        if (!wt.t || wt.t->dtype != FLYX_DT_GGML_MXFP4 || wt.t->ndim != 3 ||
+            (wt.activations != FLYX_ACT_BF16 && (wt.activations != FLYX_ACT_Q8 || !mxfp4_downs)))
+          continue;
+        const bool down = w == e.down;
+        const int64_t N = down ? int64_t(e.hidden) : 2 * int64_t(e.inter), K = down ? e.inter : e.hidden;
+        if (!moe_mxfp4_pass_offsets_fit(e.n_experts, N, K, kMaxPrefillRows, max_top_k))
+          return no("MoE block " + std::to_string(i) + ": " + (wt.activations == FLYX_ACT_BF16 ? "bf16" : "8-bit") +
+                    " inputs on MXFP4 experts (" + (down ? "down" : "gate|up") + ": " + std::to_string(e.n_experts) +
+                    " x " + std::to_string(N) + " rows of " + std::to_string(K) + " values; a prefill pass's " +
+                    std::to_string(kMaxPrefillRows) + " rows of " + std::to_string(max_top_k) +
+                    " pairs): past the pass kernels' 32-bit offsets");
+      }
     } else if (b.kind == FLYX_BLOCK_HC) {
       const flyx_hc_block& hc = b.hc;
       if (hc.rank <= 0 || hc.rank % 8 || hc.hidden <= 0 || hc.hidden % 8)
@@ -472,6 +518,14 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
     cur.next_attn = (next_is_run && std::holds_alternative<RelAttnBlock>(*ps.p->block[i + 1]))
                         ? &std::get<RelAttnBlock>(*ps.p->block[i + 1])
                         : nullptr;
+    // The attention whose norm this node's producers may compute (moe_down's NextNorm): a resident one alone, as a
+    // streamed attention's weights are its own node's lease (LayerRing::archive), whatever of them the ring takes.
+    const bool next_streamed =
+        next_is_run && s->m->offload && s->m->offload->wraps_node(size_t(ps.p->nodes[i + 1].block));
+    cur.next_fused_attn = (next_is_run && !next_streamed && ps.p->impl[i + 1] != &kGeneric &&
+                           std::holds_alternative<AttnBlock>(*ps.p->block[i + 1]))
+                              ? &std::get<AttnBlock>(*ps.p->block[i + 1])
+                              : nullptr;
     if (s->m->offload && nd.kind == FLYX_NODE_RUN && s->m->offload->wraps_node(size_t(nd.block))) {
       if (cur.split) {
         cur.split->begin_layer(cur, nd.block);

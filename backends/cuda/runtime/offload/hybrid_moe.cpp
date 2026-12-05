@@ -46,12 +46,12 @@ void streamed_prefill(ColdWorkspace& ws, const Pass& ps, const MoeBlock& f, cons
                       accumulate, &sc, L, nullptr, 0, {bank, true});
       } else if (f.separate_gate_up) {
         float* gu = b.moe_gu + size_t(base) * K * 2 * I + (proj == Proj::up ? I : 0);
-        moe_bank_gate_up(b.h + size_t(base) * H, H, mat, ids, rows, K, I, H, 0.f, 0.f, false, gu, 2 * I, &sc, L, false,
+        moe_bank_gate_up(b.h + size_t(base) * H, H, mat, ids, rows, K, I, H, f.act, false, gu, 2 * I, &sc, L, false,
                          nullptr, bank);
       } else {
         float* gu = b.moe_gu + size_t(base) * K * 2 * I;
-        moe_bank_gate_up(b.h + size_t(base) * H, H, mat, ids, rows, K, I, H, f.situ_beta, f.situ_linear_beta, fused,
-                         fused ? act : gu, fused ? I : 2 * I, &sc, L, false, nullptr, bank);
+        moe_bank_gate_up(b.h + size_t(base) * H, H, mat, ids, rows, K, I, H, f.act, fused, fused ? act : gu,
+                         fused ? I : 2 * I, &sc, L, false, nullptr, bank);
       }
       base += rows;
     }
@@ -129,7 +129,7 @@ void streamed_prefill(ColdWorkspace& ws, const Pass& ps, const MoeBlock& f, cons
     }
     staged = MoeStaged::none;  // down reads the activations, not the normed rows (as begin_down below)
     if (!stacked_fused)
-      situ_rows(b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, b.moe_act, I, ps.rows * K, L.st, exact_situ);
+      moe_act_rows(b.moe_gu, 2 * I, I, f.act, b.moe_idx, b.moe_act, I, ps.rows * K, L.st, exact_situ);
     if (f.down.n_experts) launch(Proj::down, f.down, 0);
     held(Proj::down, 1);
     moe_sum_slots(scratch.down_buf, b.moe_w, ps.rows, K, H, out, accumulate, L.st, opts(L).moe_q8_fast,
@@ -161,7 +161,7 @@ void streamed_prefill(ColdWorkspace& ws, const Pass& ps, const MoeBlock& f, cons
     started_down = true;
     staged = MoeStaged::none;  // down reads the activations, not the normed rows
     if (!stacked_fused)
-      situ_rows(b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, b.moe_act, I, ps.rows * K, L.st, exact_situ);
+      moe_act_rows(b.moe_gu, 2 * I, I, f.act, b.moe_idx, b.moe_act, I, ps.rows * K, L.st, exact_situ);
     if (f.down.n_experts) launch(Proj::down, f.down, 0);
   };
   for (size_t i = 0; i < jobs.size(); ++i) {
@@ -272,12 +272,14 @@ void cold_rows(ColdWorkspace& ws, const MoeBlock& f, int rows, bool vec, bool ro
     else
       f.cold_down->prepare(x, vec);
   };
+  // SiTU or SwiGLU, the only activations the CPU path takes (cpu_computes_experts)
+  const float beta = moe_situ_beta(f.act), linear_beta = moe_situ_linear_beta(f.act);
   if (ws.cold_pool) {
-    cold_visit(*ws.cold_pool, {f.cold_gu.get(), f.cold_down.get(), group, f.situ_beta, f.situ_linear_beta, ws.input,
+    cold_visit(*ws.cold_pool, {f.cold_gu.get(), f.cold_down.get(), group, beta, linear_beta, ws.input,
                                ws.gu_q8.data(), ws.act.data(), ws.down_q8.data(), ws.cpu_slots, prepare_down,
                                f.cold_up.get(), up_values, up_q8});
   } else {
-    f.cold_gu->project(ws.pool, group, true, f.situ_beta, f.situ_linear_beta, ws.input, ws.gu_q8.data(), ws.act.data(),
+    f.cold_gu->project(ws.pool, group, true, beta, linear_beta, ws.input, ws.gu_q8.data(), ws.act.data(),
                        f.cold_up.get(), up_values, up_q8);
     for (int slot : ws.cold) prepare_down(slot);
     f.cold_down->project(ws.pool, group, false, 0.f, 0.f, ws.act.data(), ws.down_q8.data(), ws.cpu_slots);
@@ -455,25 +457,27 @@ void hybrid_experts(const Pass& ps, const MoeBlock& f, const MoeScratch* sc, flo
           const bool sep_fuse = sep_q8 && same_q8_fmt && f.gate_up.N == I && f.up.N == I && rows <= FLYX_MAX_ROWS;
           const bool exact_situ = moe_situ_exact(L, ps.rows, f.gate_up);
           if (sep_fuse) {
-            moe_gate_up(input, H, f.gate_up, ws.resident_ids, rows, K, I, H, f.situ_beta, f.situ_linear_beta, true,
-                        b.moe_act, I, sc, L, false, nullptr, &f.up);
+            moe_gate_up(input, H, f.gate_up, ws.resident_ids, rows, K, I, H, f.act, true, b.moe_act, I, sc, L, false,
+                        nullptr, nullptr, &f.up);
           } else if (sep_q8) {
             const bool need_mins = moe_q8_mins(f.gate_up) || moe_q8_mins(f.up);
             moe_stage_q8(input, H, H, rows, *sc, need_mins, L.st);
-            moe_gate_up(input, H, f.gate_up, ws.resident_ids, rows, K, I, H, 0, 0, false, b.moe_gu, 2 * I, sc, L, true);
-            moe_gate_up(input, H, f.up, ws.resident_ids, rows, K, I, H, 0, 0, false, b.moe_gu + I, 2 * I, sc, L, true);
-            situ_rows(b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, b.moe_act, I, rows * K, L.st, exact_situ);
+            moe_gate_up(input, H, f.gate_up, ws.resident_ids, rows, K, I, H, f.act, false, b.moe_gu, 2 * I, sc, L,
+                        true);
+            moe_gate_up(input, H, f.up, ws.resident_ids, rows, K, I, H, f.act, false, b.moe_gu + I, 2 * I, sc, L,
+                        true);
+            moe_act_rows(b.moe_gu, 2 * I, I, f.act, ws.resident_ids, b.moe_act, I, rows * K, L.st, exact_situ);
           } else {
-            moe_gate_up(input, H, f.gate_up, ws.resident_ids, rows, K, I, H, 0, 0, false, b.moe_gu, 2 * I, sc, L);
-            moe_gate_up(input, H, f.up, ws.resident_ids, rows, K, I, H, 0, 0, false, b.moe_gu + I, 2 * I, sc, L);
-            situ_rows(b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, b.moe_act, I, rows * K, L.st, exact_situ);
+            moe_gate_up(input, H, f.gate_up, ws.resident_ids, rows, K, I, H, f.act, false, b.moe_gu, 2 * I, sc, L);
+            moe_gate_up(input, H, f.up, ws.resident_ids, rows, K, I, H, f.act, false, b.moe_gu + I, 2 * I, sc, L);
+            moe_act_rows(b.moe_gu, 2 * I, I, f.act, ws.resident_ids, b.moe_act, I, rows * K, L.st, exact_situ);
           }
         } else {
-          moe_gate_up(input, H, f.gate_up, ws.resident_ids, rows, K, I, H, f.situ_beta, f.situ_linear_beta, fused,
-                      fused ? b.moe_act : b.moe_gu, fused ? I : 2 * I, sc, L);
+          moe_gate_up(input, H, f.gate_up, ws.resident_ids, rows, K, I, H, f.act, fused, fused ? b.moe_act : b.moe_gu,
+                      fused ? I : 2 * I, sc, L);
           if (!fused)
-            situ_rows(b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, b.moe_act, I, rows * K, L.st,
-                      moe_situ_exact(L, ps.rows, f.gate_up));
+            moe_act_rows(b.moe_gu, 2 * I, I, f.act, ws.resident_ids, b.moe_act, I, rows * K, L.st,
+                         moe_situ_exact(L, ps.rows, f.gate_up));
         }
         // One down projection per pair. The scratch holds chunk_rows * max_top_k pairs and all their input rows.
         MoeScratch pairs{};

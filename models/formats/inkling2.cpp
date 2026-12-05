@@ -331,7 +331,9 @@ std::string inkling2_reply_grammar(const std::vector<ojson>& tools, const ReplyR
       if (!fn || holds_reply_marker(fname) || (rules.tools == ReplyRules::kForced && fname != rules.forced)) continue;
       call_tags.push_back(call_section(*fn));
     }
-    if (call_tags.empty()) return "";
+    // No tool a reply could call: a call required or forced has nothing to hold the reply to; under tool_choice auto
+    // the reply is held as without tools (a JSON answer where one is asked, text sections alone with thinking off).
+    if (call_tags.empty()) return rules.tools == ReplyRules::kAuto ? inkling2_reply_grammar({}, rules) : "";
     if (rules.tools == ReplyRules::kForced) {
       answer = call_tags[0];
     } else if (rules.json) {

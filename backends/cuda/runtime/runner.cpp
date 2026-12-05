@@ -1369,20 +1369,25 @@ int encode_vision(flyx_plan* p, const flyx_vision_input* in, float* out_embeds, 
     vopt_no_a4.prefill_fp4 = false;
     KernelOptions vopt_a4 = m->opt.kernels;
     vopt_a4.prefill_fp4 = true;
+    // the linear, then its bias (b: vl.N values, or none) onto the output as add_bias adds it (gemm: in a Q8_0 pass,
+    // in its epilogue)
     auto run_vlin = [&](const VisionLin& vl, const float* inp, int ldi, float* outp, int ldo, int rows,
-                        bool accumulate) {
+                        bool accumulate, const VisionVec& b) {
+      if (b.present() && b.count != size_t(vl.N))
+        throw std::runtime_error("encode_vision: a linear's bias is not as wide as its outputs");
+      const float* bias = dev_vec(b);
       const int ke = vl.eff_k();
       Launch Lv = L;
       Lv.opt = vl.a4 ? &vopt_a4 : &vopt_no_a4;
       if (!vl.offloaded()) {
-        gemm(inp, ldi, vl.w, vl.N, ke, outp, ldo, rows, accumulate, Lv);
+        gemm(inp, ldi, vl.w, vl.N, ke, outp, ldo, rows, accumulate, Lv, bias);
         return;
       }
       const int slot = n_slots == 2 ? int(h_idx & 1) : 0;
       if (n_slots == 1 && h_idx > 0) kick_dma(h_idx);
       CK(cudaStreamWaitEvent(sg.st, copy_done[slot].ev, 0));
       if (n_slots == 2 && h_idx + 1 < host_lins.size()) kick_dma(h_idx + 1);
-      gemm(inp, ldi, staged[slot], vl.N, ke, outp, ldo, rows, accumulate, Lv);
+      gemm(inp, ldi, staged[slot], vl.N, ke, outp, ldo, rows, accumulate, Lv, bias);
       CK(cudaEventRecord(comp_done[slot].ev, sg.st));
       ++h_idx;
     };
@@ -1444,8 +1449,7 @@ int encode_vision(flyx_plan* p, const flyx_vision_input* in, float* out_embeds, 
         const int ld_o = std::max(pw, va->w_o.eff_k());
         run_vnorm(va->norm, x, va->hidden, h, ld_h, cur_rows, va->hidden);
         if (ld_h > va->hidden) vision_zero_tail(h, cur_rows, va->hidden, ld_h, sg.st);
-        run_vlin(va->w_qkv, h, ld_h, b1, 3 * pw, cur_rows, false);
-        if (va->qkv_b.present()) add_bias(b1, 3 * pw, dev_vec(va->qkv_b), cur_rows, 3 * pw, sg.st);
+        run_vlin(va->w_qkv, h, ld_h, b1, 3 * pw, cur_rows, false, va->qkv_b);
         auto head_norm = [&](const VNorm& qkn, int off_cols) {
           if (!qkn.present()) return;
           CK(cudaMemcpy2DAsync(b2, size_t(pw) * sizeof(float), b1 + off_cols, size_t(3 * pw) * sizeof(float),
@@ -1463,36 +1467,30 @@ int encode_vision(flyx_plan* p, const flyx_vision_input* in, float* out_embeds, 
                          1.f / std::sqrt(float(va->hd)), b2, ld_o, sg.st);
         if (ld_o > pw) vision_zero_tail(b2, cur_rows, pw, ld_o, sg.st);
         if (va->layer_scale.present()) {
-          run_vlin(va->w_o, b2, ld_o, h, va->hidden, cur_rows, false);
-          if (va->o_b.present()) add_bias(h, va->hidden, dev_vec(va->o_b), cur_rows, va->hidden, sg.st);
+          run_vlin(va->w_o, b2, ld_o, h, va->hidden, cur_rows, false, va->o_b);
           vision_residual_add(x, h, dev_vec(va->layer_scale), cur_rows, va->hidden, sg.st);
         } else {
-          run_vlin(va->w_o, b2, ld_o, x, va->hidden, cur_rows, true);
-          if (va->o_b.present()) add_bias(x, va->hidden, dev_vec(va->o_b), cur_rows, va->hidden, sg.st);
+          run_vlin(va->w_o, b2, ld_o, x, va->hidden, cur_rows, true, va->o_b);
         }
       } else if (const auto* vf = std::get_if<VitMlpBlock>(blk)) {
         const int ld_h = std::max({vf->hidden, vf->w_fc1.eff_k(), vf->gated ? vf->w_gate.eff_k() : 0});
         const int ld_i = std::max(vf->inter, vf->w_fc2.eff_k());
         run_vnorm(vf->norm, x, vf->hidden, h, ld_h, cur_rows, vf->hidden);
         if (ld_h > vf->hidden) vision_zero_tail(h, cur_rows, vf->hidden, ld_h, sg.st);
-        run_vlin(vf->w_fc1, h, ld_h, b1, ld_i, cur_rows, false);
-        if (vf->fc1_b.present()) add_bias(b1, ld_i, dev_vec(vf->fc1_b), cur_rows, vf->inter, sg.st);
+        run_vlin(vf->w_fc1, h, ld_h, b1, ld_i, cur_rows, false, vf->fc1_b);
         if (ld_i > vf->inter) vision_zero_tail(b1, cur_rows, vf->inter, ld_i, sg.st);
         if (vf->gated) {
-          run_vlin(vf->w_gate, h, ld_h, b2, ld_i, cur_rows, false);
-          if (vf->gate_b.present()) add_bias(b2, ld_i, dev_vec(vf->gate_b), cur_rows, vf->inter, sg.st);
+          run_vlin(vf->w_gate, h, ld_h, b2, ld_i, cur_rows, false, vf->gate_b);
           if (ld_i > vf->inter) vision_zero_tail(b2, cur_rows, vf->inter, ld_i, sg.st);
           vact_gated(b2, b1, b1, size_t(cur_rows) * size_t(ld_i), vf->act, sg.st);
         } else {
           vact_apply(b1, size_t(cur_rows) * size_t(ld_i), vf->act, sg.st);
         }
         if (vf->layer_scale.present()) {
-          run_vlin(vf->w_fc2, b1, ld_i, h, vf->hidden, cur_rows, false);
-          if (vf->fc2_b.present()) add_bias(h, vf->hidden, dev_vec(vf->fc2_b), cur_rows, vf->hidden, sg.st);
+          run_vlin(vf->w_fc2, b1, ld_i, h, vf->hidden, cur_rows, false, vf->fc2_b);
           vision_residual_add(x, h, dev_vec(vf->layer_scale), cur_rows, vf->hidden, sg.st);
         } else {
-          run_vlin(vf->w_fc2, b1, ld_i, x, vf->hidden, cur_rows, true);
-          if (vf->fc2_b.present()) add_bias(x, vf->hidden, dev_vec(vf->fc2_b), cur_rows, vf->hidden, sg.st);
+          run_vlin(vf->w_fc2, b1, ld_i, x, vf->hidden, cur_rows, true, vf->fc2_b);
         }
       } else if (const auto* vm = std::get_if<VisionMergeBlock>(blk)) {
         const int ms = std::max(1, vm->merge_size), grp = ms * ms;
@@ -1539,20 +1537,16 @@ int encode_vision(flyx_plan* p, const flyx_vision_input* in, float* out_embeds, 
         }
         if (has_fc1 && has_fc2) {
           const int ld_m2 = std::max(vm->merge_hidden, vm->w_fc2.eff_k());
-          run_vlin(vm->w_fc1, merged_ptr, ld_m1, b1, ld_m2, out_r, false);
-          if (vm->fc1_b.present()) add_bias(b1, ld_m2, dev_vec(vm->fc1_b), out_r, vm->merge_hidden, sg.st);
+          run_vlin(vm->w_fc1, merged_ptr, ld_m1, b1, ld_m2, out_r, false, vm->fc1_b);
           if (ld_m2 > vm->merge_hidden) vision_zero_tail(b1, out_r, vm->merge_hidden, ld_m2, sg.st);
           vact_apply(b1, size_t(out_r) * size_t(ld_m2), vm->act, sg.st);
-          run_vlin(vm->w_fc2, b1, ld_m2, x, vm->out_hidden, out_r, false);
-          if (vm->fc2_b.present()) add_bias(x, vm->out_hidden, dev_vec(vm->fc2_b), out_r, vm->out_hidden, sg.st);
+          run_vlin(vm->w_fc2, b1, ld_m2, x, vm->out_hidden, out_r, false, vm->fc2_b);
         } else if (has_fc2) {
-          run_vlin(vm->w_fc2, merged_ptr, ld_m1, b1, vm->out_hidden, out_r, false);
-          if (vm->fc2_b.present()) add_bias(b1, vm->out_hidden, dev_vec(vm->fc2_b), out_r, vm->out_hidden, sg.st);
+          run_vlin(vm->w_fc2, merged_ptr, ld_m1, b1, vm->out_hidden, out_r, false, vm->fc2_b);
           CK(cudaMemcpyAsync(x, b1, size_t(out_r) * size_t(vm->out_hidden) * sizeof(float), cudaMemcpyDeviceToDevice,
                              sg.st));
         } else if (has_fc1) {
-          run_vlin(vm->w_fc1, merged_ptr, ld_m1, b1, vm->out_hidden, out_r, false);
-          if (vm->fc1_b.present()) add_bias(b1, vm->out_hidden, dev_vec(vm->fc1_b), out_r, vm->out_hidden, sg.st);
+          run_vlin(vm->w_fc1, merged_ptr, ld_m1, b1, vm->out_hidden, out_r, false, vm->fc1_b);
           CK(cudaMemcpyAsync(x, b1, size_t(out_r) * size_t(vm->out_hidden) * sizeof(float), cudaMemcpyDeviceToDevice,
                              sg.st));
         } else if (merged_ptr != x) {
@@ -2377,9 +2371,9 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
   };
   // Offloaded models submit on each sequence's stream so every round uses its host or copy dependencies, and
   // run_batch's row-by-row blocks have no QSA indexer (nor its cache of a K/V in host memory), MoE or PLE: such
-  // models' rounds run one after the other.
+  // models' rounds run one after the other, as do those of a block batch_takes refuses.
   if (!m->batch || m->need.max_bank > 0 || m->need.hc_streams > 0 || m->dspark_block >= 0 || m->need.index_proj > 0 ||
-      m->need.index_group || m->need.moe_experts > 0 || m->need.ple_embed > 0)
+      m->need.index_group || m->need.moe_experts > 0 || m->need.ple_embed > 0 || !batch_takes(plans[0]))
     return launch_serial_batch(
         n, validate, [&](int i) { return submit_round(plans[i], seqs[i], gens[i], false); },
         [&](int i) { seqs[i]->failed_launch = g_error; });

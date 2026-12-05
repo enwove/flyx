@@ -785,17 +785,19 @@ void tree_round_before_strata(const std::string& model, const std::string& backe
   flyx_seq_layout seven = e->kv_layout();
   seven.method_arg = 7;
   check(e->api()->seq_size(e->bmodel(), &seven, &size) != 0, "auto with a copy of 7 bits: refused, switch or not");
-  // What to expect apart from the backend's own say (strata_supported, which auto and an explicit strata both read):
-  // of the models this runs on, only the tiny Llama's attention (MiniCPM5-1B's: 8 query heads a KV head of 128) has
-  // no strata kernels.
+  // What to expect apart from the backend's own say (strata_supported and the copy's sinks, which auto and an explicit
+  // strata both read): of the models this runs on, the tiny Llama's attention (MiniCPM5-1B's: 8 query heads a KV head
+  // of 128) has no strata kernels, and the tiny gpt-oss's has sinks, which the copy's kernels do not take.
   bool kernels = true;
   const flyx_model_desc& d = e->model().desc();
   for (int i = 0; i < d.n_blocks; ++i)
     if (const flyx_block& b = d.blocks[i];
-        b.kind == FLYX_BLOCK_ATTN && b.attn.head_dim == 128 && b.attn.n_heads == 8 * b.attn.n_kv)
+        b.kind == FLYX_BLOCK_ATTN &&
+        ((b.attn.head_dim == 128 && b.attn.n_heads == 8 * b.attn.n_kv) || b.attn.sinks >= 0))
       kernels = false;
   check(no_switch != kernels, kernels ? "a model strata has kernels for: auto switches"
-                                     : "the tiny Llama (no strata kernels): auto takes no switch");
+                                     : "a model strata has no kernels for (the tiny Llama's heads, gpt-oss's sinks): "
+                                       "auto takes no switch");
   EngineOptions strata = o;
   strata.kv_method = "strata";
   std::string why;
@@ -3748,19 +3750,21 @@ void repeated_prompt_replay(Engine* plain, Engine* spec, const std::vector<int32
           "prompt-end replay: changed presence/frequency penalties (" +
               first_difference(rpen.tokens, want_pen.tokens) + ")");
 
-    // Thinking-budget forced first-token mask (guarantees first token differs from greedy).
+    // A thinking budget (at least 1 token, which leaves the replayed first token to the model): its close forced at
+    // the second token, a token the greedy reply has at neither of the two.
     const int vocab = plain->model().desc().vocab;
-    const int32_t forced_tok = (want_greedy.tokens[0] + 1) % vocab;
+    int32_t forced_tok = (want_greedy.tokens[1] + 1) % vocab;
+    if (forced_tok == want_greedy.tokens[0]) forced_tok = (forced_tok + 1) % vocab;
     GenerateRequest rq_think = make_req(p, kOut, greedy);
-    rq_think.thinking_budget = 0;
+    rq_think.thinking_budget = 1;
     rq_think.thinking_inside = true;
     rq_think.thinking_close = {forced_tok};
     const Out want_think = fresh(plain, rq_think);
     const Out got_think = run_req(s, rq_think, &passes);
-    check(got_think.usage.reused_tokens == n && passes == std::vector<int>{n} && !got_think.tokens.empty() &&
-              got_think.tokens[0] == forced_tok && got_think.tokens[0] != want_greedy.tokens[0] &&
-              got_think.tokens == want_think.tokens,
-          "prompt-end replay: forced first-token thinking mask (" +
+    check(got_think.usage.reused_tokens == n && passes == std::vector<int>{n} && got_think.tokens.size() > 1 &&
+              got_think.tokens[0] == want_greedy.tokens[0] && got_think.tokens[1] == forced_tok &&
+              got_think.tokens[1] != want_greedy.tokens[1] && got_think.tokens == want_think.tokens,
+          "prompt-end replay: a thinking budget's close forced after the replayed first token (" +
               first_difference(got_think.tokens, want_think.tokens) + ")");
 
     // Grammar mask that rejects the greedy first token and accepts an alternate ASCII token.
@@ -4056,7 +4060,9 @@ int plain_only(const json& g, const std::string& model, const std::string& backe
     drafting.push_back(make(model, backend, true, "none", false, "", true, 512, -1));
     // On the GPU, DV's weights once each and as its kernels read them: the canvas's norms float, its adapters, MASK
     // embedding and residual context bf16 as stored, the selector's matrices float32 (alpha a number on the host),
-    // and, made when its rounds are lowered, its token tables A E and B E, [vocab][rank] float32 each.
+    // and, made when its rounds are lowered, its token tables A E and B E, [vocab][rank] float32 each.  The load's
+    // estimate leaves out the copies trim() gives back (memory()'s trimmable: the head's W12 and certified copies,
+    // made after the weights in what room is left), which memory()'s weights hold too.
     flyx_memory_info with{}, without{};
     const Engine &a = *drafting[0], &b = *drafting[1];
     if (dv_file && a.api()->memory && a.api()->estimate_load && a.api()->memory(a.bmodel(), &with) == 0 &&
@@ -4081,28 +4087,40 @@ int plain_only(const json& g, const std::string& model, const std::string& backe
                              a.api()->estimate_load(&a.model().desc(), &opts, di.mem_free, di.mem_total, &est_with) == 0 &&
                              b.api()->estimate_load(&b.model().desc(), &opts, di.mem_free, di.mem_total, &est_without) == 0;
       const uint64_t expected_with = runs ? est_with.weights_bytes : est_with.weights_bytes - dv_tables;
-      check(estimated && est_with.draft_weights_bytes == want + dv_tables && with.weights == expected_with &&
-                without.weights == est_without.weights_bytes && with.weights >= without.weights,
-            "DV's weights on the device: " + std::to_string(with.weights) + " bytes (expected " +
-                std::to_string(expected_with) + ", plain " + std::to_string(without.weights) + ", draft " +
-                std::to_string(est_with.draft_weights_bytes) + " vs " + std::to_string(want + dv_tables) + ")");
+      const uint64_t held_with = with.weights - with.trimmable, held_without = without.weights - without.trimmable;
+      check(estimated && est_with.draft_weights_bytes == want + dv_tables && held_with == expected_with &&
+                held_without == est_without.weights_bytes && held_with >= held_without,
+            "DV's weights on the device: " + std::to_string(held_with) + " bytes past " +
+                std::to_string(with.trimmable) + " trim() gives back (expected " + std::to_string(expected_with) +
+                ", plain " + std::to_string(held_without) + " expected " + std::to_string(est_without.weights_bytes) +
+                ", draft " + std::to_string(est_with.draft_weights_bytes) + " vs " + std::to_string(want + dv_tables) +
+                ")");
     }
   }
   int k = 0;
   std::string err;
-  {  // The K/V cache the caller does not choose: binary16 on a Llama (FP8 moves its next tokens visibly) and where the
-     // device has room for it (Engine::roomy_for_kv16), else FP8
+  {  // The K/V cache the caller does not choose: binary16 on a Llama (FP8 moves its next tokens visibly), on a gpt-oss
+     // (models/gpt_oss: until a real model's measures say FP8 costs nothing) and where the device has room for it
+     // (Engine::roomy: 32 GB left after the weights), else FP8
     EngineOptions o;
     o.backend = backend;
     o.max_ctx = 512;
     o.speculative = false;
     Engine e;
     check(e.load(model, o, &err), "default K/V cache: load: " + err);
-    const bool llama = e.model_file().arch() == "llama", roomy = e.roomy();
-    check(e.options().kv == (llama || roomy ? FLYX_KV_16 : FLYX_KV_FP8),
+    const std::string arch = e.model_file().arch();
+    const bool llama = arch == "llama", oss = arch == "gpt-oss", roomy = e.roomy();
+    check(e.options().kv == (llama || oss || roomy ? FLYX_KV_16 : FLYX_KV_FP8),
           std::string("default K/V cache: ") +
-              (llama ? "binary16 on a Llama" : roomy ? "binary16 with room" : "FP8 on a Qwen3"));
+              (llama   ? "binary16 on a Llama"
+               : oss   ? "binary16 on a gpt-oss"
+               : roomy ? "binary16 with room"
+                       : "FP8 on a Qwen3"));
   }
+  // A file held to its own plain decoding is held to it after a prompt's pass of more than 16 rows too, but where its
+  // golden file says its passes round apart from its rounds ("own_through_passes": false: the tiny gpt-oss, whose
+  // 8-bit inputs on the pass kernels give other bits than a round's, numerics.md), so that a near tie parts them.
+  const bool own_through_passes = g.value("own_through_passes", true);
   for (const auto& c : g["cases"]) {
     auto prompt = c["prompt"].get<std::vector<int32_t>>();
     Session sp(plain.get());
@@ -4149,7 +4167,9 @@ int plain_only(const json& g, const std::string& model, const std::string& backe
     Session fresh(plain.get());
     init_checked(fresh);
     check(o.tokens == gen(fresh, p4, 16).tokens, "edited prompt: reused session == fresh session");
-    {  // the prompt and the reference's first 40 tokens in one pass of more than 16 rows, then its last 8 tokens
+    if (own && !own_through_passes) {
+      std::printf("  --   a prompt in one pass of more than 16 rows: its own tokens not held (passes round apart)\n");
+    } else {  // the prompt and the reference's first 40 tokens in one pass of more than 16 rows, then its last 8 tokens
       const int at = N - 8;
       auto p5 = prompt;
       p5.insert(p5.end(), want.begin(), want.begin() + at);

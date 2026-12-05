@@ -205,12 +205,14 @@ std::string engine_flags_help(int ctx) {
           : "  --ctx N|max          context per session (default max: the model's own context, or the longest the\n"
             "                       GPU and host memory hold together when that does not fit)\n";
   return ctx_line +
-         "  --prefill-chunk N    prompt rows per prefill pass (default 1024 to 4096 by free GPU memory; more is faster,\n"
-         "                       up to the backend's pass limit, which a longer one names at load)\n"
+         "  --prefill-chunk N    prompt rows per prefill pass (default 1024 to 4096 by the GPU memory the weights\n"
+         "                       leave, wider where the backend names wider passes for the model and GPU: gpt-oss\n"
+         "                       8192 on an RTX PRO 6000 or H100; more is faster, up to the backend's pass limit,\n"
+         "                       which a longer one names at load)\n"
          "  --kv fp8|16          the K/V cache: fp8 (e4m3, a scale per position and head: half the memory and\n"
          "                       attention reads) or 16 (binary16, llama.cpp's); default 16 where 32 GB of GPU\n"
          "                       memory are left after the weights or on Llama models such as MiniCPM5 (where fp8\n"
-         "                       moves the next tokens visibly), else fp8\n"
+         "                       moves the next tokens visibly), Qwen4Exp and gpt-oss models, else fp8\n"
          "  --kv-ram GB|auto     host memory for the K/V a context's GPU part does not hold: the GPU reads it over\n"
          "                       the bus, the same bits, slower past that part (default auto: what the machine can\n"
          "                       spare, serve's --host-cache getting what it leaves; 0: none, the context shrinks\n"
@@ -286,11 +288,11 @@ std::string engine_flags_help(int ctx) {
          "                       every round\n"
          "  --cycle I,J,...      measurements: launch these rounds in turn (indices into the rounds -v lists),\n"
          "                       no lookup round, instead of choosing\n"
-         "  --activations A      exact: every linear rounds its inputs as its format does everywhere; nvfp4: NVFP4\n"
-         "                       weights take NVFP4 inputs in prefill passes whatever the file says (a GPU with FP4\n"
-         "                       tensor cores); default: as the file has it (GGML block weights take 8-bit inputs,\n"
-         "                       NVFP4 weights NVFP4 ones in prefill passes on a GPU with FP4 tensor cores unless\n"
-         "                       the file says bf16)\n"
+         "  --activations P[/D]  the inputs of prefill passes / of rounds (D = P where left out): q8 (GGML\n"
+         "                       blocks, their default: llama.cpp's), bf16 or mxfp8 or mxfp8/q8 (gpt-oss's MXFP4\n"
+         "                       experts: as vLLM, as SGLang (sm_120), or SGLang's prefill with llama.cpp's rounds),\n"
+         "                       nvfp4/bf16 or nvfp4 (NVFP4 weights' NVFP4 prefill whatever the file says),\n"
+         "                       exact (every format's own rounding everywhere); default: as the file has it\n"
          "  --chat-template F    a Jinja chat template file instead of the model's\n";
 }
 

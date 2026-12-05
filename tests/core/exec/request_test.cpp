@@ -6,11 +6,16 @@
 // tokenizer puts <s> before a text (the tiny Llama).  A history keeps its
 // tokens only for a request that reads its prompt's special tokens alike: a
 // raw prompt after a chat prewarm whose user spelled "<|im_end|>" gets a fresh
-// session's tokens.
+// session's tokens.  A thinking budget on the tiny gpt-oss (harmony's control
+// tokens special in its vocabulary): the format's markers as its tokenizer
+// writes them.  Where its replies end: harmony's <|return|> and <|call|> under
+// harmony's template alone.
 //
-//   request_test MODEL.flyx TEMPLATE.jinja [PREFIXED.flyx]
+//   request_test MODEL.flyx TEMPLATE.jinja [PREFIXED.flyx [HARMONY.gguf]]
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -257,6 +262,371 @@ void special_spelling_across_modes(Engine& e) {
 
 }  // namespace
 
+// A reply format with no grammar (harmony's, gpt-oss's: replies unconstrained): a request that needs one (a tool
+// call required or forced, a JSON answer) is the request's fault, refused, where optional tools go unconstrained.
+// A call forced to a function not among the tools is refused for that, before the format is asked.
+void no_grammar_format(const std::string& model) {
+  EngineOptions o;
+  o.backend = "cpu_ref";
+  o.max_ctx = 512;
+  o.speculative = false;
+  o.chat_template =
+      "{% for m in messages %}<|start|>{{ m.role }}<|message|>{{ m.content }}<|end|>{% endfor %}"
+      "<|start|>assistant<|channel|>final<|message|>";
+  Engine e;
+  std::string err;
+  if (!e.load(model, o, &err)) return (void)check(false, "load " + model + " with a harmony template: " + err);
+  Session s(&e);
+  check(s.init(&err), "a session " + err);
+  Request rq;
+  rq.messages = {msg("user", "What is the weather in Paris?")};
+  rq.tools = {ojson::parse(kWeather)};
+  rq.gen.max_new_tokens = 4;
+  auto refused = [&](const Request& r, const std::string& what, const std::string& why_expected) {
+    RenderedChat rc;
+    PreparedRequest p;
+    std::string why;
+    const bool ok = ready(e, s, r, &rc, &p, &why);
+    check(!ok && p.invalid && why == why_expected,
+          "a harmony reply, " + what + ": refused, the request's fault (" + why + ")");
+  };
+  Request required = rq;
+  required.rules.tools = ReplyRules::kRequired;
+  refused(required, "a tool call required", "this model's reply format cannot constrain a required tool call");
+  Request forced = rq;
+  forced.rules.tools = ReplyRules::kForced;
+  forced.rules.forced = "get_weather";
+  refused(forced, "a tool call forced", "this model's reply format cannot constrain a required tool call");
+  Request unknown = forced;
+  unknown.rules.forced = "get_time";
+  refused(unknown, "a call forced to a function not among the tools",
+          "tool_choice names the function 'get_time', which is not among the tools");
+  Request json = rq;
+  json.tools.clear();
+  json.rules.json = true;
+  json.rules.schema = ojson{{"type", "object"}};
+  refused(json, "a JSON answer", "this model's reply format cannot constrain a JSON answer");
+  Request optional = rq;
+  optional.rules.tools = ReplyRules::kAuto;
+  RenderedChat rc;
+  PreparedRequest p;
+  check(ready(e, s, optional, &rc, &p, &err) && !p.grammar && p.parser,
+        "a harmony reply, optional tools: unconstrained, read by its parser " + err);
+}
+
+// A thinking budget on harmony's tokenizer (the tiny gpt-oss: harmony's control tokens special, its words bytes but
+// for two merges, th and he, so that analysis and commentary come a letter a token): the format's markers as that
+// tokenizer writes them, each control token itself and each word its text's tokens (an analysis message's header from
+// its <|start|>assistant, and its <|end|>), and what a spent budget refuses, made once at load (the engine's, with
+// tools offered and without).  A ThinkingBudget on those, the stop tokens the model file's, the analysis cut at the
+// budget, then each header the model may write next, as the tokenizer writes it: with tools, the final channel's and
+// each call's (the recipient after the channel or in the role, with a content type, <|constrain|> and one, or none)
+// end where the model ends them, and the request's parser reads them as final's text or the call; a header that may
+// yet become one (commentary with a content type, with <|constrain|>, with a space, alone; no channel) is refused at
+// its end, at <|message|> and at the < that would begin to spell it, each of the two refused, and the parser would read
+// its message as text; a recipient that is no function's after commentary is refused at its first letter.  With no
+// tools only final's ends, analysis and commentary refused at their channel's first letter, and the parser reads no
+// call.  Until the reply's first message the stop tokens are refused; in it they are the model's.
+// gpt-oss's own generation prompt ends at <|start|>assistant, as the header begins: the reply opens its analysis
+// itself; one that leaves an analysis message open starts the reply inside the section, and the request's parser
+// reads it so, a tool call after a cut analysis included.  No budget: no markers.
+void harmony_budget(const std::string& model) {
+  const std::string turns =
+      "{% for m in messages %}<|start|>{{ m.role }}{% if m.role == 'assistant' %}<|channel|>final{% endif %}"
+      "<|message|>{{ m.content }}<|end|>{% endfor %}";
+  auto load = [&](Engine& e, const std::string& generation_prompt) {
+    EngineOptions o;
+    o.backend = "cpu_ref";
+    o.max_ctx = 512;
+    o.speculative = false;
+    o.chat_template = turns + "{% if add_generation_prompt %}" + generation_prompt + "{% endif %}";
+    std::string err;
+    return e.load(model, o, &err) || (check(false, "load " + model + " with a harmony template: " + err), false);
+  };
+  Engine e, opened;
+  if (!load(e, "<|start|>assistant") || !load(opened, "<|start|>assistant<|channel|>analysis<|message|>")) return;
+  check(std::string(e.chat().format()) == "harmony" && std::string(opened.chat().format()) == "harmony",
+        "both templates are harmony's");
+  const Tokenizer& tok = e.tokenizer();
+  auto special = [&](const char* text) {
+    const int32_t id = tok.added_id(text);
+    return std::vector<int32_t>{tok.special(id) ? id : -1};
+  };
+  auto letter = [&](const char* c) {  // a one-letter word's token
+    const std::vector<int32_t> t = tok.encode(c);
+    return t.size() == 1 ? t[0] : -1;
+  };
+  auto join = [](std::initializer_list<std::vector<int32_t>> parts) {
+    std::vector<int32_t> all;
+    for (const auto& p : parts) all.insert(all.end(), p.begin(), p.end());
+    return all;
+  };
+  auto written = [&](const std::string& text) {  // text as the model writes it, its control tokens special
+    const std::vector<TextSpan> all = {{0, text.size()}};
+    return tok.encode(text, &all);
+  };
+  const auto role = join({special("<|start|>"), tok.encode("assistant")});
+  const auto channel = special("<|channel|>");
+  const auto open = join({role, channel, tok.encode("analysis"), special("<|message|>")});
+  const auto close = special("<|end|>");
+  const int32_t message = special("<|message|>")[0], less = letter("<");
+  check(std::find(open.begin(), open.end(), -1) == open.end() && close[0] >= 0 && channel[0] >= 0 &&
+            open.size() > 5 && tok.encode("analysis").size() == 8 && letter("a") >= 0 && letter("c") >= 0 && less >= 0,
+        "the tiny gpt-oss's vocabulary: harmony's control tokens special, analysis a token a letter");
+  std::string err;
+  Session s(&e);
+  check(s.init(&err), "a session " + err);
+  Request rq;
+  rq.messages = {msg("user", "What is the weather in Paris?")};
+  rq.tools = {ojson::parse(kWeather)};
+  rq.thinking_budget = 8;
+  Request no_tools = rq;
+  no_tools.tools.clear();
+  RenderedChat rc;
+  PreparedRequest p, q;
+  check(ready(e, s, rq, &rc, &p, &err) && p.gen.thinking_budget == 8 && p.gen.thinking_open == open &&
+            p.gen.thinking_close == close && !p.gen.thinking_inside && p.gen.prompt.size() > role.size() &&
+            std::equal(role.begin(), role.end(), p.gen.prompt.end() - long(role.size())),
+        "a harmony reply's budget: the analysis header and <|end|>, as the tokenizer writes them; the prompt ends as "
+        "the header begins, at <|start|>assistant " + err);
+  auto has = [](const std::shared_ptr<const ThinkingBudget::Refusals>& r, int32_t t) {
+    return r && std::find(r->asked.begin(), r->asked.end(), t) != r->asked.end();
+  };
+  const bool tools_rule = p.gen.thinking_refusals && p.gen.thinking_refusals == e.thinking_refusals(true);
+  check(tools_rule && ready(e, s, no_tools, &rc, &q, &err) && q.gen.thinking_refusals == e.thinking_refusals(false) &&
+            q.gen.thinking_refusals != p.gen.thinking_refusals && has(p.gen.thinking_refusals, message) &&
+            has(p.gen.thinking_refusals, less) && has(q.gen.thinking_refusals, message) &&
+            !has(p.gen.thinking_refusals, letter("a")) && !has(q.gen.thinking_refusals, letter("c")) &&
+            p.gen.thinking_refusals->tokens.size() == q.gen.thinking_refusals->tokens.size() &&
+            p.gen.thinking_refusals->n_tokens == tok.n_tokens(),
+        "  what a spent budget refuses, made at load, with tools offered and without: the vocabulary indexed, the rule "
+        "asked one by one where it holds tokens free about <|message|> and <, not a letter " + err);
+  // The reply's analysis cut at the budget's 8 tokens, the budget's <|end|> written; then the model's next header.
+  std::vector<int32_t> stops = e.eos();
+  std::sort(stops.begin(), stops.end());
+  auto after_cut = [&](const PreparedRequest& on) {
+    ThinkingBudget b(on.gen.thinking_open, on.gen.thinking_close, on.gen.thinking_refusals, on.gen.thinking_budget,
+                     on.gen.thinking_inside, on.gen.prompt, stops);
+    for (int32_t t : written("<|channel|>analysis<|message|>Need the weather in Paris")) {
+      if (b.forced() >= 0) break;  // spent: the close next
+      b.take(t, false);
+    }
+    if (b.forced() == close[0]) b.take(close[0], true);
+    return b;
+  };
+  // How many of the tokens the budget allows, the model's choices one after another.
+  auto fed = [](ThinkingBudget& b, const std::vector<int32_t>& tokens) {
+    size_t n = 0;
+    while (n < tokens.size() && b.allows(tokens[n])) b.take(tokens[n++], false);
+    return n;
+  };
+  // What the request's parser reads of a reply whose analysis the budget cut, then `header` and a message.
+  auto parsed = [&](const Request& r, const std::string& header) {
+    PreparedRequest x;
+    std::string reasoning, content, call, why;
+    if (ready(e, s, r, &rc, &x, &why) && x.parser) {
+      auto take = [&](const std::vector<OutputEvent>& ev) {
+        for (const auto& o : ev)
+          if (o.kind == OutputEvent::kReasoning) reasoning += o.text;
+          else if (o.kind == OutputEvent::kContent) content += o.text;
+          else if (o.kind == OutputEvent::kToolCall) call = o.call.name + " " + o.call.arguments.dump();
+      };
+      take(x.parser->feed("<|channel|>analysis<|message|>Need the<|end|>" + header +
+                          "<|message|>{\"city\": \"Paris\"}<|call|>"));
+      take(x.parser->finish());
+    }
+    return reasoning == "Need the" ? (!call.empty() && content.empty() ? "call " + call : "text " + content)
+                                   : "thinking " + reasoning;
+  };
+  const std::string start = "<|start|>assistant", weather = " to=functions.get_weather";
+  struct Form {
+    std::string header;
+    bool ends;  // with tools: final's, or a call
+    bool call;
+  };
+  const std::vector<Form> forms = {
+      {start + "<|channel|>final", true, false},
+      {start + "<|channel|>commentary" + weather + " <|constrain|>json", true, true},
+      {start + "<|channel|>commentary" + weather + " json", true, true},
+      {start + "<|channel|>commentary" + weather, true, true},
+      {start + weather + "<|channel|>commentary", true, true},
+      {start + weather + "<|channel|>commentary json", true, true},
+      {start + weather + "<|channel|>commentary<|constrain|>json", true, true},
+      {start + weather, true, true},
+      {start + "<|channel|>commentary json", false, false},
+      {start + "<|channel|>commentary<|constrain|>json", false, false},
+      {start + "<|channel|>commentary ", false, false},
+      {start + "<|channel|>commentary", false, false},
+      {start, false, false}};
+  for (const Form& f : forms) {
+    ThinkingBudget b = after_cut(p);
+    const std::vector<int32_t> header = written(f.header);
+    const size_t n = fed(b, header);  // first: MSVC builds a call's arguments right to left
+    const bool to_message = b.allows(message), to_less = b.allows(less);
+    const std::string read = parsed(rq, f.header);
+    check(b.closed_early() && n == header.size() && to_message == f.ends && to_less == f.ends &&
+              read.rfind(f.call ? "call get_weather {\"city\":\"Paris\"}" : "text {\"city\": \"Paris\"}", 0) == 0,
+          "  tools offered, the analysis cut, \"" + f.header + "\": " +
+              (f.ends ? "the model ends it" : "<|message|> refused, and the < that would begin to spell it") +
+              " (<|message|> " + (to_message ? "allowed" : "refused") + ", < " + (to_less ? "allowed" : "refused") +
+              "), the parser reading " + read);
+  }
+  // A recipient that is no function's after commentary: refused at its first letter (commentary ends only as a call).
+  {
+    ThinkingBudget b = after_cut(p);
+    const std::vector<int32_t> header = written(start + "<|channel|>commentary to=user");
+    const size_t n = fed(b, header);  // first: MSVC builds a call's arguments right to left
+    check(n == written(start + "<|channel|>commentary to=").size() && n < header.size() && header[n] == letter("u") &&
+              b.allows(letter("f")),
+          "  tools offered, \"" + start + "<|channel|>commentary to=user\": refused at user's u, functions' f the "
+          "model's");
+  }
+  for (const Form& f : forms) {
+    ThinkingBudget b = after_cut(q);
+    const std::vector<int32_t> header = written(f.header);
+    const size_t n = fed(b, header);  // first: MSVC builds a call's arguments right to left
+    const bool final = f.header == start + "<|channel|>final";
+    const bool commentary = f.header.find("<|channel|>commentary") != std::string::npos;
+    const size_t c = size_t(std::find(header.begin(), header.end(), channel[0]) - header.begin()) + 1;
+    const bool where = commentary ? n == c : n == header.size() && b.allows(message) == final &&
+                                                 b.allows(less) == final;
+    const std::string read = parsed(no_tools, f.header);
+    check(where && read.rfind("text ", 0) == 0,
+          "  no tools, \"" + f.header + "\": " +
+              (final ? "the model ends it" : commentary ? "refused at commentary's c" : "refused at its end") +
+              ", the parser reading " + read);
+  }
+  // The stop tokens (the model file's <|return|>, harmony's <|call|>): refused until the reply's first message has
+  // begun, the model's in it; <|end|> in a header is its text, the model's.
+  {
+    const int32_t ret = special("<|return|>")[0], call = special("<|call|>")[0];
+    ThinkingBudget b = after_cut(q);
+    const bool listed = std::binary_search(stops.begin(), stops.end(), ret) &&
+                        std::binary_search(stops.begin(), stops.end(), call);
+    const bool before = !b.allows(ret) && !b.allows(call) && b.allows(close[0]);
+    const bool header = fed(b, written(start + "<|channel|>final")) == written(start + "<|channel|>final").size() &&
+                        !b.allows(ret) && !b.allows(call) && b.allows(close[0]);
+    const bool body = fed(b, {message}) == 1 && b.allows(ret) && b.allows(call) && b.allows(close[0]);
+    check(listed && before && header && body,
+          "  the analysis cut: <|return|> and <|call|> refused right after it and in final's header, the model's in "
+          "final's message; <|end|> the model's throughout");
+  }
+  ThinkingBudget reopen = after_cut(p), answer = after_cut(q);
+  const std::vector<int32_t> to_channel = written(start + "<|channel|>");
+  check(fed(reopen, to_channel) == to_channel.size() && !reopen.allows(letter("a")) && reopen.allows(letter("c")) &&
+            reopen.allows(letter("f")) && fed(answer, to_channel) == to_channel.size() && !answer.allows(letter("a")) &&
+            !answer.allows(letter("c")) && answer.allows(letter("f")),
+        "  the analysis cut: analysis refused at the next header's channel, commentary too with no tools, final the "
+        "model's");
+  Request none = rq;
+  none.thinking_budget = -1;
+  check(ready(e, s, none, &rc, &p, &err) && p.gen.thinking_budget == -1 && p.gen.thinking_open.empty() &&
+            p.gen.thinking_close.empty() && !p.gen.thinking_refusals,
+        "no budget: no markers " + err);
+  Session so(&opened);
+  check(so.init(&err), "a session on the template that opens analysis " + err);
+  check(ready(opened, so, rq, &rc, &p, &err) && rc.in_reasoning && p.gen.thinking_inside && p.parser,
+        "a generation prompt that leaves an analysis message open: the reply starts inside the section " + err);
+  std::string reasoning, content, call;
+  auto take = [&](const std::vector<OutputEvent>& ev) {
+    for (const auto& x : ev) {
+      if (x.kind == OutputEvent::kReasoning) reasoning += x.text;
+      else if (x.kind == OutputEvent::kContent) content += x.text;
+      else if (x.kind == OutputEvent::kToolCall) call = x.call.name + " " + x.call.arguments.dump();
+    }
+  };
+  if (p.parser) {
+    take(p.parser->feed("Need the weat<|end|><|start|>assistant<|channel|>commentary to=functions.get_weather "
+                        "<|constrain|>json<|message|>{\"city\": \"Paris\"}<|call|>"));
+    take(p.parser->finish());
+  }
+  check(reasoning == "Need the weat" && content.empty() && call == "get_weather {\"city\":\"Paris\"}",
+        "  its parser reads the reply from inside the analysis, a budget's cut, then the model's tool call (\"" +
+            reasoning + "\", \"" + content + "\", " + call + ")");
+}
+
+// Where a reply ends on the tiny gpt-oss, whose file names <|return|> as its end of sequence and <|call|> nowhere: the
+// file's stop tokens, and harmony's two reply ends (interfaces::Chat::stop_tokens) where the template loaded is
+// harmony's; under a template of another format the file's alone, <|call|> no end there.  A copy of the file that names
+// <|endoftext|> in place of <|return|>: under the other format's template neither <|return|> nor <|call|> ends a reply
+// (a vocabulary that holds harmony's tokens ends no other format's replies at them), under harmony's both do.
+void format_stops(const std::string& model) {
+  const std::string harmony =
+      "{% for m in messages %}<|start|>{{ m.role }}{% if m.role == 'assistant' %}<|channel|>final{% endif %}"
+      "<|message|>{{ m.content }}<|end|>{% endfor %}{% if add_generation_prompt %}<|start|>assistant{% endif %}";
+  const std::string other = "{% for m in messages %}{{ m.role }}: {{ m.content }}\n{% endfor %}"
+                            "{% if add_generation_prompt %}assistant:{% endif %}";
+  struct Load {
+    std::string format;
+    std::vector<int32_t> stops, file_stops;  // sorted
+    int32_t ret = -1, call = -1, text_end = -1;
+  };
+  auto load = [](const std::string& path, const std::string& tmpl) {
+    EngineOptions o;
+    o.backend = "cpu_ref";
+    o.max_ctx = 512;
+    o.speculative = false;
+    o.chat_template = tmpl;
+    Engine e;
+    std::string err;
+    Load l;
+    if (!e.load(path, o, &err)) return check(false, "load " + path + ": " + err), l;
+    l.format = e.chat().format();
+    l.stops = e.eos();
+    l.file_stops = e.model_file().eos_ids();
+    std::sort(l.stops.begin(), l.stops.end());
+    std::sort(l.file_stops.begin(), l.file_stops.end());
+    const Tokenizer& tok = e.tokenizer();
+    auto special = [&](const char* text) {
+      const int32_t id = tok.added_id(text);
+      return tok.special(id) ? id : -1;
+    };
+    l.ret = special("<|return|>"), l.call = special("<|call|>"), l.text_end = special("<|endoftext|>");
+    return l;
+  };
+  auto stops_at = [](const Load& l, int32_t id) { return std::binary_search(l.stops.begin(), l.stops.end(), id); };
+  const Load h = load(model, harmony), p = load(model, other);
+  check(h.format == "harmony" && p.format == "plain" && h.ret >= 0 && h.call >= 0 && h.text_end >= 0,
+        "the tiny gpt-oss under harmony's template and under another format's (" + h.format + ", " + p.format +
+            "), <|return|>, <|call|> and <|endoftext|> special tokens of its vocabulary");
+  check(h.file_stops == p.file_stops &&
+            std::binary_search(h.file_stops.begin(), h.file_stops.end(), h.ret) &&
+            !std::binary_search(h.file_stops.begin(), h.file_stops.end(), h.call),
+        "  the model file's stop tokens: <|return|>, which it names, not <|call|>");
+  std::vector<int32_t> with_formats = h.file_stops;
+  with_formats.push_back(h.call);
+  std::sort(with_formats.begin(), with_formats.end());
+  check(h.stops == with_formats && p.stops == p.file_stops && !stops_at(p, h.call),
+        "  harmony's template: the file's stop tokens and <|call|>; another format's: the file's alone, <|call|> no "
+        "end of its replies");
+  // The copy: tokenizer.ggml.eos_token_id (a uint32 after its key's type) <|endoftext|>'s id.
+  std::ifstream in(model, std::ios::binary);
+  std::vector<char> bytes{std::istreambuf_iterator<char>(in), {}};
+  const std::string key = "tokenizer.ggml.eos_token_id";
+  const auto at = std::search(bytes.begin(), bytes.end(), key.begin(), key.end());
+  uint32_t type = 0, value = 0;
+  if (at != bytes.end() && size_t(bytes.end() - at) >= key.size() + 8) {
+    std::memcpy(&type, &*at + key.size(), 4);
+    std::memcpy(&value, &*at + key.size() + 4, 4);
+  }
+  const bool names_return = type == 4 && h.ret >= 0 && value == uint32_t(h.ret) && h.text_end >= 0;
+  check(names_return, "the tiny gpt-oss names <|return|> as tokenizer.ggml.eos_token_id, a uint32");
+  if (!names_return) return;
+  const uint32_t text_end = uint32_t(h.text_end);
+  std::memcpy(&*at + key.size() + 4, &text_end, 4);
+  const std::filesystem::path copy = std::filesystem::temp_directory_path() /
+                                     ("flyx-request-test-stops-" + std::to_string(os::process_id()) + ".gguf");
+  std::ofstream(copy, std::ios::binary).write(bytes.data(), std::streamsize(bytes.size()));
+  const Load hc = load(copy.string(), harmony), pc = load(copy.string(), other);
+  std::error_code ec;
+  std::filesystem::remove(copy, ec);
+  check(pc.format == "plain" && !pc.stops.empty() && pc.stops == pc.file_stops && !stops_at(pc, pc.ret) &&
+            !stops_at(pc, pc.call) && stops_at(pc, pc.text_end),
+        "a copy that names <|endoftext|> as its end: another format's replies end at neither <|return|> nor <|call|>");
+  check(hc.format == "harmony" && stops_at(hc, hc.ret) && stops_at(hc, hc.call) && stops_at(hc, hc.text_end),
+        "  harmony's at both, and at the file's <|endoftext|>");
+}
+
 // A reply asked to think (Request::thinking_required: Anthropic's thinking.type "enabled"): rendered where the format
 // has thinking (Qwen3.5's template), refused where its replies have none (a template that writes no thinking markers),
 // the request's fault, before anything runs: render_request is the step the server takes as a request arrives, and
@@ -291,7 +661,7 @@ void thinking_required(Engine& thinks, const std::string& model) {
 int main(int argc, char** argv) {
   flyx::test::print_passes = true;
   if (argc < 3) {
-    std::fprintf(stderr, "usage: request_test MODEL.flyx TEMPLATE.jinja [PREFIXED.flyx]\n");
+    std::fprintf(stderr, "usage: request_test MODEL.flyx TEMPLATE.jinja [PREFIXED.flyx [HARMONY.gguf]]\n");
     return 2;
   }
   std::ifstream f(argv[2], std::ios::binary);
@@ -357,6 +727,19 @@ int main(int argc, char** argv) {
   check(!p2.gen.checkpoints.empty() && p2.gen.keep_checkpoint == p2.gen.checkpoints.back() &&
             p2.gen.keep_checkpoint > p.gen.keep_checkpoint,
         "the new question's end is the checkpoint kept");
+
+  // A thinking budget: the format's markers (<think>, </think>), nothing for a spent budget to refuse (a <think>
+  // opened again is closed at once); a budget of 0 is the request's fault, nothing made ready.
+  Request budgeted = ask;
+  budgeted.thinking_budget = 1;
+  check(ready(e, s, budgeted, &rc, &p, &err) && p.gen.thinking_budget == 1 && !p.gen.thinking_open.empty() &&
+            !p.gen.thinking_close.empty() && !p.gen.thinking_refusals,
+        "a thinking budget of 1: the markers <think> and </think>, nothing refused once it is spent " + err);
+  budgeted.thinking_budget = 0;
+  std::string why;
+  const bool zero_ready = ready(e, s, budgeted, &rc, &p, &why);  // first: MSVC builds a call's arguments right to left
+  check(!zero_ready && p.invalid && why == kZeroThinkingBudget,
+        "a thinking budget of 0: refused, the request's fault (" + why + ")");
 
   // Tool results are not a question: checkpoints, none of them kept.
   Request tool_turn = ask;
@@ -425,6 +808,10 @@ int main(int argc, char** argv) {
   either.rules.json = true;
   either.rules.schema = ojson{{"type", "object"}};
   check(ready(e, s, either, &rc, &p, &err) && p.grammar, "tool_choice auto with a JSON answer: a grammar " + err);
+  Request server = either;  // none of the tools a function (a server tool's shape): the JSON answer's grammar
+  server.tools = {ojson::parse(R"({"type": "web_search"})")};
+  check(ready(e, s, server, &rc, &p, &err) && !p.invalid && p.grammar,
+        "tool_choice auto with a JSON answer, none of the tools a function: the answer's grammar " + err);
 
   // The grammar compiled ahead (warm_request, the server's HTTP thread): the session's step finds it kept.  A tool
   // set not seen before compiles there.
@@ -505,6 +892,9 @@ int main(int argc, char** argv) {
   check(!ready(e, s, empty, &rc, &p, &err) && err == "empty prompt", "no prompt at all is refused");
   check(tok.prefix().empty(), "a tokenizer without a post-processor's tokens: no prefix (raw text as it is, above)");
   if (argc > 3) raw_prompt_after_prefix(argv[3]);
+  if (argc > 4) harmony_budget(argv[4]);
+  if (argc > 4) format_stops(argv[4]);
+  no_grammar_format(argv[1]);
   thinking_required(e, argv[1]);
   special_spelling_across_modes(e);
 

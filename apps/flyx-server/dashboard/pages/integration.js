@@ -171,7 +171,7 @@ export function Integration({ active }) {
             ${Li(String.raw`Claude Code's <code>x-anthropic-billing-header</code> line is left out of the system prompt: it changes on every request and would defeat prompt reuse. <code>--keep-billing-header</code> keeps it.`)}
           </ul></div></details>
         <details class="ep"><summary><span class="method post">POST</span><span class="path">/v1/messages/count_tokens</span><span class="what">${t("Prompt size of a Messages request")}</span><svg class="i"><use href="#i-chev"/></svg></summary>
-          <div class="body"><ul>${Li(String.raw`The same body as <code>/v1/messages</code>, read and rendered as there, with the same 400s. Not checked here: <code>stream</code>, the rules of <code>max_tokens: 0</code>, and what is checked as a reply is prepared: the context length; a schema or tools that compile to no grammar where the reply needs one.`)}</ul></div></details>
+          <div class="body"><ul>${Li(String.raw`The same body as <code>/v1/messages</code>, read and rendered as there, with the same 400s. Not checked here: <code>stream</code>, the rules of <code>max_tokens: 0</code>, and what is checked as a reply is prepared: the context length; a JSON answer, or a tool call <code>tool_choice</code> <code>any</code> or <code>tool</code> requires, that the model's reply format cannot constrain (gpt-oss's: a 400 from <code>/v1/messages</code>, a count here); a schema or tools that compile to no grammar where the reply needs one.`)}</ul></div></details>
         </div>
 
         <h3>${t("Model management")}</h3>
@@ -331,7 +331,7 @@ export function Integration({ active }) {
         <h3>${t("Engine")}</h3>
         <table><tbody>
           <tr><td><code>--ctx N|max</code></td>${Td(String.raw`context per session (default: <code>max</code> — the model's own, or the longest the GPU and host memory hold)`)}</tr>
-          <tr><td><code>--kv fp8|16</code></td>${Td(String.raw`the K/V cache: fp8 holds twice the context; 16 is llama.cpp's binary16 (the default where 32 GB of GPU memory are left after the weights and on Llama models, else fp8)`)}</tr>
+          <tr><td><code>--kv fp8|16</code></td>${Td(String.raw`the K/V cache: fp8 holds twice the context; 16 is llama.cpp's binary16 (the default where 32 GB of GPU memory are left after the weights and on Llama, Qwen4Exp and gpt-oss models, else fp8)`)}</tr>
           <tr><td><code>--kv-ram GB|auto</code></td>${Td(String.raw`host memory for the K/V past the GPU's part (auto; 0: the context shrinks to fit the GPU)`)}</tr>
           <tr><td><code>--kv-gpu N</code></td>${Td(String.raw`at most N tokens' K/V on the GPU, the rest in host memory`)}</tr>
           <tr><td><code>--vram-reserve GB|auto</code></td>${Td(String.raw`GPU memory kept free outside FLYX (auto; 0: minimum allowed by the backend/OS)`)}</tr>
@@ -342,10 +342,10 @@ export function Integration({ active }) {
           <tr><td><code>--no-spec</code>, <code>--no-lookup</code></td>${Td(String.raw`plain decoding; no drafts from the text where it repeats`)}</tr>
           <tr><td><code>--width N</code></td>${Td(String.raw`fix the model drafter's width at N, up to its maximum (default: chosen per round). Prompt lookup can still verify 15 drafts from earlier text. Use <code>--no-lookup</code> to disable it. Not beside a DV drafter: its rounds then run alone, its widest of at most N every round.`)}</tr>
           <tr><td><code>--draft-trees</code> / <code>--no-draft-trees</code></td>${Td(String.raw`drafters also propose trees`)}</tr>
-          <tr><td><code>--prefill-chunk N</code></td>${Td(String.raw`prompt rows per prefill pass (1024 to 4096 by free GPU memory)`)}</tr>
+          <tr><td><code>--prefill-chunk N</code></td>${Td(String.raw`prompt rows per prefill pass (1024 to 4096 by free GPU memory; wider where the GPU's tuning table names it for the model, 8192 for gpt-oss on an RTX PRO 6000 or H100)`)}</tr>
           <tr><td><code>--backend cuda|cpu_ref</code></td>${Td(String.raw`the GPU, or the float64 reference; <code>CUDA_VISIBLE_DEVICES</code> picks the GPU`)}</tr>
           <tr><td><code>--backend-opt K=V</code></td>${Td(String.raw`a backend option, repeatable (also <code>FLYX_BACKEND_OPTIONS</code>)`)}</tr>
-          <tr><td><code>--activations exact|nvfp4</code></td>${Td(String.raw`exact: every linear rounds its inputs as its format does; nvfp4: NVFP4 weights take NVFP4 inputs in prefill passes whatever the file says (a GPU with FP4 tensor cores)`)}</tr>
+          <tr><td><code>--activations PREFILL[/DECODE]</code></td>${Td(String.raw`the inputs of prefill passes, then of decoding rounds (the same where /DECODE is left out): q8 (GGML blocks, their default: llama.cpp's); bf16, mxfp8, mxfp8/q8 (gpt-oss's MXFP4 experts: as vLLM, as SGLang (sm_120), or SGLang's prefill with llama.cpp's decoding); nvfp4/bf16 or nvfp4 (NVFP4 weights' NVFP4 prefill whatever the file says); exact (every format's own rounding)`)}</tr>
           <tr><td><code>--chat-template F</code></td>${Td(String.raw`a Jinja template file instead of the model's`)}</tr>
         </tbody></table>
       </section>

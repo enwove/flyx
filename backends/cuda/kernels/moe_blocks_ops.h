@@ -5,6 +5,9 @@
 #pragma once
 
 #include "backends/cuda/kernels/kernels.cuh"
+#ifdef __CUDACC__
+#include "backends/cuda/kernels/moe_act.cuh"
+#endif
 #include "flyx/gemm_tables.inc"
 
 #ifndef FLYX_TUNE_CANDIDATES
@@ -95,14 +98,14 @@ constexpr bool moe_mmq_type(int dtype) {
 struct MoeBlockOps {
   bool mins;  // F::kFlatRun != 0 (requires q8_s half-group sums during staging)
   bool mmq;   // moe_mmq_type: the prompt kernel is compiled for the type
-  // exact_situ: the rounds' kernels' activation with moe_situ=exact (moe_situ_exact).
+  // exact_situ: the rounds' kernels' activation with moe_situ=exact (moe_situ_exact), of mact's SwiGLU or SiTU alone
+  // (moe_act_base: the others have no exact form).
   void (*gu)(const float* x, int ldx, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
-             float situ_beta, float situ_linear_beta, bool fuse_act, float* out, int ld_out, const MoeScratch* sc,
-             int max_tiles, int mma, int dp4a, const Launch& L, bf16* act_bf16, bool exact_situ, BankRange bank,
-             const ExpertMat* W_up);
+             MoeAct mact, bool fuse_act, float* out, int ld_out, const MoeScratch* sc, int max_tiles, int mma,
+             int dp4a, const Launch& L, bf16* act_bf16, bool exact_situ, BankRange bank, const ExpertMat* W_up);
   bool (*down)(const float* act, int ld_act, const ExpertMat& W, const int* eidx, const float* ew, int rows, int top_k,
                int H, int K, float* out, int ld_out, bool accumulate, const MoeScratch* sc, int max_tiles, int mma,
-               int dp4a, const Launch& L, BankRange bank);
+               int dp4a, const Launch& L, BankRange bank, const float* bias);
   // The hybrid cold experts' finish (hybrid.cu): only for the types the CPU computes with the GPU's bits.
   void (*hybrid_finish)(const HybridFinish& a, bool fuse_act, int pairs, cudaStream_t st);
   // Whole-expert hybrid down finish (hybrid.cu): coalesced copy when in time, dp4a down when late (NVFP4/Q8_0/Q4_K/IQ3_XXS).

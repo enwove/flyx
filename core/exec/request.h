@@ -43,7 +43,7 @@ struct Request {
   std::vector<ChatCachePoint> cache_points;
   ReplyRules rules;                  // chat: tool_choice, parallel calls, a JSON answer (core/grammar)
   bool split_output = true;          // chat: thinking and tool calls as their own events
-  int thinking_budget = -1;          // chat: the most tokens the reply thinks (-1: no limit; GenerateRequest's)
+  int thinking_budget = -1;          // chat: the most tokens the reply thinks (GenerateRequest's: -1 none, 0 refused)
   // chat: the reply is asked to think (Anthropic's thinking.type "enabled", thinking left on): render_request refuses
   // it, the request's fault, where the format has no thinking markers this build reads (ChatTemplate::thinking_markers
   // false).
@@ -95,8 +95,8 @@ struct PreparedRequest {
 // reply's grammar and its parser.  false with *err when its images cannot go
 // into the prompt, or when the request needs a grammar it cannot have: a tool
 // call required with no function among its tools, or forced to a function not
-// among them; a tool call required together with a JSON answer; one that does
-// not compile.
+// among them; a tool call required together with a JSON answer; one the format
+// cannot constrain; one that does not compile.
 bool prepare_request(Engine& e, const Session& s, const Request& rq, const RenderedChat& rc, PreparedRequest* out,
                      std::string* err);
 

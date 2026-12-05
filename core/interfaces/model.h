@@ -24,12 +24,14 @@ namespace flyx::interfaces {
 struct ModelOptions {
   std::string drafter;      // kDrafterModes' words (options.h), or "" for the model's default set
   bool speculative = true;  // false: no drafter
-  // "" = as each weight's file has it; "exact" = the formats' own rounding everywhere; "nvfp4" = NVFP4 weights take
-  // NVFP4 inputs in passes of more rows whatever the file says, other weights as the file has it.
+  // PREFILL[/DECODE], the inputs of passes of more rows, then of rounds (the same where left out): "" = as each
+  // weight's file has it; "exact" = the formats' own rounding everywhere; "q8" = GGML blocks' 8 bits (their default);
+  // "bf16", "mxfp8", "mxfp8/q8" = MXFP4 weights take bf16, MXFP8, or MXFP8 then 8 bits; "nvfp4/bf16" (or "nvfp4"
+  // alone) = NVFP4 weights take NVFP4 inputs in passes of more rows whatever the file says.  Other weights as the file
+  // has it (docs/models.md, Precision).
   std::string activations;
   // The device computes NVFP4 inputs (flyx_device_info::fp4_inputs).  False: NVFP4 weights take bf16 inputs whatever
-  // the file says (finer), other weights as the file has it; with "nvfp4" NVFP4 ones, which the
-  // backend refuses.
+  // the file says (finer), other weights as the file has it; with "nvfp4/bf16" NVFP4 ones, which the backend refuses.
   bool fp4_inputs = true;
   bool vision = true;       // false: skip loading any vision encoder / mmproj companion (--no-vision)
 };

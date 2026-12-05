@@ -158,6 +158,10 @@ bool Generation::start() {
   const int max_ctx = e_->options().max_ctx;
   std::string why;
   if (!prompt_runs(*e_, prompt, &why)) return fail(why, false);
+  // A thinking budget of 0 in a GenerateRequest given to generate() directly (a chat Request's is refused by
+  // prepare_request, the request's fault, before it comes here): the first token, which the prompt's last pass
+  // chooses, is never the budget's to refuse.
+  if (req_.thinking_budget == 0) return fail(kZeroThinkingBudget, false);
   if (s_->capacity() < request_capacity(*e_, req_)) return fail("request exceeds the allocated sequence capacity", false);
 
   auto finite = [](float v, float fallback = 0.f) { return std::isfinite(v) ? v : fallback; };
@@ -185,13 +189,16 @@ bool Generation::start() {
   // A request naming no limit takes the engine's (serve --max-tokens, the model's own), else the context's end.
   max_new_ = output_limit(*e_, req_);
   g_.limit = static_cast<int32_t>(std::min<long long>(static_cast<long long>(n_) + max_new_ - 1, max_ctx));
-  thinking_ = ThinkingBudget(req_.thinking_open, req_.thinking_close, req_.thinking_budget, req_.thinking_inside);
-  // A grammar or a spent thinking budget: the first token is chosen under the mask (nothing to undo before it);
-  // later tokens are checked after each round.
+  std::vector<int32_t> stops(g_.stop_ids, g_.stop_ids + g_.n_stop_ids);
+  std::sort(stops.begin(), stops.end());
+  thinking_ = ThinkingBudget(req_.thinking_open, req_.thinking_close, req_.thinking_refusals, req_.thinking_budget,
+                             req_.thinking_inside, prompt, std::move(stops));
+  // A grammar: the first token is chosen under its mask (nothing to undo before it); later tokens are checked after
+  // each round.  A thinking budget, at least 1, is not spent before the first token: it has no say in it.
   if (!req_.prefill_only && constrained()) {
     mask_.resize(size_t((e_->model().desc().vocab + 31) / 32));
-    if (req_.grammar || thinking_.forced() >= 0) {
-      fill_mask();
+    if (req_.grammar) {
+      fill_mask(false);
       g_.mask = mask_.data();
     }
   }
@@ -521,11 +528,23 @@ bool Generation::prefill(bool wait) {
   return true;
 }
 
-void Generation::fill_mask() {
+void Generation::fill_mask(bool again) {
   const size_t words = mask_.size();
   if (req_.grammar) req_.grammar->allowed(mask_.data());
   else std::fill(mask_.begin(), mask_.end(), ~0u);
-  const int32_t f = thinking_.forced();
+  if (again && thinking_.refusing()) {
+    const std::vector<uint32_t> grammar = mask_;  // the grammar's mask, kept for where the budget gives way
+    thinking_.refuse(mask_.data(), words);
+    if (std::any_of(mask_.begin(), mask_.end(), [](uint32_t w) { return w != 0; })) return;
+    // The grammar takes only tokens the budget refuses here: holding to both would leave no token to choose.  The
+    // reply goes on unbudgeted.
+    log::info("flyx: the reply's grammar takes only what its thinking budget refuses here: its thinking budget is not "
+              "kept");
+    mask_ = grammar;
+    thinking_ = ThinkingBudget();
+    return;
+  }
+  const int32_t f = again || thinking_.imposed() ? thinking_.forced() : -1;
   if (f < 0 || size_t(f) / 32 >= words) return;
   const uint32_t bit = 1u << (f % 32);
   const bool allowed = (mask_[size_t(f) / 32] & bit) != 0;
@@ -540,12 +559,12 @@ void Generation::fill_mask() {
   mask_[size_t(f) / 32] = bit;
 }
 
-int Generation::rejected(const flyx_round_result& r) {
+int Generation::rejected(const flyx_round_result& r, bool again) {
   if (finish_ || !constrained()) return -1;
   for (int i = 0; i < r.n_tokens; ++i) {
     if (!thinking_.allows(r.tokens[i])) return i;
     if (req_.grammar && !req_.grammar->accept(r.tokens[i])) return i;
-    thinking_.take(r.tokens[i]);
+    thinking_.take(r.tokens[i], again && i == 0);
     // A stop token the request goes on past (ignore_eos: a measurement's fixed number of tokens) is where the reply
     // the grammar holds ends.  What follows is no reply's, so nothing holds it; the matcher, which has ended, is not
     // asked again (it takes no token after a stop token, and has no mask to give).
@@ -625,7 +644,7 @@ bool Generation::finish_prefill() {
   flyx_round_result r{};
   if (api_->read(s_->seq(), &r) != 0) return fail(std::string("read: ") + api_->last_error(), true);
   s_->record(r, -2);
-  if (rejected(r) >= 0) return fail("the first token does not fit the reply's grammar or thinking budget", true);
+  if (rejected(r, false) >= 0) return fail("the first token does not fit the reply's grammar", true);
   // Free the temporary wide workspace and restore lent expert pages before decode begins so decode runs at full
   // base residency; include the return time honestly in prefill_ms rather than decode_ms.
   if (e_->owns_prefill_loan(*s_)) {
@@ -684,18 +703,21 @@ static bool single_allowed_token(const std::vector<uint32_t>& mask, int32_t voca
   return found == 1;
 }
 
-void Generation::prepare_round(const RoundChoice& round, bool masked, flyx_gen_params* params, flyx_plan** plan) {
+void Generation::prepare_round(const RoundChoice& round, bool masked, bool again, flyx_gen_params* params,
+                               flyx_plan** plan) {
   *params = g_;
-  // A token the thinking budget forces is chosen under the mask from the start, not chosen again after: where no round
-  // is in flight, so that the budget's state is the reply's.  Behind one in flight it may be stale (that round may
-  // write the forced token, or the marker's last), and a mask from it would force the token again: such a round goes
-  // unmasked, rejected() checks it when it is read.  No mask once the reply the grammar holds has ended (rejected()):
-  // its matcher has none to give.  On the reply's opening round with none in flight, also mask when the grammar allows
-  // exactly one token (e.g. a required role/content marker right after prefill), avoiding an unmasked rejection,
-  // rollback, and discarded in-flight round.
-  masked = (masked || (thinking_.forced() >= 0 && in_flight_ == 0)) && constrained();
+  // A token the thinking budget writes whatever the model would choose (ThinkingBudget::imposed) is chosen under the
+  // mask from the start, not chosen again after: where no round is in flight, so that the budget's state is the
+  // reply's.  Behind one in flight it may be stale (that round may write the forced token, or the marker's last), and
+  // a mask from it would force the token again: such a round goes unmasked, rejected() checks it when it is read.
+  // Where the budget is just spent the round goes unmasked too: the model's own choice first, a close it writes there
+  // its own, another token chosen again (choose_again).  No mask once the reply the grammar holds has ended
+  // (rejected()): its matcher has none to give.  On the reply's opening round with none in flight, also mask when the
+  // grammar allows exactly one token (e.g. a required role/content marker right after prefill), avoiding an unmasked
+  // rejection, rollback, and discarded in-flight round.
+  masked = (masked || (thinking_.imposed() && in_flight_ == 0)) && constrained();
   if (masked) {
-    fill_mask();
+    fill_mask(again);
     params->mask = mask_.data();
   } else if (result_.usage.rounds == 0 && in_flight_ == 0 && constrained() && req_.grammar) {
     req_.grammar->allowed(mask_.data());
@@ -723,10 +745,10 @@ void Generation::prepare_round(const RoundChoice& round, bool masked, flyx_gen_p
   *plan = e_->round_plan(round.index);
 }
 
-bool Generation::launch(const RoundChoice& round, bool masked) {
+bool Generation::launch(const RoundChoice& round, bool masked, bool again) {
   flyx_gen_params params{};
   flyx_plan* plan = nullptr;
-  prepare_round(round, masked, &params, &plan);
+  prepare_round(round, masked, again, &params, &plan);
   launch_epoch_[in_flight_] = e_->generation_epoch();
   const double launching = os::now_ms();  // the launch's own time is the round's (a backend may run it there)
   if (api_->launch(plan, s_->seq(), &params) != 0) {
@@ -761,7 +783,7 @@ bool Generation::round_ready() const {
 bool Generation::next_round(NextRound* out) {
   if (!round_ready()) return false;
   const RoundChoice round = s_->rounds().next(s_->tokens(), in_flight_);
-  prepare_round(round, every_, &out->g, &out->plan);
+  prepare_round(round, every_, false, &out->g, &out->plan);
   out->round = round;
   out->rows = round.width + 1;
   return true;
@@ -777,7 +799,7 @@ bool Generation::round_candidates(std::vector<RoundCandidate>* out) {
 
 void Generation::commit_round(const RoundChoice& choice, NextRound* out) {
   s_->rounds().commit(choice, in_flight_);
-  prepare_round(choice, every_, &out->g, &out->plan);
+  prepare_round(choice, every_, false, &out->g, &out->plan);
   out->round = choice;
   out->rows = choice.width + 1;
 }
@@ -797,7 +819,7 @@ bool Generation::round(bool wait, bool* busy) {
   // Rounds in flight (two, FLYX_MAX_IN_FLIGHT): the device runs round k + 1 while the host handles round k.
   bool launched = false;
   while (!batched_ && round_ready()) {
-    if (!launch(rounds.next(s_->tokens(), in_flight_), every_)) return false;
+    if (!launch(rounds.next(s_->tokens(), in_flight_), every_, false)) return false;
     launched = true;
   }
   if (in_flight_ == 0 && batched_ && launching_) {
@@ -824,6 +846,8 @@ bool Generation::round(bool wait, bool* busy) {
   flyx_round_result r{};
   if (api_->read(s_->seq(), &r) != 0) return fail(std::string("read: ") + api_->last_error(), true);
   const double read_at = os::now_ms();
+  const bool again = again_;
+  again_ = false;
   const RoundChoice was = launched_[0];
   const int ran_at = launch_at_[0];
   std::copy(launched_ + 1, launched_ + in_flight_, launched_);
@@ -875,7 +899,7 @@ bool Generation::round(bool wait, bool* busy) {
   rounds.result(was, r.n_tokens > 0, r.n_accepted, s_->tokens(), in_flight_, !finish_, trunk_accepted,
                 was.adaptive ? r.n_drafts : -1, r.draft_prob, r.draft_margin, took);
   if (finish_) return true;  // the reply has ended: the rounds still in flight are read, nothing more is shown
-  const int bad = rejected(r);
+  const int bad = rejected(r, again);
   if (bad >= 0) return choose_again(r, bad);
   if (!deliver(r) || r.stopped) launching_ = false;
   if (launching_ && next_disk_stage_ && s_->state_pos() >= next_disk_stage_) stage_due_ = true;
@@ -902,9 +926,10 @@ bool Generation::choose_again(const flyx_round_result& r, int bad) {
   // The reply is shorter now: what the penalties count is its tokens up to the one at `at`.
   if (penalized() && api_->set_reply(s_->seq(), s_->tokens().data() + n_, at + 1 - n_) != 0)
     return fail(std::string("set_reply: ") + api_->last_error(), true);
-  ++result_.grammar_fixes;
+  ++(thinking_.allows(r.tokens[bad]) ? result_.grammar_fixes : result_.thinking_fixes);  // which refused it (rejected)
   if (!more || !flyx_room(at, e_->options().max_ctx)) return finish_up();
-  if (!launch(s_->rounds().next_drafted(static_cast<int>(s_->tokens().size())), true)) return false;
+  if (!launch(s_->rounds().next_drafted(static_cast<int>(s_->tokens().size())), true, true)) return false;
+  again_ = true;
   launching_ = true;
   return true;
 }

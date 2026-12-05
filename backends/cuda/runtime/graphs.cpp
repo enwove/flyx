@@ -203,6 +203,22 @@ GraphSize graph_size(cudaGraph_t g, const GraphPrices& price) {
   return out;
 }
 
+bool lazy_module_loading() {
+  static const bool lazy = [] {
+    using LoadingMode = CUresult (*)(CUmoduleLoadingMode*);
+    void* p = nullptr;
+    cudaDriverEntryPointQueryResult q{};
+    if (cudaGetDriverEntryPointByVersion("cuModuleGetLoadingMode", &p, 12000, cudaEnableDefault, &q) != cudaSuccess ||
+        q != cudaDriverEntryPointSuccess || !p) {
+      cudaGetLastError();
+      return true;
+    }
+    CUmoduleLoadingMode mode{};
+    return reinterpret_cast<LoadingMode>(p)(&mode) != CUDA_SUCCESS || mode != CU_MODULE_EAGER_LOADING;
+  }();
+  return lazy;
+}
+
 void load_graph_kernels(cudaGraph_t g) {
   static std::mutex mu;
   static std::unordered_set<void*> loaded;  // a module loads once a process: each kernel asked once

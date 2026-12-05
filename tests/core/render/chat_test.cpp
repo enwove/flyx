@@ -8,6 +8,7 @@
 // a tool's definition, a call's arguments) put their text.
 //
 //   chat_test TINY.flyx CHAT_CASES.json TEMPLATES_DIR
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <fstream>
@@ -460,6 +461,7 @@ int main(int argc, char** argv) {
   ChatTemplate own;
   check(own.load(file, "", &err), "tiny.flyx's own template loads: " + err);
   check(std::string(own.format()) == "plain", std::string("tiny.flyx's template: plain, got ") + own.format());
+  check(own.stop_tokens().empty(), "the plain format: no stop tokens of its own beside the file's");
   RenderedChat r;
   std::vector<ChatMessage> hi{{"user", "hi", std::nullopt, {}, ""}};
   check(!own.render(hi, {ojson{{"type", "function"}, {"function", {{"name", "f"}}}}}, {}, &r, &err) &&
@@ -577,6 +579,46 @@ int main(int argc, char** argv) {
     const ojson req = ojson::parse(R"({"messages":[{"role":"user","content":[{"type":"text","text":""}]}]})");
     check(chat_from_anthropic(req, &ms, &ts, &err) && ms.size() == 1 && ms[0].role == "user" && ms[0].content.empty(),
           "Anthropic user message with single empty text block is preserved");
+  }
+
+  // gpt-oss's harmony template reads an assistant turn's thinking as `thinking`: a call's turn renders its analysis
+  // before the call, without the turn's content (the template refuses both), and once a final answer follows, the
+  // template drops the thinking of the turns before it.
+  {
+    ChatTemplate ct;
+    check(ct.load(file, read_file(dir + "/gpt-oss.jinja"), &err), "gpt-oss.jinja loads: " + err);
+    check(std::string(ct.format()) == "harmony", std::string("gpt-oss.jinja is harmony's, not ") + ct.format());
+    check(ct.stop_tokens() == std::vector<std::string>{"<|return|>", "<|call|>"},
+          "harmony: replies end at <|return|> and <|call|> (the engine's stop tokens beside the file's)");
+    const ojson req = ojson::parse(R"({"messages": [
+        {"role": "user", "content": "Weather in Paris?"},
+        {"role": "assistant", "content": "Let me check.", "reasoning_content": "Need the tool.",
+         "tool_calls": [{"id": "c1", "type": "function",
+                         "function": {"name": "get_weather", "arguments": "{\"location\": \"Paris\"}"}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "{\"temp\": 20}"},
+        {"role": "assistant", "content": "It is 20 C.", "reasoning_content": "Got it."},
+        {"role": "user", "content": "And Tokyo?"}],
+      "tools": [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object",
+                 "properties": {"location": {"type": "string"}}}}}]})");
+    std::vector<ChatMessage> msgs;
+    std::vector<ojson> tools;
+    check(messages_from_openai(req["messages"], &msgs, &err) && msgs.size() == 5 &&
+              tools_from_openai(req["tools"], &tools, &err),
+          "harmony conversation reads: " + err);
+    // The conversation up to the tool's result: the call's turn is the last assistant turn.
+    const std::vector<ChatMessage> to_result(msgs.begin(), msgs.begin() + std::min<size_t>(msgs.size(), 3));
+    RenderedChat r;
+    check(ct.render(to_result, tools, {}, &r, &err),
+          "harmony: a call's turn with thinking and content renders: " + err);
+    const size_t a = r.text.find("<|start|>assistant<|channel|>analysis<|message|>Need the tool.<|end|>"),
+                 c = r.text.find("<|start|>assistant to=functions.get_weather");
+    check(a != std::string::npos && c != std::string::npos && a < c && r.text.find("Let me check.") == std::string::npos,
+          "harmony: the call's turn renders its thinking as the analysis before the call, its content left out");
+    RenderedChat r2;
+    check(ct.render(msgs, tools, {}, &r2, &err) && r2.text.find("Need the tool.") == std::string::npos &&
+              r2.text.find("Got it.") == std::string::npos &&
+              r2.text.find("<|channel|>final<|message|>It is 20 C.<|end|>") != std::string::npos,
+          "harmony: after a final answer, the thinking of the turns before it is dropped");
   }
 
   std::printf("chat: %d renders compared with transformers\n", n);

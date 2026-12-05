@@ -1154,7 +1154,7 @@ bool parse_options(const char* text, BackendOptions* o, std::string* err) {
   return true;
 }
 
-// Whether the model's NVFP4 weights take NVFP4 inputs in passes of more than 16 rows (FLYX_ACT_NVFP4: the W4A4
+// Whether the model's NVFP4 weights take NVFP4 inputs in passes of more than 16 rows (FLYX_ACT_NVFP4_BF16: the W4A4
 // kernels): all of them or none, on a device that has those kernels, every K a multiple of 128 (their tile).
 // A contract this backend cannot compute fails here rather than turning into another one.
 bool nvfp4_inputs(const flyx_model_desc& desc, bool* on, std::string* err) {
@@ -1162,7 +1162,7 @@ bool nvfp4_inputs(const flyx_model_desc& desc, bool* on, std::string* err) {
   for (int i = 0; i < desc.n_weights; ++i) {
     const flyx_weight& w = desc.weights[i];
     if (!w.t || (w.t->dtype != FLYX_DT_NVFP4 && w.t->dtype != FLYX_DT_GGML_NVFP4)) continue;
-    if (w.activations != FLYX_ACT_NVFP4) {
+    if (w.activations != FLYX_ACT_NVFP4_BF16) {
       if (w.t->ndim == 2) ++without;  // 3D MoE experts always use bf16 activations (FLYX_ACT_FORMAT)
       continue;
     }
@@ -1175,6 +1175,75 @@ bool nvfp4_inputs(const flyx_model_desc& desc, bool* on, std::string* err) {
     return *err = "the model's NVFP4 weights take NVFP4 inputs, which this device or build cannot compute (use "
                   "--activations exact)", false;
   *on = with > 0;
+  return true;
+}
+
+bool mxfp4_pass_moe(const flyx_model_desc& desc, const flyx_moe_block& f, bool packed_blocks) {
+  auto mxfp4 = [&](int32_t w) {
+    return w >= 0 && w < desc.n_weights && desc.weights[w].t && desc.weights[w].t->dtype == FLYX_DT_GGML_MXFP4 &&
+           desc.weights[w].t->ndim == 3;
+  };
+  return packed_blocks && f.act == FLYX_MOE_SWIGLU_OAI && !f.separate_gate_up &&
+         (f.gate_up >= 0 ? mxfp4(f.gate_up) : mxfp4(f.gate) && mxfp4(f.up)) && mxfp4(f.down);
+}
+
+bool mxfp4_pass_model(const flyx_model_desc& desc, bool packed_blocks) {
+  bool any = false;
+  for (int i = 0; i < desc.n_blocks; ++i) {
+    if (desc.blocks[i].kind != FLYX_BLOCK_MOE) continue;
+    if (!mxfp4_pass_moe(desc, desc.blocks[i].moe, packed_blocks)) return false;
+    any = true;
+  }
+  return any;
+}
+
+bool wide_prefill_for(const flyx_model_desc& desc, const BackendOptions& o, int32_t* rows, uint64_t* free_bytes) {
+  *rows = 0;
+  *free_bytes = 0;
+  if (!mxfp4_pass_model(desc, o.packed_blocks)) return false;
+  int top_k = 0, experts = 0;  // the MoE blocks' one shape
+  for (int i = 0; i < desc.n_blocks; ++i) {
+    const flyx_block& b = desc.blocks[i];
+    if (b.kind != FLYX_BLOCK_MOE) continue;
+    if (top_k && (b.moe.top_k != top_k || b.moe.n_experts != experts)) return false;
+    top_k = b.moe.top_k;
+    experts = b.moe.n_experts;
+  }
+  int wide = 0;
+  uint64_t free = 0;
+  if (!gemm_tuning_wide_prefill(o.kernels.tuning, top_k, experts, &wide, &free)) return false;
+  *rows = wide;
+  *free_bytes = free;
+  return true;
+}
+
+bool mxfp4_inputs(const flyx_model_desc& desc, bool packed_blocks, std::string* err) {
+  // The experts of the MoE blocks the MXFP4 expert pass kernels take (mxfp4_pass_moe, the packing apart: said below)
+  std::vector<char> pass_experts(size_t(std::max(0, desc.n_weights)), 0);
+  for (int i = 0; i < desc.n_blocks; ++i) {
+    const flyx_block& b = desc.blocks[i];
+    if (b.kind != FLYX_BLOCK_MOE || !mxfp4_pass_moe(desc, b.moe, true)) continue;
+    for (const int32_t w : {b.moe.gate_up, b.moe.gate, b.moe.up, b.moe.down})
+      if (w >= 0 && w < desc.n_weights) pass_experts[size_t(w)] = 1;
+  }
+  for (int i = 0; i < desc.n_weights; ++i) {
+    const flyx_weight& w = desc.weights[i];
+    const bool mxfp8 = w.activations == FLYX_ACT_MXFP8 || w.activations == FLYX_ACT_MXFP8_Q8;
+    if (!w.t || (w.activations != FLYX_ACT_BF16 && !mxfp8)) continue;
+    const char* what = w.activations == FLYX_ACT_BF16 ? "bf16" : "MXFP8";
+    if (w.t->dtype != FLYX_DT_GGML_MXFP4 || w.t->ndim != 3)
+      return *err = std::string(w.t->name) + ": " + what + " inputs on CUDA are MXFP4 experts' alone", false;
+    if (!pass_experts[size_t(i)])
+      return *err = std::string(w.t->name) + ": " + what + " inputs on CUDA are gpt-oss's MXFP4 experts' alone (the "
+                    "clamped SwiGLU, gate and up stacked), which the MXFP4 expert pass kernels take; this model's "
+                    "MXFP4 experts take the GGML blocks' expert kernels, whose inputs are 8-bit (--activations q8)",
+             false;
+    if (!packed_blocks)
+      return *err = std::string(w.t->name) + ": " + what + " inputs on MXFP4 experts kept packed alone (the option "
+                    "blocks=bf16 decodes them, whose kernels take float32 inputs)", false;
+    if (mxfp8 && !moe_mxfp4_mxfp8_supported())
+      return *err = "MXFP8 inputs need block-scaled tensor cores this device or build does not have (sm_120)", false;
+  }
   return true;
 }
 
@@ -1275,7 +1344,9 @@ bool resolve_tuning(BackendOptions* r, std::string* why, int* arch_cc) {
 void settle_rows(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint64_t> free_after_weights) {
   const flyx_model_desc* desc = &d;
   m->need = row_needs(m);
-  for (int i = 0; i < desc->n_weights; ++i) m->need.q8 = m->need.q8 || desc->weights[i].activations == FLYX_ACT_Q8;
+  for (int i = 0; i < desc->n_weights; ++i)
+    m->need.q8 = m->need.q8 || desc->weights[i].activations == FLYX_ACT_Q8 ||
+                 desc->weights[i].activations == FLYX_ACT_MXFP8_Q8;
   // Prefill passes must start at multiples of the chunk to reproduce a longer pass (numerics.md: K).
   bool chunked = !m->states.gdn.empty();
   for (const GdnDims& gd : m->states.gdn) chunked = chunked && gdn_chunk_takes(gd);
@@ -1400,6 +1471,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
         ple_hot_bytes = opts ? opts->ple_hot_bytes : 0;
         break;
       }
+    if (!mxfp4_inputs(*desc, resolved.packed_blocks, &err)) return fail(err);
     if (resolved.vision == FLYX_VISION_DEV_AUTO) {
       size_t free_b = 0, total_b = 0;
       if (!gpu_memory(&free_b, &total_b) && cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
@@ -1437,16 +1509,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     m->graph_prices = graph_prices(dev_cc);
     if (m->verbose) {
       const std::string table = gemm_tuning_label(m->opt.kernels.tuning, arch_cc, dev_cc);
-      int q8 = 0, a4 = 0;  // the weights' inputs, as their file says
-      for (int i = 0; i < desc->n_weights; ++i) {
-        q8 += desc->weights[i].activations == FLYX_ACT_Q8;
-        a4 += desc->weights[i].activations == FLYX_ACT_NVFP4;
-      }
-      std::string inputs = q8 ? std::to_string(q8) + " weights 8-bit (every pass)" : "";
-      if (a4) inputs += (q8 ? ", " : "") + std::to_string(a4) + " weights NVFP4 (prefill)";
-      if (inputs.empty()) inputs = "exact";
-      std::fprintf(stderr, "flyx-cuda: options %s; tuning table %s; inputs %s\n", describe(m->opt).c_str(),
-                   table.c_str(), inputs.c_str());
+      std::fprintf(stderr, "flyx-cuda: options %s; tuning table %s\n", describe(m->opt).c_str(), table.c_str());
       if (!nvfp4_decode.empty()) std::fprintf(stderr, "flyx-cuda: NVFP4 decode %s\n", nvfp4_decode.c_str());
       if (!expert_path.empty()) std::fprintf(stderr, "flyx-cuda: expert path %s\n", expert_path.c_str());
     }
@@ -1760,8 +1823,10 @@ static int probe_qsa_fetch(int k_row_bytes, int v_row_bytes, int lane_bytes, int
       qsa_fetch_probe(v_host, v_dev, rows_dev, n, v_row_bytes, lane_bytes, stream);
     };
     rows_dev = static_cast<int*>(device_malloc(rows.size() * sizeof(int)));
-    CK(cudaMemcpy(rows_dev, rows.data(), rows.size() * sizeof(int), cudaMemcpyHostToDevice));
     CK(create_stream_flags(&stream, cudaStreamNonBlocking));
+    // The rows go on the fetch's stream: a cudaMemcpy from pageable memory can return before the device has them, and
+    // the kernels on this non-blocking stream do not wait for the legacy stream's copy.
+    CK(cudaMemcpyAsync(rows_dev, rows.data(), rows.size() * sizeof(int), cudaMemcpyHostToDevice, stream));
     CK(create_event_flags(&t0, cudaEventDefault));
     CK(create_event_flags(&t1, cudaEventDefault));
     fetch();
@@ -1808,7 +1873,7 @@ const flyx_backend_api kApi = {
     encode_vision, prefill_ex, estimate_load, draft_weights_active, replay_head, prepare_strata_advice,
     request_boundary, set_expert_residency, measure_link_rate, plan_facts, plan_apply, prefill_rows_like,
     expert_cold_routes, host_copy_rate, estimate_cold_routes, measure_attention, qsa_fetch_rate, seq_limits,
-    keep_lent_pages, vision_room, host_pinned,
+    keep_lent_pages, vision_room, host_pinned, warm_prefill_rows,
 };
 
 }  // namespace flyx::cuda

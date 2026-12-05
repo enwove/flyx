@@ -11,8 +11,9 @@ token for token.
 1. [Qwen3.8-27B on consumer GPUs](#1-qwen38-27b-on-consumer-gpus): decode and prefill on four cards, `flyx bench` on six, coding at 262K context, needle recall, DFlash2 ring memory.
 2. [Inkling-2-Mini with DSpark on consumer GPUs](#2-inkling-2-mini-with-dspark-on-consumer-gpus): plain against DSpark decode, prefill, Windows startup.
 3. [Speculative drafters on the RTX PRO 6000](#3-speculative-drafters-on-the-rtx-pro-6000): DSpine, DFlash2, DFlash and MTP on Qwen3.8-27B and Qwen3-8B; EAGLE-4; against Tencent's and SGLang's implementations.
-4. [MiniCPM5-1B with DV](#4-minicpm5-1b-with-dv-rtx-5060-ti-8-gb): DV drafting from private drafter inputs.
-5. [Benchmarking tools in this repo](#5-benchmarking-tools-in-this-repo).
+4. [gpt-oss-20b against llama.cpp, vLLM and SGLang](#4-gpt-oss-20b-against-llamacpp-vllm-and-sglang-rtx-pro-6000-rtx-5090): prefill, decode and accuracy for each activation format.
+5. [MiniCPM5-1B with DV](#5-minicpm5-1b-with-dv-rtx-5060-ti-8-gb): DV drafting from private drafter inputs.
+6. [Benchmarking tools in this repo](#6-benchmarking-tools-in-this-repo).
 
 ---
 
@@ -401,7 +402,7 @@ python -m sglang.launch_server --model-path Qwen3-8B --speculative-algorithm DSP
   --attention-backend flashinfer --speculative-draft-attention-backend triton --page-size 1 \
   --mem-fraction-static 0.65 --context-length 8192 --max-running-requests 8 --cuda-graph-bs-decode 1 2 4 8 \
   --trust-remote-code
-python -I bench/ab/sglang_bench.py plain_gsm8k.json --json sglang_gsm8k.json
+python -I bench/ab/server_bench.py plain_gsm8k.json --api sglang --json sglang_gsm8k.json
 ```
 
 Its column was measured on another RTX PRO 6000 Blackwell Server Edition (driver `620.70.06`). flyx on that host,
@@ -423,8 +424,8 @@ session; the six sets of the block-drafter tables above (the same md5s; 174 prom
 - **SGLang**: the EAGLE-4 release's SGLang (`0.5.23.dev252+eagle`, its `EAGLE_HARNESS` worker) on the same GPU and
   checkpoints, `--speculative-num-steps 12 --speculative-eagle-topk 4 --speculative-num-draft-tokens 16` (its
   configuration for this drafter), `--disable-overlap-schedule --mem-fraction-static 0.92 --context-length 16384`, fed
-  flyx's own prompt token ids one request at a time (`bench/ab/sglang_bench.py`, which counts decode speed as flyx
-  bench does).
+  flyx's own prompt token ids one request at a time (`bench/ab/server_bench.py --api sglang`, which counts decode
+  speed as flyx bench does).
 
 ```sh
 PYTHONPATH=python/convert python -m flyx_convert --model Qwen3.8-27B --draft Qwen3.8-27B-EAGLE4 -o q38-e4.flyx
@@ -434,7 +435,7 @@ flyx bench q38-e4.flyx --prompts S -n 256 --json R.json --drafter eagle4        
 flyx bench q38-e4.flyx --prompts S -n 256 --json R.json --drafter eagle4 --no-draft-trees
 sglang serve --model-path Qwen3.8-27B --speculative-algorithm EAGLE_HARNESS --speculative-draft-model-path \
   Qwen3.8-27B-EAGLE4 --speculative-num-steps 12 --speculative-eagle-topk 4 --speculative-num-draft-tokens 16 ...
-python -I bench/ab/sglang_bench.py PLAIN.json --json SGL.json [--same-as SGL_PLAIN.json]
+python -I bench/ab/server_bench.py PLAIN.json --api sglang --json SGL.json [--same-as SGL_PLAIN.json]
 ```
 
 Decode `tok/s` (tokens a round). Every flyx answer is its plain decoding's, token for token, in every configuration
@@ -462,7 +463,141 @@ chunk apart, 24.6 -> 30.6 tok/s on this GPU (the 27B's decode GEMMs 1.1-1.35 -> 
 
 ---
 
-## 4. MiniCPM5-1B with DV (RTX 5060 Ti 8 GB)
+## 4. gpt-oss-20b against llama.cpp, vLLM and SGLang (RTX PRO 6000, RTX 5090)
+
+One RTX PRO 6000 Blackwell Server Edition in the cloud (96 GB, driver `620.70.06`); flyx built with
+`cmake --preset dev -DFLYX_CUDA_ARCHS=120-real` and CUDA 13.0; greedy, up to 1024 new tokens a prompt, each prompt alone
+and in a fresh session, section 3's prompt sets, the chat template as flyx renders it (harmony, its default reasoning),
+every engine fed the same token ids. Each flyx mode ran on the same GPU as the engine whose activations it matches,
+right after it (the engine stopped first); `mxfp8` and `mxfp8/q8` on another such GPU, alone:
+
+- **llama.cpp** (`2a8bf0f5`, CUDA 12.9; `llama-server -ngl 999 -c 8192 -np 1 -fa on`) and **flyx**:
+  `ggml-org/gpt-oss-20b-GGUF` at `41e8a94d`, `gpt-oss-20b-MXFP4.gguf` (sha256 `27cd6c43...6ae35901`: MXFP4 experts,
+  Q8_0 attention, embedding and head). llama.cpp's experts take 8-bit inputs (`q8_1`), as flyx's `q8`.
+- **vLLM** 0.34.0 (FlashInfer attention; Marlin MXFP4 MoE: bf16 inputs, flyx's `bf16`) and **SGLang** 0.5.23
+  (FlashInfer's CUTLASS MXFP4 MoE: MXFP8 inputs, flyx's `mxfp8`), CUDA 12.9: `openai/gpt-oss-20b` at `6cee5e81` (the
+  same MXFP4 experts, bf16 elsewhere); each the faster of its runs with its prefix cache (the default) and without
+  (`--no-enable-prefix-caching`, `--disable-radix-cache`).
+
+`--activations` (docs/models.md, Precision) names the experts' inputs as PREFILL/DECODE; `mxfp8/q8` has no engine of
+its own (MXFP8 in prefill, llama.cpp's 8 bits in rounds). In brackets, how much faster flyx is than the engine of its
+activations.
+Prefill: flyx's `prefill_ms` (in the process), the others' time to the first streamed token over HTTP (a millisecond or
+two of request handling); the first prompt of GSM8K, every engine's first set, left out. Decode: the tokens after the
+first over the time from the first to the last (`bench/ab/server_bench.py` for the others).
+
+Prefill, ms a prompt:
+
+| | GSM8K | MATH-500 | HumanEval | MBPP | MT-Bench | chat |
+|---|---|---|---|---|---|---|
+| llama.cpp (q8) | 39.3 | 35.8 | 35.6 | 35.8 | 31.6 | 28.5 |
+| flyx `q8` | 17.3 (+127%) | 19.2 (+87%) | 19.4 (+83%) | 17.9 (+100%) | 16.0 (+98%) | 13.8 (+107%) |
+| vLLM (bf16) | 16.7 | 16.9 | 17.5 | 16.8 | 14.7 | 14.3 |
+| flyx `bf16` | 14.3 (+17%) | 15.8 (+7%) | 15.7 (+11%) | 14.8 (+13%) | 13.5 (+9%) | 11.7 (+22%) |
+| SGLang (mxfp8) | 18.0 | 20.2 | 16.4 | 16.4 | 14.7 | 13.9 |
+| flyx `mxfp8` | **12.2** (+48%) | 12.4 (+63%) | **12.6** (+30%) | 12.2 (+34%) | **11.3** (+30%) | 10.4 (+34%) |
+| flyx `mxfp8/q8` | 12.2 | **12.4** | 12.6 | **12.2** | 11.4 | **10.4** |
+
+Decode, tok/s:
+
+| | GSM8K | MATH-500 | HumanEval | MBPP | MT-Bench | chat |
+|---|---|---|---|---|---|---|
+| llama.cpp (q8) | 314.5 | 318.4 | 318.2 | 319.3 | 318.7 | 319.5 |
+| flyx `q8` | 384.0 (+22%) | 386.8 (+21%) | 386.9 (+22%) | 386.7 (+21%) | 386.8 (+21%) | 387.0 (+21%) |
+| vLLM (bf16) | 255.4 | 255.6 | 255.7 | 255.9 | 255.8 | 255.9 |
+| flyx `bf16` | 363.6 (+42%) | 365.2 (+43%) | 365.3 (+43%) | 365.3 (+43%) | 365.4 (+43%) | 365.5 (+43%) |
+| SGLang (mxfp8) | 245.2 | 245.0 | 244.8 | 245.1 | 244.9 | 245.1 |
+| flyx `mxfp8` | 363.9 (+48%) | 364.8 (+49%) | 364.9 (+49%) | 364.8 (+49%) | 364.9 (+49%) | 365.1 (+49%) |
+| flyx `mxfp8/q8` | **386.5** | **387.4** | **387.5** | **387.3** | **387.5** | **387.7** |
+
+Every flyx mode is faster than the engine of its activations on every set: `q8` prefills 83-127% faster than
+llama.cpp and decodes 21-22% faster; `bf16` 7-22% and 42-43% faster than vLLM; `mxfp8` 30-63% and 48-49% faster
+than SGLang. `mxfp8/q8` prefills as fast as `mxfp8` and decodes as fast as `q8`.
+
+Against the exact path's distributions (`bench/quality/kld`, `--activations exact` saved, 2048 positions of
+`bench/prompts/prompt_6k.txt` and `bench/quality/texts/zh.txt` from position 64, teacher forced: a 64-token prefill,
+then a round of one row a position, so `mxfp8/q8` differs from `q8` in those 64 positions' MXFP8 prefill alone),
+measured on a later build than the tables above (PR #72 at `49149511`). A few near ties dominate each mean: a change
+of prefill bits alone moves them 20-30%, so the same top-1 is the steadier comparison of the modes:
+
+| `--activations` | KL | same top-1 |
+|---|---|---|
+| `q8` (the default) | 0.0072 | 95.3% |
+| `bf16` | 0.0080 | 96.1% |
+| `mxfp8` | 0.0199 | 92.0% |
+| `mxfp8/q8` | 0.0119 | 94.7% |
+
+With prompt lookup (`flyx bench` without `--no-spec`), `q8` decodes 2-13% faster still, every answer plain
+decoding's token for token.
+
+```sh
+# flyx (S: each set of section 3's sets/; A: q8, bf16, mxfp8 or mxfp8/q8)
+flyx bench gpt-oss-20b-MXFP4.gguf --prompts S -n 1024 --no-spec --activations A --json flyx_S.json
+flyx bench gpt-oss-20b-MXFP4.gguf --prompts S -n 1024 --json flyx_lookup_S.json
+# the others, each server up alone on the GPU, the flyx record's prompts token for token
+llama-server -m gpt-oss-20b-MXFP4.gguf -ngl 999 -c 8192 -np 1 -fa on --port 8080
+python -I bench/ab/server_bench.py flyx_S.json --api llamacpp --json llamacpp_S.json
+vllm serve gpt-oss-20b --served-model-name gpt-oss-20b --max-model-len 8192 --gpu-memory-utilization 0.85 \
+  [--no-enable-prefix-caching]
+python -I bench/ab/server_bench.py flyx_S.json --api vllm --model gpt-oss-20b --json vllm_S.json
+python -m sglang.launch_server --model-path gpt-oss-20b --context-length 8192 --mem-fraction-static 0.8 \
+  [--disable-radix-cache]
+python -I bench/ab/server_bench.py flyx_S.json --api sglang --json sglang_S.json
+```
+
+### RTX 5090
+
+One RTX 5090 in the cloud (32 GB, driver `595.112.07`), the same models, prompt sets, token ids and procedure as
+above: flyx at PR #72's `2de656fa` (CUDA 13.0, `120-real`), llama.cpp `2a8bf0f5` (CUDA 12.9, `-t 12`: the
+container's CPU quota), vLLM 0.34.0 and SGLang 0.5.23 (CUDA 12.9).
+
+Prefill, ms a prompt:
+
+| | GSM8K | MATH-500 | HumanEval | MBPP | MT-Bench | chat |
+|---|---|---|---|---|---|---|
+| llama.cpp (q8) | 37.4 | 43.5 | 44.5 | 41.5 | 40.8 | 39.6 |
+| flyx `q8` | 12.0 (+211%) | 12.5 (+249%) | 13.1 (+240%) | 12.3 (+238%) | 10.9 (+275%) | 9.9 (+299%) |
+| vLLM (bf16) | 18.5 | 21.2 | 21.4 | 20.6 | 20.1 | 18.2 |
+| flyx `bf16` | 12.4 (+50%) | 12.9 (+64%) | 13.5 (+58%) | 12.6 (+63%) | 11.1 (+81%) | 10.0 (+83%) |
+| SGLang (mxfp8) | 16.9 | 18.2 | 16.9 | 17.0 | 16.2 | 16.4 |
+| flyx `mxfp8` | 11.5 (+47%) | **11.7** (+56%) | 12.3 (+37%) | **11.7** (+46%) | 10.4 (+55%) | 9.2 (+78%) |
+| flyx `mxfp8/q8` | **11.5** | 11.7 | **12.3** | 11.7 | **10.3** | **9.2** |
+
+Decode, tok/s:
+
+| | GSM8K | MATH-500 | HumanEval | MBPP | MT-Bench | chat |
+|---|---|---|---|---|---|---|
+| llama.cpp (q8) | 329.1 | 320.6 | 324.3 | 325.7 | 325.7 | 326.6 |
+| flyx `q8` | 423.4 (+29%) | **425.3** (+33%) | **426.1** (+31%) | **426.8** (+31%) | **427.2** (+31%) | **427.3** (+31%) |
+| vLLM (bf16) | 289.3 | 288.8 | 289.0 | 288.9 | 289.0 | 289.1 |
+| flyx `bf16` | 340.5 (+18%) | 341.7 (+18%) | 341.7 (+18%) | 341.7 (+18%) | 341.9 (+18%) | 341.9 (+18%) |
+| SGLang (mxfp8) | 270.0 | 268.9 | 268.6 | 269.1 | 268.7 | 268.9 |
+| flyx `mxfp8` | 355.4 (+32%) | 356.3 (+33%) | 356.4 (+33%) | 356.3 (+32%) | 356.5 (+33%) | 356.8 (+33%) |
+| flyx `mxfp8/q8` | **424.4** | 424.5 | 425.7 | 425.4 | 426.0 | 425.9 |
+
+Long prompts (lp.jsonl's prompts of 4K to 128K tokens, one each, `--ctx 131072`, no prefix cache), time to the first
+token, ms: flyx the mean of two runs; llama.cpp and vLLM the mean of their first two passes, SGLang of the two after a
+warm-up pass:
+
+| prompt tokens | 4,096 | 16,384 | 65,536 | 131,000 |
+|---|---|---|---|---|
+| llama.cpp (q8) | 1,117 ¹ | 862 | 4,852 | 13,777 |
+| flyx `q8` | 106 ¹ | 530 (+63%) | 3,662 (+32%) | 11,444 (+20%) |
+| vLLM (bf16) | 202 | 758 | 4,771 | 14,274 |
+| flyx `bf16` | 128 (+57%) | 609 (+24%) | 3,961 (+20%) | 11,993 (+19%) |
+| SGLang (mxfp8) | 112 | 484 | 3,908 | 13,238 |
+| flyx `mxfp8` | 76 (+47%) | 412 (+17%) | **3,177** (+23%) | **10,431** (+27%) |
+| flyx `mxfp8/q8` | **76** | **412** | 3,181 | 10,462 |
+
+¹ llama.cpp's passes took 468 and 1,766 ms at 4K (a third, 242); against the fastest of them flyx `q8` is 128% faster.
+
+Every flyx mode is faster than the engine of its activations on every set and at every length: `q8` prefills 211-299%
+faster than llama.cpp and decodes 29-33% faster; `bf16` 50-83% and 18% faster than vLLM; `mxfp8` 37-78% and 32-33%
+faster than SGLang; at 128K tokens each 19-27% faster.
+
+---
+
+## 5. MiniCPM5-1B with DV (RTX 5060 Ti 8 GB)
 
 Hardware: RTX 5060 Ti 8 GB, driver `610.88`, CUDA `13.5`, Windows 11 (native, MSVC), the desktop holding about 3.3 GB of the GPU. Model: `openbmb/MiniCPM5-1B` in BF16, its DV files made from bifill-dv's checkpoints on Hugging Face (`panmz/bifill-dv`, a private repository: without access to it the DV rows below cannot be reproduced; [models](models.md) has the commands, [DV](design/dv.md#the-description-and-the-file-abi-42) the files), binary16 K/V (`--kv 16`). Prompts: GSM8K's first 100 test questions as bifill-dv prompts them (`gsm8k_test.jsonl`, made from the public `openai/gsm8k` as below; the instruction below after each), greedy, at most 512 new tokens. Every DV run generates plain decoding's tokens for all 100 (`tests/e2e/check_dv.py`).
 
@@ -517,7 +652,7 @@ done
 
 ---
 
-## 5. Benchmarking tools in this repo
+## 6. Benchmarking tools in this repo
 
 | Tool | Purpose & Command |
 |---|---|
@@ -528,11 +663,11 @@ done
 | `bench/tiers/run_tiers.sh` + `bench/tiers/tiers_table.py` | One model's quantization tiers against its drafters on those workloads: decode speed, size, peak VRAM, KL against the unquantized model, every drafted text checked against plain decoding; every tier and drafter loaded on a real card of each size, with a display and headless, at each RAM size (`--vram-reserve`; `--ram-reserve` with `--kv-ram auto`, so that K/V and streamed layers share half of it) for the context it gets and timed there (flyx streams layers from RAM to hold a context the card cannot), and two tiers to offer per card, drafted at 100 tok/s or faster (the best KL with 32K of context, the best with the model's own), several models' merged into one card table by perplexity; the recommended tiers packed with their drafters in order (`flyx pack`), checked to decode as their GGUFs do and to load on a real card as measured, and the repository's `flyx-tiers.json` that `flyx run` picks a card's tier by. A configuration file per model (`bench/tiers/models/`); the steps and checks are [`bench/tiers/README.md`](../bench/tiers/README.md). |
 | `bench/prompts/` | Fixed prefill prompt fixtures (`p512.txt`, `long.txt`, `prompt_6k.txt`), and the long chat prompts and the prompt sets DV is measured on. |
 | `bench/replay/agent_replay.py` | Multi-turn tool-using OpenAI replay measuring recomputed prompt tokens and TTFT p50/p95. |
-| `cuda_bench` | Kernel microbenchmarks (`gemm`, `skinny`, `fp4`, `decode`, `tc`, `w4a4`, `w12`, `pick`, `gdn`, `attn`, `flash`, `mlp`, `blocks`, `q8runs`, `rounds`, `moe`, `strata`, `mma`, `host_read`, `graphs`) and tuning table generator (`cuda_bench tune [FAMILIES] [FILE.gguf...] [NxK...]`; NxK: a model's bf16 GEMMs alone, for a table that inherits the rest). |
+| `cuda_bench` | Kernel microbenchmarks (`gemm`, `skinny`, `planes`, `planes4`, `fp4`, `decode`, `tc`, `w4a4`, `w12`, `pick`, `gdn`, `attn`, `flash`, `mlp`, `blocks`, `q8runs`, `rounds`, `moe`, `moe_pass`, `route`, `strata`, `mma`, `host_read`, `graphs`) and tuning table generator (`cuda_bench tune [FAMILIES] [FILE.gguf...] [NxK...]`; NxK: a model's bf16 GEMMs alone, for a table that inherits the rest). |
 | `tree_bench` | Speculative tree verification latency and acceptance: `tree_bench MODEL [--ctx-at P] [--widths 1,15,31,63] [--drafted T]` (every width timed from the same context; trees of up to 63 drafts where the backend lowers them). |
 | `flyx bench --prompts` | A prompt set (`{"question"}`, `{"messages"}` or `{"ids"}` a line), every prompt's tokens and rounds in the `--json` record: `flyx bench MODEL --prompts FILE.jsonl [--suffix S] [--limit N] --json OUT.json`; `tests/e2e/check_dv.py` scores and compares such records. |
 | `bench/ab/paired_records.sh`, `bench/ab/summarize_records.py`, `bench/ab/same_runs.py` | Two builds' `flyx bench --prompts` runs in turns (waiting for a quiet GPU), their medians, and whether two runs give the same answers and rounds. |
-| `bench/ab/sglang_bench.py` | A `flyx bench --prompts` record's prompts, token for token, through an SGLang server: its decode tok/s as flyx counts it, its tokens a round, and how many answers are the record's (section 3). |
+| `bench/ab/server_bench.py` | A `flyx bench --prompts` record's prompts, token for token, through an SGLang, vLLM or llama.cpp server: its decode tok/s as flyx counts it, its time to the first token, its tokens a round (SGLang's), and how many answers are the record's (sections 3 and 4). |
 | `bench/replay/dv_choice` | DV's per-round choice replayed on recorded rounds (`bench/replay/dv_traces/`), each constant set otherwise: `python -I bench/replay/dv_choice.py table BUILD/bin/dv_choice`. |
 | `bench/trace/dv_round_kernels.py` | Where a DV round's time goes, from an `nsys` trace of DV's rounds with graphs off. |
 | `bench/trace/` | CUPTI kernel timeline analysis (`gaps.py`, `layer_times.py`, `per_matrix.py`, `prefill_kinds.py`). |

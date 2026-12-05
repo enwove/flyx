@@ -113,13 +113,19 @@ jinja::value to_jinja_value(const ojson& j, bool mark_input, int depth = 0) {
   return jinja::mk_val<jinja::value_none>();
 }
 
-// The message as transformers hands it to a template, built directly as a marked jinja::value_object.
-jinja::value message_to_jinja(const ChatMessage& m) {
+// The message as transformers hands it to a template, built directly as a marked jinja::value_object.  thinking_key:
+// the template's own name for an assistant turn's thinking (interfaces::Chat::thinking_key), given beside
+// reasoning_content; a turn with tool calls and thinking then goes without its content, which such a template refuses
+// beside it.
+jinja::value message_to_jinja(const ChatMessage& m, const char* thinking_key) {
   auto obj = jinja::mk_val<jinja::value_object>();
-  obj->val_obj.reserve(5);
-  obj->unordered.reserve(5);
+  obj->val_obj.reserve(6);
+  obj->unordered.reserve(6);
   insert_input_lit(obj, "role", make_jinja_string(m.role, true));
-  if (!m.parts.empty()) {
+  const bool thinking = thinking_key && m.role == "assistant" && m.reasoning;
+  if (thinking && !m.tool_calls.empty()) {
+    // no content: the thinking is the turn's analysis message
+  } else if (!m.parts.empty()) {
     auto parts = jinja::mk_val<jinja::value_array>();
     parts->val_arr.reserve(m.parts.size());
     for (const auto& p : m.parts) {
@@ -137,7 +143,8 @@ jinja::value message_to_jinja(const ChatMessage& m) {
     insert_input_lit(obj, "content", make_jinja_string(m.content, true));
   }
   if (m.reasoning) insert_input_lit(obj, "reasoning_content", make_jinja_string(*m.reasoning, true));
-  else if (!m.reasoning_json.is_null())
+  if (thinking) insert_input_lit(obj, thinking_key, make_jinja_string(*m.reasoning, true));
+  if (!m.reasoning && !m.reasoning_json.is_null())
     insert_input_lit(obj, "reasoning_content", to_jinja_value(m.reasoning_json, true, 2));
   if (!m.tool_calls.empty()) {
     auto calls = jinja::mk_val<jinja::value_array>();
@@ -505,7 +512,8 @@ struct ChatTemplate::Impl {
     }
     auto messages_val = jinja::mk_val<jinja::value_array>();
     messages_val->val_arr.reserve(count);
-    for (size_t i = 0; i < count; ++i) messages_val->push_back(message_to_jinja(msgs[i]));
+    const char* thinking_key = chat->thinking_key();
+    for (size_t i = 0; i < count; ++i) messages_val->push_back(message_to_jinja(msgs[i], thinking_key));
     ctx.set_val("messages", std::move(messages_val));
     if (!tools.empty()) {
       auto tools_val = jinja::mk_val<jinja::value_array>();
@@ -898,12 +906,22 @@ std::string ChatTemplate::reply_grammar(const std::vector<ojson>& tools, const R
   return impl_ ? impl_->chat->reply_grammar(tools, rules, r.in_reasoning) : std::string();
 }
 
+bool ChatTemplate::writes_reply_grammars() const { return impl_ && impl_->chat->writes_reply_grammars(); }
+
 std::vector<std::string> ChatTemplate::reply_tokens() const {
   return impl_ ? impl_->chat->reply_tokens() : std::vector<std::string>();
 }
 
+std::vector<std::string> ChatTemplate::stop_tokens() const {
+  return impl_ ? impl_->chat->stop_tokens() : std::vector<std::string>();
+}
+
 bool ChatTemplate::thinking_markers(std::string* open, std::string* close) const {
   return impl_ && impl_->chat->thinking_markers(open, close);
+}
+
+const interfaces::SpentBudget* ChatTemplate::spent_budget(bool calls) const {
+  return impl_ ? impl_->chat->spent_budget(calls) : nullptr;
 }
 
 std::unique_ptr<OutputParser> ChatTemplate::parser(const RenderedChat& r, const std::vector<ojson>* tools) const {

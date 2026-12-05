@@ -31,6 +31,7 @@ inline constexpr const char* kPlan = "FLYX_PLAN";
 inline constexpr const char* kPlanCalibration = "FLYX_PLAN_CALIBRATION";
 inline constexpr const char* kWidePrefill = "FLYX_WIDE_PREFILL";
 inline constexpr const char* kLoadReads = "FLYX_LOAD_READS";
+inline constexpr const char* kWarmPrefill = "FLYX_WARM_PREFILL";
 
 // Server & CLI
 inline constexpr const char* kApiKey = "FLYX_API_KEY";

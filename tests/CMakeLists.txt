@@ -220,6 +220,7 @@ flyx_add_unit_test(document_test core/document/document_test.cpp)
 add_test(NAME document_reader COMMAND document_test)
 flyx_add_unit_test(tags_test models/formats/tags_test.cpp)
 flyx_add_unit_test(qwen35_format_test models/formats/qwen35_test.cpp)
+flyx_add_unit_test(harmony_format_test models/formats/harmony_test.cpp)
 flyx_add_unit_test(grammar_test models/formats/grammar_test.cpp)
 flyx_add_unit_test(xgrammar_local_changes_test third_party/xgrammar/local_changes_test.cpp flyx_xgrammar)
 flyx_add_unit_test(telemetry_test core/exec/telemetry_test.cpp)
@@ -241,6 +242,7 @@ flyx_add_unit_test(pass_width_test core/plan/pass_width_test.cpp)
 flyx_add_unit_test(load_fit_test core/plan/load_fit_test.cpp)
 flyx_add_unit_test(file_fit_test core/plan/file_fit_test.cpp)
 flyx_add_unit_test(prefill_loan_test core/plan/prefill_loan_test.cpp)
+flyx_add_unit_test(prefill_chunk_test core/exec/prefill_chunk_test.cpp)
 flyx_add_unit_test(golden_test e2e/golden_test.cpp)
 flyx_add_unit_test(gguf_test core/modelfile/gguf_test.cpp)
 flyx_add_unit_test(ggml_test ops/dtype/ggml_test.cpp)
@@ -548,6 +550,7 @@ add_test(NAME drafter_speeds COMMAND drafter_speeds_test)
 # GET /v1/hub/search's pages for a query: GGUF repositories and safetensors drafters paged together (a stand-in Hub).
 add_test(NAME hub_search COMMAND hub_search_test)
 add_test(NAME chat_replies COMMAND tags_test)
+add_test(NAME chat_harmony COMMAND harmony_format_test)
 # Qwen3.5's own renderer against the Jinja engine on generated conversations, and its calls read back.
 add_test(NAME chat_qwen35 COMMAND qwen35_format_test ${ASSETS}/tiny.flyx
                                   ${CMAKE_SOURCE_DIR}/tests/core/render/templates/qwen3.5.jinja)
@@ -606,16 +609,23 @@ add_test(NAME file_fit COMMAND file_fit_test)
 # Prefill loans: temporarily lending cold resident experts during prefill to widen passes, priced with separate lend
 # and return rates, workspace alloc/free overhead, host budget, and kJointTie (no model, no GPU).
 add_test(NAME prefill_loan COMMAND prefill_loan_test)
+# The rows of a prefill pass of an automatic size: by the memory the weights leave and the model's MoE blocks (no
+# model, no GPU).
+add_test(NAME prefill_chunk COMMAND prefill_chunk_test)
 # The round plans: a drafter whose state follows its own rounds (DV) beside plain decoding's and lookup's (pinned:
 # alone) where the backend runs them, else as without it.
 add_test(NAME round_plans COMMAND plans_test)
 # A reply's text: characters shown whole, stop strings, which tokens count as shown (the tiny model's tokenizer).
 add_test(NAME reply_text COMMAND reply_text_test ${ASSETS}/tiny.flyx)
 # The request pipeline every entry point shares, on the tiny model (float64 backend) with Qwen3.5's template; a raw
-# prompt on the tiny Llama, whose tokenizer puts <s> before a text (MiniCPM5's post-processor).
+# prompt on the tiny Llama, whose tokenizer puts <s> before a text (MiniCPM5's post-processor); a thinking budget's
+# markers on the tiny gpt-oss's tokenizer (harmony's control tokens), and where its replies end: the file's stop
+# tokens, and harmony's <|return|> and <|call|> under harmony's template alone, in the file and in a copy of it that
+# names <|endoftext|> as its end.
 add_test(NAME request COMMAND request_test ${ASSETS}/tiny.flyx
                                  ${CMAKE_SOURCE_DIR}/tests/core/render/templates/qwen3.5.jinja
-                                 ${ASSETS}/tiny_llama.flyx)
+                                 ${ASSETS}/tiny_llama.flyx ${ASSETS}/tiny_gpt_oss.gguf)
+set_tests_properties(request PROPERTIES FIXTURES_REQUIRED "assets;gguf_assets")
 add_test(NAME ref_sums COMMAND sums_test)
 add_test(NAME vision COMMAND vision_test)
 set_tests_properties(vision PROPERTIES WORKING_DIRECTORY "$<TARGET_FILE_DIR:vision_test>")
@@ -669,6 +679,9 @@ flyx_add_py_test(numerics ${CMAKE_SOURCE_DIR}/tools/check_numerics.py ARGS ${CMA
 flyx_add_py_test(docs ${CMAKE_SOURCE_DIR}/tools/check_docs.py ARGS ${CMAKE_SOURCE_DIR})
 flyx_add_py_test(check_glibc ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_glibc_test.py LABELS tools smoke)
 flyx_add_py_test(plan_calibrate ${CMAKE_CURRENT_SOURCE_DIR}/tools/plan_calibrate_test.py LABELS tools smoke)
+# tools/check_ptx.py's scan on PTX the test writes (a read no path has written found, the reads some path has written
+# not) and its PTX commands from a build tree's compile command: no toolkit.  The scan of a build is docs/testing.md's.
+flyx_add_py_test(check_ptx ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_ptx_test.py LABELS tools smoke)
 # The release ZIP, made by the first PowerShell found (Windows PowerShell, which packaging/package_windows.ps1 runs in),
 # expands with the Expand-Archive of each one installed.
 set(FLYX_POWERSHELLS)
@@ -783,7 +796,7 @@ flyx_add_golden_test(golden_cpu_ref_dflash ARGS cpu_ref dflash)
 flyx_add_golden_test(golden_cpu_ref_dflash8 ARGS cpu_ref dflash8)  # a block of 8
 flyx_add_golden_test(golden_cpu_ref_qwen3_dflash ARGS cpu_ref qwen3 ${ASSETS}/tiny_qwen3_dflash.flyx - dflash)
 
-set_tests_properties(tokenizer tokenizer_minicpm5 chat chat_qwen35 reply_grammars request reply_text
+set_tests_properties(tokenizer tokenizer_minicpm5 chat chat_qwen35 reply_grammars reply_text
                      scheduler_cpu_ref scheduler_queue scheduler_prewarmed_history scheduler_raw_clients
                      scheduler_interrupted_prewarm scheduler_session_budget scheduler_mixed_capacity
                      scheduler_reassigned_prewarm scheduler_repeated_prewarm scheduler_marked_system scheduler_session_keys
@@ -852,7 +865,8 @@ if(TARGET flyx-cuda)
   set_tests_properties(strata_copy_bytes_cuda PROPERTIES FIXTURES_REQUIRED "assets;inkling2_models;qwen4exp_models")
   # The load estimate's session and prefill buffers (ABI 63) against the opened model's: the tiny Qwen3.5 (gated delta
   # net layers among attention ones, alone and with its MTP layer), the tiny Llama in NVFP4, Inkling-2 (sliding
-  # windows) and Qwen4Exp (with and without per-layer embeddings; its wide one at 8 of 32 experts, the rest mapped).
+  # windows), Qwen4Exp (with and without per-layer embeddings; its wide one at 8 of 32 experts, the rest mapped) and
+  # gpt-oss (MXFP4 experts; sliding windows whose caches stay binary16 beside FP8 ones).
   add_dependencies(runtime_estimate_test flyx-cuda)
   flyx_register_test(runtime_estimate_cuda runtime_estimate_test cuda ${ASSETS}/tiny.flyx ${ASSETS}/tiny.flyx:mtp
                      ${ASSETS}/tiny.flyx:dflash2 ${ASSETS}/tiny_dspine.flyx:dspine ${ASSETS}/tiny_eagle4.flyx:eagle4
@@ -863,8 +877,9 @@ if(TARGET flyx-cuda)
                      ${qwen4exp_assets}/qwen4exp_coder.gguf
                      ${qwen4exp_assets}/qwen4exp_coder.gguf+${qwen4exp_assets}/qwen4exp_dspark.gguf:dspark
                      ${qwen4exp_assets}/qwen4exp_parent.gguf
-                     ${qwen4exp_assets}/qwen4exp_wide.gguf@8)
-  set_tests_properties(runtime_estimate_cuda PROPERTIES FIXTURES_REQUIRED "assets;inkling2_models;qwen4exp_models")
+                     ${qwen4exp_assets}/qwen4exp_wide.gguf@8
+                     ${ASSETS}/tiny_gpt_oss_hd64.gguf)
+  set_tests_properties(runtime_estimate_cuda PROPERTIES FIXTURES_REQUIRED "assets;gguf_assets;inkling2_models;qwen4exp_models")
 
   # Packed block weights against the float64 backend on the same files; the generic regions too.  Programmatic
   # dependent launch (each kernel starts while the one before finishes) on and off: the same tokens.  Whatever the
@@ -886,6 +901,11 @@ if(TARGET flyx-cuda)
   # head 16 rows at a time; Q8_0, and Q4_K for the K types' round kernels.
   flyx_add_golden_test(golden_cuda_quant_q8_0 ARGS cuda quant ${ASSETS}/quant_Q8_0.gguf FIXTURES gguf_assets)
   flyx_add_golden_test(golden_cuda_quant_q4_k ARGS cuda quant ${ASSETS}/quant_Q4_K.gguf FIXTURES gguf_assets)
+  # The tiny gpt-oss at gpt-oss's head dimension, 64 (tiny_gpt_oss_hd64.gguf), held to its own plain decoding
+  # (golden_gpt_oss_plain.json): tree rounds of up to 63 drafts on wide rows, whose rows attn_prep takes to their
+  # depths' positions (not the pass kernel it takes for heads of 64 without a tree).
+  flyx_add_golden_test(golden_cuda_gpt_oss_hd64 ARGS cuda gpt_oss_plain ${ASSETS}/tiny_gpt_oss_hd64.gguf
+                       FIXTURES gguf_assets)
   set_tests_properties(gguf_cuda_unfused gguf_cuda_pdl gguf_cuda_no_pdl PROPERTIES FIXTURES_REQUIRED gguf_assets)
 
   # A family of kernels a file (op_test_*.cu), helpers in op_test.cuh, main() in op_test.cu.
@@ -894,7 +914,7 @@ if(TARGET flyx-cuda)
                  backends/cuda/op_test_head.cu backends/cuda/op_test_sampling.cu backends/cuda/op_test_layers.cu
                  backends/cuda/op_test_dv.cu backends/cuda/op_test_vision.cu
                  backends/cuda/op_test_inkling2.cu backends/cuda/op_test_dspine.cu backends/cuda/op_test_separate.cu
-                 backends/cuda/op_test_hybrid.cu
+                 backends/cuda/op_test_hybrid.cu backends/cuda/op_test_gpt_oss.cu
                  ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cpu_gate_up.cpp
                  ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/hybrid_pool.cpp
                  ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_pool.cpp
@@ -924,14 +944,17 @@ if(TARGET flyx-cuda)
   flyx_add_golden_test(golden_cuda_nvfp4 ARGS cuda nvfp4)
   # The weights copied from the core's unbuffered reads of the file (FLYX_LOAD_READS=on: every range from the disk,
   # none tested for the file cache) give the same tokens as through the mapping. Each load reads something, no byte
-  # twice, and takes every range it begins. Covered: the GGML blocks the tiny Q4_K model packs, and a MoE model's
+  # twice, and takes every range it begins. Covered: the GGML blocks the tiny Q4_K model packs, a MoE model's
   # expert planes queued ahead of the weights between them (qwen4exp load-reads: every expert byte from the core's
-  # reads, at full residency and on the mapped path). The bf16 and NVFP4 tiny models make no read: every tensor of
-  # theirs is under upload_staged's 1 MiB cut, copied from the mapping.
+  # reads, at full residency and on the mapped path), and gpt-oss's gate and up stacked at load, a run of each one's
+  # rows a staging chunk (gguf load-reads: the same, on the tiny gpt-oss's MXFP4 experts). The bf16 and NVFP4 tiny
+  # models make no read: every tensor of theirs is under upload_staged's 1 MiB cut, copied from the mapping.
   flyx_add_golden_test(golden_cuda_quant_q4_k_load_reads ARGS cuda quant ${ASSETS}/quant_Q4_K.gguf
                        FIXTURES gguf_assets ENV FLYX_LOAD_READS=on)
   add_test(NAME qwen4exp_cuda_load_reads COMMAND qwen4exp_e2e_test ${qwen4exp_assets} cuda load-reads)
   set_tests_properties(qwen4exp_cuda_load_reads PROPERTIES FIXTURES_REQUIRED qwen4exp_models LABELS "gpu;golden")
+  add_test(NAME gguf_cuda_load_reads COMMAND gguf_e2e_test ${ASSETS} cuda load-reads)
+  set_tests_properties(gguf_cuda_load_reads PROPERTIES FIXTURES_REQUIRED gguf_assets LABELS "gpu;golden")
   # the generic implementation of every region (no fused overrides) must pass as well
   flyx_add_golden_test(golden_cuda_unfused ARGS cuda nvfp4 ENV FLYX_BACKEND_OPTIONS=fusion=0)
   flyx_add_golden_test(golden_cuda_pdl ARGS cuda ENV FLYX_BACKEND_OPTIONS=pdl=1)

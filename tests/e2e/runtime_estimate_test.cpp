@@ -141,7 +141,8 @@ bool supports_fp8_kv(const flyx_model_desc& d) {
     const auto& a = d.blocks[i].attn;
     if (a.n_kv <= 0) continue;
     const int gqa = a.n_heads / a.n_kv;
-    if (!(gqa == 1 || gqa == 2 || gqa == 4 || ((gqa == 6 || gqa == 8) && (a.head_dim == 128 || a.head_dim == 256))))
+    const bool wide = a.head_dim == 128 || a.head_dim == 256;  // gqa_compiled's (attention.cu)
+    if (!(gqa == 1 || gqa == 2 || gqa == 4 || (gqa == 6 && wide) || (gqa == 8 && (wide || a.head_dim == 64))))
       return false;
   }
   return true;

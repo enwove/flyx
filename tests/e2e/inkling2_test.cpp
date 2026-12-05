@@ -2943,6 +2943,33 @@ void test_chat_and_format(const std::string& model_path) {
     // A name that holds a reply marker would put the marker in its call's header: no grammar offers that call.
     check(e->chat().reply_grammar(marked_tools, rules, rc).empty(),
           "tools whose names all hold a reply marker leave no call a grammar could offer");
+    // Under tool_choice auto they leave the reply as without tools: a JSON answer's grammar where one is asked.  A call
+    // required of them, or forced to one, is refused for them (none can be called), not for the format.
+    check(e->chat().reply_grammar(marked_tools, json_answer, rc) == e->chat().reply_grammar({}, json_answer, rc),
+          "tools whose names all hold a reply marker, tool_choice auto with a JSON answer: the answer's grammar");
+    for (const auto choice : {ReplyRules::kRequired, ReplyRules::kForced}) {
+      Session session(e.get());
+      Request request;
+      ChatMessage user;
+      user.role = "user";
+      user.content = "hello";
+      request.messages.push_back(std::move(user));
+      request.tools = marked_tools;
+      request.rules.tools = choice;
+      request.rules.forced = marked_tools.front()["function"]["name"].get<std::string>();
+      RenderedChat rendered;
+      PreparedRequest prepared;
+      std::string why;
+      const bool ok = session.init(&why) && render_request(e->chat(), tok, request, &rendered, &why) &&
+                      prepare_request(*e, session, request, rendered, &prepared, &why);
+      const std::string want = choice == ReplyRules::kRequired
+                                   ? "none of the tools can be called in this model's reply format"
+                                   : "tool_choice names the function '" + request.rules.forced +
+                                         "', which this model's reply format cannot call";
+      check(!ok && prepared.invalid && why == want,
+            std::string("a call ") + (choice == ReplyRules::kRequired ? "required of" : "forced to one of") +
+                " tools whose names all hold a reply marker: refused for the tools (" + why + ")");
+    }
     marked_tools.push_back(tools.front());
     check(e->chat().reply_grammar(marked_tools, rules, rc) == grm,
           "a tool whose name holds a reply marker is left out beside a callable one");
@@ -4499,14 +4526,18 @@ int main(int argc, char** argv) {
     if (backend == "cuda") {
       // The attention's producers on the mixed weights; the MoE's on experts whose gate|up GEMM reads 8-bit rows
       // and whose down GEMM is NVFP4.  Experts on the CPU take ggml's 8-bit inputs on NVFP4 and Q8_0 and add in an
-      // order of their own (kCpuKl*); beside device experts in the prompt passes' kernel (moe_mmq) 0.000211.
+      // order of their own (kCpuKl*); beside device experts in the prompt passes' kernel (moe_mmq) about 0.0002.
       test_fused_rounds(bf16_gguf, "BF16 trunk", prompt, 1e-6, kCpuKlBf16Trunk);
       test_fused_rounds(mixed_gguf, "mixed weights", prompt, 3e-4, kCpuKlMixed);
       {
         TinySpec experts = spec;
         experts.packed_gate_nvfp4_down = true;
         const auto path = dir / "tiny_inkling2_mixed_experts.gguf";
-        write_tiny_inkling2(path, experts, true, 2002);
+        // Seed 2013: at every placement below the rounds' routing stays 0.0099 or more (selection score, sigmoid +
+        // bias) from taking another expert, on sm_80 and sm_89 and on sm_90 and later.  The CPU path's arithmetic
+        // moves those scores by up to about 0.014, so a seed whose rounds route nearer a tie swaps a row's experts
+        // at one placement and fails the top-1 and KL checks with every path computing what it should.
+        write_tiny_inkling2(path, experts, true, 2013);
         test_fused_rounds(path, "mixed experts", prompt, 3e-4, kCpuKlMixed);
       }
       // The CPU path in the GPU's order (expert_cpu_order=gpu): with the q8 rounds and the exact SiTU on every NVFP4

@@ -459,6 +459,15 @@ blocks_q8 = [
 ]
 # blocks_q8, passes of 32, 64 and 128 rows: 137727 us with these rules, 141784 with the defaults (-2.9%), 136341 with the best for each
 # blocks_q8, passes of 512 rows: 202141 us with these rules, 223480 with the defaults (-9.5%), 200404 with the best for each
+# Q8_0 linears' prompt passes on gemm_q8_0_pass's tiles from 224 rows (the defaults: 256).  gpt-oss-20b-MXFP4's
+# attention (Q8_0) with inputs in 8 bits, lp.jsonl's prompt cut to N tokens in one pass after a 512-token one (flyx
+# bench --activations q8 -n 1 --no-spec, the settings alternating, 4 runs), prefill ms with the pass from 256 rows
+# (Modal, driver 620.70.06): 192 tokens 23.88, 1.3% more with it from 192 rows; 224 25.61, 5.3% less from 192 rows
+# (24.24); 256 25.48, 4.1% more without it; 288 26.62, 3.9% more without; 1,024 49.20, 6.3% more without.
+# With it from 256 / from 224 rows (3 runs): gpt-oss-20b 224 tokens 26.38 / 25.27, 240 25.71 / 24.85; Qwen3-8B Q8_0 224
+# 28.99 / 26.70, 240 29.92 / 26.78; Inkling-2-Mini (UD-IQ3_XXS) 224 64.07 / 64.61, its Q8_0 linears' GEMMs 6.19 / 6.96
+# ms in a kernel trace of the pass.
+q8_0_pass = { rows = 224 }
 blocks_round = [
   { types = ["IQ3_S"], rows = [3, 4], n_min = 2048, n_max = 5120, columns = 2, ahead = 0 },
   { types = ["Q4_K"], rows = [5, 6], n_max = 5120, columns = 0, ahead = 0, warps = 16, staged = 1, parts = 2 },

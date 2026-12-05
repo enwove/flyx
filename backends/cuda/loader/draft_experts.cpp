@@ -20,7 +20,7 @@ namespace flyx::cuda {
 namespace {
 
 std::vector<int> experts_of(const flyx_moe_block& f) {
-  return f.separate_gate_up ? std::vector<int>{f.gate, f.up, f.down} : std::vector<int>{f.gate_up, f.down};
+  return f.gate_up < 0 ? std::vector<int>{f.gate, f.up, f.down} : std::vector<int>{f.gate_up, f.down};
 }
 
 bool ggml_blocks(int dtype) {

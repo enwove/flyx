@@ -29,16 +29,31 @@ inline size_t mapped_plane_device_pages(size_t total_pages, size_t stride, size_
   if (resident_slots >= experts) return total_pages;
   return std::min(total_pages, size_add(size_mul(resident_slots, stride), granule - 1) / granule);
 }
+// Whether the CPU path's kernels compute the layer's cold experts: a stored gate|up, or gate and up run apart, of SiTU
+// or SwiGLU with no expert bias, the experts taking their format's inputs or 8-bit ones (the GPU's kernels take any
+// layer); cpu_refusal: what of these the layer lacks ("gate and up stacked at load", "the clamped SwiGLU", "expert
+// biases", "bf16 or MXFP8 inputs", with commas between them; empty where the CPU path computes it).
+bool cpu_computes_experts(const flyx_model_desc& d, const flyx_moe_block& f);
+std::string cpu_refusal(const flyx_model_desc& d, const flyx_moe_block& f);
 // The projection index is 0 for gate (or stacked gate|up), 1 for separate up, and 2 for down. Ordinary passes can
 // reuse the separate gate's slot for down; layer-major passes keep each projection live across the sub-passes.
 inline int prompt_slot(bool separate, int projection, bool hold) {
   if (!separate) return projection == 2;
   return !hold && projection == 2 ? 0 : projection;
 }
+// A layer's expert matrices as the load binds them (WeightLoader::expert_mat): stacked gate|up and down; gate, up and
+// down run apart; or gate and up stacked at load, one matrix (an expert's up rows after its gate's) the gate names,
+// and down.  weights: what the matrix stacks, the first naming its planes; projection: prompt_slot's.
+struct BoundExperts {
+  std::vector<int> weights;
+  int projection = 0;
+  ExpertLayout layout;
+};
+std::vector<BoundExperts> bound_experts(const flyx_model_desc& d, const flyx_moe_block& f, bool packed);
 struct ExpertGroup {
   int experts = 0, routed = 0;
   // (gate|up, down) weights, in eviction order; a layer whose gate and up are stored apart names its gate, and the
-  // address space knows its up (ExpertAddressSpace::attach).
+  // address space knows an up run apart (ExpertAddressSpace::attach).
   std::vector<std::pair<int, int>> layers;
 };
 
@@ -65,10 +80,15 @@ struct OffloadPlan {
   size_t mapped_expert_bytes = 0, post_bind_workspace_bytes = 0;
   size_t pinned_bytes = 0, pageable_bytes = 0;
   bool bounce_layers = false, direct = false;
-  // Where cold experts take the CPU path (cold.pairs: the CPU's arithmetic, so the tokens depend on the split), why:
+  // Where cold experts take the CPU path (cold.pairs: the CPU's arithmetic, so the tokens depend on the split) or
+  // kept_whole layers stay whole, why:
   // expert_direct=0, or what keeps them off mapped pages (the driver's VMM, the pinned budget, a plane under its
   // granularity).  Empty otherwise.
   std::string cpu_why;
+  // MoE layers kept whole on the device where fewer experts were asked for: off the mapped path those the CPU path's
+  // kernels do not compute (cpu_computes_experts), and their count by why (cpu_refusal).
+  int kept_whole = 0;
+  std::map<std::string, int> kept_whole_why;
   // The streamed dense layers' host copy to pageable memory, only their ring pinned (bounce_layers).
   void bounce_stream();
   void fit_pinned(uint64_t budget);

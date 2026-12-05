@@ -5,9 +5,11 @@
 
 #include <algorithm>
 #include <functional>
+#include <map>
 #include <memory>
 #include <span>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "backends/cuda/backend.h"
@@ -82,6 +84,9 @@ struct PackedQuantScratch {
 
 class RowPool;
 
+// Packed GGML blocks with the inputs the weight takes (flyx_weight::activations).
+BlockMat block_mat(const uint8_t* data, const uint16_t* scales, int dtype, int rows, int activations);
+
 class WeightLoader {
  public:
   // The stored row that row r of an upload is, for a weight whose file keeps
@@ -148,10 +153,14 @@ class WeightLoader {
   // A 3D stacked MoE expert weight [E, N, K] (NVFP4 with optional per-expert scale2, packed GGML blocks, or bf16).
   ExpertMat expert_mat(int w, int hot, bool mapped, std::shared_ptr<ColdMatrix>& cold, bool pinned_archive = true,
                        size_t layer_max_stride = 0);
+  // [E, N_i, K] weights stacked expert by expert (gate and up stored apart, as one gate|up matrix)
+  ExpertMat expert_mat(const std::vector<int>& ws, int hot, bool mapped, std::shared_ptr<ColdMatrix>& cold,
+                       bool pinned_archive = true, size_t layer_max_stride = 0);
   void describe_mapped_expert(int w, int hot, size_t layer_max_stride);
-  // Queues the core's reads of the file ranges expert_mat(w, hot, mapped, ...) copies (where the core reads the file:
+  // Queues the core's reads of the file ranges expert_mat(ws, hot, mapped, ...) copies (where the core reads the file:
   // FileReads), so that the disk reads them while the load works on the blocks before.
-  void expert_ahead(int w, int hot, bool mapped);
+  void expert_ahead(int w, int hot, bool mapped) { expert_ahead(std::vector<int>{w}, hot, mapped); }
+  void expert_ahead(const std::vector<int>& ws, int hot, bool mapped);
   bool reads_file() const { return reads_.active(); }
   // Drafter linear with zero-spike GPU streaming quantization directly into NVFP4 or Q8_0 when requested.
   Lin lin_quant(int w, DraftQuant q) { return lin_stack_quant({w}, q); }
@@ -181,23 +190,35 @@ class WeightLoader {
   VisionLin vision_lin_stack(const std::vector<int>& ws, int* rows_out = nullptr);
 
  private:
-  // How expert_mat copies a 3D expert weight at a split, and so the file ranges the core's reads are asked for: its
-  // only plan, which expert_ahead queues ahead from and expert_mat's loops take (FileReads matches a range queued
-  // ahead only on its exact start and length).
+  // How expert_mat copies a 3D expert weight, or weights stacked expert by expert, at a split, and so the file ranges
+  // the core's reads are asked for: its only plan, which expert_ahead queues ahead from and expert_mat's loops take
+  // (FileReads matches a range queued ahead only on its exact start and length).
   struct ExpertCopy {
     size_t all = 0, E = 0, N = 0, K = 0;  // experts in the file, experts copied to the device, rows each, columns
     bool direct = false;                  // mapped experts: every expert's rows copied, the cold ones to host pages
     std::span<const int> order;           // direct: the experts in the order copied (empty: the file's)
     // The NVFP4 and GGML-block copies, a staging slot's rows at a time (chunk 0: another format, copied otherwise):
-    // rows copied in all, each file_row bytes of the file from `file` on.
+    // rows copied in all: one weight's each file_row bytes of the file from `file` on, a stack's in its parts.
     const uint8_t* file = nullptr;
     size_t rows = 0, file_row = 0, chunk = 0;
+    // Weights stacked expert by expert (gpt-oss's gate and up, stored apart; none for one weight): an expert's rows of
+    // each part in turn, N in all.  A part's own rows are each file_row bytes of its tensor from `file` on (the first
+    // part's `file` is the copy's).
+    struct Part {
+      const uint8_t* file = nullptr;
+      size_t rows = 0;  // an expert's
+    };
+    std::vector<Part> parts;
     bool reads() const { return chunk && order.empty(); }  // the chunks in the file's order: the core's reads of them
-    const uint8_t* at(size_t r0) const { return file + r0 * file_row; }
+    const uint8_t* at(size_t r0) const { return file + r0 * file_row; }  // one weight's (a stack's: part_run)
     size_t rows_at(size_t r0) const { return std::min(chunk, rows - r0); }
+    // A stack's part p among its rows r0 .. r1 - 1 in the file's order: one run of the part's own rows (its rows of an
+    // expert follow those of the expert before), the run's first row and how many.
+    std::pair<size_t, size_t> part_run(size_t p, size_t r0, size_t r1) const;
   };
-  ExpertCopy expert_copy(int w, int hot, bool mapped) const;
-  void queue_expert_reads(const ExpertCopy& c);  // reads_.ahead of each chunk, where c.reads()
+  ExpertCopy expert_copy(const std::vector<int>& ws, int hot, bool mapped) const;
+  // reads_.ahead of each chunk (a stack's: of each part's run of it), where c.reads()
+  void queue_expert_reads(const ExpertCopy& c);
   Lin pack_quantize_nvfp4(const std::vector<int>& ws, int* rows_out, const std::vector<RowOrder>& orders);
   void parallel_rows(size_t n, const std::function<void(size_t, size_t)>& fn);
 
@@ -215,7 +236,7 @@ class WeightLoader {
   std::map<std::vector<int>, Lin> lins_;     // stacked/single linears uploaded once (shared across loop passes)
   std::unordered_map<int, std::shared_ptr<ColdMatrix>> cold_experts_;
   std::map<std::vector<int>, std::string> mixed_;  // lin_stack's stacks of several formats, for finish()'s report
-  std::unordered_map<int, ExpertMat> experts_;  // 3D expert tensors uploaded once (shared across loop passes)
+  std::map<std::vector<int>, ExpertMat> experts_;  // 3D expert tensors uploaded once (shared across loop passes)
   std::unique_ptr<PackedQuantScratch> packed_scratch_;
   std::unique_ptr<LoadStaging> staging_;     // destroyed before packed_scratch_ (syncs st before scratch frees)
   std::unique_ptr<RowPool> pool_;            // destroyed before staging_ if unwinding without finish()

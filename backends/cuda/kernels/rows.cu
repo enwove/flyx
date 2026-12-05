@@ -9,15 +9,12 @@
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/kernels.cuh"
+#include "backends/cuda/kernels/norm.cuh"
 
 namespace flyx::cuda {
 namespace {
 
 // ---- small elementwise / row kernels ------------------------------------------------------
-
-// One row per block (512 threads).  Cache up to kNormCache elements and weights per thread (10 * 512 = 5120,
-// covering 27B's hidden size in registers with zero second-pass DRAM reads of x or w).
-constexpr int kNormCache = 10;
 
 // Exact block_sum order for 512-thread (16-warp) blocks in a single barrier.
 __device__ __forceinline__ float block512_sum(float v) {
@@ -77,16 +74,6 @@ __device__ __forceinline__ float rms_inv_spread(const float* xr, int n, float ep
   }
   *x_out = xi;
   return rsqrtf(block512_sum(ss) / n + eps);
-}
-
-// RoundProduct: the product rounded to float32 whatever the kernel takes from it next.  One that goes on to split the
-// value into bf16 parts could otherwise fuse this product with the first part's subtraction, and the generic layer
-// splits the float32 value it stored (numerics.md, rule 2).
-template <bool RoundProduct = false>
-__device__ __forceinline__ float rms_value(float x, float inv, float offset, float w) {
-  const float unit = x * inv, gain = offset + w;
-  if constexpr (RoundProduct) return __fmul_rn(unit, gain);
-  else return unit * gain;
 }
 
 template <class TIn = float>

@@ -44,6 +44,45 @@ namespace flyx {
 
 namespace {
 
+// The inputs each kind of quantized weight takes, PREFILL/DECODE as --activations names them (one name: the same in
+// both), e.g. "GGML blocks q8, MXFP4 experts mxfp8/q8"; empty for a model of floating-point weights alone.
+std::string activations_summary(const flyx_model_desc& d) {
+  std::vector<std::pair<std::string, std::string>> kinds;  // kind, mode, in the order first met
+  auto add = [&](const std::string& kind, const std::string& mode) {
+    for (const auto& k : kinds)
+      if (k.first == kind && k.second == mode) return;
+    kinds.emplace_back(kind, mode);
+  };
+  for (int i = 0; i < d.n_weights; ++i) {
+    const flyx_weight& w = d.weights[i];
+    if (!w.t) continue;
+    const int32_t dt = w.t->dtype;
+    const bool nvfp4 = dt == FLYX_DT_NVFP4 || dt == FLYX_DT_GGML_NVFP4;
+    if (nvfp4) {
+      add(w.t->ndim == 3 ? "NVFP4 experts" : "NVFP4", w.activations == FLYX_ACT_NVFP4_BF16 ? "nvfp4/bf16" : "bf16");
+    } else if (flyx_block_values(dt)) {
+      const char* mode = w.activations == FLYX_ACT_Q8         ? "q8"
+                         : w.activations == FLYX_ACT_BF16     ? "bf16"
+                         : w.activations == FLYX_ACT_MXFP8    ? "mxfp8"
+                         : w.activations == FLYX_ACT_MXFP8_Q8 ? "mxfp8/q8"
+                                                              : "exact";
+      add(dt == FLYX_DT_GGML_MXFP4 ? "MXFP4" : "GGML blocks", mode);
+    }
+  }
+  // MXFP4 weights taking what the other GGML blocks take are told among them
+  auto blocks_take = [&](const std::string& mode) {
+    for (const auto& k : kinds)
+      if (k.first == "GGML blocks" && k.second == mode) return true;
+    return false;
+  };
+  std::string out;
+  for (const auto& [kind, mode] : kinds) {
+    if (kind == "MXFP4" && blocks_take(mode)) continue;
+    out += (out.empty() ? "" : ", ") + (kind == "MXFP4" ? std::string("MXFP4 experts") : kind) + " " + mode;
+  }
+  return out;
+}
+
 int32_t to_abi_vision_device(interfaces::VisionDeviceMode m) {
   switch (m) {
     case interfaces::VisionDeviceMode::kDisk: return FLYX_VISION_DEV_DISK;
@@ -267,6 +306,8 @@ void apply_environment(EngineOptions* o) {
   else if (v == "on") o->load_reads = 1;
   else if (v == "auto") o->load_reads = 0;
   if (o->plan_calibration.empty()) o->plan_calibration = os::getenv_str(env::kPlanCalibration);
+  if (!o->warm_prefill_given)
+    if (const auto v = os::env_bool(env::kWarmPrefill)) o->warm_prefill = *v;
 }
 
 namespace {
@@ -566,7 +607,7 @@ plan::JointShape joint_shape(const interfaces::Model& model, const flyx_load_est
       const flyx_moe_block& f = d.blocks[n.block].moe;
       if (f.n_experts <= 0) continue;
       double bytes = 0;
-      for (int w : {f.gate_up, f.down, f.separate_gate_up ? f.gate : -1, f.separate_gate_up ? f.up : -1})
+      for (int w : {f.gate_up, f.down, f.gate_up < 0 ? f.gate : -1, f.gate_up < 0 ? f.up : -1})
         if (w >= 0 && w < d.n_weights && d.weights[w].t) bytes += double(d.weights[w].t->nbytes);
       ++s.moe_visits;
       s.topk = f.top_k;
@@ -587,7 +628,7 @@ uint64_t expert_plane_stride(const interfaces::Model& model) {
     if (n.block < 0 || n.block >= d.n_blocks || d.blocks[n.block].kind != FLYX_BLOCK_MOE) continue;
     const flyx_moe_block& f = d.blocks[n.block].moe;
     if (f.n_experts <= 0) continue;
-    for (int w : {f.gate_up, f.down, f.separate_gate_up ? f.gate : -1, f.separate_gate_up ? f.up : -1})
+    for (int w : {f.gate_up, f.down, f.gate_up < 0 ? f.gate : -1, f.gate_up < 0 ? f.up : -1})
       if (w >= 0 && w < d.n_weights && d.weights[w].t)
         if (const uint64_t s = d.weights[w].t->nbytes / uint64_t(f.n_experts); s && (!least || s < least)) least = s;
   }
@@ -834,6 +875,14 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
   workspace_at_.clear();
   int chunk = opt_.prefill_chunk > 0 ? opt_.prefill_chunk : cost_rows_ > 0 ? cost_rows_ : auto_prefill_chunk();
   if (prefill_cap_ > 0) chunk = std::min(chunk, prefill_cap_);
+  // Where the backend names wider passes, what they were held against (its tuning table's memory)
+  if (opt_.verbose && opt_.prefill_chunk <= 0 && cost_rows_ <= 0 && wide_prefill_.rows > 0) {
+    flyx_memory_info info{};
+    if (api_->memory && api_->memory(bm_, &info) == 0 && info.total)
+      log::info("flyx: automatic prefill passes of %d rows, %.2f GB left after the weights (the backend's %d rows "
+                "from %.2f GB)",
+                chunk, double(info.free) / 1e9, wide_prefill_.rows, double(wide_prefill_.free) / 1e9);
+  }
   prefill_chunk_ = std::max(prefill_align_, chunk / prefill_align_ * prefill_align_);
 
   // Lookup rounds are speculation too: none when the caller asks for plain decoding.
@@ -1014,25 +1063,30 @@ bool Engine::lower_and_time(std::string* err) {
 // Passes of 4096 rows where the weights leave the device 16 GB or more, 2048 from 8 GB, else 1024: the K/V and the
 // passes' buffers (about 1.5 GB for the 27B at 4096 rows) still fit beside them, and a prompt's rows take fewer
 // passes, each reading every weight once and each a prefix checkpoint for the server.  An RTX PRO 6000 (96 GB),
-// QUASAR's NVFP4 27B through the server: a 3.6K-token prompt 350-390 -> 295 ms.  The same bits at any pass length
-// (numerics.md: K).
+// QUASAR's NVFP4 27B through the server: a 3.6K-token prompt 350-390 -> 295 ms.  Wider ones only where the backend
+// names them for the model and device, with the room the weights must leave for them (WidePrefill: what its kernels
+// were measured to gain from).  The same bits at any pass length (numerics.md: K).
+int auto_max_prefill_rows(const WidePrefill& wide) { return std::max(kAutoMaxPrefillRows, wide.rows); }
+
+int prefill_chunk_for(uint64_t free_bytes, const WidePrefill& wide, int max_rows) {
+  const int most = auto_max_prefill_rows(wide);
+  const int cap = max_rows > 0 ? std::min(most, max_rows) : most;
+  const double free_gb = double(free_bytes) / 1e9;
+  int rows = free_gb >= 16 ? kAutoMaxPrefillRows : free_gb >= 8 ? 2048 : 1024;
+  if (wide.rows > rows && free_bytes >= wide.free) rows = wide.rows;
+  return std::min(rows, cap);
+}
+
 int Engine::max_auto_prefill_rows() const {
-  return device_.max_prefill_rows > 0 ? std::min(kAutoMaxPrefillRows, int(device_.max_prefill_rows))
-                                      : kAutoMaxPrefillRows;
+  const int most = auto_max_prefill_rows(wide_prefill_);
+  return device_.max_prefill_rows > 0 ? std::min(most, int(device_.max_prefill_rows)) : most;
 }
 
 int Engine::auto_prefill_chunk() const {
   const int cap = max_auto_prefill_rows();
   flyx_memory_info info{};
   if (!api_->memory || api_->memory(bm_, &info) != 0 || info.total == 0) return std::min(1024, cap);
-  return auto_prefill_rows(info.free, cap);
-}
-
-int Engine::auto_prefill_rows(uint64_t free_after_weights, int max_rows) {
-  const int cap = max_rows > 0 ? std::min(kAutoMaxPrefillRows, max_rows) : kAutoMaxPrefillRows;
-  const double free_gb = double(free_after_weights) / 1e9;
-  const int rows = free_gb >= 16 ? kAutoMaxPrefillRows : free_gb >= 8 ? 2048 : 1024;
-  return std::min(rows, cap);
+  return prefill_chunk_for(info.free, wide_prefill_, cap);
 }
 
 // Spend only the room left after placing the experts, K/V and `keep_sessions` full-context sessions, on passes of at
@@ -1710,6 +1764,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   strata_spent_ms_ = 0;  // one probe budget for the whole load, its retries and reopens included
   load_adjustments_.clear();
   unmerged_chunk_ = prefill_cap_ = 0;
+  wide_prefill_ = {};
   qsa_auto_rounded_sink_ = 0;
   layer_major_widened_ = false;
   workspace_at_.clear();
@@ -1775,6 +1830,15 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   if (!chat_.load(file_, opt_.chat_template, &chat_err, opt_.chat_native)) {
     if (!opt_.chat_template.empty()) return *err = chat_err, false;
     if (opt_.verbose) log::warn("flyx: no chat: %s", chat_err.c_str());
+  }
+  // What a spent thinking budget refuses, as the tokenizer has it: the vocabulary read once, here, so that preparing a
+  // request (on the scheduler's thread) reads none of it.
+  for (bool calls : {false, true}) {
+    const interfaces::SpentBudget* rule = chat_.spent_budget(calls);
+    thinking_refusals_[calls ? 1 : 0] =
+        rule ? std::make_shared<const ThinkingBudget::Refusals>(
+                   *rule, tok_.n_tokens(), [&tok = tok_](int32_t id) -> std::string_view { return tok.token_bytes(id); })
+             : nullptr;
   }
   t[2] = os::now_ms();
   // The device first: the inputs NVFP4 weights take depend on it.
@@ -1845,16 +1909,18 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   const bool requested_trees = opt_.draft_trees;
   if (opt_.vision && !opt_.mmproj_file.empty() && !model_->vision())
     return *err = "--mmproj " + opt_.mmproj_file + ": file is not a supported vision projector (mmproj)", false;
-  if (opt_.verbose && device_.fp4_inputs == 0 && opt_.activations.empty()) {
-    int nvfp4 = 0;
-    for (int i = 0; i < model_->desc().n_weights; ++i) {
-      const flyx_tensor_view* w = model_->desc().weights[i].t;
-      nvfp4 += w && (w->dtype == FLYX_DT_NVFP4 || w->dtype == FLYX_DT_GGML_NVFP4);
-    }
-    if (nvfp4)
-      log::info("flyx: %d NVFP4 weights take bf16 inputs on this GPU (no FP4 tensor cores)", nvfp4);
-  }
+  if (const std::string modes = activations_summary(model_->desc()); !modes.empty())
+    log::info("flyx: activations (prefill/decode): %s%s", modes.c_str(),
+              device_.fp4_inputs == 0 && modes.find("NVFP4 bf16") != std::string::npos
+                  ? " (no FP4 tensor cores on this GPU)"
+                  : "");
   eos_ = file_.eos_ids();
+  // The chat format's own reply ends beside the file's (harmony's <|return|> and <|call|>), the special tokens the
+  // vocabulary holds for them: where the template loaded is that format's alone.
+  for (const std::string& text : chat_.stop_tokens()) {
+    const int32_t id = tok_.added_id(text);
+    if (tok_.special(id) && std::find(eos_.begin(), eos_.end(), id) == eos_.end()) eos_.push_back(id);
+  }
   model_max_new_ = file_.max_new_tokens();
 
   const bool orig_has_vision = model_->vision() != nullptr;
@@ -2189,6 +2255,16 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     const bool kv_by_room = opt_.kv == FLYX_KV_DEFAULT && target.kv_fp8_by_default();
     if (opt_.kv == FLYX_KV_DEFAULT)
       opt_.kv = roomy() || !target.kv_fp8_by_default() ? FLYX_KV_16 : FLYX_KV_FP8;
+    // The backend's wider automatic prefill passes for the target on this device (its estimate's wide_prefill_rows and
+    // wide_prefill_free), from here on the load's: the target alone's, so plain decoding and every drafter's load
+    // take one rule.
+    if (api_->estimate_load) {
+      const flyx_open_options oo = make_open_options(target);
+      flyx_load_estimate est{};
+      if (api_->estimate_load(&target.desc(), &oo, device_.mem_free, device_.mem_total, &est) == 0 &&
+          est.wide_prefill_rows > 0)
+        wide_prefill_ = {int(est.wide_prefill_rows), est.wide_prefill_free};
+    }
     const auto qsa_host = interfaces::backend_opt_get(clean_backend_opts, "qsa_host");
     const auto qsa_store = interfaces::backend_opt_get(clean_backend_opts, "qsa_host_store");
     const int sink = first_qsa_sink(target.desc());
@@ -2402,7 +2478,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           t.target_kv_bytes_per_position > 0) {
         const int max_rows = max_auto_prefill_rows();
         const int min_pf = std::min(kElasticMinPrefill, max_rows);
-        const int t_wide = auto_prefill_rows(device_.mem_free - std::min(device_.mem_free, t.weights_bytes), max_rows);
+        const int t_wide =
+            prefill_chunk_for(device_.mem_free - std::min(device_.mem_free, t.weights_bytes), wide_prefill_, max_rows);
         if (min_pf < std::min(t_wide, joint_ctx)) {
           auto target_rt = [&](int rows) -> uint64_t {
             const int64_t sess =
@@ -2490,7 +2567,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     if (opt_.prefill_chunk > 0) return opt_.prefill_chunk;
     const int max_rows = max_auto_prefill_rows();
     return drafter_named && !target_resident_auto
-               ? auto_prefill_rows(free - std::min(free, e.weights_bytes), max_rows)
+               ? prefill_chunk_for(free - std::min(free, e.weights_bytes), wide_prefill_, max_rows)
                : std::min(kElasticMinPrefill, max_rows);
   };
   // What a session takes past the estimate's, measured on an open of this load (the round graphs' room, which only
@@ -2740,7 +2817,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   bool cost_own_hit = false;      // ... its own (a drafter's or prompt lookup's) decision
   int target_switch = -1;  // the switch pinned for every attempt (strata_from): plain decoding's, recorded or fitted
   bool kept_for_drafter = false;
-  int passes_before_cut = 0;  // the passes' rows before the ladder first shortened them (0: not shortened)
+  // The passes' rows before the ladder first shortened them (a cut priced for resident weights: at most
+  // kAutoMaxPrefillRows, the widest it restores; 0: not shortened).
+  int passes_before_cut = 0;
   bool priced_cut = false;    // prefill_cap_ came from resident_auto pricing (spare room may still widen to 4,096)
   // least: to kElasticMinPrefill rows at once (the split's shortfall at them measured: no width between fits).
   // Passes the cost fit priced stay: its split already gave the experts it judged them worth (shed more instead).
@@ -4040,9 +4119,12 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           // wherever they happen to fit made one configuration load two ways (Qwen3.8-27B Q4_K_M at --ctx 32768, 59 of
           // 64 layers: 1,024-row passes and 14 of 16 layers' copies in host memory, or 256-row passes with all copies
           // and 2,048 positions on the GPU, by a few MB of free memory).  Not where cold experts run on the CPU (no
-          // price: their passes' cost is not link bytes), nor on a split the caller gave.
+          // price: their passes' cost is not link bytes), nor on a split the caller gave.  A cut priced for resident
+          // weights (resident_auto) aims at kAutoMaxPrefillRows at most, the most its restore takes where the open
+          // widens (wide_prefill: widened passes stop there for every model), whatever the automatic passes' rows (the
+          // backend's wider ones: WidePrefill): its target, its compute probe and its message stop there.
           const int least = fit_rows(est, free_vram),
-                    wide = auto_prefill_rows(free_vram - std::min(free_vram, est.weights_bytes),
+                    wide = prefill_chunk_for(free_vram - std::min(free_vram, est.weights_bytes), wide_prefill_,
                                              max_auto_prefill_rows());
           const bool link_prices_experts = est.cold_path != plan::kCpuPath && !est.cpu_experts;
           const bool fit_off_gpu =
@@ -4050,14 +4132,15 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
               ((fit_layers && resident_layers >= 0 && resident_layers < est.dense_layers) ||
                (fit_experts && resident_experts >= 0 && resident_experts < est.experts_per_layer));
           const bool resident_auto = target_resident_auto && link_prices_experts;
-          const int effective_wide = std::min(wide, fit_ctx);
+          const int cut_wide = resident_auto ? std::min(wide, kAutoMaxPrefillRows) : wide;
+          const int effective_wide = std::min(cut_wide, fit_ctx);
           if (est.session_bytes && !opt_.prefill_chunk && (!drafter_named || resident_auto) && least < effective_wide &&
               !prefill_cap_ && (runtime_at(est, wide) - runtime > room || fit_off_gpu || resident_auto)) {
             prefill_cap_ = least;
-            passes_before_cut = wide;
+            passes_before_cut = cut_wide;
             priced_cut = resident_auto;
-            upsert_adj("prefill_chunk", std::to_string(wide), std::to_string(least),
-                       "Prefill passes of " + std::to_string(least) + " rows instead of " + std::to_string(wide) +
+            upsert_adj("prefill_chunk", std::to_string(cut_wide), std::to_string(least),
+                       "Prefill passes of " + std::to_string(least) + " rows instead of " + std::to_string(cut_wide) +
                            " (a slower prompt)");
             if (link_prices_experts && api_->link_rate) {
               compute_least = least;
@@ -5555,10 +5638,14 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     const int keep_sessions =
         session_limit > 0 ? session_limit : fully_resident ? kDefaultSessions : kOffloadDefaultSessions;
     const int max_auto = max_auto_prefill_rows();
+    // Widened passes stop at kAutoMaxPrefillRows for every model, and so do the ones a cut priced for resident weights
+    // restores (priced_cut: its target is no wider, fit_before_open): the backend's wider passes come from the
+    // automatic size alone, where the room the weights leave is what the backend names for them (prefill_chunk_for).
     if (ok && (wide_prefill || restore) && (asked_ctx == opt_.max_ctx || priced_cut) &&
         prefill_chunk_ < std::min(opt_.max_ctx, max_auto)) {
       if (!widen_prefill(attempt_tiers, keep_sessions, retry_wide_rows,
-                         wide_prefill ? max_auto : std::min(passes_before_cut, max_auto), price ? &*price : nullptr)) {
+                         wide_prefill ? std::min(max_auto, kAutoMaxPrefillRows) : std::min(passes_before_cut, max_auto),
+                         price ? &*price : nullptr)) {
         // A wider plan can replace the backend's shared scratch even when lowering fails.
         // Reopen at the proven size and placement. If an intermediate pass remains, check its exact bill too.
         prefill_cap_ = prefill_chunk_;
@@ -5853,6 +5940,31 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                 *keep_final < *room_cached ? "lowered" : "raised", gb(*keep_final).c_str());
   }
 
+  // The prefill passes the backend names for this load (warm_prefill_rows, ABI 88: where its kernels change with a
+  // pass's rows and load on their first launch, and no pass moves a weight over the link), once the load has
+  // succeeded, untimed: a prompt's first pass of a length then waits for no kernel's module.  It is given the longest
+  // pass a prompt in the context runs (the passes' rows, or the context's longest prompt where that is shorter:
+  // prompt_limit), the passes' alignment and the rows the load's rounds already prefilled (the calibration prompt's).
+  const double warm_t0 = os::now_ms();
+  if (opt_.warm_prefill && api_->warm_prefill_rows) {
+    constexpr int kMostWarmPasses = 32;
+    int32_t rows[kMostWarmPasses] = {};
+    const int named = api_->warm_prefill_rows(bm_, std::min(prefill_chunk_, prompt_limit(opt_.max_ctx)), prefill_align_,
+                                              calib_pass_rows_, rows, kMostWarmPasses);
+    const std::vector<int> lengths(rows, rows + std::clamp(named, 0, kMostWarmPasses));
+    if (!lengths.empty()) {
+      if (opt_.verbose) {
+        std::string list;
+        for (int n : lengths) list += (list.empty() ? "" : ", ") + std::to_string(n);
+        log::info("flyx: prefill warm-up: passes of %s rows", list.c_str());
+      }
+      if (const std::string why = spec::warm_prefill(api_, bm_, plans_.prefill, lengths, calibration_prompt());
+          !why.empty() && opt_.verbose)
+        log::info("flyx: prefill warm-up stopped at %s", why.c_str());
+    }
+  }
+  const double warm_ms = os::now_ms() - warm_t0;
+
   // Record effective active drafter weight precision directly from the backend (ABI 48).
   if (drafter_ != "none" && api_->draft_weights) {
     if (const char* dw = api_->draft_weights(bm_); dw && *dw) active_draft_weights_ = dw;
@@ -6036,10 +6148,11 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   t[6] = os::now_ms();
   if (opt_.verbose)
     log::info("flyx: load %.2f s: file %.2f s (%s), tokenizer and chat template %.2f s, backend library "
-              "%.2f s, model %.2f s, backend open %.2f s, plans %.2f s, rounds timed %.2f s, memory %.2f s",
+              "%.2f s, model %.2f s, backend open %.2f s, plans %.2f s, rounds timed %.2f s, prefill warm-up %.2f s, "
+              "memory %.2f s",
               (t[6] - t[0]) / 1000, (t[1] - t[0]) / 1000, ahead.what().c_str(), (t[2] - t[1]) / 1000,
               (t[3] - t[2]) / 1000, (t[4] - t[3]) / 1000, (t[5] - t[4]) / 1000, lower_ms_ / 1000, timed_ms_ / 1000,
-              std::max(0.0, t[6] - t[5] - lower_ms_ - timed_ms_) / 1000);
+              warm_ms / 1000, std::max(0.0, t[6] - t[5] - lower_ms_ - timed_ms_ - warm_ms) / 1000);
   if (expert_fit) {
     // The mapped residency moves keep the open's arithmetic and may change the resident count.
     if (opened_expert_fit && resident_experts >= 0) opened_expert_fit->experts = resident_experts;

@@ -1,7 +1,8 @@
 # Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 # Tuning table for NVIDIA RTX PRO 6000 Blackwell Server Edition, written by `cuda_bench tune gemm 6144x4096 4096x4096
 # 24576x4096 4096x12288` (GB/s of weights streamed in brackets): Qwen3-8B's bf16 GEMMs as the engine runs them
-# (q|k|v, attention out, mlp gate|up, mlp down), every other shape and family the RTX 5090's.
+# (q|k|v, attention out, mlp gate|up, mlp down), and, below, a rule of Q8_0 passes of more than 128 rows on more than
+# 2048 columns; every other shape and family the RTX 5090's.
 # 2026-11-25, RTX PRO 6000 Blackwell Server Edition 96 GB, 600 W, driver 620.70.06, CUDA 13.4.
 # Verified on Qwen3-8B (BF16) with DSpine at 15 drafts (docs/benchmarks.md section 3, the same answers): GSM8K 617.6 to
 # 642.6 tok/s, HumanEval 490.8 to 505.0 against the RTX 5090's table.
@@ -58,3 +59,54 @@ rules = [
   { rows = [5, 8], nt = 1, warps = 16, unroll = 16 },  # r8 1040
   { rows = [9, 16], nt = 4, warps = 16, unroll = 4 },  # r16 1008
 ]
+
+[rules]
+# Passes of more than 16 rows in 8 bits (option q8_tma's kernel takes the Q8_0 ones whose K is whole windows of 256
+# values on sm_120a): the RTX 5090's rules (blocks_q8_of: rtx5090.toml's blocks_q8) with a list of Q8_0's own, the
+# RTX 5090's but for Q8_0's passes of more than 128 rows on more than 2048 columns, which take bn 128, qk 256 and bm 64
+# here (the RTX 5090's: bn 128, qk 64, bm 128).  Against the RTX 5090's rules (the same binaries with --backend-opt
+# tuning=rtx5090, without option q8_tma; 2026-12-02, driver 620.70.06, the same tokens), short prompts' prefill
+# (gsm8k's and humaneval's prompts, ms a prompt): gpt-oss-20b -8.2% and -8.3%, Qwen3-8B Q8_0 -3.3% and -11.2%,
+# Qwen3.8-Flash-Coder Q8_0 -0.2% and -1.7%; TTFT at 512, 1024 and 4096 tokens and decode within the spread.
+blocks_q8_of = "rtx5090"
+blocks_q8 = [
+  { types = ["Q8_0"], rows = [17, 128], n_max = 2048, bn = 64, qk = 128, bm = 64 },
+  { types = ["Q8_0"], rows = [17, 128], bn = 128, qk = 256, bm = 64 },
+  { types = ["Q8_0"], rows = [129, 2147483647], n_max = 64, bn = 64, qk = 128, bm = 64 },
+  { types = ["Q8_0"], bn = 128, qk = 256, bm = 64 },
+]
+# Automatic prefill passes of 8192 rows (the engine's own rule: 4096 from 16 GB) for gpt-oss's MXFP4 experts
+# (wide_prefill: a model whose every MoE layer's experts the MXFP4 expert pass kernels take), where an expert gets 256
+# rows of such a pass on average (gpt-oss-120b: 128 experts, 4 a token) or 1024 (gpt-oss-20b: 32, 4 a token); from the
+# device memory the weights left where they were measured (driver 620.70.06; --prefill-chunk 8192 against 4096):
+# - gpt-oss-120b, its weights leaving 30 to 38 GB, one prompt of 16K/64K/128K tokens each (no prefix cache, the mean of
+#   two): bf16 681/4093/11947 ms against 841/4669/13065, q8 691/4093/11863 against 738/4264/12195, mxfp8
+#   527/3452/10604 against 600/3707/11086, mxfp8/q8 525/3440/10572 against 600/3694/11044; its passes' buffers 2.15 GB
+#   against 1.07 (bf16 inputs: 2.21 against 1.10), a session's 5.22 GB against 5.07 at 131072 tokens.  Its weights
+#   leaving 24.69 GB (another process holding 9.8 GB), prompts of 4K/16K/64K/128K tokens, the mean of two: q8
+#   162/683/4049/11766 ms against 162/729/4240/12153, bf16 162/662/3987/11656 against 162/725/4213/12095, mxfp8
+#   130/519/3414/10500 against 130/591/3676/11008.
+# - gpt-oss-20b, a 16K-token prompt: q8 544 ms against 561, bf16 577 against 593, mxfp8 430 against 442; its weights
+#   leaving 48.42 GB (another process holding 39.8 GB), one prompt of 4K/16K/64K/128K tokens each (no prefix cache,
+#   the mean of three): q8 93/406/2540/7563 ms against 93/424/2617/7710, bf16 90/402/2531/7558 against
+#   91/416/2591/7671, mxfp8 69/317/2195/6878 against 69/329/2239/6968.
+wide_prefill = [
+  { expert_rows = [256, 256], rows = 8192, free_gb = 24.69 },
+  { expert_rows = [1024, 1024], rows = 8192, free_gb = 48.42 },
+]
+# The bf16 MXFP4 expert passes' tasks: the defaults' (candidates.toml, measured on this GPU, an L40S and an L4), not the
+# RTX 5090's this table inherits otherwise.
+mxfp4_bf16_pass = [{ defaults = true }]
+# Q8_0 linears' prompt passes on gemm_q8_0_pass's tiles from 257 rows, past 256 (the defaults: from 256).  gpt-oss-20b's
+# MXFP4 attention (Q8_0) with inputs in 8 bits, lp.jsonl's prompt cut to N tokens in one pass (flyx bench --activations
+# q8 -n 1 --no-spec, the settings alternating), prefill ms with the pass from 256 rows against without it, RTX PRO 6000
+# Server (Modal, driver 620.70.06): 6 runs, 224 tokens 13.52 / 13.68, 256 15.46 / 14.64 (from 288 rows: 14.67), 288
+# 16.18 / 16.76 (from 288: 16.10), 320 16.78 / 17.92, 352 17.81 / 18.75; 4 runs, 128 12.48 / 12.39 (from 128: 13.54),
+# 1,024 28.47 / 30.72, 4,096 92.29 / 101.25.  Again after a 512-token prompt (4 runs): 256 tokens 15.47 with the pass,
+# 5.2% less without; 288 15.62, 7.1% more without; the pass from 192 rows 7.7% slower at 224 tokens.
+# Against the pass from 256 rows again (6 runs, ms with it from 256 / from 288): 256 tokens 15.68 / 14.66, 264 15.84 /
+# 16.60, 272 16.02 / 16.82, 280 16.48 / 16.74, 287 16.23 / 17.04, 288 16.60 / 16.36, 320 17.07 / 17.18 (3 runs before
+# them: 272 15.94 / 16.81, 287 16.86 / 16.77).  So 256 rows themselves the faster without the pass, every pass from 264
+# rows with it.  Linears without a bias whose K fills whole windows (Qwen3-8B Q8_0's) take q8_tma here whatever the
+# rule.
+q8_0_pass = { rows = 257 }

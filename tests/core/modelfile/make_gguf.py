@@ -14,6 +14,9 @@
   LoRA adapter for them as Hugging Face PEFT saves one (peft_quant/)
 * the tiny Qwen3.5 with its matrices quantized (tiny_q8.gguf: the block types
   of 32 weights, mixed, as its matrices are 64 and 128 wide)
+* a tiny gpt-oss in MXFP4 and Q8_0, the same in float32 and at gpt-oss's head dimension, 64, with transformers'
+  tokens for them (tiny_gpt_oss.py), and golden_test's prompts for the last (golden_gpt_oss_plain.json: held to its
+  own plain decoding)
 """
 from __future__ import annotations
 
@@ -29,6 +32,9 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "python" / "convert"))
 from flyx_convert.fileformat import Reader, Writer
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import tiny_gpt_oss  # noqa: E402
 
 QUANTS = ("Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K",
           "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ1_S", "IQ1_M", "IQ4_NL", "IQ4_XS", "NVFP4")
@@ -742,6 +748,19 @@ def main(out):
     tier_mixes(out)
     explicit_head_dim(out)
     dflash2_ggufs(out)
+    tiny_gpt_oss.write(out)
+    tiny_gpt_oss.write(out, quant=False, stem="gpt_oss_f32")
+    tiny_gpt_oss.write(out, stem="gpt_oss_hd64", hd=64)
+    tiny_gpt_oss.write_wide(out)
+    # golden_test's prompts for tiny_gpt_oss_hd64.gguf (golden_test ASSET_DIR cuda gpt_oss_plain ...): its default 8-bit
+    # inputs round more coarsely than transformers' cases' margins absorb, so the file is held to its own plain
+    # decoding, its tree rounds of more than 16 rows included; not after a prompt's long pass, whose kernels round
+    # apart from a round's (own_through_passes)
+    golden = json.loads((out / "golden_gpt_oss_hd64.json").read_text(encoding="utf-8"))
+    cases = [{"prompt": c["prompt"]} for c in golden["cases"]]
+    (out / "golden_gpt_oss_plain.json").write_text(json.dumps({"eos": golden["eos"], "plain_only": True,
+                                                               "own_through_passes": False, "cases": cases}),
+                                                   encoding="utf-8")
     print("wrote GGUF model, tokenizer and independent quantization fixtures")
 
 

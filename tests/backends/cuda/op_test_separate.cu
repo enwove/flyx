@@ -56,9 +56,9 @@ void separate_case(int dtype, int R, int I) {
   float* want_d = dev<float>(elems);
   float* got_d = dev<float>(elems + guard);
   CK(cudaMemset(got_d, 0x7f, (elems + guard) * sizeof(float)));
-  moe_gate_up(x, K, stacked, eidx, R, top_k, I, K, 0.f, 0.f, false, want_d, N, &sc, TL);
-  moe_gate_up(x, K, gate, eidx, R, top_k, I, K, 0.f, 0.f, false, got_d, N, &sc, TL);
-  moe_gate_up(x, K, upm, eidx, R, top_k, I, K, 0.f, 0.f, false, got_d + I, N, &sc, TL);
+  moe_gate_up(x, K, stacked, eidx, R, top_k, I, K, MoeAct{}, false, want_d, N, &sc, TL);
+  moe_gate_up(x, K, gate, eidx, R, top_k, I, K, MoeAct{}, false, got_d, N, &sc, TL);
+  moe_gate_up(x, K, upm, eidx, R, top_k, I, K, MoeAct{}, false, got_d + I, N, &sc, TL);
   CK(cudaDeviceSynchronize());
   std::vector<float> want(elems), got(elems + guard);
   CK(cudaMemcpy(want.data(), want_d, elems * sizeof(float), cudaMemcpyDeviceToHost));
@@ -79,8 +79,8 @@ void separate_case(int dtype, int R, int I) {
   if (R <= 16) {
     float* want_act = dev<float>(size_t(M) * I);
     float* got_act = dev<float>(size_t(M) * I);
-    moe_gate_up(x, K, stacked, eidx, R, top_k, I, K, 0.f, 0.f, true, want_act, I, &sc, TL);
-    moe_gate_up(x, K, gate, eidx, R, top_k, I, K, 0.f, 0.f, true, got_act, I, &sc, TL, false, nullptr, &upm);
+    moe_gate_up(x, K, stacked, eidx, R, top_k, I, K, MoeAct{}, true, want_act, I, &sc, TL);
+    moe_gate_up(x, K, gate, eidx, R, top_k, I, K, MoeAct{}, true, got_act, I, &sc, TL, false, nullptr, nullptr, &upm);
     CK(cudaDeviceSynchronize());
     std::vector<float> wa(size_t(M) * I), ga(size_t(M) * I);
     CK(cudaMemcpy(wa.data(), want_act, wa.size() * sizeof(float), cudaMemcpyDeviceToHost));
@@ -276,10 +276,11 @@ void separate_nvfp4_exact_case(int R, int I) {
   float* got_act = dev<float>(size_t(M) * I);
   float* unfused_act = dev<float>(size_t(M) * I);
   for (const auto& [beta, lbeta, what] : {std::tuple{0.f, 0.f, "SwiGLU"}, std::tuple{1.5f, 2.0f, "SiTU"}}) {
-    moe_gate_up(x, K, stacked, eidx, R, top_k, I, K, beta, lbeta, true, want_act, I, &sc, L);
-    moe_gate_up(x, K, gate, eidx, R, top_k, I, K, beta, lbeta, true, got_act, I, &sc, L, false, nullptr, &upm);
-    moe_gate_up(x, K, gate, eidx, R, top_k, I, K, 0.f, 0.f, false, raw_d, N, &sc, L);
-    moe_gate_up(x, K, upm, eidx, R, top_k, I, K, 0.f, 0.f, false, raw_d + I, N, &sc, L);
+    moe_gate_up(x, K, stacked, eidx, R, top_k, I, K, MoeAct{FLYX_MOE_SITU, beta, lbeta}, true, want_act, I, &sc, L);
+    moe_gate_up(x, K, gate, eidx, R, top_k, I, K, MoeAct{FLYX_MOE_SITU, beta, lbeta}, true, got_act, I, &sc, L, false,
+                nullptr, nullptr, &upm);
+    moe_gate_up(x, K, gate, eidx, R, top_k, I, K, MoeAct{}, false, raw_d, N, &sc, L);
+    moe_gate_up(x, K, upm, eidx, R, top_k, I, K, MoeAct{}, false, raw_d + I, N, &sc, L);
     situ_rows(raw_d, N, I, beta, lbeta, unfused_act, I, M, L.st, true);
     CK(cudaDeviceSynchronize());
     std::vector<float> wa(size_t(M) * I), ga(size_t(M) * I), ua(size_t(M) * I);

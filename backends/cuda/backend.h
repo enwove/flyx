@@ -402,6 +402,23 @@ void apply_env_aliases(BackendOptions* o, EnvLookup lookup = nullptr);
 // The options a load runs with: those environment spellings, then `text` (FLYX_BACKEND_OPTIONS and --backend-opt),
 // which overrides them.
 bool resolve_options(const char* text, BackendOptions* o, std::string* err, EnvLookup lookup = nullptr);
+// An MoE block whose experts the MXFP4 expert pass kernels take in prompt passes (moe_mxfp4_q8.cu, moe_mxfp4_bf16.cu,
+// moe_mxfp4_mxfp8.cu): gpt-oss's, its gate and up stacked (in the file, or apart there and stacked at load) and its
+// down MXFP4 weights of `desc`, kept packed (packed_blocks), with the clamped SwiGLU (FLYX_MOE_SWIGLU_OAI).  Experts
+// of another activation (SwiGLU, SiTU), gate and up run apart, experts of other types or decoded at load take the
+// GGML blocks' expert kernels, as every MoE layer of a model with one such layer does (RowNeeds::moe_mxfp4).
+bool mxfp4_pass_moe(const flyx_model_desc& desc, const flyx_moe_block& f, bool packed_blocks);
+// Whether every MoE block of `desc` is one, and there is one: bind's RowNeeds::moe_mxfp4 for the description.
+bool mxfp4_pass_model(const flyx_model_desc& desc, bool packed_blocks);
+// The automatic prefill passes wider than the engine's own that the options' tuning table names for the model
+// (flyx_load_estimate::wide_prefill_rows and wide_prefill_free, ABI 88): only for a model of MXFP4 pass experts
+// (mxfp4_pass_model) whose MoE blocks are of one shape, by the rows an expert gets (gemm_tuning_wide_prefill); false:
+// none, the engine's own rule.
+bool wide_prefill_for(const flyx_model_desc& desc, const BackendOptions& o, int32_t* rows, uint64_t* free_bytes);
+// The weights that take bf16 or MXFP8 inputs (FLYX_ACT_BF16, FLYX_ACT_MXFP8, _MXFP8_Q8): the experts of MXFP4 pass
+// experts' MoE blocks alone (mxfp4_pass_moe: kept packed), which the bf16 tensor-core kernels (moe_mxfp4_bf16.cu) and
+// the block-scaled ones (moe_mxfp4_mxfp8.cu, sm_120) take; refused here otherwise rather than computed another way.
+bool mxfp4_inputs(const flyx_model_desc& desc, bool packed_blocks, std::string* err);
 
 // The backend currently opens on the first CUDA-visible device. Pre-open probes and model work share this selection.
 inline constexpr int kBackendDevice = 0;
@@ -467,10 +484,12 @@ uint16_t float_to_bf16(float f);
 // first), s [N][K / 16] (an e4m3 scale per 16); its row scale is 1. order (optional): the stored row of row r.
 void ggml_nvfp4_planes(const flyx_tensor_view* v, const std::function<size_t(size_t)>& order, uint8_t* q,
                        uint8_t* s);
-// y (+)= x W^T for a weight in either format; gemm_presplit: x is in the launch's scratch already.
+// y (+)= x W^T (+ bias: N values, or null) for a weight in either format; gemm_presplit: x is in the launch's scratch
+// already.  The bias is add_bias's add onto y after the GEMM (where a kernel adds it in its epilogue, the same add).
 void gemm(const float* x, int ldx, const Lin& W, int N, int K, float* y, int ldy, int rows, bool accumulate,
-          const Launch& L);
-void gemm_presplit(const Lin& W, int N, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L);
+          const Launch& L, const float* bias = nullptr);
+void gemm_presplit(const Lin& W, int N, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L,
+                   const float* bias = nullptr);
 // Whether gemm reads a round's 1..16 rows of x as three bf16 parts, which a producer may then write itself.
 bool gemm_reads_split(const float* x, int ldx, const Lin& W, int K, const Launch& L);
 // A prefill MLP (rows > 16): gate|up with SwiGLU in the GEMM's epilogue (the
@@ -545,6 +564,10 @@ struct RowNeeds {
   int moe_experts = 0, moe_topk = 0, moe_inter = 0;
   bool moe_nvfp4 = false;                   // NVFP4 expert planes: a prefill scratch holds their FP4 inputs
   size_t moe_mmq_inputs = 0;  // largest staged input per prompt token among eligible expert projections
+  // every MoE block's experts MXFP4 pass experts (mxfp4_pass_moe: gpt-oss's): a pass's rows through the experts at
+  // once, on the MXFP4 pass kernels (MoeScratch::mxfp4_passes)
+  bool moe_mxfp4 = false;
+  bool moe_bf16 = false;   // MXFP4 experts with bf16 inputs (FLYX_ACT_BF16): the MoE stage holds their rows in bf16
   // every projection of the stack NVFP4 (an MTP layer's aside): its 1..16-row GEMMs read their inputs' high plane alone
   // (a round set's planes gemm_tuning_nvfp4_planes_at into its scratch: lay_out), its 17..64-row ones the weights once
   // (wide=auto)
@@ -1349,8 +1372,9 @@ struct flyx_seq {
   // prefill loan's, runs as one up to max_pass_rows).
   int max_ctx = 0, cap = 0, rows_cap = 0, pass_cap = 0;
   // The most rows one pass run as one takes on this session (a pageable K/V layer's ring of slots holds that many,
-  // beside its recent window), and the most rows a pass may run past its intra-pass snapshot before a window ring wraps
-  // over the window there: what seq_limits reports, each at least rows_cap.
+  // beside its recent window, and an attention block's window ring past the window), and the most rows a pass may run
+  // past its intra-pass snapshot before a window ring wraps over the window there: what seq_limits reports, each at
+  // least rows_cap.
   int max_pass_rows = flyx::cuda::kMaxPrefillRows;
   int ring_snap_cap = flyx::cuda::kMaxPrefillRows;
   cudaStream_t st = nullptr;
@@ -2058,6 +2082,7 @@ struct ResState {
   bool x_staged_q8 = false;     // true: 8-bit round layout in L.scratch; false: skinny/prefill split
   bool x_staged_moe_q8 = false; // rv.b.moe_sc holds rv.b.x staged in contiguous 8-bit expert layout
   bool x_staged_moe_mins = false;
+  const AttnBlock* normed = nullptr;  // the attention whose norm's 8-bit rows the node before it wrote (moe_layer)
 };
 
 struct Pass {
@@ -2102,6 +2127,7 @@ struct Pass {
   // forward() of a layer-major pass on a session with pageable K/V ran its sub-passes one after the other and moved
   // each one's rows to host memory itself (flush_page_prefill): the caller's flush of the pass is done.
   bool* pages_flushed = nullptr;
+  const AttnBlock* next_fused_attn = nullptr;  // the attention right after this node, on its fused producers
   int width() const { return accept_width >= 0 ? accept_width : p->width; }
   bool reads_copy(const KvBuf& kb) const { return round && kb.kq && strata != kStrataNone; }
   bool reads_cache(const KvBuf& kb) const { return !reads_copy(kb) || strata == kStrataBoth; }
@@ -2162,6 +2188,10 @@ struct BatchPass {
   bool cert = false;       // every sequence chooses with the certified head
 };
 void run_batch(const BatchPass& bp);
+// Whether run_batch computes a plan's target nodes: embeddings, gated delta nets, attention without gpt-oss's biases,
+// sinks or window, MLPs and the head (a sparse MoE, gpt-oss's attention: each sequence's round alone).  Checked before
+// anything of the batch is queued.
+bool batch_takes(const flyx_plan* p);
 
 // runtime/state.cpp
 RowNeeds row_needs(const flyx_bmodel* m);
@@ -2182,6 +2212,11 @@ RowBufs layer_major_slot(const flyx_bmodel* m, const RowBufs& b, int slot, int f
 // The ABI's prefill_rows_like (70): the rows of a layer-major pass whose buffers take no more than a plain pass of
 // `rows` rows; `rows` where passes run as one or no prefill plan was lowered yet.
 int32_t prefill_rows_like(flyx_bmodel* m, int32_t rows, int32_t given);
+// The ABI's warm_prefill_rows (88): the prefill passes a load runs once after it, on a model of MXFP4 pass experts
+// (RowNeeds::moe_mxfp4) that keeps every expert and layer on the GPU (no OffloadRuntime), where CUDA loads a kernel's
+// module on its first launch (lazy_module_loading); none otherwise.
+int32_t warm_prefill_rows(flyx_bmodel* m, int32_t longest, int32_t align, int32_t prefilled, int32_t* out,
+                          int32_t n_out);
 // The sub-passes' rows of a layer-major pass: the option's, or auto's choice; 0: none (passes run as one).
 int layer_major_sub_rows(const flyx_bmodel* m);
 // The sub-passes' rows plan p's passes run in: the shared buffers' layer-major layout (LayerMajor::sub_rows), 0 for a
@@ -2261,6 +2296,10 @@ GraphSize graph_size(cudaGraph_t g, const GraphPrices& price);
 // instantiated or run.  The load's warm-up of the kernels its rounds will run: the round graphs it captures to size
 // them (round_graph_size) and the copy's attention kernels (prepare_strata_advice).
 void load_graph_kernels(cudaGraph_t g);
+// Whether CUDA loads a kernel's module at its first launch (lazy module loading, the driver's default) rather than
+// every module with the context (CUDA_MODULE_LOADING=EAGER): false only where the driver says eager
+// (cuModuleGetLoadingMode), asked once a process.
+bool lazy_module_loading();
 void plan_lowered(flyx_bmodel* m, const flyx_plan* p);
 void plan_counted(flyx_bmodel* m, const flyx_plan* p, size_t bytes);
 void forget_graphs(flyx_bmodel* m, const flyx_plan* p);

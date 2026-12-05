@@ -557,3 +557,33 @@ moe_gate_up = [
   { types = ["IQ3_XXS"], columns = 1, units = 1 },
   { columns = 0, units = 0 },
 ]
+# The bf16 MXFP4 expert passes' tasks (gpt-oss's experts with bf16 inputs, mxfp4_bf16_pass; the defaults in
+# candidates.toml: two classes from 896 rows, one size by 112 / 160 rows an expert): one class, 32-row tasks up to 80
+# rows an expert on average, 64 past.  Two RTX 5090s (RunPod; drivers 620.70.06 and 595.112.07), gpt-oss-20b-MXFP4:
+# - cuda_bench moe_pass bf16 32 N (uniform routing, us of gate|up + down, 4 runs), 32 / 64 / 128-row tasks: 64 rows an
+#   expert 724 / 835 / 913 and 710 / 850 / 901, 80 884 / 872 / 887 and 867 / 883 / 869, 96 1,018 / 916 / 914 and
+#   1,014 / 913 / 904, 160 1,650 / 1,348 / 1,479 and 1,655 / 1,347 / 1,483, 256 2,595 / 2,008 / 2,134 and 2,636 /
+#   2,061 / 2,096.
+# - lp.jsonl's 4K-token prompt cut to one pass (flyx bench --activations bf16 -n 1 --no-spec, 3 runs a setting
+#   alternating), ms with one size of 32 / 64 / 128-row tasks: 512 tokens (64 rows an expert) 23.35 / 25.51 / 27.47 and
+#   22.76 / 25.46 / 27.26, 768 (96) 32.32 / 30.57 / 32.79 and 31.53 / 30.10 / 32.03, 1,024 (128) 41.58 / 36.78 / 39.31
+#   and 40.80 / 36.45 / 38.44, 1,536 (192) 59.55 / 49.99 / 52.98 and 58.25 / 49.49 / 51.53, 2,048 (256) 78.57 / 64.66 /
+#   67.89 and 77.15 / 64.15 / 65.99, 4,096 (512) 154.25 / 123.70 / 128.31 and 152.90 / 123.05 / 124.59; the two classes
+#   (6 runs) at 1,024 tokens 39.28 and 38.12 against 36.88 and 36.50 with 64-row tasks, at 1,280 47.10 and 45.12 against
+#   43.32 and 42.78; GSM8K's 30 prompts (5 runs) 349.7 and 345.3 ms in all with one size against 360.3 and 356.1 with
+#   the two classes in every pass.
+# The cut at 80: the uniform routing's 32 and 64-row tasks even there (64 1.4% faster on one card, 32 1.8% on the
+# other; their times' ratio, interpolated between the points either side, even at 79 and 82), the prompts' passes
+# between 64 rows (32 the faster by 8.5% and 10.6%) and 96 (64 by 5.4% and 4.5%; interpolated, even at 83 and 86).
+# 128-row tasks 1.3-7.3% slower than 64 at every pass of 768 to 4,096 tokens, the two classes 4.4-8.7% at 1,024 and
+# 1,280.
+# Another RTX 5090 (RunPod, driver 595.112.07), one size of 32 / 64-row tasks against this rule (4 runs): 576 tokens (72
+# rows an expert) 25.72 / 26.94 against 25.70, 608 (76) 26.71 / 27.63 against 26.70, 640 (80) 27.74 / 27.72 against
+# 27.73, 656 (82) 28.29 / 28.07 against 27.97, 672 (84) 28.74 / 28.53 against 28.58, 704 (88) 29.88 / 28.80 against
+# 28.81, 768 (96) 32.02 / 30.37 against 30.44; against two classes from 1,024 rows up to 192 rows an expert, else one
+# size by 112 / 160 (3 runs): 4.0-9.3% faster at 704 to 896 tokens, 2.0-4.9% at 1,024 to 3,072, 0.7% at 4,096, within
+# 0.4% at 512, 640, 960 and 1,023.
+mxfp4_bf16_pass = [
+  { expert_rows_max = 80, tasks = 32 },
+  { tasks = 64 },
+]

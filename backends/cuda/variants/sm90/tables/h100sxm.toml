@@ -510,3 +510,21 @@ blocks_round = [
 #   { types = ["IQ4_XS"], rows = [1, 1], n_min = 17407, n_max = 17408, columns = 2, ahead = 0 },
 # round shape IQ4_XS N=17408 rows=4 active=-5 596.55 us best=6 552.97 us; K:count 5120:14
 #   { types = ["IQ4_XS"], rows = [4, 4], n_min = 17407, n_max = 17408, columns = 2, ahead = 0 },
+
+# Automatic prefill passes of 8192 rows (the engine's own rule: 4096 from 16 GB) for gpt-oss's MXFP4 experts
+# (wide_prefill: a model whose every MoE layer's experts the MXFP4 expert pass kernels take), where an expert gets 256
+# rows of such a pass on average (gpt-oss-120b: 128 experts, 4 a token) or 1024 (gpt-oss-20b: 32, 4 a token); from the
+# device memory the weights left where they were measured.  One prompt of 16K/64K/128K tokens each, no prefix cache,
+# --prefill-chunk 8192 against 4096:
+# - gpt-oss-120b, its weights leaving 17.75 GB: q8 984/5420/15044 ms against 1100/5869/15897, bf16 773/4696/13643
+#   against 884/5052/14330; its passes' buffers 2.15 GB against 1.07 (bf16 inputs: 2.21 against 1.10).  Its weights
+#   leaving 16.20 GB (another process holding 1.4 GB; driver 620.70.06), prompts of 4K/16K/64K/128K tokens, the mean
+#   of two: q8 257/1001/5505/15277 ms against 258/1111/5920/16049, bf16 197/775/4721/13739 against 197/880/5063/14379.
+# - gpt-oss-20b (driver 620.70.06), prompts of 4K/16K/64K/128K tokens, the mean of three: its weights leaving
+#   48.23 GB (another process holding 23 GB), q8 144/600/3421/9685 ms against 144/635/3529/9861, bf16
+#   109/480/3019/8915 against 110/502/3077/9023; leaving 71.78 GB, q8 143/602/3424/9644 against 144/637/3540/9830,
+#   bf16 110/482/3007/8859 against 110/503/3062/8995.
+wide_prefill = [
+  { expert_rows = [256, 256], rows = 8192, free_gb = 16.2 },
+  { expert_rows = [1024, 1024], rows = 8192, free_gb = 48.23 },
+]

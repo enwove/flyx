@@ -134,6 +134,10 @@ struct AttnBlock {
   int index_state = -1, index_heads = 0, index_dim = 0, group = 0, budget = 0;
   Lin index_in;
   Norm index_q_norm, index_k_norm;
+  // gpt-oss (ABI 86): q|k|v's biases stacked as w_in's rows ([n_in()]) and o's ([hidden]), null: none; sinks [nh] (a
+  // logit per head in its softmax's denominator), null: none; window (0: every position).
+  float *qkv_b = nullptr, *o_b = nullptr, *sinks = nullptr;
+  int window = 0;
   int q_width() const { return (gate ? 2 : 1) * nh * hd; }
   int n_in() const { return q_width() + 2 * nkv * hd; }
   MRoPE mrope(const int32_t* pos_3d = nullptr) const {
@@ -330,7 +334,7 @@ struct VisionLin {
   int N = 0, K = 0, K_pad = 0;
   bool on_host = false;
   bool on_disk = false;
-  bool a4 = false;  // pre-quantized NVFP4 weight calibrated for W4A4 prefill activations (FLYX_ACT_NVFP4)
+  bool a4 = false;  // pre-quantized NVFP4 weight calibrated for W4A4 prefill activations (FLYX_ACT_NVFP4_BF16)
   DiskKind disk_kind = kDiskNone;
   uint64_t disk_off = 0;
   size_t disk_bytes = 0;
@@ -438,7 +442,8 @@ struct RelAttnBlock {
   int kv = -1, sconv = -1;
 };
 
-// Inkling-2 sparse MoE block with AttnRes, optional cross-pass loop control, SiTU activation, and post ShortConv.
+// Sparse MoE block (Inkling-2's with AttnRes, optional cross-pass loop control, SiTU activation and post ShortConv;
+// gpt-oss's with biases and its own activation).
 struct ColdMatrix;
 struct MappedExpertPair;
 struct MoeBlock {
@@ -453,7 +458,10 @@ struct MoeBlock {
   const int* route_slots = nullptr;
   int hidden = 0, inter = 0, n_experts = 0, top_k = 0, conv = 0;
   bool gating_sigmoid = true, norm_weights = true;
-  float route_scale = 1.f, norm_eps = 1e-20f, situ_beta = 0.f, situ_linear_beta = 0.f;
+  float route_scale = 1.f, norm_eps = 1e-20f;
+  MoeAct act;  // its bias: an expert's gate then up biases [E, 2 I] (either zeros where the block has none)
+  float* down_b = nullptr;     // [E, H]
+  float* router_logit_b = nullptr;  // [E], added to the router's logits
   Norm norm;
   Lin router;
   float* router_bias = nullptr;

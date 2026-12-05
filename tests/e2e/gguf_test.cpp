@@ -1,6 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // A model from its GGUF file is the model.
 //   gguf_e2e_test ASSETS BACKEND [BACKEND_OPTIONS]
+//   gguf_e2e_test ASSETS cuda load-reads
 // * The tiny Qwen3.5 as GGUF (float32 weights in llama.cpp's layout) gives the
 //   golden outputs of the float64 reference, with and without the MTP
 //   drafter; seeded sampling and edited prompts as from its .flyx file.
@@ -17,17 +18,28 @@
 //   W4A4 kernels, tiny_w4a4.flyx, a Qwen3.5 128 wide): the
 //   float64 backend's tokens, teacher forced, with the same prefill passes
 //   (the rounding depends on a pass's rows); asked for by name
-//   (--activations nvfp4) in a file that says bf16 inputs, the same tokens.
+//   (--activations nvfp4/bf16, or nvfp4 alone) in a file that says bf16 inputs, the same tokens.
+// * gpt-oss's thinking budget through the request path: its analysis closed, the model's own tokens after the
+//   close; what a spent budget refuses, as the tokenizer writes it, and a refusal held there in the model's reply.
+// * gpt-oss's experts on mapped expert pages (CUDA): a split's tokens full residency's.
+// * load-reads (CUDA): gpt-oss's experts copied from the core's reads of the file, at full residency and at 8 of 16
+//   experts on mapped pages: every expert byte from those reads, once, the mapping's tokens.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
 
 #include "core/exec/generation.h"
+#include "core/exec/request.h"
 #include "core/modelfile/readers.h"
 #include "core/os/os.h"
+#include "core/plan/plans.h"
 #include "nlohmann/json.hpp"
 #include "ops/dtype/ref.h"
 #include "tests/common/check.h"
@@ -58,6 +70,9 @@ struct Load {
   std::string activations{};  // EngineOptions::activations ("": as the file has it)
   std::string lora_file{};  // EngineOptions::lora_file
   int kv = FLYX_KV_16;  // the golden tokens and drafts are binary16 K/V's
+  bool lookup = false;  // prompt lookup's rounds (speculative, drafter "none")
+  std::string chat_template{};  // EngineOptions::chat_template ("": the file's)
+  int load_reads = 0;  // EngineOptions::load_reads (1: the core's reads of the file, -1: the mapping)
 };
 
 // The engine; a load that fails throws, or with `failed` says why there.
@@ -69,7 +84,7 @@ std::unique_ptr<Engine> engine(const std::string& path, const std::string& backe
   if (!how.options.empty()) options.backend_options += (options.backend_options.empty() ? "" : ",") + how.options;
   options.max_ctx = how.max_ctx;
   options.prefill_chunk = how.prefill_chunk;
-  options.lookup = false;
+  options.lookup = how.lookup;
   options.width = !how.speculative ? 0 : how.drafter == "mtp" ? 3 : 15;  // the reference's rounds
   options.speculative = how.speculative;
   options.drafter = how.speculative ? how.drafter : "none";
@@ -77,6 +92,8 @@ std::unique_ptr<Engine> engine(const std::string& path, const std::string& backe
   options.activations = how.activations;
   options.lora_file = how.lora_file;
   options.kv = how.kv;
+  options.chat_template = how.chat_template;
+  options.load_reads = how.load_reads;
   auto result = std::make_unique<Engine>();
   std::string error;
   if (!result->load(path, options, &error)) {
@@ -129,6 +146,58 @@ std::vector<int32_t> tokens_of(Engine& e, const std::vector<int32_t>& prompt, in
   std::string error;
   if (!s.init(&error)) throw std::runtime_error(error);
   return generate_tokens(s, prompt, n, sampling);
+}
+
+// Two sessions of one engine generating at once, their rounds launched together (launch_batch, as the scheduler
+// launches concurrent requests' rounds): each one's tokens, greedy, and how many rounds ran as a pair.
+std::pair<std::vector<int32_t>, std::vector<int32_t>> dual_batched(Engine& e, const std::vector<int32_t>& pa,
+                                                                   const std::vector<int32_t>& pb, int n,
+                                                                   int* paired) {
+  Session sa(&e), sb(&e);
+  std::string err;
+  if (!sa.init(&err) || !sb.init(&err)) throw std::runtime_error("dual session init: " + err);
+  std::vector<int32_t> out_a, out_b;
+  GenerateRequest ra, rb;
+  ra.prompt = pa, rb.prompt = pb;
+  ra.max_new_tokens = rb.max_new_tokens = n;
+  ra.ignore_eos = rb.ignore_eos = true;
+  Generation ga(&sa, ra, [&](std::string_view, const int32_t* ids, int cnt) {
+    out_a.insert(out_a.end(), ids, ids + cnt);
+    return true;
+  });
+  Generation gb(&sb, rb, [&](std::string_view, const int32_t* ids, int cnt) {
+    out_b.insert(out_b.end(), ids, ids + cnt);
+    return true;
+  });
+  ga.set_batched(true);
+  gb.set_batched(true);
+  *paired = 0;
+  while (!ga.done() || !gb.done()) {
+    if (!ga.done()) ga.advance(false);
+    if (!gb.done()) gb.advance(false);
+    std::vector<Generation*> ready;
+    std::vector<Generation::NextRound> nr;
+    for (Generation* g : {&ga, &gb}) {
+      Generation::NextRound r;
+      if (!g->done() && g->next_round(&r)) ready.push_back(g), nr.push_back(r);
+    }
+    if (ready.empty()) {
+      if (!ga.done()) ga.advance(true);
+      if (!gb.done()) gb.advance(true);
+      continue;
+    }
+    std::vector<flyx_plan*> plans(ready.size());
+    std::vector<flyx_seq*> seqs(ready.size());
+    std::vector<const flyx_gen_params*> gens(ready.size());
+    for (size_t i = 0; i < ready.size(); ++i)
+      plans[i] = nr[i].plan, seqs[i] = ready[i]->session()->seq(), gens[i] = &nr[i].g;
+    if (e.api()->launch_batch(plans.data(), seqs.data(), gens.data(), int32_t(ready.size())) != 0)
+      throw std::runtime_error(std::string("launch_batch: ") + e.api()->last_error());
+    for (size_t i = 0; i < ready.size(); ++i) ready[i]->launched(nr[i]);
+    *paired += ready.size() == 2;
+  }
+  if (ga.failed() || gb.failed()) throw std::runtime_error("dual batched generation failed");
+  return {out_a, out_b};
 }
 
 // The same, greedy, with every result the device gave (the prefill's, then a round's each).
@@ -287,6 +356,353 @@ void packed(const std::string& dir, const std::string& backend) {
   }
 }
 
+// gpt-oss (tests/core/modelfile/tiny_gpt_oss.py): the tiny model as llama.cpp lays it out, with its experts in MXFP4
+// and its attention in Q8_0, the same in float32, and the same at gpt-oss's head dimension (64).  With exact inputs
+// (every linear's input rounded as its format does, binary16 pairs for GGML blocks) each gives transformers' tokens on
+// every golden case (cases far from a tie in the next token and in every router's k-th expert): its biases, sinks,
+// sliding windows (8 positions, a ring past them), YaRN rotary, routing and clamped expert activation, through
+// prefill passes of up to 16 and 64 rows.  The file as the real model ships it, with the default 8-bit inputs (a
+// coarser rounding than the golden cases' margins absorb): prompt lookup's rounds give plain decoding's tokens,
+// greedy and seeded, and on CUDA the unfused kernels the fused ones' and, teacher forced, the float64 backend's next
+// token at all but at most four of 24 places.
+void gpt_oss(const std::string& dir, const std::string& backend) {
+  for (const std::string stem : {"gpt_oss", "gpt_oss_f32", "gpt_oss_hd64"}) {
+    std::ifstream f(dir + "/golden_" + stem + ".json");
+    const json golden = json::parse(f);
+    const std::string path = dir + "/tiny_" + stem + ".gguf";
+    auto exact = engine(path, backend, {.activations = "exact"});
+    auto exact_long = engine(path, backend, {.prefill_chunk = 64, .activations = "exact"});
+    for (const auto& item : golden.at("cases")) {
+      const auto p = item.at("prompt").get<std::vector<int32_t>>();
+      const auto want = item.at("tokens").get<std::vector<int32_t>>();
+      check(same_tokens(tokens_of(*exact, p, int(want.size())), want), "tiny " + stem + ": transformers' tokens");
+      check(same_tokens(tokens_of(*exact_long, p, int(want.size())), want),
+            "tiny " + stem + ": transformers' tokens, prefill in passes of up to 64 rows");
+    }
+  }
+  const std::string path = dir + "/tiny_gpt_oss.gguf";
+  std::ifstream f(dir + "/golden_gpt_oss.json");
+  const json golden = json::parse(f);
+  auto plain = engine(path, backend), lookup = engine(path, backend, {.speculative = true, .drafter = "none",
+                                                                      .lookup = true});
+  auto plain_bf16 = engine(path, backend, {.activations = "bf16"});
+  auto lookup_bf16 = engine(path, backend, {.speculative = true, .drafter = "none", .activations = "bf16",
+                                            .lookup = true});
+  // MXFP8 inputs where the backend computes them (CUDA: sm_120's block-scaled tensor cores)
+  std::string no_mxfp8;
+  auto plain_mxfp8 = engine(path, backend, {.activations = "mxfp8"}, &no_mxfp8);
+  auto lookup_mxfp8 = plain_mxfp8 ? engine(path, backend, {.speculative = true, .drafter = "none",
+                                                       .activations = "mxfp8", .lookup = true})
+                              : nullptr;
+  if (!plain_mxfp8) std::printf("  skip MXFP8 inputs on %s: %s\n", backend.c_str(), no_mxfp8.c_str());
+  // MXFP8 in prefill passes, 8 bits in rounds
+  auto plain_mxfp8_q8 = plain_mxfp8 ? engine(path, backend, {.activations = "mxfp8/q8"}) : nullptr;
+  auto lookup_mxfp8_q8 = plain_mxfp8 ? engine(path, backend, {.speculative = true, .drafter = "none",
+                                                        .activations = "mxfp8/q8", .lookup = true})
+                               : nullptr;
+  std::unique_ptr<Engine> unfused, ref, ref_bf16, ref_mxfp8, ref_mxfp8_q8;
+  if (backend != "cpu_ref") {
+    unfused = engine(path, backend, {.options = "fusion=0"});
+    ref = engine(path, "cpu_ref");
+    ref_bf16 = engine(path, "cpu_ref", {.activations = "bf16"});
+    ref_mxfp8 = engine(path, "cpu_ref", {.activations = "mxfp8"});
+    ref_mxfp8_q8 = engine(path, "cpu_ref", {.activations = "mxfp8/q8"});
+  }
+  for (const auto& item : golden.at("cases")) {
+    auto p = item.at("prompt").get<std::vector<int32_t>>();
+    const size_t n = p.size();
+    for (size_t i = 0; i < 2 * n; ++i) p.push_back(p[i % n]);  // the prompt three times over: lookup drafts
+    const auto want = tokens_of(*plain, p, 24);
+    check(tokens_of(*lookup, p, 24) == want, "tiny gpt_oss: prompt lookup's rounds give plain decoding's tokens");
+    check(tokens_of(*lookup, p, 24, true) == tokens_of(*plain, p, 24, true),
+          "tiny gpt_oss: prompt lookup preserves seeded sampling");
+    check(tokens_of(*lookup_bf16, p, 24) == tokens_of(*plain_bf16, p, 24),
+          "tiny gpt_oss, the experts' inputs in bf16: prompt lookup's rounds give plain decoding's tokens");
+    if (plain_mxfp8)
+      check(tokens_of(*lookup_mxfp8, p, 24) == tokens_of(*plain_mxfp8, p, 24),
+            "tiny gpt_oss, the experts' inputs in MXFP8: prompt lookup's rounds give plain decoding's tokens");
+    {  // two requests decoding at once (their rounds launched together: the backend runs each alone, gpt-oss's
+       // blocks being no batch's), each its own tokens, past the window's ring
+      std::vector<int32_t> q(p.rbegin(), p.rend());
+      int paired = 0;
+      const auto [ta, tb] = dual_batched(*plain, p, q, 24, &paired);
+      check(paired > 0 && ta == want && tb == tokens_of(*plain, q, 24),
+            "tiny gpt_oss: two sessions' rounds launched together (" + std::to_string(paired) +
+                " paired) give each session's own tokens");
+    }
+    if (plain_mxfp8_q8)
+      check(tokens_of(*lookup_mxfp8_q8, p, 24) == tokens_of(*plain_mxfp8_q8, p, 24),
+            "tiny gpt_oss, the experts' inputs in MXFP8 in prefill, 8 bits in rounds: prompt lookup's rounds give "
+            "plain decoding's tokens");
+    if (unfused) {
+      check(tokens_of(*unfused, p, 24) == want, "tiny gpt_oss: fusion=0 gives the fused kernels' tokens");
+      const auto ref_tokens = tokens_of(*ref, p, 24);
+      const int agree = forced_agreement(*plain, p, ref_tokens);
+      // these prompts are not the golden cases' (no margin kept): where the reference's two best nearly tie
+      check(agree >= 20, "tiny gpt_oss: teacher forced, the float64 backend's tokens at " + std::to_string(agree) +
+                             " of 24 places (8-bit inputs)");
+      const int agree_bf16 = forced_agreement(*plain_bf16, p, tokens_of(*ref_bf16, p, 24));
+      check(agree_bf16 >= 20, "tiny gpt_oss, the experts' inputs in bf16: teacher forced, the float64 backend's "
+                              "tokens at " + std::to_string(agree_bf16) + " of 24 places");
+      if (plain_mxfp8) {
+        const int agree_mxfp8 = forced_agreement(*plain_mxfp8, p, tokens_of(*ref_mxfp8, p, 24));
+        check(agree_mxfp8 >= 20, "tiny gpt_oss, the experts' inputs in MXFP8: teacher forced, the float64 backend's "
+                               "tokens at " + std::to_string(agree_mxfp8) + " of 24 places");
+        const int agree_mxfp8_q8 = forced_agreement(*plain_mxfp8_q8, p, tokens_of(*ref_mxfp8_q8, p, 24));
+        check(agree_mxfp8_q8 >= 20, "tiny gpt_oss, the experts' inputs in MXFP8 in prefill, 8 bits in rounds: teacher "
+                                "forced, the float64 backend's tokens at " + std::to_string(agree_mxfp8_q8) +
+                                " of 24 places");
+      }
+    }
+  }
+  if (backend != "cpu_ref") {
+    // seq_limits: attention writes a pass's rows into a sliding window's ring before it attends, so a session takes
+    // a pass (a temporary plan's, a prefill loan's) only as wide as the ring holds past the window.  Here the ring is
+    // 128 slots (round64(8 + max(3 * 16 + wide_rows, 16)): the window of 8 beside the rounds' rows or the session's
+    // 16-row passes, wide_rows 16 or 64 alike), so 120 rows: a wider pass is refused, and one of 120 rows from
+    // position 16 gives its last row the logits of an engine whose ring holds more (passes of 128 rows: 192 slots)
+    // with the same passes, bit for bit (a cap one window wider would overwrite the keys rows 16..23 read).
+    const auto* api = plain->api();
+    Session s(plain.get());
+    std::string err;
+    check(s.init(&err), "tiny gpt_oss: seq_limits: Session::init: " + err);
+    flyx_seq_limits lim{};
+    check(api->seq_limits && api->seq_limits(s.seq(), &lim) == 0, "tiny gpt_oss: seq_limits: the backend reports them");
+    check(lim.max_rows == 120, "tiny gpt_oss: seq_limits: the window's ring caps a pass at 120 rows (" +
+                                   std::to_string(lim.max_rows) + ")");
+    const int align = std::max(1, int(api->prefill_align(plain->bmodel())));
+    const int over = (lim.max_rows / align + 1) * align;
+    flyx_plan* wide = nullptr;
+    check(plan::lower_prefill(api, plain->bmodel(), plain->model(), over, &wide, /*temporary=*/true) == 0,
+          "tiny gpt_oss: seq_limits: a plan " + std::to_string(over) + " rows wide lowers");
+    const auto prompt = golden.at("cases").at(0).at("prompt").get<std::vector<int32_t>>();
+    std::vector<int32_t> toks(16 + static_cast<size_t>(over));
+    for (size_t i = 0; i < toks.size(); ++i) toks[i] = prompt[i % prompt.size()];
+    check(wide && api->prefill(wide, s.seq(), toks.data(), over, nullptr) != 0,
+          "tiny gpt_oss: seq_limits: a pass past the session's max_rows is refused");
+    // The last row's logits, greedy, after 16 rows on the engine's own plan and then max_rows rows on `pass`.
+    auto last_logits = [&](Engine& e, flyx_plan* pass) {
+      Session t(&e);
+      flyx_gen_params g{};
+      g.top_p = 1.f;
+      flyx_round_result rr{};
+      std::vector<float> z(size_t(e.model().desc().vocab));
+      const bool ok = pass && t.init(&err) && api->prefill(e.prefill_plan(), t.seq(), toks.data(), 16, nullptr) == 0 &&
+                      api->prefill(pass, t.seq(), toks.data() + 16, lim.max_rows, &g) == 0 &&
+                      api->read(t.seq(), &rr) == 0 && api->logits(t.seq(), 0, z.data()) == 0;
+      if (!ok) z.clear();
+      return z;
+    };
+    auto roomy = engine(path, backend, {.prefill_chunk = 128});
+    const auto got = last_logits(*plain, wide), want = last_logits(*roomy, roomy->prefill_plan());
+    check(!got.empty() && got.size() == want.size() && std::memcmp(got.data(), want.data(), got.size() * 4) == 0,
+          "tiny gpt_oss: seq_limits: a pass of max_rows from position 16 gives its last row the logits of a ring "
+          "that holds more, bit for bit");
+    if (wide) api->plan_free(wide);
+  }
+}
+
+// gpt-oss's thinking budget through the request path (core/exec/request.h: the prompt the template renders, the
+// budget's markers, what a spent budget refuses and the reply's parser from the format, harmony's), on the tiny gpt-oss
+// with a template whose generation prompt leaves an analysis message open (a random model opens none itself).  Under a
+// budget of 6 the reply is the reply without one for its first 6 tokens, then <|end|>, then the model's own tokens,
+// nothing written for it; its parser reads the 6 as thinking.  On the float64 backend the tokens after <|end|> are what
+// the model writes after the prompt, the 6 and <|end|> with no budget.  Prompt lookup's rounds give plain decoding's
+// reply under the budget.  The question is the first of a few whose reply thinks past the budget without one and goes
+// on after the close, the spent budget refusing none of its tokens (the random model may end a message or the reply
+// anywhere).  What a spent budget refuses is harmony's rule, made at load, asked about the tokens a refusal may name
+// (the tiny tokenizer's: its words bytes but for two merges): the a that begins analysis and the c that begins
+// commentary (no tools offered), <|message|> and the < that would begin to spell it.  A refusal of harmony's own held
+// in the reply: replies sampled nearly uniformly, the seed the first whose reply, cut by the budget with nothing
+// refused, has a token after the cut that the rule refuses (in the header after the <|end|>, which ends only as the
+// final channel's: < and <|message|> refused until then); under the rule the reply to that token, then another token in
+// its place that the rule allows, the budget's refusal counted, prompt lookup's reply plain decoding's.  A reply that
+// ends its analysis itself, its own <|end|> as the budget runs out (a budget of its analysis's length; sampled), has
+// that close its own, nothing written for it; the budget is spent all the same, and the rule holds after the close: the
+// reply with no budget where the rule refuses none of what follows, else that reply up to the first token it refuses.
+void gpt_oss_thinking_budget(const std::string& dir, const std::string& backend) {
+  constexpr int kBudget = 6, kAfter = 4, kLook = 48;
+  Load harmony{.chat_template =
+                   "{% for m in messages %}<|start|>{{ m.role }}<|message|>{{ m.content }}<|end|>{% endfor %}"
+                   "{% if add_generation_prompt %}<|start|>assistant<|channel|>analysis<|message|>{% endif %}"};
+  Load lookup = harmony;
+  lookup.speculative = true, lookup.drafter = "none", lookup.lookup = true;
+  const std::string path = dir + "/tiny_gpt_oss.gguf";
+  auto plain = engine(path, backend, harmony), drafted = engine(path, backend, lookup);
+  const Tokenizer& tok = plain->tokenizer();
+  struct Reply {
+    std::vector<int32_t> prompt, tokens, close;
+    std::shared_ptr<const ThinkingBudget::Refusals> refusals;
+    std::string reasoning, content;
+    int fixes = 0;  // tokens the budget refused
+  };
+  // temperature above 0: sampled with that seed; refusing false: the budget's close alone, nothing refused once it is
+  // spent.
+  auto reply = [](Engine& e, const std::string& question, int budget, int n, float temperature = 0.f,
+                  uint64_t seed = 1, bool refusing = true) {
+    Session s(&e);
+    std::string err;
+    Request rq;
+    rq.messages.emplace_back();
+    rq.messages.back().role = "user";
+    rq.messages.back().content = question;
+    rq.thinking_budget = budget;
+    rq.gen.max_new_tokens = n;
+    rq.gen.sampling.temperature = temperature;
+    rq.gen.sampling.seed = seed;
+    RenderedChat rc;
+    PreparedRequest p;
+    if (!s.init(&err) || !render_request(e.chat(), e.tokenizer(), rq, &rc, &err) ||
+        !prepare_request(e, s, rq, rc, &p, &err) || !p.parser)
+      throw std::runtime_error("a chat request on the tiny gpt-oss: " + err);
+    Reply r;
+    r.refusals = p.gen.thinking_refusals;
+    if (!refusing) p.gen.thinking_refusals = nullptr;
+    auto take = [&](const std::vector<OutputEvent>& ev) {
+      for (const auto& x : ev) {
+        if (x.kind == OutputEvent::kReasoning) r.reasoning += x.text;
+        if (x.kind == OutputEvent::kContent) r.content += x.text;
+      }
+    };
+    GenerateResult res;
+    if (generate(s, p.gen,
+                 [&](std::string_view text, const int32_t* ids, int count) {
+                   r.tokens.insert(r.tokens.end(), ids, ids + count);
+                   take(p.parser->feed(text));
+                   return true;
+                 },
+                 &res, &err) != 0)
+      throw std::runtime_error("generate: " + err);
+    take(p.parser->finish());
+    r.prompt = p.gen.prompt, r.close = p.gen.thinking_close, r.fixes = res.thinking_fixes;
+    return r;
+  };
+  const int32_t end = tok.added_id("<|end|>"), message = tok.added_id("<|message|>");
+  auto no_end = [&](const std::vector<int32_t>& t, size_t from, size_t to) {
+    return t.size() >= to && std::find(t.begin() + std::ptrdiff_t(from), t.begin() + std::ptrdiff_t(to), end) ==
+                                 t.begin() + std::ptrdiff_t(to);
+  };
+  const Reply marks = reply(*plain, "Hi.", kBudget, 1);  // the markers and the rule the request takes
+  const std::vector<int32_t> a = tok.encode("a"), c = tok.encode("c"), less = tok.encode("<");
+  const auto& rule = marks.refusals;
+  auto asked = [&](const std::vector<int32_t>& t) {
+    return rule && t.size() == 1 && std::find(rule->asked.begin(), rule->asked.end(), t[0]) != rule->asked.end();
+  };
+  check(marks.close == std::vector<int32_t>{end} && rule && rule == plain->thinking_refusals(false) && asked(less) &&
+            asked({message}) && !asked(a) && !asked(c) && !asked(tok.encode("f")),
+        "tiny gpt_oss: a request's budget closes with <|end|>, and once spent holds the reply to harmony's rule (no "
+        "tools offered), asked one by one where it holds tokens free about <|message|> and <, as the tokenizer writes "
+        "them, not a letter");
+  if (!rule) return;
+  // Where the rule first refuses one of the reply's tokens after its close at `close` (none: npos), a stop token (the
+  // model file's) where the rule says the reply may not end there.
+  const std::vector<int32_t>& stops = plain->eos();
+  auto first_refused = [&](const std::vector<int32_t>& t, size_t close) {
+    std::string after;
+    for (size_t k = close + 1; k < t.size(); ++k) {
+      const bool stop = std::find(stops.begin(), stops.end(), t[k]) != stops.end();
+      if (stop ? !rule->rule.may_stop(after) : rule->rule.refuses(after, rule->text(t[k]))) return k;
+      rule->rule.follow(&after, rule->text(t[k]));
+    }
+    return std::string::npos;
+  };
+  const int capped_n = kBudget + 1 + kAfter;  // the thinking, <|end|>, and the model's own tokens after it
+  std::string question;
+  Reply unbudgeted, capped;
+  for (const char* q : {"Name the third planet.", "Count to five, slowly.", "What is two and two?",
+                        "Say hello in French.", "Which is larger, 7 or 9?", "Spell the word cat."}) {
+    unbudgeted = reply(*plain, q, -1, kBudget + 2);
+    if (!no_end(unbudgeted.tokens, 0, kBudget + 1)) continue;  // it ends its analysis (or the reply) itself in time
+    capped = reply(*plain, q, kBudget, capped_n);
+    if (capped.tokens.size() < size_t(capped_n) || capped.fixes != 1) continue;  // ends soon, or the rule refuses
+    question = q;
+    break;
+  }
+  check(!question.empty(), "tiny gpt_oss: a question whose reply thinks past the budget and goes on after the close, "
+                           "nothing refused");
+  if (question.empty()) return;
+  const std::vector<int32_t> thought(capped.tokens.begin(), capped.tokens.begin() + kBudget);
+  const std::vector<int32_t> after(capped.tokens.begin() + kBudget + 1, capped.tokens.end());
+  check(std::equal(thought.begin(), thought.end(), unbudgeted.tokens.begin()) && capped.tokens[kBudget] == end,
+        "tiny gpt_oss, budget 6 (\"" + question + "\"): the unbudgeted reply's first 6 tokens, then <|end|>");
+  check(capped.reasoning == tok.decode(thought), "  its parser reads the 6 as thinking (\"" + capped.reasoning + "\")");
+  if (backend == "cpu_ref") {
+    std::vector<int32_t> head = capped.prompt;
+    head.insert(head.end(), capped.tokens.begin(), capped.tokens.begin() + kBudget + 1);
+    check(tokens_of(*plain, head, int(after.size())) == after,
+          "  after <|end|>, the model's own tokens: what it writes there with no budget, nothing written for it");
+  }
+  check(reply(*drafted, question, kBudget, capped_n).tokens == capped.tokens,
+        "  prompt lookup's rounds under the budget give plain decoding's reply");
+
+  // A refusal of harmony's own: the first seed whose sampled reply, cut at the budget with nothing refused, has after
+  // its <|end|> a token the rule refuses.
+  constexpr float kHot = 8.f;
+  uint64_t seed = 0;
+  size_t at = std::string::npos;
+  Reply free;
+  for (uint64_t s = 1; s <= 128 && at == std::string::npos; ++s) {
+    free = reply(*plain, question, kBudget, kLook, kHot, s, false);
+    if (free.tokens.size() <= size_t(kBudget) || free.tokens[kBudget] != end || !no_end(free.tokens, 0, kBudget))
+      continue;  // the model ends its analysis (or the reply) itself before the budget does
+    at = first_refused(free.tokens, kBudget), seed = s;
+  }
+  check(at != std::string::npos, "tiny gpt_oss, sampled: a seed whose reply has, after the budget's <|end|>, a token "
+                                 "harmony's rule refuses");
+  if (at != std::string::npos) {
+    const Reply held = reply(*plain, question, kBudget, kLook, kHot, seed),
+                held_looked = reply(*drafted, question, kBudget, kLook, kHot, seed);
+    std::string after_close;
+    for (size_t k = kBudget + 1; k < at; ++k) rule->rule.follow(&after_close, rule->text(held.tokens[k]));
+    check(held.tokens.size() > at &&
+              std::equal(free.tokens.begin(), free.tokens.begin() + long(at), held.tokens.begin()) &&
+              held.tokens[at] != free.tokens[at] && !rule->rule.refuses(after_close, rule->text(held.tokens[at])) &&
+              held.fixes > free.fixes,
+          "  seed " + std::to_string(seed) + ": under the rule, the reply to its token " + std::to_string(at) + " (\"" +
+              std::string(rule->text(free.tokens[at])) + "\", refused), then \"" +
+              (held.tokens.size() > at ? std::string(rule->text(held.tokens[at])) : std::string()) +
+              "\" in its place, which the rule allows (" + std::to_string(held.fixes) + " refused by the budget, " +
+              std::to_string(free.fixes) + " without the rule)");
+    check(held_looked.tokens == held.tokens, "    prompt lookup's rounds give plain decoding's reply");
+  }
+
+  // The model's own <|end|> as the budget runs out, under a budget of its analysis's length: replies sampled nearly
+  // uniformly (the random model's greedy ones seldom write <|end|>), the seed the first of a few dozen whose reply with
+  // no budget ends its analysis itself, about once in a vocabulary of 512 tokens.  The seed, not the question, is
+  // what varies: the noise is keyed on the seed, the position and the token, so that at one seed nearly uniform
+  // replies to different questions are nearly one reply.
+  int analysis = -1;
+  seed = 0;
+  for (uint64_t s = 1; s <= 128 && analysis < 0; ++s) {
+    const std::vector<int32_t> t = reply(*plain, question, -1, kLook, kHot, s).tokens;
+    const auto end_at = std::find(t.begin(), t.end(), end);
+    if (end_at != t.end() && end_at != t.begin()) analysis = int(end_at - t.begin()), seed = s;
+  }
+  check(analysis > 0, "tiny gpt_oss, sampled: a seed whose reply ends its analysis itself within " +
+                          std::to_string(kLook) + " tokens");
+  if (analysis < 0) return;
+  const int n = analysis + 1 + kAfter + 1;
+  const Reply natural = reply(*plain, question, -1, n, kHot, seed),
+              at_end = reply(*plain, question, analysis, n, kHot, seed),
+              looked = reply(*drafted, question, analysis, n, kHot, seed);
+  const size_t refused = first_refused(natural.tokens, size_t(analysis));
+  const size_t same = refused == std::string::npos ? natural.tokens.size() : refused;
+  check(at_end.tokens.size() > size_t(analysis) &&
+            std::equal(natural.tokens.begin(), natural.tokens.begin() + long(same), at_end.tokens.begin()) &&
+            (refused == std::string::npos ? at_end.tokens == natural.tokens && at_end.fixes == 0 &&
+                                                at_end.reasoning == natural.reasoning &&
+                                                at_end.content == natural.content
+                                          : at_end.tokens[refused] != natural.tokens[refused] && at_end.fixes >= 1),
+        "tiny gpt_oss, sampled (seed " + std::to_string(seed) + "), budget " + std::to_string(analysis) + ": its "
+        "analysis that long, its own <|end|> the close, nothing written for it; the budget spent, " +
+            (refused == std::string::npos ? std::string("the rule refusing none of what follows: the reply with no "
+                                                        "budget")
+                                          : "the reply with no budget up to its token " + std::to_string(refused) +
+                                                ", which the rule refuses") +
+            " (" + std::to_string(at_end.tokens.size()) + " tokens)");
+  check(looked.tokens == at_end.tokens, "  prompt lookup's rounds give it too");
+}
+
 // The MTP layer in a file of its own (EngineOptions::drafter_files; unsloth ships the 27B's so): the quantized tiny
 // Qwen3.5 from the two files gives what the one file gives, every round's drafts included; the model without the
 // file has no MTP layer, and a file whose model has one takes no second.
@@ -421,6 +837,240 @@ bool decode_from(Engine& e, Session& s, int32_t first, size_t n, std::vector<int
   }
   if (last) *last = rr;
   return true;
+}
+
+// gpt-oss's experts off the GPU (tiny_gpt_oss_wide.gguf: tiny_gpt_oss.py's layout with experts wide enough for mapped
+// pages): gate and up stacked at load page as one gate|up the gate names, the experts' biases beside their pages,
+// moving with their slots.  At 8 of 16 experts a layer the same kernels read every expert, so a split gives full
+// residency's tokens: plain decoding (the prompts' passes staging the host experts), prompt lookup's rounds (which read
+// them in place: a layer with expert biases gathers none), a decode profile written by one load placing the next one's
+// experts (moved between slots at load, their biases with them), every expert resident and back again
+// (set_expert_residency), the attention layers streamed beside them (gpu_layers=1: their biases and sinks stay
+// resident) and beside every expert on the GPU (the prompt passes in which Pass::next_fused_attn leaves a streamed
+// attention its own norm; the norm the MoE layer would compute gives the same bits, so this holds the tokens, not
+// which of the two ran), and expert_direct=0, whose CPU path keeps the layers whole (it computes no gate|up stacked at
+// load).  The prefill warm-up the backend names (warm_prefill_rows, ABI 88): passes of 256 rows, then twice as many
+// up to the longest, past the rows prefilled, where every weight is on the GPU (and kept whole: expert_direct=0); none
+// with experts on mapped pages or a layer streamed.
+void gpt_oss_mapped(const std::string& dir) {
+  const std::string path = dir + "/tiny_gpt_oss_wide.gguf";
+  std::vector<std::vector<int32_t>> prompts;
+  for (const int n : {40, 90}) {
+    std::vector<int32_t> p;
+    for (int i = 0; i < n; ++i) p.push_back(int32_t((i * 37 + n) % 256));
+    for (int i = 0; i < n; ++i) p.push_back(p[size_t(i)]);  // twice over: lookup drafts
+    prompts.push_back(p);
+  }
+  auto tokens = [&](Engine& e) {
+    std::vector<int32_t> all;
+    for (const auto& p : prompts) {
+      const auto t = tokens_of(e, p, 24);
+      all.insert(all.end(), t.begin(), t.end());
+    }
+    return all;
+  };
+  auto estimate = [](Engine& e, const std::string& options) {
+    flyx_open_options oo{};
+    oo.options = options.c_str();
+    flyx_load_estimate est{};
+    if (e.api()->estimate_load(&e.model().desc(), &oo, 8ull << 30, 16ull << 30, &est) != 0)
+      throw std::runtime_error("estimate_load: " + std::string(e.api()->last_error()));
+    return est;
+  };
+  // The passes the backend names for a load's warm-up, given the longest pass, the alignment and the rows prefilled.
+  auto warm = [](Engine& e, int32_t longest, int32_t align, int32_t prefilled) {
+    int32_t out[32] = {};
+    const auto* api = e.api();
+    const int32_t n = api->warm_prefill_rows ? api->warm_prefill_rows(e.bmodel(), longest, align, prefilled, out, 32)
+                                             : -1;
+    return n < 0 ? std::vector<int32_t>{-1} : std::vector<int32_t>(out, out + n);
+  };
+  const std::vector<int32_t> doubling = {256, 512, 1024, 2048, 4096, 8192};
+  {
+    auto resident = engine(path, "cuda", {.prefill_chunk = 64});
+    check(warm(*resident, 8192, 1, 64) == doubling && warm(*resident, 300, 1, 40) == std::vector<int32_t>({256, 300}) &&
+              warm(*resident, 3000, 64, 256) == std::vector<int32_t>({512, 1024, 2048, 2944}) &&
+              warm(*resident, 64, 1, 64).empty(),
+          "tiny gpt_oss wide, every weight on the GPU: the backend names the warm-up's passes, 256 rows doubling to "
+          "the longest, aligned, past the rows prefilled");
+  }
+  const auto want = tokens(*engine(path, "cuda", {.prefill_chunk = 64}));
+  check(tokens(*engine(path, "cuda", {.prefill_chunk = 64, .options = "gpu_layers=1"})) == want,
+        "tiny gpt_oss wide, its attention layers streamed and every expert on the GPU: full residency's tokens");
+  const std::string split = "gpu_experts=8,expert_profile=0";
+  {
+    auto e = engine(path, "cuda", {.prefill_chunk = 64, .options = split});
+    const flyx_load_estimate est = estimate(*e, split);
+    if (est.experts_per_layer != 16 || est.cpu_experts) {
+      std::printf("  skip gpt-oss on mapped expert pages: the driver maps none here\n");
+      return;
+    }
+    check(tokens(*e) == want, "tiny gpt_oss wide, 8 of 16 experts on the GPU: full residency's tokens");
+    check(warm(*e, 8192, 1, 64).empty(), "tiny gpt_oss wide, 8 of 16 experts on mapped pages: no warm-up named");
+    const auto* api = e->api();
+    for (const int n : {16, 8}) {
+      flyx_residency_cost cost{};
+      check(api->set_expert_residency && api->set_expert_residency(e->bmodel(), n, &cost) == 0 && cost.pages > 0 &&
+                tokens(*e) == want,
+            "tiny gpt_oss wide, its residency changed to " + std::to_string(n) + " experts: full residency's tokens");
+    }
+  }
+  check(tokens(*engine(path, "cuda", {.speculative = true, .prefill_chunk = 64, .drafter = "none", .options = split,
+                                      .lookup = true})) == want,
+        "tiny gpt_oss wide, 8 of 16 experts on the GPU: prompt lookup's rounds give full residency's tokens");
+  // A path of this process's own: the gguf_cuda runs (pdl=0, pdl=1, fusion=0) run this test at once.
+  const auto profile = std::filesystem::temp_directory_path() /
+                       ("flyx-gguf-test-gpt-oss-profile-" + std::to_string(flyx::os::process_id()));
+  std::error_code ec;
+  std::filesystem::remove_all(profile, ec);
+  for (const char* placed : {"by no profile", "by the profile the load before wrote"})
+    check(tokens(*engine(path, "cuda", {.prefill_chunk = 64,
+                                        .options = "gpu_experts=8,expert_profile=" + profile.generic_string()})) ==
+              want,
+          std::string("tiny gpt_oss wide, 8 of 16 experts placed ") + placed + ": full residency's tokens");
+  check(std::filesystem::exists(profile), "tiny gpt_oss wide: the mapped split wrote its decode profile");
+  std::filesystem::remove_all(profile, ec);
+  {
+    auto streamed = engine(path, "cuda", {.prefill_chunk = 64, .options = "gpu_layers=1,gpu_experts=8"});
+    check(tokens(*streamed) == want,
+          "tiny gpt_oss wide, its attention layers streamed and 8 of 16 experts on the GPU: full residency's tokens");
+    check(warm(*streamed, 8192, 1, 64).empty(), "tiny gpt_oss wide, its attention layers streamed: no warm-up named");
+  }
+  {
+    auto streamed = engine(path, "cuda", {.prefill_chunk = 64, .options = "gpu_layers=1"});
+    check(warm(*streamed, 8192, 1, 64).empty(),
+          "tiny gpt_oss wide, its attention layers streamed beside every expert: no warm-up named");
+  }
+  const std::string cpu = "gpu_experts=8,expert_direct=0";
+  auto whole = engine(path, "cuda", {.prefill_chunk = 64, .options = cpu});
+  const flyx_load_estimate kept = estimate(*whole, cpu);
+  check(kept.cpu_experts == 0 && kept.experts_per_layer == 0 && tokens(*whole) == want,
+        "tiny gpt_oss wide, expert_direct=0: its layers kept whole (no expert an axis), full residency's tokens");
+  check(warm(*whole, 8192, 1, 64) == doubling, "tiny gpt_oss wide, expert_direct=0 (kept whole): the warm-up named");
+}
+
+// gpt-oss's experts from the core's reads of the file at load (EngineOptions::load_reads = 1, as FLYX_LOAD_READS=on:
+// every range from the disk): gate and up stored apart and stacked at load are one expert copy, each staging chunk of
+// it one run of each part's rows in the file (WeightLoader::ExpertCopy::parts), queued ahead with the down (bind's
+// moe_ahead) and taken in that order; the tiny gpt-oss's MXFP4 experts at full residency, and the wide one's at full
+// residency and at 8 of 16 experts on mapped pages.  Every expert tensor's bytes come from the core's reads, none is
+// read twice and every range begun is taken, with the mapping's tokens.  Where the model file does not open
+// unbuffered: skipped.
+void gpt_oss_load_reads(const std::string& dir) {
+  std::vector<int32_t> prompt;
+  for (int i = 0; i < 45; ++i) prompt.push_back(int32_t((i * 37 + 11) % 250));
+  struct Case {
+    std::string file, options;
+    bool mapped;  // the split leaves experts on mapped host pages
+  };
+  const std::vector<Case> cases = {{"tiny_gpt_oss", "", false},
+                                   {"tiny_gpt_oss_wide", "", false},
+                                   {"tiny_gpt_oss_wide", "gpu_experts=8,expert_profile=0", true}};
+  for (const Case& c : cases) {
+    const std::string path = dir + "/" + c.file + ".gguf";
+    {
+      flyx::os::MappedFile f;
+      std::string err;
+      if (!f.open(path, &err)) throw std::runtime_error(path + ": " + err);
+      if (!f.open_unbuffered()) {
+        std::printf("  --   load reads: %s does not open unbuffered here\n", path.c_str());
+        continue;
+      }
+    }
+    const std::string what = c.file + (c.options.empty() ? " at full residency" : ", " + c.options);
+    auto plain = engine(path, "cuda", {.prefill_chunk = 32, .options = c.options, .load_reads = -1});
+    check(!plain->load_reads().offered, what + ": load_reads=-1 reads the mapping");
+    const auto want = tokens_of(*plain, prompt, 24);
+    auto e = engine(path, "cuda", {.prefill_chunk = 32, .options = c.options, .load_reads = 1});
+    if (c.mapped) {
+      flyx_open_options oo{};
+      oo.options = c.options.c_str();
+      flyx_load_estimate est{};
+      if (e->api()->estimate_load(&e->model().desc(), &oo, 8ull << 30, 16ull << 30, &est) != 0)
+        throw std::runtime_error("estimate_load (" + what + "): " + std::string(e->api()->last_error()));
+      if (est.experts_per_layer != 16 || est.cpu_experts) {
+        std::printf("  skip %s: the driver maps no expert pages here\n", what.c_str());
+        continue;
+      }
+    }
+    const LoadReads::Record& rec = e->load_reads();
+    const flyx_model_desc& d = e->model().desc();
+    std::vector<int> experts;
+    for (int i = 0; i < d.n_blocks; ++i) {
+      if (d.blocks[i].kind != FLYX_BLOCK_MOE) continue;
+      const flyx_moe_block& m = d.blocks[i].moe;
+      if (m.gate_up >= 0 || m.separate_gate_up) throw std::runtime_error(what + ": gate and up not stacked at load");
+      for (const int w : {m.gate, m.up, m.down}) experts.push_back(w);
+    }
+    uint64_t bytes = 0, read = 0;
+    for (const int w : experts) {
+      const flyx_tensor_view* v = d.weights[w].t;
+      bytes += uint64_t(v->nbytes);
+      read += rec.served_within(v->data, uint64_t(v->nbytes));
+    }
+    const LoadReads::Report& r = rec.report;
+    check(rec.offered && r.reads > 0 && r.failed == 0,
+          what + ": the core read " + std::to_string(r.reads) + " ranges (" + std::to_string(r.failed) + " failed)");
+    check(!experts.empty() && read == bytes, what + ": every byte of its " + std::to_string(experts.size()) +
+                                                 " expert tensors from the core's reads (" + std::to_string(read) +
+                                                 " of " + std::to_string(bytes) + ")");
+    check(r.repeated == 0 && r.untaken == 0, what + ": no byte read twice (" + std::to_string(r.repeated) +
+                                                 " reads) and every range begun taken (" + std::to_string(r.untaken) +
+                                                 " never taken)");
+    check(same_tokens(tokens_of(*e, prompt, 24), want), what + ": the mapping's greedy tokens");
+  }
+}
+
+// gpt-oss and numerics.md K and F: a prompt's last row gets the same logits, bit for bit, whichever passes of more than
+// 16 rows prefilled it (prefill_align 1: starting anywhere), and with fusion=0: one pass of 700 rows, 300 then 400, 37
+// then 663 (the sliding window's key tiles off its pass's start), and one pass of the generic regions, in each mode of
+// the experts' inputs; on the tiny gpt-oss and on the one of heads of 64, whose passes take the CUDA backend's kernels
+// for gpt-oss's heads (the attention making q from the rows' rotary factors attn_prep's pass kernel leaves, and the out
+// projection's 8-bit rows).
+void gpt_oss_passes(const std::string& dir, const std::string& backend) {
+  std::vector<int32_t> prompt(700);
+  for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = int32_t(32 + (i * 37 + i / 7) % 200);  // byte tokens
+  for (const std::string stem : {"gpt_oss", "gpt_oss_hd64"}) {
+    const std::string path = dir + "/tiny_" + stem + ".gguf";
+    for (const std::string act : {"", "bf16", "mxfp8", "mxfp8/q8"}) {
+      std::string why;
+      auto e = engine(path, backend, {.prefill_chunk = 1024, .max_ctx = 1024, .activations = act}, &why);
+      const std::string what = "tiny " + stem + (act.empty() ? std::string() : ", activations " + act);
+      if (!e) {
+        std::printf("  skip %s passes: %s\n", what.c_str(), why.c_str());
+        continue;
+      }
+      auto unfused = backend == "cpu_ref" ? nullptr
+                                          : engine(path, backend, {.prefill_chunk = 1024, .max_ctx = 1024,
+                                                                   .options = "fusion=0", .activations = act});
+      auto last_logits = [&](Engine& en, size_t split) {
+        const auto* api = en.api();
+        Session s(&en);
+        std::string err;
+        flyx_gen_params g{};
+        g.top_p = 1.f;
+        flyx_round_result rr{};
+        std::vector<float> z(size_t(en.model().desc().vocab));
+        const bool ok = s.init(&err) && (split == 0 || prefill_span(en, s, prompt, 0, split, split)) &&
+                        api->prefill(en.prefill_plan(), s.seq(), prompt.data() + split,
+                                     int32_t(prompt.size() - split), &g) == 0 &&
+                        api->read(s.seq(), &rr) == 0 && api->logits(s.seq(), 0, z.data()) == 0;
+        if (!ok) z.clear();
+        return z;
+      };
+      const auto one = last_logits(*e, 0);
+      auto same = [&](const std::vector<float>& z) {
+        return !one.empty() && z.size() == one.size() && std::memcmp(z.data(), one.data(), one.size() * 4) == 0;
+      };
+      for (size_t split : {size_t(300), size_t(37)})
+        check(same(last_logits(*e, split)), what + ": prefill as passes of " + std::to_string(split) + " and " +
+                                                std::to_string(prompt.size() - split) +
+                                                " rows, the last row's logits are one pass's bits");
+      if (unfused)
+        check(same(last_logits(*unfused, 0)), what + ": prefill with fusion=0, the last row's logits are the fused "
+                                                     "regions' bits");
+    }
+  }
 }
 
 // Greedy through a session, the prompt checkpointed at `checkpoints`: the tokens, every result the device gave, and
@@ -832,7 +1482,8 @@ void dspine_file(const std::string& dir, const std::string& backend) {
                        {.speculative = true, .drafter = "dspine", .drafter_files = {dir + "/" + file},
                         .options = "draft_weights=exact"});
     for (const auto& item : golden.at("cases")) {
-      const auto p = item.at("prompt").get<std::vector<int32_t>>(), want = item.at("tokens").get<std::vector<int32_t>>();
+      const auto p = item.at("prompt").get<std::vector<int32_t>>();
+      const auto want = item.at("tokens").get<std::vector<int32_t>>();
       std::vector<int32_t> got;
       const auto trace = traced(*spec, p, 48, &got);
       int same = 0, total = 0;
@@ -886,7 +1537,8 @@ void dflash_file(const std::string& dir, const std::string& backend) {
                          {.speculative = true, .drafter = "dflash2", .drafter_files = {source}});
     auto mtp = engine(dir + "/tiny_gguf.gguf", backend, {.speculative = true, .drafter_files = {drafter}});
     for (const auto& item : golden.at("cases")) {
-      const auto p = item.at("prompt").get<std::vector<int32_t>>(), want = item.at("tokens").get<std::vector<int32_t>>();
+      const auto p = item.at("prompt").get<std::vector<int32_t>>();
+      const auto want = item.at("tokens").get<std::vector<int32_t>>();
       std::vector<int32_t> got;
       const auto trace = traced(*dflash, p, 48, &got);
       int same = 0, total = 0;
@@ -1066,9 +1718,11 @@ void nvfp4_inputs(const std::string& dir, const std::string& backend) {
   const std::string path = dir + "/tiny_w4a4.flyx";
   if (!fp4_inputs_here(path, backend, "NVFP4 inputs").empty()) {  // what this checks needs FP4 tensor cores
     // Asked for by name where the device cannot compute them: refused at open, not bf16 inputs instead.
-    const std::string why = refusal(dir + "/tiny_w4a4_a16.flyx", backend, {.activations = "nvfp4"});
-    check(why.find("cannot compute") != std::string::npos,
-          "NVFP4 inputs asked for without FP4 tensor cores: refused (" + why + ")");
+    for (const char* asked : {"nvfp4/bf16", "nvfp4"}) {
+      const std::string why = refusal(dir + "/tiny_w4a4_a16.flyx", backend, {.activations = asked});
+      check(why.find("cannot compute") != std::string::npos,
+            "NVFP4 inputs asked for as " + std::string(asked) + " without FP4 tensor cores: refused (" + why + ")");
+    }
     return;
   }
   std::vector<int32_t> prompt;
@@ -1101,28 +1755,37 @@ void nvfp4_inputs(const std::string& dir, const std::string& backend) {
   }
   auto spec = engine(path, backend, {.speculative = true, .prefill_chunk = 64});
   check(tokens_of(*plain, prompt, 32) == tokens_of(*spec, prompt, 32), "NVFP4 inputs: the MTP drafter changes nothing");
-  // Asked for by name (--activations nvfp4) in a file of the same weights that says bf16 inputs: the tokens of the
-  // file that says NVFP4, greedy and sampled; by default, that file's with --activations exact.
+  // Asked for by name (--activations nvfp4/bf16, or nvfp4 alone) in a file of the same weights that says bf16 inputs:
+  // the tokens of the file that says NVFP4, greedy and sampled; by default, that file's with --activations exact.
   const std::string a16 = dir + "/tiny_w4a4_a16.flyx";
-  auto asked = engine(a16, backend, {.prefill_chunk = 64, .activations = "nvfp4"});
+  auto asked = engine(a16, backend, {.prefill_chunk = 64, .activations = "nvfp4/bf16"});
+  auto asked_bare = engine(a16, backend, {.prefill_chunk = 64, .activations = "nvfp4"});
   auto as_said = engine(a16, backend, {.prefill_chunk = 64});
   auto exact = engine(path, backend, {.prefill_chunk = 64, .activations = "exact"});
   for (bool sampling : {false, true}) {
     const std::string how = sampling ? "sampled" : "greedy";
-    check(tokens_of(*asked, prompt, 32, sampling) == tokens_of(*plain, prompt, 32, sampling),
+    const std::vector<int32_t> said_nvfp4 = tokens_of(*plain, prompt, 32, sampling);
+    check(tokens_of(*asked, prompt, 32, sampling) == said_nvfp4,
           "NVFP4 inputs asked for in a file that says bf16: the tokens of the file that says NVFP4 (" + how + ")");
+    check(tokens_of(*asked_bare, prompt, 32, sampling) == said_nvfp4,
+          "  asked for as nvfp4 alone: the same tokens (" + how + ")");
     check(tokens_of(*as_said, prompt, 32, sampling) == tokens_of(*exact, prompt, 32, sampling),
           "  not asked for: that file's with --activations exact (" + how + ")");
   }
   // Asked for where this backend cannot compute them, refused: 64-wide NVFP4 weights (the W4A4 kernels' tile of K is
   // 128). A model without NVFP4 weights gives what it gives without the word.
-  const std::string why = refusal(dir + "/tiny_nvfp4.flyx", backend, {.activations = "nvfp4"});
+  const std::string why = refusal(dir + "/tiny_nvfp4.flyx", backend, {.activations = "nvfp4/bf16"});
   check(why.find("a multiple of 128") != std::string::npos,
         "NVFP4 inputs asked for with K = 64: refused (" + why + ")");
   const std::vector<int32_t> short_prompt(prompt.begin(), prompt.begin() + 40);
-  check(tokens_of(*engine(dir + "/tiny.flyx", backend, {.prefill_chunk = 64, .activations = "nvfp4"}), short_prompt,
-                  16) == tokens_of(*engine(dir + "/tiny.flyx", backend, {.prefill_chunk = 64}), short_prompt, 16),
+  auto no_nvfp4 = engine(dir + "/tiny.flyx", backend, {.prefill_chunk = 64, .activations = "nvfp4/bf16"});
+  check(tokens_of(*no_nvfp4, short_prompt, 16) ==
+            tokens_of(*engine(dir + "/tiny.flyx", backend, {.prefill_chunk = 64}), short_prompt, 16),
         "NVFP4 inputs asked for without NVFP4 weights: the tokens without the word");
+  // PREFILL/DECODE: NVFP4 rounds are no mode of its (refused, naming the modes)
+  const std::string rounds = refusal(path, backend, {.activations = "nvfp4/nvfp4"});
+  check(rounds.find("nvfp4/bf16") != std::string::npos,
+        "--activations nvfp4/nvfp4 (NVFP4 rounds too): refused (" + rounds + ")");
 }
 void split_shards(const std::string& dir, const std::string& backend) {
   auto single = engine(dir + "/tiny_gguf.gguf", backend);
@@ -1231,6 +1894,16 @@ int main(int argc, char** argv) {
   if (argc != 3 && argc != 4) return 2;
   const std::string dir = argv[1], backend = argv[2];
   tested = backend;
+  if (argc > 3 && std::string(argv[3]) == "load-reads") {  // gguf_cuda_load_reads
+    if (backend != "cuda") return 2;
+    try {
+      gpt_oss_load_reads(dir);
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "%s\n", e.what());
+      return 1;
+    }
+    return flyx::test::finish("gguf_e2e_test load reads");
+  }
   if (argc > 3) tested_options = argv[3];
   try {
     golden(dir, backend);
@@ -1242,6 +1915,10 @@ int main(int argc, char** argv) {
     dspine_file(dir, backend);
     tier_mixes(dir, backend);
     prefill_chunk_range(dir, backend);
+    gpt_oss(dir, backend);
+    gpt_oss_passes(dir, backend);
+    gpt_oss_thinking_budget(dir, backend);
+    if (backend == "cuda") gpt_oss_mapped(dir);
     if (backend != "cpu_ref") packed(dir, backend);
     if (backend != "cpu_ref") packed_lora(dir, backend);
     if (backend != "cpu_ref") nvfp4_inputs(dir, backend);

@@ -2,6 +2,9 @@
 // Kernel tests: GGML block weights, packed: every type and kernel against their float64 values.
 #include "tests/backends/cuda/op_test.cuh"
 
+#include <stdexcept>
+#include <tuple>
+
 namespace flyx::optest {
 
 // ---- GGML block weights kept packed (gemm_blocks.cu) -------------------------------------------
@@ -78,6 +81,280 @@ BlockMat up_blocks(int dtype, const std::vector<uint8_t>& file, int rows, bool h
   CK(cudaMemcpy(dp, payload.data(), payload.size(), cudaMemcpyDefault));
   CK(cudaMemcpy(ds, scales.data(), scales.size() * 2, cudaMemcpyDefault));
   return {dp, ds, dtype, rows};
+}
+
+// A linear's bias on a Q8_0 GEMM of R rows (gemm_blocks_staged with the bias: in gemm_q8_0_pass's epilogue where that
+// kernel runs it, with either hand-over of its stages and runs of K forced to 3 as well) against the GEMM, then
+// add_bias: the same bits, written and onto y, in float pairs and one by one (an odd row stride), whatever the runs.
+void q8_0_bias_case(int N, int K, int R) {
+  seed("q8_0_bias", N, K, R);
+  const BlockType& bt = block_type(FLYX_DT_GGML_Q8_0);
+  BlockMat W = up_blocks(bt.dtype, random_blocks(bt, size_t(N) * K / 32), N);
+  W.q8 = true;
+  const int tuning = TL.opt ? TL.opt->tuning : -1;
+  const int runs = gemm_blocks_q8_runs(tuning, N, K);
+  const bool pass = gemm_q8_0_pass_takes(tuning, W, K, R);
+  const std::string tag = std::to_string(R) + " rows " + std::to_string(N) + "x" + std::to_string(K) + ", " +
+                          std::to_string(runs) + (runs == 1 ? " run" : " runs") +
+                          (pass ? ", gemm_q8_0_pass" : ", k_gemm_blocks_q8");
+  float* dx = up(randv(size_t(R) * K));
+  float* db = up(randv(size_t(N)));
+  blocks_stage(dx, K, K, R, TL, true);
+  std::vector<int> handovers{0};
+  if (sm90_or_newer()) handovers.push_back(1);
+  for (int ldy : {N, N + 1}) {
+    const std::vector<float> y0 = [&] {
+      const Vec v = randv(size_t(R) * ldy);
+      return std::vector<float>(v.begin(), v.end());
+    }();
+    float* dy = dev<float>(y0.size());
+    float* dz = dev<float>(y0.size());
+    for (bool acc : {false, true}) {
+      auto same = [&](auto with, auto without) {
+        CK(cudaMemcpy(dy, y0.data(), y0.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dz, y0.data(), y0.size() * sizeof(float), cudaMemcpyHostToDevice));
+        with();
+        without();
+        add_bias(dz, ldy, db, R, N, 0);
+        CK(cudaGetLastError());
+        return down(dy, y0.size()) == down(dz, y0.size());
+      };
+      bool bits = same([&] { gemm_blocks_staged(W, K, dy, ldy, R, acc, TL, db); },
+                       [&] { gemm_blocks_staged(W, K, dz, ldy, R, acc, TL); });
+      if (pass)
+        for (int mbar : handovers)
+          for (int forced : {0, 3})
+            bits = bits && same([&] { gemm_q8_0_pass(W, K, dy, ldy, R, acc, TL, mbar, forced, db); },
+                                [&] { gemm_q8_0_pass(W, K, dz, ldy, R, acc, TL, mbar, forced); });
+      std::printf("  %-4s Q8_0 bias in the GEMM %s%s%s: the GEMM then add_bias's bits\n", bits ? "ok" : "FAIL",
+                  tag.c_str(), acc ? ", onto y" : "", ldy & 1 ? ", one by one" : "");
+      g_fail += !bits;
+    }
+    CK(cudaFree(dy));
+    CK(cudaFree(dz));
+  }
+  CK(cudaFree(dx));
+  CK(cudaFree(db));
+  CK(cudaFree(const_cast<uint8_t*>(W.data)));
+  CK(cudaFree(const_cast<uint16_t*>(W.scales)));
+}
+
+// Its stages handed over either way (a barrier a span on every GPU, mbarriers from sm_90 on); runs of K forced to 3
+// and 5; K of one span and of a short one; an odd count of columns into rows of odd ldy from a y off 8 bytes (the runs
+// added a column at a time); the passes either side of each tuning table's rows (q8_0_pass), under its options.
+void test_q8_0_pass() {
+  std::printf("Q8_0 passes of many rows (gemm_q8_0_pass)\n");
+  seed("q8_0_pass");
+  const BlockType& bt = block_type(FLYX_DT_GGML_Q8_0);
+  const int N = 1280 + 40, K = 2880, R = 600;  // a last tile of columns and of rows part full
+  const auto file = random_blocks(bt, size_t(N) * K / 32);
+  flyx_tensor_view view{};
+  view.dtype = bt.dtype;
+  view.ndim = 2;
+  view.shape[0] = N;
+  view.shape[1] = K;
+  view.data = file.data();
+  view.nbytes = file.size();
+  BlockMat W = up_blocks(bt.dtype, file, N);
+  W.q8 = true;
+  const Vec x = randv(size_t(R) * K);
+  Vec want(size_t(R) * N);
+  ops::linear_a8(x.data(), R, K, &view, N, want.data());
+  float* dx = up(x);
+  float* dy = dev<float>(want.size());
+  const int tuning = TL.opt ? TL.opt->tuning : -1, from = gemm_tuning_q8_0_pass_rows(tuning);
+  const bool takes = gemm_q8_0_pass_takes(tuning, W, K, R) && gemm_q8_0_pass_takes(tuning, W, K, from) &&
+                     !gemm_q8_0_pass_takes(tuning, W, K, from - 1);
+  std::printf("  %-4s %d and %d rows take it, %d do not (the defaults' rows)\n", takes ? "ok" : "FAIL", R, from,
+              from - 1);
+  g_fail += !takes;
+  CK(cudaMemset(dy, 0xFF, want.size() * sizeof(float)));
+  gemm_blocks(dx, K, W, K, dy, N, R, false, TL);
+  CK(cudaGetLastError());
+  const Vec got = down(dy, want.size());
+  expect("Q8_0 600 rows, inputs in 8 bits", got, want, 2e-5);
+  const Vec y0 = randv(want.size());
+  CK(cudaMemcpy(dy, std::vector<float>(y0.begin(), y0.end()).data(), want.size() * sizeof(float),
+                cudaMemcpyHostToDevice));
+  gemm_blocks(dx, K, W, K, dy, N, R, true, TL);
+  const Vec got_acc = down(dy, want.size());
+  bool same = true, same_acc = true;
+  for (int cfg = 0; cfg < kBlocksQ8ConfigCount; ++cfg) {  // the rows staged by the pass above (blocks_stage)
+    if (!gemm_blocks_q8_cfg_compiled(W.dtype, cfg)) continue;
+    CK(cudaMemset(dy, 0xFF, want.size() * sizeof(float)));
+    gemm_blocks_q8_cfg(cfg, W, K, dy, N, R, false, TL, 0, 0);
+    same = same && down(dy, want.size()) == got;
+    CK(cudaMemcpy(dy, std::vector<float>(y0.begin(), y0.end()).data(), want.size() * sizeof(float),
+                  cudaMemcpyHostToDevice));
+    gemm_blocks_q8_cfg(cfg, W, K, dy, N, R, true, TL, 0, 0);
+    same_acc = same_acc && down(dy, want.size()) == got_acc;
+  }
+  CK(cudaGetLastError());
+  std::printf("  %-4s Q8_0 600 rows: k_gemm_blocks_q8's bits from every configuration\n", same ? "ok" : "FAIL");
+  std::printf("  %-4s Q8_0 600 rows onto y: k_gemm_blocks_q8's bits from every configuration\n",
+              same_acc ? "ok" : "FAIL");
+  g_fail += !same + !same_acc;
+  // the hand-overs this GPU runs; below sm_90 the mbarriers refused before a launch
+  std::vector<int> handovers{0};
+  if (sm90_or_newer()) {
+    handovers.push_back(1);
+  } else {
+    bool refused = false;
+    try {
+      gemm_q8_0_pass(W, K, dy, N, R, false, TL, 1);
+    } catch (const std::runtime_error&) {
+      refused = true;
+    }
+    std::printf("  %-4s Q8_0 600 rows: the stages handed over by mbarriers refused below sm_90\n",
+                refused ? "ok" : "FAIL");
+    g_fail += !refused;
+  }
+  bool hands = true;
+  for (int mbar : handovers) {
+    CK(cudaMemset(dy, 0xFF, want.size() * sizeof(float)));
+    gemm_q8_0_pass(W, K, dy, N, R, false, TL, mbar);
+    hands = hands && down(dy, want.size()) == got;
+    CK(cudaMemcpy(dy, std::vector<float>(y0.begin(), y0.end()).data(), want.size() * sizeof(float),
+                  cudaMemcpyHostToDevice));
+    gemm_q8_0_pass(W, K, dy, N, R, true, TL, mbar);
+    hands = hands && down(dy, want.size()) == got_acc;
+  }
+  std::printf("  %-4s Q8_0 600 rows: the stages handed over by a barrier a span%s, the same bits, onto y or not\n",
+              hands ? "ok" : "FAIL", handovers.size() > 1 ? " and by mbarriers" : "");
+  g_fail += !hands;
+  // runs of K forced to 3 and 5 (of K's 12 windows): k_gemm_blocks_q8's bits at those runs, every configuration's
+  for (int runs : {3, 5}) {
+    Vec ref;
+    bool forced = true;
+    for (int cfg = 0; cfg < kBlocksQ8ConfigCount; ++cfg) {
+      if (!gemm_blocks_q8_cfg_compiled(W.dtype, cfg)) continue;
+      CK(cudaMemset(dy, 0xFF, want.size() * sizeof(float)));
+      gemm_blocks_q8_cfg(cfg, W, K, dy, N, R, false, TL, -1, runs);
+      const Vec v = down(dy, want.size());
+      if (ref.empty()) ref = v;
+      forced = forced && v == ref;
+    }
+    for (int mbar : handovers) {
+      CK(cudaMemset(dy, 0xFF, want.size() * sizeof(float)));
+      gemm_q8_0_pass(W, K, dy, N, R, false, TL, mbar, runs);
+      forced = forced && !ref.empty() && down(dy, want.size()) == ref;
+    }
+    std::printf("  %-4s Q8_0 600 rows in %d runs of K: k_gemm_blocks_q8's bits, either hand-over\n",
+                forced ? "ok" : "FAIL", runs);
+    g_fail += !forced;
+  }
+  // K of one span (128) and of a short one (64, two blocks); an odd count of columns into rows of an odd ldy from a y
+  // off 8 bytes: the float64 reference, and k_gemm_blocks_q8's bits from every configuration and either hand-over,
+  // onto y or not, the columns past N untouched
+  for (const auto& shape : {std::tuple{1031, 64, 1033, 1}, std::tuple{1280, 128, 1280, 0}}) {
+    // plain variables: the lambdas below capture them, which C++17 does not allow of structured bindings
+    const int n2 = std::get<0>(shape), k2 = std::get<1>(shape), ld2 = std::get<2>(shape), off = std::get<3>(shape);
+    const int r2 = 300;
+    const auto f2 = random_blocks(bt, size_t(n2) * k2 / 32);
+    flyx_tensor_view v2 = view;
+    v2.shape[0] = n2;
+    v2.shape[1] = k2;
+    v2.data = f2.data();
+    v2.nbytes = f2.size();
+    BlockMat W2 = up_blocks(bt.dtype, f2, n2);
+    W2.q8 = true;
+    const Vec x2 = randv(size_t(r2) * k2);
+    Vec want2(size_t(r2) * n2);
+    ops::linear_a8(x2.data(), r2, k2, &v2, n2, want2.data());
+    const size_t span = size_t(r2) * ld2 + off;
+    const Vec yb = randv(span);
+    const std::vector<float> yb32(yb.begin(), yb.end());
+    float *dx2 = up(x2), *buf = dev<float>(span), *y2 = buf + off;
+    blocks_stage(dx2, k2, k2, r2, TL, true);
+    // the whole buffer after a GEMM onto it (from yb) or into it (bytes 0x55: a finite pattern the floats it leaves
+    // keep, compared as numbers)
+    auto into = [&](bool acc, auto&& gemm) {
+      if (acc) CK(cudaMemcpy(buf, yb32.data(), span * sizeof(float), cudaMemcpyHostToDevice));
+      else CK(cudaMemset(buf, 0x55, span * sizeof(float)));
+      gemm(acc);
+      return down(buf, span);
+    };
+    const std::string tag = "Q8_0 " + std::to_string(r2) + " rows, N " + std::to_string(n2) + ", K " +
+                            std::to_string(k2) + ", ldy " + std::to_string(ld2) + (off ? ", y off 8 bytes" : "");
+    bool bits = gemm_q8_0_pass_takes(tuning, W2, k2, r2);
+    for (bool acc : {false, true}) {
+      const Vec ref = into(acc, [&](bool a) { gemm_q8_0_pass(W2, k2, y2, ld2, r2, a, TL); });
+      if (!acc) {
+        Vec got2(want2.size());
+        for (int r = 0; r < r2; ++r)
+          for (int c = 0; c < n2; ++c) got2[size_t(r) * n2 + c] = ref[off + size_t(r) * ld2 + c];
+        expect(tag, got2, want2, 2e-5);
+      }
+      for (int cfg = 0; cfg < kBlocksQ8ConfigCount; ++cfg)
+        if (gemm_blocks_q8_cfg_compiled(W2.dtype, cfg))
+          bits = bits && into(acc, [&](bool a) { gemm_blocks_q8_cfg(cfg, W2, k2, y2, ld2, r2, a, TL, 0, 0); }) == ref;
+      for (int mbar : handovers)
+        bits = bits && into(acc, [&](bool a) { gemm_q8_0_pass(W2, k2, y2, ld2, r2, a, TL, mbar); }) == ref;
+    }
+    CK(cudaGetLastError());
+    std::printf("  %-4s %s: k_gemm_blocks_q8's bits, either hand-over, onto y or not\n", bits ? "ok" : "FAIL",
+                tag.c_str());
+    g_fail += !bits;
+    CK(cudaFree(dx2));
+    CK(cudaFree(buf));
+    CK(cudaFree(const_cast<uint8_t*>(W2.data)));
+    CK(cudaFree(const_cast<uint16_t*>(W2.scales)));
+  }
+  const int short_rows = from - 1;  // k_gemm_blocks_q8's pass
+  CK(cudaMemset(dy, 0xFF, want.size() * sizeof(float)));
+  gemm_blocks(dx, K, W, K, dy, N, short_rows, false, TL);
+  expect("Q8_0 " + std::to_string(short_rows) + " rows of it: the bits of 600", down(dy, size_t(short_rows) * N),
+         Vec(got.begin(), got.begin() + size_t(short_rows) * N), 0);
+  // Each tuning table's rows (its q8_0_pass rule, else the defaults'): a pass of that many rows takes gemm_q8_0_pass
+  // and one row fewer k_gemm_blocks_q8, each row the bits of a 600-row pass under the table's options (its runs of K
+  // decide them); the tables whose kernels this build has for this GPU
+  {
+    int dev = 0, major = 0, minor = 0;
+    CK(cudaGetDevice(&dev));
+    CK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
+    CK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev));
+    const std::string names = gemm_tuning_names();
+    std::vector<int> tables = {-1};
+    for (size_t i = 0; i < names.size();) {
+      const size_t e = std::min(names.find(", ", i), names.size());
+      if (const int t = gemm_tuning_named(names.substr(i, e - i).c_str()); t >= 0) tables.push_back(t);
+      i = e + 2;
+    }
+    int checked = 0;
+    std::string fails;
+    for (int t : tables) {
+      if (t >= 0 && !gemm_tuning_compiled_for(t, major * 10 + minor)) continue;
+      KernelOptions ko = TL.opt ? *TL.opt : KernelOptions{};
+      ko.tuning = t;
+      Launch Lt = TL;
+      Lt.opt = &ko;
+      const int at = gemm_tuning_q8_0_pass_rows(t);
+      bool ok = at > 16 && at < R && gemm_q8_0_pass_takes(t, W, K, at) && !gemm_q8_0_pass_takes(t, W, K, at - 1);
+      CK(cudaMemset(dy, 0xFF, want.size() * sizeof(float)));
+      gemm_blocks(dx, K, W, K, dy, N, R, false, Lt);
+      const Vec all = down(dy, want.size());
+      for (int rows : {at - 1, at}) {
+        CK(cudaMemset(dy, 0xFF, want.size() * sizeof(float)));
+        gemm_blocks(dx, K, W, K, dy, N, rows, false, Lt);
+        ok = ok && down(dy, size_t(rows) * N) == Vec(all.begin(), all.begin() + size_t(rows) * N);
+      }
+      CK(cudaGetLastError());
+      ++checked;
+      if (!ok) fails += std::string(" ") + (t >= 0 ? gemm_tuning_name(t) : "defaults") + "@" + std::to_string(at);
+    }
+    std::printf("  %-4s Q8_0 passes either side of each table's rows (%d tables): the bits of 600 rows%s\n",
+                fails.empty() ? "ok" : "FAIL", checked, fails.c_str());
+    g_fail += !fails.empty();
+  }
+  CK(cudaFree(dx));
+  CK(cudaFree(dy));
+  CK(cudaFree(const_cast<uint8_t*>(W.data)));
+  CK(cudaFree(const_cast<uint16_t*>(W.scales)));
+  // a linear's bias in the pass's epilogue: over the shape's runs of K (two here), one run (gpt-oss's out projection's
+  // K, 4096, on 5,184 columns), and the pass's rows k_gemm_blocks_q8 runs, the bias after it
+  q8_0_bias_case(N, K, R);
+  q8_0_bias_case(5184, 4096, 300);
+  q8_0_bias_case(N, K, from - 1);
 }
 
 // Every type: the weights the kernels decode are the reference's, bit for bit;
@@ -428,6 +705,29 @@ void test_blocks() {
     CK(cudaFree(dy));
     CK(cudaFree(const_cast<uint8_t*>(W.data)));
     CK(cudaFree(const_cast<uint16_t*>(W.scales)));
+  }
+  {  // MXFP4's E8M0 exponents, all 256 (e < 2: a subnormal scale): blocks_pack's codes with the scales or without them;
+     // its scales exact (2^(e - 128): GGML's values are twice the e2m1 codes); blocks_e8m0's bytes e, the E8M0 exponent
+     // of that scale too (its bf16 exponent field plus one, the two subnormals' from the mantissa).  The planes of
+     // experts with MXFP8 inputs (BlockMat::e8, the scales beside them where rounds take 8 bits) say the same.
+    const BlockType& bt = block_type(FLYX_DT_GGML_MXFP4);
+    const size_t bytes = size_t(flyx_block_bytes(bt.dtype));
+    std::vector<uint8_t> file = random_blocks(bt, 256);
+    for (size_t e = 0; e < 256; ++e) file[e * bytes] = uint8_t(e);
+    std::vector<uint8_t> codes(256 * 16), bare(256 * 16), e8(256);
+    std::vector<uint16_t> scales(256);
+    blocks_pack(bt.dtype, file.data(), 256, codes.data(), scales.data());
+    blocks_pack(bt.dtype, file.data(), 256, bare.data(), nullptr);
+    blocks_e8m0(file.data(), 256, e8.data());
+    bool ok = codes == bare;
+    for (int e = 0; e < 256; ++e) {
+      const uint32_t s = scales[size_t(e)], field = (s >> 7) & 0xFFu;
+      const uint32_t of_scale = field ? field + 1 : (s & 0x40u) ? 1u : 0u;
+      ok = ok && e8[size_t(e)] == e && of_scale == uint32_t(e) && from_bf16(uint16_t(s)) == std::ldexp(1.0, e - 128);
+    }
+    std::printf("  %-4s MXFP4 exponents 0..255: the codes with or without the scales, the scales 2^(e - 128), the E8M0 "
+                "plane e\n", ok ? "ok" : "FAIL");
+    g_fail += !ok;
   }
 }
 

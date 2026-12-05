@@ -335,6 +335,7 @@ void test_gemm_tuning_auto();
 void test_rmsnorm();
 void test_round_rows_bf16();
 void test_blocks();
+void test_q8_0_pass();
 void test_blocks_round_stacks();
 void test_blocks_round_glu();
 void test_blocks_round_side();
@@ -405,6 +406,7 @@ void test_inkling2_attn_res();
 void test_inkling2_loop_ctrl();
 void test_inkling2_loop_control();
 void test_inkling2_linear_f32();
+void test_linear_f32_pass();
 void test_inkling2_shortconv();
 void test_inkling2_sublayer_fusion();
 void test_inkling2_rel_prep_kv_sc();
@@ -414,5 +416,6 @@ void test_inkling2_moe();
 void test_moe_prompt_fast();
 void test_moe_separate_gate_up();  // op_test_separate.cu
 void test_dspark();
+void test_gpt_oss();
 
 }  // namespace flyx::optest

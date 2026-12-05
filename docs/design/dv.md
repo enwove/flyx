@@ -138,7 +138,7 @@ of the checkpoints. The 32-slot DV weights take 0.38 GB on the GPU beside MiniCP
 
 After long prompts DV's rounds accept little: after the three `bench/prompts/summarize_*.txt` prompts (3110 to 5949
 tokens) `minicpm5-1b-dv-res2.flyx`'s rounds of 31 drafts give 1.75 to 1.95 tokens a round against 5.02 on GSM8K's
-first 100 questions ([benchmarks](../benchmarks.md#4-minicpm5-1b-with-dv-rtx-5060-ti-8-gb)), and each row, verify or
+first 100 questions ([benchmarks](../benchmarks.md#5-minicpm5-1b-with-dv-rtx-5060-ti-8-gb)), and each row, verify or
 canvas, reads every key. So the controller (`SpecController`, `core/speculation/controller.h`) chooses DV's rounds
 where they pay:
 

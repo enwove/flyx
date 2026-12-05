@@ -17,8 +17,9 @@
 //                checkpoint taken
 //   rounds       launched as the session's RoundChooser names them, two in
 //                flight; each result recorded, checked, shown.  A token the
-//                grammar rejects: the rounds behind it are read, the state is
-//                rolled back and the token is chosen again under the mask
+//                grammar or the thinking budget rejects: the rounds behind it
+//                are read, the state is rolled back and the token is chosen
+//                again under the mask
 //   done         held-back text shown, the session's history set
 //
 // The tokens a generation produces depend on its request and its session
@@ -86,10 +87,14 @@ struct GenerateRequest {
   // the checked path must reproduce exactly.
   bool grammar_reference = false;
   // The most tokens the reply thinks (Anthropic's thinking.budget_tokens; -1: no limit): its thinking sections, the
-  // format's markers as tokens (thinking_open, thinking_close: prepare_request), are closed once it is spent
-  // (core/exec/thinking_budget.h); thinking_inside: the prompt leaves a section open.
+  // format's markers as tokens (thinking_open, thinking_close: prepare_request), are closed once it is spent, and from
+  // then on what thinking_refusals refuses is refused (harmony's: what would not make the reply its final message or a
+  // tool call; Engine::thinking_refusals), the stop tokens too where it says the reply may not end yet
+  // (core/exec/thinking_budget.h); thinking_inside: the prompt leaves a section open.  At least 1 (0 is refused): the
+  // first token, which the prompt's last pass chooses, is never the budget's to refuse.
   int thinking_budget = -1;
   std::vector<int32_t> thinking_open, thinking_close;
+  std::shared_ptr<const ThinkingBudget::Refusals> thinking_refusals;
   bool thinking_inside = false;
   // A prompt position whose checkpoint is kept through later requests (-1:
   // none): the end of the latest user message.  A new question makes the
@@ -130,6 +135,11 @@ struct GenerateResult {
   std::string plan_note;
   std::string parked;                     // checkpoints kept when this request displaced a conversation
   int grammar_fixes = 0;                  // tokens the grammar rejected and that were chosen again
+  // Tokens the thinking budget refused (the model's choice where only its closing marker's next token may come, or a
+  // choice it refuses once it is spent: harmony's, a header's channel other than final's or a call's, a header that
+  // would end where it begins neither, the reply's end before either) and that were chosen again under its mask.  The
+  // budget's marker tokens chosen under the mask from the start are not among them.
+  int thinking_fixes = 0;
   int lookup_rounds = 0;                  // rounds whose drafts were looked up in the sequence
   int lookup_accepted = 0;                // their drafts accepted
   std::vector<int> drafter_rounds;        // rounds each drafter drafted (Model::drafter_name), by number
@@ -145,6 +155,8 @@ inline int prompt_limit(int max_ctx) { return max_ctx - FLYX_MAX_ROWS; }
 // Immutable sequence capacity for a prepared request, including rows the backend may verify past its last output.
 int request_capacity(const Engine& engine, const GenerateRequest& request);
 std::string prompt_too_long(size_t tokens, int max_ctx);
+// What a request whose thinking budget is 0 is told (GenerateRequest::thinking_budget).
+inline constexpr const char* kZeroThinkingBudget = "a thinking budget is at least 1 token";
 
 class Generation {
  public:
@@ -235,15 +247,20 @@ class Generation {
   bool fail(std::string msg, bool reset);
   bool cancelled() const;
   bool penalized() const { return g_.presence_penalty != 0.f || g_.frequency_penalty != 0.f; }
-  void prepare_round(const RoundChoice& round, bool masked, flyx_gen_params* params, flyx_plan** plan);
-  bool launch(const RoundChoice& round, bool masked);
+  // masked: the round's first token is chosen under the mask (fill_mask); again: that token is chosen again, the
+  // model's choice there refused.
+  void prepare_round(const RoundChoice& round, bool masked, bool again, flyx_gen_params* params, flyx_plan** plan);
+  bool launch(const RoundChoice& round, bool masked, bool again);
   // The index of the first token of `r` the grammar or the thinking budget rejects, or -1; the tokens before it
-  // advance both.
-  int rejected(const flyx_round_result& r);
+  // advance both.  again: r's first token was chosen again (choose_again), the model's choice there refused.
+  int rejected(const flyx_round_result& r, bool again);
   // Whether a token is constrained: a grammar, or a thinking budget (fill_mask then gives the tokens allowed).
   bool constrained() const { return (req_.grammar || thinking_.active()) && !grammar_over_; }
-  // mask_: the tokens the grammar allows, and of them only the one the thinking budget forces when it forces one.
-  void fill_mask();
+  // mask_: the tokens the grammar allows, and of them only the one the thinking budget forces where it writes that
+  // token whatever the model would choose (ThinkingBudget::imposed), or where the token is chosen again (again: the
+  // model's choice refused; where the budget is just spent, the close's next token then comes in its place, and where
+  // it refuses a choice, every token but those it refuses there).
+  void fill_mask(bool again);
   // Counts and shows a result's tokens up to a stop; false when the reply has ended.
   bool deliver(const flyx_round_result& r);
   // Token `bad` of `r` does not fit the grammar or the thinking budget: show what came before it,
@@ -298,6 +315,7 @@ class Generation {
   bool grammar_over_ = false;      // the reply took a stop token the request goes on past (ignore_eos): nothing
                                    // after it is checked, by the grammar or the thinking budget
   bool launching_ = false;
+  bool again_ = false;             // the oldest round in flight is choose_again's: its first token chosen again
   int64_t next_disk_stage_ = 0;    // next accepted position at which to stage generated KV (0: no disk tier)
   bool stage_due_ = false;         // drain outstanding rounds before reading their state
   bool batched_ = false;           // the scheduler launches its rounds (round_candidates, commit_round)
