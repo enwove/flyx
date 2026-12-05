@@ -903,6 +903,7 @@ void hook_plan_free(flyx_plan* p) {
 }
 
 int hook_round_launch(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
+  if (g_lose_context_at_launch > 0 && ++g_launches == g_lose_context_at_launch) g_context_lost = true;
   HookPlanMeta meta;
   if (auto it = g_plan_meta.find(p); it != g_plan_meta.end()) meta = it->second;
   if (meta.is_given && g && g->drafts && g->n_drafts > 0) ++g_given_non_null_drafts;
@@ -1349,11 +1350,6 @@ int hook_read(flyx_seq* s, flyx_round_result* out) {
 }
 
 const char* hook_last_error() { return g_err.c_str(); }
-
-int hook_launch(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
-  if (g_lose_context_at_launch > 0 && ++g_launches == g_lose_context_at_launch) g_context_lost = true;
-  return g_backend->launch(p, s, g);
-}
 
 // Sequences that take no snapshot of the state, the next this many (as a layout adding or dropping a copy takes none
 // of another's; the layout the snapshot came from takes it).
@@ -11975,7 +11971,6 @@ int main(int argc, char** argv) {
   delegated.prefill_align = hook_align;
   delegated.prefill = hook_prefill;
   delegated.read = hook_read;
-  delegated.launch = hook_launch;
   delegated.seq_new = hook_seq_new;
   delegated.seq_free = hook_seq_free;
   delegated.last_error = hook_last_error;
