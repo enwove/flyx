@@ -5253,7 +5253,7 @@ bool launch_rel_flash(const float* q, const float* r, KvRef kv, const float* rel
     // queries; with a bias d_rel 16 and aligned r_q and bias rows; a gate's rows by aligned pairs).
     int table_rows = 0;
     const int table_heads = nkv > 0 && nh == 3 * nkv && opts(L).attn_gqa_block == 1
-                                ? rel_flash_heads(opts(L).tuning, FP8, nh, nkv, HD, &table_rows)
+                                ? rel_flash_heads(own_table(opts(L)), FP8, nh, nkv, HD, &table_rows)
                                 : 0;
     const bool rel = rel_bias && d_rel > 0 && rel_extent > 0;
     auto aligned = [](const void* p, uintptr_t bytes) { return (reinterpret_cast<uintptr_t>(p) & (bytes - 1)) == 0; };

@@ -7498,6 +7498,63 @@ void tuning_attn_far() {
   require(rel_far_pass(L, 1024, 17, 1024, 0) && !rel_far_pass(L, 1000, 24, 1024, 0),
           "a count of 1: every pass whose last row has a key beyond the bias extent");
 }
+
+// A GPU no table names runs the table that serves its architecture (an sm_120 one the RTX 5090's) for its GEMM
+// rules, and takes none of the rules that are the measurements of the GPUs a table names: no far tile on tensor
+// cores and no far kernel in a prompt pass (attn_round_far, attn_far_pairs), the options' own counts of guessed
+// experts (guess_experts, prefetch_experts), no block that asks L2 ahead (ahead_blocks), the kernel's rule for the
+// loop gate's outputs (loop_gate_two, loop_gate_four), and no [[rel_flash]] entry: the prompt-pass kernel's block
+// is a KV head's group with 32 rows of each head, as on a GPU without a table.  The RTX 5090 itself, by its name,
+// takes each of them from the same table.
+void tuning_unlisted_device() {
+  const int table = gemm_tuning_named("rtx5090");
+  const KernelOptions own;  // the options' defaults
+  const BackendOptions named = settled_on("NVIDIA GeForce RTX 5090", 120);
+  const BackendOptions unlisted = settled_on("An sm_120 GPU no table names", 120);
+  require(table >= 0 && named.kernels.tuning == table && named.kernels.tuning_arch == 0 &&
+              unlisted.kernels.tuning == table && unlisted.kernels.tuning_arch == 120,
+          "an sm_120 GPU no table names runs the RTX 5090's table, as its architecture's");
+  require(own_table(named.kernels) == table && own_table(unlisted.kernels) == -1 && own_table(own) == -1,
+          "own_table: the table of the GPU it names, none on a GPU that runs it as its architecture's");
+  // the far key tiles
+  require(named.kernels.attn_round_far > 0 && named.kernels.attn_far_pairs > 0 &&
+              unlisted.kernels.attn_round_far == 0 && unlisted.kernels.attn_far_pairs == 0,
+          "an unlisted GPU: no far tile on tensor cores, no far kernel in a prompt pass");
+  // the guessed experts
+  require(named.kernels.prefetch_k == 6 && unlisted.kernels.guess_k == own.guess_k &&
+              unlisted.kernels.prefetch_k == own.prefetch_k,
+          "an unlisted GPU: the options' own counts of guessed experts");
+  // the blocks that ask L2 ahead
+  require(gemm_tuning_ahead_blocks(table, named.kernels.tuning_arch) == 8 &&
+              gemm_tuning_ahead_blocks(table, unlisted.kernels.tuning_arch) == 0,
+          "an unlisted GPU: no block asks L2 ahead");
+  // the loop gate's outputs
+  int two = -1, four = -1;
+  gemm_tuning_loop_gate(table, unlisted.kernels.tuning_arch, &two, &four);
+  require(two == 0 && four == 0, "an unlisted GPU: no count for the loop gate's outputs");
+  gemm_tuning_loop_gate(table, named.kernels.tuning_arch, &two, &four);
+  require(two == 6 && four == 16, "the RTX 5090: its table's counts for the loop gate's outputs");
+  // the prompt-pass kernel's block at Inkling-2-Mini's head shape (24 query heads over 8 KV heads of 128)
+  for (bool fp8 : {false, true}) {
+    int rows = -1;
+    require(rel_flash_heads(own_table(named.kernels), fp8, 24, 8, 128, &rows) == 1 && rows == 64,
+            "the RTX 5090: its table's [[rel_flash]] entry, a head a block");
+    require(rel_flash_heads(own_table(unlisted.kernels), fp8, 24, 8, 128) == 0,
+            "an unlisted GPU: no [[rel_flash]] entry (the group's block of 32 rows)");
+  }
+  // (This is the list of what an sm_120 GPU without a table does not take: another own-table key or list of rules
+  // adds its require here, `named` against `unlisted` as above.)
+  // the same on the other architectures' tables that serve unlisted GPUs: none names an entry, and none is taken
+  for (const auto& [device, cc] : {std::pair{"An sm_89 GPU no table names", 89}, std::pair{"An sm_86 GPU", 86},
+                                   std::pair{"An sm_80 GPU", 80}}) {
+    const BackendOptions o = settled_on(device, cc);
+    require(o.kernels.tuning >= 0 && o.kernels.tuning_arch == cc && own_table(o.kernels) == -1 &&
+                o.kernels.attn_round_far == 0 && o.kernels.attn_far_pairs == 0 &&
+                o.kernels.guess_k == own.guess_k && o.kernels.prefetch_k == own.prefetch_k &&
+                gemm_tuning_ahead_blocks(o.kernels.tuning, o.kernels.tuning_arch) == 0,
+            (std::string(device) + ": its architecture's table, none of that table's own counts").c_str());
+  }
+}
 }  // namespace
 
 cudaError_t ddr_mapped_read(const void* mapped, size_t bytes, unsigned* check, int sms, cudaStream_t st);
@@ -8464,6 +8521,7 @@ int main(int argc, char** argv) {
     tuning_ahead_blocks();
     tuning_resolved();
     tuning_attn_far();
+    tuning_unlisted_device();
     drafter_dimensions();
     staging_width();
     staging_file_ranges();

@@ -142,8 +142,8 @@ struct KernelOptions {
   int tuning_arch = 0;        // the compute capability whose table `tuning` is where the GPU runs it as an
                               // architecture's (gemm_tuning_auto's arch_cc: a GPU no table names); 0: the GPU's own
                               // table, or the one the options name.  A table's rules that are its own GPU's
-                              // measurements hold only then
-  bool row_gemms = false;    // every GEMM on the CUDA-core row path (debugging)
+                              // measurements ([[rel_flash]]: own_table) hold only then
+  bool row_gemms = false;     // every GEMM on the CUDA-core row path (debugging)
   int attention = kAttnAuto;  // kAttnSplit: no tensor-core prefill; kAttnPerHead: no KV-head grouping (and no FP8 K/V)
   bool pdl = false;           // programmatic dependent launch (launch_dependent); the backend: the GPU table's
                               // default (gemm_tuning_pdl) unless option pdl says
@@ -220,7 +220,7 @@ struct KernelOptions {
                               // so 0 but on the GPUs whose own table names the tiles they were measured and their
                               // accuracy held with (gemm_tuning_attn_far; the backend, unless option attn_round_far
                               // says)
-  int sc_cluster = 8;        // a fused sublayer's float4 row over a cluster of this many blocks, 4 or 8 (sm_90 and
+  int sc_cluster = 8;         // a fused sublayer's float4 row over a cluster of this many blocks, 4 or 8 (sm_90 and
                               // later, where the device fits it); 1: one block a row.  Same bits
   int loop_gate_outs = 0;     // loop_control: the outputs a block of its gate kernel takes, 1, 2 or 4; 0: by the
                               // launch's rows times its controllers where loop_gate_two or loop_gate_four names a
@@ -312,7 +312,7 @@ struct KernelOptions {
   int attn_far_pairs = 0;          // ... in the passes whose rows times the keys their last row has beyond the bias
                                    // extent number this many or more (rel_far_pass); 0: in no pass.  The backend: the
                                    // GPU's own table's (gemm_tuning_attn_far) unless option attn_far_pairs says
-  bool attn_prep_warp = true;     // ... its prep (clips, norms, K/V cache writes, a low-bit copy on the range grid):
+  bool attn_prep_warp = true;      // ... its prep (clips, norms, K/V cache writes, a low-bit copy on the range grid):
                                    // a warp a (row, head), no barriers
   bool attn_out_q8 = true;         // ... FP8 caches: the flash kernel writes the out projection's 8-bit rows
   bool attn_res_lean = true;       // Inkling-2 prompt passes: the Block Attention Residuals mixes of four queries in
@@ -2649,7 +2649,9 @@ void rel_bias_table(const float* r_q, const float* rel_bias, int nh, int d_rel, 
 // The query heads a block of rel_attention's prompt-pass kernel takes at a head shape, over binary16 caches or FP8
 // ones, on the GPU of tuning table `tuning`, where that table names the shape ([[rel_flash]]: 1, or a KV head's whole
 // group, 3), and in *rows the rows of each head a block (64 a head alone; the group 32, or 64: the wide kernel); 0:
-// it names none, and the kernel takes what option attn_gqa_block says.  Every choice gives the same bits.
+// it names none (or `tuning` is no table: a launch asks with own_table, so a GPU that runs a table as its
+// architecture's takes none of its entries), and the kernel takes what option attn_gqa_block says.  Every choice
+// gives the same bits.
 int rel_flash_heads(int tuning, bool fp8, int nh, int nkv, int hd, int* rows = nullptr);
 // Prefill window state for windowed host-RAM staged rel_attention (mirrors FlashWindow).
 struct RelWindow {
