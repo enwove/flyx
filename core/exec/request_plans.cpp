@@ -973,12 +973,14 @@ bool Engine::plan_seed_link(int seed_step, uint64_t granularity, const flyx_open
   }
   // A prompt pass's own time: the calibration's warm pass of its prompt (its rows in one pass, at the load's split),
   // less the cold experts those rows read at the copy rate (the placement's profile; none where every expert is on the
-  // device).  Its rows' own compute stays in it: few (64), and the same for every width a request's rows take.
+  // device).  Its rows' own compute stays in it: few (64), and the same for every width a request's rows take where no
+  // measured curve prices them instead (LinkModel::compute, below).
   if (calib_pass_ms_ > 0 && calib_pass_rows_ > 0) {
     const double rate_now = dyn_.link.bytes_per_ms > 0 ? dyn_.link.bytes_per_ms : plan::kDefaultLinkBytesPerMs;
     const double cold = plan::round_cold_bytes(dyn_.shape, calib_pass_rows_, dyn_.experts) / rate_now;
     dyn_.link.pass_ms = std::max(0.0, calib_pass_ms_ - cold);
   }
+  dyn_.link.compute = dyn_.compute.empty() ? nullptr : &dyn_.compute;
   // A move's own rates and fixed times: a step down (up at none) and back now, before any session (a change and its
   // way back return every plane's pages, a warm start's placement across layers among them; no token changes), each
   // leg timed apart: the device giving pages to host memory and taking them back cost differently.  A page's
@@ -1095,15 +1097,26 @@ bool Engine::plan_seed_link(int seed_step, uint64_t granularity, const flyx_open
     if (err) *err = "the prefill loans' pass probe did not come back to the load's split";
     return false;
   }
-  if (opt_.verbose)
+  if (opt_.verbose) {
+    std::string curve;
+    if (!dyn_.compute.empty()) {
+      curve = " (compute";
+      bool first = true;
+      for (const auto& pt : dyn_.compute.points) {
+        curve += (first ? " " : ", ") + std::to_string(pt.rows) + "r=" + std::to_string(int(std::lround(pt.ms))) + "ms";
+        first = false;
+      }
+      curve += ")";
+    }
     log::info("flyx: request plans' link: copies %.1f GB/s (measured in %.0f ms), a move's pages %.1f GB/s and %.0f ms "
               "beside them out, %.1f GB/s and %.0f ms back (a step of %d experts a layer down and back in %.0f ms, up "
-              "%.0f MB past its estimate%s), a prompt pass %.1f ms beside its rows and reads (%d rows timed in %.1f ms at "
-              "load), a width change %.0f ms",
+              "%.0f MB past its estimate%s), a prompt pass %.1f ms beside its rows and reads%s (%d rows timed in %.1f ms "
+              "at load), a width change %.0f ms",
               dyn_.link.bytes_per_ms / 1e6, t1 - t0, dyn_.link.shrink.bytes_per_ms / 1e6, dyn_.link.shrink.fixed_ms,
               dyn_.link.grow.bytes_per_ms / 1e6, dyn_.link.grow.fixed_ms, std::max(1, seed_step), seed_ms,
-              dyn_.overshoot / 1e6, cached ? "; move rates from cache" : "", dyn_.link.pass_ms, calib_pass_rows_,
-              calib_pass_ms_, dyn_.link.width_ms);
+              dyn_.overshoot / 1e6, cached ? "; move rates from cache" : "", dyn_.link.pass_ms, curve.c_str(),
+              calib_pass_rows_, calib_pass_ms_, dyn_.link.width_ms);
+  }
   return true;
 }
 

@@ -8,6 +8,7 @@
 #include <string>
 
 #include "core/plan/joint_fit.h"
+#include "core/plan/pass_width.h"
 #include "core/plan/request_plan.h"
 #include "tests/common/check.h"
 
@@ -243,12 +244,15 @@ int main() {
     check(!fewer.go && fewer.gain_ms > 0,
           "a 16-token reply alone does not pay for a 1.8 s switch (" + fewer.why + ")");
     // the margin: just above 3x the switch's time over the horizon goes, just below it does not; a reversal needs twice
+    // that.  A later request is taken to gain half what this one does (a move first repays itself here), so the
+    // horizon's boundary lies at a switch below this request's own gain.
     plan::LinkModel exact = link;
     exact.grow.fixed_ms = 0;
-    const double over = back.gain_ms + (policy.horizon - 1) * after_shorts;
+    const double later = back.gain_ms / 2;
+    const double over = back.gain_ms + (policy.horizon - 1) * later;
     const uint64_t at_margin = uint64_t(over / policy.cost_factor * plan::kDefaultLinkBytesPerMs);
     auto judge = [&](uint64_t bytes, bool reverses, const plan::SwitchPolicy& p) {
-      return plan::judge_switch(shape, kJoint, kElastic, span(2884, 256), bytes, after_shorts, exact, p, reverses);
+      return plan::judge_switch(shape, kJoint, kElastic, span(2884, 256), bytes, later, exact, p, reverses);
     };
     check(judge(at_margin - at_margin / 100, false, policy).go && !judge(at_margin + at_margin / 100, false, policy).go,
           "the gain over the horizon against 3x the switch's time decides");
@@ -359,6 +363,71 @@ int main() {
     check(plan::request_cost(skewed, p, s, link).prefill_ms < plan::request_cost(shape, p, s, link).prefill_ms &&
               plan::request_cost(skewed, p, s, link).decode_ms < plan::request_cost(shape, p, s, link).decode_ms,
           "the profile prices prefill passes and decode rounds alike (a 256-row pass reads only some cold experts)");
+  }
+  {  // A prompt's passes priced by their rows (Qwen4-35B-A3B UD-IQ4_XS at 32K on an RTX 5070 Ti: 256 experts a layer,
+     // 40 visits, 1.87 MB an expert; 170 experts resident at 1,024-row passes against 142 at 4,096, 57.8 GB/s).  Link
+     // bytes alone make widening look 3x faster, since each pass reads nearly every cold expert; the rows' own compute
+     // does not fall with wider passes, so a flat per-row curve leaves only the cold reads' saving (a 1.2-1.3x prompt).
+     const plan::JointShape qwen4 = [] {
+       plan::JointShape s;
+       s.moe_visits = 40;
+       s.topk = 8;
+       s.experts = 256;
+       s.expert_bytes = 1.87e6;
+       return s;
+     }();
+     plan::LinkModel fast;
+     fast.bytes_per_ms = 57.8e6;  // PCIe 5.0 x16
+     const plan::PlanPoint narrow{170, 32768, 0, 32768, 1024}, wide{142, 32768, 0, 32768, 4096};
+     const plan::RequestSpan s = span(32768, 16);  // one 32K prompt: the reply's few tokens
+     const auto link_n = plan::request_cost(qwen4, narrow, s, fast);
+     const auto link_w = plan::request_cost(qwen4, wide, s, fast);
+     check(link_w.prefill_ms < link_n.prefill_ms / 2.5,
+           "the link's reads alone price 4,096-row passes " + std::to_string(link_n.prefill_ms / link_w.prefill_ms) +
+               "x faster than 1,024-row ones");
+     plan::PassCompute flat;  // 0.19 ms a row at every width: the rows' work is the same however wide the passes
+     flat.set(1024, 0.19 * 1024);
+     flat.set(4096, 0.19 * 4096);
+     plan::LinkModel with_flat = fast;
+     with_flat.compute = &flat;
+     const auto flat_n = plan::request_cost(qwen4, narrow, s, with_flat);
+     const auto flat_w = plan::request_cost(qwen4, wide, s, with_flat);
+     check(flat_w.prefill_ms > flat_n.prefill_ms / 1.5 && flat_w.prefill_ms < flat_n.prefill_ms / 1.2 &&
+               near(flat_n.prefill_ms - flat_w.prefill_ms, link_n.prefill_ms - link_w.prefill_ms),
+           "a flat per-row curve must not predict a 2.9x gain from widening: only the cold reads' " +
+               std::to_string(int(link_n.prefill_ms - link_w.prefill_ms)) + " ms of " +
+               std::to_string(int(flat_n.prefill_ms)) + " ms (" + std::to_string(flat_n.prefill_ms / flat_w.prefill_ms) +
+               "x) remain");
+     // The measured curve: 164 ms a 1,024-row pass and 761 ms a 4,096-row one (the 4K and 32K cells), less their cold
+     // reads.  The wider plan's rows cost more (190 against 164 us a row), so a 32K prompt's 8 passes save 1.54 s of
+     // 8.81 s, a 1.21x gain: the 1.18x the owner measured, not the 2.9x the link bytes alone said.
+     plan::PassCompute measured;
+     measured.set(1024, 164.0);
+     measured.set(4096, 761.0);
+     plan::LinkModel with_measured = fast;
+     with_measured.compute = &measured;
+     const auto measured_n = plan::request_cost(qwen4, narrow, s, with_measured);
+     const auto measured_w = plan::request_cost(qwen4, wide, s, with_measured);
+     const double ratio = measured_n.prefill_ms / measured_w.prefill_ms;
+     check(ratio > 1.15 && ratio < 1.30 && measured_n.prefill_ms - measured_w.prefill_ms > 1400 &&
+               measured_n.prefill_ms - measured_w.prefill_ms < 1700,
+           "the measured rows' compute prices the 32K widening at " + std::to_string(ratio) + "x (" +
+               std::to_string(int(measured_n.prefill_ms - measured_w.prefill_ms)) + " ms of " +
+               std::to_string(int(measured_n.prefill_ms)) + " ms), as the machine measured");
+     // The switch: the move's pages priced by pages_ms in judge_switch.  A move that saves less than its pages cost is
+     // not chosen, even with requests like this one expected to gain the same after it; one that saves more is.
+     plan::SwitchPolicy policy;
+     plan::LinkModel dear = with_measured;
+     dear.shrink = {1e6, 0};  // 1 GB/s of pages: the way a shrink moves them
+     const double gain = measured_n.total() - measured_w.total();
+     const uint64_t over = uint64_t((gain + 200.0) * dear.shrink.bytes_per_ms);  // the pages cost gain + 200 ms
+     const auto refused = plan::judge_switch(qwen4, narrow, wide, s, over, gain, dear, policy, false);
+     check(!refused.go && refused.gain_ms > 0 && refused.cost_ms > refused.gain_ms &&
+               refused.why.find("under the switch's") != std::string::npos,
+           "a move whose gain is below its switch cost must not be chosen (" + refused.why + ")");
+     const uint64_t under = uint64_t((gain - 200.0) * dear.shrink.bytes_per_ms);
+     check(plan::judge_switch(qwen4, narrow, wide, s, under, gain, dear, policy, false).go,
+           "a move whose gain repays its pages over the horizon is chosen");
   }
   return flyx::test::finish("request_plan_test");
 }

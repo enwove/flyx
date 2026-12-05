@@ -425,6 +425,10 @@ struct PlainProbeRecord {
   int experts = -1;  // -1: the load reported no expert arithmetic
   bool cpu_arithmetic = false;
   uint64_t vram_lo = 0, vram_hi = 0, ram_lo = 0, ram_hi = 0, pin_need = 0, runtime = UINT64_MAX;
+  // The pass compute that load measured (rows -> ms of a whole pass less its cold reads), so a drafted load's request
+  // plans price a prompt pass by its rows from the same measurement: a drafted load's own probe is not run where no
+  // width cut made room for one.  Empty: the record holds none (an older record, or a load that probed none).
+  plan::PassCompute compute;
   bool holds(uint64_t vram_now, uint64_t ram_now) const {
     return vram_lo <= vram_now && vram_now <= vram_hi && ram_lo <= ram_now && ram_now <= ram_hi;
   }
@@ -465,6 +469,21 @@ std::optional<PlainProbeRecord> read_plain_probe(const std::string& dir, const s
     return std::nullopt;
   r.rounded_qsa = rounded == 1;
   r.cpu_arithmetic = cpu == 1;
+  // The pass compute lines after it ("c <rows> <ms>", one a width): an older record has none.
+  while (std::getline(in, line)) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line.empty()) continue;
+    std::istringstream cs(line);
+    char kind = 0;
+    int rows = 0;
+    double ms = 0;
+    std::string extra;
+    if (!(cs >> kind >> rows >> ms) || (cs >> extra) || kind != 'c' || rows <= 0 || rows > kMaxPassComputeRows ||
+        !std::isfinite(ms) || ms < 0 || ms > kMaxPassComputeMs || r.compute.has(rows) ||
+        r.compute.points.size() >= kMaxPassComputePoints)
+      return std::nullopt;
+    r.compute.set(rows, ms);
+  }
   return r;
 }
 
@@ -475,7 +494,12 @@ std::string plain_probe_text(const std::string& key, const PlainProbeRecord& r) 
                 static_cast<unsigned long long>(r.vram_hi), static_cast<unsigned long long>(r.ram_lo),
                 static_cast<unsigned long long>(r.ram_hi), static_cast<unsigned long long>(r.pin_need),
                 static_cast<unsigned long long>(r.runtime));
-  return key + "\n" + line;
+  std::string body = key + "\n" + line;
+  for (const auto& pt : r.compute.points) {
+    std::snprintf(line, sizeof(line), "c %d %.17g\n", pt.rows, pt.ms);
+    body += line;
+  }
+  return body;
 }
 
 void write_plain_probe(const std::string& dir, const std::string& key, const std::string& text) {
@@ -2201,7 +2225,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         if (interfaces::strata_cache_enabled(probe_dir, clean_backend_opts)) {
           plain_load.cache_dir = probe_dir;
           plain_load.cache_key =
-              "flyx plain probe 3|files " + std::to_string(files_id_) + "|backend " +
+              "flyx plain probe 4|files " + std::to_string(files_id_) + "|backend " +
               sanitize_key_field(backend_name_) + "|device " + sanitize_key_field(device_.name) + " " +
               std::to_string(device_.mem_total) + " sm " + std::to_string(device_.sm_major) + "." +
               std::to_string(device_.sm_minor) + " sms " + std::to_string(device_.sm_count) + "|driver " +
@@ -2230,6 +2254,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         if (kept && !kept->cpu_arithmetic && kept->holds(device_.mem_free, ram_now) && pins_fit) {
           plain_load.rounded_qsa = kept->rounded_qsa;
           if (kept->experts >= 0) plain_load.experts = ExpertArithmetic{kept->experts, kept->cpu_arithmetic};
+          plain_load.compute = kept->compute;
           plain_load.probed = plain_load.cached = true;
           plain_load.bounds = {kept->vram_lo, kept->vram_hi, kept->ram_lo, kept->ram_hi, kept->pin_need, kept->runtime};
           plain_load.pinned_before = pinned_before;
@@ -2257,10 +2282,12 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             return false;
           plain_load.rounded_qsa = target_engine.qsa_rounds(target_engine.kv_layout());
           plain_load.probed = true;
+          plain_load.compute = target_engine.dyn_.compute;
           PlainProbeRecord r;
           r.rounded_qsa = plain_load.rounded_qsa;
           r.experts = plain_load.experts ? plain_load.experts->experts : -1;
           r.cpu_arithmetic = plain_load.experts && plain_load.experts->cpu_arithmetic;
+          r.compute = plain_load.compute;
           const MemoryBounds bounds = target_engine.plain_probe_bounds(ram_now, session_limit, pinned_before);
           r.vram_lo = bounds.vram_lo;
           r.vram_hi = bounds.vram_hi;
@@ -5788,8 +5815,16 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   loaded_open_ = make_open_options(*model_);
   loaded_open_text_ = clean_backend_opts;
   loaded_open_.options = nullptr;
+  // The rows' compute prices a request's prompt passes: this load's own probe where it measured one, else the
+  // drafter-free load's curve from this process's plain record (the same target's passes, its plan this one's plus
+  // the drafter's own nodes; a drafted fit need not run a probe of its own).
+  const plan::PassCompute& compute = pass_compute.empty() ? plain_load.compute : pass_compute;
+  if (opt_.verbose && pass_compute.empty() && !plain_load.compute.empty())
+    log::info("flyx: request plans price a prompt pass by plain decoding's measured compute (%zu points, %d to %d rows)",
+              plain_load.compute.points.size(), plain_load.compute.points.front().rows,
+              plain_load.compute.points.back().rows);
   setup_request_plans(loaded_tiers, resident_experts, fit_experts, plan_switch, make_open_options(*model_),
-                      opened_options, session_limit);
+                      opened_options, session_limit, compute);
   {
     double load_streamed_bytes = 0;
     flyx_load_estimate now{};
@@ -5940,12 +5975,17 @@ plan::SessionPlan Engine::plan_for_capacity(int capacity) const {
 }
 
 void Engine::setup_request_plans(const plan::KvTiers& tiers, int resident_experts, bool fit_experts, bool requested,
-                                 const flyx_open_options& estimate, const flyx_open_options& opened, int session_limit) {
+                                 const flyx_open_options& estimate, const flyx_open_options& opened, int session_limit,
+                                 const plan::PassCompute& compute) {
   {
     std::lock_guard<std::mutex> lock(plan_mu_);
     dyn_ = DynamicPlans{};
     plan_weights_.clear();
   }
+  // The load's measured compute curve prices every request pass by its rows (request_cost); link.compute points here,
+  // so a copy of dyn_.link (a move priced at another width) carries it too.
+  dyn_.compute = compute;
+  if (!compute.empty()) dyn_.link.compute = &dyn_.compute;
   auto off = [&](const char* why) {
     dyn_.off_why = why;
     if (opt_.verbose) log::info("flyx: per-request plans off: %s", why);

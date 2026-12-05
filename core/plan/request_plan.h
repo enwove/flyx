@@ -10,11 +10,14 @@
 //   prefill pass   moe_visits x (E - N) x (1 - (1 - topk / E)^rows) x expert bytes   (a pass's rows: nearly every
 //                  cold expert), plus the exact positions past the device's part before the pass's end
 //   decode round   as joint_bytes at the round's position
-// and converts bytes to time at the link's rate (LinkModel, measured where it can be).  A switch moves the expert pages
+// and converts bytes to time at the link's rate (LinkModel, measured where it can be).  A pass also costs its rows'
+// own compute, measured at load (LinkModel::compute): a measured pass time holds its fixed work, so fewer, wider
+// passes save the cold reads this way, not the rows' work.  A switch moves the expert pages
 // whose backing changes and the session's written state twice (out to host memory and back).  It goes ahead where
-// this request gains at least SwitchPolicy::min_gain of its time and its gain plus what the requests after it are
+// this request's gain repays the switch's own time, and that gain plus what the requests after it are
 // expected to gain (the recent requests' gains on the two plans, an EWMA: expected_gain) over the policy's horizon is
-// at least cost_factor times the switch's time, a switch back soon after another needing twice that.  So a short
+// at least cost_factor times the switch's time, and it is at least SwitchPolicy::min_gain of the request's time; a
+// switch back soon after another needs twice the horizon margin.  So a short
 // request after a long document goes back to the most experts where the recent requests say short ones follow, and a
 // document's follow-ups stay where they are.  SwitchPolicy::ttft_guard can also bound the move by the request's
 // predicted prefill.  Expert residency and the copies' placement change no token on
@@ -71,6 +74,10 @@ struct PageRate {
   double fixed_ms = 0;
 };
 
+// The measured compute time of one prefill pass by its rows (pass_width.h's PassCompute), where the load measured it:
+// a pass's own time beside the link's reads is the rows' compute (at that pass's own row count) plus a fixed part.
+struct PassCompute;
+
 // The link's rates; 0 where the backend provides no measurement (kDefaultLinkBytesPerMs is the fallback).
 struct LinkModel {
   double bytes_per_ms = 0;  // measured host-to-device pinned staging rate (flyx_backend_api::link_rate)
@@ -96,8 +103,16 @@ struct LinkModel {
   // most measured (one lowering timed at load, then every move's).
   double width_ms = 0;
   // A prefill pass's own time beside its rows' and its link reads (its experts' GEMMs launched however few rows each
-  // takes: 6,000 a pass on Inkling-2): what fewer, wider passes save beside the cold reads.  Measured at load.
+  // takes: 6,000 a pass on Inkling-2): what fewer, wider passes save beside the cold reads.  Measured at load.  Used
+  // where `compute` has no curve: there, it prices every pass (the calibration pass less its cold reads, its few rows'
+  // compute in it).  A measured curve's point is a whole pass less its cold reads and already holds that width's
+  // fixed work, so pass_ms is not added beside it.
   double pass_ms = 0;
+  // The rows' own compute measured at load: request_cost prices each prefill pass by compute->at(rows) at the pass's
+  // own row count, in place of pass_ms.  Between measured points, linear in the rows; past a curve's ends, on the end
+  // segment's slope (PassCompute::at).  A width the probe missed therefore costs what the measured points around it
+  // say.  nullptr or empty: every pass costs pass_ms and the link's reads (link-only prices).
+  const PassCompute* compute = nullptr;
   // A decode round's parts against their bytes at the link's rate (fit_rounds, from the measured rounds; 1: as priced).
   // cold_cost, its cold experts' (uniform routing's bytes): below 1 where the backend keeps the experts the routes
   // favour, above 1 where scattered cold reads run under the link's rate (a few experts resident: about 6).
@@ -157,8 +172,8 @@ struct RequestCost {
   double prefill_ms = 0, decode_ms = 0;
   double total() const { return prefill_ms + decode_ms; }
 };
-// The request's link time on plan `p`: its prefill passes (of p.rows, else span.chunk, rows each) and its decode
-// rounds.
+// The request's time on plan `p`: its prefill passes (of p.rows, else span.chunk, rows each: their link bytes, and
+// their rows' measured compute where LinkModel::compute is measured, else their fixed pass_ms) and its decode rounds.
 RequestCost request_cost(const JointShape& shape, const PlanPoint& p, const RequestSpan& span, const LinkModel& link);
 
 // What a request like the recent ones gains on `next` against `now`: their gains weighed (1 - ewma)^age, `recent`
@@ -183,7 +198,8 @@ SwitchVerdict judge_switch(RequestCost current, RequestCost candidate, uint64_t 
                            uint64_t state_bytes = 0);
 // Whether moving from `now` to `next` for this request pays: `switch_bytes` the bytes the move copies (the way from
 // now's experts to next's), `later_ms` what each of the requests after it is expected to gain (expected_gain),
-// `reverses` whether it undoes a switch made within the policy's dwell.
+// `reverses` whether it undoes a switch made within the policy's dwell.  This request's gain must be at least
+// SwitchPolicy::min_gain of its time and at least the switch's own time before the later requests' gains count.
 SwitchVerdict judge_switch(const JointShape& shape, const PlanPoint& now, const PlanPoint& next,
                            const RequestSpan& span, uint64_t switch_bytes, double later_ms, const LinkModel& link,
                            const SwitchPolicy& policy, bool reverses, uint64_t state_bytes = 0);

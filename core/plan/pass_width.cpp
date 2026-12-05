@@ -66,18 +66,12 @@ double reference_cost(const JointShape& shape, const PlanPoint& p, int ctx, int 
   RequestSpan spans[3];
   reference_spans(ctx, chunk, spans);
   const double rate = link.bytes_per_ms > 0 ? link.bytes_per_ms : kDefaultLinkBytesPerMs;
+  LinkModel priced = link;
+  if (compute && !compute->empty()) priced.compute = compute;
   double sum = 0;
   for (const RequestSpan& s : spans) {
     const double passes = double((s.begin - s.reused + s.chunk - 1) / s.chunk);
-    double compute_ms = 0;
-    if (compute && !compute->empty()) {
-      for (int at = s.reused; at < s.begin;) {
-        const int end = std::min(s.begin, at + s.chunk);
-        compute_ms += compute->at(end - at);
-        at = end;
-      }
-    }
-    sum += request_cost(shape, p, s, link).total() + passes * pass_bytes / rate + compute_ms;
+    sum += request_cost(shape, p, s, priced).total() + passes * pass_bytes / rate;
   }
   return sum / 3;
 }
