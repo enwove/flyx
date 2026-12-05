@@ -46,20 +46,25 @@
 // dropped first; prefill speed is maximized among the feasible.
 //
 // Quoting (no extrapolation, no guessing, no missing-means-zero):
-// - Compute and wall time are quoted only for full pass widths inside their
-//   measured [min,max] rows intervals. A width outside both is refused (no
-//   optimistic link-only ranking for a deliberate width choice; cf. the
-//   loan's refusal past the widest measured pass). A prompt-forced tail below
-//   the intervals, or no curve at all, leaves whole_ms and prefill_ms
+// - Compute time is quoted for full pass widths inside its measured
+//   [min,max] rows interval (same placement and pass position throughout).
+//   Wall time is quoted only at its exact measured width, placement and pass
+//   position: no interpolation, and an unidentified wall entry never prices.
+//   A width outside every applicable quote is refused (no optimistic
+//   link-only ranking for a deliberate width choice; cf. the loan's refusal
+//   past the widest measured pass). A prompt-forced tail below the
+//   intervals, or no curve at all, leaves whole_ms and prefill_ms
 //   disengaged: the candidate carries only its known link-only subtotal
 //   (partial_link_ms) with coverage unknown, trailing the fully priced
 //   ordering, never interleaved with it.
-// - Overlap credit needs its own evidence on the entry
-//   (Quote::overlap_evidenced): a compute quote alone prices serial.
-//   Wall time is never topped up: a matching wall quote is the pass's whole
-//   cost, with coverage unknown (a wall sample cannot prove the transfer hid
-//   inside compute; a lower bound can prove coverage without pricing an
-//   exact total).
+// - Overlap credit needs its own evidence on the single selected entry
+//   (Quote::overlap_evidenced with exact placement and pass position): a
+//   compute quote alone prices serial, and an unidentified overlap flag is
+//   never borrowed across entries, placements, or positions. Wall time is
+//   never topped up: a matching wall quote is the pass's whole cost, with
+//   coverage unknown (a wall sample cannot prove the transfer hid inside
+//   compute; a lower bound can prove coverage without pricing an exact
+//   total).
 // - Workspace comes only from explicit Workspace quotes. A missing row is
 //   unknown, never 0: its candidates are refused (VRAM feasibility cannot be
 //   verified). Unknown-quote refusals are reported via `refused` so shadow
@@ -87,16 +92,17 @@
 // the fallback order: a rejected point's caller takes the next candidate_id.
 // Duplicate placements collapse by candidate_id.
 //
-// Suspect measurements: within one timing kind (wall or compute) in the same
-// timing scope, a wider width slower per row than a narrower one is
-// physically inconsistent (less amortization must not cost more a row).
-// Kinds never compare against each other: a compute-only sample is a
-// different quantity than a wall sample at another width, so each quote
-// table is checked within itself. The anomaly is reported via `anomalies`
-// (carrying the kind and scope) and every priced candidate that draws its
-// cost from the suspect interval is marked (OffloadCandidate::timing_looks_wrong).
-// Marking changes no order: it flags the evidence for diagnosis, never
-// retreats from a width.
+// Wider-is-slower pairs: within one timing kind (wall or compute only,
+// never lower bounds) in the same timing scope, placement, and pass
+// position, a wider width slower per row than a narrower one is physically
+// inconsistent (less amortization must not cost more a row). Kinds, scopes,
+// placements, and positions never compare against each other: a compute-only
+// sample is a different quantity than a wall sample at another width, so
+// each quote table is checked within itself. The pair is reported via
+// `anomalies` (carrying the kind, scope, placement, and position) and every
+// priced candidate that draws its cost from the suspect interval is marked
+// (OffloadCandidate::timing_looks_wrong). Marking changes no order: it flags
+// the evidence for diagnosis, never retreats from a width.
 //
 // Production checklist (before P1 wires the load path): measured or
 // conservative quotes for every ranked row; unique candidate_id per
@@ -179,8 +185,18 @@ struct StartupMeasurements {
     // scope: a wall sample is a candidate's pass price only on a scope
     // match, and anomaly checks never compare across scopes.
     std::string scope;
-    // Explicit overlap evidence for this width and scope: the transfer was
-    // shown able to run alongside compute here.
+    // The placement identity this entry was measured for: the L/E/D/H/S
+    // prefix of a candidate_id (no /R rows suffix; rows bind via `rows`
+    // below). Empty means unidentified: never matches wall time and never
+    // grants overlap credit (unknown identity is a miss).
+    std::string candidate_id;
+    // The pass start position this entry was measured for (the pass's `at`
+    // in [reused, begin)). Nullopt means unidentified: never matches wall
+    // time and never grants overlap credit.
+    std::optional<int> pass_pos;
+    // Explicit overlap evidence for this width, placement and position: the
+    // transfer was shown able to run alongside compute here. Granted only
+    // from the single selected sample carrying it with exact identity.
     bool overlap_evidenced = false;
   };
   std::vector<Quote> quotes;
@@ -278,15 +294,19 @@ struct RejectedCandidate {
   std::string reason;
 };
 
-// One suspect measurement: within one timing kind in one timing scope, a
-// wider width timed slower per row than a narrower one. Either endpoint (or
-// the interval's interpolation between them) is unphysical; the pair is
-// flagged for diagnosis. Kinds and scopes never compare across: a
-// compute-only sample and a wall sample are different quantities. Ranking
-// never changes because of an anomaly.
+// One wider-is-slower pair: within one timing kind, one timing scope, one
+// placement and one pass position, a wider width timed slower per row than
+// a narrower one. Either endpoint (or the interval's interpolation between
+// them) is unphysical; the pair is flagged for diagnosis. Kinds, scopes,
+// placements and positions never compare across: a compute-only sample and
+// a wall sample are different quantities, as are two placements or two pass
+// positions. Lower bounds are coverage evidence only and never flag.
+// Ranking never changes because of a pair.
 struct WiderIsSlower {
   StartupMeasurements::Kind kind;  // which quote table held the inversion
   std::string scope;      // the timing scope the widths were measured in
+  std::string candidate_id;       // the placement identity compared (L/E/D/H/S; empty: unidentified)
+  std::optional<int> pass_pos;    // the pass position compared (nullopt: unidentified)
   int narrower_rows = 0;  // the narrower width of the offending pair
   int wider_rows = 0;     // the wider width, slower per row
   double narrower_ms_per_row = 0;

@@ -14,6 +14,7 @@
 // alone move the costs; all physics comes from the inputs, never hardcoded.
 #include <algorithm>
 #include <cmath>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -46,14 +47,19 @@ plan::LedgerQuote::Level level(int layers, int experts, uint64_t device_gb_x10, 
 using Kind = plan::StartupMeasurements::Kind;
 
 // One timing entry on the call's scope (or the given scope): kind, width,
-// time, and whether the transfer was shown able to run alongside compute.
+// time, whether the transfer was shown able to run alongside compute, and
+// the placement identity (L/E/D/H/S) plus pass start position it was
+// measured for. Wall time and overlap credit need exact identity: an entry
+// without them never prices wall time and never grants overlap.
 void quote(plan::StartupMeasurements& m, int rows, double ms, Kind kind, bool overlap = false,
-           const std::string& scope = "") {
+           const std::string& scope = "", const std::string& cid = "", std::optional<int> pos = std::nullopt) {
   plan::StartupMeasurements::Quote q;
   q.rows = rows;
   q.ms = ms;
   q.kind = kind;
   q.scope = scope.empty() ? m.scope : scope;
+  q.candidate_id = cid;
+  q.pass_pos = pos;
   q.overlap_evidenced = overlap;
   m.quotes.push_back(q);
 }
@@ -347,7 +353,7 @@ int main() {
       // (b) 1 ms compute + 2 ms link with compute-only + overlap evidence:
       // the pass costs the link, exposed.
       auto in = overlap_inputs();
-      quote(in.measured, 256, 1.0, Kind::compute_only, true);
+      quote(in.measured, 256, 1.0, Kind::compute_only, true, "", "L1/E0/D0/H0/S0", 0);
       const auto ranked = plan::rank_candidates(in);
       const auto* linky = find_rows(ranked, 256);
       check(linky && linky->compute_quoted && linky->prefill_ms && near(*linky->prefill_ms, 2.0, 1e-3) &&
@@ -357,7 +363,7 @@ int main() {
     {
       // (c) 10 ms compute over 2 ms link with overlap evidence: covered.
       auto in = overlap_inputs();
-      quote(in.measured, 256, 10.0, Kind::compute_only, true);
+      quote(in.measured, 256, 10.0, Kind::compute_only, true, "", "L1/E0/D0/H0/S0", 0);
       const auto ranked = plan::rank_candidates(in);
       const auto* wide = find_rows(ranked, 256);
       check(wide && wide->compute_quoted && wide->prefill_ms && near(*wide->prefill_ms, 10.0) && wide->covered,
@@ -368,7 +374,7 @@ int main() {
       // overlap evidence and the bound above the link, the candidate trails as
       // a partial with coverage known.
       auto in = overlap_inputs();
-      quote(in.measured, 256, 5.0, Kind::compute_lower_bound, true);
+      quote(in.measured, 256, 5.0, Kind::compute_lower_bound, true, "", "L1/E0/D0/H0/S0", 0);
       const auto ranked = plan::rank_candidates(in);
       const auto* bound = find_rows(ranked, 256);
       check(bound && !bound->compute_quoted && !bound->whole_ms && !bound->prefill_ms && bound->covered &&
@@ -381,7 +387,7 @@ int main() {
       check(noflag && !noflag->covered && !noflag->whole_ms,
             "lower bound without overlap evidence leaves coverage unknown and totals disengaged");
       auto short2 = overlap_inputs();
-      quote(short2.measured, 256, 1.0, Kind::compute_lower_bound, true);
+      quote(short2.measured, 256, 1.0, Kind::compute_lower_bound, true, "", "L1/E0/D0/H0/S0", 0);
       const auto* short_bound = find_rows(plan::rank_candidates(short2), 256);
       check(short_bound && !short_bound->covered && !short_bound->whole_ms,
             "lower bound below the link leaves coverage unknown and totals disengaged");
@@ -404,7 +410,7 @@ int main() {
     {
       // (d) Matching scoped wall: priced once.
       auto in = wall_inputs();
-      quote(in.measured, 256, 10.0, Kind::wall_end_to_end);
+      quote(in.measured, 256, 10.0, Kind::wall_end_to_end, false, "", "L1/E0/D0/H0/S0", 0);
       const auto ranked = plan::rank_candidates(in);
       const auto* wall = find_rows(ranked, 256);
       check(wall && wall->compute_quoted && wall->prefill_ms && near(*wall->prefill_ms, 10.0, 1e-3) &&
@@ -645,8 +651,8 @@ int main() {
     reworkspace(clean);
     quote(clean.measured, 256, 10.0, Kind::compute_only);
     quote(clean.measured, 512, 20.0, Kind::compute_only);  // equal per row: no anomaly
-    quote(clean.measured, 256, 12.0, Kind::wall_end_to_end);
-    quote(clean.measured, 512, 24.0, Kind::wall_end_to_end);  // equal per row: no anomaly either
+    quote(clean.measured, 256, 12.0, Kind::wall_end_to_end, false, "", "L1/E0/D0/H0/S0", 0);
+    quote(clean.measured, 512, 24.0, Kind::wall_end_to_end, false, "", "L1/E0/D0/H0/S0", 0);  // equal per row: no anomaly either
     std::vector<plan::WiderIsSlower> none;
     const auto tidy = plan::rank_candidates(clean, nullptr, &none);
     check(none.empty(), "a monotone curve reports no anomaly");
@@ -669,8 +675,8 @@ int main() {
     {
       // Wall inverts, compute is monotone: exactly the wall anomaly.
       auto in = mixed_inputs();
-      quote(in.measured, 256, 12.0, Kind::wall_end_to_end);
-      quote(in.measured, 512, 25.0, Kind::wall_end_to_end);  // slower a row
+      quote(in.measured, 256, 12.0, Kind::wall_end_to_end, false, "", "L1/E0/D0/H0/S0", 0);
+      quote(in.measured, 512, 25.0, Kind::wall_end_to_end, false, "", "L1/E0/D0/H0/S0", 0);  // slower a row
       quote(in.measured, 256, 10.0, Kind::compute_only);
       quote(in.measured, 512, 20.0, Kind::compute_only);
       std::vector<plan::WiderIsSlower> anomalies;
@@ -681,8 +687,8 @@ int main() {
     {
       // Compute inverts, wall is monotone: exactly the compute anomaly.
       auto in = mixed_inputs();
-      quote(in.measured, 256, 12.0, Kind::wall_end_to_end);
-      quote(in.measured, 512, 24.0, Kind::wall_end_to_end);
+      quote(in.measured, 256, 12.0, Kind::wall_end_to_end, false, "", "L1/E0/D0/H0/S0", 0);
+      quote(in.measured, 512, 24.0, Kind::wall_end_to_end, false, "", "L1/E0/D0/H0/S0", 0);
       quote(in.measured, 256, 10.0, Kind::compute_only);
       quote(in.measured, 512, 21.0, Kind::compute_only);  // slower a row
       std::vector<plan::WiderIsSlower> anomalies;
@@ -694,7 +700,7 @@ int main() {
       // One point a kind: no adjacency within either kind, no anomaly.
       auto in = mixed_inputs();
       quote(in.measured, 256, 10.0, Kind::compute_only);
-      quote(in.measured, 512, 21.0, Kind::wall_end_to_end);
+      quote(in.measured, 512, 21.0, Kind::wall_end_to_end, false, "", "L1/E0/D0/H0/S0", 0);
       std::vector<plan::WiderIsSlower> anomalies;
       plan::rank_candidates(in, nullptr, &anomalies);
       check(anomalies.empty(), "a narrow compute quote beside a wider wall quote never pairs across kinds");
@@ -816,6 +822,120 @@ int main() {
     const auto moved = plan::rank_candidates(away);
     check(moved.size() == 1 && near(moved[0].switch_ms, 800000000.0 / 16e6, 1e-9),
           "leaving the current prices its quoted pages in switch_ms");
+  }
+
+  {  // Wall binds to placement and position: two splits share the scope,
+    // only E8 carries a matching wall quote; E0 must not inherit it.
+    auto in = base_inputs();
+    in.ledger.levels = {level(1, 8, 108, 0), level(1, 0, 100, 8)};
+    in.workload.decode_tokens = 0;  // prefill only, so the arithmetic is exact
+    quote(in.measured, 1024, 60.0, Kind::compute_only);
+    quote(in.measured, 1024, 50.0, Kind::wall_end_to_end, false, "", "L1/E8/D0/H0/S0", 0);
+    const auto ranked = plan::rank_candidates(in);
+    const auto* e8 = find_experts(ranked, 8);
+    const auto* e0 = find_experts(ranked, 0);
+    check(e8 && e8->compute_quoted && e8->prefill_ms && near(*e8->prefill_ms, 50.0),
+          "the split with the matching wall quote prices it once");
+    check(e0 && e0->compute_quoted && e0->prefill_ms && near(*e0->prefill_ms, 62.0, 1e-3),
+          "the split without a wall quote prices compute plus link, never the other's wall");
+    if (e8 && e0) check(*e8->whole_ms < *e0->whole_ms, "wall-priced E8 wins on its own quote");
+  }
+
+  {  // No wall interpolation: wall quotes at 256 and 1024 rows never price a
+    // 512-row pass, even with exact placement and position.
+    plan::CandidateInputs in = base_inputs();
+    in.shape.expert_bytes = 0;
+    in.shape.topk = 0;  // zero link: compute alone decides
+    in.ledger.levels = {level(1, 0, 100, 8)};
+    in.grid.base_rows = 256;
+    in.grid.max_rows = 1024;
+    in.workload.prompt_rows = 512;
+    in.workload.decode_tokens = 0;
+    reworkspace(in);
+    quote(in.measured, 256, 1000.0, Kind::wall_end_to_end, false, "", "L1/E0/D0/H0/S0", 0);
+    quote(in.measured, 1024, 4000.0, Kind::wall_end_to_end, false, "", "L1/E0/D0/H0/S0", 0);
+    quote(in.measured, 256, 10.0, Kind::compute_only);
+    quote(in.measured, 1024, 40.0, Kind::compute_only);
+    const auto ranked = plan::rank_candidates(in);
+    const auto* half = find_rows(ranked, 512);
+    check(half && half->compute_quoted && half->prefill_ms && near(*half->prefill_ms, 20.0),
+          "an unmeasured width interpolates compute but never wall (20 ms, not 2000 ms)");
+  }
+
+  {  // Pass position binds: a wall quote for pass_pos 0 never prices the
+    // pass at reused 8192, and overlap evidence elsewhere grants nothing.
+    auto in = base_inputs();
+    in.ledger.levels = {level(1, 0, 100, 8)};
+    in.grid.base_rows = 256;
+    in.grid.max_rows = 256;
+    in.ledger.workspace.clear();
+    in.workload.prompt_start = 8192;
+    in.workload.prompt_rows = 256;
+    in.workload.decode_tokens = 0;
+    for (int r : plan::candidate_row_grid(in)) in.ledger.workspace.push_back({r, 0});
+    quote(in.measured, 256, 10.0, Kind::wall_end_to_end, false, "", "L1/E0/D0/H0/S0", 0);
+    quote(in.measured, 256, 60.0, Kind::compute_only);
+    const auto ranked = plan::rank_candidates(in);
+    const auto* at = find_rows(ranked, 256);
+    check(at && at->compute_quoted && at->prefill_ms && near(*at->prefill_ms, 62.0, 1e-3),
+          "a wall quote for another pass position is a miss: compute plus link prices");
+  }
+
+  {  // Same-sample overlap: two entries at one width never cross-borrow the
+    // flag; the first selected entry without evidence prices serial.
+    auto in = base_inputs();
+    in.ledger.levels = {level(1, 0, 100, 8)};  // all cold: 32 MB (2 ms) a 256-row pass
+    in.grid.base_rows = 256;
+    in.grid.max_rows = 256;
+    in.ledger.workspace.clear();
+    in.workload.prompt_rows = 256;
+    in.workload.decode_tokens = 0;
+    for (int r : plan::candidate_row_grid(in)) in.ledger.workspace.push_back({r, 0});
+    quote(in.measured, 256, 10.0, Kind::compute_only, false, "", "L1/E0/D0/H0/S0", 0);
+    quote(in.measured, 256, 10.0, Kind::compute_only, true, "", "L1/E0/D0/H0/S0", 0);
+    const auto ranked = plan::rank_candidates(in);
+    const auto* serial = find_rows(ranked, 256);
+    check(serial && serial->compute_quoted && serial->prefill_ms && near(*serial->prefill_ms, 12.0, 1e-3) &&
+              !serial->covered,
+          "overlap is not borrowed from an unselected same-width entry: 10 ms compute + 2 ms link serial");
+  }
+
+  {  // Lower bounds never flag: real compute improves 50 to 40 us/row while
+    // two lower bounds rise 10 to 30 us/row: zero WiderIsSlower pairs.
+    auto in = base_inputs();
+    in.shape.expert_bytes = 0;
+    in.shape.topk = 0;  // zero link keeps the arithmetic exact
+    in.ledger.levels = {level(1, 0, 100, 8)};
+    in.grid.base_rows = 256;
+    in.grid.max_rows = 512;
+    in.workload.prompt_rows = 512;
+    in.workload.decode_tokens = 0;
+    reworkspace(in);
+    quote(in.measured, 256, 12.8, Kind::compute_only);   // 50 us/row
+    quote(in.measured, 512, 20.48, Kind::compute_only);  // 40 us/row: improving
+    quote(in.measured, 256, 2.56, Kind::compute_lower_bound);   // 10 us/row
+    quote(in.measured, 512, 15.36, Kind::compute_lower_bound);  // 30 us/row: rising, still a bound
+    std::vector<plan::WiderIsSlower> anomalies;
+    const auto ranked = plan::rank_candidates(in, nullptr, &anomalies);
+    check(anomalies.empty(), "rising lower bounds beside improving compute flag nothing");
+    for (const auto& p : ranked) check(!p.timing_looks_wrong, "no bound ever marks a candidate");
+    // And bounds still work as coverage evidence: bound-only quotes with
+    // exact identity and overlap prove coverage while leaving totals
+    // disengaged.
+    auto bare = base_inputs();
+    bare.shape.expert_bytes = 0;
+    bare.shape.topk = 0;
+    bare.ledger.levels = {level(1, 0, 100, 8)};
+    bare.grid.base_rows = 512;
+    bare.grid.max_rows = 512;
+    bare.workload.prompt_rows = 512;
+    bare.workload.decode_tokens = 0;
+    reworkspace(bare);
+    quote(bare.measured, 512, 15.36, Kind::compute_lower_bound, true, "", "L1/E0/D0/H0/S0", 0);
+    const auto bl = plan::rank_candidates(bare);
+    const auto* bound = find_rows(bl, 512);
+    check(bound && !bound->compute_quoted && !bound->whole_ms && bound->covered,
+          "an identified bound with overlap evidence proves coverage without a total");
   }
 
   return flyx::test::finish("rank_candidates_test");

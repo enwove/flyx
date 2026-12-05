@@ -139,12 +139,15 @@ nlohmann::ordered_json timing_anomaly_kind_json(plan::StartupMeasurements::Kind 
 }
 
 nlohmann::ordered_json timing_anomaly_json(const plan::WiderIsSlower& a) {
-  return nlohmann::ordered_json{{"kind", timing_anomaly_kind_json(a.kind)},
+  nlohmann::ordered_json j{{"kind", timing_anomaly_kind_json(a.kind)},
                                 {"scope", a.scope},
                                 {"narrower_rows", a.narrower_rows},
                                 {"wider_rows", a.wider_rows},
                                 {"narrower_ms_per_row", a.narrower_ms_per_row},
                                 {"wider_ms_per_row", a.wider_ms_per_row}};
+  j["candidate_id"] = a.candidate_id;
+  j["pass_pos"] = a.pass_pos ? nlohmann::ordered_json(*a.pass_pos) : nlohmann::ordered_json(nullptr);
+  return j;
 }
 
 const char* access_path(int path) {

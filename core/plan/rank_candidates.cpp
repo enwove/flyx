@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <limits>
+#include <map>
 #include <numeric>
 
 namespace flyx::plan {
@@ -24,45 +25,115 @@ bool workspace_at(const CandidateInputs& in, int rows_per_pass, uint64_t* bytes)
   return false;
 }
 
-// Quotes of one kind whose scope matches the call, sorted by rows ascending.
-// Other-scope entries are invisible here: a wall sample prices a candidate
-// only on a scope match, and anomaly checks never compare across scopes.
-std::vector<const StartupMeasurements::Quote*> matching_quotes(const StartupMeasurements& in, StartupMeasurements::Kind kind) {
-  std::vector<const StartupMeasurements::Quote*> out;
-  for (const auto& q : in.quotes)
-    if (q.kind == kind && q.scope == in.scope && q.rows > 0 && q.ms >= 0) out.push_back(&q);
-  std::sort(out.begin(), out.end(),
-            [](const StartupMeasurements::Quote* a, const StartupMeasurements::Quote* b) { return a->rows < b->rows; });
-  return out;
+// Placement identity of a level: the L/E/D/H/S prefix of a candidate_id
+// (no /R rows suffix; rows bind separately). Timing quotes carry this
+// identity plus their width and pass position; wall time and overlap need
+// all three exact, compute serial pricing accepts unidentified entries.
+std::string level_id_of(const LedgerQuote::Level& level) {
+  char buf[160];
+  std::snprintf(buf, sizeof(buf), "L%d/E%d/D%d/H%d/S%d", level.gpu_layers, level.gpu_experts_per_layer,
+                level.device_positions, level.hosted_copies, level.strata_from);
+  return buf;
 }
 
-// Whether width rows lies inside the run's quoted [min, max] rows.
-bool run_covers(const std::vector<const StartupMeasurements::Quote*>& run, int rows) {
-  return !run.empty() && rows >= run.front()->rows && rows <= run.back()->rows;
+// One selected sample: the entry's ms plus whether THAT entry grants
+// overlap. Overlap is never borrowed from a second entry and never inferred
+// across widths: it holds only where the single selected entry carries
+// overlap_evidenced with exact placement and pass position.
+struct Sample {
+  double ms = 0;
+  bool overlap = false;
+  bool found = false;
+};
+
+// Whether an entry may price serial compute for this placement and pass: an
+// entry set for another placement or position never prices here (unknown
+// identity on the entry is the legacy fallback and may price serially, but
+// never wall time and never overlap credit).
+bool serial_compatible(const StartupMeasurements::Quote& q, const std::string& scope, const std::string& level_id,
+                       int at) {
+  if (q.scope != scope || q.rows <= 0 || q.ms < 0) return false;
+  if (!q.candidate_id.empty() && q.candidate_id != level_id) return false;
+  if (q.pass_pos && *q.pass_pos != at) return false;
+  return true;
 }
 
-// The run's quoted time at rows: the exact point, else linear interpolation
-// between the bracketing points (same kind and scope throughout, mirroring
-// PassCompute::at within the quoted interval).
-double run_at(const std::vector<const StartupMeasurements::Quote*>& run, int rows) {
-  // Caller guarantees run_covers(run, rows) and a non-empty run.
-  if (run.size() == 1) return std::max(0.0, run.front()->ms);
-  size_t lo = 0;
-  while (lo + 1 < run.size() - 1 && run[lo + 1]->rows < rows) ++lo;
-  const auto& a = *run[lo];
-  const auto& b = *run[lo + 1];
-  if (rows <= a.rows) return std::max(0.0, a.ms);
-  if (rows >= b.rows) return std::max(0.0, b.ms);
-  const double slope = (b.ms - a.ms) / double(b.rows - a.rows);
-  return std::max(0.0, a.ms + slope * double(rows - a.rows));
+// Exact wall price for this placement, pass, and width: non-empty exact
+// placement match, explicit exact pass position, exact measured width. No
+// interpolation, no wildcard: an untargeted wall entry is a miss.
+Sample select_wall(const std::vector<StartupMeasurements::Quote>& quotes, const std::string& scope,
+                   const std::string& level_id, int at, int rows_per_pass) {
+  for (const auto& q : quotes) {
+    if (q.kind != StartupMeasurements::Kind::wall_end_to_end) continue;
+    if (q.scope != scope || q.rows <= 0 || q.ms < 0) continue;
+    if (q.candidate_id.empty() || q.candidate_id != level_id) continue;
+    if (!q.pass_pos || *q.pass_pos != at) continue;
+    if (q.rows != rows_per_pass) continue;
+    return {std::max(0.0, q.ms), false, true};
+  }
+  return {};
 }
 
-// Overlap evidence at an exact width within one kind run: any entry there
-// carries the flag. The flag is per entry, never inferred across widths.
-bool run_overlap(const std::vector<const StartupMeasurements::Quote*>& run, int rows) {
-  for (const auto* q : run)
-    if (q->rows == rows && q->overlap_evidenced) return true;
-  return false;
+// Compute (or bound) price for this placement, pass, and width: the exact
+// entry where one carries this placement and position, else linear
+// interpolation between bracketing entries of one compatible identity
+// group (most identified first). Overlap comes only from a single exact
+// entry unanimously carrying it with exact identity; interpolated widths
+// never claim overlap.
+Sample select_compute(const std::vector<StartupMeasurements::Quote>& quotes, StartupMeasurements::Kind kind,
+                      const std::string& scope, const std::string& level_id, int at, int rows_per_pass) {
+  std::vector<const StartupMeasurements::Quote*> exact;
+  for (const auto& q : quotes) {
+    if (q.kind != kind) continue;
+    if (!serial_compatible(q, scope, level_id, at)) continue;
+    if (q.rows == rows_per_pass) exact.push_back(&q);
+  }
+  if (!exact.empty()) {
+    // Prefer identified entries over the legacy fallback; overlap only on
+    // unanimous evidence with exact placement and position throughout.
+    const StartupMeasurements::Quote* strict = nullptr;
+    for (const auto* q : exact)
+      if (!q->candidate_id.empty() && q->candidate_id == level_id && q->pass_pos && *q->pass_pos == at) {
+        strict = q;
+        break;
+      }
+    bool overlap = false;
+    if (strict) {
+      overlap = true;
+      for (const auto* q : exact)
+        if (!(!q->candidate_id.empty() && q->candidate_id == level_id && q->pass_pos && *q->pass_pos == at &&
+               q->overlap_evidenced)) {
+          overlap = false;
+          break;
+        }
+      return {std::max(0.0, strict->ms), overlap, true};
+    }
+    return {std::max(0.0, exact.front()->ms), false, true};
+  }
+  // Interpolation groups, most identified first; endpoints must share one
+  // compatible identity group, and interpolated widths earn no overlap.
+  struct Key {
+    std::string id;
+    std::optional<int> pos;
+  };
+  const Key keys[] = {{level_id, at}, {level_id, std::nullopt}, {"", at}, {"", std::nullopt}};
+  for (const auto& key : keys) {
+    const StartupMeasurements::Quote* lo = nullptr;
+    const StartupMeasurements::Quote* hi = nullptr;
+    for (const auto& q : quotes) {
+      if (q.kind != kind) continue;
+      if (!serial_compatible(q, scope, level_id, at)) continue;
+      if (q.candidate_id != key.id) continue;
+      if (q.pass_pos != key.pos) continue;
+      if (q.rows < rows_per_pass && (!lo || q.rows > lo->rows)) lo = &q;
+      if (q.rows > rows_per_pass && (!hi || q.rows < hi->rows)) hi = &q;
+    }
+    if (lo && hi) {
+      const double slope = (hi->ms - lo->ms) / double(hi->rows - lo->rows);
+      return {std::max(0.0, lo->ms + slope * double(rows_per_pass - lo->rows)), false, true};
+    }
+  }
+  return {};
 }
 
 int qsa_start_of(const JointShape& shape, const PlanPoint& p) {
@@ -133,31 +204,56 @@ int64_t grid_step(int align, int base_rows) {
   return step;
 }
 
-// Suspect timing pairs within one kind run of one scope: a wider width
-// slower per row than a narrower one. Less amortization must not cost more a
-// row, so either endpoint (or the interval between them) is unphysical.
-// Kinds and scopes never compare across.
-std::vector<WiderIsSlower> find_timing_anomalies(const std::vector<const StartupMeasurements::Quote*>& run,
+// Wider-is-slower pairs within one kind, scope, placement, and pass
+// position: a wider width slower per row than a narrower one. Less
+// amortization must not cost more a row, so either endpoint (or the
+// interval between them) is unphysical. Kinds, scopes, placements, and
+// positions never compare across. Lower bounds are coverage evidence only
+// and are never checked here.
+std::vector<WiderIsSlower> find_timing_anomalies(const std::vector<StartupMeasurements::Quote>& quotes,
                                                  StartupMeasurements::Kind kind, const std::string& scope) {
+  struct Key {
+    std::string id;
+    std::optional<int> pos;
+    bool operator<(const Key& o) const {
+      if (id != o.id) return id < o.id;
+      return pos < o.pos;
+    }
+  };
+  std::map<Key, std::vector<const StartupMeasurements::Quote*>> groups;
+  for (const auto& q : quotes) {
+    if (q.kind != kind || q.scope != scope || q.rows <= 0 || q.ms < 0) continue;
+    groups[{q.candidate_id, q.pass_pos}].push_back(&q);
+  }
   std::vector<WiderIsSlower> out;
-  for (size_t i = 1; i < run.size(); ++i) {
-    const auto& narrow = *run[i - 1];
-    const auto& wide = *run[i];
-    if (narrow.rows <= 0 || wide.rows <= narrow.rows) continue;
-    const double narrow_per_row = narrow.ms / double(narrow.rows);
-    const double wide_per_row = wide.ms / double(wide.rows);
-    if (wide_per_row > narrow_per_row)
-      out.push_back({kind, scope, narrow.rows, wide.rows, narrow_per_row, wide_per_row});
+  for (auto& [key, run] : groups) {
+    std::sort(run.begin(), run.end(),
+              [](const StartupMeasurements::Quote* a, const StartupMeasurements::Quote* b) { return a->rows < b->rows; });
+    for (size_t i = 1; i < run.size(); ++i) {
+      const auto& narrow = *run[i - 1];
+      const auto& wide = *run[i];
+      if (narrow.rows <= 0 || wide.rows <= narrow.rows) continue;
+      const double narrow_per_row = narrow.ms / double(narrow.rows);
+      const double wide_per_row = wide.ms / double(wide.rows);
+      if (wide_per_row > narrow_per_row)
+        out.push_back({kind, scope, key.id, key.pos, narrow.rows, wide.rows, narrow_per_row, wide_per_row});
+    }
   }
   return out;
 }
 
 // Whether a priced pass of `tail` rows draws its cost from a suspect
-// interval of the same timing kind: the quoted (or interpolated) time there
-// is unphysical, so the candidate is marked. Marking never changes the order.
-bool uses_timing_looks_wrong(int tail, const std::vector<WiderIsSlower>& anomalies, StartupMeasurements::Kind kind) {
-  for (const auto& a : anomalies)
-    if (a.kind == kind && tail >= a.narrower_rows && tail <= a.wider_rows) return true;
+// interval of the same timing kind, placement, and pass position: the
+// quoted (or interpolated) time there is unphysical, so the candidate is
+// marked. Marking never changes the order.
+bool uses_timing_looks_wrong(int tail, const std::vector<WiderIsSlower>& anomalies, StartupMeasurements::Kind kind,
+                             const std::string& level_id, int at) {
+  for (const auto& a : anomalies) {
+    if (a.kind != kind) continue;
+    if (!a.candidate_id.empty() && a.candidate_id != level_id) continue;
+    if (a.pass_pos && *a.pass_pos != at) continue;
+    if (tail >= a.narrower_rows && tail <= a.wider_rows) return true;
+  }
   return false;
 }
 
@@ -255,20 +351,22 @@ std::vector<OffloadCandidate> rank_candidates(const CandidateInputs& in, std::ve
     }
   }
 
-  // Suspect measurements are reported even where nothing ranks; they never
-  // change the order. Each kind run in the call's scope is checked within
-  // itself: kinds and scopes never compare across.
+  // Wider-is-slower pairs are reported even where nothing ranks; they never
+  // change the order. Wall and compute quotes are checked within their own
+  // kind, scope, placement, and pass position; lower bounds are coverage
+  // evidence only and never flag.
   using Kind = StartupMeasurements::Kind;
-  const std::vector<const StartupMeasurements::Quote*> wall_run = matching_quotes(in.measured, Kind::wall_end_to_end);
-  const std::vector<const StartupMeasurements::Quote*> compute_run = matching_quotes(in.measured, Kind::compute_only);
-  const std::vector<const StartupMeasurements::Quote*> bound_run = matching_quotes(in.measured, Kind::compute_lower_bound);
   std::vector<WiderIsSlower> suspect =
-      find_timing_anomalies(wall_run, Kind::wall_end_to_end, in.measured.scope);
-  for (const auto& a : find_timing_anomalies(compute_run, Kind::compute_only, in.measured.scope))
-    suspect.push_back(a);
-  for (const auto& a : find_timing_anomalies(bound_run, Kind::compute_lower_bound, in.measured.scope))
+      find_timing_anomalies(in.measured.quotes, Kind::wall_end_to_end, in.measured.scope);
+  for (const auto& a : find_timing_anomalies(in.measured.quotes, Kind::compute_only, in.measured.scope))
     suspect.push_back(a);
   if (anomalies) *anomalies = suspect;
+  auto any_scoped_quotes = [&] {
+    for (const auto& q : in.measured.quotes)
+      if (q.scope == in.measured.scope && q.rows > 0 && q.ms >= 0) return true;
+    return false;
+  };
+  const bool any_quotes = any_scoped_quotes();
 
   const double rate = in.measured.link.bytes_per_ms;
   const std::vector<int> grid = candidate_row_grid(in);
@@ -288,6 +386,7 @@ std::vector<OffloadCandidate> rank_candidates(const CandidateInputs& in, std::ve
   std::vector<OffloadCandidate> priced, partial;
   for (const LedgerQuote::Level& level : in.ledger.levels) {
     if (level.gpu_experts_per_layer < 0 || level.gpu_layers < 0) continue;
+    const std::string level_id = level_id_of(level);
     const double qsa_prior = qsa_prior_row_bytes(in.shape, level.device_positions, ctx);
     // Host feasibility is rows-independent: check once per level. A missing
     // budget refused above; a measured 0 fits only zero host need.
@@ -304,15 +403,30 @@ std::vector<OffloadCandidate> rank_candidates(const CandidateInputs& in, std::ve
       if (need > in.ledger.free_vram) continue;
       const PlanPoint p = plan_of(in, level, rows_per_pass, qsa_prior);
       if (!decode_bound_holds(in.shape, p, in, rate, tokens_per_round, decode_rows)) continue;
-      // Full passes outside every matching-scope quoted interval are
-      // refused: no extrapolation for a deliberate width choice. With no
-      // matching quotes at all the width is unquoted, not refused: it
-      // trails as a link-only partial (see below).
-      const bool in_wall = run_covers(wall_run, rows_per_pass);
-      const bool in_compute = run_covers(compute_run, rows_per_pass);
-      const bool in_bound = run_covers(bound_run, rows_per_pass);
-      const bool any_quotes = !wall_run.empty() || !compute_run.empty() || !bound_run.empty();
-      if (any_quotes && !in_wall && !in_compute && !in_bound) {
+      // The pass starts this width takes. A width prices no pass anywhere
+      // without a quote matching that pass's placement, position, and width
+      // (wall), or a compatible compute/bound quote: no extrapolation for a
+      // deliberate width choice. With no matching quotes at all the width is
+      // unquoted, not refused: it trails as a link-only partial (see below).
+      std::vector<int> starts;
+      for (int at = reused; at < begin;) {
+        starts.push_back(at);
+        at += std::min(rows_per_pass, begin - at);
+      }
+      if (starts.empty()) starts.push_back(reused);
+      bool width_quoted = false;
+      for (int st : starts) {
+        if (select_wall(in.measured.quotes, in.measured.scope, level_id, st, rows_per_pass).found ||
+            select_compute(in.measured.quotes, Kind::compute_only, in.measured.scope, level_id, st, rows_per_pass)
+                .found ||
+            select_compute(in.measured.quotes, Kind::compute_lower_bound, in.measured.scope, level_id, st,
+                           rows_per_pass)
+                .found) {
+          width_quoted = true;
+          break;
+        }
+      }
+      if (any_quotes && !width_quoted) {
         refuse(id, "no wall, compute, or bound quote for " + std::to_string(rows_per_pass) + " rows");
         continue;
       }
@@ -331,41 +445,48 @@ std::vector<OffloadCandidate> rank_candidates(const CandidateInputs& in, std::ve
         const double pass_link_ms = pass_link / rate;
         partial_link_ms += pass_link_ms;
         link_bytes += pass_link;
-        const bool tail_in_wall = run_covers(wall_run, tail);
-        const bool tail_in_compute = run_covers(compute_run, tail);
-        const bool tail_in_bound = run_covers(bound_run, tail);
-        if (tail_in_wall) {
-          // A matching scoped wall quote is the pass's whole cost, priced
-          // once: the wall sample already holds whatever the transfer cost.
-          // It proves nothing about coverage, so coverage stays unknown.
-          priced_prefill_ms += run_at(wall_run, tail);
+        const Sample wall =
+            select_wall(in.measured.quotes, in.measured.scope, level_id, at, tail);
+        if (wall.found) {
+          // An exact wall match (placement, position, width) is the pass's
+          // whole cost, priced once: the wall sample already holds whatever
+          // the transfer cost. It proves nothing about coverage, so coverage
+          // stays unknown.
+          priced_prefill_ms += wall.ms;
           covered = false;
-          if (uses_timing_looks_wrong(tail, suspect, Kind::wall_end_to_end)) timing_looks_wrong = true;
-        } else if (tail_in_compute) {
-          const double pass_compute = run_at(compute_run, tail);
-          if (run_overlap(compute_run, tail)) {
-            // Evidenced overlap: the transfer can run alongside compute.
-            priced_prefill_ms += std::max(pass_compute, pass_link_ms);
-            if (pass_link > pass_compute * rate + 1e-6) covered = false;
-          } else {
-            // Unproven overlap: compute plus the candidate's transfer, serial.
-            priced_prefill_ms += pass_compute + pass_link_ms;
-            covered = false;
-          }
-          if (uses_timing_looks_wrong(tail, suspect, Kind::compute_only)) timing_looks_wrong = true;
-        } else if (tail_in_bound) {
-          // A lower bound proves no exact total: the pass prices nothing,
-          // but coverage is known where overlap is evidenced and the bound
-          // covers the link. The candidate still trails as a partial.
-          if (!(run_overlap(bound_run, tail) && pass_link <= run_at(bound_run, tail) * rate + 1e-6))
-            covered = false;
-          compute_quoted = false;
-          if (uses_timing_looks_wrong(tail, suspect, Kind::compute_lower_bound)) timing_looks_wrong = true;
+          if (uses_timing_looks_wrong(tail, suspect, Kind::wall_end_to_end, level_id, at)) timing_looks_wrong = true;
         } else {
-          // Unmeasured tail (or no curve at all): the link subtotal stays
-          // known, but no compute term enters the total: coverage unknown.
-          compute_quoted = false;
-          covered = false;
+          const Sample compute = select_compute(in.measured.quotes, Kind::compute_only, in.measured.scope, level_id,
+                                                at, tail);
+          if (compute.found) {
+            if (compute.overlap) {
+              // Evidenced overlap on this exact sample: the transfer can run
+              // alongside compute.
+              priced_prefill_ms += std::max(compute.ms, pass_link_ms);
+              if (pass_link > compute.ms * rate + 1e-6) covered = false;
+            } else {
+              // Unproven overlap: compute plus the candidate's transfer, serial.
+              priced_prefill_ms += compute.ms + pass_link_ms;
+              covered = false;
+            }
+            if (uses_timing_looks_wrong(tail, suspect, Kind::compute_only, level_id, at)) timing_looks_wrong = true;
+          } else {
+            const Sample bound = select_compute(in.measured.quotes, Kind::compute_lower_bound, in.measured.scope,
+                                                level_id, at, tail);
+            if (bound.found) {
+              // A lower bound proves no exact total: the pass prices nothing,
+              // but coverage is known where the single selected entry carries
+              // overlap evidence and the bound covers the link. The candidate
+              // still trails as a partial. Bounds never mark timing.
+              if (!(bound.overlap && pass_link <= bound.ms * rate + 1e-6)) covered = false;
+              compute_quoted = false;
+            } else {
+              // Unmeasured tail (or no curve at all): the link subtotal stays
+              // known, but no compute term enters the total: coverage unknown.
+              compute_quoted = false;
+              covered = false;
+            }
+          }
         }
         at += tail;
       }

@@ -39,6 +39,8 @@ int main() {
     plan::WiderIsSlower a;
     a.kind = plan::StartupMeasurements::Kind::compute_only;
     a.scope = "prefill_pass_compute";
+    a.candidate_id = "L1/E0/D0/H0/S0";
+    a.pass_pos = 0;
     a.narrower_rows = 256;
     a.wider_rows = 512;
     a.narrower_ms_per_row = 10.0 / 256;
@@ -53,8 +55,9 @@ int main() {
                 j.find("no wall, compute, or bound quote") != std::string::npos,
             "populated rejected_candidates is emitted with its reason");
       check(j.find("\"wider_is_slower\"") != std::string::npos &&
-                j.find("\"compute_only\"") != std::string::npos,
-            "populated wider_is_slower is emitted with its kind");
+                j.find("\"compute_only\"") != std::string::npos &&
+                j.find("L1/E0/D0/H0/S0") != std::string::npos,
+            "populated wider_is_slower is emitted with its kind and placement");
     }
   }
 
