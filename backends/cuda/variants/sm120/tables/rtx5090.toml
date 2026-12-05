@@ -77,18 +77,50 @@ blocks_round_wide = 32
 # global layer 0 to 12%, with either cache.  A table's own values as well.
 rel_round_wide_waves = 3
 rel_round_wide_least = 5
-# A round's relative-position attention on a layer without a sliding window (Inkling-2-Mini's head shape, a cache of
-# a slot a position): a row takes its key tiles of 32 keys that lie wholly beyond the bias extent on binary16 tensor
-# cores where they number 128 or more (kernels/inkling2.cu: k_rel_round_far; option attn_round_far).  The one key
-# of a table that changes output bits: such a row has other bits than the float32 kernel gives it.  So it is this
-# GPU's alone, as the RTX PRO 6000 Blackwell Server Edition's is that GPU's: no table inherits it, and an sm_120
-# GPU that runs this table as its architecture's takes none and keeps the float32 kernel alone.
+# A round's relative-position attention on a layer without a sliding window (Inkling-2-Mini's head shape, a cache of a
+# slot a position): a row takes its key tiles of 32 keys that lie wholly beyond the bias extent on binary16 tensor
+# cores where they number 128 or more (kernels/inkling2.cu: k_rel_round_far; option attn_round_far).  The one key of a
+# table that changes output bits: such a row has other bits than the float32 kernel gives it.  So it is this GPU's
+# alone, as the RTX PRO 6000 Blackwell Server Edition's is that GPU's: no table inherits it, and an sm_120 GPU that
+# runs this table as its architecture's takes none and keeps the float32 kernel alone.  128 is the count the kernel's
+# accuracy was held with (docs/design/numerics.md: on the RTX PRO 6000 Blackwell, over binary16 caches and over FP8
+# caches, this GPU's by default; the kernel's sums are in one order whatever the GPU). `cuda_bench relround CTX 0 200
+# L1C0F0,L1C0F1 global all` (a round of 1, 2, 4, 8 and 16 rows whose first row has (CTX - 1023) / 32 far tiles: the
+# float32 kernel alone against every far tile on tensor cores), 2026-12-05, RTX 5090 32 GB, driver 595.112.07, 575 W,
+# the median of three runs (their ratios 1.5 points apart at most), us a global visit, alone -> with the far tiles.
+# FP8 caches (this GPU's): two rows level at 128 tiles (20.46 -> 20.49), 9% faster at 160, 16 to 23% from 192 tiles to
+# 250K keys (651.99 -> 500.56); four rows gain from 48 tiles (31.74 -> 24.56 at 128, 1,368.5 -> 513.7 at 250K), eight
+# from 16, sixteen from 4 (117.18 -> 48.54 at 128, 4,854.1 -> 554.2 at 250K).  One row does not gain on this GPU:
+# 14.75 -> 17.96 at 128 tiles and 18.27 -> 19.47 at 160, 4 to 10% faster from 192 to 768 tiles (22.71 -> 20.48, 58.55
+# -> 56.33), level to 2,048, and 5 to 7% slower at 132K and 250K keys (251.56 -> 268.75, 474.38 -> 499.12).  Binary16
+# caches (`--kv 16`): one row 8% faster at 96 and 128 tiles (22.56 -> 20.80) and 0.5 to 5% slower from 160 tiles on
+# (620.3 -> 623.4 at 250K keys); two rows 3 to 17% faster from 32 tiles, four 24 to 47% from 128, sixteen 58 to 85%.
+# A row's count cannot go by its round's rows (the row would have other bits drafted than plain), so the count is the
+# one the rounds of two rows and more gain from.
 attn_round_far = 128
-# Its prompt passes (more than 16 rows) take those tiles on a kernel of their own, which carries no bias and hands
-# its softmax state to the pass's other kernel (k_rel_flash_prefill_far; option attn_far_tiles), where the pass's
-# rows times the keys its last row has beyond the bias extent number 2^20 or more (rel_far_pass; option
-# attn_far_pairs): from there the second launch pays on this GPU.  The same bits whatever the count.  A table's own
-# count as well: a GPU without one keeps every pass on one kernel.
+# Its prompt passes (more than 16 rows) take those tiles on a kernel of their own, which carries no bias and hands its
+# softmax state to the pass's other kernel (k_rel_flash_prefill_far; option attn_far_tiles), where the pass's rows
+# times the keys its last row has beyond the bias extent number 2^20 or more (rel_far_pass; option attn_far_pairs).
+# The same bits whatever the count.  A table's own count as well: a GPU without one keeps every pass on one kernel.
+# The count is the one this GPU's prefill is fastest with end to end, held against 2^27: `flyx bench MODEL --no-spec
+# --ctx max -n 128` on Inkling-2-Mini-NVFP4 (ggml-org's GGUF), FP8 caches, the build with 2^20 and the build with 2^27
+# taking turns, two pairs, the same answers in every run, 2026-12-05, RTX 5090 32 GB, driver 595.112.07: prompt
+# processing of four documents of 3.6K to 5.1K tokens 932.1 against 940.4 ms, of 28K to 47K tokens 9,239.8 against
+# 9,520.0 ms, of 113K to 167K tokens 53,687.9 against 53,926.3 ms; with the DSpark drafter loaded 999.5 against
+# 1,002.8, 9,784.6 against 10,173.1 and 56,112.2 against 57,314.2 ms.  The kernels alone, `cuda_bench relflash ROWS
+# POSITION` (a pass of ROWS rows whose last row has POSITION + ROWS - 1024 far keys; passes of 32 to 4,096 rows, 64 to
+# 131,072 far keys), the same day and card, the median of three runs, ms a global visit on one kernel -> with the far
+# kernel beside it, behind this table's block (a head a block), FP8 caches: 1,024 rows at 1,024 / 2,048 / 4,096 /
+# 32,768 / 131,072 far keys 0.272 -> 0.286 / 0.392 -> 0.362 / 0.632 -> 0.516 / 3.953 -> 2.661 / 15.317 -> 10.007;
+# 2,048 rows at 2,048 / 4,096 / 65,536 far keys 0.529 -> 0.532 / 0.901 -> 0.841 / 12.003 -> 10.052; 4,096 rows at
+# 4,096 / 32,768 / 131,072 far keys 1.346 -> 1.249 / 11.276 -> 9.852 / 45.805 -> 39.805.  On this GPU the gain goes by
+# the pass's rows, not by the product: a pass of 512 rows is 3 to 9% slower with the far kernel at every depth (9.411
+# -> 9.871 at 131,072 far keys) and one of 32 to 256 rows 6 to 39% (64 rows at 32,768 far keys 1.837 -> 2.523), as a
+# head's block walks a short pass's keys faster than the far kernel's block of three heads; binary16 caches the same
+# picture (1,024 rows at 4,096 far keys 0.604 -> 0.504; 256 rows at 131,072 8.043 -> 9.381).  So with 2^20 a short
+# pass deep in a context (a turn of some hundred tokens after a long one) pays those percent of its global visits, and
+# 2^27, the smallest power of two from which no measured pass loses, gives up the passes of 1,024 rows and more below
+# it, which a document's prefill is made of: the numbers above.
 attn_far_pairs = 1048576
 
 # Inkling-2-Mini's relative-position attention in prompt passes (24 query heads over 8 KV heads, head dim 128): a head

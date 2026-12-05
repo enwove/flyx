@@ -7423,7 +7423,8 @@ void tuning_attn_far() {
           "pass from 2^20 rows times far keys");
   require(rtx5090.kernels.tuning == gemm_tuning_named("rtx5090") && rtx5090.kernels.tuning_arch == 0 &&
               rtx5090.kernels.attn_round_far == 128 && rtx5090.kernels.attn_far_pairs == 1 << 20,
-          "the RTX 5090 takes its table's far tiles");
+          "the RTX 5090 takes its table's far tiles: a round's row from 128, a prompt pass from its own 2^20 rows "
+          "times far keys");
   // No other table names a count (a new one comes with its GPU's measurement and, for attn_round_far, its accuracy),
   // and a table run by a GPU it does not name gives none.
   const std::string names = gemm_tuning_names();
