@@ -1666,6 +1666,196 @@ void refused_page_moves() {
   require(calls >= 8, "first two page-move calls refused and a later request boundary exchanged pages");
 }
 
+// A batch whose rounds run one after the other (launch_batch's serial path: routed experts) is one launch to the
+// hybrid experts' CPU workers, after every round is valid, as a launch() round is (HybridPool::launches); a batch
+// refused wakes none.  The workers' part changes no value: two sessions' tokens, batched or each alone, are those of
+// the model without the hybrid.
+void serial_batch_wakes() {
+  if (!vmm_supported() || !expert_pages_supported()) {
+    std::printf("  skip serial_batch_wakes: the driver maps no expert pages\n");
+    return;
+  }
+  constexpr int H = 256, I = 512, E = 32, V = 64, kRounds = 8;
+  auto make_bf16 = [](size_t n, uint32_t seed) {
+    std::vector<uint16_t> v(n);
+    uint32_t s = seed;
+    for (size_t i = 0; i < n; ++i) {
+      s = s * 1664525u + 1013904223u;
+      const float x = (float(int32_t(s >> 8) & 0xFFFF) / 32768.f - 1.f) * 0.25f;
+      uint32_t bits = 0;
+      std::memcpy(&bits, &x, sizeof(bits));
+      v[i] = uint16_t(bits >> 16);
+    }
+    return v;
+  };
+  // IQ2_XXS gate|up, the CPU's type (66 bytes a block of 256: the scale 2^-9 in binary16, then random grid indices,
+  // signs and block scales): 2,162,688 bytes, more than a VMM granule.
+  std::vector<uint8_t> gu_bytes(size_t(E) * 2 * I * (H / 256) * 66);
+  uint32_t seed = 606u;
+  for (size_t b = 0; b < gu_bytes.size(); b += 66) {
+    gu_bytes[b] = 0x00, gu_bytes[b + 1] = 0x18;
+    for (size_t k = 2; k < 66; ++k) gu_bytes[b + k] = uint8_t((seed = seed * 1664525u + 1013904223u) >> 24);
+  }
+  const auto embed_w = make_bf16(size_t(V) * H, 101u);
+  const std::vector<float> norm_w(H, 1.f);
+  const auto router_w = make_bf16(size_t(E) * H, 202u);
+  const auto down_w = make_bf16(size_t(E) * H * I, 404u);
+  const auto head_w = make_bf16(size_t(V) * H, 505u);
+  // Weights 0..5: the embedding, the MoE block's norm, router, gate|up and down, the head.
+  std::vector<flyx_tensor_view> views;
+  auto view = [&](const char* name, int dtype, std::vector<int64_t> shape, const void* data, size_t bytes) {
+    flyx_tensor_view v{};
+    v.name = name;
+    v.dtype = dtype;
+    v.ndim = int32_t(shape.size());
+    for (size_t k = 0; k < shape.size(); ++k) v.shape[k] = shape[k];
+    v.data = data;
+    v.nbytes = bytes;
+    views.push_back(v);
+  };
+  view("embed", FLYX_DT_BF16, {V, H}, embed_w.data(), embed_w.size() * 2);
+  view("norm", FLYX_DT_F32, {H}, norm_w.data(), norm_w.size() * 4);
+  view("router", FLYX_DT_BF16, {E, H}, router_w.data(), router_w.size() * 2);
+  view("gate_up", FLYX_DT_GGML_IQ2_XXS, {E, 2 * I, H}, gu_bytes.data(), gu_bytes.size());
+  view("down", FLYX_DT_BF16, {E, H, I}, down_w.data(), down_w.size() * 2);
+  view("head", FLYX_DT_BF16, {V, H}, head_w.data(), head_w.size() * 2);
+  std::vector<flyx_weight> weights(views.size());
+  for (size_t i = 0; i < views.size(); ++i) weights[i].t = &views[i];
+  weights[3].activations = FLYX_ACT_Q8;
+
+  flyx_block blocks[3]{};
+  blocks[0].kind = FLYX_BLOCK_EMBED;
+  blocks[0].embed = {H, V, 0, 0, {-1, 0, 0.0, 1e-6}};
+  blocks[1].kind = FLYX_BLOCK_MOE;
+  auto& mb = blocks[1].moe;
+  mb.hidden = H;
+  mb.inter = I;
+  mb.n_experts = E;
+  mb.top_k = 2;
+  mb.gating = 1;
+  mb.norm_weights = 1;
+  mb.route_scale = 1.f;
+  mb.norm_eps = 1e-20f;
+  mb.norm = {1, 0, 0.0, 1e-6};
+  mb.router = 2;
+  mb.router_bias = -1;
+  mb.gate_up = 3;
+  mb.down = 4;
+  mb.post_conv = mb.res_query = mb.sconv = -1;
+  mb.loop_ctrl_down = mb.loop_ctrl_gain = mb.loop_ctrl_forget = -1;
+  blocks[2].kind = FLYX_BLOCK_HEAD;
+  blocks[2].head = {H, V, {1, 0, 0.0, 1e-6}, 5, V, 0.f, 0};
+
+  flyx_model_desc d{};
+  d.hidden = H;
+  d.vocab = V;
+  d.weights = weights.data();
+  d.n_weights = int32_t(weights.size());
+  d.blocks = blocks;
+  d.n_blocks = 3;
+
+  const flyx_node pf_nodes[] = {{FLYX_NODE_RUN, 0, 0, 0}, {FLYX_NODE_RUN, 1, 0, 0}, {FLYX_NODE_RUN, 2, 1, 0}};
+  const flyx_program pf_prog{FLYX_PHASE_PREFILL, 0, 32, 3, pf_nodes, 0, nullptr, 0};
+  const flyx_node rd_nodes[] = {{FLYX_NODE_RUN, 0, 0, 0}, {FLYX_NODE_RUN, 1, 0, 0}, {FLYX_NODE_RUN, 2, 0, 0},
+                                {FLYX_NODE_ACCEPT, -1, 0, 0}, {FLYX_NODE_COMMIT, -1, 0, 0}};
+  const flyx_program rd_prog{FLYX_PHASE_ROUND, 0, 1, 5, rd_nodes, 0, nullptr, 0};
+  std::vector<int32_t> prompts[2] = {std::vector<int32_t>(16), std::vector<int32_t>(16)};
+  for (int i = 0; i < 16; ++i) {
+    prompts[0][size_t(i)] = (i * 5 + 3) % V;
+    prompts[1][size_t(i)] = (i * 11 + 7) % V;
+  }
+
+  const flyx_backend_api* api = flyx_backend_get_api();
+  struct Run {
+    std::vector<int32_t> tokens[2];
+    bool hybrid = false;    // the model has the hybrid's workers
+    bool once = true;       // every launch() and launch_batch one launch
+    bool refused = false;   // a batch refused woke none
+    uint32_t handed = 0;    // the rounds' visits that handed the CPU host experts
+  };
+  // The two prompts' next kRounds tokens, every round of the two launched together (launch_batch) or each alone.
+  auto run = [&](const std::string& options, bool batched) {
+    Run out;
+    flyx_open_options opts{};
+    opts.options = options.c_str();
+    // Every expert on host pages: a mapped layer's planes take the device pages of whole resident slots of its widest
+    // plane (down's, 256 KiB an expert), so with 8 or more resident gate|up's first page, 31 experts' of a granule of
+    // 2 MiB, is the device's and no expert's gate|up lies on host pages alone (ExpertAddressSpace::cpu_readable).
+    opts.gpu_experts_plus_one = flyx_encode_cap(0);
+    flyx_bmodel* m = nullptr;
+    require(api->open(&d, &opts, &m) == 0 && m != nullptr, ("open the tiny MoE model: " + options).c_str());
+    flyx_plan *pf = nullptr, *rd = nullptr;
+    flyx_seq* seqs[2] = {nullptr, nullptr};
+    auto cleanup = [&]() {
+      for (flyx_seq* s : seqs)
+        if (s) api->seq_free(s);
+      if (rd) api->plan_free(rd);
+      if (pf) api->plan_free(pf);
+      if (m) api->close(m);
+    };
+    try {
+      require(api->lower(m, &pf_prog, &pf) == 0 && api->lower(m, &rd_prog, &rd) == 0, "lower prefill and round plans");
+      for (flyx_seq*& s : seqs) require(api->seq_new(m, 64, &s) == 0 && s != nullptr, "allocate a sequence");
+      const HybridPool* pool = m->offload ? m->offload->hybrid() : nullptr;
+      out.hybrid = pool != nullptr;
+      auto wakes = [&] { return pool ? pool->launches() : 0; };
+      flyx_gen_params gen{};
+      gen.top_p = 1.f;
+      gen.limit = 64;
+      flyx_round_result r{};
+      for (int k = 0; k < 2; ++k) {
+        require(api->prefill(pf, seqs[k], prompts[k].data(), int32_t(prompts[k].size()), &gen) == 0, "prefill");
+        require(api->read(seqs[k], &r) == 0 && r.n_tokens == 1, "read the prefill's token");
+        out.tokens[k].push_back(r.tokens[0]);
+      }
+      flyx_plan* const plans[] = {rd, rd};
+      const flyx_gen_params* const gens[] = {&gen, &gen};
+      for (int round = 0; round < kRounds; ++round) {
+        const uint64_t before = wakes();
+        if (batched) {
+          require(api->launch_batch(plans, seqs, gens, 2) == 0, "launch a batch of two rounds");
+        } else {
+          for (flyx_seq* s : seqs) require(api->launch(rd, s, &gen) == 0, "launch a round");
+        }
+        if (pool) out.once = out.once && wakes() == before + (batched ? 1 : 2);
+        for (int k = 0; k < 2; ++k) {
+          require(api->read(seqs[k], &r) == 0 && r.n_tokens == 1, "read a round's token");
+          out.tokens[k].push_back(r.tokens[0]);
+        }
+      }
+      flyx_seq* const twice[] = {seqs[0], seqs[0]};  // a sequence twice: refused before any round is submitted
+      const uint64_t before = wakes();
+      out.refused = api->launch_batch(plans, twice, gens, 2) != 0 && wakes() == before;
+      for (flyx_seq* s : seqs) {
+        HybridVisit v{};
+        if (s->own.hybrid_visit) CK(cudaMemcpy(&v, s->own.hybrid_visit, sizeof(v), cudaMemcpyDeviceToHost));
+        out.handed += v.handed;
+      }
+      cleanup();
+      return out;
+    } catch (...) {
+      cleanup();
+      throw;
+    }
+  };
+  // Expert gathers off: a round that gathers its layer's cold experts hands the CPU none (moe_layer), and the load may
+  // find that single-row rounds' gathers pay (ExpertAddressSpace::select_gather).
+  const std::string base = "head_cert=0,blocks=packed,expert_profile=0,expert_gather=0";
+  const std::string hybrid = base + ",expert_hybrid=1,expert_hybrid_share=100,expert_hybrid_threads=1";
+  const Run alone = run(hybrid, false);
+  if (!alone.hybrid) {
+    std::printf("  skip serial_batch_wakes: host reads on expert pages not supported\n");
+    return;
+  }
+  const Run batched = run(hybrid, true), plain = run(base + ",expert_hybrid=0", true);
+  require(alone.once && batched.once, "the hybrid's workers see one launch a launch() and one a batch of two");
+  require(batched.refused, "a batch refused wakes the hybrid's workers not");
+  require(batched.handed > 0, "the batches' rounds hand the CPU host experts");
+  require(batched.tokens[0] == plain.tokens[0] && batched.tokens[1] == plain.tokens[1] &&
+              alone.tokens[0] == plain.tokens[0] && alone.tokens[1] == plain.tokens[1],
+          "two sessions batched or alone with the hybrid give the tokens without it");
+}
+
 // The host-page probe (expert_pages_supported) refused by the driver: a model whose experts all stay on the device
 // never probes, and one with cold experts plans the CPU path with the refusal as its reason; neither load fails.
 // Before, the probe's exception failed every CUDA load ("out of host memory: 2 MiB of experts"), dense ones too, and
@@ -7057,6 +7247,7 @@ int main(int argc, char** argv) {
     refused_page_moves();
     round_planes_placement();
     explicit_pinned_cap_sessions();
+    serial_batch_wakes();
     quantized_bytes(DraftQuant::kQ8);
     quantized_bytes(DraftQuant::kNvfp4);
     packed_drafter(false);

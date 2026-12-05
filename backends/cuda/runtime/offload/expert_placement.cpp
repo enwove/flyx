@@ -200,8 +200,8 @@ HybridPool* OffloadRuntime::hybrid() const { return mapped_ ? mapped_->hybrid() 
 
 bool OffloadRuntime::has_hybrid_down() const { return mapped_ && mapped_->has_hybrid_down(); }
 
-void OffloadRuntime::hybrid_wake(bool hands_off) const {
-  if (auto* pool = hybrid()) pool->wake(hands_off);
+void OffloadRuntime::hybrid_wake(bool hands_off, bool launch) const {
+  if (auto* pool = hybrid()) pool->wake(hands_off, launch);
 }
 
 bool OffloadRuntime::request_boundary(int begin, cudaStream_t stream) {
