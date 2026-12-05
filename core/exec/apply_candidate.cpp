@@ -19,6 +19,9 @@ bool validate_request_and_backend(const ApplyRequest& req, const ApplyBackend& b
   if (!req.quote.has_value()) return fail("missing L2 quote: admission binds to a CandidateQuote");
   const auto& q = *req.quote;
   if (q.candidate_id.empty()) return fail("unbound quote: no quoted candidate_id");
+  if (q.quote_id.empty()) return fail("unbound quote: missing immutable quote_id");
+  if (q.quote_id != q.canonical_quote_id())
+    return fail("inconsistent or mutated quote_id: does not match quote placement and capacity scope");
   if (!allow_borrow && q.borrow_target.has_value())
     return fail("borrowing is not supported in PR 2 (deferred to PR 3 Track D): candidate carries borrow_target");
   if (!req.reservation.valid) return fail("invalid MemoryReservation: admission credential not valid");
@@ -26,6 +29,9 @@ bool validate_request_and_backend(const ApplyRequest& req, const ApplyBackend& b
     return fail("unbound MemoryReservation: no quoted candidate_id");
   if (req.reservation.candidate_id != q.candidate_id)
     return fail("reservation candidate_id '" + req.reservation.candidate_id + "' != quote '" + q.candidate_id + "'");
+  if (req.reservation.quote_id.empty()) return fail("unbound MemoryReservation: missing quote_id");
+  if (req.reservation.quote_id != q.quote_id)
+    return fail("reservation quote_id '" + req.reservation.quote_id + "' != quote '" + q.quote_id + "'");
   if (req.desired.candidate_id != q.candidate_id)
     return fail("desired candidate_id '" + req.desired.candidate_id + "' != quote '" + q.candidate_id + "'");
   if (req.reservation.quote_epoch != q.epoch) return fail("reservation quote_epoch != quote epoch");
@@ -43,6 +49,7 @@ void publish_from_snapshot(const ApplyBackend::Snapshot& snap, const std::string
   out->status = ApplyStatus::applied;
   out->reason = reason;
   out->active = snap.candidate;
+  out->published_quote_id = snap.quote_id;
   out->published_epoch = snap.epoch;
   out->published_device_free = *snap.device_free;
   out->published_host_free = std::nullopt;
@@ -135,6 +142,8 @@ ApplyResult apply_candidate(const ApplyRequest& req, const ApplyBackend& backend
   if (!req.move_requested) {
     if (!before->candidate.present || before->candidate.candidate_id != req.desired.candidate_id)
       return rejected("no move requested but backend active candidate != desired");
+    if (before->quote_id != q.quote_id)
+      return rejected("no move requested but backend active quote_id != quote");
     if (!(*before->host_pinned_free == UINT64_MAX || req.reservation.host_pinned_bytes <= *before->host_pinned_free))
       return rejected("pinned headroom short: reservation exceeds backend");
     if (!(*before->host_pageable_free == UINT64_MAX ||
@@ -188,6 +197,8 @@ ApplyResult apply_candidate(const ApplyRequest& req, const ApplyBackend& backend
     return isolated("post-move epoch not strictly advanced: possibly torn, nothing committable");
   if (!after->candidate.present || after->candidate.candidate_id != req.desired.candidate_id)
     return isolated("post-move backend candidate mismatch: possibly torn, nothing committable");
+  if (after->quote_id != q.quote_id)
+    return isolated("post-move backend quote_id mismatch: possibly torn, nothing committable");
   if (!after->device_free || !after->host_pinned_free || !after->host_pageable_free)
     return isolated("post-move budget missing");
   publish_from_snapshot(*after, "moved and verified", &out);
@@ -280,6 +291,8 @@ ApplyResult settle_return(const ApplyRequest& req, const ApplyBackend& backend) 
     return isolated("settle epoch not strictly advanced: possibly torn, nothing committable");
   if (!after->candidate.present || after->candidate.candidate_id != req.desired.candidate_id)
     return isolated("settle backend candidate mismatch: possibly torn, nothing committable");
+  if (after->quote_id != q.quote_id)
+    return isolated("settle backend quote_id mismatch: possibly torn, nothing committable");
   if (!after->device_free || !after->host_pinned_free || !after->host_pageable_free)
     return isolated("settle budget missing");
   publish_from_snapshot(*after, "return settled and verified", &out);

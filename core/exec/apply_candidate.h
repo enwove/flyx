@@ -14,6 +14,7 @@ namespace flyx::plan {
 
 struct MemoryReservation {
   std::string candidate_id;
+  std::string quote_id;
   uint64_t quote_epoch = 0;
   uint64_t device_bytes = 0;
   uint64_t host_pinned_bytes = 0;
@@ -33,6 +34,7 @@ struct ApplyResult {
   ApplyStatus status = ApplyStatus::rejected;
   std::string reason;
   ChosenCandidate active;
+  std::string published_quote_id;
   uint64_t published_epoch = 0;
   uint64_t published_device_free = 0;
   std::optional<uint64_t> published_host_free;
@@ -44,6 +46,7 @@ struct ApplyResult {
 struct ApplyBackend {
   struct Snapshot {
     uint64_t epoch = 0;
+    std::string quote_id;
     ChosenCandidate candidate;
     std::optional<uint64_t> device_free;
     std::optional<uint64_t> host_pinned_free;

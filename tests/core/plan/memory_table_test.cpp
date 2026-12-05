@@ -1531,6 +1531,8 @@ int main() {
         plan::MemoryTable::Full::DrafterQuote q;
         q.device_bytes = 11ull << 20;
         q.session.device_bytes = 5ull << 20;
+        q.prefill_traffic = plan::MemoryNeeded::CandidateQuote::TrafficTerm::not_applicable(
+            plan::MemoryNeeded::CandidateQuote::TrafficPhase::prefill);
         q.decode_traffic = {1ull << 20, plan::MemoryNeeded::CandidateQuote::TrafficPhase::decode,
                             plan::MemoryNeeded::CandidateQuote::TrafficUnit::bytes_per_round,
                             plan::MemoryNeeded::CandidateQuote::TrafficSource::measured, "drafter_0"};
@@ -2115,6 +2117,8 @@ int main() {
       };
       be.drafter_quote = [](int, const plan::InterimQuoteRequest&) -> std::optional<plan::MemoryTable::Full::DrafterQuote> {
         plan::MemoryTable::Full::DrafterQuote q;
+        q.prefill_traffic = plan::MemoryNeeded::CandidateQuote::TrafficTerm::not_applicable(
+            plan::MemoryNeeded::CandidateQuote::TrafficPhase::prefill);
         q.decode_traffic = {1ull << 20, plan::MemoryNeeded::CandidateQuote::TrafficPhase::decode,
                             plan::MemoryNeeded::CandidateQuote::TrafficUnit::bytes_per_round,
                             plan::MemoryNeeded::CandidateQuote::TrafficSource::measured, "drafter_0"};
@@ -2237,7 +2241,7 @@ int main() {
       auto ra = single_req();
       ra.gpu_experts_per_layer = 1;
       auto rb = single_req();
-      rb.gpu_experts_per_layer = 1;
+      rb.gpu_experts_per_layer = 0;
       // Force same rows with different bytes by varying nothing but call order:
       // first candidate quotes 100, second quotes 200 for rows 1024.
       std::string reason;
@@ -2321,10 +2325,10 @@ int main() {
       if (iq && iq->candidates[0].qsa_decode_traffic && iq->candidates[0].qsa_prefill_traffic) {
         check(iq->candidates[0].qsa_decode_traffic->bytes == 4096 &&
                   iq->candidates[0].qsa_decode_traffic->phase == TP::decode &&
-                  iq->candidates[0].qsa_decode_traffic->unit == TU::bytes_per_round &&
+                  iq->candidates[0].qsa_decode_traffic->unit == TU::bytes_per_row &&
                   iq->candidates[0].qsa_decode_traffic->source == TS::estimate &&
                   iq->candidates[0].qsa_decode_traffic->scope.empty(),
-              "interim QSA decode traffic tagged estimate with empty scope");
+              "interim QSA decode traffic tagged estimate bytes_per_row with empty scope");
         check(iq->candidates[0].qsa_prefill_traffic->bytes == 8192 &&
                   iq->candidates[0].qsa_prefill_traffic->phase == TP::prefill &&
                   iq->candidates[0].qsa_prefill_traffic->unit == TU::bytes_per_row &&
@@ -2337,10 +2341,11 @@ int main() {
       full_default.set_entries(weight_only());
       auto fq = full_default.memory_needed(single_req(), nullptr);
       check(fq.has_value() && fq->candidates[0].qsa_decode_traffic &&
+                fq->candidates[0].qsa_decode_traffic->unit == TU::bytes_per_row &&
                 fq->candidates[0].qsa_decode_traffic->source == TS::estimate &&
                 fq->candidates[0].qsa_prefill_traffic &&
                 fq->candidates[0].qsa_prefill_traffic->source == TS::estimate,
-            "Full without qsa_traffic_provenance tags QSA traffic as estimate");
+            "Full without qsa_traffic_provenance tags QSA decode bytes_per_row estimate");
 
       auto be_meas = base_be();
       be_meas.qsa_traffic_provenance = [](const plan::InterimQuoteRequest&) {
@@ -2482,7 +2487,7 @@ int main() {
       }
     }
 
-    // 3. External drafter link traffic: summing, conservative source, deterministic scope, unit mismatch.
+    // 3. External drafter link traffic: one term per drafter and phase (never merged).
     {
       auto two_drafters = [&]() {
         auto v = weight_only();
@@ -2497,7 +2502,7 @@ int main() {
         }
         return v;
       };
-      // Conservative source combination + deterministic '+' scope.
+      // Unmerged per-drafter terms preserve distinct units, sources, and scopes.
       {
         auto be = base_be();
         be.drafter_quote = [](int id, const plan::InterimQuoteRequest&) {
@@ -2506,8 +2511,8 @@ int main() {
             q.prefill_traffic = {100, TP::prefill, TU::bytes_per_pass, TS::measured, "scope_b"};
             q.decode_traffic = {200, TP::decode, TU::bytes_per_round, TS::backend_exact, "exact_s"};
           } else {
-            q.prefill_traffic = {50, TP::prefill, TU::bytes_per_pass, TS::estimate, "scope_a"};
-            q.decode_traffic = {300, TP::decode, TU::bytes_per_round, TS::measured, "exact_s"};
+            q.prefill_traffic = {50, TP::prefill, TU::bytes_per_row, TS::estimate, "scope_a"};
+            q.decode_traffic = {300, TP::decode, TU::bytes_per_step, TS::measured, "scope_c"};
           }
           return q;
         };
@@ -2515,34 +2520,38 @@ int main() {
         full.set_entries(two_drafters());
         std::string r;
         auto q = full.memory_needed(single_req(), &r);
-        check(q.has_value(), "two active drafters with matching units sum cleanly");
+        check(q.has_value(), "two active drafters with distinct units keep separate terms");
         if (q) {
-          check(q->candidates[0].drafter_prefill_traffic &&
-                    q->candidates[0].drafter_prefill_traffic->bytes == 150 &&
-                    q->candidates[0].drafter_prefill_traffic->source == TS::estimate &&
-                    q->candidates[0].drafter_prefill_traffic->scope == "scope_a+scope_b",
-                "drafter prefill sums bytes, keeps estimate over measured, joins scopes with +");
-          check(q->candidates[0].drafter_decode_traffic &&
-                    q->candidates[0].drafter_decode_traffic->bytes == 500 &&
-                    q->candidates[0].drafter_decode_traffic->source == TS::measured &&
-                    q->candidates[0].drafter_decode_traffic->scope == "exact_s",
-                "drafter decode keeps measured over backend_exact and preserves identical scope");
+          check(q->candidates[0].drafter_traffic.size() == 2 &&
+                    q->candidates[0].drafter_traffic[0].drafter_id == 0 &&
+                    q->candidates[0].drafter_traffic[0].prefill.bytes == 100 &&
+                    q->candidates[0].drafter_traffic[0].prefill.source == TS::measured &&
+                    q->candidates[0].drafter_traffic[0].prefill.scope == "scope_b" &&
+                    q->candidates[0].drafter_traffic[0].decode.bytes == 200 &&
+                    q->candidates[0].drafter_traffic[0].decode.source == TS::backend_exact &&
+                    q->candidates[0].drafter_traffic[1].drafter_id == 1 &&
+                    q->candidates[0].drafter_traffic[1].prefill.bytes == 50 &&
+                    q->candidates[0].drafter_traffic[1].prefill.unit == TU::bytes_per_row &&
+                    q->candidates[0].drafter_traffic[1].prefill.source == TS::estimate &&
+                    q->candidates[0].drafter_traffic[1].decode.bytes == 300 &&
+                    q->candidates[0].drafter_traffic[1].decode.unit == TU::bytes_per_step &&
+                    q->candidates[0].drafter_traffic[1].decode.scope == "scope_c",
+                "each active drafter keeps its own sorted DrafterTraffic prefill and decode terms");
         }
       }
-      // Mismatched units across active drafters refuse.
+      // Missing one phase refuses.
       {
         auto be = base_be();
-        be.drafter_quote = [](int id, const plan::InterimQuoteRequest&) {
+        be.drafter_quote = [](int, const plan::InterimQuoteRequest&) {
           plan::MemoryTable::Full::DrafterQuote q;
-          q.decode_traffic = {100, TP::decode, id == 0 ? TU::bytes_per_round : TU::bytes_per_step,
-                              TS::measured, "d"};
+          q.prefill_traffic = {100, TP::prefill, TU::bytes_per_pass, TS::measured, "d"};
           return q;
         };
         plan::MemoryTable::Full full(std::move(be));
         full.set_entries(two_drafters());
         std::string r;
-        check(!full.memory_needed(single_req(), &r) && r.find("mismatched drafter traffic units") != std::string::npos,
-              "mismatched units across active drafters refuse");
+        check(!full.memory_needed(single_req(), &r) && r.find("missing drafter traffic") != std::string::npos,
+              "drafter missing decode phase refuses");
       }
       // Missing both traffic terms refuses.
       {
@@ -2903,6 +2912,7 @@ int main() {
       be.drafter_quote = [](int, const plan::InterimQuoteRequest&) {
         plan::MemoryTable::Full::DrafterQuote q;
         q.device_bytes = 20;
+        q.prefill_traffic = plan::MemoryNeeded::CandidateQuote::TrafficTerm::not_applicable(TP::prefill);
         q.decode_traffic = {0, TP::decode, TU::bytes_per_round, TS::backend_exact, ""};
         return q;
       };
@@ -2966,6 +2976,391 @@ int main() {
                 "is_current rejects MemoryNeeded carrying a stale candidate epoch");
         }
       }
+    }
+  }
+
+  {  // Round 4: one term per drafter+phase, phase-unit checks, estimate pass-through, immutable quote_id.
+    using TP = plan::MemoryNeeded::CandidateQuote::TrafficPhase;
+    using TU = plan::MemoryNeeded::CandidateQuote::TrafficUnit;
+    using TS = plan::MemoryNeeded::CandidateQuote::TrafficSource;
+    using TT = plan::MemoryNeeded::CandidateQuote::TrafficTerm;
+    using DRT = plan::MemoryNeeded::CandidateQuote::DiskReadTerm;
+
+    auto base_be = []() {
+      plan::MemoryTable::Full::Backend be;
+      be.resource_snapshot = []() -> std::optional<plan::MemoryTable::Full::ResourceSnapshot> {
+        plan::MemoryTable::Full::ResourceSnapshot s;
+        s.free_vram = 32ull << 30;
+        s.pinned_host_budget = 16ull << 30;
+        s.pageable_host_budget = 16ull << 30;
+        s.total_host_budget = 48ull << 30;
+        s.disk_staging_budget = 4ull << 30;
+        s.link_rate_bytes_per_ms = 3000.0;
+        return s;
+      };
+      be.target_capacity = [](const plan::InterimQuoteRequest&) {
+        plan::MemoryTable::Full::TargetCapacity tc;
+        tc.device_bytes = 1ull << 20;
+        return tc;
+      };
+      be.seq_size = [](const plan::InterimQuoteRequest& req) -> std::optional<flyx_seq_size> {
+        flyx_seq_size s = canned_seq();
+        s.device = (req.layout.max_ctx == 8192) ? 512ull : 256ull;
+        s.host = 0;
+        s.pinned = 0;
+        s.device_positions = 2048;
+        s.copies = 2;
+        s.strata_from = 64;
+        return s;
+      };
+      be.workspace_quote = [](const plan::InterimQuoteRequest&) -> std::optional<uint64_t> { return 64ull << 20; };
+      be.move_bytes = [](const plan::InterimQuoteRequest&) -> std::optional<
+          std::pair<std::optional<uint64_t>, std::optional<uint64_t>>> {
+        return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{uint64_t{0}, uint64_t{0}};
+      };
+      return be;
+    };
+    auto single_req = []() {
+      auto r = canned_request();
+      r.gpu_layers = 1;
+      r.gpu_experts_per_layer = 1;
+      r.rows_per_pass = 1024;
+      r.kv_full_precision_rows = 0;
+      r.layout.strata_from = 0;
+      r.layout.max_ctx = 4096;
+      return r;
+    };
+    auto weight_only = []() {
+      plan::MemoryEntry e;
+      e.layer = 0;
+      e.expert = 0;
+      e.kind = plan::MemoryEntry::Kind::moe_expert;
+      return std::vector<plan::MemoryEntry>{e};
+    };
+
+    // 1. [a+b, c] vs [a, b+c] external drafters stay distinct and never collapse into a+b+c.
+    {
+      auto two_drafters = [&]() {
+        auto v = weight_only();
+        for (int id : {0, 1}) {
+          plan::MemoryEntry d;
+          d.layer = 0;
+          d.expert = 0;
+          d.kind = plan::MemoryEntry::Kind::drafter_cell;
+          d.drafter_id = id;
+          d.demotable = true;
+          v.push_back(d);
+        }
+        return v;
+      };
+      auto run_pair = [&](const std::string& s0, const std::string& s1) {
+        auto be = base_be();
+        be.drafter_quote = [s0, s1](int id, const plan::InterimQuoteRequest&) {
+          plan::MemoryTable::Full::DrafterQuote q;
+          q.prefill_traffic = TT::not_applicable(TP::prefill);
+          q.decode_traffic = {100, TP::decode, TU::bytes_per_round, TS::measured, id == 0 ? s0 : s1};
+          return q;
+        };
+        plan::MemoryTable::Full full(std::move(be));
+        full.set_entries(two_drafters());
+        return full.memory_needed(single_req(), nullptr);
+      };
+      auto qa = run_pair("a+b", "c");
+      auto qb = run_pair("a", "b+c");
+      check(qa.has_value() && qb.has_value(), "both drafter scope pairs quote cleanly");
+      if (qa && qb) {
+        check(qa->candidates[0].drafter_traffic != qb->candidates[0].drafter_traffic &&
+                  qa->candidates[0].drafter_traffic[0].decode.scope == "a+b" &&
+                  qa->candidates[0].drafter_traffic[1].decode.scope == "c" &&
+                  qb->candidates[0].drafter_traffic[0].decode.scope == "a" &&
+                  qb->candidates[0].drafter_traffic[1].decode.scope == "b+c",
+              "[a+b, c] and [a, b+c] stay distinct and never collapse into a+b+c");
+      }
+    }
+
+    // 2. Phase-unit validation, missing phase, and applies=false rules.
+    {
+      auto mtp_entries = [&]() {
+        auto v = weight_only();
+        plan::MemoryEntry mtp;
+        mtp.layer = 1;
+        mtp.kind = plan::MemoryEntry::Kind::mtp_tail;
+        v.push_back(mtp);
+        return v;
+      };
+      // Prefill rejects decode-only units (bytes_per_round, bytes_per_token, bytes_per_step).
+      for (TU bad_unit : {TU::bytes_per_round, TU::bytes_per_token, TU::bytes_per_step}) {
+        auto be = base_be();
+        be.mtp_quote = [bad_unit](const plan::InterimQuoteRequest&) {
+          plan::MemoryTable::Full::MtpQuote q;
+          q.prefill_context_traffic = {10, TP::prefill, bad_unit, TS::backend_exact, ""};
+          q.decode_context_traffic = {10, TP::decode, TU::bytes_per_round, TS::backend_exact, ""};
+          q.decode_predict_traffic = {10, TP::decode, TU::bytes_per_round, TS::backend_exact, ""};
+          return q;
+        };
+        plan::MemoryTable::Full full(std::move(be));
+        full.set_entries(mtp_entries());
+        std::string r;
+        check(!full.memory_needed(single_req(), &r) && r.find("unit invalid for prefill") != std::string::npos,
+              "prefill rejects non-prefill TrafficUnit");
+      }
+      // Decode rejects prefill-only unit (bytes_per_pass).
+      {
+        auto be = base_be();
+        be.mtp_quote = [](const plan::InterimQuoteRequest&) {
+          plan::MemoryTable::Full::MtpQuote q;
+          q.prefill_context_traffic = {10, TP::prefill, TU::bytes_per_row, TS::backend_exact, ""};
+          q.decode_context_traffic = {10, TP::decode, TU::bytes_per_pass, TS::backend_exact, ""};
+          q.decode_predict_traffic = {10, TP::decode, TU::bytes_per_round, TS::backend_exact, ""};
+          return q;
+        };
+        plan::MemoryTable::Full full(std::move(be));
+        full.set_entries(mtp_entries());
+        std::string r;
+        check(!full.memory_needed(single_req(), &r) && r.find("unit invalid for decode") != std::string::npos,
+              "decode rejects bytes_per_pass TrafficUnit");
+      }
+      // bytes_per_row is valid for both prefill and decode.
+      {
+        auto be = base_be();
+        be.mtp_quote = [](const plan::InterimQuoteRequest&) {
+          plan::MemoryTable::Full::MtpQuote q;
+          q.prefill_context_traffic = {10, TP::prefill, TU::bytes_per_row, TS::backend_exact, ""};
+          q.decode_context_traffic = {20, TP::decode, TU::bytes_per_row, TS::backend_exact, ""};
+          q.decode_predict_traffic = TT::not_applicable(TP::decode);
+          return q;
+        };
+        plan::MemoryTable::Full full(std::move(be));
+        full.set_entries(mtp_entries());
+        check(full.memory_needed(single_req(), nullptr).has_value(),
+              "bytes_per_row passes for both prefill and decode and not_applicable passes");
+      }
+      // applies=false with nonzero bytes refuses.
+      {
+        auto be = base_be();
+        be.mtp_quote = [](const plan::InterimQuoteRequest&) {
+          plan::MemoryTable::Full::MtpQuote q;
+          q.prefill_context_traffic = TT::not_applicable(TP::prefill);
+          q.prefill_context_traffic->bytes = 1;
+          q.decode_context_traffic = {20, TP::decode, TU::bytes_per_round, TS::backend_exact, ""};
+          q.decode_predict_traffic = TT::not_applicable(TP::decode);
+          return q;
+        };
+        plan::MemoryTable::Full full(std::move(be));
+        full.set_entries(mtp_entries());
+        std::string r;
+        check(!full.memory_needed(single_req(), &r) && r.find("applies is false with nonzero bytes") != std::string::npos,
+              "applies=false with nonzero bytes refuses");
+      }
+      // Partial PLE link or disk phases refuse even on GPU-only table.
+      {
+        auto tbl_entries = [&]() {
+          auto v = weight_only();
+          plan::MemoryEntry tbl;
+          tbl.layer = -1;
+          tbl.table = 1;
+          tbl.kind = plan::MemoryEntry::Kind::table_cell;
+          tbl.location = plan::MemoryLocation::gpu;
+          v.push_back(tbl);
+          return v;
+        };
+        auto be1 = base_be();
+        be1.ple_quote = [](const plan::InterimQuoteRequest&) {
+          plan::MemoryTable::Full::PleQuote q;
+          q.prefill_link_traffic = TT::not_applicable(TP::prefill);
+          return q;
+        };
+        plan::MemoryTable::Full f1(std::move(be1));
+        f1.set_entries(tbl_entries());
+        std::string r1;
+        check(!f1.memory_needed(single_req(), &r1) && r1.find("incomplete PLE traffic quote") != std::string::npos,
+              "partial PLE link traffic refuses");
+
+        auto be2 = base_be();
+        be2.ple_quote = [](const plan::InterimQuoteRequest&) {
+          plan::MemoryTable::Full::PleQuote q;
+          q.decode_disk_reads = DRT::not_applicable(TP::decode);
+          return q;
+        };
+        plan::MemoryTable::Full f2(std::move(be2));
+        f2.set_entries(tbl_entries());
+        std::string r2;
+        check(!f2.memory_needed(single_req(), &r2) && r2.find("incomplete PLE traffic quote") != std::string::npos,
+              "partial PLE disk reads refuses");
+      }
+    }
+
+    // 3. Estimate terms pass through L2 without standalone rate; non-estimate still refuses; invalid estimate refuses.
+    {
+      auto all_entries = [&]() {
+        auto v = weight_only();
+        plan::MemoryEntry mtp;
+        mtp.layer = 1;
+        mtp.kind = plan::MemoryEntry::Kind::mtp_tail;
+        v.push_back(mtp);
+        plan::MemoryEntry d;
+        d.layer = 0;
+        d.expert = 0;
+        d.kind = plan::MemoryEntry::Kind::drafter_cell;
+        d.drafter_id = 0;
+        d.demotable = true;
+        v.push_back(d);
+        plan::MemoryEntry tbl_ram;
+        tbl_ram.layer = -1;
+        tbl_ram.table = 1;
+        tbl_ram.kind = plan::MemoryEntry::Kind::table_cell;
+        tbl_ram.location = plan::MemoryLocation::pinned_ram;
+        v.push_back(tbl_ram);
+        plan::MemoryEntry tbl_disk;
+        tbl_disk.layer = -1;
+        tbl_disk.table = 2;
+        tbl_disk.kind = plan::MemoryEntry::Kind::table_cell;
+        tbl_disk.location = plan::MemoryLocation::disk;
+        v.push_back(tbl_disk);
+        return v;
+      };
+      auto be = base_be();
+      be.resource_snapshot = []() -> std::optional<plan::MemoryTable::Full::ResourceSnapshot> {
+        plan::MemoryTable::Full::ResourceSnapshot s;
+        s.free_vram = 32ull << 30;
+        s.pinned_host_budget = 16ull << 30;
+        s.pageable_host_budget = 16ull << 30;
+        s.disk_staging_budget = 4ull << 30;
+        s.link_rate_bytes_per_ms = std::nullopt;
+        return s;
+      };
+      be.mtp_quote = [](const plan::InterimQuoteRequest&) {
+        plan::MemoryTable::Full::MtpQuote q;
+        q.bills = plan::MemoryTable::mtp_bills(100, 50, 2);
+        q.prefill_context_traffic = {100, TP::prefill, TU::bytes_per_pass, TS::estimate, ""};
+        q.decode_context_traffic = {100, TP::decode, TU::bytes_per_round, TS::estimate, ""};
+        q.decode_predict_traffic = {100, TP::decode, TU::bytes_per_round, TS::estimate, ""};
+        return q;
+      };
+      be.drafter_quote = [](int, const plan::InterimQuoteRequest&) {
+        plan::MemoryTable::Full::DrafterQuote q;
+        q.prefill_traffic = {50, TP::prefill, TU::bytes_per_row, TS::estimate, ""};
+        q.decode_traffic = {200, TP::decode, TU::bytes_per_round, TS::estimate, ""};
+        return q;
+      };
+      be.ple_quote = [](const plan::InterimQuoteRequest&) {
+        plan::MemoryTable::Full::PleQuote q;
+        q.prefill_link_traffic = {300, TP::prefill, TU::bytes_per_pass, TS::estimate, ""};
+        q.decode_link_traffic = {400, TP::decode, TU::bytes_per_round, TS::estimate, ""};
+        q.prefill_disk_reads = {500, TP::prefill, TU::bytes_per_pass, TS::estimate, "", std::nullopt};
+        q.decode_disk_reads = {600, TP::decode, TU::bytes_per_round, TS::estimate, "", std::nullopt};
+        return q;
+      };
+      plan::MemoryTable::Full est_ok(be);
+      est_ok.set_entries(all_entries());
+      std::string r;
+      auto q = est_ok.memory_needed(single_req(), &r);
+      check(q.has_value(), "estimate traffic and disk terms pass through L2 when standalone rates are nullopt");
+      if (q) {
+        check(q->candidates[0].mtp_decode_predict_traffic->source == TS::estimate &&
+                  q->candidates[0].drafter_traffic[0].decode.source == TS::estimate &&
+                  q->candidates[0].ple_decode_traffic->source == TS::estimate &&
+                  q->candidates[0].ple_decode_disk_reads->source == TS::estimate &&
+                  !q->candidates[0].ple_decode_disk_reads->read_bytes_per_ms.has_value(),
+              "passed-through terms stay explicitly tagged estimate with nullopt disk rate");
+      }
+      // Invalid unit on an estimate term still refuses.
+      auto be_bad_est = be;
+      be_bad_est.drafter_quote = [](int, const plan::InterimQuoteRequest&) {
+        plan::MemoryTable::Full::DrafterQuote q;
+        q.prefill_traffic = {50, TP::prefill, TU::bytes_per_round, TS::estimate, ""};
+        q.decode_traffic = {200, TP::decode, TU::bytes_per_round, TS::estimate, ""};
+        return q;
+      };
+      plan::MemoryTable::Full est_bad(std::move(be_bad_est));
+      est_bad.set_entries(all_entries());
+      std::string r_bad;
+      check(!est_bad.memory_needed(single_req(), &r_bad), "invalid unit on estimate term still refuses");
+    }
+
+    // 4. One quote_id per bill: distinct capacity scopes -> distinct quote_id; silent drift caught; mutation fails is_current.
+    {
+      auto be = base_be();
+      plan::MemoryTable::Full full(std::move(be));
+      full.set_entries(weight_only());
+      auto r_4k = single_req();
+      r_4k.layout.max_ctx = 4096;
+      auto r_8k = single_req();
+      r_8k.layout.max_ctx = 8192;
+      auto q_4k = full.memory_needed(r_4k, nullptr);
+      auto q_8k = full.memory_needed(r_8k, nullptr);
+      check(q_4k.has_value() && q_8k.has_value(), "both max_ctx scopes quote");
+      if (q_4k && q_8k) {
+        check(q_4k->candidates[0].candidate_id == q_8k->candidates[0].candidate_id &&
+                  q_4k->epoch == q_8k->epoch &&
+                  q_4k->candidates[0].session.device_bytes == 256 &&
+                  q_8k->candidates[0].session.device_bytes == 512 &&
+                  q_4k->candidates[0].quote_id != q_8k->candidates[0].quote_id,
+              "different max_ctx / session bills under same candidate_id+epoch get distinct quote_ids");
+      }
+      // Check every bill-sizing knob changes quote_id.
+      auto q_base = full.memory_needed(r_4k, nullptr);
+      auto req_sess = r_4k;
+      req_sess.committed_sessions = 2;
+      auto req_pre = r_4k;
+      req_pre.pre_open = true;
+      auto req_ret = r_4k;
+      req_ret.return_bytes = 2ull << 30;
+      auto req_m = r_4k;
+      req_m.layout.method = FLYX_KV_STRATA;
+      auto req_ma = r_4k;
+      req_ma.layout.method_arg = 4;
+      auto req_kt = r_4k;
+      req_kt.layout.copy_host = 1;
+      auto q_sess = full.memory_needed(req_sess, nullptr);
+      auto q_pre = full.memory_needed(req_pre, nullptr);
+      auto q_ret = full.memory_needed(req_ret, nullptr);
+      auto q_m = full.memory_needed(req_m, nullptr);
+      auto q_ma = full.memory_needed(req_ma, nullptr);
+      auto q_kt = full.memory_needed(req_kt, nullptr);
+      check(q_base && q_sess && q_pre && q_ret && q_m && q_ma && q_kt &&
+                q_base->candidates[0].quote_id != q_sess->candidates[0].quote_id &&
+                q_base->candidates[0].quote_id != q_pre->candidates[0].quote_id &&
+                q_base->candidates[0].quote_id != q_ret->candidates[0].quote_id &&
+                q_base->candidates[0].quote_id != q_m->candidates[0].quote_id &&
+                q_base->candidates[0].quote_id != q_ma->candidates[0].quote_id &&
+                q_base->candidates[0].quote_id != q_kt->candidates[0].quote_id,
+            "committed_sessions, pre_open, return_bytes, method, method_arg, copy_host each vary quote_id");
+
+      // Mutating max_ctx without updating quote_id fails is_current.
+      if (q_kt) {
+        auto mutated = *q_kt;
+        mutated.candidates[0].max_ctx = 99999;
+        check(!full.is_current(mutated), "is_current rejects mutated CandidateQuote whose quote_id != canonical");
+      }
+
+      // Silent backend bill drift (256 -> 512 for identical inputs without snapshot change) advances epoch & refuses collision.
+      auto drift_bytes = std::make_shared<uint64_t>(256);
+      auto be_drift = base_be();
+      be_drift.seq_size = [drift_bytes](const plan::InterimQuoteRequest&) -> std::optional<flyx_seq_size> {
+        flyx_seq_size s = canned_seq();
+        s.device = *drift_bytes;
+        s.host = 0;
+        s.pinned = 0;
+        s.device_positions = 2048;
+        s.copies = 2;
+        s.strata_from = 64;
+        return s;
+      };
+      plan::MemoryTable::Full drift_table(std::move(be_drift));
+      drift_table.set_entries(weight_only());
+      auto qd1 = drift_table.memory_needed(r_4k, nullptr);
+      check(qd1.has_value() && qd1->candidates[0].session.device_bytes == 256, "first drift baseline quotes 256");
+      *drift_bytes = 512;
+      std::string drift_reason;
+      auto qd_refused = drift_table.memory_needed(r_4k, &drift_reason);
+      check(!qd_refused.has_value() &&
+                drift_reason.find("bill changed for identical quote_id") != std::string::npos,
+            "silent backend bill drift for same quote_id+epoch refuses and advances epoch");
+      auto qd2 = drift_table.memory_needed(r_4k, nullptr);
+      check(qd2.has_value() && qd1 && qd2->epoch > qd1->epoch &&
+                qd2->candidates[0].session.device_bytes == 512,
+            "re-quote after silent drift succeeds at strictly higher epoch with new bill");
     }
   }
 

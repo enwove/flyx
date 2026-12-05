@@ -24,6 +24,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
@@ -169,6 +170,16 @@ struct MemoryNeeded {
       TrafficUnit unit = TrafficUnit::bytes_per_round;
       TrafficSource source = TrafficSource::estimate;
       std::string scope;  // measured scope this term came from (required non-empty for measured)
+      bool applies = true;
+      static TrafficTerm not_applicable(TrafficPhase p) {
+        TrafficTerm t;
+        t.bytes = 0;
+        t.phase = p;
+        t.unit = p == TrafficPhase::prefill ? TrafficUnit::bytes_per_pass : TrafficUnit::bytes_per_round;
+        t.source = TrafficSource::backend_exact;
+        t.applies = false;
+        return t;
+      }
       bool operator==(const TrafficTerm&) const = default;
     };
 
@@ -179,11 +190,38 @@ struct MemoryNeeded {
       TrafficSource source = TrafficSource::estimate;
       std::string scope;  // measured scope or storage evidence scope
       std::optional<double> read_bytes_per_ms;  // measured disk read rate for this scope, nullopt if unknown
+      bool applies = true;
+      static DiskReadTerm not_applicable(TrafficPhase p) {
+        DiskReadTerm t;
+        t.bytes = 0;
+        t.phase = p;
+        t.unit = p == TrafficPhase::prefill ? TrafficUnit::bytes_per_pass : TrafficUnit::bytes_per_round;
+        t.source = TrafficSource::backend_exact;
+        t.applies = false;
+        return t;
+      }
       bool operator==(const DiskReadTerm&) const = default;
     };
 
+    struct DrafterTraffic {
+      int drafter_id = -1;
+      TrafficTerm prefill;
+      TrafficTerm decode;
+      bool operator==(const DrafterTraffic&) const = default;
+    };
+
+    static bool unit_valid_for_phase(TrafficUnit unit, TrafficPhase phase) {
+      if (phase == TrafficPhase::prefill) {
+        return unit == TrafficUnit::bytes_per_pass || unit == TrafficUnit::bytes_per_row;
+      }
+      return unit == TrafficUnit::bytes_per_row || unit == TrafficUnit::bytes_per_round ||
+             unit == TrafficUnit::bytes_per_token || unit == TrafficUnit::bytes_per_step;
+    }
+
     std::string candidate_id;
+    std::string quote_id;  // immutable canonical quote identity encoding placement and bill-sizing inputs
     uint64_t epoch = 0;
+    uint64_t resource_generation = 0;  // backend resource generation at quote time
     int rows_per_pass = 0;
     uint64_t workspace_bytes = 0;
     uint64_t device_bytes = 0;         // weights + runtime on the device
@@ -197,8 +235,7 @@ struct MemoryNeeded {
     std::optional<TrafficTerm> mtp_prefill_context_traffic;
     std::optional<TrafficTerm> mtp_decode_context_traffic;
     std::optional<TrafficTerm> mtp_decode_predict_traffic;
-    std::optional<TrafficTerm> drafter_prefill_traffic;
-    std::optional<TrafficTerm> drafter_decode_traffic;
+    std::vector<DrafterTraffic> drafter_traffic;  // one entry per active external drafter, sorted by drafter_id
     std::optional<TrafficTerm> ple_prefill_traffic;
     std::optional<TrafficTerm> ple_decode_traffic;
     std::optional<DiskReadTerm> ple_prefill_disk_reads;
@@ -207,6 +244,10 @@ struct MemoryNeeded {
     std::optional<uint64_t> upload_bytes;
     std::optional<uint64_t> return_bytes;  // fenced return space quote
     int max_ctx = 0;                       // layout max_ctx for pre-open math
+    int kv_storage_method = 0;             // KV storage method (req.layout.method) that sized this session bill
+    int kv_storage_method_argument = 0;    // KV storage method argument (req.layout.method_arg)
+    int kv_copy_host = 0;                  // KV host copy mode (req.layout.copy_host)
+    std::vector<int> active_drafters;      // sorted deduplicated external drafter IDs included in this bill
     int committed_sessions = 0;            // committed session count for pre-open math
     bool pre_open = false;                 // pre-open multi-session + return-fence quote
     int gpu_layers = 0;
@@ -217,6 +258,7 @@ struct MemoryNeeded {
     PrefillOrder order = PrefillOrder::pass_by_pass;
     ColdExpertPath cold_path = ColdExpertPath::gpu_reads_ram;
     std::optional<std::string> borrow_target;
+    std::string canonical_quote_id() const;
     struct AdmissionNeed {
       uint64_t device_admission = 0;
       uint64_t device_total = 0;  // admission + return fence
@@ -536,18 +578,24 @@ class MemoryTable::Full : public MemoryTable {
     advance_epoch();
     last_snapshot_.reset();
     last_active_drafters_.reset();
+    issued_bills_.clear();
+    issued_bills_epoch_ = epoch_;
   }
   void set_shape(MemorySizeCalculator shape) {
     shape_ = std::move(shape);
     advance_epoch();
     last_snapshot_.reset();
     last_active_drafters_.reset();
+    issued_bills_.clear();
+    issued_bills_epoch_ = epoch_;
   }
   void set_demoted_drafters(std::vector<int> ids) {
     demoted_ = std::move(ids);
     advance_epoch();
     last_snapshot_.reset();
     last_active_drafters_.reset();
+    issued_bills_.clear();
+    issued_bills_epoch_ = epoch_;
   }
   const MemorySizeCalculator& shape() const { return shape_; }
   std::optional<std::string> check_matrix() const { return check_entries(entries_); }
@@ -556,6 +604,17 @@ class MemoryTable::Full : public MemoryTable {
   std::optional<MemoryNeeded> enumerate(const flyx_seq_layout& base_layout, std::string* refuse_reason) const;
 
  private:
+  struct BillSignature {
+    uint64_t device_bytes = 0;
+    uint64_t host_pinned_bytes = 0;
+    uint64_t host_pageable_bytes = 0;
+    SessionMemoryUse session;
+    uint64_t workspace_bytes = 0;
+    std::optional<uint64_t> return_bytes;
+    bool operator==(const BillSignature&) const = default;
+  };
+  static BillSignature bill_signature(const MemoryNeeded::CandidateQuote& q);
+  void sync_issued_bills_epoch() const;
   bool default_model_set_matches() const override;
   std::optional<MemoryNeeded> quote_one(const InterimQuoteRequest& req, const ResourceSnapshot& snapshot,
                                         const std::vector<int>& demoted, std::string* refuse_reason) const;
@@ -567,6 +626,8 @@ class MemoryTable::Full : public MemoryTable {
   std::vector<int> demoted_;
   mutable std::optional<ResourceSnapshot> last_snapshot_;
   mutable std::optional<std::vector<int>> last_active_drafters_;
+  mutable uint64_t issued_bills_epoch_ = UINT64_MAX;
+  mutable std::map<std::string, BillSignature> issued_bills_;
 };
 
 int new_planner_prefill_cap(int backend_max_rows, int fit_ctx, int base_rows, int align_rows);

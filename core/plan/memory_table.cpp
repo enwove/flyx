@@ -211,7 +211,7 @@ std::optional<MemoryNeeded> interim_memory_needed(uint64_t epoch, const InterimB
   qc.qsa_prompt_bytes = seq->qsa_prompt_bytes;
   qc.qsa_decode_traffic = MemoryNeeded::CandidateQuote::TrafficTerm{
       seq->qsa_round_bytes, MemoryNeeded::CandidateQuote::TrafficPhase::decode,
-      MemoryNeeded::CandidateQuote::TrafficUnit::bytes_per_round,
+      MemoryNeeded::CandidateQuote::TrafficUnit::bytes_per_row,
       MemoryNeeded::CandidateQuote::TrafficSource::estimate, ""};
   qc.qsa_prefill_traffic = MemoryNeeded::CandidateQuote::TrafficTerm{
       seq->qsa_prompt_bytes, MemoryNeeded::CandidateQuote::TrafficPhase::prefill,
@@ -221,6 +221,9 @@ std::optional<MemoryNeeded> interim_memory_needed(uint64_t epoch, const InterimB
   qc.upload_bytes = upload_bytes;
   qc.return_bytes = req.return_bytes;
   qc.max_ctx = req.layout.max_ctx;
+  qc.kv_storage_method = req.layout.method;
+  qc.kv_storage_method_argument = req.layout.method_arg;
+  qc.kv_copy_host = req.layout.copy_host;
   qc.committed_sessions = req.committed_sessions;
   qc.pre_open = req.pre_open;
   qc.gpu_layers = req.gpu_layers;
@@ -231,7 +234,28 @@ std::optional<MemoryNeeded> interim_memory_needed(uint64_t epoch, const InterimB
   qc.order = req.order;
   qc.cold_path = req.cold_path;
   qc.borrow_target = req.borrow_target;
+  qc.quote_id = qc.canonical_quote_id();
   out.candidates = {qc};
+  return out;
+}
+
+std::string MemoryNeeded::CandidateQuote::canonical_quote_id() const {
+  std::vector<int> sorted_drafters = active_drafters;
+  std::sort(sorted_drafters.begin(), sorted_drafters.end());
+  sorted_drafters.erase(std::unique(sorted_drafters.begin(), sorted_drafters.end()), sorted_drafters.end());
+  std::string out = "Q|C" + std::to_string(max_ctx) + "|KV" + std::to_string(kv_storage_method) + ":" +
+                    std::to_string(kv_storage_method_argument) + ":" + std::to_string(kv_copy_host) + "|N" +
+                    std::to_string(committed_sessions) + "|PO" + (pre_open ? "1" : "0") + "|RF" +
+                    (return_bytes.has_value() ? std::to_string(*return_bytes) : std::string("none")) + "|M";
+  if (sorted_drafters.empty()) {
+    out += "none";
+  } else {
+    for (size_t i = 0; i < sorted_drafters.size(); ++i) {
+      if (i > 0) out += ',';
+      out += std::to_string(sorted_drafters[i]);
+    }
+  }
+  out += "|ID" + candidate_id;
   return out;
 }
 
@@ -595,9 +619,24 @@ bool has_positive_link_rate(const MemoryTable::Full::ResourceSnapshot& snapshot)
 }
 bool validate_traffic_term(const MemoryNeeded::CandidateQuote::TrafficTerm& term,
                            MemoryNeeded::CandidateQuote::TrafficPhase expected_phase, const char* wrong_phase_msg,
-                           const char* missing_scope_msg, std::string* refuse_reason) {
+                           const char* wrong_unit_msg, const char* missing_scope_msg, std::string* refuse_reason) {
   if (term.phase != expected_phase) {
     if (refuse_reason) *refuse_reason = wrong_phase_msg;
+    return false;
+  }
+  if (!term.applies) {
+    if (term.bytes != 0) {
+      if (refuse_reason) *refuse_reason = "contradictory traffic term: applies is false with nonzero bytes";
+      return false;
+    }
+    if (term.source == MemoryNeeded::CandidateQuote::TrafficSource::measured && term.scope.empty()) {
+      if (refuse_reason) *refuse_reason = missing_scope_msg;
+      return false;
+    }
+    return true;
+  }
+  if (!MemoryNeeded::CandidateQuote::unit_valid_for_phase(term.unit, term.phase)) {
+    if (refuse_reason) *refuse_reason = wrong_unit_msg;
     return false;
   }
   if (term.source == MemoryNeeded::CandidateQuote::TrafficSource::measured && term.scope.empty()) {
@@ -608,18 +647,33 @@ bool validate_traffic_term(const MemoryNeeded::CandidateQuote::TrafficTerm& term
 }
 bool validate_disk_read_term(const MemoryNeeded::CandidateQuote::DiskReadTerm& term,
                              MemoryNeeded::CandidateQuote::TrafficPhase expected_phase, const char* wrong_phase_msg,
-                             const char* missing_scope_msg, std::string* refuse_reason) {
+                             const char* wrong_unit_msg, const char* missing_scope_msg, std::string* refuse_reason) {
   if (term.phase != expected_phase) {
     if (refuse_reason) *refuse_reason = wrong_phase_msg;
-    return false;
-  }
-  if (term.source == MemoryNeeded::CandidateQuote::TrafficSource::measured && term.scope.empty()) {
-    if (refuse_reason) *refuse_reason = missing_scope_msg;
     return false;
   }
   if (term.read_bytes_per_ms.has_value() &&
       (!std::isfinite(*term.read_bytes_per_ms) || *term.read_bytes_per_ms <= 0.0)) {
     if (refuse_reason) *refuse_reason = "invalid PLE disk read rate: read_bytes_per_ms must be positive finite";
+    return false;
+  }
+  if (!term.applies) {
+    if (term.bytes != 0) {
+      if (refuse_reason) *refuse_reason = "contradictory traffic term: applies is false with nonzero bytes";
+      return false;
+    }
+    if (term.source == MemoryNeeded::CandidateQuote::TrafficSource::measured && term.scope.empty()) {
+      if (refuse_reason) *refuse_reason = missing_scope_msg;
+      return false;
+    }
+    return true;
+  }
+  if (!MemoryNeeded::CandidateQuote::unit_valid_for_phase(term.unit, term.phase)) {
+    if (refuse_reason) *refuse_reason = wrong_unit_msg;
+    return false;
+  }
+  if (term.source == MemoryNeeded::CandidateQuote::TrafficSource::measured && term.scope.empty()) {
+    if (refuse_reason) *refuse_reason = missing_scope_msg;
     return false;
   }
   if (term.bytes > 0 && term.source != MemoryNeeded::CandidateQuote::TrafficSource::estimate &&
@@ -631,34 +685,8 @@ bool validate_disk_read_term(const MemoryNeeded::CandidateQuote::DiskReadTerm& t
   }
   return true;
 }
-int traffic_source_conservatism(MemoryNeeded::CandidateQuote::TrafficSource s) {
-  using Source = MemoryNeeded::CandidateQuote::TrafficSource;
-  if (s == Source::estimate) return 2;
-  if (s == Source::measured) return 1;
-  return 0;  // backend_exact
-}
-bool merge_traffic_term(std::optional<MemoryNeeded::CandidateQuote::TrafficTerm>& acc,
-                        std::vector<std::string>& scopes, const MemoryNeeded::CandidateQuote::TrafficTerm& add,
-                        std::string* refuse_reason) {
-  if (!add.scope.empty()) scopes.push_back(add.scope);
-  if (!acc) {
-    acc = add;
-    return true;
-  }
-  if (acc->unit != add.unit) {
-    if (refuse_reason) *refuse_reason = "mismatched drafter traffic units across active drafters";
-    return false;
-  }
-  acc->bytes = sat_add_u64(acc->bytes, add.bytes);
-  if (traffic_source_conservatism(add.source) > traffic_source_conservatism(acc->source)) acc->source = add.source;
-  std::sort(scopes.begin(), scopes.end());
-  scopes.erase(std::unique(scopes.begin(), scopes.end()), scopes.end());
-  acc->scope.clear();
-  for (size_t i = 0; i < scopes.size(); ++i) {
-    if (i > 0) acc->scope += '+';
-    acc->scope += scopes[i];
-  }
-  return true;
+bool needs_measured_link_rate(const MemoryNeeded::CandidateQuote::TrafficTerm& term) {
+  return term.applies && term.bytes > 0 && term.source != MemoryNeeded::CandidateQuote::TrafficSource::estimate;
 }
 }  // namespace
 
@@ -729,14 +757,35 @@ bool MemoryTable::Full::default_model_set_matches() const {
   return !last_active_drafters_ || *last_active_drafters_ == compute_active_drafters(entries_, demoted_);
 }
 
+MemoryTable::Full::BillSignature MemoryTable::Full::bill_signature(const MemoryNeeded::CandidateQuote& q) {
+  BillSignature s;
+  s.device_bytes = q.device_bytes;
+  s.host_pinned_bytes = q.host_pinned_bytes;
+  s.host_pageable_bytes = q.host_pageable_bytes;
+  s.session = q.session;
+  s.workspace_bytes = q.workspace_bytes;
+  s.return_bytes = q.return_bytes;
+  return s;
+}
+
+void MemoryTable::Full::sync_issued_bills_epoch() const {
+  if (issued_bills_epoch_ != epoch_) {
+    issued_bills_.clear();
+    issued_bills_epoch_ = epoch_;
+  }
+}
+
 bool MemoryTable::Full::is_current(const MemoryNeeded& quote) const {
   if (!refresh_epoch()) return false;
   if (quote.epoch != epoch_) return false;
-  for (const auto& c : quote.candidates) {
-    if (c.epoch != epoch_) return false;
-  }
   if (!last_snapshot_ || quote.resource_generation != last_snapshot_->resource_generation) return false;
   if (!last_active_drafters_ || quote.active_drafters != *last_active_drafters_) return false;
+  for (const auto& c : quote.candidates) {
+    if (c.epoch != epoch_) return false;
+    if (c.quote_id.empty() || c.quote_id != c.canonical_quote_id()) return false;
+    if (c.resource_generation != quote.resource_generation) return false;
+    if (c.active_drafters != quote.active_drafters) return false;
+  }
   return true;
 }
 
@@ -856,24 +905,30 @@ std::optional<MemoryNeeded> MemoryTable::Full::quote_one(const InterimQuoteReque
     std::string term_reason;
     if (!validate_traffic_term(*mtp->prefill_context_traffic, TrafficPhase::prefill,
                                "MTP prefill_context_traffic must have prefill phase",
+                               "MTP prefill_context_traffic unit invalid for prefill phase",
                                "measured MTP traffic missing scope", &term_reason) ||
         !validate_traffic_term(*mtp->decode_context_traffic, TrafficPhase::decode,
                                "MTP decode_context_traffic must have decode phase",
+                               "MTP decode_context_traffic unit invalid for decode phase",
                                "measured MTP traffic missing scope", &term_reason) ||
         !validate_traffic_term(*mtp->decode_predict_traffic, TrafficPhase::decode,
                                "MTP decode_predict_traffic must have decode phase",
+                               "MTP decode_predict_traffic unit invalid for decode phase",
                                "measured MTP traffic missing scope", &term_reason))
       return refuse(term_reason);
-    if (mtp->bills.prefill_kv_bytes > 0 && mtp->prefill_context_traffic->bytes != mtp->bills.prefill_kv_bytes)
-      return refuse("inconsistent MTP traffic: prefill_context_traffic bytes != bills.prefill_kv_bytes");
-    if (mtp->bills.decode_kv_bytes > 0 && mtp->decode_context_traffic->bytes != mtp->bills.decode_kv_bytes)
-      return refuse("inconsistent MTP traffic: decode_context_traffic bytes != bills.decode_kv_bytes");
-    if (mtp->bills.decode_predict_bytes > 0 && mtp->decode_predict_traffic->bytes != mtp->bills.decode_predict_bytes)
-      return refuse("inconsistent MTP traffic: decode_predict_traffic bytes != bills.decode_predict_bytes");
-    const bool mtp_traffic_active = mtp->prefill_context_traffic->bytes > 0 ||
-                                    mtp->decode_context_traffic->bytes > 0 ||
-                                    mtp->decode_predict_traffic->bytes > 0;
-    if (mtp_traffic_active && !has_positive_link_rate(snapshot))
+    if (mtp->bills.prefill_kv_bytes > 0 &&
+        (!mtp->prefill_context_traffic->applies || mtp->prefill_context_traffic->bytes != mtp->bills.prefill_kv_bytes))
+      return refuse("inconsistent MTP traffic: prefill_context_traffic inconsistent with bills.prefill_kv_bytes");
+    if (mtp->bills.decode_kv_bytes > 0 &&
+        (!mtp->decode_context_traffic->applies || mtp->decode_context_traffic->bytes != mtp->bills.decode_kv_bytes))
+      return refuse("inconsistent MTP traffic: decode_context_traffic inconsistent with bills.decode_kv_bytes");
+    if (mtp->bills.decode_predict_bytes > 0 &&
+        (!mtp->decode_predict_traffic->applies || mtp->decode_predict_traffic->bytes != mtp->bills.decode_predict_bytes))
+      return refuse("inconsistent MTP traffic: decode_predict_traffic inconsistent with bills.decode_predict_bytes");
+    const bool mtp_needs_rate = needs_measured_link_rate(*mtp->prefill_context_traffic) ||
+                                needs_measured_link_rate(*mtp->decode_context_traffic) ||
+                                needs_measured_link_rate(*mtp->decode_predict_traffic);
+    if (mtp_needs_rate && !has_positive_link_rate(snapshot))
       return refuse("no measured link rate: MTP traffic unknown");
     mtp_prefill_context_traffic = mtp->prefill_context_traffic;
     mtp_decode_context_traffic = mtp->decode_context_traffic;
@@ -887,33 +942,27 @@ std::optional<MemoryNeeded> MemoryTable::Full::quote_one(const InterimQuoteReque
     extra_session.host_pageable_bytes =
         sat_add_u64(extra_session.host_pageable_bytes, mtp->session.host_pageable_bytes);
   }
-  std::optional<TrafficTerm> drafter_prefill_traffic;
-  std::optional<TrafficTerm> drafter_decode_traffic;
-  std::vector<std::string> drafter_prefill_scopes;
-  std::vector<std::string> drafter_decode_scopes;
+  std::vector<MemoryNeeded::CandidateQuote::DrafterTraffic> drafter_traffic;
+  bool drafter_needs_rate = false;
   for (int id : active_drafters) {
     if (!backend_.drafter_quote) return refuse("no drafter quote: external drafter present, backend drafter_quote missing");
     auto dq = backend_.drafter_quote(id, req);
     if (!dq) return refuse("no drafter quote for candidate: drafter bytes unknown, never guessed");
-    if (!dq->prefill_traffic && !dq->decode_traffic)
-      return refuse("missing drafter traffic quote");
+    if (!dq->prefill_traffic || !dq->decode_traffic)
+      return refuse("missing drafter traffic quote: both prefill and decode phases must be stated explicitly");
     std::string term_reason;
-    if (dq->prefill_traffic) {
-      if (!validate_traffic_term(*dq->prefill_traffic, TrafficPhase::prefill,
-                                 "drafter prefill_traffic must have prefill phase",
-                                 "measured drafter traffic missing scope", &term_reason))
-        return refuse(term_reason);
-      if (!merge_traffic_term(drafter_prefill_traffic, drafter_prefill_scopes, *dq->prefill_traffic, &term_reason))
-        return refuse(term_reason);
-    }
-    if (dq->decode_traffic) {
-      if (!validate_traffic_term(*dq->decode_traffic, TrafficPhase::decode,
-                                 "drafter decode_traffic must have decode phase",
-                                 "measured drafter traffic missing scope", &term_reason))
-        return refuse(term_reason);
-      if (!merge_traffic_term(drafter_decode_traffic, drafter_decode_scopes, *dq->decode_traffic, &term_reason))
-        return refuse(term_reason);
-    }
+    if (!validate_traffic_term(*dq->prefill_traffic, TrafficPhase::prefill,
+                               "drafter prefill_traffic must have prefill phase",
+                               "drafter prefill_traffic unit invalid for prefill phase",
+                               "measured drafter traffic missing scope", &term_reason) ||
+        !validate_traffic_term(*dq->decode_traffic, TrafficPhase::decode,
+                               "drafter decode_traffic must have decode phase",
+                               "drafter decode_traffic unit invalid for decode phase",
+                               "measured drafter traffic missing scope", &term_reason))
+      return refuse(term_reason);
+    if (needs_measured_link_rate(*dq->prefill_traffic) || needs_measured_link_rate(*dq->decode_traffic))
+      drafter_needs_rate = true;
+    drafter_traffic.push_back(MemoryNeeded::CandidateQuote::DrafterTraffic{id, *dq->prefill_traffic, *dq->decode_traffic});
     extra_device = sat_add_u64(extra_device, dq->device_bytes);
     extra_pinned = sat_add_u64(extra_pinned, dq->host_pinned_bytes);
     extra_pageable = sat_add_u64(extra_pageable, dq->host_pageable_bytes);
@@ -923,9 +972,6 @@ std::optional<MemoryNeeded> MemoryTable::Full::quote_one(const InterimQuoteReque
     extra_session.host_pageable_bytes =
         sat_add_u64(extra_session.host_pageable_bytes, dq->session.host_pageable_bytes);
   }
-  const uint64_t drafter_link_total = sat_add_u64(
-      drafter_prefill_traffic ? drafter_prefill_traffic->bytes : 0,
-      drafter_decode_traffic ? drafter_decode_traffic->bytes : 0);
   if (has_kv) {
     bool target_kv_bytes = false;
     for (const auto& e : entries_) {
@@ -949,10 +995,13 @@ std::optional<MemoryNeeded> MemoryTable::Full::quote_one(const InterimQuoteReque
     if (!ple) return refuse("no PLE quote for candidate: table bytes unknown, never guessed");
     if (has_ram_offgpu_table && (!ple->prefill_link_traffic || !ple->decode_link_traffic))
       return refuse("missing PLE link traffic quote: off-GPU RAM tables need prefill and decode link traffic");
+    if (ple->prefill_link_traffic.has_value() != ple->decode_link_traffic.has_value())
+      return refuse("incomplete PLE traffic quote: both prefill and decode phases must be stated explicitly");
     std::string term_reason;
     if (ple->prefill_link_traffic) {
       if (!validate_traffic_term(*ple->prefill_link_traffic, TrafficPhase::prefill,
                                  "PLE prefill_link_traffic must have prefill phase",
+                                 "PLE prefill_link_traffic unit invalid for prefill phase",
                                  "measured PLE link traffic missing scope", &term_reason))
         return refuse(term_reason);
       ple_prefill_traffic = ple->prefill_link_traffic;
@@ -960,6 +1009,7 @@ std::optional<MemoryNeeded> MemoryTable::Full::quote_one(const InterimQuoteReque
     if (ple->decode_link_traffic) {
       if (!validate_traffic_term(*ple->decode_link_traffic, TrafficPhase::decode,
                                  "PLE decode_link_traffic must have decode phase",
+                                 "PLE decode_link_traffic unit invalid for decode phase",
                                  "measured PLE link traffic missing scope", &term_reason))
         return refuse(term_reason);
       ple_decode_traffic = ple->decode_link_traffic;
@@ -975,9 +1025,12 @@ std::optional<MemoryNeeded> MemoryTable::Full::quote_one(const InterimQuoteReque
       if (staging > *snapshot.disk_staging_budget)
         return refuse("disk staging over budget: PLE disk staging exceeds staging room");
     }
+    if (ple->prefill_disk_reads.has_value() != ple->decode_disk_reads.has_value())
+      return refuse("incomplete PLE traffic quote: both prefill and decode disk read phases must be stated explicitly");
     if (ple->prefill_disk_reads) {
       if (!validate_disk_read_term(*ple->prefill_disk_reads, TrafficPhase::prefill,
                                    "PLE prefill_disk_reads must have prefill phase",
+                                   "PLE prefill_disk_reads unit invalid for prefill phase",
                                    "measured PLE disk reads missing scope", &term_reason))
         return refuse(term_reason);
       ple_prefill_disk_reads = ple->prefill_disk_reads;
@@ -985,6 +1038,7 @@ std::optional<MemoryNeeded> MemoryTable::Full::quote_one(const InterimQuoteReque
     if (ple->decode_disk_reads) {
       if (!validate_disk_read_term(*ple->decode_disk_reads, TrafficPhase::decode,
                                    "PLE decode_disk_reads must have decode phase",
+                                   "PLE decode_disk_reads unit invalid for decode phase",
                                    "measured PLE disk reads missing scope", &term_reason))
         return refuse(term_reason);
       ple_decode_disk_reads = ple->decode_disk_reads;
@@ -1007,6 +1061,7 @@ std::optional<MemoryNeeded> MemoryTable::Full::quote_one(const InterimQuoteReque
   MemoryNeeded::CandidateQuote qc;
   qc.candidate_id = new_id;
   qc.epoch = epoch_;
+  qc.resource_generation = snapshot.resource_generation;
   qc.rows_per_pass = req.rows_per_pass;
   qc.workspace_bytes = *workspace_bytes;
   qc.device_bytes = sat_add_u64(sat_add_u64(cand_device, extra_device), ple_device);
@@ -1017,15 +1072,14 @@ std::optional<MemoryNeeded> MemoryTable::Full::quote_one(const InterimQuoteReque
   qc.session.host_pageable_bytes = sat_add_u64(sess_pageable, extra_session.host_pageable_bytes);
   qc.qsa_round_bytes = seq->qsa_round_bytes;
   qc.qsa_prompt_bytes = seq->qsa_prompt_bytes;
-  qc.qsa_decode_traffic = TrafficTerm{seq->qsa_round_bytes, TrafficPhase::decode, TrafficUnit::bytes_per_round,
+  qc.qsa_decode_traffic = TrafficTerm{seq->qsa_round_bytes, TrafficPhase::decode, TrafficUnit::bytes_per_row,
                                       qsa_decode_source, qsa_decode_scope};
   qc.qsa_prefill_traffic = TrafficTerm{seq->qsa_prompt_bytes, TrafficPhase::prefill, TrafficUnit::bytes_per_row,
                                        qsa_prefill_source, qsa_prefill_scope};
   qc.mtp_prefill_context_traffic = mtp_prefill_context_traffic;
   qc.mtp_decode_context_traffic = mtp_decode_context_traffic;
   qc.mtp_decode_predict_traffic = mtp_decode_predict_traffic;
-  qc.drafter_prefill_traffic = drafter_prefill_traffic;
-  qc.drafter_decode_traffic = drafter_decode_traffic;
+  qc.drafter_traffic = std::move(drafter_traffic);
   qc.ple_prefill_traffic = ple_prefill_traffic;
   qc.ple_decode_traffic = ple_decode_traffic;
   qc.ple_prefill_disk_reads = ple_prefill_disk_reads;
@@ -1034,6 +1088,10 @@ std::optional<MemoryNeeded> MemoryTable::Full::quote_one(const InterimQuoteReque
   qc.upload_bytes = upload_bytes;
   qc.return_bytes = req.return_bytes;
   qc.max_ctx = req.layout.max_ctx;
+  qc.kv_storage_method = req.layout.method;
+  qc.kv_storage_method_argument = req.layout.method_arg;
+  qc.kv_copy_host = req.layout.copy_host;
+  qc.active_drafters = active_drafters;
   qc.committed_sessions = req.committed_sessions;
   qc.pre_open = req.pre_open;
   qc.gpu_layers = req.gpu_layers;
@@ -1044,6 +1102,7 @@ std::optional<MemoryNeeded> MemoryTable::Full::quote_one(const InterimQuoteReque
   qc.order = req.order;
   qc.cold_path = req.cold_path;
   qc.borrow_target = req.borrow_target;
+  qc.quote_id = qc.canonical_quote_id();
   out.candidates = {qc};
   // Full host totals AFTER folding every target, MTP, drafter, PLE, and disk
   // staging byte (capacity and session). Missing pinned/pageable rooms refuse
@@ -1087,10 +1146,10 @@ std::optional<MemoryNeeded> MemoryTable::Full::quote_one(const InterimQuoteReque
     if (total_need > *snapshot.total_host_budget)
       return refuse("over OS combined host budget: weights, session, PLE and staging exceed total room");
   }
-  const bool ple_link_active =
-      (ple_prefill_traffic && ple_prefill_traffic->bytes > 0) ||
-      (ple_decode_traffic && ple_decode_traffic->bytes > 0);
-  if ((drafter_link_total > 0 || ple_link_active) && !has_positive_link_rate(snapshot))
+  const bool ple_needs_rate =
+      (ple_prefill_traffic && needs_measured_link_rate(*ple_prefill_traffic)) ||
+      (ple_decode_traffic && needs_measured_link_rate(*ple_decode_traffic));
+  if ((drafter_needs_rate || ple_needs_rate) && !has_positive_link_rate(snapshot))
     return refuse("no measured link rate: off-GPU PLE or drafter transfer unknown");
   return out;
 }
@@ -1128,6 +1187,7 @@ std::optional<MemoryNeeded> MemoryTable::Full::memory_needed(const InterimQuoteR
   } else if (!last_active_drafters_) {
     last_active_drafters_ = active_drafters;
   }
+  sync_issued_bills_epoch();
   std::string reason;
   auto quoted = quote_one(req, *snapshot_before, demoted_, &reason);
   if (!quoted) {
@@ -1135,6 +1195,7 @@ std::optional<MemoryNeeded> MemoryTable::Full::memory_needed(const InterimQuoteR
     if (!snapshot_after || *snapshot_after != *snapshot_before) {
       advance_epoch();
       last_snapshot_ = snapshot_after;
+      sync_issued_bills_epoch();
       return refuse("resource snapshot changed during quote: epoch advanced, re-quote required");
     }
     if (refuse_reason) *refuse_reason = reason;
@@ -1144,8 +1205,17 @@ std::optional<MemoryNeeded> MemoryTable::Full::memory_needed(const InterimQuoteR
   if (!snapshot_after || *snapshot_after != *snapshot_before) {
     advance_epoch();
     last_snapshot_ = snapshot_after;
+    sync_issued_bills_epoch();
     return refuse("resource snapshot changed during quote: epoch advanced, re-quote required");
   }
+  const auto& qc = quoted->candidates.front();
+  const BillSignature sig = bill_signature(qc);
+  if (const auto it = issued_bills_.find(qc.quote_id); it != issued_bills_.end() && it->second != sig) {
+    advance_epoch();
+    sync_issued_bills_epoch();
+    return refuse("bill changed for identical quote_id at same epoch: epoch advanced, re-quote required");
+  }
+  issued_bills_[qc.quote_id] = sig;
   return quoted;
 }
 
@@ -1184,6 +1254,7 @@ std::optional<MemoryNeeded> MemoryTable::Full::quote_batch(const std::vector<Int
   } else if (!last_active_drafters_) {
     last_active_drafters_ = active_drafters;
   }
+  sync_issued_bills_epoch();
   MemoryNeeded merged;
   merged.epoch = epoch_;
   merged.resource_generation = snapshot_before->resource_generation;
@@ -1193,6 +1264,7 @@ std::optional<MemoryNeeded> MemoryTable::Full::quote_batch(const std::vector<Int
   merged.pinned_host_budget = snapshot_before->pinned_host_budget;
   merged.pageable_host_budget = snapshot_before->pageable_host_budget;
   merged.total_host_budget = snapshot_before->total_host_budget;
+  std::map<std::string, BillSignature> batch_bills;
   std::string last_reason;
   bool any = false;
   for (const auto& req : reqs) {
@@ -1202,7 +1274,20 @@ std::optional<MemoryNeeded> MemoryTable::Full::quote_batch(const std::vector<Int
       last_reason = reason;
       continue;
     }
+    const auto& qc = one->candidates.front();
+    const BillSignature sig = bill_signature(qc);
+    if (const auto it = issued_bills_.find(qc.quote_id); it != issued_bills_.end() && it->second != sig) {
+      advance_epoch();
+      sync_issued_bills_epoch();
+      return refuse("bill changed for identical quote_id at same epoch: epoch advanced, re-quote required");
+    }
+    if (const auto it = batch_bills.find(qc.quote_id); it != batch_bills.end() && it->second != sig) {
+      advance_epoch();
+      sync_issued_bills_epoch();
+      return refuse("bill changed for identical quote_id at same epoch: epoch advanced, re-quote required");
+    }
     if (!any) {
+      batch_bills[qc.quote_id] = sig;
       merged = std::move(*one);
       any = true;
     } else {
@@ -1220,6 +1305,7 @@ std::optional<MemoryNeeded> MemoryTable::Full::quote_batch(const std::vector<Int
         last_reason = "conflicting workspace bytes for same rows_per_pass in batch";
         continue;
       }
+      batch_bills[qc.quote_id] = sig;
       merged.candidates.push_back(one->candidates.front());
       for (const auto& w : one->workspace) {
         bool known = false;
@@ -1238,6 +1324,7 @@ std::optional<MemoryNeeded> MemoryTable::Full::quote_batch(const std::vector<Int
     if (!snapshot_after || *snapshot_after != *snapshot_before) {
       advance_epoch();
       last_snapshot_ = snapshot_after;
+      sync_issued_bills_epoch();
       return refuse("resource snapshot changed during quote: epoch advanced, re-quote required");
     }
     if (refuse_reason) *refuse_reason = last_reason.empty() ? "no quotable candidate" : last_reason;
@@ -1247,7 +1334,11 @@ std::optional<MemoryNeeded> MemoryTable::Full::quote_batch(const std::vector<Int
   if (!snapshot_after || *snapshot_after != *snapshot_before) {
     advance_epoch();
     last_snapshot_ = snapshot_after;
+    sync_issued_bills_epoch();
     return refuse("resource snapshot changed mid-batch: epoch advanced, re-quote required");
+  }
+  for (const auto& c : merged.candidates) {
+    issued_bills_[c.quote_id] = bill_signature(c);
   }
   return merged;
 }
