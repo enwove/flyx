@@ -305,6 +305,7 @@ flyx_add_unit_test(gguf_models_test models/gguf_test.cpp)
 flyx_add_unit_test(dflash2_models_test models/drafters/dflash2_test.cpp)
 flyx_add_unit_test(dv_models_test models/dv_test.cpp)
 flyx_add_unit_test(llama_models_test models/llama/llama_test.cpp)
+flyx_add_unit_test(layer_work_test models/layer_work_test.cpp)
 flyx_add_unit_test(gguf_e2e_test e2e/gguf_test.cpp)
 flyx_add_unit_test(vision_test e2e/vision_test.cpp)
 add_dependencies(vision_test flyx-cpu_ref)
@@ -640,6 +641,8 @@ set_tests_properties(vision PROPERTIES WORKING_DIRECTORY "$<TARGET_FILE_DIR:visi
 # every layer, their rank and scale; headers and tensors that do not fit refused.  nodv: without tiny_llama_dv_lora.flyx
 # (DV's assets: llama_models_dv in tests/dv.cmake runs the rest).
 add_test(NAME llama_models COMMAND llama_models_test ${ASSETS} nodv)
+# Per-layer layer_work formulas beside each layer kind's model code (CPU-only).
+add_test(NAME layer_work COMMAND layer_work_test)
 # A V-LoRA alone (scale 0.5): its tensors are export_dv.py --vlora's (bifill-dv's checkpoint's, byte for byte), as the
 # reference loads them.
 flyx_add_py_test(lora_convert ${CMAKE_SOURCE_DIR}/tests/python/convert/check_dv_convert.py PY_FLAGS -I

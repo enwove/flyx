@@ -12,6 +12,7 @@
 #include <string_view>
 #include <vector>
 
+#include "core/interfaces/layer_work.h"
 #include "core/interfaces/vision.h"
 #include "flyx/backend_abi.h"
 
@@ -106,6 +107,12 @@ class Model {
   virtual std::shared_ptr<const VisionAdapter> vision_shared() const { return nullptr; }
   // Vision encoder execution graph (FLYX_PHASE_VISION): stem -> ViT layers -> projector/merger.
   virtual std::vector<flyx_node> vision_program() const { return {}; }
+
+  // One layer's work for r rows from position p (2D offload L3 pricing): the
+  // ordered dependent stages from the L2 placement, execution shape, and
+  // routing data. Optional so existing stub models keep compiling; each real
+  // model class implements it next to its layer kind's code in models/.
+  virtual LayerWork layer_work(const LayerWorkInput&) const { return {}; }
 };
 
 // The model in a file, by its architecture, with the drafters asked for.

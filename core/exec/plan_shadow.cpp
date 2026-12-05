@@ -110,41 +110,34 @@ nlohmann::ordered_json offload_candidate_json(const plan::OffloadCandidate& p) {
   nlohmann::ordered_json j{{"candidate_id", p.candidate_id},
                            {"gpu_layers", p.gpu_layers},
                            {"gpu_experts_per_layer", p.gpu_experts_per_layer},
-                           {"rows_per_pass", p.rows_per_pass}};
-  // Totals are absent (null, never 0) where a pass lacked a wall or compute quote.
+                           {"rows_per_pass", p.rows_per_pass},
+                           {"quote_epoch", p.quote_epoch},
+                           {"quote_id", p.quote_id}};
+  // Totals are absent (null, never 0) where a pass lacked evidence; ranked
+  // output never holds them that way.
   j["whole_ms"] = p.whole_ms ? nlohmann::ordered_json(*p.whole_ms) : nlohmann::ordered_json(nullptr);
   j["prefill_ms"] = p.prefill_ms ? nlohmann::ordered_json(*p.prefill_ms) : nlohmann::ordered_json(nullptr);
   j["decode_ms"] = p.decode_ms;
   j["switch_ms"] = p.switch_ms;
-  j["link_bytes"] = p.link_bytes;
-  j["partial_link_ms"] = p.partial_link_ms;
+  j["ttft_ms"] = p.ttft_ms;
+  j["ms_per_token"] = p.ms_per_token;
+  j["has_estimates"] = p.has_estimates;
+  j["authorized_for_execution"] = p.authorized_for_execution;
   j["covered"] = p.covered;
-  j["compute_quoted"] = p.compute_quoted;
-  j["workspace_quoted"] = p.workspace_quoted;
   j["timing_looks_wrong"] = p.timing_looks_wrong;
   return j;
 }
 
-nlohmann::ordered_json timing_anomaly_kind_json(plan::StartupMeasurements::Kind kind) {
-  using Kind = plan::StartupMeasurements::Kind;
-  switch (kind) {
-    case Kind::wall_end_to_end:
-      return "wall_end_to_end";
-    case Kind::compute_only:
-      return "compute_only";
-    case Kind::compute_lower_bound:
-      return "compute_lower_bound";
-  }
-  return "unknown";
-}
-
 nlohmann::ordered_json timing_anomaly_json(const plan::WiderIsSlower& a) {
-  nlohmann::ordered_json j{{"kind", timing_anomaly_kind_json(a.kind)},
-                                {"scope", a.scope},
-                                {"narrower_rows", a.narrower_rows},
-                                {"wider_rows", a.wider_rows},
-                                {"narrower_ms_per_row", a.narrower_ms_per_row},
-                                {"wider_ms_per_row", a.wider_ms_per_row}};
+  nlohmann::ordered_json j{{"scope", a.scope},
+                           {"narrower_rows", a.narrower_rows},
+                           {"wider_rows", a.wider_rows},
+                           {"narrower_ms_per_row", a.narrower_ms_per_row},
+                           {"wider_ms_per_row", a.wider_ms_per_row},
+                           {"stage_id", a.stage_id},
+                           {"formula_ms", a.formula_ms},
+                           {"measured_ms", a.measured_ms},
+                           {"is_formula_gap", a.is_formula_gap}};
   j["candidate_id"] = a.candidate_id;
   j["pass_pos"] = a.pass_pos ? nlohmann::ordered_json(*a.pass_pos) : nlohmann::ordered_json(nullptr);
   return j;
@@ -714,16 +707,17 @@ std::string plan_record_text(const PlanRecord& r) {
         best = &f;
     if (best) row(*best);
   }
-  // rank_candidates' top candidates (P0: recorded only, empty until P1 wires the load path).
+  // rank_candidates' top candidates (recorded only, empty until the load path wires the selector).
   for (const auto& p : r.top_candidates) {
     if (p.whole_ms) {
-      std::snprintf(buf, sizeof(buf), " | candidate %s: whole %.0f ms (prefill %.0f, decode %.0f, switch %.0f)%s%s%s",
+      std::snprintf(buf, sizeof(buf), " | candidate %s: whole %.0f ms (prefill %.0f, decode %.0f, switch %.0f)%s%s%s%s",
                     p.candidate_id.c_str(), *p.whole_ms, p.prefill_ms ? *p.prefill_ms : 0.0, p.decode_ms, p.switch_ms,
-                    p.compute_quoted ? "" : " compute-unquoted", p.covered ? "" : " exposed-or-unknown",
+                    p.has_estimates ? " estimated" : "", p.covered ? "" : " exposed-or-unknown",
+                    p.authorized_for_execution ? " authorized" : "",
                     p.timing_looks_wrong ? " timing-looks-wrong" : "");
     } else {
-      std::snprintf(buf, sizeof(buf), " | candidate %s: partial, link %.0f ms + decode %.0f + switch %.0f (compute unquoted)",
-                    p.candidate_id.c_str(), p.partial_link_ms, p.decode_ms, p.switch_ms);
+      std::snprintf(buf, sizeof(buf), " | candidate %s: partial, decode %.0f + switch %.0f (evidence incomplete)",
+                    p.candidate_id.c_str(), p.decode_ms, p.switch_ms);
     }
     s += buf;
   }
@@ -798,9 +792,9 @@ std::string plan_record_json(const PlanRecord& r, bool compact) {
     pp.push_back({{"path", plan::cold_path_name(p.path)}, {"order", p.order}, {"rows", p.rows},
                   {"prompt_ms", p.prompt_ms}, {"memory_bytes", p.memory_bytes}, {"fits", p.fits}});
   j["prompt_plans"] = pp;
-  // P0's selector fields stay out of the default record until they carry
+  // The selector's fields stay out of the default record until they carry
   // data: an empty top_candidates/rejected_candidates/wider_is_slower emits no key, so the default
-  // telemetry payload is unchanged while P1 has not wired the load path.
+  // telemetry payload is unchanged while the load path has not wired the selector.
   if (!r.top_candidates.empty()) {
     nlohmann::ordered_json candidates = nlohmann::ordered_json::array();
     for (const auto& p : r.top_candidates) candidates.push_back(offload_candidate_json(p));

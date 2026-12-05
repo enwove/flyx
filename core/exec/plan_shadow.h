@@ -46,17 +46,16 @@ struct PlanRecord {
   double bus_cold = -1, bus_scan = -1, bus_exact = -1;
   std::vector<plan::Forecast> matched;   // every candidate, predicted from this request's measurements
   std::vector<plan::Forecast> at_start;  // ... from the basis it started with (empty for a process's first request)
-  // rank_candidates' top-3 for this request's candidate (P0: recorded, not wired).
-  // P1 fills it when the load path calls the selector; the old chooser above
+  // rank_candidates' top-3 for this request's candidate (recorded, not wired).
+  // Filled when the load path calls the selector; the old chooser above
   // stays the decision until then, so this changes no routing. Empty today.
   std::vector<plan::OffloadCandidate> top_candidates;
   // rank_candidates' refusals (candidate plus reason: unknown quotes, scope, or
   // budget/decode filters), so a future shadow writer can carry what the
-  // selector would not rank. P0 leaves it empty with top_candidates.
+  // selector would not rank. Empty with top_candidates.
   std::vector<plan::RejectedCandidate> rejected_candidates;
-  // rank_candidates' wider-is-slower measurements (a wider width timed slower per row
-  // than a narrower one in the same scope): diagnosis flags only, never
-  // ranking inputs. P0 leaves it empty with top_candidates.
+  // rank_candidates' formula-vs-measurement gaps and width anomalies: diagnosis
+  // flags only, never ranking inputs. Empty with top_candidates.
   std::vector<plan::WiderIsSlower> wider_is_slower;
   // The prompt's other execution orders, priced (not candidates: nothing runs them yet): passes of other rows on each
   // path, static (the load's workspace grown) or lent (scratch from the unwritten reservation for the prompt), and

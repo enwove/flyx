@@ -1,631 +1,883 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// L3 dependency-ordered pricing: LayerWork stages divided by SpeedTable rates
+// and scheduled on hardware timelines, then ordered by whole-session time.
 #include "core/plan/rank_candidates.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <limits>
-#include <map>
-#include <numeric>
+#include <utility>
 
 namespace flyx::plan {
 namespace {
 
-uint64_t sat_add(uint64_t a, uint64_t b) {
-  return a > UINT64_MAX - b ? UINT64_MAX : a + b;
+bool finite_positive(double v) { return std::isfinite(v) && v > 0; }
+
+std::string order_name(interfaces::PassOrder o) { return o == interfaces::PassOrder::layer_by_layer ? "LBL" : "PBP"; }
+
+std::string cold_name(interfaces::ColdPath c) {
+  switch (c) {
+    case interfaces::ColdPath::gpu_reads_ram:
+      return "R";
+    case interfaces::ColdPath::gpu_and_cpu:
+      return "B";
+    case interfaces::ColdPath::cpu:
+      return "C";
+  }
+  return "?";
 }
 
-// Explicit workspace quote for rows_per_pass; missing is unknown (never 0).
-bool workspace_at(const CandidateInputs& in, int rows_per_pass, uint64_t* bytes) {
-  for (const auto& w : in.ledger.workspace)
-    if (w.rows_per_pass == rows_per_pass) {
-      *bytes = w.bytes;
-      return true;
-    }
-  return false;
-}
+bool placement_equal(const Placement& a, const Placement& b) { return a == b; }
 
-// Placement prefix (L/E/D/H/S, without /R): used ONLY to group full-width
-// passes across nominal widths in WiderIsSlower; wall and overlap quotes bind
-// strictly to the full candidate_id including /R<rows_per_pass>.
-std::string level_id_of(const LedgerQuote::Level& level) {
-  char buf[160];
-  std::snprintf(buf, sizeof(buf), "L%d/E%d/D%d/H%d/S%d", level.gpu_layers, level.gpu_experts_per_layer,
-                level.device_positions, level.hosted_copies, level.strata_from);
+}  // namespace
+
+std::string placement_key(const Placement& p) {
+  char buf[256];
+  std::snprintf(buf, sizeof(buf), "L%d/E%d/R%d/%s/%s/K%d/C%d/D%d/H%d/F%d", p.gpu_layers, p.gpu_experts_per_layer,
+                p.rows_per_pass, order_name(p.order).c_str(), cold_name(p.cold_path).c_str(), p.gpu_kv_positions,
+                p.cpu_attention_positions, p.device_positions, p.hosted_copies, p.kv_full_precision_rows);
   return buf;
 }
 
-// Parses a full candidate_id (".../R<nominal>") into its placement prefix and
-// positive nominal rows_per_pass. Returns false if /R is absent or malformed.
-bool parse_nominal_rows(const std::string& candidate_id, std::string* level_prefix, int* nominal_rows) {
-  const size_t pos = candidate_id.rfind("/R");
-  if (pos == std::string::npos || pos == 0 || pos + 2 >= candidate_id.size()) return false;
-  int64_t val = 0;
-  for (size_t i = pos + 2; i < candidate_id.size(); ++i) {
-    const char c = candidate_id[i];
-    if (c < '0' || c > '9') return false;
-    val = val * 10 + (c - '0');
-    if (val > INT32_MAX) return false;
-  }
-  if (val <= 0) return false;
-  if (level_prefix) *level_prefix = candidate_id.substr(0, pos);
-  if (nominal_rows) *nominal_rows = int(val);
-  return true;
-}
+std::string offload_candidate_name(const OffloadCandidate& p) { return p.candidate_id; }
 
-// Quote sanity: matching scope, positive rows, and finite non-negative timing.
-// Non-finite (NaN / +-Inf) or negative timings are rejected everywhere.
-bool valid_quote(const StartupMeasurements::Quote& q, const std::string& scope) {
-  return q.scope == scope && q.rows > 0 && std::isfinite(q.ms) && q.ms >= 0.0;
-}
-
-// One selected sample: the entry's ms plus whether THAT entry grants
-// overlap. Overlap is never borrowed from a second entry and never inferred
-// across widths or candidates: it holds only where the single selected entry
-// carries overlap_evidenced with exact full candidate_id and pass position.
-struct Sample {
-  double ms = 0;
-  bool overlap = false;
-  bool found = false;
-};
-
-// Whether an entry may price serial compute for this full candidate and pass:
-// an entry set for another candidate or position never prices here (unknown
-// identity on the entry is the legacy fallback and may price serially, but
-// never wall time and never overlap credit).
-bool serial_compatible(const StartupMeasurements::Quote& q, const std::string& scope, const std::string& id,
-                       int at) {
-  if (!valid_quote(q, scope)) return false;
-  if (!q.candidate_id.empty() && q.candidate_id != id) return false;
-  if (q.pass_pos && *q.pass_pos != at) return false;
-  return true;
-}
-
-// Exact wall price for this full candidate_id, pass position, and actual pass
-// rows: non-empty exact full candidate_id match, explicit exact pass position,
-// exact measured rows. No interpolation, no wildcard: an untargeted or
-// stripped-prefix wall entry is a miss.
-Sample select_wall(const std::vector<StartupMeasurements::Quote>& quotes, const std::string& scope,
-                   const std::string& id, int at, int pass_rows) {
-  for (const auto& q : quotes) {
-    if (q.kind != StartupMeasurements::Kind::wall_end_to_end || !valid_quote(q, scope)) continue;
-    if (q.candidate_id.empty() || q.candidate_id != id) continue;
-    if (!q.pass_pos || *q.pass_pos != at) continue;
-    if (q.rows != pass_rows) continue;
-    return {q.ms, false, true};
-  }
-  return {};
-}
-
-// Compute (or bound) price for this full candidate_id, pass position, and
-// actual pass rows: the exact entry where one carries this full candidate_id
-// and position, else linear interpolation between bracketing entries of one
-// compatible identity group (most identified first). Overlap comes only from a
-// strict exact-identity match unanimously carrying it; interpolated widths
-// never claim overlap.
-Sample select_compute(const std::vector<StartupMeasurements::Quote>& quotes, StartupMeasurements::Kind kind,
-                      const std::string& scope, const std::string& id, int at, int pass_rows) {
-  std::vector<const StartupMeasurements::Quote*> exact;
-  for (const auto& q : quotes) {
-    if (q.kind != kind) continue;
-    if (!serial_compatible(q, scope, id, at)) continue;
-    if (q.rows == pass_rows) exact.push_back(&q);
-  }
-  if (!exact.empty()) {
-    // Prefer exact full candidate_id + pass_pos over less-identified entries;
-    // overlap holds only where strict matches unanimously carry overlap_evidenced.
-    const StartupMeasurements::Quote* strict = nullptr;
-    bool overlap = true;
-    for (const auto* q : exact) {
-      if (!q->candidate_id.empty() && q->candidate_id == id && q->pass_pos && *q->pass_pos == at) {
-        if (!strict) strict = q;
-        if (!q->overlap_evidenced) overlap = false;
-      }
-    }
-    if (strict) return {strict->ms, overlap, true};
-    for (const auto* q : exact)
-      if (q->candidate_id == id) return {q->ms, false, true};
-    for (const auto* q : exact)
-      if (q->pass_pos && *q->pass_pos == at) return {q->ms, false, true};
-    return {exact.front()->ms, false, true};
-  }
-  // Interpolation groups, most identified first; endpoints must share one
-  // compatible identity group, and interpolated widths earn no overlap.
-  struct Key {
-    std::string id;
-    std::optional<int> pos;
-  };
-  const Key keys[] = {{id, at}, {id, std::nullopt}, {"", at}, {"", std::nullopt}};
-  for (const auto& key : keys) {
-    const StartupMeasurements::Quote* lo = nullptr;
-    const StartupMeasurements::Quote* hi = nullptr;
-    for (const auto& q : quotes) {
-      if (q.kind != kind) continue;
-      if (!serial_compatible(q, scope, id, at)) continue;
-      if (q.candidate_id != key.id) continue;
-      if (q.pass_pos != key.pos) continue;
-      if (q.rows < pass_rows && (!lo || q.rows > lo->rows)) lo = &q;
-      if (q.rows > pass_rows && (!hi || q.rows < hi->rows)) hi = &q;
-    }
-    if (lo && hi) {
-      const double slope = (hi->ms - lo->ms) / double(hi->rows - lo->rows);
-      const double ms = lo->ms + slope * double(pass_rows - lo->rows);
-      if (std::isfinite(ms) && ms >= 0.0) return {ms, false, true};
-    }
-  }
-  return {};
-}
-
-int qsa_start_of(const JointShape& shape, const PlanPoint& p) {
-  const int sink = shape.qsa_sink();
-  return sink > 0 ? sink : p.device_positions;
-}
-
-PlanPoint plan_of(const CandidateInputs& in, const LedgerQuote::Level& level, int rows_per_pass, double qsa_prior) {
-  PlanPoint p;
-  p.experts = level.gpu_experts_per_layer;
-  p.device_positions = level.device_positions;
-  p.hosted = level.hosted_copies;
-  p.strata_from = level.strata_from;
-  p.rows = rows_per_pass;
-  p.qsa_round = qsa_prior;
-  p.qsa_prompt = qsa_prior;
-  p.max_ctx = in.workload.ctx;
-  return p;
-}
-
-std::string candidate_id_of(const LedgerQuote::Level& level, int rows_per_pass) {
-  char buf[160];
-  std::snprintf(buf, sizeof(buf), "L%d/E%d/D%d/H%d/S%d/R%d", level.gpu_layers,
-                level.gpu_experts_per_layer, level.device_positions, level.hosted_copies,
-                level.strata_from, rows_per_pass);
-  return buf;
-}
-
-bool decode_bound_holds(const JointShape& shape, const PlanPoint& p, const CandidateInputs& in, double rate,
-                        double tokens_per_round, int decode_rows) {
-  const double target_tok_s = in.workload.target_tok_s;
-  if (!(target_tok_s > 0)) return true;
-  // Units: rate is bytes/ms, target is tokens/s, so the round budget is
-  // 1000 * rate * tokens_per_round / target_tok_s bytes a round. The caller
-  // resolves the geometry (explicit plain decode or speculative yield) and
-  // refuses unknown geometry before this runs, so these are measured.
-  const double tpr = tokens_per_round;
-  const double budget = 1000.0 * tpr * rate / target_tok_s;
-  if (!std::isfinite(budget) || budget < 0.0) return false;
-  const int begin = in.workload.prompt_start + in.workload.prompt_rows;
-  const int end = begin + in.workload.decode_tokens;
-  if (end <= begin) return true;
-  const int rows = decode_rows;
-  std::vector<int> at = {begin, end};
-  for (const int b : {p.strata_from, p.device_positions, qsa_start_of(shape, p)})
-    for (const int d : {-1, 0, 1}) {
-      const int v = b + d;
-      if (v > begin && v < end) at.push_back(v);
-    }
-  std::sort(at.begin(), at.end());
-  at.erase(std::unique(at.begin(), at.end()), at.end());
-  for (const int v : at) {
-    const double bytes = round_link_bytes(shape, rows, p, v, in.measured.link.cold_cost, in.measured.link.other_cost);
-    if (!std::isfinite(bytes) || bytes < 0.0 || bytes > budget + 1e-6) return false;
-  }
-  return true;
-}
-
-// The grid step: lcm(align, base_rows), the smallest width that joins whole
-// base passes on an aligned grid (0 base: align alone). 0 where no legal
-// width exists.
-int64_t grid_step(int align, int base_rows) {
-  const int64_t a = std::max(1, align);
-  if (base_rows <= 0) return a;
-  const int64_t b = base_rows;
-  const int64_t g = std::gcd(a, b);
-  const int64_t step = a / g * b;
-  if (step <= 0 || step > INT32_MAX) return 0;
-  return step;
-}
-
-// Wider-is-slower pairs within one kind, scope, comparable identity, and pass
-// position: a wider width slower per row than a narrower one. Quotes compare
-// within the same exact candidate_id (e.g. tail vs full pass on one candidate,
-// or unidentified compute curves), and full-width passes (q.rows == nominal
-// rows of .../R<nominal>) also compare across nominal widths of the same
-// placement prefix and pass position. Kinds, scopes, placements, and positions
-// never compare across. Lower bounds are coverage evidence only and are never
-// checked here.
-std::vector<WiderIsSlower> find_timing_anomalies(const std::vector<StartupMeasurements::Quote>& quotes,
-                                                 StartupMeasurements::Kind kind, const std::string& scope) {
-  struct Key {
-    std::string id;
-    std::optional<int> pos;
-    bool operator<(const Key& o) const {
-      if (id != o.id) return id < o.id;
-      return pos < o.pos;
-    }
-  };
-  std::map<Key, std::vector<const StartupMeasurements::Quote*>> groups;
-  std::map<Key, std::vector<const StartupMeasurements::Quote*>> full_width_groups;
-  for (const auto& q : quotes) {
-    if (q.kind != kind || !valid_quote(q, scope)) continue;
-    std::string level_prefix;
-    int nominal_rows = 0;
-    const bool has_full_id = parse_nominal_rows(q.candidate_id, &level_prefix, &nominal_rows);
-    if (kind == StartupMeasurements::Kind::wall_end_to_end) {
-      if (!has_full_id || !q.pass_pos) continue;
-    } else {
-      if (!q.candidate_id.empty() && !has_full_id) continue;
-    }
-    groups[{q.candidate_id, q.pass_pos}].push_back(&q);
-    if (has_full_id && q.rows == nominal_rows) {
-      full_width_groups[{level_prefix, q.pass_pos}].push_back(&q);
-    }
-  }
-  std::vector<WiderIsSlower> out;
-  auto check_groups = [&](std::map<Key, std::vector<const StartupMeasurements::Quote*>>& map) {
-    for (auto& [key, run] : map) {
-      std::stable_sort(run.begin(), run.end(), [](const StartupMeasurements::Quote* a, const StartupMeasurements::Quote* b) {
-        return a->rows < b->rows;
-      });
-      run.erase(std::unique(run.begin(), run.end(),
-                            [](const StartupMeasurements::Quote* a, const StartupMeasurements::Quote* b) {
-                              return a->rows == b->rows;
-                            }),
-                run.end());
-      for (size_t i = 1; i < run.size(); ++i) {
-        const auto& narrow = *run[i - 1];
-        const auto& wide = *run[i];
-        if (narrow.rows <= 0 || wide.rows <= narrow.rows) continue;
-        const double narrow_per_row = narrow.ms / double(narrow.rows);
-        const double wide_per_row = wide.ms / double(wide.rows);
-        if (std::isfinite(narrow_per_row) && std::isfinite(wide_per_row) && wide_per_row > narrow_per_row)
-          out.push_back({kind, scope, key.id, key.pos, narrow.rows, wide.rows, narrow_per_row, wide_per_row});
-      }
-    }
-  };
-  check_groups(groups);
-  check_groups(full_width_groups);
+CandidateQuote requote_decode_after_prefill(const CandidateQuote& old, PhaseQuote new_decode,
+                                            std::optional<SwitchEdgeQuote> new_edge, uint64_t new_epoch,
+                                            uint64_t new_quote_id) {
+  CandidateQuote out = old;
+  out.epoch = new_epoch;
+  out.quote_id = new_quote_id;
+  out.decode = std::move(new_decode);
+  out.prefill_to_decode = std::move(new_edge);
+  // The old (epoch, quote_id) quote is never mutated in place: this returns a
+  // new quote; the caller keeps the old one untouched and re-checks gates.
   return out;
 }
 
-// Whether a priced pass of `tail` rows draws its cost from a suspect
-// interval of the same timing kind, candidate/placement, and pass position:
-// the quoted (or interpolated) time there is unphysical, so the candidate is
-// marked. Marking never changes the order.
-bool uses_timing_looks_wrong(int tail, int rows_per_pass, const std::vector<WiderIsSlower>& anomalies,
-                             StartupMeasurements::Kind kind, const std::string& id, const std::string& level_id,
-                             int at) {
-  for (const auto& a : anomalies) {
-    if (a.kind != kind) continue;
-    if (a.pass_pos && *a.pass_pos != at) continue;
-    if (a.candidate_id.empty() || a.candidate_id == id) {
-      if (tail >= a.narrower_rows && tail <= a.wider_rows) return true;
-    } else if (a.candidate_id == level_id) {
-      if (tail == rows_per_pass && (tail == a.narrower_rows || tail == a.wider_rows)) return true;
+namespace {
+
+// One priced stage: its duration plus how it was established.
+struct StagePrice {
+  bool ok = false;
+  std::string fail;
+  double ms = 0;
+  bool has_estimates = false;
+  bool measured = true;  // every input labeled measurement (no physics estimate)
+};
+
+const MeasuredStageSample* find_sample(const SpeedTable& speed, const interfaces::WorkStage& stage,
+                                       const std::string& pkey, int ctx_lo, int ctx_hi, int rows, int layer_index) {
+  for (const auto& s : speed.measured_stage_ms) {
+    if (s.device != stage.device) continue;
+    if (s.kernel != stage.kernel) continue;
+    if (s.placement_key != pkey) continue;
+    if (!(s.min_context_pos <= ctx_lo && ctx_hi <= s.max_context_pos)) continue;
+    if (!(s.min_rows <= rows && rows <= s.max_rows)) continue;
+    if (!s.timing_boundary.empty() && s.timing_boundary != stage.stage_id) continue;
+    if (s.layer_index >= 0 && s.layer_index != layer_index) continue;
+    if (!s.covered_stages.empty() &&
+        std::find(s.covered_stages.begin(), s.covered_stages.end(), stage.stage_id) == s.covered_stages.end())
+      continue;
+    if (!finite_positive(s.ms)) continue;
+    return &s;
+  }
+  return nullptr;
+}
+
+// Formula duration of one stage (no measurement). Fails where a required
+// rate or fixed cost is unknown: the candidate is then an incomplete
+// estimate, never ranked.
+StagePrice price_stage_formula(const interfaces::WorkStage& stage, const SpeedTable& speed, int cpu_threads) {
+  using Device = interfaces::WorkStage::Device;
+  StagePrice out;
+  out.ok = true;
+  const double bytes = stage.bytes;
+  const double flops = stage.flops;
+  auto need_rate = [&](const TimedValue& t, const char* what) -> const TimedValue* {
+    if (t.counted_by == TimeCountedBy::unknown || !finite_positive(t.value)) {
+      out.ok = false;
+      out.fail = std::string("incomplete estimate: ") + what + " unknown";
+      return nullptr;
+    }
+    if (t.counted_by != TimeCountedBy::measurement) out.measured = false;
+    if (t.counted_by == TimeCountedBy::physics_estimate) out.has_estimates = true;
+    return &t;
+  };
+  switch (stage.device) {
+    case Device::gpu: {
+      double t = 0;
+      if (bytes > 0) {
+        const TimedValue* r = need_rate(speed.vram_bytes_per_ms, "vram_bytes_per_ms");
+        if (!r) return out;
+        t = std::max(t, bytes / r->value);
+      } else if (bytes < 0 || !std::isfinite(bytes)) {
+        out.ok = false;
+        out.fail = "incomplete estimate: gpu stage has non-finite bytes";
+        return out;
+      }
+      if (flops > 0) {
+        const TimedValue f = speed.gpu_flops(stage.precision);
+        const TimedValue* r = need_rate(f, "gpu_flops_per_ms");
+        if (!r) return out;
+        t = std::max(t, flops / r->value);
+      } else if (flops < 0 || !std::isfinite(flops)) {
+        out.ok = false;
+        out.fail = "incomplete estimate: gpu stage has non-finite flops";
+        return out;
+      }
+      out.ms = t;
+      break;
+    }
+    case Device::cpu: {
+      if (!stage.cpu_items.empty()) {
+        // One item per cold expert, scheduled across cpu_threads: CPU
+        // compute ONLY (transfers and the merge are separate stages).
+        const int threads = std::max(1, cpu_threads);
+        double sum = 0, worst = 0;
+        for (const auto& item : stage.cpu_items) {
+          double item_ms = 0;
+          if (item.bytes > 0) {
+            const TimedValue* r = need_rate(speed.ram_bytes_per_ms, "ram_bytes_per_ms");
+            if (!r) return out;
+            item_ms = std::max(item_ms, item.bytes / r->value);
+          }
+          if (item.flops > 0) {
+            const TimedValue f = speed.cpu_flops(item.precision, 1);
+            const TimedValue* r = need_rate(f, "cpu_flops_per_ms");
+            if (!r) return out;
+            item_ms = std::max(item_ms, item.flops / r->value);
+          }
+          if (!(item.bytes >= 0) || !(item.flops >= 0)) {
+            out.ok = false;
+            out.fail = "incomplete estimate: cpu item has non-finite work";
+            return out;
+          }
+          sum += item_ms;
+          worst = std::max(worst, item_ms);
+        }
+        out.ms = std::max(worst, sum / double(threads));
+      } else {
+        double t = 0;
+        if (bytes > 0) {
+          const TimedValue* r = need_rate(speed.ram_bytes_per_ms, "ram_bytes_per_ms");
+          if (!r) return out;
+          t = std::max(t, bytes / r->value);
+        }
+        if (flops > 0) {
+          const TimedValue f = speed.cpu_flops(stage.precision, 1);
+          const TimedValue* r = need_rate(f, "cpu_flops_per_ms");
+          if (!r) return out;
+          t = std::max(t, flops / r->value);
+        }
+        out.ms = t;
+      }
+      break;
+    }
+    case Device::pcie_h2d:
+    case Device::pcie_d2h: {
+      if (bytes < 0 || !std::isfinite(bytes)) {
+        out.ok = false;
+        out.fail = "incomplete estimate: copy stage has non-finite bytes";
+        return out;
+      }
+      if (bytes == 0) {
+        out.ms = 0;
+        break;
+      }
+      bool interp = false;
+      const TimedValue r = speed.pcie_bytes_per_ms.at(stage.device == Device::pcie_h2d, stage.pinned_host, bytes,
+                                                      &interp);
+      if (r.counted_by == TimeCountedBy::unknown || !finite_positive(r.value)) {
+        out.ok = false;
+        out.fail = "incomplete estimate: pcie_bytes_per_ms unknown for this copy";
+        return out;
+      }
+      if (r.counted_by != TimeCountedBy::measurement) out.measured = false;
+      if (r.counted_by == TimeCountedBy::physics_estimate || interp) out.has_estimates = true;
+      out.ms = bytes / r.value;
+      if (stage.needs_copy_start) {
+        const TimedValue* c = need_rate(speed.copy_start_ms, "copy_start_ms");
+        if (!c) return out;
+        out.ms += c->value;
+      }
+      break;
+    }
+    case Device::disk: {
+      if (bytes < 0 || !std::isfinite(bytes)) {
+        out.ok = false;
+        out.fail = "incomplete estimate: disk stage has non-finite bytes";
+        return out;
+      }
+      if (bytes == 0) {
+        out.ms = 0;
+        break;
+      }
+      const TimedValue* r = need_rate(speed.disk_read_bytes_per_ms, "disk_read_bytes_per_ms");
+      if (!r) return out;
+      out.ms = bytes / r->value;
+      break;
+    }
+    case Device::host_ram_stage: {
+      if (bytes < 0 || !std::isfinite(bytes)) {
+        out.ok = false;
+        out.fail = "incomplete estimate: host stage has non-finite bytes";
+        return out;
+      }
+      if (bytes == 0) {
+        out.ms = 0;
+        break;
+      }
+      const TimedValue* r = need_rate(speed.ram_bytes_per_ms, "ram_bytes_per_ms");
+      if (!r) return out;
+      out.ms = bytes / r->value;
+      break;
     }
   }
-  return false;
+  if (stage.needs_sync) {
+    if (speed.sync_ms.counted_by == TimeCountedBy::unknown || !std::isfinite(speed.sync_ms.value) ||
+        speed.sync_ms.value < 0) {
+      out.ok = false;
+      out.fail = "incomplete estimate: sync_ms unknown";
+      return out;
+    }
+    if (speed.sync_ms.counted_by != TimeCountedBy::measurement) out.measured = false;
+    if (speed.sync_ms.counted_by == TimeCountedBy::physics_estimate) out.has_estimates = true;
+    out.ms += speed.sync_ms.value;
+  }
+  if (!std::isfinite(out.ms) || out.ms < 0) {
+    out.ok = false;
+    out.fail = "incomplete estimate: stage price is non-finite";
+    return out;
+  }
+  return out;
+}
+
+struct PhasePrice {
+  bool ok = false;
+  std::string reason;
+  double ms = 0;
+  bool has_estimates = false;
+  bool all_measured = true;
+};
+
+// One schedulable item: a stage of one layer's chunk.
+struct Item {
+  int layer = 0;
+  int chunk = 0;  // pass/chunk index; -1 for once-per-layer upload groups
+  int stage_idx = 0;
+  const interfaces::WorkStage* stage = nullptr;
+  int ctx_lo = 0;
+  int ctx_hi = 0;
+  int chunk_rows = 0;
+};
+
+int64_t item_key(int layer, int chunk, int stage_idx) {
+  return (int64_t(layer) << 32) | (int64_t(uint32_t(chunk + 1)) << 24) | int64_t(uint32_t(stage_idx));
+}
+
+bool is_upload_group_stage(const interfaces::WorkStage& s) {
+  return s.stage_id == "weight_upload" || s.stage_id == "weight_disk" || s.stage_id == "weight_host_stage";
+}
+
+PhasePrice price_phase(const PhaseQuote& phase, const SpeedTable& speed, const std::string& candidate_id,
+                       const std::string& scope, int prompt_rows, int context_pos, int cpu_threads,
+                       std::vector<WiderIsSlower>* anomalies) {
+  using Device = interfaces::WorkStage::Device;
+  PhasePrice out;
+  if (!phase.capacity_known) {
+    out.reason = "unknown capacity: L2 quoted no fit for this phase";
+    return out;
+  }
+  if (!phase.fits) {
+    out.reason = "over budget: this phase does not fit";
+    return out;
+  }
+  if (phase.layers.empty()) {
+    out.reason = "no layer work quoted for this phase";
+    return out;
+  }
+  const int width = phase.placement.rows_per_pass > 0 ? phase.placement.rows_per_pass : prompt_rows;
+  if (prompt_rows <= 0) {
+    out.ok = true;
+    out.ms = 0;
+    return out;
+  }
+  if (width <= 0) {
+    out.reason = "no pass width: rows_per_pass is missing or not positive";
+    return out;
+  }
+  const int chunks = (prompt_rows + width - 1) / width;
+  const bool vertical = phase.placement.order == interfaces::PassOrder::layer_by_layer;
+  const std::string pkey = placement_key(phase.placement);
+
+  // Build the execution order: uploads once per layer for vertical
+  // streaming, per pass otherwise; compute stages per chunk either way.
+  std::vector<Item> items;
+  for (size_t l = 0; l < phase.layers.size(); ++l) {
+    const auto& lw = phase.layers[l];
+    if (vertical) {
+      for (size_t s = 0; s < lw.stages.size(); ++s) {
+        const auto& st = lw.stages[s];
+        if (is_upload_group_stage(st)) {
+          items.push_back({int(l), -1, int(s), &st, context_pos, context_pos, 0});
+        }
+      }
+      for (int k = 0; k < chunks; ++k) {
+        const int c0 = k * width;
+        const int c1 = std::min(prompt_rows, c0 + width);
+        for (size_t s = 0; s < lw.stages.size(); ++s) {
+          const auto& st = lw.stages[s];
+          if (is_upload_group_stage(st)) continue;
+          items.push_back({int(l), k, int(s), &st, context_pos + c0, context_pos + c1, c1 - c0});
+        }
+      }
+    } else {
+      for (int k = 0; k < chunks; ++k) {
+        const int c0 = k * width;
+        const int c1 = std::min(prompt_rows, c0 + width);
+        for (size_t s = 0; s < lw.stages.size(); ++s) {
+          items.push_back({int(l), k, int(s), &lw.stages[s], context_pos + c0, context_pos + c1, c1 - c0});
+        }
+      }
+    }
+  }
+
+  // Whole-layer samples first: a sample declaring several of one layer's
+  // stages replaces them ONCE collectively (never double-counted).
+  struct Consumed {
+    int64_t key = 0;
+  };
+  std::vector<int64_t> consumed;
+  std::vector<double> whole_ms_by_layer(phase.layers.size(), -1.0);
+  std::vector<char> whole_used(phase.layers.size(), 0);
+  for (size_t l = 0; l < phase.layers.size(); ++l) {
+    const auto& lw = phase.layers[l];
+    for (const auto& s : speed.measured_stage_ms) {
+      if (s.covered_stages.size() < 2) continue;
+      if (s.layer_index >= 0 && s.layer_index != int(l)) continue;
+      if (s.placement_key != pkey) continue;
+      if (!s.timing_boundary.empty()) continue;  // whole-layer samples carry no single-stage boundary
+      if (!(s.min_context_pos <= context_pos && context_pos + prompt_rows <= s.max_context_pos)) continue;
+      if (!(s.min_rows <= width && width <= s.max_rows)) continue;
+      if (!finite_positive(s.ms)) continue;
+      // Covered stages must all belong to this layer.
+      bool all_here = true;
+      for (const auto& c : s.covered_stages) {
+        bool found = false;
+        for (const auto& st : lw.stages) {
+          if (st.stage_id == c) {
+            found = true;
+            break;
+          }
+        }
+        if (!found) {
+          all_here = false;
+          break;
+        }
+      }
+      if (!all_here) continue;  // spans layers: cross-check only, never split per layer
+      if (whole_used[l]) continue;
+      whole_used[size_t(l)] = 1;
+      whole_ms_by_layer[l] = s.ms;
+      for (const auto& c : s.covered_stages) {
+        for (size_t si = 0; si < lw.stages.size(); ++si) {
+          if (lw.stages[si].stage_id != c) continue;
+          // Consumed in every chunk group of this layer.
+          if (vertical) {
+            consumed.push_back(item_key(int(l), -1, int(si)));
+            for (int k = 0; k < chunks; ++k) consumed.push_back(item_key(int(l), k, int(si)));
+          } else {
+            for (int k = 0; k < chunks; ++k) consumed.push_back(item_key(int(l), k, int(si)));
+          }
+        }
+      }
+      // Formula-vs-measurement gap on the whole layer: rank with the
+      // measurement, record the gap to locate the slow step.
+      double formula_sum = 0;
+      bool formula_ok = true;
+      for (const auto& c : s.covered_stages) {
+        for (const auto& st : lw.stages) {
+          if (st.stage_id != c) continue;
+          StagePrice f = price_stage_formula(st, speed, cpu_threads);
+          if (!f.ok) {
+            formula_ok = false;
+            break;
+          }
+          // Diagnostic only: the ranking uses the measurement, so the
+          // formula's inputs never taint has_estimates here.
+          formula_sum += f.ms * double(vertical ? chunks : 1);
+        }
+      }
+      if (formula_ok && s.ms > 0 && std::fabs(formula_sum - s.ms) / s.ms > 0.25) {
+        if (anomalies) {
+          WiderIsSlower a;
+          a.scope = scope;
+          a.candidate_id = candidate_id;
+          a.pass_pos = context_pos;
+          a.narrower_rows = width;
+          a.wider_rows = width;
+          a.narrower_ms_per_row = formula_sum / double(std::max(1, prompt_rows));
+          a.wider_ms_per_row = s.ms / double(std::max(1, prompt_rows));
+          a.stage_id = "layer:" + std::to_string(l);
+          a.formula_ms = formula_sum;
+          a.measured_ms = s.ms;
+          a.is_formula_gap = true;
+          anomalies->push_back(a);
+        }
+      }
+      break;  // one whole-layer sample per layer
+    }
+  }
+  auto is_consumed = [&](int64_t k) {
+    return std::find(consumed.begin(), consumed.end(), k) != consumed.end();
+  };
+
+  // Timelines: GPU compute, same-direction copy queues (H2D/D2H serialize),
+  // disk, and host RAM. CPU compute, PCIe copies, and host staging share one
+  // host-RAM timeline while the concurrent rate is unknown.
+  const bool ram_shared =
+      speed.concurrent_ram_bytes_per_ms.counted_by == TimeCountedBy::unknown;
+  double t_gpu = 0, t_h2d = 0, t_d2h = 0, t_disk = 0, t_host = 0, t_cpu = 0, t_ram = 0;
+  std::vector<double> slot_free(size_t(std::max(1, phase.buffer_count)), 0.0);
+  // GPU completion per (layer, chunk) for waits_for_prev_layer_gpu chaining.
+  std::vector<std::pair<int64_t, double>> layer_chunk_gpu;
+  auto layer_chunk_end = [&](int layer, int chunk) -> double {
+    const int64_t k = (int64_t(layer) << 32) | int64_t(uint32_t(chunk + 1));
+    for (const auto& [key, t] : layer_chunk_gpu) {
+      if (key == k) return t;
+    }
+    return 0.0;
+  };
+  auto layer_chunk_set = [&](int layer, int chunk, double t) {
+    const int64_t k = (int64_t(layer) << 32) | int64_t(uint32_t(chunk + 1));
+    for (auto& [key, v] : layer_chunk_gpu) {
+      if (key == k) {
+        v = std::max(v, t);
+        return;
+      }
+    }
+    layer_chunk_gpu.push_back({k, t});
+  };
+  // Stage end times by item key, for depends_on edges.
+  std::vector<std::pair<int64_t, double>> ends;
+  ends.reserve(items.size());
+  auto end_of = [&](int64_t k) -> double {
+    for (const auto& [key, t] : ends) {
+      if (key == k) return t;
+    }
+    return 0.0;
+  };
+  auto set_end = [&](int64_t k, double t) {
+    for (auto& [key, v] : ends) {
+      if (key == k) {
+        v = std::max(v, t);
+        return;
+      }
+    }
+    ends.push_back({k, t});
+  };
+
+  auto resource_now = [&](Device d) -> double {
+    if (ram_shared && (d == Device::cpu || d == Device::pcie_h2d || d == Device::pcie_d2h ||
+                       d == Device::host_ram_stage))
+      return t_ram;
+    switch (d) {
+      case Device::gpu:
+        return t_gpu;
+      case Device::cpu:
+        return t_cpu;
+      case Device::pcie_h2d:
+        return t_h2d;
+      case Device::pcie_d2h:
+        return t_d2h;
+      case Device::disk:
+        return t_disk;
+      case Device::host_ram_stage:
+        return t_host;
+    }
+    return 0;
+  };
+  auto resource_advance = [&](Device d, double t) {
+    if (ram_shared && (d == Device::cpu || d == Device::pcie_h2d || d == Device::pcie_d2h ||
+                       d == Device::host_ram_stage)) {
+      t_ram = t;
+      return;
+    }
+    switch (d) {
+      case Device::gpu:
+        t_gpu = t;
+        break;
+      case Device::cpu:
+        t_cpu = t;
+        break;
+      case Device::pcie_h2d:
+        t_h2d = t;
+        break;
+      case Device::pcie_d2h:
+        t_d2h = t;
+        break;
+      case Device::disk:
+        t_disk = t;
+        break;
+      case Device::host_ram_stage:
+        t_host = t;
+        break;
+    }
+  };
+
+  for (const auto& it : items) {
+    const int64_t key = item_key(it.layer, it.chunk, it.stage_idx);
+    const auto& st = *it.stage;
+    if (is_consumed(key)) {
+      set_end(key, end_of(key));  // priced once via the whole-layer sample
+      continue;
+    }
+    // Measured single-stage match first; the formula still runs beside it
+    // so a large gap is recorded while the ranking uses the measurement.
+    const MeasuredStageSample* sample =
+        (it.chunk_rows > 0 || it.chunk == -1)
+            ? find_sample(speed, st, pkey, it.ctx_lo, it.ctx_hi == it.ctx_lo ? it.ctx_lo + 1 : it.ctx_hi,
+                          it.chunk_rows > 0 ? it.chunk_rows : width, it.layer)
+            : nullptr;
+    StagePrice formula = price_stage_formula(st, speed, cpu_threads);
+    if (!formula.ok) {
+      out.reason = formula.fail + " (stage " + st.stage_id + ", layer " + std::to_string(it.layer) + ")";
+      return out;
+    }
+    double dur = formula.ms;
+    bool used_measured = false;
+    if (sample) {
+      if (std::fabs(formula.ms - sample->ms) / std::max(1e-9, sample->ms) > 0.25) {
+        if (anomalies) {
+          WiderIsSlower a;
+          a.scope = scope;
+          a.candidate_id = candidate_id;
+          a.pass_pos = it.ctx_lo;
+          a.narrower_rows = it.chunk_rows > 0 ? it.chunk_rows : width;
+          a.wider_rows = a.narrower_rows;
+          a.narrower_ms_per_row = formula.ms / double(std::max(1, a.narrower_rows));
+          a.wider_ms_per_row = sample->ms / double(std::max(1, a.narrower_rows));
+          a.stage_id = st.stage_id;
+          a.formula_ms = formula.ms;
+          a.measured_ms = sample->ms;
+          a.is_formula_gap = true;
+          anomalies->push_back(a);
+        }
+      }
+      dur = sample->ms;
+      used_measured = true;
+    } else if (!used_measured) {
+      if (formula.has_estimates) out.has_estimates = true;
+      if (!formula.measured) out.all_measured = false;
+    }
+
+    double start = resource_now(st.device);
+    // Dependency-ordered: every depends_on edge first.
+    for (int dep : st.depends_on) {
+      start = std::max(start, end_of(item_key(it.layer, it.chunk, dep)));
+    }
+    // Weight streaming: uploads wait for a free buffer slot. Layer 0's
+    // upload and GPU compute never overlap: compute depends on the upload.
+    if (st.waits_for_weight_buffer) {
+      double earliest = std::numeric_limits<double>::infinity();
+      size_t slot = 0;
+      for (size_t i = 0; i < slot_free.size(); ++i) {
+        if (slot_free[i] < earliest) {
+          earliest = slot_free[i];
+          slot = i;
+        }
+      }
+      start = std::max(start, earliest);
+      const double end = start + dur;
+      slot_free[slot] = end;  // held until this layer's GPU use releases it
+      resource_advance(st.device, end);
+      set_end(key, end);
+      continue;
+    }
+    if (st.waits_for_prev_layer_gpu && it.layer > 0) {
+      // Chains to the previous layer's GPU completion in the same chunk:
+      // the next layer's front waits for this layer's compute, while the
+      // next layer's weight upload prefetches beside it where a slot is free.
+      start = std::max(start, layer_chunk_end(it.layer - 1, it.chunk));
+    }
+    const double end = start + dur;
+    resource_advance(st.device, end);
+    if (st.device == Device::gpu) {
+      layer_chunk_set(it.layer, it.chunk, end);
+    }
+    if (st.releases_weight_buffer) {
+      for (auto& s : slot_free) s = std::min(s, end);
+    }
+    set_end(key, end);
+  }
+
+  double finish = 0;
+  for (const auto& [key, t] : ends) finish = std::max(finish, t);
+  // Whole-layer samples counted ONCE per layer on top of the scheduled rest.
+  for (size_t l = 0; l < phase.layers.size(); ++l) {
+    if (whole_used[l]) {
+      // The sample replaces its covered stages collectively: schedule it
+      // after the layer's other GPU work.
+      double layer_max = 0;
+      for (int k = -1; k < chunks; ++k) layer_max = std::max(layer_max, layer_chunk_end(int(l), k));
+      const double start = std::max(t_gpu, layer_max);
+      const double end = start + whole_ms_by_layer[l];
+      t_gpu = end;
+      layer_chunk_set(int(l), chunks - 1, end);
+      finish = std::max(finish, end);
+    }
+  }
+  out.ok = true;
+  out.ms = finish;
+  return out;
+}
+
+struct SwitchPrice {
+  bool ok = false;
+  std::string reason;
+  double ms = 0;
+  bool has_estimates = false;
+  bool all_measured = true;
+};
+
+SwitchPrice price_switch(const SwitchEdgeQuote& e, const SpeedTable& speed) {
+  SwitchPrice out;
+  if (!e.feasible) {
+    out.reason = "switch not feasible: L2 proved no legal move";
+    return out;
+  }
+  if (!e.capacity_known) {
+    out.reason = "unknown capacity: the switch peak was never quoted";
+    return out;
+  }
+  const struct Dir {
+    uint64_t bytes;
+    bool h2d;
+    const char* what;
+  } dirs[] = {{e.download_bytes, false, "download"}, {e.upload_bytes, true, "upload"}};
+  for (const auto& d : dirs) {
+    if (d.bytes == 0) continue;
+    bool interp = false;
+    const TimedValue r = speed.pcie_bytes_per_ms.at(d.h2d, true, double(d.bytes), &interp);
+    if (r.counted_by == TimeCountedBy::unknown || !finite_positive(r.value)) {
+      out.reason = std::string("incomplete estimate: pcie_bytes_per_ms unknown for the switch ") + d.what;
+      return out;
+    }
+    if (r.counted_by == TimeCountedBy::physics_estimate || interp) out.has_estimates = true;
+    out.ms += double(d.bytes) / r.value;
+    if (speed.copy_start_ms.counted_by == TimeCountedBy::unknown || !std::isfinite(speed.copy_start_ms.value) ||
+        speed.copy_start_ms.value < 0) {
+      out.reason = "incomplete estimate: copy_start_ms unknown";
+      return out;
+    }
+    if (speed.copy_start_ms.counted_by == TimeCountedBy::physics_estimate) out.has_estimates = true;
+    out.ms += speed.copy_start_ms.value;
+  }
+  if (e.needs_drain || e.needs_rebuild) {
+    if (speed.sync_ms.counted_by == TimeCountedBy::unknown) {
+      out.reason = "incomplete estimate: sync_ms unknown";
+      return out;
+    }
+    if (speed.sync_ms.counted_by == TimeCountedBy::physics_estimate) out.has_estimates = true;
+    out.ms += speed.sync_ms.value;
+  }
+  if (e.needs_graph_capture) {
+    if (speed.graph_capture_ms.counted_by == TimeCountedBy::unknown) {
+      out.reason = "incomplete estimate: graph_capture_ms unknown";
+      return out;
+    }
+    if (speed.graph_capture_ms.counted_by == TimeCountedBy::physics_estimate) out.has_estimates = true;
+    out.ms += speed.graph_capture_ms.value;
+  }
+  if (!std::isfinite(out.ms) || out.ms < 0) {
+    out.reason = "incomplete estimate: switch price is non-finite";
+    return out;
+  }
+  out.ok = true;
+  return out;
 }
 
 }  // namespace
 
-std::string offload_candidate_name(const OffloadCandidate& p) { return p.candidate_id; }
-
-std::vector<int> candidate_row_grid(const CandidateInputs& in) {
-  const int align = std::max(1, in.grid.align);
-  if (in.grid.max_rows <= 0 || in.workload.ctx <= 0) return {};
-  const int64_t step = grid_step(align, in.grid.base_rows);
-  if (step <= 0 || step > in.grid.max_rows) return {};
-  const int prompt = std::max(0, in.workload.prompt_rows);
-  // Multiples of the step within max_rows, starting at the base: P0 never
-  // narrows below it. The cap is the smallest member covering the prompt
-  // (wider is strictly worse); without a prompt the base width ranks once.
-  std::vector<int> grid;
-  if (prompt == 0) {
-    grid.push_back(int(step));
-    return grid;
-  }
-  const int64_t top = std::min<int64_t>(in.grid.max_rows, ((int64_t(prompt) + step - 1) / step) * step);
-  for (int64_t r = step; r <= top; r += step) grid.push_back(int(r));
-  return grid;
+SwitchEval evaluate_switch(double stay_ms, double switch_plan_ms, double switch_ms, double incremental_return_ms,
+                            double estimate_error_ms) {
+  SwitchEval out;
+  out.stay_ms = stay_ms;
+  out.switch_plan_ms = switch_plan_ms;
+  out.switch_ms = switch_ms;
+  out.incremental_return_ms = incremental_return_ms;
+  out.estimate_error_ms = estimate_error_ms;
+  // The return cost already inside switch_ms is never deducted twice:
+  // incremental_return_ms carries only the extra, non-double-counted part.
+  out.conservative_net_saving = (stay_ms - switch_plan_ms) - switch_ms - incremental_return_ms - estimate_error_ms;
+  out.should_switch = out.conservative_net_saving > 0;
+  return out;
 }
 
-std::vector<OffloadCandidate> rank_candidates(const CandidateInputs& in, std::vector<RejectedCandidate>* refused,
-                                    std::vector<WiderIsSlower>* anomalies) {
+std::vector<OffloadCandidate> rank_candidates(const RankInputs& in, std::vector<RejectedCandidate>* refused,
+                                              std::vector<WiderIsSlower>* anomalies) {
   auto refuse = [&](const std::string& id, const std::string& reason) {
     if (refused) refused->push_back({id, reason});
   };
-  if (in.ledger.levels.empty()) {
-    refuse("", "no ledger levels to rank");
+  if (in.candidates.empty()) {
+    refuse("", "no candidates to rank");
     return {};
   }
-  if (in.workload.ctx <= 0) {
-    refuse("", "no session context: ctx is missing or not positive");
+  if (in.workload.prompt_rows < 0 || in.workload.remaining_decode < 0) {
+    refuse("", "negative prompt_rows or remaining_decode");
     return {};
   }
-  if (in.grid.max_rows <= 0) {
-    refuse("", "no pass cap: grid max_rows is missing or not positive");
-    return {};
-  }
-  if (in.workload.prompt_rows < 0 || in.workload.decode_tokens < 0) {
-    refuse("", "negative prompt_rows or decode_tokens");
-    return {};
-  }
-  // Scope precondition (P0 ranks one scope only): one path, one order, one
-  // loan target (all fixed inputs here), one canonical placement per expert
-  // count, and a fixed layer placement with a fixed K/V layout. A wider scope
-  // (several layer groups, per-count placement variants) needs per-placement
-  // traffic, which the shared byte model does not supply.
-  for (size_t i = 1; i < in.ledger.levels.size(); ++i) {
-    const auto& a = in.ledger.levels.front(), &b = in.ledger.levels[i];
-    if (a.gpu_layers != b.gpu_layers || a.device_positions != b.device_positions ||
-        a.hosted_copies != b.hosted_copies || a.strata_from != b.strata_from) {
-      refuse("", "mixed layer/KV scope: P0 ranks one layer placement and K/V layout only");
+  if (in.workload.remaining_decode > 0) {
+    if (!(in.workload.tokens_per_round > 0) || !std::isfinite(in.workload.tokens_per_round)) {
+      refuse("", "no decode geometry quote: tokens_per_round must be positive where decode runs");
+      return {};
+    }
+    if (in.workload.decode_rows < 1) {
+      refuse("", "no decode geometry quote: decode_rows must be positive where decode runs");
       return {};
     }
   }
-
-  // No guessed rates or rooms: the link rate is measured (0/negative is
-  // unknown, never the old 16 GB/s fallback) and the host budget comes only
-  // from an explicit quote (nullopt is unknown, never unbounded; a measured
-  // 0 is real room, and candidates with no host need still fit).
-  if (!std::isfinite(in.measured.link.bytes_per_ms) || !(in.measured.link.bytes_per_ms > 0)) {
-    refuse("", "no measured link rate: link bytes_per_ms is missing or not positive");
+  if (in.cpu_threads < 1) {
+    refuse("", "no CPU pool: cpu_threads is missing or not positive");
     return {};
   }
-  if (!std::isfinite(in.measured.link.cold_cost) || in.measured.link.cold_cost < 0 ||
-      !std::isfinite(in.measured.link.other_cost) || in.measured.link.other_cost < 0) {
-    refuse("", "invalid link cost multiplier: cold_cost and other_cost must be finite and non-negative");
-    return {};
-  }
-  if (!std::isfinite(in.workload.target_tok_s) || in.workload.target_tok_s < 0) {
-    refuse("", "invalid decode bound: target_tok_s must be finite and non-negative");
-    return {};
-  }
-  if (!in.ledger.host_budget) {
-    refuse("", "no host budget quote: host room is unknown, never unbounded");
-    return {};
-  }
-  // Decode geometry where decode runs: explicit plain decode (exact 1
-  // token in 1 row a round) or explicit speculative geometry (positive
-  // decode_rows and tokens_per_round). Unset means unset: omitted geometry
-  // refuses where decode runs, and plain decode beside explicit rows or
-  // yield is contradictory.
-  double tokens_per_round = 1.0;
-  int decode_rows = 1;
-  if (in.workload.decode_tokens > 0) {
-    if (in.workload.plain_decode) {
-      if (in.workload.decode_rows || in.workload.tokens_per_round) {
-        refuse("", "contradictory decode geometry: plain decode takes no rows or yield");
-        return {};
-      }
-    } else {
-      if (!in.workload.decode_rows || *in.workload.decode_rows < 1 ||
-          !in.workload.tokens_per_round || !std::isfinite(*in.workload.tokens_per_round) ||
-          !(*in.workload.tokens_per_round > 0)) {
-        refuse("", "no decode geometry quote: decode_rows and tokens_per_round must be positive where decode runs");
-        return {};
-      }
-      decode_rows = *in.workload.decode_rows;
-      tokens_per_round = *in.workload.tokens_per_round;
-    }
-  }
-
-  // Wider-is-slower pairs are reported even where nothing ranks; they never
-  // change the order. Wall and compute quotes are checked within their own
-  // kind, scope, comparable identity, and pass position; lower bounds are
-  // coverage evidence only and never flag.
-  using Kind = StartupMeasurements::Kind;
-  std::vector<WiderIsSlower> suspect =
-      find_timing_anomalies(in.measured.quotes, Kind::wall_end_to_end, in.measured.scope);
-  for (const auto& a : find_timing_anomalies(in.measured.quotes, Kind::compute_only, in.measured.scope))
-    suspect.push_back(a);
-  if (anomalies) *anomalies = suspect;
-  auto any_scoped_quotes = [&] {
-    for (const auto& q : in.measured.quotes)
-      if (valid_quote(q, in.measured.scope)) return true;
-    return false;
-  };
-  const bool any_quotes = any_scoped_quotes();
-
-  const double rate = in.measured.link.bytes_per_ms;
-  const std::vector<int> grid = candidate_row_grid(in);
-  if (grid.empty()) return {};
-
-  const int ctx = in.workload.ctx;
-  const int reused = std::max(0, in.workload.prompt_start);
-  const int begin = reused + in.workload.prompt_rows;
-  const int end = begin + std::max(0, in.workload.decode_tokens);
-  RequestSpan span;
-  span.reused = reused;
-  span.begin = begin;
-  span.end = std::max(begin, end);
-  span.tokens_per_round = tokens_per_round;
-  span.rows = decode_rows;
 
   std::vector<OffloadCandidate> priced;
-  for (const LedgerQuote::Level& level : in.ledger.levels) {
-    if (level.gpu_experts_per_layer < 0 || level.gpu_layers < 0) continue;
-    const std::string level_id = level_id_of(level);
-    const double qsa_prior = qsa_prior_row_bytes(in.shape, level.device_positions, ctx);
-    // Host feasibility is rows-independent: check once per level. A missing
-    // budget refused above; a measured 0 fits only zero host need.
-    const uint64_t host_need = sat_add(level.host_bytes, in.ledger.session.host_bytes);
-    if (host_need > *in.ledger.host_budget) continue;
-    for (const int rows_per_pass : grid) {
-      const std::string id = candidate_id_of(level, rows_per_pass);
-      uint64_t ws = 0;
-      if (!workspace_at(in, rows_per_pass, &ws)) {
-        refuse(id, "no workspace quote for " + std::to_string(rows_per_pass) + " rows");
-        continue;
-      }
-      const uint64_t need = sat_add(sat_add(level.device_bytes, in.ledger.session.device_bytes), ws);
-      if (need > in.ledger.free_vram) continue;
-      const PlanPoint p = plan_of(in, level, rows_per_pass, qsa_prior);
-      if (!decode_bound_holds(in.shape, p, in, rate, tokens_per_round, decode_rows)) continue;
-      OffloadCandidate out;
-      out.candidate_id = id;
-      out.gpu_layers = level.gpu_layers;
-      out.gpu_experts_per_layer = level.gpu_experts_per_layer;
-      out.rows_per_pass = rows_per_pass;
-      out.workspace_quoted = true;
-      double priced_prefill_ms = 0, link_bytes = 0, partial_link_ms = 0;
-      bool covered = true, compute_quoted = true, timing_looks_wrong = false;
-      bool link_valid = true;
-      int first_missing_pos = -1, first_missing_rows = 0;
-      int first_bound_pos = -1, first_bound_rows = 0;
-      // Validate and price every pass that actually executes (at, tail).
-      // Only candidates with matching wall_end_to_end or compute_only timing
-      // for every executed pass enter ranked output; missing passes (including
-      // prompt-forced tails and empty scopes) and lower-bound-only passes
-      // refuse into *refused with exact position, row count, and diagnostics.
-      for (int at = reused; at < begin;) {
-        const int tail = std::min(rows_per_pass, begin - at);
-        const double pass_link = prefill_link_bytes(in.shape, rows_per_pass, p, at, at + tail);
-        const double pass_link_ms = pass_link / rate;
-        if (!std::isfinite(pass_link) || pass_link < 0 || !std::isfinite(pass_link_ms) || pass_link_ms < 0) {
-          link_valid = false;
-          break;
-        }
-        partial_link_ms += pass_link_ms;
-        link_bytes += pass_link;
-        const Sample wall =
-            select_wall(in.measured.quotes, in.measured.scope, id, at, tail);
-        if (wall.found) {
-          // An exact wall match (full candidate_id, position, actual rows) is
-          // the pass's whole cost, priced once: the wall sample already holds
-          // whatever the transfer cost. It proves nothing about coverage, so
-          // coverage stays unknown.
-          priced_prefill_ms += wall.ms;
-          covered = false;
-          if (uses_timing_looks_wrong(tail, rows_per_pass, suspect, Kind::wall_end_to_end, id, level_id, at))
-            timing_looks_wrong = true;
-        } else {
-          const Sample compute = select_compute(in.measured.quotes, Kind::compute_only, in.measured.scope, id,
-                                                at, tail);
-          if (compute.found) {
-            if (compute.overlap) {
-              // Evidenced overlap on this exact sample: the transfer can run
-              // alongside compute.
-              priced_prefill_ms += std::max(compute.ms, pass_link_ms);
-              if (pass_link > compute.ms * rate + 1e-6) covered = false;
-            } else {
-              // Unproven overlap: compute plus the candidate's transfer, serial.
-              priced_prefill_ms += compute.ms + pass_link_ms;
-              covered = false;
-            }
-            if (uses_timing_looks_wrong(tail, rows_per_pass, suspect, Kind::compute_only, id, level_id, at))
-              timing_looks_wrong = true;
-          } else {
-            const Sample bound = select_compute(in.measured.quotes, Kind::compute_lower_bound, in.measured.scope,
-                                                id, at, tail);
-            if (bound.found) {
-              // A lower bound proves no exact total: coverage is tracked for
-              // diagnostic reporting, and the candidate is refused below.
-              if (!(bound.overlap && pass_link <= bound.ms * rate + 1e-6)) covered = false;
-              if (first_bound_pos < 0) {
-                first_bound_pos = at;
-                first_bound_rows = tail;
-              }
-              compute_quoted = false;
-            } else {
-              // Unmeasured pass (missing quote or empty scope): refused below.
-              if (first_missing_pos < 0) {
-                first_missing_pos = at;
-                first_missing_rows = tail;
-              }
-              compute_quoted = false;
-              covered = false;
-            }
-          }
-        }
-        at += tail;
-      }
-      if (!link_valid) continue;
-      if (first_missing_pos >= 0) {
-        char reason[256];
-        if (!any_quotes) {
-          std::snprintf(reason, sizeof(reason),
-                        "no timing evidence (empty scope) at position %d (%d rows); link subtotal %.3f ms",
-                        first_missing_pos, first_missing_rows, partial_link_ms);
-        } else {
-          std::snprintf(reason, sizeof(reason),
-                        "no timing evidence at position %d (%d rows); link subtotal %.3f ms",
-                        first_missing_pos, first_missing_rows, partial_link_ms);
-        }
-        refuse(id, reason);
-        continue;
-      }
-      if (first_bound_pos >= 0) {
-        char reason[256];
-        std::snprintf(
-            reason, sizeof(reason),
-            "compute lower bound only at position %d (%d rows): coverage %s (no exact total for ranking), link subtotal %.3f ms",
-            first_bound_pos, first_bound_rows, covered ? "proven" : "unknown", partial_link_ms);
-        refuse(id, reason);
-        continue;
-      }
-      span.chunk = rows_per_pass;
-      const double decode_ms =
-          in.workload.decode_tokens > 0 ? request_cost(in.shape, p, span, in.measured.link).decode_ms : 0.0;
-      double switch_ms = 0;
-      if (in.current.present) {
-        // Each direction at its own measured rate, from the quote: a
-        // same-size page exchange moves both ways on a zero net change, so
-        // the net device-byte change alone never prices a move. Switch
-        // pricing is skipped only for an explicit zero move (both directions
-        // quoted 0), or for a verified identity match (the current
-        // candidate_id equals the candidate's) with no contradictory nonzero
-        // directional bytes quoted. Equal counts and equal device bytes alone
-        // never prove nothing moved.
-        const bool verified =
-            !in.current.candidate_id.empty() && in.current.candidate_id == id;
-        const bool has_both = level.download_bytes && level.upload_bytes;
-        const bool explicit_zero =
-            has_both && *level.download_bytes == 0 && *level.upload_bytes == 0;
-        const bool contradicts =
-            (level.download_bytes && *level.download_bytes > 0) ||
-            (level.upload_bytes && *level.upload_bytes > 0);
-        if (!explicit_zero && !(verified && !contradicts)) {
-          if (!has_both) {
-            refuse(id, "no transition quote: the move's download/upload bytes are unknown, never netted");
-            continue;
-          }
-          const PageRate& down = in.measured.link.pages(PageWay::shrink);
-          const PageRate& up = in.measured.link.pages(PageWay::grow);
-          if ((*level.download_bytes > 0 &&
-               (!std::isfinite(down.bytes_per_ms) || !(down.bytes_per_ms > 0) ||
-                !std::isfinite(down.fixed_ms) || down.fixed_ms < 0)) ||
-              (*level.upload_bytes > 0 &&
-               (!std::isfinite(up.bytes_per_ms) || !(up.bytes_per_ms > 0) ||
-                !std::isfinite(up.fixed_ms) || up.fixed_ms < 0))) {
-            refuse(id, "no measured page rate for the move's direction: quoted bytes need their direction's rate");
-            continue;
-          }
-          if (*level.download_bytes > 0) switch_ms += pages_ms(*level.download_bytes, in.measured.link, PageWay::shrink);
-          if (*level.upload_bytes > 0) switch_ms += pages_ms(*level.upload_bytes, in.measured.link, PageWay::grow);
-        }
-      }
-      if (!std::isfinite(decode_ms) || decode_ms < 0 || !std::isfinite(switch_ms) || switch_ms < 0 ||
-          !std::isfinite(link_bytes) || link_bytes < 0 || !std::isfinite(partial_link_ms) || partial_link_ms < 0) {
-        continue;
-      }
-      out.decode_ms = decode_ms;
-      out.switch_ms = switch_ms;
-      out.link_bytes = link_bytes;
-      out.partial_link_ms = partial_link_ms;
-      out.covered = covered;
-      out.compute_quoted = compute_quoted;
-      out.timing_looks_wrong = timing_looks_wrong;
-      if (!compute_quoted || !std::isfinite(priced_prefill_ms) || priced_prefill_ms < 0) continue;
-      out.prefill_ms = priced_prefill_ms;
-      out.whole_ms = priced_prefill_ms + switch_ms + decode_ms;
-      if (!(*out.whole_ms >= 0) || !std::isfinite(*out.whole_ms)) continue;
-      priced.push_back(out);
+  for (const CandidateQuote& q : in.candidates) {
+    const std::string& id = q.candidate_id.empty() ? std::string("<unnamed>") : q.candidate_id;
+    if (q.candidate_id.empty()) {
+      refuse(id, "missing candidate_id");
+      continue;
     }
+    const bool decode_runs = in.workload.remaining_decode > 0;
+    // Edge presence: a switch edge is quoted whenever the placements differ.
+    if (in.has_current && !placement_equal(in.current_placement, q.prefill.placement) && !q.current_to_prefill) {
+      refuse(id, "no transition quote: current_to_prefill is missing for a changed prefill placement");
+      continue;
+    }
+    if (!placement_equal(q.prefill.placement, q.decode.placement) && decode_runs && !q.prefill_to_decode) {
+      refuse(id, "no transition quote: prefill_to_decode is missing for a changed decode placement");
+      continue;
+    }
+
+    bool has_estimates = (q.bytes_counted_by == BytesCountedBy::estimate);
+    bool all_measured = (q.bytes_counted_by == BytesCountedBy::measurement);
+    double switch_ms = 0;
+    if (q.current_to_prefill) {
+      SwitchPrice s = price_switch(*q.current_to_prefill, in.speed);
+      if (!s.ok) {
+        refuse(id, s.reason);
+        continue;
+      }
+      switch_ms += s.ms;
+      has_estimates = has_estimates || s.has_estimates;
+      all_measured = all_measured && s.all_measured;
+    }
+    PhasePrice pre;
+    pre.ok = true;
+    if (in.workload.prompt_rows > 0) {
+      pre = price_phase(q.prefill, in.speed, q.candidate_id, "prefill", in.workload.prompt_rows,
+                        in.workload.reused_prefix, in.cpu_threads, anomalies);
+      if (!pre.ok) {
+        refuse(id, pre.reason);
+        continue;
+      }
+      has_estimates = has_estimates || pre.has_estimates;
+      all_measured = all_measured && pre.all_measured;
+    }
+    SwitchPrice s2;
+    s2.ok = true;
+    if (q.prefill_to_decode) {
+      s2 = price_switch(*q.prefill_to_decode, in.speed);
+      if (!s2.ok) {
+        refuse(id, s2.reason);
+        continue;
+      }
+      switch_ms += s2.ms;
+      has_estimates = has_estimates || s2.has_estimates;
+      all_measured = all_measured && s2.all_measured;
+    }
+    double decode_total = 0, ms_per_token = 0;
+    if (decode_runs) {
+      PhasePrice dec = price_phase(q.decode, in.speed, q.candidate_id, "decode", in.workload.decode_rows,
+                                   in.workload.reused_prefix + in.workload.prompt_rows, in.cpu_threads, anomalies);
+      if (!dec.ok) {
+        refuse(id, dec.reason);
+        continue;
+      }
+      has_estimates = has_estimates || dec.has_estimates;
+      all_measured = all_measured && dec.all_measured;
+      ms_per_token = dec.ms / in.workload.tokens_per_round;
+      if (!std::isfinite(ms_per_token) || ms_per_token < 0) {
+        refuse(id, "decode round price is non-finite");
+        continue;
+      }
+      decode_total = ms_per_token * double(in.workload.remaining_decode);
+    }
+    const double prefill_ms = pre.ok ? pre.ms : 0;
+    const double ttft_ms = switch_ms + prefill_ms + (q.prefill_to_decode ? s2.ms : 0);
+    const double whole = prefill_ms + switch_ms + decode_total;
+
+    // Execution authorization gates: the decode floor and the two relative
+    // bars against the same chat baseline. Estimates are ranked (labeled)
+    // but never authorized: authorization needs measurement or a provable
+    // conservative bound.
+    if (decode_runs && in.gates.min_tokens_per_second > 0) {
+      if (!std::isfinite(in.gates.min_tokens_per_second) || in.gates.min_tokens_per_second < 0) {
+        refuse(id, "invalid gate: min_tokens_per_second is non-finite");
+        continue;
+      }
+      const double tok_s = ms_per_token > 0 ? 1000.0 / ms_per_token : std::numeric_limits<double>::infinity();
+      if (!(tok_s >= in.gates.min_tokens_per_second)) {
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "below the decode floor: %.1f tok/s under %.1f min_tokens_per_second", tok_s,
+                      in.gates.min_tokens_per_second);
+        refuse(id, buf);
+        continue;
+      }
+    }
+    if (decode_runs && in.gates.chat_decode_ms_per_token > 0) {
+      if (ms_per_token > in.gates.chat_decode_ms_per_token * 1.01) {
+        char buf[192];
+        std::snprintf(buf, sizeof(buf),
+                      "chat decode more than 1%% slower: %.4f ms/token over baseline %.4f", ms_per_token,
+                      in.gates.chat_decode_ms_per_token);
+        refuse(id, buf);
+        continue;
+      }
+    }
+    if (in.gates.chat_ttft_ms > 0 && (in.workload.prompt_rows > 0)) {
+      if (ttft_ms > in.gates.chat_ttft_ms * 1.05) {
+        char buf[192];
+        std::snprintf(buf, sizeof(buf), "chat TTFT more than 5%% slower: %.3f ms over baseline %.3f", ttft_ms,
+                      in.gates.chat_ttft_ms);
+        refuse(id, buf);
+        continue;
+      }
+    }
+
+    OffloadCandidate c;
+    c.candidate_id = q.candidate_id;
+    c.quote_epoch = q.epoch;
+    c.quote_id = q.quote_id;
+    c.gpu_layers = q.prefill.placement.gpu_layers;
+    c.gpu_experts_per_layer = q.prefill.placement.gpu_experts_per_layer;
+    c.rows_per_pass = q.prefill.placement.rows_per_pass;
+    c.whole_ms = whole;
+    c.prefill_ms = prefill_ms;
+    c.decode_ms = decode_total;
+    c.switch_ms = switch_ms;
+    c.ttft_ms = ttft_ms;
+    c.ms_per_token = ms_per_token;
+    c.has_estimates = has_estimates;
+    c.authorized_for_execution = !has_estimates && all_measured;
+    if (!std::isfinite(whole) || whole < 0) continue;
+    priced.push_back(c);
   }
 
-  // Collapse duplicate placements by id (same execution, several quotes):
-  // keeps the cheapest engaged whole_ms.
+  // Collapse duplicate candidate_ids to the cheapest quote.
   std::sort(priced.begin(), priced.end(), [](const OffloadCandidate& a, const OffloadCandidate& b) {
     if (a.candidate_id != b.candidate_id) return a.candidate_id < b.candidate_id;
     return *a.whole_ms < *b.whole_ms;
@@ -635,15 +887,161 @@ std::vector<OffloadCandidate> rank_candidates(const CandidateInputs& in, std::ve
                              return a.candidate_id == b.candidate_id;
                            }),
                priced.end());
-  if (priced.empty()) return {};
 
-  // Deterministic total order: strictly cheaper whole_ms first, exact ties by
-  // stable candidate_id. Zero partial candidates ever appear in ranked.
   std::sort(priced.begin(), priced.end(), [](const OffloadCandidate& a, const OffloadCandidate& b) {
     if (*a.whole_ms != *b.whole_ms) return *a.whole_ms < *b.whole_ms;
     return a.candidate_id < b.candidate_id;
   });
   return priced;
+}
+
+BestCandidateTable build_best_candidate_table(const std::vector<OffloadCandidate>& ranked, const RankInputs& in,
+                                              int bucket_rows, int max_prompt_rows) {
+  BestCandidateTable t;
+  t.speed_table_version = in.speed.version;
+  t.has_current = in.has_current;
+  t.current_placement = in.current_placement;
+  t.workload = in.workload;
+  t.gates = in.gates;
+  t.bucket_rows = std::max(1, bucket_rows);
+  // The quote epoch binds every executed edge: one table per epoch.
+  uint64_t epoch = 0;
+  if (!ranked.empty()) epoch = ranked.front().quote_epoch;
+  t.quote_epoch = epoch;
+  const int n_buckets = (std::max(1, max_prompt_rows) + t.bucket_rows - 1) / t.bucket_rows;
+  t.buckets.reserve(size_t(n_buckets));
+  for (int b = 0; b < n_buckets; ++b) {
+    BestCandidateTable::Bucket bucket;
+    bucket.prompt_lo = b * t.bucket_rows;
+    bucket.prompt_hi = (b + 1) * t.bucket_rows;
+    t.buckets.push_back(std::move(bucket));
+  }
+  const double build_rows = double(std::max(1, in.workload.prompt_rows));
+  // Bounded short list per bucket: the top-4 by build whole_ms. Rankings that
+  // cross inside a bucket are evaluated inline at lookup from each entry's
+  // fixed/per-row cost model.
+  std::vector<const OffloadCandidate*> order;
+  order.reserve(ranked.size());
+  for (const auto& c : ranked) {
+    if (c.whole_ms) order.push_back(&c);
+  }
+  std::stable_sort(order.begin(), order.end(), [](const OffloadCandidate* a, const OffloadCandidate* b) {
+    return *a->whole_ms < *b->whole_ms;
+  });
+  for (const auto* c : order) {
+    BestCandidateTable::Entry e;
+    e.candidate_id = c->candidate_id;
+    e.quote_epoch = c->quote_epoch;
+    e.quote_id = c->quote_id;
+    e.rows_per_pass = c->rows_per_pass;
+    e.fixed_ms = c->switch_ms + c->decode_ms;
+    e.per_row_ms = (c->prefill_ms ? *c->prefill_ms : 0.0) / build_rows;
+    e.has_estimates = c->has_estimates;
+    e.authorized_for_execution = c->authorized_for_execution;
+    for (auto& bucket : t.buckets) {
+      if (bucket.entries.size() >= 4) continue;
+      bucket.entries.push_back(e);
+    }
+    bool full = true;
+    for (const auto& bucket : t.buckets) {
+      if (bucket.entries.size() < 4) {
+        full = false;
+        break;
+      }
+    }
+    if (full) break;
+  }
+  t.valid = !t.buckets.empty();
+  return t;
+}
+
+PickResult pick_candidate(const BestCandidateTable& table, const PickQuery& q) noexcept {
+  PickResult out;
+  out.steps_taken = 1;
+  if (!table.valid) {
+    out.reason = "empty table";
+    return out;
+  }
+  // The full key: version, epoch, placement, workload remainder, and ALL
+  // THREE gates. A lower floor never serves a higher one.
+  if (q.speed_table_version != table.speed_table_version) {
+    out.reason = "stale speed table version";
+    return out;
+  }
+  out.steps_taken++;
+  if (q.quote_epoch != table.quote_epoch) {
+    out.reason = "stale quote epoch";
+    return out;
+  }
+  out.steps_taken++;
+  if (q.has_current != table.has_current) {
+    out.reason = "current placement changed";
+    return out;
+  }
+  out.steps_taken++;
+  if (q.has_current && !(q.current_placement == table.current_placement)) {
+    out.reason = "current placement changed";
+    return out;
+  }
+  out.steps_taken++;
+  if (!(q.workload.reused_prefix == table.workload.reused_prefix &&
+        q.workload.remaining_decode == table.workload.remaining_decode &&
+        q.workload.decode_rows == table.workload.decode_rows &&
+        q.workload.tokens_per_round == table.workload.tokens_per_round)) {
+    out.reason = "workload changed";
+    return out;
+  }
+  out.steps_taken++;
+  if (!(q.gates == table.gates)) {
+    out.reason = "gates changed";
+    return out;
+  }
+  out.steps_taken++;
+  if (table.buckets.empty() || q.workload.prompt_rows < 0) {
+    out.reason = "no bucket for this workload";
+    return out;
+  }
+  size_t b = size_t(q.workload.prompt_rows / table.bucket_rows);
+  if (b >= table.buckets.size()) b = table.buckets.size() - 1;
+  const auto& bucket = table.buckets[b];
+  out.steps_taken++;
+  if (bucket.entries.empty()) {
+    out.reason = "no bucket for this workload";
+    return out;
+  }
+  // Inline evaluation of the bounded short list: no full scan, no heap.
+  int best = -1;
+  double best_cost = 0;
+  for (size_t i = 0; i < bucket.entries.size(); ++i) {
+    const auto& e = bucket.entries[i];
+    const double cost = e.fixed_ms + e.per_row_ms * double(q.workload.prompt_rows);
+    out.steps_taken++;
+    if (out.steps_taken > kPickMaxSteps) {
+      out.reason = "lookup step bound exceeded";
+      out.bucket = -1;
+      out.entry = -1;
+      return out;
+    }
+    if (best < 0 || cost < best_cost) {
+      best = int(i);
+      best_cost = cost;
+    }
+  }
+  out.valid = true;
+  out.reason = "";
+  out.bucket = int(b);
+  out.entry = best;
+  out.quote_epoch = bucket.entries[size_t(best)].quote_epoch;
+  out.quote_id = bucket.entries[size_t(best)].quote_id;
+  return out;
+}
+
+const BestCandidateTable::Entry* pick_entry(const BestCandidateTable& table, const PickResult& r) noexcept {
+  if (!r.valid || r.bucket < 0 || r.entry < 0) return nullptr;
+  if (size_t(r.bucket) >= table.buckets.size()) return nullptr;
+  const auto& bucket = table.buckets[size_t(r.bucket)];
+  if (size_t(r.entry) >= bucket.entries.size()) return nullptr;
+  return &bucket.entries[size_t(r.entry)];
 }
 
 }  // namespace flyx::plan

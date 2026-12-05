@@ -1,0 +1,125 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// L1 SpeedTable (2D offload): the uniformly measured hardware rates and fixed
+// costs plus the staged samples collected while running. It records only what
+// the hardware decides (bytes/ms, flops/ms, launch/sync/capture costs, one
+// step's measured time); per-layer work comes from each layer kind's model
+// code (core/interfaces/layer_work.h), bytes/fit/switch from L2, and pricing
+// from L3 (core/plan/rank_candidates.h). It replaces StartupMeasurements and
+// never decides a placement.
+#pragma once
+
+#include <cstdint>
+#include <map>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "core/interfaces/layer_work.h"
+
+namespace flyx::plan {
+
+// How a TimedValue was established: measured on this machine, estimated from
+// device physics, or unknown (never guessed: a candidate needing an unknown
+// required input is refused as an incomplete estimate, never ranked).
+enum class TimeCountedBy { measurement = 0, physics_estimate = 1, unknown = 2 };
+
+struct TimedValue {
+  double value = 0;
+  TimeCountedBy counted_by = TimeCountedBy::unknown;
+  int sample_count = 0;
+  std::string scope;
+  bool interpolated = false;
+};
+
+// One staged sample for measured_stage_ms: the measured time of the step(s)
+// it declares, matched only where device, kernel, placement, context range,
+// rows range, and timing boundary all agree.
+struct MeasuredStageSample {
+  std::string placement_key;  // the placement this measurement applies to
+  interfaces::WorkStage::Device device = interfaces::WorkStage::Device::gpu;
+  std::string kernel;
+  int min_context_pos = 0;
+  int max_context_pos = 0;  // the context range: a short-context sample never matches a long stage
+  int min_rows = 0;
+  int max_rows = 0;
+  std::string timing_boundary;  // must match the stage's boundary
+  int layer_index = -1;
+  // 1 entry for a single-stage sample; several for a whole-layer sample whose
+  // declared stages are replaced ONCE collectively (never double-counted).
+  std::vector<std::string> covered_stages;
+  double ms = 0;
+  int sample_count = 0;
+  std::string scope;
+};
+
+// PCIe rates by direction, host pinning, and copy size. Each lane holds
+// measured points; between two points the rate interpolates monotonically and
+// the answer is labeled interpolated = true.
+struct PcieRates {
+  struct Point {
+    double bytes = 0;
+    TimedValue rate;
+  };
+  std::vector<Point> h2d_pinned;
+  std::vector<Point> h2d_pageable;
+  std::vector<Point> d2h_pinned;
+  std::vector<Point> d2h_pageable;
+  // Rate for a copy of `bytes` bytes. *interpolated reports interpolation.
+  // Unknown (no points, or non-positive bytes with no zero point): unknown.
+  TimedValue at(bool h2d, bool pinned, double bytes, bool* interpolated = nullptr) const;
+};
+
+// Nominal hardware for SpeedTable::nominal_estimate: device physics the table
+// is estimated from before boot measurement replaces it.
+struct NominalHardware {
+  double vram_bytes_per_ms = 0;
+  double ram_bytes_per_ms = 0;
+  double gpu_flops_per_ms = 0;  // at weight_dtype_precision below
+  int gpu_flops_dtype = FLYX_DT_BF16;
+  double cpu_flops_per_ms = 0;  // per thread, at cpu_flops_dtype
+  int cpu_flops_dtype = FLYX_DT_BF16;
+  int cpu_threads = 1;
+  double pcie_h2d_bytes_per_ms = 0;
+  double pcie_d2h_bytes_per_ms = 0;
+  double disk_read_bytes_per_ms = 0;
+  bool pcie_pinned = true;
+  // Fixed costs: unknown unless explicitly given (never guessed).
+  double copy_start_ms = -1;    // < 0: unknown
+  double sync_ms = -1;          // < 0: unknown
+  double graph_capture_ms = -1;  // < 0: unknown
+};
+
+struct SpeedTable {
+  uint64_t version = 0;
+  TimedValue vram_bytes_per_ms;
+  // GPU compute by weight/compute dtype.
+  std::map<int32_t, TimedValue> gpu_flops_per_ms;
+  TimedValue ram_bytes_per_ms;
+  // CPU compute by (dtype, threads).
+  std::map<std::pair<int32_t, int>, TimedValue> cpu_flops_per_ms;
+  PcieRates pcie_bytes_per_ms;
+  TimedValue disk_read_bytes_per_ms;
+  // Fixed costs: unknown until boot measurement (PR3) unless given.
+  TimedValue copy_start_ms;
+  TimedValue sync_ms;
+  TimedValue graph_capture_ms;
+  // Staged samples collected while running (empty in PR1, filled in PR3).
+  std::vector<MeasuredStageSample> measured_stage_ms;
+  // Concurrent host-RAM bandwidth (shared by CPU compute, PCIe copies, host
+  // staging). Unknown by default: L3 then serializes all host-RAM users on
+  // one timeline.
+  TimedValue concurrent_ram_bytes_per_ms;
+
+  // Physics-estimate table from device nominals. Rates are labeled
+  // physics_estimate; copy_start_ms, sync_ms, graph_capture_ms stay unknown
+  // unless NominalHardware gives them explicitly.
+  static SpeedTable nominal_estimate(const NominalHardware& hw);
+
+  TimedValue gpu_flops(int32_t dtype) const;
+  TimedValue cpu_flops(int32_t dtype, int threads) const;
+};
+
+// Logical bytes of one element of a dtype (weights and activations).
+double dtype_bytes(int32_t dtype);
+
+}  // namespace flyx::plan
