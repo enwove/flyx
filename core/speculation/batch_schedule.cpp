@@ -172,10 +172,12 @@ std::vector<ScheduledBatch> plan_batches(const BatchCostModel& cost,
   // Objective: proportional fairness, log U = (1/m) sum log(E_i) - log(T_total), i.e. geometric mean
   // of every session's expected tokens per millisecond.  Equals E/T for solo and identical sessions,
   // and trims low-marginal-return tail drafts without starving lower-acceptance sessions.
+  // A launch that holds a lookup round costs the host's turn too (BatchCostModel::turn_ms).
   const size_t m = batchable.size();
   const double inv_m = 1.0 / static_cast<double>(m);
   std::vector<ScheduledBatch> plan_a;
   double log_e_a = 0.0, ms_a = 0.0;
+  bool lookup_a = false;  // a lookup round that may share a batch is among the preferred rounds
   struct FfdItem {
     size_t session;
     const RoundCandidate* cand;
@@ -188,9 +190,10 @@ std::vector<ScheduledBatch> plan_batches(const BatchCostModel& cost,
     log_e_a += std::log(std::max(1.0, p.expected_tokens));
     if (!p.batchable) {
       plan_a.push_back({{{s, p.choice}}});
-      ms_a += std::max(kMinMs, p.solo_ms);
+      ms_a += std::max(kMinMs, p.solo_ms) + (p.choice.lookup ? cost.turn_ms() : 0.0);
     } else {
       ffd.push_back({s, &p, p.choice.width + 1});
+      lookup_a = lookup_a || p.choice.lookup;
     }
   }
   std::stable_sort(ffd.begin(), ffd.end(), [](const FfdItem& a, const FfdItem& b) { return a.rows > b.rows; });
@@ -198,6 +201,7 @@ std::vector<ScheduledBatch> plan_batches(const BatchCostModel& cost,
     std::vector<ScheduledRound> items;
     std::vector<const RoundCandidate*> cands;
     int rows = 0;
+    bool lookup = false;
   };
   std::vector<Bin> bins;
   for (const FfdItem& item : ffd) {
@@ -212,18 +216,24 @@ std::vector<ScheduledBatch> plan_batches(const BatchCostModel& cost,
     bins[placed].items.push_back({item.session, item.cand->choice});
     bins[placed].cands.push_back(item.cand);
     bins[placed].rows += item.rows;
+    bins[placed].lookup = bins[placed].lookup || item.cand->choice.lookup;
   }
   for (auto& bin : bins) {
-    ms_a += cost.batch_ms(bin.rows, static_cast<int>(bin.items.size()), cost.shared_draft_ms(bin.cands));
+    ms_a += cost.batch_ms(bin.rows, static_cast<int>(bin.items.size()), cost.shared_draft_ms(bin.cands)) +
+            (bin.lookup ? cost.turn_ms() : 0.0);
     plan_a.push_back({std::move(bin.items)});
   }
   const double score_a = inv_m * log_e_a - std::log(std::max(kMinMs, ms_a));
   // Where the preferred rounds already share one batch, the joint plan may give a session more rows than its
   // preferred round has (a session that prefers plain decoding at its own prices takes a drafter's narrowest
-  // round), never fewer: trimming rounds that fit one weight read loses more tokens than it saves time.
+  // round), never fewer: trimming rounds that fit one weight read loses more tokens than it saves time.  (A session
+  // whose preferred round is a lookup round is planned by its other rounds first: no rows of theirs to keep.)
   std::vector<int> least_rows(m, 0);
   if (plan_a.size() == 1)
-    for (size_t i = 0; i < m; ++i) least_rows[i] = preferred_of(sessions[batchable[i]]).choice.width + 1;
+    for (size_t i = 0; i < m; ++i) {
+      const RoundCandidate& p = preferred_of(sessions[batchable[i]]);
+      least_rows[i] = p.choice.lookup ? 0 : p.choice.width + 1;
+    }
 
   // ---- Plan B: 1-batch joint width allocation (exact cap-enumerated tangent-linearized DP) ----
   // Under shared_draft_ms, each drafter d pays (1 - alpha) * max_d + alpha * sum_d.  Enumerating the
@@ -231,11 +241,21 @@ std::vector<ScheduledBatch> plan_batches(const BatchCostModel& cost,
   //   sum_i ((1/m) log(E_i) - alpha * draft_i / T_ref) - (target_ms(R) + (1 - alpha) * cap) / T_ref
   // over total rows R in 1..max_rows; every reachable R is scored on the exact non-linear log U.  (A session's own
   // round stays within FLYX_MAX_ROWS rows.  The one batch holds every session: none for more than kBatchSessions.)
+  // The drafters' rounds and plain decoding first: a session with a lookup round to take is planned by the rounds
+  // its chooser gives behind it (a session whose candidates hold both), its lookup rounds only where it has no
+  // other.
   bool have_b = false;
   double score_b = -std::numeric_limits<double>::infinity();
   std::vector<size_t> best_pick_b(m, 0);
 
   if (m <= static_cast<size_t>(kBatchSessions)) {
+    std::vector<char> only_lookup(m, 1), looks_up(m, 0);
+    for (size_t i = 0; i < m; ++i)
+      for (const RoundCandidate& c : sessions[batchable[i]]) {
+        if (!c.batchable) continue;
+        if (c.choice.lookup) looks_up[i] = 1;
+        else only_lookup[i] = 0;
+      }
     // Collect active drafters and their distinct candidate draft_ms values (including 0.0).
     struct DrafterCaps {
       int drafter = -1;
@@ -291,7 +311,7 @@ std::vector<ScheduledBatch> plan_batches(const BatchCostModel& cost,
 
     for (const auto& caps : cap_combos) {
       auto allowed = [&](size_t i, const RoundCandidate& c) {
-        if (!c.batchable) return false;
+        if (!c.batchable || (c.choice.lookup && !only_lookup[i])) return false;
         const int rc = c.choice.width + 1;
         if (rc <= 0 || rc > FLYX_MAX_ROWS || rc < least_rows[i]) return false;
         if (c.choice.drafter < 0) return true;
@@ -393,13 +413,87 @@ std::vector<ScheduledBatch> plan_batches(const BatchCostModel& cost,
         t_ref = iter_t;
       }
     }
+
+    // The lookup rounds, in the rows that plan's other sessions leave: a session with a lookup round to take runs
+    // one in place of its round of the plan where the batch's rows hold it beside the others' rounds as planned
+    // (no session gives a row up for it), and where the batch is the better one for it at its price with the
+    // host's turn: the session keeps one round in flight while it looks up, so the batch after a lookup round
+    // goes out when that round is read.  Several such sessions share the rows left: the picks with the most
+    // summed log tokens for every count of rows, each scored.
+    std::vector<size_t> lookers;
+    int others_rows = 0;
+    for (size_t i = 0; have_b && i < m; ++i) {
+      if (looks_up[i] && !only_lookup[i]) lookers.push_back(i);
+      else others_rows += sessions[batchable[i]][best_pick_b[i]].choice.width + 1;
+    }
+    const int room = max_rows - others_rows;  // (the rows of such sessions' rounds, lookup rounds or not, in all)
+    if (!lookers.empty() && room > 0) {
+      // best[k][r][f]: the first k such sessions' picks in r rows, f: a lookup round among them; from: the pick
+      // and the f before it.
+      const size_t nl = lookers.size();
+      using Cell = std::array<std::array<double, 2>, FLYX_MAX_WIDE_ROWS + 1>;
+      using From = std::array<std::array<int, 2>, FLYX_MAX_WIDE_ROWS + 1>;
+      std::vector<Cell> best(nl + 1);
+      std::vector<From> from(nl + 1);
+      for (auto& c : best)
+        for (auto& r : c) r = {kNegInf, kNegInf};
+      best[0][0][0] = 0.0;
+      for (size_t k = 0; k < nl; ++k) {
+        const size_t i = lookers[k];
+        const auto& cands = sessions[batchable[i]];
+        for (size_t j = 0; j < cands.size(); ++j) {
+          const RoundCandidate& c = cands[j];
+          if (!c.batchable || (!c.choice.lookup && j != best_pick_b[i])) continue;  // its planned round, or a lookup
+          const int rc = c.choice.width + 1;
+          const double val = std::log(std::max(1.0, c.expected_tokens));
+          for (int r = 0; r + rc <= room; ++r)
+            for (int f = 0; f < 2; ++f) {
+              if (best[k][size_t(r)][size_t(f)] == kNegInf) continue;
+              const int f2 = f | (c.choice.lookup ? 1 : 0);
+              const double v = best[k][size_t(r)][size_t(f)] + val;
+              if (v > best[k + 1][size_t(r + rc)][size_t(f2)]) {
+                best[k + 1][size_t(r + rc)][size_t(f2)] = v;
+                from[k + 1][size_t(r + rc)][size_t(f2)] = static_cast<int>(j) * 2 + f;
+              }
+            }
+        }
+      }
+      double others_log_e = 0.0;
+      for (size_t i = 0; i < m; ++i) {
+        picked_ptrs[i] = &sessions[batchable[i]][best_pick_b[i]];
+        if (!(looks_up[i] && !only_lookup[i])) others_log_e += std::log(std::max(1.0, picked_ptrs[i]->expected_tokens));
+      }
+      const std::vector<size_t> planned = best_pick_b;
+      for (int r = 1; r <= room; ++r) {
+        if (best[nl][size_t(r)][1] == kNegInf) continue;
+        cur_pick = planned;
+        int at = r, f = 1;
+        for (size_t k = nl; k-- > 0;) {
+          const int code = from[k + 1][size_t(at)][size_t(f)];
+          const size_t i = lookers[k];
+          cur_pick[i] = static_cast<size_t>(code / 2);
+          at -= sessions[batchable[i]][cur_pick[i]].choice.width + 1;
+          f = code % 2;
+        }
+        for (size_t i = 0; i < m; ++i) picked_ptrs[i] = &sessions[batchable[i]][cur_pick[i]];
+        const double t = cost.batch_ms(others_rows + r, static_cast<int>(m), cost.shared_draft_ms(picked_ptrs)) +
+                         cost.turn_ms();
+        const double u = inv_m * (others_log_e + best[nl][size_t(r)][1]) - std::log(t);
+        if (u > score_b) {
+          score_b = u;
+          best_pick_b = cur_pick;
+        }
+      }
+    }
   }
 
   // When Plan A already fits in 1 batch, no session's round is trimmed (least_rows): MTP drafting and
   // drafter context are batched in lockstep inside the CUDA backend, so trimming widths that already
   // fit in one weight read reduces tokens/round more than it saves in round time.  When Plan A would
   // spill into 2+ batches (multiple target weight reads), compare against 1-batch packing (Plan B).
-  if (have_b && score_b > score_a + 1e-6) {
+  // A lookup round goes out in the sessions' one batch or not at all: where one batch holds the sessions' rounds,
+  // the preferred rounds are not launched with a lookup round in a batch of its own beside the others'.
+  if (have_b && (score_b > score_a + 1e-6 || (lookup_a && plan_a.size() > 1))) {
     ScheduledBatch one;
     one.items.reserve(m);
     for (size_t i = 0; i < m; ++i) {

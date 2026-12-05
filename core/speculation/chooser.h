@@ -30,6 +30,16 @@
 // leave that state behind, and the drafter's next round would have to warm it up
 // again.
 //
+// Among several sessions' rounds (the scheduler's: candidates(), commit()) the
+// same rule says whether a lookup round is due, and the scheduler places it,
+// rating it as that rule does (lookup_tokens: the engine's chance, a reply's
+// probe as a copy): it goes out only in the rows the other sessions' rounds
+// leave it (commit()'s `room`), and holding one round in flight makes every
+// session's next round wait for the host.  So the session keeps to its
+// drafter's rounds, two in flight, while no lookup round fits those rows, and a
+// lookup round that was due and was passed over rests lookup twice as long each
+// time in a row (a probe passed over is still the reply's to take).
+//
 // The generation loop launches what next() names and reports each result; it
 // holds no speculation policy of its own.
 #pragma once
@@ -77,6 +87,12 @@ class RoundChooser {
   RoundChooser(const RoundChooser&) = delete;  // its controller prices rounds through priced_, a member
   RoundChooser& operator=(const RoundChooser&) = delete;
   static constexpr int kLookupWorth = 4, kLookupRest = 32;
+  // A lookup round passed over (commit() of another of the session's candidates) rests lookup kLookupRest tokens,
+  // twice as long for each one passed over since the last lookup round taken or the reply's start, up to
+  // kLookupRest << kPassedMost.
+  static constexpr int kPassedMost = 6;
+  // commit()'s room of a round that goes out alone.
+  static constexpr int kAnyRoom = FLYX_MAX_WIDE_ROWS;
   // Rounds in a row that put no draft of a drafter's to the test at a position, after which the scheduler's
   // candidates rate that draft by the drafter estimate (shared_tokens).
   static constexpr int kUnreadRounds = 2;
@@ -118,7 +134,10 @@ class RoundChooser {
   // Candidate rounds for joint scheduling across concurrent sessions.  Does not
   // advance chooser counters; follow with commit() for the chosen candidate.
   // If lookup candidates are returned, drafts() holds the lookup proposal until
-  // the next call.
+  // the next call, and the controller's rounds follow them as the scheduler's
+  // other choices (none preferred, none adaptive): what the session runs where a
+  // round of several sessions does not take its lookup round (next() takes the
+  // lookup round; commit() of another rests lookup).
   // Where the controller holds plain decoding the better round at the session's
   // own prices, the narrowest round of each drafter follows it (not preferred):
   // a row of a round of several sessions costs a fraction of a round of its own.
@@ -129,8 +148,10 @@ class RoundChooser {
   // (batchable false), and a drafter's round that keeps a state is never
   // offered in place of the preferred.
   void candidates(const std::vector<int32_t>& tokens, int in_flight, std::vector<RoundCandidate>* out);
-  // Commits one of the candidates returned by candidates().
-  void commit(const RoundChoice& choice, int in_flight);
+  // Commits one of the candidates returned by candidates().  room: the rows a lookup round of the session's could
+  // take in the round of several sessions this one goes out in (the rows such a round takes less the other
+  // sessions' rows); kAnyRoom: it goes out alone.
+  void commit(const RoundChoice& choice, int in_flight, int room = kAnyRoom);
   // The drafts of the lookup round next() / candidates() just proposed (valid until the next call).
   const std::vector<int32_t>& drafts() const { return proposal_; }
   // The drafter's round whatever the text, at a context of `context` tokens:
@@ -177,6 +198,7 @@ class RoundChooser {
   void batched(bool on) {
     spec_.batched(on);
     priced_.shared = on;
+    if (!on) room_ = kAnyRoom;
   }
 
  private:
@@ -211,7 +233,6 @@ class RoundChooser {
   const std::vector<int>* lookup_widths_ = nullptr;
   const std::vector<double>* lookup_cost_ = nullptr;
   const RoundCostModel* lookup_costs_ = nullptr;
-  double lookup_accept_ = 0.75;  // EMA of accepted / width on lookup rounds
   bool lookup_on_ = false;       // this reply may use lookup rounds
   bool probed_ = false;          // this reply has taken a lookup round (its probe)
   SharedTokens* shared_ = nullptr;  // the engine's lookup acceptance (null: each reply's own from the prior)
@@ -220,6 +241,9 @@ class RoundChooser {
   // be looked up, as while a drafter that keeps a state drafts, it is cleared);
   // a rest clears it.
   bool lookup_mode_ = false;
+  bool offered_lookup_ = false;  // the last candidates() held lookup rounds (commit())
+  int passed_ = 0;               // lookup rounds passed over since the last one taken or the reply's start
+  int room_ = kAnyRoom;          // commit()'s room of the session's last round
   // Per drafter and position: the rounds committed in a row that put no draft of the drafter's to the test there
   // (plain decoding, a narrower round, another drafter's), up to kUnreadRounds.
   std::vector<std::array<int, FLYX_MAX_ROWS>> unread_;
@@ -241,6 +265,10 @@ class RoundChooser {
   double look_ = kLookPriorDrafts, miss_ = kLookPriorMisses;
   bool wide_ready() const { return wide_ok_ && full_runs_ >= wide_need_; }
   double lookup_cost(size_t k) const;
+  // The tokens a lookup round of width k is expected to give, each draft accepted with the one chance lookup rounds
+  // have shown (look_, miss_); probe: with the chance before any lookup round (a reply's first is taken expecting a
+  // copy).  What lookup_rate divides by the cost, and what candidates() rates its lookup rounds by.
+  double lookup_tokens(size_t k, bool probe) const;
   double lookup_rate(size_t k) const;  // expected tokens a millisecond of lookup width k
   // The lookup width to launch where the proposal fills widths up to max_lookup: the widest narrow one (at most
   // FLYX_MAX_ROWS - 1 drafts; plans.h given_widths), or a wide one expected to give more tokens a millisecond once

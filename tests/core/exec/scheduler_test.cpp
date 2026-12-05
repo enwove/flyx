@@ -1268,7 +1268,7 @@ void check_wide_rounds(const char* model, EngineOptions eo, SchedulerOptions so)
 
   struct Crowd {
     int limit = 0, most = 0, wide = 0;
-    long shared = -1, refused = -1;  // the scheduler's own word as it ends
+    long shared = -1, refused = -1, launches = -1, alone = -1;  // the scheduler's own word as it ends
     std::vector<std::string> texts;
     bool done = true;
   };
@@ -1319,14 +1319,19 @@ void check_wide_rounds(const char* model, EngineOptions eo, SchedulerOptions so)
     r.wide = wide_launches.load();
     std::lock_guard<std::mutex> lock(said_mu);
     for (const std::string& line : said)
-      if (line.find("rounds of several sessions") != std::string::npos)
+      if (line.find("rounds of several sessions") != std::string::npos) {
         std::sscanf(line.c_str(), "flyx: %ld rounds of several sessions, %ld of them refused", &r.shared, &r.refused);
+        if (const size_t at = line.find("; "); at != std::string::npos)
+          std::sscanf(line.c_str() + at, "; %ld launches of such rounds, %ld of them with no round", &r.launches,
+                      &r.alone);
+      }
     return r;
   };
   auto says = [](const Crowd& r) {
     return std::to_string(r.most) + " sequences a call at most, " + std::to_string(r.wide) +
            " rounds of more than FLYX_MAX_ROWS rows; the scheduler: " + std::to_string(r.shared) + " rounds, " +
-           std::to_string(r.refused) + " refused";
+           std::to_string(r.refused) + " refused, " + std::to_string(r.launches) + " launches, " +
+           std::to_string(r.alone) + " with none in flight behind them";
   };
   const Crowd plain16 = crowd(0, 0, FLYX_MAX_ROWS);
   const Crowd plain32 = crowd(32, 0, FLYX_MAX_ROWS);
@@ -1339,6 +1344,9 @@ void check_wide_rounds(const char* model, EngineOptions eo, SchedulerOptions so)
             plain32.refused == 0 && plain32.texts == plain16.texts,
         "... and with 32 rows to take: no call of more sequences, none refused, every text the same (" +
             says(plain32) + ")");
+  check(plain32.launches > 0 && plain32.launches <= plain32.shared && plain32.alone >= 0 &&
+            plain32.alone <= plain32.launches,
+        "... and the scheduler says its launches of such rounds and those with no round in flight behind them");
   check(drafts48.done && drafts48.limit == 48 && drafts48.most == kBatchSessions && drafts48.wide > 0 &&
             drafts48.refused == 0 && drafts48.texts == plain16.texts,
         "20 requests at one draft a round, 48 rows to take: rounds of more than FLYX_MAX_ROWS rows of "
