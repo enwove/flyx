@@ -223,6 +223,7 @@ flyx_add_unit_test(qwen35_format_test models/formats/qwen35_test.cpp)
 flyx_add_unit_test(grammar_test models/formats/grammar_test.cpp)
 flyx_add_unit_test(xgrammar_local_changes_test third_party/xgrammar/local_changes_test.cpp flyx_xgrammar)
 flyx_add_unit_test(telemetry_test core/exec/telemetry_test.cpp)
+flyx_add_unit_test(batch_clock_test core/exec/batch_clock_test.cpp)
 flyx_add_unit_test(cgroup_memory_test core/os/cgroup_memory_test.cpp)
 flyx_add_unit_test(snapshot_store_test core/session/store_test.cpp)
 flyx_add_unit_test(parked_edit_test core/session/parked_edit_test.cpp)
@@ -585,6 +586,9 @@ add_test(NAME lookup_memory COMMAND lookup_memory_test)
 add_test(NAME round_costs_plausible COMMAND calibrate_test)
 # Round costs learned from the rounds read, and the controller choosing by them at the context (no model).
 add_test(NAME round_costs_learned COMMAND round_costs_test)
+# The scheduler's clock for batches of several sessions: what each took from its start to its first result read, a
+# batch read in part counted once, and when the thread looks without sleeping (no model).
+add_test(NAME batch_clock COMMAND batch_clock_test)
 # A reply's thinking counted, and closed by the format's marker once the budget is spent (no model).
 add_test(NAME thinking_budget COMMAND thinking_budget_test)
 # The memory budget: a context the caller did not ask for shrinks to what fits (no model, no GPU).

@@ -208,6 +208,7 @@ add_library(flyx_core STATIC
   core/exec/request.cpp
   core/exec/reply_text.cpp
   core/exec/thinking_budget.cpp
+  core/exec/batch_clock.cpp
   core/exec/scheduler.cpp
   core/exec/telemetry.cpp
   core/exec/plan_shadow.cpp

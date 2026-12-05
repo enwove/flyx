@@ -896,7 +896,7 @@ Scheduler::Start Scheduler::start(const std::shared_ptr<Job>& job, std::unique_p
 
 void Scheduler::advance_all() {
   if (running_.size() == 1) {  // alone: wait for the device, as a request always did
-    batch_at_ = 0;  // the batch clock times batches of several sessions only, one after another
+    clock_.reset();  // the batch clock times batches of several sessions only
     running_.front()->gen->set_batched(false);
     running_.front()->gen->set_alone(true);
     running_.front()->gen->advance(true);
@@ -912,65 +912,51 @@ void Scheduler::advance_all() {
   }
   const double pass_at = os::now_ms();
   bool alone = false;
-  bool launched = opt_.batch_rounds && launch_rounds(&alone);
-  const bool fresh = launched && alone;  // onto an idle device: it runs from now
-  if (fresh) batch_at_ = pass_at;
+  int out = 0, in_flight = rounds_in_flight();
+  const bool launched = opt_.batch_rounds && launch_rounds(&alone, &out);
+  if (out > 0) clock_.launched(out, in_flight, alone, prompt_on_device(), pass_at);
   bool worked = launched;
+  in_flight = rounds_in_flight();
   long read = 0;
   for (auto& r : running_) read -= r->gen->rounds_read();
   for (auto& r : running_)
     if (!r->gen->done() && r->gen->advance(false) != Generation::Progress::kBusy) worked = true;
   for (auto& r : running_) read += r->gen->rounds_read();
-  if (read > 0) {
-    if (batch_at_ > 0 && !fresh) {  // the oldest batch has ended: how long it ran
-      batch_ms_[batch_next_] = pass_at - batch_at_;
-      batch_next_ = (batch_next_ + 1) % kBatches;
-      batches_ = std::min(batches_ + 1, kBatches);
-    }
-    batch_at_ = last_on_device() ? pass_at : 0;  // the batch behind it began about as it ended
-    const double out_at = os::now_ms();  // with the results read, the next batch goes out at once
-    if (!launched && opt_.batch_rounds && launch_rounds(&alone) && alone) batch_at_ = out_at;
+  clock_.read(static_cast<int>(read), in_flight, prompt_on_device(), pass_at);
+  if (read > 0 && !launched && opt_.batch_rounds) {  // with the results read, the next batch goes out at once
+    const double out_at = os::now_ms();
+    in_flight = rounds_in_flight();
+    if (launch_rounds(&alone, &out) && out > 0) clock_.launched(out, in_flight, alone, prompt_on_device(), out_at);
   }
   if (!worked) wait_for_device();
 }
 
-bool Scheduler::last_on_device() const {
-  bool any = false;
-  for (auto& r : running_) {
-    const Generation& g = *r->gen;
-    if (g.done()) continue;
-    if (g.prefilling() || g.in_flight() > 1 || (g.in_flight() == 1 && g.ran())) return false;
-    any = any || g.in_flight() == 1;
-  }
-  return any;
+int Scheduler::rounds_in_flight() const {
+  int n = 0;
+  for (auto& r : running_) n += r->gen->in_flight();
+  return n;
+}
+
+bool Scheduler::prompt_on_device() const {
+  for (auto& r : running_)
+    if (!r->gen->done() && r->gen->prefilling()) return true;
+  return false;
 }
 
 void Scheduler::wait_for_device() {
-  // Every running generation waits for the device.  Where its next result leaves it with nothing to run (one batch
-  // in flight, nothing behind it, no prompt's pass: a generation drafting by lookup holds one round in flight), the
-  // device idles from that batch's end until the host has the next one out: from shortly before the batch is due
-  // (a quarter of the last kBatches batches took less, less two of this thread's sleeps) it looks again at once
-  // instead of sleeping, so that no sleep's lateness (about 1 ms under gVisor, for 100 us asked) lands in the turn.
-  // Otherwise the device has work queued, and a late look costs it nothing.
+  // Every running generation waits for the device.  Where the batch on it is the last (nothing launched behind it, no
+  // prompt's pass: a generation drafting by lookup holds one round in flight), the device idles from its end until the
+  // host has the next one out: from shortly before it is due (BatchClock::window) the thread looks again at once,
+  // yielding, instead of sleeping, so that no sleep's lateness (about 1 ms under gVisor, for 100 us asked) lands in the
+  // turn.  Otherwise the device has work queued, and a late look costs it nothing.  What the look gives and costs:
+  // docs/design/architecture.md, multiple active requests.
   const double now = os::now_ms();
-  bool last = batch_at_ > 0;
-  for (auto& r : running_)
-    last = last && (r->gen->done() || (!r->gen->prefilling() && r->gen->in_flight() <= 1));
-  if (last) {
-    double times[kBatches];
-    std::copy(batch_ms_, batch_ms_ + batches_, times);
-    // a quarter of them shorter: one that began after a batch read late counts short
-    const int at = std::min(batches_ - 1, kBatches / 4);
-    if (at >= 0) std::nth_element(times, times + at, times + batches_);
-    const double due = at >= 0 ? times[at] : 0;
-    if (now >= batch_at_ + due - 2 * sleep_ms_) {
-      std::this_thread::yield();
-      return;
-    }
+  if (clock_.last() && !prompt_on_device() && now >= clock_.window()) {
+    std::this_thread::yield();
+    return;
   }
   os::sleep_us(100);  // on Windows a high-resolution timer, not the OS scheduler's 1 to 16 ms tick
-  const double slept = os::now_ms() - now;
-  sleep_ms_ = sleep_ms_ > 0 ? 0.9 * sleep_ms_ + 0.1 * slept : slept;
+  clock_.slept(os::now_ms() - now);
 }
 
 // Every running generation's next round, jointly scheduled across sessions into batches of at most
@@ -980,7 +966,8 @@ void Scheduler::wait_for_device() {
 // device, one batch at a time goes out: its first token read, its rounds go out in the next batch to run, not in one
 // queued behind another (a batch round of the 27B with EAGLE-4 on an RTX PRO 6000: about 45 ms; the pass runs beside
 // the batches, and in the turns between them).
-bool Scheduler::launch_rounds(bool* alone) {
+bool Scheduler::launch_rounds(bool* alone, int* rounds) {
+  *rounds = 0;
   bool due = false, out = false;
   for (auto& r : running_) {
     const Generation& g = *r->gen;
@@ -1030,10 +1017,12 @@ bool Scheduler::launch_rounds(bool* alone) {
                                       static_cast<int32_t>(n)) == 0;
     for (size_t i = 0; i < n; ++i) {
       Generation* g = batch_ready_[b.items[i].session];
-      if (ok || (n > 1 && api->launch_batch(&batch_plans_[i], &batch_seqs_[i], &batch_gens_[i], 1) == 0))
+      if (ok || (n > 1 && api->launch_batch(&batch_plans_[i], &batch_seqs_[i], &batch_gens_[i], 1) == 0)) {
         g->launched(batch_nr_[i]);
-      else
+        ++*rounds;
+      } else {
         g->launch_failed(api->last_error());
+      }
     }
   }
   return true;

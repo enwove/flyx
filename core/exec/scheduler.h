@@ -35,6 +35,7 @@
 #include <thread>
 #include <vector>
 
+#include "core/exec/batch_clock.h"
 #include "core/exec/engine.h"
 #include "core/exec/generation.h"
 #include "core/exec/request.h"
@@ -213,12 +214,14 @@ class Scheduler {
   Start start(const std::shared_ptr<Job>& job, std::unique_ptr<Running>* out);
   // One unit of work for every running request the device is ready for.
   void advance_all();
-  // Several running: their next rounds in rounds of several sessions; *alone: the device had nothing else to run.
-  bool launch_rounds(bool* alone);
+  // Several running: their next rounds in rounds of several sessions; *alone: the device had nothing else to run;
+  // *rounds: the rounds that went out.
+  bool launch_rounds(bool* alone, int* rounds);
   void wait_for_device();  // several running, each waiting for the device: until one may have a result
-  // The oldest batch in flight is the last on the device: one round in flight a generation at most, not yet run, no
-  // prompt's pass.
-  bool last_on_device() const;
+  // The running generations' rounds launched and not read, and whether one's prompt has a pass on the device (or one to
+  // go).
+  int rounds_in_flight() const;
+  bool prompt_on_device() const;
   // The last events, the log line and the record of a request that ended.
   void finish(Running& r);
   void failed(Running& r, JobEvent ev);
@@ -269,15 +272,8 @@ class Scheduler {
   std::vector<flyx_plan*> batch_plans_;
   std::vector<flyx_seq*> batch_seqs_;
   std::vector<const flyx_gen_params*> batch_gens_;
-  // The turns between batches (advance_all, wait_for_device), scheduler thread only: when the oldest batch on the
-  // device began to run (it went out onto an idle device then, or the one before it ended about then; 0: unknown, as
-  // while a session runs alone), what the last kBatches batches took on the device, from that to the pass that read
-  // their results, and what a sleep_us(100) has taken here.
-  static constexpr int kBatches = 16;
-  double batch_at_ = 0;
-  double batch_ms_[kBatches] = {};
-  int batches_ = 0, batch_next_ = 0;  // times held (at most kBatches), the next one's place
-  double sleep_ms_ = 0;
+  // The turns between batches (advance_all, wait_for_device), scheduler thread only.
+  BatchClock clock_;
   bool admit_due_ = false;   // the queue or the sessions in use changed since admit() last looked
   bool closed_ = false;      // close(): no new requests
   std::string device_failure_;  // device_failure(): refuses every request from then on
