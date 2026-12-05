@@ -2158,8 +2158,9 @@ static int validate_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
 // A failure a callback reports once the round passed its checks (validate_round), a PLE read's (ple_failed) or a CPU
 // cold-expert visit's (taken into flyx_seq::failed), is the sequence's: ready and read report it, including when more
 // than one valid round has already been submitted.  Neither is checked again here, mid-batch.
-// launch: the round's wake of the hybrid's workers is a launch (HybridPool::wake): every round of launch()'s, the
-// first of a batch whose rounds run one after the other (the batch one launch).
+// launch: the round is a launch of the hybrid's workers (HybridPool::wake: the time between launches is a round's) once
+// it went out, its wake before then watching for its visits only: every round of launch()'s, the first of a batch
+// whose rounds run one after the other (the batch one launch).
 // went_out: set once the round's work is queued (its graph launched, a split round's launch or record() under way);
 // a failure before it queued none of it (launch_batch's serial path: flyx_seq::failed_launch, or the batch refused at
 // its first member) and leaves what checkpoint() keeps as it was (snap_pos, fold_unread: set only once it went out),
@@ -2193,18 +2194,20 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, boo
     const Pass& ps = r.ps;
     int row_class = ps.rows >= kHybridTakeWideRows;
     // Its MoE layers may ring the CPU's workers; a round the per-token hybrid runs plain in every row class it can
-    // take (an adaptive round's verify on the device takes either) gives them nothing to watch for.  A round's first
-    // wake is its launch where `launch` says so; woken again for the class of the rows it runs, it is no other launch.
+    // take (an adaptive round's verify on the device takes either) gives them nothing to watch for.  They watch from
+    // before its work is queued; it is a launch where `launch` says so once it went out (out), and woken again for the
+    // class of the rows it runs, no other launch.
     auto wake = [&](bool as_launch) {
       if (!s->m->offload) return;
       const int classes = p->adaptive() && r.flat < 0 ? 3 : 1 << row_class;
       s->m->offload->hybrid_wake((ps.hybrid_plain & classes) != classes, as_launch);
     };
-    wake(launch);
+    wake(false);
     auto out = [&] {
       s->snap_pos = -1;  // rounds write the round slots
       s->fold_unread = true;  // its commit may leave the gated delta nets' fold pending
       if (audit) s->bus_bill->audited();
+      if (launch) wake(true);
       if (went_out) *went_out = true;
     };
     const auto& key = r.key;
@@ -2434,12 +2437,12 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
   // Offloaded models without batched rounds (no BatchRounds: streamed layers, cold experts) submit on each sequence's
   // stream so every round uses its host or copy dependencies, and a serial batch model's rounds (serial_batch_model)
   // run one after the other too.  Their MoE layers may ring the CPU's workers (hybrid experts): each round wakes them
-  // as launch()'s does, after every round is valid, the first as the batch's launch (HybridPool::wake takes the time
-  // between launches for a round's).  A round that fails once it went out (submit_round's went_out: its work queued)
-  // is its sequence's failure (flyx_seq::failed: its message, the state past it unknown), the members after it
-  // submitted all the same.  A later member whose submission fails before its round went out keeps its sequence's
-  // state, and its error for its read after its rounds before (flyx_seq::failed_launch); only the first member's
-  // failing so refuses the batch.
+  // as launch()'s does, after every round is valid, the first the batch's launch once it went out (HybridPool::wake
+  // takes the time between launches for a round's).  A round that fails once it went out (submit_round's went_out:
+  // its work queued) is its sequence's failure (flyx_seq::failed: its message, the state past it unknown), the members
+  // after it submitted all the same.  A later member whose submission fails before its round went out keeps its
+  // sequence's state, and its error for its read after its rounds before (flyx_seq::failed_launch); only the first
+  // member's failing so refuses the batch.
   if (!m->batch || serial_batch_model(m))
     return launch_serial_batch(
         n, validate,

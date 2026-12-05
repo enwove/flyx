@@ -208,9 +208,10 @@ class HybridPool {
   // A round launch: the workers watch the mailboxes until twice the rounds' recent length past it (the time between
   // launches, gaps of kRoundMaxMs or more not counted; at least kAwakeMs), and kAwakeMs past the last visit started.
   // A round without the hand-off's kernels (hands_off false: the per-token controller's plain rounds) only counts
-  // toward the rounds' length: the workers need not watch for it.  launch false: a round of a batch past its first
-  // (launch_batch's serial path, whose batch is one launch): watched for as hands_off says, the rounds' length and the
-  // launches left as they are.
+  // toward the rounds' length: the workers need not watch for it.  launch false: watched for as hands_off says, the
+  // rounds' length and the launches left as they are: a round's wake before its work is queued (submit_round: it is
+  // a launch once it went out), or a round of a batch past its first (launch_batch's serial path, whose batch is one
+  // launch).
   void wake(bool hands_off = true, bool launch = true);
   // The launches wake() has seen.
   uint64_t launches() const { return launches_.load(std::memory_order_acquire); }

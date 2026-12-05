@@ -1903,8 +1903,9 @@ struct TinyMoe {
 
 // A batch whose rounds run one after the other (launch_batch's serial path: routed experts) is one launch to the
 // hybrid experts' CPU workers, after every round is valid, as a launch() round is (HybridPool::launches); a batch
-// refused wakes none.  The workers' part changes no value: two sessions' tokens, batched or each alone, are those of
-// the model without the hybrid.
+// refused wakes none, nor counts a launch where its first member's round graph launch is refused, nothing gone out.
+// The workers' part changes no value: two sessions' tokens, batched or each alone, are those of the model without the
+// hybrid.
 void serial_batch_wakes() {
   if (!vmm_supported() || !expert_pages_supported()) {
     std::printf("  skip serial_batch_wakes: the driver maps no expert pages\n");
@@ -1922,6 +1923,7 @@ void serial_batch_wakes() {
     bool hybrid = false;    // the model has the hybrid's workers
     bool once = true;       // every launch() and launch_batch one launch
     bool refused = false;   // a batch refused woke none
+    bool graph_refused = false;  // a batch refused at its first member's round graph launch counted no launch
     uint32_t handed = 0;    // the rounds' visits that handed the CPU host experts
   };
   // The two prompts' next kRounds tokens, every round of the two launched together (launch_batch) or each alone.
@@ -1977,6 +1979,12 @@ void serial_batch_wakes() {
       flyx_seq* const twice[] = {seqs[0], seqs[0]};  // a sequence twice: refused before any round is submitted
       const uint64_t before = wakes();
       out.refused = api->launch_batch(plans, twice, gens, 2) != 0 && wakes() == before;
+      if (batched) {  // the first member's round graph launch refused (round_graph_launch, injected): nothing went out
+        round_graph_fail_on = seqs[0]->st;
+        const int rc = api->launch_batch(plans, seqs, gens, 2);
+        out.graph_refused = round_graph_fail_on == nullptr && rc != 0 && wakes() == before;
+        round_graph_fail_on = nullptr;
+      }
       for (flyx_seq* s : seqs) {
         HybridVisit v{};
         if (s->own.hybrid_visit) CK(cudaMemcpy(&v, s->own.hybrid_visit, sizeof(v), cudaMemcpyDeviceToHost));
@@ -2001,6 +2009,7 @@ void serial_batch_wakes() {
   const Run batched = run(hybrid, true), plain = run(base + ",expert_hybrid=0", true);
   require(alone.once && batched.once, "the hybrid's workers see one launch a launch() and one a batch of two");
   require(batched.refused, "a batch refused wakes the hybrid's workers not");
+  require(batched.graph_refused, "a batch refused at its first member's round graph launch counts no launch of theirs");
   require(batched.handed > 0, "the batches' rounds hand the CPU host experts");
   require(batched.tokens[0] == plain.tokens[0] && batched.tokens[1] == plain.tokens[1] &&
               alone.tokens[0] == plain.tokens[0] && alone.tokens[1] == plain.tokens[1],
