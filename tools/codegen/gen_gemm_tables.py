@@ -105,8 +105,9 @@ far keys from which a prompt pass takes them on a kernel of their own,
 table's own count, which no table inherits and no GPU that runs the table as
 its architecture's takes, else 0 (never).  attn_far_pairs changes no bit.
 attn_round_far is the one key of a table that does (the float32 kernel's bits
-without it): a table names it for the GPUs it was measured on and its
-accuracy held on (docs/design/numerics.md), and every other GPU keeps 0.
+without it): a table names it for the GPUs it was timed on, with the count
+its accuracy was held with (docs/design/numerics.md), and every other GPU
+keeps 0.
 
 Checked here: every rule names a compiled configuration; the rules of a shape
 cover rows 1..16 once; an NVFP4 shape uses one K partition (span, chunks) for
