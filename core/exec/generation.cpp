@@ -2,6 +2,7 @@
 #include "core/exec/generation.h"
 
 #include <algorithm>
+#include <cassert>
 #include <cmath>
 #include <random>
 
@@ -333,7 +334,13 @@ int Generation::plan(int from) {
   if (cuts_.size() > 2) cuts_.erase(cuts_.begin(), cuts_.end() - 2);
   passes_ = prefill_passes(pass_cuts(from));
   plan_reads();
-  return *std::upper_bound(reads_.begin(), reads_.end(), from);
+  return read_past(from);
+}
+
+int Generation::read_past(int at) const {
+  const auto read = std::upper_bound(reads_.begin(), reads_.end(), at);
+  assert(read != reads_.end());  // at < n_, the last read
+  return *read;
 }
 
 PassCuts Generation::pass_cuts(int from) const {
@@ -527,7 +534,7 @@ bool Generation::prefill(bool wait) {
   const double submitted = epoch ? os::now_ms() : 0;
   if (!multimodal) {
     // A text prompt's checkpoints are where reads_ says (a media span moves the backend's own snapshot).
-    const int read = *std::upper_bound(reads_.begin(), reads_.end(), pos_);
+    const int read = read_past(pos_);
     if (api_->prefill_reads) {
       const int reach = api_->prefill_reads(s_->seq(), read);
       if (reach < 0) return fail(std::string("prefill_reads: ") + api_->last_error(), true);
