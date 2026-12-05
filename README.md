@@ -32,7 +32,7 @@
   <a href="llms.txt">llms.txt</a>
 </p>
 
-**FLYX** is a zero-dependency local LLM engine that fits in a single ~60 MB Windows `.exe` — fast speculative decoding, native long context, tuned per GPU, no setup required. Run supported GGUF models as they are and serve them to your browser, scripts, and coding agents over OpenAI- and Anthropic-compatible APIs.
+**FLYX** is a zero-dependency local LLM engine that fits in a single ~66 MB Windows `.exe` — fast speculative decoding, native long context, tuned per GPU, no setup required. Run supported GGUF models as they are and serve them to your browser, scripts, and coding agents over OpenAI- and Anthropic-compatible APIs.
 
 <p align="center">
   <img src="docs/media/dashboard-light.png" width="900" alt="FLYX built-in web dashboard showing live throughput, long-context sessions, VRAM and RAM usage, and recent agent requests">
@@ -45,13 +45,19 @@
 - **Up to 1M native context on a consumer PC** — Runs Inkling-2-Mini at 1M context on 16 GB VRAM + 32 GB RAM.
 - **Flash-Next QSA on 16 GB VRAM + 32 GB-class host memory** — Qwen3.8-Flash-Next UD-IQ1_S ran at 352,256 tokens of configured context on Linux with 28.7 GiB of available host memory at launch. [Measured setup and memory limits](docs/models.md#measured-flash-next-qsa-capacity).
 - **Tuned per GPU, zero manual flags** — Ships measured kernel tuning tables for 16 NVIDIA GPUs and automatically sizes context length, K/V precision, and GPU/RAM placement from available memory. No guessing offload counts, batch sizes, or cache types.
-- **No install, no dependencies, ~60 MB** — CUDA and C++ runtimes are linked in; only the NVIDIA driver (≥ 580) is required. No CUDA Toolkit, Python, or Docker. Single ~60 MB `.exe` on Windows (double-click to run), or a tarball on Linux.
+- **No install, no dependencies, ~66 MB** — CUDA and C++ runtimes are linked in; only the NVIDIA driver (≥ 580) is required. No CUDA Toolkit, Python, or Docker. Single ~66 MB `.exe` on Windows (double-click to run), or a tarball on Linux.
 - **Built-in web dashboard & terminal monitor** — Starts straight into a browser UI (7 languages) with guided next-step hints to search/download Hugging Face or local models, chat (text & images), read localized API docs, and watch live throughput, VRAM/RAM split, sessions, requests, and logs ([monitor guide](docs/monitor.md)).
 - **One-click coding agent integration** — Speaks OpenAI (Chat Completions, Responses) and Anthropic Messages with tool calls and multi-turn prompt reuse. Launch **Claude Code** or **Codex CLI** straight into your project folder from **Integration** (Windows), or copy ready-to-run commands for **DeepSeek Harness, OpenCode, and Pi**.
 - **Verified accuracy** — Every GPU kernel is tested against a `float64` reference; default FP8 K/V stays within **KL 0.0009–0.0016** of 16-bit on 27B; speculative decoding is **token-for-token identical** to plain decoding ([numerics](docs/design/numerics.md)).
 
 ## Updates
 
+- **`v0.3.1`** — **Qwen4-35B-A3B on 16 GB: faster prompts, loads and MTP, and causal DFlash2**:
+  - **Faster MTP** — the MTP drafter's experts are held in 4 bits for drafting: UD-IQ4_XS decodes at **126.7 tok/s** on chat against 111.0 plain on a 16 GB RTX 5070 Ti, with the same tokens. A shipped routing prior makes the first request about **9%** faster at a 16 GB split.
+  - **Causal DFlash2** — RadixArk's drafter for Qwen4-35B-A3B, downloaded from its author (its model card states no license), writes code at **205–210 tok/s** on a 16 GB RTX 5070 Ti: **+57–61%** over plain decoding.
+  - **Faster prompts** — int8 prompt passes for the experts' GGUF types: a 32K prompt is **1.43×** (UD-IQ4_XS) and **1.94×** (UD-Q4_K_XL) faster on a 16 GB RTX 5070 Ti.
+  - **Faster loads** — a repeat load with MTP opens the model once when the machine's free memory is about where it was at the last load: **23.6 s** instead of 41.6 s for UD-IQ4_XS on a 16 GB card (Windows). On Windows a model file larger than the free RAM is now read unbuffered for the GPU: UD-IQ4_XS's backend open takes **7.8–8.7 s** instead of 10.2–13.2 s.
+  - **Long prompts under offload** — each request's plan prices the whole request: Inkling-2-Mini NVFP4's 128K prefill is **19%** faster on 16 GB.
 - **`v0.3.0`** — **Models larger than the GPU, Qwen4, and Flash-Next at 352K**:
   - **CPU/host offload** — MoE cold experts stay in host memory (read over PCIe, computed on the CPU, or both, chosen per machine) and dense layers stream from RAM. Inkling-2-Mini NVFP4 (17.5 GB) decodes at **101.6 tok/s** plain and **129.9 tok/s** with DSpark on a 16 GB RTX 5070 Ti, with the same tokens on every path.
   - **Faster long prompts** — prefill borrows cold experts' VRAM for wider passes: **27%** less prefill time for Inkling-2-Mini NVFP4 at 32K and 128K.
@@ -108,7 +114,7 @@ Decode speed in tokens/s, verified on four GPUs (greedy). **Plain** is decoding 
 
 Grab the latest release from [GitHub Releases](https://github.com/enwove/flyx/releases) — requires only an NVIDIA driver (≥ 580):
 
-- **Windows:** Double-click `flyx-0.3.0-windows-x86_64-cuda13.exe` (or run `.\flyx-0.3.0-windows-x86_64-cuda13.exe serve` in PowerShell). The server starts and opens the dashboard automatically (picking another free port if `8080` is busy).
+- **Windows:** Double-click `flyx-0.3.1-windows-x86_64-cuda13.exe` (or run `.\flyx-0.3.1-windows-x86_64-cuda13.exe serve` in PowerShell). The server starts and opens the dashboard automatically (picking another free port if `8080` is busy).
 - **Linux / WSL2:** Extract the tarball and run:
 
 ```sh

@@ -14,7 +14,7 @@ Read-only JSON snapshot (`Cache-Control: no-store`). Query parameter: `?recent=N
   "sampled_at": 1763500000.12,
   "server": {
     "name": "flyx-server",
-    "version": "0.3.0",
+    "version": "0.3.1",
     "pid": 12345,
     "started_at": 1763499900.0,
     "uptime_s": 100.12,
