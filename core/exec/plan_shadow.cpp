@@ -845,7 +845,7 @@ PlanRecord PlanShadow::end(const flyx_backend_api* api, flyx_bmodel* bm, const B
           shadow_workload.prompt_start = prompt_start;
           shadow_workload.prompt_rows = prompt_rows;
           shadow_workload.decode_tokens = new_tokens;
-          shadow_workload.borrow_pricing.enabled = true;
+          // Borrowing is not supported in PR 2: borrow quotes refuse whole.
           // Real measured decode geometry: plain only for measured single-row
           // single-token rounds on a drafter-free load; speculative yield from
           // the request's own measured rows and tokens; unknown stays unknown.
@@ -860,11 +860,11 @@ PlanRecord PlanShadow::end(const flyx_backend_api* api, flyx_bmodel* bm, const B
           if (snap_model) {
             const flyx_model_desc& desc = snap_model->desc();
             for (int i = 0; i < desc.n_blocks; ++i) {
-              if (desc.blocks[i].kind == FLYX_BLOCK_GDN) shadow_workload.has_gdn = true;
-              if (desc.blocks[i].kind == FLYX_BLOCK_PLE) shadow_workload.has_hc_ple_or_indexer = true;
-              if (desc.blocks[i].kind == FLYX_BLOCK_HC) shadow_workload.has_hc_ple_or_indexer = true;
+              if (desc.blocks[i].kind == FLYX_BLOCK_GDN) shadow_workload.has_gated_delta_net = true;
+              if (desc.blocks[i].kind == FLYX_BLOCK_PLE) shadow_workload.has_per_layer_embeddings = true;
+              if (desc.blocks[i].kind == FLYX_BLOCK_HC) shadow_workload.has_hyper_connections = true;
               if (desc.blocks[i].kind == FLYX_BLOCK_ATTN && desc.blocks[i].attn.has_indexer)
-                shadow_workload.has_hc_ple_or_indexer = true;
+                shadow_workload.has_attention_indexer = true;
             }
             if (snap_drafter) shadow_workload.has_special_drafter = true;
           }

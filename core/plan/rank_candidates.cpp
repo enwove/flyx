@@ -117,10 +117,124 @@ int qsa_start_of(const JointShape& shape, const PlanPoint& p) {
   return sink > 0 ? sink : p.device_positions;
 }
 
+// Local first-principles traffic: measured cold-expert routing only, never a
+// uniform-routing fallback and never an extrapolated width. Unknown,
+// out-of-range, or ill-formed routing evidence stays unknown.
+std::optional<double> measured_cold_bytes(const JointShape& shape, int rows, int experts) {
+  if (shape.experts <= 0 || shape.moe_visits <= 0 || shape.topk <= 0 || shape.expert_bytes == 0.0 ||
+      experts >= shape.experts)
+    return 0.0;
+  if (experts < 0 || rows <= 0 || !std::isfinite(shape.expert_bytes) || shape.expert_bytes < 0)
+    return std::nullopt;
+  if (shape.cold_rows.size() != shape.cold_touched.size() || shape.cold_rows.empty()) return std::nullopt;
+  for (size_t i = 0; i < shape.cold_rows.size(); ++i) {
+    if (shape.cold_rows[i] <= 0) return std::nullopt;
+    if (i > 0 && shape.cold_rows[i] <= shape.cold_rows[i - 1]) return std::nullopt;
+  }
+  if (rows < shape.cold_rows.front() || rows > shape.cold_rows.back()) return std::nullopt;
+  auto touched_at = [&](size_t i) -> std::optional<double> {
+    const auto& t = shape.cold_touched[i];
+    if (t.size() <= size_t(experts)) return std::nullopt;
+    const double v = t[size_t(experts)];
+    if (!std::isfinite(v) || v < 0) return std::nullopt;
+    return v;
+  };
+  size_t hi = 0;
+  while (hi + 1 < shape.cold_rows.size() && shape.cold_rows[hi] < rows) ++hi;
+  double touched = 0;
+  if (shape.cold_rows[hi] == rows) {
+    const auto v = touched_at(hi);
+    if (!v) return std::nullopt;
+    touched = *v;
+  } else {
+    if (hi == 0) return std::nullopt;
+    const auto lo_v = touched_at(hi - 1);
+    const auto hi_v = touched_at(hi);
+    if (!lo_v || !hi_v) return std::nullopt;
+    const double la = std::log(double(shape.cold_rows[hi - 1]));
+    const double lb = std::log(double(shape.cold_rows[hi]));
+    if (!std::isfinite(la) || !std::isfinite(lb) || lb <= la) return std::nullopt;
+    const double f = (std::log(double(rows)) - la) / (lb - la);
+    if (!std::isfinite(f) || f < 0 || f > 1) return std::nullopt;
+    touched = *lo_v + f * (*hi_v - *lo_v);
+  }
+  if (!std::isfinite(touched) || touched < 0) return std::nullopt;
+  const double bytes = touched * shape.expert_bytes;
+  if (!std::isfinite(bytes) || bytes < 0) return std::nullopt;
+  return bytes;
+}
+
+// The exact positions before `at` past the device's part that a read of [0, at)
+// takes over the link (AUTO: those below the switch alone, past it the copy
+// stands in). Candidate's own KV bill only, never a shape prior.
+double exact_host_bytes_at(const JointShape& shape, const PlanPoint& p, int at, bool through_copy) {
+  const int end = through_copy ? std::min(at, p.strata_from) : at;
+  const uint64_t exact = shape.kv_bytes - std::min(shape.kv_bytes, shape.qsa_bytes);
+  return end > p.device_positions ? double(end - p.device_positions) * double(exact) : 0.0;
+}
+
+// A low-bit copy scan at decode position `at`: the hosted copies read whole
+// past the switch, nothing below it.
+double hosted_copy_scan_bytes_at(const JointShape& shape, const PlanPoint& p, int at) {
+  return at >= p.strata_from ? double(p.hosted) * double(shape.copy_bytes) * double(at) : 0.0;
+}
+
+// Other (non-cold) link bytes of prefilling [from, to), chunked like the
+// pass grid: exact host rows plus the prompt's QSA fetch per sub-pass.
+double prefill_other_link_bytes_pass(const JointShape& shape, const PlanPoint& p, int from, int to, int chunk) {
+  if (to <= from) return 0.0;
+  const int c = std::max(1, chunk);
+  const int sink = qsa_start_of(shape, p);
+  const bool stage = shape.qsa_stage && shape.hosts_qsa(p.device_positions, p.max_ctx);
+  double bytes = 0.0;
+  for (int at = from; at < to;) {
+    const int end = std::min(to, at + c);
+    bytes += exact_host_bytes_at(shape, p, end, false);
+    if (stage && end - at > FLYX_MAX_ROWS && at > sink)
+      bytes += double(at - sink) * shape.qsa_states * double(shape.qsa_kv_bytes);
+    else
+      bytes += double(std::max(0, end - std::max(at, sink))) * p.qsa_prompt;
+    at = end;
+  }
+  return bytes;
+}
+
+// Other (non-cold) decode link bytes at one position: hosted-copy scan plus
+// exact host rows plus the QSA round fetch past the sink.
+double decode_other_link_bytes_at(const JointShape& shape, const PlanPoint& p, int at) {
+  return hosted_copy_scan_bytes_at(shape, p, at) + exact_host_bytes_at(shape, p, at, true) +
+         (at > qsa_start_of(shape, p) ? p.qsa_round : 0.0);
+}
+
+// Stage A2 hook (borrowed branches never execute in PR 2): per-pass and
+// per-round additional traffic in link bytes and its own milliseconds.
+// Track B wires real MTP, drafter, PLE link, and disk terms here.
+struct AdditionalTraffic {
+  double bytes = 0.0;
+  double time_ms = 0.0;
+  bool ok = true;
+  std::string refuse_reason;
+};
+AdditionalTraffic candidate_pass_additional_traffic(const MemoryNeeded::CandidateQuote& q, int at, int pass_rows,
+                                                   double link_bytes_per_ms) {
+  (void)q;
+  (void)at;
+  (void)pass_rows;
+  (void)link_bytes_per_ms;
+  return {};
+}
+AdditionalTraffic candidate_decode_round_additional_traffic(const MemoryNeeded::CandidateQuote& q, int at,
+                                                            int decode_rows, double link_bytes_per_ms) {
+  (void)q;
+  (void)at;
+  (void)decode_rows;
+  (void)link_bytes_per_ms;
+  return {};
+}
+
 bool decode_bound_holds(const JointShape& shape, const PlanPoint& p, const CandidateWorkload& workload,
                         const LinkModel& link, double rate, double tokens_per_round, int decode_rows,
-                        ColdExpertPath path, std::optional<double> cpu_rate,
-                        std::optional<double> hybrid_share) {
+                        ColdExpertPath path, std::optional<double> cpu_rate) {
   const double target_tok_s = workload.target_tok_s;
   if (!(target_tok_s > 0)) return true;
   const double tpr = tokens_per_round;
@@ -129,6 +243,19 @@ bool decode_bound_holds(const JointShape& shape, const PlanPoint& p, const Candi
   const int end = begin + workload.decode_tokens;
   if (end <= begin) return true;
   const int rows = decode_rows;
+  // Measured cold only: unknown routing refuses the floor, never a uniform
+  // fallback. Hybrid with offloaded cold experts refuses: overlap is never
+  // assumed, so no floor can be proven.
+  const auto measured_cold = measured_cold_bytes(shape, rows, p.experts);
+  if (!measured_cold) return false;
+  const double cold = *measured_cold;
+  if (!std::isfinite(cold) || cold < 0.0) return false;
+  const bool offloaded = shape.experts > 0 && shape.moe_visits > 0 && shape.topk > 0 && shape.expert_bytes > 0 &&
+                         p.experts < shape.experts;
+  if (path == ColdExpertPath::gpu_and_cpu && offloaded) return false;
+  if ((path == ColdExpertPath::cpu || path == ColdExpertPath::gpu_and_cpu) && cold > 0) {
+    if (!cpu_rate.has_value() || !std::isfinite(*cpu_rate) || !(*cpu_rate > 0)) return false;
+  }
   std::vector<int> at = {begin, end};
   for (const int b : {p.strata_from, p.device_positions, qsa_start_of(shape, p)})
     for (const int d : {-1, 0, 1}) {
@@ -138,22 +265,22 @@ bool decode_bound_holds(const JointShape& shape, const PlanPoint& p, const Candi
   std::sort(at.begin(), at.end());
   at.erase(std::unique(at.begin(), at.end()), at.end());
   for (const int v : at) {
-    const double other_bytes = round_link_bytes(shape, rows, p, v, 0.0, link.other_cost);
-    const double cold = round_cold_bytes(shape, rows, p.experts);
-    if (!std::isfinite(other_bytes) || other_bytes < 0.0 || !std::isfinite(cold) || cold < 0.0) return false;
+    const double other_raw = decode_other_link_bytes_at(shape, p, v);
+    if (!std::isfinite(other_raw) || other_raw < 0.0) return false;
+    const double other_bytes = link.other_cost * other_raw;
+    if (!std::isfinite(other_bytes) || other_bytes < 0.0) return false;
     double round_ms = 0;
-    if (path == ColdExpertPath::gpu_reads_ram) {
+    if (path == ColdExpertPath::gpu_reads_ram ||
+        (path == ColdExpertPath::gpu_and_cpu && cold == 0.0)) {
       round_ms = (link.cold_cost * cold + other_bytes) / rate;
-    } else if (path == ColdExpertPath::cpu) {
-      if (!cpu_rate.has_value() || !std::isfinite(*cpu_rate) || !(*cpu_rate > 0)) return false;
+    } else if (path == ColdExpertPath::cpu ||
+               (path == ColdExpertPath::gpu_and_cpu && cold > 0.0)) {
+      // Hybrid with cold reaches here only when not offloaded (refused
+      // above); with no offload the CPU leg is the only cold leg, priced
+      // without assuming overlap.
       round_ms = cold / *cpu_rate + other_bytes / rate;
     } else {
-      if (!cpu_rate.has_value() || !std::isfinite(*cpu_rate) || !(*cpu_rate > 0)) return false;
-      if (!hybrid_share.has_value() || !std::isfinite(*hybrid_share) || *hybrid_share <= 0 ||
-          *hybrid_share >= 1)
-        return false;
-      round_ms = std::max((1.0 - *hybrid_share) * cold * link.cold_cost / rate, *hybrid_share * cold / *cpu_rate) +
-                 other_bytes / rate;
+      round_ms = (link.cold_cost * cold + other_bytes) / rate;
     }
     if (!std::isfinite(round_ms) || round_ms < 0.0 || round_ms > 1000.0 * tpr / target_tok_s + 1e-9) return false;
   }
@@ -296,36 +423,39 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
       tokens_per_round = *workload.tokens_per_round;
     }
   }
-  // P4: prior validation. Unknown stays unknown: any missing or non-finite
-  // prior input refuses every candidate, never defaulted.
-  if (workload.prior.enabled) {
-    if (workload.prior.scenarios.empty()) {
+  // Request-mix validation. Unknown stays unknown: any missing or non-finite
+  // mix input refuses every candidate, never defaulted. At most one share
+  // may carry is_chat; the speed baseline compares against that share alone.
+  if (workload.request_mix.enabled) {
+    if (workload.request_mix.shares.empty()) {
       for (const auto& q : needed.candidates)
-        reject(q.candidate_id, q.epoch, "prior enabled but no scenarios quoted: unknown, never defaulted");
+        reject(q.candidate_id, q.epoch, "request_mix enabled but no shares quoted: unknown, never defaulted");
       return {};
     }
+    int chat_count = 0;
     double total_weight = 0;
-    for (size_t si = 0; si < workload.prior.scenarios.size(); ++si) {
-      const auto& s = workload.prior.scenarios[si];
+    for (size_t si = 0; si < workload.request_mix.shares.size(); ++si) {
+      const auto& s = workload.request_mix.shares[si];
+      if (s.is_chat) ++chat_count;
       if (s.prompt_start < 0 || s.prompt_rows < 0 || s.decode_tokens < 0) {
         for (const auto& q : needed.candidates)
-          reject(q.candidate_id, q.epoch, "prior scenario has negative prompt_start, prompt_rows, or decode_tokens");
+          reject(q.candidate_id, q.epoch, "request_mix share has negative prompt_start, prompt_rows, or decode_tokens");
         return {};
       }
       const int64_t s_end = int64_t(s.prompt_start) + int64_t(s.prompt_rows) + int64_t(s.decode_tokens);
       if (s_end > int64_t(workload.ctx)) {
         for (const auto& q : needed.candidates)
-          reject(q.candidate_id, q.epoch, "prior scenario token span exceeds workload.ctx");
+          reject(q.candidate_id, q.epoch, "request_mix share token span exceeds workload.ctx");
         return {};
       }
       if (!std::isfinite(s.weight) || !(s.weight > 0)) {
         for (const auto& q : needed.candidates)
-          reject(q.candidate_id, q.epoch, "prior scenario weight is missing, non-finite, or not positive");
+          reject(q.candidate_id, q.epoch, "request_mix share weight is missing, non-finite, or not positive");
         return {};
       }
       if (!std::isfinite(s.target_tok_s) || s.target_tok_s < 0) {
         for (const auto& q : needed.candidates)
-          reject(q.candidate_id, q.epoch, "prior scenario has invalid decode bound");
+          reject(q.candidate_id, q.epoch, "request_mix share has invalid decode bound");
         return {};
       }
       if (s.decode_tokens > 0) {
@@ -333,7 +463,7 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
           if (s.decode_rows || s.tokens_per_round) {
             for (const auto& q : needed.candidates)
               reject(q.candidate_id, q.epoch,
-                     "prior scenario contradictory decode geometry: plain decode takes no rows or yield");
+                     "request_mix share contradictory decode geometry: plain decode takes no rows or yield");
             return {};
           }
         } else {
@@ -341,7 +471,7 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
               !std::isfinite(*s.tokens_per_round) || !(*s.tokens_per_round > 0)) {
             for (const auto& q : needed.candidates)
               reject(q.candidate_id, q.epoch,
-                     "prior scenario has no decode geometry quote: decode_rows and tokens_per_round must be positive");
+                     "request_mix share has no decode geometry quote: decode_rows and tokens_per_round must be positive");
             return {};
           }
         }
@@ -349,40 +479,58 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
       total_weight += s.weight;
       if (!std::isfinite(total_weight) || total_weight <= 0) {
         for (const auto& q : needed.candidates)
-          reject(q.candidate_id, q.epoch, "prior scenario weights are non-finite or not positive");
+          reject(q.candidate_id, q.epoch, "request_mix share weights are non-finite or not positive");
         return {};
       }
     }
+    if (chat_count > 1) {
+      for (const auto& q : needed.candidates)
+        reject(q.candidate_id, q.epoch, "request_mix has more than one is_chat share: chat workload ambiguous");
+      return {};
+    }
     if (!std::isfinite(total_weight) || !(total_weight > 0)) {
       for (const auto& q : needed.candidates)
-        reject(q.candidate_id, q.epoch, "prior scenario weights are non-finite or not positive");
+        reject(q.candidate_id, q.epoch, "request_mix share weights are non-finite or not positive");
       return {};
     }
   }
-  // P4: SLO baseline validation. Unknown stays unknown.
-  if (workload.slo_baseline.has_value()) {
-    const auto& b = *workload.slo_baseline;
+  // Owner speed-baseline validation. Unknown stays unknown. When the mix is
+  // enabled the baseline compares against the single is_chat share; that
+  // share must exist, otherwise the chat workload is undefined.
+  if (workload.speed_baseline.has_value()) {
+    const auto& b = *workload.speed_baseline;
     if (b.baseline_candidate_id.empty()) {
       for (const auto& q : needed.candidates)
-        reject(q.candidate_id, q.epoch, "SLO baseline is missing its baseline candidate_id");
+        reject(q.candidate_id, q.epoch, "speed baseline is missing its baseline candidate_id");
       return {};
     }
     if (b.baseline_decode_ms.has_value() &&
         (!std::isfinite(*b.baseline_decode_ms) || *b.baseline_decode_ms < 0)) {
       for (const auto& q : needed.candidates)
-        reject(q.candidate_id, q.epoch, "SLO baseline decode time is non-finite or negative");
+        reject(q.candidate_id, q.epoch, "speed baseline decode time is non-finite or negative");
       return {};
     }
-    if (b.baseline_ttft_ms.has_value() &&
-        (!std::isfinite(*b.baseline_ttft_ms) || *b.baseline_ttft_ms < 0)) {
+    if (b.baseline_first_token_ms.has_value() &&
+        (!std::isfinite(*b.baseline_first_token_ms) || *b.baseline_first_token_ms < 0)) {
       for (const auto& q : needed.candidates)
-        reject(q.candidate_id, q.epoch, "SLO baseline TTFT time is non-finite or negative");
+        reject(q.candidate_id, q.epoch, "speed baseline first-token time is non-finite or negative");
       return {};
     }
-    if (!b.baseline_decode_ms.has_value() && !b.baseline_ttft_ms.has_value()) {
+    if (!b.baseline_decode_ms.has_value() && !b.baseline_first_token_ms.has_value()) {
       for (const auto& q : needed.candidates)
-        reject(q.candidate_id, q.epoch, "SLO baseline has neither decode nor TTFT bound");
+        reject(q.candidate_id, q.epoch, "speed baseline has neither decode nor first-token bound");
       return {};
+    }
+    if (workload.request_mix.enabled) {
+      int chat_count = 0;
+      for (const auto& s : workload.request_mix.shares)
+        if (s.is_chat) ++chat_count;
+      if (chat_count != 1) {
+        for (const auto& q : needed.candidates)
+          reject(q.candidate_id, q.epoch,
+                 "speed baseline with request_mix needs exactly one is_chat share: chat workload unknown");
+        return {};
+      }
     }
   }
   using Kind = StartupMeasurements::Kind;
@@ -409,13 +557,13 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
       }
     return false;
   };
-  // P4: prices one prompt interval [scenario_reused, scenario_begin) at the
+  // Prices one prompt interval [scenario_reused, scenario_begin) at the
   // candidate's rows_per_pass with measured timing evidence only. Mirrors the
-  // main prefill loop exactly so prior scenarios and the main workload share
+  // main prefill loop exactly so mix shares and the main workload share
   // one first-principles rule. Zero passes (empty interval) prices zero with
   // no timing needed. Missing or bound-only passes report their position,
   // row count, and link subtotal for refusal, never a partial total.
-  // P5: order and path aware (layer-major cold once, CPU and hybrid rates).
+  // Order and path aware (layer-major cold once, CPU rate, hybrid wall-only).
   struct PrefillPrice {
     double prefill_ms = 0;
     double link_bytes = 0;
@@ -430,7 +578,7 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
                                  const std::string& id, const std::string& level_id, const PlanPoint& p,
                                  PrefillOrder order, ColdExpertPath path,
                                  std::optional<double> cpu_rate,
-                                 std::optional<double> hybrid_share) -> PrefillPrice {
+                                 const MemoryNeeded::CandidateQuote& quote) -> PrefillPrice {
     PrefillPrice out;
     double priced = 0, link_bytes = 0, partial = 0;
     bool covered = true, compute_quoted = true, wrong = false;
@@ -438,31 +586,56 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
     int first_missing_pos = -1, first_missing_rows = 0;
     int first_bound_pos = -1, first_bound_rows = 0;
     const int total_rows = scenario_begin - scenario_reused;
-    const double cold_once =
-        (order == PrefillOrder::layer_by_layer && total_rows > 0)
-            ? round_cold_bytes(needed.shape, total_rows, p.experts)
-            : 0.0;
-    if (order == PrefillOrder::layer_by_layer && total_rows > 0 &&
-        (!std::isfinite(cold_once) || cold_once < 0)) {
-      out.refuse_reason = "invalid link bytes: non-finite or negative prefill link";
-      return out;
+    double cold_once = 0.0;
+    if (order == PrefillOrder::layer_by_layer && total_rows > 0) {
+      const auto measured_once = measured_cold_bytes(needed.shape, total_rows, p.experts);
+      if (!measured_once) {
+        out.refuse_reason = "no measured cold-expert routing traffic for whole-prompt rows: link bytes unknown, never guessed";
+        return out;
+      }
+      cold_once = *measured_once;
     }
     for (int at = scenario_reused; at < scenario_begin;) {
       const int tail = std::min(rows_per_pass, scenario_begin - at);
-      const double pass_total = prefill_link_bytes(needed.shape, rows_per_pass, p, at, at + tail);
-      const double cold_per_pass = round_cold_bytes(needed.shape, tail, p.experts);
-      double other_per_pass = pass_total - cold_per_pass;
-      if (!std::isfinite(other_per_pass) || other_per_pass < 0) {
-        if (other_per_pass < 0 && other_per_pass > -1e-6)
-          other_per_pass = 0;
-        else {
-          link_valid = false;
-          break;
-        }
+      // Matched wall timing prices the pass once and proves no transfer on
+      // top: a wall sample already holds whatever the transfer cost, so a
+      // wall pass reads no shared shape traffic and adds no transfer time.
+      const Sample wall_ahead = select_wall(measured.quotes, measured.scope, id, at, tail);
+      if (wall_ahead.found) {
+        priced += wall_ahead.ms;
+        covered = false;
+        if (uses_timing_looks_wrong(tail, rows_per_pass, suspect, Kind::wall_end_to_end, id, level_id, at))
+          wrong = true;
+        at += tail;
+        continue;
       }
-      double pass_cold_bytes = (order == PrefillOrder::layer_by_layer)
-                                   ? (total_rows > 0 ? cold_once * (double(tail) / double(total_rows)) : 0.0)
-                                   : cold_per_pass;
+      // Hybrid cold path never assumes overlap: only a matched wall_end_to_end
+      // sample can price the pass.
+      if (path == ColdExpertPath::gpu_and_cpu) {
+        out.refuse_reason =
+            "no measured wall_end_to_end sample for gpu_and_cpu cold path in this scope: overlap is never assumed";
+        out.partial_link_ms = partial;
+        out.link_bytes = link_bytes;
+        return out;
+      }
+      const auto measured_cold = measured_cold_bytes(needed.shape, tail, p.experts);
+      if (!measured_cold) {
+        out.refuse_reason = "no measured cold-expert routing traffic for pass rows: link bytes unknown, never guessed";
+        out.partial_link_ms = partial;
+        out.link_bytes = link_bytes;
+        return out;
+      }
+      const double other_per_pass = prefill_other_link_bytes_pass(needed.shape, p, at, at + tail, rows_per_pass);
+      if (!std::isfinite(other_per_pass) || other_per_pass < 0) {
+        link_valid = false;
+        break;
+      }
+      double pass_cold_bytes = 0;
+      if (order == PrefillOrder::layer_by_layer) {
+        pass_cold_bytes = total_rows > 0 ? cold_once * (double(tail) / double(total_rows)) : 0.0;
+      } else {
+        pass_cold_bytes = *measured_cold;
+      }
       double pass_link = 0;
       double pass_link_ms = 0;
       if (path == ColdExpertPath::gpu_reads_ram) {
@@ -472,43 +645,34 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
           break;
         }
         pass_link_ms = pass_link / rate;
-      } else if (path == ColdExpertPath::cpu) {
-        if (!cpu_rate.has_value()) {
+      } else {
+        if (!cpu_rate.has_value() || !std::isfinite(*cpu_rate) || !(*cpu_rate > 0)) {
           out.refuse_reason =
-              "no measured CPU cold-expert rate: cpu path needs explicit cpu_cold_bytes_per_ms (or "
-              "cpu_cold_dot_rate) positive and finite, never guessed";
+              "no measured CPU cold-expert rate: cpu path needs explicit cpu_cold_expert_bytes_per_ms positive and "
+              "finite, never guessed";
           out.partial_link_ms = partial;
           out.link_bytes = link_bytes;
           return out;
         }
         pass_link = other_per_pass;
         pass_link_ms = pass_cold_bytes / *cpu_rate + other_per_pass / rate;
-      } else {
-        if (!cpu_rate.has_value() || !hybrid_share.has_value()) {
-          out.refuse_reason = "no measured hybrid share/rate: gpu_and_cpu needs explicit hybrid_cpu_share and CPU rate";
-          out.partial_link_ms = partial;
-          out.link_bytes = link_bytes;
-          return out;
-        }
-        const double share = *hybrid_share;
-        const double gpu_cold_ms = (1.0 - share) * pass_cold_bytes / rate;
-        const double cpu_cold_ms = share * pass_cold_bytes / *cpu_rate;
-        pass_link_ms = std::max(gpu_cold_ms, cpu_cold_ms) + other_per_pass / rate;
-        pass_link = (1.0 - share) * pass_cold_bytes + other_per_pass;
       }
+      const AdditionalTraffic add = candidate_pass_additional_traffic(quote, at, tail, rate);
+      if (!add.ok) {
+        out.refuse_reason = add.refuse_reason;
+        out.partial_link_ms = partial;
+        out.link_bytes = link_bytes;
+        return out;
+      }
+      pass_link += add.bytes;
+      pass_link_ms += add.time_ms;
       if (!std::isfinite(pass_link) || pass_link < 0 || !std::isfinite(pass_link_ms) || pass_link_ms < 0) {
         link_valid = false;
         break;
       }
       partial += pass_link_ms;
       link_bytes += pass_link;
-      const Sample wall = select_wall(measured.quotes, measured.scope, id, at, tail);
-      if (wall.found) {
-        priced += wall.ms;
-        covered = false;
-        if (uses_timing_looks_wrong(tail, rows_per_pass, suspect, Kind::wall_end_to_end, id, level_id, at))
-          wrong = true;
-      } else {
+      {
         const Sample compute = select_compute(measured.quotes, Kind::compute_only, measured.scope, id, at, tail);
         if (compute.found) {
           if (compute.overlap) {
@@ -597,12 +761,14 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
     out.ok = true;
     return out;
   };
-  // P5/P6: shared decode pricer for the main workload and prior scenarios.
-  // Cold bytes come from round_cold_bytes; other-read time comes straight from
-  // request_cost with a zeroed cold_cost (no subtraction of link subtotals).
+  // Shared decode pricer for the main workload and mix shares.
+  // Cold bytes come only from measured routing (never a uniform fallback);
+  // other-read time comes straight from request_cost with a zeroed cold_cost
+  // instead of subtracting link subtotals. Hybrid decode with offloaded cold
+  // experts is refused: overlap is never assumed.
   auto price_decode_ms = [&](const PlanPoint& dp, int s_begin, int s_end, int s_rows, double s_tpr,
                              int pass_rows, ColdExpertPath dpath, std::optional<double> dcpu,
-                             std::optional<double> dshare, std::string* err) -> std::optional<double> {
+                             const MemoryNeeded::CandidateQuote& quote, std::string* err) -> std::optional<double> {
     auto fail = [&](const std::string& m) -> std::optional<double> {
       if (err) *err = m;
       return std::nullopt;
@@ -610,6 +776,14 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
     if (s_end <= s_begin) return 0.0;
     if (s_rows < 1 || !std::isfinite(s_tpr) || !(s_tpr > 0))
       return fail("no decode geometry quote: decode_rows and tokens_per_round must be positive");
+    const auto measured_cold = measured_cold_bytes(needed.shape, s_rows, dp.experts);
+    if (!measured_cold)
+      return fail("no measured cold-expert routing traffic for decode rows: link bytes unknown, never guessed");
+    if (dpath == ColdExpertPath::gpu_and_cpu) {
+      const bool offloaded = needed.shape.experts > 0 && needed.shape.moe_visits > 0 && needed.shape.topk > 0 &&
+                             needed.shape.expert_bytes > 0 && dp.experts < needed.shape.experts;
+      if (offloaded) return fail("no measured decode timing for gpu_and_cpu cold path: overlap is never assumed");
+    }
     RequestSpan dspan;
     dspan.reused = 0;
     dspan.begin = s_begin;
@@ -620,52 +794,36 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
     LinkModel other_link = measured.link;
     other_link.cold_cost = 0.0;
     const double other_time = request_cost(needed.shape, dp, dspan, other_link).decode_ms;
-    const double cold_per_round = round_cold_bytes(needed.shape, s_rows, dp.experts);
     const double rounds = double(std::max(1, s_end - s_begin)) / std::max(1.0, s_tpr);
-    const double cold_total = rounds * cold_per_round;
-    if (!std::isfinite(other_time) || other_time < 0 || !std::isfinite(cold_per_round) || cold_per_round < 0 ||
-        !std::isfinite(cold_total) || cold_total < 0 || !std::isfinite(rounds) || !(rounds > 0))
+    const double cold_total = rounds * *measured_cold;
+    if (!std::isfinite(other_time) || other_time < 0 || !std::isfinite(rounds) || !(rounds > 0) ||
+        !std::isfinite(cold_total) || cold_total < 0)
       return fail("non-finite or negative decode cost term");
+    double cold_time = 0.0;
     if (dpath == ColdExpertPath::gpu_reads_ram) {
-      const double total = measured.link.cold_cost * cold_total / rate + other_time;
-      if (!std::isfinite(total) || total < 0) return fail("non-finite or negative decode cost term");
-      return total;
+      cold_time = measured.link.cold_cost * cold_total / rate;
+    } else if (cold_total > 0) {
+      if (!dcpu.has_value() || !std::isfinite(*dcpu) || !(*dcpu > 0))
+        return fail(
+            "no measured CPU cold-expert rate: cpu path needs explicit cpu_cold_expert_bytes_per_ms positive and "
+            "finite, never guessed");
+      cold_time = cold_total / *dcpu;
     }
-    if (!dcpu.has_value() || !std::isfinite(*dcpu) || !(*dcpu > 0))
-      return fail(
-          "no measured CPU cold-expert rate: cpu path needs explicit cpu_cold_bytes_per_ms (or cpu_cold_dot_rate) "
-          "positive and finite, never guessed");
-    if (dpath == ColdExpertPath::cpu) {
-      const double total = cold_total / *dcpu + other_time;
+    double total = cold_time + other_time;
+    const int round_step = std::max(1, int(std::max(1.0, s_tpr)));
+    for (int at = s_begin; at < s_end; at += round_step) {
+      const AdditionalTraffic add = candidate_decode_round_additional_traffic(quote, at, s_rows, rate);
+      if (!add.ok) return fail(add.refuse_reason);
+      total += add.time_ms;
       if (!std::isfinite(total) || total < 0) return fail("non-finite or negative decode cost term");
-      return total;
     }
-    if (!dshare.has_value() || !std::isfinite(*dshare) || *dshare <= 0 || *dshare >= 1)
-      return fail(
-          "no measured hybrid share: gpu_and_cpu needs explicit hybrid_cpu_share in (0, 1), finite, never guessed");
-    const double total =
-        std::max((1.0 - *dshare) * cold_total * measured.link.cold_cost / rate, *dshare * cold_total / *dcpu) +
-        other_time;
     if (!std::isfinite(total) || total < 0) return fail("non-finite or negative decode cost term");
     return total;
   };
-  // One scope per call unless P4 multi-scope is opted in: L2 enumerates one
-  // layer placement and K/V layout; differing layers, device positions,
-  // hosted copies, or switches are not commensurate (experts, rows, order,
-  // path, and borrow may differ). allow_multi_scope lets load-time and shadow
-  // 2D ranking compare across gpu_layers and KV layouts on the same objective.
-  // The decode floor stays per slice per candidate either way.
-  if (!workload.allow_multi_scope) {
-    for (size_t i = 1; i < needed.candidates.size(); ++i) {
-      const auto& a = needed.candidates.front();
-      const auto& b = needed.candidates[i];
-      if (a.gpu_layers != b.gpu_layers || a.device_positions != b.device_positions ||
-          a.hosted_copies != b.hosted_copies || a.kv_full_precision_rows != b.kv_full_precision_rows) {
-        for (const auto& q : needed.candidates) reject(q.candidate_id, q.epoch, "mixed layer/KV scope");
-        return {};
-      }
-    }
-  }
+  // Mixed placements rank together: differing gpu_layers, KV layouts, expert
+  // counts, orders, and paths compare on the same objective with distinct
+  // lossless candidate_ids and separate anomaly groups. The decode floor
+  // stays per slice per candidate.
   std::vector<OffloadCandidate> priced;
   for (const MemoryNeeded::CandidateQuote& q : needed.candidates) {
     const std::string& id = q.candidate_id;
@@ -693,6 +851,12 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
     }
     if (workload.decode_tokens > 0 && decode_rows > q.max_ctx) {
       reject(id, epoch, "decode_rows exceeds quote max_ctx");
+      continue;
+    }
+    // Borrowing is not supported in PR 2 (deferred to PR 3): any quote
+    // carrying borrow_target refuses whole, never priced and never executed.
+    if (q.borrow_target.has_value()) {
+      reject(id, epoch, "borrowing is not supported in PR 2 (deferred to PR 3): borrow_target refuses whole");
       continue;
     }
     if (q.rows_per_pass <= 0) {
@@ -782,14 +946,16 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
       reject(id, epoch, "no QSA traffic quote: QSA round/prompt bytes unknown, never substituted with a prior");
       continue;
     }
-    // P5: layer-major full refusal (section 9 item 14). Any layer_by_layer
+    // Layer-major full refusal (section 9 item 14). Any layer_by_layer
     // candidate refuses whole when any model-capability flag is true, naming
     // the disallowed feature. Never guessed.
     if (q.order == PrefillOrder::layer_by_layer) {
       std::string why;
-      if (workload.has_gdn) why += "GDN; ";
+      if (workload.has_gated_delta_net) why += "GDN; ";
       if (workload.has_special_drafter) why += "special drafter; ";
-      if (workload.has_hc_ple_or_indexer) why += "HC/PLE/indexer; ";
+      if (workload.has_per_layer_embeddings) why += "per-layer embeddings; ";
+      if (workload.has_hyper_connections) why += "hyper-connections; ";
+      if (workload.has_attention_indexer) why += "attention indexer; ";
       if (workload.has_adapters) why += "adapters; ";
       if (!why.empty()) {
         reject(id, epoch, "layer_major full refusal (section 9 item 14): " + why + "refuses layer_by_layer");
@@ -810,59 +976,37 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
       p.qsa_prompt = double(q.qsa_prompt_bytes.value_or(0));
     }
     p.max_ctx = workload.ctx;
-    // P5: path rate validation BEFORE the decode floor. An explicitly quoted
-    // but invalid CPU rate refuses cpu and hybrid candidates instead of
-    // silently falling through to the other rate field. Unknown stays unknown.
-    const bool bytes_bad = workload.cpu_cold_bytes_per_ms.has_value() &&
-                           (!std::isfinite(*workload.cpu_cold_bytes_per_ms) ||
-                            *workload.cpu_cold_bytes_per_ms <= 0);
-    const bool dot_bad = workload.cpu_cold_dot_rate.has_value() &&
-                         (!std::isfinite(*workload.cpu_cold_dot_rate) || *workload.cpu_cold_dot_rate <= 0);
+    // Path rate validation BEFORE the decode floor. An explicitly quoted
+    // but invalid CPU rate refuses cpu candidates instead of silently
+    // falling through. Unknown stays unknown. Hybrid needs no CPU rate: only
+    // a matched wall sample can price it, never assumed overlap.
+    const bool rate_bad = workload.cpu_cold_expert_bytes_per_ms.has_value() &&
+                          (!std::isfinite(*workload.cpu_cold_expert_bytes_per_ms) ||
+                           *workload.cpu_cold_expert_bytes_per_ms <= 0);
     std::optional<double> cpu_rate;
     if (q.cold_path == ColdExpertPath::cpu || q.cold_path == ColdExpertPath::gpu_and_cpu) {
-      if (bytes_bad || dot_bad) {
+      if (rate_bad) {
         reject(id, epoch,
                "invalid measured CPU cold-expert rate: explicitly quoted rate is non-finite or not positive, never "
                "guessed");
         continue;
       }
-      if (workload.cpu_cold_bytes_per_ms.has_value())
-        cpu_rate = *workload.cpu_cold_bytes_per_ms;
-      else if (workload.cpu_cold_dot_rate.has_value())
-        cpu_rate = *workload.cpu_cold_dot_rate;
+      if (workload.cpu_cold_expert_bytes_per_ms.has_value())
+        cpu_rate = *workload.cpu_cold_expert_bytes_per_ms;
     } else {
-      if (workload.cpu_cold_bytes_per_ms.has_value() &&
-          std::isfinite(*workload.cpu_cold_bytes_per_ms) && *workload.cpu_cold_bytes_per_ms > 0)
-        cpu_rate = *workload.cpu_cold_bytes_per_ms;
-      else if (workload.cpu_cold_dot_rate.has_value() && std::isfinite(*workload.cpu_cold_dot_rate) &&
-               *workload.cpu_cold_dot_rate > 0)
-        cpu_rate = *workload.cpu_cold_dot_rate;
+      if (workload.cpu_cold_expert_bytes_per_ms.has_value() &&
+          std::isfinite(*workload.cpu_cold_expert_bytes_per_ms) && *workload.cpu_cold_expert_bytes_per_ms > 0)
+        cpu_rate = *workload.cpu_cold_expert_bytes_per_ms;
     }
     if (q.cold_path == ColdExpertPath::cpu && !cpu_rate.has_value()) {
       reject(id, epoch,
-             "no measured CPU cold-expert rate: cpu path needs explicit cpu_cold_bytes_per_ms (or cpu_cold_dot_rate) "
+             "no measured CPU cold-expert rate: cpu path needs explicit cpu_cold_expert_bytes_per_ms "
              "positive and finite, never guessed");
       continue;
     }
-    std::optional<double> hybrid_share;
-    if (q.cold_path == ColdExpertPath::gpu_and_cpu) {
-      if (!cpu_rate.has_value()) {
-        reject(id, epoch,
-               "no measured CPU cold-expert rate: hybrid path needs explicit cpu_cold_bytes_per_ms (or "
-               "cpu_cold_dot_rate) positive and finite, never guessed");
-        continue;
-      }
-      if (!workload.hybrid_cpu_share.has_value() || !std::isfinite(*workload.hybrid_cpu_share) ||
-          *workload.hybrid_cpu_share <= 0 || *workload.hybrid_cpu_share >= 1) {
-        reject(id, epoch,
-               "no measured hybrid share: gpu_and_cpu needs explicit hybrid_cpu_share in (0, 1), finite, never guessed");
-        continue;
-      }
-      hybrid_share = *workload.hybrid_cpu_share;
-    }
-    // P5: cold-path aware decode floor, per slice with order and path fixed.
+    // Cold-path aware decode floor, per slice with order and path fixed.
     if (!decode_bound_holds(needed.shape, p, workload, measured.link, rate, tokens_per_round, decode_rows,
-                            q.cold_path, cpu_rate, hybrid_share)) {
+                            q.cold_path, cpu_rate)) {
       reject(id, epoch, "decode bound fails: round link bytes exceed the target rate");
       continue;
     }
@@ -880,7 +1024,7 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
     // scenarios: one first-principles rule, zero duplication.
     const int rows_per_pass = q.rows_per_pass;
     const PrefillPrice main_prefill = price_prefill_range(reused, begin, rows_per_pass, id, level_id, p,
-                                                          q.order, q.cold_path, cpu_rate, hybrid_share);
+                                                          q.order, q.cold_path, cpu_rate, q);
     if (!main_prefill.ok) {
       reject(id, epoch, main_prefill.refuse_reason);
       continue;
@@ -895,7 +1039,7 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
     if (workload.decode_tokens > 0) {
       std::string decode_err;
       const auto priced_decode = price_decode_ms(p, begin, end, decode_rows, tokens_per_round, rows_per_pass,
-                                                 q.cold_path, cpu_rate, hybrid_share, &decode_err);
+                                                 q.cold_path, cpu_rate, q, &decode_err);
       if (!priced_decode.has_value()) {
         reject(id, epoch, decode_err);
         continue;
@@ -935,8 +1079,8 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
       reject(id, epoch, "non-finite or negative cost term: decode, switch, or link");
       continue;
     }
-    // P4: prior-weighted pricing. When disabled, the main workload alone
-    // decides. When enabled, every scenario prices with measured evidence for
+    // Request-mix weighted pricing. When disabled, the main workload alone
+    // decides. When enabled, every share prices with measured evidence for
     // its own executed passes (missing timing refuses), its own decode floor
     // per slice, and its own decode cost; the weighted whole wins.
     double final_prefill_ms = priced_prefill_ms;
@@ -945,14 +1089,14 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
     double final_partial_link_ms = partial_link_ms;
     bool final_covered = covered;
     bool final_timing_wrong = timing_looks_wrong;
-    if (workload.prior.enabled) {
+    if (workload.request_mix.enabled) {
       double total_weight = 0;
-      for (const auto& s : workload.prior.scenarios) total_weight += s.weight;
+      for (const auto& s : workload.request_mix.shares) total_weight += s.weight;
       double w_prefill = 0, w_decode = 0, w_link = 0, w_partial = 0;
       bool w_covered = true, w_wrong = false;
       bool scenario_failed = false;
-      for (size_t si = 0; si < workload.prior.scenarios.size(); ++si) {
-        const auto& s = workload.prior.scenarios[si];
+      for (size_t si = 0; si < workload.request_mix.shares.size(); ++si) {
+        const auto& s = workload.request_mix.shares[si];
         double s_tpr = 1.0;
         int s_rows = 1;
         if (s.decode_tokens > 0 && !s.plain_decode) {
@@ -960,7 +1104,7 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
           s_tpr = *s.tokens_per_round;
         }
         if (s.decode_tokens > 0 && s_rows > q.max_ctx) {
-          reject(id, epoch, "prior scenario decode_rows exceeds quote max_ctx");
+          reject(id, epoch, "request_mix share decode_rows exceeds quote max_ctx");
           scenario_failed = true;
           break;
         }
@@ -974,10 +1118,10 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
         tmp.tokens_per_round = s.tokens_per_round;
         tmp.target_tok_s = s.target_tok_s;
         if (!decode_bound_holds(needed.shape, p, tmp, measured.link, rate, s_tpr, s_rows, q.cold_path,
-                                cpu_rate, hybrid_share)) {
+                                cpu_rate)) {
           char reason[256];
           std::snprintf(reason, sizeof(reason),
-                        "prior scenario %llu decode bound fails: round link bytes exceed its target rate",
+                        "request_mix share %llu decode bound fails: round link bytes exceed its target rate",
                         static_cast<unsigned long long>(si));
           reject(id, epoch, reason);
           scenario_failed = true;
@@ -985,9 +1129,9 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
         }
         const PrefillPrice sp = price_prefill_range(s.prompt_start, s.prompt_start + s.prompt_rows,
                                                     rows_per_pass, id, level_id, p, q.order, q.cold_path, cpu_rate,
-                                                    hybrid_share);
+                                                    q);
         if (!sp.ok) {
-          reject(id, epoch, "prior scenario " + std::to_string(si) + ": " + sp.refuse_reason);
+          reject(id, epoch, "request_mix share " + std::to_string(si) + ": " + sp.refuse_reason);
           scenario_failed = true;
           break;
         }
@@ -998,9 +1142,9 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
           std::string s_decode_err;
           const auto priced_s_decode =
               price_decode_ms(p, s_begin, s_end, s_rows, s_tpr, rows_per_pass, q.cold_path, cpu_rate,
-                              hybrid_share, &s_decode_err);
+                              q, &s_decode_err);
           if (!priced_s_decode.has_value()) {
-            reject(id, epoch, "prior scenario has " + s_decode_err);
+            reject(id, epoch, "request_mix share has " + s_decode_err);
             scenario_failed = true;
             break;
           }
@@ -1022,82 +1166,33 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
       final_timing_wrong = timing_looks_wrong || w_wrong;
       if (!std::isfinite(final_prefill_ms) || !std::isfinite(final_decode_ms) ||
           !std::isfinite(final_link_bytes) || !std::isfinite(final_partial_link_ms)) {
-        reject(id, epoch, "non-finite weighted prior cost");
+        reject(id, epoch, "non-finite weighted request_mix cost");
         continue;
       }
     }
-    out.decode_ms = workload.prior.enabled ? final_decode_ms : decode_ms;
+    out.decode_ms = workload.request_mix.enabled ? final_decode_ms : decode_ms;
     out.switch_ms = switch_ms;
-    out.link_bytes = workload.prior.enabled ? final_link_bytes : link_bytes;
-    out.partial_link_ms = workload.prior.enabled ? final_partial_link_ms : partial_link_ms;
-    out.covered = workload.prior.enabled ? final_covered : covered;
+    out.link_bytes = workload.request_mix.enabled ? final_link_bytes : link_bytes;
+    out.partial_link_ms = workload.request_mix.enabled ? final_partial_link_ms : partial_link_ms;
+    out.covered = workload.request_mix.enabled ? final_covered : covered;
     out.compute_quoted = compute_quoted;
-    out.timing_looks_wrong = workload.prior.enabled ? final_timing_wrong : timing_looks_wrong;
-    // P6: shadow-only temporary prefill borrow lifecycle, gated by the
-    // explicit borrow_pricing.enabled opt-in. Lend move is switch_ms above;
-    // return move plus explicit workspace alloc and free cost price here in
-    // shadow when enabled. Any missing lend or return directional bytes,
-    // directional PageRate, or workspace alloc or free time refuses cleanly,
-    // never guessed — even when workspace_costs is EMPTY. Never executes and
-    // never reaches apply_candidate. Default off preserves frozen Stage 1e
-    // behavior (borrow candidates price lend switch only), keeping
-    // memory_table_test green without overlapping Track B.
-    double borrow_extra_ms = 0;
-    if (q.borrow_target.has_value() && workload.borrow_pricing.enabled) {
-      if (!q.download_bytes.has_value() || !q.upload_bytes.has_value()) {
-        reject(id, epoch, "no borrow lend quote: borrow_target needs download and upload bytes, never guessed");
-        continue;
-      }
-      if (!q.return_bytes.has_value()) {
-        reject(id, epoch, "no borrow return quote: borrow_target needs return_bytes, never guessed");
-        continue;
-      }
-      double return_ms = 0;
-      if (*q.return_bytes > 0) {
-        const PageRate& grow = measured.link.pages(PageWay::grow);
-        if (!std::isfinite(grow.bytes_per_ms) || !(grow.bytes_per_ms > 0) ||
-            !std::isfinite(grow.fixed_ms) || grow.fixed_ms < 0) {
-          reject(id, epoch, "no measured page rate for borrow return: return_bytes needs its grow rate");
-          continue;
-        }
-        return_ms = pages_ms(*q.return_bytes, measured.link, PageWay::grow);
-        if (!std::isfinite(return_ms) || return_ms < 0) {
-          reject(id, epoch, "non-finite or negative borrow return cost");
-          continue;
-        }
-      }
-      const auto bit = workload.borrow_pricing.workspace_costs.find(id);
-      if (bit == workload.borrow_pricing.workspace_costs.end()) {
-        reject(id, epoch,
-               "no borrow workspace cost quote for candidate: alloc and free ms unknown, never defaulted");
-        continue;
-      }
-      const double alloc_ms = bit->second.alloc_ms;
-      const double free_ms = bit->second.free_ms;
-      if (!std::isfinite(alloc_ms) || alloc_ms < 0 || !std::isfinite(free_ms) || free_ms < 0) {
-        reject(id, epoch, "non-finite or negative borrow workspace alloc or free ms");
-        continue;
-      }
-      borrow_extra_ms = return_ms + alloc_ms + free_ms;
-      if (!std::isfinite(borrow_extra_ms) || borrow_extra_ms < 0) {
-        reject(id, epoch, "non-finite or negative borrow lifecycle cost");
-        continue;
-      }
-    }
-    // P4: owner SLO bars against the explicit baseline, enforced after prior
-    // evaluation so a prior-mode load compares its ranked (possibly weighted)
-    // costs. Chat decode at most 1 percent worse, TTFT at most 5 percent
-    // worse. Violations refuse with a reason naming the bar; strictly cheapest
-    // still wins when bars hold.
-    if (workload.slo_baseline.has_value()) {
-      const auto& b = *workload.slo_baseline;
+    out.timing_looks_wrong = workload.request_mix.enabled ? final_timing_wrong : timing_looks_wrong;
+    // Borrow candidates never reach here: refused whole above, never priced
+    // and never executed.
+    // Owner speed bars against the explicit baseline, enforced after mix
+    // evaluation so a mix-mode load compares its ranked (possibly weighted)
+    // costs. Chat decode at most 1 percent worse, first-token (prefill plus
+    // switch) at most 5 percent worse. Violations refuse with a reason naming
+    // the bar; strictly cheapest still wins when bars hold.
+    if (workload.speed_baseline.has_value()) {
+      const auto& b = *workload.speed_baseline;
       double decode_to_check = 0;
       bool check_decode = false;
       if (workload.decode_tokens > 0) {
         decode_to_check = decode_ms;
         check_decode = true;
-      } else if (workload.prior.enabled) {
-        for (const auto& s : workload.prior.scenarios) {
+      } else if (workload.request_mix.enabled) {
+        for (const auto& s : workload.request_mix.shares) {
           if (s.decode_tokens > 0) {
             decode_to_check = final_decode_ms;
             check_decode = true;
@@ -1117,28 +1212,28 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
           continue;
         }
       }
-      double prefill_to_check = 0;
-      bool check_prefill = false;
+      double first_token_to_check = 0;
+      bool check_first_token = false;
       if (workload.prompt_rows > 0) {
-        prefill_to_check = priced_prefill_ms;
-        check_prefill = true;
-      } else if (workload.prior.enabled) {
-        for (const auto& s : workload.prior.scenarios) {
+        first_token_to_check = priced_prefill_ms + switch_ms;
+        check_first_token = true;
+      } else if (workload.request_mix.enabled) {
+        for (const auto& s : workload.request_mix.shares) {
           if (s.prompt_rows > 0) {
-            prefill_to_check = final_prefill_ms;
-            check_prefill = true;
+            first_token_to_check = final_prefill_ms + switch_ms;
+            check_first_token = true;
             break;
           }
         }
       }
-      if (check_prefill && b.baseline_ttft_ms.has_value()) {
-        const double baseline = *b.baseline_ttft_ms;
-        if (prefill_to_check > baseline * 1.05 + 1e-9) {
+      if (check_first_token && b.baseline_first_token_ms.has_value()) {
+        const double baseline = *b.baseline_first_token_ms;
+        if (first_token_to_check > baseline * 1.05 + 1e-9) {
           char reason[320];
           std::snprintf(reason, sizeof(reason),
-                        "TTFT bar (5%%): prefill %.3f ms exceeds baseline %.3f ms by more than 5%% (candidate %s vs "
-                        "baseline %s)",
-                        prefill_to_check, baseline, id.c_str(), b.baseline_candidate_id.c_str());
+                        "first-token bar (5%%): prefill+switch %.3f ms exceeds baseline %.3f ms by more than 5%% "
+                        "(candidate %s vs baseline %s)",
+                        first_token_to_check, baseline, id.c_str(), b.baseline_candidate_id.c_str());
           reject(id, epoch, reason);
           continue;
         }
@@ -1148,15 +1243,15 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
       reject(id, epoch, "unpriced prefill: missing compute evidence with no exact total");
       continue;
     }
-    if (workload.prior.enabled && (!std::isfinite(final_prefill_ms) || final_prefill_ms < 0)) {
-      reject(id, epoch, "non-finite weighted prior prefill");
+    if (workload.request_mix.enabled && (!std::isfinite(final_prefill_ms) || final_prefill_ms < 0)) {
+      reject(id, epoch, "non-finite weighted request_mix prefill");
       continue;
     }
-    out.prefill_ms = workload.prior.enabled ? final_prefill_ms : priced_prefill_ms;
+    out.prefill_ms = workload.request_mix.enabled ? final_prefill_ms : priced_prefill_ms;
     out.whole_ms =
-        (workload.prior.enabled ? final_prefill_ms : priced_prefill_ms) + switch_ms + borrow_extra_ms + out.decode_ms;
+        (workload.request_mix.enabled ? final_prefill_ms : priced_prefill_ms) + switch_ms + out.decode_ms;
     if (!(*out.whole_ms >= 0) || !std::isfinite(*out.whole_ms)) {
-      reject(id, epoch, "non-finite whole_ms: decode, switch, borrow, or prefill");
+      reject(id, epoch, "non-finite whole_ms: decode, switch, or prefill");
       continue;
     }
     priced.push_back(out);

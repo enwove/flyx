@@ -90,52 +90,51 @@
 // Duplicate placements collapse by candidate_id (lossless ids keep
 // axis-differing candidates distinct).
 //
-// P4 cost and joint constraint merge (shadow-only, default off):
-// - Decode floor is per slice with (gpu_layers, device positions,
-//   hosted copies, kv_full_precision_rows, PrefillOrder, ColdExpertPath,
-//   borrow_target) fixed: piecewise at switch, device-position, and QSA-start
+// One selector rule, no switches: every L2-enumerated candidate ranks on the
+// same objective (whole_ms = prefill_ms + switch_ms + decode_ms) using only
+// its own scoped bills and its own matched timing quotes. Incomplete
+// candidates refuse one by one naming the exact missing evidence; never the
+// whole batch because one candidate is incomplete or placed differently.
+// Matched wall_end_to_end timing prices a pass once and proves no transfer
+// on top; otherwise transfer bytes come only from measured per-candidate
+// traffic (measured cold-expert routing, the candidate's own KV and copy
+// bills) or the candidate refuses naming what is missing.
+// - Decode floor is per slice with the candidate's own placement, order, and
+//   path fixed: piecewise at switch, device-position, and QSA-start
 //   boundaries. Infeasible candidates filter first with an explicit reason.
 //   No expert-count monotonicity is assumed across slices.
-// - Load-time prior is opt-in (CandidateWorkload::prior, default off): when
-//   enabled, explicit weighted scenarios (for example chat 0.9 and long 0.1)
-//   price with measured timing evidence for every scenario's executed passes;
-//   any scenario missing timing refuses, never fabricated. Weighted whole_ms
-//   wins; exact ties break by stable candidate_id.
-// - Owner SLO bars are opt-in (CandidateWorkload::slo_baseline, default
-//   absent): chat decode at most 1 percent worse and TTFT at most 5 percent
-//   worse than the explicit baseline candidate's measured times. Violations
-//   refuse with a reason naming the bar.
-// - Multi-scope ranking is opt-in (allow_multi_scope, default false): false
-//   keeps P0 single-scope exactness (mixed layer or KV layouts refuse); true
-//   lets load-time and shadow 2D ranking compare across gpu_layers and KV
-//   layouts on the same objective.
+// - Workload mix is opt-in (CandidateWorkload::request_mix, default off):
+//   when enabled, explicit weighted shares price with measured timing
+//   evidence for every share's executed passes; any share missing timing
+//   refuses, never fabricated. Strictly cheapest weighted whole_ms wins;
+//   exact ties break by stable candidate_id.
+// - Owner speed baseline is opt-in (CandidateWorkload::speed_baseline,
+//   default absent): chat decode at most 1 percent worse and the full
+//   first-token path (chat prefill plus switch) at most 5 percent worse than
+//   the explicit baseline candidate's measured times. Violations refuse with
+//   a reason naming the bar.
+// - Mixed placements rank together: differing gpu_layers, KV layouts, expert
+//   counts, orders, and paths compare on the same objective with distinct
+//   lossless candidate_ids and separate anomaly groups.
 //
-// P5 order and cold-path axes (shadow-only, default off):
+// Order and cold-path axes (shadow-only, default off):
 // - OffloadCandidate carries PrefillOrder order and ColdExpertPath cold_path
 //   from the L2 quote (lossless ids keep axis-differing candidates distinct).
 // - Layer-major full refusal (section 9 item 14): any layer_by_layer
-//   candidate refuses whole when has_gdn, has_special_drafter,
-//   has_hc_ple_or_indexer, or has_adapters is true, naming the feature.
-// - First-principles pricing: layer_by_layer reads each layer's MoE cold
-//   banks once over the whole prompt (JointShape bytes plus explicit timing
-//   for that candidate_id; missing timing or workspace refuses); gpu_reads_ram
-//   prices at the link rate as today; cpu needs an explicit measured CPU cold
-//   rate; gpu_and_cpu needs an explicit hybrid share plus both GPU-link and
-//   CPU rates. Missing, non-positive, non-finite, or out-of-range refuses.
+//   candidate refuses whole when has_gated_delta_net, has_special_drafter,
+//   has_per_layer_embeddings, has_hyper_connections, has_attention_indexer,
+//   or has_adapters is true, naming the feature.
+// - First-principles pricing: layer_by_layer spreads each layer's measured
+//   MoE cold banks across its passes by row share; gpu_reads_ram prices cold
+//   over the link; cpu computes cold on the host at the explicit measured CPU
+//   rate; gpu_and_cpu prices only matched wall_end_to_end timing and never
+//   assumes overlap. Missing, non-positive, or non-finite inputs refuse.
 //   Mixed order and path candidates compare on the same objective with
 //   separate anomaly groups.
 //
-// P6 borrow branch (shadow-only, default off via borrow_pricing.enabled,
-// never executed):
-// - When borrow_pricing.enabled is true and a quote carries borrow_target,
-//   its full borrow lifecycle prices in shadow: lend move (download and
-//   upload bytes at their directional rates) plus return move (return_bytes
-//   at the grow rate) plus explicit workspace alloc and free cost from
-//   borrow_pricing.workspace_costs keyed by candidate_id. Any missing lend
-//   or return directional bytes, directional PageRate, or workspace alloc or
-//   free time refuses cleanly, never guessed — even when workspace_costs is
-//   EMPTY. Strictly cheapest whole wins with no tie band; borrow candidates
-//   never reach apply_candidate.
+// Borrowing is not supported in PR 2 (deferred to PR 3): any quote carrying
+// borrow_target refuses whole into RejectedCandidate, naming the deferral.
+// Borrowing never executes; apply_candidate still refuses borrow candidates.
 //
 //
 // Wider-is-slower pairs: within one timing kind (wall or compute only,
@@ -173,16 +172,13 @@ struct CandidateWorkload {
   std::optional<double> tokens_per_round;
   double target_tok_s = 0;
 
-  // P4: opt-in multi-scope ranking. Default false preserves P0 single-scope
-  // exactness (mixed gpu_layers or KV layouts refuse). Load-time and shadow
-  // 2D ranking opts in to compare across gpu_layers and KV layouts.
-  bool allow_multi_scope = false;
-
-  // P4: load-time workload prior. Default off. When enabled, prices explicit
-  // weighted scenarios (for example chat 0.9 and long 0.1) using measured
-  // timing evidence for every scenario's executed passes. Any scenario missing
-  // timing evidence refuses the candidate. Never fabricated.
-  struct PriorScenario {
+  // Named multi-scenario workload mix. Default off. When enabled, prices
+  // explicit weighted scenarios (for example a chat share and a long share)
+  // using measured timing evidence for every scenario's executed passes. Any
+  // scenario missing timing evidence refuses the candidate. Never fabricated.
+  // Exactly one share may carry is_chat = true; that share alone is the chat
+  // workload the speed baseline compares against.
+  struct RequestShare {
     int prompt_start = 0;
     int prompt_rows = 0;
     int decode_tokens = 0;
@@ -191,58 +187,42 @@ struct CandidateWorkload {
     std::optional<double> tokens_per_round;
     double target_tok_s = 0;
     double weight = 0;
+    bool is_chat = false;
   };
-  struct WorkloadPrior {
+  struct RequestMix {
     bool enabled = false;
-    std::vector<PriorScenario> scenarios;
+    std::vector<RequestShare> shares;
   };
-  WorkloadPrior prior;
+  RequestMix request_mix;
 
-  // P4: owner SLO bars. When present, enforced against the main workload's
-  // measured costs: chat decode at most 1 percent worse and TTFT at most
-  // 5 percent worse than the explicit baseline candidate's measured times.
-  // Violations refuse with a reason naming the bar. Unknown stays unknown.
-  struct SloBaseline {
+  // Owner speed baseline. When present, enforced against the same chat
+  // workload: chat decode at most 1 percent worse and the full first-token
+  // path (chat prefill plus switch) at most 5 percent worse than the
+  // explicit baseline candidate's measured times. Violations refuse with a
+  // reason naming the bar. Unknown stays unknown.
+  struct SpeedBaseline {
     std::string baseline_candidate_id;
     std::optional<double> baseline_decode_ms;
-    std::optional<double> baseline_ttft_ms;
+    std::optional<double> baseline_first_token_ms;
   };
-  std::optional<SloBaseline> slo_baseline;
+  std::optional<SpeedBaseline> speed_baseline;
 
-  // P5: model-capability refusal flags for layer-major full refusal (section 9
+  // Model-capability refusal flags for layer-major full refusal (section 9
   // item 14). Default all false so existing callers stay compatible. Any
   // candidate with order layer_by_layer refuses whole when any flag is true,
   // naming the disallowed feature. Never guessed.
-  bool has_gdn = false;
+  bool has_gated_delta_net = false;
   bool has_special_drafter = false;
-  bool has_hc_ple_or_indexer = false;
+  bool has_per_layer_embeddings = false;
+  bool has_hyper_connections = false;
+  bool has_attention_indexer = false;
   bool has_adapters = false;
 
-  // P5: explicit measured CPU cold-expert rate and hybrid share. Default
-  // absent (unknown, never defaulted). The cpu path needs a CPU rate; the
-  // hybrid path needs a share plus both GPU-link and CPU rates. Missing,
-  // non-positive, non-finite, or out-of-range refuses the candidates that
-  // need it.
-  std::optional<double> cpu_cold_bytes_per_ms;
-  std::optional<double> cpu_cold_dot_rate;
-  std::optional<double> hybrid_cpu_share;
-
-  // P6: shadow-only temporary prefill borrow branch pricing. Default off
-  // (unknown, never defaulted). When enabled, every candidate with
-  // borrow_target MUST price its full lifecycle (lend plus return plus
-  // explicit workspace alloc/free from workspace_costs keyed by
-  // candidate_id), refusing cleanly when anything is missing, non-finite,
-  // or negative — even when workspace_costs is EMPTY. Borrowing never
-  // executes; apply_candidate still refuses borrow candidates.
-  struct BorrowWorkspaceCosts {
-    double alloc_ms = 0;
-    double free_ms = 0;
-  };
-  struct BorrowPricing {
-    bool enabled = false;
-    std::map<std::string, BorrowWorkspaceCosts> workspace_costs;
-  };
-  BorrowPricing borrow_pricing;
+  // Explicit measured CPU cold-expert rate in bytes per millisecond. Default
+  // absent (unknown, never defaulted). The cpu path needs it whenever a
+  // non-wall prefill pass or a decode round moves cold experts; missing,
+  // non-positive, or non-finite refuses the candidates that need it.
+  std::optional<double> cpu_cold_expert_bytes_per_ms;
 };
 
 struct ChosenCandidate {

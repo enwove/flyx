@@ -1268,18 +1268,16 @@ bool Engine::plan_boundary(Session& s, const GenerateRequest& req, int reused, s
           if (geometry_known) {
             const flyx_model_desc& desc = model_->desc();
             for (int i = 0; i < desc.n_blocks; ++i) {
-              if (desc.blocks[i].kind == FLYX_BLOCK_GDN) shadow_workload.has_gdn = true;
-              if (desc.blocks[i].kind == FLYX_BLOCK_PLE) shadow_workload.has_hc_ple_or_indexer = true;
-              if (desc.blocks[i].kind == FLYX_BLOCK_HC) shadow_workload.has_hc_ple_or_indexer = true;
+              if (desc.blocks[i].kind == FLYX_BLOCK_GDN) shadow_workload.has_gated_delta_net = true;
+              if (desc.blocks[i].kind == FLYX_BLOCK_PLE) shadow_workload.has_per_layer_embeddings = true;
+              if (desc.blocks[i].kind == FLYX_BLOCK_HC) shadow_workload.has_hyper_connections = true;
               if (desc.blocks[i].kind == FLYX_BLOCK_ATTN && desc.blocks[i].attn.has_indexer)
-                shadow_workload.has_hc_ple_or_indexer = true;
+                shadow_workload.has_attention_indexer = true;
             }
             if (has_drafter) shadow_workload.has_special_drafter = true;
             // Adapters and CPU rates stay unknown here (no invented defaults);
             // layer-major with adapters and cpu/hybrid paths refuse correctly.
-            // P6 shadow borrow lifecycle is priced (and refused when its return
-            // or workspace quotes are unmeasured, as they are in PR 2).
-            shadow_workload.borrow_pricing.enabled = true;
+            // Borrowing is not supported in PR 2: borrow quotes refuse whole.
             plan::ChosenCandidate shadow_current;
             shadow_current.present = false;
             std::vector<plan::RejectedCandidate> shadow_refused;

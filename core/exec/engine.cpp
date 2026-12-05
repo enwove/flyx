@@ -6395,29 +6395,25 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             new_workload.ctx = opt_.max_ctx;
             new_workload.prompt_start = 0;
             new_workload.prompt_rows = prefill_chunk_;
-            // P4: load-time and shadow 2D ranking compares across gpu_layers
-            // and KV layouts on the same objective. Default false preserves P0
-            // single-scope exactness; shadow opts in. Prior and SLO bars stay
-            // off here until workload data exists: unknown stays unknown,
-            // never defaulted. Shadow only: the load's placement stands.
-            new_workload.allow_multi_scope = true;
+            // Mixed placements rank together on the same objective; mix and
+            // speed bars stay off here until workload data exists: unknown
+            // stays unknown, never defaulted. Shadow only: the load's
+            // placement stands.
             // Real model-capability flags from the loaded model (never guessed);
             // layer-major with a disallowed feature refuses cleanly in shadow.
             {
               const flyx_model_desc& desc = model_->desc();
               for (int i = 0; i < desc.n_blocks; ++i) {
-                if (desc.blocks[i].kind == FLYX_BLOCK_GDN) new_workload.has_gdn = true;
-                if (desc.blocks[i].kind == FLYX_BLOCK_PLE) new_workload.has_hc_ple_or_indexer = true;
-                if (desc.blocks[i].kind == FLYX_BLOCK_HC) new_workload.has_hc_ple_or_indexer = true;
+                if (desc.blocks[i].kind == FLYX_BLOCK_GDN) new_workload.has_gated_delta_net = true;
+                if (desc.blocks[i].kind == FLYX_BLOCK_PLE) new_workload.has_per_layer_embeddings = true;
+                if (desc.blocks[i].kind == FLYX_BLOCK_HC) new_workload.has_hyper_connections = true;
                 if (desc.blocks[i].kind == FLYX_BLOCK_ATTN && desc.blocks[i].attn.has_indexer)
-                  new_workload.has_hc_ple_or_indexer = true;
+                  new_workload.has_attention_indexer = true;
               }
             }
             const bool has_drafter = model_->drafters() > 0 && opt_.speculative;
             if (has_drafter) new_workload.has_special_drafter = true;
-            // P6 shadow borrow lifecycle is priced (and refused when its return
-            // or workspace quotes are unmeasured, as they are in PR 2).
-            new_workload.borrow_pricing.enabled = true;
+            // Borrowing is not supported in PR 2: borrow quotes refuse whole.
             const bool has_lookup = opt_.lookup && opt_.speculative;
             bool geometry_known = false;
             if (!has_drafter && !has_lookup) {
