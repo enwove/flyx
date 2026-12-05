@@ -361,9 +361,6 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
     } else {
       level_id = id;
     }
-    const uint64_t sess_device = q.session.device_bytes;
-    const uint64_t sess_pinned = q.session.host_pinned_bytes;
-    const uint64_t sess_pageable = q.session.host_pageable_bytes;
     uint64_t table_workspace = 0;
     if (!workspace_bytes_for(q.rows_per_pass, &table_workspace)) {
       reject(id, epoch,
@@ -374,7 +371,13 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
       reject(id, epoch, "inconsistent workspace quote: candidate workspace_bytes != table workspace");
       continue;
     }
-    const uint64_t need_device = sat_add(sat_add(q.device_bytes, sess_device), q.workspace_bytes);
+    std::string admission_reason;
+    const auto admission = q.required_admission(&admission_reason);
+    if (!admission) {
+      reject(id, epoch, admission_reason);
+      continue;
+    }
+    const uint64_t need_device = admission->device_total;
     if (need_device > free_vram) {
       char reason[256];
       std::snprintf(reason, sizeof(reason), "over device budget: need %llu > free %llu",
@@ -388,8 +391,8 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
         needed.pinned_host_budget && *needed.pinned_host_budget == UINT64_MAX;
     const bool pageable_uncapped =
         needed.pageable_host_budget && *needed.pageable_host_budget == UINT64_MAX;
-    const uint64_t total_pinned = sat_add(q.host_pinned_bytes, sess_pinned);
-    const uint64_t total_pageable = sat_add(q.host_pageable_bytes, sess_pageable);
+    const uint64_t total_pinned = admission->pinned;
+    const uint64_t total_pageable = admission->pageable;
     if (total_pinned > 0 && !budget_has(needed.pinned_host_budget) && !pinned_uncapped) {
       reject(id, epoch, "no host budget quote (pinned room unknown, never unbounded)");
       continue;

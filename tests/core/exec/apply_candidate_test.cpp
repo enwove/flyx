@@ -374,6 +374,7 @@ int main() {
     under.reservation.committed_sessions = 0;
     under.reservation.return_bytes = 0;
     under.quote = quote_for(want.candidate_id, 7, 10ull << 30);
+    under.quote->pre_open = true;
     under.quote->max_ctx = 8192;
     under.quote->return_bytes = 1ull << 30;
     under.move_requested = true;
@@ -391,6 +392,7 @@ int main() {
     full.reservation.return_bytes = 1ull << 30;
     full.reservation.device_bytes = 20ull << 30;
     full.quote = quote_for(want.candidate_id, 7, 10ull << 30);
+    full.quote->pre_open = true;
     full.quote->max_ctx = 8192;
     full.quote->committed_sessions = 1;
     full.quote->return_bytes = 1ull << 30;
@@ -510,6 +512,7 @@ int main() {
     tiny_ctx.reservation.full_context_bytes = 1;
     tiny_ctx.reservation.return_bytes = 1ull << 30;
     tiny_ctx.quote = quote_for(want.candidate_id, 7, 10ull << 30);
+    tiny_ctx.quote->pre_open = true;
     tiny_ctx.quote->max_ctx = 8192;
     tiny_ctx.quote->committed_sessions = 1;
     tiny_ctx.quote->return_bytes = 1ull << 30;
@@ -528,6 +531,7 @@ int main() {
     tiny_ret.reservation.full_context_bytes = 4ull << 30;
     tiny_ret.reservation.return_bytes = 1;
     tiny_ret.quote = quote_for(want.candidate_id, 7, 10ull << 30);
+    tiny_ret.quote->pre_open = true;
     tiny_ret.quote->max_ctx = 8192;
     tiny_ret.quote->committed_sessions = 1;
     tiny_ret.quote->return_bytes = 1ull << 30;
@@ -877,6 +881,7 @@ int main() {
       req.reservation.full_context_bytes = ctx_bytes;
       req.reservation.return_bytes = 1ull << 30;
       req.quote = quote_for(want.candidate_id, 7, 10ull << 30);
+      req.quote->pre_open = true;
       req.quote->max_ctx = 8192;
       req.quote->committed_sessions = quote_sessions;
       req.quote->return_bytes = 1ull << 30;
@@ -908,6 +913,27 @@ int main() {
       plan::ApplyRequest pre = make_preopen(1, 1, 1ull << 30, 11ull << 30);
       check(plan::settle_return(pre, ok_backend(cur, want, 7)).status == plan::ApplyStatus::rejected,
             "settle_return rejects pre_open reservation");
+    }
+    {  // L4 rejects pre_open mismatch between quote and reservation.
+      plan::ApplyRequest q_false_r_true = make_preopen(4, 4, 4ull << 30, 14ull << 30);
+      q_false_r_true.quote->pre_open = false;
+      check(plan::apply_candidate(q_false_r_true, ok_backend(cur, want, 7, 32ull << 30, 4)).status ==
+                plan::ApplyStatus::rejected,
+            "L4 rejects reservation.pre_open=true with quote.pre_open=false");
+
+      plan::ApplyRequest q_true_r_false;
+      q_true_r_false.current = cur;
+      q_true_r_false.desired = want;
+      q_true_r_false.reservation = reservation_for(want.candidate_id, 10ull << 30, 7);
+      q_true_r_false.reservation.pre_open = false;
+      q_true_r_false.quote = quote_for(want.candidate_id, 7, 10ull << 30);
+      q_true_r_false.quote->pre_open = true;
+      q_true_r_false.quote->committed_sessions = 4;
+      q_true_r_false.move_requested = true;
+      q_true_r_false.quiescent = true;
+      check(plan::apply_candidate(q_true_r_false, ok_backend(cur, want, 7, 32ull << 30, 4)).status ==
+                plan::ApplyStatus::rejected,
+            "L4 rejects reservation.pre_open=false with quote.pre_open=true");
     }
   }
 

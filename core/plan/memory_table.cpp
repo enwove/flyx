@@ -207,6 +207,7 @@ std::optional<MemoryNeeded> interim_memory_needed(uint64_t epoch, const InterimB
   qc.return_bytes = req.return_bytes;
   qc.max_ctx = req.layout.max_ctx;
   qc.committed_sessions = req.committed_sessions;
+  qc.pre_open = req.pre_open;
   qc.gpu_layers = req.gpu_layers;
   qc.gpu_experts_per_layer = req.gpu_experts_per_layer;
   qc.device_positions = seq->device_positions;
@@ -216,6 +217,50 @@ std::optional<MemoryNeeded> interim_memory_needed(uint64_t epoch, const InterimB
   qc.cold_path = req.cold_path;
   qc.borrow_target = req.borrow_target;
   out.candidates = {qc};
+  return out;
+}
+
+std::optional<MemoryNeeded::CandidateQuote::AdmissionNeed> MemoryNeeded::CandidateQuote::required_admission(
+    std::string* refuse_reason, std::optional<int> override_sessions) const {
+  auto refuse = [&](const std::string& msg) -> std::optional<AdmissionNeed> {
+    if (refuse_reason) *refuse_reason = msg;
+    return std::nullopt;
+  };
+  auto sat_add = [](uint64_t a, uint64_t b) -> uint64_t {
+    return a > UINT64_MAX - b ? UINT64_MAX : a + b;
+  };
+  auto sat_mul = [](uint64_t a, uint64_t b) -> uint64_t {
+    if (a == 0 || b == 0) return 0;
+    return a > UINT64_MAX / b ? UINT64_MAX : a * b;
+  };
+  if (committed_sessions < 0) return refuse("negative quote committed_sessions");
+  if (override_sessions && *override_sessions < 0) return refuse("negative override_sessions");
+  const int effective_sessions = override_sessions.value_or(committed_sessions);
+  AdmissionNeed out;
+  if (pre_open) {
+    if (effective_sessions < 1) return refuse("pre-open quote missing committed_sessions >= 1");
+    if (max_ctx <= 0) return refuse("pre-open quote missing max_ctx");
+    if (!return_bytes.has_value() || *return_bytes == 0)
+      return refuse("pre-open quote missing return_bytes fence");
+    const uint64_t sessions = uint64_t(effective_sessions);
+    out.session_device = sat_mul(session.device_bytes, sessions);
+    out.session_pinned = sat_mul(session.host_pinned_bytes, sessions);
+    out.session_pageable = sat_mul(session.host_pageable_bytes, sessions);
+    out.quoted_context_bytes = sat_add(sat_add(out.session_device, out.session_pinned), out.session_pageable);
+    if (out.quoted_context_bytes == 0) return refuse("pre-open quote missing session context bytes");
+    out.return_fence = *return_bytes;
+  } else {
+    const uint64_t sessions = effective_sessions > 0 ? uint64_t(effective_sessions) : 1ull;
+    out.session_device = sat_mul(session.device_bytes, sessions);
+    out.session_pinned = sat_mul(session.host_pinned_bytes, sessions);
+    out.session_pageable = sat_mul(session.host_pageable_bytes, sessions);
+    out.quoted_context_bytes = sat_add(sat_add(out.session_device, out.session_pinned), out.session_pageable);
+    out.return_fence = return_bytes.value_or(0);
+  }
+  out.device_admission = sat_add(sat_add(device_bytes, out.session_device), workspace_bytes);
+  out.device_total = sat_add(out.device_admission, out.return_fence);
+  out.pinned = sat_add(host_pinned_bytes, out.session_pinned);
+  out.pageable = sat_add(host_pageable_bytes, out.session_pageable);
   return out;
 }
 

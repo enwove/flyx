@@ -10,11 +10,6 @@ uint64_t sat_add(uint64_t a, uint64_t b) {
   return a > UINT64_MAX - b ? UINT64_MAX : a + b;
 }
 
-uint64_t sat_mul(uint64_t a, uint64_t b) {
-  if (a == 0 || b == 0) return 0;
-  return a > UINT64_MAX / b ? UINT64_MAX : a * b;
-}
-
 bool validate_request_and_backend(const ApplyRequest& req, const ApplyBackend& backend, bool allow_borrow,
                                   std::string* reason) {
   auto fail = [&](const std::string& msg) {
@@ -34,6 +29,8 @@ bool validate_request_and_backend(const ApplyRequest& req, const ApplyBackend& b
   if (req.desired.candidate_id != q.candidate_id)
     return fail("desired candidate_id '" + req.desired.candidate_id + "' != quote '" + q.candidate_id + "'");
   if (req.reservation.quote_epoch != q.epoch) return fail("reservation quote_epoch != quote epoch");
+  if (q.pre_open != req.reservation.pre_open)
+    return fail("pre-open mismatch between quote and reservation");
   if (!backend.verify_old || !backend.verify_new)
     return fail("no backend verifiers: refusing without verify_old and verify_new");
   if (!backend.snapshot) return fail("no backend authoritative snapshot: refusing without snapshot readback");
@@ -76,6 +73,8 @@ ApplyResult apply_candidate(const ApplyRequest& req, const ApplyBackend& backend
   std::string err;
   if (!validate_request_and_backend(req, backend, /*allow_borrow=*/false, &err)) return rejected(err);
   const auto& q = *req.quote;
+  if (req.reservation.pre_open && !req.move_requested)
+    return rejected("pre-open reservation requires move_requested to open and publish");
 
   const std::optional<ApplyBackend::Snapshot> before = backend.snapshot();
   if (!before) return rejected("backend cannot report authoritative pre-move state");
@@ -87,10 +86,9 @@ ApplyResult apply_candidate(const ApplyRequest& req, const ApplyBackend& backend
   if (!before->device_free || !before->host_pinned_free || !before->host_pageable_free)
     return rejected("backend cannot report pre-move budgets");
 
-  // Quote-bound admission amounts from the actual L2 quote, never caller hints.
-  uint64_t need_dev = 0, need_pin = 0, need_pg = 0;
+  // Quote-bound admission amounts from the shared L2/L3 calculation, never caller hints.
+  std::optional<MemoryNeeded::CandidateQuote::AdmissionNeed> need;
   if (req.reservation.pre_open) {
-    if (!req.move_requested) return rejected("pre-open reservation requires move_requested to open and publish");
     const int required_sessions = before->committed_sessions;
     if (required_sessions < 1) return rejected("pre-open missing committed load session requirement");
     if (q.committed_sessions < required_sessions)
@@ -98,36 +96,25 @@ ApplyResult apply_candidate(const ApplyRequest& req, const ApplyBackend& backend
     if (req.reservation.committed_sessions < required_sessions ||
         req.reservation.committed_sessions < q.committed_sessions)
       return rejected("reservation committed_sessions below committed load requirement");
-    if (q.max_ctx <= 0) return rejected("under-reserved pre-open: quote max_ctx missing");
+    need = q.required_admission(&err, std::max(required_sessions, q.committed_sessions));
+    if (!need) return rejected(err);
     if (req.reservation.full_context_tokens != q.max_ctx)
       return rejected("under-reserved pre-open: full_context_tokens != quote max_ctx");
-    const uint64_t sessions = uint64_t(std::max(required_sessions, q.committed_sessions));
-    const uint64_t sess_dev = sat_mul(q.session.device_bytes, sessions);
-    const uint64_t sess_pin = sat_mul(q.session.host_pinned_bytes, sessions);
-    const uint64_t sess_pg = sat_mul(q.session.host_pageable_bytes, sessions);
-    const uint64_t quoted_ctx_bytes = sat_add(sat_add(sess_dev, sess_pin), sess_pg);
-    if (quoted_ctx_bytes == 0) return rejected("under-reserved pre-open: quoted context bytes empty");
-    if (req.reservation.full_context_bytes < quoted_ctx_bytes)
+    if (req.reservation.full_context_bytes < need->quoted_context_bytes)
       return rejected("under-reserved pre-open: full_context_bytes below quoted context");
-    if (!q.return_bytes.has_value() || *q.return_bytes == 0)
-      return rejected("under-reserved pre-open: quote return_bytes missing");
-    if (req.reservation.return_bytes < *q.return_bytes)
+    if (req.reservation.return_bytes < need->return_fence)
       return rejected("under-reserved pre-open: return_bytes below quote");
-    need_dev = sat_add(sat_add(q.device_bytes, sess_dev), q.workspace_bytes);
-    need_pin = sat_add(q.host_pinned_bytes, sess_pin);
-    need_pg = sat_add(q.host_pageable_bytes, sess_pg);
   } else {
-    need_dev = sat_add(sat_add(q.device_bytes, q.session.device_bytes), q.workspace_bytes);
-    need_pin = sat_add(q.host_pinned_bytes, q.session.host_pinned_bytes);
-    need_pg = sat_add(q.host_pageable_bytes, q.session.host_pageable_bytes);
-    if (q.return_bytes.has_value() && req.reservation.return_bytes < *q.return_bytes)
+    need = q.required_admission(&err);
+    if (!need) return rejected(err);
+    if (q.return_bytes.has_value() && req.reservation.return_bytes < need->return_fence)
       return rejected("insufficient return reservation: below quote return_bytes");
   }
-  if (req.reservation.device_bytes < need_dev)
+  if (req.reservation.device_bytes < need->device_admission)
     return rejected("insufficient device reservation: admitted below quote need");
-  if (req.reservation.host_pinned_bytes < need_pin)
+  if (req.reservation.host_pinned_bytes < need->pinned)
     return rejected("insufficient pinned reservation: admitted below quote need");
-  if (req.reservation.host_pageable_bytes < need_pg)
+  if (req.reservation.host_pageable_bytes < need->pageable)
     return rejected("insufficient pageable reservation: admitted below quote need");
   if (req.another_request_open && !req.move_requested && req.reservation.return_bytes == 0)
     return rejected("no return space fenced: admission never spends return space");
@@ -219,6 +206,7 @@ ApplyResult settle_return(const ApplyRequest& req, const ApplyBackend& backend) 
   std::string err;
   if (!validate_request_and_backend(req, backend, /*allow_borrow=*/true, &err)) return rejected(err);
   const auto& q = *req.quote;
+  if (req.reservation.pre_open || q.pre_open) return rejected("pre-open reservation cannot call settle_return");
 
   const std::optional<ApplyBackend::Snapshot> before = backend.snapshot();
   if (!before) return rejected("backend cannot report authoritative pre-settle state");
@@ -230,18 +218,16 @@ ApplyResult settle_return(const ApplyRequest& req, const ApplyBackend& backend) 
   if (!before->device_free || !before->host_pinned_free || !before->host_pageable_free)
     return rejected("backend cannot report pre-settle budgets");
   if (req.reservation.return_bytes == 0) return rejected("no return space fenced: nothing to settle");
-  if (req.reservation.pre_open) return rejected("pre-open reservation cannot call settle_return");
 
-  const uint64_t need_dev = sat_add(sat_add(q.device_bytes, q.session.device_bytes), q.workspace_bytes);
-  const uint64_t need_pin = sat_add(q.host_pinned_bytes, q.session.host_pinned_bytes);
-  const uint64_t need_pg = sat_add(q.host_pageable_bytes, q.session.host_pageable_bytes);
-  if (q.return_bytes.has_value() && req.reservation.return_bytes < *q.return_bytes)
+  const auto need = q.required_admission(&err);
+  if (!need) return rejected(err);
+  if (q.return_bytes.has_value() && req.reservation.return_bytes < need->return_fence)
     return rejected("insufficient return reservation: below quote return_bytes");
-  if (req.reservation.device_bytes < need_dev)
+  if (req.reservation.device_bytes < need->device_admission)
     return rejected("insufficient device reservation: admitted below quote need");
-  if (req.reservation.host_pinned_bytes < need_pin)
+  if (req.reservation.host_pinned_bytes < need->pinned)
     return rejected("insufficient pinned reservation: admitted below quote need");
-  if (req.reservation.host_pageable_bytes < need_pg)
+  if (req.reservation.host_pageable_bytes < need->pageable)
     return rejected("insufficient pageable reservation: admitted below quote need");
 
   if (req.another_request_open) {

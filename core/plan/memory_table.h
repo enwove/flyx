@@ -146,6 +146,7 @@ struct MemoryNeeded {
     std::optional<uint64_t> return_bytes;  // fenced return space quote
     int max_ctx = 0;                       // layout max_ctx for pre-open math
     int committed_sessions = 0;            // committed session count for pre-open math
+    bool pre_open = false;                 // pre-open multi-session + return-fence quote
     int gpu_layers = 0;
     int gpu_experts_per_layer = 0;
     int device_positions = 0;
@@ -154,6 +155,19 @@ struct MemoryNeeded {
     PrefillOrder order = PrefillOrder::pass_by_pass;
     ColdExpertPath cold_path = ColdExpertPath::gpu_reads_ram;
     std::optional<std::string> borrow_target;
+    struct AdmissionNeed {
+      uint64_t device_admission = 0;
+      uint64_t device_total = 0;  // admission + return fence
+      uint64_t pinned = 0;
+      uint64_t pageable = 0;
+      uint64_t session_device = 0;
+      uint64_t session_pinned = 0;
+      uint64_t session_pageable = 0;
+      uint64_t quoted_context_bytes = 0;
+      uint64_t return_fence = 0;
+    };
+    std::optional<AdmissionNeed> required_admission(std::string* refuse_reason = nullptr,
+                                                    std::optional<int> override_sessions = std::nullopt) const;
     bool operator==(const CandidateQuote&) const = default;
   };
   uint64_t epoch = 0;
@@ -212,6 +226,7 @@ struct InterimQuoteRequest {
   ColdExpertPath cold_path = ColdExpertPath::gpu_reads_ram;
   int kv_full_precision_rows = 0;
   int committed_sessions = 0;
+  bool pre_open = false;
   std::optional<std::string> borrow_target;
   std::optional<std::string> current_candidate_id;
   std::optional<uint64_t> return_bytes;  // fenced return space quote for L4

@@ -483,9 +483,11 @@ int main() {
     plan::InterimQuoteRequest ra = canned_request();
     ra.layout.max_ctx = 8192;
     ra.rows_per_pass = 1024;
+    ra.return_bytes = std::nullopt;
     plan::InterimQuoteRequest rb = canned_request();
     rb.layout.max_ctx = 16384;
     rb.rows_per_pass = 1024;
+    rb.return_bytes = std::nullopt;
     std::string reason;
     auto q = table.memory_needed_many({ra, rb}, &reason);
     check(q.has_value(), "memory_needed_many quotes per-candidate sessions end-to-end");
@@ -984,6 +986,122 @@ int main() {
     check(refused.size() == 1 && refused[0].candidate_id == c512.candidate_id &&
               refused[0].reason.find("no timing evidence") != std::string::npos,
           "/R1024 wall sample never prices /R512");
+  }
+
+  {  // L3/L4 shared pre-open & return-fence feasibility rule.
+    auto make_preopen_need = [&](uint64_t free_vram, int committed_sessions, uint64_t sess_dev, uint64_t sess_pin,
+                                 uint64_t sess_pg, std::optional<uint64_t> return_bytes, bool pre_open = true) {
+      plan::MemoryNeeded need;
+      need.epoch = 1;
+      need.free_vram = free_vram;
+      need.pinned_host_budget = 1000;
+      need.pageable_host_budget = 1000;
+      need.workspace = {{1024, 0}};
+      plan::MemoryNeeded::CandidateQuote q;
+      q.candidate_id = plan::format_candidate_id(8, 4, 0, 0, 0, plan::PrefillOrder::pass_by_pass,
+                                                 plan::ColdExpertPath::gpu_reads_ram, std::nullopt, 1024);
+      q.epoch = 1;
+      q.rows_per_pass = 1024;
+      q.max_ctx = 8192;
+      q.pre_open = pre_open;
+      q.committed_sessions = committed_sessions;
+      q.session.device_bytes = sess_dev;
+      q.session.host_pinned_bytes = sess_pin;
+      q.session.host_pageable_bytes = sess_pg;
+      q.return_bytes = return_bytes;
+      q.download_bytes = 0;
+      q.upload_bytes = 0;
+      need.candidates = {q};
+      return need;
+    };
+    plan::StartupMeasurements m;
+    m.link.bytes_per_ms = 3000.0;
+    m.link.shrink.bytes_per_ms = 3000.0;
+    m.link.grow.bytes_per_ms = 3000.0;
+    plan::CandidateWorkload w;
+    w.ctx = 8192;
+    w.prompt_rows = 0;
+    w.decode_tokens = 0;
+    plan::ChosenCandidate cur;
+
+    // Exact reviewer reproduction: 4 sessions x 15 bytes + 10 return fence = 70 bytes.
+    {
+      std::vector<plan::RejectedCandidate> r50;
+      check(plan::rank_candidates(make_preopen_need(50, 4, 15, 0, 0, 10), m, w, cur, &r50).empty() &&
+                refused_with(r50, "over device budget"),
+            "pre-open 4x15 + 10 return fence refuses at 50 free_vram");
+      std::vector<plan::RejectedCandidate> r69;
+      check(plan::rank_candidates(make_preopen_need(69, 4, 15, 0, 0, 10), m, w, cur, &r69).empty() &&
+                refused_with(r69, "over device budget"),
+            "pre-open 4x15 + 10 return fence refuses at 69 free_vram (return fence charged)");
+      check(plan::rank_candidates(make_preopen_need(70, 4, 15, 0, 0, 10), m, w, cur).size() == 1,
+            "pre-open 4x15 + 10 return fence ranks at 70 free_vram");
+    }
+    // Multi-session host pinned, pageable, and OS combined HostRoom budgets.
+    {
+      plan::MemoryNeeded n_pin = make_preopen_need(1000, 4, 0, 15, 0, 10);
+      n_pin.pinned_host_budget = 50;
+      std::vector<plan::RejectedCandidate> ref_pin;
+      check(plan::rank_candidates(n_pin, m, w, cur, &ref_pin).empty() &&
+                refused_with(ref_pin, "over pinned host budget"),
+            "pre-open 4x15 pinned sessions refuses at 50 pinned room");
+
+      plan::MemoryNeeded n_pg = make_preopen_need(1000, 4, 0, 0, 15, 10);
+      n_pg.pageable_host_budget = 50;
+      std::vector<plan::RejectedCandidate> ref_pg;
+      check(plan::rank_candidates(n_pg, m, w, cur, &ref_pg).empty() &&
+                refused_with(ref_pg, "over pageable host budget"),
+            "pre-open 4x15 pageable sessions refuses at 50 pageable room");
+
+      plan::MemoryNeeded n_os = make_preopen_need(1000, 4, 0, 10, 10, 10);
+      n_os.pinned_host_budget = 100;
+      n_os.pageable_host_budget = 100;
+      n_os.total_host_budget = 70;  // 4*10 + 4*10 = 80 > 70
+      std::vector<plan::RejectedCandidate> ref_os;
+      check(plan::rank_candidates(n_os, m, w, cur, &ref_os).empty() &&
+                refused_with(ref_os, "over OS combined host budget"),
+            "pre-open 4x(10+10) host sessions refuses at 70 OS combined room");
+    }
+    // Pre-open missing return_bytes or committed_sessions < 1 refuses in L3.
+    {
+      std::vector<plan::RejectedCandidate> ref_ret;
+      check(plan::rank_candidates(make_preopen_need(1000, 4, 15, 0, 0, std::nullopt), m, w, cur, &ref_ret)
+                    .empty() &&
+                refused_with(ref_ret, "missing return_bytes"),
+            "pre-open missing return_bytes refuses in L3");
+      std::vector<plan::RejectedCandidate> ref_sess;
+      check(plan::rank_candidates(make_preopen_need(1000, 0, 15, 0, 0, 10), m, w, cur, &ref_sess).empty() &&
+                refused_with(ref_sess, "missing committed_sessions"),
+            "pre-open committed_sessions < 1 refuses in L3");
+    }
+    // Non-pre-open quote with committed_sessions=4 and return_bytes=10 also charges all sessions + return fence.
+    {
+      std::vector<plan::RejectedCandidate> ref_post;
+      check(plan::rank_candidates(make_preopen_need(69, 4, 15, 0, 0, 10, /*pre_open=*/false), m, w, cur,
+                                  &ref_post)
+                    .empty() &&
+                refused_with(ref_post, "over device budget"),
+            "non-pre-open 4x15 + 10 return fence refuses at 69 free_vram");
+      check(plan::rank_candidates(make_preopen_need(70, 4, 15, 0, 0, 10, /*pre_open=*/false), m, w, cur)
+                    .size() == 1,
+            "non-pre-open 4x15 + 10 return fence ranks at 70 free_vram");
+    }
+    // Interim builder copies pre_open and committed_sessions.
+    {
+      auto backend = canned_backend();
+      backend.memory = []() -> std::optional<flyx_memory_info> {
+        flyx_memory_info mi = canned_mem();
+        mi.free = 32ull << 30;
+        return mi;
+      };
+      plan::InterimMemoryTable table(std::move(backend));
+      plan::InterimQuoteRequest req = canned_request();
+      req.pre_open = true;
+      req.committed_sessions = 4;
+      auto q = table.memory_needed(req, nullptr);
+      check(q.has_value() && q->candidates[0].pre_open && q->candidates[0].committed_sessions == 4,
+            "interim_memory_needed copies pre_open and committed_sessions");
+    }
   }
 
   return flyx::test::finish("memory_table_test");
