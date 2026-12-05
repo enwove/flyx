@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <numeric>
 
@@ -349,6 +350,13 @@ std::optional<std::string> MemoryTable::check_entry(const MemoryEntry& e) {
   if (e.kind == MemoryEntry::Kind::mtp_tail && e.drafter_id >= 0)
     return std::string("MTP tail rows belong to the target matrix, never a drafter");
   if (e.layer_group < 0) return std::string("negative layer group");
+  if ((e.kind == MemoryEntry::Kind::moe_expert || e.kind == MemoryEntry::Kind::dense_row ||
+       e.kind == MemoryEntry::Kind::mtp_tail || e.kind == MemoryEntry::Kind::kv_cell ||
+       e.kind == MemoryEntry::Kind::drafter_cell) &&
+      e.layer < 0)
+    return std::string("layer-indexed cell must carry layer >= 0");
+  if (e.kind == MemoryEntry::Kind::moe_expert && e.expert < 0)
+    return std::string("MoE expert cell must carry expert >= 0");
   return std::nullopt;
 }
 
@@ -564,12 +572,18 @@ std::optional<MemoryNeeded> MemoryTable::Full::quote_one(const InterimQuoteReque
   };
   if (req.layout.max_ctx <= 0)
     return refuse("invalid layout max_ctx <= 0: session context must be positive");
+  if (req.gpu_layers < 0) return refuse("negative gpu_layers");
+  if (req.gpu_experts_per_layer < 0) return refuse("negative gpu_experts_per_layer");
   const int layers = target_weight_layers(entries_);
   const int max_experts = target_max_experts(entries_);
   if (req.gpu_layers > layers)
     return refuse("gpu_layers exceeds target matrix weight layers: candidate not in the populated matrix");
   if (req.gpu_experts_per_layer > max_experts)
     return refuse("gpu_experts_per_layer exceeds target matrix experts: candidate not in the populated matrix");
+  if (snapshot.link_rate_bytes_per_ms.has_value()) {
+    const double rate = *snapshot.link_rate_bytes_per_ms;
+    if (!std::isfinite(rate) || rate < 0) return refuse("invalid resource snapshot link_rate_bytes_per_ms");
+  }
   if (!backend_.estimate_load) return refuse("no estimate_load quote entry");
   auto est = backend_.estimate_load(req);
   if (!est) return refuse("no estimate_load quote for candidate: weights bytes unknown, never guessed");
@@ -588,16 +602,6 @@ std::optional<MemoryNeeded> MemoryTable::Full::quote_one(const InterimQuoteReque
   const uint64_t sess_device = seq->device;
   const uint64_t sess_pinned = std::min(seq->pinned, seq->host);
   const uint64_t sess_pageable = seq->host > sess_pinned ? seq->host - sess_pinned : 0;
-  const auto pinned_budget = snapshot.pinned_host_budget;
-  const auto pageable_budget = snapshot.pageable_host_budget;
-  if (sess_pinned > 0 && !pinned_budget)
-    return refuse("no host budget quote: pinned host room unknown, never unbounded");
-  if (sess_pageable > 0 && !pageable_budget)
-    return refuse("no pageable host budget quote: pageable room unknown, never unbounded");
-  if ((cand_pinned > 0 || sess_pinned > 0) && !pinned_budget)
-    return refuse("no host budget quote: pinned host room unknown, never unbounded");
-  if ((cand_pageable > 0 || sess_pageable > 0) && !pageable_budget)
-    return refuse("no pageable host budget quote: pageable room unknown, never unbounded");
   auto link_rate = snapshot.link_rate_bytes_per_ms;
   const std::string new_id =
       format_candidate_id(req.gpu_layers, req.gpu_experts_per_layer, seq->device_positions, seq->copies,
@@ -645,6 +649,7 @@ std::optional<MemoryNeeded> MemoryTable::Full::quote_one(const InterimQuoteReque
   }
   uint64_t extra_device = 0, extra_pinned = 0, extra_pageable = 0;
   SessionMemoryUse extra_session;
+  uint64_t drafter_link_total = 0;
   if (has_mtp) {
     if (!backend_.mtp_quote) return refuse("no MTP quote: MTP tail rows present, backend mtp_quote missing");
     auto mtp = backend_.mtp_quote(req);
@@ -672,6 +677,7 @@ std::optional<MemoryNeeded> MemoryTable::Full::quote_one(const InterimQuoteReque
         sat_add_u64(extra_session.host_pinned_bytes, dq->session.host_pinned_bytes);
     extra_session.host_pageable_bytes =
         sat_add_u64(extra_session.host_pageable_bytes, dq->session.host_pageable_bytes);
+    drafter_link_total = sat_add_u64(drafter_link_total, dq->link_bytes);
   }
   if (has_kv) {
     bool target_kv_bytes = false;
@@ -685,12 +691,15 @@ std::optional<MemoryNeeded> MemoryTable::Full::quote_one(const InterimQuoteReque
       return refuse("inconsistent KV session bill: KV cells present yet seq_size reports no session bytes");
   }
   uint64_t ple_device = 0, ple_pinned = 0, ple_pageable = 0;
+  bool ple_non_pageable = false;
+  std::optional<uint64_t> ple_traffic;
   if (has_table) {
     if (!backend_.ple_quote) return refuse("no PLE quote: table cells present, backend ple_quote missing");
     auto ple = backend_.ple_quote(req);
     if (!ple) return refuse("no PLE quote for candidate: table bytes unknown, never guessed");
     if (has_offgpu_table && !ple->traffic_bytes)
       return refuse("missing PLE traffic quote: off-GPU tables need traffic bytes");
+    ple_traffic = ple->traffic_bytes;
     if (has_disk_table) {
       if (!snapshot.disk_staging_budget)
         return refuse("missing disk staging budget: disk tables need staging room, never unbounded");
@@ -700,13 +709,7 @@ std::optional<MemoryNeeded> MemoryTable::Full::quote_one(const InterimQuoteReque
       if (staging > *snapshot.disk_staging_budget)
         return refuse("disk staging over budget: PLE disk staging exceeds staging room");
     }
-    if (ple->non_pageable_host) {
-      std::string why;
-      const uint64_t ple_host = sat_add_u64(ple->host_pinned_bytes, ple->host_pageable_bytes);
-      if (!ple_fits(ple_host, false, snapshot.pinned_host_budget, snapshot.pageable_host_budget,
-                    snapshot.total_host_budget, &why))
-        return refuse(why);
-    }
+    ple_non_pageable = ple->non_pageable_host;
     ple_device = sat_add_u64(ple->device_bytes, ple->disk_staging_device_bytes);
     ple_pinned = sat_add_u64(ple->host_pinned_bytes, ple->disk_staging_pinned_bytes);
     ple_pageable = sat_add_u64(ple->host_pageable_bytes, ple->disk_staging_pageable_bytes);
@@ -747,15 +750,52 @@ std::optional<MemoryNeeded> MemoryTable::Full::quote_one(const InterimQuoteReque
   qc.cold_path = req.cold_path;
   qc.borrow_target = req.borrow_target;
   out.candidates = {qc};
-  // Total host need (weights + session + PLE + staging) against the OS combined ceiling.
+  // Full host totals AFTER folding every target, MTP, drafter, PLE, and disk
+  // staging byte (capacity and session). Missing pinned/pageable rooms refuse
+  // where the folded need is nonzero; non-pageable PLE and combined OS room
+  // are checked with the multi-session multiplier.
+  const uint64_t sessions = req.committed_sessions > 0 ? uint64_t(req.committed_sessions) : 1ull;
+  auto sat_mul_u64 = [](uint64_t a, uint64_t b) {
+    if (a == 0 || b == 0) return uint64_t{0};
+    return a > UINT64_MAX / b ? UINT64_MAX : a * b;
+  };
+  const uint64_t sess_pinned_total = sat_mul_u64(qc.session.host_pinned_bytes, sessions);
+  const uint64_t sess_pageable_total = sat_mul_u64(qc.session.host_pageable_bytes, sessions);
+  if ((qc.host_pinned_bytes > 0 || qc.session.host_pinned_bytes > 0) && !snapshot.pinned_host_budget)
+    return refuse("no host budget quote: pinned host room unknown, never unbounded");
+  if ((qc.host_pageable_bytes > 0 || qc.session.host_pageable_bytes > 0) && !snapshot.pageable_host_budget)
+    return refuse("no pageable host budget quote: pageable room unknown, never unbounded");
+  if (ple_non_pageable) {
+    const uint64_t ple_host = sat_add_u64(ple_pinned, ple_pageable);
+    if (ple_host > 0) {
+      if (!snapshot.pinned_host_budget)
+        return refuse("no host budget quote: pinned host room unknown, never unbounded");
+      if (!snapshot.pageable_host_budget)
+        return refuse("no pageable host budget quote: pageable room unknown, never unbounded");
+    }
+    const uint64_t non_ple_pageable = sat_add_u64(cand_pageable, extra_pageable);
+    const uint64_t total_pinned_need = sat_add_u64(
+        sat_add_u64(qc.host_pinned_bytes, sess_pinned_total), ple_pageable);
+    if (snapshot.pinned_host_budget && *snapshot.pinned_host_budget != UINT64_MAX &&
+        total_pinned_need > *snapshot.pinned_host_budget)
+      return refuse("PLE table over pinned host budget: non-pageable table bounded by pinned ceiling");
+    const uint64_t total_pageable_need =
+        sat_add_u64(ple_host, sat_add_u64(non_ple_pageable, sess_pageable_total));
+    if (snapshot.pageable_host_budget && *snapshot.pageable_host_budget != UINT64_MAX &&
+        total_pageable_need > *snapshot.pageable_host_budget)
+      return refuse("PLE table over pageable host budget: non-pageable table bounded by pageable ceiling");
+  }
   if (snapshot.total_host_budget && *snapshot.total_host_budget != UINT64_MAX) {
-    const uint64_t total_need =
-        sat_add_u64(qc.host_pinned_bytes,
-                    sat_add_u64(qc.host_pageable_bytes,
-                                sat_add_u64(qc.session.host_pinned_bytes, qc.session.host_pageable_bytes)));
+    const uint64_t total_pinned_need = sat_add_u64(qc.host_pinned_bytes, sess_pinned_total);
+    const uint64_t total_pageable_need = sat_add_u64(qc.host_pageable_bytes, sess_pageable_total);
+    const uint64_t total_need = sat_add_u64(total_pinned_need, total_pageable_need);
     if (total_need > *snapshot.total_host_budget)
       return refuse("over OS combined host budget: weights, session, PLE and staging exceed total room");
   }
+  const bool ple_traffic_active = ple_traffic.has_value() && *ple_traffic > 0;
+  if ((drafter_link_total > 0 || ple_traffic_active) &&
+      (!snapshot.link_rate_bytes_per_ms || !(*snapshot.link_rate_bytes_per_ms > 0)))
+    return refuse("no measured link rate: off-GPU PLE or drafter transfer unknown");
   return out;
 }
 
@@ -779,6 +819,12 @@ std::optional<MemoryNeeded> MemoryTable::Full::memory_needed(const InterimQuoteR
   std::string reason;
   auto quoted = quote_one(req, *snapshot_before, demoted_, &reason);
   if (!quoted) {
+    auto snapshot_after = backend_.resource_snapshot();
+    if (!snapshot_after || *snapshot_after != *snapshot_before) {
+      advance_epoch();
+      last_snapshot_ = snapshot_after;
+      return refuse("resource snapshot changed during quote: epoch advanced, re-quote required");
+    }
     if (refuse_reason) *refuse_reason = reason;
     return std::nullopt;
   }
@@ -791,8 +837,9 @@ std::optional<MemoryNeeded> MemoryTable::Full::memory_needed(const InterimQuoteR
   return quoted;
 }
 
-std::optional<MemoryNeeded> MemoryTable::Full::memory_needed_many(const std::vector<InterimQuoteRequest>& reqs,
-                                                                  std::string* refuse_reason) const {
+std::optional<MemoryNeeded> MemoryTable::Full::quote_batch(const std::vector<InterimQuoteRequest>& reqs,
+                                                           const std::vector<int>& demoted,
+                                                           std::string* refuse_reason) const {
   auto refuse = [&](const std::string& reason) -> std::optional<MemoryNeeded> {
     if (refuse_reason) *refuse_reason = reason;
     return std::nullopt;
@@ -820,7 +867,7 @@ std::optional<MemoryNeeded> MemoryTable::Full::memory_needed_many(const std::vec
   bool any = false;
   for (const auto& req : reqs) {
     std::string reason;
-    auto one = quote_one(req, *snapshot_before, demoted_, &reason);
+    auto one = quote_one(req, *snapshot_before, demoted, &reason);
     if (!one) {
       last_reason = reason;
       continue;
@@ -829,17 +876,40 @@ std::optional<MemoryNeeded> MemoryTable::Full::memory_needed_many(const std::vec
       merged = std::move(*one);
       any = true;
     } else {
+      bool conflict = false;
+      for (const auto& w : one->workspace) {
+        for (const auto& v : merged.workspace) {
+          if (v.rows_per_pass == w.rows_per_pass && v.bytes != w.bytes) {
+            conflict = true;
+            break;
+          }
+        }
+        if (conflict) break;
+      }
+      if (conflict) {
+        last_reason = "conflicting workspace bytes for same rows_per_pass in batch";
+        continue;
+      }
       merged.candidates.push_back(one->candidates.front());
       for (const auto& w : one->workspace) {
-        const bool known = std::any_of(merged.workspace.begin(), merged.workspace.end(),
-                                       [&](const MemoryNeeded::Workspace& v) {
-                                         return v.rows_per_pass == w.rows_per_pass;
-                                       });
+        bool known = false;
+        for (const auto& v : merged.workspace) {
+          if (v.rows_per_pass == w.rows_per_pass) {
+            known = true;
+            break;
+          }
+        }
         if (!known) merged.workspace.push_back(w);
       }
     }
   }
   if (!any) {
+    auto snapshot_after = backend_.resource_snapshot();
+    if (!snapshot_after || *snapshot_after != *snapshot_before) {
+      advance_epoch();
+      last_snapshot_ = snapshot_after;
+      return refuse("resource snapshot changed during quote: epoch advanced, re-quote required");
+    }
     if (refuse_reason) *refuse_reason = last_reason.empty() ? "no quotable candidate" : last_reason;
     return std::nullopt;
   }
@@ -850,6 +920,11 @@ std::optional<MemoryNeeded> MemoryTable::Full::memory_needed_many(const std::vec
     return refuse("resource snapshot changed mid-batch: epoch advanced, re-quote required");
   }
   return merged;
+}
+
+std::optional<MemoryNeeded> MemoryTable::Full::memory_needed_many(const std::vector<InterimQuoteRequest>& reqs,
+                                                                  std::string* refuse_reason) const {
+  return quote_batch(reqs, demoted_, refuse_reason);
 }
 
 std::optional<MemoryNeeded> MemoryTable::Full::enumerate(const EnumerateOptions& opts,
@@ -870,90 +945,39 @@ std::optional<MemoryNeeded> MemoryTable::Full::enumerate(const EnumerateOptions&
   const std::vector<InterimQuoteRequest> generated = enumerate_requests(opts, base_layout);
   if (generated.empty())
     return refuse("no legal candidates to enumerate: empty options or no lcm(base, align) width in range");
-  auto placement_key = [](const InterimQuoteRequest& r) {
-    std::string key = "L" + std::to_string(r.gpu_layers) + "/E" + std::to_string(r.gpu_experts_per_layer) +
-                      "/R" + std::to_string(r.rows_per_pass) + "/O" +
-                      (r.order == PrefillOrder::layer_by_layer ? "layer" : "pass") + "/P" +
-                      (r.cold_path == ColdExpertPath::gpu_reads_ram
-                           ? "mapped"
-                           : r.cold_path == ColdExpertPath::gpu_and_cpu ? "hybrid" : "cpu") +
-                      "/S" + std::to_string(r.kv_full_precision_rows) + "/B" + (r.borrow_target ? *r.borrow_target : "");
-    return key;
+  auto same_placement = [](const InterimQuoteRequest& a, const InterimQuoteRequest& b) {
+    return a.gpu_layers == b.gpu_layers && a.gpu_experts_per_layer == b.gpu_experts_per_layer &&
+           a.rows_per_pass == b.rows_per_pass && a.order == b.order && a.cold_path == b.cold_path &&
+           a.kv_full_precision_rows == b.kv_full_precision_rows && a.borrow_target == b.borrow_target;
   };
   std::vector<InterimQuoteRequest> filtered;
   for (const auto& req : generated) {
     bool known = false;
+    const InterimQuoteRequest* match = nullptr;
     for (const auto& s : *supported) {
-      if (placement_key(req) == placement_key(s)) {
+      if (same_placement(req, s)) {
         known = true;
+        match = &s;
         break;
       }
     }
     if (!known) continue;
-    InterimQuoteRequest with_demoted = req;
-    with_demoted.committed_sessions = opts.committed_sessions;
-    with_demoted.pre_open = opts.pre_open;
-    with_demoted.return_bytes = opts.return_bytes;
-    with_demoted.borrow_target = opts.borrow_target;
-    filtered.push_back(with_demoted);
+    InterimQuoteRequest with_opts = req;
+    with_opts.committed_sessions = opts.committed_sessions;
+    with_opts.pre_open = opts.pre_open;
+    with_opts.return_bytes = opts.return_bytes;
+    with_opts.borrow_target = opts.borrow_target;
+    if (match && match->current_candidate_id) with_opts.current_candidate_id = match->current_candidate_id;
+    filtered.push_back(with_opts);
   }
   if (filtered.empty())
     return refuse("no supported candidates quote: enumerated placements unsupported by the backend");
-  // Use the enumerate demoted list for this batch.
-  std::vector<InterimQuoteRequest> quoted_reqs;
-  // Temporarily quote with opts demoted list by swapping member (const method: use local helper).
-  // quote_one takes demoted explicitly, but memory_needed_many uses member demoted_.
-  // For enumerate, filter via quote_one directly to respect opts.demoted_drafters.
-  if (!backend_.resource_snapshot)
-    return refuse("no resource snapshot quote: machine room unknown, never unbounded");
-  auto snapshot_before = backend_.resource_snapshot();
-  if (!snapshot_before) return refuse("no resource snapshot quote: machine room unknown, never unbounded");
-  if (last_snapshot_ && *last_snapshot_ != *snapshot_before) {
-    advance_epoch();
-    last_snapshot_ = snapshot_before;
+  std::vector<int> merged_demoted = demoted_;
+  for (int id : opts.demoted_drafters) {
+    if (std::find(merged_demoted.begin(), merged_demoted.end(), id) == merged_demoted.end())
+      merged_demoted.push_back(id);
   }
-  if (!last_snapshot_) last_snapshot_ = snapshot_before;
-  MemoryNeeded merged;
-  merged.epoch = epoch_;
-  merged.shape = shape_;
-  merged.free_vram = snapshot_before->free_vram;
-  merged.pinned_host_budget = snapshot_before->pinned_host_budget;
-  merged.pageable_host_budget = snapshot_before->pageable_host_budget;
-  merged.total_host_budget = snapshot_before->total_host_budget;
-  std::string last_reason;
-  bool any = false;
-  for (const auto& req : filtered) {
-    std::string reason;
-    auto one = quote_one(req, *snapshot_before, opts.demoted_drafters, &reason);
-    if (!one) {
-      last_reason = reason;
-      continue;
-    }
-    if (!any) {
-      merged = std::move(*one);
-      any = true;
-    } else {
-      merged.candidates.push_back(one->candidates.front());
-      for (const auto& w : one->workspace) {
-        const bool known_w = std::any_of(merged.workspace.begin(), merged.workspace.end(),
-                                         [&](const MemoryNeeded::Workspace& v) {
-                                           return v.rows_per_pass == w.rows_per_pass;
-                                         });
-        if (!known_w) merged.workspace.push_back(w);
-      }
-    }
-  }
-  if (!any) {
-    if (refuse_reason) *refuse_reason = last_reason.empty() ? "no quotable candidate" : last_reason;
-    return std::nullopt;
-  }
-  auto snapshot_after = backend_.resource_snapshot();
-  if (!snapshot_after || *snapshot_after != *snapshot_before) {
-    advance_epoch();
-    last_snapshot_ = snapshot_after;
-    return refuse("resource snapshot changed mid-batch: epoch advanced, re-quote required");
-  }
-  return merged;
+  return quote_batch(filtered, merged_demoted, refuse_reason);
 }
 
 std::optional<MemoryNeeded> MemoryTable::Full::enumerate(const flyx_seq_layout& base_layout,

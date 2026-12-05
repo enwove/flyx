@@ -475,6 +475,8 @@ class MemoryTable::Full : public MemoryTable {
  private:
   std::optional<MemoryNeeded> quote_one(const InterimQuoteRequest& req, const ResourceSnapshot& snapshot,
                                         const std::vector<int>& demoted, std::string* refuse_reason) const;
+  std::optional<MemoryNeeded> quote_batch(const std::vector<InterimQuoteRequest>& reqs,
+                                          const std::vector<int>& demoted, std::string* refuse_reason) const;
   Backend backend_;
   std::vector<MemoryEntry> entries_;
   MemorySizeCalculator shape_;

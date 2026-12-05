@@ -1325,6 +1325,12 @@ int main() {
       };
       plan::MemoryTable::Full full(std::move(be));
       full.set_entries(eight_layers());
+      plan::MemorySizeCalculator shape;
+      shape.moe_visits = 4;
+      shape.topk = 2;
+      shape.experts = 8;
+      shape.expert_bytes = 1e6;
+      full.set_shape(shape);
       flyx_seq_layout base_layout{8192, 2048, FLYX_KV_AUTO, 2, 0, 0};
       plan::MemoryTable::EnumerateOptions opts;
       opts.gpu_layers = {8};
@@ -1349,22 +1355,45 @@ int main() {
         m.link.shrink.bytes_per_ms = 3000.0;
         m.link.grow.bytes_per_ms = 3000.0;
         for (const auto& c : need->candidates) {
-          plan::StartupMeasurements::Quote wq;
-          wq.rows = c.rows_per_pass;
-          wq.ms = 10.0;
-          wq.kind = plan::StartupMeasurements::Kind::wall_end_to_end;
-          wq.scope = m.scope;
-          wq.candidate_id = c.candidate_id;
-          wq.pass_pos = 0;
-          m.quotes.push_back(wq);
+          if (c.rows_per_pass == 256) {
+            for (int pos : {0, 256}) {
+              plan::StartupMeasurements::Quote wq;
+              wq.rows = 256;
+              wq.ms = 10.0;
+              wq.kind = plan::StartupMeasurements::Kind::wall_end_to_end;
+              wq.scope = m.scope;
+              wq.candidate_id = c.candidate_id;
+              wq.pass_pos = pos;
+              m.quotes.push_back(wq);
+            }
+          } else {
+            plan::StartupMeasurements::Quote wq;
+            wq.rows = 512;
+            wq.ms = 15.0;
+            wq.kind = plan::StartupMeasurements::Kind::wall_end_to_end;
+            wq.scope = m.scope;
+            wq.candidate_id = c.candidate_id;
+            wq.pass_pos = 0;
+            m.quotes.push_back(wq);
+          }
         }
         plan::CandidateWorkload w;
         w.ctx = 8192;
-        w.prompt_rows = 0;
-        w.decode_tokens = 0;
+        w.prompt_rows = 512;
+        w.decode_tokens = 64;
+        w.plain_decode = true;
         plan::ChosenCandidate cur;
         auto ranked = plan::rank_candidates(*need, m, w, cur, nullptr, nullptr);
-        check(!ranked.empty(), "real batch ranks cleanly by whole_ms");
+        check(ranked.size() == 16, "all 16 enumerate and rank");
+        if (ranked.size() == 16) {
+          for (const auto& p : ranked) {
+            check(p.whole_ms.has_value() && *p.whole_ms > 0, "every ranked candidate has non-zero whole_ms");
+            check(p.candidate_id.find("/S64/") != std::string::npos, "ranked id carries /S64/");
+            check(p.quote_epoch == need->epoch, "ranked quote epoch matches the snapshot");
+          }
+          check(ranked.front().rows_per_pass == 512, "wider pass wins overall (15 vs 20)");
+          check(*ranked.front().whole_ms < *ranked.back().whole_ms, "front is strictly the cheapest");
+        }
       }
     }
   }
@@ -1815,6 +1844,377 @@ int main() {
       auto q50 = full.memory_needed_many({ra, rb}, &r1);
       check(q50.has_value() && q50->free_vram == 50, "re-quote succeeds coherently with 50 free");
       if (q50) check(q50->epoch == after_refuse, "re-quote carries the new epoch");
+    }
+  }
+
+  {  // Polish: host budgets checked after folding, link rates, bounds, batch hygiene.
+    auto weight_only = []() {
+      plan::MemoryEntry e;
+      e.layer = 0;
+      e.expert = 0;
+      e.kind = plan::MemoryEntry::Kind::moe_expert;
+      return std::vector<plan::MemoryEntry>{e};
+    };
+    auto base_be = []() {
+      plan::MemoryTable::Full::Backend be;
+      be.resource_snapshot = []() -> std::optional<plan::MemoryTable::Full::ResourceSnapshot> {
+        plan::MemoryTable::Full::ResourceSnapshot s;
+        s.free_vram = 32ull << 30;
+        s.pinned_host_budget = 16ull << 30;
+        s.pageable_host_budget = 16ull << 30;
+        s.total_host_budget = 48ull << 30;
+        s.link_rate_bytes_per_ms = 3000.0;
+        return s;
+      };
+      be.estimate_load = [](const plan::InterimQuoteRequest&) -> std::optional<flyx_load_estimate> {
+        flyx_load_estimate e = canned_estimate();
+        e.weights_bytes = 1ull << 20;
+        e.offload_pinned_bytes = 0;
+        e.offload_pageable_bytes = 0;
+        return e;
+      };
+      be.seq_size = [](const plan::InterimQuoteRequest&) -> std::optional<flyx_seq_size> {
+        flyx_seq_size s = canned_seq();
+        s.device = 0;
+        s.host = 0;
+        s.pinned = 0;
+        s.device_positions = 0;
+        s.copies = 0;
+        s.strata_from = 0;
+        s.qsa_round_bytes = 0;
+        s.qsa_prompt_bytes = 0;
+        return s;
+      };
+      be.workspace_quote = [](const plan::InterimQuoteRequest&) -> std::optional<uint64_t> { return 0; };
+      return be;
+    };
+    auto single_req = []() {
+      auto r = canned_request();
+      r.gpu_layers = 1;
+      r.gpu_experts_per_layer = 1;
+      r.rows_per_pass = 1024;
+      r.kv_full_precision_rows = 0;
+      r.layout.strata_from = 0;
+      r.layout.max_ctx = 8192;
+      return r;
+    };
+    // Missing pinned budget when ONLY MTP carries pinned host bytes.
+    {
+      plan::MemoryEntry mtp;
+      mtp.layer = 1;
+      mtp.kind = plan::MemoryEntry::Kind::mtp_tail;
+      auto be = base_be();
+      be.resource_snapshot = []() -> std::optional<plan::MemoryTable::Full::ResourceSnapshot> {
+        plan::MemoryTable::Full::ResourceSnapshot s;
+        s.free_vram = 32ull << 30;
+        s.pinned_host_budget = std::nullopt;
+        s.pageable_host_budget = 16ull << 30;
+        s.link_rate_bytes_per_ms = 3000.0;
+        return s;
+      };
+      be.mtp_quote = [](const plan::InterimQuoteRequest&) -> std::optional<plan::MemoryTable::Full::MtpQuote> {
+        plan::MemoryTable::Full::MtpQuote q;
+        q.host_pinned_bytes = 1ull << 20;
+        return q;
+      };
+      plan::MemoryTable::Full full(std::move(be));
+      full.set_entries([&]() {
+        auto v = weight_only();
+        v.push_back(mtp);
+        return v;
+      }());
+      std::string reason;
+      check(!full.memory_needed(single_req(), &reason), "MTP-only pinned need with missing pinned budget refuses");
+    }
+    // Missing pageable budget when ONLY PLE carries pageable host bytes.
+    {
+      plan::MemoryEntry table;
+      table.layer = -1;
+      table.table = 1;
+      table.kind = plan::MemoryEntry::Kind::table_cell;
+      table.location = plan::MemoryLocation::pageable_ram;
+      auto be = base_be();
+      be.resource_snapshot = []() -> std::optional<plan::MemoryTable::Full::ResourceSnapshot> {
+        plan::MemoryTable::Full::ResourceSnapshot s;
+        s.free_vram = 32ull << 30;
+        s.pinned_host_budget = 16ull << 30;
+        s.pageable_host_budget = std::nullopt;
+        s.link_rate_bytes_per_ms = 3000.0;
+        return s;
+      };
+      be.ple_quote = [](const plan::InterimQuoteRequest&) -> std::optional<plan::MemoryTable::Full::PleQuote> {
+        plan::MemoryTable::Full::PleQuote q;
+        q.host_pageable_bytes = 1ull << 20;
+        q.traffic_bytes = 1ull;
+        return q;
+      };
+      plan::MemoryTable::Full full(std::move(be));
+      full.set_entries([&]() {
+        auto v = weight_only();
+        v.push_back(table);
+        return v;
+      }());
+      std::string reason;
+      check(!full.memory_needed(single_req(), &reason), "PLE-only pageable need with missing pageable budget refuses");
+    }
+    // Non-pageable 2MB plus other 3MB pageable vs 4MB pageable ceiling refuses.
+    {
+      auto be = base_be();
+      be.ple_quote = [](const plan::InterimQuoteRequest&) -> std::optional<plan::MemoryTable::Full::PleQuote> {
+        plan::MemoryTable::Full::PleQuote q;
+        q.host_pinned_bytes = 2ull << 20;
+        q.non_pageable_host = true;
+        q.traffic_bytes = 1ull;
+        return q;
+      };
+      be.estimate_load = [](const plan::InterimQuoteRequest&) -> std::optional<flyx_load_estimate> {
+        flyx_load_estimate e = canned_estimate();
+        e.weights_bytes = 1ull << 20;
+        e.offload_pinned_bytes = 0;
+        e.offload_pageable_bytes = 3ull << 20;
+        return e;
+      };
+      be.resource_snapshot = []() -> std::optional<plan::MemoryTable::Full::ResourceSnapshot> {
+        plan::MemoryTable::Full::ResourceSnapshot s;
+        s.free_vram = 32ull << 30;
+        s.pinned_host_budget = 16ull << 30;
+        s.pageable_host_budget = 4ull << 20;
+        s.total_host_budget = 48ull << 30;
+        s.link_rate_bytes_per_ms = 3000.0;
+        return s;
+      };
+      plan::MemoryEntry table;
+      table.layer = -1;
+      table.table = 2;
+      table.kind = plan::MemoryEntry::Kind::table_cell;
+      table.location = plan::MemoryLocation::pinned_ram;
+      plan::MemoryTable::Full full(std::move(be));
+      full.set_entries([&]() {
+        auto v = weight_only();
+        v.push_back(table);
+        return v;
+      }());
+      std::string reason;
+      check(!full.memory_needed(single_req(), &reason), "non-pageable 2MB plus 3MB over 4MB pageable refuses");
+    }
+    // Multi-session combined host exceeding total_host_budget refuses.
+    {
+      auto be = base_be();
+      be.resource_snapshot = []() -> std::optional<plan::MemoryTable::Full::ResourceSnapshot> {
+        plan::MemoryTable::Full::ResourceSnapshot s;
+        s.free_vram = 32ull << 30;
+        s.pinned_host_budget = 100ull << 20;
+        s.pageable_host_budget = 100ull << 20;
+        s.total_host_budget = 10ull << 20;
+        s.link_rate_bytes_per_ms = 3000.0;
+        return s;
+      };
+      be.seq_size = [](const plan::InterimQuoteRequest&) -> std::optional<flyx_seq_size> {
+        flyx_seq_size s = canned_seq();
+        s.device = 0;
+        s.host = 4ull << 20;
+        s.pinned = 0;
+        s.device_positions = 0;
+        s.copies = 0;
+        s.strata_from = 0;
+        s.qsa_round_bytes = 0;
+        s.qsa_prompt_bytes = 0;
+        return s;
+      };
+      plan::MemoryTable::Full full(std::move(be));
+      full.set_entries(weight_only());
+      auto req = single_req();
+      req.committed_sessions = 4;
+      std::string reason;
+      check(!full.memory_needed(req, &reason), "4 sessions over combined OS room refuses");
+    }
+    // Off-GPU PLE traffic and drafter link need a measured link rate.
+    {
+      plan::MemoryEntry table;
+      table.layer = -1;
+      table.table = 5;
+      table.kind = plan::MemoryEntry::Kind::table_cell;
+      table.location = plan::MemoryLocation::pinned_ram;
+      auto be = base_be();
+      be.resource_snapshot = []() -> std::optional<plan::MemoryTable::Full::ResourceSnapshot> {
+        plan::MemoryTable::Full::ResourceSnapshot s;
+        s.free_vram = 32ull << 30;
+        s.pinned_host_budget = 16ull << 30;
+        s.pageable_host_budget = 16ull << 30;
+        s.link_rate_bytes_per_ms = std::nullopt;
+        return s;
+      };
+      be.ple_quote = [](const plan::InterimQuoteRequest&) -> std::optional<plan::MemoryTable::Full::PleQuote> {
+        plan::MemoryTable::Full::PleQuote q;
+        q.traffic_bytes = 1ull << 20;
+        return q;
+      };
+      plan::MemoryTable::Full full(std::move(be));
+      full.set_entries([&]() {
+        auto v = weight_only();
+        v.push_back(table);
+        return v;
+      }());
+      std::string reason;
+      check(!full.memory_needed(single_req(), &reason), "off-GPU PLE traffic without link rate refuses");
+      check(reason.find("link rate") != std::string::npos, "link refusal names the rate");
+    }
+    {
+      plan::MemoryEntry target;
+      target.layer = 0;
+      target.expert = 0;
+      target.kind = plan::MemoryEntry::Kind::moe_expert;
+      plan::MemoryEntry drafter;
+      drafter.layer = 0;
+      drafter.expert = 0;
+      drafter.kind = plan::MemoryEntry::Kind::drafter_cell;
+      drafter.drafter_id = 0;
+      drafter.demotable = true;
+      auto be = base_be();
+      be.resource_snapshot = []() -> std::optional<plan::MemoryTable::Full::ResourceSnapshot> {
+        plan::MemoryTable::Full::ResourceSnapshot s;
+        s.free_vram = 32ull << 30;
+        s.pinned_host_budget = 16ull << 30;
+        s.pageable_host_budget = 16ull << 30;
+        s.link_rate_bytes_per_ms = std::nullopt;
+        return s;
+      };
+      be.drafter_quote = [](int, const plan::InterimQuoteRequest&) -> std::optional<plan::MemoryTable::Full::DrafterQuote> {
+        plan::MemoryTable::Full::DrafterQuote q;
+        q.link_bytes = 1ull << 20;
+        return q;
+      };
+      plan::MemoryTable::Full full(std::move(be));
+      full.set_entries({target, drafter});
+      std::string reason;
+      check(!full.memory_needed(single_req(), &reason), "drafter link without link rate refuses");
+    }
+    {
+      auto be = base_be();
+      be.resource_snapshot = []() -> std::optional<plan::MemoryTable::Full::ResourceSnapshot> {
+        plan::MemoryTable::Full::ResourceSnapshot s;
+        s.free_vram = 32ull << 30;
+        s.pinned_host_budget = 16ull << 30;
+        s.pageable_host_budget = 16ull << 30;
+        s.link_rate_bytes_per_ms = -1.0;
+        return s;
+      };
+      plan::MemoryTable::Full full(std::move(be));
+      full.set_entries(weight_only());
+      std::string reason;
+      check(!full.memory_needed(single_req(), &reason), "negative link rate refuses");
+      check(reason.find("link_rate") != std::string::npos, "snapshot link refusal names the rate");
+    }
+    // Negative bounds and layer-indexed validation.
+    {
+      auto be = base_be();
+      plan::MemoryTable::Full full(std::move(be));
+      full.set_entries(weight_only());
+      auto bad_layers = single_req();
+      bad_layers.gpu_layers = -1;
+      std::string r1;
+      check(!full.memory_needed(bad_layers, &r1), "negative gpu_layers refuses");
+      auto bad_experts = single_req();
+      bad_experts.gpu_experts_per_layer = -1;
+      std::string r2;
+      check(!full.memory_needed(bad_experts, &r2), "negative gpu_experts refuses");
+      plan::MemoryEntry bad_layer;
+      bad_layer.layer = -1;
+      bad_layer.expert = 0;
+      bad_layer.kind = plan::MemoryEntry::Kind::moe_expert;
+      check(!bad_layer.valid(), "moe with layer -1 is invalid");
+      plan::MemoryEntry bad_expert;
+      bad_expert.layer = 0;
+      bad_expert.expert = -1;
+      bad_expert.kind = plan::MemoryEntry::Kind::moe_expert;
+      check(!bad_expert.valid(), "moe with expert -1 is invalid");
+    }
+    // 2-arg enumerate, demoted respect, workspace conflict hygiene.
+    {
+      auto be = base_be();
+      be.supported_candidates = [](const flyx_seq_layout& layout) -> std::optional<std::vector<plan::InterimQuoteRequest>> {
+        plan::InterimQuoteRequest r;
+        r.layout = layout;
+        r.gpu_layers = 1;
+        r.gpu_experts_per_layer = 1;
+        r.rows_per_pass = 1024;
+        r.kv_full_precision_rows = 0;
+        return std::vector<plan::InterimQuoteRequest>{r};
+      };
+      plan::MemoryTable::Full full(std::move(be));
+      full.set_entries(weight_only());
+      flyx_seq_layout layout{8192, 0, FLYX_KV_AUTO, 2, 0, 0};
+      std::string reason;
+      auto q = full.enumerate(layout, &reason);
+      check(q.has_value() && q->candidates.size() == 1, "2-arg enumerate quotes backend-supported candidates");
+      // Demoted list from set_demoted_drafters is respected alongside opts.
+      plan::MemoryEntry target;
+      target.layer = 0;
+      target.expert = 0;
+      target.kind = plan::MemoryEntry::Kind::moe_expert;
+      plan::MemoryEntry drafter;
+      drafter.layer = 0;
+      drafter.expert = 0;
+      drafter.kind = plan::MemoryEntry::Kind::drafter_cell;
+      drafter.drafter_id = 7;
+      drafter.demotable = true;
+      auto be2 = base_be();
+      int drafter_calls = 0;
+      be2.drafter_quote = [&drafter_calls](int, const plan::InterimQuoteRequest&) -> std::optional<plan::MemoryTable::Full::DrafterQuote> {
+        ++drafter_calls;
+        plan::MemoryTable::Full::DrafterQuote qq;
+        return qq;
+      };
+      be2.supported_candidates = [](const flyx_seq_layout& layout) -> std::optional<std::vector<plan::InterimQuoteRequest>> {
+        plan::InterimQuoteRequest r;
+        r.layout = layout;
+        r.gpu_layers = 1;
+        r.gpu_experts_per_layer = 1;
+        r.rows_per_pass = 1024;
+        r.kv_full_precision_rows = 0;
+        return std::vector<plan::InterimQuoteRequest>{r};
+      };
+      plan::MemoryTable::Full with_demoted(std::move(be2));
+      with_demoted.set_entries({target, drafter});
+      with_demoted.set_demoted_drafters({7});
+      plan::MemoryTable::EnumerateOptions opts;
+      opts.gpu_layers = {1};
+      opts.gpu_experts = {1};
+      opts.base_rows = 1024;
+      opts.align_rows = 16;
+      opts.max_rows = 1024;
+      opts.kv_rows = {0};
+      std::string r2;
+      auto q2 = with_demoted.enumerate(opts, layout, &r2);
+      check(q2.has_value() && drafter_calls == 0, "member demoted list skips the drafter quote");
+    }
+    {
+      // Conflicting workspace bytes for the same rows do not emit a corrupt MemoryNeeded.
+      auto be = base_be();
+      int calls = 0;
+      be.workspace_quote = [&calls](const plan::InterimQuoteRequest&) -> std::optional<uint64_t> {
+        ++calls;
+        return (calls == 1) ? 100ull : 200ull;
+      };
+      plan::MemoryTable::Full full(std::move(be));
+      full.set_entries(weight_only());
+      auto ra = single_req();
+      ra.gpu_experts_per_layer = 1;
+      auto rb = single_req();
+      rb.gpu_experts_per_layer = 1;
+      // Force same rows with different bytes by varying nothing but call order:
+      // first candidate quotes 100, second quotes 200 for rows 1024.
+      std::string reason;
+      auto q = full.memory_needed_many({ra, rb}, &reason);
+      // Both quote the same rows with conflicting bytes; the second is skipped,
+      // the batch stays consistent (single candidate, no corrupt workspace table).
+      if (q) {
+        check(q->candidates.size() == 1, "workspace conflict skips the conflicting candidate");
+        check(q->workspace.size() == 1 && q->workspace[0].bytes == 100ull, "kept workspace stays coherent");
+      } else {
+        check(reason.find("conflicting workspace") != std::string::npos,
+              "conflict refuses with an explicit reason when nothing remains");
+      }
     }
   }
 
