@@ -3775,6 +3775,8 @@ int main(int argc, char** argv) {
     g_bench_opts.pdl = gemm_tuning_pdl(g_bench_opts.tuning);
     if (const char* e = std::getenv("FLYX_BENCH_PDL")) g_bench_opts.pdl = std::string(e) == "1";
     gemm_tuning_loop_gate(g_bench_opts.tuning, arch_cc, &g_bench_opts.loop_gate_two, &g_bench_opts.loop_gate_four);
+    int far_pairs = 0;  // (a prompt pass's count)
+    gemm_tuning_attn_far(g_bench_opts.tuning, arch_cc, &g_bench_opts.attn_round_far, &far_pairs);
   }
   if (what == "h2d") {
     bench_h2d();

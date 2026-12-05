@@ -77,6 +77,13 @@ blocks_round_wide = 32
 # global layer 0 to 12%, with either cache.  A table's own values as well.
 rel_round_wide_waves = 3
 rel_round_wide_least = 5
+# A round's relative-position attention on a layer without a sliding window (Inkling-2-Mini's head shape, a cache of
+# a slot a position): a row takes its key tiles of 32 keys that lie wholly beyond the bias extent on binary16 tensor
+# cores where they number 128 or more (kernels/inkling2.cu: k_rel_round_far; option attn_round_far).  The one key
+# of a table that changes output bits: such a row has other bits than the float32 kernel gives it.  So it is this
+# GPU's alone, as the RTX PRO 6000 Blackwell Server Edition's is that GPU's: no table inherits it, and an sm_120
+# GPU that runs this table as its architecture's takes none and keeps the float32 kernel alone.
+attn_round_far = 128
 
 # Inkling-2-Mini's relative-position attention in prompt passes (24 query heads over 8 KV heads, head dim 128): a head
 # a block.  `cuda_bench tune rel_flash`, 2026-12-03, RTX 5090 32 GB, driver 595.112.07, a sliding-window pass of 4096

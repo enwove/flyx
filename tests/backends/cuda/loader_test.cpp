@@ -7392,6 +7392,90 @@ void tuning_resolved() {
   k.tuning_arch = 120;
   require(own_table(k) == -1, "own_table: none where the GPU runs the table as its architecture's");
 }
+
+// The options as open_model settles them on a GPU of this CUDA device name and compute capability (resolve_tuning,
+// then take_table_counts), with every table's kernels compiled: the table it runs, how it came by it, the table's
+// counts.
+BackendOptions settled_on(const char* device, int cc, const char* text = nullptr) {
+  BackendOptions o = resolved(text, {});
+  o.kernels.tuning =
+      gemm_tuning_auto(device, cc, cc, &o.kernels.tuning_arch, [](int, int) { return true; });
+  take_table_counts(&o, o.kernels.tuning_arch);
+  return o;
+}
+
+// A round's far key tiles of relative-position attention go on binary16 tensor cores from the count of the GPU's
+// own table (gemm_tuning_attn_far, take_table_counts; option attn_round_far): other bits for such a row than the
+// float32 kernel's, so off on every GPU whose own table names none.  The two GPUs the kernel was measured on take
+// their tables'; the Workstation Edition, whose table inherits the Server Edition's, a GPU that runs a table as its
+// architecture's and a GPU of any other table or of none take none; an option given stands on any GPU, a 0 against
+// a table's count too; and the options' line says what a load runs.
+void tuning_attn_far() {
+  const KernelOptions own;  // the options' defaults
+  require(own.attn_round_far == 0, "the options' own: no far tile on tensor cores in a round");
+  const BackendOptions pro = settled_on("NVIDIA RTX PRO 6000 Blackwell Server Edition", 120);
+  const BackendOptions rtx5090 = settled_on("NVIDIA GeForce RTX 5090", 120);
+  require(pro.kernels.tuning == gemm_tuning_named("rtxpro6000") && pro.kernels.tuning_arch == 0 &&
+              pro.kernels.attn_round_far == 128,
+          "the RTX PRO 6000 Blackwell Server Edition takes its table's far tiles: a round's row from 128");
+  require(rtx5090.kernels.tuning == gemm_tuning_named("rtx5090") && rtx5090.kernels.tuning_arch == 0 &&
+              rtx5090.kernels.attn_round_far == 128,
+          "the RTX 5090 takes its table's far tiles");
+  // No other table names a count (a new one comes with its GPU's measurement and its accuracy), and a table run by
+  // a GPU it does not name gives none.
+  const std::string names = gemm_tuning_names();
+  for (size_t at = 0; at < names.size();) {
+    const size_t end = std::min(names.find(", ", at), names.size());
+    const std::string name = names.substr(at, end - at);
+    at = end + 2;
+    const int tuning = gemm_tuning_named(name.c_str());
+    int round_far = -1, far_pairs = -1;
+    gemm_tuning_attn_far(tuning, 0, &round_far, &far_pairs);
+    const bool measured = name == "rtxpro6000" || name == "rtx5090";
+    require(measured ? round_far > 0 : round_far == 0,
+            ("table " + name + ": far tiles on the GPUs they were measured on alone").c_str());
+    gemm_tuning_attn_far(tuning, 120, &round_far, &far_pairs);
+    require(round_far == 0 && far_pairs == 0, ("table " + name + " as an architecture's: no far tiles").c_str());
+  }
+  int round_far = -1, far_pairs = -1;
+  gemm_tuning_attn_far(-1, 0, &round_far, &far_pairs);
+  require(round_far == 0 && far_pairs == 0, "no table: no far tiles");
+  struct Device {
+    const char* name;
+    int cc;
+    const char* table;  // null: none
+    int arch;           // the compute capability it runs the table by; 0: by its name
+  };
+  for (const Device& d : {Device{"NVIDIA RTX PRO 6000 Blackwell Workstation Edition", 120, "rtxpro6000ws", 0},
+                          Device{"An sm_120 GPU no table names", 120, "rtx5090", 120},
+                          Device{"NVIDIA GeForce RTX 5070 Ti", 120, "rtx5070ti", 0},
+                          Device{"NVIDIA B200", 100, nullptr, 0},
+                          Device{"NVIDIA H100 80GB HBM3", 90, "h100sxm", 0},
+                          Device{"NVIDIA L4", 89, "l4", 0},
+                          Device{"An sm_89 GPU no table names", 89, "rtx4080super", 89},
+                          Device{"NVIDIA GeForce RTX 3090", 86, "rtx3090", 0},
+                          Device{"NVIDIA A100-PCIE-40GB", 80, "a100pcie40gb", 0},
+                          Device{"NVIDIA A100-SXM4-80GB", 80, "a100pcie40gb", 80}}) {
+    const BackendOptions o = settled_on(d.name, d.cc);
+    require(o.kernels.tuning == (d.table ? gemm_tuning_named(d.table) : -1) && o.kernels.tuning_arch == d.arch,
+            (std::string(d.name) + ": the table it runs").c_str());
+    require(o.kernels.attn_round_far == 0 && describe(o) == "defaults",
+            (std::string(d.name) + ": no far tile on tensor cores").c_str());
+    const BackendOptions given = settled_on(d.name, d.cc, "attn_round_far=96");
+    require(given.kernels.attn_round_far == 96, (std::string(d.name) + ": the options' far tiles").c_str());
+  }
+  // The option given: over a table's count, a 0 too, and said in the options' line; the table's count is said there
+  // as well (what the load runs).
+  const BackendOptions off = settled_on("NVIDIA GeForce RTX 5090", 120, "attn_round_far=0");
+  require(off.attn_round_far_given && off.kernels.attn_round_far == 0 &&
+              describe(off).find("attn_round_far=0") != std::string::npos,
+          "attn_round_far=0 stands against the table's count, and is said");
+  const BackendOptions more = settled_on("NVIDIA RTX PRO 6000 Blackwell Server Edition", 120, "attn_round_far=1");
+  require(more.kernels.attn_round_far == 1, "attn_round_far given");
+  require(!resolved(nullptr, {}).attn_round_far_given &&
+              describe(pro).find("attn_round_far=128") != std::string::npos,
+          "a table's far tiles in the options' line");
+}
 }  // namespace
 
 cudaError_t ddr_mapped_read(const void* mapped, size_t bytes, unsigned* check, int sms, cudaStream_t st);
@@ -8357,6 +8441,7 @@ int main(int argc, char** argv) {
     scratch_group_room();
     tuning_ahead_blocks();
     tuning_resolved();
+    tuning_attn_far();
     drafter_dimensions();
     staging_width();
     staging_file_ranges();

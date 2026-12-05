@@ -927,7 +927,18 @@ const std::vector<OptionSpec>& option_specs() {
       kernel_int_choice_opt("loop_gate_outs", &KernelOptions::loop_gate_outs, {"0", "1", "2", "4"}),
       kernel_flag_opt("attn_round_lean", &KernelOptions::attn_round_lean),
       kernel_whole_opt("attn_round_ctas", &KernelOptions::attn_round_ctas, 0, 48),
-      kernel_whole_opt("attn_round_far", &KernelOptions::attn_round_far),
+      {"attn_round_far",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         if (!parse_whole_val(key, val, &o->kernels.attn_round_far, err)) return false;
+         o->attn_round_far_given = true;
+         return true;
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         // (given: a 0 that turns a GPU table's tiles off is said too)
+         return o.attn_round_far_given || o.kernels.attn_round_far != def.kernels.attn_round_far
+                    ? "attn_round_far=" + std::to_string(o.kernels.attn_round_far)
+                    : "";
+       }},
       kernel_flag_opt("moe_vec", &KernelOptions::moe_vec),
       // auto (the default): resolve_nvfp4_decode's choice at load (q8 and exact on an NVFP4 expert file, else mma and
       // fast).
@@ -1403,6 +1414,9 @@ bool resolve_tuning(BackendOptions* r, std::string* why, int* arch_cc) {
 }
 
 void take_table_counts(BackendOptions* r, int arch_cc) {
+  int round_far = 0, far_pairs = 0;
+  gemm_tuning_attn_far(r->kernels.tuning, arch_cc, &round_far, &far_pairs);
+  if (!r->attn_round_far_given) r->kernels.attn_round_far = round_far;
   if (arch_cc) return;
   if (const int n = gemm_tuning_guess_experts(r->kernels.tuning); n > 0 && !r->guess_k_given) r->kernels.guess_k = n;
   if (const int n = gemm_tuning_prefetch_experts(r->kernels.tuning); n > 0 && !r->prefetch_k_given)
