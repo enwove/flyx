@@ -2897,7 +2897,9 @@ void seq_free(flyx_seq* s) {
     try {
       s->qsa_collect();
     } catch (const std::exception& e) {
-      (void)cudaGetLastError();  // the session's last reuse counts are not added
+      // A non-sticky error CK left as the runtime's last error (it clears out of memory itself); the session's last
+      // reuse counts are not added.
+      (void)cudaGetLastError();
       if (s->m->verbose)
         std::fprintf(stderr, "flyx-cuda: a session freed without its QSA caches' last reuse counts (%s)\n", e.what());
     }

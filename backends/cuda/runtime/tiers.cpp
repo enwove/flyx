@@ -2635,16 +2635,17 @@ void flyx_seq::qsa_collect() {
     CK(cudaMemcpyAsync(&now[i], kv[size_t(qsa_layers[i])].qsa.ctl, sizeof(QsaCtl), cudaMemcpyDeviceToHost, st));
   CK(cudaStreamSynchronize(st));
   if (const int fault = g_qsa_collect_fault.exchange(0, std::memory_order_relaxed)) {
-    // Out of memory from an allocation the device refuses, so the runtime keeps it as its last error as it keeps the
-    // refused copy's: a caller that lets the error go must clear it.  Any other error as given.
+    // From a call the runtime refuses, so the runtime's last error is what that refusal leaves behind CK.  Out of
+    // memory: an allocation past any device's memory and any host's (Windows' driver may back one past the device's
+    // with the host's); CK clears it, as it clears a refused copy's.  An invalid value: an allocation with nowhere to
+    // put its address; the runtime keeps it until someone clears it.  Any other error as given.
     if (fault == int(cudaErrorMemoryAllocation)) {
-      // Past any device's memory and any host's (Windows' driver may back an allocation past the device's memory with
-      // the host's), so refused wherever it runs.
       void* past = nullptr;
       const cudaError_t refused = cudaMalloc(&past, std::numeric_limits<size_t>::max() / 2);
       if (refused == cudaSuccess) cudaFree(past);
       CK(refused == cudaSuccess ? cudaErrorMemoryAllocation : refused);
     }
+    if (fault == int(cudaErrorInvalidValue)) CK(cudaMalloc(nullptr, 1));
     CK(cudaError_t(fault));
   }
   flyx_bmodel::QsaReuse add, prompt;

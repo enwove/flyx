@@ -3642,7 +3642,8 @@ void qwen4_stream_estimate(bool hc) {
 // seq_free on a session with QSA caches collects their reuse counts (qsa_collect) with a copy the device can refuse.
 // WDDM refused it for memory as Qwen4-35B's first request freed the 1M-context session held at load for it, the
 // exception went out through seq_free and Session's destructor, and the server exited (0xC0000409).  seq_free lets the
-// error go, as it does its others, clears the runtime's last error the refusal left, and the next session is made.
+// error go, as it does its others, and clears what a refusal leaves as the runtime's last error (CK clears out of
+// memory itself; an invalid value it keeps), and the next session is made.
 void qsa_free_refused(const char* path) {
   struct Guard {
     ~Guard() { qsa_collect_fault_for_test(0); }
@@ -3662,32 +3663,37 @@ void qsa_free_refused(const char* path) {
   flyx_seq* seq = nullptr;
   require(api->seq_new(m, 1024, &seq) == 0 && seq != nullptr && !seq->qsa_layers.empty(),
           "a session with QSA caches");
-  // The refusal as the device gives it: thrown, and kept as the runtime's last error until someone clears it.
-  qsa_collect_fault_for_test(int(cudaErrorMemoryAllocation));
-  bool collect_threw = false;
-  try {
-    seq->qsa_collect();
-  } catch (const std::exception&) {
-    collect_threw = true;
+  // Each refusal as the runtime gives it, first through qsa_collect alone (thrown; the last error it leaves: none for
+  // out of memory, the invalid value kept), then through seq_free (nothing thrown, nothing left) and a new session.
+  for (const cudaError_t fault : {cudaErrorMemoryAllocation, cudaErrorInvalidValue}) {
+    const std::string name = cudaGetErrorName(fault);
+    qsa_collect_fault_for_test(int(fault));
+    bool collect_threw = false;
+    try {
+      seq->qsa_collect();
+    } catch (const std::exception&) {
+      collect_threw = true;
+    }
+    const cudaError_t kept = cudaGetLastError();
+    const cudaError_t expected = fault == cudaErrorMemoryAllocation ? cudaSuccess : fault;
+    require(collect_threw && kept == expected, (name + ": qsa_collect throws and leaves " + cudaGetErrorName(expected) +
+                                                " as the last error (" + cudaGetErrorName(kept) + ")")
+                                                   .c_str());
+    qsa_collect_fault_for_test(int(fault));
+    std::string thrown;
+    try {
+      api->seq_free(seq);
+    } catch (const std::exception& e) {
+      thrown = e.what();
+    }
+    const cudaError_t left = cudaGetLastError();
+    require(thrown.empty() && left == cudaSuccess, (name + ": seq_free lets the refused copy go, its error cleared (" +
+                                                    thrown + ", " + cudaGetErrorName(left) + ")")
+                                                       .c_str());
+    seq = nullptr;
+    require(api->seq_new(m, 1024, &seq) == 0 && seq != nullptr && !seq->qsa_layers.empty(),
+            (name + ": the next session is made").c_str());
   }
-  const cudaError_t kept = cudaGetLastError();
-  require(collect_threw && kept == cudaErrorMemoryAllocation,
-          ("the injected refusal is thrown and kept as the last error (" + std::string(cudaGetErrorName(kept)) + ")")
-              .c_str());
-  qsa_collect_fault_for_test(int(cudaErrorMemoryAllocation));
-  std::string thrown;
-  try {
-    api->seq_free(seq);
-  } catch (const std::exception& e) {
-    thrown = e.what();
-  }
-  const cudaError_t left = cudaGetLastError();
-  require(thrown.empty() && left == cudaSuccess,
-          ("seq_free lets a copy refused for memory go, its error cleared (" + thrown + ", " + cudaGetErrorName(left) +
-           ")")
-              .c_str());
-  seq = nullptr;
-  require(api->seq_new(m, 1024, &seq) == 0 && seq != nullptr, "the next session is made");
   api->seq_free(seq);
   api->close(m);
 }
