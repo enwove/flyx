@@ -1155,20 +1155,32 @@ bool Engine::plan_boundary(Session& s, const GenerateRequest& req, int reused, s
         have_est = true;
       }
     }
+    // ONE single coherent snapshot read under ONE lock: dyn_ link/experts/open
+    // plus the owned ShadowSnapshot base for wall timings. No duplicate locks.
     plan::LinkModel shadow_link;
     int shadow_experts = -1;
+    flyx_open_options shadow_open{};
+    std::string shadow_open_text;
+    ShadowSnapshot snap_base;
+    uint64_t snap_gen_before = 0;
     {
       std::lock_guard<std::mutex> lock(plan_mu_);
       shadow_link = dyn_.link;
       shadow_experts = dyn_.experts;
-    }
-    flyx_open_options shadow_open{};
-    std::string shadow_open_text;
-    {
-      std::lock_guard<std::mutex> lock(plan_mu_);
       shadow_open = dyn_.open;
       shadow_open_text = dyn_.open_text;
+      snap_base = shadow_snapshot_;
+      snap_gen_before = shadow_generation_.load();
     }
+    // Shared helpers (generation-checked, single capture, no duplicate
+    // host_copy_rate): used for L2/L3 below.
+    const auto read_gen = [&]() -> uint64_t { return shadow_generation_.load(); };
+    ShadowSnapshot live_snap_for_backend = capture_live_shadow_snapshot(
+        snap_base, api_, bm_, cur_plan_snapshot.layout, shadow_experts, prefill_chunk_,
+        budget_.workspace.bytes(), nullptr, shadow_link.bytes_per_ms, read_gen);
+    plan::InterimBackend live_backend_for_check = make_shadow_interim_backend(live_snap_for_backend, api_, bm_);
+    (void)live_backend_for_check;
+    (void)snap_gen_before;
     shadow_open.options = shadow_open_text.c_str();
     plan::InterimBackend shadow_backend;
     shadow_backend.estimate_load = [&, have_est, live_est]() -> std::optional<flyx_load_estimate> {
@@ -1262,15 +1274,15 @@ bool Engine::plan_boundary(Session& s, const GenerateRequest& req, int reused, s
         // Real load-attempt wall timing with its OWN identities, never relabeled.
         // Filtered to the snap generation: only wall timings whose generation
         // matches the snapshot bind; stale generations never price.
-        for (const auto& sw : new_planner_wall_quotes_) {
-          if (sw.load_attempt_id != new_planner_load_attempt_) continue;
+        for (const auto& sw : snap_base.wall_timings) {
+          if (sw.generation != snap_base.generation) continue;
           plan::StartupMeasurements::Quote wq;
           wq.rows = sw.rows;
           wq.ms = sw.ms;
           wq.kind = plan::StartupMeasurements::Kind::wall_end_to_end;
           wq.scope = shadow_measured.scope;
           wq.candidate_id = sw.candidate_id;
-          wq.pass_pos = 0;
+          wq.pass_pos = sw.pass_pos;
           wq.overlap_evidenced = false;
           shadow_measured.quotes.push_back(wq);
         }
@@ -1341,11 +1353,6 @@ bool Engine::plan_boundary(Session& s, const GenerateRequest& req, int reused, s
   // The backend route query can wait for an expert residency move by another generation.
   if (generations() != 1) return *note = "kept: other generations run", false;
   plan_refresh_routes();  // the profile the placement ranks by now: the decode rounds' cold routes at every split
-  if (plan::use_new_planner()) {
-    // Request-boundary residency change invalidates bound wall timings.
-    ++shadow_generation_;
-    if (plan_shadow_) plan_shadow_->bump_shadow_generation();
-  }
   const plan::SessionPlan current = s.plan();
   PlanQuery q;
   q.prompt = static_cast<int>(req.prompt.size());
@@ -1406,6 +1413,14 @@ bool Engine::plan_boundary(Session& s, const GenerateRequest& req, int reused, s
   if (!plan_move(s, est, req.prompt, v.why, &c)) return *note = "kept: " + c.why, false;
   // Undone (no change recorded): the plan kept, the state back from host memory to prepare again.
   *note = c.epoch ? "moved: " + c.from + " -> " + c.to : "kept: undone: " + c.why;
+  if (c.epoch != 0 && plan::use_new_planner()) {
+    // Residency actually moved: invalidate bound wall timings and refresh the
+    // snapshot placement for the next boundary.
+    ++shadow_generation_;
+    shadow_snapshot_.gpu_experts_per_layer = dyn_.experts;
+    shadow_snapshot_.rows_per_pass = prefill_chunk_;
+    if (plan_shadow_) plan_shadow_->bump_shadow_generation();
+  }
   return true;
 }
 
@@ -1995,6 +2010,48 @@ int Engine::active_prefill_chunk(const Session& s) const {
   if (!owns_prefill_loan(s)) return own;
   std::lock_guard<std::mutex> lock(loan_mu_);
   return loan_.wide_chunk > own ? loan_.wide_chunk : own;
+}
+
+std::optional<ShadowPassTiming> Engine::capture_shadow_pass_timing(const Session& s, int pass_pos, int rows,
+                                                                  double ms, bool loaned) const {
+  const uint64_t gen_before = shadow_generation_.load();
+  int resolved_layers = -1, resolved_experts = -1;
+  plan::PrefillOrder resolved_order = plan::PrefillOrder::pass_by_pass;
+  plan::ColdExpertPath resolved_path = plan::ColdExpertPath::gpu_reads_ram;
+  {
+    std::lock_guard<std::mutex> lock(plan_mu_);
+    // Prefer the live coherent snapshot where valid; else unresolved.
+    if (shadow_snapshot_.valid) {
+      resolved_layers = shadow_snapshot_.gpu_layers;
+      resolved_order = shadow_snapshot_.order;
+      resolved_path = shadow_snapshot_.cold_path;
+    }
+  }
+  int active_experts = -1;
+  if (loaned) {
+    std::lock_guard<std::mutex> lock(loan_mu_);
+    active_experts = loan_.current_experts;
+  } else {
+    std::lock_guard<std::mutex> lock(plan_mu_);
+    active_experts = dyn_.experts >= 0 ? dyn_.experts : shadow_snapshot_.gpu_experts_per_layer;
+  }
+  if (resolved_layers < 0 || active_experts < 0) return std::nullopt;
+  const int active_chunk = active_prefill_chunk(s);
+  if (active_chunk <= 0 || rows <= 0 || !(ms > 0)) return std::nullopt;
+  flyx_seq_size live_seq{};
+  if (!api_ || !api_->seq_size || !bm_ || api_->seq_size(bm_, &s.plan().layout, &live_seq) != 0) return std::nullopt;
+  if (live_seq.strata_from < 0) return std::nullopt;
+  const std::string cid = plan::format_candidate_id(
+      resolved_layers, active_experts, live_seq.device_positions, live_seq.copies, live_seq.strata_from, resolved_order,
+      resolved_path, loaned ? std::optional<std::string>("prefill_loan") : std::nullopt, active_chunk);
+  if (shadow_generation_.load() != gen_before) return std::nullopt;
+  ShadowPassTiming pt;
+  pt.candidate_id = cid;
+  pt.pass_pos = pass_pos;
+  pt.rows = rows;
+  pt.ms = ms;
+  pt.generation = gen_before;
+  return pt;
 }
 
 int Engine::active_prefill_end(const Session& s, int pos, int tokens, int next_cut) const {

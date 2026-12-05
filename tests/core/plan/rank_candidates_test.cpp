@@ -1585,7 +1585,7 @@ int main() {
           w0.decode_tokens = decode_tokens;
           if (decode_tokens > 0) w0.plain_decode = true;
           if (plan::rank_candidates(single, m, w0, cur, nullptr).empty()) {
-            check(false, "DEBUG alone fails");
+            check(false, "alone fails");
           }
         }
         // Together in the same order.
@@ -1601,7 +1601,7 @@ int main() {
             std::string dbg = "ranked=" + std::to_string(ranked.size());
             for (const auto& r : ranked) dbg += " [" + r.candidate_id + "]";
             for (const auto& r : dbg_refused) dbg += " R[" + r.candidate_id + ":" + r.reason + "]";
-            check(false, "DEBUG joint " + dbg);
+            check(false, "joint fails " + dbg);
           }
           check(ranked.size() == 2, "differing placements rank together with and without decode");
           if (which == 0 && ranked.size() == 2) {
@@ -1935,7 +1935,7 @@ int main() {
       return need;
     };
     plan::CandidateWorkload::RequestMix chat_long;
-    chat_long; // present by assignment
+    // present
     plan::CandidateWorkload::RequestShare chat, lon;
     chat.prompt_start = 0;
     chat.prompt_rows = 256;
@@ -2024,7 +2024,7 @@ int main() {
         need.candidates.push_back(q);
       }
       plan::CandidateWorkload::RequestMix blend;
-      blend; // present by assignment
+      // present
       plan::CandidateWorkload::RequestShare chat, lon;
       chat.prompt_rows = 256;
       chat.weight = 0.9;
@@ -2079,7 +2079,7 @@ int main() {
       m.link.grow.bytes_per_ms = 16e6;
       quote(m, 256, 10.0, Kind::compute_only);
       plan::CandidateWorkload::RequestMix prior;
-      prior; // present by assignment
+      // present
       plan::CandidateWorkload::RequestShare s;
       s.prompt_rows = 0;
       s.decode_tokens = 10;
@@ -2127,7 +2127,7 @@ int main() {
       m.link.grow.bytes_per_ms = 16e6;
       quote(m, 256, 10.0, Kind::compute_only);
       plan::CandidateWorkload::RequestMix prior;
-      prior; // present by assignment
+      // present
       plan::CandidateWorkload::RequestShare s;
       s.prompt_rows = 256;
       s.weight = 1.0;
@@ -2194,7 +2194,7 @@ int main() {
         dm.link.grow.bytes_per_ms = 16e6;
         quote(dm, 1024, 60.0, Kind::compute_only);
         plan::CandidateWorkload::RequestMix dprior;
-        dprior; // present by assignment
+        // present
         plan::CandidateWorkload::RequestShare ds;
         ds.prompt_rows = 1024;
         ds.decode_tokens = 512;
@@ -2821,7 +2821,7 @@ int main() {
       m.link.grow.bytes_per_ms = 16e6;
       quote(m, 256, 10.0, Kind::compute_only);
       plan::CandidateWorkload::RequestMix mix;
-      mix; // present by assignment
+      // present
       plan::CandidateWorkload::RequestShare a, b;
       a.prompt_rows = 256;
       a.weight = 0.5;
@@ -2849,7 +2849,7 @@ int main() {
       m.link.grow.bytes_per_ms = 16e6;
       quote(m, 256, 10.0, Kind::compute_only);
       plan::CandidateWorkload::RequestMix mix;
-      mix; // present by assignment
+      // present
       plan::CandidateWorkload::RequestShare s;
       s.prompt_rows = 256;
       s.weight = 1.0;
@@ -2955,7 +2955,7 @@ int main() {
       if (chat_e8 != nullptr) {
         // Mix: chat (0.9, is_chat, 100 decode) + long (0.1, no decode).
         plan::CandidateWorkload::RequestMix mix;
-        mix; // present by assignment
+        // present
         plan::CandidateWorkload::RequestShare chat, lon;
         chat.prompt_rows = 256;
         chat.decode_tokens = 100;
@@ -3021,7 +3021,7 @@ int main() {
       if (!chat_ranked.empty()) {
         const double chat_decode = chat_ranked.front().decode_ms;
         plan::CandidateWorkload::RequestMix mix;
-        mix; // present by assignment
+        // present
         plan::CandidateWorkload::RequestShare chat, lon;
         chat.prompt_rows = 256;
         chat.decode_tokens = 10;
@@ -3144,7 +3144,7 @@ int main() {
       // Mix mode, is_chat share has decode_tokens == 0.
       {
         plan::CandidateWorkload::RequestMix mix;
-        mix; // present by assignment
+        // present
         plan::CandidateWorkload::RequestShare s;
         s.prompt_rows = 256;
         s.decode_tokens = 0;
@@ -3194,6 +3194,45 @@ int main() {
           check(plan::rank_candidates(make_audit_need(), m, w, cur, &refused).empty() &&
                     refused_with(refused, "present but empty"),
                 "present empty request_mix refuses every candidate");
+        }
+      }
+      // Joint order matches sorted alone order (no batch refusal).
+      {
+        auto need = make_audit_need();
+        // Second placement differing in gpu_layers to force distinct ids.
+        auto need2 = need;
+        need2.candidates[0].gpu_layers = 2;
+        need2.candidates[0].candidate_id = plan::format_candidate_id(
+            2, 0, 0, 0, 0, plan::PrefillOrder::pass_by_pass, plan::ColdExpertPath::gpu_reads_ram, std::nullopt, 256);
+        plan::MemoryNeeded both = need;
+        both.candidates.push_back(need2.candidates[0]);
+        plan::StartupMeasurements m;
+        m.link.bytes_per_ms = 16e6;
+        m.link.shrink.bytes_per_ms = 16e6;
+        m.link.grow.bytes_per_ms = 16e6;
+        quote(m, 256, 10.0, Kind::compute_only, false, "", need.candidates[0].candidate_id, 0);
+        quote(m, 256, 12.0, Kind::compute_only, false, "", need2.candidates[0].candidate_id, 0);
+        plan::ChosenCandidate cur;
+        plan::CandidateWorkload w0;
+        w0.ctx = 1024;
+        w0.prompt_rows = 256;
+        w0.decode_tokens = 0;
+        auto alone_a = plan::rank_candidates(need, m, w0, cur, nullptr);
+        auto alone_b = plan::rank_candidates(need2, m, w0, cur, nullptr);
+        check(alone_a.size() == 1 && alone_b.size() == 1, "both placements rank alone");
+        if (alone_a.size() == 1 && alone_b.size() == 1) {
+          const bool a_first = (*alone_a[0].whole_ms < *alone_b[0].whole_ms) ||
+                               (*alone_a[0].whole_ms == *alone_b[0].whole_ms &&
+                                alone_a[0].candidate_id < alone_b[0].candidate_id);
+          const std::string e0 = a_first ? alone_a[0].candidate_id : alone_b[0].candidate_id;
+          const std::string e1 = a_first ? alone_b[0].candidate_id : alone_a[0].candidate_id;
+          plan::CandidateWorkload w;
+          w.ctx = 1024;
+          w.prompt_rows = 256;
+          w.decode_tokens = 0;
+          const auto ranked = plan::rank_candidates(both, m, w, cur, nullptr);
+          check(ranked.size() == 2 && ranked[0].candidate_id == e0 && ranked[1].candidate_id == e1,
+                "joint order matches sorted alone order");
         }
       }
     }

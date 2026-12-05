@@ -115,7 +115,8 @@ struct ShadowPassTiming {
 // ONE owned, generation-checked snapshot value for shadow (P6). All inputs
 // are owned by value; validity is checked by generation equality at capture
 // and at use. Wall timings are generation-tagged and filtered to the snap
-// generation at ranking time.
+// generation at ranking time. open_options.options stays nullptr in storage
+// (copying would dangle); use resolved_open_options() for a local copy.
 struct ShadowSnapshot {
   uint64_t generation = 0;
   bool valid = false;
@@ -141,7 +142,29 @@ struct ShadowSnapshot {
   std::optional<double> link_rate_bytes_per_ms;
   std::optional<uint64_t> workspace_bytes;
   std::vector<ShadowPassTiming> wall_timings;
+  flyx_open_options resolved_open_options() const {
+    flyx_open_options oo = open_options;
+    oo.options = open_options_text.c_str();
+    return oo;
+  }
 };
+
+// Captures ONE owned, generation-checked snapshot: reads gen_before, captures
+// placement + layout + memory + host_ram + host_pinned + seq_size + seq_layout
+// + load_estimate + plan_facts + link_rate (each at most ONCE, no duplicate
+// host_copy_rate calls), verifies gen_after == gen_before, copies ONLY base
+// wall_timings with generation == gen_before, sets valid false on mismatch.
+ShadowSnapshot capture_live_shadow_snapshot(
+    const ShadowSnapshot& base, const flyx_backend_api* api, flyx_bmodel* bm, const flyx_seq_layout& layout,
+    int live_experts_override, int live_rows_per_pass, uint64_t live_workspace_bytes,
+    const flyx_plan_facts* known_facts, std::optional<double> link_rate_override,
+    const std::function<uint64_t()>& read_generation);
+
+// Builds an InterimBackend whose callbacks return directly from ONE owned
+// snapshot (zero redundant backend calls; expert routes wired to the backend
+// where present).
+plan::InterimBackend make_shadow_interim_backend(const ShadowSnapshot& snap, const flyx_backend_api* api,
+                                                 flyx_bmodel* bm);
 
 // The engine's chooser state, built at load.
 class PlanShadow {
@@ -174,9 +197,10 @@ class PlanShadow {
   // path never calls it and shadow stays inactive.
   void set_shadow_snapshot(ShadowSnapshot snap);
   uint64_t shadow_generation() const;
-  // Bumps the shadow generation (live apply, loan lend/return, residency
-  // change): stale wall timings never bind to a new placement.
-  void bump_shadow_generation();
+  // Bumps the shadow generation (loan lend/return, residency change, live
+  // apply, retry/reopen): stale wall timings never bind to a new placement.
+  // Only invalidates the snapshot when placement must be re-resolved.
+  void bump_shadow_generation(bool invalidate_placement = false);
 
   // A request's bracket: counters at its start; the record at its end (after the backend's request boundary).
   struct Begin {

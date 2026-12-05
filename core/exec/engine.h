@@ -415,6 +415,11 @@ class Engine {
   int active_prefill_end(const Session& s, int pos, int tokens, int next_cut) const;
   // Admit a prepared request, optionally taking a loan. No result means the caller should retry admission.
   std::optional<int> open_request(Session& s, int from, int to, bool wait, bool* loaned, std::string* note);
+  // Captures a prefill pass timing bound to the actual placement that ran
+  // (telemetry only, behind FLYX_USE_NEW_PLANNER). Returns nullopt where any
+  // axis is unresolved, chunk invalid, seq fails, or generation changed.
+  std::optional<ShadowPassTiming> capture_shadow_pass_timing(const Session& s, int pass_pos, int rows, double ms,
+                                                            bool loaned) const;
   // Ends `s`'s loan (nothing for any other session's): frees the wide plan and returns the lent experts.  Inside its
   // request that takes the prefill barrier (request_boundary(seq, 2)); where the backend refuses it (another request
   // open), the experts stay lent and settle_loan_return() finishes the return later.
@@ -995,6 +1000,7 @@ class Engine {
     shadow_snapshot_.valid = false;
     shadow_snapshot_.gpu_layers = -1;
     shadow_snapshot_.gpu_experts_per_layer = -1;
+    if (plan::use_new_planner() && plan_shadow_) plan_shadow_->bump_shadow_generation(true);
   }
   // ONE owned, generation-checked snapshot for shadow (P6). Bumped on retry/
   // reopen, live apply, prefill-loan lend/return, and request-boundary

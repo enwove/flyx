@@ -1115,17 +1115,18 @@ std::vector<OffloadCandidate> rank_candidates(const MemoryNeeded& needed, const 
         cpu_rate = *workload.cpu_cold_expert_bytes_per_ms;
     }
     // Hosted-copy scan in decode needs its traffic shape: if decode actually
-    // scans hosted copies (reaches past the KV strata), copy_bytes must be
-    // present. Explicit zero traffic terms are accepted elsewhere; missing
+    // scans hosted copies (reaches at or past the KV strata), copy_bytes must
+    // be present. Explicit zero traffic terms are accepted elsewhere; missing
     // required terms refuse only this candidate.
     {
       bool decode_scans_hosted = false;
-      if (workload.decode_tokens > 0 && end > q.kv_full_precision_rows) {
+      if (workload.decode_tokens > 0 && end >= q.kv_full_precision_rows) {
         decode_scans_hosted = true;
-      } else if (workload.request_mix.has_value()) {
+      }
+      if (workload.request_mix.has_value()) {
         for (const auto& s : workload.request_mix->shares) {
           if (s.decode_tokens > 0 &&
-              (s.prompt_start + s.prompt_rows + s.decode_tokens) > q.kv_full_precision_rows) {
+              (s.prompt_start + s.prompt_rows + s.decode_tokens) >= q.kv_full_precision_rows) {
             decode_scans_hosted = true;
             break;
           }

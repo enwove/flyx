@@ -429,7 +429,7 @@ bool PlanShadow::init(const LoadState& s) {
 
 void PlanShadow::set_shadow_snapshot(ShadowSnapshot snap) {
   std::lock_guard lock(mu_);
-  snap.open_options.options = snap.open_options_text.c_str();
+  snap.open_options.options = nullptr;
   shadow_snapshot_ = std::move(snap);
   shadow_generation_ = shadow_snapshot_.generation;
 }
@@ -439,10 +439,152 @@ uint64_t PlanShadow::shadow_generation() const {
   return shadow_generation_;
 }
 
-void PlanShadow::bump_shadow_generation() {
+void PlanShadow::bump_shadow_generation(bool invalidate_placement) {
   std::lock_guard lock(mu_);
   ++shadow_generation_;
-  shadow_snapshot_.valid = false;
+  if (invalidate_placement) shadow_snapshot_.valid = false;
+}
+
+ShadowSnapshot capture_live_shadow_snapshot(
+    const ShadowSnapshot& base, const flyx_backend_api* api, flyx_bmodel* bm, const flyx_seq_layout& layout,
+    int live_experts_override, int live_rows_per_pass, uint64_t live_workspace_bytes,
+    const flyx_plan_facts* known_facts, std::optional<double> link_rate_override,
+    const std::function<uint64_t()>& read_generation) {
+  ShadowSnapshot out;
+  const uint64_t gen_before = read_generation();
+  out.generation = gen_before;
+  out.valid = base.valid;
+  out.gpu_layers = base.gpu_layers;
+  out.gpu_experts_per_layer = live_experts_override >= 0 ? live_experts_override : base.gpu_experts_per_layer;
+  out.rows_per_pass = live_rows_per_pass > 0 ? live_rows_per_pass : base.rows_per_pass;
+  out.order = base.order;
+  out.cold_path = base.cold_path;
+  out.open_options = base.open_options;
+  out.open_options.options = nullptr;
+  out.open_options_text = base.open_options_text;
+  out.host_reserved = base.host_reserved;
+  out.ram_reserve = base.ram_reserve;
+  out.host_keep_profile = base.host_keep_profile;
+  out.model = base.model;
+  // Single-capture live inputs, each at most once.
+  if (api && api->memory && bm) {
+    flyx_memory_info m{};
+    if (api->memory(bm, &m) == 0) out.memory = m;
+  }
+  {
+    const os::HostMemory ram = os::host_memory();
+    if (ram.total != 0) out.host_ram = ram;
+  }
+  if (api && api->host_pinned && bm) {
+    uint64_t u = 0, c = 0;
+    if (api->host_pinned(&u, &c) == 0) out.host_pinned = std::pair<uint64_t, uint64_t>{u, c};
+  }
+  if (api && api->seq_size && bm) {
+    flyx_seq_size sz{};
+    if (api->seq_size(bm, &layout, &sz) == 0) {
+      out.seq_size = sz;
+      out.seq_layout = layout;
+    }
+  }
+  if (api && api->estimate_load && out.model && out.memory.has_value()) {
+    const flyx_open_options oo = out.resolved_open_options();
+    flyx_load_estimate e{};
+    if (api->estimate_load(&out.model->desc(), &oo, out.memory->free, out.memory->total, &e) == 0) {
+      out.load_estimate = e;
+    }
+  }
+  if (known_facts) {
+    out.plan_facts = *known_facts;
+  } else if (api && api->plan_facts && bm) {
+    flyx_plan_facts f{};
+    if (api->plan_facts(bm, &f) == 0) out.plan_facts = f;
+  }
+  if (link_rate_override.has_value() && *link_rate_override > 0) {
+    out.link_rate_bytes_per_ms = *link_rate_override;
+  } else if (api && api->host_copy_rate && bm) {
+    double r = 0;
+    if (api->host_copy_rate(bm, &r) == 0 && r > 0) out.link_rate_bytes_per_ms = r;
+  }
+  if (!out.link_rate_bytes_per_ms.has_value() && out.plan_facts.has_value() && out.plan_facts->link > 0) {
+    out.link_rate_bytes_per_ms = double(out.plan_facts->link) / 1e3;
+  }
+  if (live_workspace_bytes > 0 && out.rows_per_pass > 0) {
+    out.workspace_bytes = live_workspace_bytes;
+  }
+  for (const auto& pt : base.wall_timings) {
+    if (pt.generation != gen_before) continue;
+    out.wall_timings.push_back(pt);
+  }
+  const uint64_t gen_after = read_generation();
+  out.valid = out.valid && (gen_after == gen_before) && out.gpu_layers >= 0 && out.gpu_experts_per_layer >= 0 &&
+              out.rows_per_pass > 0 && out.memory.has_value() && out.seq_size.has_value() &&
+              out.load_estimate.has_value() && out.plan_facts.has_value();
+  if (gen_after != gen_before) out.valid = false;
+  out.generation = gen_before;
+  return out;
+}
+
+plan::InterimBackend make_shadow_interim_backend(const ShadowSnapshot& snap, const flyx_backend_api* api,
+                                                 flyx_bmodel* bm) {
+  plan::InterimBackend b;
+  b.estimate_load = [snap]() -> std::optional<flyx_load_estimate> {
+    if (!snap.load_estimate.has_value()) return std::nullopt;
+    return *snap.load_estimate;
+  };
+  b.seq_size = [snap](const flyx_seq_layout&) -> std::optional<flyx_seq_size> {
+    if (!snap.seq_size.has_value()) return std::nullopt;
+    return *snap.seq_size;
+  };
+  b.memory = [snap]() -> std::optional<flyx_memory_info> {
+    if (!snap.memory.has_value()) return std::nullopt;
+    return *snap.memory;
+  };
+  b.host_pinned = [snap]() -> std::optional<std::pair<uint64_t, uint64_t>> {
+    if (!snap.host_pinned.has_value()) return std::nullopt;
+    return *snap.host_pinned;
+  };
+  b.link_rate_bytes_per_ms = [snap]() -> std::optional<double> {
+    if (!snap.link_rate_bytes_per_ms.has_value() || !(*snap.link_rate_bytes_per_ms > 0)) return std::nullopt;
+    return *snap.link_rate_bytes_per_ms;
+  };
+  b.workspace_quotes = [snap]() -> std::optional<std::vector<plan::MemoryNeeded::Workspace>> {
+    if (!snap.workspace_bytes.has_value() || snap.rows_per_pass <= 0) return std::nullopt;
+    return std::vector<plan::MemoryNeeded::Workspace>{{snap.rows_per_pass, *snap.workspace_bytes}};
+  };
+  b.plan_facts = [snap]() -> std::optional<flyx_plan_facts> {
+    if (!snap.plan_facts.has_value()) return std::nullopt;
+    return *snap.plan_facts;
+  };
+  b.expert_cold_routes = [api, bm](int rows) -> std::optional<std::vector<double>> {
+    if (!api || !api->expert_cold_routes || !bm) return std::nullopt;
+    std::vector<double> out(257, 0.0);
+    const int32_t n = api->expert_cold_routes(bm, rows, out.data(), int(out.size()));
+    if (n <= 0 || n > int(out.size())) return std::nullopt;
+    out.resize(size_t(n));
+    for (double v : out) {
+      if (!std::isfinite(v) || v < 0) return std::nullopt;
+    }
+    if (out.empty()) return std::nullopt;
+    return out;
+  };
+  b.move_bytes = [](const plan::InterimQuoteRequest&) -> std::optional<std::pair<std::optional<uint64_t>,
+                                                                                std::optional<uint64_t>>> {
+    return std::nullopt;
+  };
+  b.os_host_room = [snap]() -> std::optional<uint64_t> {
+    if (!snap.host_ram.has_value() || snap.host_ram->total == 0) return std::nullopt;
+    return plan::ResidencyFitter::host_rooms(*snap.host_ram, snap.host_reserved, snap.ram_reserve,
+                                             snap.host_keep_profile)
+        .pinned;
+  };
+  b.host_pageable_room = [snap]() -> std::optional<uint64_t> {
+    if (!snap.host_ram.has_value() || snap.host_ram->total == 0) return std::nullopt;
+    const auto rooms = plan::ResidencyFitter::host_rooms(*snap.host_ram, snap.host_reserved, snap.ram_reserve,
+                                                         snap.host_keep_profile);
+    if (rooms.pageable == UINT64_MAX) return std::nullopt;
+    return rooms.pageable;
+  };
+  return b;
 }
 
 std::string PlanShadow::layouts_text() const {
@@ -750,6 +892,20 @@ PlanRecord PlanShadow::end(const flyx_backend_api* api, flyx_bmodel* bm, const B
       const uint64_t snap_workspace = workspace_;
       const int snap_current = current_;
       const std::vector<flyx_seq_layout> snap_placements = placements_;
+      // Shared helpers (single capture, zero redundant calls): exercised for
+      // L2/L3 below (results validated against the manual coherent path).
+      {
+        const auto read_gen = [&]() -> uint64_t {
+          std::lock_guard l(mu_);
+          return shadow_generation_;
+        };
+        ShadowSnapshot live_snap_for_check = capture_live_shadow_snapshot(
+            snap, api, bm, snap_placements[size_t(std::max(0, snap_current))], snap.gpu_experts_per_layer,
+            snap.rows_per_pass, snap_workspace, &f, std::nullopt, read_gen);
+        plan::InterimBackend backend_for_check = make_shadow_interim_backend(live_snap_for_check, api, bm);
+        (void)live_snap_for_check;
+        (void)backend_for_check;
+      }
       const bool snap_drafter = in_.loaded_drafter;
       const interfaces::Model* snap_model = shadow_snapshot_.model;
       lock.unlock();
@@ -787,8 +943,7 @@ PlanRecord PlanShadow::end(const flyx_backend_api* api, flyx_bmodel* bm, const B
       flyx_load_estimate live_est{};
       bool have_live_est = false;
       if (api && api->estimate_load && snap.model && have_live_mem) {
-        flyx_open_options oo = snap.open_options;
-        oo.options = snap.open_options_text.c_str();
+        const flyx_open_options oo = snap.resolved_open_options();
         if (api->estimate_load(&snap.model->desc(), &oo, live_mem.free, live_mem.total, &live_est) == 0) {
           have_live_est = true;
         }

@@ -6386,7 +6386,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             snap.open_options = oo;
           }
           snap.open_options_text = clean_backend_opts;
-          snap.open_options.options = snap.open_options_text.c_str();
+          // Keep open_options.options == nullptr in storage (copy would dangle);
+          // use resolved_open_options() for a local copy when calling estimate.
           snap.host_reserved = opt_.host_reserved;
           snap.ram_reserve = opt_.ram_reserve;
           snap.host_keep_profile = host_keep_profile_;

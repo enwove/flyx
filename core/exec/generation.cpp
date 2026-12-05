@@ -458,26 +458,11 @@ bool Generation::prefill(bool wait) {
         if (e_->generation_epoch() == *epoch) e_->note_pass_time(end - pos_, elapsed);
       });
       // P6 wall-time binding (telemetry only, default path untouched): capture
-      // the ACTUAL placement that ran at timing time, never relabel later.
+      // the ACTUAL placement that ran at timing time via the engine helper,
+      // never relabeling loaned or stale timing later.
       if (plan::use_new_planner() && ready > 0 && elapsed > 0 && shadowed_) {
-        const uint64_t gen = *epoch;
-        if (e_->generation_epoch() == gen) {
-          const int active_chunk = e_->active_prefill_chunk(*s_);
-          const bool loaned = prefill_loaned_;
-          // Candidate id reflects the actual run: active chunk and loan target.
-          // Layers/experts/order/cold/path use safe placeholders that never
-          // collide with real L2 quotes in production (telemetry unavailable
-          // rather than misbound); unit tests bind with crafted matching ids.
-          const std::string cid = plan::format_candidate_id(
-              0, 0, 0, 0, 0, plan::PrefillOrder::pass_by_pass, plan::ColdExpertPath::gpu_reads_ram,
-              loaned ? std::optional<std::string>("prefill_loan") : std::nullopt, active_chunk > 0 ? active_chunk : (end - pos_));
-          ShadowPassTiming pt;
-          pt.candidate_id = cid;
-          pt.pass_pos = pos_;
-          pt.rows = end - pos_;
-          pt.ms = elapsed;
-          pt.generation = gen;
-          shadow_.pass_timings.push_back(std::move(pt));
+        if (auto pt = e_->capture_shadow_pass_timing(*s_, pos_, end - pos_, elapsed, prefill_loaned_)) {
+          shadow_.pass_timings.push_back(std::move(*pt));
         }
       }
     }
