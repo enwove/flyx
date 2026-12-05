@@ -56,6 +56,25 @@ bool validate_request_and_backend(const ApplyRequest& req, const ApplyBackend& b
   return true;
 }
 
+bool source_matches_snapshot(const MemoryNeeded::CandidateQuote& q, const ApplyBackend::Snapshot& before,
+                             std::string* reason) {
+  auto fail = [&](const std::string& msg) {
+    if (reason) *reason = msg;
+    return false;
+  };
+  if (before.candidate.present && before.candidate.candidate_id.empty())
+    return fail("backend pre-move snapshot reports present candidate with empty candidate_id");
+  if (q.source_candidate_id.has_value() && q.source_candidate_id->empty())
+    return fail("invalid quote source_candidate_id: empty string");
+  const std::optional<std::string> actual_source =
+      before.candidate.present ? std::optional<std::string>(before.candidate.candidate_id) : std::nullopt;
+  if (q.source_candidate_id != actual_source) {
+    return fail("quoted source placement '" + q.source_candidate_id.value_or("<none>") +
+                "' != authoritative backend source '" + actual_source.value_or("<none>") + "'");
+  }
+  return true;
+}
+
 void publish_from_snapshot(const ApplyBackend::Snapshot& snap, const std::string& reason, ApplyResult* out) {
   out->status = ApplyStatus::applied;
   out->reason = reason;
@@ -119,6 +138,9 @@ ApplyResult apply_candidate(const ApplyRequest& req, const ApplyBackend& backend
                           : (recheck_err.empty() ? "L2 quote became stale before move: nothing moved" : recheck_err));
     }
   }
+  if (applying_path && !backend.barrier_held())
+    return rejected("sole-request barrier lost during quote re-verification: nothing moved");
+  if (!source_matches_snapshot(q, *before, &err)) return rejected(err);
   if (!before->device_free || !before->host_pinned_free || !before->host_pageable_free)
     return rejected("backend cannot report pre-move budgets");
 
@@ -198,6 +220,7 @@ ApplyResult apply_candidate(const ApplyRequest& req, const ApplyBackend& backend
       return rejected("pageable headroom short");
   }
   if (!backend.move) return rejected("no backend move entry: nothing moved");
+  if (!backend.barrier_held()) return rejected("sole-request barrier lost before move: nothing moved");
   const int rc = backend.move();
   if (rc == 1 || rc == 2) {
     const bool intact = backend.verify_old();
@@ -271,6 +294,10 @@ ApplyResult settle_return(const ApplyRequest& req, const ApplyBackend& backend) 
                                                        : recheck_err));
     }
   }
+  if (settling_physically && !backend.barrier_held())
+    return rejected("sole-request barrier lost during quote re-verification: nothing settled");
+  if (!source_matches_snapshot(q, *before, &err)) return rejected(err);
+  if (!before->candidate.present) return rejected("no active placement in backend snapshot to settle return from");
   if (!before->device_free || !before->host_pinned_free || !before->host_pageable_free)
     return rejected("backend cannot report pre-settle budgets");
   if (req.reservation.return_bytes == 0) return rejected("no return space fenced: nothing to settle");
@@ -295,6 +322,8 @@ ApplyResult settle_return(const ApplyRequest& req, const ApplyBackend& backend) 
   if (q.upload_bytes) {
     if (*q.upload_bytes > *before->device_free)
       return rejected("settle device headroom short: upload exceeds backend");
+  } else if (req.reservation.device_bytes > *before->device_free) {
+    return rejected("settle device headroom short: reservation exceeds backend");
   }
   if (!(*before->host_pinned_free == UINT64_MAX || req.reservation.host_pinned_bytes <= *before->host_pinned_free))
     return rejected("settle pinned headroom short");
@@ -302,6 +331,7 @@ ApplyResult settle_return(const ApplyRequest& req, const ApplyBackend& backend) 
         req.reservation.host_pageable_bytes <= *before->host_pageable_free))
     return rejected("settle pageable headroom short");
   if (!backend.move) return rejected("no backend move entry: nothing settled");
+  if (!backend.barrier_held()) return rejected("sole-request barrier lost before settle move: nothing settled");
   const int rc = backend.move();
   if (rc == 1 || rc == 2) {
     if (!backend.verify_old() || !backend.barrier_held())
