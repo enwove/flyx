@@ -36,7 +36,15 @@ class Session {
   explicit Session(Engine* e) : e_(e) {}
   ~Session();
   bool init(std::string* err) { return init(e_->full_session(), err); }
-  enum class InitFailure { kError, kBudget, kBackendOom };
+  // kBackendOom: the device refused a session its ledger had room for (FLYX_ERR_OOM); kHostOom: the backend refused
+  // the session's page-locked host memory (FLYX_ERR_HOST_OOM), for a request the same (a session at rest released for
+  // it, else 503), but no reason for fewer experts on the device.
+  enum class InitFailure { kError, kBudget, kBackendOom, kHostOom };
+  // A request's advice where the backend refused a session the admission had room for (kBackendOom, kHostOom):
+  // closing other programs gives memory they hold back, and where it does not (Windows kept refusing the process after
+  // the other program had freed its memory), only a restart did.
+  static constexpr const char* kRefusedAdvice =
+      "If this keeps happening after other programs close, restart flyx (with a shorter --ctx if it happens again).";
   bool init(const plan::SessionPlan& plan, std::string* err, InitFailure* failure = nullptr);
   int capacity() const { return plan_.layout.max_ctx; }
   // The rows a prefill pass of this session takes at most: the engine's passes, no wider than its sequence was made
@@ -72,9 +80,9 @@ class Session {
   // session where it was); attach creates the sequence of `to` and loads the state.  Between them the session has no
   // sequence.  attach refused (false, seq() null: `to` could not be created, or takes no snapshot of the state) leaves
   // the state parked and the session's history as it was, for another layout (*failure: kBackendOom where the device
-  // refused a sequence its ledger had room for); abandon gives them up where none can be made.  detach is save_state
-  // then release_sequence: between those the session keeps its sequence and serves on it as before (only the slot the
-  // save used is forgotten), the parked state then dropped.
+  // refused a sequence its ledger had room for, kHostOom where the host's page-locked memory was refused); abandon
+  // gives them up where none can be made.  detach is save_state then release_sequence: between those the session keeps
+  // its sequence and serves on it as before (only the slot the save used is forgotten), the parked state then dropped.
   struct Parked {
     static constexpr uint64_t kPiece = SnapshotStore::kPieceBytes;
     std::vector<HostBuffer> pieces;

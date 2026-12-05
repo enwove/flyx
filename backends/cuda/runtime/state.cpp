@@ -1499,7 +1499,12 @@ int new_seq(flyx_bmodel* m, const flyx_seq_layout* layout, bool capture_only, fl
     }
   } catch (const std::exception& e) {
     s.reset();
-    return fail_exception(e, "seq_new: ");
+    // The session's page-locked memory refused (OutOfHostMemory: its arena, its pinned buffers) is FLYX_ERR_HOST_OOM:
+    // a server releases a session at rest for it, or answers a request it cannot serve now (503).  Not FLYX_ERR_OOM,
+    // which the load (its calibration's sequence) and a relayout's way back read as the device's room, keeping fewer
+    // experts on it, which asks more of the host; nor anywhere but here (fail_exception's -1 elsewhere).
+    const int rc = fail_exception(e, "seq_new: ");
+    return rc == -1 && dynamic_cast<const OutOfHostMemory*>(&e) ? FLYX_ERR_HOST_OOM : rc;
   }
   *out = s.release();
   return 0;
@@ -2896,8 +2901,12 @@ void seq_free(flyx_seq* s) {
   if (s && s->m && !s->dry && s->st && !s->qsa_layers.empty()) {
     try {
       s->qsa_collect();
-    } catch (const std::exception&) {
-      (void)cudaGetLastError();  // the session's last reuse counts are not added
+    } catch (const std::exception& e) {
+      // A non-sticky error CK left as the runtime's last error (it clears out of memory itself); the session's last
+      // reuse counts are not added.
+      (void)cudaGetLastError();
+      if (s->m->verbose)
+        std::fprintf(stderr, "flyx-cuda: a session freed without its QSA caches' last reuse counts (%s)\n", e.what());
     }
   }
   if (s && s->m && (s->m->opt.qsa_stats || s->m->opt.qsa_trace > 0) && !s->dry && s->st && !s->qsa_layers.empty()) {

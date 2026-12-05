@@ -211,9 +211,11 @@ int g_probe_rows = 0;
 bool g_fault_under_reserve = false, g_faulted = false;
 // And a device whose allocator refuses the scratch sequence where the free memory less its floor does not hold it.
 bool g_scratch_refuse = false;
-// A move's failures: seq_new_in refusals after the next residency change, and the bytes a residency change back up
-// leaves on the device besides (a backend whose way back is not exact; a change down takes them off).
+// A move's failures: seq_new_in refusals after the next residency change (returning g_seq_failure_rc: the device's
+// room, or the session's page-locked host memory), and the bytes a residency change back up leaves on the device
+// besides (a backend whose way back is not exact; a change down takes them off).
 int g_fail_seqs_on_move = 0, g_seq_failures = 0;
+int g_seq_failure_rc = FLYX_ERR_OOM;
 uint64_t g_sticky_bytes = 0, g_weights_extra = 0;
 uint64_t g_shrink_shortfall_per_expert = 0;
 uint64_t g_first_shrink_plateau = 0;
@@ -945,8 +947,10 @@ int hook_seq_new_in(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq** ou
   ++g_seq_new_calls;
   if (g_seq_failures > 0) {
     --g_seq_failures;
-    g_err = "simulated: no room for the session after the residency moved";
-    return FLYX_ERR_OOM;
+    g_err = g_seq_failure_rc == FLYX_ERR_HOST_OOM
+                ? "simulated: the session's page-locked host memory refused after the residency moved"
+                : "simulated: no room for the session after the residency moved";
+    return g_seq_failure_rc;
   }
   if (g_oom_raise_floor > 0) {
     g_reserve_floor = g_oom_raise_floor;
@@ -1340,6 +1344,7 @@ void reset_hooks() {
   g_lose_context_at_launch = g_launches = 0;
   g_context_lost = false;
   g_fail_seqs_on_move = g_seq_failures = 0;
+  g_seq_failure_rc = FLYX_ERR_OOM;
   g_sticky_bytes = g_weights_extra = 0;
   g_shrink_shortfall_per_expert = 0;
   g_first_shrink_plateau = 0;
@@ -3819,8 +3824,10 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
   //   2: that, and the way back leaves more on the device (the residency the field saw grow 283 pages for one expert
   //      and come back with none): fewer experts until the weights are back within their bytes;
   //   3: the layout it left refused once too, by the device beside a ledger with room for it: one expert a layer
-  //      fewer, the layout it left there.
-  for (int failing = 1; failing <= 3; ++failing) {
+  //      fewer, the layout it left there;
+  //   4: both refusals the session's page-locked host memory (FLYX_ERR_HOST_OOM): no expert fewer for it (that would
+  //      ask more of the host), the split undone, the session placed again at it.
+  for (int failing = 1; failing <= 4; ++failing) {
     setup();
     Engine f;
     if (!f.load(model, options(""), &err)) {
@@ -3835,7 +3842,8 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
     const flyx_seq_layout loaded = fs.plan().layout;
     flyx_memory_info held{};
     f.api()->memory(f.bmodel(), &held);
-    g_fail_seqs_on_move = failing == 3 ? 2 : 1;
+    g_fail_seqs_on_move = failing >= 3 ? 2 : 1;
+    g_seq_failure_rc = failing == 4 ? FLYX_ERR_HOST_OOM : FLYX_ERR_OOM;
     if (failing == 2) g_sticky_bytes = g_expert_bytes / 2;
     const std::string what = "a move failing (" + std::to_string(failing) + ")";
     const auto got = request(fs, long_prompt, 32, &r);
@@ -3844,12 +3852,16 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
     const int experts = f.plan_facts(fs.plan()).experts;
     const auto changes = f.plan_changes();
     // 1: nothing changed, none recorded; 2: the split one lower, recorded as the change it is; 3: the split one lower
-    // too, for the layout it left.
+    // too, for the layout it left; 4: the split where it was, no layout left at fewer experts.
+    const bool left_lower = std::any_of(changes.begin(), changes.end(), [](const auto& c) {
+      return c.why.find("the layout it left at") != std::string::npos;
+    });
     const bool noted = failing == 2 ? r.plan_note.rfind("moved", 0) == 0 && changes.size() == 1 &&
                                           changes[0].why.find("the split undone to 2") != std::string::npos
                        : failing == 1 ? r.plan_note.rfind("kept: undone", 0) == 0 && changes.empty()
+                       : failing == 4 ? !left_lower
                                       : !r.plan_note.empty();
-    check(got == want_long && fs.seq() && noted && experts == (failing == 1 ? 3 : 2) &&
+    check(got == want_long && fs.seq() && noted && experts == (failing == 1 || failing == 4 ? 3 : 2) &&
               int(g_used_experts) - 1 == experts && after.weights <= held.weights && g_seq_failures == 0 &&
               fs.plan().layout.device_positions == loaded.device_positions &&
               fs.plan().layout.copy_host == loaded.copy_host &&
@@ -10437,7 +10449,7 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
     const bool init_ok = failed.init(&init_err);
     check(!init_ok && init_err.find("seq_new:") != std::string::npos &&
               init_err.find("simulated late VMM fallback OOM") != std::string::npos &&
-              init_err.find("smaller quantization") != std::string::npos,
+              init_err.find("restart flyx") != std::string::npos,
           "late seq_new_in OOM refuses cleanly with actionable advice: " + init_err);
     check(g_seq_new_calls == 1 && e.options().max_ctx == 8192 && e.budget().device_reserve == (256ull << 20) &&
               e.session_bytes() == expected_session && e.ledger().used() == expected_fixed,

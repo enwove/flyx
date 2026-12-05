@@ -286,7 +286,7 @@ Session* PrefixCache::acquire(const plan::SessionPlan& requested, const std::vec
       }
       cache_room(0, 0, restore());
       if (failure == Session::InitFailure::kError) return nullptr;
-      backend_oom = failure == Session::InitFailure::kBackendOom;
+      backend_oom = failure == Session::InitFailure::kBackendOom || failure == Session::InitFailure::kHostOom;
       if (!backend_oom) return wait(device, host < plan.size.host ? host : host_pg);  // concurrent reservation won
     }
 
@@ -334,8 +334,11 @@ Session* PrefixCache::acquire(const plan::SessionPlan& requested, const std::vec
     }
     if (possible_device < plan.size.device || possible_host < plan.size.host || possible_pg < need_unmapped)
       return wait(possible_device, possible_host < plan.size.host ? possible_host : possible_pg);
-    if (victim == slots_.end())
-      return backend_oom ? nullptr : wait(possible_device, possible_host < plan.size.host ? possible_host : possible_pg);
+    if (victim == slots_.end()) {
+      if (!backend_oom) return wait(possible_device, possible_host < plan.size.host ? possible_host : possible_pg);
+      choice->refused_memory = true;
+      return nullptr;
+    }
     park(victim);
     release(victim);  // checkpoint and release both leases before retrying the allocator
   }

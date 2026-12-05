@@ -56,8 +56,9 @@ extern "C" {
  * ABI 82: optional flyx_backend_api::vision_room.
  * ABI 83: flyx_seq_size::pinned and optional flyx_backend_api::host_pinned (the page-locked memory a session takes, and
  *         what the process holds and may hold in all).
- * ABI 84: flyx_open_options::file_reads (flyx_file_reads: the core's unbuffered reads of the model file at load). */
-#define FLYX_BACKEND_ABI_VERSION 84u
+ * ABI 84: flyx_open_options::file_reads (flyx_file_reads: the core's unbuffered reads of the model file at load).
+ * ABI 85: FLYX_ERR_HOST_OOM (seq_new / seq_new_in: the session's page-locked host memory refused). */
+#define FLYX_BACKEND_ABI_VERSION 85u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1555,9 +1556,14 @@ typedef struct {
  * the call that found it and every later one that touches the device return
  * it, memory() among them, so an engine can ask after any failure; only a new
  * process serves again.  A backend that never returns it is still conforming
- * (an engine treats it as any other error). */
+ * (an engine treats it as any other error).  FLYX_ERR_HOST_OOM (-4, ABI 85):
+ * seq_new or seq_new_in refused for want of host memory (the session's
+ * page-locked memory): a session that cannot be made now, as for FLYX_ERR_OOM,
+ * but no reason to keep less on the device, which would ask more of the host
+ * (an engine that does not know it treats it as any other error). */
 #define FLYX_ERR_OOM (-2)
 #define FLYX_ERR_DEVICE (-3)
+#define FLYX_ERR_HOST_OOM (-4)
 typedef struct flyx_backend_api {
   uint32_t abi_version;
   uint32_t struct_size;

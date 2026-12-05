@@ -829,7 +829,12 @@ Scheduler::Start Scheduler::start(const std::shared_ptr<Job>& job, std::unique_p
       }
       return choice.pressure ? Start::kPressure : Start::kWaits;
     }
-    return failed(*r, "no session: " + err), Start::kOver;
+    JobEvent ev{JobEvent::kError, "no session: " + err, {}, {}, 0};
+    // Memory the backend refused though the admission had room for it: the machine's state now (another program's
+    // memory, or the driver's hold on this process after a shortage), a request to send again (503), as the queue's
+    // other cannot-serve-now answers.
+    ev.unavailable = choice.refused_memory;
+    return failed(*r, std::move(ev)), Start::kOver;
   }
   r->session = s;
   r->assignment = choice.assignment;

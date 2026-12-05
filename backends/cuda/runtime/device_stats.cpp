@@ -349,7 +349,12 @@ void memory_of(const NvmlFigures& n, size_t* free, size_t* total) {
 
 bool gpu_memory(size_t* free, size_t* total) {
   size_t fr = 0, tot = 0;
-  if (cudaMemGetInfo(&fr, &tot) != cudaSuccess) return false;
+  if (mem_get_info(&fr, &tot) != cudaSuccess) {
+    // Not left as the runtime's last error, where the next launch check would read it as its own (a context that
+    // refused a session's stream refused this too: #215's diagnostic run).  A sticky error stays.
+    (void)cudaGetLastError();
+    return false;
+  }
 #if defined(_WIN32)
   bool ready = false;
   {

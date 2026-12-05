@@ -73,6 +73,8 @@ void* device_malloc(size_t bytes);
 cudaError_t create_stream_flags(cudaStream_t* out, unsigned flags);
 cudaError_t create_stream_priority(cudaStream_t* out, unsigned flags, int priority);
 cudaError_t create_event_flags(cudaEvent_t* out, unsigned flags);
+// cudaMemGetInfo, or the loader test's fault injection hook when compiled with FLYX_TEST_DEVICE_ALLOC.
+cudaError_t mem_get_info(size_t* free, size_t* total);
 // Mapped page-locked host memory (cudaHostAlloc, cudaHostAllocMapped), pages of the process's own registered as such
 // (cudaHostRegister, cudaHostRegisterMapped), the device's address of either (cudaHostGetDevicePointer), and whether the
 // current device reads registered pages at the host's address (cudaDevAttrCanUseHostPointerForRegisteredMem: 0 on
@@ -860,7 +862,9 @@ void vmm_limit_expert_staging_for_test(size_t pages);
 // `first + count - 1` answer `error` (a cudaError_t) after the copies ran; `count` 0 disarms.
 void expert_copy_fault_for_test(int first, int count, int error);
 // Testing (a copy refused, as WDDM refuses one while the machine's memory is short): the next flyx_seq::qsa_collect
-// answers `error` (a cudaError_t) after its copies ran, once; 0 disarms.
+// answers `error` (a cudaError_t) after its copies ran, once; 0 disarms.  cudaErrorMemoryAllocation and
+// cudaErrorInvalidValue come from calls the runtime refuses, so its last error is what a real refusal leaves (CK clears
+// out of memory; it keeps an invalid value).
 void qsa_collect_fault_for_test(int error);
 size_t vmm_expert_staging_refusals_for_test();
 // Testing: every request boundary that moves mapped expert pages exchanges at least `pairs` page pairs, the best by
