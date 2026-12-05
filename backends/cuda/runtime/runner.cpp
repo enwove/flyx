@@ -2111,6 +2111,9 @@ static int validate_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
 // than one valid round has already been submitted. Do not recheck the latch mid-batch.
 // take_cold: a failure of the sequence's earlier rounds' cold experts fails this launch.  A batch's members leave it
 // to read (launch_batch checked each before the first went out), which reports it after the rounds it belongs to.
+// The round is a launch of the hybrid's workers (HybridPool::wake: the time between launches is a round's) once it
+// went out (out: its work queued, right after its graph's launch or as a split or eager round's launches begin), its
+// wakes before then watching for its visits only: a round that fails before it went out is no launch.
 static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, bool take_cold = true) {
   s->snap_pos = -1;  // rounds write the round slots
   return guarded([&] {
@@ -2141,13 +2144,18 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, boo
     const Pass& ps = r.ps;
     int row_class = ps.rows >= kHybridTakeWideRows;
     // Its MoE layers may ring the CPU's workers; a round the per-token hybrid runs plain in every row class it can
-    // take (an adaptive round's verify on the device takes either) gives them nothing to watch for.
-    auto wake = [&] {
+    // take (an adaptive round's verify on the device takes either) gives them nothing to watch for.  They watch from
+    // before its work is queued; it is a launch once it went out (out), and woken again for the class of the rows it
+    // runs, no other launch.
+    auto wake = [&](bool as_launch) {
       if (!s->m->offload) return;
       const int classes = p->adaptive() && r.flat < 0 ? 3 : 1 << row_class;
-      s->m->offload->hybrid_wake((ps.hybrid_plain & classes) != classes);
+      s->m->offload->hybrid_wake((ps.hybrid_plain & classes) != classes, as_launch);
     };
-    wake();
+    wake(false);
+    auto out = [&] {
+      wake(true);
+    };
     const auto& key = r.key;
     const int& prefix = r.prefix;
     // Exact reads over pageable K/V stage from pageable host memory via cudaMemcpyAsync (not capturable).
@@ -2272,7 +2280,7 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, boo
       at_checkpoint(&r, p);
       shape_round(&r, s, shared);
       row_class = ps.rows >= kHybridTakeWideRows;
-      wake();
+      wake(false);
     }
     flyx_seq::TimedHybridRound* timed = nullptr;
     if (s->hybrid_timing && !audit) {
@@ -2283,14 +2291,17 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, boo
     }
     if (it != s->graph.end()) {
       if (it->second.split) {
+        out();
         it->second.split->launch(ps);
         copy_ring(s);
       } else {
         CK(round_graph_launch(it->second.exec, s->st));
+        out();
       }
       it->second.used = s->seq_no + 1;
       ++s->graph_stats.from_graph;
     } else {
+      out();
       record();
       ++s->graph_stats.without_graph;
     }

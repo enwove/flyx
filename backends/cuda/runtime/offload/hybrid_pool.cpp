@@ -169,21 +169,24 @@ void HybridPool::awake_at_least(int64_t until) {
   }
 }
 
-void HybridPool::wake(bool hands_off) {
+void HybridPool::wake(bool hands_off, bool launch) {
   // Rounds launch back to back while a sequence decodes, so the time between launches is a round's.  The workers
   // watch for twice the rounds' recent length past this launch: a narrow link's rounds outlast kAwakeMs (PCIe 3.0 x4:
   // 104 ms plain, over 200 ms at width 3), and a visit late in one found the lead asleep, the GPU waiting its whole
   // wait_us and then computing the pairs itself (29% of hand-offs late there at a 25% share, 3% at 50%).
-  const int64_t now = now_ns(), last = last_wake_ns_.exchange(now);
+  const int64_t now = now_ns();
   int64_t round = round_ns_.load(std::memory_order_relaxed);
-  if (last && now - last < int64_t(kRoundMaxMs) * 1000000) {
-    round = round ? (3 * round + (now - last)) / 4 : now - last;
-    round_ns_.store(round, std::memory_order_relaxed);
+  if (launch) {
+    const int64_t last = last_wake_ns_.exchange(now);
+    const bool timed = last && now - last < int64_t(kRoundMaxMs) * 1000000;
+    if (timed) {
+      round = round ? (3 * round + (now - last)) / 4 : now - last;
+      round_ns_.store(round, std::memory_order_relaxed);
+    }
+    round_sample_ns_.store(timed ? now - last : 0, std::memory_order_relaxed);
   }
   if (hands_off) awake_at_least(now + std::max<int64_t>(int64_t(kAwakeMs) * 1000000, 2 * round));
-  round_sample_ns_.store(last && now - last < int64_t(kRoundMaxMs) * 1000000 ? now - last : 0,
-                         std::memory_order_relaxed);
-  launches_.fetch_add(1, std::memory_order_release);
+  if (launch) launches_.fetch_add(1, std::memory_order_release);
   if (hands_off && sleeping_.load()) {
     std::lock_guard lock(sleep_mu_);
     sleep_cv_.notify_all();
