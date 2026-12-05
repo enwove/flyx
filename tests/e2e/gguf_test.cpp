@@ -844,7 +844,9 @@ bool decode_from(Engine& e, Session& s, int32_t first, size_t n, std::vector<int
 // resident) and beside every expert on the GPU (the prompt passes in which Pass::next_fused_attn leaves a streamed
 // attention its own norm; the norm the MoE layer would compute gives the same bits, so this holds the tokens, not
 // which of the two ran), and expert_direct=0, whose CPU path keeps the layers whole (it computes no gate|up stacked at
-// load).
+// load).  The prefill warm-up the backend names (warm_prefill_rows, ABI 88): passes of 256 rows, then twice as many
+// up to the longest, past the rows prefilled, where every weight is on the GPU (and kept whole: expert_direct=0); none
+// with experts on mapped pages or a layer streamed.
 void gpt_oss_mapped(const std::string& dir) {
   const std::string path = dir + "/tiny_gpt_oss_wide.gguf";
   std::vector<std::vector<int32_t>> prompts;
@@ -870,6 +872,23 @@ void gpt_oss_mapped(const std::string& dir) {
       throw std::runtime_error("estimate_load: " + std::string(e.api()->last_error()));
     return est;
   };
+  // The passes the backend names for a load's warm-up, given the longest pass, the alignment and the rows prefilled.
+  auto warm = [](Engine& e, int32_t longest, int32_t align, int32_t prefilled) {
+    int32_t out[32] = {};
+    const auto* api = e.api();
+    const int32_t n = api->warm_prefill_rows ? api->warm_prefill_rows(e.bmodel(), longest, align, prefilled, out, 32)
+                                             : -1;
+    return n < 0 ? std::vector<int32_t>{-1} : std::vector<int32_t>(out, out + n);
+  };
+  const std::vector<int32_t> doubling = {256, 512, 1024, 2048, 4096, 8192};
+  {
+    auto resident = engine(path, "cuda", {.prefill_chunk = 64});
+    check(warm(*resident, 8192, 1, 64) == doubling && warm(*resident, 300, 1, 40) == std::vector<int32_t>({256, 300}) &&
+              warm(*resident, 3000, 64, 256) == std::vector<int32_t>({512, 1024, 2048, 2944}) &&
+              warm(*resident, 64, 1, 64).empty(),
+          "tiny gpt_oss wide, every weight on the GPU: the backend names the warm-up's passes, 256 rows doubling to "
+          "the longest, aligned, past the rows prefilled");
+  }
   const auto want = tokens(*engine(path, "cuda", {.prefill_chunk = 64}));
   check(tokens(*engine(path, "cuda", {.prefill_chunk = 64, .options = "gpu_layers=1"})) == want,
         "tiny gpt_oss wide, its attention layers streamed and every expert on the GPU: full residency's tokens");
@@ -882,6 +901,7 @@ void gpt_oss_mapped(const std::string& dir) {
       return;
     }
     check(tokens(*e) == want, "tiny gpt_oss wide, 8 of 16 experts on the GPU: full residency's tokens");
+    check(warm(*e, 8192, 1, 64).empty(), "tiny gpt_oss wide, 8 of 16 experts on mapped pages: no warm-up named");
     const auto* api = e->api();
     for (const int n : {16, 8}) {
       flyx_residency_cost cost{};
@@ -905,13 +925,23 @@ void gpt_oss_mapped(const std::string& dir) {
           std::string("tiny gpt_oss wide, 8 of 16 experts placed ") + placed + ": full residency's tokens");
   check(std::filesystem::exists(profile), "tiny gpt_oss wide: the mapped split wrote its decode profile");
   std::filesystem::remove_all(profile, ec);
-  check(tokens(*engine(path, "cuda", {.prefill_chunk = 64, .options = "gpu_layers=1,gpu_experts=8"})) == want,
-        "tiny gpt_oss wide, its attention layers streamed and 8 of 16 experts on the GPU: full residency's tokens");
+  {
+    auto streamed = engine(path, "cuda", {.prefill_chunk = 64, .options = "gpu_layers=1,gpu_experts=8"});
+    check(tokens(*streamed) == want,
+          "tiny gpt_oss wide, its attention layers streamed and 8 of 16 experts on the GPU: full residency's tokens");
+    check(warm(*streamed, 8192, 1, 64).empty(), "tiny gpt_oss wide, its attention layers streamed: no warm-up named");
+  }
+  {
+    auto streamed = engine(path, "cuda", {.prefill_chunk = 64, .options = "gpu_layers=1"});
+    check(warm(*streamed, 8192, 1, 64).empty(),
+          "tiny gpt_oss wide, its attention layers streamed beside every expert: no warm-up named");
+  }
   const std::string cpu = "gpu_experts=8,expert_direct=0";
   auto whole = engine(path, "cuda", {.prefill_chunk = 64, .options = cpu});
   const flyx_load_estimate kept = estimate(*whole, cpu);
   check(kept.cpu_experts == 0 && kept.experts_per_layer == 0 && tokens(*whole) == want,
         "tiny gpt_oss wide, expert_direct=0: its layers kept whole (no expert an axis), full residency's tokens");
+  check(warm(*whole, 8192, 1, 64) == doubling, "tiny gpt_oss wide, expert_direct=0 (kept whole): the warm-up named");
 }
 
 // gpt-oss and numerics.md K and F: a prompt's last row gets the same logits, bit for bit, whichever passes of more than

@@ -197,9 +197,10 @@ struct EngineOptions {
   // timings throughout.  FLYX_LEARN_COSTS=0 turns it off.  The output is the same either way.
   bool learn_costs = true;
   bool learn_costs_given = false;
-  // On a GPU, once the load of a model of MXFP4 MoE experts (mxfp4_experts: gpt-oss) succeeds with every weight on the
-  // GPU: prefill passes of 256 rows, then twice as many up to the longest, untimed, so a prompt's first pass of a length
-  // waits for no kernel's module.  FLYX_WARM_PREFILL=0 turns it off.  The output is the same either way.
+  // Once a load succeeds: the prefill passes the backend names for it (flyx_backend_api::warm_prefill_rows; CUDA:
+  // gpt-oss's experts with every expert and layer on the GPU, 256 rows and twice as many up to the longest), untimed,
+  // so a prompt's first pass of a length waits for no kernel's module.  FLYX_WARM_PREFILL=0 turns them off.  The output
+  // is the same either way.
   bool warm_prefill = true;
   bool warm_prefill_given = false;
   // Automatically step down VRAM-heavy optional features on tight GPUs (vision gpu->disk, draft_weights->nvfp4,
@@ -247,8 +248,7 @@ bool open_backend(const EngineOptions& o, std::unique_ptr<os::DynLib>* lib, cons
 // the process: an engine opening it later shares it.
 bool probe_device(const EngineOptions& o, std::string* backend, flyx_device_info* info, std::string* err);
 // Whether the model desc describes has a sparse MoE block whose experts (gate|up, or gate apart, and down) are MXFP4
-// weights (gpt-oss): its prefill passes of an automatic size (prefill_chunk_for) and the load's prefill warm-up
-// (EngineOptions::warm_prefill) go by it.
+// weights (gpt-oss): its prefill passes of an automatic size (prefill_chunk_for) go by it.
 bool mxfp4_experts(const flyx_model_desc& desc);
 // The upper bound on automatic prefill passes of the model desc describes: kAutoMaxMxfp4PrefillRows where it has MXFP4
 // experts, else kAutoMaxPrefillRows.
@@ -920,8 +920,6 @@ class Engine {
   bool layer_major_widened_ = false;  // layer_major_passes widened prefill_chunk_ beyond the plain-pass workspace fit
   int prefill_cap_ = 0;  // the elastic load's cap on prefill passes of an automatic size (0: none)
   int cost_rows_ = 0;    // the cost fit's prefill pass rows (cost_fit=on, core/plan/load_fit.h; 0: the automatic size)
-  // The open's split keeps weights in host memory (its estimate's offload bytes): no prefill warm-up (warm_prefill).
-  bool weights_on_host_ = false;
   plan::Plans plans_;
   std::string drafter_ = "none";            // drafter(): the model's drafters whose rounds the plans have
   std::string active_draft_weights_;        // effective drafter weights precision (nvfp4/q8/exact, or empty)

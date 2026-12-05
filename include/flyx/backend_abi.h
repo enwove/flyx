@@ -61,8 +61,9 @@ extern "C" {
  * ABI 86: flyx_attn_block's q/k/v/o biases, sinks and window; flyx_moe_block's act (flyx_moe_act), act_alpha /
  *         act_limit, gate and up apart and stacked at load, gate_b / up_b / down_b and router_logit_b (gpt-oss).
  * ABI 87: flyx_activations named as PREFILL/DECODE (FLYX_ACT_NVFP4_BF16), and FLYX_ACT_BF16, FLYX_ACT_MXFP8 and
- *         FLYX_ACT_MXFP8_Q8 for MXFP4 weights (--activations). */
-#define FLYX_BACKEND_ABI_VERSION 87u
+ *         FLYX_ACT_MXFP8_Q8 for MXFP4 weights (--activations).
+ * ABI 88: optional flyx_backend_api::warm_prefill_rows (the passes of the load's prefill warm-up). */
+#define FLYX_BACKEND_ABI_VERSION 88u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1872,6 +1873,16 @@ typedef struct flyx_backend_api {
    * Callable before any open.  0 with both set; *cap 0: nothing caps it (pinned_short is then always 0).  NULL: nothing
    * caps it. */
   int (*host_pinned)(uint64_t* usage, uint64_t* cap);
+  /* ABI 88: optional.  The prefill passes the engine runs once on the open model after its load, untimed, on a scratch
+   * sequence (core/speculation/calibrate.h: warm_prefill), given the load's longest pass (`longest`: its passes' rows,
+   * or the context's longest prompt where that is shorter), the passes' alignment (`align`) and the rows the load's
+   * rounds already prefilled (`prefilled`): their rows into out[0 .. n_out - 1], ascending, each a multiple of align,
+   * more than prefilled and at most longest.  A backend names passes where its kernels for this model change with a
+   * pass's rows and load their modules on their first launch, and only under a placement in which such a pass costs
+   * what a request's would (no expert or layer a pass moves over the link).  Returns the passes written (0: none).
+   * NULL: none. */
+  int32_t (*warm_prefill_rows)(flyx_bmodel* m, int32_t longest, int32_t align, int32_t prefilled, int32_t* out,
+                               int32_t n_out);
 } flyx_backend_api;
 
 typedef const flyx_backend_api* (*flyx_backend_entry_fn)(void);

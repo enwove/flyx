@@ -58,9 +58,9 @@ bool costs_plausible(const std::vector<double>& at_short, const std::vector<doub
 // Prefill passes of these lengths on a scratch sequence, untimed: a kernel's first launch loads its module (CUDA's
 // lazy loading), which a process's first prompt of that length would otherwise wait for, where a server that warmed
 // up at start (vLLM's and SGLang's profile runs) does not.  They cost a load what they cost a prompt (Qwen3.8-27B
-// UD-IQ3_XXS's, 256 to 8192 rows on an RTX PRO 6000: 3.6 s), which Engine::load pays for models of MXFP4 MoE experts
-// alone.  The tokens: `prompt` over and over.  What failed, or "" (a warm-up only: a request that fails the same way
-// says so).
+// UD-IQ3_XXS's, 256 to 8192 rows on an RTX PRO 6000: 3.6 s), which Engine::load pays for the passes the backend names
+// alone (flyx_backend_api::warm_prefill_rows).  The tokens: `prompt` over and over.  What failed, or "" (a warm-up
+// only: a request that fails the same way says so).
 std::string warm_prefill(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill,
                          const std::vector<int>& lengths, const std::vector<int32_t>& prompt);
 // Each of `rounds` once on a scratch sequence that first prefills `prompt` (in passes of `chunk` tokens, the prefill

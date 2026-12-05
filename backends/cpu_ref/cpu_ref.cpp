@@ -76,6 +76,10 @@ struct RefModel {
   // Option vision_room=N (tests): the encoder holds N patches of one image, as a GPU short of memory would, so a test
   // caps an image without one (vision_room).  -1: no bound, its buffers being host memory.
   int vision_room = -1;
+  // Option warm_prefill=R:R:... (tests): the prefill passes the load runs once after it (warm_prefill_rows), as a GPU
+  // backend names them for a model whose kernels load on their first launch; none without it, there being nothing to
+  // load here.
+  std::vector<int32_t> warm_prefill;
   mutable std::unordered_map<std::string, double> profile_ms;
   mutable std::mutex mu;  // cache and profile_ms: sessions may run on several threads
 
@@ -1945,7 +1949,7 @@ int probe(flyx_device_info* out) {
   return 0;
 }
 
-// Backend options, "K=V,K=V": profile=0|1, vision_room=N.
+// Backend options, "K=V,K=V": profile=0|1, vision_room=N, warm_prefill=R:R:...
 bool read_options(const char* options, RefModel* m) {
   const std::string all = options ? options : "";
   for (size_t at = 0; at < all.size();) {
@@ -1962,8 +1966,22 @@ bool read_options(const char* options, RefModel* m) {
         return false;
       }
       m->vision_room = std::stoi(n);
+    } else if (kv.rfind("warm_prefill=", 0) == 0) {
+      m->warm_prefill.clear();
+      const std::string rows = kv.substr(13);
+      for (size_t from = 0; from <= rows.size();) {
+        size_t to = rows.find(':', from);
+        if (to == std::string::npos) to = rows.size();
+        const std::string n = rows.substr(from, to - from);
+        if (n.empty() || n.size() > 9 || n.find_first_not_of("0123456789") != std::string::npos || std::stoi(n) < 1) {
+          fail("cpu_ref: warm_prefill takes the rows of passes, R:R:..., not \"" + rows + "\"");
+          return false;
+        }
+        m->warm_prefill.push_back(std::stoi(n));
+        from = to + 1;
+      }
     } else if (!kv.empty()) {
-      fail("cpu_ref: unknown option \"" + kv + "\" (it takes profile=0|1, vision_room=N)");
+      fail("cpu_ref: unknown option \"" + kv + "\" (it takes profile=0|1, vision_room=N, warm_prefill=R:R:...)");
       return false;
     }
   }
@@ -2836,6 +2854,16 @@ int vision_room(flyx_plan* bp, int32_t* out_patches) {
   return 0;
 }
 
+// The passes a load runs after it: the option warm_prefill's, as given (none without it).
+int32_t warm_prefill_rows(flyx_bmodel* bm, int32_t /*longest*/, int32_t /*align*/, int32_t /*prefilled*/, int32_t* out,
+                          int32_t n_out) {
+  const RefModel* m = as_m(bm);
+  if (!m || !out || n_out < 1) return 0;
+  const int32_t n = std::min<int32_t>(n_out, int32_t(m->warm_prefill.size()));
+  std::copy_n(m->warm_prefill.begin(), n, out);
+  return n;
+}
+
 int encode_vision(flyx_plan* bp, const flyx_vision_input* in, float* out_embeds, int32_t out_cap_rows,
                   int32_t* out_rows) {
   RefPlan* p = as_p(bp);
@@ -3322,6 +3350,8 @@ const flyx_backend_api kApi = {
     nullptr,  // seq_limits: a pass is bounded by its plan's rows only
     nullptr,  // keep_lent_pages: it moves no pages
     vision_room,
+    nullptr,  // host_pinned: it pins no memory for a device
+    warm_prefill_rows,
 };
 
 }  // namespace

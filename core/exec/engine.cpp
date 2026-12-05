@@ -4720,7 +4720,6 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     }
     t[5] = os::now_ms();
     opened = ok;
-    weights_on_host_ = open_pinned || open_pageable;
     // The arithmetic bind applied, where it can differ from the estimate's: plain decoding's own load's (Probe::plain)
     // is the one the drafter's tokens must keep.
     if (ok && (expert_fit || plain_probe_experts || probe == Probe::plain) && api_->plan_apply) {
@@ -5970,27 +5969,28 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                 *keep_final < *room_cached ? "lowered" : "raised", gb(*keep_final).c_str());
   }
 
-  // Prefill passes past the rounds' rows (these prefilled the calibration prompt's 64), for a model of MXFP4 MoE experts
-  // where the device loads kernels on their first launch (a GPU), once the load has succeeded: 256 rows, then twice as
-  // many up to the longest pass a prompt in the context runs (the passes' rows, or the context's longest prompt where
-  // that is shorter: prompt_limit), the expert pass kernels' tiles changing with the rows an expert gets (gpt-oss-20b
-  // on an RTX PRO 6000: 106.6 ms for its first pass of more than 384 rows, 32.5 ms once loaded).  Not where the split
-  // keeps weights in host memory: each pass then moves its cold experts or layers over the link first (seconds a pass
-  // for gpt-oss-120b's experts beside a 32 GB GPU, for tens of ms of a first prompt's).  Other models' kernels
-  // change with the rows too (the tuning tables' GEMM tiles past 128 rows; at 512 the GEMMs' of NVFP4 inputs and, over
-  // FP8 caches, the grouped flash kernel's), but their first prompt gains 0 to 3 ms for seconds of load (Qwen3.8-27B
-  // UD-IQ3_XXS: 3.6 s on an RTX PRO 6000, 12.3 s on an A100 80GB).
+  // The prefill passes the backend names for this load (warm_prefill_rows, ABI 88: where its kernels change with a
+  // pass's rows and load on their first launch, and no pass moves a weight over the link), once the load has
+  // succeeded, untimed: a prompt's first pass of a length then waits for no kernel's module.  It is given the longest
+  // pass a prompt in the context runs (the passes' rows, or the context's longest prompt where that is shorter:
+  // prompt_limit), the passes' alignment and the rows the load's rounds already prefilled (the calibration prompt's).
   const double warm_t0 = os::now_ms();
-  if (device_.sm_major > 0 && opt_.warm_prefill && mxfp4_experts(model_->desc()) && !weights_on_host_) {
-    std::vector<int> lengths;
-    const int longest = std::min(prefill_chunk_, prompt_limit(opt_.max_ctx));
-    for (int n = 256; n < 2 * longest; n *= 2) {
-      const int len = std::min(n, longest) / prefill_align_ * prefill_align_;
-      if (len > 64 && (lengths.empty() || len > lengths.back())) lengths.push_back(len);
+  if (opt_.warm_prefill && api_->warm_prefill_rows) {
+    constexpr int kMostWarmPasses = 32;
+    int32_t rows[kMostWarmPasses] = {};
+    const int named = api_->warm_prefill_rows(bm_, std::min(prefill_chunk_, prompt_limit(opt_.max_ctx)), prefill_align_,
+                                              calib_pass_rows_, rows, kMostWarmPasses);
+    const std::vector<int> lengths(rows, rows + std::clamp(named, 0, kMostWarmPasses));
+    if (!lengths.empty()) {
+      if (opt_.verbose) {
+        std::string list;
+        for (int n : lengths) list += (list.empty() ? "" : ", ") + std::to_string(n);
+        log::info("flyx: prefill warm-up: passes of %s rows", list.c_str());
+      }
+      if (const std::string why = spec::warm_prefill(api_, bm_, plans_.prefill, lengths, calibration_prompt());
+          !why.empty() && opt_.verbose)
+        log::info("flyx: prefill warm-up stopped at %s", why.c_str());
     }
-    if (const std::string why = spec::warm_prefill(api_, bm_, plans_.prefill, lengths, calibration_prompt());
-        !why.empty() && opt_.verbose)
-      log::info("flyx: prefill warm-up stopped at %s", why.c_str());
   }
   const double warm_ms = os::now_ms() - warm_t0;
 

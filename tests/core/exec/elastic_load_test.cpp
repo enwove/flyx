@@ -262,6 +262,7 @@ struct ScopedFakeClock {
   ScopedFakeClock& operator=(const ScopedFakeClock&) = delete;
 };
 std::vector<int> g_pass_rows;  // the rows of every prefill pass since the last clear
+std::vector<int> g_unsampled_passes;  // ... of those with no token chosen (the warm-up's: spec::warm_prefill)
 // The estimate sizes the runtime (ABI 63) as the device here takes it: a session g_session_bytes, a prefill pass
 // g_ws_per_row bytes a row.  False: it leaves them to min_runtime_bytes.
 bool g_est_runtime = false;
@@ -1090,6 +1091,7 @@ int hook_prefill(flyx_plan* p, flyx_seq* s, const int32_t* tokens, int32_t n, co
   }
   if (g_seq_alloc_on_prefill && g_seq_alloc_live == 0) g_seq_alloc_live = g_seq_alloc_on_prefill;
   g_pass_rows.push_back(n);
+  if (!g) g_unsampled_passes.push_back(n);
   auto wait_or_advance_ms = [](int ms) {
     if (ms <= 0) return;
     if (g_fake_clock.load(std::memory_order_acquire)) {
@@ -1211,6 +1213,7 @@ void reset_hooks() {
   g_mock_read_seq = nullptr;
   g_prefill_module_bytes = 0;
   g_prefill_module_charged = false;
+  g_unsampled_passes.clear();
   g_size_max_rows = g_prefill_rows = g_align = 0;
   g_custom_memory = false;
   g_mem_weights = 0;
@@ -7945,6 +7948,116 @@ void test_layer_major_tail(const std::string& model, flyx_backend_api& delegated
         "a 257-token layer-major prompt keeps the one-row tail on the rounds' arithmetic");
 }
 
+// The passes the backend names for a load's prefill warm-up (warm_prefill_rows, ABI 88), its calls' arguments.
+std::vector<int32_t> g_warm_named;
+struct WarmCall {
+  int32_t longest, align, prefilled;
+};
+std::vector<WarmCall> g_warm_calls;
+int32_t hook_warm_prefill_rows(flyx_bmodel*, int32_t longest, int32_t align, int32_t prefilled, int32_t* out,
+                               int32_t n_out) {
+  g_warm_calls.push_back({longest, align, prefilled});
+  const int32_t n = std::min<int32_t>(n_out, int32_t(g_warm_named.size()));
+  std::copy_n(g_warm_named.begin(), n, out);
+  return n;
+}
+
+// The load's prefill warm-up runs the passes the backend names (warm_prefill_rows, ABI 88), each once with no token
+// chosen, after the load: exactly those, given the load's longest pass, the passes' alignment and the rows the
+// calibration prompt prefilled; none where the entry is null or names none, and with EngineOptions::warm_prefill off
+// (FLYX_WARM_PREFILL=0) none, the entry not asked.  On cpu_ref itself, the passes its test option warm_prefill names.
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__)
+__attribute__((noinline))
+#endif
+void test_prefill_warm_up(const std::string& model, flyx_backend_api& delegated) {
+  const auto saved = delegated.warm_prefill_rows;
+  struct Run {
+    bool loaded = false;
+    int chunk = 0;
+    std::vector<int> warmed;
+    std::vector<WarmCall> calls;
+    std::string err;
+  };
+  auto load = [&](bool entry, std::vector<int32_t> named, bool warm) {
+    reset_hooks();
+    delegated.warm_prefill_rows = entry ? hook_warm_prefill_rows : nullptr;
+    g_warm_named = std::move(named);
+    g_warm_calls.clear();
+    EngineOptions eo;
+    eo.backend = "test-host-kv";
+    eo.prefill_chunk = 512;
+    eo.max_ctx = 2048;
+    eo.ctx_given = true;
+    eo.speculative = false;
+    eo.warm_prefill = warm;
+    eo.warm_prefill_given = true;
+    Run r;
+    Engine e;
+    r.loaded = e.load(model, eo, &r.err);
+    r.chunk = r.loaded ? e.prefill_chunk() : 0;
+    r.warmed = g_unsampled_passes;
+    r.calls = g_warm_calls;
+    return r;
+  };
+  const Run named = load(true, {128, 384}, true);
+  check(named.loaded && named.warmed == std::vector<int>({128, 384}),
+        "the warm-up runs the passes the backend names, each once with no token chosen: " + named.err);
+  const bool asked = named.calls.size() == 1 && named.calls[0].longest == named.chunk &&
+                     named.calls[0].align >= 1 && named.chunk % named.calls[0].align == 0 &&
+                     named.calls[0].prefilled > 0 && named.calls[0].prefilled <= 64;
+  check(asked, "the entry is asked once, with the load's longest pass (" + std::to_string(named.chunk) +
+                   " rows), its alignment and the calibration prompt's rows (" +
+                   (named.calls.empty() ? std::string("not asked")
+                                        : std::to_string(named.calls[0].longest) + ", " +
+                                              std::to_string(named.calls[0].align) + ", " +
+                                              std::to_string(named.calls[0].prefilled)) +
+                   ")");
+  const Run none = load(true, {}, true);
+  check(none.loaded && none.warmed.empty() && none.calls.size() == 1,
+        "an entry naming no pass: no warm-up: " + none.err);
+  const Run null_entry = load(false, {128, 384}, true);
+  check(null_entry.loaded && null_entry.warmed.empty(), "a null entry: no warm-up: " + null_entry.err);
+  const Run off = load(true, {128, 384}, false);
+  check(off.loaded && off.warmed.empty() && off.calls.empty(),
+        "warm_prefill off (FLYX_WARM_PREFILL=0): no warm-up, the backend not asked: " + off.err);
+  delegated.warm_prefill_rows = saved;
+  g_warm_named.clear();
+
+  // cpu_ref itself (no hook): its test option warm_prefill=R:R:... names those passes, none without it; the load's log
+  // says which it ran.
+  if (!g_backend || std::string_view(g_backend->name) != "cpu_ref") return;
+  static std::vector<std::string> said;
+  auto direct = [&](const char* options, bool warm) {
+    said.clear();
+    log::set_sink([](log::Level, std::string_view msg) {
+      if (msg.starts_with("flyx: prefill warm-up")) said.emplace_back(msg);
+    });
+    EngineOptions eo;
+    eo.backend = "cpu_ref";
+    eo.backend_options = options;
+    eo.prefill_chunk = 512;
+    eo.max_ctx = 2048;
+    eo.ctx_given = true;
+    eo.speculative = false;
+    eo.verbose = 1;
+    eo.warm_prefill = warm;
+    eo.warm_prefill_given = true;
+    Engine e;
+    std::string err;
+    const bool loaded = e.load(model, eo, &err);
+    log::set_sink(nullptr);
+    return loaded ? said : std::vector<std::string>{"the load failed: " + err};
+  };
+  const auto named_by_option = direct("warm_prefill=128:384", true);
+  check(named_by_option == std::vector<std::string>{"flyx: prefill warm-up: passes of 128, 384 rows"},
+        "cpu_ref's test option warm_prefill=128:384: the warm-up runs those passes" +
+            (named_by_option.empty() ? std::string() : ": " + named_by_option[0]));
+  check(direct("", true).empty(), "cpu_ref without the option: no warm-up");
+  check(direct("warm_prefill=128:384", false).empty(), "cpu_ref's option with warm_prefill off: no warm-up");
+}
+
 #if defined(_MSC_VER)
 __declspec(noinline)
 #elif defined(__GNUC__)
@@ -12324,6 +12437,7 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
     test_reclaim_invariants(model, delegated);
     test_host_keep_engine_path(model);
     test_layer_major_tail(model, delegated);
+    test_prefill_warm_up(model, delegated);
     test_pr129_review_fixes(model, delegated);
     // Verify Engine passes expected round_rows to open_options: 1 for plain and lookup-only, median+1 for adaptive
     // drafter, and width+1 for pinned drafter width.

@@ -2205,6 +2205,11 @@ RowBufs layer_major_slot(const flyx_bmodel* m, const RowBufs& b, int slot, int f
 // The ABI's prefill_rows_like (70): the rows of a layer-major pass whose buffers take no more than a plain pass of
 // `rows` rows; `rows` where passes run as one or no prefill plan was lowered yet.
 int32_t prefill_rows_like(flyx_bmodel* m, int32_t rows, int32_t given);
+// The ABI's warm_prefill_rows (88): the prefill passes a load runs once after it, on a model of MXFP4 pass experts
+// (RowNeeds::moe_mxfp4) that keeps every expert and layer on the GPU (no OffloadRuntime), where CUDA loads a kernel's
+// module on its first launch (lazy_module_loading); none otherwise.
+int32_t warm_prefill_rows(flyx_bmodel* m, int32_t longest, int32_t align, int32_t prefilled, int32_t* out,
+                          int32_t n_out);
 // The sub-passes' rows of a layer-major pass: the option's, or auto's choice; 0: none (passes run as one).
 int layer_major_sub_rows(const flyx_bmodel* m);
 // The sub-passes' rows plan p's passes run in: the shared buffers' layer-major layout (LayerMajor::sub_rows), 0 for a
@@ -2284,6 +2289,10 @@ GraphSize graph_size(cudaGraph_t g, const GraphPrices& price);
 // instantiated or run.  The load's warm-up of the kernels its rounds will run: the round graphs it captures to size
 // them (round_graph_size) and the copy's attention kernels (prepare_strata_advice).
 void load_graph_kernels(cudaGraph_t g);
+// Whether CUDA loads a kernel's module at its first launch (lazy module loading, the driver's default) rather than
+// every module with the context (CUDA_MODULE_LOADING=EAGER): false only where the driver says eager
+// (cuModuleGetLoadingMode), asked once a process.
+bool lazy_module_loading();
 void plan_lowered(flyx_bmodel* m, const flyx_plan* p);
 void plan_counted(flyx_bmodel* m, const flyx_plan* p, size_t bytes);
 void forget_graphs(flyx_bmodel* m, const flyx_plan* p);

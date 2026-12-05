@@ -7,9 +7,8 @@
 // token: 80 rows; Inkling-2-Mini's; Qwen3.8-Flash-Coder's Q8_0), one MXFP4 weight of two, dense models and blocks of
 // other kinds whatever their fields read as an MoE block's keep the memory's rule; MXFP4 experts at 256 rows (128
 // experts, 8 a token; 160, 10 a token) or more (gpt-oss-20b's 32, 4 a token) take 8192 from 48 GB alone; one MoE block
-// of MXFP4 experts among others is enough, and one starved one among others.  mxfp4_experts (the models the load's
-// prefill warm-up runs for) on the same descriptions.  Descriptions of blocks and weights alone (no model file, no
-// backend).
+// of MXFP4 experts among others is enough, and one starved one among others.  mxfp4_experts on the same descriptions.
+// Descriptions of blocks and weights alone (no model file, no backend).
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -139,7 +138,7 @@ int main() {
   for (const Case& c : cases) {
     const std::string n = c.name;
     check(flyx::mxfp4_experts(desc_of(*c.blocks)) == c.mxfp4,
-          n + (c.mxfp4 ? ": MXFP4 experts (the load's prefill warm-up)" : ": no MXFP4 experts (no prefill warm-up)"));
+          n + (c.mxfp4 ? ": MXFP4 experts" : ": no MXFP4 experts"));
     const int roomy = c.mxfp4 ? 8192 : 4096, starved = c.few_rows ? 8192 : 4096;
     check(rows(96, *c.blocks) == roomy && rows(48, *c.blocks) == roomy,
           n + (c.mxfp4 ? ": 8192 rows from 48 GB" : ": 4096 rows from 48 GB too"));
