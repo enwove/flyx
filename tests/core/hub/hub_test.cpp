@@ -3,12 +3,14 @@
 // picks in a repository; a cache with two snapshots of a repository (both listed, the old commit's file loaded by
 // name@commit offline, files deleted with their blobs only where no other snapshot reads them); and fetching from a
 // fake Hub on this machine (HF_ENDPOINT): the files in huggingface_hub's cache layout, found again without a request and offline, a fetch cut short going on with the pieces it lacks, a
-// corrupted piece refused by the hash, a storage address that stops working.  Skipped (77) where libcurl is missing.
+// corrupted piece refused by the hash, a storage address that stops working; an adapter's files read without a fetch
+// (GET /v1/hub/lora), from the cache only where an entry is its blob.  Skipped (77) where libcurl is missing.
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -1317,6 +1319,22 @@ void fetch_room(const fs::path& tmp) {
 }
 
 // ---- a fake Hub ------------------------------------------------------------------------------------------------
+// A LoRA adapter's files as PEFT saves them (its config; its weights, a safetensors file of one tensor), and two
+// folders' configs and weights that are one name on a case-insensitive file system.
+std::map<std::string, std::string> adapter_files() {
+  const std::string header = R"({"a":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}})";
+  const uint64_t n = header.size();
+  std::string weights(8, '\0');
+  std::memcpy(weights.data(), &n, 8);
+  weights += header + std::string(4, '\0');
+  return {{"adapter_config.json", R"({"r": 8})"},
+          {"adapter_model.safetensors", weights},
+          {"Cased/adapter_config.json", "upper"},
+          {"cased/adapter_config.json", "lower"},
+          {"Cased/adapter_model.safetensors", weights},
+          {"cased/adapter_model.safetensors", weights}};
+}
+
 struct FakeHub {
   const std::string commit = "0123456789abcdef0123456789abcdef01234567";
   std::map<std::string, std::string> files;  // path -> content
@@ -1328,6 +1346,7 @@ struct FakeHub {
   const std::map<std::string, std::string>& flyx_repo(const std::string& name) const {
     return name == "Cold-flyx" ? cold : aliased;
   }
+  const std::map<std::string, std::string> adapter = adapter_files();
   httplib::Server http;
   int port = 0;
   std::thread serving;
@@ -1461,6 +1480,24 @@ struct FakeHub {
       std::string body = it->second;
       body[(32u << 20) + 100] ^= 1;  // in the second piece
       res.set_content(body, "application/octet-stream");
+    });
+    // A LoRA adapter's repository, its weights in LFS
+    http.Get("/api/models/acme/Adapter-LoRA/revision/main", [this](const httplib::Request&, httplib::Response& res) {
+      nlohmann::json sib = nlohmann::json::array();
+      for (const auto& [path, content] : adapter) {
+        const std::string id = sha(content, true);
+        nlohmann::json f = {{"rfilename", path}, {"size", content.size()}, {"blobId", id.substr(0, 40)}};
+        if (path.ends_with(".safetensors")) f["lfs"] = {{"sha256", id}, {"size", content.size()}};
+        sib.push_back(f);
+      }
+      res.set_content(nlohmann::json({{"sha", commit}, {"siblings", sib}}).dump(), "application/json");
+    });
+    http.Get(R"(/acme/Adapter-LoRA/resolve/([0-9a-f]+)/(.*))",
+             [this](const httplib::Request& q, httplib::Response& res) {
+      ++storage;
+      const auto it = adapter.find(q.matches[2].str());
+      if (it == adapter.end()) return void(res.status = 404);
+      res.set_content(it->second, "application/octet-stream");  // httplib answers the request's range of it
     });
     port = http.bind_to_any_port("127.0.0.1");
     serving = std::thread([this] { http.listen_after_bind(); });
@@ -1887,6 +1924,88 @@ void fetching(const fs::path& tmp) {
   }
 }
 
+// GET /v1/hub/lora's reads of an adapter's files without fetching them (read_text, safetensors_header): from the
+// Hub's listing, the cache's entry where fetch would serve it as the file (a link to the file's blob), never another
+// of the file's length; from the cache alone, the entry of its length; a file fetch refuses (one name with another of
+// the repository's paths on a case-insensitive file system) refused, though the Hub has its bytes.
+void previews(const fs::path& tmp) {
+  FakeHub hub;
+  set_env("HF_ENDPOINT", "http://127.0.0.1:" + std::to_string(hub.port));
+  set_env("HF_TOKEN", "");
+  set_env("HF_HUB_OFFLINE", "");
+  set_env("HF_HUB_CACHE", from_path(tmp));
+  constexpr uint64_t kMax = 64u << 10;
+  flyx::hub::Repo r;
+  std::string err, text, header;
+  check(flyx::hub::describe("acme/Adapter-LoRA", "main", &r, &err) && !r.from_cache,
+        "the adapter's repository, from the Hub: " + err);
+  const auto file = [](const flyx::hub::Repo& in, const std::string& path) {
+    for (const auto& f : in.files)
+      if (f.path == path) return f;
+    return flyx::hub::RepoFile{};
+  };
+  const auto config = file(r, "adapter_config.json"), weights = file(r, "adapter_model.safetensors");
+  const std::string& config_text = hub.adapter.at("adapter_config.json");
+  const std::string& st = hub.adapter.at("adapter_model.safetensors");
+  const std::string st_header = st.substr(8, st.size() - 12);
+  check(flyx::hub::read_text(r, config, kMax, &text, &err) && text == config_text &&
+            flyx::hub::safetensors_header(r, weights, &header, &err) && header == st_header,
+        "nothing cached: the Hub's config and header: " + err);
+  // Entries of the files' lengths that are not their blobs (a case-insensitive file system's own folding put another
+  // file's bytes under the name, or they were damaged): the Hub's bytes, not the entries'.
+  const fs::path snap = to_path(flyx::hub::snapshot_dir(r));
+  fs::create_directories(snap);
+  std::string other_config = config_text, other_st = st;
+  other_config.replace(other_config.find('8'), 1, "9");
+  other_st.replace(other_st.find("F32"), 3, "F16");
+  std::ofstream(snap / "adapter_config.json", std::ios::binary) << other_config;
+  std::ofstream(snap / "adapter_model.safetensors", std::ios::binary) << other_st;
+  text.clear(), header.clear();
+  bool ok = flyx::hub::read_text(r, config, kMax, &text, &err);
+  check(ok && text == config_text,
+        "an entry of the config's length that is not its blob: the Hub's config, not the entry's (" + text + ")");
+  ok = flyx::hub::safetensors_header(r, weights, &header, &err);
+  check(ok && header == st_header,
+        "an entry of the weights' length that is not their blob: the Hub's header, not the entry's (" + header + ")");
+  // Fetched, the entries the files' blobs: read where they are, with no request (where the volume makes links).
+  std::error_code ec;
+  fs::remove(snap / "adapter_config.json", ec), fs::remove(snap / "adapter_model.safetensors", ec);
+  std::vector<std::string> paths;
+  check(flyx::hub::fetch(r, {config, weights}, &paths, {}, nullptr, &err) && paths.size() == 2,
+        "the adapter fetched: " + err);
+  const fs::path blobs = snap.parent_path().parent_path() / "blobs";
+  const bool linked = fs::equivalent(snap / "adapter_config.json", blobs / config.blob_id, ec) && !ec &&
+                      fs::equivalent(snap / "adapter_model.safetensors", blobs / sha(st, true), ec) && !ec;
+  const int asked = hub.storage;
+  text.clear(), header.clear();
+  check(flyx::hub::read_text(r, config, kMax, &text, &err) && text == config_text &&
+            flyx::hub::safetensors_header(r, weights, &header, &err) && header == st_header,
+        "fetched: its config and header: " + err);
+  if (linked) check(hub.storage == asked, "fetched: both read from the entries, the files' blobs, with no request");
+  else std::printf("note: %s holds copies, not links: both read from the Hub\n", from_path(snap).c_str());
+  // A folder's config and weights, each one name with another's on a case-insensitive file system: refused, as
+  // fetch refuses them.
+  check(!flyx::hub::read_text(r, file(r, "Cased/adapter_config.json"), kMax, &text, &err) &&
+            err.find("is the same name as another of its files on a case-insensitive file system") != std::string::npos,
+        "a config one name with another's on a case-insensitive file system: refused, as fetch refuses it: " + err);
+  err.clear();
+  check(!flyx::hub::safetensors_header(r, file(r, "Cased/adapter_model.safetensors"), &header, &err) &&
+            err.find("is the same name as another of its files on a case-insensitive file system") != std::string::npos,
+        "weights one name with another's on a case-insensitive file system: refused, as fetch refuses them: " + err);
+  // Offline, from the cache: the entries of the files' lengths, as fetch serves them.
+  set_env("HF_HUB_OFFLINE", "1");
+  flyx::hub::Repo cached;
+  check(flyx::hub::describe("acme/Adapter-LoRA", "main", &cached, &err) && cached.from_cache,
+        "offline, the adapter from the cache: " + err);
+  text.clear(), header.clear();
+  check(flyx::hub::read_text(cached, file(cached, "adapter_config.json"), kMax, &text, &err) && text == config_text &&
+            flyx::hub::safetensors_header(cached, file(cached, "adapter_model.safetensors"), &header, &err) &&
+            header == st_header,
+        "offline: its config and header from the cache: " + err);
+  set_env("HF_HUB_OFFLINE", "");
+  set_env("HF_HUB_CACHE", "");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1938,5 +2057,6 @@ int main(int argc, char** argv) {
   }
 #endif
   fetching(tmp.path / "fetch");
+  previews(tmp.path / "previews");
   return flyx::test::finish("hub_test");
 }

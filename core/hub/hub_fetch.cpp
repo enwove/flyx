@@ -700,6 +700,35 @@ bool file_of(const Repo& r, const RepoFile& f, fs::path* local, os::HttpGet* g, 
   g->connect_timeout_s = 10, g->stall_timeout_s = 20;
   return true;
 }
+
+// The name of f's blob in the cache: the Hub's id of it (its SHA-256, else git's id).
+std::string blob_name(const RepoFile& f) { return f.sha256.empty() ? f.blob_id : detail::lower(f.sha256); }
+
+// A snapshot entry that is this revision's file. From the Hub's listing it is the file's blob (a link to it, a hard
+// link): a length alone does not tell it from another of the same length that a case-insensitive file system's own
+// folding (Unicode's, which fs_key leaves alone) placed under its name.  From the cache, where nothing tells a
+// file's id, its length.
+bool placed(const Repo& r, const fs::path& entry, const RepoFile& f, const fs::path& blob) {
+  if (!detail::has_size(entry, f.size)) return false;
+  std::error_code ec;
+  return r.from_cache || (fs::equivalent(entry, blob, ec) && !ec);
+}
+
+// Why no file of path is served: a case-insensitive file system names it as another of r's paths.
+std::string aliased_why(const Repo& r, const std::string& path) {
+  return r.id + ": " + path + " is the same name as another of its files on a case-insensitive file system (case, " +
+         "trailing spaces or dots): neither is served";
+}
+
+// Whether a read of f's bytes without fetching it (read_text, safetensors_header) takes the cache's entry, local:
+// where fetch would serve that entry as the file (placed), its blob a path allowed; else the Hub's bytes are read.
+bool reads_entry(const Repo& r, const RepoFile& f, const fs::path& local, const PathAllowFn& allow_path) {
+  if (r.from_cache) return placed(r, local, f, {});
+  const std::string id = blob_name(f);
+  if (!detail::hex_id(id)) return false;
+  const fs::path blob = detail::repo_dir(r.id) / "blobs" / id;
+  return (!allow_path || allow_path(from_path(blob))) && placed(r, local, f, blob);
+}
 }  // namespace
 
 bool read_text(const Repo& r, const RepoFile& f, uint64_t max, std::string* text, std::string* err,
@@ -710,7 +739,8 @@ bool read_text(const Repo& r, const RepoFile& f, uint64_t max, std::string* text
   if (f.size > max) return *err = f.path + ": " + std::to_string(f.size) + " bytes, more than " + std::to_string(max), false;
   if (allow_path && !allow_path(from_path(local)))
     return *err = from_path(local) + ": path is not allowed by remote path policy", false;
-  if (detail::has_size(local, f.size)) {
+  if (is_aliased(r, f.path)) return *err = aliased_why(r, f.path), false;  // as fetch refuses it
+  if (reads_entry(r, f, local, allow_path)) {
     std::ifstream in(local, std::ios::binary);
     text->assign(size_t(f.size), '\0');
     if (!in.read(text->data(), std::streamsize(f.size))) return *err = f.path + ": cannot read it", false;
@@ -746,8 +776,9 @@ bool safetensors_header(const Repo& r, const RepoFile& f, std::string* header, s
   if (!file_of(r, f, &local, &file, err)) return false;
   if (allow_path && !allow_path(from_path(local)))
     return *err = from_path(local) + ": path is not allowed by remote path policy", false;
+  if (is_aliased(r, f.path)) return *err = aliased_why(r, f.path), false;  // as fetch refuses it
   constexpr uint64_t kMax = modelfile::kSafetensorsHeaderMaxBytes;  // what a load of the file reads
-  if (detail::has_size(local, f.size)) {
+  if (reads_entry(r, f, local, allow_path)) {
     std::ifstream in(local, std::ios::binary);
     uint64_t n = 0;
     if (!in.read(reinterpret_cast<char*>(&n), 8) || n > kMax || n + 8 > f.size)
@@ -847,34 +878,21 @@ bool fetch(const Repo& r, const std::vector<RepoFile>& files, std::vector<std::s
   std::vector<Missing> missing;
   std::set<std::string> aliased;  // the names a case-insensitive file system gives r.aliased
   for (const std::string& p : r.aliased) aliased.insert(detail::fs_key(p));
-  // A snapshot entry that is this revision's file. From the Hub's listing it is the file's blob (a link to it, a hard
-  // link): a length alone does not tell it from another of the same length that a case-insensitive file system's own
-  // folding (Unicode's, which fs_key leaves alone) placed under its name.  From the cache, where nothing tells a
-  // file's id, its length.
-  const auto placed = [&](const fs::path& dst, const RepoFile& f, const fs::path& blob) {
-    if (!detail::has_size(dst, f.size)) return false;
-    std::error_code ec;
-    return r.from_cache || (fs::equivalent(dst, blob, ec) && !ec);
-  };
   for (const RepoFile& f : files) {
     if (!detail::safe_path(f.path)) return paths->clear(), *err = r.id + ": unsafe file path: " + f.path, false;
     // One snapshot entry for both on a case-insensitive file system: either's bytes could be the other's.
-    if (aliased.count(detail::fs_key(f.path)))
-      return paths->clear(),
-             *err = r.id + ": " + f.path + " is the same name as another of its files on a case-insensitive file "
-                                           "system (case, trailing spaces or dots): neither is served",
-             false;
+    if (aliased.count(detail::fs_key(f.path))) return paths->clear(), *err = aliased_why(r, f.path), false;
     const fs::path dst = snap / to_path(f.path);
     for (fs::path p = dst; !p.empty() && p != snap; p = p.parent_path())
       if (!check_allow(p)) return false;
     paths->push_back(from_path(dst));
     meter.total += f.size;
-    const std::string id = f.sha256.empty() ? f.blob_id : detail::lower(f.sha256);
+    const std::string id = blob_name(f);
     if (!r.from_cache && !detail::hex_id(id))
       return paths->clear(), *err = r.id + ": " + f.path + " has no id on the Hub", false;
     const fs::path blob = r.from_cache ? fs::path() : blobs / id;
     if (!r.from_cache && !check_allow(blob)) return false;
-    if (placed(dst, f, blob)) {
+    if (placed(r, dst, f, blob)) {
       meter.done += f.size;
       meter.file = f.path;
       continue;
@@ -905,7 +923,7 @@ bool fetch(const Repo& r, const std::vector<RepoFile>& files, std::vector<std::s
     if (!lock_blob(lock, stop, err)) return false;
     meter.file = f->path;
     const auto dst = snap / to_path(f->path);
-    if (placed(dst, *f, blob)) {  // the owner already placed this revision's file
+    if (placed(r, dst, *f, blob)) {  // the owner already placed this revision's file
       meter.done += f->size;
       continue;
     }

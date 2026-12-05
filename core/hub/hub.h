@@ -228,13 +228,16 @@ bool fetch(const Repo& r, const std::vector<RepoFile>& files, std::vector<std::s
            const ProgressFn& progress, const std::atomic<bool>* stop, std::string* err,
            const PathAllowFn& allow_path = {});
 // A safetensors file's header (its JSON) at r.commit without the file: two ranged requests (its length, then the
-// header, at most 16 MiB); from the cache when the file is there.  false, with *err, when neither has it.
+// header, at most 16 MiB); from the cache where fetch would serve its entry there as the file (from the Hub's listing,
+// a link to its blob; from the cache alone, its length).  false, with *err, when neither has it, or where fetch
+// refuses the file (a name a case-insensitive file system gives another of r's paths).
 bool safetensors_header(const Repo& r, const RepoFile& f, std::string* header, std::string* err,
                         const PathAllowFn& allow_path = {});
 // Best-effort bounded metadata prefix of an uncached GGUF. Empty when offline or the range is unavailable.
 std::string gguf_prefix(const Repo& r, const RepoFile& f, const PathAllowFn& allow_path = {});
-// A small file's text at r.commit, from the cache when it is there, else from the Hub into memory alone (the cache is
-// left as it was).  false, with *err, for a file of more than `max` bytes or one neither has.
+// A small file's text at r.commit, from the cache where fetch would serve its entry there as the file (as
+// safetensors_header), else from the Hub into memory alone (the cache is left as it was).  false, with *err, for a
+// file of more than `max` bytes, one neither has, or one fetch refuses.
 bool read_text(const Repo& r, const RepoFile& f, uint64_t max, std::string* text, std::string* err,
                const PathAllowFn& allow_path = {});
 // Where r.commit's files are (or will be): <cache>/models--org--name/snapshots/<commit>.
