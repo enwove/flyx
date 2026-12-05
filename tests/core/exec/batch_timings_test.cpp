@@ -1,14 +1,14 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The rounds of several sessions a load times (Engine::time_batches, batch_timings()): once, after the load's memory
 // plan, as many sessions as the plan seats at once (the placement the shortest request gets, as Scheduler::start places
-// it), at most the load's limit, and none where it seats fewer than two; on the load kept, past a recommended drafter
-// tried and set aside and past an attempt whose memory plan ran short.  The CPU backend runs the tiny models; its
-// adapter reports a GPU of 8 GiB whose room after the weights the test sets (less a DFlash2 drafter's weights and the
-// prefill passes' buffers where a case gives them bytes), a session's bytes by its positions on it, the copies trim()
-// gives back, and each launch_batch the load makes (its sessions, and the trims and opens before it).  A device whose
-// context fails in the rounds timed fails the load with the backend's message, at once where a call's status says so
-// (a batch's launch, a round's read, a scratch sequence's allocation or its prompt's prefill); a batch the backend
-// refuses otherwise leaves that timing out.
+// it; the device's room, the host's and its pageable room, as admission counts them), at most the load's limit, and
+// none where it seats fewer than two; on the load kept, past a recommended drafter tried and set aside and past an
+// attempt whose memory plan ran short.  The CPU backend runs the tiny models; its adapter reports a GPU of 8 GiB whose
+// room after the weights the test sets (less a DFlash2 drafter's weights and the prefill passes' buffers where a case
+// gives them bytes), a session's bytes by its positions on it, the copies trim() gives back, and each launch_batch the
+// load makes (its sessions, and the trims and opens before it).  A device whose context fails in the rounds timed fails
+// the load with the backend's message, at once where a call's status says so (a batch's launch, a round's read, a
+// scratch sequence's allocation or its prompt's prefill); a batch the backend refuses otherwise leaves that timing out.
 #include <algorithm>
 #include <cstdio>
 #include <filesystem>
@@ -62,6 +62,10 @@ std::string g_fail_said;  // the message of the failure injected last ("": none)
 // calibration's live one at a time), or a prefill while this many live (the batch timer's first, its prompt's).
 int g_live = 0, g_seq_fails_live = 0, g_prefill_fails_live = 0;
 
+// The device as a GPU's backend reports it (its total and free memory at the probe, a name not cpu_ref's): where the
+// host can pin more than it pages, its sessions' host memory is bounded by both (Engine::plan_memory's tiers).
+bool g_gpu_like = false;
+
 uint64_t speed() { return std::accumulate(g_copies.begin(), g_copies.end(), uint64_t(0)); }
 
 int fake_memory(flyx_bmodel*, flyx_memory_info* out) {
@@ -75,6 +79,16 @@ int fake_memory(flyx_bmodel*, flyx_memory_info* out) {
   out->total = kTotal;
   out->free = plan::device_reserve(kTotal, os::gpu_memory_paged()) + (room > taken ? room - taken : 0);
   out->speed = speed();
+  return 0;
+}
+
+int gpu_probe(flyx_device_info* out) {
+  const int rc = g_cpu->probe(out);
+  if (rc != 0 || !g_gpu_like) return rc;
+  flyx_memory_info mi{};
+  fake_memory(nullptr, &mi);
+  out->mem_total = mi.total;
+  out->mem_free = mi.free;
   return 0;
 }
 
@@ -171,6 +185,8 @@ const char* fake_last_error() {
 struct Loaded {
   bool ok = false;
   int seated = 0, fit = 0;                // the sessions the plan seats at once; full-context sessions that fit
+  // the shortest request's sessions the host's budget holds, and its pageable room (-1: no bound)
+  int pinned = -1, paged = -1;
   std::vector<int> timed;                 // each timing's sessions (batch_timings)
   std::vector<int> timed_rows;            // and its rows
   std::vector<Batch> batches;             // the load's launch_batch calls
@@ -180,11 +196,14 @@ struct Loaded {
   std::string err;                        // a failed load's error
 };
 
-// What a case adds to a load: the file's recommended drafters drafting (the context fitted, not given), and the bytes
-// a DFlash2 drafter's weights and the prefill passes' buffers (a row) take of the room.
+// What a case adds to a load: the file's recommended drafters drafting (the context fitted, not given), the bytes a
+// DFlash2 drafter's weights and the prefill passes' buffers (a row) take of the room, the positions a session keeps on
+// the GPU at most (kv_gpu; -1: as many as fit), and the host memory kept free (ram_reserve; -1: the automatic one).
 struct Extra {
   bool drafting = false;
   uint64_t dflash2 = 0, prefill_row = 0;
+  int kv_gpu = -1;
+  int64_t ram_reserve = -1;
 };
 
 // A load of `room` beside the weights and `copies`, its K/V in host memory up to `kv_ram` bytes, `limit` sessions.
@@ -207,6 +226,8 @@ Loaded load(const std::string& model, uint64_t room, std::vector<uint64_t> copie
   o.speculative = x.drafting;
   o.kv_method = "exact";
   o.kv_ram = kv_ram;
+  o.kv_gpu = x.kv_gpu;
+  o.ram_reserve = x.ram_reserve;
   Loaded r;
   Engine e;
   std::string err;
@@ -230,6 +251,11 @@ Loaded load(const std::string& model, uint64_t room, std::vector<uint64_t> copie
   const plan::SessionPlan p = e.plan_for_capacity(request_capacity(e, shortest));
   r.seated = p.size.device ? int(e.ledger().available() / p.size.device) : 0;
   r.fit = e.sessions_that_fit();
+  if (p.size.host) r.pinned = int((e.host_room() - std::min(e.host_room(), e.host_in_use())) / p.size.host);
+  if (const uint64_t unmapped = p.size.host - p.size.host_mapped) {
+    const uint64_t pageable = e.host_pageable_room(), used = e.host_unmapped_in_use();
+    r.paged = int((pageable > used ? pageable - used : 0) / unmapped);
+  }
   for (const BatchCostModel::Timed& t : e.batch_timings()) {
     r.timed.push_back(t.sessions);
     r.timed_rows.push_back(t.rows);
@@ -289,6 +315,7 @@ int main(int argc, char** argv) {
   delegated.seq_free = counted_seq_free;
   delegated.prefill = counted_prefill;
   delegated.last_error = fake_last_error;
+  delegated.probe = gpu_probe;
   flyx_test_delegate(&delegated);
   const std::string model = argv[1];
   // A whole session of kCtx positions on the GPU: 528 MiB; the shortest request's (5,120 positions): 336 MiB.  No K/V
@@ -313,6 +340,32 @@ int main(int argc, char** argv) {
   const Loaded limited = load(model, 3000 * kMiB, {}, 0, 2);
   check(limited.ok && limited.seated >= 8 && timed_as(limited, 2, 0),
         "a load for two sessions times two however many the plan seats: " + said(limited));
+
+  // A GPU's host that pins more than it pages (--kv-ram auto, no host memory kept free: 4 GiB pinnable, 600 MiB
+  // pageable), each session's K/V past its first 1,024 positions in host memory, none of it mapped (fake_size): the
+  // shortest request's sessions take 256 MiB of pageable host memory each, so the pageable room seats two of them where
+  // the device and the pinned budget seat eight or more.  Two timed: admission seats no more (PrefixCache::acquire, the
+  // leases reserve_session takes).
+  {
+    const os::ScopedHostMemoryForTest host([] {
+      os::HostMemory m;
+      m.total = m.host_total = 64ull << 30;
+      m.host_available = 4ull << 30;
+      m.available = 600 * kMiB;
+      return m;
+    });
+    g_gpu_like = true;
+    const char* name = delegated.name;
+    delegated.name = "test_gpu";
+    const Loaded paged = load(model, 3000 * kMiB, {}, -1, 0, {false, 0, 0, 1024, 0});
+    delegated.name = name;
+    g_gpu_like = false;
+    check(paged.ok && paged.seated >= 8 && paged.pinned >= 8 && paged.paged == 2 && timed_as(paged, 2, 0),
+          "a plan whose pageable host room seats two of the shortest request's sessions (the device " +
+              std::to_string(paged.seated) + ", the pinned budget " + std::to_string(paged.pinned) +
+              ", the pageable room " + std::to_string(paged.paged) + ") times two: " + said(paged) +
+              (paged.ok ? std::string() : ": " + paged.err));
+  }
 
   // A copy in the way of the context's K/V given back (Engine::plan_memory, a step at a time): the rounds of several
   // sessions timed once, after it, on the plans lowered again.

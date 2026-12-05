@@ -1030,8 +1030,9 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
 
 // The sessions the memory plan seats at once: of the placement the shortest request gets (a prompt of one token, one
 // token to generate: plan_for_capacity of its request_capacity, as Scheduler::start places them, the whole context's
-// beside a drafter), as many as the device's room and the host's left beside the model hold (PrefixCache::acquire's
-// leases; any number where the device reports no budget).
+// beside a drafter), as many as the device's room, the host's and the host's pageable room left beside the model hold,
+// each counted as admission counts it (PrefixCache::acquire's three, the leases reserve_session takes; any number where
+// the device reports no budget).
 int Engine::sessions_at_once() const {
   GenerateRequest shortest;
   shortest.prompt.assign(1, 0);
@@ -1039,6 +1040,10 @@ int Engine::sessions_at_once() const {
   const plan::SessionPlan p = plan_for_capacity(request_capacity(*this, shortest));
   uint64_t n = ledger_.budget() && p.size.device ? ledger_.available() / p.size.device : uint64_t(INT32_MAX);
   if (p.size.host) n = std::min(n, host_ledger_.available() / p.size.host);
+  if (const uint64_t unmapped = p.size.host > p.size.host_mapped ? p.size.host - p.size.host_mapped : 0) {
+    const uint64_t pageable = host_pageable_room(), used = host_unmapped_in_use();
+    n = std::min(n, (pageable > used ? pageable - used : 0) / unmapped);
+  }
   return static_cast<int>(std::min<uint64_t>(n, INT32_MAX));
 }
 
