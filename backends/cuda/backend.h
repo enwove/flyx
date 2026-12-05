@@ -1328,8 +1328,21 @@ struct flyx_seq {
   bool unread_dropped = false;
   bool state_unknown() const { return unread_dropped || ple_failed.load(std::memory_order_acquire); }
   // A batch member's round that failed after another member's went out (launch_serial_batch): its read reports this
-  // after its rounds before; a rewind, restore or snapshot load clears it.
+  // after its rounds before (failed_launch_ahead: the entries pending when it failed, counted down as they are read), a
+  // round launched after it read after it; the first such failure stands while it is unread, and a rewind, restore or
+  // snapshot load clears it.
   std::string failed_launch;
+  size_t failed_launch_ahead = 0;
+  void keep_failed_launch(const std::string& why) {
+    if (!failed_launch.empty()) return;
+    failed_launch = why;
+    failed_launch_ahead = pending.size();
+  }
+  bool failed_launch_due() const { return !failed_launch.empty() && failed_launch_ahead == 0; }
+  void clear_failed_launch() {
+    failed_launch.clear();
+    failed_launch_ahead = 0;
+  }
   int* route_error = nullptr;  // sticky invalid-ID flag for a streamed prefill
   flyx_bmodel* m;
   // rows_cap: the rows one pass writes to a ring at once (a layer-major pass's sub-pass: LayerMajor), which sizes the

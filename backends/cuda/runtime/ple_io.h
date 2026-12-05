@@ -18,8 +18,8 @@ bool drain_failed_ple(Sequence* s, Sync sync) {
 
 // The scheduler retries a rejected batch one sequence at a time, so a batch fails only before any member's round went
 // out. Validate every member before submitting the first, including when each round will use its own stream; a member
-// whose submission fails after another's went out fails alone: keep(i) leaves its error for its read, and the members
-// after it are submitted as they would be alone.
+// whose submission fails after another's went out fails alone: keep(i) leaves its error for its read, after its rounds
+// before and before any launched after it, and the members after it are submitted as they would be alone.
 template <class Validate, class Submit, class Keep>
 int launch_serial_batch(int n, Validate validate, Submit submit, Keep keep) {
   for (int i = 0; i < n; ++i)

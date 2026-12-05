@@ -2382,7 +2382,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
       m->need.index_group || m->need.moe_experts > 0 || m->need.ple_embed > 0)
     return launch_serial_batch(
         n, validate, [&](int i) { return submit_round(plans[i], seqs[i], gens[i], false); },
-        [&](int i) { seqs[i]->failed_launch = g_error; });
+        [&](int i) { seqs[i]->keep_failed_launch(g_error); });
   int rows = 0;
   for (int i = 0; i < n; ++i) {
     if (const int rc = validate(i)) return rc;
@@ -2557,7 +2557,9 @@ int read_result(flyx_seq* s, flyx_round_result* out) {
   if (!s) return no_sequence("read");
   return guarded([&] {
     check_ple_io(s);
-    if (s->pending.empty() && !s->failed_launch.empty()) return fail(std::exchange(s->failed_launch, std::string()));
+    // A member's round that failed in a batch, read where its round would be: after the entries pending when it
+    // failed, before those queued since (flyx_seq::failed_launch).
+    if (s->failed_launch_due()) return fail(std::exchange(s->failed_launch, std::string()));
     if (s->pending.empty()) return fail("no round in flight");
     const unsigned long long seq = s->read_no + 1;
     if (s->pending.front().kind == 'R')
@@ -2578,6 +2580,7 @@ int read_result(flyx_seq* s, flyx_round_result* out) {
     // A round writes its rows from the position it started at (its accepted ones, then the rest), stopped or not.
     if (kind == 'R') s->ring_hi = std::max(s->ring_hi, out->position - out->n_tokens + rows);
     s->pending.pop_front();
+    if (!s->failed_launch.empty()) --s->failed_launch_ahead;
     if (kind == 'R' && s->hybrid_timing) {
       auto& timed = s->hybrid_timing[seq % kRing];
       if (timed.pending) {
@@ -2623,14 +2626,16 @@ int read_logits(flyx_seq* s, int32_t row, float* out) {
   });
 }
 
-// The oldest ring entry not yet read is there; with none pending, the stream is idle.
+// The oldest ring entry not yet read is there; with none pending, the stream is idle.  A member's round that failed
+// in a batch, its entries before read (flyx_seq::failed_launch_due), waits for nothing: the read reports it.
 int ready(flyx_seq* s) {
   if (!s) return no_sequence("ready");
   return guarded([&] {
-    cudaError_t r;
-    if (!s->pending.empty()) {
+    const bool due = s->failed_launch_due();
+    cudaError_t r = cudaSuccess;
+    if (!due && !s->pending.empty()) {
       r = cudaEventQuery(s->ev[(s->read_no + 1) % kRing]);
-    } else {
+    } else if (!due) {
       CK(cudaEventRecord(s->idle_ev, s->st));
       r = cudaEventQuery(s->idle_ev);
     }
@@ -2673,7 +2678,7 @@ int rewind(flyx_seq* s, int32_t pos, int32_t anchor) {
   if (!s) return no_sequence("rewind");
   return guarded([&] {
     check_idle(s, true);
-    s->failed_launch.clear();
+    s->clear_failed_launch();
     if (s->state_unknown()) {
       for (auto& ck : s->ckp) ck.valid = false;
       reset_state(s, anchor);
@@ -2796,7 +2801,7 @@ int restore(flyx_seq* s, int32_t c, int32_t anchor) {
   if (!s->dring.kept(c)) return fail("restore: the drafter's window of that checkpoint is no longer in its ring");
   return guarded([&] {
     check_idle(s, true);
-    s->failed_launch.clear();
+    s->clear_failed_launch();
     const bool failed = s->state_unknown();
     // Older exact K/V positions survive failed appends. An unread round can wrap a drafter window
     // before its overwrite reaches host bookkeeping, so that layout requires a full snapshot or reset.
@@ -3192,7 +3197,7 @@ int snapshot_load(flyx_seq* s, const flyx_host_pieces* src, uint64_t bytes, int3
     return fail(err);
   return guarded([&] {
     check_idle(s, h.begin == 0);
-    s->failed_launch.clear();
+    s->clear_failed_launch();
     HostCursor host{src, sizeof h};
     s->copy_home(false);  // the copy loaded to its host home, every position changed
     s->dring.replacing();  // a ring's every slot
