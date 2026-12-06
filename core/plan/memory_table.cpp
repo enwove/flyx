@@ -2348,6 +2348,14 @@ std::optional<CandidateQuote> MemoryTable::issue_rank_quote(
     return refuse("quote reference mismatch: presented bill differs from the L2-issued bill");
   if (bills.rows_per_pass <= 0 && geo.prompt_rows > 0)
     return refuse("no legal rows_per_pass enumerated for candidate");
+  {
+    const int64_t span =
+        int64_t(geo.reused_prefix) + int64_t(geo.prompt_rows) + int64_t(geo.remaining_decode_tokens);
+    if (bills.max_ctx > 0 && span > int64_t(bills.max_ctx)) {
+      return refuse("request span exceeds candidate max_ctx (" + std::to_string(span) + " > " +
+                    std::to_string(bills.max_ctx) + ")");
+    }
+  }
 
   Placement placement;
   placement.gpu_layers = bills.gpu_layers;
@@ -2361,29 +2369,62 @@ std::optional<CandidateQuote> MemoryTable::issue_rank_quote(
   placement.hosted_copies = bills.hosted_copies;
   placement.kv_full_precision_rows = bills.kv_full_precision_rows;
 
+  const auto rank_need = bills.memory_to_reserve(nullptr);
+  const bool use_admission_bill = bills.pre_open || !bills.prior_candidate_id.has_value();
   const bool needs_device_vram =
-      bills.pre_open || bills.device_bytes > 0 || bills.session.device_bytes > 0 || bills.workspace_bytes > 0;
+      bills.pre_open ||
+      (rank_need ? (use_admission_bill ? rank_need->device_total > 0
+                                       : (bills.upload_bytes.value_or(0) > 0 ||
+                                          rank_need->new_workspace_bytes > 0 ||
+                                          rank_need->session_growth_bytes > 0 || rank_need->return_fence > 0))
+                 : (bills.device_bytes > 0 || bills.session.device_bytes > 0 || bills.workspace_bytes > 0));
   const bool capacity_known = last_snapshot_.has_value() && (last_snapshot_->free_vram_known || !needs_device_vram);
   bool fits = false;
-  if (capacity_known) {
+  std::string budget_reason;
+  if (!capacity_known) {
+    budget_reason = "unknown_room: device headroom unknown";
+  } else if (!rank_need) {
+    budget_reason = "unknown_room: missing quote reservation bill";
+  } else {
     const AvailableMemory& snap = *last_snapshot_;
-    uint64_t admission = 0;
-    if (checked_add3_u64(bills.device_bytes, bills.session.device_bytes, bills.workspace_bytes, &admission) &&
-        (admission == 0 || (snap.free_vram_known && admission <= snap.free_vram))) {
+    const std::optional<uint64_t> vram_free =
+        snap.free_vram_known ? std::optional<uint64_t>(snap.free_vram) : std::nullopt;
+    bool dev_fits = false;
+    std::string dev_reason;
+    if (use_admission_bill) {
+      const uint64_t total_dev = sat_add_u64(rank_need->device_admission, rank_need->return_fence);
+      dev_fits = (total_dev == 0 && !bills.pre_open) || (vram_free.has_value() && total_dev <= *vram_free);
+      if (!dev_fits) {
+        dev_reason = vram_free.has_value()
+                         ? "device VRAM headroom short: quoted admission plus return exceeds free VRAM"
+                         : "unknown_room: live VRAM unknown for pre-open admission";
+      }
+    } else {
+      const bool include_fence = bills.return_bytes.has_value();
+      dev_fits = ordered_device_peak_fits(bills, *rank_need, vram_free, rank_need->return_fence,
+                                          /*is_settle=*/false, include_fence, &dev_reason);
+    }
+    if (!dev_fits) {
+      budget_reason = dev_reason;
+    } else {
       fits = true;
-      const auto rank_need = bills.memory_to_reserve(nullptr);
-      const uint64_t pinned_need =
-          rank_need ? rank_need->new_pinned : sat_add_u64(bills.pinned_ram_bytes, bills.session.pinned_ram_bytes);
-      const uint64_t pageable_need = sat_add_u64(bills.pageable_ram_bytes, bills.session.pageable_ram_bytes);
-      if (snap.pinned_host_budget && *snap.pinned_host_budget != UINT64_MAX &&
-          pinned_need > *snap.pinned_host_budget)
+      const uint64_t pinned_need = rank_need->new_pinned_bytes;
+      const uint64_t pageable_need = rank_need->new_pageable_bytes;
+      if (pinned_need > 0 &&
+          (!snap.pinned_host_budget ||
+           (*snap.pinned_host_budget != UINT64_MAX && pinned_need > *snap.pinned_host_budget))) {
         fits = false;
-      if (snap.pageable_host_budget && *snap.pageable_host_budget != UINT64_MAX &&
-          pageable_need > *snap.pageable_host_budget)
+        budget_reason = snap.pinned_host_budget ? "pinned host headroom short" : "pinned headroom unknown";
+      } else if (pageable_need > 0 &&
+                 (!snap.pageable_host_budget ||
+                  (*snap.pageable_host_budget != UINT64_MAX && pageable_need > *snap.pageable_host_budget))) {
         fits = false;
-      if (snap.total_host_budget && *snap.total_host_budget != UINT64_MAX &&
-          sat_add_u64(pinned_need, pageable_need) > *snap.total_host_budget)
+        budget_reason = snap.pageable_host_budget ? "pageable host headroom short" : "pageable headroom unknown";
+      } else if (snap.total_host_budget && *snap.total_host_budget != UINT64_MAX &&
+                 sat_add_u64(pinned_need, pageable_need) > *snap.total_host_budget) {
         fits = false;
+        budget_reason = "combined host headroom short";
+      }
     }
   }
 
@@ -2603,6 +2644,7 @@ std::optional<CandidateQuote> MemoryTable::issue_rank_quote(
   prefill.placement = placement;
   prefill.capacity_known = capacity_known;
   prefill.fits = fits;
+  prefill.budget_reason = budget_reason;
   prefill.device_bytes = bills.device_bytes;
   prefill.host_pinned_bytes = bills.pinned_ram_bytes;
   prefill.host_pageable_bytes = bills.pageable_ram_bytes;
@@ -2630,6 +2672,7 @@ std::optional<CandidateQuote> MemoryTable::issue_rank_quote(
   decode.placement = placement;
   decode.capacity_known = capacity_known;
   decode.fits = fits;
+  decode.budget_reason = budget_reason;
   decode.device_bytes = bills.device_bytes;
   decode.host_pinned_bytes = bills.pinned_ram_bytes;
   decode.host_pageable_bytes = bills.pageable_ram_bytes;
@@ -2690,12 +2733,17 @@ std::optional<CandidateQuote> MemoryTable::issue_rank_quote(
   out.epoch = epoch_;
   out.quote_id = bills.quote_id;
   out.issued_quote = std::move(issued);
+  out.shadow_only = bills.shadow_only || shadow_only_;
   out.candidate_id = bills.candidate_id;
   out.bytes_counted_by = worst_l3_counted(bills);
   out.current_to_prefill = std::move(current_to_prefill);
   out.prefill = std::move(prefill);
   out.prefill_to_decode = std::nullopt;  // PR 2: one placement for both phases
   out.decode = std::move(decode);
+  if (!out.shadow_only) {
+    issued_rank_history_[{out.epoch, out.quote_id}] = {
+        make_placement_id(out.prefill.placement), out.epoch, out.quote_id};
+  }
   return out;
 }
 
@@ -2709,20 +2757,43 @@ std::optional<CandidateQuote> MemoryTable::issue_rank_replacement_quote(
   };
   if (geo.remaining_decode_tokens <= 0)
     return refuse("replacement needs a positive remaining decode span");
-  // The old quote must still be the table's authoritative bill.
-  sync_issued_quotes_epoch();
-  const auto stored_old = issued_quotes_.find(old.quote_id);
-  if (stored_old == issued_quotes_.end() || stored_old->second.quote_id != old.quote_id)
-    return refuse("old quote no longer authoritative: re-quote before replacing");
-  if (old.epoch != stored_old->second.quote_version)
-    return refuse("old quote epoch mismatch: re-quote before replacing");
+  // Authenticate the completed-prefill reference across epoch changes against
+  // both its IssuedQuote value and the table's preserved quote history.
+  if (old.epoch == 0 || old.quote_id.empty() || !old.issued_quote.valid() ||
+      old.issued_quote.epoch() != old.epoch || old.issued_quote.quote_id() != old.quote_id) {
+    return refuse("old quote lacks authenticated L2 IssuedQuote reference");
+  }
+  if (old.shadow_only) return refuse("shadow quote cannot authorize post-prefill replacement");
+  if (!(old.epoch < epoch_))
+    return refuse("post-prefill replacement requires a newer table epoch than old quote");
+  const auto hist_it = issued_rank_history_.find({old.epoch, old.quote_id});
+  if (hist_it == issued_rank_history_.end())
+    return refuse("old quote no longer authoritative: not found in table history");
+  const std::string old_prefill_id = make_placement_id(old.prefill.placement);
+  if (hist_it->second.prefill_placement_id != old_prefill_id)
+    return refuse("old quote prefill placement does not match authenticated history");
+  const IssuedQuote& root_prefill =
+      old.completed_prefill_quote ? *old.completed_prefill_quote : old.issued_quote;
+  if (!root_prefill.valid() || root_prefill.is_replacement() ||
+      root_prefill.epoch() != hist_it->second.completed_prefill_epoch ||
+      root_prefill.quote_id() != hist_it->second.completed_prefill_quote_id) {
+    return refuse("authenticated completed-prefill reference mismatch across epoch change");
+  }
+  RankQuoteGeometry rep_geo = geo;
+  if (!rep_geo.current_placement.has_value()) rep_geo.current_placement = old.prefill.placement;
   // Build the new decode phase from the new authoritative bills.
-  auto fresh = issue_rank_quote(new_bills, geo, work, refuse_reason);
+  auto fresh = issue_rank_quote(new_bills, rep_geo, work, refuse_reason);
   if (!fresh) return std::nullopt;
-  if (!(fresh->prefill.placement == old.prefill.placement) && !new_edge)
+  if (!(fresh->decode.placement == old.prefill.placement) && !new_edge)
     return refuse("placement changed without a prefill->decode edge");
+  if ((fresh->decode.placement == old.prefill.placement) && new_edge)
+    return refuse("prefill->decode edge provided when placement is unchanged");
+  const std::string rep_quote_id =
+      (new_bills.quote_id == old.quote_id || new_bills.quote_id == root_prefill.quote_id())
+          ? (new_bills.quote_id + "|E" + std::to_string(epoch_))
+          : new_bills.quote_id;
   IssuedQuote replacement = IssuedQuote::issue_replacement(
-      epoch_, new_bills.quote_id, old.prefill.placement, fresh->decode, new_edge, geo.remaining_decode_tokens);
+      epoch_, rep_quote_id, old.prefill.placement, fresh->decode, new_edge, geo.remaining_decode_tokens);
   if (!replacement.valid()) return refuse("L2 replacement issue failed: edge, span, or bills mismatch");
   auto requoted =
       quote_decode_again_after_prefill(old, std::move(fresh->decode), std::move(new_edge),
@@ -2730,6 +2801,12 @@ std::optional<CandidateQuote> MemoryTable::issue_rank_replacement_quote(
   if (!requoted) {
     if (refuse_reason) *refuse_reason = "replacement quote rejected: edge or span does not bind the new decode";
     return std::nullopt;
+  }
+  if (new_bills.shadow_only || shadow_only_) requoted->shadow_only = true;
+  if (!requoted->shadow_only && requoted->completed_prefill_quote) {
+    issued_rank_history_[{requoted->epoch, requoted->quote_id}] = {
+        old_prefill_id, requoted->completed_prefill_quote->epoch(),
+        requoted->completed_prefill_quote->quote_id()};
   }
   return requoted;
 }

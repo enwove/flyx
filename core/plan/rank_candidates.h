@@ -123,6 +123,7 @@ struct PhaseQuote {
   Placement placement;
   bool capacity_known = false;
   bool fits = false;
+  std::string budget_reason;
   uint64_t device_bytes = 0;
   uint64_t host_pinned_bytes = 0;
   uint64_t host_pageable_bytes = 0;
@@ -239,6 +240,10 @@ struct CandidateQuote {
   uint64_t epoch = 0;
   std::string quote_id;
   IssuedQuote issued_quote;
+  // Original authenticated completed-prefill quote preserved across post-prefill
+  // decode replacement and table epoch advances.
+  std::optional<IssuedQuote> completed_prefill_quote;
+  bool shadow_only = false;
   std::string candidate_id;
   interfaces::BytesCountedBy bytes_counted_by = interfaces::BytesCountedBy::backend_formula;
   // Present whenever current_placement != prefill.placement.

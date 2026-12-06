@@ -676,6 +676,7 @@ class MemoryTable {
     issued_quotes_.clear();
     issued_requests_.clear();
     issued_demoted_.clear();
+    issued_rank_history_.clear();
     issued_quotes_epoch_ = epoch_;
   }
   void set_size_calculator(MemorySizeCalculator shape) {
@@ -686,6 +687,7 @@ class MemoryTable {
     issued_quotes_.clear();
     issued_requests_.clear();
     issued_demoted_.clear();
+    issued_rank_history_.clear();
     issued_quotes_epoch_ = epoch_;
   }
   void set_demoted_drafters(std::vector<int> ids) {
@@ -839,6 +841,12 @@ class MemoryTable {
   mutable std::map<std::string, MemoryNeeded::CandidateQuote> issued_quotes_;
   mutable std::map<std::string, QuoteRequest> issued_requests_;
   mutable std::map<std::string, std::vector<int>> issued_demoted_;
+  struct IssuedRankRecord {
+    std::string prefill_placement_id;
+    uint64_t completed_prefill_epoch = 0;
+    std::string completed_prefill_quote_id;
+  };
+  mutable std::map<std::pair<uint64_t, std::string>, IssuedRankRecord> issued_rank_history_;
 };
 
 int new_planner_max_prefill_rows(int backend_max_rows, int fit_ctx, int base_rows, int align_rows);

@@ -144,7 +144,21 @@ std::optional<CandidateQuote> quote_decode_again_after_prefill(const CandidateQu
                                                            int remaining_decode_tokens,
                                                            IssuedQuote replacement_quote) {
   if (!replacement_quote.valid()) return std::nullopt;
-  if (!(replacement_quote.epoch() > old.epoch) || replacement_quote.quote_id() == old.quote_id) return std::nullopt;
+  const bool old_issued_ok = old.epoch > 0 && !old.quote_id.empty() && old.issued_quote.valid() &&
+                             old.issued_quote.epoch() == old.epoch && old.issued_quote.quote_id() == old.quote_id;
+  if (!old_issued_ok) return std::nullopt;
+  const IssuedQuote root_prefill =
+      old.completed_prefill_quote ? *old.completed_prefill_quote : old.issued_quote;
+  if (!root_prefill.valid() || root_prefill.is_replacement() || root_prefill.epoch() == 0 ||
+      root_prefill.quote_id().empty()) {
+    return std::nullopt;
+  }
+  if (old.completed_prefill_quote.has_value() && !(root_prefill.epoch() < old.epoch)) {
+    return std::nullopt;
+  }
+  if (!(replacement_quote.epoch() > old.epoch) || replacement_quote.quote_id() == old.quote_id ||
+      replacement_quote.quote_id() == root_prefill.quote_id())
+    return std::nullopt;
   if (remaining_decode_tokens <= 0) return std::nullopt;
   // Post-prefill replacement needs an actual L2-issued quote reference bound
   // to the new edge (prefill -> new decode placement) and the remaining decode
@@ -173,6 +187,7 @@ std::optional<CandidateQuote> quote_decode_again_after_prefill(const CandidateQu
   CandidateQuote out = old;
   out.epoch = replacement_quote.epoch();
   out.quote_id = replacement_quote.quote_id();
+  out.completed_prefill_quote = root_prefill;
   out.issued_quote = std::move(replacement_quote);
   out.decode = std::move(new_decode);
   out.prefill_to_decode = std::move(new_edge);
@@ -2326,7 +2341,9 @@ PhasePrice price_prefill(const PhaseQuote& phase, const SpeedTable& speed,
     return out;
   }
   if (!phase.fits) {
-    out.reason = "over budget: this phase does not fit";
+    out.reason = phase.budget_reason.empty()
+                     ? std::string("over budget: this phase does not fit")
+                     : ("over budget: this phase does not fit (" + phase.budget_reason + ")");
     return out;
   }
   const bool cached_reply = (prompt_rows <= 0 && reused_prefix > 0);
@@ -2434,7 +2451,9 @@ DecodePrice price_decode(const PhaseQuote& phase, const SpeedTable& speed,
     return out;
   }
   if (!phase.fits) {
-    out.reason = "over budget: this phase does not fit";
+    out.reason = phase.budget_reason.empty()
+                     ? std::string("over budget: this phase does not fit")
+                     : ("over budget: this phase does not fit (" + phase.budget_reason + ")");
     return out;
   }
   if (phase.decode_intervals.empty()) {
@@ -2780,11 +2799,19 @@ std::vector<OffloadCandidate> rank_candidates(const RankInputs& in, std::vector<
     bool quote_ok = q.epoch > 0 && !q.quote_id.empty() && q.issued_quote.valid() &&
                     q.issued_quote.epoch() == q.epoch && q.issued_quote.quote_id() == q.quote_id;
     if (quote_ok && q.issued_quote.is_replacement()) {
-      quote_ok = decode_runs && q.issued_quote.matches_replacement(q.prefill.placement, q.decode, q.prefill_to_decode,
-                                                                    in.request_work.remaining_decode_tokens);
+      const bool has_auth_prefill = q.completed_prefill_quote.has_value() &&
+                                    q.completed_prefill_quote->valid() &&
+                                    !q.completed_prefill_quote->is_replacement() &&
+                                    q.completed_prefill_quote->epoch() > 0 &&
+                                    !q.completed_prefill_quote->quote_id().empty() &&
+                                    q.completed_prefill_quote->epoch() < q.epoch &&
+                                    q.completed_prefill_quote->quote_id() != q.quote_id;
+      quote_ok = has_auth_prefill && decode_runs &&
+                 q.issued_quote.matches_replacement(q.prefill.placement, q.decode, q.prefill_to_decode,
+                                                    in.request_work.remaining_decode_tokens);
     }
     c.all_stage_times_measured = all_proven && !has_estimates;
-    c.authorized_for_execution = quote_ok && routing_ok && all_proven && !has_estimates;
+    c.authorized_for_execution = !q.shadow_only && quote_ok && routing_ok && all_proven && !has_estimates;
     c.stage_time_bounds = std::move(pre.stage_time_bounds);
     if (decode_runs) {
       c.stage_time_bounds.insert(c.stage_time_bounds.end(), dec.stage_time_bounds.begin(), dec.stage_time_bounds.end());

@@ -5079,5 +5079,71 @@ int main(int argc, char** argv) {
     (void)t4;
   }
 
+  {  // PR #242 backlog #9 & #10 L3 checks: shadow_only blocks authorization & completed_prefill_quote persists.
+    const plan::Placement pre = make_placement(64, interfaces::PrefillOrder::pass_by_pass,
+                                               interfaces::ColdExpertPath::gpu_reads_ram);
+    plan::Placement dec = pre;
+    dec.rows_per_pass = 128;
+
+    plan::RankInputs in;
+    in.speed = test_speed();
+    in.request_work.prompt_rows = 64;
+    in.request_work.remaining_decode_tokens = 8;
+    in.request_work.decode_rows = 1;
+    in.request_work.tokens_per_round = 1.0;
+    in.cpu_threads = 8;
+    auto q_shadow = make_quote("shadow-auth", pre, pre, llama_passes(1, 64, 64, 0, false),
+                               single_interval(1, 64, 8, 1, 1.0), 1, "q-shadow");
+    q_shadow.bytes_counted_by = interfaces::BytesCountedBy::measurement;
+    add_fake_samples_for_quote(in.speed, q_shadow);
+    q_shadow.shadow_only = true;
+    in.candidates = {q_shadow};
+    const auto ranked_shadow = plan::rank_candidates(in);
+    check(ranked_shadow.size() == 1 && !ranked_shadow[0].authorized_for_execution,
+          "#9 L3: shadow_only CandidateQuote NEVER produces authorized_for_execution=true");
+
+    // #10: chaining two replacements preserves the epoch-1 completed_prefill_quote & rejects forged missing prefill ref.
+    auto old1 = make_quote("rep-chain", pre, pre, llama_passes(1, 64, 64, 0, false),
+                           single_interval(1, 64, 8, 1, 1.0), 1, "q-prefill-e1");
+    old1.bytes_counted_by = interfaces::BytesCountedBy::measurement;
+    plan::PhaseQuote dec_q;
+    dec_q.placement = dec;
+    dec_q.capacity_known = true;
+    dec_q.fits = true;
+    dec_q.buffer_count = 2;
+    dec_q.decode_intervals = single_interval(1, 64, 8, 1, 1.0);
+    plan::PlacementChangeQuote edge = zero_edge(pre, dec);
+    const auto rep_e2_iss = FakeQuoteIssuer::mint_replacement(2, "q-rep-e2", pre, dec_q, edge, 8);
+    const auto rep_e2 = plan::quote_decode_again_after_prefill(old1, dec_q, edge, 8, rep_e2_iss);
+    check(rep_e2.has_value() && rep_e2->completed_prefill_quote.has_value() &&
+              rep_e2->completed_prefill_quote->epoch() == 1 &&
+              rep_e2->completed_prefill_quote->quote_id() == "q-prefill-e1",
+          "#10 L3: replacement preserves original epoch-1 completed_prefill_quote");
+    if (rep_e2) {
+      const auto rep_e3_iss = FakeQuoteIssuer::mint_replacement(3, "q-rep-e3", pre, dec_q, edge, 8);
+      const auto rep_e3 = plan::quote_decode_again_after_prefill(*rep_e2, dec_q, edge, 8, rep_e3_iss);
+      check(rep_e3.has_value() && rep_e3->epoch == 3 && rep_e3->completed_prefill_quote.has_value() &&
+                rep_e3->completed_prefill_quote->epoch() == 1 &&
+                rep_e3->completed_prefill_quote->quote_id() == "q-prefill-e1",
+            "#10 L3: second replacement across epoch 3 still preserves original epoch-1 completed_prefill_quote");
+      if (rep_e3) {
+        auto forged = *rep_e3;
+        forged.completed_prefill_quote.reset();
+        plan::RankInputs fin;
+        fin.speed = test_speed();
+        fin.request_work.prompt_rows = 64;
+        fin.request_work.remaining_decode_tokens = 8;
+        fin.request_work.decode_rows = 1;
+        fin.request_work.tokens_per_round = 1.0;
+        fin.cpu_threads = 8;
+        add_fake_samples_for_quote(fin.speed, forged);
+        fin.candidates = {forged};
+        const auto ranked_forged = plan::rank_candidates(fin);
+        check(ranked_forged.size() == 1 && !ranked_forged[0].authorized_for_execution,
+              "#10 L3: replacement quote stripped of completed_prefill_quote cannot authorize");
+      }
+    }
+  }
+
   return flyx::test::finish("rank_candidates_test");
 }

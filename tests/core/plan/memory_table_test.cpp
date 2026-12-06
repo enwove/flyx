@@ -4738,6 +4738,271 @@ int main() {
     }
   }
 
+  {  // PR #242 backlog #7, #8, #9, #10 regressions in L2/L3 MemoryTable.
+    plan::MemoryEntry dense;
+    dense.layer = 0;
+    dense.expert = -1;
+    dense.kind = plan::MemoryEntry::Kind::whole_layer;
+    dense.location = plan::MemoryLocation::gpu;
+    dense.bytes = 1000;
+
+    // (#7a) Pre-open committed-session bill uses committed_sessions * session.device_bytes + return_bytes.
+    {
+      SnapBackend be;
+      be.resource_snapshot = []() -> std::optional<plan::MemoryTable::AvailableMemory> {
+        plan::MemoryTable::AvailableMemory s;
+        s.free_vram = 2048;
+        s.pinned_host_budget = 16ull << 30;
+        s.pageable_host_budget = 16ull << 30;
+        return s;
+      };
+      be.main_model_memory = [](const plan::QuoteRequest&) -> std::optional<plan::MemoryTable::MainModelMemory> {
+        return plan::MemoryTable::MainModelMemory{1000, 0, 0};
+      };
+      be.seq_size = [](const plan::QuoteRequest& r) -> std::optional<flyx_seq_size> {
+        flyx_seq_size s{};
+        s.device = 500;
+        s.device_positions = r.layout.device_positions;
+        return s;
+      };
+      be.workspace_quote = [](const plan::QuoteRequest&) -> std::optional<uint64_t> { return 16; };
+      SnapTable tbl(be, {dense});
+
+      auto req = canned_request();
+      req.gpu_layers = 1;
+      req.gpu_experts_per_layer = 0;
+      req.rows_per_pass = 256;
+      req.layout.max_ctx = 4096;
+      req.pre_open = true;
+      req.committed_sessions = 2;
+      req.return_bytes = 176;  // 1000 + 2*500 + 16 + 176 = 2192 > 2048
+      std::string q2_err;
+      auto q2 = tbl.memory_needed(req, &q2_err);
+      check(q2.has_value() && q2->candidates.size() == 1, "#7a: 2-session L2 quotes cleanly (" + q2_err + ")");
+      if (q2) {
+        auto geo = flyx::test::l3_stay_geo(q2->candidates[0], 256, 0, 0, 0, 0.0);
+        auto l3 = tbl.issue_rank_quote(q2->candidates[0], geo, flyx::test::l3_test_work_source());
+        check(l3.has_value() && !l3->prefill.fits &&
+                  l3->prefill.budget_reason.find("VRAM") != std::string::npos,
+              "#7a: L3 issue_rank_quote rejects 2-session admission + return (2192 > 2048) with VRAM reason");
+      }
+
+      req.committed_sessions = 1;  // 1000 + 500 + 16 + 176 = 1692 <= 2048
+      std::string q1_err;
+      auto q1 = tbl.memory_needed(req, &q1_err);
+      check(q1.has_value(), "#7a: 1-session L2 quotes cleanly (" + q1_err + ")");
+      if (q1) {
+        auto geo = flyx::test::l3_stay_geo(q1->candidates[0], 256, 0, 0, 0, 0.0);
+        auto l3 = tbl.issue_rank_quote(q1->candidates[0], geo, flyx::test::l3_test_work_source());
+        check(l3.has_value() && l3->prefill.fits && l3->decode.fits,
+              "#7a: 1-session admission + return (1692 <= 2048) fits cleanly");
+      }
+    }
+
+    // (#7b) Post-open replacement uses incremental bill (upload + growth + ws + fence), NOT full device_bytes.
+    {
+      uint64_t live_free = 200;
+      SnapBackend be;
+      be.resource_snapshot = [&]() -> std::optional<plan::MemoryTable::AvailableMemory> {
+        plan::MemoryTable::AvailableMemory s;
+        s.free_vram = live_free;
+        s.pinned_host_budget = 16ull << 30;
+        s.pageable_host_budget = 16ull << 30;
+        return s;
+      };
+      be.main_model_memory = [](const plan::QuoteRequest&) -> std::optional<plan::MemoryTable::MainModelMemory> {
+        return plan::MemoryTable::MainModelMemory{2000, 0, 0};  // already resident weights exceed post-open free 200
+      };
+      be.seq_size = [](const plan::QuoteRequest& r) -> std::optional<flyx_seq_size> {
+        flyx_seq_size s{};
+        s.device = r.rows_per_pass == 512 ? 110 : 100;
+        s.device_positions = r.layout.device_positions;
+        return s;
+      };
+      be.workspace_quote = [](const plan::QuoteRequest&) -> std::optional<uint64_t> { return 20; };
+      be.move_bytes = [](const plan::QuoteRequest& r) {
+        if (r.rows_per_pass == 512) return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{0ull, 50ull};
+        return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{0ull, 0ull};
+      };
+      SnapTable tbl(be, {dense});
+      auto req = canned_request();
+      req.gpu_layers = 1;
+      req.gpu_experts_per_layer = 0;
+      req.rows_per_pass = 512;
+      req.layout.max_ctx = 4096;
+      req.pre_open = false;
+      req.current_candidate_id = "L1/E0/D2048/H0/S0/R256";
+      req.source_layout = req.layout;
+      req.return_bytes = 20;  // incremental peak = 50 + 10 + 20 + 20 = 100 <= 200 (even though device_bytes=2000)
+      std::string q_err;
+      auto q = tbl.memory_needed(req, &q_err);
+      check(q.has_value(), "#7b: post-open L2 quotes cleanly (" + q_err + ")");
+      if (q) {
+        auto geo = flyx::test::l3_stay_geo(q->candidates[0], 256, 0, 0, 0, 0.0);
+        auto l3 = tbl.issue_rank_quote(q->candidates[0], geo, flyx::test::l3_test_work_source());
+        check(l3.has_value() && l3->prefill.fits,
+              "#7b: L3 post-open fits checks incremental bill (100 <= 200), not full device_bytes (2000)");
+      }
+      live_free = 90;  // incremental 100 > 90
+      std::string qs_err;
+      auto q_short = tbl.memory_needed(req, &qs_err);
+      if (q_short) {
+        auto geo = flyx::test::l3_stay_geo(q_short->candidates[0], 256, 0, 0, 0, 0.0);
+        auto l3 = tbl.issue_rank_quote(q_short->candidates[0], geo, flyx::test::l3_test_work_source());
+        check(l3.has_value() && !l3->prefill.fits,
+              "#7b: L3 post-open refuses when incremental peak exceeds live free VRAM (100 > 90)");
+      }
+    }
+
+    // (#8) Span exceeding max_ctx MUST refuse BEFORE requesting layer work (0 work calls).
+    // (#9) Shadow table propagates shadow_only = true across L2 -> L3.
+    // (#10) Post-prefill decode re-issuance preserves authenticated completed-prefill reference across epochs.
+    {
+      uint64_t live_free = 8192;
+      SnapBackend be;
+      be.resource_snapshot = [&]() -> std::optional<plan::MemoryTable::AvailableMemory> {
+        plan::MemoryTable::AvailableMemory s;
+        s.free_vram = live_free;
+        s.pinned_host_budget = 16ull << 30;
+        s.pageable_host_budget = 16ull << 30;
+        return s;
+      };
+      be.main_model_memory = [](const plan::QuoteRequest&) -> std::optional<plan::MemoryTable::MainModelMemory> {
+        return plan::MemoryTable::MainModelMemory{1000, 0, 0};
+      };
+      be.seq_size = [](const plan::QuoteRequest& r) -> std::optional<flyx_seq_size> {
+        flyx_seq_size s{};
+        s.device = 100;
+        s.device_positions = r.layout.device_positions;
+        return s;
+      };
+      be.workspace_quote = [](const plan::QuoteRequest&) -> std::optional<uint64_t> { return 16; };
+      be.move_bytes = [](const plan::QuoteRequest&) {
+        return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{0ull, 0ull};
+      };
+
+      plan::MemoryTable::ObservedSizing obs;
+      plan::MemoryTable::ObservedCandidateSizing oc;
+      auto r_e1 = canned_request();
+      r_e1.gpu_layers = 1;
+      r_e1.gpu_experts_per_layer = 0;
+      r_e1.rows_per_pass = 256;
+      r_e1.layout.max_ctx = 4096;
+      r_e1.pre_open = false;
+      r_e1.committed_sessions = 1;
+      r_e1.return_bytes = 0;
+      oc.request = r_e1;
+      oc.main_model_memory = plan::MemoryTable::MainModelMemory{1000, 0, 0};
+      oc.seq_size = flyx_seq_size{};
+      oc.seq_size->device = 100;
+      oc.seq_size->device_positions = 2048;
+      oc.workspace_quote = 16;
+      oc.move_bytes = std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{0ull, 0ull};
+      obs.candidates.push_back(oc);
+
+      auto r_e2 = r_e1;
+      r_e2.rows_per_pass = 512;
+      r_e2.current_candidate_id = "L1/E0/D2048/H0/S1024/R256";
+      r_e2.source_layout = r_e1.layout;
+      auto oc2 = oc;
+      oc2.request = r_e2;
+      oc2.prior_seq_size = oc.seq_size;
+      oc2.prior_main_model_memory = oc.main_model_memory;
+      obs.candidates.push_back(oc2);
+
+      plan::MemoryTable real_tbl(obs, {dense}, plan::MemorySizeCalculator{}, {}, /*shadow_only=*/false);
+      plan::MemoryTable shadow_tbl(obs, {dense}, plan::MemorySizeCalculator{}, {}, /*shadow_only=*/true);
+
+      plan::MemoryTable::AvailableMemory avail;
+      avail.free_vram = 8192;
+      avail.free_vram_known = true;
+      avail.pinned_host_budget = 16ull << 30;
+      avail.pageable_host_budget = 16ull << 30;
+
+      // #8: span = 3000 + 1000 + 200 = 4200 > max_ctx=4096 -> 0 layer work calls.
+      auto q1 = real_tbl.memory_needed(r_e1, avail);
+      check(q1.has_value(), "#8/#10: epoch-1 L2 quote succeeds");
+      if (q1) {
+        int work_calls = 0;
+        auto base_work = flyx::test::l3_test_work_source();
+        plan::MemoryTable::LayerWorkSource counting_work = [&](const interfaces::LayerWorkInput& in) {
+          ++work_calls;
+          return base_work(in);
+        };
+        auto geo_over = flyx::test::l3_stay_geo(q1->candidates[0], 1000, 3000, 200, 1, 1.0);
+        std::string span_err;
+        auto l3_over = real_tbl.issue_rank_quote(q1->candidates[0], geo_over, counting_work, &span_err);
+        check(!l3_over.has_value() && work_calls == 0 && span_err.find("max_ctx") != std::string::npos,
+              "#8: span > max_ctx refuses BEFORE requesting layer work (work_calls=" + std::to_string(work_calls) +
+                  ", err=" + span_err + ")");
+
+        // #9: shadow_tbl sets shadow_only = true on issued CandidateQuote.
+        auto qs = shadow_tbl.memory_needed(r_e1, avail);
+        if (qs) {
+          auto gs = flyx::test::l3_stay_geo(qs->candidates[0], 256, 0, 16, 1, 1.0);
+          auto l3_s = shadow_tbl.issue_rank_quote(qs->candidates[0], gs, flyx::test::l3_test_work_source());
+          check(l3_s.has_value() && l3_s->shadow_only,
+                "#9: shadow MemoryTable carries shadow_only=true into L3 CandidateQuote");
+        }
+
+        // #10: issue completed-prefill quote at epoch 1, advance epoch, re-issue post-prefill replacement at epoch 2.
+        auto geo_ok = flyx::test::l3_stay_geo(q1->candidates[0], 256, 0, 16, 1, 1.0);
+        auto old_l3 = real_tbl.issue_rank_quote(q1->candidates[0], geo_ok, flyx::test::l3_test_work_source());
+        check(old_l3.has_value() && old_l3->epoch == 1 && !old_l3->completed_prefill_quote.has_value(),
+              "#10: initial L3 prefill quote issued at epoch 1");
+        if (old_l3) {
+          real_tbl.advance_quote_version();  // simulate epoch advance (wipes current issued_quotes_)
+          avail.free_vram = 8190;
+          auto q2 = real_tbl.memory_needed(r_e2, avail);
+          check(q2.has_value() && q2->quote_version > old_l3->epoch,
+                "#10: epoch advanced cleanly before post-prefill decode re-issuance");
+          if (q2) {
+            plan::MemoryTable::RankQuoteGeometry rep_geo;
+            rep_geo.reused_prefix = 256;
+            rep_geo.prompt_rows = 0;
+            rep_geo.remaining_decode_tokens = 16;
+            rep_geo.decode_rows = 1;
+            rep_geo.tokens_per_round = 1.0;
+            rep_geo.cpu_threads = 1;
+            rep_geo.current_placement = old_l3->prefill.placement;
+
+            plan::Placement dec_p = old_l3->prefill.placement;
+            dec_p.rows_per_pass = 512;
+            plan::PlacementChangeQuote edge;
+            edge.feasible = true;
+            edge.from_placement = old_l3->prefill.placement;
+            edge.to_placement = dec_p;
+            edge.capacity_known = true;
+            edge.download_bytes = 0;
+            edge.upload_bytes = 0;
+            edge.return_bytes = 0;
+            edge.measured_elapsed_ms = 0.0;
+
+            std::string rep_err;
+            auto rep = real_tbl.issue_rank_replacement_quote(
+                *old_l3, q2->candidates[0], rep_geo, edge, flyx::test::l3_test_work_source(), &rep_err);
+            check(rep.has_value() && rep->epoch > old_l3->epoch &&
+                      rep->completed_prefill_quote.has_value() &&
+                      rep->completed_prefill_quote->epoch() == old_l3->epoch &&
+                      rep->completed_prefill_quote->quote_id() == old_l3->quote_id &&
+                      !rep->completed_prefill_quote->is_replacement(),
+                  "#10: issue_rank_replacement_quote succeeds across epoch change & preserves completed_prefill_quote (" +
+                      rep_err + ")");
+
+            // Verify a forged/stripped old_l3 without IssuedQuote refuses.
+            auto forged_old = *old_l3;
+            forged_old.issued_quote = plan::IssuedQuote{};
+            std::string forge_err;
+            check(!real_tbl.issue_rank_replacement_quote(
+                      forged_old, q2->candidates[0], rep_geo, edge, flyx::test::l3_test_work_source(), &forge_err)
+                       .has_value(),
+                  "#10: forged old quote without authenticated IssuedQuote refuses (" + forge_err + ")");
+          }
+        }
+      }
+    }
+  }
+
   return flyx::test::finish("memory_table_test");
 
 }
