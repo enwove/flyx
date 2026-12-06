@@ -64,6 +64,21 @@ void operator delete[](void* p, std::size_t) noexcept { test_free(p); }
 void operator delete(void* p, const std::nothrow_t&) noexcept { test_free(p); }
 void operator delete[](void* p, const std::nothrow_t&) noexcept { test_free(p); }
 
+namespace flyx::plan {
+struct QuoteIssuerTestAccess {
+  static IssuedQuote mint(uint64_t epoch, std::string quote_id) {
+    return QuoteIssuer::issue_quote(epoch, std::move(quote_id));
+  }
+  static IssuedQuote mint_replacement(uint64_t epoch, std::string quote_id, const Placement& prefill_placement,
+                                      const PhaseQuote& new_decode,
+                                      const std::optional<PlacementChangeQuote>& new_edge,
+                                      int remaining_decode_tokens) {
+    return QuoteIssuer::issue_replacement_quote(epoch, std::move(quote_id), prefill_placement, new_decode, new_edge,
+                                                remaining_decode_tokens);
+  }
+};
+}  // namespace flyx::plan
+
 namespace {
 
 bool near(double a, double b, double eps = 1e-6) {
@@ -210,19 +225,19 @@ interfaces::LayerWorkInput layer_input(int layer, int rows, int pos, int rows_pe
   return in;
 }
 
-// Fake L2 quote issuer for PR 1 tests (PR 2's MemoryTable becomes the real
-// issuer deriving from plan::QuoteIssuer).
-struct FakeQuoteIssuer : public plan::QuoteIssuer {
+// Fake L2 quote issuer for PR 1 tests: reaches sealed QuoteIssuer ONLY via
+// explicit QuoteIssuerTestAccess friend helper (PR 2's MemoryTable becomes the real friend).
+struct FakeQuoteIssuer {
   static plan::IssuedQuote mint(uint64_t epoch, std::string quote_id) {
-    return issue_quote(epoch, std::move(quote_id));
+    return plan::QuoteIssuerTestAccess::mint(epoch, std::move(quote_id));
   }
   static plan::IssuedQuote mint_replacement(uint64_t epoch, std::string quote_id,
                                             const plan::Placement& prefill_placement,
                                             const plan::PhaseQuote& new_decode,
                                             const std::optional<plan::PlacementChangeQuote>& new_edge,
                                             int remaining_decode_tokens) {
-    return issue_replacement_quote(epoch, std::move(quote_id), prefill_placement, new_decode, new_edge,
-                                   remaining_decode_tokens);
+    return plan::QuoteIssuerTestAccess::mint_replacement(epoch, std::move(quote_id), prefill_placement, new_decode,
+                                                         new_edge, remaining_decode_tokens);
   }
 };
 
@@ -3473,30 +3488,45 @@ int main(int argc, char** argv) {
     }
   }
 
-  {  // Commit 3: per-kernel work-axis two-rule physics bound, contradictions,
-     // attention work vs raw rows, combined_steps whole-pass diff, and lookup step bound.
-    const plan::Placement pp = make_placement(64, interfaces::PrefillOrder::pass_by_pass,
+  {  // Commit 3 + Round 4: typed MeasurementSeries two-rule physics bound,
+     // whole-series invalidation on contradiction, whole-pass wall replacement,
+     // and lookup step bound.
+    const plan::Placement pp = make_placement(4096, interfaces::PrefillOrder::pass_by_pass,
                                               interfaces::ColdExpertPath::gpu_reads_ram);
     const std::string pkey = plan::make_placement_id(pp);
-    auto make_work_sample = [&](double work_w, double ms, int rows = 0, const char* kern = "gemm_k1",
-                                const char* stage = "st", int cnt = 4, double spread = 0.05) {
-      plan::MeasuredStageSample s = stage_sample(interfaces::WorkStage::Device::gpu, stage, 0, pkey,
-                                                 plan::WorkPhase::prefill, 0, rows, rows, rows, ms);
-      s.kernel = kern;
-      s.covered_kernels = {kern};
-      s.covered_devices = {interfaces::WorkStage::Device::gpu};
-      s.work = work_w;
-      s.sample_count = cnt;
-      s.spread_ms = spread;
-      return s;
+    auto make_row_series = [&](std::vector<plan::MeasurementSeries::Point> points, const char* kern = "gemm_k1",
+                               const char* stage = "st", int fixed_pos = 0) {
+      plan::MeasurementSeries ms;
+      ms.varies = plan::MeasurementSeries::Varies::rows;
+      ms.phase = plan::WorkPhase::prefill;
+      ms.precision = FLYX_DT_BF16;
+      ms.placement_id = pkey;
+      ms.device = interfaces::WorkStage::Device::gpu;
+      ms.kernel = kern;
+      ms.timing_boundary = stage;
+      ms.layer_index = 0;
+      ms.cpu_threads = 8;
+      ms.fixed_context_pos = fixed_pos;
+      ms.points = std::move(points);
+      return ms;
     };
-    auto run_work_query = [&](double query_work, const std::vector<plan::MeasuredStageSample>& samples,
+    auto make_pt = [&](int rows, int pos, double work_w, double ms, int cnt = 4, double spread = 0.05) {
+      plan::MeasurementSeries::Point pt;
+      pt.rows = rows;
+      pt.context_pos = pos;
+      pt.context_length = pos;
+      pt.work = work_w;
+      pt.ms = ms;
+      pt.sample_count = cnt;
+      pt.spread_ms = spread;
+      return pt;
+    };
+    auto run_work_query = [&](double query_work, const std::vector<plan::MeasurementSeries>& series_list,
                               const char* kern = "gemm_k1", int query_rows = 64, int query_pos = 0,
                               double bytes_override = -1.0) {
       plan::RankInputs in;
       in.speed = test_speed();
-      for (const auto& s : samples) in.speed.measured_stage_ms.push_back(s);
-      // Keep physics floor well below synthetic sample times (e.g. bytes_override = 0 or small).
+      in.speed.measurement_series = series_list;
       in.request_work.prompt_rows = query_rows;
       in.request_work.reused_prefix = query_pos;
       in.cpu_threads = 8;
@@ -3523,13 +3553,14 @@ int main(int argc, char** argv) {
       return std::tuple(ranked, diffs, refused, in);
     };
 
-    // 1. Points at work 256 and 1024:
+    // 1. Points at work 256 (rows=256) and 1024 (rows=1024) in one rows series:
     // Case A: t(256)=2.0, t(1024)=4.0 -> both rules hold (2<=4, 4/1024<=2/256).
-    // At w=600: rule(a) <= 4.0, rule(b) <= 2.0 * 600 / 256 = 4.6875 -> bound is 4.0 (authorized, basis non-empty).
+    // At w=600 (rows=600): rule(a) <= 4.0, rule(b) <= 2.0 * 600 / 256 = 4.6875 -> bound is 4.0.
     {
-      const std::vector<plan::MeasuredStageSample> pts{make_work_sample(256.0, 2.0), make_work_sample(1024.0, 4.0)};
+      const std::vector<plan::MeasurementSeries> pts{make_row_series({make_pt(256, 0, 256.0, 2.0),
+                                                                      make_pt(1024, 0, 1024.0, 4.0)})};
       {
-        const auto [ranked, diffs, refused, in] = run_work_query(600.0, pts);
+        const auto [ranked, diffs, refused, in] = run_work_query(600.0, pts, "gemm_k1", 600);
         check(ranked.size() == 1 && ranked[0].authorized_for_execution && ranked[0].all_stage_times_measured &&
                   !ranked[0].has_estimates && near(*ranked[0].prefill_ms, 4.0, 1e-9),
               "w=600 between 256 and 1024 gets min(t(1024), t(256)*600/256)=4.0 and authorizes");
@@ -3542,15 +3573,16 @@ int main(int argc, char** argv) {
       }
       // Where rule(b) is tighter than rule(a): t(256)=2.0, t(1024)=6.0 -> min(6.0, 2.0*600/256=4.6875) = 4.6875.
       {
-        const std::vector<plan::MeasuredStageSample> pts_b{make_work_sample(256.0, 2.0), make_work_sample(1024.0, 6.0)};
-        const auto [ranked, diffs, refused, in] = run_work_query(600.0, pts_b);
+        const std::vector<plan::MeasurementSeries> pts_b{make_row_series({make_pt(256, 0, 256.0, 2.0),
+                                                                          make_pt(1024, 0, 1024.0, 6.0)})};
+        const auto [ranked, diffs, refused, in] = run_work_query(600.0, pts_b, "gemm_k1", 600);
         check(ranked.size() == 1 && ranked[0].authorized_for_execution &&
                   near(*ranked[0].prefill_ms, 2.0 * 600.0 / 256.0, 1e-9),
               "w=600 between 256 and 1024 gets rule(b) bound t(256)*600/256 where tighter");
       }
       // At w=2048 (> max measured 1024): t(1024) * 2048 / 1024 = 8.0 via rule(b), authorized.
       {
-        const auto [ranked, diffs, refused, in] = run_work_query(2048.0, pts);
+        const auto [ranked, diffs, refused, in] = run_work_query(2048.0, pts, "gemm_k1", 2048);
         check(ranked.size() == 1 && ranked[0].authorized_for_execution && ranked[0].all_stage_times_measured &&
                   !ranked[0].stage_time_bounds.empty() && !ranked[0].stage_time_bounds[0].bound_from_samples.empty() &&
                   near(*ranked[0].prefill_ms, 8.0, 1e-9),
@@ -3558,7 +3590,7 @@ int main(int argc, char** argv) {
       }
       // At w=128 (< min measured 256): t(256) = 2.0 via rule(a), authorized.
       {
-        const auto [ranked, diffs, refused, in] = run_work_query(128.0, pts);
+        const auto [ranked, diffs, refused, in] = run_work_query(128.0, pts, "gemm_k1", 128);
         check(ranked.size() == 1 && ranked[0].authorized_for_execution && ranked[0].all_stage_times_measured &&
                   !ranked[0].stage_time_bounds.empty() && !ranked[0].stage_time_bounds[0].bound_from_samples.empty() &&
                   near(*ranked[0].prefill_ms, 2.0, 1e-9),
@@ -3566,7 +3598,7 @@ int main(int argc, char** argv) {
       }
       // Fixed-step lookup remains <= kPickMaxSteps when table is built from bound-authorized results.
       {
-        const auto [ranked, diffs, refused, in] = run_work_query(600.0, pts);
+        const auto [ranked, diffs, refused, in] = run_work_query(600.0, pts, "gemm_k1", 600);
         const plan::BestCandidateTable tbl = plan::build_best_candidate_table(ranked, in);
         plan::PickQuery pq;
         pq.request_work = in.request_work;
@@ -3580,8 +3612,7 @@ int main(int argc, char** argv) {
       }
     }
 
-    // 2. Attention step uses work count growing with history position p (~ r*(p+r/2)), NOT raw rows:
-    // Keep rows=32 fixed across p_lo=100, p_mid=500, p_hi=1000.
+    // 2. Attention step uses a context_length series with fixed_rows=32 across p_lo=100, p_mid=500, p_hi=1000.
     {
       const interfaces::LayerDims ld = llama_dims();
       auto attn_work_at = [&](int p) {
@@ -3604,13 +3635,21 @@ int main(int argc, char** argv) {
             "attention FLOP work grows strictly with history position p at identical rows=32");
       plan::RankInputs in;
       in.speed = test_speed();
-      // Deliberately give the measured sample min_rows=max_rows=32 and a tiny ratio vs p=500:
-      // if raw rows were matched it would blindly return t_lo (2.0), ignoring p!
-      // Instead work-axis bound must apply min(t_hi, t_lo * st_mid.flops / st_lo.flops).
       const double t_lo = 2.0;
       const double t_hi = 10.0;
-      in.speed.measured_stage_ms.push_back(make_work_sample(st_lo.flops, t_lo, 32, "flash_v1", "attn_gpu"));
-      in.speed.measured_stage_ms.push_back(make_work_sample(st_hi.flops, t_hi, 32, "flash_v1", "attn_gpu"));
+      plan::MeasurementSeries attn_series;
+      attn_series.varies = plan::MeasurementSeries::Varies::context_length;
+      attn_series.phase = plan::WorkPhase::prefill;
+      attn_series.precision = FLYX_DT_BF16;
+      attn_series.placement_id = pkey;
+      attn_series.device = interfaces::WorkStage::Device::gpu;
+      attn_series.kernel = "flash_v1";
+      attn_series.timing_boundary = "attn_gpu";
+      attn_series.layer_index = 0;
+      attn_series.cpu_threads = 8;
+      attn_series.fixed_rows = 32;
+      attn_series.points = {make_pt(32, 100, st_lo.flops, t_lo), make_pt(32, 1000, st_hi.flops, t_hi)};
+      in.speed.measurement_series.push_back(attn_series);
       in.request_work.prompt_rows = 32;
       in.request_work.reused_prefix = 500;
       in.cpu_threads = 8;
@@ -3630,20 +3669,20 @@ int main(int argc, char** argv) {
       check(ranked.size() == 1 && ranked[0].authorized_for_execution &&
                 !ranked[0].stage_time_bounds.empty() && near(*ranked[0].prefill_ms, expect, 1e-9) &&
                 *ranked[0].prefill_ms > t_lo + 0.5,
-            "attention step binds on p-dependent work w (~r*(p+r/2)), not raw rows=32");
+            "attention step binds within Varies::context_length series (fixed_rows=32) on p-dependent work w");
     }
 
     // 3. Different kernel variant (and empty/unknown kernel) gets no bound and refuses.
     {
-      const std::vector<plan::MeasuredStageSample> pts{
-          make_work_sample(256.0, 2.0, 0, "gemm_k1"), make_work_sample(1024.0, 4.0, 0, "gemm_k1")};
+      const std::vector<plan::MeasurementSeries> pts{make_row_series({make_pt(256, 0, 256.0, 2.0),
+                                                                      make_pt(1024, 0, 1024.0, 4.0)})};
       {
-        const auto [ranked, diffs, refused, in] = run_work_query(600.0, pts, "gemm_k2");
+        const auto [ranked, diffs, refused, in] = run_work_query(600.0, pts, "gemm_k2", 600);
         check(ranked.empty() && refused_with(refused, "unmeasured scope"),
               "different kernel variant gets no work-axis bound and refuses");
       }
       {
-        const auto [ranked, diffs, refused, in] = run_work_query(600.0, pts, "");
+        const auto [ranked, diffs, refused, in] = run_work_query(600.0, pts, "", 600);
         check(ranked.empty() && refused_with(refused, "unmeasured scope"),
               "empty/unknown kernel gets no work-axis bound and refuses");
       }
@@ -3651,18 +3690,18 @@ int main(int argc, char** argv) {
 
     // 4a. Violating rule (a): t(1024) < t(256) records MeasuredTimeDiff, disables bound, and refuses.
     {
-      const std::vector<plan::MeasuredStageSample> bad_a{
-          make_work_sample(256.0, 10.0), make_work_sample(1024.0, 6.0)};
-      const auto [ranked, diffs, refused, in] = run_work_query(600.0, bad_a);
+      const std::vector<plan::MeasurementSeries> bad_a{make_row_series({make_pt(256, 0, 256.0, 10.0),
+                                                                        make_pt(1024, 0, 1024.0, 6.0)})};
+      const auto [ranked, diffs, refused, in] = run_work_query(600.0, bad_a, "gemm_k1", 600);
       check(ranked.empty() && refused_with(refused, "unmeasured scope") && !diffs.empty() && diffs[0].stage_id == "st",
             "rule (a) violation records MeasuredTimeDiff, disables bound, and refuses");
     }
 
     // 4b. Violating rule (b): t(1024)/1024 > t(256)/256 records MeasuredTimeDiff(narrower_pass), disables bound, and refuses.
     {
-      const std::vector<plan::MeasuredStageSample> bad_b{
-          make_work_sample(256.0, 4.0), make_work_sample(1024.0, 20.0)};
-      const auto [ranked, diffs, refused, in] = run_work_query(600.0, bad_b);
+      const std::vector<plan::MeasurementSeries> bad_b{make_row_series({make_pt(256, 0, 256.0, 4.0),
+                                                                        make_pt(1024, 0, 1024.0, 20.0)})};
+      const auto [ranked, diffs, refused, in] = run_work_query(600.0, bad_b, "gemm_k1", 600);
       bool has_narrower = false;
       for (const auto& d : diffs) {
         if (d.compared_with == plan::MeasuredTimeDiff::ComparedWith::narrower_pass && d.stage_id == "st") {
@@ -3673,7 +3712,8 @@ int main(int argc, char** argv) {
             "rule (b) violation records MeasuredTimeDiff(narrower_pass), disables bound, and refuses");
     }
 
-    // 5. Whole-pass combined_steps diff is recorded only beyond the measured spread.
+    // 5. Whole-pass wall measurement replaces the pass's steps once (measured truth wins),
+    // and combined_steps diff is recorded only beyond the measured spread with >= 2 samples.
     {
       auto run_whole_pass = [&](double pass_ms, int sample_cnt, double spread_ms) {
         plan::RankInputs in;
@@ -3713,20 +3753,22 @@ int main(int argc, char** argv) {
       };
       {
         const auto [ranked, diffs] = run_whole_pass(14.0, 4, 0.5);
-        check(ranked.size() == 1 && near(*ranked[0].prefill_ms, 10.0, 1e-9) && diffs.size() == 1 &&
+        check(ranked.size() == 1 && near(*ranked[0].prefill_ms, 14.0, 1e-9) && diffs.size() == 1 &&
                   diffs[0].compared_with == plan::MeasuredTimeDiff::ComparedWith::combined_steps &&
                   diffs[0].stage_id == "pass" && diffs[0].has_enough_samples && ranked[0].timing_looks_wrong,
-              "combined_steps diff beyond measured spread emits with compared_with=combined_steps (diagnosis only)");
+              "matching whole-pass wall replaces steps (14.0 > 10.0) and emits combined_steps beyond spread");
       }
       {
         const auto [ranked, diffs] = run_whole_pass(11.0, 4, 1.5);
-        check(ranked.size() == 1 && diffs.empty() && !ranked[0].timing_looks_wrong,
-              "combined_steps diff within measured spread emits nothing");
+        check(ranked.size() == 1 && near(*ranked[0].prefill_ms, 11.0, 1e-9) && diffs.empty() &&
+                  !ranked[0].timing_looks_wrong,
+              "combined_steps diff within measured spread emits nothing while still using wall measurement");
       }
       {
         const auto [ranked, diffs] = run_whole_pass(14.0, 1, 0.0);
-        check(ranked.size() == 1 && diffs.empty() && !ranked[0].timing_looks_wrong,
-              "combined_steps diff with <2 samples emits nothing");
+        check(ranked.size() == 1 && near(*ranked[0].prefill_ms, 14.0, 1e-9) && diffs.empty() &&
+                  !ranked[0].timing_looks_wrong,
+              "combined_steps diff with <2 samples emits nothing while still using wall measurement");
       }
     }
   }
@@ -3895,6 +3937,407 @@ int main(int argc, char** argv) {
       const auto ranked = plan::rank_candidates(in, &refused);
       check(ranked.empty() && refused_with(refused, "physics contradiction"),
             "0 ms sample for nonzero work still refuses as physics contradiction");
+    }
+  }
+
+  {  // Commit 6 Round 4 Regression 1: MeasurementSeries exact scope & unbacked range.
+    const plan::Placement pp = make_placement(1, interfaces::PrefillOrder::pass_by_pass,
+                                              interfaces::ColdExpertPath::gpu_reads_ram);
+    const std::string pkey = plan::make_placement_id(pp);
+    // Repro 1a: 1-row sample at context 0 with FLOPs = 1e9 (2 ms) must NEVER
+    // authorize 2 rows at context 4096 even with identical FLOPs = 1e9.
+    {
+      auto run_q = [&](int rows, int ctx) {
+        plan::RankInputs in;
+        in.speed = test_speed();
+        in.request_work.prompt_rows = rows;
+        in.request_work.reused_prefix = ctx;
+        in.cpu_threads = 8;
+        const plan::Placement qp = make_placement(rows, interfaces::PrefillOrder::pass_by_pass,
+                                                  interfaces::ColdExpertPath::gpu_reads_ram);
+        const std::string qpkey = plan::make_placement_id(qp);
+        // Even if the query happens to match an equal-FLOP series or sample
+        // under the same kernel/device/stage, rows=1 at ctx=0 is NOT (rows=2, ctx=4096).
+        plan::MeasurementSeries s_rows;
+        s_rows.varies = plan::MeasurementSeries::Varies::rows;
+        s_rows.phase = plan::WorkPhase::prefill;
+        s_rows.precision = FLYX_DT_BF16;
+        s_rows.placement_id = qpkey;
+        s_rows.device = interfaces::WorkStage::Device::gpu;
+        s_rows.kernel = "attn_k";
+        s_rows.timing_boundary = "st";
+        s_rows.layer_index = 0;
+        s_rows.cpu_threads = 8;
+        s_rows.fixed_context_pos = 0;
+        s_rows.points = {{1, 0, 0, 1e9, 2.0, 4, 0.05}};
+        plan::MeasurementSeries s_ctx = s_rows;
+        s_ctx.varies = plan::MeasurementSeries::Varies::context_length;
+        s_ctx.fixed_rows = 1;
+        s_ctx.fixed_context_pos = 0;
+        s_ctx.points = {{1, 0, 1, 1e9, 2.0, 4, 0.05}};
+        in.speed.measurement_series = {s_rows, s_ctx};
+        auto ms = stage_sample(interfaces::WorkStage::Device::gpu, "st", 0, pkey, plan::WorkPhase::prefill, 0, 1, 1, 1,
+                               2.0);
+        ms.kernel = "attn_k";
+        ms.covered_kernels = {"attn_k"};
+        ms.work = 1e9;
+        in.speed.measured_stage_ms.push_back(ms);
+
+        interfaces::LayerWork lw;
+        lw.layer_index = 0;
+        lw.rows = rows;
+        lw.context_pos = ctx;
+        interfaces::WorkStage st;
+        st.stage_id = "st";
+        st.kernel = "attn_k";
+        st.device = interfaces::WorkStage::Device::gpu;
+        st.precision = FLYX_DT_BF16;
+        st.flops = 1e9;  // deliberately equal FLOPs across both (1,0) and (2,4096)
+        st.bytes = 1e6;
+        lw.stages.push_back(st);
+        plan::PassWorkQuote pass;
+        pass.context_pos = ctx;
+        pass.rows = rows;
+        pass.layers = {lw};
+        plan::CandidateQuote q = make_quote("eqf", qp, qp, {std::move(pass)}, {}, 1, "qeqf");
+        q.bytes_counted_by = interfaces::BytesCountedBy::measurement;
+        in.candidates.push_back(std::move(q));
+        std::vector<plan::RejectedCandidate> refused;
+        const auto ranked = plan::rank_candidates(in, &refused);
+        return std::pair(ranked, refused);
+      };
+      const auto [exact, exact_ref] = run_q(1, 0);
+      check(exact.size() == 1 && exact[0].authorized_for_execution && near(*exact[0].prefill_ms, 2.0, 1e-9),
+            "Round 4 F1a: exact 1-row ctx=0 point authorizes at 2.0 ms");
+      const auto [cross, cross_ref] = run_q(2, 4096);
+      check(cross.empty() && refused_with(cross_ref, "unmeasured scope"),
+            "Round 4 F1a: 1-row ctx=0 sample must NOT authorize 2 rows ctx=4096 even with equal FLOPs");
+    }
+    // Repro 1b: 1-row record declaring [1, 2] with no bound basis must NOT authorize 2 rows,
+    // while keeping exact observed point rows=1 usable.
+    {
+      auto run_unbacked = [&](int rows) {
+        plan::RankInputs in;
+        in.speed = test_speed();
+        in.request_work.prompt_rows = rows;
+        in.cpu_threads = 8;
+        const plan::Placement qp = make_placement(rows, interfaces::PrefillOrder::pass_by_pass,
+                                                  interfaces::ColdExpertPath::gpu_reads_ram);
+        const std::string qpkey = plan::make_placement_id(qp);
+        plan::MeasuredStageSample sp = stage_sample(interfaces::WorkStage::Device::gpu, "st", 0, qpkey,
+                                                    plan::WorkPhase::prefill, 0, rows, 1, 2, 2.0, false);
+        sp.kernel = "kern_r";
+        sp.covered_kernels = {"kern_r"};
+        sp.is_proven_conservative_bound = false;
+        sp.bound_from_samples = "";
+        sp.observed_rows = 1;
+        sp.observed_context_pos = 0;
+        sp.observed_context_end = 1;
+        in.speed.measured_stage_ms.push_back(sp);
+
+        interfaces::LayerWork lw;
+        lw.layer_index = 0;
+        lw.rows = rows;
+        lw.context_pos = 0;
+        interfaces::WorkStage st;
+        st.stage_id = "st";
+        st.kernel = "kern_r";
+        st.device = interfaces::WorkStage::Device::gpu;
+        st.precision = FLYX_DT_BF16;
+        st.bytes = 1e6;
+        lw.stages.push_back(st);
+        plan::PassWorkQuote pass;
+        pass.context_pos = 0;
+        pass.rows = rows;
+        pass.layers = {lw};
+        plan::CandidateQuote q = make_quote("rng0", qp, qp, {std::move(pass)}, {}, 1, "qrng0");
+        q.bytes_counted_by = interfaces::BytesCountedBy::measurement;
+        in.candidates.push_back(std::move(q));
+        std::vector<plan::RejectedCandidate> refused;
+        const auto ranked = plan::rank_candidates(in, &refused);
+        return std::pair(ranked, refused);
+      };
+      const auto [obs1, obs1_ref] = run_unbacked(1);
+      check(obs1.size() == 1 && obs1[0].authorized_for_execution && near(*obs1[0].prefill_ms, 2.0, 1e-9),
+            "Round 4 F1b: exact observed point rows=1 inside unbacked [1,2] still authorizes");
+      const auto [ext2, ext2_ref] = run_unbacked(2);
+      check(ext2.empty() && refused_with(ext2_ref, "unmeasured scope"),
+            "Round 4 F1b: 1-row [1,2] with no bound basis must NOT authorize 2 rows");
+    }
+  }
+
+  {  // Commit 6 Round 4 Regression 2: Contradicted MeasurementSeries gives NO inferred bounds
+    // anywhere in the series, while keeping exact observed points usable + MeasuredTimeDiff.
+    // Exact repro: (100, 10 ms), (200, 5 ms), (400, 10 ms) must refuse at 300 (NO 7.5 ms!).
+    auto query_broken = [&](int rows) {
+      const plan::Placement pp = make_placement(1024, interfaces::PrefillOrder::pass_by_pass,
+                                                interfaces::ColdExpertPath::gpu_reads_ram);
+      const std::string pkey = plan::make_placement_id(pp);
+      plan::RankInputs in;
+      in.speed = test_speed();
+      in.request_work.prompt_rows = rows;
+      in.cpu_threads = 8;
+      plan::MeasurementSeries s;
+      s.varies = plan::MeasurementSeries::Varies::rows;
+      s.phase = plan::WorkPhase::prefill;
+      s.precision = FLYX_DT_BF16;
+      s.placement_id = pkey;
+      s.device = interfaces::WorkStage::Device::gpu;
+      s.kernel = "gemm_series";
+      s.timing_boundary = "st";
+      s.layer_index = 0;
+      s.cpu_threads = 8;
+      s.fixed_context_pos = 0;
+      s.points = {
+          {100, 0, 0, 100.0, 10.0, 4, 0.05},
+          {200, 0, 0, 200.0, 5.0, 4, 0.05},
+          {400, 0, 0, 400.0, 10.0, 4, 0.05},
+      };
+      in.speed.measurement_series.push_back(s);
+
+      interfaces::LayerWork lw;
+      lw.layer_index = 0;
+      lw.rows = rows;
+      lw.context_pos = 0;
+      interfaces::WorkStage st;
+      st.stage_id = "st";
+      st.kernel = "gemm_series";
+      st.device = interfaces::WorkStage::Device::gpu;
+      st.precision = FLYX_DT_BF16;
+      st.flops = double(rows);
+      st.bytes = 1e6;
+      lw.stages.push_back(st);
+      plan::PassWorkQuote pass;
+      pass.context_pos = 0;
+      pass.rows = rows;
+      pass.layers = {lw};
+      plan::CandidateQuote q = make_quote("brk", pp, pp, {std::move(pass)}, {}, 1, "qbrk");
+      q.bytes_counted_by = interfaces::BytesCountedBy::measurement;
+      in.candidates.push_back(std::move(q));
+      std::vector<plan::MeasuredTimeDiff> diffs;
+      std::vector<plan::RejectedCandidate> refused;
+      const auto ranked = plan::rank_candidates(in, &refused, &diffs);
+      return std::tuple(ranked, refused, diffs);
+    };
+    const auto [r300, ref300, d300] = query_broken(300);
+    check(r300.empty() && refused_with(ref300, "unmeasured scope") && !d300.empty() &&
+              d300[0].compared_with == plan::MeasuredTimeDiff::ComparedWith::narrower_pass,
+          "Round 4 F2: broken (100,10ms),(200,5ms),(400,10ms) refuses bound at 300 and emits MeasuredTimeDiff");
+    for (const auto& [r_exact, expected_ms] : std::vector<std::pair<int, double>>{{100, 10.0}, {200, 5.0}, {400, 10.0}}) {
+      const auto [r_ok, ref_ok, d_ok] = query_broken(r_exact);
+      check(r_ok.size() == 1 && r_ok[0].authorized_for_execution && near(*r_ok[0].prefill_ms, expected_ms, 1e-9) &&
+                !d_ok.empty(),
+            "Round 4 F2: exact observed points in broken series stay usable while MeasuredTimeDiff stays emitted");
+    }
+  }
+
+  {  // Commit 6 Round 4 Regression 3: Whole-pass wall measurement replaces steps (both directions).
+    const plan::Placement pp = make_placement(4096, interfaces::PrefillOrder::pass_by_pass,
+                                              interfaces::ColdExpertPath::gpu_reads_ram);
+    const std::string pkey = plan::make_placement_id(pp);
+    auto run_wall_vs_steps = [&](double s1_ms, double s2_ms, double wall_ms) {
+      plan::RankInputs in;
+      in.speed = test_speed();
+      in.request_work.prompt_rows = 64;
+      in.cpu_threads = 8;
+      interfaces::LayerWork lw;
+      lw.layer_index = 0;
+      lw.rows = 64;
+      lw.context_pos = 0;
+      auto add = [&](const char* sid, double sms) {
+        interfaces::WorkStage st;
+        st.stage_id = sid;
+        st.kernel = sid;
+        st.device = interfaces::WorkStage::Device::gpu;
+        st.precision = FLYX_DT_BF16;
+        st.bytes = 1e6;
+        lw.stages.push_back(st);
+        in.speed.measured_stage_ms.push_back(stage_sample(interfaces::WorkStage::Device::gpu, sid, 0, pkey,
+                                                          plan::WorkPhase::prefill, 0, 64, 64, 64, sms));
+      };
+      add("s1", s1_ms);
+      add("s2", s2_ms);
+      lw.stages[1].depends_on = {0};
+      plan::MeasuredStageSample wp = whole_layer_sample("", -1, pkey, plan::WorkPhase::prefill, 0, 64, 64, 64,
+                                                        wall_ms, {"s1", "s2"});
+      wp.kernel = "pass_wall";
+      wp.sample_count = 4;
+      wp.spread_ms = 0.2;
+      in.speed.measured_stage_ms.push_back(wp);
+      plan::PassWorkQuote pass;
+      pass.context_pos = 0;
+      pass.rows = 64;
+      pass.layers = {lw};
+      plan::CandidateQuote q = make_quote("wall", pp, pp, {std::move(pass)}, {}, 1, "qwl");
+      q.bytes_counted_by = interfaces::BytesCountedBy::measurement;
+      in.candidates.push_back(std::move(q));
+      std::vector<plan::MeasuredTimeDiff> diffs;
+      const auto ranked = plan::rank_candidates(in, nullptr, &diffs);
+      return std::pair(ranked, diffs);
+    };
+    {
+      // Steps sum to 12 ms, matching wall says 20 ms -> MUST use 20 ms, NOT 12 ms.
+      const auto [ranked, diffs] = run_wall_vs_steps(6.0, 6.0, 20.0);
+      check(ranked.size() == 1 && ranked[0].authorized_for_execution && near(*ranked[0].prefill_ms, 20.0, 1e-9) &&
+                !diffs.empty() && diffs[0].compared_with == plan::MeasuredTimeDiff::ComparedWith::combined_steps,
+            "Round 4 F3a: steps=12ms vs matching wall=20ms prices at 20ms and emits combined_steps");
+    }
+    {
+      // Steps sum to 25 ms, matching wall says 16 ms -> still uses wall 16 ms!
+      const auto [ranked, diffs] = run_wall_vs_steps(12.5, 12.5, 16.0);
+      check(ranked.size() == 1 && ranked[0].authorized_for_execution && near(*ranked[0].prefill_ms, 16.0, 1e-9) &&
+                !diffs.empty() && diffs[0].compared_with == plan::MeasuredTimeDiff::ComparedWith::combined_steps,
+            "Round 4 F3b: steps=25ms vs matching wall=16ms uses wall 16ms and emits combined_steps");
+    }
+  }
+
+  {  // Commit 6 Round 4 Regression 4: Sealed QuoteIssuer + bound decode intervals, rows/round, & bills.
+    static_assert(std::is_final_v<plan::QuoteIssuer>, "QuoteIssuer must be final so arbitrary callers cannot derive");
+    static_assert(!std::is_default_constructible_v<plan::QuoteIssuer>, "QuoteIssuer ctor must stay private");
+    static_assert(!std::is_copy_constructible_v<plan::QuoteIssuer>, "QuoteIssuer cannot be copied");
+    const plan::Placement pre = make_placement(64, interfaces::PrefillOrder::pass_by_pass,
+                                               interfaces::ColdExpertPath::gpu_reads_ram);
+    plan::Placement dec = pre;
+    dec.gpu_layers = 1;
+    plan::CandidateQuote old = make_quote("rq4", pre, dec, llama_passes(1, 64, 64, 0, false),
+                                          single_interval(1, 64, 8, 1, 1.0), 1, "qold4");
+    plan::PhaseQuote dec_a;
+    dec_a.placement = dec;
+    dec_a.capacity_known = true;
+    dec_a.fits = true;
+    dec_a.buffer_count = 2;
+    dec_a.device_bytes = 64ULL << 20;
+    dec_a.decode_intervals = single_interval(1, 64, 8, 1, 1.0);  // [64, 72) at 1 row/round
+    const plan::PlacementChangeQuote edge = zero_edge(pre, dec);
+    const auto issued_a = FakeQuoteIssuer::mint_replacement(2, "qr4", pre, dec_a, edge, 8);
+    check(issued_a.valid(), "replacement quote mints cleanly for valid decode intervals + bills");
+    // Repro: quote issued for [64, 72) at 1 row/round MUST refuse [1024, 1032) at 2 rows/round.
+    plan::PhaseQuote dec_b = dec_a;
+    dec_b.decode_intervals = single_interval(1, 1024, 8, 2, 1.0);  // [1024, 1032) at 2 rows/round
+    check(!plan::quote_decode_again_after_prefill(old, dec_b, edge, 8, issued_a).has_value(),
+          "Round 4 F4: quote for [64, 72) @ 1 row/round refuses [1024, 1032) @ 2 rows/round");
+    // Same context [64, 72) but different rows_per_round (2 vs 1) MUST refuse.
+    plan::PhaseQuote dec_rows = dec_a;
+    dec_rows.decode_intervals = single_interval(1, 64, 8, 2, 1.0);
+    check(!plan::quote_decode_again_after_prefill(old, dec_rows, edge, 8, issued_a).has_value(),
+          "Round 4 F4: mismatched decode_rows (rows per round) refuses");
+    // Same intervals [64, 72) @ 1 row/round but mutated PhaseQuote bill (device_bytes) MUST refuse.
+    plan::PhaseQuote dec_bill = dec_a;
+    dec_bill.device_bytes += 4096;
+    check(!plan::quote_decode_again_after_prefill(old, dec_bill, edge, 8, issued_a).has_value(),
+          "Round 4 F4: mismatched PhaseQuote device_bytes bill refuses");
+    // Even bypassing quote_decode_again_after_prefill via rank_candidates directly must refuse auth.
+    {
+      auto fresh = *plan::quote_decode_again_after_prefill(old, dec_a, edge, 8, issued_a);
+      fresh.decode.device_bytes += 4096;
+      plan::RankInputs in;
+      in.speed = test_speed();
+      in.request_work.prompt_rows = 64;
+      in.request_work.remaining_decode_tokens = 8;
+      in.cpu_threads = 8;
+      add_fake_samples_for_quote(in.speed, fresh);
+      in.candidates.push_back(fresh);
+      const auto ranked = plan::rank_candidates(in);
+      check(ranked.size() == 1 && !ranked[0].authorized_for_execution,
+            "Round 4 F4: direct rank_candidates refuses altered bills on replacement quote");
+    }
+  }
+
+  {  // Commit 6 Round 4 Regression 5: First-token-only reply + pre-delivery return & cached 1-token replay.
+    const plan::Placement pre = make_placement(64, interfaces::PrefillOrder::pass_by_pass,
+                                               interfaces::ColdExpertPath::gpu_reads_ram);
+    const std::string pkey = plan::make_placement_id(pre);
+    // (a) First-token-only reply (remaining_decode_tokens == 0):
+    // 5 ms prefill + 25 ms pre-delivery return -> priced at 30 ms, NOT 5 ms!
+    {
+      plan::Placement dec = pre;
+      dec.gpu_layers = 1;
+      plan::RankInputs in;
+      in.speed = test_speed();
+      in.request_work.prompt_rows = 64;
+      in.request_work.remaining_decode_tokens = 0;  // 1-token reply: zero steady decode rounds follow!
+      in.cpu_threads = 8;
+      interfaces::LayerWork lw;
+      lw.layer_index = 0;
+      lw.rows = 64;
+      lw.context_pos = 0;
+      interfaces::WorkStage st;
+      st.stage_id = "pre";
+      st.kernel = "pre_k";
+      st.device = interfaces::WorkStage::Device::gpu;
+      st.precision = FLYX_DT_BF16;
+      st.bytes = 1e6;
+      lw.stages.push_back(st);
+      in.speed.measured_stage_ms.push_back(stage_sample(interfaces::WorkStage::Device::gpu, "pre", 0, pkey,
+                                                        plan::WorkPhase::prefill, 0, 64, 64, 64, 5.0));
+      in.speed.measured_stage_ms.back().kernel = "pre_k";
+      in.speed.measured_stage_ms.back().covered_kernels = {"pre_k"};
+      plan::PassWorkQuote pass;
+      pass.context_pos = 0;
+      pass.rows = 64;
+      pass.layers = {lw};
+      plan::CandidateQuote q = make_quote("first-only", pre, dec, {std::move(pass)}, {}, 1, "qfo");
+      plan::PlacementChangeQuote e = zero_edge(pre, dec);
+      e.return_bytes = 64ULL << 20;
+      e.measured_elapsed_ms = 25.0;
+      e.runs_before_first_token = true;
+      q.prefill_to_decode = e;
+      in.candidates.push_back(std::move(q));
+      const auto ranked = plan::rank_candidates(in);
+      check(ranked.size() == 1 && near(*ranked[0].prefill_ms, 5.0, 1e-9) &&
+                near(ranked[0].switch_ms, 25.0, 1e-9) && near(ranked[0].ttft_ms, 30.0, 1e-9) &&
+                near(*ranked[0].whole_ms, 30.0, 1e-9),
+            "Round 4 F5a: first-token-only reply (5ms prefill + 25ms pre-delivery return) prices at 30ms, not 5ms");
+    }
+    // (b) Cached first-token-only reply (prompt_rows = 0, reused_prefix = 1024, remaining_decode_tokens = 0):
+    // Empty passes refuses; replay + pre-delivery return prices both!
+    {
+      plan::Placement dec = pre;
+      dec.gpu_layers = 1;
+      plan::RankInputs in_empty;
+      in_empty.speed = test_speed();
+      in_empty.request_work.prompt_rows = 0;
+      in_empty.request_work.reused_prefix = 1024;
+      in_empty.request_work.remaining_decode_tokens = 0;
+      in_empty.cpu_threads = 8;
+      in_empty.has_current_placement = true;
+      in_empty.current_placement = pre;
+      in_empty.candidates.push_back(make_quote("cached-1tok-empty", pre, pre, {}, {}, 1, "qc1e"));
+      std::vector<plan::RejectedCandidate> ref_empty;
+      check(plan::rank_candidates(in_empty, &ref_empty).empty() && refused_with(ref_empty, "cached prompt"),
+            "Round 4 F5b: cached 1-token reply with empty prefill passes refuses (never 0 ms)");
+
+      plan::RankInputs in_rep = in_empty;
+      interfaces::LayerWork rlw;
+      rlw.layer_index = 0;
+      rlw.rows = 1;
+      rlw.context_pos = 1023;
+      interfaces::WorkStage rst;
+      rst.stage_id = "replay_head";
+      rst.kernel = "replay_k";
+      rst.device = interfaces::WorkStage::Device::gpu;
+      rst.precision = FLYX_DT_BF16;
+      rst.bytes = 1e6;
+      rlw.stages.push_back(rst);
+      in_rep.speed.measured_stage_ms.push_back(stage_sample(interfaces::WorkStage::Device::gpu, "replay_head", 0, pkey,
+                                                            plan::WorkPhase::prefill, 1023, 1024, 1, 1, 2.5));
+      in_rep.speed.measured_stage_ms.back().kernel = "replay_k";
+      in_rep.speed.measured_stage_ms.back().covered_kernels = {"replay_k"};
+      plan::PassWorkQuote rpass;
+      rpass.context_pos = 1023;
+      rpass.rows = 1;
+      rpass.layers = {rlw};
+      plan::CandidateQuote qr = make_quote("cached-1tok", pre, dec, {std::move(rpass)}, {}, 1, "qc1");
+      plan::PlacementChangeQuote e = zero_edge(pre, dec);
+      e.return_bytes = 64ULL << 20;
+      e.measured_elapsed_ms = 25.0;
+      e.runs_before_first_token = true;
+      qr.prefill_to_decode = e;
+      in_rep.candidates.push_back(std::move(qr));
+      const auto ranked = plan::rank_candidates(in_rep);
+      check(ranked.size() == 1 && near(*ranked[0].prefill_ms, 2.5, 1e-9) &&
+                near(ranked[0].ttft_ms, 27.5, 1e-9) && near(*ranked[0].whole_ms, 27.5, 1e-9),
+            "Round 4 F5b: cached 1-token reply prices replay_head (2.5ms) + pre-delivery return (25ms) = 27.5ms");
     }
   }
 

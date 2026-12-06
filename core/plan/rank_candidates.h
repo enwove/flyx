@@ -128,10 +128,12 @@ struct PhaseQuote {
   std::vector<DecodeIntervalQuote> decode_intervals;  // decode: exact cover of the decode span
 };
 
-// L2-issued quote reference: ONLY a QuoteIssuer (MemoryTable in PR 2, or
-// a test issuer in PR 1) can construct a valid issued reference. Callers
-// outside L2 cannot forge an arbitrary (epoch, quote_id) or construct an
-// authorized replacement quote.
+// L2-issued quote reference: ONLY L2's MemoryTable (PR 2) or PR 1's explicit
+// test-access friend helper can mint an IssuedQuote. QuoteIssuer is sealed
+// (`final` with private constructor and private factory methods) so arbitrary
+// callers cannot derive from it, construct it, or forge replacement quotes.
+class MemoryTable;
+struct QuoteIssuerTestAccess;
 class QuoteIssuer;
 
 class IssuedQuote {
@@ -151,10 +153,44 @@ class IssuedQuote {
   bool operator==(const IssuedQuote&) const = default;
 
  private:
+  struct BoundStageBill {
+    int layer_index = 0;
+    interfaces::WorkStage::Device device = interfaces::WorkStage::Device::gpu;
+    flyx_dtype precision = FLYX_DT_BF16;
+    double bytes = 0;
+    double flops = 0;
+    bool operator==(const BoundStageBill&) const = default;
+  };
+  struct BoundDecodeInterval {
+    int context_begin = 0;
+    int context_end = 0;
+    int decode_rows = 0;
+    double tokens_per_round = 0;
+    size_t layer_count = 0;
+    double total_kv_writeback_bytes = 0;
+    double total_gpu_pcie_kv_bytes = 0;
+    double total_cpu_ram_kv_bytes = 0;
+    std::vector<BoundStageBill> stages;
+    bool operator==(const BoundDecodeInterval&) const = default;
+  };
+  struct BoundPhaseBills {
+    bool capacity_known = false;
+    bool fits = false;
+    uint64_t device_bytes = 0;
+    uint64_t host_pinned_bytes = 0;
+    uint64_t host_pageable_bytes = 0;
+    uint64_t workspace_bytes = 0;
+    std::optional<int> buffer_count;
+    std::vector<BoundDecodeInterval> intervals;
+    bool operator==(const BoundPhaseBills&) const = default;
+  };
+
+  static BoundPhaseBills summarize_decode(const PhaseQuote& decode);
+
   friend class QuoteIssuer;
   IssuedQuote(uint64_t epoch, std::string quote_id, bool is_replacement, std::string bound_prefill_id,
               std::string bound_decode_id, bool has_bound_edge, std::optional<PlacementChangeQuote> bound_edge,
-              int bound_remaining_decode_tokens)
+              int bound_remaining_decode_tokens, std::optional<BoundPhaseBills> bound_decode_bills)
       : issued_(true),
         is_replacement_(is_replacement),
         epoch_(epoch),
@@ -163,7 +199,8 @@ class IssuedQuote {
         bound_decode_id_(std::move(bound_decode_id)),
         has_bound_edge_(has_bound_edge),
         bound_edge_(std::move(bound_edge)),
-        bound_remaining_decode_tokens_(bound_remaining_decode_tokens) {}
+        bound_remaining_decode_tokens_(bound_remaining_decode_tokens),
+        bound_decode_bills_(std::move(bound_decode_bills)) {}
 
   bool issued_ = false;
   bool is_replacement_ = false;
@@ -174,17 +211,26 @@ class IssuedQuote {
   bool has_bound_edge_ = false;
   std::optional<PlacementChangeQuote> bound_edge_;
   int bound_remaining_decode_tokens_ = 0;
+  std::optional<BoundPhaseBills> bound_decode_bills_;
 };
 
-// L2 quote-issuing interface: MemoryTable (PR 2) and PR 1 test issuers
-// derive from QuoteIssuer to mint IssuedQuote references.
-class QuoteIssuer {
- protected:
+// Sealed L2 quote-issuing authority: `final` with private constructor and
+// private methods so only L2's MemoryTable (and PR 1's QuoteIssuerTestAccess
+// friend helper) can issue quotes.
+class QuoteIssuer final {
+ private:
+  QuoteIssuer() = default;
+  QuoteIssuer(const QuoteIssuer&) = delete;
+  QuoteIssuer& operator=(const QuoteIssuer&) = delete;
+
   static IssuedQuote issue_quote(uint64_t epoch, std::string quote_id);
   static IssuedQuote issue_replacement_quote(uint64_t epoch, std::string quote_id,
                                              const Placement& prefill_placement, const PhaseQuote& new_decode,
                                              const std::optional<PlacementChangeQuote>& new_edge,
                                              int remaining_decode_tokens);
+
+  friend class MemoryTable;
+  friend struct QuoteIssuerTestAccess;
 };
 
 // ONE candidate's minimal pricing input (PR 1): ONE immutable (epoch,

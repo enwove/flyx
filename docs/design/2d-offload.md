@@ -55,15 +55,27 @@ measured versus formula at the same work, and `compared_with = combined_steps`
 spread against scheduled step sums) is that defect signal. A measured time faster
 than the physical bus allows (`measured_ms < bytes / bus_rate`, or zero time
 for nonzero work) contradicts physics: the candidate refuses, never authorizes.
-Between measured exact points `(w_lo, t_lo)` and `(w_hi, t_hi)` in one exact
-scope (`kernel` variant, device, precision, `cpu_threads`, layer/stage) on the
-step's work axis `w` (FLOPs where present, else bytes), two physical rules
-give a proven conservative upper bound for authorization, gates, and ranking:
-rule (a) `w1 < w2 => t(w1) <= t(w2)` (so `w < w_min => t(w) <= t(w_min)` and
+Between measured exact points `(w_lo, t_lo)` and `(w_hi, t_hi)` inside ONE typed
+`MeasurementSeries` (fixing `kernel` variant, device, precision, `cpu_threads`,
+layer/stage, placement, and either exact `fixed_context_pos` or `fixed_rows`
+while varying only `rows` or `context_length`) on the step's work axis `w`
+(FLOPs where present, else bytes), two physical rules give a proven
+conservative upper bound for authorization, gates, and ranking: rule (a)
+`w1 < w2 => t(w1) <= t(w2)` (so `w < w_min => t(w) <= t(w_min)` and
 `t(w) <= t(w_hi)`), and rule (b) `w1 < w2 => t(w2)/w2 <= t(w1)/w1` (so
 `t(w) <= t(w_lo) * w / w_lo` and `w > w_max => t(w) <= t(w_max) * w / w_max`).
-Any contradicting pair disables the bound across that pair and records a
-`MeasuredTimeDiff`; unknown or differing `kernel` variants never match or cross-bound.
+Equal FLOPs never transfer across different shapes/scopes/series, and a record
+declaring a range without a proven bound basis (`is_proven_conservative_bound`
+and non-empty `bound_from_samples`) authorizes ONLY its exact observed point. If
+ANY pair in a `MeasurementSeries` violates rule (a) or rule (b), the whole
+series produces NO inferred bounds (exact observed points in that series remain
+usable, and `MeasuredTimeDiff` stays emitted); unknown or differing `kernel`
+variants never match or cross-bound.
+
+Wait-less wall truth: a matching whole-pass wall measurement covering the full
+execution of a pass replaces that pass's scheduled steps once (whether slower or
+faster than the step sum — measured truth wins), while still recording the
+`combined_steps` `MeasuredTimeDiff` diagnostic when beyond spread.
 
 ---
 
@@ -221,33 +233,44 @@ Rules the scheduler enforces, never a second lower bound:
   on its own timeline. Transfer sizes are L2's and never synthesized; missing
   quotes refuse.
 
-Pass time is the finish of the last scheduled stage. Decode is priced per
-interval from its own round: `(round_ms / tokens_per_round)` times the
-interval length, summed. TTFT is the first-token event per
-`core/exec/generation.cpp:247,256,644`: the transition into prefill (current
-switch, if any) plus the uncached prompt passes including the tail pass that
-emits token 1 (and the exact replay step for a fully cached prompt). It never
-adds the first steady decode round or the prefill-to-decode switch, which run
-after the token.
+Pass time is the finish of the last scheduled stage (or the matching whole-pass
+wall sample where measured for that pass's full execution — measured truth
+wins over step sums, replaced once). Decode is priced per interval from its own
+round: `(round_ms / tokens_per_round)` times the interval length, summed. TTFT
+is the first-token event per `core/exec/generation.cpp:247,256,644`: whether
+a request emits a first token is decided independently of whether steady decode
+rounds follow. TTFT prices the transition into prefill (`current_to_prefill`, if
+any), plus the uncached prompt passes (or replay/tail recomputation for a
+cached reply, even on a 1-token / first-token-only reply), plus any
+pre-delivery transition (`prefill_to_decode` with `runs_before_first_token =
+true`, such as pre-delivery borrow return) into both `ttft_ms` and `whole_ms`
+even when zero steady decode rounds follow. Post-delivery transitions and
+steady decode rounds stay excluded from TTFT.
 
 ### Stage duration
 
-A compute stage (`gpu` / `cpu`) takes its duration **only from measurement**
-via `measured_stage_ms` matching: `phase` (prefill sample never prices a decode
-round), device, precision, kernel, placement key, context range covering
-`[p, p + r]`, rows range, execution shape (`rows`, `cpu_threads`, dtype,
-kernel), covered devices and kernels, a NON-EMPTY timing boundary naming
-exactly the stage, the declared stage list, and the exact layer. An empty timing
-boundary never matches anything; an empty kernel never matches anything (never a
-wildcard). A matching single-stage sample prices the stage directly; a matching
+A compute stage (`gpu` / `cpu`) takes its duration **only from measurement**:
+either via `measured_stage_ms` matching `phase` (prefill sample never prices a
+decode round), device, precision, kernel, placement key, exact scope (or proven
+conservative bound with non-empty `bound_from_samples` — an unbacked range
+matches ONLY its single exact observed point), execution shape (`rows`,
+`cpu_threads`, dtype, kernel), covered devices and kernels, a NON-EMPTY timing
+boundary naming exactly the stage, and the exact layer; OR via a typed
+`MeasurementSeries` whose fixed inputs and non-varying size axis match the
+query (`varies = rows` fixes `fixed_context_pos`; `varies = context_length` fixes
+`fixed_rows`). Empty timing boundaries and empty kernels never match anything. A
+matching single-stage sample or series point prices directly; a matching
 whole-layer sample (non-empty boundary and block kernel, at least two stages all
 present in one layer with no duplicates, every covered stage's device/kernel/
 dtype/threads/rows verified, convex dependency-safe subgraph) replaces its
 declared stages ONCE collectively, scheduled only when ALL of the unioned
 footprint resources and all external inputs are ready (never double-counted,
-honoring the reservation finish on the measured-block path). For valid points in
-one scope on the step's work axis, a matching `StageTimeBound` gives a proven
-conservative upper bound.
+honoring the reservation finish on the measured-block path). A matching
+whole-pass wall sample covering the full execution of that pass replaces the
+pass's scheduled steps once (both when slower and when faster than the step
+sum). Inside a `MeasurementSeries`, if any pair breaks rule (a) or rule (b), the
+whole series gives NO inferred bounds (`StageTimeBound` is refused, exact points
+still work, and `MeasuredTimeDiff` is emitted).
 
 If a compute stage (`gpu` / `cpu`) has NO matching measurement or proven bound,
 the candidate **refuses** as `"unmeasured scope"` naming `stage`, `layer`,
@@ -396,7 +419,9 @@ Types are `CamelCase`; fields, functions, and files are `snake_case`. No
 
 | Type (CamelCase) | Meaning |
 |---|---|
-| `SpeedTable` | Scoped measured stage times (`measured_stage_ms` with threads, devices, kernels, spread) plus measured transfer rates and fixed costs (`pcie`, `disk_read_bytes_per_ms`, `shared_ram_bytes_per_ms`, `copy_start_ms`, `sync_ms`, `graph_capture_ms`); replaces `StartupMeasurements` |
+| `SpeedTable` | Scoped measured stage times (`measured_stage_ms`), typed 1D `measurement_series` (`MeasurementSeries`), plus measured transfer rates and fixed costs (`pcie`, `disk_read_bytes_per_ms`, `shared_ram_bytes_per_ms`, `copy_start_ms`, `sync_ms`, `graph_capture_ms`); replaces `StartupMeasurements` |
+| `MeasurementSeries` | Typed 1D series fixing every timing input except one size axis (`varies`: `rows` or `context_length`); invalidates all inferred bounds across the whole series if any pair violates rule (a) or (b) |
+| `QuoteIssuer` / `QuoteIssuerTestAccess` | Sealed (`final`, private ctor/methods) L2 quote authority reachable only by PR 2 `MemoryTable` or PR 1 test-access friend helper; replacement quotes bind exact edge, `decode_intervals`, `decode_rows`, and `PhaseQuote`/stage bills |
 | `DiagnosticPeakRates` | Optional nominal peak rates (`diagnostic_peaks` on `RankInputs`) for `MeasuredTimeDiff(formula)` diagnosis only; never used in timing, ranking, gates, authorization, or lookup keys |
 | `TimeCountedBy` (`measurement` / `physics_estimate` / `unknown`) | How a scoped value was established (kept for compatibility) |
 | `SpeedTableValue` | One labeled scoped value (kept for compatibility) |
@@ -431,7 +456,8 @@ Types are `CamelCase`; fields, functions, and files are `snake_case`. No
 | `remaining_decode_tokens` | The shortest justified remaining decode remainder |
 | `vram_bytes_per_ms` / `gpu_flops_per_ms` / `ram_bytes_per_ms` / `cpu_flops_per_ms` | Optional diagnostic peak rates on `DiagnosticPeakRates` only (never price candidates) |
 | `copy_start_ms` / `sync_ms` / `graph_capture_ms` | Launch / join / graph-recapture fixed costs |
-| `measured_stage_ms` | Staged samples collected while running |
+| `measured_stage_ms` / `measurement_series` | Staged exact/block samples and typed 1D measurement series collected while running |
+| `observed_rows` / `observed_context_pos` / `observed_context_end` | Exact observed point coordinates when an unbacked `MeasuredStageSample` declares a range without `bound_from_samples` |
 | `rows_per_expert` | Rows each expert serves in one pass |
 | `pick_candidate` | Microsecond winning-candidate lookup |
 | `measured_time_diff` | Measured versus baseline (`formula`, `narrower_pass`, or `combined_steps`) with spread bound (no retreat or fallback) |
