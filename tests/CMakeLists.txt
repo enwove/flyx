@@ -241,6 +241,7 @@ flyx_add_unit_test(joint_fit_test core/plan/joint_fit_test.cpp)
 flyx_add_unit_test(memory_size_calculator_test core/plan/memory_size_calculator_test.cpp)
 flyx_add_unit_test(rank_candidates_test core/plan/rank_candidates_test.cpp)
 flyx_add_unit_test(memory_table_test core/plan/memory_table_test.cpp)
+flyx_add_unit_test(residency_test core/plan/residency_test.cpp)
 flyx_add_unit_test(apply_candidate_test core/exec/apply_candidate_test.cpp)
 flyx_add_unit_test(borrow_atomicity_test core/exec/borrow_atomicity_test.cpp)
 flyx_add_unit_test(new_planner_load_test core/exec/new_planner_load_test.cpp)
@@ -607,6 +608,8 @@ add_test(NAME memory_size_calculator COMMAND memory_size_calculator_test)
 add_test(NAME rank_candidates COMMAND rank_candidates_test)
 # The single concrete L2 MemoryTable quote contract (pure CPU, no CUDA).
 add_test(NAME memory_table COMMAND memory_table_test)
+# PR 4 Step B per-layer residency seam (choose_residency/resplit, pure CPU, no CUDA).
+add_test(NAME residency COMMAND residency_test)
 # The L4 apply_candidate entry skeleton: applied/rejected/return_later/isolated (pure CPU, no CUDA).
 add_test(NAME apply_candidate COMMAND apply_candidate_test)
 # Borrow/return atomicity fault matrix (Track D): every borrow/return change
