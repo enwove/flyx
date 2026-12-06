@@ -640,11 +640,11 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
       };
 
   const std::optional<MemoryNeeded::CandidateQuote> resolved = backend.memory_table->apply_plan(
-      req.reservation.quote_version, req.reservation.quote_id, backend.barrier_held(), avail_before, &apply_err,
+      req.reservation.quote_version, req.reservation.quote_id, barrier_cb(), avail_before, &apply_err,
       is_settle, req.reservation.return_bytes, before->device_free, before->host_pinned_free,
       before->host_pageable_free, override_sessions, nullptr, sizing ? &*sizing : nullptr);
   if (!resolved) return rejected(apply_err);
-  if (!backend.barrier_held()) return rejected("sole-request barrier lost during quote re-verification: nothing moved");
+  if (!barrier_cb()) return rejected("sole-request barrier lost during quote re-verification: nothing moved");
   if (!execute_validated_apply(*resolved, &apply_err)) return rejected(apply_err);
   if (!handled) return rejected("apply_plan did not produce an outcome");
   return out;
