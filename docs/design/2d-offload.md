@@ -169,7 +169,8 @@ KV boundaries (`kv_device_positions`) live in `BakedState::residency`
 (`LayerResidency`).
 
 Unit pricing (`price` / `price_detailed` in `core/plan/price.h`) prices one unit
-for a `WorkKey` (`BatchKind` + `rows` + `context_length` / `attention_work`) via
+for a `WorkKey` (`BatchKind` + `rows` + `context_length` for `single`, or
+`std::span<const RequestShape>` for `fused_decode`) via
 `split_passes` + `PassPricer::passes_time` + `MoveCost::ms` around the unit's
 complete pass list, including hot resident expert GEMMs (`r * top_k - T`) and
 cold non-resident expert work (`D, T`).
@@ -413,20 +414,23 @@ instead of passing. Nailed by three cases: short requests never switch,
 mid-request bucket crossings switch once, no switch back afterwards.
 
 `PlanTable` (`core/plan/plan_table.h`) is the immutable background 2D cell-bisection
-table with K-survivor closure keyed by `WorkKey` (`BatchKind` `single` or
-`fused_decode`, `rows`, `context_length` for `single`, exact `attention_work`
-for `fused_decode`), invalidating whenever `BakedState` (`R0` per-layer residency,
-open session KV layouts, `MemoryTable` version, `SpeedTable` version,
-`cpu_threads`, drafter config, `cached_graph_plans`) changes.
-Initial cell edges combine measured series breakpoints with `split_passes`
-non-tail rule boundaries so candidate prices are monotone inside every cell.
-Each cell keeps up to `K = max(1, floor(budget / t_price))` proven survivors
-(`price(lo) <= best_hi`, sorted by `(price_lo, candidate_index)`), bisecting on
-the larger span down to `1x1`. `pick_offload_plan(table, key, scratch)` returns
-`PickedPlan { plan, no_plan }`: 1-survivor cells return in O(1) with zero
-allocation and bounded steps; multi-survivor cells price survivors into
-caller-owned `PickScratch`; out-of-domain or wrong-kind keys return an explicit
-`NoPlanReason` with zero clamping and zero fallback.
+table with K-survivor closure for `BatchKind::single` (one table per distinct
+per-layer KV split among the open sessions), invalidating whenever `BakedState`
+(`R0` per-layer residency, open session KV layouts, `MemoryTable` version,
+`SpeedTable` version, `cpu_threads`, drafter config, `cached_graph_plans`) changes.
+Initial cell edges combine branch points reported by `split_passes` and each
+model's `layer_work` (including shifted later-pass scopes) with measured series
+breakpoints so the `KernelScope` set is constant and candidate prices are
+monotone inside every cell. Each cell keeps up to `K = max(1, floor(budget / t_price))`
+proven survivors (`price(lo) <= best_hi`, sorted by `(price_lo, candidate_index)`),
+bisecting on the larger span down to `1x1`. `BatchKind::fused_decode` has no
+table and no `(R, A)` key: `pick_offload_plan(table, key, scratch)` prices the
+stay cold paths (width equal to launch rows, never split) and any move candidate
+whose round-trip move cost is below the best stay price directly from
+`WorkKey::requests` (`std::span<const RequestShape>`) into caller-owned
+`PickScratch` with zero allocation. `pick_offload_plan` returns
+`PickedPlan { plan, no_plan }`, with explicit `NoPlanReason` refusal and zero
+clamping or fallback.
 
 ---
 
@@ -471,13 +475,13 @@ Types are `CamelCase`; fields, functions, and files are `snake_case`. No
 | `BakedState` | State baked into a `PlanTable` build (`residency`, `session_kv_layouts`, versions, `cpu_threads`, `drafter_config`, `split_rules`, `layer_static`, `layer_upload_quotes`, `move_bytes`, `cached_graph_plans`) |
 | `LayerResidency` | Per-layer residency (`dense_on_device`, `resident_experts`, `kv_device_positions`) |
 | `BatchKind` (`single` / `fused_decode`) | Discrete batch kind on `WorkKey`, `MeasurementSeries`, `TimeSource`, `PassPricer`, and `PlanTable` |
-| `WorkKey` | Unit lookup key (`kind`, `rows`, `context_length` for `single`, `attention_work` `A`) constructed by `make_work_key` / `make_single_key` |
-| `CandidateSource` / `QuotedCandidate` | Enumerates unit candidates (`OffloadPlan`, `fits`, `evict_bytes`, `reload_bytes`, `write_kv_to_host`, `layer_uploads`) from `BakedState` and `MemoryTable` |
-| `PassRules` / `PassShape` / `PassList` / `PassStep` | Hard pass-splitting rules and outputs shared by `split_passes` / `next_prefill_pass` between pricing and executor |
+| `WorkKey` / `RequestShape` | Unit lookup key (`kind`, `rows`, `context_length` for `single`, `std::span<const RequestShape>` for `fused_decode`) constructed by `make_work_key` / `make_single_key` |
+| `CandidateSource` / `QuotedCandidate` | Enumerates unit candidates (`OffloadPlan`, `fits`, `evict_bytes`, `reload_bytes`, return move quotes, per-layer `LayerTrafficOverlay`) from `BakedState` and `MemoryTable` |
+| `PassRules` / `PassShape` / `PassList` / `PassStep` | Hard pass-splitting rules, branch points, and outputs shared by `split_passes` / `next_prefill_pass` between pricing and executor |
 | `PassPricer` / `PricedTime` / `MoveCost` | Pure unit pass-list and residency-move pricers (`passes_time`, `pass_time`, `ms`, `proven`) |
-| `ExpertTouchSource` / `ExpertTouch` / `ExpertTouchPoint` | Physical bound (`physical_bound`), >=2-unit mean series (`expert_touch`), and `bound_rows_per_expert` (hot + cold expert rows) |
-| `PlanTable` / `PlanCell` / `CellSurvivor` / `CellDropped` | K-survivor 2D cell-bisection lookup table built by `PlanTable::build` |
-| `PickedPlan` / `NoPlanReason` / `PickScratch` | Refusal-capable lookup return (`pick_offload_plan`), explicit refusal enum (`none`, `no_table`, `wrong_batch_kind`, `rows_out_of_range`, `context_out_of_range`, `attention_work_out_of_range`), and caller-owned scratch |
+| `ExpertTouchSource` / `ExpertTouch` / `ExpertTouchPoint` | Physical bound (`physical_bound`), >=2-unit exact-width mean series (`expert_touch`), and `bound_rows_per_expert` (hot + cold expert rows) |
+| `PlanTable` / `PlanCell` / `CellSurvivor` / `CellDropped` | K-survivor 2D cell-bisection lookup table (`single`) and tableless exact zero-alloc pricer (`fused_decode`) built by `PlanTable::build` |
+| `PickedPlan` / `NoPlanReason` / `PickScratch` | Refusal-capable lookup return (`pick_offload_plan`), explicit refusal enum (`none`, `no_table`, `wrong_batch_kind`, `rows_out_of_range`, `context_out_of_range`, `launch_too_wide`), and caller-owned zero-alloc scratch |
 | `CandidateQuote` | L2 candidate quote under one `(epoch, quote_id)` |
 | `ExpertRowCounts` | Routing: rows per expert per layer |
 | `LayerWork` / `LayerDims` | One layer's ordered dependent stages and shared geometry |
@@ -991,8 +995,9 @@ backend executes it.
 1. Backend -> core: byte quotes, measurements (kernel times, PCIe times,
    expert hit counters), device state.
 2. Inside `core/plan`: build the table (slow path, background), then look up
-   with two numbers (fast path, zero-alloc, bounded steps):
-   `pick_offload_plan(table, context_length, rows) -> const OffloadPlan&`.
+   with a `WorkKey` and caller-owned `PickScratch` (fast path, zero-alloc,
+   bounded steps, explicit refusal on domain/kind/geometry mismatch):
+   `pick_offload_plan(table, key, scratch) -> PickedPlan`.
 3. Core -> backend: the `OffloadPlan` plus borrow/return commands.
    `OffloadPlan` crosses the C ABI, so it is plain data, and the ABI version
    bumps.
@@ -1013,11 +1018,17 @@ Its price is:
 
 Rules for pricing it:
 
-- A move costs bytes from the `MemoryTable` times `pcie_transfer_ms`.
-- A plan equal to the current placement has no move term.
-- Decode is chosen once at decode start and never switched mid-decode.
+- A move costs `residency_change_ms(shrink, evict_bytes)` plus
+  `residency_change_ms(grow, reload_bytes)` from L1 (measured from
+  `set_expert_residency` / `flyx_residency_cost`, not raw PCIe) on L2's
+  `evict_bytes` and `reload_bytes`, plus `graph_capture_ms` where the
+  destination graph is not cached or the move invalidates graphs.
+- A plan equal to the current residency has no residency move term (it still
+  pays `graph_capture_ms` once if its graph is not cached).
+- Decode rounds stay on `R0` by price (the round-trip move exceeds a single
+  round's saving), with no decode special case.
 - A prefill segment prices "stay" vs "switch and switch back" over its known
-  passes.
+  passes (taking start and end residency as table-build inputs).
 - Streaming that overlaps compute is part of the pass time, as the
   dependency schedule allows.
 
@@ -1043,9 +1054,15 @@ Rules for pricing it:
    at once.
 7. Drafter. Its passes are lookups too, with its own `LayerDims`: its own
    table or part of the same plan. Its memory is in L2.
-8. Several requests in one pass. Rows add up, but attention work is the sum
-   of `rows_i x context_i`, not a single `context_length`. If a pass only
-   ever carries one request, say so and drop this.
+8. Several requests in one pass (`BatchKind::fused_decode`). There is no table
+   and no `(R, A)` summary key: `WorkKey` carries `std::span<const RequestShape>`
+   (each request's `context_length`, `rows`, and `session`, whose per-layer KV
+   split comes from the baked state). A fused launch runs all `R` rows in one
+   pass (never split; narrower candidates are excluded; `R > FLYX_MAX_ROWS`
+   refuses with `NoPlanReason::launch_too_wide`). Candidates are the stay cold
+   paths (at most 3) plus any move candidate whose round-trip move cost alone is
+   below the best stay price (checked by physical bound, never assumed), priced
+   exactly from the real launch geometry into `PickScratch` with zero allocation.
 9. Startup measurements are persisted, keyed by GPU + driver + build. The
    next start reuses them and measures only what is missing. Owned by
    `core/exec`.
