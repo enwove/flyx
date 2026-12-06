@@ -201,9 +201,8 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
         snap.host_pageable_free, override_sessions, perform_move, nullptr, sizing ? &*sizing : nullptr);
   };
   const MemoryTable::AvailableMemory avail_before = available(*before);
-  const bool applied_ok = backend.memory_table->apply_plan(
-      req.reservation.quote_version, req.reservation.quote_id, barrier_cb,
-      [&](const MemoryNeeded::CandidateQuote& q, std::string* refuse_reason) -> bool {
+  const auto execute_validated_apply = [&](const MemoryNeeded::CandidateQuote& q,
+                                           std::string* refuse_reason) -> bool {
         if (!validate_quote_binding(req, q, refuse_reason)) {
           out.active = ChosenCandidate{};
           out.published_quote_version = 0;
@@ -638,19 +637,15 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
         publish_from_snapshot(*after, is_settle ? "return settled and verified" : "moved and verified", &out);
         handled = true;
         return true;
-      },
-      avail_before,
-      &apply_err,
-      is_settle,
-      req.reservation.return_bytes,
-      before->device_free,
-      before->host_pinned_free,
-      before->host_pageable_free,
-      override_sessions,
-      nullptr,
-      sizing ? &*sizing : nullptr);
+      };
 
-  if (!applied_ok) return rejected(apply_err);
+  const std::optional<MemoryNeeded::CandidateQuote> resolved = backend.memory_table->apply_plan(
+      req.reservation.quote_version, req.reservation.quote_id, backend.barrier_held(), avail_before, &apply_err,
+      is_settle, req.reservation.return_bytes, before->device_free, before->host_pinned_free,
+      before->host_pageable_free, override_sessions, nullptr, sizing ? &*sizing : nullptr);
+  if (!resolved) return rejected(apply_err);
+  if (!backend.barrier_held()) return rejected("sole-request barrier lost during quote re-verification: nothing moved");
+  if (!execute_validated_apply(*resolved, &apply_err)) return rejected(apply_err);
   if (!handled) return rejected("apply_plan did not produce an outcome");
   return out;
 }

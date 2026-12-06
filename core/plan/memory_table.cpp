@@ -994,7 +994,7 @@ std::optional<MemoryNeeded::CandidateQuote> MemoryTable::read_issued_quote_check
 
 bool MemoryTable::check_plan(
     uint64_t quote_version, const std::string& quote_id,
-    const std::function<bool()>& barrier_held,
+    bool barrier_held,
     const std::optional<AvailableMemory>& snap_before,
     std::string* refuse_reason,
     bool is_settle,
@@ -1037,15 +1037,14 @@ std::optional<MemoryNeeded::CandidateQuote> MemoryTable::admit_plan(
     if (refuse_reason) *refuse_reason = "frozen shadow quote cannot authorize apply or settle: live authority ledger required";
     return std::nullopt;
   }
-  return validated_plan_for_apply(quote_version, quote_id, [] { return true; }, snap_before, snap_after_in,
+  return validated_plan_for_apply(quote_version, quote_id, true, snap_before, snap_after_in,
                                   is_settle, return_fence_override, live_device_free, live_pinned_free,
                                   live_pageable_free, override_sessions, refuse_reason, revalidated_sizing);
 }
 
-bool MemoryTable::apply_plan(
+std::optional<MemoryNeeded::CandidateQuote> MemoryTable::apply_plan(
     uint64_t quote_version, const std::string& quote_id,
-    const std::function<bool()>& barrier_held,
-    const std::function<bool(const MemoryNeeded::CandidateQuote&, std::string* refuse_reason)>& apply_fn,
+    bool barrier_held,
     const std::optional<AvailableMemory>& snap_before,
     std::string* refuse_reason,
     bool is_settle,
@@ -1057,26 +1056,23 @@ bool MemoryTable::apply_plan(
     const std::optional<AvailableMemory>* snap_after_in,
     const BoundSizing* revalidated_sizing) const {
   if (refuse_reason) refuse_reason->clear();
-  auto refuse = [&](const std::string& reason) {
-    if (refuse_reason) *refuse_reason = reason;
-    return false;
-  };
-  if (shadow_only_) return refuse("frozen shadow quote cannot authorize apply or settle: live authority ledger required");
-  if (!apply_fn) return refuse("missing apply callback");
+  if (shadow_only_) {
+    if (refuse_reason) {
+      *refuse_reason = "frozen shadow quote cannot authorize apply or settle: live authority ledger required";
+    }
+    return std::nullopt;
+  }
   // Re-validate fully at move time: state may have changed since the
   // pass-boundary check_plan pre-check (barrier, bills, headroom).
-  auto resolved = validated_plan_for_apply(quote_version, quote_id, barrier_held, snap_before, snap_after_in,
-                                           is_settle, return_fence_override, live_device_free,
-                                           live_pinned_free, live_pageable_free, override_sessions,
-                                           refuse_reason, revalidated_sizing);
-  if (!resolved) return false;
-  if (!barrier_held()) return refuse("sole-request barrier lost before move: nothing moved");
-  return apply_fn(*resolved, refuse_reason);
+  // Pure validation only: core/exec owns running the backend move once this returns.
+  return validated_plan_for_apply(quote_version, quote_id, barrier_held, snap_before, snap_after_in,
+                                  is_settle, return_fence_override, live_device_free, live_pinned_free,
+                                  live_pageable_free, override_sessions, refuse_reason, revalidated_sizing);
 }
 
 std::optional<MemoryNeeded::CandidateQuote> MemoryTable::validated_plan_for_apply(
     uint64_t quote_version, const std::string& quote_id,
-    const std::function<bool()>& barrier_held,
+    bool barrier_held,
     const std::optional<AvailableMemory>& snap_before,
     const std::optional<AvailableMemory>* snap_after_in,
     bool is_settle,
@@ -1088,7 +1084,7 @@ std::optional<MemoryNeeded::CandidateQuote> MemoryTable::validated_plan_for_appl
     if (refuse_reason) *refuse_reason = reason;
     return std::nullopt;
   };
-  if (!barrier_held || !barrier_held()) return refuse_quote("sole-request barrier lost during apply: nothing moved");
+  if (!barrier_held) return refuse_quote("sole-request barrier lost during apply: nothing moved");
 
   const auto& final_headroom = snap_after_in ? *snap_after_in : snap_before;
   if (revalidated_sizing &&
@@ -1103,7 +1099,6 @@ std::optional<MemoryNeeded::CandidateQuote> MemoryTable::validated_plan_for_appl
                                                   refuse_reason,
                                                   revalidated_sizing ? &revalidated_sizing->sizing : nullptr);
   if (!resolved) return std::nullopt;
-  if (!barrier_held()) return refuse_quote("sole-request barrier lost during quote re-verification: nothing moved");
   if (resolved->shadow_only)
     return refuse_quote("frozen shadow quote cannot authorize apply or settle: live authority ledger required");
 
@@ -2740,11 +2735,25 @@ std::optional<CandidateQuote> MemoryTable::issue_rank_quote(
   out.prefill = std::move(prefill);
   out.prefill_to_decode = std::nullopt;  // PR 2: one placement for both phases
   out.decode = std::move(decode);
-  if (!out.shadow_only) {
-    issued_rank_history_[{out.epoch, out.quote_id}] = {
-        make_placement_id(out.prefill.placement), out.epoch, out.quote_id};
-  }
   return out;
+}
+
+void MemoryTable::record_completed_prefill(const CandidateQuote& quote) const {
+  if (shadow_only_ || quote.shadow_only || quote.epoch == 0 || quote.quote_id.empty()) return;
+  if (!quote.issued_quote.valid() || quote.issued_quote.epoch() != quote.epoch ||
+      quote.issued_quote.quote_id() != quote.quote_id) {
+    return;
+  }
+  const IssuedQuote& root_prefill =
+      quote.completed_prefill_quote ? *quote.completed_prefill_quote : quote.issued_quote;
+  if (!root_prefill.valid() || root_prefill.is_replacement()) return;
+  issued_rank_history_[{quote.epoch, quote.quote_id}] = {
+      make_placement_id(quote.prefill.placement), root_prefill.epoch(), root_prefill.quote_id()};
+}
+
+void MemoryTable::expire_completed_prefill(uint64_t epoch, const std::string& quote_id) const {
+  if (epoch == 0 || quote_id.empty()) return;
+  issued_rank_history_.erase({epoch, quote_id});
 }
 
 std::optional<CandidateQuote> MemoryTable::issue_rank_replacement_quote(
@@ -2804,6 +2813,7 @@ std::optional<CandidateQuote> MemoryTable::issue_rank_replacement_quote(
   }
   if (new_bills.shadow_only || shadow_only_) requoted->shadow_only = true;
   if (!requoted->shadow_only && requoted->completed_prefill_quote) {
+    issued_rank_history_.erase(hist_it);
     issued_rank_history_[{requoted->epoch, requoted->quote_id}] = {
         old_prefill_id, requoted->completed_prefill_quote->epoch(),
         requoted->completed_prefill_quote->quote_id()};

@@ -248,7 +248,7 @@ int main() {
     rig.sync_epoch(*borrow);
     check(borrow->borrow_target.has_value(), "T-applied: borrow carries a borrow target");
     std::string err;
-    check(rig.table.check_plan(borrow->quote_version, borrow->quote_id, [&] { return rig.barrier; }, rig.snap(),
+    check(rig.table.check_plan(borrow->quote_version, borrow->quote_id, rig.barrier, rig.snap(),
                                &err),
           "T-applied: pass-boundary check_plan pre-checks the borrow (" + err + ")");
     const auto res =
@@ -317,7 +317,7 @@ int main() {
     // No global kill: the table still quotes and validates the next candidate.
     rig.move_rc = 0;
     std::string err;
-    check(rig.table.check_plan(borrow->quote_version, borrow->quote_id, [&] { return rig.barrier; }, rig.snap(),
+    check(rig.table.check_plan(borrow->quote_version, borrow->quote_id, rig.barrier, rig.snap(),
                                &err),
           "T-rejected-stopped: dyn stays on, the next candidate still validates (" + err + ")");
   }

@@ -3345,7 +3345,7 @@ int main() {
 
         std::string cerr;
         const bool l2_check_ok = tbl_apply.check_plan(
-            qc.quote_version, qc.quote_id, [] { return true; }, snap_apply, &cerr, /*is_settle=*/false,
+            qc.quote_version, qc.quote_id, true, snap_apply, &cerr, /*is_settle=*/false,
             /*return_fence_override=*/std::optional<uint64_t>(50), /*live_device_free=*/std::optional<uint64_t>(1000),
             /*live_pinned_free=*/tc.free_pinned, /*live_pageable_free=*/std::optional<uint64_t>(16ull << 30));
         if (tc.expect_pass || tc.free_pinned.has_value()) {

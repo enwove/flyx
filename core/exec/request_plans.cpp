@@ -2255,18 +2255,12 @@ Engine::NewPlannerReplaceResult Engine::plan_replace(Session& s, const NewPlanne
         borrow_return_due())
       return false;
     if (generations() > 1) return false;
-    if (api_->set_expert_residency && tgt_experts != cur_experts) {
-      flyx_residency_cost probe{};
-      const int rc = api_->set_expert_residency(bm_, -1, &probe);
-      return rc == 0 || rc == 2;
-    }
     return true;
   };
   const bool deferred_return_only = !target.move_requested && target.another_request_open && target.return_bytes > 0;
-  auto boundary_barrier = [&]() -> bool {
-    if (deferred_return_only) return !borrow_.isolated.load(std::memory_order_acquire);
-    return !target.another_request_open && backend_barrier_ok();
-  };
+  const bool boundary_barrier =
+      deferred_return_only ? !borrow_.isolated.load(std::memory_order_acquire)
+                           : (!target.another_request_open && backend_barrier_ok());
 
   {
     const auto chk_b = new_planner_live_available(new_planner_.has_device_budget);
@@ -3504,7 +3498,7 @@ Engine::BorrowAttempt Engine::begin_prefill_borrow_locked(Session& s, int from, 
     std::string check_err;
     const auto chk_before = borrow_live_room();
     const auto chk_after = borrow_live_room();
-    if (!table->check_plan(q.quote_version, q.quote_id, barrier, chk_before, &check_err, false, std::nullopt,
+    if (!table->check_plan(q.quote_version, q.quote_id, barrier(), chk_before, &check_err, false, std::nullopt,
                            std::nullopt, std::nullopt, std::nullopt, std::nullopt,
                            chk_after ? &chk_after : nullptr)) {
       if (opt_.verbose) log::info("flyx: prefill borrow %d rows pre-check refused: %s", cand.rows, check_err.c_str());

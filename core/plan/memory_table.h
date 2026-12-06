@@ -583,9 +583,10 @@ class MemoryTable {
   // signature it CANNOT move anything: the pass-boundary pre-check entry.
   // The actual move goes through apply_plan, which re-validates fully at
   // move time (state may have changed since this pre-check).
+  // Pure validation: no move or backend callbacks exist on this entry.
   bool check_plan(
       uint64_t quote_version, const std::string& quote_id,
-      const std::function<bool()>& barrier_held,
+      bool barrier_held,
       const std::optional<AvailableMemory>& snap_before,
       std::string* refuse_reason = nullptr,
       bool is_settle = false,
@@ -615,13 +616,12 @@ class MemoryTable {
   void advance_quote_version();
   std::optional<QuoteRequest> issued_request_for(const std::string& quote_id) const;
   void set_observed_sizing(ObservedSizing observed) const { observed_ = std::move(observed); }
-  // Validate + move: re-validates fully at move time (never trusts the
-  // pass-boundary check_plan result), then runs apply_fn exactly once. The
-  // move callback runs the backend mechanics; validation never moves.
-  bool apply_plan(
+  // Validate at move time: re-validates fully against barrier state, snapshots,
+  // and admission peaks (never trusts the pass-boundary check_plan result) and
+  // returns the validated CandidateQuote as pure plain data; core/exec runs the move.
+  std::optional<MemoryNeeded::CandidateQuote> apply_plan(
       uint64_t quote_version, const std::string& quote_id,
-      const std::function<bool()>& barrier_held,
-      const std::function<bool(const MemoryNeeded::CandidateQuote&, std::string* refuse_reason)>& apply_fn,
+      bool barrier_held,
       const std::optional<AvailableMemory>& snap_before,
       std::string* refuse_reason = nullptr,
       bool is_settle = false,
@@ -716,7 +716,7 @@ class MemoryTable {
   // quote for apply_plan's move callback.
   std::optional<MemoryNeeded::CandidateQuote> validated_plan_for_apply(
       uint64_t quote_version, const std::string& quote_id,
-      const std::function<bool()>& barrier_held,
+      bool barrier_held,
       const std::optional<AvailableMemory>& snap_before,
       const std::optional<AvailableMemory>* snap_after_in,
       bool is_settle,
@@ -821,6 +821,13 @@ class MemoryTable {
   // decode placement's edge, intervals, rows, tokens, and PhaseQuote/stage
   // bills, and returns the updated CandidateQuote. The old quote is never
   // mutated; a stale, unissued, or mismatched reissue refuses.
+  // Post-prefill lifecycle for authenticated rank replacement quotes: only a
+  // quote whose prefill actually completed is recorded, and finished/replaced
+  // entries are explicitly expired so history does not accumulate across epochs.
+  void record_completed_prefill(const CandidateQuote& quote) const;
+  void expire_completed_prefill(uint64_t epoch, const std::string& quote_id) const;
+  size_t completed_prefill_history_size() const { return issued_rank_history_.size(); }
+
   std::optional<CandidateQuote> issue_rank_replacement_quote(
       const CandidateQuote& old, const MemoryNeeded::CandidateQuote& new_bills,
       const RankQuoteGeometry& geo, std::optional<PlacementChangeQuote> new_edge,

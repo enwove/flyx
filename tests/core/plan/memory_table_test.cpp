@@ -199,7 +199,7 @@ struct SnapTable {
     return mt.issue_rank_quote(std::forward<Args>(args)...);
   }
   bool check_plan(
-      uint64_t qv, const std::string& qid, const std::function<bool()>& bar, std::string* err = nullptr,
+      uint64_t qv, const std::string& qid, bool bar, std::string* err = nullptr,
       bool is_settle = false, std::optional<uint64_t> fence = std::nullopt,
       std::optional<uint64_t> ldf = std::nullopt, std::optional<uint64_t> lpf = std::nullopt,
       std::optional<uint64_t> lpgf = std::nullopt, std::optional<int> ov = std::nullopt) const {
@@ -212,7 +212,7 @@ struct SnapTable {
                          after ? &after : nullptr, sizing ? &*sizing : nullptr);
   }
   bool apply_plan(
-      uint64_t qv, const std::string& qid, const std::function<bool()>& bar,
+      uint64_t qv, const std::string& qid, bool bar,
       const std::function<bool(const flyx::plan::MemoryNeeded::CandidateQuote&, std::string*)>& fn,
       std::string* err = nullptr, bool is_settle = false, std::optional<uint64_t> fence = std::nullopt,
       std::optional<uint64_t> ldf = std::nullopt, std::optional<uint64_t> lpf = std::nullopt,
@@ -222,8 +222,9 @@ struct SnapTable {
     std::optional<flyx::plan::MemoryTable::BoundSizing> sizing;
     if (observed) sizing = flyx::plan::MemoryTable::BoundSizing{before->sizing_inputs(), *observed};
     const auto after = snap();
-    return mt.apply_plan(qv, qid, bar, fn, before, err, is_settle, fence, ldf, lpf, lpgf, ov,
-                         after ? &after : nullptr, sizing ? &*sizing : nullptr);
+    const auto resolved = mt.apply_plan(qv, qid, bar, before, err, is_settle, fence, ldf, lpf, lpgf, ov,
+                                        after ? &after : nullptr, sizing ? &*sizing : nullptr);
+    return resolved.has_value() && fn(*resolved, err);
   }
   auto admit_plan(uint64_t qv, const std::string& qid, std::string* err) const {
     const auto before = snap();
@@ -4233,7 +4234,7 @@ int main() {
           bool moved = false;
           std::string aerr;
           check(!tbl_b1.apply_plan(dst_q->candidates[0].quote_version, dst_q->candidates[0].quote_id,
-                                   [] { return true; },
+                                   true,
                                    [&moved](const auto&, std::string*) {
                                      moved = true;
                                      return true;
@@ -4253,20 +4254,29 @@ int main() {
       }
     }
 
-    // PR 3 Track D Backlog #2: check_plan validates ONLY and by its C++
-    // type signature CANNOT reach any move callback (no move callback
-    // parameter, no backend move handle). apply_plan validates the same way
-    // and only then moves. 220-byte peak (100 upload + 20 workspace + 100
-    // return fence) against 200 free refuses cleanly through BOTH entries,
-    // before any move.
+    // PR 3 Track D Backlog #2 + PR 4 Blocking 5: check_plan and apply_plan
+    // are 100% pure plain-data validation: neither accepts a move callback or
+    // a barrier callback (bool barrier_held only; core/exec runs any moves).
     {
-      // Compile-time proof: a move-shaped callback is not a valid argument
-      // to check_plan (the barrier slot takes a nullary predicate only).
+      // Compile-time proof: neither a move-shaped callback nor a barrier
+      // predicate is accepted by check_plan or apply_plan.
       static_assert(!std::is_invocable_v<decltype(&plan::MemoryTable::check_plan), const plan::MemoryTable&,
                                               uint64_t, const std::string&,
                                               std::function<bool(const plan::MemoryNeeded::CandidateQuote&,
                                                                  std::string*)>>,
                     "check_plan must not accept a move callback");
+      static_assert(!std::is_invocable_v<decltype(&plan::MemoryTable::apply_plan), const plan::MemoryTable&,
+                                              uint64_t, const std::string&, std::function<bool()>,
+                                              std::function<bool(const plan::MemoryNeeded::CandidateQuote&,
+                                                                 std::string*)>,
+                                              const std::optional<plan::MemoryTable::AvailableMemory>&>,
+                    "apply_plan must not accept barrier or move callbacks");
+      static_assert(!std::is_invocable_v<decltype(&plan::MemoryTable::apply_plan), const plan::MemoryTable&,
+                                              uint64_t, const std::string&, bool,
+                                              std::function<bool(const plan::MemoryNeeded::CandidateQuote&,
+                                                                 std::string*)>,
+                                              const std::optional<plan::MemoryTable::AvailableMemory>&>,
+                    "apply_plan must not accept a move callback");
       uint64_t dyn_free = 200;
       SnapBackend be_c2;
       be_c2.resource_snapshot = [&dyn_free]() -> std::optional<plan::MemoryTable::AvailableMemory> {
@@ -4309,13 +4319,13 @@ int main() {
         // check_plan has no callback to run: validation only, refuses the
         // 220-byte peak against 200 free.
         std::string check_err;
-        check(!tbl_c2.check_plan(cand.quote_version, cand.quote_id, [] { return true; }, &check_err) &&
+        check(!tbl_c2.check_plan(cand.quote_version, cand.quote_id, true, &check_err) &&
                    check_err.find("return exceed backend") != std::string::npos,
               "Backlog #2: check_plan refuses 220 > 200 without any move callback (" + check_err + ")");
-        // apply_plan refuses identically before running its move callback.
+        // apply_plan refuses identically before returning a validated quote.
         bool moved = false;
         std::string apply_err;
-        check(!tbl_c2.apply_plan(cand.quote_version, cand.quote_id, [] { return true; },
+        check(!tbl_c2.apply_plan(cand.quote_version, cand.quote_id, true,
                                  [&moved](const auto&, std::string*) {
                                    moved = true;
                                    return true;
@@ -4323,18 +4333,18 @@ int main() {
                                  &apply_err) &&
                    !moved && apply_err.find("return exceed backend") != std::string::npos,
               "Backlog #2: apply_plan refuses 220 > 200 before the move callback (" + apply_err + ")");
-        // At 220 free both entries admit, and apply_plan runs the callback exactly once.
+        // At 220 free both entries admit, and apply_plan returns the validated quote.
         dyn_free = 220;
         const auto qc2_ok = tbl_c2.memory_needed(req_c2, &qerr_c2);
         check(qc2_ok.has_value(), "Backlog #2: quotes cleanly at 220 free");
         if (qc2_ok) {
           const auto& ok_cand = qc2_ok->candidates[0];
           std::string ok_check_err;
-          check(tbl_c2.check_plan(ok_cand.quote_version, ok_cand.quote_id, [] { return true; }, &ok_check_err),
+          check(tbl_c2.check_plan(ok_cand.quote_version, ok_cand.quote_id, true, &ok_check_err),
                 "Backlog #2: check_plan admits 220 == 220 (" + ok_check_err + ")");
           bool ok_moved = false;
           std::string ok_apply_err;
-          check(tbl_c2.apply_plan(ok_cand.quote_version, ok_cand.quote_id, [] { return true; },
+          check(tbl_c2.apply_plan(ok_cand.quote_version, ok_cand.quote_id, true,
                                   [&ok_moved](const auto&, std::string*) {
                                     ok_moved = true;
                                     return true;
@@ -4463,10 +4473,10 @@ int main() {
         check(c.session_growth_bytes == 100 && c.memory_to_reserve()->session_growth_bytes == 100,
               "Blocking 3: full-layout mismatch keeps 100-byte session growth");
         std::string cerr, aerr;
-        check(!tbl_b3.check_plan(c.quote_version, c.quote_id, [] { return true; }, &cerr),
+        check(!tbl_b3.check_plan(c.quote_version, c.quote_id, true, &cerr),
               "Blocking 3: check_plan refuses 100-byte growth with 60 free (" + cerr + ")");
         bool moved = false;
-        check(!tbl_b3.apply_plan(c.quote_version, c.quote_id, [] { return true; },
+        check(!tbl_b3.apply_plan(c.quote_version, c.quote_id, true,
                                  [&](const auto&, std::string*) {
                                    moved = true;
                                    return true;
@@ -4573,9 +4583,9 @@ int main() {
       if (qb4) {
         const auto& c = qb4->candidates[0];
         std::string cerr, aerr;
-        const bool c_ok = tbl_b4.check_plan(c.quote_version, c.quote_id, [] { return true; }, &cerr);
+        const bool c_ok = tbl_b4.check_plan(c.quote_version, c.quote_id, true, &cerr);
         bool moved = false;
-        const bool a_ok = tbl_b4.apply_plan(c.quote_version, c.quote_id, [] { return true; },
+        const bool a_ok = tbl_b4.apply_plan(c.quote_version, c.quote_id, true,
                                             [&](const auto&, std::string*) {
                                               moved = true;
                                               return true;
@@ -4637,7 +4647,7 @@ int main() {
               "Blocking 6 L2: 0 new pinned bytes quotes cleanly with unknown pinned room (" + err6 + ")");
         if (q6) {
           bool moved = false;
-          check(tbl_b6.apply_plan(q6->candidates[0].quote_version, q6->candidates[0].quote_id, [] { return true; },
+          check(tbl_b6.apply_plan(q6->candidates[0].quote_version, q6->candidates[0].quote_id, true,
                                   [&](const auto&, std::string*) {
                                     moved = true;
                                     return true;
@@ -4720,10 +4730,10 @@ int main() {
                     c.memory_to_reserve()->new_pinned == 0,
                 std::string("Blocking 6 L2 (") + tc.name + "): held=100, new_pinned=0");
           std::string cerr, aerr;
-          check(tbl_inc.check_plan(c.quote_version, c.quote_id, [] { return true; }, &cerr),
+          check(tbl_inc.check_plan(c.quote_version, c.quote_id, true, &cerr),
                 std::string("Blocking 6 L2 (") + tc.name + "): check_plan passes (" + cerr + ")");
           bool moved = false;
-          check(tbl_inc.apply_plan(c.quote_version, c.quote_id, [] { return true; },
+          check(tbl_inc.apply_plan(c.quote_version, c.quote_id, true,
                                    [&](const auto&, std::string*) {
                                      moved = true;
                                      return true;
@@ -4945,11 +4955,17 @@ int main() {
                 "#9: shadow MemoryTable carries shadow_only=true into L3 CandidateQuote");
         }
 
-        // #10: issue completed-prefill quote at epoch 1, advance epoch, re-issue post-prefill replacement at epoch 2.
+        // #10 + Backlog 7: speculative issue_rank_quote does NOT populate issued_rank_history_;
+        // only explicit record_completed_prefill records a completed prefill, replacements
+        // evict the superseded entry cleanly across epochs, and expire_completed_prefill removes it.
+        check(real_tbl.completed_prefill_history_size() == 0,
+              "Backlog 7: speculative issue_rank_quote before completion does not accumulate rank history");
         auto geo_ok = flyx::test::l3_stay_geo(q1->candidates[0], 256, 0, 16, 1, 1.0);
         auto old_l3 = real_tbl.issue_rank_quote(q1->candidates[0], geo_ok, flyx::test::l3_test_work_source());
         check(old_l3.has_value() && old_l3->epoch == 1 && !old_l3->completed_prefill_quote.has_value(),
               "#10: initial L3 prefill quote issued at epoch 1");
+        check(real_tbl.completed_prefill_history_size() == 0,
+              "Backlog 7: calling issue_rank_quote alone inserts 0 entries into issued_rank_history_");
         if (old_l3) {
           real_tbl.advance_quote_version();  // simulate epoch advance (wipes current issued_quotes_)
           avail.free_vram = 8190;
@@ -4978,6 +4994,17 @@ int main() {
             edge.return_bytes = 0;
             edge.measured_elapsed_ms = 0.0;
 
+            std::string unrecorded_err;
+            check(!real_tbl.issue_rank_replacement_quote(
+                      *old_l3, q2->candidates[0], rep_geo, edge, flyx::test::l3_test_work_source(), &unrecorded_err)
+                       .has_value(),
+                  "Backlog 7: uncompleted speculative L3 quote cannot mint replacement (" + unrecorded_err + ")");
+
+            // Mark prefill completed explicitly.
+            real_tbl.record_completed_prefill(*old_l3);
+            check(real_tbl.completed_prefill_history_size() == 1,
+                  "Backlog 7: record_completed_prefill registers exactly 1 completed prefill entry");
+
             std::string rep_err;
             auto rep = real_tbl.issue_rank_replacement_quote(
                 *old_l3, q2->candidates[0], rep_geo, edge, flyx::test::l3_test_work_source(), &rep_err);
@@ -4988,6 +5015,8 @@ int main() {
                       !rep->completed_prefill_quote->is_replacement(),
                   "#10: issue_rank_replacement_quote succeeds across epoch change & preserves completed_prefill_quote (" +
                       rep_err + ")");
+            check(real_tbl.completed_prefill_history_size() == 1,
+                  "Backlog 7: replacement evicts superseded entry so history size stays bounded at 1");
 
             // Verify a forged/stripped old_l3 without IssuedQuote refuses.
             auto forged_old = *old_l3;
@@ -4997,6 +5026,21 @@ int main() {
                       forged_old, q2->candidates[0], rep_geo, edge, flyx::test::l3_test_work_source(), &forge_err)
                        .has_value(),
                   "#10: forged old quote without authenticated IssuedQuote refuses (" + forge_err + ")");
+
+            // Expire active completed-prefill entry cleanly when request finishes.
+            if (rep) {
+              real_tbl.expire_completed_prefill(rep->epoch, rep->quote_id);
+              check(real_tbl.completed_prefill_history_size() == 0,
+                    "Backlog 7: expire_completed_prefill clears entry cleanly (size=0)");
+              real_tbl.advance_quote_version();
+              auto q3 = real_tbl.memory_needed(r_e2, avail);
+              if (q3) {
+                auto expired_rep = real_tbl.issue_rank_replacement_quote(
+                    *rep, q3->candidates[0], rep_geo, std::nullopt, flyx::test::l3_test_work_source(), &rep_err);
+                check(!expired_rep.has_value(),
+                      "Backlog 7: expired entry can no longer be replaced (" + rep_err + ")");
+              }
+            }
           }
         }
       }
