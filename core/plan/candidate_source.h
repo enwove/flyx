@@ -56,6 +56,13 @@ struct QuotedCandidate {
   uint64_t quote_version = 0;      // L2 quote epoch (matches outward_quote.quote_version)
   QuoteRef outward_quote;          // exact L2 quote for baked.start_candidate_id -> candidate
   QuoteRef return_quote;           // exact L2 quote for candidate -> baked.effective_end_candidate_id()
+  // Authoritative QuoteRequest that produced return_quote (carried through
+  // PickedPlan so L4's post-outward return handoff can re-quote on the new epoch).
+  std::optional<QuoteRequest> return_quote_request;
+  // True for non-power-of-two exact fused launch widths in [1, FLYX_MAX_ROWS]
+  // (e.g. 3, 5, 6, 7, 9..15) so fused_decode keeps every supported launch width
+  // while single-request tables stay on the power-of-two grid + stay.
+  bool fused_exact_width_only = false;
   bool fits = false;               // L2 shared admission (cold open vs loaded stay vs incremental peak + fence)
   uint64_t workspace_bytes = 0;    // workspace_bytes(w)
   uint64_t return_fence_bytes = 0; // round-trip return fence

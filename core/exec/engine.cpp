@@ -6401,8 +6401,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             // L3 unit pricing (PlanTable::build + pick_offload_plan) lands in Step
             // 4; until then the load-time shadow stops at the L2 byte truth plus
             // the unit-candidate enumeration (telemetry-only).
-            plan::BakedState baked_lite;
-            baked_lite.shared_row_buffers = std::max(1, prefill_chunk_);
+            const plan::BakedState baked_lite =
+                make_load_shadow_baked_state(snap, new_req, *new_quote, prefill_chunk_);
             std::string enum_reason;
             const auto unit_candidates = plan::CandidateSource::enumerate(baked_lite, new_table, &enum_reason);
             // Shadow only (telemetry-only): the load's placement stands; the

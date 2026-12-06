@@ -544,7 +544,7 @@ struct Scheduler {
 
   int buffer_key(int chunk) const { return vertical ? -1 : chunk; }
 
-  ScheduleResult schedule(bool* has_estimates, bool* all_proven) {
+  ScheduleResult schedule(bool* has_estimates, bool* all_proven, bool clear_held = true) {
     using Device = interfaces::WorkStage::Device;
     ScheduleResult res;
     const auto& items = s->items;
@@ -562,7 +562,7 @@ struct Scheduler {
     ends.assign(items.size(), 0.0);
     done.assign(items.size(), 0);
     layer_chunk_gpu.clear();
-    held.clear();
+    if (clear_held) held.clear();
 
     auto layer_chunk_end = [&](int layer, int chunk) -> double {
       const ItemKey k{layer, chunk, -1};
@@ -847,6 +847,9 @@ struct Scheduler {
       }
       (void)proven;
       double start = resource_now(st.device);
+      if (size_t(n) < s->item_min_start.size()) {
+        start = std::max(start, s->item_min_start[size_t(n)]);
+      }
       const int pb = pred_offsets[size_t(n)];
       const int pe = pred_offsets[size_t(n) + 1];
       for (int k = pb; k < pe; ++k) start = std::max(start, ends[size_t(pred_edges[size_t(k)])]);
@@ -1075,6 +1078,8 @@ bool convex_block(const std::vector<int>& succ_offsets, const std::vector<int>& 
   return true;
 }
 
+bool finalize_csr_and_topo(ScheduleScratch& s, std::string* why);
+
 // Builds the explicit cross-layer/cross-pass DAG into flat CSR arrays inside
 // ScheduleScratch and runs O(N log N) deterministic Kahn's topological sort
 // with zero heap allocations once `s` is pre-reserved.
@@ -1218,6 +1223,11 @@ bool build_graph(const std::vector<ChunkView>& chunks, bool vertical, std::strin
   }
 
   // Deduplicate edges and pack into flat CSR pred/succ arrays (zero inner allocations).
+  return finalize_csr_and_topo(s, why);
+}
+
+bool finalize_csr_and_topo(ScheduleScratch& s, std::string* why) {
+  const size_t n_items = s.items.size();
   std::sort(s.raw_edges.begin(), s.raw_edges.end());
   s.raw_edges.erase(std::unique(s.raw_edges.begin(), s.raw_edges.end()), s.raw_edges.end());
 
@@ -1272,6 +1282,96 @@ bool build_graph(const std::vector<ChunkView>& chunks, bool vertical, std::strin
     return false;
   }
   return true;
+}
+
+// Builds ONE streaming step's graph (either vertical chunk=-1 uploads only, or
+// one pass's compute/transfer stages) while binding cross-pass KV finish times
+// and vertical upload finish times into `s.item_min_start`.
+bool build_streaming_step_graph(const ChunkView& chunk, bool vertical, bool uploads_only, bool is_first_chunk,
+                                std::string* why, ScheduleScratch& s) {
+  s.items.clear();
+  s.raw_edges.clear();
+  s.topo.clear();
+  s.item_min_start.clear();
+  int seq = 0;
+  const size_t n_layers = chunk.layers ? chunk.layers->size() : 0;
+  for (size_t l = 0; l < n_layers; ++l) {
+    const auto& stages = (*chunk.layers)[l].stages;
+    for (size_t si = 0; si < stages.size(); ++si) {
+      const auto& st = stages[si];
+      const bool is_up = is_upload_group_stage(st);
+      if (uploads_only) {
+        if (!is_up) continue;
+        s.items.push_back({int(l), -1, int(si), &st, 0, 0, 0, seq++});
+      } else {
+        if (vertical && is_up) continue;
+        s.items.push_back({int(l), chunk.chunk, int(si), &st, chunk.ctx_lo, chunk.ctx_hi, chunk.rows, seq++});
+      }
+    }
+  }
+  const size_t n_items = s.items.size();
+  if (n_items == 0) return true;
+  s.item_min_start.assign(n_items, 0.0);
+
+  s.prev_layer_gpu_offsets.assign(n_layers + 1, -1);
+  s.prev_layer_gpu_nodes.assign(n_layers + 1, -1);
+  for (size_t i = 0; i < n_items; ++i) {
+    const int l = s.items[i].layer;
+    if (l < 0 || size_t(l) >= n_layers) continue;
+    if (s.prev_layer_gpu_offsets[size_t(l)] < 0) s.prev_layer_gpu_offsets[size_t(l)] = int(i);
+    s.prev_layer_gpu_nodes[size_t(l)] = int(i) + 1;
+  }
+  auto find_in_layer = [&](int layer, int stage_idx) -> int {
+    if (layer < 0 || size_t(layer) >= n_layers) return -1;
+    const int lo = s.prev_layer_gpu_offsets[size_t(layer)];
+    const int hi = s.prev_layer_gpu_nodes[size_t(layer)];
+    if (lo < 0) return -1;
+    for (int i = lo; i < hi; ++i) {
+      if (s.items[size_t(i)].stage_idx == stage_idx) return i;
+    }
+    return -1;
+  };
+  auto add_edge = [&](int from, int to) {
+    if (from < 0 || to < 0 || from == to) return;
+    s.raw_edges.emplace_back(from, to);
+  };
+
+  for (size_t i = 0; i < n_items; ++i) {
+    const Item& it = s.items[i];
+    for (int dep : it.stage->depends_on) {
+      if (!uploads_only && vertical && dep >= 0 && size_t(dep) < s.upload_stage_stride) {
+        const size_t slot = size_t(it.layer) * s.upload_stage_stride + size_t(dep);
+        if (slot < s.upload_stage_end.size() && s.upload_stage_end[slot] >= 0.0) {
+          s.item_min_start[i] = std::max(s.item_min_start[i], s.upload_stage_end[slot]);
+          continue;
+        }
+      }
+      const int target = find_in_layer(it.layer, dep);
+      if (target < 0) {
+        *why = "stage '" + it.stage->stage_id + "' depends on a stage quoted in no pass";
+        return false;
+      }
+      add_edge(target, int(i));
+    }
+    if (!uploads_only && !is_first_chunk && is_kv_visible_attn(*it.stage)) {
+      if (it.layer >= 0 && size_t(it.layer) < s.prev_pass_kv_end.size() &&
+          s.prev_pass_kv_end[size_t(it.layer)] >= 0.0) {
+        s.item_min_start[i] = std::max(s.item_min_start[i], s.prev_pass_kv_end[size_t(it.layer)]);
+      }
+    }
+    if (!uploads_only && it.stage->waits_for_prev_layer_gpu && it.layer > 0) {
+      const int lo = s.prev_layer_gpu_offsets[size_t(it.layer - 1)];
+      const int hi = s.prev_layer_gpu_nodes[size_t(it.layer - 1)];
+      if (lo >= 0) {
+        for (int j = lo; j < hi; ++j) {
+          if (s.items[size_t(j)].stage->device == interfaces::WorkStage::Device::gpu) {
+            add_edge(j, int(i));
+          }
+        }
+      }
+    }
+  }
+  return finalize_csr_and_topo(s, why);
 }
 
 }  // namespace
@@ -1356,6 +1456,7 @@ PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const OffloadPlan&
   ScheduleScratch& sc = scratch ? *scratch : local_scratch;
   sc.ram_used.clear();
   sc.blocks.clear();
+  sc.item_min_start.clear();
 
   Scheduler sch;
   sch.speed = &speed;
@@ -1568,6 +1669,206 @@ PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const OffloadPlan&
   out.has_estimates = has_estimates;
   out.all_proven = all_proven;
   if (collect_bounds) out.stage_time_bounds = std::move(sch.stage_time_bounds);
+  return out;
+}
+
+void streaming_schedule_begin(StreamingSchedule& state, ScheduleScratch& scratch,
+                              const OffloadPlan& placement, const std::optional<int>& buffer_count,
+                              const SpeedTable& speed, int n_layers, int total_rows, int phase_ctx,
+                              int cpu_threads) {
+  state = StreamingSchedule{};
+  state.vertical = (placement.order == interfaces::PrefillOrder::layer_by_layer);
+  const bool has_shared_ram = is_measured_transfer_rate(speed.shared_ram_bytes_per_ms);
+  state.ram_shared = !has_shared_ram;
+  state.ram_bandwidth = has_shared_ram ? speed.shared_ram_bytes_per_ms.value : 0.0;
+  state.total_rows = total_rows;
+  state.phase_ctx = phase_ctx;
+  state.cpu_threads = cpu_threads;
+  state.n_layers = std::max(0, n_layers);
+  scratch.ram_used.clear();
+  scratch.blocks.clear();
+  scratch.held.clear();
+  scratch.slot_free.assign(size_t(std::max(1, buffer_count.value_or(1))), 0.0);
+  scratch.prev_pass_kv_end.assign(size_t(state.n_layers), -1.0);
+  scratch.upload_stage_end.clear();
+  scratch.upload_stage_stride = 0;
+}
+
+bool streaming_schedule_step(StreamingSchedule& state, ScheduleScratch& scratch,
+                             const ChunkView& chunk, bool is_first_chunk, bool is_last_chunk,
+                             const OffloadPlan& placement, const std::optional<int>& buffer_count,
+                             const SpeedTable& speed,
+                             const std::vector<LogicalMeasurementSeries>& series_index,
+                             const DiagnosticPeakRates* peaks, WorkPhase phase,
+                             const std::string& candidate_id, const std::string& scope,
+                             std::vector<MeasuredTimeDiff>* measured_time_diffs,
+                             const TimeSource* time_source, bool collect_bounds,
+                             const std::string* precomputed_pkey) {
+  if (state.failed) return false;
+  if (!chunk.layers || int(chunk.layers->size()) != state.n_layers) {
+    state.failed = true;
+    state.fail_reason = "streaming schedule: pass layer count mismatch";
+    return false;
+  }
+  bool needs_buffer = false;
+  for (const auto& lw : *chunk.layers) {
+    for (const auto& st : lw.stages) {
+      if (st.waits_for_weight_buffer) needs_buffer = true;
+    }
+  }
+  if (needs_buffer && (!buffer_count.has_value() || *buffer_count < 1)) {
+    state.failed = true;
+    state.fail_reason = "unknown or zero buffer_count: weight streaming requires L2-quoted buffer_count >= 1";
+    return false;
+  }
+
+  std::string local_pkey;
+  const std::string* pkey_ptr = precomputed_pkey;
+  if (!pkey_ptr) {
+    local_pkey = make_placement_id(placement);
+    pkey_ptr = &local_pkey;
+  }
+
+  auto make_sched = [&]() {
+    Scheduler sch;
+    sch.speed = &speed;
+    sch.series_index = &series_index;
+    sch.time_source = time_source;
+    sch.peaks = peaks;
+    sch.candidate_id = &candidate_id;
+    sch.scope = &scope;
+    sch.pkey = pkey_ptr;
+    sch.phase = phase;
+    sch.cpu_threads = state.cpu_threads;
+    sch.collect_bounds = collect_bounds;
+    sch.measured_time_diffs = measured_time_diffs;
+    sch.vertical = state.vertical;
+    sch.last_chunk = is_last_chunk ? chunk.chunk : (chunk.chunk + 1);
+    sch.ram_shared = state.ram_shared;
+    sch.ram_bandwidth = state.ram_bandwidth;
+    sch.total_rows = state.total_rows;
+    sch.phase_ctx = state.phase_ctx;
+    sch.t_gpu = state.t_gpu;
+    sch.t_h2d = state.t_h2d;
+    sch.t_d2h = state.t_d2h;
+    sch.t_disk = state.t_disk;
+    sch.t_host = state.t_host;
+    sch.t_cpu = state.t_cpu;
+    sch.t_ram = state.t_ram;
+    sch.s = &scratch;
+    return sch;
+  };
+  auto sync_back = [&](Scheduler& sch) {
+    state.t_gpu = sch.t_gpu;
+    state.t_h2d = sch.t_h2d;
+    state.t_d2h = sch.t_d2h;
+    state.t_disk = sch.t_disk;
+    state.t_host = sch.t_host;
+    state.t_cpu = sch.t_cpu;
+    state.t_ram = sch.t_ram;
+    if (collect_bounds) {
+      for (auto& b : sch.stage_time_bounds) state.stage_time_bounds.push_back(std::move(b));
+    }
+  };
+
+  // Phase 0 (vertical / layer_by_layer first pass): schedule all chunk == -1
+  // weight-upload group stages first, recording per-(layer, stage) completion
+  // times and held weight-buffer slots for all subsequent passes.
+  if (state.vertical && is_first_chunk) {
+    size_t max_s = 1;
+    for (const auto& lw : *chunk.layers) max_s = std::max(max_s, lw.stages.size());
+    scratch.upload_stage_stride = max_s;
+    scratch.upload_stage_end.assign(size_t(state.n_layers) * max_s, -1.0);
+    std::string why;
+    if (!build_streaming_step_graph(chunk, /*vertical=*/true, /*uploads_only=*/true, /*is_first_chunk=*/true, &why,
+                                    scratch)) {
+      state.failed = true;
+      state.fail_reason = std::move(why);
+      return false;
+    }
+    if (!scratch.items.empty()) {
+      scratch.node_block.assign(scratch.items.size(), -1);
+      scratch.blocks.clear();
+      Scheduler up_sch = make_sched();
+      ScheduleResult up_res = up_sch.schedule(&state.has_estimates, &state.all_proven, /*clear_held=*/true);
+      if (!up_res.ok) {
+        state.failed = true;
+        state.fail_reason = std::move(up_res.fail);
+        return false;
+      }
+      sync_back(up_sch);
+      state.makespan = std::max(state.makespan, up_res.ms);
+      for (size_t i = 0; i < scratch.items.size(); ++i) {
+        const Item& it = scratch.items[i];
+        scratch.upload_stage_end[size_t(it.layer) * max_s + size_t(it.stage_idx)] = scratch.ends[i];
+      }
+    }
+  }
+
+  // Main pass stages (all stages for pass_by_pass; non-upload stages for layer_by_layer).
+  std::string why;
+  if (!build_streaming_step_graph(chunk, state.vertical, /*uploads_only=*/false, is_first_chunk, &why, scratch)) {
+    state.failed = true;
+    state.fail_reason = std::move(why);
+    return false;
+  }
+  if (!scratch.items.empty()) {
+    scratch.node_block.assign(scratch.items.size(), -1);
+    scratch.blocks.clear();
+    Scheduler sch = make_sched();
+    ScheduleResult res = sch.schedule(&state.has_estimates, &state.all_proven, /*clear_held=*/!state.vertical);
+    if (!res.ok) {
+      state.failed = true;
+      state.fail_reason = std::move(res.fail);
+      return false;
+    }
+    sync_back(sch);
+    state.makespan = std::max(state.makespan, res.ms);
+
+    // Record per-layer KV writeback completion time for the next pass's
+    // reads_prior_pass_kv stages (first writes_kv_for_next_pass stage per layer,
+    // matching kv_writeback_of in build_graph).
+    scratch.prev_pass_kv_end.assign(size_t(state.n_layers), -1.0);
+    for (size_t i = 0; i < scratch.items.size(); ++i) {
+      const Item& it = scratch.items[i];
+      if (it.stage->writes_kv_for_next_pass && it.layer >= 0 && size_t(it.layer) < scratch.prev_pass_kv_end.size() &&
+          scratch.prev_pass_kv_end[size_t(it.layer)] < 0.0) {
+        scratch.prev_pass_kv_end[size_t(it.layer)] = scratch.ends[i];
+      }
+    }
+  }
+
+  // Keep shared-RAM interval history O(n_layers) by pruning intervals that
+  // ended strictly before every active timeline clock (safe: no subsequent
+  // pass stage can start earlier than its device clock or GPU dependency).
+  if (!state.ram_shared && scratch.ram_used.size() > 256) {
+    double floor_t = state.t_gpu;
+    for (double c : {state.t_cpu, state.t_h2d, state.t_d2h, state.t_disk, state.t_host}) {
+      if (c > 0.0) floor_t = std::min(floor_t, c);
+    }
+    if (floor_t > 0.0) {
+      const double cut = floor_t - 1e-9;
+      size_t keep = 0;
+      for (size_t i = 0; i < scratch.ram_used.size(); ++i) {
+        if (scratch.ram_used[i].end > cut) scratch.ram_used[keep++] = scratch.ram_used[i];
+      }
+      scratch.ram_used.resize(keep);
+    }
+  }
+  return true;
+}
+
+PhasePrice streaming_schedule_finish(StreamingSchedule& state) {
+  PhasePrice out;
+  if (state.failed) {
+    out.reason = state.fail_reason.empty() ? "streaming schedule failed" : state.fail_reason;
+    return out;
+  }
+  out.ok = true;
+  out.ms = state.makespan;
+  out.has_estimates = state.has_estimates;
+  out.all_proven = state.all_proven;
+  out.stage_time_bounds = std::move(state.stage_time_bounds);
   return out;
 }
 

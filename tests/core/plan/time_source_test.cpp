@@ -210,6 +210,51 @@ void filters() {
         "the table records which implementation built it");
 }
 
+void jump_discontinuity_breaks_monotone_interval() {
+  // Exact native probe:
+  //   c=0: (work=1, ms=1), (work=3, ms=10) -> rising slope drops rule (b), so at
+  //        w = 1.5 c=0 jumps to 10 ms (right-limit at 1+ is 10 ms).
+  //   c=1: (work=1, ms=4), (work=3, ms=10) -> rule (b) holds, so at w = 1.5
+  //        c=1 prices at 6 ms (< 10 ms!).
+  // TimeSource MUST refuse continuous monotone coverage across [0, 1] and split
+  // the context interval between c=0 and c=1.
+  plan::SpeedTable sp;
+  sp.version = 1;
+  interfaces::LayerDims d;
+  d.hidden = 64;
+  std::string diag;
+
+  plan::MeasurementSeries s0;
+  s0.varies = plan::MeasurementSeries::Varies::rows;
+  s0.precision = FLYX_DT_BF16;
+  s0.device = interfaces::WorkStage::Device::gpu;
+  s0.kernel = "k_jump";
+  s0.dims = d;
+  s0.cpu_threads = 1;
+  s0.fixed_context_pos = 0;
+  s0.points.push_back(plan::MeasurementSeries::Point{1, 0, 0, 1.0, 1.0, 1.0, 4, 0});
+  s0.points.push_back(plan::MeasurementSeries::Point{3, 0, 0, 3.0, 10.0, 10.0, 4, 0});
+  check(plan::insert_measurement_series(sp, s0, &diag), "c=0 jump series inserts");
+
+  plan::MeasurementSeries s1 = s0;
+  s1.fixed_context_pos = 1;
+  s1.points.clear();
+  s1.points.push_back(plan::MeasurementSeries::Point{1, 1, 1, 1.0, 4.0, 4.0, 4, 0});
+  s1.points.push_back(plan::MeasurementSeries::Point{3, 1, 1, 3.0, 10.0, 10.0, 4, 0});
+  check(plan::insert_measurement_series(sp, s1, &diag), "c=1 smooth series inserts");
+
+  plan::TimeSource ts(sp, plan::BatchKind::single);
+  const plan::KernelScope ks{"k_jump", d, interfaces::WorkStage::Device::gpu, FLYX_DT_BF16, 1};
+  const auto b0 = ts.stage_ms(ks, 1.5, 2, 0);
+  const auto b1 = ts.stage_ms(ks, 1.5, 2, 1);
+  check(b0.ok && near(b0.ms, 10.0) && b1.ok && near(b1.ms, 6.0),
+        "at w=1.5 c=0 jumps to 10 ms while c=1 prices at 6 ms");
+  check(!ts.has_continuous_stage_coverage(ks, 0, 1, 1, 3),
+        "jump discontinuity at w=1+ breaks continuous monotone coverage across [0, 1]");
+  check(ts.has_continuous_stage_coverage(ks, 0, 0, 1, 3) && ts.has_continuous_stage_coverage(ks, 1, 1, 1, 3),
+        "individual contexts c=0 and c=1 remain individually covered");
+}
+
 }  // namespace
 
 int main() {
@@ -218,5 +263,6 @@ int main() {
   transfer_lookups();
   residency_lookups();
   filters();
+  jump_discontinuity_breaks_monotone_interval();
   return flyx::test::finish("time_source_test");
 }

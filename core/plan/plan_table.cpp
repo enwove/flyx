@@ -1255,8 +1255,11 @@ std::optional<PlanTable> build_with_source(const PlanDomain& domain, const std::
     }
   }
   table.scratch_max_passes = has_multi_survivor_cell ? ms_max_passes : 1;
+  // Streaming scheduler reuses 1 pass buffer whenever no whole-block overrides exist.
   table.scratch_max_work_passes =
-      has_multi_survivor_cell ? std::min(ms_max_work_passes, PassPricerScratch::kMaxWindowPasses) : 1;
+      (has_multi_survivor_cell && bound_pricer.has_measured_blocks())
+          ? std::min(ms_max_work_passes, PassPricerScratch::kMaxWindowPasses)
+          : 1;
   table.scratch_max_stages_per_layer = std::max<size_t>(max_stages_seen, 16);
   table.scratch_max_cpu_stages =
       (has_multi_survivor_cell && ms_any_cpu) ? (table.scratch_max_work_passes * table.scratch_n_layers) : 0;
@@ -1270,10 +1273,14 @@ std::optional<PlanTable> build_with_source(const PlanDomain& domain, const std::
 }
 
 PickedPlan make_picked_plan(const PlanTable& table, const OffloadPlan* plan_ptr, int candidate_index) {
-  PickedPlan out{plan_ptr, NoPlanReason::none, nullptr, nullptr};
+  PickedPlan out{plan_ptr, NoPlanReason::none, nullptr, nullptr, nullptr, nullptr, 0};
   if (table.has_quoted_candidates && candidate_index >= 0 && size_t(candidate_index) < table.candidates.size()) {
-    out.outward_quote = &table.candidates[size_t(candidate_index)].outward_quote;
-    out.return_quote = &table.candidates[size_t(candidate_index)].return_quote;
+    const QuotedCandidate& qc = table.candidates[size_t(candidate_index)];
+    out.outward_quote = &qc.outward_quote;
+    out.return_quote = &qc.return_quote;
+    if (qc.return_quote_request.has_value()) out.return_quote_request = &*qc.return_quote_request;
+    if (qc.return_plan.has_value()) out.return_plan = &*qc.return_plan;
+    out.return_fence_bytes = qc.return_fence_bytes;
   }
   return out;
 }
@@ -1401,10 +1408,12 @@ std::optional<PlanTable> PlanTable::build(const PlanDomain& domain, const std::v
   fitting.reserve(quoted.size());
   plans.reserve(quoted.size());
   for (const auto& q : quoted) {
-    if (q.fits) {
-      fitting.push_back(q);
-      plans.push_back(q.plan);
-    }
+    if (!q.fits) continue;
+    // Keep single-request tables on the power-of-two width grid + stay while
+    // fused_decode preserves every supported exact launch width in [1, FLYX_MAX_ROWS].
+    if (domain.kind == BatchKind::single && q.fused_exact_width_only) continue;
+    fitting.push_back(q);
+    plans.push_back(q.plan);
   }
   return build_with_source(domain, plans, &fitting, CandidateSource::implementation_name(), pricer, moves, chooser,
                            missing, reason, chooser_name, start_residency, end_residency);

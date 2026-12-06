@@ -248,6 +248,7 @@ class PassPricer {
   const TimeSource& time_source() const { return time_; }
   const BakedState& baked() const { return *baked_; }
   const std::optional<int>& buffer_count() const { return buffer_count_; }
+  bool has_measured_blocks() const { return !filtered_speed_.measured_block_ms.empty(); }
 
  private:
   void init_from(const BakedState& baked, const SpeedTable& speed, BatchKind kind);

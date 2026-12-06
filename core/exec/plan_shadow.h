@@ -226,6 +226,10 @@ plan::MemorySizeCalculator shadow_memory_size_calculator(const ShadowSnapshot& s
 // The single live quote request for a snapshot (one explicit committed
 // session), with kv_fallback_strata covering a negative live strata_from.
 plan::QuoteRequest make_shadow_quote_request(const ShadowSnapshot& snap, int kv_fallback_strata);
+// Builds the load-time shadow BakedState with shared_row_buffers and exact
+// start_candidate_id / end_candidate_id bound to the live stay quote.
+plan::BakedState make_load_shadow_baked_state(const ShadowSnapshot& snap, const plan::QuoteRequest& live_req,
+                                              const plan::MemoryNeeded& live_quote, int prefill_chunk);
 
 // The engine's chooser state, built at load.
 class PlanShadow {

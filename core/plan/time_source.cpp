@@ -27,18 +27,106 @@ std::string transfer_text(const char* what, interfaces::WorkStage::Device device
 
 bool work_near(double a, double b) { return std::fabs(a - b) <= 1e-12 * std::max(1.0, b); }
 
+// Exact piecewise-linear evaluation of a LogicalMeasurementSeries over any
+// open interval (a, b) containing ZERO healthy measured points and ZERO
+// rule-(a)/(b) intersection kinks of `ls`. Mirrors speed_table.cpp's
+// evaluate_two_rule_series_bound rules bit-for-bit without epsilon probing.
+struct SeriesAffineSeg {
+  bool ok = false;
+  double slope = 0.0;
+  double intercept = 0.0;
+  double eval(double w) const { return slope * w + intercept; }
+};
+
+bool is_interval_b_dropped(const LogicalMeasurementSeries& ls, size_t a, size_t b) {
+  for (size_t k = 0; k + 1 < ls.points.size(); ++k) {
+    if (k < ls.interval_b_dropped.size() && ls.interval_b_dropped[k] &&
+        work_near(ls.points[k].work, ls.points[a].work) &&
+        work_near(ls.points[k + 1].work, ls.points[b].work)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+SeriesAffineSeg open_interval_segment(const LogicalMeasurementSeries& ls, double a, double b) {
+  SeriesAffineSeg seg;
+  const auto& h = ls.healthy_indices;
+  if (h.empty() || !(b > a) || !std::isfinite(a) || !std::isfinite(b)) return seg;
+  const double mid = 0.5 * (a + b);
+  const auto& first = ls.points[h.front()];
+  const auto& last = ls.points[h.back()];
+  if (mid < first.work) {
+    seg.ok = true;
+    seg.slope = 0.0;
+    seg.intercept = first.max_ms;
+    return seg;
+  }
+  if (mid > last.work) {
+    if (!(last.work > 0)) return seg;
+    seg.ok = true;
+    seg.slope = last.max_ms / last.work;
+    seg.intercept = 0.0;
+    return seg;
+  }
+  for (size_t k = 0; k + 1 < h.size(); ++k) {
+    const size_t loi = h[k];
+    const size_t hii = h[k + 1];
+    const auto& lo = ls.points[loi];
+    const auto& hi = ls.points[hii];
+    if (lo.work < mid && mid < hi.work) {
+      const bool dropped = is_interval_b_dropped(ls, loi, hii);
+      if (dropped || !(lo.work > 0)) {
+        seg.ok = true;
+        seg.slope = 0.0;
+        seg.intercept = hi.max_ms;
+        return seg;
+      }
+      const double bound_a = hi.max_ms;
+      const double bound_b = lo.max_ms * (mid / lo.work);
+      seg.ok = true;
+      if (bound_b < bound_a) {
+        seg.slope = lo.max_ms / lo.work;
+        seg.intercept = 0.0;
+      } else {
+        seg.slope = 0.0;
+        seg.intercept = hi.max_ms;
+      }
+      return seg;
+    }
+  }
+  return seg;
+}
+
+std::optional<double> exact_or_bound_at(const LogicalMeasurementSeries& ls, double w) {
+  if (!(w > 0) || !std::isfinite(w)) return std::nullopt;
+  // Exact non-excluded point priority (mirrors TimeSource::stage_ms exact_res).
+  double exact_ms = -1.0;
+  for (size_t pi = 0; pi < ls.points.size(); ++pi) {
+    if (pi < ls.excluded.size() && ls.excluded[pi]) continue;
+    if (work_near(ls.points[pi].work, w) && ls.points[pi].max_ms > exact_ms) {
+      exact_ms = ls.points[pi].max_ms;
+    }
+  }
+  if (exact_ms >= 0.0) return exact_ms;
+  const TwoRuleSeriesBound b = evaluate_two_rule_series_bound(ls, w, false);
+  if (!b.ok) return std::nullopt;
+  return b.bound_ms;
+}
+
 // Proves whether `hi_ls(w) >= lo_ls(w)` for ALL real work values w > 0 under
-// two-rule bounds. Since each series' two-rule upper bound is piecewise linear
-// with kinks only at its healthy measured points and rule-(a)/(b) intersections,
-// checking 0+, +inf ray slope, and every critical point is necessary and sufficient.
+// exact-point priority and two-rule bounds, including left/right jump
+// discontinuities when rule (b) is discarded on an interval.
 bool series_dominates(const LogicalMeasurementSeries& lo_ls, const LogicalMeasurementSeries& hi_ls) {
   if (lo_ls.healthy_indices.empty() || hi_ls.healthy_indices.empty()) return false;
-  // Fast path: identical healthy (work, max_ms) points (e.g. context-independent GEMM).
-  if (lo_ls.healthy_indices.size() == hi_ls.healthy_indices.size()) {
+  // Fast path: identical non-excluded points and identical interval_b_dropped flags.
+  if (lo_ls.points.size() == hi_ls.points.size() && lo_ls.healthy_indices == hi_ls.healthy_indices &&
+      lo_ls.excluded == hi_ls.excluded && lo_ls.interval_b_dropped == hi_ls.interval_b_dropped) {
     bool identical = true;
-    for (size_t i = 0; i < lo_ls.healthy_indices.size(); ++i) {
-      const auto& a = lo_ls.raw[lo_ls.healthy_indices[i]];
-      const auto& b = hi_ls.raw[hi_ls.healthy_indices[i]];
+    for (size_t i = 0; i < lo_ls.points.size(); ++i) {
+      if (i < lo_ls.excluded.size() && lo_ls.excluded[i]) continue;
+      const auto& a = lo_ls.points[i];
+      const auto& b = hi_ls.points[i];
       if (!work_near(a.work, b.work) || std::fabs(a.max_ms - b.max_ms) > 1e-12 * std::max(1.0, a.max_ms)) {
         identical = false;
         break;
@@ -47,39 +135,88 @@ bool series_dominates(const LogicalMeasurementSeries& lo_ls, const LogicalMeasur
     if (identical) return true;
   }
 
-  const auto& lo_first = lo_ls.raw[lo_ls.healthy_indices.front()];
-  const auto& hi_first = hi_ls.raw[hi_ls.healthy_indices.front()];
-  const auto& lo_last = lo_ls.raw[lo_ls.healthy_indices.back()];
-  const auto& hi_last = hi_ls.raw[hi_ls.healthy_indices.back()];
-  // Left tail (w -> 0+): rule (a) cap.
-  if (hi_first.max_ms + 1e-12 * std::max(1.0, lo_first.max_ms) < lo_first.max_ms) return false;
-  // Right tail (w -> +inf): rule (b) asymptotic ray slope.
-  const double lo_slope = lo_last.work > 0 ? (lo_last.max_ms / lo_last.work) : 0.0;
-  const double hi_slope = hi_last.work > 0 ? (hi_last.max_ms / hi_last.work) : 0.0;
-  if (hi_slope + 1e-12 * std::max(1.0, lo_slope) < lo_slope) return false;
-
-  auto check_at = [&](double w) -> bool {
-    if (!(w > 0) || !std::isfinite(w)) return true;
-    const TwoRuleSeriesBound a = evaluate_two_rule_series_bound(lo_ls, w, false);
-    const TwoRuleSeriesBound b = evaluate_two_rule_series_bound(hi_ls, w, false);
-    if (!a.ok || !b.ok) return false;
-    return b.bound_ms + 1e-12 * std::max(1.0, a.bound_ms) >= a.bound_ms;
-  };
-  auto check_series_kinks = [&](const LogicalMeasurementSeries& ls) -> bool {
-    for (size_t i = 0; i < ls.healthy_indices.size(); ++i) {
-      const auto& p = ls.raw[ls.healthy_indices[i]];
-      if (!check_at(p.work)) return false;
-      if (i + 1 < ls.healthy_indices.size()) {
-        const auto& q = ls.raw[ls.healthy_indices[i + 1]];
-        if (p.max_ms > 0 && p.work > 0) {
-          const double w_kink = q.max_ms * p.work / p.max_ms;
-          if (w_kink > p.work && w_kink < q.work && !check_at(w_kink)) return false;
+  // Collect the sorted unique union of ALL critical work coordinates from BOTH
+  // series: every non-excluded measured point (where exact-point lookup or a
+  // jump discontinuity can occur) plus every rule-(a)/(b) kink inside an
+  // undropped healthy interval.
+  std::vector<double> crit;
+  auto collect_crit = [&](const LogicalMeasurementSeries& ls) {
+    for (size_t i = 0; i < ls.points.size(); ++i) {
+      if (i < ls.excluded.size() && ls.excluded[i]) continue;
+      if (ls.points[i].work > 0 && std::isfinite(ls.points[i].work)) {
+        crit.push_back(ls.points[i].work);
+      }
+    }
+    const auto& h = ls.healthy_indices;
+    for (size_t k = 0; k + 1 < h.size(); ++k) {
+      const size_t loi = h[k], hii = h[k + 1];
+      if (is_interval_b_dropped(ls, loi, hii)) continue;
+      const auto& p = ls.points[loi];
+      const auto& q = ls.points[hii];
+      if (p.max_ms > 0 && p.work > 0) {
+        const double w_kink = q.max_ms * p.work / p.max_ms;
+        if (w_kink > p.work && w_kink < q.work && std::isfinite(w_kink)) {
+          crit.push_back(w_kink);
         }
       }
     }
-    return true;
   };
-  return check_series_kinks(lo_ls) && check_series_kinks(hi_ls);
+  collect_crit(lo_ls);
+  collect_crit(hi_ls);
+  if (crit.empty()) return false;
+  std::sort(crit.begin(), crit.end());
+  {
+    std::vector<double> uniq;
+    uniq.reserve(crit.size());
+    for (double x : crit) {
+      if (uniq.empty() || !work_near(uniq.back(), x)) uniq.push_back(x);
+    }
+    crit = std::move(uniq);
+  }
+
+  auto dominates_val = [](double lo_v, double hi_v) {
+    return hi_v + 1e-12 * std::max(1.0, lo_v) >= lo_v;
+  };
+
+  // 1. Exact value at every critical coordinate x_k.
+  for (double x : crit) {
+    const auto lo_v = exact_or_bound_at(lo_ls, x);
+    const auto hi_v = exact_or_bound_at(hi_ls, x);
+    if (!lo_v.has_value() || !hi_v.has_value()) return false;
+    if (!dominates_val(*lo_v, *hi_v)) return false;
+  }
+
+  // 2. Left open interval (0, x_0): both series are constant rule-(a) caps.
+  {
+    const SeriesAffineSeg lo_seg = open_interval_segment(lo_ls, 0.0, crit.front());
+    const SeriesAffineSeg hi_seg = open_interval_segment(hi_ls, 0.0, crit.front());
+    if (!lo_seg.ok || !hi_seg.ok) return false;
+    if (!dominates_val(lo_seg.eval(0.0), hi_seg.eval(0.0))) return false;
+    if (!dominates_val(lo_seg.eval(crit.front()), hi_seg.eval(crit.front()))) return false;
+  }
+
+  // 3. Every interior open interval (x_k, x_{k+1}): both series are strictly
+  // affine on (x_k, x_{k+1}), so checking the exact right-limit at x_k+ and
+  // left-limit at x_{k+1}- is necessary and sufficient over all w in (x_k, x_{k+1}).
+  for (size_t k = 0; k + 1 < crit.size(); ++k) {
+    const double a = crit[k];
+    const double b = crit[k + 1];
+    const SeriesAffineSeg lo_seg = open_interval_segment(lo_ls, a, b);
+    const SeriesAffineSeg hi_seg = open_interval_segment(hi_ls, a, b);
+    if (!lo_seg.ok || !hi_seg.ok) return false;
+    if (!dominates_val(lo_seg.eval(a), hi_seg.eval(a))) return false;
+    if (!dominates_val(lo_seg.eval(b), hi_seg.eval(b))) return false;
+  }
+
+  // 4. Right open ray (x_m, +inf): rule-(b) asymptotic rays from origin.
+  const auto& lo_last = lo_ls.points[lo_ls.healthy_indices.back()];
+  const auto& hi_last = hi_ls.points[hi_ls.healthy_indices.back()];
+  if (!(lo_last.work > 0) || !(hi_last.work > 0)) return false;
+  const double lo_slope = lo_last.max_ms / lo_last.work;
+  const double hi_slope = hi_last.max_ms / hi_last.work;
+  if (!dominates_val(lo_slope, hi_slope)) return false;
+  if (!dominates_val(lo_slope * crit.back(), hi_slope * crit.back())) return false;
+  return true;
 }
 
 // Merges contiguous healthy fixed-axis entries into inclusive [lo, hi] intervals

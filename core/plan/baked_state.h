@@ -72,6 +72,10 @@ struct BakedState {
   std::vector<LayerResidency> residency;      // start residency (R0 today): one LayerResidency per layer
   std::vector<LayerResidency> end_residency;  // target return residency (empty -> defaults to residency)
   std::vector<std::vector<int>> session_kv_layouts;  // per open session, per-layer kv_device_positions
+  // Optional per open session, per-layer host-mirror flag (true ONLY for a
+  // session whose own layout mirrors/writes all new KV rows on that layer to
+  // host RAM; never broadcast from a batch-wide layer flag onto GPU-only requests).
+  std::vector<std::vector<bool>> session_kv_mirror_to_host;
   std::vector<LayerStatic> layer_static;  // per-layer static model shape
   uint64_t memory_table_version = 0;
   uint64_t speed_table_version = 0;
@@ -123,6 +127,14 @@ struct BakedState {
 
   bool has_session_kv_layout(uint64_t session) const {
     return session < session_kv_layouts.size() && session_kv_layouts[size_t(session)].size() >= residency.size();
+  }
+
+  bool session_kv_mirrors_to_host(uint64_t session, int layer) const {
+    if (session < session_kv_mirror_to_host.size() && layer >= 0 &&
+        size_t(layer) < session_kv_mirror_to_host[size_t(session)].size()) {
+      return session_kv_mirror_to_host[size_t(session)][size_t(layer)];
+    }
+    return false;
   }
 
   bool operator==(const BakedState&) const = default;

@@ -734,6 +734,173 @@ void exact_l2_quote_binding_and_no_host_kv_broadcast() {
         "host-KV bill without per-layer kv_part cells refuses instead of broadcasting write_kv_to_host");
 }
 
+void non_power_of_two_exact_fused_widths_preserved() {
+  // Quote widths {1, 2, 3, 4, 5, 8} in MemoryTable: CandidateSource MUST
+  // preserve exact non-power-of-two fused launch widths 3 and 5 (<= FLYX_MAX_ROWS),
+  // PlanTable(fused_decode) picks exact launches of width 3 (1+2) and 5 (2+3)
+  // while unquoted width 7 refuses with launch_too_wide, and PlanTable(single)
+  // stays strictly on the power-of-two grid {1, 2, 4, 8}.
+  g_free_vram = 8ull << 30;
+  const std::string fused_start = plan::format_candidate_id(
+      1, 8, 2048, 0, 0, interfaces::PrefillOrder::pass_by_pass, interfaces::ColdExpertPath::gpu_reads_ram,
+      std::nullopt, 1);
+  auto be = make_backend();
+  be.supported_candidates = [](const flyx_seq_layout& layout) -> std::optional<std::vector<plan::QuoteRequest>> {
+    std::vector<plan::QuoteRequest> out;
+    for (int rows : {1, 2, 3, 4, 5, 8}) {
+      plan::QuoteRequest r;
+      r.layout = layout;
+      r.layout.strata_from = 0;
+      r.gpu_layers = 1;
+      r.gpu_experts_per_layer = 8;
+      r.rows_per_pass = rows;
+      r.order = interfaces::PrefillOrder::pass_by_pass;
+      r.cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
+      r.kv_full_precision_rows = 0;
+      r.committed_sessions = 1;
+      out.push_back(r);
+    }
+    return out;
+  };
+  be.move_bytes = [](const plan::QuoteRequest&) {
+    return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{uint64_t(0), uint64_t(0)};
+  };
+  plan::MemoryTable tbl(std::move(be));
+  TestMT::set_entries(tbl, eight_experts());
+  plan::MemorySizeCalculator shape;
+  shape.moe_visits = 4;
+  shape.topk = 2;
+  shape.experts = 8;
+  shape.expert_bytes = 1e6;
+  TestMT::set_size_calculator(tbl, shape);
+  flyx_seq_layout layout{8192, 2048, FLYX_KV_AUTO, 2, 0, 0};
+  std::string err;
+  // Quote outward bills from fused_start -> each width in {1,2,3,4,5,8} plus exact return bills to fused_start.
+  for (int rows : {1, 2, 3, 4, 5, 8}) {
+    plan::QuoteRequest r;
+    r.layout = layout;
+    r.layout.strata_from = 0;
+    r.gpu_layers = 1;
+    r.gpu_experts_per_layer = 8;
+    r.rows_per_pass = rows;
+    r.order = interfaces::PrefillOrder::pass_by_pass;
+    r.cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
+    r.kv_full_precision_rows = 0;
+    r.committed_sessions = 1;
+    r.current_candidate_id = fused_start;
+    auto out_q = tbl.memory_needed(r, &err);
+    check(out_q.has_value(), "fused exact width outward quotes (" + err + ")");
+    if (out_q && out_q->candidates[0].candidate_id != fused_start) {
+      plan::QuoteRequest ret = r;
+      ret.rows_per_pass = 1;
+      ret.current_candidate_id = out_q->candidates[0].candidate_id;
+      check(tbl.memory_needed(ret, &err).has_value(), "fused exact width return quotes (" + err + ")");
+    }
+  }
+
+  plan::BakedState bk = baked();
+  bk.start_candidate_id = fused_start;
+  bk.end_candidate_id = fused_start;
+  bk.session_kv_layouts = {{2048}};
+  bk.layer_static = {plan::LayerStatic{0, 0, 0.0}};
+  for (int rows : {1, 2, 3, 4, 5, 8}) {
+    plan::OffloadPlan p;
+    p.experts_per_layer = 8;
+    p.rows_per_pass = rows;
+    bk.cached_graph_plans.push_back(p);
+  }
+  const auto qs = plan::CandidateSource::enumerate(bk, tbl, &err);
+  auto has_w = [&](int w) {
+    return std::any_of(qs.begin(), qs.end(), [&](const plan::QuotedCandidate& q) { return q.plan.rows_per_pass == w; });
+  };
+  check(has_w(1) && has_w(2) && has_w(3) && has_w(4) && has_w(5) && has_w(8),
+        "CandidateSource preserves exact non-power-of-two fused widths 3 and 5 alongside {1,2,4,8}");
+  for (const auto& q : qs) {
+    if (q.plan.rows_per_pass == 3 || q.plan.rows_per_pass == 5) {
+      check(q.fused_exact_width_only, "non-power-of-two fused widths 3 and 5 tagged fused_exact_width_only");
+    } else {
+      check(!q.fused_exact_width_only, "power-of-two widths stay eligible for single-request tables");
+    }
+  }
+
+  interfaces::LayerDims ld;
+  ld.hidden = 64;
+  plan::SpeedTable sp;
+  sp.version = 1;
+  std::string diag;
+  for (auto kind : {plan::BatchKind::single, plan::BatchKind::fused_decode}) {
+    for (int ctx = 0; ctx <= 16; ++ctx) {
+      plan::MeasurementSeries ms;
+      ms.batch = kind;
+      ms.varies = plan::MeasurementSeries::Varies::rows;
+      ms.precision = FLYX_DT_BF16;
+      ms.device = interfaces::WorkStage::Device::gpu;
+      ms.kernel = "kf";
+      ms.dims = ld;
+      ms.cpu_threads = 1;
+      ms.fixed_context_pos = ctx;
+      for (int r : {1, 8}) {
+        ms.points.push_back(plan::MeasurementSeries::Point{r, ctx, ctx, double(r) * 10.0, 0.1 * r, 0.1 * r, 4, 0});
+      }
+      check(plan::insert_measurement_series(sp, ms, &diag), "fused width test gpu series inserts");
+    }
+  }
+  sp.graph_capture_ms = {0.5, plan::TimeCountedBy::measurement, 4, "gc", false};
+  auto layer_fn = [ld](int, const interfaces::LayerWorkInput& in) -> std::optional<interfaces::LayerWork> {
+    interfaces::LayerWork w;
+    w.rows = in.shape.rows;
+    w.context_pos = in.shape.context_pos;
+    interfaces::WorkStage g;
+    g.stage_id = "g";
+    g.device = interfaces::WorkStage::Device::gpu;
+    g.precision = FLYX_DT_BF16;
+    g.kernel = "kf";
+    g.flops = double(in.shape.rows) * 10.0;
+    g.dims = ld;
+    w.stages.push_back(g);
+    return w;
+  };
+
+  // Fused table picks exact widths 3 (1+2) and 5 (2+3), refuses unquoted width 7!
+  plan::TimeSource fts(sp, plan::BatchKind::fused_decode);
+  plan::PassPricer fpricer(bk, sp, plan::BatchKind::fused_decode, layer_fn, 1);
+  plan::MoveCost fmoves(fts);
+  plan::PlanDomain fdom{plan::BatchKind::fused_decode, 8, 16};
+  auto ftbl = plan::PlanTable::build(fdom, tbl, fpricer, fmoves, plan::choose, &err, "fused-exact-w");
+  check(ftbl.has_value() && ftbl->valid, "fused table builds from MemoryTable (" + err + ")");
+  if (ftbl) {
+    plan::PickScratch sc;
+    ftbl->init_scratch(sc);
+    const std::array<plan::RequestShape, 2> r3 = {plan::RequestShape{0, 1, 0}, plan::RequestShape{2, 2, 0}};
+    const std::array<plan::RequestShape, 2> r5 = {plan::RequestShape{0, 2, 0}, plan::RequestShape{2, 3, 0}};
+    const std::array<plan::RequestShape, 2> r7 = {plan::RequestShape{0, 3, 0}, plan::RequestShape{2, 4, 0}};
+    const auto p3 = plan::pick_offload_plan(*ftbl, plan::make_work_key(r3), sc);
+    const auto p5 = plan::pick_offload_plan(*ftbl, plan::make_work_key(r5), sc);
+    const auto p7 = plan::pick_offload_plan(*ftbl, plan::make_work_key(r7), sc);
+    check(p3.plan && p3.plan->rows_per_pass == 3 && p3.outward_quote && p3.return_quote,
+          "fused lookup picks exact width 3 (1+2) with live outward/return quotes");
+    check(p5.plan && p5.plan->rows_per_pass == 5 && p5.outward_quote && p5.return_quote,
+          "fused lookup picks exact width 5 (2+3) with live outward/return quotes");
+    check(p7 == plan::PickedPlan{nullptr, plan::NoPlanReason::launch_too_wide},
+          "unquoted width 7 refuses with launch_too_wide (never rewrites width 8)");
+  }
+
+  // Single-request table skips fused_exact_width_only candidates (keeps {1,2,4,8} only).
+  plan::TimeSource sts(sp, plan::BatchKind::single);
+  plan::PassPricer spricer(bk, sp, plan::BatchKind::single, layer_fn, 1);
+  plan::MoveCost smoves(sts);
+  plan::PlanDomain sdom{plan::BatchKind::single, 8, 16};
+  auto stbl = plan::PlanTable::build(sdom, tbl, spricer, smoves, plan::choose, &err, "single-pow2");
+  check(stbl.has_value() && stbl->valid, "single table builds from MemoryTable (" + err + ")");
+  if (stbl) {
+    for (const auto& c : stbl->candidates) {
+      check(c.plan.rows_per_pass != 3 && c.plan.rows_per_pass != 5,
+            "single-request table stays on power-of-two width grid (excludes 3 and 5)");
+    }
+  }
+  g_free_vram = 5ull << 30;
+}
+
 }  // namespace
 
 int main() {
@@ -744,5 +911,6 @@ int main() {
   shadow_and_table_build();
   loaded_stay_admission_and_per_layer_quoted_candidate_handoff();
   exact_l2_quote_binding_and_no_host_kv_broadcast();
+  non_power_of_two_exact_fused_widths_preserved();
   return flyx::test::finish("candidate_source_test");
 }

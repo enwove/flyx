@@ -91,7 +91,8 @@ bool copy_fused_requests(const BakedState& baked, int layer, const PassShape& sh
       }
       return false;
     }
-    dst.fused_requests[size_t(i)] = {req.context_length, req.rows, *dev_pos};
+    dst.fused_requests[size_t(i)] = {
+        req.context_length, req.rows, *dev_pos, baked.session_kv_mirrors_to_host(req.session, layer)};
   }
   return true;
 }
@@ -426,41 +427,47 @@ PricedTime PassPricer::passes_time(const OffloadPlan& plan, std::span<const Pass
 
   static const std::string kUnitTag = "unit";
 
-  // Bounded-memory streaming path when pass count exceeds kMaxWindowPasses
-  // (e.g. narrow width=1 across a 32K prompt): reuses ONE pass buffer in
-  // O(n_layers) RAM and fails immediately on pass 0 when evidence is missing.
-  if (passes.size() > PassPricerScratch::kMaxWindowPasses) {
+  // Exact O(n_layers) continuous-timeline streaming scheduler for all
+  // multi-pass launches when no whole-block overrides exist: preserves every
+  // resource clock, weight-buffer pool slot, vertical upload-group completion,
+  // shared-RAM interval, and cross-pass KV dependency identically to the full
+  // multi-pass DAG (zero model change at pass 16 vs 17 or 32K passes).
+  if (passes.size() > 1 && filtered_speed_.measured_block_ms.empty()) {
     if (sc.per_pass_work.empty()) sc.per_pass_work.resize(1);
-    const bool lbl = (plan.order == interfaces::PrefillOrder::layer_by_layer);
-    double sum_ms = 0.0;
-    bool all_proven = true;
-    bool any_est = false;
-    if (bounds_out != nullptr) bounds_out->clear();
+    int total_rows = 0;
+    for (const auto& ps : passes) total_rows += ps.rows;
+    StreamingSchedule stream;
+    streaming_schedule_begin(stream, sc.schedule, plan, buffer_count_, filtered_speed_, layers, total_rows,
+                             passes.front().context_pos, baked_->cpu_threads);
     for (size_t pi = 0; pi < passes.size(); ++pi) {
       const PassShape& shape = passes[pi];
-      if (!build_one_pass(shape, sc.per_pass_work[0], lbl && pi > 0)) return out;
-      sc.chunks.clear();
-      sc.chunks.push_back(
-          ChunkView{shape.context_pos, shape.context_pos + shape.rows, shape.rows, &sc.per_pass_work[0], 0});
-      const bool collect_this = (bounds_out != nullptr) && (pi == 0 || pi + 1 == passes.size());
-      PhasePrice priced =
-          price_chunks(sc.chunks, plan, buffer_count_, filtered_speed_, series_index_, /*peaks=*/nullptr,
-                       shape.phase, kUnitTag, kUnitTag, baked_->cpu_threads, /*diffs=*/nullptr, &time_, &sc.schedule,
-                       /*collect_bounds=*/collect_this, precomputed_pkey);
-      if (!priced.ok) {
-        out.missing = priced.reason.empty() ? "unmeasured scope: pass has no price" : priced.reason;
+      if (!build_one_pass(shape, sc.per_pass_work[0], /*strip_weight_uploads=*/false)) return out;
+      const ChunkView cv{shape.context_pos, shape.context_pos + shape.rows, shape.rows, &sc.per_pass_work[0], int(pi)};
+      const bool collect_this = (bounds_out != nullptr) &&
+                                (passes.size() <= PassPricerScratch::kMaxWindowPasses || pi == 0 ||
+                                 pi + 1 == passes.size());
+      if (!streaming_schedule_step(stream, sc.schedule, cv, /*is_first_chunk=*/pi == 0,
+                                   /*is_last_chunk=*/pi + 1 == passes.size(), plan, buffer_count_, filtered_speed_,
+                                   series_index_, /*peaks=*/nullptr, shape.phase, kUnitTag, kUnitTag,
+                                   /*measured_time_diffs=*/nullptr, &time_, collect_this, precomputed_pkey)) {
+        out.missing = stream.fail_reason.empty() ? "unmeasured scope: pass has no price" : stream.fail_reason;
         return out;
       }
-      sum_ms += priced.ms;
-      if (!priced.all_proven) all_proven = false;
-      if (priced.has_estimates) any_est = true;
-      if (collect_this && bounds_out != nullptr) {
-        for (auto& b : priced.stage_time_bounds) bounds_out->push_back(std::move(b));
-      }
+    }
+    PhasePrice priced = streaming_schedule_finish(stream);
+    if (!priced.ok) {
+      out.missing = priced.reason.empty() ? "unmeasured scope: pass has no price" : priced.reason;
+      return out;
     }
     out.ok = true;
-    out.ms = sum_ms;
-    out.proven = all_proven && !any_est && !any_estimate_routing && !any_estimate_access;
+    out.ms = priced.ms;
+    out.proven = priced.all_proven && !priced.has_estimates && !any_estimate_routing && !any_estimate_access;
+    if (bounds_out != nullptr) *bounds_out = std::move(priced.stage_time_bounds);
+    return out;
+  }
+
+  if (passes.size() > PassPricerScratch::kMaxWindowPasses) {
+    out.missing = "unmeasured scope: whole-block measured overrides exceed bounded streaming pass window";
     return out;
   }
 

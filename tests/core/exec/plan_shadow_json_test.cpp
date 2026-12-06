@@ -1564,10 +1564,36 @@ int main() {
                 nf_text.find("no full-width sample") != std::string::npos,
             "Finding 4: PlanShadow publishes has_full_width_sample=false in JSON and text without Engine accessors");
       check(rec_obs.picked_plan.attempted && !rec_obs.picked_plan.picked && !rec_obs.picked_plan.refusal.empty() &&
+                rec_obs.picked_plan.refusal.find("start_candidate_id") == std::string::npos &&
                 std::string(rec_obs.picked_plan.seams.candidate_source) ==
                     plan::CandidateSource::implementation_name() &&
                 plan_record_json(rec_obs, false).find("\"picked_plan\"") != std::string::npos,
-            "Commit 6: PlanShadow::end attempts PlanTable pick under FLYX_USE_NEW_PLANNER and logs refusal/seams");
+            "PlanShadow::end binds start_candidate_id through CandidateSource and logs refusal/seams (refusal=" +
+                rec_obs.picked_plan.refusal + ")");
+
+      // Production load-shadow entry point (engine.cpp make_load_shadow_baked_state ->
+      // CandidateSource::enumerate): MUST bind start_candidate_id and enumerate >= 1 unit candidate!
+      {
+        plan::MemoryTable load_tbl(make_shadow_memory_table_backend(obs_snap, &api, fake_bm),
+                                   shadow_memory_entries(obs_snap),
+                                   shadow_memory_size_calculator(obs_snap), {}, /*shadow_only=*/true);
+        const plan::QuoteRequest load_req = make_shadow_quote_request(obs_snap, obs_snap.seq_layout->strata_from);
+        std::string load_q_err;
+        const auto load_q = load_tbl.memory_needed(load_req, &load_q_err);
+        check(load_q.has_value() && !load_q->candidates.empty(),
+              "engine load-shadow L2 stay quotes (" + load_q_err + ")");
+        if (load_q) {
+          const plan::BakedState baked_lite =
+              make_load_shadow_baked_state(obs_snap, load_req, *load_q, obs_snap.rows_per_pass);
+          check(baked_lite.start_candidate_id.has_value() && !baked_lite.start_candidate_id->empty() &&
+                    baked_lite.end_candidate_id == baked_lite.start_candidate_id,
+                "make_load_shadow_baked_state binds exact start_candidate_id and end_candidate_id");
+          std::string enum_err;
+          const auto unit_cands = plan::CandidateSource::enumerate(baked_lite, load_tbl, &enum_err);
+          check(!unit_cands.empty() && unit_cands[0].outward_quote.valid() && unit_cands[0].return_quote.valid(),
+                "engine load-shadow CandidateSource::enumerate yields bound unit candidates (" + enum_err + ")");
+        }
+      }
     }
     {
 #if defined(_WIN32)

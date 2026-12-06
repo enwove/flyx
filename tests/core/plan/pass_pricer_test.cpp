@@ -258,6 +258,142 @@ void hot_resident_and_l2_overlay() {
         "Blocking #4: scheduling complete pass list amortizes weight upload under layer_by_layer");
 }
 
+void streaming_matches_full_dag_across_pass_counts() {
+  // Exact 2-layer multi-pass equivalence probe across 16, 17, 32, and 64 passes
+  // for BOTH pass_by_pass and layer_by_layer (including cross-pass KV write-back,
+  // weight streaming with buffer_count = 1 and 2, and explicit shared_ram_bytes_per_ms).
+  // Streaming MUST match the full unwindowed DAG makespan within 1e-9 (zero
+  // model discontinuity at pass 16 vs pass 17!).
+  interfaces::LayerDims ld = dims();
+
+  auto run_probe = [&](bool with_shared_ram, int buf_count, interfaces::PrefillOrder order, int n_passes) {
+    plan::BakedState b;
+    b.residency = {plan::LayerResidency{false, 0, 0}, plan::LayerResidency{false, 0, 0}};
+    b.layer_static = {plan::LayerStatic{0, 0, 1024.0, 0, /*write_kv_to_host=*/true, false, false, 4e6},
+                      plan::LayerStatic{0, 0, 1024.0, 0, /*write_kv_to_host=*/true, false, false, 4e6}};
+    b.cpu_threads = 1;
+
+    plan::SpeedTable sp;
+    sp.version = 1;
+    std::string diag;
+    for (int ctx = 0; ctx <= n_passes * 4; ++ctx) {
+      plan::MeasurementSeries s;
+      s.varies = plan::MeasurementSeries::Varies::rows;
+      s.precision = FLYX_DT_BF16;
+      s.device = interfaces::WorkStage::Device::gpu;
+      s.kernel = "k_stream_gpu";
+      s.dims = ld;
+      s.cpu_threads = 1;
+      s.fixed_context_pos = ctx;
+      for (int r : {1, 4}) {
+        s.points.push_back(plan::MeasurementSeries::Point{r, ctx, ctx, double(r) * 100.0, 1.0, 1.0, 4, 0});
+      }
+      check(plan::insert_measurement_series(sp, s, &diag), "stream probe gpu series inserts");
+    }
+    {
+      plan::MeasurementSeries h2d;
+      h2d.varies = plan::MeasurementSeries::Varies::bytes;
+      h2d.device = interfaces::WorkStage::Device::pcie_h2d;
+      h2d.host_memory_class = plan::HostMemoryClass::pinned;
+      h2d.points.push_back(plan::MeasurementSeries::Point{0, 0, 0, 4e6, 1.0, 1.0, 4, 4e6});  // 1.0 ms upload
+      check(plan::insert_measurement_series(sp, h2d, &diag), "stream probe h2d series inserts");
+    }
+    {
+      plan::MeasurementSeries d2h;
+      d2h.varies = plan::MeasurementSeries::Varies::bytes;
+      d2h.device = interfaces::WorkStage::Device::pcie_d2h;
+      d2h.host_memory_class = plan::HostMemoryClass::pinned;
+      d2h.points.push_back(plan::MeasurementSeries::Point{0, 0, 0, 1024.0, 1.0, 1.0, 4, 1024.0});  // 1.0 ms kv wb
+      check(plan::insert_measurement_series(sp, d2h, &diag), "stream probe d2h series inserts");
+    }
+    if (with_shared_ram) {
+      sp.shared_ram_bytes_per_ms = {1e9, plan::TimeCountedBy::measurement, 4, "ram", false};
+    }
+    sp.copy_start_ms = {0.0, plan::TimeCountedBy::measurement, 4, "copy", false};
+    sp.sync_ms = {0.0, plan::TimeCountedBy::measurement, 4, "sync", false};
+
+    auto layer_fn = [ld](int layer, const interfaces::LayerWorkInput& in) -> std::optional<interfaces::LayerWork> {
+      interfaces::LayerWork lw;
+      lw.layer_index = layer;
+      lw.rows = in.shape.rows;
+      lw.context_pos = in.shape.context_pos;
+
+      interfaces::WorkStage up;
+      up.stage_id = "upload";
+      up.device = interfaces::WorkStage::Device::pcie_h2d;
+      up.precision = FLYX_DT_BF16;
+      up.bytes = in.placement.weight_upload_bytes.value_or(0.0);
+      up.pinned_host = true;
+      up.waits_for_weight_buffer = true;
+      up.is_weight_upload_group = true;
+      up.dims = ld;
+      lw.stages.push_back(up);
+
+      interfaces::WorkStage g;
+      g.stage_id = "gpu";
+      g.device = interfaces::WorkStage::Device::gpu;
+      g.precision = FLYX_DT_BF16;
+      g.kernel = "k_stream_gpu";
+      g.flops = double(in.shape.rows) * 100.0;
+      g.waits_for_prev_layer_gpu = true;
+      g.reads_prior_pass_kv = true;
+      g.releases_weight_buffer = true;
+      g.depends_on.push_back(0);
+      g.dims = ld;
+      lw.stages.push_back(g);
+
+      interfaces::WorkStage wb;
+      wb.stage_id = "kv_wb";
+      wb.device = interfaces::WorkStage::Device::pcie_d2h;
+      wb.precision = FLYX_DT_BF16;
+      wb.bytes = 1024.0;
+      wb.pinned_host = true;
+      wb.writes_kv_for_next_pass = true;
+      wb.depends_on.push_back(1);
+      wb.dims = ld;
+      lw.stages.push_back(wb);
+      return lw;
+    };
+
+    plan::OffloadPlan p = plan(0, 1);
+    p.order = order;
+    std::vector<plan::PassShape> passes;
+    passes.reserve(size_t(n_passes));
+    for (int i = 0; i < n_passes; ++i) passes.push_back(plan::PassShape{i, 1});
+
+    plan::PassPricer pricer(b, sp, plan::BatchKind::single, layer_fn, buf_count);
+    const plan::PricedTime streamed = pricer.passes_time(p, passes);
+
+    // Build full unwindowed DAG directly and price via price_chunks for ground truth.
+    std::vector<std::vector<interfaces::LayerWork>> all_work;
+    check(pricer.build_passes_work(p, passes, nullptr, all_work), "full DAG passes work builds");
+    std::vector<plan::ChunkView> chunks;
+    chunks.reserve(passes.size());
+    for (size_t pi = 0; pi < passes.size(); ++pi) {
+      chunks.push_back(plan::ChunkView{passes[pi].context_pos, passes[pi].context_pos + passes[pi].rows,
+                                       passes[pi].rows, &all_work[pi], int(pi)});
+    }
+    const auto idx = plan::build_measurement_series_index(sp);
+    plan::TimeSource ts(sp, plan::BatchKind::single);
+    const plan::PhasePrice full_dag =
+        plan::price_chunks(chunks, p, buf_count, sp, idx, nullptr, plan::WorkPhase::prefill, "u", "u", 1, nullptr, &ts);
+    check(streamed.ok && full_dag.ok && std::fabs(streamed.ms - full_dag.ms) <= 1e-9,
+          "streaming matches full unwindowed DAG exactly (passes=" + std::to_string(n_passes) + ", order=" +
+              (order == interfaces::PrefillOrder::layer_by_layer ? "lbl" : "pbp") + ", bufs=" +
+              std::to_string(buf_count) + ", ram=" + (with_shared_ram ? "shared_bw" : "serial") + ", streamed=" +
+              std::to_string(streamed.ms) + ", full=" + std::to_string(full_dag.ms) + ")");
+  };
+
+  for (int n_passes : {16, 17, 32, 64}) {
+    for (auto order : {interfaces::PrefillOrder::pass_by_pass, interfaces::PrefillOrder::layer_by_layer}) {
+      for (int bufs : {1, 2}) {
+        run_probe(/*with_shared_ram=*/false, bufs, order, n_passes);
+        run_probe(/*with_shared_ram=*/true, bufs, order, n_passes);
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -265,5 +401,6 @@ int main() {
   expert_bound_flows_into_price();
   buffer_and_order();
   hot_resident_and_l2_overlay();
+  streaming_matches_full_dag_across_pass_counts();
   return flyx::test::finish("pass_pricer_test");
 }

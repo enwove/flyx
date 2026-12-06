@@ -58,12 +58,16 @@ const char* no_plan_reason_name(NoPlanReason reason) noexcept;
 
 // Lookup result returned by pick_offload_plan. plan == nullptr iff
 // no_plan != NoPlanReason::none. When built from L2 QuotedCandidates, BOTH
-// live edge quotes (outward_quote and return_quote) are exposed directly for L4.
+// live edge quotes (outward_quote and return_quote) plus the return
+// QuoteRequest / return plan / return fence are exposed directly for L4.
 struct PickedPlan {
   const OffloadPlan* plan = nullptr;
   NoPlanReason no_plan = NoPlanReason::none;
   const QuoteRef* outward_quote = nullptr;
   const QuoteRef* return_quote = nullptr;
+  const QuoteRequest* return_quote_request = nullptr;
+  const OffloadPlan* return_plan = nullptr;
+  uint64_t return_fence_bytes = 0;
   bool operator==(const PickedPlan&) const = default;
 };
 

@@ -1396,6 +1396,99 @@ void non_monotone_context_series_splits_cell() {
   check(pick1.plan && *pick1.plan == pB,
         "non-monotone counterexample picks B at c=1 (2 ms vs 100 ms; B never eliminated across [0..2])");
   check(pick2.plan && *pick2.plan == pA, "non-monotone counterexample picks A at c=2 (1 ms vs 2 ms)");
+
+  // Jump discontinuity probe (rule-b discard at w=1+):
+  //   c=0: (work=1, ms=1), (work=3, ms=10) -> at r=2 (work=1.5), c=0 jumps to 10 ms!
+  //   c=1: (work=1, ms=4), (work=3, ms=10) -> at r=2 (work=1.5), c=1 prices at 6 ms!
+  //   Competitor B: 8 ms everywhere.
+  // Because series_dominates catches the right-limit jump at w=1+ (4 < 10),
+  // PlanTable breaks [0, 1] and NEVER eliminates B: picks B at (r=2, c=0) and A at (r=2, c=1)!
+  {
+    plan::SpeedTable sj;
+    sj.version = 1;
+    std::string jdiag;
+    plan::MeasurementSeries ja0;
+    ja0.varies = plan::MeasurementSeries::Varies::rows;
+    ja0.precision = FLYX_DT_BF16;
+    ja0.device = interfaces::WorkStage::Device::gpu;
+    ja0.kernel = "kJumpA";
+    ja0.dims = dims();
+    ja0.cpu_threads = 1;
+    ja0.fixed_context_pos = 0;
+    ja0.points.push_back(plan::MeasurementSeries::Point{1, 0, 0, 1.0, 1.0, 1.0, 4, 0});
+    ja0.points.push_back(plan::MeasurementSeries::Point{3, 0, 0, 3.0, 10.0, 10.0, 4, 0});
+    check(plan::insert_measurement_series(sj, ja0, &jdiag), "jump A c=0 inserts");
+
+    for (int ctx : {1, 2, 3}) {
+      plan::MeasurementSeries ja1 = ja0;
+      ja1.fixed_context_pos = ctx;
+      ja1.points.clear();
+      ja1.points.push_back(plan::MeasurementSeries::Point{1, ctx, ctx, 1.0, 4.0, 4.0, 4, 0});
+      ja1.points.push_back(plan::MeasurementSeries::Point{3, ctx, ctx, 3.0, 10.0, 10.0, 4, 0});
+      check(plan::insert_measurement_series(sj, ja1, &jdiag), "jump A c>=1 inserts");
+    }
+
+    for (int ctx : {0, 1, 2, 3}) {
+      plan::MeasurementSeries jb;
+      jb.varies = plan::MeasurementSeries::Varies::rows;
+      jb.precision = FLYX_DT_BF16;
+      jb.device = interfaces::WorkStage::Device::gpu;
+      jb.kernel = "kJumpB";
+      jb.dims = dims();
+      jb.cpu_threads = 1;
+      jb.fixed_context_pos = ctx;
+      jb.points.push_back(plan::MeasurementSeries::Point{1, ctx, ctx, 1.0, 8.0, 8.0, 4, 0});
+      jb.points.push_back(plan::MeasurementSeries::Point{3, ctx, ctx, 3.0, 8.0, 8.0, 4, 0});
+      check(plan::insert_measurement_series(sj, jb, &jdiag), "jump B series inserts");
+    }
+    sj.graph_capture_ms = {0.5, plan::TimeCountedBy::measurement, 4, "gc", false};
+
+    plan::BakedState bj;
+    bj.residency = {plan::LayerResidency{true, 0, 0}};
+    bj.layer_static = {plan::LayerStatic{0, 0, 0.0}};
+    bj.cpu_threads = 1;
+    plan::OffloadPlan jpA = plan(0, 3);
+    jpA.cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
+    plan::OffloadPlan jpB = plan(0, 3);
+    jpB.cold_path = interfaces::ColdExpertPath::cpu;
+    bj.cached_graph_plans = {jpA, jpB};
+
+    auto jump_layer_fn = [](int, const interfaces::LayerWorkInput& in) -> std::optional<interfaces::LayerWork> {
+      interfaces::LayerWork w;
+      w.rows = in.shape.rows;
+      w.context_pos = in.shape.context_pos;
+      interfaces::WorkStage g;
+      g.stage_id = "g";
+      g.device = interfaces::WorkStage::Device::gpu;
+      g.precision = FLYX_DT_BF16;
+      g.kernel = (in.placement.cold_path == interfaces::ColdExpertPath::gpu_reads_ram) ? "kJumpA" : "kJumpB";
+      // Map rows 1 -> 1.0, 2 -> 1.5 (inside the jump!), 3 -> 3.0.
+      g.flops = (in.shape.rows == 1) ? 1.0 : (in.shape.rows == 2 ? 1.5 : 3.0);
+      g.dims = dims();
+      w.stages.push_back(g);
+      return w;
+    };
+    plan::TimeSource jts(sj, plan::BatchKind::single);
+    plan::PassPricer jpricer(bj, sj, plan::BatchKind::single, jump_layer_fn, 1);
+    plan::MoveCost jmoves(jts);
+    plan::PlanDomain jdom;
+    jdom.kind = plan::BatchKind::single;
+    jdom.rows_max = 3;
+    jdom.ctx_max = 4;  // covers c in {0, 1} for rows 1..3 (r+c <= 4)
+    std::string jerr;
+    auto jtbl = plan::PlanTable::build(jdom, {jpA, jpB}, jpricer, jmoves, plan::choose, &jerr, "jump-probe");
+    check(jtbl.has_value() && jtbl->valid, "jump-discontinuity counterexample table builds (" + jerr + ")");
+    if (jtbl) {
+      plan::PickScratch jsc;
+      jtbl->init_scratch(jsc);
+      const auto p20 = plan::pick_offload_plan(*jtbl, plan::make_single_key(2, 0), jsc);
+      const auto p21 = plan::pick_offload_plan(*jtbl, plan::make_single_key(2, 1), jsc);
+      check(p20.plan && *p20.plan == jpB,
+            "jump discontinuity at c=0, w=1.5 (A=10 ms vs B=8 ms): competitor B is NOT eliminated");
+      check(p21.plan && *p21.plan == jpA,
+            "smooth c=1, w=1.5 (A=6 ms vs B=8 ms): picks A");
+    }
+  }
 }
 
 void large_32k_40layer_256expert_bounded_scratch() {

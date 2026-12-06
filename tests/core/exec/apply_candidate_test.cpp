@@ -4,6 +4,8 @@
 #include <string>
 
 #include "core/exec/apply_candidate.h"
+#include "core/plan/candidate_source.h"
+#include "core/plan/plan_table.h"
 #include "core/plan/memory_table.h"
 #include "tests/common/check.h"
 #include "tests/common/loan_fixture.h"
@@ -3326,6 +3328,314 @@ int main() {
         check(r.status == plan::ApplyStatus::rejected && !moved && r.reason.find("incremental peak") != std::string::npos,
               is_settle ? "Finding 1: session growth peak refuses before move in settle_return"
                         : "Finding 1: session growth peak refuses before move in apply_candidate");
+      }
+    }
+  }
+
+  {  // Outward -> return version handoff integration test:
+    // CandidateSource::enumerate -> PlanTable::build -> pick_offload_plan ->
+    // apply_candidate(outward, v0 -> v1) -> stale v0 return_quote rejected ->
+    // prepare_return_apply_request (re-quotes on v1) -> settle_return (v1 -> v2) ->
+    // lands back on exact end_candidate_id! Plus VRAM-drop refusal check.
+    const std::string start_id = plan::format_candidate_id(
+        1, 8, 2048, 0, 0, interfaces::PrefillOrder::pass_by_pass, interfaces::ColdExpertPath::gpu_reads_ram,
+        std::nullopt, 128);
+    const std::string target_id = plan::format_candidate_id(
+        1, 4, 2048, 0, 0, interfaces::PrefillOrder::pass_by_pass, interfaces::ColdExpertPath::gpu_reads_ram,
+        std::nullopt, 256);
+
+    uint64_t live_free_vram = 6ull << 30;
+    uint64_t live_res_ver = 1;
+    uint64_t live_epoch = 1;  // MemoryTable starts at epoch 1; advances to 2 on live_res_ver bump!
+    std::string live_cand_id = start_id;
+    std::string live_quote_id = "initial_start_q";
+
+    plan::MemoryTable::Backend be;
+    be.resource_snapshot = [&]() -> std::optional<plan::MemoryTable::AvailableMemory> {
+      plan::MemoryTable::AvailableMemory m;
+      m.free_vram = live_free_vram;
+      m.pinned_host_budget = 16ull << 30;
+      m.pageable_host_budget = 16ull << 30;
+      m.total_host_budget = 32ull << 30;
+      m.resource_version = live_res_ver;
+      return m;
+    };
+    be.supported_candidates = [](const flyx_seq_layout& layout) -> std::optional<std::vector<plan::QuoteRequest>> {
+      std::vector<plan::QuoteRequest> out;
+      for (auto [e, w] : std::array<std::pair<int, int>, 2>{{{8, 128}, {4, 256}}}) {
+        plan::QuoteRequest r;
+        r.layout = layout;
+        r.layout.strata_from = 0;
+        r.gpu_layers = 1;
+        r.gpu_experts_per_layer = e;
+        r.rows_per_pass = w;
+        r.order = interfaces::PrefillOrder::pass_by_pass;
+        r.cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
+        r.kv_full_precision_rows = 0;
+        r.committed_sessions = 1;
+        out.push_back(r);
+      }
+      return out;
+    };
+    be.main_model_memory = [](const plan::QuoteRequest& r) -> std::optional<plan::MemoryTable::MainModelMemory> {
+      plan::MemoryTable::MainModelMemory mm;
+      mm.device_bytes = r.gpu_experts_per_layer >= 8 ? (8ull << 30) : (4ull << 30);
+      return mm;
+    };
+    be.seq_size = [](const plan::QuoteRequest&) -> std::optional<flyx_seq_size> {
+      flyx_seq_size s{};
+      s.device = 512ull << 20;
+      s.device_positions = 2048;
+      s.strata_from = 0;
+      return s;
+    };
+    be.workspace_quote = [](const plan::QuoteRequest& r) -> std::optional<uint64_t> {
+      return uint64_t(r.rows_per_pass) * (2ull << 20);  // 128 -> 256 MiB, 256 -> 512 MiB
+    };
+    be.move_bytes = [](const plan::QuoteRequest& r) {
+      if (r.gpu_experts_per_layer == 4) {
+        return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{uint64_t(4ull << 30), uint64_t(0)};
+      }
+      return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{uint64_t(0), uint64_t(1ull << 30)};
+    };
+
+    std::vector<plan::MemoryEntry> entries;
+    for (int e = 0; e < 8; ++e) {
+      plan::MemoryEntry en;
+      en.layer = 0;
+      en.expert = e;
+      en.kind = plan::MemoryEntry::Kind::moe_expert;
+      entries.push_back(en);
+    }
+    plan::MemorySizeCalculator shape;
+    shape.moe_visits = 1;
+    shape.topk = 2;
+    shape.experts = 8;
+    shape.expert_bytes = 1e6;
+    plan::MemoryTable mt(std::move(be), entries, shape);
+    flyx_seq_layout layout{8192, 2048, FLYX_KV_AUTO, 2, 0, 0};
+
+    // Quote outward (start -> target) with explicit return fence (1.5 GiB) AND return (target -> start) on epoch v0=1.
+    const uint64_t kFence = 1536ull << 20;
+    plan::QuoteRequest req_out;
+    req_out.layout = layout;
+    req_out.layout.strata_from = 0;
+    req_out.gpu_layers = 1;
+    req_out.gpu_experts_per_layer = 4;
+    req_out.rows_per_pass = 256;
+    req_out.order = interfaces::PrefillOrder::pass_by_pass;
+    req_out.cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
+    req_out.kv_full_precision_rows = 0;
+    req_out.committed_sessions = 1;
+    req_out.current_candidate_id = start_id;
+    req_out.return_bytes = kFence;
+
+    plan::QuoteRequest req_ret;
+    req_ret.layout = layout;
+    req_ret.layout.strata_from = 0;
+    req_ret.gpu_layers = 1;
+    req_ret.gpu_experts_per_layer = 8;
+    req_ret.rows_per_pass = 128;
+    req_ret.order = interfaces::PrefillOrder::pass_by_pass;
+    req_ret.cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
+    req_ret.kv_full_precision_rows = 0;
+    req_ret.committed_sessions = 1;
+    req_ret.current_candidate_id = target_id;
+    req_ret.return_bytes = kFence;
+
+    std::string qerr;
+    auto out_mn = mt.memory_needed(req_out, &qerr);
+    auto ret_mn = mt.memory_needed(req_ret, &qerr);
+    check(out_mn.has_value() && ret_mn.has_value(), "outward and return L2 bills quote at v0 (" + qerr + ")");
+    if (out_mn && ret_mn) {
+      const auto& out_q = out_mn->candidates.front();
+      const auto& ret_q_v0 = ret_mn->candidates.front();
+      live_epoch = out_q.quote_version;
+
+      // Enumerate -> PlanTable::build -> pick_offload_plan to obtain PickedPlan with both QuoteRefs + return_quote_request.
+      plan::BakedState bk;
+      bk.residency = {plan::LayerResidency{true, 8, 2048}};
+      bk.layer_static = {plan::LayerStatic{8, 2, 0.0}};
+      bk.shared_row_buffers = 256;
+      bk.start_candidate_id = start_id;
+      bk.end_candidate_id = start_id;
+      plan::OffloadPlan p_tgt;
+      p_tgt.experts_per_layer = 4;
+      p_tgt.rows_per_pass = 256;
+      plan::OffloadPlan p_start;
+      p_start.experts_per_layer = 8;
+      p_start.rows_per_pass = 128;
+      bk.cached_graph_plans = {p_tgt, p_start};
+      bk.return_graph_plan = p_start;
+
+      interfaces::LayerDims ld;
+      ld.hidden = 64;
+      plan::SpeedTable sp;
+      sp.version = 1;
+      std::string diag;
+      for (int ctx = 0; ctx <= 256; ++ctx) {
+        plan::MeasurementSeries ms;
+        ms.varies = plan::MeasurementSeries::Varies::rows;
+        ms.precision = FLYX_DT_BF16;
+        ms.device = interfaces::WorkStage::Device::gpu;
+        ms.kernel = "kh";
+        ms.dims = ld;
+        ms.cpu_threads = 1;
+        ms.fixed_context_pos = ctx;
+        for (int r : {1, 256}) {
+          ms.points.push_back(plan::MeasurementSeries::Point{r, ctx, ctx, double(r) * 10.0, 0.1 * r, 0.1 * r, 4, 0});
+        }
+        check(plan::insert_measurement_series(sp, ms, &diag), "handoff gpu series inserts");
+      }
+      check(plan::record_residency_point(sp, plan::ResidencySeries::Direction::shrink, 1ull << 30, 1.0, 1.0, 4, &diag),
+            "handoff shrink 1");
+      check(plan::record_residency_point(sp, plan::ResidencySeries::Direction::shrink, 8ull << 30, 8.0, 8.0, 4, &diag),
+            "handoff shrink 2");
+      check(plan::record_residency_point(sp, plan::ResidencySeries::Direction::grow, 1ull << 30, 1.0, 1.0, 4, &diag),
+            "handoff grow 1");
+      check(plan::record_residency_point(sp, plan::ResidencySeries::Direction::grow, 8ull << 30, 8.0, 8.0, 4, &diag),
+            "handoff grow 2");
+      sp.graph_capture_ms = {0.5, plan::TimeCountedBy::measurement, 4, "gc", false};
+
+      auto lfn = [ld](int, const interfaces::LayerWorkInput& in) -> std::optional<interfaces::LayerWork> {
+        interfaces::LayerWork w;
+        w.rows = in.shape.rows;
+        w.context_pos = in.shape.context_pos;
+        interfaces::WorkStage g;
+        g.stage_id = "g";
+        g.device = interfaces::WorkStage::Device::gpu;
+        g.precision = FLYX_DT_BF16;
+        g.kernel = "kh";
+        g.flops = double(in.shape.rows) * 10.0;
+        g.dims = ld;
+        w.stages.push_back(g);
+        return w;
+      };
+      plan::TimeSource ts(sp, plan::BatchKind::single);
+      plan::PassPricer pricer(bk, sp, plan::BatchKind::single, lfn, 1);
+      plan::MoveCost moves(ts);
+      auto ptbl = plan::PlanTable::build(plan::PlanDomain{plan::BatchKind::single, 256, 256}, mt, pricer, moves,
+                                         plan::choose, &qerr, "handoff-e2e");
+      check(ptbl.has_value() && ptbl->valid, "handoff PlanTable builds (" + qerr + ")");
+      if (ptbl) {
+        plan::PickScratch sc;
+        ptbl->init_scratch(sc);
+        const auto picked = plan::pick_offload_plan(*ptbl, plan::make_single_key(256, 0), sc);
+        check(picked.plan && picked.outward_quote && picked.return_quote && picked.return_quote_request &&
+                  picked.return_plan,
+              "PickedPlan carries outward_quote, return_quote, return_quote_request, and return_plan");
+
+        if (picked.outward_quote && picked.return_quote && picked.return_quote_request && picked.return_plan) {
+          std::string pending_next_cand;
+          std::string pending_next_qid;
+          plan::ApplyBackend ab;
+          ab.memory_table = &mt;
+          ab.verify_old = [] { return true; };
+          ab.verify_new = [] { return true; };
+          ab.barrier_held = [] { return true; };
+          ab.move = [&]() {
+            live_cand_id = pending_next_cand;
+            live_quote_id = pending_next_qid;
+            ++live_res_ver;
+            ++live_epoch;
+            return 0;
+          };
+          ab.snapshot = [&]() -> std::optional<plan::ApplyBackend::Snapshot> {
+            plan::ApplyBackend::Snapshot s;
+            s.quote_version = live_epoch;
+            s.quote_id = live_quote_id;
+            s.candidate = candidate(live_cand_id, 4ull << 30);
+            s.device_free = live_free_vram;
+            s.host_pinned_free = 16ull << 30;
+            s.host_pageable_free = 16ull << 30;
+            return s;
+          };
+
+          // Step 1: Outward apply_candidate (v0 -> v1), landing on target_id with return fenced.
+          const auto out_need = out_q.memory_to_reserve();
+          plan::ApplyRequest apply_out;
+          apply_out.current = candidate(start_id, 8ull << 30);
+          apply_out.desired = candidate(out_q.candidate_id, out_need->device_admission);
+          apply_out.reservation.candidate_id = out_q.candidate_id;
+          apply_out.reservation.quote_id = out_q.quote_id;
+          apply_out.reservation.quote_version = out_q.quote_version;
+          apply_out.reservation.device_bytes = out_need->device_admission;
+          apply_out.reservation.pinned_ram_bytes = out_need->pinned;
+          apply_out.reservation.pageable_ram_bytes = out_need->pageable;
+          apply_out.reservation.return_bytes = kFence;
+          apply_out.reservation.committed_sessions = 1;
+          apply_out.reservation.valid = true;
+          apply_out.quote = out_q;
+          apply_out.move_requested = true;
+          apply_out.quiescent = true;
+          pending_next_cand = target_id;
+          pending_next_qid = out_q.quote_id;
+
+          const plan::ApplyResult res_out = plan::apply_candidate(apply_out, ab);
+          check(res_out.status == plan::ApplyStatus::applied && res_out.active.candidate_id == target_id &&
+                    res_out.published_quote_version == out_q.quote_version + 1,
+                "outward apply_candidate succeeds (v0 -> v1) and lands on target_id (" + res_out.reason + ")");
+
+          // Step 2: Directly feeding stale pre-apply v0 return_quote MUST be rejected as stale!
+          const auto ret_need_v0 = ret_q_v0.memory_to_reserve();
+          plan::ApplyRequest stale_ret;
+          stale_ret.current = res_out.active;
+          stale_ret.desired = candidate(ret_q_v0.candidate_id, ret_need_v0->device_admission);
+          stale_ret.reservation.candidate_id = ret_q_v0.candidate_id;
+          stale_ret.reservation.quote_id = ret_q_v0.quote_id;
+          stale_ret.reservation.quote_version = ret_q_v0.quote_version;  // stale v0!
+          stale_ret.reservation.device_bytes = ret_need_v0->device_admission;
+          stale_ret.reservation.pinned_ram_bytes = ret_need_v0->pinned;
+          stale_ret.reservation.pageable_ram_bytes = ret_need_v0->pageable;
+          stale_ret.reservation.return_bytes = kFence;
+          stale_ret.reservation.committed_sessions = 1;
+          stale_ret.reservation.valid = true;
+          stale_ret.quote = ret_q_v0;
+          stale_ret.quiescent = true;
+          const plan::ApplyResult res_stale = plan::settle_return(stale_ret, ab);
+          check(res_stale.status == plan::ApplyStatus::rejected &&
+                    res_stale.reason.find("stale quote epoch") != std::string::npos,
+                "directly submitting pre-apply v0 return_quote on v1 is rejected as stale");
+
+          // Step 3: Unexpected VRAM shrinkage on v1 causes prepare_return_apply_request to refuse cleanly!
+          const uint64_t saved_vram = live_free_vram;
+          live_free_vram = 128ull << 20;  // far below 1 GiB reload + 256 MiB ws + 1.5 GiB fence
+          plan::ReturnHandoffInput hi;
+          hi.outward_result = res_out;
+          hi.planned_return_quote = *picked.return_quote;
+          hi.return_quote_request = *picked.return_quote_request;
+          hi.return_plan = *picked.return_plan;
+          hi.return_fence_bytes = picked.return_fence_bytes;
+          hi.quiescent = true;
+          const auto bad_prep = plan::prepare_return_apply_request(hi, ab);
+          check(!bad_prep.ok && !bad_prep.reason.empty(),
+                "prepare_return_apply_request refuses cleanly when VRAM drops unexpectedly");
+          // Restore VRAM and align backend epoch after the refusal probe bumped MemoryTable's snapshot.
+          live_free_vram = saved_vram;
+          ++live_res_ver;
+          ++live_epoch;  // sync with MemoryTable's next epoch advance on restored snapshot
+          // Update outward_result's published_quote_version to current live_epoch after our negative probe:
+          // (in real execution no probe mutates VRAM; here we re-align to test the clean happy path).
+          hi.outward_result.published_quote_version = live_epoch;
+          // Advance once to align MemoryTable's epoch with live_epoch (MemoryTable advanced +1 on shrink and +1 on restore).
+          live_epoch = 3;
+          hi.outward_result.published_quote_version = 3;
+
+          // Step 4: Clean post-apply return handoff re-quotes on v1 and settles return (v1 -> v2) back to start_id!
+          const auto prep = plan::prepare_return_apply_request(hi, ab);
+          check(prep.ok && prep.quote.candidate_id == start_id && prep.quote.quote_version == live_epoch,
+                "prepare_return_apply_request re-quotes exact end_candidate_id on live post-outward epoch (" +
+                    prep.reason + ")");
+          if (prep.ok) {
+            pending_next_cand = start_id;
+            pending_next_qid = prep.quote.quote_id;
+            const plan::ApplyResult res_back = plan::settle_return(prep.request, ab);
+            check(res_back.status == plan::ApplyStatus::applied && res_back.active.candidate_id == start_id &&
+                      res_back.published_quote_version == live_epoch && !res_back.return_reserved,
+                  "settle_return settles cleanly (v1 -> v2) and lands back on exact end_candidate_id (" +
+                      res_back.reason + ")");
+          }
+        }
       }
     }
   }

@@ -105,6 +105,11 @@ struct ScheduleScratch {
   std::vector<std::tuple<int, int, int>> held;
   std::vector<int> node_block;
   std::vector<WholeMatch> blocks;
+  // Persistent O(n_layers) cross-pass state for exact streaming scheduling.
+  std::vector<double> item_min_start;
+  std::vector<double> prev_pass_kv_end;
+  std::vector<double> upload_stage_end;
+  size_t upload_stage_stride = 0;
 
   void reserve(size_t max_items, size_t max_edges, size_t max_slots) {
     items.reserve(max_items);
@@ -126,6 +131,9 @@ struct ScheduleScratch {
     layer_chunk_gpu.reserve(max_items);
     held.reserve(max_items);
     node_block.reserve(max_items);
+    item_min_start.reserve(max_items);
+    prev_pass_kv_end.reserve(max_items);
+    upload_stage_end.reserve(max_items);
   }
 
   size_t allocated_bytes() const {
@@ -151,9 +159,50 @@ struct ScheduleScratch {
     bytes += node_block.capacity() * sizeof(int);
     bytes += blocks.capacity() * sizeof(WholeMatch);
     for (const auto& b : blocks) bytes += b.nodes.capacity() * sizeof(int);
+    bytes += item_min_start.capacity() * sizeof(double);
+    bytes += prev_pass_kv_end.capacity() * sizeof(double);
+    bytes += upload_stage_end.capacity() * sizeof(double);
     return bytes;
   }
 };
+
+// Persistent cross-pass scheduler timeline for exact O(n_layers) streaming
+// scheduling (identical makespan to full-DAG price_chunks for both pass_by_pass
+// and layer_by_layer orders when measured_block_ms is empty).
+struct StreamingSchedule {
+  double t_gpu = 0, t_h2d = 0, t_d2h = 0, t_disk = 0, t_host = 0, t_cpu = 0, t_ram = 0;
+  double makespan = 0;
+  bool vertical = false;
+  bool ram_shared = true;
+  double ram_bandwidth = 0;
+  int total_rows = 0;
+  int phase_ctx = 0;
+  int cpu_threads = 1;
+  int n_layers = 0;
+  bool has_estimates = false;
+  bool all_proven = true;
+  bool failed = false;
+  std::string fail_reason;
+  std::vector<StageTimeBound> stage_time_bounds;
+};
+
+void streaming_schedule_begin(StreamingSchedule& state, ScheduleScratch& scratch,
+                              const OffloadPlan& placement, const std::optional<int>& buffer_count,
+                              const SpeedTable& speed, int n_layers, int total_rows, int phase_ctx,
+                              int cpu_threads);
+
+bool streaming_schedule_step(StreamingSchedule& state, ScheduleScratch& scratch,
+                             const ChunkView& chunk, bool is_first_chunk, bool is_last_chunk,
+                             const OffloadPlan& placement, const std::optional<int>& buffer_count,
+                             const SpeedTable& speed,
+                             const std::vector<LogicalMeasurementSeries>& series_index,
+                             const DiagnosticPeakRates* peaks, WorkPhase phase,
+                             const std::string& candidate_id, const std::string& scope,
+                             std::vector<MeasuredTimeDiff>* measured_time_diffs,
+                             const TimeSource* time_source, bool collect_bounds,
+                             const std::string* precomputed_pkey);
+
+PhasePrice streaming_schedule_finish(StreamingSchedule& state);
 
 bool validate_stages(const std::vector<interfaces::WorkStage>& stages, std::string* why);
 

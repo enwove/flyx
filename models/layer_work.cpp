@@ -391,21 +391,24 @@ void emit_kv_writeback(WorkContext& ctx, int mixer_done, double kv_row) {
   out.kv_writeback_bytes = kv_new_bytes;
 
   if (in.shape.fused_request_count > 0) {
+    // Strictly per-request fused KV write-back: NEVER broadcast a batch-wide
+    // layer write_kv_to_host flag onto GPU-only requests. Each request uses
+    // its own (context_pos, rows, gpu_kv_positions, mirror_kv_to_host).
     double gpu_wb_rows = 0.0;
     double host_wb_rows = 0.0;
-    if (in.placement.write_kv_to_host) {
-      host_wb_rows = double(r);
-    } else {
-      for (int k = 0; k < in.shape.fused_request_count; ++k) {
-        const auto& req = in.shape.fused_requests[size_t(k)];
-        if (req.rows <= 0 || req.context_pos < 0) continue;
-        const int64_t pk = req.context_pos;
-        const int64_t endk = pk + int64_t(req.rows);
-        const int64_t dev_pos = int64_t(std::max(0, req.gpu_kv_positions));
-        const int64_t split = std::clamp(dev_pos, pk, endk);
-        gpu_wb_rows += double(split - pk);
-        host_wb_rows += double(endk - split);
+    for (int k = 0; k < in.shape.fused_request_count; ++k) {
+      const auto& req = in.shape.fused_requests[size_t(k)];
+      if (req.rows <= 0 || req.context_pos < 0) continue;
+      if (req.mirror_kv_to_host) {
+        host_wb_rows += double(req.rows);
+        continue;
       }
+      const int64_t pk = req.context_pos;
+      const int64_t endk = pk + int64_t(req.rows);
+      const int64_t dev_pos = int64_t(std::max(0, req.gpu_kv_positions));
+      const int64_t split = std::clamp(dev_pos, pk, endk);
+      gpu_wb_rows += double(split - pk);
+      host_wb_rows += double(endk - split);
     }
     const double gpu_wb_bytes = gpu_wb_rows * kv_row;
     const double host_wb_bytes = host_wb_rows * kv_row;

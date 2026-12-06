@@ -515,6 +515,7 @@ class MemoryTable {
   // the last coherent resource snapshot. Backend-free reads over cached facts;
   // no backend calls, no clocks.
   std::vector<MemoryNeeded::CandidateQuote> issued_bills() const;
+  std::optional<QuoteRequest> issued_request(const std::string& quote_id) const;
   std::optional<AvailableMemory> cached_resources() const;
   const std::vector<MemoryEntry>& entries() const { return entries_; }
   bool apply_plan(

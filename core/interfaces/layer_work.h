@@ -161,12 +161,14 @@ struct ExecutionShape {
   flyx_dtype compute_dtype = FLYX_DT_BF16;
   flyx_dtype kv_dtype = FLYX_DT_BF16;
   // Zero-alloc fixed-size per-request launch geometry for fused_decode:
-  // each request carries its own context length, row count, and its session's
-  // per-layer GPU KV device-position boundary.
+  // each request carries its own context length, row count, its session's
+  // per-layer GPU KV device-position boundary, and whether that request's own
+  // session layout mirrors/writes all new KV rows on this layer to host RAM.
   struct FusedRequest {
     int64_t context_pos = 0;
     int rows = 0;
     int gpu_kv_positions = 0;
+    bool mirror_kv_to_host = false;
     bool operator==(const FusedRequest&) const = default;
   };
   std::array<FusedRequest, FLYX_MAX_ROWS> fused_requests{};

@@ -946,6 +946,13 @@ std::vector<MemoryNeeded::CandidateQuote> MemoryTable::issued_bills() const {
   return out;
 }
 
+std::optional<QuoteRequest> MemoryTable::issued_request(const std::string& quote_id) const {
+  sync_issued_quotes_epoch();
+  const auto it = issued_requests_.find(quote_id);
+  if (it == issued_requests_.end()) return std::nullopt;
+  return it->second;
+}
+
 std::optional<MemoryTable::AvailableMemory> MemoryTable::cached_resources() const { return last_snapshot_; }
 
 bool MemoryTable::is_current(const MemoryNeeded& quote) const {  if (!check_for_memory_changes()) return false;

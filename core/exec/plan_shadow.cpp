@@ -980,6 +980,19 @@ plan::QuoteRequest make_shadow_quote_request(const ShadowSnapshot& snap, int kv_
   return req;
 }
 
+plan::BakedState make_load_shadow_baked_state(const ShadowSnapshot& snap, const plan::QuoteRequest& live_req,
+                                              const plan::MemoryNeeded& live_quote, int prefill_chunk) {
+  plan::BakedState b;
+  b.shared_row_buffers = std::max(1, prefill_chunk > 0 ? prefill_chunk : snap.rows_per_pass);
+  if (live_req.current_candidate_id.has_value() && !live_req.current_candidate_id->empty()) {
+    b.start_candidate_id = live_req.current_candidate_id;
+  } else if (!live_quote.candidates.empty() && !live_quote.candidates.front().candidate_id.empty()) {
+    b.start_candidate_id = live_quote.candidates.front().candidate_id;
+  }
+  b.end_candidate_id = b.start_candidate_id;
+  return b;
+}
+
 std::string PlanShadow::layouts_text() const {
   std::string s;
   std::vector<std::string> seen;
@@ -1161,6 +1174,7 @@ plan::BakedState shadow_baked_state(const ShadowSnapshot& snap, const std::vecto
   b.shared_row_buffers = std::max(1, snap.rows_per_pass);
   const int fallback_strata = snap.seq_layout ? snap.seq_layout->strata_from : 0;
   b.start_candidate_id = make_shadow_quote_request(snap, fallback_strata).current_candidate_id;
+  b.end_candidate_id = b.start_candidate_id;
   return b;
 }
 

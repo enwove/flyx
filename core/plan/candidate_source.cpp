@@ -88,12 +88,16 @@ std::vector<QuotedCandidate> CandidateSource::enumerate(const BakedState& baked,
   if (w_max <= 0) return refuse("no evicted or stay width fits: workspace plus reserved state exceed free VRAM");
 
   // Width grid W = {1, 2, 4, ..., w_max} over quoted outward widths, plus any
-  // fitting loaded-stay width so an already-loaded non-power-of-two stay is never lost.
+  // fitting loaded-stay width, PLUS every fitting outward width in
+  // [1, FLYX_MAX_ROWS] so non-power-of-two exact fused_decode launch widths
+  // (e.g. 3, 5, 6, 7, 9..15) are never dropped before fused pricing.
   std::vector<int> widths;
   for (int w = 1; w <= w_max; w *= 2) widths.push_back(w);
   if (widths.empty() || widths.back() != w_max) widths.push_back(w_max);
   for (const auto& b : outward_bills) {
-    if (b.workspace_quoted && is_stay_bill(b) && fits(b)) {
+    if (!b.workspace_quoted || !fits(b)) continue;
+    const bool keep_exact_fused_width = (b.rows_per_pass >= 1 && b.rows_per_pass <= FLYX_MAX_ROWS);
+    if (is_stay_bill(b) || keep_exact_fused_width) {
       if (std::find(widths.begin(), widths.end(), b.rows_per_pass) == widths.end()) {
         widths.push_back(b.rows_per_pass);
       }
@@ -153,6 +157,8 @@ std::vector<QuotedCandidate> CandidateSource::enumerate(const BakedState& baked,
       q.quote_id = best->quote_id;
       q.quote_version = best->quote_version;
       q.outward_quote = QuoteRef{best->candidate_id, best->quote_id, best->quote_version};
+      const bool is_pow2 = (w > 0) && ((w & (w - 1)) == 0);
+      q.fused_exact_width_only = (w >= 1 && w <= FLYX_MAX_ROWS && !is_pow2 && w != w_max && !is_stay_bill(*best));
       q.fits = true;
       q.workspace_bytes = best->workspace_bytes;
       q.return_fence_bytes = best->return_bytes.value_or(0);
@@ -205,6 +211,7 @@ std::vector<QuotedCandidate> CandidateSource::enumerate(const BakedState& baked,
           q.return_plan = rp;
         }
       }
+      q.return_quote_request = table.issued_request(q.return_quote.quote_id);
 
       const bool bill_has_host_kv = best->hosted_copies > 0 || best->session.pinned_ram_bytes > 0 ||
                                     best->session.pageable_ram_bytes > 0;
