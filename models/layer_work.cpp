@@ -50,7 +50,8 @@ double elem_bytes(flyx_dtype dtype) {
 
 double resolved_or(double real, double derived) { return real >= 0 ? real : derived; }
 
-std::string_view lookup_stage_kernel(const interfaces::LayerWorkInput& in, const char* id) {
+std::string_view lookup_stage_kernel(const interfaces::LayerWorkInput& in, const char* id,
+                                     const interfaces::LayerDims* dims = nullptr) {
   auto find_key = [&](const char* key) -> std::string_view {
     for (const auto& [stage, kernel] : in.stage_kernels) {
       if (stage == key && !kernel.empty()) return kernel;
@@ -59,19 +60,29 @@ std::string_view lookup_stage_kernel(const interfaces::LayerWorkInput& in, const
   };
   const int r = in.shape.rows;
   if (std::string_view(id) == "attn_gpu") {
+    const int qsa_budget =
+        (dims && dims->qsa_keep > 0 && dims->qsa_group > 0) ? (dims->qsa_keep * dims->qsa_group) : 0;
+    const bool qsa_sparse = qsa_budget > 0 && in.shape.context_pos > qsa_budget;
+    if (qsa_sparse) {
+      const std::string_view qk = find_key(r <= FLYX_MAX_ROWS ? "qsa_attn_gpu_decode" : "qsa_attn_gpu_prefill");
+      if (!qk.empty()) return qk;
+    }
     const std::string_view k = find_key(r <= FLYX_MAX_ROWS ? "attn_gpu_decode" : "attn_gpu_prefill");
     if (!k.empty()) return k;
-  } else if (std::string_view(id) == "moe_gpu") {
+  } else if (std::string_view(id) == "moe_gpu" || std::string_view(id) == "moe_router") {
     const int sw = in.shape.moe_prefill_min_rows > 0 ? std::max(FLYX_MAX_ROWS + 1, in.shape.moe_prefill_min_rows)
                                                      : (FLYX_MAX_ROWS + 1);
-    const std::string_view k = find_key(r < sw ? "moe_gpu_decode" : "moe_gpu_prefill");
+    const char* dec_key = (std::string_view(id) == "moe_gpu") ? "moe_gpu_decode" : "moe_router_decode";
+    const char* pre_key = (std::string_view(id) == "moe_gpu") ? "moe_gpu_prefill" : "moe_router_prefill";
+    const std::string_view k = find_key(r < sw ? dec_key : pre_key);
     if (!k.empty()) return k;
   }
   return find_key(id);
 }
 
 int add_stage(interfaces::LayerWork& out, const interfaces::LayerWorkInput& in, const char* id, WorkStage::Device dev,
-              double bytes, double flops, flyx_dtype prec, std::vector<WorkStage>* stage_pool = nullptr) {
+              double bytes, double flops, flyx_dtype prec, std::vector<WorkStage>* stage_pool = nullptr,
+              const interfaces::LayerDims* dims = nullptr) {
   const int idx = int(out.stages.size());
   if (stage_pool && !stage_pool->empty()) {
     // Match CPU stages with cpu_items-reserved pool entries and keep non-CPU
@@ -95,7 +106,7 @@ int add_stage(interfaces::LayerWork& out, const interfaces::LayerWorkInput& in, 
     stage_pool->pop_back();
     WorkStage& s = out.stages.back();
     s.stage_id.assign(id);
-    const std::string_view k = lookup_stage_kernel(in, id);
+    const std::string_view k = lookup_stage_kernel(in, id, dims);
     s.kernel.assign(k.data(), k.size());
     s.device = dev;
     s.precision = prec;
@@ -119,7 +130,7 @@ int add_stage(interfaces::LayerWork& out, const interfaces::LayerWorkInput& in, 
   s.stage_id = id;
   // Never copy stage_id into kernel: the actual kernel variant comes from the
   // model or backend (stage_kernels); unknown stays empty and cannot match.
-  const std::string_view k = lookup_stage_kernel(in, id);
+  const std::string_view k = lookup_stage_kernel(in, id, dims);
   s.kernel.assign(k.data(), k.size());
   s.device = dev;
   s.precision = prec;
@@ -130,7 +141,7 @@ int add_stage(interfaces::LayerWork& out, const interfaces::LayerWorkInput& in, 
 }
 
 int add_stage(WorkContext& ctx, const char* id, WorkStage::Device dev, double bytes, double flops, flyx_dtype prec) {
-  return add_stage(*ctx.out, *ctx.in, id, dev, bytes, flops, prec, ctx.stage_pool);
+  return add_stage(*ctx.out, *ctx.in, id, dev, bytes, flops, prec, ctx.stage_pool, ctx.dims);
 }
 
 void chain_after(interfaces::LayerWork& out, int stage, int dep) {

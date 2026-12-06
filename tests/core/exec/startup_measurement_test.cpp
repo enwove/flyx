@@ -547,6 +547,141 @@ void test_section_11b_rules() {
     }
     check(found_gr && found_gc, "gdn_round_max_rows splits GDN round vs conv scopes accurately");
   }
+
+  // Items 8a/8b/8c & 9: spread noise filtering, preserved PR1 upper bounds, branch edges, and 2-sample large residency.
+  {
+    // 8a + 8c: Noise within recorded spread is filtered from contradictions, but PR1 interval_b_dropped upper bound holds.
+    plan::SpeedTable st;
+    plan::MeasurementSeries noise_ms;
+    noise_ms.varies = plan::MeasurementSeries::Varies::rows;
+    noise_ms.kernel = "cuda_hc_mix";
+    noise_ms.precision = FLYX_DT_BF16;
+    noise_ms.device = interfaces::WorkStage::Device::gpu;
+    noise_ms.dims.hidden = 1024;
+    noise_ms.points = {
+        {512, 0, 0, 100.0, 0.149, 0.152, 3},
+        {1024, 0, 0, 200.0, 0.307, 0.310, 3},  // +1.0% rate excess, inside scaled spread 2*(0.003)+0.003+0.002
+    };
+    std::string diag;
+    check(plan::insert_measurement_series(st, noise_ms, &diag), "insert noisy series");
+    const auto idx = plan::build_measurement_series_index(st);
+    check(idx.size() == 1 && idx[0].contradictions.empty(),
+          "Item 8a: Rule(b) jitter within recorded [min, max] spread drops from contradictions");
+    check(idx[0].interval_b_dropped.size() == 1 && idx[0].interval_b_dropped[0] == 1,
+          "Item 8c: PR1 interval_b_dropped still set (upper bound never weakened)");
+    const auto b_mid = plan::evaluate_two_rule_series_bound(idx[0], 150.0);
+    check(b_mid.ok && std::abs(b_mid.bound_ms - 0.310) < 1e-6,
+          "Item 8c: dropped Rule(b) interval uses Rule(a) cap t(x) <= hi.max_ms");
+
+    // Genuine out-of-spread contradiction still reports AND preserves PR1 Rule(a) cap.
+    plan::SpeedTable st_bad;
+    plan::MeasurementSeries bad_ms = noise_ms;
+    bad_ms.points = {
+        {16, 0, 0, 100.0, 1.00, 1.02, 3},
+        {32, 0, 0, 200.0, 3.00, 3.10, 3},  // +47% jump well outside spread
+    };
+    check(plan::insert_measurement_series(st_bad, bad_ms, &diag), "insert defective series");
+    const auto bad_idx = plan::build_measurement_series_index(st_bad);
+    check(bad_idx.size() == 1 && bad_idx[0].contradictions.size() == 1,
+          "Item 8a/8c: out-of-spread Rule(b) jump still reported as defect");
+    const auto b_bad = plan::evaluate_two_rule_series_bound(bad_idx[0], 150.0);
+    check(b_bad.ok && std::abs(b_bad.bound_ms - 3.10) < 1e-6,
+          "Item 8c: surviving violation keeps PR1 conservative Rule(a) cap");
+
+    // Item 8b: QSA token_budget (2048) + moe_router split + CPU L3 working-set split & BranchPoints.
+    plan::BakedState b2;
+    b2.cpu_threads = 8;
+    b2.shared_row_buffers = 64;
+    b2.residency.push_back({true, 8, 4096});
+    b2.layer_static.push_back({16, 2, 1024.0});
+    std::vector<plan::OffloadPlan> c2{{8, 64, interfaces::ColdExpertPath::cpu, interfaces::PrefillOrder::pass_by_pass}};
+    auto lw_8b = [](int, const interfaces::LayerWorkInput& in) -> std::optional<interfaces::LayerWork> {
+      interfaces::LayerWork w;
+      w.valid = true;
+      interfaces::LayerDims d;
+      d.hidden = 1024;
+      d.n_heads = 8;
+      d.n_kv = 2;
+      d.head_dim = 64;
+      d.qsa_keep = 32;
+      d.qsa_group = 64;  // token_budget = 2048
+      d.n_experts = 16;
+      d.top_k = 2;
+      const int sw = std::max(FLYX_MAX_ROWS + 1, in.shape.moe_prefill_min_rows);
+      interfaces::WorkStage mr{"moe_router", interfaces::WorkStage::Device::gpu, FLYX_DT_BF16,
+                               (in.shape.rows < sw) ? "cuda_moe_router_decode" : "cuda_moe_router_prefill",
+                               1024.0 * in.shape.rows, 1024.0 * in.shape.rows};
+      mr.dims = d;
+      w.stages.push_back(mr);
+
+      const int ctx_eff = std::min(in.shape.context_pos + 1, d.qsa_keep * d.qsa_group);
+      interfaces::WorkStage ag{"attn_gpu", interfaces::WorkStage::Device::gpu, FLYX_DT_BF16,
+                               (in.shape.context_pos > 2048) ? "cuda_qsa_attn_gpu_prefill" : "cuda_attn_gpu_prefill",
+                               1024.0 * in.shape.rows, 1024.0 * in.shape.rows * ctx_eff};
+      ag.dims = d;
+      w.stages.push_back(ag);
+
+      const int cold_active = std::min(8, in.shape.rows * 2);  // 2..16 -> crosses 8 MiB at r=2..4
+      interfaces::WorkStage mc{"moe_cpu", interfaces::WorkStage::Device::cpu, FLYX_DT_BF16, "cpu_moe",
+                               double(cold_active) * (2.0 * 1024.0 * 1024.0), 1e6 * in.shape.rows};
+      mc.dims = d;
+      w.stages.push_back(mc);
+      return w;
+    };
+    const exec::HardwareCacheInfo hw2{32ull << 20, 9ull << 20};
+    const auto sc8b = exec::collect_scopes_to_measure(b2, c2, lw_8b, 64, 16384, plan::PassDtypes{}, t_sizes, r_sizes,
+                                                      false, 32, 8, hw2);
+    bool saw_rdec = false, saw_rpre = false, saw_qsa_sparse = false, saw_l3_split = false;
+    for (const auto& ke : sc8b.kernels) {
+      if (ke.scope.kernel == "cuda_moe_router_decode") saw_rdec = true;
+      if (ke.scope.kernel == "cuda_moe_router_prefill") saw_rpre = true;
+      if (ke.scope.kernel == "cuda_qsa_attn_gpu_prefill") {
+        saw_qsa_sparse = true;
+        check(!ke.context_points.empty() && ke.context_points.front() > 2048,
+              "Item 8b: sparse QSA scope restricted strictly to ctx > token_budget (2048)");
+      }
+      if (ke.scope.kernel == "cpu_moe_l3") saw_l3_split = true;
+    }
+    check(saw_rdec && saw_rpre, "Item 8b: moe_router split into decode and prefill scopes");
+    check(saw_qsa_sparse, "Item 8b: QSA sparse attention scope discovered across ctx > token_budget");
+    check(saw_l3_split, "Item 8b: cpu_moe split at host L3 working-set boundary");
+    bool bp_qsa = false, bp_l3 = false;
+    for (const auto& bp : sc8b.branch_points) {
+      if (bp.kind == "qsa_token_budget" && bp.threshold == 2049) bp_qsa = true;
+      if (bp.kind == "cache_l3" && bp.scope_split) bp_l3 = true;
+    }
+    check(bp_qsa && bp_l3, "Item 8b: BranchPoints report QSA token_budget and CPU L3 edge");
+
+    // Item 9: large residency delta = 2 samples succeeds on both cold run and cache reload.
+    auto ops9 = make_healthy_ops(nullptr, nullptr, nullptr, nullptr);
+    ops9.measure_residency = [&](plan::ResidencySeries::Direction, double bytes, int repeats) {
+      exec::ProbePointResult r;
+      r.ok = true;
+      r.measured_bytes = bytes;
+      r.sample_count = (bytes > r_sizes.small_shrink_bytes * 1.5) ? 2 : repeats;
+      r.min_ms = 0.001 * bytes / (1024.0 * 1024.0);
+      r.max_ms = r.min_ms * 1.05;
+      return r;
+    };
+    const std::string cdir =
+        (std::filesystem::temp_directory_path() / "flyx_startup_item9_cache").string();
+    std::error_code ec9;
+    std::filesystem::remove_all(os::to_path(cdir), ec9);
+    exec::StartupMeasurementOptions o9;
+    o9.repeats = 3;
+    o9.cache_dir = cdir;
+    o9.persist_on_success = true;
+    plan::SpeedTable sp9;
+    exec::StartupMeasurementReport rep9;
+    check(exec::run_startup_measurement(scopes, ops9, o9, &sp9, &rep9) && rep9.ok && rep9.saved_to_cache,
+          "Item 9: 2-sample large residency succeeds cold run: " + rep9.refusal_reason);
+    plan::SpeedTable sp9w;
+    exec::StartupMeasurementReport rep9w;
+    check(exec::run_startup_measurement(scopes, ops9, o9, &sp9w, &rep9w) && rep9w.ok && rep9w.loaded_from_cache &&
+              rep9w.scopes_measured == 0,
+          "Item 9: 2-sample large residency reloads cleanly from cache with 0 re-probes");
+    std::filesystem::remove_all(os::to_path(cdir), ec9);
+  }
 }
 
 }  // namespace

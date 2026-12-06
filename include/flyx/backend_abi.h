@@ -1665,6 +1665,8 @@ typedef struct {
   int32_t gdn_round_max_rows;   /* <= uses fused gdn_round; > uses conv + recur */
   int32_t attn_decode_max_rows; /* <= uses round/split; > uses flash/prefill */
   int32_t moe_prefill_min_rows; /* MoE decode -> prefill switch threshold */
+  uint64_t gpu_l2_cache_bytes;  /* real GPU L2 cache size in bytes (cudaDeviceProp::l2CacheSize; 0 if unknown) */
+  uint64_t cpu_l3_cache_bytes;  /* real host CPU L3 cache size in bytes (OS cache query; 0 if unknown) */
 } flyx_startup_switch_info;
 
 typedef struct flyx_backend_api {

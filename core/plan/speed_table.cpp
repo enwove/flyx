@@ -46,6 +46,18 @@ bool same_series_scope_key(const LogicalMeasurementSeries& a, const LogicalMeasu
                                                      : (a.fixed_rows == b.fixed_rows);
 }
 
+bool is_spread_noise_pair(const MeasurementSeries::Point& lo, const MeasurementSeries::Point& hi,
+                          bool is_rule_a) {
+  const double spread_lo = std::max(0.0, lo.max_ms - lo.min_ms);
+  const double spread_hi = std::max(0.0, hi.max_ms - hi.min_ms);
+  constexpr double kEventQuantMs = 0.002;  // 2 us timer resolution floor
+  if (is_rule_a) {
+    return (lo.min_ms - hi.max_ms) <= (spread_lo + spread_hi + kEventQuantMs);
+  }
+  const double scale = (lo.work > 0) ? (hi.work / lo.work) : 1.0;
+  return (hi.min_ms - scale * lo.max_ms) <= (scale * spread_lo + spread_hi + kEventQuantMs);
+}
+
 void finalize_logical_series(LogicalMeasurementSeries& ls) {
   if (ls.raw.empty()) return;
   std::sort(ls.raw.begin(), ls.raw.end(),
@@ -85,15 +97,19 @@ void finalize_logical_series(LogicalMeasurementSeries& ls) {
     if (!check.total_time_rule_ok) {
       ls.excluded[i] = 1;
       ls.excluded[i + 1] = 1;
-      const double ratio = lo.max_ms > 0 ? hi.max_ms / lo.max_ms : 0.0;
-      ls.contradictions.push_back({lo, hi, ratio});
+      if (!is_spread_noise_pair(lo, hi, /*is_rule_a=*/true)) {
+        const double ratio = lo.max_ms > 0 ? hi.max_ms / lo.max_ms : 0.0;
+        ls.contradictions.push_back({lo, hi, ratio});
+      }
     }
     if (!check.per_unit_rule_ok) {
       ls.interval_b_dropped[i] = 1;
-      const double rate_lo = lo.max_ms / lo.work;
-      const double rate_hi = hi.min_ms / hi.work;
-      const double ratio = rate_lo > 0 ? rate_hi / rate_lo : 0.0;
-      ls.contradictions.push_back({lo, hi, ratio});
+      if (!is_spread_noise_pair(lo, hi, /*is_rule_a=*/false)) {
+        const double rate_lo = lo.max_ms / lo.work;
+        const double rate_hi = hi.min_ms / hi.work;
+        const double ratio = rate_lo > 0 ? rate_hi / rate_lo : 0.0;
+        ls.contradictions.push_back({lo, hi, ratio});
+      }
     }
   }
   ls.healthy_indices.clear();
@@ -372,7 +388,19 @@ TwoRuleSeriesBound evaluate_two_rule_series_bound(const LogicalMeasurementSeries
   const auto& h = *h_ptr;
   if (h.empty()) return out;
   const char* axis_cstr = (ls.varies == MeasurementSeries::Varies::bytes) ? "bytes=" : "w=";
-  if (ls.points.size() >= 2) {
+  // Exact-work query against a healthy point: either a calibrated multi-work
+  // axis (points.size() >= 2), or a context_length series where >= 2 distinct
+  // context positions share constant sparse QSA work (e.g. ctx > token_budget).
+  bool distinct_context_merged = false;
+  if (ls.varies == MeasurementSeries::Varies::context_length && ls.points.size() == 1 && ls.raw.size() >= 2) {
+    for (size_t i = 1; i < ls.raw.size(); ++i) {
+      if (ls.raw[i].context_pos != ls.raw[0].context_pos) {
+        distinct_context_merged = true;
+        break;
+      }
+    }
+  }
+  if (ls.points.size() >= 2 || distinct_context_merged) {
     double eq_ms = -1.0;
     int eq_count = 0;
     double eq_min = 0;
