@@ -10,7 +10,7 @@
 #include "backends/cuda/loader/loader.h"
 #include "backends/cuda/loader/ple_budget.h"
 #include "backends/cuda/runtime/commit_room.h"
-#include "backends/cuda/runtime/offload/offload_plan.h"
+#include "backends/cuda/runtime/offload/load_layout.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/offload/mapped_experts.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
@@ -48,7 +48,7 @@ size_t ple_io_depth(const flyx_ple_block& ple, size_t stride, const BackendOptio
 // Whether cold experts on the CPU make the tokens depend on the split: always, now that the GPU-bits reproduction
 // kernels are gone in Gate 4 (the CPU path always uses its own arithmetic). expert_split_strict is a deprecated
 // no-op (it used to restore the report before q8x); the load says so whatever -v, once a process for each reason.
-bool cpu_path_moves_tokens(const flyx_model_desc& d, const BackendOptions& bo, const OffloadPlan& plan) {
+bool cpu_path_moves_tokens(const flyx_model_desc& d, const BackendOptions& bo, const LoadLayout& plan) {
   (void)d;
   (void)bo;
   (void)plan;
@@ -66,7 +66,7 @@ void say_cpu_path(const std::string& why) {
                why.empty() ? "mapped expert pages unavailable" : why.c_str());
 }
 
-// MoE layers kept whole: every expert on the device (OffloadPlan::kept_whole), `layers` of them for `refusal`
+// MoE layers kept whole: every expert on the device (LoadLayout::kept_whole), `layers` of them for `refusal`
 // (cpu_refusal: what the CPU path's kernels do not compute).
 void say_kept_whole(int layers, const std::string& refusal, const std::string& why) {
   static std::mutex mu;
@@ -875,7 +875,7 @@ RelAttnBlock rel_attn(WeightLoader& L, const flyx_rel_attn_block& b, const State
   return a;
 }
 
-void bind_mapped_moe(WeightLoader& L, const flyx_moe_block& b, const OffloadPlan& plan, MoeBlock* block) {
+void bind_mapped_moe(WeightLoader& L, const flyx_moe_block& b, const LoadLayout& plan, MoeBlock* block) {
   if (!plan.direct) return;
   // Gate and up apart (gate_up -1): run apart (separate_gate_up) or stacked at load (gpt-oss's), the gate naming the
   // layer's mapped planes either way.
@@ -897,7 +897,7 @@ void bind_mapped_moe(WeightLoader& L, const flyx_moe_block& b, const OffloadPlan
 }
 
 // Queues the reads of a MoE block's expert tensors as moe() copies them (WeightLoader::expert_ahead).
-void moe_ahead(WeightLoader& L, const flyx_moe_block& b, const OffloadPlan& plan) {
+void moe_ahead(WeightLoader& L, const flyx_moe_block& b, const LoadLayout& plan) {
   if (b.separate_gate_up) {
     for (const int w : {b.gate, b.up, b.down}) L.expert_ahead(w, plan.hot[b.gate], plan.direct);
   } else if (b.gate_up >= 0) {
@@ -909,7 +909,7 @@ void moe_ahead(WeightLoader& L, const flyx_moe_block& b, const OffloadPlan& plan
   }
 }
 
-MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const OffloadPlan& plan) {
+MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const LoadLayout& plan) {
   MoeBlock f;
   f.hidden = b.hidden;
   f.inter = b.inter;
@@ -991,7 +991,7 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const
   } else {
     // Gate and up stored apart, stacked here as one gate|up matrix (the gate naming its planes): its cold experts take
     // mapped pages as a stored gate|up's do; off the mapped path the layer stays whole on the device
-    // (OffloadPlan::kept_whole: the CPU path computes no stack made at load).
+    // (LoadLayout::kept_whole: the CPU path computes no stack made at load).
     const int hot = plan.hot[b.gate];
     if (hot < b.n_experts && (!plan.direct || plan.hot[b.up] != hot || plan.hot[b.down] != hot))
       throw std::logic_error("gate and up stacked at load take cold experts only on mapped pages, all at one split");
@@ -2010,7 +2010,7 @@ bool keeps_f32_copy(const flyx_weight& w, uint64_t instance) {
 // ExpertAddressSpace's gather_bytes lays them out from the projection's planes, then their ids and slots), a round
 // row's share at FLYX_MAX_ROWS rows.  0 where no expert is mapped (or expert_gather=0); a layer with expert biases
 // gathers none (MappedExpertPair::biased).
-uint64_t gather_row_bytes(const flyx_model_desc& d, const OffloadPlan& plan, const BackendOptions& bo,
+uint64_t gather_row_bytes(const flyx_model_desc& d, const LoadLayout& plan, const BackendOptions& bo,
                           size_t gather_pool, size_t gather_lse) {
   if (!plan.direct || !bo.expert_gather) return 0;
   int topk = 0;
@@ -2850,7 +2850,7 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
         if (w >= 0 && w < nw) is_moe_bias[size_t(w)] = 1;
       // The experts are the offload plan's (offload.experts: every MoE block's, an MTP drafter's included).
       // A layer the CPU path does not compute (gpt-oss's) gives up experts on mapped pages only
-      // (OffloadPlan::kept_whole); whether the driver maps them is asked only where the split leaves the layer cold
+      // (LoadLayout::kept_whole); whether the driver maps them is asked only where the split leaves the layer cold
       // experts, as make_plan asks it.
       if (cpu_computes_experts(*desc, b.moe) || bo.gpu_experts >= b.moe.n_experts ||
           (bo.expert_direct && expert_pages_supported()))
@@ -3270,7 +3270,7 @@ int32_t estimate_cold_routes(const flyx_model_desc* desc, const flyx_open_option
     bo = BackendOptions{};
     if (estimate_options(*desc, opts, &bo, held_pinned) != 0) return 0;
   }
-  const OffloadPlan plan = plan_offload(*desc, bo, held_pinned);
+  const LoadLayout plan = plan_offload(*desc, bo, held_pinned);
   // A fully resident split can still price mapped alternatives. Where the requested split fell back to the
   // CPU, use the CPU placement's profile.
   if (plan.direct || (bo.expert_direct && !plan.cold.pairs))

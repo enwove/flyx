@@ -6,7 +6,7 @@
 #include "backends/cuda/runtime/offload/expert_profile.h"
 #include "backends/cuda/runtime/offload/hybrid_cache.h"
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
-#include "backends/cuda/runtime/offload/offload_plan.h"
+#include "backends/cuda/runtime/offload/load_layout.h"
 #include "backends/cuda/runtime/offload/staging_ring.h"
 
 #include <array>
@@ -116,7 +116,7 @@ public:
   // begin 1 or 0: a request's start or end (true).  begin 2: the sole open request's prefill quiescence barrier; false
   // where it is not set (another request open, or no residency changes: set_resident refuses either way).
   bool request_boundary(int begin, cudaStream_t stream);
-  // The load's groups of layers (OffloadPlan::groups), whose split set_resident moves the pages to.
+  // The load's groups of layers (LoadLayout::groups), whose split set_resident moves the pages to.
   void set_split(std::vector<ExpertGroup> groups) { split_ = std::move(groups); }
   // The device keeps `experts` a layer: each plane changes by what the load's formula changes between the count its
   // pages were last set to and this one (mapped_cold_split: each layer's cold experts, and each plane covering the

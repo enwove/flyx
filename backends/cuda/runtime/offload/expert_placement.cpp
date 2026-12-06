@@ -64,7 +64,7 @@ void OffloadRuntime::report(FILE* file) {
   stats_.report(file, cold_ ? (cold_->cold_pool ? size_t(cold_->cold_pool->threads()) : cold_->pool.threads()) : 0);
 }
 
-void OffloadRuntime::init_experts(flyx_bmodel* m, const OffloadPlan& plan) {
+void OffloadRuntime::init_experts(flyx_bmodel* m, const LoadLayout& plan) {
   // The unified cold-path default for later per-layer refinement (cold_work_executor.h): the CPU path computes whole
   // experts on the CPU, a hybrid load splits them through the mailbox, otherwise the GPU reads host pages. Recorded
   // only (no per-layer policies are set here, so the dispatch keeps the placement-driven behavior); the planner owns
@@ -187,7 +187,7 @@ void OffloadRuntime::init_cold_executor(flyx_bmodel* m) {
 // expert_cpu_profile: each layer's resident experts the ones the local decode profile routed to most, from the plan's
 // reading of the file (read_cpu_profile, before any session: plain decoding and speculation load the same placement).
 // A missing, untrained or other model's profile leaves the placement as it was.
-void OffloadRuntime::place_from_profile(flyx_bmodel* m, const OffloadPlan& plan) {
+void OffloadRuntime::place_from_profile(flyx_bmodel* m, const LoadLayout& plan) {
   auto& ws = *cold_;
   if (plan.cpu_profile.empty()) return;
   std::lock_guard lock(ws.mutex);

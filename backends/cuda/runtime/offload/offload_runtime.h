@@ -75,13 +75,13 @@ class OffloadRuntime {
   LayerRing& init_layers(size_t blocks, bool bounce);
   LayerRing* layers() const { return layers_.get(); }
   ColdWorkspace* experts() const { return cold_.get(); }
-  void init_experts(flyx_bmodel* m, const struct OffloadPlan& plan);
+  void init_experts(flyx_bmodel* m, const struct LoadLayout& plan);
   // Populate per-layer ColdLayerSplit and bind HybridPool slots for every MoE block at load.
   void init_cold_executor(flyx_bmodel* m);
 
  private:
   static void maintain_locked(flyx_bmodel* m, ColdWorkspace& ws);
-  void place_from_profile(flyx_bmodel* m, const struct OffloadPlan& plan);
+  void place_from_profile(flyx_bmodel* m, const struct LoadLayout& plan);
   OffloadStats stats_;
   ColdWorkExecutor cold_executor_;
   std::unique_ptr<ExpertAddressSpace> mapped_;

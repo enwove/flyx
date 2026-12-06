@@ -3,7 +3,7 @@
 #include "backends/cuda/runtime/offload/cold_driver.h"
 #include "backends/cuda/runtime/offload/cold_pool.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
-#include "backends/cuda/runtime/offload/offload_plan.h"
+#include "backends/cuda/runtime/offload/load_layout.h"
 #include "backends/cuda/runtime/offload/offload_stats.h"
 #include "backends/cuda/runtime/row_pool.h"
 #include "backends/cuda/runtime/offload/expert_order.h"

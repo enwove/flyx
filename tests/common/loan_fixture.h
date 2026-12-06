@@ -328,7 +328,7 @@ inline bool g_pinned_only_offload = false;
 // The most expert bytes (with g_layer_caps and g_layer_bytes, with the offloaded dense layers' bytes) the backend maps
 // into host memory (0: no bound).  A split that would map more keeps every expert on the device, as CUDA does where
 // the cold experts' host pages, with any offloaded dense layer's, exceed what the driver may pin and no CPU path takes
-// them (offload_plan.cpp), and its estimate is the one with every expert resident.
+// them (load_layout.cpp), and its estimate is the one with every expert resident.
 inline uint64_t g_expert_pin_budget = 0;
 inline bool g_pin_fallback_cpu = false;
 inline int g_model_dense_layers = 8;

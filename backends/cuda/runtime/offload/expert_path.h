@@ -178,7 +178,7 @@ void resolve_nvfp4_decode(const flyx_model_desc& d, BackendOptions* o, std::stri
 // (loader/bind.cpp) and resolve_expert_path's plain-shape pricing (expert_path_rates.cpp).
 
 // Whether this model, option set, and decode round width can actually use the deferred ticketed CPU handoff at
-// runtime (matching offload_plan.cpp placement_blocks and hybrid_moe.cpp direct/ticketed/deferred gates).
+// runtime (matching load_layout.cpp placement_blocks and hybrid_moe.cpp direct/ticketed/deferred gates).
 bool expert_path_ticket_eligible(const flyx_model_desc& d, const BackendOptions& o, int round_rows);
 
 // Test hook: when non-null, expert_path_rates returns *rates (with active order/round selection applied) without

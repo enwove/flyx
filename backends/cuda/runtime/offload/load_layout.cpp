@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-#include "backends/cuda/runtime/offload/offload_plan.h"
+#include "backends/cuda/runtime/offload/load_layout.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -19,14 +19,14 @@
 
 namespace flyx::cuda {
 
-void OffloadPlan::bounce_stream() {
+void LoadLayout::bounce_stream() {
   if (!stream.host_bytes || bounce_layers) return;
   pinned_bytes = size_add(pinned_bytes - stream.host_bytes, stream.ring_bytes);
   pageable_bytes = size_add(pageable_bytes, stream.host_bytes);
   bounce_layers = true;
 }
 
-void OffloadPlan::fit_pinned(uint64_t budget) {
+void LoadLayout::fit_pinned(uint64_t budget) {
   if (pinned_bytes <= budget) return;
   bounce_stream();
   if (pinned_bytes <= budget) return;
@@ -224,7 +224,7 @@ bool cached_load_expert_profile(const std::filesystem::path& file, uint64_t prin
 }  // namespace
 
 static void read_cpu_profile(const flyx_model_desc& d, const BackendOptions& o,
-                             std::map<int, int>& partner, OffloadPlan& plan) {
+                             std::map<int, int>& partner, LoadLayout& plan) {
   if (o.expert_profile == "0") return;
   const auto folder = expert_profile_folder(o.expert_profile);
   auto projections = [](const flyx_moe_block& f) {
@@ -373,10 +373,10 @@ static const char* layer_major_refusal(const flyx_model_desc& d) {
   return nullptr;
 }
 
-static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) {
+static LoadLayout make_plan(const flyx_model_desc& d, const BackendOptions& o) {
   if (d.n_blocks < 0 || (d.n_blocks && !d.blocks) || d.n_weights < 0 || (d.n_weights && !d.weights))
     throw std::runtime_error("invalid offload model tables");
-  OffloadPlan plan;
+  LoadLayout plan;
   if (o.prefill_layer_major != 0) {
     if (d.n_states < 0 || (d.n_states && !d.states)) throw std::runtime_error("invalid offload model states");
     plan.layer_major_refusal = layer_major_refusal(d);
@@ -399,7 +399,7 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
       throw std::runtime_error("MoE projection dimensions do not match block");
   };
   // A layer's expert projections: stacked gate|up and down, or gate, up and down stored apart (run apart, or stacked at
-  // load: gate_up -1).  The first names the layer (OffloadPlan::groups, the histograms, placement).
+  // load: gate_up -1).  The first names the layer (LoadLayout::groups, the histograms, placement).
   auto projections = [](const flyx_moe_block& f) {
     return f.gate_up < 0 ? std::vector<int>{f.gate, f.up, f.down} : std::vector<int>{f.gate_up, f.down};
   };
@@ -696,12 +696,12 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
     plan.pinned_bytes = size_add(plan.pinned_bytes, sizeof(uint32_t));
   return plan;
 }
-OffloadPlan plan_offload(const flyx_model_desc& desc, const BackendOptions& options, uint64_t held_pinned,
+LoadLayout plan_offload(const flyx_model_desc& desc, const BackendOptions& options, uint64_t held_pinned,
                          uint64_t device_vram) {
   auto plan = make_plan(desc, options);
   // Cold experts on the CPU, or layers the CPU path does not compute kept whole: expert_path=cpu (or auto's choice
   // from the machine's rates) or expert_direct=0 asks for it, else what keeps them off mapped pages (said at load).
-  auto said = [&](OffloadPlan& p, std::string why) {
+  auto said = [&](LoadLayout& p, std::string why) {
     if (p.cold.pairs || p.kept_whole) p.cpu_why = std::move(why);
   };
   bool fell_back_to_cpu = false;
@@ -775,7 +775,7 @@ int mapped_profile_routes(const flyx_model_desc& d, const BackendOptions& option
   if (folder.empty() || !std::filesystem::is_directory(folder, ec)) return 0;
   auto cold = options;
   cold.gpu_experts = 0;  // derive the split geometry for all layers, without requiring all their pages to fit in RAM
-  const OffloadPlan plan = make_plan(d, cold);
+  const LoadLayout plan = make_plan(d, cold);
   if (!plan.direct) return 0;
   struct Layer {
     int visits = 0, top_k = 0;

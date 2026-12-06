@@ -3587,7 +3587,7 @@ void expert_estimates() {
                  std::to_string(m.bytes) + " bytes in all)")
                     .c_str());
       // MXFP8 inputs take an E8M0 plane the CPU path's banks do not hold (cpu_computes_experts): the layer keeps every
-      // expert on the GPU (OffloadPlan::kept_whole), as the estimate has it
+      // expert on the GPU (LoadLayout::kept_whole), as the estimate has it
       const bool mxfp8 = c.act == FLYX_ACT_MXFP8 || c.act == FLYX_ACT_MXFP8_Q8;
       require(!mxfp8 || (!f.cold_gu && !f.cold_down && plan.kept_whole == (hot < e ? 1 : 0)),
               "MXFP8 inputs keep the layer whole on the GPU");
@@ -3742,7 +3742,7 @@ void cold_archive_bounce() {
   }
   // A pageable archive uses two bounce banks. Release the device space for held projections from both estimates.
   {
-    OffloadPlan wide;
+    LoadLayout wide;
     wide.cold.bank_bytes = 4u << 20;
     wide.cold.layer_bytes[0] = 12u << 20;
     wide.cold.layer_bytes[1] = 8u << 20;
@@ -5753,8 +5753,8 @@ void resolve_expert_path_guards() {
     BackendOptions with_arch = o4;
     with_arch.keep_expert_archive = true;
     with_arch.expert_direct = o4.expert_direct = false;
-    const OffloadPlan no_arch_plan = plan_offload(desc, o4);
-    const OffloadPlan with_arch_plan = plan_offload(desc, with_arch);
+    const LoadLayout no_arch_plan = plan_offload(desc, o4);
+    const LoadLayout with_arch_plan = plan_offload(desc, with_arch);
     const uint64_t no_arch_bytes = no_arch_plan.pinned_bytes + no_arch_plan.pageable_bytes;
     const uint64_t with_arch_bytes = with_arch_plan.pinned_bytes + with_arch_plan.pageable_bytes;
     require(no_arch_plan.pinned_bytes < with_arch_plan.pinned_bytes && no_arch_bytes > 0 &&
@@ -5878,8 +5878,8 @@ void resolve_expert_path_guards() {
         s_no.expert_direct = false;
         BackendOptions s_yes = s_no;
         s_yes.keep_expert_archive = true;
-        const OffloadPlan sp_no = plan_offload(s_desc, s_no);
-        const OffloadPlan sp_yes = plan_offload(s_desc, s_yes);
+        const LoadLayout sp_no = plan_offload(s_desc, s_no);
+        const LoadLayout sp_yes = plan_offload(s_desc, s_yes);
         const uint64_t s_mid = uint64_t(double(sp_no.pinned_bytes + sp_no.pageable_bytes) / kCpuPathHostShare) + 1024;
         require(nvfp4_expert_offload(s_desc, 0) &&
                     cpu_path_fits_host(sp_no.pinned_bytes + sp_no.pageable_bytes, s_mid) &&
@@ -6272,8 +6272,8 @@ void separate_gate_up_cpu_offload() {
     require(nvfp4_expert_offload(d, cpu_opt.gpu_experts),
             "nvfp4_expert_offload recognizes separate_gate_up NVFP4 model");
 
-    const OffloadPlan sep_plan = plan_offload(d, cpu_opt);
-    const OffloadPlan stk_plan = plan_offload(d_stacked, cpu_opt);
+    const LoadLayout sep_plan = plan_offload(d, cpu_opt);
+    const LoadLayout stk_plan = plan_offload(d_stacked, cpu_opt);
     require(!sep_plan.direct && sep_plan.cold.pairs > 0, "separate_gate_up CPU plan offloads cold experts");
     require(sep_plan.hot[3] == 4 && sep_plan.hot[4] == 4 && sep_plan.hot[5] == 4,
             "separate_gate_up CPU plan respects gpu_experts=4");
@@ -7035,8 +7035,8 @@ void cpu_profile_estimate_parity(bool plans_only = false) {
     resolve_nvfp4_decode(d, &bo_uniform);
     resolve_nvfp4_decode(d, &bo_profile);
 
-    const OffloadPlan plan_uniform = plan_offload(d, bo_uniform);
-    const OffloadPlan plan_profile = plan_offload(d, bo_profile);
+    const LoadLayout plan_uniform = plan_offload(d, bo_uniform);
+    const LoadLayout plan_profile = plan_offload(d, bo_profile);
     require(plan_uniform.hot[g0] == 4 && plan_uniform.hot[g1] == 4,
             (std::string(label) + ": uniform split keeps 4/4").c_str());
     require(plan_profile.hot[g0] == E && plan_profile.hot[g1] == 0,
@@ -7085,7 +7085,7 @@ void cpu_profile_estimate_parity(bool plans_only = false) {
     auto* router = reinterpret_cast<unsigned char*>(router0_w.data());
     auto& interior_byte = router[d.weights[d.blocks[1].moe.router].t->nbytes / 4];
     interior_byte ^= 1;
-    const OffloadPlan plan_replaced = plan_offload(d, bo_profile);
+    const LoadLayout plan_replaced = plan_offload(d, bo_profile);
     require(plan_replaced.hot == plan_uniform.hot && plan_replaced.cpu_profile.empty(),
             "a second load with an interior router edit must ignore the previous model's profile");
     if (!plans_only) {
@@ -7106,11 +7106,11 @@ void cpu_profile_estimate_parity(bool plans_only = false) {
     require(plan_offload(held, bo_profile).hot == plan_profile.hot,
             (std::string(label) + ": a held model's first plan reads its profile").c_str());
     interior_byte ^= 1;
-    const OffloadPlan plan_held = plan_offload(held, bo_profile);
+    const LoadLayout plan_held = plan_offload(held, bo_profile);
     require(plan_held.hot == plan_profile.hot && !plan_held.cpu_profile.empty(),
             (std::string(label) + ": the same instance's plans read its bytes once").c_str());
     ++held.instance;
-    const OffloadPlan plan_next = plan_offload(held, bo_profile);
+    const LoadLayout plan_next = plan_offload(held, bo_profile);
     require(plan_next.hot == plan_uniform.hot && plan_next.cpu_profile.empty(),
             (std::string(label) + ": another instance at the same address reads the bytes again").c_str());
     interior_byte ^= 1;
@@ -7121,7 +7121,7 @@ void cpu_profile_estimate_parity(bool plans_only = false) {
         {{g1, d1}, std::vector<uint64_t>(E, 5000)},
     };
     require(merge_expert_profile(file, print, &flip), "merge flipped CPU expert profile");
-    const OffloadPlan plan_flipped = plan_offload(d, bo_profile);
+    const LoadLayout plan_flipped = plan_offload(d, bo_profile);
     require(plan_flipped.hot[g0] == 0 && plan_flipped.hot[g1] == E,
             (std::string(label) + ": merge_expert_profile invalidates cached profile immediately").c_str());
   };
@@ -7632,13 +7632,13 @@ void host_commit_guard_all_formats_and_profiled_auto() {
     BackendOptions unprof = resolved(("gpu_experts=2,expert_direct=0,expert_cpu_profile=0" + prof_opt).c_str(), {});
     unprof.keep_expert_archive = true;
     resolve_nvfp4_decode(d, &unprof);
-    const OffloadPlan p_unprof = plan_offload(d, unprof);
+    const LoadLayout p_unprof = plan_offload(d, unprof);
     const uint64_t bytes_unprof = uint64_t(p_unprof.pinned_bytes) + uint64_t(p_unprof.pageable_bytes);
 
     BackendOptions prof = resolved(("gpu_experts=2,expert_direct=0,expert_cpu_profile=3" + prof_opt).c_str(), {});
     prof.keep_expert_archive = true;
     resolve_nvfp4_decode(d, &prof);
-    const OffloadPlan p_prof = plan_offload(d, prof);
+    const LoadLayout p_prof = plan_offload(d, prof);
     const uint64_t bytes_prof = uint64_t(p_prof.pinned_bytes) + uint64_t(p_prof.pageable_bytes);
     require(p_unprof.hot[0] == 2 && p_unprof.hot[3] == 2 && p_prof.hot[0] == 4 && p_prof.hot[3] == 0 &&
                 bytes_prof > bytes_unprof,
@@ -7685,7 +7685,7 @@ void host_commit_guard_all_formats_and_profiled_auto() {
     BackendOptions explicit_cpu = prof;
     explicit_cpu.expert_path_chosen = false;
     explicit_cpu.host_room = mid_room;
-    const OffloadPlan p_explicit = plan_offload(d, explicit_cpu, /*held_pinned=*/0, /*device_vram=*/1ull << 20);
+    const LoadLayout p_explicit = plan_offload(d, explicit_cpu, /*held_pinned=*/0, /*device_vram=*/1ull << 20);
     require(!p_explicit.direct && p_explicit.cold.pairs > 0,
             "R2-H2: explicit CPU placement remains allowed under tight mid_room");
   }
@@ -8097,8 +8097,8 @@ void hybrid_plan_scratch_bill_matches_pool() {
     d.weights = weights;
     d.n_blocks = 1;
     d.blocks = &blk;
-    const OffloadPlan p0 = plan_offload(d, make_options(0, 0), 0, 1ull << 30);
-    const OffloadPlan p1 = plan_offload(d, make_options(0, 2), 0, 1ull << 30);
+    const LoadLayout p0 = plan_offload(d, make_options(0, 0), 0, 1ull << 30);
+    const LoadLayout p1 = plan_offload(d, make_options(0, 2), 0, 1ull << 30);
     HybridScratchShape s;
     s.max_K = K_q8;
     s.need_q8 = true;
@@ -8133,8 +8133,8 @@ void hybrid_plan_scratch_bill_matches_pool() {
     d.weights = weights;
     d.n_blocks = 1;
     d.blocks = &blk;
-    const OffloadPlan p0 = plan_offload(d, make_options(1, 0), 0, 1ull << 30);
-    const OffloadPlan p1 = plan_offload(d, make_options(1, 2), 0, 1ull << 30);
+    const LoadLayout p0 = plan_offload(d, make_options(1, 0), 0, 1ull << 30);
+    const LoadLayout p1 = plan_offload(d, make_options(1, 2), 0, 1ull << 30);
     HybridScratchShape s;
     s.max_K = K_q8;
     s.need_q8 = true;
@@ -8167,8 +8167,8 @@ void hybrid_plan_scratch_bill_matches_pool() {
     d.weights = weights;
     d.n_blocks = 1;
     d.blocks = &blk;
-    const OffloadPlan p0 = plan_offload(d, make_options(1, 0), 0, 1ull << 30);
-    const OffloadPlan p1 = plan_offload(d, make_options(1, 2), 0, 1ull << 30);
+    const LoadLayout p0 = plan_offload(d, make_options(1, 0), 0, 1ull << 30);
+    const LoadLayout p1 = plan_offload(d, make_options(1, 2), 0, 1ull << 30);
     HybridScratchShape s;
     s.max_K = K_q8;
     s.need_q8 = true;
@@ -8205,8 +8205,8 @@ void hybrid_plan_scratch_bill_matches_pool() {
     d.weights = weights;
     d.n_blocks = 1;
     d.blocks = &blk;
-    const OffloadPlan p0 = plan_offload(d, make_options(1, 0), 0, 1ull << 30);
-    const OffloadPlan p1 = plan_offload(d, make_options(1, 2), 0, 1ull << 30);
+    const LoadLayout p0 = plan_offload(d, make_options(1, 0), 0, 1ull << 30);
+    const LoadLayout p1 = plan_offload(d, make_options(1, 2), 0, 1ull << 30);
     if (up_mapped) {
       HybridScratchShape s;
       s.max_K = K_mix;

@@ -24,7 +24,7 @@
 #include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
-#include "backends/cuda/runtime/offload/offload_plan.h"
+#include "backends/cuda/runtime/offload/load_layout.h"
 #include "backends/cuda/runtime/row_pool.h"
 #include "core/interfaces/atomic_file.h"
 
@@ -957,7 +957,7 @@ bool expert_path_ticket_eligible(const flyx_model_desc& d, const BackendOptions&
   const int rows = std::max(1, round_rows);
   if (rows > 16) return false;  // ColdShape::chunk (hybrid_moe.cpp:384)
   if (d.n_blocks < 0 || (d.n_blocks && !d.blocks) || d.n_weights < 0 || (d.n_weights && !d.weights)) return false;
-  // Mirror offload_plan.cpp placement_blocks + hybrid_moe.cpp direct/ticketed/deferred gates:
+  // Mirror load_layout.cpp placement_blocks + hybrid_moe.cpp direct/ticketed/deferred gates:
   // ticketed handoff requires at least one cold MoE block with a partial-hot placement (0 < hot < n_experts)
   // and rows * top_k <= 128.
   std::map<std::pair<int, int>, size_t> group_layers;
@@ -972,7 +972,7 @@ bool expert_path_ticket_eligible(const flyx_model_desc& d, const BackendOptions&
     if (rows * top_k > 128) continue;
     const int cold = experts - o.gpu_experts;
     if (cold <= 0) continue;
-    // Under CPU-path consolidation (offload_plan.cpp:480-487), top_k >= 2 keeps hot >= 1 on every cold layer;
+    // Under CPU-path consolidation (load_layout.cpp:480-487), top_k >= 2 keeps hot >= 1 on every cold layer;
     // top_k == 1 packs whole layers all-cold and leaves a partial-hot layer only when (layers * cold) % experts != 0.
     if (top_k >= 2) return true;
     if ((layers * size_t(cold)) % size_t(experts) != 0) return true;
@@ -1195,7 +1195,7 @@ void resolve_expert_path(const flyx_model_desc& d, BackendOptions* o, std::strin
       uint64_t bytes = 0;
       bool plan_failed = false;
       try {
-        const OffloadPlan plan = plan_offload(d, cpu_path, held_pinned, device_vram);
+        const LoadLayout plan = plan_offload(d, cpu_path, held_pinned, device_vram);
         bytes = uint64_t(plan.pinned_bytes) + uint64_t(plan.pageable_bytes);
       } catch (const std::exception&) {
         plan_failed = true;

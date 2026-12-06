@@ -185,7 +185,7 @@ inline size_t hybrid_whole_scratch_bytes(int max_I) {
 }
 
 // Shape of all pageable host scratch held by HybridPool (both Visit slots' input/whole buffers + per-worker row
-// scratch) so load-time pre-sizing and offload_plan.cpp share the exact same sizing formula.
+// scratch) so load-time pre-sizing and load_layout.cpp share the exact same sizing formula.
 struct HybridScratchShape {
   int max_K = 0;          // widest hybrid gate|up hidden width (0: none)
   bool need_f32 = false;  // any eligible gate|up takes float32 inputs (FLYX_DT_NVFP4 or Q4_K)

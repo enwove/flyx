@@ -706,7 +706,7 @@ place; the reserve change is two mechanisms (`budget.cpp:459-464` replay,
 Each entry: what it guarantees, and who guarantees it after.
 
 1. **GDN checkpoint grid.** Passes start at alignment multiples; the
-   layer-major path refuses GDN models (`offload_plan.cpp:326-328`).
+   layer-major path refuses GDN models (`load_layout.cpp:326-328`).
 2. **Short-tail rule, in two kept parts.** (a) Tails of 16 rows or fewer
    compute as rounds (`FLYX_MAX_ROWS`, `backend_abi.h:70`). (b) Real
    checkpoint geometry: passes start at alignment multiples, snapshot
@@ -747,7 +747,7 @@ Each entry: what it guarantees, and who guarantees it after.
     to deletable evaluation: keep it only where a consumer proves it needs
     that parity, otherwise delete.
 14. **Layer-major full refusal.** GDN, special drafters, HC/PLE/indexer,
-    and adapters refused whole (`offload_plan.cpp:326-339`); PLE failure
+    and adapters refused whole (`load_layout.cpp:326-339`); PLE failure
     drain and CPU host-commit guard stay with it.
 15. **Split-round path.** Stays usable until the in-graph mailbox proves
     coverage of the original dtypes, topologies, low row counts, and
@@ -810,7 +810,7 @@ Kept as is: `expert_store.*`, `cold_dot.*`, `offload_runtime.*`,
 `window_ring.*`, `row_pool.*`, `ple_io.*`, `commit_room.*`,
 `working_set.*`, `device_stats.*`, `packed_rows.*`, `vision_disk.*`,
 `ddr_envelope.*`, `ddr_scan.*`, `layer_ring.*`, `staging_ring.*`,
-`cold_pool.*`, `expert_profile.*`. `offload_plan.cpp` rewritten, not
+`cold_pool.*`, `expert_profile.*`. `load_layout.cpp` rewritten, not
 deleted. `mapped_experts.*` shrinks to the VMM cell mapper behind the L4
 entry. `tiers.cpp` keeps KV tiering, prefill slab, and strata pools; loses
 expert-page policy to the planner.
@@ -965,8 +965,8 @@ contents (`tests/common/loan_fixture.h` on `pmzzs/2d-loan-fixture`,
 `97c3af01`). A cap memory_needed can call `estimate_load` once at the caller,
 but the CUDA estimate is neither generally CPU-only nor linear: it calls
 `plan_offload` (`backends/cuda/loader/bind.cpp:2633-2635`), which sorts
-expert groups (`backends/cuda/runtime/offload/offload_plan.cpp:420-447`)
-and can probe the CUDA driver (`offload_plan.cpp:381-386`;
+expert groups (`backends/cuda/runtime/offload/load_layout.cpp:420-447`)
+and can probe the CUDA driver (`load_layout.cpp:381-386`;
 `backends/cuda/runtime/tiers.cpp:803-812`). Record the warmed-cache cost
 and the cold-probe cost separately.
 

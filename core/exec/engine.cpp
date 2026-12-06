@@ -1621,7 +1621,7 @@ Engine::MemoryBounds Engine::plain_probe_bounds(uint64_t ram_now, int session_li
     by_rates = !estimate_at(experts - 1, &cold) || cold.link_rate > 0 || cold.cold_dot_rate > 0;
   }
   // Whether any split takes the CPU's arithmetic: a mapping past the pinned budget or under the driver's granularity
-  // falls back to it (offload_plan.cpp), and fewer resident experts only add host pages, so none does where neither one
+  // falls back to it (load_layout.cpp), and fewer resident experts only add host pages, so none does where neither one
   // resident expert nor none does.  Asked while this load holds its own pins, which a load at another free memory need
   // not: a narrower answer, never a wider one.
   bool cpu_reachable = by_rates;
@@ -3839,7 +3839,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
               bool host_capped = false;
               // A split the backend cannot make leaves its experts on the GPU, and its estimate is the one with every
               // expert resident beside the same dense layers (CUDA, where the cold experts' host pages, with any
-              // offloaded dense layer's, exceed what the driver may pin and no CPU path takes them: offload_plan.cpp;
+              // offloaded dense layer's, exceed what the driver may pin and no CPU path takes them: load_layout.cpp;
               // a split it makes can come out a little above it near full residency, with the mapping's own buffers).
               // Host memory takes no such split: taking one as host-feasible put the least split at no resident
               // expert, or at no resident dense layer beside the experts' split, and blamed the GPU (Flash-Next
