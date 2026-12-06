@@ -3318,41 +3318,15 @@ std::optional<plan::MemoryTable> Engine::make_borrow_table(const plan::QuoteRequ
     // did not quote. The one inconsistent aggregate (draft bytes exceeding
     // total weights) refuses.
     if (e.draft_weights_bytes > e.weights_bytes) return std::nullopt;
-    uint64_t cold = 0;
-    {
-      const flyx_model_desc& d = model_->desc();
-      int moe_layers = 0, width = 0;
-      double per_expert_sum = 0.0;
-      for (int i = 0; i < d.n_blocks; ++i) {
-        const flyx_block& b = d.blocks[i];
-        if (b.kind != FLYX_BLOCK_MOE || b.moe.n_experts <= 0) continue;
-        ++moe_layers;
-        width = std::max(width, b.moe.n_experts);
-        double bytes = 0.0;
-        const int ws[] = {b.moe.gate_up, b.moe.down, b.moe.gate_up < 0 ? b.moe.gate : -1,
-                          b.moe.gate_up < 0 ? b.moe.up : -1};
-        for (int w : ws) {
-          if (w >= 0 && w < d.n_weights && d.weights[w].t) bytes += double(d.weights[w].t->nbytes);
-        }
-        per_expert_sum += bytes / double(b.moe.n_experts);
-      }
-      if (moe_layers > 0 && width > rq.gpu_experts_per_layer && per_expert_sum > 0) {
-        const double per_layer = per_expert_sum / double(moe_layers);
-        const double cold_d = double(width - rq.gpu_experts_per_layer) * per_layer * double(moe_layers);
-        const uint64_t offload = e.offload_pinned_bytes > UINT64_MAX - e.offload_pageable_bytes
-                                     ? UINT64_MAX
-                                     : e.offload_pinned_bytes + e.offload_pageable_bytes;
-        cold = cold_d >= double(offload) ? offload : uint64_t(cold_d);
-      }
-    }
+    const uint64_t host_total = e.offload_pinned_bytes > UINT64_MAX - e.offload_pageable_bytes
+                                    ? UINT64_MAX
+                                    : e.offload_pinned_bytes + e.offload_pageable_bytes;
+    const uint64_t cold = estimate_borrow_cold_expert_bytes(model_->desc(), rq.gpu_experts_per_layer, host_total);
     plan::MemoryTable::MainModelMemory out;
     out.device_bytes = e.weights_bytes;
     out.pinned_ram_bytes = e.offload_pinned_bytes;
     out.pageable_ram_bytes = e.offload_pageable_bytes;
     out.cold_expert_ram_bytes = cold;
-    const uint64_t host_total = e.offload_pinned_bytes > UINT64_MAX - e.offload_pageable_bytes
-                                    ? UINT64_MAX
-                                    : e.offload_pinned_bytes + e.offload_pageable_bytes;
     const uint64_t general = host_total > cold ? host_total - cold : 0;
     if (general > 0) {
       using TP = plan::MemoryNeeded::CandidateQuote::Phase;
@@ -4648,6 +4622,29 @@ bool Engine::time_borrow_passes(const flyx_open_options& opened) {
                            .c_str());
   }
   return true;
+}
+
+uint64_t estimate_borrow_cold_expert_bytes(const flyx_model_desc& d, int gpu_experts_per_layer,
+                                          uint64_t offload_total) {
+  if (gpu_experts_per_layer < 0 || offload_total == 0) return 0;
+  double cold_d = 0.0;
+  for (int i = 0; i < d.n_blocks; ++i) {
+    const flyx_block& b = d.blocks[i];
+    if (b.kind != FLYX_BLOCK_MOE || b.moe.n_experts <= 0) continue;
+    const int cold_experts_i = b.moe.n_experts - std::min(b.moe.n_experts, gpu_experts_per_layer);
+    if (cold_experts_i <= 0) continue;
+    double layer_bytes = 0.0;
+    const int ws[] = {b.moe.gate_up, b.moe.down, b.moe.gate_up < 0 ? b.moe.gate : -1,
+                      b.moe.gate_up < 0 ? b.moe.up : -1};
+    for (int w : ws) {
+      if (w >= 0 && w < d.n_weights && d.weights[w].t) layer_bytes += double(d.weights[w].t->nbytes);
+    }
+    if (layer_bytes > 0.0) {
+      cold_d += double(cold_experts_i) * (layer_bytes / double(b.moe.n_experts));
+    }
+  }
+  if (cold_d <= 0.0) return 0;
+  return cold_d >= double(offload_total) ? offload_total : uint64_t(cold_d);
 }
 
 }  // namespace flyx

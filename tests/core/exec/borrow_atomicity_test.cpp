@@ -616,5 +616,52 @@ int main() {
     }
   }
 
+  {  // Track D backlog #5: per-layer cold-byte estimate on heterogeneous MoE layers (4 vs 8 experts).
+    std::vector<uint8_t> buf0(400, 1);
+    std::vector<uint8_t> buf1(800, 1);
+    flyx_tensor_view t0{};
+    t0.data = buf0.data();
+    t0.nbytes = 400;
+    flyx_tensor_view t1{};
+    t1.data = buf1.data();
+    t1.nbytes = 800;
+    flyx_weight weights[2]{};
+    weights[0].t = &t0;
+    weights[1].t = &t1;
+    flyx_block blocks[2]{};
+    blocks[0].kind = FLYX_BLOCK_MOE;
+    blocks[0].moe.n_experts = 4;
+    blocks[0].moe.gate_up = 0;
+    blocks[0].moe.down = -1;
+    blocks[0].moe.gate = -1;
+    blocks[0].moe.up = -1;
+    blocks[1].kind = FLYX_BLOCK_MOE;
+    blocks[1].moe.n_experts = 8;
+    blocks[1].moe.gate_up = 1;
+    blocks[1].moe.down = -1;
+    blocks[1].moe.gate = -1;
+    blocks[1].moe.up = -1;
+    flyx_model_desc d{};
+    d.blocks = blocks;
+    d.n_blocks = 2;
+    d.weights = weights;
+    d.n_weights = 2;
+
+    // Layer 0 has 4 experts (100 B/expert), Layer 1 has 8 experts (100 B/expert).
+    // At gpu_experts_per_layer=4, ONLY layer 1 has cold experts: (8 - 4) * 100 = 400 B (NOT 800 B).
+    check(estimate_borrow_cold_expert_bytes(d, 4, 2000) == 400,
+          "heterogeneous 4-vs-8 MoE layers at gpu_experts=4 sums 400 cold bytes per layer");
+    // At gpu_experts_per_layer=2: layer 0 contributes (4-2)*100=200 B + layer 1 (8-2)*100=600 B => 800 B.
+    check(estimate_borrow_cold_expert_bytes(d, 2, 2000) == 800,
+          "heterogeneous 4-vs-8 MoE layers at gpu_experts=2 sums 200 + 600 = 800 cold bytes");
+    // Clamped to offload_total when offload_total < cold sum.
+    check(estimate_borrow_cold_expert_bytes(d, 2, 500) == 500,
+          "per-layer cold-byte estimate clamps at offload_total");
+    // All experts resident or < 0 returns 0.
+    check(estimate_borrow_cold_expert_bytes(d, 8, 2000) == 0 &&
+              estimate_borrow_cold_expert_bytes(d, -1, 2000) == 0,
+          "all experts resident or negative cap produces 0 cold bytes");
+  }
+
   return flyx::test::finish("borrow_atomicity_test");
 }

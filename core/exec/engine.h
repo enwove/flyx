@@ -1383,4 +1383,10 @@ struct NewPlannerLoadResult {
 };
 NewPlannerLoadResult run_new_planner_load(const NewPlannerLoadRequest& req);
 
+// Estimate target cold-expert RAM bytes by summing per-MoE-layer cold share
+// ((n_experts - min(n_experts, gpu_experts_per_layer)) * layer_bytes / n_experts),
+// clamped to offload_total.
+uint64_t estimate_borrow_cold_expert_bytes(const flyx_model_desc& d, int gpu_experts_per_layer,
+                                          uint64_t offload_total);
+
 }  // namespace flyx
