@@ -25,7 +25,7 @@ bool validate_request_and_backend(const ApplyRequest& req, const ApplyBackend& b
   return true;
 }
 
-bool validate_quote_binding(const ApplyRequest& req, const MemoryNeeded::CandidateQuote& q, bool allow_borrow,
+bool validate_quote_binding(const ApplyRequest& req, const MemoryNeeded::CandidateQuote& q,
                             std::string* reason) {
   auto fail = [&](const std::string& msg) {
     if (reason) *reason = msg;
@@ -44,8 +44,9 @@ bool validate_quote_binding(const ApplyRequest& req, const MemoryNeeded::Candida
     return fail("desired candidate_id '" + req.desired.candidate_id + "' != quote '" + q.candidate_id + "'");
   if (q.pre_open != req.reservation.pre_open)
     return fail("pre-open mismatch between quote and reservation");
-  if (!allow_borrow && q.borrow_target.has_value())
-    return fail("borrowing is not supported in PR 2 (deferred to PR 3 Track D): candidate carries borrow_target");
+  // Track D: borrowing now executes through L4. L2-issued borrow quotes
+  // (borrow_target present) are admitted or refused atomically here; the old
+  // PR 2 refusal ("borrowing is not supported") is deleted.
   if (q.shadow_only)
     return fail("frozen shadow quote cannot authorize apply or settle: live authority ledger required");
   if (req.quote.has_value() && *req.quote != q)
@@ -169,7 +170,7 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
   const bool applied_ok = backend.memory_table->apply_plan(
       req.reservation.quote_version, req.reservation.quote_id, barrier_cb,
       [&](const MemoryNeeded::CandidateQuote& q, std::string* refuse_reason) -> bool {
-        if (!validate_quote_binding(req, q, /*allow_borrow=*/false, refuse_reason)) {
+        if (!validate_quote_binding(req, q, refuse_reason)) {
           out.active = ChosenCandidate{};
           out.published_quote_version = 0;
           return false;

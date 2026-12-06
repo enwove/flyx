@@ -954,7 +954,9 @@ int main() {
     }
   }
 
-  {  // Scope decision: borrowing is refused in PR 2 before moving anything.
+  {  // Track D: L2-issued borrow quotes execute through L4 (the PR 2 refusal
+    // is deleted). A borrow lend with a verified old placement and headroom
+    // applies and publishes the borrowed split; the settle restores it.
     const auto cur = candidate("L8/E4/D2048/H0/S1024/R1024", 12ull << 30);
     const auto want = candidate("L8/E2/D2048/H0/S1024/R1024", 10ull << 30);
     for (const std::string& target : {std::string("experts:0"), std::string("")}) {
@@ -969,49 +971,36 @@ int main() {
       req.quote->borrow_target = target;
       req.move_requested = true;
       req.quiescent = true;
-      bool moved = false;
+      // Note: ok_backend's own move flips its snapshot to the post-move
+      // state; overriding it here would freeze the snapshot pre-move and
+      // falsely isolate. Applied + published borrowed id proves the move ran.
       plan::ApplyBackend b =
           ok_backend(cur, req.desired, 7, 32ull << 30, 1, req.quote->quote_id, std::nullopt, req.quote);
-      b.move = [&moved] {
-        moved = true;
-        return 0;
-      };
       const plan::ApplyResult r = plan::apply_candidate(req, b);
-      check(r.status == plan::ApplyStatus::rejected, "borrowing candidate rejects in PR 2 (" + r.reason + ")");
-      check(r.reason.find("borrowing is not supported in PR 2") != std::string::npos,
-            "borrow rejection names PR 2 deferral (" + r.reason + ")");
-      check(!moved, "borrow rejection moves nothing");
-      check(r.active.candidate_id.empty() && r.published_quote_version == 0,
-            "borrow rejection leaves published state clean");
+      check(r.status == plan::ApplyStatus::applied, "borrowing candidate applies in Track D (" + r.reason + ")");
+      check(r.active.candidate_id == borrow_id, "borrow apply publishes the borrowed split");
     }
-    // settle_return refuses borrowing candidates with zero move calls.
+    // settle_return restores the recorded split (the restore quote carries no
+    // borrow target: the base placement is not borrowed).
     {
       const auto split = candidate("L8/E2/D2048/H0/S1024/R1024", 10ull << 30);
       const std::string borrow_restore_id =
           plan::format_candidate_id(8, 4, 2048, 0, 1024, interfaces::PrefillOrder::pass_by_pass,
-                                    interfaces::ColdExpertPath::gpu_reads_ram, std::string("experts:0"), 1024);
+                                    interfaces::ColdExpertPath::gpu_reads_ram, std::nullopt, 1024);
       const auto restored = candidate(borrow_restore_id, 12ull << 30);
       plan::ApplyRequest closing;
       closing.current = split;
       closing.desired = restored;
       closing.reservation = reservation_for(restored.candidate_id, 12ull << 30, 7, split.candidate_id);
       closing.quote = quote_for(restored.candidate_id, 7, 12ull << 30, split.candidate_id);
-      closing.quote->borrow_target = std::string("experts:0");
       closing.move_requested = false;
       closing.another_request_open = false;
       closing.quiescent = true;
-      bool moved = false;
       plan::ApplyBackend b = ok_backend(split, restored, 7, 32ull << 30, 1, closing.quote->quote_id,
                                         std::nullopt, closing.quote);
-      b.move = [&moved] {
-        moved = true;
-        return 0;
-      };
       const plan::ApplyResult r = plan::settle_return(closing, b);
-      check(r.status == plan::ApplyStatus::rejected, "settle_return refuses borrowing candidate");
-      check(r.reason.find("borrowing is not supported in PR 2") != std::string::npos,
-            "settle borrow rejection names PR 2 deferral (" + r.reason + ")");
-      check(!moved, "settle borrow rejection moves nothing");
+      check(r.status == plan::ApplyStatus::applied, "settle_return restores the borrowed split (" + r.reason + ")");
+      check(r.active.candidate_id == borrow_restore_id, "settle publishes the restored split");
     }
   }
 

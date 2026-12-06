@@ -271,7 +271,7 @@ Engine::~Engine() {
       api_->plan_free(loan_.wide_plan);
       loan_.wide_plan = nullptr;
     }
-    loan_.ws_lease.release();
+    loan_.workspace_lease.release();
     plans_.free(api_);
     if (bm_) {
       invalidate_new_planner_wall_quotes(); api_->close(bm_);
@@ -6639,6 +6639,18 @@ bool Engine::reserve_session(const plan::SessionPlan& plan, Lease* gpu, Lease* h
   if (plan.size.host > host_ledger_.available() || unmapped > pg_avail) {
     *err = "not enough host memory for another session's K/V and checkpoints (--kv-ram)";
     return false;
+  }
+  // Track D rule 4 (admission never spends return space): while a borrow
+  // return is due, the L2-quoted return fence stays out of session admission
+  // (the old ws_lease hold, now a quote-bound refusal). Spending it would
+  // strand the return with no provable peak.
+  if (borrow_return_due()) {
+    const uint64_t fence = loan_.return_fence_bytes.load(std::memory_order_acquire);
+    const uint64_t avail = ledger_.available();
+    if (fence > 0 && plan.size.device > avail - std::min(fence, avail)) {
+      if (err) *err = "not enough GPU memory for another session: return space fenced for a due borrow return";
+      return false;
+    }
   }
   Lease device = ledger_.reserve("session", owner, plan.size.device, err);
   if (!device) {

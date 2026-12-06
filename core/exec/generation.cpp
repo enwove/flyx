@@ -87,10 +87,12 @@ Generation::Progress Generation::advance(bool wait) {
   bool busy = false;
   switch (phase_) {
     case Phase::kStart:
-      // Another session's generation holds a prefill loan: it ends the loan at its next pass boundary (its wide
-      // workspace freed, its experts returned at the sole request's barrier), and this request starts after that.
+      // Another session's generation holds a prefill borrow: it ends the
+      // borrow at prefill end (its wide workspace freed, its experts returned
+      // at the sole request's barrier), and this request starts after that.
+      // No mid-pass preemption (owner decision): Track D deleted the yield
+      // flag; waiting requests are admitted at the next pass boundary.
       if (e_->loan_held_elsewhere(*s_)) {
-        e_->request_loan_yield();
         if (wait) os::sleep_us(1000);
         busy = true;
         break;
@@ -360,13 +362,9 @@ bool Generation::prefill(bool wait) {
     return false;
   }
   complete_pending_shadow_pass();
-  // Between-pass preemption return: when another request arrived while a prefill loan is active, synchronize the
-  // completed pass, free the temporary wide workspace, return lent experts, and yield so the scheduler admits
-  // waiting requests immediately before remaining passes continue on the base plan.
-  if (e_->loan_yield_due(*s_)) {
-    e_->end_prefill_loan(*s_, request_started_);
-    return true;
-  }
+  // Track D deleted the mid-prefill yield (loan_yield_due): no mid-pass
+  // preemption. The owner's borrow ends at prefill end (finish_prefill), and
+  // waiting requests are admitted at the next pass boundary.
   const int align = e_->prefill_align();
   while (cut_ < cuts_.size() && cuts_[cut_] <= pos_) ++cut_;
   int end = e_->active_prefill_end(*s_, pos_, n_, cut_ < cuts_.size() ? cuts_[cut_] : n_);
