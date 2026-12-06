@@ -47,11 +47,21 @@ covered by a pass with missing or empty stages refuses, never ranks at 0 ms.
 Standing rule (owner): reason from first principles. A measurement that
 contradicts the physical model is a defect to root-cause and fix, never a
 reason to fall back. `MeasuredTimeDiff` (`compared_with = narrower_pass` for
-wider measured slower per row, and `compared_with = formula` for measured
-versus formula at the same width, pending owner confirmation) is that defect
-signal. A measured time faster
+monotone/amortization violations within one scope, `compared_with = formula` for
+measured versus formula at the same work, and `compared_with = combined_steps`
+[pending owner confirmation] for whole-pass measurements outside the measured
+spread against scheduled step sums) is that defect signal. A measured time faster
 than the physical bus allows (`measured_ms < bytes / bus_rate`, or zero time
 for nonzero work) contradicts physics: the candidate refuses, never authorizes.
+Between measured exact points `(w_lo, t_lo)` and `(w_hi, t_hi)` in one exact
+scope (`kernel` variant, device, precision, `cpu_threads`, layer/stage) on the
+step's work axis `w` (FLOPs where present, else bytes), two physical rules
+give a proven conservative upper bound for authorization, gates, and ranking:
+rule (a) `w1 < w2 => t(w1) <= t(w2)` (so `w < w_min => t(w) <= t(w_min)` and
+`t(w) <= t(w_hi)`), and rule (b) `w1 < w2 => t(w2)/w2 <= t(w1)/w1` (so
+`t(w) <= t(w_lo) * w / w_lo` and `w > w_max => t(w) <= t(w_max) * w / w_max`).
+Any contradicting pair disables the bound across that pair and records a
+`MeasuredTimeDiff`; unknown or differing `kernel` variants never match or cross-bound.
 
 ---
 
@@ -413,7 +423,7 @@ Types are `CamelCase`; fields, functions, and files are `snake_case`. No
 | `measured_stage_ms` | Staged samples collected while running |
 | `rows_per_expert` | Rows each expert serves in one pass |
 | `pick_candidate` | Microsecond winning-candidate lookup |
-| `measured_time_diff` | Measured versus baseline (`formula` or `narrower_pass`) with spread bound (no retreat or fallback) |
+| `measured_time_diff` | Measured versus baseline (`formula`, `narrower_pass`, or `combined_steps`) with spread bound (no retreat or fallback) |
 
 Kept: `pcie_bytes_per_ms`, `disk_read_bytes_per_ms`, `BytesCountedBy`
 (`backend_formula` / `measurement` / `estimate`), `CandidateQuote`

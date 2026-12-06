@@ -134,6 +134,7 @@ const char* compared_with_name(plan::MeasuredTimeDiff::ComparedWith w) {
   switch (w) {
     case plan::MeasuredTimeDiff::ComparedWith::formula: return "formula";
     case plan::MeasuredTimeDiff::ComparedWith::narrower_pass: return "narrower_pass";
+    case plan::MeasuredTimeDiff::ComparedWith::combined_steps: return "combined_steps";
   }
   return "formula";
 }
@@ -152,6 +153,12 @@ nlohmann::ordered_json measured_time_diff_json(const plan::MeasuredTimeDiff& d) 
     j["wider_rows"] = d.wider_rows;
     j["narrower_ms_per_row"] = d.narrower_ms_per_row;
     j["wider_ms_per_row"] = d.wider_ms_per_row;
+    if (d.wider_work > 0) {
+      j["narrower_work"] = d.narrower_work;
+      j["wider_work"] = d.wider_work;
+    }
+  } else if (d.compared_with == plan::MeasuredTimeDiff::ComparedWith::combined_steps) {
+    j["scheduled_ms"] = d.formula_ms;
   } else {
     j["formula_ms"] = d.formula_ms;
   }

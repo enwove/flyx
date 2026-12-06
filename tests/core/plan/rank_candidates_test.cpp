@@ -3306,6 +3306,271 @@ int main(int argc, char** argv) {
     }
   }
 
+  {  // Commit 3: per-kernel work-axis two-rule physics bound, contradictions,
+     // attention work vs raw rows, combined_steps whole-pass diff, and lookup step bound.
+    const plan::Placement pp = make_placement(64, interfaces::PrefillOrder::pass_by_pass,
+                                              interfaces::ColdExpertPath::gpu_reads_ram);
+    const std::string pkey = plan::make_placement_id(pp);
+    auto make_work_sample = [&](double work_w, double ms, int rows = 0, const char* kern = "gemm_k1",
+                                const char* stage = "st", int cnt = 4, double spread = 0.05) {
+      plan::MeasuredStageSample s = stage_sample(interfaces::WorkStage::Device::gpu, stage, 0, pkey,
+                                                 plan::WorkPhase::prefill, 0, rows, rows, rows, ms);
+      s.kernel = kern;
+      s.covered_kernels = {kern};
+      s.covered_devices = {interfaces::WorkStage::Device::gpu};
+      s.work = work_w;
+      s.sample_count = cnt;
+      s.spread_ms = spread;
+      return s;
+    };
+    auto run_work_query = [&](double query_work, const std::vector<plan::MeasuredStageSample>& samples,
+                              const char* kern = "gemm_k1", int query_rows = 64, int query_pos = 0,
+                              double bytes_override = -1.0) {
+      plan::RankInputs in;
+      in.speed = test_speed();
+      for (const auto& s : samples) in.speed.measured_stage_ms.push_back(s);
+      in.hardware = nominal_hw();
+      // Keep physics floor well below synthetic sample times (e.g. bytes_override = 0 or small).
+      in.workload.prompt_rows = query_rows;
+      in.workload.reused_prefix = query_pos;
+      in.cpu_threads = 8;
+      interfaces::LayerWork w;
+      w.layer_index = 0;
+      w.rows = query_rows;
+      w.context_pos = query_pos;
+      interfaces::WorkStage s;
+      s.stage_id = "st";
+      s.kernel = kern;
+      s.device = interfaces::WorkStage::Device::gpu;
+      s.precision = FLYX_DT_BF16;
+      s.flops = query_work;
+      s.bytes = bytes_override >= 0 ? bytes_override : 1e6;
+      w.stages.push_back(s);
+      plan::PassWorkQuote pass;
+      pass.context_pos = query_pos;
+      pass.rows = query_rows;
+      pass.layers = {w};
+      in.candidates.push_back(make_quote("wk", pp, pp, {std::move(pass)}, {}, 1, "qwk"));
+      std::vector<plan::MeasuredTimeDiff> diffs;
+      const auto ranked = plan::rank_candidates(in, nullptr, &diffs);
+      return std::tuple(ranked, diffs, in);
+    };
+
+    // 1. Points at work 256 and 1024:
+    // Case A: t(256)=2.0, t(1024)=4.0 -> both rules hold (2<=4, 4/1024<=2/256).
+    // At w=600: rule(a) <= 4.0, rule(b) <= 2.0 * 600 / 256 = 4.6875 -> bound is 4.0 (authorized, basis non-empty).
+    {
+      const std::vector<plan::MeasuredStageSample> pts{make_work_sample(256.0, 2.0), make_work_sample(1024.0, 4.0)};
+      {
+        const auto [ranked, diffs, in] = run_work_query(600.0, pts);
+        check(ranked.size() == 1 && ranked[0].authorized_for_execution && ranked[0].all_stage_times_measured &&
+                  !ranked[0].has_estimates && near(*ranked[0].prefill_ms, 4.0, 1e-9),
+              "w=600 between 256 and 1024 gets min(t(1024), t(256)*600/256)=4.0 and authorizes");
+        const double expected_interp = 2.0 + (4.0 - 2.0) * ((600.0 - 256.0) / (1024.0 - 256.0));
+        check(!ranked[0].stage_bounds.empty() && !ranked[0].stage_bounds[0].bound_basis.empty() &&
+                  near(ranked[0].stage_bounds[0].bound_ms, 4.0, 1e-9) &&
+                  near(ranked[0].stage_bounds[0].linear_interp_ms, expected_interp, 1e-9) &&
+                  *ranked[0].prefill_ms > ranked[0].stage_bounds[0].linear_interp_ms,
+              "stage_bounds records basis and info-only linear interpolation never overriding bound");
+      }
+      // Where rule(b) is tighter than rule(a): t(256)=2.0, t(1024)=6.0 -> min(6.0, 2.0*600/256=4.6875) = 4.6875.
+      {
+        const std::vector<plan::MeasuredStageSample> pts_b{make_work_sample(256.0, 2.0), make_work_sample(1024.0, 6.0)};
+        const auto [ranked, diffs, in] = run_work_query(600.0, pts_b);
+        check(ranked.size() == 1 && ranked[0].authorized_for_execution &&
+                  near(*ranked[0].prefill_ms, 2.0 * 600.0 / 256.0, 1e-9),
+              "w=600 between 256 and 1024 gets rule(b) bound t(256)*600/256 where tighter");
+      }
+      // At w=2048 (> max measured 1024): t(1024) * 2048 / 1024 = 8.0 via rule(b), authorized.
+      {
+        const auto [ranked, diffs, in] = run_work_query(2048.0, pts);
+        check(ranked.size() == 1 && ranked[0].authorized_for_execution && ranked[0].all_stage_times_measured &&
+                  !ranked[0].stage_bounds.empty() && !ranked[0].stage_bounds[0].bound_basis.empty() &&
+                  near(*ranked[0].prefill_ms, 8.0, 1e-9),
+              "w=2048 > 1024 gets t(1024)*2=8.0 via rule(b) and authorizes with basis");
+      }
+      // At w=128 (< min measured 256): t(256) = 2.0 via rule(a), authorized.
+      {
+        const auto [ranked, diffs, in] = run_work_query(128.0, pts);
+        check(ranked.size() == 1 && ranked[0].authorized_for_execution && ranked[0].all_stage_times_measured &&
+                  !ranked[0].stage_bounds.empty() && !ranked[0].stage_bounds[0].bound_basis.empty() &&
+                  near(*ranked[0].prefill_ms, 2.0, 1e-9),
+              "w=128 < 256 gets t(256)=2.0 via rule(a) and authorizes with basis");
+      }
+      // Fixed-step lookup remains <= kPickMaxSteps when table is built from bound-authorized results.
+      {
+        const auto [ranked, diffs, in] = run_work_query(600.0, pts);
+        const plan::BestCandidateTable tbl = plan::build_best_candidate_table(ranked, in);
+        plan::PickQuery pq;
+        pq.workload = in.workload;
+        pq.gates = in.gates;
+        pq.cpu_threads = in.cpu_threads;
+        pq.speed_table_version = in.speed.version;
+        pq.hardware = in.hardware;
+        pq.quote_epoch = 1;
+        const plan::PickResult pr = plan::pick_candidate(tbl, pq);
+        check(pr.valid && pr.steps_taken <= plan::kPickMaxSteps && pr.quote_id == "qwk",
+              "lookup after work-axis bound stays within fixed kPickMaxSteps");
+      }
+    }
+
+    // 2. Attention step uses work count growing with history position p (~ r*(p+r/2)), NOT raw rows:
+    // Keep rows=32 fixed across p_lo=100, p_mid=500, p_hi=1000.
+    {
+      const interfaces::LayerDims ld = llama_dims();
+      auto attn_work_at = [&](int p) {
+        interfaces::LayerWorkInput wi;
+        wi.layer_index = 0;
+        wi.shape.rows = 32;
+        wi.shape.context_pos = p;
+        wi.placement.gpu_kv_positions = 1 << 20;
+        wi.stage_kernels = {{"attn_gpu", "flash_v1"}};
+        const auto lw = models::build_layer_work(wi, ld);
+        for (const auto& st : lw.stages) {
+          if (st.stage_id == "attn_gpu") return st;
+        }
+        return interfaces::WorkStage{};
+      };
+      const auto st_lo = attn_work_at(100);
+      const auto st_mid = attn_work_at(500);
+      const auto st_hi = attn_work_at(1000);
+      check(st_lo.flops > 0 && st_lo.flops < st_mid.flops && st_mid.flops < st_hi.flops,
+            "attention FLOP work grows strictly with history position p at identical rows=32");
+      plan::RankInputs in;
+      in.speed = test_speed();
+      // Deliberately give the measured sample min_rows=max_rows=32 and a tiny ratio vs p=500:
+      // if raw rows were matched it would blindly return t_lo (2.0), ignoring p!
+      // Instead work-axis bound must apply min(t_hi, t_lo * st_mid.flops / st_lo.flops).
+      const double t_lo = 2.0;
+      const double t_hi = 10.0;
+      in.speed.measured_stage_ms.push_back(make_work_sample(st_lo.flops, t_lo, 32, "flash_v1", "attn_gpu"));
+      in.speed.measured_stage_ms.push_back(make_work_sample(st_hi.flops, t_hi, 32, "flash_v1", "attn_gpu"));
+      in.hardware = nominal_hw();
+      in.workload.prompt_rows = 32;
+      in.workload.reused_prefix = 500;
+      in.cpu_threads = 8;
+      interfaces::LayerWork w;
+      w.layer_index = 0;
+      w.rows = 32;
+      w.context_pos = 500;
+      w.stages.push_back(st_mid);
+      w.stages[0].depends_on.clear();
+      plan::PassWorkQuote pass;
+      pass.context_pos = 500;
+      pass.rows = 32;
+      pass.layers = {w};
+      in.candidates.push_back(make_quote("attn_w", pp, pp, {std::move(pass)}, {}, 1, "qaw"));
+      const auto ranked = plan::rank_candidates(in);
+      const double expect = std::min(t_hi, t_lo * (st_mid.flops / st_lo.flops));
+      check(ranked.size() == 1 && ranked[0].authorized_for_execution &&
+                !ranked[0].stage_bounds.empty() && near(*ranked[0].prefill_ms, expect, 1e-9) &&
+                *ranked[0].prefill_ms > t_lo + 0.5,
+            "attention step binds on p-dependent work w (~r*(p+r/2)), not raw rows=32");
+    }
+
+    // 3. Different kernel variant (and empty/unknown kernel) gets no bound (not authorized).
+    {
+      const std::vector<plan::MeasuredStageSample> pts{
+          make_work_sample(256.0, 2.0, 0, "gemm_k1"), make_work_sample(1024.0, 4.0, 0, "gemm_k1")};
+      {
+        const auto [ranked, diffs, in] = run_work_query(600.0, pts, "gemm_k2");
+        check(ranked.size() == 1 && !ranked[0].authorized_for_execution && ranked[0].has_estimates &&
+                  ranked[0].stage_bounds.empty(),
+              "different kernel variant gets no work-axis bound (not authorized)");
+      }
+      {
+        const auto [ranked, diffs, in] = run_work_query(600.0, pts, "");
+        check(ranked.size() == 1 && !ranked[0].authorized_for_execution && ranked[0].has_estimates &&
+                  ranked[0].stage_bounds.empty(),
+              "empty/unknown kernel gets no work-axis bound (not authorized)");
+      }
+    }
+
+    // 4a. Violating rule (a): t(1024) < t(256) records MeasuredTimeDiff and disables bound.
+    {
+      const std::vector<plan::MeasuredStageSample> bad_a{
+          make_work_sample(256.0, 10.0), make_work_sample(1024.0, 6.0)};
+      const auto [ranked, diffs, in] = run_work_query(600.0, bad_a);
+      check(ranked.size() == 1 && !ranked[0].authorized_for_execution && ranked[0].has_estimates &&
+                ranked[0].stage_bounds.empty() && !diffs.empty() && diffs[0].stage_id == "st",
+            "rule (a) violation records MeasuredTimeDiff and disables bound across the pair");
+    }
+
+    // 4b. Violating rule (b): t(1024)/1024 > t(256)/256 records MeasuredTimeDiff(narrower_pass) and disables bound.
+    {
+      const std::vector<plan::MeasuredStageSample> bad_b{
+          make_work_sample(256.0, 4.0), make_work_sample(1024.0, 20.0)};
+      const auto [ranked, diffs, in] = run_work_query(600.0, bad_b);
+      bool has_narrower = false;
+      for (const auto& d : diffs) {
+        if (d.compared_with == plan::MeasuredTimeDiff::ComparedWith::narrower_pass && d.stage_id == "st") {
+          has_narrower = true;
+        }
+      }
+      check(ranked.size() == 1 && !ranked[0].authorized_for_execution && ranked[0].has_estimates &&
+                ranked[0].stage_bounds.empty() && has_narrower,
+            "rule (b) violation records MeasuredTimeDiff(narrower_pass) and disables bound across the pair");
+    }
+
+    // 5. Whole-pass combined_steps diff is recorded only beyond the measured spread.
+    {
+      auto run_whole_pass = [&](double pass_ms, int sample_cnt, double spread_ms) {
+        plan::RankInputs in;
+        in.speed = test_speed();
+        in.hardware = nominal_hw();
+        in.workload.prompt_rows = 64;
+        in.cpu_threads = 8;
+        interfaces::LayerWork w;
+        w.layer_index = 0;
+        w.rows = 64;
+        w.context_pos = 0;
+        for (const char* sid : {"s1", "s2"}) {
+          interfaces::WorkStage st;
+          st.stage_id = sid;
+          st.kernel = sid;
+          st.device = interfaces::WorkStage::Device::gpu;
+          st.precision = FLYX_DT_BF16;
+          st.bytes = 4e8 * 5.0;  // 5 ms each -> 10 ms scheduled sum
+          w.stages.push_back(st);
+          in.speed.measured_stage_ms.push_back(stage_sample(interfaces::WorkStage::Device::gpu, sid, 0, pkey,
+                                                            plan::WorkPhase::prefill, 0, 64, 64, 64, 5.0));
+        }
+        w.stages[1].depends_on = {0};
+        plan::MeasuredStageSample wp = whole_layer_sample("", -1, pkey, plan::WorkPhase::prefill, 0, 64, 64, 64,
+                                                          pass_ms, {"s1", "s2"});
+        wp.kernel = "pass_k";
+        wp.sample_count = sample_cnt;
+        wp.spread_ms = spread_ms;
+        in.speed.measured_stage_ms.push_back(wp);
+        plan::PassWorkQuote pass;
+        pass.context_pos = 0;
+        pass.rows = 64;
+        pass.layers = {w};
+        in.candidates.push_back(make_quote("wp", pp, pp, {std::move(pass)}, {}, 1, "qwp"));
+        std::vector<plan::MeasuredTimeDiff> diffs;
+        const auto ranked = plan::rank_candidates(in, nullptr, &diffs);
+        return std::pair(ranked, diffs);
+      };
+      {
+        const auto [ranked, diffs] = run_whole_pass(14.0, 4, 0.5);
+        check(ranked.size() == 1 && near(*ranked[0].prefill_ms, 10.0, 1e-9) && diffs.size() == 1 &&
+                  diffs[0].compared_with == plan::MeasuredTimeDiff::ComparedWith::combined_steps &&
+                  diffs[0].stage_id == "pass" && diffs[0].has_enough_samples && ranked[0].timing_looks_wrong,
+              "combined_steps diff beyond measured spread emits with compared_with=combined_steps (diagnosis only)");
+      }
+      {
+        const auto [ranked, diffs] = run_whole_pass(11.0, 4, 1.5);
+        check(ranked.size() == 1 && diffs.empty() && !ranked[0].timing_looks_wrong,
+              "combined_steps diff within measured spread emits nothing");
+      }
+      {
+        const auto [ranked, diffs] = run_whole_pass(14.0, 1, 0.0);
+        check(ranked.size() == 1 && diffs.empty() && !ranked[0].timing_looks_wrong,
+              "combined_steps diff with <2 samples emits nothing");
+      }
+    }
+  }
+
   if (bench) {
     // Local-only lookup latency benchmark (optimized Release build, NOT a CI
     // gate). Batched timing (200 batches x 1000 varied lookups = 200,000

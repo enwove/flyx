@@ -259,6 +259,19 @@ struct OffloadCandidate {
   bool authorized_for_execution = false;  // proven by measurement or a provable conservative bound
   bool timing_looks_wrong = false;    // a formula-vs-measurement gap (diagnosis only)
   bool all_stage_times_measured = false;  // every stage priced by measurement or proven bound
+  // Work-axis conservative bounds used when pricing stages from neighbouring
+  // measured points (populated only where a range/extrapolated bound applied).
+  struct StageBound {
+    std::string stage_id;
+    int layer_index = -1;
+    std::string kernel;
+    double work = 0;
+    double bound_ms = 0;
+    double linear_interp_ms = 0;  // info-only linear interpolation between neighbours (0 outside span)
+    std::string bound_basis;
+    bool operator==(const StageBound&) const = default;
+  };
+  std::vector<StageBound> stage_bounds;
   // Exact originating input key stamped at ranking time (verified by every
   // BestCandidateTable builder; never relabeled).
   int cpu_threads = 0;
@@ -281,21 +294,24 @@ struct RejectedCandidate {
 
 // MeasuredTimeDiff: diagnosis record when a measured elapsed time differs from
 // its baseline beyond the measured spread:
-// - compared_with == formula: measured stage/layer/pass vs formula at same width.
-// - compared_with == narrower_pass: wider pass slower per row than a narrower
-//   pass of the same stage and layer in the same scope.
+// - compared_with == formula: measured stage/layer/pass vs formula at same work.
+// - compared_with == narrower_pass: larger-work / wider point in one exact scope
+//   violates rule (b) (higher ms/work than smaller work) or rule (a) (lower
+//   total ms than smaller work).
+// - compared_with == combined_steps (pending owner confirmation): whole-pass
+//   measurement vs step-schedule build beyond measured spread.
 // Diagnosis only — never changes candidate order, excludes, or narrows.
 // With < 2 samples there is no verdict: has_enough_samples is false and only the
 // ratio is reported.
 struct MeasuredTimeDiff {
-  enum class ComparedWith { formula = 0, narrower_pass = 1 };
+  enum class ComparedWith { formula = 0, narrower_pass = 1, combined_steps = 2 };
 
   ComparedWith compared_with = ComparedWith::formula;
   std::string scope;
   std::string candidate_id;
   std::optional<int> pass_pos;
   std::string stage_id;  // the mismatching stage (or "layer:N" / "pass")
-  double formula_ms = 0;
+  double formula_ms = 0;  // formula estimate (formula) or scheduled step-sum (combined_steps)
   double measured_ms = 0;
   double ratio = 0;  // measured_ms / baseline (or wider_ms_per_row / narrower_ms_per_row)
   double spread_ms = 0;
@@ -305,6 +321,8 @@ struct MeasuredTimeDiff {
   int wider_rows = 0;
   double narrower_ms_per_row = 0;
   double wider_ms_per_row = 0;
+  double narrower_work = 0;
+  double wider_work = 0;
   bool operator==(const MeasuredTimeDiff&) const = default;
 };
 

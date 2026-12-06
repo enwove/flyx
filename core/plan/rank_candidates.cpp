@@ -187,6 +187,9 @@ const MeasuredStageSample* find_sample(const SpeedTable& speed, const HardwareSp
       if (s.covered_kernels.size() != 1 || s.covered_kernels[0].empty() || s.covered_kernels[0] != stage.kernel)
         continue;
     }
+    // Work-axis measured points (s.work > 0 without a manual range bound)
+    // are resolved by resolve_stage_work_bound (including monotonicity rules).
+    if (s.work > 0 && !s.is_proven_conservative_bound) continue;
     if (!finite_positive(s.ms)) continue;
     // Zero time for physical work is a physics contradiction, never a match.
     if ((stage.bytes > 0 || stage.flops > 0) && !(s.ms > 0)) continue;
@@ -194,6 +197,54 @@ const MeasuredStageSample* find_sample(const SpeedTable& speed, const HardwareSp
   }
   return nullptr;
 }
+
+// Binding work count w for a stage: FLOPs when the stage carries FLOPs (e.g.
+// attention compute ~ r*(p + r/2), GEMM/FFN), else transfer/memory bytes.
+double stage_work(const interfaces::WorkStage& stage) {
+  if (stage.flops > 0) return stage.flops;
+  if (!stage.cpu_items.empty()) {
+    double item_flops = 0;
+    double item_bytes = 0;
+    for (const auto& item : stage.cpu_items) {
+      if (item.flops > 0) item_flops += item.flops;
+      if (item.bytes > 0) item_bytes += item.bytes;
+    }
+    if (item_flops > 0) return item_flops;
+    if (stage.bytes > 0) return stage.bytes;
+    return item_bytes;
+  }
+  return stage.bytes > 0 ? stage.bytes : 0.0;
+}
+
+bool work_axis_point_matches_scope(const MeasuredStageSample& s, const interfaces::WorkStage& stage, WorkPhase phase,
+                                   const std::string& pkey, int layer_index, int cpu_threads) {
+  if (s.is_proven_conservative_bound) return false;
+  if (!(s.work > 0) || !finite_positive(s.ms)) return false;
+  if (s.phase != phase || s.device != stage.device || s.precision != stage.precision) return false;
+  if (s.kernel.empty() || stage.kernel.empty() || s.kernel != stage.kernel) return false;
+  if (s.placement_id != pkey) return false;
+  if (s.timing_boundary.empty() || s.timing_boundary != stage.stage_id) return false;
+  if (s.layer_index != layer_index || s.cpu_threads != cpu_threads) return false;
+  if (s.covered_stages.size() != 1 || s.covered_stages[0] != stage.stage_id) return false;
+  if (!s.covered_devices.empty()) {
+    if (s.covered_devices.size() != 1 || s.covered_devices[0] != stage.device) return false;
+  }
+  if (!s.covered_kernels.empty()) {
+    if (s.covered_kernels.size() != 1 || s.covered_kernels[0].empty() || s.covered_kernels[0] != stage.kernel)
+      return false;
+  }
+  return true;
+}
+
+struct WorkBoundResult {
+  bool has_points = false;
+  bool found = false;
+  bool is_bound = false;
+  double ms = 0;
+  double linear_interp_ms = 0;
+  std::string bound_basis;
+  const MeasuredStageSample* ref_sample = nullptr;
+};
 
 // Formula duration of one stage (no measurement). Fails where a required
 // rate or fixed cost is unknown: the candidate is then an incomplete
@@ -350,6 +401,7 @@ struct PhasePrice {
   double ms = 0;
   bool has_estimates = false;
   bool all_proven = true;  // every stage priced by a matched sample or a proven bound
+  std::vector<OffloadCandidate::StageBound> stage_bounds;
 };
 
 // One schedulable item: a stage of one layer's chunk.
@@ -509,6 +561,152 @@ void check_narrower_pass_diffs(std::vector<MeasuredTimeDiff>* out, const SpeedTa
   }
 }
 
+void emit_work_contradiction(std::vector<MeasuredTimeDiff>* out, const std::string& scope, const std::string& cid,
+                             std::optional<int> pass_pos, const std::string& stage_id, const MeasuredStageSample& lo,
+                             const MeasuredStageSample& hi, double ratio) {
+  if (!out) return;
+  for (const auto& existing : *out) {
+    if (existing.compared_with == MeasuredTimeDiff::ComparedWith::narrower_pass && existing.scope == scope &&
+        existing.candidate_id == cid && existing.pass_pos == pass_pos && existing.stage_id == stage_id &&
+        std::fabs(existing.narrower_work - lo.work) <= 1e-12 * std::max(1.0, lo.work) &&
+        std::fabs(existing.wider_work - hi.work) <= 1e-12 * std::max(1.0, hi.work)) {
+      return;
+    }
+  }
+  MeasuredTimeDiff d;
+  d.compared_with = MeasuredTimeDiff::ComparedWith::narrower_pass;
+  d.scope = scope;
+  d.candidate_id = cid;
+  d.pass_pos = pass_pos;
+  d.stage_id = stage_id;
+  d.measured_ms = hi.ms;
+  d.ratio = ratio;
+  d.spread_ms = hi.spread_ms > 0 ? hi.spread_ms : 0.0;
+  d.sample_count = std::min(lo.sample_count, hi.sample_count);
+  d.has_enough_samples = (lo.sample_count >= 2 && hi.sample_count >= 2);
+  d.narrower_rows = lo.min_rows;
+  d.wider_rows = hi.min_rows;
+  d.narrower_ms_per_row = lo.work > 0 ? lo.ms / lo.work : 0.0;
+  d.wider_ms_per_row = hi.work > 0 ? hi.ms / hi.work : 0.0;
+  d.narrower_work = lo.work;
+  d.wider_work = hi.work;
+  out->push_back(std::move(d));
+}
+
+std::string fmt_work_num(double v) {
+  char buf[48];
+  std::snprintf(buf, sizeof(buf), "%.6g", v);
+  return buf;
+}
+
+// Resolves a stage's measured time or two-rule monotonic upper bound on its
+// work axis w within one exact scope (never crossing kernel variants or unknown
+// kernels). Contradicting pairs breaking rule (a) or rule (b) disable the
+// bound across that pair and emit a MeasuredTimeDiff diagnosis.
+WorkBoundResult resolve_stage_work_bound(const SpeedTable& speed, const interfaces::WorkStage& stage, double w,
+                                         WorkPhase phase, const std::string& pkey, int layer_index, int cpu_threads,
+                                         std::vector<MeasuredTimeDiff>* diffs_out, const std::string& scope,
+                                         const std::string& cid, std::optional<int> pass_pos) {
+  WorkBoundResult res;
+  if (!(w > 0)) return res;
+  std::vector<const MeasuredStageSample*> raw;
+  for (const auto& s : speed.measured_stage_ms) {
+    if (work_axis_point_matches_scope(s, stage, phase, pkey, layer_index, cpu_threads)) raw.push_back(&s);
+  }
+  if (raw.empty()) return res;
+  res.has_points = true;
+  std::sort(raw.begin(), raw.end(), [](const MeasuredStageSample* a, const MeasuredStageSample* b) {
+    if (a->work != b->work) return a->work < b->work;
+    return a->ms > b->ms;
+  });
+  std::vector<const MeasuredStageSample*> pts;
+  for (const MeasuredStageSample* s : raw) {
+    if (!pts.empty() && std::fabs(s->work - pts.back()->work) <= 1e-12 * std::max(1.0, pts.back()->work)) {
+      continue;  // sorted descending on ms so back() already holds the conservative upper ms at equal work
+    }
+    pts.push_back(s);
+  }
+  const size_t m = pts.size();
+  std::vector<char> pair_bad(m * m, 0);
+  std::vector<char> node_bad(m, 0);
+  for (size_t i = 0; i < m; ++i) {
+    for (size_t j = i + 1; j < m; ++j) {
+      const MeasuredStageSample& lo = *pts[i];
+      const MeasuredStageSample& hi = *pts[j];
+      const double rate_lo = lo.ms / lo.work;
+      const double rate_hi = hi.ms / hi.work;
+      const bool breaks_a = hi.ms < lo.ms - 1e-12;
+      const bool breaks_b = rate_hi > rate_lo * (1.0 + 1e-12);
+      if (breaks_a || breaks_b) {
+        pair_bad[i * m + j] = 1;
+        node_bad[i] = 1;
+        node_bad[j] = 1;
+        const double ratio = breaks_a ? (lo.ms > 0 ? hi.ms / lo.ms : 0.0) : (rate_lo > 0 ? rate_hi / rate_lo : 0.0);
+        emit_work_contradiction(diffs_out, scope, cid, pass_pos, stage.stage_id, lo, hi, ratio);
+      }
+    }
+  }
+  for (size_t i = 0; i < m; ++i) {
+    if (std::fabs(w - pts[i]->work) <= 1e-12 * std::max(1.0, pts[i]->work)) {
+      res.found = true;
+      res.is_bound = false;
+      res.ms = pts[i]->ms;
+      res.ref_sample = pts[i];
+      return res;
+    }
+  }
+  if (w < pts.front()->work) {
+    if (node_bad[0]) return res;
+    res.found = true;
+    res.is_bound = true;
+    res.ms = pts.front()->ms;
+    res.linear_interp_ms = 0.0;
+    res.bound_basis = "rule(a) from measured point w=" + fmt_work_num(pts.front()->work) + " (" +
+                      fmt_work_num(pts.front()->ms) + " ms)";
+    res.ref_sample = pts.front();
+    return res;
+  }
+  if (w > pts.back()->work) {
+    if (node_bad[m - 1]) return res;
+    res.found = true;
+    res.is_bound = true;
+    res.ms = pts.back()->ms * (w / pts.back()->work);
+    res.linear_interp_ms = 0.0;
+    res.bound_basis = "rule(b) from measured point w=" + fmt_work_num(pts.back()->work) + " (" +
+                      fmt_work_num(pts.back()->ms) + " ms)";
+    res.ref_sample = pts.back();
+    return res;
+  }
+  for (size_t k = 0; k + 1 < m; ++k) {
+    if (pts[k]->work < w && w < pts[k + 1]->work) {
+      bool crosses_bad = false;
+      for (size_t i = 0; i <= k && !crosses_bad; ++i) {
+        for (size_t j = k + 1; j < m; ++j) {
+          if (pair_bad[i * m + j]) {
+            crosses_bad = true;
+            break;
+          }
+        }
+      }
+      if (crosses_bad) return res;
+      const MeasuredStageSample& lo = *pts[k];
+      const MeasuredStageSample& hi = *pts[k + 1];
+      const double bound_a = hi.ms;
+      const double bound_b = lo.ms * (w / lo.work);
+      res.found = true;
+      res.is_bound = true;
+      res.ms = std::min(bound_a, bound_b);
+      res.linear_interp_ms = lo.ms + (hi.ms - lo.ms) * ((w - lo.work) / (hi.work - lo.work));
+      res.bound_basis = std::string(bound_b < bound_a ? "rule(b)" : "rule(a)") + " over [" + fmt_work_num(lo.work) +
+                        " (" + fmt_work_num(lo.ms) + " ms), " + fmt_work_num(hi.work) + " (" +
+                        fmt_work_num(hi.ms) + " ms)]";
+      res.ref_sample = (bound_b < bound_a) ? &lo : &hi;
+      return res;
+    }
+  }
+  return res;
+}
+
 struct ScheduleResult {
   bool ok = false;
   std::string fail;
@@ -534,6 +732,7 @@ struct Scheduler {
   double t_gpu = 0, t_h2d = 0, t_d2h = 0, t_disk = 0, t_host = 0, t_cpu = 0, t_ram = 0;
   std::vector<double> slot_free;
   std::vector<RamInterval> ram_used;
+  std::vector<OffloadCandidate::StageBound> stage_bounds;
 
   // One whole-layer replacement: the matched sample and its member nodes.
   struct WholeMatch {
@@ -852,33 +1051,53 @@ struct Scheduler {
       const auto& st = *it.stage;
       const int match_rows = it.chunk_rows > 0 ? it.chunk_rows : (it.chunk == -1 ? std::max(1, total_rows) : 1);
       const int clo = it.ctx_lo, chi = it.ctx_hi == it.ctx_lo ? it.ctx_lo + 1 : it.ctx_hi;
-      const MeasuredStageSample* sample = find_sample(*speed, *hw, st, phase, pkey, clo, chi, match_rows, it.layer, cpu_threads);
+      const double w = stage_work(st);
+      const WorkBoundResult wb =
+          resolve_stage_work_bound(*speed, st, w, phase, pkey, it.layer, cpu_threads, measured_time_diffs, *scope,
+                                   *candidate_id, it.ctx_lo);
+      const MeasuredStageSample* sample =
+          wb.found ? wb.ref_sample
+                   : find_sample(*speed, *hw, st, phase, pkey, clo, chi, match_rows, it.layer, cpu_threads);
       StagePrice formula = price_stage_formula(st, *hw, cpu_threads);
       double dur = 0;
-      if (sample) {
+      if (wb.found || sample) {
+        const double measured_or_bound_ms = wb.found ? wb.ms : sample->ms;
         // Physics contradiction: zero/near-zero time for nonzero work, or
         // faster than the physical floor (work/speed), is wrong. Refuse,
         // never authorize from it.
-        if ((st.bytes > 0 || st.flops > 0) && !(sample->ms > 0)) {
+        if ((st.bytes > 0 || st.flops > 0) && !(measured_or_bound_ms > 0)) {
           *fail = "physics contradiction: measured stage reports zero time for nonzero work (stage " + st.stage_id +
                   ", layer " + std::to_string(it.layer) + ")";
           return false;
         }
-        if (formula.ok && sample->ms < formula.ms - 1e-9) {
+        if (formula.ok && measured_or_bound_ms < formula.ms - 1e-9) {
           *fail = "physics contradiction: measured stage faster than work/speed floor (stage " + st.stage_id +
                   ", layer " + std::to_string(it.layer) + ")";
           return false;
         }
-        // A matching sample prices the stage directly; the formula still
-        // runs beside it for gap comparison with the measured spread.
-        // If the formula cannot be priced (an unrelated rate unknown), the
-        // gap is skipped, never a refusal.
-        if (formula.ok) {
-          emit_measured_time_diff(measured_time_diffs, *scope, *candidate_id, it.ctx_lo, st.stage_id, formula.ms, sample->ms,
-                           sample->sample_count, sample->spread_ms);
+        // A matching sample or proven work-axis bound prices the stage
+        // directly; the formula still runs beside it for gap comparison with
+        // the measured spread. If the formula cannot be priced (an unrelated
+        // rate unknown), the gap is skipped, never a refusal.
+        if (formula.ok && sample) {
+          emit_measured_time_diff(measured_time_diffs, *scope, *candidate_id, it.ctx_lo, st.stage_id, formula.ms,
+                                  measured_or_bound_ms, sample->sample_count, sample->spread_ms);
         }
-        check_narrower_pass_diffs(measured_time_diffs, *speed, *sample, *scope, *candidate_id, it.ctx_lo, st.stage_id);
-        dur = sample->ms;
+        if (sample && !wb.is_bound && !(sample->work > 0)) {
+          check_narrower_pass_diffs(measured_time_diffs, *speed, *sample, *scope, *candidate_id, it.ctx_lo, st.stage_id);
+        }
+        if (wb.found && wb.is_bound) {
+          OffloadCandidate::StageBound sb;
+          sb.stage_id = st.stage_id;
+          sb.layer_index = it.layer;
+          sb.kernel = st.kernel;
+          sb.work = w;
+          sb.bound_ms = wb.ms;
+          sb.linear_interp_ms = wb.linear_interp_ms;
+          sb.bound_basis = wb.bound_basis;
+          stage_bounds.push_back(std::move(sb));
+        }
+        dur = measured_or_bound_ms;
       } else {
         if (!formula.ok) {
           *fail = formula.fail + " (stage " + st.stage_id + ", layer " + std::to_string(it.layer) + ")";
@@ -1416,12 +1635,14 @@ PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const Placement& p
     out.reason = sched.fail;
     return out;
   }
-  // Multi-layer whole-pass samples only cross-check the priced finish: they
-  // never replaced a stage, and a large gap is recorded for diagnosis.
+  // Multi-layer whole-pass samples only cross-check the scheduled steps'
+  // finish time: they never replace a stage, and a difference beyond the
+  // measured spread (with >= 2 samples) records compared_with = combined_steps.
   for (const auto& s : speed.measured_stage_ms) {
     if (s.placement_id != pkey || !finite_positive(s.ms)) continue;
     if (s.phase != phase) continue;
-    if (s.timing_boundary.empty() && s.covered_stages.size() >= 2) {
+    if ((s.timing_boundary.empty() && s.covered_stages.size() >= 2) ||
+        (s.timing_boundary == "pass" && s.layer_index < 0)) {
       bool used = false;
       for (const auto& b : sch.blocks) {
         if (b.sample == &s) {
@@ -1434,32 +1655,18 @@ PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const Placement& p
       if (!sample_matches_scope(s, sch.phase_ctx, sch.phase_ctx + sch.total_rows, width)) continue;
       if (s.cpu_threads != cpu_threads) continue;
       if (s.kernel.empty()) continue;
-      // Whole-pass cross-check uses the measured spread, never a fixed 25%.
-      if (s.sample_count < 2) {
-        if (measured_time_diffs && sched.ms > 0 && s.ms > 0) {
-          MeasuredTimeDiff d;
-          d.scope = scope;
-          d.candidate_id = candidate_id;
-          d.pass_pos = sch.phase_ctx;
-          d.stage_id = "pass";
-          d.formula_ms = sched.ms;
-          d.measured_ms = s.ms;
-          d.ratio = s.ms / sched.ms;
-          d.spread_ms = s.spread_ms;
-          d.sample_count = s.sample_count;
-          d.has_enough_samples = false;
-          measured_time_diffs->push_back(std::move(d));
-        }
-      } else if (std::fabs(sched.ms - s.ms) > (s.spread_ms > 0 ? s.spread_ms : 0)) {
+      const double spread = s.spread_ms > 0 ? s.spread_ms : 0.0;
+      if (s.sample_count >= 2 && std::fabs(sched.ms - s.ms) > spread) {
         if (measured_time_diffs) {
           MeasuredTimeDiff d;
+          d.compared_with = MeasuredTimeDiff::ComparedWith::combined_steps;
           d.scope = scope;
           d.candidate_id = candidate_id;
           d.pass_pos = sch.phase_ctx;
           d.stage_id = "pass";
           d.formula_ms = sched.ms;
           d.measured_ms = s.ms;
-          d.ratio = s.ms / sched.ms;
+          d.ratio = sched.ms > 0 ? s.ms / sched.ms : 0.0;
           d.spread_ms = s.spread_ms;
           d.sample_count = s.sample_count;
           d.has_enough_samples = true;
@@ -1472,6 +1679,7 @@ PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const Placement& p
   out.ms = sched.ms;
   out.has_estimates = has_estimates;
   out.all_proven = all_proven;
+  out.stage_bounds = std::move(sch.stage_bounds);
   return out;
 }
 
@@ -1688,6 +1896,7 @@ struct DecodePrice {
   double avg_ms_per_token = 0;
   bool has_estimates = false;
   bool all_proven = true;
+  std::vector<OffloadCandidate::StageBound> stage_bounds;
 };
 
 // Validates that passes cover the EXACT prompt span [base, base + rows) with
@@ -1893,6 +2102,7 @@ DecodePrice price_decode(const PhaseQuote& phase, const HardwareSpecs& hw, const
     total += ms_per_token * double(iv.context_end - iv.context_begin);
     worst = std::max(worst, ms_per_token);
     if (j == 0) out.first_round_ms = round.ms;
+    out.stage_bounds.insert(out.stage_bounds.end(), round.stage_bounds.begin(), round.stage_bounds.end());
   }
   out.ok = true;
   out.total_ms = total;
@@ -2148,6 +2358,10 @@ std::vector<OffloadCandidate> rank_candidates(const RankInputs& in, std::vector<
     }
     c.all_stage_times_measured = all_proven && !has_estimates;
     c.authorized_for_execution = quote_ok && routing_ok && all_proven && !has_estimates;
+    c.stage_bounds = std::move(pre.stage_bounds);
+    if (decode_runs) {
+      c.stage_bounds.insert(c.stage_bounds.end(), dec.stage_bounds.begin(), dec.stage_bounds.end());
+    }
     // Stamp the exact originating input key onto the ranked result so no table
     // builder or wrapper can relabel it.
     c.cpu_threads = in.cpu_threads;

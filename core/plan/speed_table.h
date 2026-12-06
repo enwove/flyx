@@ -51,6 +51,10 @@ struct MeasuredStageSample {
   int max_context_pos = 0;  // the context range: a short-context sample never matches a long stage
   int min_rows = 0;
   int max_rows = 0;
+  // Work on the step's binding resource axis (FLOPs where the stage has FLOPs,
+  // else bytes) when indexed as a per-kernel work-axis point in SpeedTable.
+  // Non-positive keeps legacy exact-scope/row matching only.
+  double work = 0;
   std::string timing_boundary;  // must match the stage's boundary
   int layer_index = -1;
   // 1 entry for a single-stage sample; several for a whole-layer sample whose

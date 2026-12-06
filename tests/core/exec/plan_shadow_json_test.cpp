@@ -73,6 +73,19 @@ int main() {
     d.spread_ms = 0.5;
     d.sample_count = 4;
     d.has_enough_samples = true;
+    plan::MeasuredTimeDiff cs;
+    cs.compared_with = plan::MeasuredTimeDiff::ComparedWith::combined_steps;
+    cs.scope = "prefill";
+    cs.candidate_id = "L0/E0/R1024";
+    cs.pass_pos = 0;
+    cs.stage_id = "pass";
+    cs.formula_ms = 12.0;
+    cs.measured_ms = 16.0;
+    cs.ratio = 16.0 / 12.0;
+    cs.spread_ms = 0.5;
+    cs.sample_count = 4;
+    cs.has_enough_samples = true;
+    r.measured_time_diff.push_back(cs);
     r.measured_time_diff.push_back(d);
     for (const bool compact : {false, true}) {
       const std::string j = plan_record_json(r, compact);
@@ -86,6 +99,8 @@ int main() {
             "populated rejected_candidates is emitted with its reason");
       check(j.find("\"measured_time_diff\"") != std::string::npos &&
                 j.find("\"narrower_pass\"") != std::string::npos &&
+                j.find("\"combined_steps\"") != std::string::npos &&
+                j.find("\"scheduled_ms\"") != std::string::npos &&
                 j.find("\"formula\"") != std::string::npos &&
                 j.find("attn_gpu") != std::string::npos && j.find("has_enough_samples") != std::string::npos,
             "populated measured_time_diff is emitted with compared_with, stage, and has_enough_samples");
