@@ -19,12 +19,13 @@ namespace flyx::exec {
 namespace {
 
 constexpr size_t kMaxStartupCacheBytes = 16u << 20;
-constexpr double kMaxStartupBudgetMs = 60000.0;
+constexpr double kMaxStartupBudgetMs = 300000.0;
 
 double block_stage_sum_tolerance_ms(size_t n_stages, double event_overhead_ms) {
   const double ov = std::max(0.004, event_overhead_ms);
-  // Summed stages add n_stages + 1 event boundaries plus block_begin/block_end outer wrappers.
-  return (double(n_stages) + 2.0) * ov + 0.015;
+  // Summed stages add n_stages + 1 event boundaries plus block_begin/block_end outer wrappers
+  // plus WDDM/event timer quantization (~35 us floor on sub-10us kernels).
+  return (double(n_stages) + 2.0) * ov + 0.035;
 }
 
 uint64_t fnv1a_64(const std::string& s) {
@@ -94,10 +95,11 @@ const interfaces::WorkStage* find_matching_stage(const std::vector<interfaces::W
   return nullptr;
 }
 
-bool has_kernel_point(const std::vector<plan::LogicalMeasurementSeries>& index, const plan::KernelScope& scope,
-                      bool depends_on_context, int rows, int context_pos, int min_samples) {
+bool has_kernel_point(const std::vector<plan::LogicalMeasurementSeries>& index, plan::BatchKind batch,
+                      const plan::KernelScope& scope, bool depends_on_context, int rows, int context_pos,
+                      int min_samples) {
   for (const auto& ls : index) {
-    if (ls.varies == plan::MeasurementSeries::Varies::bytes) continue;
+    if (ls.batch != batch || ls.varies == plan::MeasurementSeries::Varies::bytes) continue;
     const plan::KernelScope s{ls.kernel, ls.dims, ls.device, ls.precision, ls.cpu_threads};
     if (!(s == scope)) continue;
     if (depends_on_context) {
@@ -119,11 +121,11 @@ bool has_kernel_point(const std::vector<plan::LogicalMeasurementSeries>& index, 
   return false;
 }
 
-bool has_transfer_point(const std::vector<plan::LogicalMeasurementSeries>& index,
+bool has_transfer_point(const std::vector<plan::LogicalMeasurementSeries>& index, plan::BatchKind batch,
                         interfaces::WorkStage::Device dev, plan::HostMemoryClass mem_class, double bytes,
                         int min_samples) {
   for (const auto& ls : index) {
-    if (ls.varies != plan::MeasurementSeries::Varies::bytes) continue;
+    if (ls.batch != batch || ls.varies != plan::MeasurementSeries::Varies::bytes) continue;
     if (ls.device != dev || ls.host_memory_class != mem_class) continue;
     for (size_t i = 0; i < ls.points.size(); ++i) {
       if (i < ls.excluded.size() && ls.excluded[i]) continue;
@@ -498,6 +500,60 @@ ScopesToMeasure collect_scopes_to_measure(const plan::BakedState& baked,
                              st.pinned_host ? plan::HostMemoryClass::pinned : plan::HostMemoryClass::pageable);
               }
             }
+          }
+        }
+      }
+    }
+  }
+
+  // Ensure any non-context GPU stage active only above gdn_round_max_rows and <= FLYX_MAX_ROWS
+  // (such as gdn_conv/gdn_recur on [10..16]) has >= 2 grid points inside [1..FLYX_MAX_ROWS]
+  // for fused_decode two-rule series pricing (10 allows 2-sequence fused batches [9, 1]).
+  if (layer_work && n_layers > 0 && gdn_round_max_rows > 0 && gdn_round_max_rows + 2 < std::min(out.w_max, FLYX_MAX_ROWS)) {
+    bool need_split_row = false;
+    for (const auto& ke : out.kernels) {
+      if (ke.depends_on_context || (ke.stage_id != "gdn_conv" && ke.stage_id != "gdn_recur")) continue;
+      int cnt = 0;
+      for (int r : ke.rows) {
+        if (r <= FLYX_MAX_ROWS) ++cnt;
+      }
+      if (cnt == 1) {
+        need_split_row = true;
+        break;
+      }
+    }
+    const int r_split = gdn_round_max_rows + 2;
+    if (need_split_row && !candidates.empty()) {
+      const auto& cand = candidates.front();
+      for (int l = 0; l < n_layers; ++l) {
+        interfaces::LayerPlacementInput place = plan::layer_inputs_for(cand, baked, l);
+        interfaces::LayerWorkInput in;
+        in.layer_index = l;
+        in.placement = place;
+        in.shape.rows = r_split;
+        in.shape.context_pos = 0;
+        in.shape.rows_per_pass = std::max(1, cand.rows_per_pass);
+        in.shape.cpu_threads = std::max(1, baked.cpu_threads);
+        in.shape.weight_dtype = dtypes.weight;
+        in.shape.compute_dtype = dtypes.compute;
+        in.shape.kv_dtype = dtypes.kv;
+        in.shape.moe_prefill_min_rows = moe_prefill_min_rows;
+        in.shape.gdn_round_max_rows = gdn_round_max_rows;
+        const auto lw = layer_work(l, in);
+        if (!lw || !lw->valid) continue;
+        for (const auto& st : lw->stages) {
+          if (st.device != interfaces::WorkStage::Device::gpu) continue;
+          if (st.stage_id != "gdn_qkv" && st.stage_id != "gdn_conv" && st.stage_id != "gdn_recur" &&
+              st.stage_id != "gdn_o") {
+            continue;
+          }
+          const plan::KernelScope ks{st.kernel, st.dims, st.device, st.precision, std::max(1, baked.cpu_threads)};
+          const auto [ki, ai] = add_kernel(ks, st.stage_id, false, r_split, 0);
+          if (ki == SIZE_MAX) continue;
+          const double sw = plan::stage_work(st);
+          if (sw > 0) {
+            out.kernels[ki].aliases[ai].point_works.push_back({r_split, 0, sw});
+            if (ai == 0) out.kernels[ki].point_works.push_back({r_split, 0, sw});
           }
         }
       }
@@ -1252,17 +1308,31 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
       const ProbePointResult pr = ops.measure_event_overhead(std::max(10, repeats));
       if (pr.ok && pr.sample_count >= repeats && pr.max_ms >= 0) {
         report->event_overhead_ms = pr.max_ms;
+        if (!plan::is_measured_fixed_cost(speed->sync_ms)) {
+          speed->sync_ms = {pr.max_ms, plan::TimeCountedBy::measurement, pr.sample_count, "event_sync", false};
+          ++speed->version;
+        }
       } else {
         report->missing_scopes.push_back("event_overhead_ms");
       }
     }
   }
 
+  std::vector<plan::BatchKind> batch_kinds{plan::BatchKind::single};
+  if (opts.measure_fused_decode) batch_kinds.push_back(plan::BatchKind::fused_decode);
+
+  for (const plan::BatchKind target_batch : batch_kinds) {
+    const int row_cap = (target_batch == plan::BatchKind::fused_decode) ? FLYX_MAX_ROWS : std::numeric_limits<int>::max();
+    const plan::WorkPhase ms_phase =
+        (target_batch == plan::BatchKind::fused_decode) ? plan::WorkPhase::decode : plan::WorkPhase::prefill;
+    const auto& block_probe_fn =
+        (target_batch == plan::BatchKind::fused_decode) ? ops.measure_fused_block_stages : ops.measure_block_stages;
+
   // 1. Measure missing KernelScope points.
-  //    When ops.measure_block_stages is provided for GPU scopes, probe each structural block once per (r, ctx)
+  //    When block_probe_fn is provided for GPU scopes, probe each structural block once per (r, ctx)
   //    to obtain per-stage CUDA event timings and enforce Rule 1 stage-sum verification and Rule 5 KV boundary check.
   std::vector<bool> entry_handled(scopes.kernels.size(), false);
-  if (ops.measure_block_stages) {
+  if (block_probe_fn) {
     struct BlockGroup {
       std::vector<size_t> indices;
       bool depends_on_context = false;
@@ -1295,19 +1365,24 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
       const auto& ke = scopes.kernels[ki];
       if (ke.scope.device != interfaces::WorkStage::Device::gpu || ke.stage_id.empty()) continue;
       entry_handled[ki] = true;
+      const auto& kr = ke.rows.empty() ? scopes.rows : ke.rows;
+      std::vector<int> filtered_rows;
+      for (int r : kr) {
+        if (r <= row_cap) filtered_rows.push_back(r);
+      }
+      if (filtered_rows.empty()) continue;
       const std::string gk = block_group_key(ke);
       auto it = std::find_if(groups.begin(), groups.end(), [&](const auto& p) { return p.first == gk; });
       if (it == groups.end()) {
         BlockGroup bg;
         bg.indices.push_back(ki);
         bg.depends_on_context = ke.depends_on_context;
-        bg.rows = ke.rows.empty() ? scopes.rows : ke.rows;
+        bg.rows = std::move(filtered_rows);
         groups.emplace_back(gk, std::move(bg));
       } else {
         it->second.indices.push_back(ki);
         it->second.depends_on_context = it->second.depends_on_context || ke.depends_on_context;
-        const auto& kr = ke.rows.empty() ? scopes.rows : ke.rows;
-        for (int r : kr) {
+        for (int r : filtered_rows) {
           if (std::find(it->second.rows.begin(), it->second.rows.end(), r) == it->second.rows.end()) {
             it->second.rows.push_back(r);
           }
@@ -1347,7 +1422,8 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
             for (const auto& al : aliases) {
               plan::KernelScope s = ke.scope;
               s.dims = al.dims;
-              if (!has_kernel_point(index, s, ke.depends_on_context, r, ke.depends_on_context ? ctx : 0, repeats)) {
+              if (!has_kernel_point(index, target_batch, s, ke.depends_on_context, r,
+                                    ke.depends_on_context ? ctx : 0, repeats)) {
                 any_missing = true;
               }
             }
@@ -1367,7 +1443,7 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
           const uint64_t free_vram = ops.query_free_vram ? ops.query_free_vram() : 0;
           const auto& lead = scopes.kernels[bg.indices[active_gi.front()]];
           const BlockStageSample bsample =
-              ops.measure_block_stages(lead.scope, active_stage_ids, r, ctx, repeats, free_vram);
+              block_probe_fn(lead.scope, active_stage_ids, r, ctx, repeats, free_vram);
           if (bsample.vram_skipped) {
             for (size_t gi : active_gi) {
               const auto& ke = scopes.kernels[bg.indices[gi]];
@@ -1412,7 +1488,7 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
             for (size_t ai = 0; ai < aliases.size(); ++ai) {
               plan::KernelScope ks_a = ke.scope;
               ks_a.dims = aliases[ai].dims;
-              if (has_kernel_point(index, ks_a, ke.depends_on_context, r, pt_ctx, repeats)) continue;
+              if (has_kernel_point(index, target_batch, ks_a, ke.depends_on_context, r, pt_ctx, repeats)) continue;
               plan::MeasurementSeries::Point pt;
               pt.rows = r;
               pt.context_pos = pt_ctx;
@@ -1434,8 +1510,9 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
         std::vector<ScopesToMeasure::KernelEntry::Alias> aliases = ke.aliases;
         if (aliases.empty()) aliases.push_back({ke.scope.dims, ke.point_works});
         if (ke.depends_on_context) {
-          const auto& kr = ke.rows.empty() ? scopes.rows : ke.rows;
-          for (int r : kr) {
+          for (int r : bg.rows) {
+            const auto& kr = ke.rows.empty() ? scopes.rows : ke.rows;
+            if (std::find(kr.begin(), kr.end(), r) == kr.end()) continue;
             for (size_t ai = 0; ai < aliases.size(); ++ai) {
               std::vector<plan::MeasurementSeries::Point> pts;
               for (const auto& p : per_entry_alias_pts[gi][ai]) {
@@ -1444,8 +1521,8 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
               if (pts.empty()) continue;
               plan::MeasurementSeries ms;
               ms.varies = plan::MeasurementSeries::Varies::context_length;
-              ms.batch = plan::BatchKind::single;
-              ms.phase = plan::WorkPhase::prefill;
+              ms.batch = target_batch;
+              ms.phase = ms_phase;
               ms.precision = ke.scope.precision;
               ms.device = ke.scope.device;
               ms.kernel = ke.scope.kernel;
@@ -1463,8 +1540,8 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
             if (per_entry_alias_pts[gi][ai].empty()) continue;
             plan::MeasurementSeries ms;
             ms.varies = plan::MeasurementSeries::Varies::rows;
-            ms.batch = plan::BatchKind::single;
-            ms.phase = plan::WorkPhase::prefill;
+            ms.batch = target_batch;
+            ms.phase = ms_phase;
             ms.precision = ke.scope.precision;
             ms.device = ke.scope.device;
             ms.kernel = ke.scope.kernel;
@@ -1481,13 +1558,18 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
     }
   }
 
-  // Remaining scopes (CPU kernels, or GPU scopes when ops.measure_block_stages is null).
+  // Remaining scopes (CPU kernels, or GPU scopes when block_probe_fn is null).
   for (size_t ki = 0; ki < scopes.kernels.size(); ++ki) {
     if (entry_handled[ki]) continue;
     const auto& entry = scopes.kernels[ki];
     std::vector<ScopesToMeasure::KernelEntry::Alias> aliases = entry.aliases;
     if (aliases.empty()) aliases.push_back({entry.scope.dims, entry.point_works});
-    const auto& active_rows = entry.rows.empty() ? scopes.rows : entry.rows;
+    const auto& raw_rows = entry.rows.empty() ? scopes.rows : entry.rows;
+    std::vector<int> active_rows;
+    for (int r : raw_rows) {
+      if (r <= row_cap) active_rows.push_back(r);
+    }
+    if (active_rows.empty()) continue;
     auto scope_for_alias = [&](const ScopesToMeasure::KernelEntry::Alias& a) {
       plan::KernelScope s = entry.scope;
       s.dims = a.dims;
@@ -1503,7 +1585,7 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
           const int r = active_rows[ri];
           bool all_cached = true;
           for (size_t ai = 0; ai < aliases.size(); ++ai) {
-            if (!has_kernel_point(index, scope_for_alias(aliases[ai]), true, r, ctx, repeats)) {
+            if (!has_kernel_point(index, target_batch, scope_for_alias(aliases[ai]), true, r, ctx, repeats)) {
               all_cached = false;
               break;
             }
@@ -1530,7 +1612,7 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
           }
           for (size_t ai = 0; ai < aliases.size(); ++ai) {
             const auto ks_a = scope_for_alias(aliases[ai]);
-            if (has_kernel_point(index, ks_a, true, r, ctx, repeats)) continue;
+            if (has_kernel_point(index, target_batch, ks_a, true, r, ctx, repeats)) continue;
             plan::MeasurementSeries::Point pt;
             pt.rows = r;
             pt.context_pos = ctx;
@@ -1551,8 +1633,8 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
           if (row_alias_pts[ri][ai].empty()) continue;
           plan::MeasurementSeries ms;
           ms.varies = plan::MeasurementSeries::Varies::context_length;
-          ms.batch = plan::BatchKind::single;
-          ms.phase = plan::WorkPhase::prefill;
+          ms.batch = target_batch;
+          ms.phase = ms_phase;
           ms.precision = entry.scope.precision;
           ms.device = entry.scope.device;
           ms.kernel = entry.scope.kernel;
@@ -1570,7 +1652,7 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
       for (int r : active_rows) {
         bool all_cached = true;
         for (size_t ai = 0; ai < aliases.size(); ++ai) {
-          if (!has_kernel_point(index, scope_for_alias(aliases[ai]), false, r, 0, repeats)) {
+          if (!has_kernel_point(index, target_batch, scope_for_alias(aliases[ai]), false, r, 0, repeats)) {
             all_cached = false;
             break;
           }
@@ -1597,7 +1679,7 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
         }
         for (size_t ai = 0; ai < aliases.size(); ++ai) {
           const auto ks_a = scope_for_alias(aliases[ai]);
-          if (has_kernel_point(index, ks_a, false, r, 0, repeats)) continue;
+          if (has_kernel_point(index, target_batch, ks_a, false, r, 0, repeats)) continue;
           plan::MeasurementSeries::Point pt;
           pt.rows = r;
           pt.context_pos = 0;
@@ -1614,8 +1696,8 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
         if (alias_pts[ai].empty()) continue;
         plan::MeasurementSeries ms;
         ms.varies = plan::MeasurementSeries::Varies::rows;
-        ms.batch = plan::BatchKind::single;
-        ms.phase = plan::WorkPhase::prefill;
+        ms.batch = target_batch;
+        ms.phase = ms_phase;
         ms.precision = entry.scope.precision;
         ms.device = entry.scope.device;
         ms.kernel = entry.scope.kernel;
@@ -1634,7 +1716,7 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
   for (const auto& ts : scopes.transfers) {
     std::vector<plan::MeasurementSeries::Point> new_pts;
     for (double bytes : scopes.transfer_bytes) {
-      if (has_transfer_point(index, ts.device, ts.memory_class, bytes, repeats)) {
+      if (has_transfer_point(index, target_batch, ts.device, ts.memory_class, bytes, repeats)) {
         ++report->scopes_reused_from_cache;
         continue;
       }
@@ -1659,13 +1741,33 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
     if (!new_pts.empty()) {
       plan::MeasurementSeries ms;
       ms.varies = plan::MeasurementSeries::Varies::bytes;
-      ms.batch = plan::BatchKind::single;
+      ms.batch = target_batch;
       ms.device = ts.device;
       ms.host_memory_class = ts.memory_class;
       ms.points = std::move(new_pts);
       std::string diag;
       plan::insert_measurement_series(*speed, ms, &diag);
       ++speed->version;
+    }
+  }
+  }  // for (target_batch : batch_kinds)
+
+  // Measure real DMA copy_start_ms when transfers are needed and copy_start_ms is not cached.
+  if (!scopes.transfers.empty() &&
+      (!plan::is_measured_fixed_cost(speed->copy_start_ms) || speed->copy_start_ms.sample_count < repeats)) {
+    if (!budget_ok() || !ops.measure_pcie) {
+      report->missing_scopes.push_back("copy_start_ms");
+    } else {
+      const ProbePointResult pr =
+          ops.measure_pcie(interfaces::WorkStage::Device::pcie_h2d, plan::HostMemoryClass::pinned, 4096.0, repeats);
+      if (pr.ok && pr.sample_count >= repeats && pr.min_ms >= 0) {
+        speed->copy_start_ms = {pr.min_ms, plan::TimeCountedBy::measurement, pr.sample_count,
+                                "pcie_h2d_4k_launch", false};
+        ++speed->version;
+        ++report->scopes_measured;
+      } else {
+        report->missing_scopes.push_back("copy_start_ms");
+      }
     }
   }
 
@@ -1772,16 +1874,19 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
   verify_residency_dir(plan::ResidencySeries::Direction::shrink, scopes.residency_shrink_bytes);
   verify_residency_dir(plan::ResidencySeries::Direction::grow, scopes.residency_grow_bytes);
 
-  for (const auto& t : scopes.transfers) {
-    if (scopes.transfer_bytes.size() < 2) {
-      if (!scopes.transfer_bytes.empty()) {
-        report->missing_scopes.push_back(transfer_scope_text(t.device, t.memory_class, 0) + " (<2 points)");
+  for (const plan::BatchKind target_batch : batch_kinds) {
+    const plan::TimeSource ts_batch(*speed, target_batch);
+    for (const auto& t : scopes.transfers) {
+      if (scopes.transfer_bytes.size() < 2) {
+        if (!scopes.transfer_bytes.empty()) {
+          report->missing_scopes.push_back(transfer_scope_text(t.device, t.memory_class, 0) + " (<2 points)");
+        }
+        continue;
       }
-      continue;
-    }
-    for (double bytes : scopes.transfer_bytes) {
-      const auto b = ts.pcie_transfer_ms(t.device, t.memory_class, bytes);
-      if (!b.ok) report->missing_scopes.push_back(b.missing);
+      for (double bytes : scopes.transfer_bytes) {
+        const auto b = ts_batch.pcie_transfer_ms(t.device, t.memory_class, bytes);
+        if (!b.ok) report->missing_scopes.push_back(b.missing);
+      }
     }
   }
 
@@ -1806,35 +1911,48 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
   }
 
   // Check if any required scope's logical series was completely invalidated by rule(a) contradictions.
-  for (const auto& entry : scopes.kernels) {
-    const auto& active_rows = entry.rows.empty() ? scopes.rows : entry.rows;
-    const auto& active_ctxs =
-        entry.depends_on_context ? (entry.context_points.empty() ? scopes.context_points : entry.context_points)
-                                 : std::vector<int>{0};
-    if (!entry.depends_on_context && active_rows.size() < 2) {
-      report->ok = false;
-      const std::string lbl = format_kernel_scope(entry.scope);
-      report->missing_scopes.push_back(lbl + " (<2 points)");
-      report->refusal_reason = "startup measurement refused: <2 points in series: " + lbl;
-      return false;
-    }
-    if (entry.depends_on_context && active_ctxs.size() < 2) {
-      report->ok = false;
-      const std::string lbl = format_kernel_scope(entry.scope);
-      report->missing_scopes.push_back(lbl + " (<2 context points)");
-      report->refusal_reason = "startup measurement refused: <2 context points in series: " + lbl;
-      return false;
-    }
-    for (int r : active_rows) {
-      const int ctx = active_ctxs.front();
-      const double exact_w = entry.work_for(r, ctx);
-      const double w = exact_w > 0 ? exact_w : probe_work_coord(entry.scope, entry.depends_on_context, r, ctx);
-      const auto b = ts.stage_ms(entry.scope, w, r, ctx);
-      if (!b.ok) {
+  for (const plan::BatchKind target_batch : batch_kinds) {
+    const plan::TimeSource ts_batch(*speed, target_batch);
+    const int row_cap = (target_batch == plan::BatchKind::fused_decode) ? FLYX_MAX_ROWS : std::numeric_limits<int>::max();
+    for (const auto& entry : scopes.kernels) {
+      const auto& raw_rows = entry.rows.empty() ? scopes.rows : entry.rows;
+      std::vector<int> active_rows;
+      for (int r : raw_rows) {
+        if (r <= row_cap) active_rows.push_back(r);
+      }
+      if (active_rows.empty()) continue;
+      const auto& active_ctxs =
+          entry.depends_on_context ? (entry.context_points.empty() ? scopes.context_points : entry.context_points)
+                                   : std::vector<int>{0};
+      if (!entry.depends_on_context && active_rows.size() < 2) {
         report->ok = false;
-        report->missing_scopes.push_back(b.missing);
-        report->refusal_reason = "startup measurement refused: physical contradiction invalidated scope: " + b.missing;
+        const std::string lbl = format_kernel_scope(entry.scope);
+        report->missing_scopes.push_back(lbl + " (<2 points)");
+        report->refusal_reason = "startup measurement refused: <2 points in series: " + lbl + " (batch=" +
+                                 std::to_string(int(target_batch)) + ", count=" +
+                                 std::to_string(active_rows.size()) + ", row0=" +
+                                 std::to_string(active_rows.empty() ? -1 : active_rows.front()) + ")";
         return false;
+      }
+      if (entry.depends_on_context && active_ctxs.size() < 2) {
+        report->ok = false;
+        const std::string lbl = format_kernel_scope(entry.scope);
+        report->missing_scopes.push_back(lbl + " (<2 context points)");
+        report->refusal_reason = "startup measurement refused: <2 context points in series: " + lbl;
+        return false;
+      }
+      for (int r : active_rows) {
+        const int ctx = active_ctxs.front();
+        const double exact_w = entry.work_for(r, ctx);
+        const double w = exact_w > 0 ? exact_w : probe_work_coord(entry.scope, entry.depends_on_context, r, ctx);
+        const auto b = ts_batch.stage_ms(entry.scope, w, r, ctx);
+        if (!b.ok) {
+          report->ok = false;
+          report->missing_scopes.push_back(b.missing);
+          report->refusal_reason =
+              "startup measurement refused: physical contradiction invalidated scope: " + b.missing;
+          return false;
+        }
       }
     }
   }

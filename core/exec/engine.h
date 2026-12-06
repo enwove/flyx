@@ -557,7 +557,10 @@ class Engine {
                                  const plan::PassPricer& pricer, const plan::MoveCost& moves,
                                  const plan::PlanDomain& single_domain, const plan::PlanDomain& fused_domain,
                                  std::span<const plan::LayerResidency> r0_residency, const std::string& reason,
-                                 std::string* err = nullptr);
+                                 std::string* err = nullptr,
+                                 const plan::PassPricer* fused_pricer = nullptr,
+                                 const plan::MoveCost* fused_moves = nullptr,
+                                 const plan::SpeedTable* speed = nullptr);
 
   // ---- a request's plan (core/plan/request_plan.h; core/exec/request_plans.cpp) -------------
   // At each request's boundary the engine can move to the expert residency and session placement the request's

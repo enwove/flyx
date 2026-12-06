@@ -28,6 +28,7 @@ void gdn_rows(const BatchPass& bp, const GdnBlock& g, bool fused) {
   const int H = g.hidden, R = bp.rows, C = gd.C(), vd = g.v_width();
   const int ldu = bp.seq[0].s->m->need.lora;
   cudaStream_t st = v.L.st;
+  probe_stage(bp.seq[0], "gdn_qkv", st);
   if (g.lora) {  // the producer's float32 rows (beside a fused one's staged ones) for the adapters (gdn_layer)
     norm_project_adapted(v, R, g.norm, g.w_in, g.n_in(), H, fused_mixer, g.lora, 4, ldu);
     const int out[4] = {C, vd, gd.nv, gd.nv};
@@ -46,6 +47,7 @@ void gdn_rows(const BatchPass& bp, const GdnBlock& g, bool fused) {
       }
     }
     if (all_fit) {
+      probe_stage(bp.seq[0], "gdn_round", st);
       for (size_t i = 0; i < bp.seq.size(); ++i) {
         const Pass& ps = bp.seq[i];
         flyx_seq* s = ps.s;
@@ -59,6 +61,7 @@ void gdn_rows(const BatchPass& bp, const GdnBlock& g, bool fused) {
                   g.lora ? v.b.act + size_t(bp.first[i]) * vd : nullptr);
       }
       if (g.lora) lora_begin(v, g.lora.a_out, g.lora.rank, v.b.act, vd, vd, R, ldu, v.L);
+      probe_stage(bp.seq[0], "gdn_o", st);
       gemm_presplit(g.w_out, H, vd, v.b.x, H, R, true, v.L);
       if (g.lora) lora_out_end(v, g.lora, 4, v.b.act, vd, vd, H, R, ldu, v.L);
       return;
@@ -74,12 +77,15 @@ void gdn_rows(const BatchPass& bp, const GdnBlock& g, bool fused) {
     const bool direct = ps.p->width == 0;  // plain decoding writes the next window and state in the pass
     const int next = direct ? kSlotNext : -1;
     const GdnBufs& bf = sb.replay;
+    probe_stage(bp.seq[0], "gdn_conv", st);
     gdn_conv(proj, v.ld_proj, g.conv_w, sb.win, sb.w_stride, kSlotCur, next, kSkipIfStopped, bf, kSlotCur, s->P,
              ps.rows, st);
     gdn_prep(bf, kSlotCur, b, a, v.ld_proj, g.A_log, g.dt_bias, s->P, ps.rows, st);
+    probe_stage(bp.seq[0], "gdn_recur", st);
     gdn_recur(sb.S, sb.s_stride, kSlotCur, next, bf, kSlotCur, s->P, v.b.gdn_o + size_t(bp.first[i]) * vd, ps.rows,
               nullptr, direct ? kSkipIfStopped : kSkipNever, st);
   }
+  probe_stage(bp.seq[0], "gdn_o", st);
   gdn_out_project(v, g, R, fused);
   if (g.lora) lora_out(v, g.lora, 4, v.b.act, vd, vd, H, R, ldu, v.L);
 }
@@ -89,6 +95,7 @@ void attn_rows(const BatchPass& bp, const AttnBlock& a, bool fused) {
   const int H = a.hidden, R = bp.rows, nh = a.nh, nkv = a.nkv, hd = a.hd, w = nh * hd;
   const int ldu = bp.seq[0].s->m->need.lora;
   cudaStream_t st = v.L.st;
+  probe_stage(bp.seq[0], "attn_qkv", st);
   if (a.lora) {  // the producer's float32 rows, which the adapters read (attn_layer)
     norm_project_adapted(v, R, a.norm, a.w_in, a.n_in(), H, fused, a.lora, 3, ldu);
     const int out[3] = {a.q_width(), nkv * hd, nkv * hd};  // q's covers the gate's rows (with one)
@@ -102,9 +109,11 @@ void attn_rows(const BatchPass& bp, const AttnBlock& a, bool fused) {
     const KvBuf& kb = s->kv[size_t(a.kv)];
     const float* proj = v.b.proj + size_t(bp.first[i]) * v.ld_proj;
     float* q = v.b.qbuf + size_t(bp.first[i]) * w;
+    probe_stage(bp.seq[0], "attn_qkv", st);
     attn_prep(proj, v.ld_proj, 0, a.q_width(), a.q_width() + nkv * hd, a.q_norm.w, a.k_norm.w, a.q_norm.offset,
               a.q_norm.eps, a.theta, a.rot, nh, nkv, hd, ps.rows, s->P, kPosPosition, false, q, kb.ref(), st, 0,
               nullptr, 0, CanvasKeys{}, a.mrope());
+    probe_stage(bp.seq[0], "attn_gpu", st);
     if (ps.reads_cache(kb)) {
       s->stage_before(kb, 0, ps.rows, st);  // all its positions in host memory
       attention(q, kb.staged(), nh, nkv, hd, ps.rows, true, 0, 1.f / std::sqrt(float(hd)), s->P,
@@ -125,6 +134,7 @@ void attn_rows(const BatchPass& bp, const AttnBlock& a, bool fused) {
     }
   }
   if (a.lora) lora_begin(v, a.lora.a_out, a.lora.rank, v.b.act, w, w, R, ldu, v.L);
+  probe_stage(bp.seq[0], "attn_o", st);
   gemm(v.b.act, w, a.w_out, H, w, v.b.x, H, R, true, v.L);
   if (a.lora) lora_out_end(v, a.lora, FLYX_LIN_O, v.b.act, w, w, H, R, ldu, v.L);
 }
@@ -559,6 +569,20 @@ void run_batch(const BatchPass& bp) {
       run_node(ps, ps.p->nodes[j], ps.p->block[j]);
     }
   }
+}
+
+bool run_batch_block(const BatchPass& bp, const Block* blk, bool fused) {
+  if (!blk || bp.seq.empty() || bp.seq[0].s->m->need.hc_streams > 0) return false;
+  if (const auto* g = std::get_if<GdnBlock>(blk)) {
+    gdn_rows(bp, *g, fused);
+    return true;
+  }
+  if (const auto* a = std::get_if<AttnBlock>(blk)) {
+    if (a->index_state >= 0 || a->sinks || a->window) return false;
+    attn_rows(bp, *a, fused);
+    return true;
+  }
+  return false;
 }
 
 }  // namespace flyx::cuda

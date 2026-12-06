@@ -549,6 +549,7 @@ int startup_measure_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, fl
   const int R = req->rows;
   const int ctx = req->context_pos;
   const int n = std::max<int>(3, req->repeats);
+  const bool is_fused_batch = (req->force_round == 2) && (R <= FLYX_MAX_ROWS);
   const bool is_round = (req->force_round != 0) && (R <= FLYX_MAX_ROWS);
   const int moe_switch = query_moe_switch_rows(m);
   const Block& blk = m->blocks[size_t(req->block_index)];
@@ -649,6 +650,46 @@ int startup_measure_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, fl
       return fail(out->error);
     }
 
+    std::optional<flyx_seq> s2_opt;
+    struct S2Guard {
+      std::optional<flyx_seq>& s2;
+      ~S2Guard() {
+        if (s2.has_value()) s2->st = nullptr;
+      }
+    } s2_guard{s2_opt};
+    const bool use_batch_block =
+        is_fused_batch && m->need.hc_streams == 0 && R >= 2 && req->bypass_cold_cpu != 2 &&
+        (std::holds_alternative<GdnBlock>(blk) ||
+         (std::holds_alternative<AttnBlock>(blk) && std::get<AttnBlock>(blk).index_state < 0 &&
+          !std::get<AttnBlock>(blk).sinks && !std::get<AttnBlock>(blk).window));
+    if (use_batch_block) {
+      s2_opt.emplace();
+      flyx_seq& s2 = *s2_opt;
+      s2.m = m;
+      s2.st = s.st;
+      s2.max_ctx = probe_ctx;
+      s2.cap = probe_ctx;
+      s2.position = ctx;
+      s2.rows_cap = R;
+      s2.pass_cap = R;
+      s2.device_positions = probe_ctx;
+      s2.ld_proj = m->need.proj;
+      s2.ld_act = m->need.act;
+      s2.ld_feats = m->need.feats;
+      s2.ld_ckv = m->need.ckv;
+      s2.P = s2.alloc<DevParams>(1);
+      CK(cudaMemcpyAsync(s2.P, &hp, sizeof(DevParams), cudaMemcpyHostToDevice, s.st));
+      s2.gdn.resize(m->states.gdn.size());
+      s2.sconv.resize(m->states.sconv.size());
+      s2.index_bufs.resize(m->states.index.size());
+      s2.kv.resize(m->states.kv.size());
+      if (const auto* g = std::get_if<GdnBlock>(&blk)) {
+        alloc_probe_gdn(s2, m, g->state);
+      } else if (const auto* a = std::get_if<AttnBlock>(&blk)) {
+        alloc_probe_kv(s2, m, a->kv, probe_ctx);
+      }
+    }
+
     StageCollector collector;
     GateHandle gate;
     gate.alloc();
@@ -687,6 +728,38 @@ int startup_measure_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, fl
       res_state.x_cur = rv.b.x;
       if (m->need.max_bank > 0) res_state.res_n = std::min(1, m->need.max_bank);
       if (m->need.max_loop_rank > 0) res_state.loop_n = 1;
+      if (use_batch_block && s2_opt.has_value()) {
+        const int gdn_max = sm90_or_newer() ? 8 : 0;
+        const bool gdn_non_round = std::holds_alternative<GdnBlock>(blk) && gdn_max > 0 && R > gdn_max + 1;
+        const int r0 = gdn_non_round ? (R - 1) : (R / 2);
+        const int r1 = R - r0;
+        Pass ps0{};
+        ps0.p = &dummy_plan;
+        ps0.s = &s;
+        ps0.rows = r0;
+        ps0.round = true;
+        ps0.v = rv;
+        ps0.res = &res_state;
+        if (with_probe) ps0.stage_probe = {&StageCollector::on_enter, &collector};
+        Pass ps1 = ps0;
+        ps1.s = &(*s2_opt);
+        ps1.rows = r1;
+        ps1.stage_probe = {};
+        BatchPass bp;
+        bp.seq = {ps0, ps1};
+        bp.first = {0, r0};
+        bp.v = rv;
+        bp.rows = R;
+        if (with_probe) CK(cudaEventRecord(block_begin, s.st));
+        if (!run_batch_block(bp, &blk, req->fused != 0)) {
+          throw std::runtime_error("startup_measure_stages: run_batch_block refused");
+        }
+        if (with_probe) {
+          CK(cudaEventRecord(stage_end, s.st));
+          CK(cudaEventRecord(block_end, s.st));
+        }
+        return;
+      }
       Pass ps{};
       ps.p = &dummy_plan;
       ps.s = &s;
@@ -847,10 +920,64 @@ int startup_measure_cpu_moe(flyx_bmodel* m, int32_t block_index, int32_t rows, i
     const float beta = moe_situ_beta(f->act);
     const float linear_beta = moe_situ_linear_beta(f->act);
 
-    // Real model ColdMatrix path when CPU cold experts are attached directly to the block.
-    if (f->cold_gu && f->cold_down && f->cold_gu->cold_count > 0) {
-      const int n_exp = f->cold_gu->cold_count;
-      const int first = f->cold_gu->first;
+    // Real model ColdMatrix path (used directly when CPU offload is open, or via a dtype-exact
+    // temporary ColdMatrix when ColdPool split-plane kernels don't cover e.g. IQ4_XS).
+    const ColdMatrix* gu_ptr = (f->cold_gu && f->cold_down && f->cold_gu->cold_count > 0) ? f->cold_gu.get() : nullptr;
+    const ColdMatrix* dn_ptr = (gu_ptr && f->cold_down) ? f->cold_down.get() : nullptr;
+    const ColdMatrix* up_ptr = (gu_ptr && f->separate_gate_up) ? f->cold_up.get() : nullptr;
+
+    const bool vec_rounds = (m->opt.kernels.moe_nvfp4_rounds == kNvfp4RoundsVec);
+    const int gu_dtype = f->gate_up.packed() ? f->gate_up.blk.dtype
+                         : (vec_rounds ? FLYX_DT_NVFP4 : FLYX_DT_GGML_NVFP4);
+    const int up_dtype = f->separate_gate_up ? (f->up.packed() ? f->up.blk.dtype : gu_dtype) : gu_dtype;
+    const int down_dtype = f->down.packed() ? f->down.blk.dtype
+                           : (vec_rounds ? FLYX_DT_NVFP4 : FLYX_DT_GGML_NVFP4);
+
+    std::unique_ptr<ColdMatrix> synth_gu, synth_up, synth_dn;
+    const bool use_split_plane = !gu_ptr && cold_split_dot_type(gu_dtype) && cold_split_dot_type(down_dtype);
+    if (!gu_ptr && !use_split_plane) {
+      const int n_active = std::min(n_slots, std::max(1, f->n_experts));
+      auto make_synth_cm = [&](int dt, int r_dim, int c_dim) -> std::unique_ptr<ColdMatrix> {
+        const size_t bv = (dt == FLYX_DT_BF16) ? 1u : size_t(flyx_block_values(dt));
+        const size_t bb = (dt == FLYX_DT_BF16) ? 2u : size_t(flyx_block_bytes(dt));
+        if (bv == 0 || bb == 0 || (size_t(c_dim) % bv) != 0) return nullptr;
+        const size_t row_stride = (size_t(c_dim) / bv) * bb;
+        const size_t total_rows = size_t(n_active) * size_t(r_dim);
+        flyx_tensor_view tv{};
+        tv.ndim = 3;
+        tv.shape[0] = n_active;
+        tv.shape[1] = r_dim;
+        tv.shape[2] = c_dim;
+        tv.dtype = dt;
+        tv.nbytes = total_rows * row_stride;
+        flyx_weight fw{};
+        fw.t = &tv;
+        fw.activations = FLYX_ACT_Q8;
+        ExpertLayout lay{};
+        lay.format = (dt == FLYX_DT_BF16) ? ExpertLayout::bf16_rows : ExpertLayout::ggml_blocks;
+        lay.rows = total_rows;
+        auto cm = std::make_unique<ColdMatrix>(fw, 0, lay, /*keep_data=*/false);
+        cm->data.assign(tv.nbytes, 0x3c);
+        cm->resolve(m->opt.expert_simd, m->opt.expert_integer, m->opt.expert_cpu_kernels,
+                    m->opt.kernels.moe_situ == kSituExact);
+        return cm;
+      };
+      const int gu_r = f->separate_gate_up ? I : 2 * I;
+      synth_gu = make_synth_cm(gu_dtype, gu_r, H);
+      synth_dn = make_synth_cm(down_dtype, H, I);
+      if (f->separate_gate_up) synth_up = make_synth_cm(up_dtype, I, H);
+      if (!synth_gu || !synth_dn || (f->separate_gate_up && !synth_up)) {
+        copy_err(out->error, "startup_measure_cpu_moe: expert dtype unsupported by ColdMatrix/ColdPool kernels");
+        return fail(out->error);
+      }
+      gu_ptr = synth_gu.get();
+      dn_ptr = synth_dn.get();
+      up_ptr = f->separate_gate_up ? synth_up.get() : nullptr;
+    }
+
+    if (gu_ptr && dn_ptr) {
+      const int n_exp = gu_ptr->cold_count;
+      const int first = gu_ptr->first;
       const int n_active = std::min(n_slots, n_exp);
       std::vector<int> group_ids(static_cast<size_t>(n_active));
       std::vector<int> slots(static_cast<size_t>(n_slots));
@@ -873,13 +1000,13 @@ int startup_measure_cpu_moe(flyx_bmodel* m, int32_t block_index, int32_t rows, i
       std::vector<float> output(static_cast<size_t>(n_slots) * size_t(H), 0.0f);
 
       auto run_one = [&]() {
-        if (f->cold_gu->uses_quant()) {
+        if (gu_ptr->uses_quant()) {
           for (int r = 0; r < rows; ++r) {
-            f->cold_gu->quantize(values.data() + size_t(r) * H, quant.data() + size_t(r) * ((H + 31) / 32));
+            gu_ptr->quantize(values.data() + size_t(r) * H, quant.data() + size_t(r) * ((H + 31) / 32));
           }
         }
-        const ColdVisit visit{f->cold_gu.get(),
-                              f->cold_down.get(),
+        const ColdVisit visit{gu_ptr,
+                              dn_ptr,
                               groups,
                               beta,
                               linear_beta,
@@ -889,12 +1016,12 @@ int startup_measure_cpu_moe(flyx_bmodel* m, int32_t block_index, int32_t rows, i
                               down_quant.data(),
                               output.data(),
                               [&](int slot) {
-                                if (f->cold_down->uses_quant()) {
-                                  f->cold_down->quantize(act.data() + size_t(slot) * I,
-                                                         down_quant.data() + size_t(slot) * ((I + 31) / 32));
+                                if (dn_ptr->uses_quant()) {
+                                  dn_ptr->quantize(act.data() + size_t(slot) * I,
+                                                   down_quant.data() + size_t(slot) * ((I + 31) / 32));
                                 }
                               },
-                              f->separate_gate_up ? f->cold_up.get() : nullptr,
+                              up_ptr,
                               nullptr,
                               nullptr};
         cold_visit(pool, visit);
@@ -919,11 +1046,6 @@ int startup_measure_cpu_moe(flyx_bmodel* m, int32_t block_index, int32_t rows, i
     }
 
     // Mapped/resident model path: run the real split-plane ColdPool kernels at exact dtype & dims.
-    const bool vec_rounds = (m->opt.kernels.moe_nvfp4_rounds == kNvfp4RoundsVec);
-    const int gu_dtype = f->gate_up.packed() ? f->gate_up.blk.dtype
-                         : (vec_rounds ? FLYX_DT_NVFP4 : FLYX_DT_GGML_NVFP4);
-    const int down_dtype = f->down.packed() ? f->down.blk.dtype
-                           : (vec_rounds ? FLYX_DT_NVFP4 : FLYX_DT_GGML_NVFP4);
     if (!cold_split_dot_type(gu_dtype) || !cold_split_dot_type(down_dtype)) {
       copy_err(out->error, "startup_measure_cpu_moe: expert dtype unsupported by ColdPool kernels");
       return fail(out->error);

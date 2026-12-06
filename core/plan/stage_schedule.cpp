@@ -897,6 +897,10 @@ struct Scheduler {
             stage_time_bounds.push_back(std::move(sb));
           }
           dur = measured_or_bound_ms;
+        } else if (st.device == Device::gpu && st.stage_id == "kv_writeback" && st.kernel.empty() &&
+                   !(st.flops > 0)) {
+          // GPU KV writeback occurs inline inside the preceding mixer/attention write when no separate kernel is modeled.
+          dur = 0.0;
         } else if (st.device == Device::gpu || st.device == Device::cpu) {
           *fail = unmeasured_scope_reason(st, it.layer, phase, *pkey, cpu_threads, nullptr);
           return false;

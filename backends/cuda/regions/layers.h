@@ -138,4 +138,8 @@ inline const TreeRows* tree_of(const Pass& ps) { return ps.round && ps.p->tree ?
 // After a tree round's accept: its accepted path to rows 0 .. n in every cache and buffer read after it.
 void compact_path(const Pass& ps);
 
+// Runs a single target GdnBlock or standard AttnBlock across multiple sequences via run_batch's kernels.
+// Returns false if the block uses single-sequence/serialized execution (MoE, QSA, windowed/sinks, HC).
+bool run_batch_block(const BatchPass& bp, const Block* blk, bool fused);
+
 }  // namespace flyx::cuda

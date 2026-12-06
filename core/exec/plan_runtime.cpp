@@ -397,7 +397,8 @@ PlanTableManager::Metrics PlanTableManager::metrics() const {
 PlanTableManager::BuildResult PlanTableManager::build_tables_from_memory(
     const plan::BakedState& baked, const plan::MemoryTable& memory_table, const plan::PassPricer& pricer,
     const plan::MoveCost& moves, const plan::PlanDomain& single_domain, const plan::PlanDomain& fused_domain,
-    std::span<const plan::LayerResidency> r0_residency, const std::string& reason) {
+    std::span<const plan::LayerResidency> r0_residency, const std::string& reason,
+    const plan::PassPricer* fused_pricer, const plan::MoveCost* fused_moves) {
   (void)baked;
   BuildResult out;
   const double t0 = os::now_ms();
@@ -410,8 +411,10 @@ PlanTableManager::BuildResult PlanTableManager::build_tables_from_memory(
     out.build_ms = std::max(0.0, os::now_ms() - t0);
     return out;
   }
+  const plan::PassPricer& f_pricer = fused_pricer ? *fused_pricer : pricer;
+  const plan::MoveCost& f_moves = fused_moves ? *fused_moves : moves;
   std::string missing_fused;
-  auto fused_opt = plan::PlanTable::build(fused_domain, memory_table, pricer, moves, plan::choose, &missing_fused,
+  auto fused_opt = plan::PlanTable::build(fused_domain, memory_table, f_pricer, f_moves, plan::choose, &missing_fused,
                                           reason, nullptr, r0_residency, r0_residency);
   if (!fused_opt) {
     out.ok = false;

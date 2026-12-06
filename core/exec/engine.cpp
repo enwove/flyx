@@ -7130,7 +7130,8 @@ bool Engine::rebuild_step4_plan_tables(const plan::BakedState& baked,
                                        const plan::PassPricer& pricer, const plan::MoveCost& moves,
                                        const plan::PlanDomain& single_domain, const plan::PlanDomain& fused_domain,
                                        std::span<const plan::LayerResidency> r0_residency, const std::string& reason,
-                                       std::string* err) {
+                                       std::string* err, const plan::PassPricer* fused_pricer,
+                                       const plan::MoveCost* fused_moves, const plan::SpeedTable* speed) {
   if (!memory_table) {
     if (err) *err = "rebuild_step4_plan_tables: null MemoryTable";
     return false;
@@ -7140,22 +7141,31 @@ bool Engine::rebuild_step4_plan_tables(const plan::BakedState& baked,
     std::shared_ptr<const plan::MemoryTable> memory_table;
     plan::PassPricer pricer;
     plan::MoveCost moves;
+    std::optional<plan::PassPricer> fused_pricer;
+    std::optional<plan::MoveCost> fused_moves;
     plan::PlanDomain single_domain;
     plan::PlanDomain fused_domain;
     std::vector<plan::LayerResidency> r0;
   };
   auto inputs = std::make_shared<BuildInputs>(BuildInputs{
-      std::move(memory_table), pricer, moves, single_domain, fused_domain,
+      std::move(memory_table),
+      pricer,
+      moves,
+      fused_pricer ? std::optional<plan::PassPricer>(*fused_pricer) : std::nullopt,
+      fused_moves ? std::optional<plan::MoveCost>(*fused_moves) : std::nullopt,
+      single_domain,
+      fused_domain,
       std::vector<plan::LayerResidency>(r0_residency.begin(), r0_residency.end())});
   step4_table_mgr_->start(
       [inputs](const plan::BakedState& b, const plan::SpeedTable&, const std::string& r) {
         return exec::PlanTableManager::build_tables_from_memory(
-            b, *inputs->memory_table, inputs->pricer, inputs->moves, inputs->single_domain,
-            inputs->fused_domain, inputs->r0, r);
+            b, *inputs->memory_table, inputs->pricer, inputs->moves, inputs->single_domain, inputs->fused_domain,
+            inputs->r0, r, inputs->fused_pricer ? &*inputs->fused_pricer : nullptr,
+            inputs->fused_moves ? &*inputs->fused_moves : nullptr);
       },
       /*debounce_ms=*/25);
-  plan::SpeedTable st;
-  const bool ok = step4_table_mgr_->rebuild_now(baked, st, reason);
+  plan::SpeedTable empty_st;
+  const bool ok = step4_table_mgr_->rebuild_now(baked, speed ? *speed : empty_st, reason);
   if (!ok) {
     const auto m = step4_table_mgr_->metrics();
     if (err) *err = m.last_refusal;

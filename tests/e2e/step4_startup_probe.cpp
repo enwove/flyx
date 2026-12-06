@@ -2,30 +2,61 @@
 // Step 4 standalone real-GPU startup measurement driver (cold + warm cache,
 // series inventory, physics Rule (a)/(b) audit, and CandidateSource scope check).
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <limits>
 #include <memory>
+#include <new>
+#include <numeric>
 #include <string>
 #include <thread>
 #include <utility>
 #include <vector>
 
 #include "core/exec/engine.h"
+#include "core/exec/generation.h"
+#include "core/exec/plan_runtime.h"
 #include "core/exec/startup_measurement.h"
+#include "core/exec/step4_plan_trace.h"
 #include "core/interfaces/layer_work.h"
 #include "core/os/os.h"
 #include "core/plan/baked_state.h"
 #include "core/plan/candidate_source.h"
+#include "core/plan/layer_inputs.h"
 #include "core/plan/memory_table.h"
+#include "core/plan/move_cost.h"
 #include "core/plan/pass_pricer.h"
+#include "core/plan/plan_table.h"
+#include "core/plan/price.h"
 #include "core/plan/series_bound.h"
 #include "core/plan/speed_table.h"
 #include "core/plan/time_source.h"
+#include "core/session/session.h"
 #include "flyx/backend_abi.h"
+#include "flyx/kv_storage.h"
+#include "nlohmann/json.hpp"
+
+// Lightweight thread-local allocation counter used strictly around PickScratch
+// lookup microbenchmarks in --dryrun to prove 0 heap allocations on lookup.
+namespace {
+thread_local bool g_track_allocs = false;
+thread_local uint64_t g_alloc_count = 0;
+}  // namespace
+
+void* operator new(std::size_t sz) {
+  if (g_track_allocs) ++g_alloc_count;
+  void* p = std::malloc(sz ? sz : 1);
+  if (!p) throw std::bad_alloc();
+  return p;
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
 
 namespace {
 
@@ -225,9 +256,1444 @@ std::string build_stamp() {
   return std::string(__DATE__) + "_" + std::string(__TIME__);
 }
 
+double percentile_sorted(const std::vector<double>& sorted, double pct) {
+  if (sorted.empty()) return 0.0;
+  const double pos = (pct / 100.0) * double(sorted.size() - 1);
+  const size_t lo = static_cast<size_t>(std::floor(pos));
+  const size_t hi = std::min(sorted.size() - 1, lo + 1);
+  const double frac = pos - double(lo);
+  return sorted[lo] * (1.0 - frac) + sorted[hi] * frac;
+}
+
+nlohmann::json dims_to_json(const interfaces::LayerDims& d) {
+  return {
+      {"hidden", d.hidden},
+      {"inter", d.inter},
+      {"n_heads", d.n_heads},
+      {"n_kv", d.n_kv},
+      {"head_dim", d.head_dim},
+      {"sliding_window", d.sliding_window},
+      {"attn_gate", d.attn_gate},
+      {"qsa_sink", d.qsa_sink},
+      {"qsa_keep", d.qsa_keep},
+      {"qsa_group", d.qsa_group},
+      {"qsa_index_heads", d.qsa_index_heads},
+      {"qsa_index_dim", d.qsa_index_dim},
+      {"recurrent", d.recurrent},
+      {"gdn_nk", d.gdn_nk},
+      {"gdn_nv", d.gdn_nv},
+      {"gdn_dk", d.gdn_dk},
+      {"gdn_dv", d.gdn_dv},
+      {"gdn_conv", d.gdn_conv},
+      {"n_experts", d.n_experts},
+      {"top_k", d.top_k},
+      {"expert_inter", d.expert_inter},
+      {"shared_inter", d.shared_inter},
+      {"hc", d.hc},
+      {"hc_streams", d.hc_streams},
+      {"hc_rank", d.hc_rank},
+      {"hc_wide", d.hc_wide},
+      {"has_ple", d.has_ple},
+      {"ple_embed", d.ple_embed},
+      {"ple_table_row_bytes", d.ple_table_row_bytes},
+      {"attn_qkv_bytes", d.attn_qkv_bytes},
+      {"attn_o_bytes", d.attn_o_bytes},
+      {"attn_index_bytes", d.attn_index_bytes},
+      {"dense_ffn_bytes", d.dense_ffn_bytes},
+      {"moe_router_bytes", d.moe_router_bytes},
+      {"moe_expert_one_bytes", d.moe_expert_one_bytes},
+      {"moe_shared_bytes", d.moe_shared_bytes},
+      {"gdn_proj_bytes", d.gdn_proj_bytes},
+      {"gdn_conv_bytes", d.gdn_conv_bytes},
+      {"gdn_out_bytes", d.gdn_out_bytes},
+      {"hc_mix_bytes", d.hc_mix_bytes},
+      {"ple_bytes", d.ple_bytes},
+  };
+}
+
+double layer_dense_bytes(const interfaces::LayerDims& d) {
+  double s = 0.0;
+  for (double v : {d.attn_qkv_bytes, d.attn_o_bytes, d.attn_index_bytes, d.dense_ffn_bytes, d.moe_router_bytes,
+                   d.moe_shared_bytes, d.gdn_proj_bytes, d.gdn_conv_bytes, d.gdn_out_bytes, d.hc_mix_bytes}) {
+    if (v > 0.0) s += v;
+  }
+  return s;
+}
+
+size_t count_plan_leaves(const plan::PlanTable* t) {
+  if (!t) return 0;
+  size_t c = 0;
+  for (const auto& nd : t->nodes) {
+    if (nd.leaf) ++c;
+  }
+  return c;
+}
+
+nlohmann::json opt_double_json(const std::optional<double>& v) {
+  return v ? nlohmann::json(*v) : nlohmann::json(nullptr);
+}
+
+nlohmann::json overlay_to_json(const plan::LayerTrafficOverlay& o) {
+  return {
+      {"layer", o.layer},
+      {"write_kv_to_host", o.write_kv_to_host},
+      {"weight_on_disk", o.weight_on_disk},
+      {"weight_pageable_host", o.weight_pageable_host},
+      {"weight_upload_bytes", o.weight_upload_bytes},
+      {"host_staging_bytes", opt_double_json(o.host_staging_bytes)},
+      {"disk_read_bytes", opt_double_json(o.disk_read_bytes)},
+      {"has_host_kv_copy", o.has_host_kv_copy},
+      {"host_kv_copy_bytes_per_pos", o.host_kv_copy_bytes_per_pos},
+  };
+}
+
+std::vector<double> compute_dryrun_hosted_copy_widths(const ShadowSnapshot& snap, const flyx_model_desc& desc,
+                                                     const flyx_seq_layout& layout, int copies) {
+  int n_layers = 0;
+  std::vector<int> state_layer(size_t(std::max(0, desc.n_states)), -1);
+  std::vector<bool> indexed(size_t(std::max(0, desc.n_states)), false);
+  for (int i = 0; i < desc.n_blocks; ++i) {
+    const flyx_block& blk = desc.blocks[i];
+    if (blk.kind == FLYX_BLOCK_ATTN) {
+      if (blk.attn.kv >= 0 && blk.attn.kv < desc.n_states) {
+        state_layer[size_t(blk.attn.kv)] = n_layers;
+        if (blk.attn.has_indexer) indexed[size_t(blk.attn.kv)] = true;
+      }
+      ++n_layers;
+    } else if (blk.kind == FLYX_BLOCK_REL_ATTN) {
+      if (blk.rel_attn.kv >= 0 && blk.rel_attn.kv < desc.n_states) {
+        state_layer[size_t(blk.rel_attn.kv)] = n_layers;
+      }
+      ++n_layers;
+    } else if (blk.kind == FLYX_BLOCK_GDN) {
+      ++n_layers;
+    }
+  }
+  if (n_layers <= 0) return {};
+  const int hosted = (layout.method == FLYX_KV_READ_ALL) ? 0 : std::max(0, std::min(layout.copy_host, copies));
+  if (!snap.layer_host_kv_copy_bytes_per_pos.empty()) {
+    if (hosted <= 0) return std::vector<double>(snap.layer_host_kv_copy_bytes_per_pos.size(), 0.0);
+    return snap.layer_host_kv_copy_bytes_per_pos;
+  }
+  std::vector<double> out(size_t(n_layers), 0.0);
+  if (hosted <= 0) return out;
+  std::vector<int> tiered_states;
+  for (int i = 0; i < desc.n_states; ++i) {
+    const flyx_state& st = desc.states[i];
+    if (st.kind == FLYX_STATE_KV && kv_storage::tier_candidate(st.layers, st.draft, st.window, indexed[size_t(i)])) {
+      tiered_states.push_back(i);
+    }
+  }
+  const int n_tiered = int(tiered_states.size());
+  if (n_tiered <= 0) return out;
+  const int bits = layout.method_arg ? layout.method_arg : 2;
+  for (int ci = 0; ci < n_tiered; ++ci) {
+    if (!kv_storage::hosted_copy_at(ci, n_tiered, hosted)) continue;
+    const int si = tiered_states[size_t(ci)];
+    const int l = state_layer[size_t(si)];
+    if (l < 0 || l >= n_layers) continue;
+    const flyx_state& st = desc.states[si];
+    const int words = kv_storage::hosted_copy_words(plan::copy_words(st.head_dim, bits), st.head_dim, bits,
+                                                    snap.compact_hosted_copies);
+    out[size_t(l)] = double(2 * uint64_t(st.n_kv) * (uint64_t(words) * sizeof(uint32_t) + 2 * sizeof(uint16_t)));
+  }
+  return out;
+}
+
+// Helper computing live dry-run MemoryTable from real backend ABI estimates and model block descriptors
+// (handles MoE, dense, QSA, GDN, PLE, MTP, and Vision disjointly).
+std::shared_ptr<plan::MemoryTable> make_dryrun_memory_table(
+    const Engine& engine, const ExtractedModelInfo& minfo, const plan::BakedState& baked,
+    const std::vector<interfaces::LayerDims>& layer_dims, int gpu_layers, int r0_experts, int w_max,
+    int max_experts_any, int max_kv_positions, uint64_t host_ram_budget, int buffer_count,
+    const flyx_memory_info& mem_info, const std::vector<int>& legal_widths,
+    const std::vector<interfaces::ColdExpertPath>& cold_paths,
+    const std::vector<interfaces::PrefillOrder>& orders,
+    std::vector<plan::QuoteRequest>* out_reqs = nullptr) {
+  const auto* api = engine.api();
+  flyx_bmodel* bm = const_cast<flyx_bmodel*>(engine.bmodel());
+  const auto& model = engine.model();
+  const auto& snap = engine.shadow_snapshot();
+  const flyx_model_desc& desc = model.desc();
+  const int n_layers = int(minfo.layers.size());
+
+  // Sum dense vs expert/MTP/PLE/Vision block counts via desc (no speculative fields needed).
+  int n_mtp = 0, n_ple = 0, n_vis = 0;
+  for (int bi = 0; bi < desc.n_blocks; ++bi) {
+    const auto k = desc.blocks[bi].kind;
+    if (k == FLYX_BLOCK_MTP) ++n_mtp;
+    else if (k == FLYX_BLOCK_PLE) ++n_ple;
+    else if (k == FLYX_BLOCK_VISION_STEM || k == FLYX_BLOCK_VIT_ATTN || k == FLYX_BLOCK_VIT_MLP ||
+             k == FLYX_BLOCK_VISION_MERGE) ++n_vis;
+  }
+  uint64_t ple_row_bytes = 0;
+  for (const auto& d : layer_dims) {
+    if (d.ple_bytes > 0) {
+      ple_row_bytes = std::max(ple_row_bytes, uint64_t(d.ple_bytes));
+    }
+  }
+
+  std::vector<plan::MemoryEntry> entries;
+  uint64_t single_exp_bytes_avg = 0;
+  int n_moe_layers = 0;
+  for (int l = 0; l < n_layers; ++l) {
+    const auto& d = layer_dims[size_t(l)];
+    const uint64_t db = uint64_t(std::max(0.0, layer_dense_bytes(d)));
+    {
+      plan::MemoryEntry me;
+      me.layer = l;
+      me.location = (l < gpu_layers) ? plan::MemoryLocation::gpu : plan::MemoryLocation::pinned_ram;
+      me.bytes = std::max<uint64_t>(1, db);
+      me.kind = plan::MemoryEntry::Kind::whole_layer;
+      entries.push_back(me);
+    }
+    if (d.n_experts > 0) {
+      ++n_moe_layers;
+      const uint64_t eb = d.moe_expert_one_bytes > 0 ? uint64_t(d.moe_expert_one_bytes) : 1;
+      single_exp_bytes_avg += eb;
+      for (int e = 0; e < d.n_experts; ++e) {
+        plan::MemoryEntry me;
+        me.layer = l;
+        me.expert = e;
+        me.location = (l < gpu_layers && e < r0_experts) ? plan::MemoryLocation::gpu : plan::MemoryLocation::pinned_ram;
+        me.bytes = eb;
+        me.kind = plan::MemoryEntry::Kind::moe_expert;
+        me.path = snap.cold_path;
+        entries.push_back(me);
+      }
+    }
+    if (minfo.layers[size_t(l)].kv_bytes_per_pos > 0) {
+      plan::MemoryEntry kv;
+      kv.layer = l;
+      kv.location = plan::MemoryLocation::gpu;
+      kv.bytes = uint64_t(minfo.layers[size_t(l)].kv_bytes_per_pos * double(max_kv_positions));
+      kv.kind = plan::MemoryEntry::Kind::kv_part;
+      kv.borrowable = false;
+      entries.push_back(kv);
+    }
+  }
+  if (n_moe_layers > 0) single_exp_bytes_avg /= uint64_t(n_moe_layers);
+
+  const uint64_t est_avail_vram = mem_info.free + (snap.load_estimate ? snap.load_estimate->weights_bytes : 0);
+  const uint64_t total_ram = std::max<uint64_t>(host_ram_budget, 128ull << 30);
+
+  auto fill_open_opts = [max_kv_positions](const plan::QuoteRequest& req, std::string& opt_str) -> flyx_open_options {
+    flyx_open_options oo{};
+    oo.max_ctx = max_kv_positions;
+    oo.gpu_layers_plus_one = flyx_encode_cap(req.gpu_layers);
+    oo.gpu_experts_plus_one = flyx_encode_cap(req.gpu_experts_per_layer);
+    switch (req.cold_path) {
+      case interfaces::ColdExpertPath::cpu: opt_str = "expert_path=cpu"; break;
+      case interfaces::ColdExpertPath::gpu_reads_ram: opt_str = "expert_path=mapped"; break;
+      case interfaces::ColdExpertPath::gpu_and_cpu: opt_str = "expert_path=hybrid"; break;
+    }
+    oo.options = opt_str.c_str();
+    return oo;
+  };
+
+  plan::MemoryTable::Backend be;
+  be.resource_snapshot = [free_vram = est_avail_vram, total_ram]() -> std::optional<plan::MemoryTable::AvailableMemory> {
+    plan::MemoryTable::AvailableMemory am;
+    am.free_vram = free_vram;
+    am.pinned_host_budget = total_ram / 2;
+    am.pageable_host_budget = total_ram;
+    am.total_host_budget = total_ram;
+    am.disk_staging_budget = 16ull << 30;
+    am.resource_version = 1;
+    return am;
+  };
+
+  // Build deduplicated QuoteRequest grid:
+  // - Expert fractions {0, r0/4, r0/2, 3*r0/4, r0} (plus all fitting counts up to max_experts_any)
+  // - Legal aligned prefill widths + all exact fused widths [1..FLYX_MAX_ROWS]
+  // - Supported cold paths and orders
+  std::vector<int> exp_grid = {0};
+  if (max_experts_any > 0) {
+    exp_grid = {0, r0_experts / 4, r0_experts / 2, (3 * r0_experts) / 4, r0_experts};
+    std::sort(exp_grid.begin(), exp_grid.end());
+    exp_grid.erase(std::unique(exp_grid.begin(), exp_grid.end()), exp_grid.end());
+  }
+  std::vector<int> all_widths = legal_widths;
+  if (baked.shared_row_buffers > 0) all_widths.push_back(baked.shared_row_buffers);
+  for (int fw = 1; fw <= FLYX_MAX_ROWS; ++fw) all_widths.push_back(fw);
+  std::sort(all_widths.begin(), all_widths.end());
+  all_widths.erase(std::unique(all_widths.begin(), all_widths.end()), all_widths.end());
+
+  const flyx_seq_layout base_layout = snap.seq_layout ? *snap.seq_layout : flyx_seq_layout{max_kv_positions, max_kv_positions, 0, 0};
+  flyx_seq_size r0_sz{};
+  bool have_r0_sz = (api && api->seq_size && bm);
+  if (have_r0_sz) {
+    flyx_seq_layout bl = base_layout;
+    have_r0_sz = (api->seq_size(bm, &bl, &r0_sz) == 0);
+  }
+  const int r0_dev_pos = have_r0_sz ? r0_sz.device_positions : (snap.seq_size ? snap.seq_size->device_positions : base_layout.device_positions);
+  const int r0_strata = have_r0_sz ? r0_sz.strata_from : (snap.seq_size ? snap.seq_size->strata_from : base_layout.strata_from);
+  const int copies = have_r0_sz ? r0_sz.copies : (snap.seq_size ? snap.seq_size->copies : 0);
+  const std::string r0_cand_id =
+      plan::format_candidate_id(gpu_layers, r0_experts, r0_dev_pos, copies,
+                                r0_strata, snap.order, snap.cold_path, std::nullopt,
+                                baked.shared_row_buffers);
+
+  std::vector<plan::QuoteRequest> all_reqs;
+  for (int e : exp_grid) {
+    for (int w : all_widths) {
+      const auto& w_orders = (w <= FLYX_MAX_ROWS) ? std::vector<interfaces::PrefillOrder>{interfaces::PrefillOrder::pass_by_pass}
+                                                  : orders;
+      const auto& w_cps = (max_experts_any > 0) ? cold_paths
+                                                : std::vector<interfaces::ColdExpertPath>{interfaces::ColdExpertPath::gpu_reads_ram};
+      for (const auto cp : w_cps) {
+        for (const auto ord : w_orders) {
+          plan::QuoteRequest qr;
+          qr.gpu_layers = gpu_layers;
+          qr.gpu_experts_per_layer = e;
+          qr.rows_per_pass = w;
+          qr.cold_path = cp;
+          qr.order = ord;
+          qr.layout = base_layout;
+          qr.kv_full_precision_rows = base_layout.strata_from;
+          qr.committed_sessions = 1;
+          qr.current_candidate_id = r0_cand_id;
+          all_reqs.push_back(qr);
+        }
+      }
+    }
+  }
+
+  if (out_reqs) *out_reqs = all_reqs;
+  be.supported_candidates = [all_reqs](const flyx_seq_layout&) -> std::optional<std::vector<plan::QuoteRequest>> {
+    return all_reqs;
+  };
+
+  be.main_model_memory = [api, &desc, mem_info, fill_open_opts, n_moe_layers, single_exp_bytes_avg,
+                          max_experts_any](const plan::QuoteRequest& req)
+      -> std::optional<plan::MemoryTable::MainModelMemory> {
+    std::string opt_str;
+    flyx_open_options oo = fill_open_opts(req, opt_str);
+    flyx_load_estimate est{};
+    if (!api || !api->estimate_load ||
+        api->estimate_load(&desc, &oo, mem_info.total, mem_info.total, &est) != 0) {
+      return std::nullopt;
+    }
+    plan::MemoryTable::MainModelMemory m;
+    m.device_bytes = est.weights_bytes;
+    m.pinned_ram_bytes = est.offload_pinned_bytes;
+    m.pageable_ram_bytes = est.offload_pageable_bytes;
+    const uint64_t cold_exp = uint64_t(std::max(0, max_experts_any - req.gpu_experts_per_layer)) *
+                              uint64_t(n_moe_layers) * single_exp_bytes_avg;
+    const uint64_t host_tot = m.pinned_ram_bytes + m.pageable_ram_bytes;
+    m.cold_expert_ram_bytes = std::min(cold_exp, host_tot);
+    const uint64_t general_host = host_tot - m.cold_expert_ram_bytes;
+    if (general_host > 0) {
+      m.main_model_non_expert_prefill_pcie_traffic = plan::MemoryNeeded::CandidateQuote::PcieTraffic{
+          general_host, plan::MemoryNeeded::CandidateQuote::Phase::prefill,
+          plan::MemoryNeeded::CandidateQuote::BytesPer::pass,
+          plan::MemoryNeeded::CandidateQuote::BytesCountedBy::backend_formula, "", true};
+      m.main_model_non_expert_decode_pcie_traffic = plan::MemoryNeeded::CandidateQuote::PcieTraffic{
+          general_host, plan::MemoryNeeded::CandidateQuote::Phase::decode,
+          plan::MemoryNeeded::CandidateQuote::BytesPer::round,
+          plan::MemoryNeeded::CandidateQuote::BytesCountedBy::backend_formula, "", true};
+    }
+    return m;
+  };
+
+  be.seq_size = [api, bm](const plan::QuoteRequest& req) -> std::optional<flyx_seq_size> {
+    if (!api || !api->seq_size || !bm) return std::nullopt;
+    flyx_seq_size sz{};
+    flyx_seq_layout l = req.layout;
+    if (api->seq_size(bm, &l, &sz) != 0) return std::nullopt;
+    return sz;
+  };
+
+  be.workspace_quote = [api, &desc, mem_info, fill_open_opts](const plan::QuoteRequest& req) -> std::optional<uint64_t> {
+    std::string opt_str;
+    flyx_open_options oo = fill_open_opts(req, opt_str);
+    flyx_load_estimate est{};
+    if (!api || !api->estimate_load ||
+        api->estimate_load(&desc, &oo, mem_info.total, mem_info.total, &est) != 0) {
+      return std::nullopt;
+    }
+    return est.prefill_fixed_bytes + uint64_t(std::max(1, req.rows_per_pass)) * est.prefill_row_bytes;
+  };
+
+  be.weight_buffer_slots = [buffer_count]() -> std::optional<int> {
+    return std::max(1, buffer_count > 0 ? buffer_count : 2);
+  };
+
+  be.move_bytes = [r0_experts, n_moe_layers, single_exp_bytes_avg](
+                      const plan::QuoteRequest& req) -> std::optional<std::pair<std::optional<uint64_t>, std::optional<uint64_t>>> {
+    int e_cur = r0_experts;
+    if (req.current_candidate_id) {
+      const size_t pos = req.current_candidate_id->find("/E");
+      if (pos != std::string::npos) {
+        int val = 0;
+        bool any = false;
+        for (size_t i = pos + 2; i < req.current_candidate_id->size(); ++i) {
+          const char c = req.current_candidate_id->at(i);
+          if (c < '0' || c > '9') break;
+          val = val * 10 + (c - '0');
+          any = true;
+        }
+        if (any) e_cur = val;
+      }
+    }
+    if (n_moe_layers <= 0 || req.gpu_experts_per_layer == e_cur) {
+      return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{uint64_t(0), uint64_t(0)};
+    }
+    const uint64_t delta = uint64_t(std::abs(e_cur - req.gpu_experts_per_layer)) *
+                           uint64_t(n_moe_layers) * std::max<uint64_t>(4096, single_exp_bytes_avg);
+    if (req.gpu_experts_per_layer < e_cur) {
+      return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{delta, uint64_t(0)};
+    }
+    return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{uint64_t(0), delta};
+  };
+
+  be.qsa_pcie_traffic_counted_by = [](const plan::QuoteRequest&) {
+    return plan::MemoryTable::Backend::QsaPcieTrafficCountedBy{};
+  };
+
+  be.host_kv_copy_bytes_per_pos = [snap, &desc](const plan::QuoteRequest& req) -> std::optional<std::vector<double>> {
+    const int copies = snap.seq_size ? snap.seq_size->copies : 0;
+    auto widths = compute_dryrun_hosted_copy_widths(snap, desc, req.layout, copies);
+    if (widths.empty()) return std::nullopt;
+    return widths;
+  };
+
+  be.plan_facts = [snap]() -> std::optional<flyx_plan_facts> {
+    if (snap.plan_facts) return *snap.plan_facts;
+    return std::nullopt;
+  };
+
+  be.expert_cold_routes = [api, bm](int rows) -> std::optional<std::vector<double>> {
+    if (!api || !api->expert_cold_routes || !bm) return std::nullopt;
+    std::vector<double> out(257, 0.0);
+    const int32_t n = api->expert_cold_routes(bm, rows, out.data(), int(out.size()));
+    if (n <= 0 || n > int(out.size())) return std::nullopt;
+    out.resize(size_t(n));
+    return out;
+  };
+
+  (void)n_mtp;
+  (void)n_ple;
+  (void)n_vis;
+  (void)ple_row_bytes;
+  (void)w_max;
+
+  plan::MemorySizeCalculator calc;
+  if (snap.load_estimate) calc = shadow_memory_size_calculator(snap);
+  if (calc.capacity_padding <= 0) calc.capacity_padding = 1;
+  return std::make_shared<plan::MemoryTable>(std::move(be), std::move(entries), calc);
+}
+
+int run_overhead_check(const std::string& model_path, bool enable_planner, uint64_t seed) {
+  set_env_var("FLYX_USE_NEW_PLANNER", enable_planner ? "1" : "0");
+  EngineOptions eo;
+  eo.backend = "cuda";
+  eo.verbose = 0;
+  eo.max_ctx = 8192;
+
+  Engine engine;
+  std::string err;
+  if (!engine.load(model_path, eo, &err)) {
+    std::fprintf(stderr, "overhead Engine::load failed: %s\n", err.c_str());
+    return 1;
+  }
+  const int vocab = std::max(256, engine.model().desc().vocab);
+  std::vector<int32_t> prompt(128);
+  for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = int32_t((i * 17 + 42) % (vocab - 10) + 5);
+
+  {
+    Session s(&engine);
+    if (!s.init(&err)) {
+      std::fprintf(stderr, "overhead Session::init failed: %s\n", err.c_str());
+      return 1;
+    }
+    for (int w = 0; w < 2; ++w) {
+      GenerateRequest warm_req;
+      warm_req.prompt.assign(prompt.begin() + w, prompt.begin() + w + 32);
+      warm_req.max_new_tokens = 32;
+      warm_req.ignore_eos = true;
+      warm_req.sampling.temperature = 0.0f;
+      warm_req.sampling.seed = seed;
+      GenerateResult warm_res;
+      if (generate(s, warm_req, TextSink(), &warm_res, &err) != 0) {
+        std::fprintf(stderr, "overhead warmup generate failed: %s\n", err.c_str());
+        return 1;
+      }
+    }
+  }
+
+  Session s2(&engine);
+  if (!s2.init(&err)) {
+    std::fprintf(stderr, "overhead Session2::init failed: %s\n", err.c_str());
+    return 1;
+  }
+  GenerateRequest req;
+  req.prompt = prompt;
+  req.max_new_tokens = 256;
+  req.ignore_eos = true;
+  req.sampling.temperature = 0.0f;
+  req.sampling.seed = seed;
+
+  std::vector<int32_t> out_tokens;
+  TextSink sink = [&](std::string_view, const int32_t* tok, int n_tok) {
+    for (int i = 0; i < n_tok; ++i) out_tokens.push_back(tok[i]);
+    return true;
+  };
+  GenerateResult res;
+  const double t0 = os::now_ms();
+  if (generate(s2, req, sink, &res, &err) != 0) {
+    std::fprintf(stderr, "overhead timed generate failed: %s\n", err.c_str());
+    return 1;
+  }
+  const double wall_ms = os::now_ms() - t0;
+  const double dec_ms = res.usage.decode_ms > 0 ? res.usage.decode_ms : wall_ms;
+  const double dec_tps = dec_ms > 0 ? (1000.0 * double(res.usage.new_tokens) / dec_ms) : 0.0;
+
+  flyx_plan_facts pf{};
+  if (engine.api() && engine.api()->plan_facts && engine.bmodel()) {
+    engine.api()->plan_facts(engine.bmodel(), &pf);
+  }
+  std::printf("OVERHEAD mode=%s seed=%llu wall_ms=%.3f prompt_ms=%.3f decode_ms=%.3f decode_tokens=%d "
+              "decode_tps=%.3f first_tok=%d last_tok=%d decode_pairs=%llu decode_cold=%llu\n",
+              enable_planner ? "ON" : "OFF", static_cast<unsigned long long>(seed), wall_ms, res.usage.prefill_ms,
+              dec_ms, res.usage.new_tokens, dec_tps, out_tokens.empty() ? -1 : out_tokens.front(),
+              out_tokens.empty() ? -1 : out_tokens.back(),
+              static_cast<unsigned long long>(pf.decode_pairs), static_cast<unsigned long long>(pf.decode_cold));
+  return 0;
+}
+
+int run_dryrun(const std::string& model_path, const std::string& cache_dir, const std::string& trace_path,
+               const std::string& facts_path) {
+  std::filesystem::create_directories(cache_dir);
+  if (auto p = std::filesystem::path(trace_path).parent_path(); !p.empty()) std::filesystem::create_directories(p);
+  if (auto p = std::filesystem::path(facts_path).parent_path(); !p.empty()) std::filesystem::create_directories(p);
+  std::remove(trace_path.c_str());
+
+  set_env_var("FLYX_USE_NEW_PLANNER", "1");
+
+  EngineOptions eo;
+  eo.backend = "cuda";
+  eo.verbose = 1;
+  eo.max_ctx = 32784;
+  eo.plan_trace_file = trace_path;
+
+  std::printf("=== Step 4 Dry Run: %s ===\n", model_path.c_str());
+  std::string err;
+  auto engine = std::make_unique<Engine>();
+  if (!engine->load(model_path, eo, &err)) {
+    std::fprintf(stderr, "Engine::load failed: %s\n", err.c_str());
+    return 1;
+  }
+
+  const auto& snap = engine->shadow_snapshot();
+  const auto& model = engine->model();
+  const auto* api = engine->api();
+  flyx_bmodel* bm = engine->bmodel();
+  if (!api || !bm) {
+    std::fprintf(stderr, "Missing backend api or bmodel\n");
+    return 1;
+  }
+
+  flyx_device_info dev_info{};
+  if (api->probe) api->probe(&dev_info);
+  flyx_memory_info mem_info{};
+  if (api->memory) api->memory(bm, &mem_info);
+  flyx_startup_switch_info sw{};
+  if (api->startup_query_switches) (void)api->startup_query_switches(bm, &sw);
+
+  const flyx_dtype kv_dt = model.kv_fp8_by_default() ? FLYX_DT_F8E4M3 : FLYX_DT_BF16;
+  const flyx_dtype w_dt =
+      (model.desc().n_weights > 0 && model.desc().weights[0].t)
+          ? static_cast<flyx_dtype>(model.desc().weights[0].t->dtype)
+          : FLYX_DT_BF16;
+  const ExtractedModelInfo minfo = extract_model_info(model, kv_dt);
+  const int n_layers = int(minfo.layers.size());
+  const int gpu_layers = snap.gpu_layers >= 0 ? snap.gpu_layers : n_layers;
+  const int gpu_experts = std::max(0, snap.gpu_experts_per_layer);
+  const int ctx_max = std::max(32784, engine->full_session().layout.max_ctx);
+  const int seq_dev_pos = snap.seq_layout ? snap.seq_layout->device_positions : ctx_max;
+
+  const auto kernel_map = default_cuda_stage_kernels();
+  plan::LayerWorkFn layer_work_fn = [&](int /*layer*/, const interfaces::LayerWorkInput& in_raw)
+      -> std::optional<interfaces::LayerWork> {
+    interfaces::LayerWorkInput in = in_raw;
+    in.stage_kernels = kernel_map;
+    in.shape.moe_prefill_min_rows = sw.moe_prefill_min_rows;
+    in.shape.gdn_round_max_rows = sw.gdn_round_max_rows > 0 ? sw.gdn_round_max_rows : -1;
+    return model.layer_work(in);
+  };
+  plan::LayerWorkIntoFn layer_work_into_fn =
+      [&](int layer, const interfaces::LayerWorkInput& in_raw, interfaces::LayerWork& out,
+          std::vector<interfaces::WorkStage>*) -> bool {
+    interfaces::LayerWorkInput in = in_raw;
+    in.stage_kernels = kernel_map;
+    in.shape.moe_prefill_min_rows = sw.moe_prefill_min_rows;
+    in.shape.gdn_round_max_rows = sw.gdn_round_max_rows > 0 ? sw.gdn_round_max_rows : -1;
+    std::optional<interfaces::LayerWork> lw = model.layer_work(in);
+    if (!lw) return false;
+    out = std::move(*lw);
+    (void)layer;
+    return out.valid;
+  };
+
+  plan::BakedState baked;
+  baked.shared_row_buffers = std::max(1, snap.rows_per_pass > 0 ? snap.rows_per_pass : engine->prefill_chunk());
+  baked.cpu_threads = std::max(1, snap.plan_facts ? snap.plan_facts->cpu_threads : 8);
+  baked.split_rules.max_rows = std::max(32768, baked.shared_row_buffers);
+  baked.split_rules.align = 16;
+
+  std::vector<interfaces::LayerDims> layer_dims;
+  layer_dims.resize(static_cast<size_t>(n_layers));
+  nlohmann::json layer_facts_json = nlohmann::json::array();
+  int max_experts_any = 0;
+  double single_expert_bytes = 0.0;
+  double single_layer_bytes = 0.0;
+  int kv_layers_count = 0;
+
+  const flyx_seq_layout init_layout = snap.seq_layout ? *snap.seq_layout : flyx_seq_layout{ctx_max, seq_dev_pos, 0, 0};
+  const int init_copies = snap.seq_size ? snap.seq_size->copies : 0;
+  const std::vector<double> hosted_copy_widths =
+      (snap.seq_layout && snap.seq_size) ? compute_dryrun_hosted_copy_widths(snap, model.desc(), init_layout, init_copies)
+                                        : std::vector<double>{};
+
+  for (int l = 0; l < n_layers; ++l) {
+    const auto& ld = minfo.layers[size_t(l)];
+    plan::LayerResidency lr;
+    lr.dense_on_device = (l < gpu_layers);
+    lr.resident_experts = ld.moe_experts > 0 ? std::min(ld.moe_experts, gpu_experts) : 0;
+    lr.kv_device_positions = seq_dev_pos;
+    baked.residency.push_back(lr);
+
+    plan::LayerStatic ls;
+    ls.experts = ld.moe_experts;
+    ls.top_k = ld.top_k;
+    ls.kv_bytes_per_pos = ld.kv_bytes_per_pos;
+    ls.sliding_window = ld.dims.sliding_window;
+    const bool hosted_active =
+        snap.seq_layout && snap.seq_size && snap.seq_layout->method != FLYX_KV_READ_ALL &&
+        std::min(snap.seq_layout->copy_host, snap.seq_size->copies) > 0;
+    if (hosted_active && size_t(l) < hosted_copy_widths.size() && hosted_copy_widths[size_t(l)] > 0.0) {
+      ls.has_host_kv_copy = true;
+      ls.host_kv_copy_bytes_per_pos = hosted_copy_widths[size_t(l)];
+    }
+    baked.layer_static.push_back(ls);
+    max_experts_any = std::max(max_experts_any, ld.moe_experts);
+    if (ld.kv_bytes_per_pos > 0) ++kv_layers_count;
+
+    // Extract authoritative LayerDims & FLOPs from model.layer_work.
+    interfaces::LayerWorkInput qin;
+    qin.layer_index = l;
+    qin.placement = plan::layer_inputs_for(plan::OffloadPlan{lr.resident_experts, 1, snap.cold_path, snap.order, false},
+                                           baked, l);
+    qin.shape.rows = 1;
+    qin.shape.context_pos = 0;
+    qin.shape.rows_per_pass = 1;
+    qin.shape.cpu_threads = baked.cpu_threads;
+    qin.shape.weight_dtype = w_dt;
+    qin.shape.compute_dtype = FLYX_DT_BF16;
+    qin.shape.kv_dtype = kv_dt;
+    interfaces::ExpertRowCounts rc1;
+    if (ld.moe_experts > 0) {
+      rc1.rows_per_expert.assign(size_t(n_layers), {});
+      rc1.rows_per_expert[size_t(l)] = plan::bound_rows_per_expert(
+          ld.moe_experts, qin.placement.cold_expert_indices, plan::ExpertTouch{0, double(ld.top_k)});
+      qin.expert_rows = &rc1;
+    }
+    const auto lw1 = layer_work_fn(l, qin);
+    double dec_flops = 0.0;
+    if (lw1 && lw1->valid && !lw1->stages.empty()) {
+      layer_dims[size_t(l)] = lw1->stages[0].dims;
+      for (const auto& s : lw1->stages) {
+        if (s.device == interfaces::WorkStage::Device::gpu) dec_flops += s.flops;
+      }
+    } else {
+      layer_dims[size_t(l)] = ld.dims;
+    }
+
+    qin.shape.rows = 512;
+    qin.shape.rows_per_pass = 512;
+    interfaces::ExpertRowCounts rc512;
+    if (ld.moe_experts > 0) {
+      rc512.rows_per_expert.assign(size_t(n_layers), {});
+      rc512.rows_per_expert[size_t(l)] = plan::bound_rows_per_expert(
+          ld.moe_experts, qin.placement.cold_expert_indices,
+          plan::ExpertTouch{int(qin.placement.cold_expert_indices.size()), 512.0 * double(ld.top_k)});
+      qin.expert_rows = &rc512;
+    }
+    const auto lw512 = layer_work_fn(l, qin);
+    double pre_flops_512 = 0.0;
+    if (lw512 && lw512->valid) {
+      for (const auto& s : lw512->stages) {
+        if (s.device == interfaces::WorkStage::Device::gpu) pre_flops_512 += s.flops;
+      }
+    }
+
+    const auto& d = layer_dims[size_t(l)];
+    const double d_dense = layer_dense_bytes(d);
+    if (d.moe_expert_one_bytes > 0 && single_expert_bytes == 0.0) single_expert_bytes = d.moe_expert_one_bytes;
+    if (l == 0 && single_layer_bytes == 0.0) {
+      single_layer_bytes =
+          d_dense > 0 ? d_dense : std::max(double(d.hidden) * double(d.hidden) * 2.0, 16.0 * (1024.0 * 1024.0));
+    }
+
+    const char* mkind = ld.is_qsa ? "QSA"
+                        : ld.dims.recurrent ? "GDN"
+                        : (ld.mixer_block >= 0 && model.desc().blocks[ld.mixer_block].kind == FLYX_BLOCK_REL_ATTN)
+                              ? "REL_ATTN"
+                              : "ATTN";
+    const char* fkind = ld.moe_experts > 0 ? "MOE" : "MLP";
+    layer_facts_json.push_back({
+        {"layer", l},
+        {"mixer_kind", mkind},
+        {"ffn_kind", fkind},
+        {"dense_bytes", d_dense},
+        {"one_expert_bytes", std::max(0.0, d.moe_expert_one_bytes)},
+        {"shared_expert_bytes", std::max(0.0, d.moe_shared_bytes)},
+        {"kv_bytes_per_pos", ld.kv_bytes_per_pos},
+        {"gpu_flops_decode_1tok_c0", dec_flops},
+        {"gpu_flops_prefill_1tok_at_r512", pre_flops_512 / 512.0},
+    });
+  }
+  baked.end_residency = baked.residency;
+
+  // Register 2 committed sessions in baked.session_kv_layouts for fused_decode 2x(1+3).
+  baked.session_kv_layouts.assign(2, std::vector<int>(size_t(n_layers), seq_dev_pos));
+  baked.session_kv_mirror_to_host.assign(2, std::vector<bool>(size_t(n_layers), false));
+  baked.session_kv_host_copy_bytes_per_pos.assign(2, std::vector<double>(size_t(n_layers), 0.0));
+
+  const flyx_seq_layout base_layout = snap.seq_layout ? *snap.seq_layout : flyx_seq_layout{ctx_max, seq_dev_pos, 0, 0};
+  flyx_seq_size r0_sz{};
+  bool have_r0_sz = (api->seq_size != nullptr);
+  if (have_r0_sz) {
+    flyx_seq_layout bl = base_layout;
+    have_r0_sz = (api->seq_size(bm, &bl, &r0_sz) == 0);
+  }
+  const int r0_dev_pos = have_r0_sz ? r0_sz.device_positions : (snap.seq_size ? snap.seq_size->device_positions : base_layout.device_positions);
+  const int r0_strata = have_r0_sz ? r0_sz.strata_from : (snap.seq_size ? snap.seq_size->strata_from : base_layout.strata_from);
+  const int r0_copies = have_r0_sz ? r0_sz.copies : (snap.seq_size ? snap.seq_size->copies : 0);
+  const std::string r0_cand_id = plan::format_candidate_id(
+      gpu_layers, gpu_experts, r0_dev_pos, r0_copies, r0_strata, snap.order,
+      snap.cold_path, std::nullopt, baked.shared_row_buffers);
+  baked.start_candidate_id = r0_cand_id;
+  baked.end_candidate_id = r0_cand_id;
+
+  // Legal grids matching Step 4 design rules.
+  std::vector<int> legal_widths = {16, 32, 64, 128, 256, 512, 1024};
+  int w_max = baked.shared_row_buffers;
+  for (int w : legal_widths) w_max = std::max(w_max, w);
+  std::vector<int> legal_fused_widths;
+  for (int fw = 1; fw <= FLYX_MAX_ROWS; ++fw) legal_fused_widths.push_back(fw);
+  const std::vector<interfaces::ColdExpertPath> supported_cps =
+      max_experts_any > 0
+          ? std::vector<interfaces::ColdExpertPath>{interfaces::ColdExpertPath::cpu,
+                                                  interfaces::ColdExpertPath::gpu_reads_ram,
+                                                  interfaces::ColdExpertPath::gpu_and_cpu}
+          : std::vector<interfaces::ColdExpertPath>{interfaces::ColdExpertPath::gpu_reads_ram};
+  const std::vector<interfaces::PrefillOrder> supported_orders = {interfaces::PrefillOrder::pass_by_pass,
+                                                                  interfaces::PrefillOrder::layer_by_layer};
+
+  const uint64_t host_ram_budget = 64ull << 30;
+  const int buf_count = 2;
+  std::vector<plan::QuoteRequest> outward_reqs;
+  auto mem_table = make_dryrun_memory_table(*engine, minfo, baked, layer_dims, gpu_layers, gpu_experts, w_max,
+                                            max_experts_any, ctx_max, host_ram_budget, buf_count, mem_info,
+                                            legal_widths, supported_cps, supported_orders, &outward_reqs);
+
+  std::string quote_err;
+  bool printed_quote_err = false;
+  for (const auto& req : outward_reqs) {
+    if (!mem_table->memory_needed(req, &quote_err) && !printed_quote_err) {
+      std::fprintf(stderr, "first outward memory_needed failed (E=%d R=%d): %s\n",
+                   req.gpu_experts_per_layer, req.rows_per_pass, quote_err.c_str());
+      printed_quote_err = true;
+    }
+  }
+  const auto initial_bills = mem_table->issued_bills();
+  for (const auto& b : initial_bills) {
+    if (b.candidate_id == baked.end_candidate_id) continue;
+    plan::QuoteRequest ret;
+    ret.gpu_layers = gpu_layers;
+    ret.gpu_experts_per_layer = gpu_experts;
+    ret.rows_per_pass = baked.shared_row_buffers;
+    ret.order = snap.order;
+    ret.cold_path = snap.cold_path;
+    ret.layout = base_layout;
+    ret.kv_full_precision_rows = base_layout.strata_from;
+    ret.committed_sessions = 1;
+    ret.current_candidate_id = b.candidate_id;
+    std::string ret_err;
+    if (!mem_table->memory_needed(ret, &ret_err)) {
+      std::fprintf(stderr, "return memory_needed failed (%s -> %s): %s\n",
+                   b.candidate_id.c_str(), baked.end_candidate_id.value_or("").c_str(), ret_err.c_str());
+    }
+  }
+
+  std::string enum_err;
+  const std::vector<plan::QuotedCandidate> quoted_all = plan::CandidateSource::enumerate(baked, *mem_table, &enum_err);
+  std::vector<plan::OffloadPlan> candidates;
+  nlohmann::json quotes_json = nlohmann::json::array();
+  for (const auto& qc : quoted_all) {
+    if (qc.fits) candidates.push_back(qc.plan);
+    nlohmann::json ov_j = nlohmann::json::array();
+    for (const auto& ov : qc.layer_overlays) ov_j.push_back(overlay_to_json(ov));
+    uint64_t est_vram = 0, est_host = 0;
+    plan::QuoteRequest qr_q;
+    qr_q.gpu_layers = gpu_layers;
+    qr_q.gpu_experts_per_layer = qc.plan.experts_per_layer;
+    qr_q.rows_per_pass = qc.plan.rows_per_pass;
+    qr_q.order = qc.plan.order;
+    qr_q.cold_path = qc.plan.cold_path;
+    qr_q.layout = base_layout;
+    qr_q.kv_full_precision_rows = base_layout.strata_from;
+    qr_q.committed_sessions = 1;
+    qr_q.current_candidate_id = baked.start_candidate_id;
+    if (const auto f = mem_table->memory_needed(qr_q, nullptr); f && !f->candidates.empty()) {
+      est_vram = f->candidates.front().device_bytes + f->candidates.front().workspace_bytes +
+                 f->candidates.front().session.device_bytes;
+      est_host = f->candidates.front().pinned_ram_bytes + f->candidates.front().pageable_ram_bytes;
+    }
+    quotes_json.push_back({
+        {"plan", {{"experts_per_layer", qc.plan.experts_per_layer}, {"rows_per_pass", qc.plan.rows_per_pass},
+                  {"cold_path", int(qc.plan.cold_path)}, {"order", int(qc.plan.order)},
+                  {"own_row_buffers", qc.plan.own_row_buffers}}},
+        {"candidate_id", qc.candidate_id},
+        {"quote_id", qc.quote_id},
+        {"fits", qc.fits},
+        {"evict_bytes", qc.evict_bytes},
+        {"reload_bytes", qc.reload_bytes},
+        {"invalidates_graph", qc.invalidates_graph},
+        {"return_evict_bytes", qc.return_evict_bytes ? nlohmann::json(*qc.return_evict_bytes) : nlohmann::json(nullptr)},
+        {"return_reload_bytes", qc.return_reload_bytes ? nlohmann::json(*qc.return_reload_bytes) : nlohmann::json(nullptr)},
+        {"return_invalidates_graph", qc.return_invalidates_graph},
+        {"write_kv_to_host", qc.write_kv_to_host},
+        {"has_host_kv_copy", qc.has_host_kv_copy},
+        {"layer_overlays", std::move(ov_j)},
+        {"vram_bytes", est_vram},
+        {"host_ram_bytes", est_host},
+    });
+  }
+  if (candidates.empty()) {
+    std::fprintf(stderr, "CandidateSource::enumerate produced 0 fitting candidates: %s\n", enum_err.c_str());
+    const auto dbg_bills = mem_table->issued_bills();
+    const auto dbg_snap = mem_table->cached_resources();
+    std::fprintf(stderr, "  diag: start_id=%s end_id=%s bills=%zu free_vram=%llu\n",
+                 baked.start_candidate_id.value_or("").c_str(),
+                 baked.end_candidate_id.value_or("").c_str(),
+                 dbg_bills.size(),
+                 static_cast<unsigned long long>(dbg_snap ? dbg_snap->free_vram : 0));
+    int shown = 0;
+    for (const auto& db : dbg_bills) {
+      if (shown >= 6) break;
+      std::string fr;
+      const bool ok = dbg_snap ? db.fits_vram(dbg_snap->free_vram, std::nullopt, std::nullopt, &fr) : false;
+      std::fprintf(stderr, "  bill[%d]: id=%s prior=%s fits=%d (%s) dl=%d ul=%d\n",
+                   shown, db.candidate_id.c_str(), db.prior_candidate_id.value_or("none").c_str(),
+                   ok ? 1 : 0, fr.c_str(), db.download_bytes.has_value() ? 1 : 0,
+                   db.upload_bytes.has_value() ? 1 : 0);
+      ++shown;
+    }
+    return 1;
+  }
+
+  exec::TransferProbeSizes t_sizes;
+  t_sizes.single_expert_bytes = single_expert_bytes > 0 ? single_expert_bytes : (4.0 * 1024.0 * 1024.0);
+  t_sizes.single_layer_bytes = single_layer_bytes > 0 ? single_layer_bytes : (32.0 * 1024.0 * 1024.0);
+  t_sizes.max_batch_bytes = std::max(t_sizes.single_layer_bytes * 2.0, 64.0 * 1024.0 * 1024.0);
+
+  exec::ResidencyProbeSizes r_sizes;
+  if (max_experts_any > 0 && gpu_experts > 0 && api->set_expert_residency) {
+    flyx_residency_cost cap{};
+    if (api->set_expert_residency(bm, -1, &cap) == 0) {
+      const double unit_bytes = single_expert_bytes > 0 ? single_expert_bytes : (8.0 * 1024.0 * 1024.0);
+      r_sizes.small_shrink_bytes = unit_bytes * double(std::max(1, n_layers));
+      r_sizes.large_shrink_bytes = r_sizes.small_shrink_bytes * 4.0;
+      r_sizes.small_grow_bytes = r_sizes.small_shrink_bytes;
+      r_sizes.large_grow_bytes = r_sizes.large_shrink_bytes;
+    }
+  }
+
+  const plan::PassDtypes dtypes{w_dt, FLYX_DT_BF16, kv_dt};
+  const int gdn_round_max = sw.gdn_round_max_rows > 0 ? sw.gdn_round_max_rows : -1;
+  const exec::HardwareCacheInfo hw_cache{sw.gpu_l2_cache_bytes, sw.cpu_l3_cache_bytes};
+  exec::ScopesToMeasure scopes = exec::collect_scopes_to_measure(
+      baked, candidates, layer_work_fn, w_max, ctx_max, dtypes, t_sizes, r_sizes,
+      /*measure_graph_capture=*/true, sw.moe_prefill_min_rows, gdn_round_max, hw_cache);
+
+  exec::StartupProbeOps ops = exec::make_backend_startup_probe_ops(api, bm, gpu_experts);
+  auto run_stage_probe = [&](int force_round, const plan::KernelScope& lead_scope,
+                             const std::vector<std::string>& expected_stage_ids, int rows, int context_pos,
+                             int repeats) -> exec::BlockStageSample {
+    exec::BlockStageSample sample;
+    if (!flyx_backend_has_startup_probe(api) || !api->startup_measure_stages) {
+      sample.error = "backend missing ABI >= 90 startup_measure_stages";
+      return sample;
+    }
+    const int rep_block = find_rep_block(model, minfo, lead_scope);
+    if (rep_block < 0) {
+      sample.error = "no representative block found";
+      return sample;
+    }
+    flyx_startup_stage_req req{};
+    req.block_index = rep_block;
+    req.rows = rows;
+    req.context_pos = context_pos;
+    req.repeats = std::max(3, repeats);
+    req.force_round = force_round;
+    req.fused = 1;
+    req.bypass_cold_cpu = (expected_stage_ids.size() == 1 && expected_stage_ids[0] == "moe_merge") ? 2 : 1;
+    req.probe_max_ctx = ctx_max + std::max(w_max, FLYX_MAX_ROWS) + FLYX_MAX_ROWS;
+    flyx_startup_stages_result out{};
+    if (api->startup_measure_stages(bm, &req, &out) != 0) {
+      sample.error = api->last_error ? api->last_error() : "startup_measure_stages failed";
+      return sample;
+    }
+    sample.vram_skipped = (out.vram_skipped != 0);
+    sample.crossed_kv_boundary = (out.crossed_kv_boundary != 0);
+    sample.block_min_ms = out.block_min_ms;
+    sample.block_max_ms = out.block_max_ms;
+    sample.sum_min_ms = out.sum_min_ms;
+    sample.sum_max_ms = out.sum_max_ms;
+    sample.max_sum_diff_ms = out.max_sum_diff_ms;
+    sample.event_overhead_ms = out.event_overhead_ms;
+    sample.sample_count = out.sample_count;
+    if (out.error[0]) sample.error = out.error;
+    for (int32_t i = 0; i < out.n_stages && i < 16; ++i) {
+      exec::BlockStageSample::Stage st;
+      st.stage_id = out.stages[i].stage_id;
+      if ((st.stage_id == "hc_mix" || st.stage_id == "hc_scatter") && expected_stage_ids.size() == 1) {
+        st.stage_id = expected_stage_ids[0];
+      }
+      st.min_ms = out.stages[i].min_ms;
+      st.max_ms = out.stages[i].max_ms;
+      st.sample_count = out.stages[i].sample_count;
+      sample.stages.push_back(std::move(st));
+    }
+    sample.ok = (out.ok != 0);
+    return sample;
+  };
+  ops.measure_block_stages = [&](const plan::KernelScope& lead, const std::vector<std::string>& ids, int r, int ctx,
+                                 int rep, uint64_t) {
+    return run_stage_probe((r <= FLYX_MAX_ROWS) ? 1 : 0, lead, ids, r, ctx, rep);
+  };
+  ops.measure_fused_block_stages = [&](const plan::KernelScope& lead, const std::vector<std::string>& ids, int r,
+                                       int ctx, int rep, uint64_t) {
+    return run_stage_probe(2, lead, ids, r, ctx, rep);
+  };
+
+  exec::StartupMeasurementOptions opts;
+  opts.repeats = 3;
+  opts.budget_ms = 240000.0;
+  opts.cache_dir = cache_dir;
+  opts.persist_on_success = true;
+  opts.measure_fused_decode = true;
+  opts.cache_id.gpu_name = dev_info.name;
+  opts.cache_id.mem_total = mem_info.total;
+  opts.cache_id.sm_major = dev_info.sm_major;
+  opts.cache_id.sm_minor = dev_info.sm_minor;
+  opts.cache_id.sm_count = dev_info.sm_count;
+  opts.cache_id.driver_version = "win_cuda13";
+  opts.cache_id.backend_name = api->name ? api->name : "cuda";
+  opts.cache_id.backend_build = build_stamp();
+  opts.cache_id.model_id = std::filesystem::path(model_path).filename().string();
+
+  if (ops.measure_event_overhead) (void)ops.measure_event_overhead(10);
+
+  plan::SpeedTable cold_speed;
+  exec::StartupMeasurementReport cold_rep;
+  const bool cold_ok = exec::run_startup_measurement(scopes, ops, opts, &cold_speed, &cold_rep);
+  if (!cold_ok) {
+    std::fprintf(stderr, "Cold startup measurement FAILED: %s\n", cold_rep.refusal_reason.c_str());
+    return 1;
+  }
+
+  plan::SpeedTable warm_speed;
+  exec::StartupMeasurementReport warm_rep;
+  const bool warm_ok = exec::run_startup_measurement(scopes, ops, opts, &warm_speed, &warm_rep);
+
+  // Measure real t_price_ms per (candidate, key) evaluation on CPU so K is grounded in truth.
+  const plan::PassPricer pricer_single(baked, cold_speed, plan::BatchKind::single, layer_work_into_fn, buf_count, dtypes);
+  const plan::PassPricer pricer_fused(baked, cold_speed, plan::BatchKind::fused_decode, layer_work_into_fn, buf_count,
+                                      dtypes);
+  const plan::TimeSource ts_single(cold_speed, plan::BatchKind::single);
+  const plan::TimeSource ts_fused(cold_speed, plan::BatchKind::fused_decode);
+  const plan::MoveCost moves_single(ts_single);
+  const plan::MoveCost moves_fused(ts_fused);
+
+  double measured_t_price_ms = 0.02;
+  {
+    const auto tp0 = std::chrono::steady_clock::now();
+    int evals = 0;
+    const plan::WorkKey sample_k = plan::make_single_key(512, 0);
+    for (int i = 0; i < 20; ++i) {
+      (void)plan::price(baked, candidates[size_t(i) % candidates.size()], 0, 512, pricer_single, moves_single,
+                        baked.split_rules);
+      (void)sample_k;
+      ++evals;
+    }
+    const double el_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+    if (evals > 0 && el_ms > 0.0) measured_t_price_ms = el_ms / double(evals);
+  }
+
+  const plan::PlanDomain single_domain{plan::BatchKind::single, std::max(32768, w_max), ctx_max, measured_t_price_ms,
+                                       true};
+  const plan::PlanDomain fused_domain{plan::BatchKind::fused_decode, FLYX_MAX_ROWS, ctx_max, measured_t_price_ms, true};
+
+  if (auto* tw = engine->plan_trace_writer()) {
+    exec::StartupTraceRecord st_rec;
+    st_rec.startup_measurement_ms = cold_rep.startup_measurement_ms;
+    st_rec.cache_hit = cold_rep.loaded_from_cache;
+    st_rec.cache_key = exec::startup_cache_key(opts.cache_id);
+    st_rec.scopes_measured = cold_rep.scopes_measured;
+    st_rec.scopes_skipped_for_vram = cold_rep.scopes_skipped_for_vram;
+    tw->write_startup(st_rec);
+    auto convert_pts = [](const std::vector<plan::SeriesTraceEntry::Point>& src) {
+      std::vector<plan::SeriesTrace::Point> dst;
+      dst.reserve(src.size());
+      for (const auto& p : src) dst.push_back({p.work, p.min_ms, p.max_ms, p.sample_count});
+      return dst;
+    };
+    for (const auto& se : pricer_single.series_traces()) {
+      exec::SpeedSeriesTraceRecord r;
+      r.batch = plan::BatchKind::single;
+      r.scope = se.scope;
+      r.axis = se.axis;
+      r.points = convert_pts(se.points);
+      r.bound_mode = "two_rule_bound";
+      tw->write_speed_series(r);
+    }
+    for (const auto& se : pricer_fused.series_traces()) {
+      exec::SpeedSeriesTraceRecord r;
+      r.batch = plan::BatchKind::fused_decode;
+      r.scope = se.scope;
+      r.axis = se.axis;
+      r.points = convert_pts(se.points);
+      r.bound_mode = "two_rule_bound";
+      tw->write_speed_series(r);
+    }
+  }
+
+  std::string build_err;
+  if (!engine->rebuild_step4_plan_tables(baked, mem_table, pricer_single, moves_single, single_domain, fused_domain,
+                                         baked.residency, "dryrun_startup", &build_err, &pricer_fused, &moves_fused,
+                                         &cold_speed)) {
+    std::fprintf(stderr, "rebuild_step4_plan_tables FAILED: %s\n", build_err.c_str());
+    std::fprintf(stderr, "  cold_speed series count=%zu (showing up to 12):\n", cold_speed.measurement_series.size());
+    for (size_t si = 0; si < cold_speed.measurement_series.size() && si < 12; ++si) {
+      const auto& ms = cold_speed.measurement_series[si];
+      std::fprintf(stderr, "    [%zu] batch=%d varies=%d kernel=%s prec=%d thr=%d pts=%zu\n",
+                   si, int(ms.batch), int(ms.varies), ms.kernel.c_str(), int(ms.precision),
+                   ms.cpu_threads, ms.points.size());
+    }
+    return 1;
+  }
+
+  const auto* mgr = engine->plan_table_manager();
+  const auto tbl_metrics = mgr->metrics();
+  const auto snap_tbl = mgr->snapshot();
+
+  // Benchmark zero-alloc lookups across single 1-surv, single multi-surv, and fused_decode.
+  plan::PickScratch scratch;
+  if (snap_tbl->single) snap_tbl->single->init_scratch(scratch);
+  const std::vector<plan::RequestShape> fused_reqs = {{8192, 4, 0}, {8192, 4, 1}};
+  const plan::WorkKey k_single_dec = plan::make_single_key(1, 8192);
+  const plan::WorkKey k_single_pre = plan::make_single_key(8192, 0);
+  const plan::WorkKey k_fused = plan::make_work_key(plan::BatchKind::fused_decode, fused_reqs);
+
+  // Pick a cell in snap_tbl->single with >1 survivors (or fallback to k_single_pre).
+  plan::WorkKey k_multi = k_single_pre;
+  if (snap_tbl->single) {
+    for (const auto& nd : snap_tbl->single->nodes) {
+      if (nd.leaf && nd.cell.survivors.size() > 1) {
+        k_multi = plan::make_single_key(nd.cell.rows_lo, static_cast<int>(nd.cell.ctx_lo));
+        break;
+      }
+    }
+  }
+
+  auto bench_lookup = [&](const plan::PlanTable* tbl, const plan::WorkKey& key, int iters, double* p50, double* p99,
+                          uint64_t* allocs_out) {
+    if (!tbl) {
+      *p50 = *p99 = 0.0;
+      *allocs_out = 0;
+      return;
+    }
+    tbl->init_scratch(scratch);
+    for (int w = 0; w < 20; ++w) (void)plan::pick_offload_plan(*tbl, key, scratch);
+    std::vector<double> ns;
+    ns.reserve(size_t(iters));
+    g_alloc_count = 0;
+    g_track_allocs = true;
+    for (int i = 0; i < iters; ++i) {
+      const auto t0 = std::chrono::steady_clock::now();
+      (void)plan::pick_offload_plan(*tbl, key, scratch);
+      const auto t1 = std::chrono::steady_clock::now();
+      ns.push_back(std::chrono::duration<double, std::nano>(t1 - t0).count());
+    }
+    g_track_allocs = false;
+    *allocs_out = g_alloc_count;
+    std::sort(ns.begin(), ns.end());
+    *p50 = percentile_sorted(ns, 50.0);
+    *p99 = percentile_sorted(ns, 99.0);
+  };
+
+  double p50_1s = 0, p99_1s = 0, p50_ms = 0, p99_ms = 0, p50_fd = 0, p99_fd = 0;
+  uint64_t alloc_1s = 0, alloc_ms = 0, alloc_fd = 0;
+  bench_lookup(snap_tbl->single.get(), k_single_dec, 500, &p50_1s, &p99_1s, &alloc_1s);
+  bench_lookup(snap_tbl->single.get(), k_multi, 500, &p50_ms, &p99_ms, &alloc_ms);
+  bench_lookup(snap_tbl->fused.get(), k_fused, 500, &p50_fd, &p99_fd, &alloc_fd);
+
+  // Evaluate ALL 9 units via engine->pick_step4_unit_plan (writing --plan-trace JSONL).
+  struct UnitSpec {
+    int idx;
+    const char* label;
+    plan::BatchKind batch;
+    int rows;
+    int ctx;
+    int drafts;
+    std::vector<plan::RequestShape> reqs;
+  };
+  const std::vector<UnitSpec> unit_specs = {
+      {1, "dec 1@c0", plan::BatchKind::single, 1, 0, 0, {{0, 1, 0}}},
+      {2, "dec 1@c8192", plan::BatchKind::single, 1, 8192, 0, {{8192, 1, 0}}},
+      {3, "dec 1@c32768", plan::BatchKind::single, 1, 32768, 0, {{32768, 1, 0}}},
+      {4, "dec 1+4@c8192", plan::BatchKind::single, 5, 8192, 4, {{8192, 5, 0}}},
+      {5, "fused 2x(1+3)@c8192", plan::BatchKind::fused_decode, 8, 8192, 6, {{8192, 4, 0}, {8192, 4, 1}}},
+      {6, "prompt 512@c0", plan::BatchKind::single, 512, 0, 0, {{0, 512, 0}}},
+      {7, "prompt 2048@c0", plan::BatchKind::single, 2048, 0, 0, {{0, 2048, 0}}},
+      {8, "prompt 8192@c0", plan::BatchKind::single, 8192, 0, 0, {{0, 8192, 0}}},
+      {9, "prompt 32768@c0", plan::BatchKind::single, 32768, 0, 0, {{0, 32768, 0}}},
+  };
+
+  nlohmann::json units_json = nlohmann::json::array();
+  for (const auto& u : unit_specs) {
+    const plan::WorkKey key = (u.batch == plan::BatchKind::fused_decode)
+                                  ? plan::make_work_key(plan::BatchKind::fused_decode, u.reqs)
+                                  : plan::make_single_key(u.rows, u.ctx);
+    const auto res = engine->pick_step4_unit_plan(key, scratch, uint64_t(u.idx), u.drafts);
+    const bool hit = (res.picked.plan != nullptr);
+    nlohmann::json reqs_j = nlohmann::json::array();
+    for (const auto& rq : u.reqs) {
+      reqs_j.push_back({{"context_length", rq.context_length}, {"rows", rq.rows}, {"session", rq.session}});
+    }
+    nlohmann::json chosen_j = nlohmann::json::object();
+    nlohmann::json ru_j = nlohmann::json::object();
+    double ru_lo = 0.0, ru_hi = 0.0;
+    std::string ru_reason;
+    if (hit) {
+      const auto& cp = *res.picked.plan;
+      chosen_j = {{"experts_per_layer", cp.experts_per_layer}, {"rows_per_pass", cp.rows_per_pass},
+                  {"cold_path", int(cp.cold_path)}, {"order", int(cp.order)},
+                  {"own_row_buffers", cp.own_row_buffers}};
+      int best_i = -1;
+      for (size_t ei = 0; ei < scratch.evaluated.size(); ++ei) {
+        if (scratch.evaluated[ei].ok && scratch.evaluated[ei].plan && *scratch.evaluated[ei].plan == cp) {
+          best_i = int(ei);
+          break;
+        }
+      }
+      double second_ms = std::numeric_limits<double>::infinity();
+      int second_i = -1;
+      for (size_t ei = 0; ei < scratch.evaluated.size(); ++ei) {
+        if (int(ei) == best_i || !scratch.evaluated[ei].ok || !scratch.evaluated[ei].plan) continue;
+        if (scratch.evaluated[ei].total_ms < second_ms) {
+          second_ms = scratch.evaluated[ei].total_ms;
+          second_i = int(ei);
+        }
+      }
+      if (second_i >= 0) {
+        const auto& rp = *scratch.evaluated[size_t(second_i)].plan;
+        ru_j = {{"experts_per_layer", rp.experts_per_layer}, {"rows_per_pass", rp.rows_per_pass},
+                {"cold_path", int(rp.cold_path)}, {"order", int(rp.order)}};
+        ru_lo = ru_hi = second_ms;
+        ru_reason = "higher priced total";
+      } else if (scratch.cell && scratch.cell->runner_up_hi > 0.0) {
+        ru_lo = scratch.cell->runner_up_lo;
+        ru_hi = scratch.cell->runner_up_hi;
+        ru_reason = "higher priced total at cell corners";
+      }
+    }
+    units_json.push_back({
+        {"unit_idx", u.idx},
+        {"label", u.label},
+        {"batch", int(u.batch)},
+        {"rows", u.rows},
+        {"context_length", u.ctx},
+        {"draft_tokens", u.drafts},
+        {"requests", std::move(reqs_j)},
+        {"hit", hit},
+        {"no_plan_reason", plan::no_plan_reason_name(res.picked.no_plan)},
+        {"lookup_ns", res.lookup_ns},
+        {"cell_rows_lo", scratch.cell ? scratch.cell->rows_lo : u.rows},
+        {"cell_rows_hi", scratch.cell ? scratch.cell->rows_hi : u.rows},
+        {"cell_ctx_lo", scratch.cell ? scratch.cell->ctx_lo : int64_t(u.ctx)},
+        {"cell_ctx_hi", scratch.cell ? scratch.cell->ctx_hi : int64_t(u.ctx)},
+        {"chosen", std::move(chosen_j)},
+        {"move_out_ms", scratch.picked_move_out_ms},
+        {"pass_ms", scratch.picked_pass_ms},
+        {"move_back_ms", scratch.picked_move_back_ms},
+        {"total_ms", scratch.picked_total_ms},
+        {"runner_up", std::move(ru_j)},
+        {"runner_up_lo", ru_lo},
+        {"runner_up_hi", ru_hi},
+        {"runner_up_reason", ru_reason},
+        {"n_passes", int(scratch.passes.passes.size())},
+    });
+    std::printf("  UNIT %d %-22s: hit=%s reason=%s total=%.4f ms (mo=%.3f+pa=%.3f+mb=%.3f) lookup=%.1f ns\n", u.idx,
+                u.label, hit ? "yes" : "NO", plan::no_plan_reason_name(res.picked.no_plan), scratch.picked_total_ms,
+                scratch.picked_move_out_ms, scratch.picked_pass_ms, scratch.picked_move_back_ms, res.lookup_ns);
+  }
+
+  // Real short GPU forward pass (512-tok prompt + 64-tok decode) to record real router cache hit rates.
+  uint64_t router_pairs = 0, router_cold = 0, router_cpu_cold = 0;
+  double router_resident = 0.0, router_hit_pct = 100.0;
+  {
+    Session sess(engine.get());
+    std::string serr;
+    if (sess.init(&serr)) {
+      const int vocab = std::max(256, model.desc().vocab);
+      GenerateRequest req;
+      req.prompt.resize(512);
+      for (size_t i = 0; i < req.prompt.size(); ++i) req.prompt[i] = int32_t((i * 31 + 11) % (vocab - 10) + 5);
+      req.max_new_tokens = 64;
+      req.ignore_eos = true;
+      req.sampling.temperature = 0.0f;
+      GenerateResult gr;
+      if (generate(sess, req, TextSink(), &gr, &serr) == 0 && api->plan_facts) {
+        flyx_plan_facts pf{};
+        if (api->plan_facts(bm, &pf) == 0) {
+          router_pairs = pf.decode_pairs;
+          router_cold = pf.decode_cold;
+          router_cpu_cold = pf.decode_cold_cpu_path;
+          router_resident = pf.resident;
+          if (router_pairs > 0) {
+            router_hit_pct = 100.0 * double(router_pairs - std::min(router_pairs, router_cold)) / double(router_pairs);
+          }
+        }
+      }
+    }
+  }
+
+  // Serialize facts JSON completely for offline brute-force optimum comparison and SUMMARY.md.
+  nlohmann::json ldims_j = nlohmann::json::array();
+  for (const auto& d : layer_dims) ldims_j.push_back(dims_to_json(d));
+  nlohmann::json lstatic_j = nlohmann::json::array();
+  for (const auto& ls : baked.layer_static) {
+    lstatic_j.push_back({{"experts", ls.experts},
+                         {"top_k", ls.top_k},
+                         {"kv_bytes_per_pos", ls.kv_bytes_per_pos},
+                         {"sliding_window", ls.sliding_window},
+                         {"write_kv_to_host", ls.write_kv_to_host},
+                         {"weight_on_disk", ls.weight_on_disk},
+                         {"weight_pageable_host", ls.weight_pageable_host},
+                         {"stream_weight_bytes", opt_double_json(ls.stream_weight_bytes)},
+                         {"host_staging_bytes", opt_double_json(ls.host_staging_bytes)},
+                         {"disk_read_bytes", opt_double_json(ls.disk_read_bytes)},
+                         {"has_host_kv_copy", ls.has_host_kv_copy},
+                         {"host_kv_copy_bytes_per_pos", ls.host_kv_copy_bytes_per_pos}});
+  }
+  nlohmann::json r0_j = nlohmann::json::array();
+  for (const auto& r : baked.residency) {
+    r0_j.push_back({{"dense_on_device", r.dense_on_device},
+                    {"resident_experts", r.resident_experts},
+                    {"kv_device_positions", r.kv_device_positions}});
+  }
+  nlohmann::json sess_kv_j = nlohmann::json::array();
+  for (size_t sid = 0; sid < baked.session_kv_layouts.size(); ++sid) {
+    sess_kv_j.push_back({{"session_id", uint64_t(sid)},
+                         {"kv_device_positions", baked.session_kv_layouts[sid]},
+                         {"kv_mirror_to_host", baked.session_kv_mirror_to_host[sid]},
+                         {"host_copy_width", baked.session_kv_host_copy_bytes_per_pos[sid]}});
+  }
+  nlohmann::json pcie_j = nlohmann::json::array();
+  for (const auto& ms : cold_speed.measurement_series) {
+    if (ms.varies != plan::MeasurementSeries::Varies::bytes) continue;
+    for (const auto& p : ms.points) {
+      pcie_j.push_back({{"batch", ms.batch == plan::BatchKind::fused_decode ? "fused_decode" : "single"},
+                        {"direction", plan::device_name(ms.device)},
+                        {"memory_class", ms.host_memory_class == plan::HostMemoryClass::pinned ? "pinned" : "pageable"},
+                        {"bytes", p.bytes},
+                        {"min_ms", p.min_ms},
+                        {"max_ms", p.max_ms},
+                        {"gbps", p.max_ms > 0 ? p.bytes / (p.max_ms * 1e6) : 0.0}});
+    }
+  }
+  nlohmann::json res_j = nlohmann::json::array();
+  for (const auto& rs : cold_speed.residency_series) {
+    for (const auto& p : rs.points) {
+      res_j.push_back({{"direction", rs.direction == plan::ResidencySeries::Direction::shrink ? "shrink" : "grow"},
+                       {"bytes", p.bytes},
+                       {"min_ms", p.min_ms},
+                       {"max_ms", p.max_ms},
+                       {"gbps", p.max_ms > 0 ? p.bytes / (p.max_ms * 1e6) : 0.0}});
+    }
+  }
+  nlohmann::json bp_j = nlohmann::json::array();
+  for (const auto& bp : cold_rep.branch_points) {
+    bp_j.push_back({{"scope", bp.scope}, {"kind", bp.kind}, {"axis", bp.axis}, {"threshold", bp.threshold},
+                    {"cap_bytes", bp.capacity_bytes}, {"lo_bytes", bp.lo_bytes}, {"hi_bytes", bp.hi_bytes},
+                    {"split", bp.scope_split}});
+  }
+  std::vector<int> sup_cp_i, sup_ord_i;
+  for (const auto cp : supported_cps) sup_cp_i.push_back(int(cp));
+  for (const auto ord : supported_orders) sup_ord_i.push_back(int(ord));
+  const double worst_sum_diff = [&]() {
+    double wd = 0.0;
+    for (const auto& sc : cold_rep.stage_sum_checks) wd = std::max(wd, sc.max_sum_diff_ms);
+    return wd;
+  }();
+
+  const nlohmann::json facts = {
+      {"model_name", opts.cache_id.model_id},
+      {"model_path", model_path},
+      {"gguf_bytes", std::filesystem::file_size(model_path)},
+      {"n_layers", n_layers},
+      {"max_ctx", ctx_max},
+      {"w_max", w_max},
+      {"cache_dir", cache_dir},
+      {"startup_cache_key", exec::startup_cache_key(opts.cache_id)},
+      {"weight_dtype", int(w_dt)},
+      {"compute_dtype", int(FLYX_DT_BF16)},
+      {"kv_dtype", int(kv_dt)},
+      {"buffer_count", buf_count},
+      {"residency_unit_bytes", single_expert_bytes * double(std::max(1, n_layers))},
+      {"legal_widths", legal_widths},
+      {"legal_fused_widths", legal_fused_widths},
+      {"supported_cold_paths", sup_cp_i},
+      {"supported_orders", sup_ord_i},
+      {"hw",
+       {{"gpu_name", dev_info.name},
+        {"sm_major", dev_info.sm_major},
+        {"sm_minor", dev_info.sm_minor},
+        {"sm_count", dev_info.sm_count},
+        {"vram_total_bytes", mem_info.total},
+        {"vram_free_after_load_bytes", mem_info.free},
+        {"gpu_l2_bytes", sw.gpu_l2_cache_bytes},
+        {"cpu_l3_bytes", sw.cpu_l3_cache_bytes},
+        {"gdn_round_max_rows", sw.gdn_round_max_rows},
+        {"attn_decode_max_rows", sw.attn_decode_max_rows},
+        {"moe_prefill_min_rows", sw.moe_prefill_min_rows}}},
+      {"plain",
+       {{"vram_used_bytes", mem_info.total - mem_info.free},
+        {"weights_bytes", snap.load_estimate ? snap.load_estimate->weights_bytes : 0},
+        {"offload_pinned_bytes", snap.load_estimate ? snap.load_estimate->offload_pinned_bytes : 0},
+        {"offload_pageable_bytes", snap.load_estimate ? snap.load_estimate->offload_pageable_bytes : 0},
+        {"seq_vram_bytes", snap.seq_size ? snap.seq_size->device : 0},
+        {"seq_host_bytes", snap.seq_size ? snap.seq_size->host : 0},
+        {"experts_per_layer", gpu_experts},
+        {"n_experts", max_experts_any},
+        {"top_k", !minfo.layers.empty() ? minfo.layers[0].top_k : 0},
+        {"cold_path", int(snap.cold_path)},
+        {"order", int(snap.order)},
+        {"pass_rows", baked.shared_row_buffers},
+        {"kv_layers", kv_layers_count},
+        {"layer_types", std::move(layer_facts_json)}}},
+      {"startup_metrics",
+       {{"cold_ok", cold_ok},
+        {"cold_wall_ms", cold_rep.startup_measurement_ms},
+        {"warm_ok", warm_ok},
+        {"warm_wall_ms", warm_rep.startup_measurement_ms},
+        {"scopes_measured", cold_rep.scopes_measured},
+        {"scopes_reused", warm_rep.scopes_reused_from_cache},
+        {"n_series", int(cold_speed.measurement_series.size())},
+        {"n_contradictions", int(cold_rep.contradictions.size())},
+        {"n_missing", int(cold_rep.missing_scopes.size())},
+        {"n_vram_skipped", int(cold_rep.scopes_skipped_for_vram.size())},
+        {"event_overhead_ms", cold_rep.event_overhead_ms},
+        {"graph_capture_ms", plan::is_measured_fixed_cost(cold_speed.graph_capture_ms) ? cold_speed.graph_capture_ms.value : 0.0},
+        {"stage_sum_checks", int(cold_rep.stage_sum_checks.size())},
+        {"stage_sum_worst_diff_ms", worst_sum_diff},
+        {"pcie_points", std::move(pcie_j)},
+        {"residency_points", std::move(res_j)},
+        {"branch_points", std::move(bp_j)},
+        {"router_obs",
+         {{"decode_pairs", router_pairs},
+          {"decode_cold", router_cold},
+          {"decode_cold_cpu_path", router_cpu_cold},
+          {"resident", router_resident},
+          {"hit_rate_pct", router_hit_pct}}}}},
+      {"table_metrics",
+       {{"t_price_ms", measured_t_price_ms},
+        {"build_ms", tbl_metrics.last_build_ms},
+        {"single_cell_count", int(count_plan_leaves(snap_tbl->single.get()))},
+        {"single_max_k", snap_tbl->single ? snap_tbl->single->k_survivors : 0},
+        {"single_survivor_hist", tbl_metrics.survivor_histogram},
+        {"fused_stay_candidates", [&]() {
+           size_t c = 0;
+           if (snap_tbl->fused) {
+             for (const auto& v : snap_tbl->fused->fused_stay_by_rows) c += v.size();
+           }
+           return int(c);
+         }()},
+        {"fused_move_candidates", [&]() {
+           size_t c = 0;
+           if (snap_tbl->fused) {
+             for (const auto& v : snap_tbl->fused->fused_move_by_rows) c += v.size();
+           }
+           return int(c);
+         }()},
+        {"lookup_p50_1surv_ns", p50_1s},
+        {"lookup_p99_1surv_ns", p99_1s},
+        {"lookup_p50_multi_ns", p50_ms},
+        {"lookup_p99_multi_ns", p99_ms},
+        {"lookup_p50_fused_ns", p50_fd},
+        {"lookup_p99_fused_ns", p99_fd},
+        {"allocs_1surv_500", alloc_1s},
+        {"allocs_multi_500", alloc_ms},
+        {"allocs_fused_500", alloc_fd}}},
+      {"layer_dims", std::move(ldims_j)},
+      {"baked_state",
+       {{"cpu_threads", baked.cpu_threads},
+        {"shared_row_buffers", baked.shared_row_buffers},
+        {"start_candidate_id", baked.start_candidate_id ? *baked.start_candidate_id : ""},
+        {"end_candidate_id", baked.end_candidate_id ? *baked.end_candidate_id : ""},
+        {"split_rules",
+         {{"max_rows", baked.split_rules.max_rows},
+          {"max_snap_lag", baked.split_rules.max_snap_lag},
+          {"align", baked.split_rules.align},
+          {"base_chunk", baked.split_rules.base_chunk},
+          {"fresh_cut", baked.split_rules.fresh_cut},
+          {"fresh_last", baked.split_rules.fresh_last}}},
+        {"layer_static", std::move(lstatic_j)},
+        {"r0_residency", std::move(r0_j)},
+        {"session_kv_layouts", std::move(sess_kv_j)}}},
+      {"quotes", std::move(quotes_json)},
+      {"units", std::move(units_json)},
+  };
+
+  std::ofstream ff(facts_path);
+  if (!ff) {
+    std::fprintf(stderr, "Cannot write %s\n", facts_path.c_str());
+    return 1;
+  }
+  ff << facts.dump(2) << "\n";
+  if (auto* tw = engine->plan_trace_writer()) tw->close();
+  std::printf("[DRYRUN DONE] cold=%.2fms warm=%.2fms cells=%zu allocs=(%llu,%llu,%llu) router_hit=%.2f%%\n",
+              cold_rep.startup_measurement_ms, warm_rep.startup_measurement_ms,
+              count_plan_leaves(snap_tbl->single.get()), static_cast<unsigned long long>(alloc_1s),
+              static_cast<unsigned long long>(alloc_ms), static_cast<unsigned long long>(alloc_fd), router_hit_pct);
+  return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (argc >= 2 && std::string(argv[1]) == "--dryrun") {
+    if (argc < 6) {
+      std::fprintf(stderr, "usage: %s --dryrun <model.gguf> <cache_dir> <trace.jsonl> <facts.json>\n", argv[0]);
+      return 2;
+    }
+    return run_dryrun(argv[2], argv[3], argv[4], argv[5]);
+  }
+  if (argc >= 2 && std::string(argv[1]) == "--overhead") {
+    if (argc < 4) {
+      std::fprintf(stderr, "usage: %s --overhead <model.gguf> <on|off> [<seed>]\n", argv[0]);
+      return 2;
+    }
+    const bool on = (std::string(argv[3]) == "on" || std::string(argv[3]) == "1");
+    const uint64_t seed = (argc >= 5) ? std::strtoull(argv[4], nullptr, 10) : 42ull;
+    return run_overhead_check(argv[2], on, seed);
+  }
   if (argc < 3) {
     std::fprintf(stderr, "usage: %s <model.gguf> <cache_dir>\n", argv[0]);
     return 2;
@@ -459,7 +1925,7 @@ int main(int argc, char** argv) {
 
   exec::StartupMeasurementOptions opts;
   opts.repeats = 3;
-  opts.budget_ms = 60000.0;
+  opts.budget_ms = 240000.0;
   opts.cache_dir = cache_dir;
   opts.persist_on_success = true;
   opts.cache_id.gpu_name = dev_info.name;

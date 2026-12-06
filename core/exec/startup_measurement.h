@@ -169,6 +169,10 @@ struct StartupProbeOps {
   std::function<BlockStageSample(const plan::KernelScope& lead_scope, const std::vector<std::string>& stage_ids,
                                    int rows, int context_pos, int repeats, uint64_t free_vram_bytes)>
       measure_block_stages;
+  // Optional fused_decode batch per-block GPU stage probe (force_round=2 multi-sequence launch when R>=2).
+  std::function<BlockStageSample(const plan::KernelScope& lead_scope, const std::vector<std::string>& stage_ids,
+                                   int rows, int context_pos, int repeats, uint64_t free_vram_bytes)>
+      measure_fused_block_stages;
   std::function<ProbePointResult(interfaces::WorkStage::Device direction, plan::HostMemoryClass memory_class,
                                    double bytes, int repeats)>
       measure_pcie;
@@ -249,6 +253,7 @@ struct StartupMeasurementOptions {
   std::string cache_dir;           // empty = persistence disabled
   StartupCacheIdentity cache_id;
   bool persist_on_success = true;
+  bool measure_fused_decode = false;
 };
 
 struct StageSumCheckRecord {

@@ -204,7 +204,9 @@ class PlanTableManager {
                                               const plan::PlanDomain& single_domain,
                                               const plan::PlanDomain& fused_domain,
                                               std::span<const plan::LayerResidency> r0_residency,
-                                              const std::string& reason);
+                                              const std::string& reason,
+                                              const plan::PassPricer* fused_pricer = nullptr,
+                                              const plan::MoveCost* fused_moves = nullptr);
 
   Metrics metrics() const;
 

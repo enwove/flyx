@@ -382,7 +382,30 @@ StageBound TimeSource::stage_ms(const interfaces::WorkStage& stage, double axis,
     return out;
   }
   const KernelScope ks{stage.kernel, stage.dims, stage.device, stage.precision, cpu_threads};
-  const ScopeBucket* bucket = find_bucket(ks);
+  const ScopeBucket* main_bucket = find_bucket(ks);
+  KernelScope ks_l2 = ks;
+  ks_l2.kernel += "_l2";
+  const ScopeBucket* l2_bucket = find_bucket(ks_l2);
+  KernelScope ks_l3 = ks;
+  ks_l3.kernel += "_l3";
+  const ScopeBucket* l3_bucket = find_bucket(ks_l3);
+  const ScopeBucket* cache_bucket = (stage.device == interfaces::WorkStage::Device::cpu) ? l3_bucket : l2_bucket;
+  auto bucket_max_rows = [&](const ScopeBucket* bk) -> int {
+    int mx = 0;
+    if (!bk) return mx;
+    for (const auto& e : bk->rows_by_ctx) {
+      for (const auto& p : index_[e.second].points) mx = std::max(mx, p.rows);
+    }
+    for (const auto& e : bk->ctx_by_rows) {
+      for (const auto& p : index_[e.second].points) mx = std::max(mx, p.rows);
+    }
+    return mx;
+  };
+  const ScopeBucket* bucket = main_bucket;
+  if (cache_bucket && (!main_bucket || query_rows <= bucket_max_rows(cache_bucket))) {
+    bucket = cache_bucket;
+  }
+  if (!bucket) bucket = cache_bucket ? cache_bucket : (l2_bucket ? l2_bucket : l3_bucket);
   if (!bucket) {
     out.missing = "unmeasured scope: stage " + scope_text(ks, axis);
     return out;
