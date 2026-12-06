@@ -589,7 +589,8 @@ std::string load_options_key(EngineOptions o) {
     << sanitize_key_field(o.kv_method) << " " << o.kv_copy_gpu << "|reserve " << o.host_reserved << " "
     << o.vram_reserve << " " << o.ram_reserve << "|split " << o.gpu_experts << " " << o.gpu_layers << "|joint "
     << sanitize_key_field(o.joint_fit) << "|plans " << sanitize_key_field(o.plan_switch) << " " << o.plan_shadow << " "
-    << o.plan_live << " " << sanitize_key_field(o.plan_calibration) << "|width " << o.width << " cycle";
+    << o.plan_live << " " << sanitize_key_field(o.plan_calibration) << " " << sanitize_key_field(o.plan_trace_file)
+    << "|width " << o.width << " cycle";
   for (const size_t c : o.cycle) k << " " << c;
   k << "|options " << sanitize_key_field(o.backend_options) << "|act " << sanitize_key_field(o.activations)
     << "|chat " << sanitize_key_field(o.chat_template) << " " << o.chat_native << "|rounds " << o.lookup << " "
@@ -6260,6 +6261,15 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     // placement. Real memory room is verified by the backend's own bills;
     // nothing is guessed.
     if (plan::use_new_planner() && api_ && bm_) {
+      if (!step4_sink_) step4_sink_ = std::make_unique<exec::LiveMeasurementSink>();
+      if (!step4_table_mgr_) step4_table_mgr_ = std::make_unique<exec::PlanTableManager>();
+      if (!opt_.plan_trace_file.empty()) {
+        if (!step4_plan_trace_) step4_plan_trace_ = std::make_unique<exec::PlanTraceWriter>();
+        std::string trace_err;
+        if (!step4_plan_trace_->open(opt_.plan_trace_file, &trace_err)) {
+          log::warn("flyx: %s", trace_err.c_str());
+        }
+      }
       // ONE coherent live snapshot outside locks: memory, host, pinned,
       // facts, seq, and estimate are each queried once and the frozen values
       // are returned from the shadow backend below. Never mixes load-time

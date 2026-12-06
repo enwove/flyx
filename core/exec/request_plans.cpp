@@ -1844,6 +1844,13 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
         dyn_.link.relayout_ms =
             dyn_.relayout_samples.empty() ? dyn_.first_relayout_ms : lower_median(dyn_.relayout_samples);
       }
+      if (plan::use_new_planner() && step4_sink_) {
+        const double rest_ms =
+            in_place ? 0.0 : std::max(0.0, seconds * 1000.0 - cost.ms - width_spent - (r.bytes ? state_ms : 0.0));
+        for (auto& sample : exec::make_relayout_live_samples(r.bytes, state_ms, rest_ms)) {
+          exec::record_live_sample(*step4_sink_, std::move(sample));
+        }
+      }
     }
   }
   log::info("flyx: request plan %llu: %s -> %s in %.2f s (%u expert pages, %.2f GB; %s)",
