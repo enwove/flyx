@@ -2031,6 +2031,9 @@ std::optional<CandidateQuote> MemoryTable::issue_rank_quote(
       edge.coexistence_peak_bytes = std::nullopt;  // unknown peak: L3 refuses the switch, never runs blind
       edge.download_bytes = bills.download_bytes;
       edge.upload_bytes = bills.upload_bytes;
+      // Host memory classes stay at their pinned defaults: PR 2's directional
+      // move quotes carry no class, and the shadow only ever prices stays.
+      // Classed move quotes land with the backend move-class quote.
       edge.return_bytes = bills.return_bytes;
       edge.kv_stays_in_place = false;
       edge.kv_download_bytes = std::nullopt;
