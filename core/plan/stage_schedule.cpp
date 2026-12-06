@@ -29,9 +29,15 @@ bool sample_matches_scope(const MeasuredStageSample& s, int ctx_lo, int ctx_hi, 
   return rows_exact && ctx_exact;
 }
 
+std::string stage_scope_text(const interfaces::WorkStage& st, int cpu_threads, double axis) {
+  char buf[256];
+  std::snprintf(buf, sizeof(buf), "%s/%s/%d/t%d @ %.6g", st.kernel.c_str(), device_name(st.device),
+                int(st.precision), cpu_threads, axis);
+  return buf;
+}
+
 std::string unmeasured_scope_reason(const interfaces::WorkStage& st, int layer, WorkPhase phase,
-                                    const std::string& pkey, int cpu_threads, const char* detail = nullptr) {
-  std::string msg = "unmeasured scope: stage=" + st.stage_id + ", layer=" + std::to_string(layer) +
+                                    const std::string& pkey, int cpu_threads, const char* detail = nullptr) {  std::string msg = "unmeasured scope: stage=" + st.stage_id + ", layer=" + std::to_string(layer) +
                     ", device=" + device_name(st.device) + ", precision=" + dtype_name(st.precision) +
                     ", kernel=" + (st.kernel.empty() ? "<empty>" : st.kernel) +
                     ", cpu_threads=" + std::to_string(cpu_threads) + ", phase=" + phase_name(phase) +
@@ -806,7 +812,7 @@ struct Scheduler {
         // Q2: a single sample (sample_count < 2) has unknown noise and never
         // authorizes: rank it labeled as an estimate.
         if (wb.sample_count < 2) *est = true;
-        if (wb.is_bound) {
+        {
           StageTimeBound sb;
           sb.stage_id = st.stage_id;
           sb.layer_index = it.layer;
@@ -815,6 +821,9 @@ struct Scheduler {
           sb.bound_ms = wb.ms;
           sb.linear_interp_ms = wb.linear_interp_ms;
           sb.bound_from_samples = wb.bound_from_samples;
+          sb.scope = stage_scope_text(st, cpu_threads, w);
+          sb.axis = w;
+          if (!wb.is_bound) sb.bound_from_samples = "measured point";
           stage_time_bounds.push_back(std::move(sb));
         }
         dur = measured_or_bound_ms;
@@ -834,7 +843,7 @@ struct Scheduler {
         // Q2: a single sample (sample_count < 2) has unknown noise and never
         // authorizes: rank it labeled as an estimate.
         if (tb.sample_count < 2) *est = true;
-        if (tb.is_bound) {
+        {
           StageTimeBound sb;
           sb.stage_id = st.stage_id;
           sb.layer_index = it.layer;
@@ -843,6 +852,9 @@ struct Scheduler {
           sb.bound_ms = tb.ms;
           sb.linear_interp_ms = tb.linear_interp_ms;
           sb.bound_from_samples = tb.bound_from_samples;
+          sb.scope = stage_scope_text(st, cpu_threads, st.bytes);
+          sb.axis = st.bytes;
+          if (!tb.is_bound) sb.bound_from_samples = "measured point";
           stage_time_bounds.push_back(std::move(sb));
         }
         dur = *t;

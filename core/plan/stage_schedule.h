@@ -23,6 +23,11 @@ struct StageTimeBound {
   double bound_ms = 0;
   double linear_interp_ms = 0;  // info-only linear interpolation between neighbours (0 outside span)
   std::string bound_from_samples;
+  // Trace identity: the priced scope (kernel/device/precision/threads/axis)
+  // and the work-axis coordinate, so the plan trace can name every priced
+  // value beside the series it read.
+  std::string scope;
+  double axis = 0;
   bool operator==(const StageTimeBound&) const = default;
 };
 

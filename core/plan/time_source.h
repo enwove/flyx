@@ -38,6 +38,7 @@ struct TransferBound {
   double ms = 0;
   std::string missing;  // exact missing scope (ok=false)
   int sample_count = 0;
+  std::string basis;  // exact point or two-rule bound (residency; empty for raw copies)
   bool operator==(const TransferBound&) const = default;
 };
 
@@ -74,6 +75,9 @@ class TimeSource {
 
   // Scalar L1 rates for the schedule (measured only; TimeCountedBy checked).
   const SpeedTable* speed() const { return speed_; }
+
+  // Kind-filtered logical series index (for table builders and tests).
+  const std::vector<LogicalMeasurementSeries>& index() const { return index_; }
 
  private:
   const SpeedTable* speed_ = nullptr;

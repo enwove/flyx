@@ -139,6 +139,7 @@ TransferBound TimeSource::pcie_transfer_ms(interfaces::WorkStage::Device directi
   out.ok = true;
   out.ms = r.ms;
   out.sample_count = r.sample_count;
+  out.basis = r.bound_from_samples;
   return out;
 }
 
@@ -176,6 +177,7 @@ TransferBound TimeSource::residency_change_ms(ResidencySeries::Direction directi
   out.ok = true;
   out.ms = b.bound_ms;
   out.sample_count = b.sample_count;
+  out.basis = b.basis;
   return out;
 }
 

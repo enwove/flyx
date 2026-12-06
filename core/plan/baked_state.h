@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "core/plan/offload_plan.h"
+#include "core/plan/split_passes.h"
 
 namespace flyx::plan {
 
@@ -58,6 +59,9 @@ struct BakedState {
   std::string drafter_config;
   // L2-quoted per-residency-pair move sizes (one entry per directed pair).
   std::vector<MoveByteQuote> move_bytes;
+  // Hard pass-splitting rules the price and the executor share (prefill_align,
+  // seq_limits, fresh_passes/first_long_pass region).
+  PassRules split_rules;
   // Plans with a captured CUDA graph: a plan in this set pays no graph
   // capture on a move to it (MoveCost). Compared by OffloadPlan equality.
   std::vector<OffloadPlan> cached_graph_plans;

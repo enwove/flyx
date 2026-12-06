@@ -25,8 +25,9 @@ struct WorkKey {
 };
 
 // Sections 1 and 5 seam (one implementation + dedicated unit tests in
-// tests/core/plan/work_key_test.cpp). A new axis (CPU attention ranges,
+// tests/core/plan/work_key_test.cpp). A new axis (e.g. CPU attention ranges,
 // multi-GPU) adds a field here; the table and the callers keep their shape.
+inline const char* work_key_implementation_name() { return "total_rows_plus_attention_work"; }
 inline WorkKey make_work_key(BatchKind kind, const std::vector<std::pair<int, int>>& requests) {
   WorkKey key;
   key.kind = kind;

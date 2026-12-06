@@ -4,6 +4,7 @@
 // in tests/core/plan/choose_test.cpp. A latency limit, energy, or a TTFT
 // contract would replace it here, if the owner ever asks for one. Pure plain
 // data in and out: no backend calls, no clocks, no allocations.
+inline const char* choose_implementation_name() { return "lowest_total_price"; }
 #pragma once
 
 #include <cmath>

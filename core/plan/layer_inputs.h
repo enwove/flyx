@@ -14,6 +14,7 @@
 namespace flyx::plan {
 
 // Fills one layer's LayerPlacementInput from the plan and the baked state:
+inline const char* layer_inputs_implementation_name() { return "canonical_first_n_from_plan_plus_baked"; }
 // - expert residency from the plan's resident count (canonical first-N: the
 //   backend keeps the hottest by its routing profile; expert bytes are uniform
 //   within a layer group, so which N is canonical never changes the bill);

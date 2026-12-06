@@ -18,9 +18,9 @@
 #include "core/plan/baked_state.h"
 #include "core/plan/expert_touch.h"
 #include "core/plan/offload_plan.h"
+#include "core/plan/stage_schedule.h"
 #include "core/plan/split_passes.h"
 #include "core/plan/time_source.h"
-
 namespace flyx::plan {
 
 // One pass's price: milliseconds or the exact missing scopes. proven=false
@@ -67,8 +67,10 @@ class PassPricer {
   // bound from its KernelScope/TransferScope series. Shared RAM bandwidth
   // applies where CPU expert work and DMA overlap (from the schedule).
   // layer_by_layer order streams each non-resident layer once across all
-  // passes (stage flags; no special case here).
-  PricedTime pass_time(const OffloadPlan& plan, const PassShape& shape) const;
+  // passes (stage flags; no special case here). bounds_out (null: skip)
+  // receives the per-stage bounds behind the price, for the plan trace.
+  PricedTime pass_time(const OffloadPlan& plan, const PassShape& shape,
+                       std::vector<StageTimeBound>* bounds_out = nullptr) const;
 
   const TimeSource& time_source() const { return time_; }
   const BakedState& baked() const { return *baked_; }

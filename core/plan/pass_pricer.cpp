@@ -35,7 +35,8 @@ void PassPricer::record_expert_touch(int layer, int resident_experts, const Expe
   touch_.record(layer, resident_experts, point);
 }
 
-PricedTime PassPricer::pass_time(const OffloadPlan& plan, const PassShape& shape) const {
+PricedTime PassPricer::pass_time(const OffloadPlan& plan, const PassShape& shape,
+                                 std::vector<StageTimeBound>* bounds_out) const {
   PricedTime out;
   if (!(shape.rows > 0) || shape.context_pos < 0) {
     out.missing = "unmeasured scope: pass needs positive rows and non-negative context";
@@ -108,6 +109,7 @@ PricedTime PassPricer::pass_time(const OffloadPlan& plan, const PassShape& shape
   out.ok = true;
   out.ms = priced.ms;
   out.proven = priced.all_proven && !any_estimate_routing;
+  if (bounds_out != nullptr) *bounds_out = priced.stage_time_bounds;
   return out;
 }
 

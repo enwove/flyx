@@ -50,6 +50,7 @@ struct PassList {
 
 // One contiguous (context_pos, rows) span in passes of `width`, applying the
 // hard rules above. Empty where the span or width is not positive (refuse).
+inline const char* split_passes_implementation_name() { return "today_hard_rules"; }
 PassList split_passes(int context_pos, int rows, int width, const PassRules& rules);
 
 // WorkKey wrapper: `single` recovers c from A (A = r*c + r(r+1)/2, exact);
