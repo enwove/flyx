@@ -239,8 +239,10 @@ flyx_add_unit_test(budget_test core/plan/budget_test.cpp)
 flyx_add_unit_test(plan_chooser_test core/plan/chooser_test.cpp)
 flyx_add_unit_test(joint_fit_test core/plan/joint_fit_test.cpp)
 flyx_add_unit_test(memory_size_calculator_test core/plan/memory_size_calculator_test.cpp)
-flyx_add_unit_test(rank_candidates_test core/plan/rank_candidates_test.cpp)
 flyx_add_unit_test(expert_touch_test core/plan/expert_touch_test.cpp)
+flyx_add_unit_test(work_key_test core/plan/work_key_test.cpp)
+flyx_add_unit_test(layer_inputs_test core/plan/layer_inputs_test.cpp)
+flyx_add_unit_test(split_passes_test core/plan/split_passes_test.cpp)
 flyx_add_unit_test(memory_table_test core/plan/memory_table_test.cpp)
 flyx_add_unit_test(apply_candidate_test core/exec/apply_candidate_test.cpp)
 flyx_add_unit_test(request_plan_test core/plan/request_plan_test.cpp)
@@ -600,11 +602,11 @@ add_test(NAME plan_chooser COMMAND plan_chooser_test ${CMAKE_SOURCE_DIR}/tests/c
 add_test(NAME joint_fit COMMAND joint_fit_test)
 # L2 byte model: MemorySizeCalculator byte truth (pure CPU, no CUDA).
 add_test(NAME memory_size_calculator COMMAND memory_size_calculator_test)
-# The 2D offload candidate selector's ranking (rows x residency, whole-session time, decode
-# bound, ties, degenerate inputs; no model, no GPU).
-add_test(NAME rank_candidates COMMAND rank_candidates_test)
-# The L1 expert touch source: the section-6 physical bound tightened by measured points (pure CPU, no CUDA).
+# L1 expert touch source, work key, plan-to-layer inputs, pass splitting (pure CPU, no CUDA).
 add_test(NAME expert_touch COMMAND expert_touch_test)
+add_test(NAME work_key COMMAND work_key_test)
+add_test(NAME layer_inputs COMMAND layer_inputs_test)
+add_test(NAME split_passes COMMAND split_passes_test)
 # The single concrete L2 MemoryTable quote contract (pure CPU, no CUDA).
 add_test(NAME memory_table COMMAND memory_table_test)
 # The L4 apply_candidate entry skeleton: applied/rejected/return_later/isolated (pure CPU, no CUDA).

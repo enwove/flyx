@@ -37,7 +37,7 @@
 #include "core/plan/load_fit.h"
 #include "core/plan/memory_table.h"
 #include "core/plan/pass_width.h"
-#include "core/plan/rank_candidates.h"
+#include "core/plan/offload_plan.h"
 #include "core/plan/residency_fitter.h"
 #include "core/resources/core_ledger.h"
 #include "core/speculation/calibrate.h"
@@ -6388,77 +6388,15 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           const plan::QuoteRequest new_req = make_shadow_quote_request(snap, budget_.layout.strata_from);
           std::string new_reason;
           if (const auto new_quote = new_table.memory_needed(new_req, &new_reason)) {
-            // L1 SpeedTable: the load-time shadow holds no measured transfer
-            // rates or staged samples yet (measured on GPU bring-up in a later
-            // step). All-unknown rates refuse transfer stages with their
-            // unmeasured scope named; no peak-rate fallback anywhere
-            // (DiagnosticPeakRates stays absent).
-            plan::SpeedTable new_speed;
-            new_speed.version = 0;
-            // ONE L2-issued L3 quote per authoritative bill, priced by the
-            // real model work. Load-time shadow prices prefill only (no
-            // measured decode yield exists yet); wall samples stay recorded
-            // for telemetry and become staged samples in a later step.
-            plan::MemoryTable::RankQuoteGeometry new_geo;
-            new_geo.prompt_rows = prefill_chunk_;
-            new_geo.reused_prefix = 0;
-            new_geo.remaining_decode_tokens = 0;
-            new_geo.cpu_threads = 1;  // the real CPU pool width lands with PR 3 measurement
-            if (new_req.current_candidate_id.has_value() && have_est && have_seq) {
-              plan::Placement new_current_placement;
-              new_current_placement.gpu_layers = resolved_layers;
-              new_current_placement.gpu_experts_per_layer = resolved_experts;
-              new_current_placement.rows_per_pass = prefill_chunk_;
-              new_current_placement.order = live_order;
-              new_current_placement.cold_path = live_cold;
-              new_current_placement.gpu_kv_positions = live_seq.device_positions;
-              new_current_placement.cpu_attention_positions = live_seq.copies;
-              new_current_placement.device_positions = live_seq.device_positions;
-              new_current_placement.hosted_copies = live_seq.copies;
-              new_current_placement.kv_full_precision_rows = live_seq.strata_from;
-              new_geo.current_placement = new_current_placement;
-            }
-            const interfaces::Model* new_quote_model = model_.get();
-            plan::MemoryTable::LayerWorkSource new_work =
-                [new_quote_model](const interfaces::LayerWorkInput& in) -> std::optional<interfaces::LayerWork> {
-              if (!new_quote_model) return std::nullopt;
-              interfaces::LayerWork lw = new_quote_model->layer_work(in);
-              if (!lw.valid) return std::nullopt;
-              return lw;
-            };
-            std::vector<plan::CandidateQuote> new_l3;
-            std::vector<plan::RejectedCandidate> new_refused;
-            for (const auto& bills : new_quote->candidates) {
-              std::string issue_reason;
-              auto l3 = new_table.issue_rank_quote(bills, new_geo, new_work, &issue_reason);
-              if (!l3) {
-                new_refused.push_back({bills.candidate_id, issue_reason});
-                continue;
-              }
-              new_l3.push_back(std::move(*l3));
-            }
-            plan::RankInputs new_rank_in;
-            new_rank_in.speed = new_speed;
-            new_rank_in.candidates = std::move(new_l3);
-            new_rank_in.request_work.prompt_rows = prefill_chunk_;
-            new_rank_in.request_work.reused_prefix = 0;
-            new_rank_in.request_work.remaining_decode_tokens = 0;
-            if (new_geo.current_placement) {
-              new_rank_in.current_placement = *new_geo.current_placement;
-              new_rank_in.has_current_placement = true;
-            }
-            new_rank_in.cpu_threads = new_geo.cpu_threads;
-            std::vector<plan::MeasuredTimeDiff> new_diffs;
-            const std::vector<plan::OffloadCandidate> new_top =
-                plan::rank_candidates(new_rank_in, &new_refused, &new_diffs);
+            // L3 unit pricing (PlanTable::build + pick_offload_plan) lands in Step
+            // 4; until then the load-time shadow stops at the L2 byte truth.
             // Shadow only (telemetry-only): the load's placement stands; the
-            // new selector's order is observed beside it. The apply_candidate
-            // handoff skeleton is prepared here (admission credential shape)
-            // but never moves on this path; Track D owns the real move.
+            // apply_candidate handoff skeleton is prepared here (admission
+            // credential shape) but never moves on this path; Track D owns
+            // the real move.
             if (opt_.verbose)
-              log::info("flyx: new planner shadow (telemetry-only): %llu top, %llu refused (%s)",
-                        static_cast<unsigned long long>(new_top.size()),
-                        static_cast<unsigned long long>(new_refused.size()),
+              log::info("flyx: new planner shadow (telemetry-only): %llu L2 candidates quoted (%s)",
+                        static_cast<unsigned long long>(new_quote->candidates.size()),
                         new_reason.empty() ? "quoted" : new_reason.c_str());
           } else if (opt_.verbose) {
             log::info("flyx: new planner shadow: no quote (%s)", new_reason.c_str());

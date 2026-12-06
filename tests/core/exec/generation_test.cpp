@@ -2085,9 +2085,9 @@ void test_shadow_pass_capture_end_to_end(const char* model, const flyx_backend_a
             ", passes=" + std::to_string(rec1.passes) + ")");
   check(rec1.planner_comparison.active && rec1.planner_comparison.new_choice.empty() &&
             !rec1.planner_comparison.agrees.has_value() &&
-            rec1.planner_comparison.status == "unavailable" && rec1.top_candidates.empty(),
-        "PlanShadow::end without measured SpeedTable samples publishes unavailable with empty top (status=" +
-            rec1.planner_comparison.status + ", top=" + std::to_string(rec1.top_candidates.size()) + ")");
+            rec1.planner_comparison.status == "unavailable",
+        "PlanShadow::end without measured SpeedTable samples publishes unavailable (status=" +
+            rec1.planner_comparison.status + ")");
 
   // Now simulate a mid-pass shadow generation bump via Engine::advance_shadow_version() during prefill().
   g_shadow_bump_on_prefill = true;
@@ -2102,10 +2102,9 @@ void test_shadow_pass_capture_end_to_end(const char* model, const flyx_backend_a
   GenerateResult res2;
   const int rc2 = generate(s, rq2, [](std::string_view, const int32_t*, int) { return true; }, &res2, &err);
   const auto rec2 = engine.plan_shadow() ? engine.plan_shadow()->last() : PlanRecord{};
-  check(rc2 == 0 && rec2.top_candidates.empty() && rec2.planner_comparison.status == "unavailable",
+  check(rc2 == 0 && rec2.planner_comparison.status == "unavailable",
         "mid-pass Engine::advance_shadow_version discards stale timings cleanly (rc2=" + std::to_string(rc2) +
-            ", err=" + err + ", status=" + rec2.planner_comparison.status +
-            ", top=" + std::to_string(rec2.top_candidates.size()) + ")");
+            ", err=" + err + ", status=" + rec2.planner_comparison.status + ")");
 
   g_shadow_engine = nullptr;
   g_shadow_cpu = nullptr;
@@ -2209,13 +2208,13 @@ void test_shadow_advance_no_wait_pending_passes(const char* model, const flyx_ba
   const auto rec1 = engine.plan_shadow() ? engine.plan_shadow()->last() : PlanRecord{};
   check(rec1.passes == 3, "all passes captured through the async pending path (passes=" +
                               std::to_string(rec1.passes) + ")");
-  check(rec1.planner_comparison.active && rec1.top_candidates.empty() &&
+  check(rec1.planner_comparison.active &&
             !rec1.planner_comparison.agrees.has_value() && rec1.planner_comparison.status == "unavailable",
-        "async pending passes publish unavailable with empty top absent measurements (status=" +
-            rec1.planner_comparison.status + ", top=" + std::to_string(rec1.top_candidates.size()) + ")");
+        "async pending passes publish unavailable absent measurements (status=" +
+            rec1.planner_comparison.status + ")");
 
   // Part 3: bumping the shadow generation while a pass is pending discards
-  // the timing cleanly and publishes unavailable with empty top_candidates.
+  // the timing cleanly and publishes unavailable.
   {
     std::vector<int32_t> prompt2 = engine.tokenizer().encode("Another distinct prompt for shadow bump.");
     if (prompt2.size() > 12) prompt2.resize(12);
@@ -2241,9 +2240,9 @@ void test_shadow_advance_no_wait_pending_passes(const char* model, const flyx_ba
     check(gen.done() && !gen.failed() && bumped, "bumped run completes (err=" + gen.error() + ")");
   }
   const auto rec2 = engine.plan_shadow() ? engine.plan_shadow()->last() : PlanRecord{};
-  check(rec2.top_candidates.empty() && rec2.planner_comparison.status == "unavailable",
-        "bump while pending discards timing: unavailable with empty top (status=" +
-            rec2.planner_comparison.status + ", top=" + std::to_string(rec2.top_candidates.size()) + ")");
+  check(rec2.planner_comparison.status == "unavailable",
+        "bump while pending discards timing: unavailable (status=" +
+            rec2.planner_comparison.status + ")");
 
   g_shadow_engine = nullptr;
   g_shadow_cpu = nullptr;

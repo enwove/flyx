@@ -195,11 +195,13 @@ add_library(flyx_core STATIC
   core/plan/joint_fit.cpp
   core/plan/memory_size_calculator.cpp
   core/plan/pass_width.cpp
-  core/plan/rank_candidates.cpp
+  core/plan/layer_inputs.cpp
   core/plan/expert_touch.cpp
+  core/plan/layer_inputs.cpp
+  core/plan/offload_plan.cpp
   core/plan/series_bound.cpp
+  core/plan/split_passes.cpp
   core/plan/stage_schedule.cpp
-  core/plan/best_candidate_table.cpp
   core/plan/speed_table.cpp
   core/plan/memory_table.cpp
   core/plan/prefill_loan.cpp

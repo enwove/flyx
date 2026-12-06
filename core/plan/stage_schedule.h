@@ -8,10 +8,23 @@
 #include <string>
 #include <vector>
 
-#include "core/plan/rank_candidates.h"
+#include "core/plan/offload_plan.h"
 #include "core/plan/series_bound.h"
 
 namespace flyx::plan {
+
+// Work-axis conservative bounds used when pricing stages from neighbouring
+// measured points (populated only where a range/extrapolated bound applied).
+struct StageTimeBound {
+  std::string stage_id;
+  int layer_index = -1;
+  std::string kernel;
+  double work = 0;
+  double bound_ms = 0;
+  double linear_interp_ms = 0;  // info-only linear interpolation between neighbours (0 outside span)
+  std::string bound_from_samples;
+  bool operator==(const StageTimeBound&) const = default;
+};
 
 // One chunk's scoped work: its context span, rows, and per-layer LayerWork.
 struct ChunkView {
@@ -28,12 +41,12 @@ struct PhasePrice {
   double ms = 0;
   bool has_estimates = false;
   bool all_proven = true;  // every stage priced by a matched sample or a proven bound
-  std::vector<OffloadCandidate::StageTimeBound> stage_time_bounds;
+  std::vector<StageTimeBound> stage_time_bounds;
 };
 
 bool validate_stages(const std::vector<interfaces::WorkStage>& stages, std::string* why);
 
-PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const Placement& placement,
+PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const OffloadPlan& placement,
                          const std::optional<int>& buffer_count, const SpeedTable& speed,
                          const std::vector<LogicalMeasurementSeries>& series_index,
                          const DiagnosticPeakRates* peaks, WorkPhase phase,

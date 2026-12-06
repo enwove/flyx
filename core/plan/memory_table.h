@@ -4,21 +4,19 @@
 // Layer map: L1 SpeedTable (core/plan/speed_table.h: measured transfer rates,
 // fixed costs, staged kernel/stage samples) -> L2 MemoryTable/MemoryNeeded
 // (this header: the concrete byte-truth table and per-candidate byte bills)
-// -> L3 rank_candidates (pure function) -> L4 apply_candidate (execution). This
+// -> L3 PlanTable (section-5 build over the unit domain, pure function)
+// -> L4 apply_candidate (execution). This
 // header defines L2's contract: the unified
 // layer-by-expert representation, MTP tail rows with two-bill accounting,
 // independent external-drafter sub-matrices, KV cells that are never
 // borrowable, PLE lookup tables, vision model parts, and on-demand
-// re-quoting, all from the same backend quotes. Rank-time L3 quote building
-// (issue_rank_quote: this class is QuoteIssuer's friend) reads
-// core/plan/rank_candidates.h; rank_candidates.h itself never includes this
-// header (it only forward-declares MemoryTable).
+// re-quoting, all from the same backend quotes.
 //
 // What this file guarantees: the table never guesses a missing backend quote,
 // keeps capacity bytes and QSA PCIe traffic in separate books, counts money
-// once per candidate (each CandidateQuote carries its own session bill, never
-// shared across a batch), keeps pinned and pageable host bytes apart against
-// their own rooms, and quotes real directional move bytes.
+// once per candidate (each MemoryNeeded::CandidateQuote carries its own
+// session bill, never shared across a batch), keeps pinned and pageable host
+// bytes apart against their own rooms, and quotes real directional move bytes.
 #pragma once
 
 #include <atomic>
@@ -34,7 +32,7 @@
 #include "core/os/os.h"
 #include "core/plan/joint_fit.h"
 #include "core/plan/memory_size_calculator.h"
-#include "core/plan/rank_candidates.h"
+#include "core/plan/offload_plan.h"
 #include "core/plan/request_plan.h"
 #include "flyx/backend_abi.h"
 
@@ -46,8 +44,8 @@ namespace flyx::plan {
 
 // FLYX_USE_NEW_PLANNER: default OFF. When unset/off the engine runs the old
 // load path unchanged; when 1/true/on the load additionally builds concrete
-// MemoryNeeded quotes, runs rank_candidates in shadow, and exercises the
-// apply_candidate handoff skeleton without changing the chosen placement.
+// MemoryNeeded quotes and exercises the apply_candidate handoff skeleton in
+// shadow without changing the chosen placement.
 inline bool use_new_planner() {
   const auto v = os::env_bool(env::kUseNewPlanner);
   return v.value_or(false);
@@ -62,7 +60,7 @@ enum class MemoryLocation { gpu, pinned_ram, pageable_ram, disk };
 
 // Pass order and cold-expert path axes live in core/interfaces/layer_work.h
 // (interfaces::PrefillOrder, interfaces::ColdExpertPath), shared with L3's
-// Placement. This header uses those directly: zero duplicate enums.
+// OffloadPlan. This header uses those directly: zero duplicate enums.
 
 // One matrix cell's identity and backend-reported bytes. Bytes are the
 // backend's own (estimate_load / seq_size); core never sums weights itself.
@@ -621,54 +619,12 @@ class MemoryTable {
                                           const std::vector<int>& demoted, std::string* refuse_reason) const;
 
  public:
-  // Rank-time geometry for building ONE L3 CandidateQuote from L2 bills: the
-  // prompt span prefill passes cover, the decode span intervals cover, the
-  // decode round shape, and the current placement for the current->prefill
-  // edge (nullopt: unknown current, no edge quoted). Zero rates live here:
-  // time comes only from the caller's SpeedTable at rank time.
-  struct RankQuoteGeometry {
-    int prompt_rows = 0;
-    int reused_prefix = 0;
-    int remaining_decode_tokens = 0;
-    int decode_rows = 0;        // rows a decode round (1 + drafts)
-    double tokens_per_round = 0;  // measured yield a round
-    int cpu_threads = 1;        // CPU pool sharing parallel expert items
-    std::optional<Placement> current_placement;  // L3 Placement; nullopt: unknown
-  };
-  // One layer's work for an execution shape + L2 placement. Production passes
-  // interfaces::Model::layer_work (the model's real per-layer descriptor);
-  // tests pass models::build_layer_work with fixed LayerDims. Core never
-  // includes models/: the caller injects the source.
-  using LayerWorkSource =
-      std::function<std::optional<interfaces::LayerWork>(const interfaces::LayerWorkInput&)>;
-  // Builds the L3 CandidateQuote for an AUTHORITATIVE bill (must equal the
-  // stored issued quote at this epoch, else refused) and mints its real L2
-  // IssuedQuote via the sealed QuoteIssuer (this class is its friend). The
-  // issued reference is bound to the exact bill inputs through the canonical
-  // quote_id (placement, K/V layout incl. pinned/pageable host class, move
-  // bytes, drafters) plus the authoritative stored bill this method
-  // re-reads: prefill passes carry their own scoped LayerWork, decode
-  // intervals their own with the interval's rows and tokens_per_round, and
-  // both PhaseQuotes carry the L2 byte bills. Prefill and decode share one
-  // placement in PR 2, so prefill_to_decode stays absent; post-prefill
-  // re-quotes use issue_rank_replacement_quote below, whose replacement
-  // quote binds the new edge, intervals, rows, tokens, and stage bills.
-  std::optional<CandidateQuote> issue_rank_quote(const MemoryNeeded::CandidateQuote& bills,
-                                                 const RankQuoteGeometry& geo,
-                                                 const LayerWorkSource& work,
-                                                 std::string* refuse_reason = nullptr) const;
-  // Post-prefill re-quote: builds the new decode phase from the new
-  // authoritative bills, mints the replacement IssuedQuote bound to the new
-  // decode placement's edge, intervals, rows, tokens, and PhaseQuote/stage
-  // bills, and returns the updated CandidateQuote. The old quote is never
-  // mutated; a stale, unissued, or mismatched reissue refuses.
-  std::optional<CandidateQuote> issue_rank_replacement_quote(
-      const CandidateQuote& old, const MemoryNeeded::CandidateQuote& new_bills,
-      const RankQuoteGeometry& geo, std::optional<PlacementChangeQuote> new_edge,
-      const LayerWorkSource& work, std::string* refuse_reason = nullptr) const;
+  // (L3 CandidateSource enumerates OffloadPlan candidates from these bills in
+  // Step 5; the per-candidate move bytes plus residency_change_ms price the
+  // move, replacing PlacementChangeQuote.)
 
  private:
-  mutable uint64_t epoch_ = 1;  // epochs start at 1: epoch 0 is never issued (matches IssuedQuote)
+  mutable uint64_t epoch_ = 1;  // epochs start at 1: epoch 0 is never issued
   uint64_t memory_table_id_ = 0;
   bool shadow_only_ = false;
   void advance_epoch() const { ++epoch_; }

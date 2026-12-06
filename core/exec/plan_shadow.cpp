@@ -155,29 +155,6 @@ nlohmann::ordered_json forecast_json(const plan::Forecast& f) {
   return j;
 }
 
-nlohmann::ordered_json offload_candidate_json(const plan::OffloadCandidate& p) {
-  nlohmann::ordered_json j{{"candidate_id", p.candidate_id},
-                           {"gpu_layers", p.gpu_layers},
-                           {"gpu_experts_per_layer", p.gpu_experts_per_layer},
-                           {"rows_per_pass", p.rows_per_pass},
-                           {"quote_epoch", p.quote_epoch},
-                           {"quote_id", p.quote_id},
-                           {"prefill", plan::make_placement_id(p.prefill)},
-                           {"decode", plan::make_placement_id(p.decode)}};
-  // Totals are absent (null, never 0) where a pass lacked evidence; ranked
-  // output never holds them that way.
-  j["whole_ms"] = p.whole_ms ? nlohmann::ordered_json(*p.whole_ms) : nlohmann::ordered_json(nullptr);
-  j["prefill_ms"] = p.prefill_ms ? nlohmann::ordered_json(*p.prefill_ms) : nlohmann::ordered_json(nullptr);
-  j["decode_ms"] = p.decode_ms;
-  j["switch_ms"] = p.switch_ms;
-  j["ttft_ms"] = p.ttft_ms;
-  j["ms_per_token"] = p.ms_per_token;
-  j["has_estimates"] = p.has_estimates;
-  j["authorized_for_execution"] = p.authorized_for_execution;
-  j["all_stage_times_measured"] = p.all_stage_times_measured;
-  j["timing_looks_wrong"] = p.timing_looks_wrong;
-  return j;
-}
 
 const char* compared_with_name(plan::MeasuredTimeDiff::ComparedWith w) {
   switch (w) {
@@ -1309,13 +1286,9 @@ PlanRecord PlanShadow::end(const flyx_backend_api* api, flyx_bmodel* bm, const B
     const bool snap_ok = gen_match_before && have_layout_idx && live_snap.valid && !b.prefill_loaned &&
                          live_snap.generation == bound_gen && snap_chunk > 0 && live_snap.seq_layout.has_value();
 
-    std::vector<plan::OffloadCandidate> shadow_top;
-    std::vector<plan::RejectedCandidate> shadow_refused;
     std::vector<plan::MeasuredTimeDiff> shadow_diffs;
     std::string shadow_reason;
-    bool shadow_quoted = false;
     bool gen_stale = !snap_ok;
-    std::optional<bool> shadow_match;
     if (snap_ok) {
       // Single L2 boundary: the concrete MemoryTable plus the snapshot's own
       // matrix and real shape (no side adapter).
@@ -1329,131 +1302,29 @@ PlanRecord PlanShadow::end(const flyx_backend_api* api, flyx_bmodel* bm, const B
       if (shadow_version() != bound_gen) {
         gen_stale = true;
       } else if (shadow_needed && !shadow_needed->candidates.empty()) {
-        shadow_quoted = true;
-        // L1 SpeedTable: the shadow holds no measured transfer rates or
-        // staged samples yet (measured on GPU bring-up in a later step), so
-        // every stage refuses with its unmeasured scope named. Peak rates
-        // stay out entirely (no DiagnosticPeakRates: never a time source or
-        // veto in ranking, gates, or authorization).
-        plan::SpeedTable shadow_speed;
-        shadow_speed.version = live_snap.generation;
-        // ONE L2-issued L3 quote per authoritative bill, priced by the real
-        // model work: layer work comes from the snapshot's model through the
-        // source callback (core never includes models/).
-        plan::MemoryTable::RankQuoteGeometry geo;
-        geo.prompt_rows = prompt_rows;
-        geo.reused_prefix = prompt_start;
-        geo.remaining_decode_tokens = new_tokens;
-        geo.cpu_threads = 1;  // the real CPU pool width lands with PR 3 measurement
-        // Real measured decode geometry: plain single-row single-token rounds
-        // on this request's own rows and yield; unknown stays unknown and the
-        // quote refuses naming it (never an invented default).
-        if (rounds > 0 && decode_ms > 0 && o.rows >= 1 && o.tokens_per_round > 0) {
-          geo.decode_rows = o.rows;
-          geo.tokens_per_round = o.tokens_per_round;
-        }
-        plan::Placement current_placement;
-        current_placement.gpu_layers = live_snap.gpu_layers;
-        current_placement.gpu_experts_per_layer = live_snap.gpu_experts_per_layer;
-        current_placement.rows_per_pass = live_snap.rows_per_pass;
-        current_placement.order = live_snap.order;
-        current_placement.cold_path = live_snap.cold_path;
-        if (live_snap.seq_size.has_value()) {
-          current_placement.gpu_kv_positions = live_snap.seq_size->device_positions;
-          current_placement.cpu_attention_positions = live_snap.seq_size->copies;
-          current_placement.device_positions = live_snap.seq_size->device_positions;
-          current_placement.hosted_copies = live_snap.seq_size->copies;
-          current_placement.kv_full_precision_rows = live_snap.seq_size->strata_from >= 0
-                                                         ? live_snap.seq_size->strata_from
-                                                         : live_snap.seq_layout->strata_from;
-        }
-        geo.current_placement = current_placement;
-        const interfaces::Model* quote_model = live_snap.model;
-        plan::MemoryTable::LayerWorkSource work =
-            [quote_model](const interfaces::LayerWorkInput& in) -> std::optional<interfaces::LayerWork> {
-          if (!quote_model) return std::nullopt;
-          interfaces::LayerWork lw = quote_model->layer_work(in);
-          if (!lw.valid) return std::nullopt;
-          return lw;
-        };
-        std::vector<plan::CandidateQuote> l3_quotes;
-        for (const auto& bills : shadow_needed->candidates) {
-          std::string issue_reason;
-          auto l3 = shadow_table.issue_rank_quote(bills, geo, work, &issue_reason);
-          if (!l3) {
-            shadow_refused.push_back({bills.candidate_id, issue_reason});
-            continue;
-          }
-          l3_quotes.push_back(std::move(*l3));
-        }
-        plan::RankInputs rank_in;
-        rank_in.speed = shadow_speed;
-        rank_in.candidates = std::move(l3_quotes);
-        rank_in.request_work.prompt_rows = prompt_rows;
-        rank_in.request_work.reused_prefix = prompt_start;
-        rank_in.request_work.remaining_decode_tokens = new_tokens;
-        rank_in.request_work.decode_rows = geo.decode_rows;
-        rank_in.request_work.tokens_per_round = geo.tokens_per_round;
-        rank_in.current_placement = current_placement;
-        rank_in.has_current_placement = true;
-        rank_in.cpu_threads = geo.cpu_threads;
-        shadow_top = plan::rank_candidates(rank_in, &shadow_refused, &shadow_diffs);
-        // Canonical comparison where the winning L3 quote's bill is in scope,
-        // looked up by candidate, never relabeled.
-        if (!shadow_top.empty() && r.choice >= 0 && size_t(r.choice) < r.matched.size()) {
-          const plan::MemoryNeeded::CandidateQuote* win = nullptr;
-          for (const auto& qc : shadow_needed->candidates) {
-            if (qc.candidate_id == shadow_top.front().candidate_id) {
-              win = &qc;
-              break;
-            }
-          }
-          if (win) {
-            shadow_match = compare_placements(r.matched[size_t(r.choice)], live_snap.gpu_layers,
-                                              live_snap.gpu_experts_per_layer, live_snap.order, *win);
-          }
-        }
+        // L3 unit pricing (PlanTable::build + pick_offload_plan) lands in Step 4;
+        // Commit 6 wires the picked OffloadPlan plus its price parts here.
       }
     }
     if (before_publish) before_publish();
     lock.lock();
     const bool gen_still_bound = !gen_stale && (shadow_version_ == bound_gen);
-    if (gen_still_bound && snap_ok && shadow_quoted && !shadow_top.empty()) {
-      r.top_candidates = std::move(shadow_top);
-      r.rejected_candidates = std::move(shadow_refused);
-      r.measured_time_diff = std::move(shadow_diffs);
-      r.planner_comparison.new_choice = r.top_candidates.front().candidate_id;
-      r.planner_comparison.new_quote_version = r.top_candidates.front().quote_epoch;
-      r.planner_comparison.new_quote_id = r.top_candidates.front().quote_id;
-      r.planner_comparison.placement_source = placement_source_name(live_snap.placement_source);
-      r.planner_comparison.has_full_width_sample = live_snap.has_full_width_sample;
-      r.planner_comparison.agrees = shadow_match;
-      if (!shadow_match.has_value()) {
-        r.planner_comparison.status = "unknown";
-      } else {
-        r.planner_comparison.status = *shadow_match ? "agrees" : "differs";
-      }
+    if (!gen_still_bound) {
+      r.measured_time_diff.clear();
     } else {
-      r.top_candidates.clear();
-      if (!gen_still_bound) {
-        r.rejected_candidates.clear();
-        r.measured_time_diff.clear();
-      } else {
-        r.rejected_candidates = std::move(shadow_refused);
-        r.measured_time_diff = std::move(shadow_diffs);
-      }
-      r.planner_comparison.new_choice = "";
-      r.planner_comparison.new_quote_version = 0;
-      r.planner_comparison.new_quote_id = "";
-      r.planner_comparison.placement_source =
-          (gen_still_bound && snap_ok) ? placement_source_name(live_snap.placement_source) : "unknown";
-      r.planner_comparison.has_full_width_sample =
-          (gen_still_bound && snap_ok)
-              ? live_snap.has_full_width_sample
-              : (snap_base.valid ? snap_base.has_full_width_sample : true);
-      r.planner_comparison.agrees = std::nullopt;
-      r.planner_comparison.status = "unavailable";
+      r.measured_time_diff = std::move(shadow_diffs);
     }
+    r.planner_comparison.new_choice = "";
+    r.planner_comparison.new_quote_version = 0;
+    r.planner_comparison.new_quote_id = "";
+    r.planner_comparison.placement_source =
+        (gen_still_bound && snap_ok) ? placement_source_name(live_snap.placement_source) : "unknown";
+    r.planner_comparison.has_full_width_sample =
+        (gen_still_bound && snap_ok)
+            ? live_snap.has_full_width_sample
+            : (snap_base.valid ? snap_base.has_full_width_sample : true);
+    r.planner_comparison.agrees = std::nullopt;
+    r.planner_comparison.status = "unavailable";
   }
   outputs_ewma_ = outputs_ewma_ > 0 ? 0.8 * outputs_ewma_ + 0.2 * new_tokens : new_tokens;
   last_ = r;
@@ -1519,24 +1390,8 @@ std::string plan_record_text(const PlanRecord& r) {
         best = &f;
     if (best) row(*best);
   }
-  // rank_candidates' top candidates (recorded only, empty until the load path wires the selector).
-  for (const auto& p : r.top_candidates) {
-    if (p.whole_ms) {
-      std::snprintf(buf, sizeof(buf), " | candidate %s: whole %.0f ms (prefill %.0f, decode %.0f, switch %.0f)%s%s%s%s",
-                    p.candidate_id.c_str(), *p.whole_ms, p.prefill_ms ? *p.prefill_ms : 0.0, p.decode_ms, p.switch_ms,
-                    p.has_estimates ? " estimated" : "", p.all_stage_times_measured ? "" : " exposed-or-unknown",
-                    p.authorized_for_execution ? " authorized" : "",
-                    p.timing_looks_wrong ? " timing-looks-wrong" : "");
-    } else {
-      std::snprintf(buf, sizeof(buf), " | candidate %s: partial, decode %.0f + switch %.0f (evidence incomplete)",
-                    p.candidate_id.c_str(), p.decode_ms, p.switch_ms);
-    }
-    s += buf;
-  }
-  if (!r.rejected_candidates.empty()) {
-    std::snprintf(buf, sizeof(buf), " | candidate refused %llu", static_cast<unsigned long long>(r.rejected_candidates.size()));
-    s += buf;
-  }
+  // The picked OffloadPlan plus its price parts log here from Step 4 (Commit 6
+  // wires the PlanTable pick into the shadow record).
   if (!r.measured_time_diff.empty()) {
     std::snprintf(buf, sizeof(buf), " | candidate measured time diffs %llu",
                   static_cast<unsigned long long>(r.measured_time_diff.size()));
@@ -1618,20 +1473,10 @@ std::string plan_record_json(const PlanRecord& r, bool compact) {
     pp.push_back({{"path", plan::cold_path_name(p.path)}, {"order", p.order}, {"rows", p.rows},
                   {"prompt_ms", p.prompt_ms}, {"memory_bytes", p.memory_bytes}, {"fits", p.fits}});
   j["prompt_plans"] = pp;
-  // The selector's fields stay out of the default record until they carry
-  // data: empty top_candidates/rejected_candidates/measured_time_diff
-  // emit no key, so the default telemetry payload is unchanged while the load path has not wired the selector.
-  if (!r.top_candidates.empty()) {
-    nlohmann::ordered_json candidates = nlohmann::ordered_json::array();
-    for (const auto& p : r.top_candidates) candidates.push_back(offload_candidate_json(p));
-    j["top_candidates"] = candidates;
-  }
-  if (!r.rejected_candidates.empty()) {
-    nlohmann::ordered_json refusals = nlohmann::ordered_json::array();
-    for (const auto& f : r.rejected_candidates)
-      refusals.push_back({{"candidate_id", f.candidate_id}, {"reason", f.reason}});
-    j["rejected_candidates"] = refusals;
-  }
+  // The picked OffloadPlan plus its price parts log here from Step 4 (Commit 6
+  // wires the PlanTable pick into the shadow record). measured_time_diff stays
+  // out of the default record until it carries data, so the default telemetry
+  // payload is unchanged.
   if (!r.measured_time_diff.empty()) {
     nlohmann::ordered_json diffs = nlohmann::ordered_json::array();
     for (const auto& d : r.measured_time_diff) diffs.push_back(measured_time_diff_json(d));

@@ -432,7 +432,7 @@ struct Scheduler {
   double t_gpu = 0, t_h2d = 0, t_d2h = 0, t_disk = 0, t_host = 0, t_cpu = 0, t_ram = 0;
   std::vector<double> slot_free;
   std::vector<RamInterval> ram_used;
-  std::vector<OffloadCandidate::StageTimeBound> stage_time_bounds;
+  std::vector<StageTimeBound> stage_time_bounds;
 
   // One whole-layer replacement: the matched sample and its member nodes.
   struct WholeMatch {
@@ -807,7 +807,7 @@ struct Scheduler {
         // authorizes: rank it labeled as an estimate.
         if (wb.sample_count < 2) *est = true;
         if (wb.is_bound) {
-          OffloadCandidate::StageTimeBound sb;
+          StageTimeBound sb;
           sb.stage_id = st.stage_id;
           sb.layer_index = it.layer;
           sb.kernel = st.kernel;
@@ -835,7 +835,7 @@ struct Scheduler {
         // authorizes: rank it labeled as an estimate.
         if (tb.sample_count < 2) *est = true;
         if (tb.is_bound) {
-          OffloadCandidate::StageTimeBound sb;
+          StageTimeBound sb;
           sb.stage_id = st.stage_id;
           sb.layer_index = it.layer;
           sb.kernel = st.kernel;
@@ -1287,7 +1287,7 @@ bool validate_stages(const std::vector<interfaces::WorkStage>& stages, std::stri
 }
 
 
-PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const Placement& placement,
+PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const OffloadPlan& placement,
                         const std::optional<int>& buffer_count, const SpeedTable& speed,
                         const std::vector<LogicalMeasurementSeries>& series_index, const DiagnosticPeakRates* peaks,
                         WorkPhase phase, const std::string& candidate_id, const std::string& scope, int cpu_threads,

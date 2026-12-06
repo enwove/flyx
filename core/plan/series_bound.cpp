@@ -63,6 +63,13 @@ bool is_measured_fixed_cost(const SpeedTableValue& v) {
   return v.counted_by == TimeCountedBy::measurement && std::isfinite(v.value) && v.value >= 0;
 }
 
+double physical_min_transfer_ms(double bytes, const DiagnosticPeakRates& peaks) {
+  if (!(bytes > 0) || !std::isfinite(bytes)) return 0.0;
+  if (!finite_positive(peaks.pcie_bytes_per_ms)) return 0.0;
+  const double floor = bytes / peaks.pcie_bytes_per_ms;
+  return (std::isfinite(floor) && floor >= 0) ? floor : 0.0;
+}
+
 const char* device_name(interfaces::WorkStage::Device d) {
   using Device = interfaces::WorkStage::Device;
   switch (d) {

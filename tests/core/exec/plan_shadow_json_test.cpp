@@ -1,8 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// plan_record_json omits the selector's empty candidate fields
-// (top_candidates, rejected_candidates, measured_time_diff) so the default
-// telemetry payload is unchanged while the load path has not wired the
-// selector, and emits each key once populated.
+// plan_record_json omits the empty measured_time_diff field so the default
+// telemetry payload is unchanged (the picked OffloadPlan plus its price parts
+// log here from Step 4), and emits the key once populated.
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -35,13 +34,9 @@ int main() {
     PlanRecord r;
     r.present = true;
     const std::string full = plan_record_json(r, false);
-    check(full.find("top_candidates") == std::string::npos, "empty top_candidates emits no key (full)");
-    check(full.find("rejected_candidates") == std::string::npos, "empty rejected_candidates emits no key (full)");
     check(full.find("measured_time_diff") == std::string::npos,
           "empty measured_time_diff emits no key (full)");
     const std::string compact = plan_record_json(r, true);
-    check(compact.find("top_candidates") == std::string::npos, "empty top_candidates emits no key (compact)");
-    check(compact.find("rejected_candidates") == std::string::npos, "empty rejected_candidates emits no key (compact)");
     check(compact.find("measured_time_diff") == std::string::npos,
           "empty measured_time_diff emits no key (compact)");
   }
@@ -49,20 +44,6 @@ int main() {
   {  // Populated fields are emitted with their entries.
     PlanRecord r;
     r.present = true;
-    plan::OffloadCandidate s;
-    s.candidate_id = "L2/E8/R1024";
-    s.quote_epoch = 3;
-    s.quote_id = "q7";
-    s.whole_ms = 60.0;
-    s.prefill_ms = 40.0;
-    s.decode_ms = 15.0;
-    s.switch_ms = 5.0;
-    s.has_estimates = true;
-    r.top_candidates.push_back(s);
-    plan::RejectedCandidate f;
-    f.candidate_id = "L0/E0/R1024";
-    f.reason = "incomplete estimate: sync_ms unknown";
-    r.rejected_candidates.push_back(f);
     plan::MeasuredTimeDiff n;
     n.compared_with = plan::MeasuredTimeDiff::ComparedWith::narrower_pass;
     n.scope = "prefill";
@@ -106,14 +87,6 @@ int main() {
     r.measured_time_diff.push_back(d);
     for (const bool compact : {false, true}) {
       const std::string j = plan_record_json(r, compact);
-      check(j.find("\"top_candidates\"") != std::string::npos &&
-                j.find("L2/E8/R1024") != std::string::npos &&
-                j.find("\"quote_id\"") != std::string::npos && j.find("q7") != std::string::npos &&
-                j.find("\"prefill\"") != std::string::npos && j.find("\"decode\"") != std::string::npos,
-            "populated top_candidates is emitted with its candidate_id, string quote_id, and placements");
-      check(j.find("\"rejected_candidates\"") != std::string::npos &&
-                j.find("incomplete estimate") != std::string::npos,
-            "populated rejected_candidates is emitted with its reason");
       check(j.find("\"measured_time_diff\"") != std::string::npos &&
                 j.find("\"narrower_pass\"") != std::string::npos &&
                 j.find("\"combined_steps\"") != std::string::npos &&
@@ -174,34 +147,6 @@ int main() {
     }
   }
 
-  {  // Order and path telemetry rides the priced prefill/decode placements.
-    // Omitted with empty top_candidates so default OFF JSON stays unchanged.
-    PlanRecord r;
-    r.present = true;
-    plan::OffloadCandidate pass;
-    pass.candidate_id = "L1/E8/D0/H0/S0/R1024";
-    pass.prefill.order = interfaces::PrefillOrder::pass_by_pass;
-    pass.prefill.cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
-    pass.decode = pass.prefill;
-    plan::OffloadCandidate layer;
-    layer.candidate_id = "L1/E8/D0/H0/S0/Olayer_by_layer/R1024";
-    layer.prefill.order = interfaces::PrefillOrder::layer_by_layer;
-    layer.prefill.cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
-    layer.decode = layer.prefill;
-    r.top_candidates.push_back(pass);
-    r.top_candidates.push_back(layer);
-    for (const bool compact : {false, true}) {
-      const std::string j = plan_record_json(r, compact);
-      check(j.find("\"prefill\"") != std::string::npos && j.find("\"decode\"") != std::string::npos,
-            "placements emit prefill and decode ids");
-      check(j.find("L1/E8/D0/H0/S0/Olayer_by_layer/R1024") != std::string::npos,
-            "layer-major id stays lossless");
-      check(plan_record_json(r, compact).find("PBP") != std::string::npos ||
-                plan_record_json(r, compact).find("LBL") != std::string::npos,
-            "placement ids carry the order axis");
-    }
-  }
-
   {  // P6: request-boundary comparison with unavailable quotes stays null.
     // Real agrees and differs already covered above; unavailable keeps
     // new_choice null and agrees null with status unavailable, never copying.
@@ -221,21 +166,6 @@ int main() {
     }
     const std::string text = plan_record_text(r);
     check(text.find("unavailable") != std::string::npos, "unavailable text never claims agrees");
-  }
-
-  {  // P6: borrow candidate in shadow keeps its lossless /B target id.
-    PlanRecord r;
-    r.present = true;
-    plan::OffloadCandidate b;
-    b.candidate_id = "L1/E0/D0/H0/S0/Blend1/R256";
-    b.prefill.order = interfaces::PrefillOrder::pass_by_pass;
-    b.prefill.cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
-    b.decode = b.prefill;
-    r.top_candidates.push_back(b);
-    for (const bool compact : {false, true}) {
-      const std::string j = plan_record_json(r, compact);
-      check(j.find("Blend1") != std::string::npos, "borrow shadow keeps its lossless borrow target");
-    }
   }
 
   {  // Canonical placement comparison: display strings never compare.
@@ -520,7 +450,7 @@ int main() {
 
     EnvGuard new_planner_guard(env::kUseNewPlanner, "1");
 
-    // (a) Loan returned before request end: loaned wall never binds to normal; unavailable + empty top.
+    // (a) Loan returned before request end: loaned wall never binds to normal; unavailable.
     {
       g_fake = {};
       PlanShadow ps;
@@ -532,10 +462,10 @@ int main() {
       b.pass_timings = {{loaned_id, 0, 256, 10.0, 7}};
       ps.advance_shadow_version();
       const PlanRecord r = ps.end(&api, fake_bm, b, 0, 256, 1, 10.0, 0, 1, 0, 0.0);
-      check(r.present && r.top_candidates.empty() && r.planner_comparison.active &&
+      check(r.present && r.planner_comparison.active &&
                 r.planner_comparison.new_choice.empty() && !r.planner_comparison.agrees.has_value() &&
                 r.planner_comparison.status == "unavailable",
-            "real PlanShadow::end rejects loaned/returned request as unavailable with empty top");
+            "real PlanShadow::end rejects loaned/returned request as unavailable");
     }
 
     // (b) Generation changes mid-capture inside PlanShadow::end() -> invalid -> unavailable.
@@ -550,7 +480,7 @@ int main() {
       g_fake.ps = &ps;
       g_fake.bump_in_memory = true;
       const PlanRecord r = ps.end(&api, fake_bm, b, 0, 256, 1, 10.0, 1, 2, 1, 5.0);
-      check(r.present && r.top_candidates.empty() && r.planner_comparison.active &&
+      check(r.present && r.planner_comparison.active &&
                 r.planner_comparison.new_choice.empty() && !r.planner_comparison.agrees.has_value() &&
                 r.planner_comparison.status == "unavailable",
             "real PlanShadow::end detects mid-capture generation change as unavailable");
@@ -566,7 +496,7 @@ int main() {
       b.prefill_loaned = false;
       b.pass_timings.clear();
       const PlanRecord r = ps.end(&api, fake_bm, b, 0, 256, 1, 10.0, 1, 2, 1, 5.0);
-      check(r.present && r.top_candidates.empty() && r.planner_comparison.active &&
+      check(r.present && r.planner_comparison.active &&
                 r.planner_comparison.new_choice.empty() && !r.planner_comparison.agrees.has_value() &&
                 r.planner_comparison.status == "unavailable",
             "real PlanShadow::end never attaches aggregate prefill_ms when pass_timings is empty");
@@ -575,7 +505,7 @@ int main() {
     // (d) Bound non-loaned pass timed at timing time with matching id/pos/rows & unchanged generation.
     // The stub model supplies no LayerWork and the shadow holds no measured
     // SpeedTable samples, so no L3 quote can price: the request publishes
-    // unavailable with empty top (never a fabricated rank). The snapshot
+    // unavailable (never a fabricated rank). The snapshot
     // path still runs, so the placement source reports estimated.
     {
       g_fake = {};
@@ -586,16 +516,16 @@ int main() {
       b.prefill_loaned = false;
       b.pass_timings = {{normal_id, 0, 256, 10.0, 7}};
       const PlanRecord r = ps.end(&api, fake_bm, b, 0, 256, 1, 10.0, 1, 2, 1, 5.0);
-      check(r.present && r.top_candidates.empty() && r.planner_comparison.active &&
+      check(r.present && r.planner_comparison.active &&
                 r.planner_comparison.new_choice.empty() && !r.planner_comparison.agrees.has_value() &&
                 r.planner_comparison.status == "unavailable",
-            "real PlanShadow::end without measurements publishes unavailable with empty top");
+            "real PlanShadow::end without measurements publishes unavailable");
       check(r.planner_comparison.placement_source == "estimated",
             "unmeasured end still reports the estimated placement source");
       check(g_fake.host_copy_rate_calls <= 1, "PlanShadow::end calls host_copy_rate at most once");
     }
 
-    // (e) Generation changes DURING L2 quote (inside api.expert_cold_routes) -> unavailable, empty top.
+    // (e) Generation changes DURING L2 quote (inside api.expert_cold_routes) -> unavailable.
     {
       g_fake = {};
       PlanShadow ps;
@@ -607,13 +537,12 @@ int main() {
       g_fake.ps = &ps;
       g_fake.bump_in_cold_routes = true;
       const PlanRecord r = ps.end(&api, fake_bm, b, 0, 256, 1, 10.0, 1, 2, 1, 5.0);
-      check(r.present && r.top_candidates.empty() && r.rejected_candidates.empty() &&
-                r.planner_comparison.active && r.planner_comparison.new_choice.empty() &&
+      check(r.present && r.planner_comparison.active && r.planner_comparison.new_choice.empty() &&
                 !r.planner_comparison.agrees.has_value() && r.planner_comparison.status == "unavailable",
             "real PlanShadow::end rejects generation bump during L2 expert_cold_routes as unavailable");
     }
 
-    // (f) Generation changes BETWEEN ranking and publication (via run_before_saving_for_test) -> unavailable, empty top.
+    // (f) Generation changes BETWEEN ranking and publication (via run_before_saving_for_test) -> unavailable.
     {
       g_fake = {};
       PlanShadow ps;
@@ -624,8 +553,7 @@ int main() {
       b.pass_timings = {{normal_id, 0, 256, 10.0, 7}};
       ps.run_before_saving_for_test([&]() { ps.advance_shadow_version(); });
       const PlanRecord r = ps.end(&api, fake_bm, b, 0, 256, 1, 10.0, 1, 2, 1, 5.0);
-      check(r.present && r.top_candidates.empty() && r.rejected_candidates.empty() &&
-                r.planner_comparison.active && r.planner_comparison.new_choice.empty() &&
+      check(r.present && r.planner_comparison.active && r.planner_comparison.new_choice.empty() &&
                 !r.planner_comparison.agrees.has_value() && r.planner_comparison.status == "unavailable",
             "real PlanShadow::end rejects generation bump between ranking and publication as unavailable");
     }
@@ -647,10 +575,10 @@ int main() {
       b.prefill_loaned = false;
       b.pass_timings = {{normal_id, 0, 256, 10.0, 7}};
       const PlanRecord r = ps.end(&api, fake_bm, b, 0, 256, 1, 10.0, 1, 2, 1, 5.0);
-      check(r.present && r.top_candidates.empty() && r.planner_comparison.active &&
+      check(r.present && r.planner_comparison.active &&
                 r.planner_comparison.new_choice.empty() && !r.planner_comparison.agrees.has_value() &&
                 r.planner_comparison.status == "unavailable",
-            "stale gen-7 request after gen-8 bump publishes unavailable with empty top");
+            "stale gen-7 request after gen-8 bump publishes unavailable");
     }
 
     // (h) Producer-level pinned room (ABI 89): finite zero vs uncapped vs unknown.

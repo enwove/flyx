@@ -18,7 +18,7 @@
 #include "core/plan/chooser.h"
 #include "core/plan/host_keep.h"
 #include "core/plan/memory_table.h"
-#include "core/plan/rank_candidates.h"
+#include "core/plan/series_bound.h"
 #include "flyx/backend_abi.h"
 
 namespace flyx {
@@ -26,11 +26,10 @@ namespace flyx {
 // Per-request old-vs-new shadow comparison (behind FLYX_USE_NEW_PLANNER;
 // default path leaves it inactive and omits it from JSON so the default
 // telemetry stays unchanged). old_choice is the old chooser's pick (chosen),
-// new_choice the new selector's top candidate_id where a real rank_candidates
-// pick exists (empty where the new planner has not produced one, refused, or
-// quotes were unavailable), agrees is nullopt until a real comparison exists,
-// status is "unknown" (or "unavailable" with a reason) until then, and active
-// marks where the new planner ran. Never copies old_choice into new_choice
+// new_choice the picked OffloadPlan's id once Step 4 wires the PlanTable pick
+// (empty until then), agrees is nullopt until a real comparison exists, status
+// is "unknown" (or "unavailable" with a reason) until then, and active marks
+// where the new planner ran. Never copies old_choice into new_choice
 // and never reports agrees true without a real pick.
 struct PlannerComparison {
   std::string old_choice;
@@ -70,19 +69,11 @@ struct PlanRecord {
   double bus_cold = -1, bus_scan = -1, bus_exact = -1;
   std::vector<plan::Forecast> matched;   // every candidate, predicted from this request's measurements
   std::vector<plan::Forecast> at_start;  // ... from the basis it started with (empty for a process's first request)
-  // rank_candidates' top-3 for this request's candidate (recorded, not wired).
-  // Filled when the load path calls the selector; the old chooser above
-  // stays the decision until then, so this changes no routing. Empty today.
-  std::vector<plan::OffloadCandidate> top_candidates;
-  // rank_candidates' refusals (candidate plus reason: unknown quotes, scope, or
-  // budget/decode filters), so a future shadow writer can carry what the
-  // selector would not rank. Empty with top_candidates.
-  std::vector<plan::RejectedCandidate> rejected_candidates;
   // rank_candidates' measured-vs-baseline diagnostics (formula gaps,
   // narrower/wider work-axis gaps, combined-step gaps): diagnosis flags only,
-  // never ranking inputs.
-  // Empty with top_candidates. Empty arrays stay out of default JSON so default
-  // telemetry is unchanged.
+  // never ranking inputs. The picked OffloadPlan plus its price parts log here
+  // from Step 4 (Commit 6 wires the PlanTable pick). Empty arrays stay out of
+  // default JSON so default telemetry is unchanged.
   std::vector<plan::MeasuredTimeDiff> measured_time_diff;
   // Per-request old-vs-new shadow comparison (see PlannerComparison above).
   // Inactive (active=false) by default and omitted from JSON; active with
@@ -246,7 +237,7 @@ class PlanShadow {
   // apply, retry/reopen): stale wall timings never bind to a new placement.
   // Only invalidates the snapshot when placement must be re-resolved.
   void advance_shadow_version(bool invalidate_placement = false);
-  // Test hook invoked outside mu_ immediately after rank_candidates and before
+  // Test hook invoked outside mu_ immediately after the shadow L2 quote and before
   // re-locking mu_ to check generation and publish (no-op when unset).
   void run_before_saving_for_test(std::function<void()> hook);
 

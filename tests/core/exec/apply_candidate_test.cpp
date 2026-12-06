@@ -6,7 +6,6 @@
 #include "core/exec/apply_candidate.h"
 #include "core/plan/memory_table.h"
 #include "tests/common/check.h"
-#include "tests/common/l3_quote_test_helpers.h"
 #include "tests/common/loan_fixture.h"
 
 using namespace flyx;
@@ -44,8 +43,7 @@ plan::ChosenCandidate candidate(const std::string& id, uint64_t device_bytes) {
   plan::ChosenCandidate c;
   c.present = true;
   c.candidate_id = id;
-  c.placement.gpu_layers = 8;
-  c.placement.gpu_experts_per_layer = 4;
+  c.placement.experts_per_layer = 4;
   c.placement.rows_per_pass = 1024;
   c.device_bytes = device_bytes;
   return c;
@@ -2477,9 +2475,9 @@ int main() {
       return t;
     };
 
-    // 1. Quote -> issue a real L2 IssuedQuote (carrying quote_version +
-    // quote_id) -> apply via the table succeeds; a bill change after issue
-    // (table epoch bump) refuses before moving.
+    // 1. Quote -> apply via the table succeeds; a bill change after issue
+    // (table epoch bump) refuses before moving. Authority lives on the L2
+    // (quote_version, quote_id) binding; L3 issuance is gone (Commit 3).
     plan::MemoryTable table = make_table();
     plan::QuoteRequest req;
     req.layout = flyx_seq_layout{8192, 0, FLYX_KV_READ_ALL, 0, 0, 0};
@@ -2498,20 +2496,13 @@ int main() {
               *need->candidates[0].upload_bytes == 0,
           "integrated L2 quotes explicit zero move on the verified stay");
     const plan::MemoryNeeded::CandidateQuote& auth = need->candidates[0];
-    auto igeo = flyx::test::l3_stay_geo(auth, 0, 0, 0, 0, 0.0);
-    std::string issue_reason;
-    auto iquote = table.issue_rank_quote(auth, igeo, flyx::test::l3_test_work_source(), &issue_reason);
-    check(iquote.has_value(), "integrated L2 issues a real quote (" + issue_reason + ")");
-    if (iquote) {
-      check(iquote->epoch == need->quote_version && iquote->quote_id == auth.quote_id &&
-                iquote->issued_quote.valid() && iquote->issued_quote.epoch() == need->quote_version &&
-                iquote->issued_quote.quote_id() == auth.quote_id,
-            "integrated issue carries (quote_version, quote_id, IssuedQuote)");
-    }
     plan::ChosenCandidate cur;
     cur.present = true;
     cur.candidate_id = live_id;
-    cur.placement = flyx::test::l3_stay_placement_for(auth);
+    cur.placement.experts_per_layer = auth.gpu_experts_per_layer;
+    cur.placement.rows_per_pass = auth.rows_per_pass;
+    cur.placement.order = auth.order;
+    cur.placement.cold_path = auth.cold_path;
     cur.device_bytes = auth.device_bytes;
     bool moved = false;
     plan::ApplyBackend b;
@@ -2563,8 +2554,8 @@ int main() {
     check(stale.status == plan::ApplyStatus::rejected && !moved,
           "integrated apply_candidate refuses after L2 bill change before moving");
 
-    // 2. An estimate-counted term labels the issued quote estimate: it ranks
-    // (never authorized) instead of refusing to name the term.
+    // 2. An estimate-counted term labels the bill estimate: L4 apply still
+    // verifies the (quote_version, quote_id) authority binding.
     plan::MemoryTable qtable = make_table();
     plan::QuoteRequest qreq = req;
     qreq.current_candidate_id = std::nullopt;
@@ -2582,33 +2573,60 @@ int main() {
           plan::MemoryNeeded::CandidateQuote::BytesPer::row,
           plan::MemoryNeeded::CandidateQuote::BytesCountedBy::estimate, ""};
       check(qc.make_quote_id() == qc.quote_id, "mutated bill keeps its canonical quote_id");
-      // The mutated bill is no longer the table's authoritative bill, so
-      // issuance refuses naming the mismatch (never forges).
-      std::string mut_reason;
-      auto mut_geo = flyx::test::l3_stay_geo(qc, 0, 0, 4, 1, 1.0);
-      auto mut_quote = qtable.issue_rank_quote(qc, mut_geo, flyx::test::l3_test_work_source(), &mut_reason);
-      check(!mut_quote && mut_reason.find("differs from the L2-issued bill") != std::string::npos,
-            "forged bill refuses issuance naming the mismatch");
-      // The authoritative bill issues estimate-labeled; measurement-only
-      // ranking without samples refuses with the unmeasured scope.
-      auto& auth_qc = qneed->candidates[0];
-      auto auth_geo = flyx::test::l3_stay_geo(auth_qc, 0, 0, 4, 1, 1.0);
-      std::string auth_reason;
-      auto auth_quote =
-          qtable.issue_rank_quote(auth_qc, auth_geo, flyx::test::l3_test_work_source(), &auth_reason);
-      check(auth_quote.has_value(), "authoritative bill issues (" + auth_reason + ")");
-      if (auth_quote) {
-        plan::RankInputs rank_in;
-        rank_in.speed = flyx::test::l3_empty_speed();
-        rank_in.candidates = {*auth_quote};
-        rank_in.request_work.reused_prefix = 0;
-        rank_in.request_work.remaining_decode_tokens = 4;
-        rank_in.request_work.decode_rows = 1;
-        rank_in.request_work.tokens_per_round = 1.0;
-        rank_in.cpu_threads = 1;
-        std::vector<plan::RejectedCandidate> refused;
-        check(plan::rank_candidates(rank_in, &refused, nullptr).empty() && refused.size() == 1,
-              "unmeasured scopes refuse the issued quote cleanly");
+      // The mutated bill is no longer the table's authoritative bill, so L4
+      // apply refuses it (never forges): the reservation binds the
+      // authoritative (quote_version, quote_id), and the caller-supplied
+      // mutated quote differs from the L2-issued bill.
+      {
+        plan::ChosenCandidate forged;
+        forged.present = true;
+        forged.candidate_id = qc.candidate_id;
+        forged.placement.experts_per_layer = qc.gpu_experts_per_layer;
+        forged.placement.rows_per_pass = qc.rows_per_pass;
+        forged.placement.order = qc.order;
+        forged.placement.cold_path = qc.cold_path;
+        plan::ApplyRequest mut_req;
+        mut_req.current = forged;
+        mut_req.desired = forged;
+        mut_req.reservation.candidate_id = qc.candidate_id;
+        mut_req.reservation.quote_id = qc.quote_id;
+        mut_req.reservation.quote_version = qneed->quote_version;
+        mut_req.reservation.device_bytes = qc.device_bytes;
+        mut_req.reservation.valid = true;
+        mut_req.quote = qc;
+        mut_req.current_epoch = qneed->quote_version;
+        mut_req.move_requested = false;
+        mut_req.quiescent = true;
+        mut_req.another_request_open = false;
+        plan::ApplyBackend mut_b;
+        mut_b.verify_old = [] { return true; };
+        mut_b.verify_new = [] { return true; };
+        mut_b.barrier_held = [] { return true; };
+        mut_b.memory_table = &qtable;
+        bool mut_moved = false;
+        mut_b.move = [&mut_moved] {
+          mut_moved = true;
+          return 0;
+        };
+        const uint64_t mut_eq = qneed->quote_version;
+        const std::string mut_qid = qc.quote_id;
+        const std::string mut_live = qc.candidate_id;
+        mut_b.snapshot = [&]() -> std::optional<plan::ApplyBackend::Snapshot> {
+          plan::ApplyBackend::Snapshot s;
+          s.quote_version = mut_eq;
+          s.quote_id = mut_qid;
+          plan::ChosenCandidate c;
+          c.present = true;
+          c.candidate_id = mut_live;
+          s.candidate = c;
+          s.device_free = 32ull << 30;
+          s.host_pinned_free = 16ull << 30;
+          s.host_pageable_free = 16ull << 30;
+          return s;
+        };
+        const auto mut_applied = plan::apply_candidate(mut_req, mut_b);
+        check(mut_applied.status == plan::ApplyStatus::rejected && !mut_moved,
+              "forged bill refuses apply naming the mismatch (" + mut_applied.reason + ")");
       }
     }
   }

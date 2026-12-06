@@ -8,17 +8,17 @@
 #include <string>
 
 #include "core/plan/memory_table.h"
-#include "core/plan/rank_candidates.h"
+#include "core/plan/offload_plan.h"
 
 namespace flyx::plan {
 
 // The selected placement now active on the backend (L4's record of what runs):
-// the lossless L2 candidate identity plus the priced L3 placement it was
-// quoted on. present=false: no placement established yet.
+// the lossless L2 candidate identity plus the priced OffloadPlan it was quoted
+// on. present=false: no placement established yet.
 struct ChosenCandidate {
   bool present = false;
   std::string candidate_id;
-  Placement placement;
+  OffloadPlan placement;
   uint64_t device_bytes = 0;
   bool operator==(const ChosenCandidate&) const = default;
 };
