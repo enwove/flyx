@@ -33,11 +33,37 @@ namespace flyx::exec {
 // transfer sizes, and residency change sizes.
 struct ScopesToMeasure {
   struct KernelEntry {
+    struct PointWork {
+      int rows = 0;
+      int context_pos = 0;
+      double work = 0.0;
+    };
+    struct Alias {
+      interfaces::LayerDims dims;
+      std::vector<PointWork> point_works;  // exact stage_work(r, ctx) for this LayerDims variant
+      double work_for(int rows, int context_pos) const {
+        for (const auto& pw : point_works) {
+          if (pw.rows == rows && pw.context_pos == context_pos && pw.work > 0) return pw.work;
+        }
+        return 0.0;
+      }
+      bool operator==(const Alias&) const = default;
+    };
     plan::KernelScope scope;
     bool depends_on_context = false;
-    bool operator==(const KernelEntry&) const = default;
+    std::vector<PointWork> point_works;  // exact stage_work(r, ctx) captured during collection
+    std::vector<Alias> aliases;          // distinct LayerDims byte variants sharing this structural probe scope
+    double work_for(int rows, int context_pos) const {
+      for (const auto& pw : point_works) {
+        if (pw.rows == rows && pw.context_pos == context_pos && pw.work > 0) return pw.work;
+      }
+      return 0.0;
+    }
+    bool operator==(const KernelEntry& o) const {
+      return scope == o.scope && depends_on_context == o.depends_on_context;
+    }
   };
-  std::vector<KernelEntry> kernels;     // deduplicated by KernelScope struct equality
+  std::vector<KernelEntry> kernels;     // deduplicated by structural KernelScope (aliases keep exact LayerDims)
   std::vector<int> rows;                // {1, 2, 4, ..., w_max}
   std::vector<int> context_points;      // required context lengths for depends_on_context stages
   std::vector<plan::TransferScope> transfers;  // PCIe h2d/d2h x pinned/pageable
