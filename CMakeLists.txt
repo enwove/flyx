@@ -231,6 +231,7 @@ add_library(flyx_core STATIC
   core/exec/apply_candidate.cpp
   core/exec/measurement_sink.cpp
   core/exec/plan_runtime.cpp
+  core/exec/step4_plan_trace.cpp
   core/resources/ledger.cpp
   core/resources/cpu_budget.cpp
   core/resources/core_ledger.cpp

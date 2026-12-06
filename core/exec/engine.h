@@ -13,7 +13,10 @@
 #include <string>
 #include <vector>
 
+#include "core/exec/measurement_sink.h"
+#include "core/exec/plan_runtime.h"
 #include "core/exec/plan_shadow.h"
+#include "core/exec/step4_plan_trace.h"
 #include "core/exec/telemetry.h"
 #include "core/exec/thinking_budget.h"
 #include "core/grammar/grammar.h"
@@ -212,6 +215,8 @@ struct EngineOptions {
   // apply_live: the hybrid's online take restarted from the forecast's share).  Off by default.
   bool plan_live = false;
   std::string plan_calibration;  // a per-machine calibration file (core/plan/chooser.h); "" none
+  // Step 4 JSONL plan trace destination (--plan-trace FILE); empty = disabled (zero overhead).
+  std::string plan_trace_file;
   // Prompt passes widen into the room the load leaves for the CPU cold-expert path too, not only mapped experts.
   bool wide_prefill_cpu = false;
   // FLYX_LOAD_READS: the core reads the model file for the backend's open past the file cache (LoadReads) where the
@@ -527,6 +532,9 @@ class Engine {
   void observe_first_request(uint64_t snapshot_reserved = 0);
   std::string memory_report() const;
   PlanShadow* plan_shadow() const { return plan_shadow_.get(); }
+  exec::PlanTraceWriter* plan_trace_writer() const { return step4_plan_trace_.get(); }
+  exec::LiveMeasurementSink* measurement_sink() const { return step4_sink_.get(); }
+  exec::PlanTableManager* plan_table_manager() const { return step4_table_mgr_.get(); }
 
   // ---- a request's plan (core/plan/request_plan.h; core/exec/request_plans.cpp) -------------
   // At each request's boundary the engine can move to the expert residency and session placement the request's
@@ -1037,6 +1045,10 @@ class Engine {
   uint64_t host_weight_bytes_ = 0;  // host_weight_bytes()
   LoadReads::Record load_reads_;    // load_reads()
   std::unique_ptr<PlanShadow> plan_shadow_;
+  // Step 4 planner components (initialized ONLY when FLYX_USE_NEW_PLANNER is ON).
+  std::unique_ptr<exec::PlanTraceWriter> step4_plan_trace_;
+  std::unique_ptr<exec::LiveMeasurementSink> step4_sink_;
+  std::unique_ptr<exec::PlanTableManager> step4_table_mgr_;
   mutable std::mutex host_keep_mu_;
   plan::HostKeepProfile host_keep_profile_;
   std::string host_keep_dir_, host_keep_key_;

@@ -115,6 +115,8 @@ bool engine_flag(const std::string& a, const std::function<std::string()>& value
       std::fprintf(stderr, "error: %s\n", err.c_str()), std::exit(2);
     if (a == "--joint-fit") eo->joint_fit = canonical;
     else eo->plan_switch = canonical;
+  } else if (a == "--plan-trace") {
+    eo->plan_trace_file = value();
   } else if (a == "--backend-opt") {
     eo->backend_options += (eo->backend_options.empty() ? "" : ",") + value();
   } else if (a == "--backend") {
@@ -244,6 +246,7 @@ std::string engine_flags_help(int ctx) {
          "  --gpu-experts N      keep up to N routed experts per layer on GPU (default: fit to VRAM)\n"
          "  --joint-fit M        joint fit of expert residency and K/V at load: auto (default: off), on or off\n"
          "  --plan-switch M      per-request residency and K/V placement switching: auto (default: on), on or off\n"
+         "  --plan-trace FILE    write Step 4 planner JSONL trace to FILE (with FLYX_USE_NEW_PLANNER=1)\n"
          "  --backend-opt K=V    a backend option (repeatable; also FLYX_BACKEND_OPTIONS=K=V,...)\n"
          "  --no-spec            plain decoding, ignore the drafter\n"
          "  --no-lookup          no rounds drafted from the text itself where it repeats\n"
