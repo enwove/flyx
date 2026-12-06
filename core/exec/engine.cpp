@@ -1544,6 +1544,7 @@ bool Engine::load_with_expert_fit(const std::string& path, const EngineOptions& 
     return true;
   };
   if (load_impl(path, opt, err, session_limit, /*warn_deprecated=*/true, plain_load, expert_fit)) return opened();
+  if (loan_isolated()) return false;
   if (plain_load.cached) {
     // A load that took plain decoding's answer from an earlier load's record and failed: the record goes, and the
     // load runs again as without it, the target alone first.
@@ -1554,7 +1555,7 @@ bool Engine::load_with_expert_fit(const std::string& path, const EngineOptions& 
     plain_load.no_cache = true;
     if (load_impl(path, opt, err, session_limit, /*warn_deprecated=*/false, plain_load, expert_fit)) return opened();
   }
-  if (!joint_lowered_) return false;
+  if (loan_isolated() || !joint_lowered_) return false;
   // The joint fit's split did not load (a host or device short of what the session needs beside the experts it moved
   // off the GPU): the load as without the joint fit, once.
   const std::string first = err ? *err : std::string();
@@ -1754,16 +1755,22 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   // A model a failed load left open (its exits after the open: the session's bill, host memory, its size), which
   // load()'s retry without the joint fit comes back with: closed before this load opens another, else both would hold
   // the device and pinned memory, and this load's fit would count what the first holds.
-  if (api_) {
+  auto close_attempt = [&] {
     plans_.free(api_);
     if (bm_) {
-      invalidate_new_planner_wall_quotes(); api_->close(bm_);
+      invalidate_new_planner_wall_quotes();
+      api_->close(bm_);
       bm_ = nullptr;
     }
     budget_ = plan::Budget{};
     ledger_.set_budget(0);
+    host_ledger_.set_budget(0);
     host_pageable_budget_ = 0;
-  }
+  };
+  if (api_) close_attempt();
+  loan_.tainted = false;
+  loan_.isolated_reason.clear();
+  loan_.isolated.store(false, std::memory_order_release);
   opt_ = opt;
   joint_lowered_ = false;
   link_bytes_per_ms_ = 0;
@@ -6120,6 +6127,14 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   loaded_open_.options = nullptr;
   setup_request_plans(loaded_tiers, resident_experts, fit_experts, plan_switch, make_open_options(*model_),
                       opened_options, session_limit);
+  if (std::string why; loan_isolated(&why)) {
+    if (err) {
+      *err = "startup residency isolation: " + why;
+      if (std::string lost; device_failed(&lost)) *err = "the GPU failed during the load: " + lost + " (" + *err + ")";
+    }
+    close_attempt();
+    return false;
+  }
   {
     double load_streamed_bytes = 0;
     flyx_load_estimate now{};

@@ -3364,10 +3364,7 @@ void request_plans_recovery(const std::string& model, flyx_backend_api* delegate
               "), re-slowed " + std::to_string(int(re_slowed_state)) + " ms, evicted " +
               std::to_string(int(evicted_state)) + " ms");
   }
-  {  // The seed's way back refused for a moment (the driver's remap): the same count again, the load's split recorded
-     // where the pages are.  Refused every time: plans off, the weights' lease following what the device holds (one
-     // expert a layer fewer), as a plan's way back does (it warned and went on, the split recorded one the pages were
-     // not at).
+  {  // Retry a transient remap refusal. A persistent refusal leaves the wrong split and fails the load.
     setup();
     uint64_t lease = 0;
     {
@@ -3386,12 +3383,10 @@ void request_plans_recovery(const std::string& model, flyx_backend_api* delegate
     setup();
     g_remap_refusals = 5;
     Engine never;
-    if (!never.load(model, options(""), &err)) return check(false, "request plans: seed refused: load: " + err);
-    check(!never.plan_dynamic() && never.plan_dynamic_off().find("did not come back") != std::string::npos &&
-              int(g_used_experts) - 1 == 2 && never.budget().weights.bytes() + g_expert_bytes == lease,
-          "the seed's way back refused every time: plans off, the lease following the device (" +
-              std::to_string(never.budget().weights.bytes() >> 20) + " MiB, " + std::to_string(lease >> 20) +
-              " at the load's split; " + never.plan_dynamic_off() + ")");
+    err.clear();
+    check(!never.load(model, options(""), &err) && err.find("startup residency isolation") != std::string::npos &&
+              int(g_used_experts) - 1 == 2 && !never.bmodel() && never.budget().weights.bytes() == 0,
+          "the seed's way back refused every time: the load failed and released its weights (" + err + ")");
     // The seed's way back finding the device's context failed (FLYX_ERR_DEVICE, memory() answering it from then on):
     // the load fails with the backend's message.  Before, it loaded with the plans off, and every request to it was
     // then refused for memory (memory()'s failure counted no room).
@@ -4349,8 +4344,18 @@ void request_loan_admission(const std::string& model, flyx_backend_api* delegate
     g_max_prefill_rows = 1024;
     g_temp_row_bytes = 256ull << 10;
     g_first_shrink_plateau = g_expert_bytes;
+    const auto estimate_before = delegated->estimate_load;
+    delegated->estimate_load = [](const flyx_model_desc* desc, const flyx_open_options* opt, uint64_t free,
+                                  uint64_t total, flyx_load_estimate* out) {
+      const int rc = hook_estimate_load(desc, opt, free, total, out);
+      if (rc == 0 && opt->gpu_experts_plus_one == flyx_encode_cap(3)) out->weights_bytes += g_first_shrink_plateau;
+      return rc;
+    };
     Engine e;
-    if (!e.load(model, measured_opts, &err, 2)) return check(false, "measured lend fixture: " + err);
+    const bool loaded = e.load(model, measured_opts, &err, 2);
+    delegated->estimate_load = estimate_before;
+    if (!loaded) return check(false, "measured lend fixture: " + err);
+    check(!e.measured_weight_bytes(3), "the mapped page plateau leaves the seed's three-expert measurement unset");
     Session owner(&e);
     if (!owner.init(&err)) return check(false, "measured lend session: " + err);
     const int base = e.plan_facts(owner.plan()).experts;
@@ -4712,7 +4717,8 @@ void request_widths_long(const std::string& model, bool short_shrink = false, in
   const bool fits = e.plan_fits(s.plan(), 0, wider), refused = !e.plan_fits(s.plan(), 4, wider);
   if (residency_calls) *residency_calls = g_residency_calls;
   if (short_shrink) {
-    check(!fits, "the measured shrink frees too little memory for the wider passes");
+    check(e.measured_weight_bytes(4).has_value() && !e.measured_weight_bytes(3),
+          "startup calibration discards the shrink whose weight change cannot verify three experts");
     return;
   }
   check(l.device_positions < l.max_ctx && fits && refused,
@@ -4799,8 +4805,9 @@ void request_cached_shrink(const std::string& model, flyx_backend_api* delegated
   int fresh_calls = 0, warm_calls = 0;
   request_widths_long(model, true, &fresh_calls);
   request_widths_long(model, true, &warm_calls);
-  check(warm_calls > 0 && warm_calls < fresh_calls,
-        "a warm load keeps the measured shrink decision without another residency seed");
+  check(warm_calls > 0 && warm_calls == fresh_calls,
+        "a warm load retries the unverified seed (" + std::to_string(warm_calls) + " calls, fresh " +
+            std::to_string(fresh_calls) + ")");
   delegated->link_rate = old_rate;
   set_profile_dir(old_dir);
   std::error_code ec;

@@ -832,6 +832,8 @@ class Engine {
   void note_weight_bytes(int experts, uint64_t bytes);
   bool plan_verify_residency(int experts, const flyx_memory_info& observed, int anchor_experts,
                              const flyx_memory_info& anchor, std::string* why = nullptr) const;
+  bool plan_verify_residency_weights(int experts, uint64_t observed, int anchor_experts, uint64_t anchor,
+                                     uint64_t granularity, bool reported = false) const;
   void isolate_plan_residency(std::string reason);
   uint64_t shrink_bytes(int from, int to, uint64_t estimate) const;
   uint64_t prefill_loan_host_room() const;

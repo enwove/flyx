@@ -359,24 +359,28 @@ bool Engine::plan_verify_residency(int experts, const flyx_memory_info& observed
     if (api_->plan_facts(bm_, &facts) != 0 || !plan_facts_matches_experts(facts, experts, why, &reported))
       return false;
   }
-  if (experts == anchor_experts && observed.weights == anchor.weights) return true;
+  return plan_verify_residency_weights(experts, observed.weights, anchor_experts, anchor.weights,
+                                       std::max(observed.granularity, anchor.granularity), reported);
+}
+
+bool Engine::plan_verify_residency_weights(int experts, uint64_t observed, int anchor_experts, uint64_t anchor,
+                                           uint64_t granularity, bool reported) const {
+  if (experts == anchor_experts && observed == anchor) return true;
   const auto from = plan_weights_at(anchor_experts), to = plan_weights_at(experts);
   if (!from || !to || (experts != anchor_experts && from->first == to->first))
-    return (reported || experts == anchor_experts) && observed.weights == anchor.weights;
+    return (reported || experts == anchor_experts) && observed == anchor;
   const uint64_t delta = weight_distance(from->first, to->first);
   const bool grow = experts > anchor_experts;
-  if ((delta && grow != (to->first > from->first)) ||
-      (grow ? delta > UINT64_MAX - anchor.weights : delta > anchor.weights))
+  if ((delta && grow != (to->first > from->first)) || (grow ? delta > UINT64_MAX - anchor : delta > anchor))
     return false;
-  const uint64_t expected = grow ? anchor.weights + delta : anchor.weights - delta;
+  const uint64_t expected = grow ? anchor + delta : anchor - delta;
   uint64_t separation = delta ? delta : UINT64_MAX;
   for (const int neighbor : {experts - 1, experts + 1}) {
     if (neighbor < 0 || neighbor > dyn_.shape.experts) continue;
     if (const auto adjacent = plan_weights_at(neighbor))
       separation = std::min(separation, weight_distance(adjacent->first, to->first));
   }
-  return split_weights_match(observed.weights, expected, std::max(observed.granularity, anchor.granularity),
-                             separation == UINT64_MAX ? 0 : separation);
+  return split_weights_match(observed, expected, granularity, separation == UINT64_MAX ? 0 : separation);
 }
 
 void Engine::isolate_plan_residency(std::string reason) {
@@ -1084,6 +1088,8 @@ bool Engine::plan_seed_link(int seed_step, uint64_t granularity, const flyx_open
                  "|opts " + key_field(interfaces::backend_opt_strip_switch(opened.options));
     growth_path = plan_cache_path(profile_dir, "residency-growth", growth_key);
     cached_sizes = read_residency_sizes(growth_path, growth_key, dyn_.weights_at_load, device_.mem_total);
+    if (cached_sizes && !plan_verify_residency_weights(other, cached_sizes->away, e, cached_sizes->home, granularity))
+      cached_sizes.reset();
   }
   auto record_sizes = [&](ResidencySizes sizes) {
     note_weight_bytes(other, sizes.away);
@@ -1113,7 +1119,7 @@ bool Engine::plan_seed_link(int seed_step, uint64_t granularity, const flyx_open
     const double wall_down = os::now_ms() - t_d0;
     flyx_memory_info away{}, home{};
     const bool observed_away = api_->memory(bm_, &away) == 0;
-    const bool sized_away = rd == 0 && observed_away;
+    const bool verified_away = rd == 0 && observed_away && plan_verify_residency(other, away, e, initial);
     // Back at the load's split, as a plan's way back is (plan_move): after a change out that landed, or one that
     // stopped with pages moved; a refusal for a moment (a remap, WDDM) tries the same count again, three times.
     int rb = 0;
@@ -1134,7 +1140,7 @@ bool Engine::plan_seed_link(int seed_step, uint64_t granularity, const flyx_open
       if (err) *err = "the residency seed did not come back to the load's split";
       return false;
     }
-    if (sized_away && away.weights && home.weights) {
+    if (verified_away && away.weights && home.weights) {
       record_sizes({away.weights, home.weights});
       if (!growth_path.empty() && home.weights == dyn_.weights_at_load) {
         const std::string body = growth_key + "\n" + std::to_string(away.weights) + " " +
@@ -1142,7 +1148,7 @@ bool Engine::plan_seed_link(int seed_step, uint64_t granularity, const flyx_open
         interfaces::write_file_atomic(os::to_path(growth_path), body);
       }
     }
-    if (rd == 0 && !cached) {
+    if (verified_away && !cached) {
       // Each leg's pages at the backend's own time for them, and its call's time beyond that (remaps, publication).
       auto rate_of = [](const flyx_residency_cost& c, double took) {
         plan::PageRate r;
@@ -3444,7 +3450,13 @@ bool Engine::time_loan_passes(const flyx_open_options& opened) {
   std::string timed;
   LoanProbeRecord record;
   if (auto cached = read_loan_probe(cache_dir, cache_key, base, probe_rows, load_experts, max_workspace,
-                                    device_.mem_total)) {
+                                    device_.mem_total);
+      cached && std::all_of(cached->weights.begin(), cached->weights.end(), [&](const auto& weight) {
+        return plan_verify_residency_weights(weight.first, weight.second, load_experts, before_seq.weights,
+                                             before_seq.granularity);
+      }) && std::all_of(cached->passes.begin(), cached->passes.end(), [&](const auto& pass) {
+        return pass.experts == load_experts || cached->weights.count(pass.experts) > 0;
+      })) {
     for (const auto& [experts, bytes] : cached->weights) note_weight_bytes(experts, bytes);
     {
       std::lock_guard<std::mutex> lock(plan_mu_);
@@ -3561,17 +3573,20 @@ bool Engine::time_loan_passes(const flyx_open_options& opened) {
         const bool moved_earlier = std::exchange(moved, true);
         const int rc = api_->set_expert_residency(bm_, want, &cost);
         const bool observed = api_->memory(bm_, &after) == 0;
-        moved = moved_earlier || cost.pages || !observed || after.weights != before.weights;
+        moved = moved_earlier || rc == 0 || cost.pages || !observed || after.weights != before.weights ||
+                !plan_verify_residency(previous, after, previous, before);
         const bool lease_fits = observed && plan_follow_weights(after.weights, nullptr);
         if (rc != 0 || !lease_fits) {
           stopped = std::to_string(rows) + " rows: " + why("the lend or its lease was refused");
           break;
         }
+        if (!plan_verify_residency(want, after, load_experts, before_seq)) {
+          stopped = std::to_string(rows) + " rows: the startup residency split did not verify";
+          break;
+        }
         experts = want;
         observed_weights[want] = after.weights;
-        observed_weights[previous] = before.weights;
         if (want < load_experts && after.weights) record.weights[want] = after.weights;
-        if (previous < load_experts && before.weights) record.weights[previous] = before.weights;
       }
       flyx_plan* plan = plans_.prefill;
       flyx_plan* temporary = nullptr;

@@ -3660,6 +3660,8 @@ void test_prefill_loans_exec(const std::string& model_path) {
     const std::string saved_dir = os::getenv_str(env::kStrataProfileDir);
     set_profile_dir(dir.string().c_str());
     const std::vector<int> base{256}, wide{256, 512};
+    // One mock allocation piece fits within an expert plane, so the seed still moves one expert.
+    constexpr uint64_t granularity = 64;
     struct ProbeCase {
       int dense = 0;
       bool scratch_fails = false, limits_fail = false, legacy_option = false;
@@ -3670,6 +3672,7 @@ void test_prefill_loans_exec(const std::string& model_path) {
     };
     auto load_probe = [&](const ProbeCase& c, const std::vector<int>& widths, bool ran_wide) {
       g_loan_mock.reset(c.cap);
+      g_loan_mock.granularity = granularity;
       g_loan_mock.session_switch = c.switch_at;
       g_loan_mock.oom_above_rows = c.oom_above;
       g_loan_mock.free_vram += c.more_room;
@@ -3741,7 +3744,8 @@ void test_prefill_loans_exec(const std::string& model_path) {
     }
     {
       g_loan_mock.reset(256);
-      g_loan_mock.extra_growth = 32ull << 20;
+      g_loan_mock.granularity = granularity;
+      g_loan_mock.extra_growth = granularity;
       Engine e;
       std::string err;
       check(e.load(another_model.string(), make_opts("auto"), &err), "load a second model on the same link: " + err);
@@ -3760,12 +3764,13 @@ void test_prefill_loans_exec(const std::string& model_path) {
       uint64_t away = 0, home = 0;
       std::getline(in, key);
       measured_growth |= bool(in >> away >> home) && home >= away &&
-                         home - away == g_loan_mock.expert_bytes + (32ull << 20);
+                         home - away == g_loan_mock.expert_bytes + granularity;
     }
     check(growth_after == growth_before + 1 && measured_growth && rates_after == rates_before,
           "the second model saves its measured allowance beside the existing link rates");
     {
       g_loan_mock.reset(256);
+      g_loan_mock.granularity = granularity;
       Engine e;
       std::string err;
       check(e.load(another_model.string(), make_opts("auto"), &err) && g_loan_mock.residency_history.empty(),
@@ -3858,6 +3863,64 @@ void test_prefill_loans_exec(const std::string& model_path) {
     flyx_backend_api saved = g_loan_mock_api;
     ~LoanMockApiRestorer() { g_loan_mock_api = saved; }
   };
+
+  for (const bool pass_probe : {false, true}) {
+    for (const bool stuck_rollback : {false, true}) {
+      LoanMockApiRestorer restore_api;
+      g_loan_mock.reset(pass_probe ? 512 : 256);
+      g_loan_mock_api.plan_facts = [](flyx_bmodel*, flyx_plan_facts* out) -> int {
+        *out = {};
+        out->choice = 1;
+        out->path = 1;  // The mapped path does not report a resident count.
+        return 0;
+      };
+      static int shrink_calls, rollback_calls, fault_on_shrink;
+      static bool strand_weights;
+      shrink_calls = rollback_calls = 0;
+      fault_on_shrink = pass_probe ? 2 : 1;
+      strand_weights = stuck_rollback;
+      g_loan_mock_api.set_expert_residency = [](flyx_bmodel* model, int32_t experts, flyx_residency_cost* out) -> int {
+        if (experts == 1 && g_loan_mock.current_experts == 2 && ++shrink_calls == fault_on_shrink && !strand_weights) {
+          *out = {};
+          return 0;
+        }
+        if (experts == 2 && shrink_calls == fault_on_shrink) {
+          ++rollback_calls;
+          if (strand_weights) {
+            *out = {};
+            return 0;
+          }
+        }
+        return loan_mock_set_expert_residency(model, experts, out);
+      };
+      Engine e;
+      std::string err;
+      auto opts = make_opts("auto");
+      opts.backend_options = "strata_profile=nocache";
+      if (!pass_probe) opts.prefill_chunk = 256;
+      const std::string probe = pass_probe ? "prefill pass probe" : "residency seed";
+      const bool loaded = e.load(model_path, opts, &err);
+      check(shrink_calls == fault_on_shrink && rollback_calls > 0, probe + " exercised the injected residency fault");
+      if (stuck_rollback) {
+        check(!loaded && err.find("startup residency isolation") != std::string::npos &&
+                  err.find(probe) != std::string::npos && g_loan_mock.current_experts == 1 && e.loan_isolated() &&
+                  !e.bmodel() && !e.prefill_plan() && g_loan_mock.plans.empty() && g_loan_mock.live_sessions == 0,
+              probe + " failed the load and closed the model after a successful rollback that left it torn (" + err + ")");
+      } else {
+        check(loaded && e.bmodel() && !e.loan_isolated() && g_loan_mock.current_experts == 2 &&
+                  e.measured_weight_bytes(2) == (3ull << 30),
+              probe + " kept the load's two experts and 3 GiB after a successful no-op (" + err + ")");
+        if (pass_probe) {
+          check(e.measured_weight_bytes(1) == (5ull << 29) && e.loan_pass_times().widths() == std::vector<int>{256},
+                probe + " kept the seed's 2.5 GiB measurement and skipped timing the unverified split");
+        } else {
+          const plan::LinkModel link = e.loan_link();
+          check(!e.measured_weight_bytes(1) && link.shrink.bytes_per_ms == 0 && link.grow.bytes_per_ms == 0,
+                probe + " kept the one-expert weight and move rates unset");
+        }
+      }
+    }
+  }
 
   // Blocking 1a (loan isolation): delegate moves from 2 experts to 0 and returns FLYX_ERR_DEVICE.
   // L4 records isolated, generation MUST fail cleanly before any prefill pass or emitted token, and discard the seq.
