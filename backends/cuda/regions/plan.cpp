@@ -1025,8 +1025,12 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
     return fail("lower: no such cold_path");
   if (prog->order < FLYX_PROGRAM_ORDER_AUTO || prog->order > FLYX_PROGRAM_ORDER_LAYER_BY_LAYER)
     return fail("lower: no such order");
-  if (prog->phase == FLYX_PHASE_PREFILL && !prog->temporary) {
-    if (prog->order == FLYX_PROGRAM_ORDER_LAYER_BY_LAYER && !layer_major_model_takes(m, nullptr))
+  if (prog->order == FLYX_PROGRAM_ORDER_LAYER_BY_LAYER) {
+    if (prog->phase != FLYX_PHASE_PREFILL)
+      return fail("lower: layer_by_layer order is only valid for prefill programs");
+    if (prog->temporary)
+      return fail("lower: layer_by_layer order is unsupported on temporary prefill plans");
+    if (!layer_major_model_takes(m, nullptr))
       return fail("lower: layer_by_layer order on a model whose passes run as one");
   }
   if (prog->cold_path != FLYX_PROGRAM_COLD_AUTO && m->offload) {
@@ -1074,10 +1078,10 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
     return 0;
   }
   // A layer-major prefill pass (LayerMajor) holds more rows: its sub-passes are kMaxPrefillRows at most.
-  // A temporary plan (a prefill loan's) runs its passes as one: its row buffers hold none of the layer-major banks.
+  // A temporary plan (a prefill loan's) runs its passes as one unless explicitly rejected above.
   // ABI 90 explicit order overrides the option: pass_by_pass forces one pass, layer_by_layer requires model support.
   const bool layer_major_auto = prog->phase == FLYX_PHASE_PREFILL && !prog->temporary && layer_major_takes(m, nullptr);
-  const bool layer_major = prog->phase == FLYX_PHASE_PREFILL && !prog->temporary &&
+  const bool layer_major = prog->phase == FLYX_PHASE_PREFILL &&
                            (prog->order == FLYX_PROGRAM_ORDER_LAYER_BY_LAYER ||
                             (prog->order == FLYX_PROGRAM_ORDER_AUTO && layer_major_auto));
   const bool layered =
@@ -1234,6 +1238,9 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
               ? std::nullopt
               : std::optional<bool>(prog->order == FLYX_PROGRAM_ORDER_LAYER_BY_LAYER);
       if (const int rc = ensure_prefill_rows(m, prog->max_rows, force_lm); rc != 0) return rc;
+      if (prog->order == FLYX_PROGRAM_ORDER_LAYER_BY_LAYER && !m->prefill_lm_active)
+        return fail("lower: layer_by_layer order did not activate layer-major prefill buffers for max_rows=" +
+                    std::to_string(prog->max_rows));
       if (m->verbose && m->layer_major.sub_rows)
         std::fprintf(stderr,
                      "flyx-cuda: prefill passes of up to %d rows layer-major in sub-passes of %d rows (banks %d/%d/%d)\n",
