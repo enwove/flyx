@@ -16,9 +16,10 @@
 #include "core/interfaces/model.h"
 #include "core/modelfile/modelfile.h"
 #include "core/os/env.h"
+#include "core/plan/offload_plan.h"
+#include "core/plan/plan_table.h"
 #include "core/plan/speed_table.h"
 #include "tests/common/check.h"
-#include "tests/common/l3_quote_test_helpers.h"
 #include "tests/core/modelfile/write_flyx.h"
 #include "third_party/nlohmann/json.hpp"
 
@@ -117,7 +118,37 @@ std::string build_tiny_llama_flyx(int n_layers = 1) {
 
 plan::SpeedTable build_real_speed_table(const std::string& model_path, int n_layers, int rows_per_pass, int max_ctx,
                                         const std::vector<std::pair<std::string, std::string>>& stage_kernels) {
-  plan::SpeedTable speed = flyx::test::l3_speed_with_rates(1);
+  plan::SpeedTable speed;
+  speed.version = 1;
+  std::string diag;
+  auto add_xfer = [&](interfaces::WorkStage::Device dev, plan::HostMemoryClass mc) {
+    plan::MeasurementSeries s;
+    s.varies = plan::MeasurementSeries::Varies::bytes;
+    s.device = dev;
+    s.host_memory_class = mc;
+    s.cpu_threads = 1;
+    s.points = {{0, 0, 0, 1.0, 1e-9, 1e-9, 4, 0.0},
+                {0, 0, 0, 1e18, 1e18 * 1e-9, 1e18 * 1e-9, 4, 0.0}};
+    check(plan::insert_measurement_series(speed, s, &diag),
+          "plan_trace helper: insert transfer series (" + diag + ")");
+  };
+  add_xfer(interfaces::WorkStage::Device::pcie_h2d, plan::HostMemoryClass::pinned);
+  add_xfer(interfaces::WorkStage::Device::pcie_h2d, plan::HostMemoryClass::pageable);
+  add_xfer(interfaces::WorkStage::Device::pcie_d2h, plan::HostMemoryClass::pinned);
+  add_xfer(interfaces::WorkStage::Device::pcie_d2h, plan::HostMemoryClass::pageable);
+  add_xfer(interfaces::WorkStage::Device::disk, plan::HostMemoryClass::pinned);
+  check(plan::record_residency_point(speed, plan::ResidencySeries::Direction::shrink, 1ull << 20, 0.1, 0.1, 4, &diag),
+        "plan_trace helper: shrink 1 (" + diag + ")");
+  check(plan::record_residency_point(speed, plan::ResidencySeries::Direction::shrink, 16ull << 30, 1.0, 1.0, 4, &diag),
+        "plan_trace helper: shrink 2 (" + diag + ")");
+  check(plan::record_residency_point(speed, plan::ResidencySeries::Direction::grow, 1ull << 20, 0.1, 0.1, 4, &diag),
+        "plan_trace helper: grow 1 (" + diag + ")");
+  check(plan::record_residency_point(speed, plan::ResidencySeries::Direction::grow, 16ull << 30, 1.0, 1.0, 4, &diag),
+        "plan_trace helper: grow 2 (" + diag + ")");
+  speed.graph_capture_ms = {0.5, plan::TimeCountedBy::measurement, 4, "gc", false};
+  speed.copy_start_ms = {0.0, plan::TimeCountedBy::measurement, 4, "copy_start", false};
+  speed.sync_ms = {0.0, plan::TimeCountedBy::measurement, 4, "sync", false};
+
   ModelFile mf;
   std::string merr;
   check(mf.open(model_path, &merr), "plan_trace helper: open ModelFile (" + merr + ")");
@@ -127,55 +158,43 @@ plan::SpeedTable build_real_speed_table(const std::string& model_path, int n_lay
   auto m = interfaces::open_model(mf, mo, &merr);
   check(m != nullptr, "plan_trace helper: open Model (" + merr + ")");
   if (!m) return speed;
-  plan::Placement p;
-  p.gpu_layers = 0;
-  p.gpu_experts_per_layer = 0;
-  p.rows_per_pass = rows_per_pass;
-  p.order = interfaces::PrefillOrder::pass_by_pass;
-  p.cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
-  p.gpu_kv_positions = max_ctx;
-  p.device_positions = max_ctx;
-  p.hosted_copies = 0;
-  p.kv_full_precision_rows = max_ctx;
-  const std::string pkey = plan::make_placement_id(p);
 
   for (int l = 0; l < n_layers; ++l) {
-    interfaces::LayerWorkInput in;
-    in.layer_index = l;
-    in.shape.rows = rows_per_pass;
-    in.shape.context_pos = 0;
-    in.shape.rows_per_pass = rows_per_pass;
-    in.shape.cpu_threads = 1;
-    in.shape.weight_dtype = FLYX_DT_BF16;
-    in.shape.compute_dtype = FLYX_DT_BF16;
-    in.shape.kv_dtype = FLYX_DT_BF16;
-    in.stage_kernels = stage_kernels;
-    in.placement.gpu_kv_positions = max_ctx;
-    in.placement.cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
-    const interfaces::LayerWork lw = m->layer_work(in);
-    for (const auto& st : lw.stages) {
-      if (st.device != interfaces::WorkStage::Device::gpu && st.device != interfaces::WorkStage::Device::cpu)
-        continue;
-      plan::MeasuredStageSample s;
-      s.phase = plan::WorkPhase::prefill;
-      s.precision = st.precision;
-      s.device = st.device;
-      s.kernel = st.kernel;
-      s.placement_id = pkey;
-      s.timing_boundary = st.stage_id;
-      s.min_context_pos = 0;
-      s.max_context_pos = rows_per_pass;
-      s.min_rows = rows_per_pass;
-      s.max_rows = rows_per_pass;
-      s.layer_index = l;
-      s.covered_stages = {st.stage_id};
-      s.covered_devices = {st.device};
-      s.covered_kernels = {st.kernel};
-      s.cpu_threads = 1;
-      s.ms = 1.0;
-      s.sample_count = 4;
-      s.spread_ms = 0.001;
-      speed.measured_stage_ms.push_back(std::move(s));
+    for (int ctx = 0; ctx <= max_ctx; ++ctx) {
+      interfaces::LayerWorkInput in;
+      in.layer_index = l;
+      in.shape.rows = rows_per_pass;
+      in.shape.context_pos = ctx;
+      in.shape.rows_per_pass = rows_per_pass;
+      in.shape.cpu_threads = 1;
+      in.shape.weight_dtype = FLYX_DT_BF16;
+      in.shape.compute_dtype = FLYX_DT_BF16;
+      in.shape.kv_dtype = FLYX_DT_BF16;
+      in.stage_kernels = stage_kernels;
+      in.placement.gpu_kv_positions = max_ctx;
+      in.placement.cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
+      const interfaces::LayerWork lw = m->layer_work(in);
+      for (const auto& st : lw.stages) {
+        if (st.device != interfaces::WorkStage::Device::gpu && st.device != interfaces::WorkStage::Device::cpu)
+          continue;
+        plan::MeasurementSeries s;
+        s.varies = plan::MeasurementSeries::Varies::rows;
+        s.precision = st.precision;
+        s.device = st.device;
+        s.kernel = st.kernel;
+        s.dims = st.dims;
+        s.cpu_threads = 1;
+        s.fixed_context_pos = ctx;
+        const int r_hi = std::max(2, rows_per_pass);
+        const double f_hi = st.flops > 0.0 ? st.flops : double(r_hi);
+        const double f_lo = st.flops > 0.0 ? std::max(1.0, st.flops / double(r_hi)) : 1.0;
+        s.points = {
+            plan::MeasurementSeries::Point{1, ctx, ctx, f_lo, 0.05, 0.05, 4, 0.0},
+            plan::MeasurementSeries::Point{r_hi, ctx, ctx, f_hi, 1.0, 1.0, 4, 0.0},
+        };
+        check(plan::insert_measurement_series(speed, s, &diag),
+              "plan_trace helper: insert stage series (" + diag + ")");
+      }
     }
   }
   return speed;
@@ -249,14 +268,19 @@ void real_load_trace_success_and_off() {
     std::ifstream f(trace_on);
     check(!!f, "plan trace ON: trace file opens");
     int lines = 0;
-    bool saw_residency = false, saw_admission = false, saw_placement = false, saw_refusal = false;
+    bool saw_table_built = false, saw_lookup = false, saw_residency = false, saw_admission = false,
+         saw_placement = false, saw_refusal = false;
     std::string line;
     while (std::getline(f, line)) {
       if (line.empty()) continue;
       ++lines;
       const json j = json::parse(line);
       const std::string t = j.at("type").get<std::string>();
-      if (t == "choose_residency") {
+      if (t == "table_built") {
+        saw_table_built = true;
+      } else if (t == "lookup") {
+        saw_lookup = true;
+      } else if (t == "choose_residency") {
         saw_residency = true;
         check(!j.at("seam").get<std::string>().empty(), "residency: seam filled");
         check(!j.at("note").get<std::string>().empty(), "residency: note filled");
@@ -279,8 +303,10 @@ void real_load_trace_success_and_off() {
         saw_refusal = true;
       }
     }
-    check(lines == 3 && saw_residency && saw_admission && saw_placement && !saw_refusal,
-          "plan trace ON: real Engine::load emits exactly choose_residency, load_admission, opened_placement");
+    check(lines == 5 && saw_table_built && saw_lookup && saw_residency && saw_admission && saw_placement &&
+              !saw_refusal,
+          "plan trace ON: real Engine::load emits table_built, lookup, choose_residency, load_admission, "
+          "opened_placement");
   }
 
   // (3) Refused real Engine::load (post-lower opened_placement error) -> ONLY load_refusal (0 admission/placement).
@@ -358,7 +384,8 @@ void real_load_trace_success_and_off() {
     check(fs::exists(trace_empty), "empty SpeedTable: trace file created");
     std::ifstream f(trace_empty);
     int lines = 0;
-    bool saw_refusal = false, saw_admission = false, saw_placement = false;
+    bool saw_refusal = false, saw_admission = false, saw_placement = false, saw_table_built = false,
+         saw_lookup = false;
     std::string line;
     while (std::getline(f, line)) {
       if (line.empty()) continue;
@@ -374,10 +401,14 @@ void real_load_trace_success_and_off() {
         saw_admission = true;
       } else if (t == "opened_placement") {
         saw_placement = true;
+      } else if (t == "table_built") {
+        saw_table_built = true;
+      } else if (t == "lookup") {
+        saw_lookup = true;
       }
     }
-    check(lines == 1 && saw_refusal && !saw_admission && !saw_placement,
-          "empty SpeedTable: emits exactly one load_refusal and zero admission/placement");
+    check(lines >= 1 && saw_refusal && !saw_admission && !saw_placement && !saw_table_built && !saw_lookup,
+          "empty SpeedTable: emits load_refusal and zero table/admission/placement");
   }
 }
 

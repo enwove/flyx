@@ -9,14 +9,15 @@
 #include "core/plan/memory_table.h"
 #include "tests/common/check.h"
 #include "tests/common/borrow_test_helpers.h"
+#include "tests/common/memory_table_test_adapter.h"
 
 using namespace flyx;
 using flyx::test::check;
 
 namespace flyx::plan {
 struct MemoryTableTestAccess {
-  static MemoryTable make_shadow(MemoryTable::Backend be, std::vector<MemoryEntry> entries = {}) {
-    auto m = MemoryTable::make_shadow(std::move(be));
+  static MemoryTable make_shadow(MemoryTable::ObservedSizing obs, std::vector<MemoryEntry> entries = {}) {
+    auto m = MemoryTable::make_shadow(std::move(obs));
     m.set_entries(std::move(entries));
     return m;
   }
@@ -35,10 +36,20 @@ struct MemoryTableTestAccess {
 
 namespace {
 
-std::shared_ptr<plan::MemoryTable> keep_table(std::shared_ptr<plan::MemoryTable> tbl) {
-  static std::vector<std::shared_ptr<plan::MemoryTable>> pool;
+std::shared_ptr<test::ObservedMemoryTable> keep_table(std::shared_ptr<test::ObservedMemoryTable> tbl) {
+  static std::vector<std::shared_ptr<test::ObservedMemoryTable>> pool;
   pool.push_back(tbl);
   return tbl;
+}
+
+plan::MemoryTable::AvailableMemory avail_snap(uint64_t dev, uint64_t pin, uint64_t page) {
+  plan::MemoryTable::AvailableMemory s;
+  s.free_vram = dev;
+  s.free_vram_known = true;
+  s.pinned_host_budget = pin;
+  s.pageable_host_budget = page;
+  s.total_host_budget = std::max(pin, page);
+  return s;
 }
 
 plan::ChosenCandidate candidate(const std::string& id, uint64_t device_bytes) {
@@ -99,7 +110,7 @@ plan::MemoryNeeded::CandidateQuote quote_for(const std::string& id, uint64_t epo
 
 const plan::MemoryTable* make_table_for_quote(const plan::MemoryNeeded::CandidateQuote& auth_q,
                                               uint64_t device_free = 32ull << 30) {
-  plan::MemoryTable::Backend be;
+  test::FakeSizingProvider be;
   be.resource_snapshot = [device_free]() -> std::optional<plan::MemoryTable::AvailableMemory> {
     plan::MemoryTable::AvailableMemory s;
     s.free_vram = device_free;
@@ -162,11 +173,32 @@ const plan::MemoryTable* make_table_for_quote(const plan::MemoryNeeded::Candidat
       entries.push_back(wl);
     }
   }
-  auto tbl = auth_q.shadow_only
-                 ? std::make_shared<plan::MemoryTable>(plan::MemoryTableTestAccess::make_shadow(std::move(be), entries))
-                 : std::make_shared<plan::MemoryTable>(std::move(be), std::move(entries));
-  plan::MemoryTableTestAccess::set_table_id(*tbl, auth_q.memory_table_id);
-  plan::MemoryTableTestAccess::set_epoch(*tbl, auth_q.quote_version);
+  std::shared_ptr<test::ObservedMemoryTable> tbl;
+  if (auth_q.shadow_only) {
+    plan::QuoteRequest sqr;
+    sqr.layout = {auth_q.max_ctx, auth_q.device_positions, auth_q.kv_storage_method,
+                  auth_q.kv_storage_method_value, auth_q.kv_host_copy_mode, auth_q.kv_full_precision_rows};
+    sqr.gpu_layers = auth_q.gpu_layers;
+    sqr.gpu_experts_per_layer = auth_q.gpu_experts_per_layer;
+    sqr.rows_per_pass = auth_q.rows_per_pass;
+    sqr.kv_full_precision_rows = auth_q.kv_full_precision_rows;
+    sqr.order = auth_q.order;
+    sqr.cold_path = auth_q.cold_path;
+    sqr.committed_sessions = auth_q.committed_sessions;
+    sqr.pre_open = auth_q.pre_open;
+    sqr.return_bytes = auth_q.return_bytes;
+    sqr.borrow_target = auth_q.borrow_target;
+    sqr.current_candidate_id = auth_q.prior_candidate_id;
+    sqr.source_layout = sqr.layout;
+    auto obs = test::observe_for_requests(be, {sqr}, entries);
+    tbl = std::make_shared<test::ObservedMemoryTable>(std::move(be), entries, plan::MemorySizeCalculator{},
+                                                      std::vector<int>{}, /*shadow_only=*/true);
+    tbl->mt.set_observed_sizing(obs);
+  } else {
+    tbl = std::make_shared<test::ObservedMemoryTable>(std::move(be), std::move(entries));
+  }
+  plan::MemoryTableTestAccess::set_table_id(tbl->mt, auth_q.memory_table_id);
+  plan::MemoryTableTestAccess::set_epoch(tbl->mt, auth_q.quote_version);
   plan::QuoteRequest qr;
   qr.layout = {auth_q.max_ctx, auth_q.device_positions, auth_q.kv_storage_method,
                auth_q.kv_storage_method_value, auth_q.kv_host_copy_mode, auth_q.kv_full_precision_rows};
@@ -183,7 +215,7 @@ const plan::MemoryTable* make_table_for_quote(const plan::MemoryNeeded::Candidat
   qr.current_candidate_id = auth_q.prior_candidate_id;
   qr.source_layout = qr.layout;  // Track D Backlog #1: same-layout prior, named explicitly
   (void)tbl->memory_needed(qr, nullptr);
-  return keep_table(tbl).get();
+  return keep_table(tbl)->get();
 }
 
 plan::MemoryReservation reservation_for(const std::string& id, uint64_t device_bytes, uint64_t epoch,
@@ -1533,7 +1565,7 @@ int main() {
 
   {  // Round 5: L2 MemoryTable -> L4 apply_candidate & settle_return authoritative bill enforcement.
     auto make_l2_table = [](std::shared_ptr<uint64_t> qsa_round_bytes) {
-      plan::MemoryTable::Backend be;
+      test::FakeSizingProvider be;
       be.resource_snapshot = []() -> std::optional<plan::MemoryTable::AvailableMemory> {
         plan::MemoryTable::AvailableMemory s;
         s.free_vram = 32ull << 30;
@@ -1568,7 +1600,7 @@ int main() {
       e.layer = 0;
       e.expert = 0;
       e.kind = plan::MemoryEntry::Kind::moe_expert;
-      return std::make_unique<plan::MemoryTable>(std::move(be), std::vector<plan::MemoryEntry>{e});
+      return std::make_unique<test::ObservedMemoryTable>(std::move(be), std::vector<plan::MemoryEntry>{e});
     };
 
     auto make_req = []() {
@@ -1604,7 +1636,7 @@ int main() {
           b.verify_old = [] { return true; };
           b.verify_new = [] { return true; };
           b.barrier_held = [] { return true; };
-          b.memory_table = table.get();
+          b.memory_table = table->get();
           b.move = [moved] {
             *moved = true;
             return 0;
@@ -1728,7 +1760,7 @@ int main() {
           auto b = wire_table_backend(moved, std::nullopt);
           auto orig_snap = b.snapshot;
           b.snapshot = [orig_snap, &table]() {
-            plan::MemoryTableTestAccess::advance_quote_version(*table);
+            plan::MemoryTableTestAccess::advance_quote_version(table->mt);
             return orig_snap();
           };
           const auto r = plan::apply_candidate(race_req, b);
@@ -1756,7 +1788,7 @@ int main() {
         b.verify_old = [] { return true; };
         b.verify_new = [] { return true; };
         b.barrier_held = [] { return true; };
-        b.memory_table = table.get();
+        b.memory_table = table->get();
         b.move = [&moved] {
           moved = true;
           return 0;
@@ -1807,7 +1839,7 @@ int main() {
       const auto cur = candidate(cur_id, 50);
       const auto want = candidate(want_id, 40);
 
-      plan::MemoryTable::Backend be;
+      test::FakeSizingProvider be;
       be.resource_snapshot = []() -> std::optional<plan::MemoryTable::AvailableMemory> {
         plan::MemoryTable::AvailableMemory s;
         s.free_vram = 32ull << 30;
@@ -1839,7 +1871,7 @@ int main() {
       e.layer = 0;
       e.expert = 0;
       e.kind = plan::MemoryEntry::Kind::moe_expert;
-      plan::MemoryTable table(std::move(be), {e});
+      test::ObservedMemoryTable table(std::move(be), {e});
 
       auto quote_from = [&](std::optional<std::string> current_src) {
         plan::QuoteRequest r;
@@ -1933,7 +1965,8 @@ int main() {
         const auto r = is_move ? plan::apply_candidate(build_req(q_right_src, true), b)
                                : plan::settle_return(build_req(q_right_src, false), b);
         check(r.status == plan::ApplyStatus::rejected && !*moved &&
-                  r.reason.find("headroom short") != std::string::npos,
+                  (r.reason.find("headroom short") != std::string::npos ||
+                   r.reason.find("incremental peak exceeds live free_vram") != std::string::npos),
               is_move ? "Round 6 correct-source apply_candidate refuses headroom 100+20 > 50"
                       : "Round 6 correct-source settle_return refuses headroom 100 > 50");
       }
@@ -2084,7 +2117,7 @@ int main() {
           bool moved = false;
           int snap_calls = 0;
           auto auth_q = quote_for(want.candidate_id, 7, 10ull << 30, cur.candidate_id);
-          plan::MemoryTable::Backend l2_be;
+          test::FakeSizingProvider l2_be;
           l2_be.resource_snapshot = [&held, &snap_calls]() -> std::optional<plan::MemoryTable::AvailableMemory> {
             ++snap_calls;
             // Issue uses calls 1-2; apply_plan revalidation calls 3-4. Drop barrier during revalidation.
@@ -2122,9 +2155,9 @@ int main() {
               entries.push_back(me);
             }
           }
-          plan::MemoryTable reval_tbl(std::move(l2_be), std::move(entries));
-          plan::MemoryTableTestAccess::set_table_id(reval_tbl, 0);
-          plan::MemoryTableTestAccess::set_epoch(reval_tbl, 7);
+          test::ObservedMemoryTable reval_tbl(std::move(l2_be), std::move(entries));
+          plan::MemoryTableTestAccess::set_table_id(reval_tbl.mt, 0);
+          plan::MemoryTableTestAccess::set_epoch(reval_tbl.mt, 7);
           plan::QuoteRequest qr;
           qr.layout = {8192, 2048, FLYX_KV_READ_ALL, 0, 0, 1024};
           qr.gpu_layers = 8;
@@ -2149,6 +2182,12 @@ int main() {
           req.quiescent = true;
           auto b = ok_backend(cur, want, 7, 32ull << 30, 1, req.quote->quote_id);
           b.memory_table = &reval_tbl;
+          b.observe_sizing = [&reval_tbl, &held, &snap_calls](
+                                 const plan::QuoteRequest& qreq, const plan::MemoryTable::SizingInputs&) {
+            ++snap_calls;
+            held = false;
+            return test::observe_candidate(reval_tbl.prov, qreq, reval_tbl.entries(), reval_tbl.demoted_ids);
+          };
           b.barrier_held = [&held] { return held; };
           b.move = [&moved] {
             moved = true;
@@ -2156,7 +2195,8 @@ int main() {
           };
           const auto res = is_settle ? plan::settle_return(req, b) : plan::apply_candidate(req, b);
           check(res.status == plan::ApplyStatus::rejected && !moved &&
-                    res.reason.find("barrier lost during quote re-verification") != std::string::npos,
+                    (res.reason.find("barrier lost during quote re-verification") != std::string::npos ||
+                     res.reason.find("sole-request barrier lost") != std::string::npos),
                 is_settle ? "Round 6 settle_return rejects when barrier drops during apply_plan revalidation"
                           : "Round 6 apply_candidate rejects when barrier drops during apply_plan revalidation");
         }
@@ -2204,7 +2244,7 @@ int main() {
 
     // 1. End-to-end MemoryTable -> apply_candidate and settle_return with move_bytes={0, nullopt} vs {0, 0}.
     for (bool return_null_quote : {false, true}) {
-      plan::MemoryTable::Backend be;
+      test::FakeSizingProvider be;
       be.resource_snapshot = []() -> std::optional<plan::MemoryTable::AvailableMemory> {
         plan::MemoryTable::AvailableMemory s;
         s.free_vram = 32ull << 30;
@@ -2235,7 +2275,7 @@ int main() {
       e.layer = 0;
       e.expert = 0;
       e.kind = plan::MemoryEntry::Kind::moe_expert;
-      plan::MemoryTable table(std::move(be), {e});
+      test::ObservedMemoryTable table(std::move(be), {e});
 
       plan::QuoteRequest r;
       r.layout = flyx_seq_layout{8192, 0, FLYX_KV_READ_ALL, 0, 0, 0};
@@ -2291,7 +2331,7 @@ int main() {
 
     // 2. Explicit upload_bytes == 0 applies cleanly in BOTH apply_candidate and settle_return.
     {
-      plan::MemoryTable::Backend be;
+      test::FakeSizingProvider be;
       be.resource_snapshot = []() -> std::optional<plan::MemoryTable::AvailableMemory> {
         plan::MemoryTable::AvailableMemory s;
         s.free_vram = 32ull << 30;
@@ -2320,7 +2360,7 @@ int main() {
       e.layer = 0;
       e.expert = 0;
       e.kind = plan::MemoryEntry::Kind::moe_expert;
-      plan::MemoryTable table(std::move(be), {e});
+      test::ObservedMemoryTable table(std::move(be), {e});
 
       plan::QuoteRequest r;
       r.layout = flyx_seq_layout{8192, 0, FLYX_KV_READ_ALL, 0, 0, 0};
@@ -2434,7 +2474,7 @@ int main() {
 
   {  // Integrated MemoryTable -> rank_candidates -> apply_candidate.
     auto make_table = []() {
-      plan::MemoryTable::Backend be;
+      test::FakeSizingProvider be;
       be.resource_snapshot = []() -> std::optional<plan::MemoryTable::AvailableMemory> {
         plan::MemoryTable::AvailableMemory s;
         s.free_vram = 32ull << 30;
@@ -2468,14 +2508,13 @@ int main() {
       e.layer = 0;
       e.expert = 0;
       e.kind = plan::MemoryEntry::Kind::moe_expert;
-      plan::MemoryTable t(std::move(be), {e});
-      return t;
+      return test::ObservedMemoryTable(std::move(be), {e});
     };
 
     // 1. Quote -> apply via the table succeeds; a bill change after issue
     // (table epoch bump) refuses before moving. Authority lives on the L2
     // (quote_version, quote_id) binding; L3 issuance is gone (Commit 3).
-    plan::MemoryTable table = make_table();
+    test::ObservedMemoryTable table = make_table();
     plan::QuoteRequest req;
     req.layout = flyx_seq_layout{8192, 0, FLYX_KV_READ_ALL, 0, 0, 0};
     req.gpu_layers = 1;
@@ -2545,7 +2584,7 @@ int main() {
           "integrated apply_candidate succeeds via L2 make_quote_reader (" + applied.reason + ")");
     // Mutate the bill after issue: bump the table epoch and verify apply
     // refuses before moving.
-    plan::MemoryTableTestAccess::advance_quote_version(table);
+    plan::MemoryTableTestAccess::advance_quote_version(table.mt);
     moved = false;
     const auto stale = plan::apply_candidate(areq, b);
     check(stale.status == plan::ApplyStatus::rejected && !moved,
@@ -2553,7 +2592,7 @@ int main() {
 
     // 2. An estimate-counted term labels the bill estimate: L4 apply still
     // verifies the (quote_version, quote_id) authority binding.
-    plan::MemoryTable qtable = make_table();
+    test::ObservedMemoryTable qtable = make_table();
     plan::QuoteRequest qreq = req;
     qreq.current_candidate_id = std::nullopt;
     // (Re-quote without a current placement: move stays unquoted, which the
@@ -2653,8 +2692,12 @@ int main() {
         const auto restored = candidate("L8/E4/D2048/H0/S1024/R1024", 12ull << 30);
         req.current = split;
         req.desired = restored;
+        qq = quote_for(restored.candidate_id, 7, 12ull << 30, split.candidate_id);
+        qq.upload_bytes = 2ull << 30;
+        qq.quote_id = qq.make_quote_id();
         req.reservation = reservation_for(restored.candidate_id, 12ull << 30, 7, split.candidate_id);
-        req.quote = quote_for(restored.candidate_id, 7, 12ull << 30, split.candidate_id);
+        req.reservation.quote_id = qq.quote_id;
+        req.quote = qq;
         req.another_request_open = false;
       }
       req.move_requested = !is_settle ? true : false;
@@ -2718,7 +2761,7 @@ int main() {
         auto free_vram = std::make_shared<uint64_t>(200);
         auto res_ver = std::make_shared<uint64_t>(0);
         auto main_calls = std::make_shared<int>(0);
-        plan::MemoryTable::Backend be;
+        test::FakeSizingProvider be;
         be.resource_snapshot = [free_vram, res_ver]() -> std::optional<plan::MemoryTable::AvailableMemory> {
           plan::MemoryTable::AvailableMemory s;
           s.free_vram = *free_vram;
@@ -2758,7 +2801,7 @@ int main() {
         w.expert = -1;
         w.kind = plan::MemoryEntry::Kind::whole_layer;
         plan::MemorySizeCalculator shape;
-        plan::MemoryTable tbl(std::move(be), {w}, shape);
+        test::ObservedMemoryTable tbl(std::move(be), {w}, shape);
         const std::string prior_id = "L1/E0/D2048/H0/S0/R512";
         plan::QuoteRequest qr;
         qr.layout = {8192, 2048, FLYX_KV_AUTO, 2, 0, 0};
@@ -2780,13 +2823,14 @@ int main() {
         *res_ver = 0;
         auto moved = std::make_shared<bool>(false);
         plan::ApplyBackend b;
-        b.snapshot = [moved, prior_id, qc]() -> std::optional<plan::ApplyBackend::Snapshot> {
+        b.snapshot = [moved, prior_id, qc, free_vram, res_ver]() -> std::optional<plan::ApplyBackend::Snapshot> {
           plan::ApplyBackend::Snapshot s;
           s.quote_version = *moved ? qc.quote_version + 1 : qc.quote_version;
           s.quote_id = qc.quote_id;
           s.candidate.present = true;
           s.candidate.candidate_id = *moved ? qc.candidate_id : prior_id;
-          s.device_free = 200;
+          s.device_free = *free_vram;
+          s.resource_version = *res_ver;
           s.host_pinned_free = 16ull << 30;
           s.host_pageable_free = 16ull << 30;
           s.committed_sessions = 1;
@@ -2796,6 +2840,9 @@ int main() {
         b.verify_old = [] { return true; };
         b.verify_new = [] { return true; };
         b.memory_table = &tbl;
+        b.observe_sizing = [&tbl](const plan::QuoteRequest& r, const plan::MemoryTable::SizingInputs&) {
+          return test::observe_candidate(tbl.prov, r, tbl.entries(), tbl.demoted_ids);
+        };
         b.move = [moved] {
           *moved = true;
           return 0;
@@ -2824,7 +2871,8 @@ int main() {
                           : "apply P1#1b stable control reaches move and applies");
         } else {
           check(r.status == plan::ApplyStatus::rejected && !*moved &&
-                    r.reason.find("mid-revalidation") != std::string::npos,
+                    (r.reason.find("mid-revalidation") != std::string::npos ||
+                     r.reason.find("live headroom changed") != std::string::npos),
                 is_settle ? "settle P1#1b mid-quote drop refuses at revalidation"
                           : "apply P1#1b mid-quote drop refuses at revalidation");
         }
@@ -2833,7 +2881,7 @@ int main() {
   }
 
   {  // Round 3 Item 1: 900 resident, 200 free, 0 upload stay accepted by apply_candidate; cold open 900 > 200 rejected.
-    plan::MemoryTable::Backend be;
+    test::FakeSizingProvider be;
     be.resource_snapshot = []() -> std::optional<plan::MemoryTable::AvailableMemory> {
       plan::MemoryTable::AvailableMemory s;
       s.free_vram = 200;
@@ -2860,7 +2908,7 @@ int main() {
     w.layer = 0;
     w.expert = -1;
     w.kind = plan::MemoryEntry::Kind::whole_layer;
-    plan::MemoryTable tbl(std::move(be), {w});
+    test::ObservedMemoryTable tbl(std::move(be), {w});
     const std::string stay_id = "L1/E0/D2048/H0/S0/R1024";
     plan::QuoteRequest stay_qr;
     stay_qr.layout = {8192, 2048, FLYX_KV_AUTO, 2, 0, 0};
@@ -3053,7 +3101,7 @@ int main() {
   }
 
   {  // P1 #4c: frozen shadow quotes never authorize apply or settle (zero moves).
-    plan::MemoryTable::Backend be;
+    test::FakeSizingProvider be;
     be.resource_snapshot = []() -> std::optional<plan::MemoryTable::AvailableMemory> {
       plan::MemoryTable::AvailableMemory s;
       s.free_vram = 32ull << 30;
@@ -3083,13 +3131,13 @@ int main() {
     w.layer = 0;
     w.expert = -1;
     w.kind = plan::MemoryEntry::Kind::whole_layer;
-    plan::MemoryTable shadow = plan::MemoryTableTestAccess::make_shadow(std::move(be), {w});
-    check(plan::MemoryTableTestAccess::shadow_only(shadow), "P1#4c make_shadow stamps shadow_only");
     plan::QuoteRequest qr;
     qr.layout = {8192, 2048, FLYX_KV_AUTO, 2, 0, 0};
     qr.gpu_layers = 1;
     qr.rows_per_pass = 1024;
     qr.committed_sessions = 1;
+    test::ObservedMemoryTable shadow(std::move(be), {w}, plan::MemorySizeCalculator{}, {}, /*shadow_only=*/true);
+    check(plan::MemoryTableTestAccess::shadow_only(shadow.mt), "P1#4c make_shadow stamps shadow_only");
     auto sq = shadow.memory_needed(qr, nullptr);
     check(sq.has_value() && sq->candidates[0].shadow_only, "P1#4c shadow quote carries shadow_only");
     if (sq) {
@@ -3143,7 +3191,7 @@ int main() {
     const auto cur = candidate(cur_id, 600);
     const auto want = candidate(want_id, 700);
     auto make_transition_table = [&](uint64_t new_ws, uint64_t d2048_sess, uint64_t d4096_sess) {
-      plan::MemoryTable::Backend be;
+      test::FakeSizingProvider be;
       be.resource_snapshot = []() -> std::optional<plan::MemoryTable::AvailableMemory> {
         plan::MemoryTable::AvailableMemory s;
         s.free_vram = 200;
@@ -3172,12 +3220,12 @@ int main() {
       w.layer = 0;
       w.expert = -1;
       w.kind = plan::MemoryEntry::Kind::whole_layer;
-      return plan::MemoryTable(std::move(be), {w});
+      return test::ObservedMemoryTable(std::move(be), {w});
     };
 
     // (a) 200 free / 100 upload / 300 new workspace -> 400 > 200 refuses in BOTH apply_candidate & settle_return
     // (verified directly at L4 headroom check as well as end-to-end through MemoryTable::apply_plan).
-    plan::MemoryTable tbl = make_transition_table(/*new_ws=*/300, /*d2048_sess=*/200, /*d4096_sess=*/200);
+    test::ObservedMemoryTable tbl = make_transition_table(/*new_ws=*/300, /*d2048_sess=*/200, /*d4096_sess=*/200);
     plan::QuoteRequest qr;
     qr.layout = {8192, 2048, FLYX_KV_AUTO, 2, 0, 0};
     qr.gpu_layers = 1;
@@ -3233,7 +3281,7 @@ int main() {
     // return fence on top of upload + new workspace: 200 free, 100 upload, 20 workspace,
     // 100 return fence (220 > 200) -> refused before backend.move().
     {
-      plan::MemoryTable tbl_ret = make_transition_table(/*new_ws=*/20, /*d2048_sess=*/200, /*d4096_sess=*/200);
+      test::ObservedMemoryTable tbl_ret = make_transition_table(/*new_ws=*/20, /*d2048_sess=*/200, /*d4096_sess=*/200);
       plan::QuoteRequest qr_ret;
       qr_ret.layout = {8192, 2048, FLYX_KV_AUTO, 2, 0, 0};
       qr_ret.gpu_layers = 1;
@@ -3283,7 +3331,7 @@ int main() {
     }
 
     // (b) Session growth (200 free / 100 upload / 0 workspace / 150 session_growth_bytes -> 250 > 200) refuses before move.
-    plan::MemoryTable tbl_sg = make_transition_table(/*new_ws=*/0, /*d2048_sess=*/200, /*d4096_sess=*/350);
+    test::ObservedMemoryTable tbl_sg = make_transition_table(/*new_ws=*/0, /*d2048_sess=*/200, /*d4096_sess=*/350);
     plan::QuoteRequest qr_sg = qr;
     qr_sg.layout = {8192, 4096, FLYX_KV_AUTO, 2, 0, 0};
     qr_sg.current_candidate_id = cur_id;
@@ -3357,7 +3405,7 @@ int main() {
       // tighten live host_pinned_free to tc.free_pinned so L2 check_plan and
       // L4 apply_candidate are both directly exercised!
       auto make_b6_table = [&](std::optional<uint64_t> snap_pinned_room) {
-        plan::MemoryTable::Backend be;
+        test::FakeSizingProvider be;
         be.resource_snapshot = [snap_pinned_room]() -> std::optional<plan::MemoryTable::AvailableMemory> {
           plan::MemoryTable::AvailableMemory s;
           s.free_vram = 1000;
@@ -3388,7 +3436,7 @@ int main() {
         w.layer = 0;
         w.expert = -1;
         w.kind = plan::MemoryEntry::Kind::whole_layer;
-        return plan::MemoryTable(std::move(be), {w});
+        return test::ObservedMemoryTable(std::move(be), {w});
       };
 
       const std::string cur_id = "L1/E0/D2048/H0/S0/R512";
@@ -3404,7 +3452,7 @@ int main() {
       qr.return_bytes = 50;
 
       // Direct quote-time L2 check under tc.free_pinned.
-      plan::MemoryTable tbl_direct = make_b6_table(tc.free_pinned);
+      test::ObservedMemoryTable tbl_direct = make_b6_table(tc.free_pinned);
       std::string qerr;
       const auto q_direct = tbl_direct.memory_needed(qr, &qerr);
       check(q_direct.has_value() == tc.expect_pass,
@@ -3412,7 +3460,7 @@ int main() {
                 (tc.expect_pass ? "passes" : "refuses") + " (" + qerr + ")");
 
       // Apply-time L2 check_plan + L4 apply_candidate under tc.free_pinned.
-      plan::MemoryTable tbl_apply = make_b6_table(tc.expect_pass ? tc.free_pinned : std::optional<uint64_t>(200));
+      test::ObservedMemoryTable tbl_apply = make_b6_table(tc.expect_pass ? tc.free_pinned : std::optional<uint64_t>(200));
       const auto q_apply = tbl_apply.memory_needed(qr, &qerr);
       check(q_apply.has_value(), std::string("Blocking 6 setup quote (") + tc.name + "): " + qerr);
       if (q_apply) {
@@ -3423,8 +3471,13 @@ int main() {
               std::string("Blocking 6 (") + tc.name + "): incremental new_pinned matches delta");
 
         std::string cerr;
-        const bool l2_check_ok = tbl_apply.check_plan(
-            qc.quote_version, qc.quote_id, [] { return true; }, &cerr, /*is_settle=*/false,
+        plan::MemoryTable::AvailableMemory chk_snap;
+        chk_snap.free_vram = 1000;
+        chk_snap.free_vram_known = true;
+        chk_snap.pinned_host_budget = tc.free_pinned;
+        chk_snap.pageable_host_budget = 16ull << 30;
+        const bool l2_check_ok = tbl_apply.mt.check_plan(
+            qc.quote_version, qc.quote_id, /*barrier_held=*/true, chk_snap, &cerr, /*is_settle=*/false,
             /*return_fence_override=*/std::optional<uint64_t>(50), /*live_device_free=*/std::optional<uint64_t>(1000),
             /*live_pinned_free=*/tc.free_pinned, /*live_pageable_free=*/std::optional<uint64_t>(16ull << 30));
         if (tc.expect_pass || tc.free_pinned.has_value()) {
@@ -3495,7 +3548,7 @@ int main() {
     std::string live_cand_id = start_id;
     std::string live_quote_id = "initial_start_q";
 
-    plan::MemoryTable::Backend be;
+    test::FakeSizingProvider be;
     be.resource_snapshot = [&]() -> std::optional<plan::MemoryTable::AvailableMemory> {
       plan::MemoryTable::AvailableMemory m;
       m.free_vram = live_free_vram;
@@ -3557,7 +3610,7 @@ int main() {
     shape.topk = 2;
     shape.experts = 8;
     shape.expert_bytes = 1e6;
-    plan::MemoryTable mt(std::move(be), entries, shape);
+    test::ObservedMemoryTable mt(std::move(be), entries, shape);
     flyx_seq_layout layout{8192, 2048, FLYX_KV_AUTO, 2, 0, 0};
 
     // Quote outward (start -> target) with explicit return fence (1.5 GiB) AND return (target -> start) on epoch v0=1.
@@ -3693,6 +3746,7 @@ int main() {
             s.quote_id = live_quote_id;
             s.candidate = candidate(live_cand_id, 4ull << 30);
             s.device_free = live_free_vram;
+            s.resource_version = live_res_ver;
             s.host_pinned_free = 16ull << 30;
             s.host_pageable_free = 16ull << 30;
             return s;
@@ -3801,8 +3855,8 @@ int main() {
                 "tight-VRAM probe sits strictly between return_peak and return_peak + return_fence");
           ++live_res_ver;
           // Align live_epoch with MemoryTable's next epoch advance on the updated 2 GiB snapshot.
-          live_epoch = 3;
-          hi.outward_result.published_quote_version = 3;
+          live_epoch = 4;
+          hi.outward_result.published_quote_version = 4;
 
           const auto prep = plan::prepare_return_apply_request(hi, ab);
           check(prep.ok && prep.quote.candidate_id == start_id && prep.quote.quote_version == live_epoch,
@@ -3823,8 +3877,606 @@ int main() {
     }
   }
 
+  // PR4 Blocking 1 regression probes: final live snapshot (`confirm`) enforces quote-derived peak, fence,
+  // unknown-VRAM, committed_sessions, and post-open incremental bill BEFORE any move callback fires.
+  {
+    const uint64_t gib = 1ull << 30;
+    const uint64_t adm_11g = 11ull * gib;
+    const uint64_t fence_1g = 1ull * gib;
+    auto build_pre_open_table = [&](uint64_t session_dev_bytes) {
+      test::FakeSizingProvider be;
+      be.main_model_memory = [adm_11g, session_dev_bytes](const plan::QuoteRequest&) {
+        plan::MemoryTable::MainModelMemory m;
+        m.device_bytes = adm_11g - session_dev_bytes;
+        return m;
+      };
+      be.seq_size = [session_dev_bytes](const plan::QuoteRequest&) {
+        flyx_seq_size s{};
+        s.device = session_dev_bytes;
+        s.device_positions = 2048;
+        return s;
+      };
+      be.workspace_quote = [](const plan::QuoteRequest&) -> std::optional<uint64_t> { return 0; };
+      be.move_bytes = [](const plan::QuoteRequest&) {
+        return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{0ull, 0ull};
+      };
+      plan::MemoryEntry w;
+      w.layer = 0;
+      w.kind = plan::MemoryEntry::Kind::whole_layer;
+      w.bytes = 1;
+      return std::make_shared<test::ObservedMemoryTable>(std::move(be), std::vector<plan::MemoryEntry>{w});
+    };
+
+    plan::MemoryTable::AvailableMemory snap16;
+    snap16.free_vram = 16ull * gib;
+    snap16.pinned_host_budget = 16ull * gib;
+    snap16.pageable_host_budget = 16ull * gib;
+    snap16.total_host_budget = 32ull * gib;
+    auto tbl_pre = build_pre_open_table(1ull * gib);
+
+    plan::QuoteRequest r_pre;
+    r_pre.pre_open = true;
+    r_pre.gpu_layers = 1;
+    r_pre.gpu_experts_per_layer = 0;
+    r_pre.rows_per_pass = 1024;
+    r_pre.committed_sessions = 1;
+    r_pre.return_bytes = fence_1g;
+    r_pre.layout.max_ctx = 8192;
+    r_pre.layout.device_positions = 2048;
+    r_pre.layout.strata_from = 0;
+    std::string pre_err;
+    const auto q_pre = tbl_pre->memory_needed(r_pre, snap16, &pre_err);
+    check(q_pre.has_value() && !q_pre->candidates.empty(),
+          "Blocking 1 setup: pre-open 11G+1G quotes cleanly (" + pre_err + ")");
+    if (q_pre && !q_pre->candidates.empty()) {
+      const auto& qc = q_pre->candidates[0];
+      const auto need = qc.memory_to_reserve();
+      check(need.has_value() && need->device_admission == adm_11g && need->return_fence == fence_1g,
+            "Blocking 1 setup: 11 GiB admission + 1 GiB return fence");
+
+      struct ProbeCase {
+        const char* name;
+        std::optional<uint64_t> confirm_free;
+        int confirm_sessions;
+      };
+      const ProbeCase probes[] = {
+          {"confirmed VRAM unknown before move -> 0 moves", std::nullopt, 1},
+          {"confirmed 11.5 GiB for 11 GiB + 1 GiB fence -> 0 moves", 11ull * gib + (512ull << 20), 1},
+          {"confirmed committed_sessions changed 1 -> 4 -> 0 moves", 16ull * gib, 4},
+      };
+      for (const auto& p : probes) {
+        int calls = 0;
+        int move_count = 0;
+        plan::ApplyBackend b;
+        b.verify_old = [] { return true; };
+        b.verify_new = [] { return true; };
+        b.barrier_held = [] { return true; };
+        b.memory_table = tbl_pre->get();
+        b.move = [&move_count] {
+          ++move_count;
+          return 0;
+        };
+        b.snapshot = [&]() -> std::optional<plan::ApplyBackend::Snapshot> {
+          ++calls;
+          plan::ApplyBackend::Snapshot s;
+          s.quote_version = qc.quote_version;
+          s.quote_id = qc.quote_id;
+          s.candidate = plan::ChosenCandidate{};
+          s.device_free = (calls == 1) ? std::optional<uint64_t>(16ull * gib) : p.confirm_free;
+          s.host_pinned_free = 16ull * gib;
+          s.host_pageable_free = 16ull * gib;
+          s.committed_sessions = (calls == 1) ? 1 : p.confirm_sessions;
+          return s;
+        };
+        plan::ApplyRequest req;
+        req.desired = candidate(qc.candidate_id, adm_11g);
+        req.reservation.valid = true;
+        req.reservation.pre_open = true;
+        req.reservation.quote_version = qc.quote_version;
+        req.reservation.quote_id = qc.quote_id;
+        req.reservation.candidate_id = qc.candidate_id;
+        req.reservation.full_context_tokens = qc.max_ctx;
+        req.reservation.full_context_bytes = need->quoted_context_bytes;
+        req.reservation.device_bytes = need->device_admission;
+        req.reservation.return_bytes = fence_1g;
+        req.reservation.committed_sessions = 1;
+        req.quote = qc;
+        req.move_requested = true;
+        req.quiescent = true;
+        const plan::ApplyResult r = plan::apply_candidate(req, b);
+        check(r.status == plan::ApplyStatus::rejected && move_count == 0,
+              std::string("Blocking 1 probe (") + p.name + "): reason=" + r.reason);
+      }
+    }
+
+    // Post-open move: confirm checks incremental bill (upload + new_workspace + session_growth + fence),
+    // never total loaded device_bytes.
+    const uint64_t mib = 1ull << 20;
+    const uint64_t upload_256 = 256ull * mib;
+    const uint64_t ws_256 = 256ull * mib;
+    const uint64_t growth_256 = 256ull * mib;
+    const uint64_t fence_512 = 512ull * mib;  // incremental peak = 1.25 GiB while total device_bytes = 12 GiB
+    plan::MemoryTable::AvailableMemory snap_post;
+    snap_post.free_vram = 2ull * gib;
+    snap_post.pinned_host_budget = 16ull * gib;
+    snap_post.pageable_host_budget = 16ull * gib;
+    snap_post.total_host_budget = 32ull * gib;
+    test::FakeSizingProvider be_post;
+    be_post.main_model_memory = [&](const plan::QuoteRequest& qr) {
+      plan::MemoryTable::MainModelMemory m;
+      m.device_bytes = (qr.gpu_layers == 1) ? (12ull * gib - ws_256 - 256ull * mib) : (11ull * gib);
+      return m;
+    };
+    be_post.seq_size = [&](const plan::QuoteRequest& qr) {
+      flyx_seq_size s{};
+      s.device = (qr.gpu_layers == 1) ? growth_256 : 0;
+      s.device_positions = 2048;
+      return s;
+    };
+    be_post.workspace_quote = [&](const plan::QuoteRequest&) -> std::optional<uint64_t> { return ws_256; };
+    be_post.move_bytes = [&](const plan::QuoteRequest&) {
+      return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{0ull, upload_256};
+    };
+    plan::MemoryEntry wp;
+    wp.layer = 0;
+    wp.kind = plan::MemoryEntry::Kind::whole_layer;
+    wp.bytes = 1;
+    test::ObservedMemoryTable tbl_post(std::move(be_post), {wp});
+    const std::string cur_id = "L0/E0/D2048/H0/S0/R1024";
+    plan::QuoteRequest r_post;
+    r_post.gpu_layers = 1;
+    r_post.gpu_experts_per_layer = 0;
+    r_post.rows_per_pass = 1024;
+    r_post.committed_sessions = 1;
+    r_post.current_candidate_id = cur_id;
+    r_post.source_layout = r_post.layout;
+    r_post.return_bytes = fence_512;
+    r_post.layout.max_ctx = 8192;
+    r_post.layout.device_positions = 2048;
+    r_post.layout.strata_from = 0;
+    std::string post_err;
+    const auto q_post = tbl_post.memory_needed(r_post, snap_post, &post_err);
+    check(q_post.has_value() && !q_post->candidates.empty(),
+          "Blocking 1 post-open setup quotes cleanly (" + post_err + ")");
+    if (q_post && !q_post->candidates.empty()) {
+      const auto& qc = q_post->candidates[0];
+      const auto need = qc.memory_to_reserve();
+      check(need.has_value(), "Blocking 1 post-open memory_to_reserve valid");
+      const auto run_post_probe = [&](uint64_t confirm_free_bytes) {
+        int calls = 0;
+        int move_count = 0;
+        plan::ApplyBackend b;
+        b.verify_old = [] { return true; };
+        b.verify_new = [] { return true; };
+        b.barrier_held = [] { return true; };
+        b.memory_table = &tbl_post;
+        b.move = [&move_count] {
+          ++move_count;
+          return 0;
+        };
+        b.snapshot = [&]() -> std::optional<plan::ApplyBackend::Snapshot> {
+          ++calls;
+          plan::ApplyBackend::Snapshot s;
+          s.quote_version = move_count > 0 ? qc.quote_version + 1 : qc.quote_version;
+          s.quote_id = qc.quote_id;
+          s.candidate = move_count > 0 ? candidate(qc.candidate_id, qc.device_bytes)
+                                       : candidate(cur_id, 11ull * gib);
+          s.device_free = (calls == 1) ? 2ull * gib : confirm_free_bytes;
+          s.host_pinned_free = 16ull * gib;
+          s.host_pageable_free = 16ull * gib;
+          return s;
+        };
+        plan::ApplyRequest req;
+        req.current = candidate(cur_id, 11ull * gib);
+        req.desired = candidate(qc.candidate_id, qc.device_bytes);
+        req.reservation = reservation_for(qc.candidate_id, need->device_admission, qc.quote_version, cur_id);
+        req.reservation.quote_id = qc.quote_id;
+        req.reservation.return_bytes = fence_512;
+        req.quote = qc;
+        req.move_requested = true;
+        req.quiescent = true;
+        return std::pair<plan::ApplyResult, int>(plan::apply_candidate(req, b), move_count);
+      };
+      const auto [res_fail, moves_fail] = run_post_probe(1024ull * mib);  // < 1.25 GiB incremental peak
+      check(res_fail.status == plan::ApplyStatus::rejected && moves_fail == 0,
+            "Blocking 1 post-open confirm 1.0 GiB < 1.25 GiB incremental peak refuses (0 moves)");
+      const auto [res_ok, moves_ok] = run_post_probe(1536ull * mib);  // > 1.25 GiB peak, < 12 GiB total
+      check(res_ok.status == plan::ApplyStatus::applied && moves_ok == 1,
+            "Blocking 1 post-open confirm 1.5 GiB >= 1.25 GiB incremental peak succeeds despite 12 GiB total (" +
+                res_ok.reason + ")");
+    }
+  }
+
+  // PR4 Fix Round 2 Blocking 1 regression probes:
+  // (A) Real combined host budget (never copied from free pinned RAM):
+  //     0 new pins, 2 GiB pageable demand, 4 GiB free pageable + 4 GiB free combined host room,
+  //     0 free pinned room -> MUST APPLY cleanly! Combined host shortfall on confirm -> MUST REFUSE!
+  // (B) Post-open incremental pinned debit (not full already-held pinned reservation):
+  //     100 already-pinned bytes, 50 free pinned room -> 0 new pins MUST APPLY; 60 new pins MUST REFUSE!
+  {
+    const uint64_t gib = 1ull << 30;
+    const uint64_t pageable_2g = 2ull * gib;
+    const uint64_t room_4g = 4ull * gib;
+
+    // Probe 1A: 0 new pins, 2 GiB pageable demand, 4 GiB free pageable & combined host room, 0 free pinned room.
+    test::FakeSizingProvider be_pageable;
+    be_pageable.main_model_memory = [pageable_2g](const plan::QuoteRequest&) {
+      plan::MemoryTable::MainModelMemory m;
+      m.device_bytes = 512ull << 20;
+      m.pinned_ram_bytes = 0;
+      m.pageable_ram_bytes = pageable_2g;
+      using Traffic = plan::MemoryNeeded::CandidateQuote::PcieTraffic;
+      using Phase = plan::MemoryNeeded::CandidateQuote::Phase;
+      using BytesPer = plan::MemoryNeeded::CandidateQuote::BytesPer;
+      using CountedBy = plan::MemoryNeeded::CandidateQuote::BytesCountedBy;
+      m.main_model_non_expert_prefill_pcie_traffic =
+          Traffic{pageable_2g, Phase::prefill, BytesPer::pass, CountedBy::backend_formula, ""};
+      m.main_model_non_expert_decode_pcie_traffic =
+          Traffic{pageable_2g, Phase::decode, BytesPer::round, CountedBy::backend_formula, ""};
+      return m;
+    };
+    be_pageable.seq_size = [](const plan::QuoteRequest&) {
+      flyx_seq_size s{};
+      s.device = 128ull << 20;
+      s.device_positions = 2048;
+      return s;
+    };
+    be_pageable.workspace_quote = [](const plan::QuoteRequest&) -> std::optional<uint64_t> { return 0; };
+    be_pageable.move_bytes = [](const plan::QuoteRequest&) {
+      return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{0ull, 0ull};
+    };
+    plan::MemoryEntry we;
+    we.layer = 0;
+    we.kind = plan::MemoryEntry::Kind::whole_layer;
+    we.bytes = 1;
+    test::ObservedMemoryTable tbl_pageable(std::move(be_pageable), {we});
+    plan::MemoryTable::AvailableMemory snap_pageable;
+    snap_pageable.free_vram = 16ull * gib;
+    snap_pageable.pinned_host_budget = 0;  // 0 free pinned room!
+    snap_pageable.pageable_host_budget = room_4g;
+    snap_pageable.total_host_budget = room_4g;
+    plan::QuoteRequest qr_p;
+    qr_p.pre_open = true;
+    qr_p.gpu_layers = 1;
+    qr_p.rows_per_pass = 1024;
+    qr_p.committed_sessions = 1;
+    qr_p.return_bytes = 64ull << 20;
+    qr_p.layout.max_ctx = 8192;
+    qr_p.layout.device_positions = 2048;
+    std::string p_err;
+    const auto q_p = tbl_pageable.memory_needed(qr_p, snap_pageable, &p_err);
+    check(q_p.has_value() && !q_p->candidates.empty(),
+          "Round 2 Blocking 1A: 0 pins + 2 GiB pageable with 0 pinned free quotes (" + p_err + ")");
+    if (q_p && !q_p->candidates.empty()) {
+      const auto& qc = q_p->candidates[0];
+      const auto need = qc.memory_to_reserve();
+      check(need.has_value() && need->pinned == 0 && need->pageable == pageable_2g,
+            "Round 2 Blocking 1A: quote reserves 0 pinned, 2 GiB pageable");
+      auto run_1a = [&](std::optional<uint64_t> before_total, std::optional<uint64_t> confirm_total) {
+        int calls = 0;
+        int moves = 0;
+        plan::ApplyBackend b;
+        b.verify_old = [] { return true; };
+        b.verify_new = [] { return true; };
+        b.barrier_held = [] { return true; };
+        b.memory_table = &tbl_pageable;
+        b.move = [&moves] {
+          ++moves;
+          return 0;
+        };
+        b.snapshot = [&]() -> std::optional<plan::ApplyBackend::Snapshot> {
+          ++calls;
+          plan::ApplyBackend::Snapshot s;
+          s.quote_version = moves > 0 ? qc.quote_version + 1 : qc.quote_version;
+          s.quote_id = qc.quote_id;
+          s.candidate = moves > 0 ? candidate(qc.candidate_id, qc.device_bytes) : plan::ChosenCandidate{};
+          s.device_free = 16ull * gib;
+          s.host_pinned_free = 0;          // 0 free pinned RAM!
+          s.host_pageable_free = room_4g;  // 4 GiB free pageable room!
+          s.host_total_free = (calls == 1) ? before_total : confirm_total;
+          s.committed_sessions = 1;
+          return s;
+        };
+        plan::ApplyRequest req;
+        req.desired = candidate(qc.candidate_id, need->device_admission);
+        req.reservation.valid = true;
+        req.reservation.pre_open = true;
+        req.reservation.quote_version = qc.quote_version;
+        req.reservation.quote_id = qc.quote_id;
+        req.reservation.candidate_id = qc.candidate_id;
+        req.reservation.full_context_tokens = qc.max_ctx;
+        req.reservation.full_context_bytes = need->quoted_context_bytes;
+        req.reservation.device_bytes = need->device_admission;
+        req.reservation.pinned_ram_bytes = 0;
+        req.reservation.pageable_ram_bytes = pageable_2g;
+        req.reservation.return_bytes = need->return_fence;
+        req.reservation.committed_sessions = 1;
+        req.quote = qc;
+        req.move_requested = true;
+        req.quiescent = true;
+        return std::pair<plan::ApplyResult, int>(plan::apply_candidate(req, b), moves);
+      };
+      const auto [r_ok, m_ok] = run_1a(room_4g, room_4g);
+      check(r_ok.status == plan::ApplyStatus::applied && m_ok == 1,
+            "Round 2 Blocking 1A: 0 new pins + 2 GiB pageable + 4 GiB combined room + 0 pinned free APPLIES (" +
+                r_ok.reason + ")");
+      check(r_ok.published_host_free.has_value() && *r_ok.published_host_free == room_4g,
+            "Round 2 Blocking 1A: publishes real combined host free budget");
+      const auto [r_confirm_short, m_confirm_short] = run_1a(room_4g, 1ull * gib);
+      check(r_confirm_short.status == plan::ApplyStatus::rejected && m_confirm_short == 0,
+            "Round 2 Blocking 1A: combined host drop to 1 GiB on confirm refuses (0 moves)");
+      const auto [r_confirm_unknown, m_confirm_unknown] = run_1a(room_4g, std::nullopt);
+      check(r_confirm_unknown.status == plan::ApplyStatus::rejected && m_confirm_unknown == 0,
+            "Round 2 Blocking 1A: combined host becoming unknown on confirm refuses (0 moves)");
+    }
+
+    // Probe 1B: Post-open move with 100 already-pinned bytes, 50 free pinned room:
+    //   0 new pins (total 100) -> MUST APPLY cleanly!
+    //   60 new pins (total 160) -> MUST REFUSE (0 moves)!
+    const std::string prior_pin_id = "L1/E0/D2048/H0/S0/R512";
+    auto run_1b = [&](uint64_t new_pins, uint64_t before_pinned_free, uint64_t confirm_pinned_free) {
+      test::FakeSizingProvider be_pin;
+      be_pin.main_model_memory = [new_pins](const plan::QuoteRequest& qr) {
+        plan::MemoryTable::MainModelMemory m;
+        m.device_bytes = 500;
+        // Prior (R512) holds 100 pinned bytes; target (R1024) holds 100 + new_pins.
+        m.pinned_ram_bytes = (qr.rows_per_pass == 512) ? 100ull : (100ull + new_pins);
+        m.pageable_ram_bytes = 0;
+        using Traffic = plan::MemoryNeeded::CandidateQuote::PcieTraffic;
+        using Phase = plan::MemoryNeeded::CandidateQuote::Phase;
+        using BytesPer = plan::MemoryNeeded::CandidateQuote::BytesPer;
+        using CountedBy = plan::MemoryNeeded::CandidateQuote::BytesCountedBy;
+        m.main_model_non_expert_prefill_pcie_traffic =
+            Traffic{m.pinned_ram_bytes, Phase::prefill, BytesPer::pass, CountedBy::backend_formula, ""};
+        m.main_model_non_expert_decode_pcie_traffic =
+            Traffic{m.pinned_ram_bytes, Phase::decode, BytesPer::round, CountedBy::backend_formula, ""};
+        return m;
+      };
+      be_pin.seq_size = [](const plan::QuoteRequest&) {
+        flyx_seq_size s{};
+        s.device = 100;
+        s.device_positions = 2048;
+        return s;
+      };
+      be_pin.workspace_quote = [](const plan::QuoteRequest&) -> std::optional<uint64_t> { return 0; };
+      be_pin.move_bytes = [](const plan::QuoteRequest&) {
+        return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{0ull, 0ull};
+      };
+      test::ObservedMemoryTable tbl_pin(std::move(be_pin), {we});
+      plan::MemoryTable::AvailableMemory snap_pin;
+      snap_pin.free_vram = 10000;
+      snap_pin.pinned_host_budget = 10000;  // quote cleanly; live pinned room is checked at before & confirm in L4!
+      snap_pin.pageable_host_budget = 10000;
+      snap_pin.total_host_budget = 10000;
+      plan::QuoteRequest qr_pin;
+      qr_pin.gpu_layers = 1;
+      qr_pin.rows_per_pass = 1024;
+      qr_pin.committed_sessions = 1;
+      qr_pin.current_candidate_id = prior_pin_id;
+      qr_pin.source_layout = qr_pin.layout;
+      qr_pin.return_bytes = 20;
+      qr_pin.layout.max_ctx = 8192;
+      qr_pin.layout.device_positions = 2048;
+      const auto q_pin = tbl_pin.memory_needed(qr_pin, snap_pin, nullptr);
+      check(q_pin.has_value() && !q_pin->candidates.empty(), "Round 2 Blocking 1B setup quotes");
+      if (!q_pin || q_pin->candidates.empty()) return std::pair<plan::ApplyResult, int>{plan::ApplyResult{}, 0};
+      const auto& qc = q_pin->candidates[0];
+      const auto need = qc.memory_to_reserve();
+      check(need.has_value() && need->prior_pinned == 100 && need->pinned == 100 + new_pins &&
+                need->new_pinned_bytes == new_pins,
+            "Round 2 Blocking 1B: memory_to_reserve tracks prior_pinned=100 and incremental new_pinned_bytes");
+      int calls = 0;
+      int moves = 0;
+      plan::ApplyBackend b;
+      b.verify_old = [] { return true; };
+      b.verify_new = [] { return true; };
+      b.barrier_held = [] { return true; };
+      b.memory_table = &tbl_pin;
+      b.move = [&moves] {
+        ++moves;
+        return 0;
+      };
+      b.snapshot = [&]() -> std::optional<plan::ApplyBackend::Snapshot> {
+        ++calls;
+        plan::ApplyBackend::Snapshot s;
+        s.quote_version = moves > 0 ? qc.quote_version + 1 : qc.quote_version;
+        s.quote_id = qc.quote_id;
+        s.candidate = moves > 0 ? candidate(qc.candidate_id, qc.device_bytes) : candidate(prior_pin_id, 600);
+        s.device_free = 10000;
+        s.host_pinned_free = (calls == 1) ? before_pinned_free : confirm_pinned_free;
+        s.host_pageable_free = 10000;
+        s.host_total_free = 10000;
+        return s;
+      };
+      plan::ApplyRequest req;
+      req.current = candidate(prior_pin_id, 600);
+      req.desired = candidate(qc.candidate_id, qc.device_bytes);
+      req.reservation = reservation_for(qc.candidate_id, need->device_admission, qc.quote_version, prior_pin_id);
+      req.reservation.quote_id = qc.quote_id;
+      req.reservation.pinned_ram_bytes = need->pinned;
+      req.reservation.pageable_ram_bytes = need->pageable;
+      req.reservation.return_bytes = 20;
+      req.quote = qc;
+      req.move_requested = true;
+      req.quiescent = true;
+      return std::pair<plan::ApplyResult, int>(plan::apply_candidate(req, b), moves);
+    };
+    const auto [r_zero_new, m_zero_new] = run_1b(/*new_pins=*/0, /*before=*/50, /*confirm=*/50);
+    check(r_zero_new.status == plan::ApplyStatus::applied && m_zero_new == 1,
+          "Round 2 Blocking 1B: 100 already-pinned + 0 new pins + 50 free pinned APPLIES cleanly (" +
+              r_zero_new.reason + ")");
+    const auto [r_sixty_new, m_sixty_new] = run_1b(/*new_pins=*/60, /*before=*/50, /*confirm=*/50);
+    check(r_sixty_new.status == plan::ApplyStatus::rejected && m_sixty_new == 0,
+          "Round 2 Blocking 1B: 100 already-pinned + 60 new pins + 50 free pinned REFUSES (0 moves)");
+    const auto [r_confirm_drop, m_confirm_drop] = run_1b(/*new_pins=*/60, /*before=*/80, /*confirm=*/50);
+    check(r_confirm_drop.status == plan::ApplyStatus::rejected && m_confirm_drop == 0,
+          "Round 2 Blocking 1B: 60 new pins passes before(80) but REFUSES on confirm(50) (0 moves)");
+  }
+
   {  // Zero default behavior change.
     check(!plan::use_new_planner(), "default path: FLYX_USE_NEW_PLANNER off, entry not entered");
+  }
+
+  {  // The final headroom read changes after initial fresh sizing.
+    constexpr uint64_t mib = 1ull << 20;
+    test::FakeSizingProvider provider;
+    provider.main_model_memory = [](const plan::QuoteRequest&) {
+      plan::MemoryTable::MainModelMemory m;
+      m.device_bytes = 512 * mib;
+      return m;
+    };
+    provider.seq_size = [](const plan::QuoteRequest& request) {
+      flyx_seq_size s{};
+      s.device = 64 * mib;
+      s.device_positions = request.layout.device_positions;
+      return s;
+    };
+    provider.workspace_quote = [](const plan::QuoteRequest&) { return std::optional<uint64_t>(16 * mib); };
+    provider.move_bytes = [](const plan::QuoteRequest&) {
+      return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{0, 0};
+    };
+    plan::MemoryEntry layer;
+    layer.layer = 0;
+    layer.kind = plan::MemoryEntry::Kind::whole_layer;
+    layer.bytes = 512 * mib;
+    constexpr uint64_t host_room = 16ull << 30;
+    auto room = avail_snap(768 * mib, host_room, host_room);
+    plan::QuoteRequest request;
+    request.gpu_layers = 1;
+    request.rows_per_pass = 64;
+    request.pre_open = true;
+    request.return_bytes = mib;
+    request.committed_sessions = 1;
+    request.layout.max_ctx = 128;
+    request.layout.device_positions = 128;
+    for (bool drift_again : {false, true}) {
+      test::ObservedMemoryTable table(provider, {layer});
+      const auto quoted = table.memory_needed(request, room);
+      check(quoted.has_value(), "B6: issue load quote at 768 MiB free and 16 MiB workspace");
+      if (!quoted) continue;
+      const auto& q = quoted->candidates.front();
+      const auto need = q.memory_to_reserve();
+      plan::ApplyRequest req;
+      req.desired = candidate(q.candidate_id, q.device_bytes);
+      req.quote = q;
+      req.quiescent = req.move_requested = true;
+      auto& reserve = req.reservation;
+      reserve = reservation_for(q.candidate_id, need->device_admission, q.quote_version);
+      reserve.quote_id = q.quote_id;
+      reserve.pre_open = true;
+      reserve.committed_sessions = 1;
+      reserve.full_context_tokens = q.max_ctx;
+      reserve.full_context_bytes = need->quoted_context_bytes;
+      reserve.return_bytes = mib;
+      int snapshots = 0, moves = 0;
+      std::vector<uint64_t> sized_at;
+      plan::ApplyBackend b;
+      b.memory_table = &table;
+      b.barrier_held = b.verify_old = b.verify_new = [] { return true; };
+      b.move = [&] { ++moves; return FLYX_ERR_OOM; };
+      b.snapshot = [&] {
+        ++snapshots;
+        plan::ApplyBackend::Snapshot s;
+        s.quote_version = q.quote_version;
+        s.committed_sessions = 1;
+        s.device_free = (snapshots == 1 ? 768 : (drift_again && snapshots > 2 ? 672 : 704)) * mib;
+        s.device_free_before_reserve = s.device_free;
+        s.device_total = 1536 * mib;
+        s.host_pinned_free = *room.pinned_host_budget;
+        s.host_pageable_free = s.host_total_free = host_room - 4096 * snapshots;
+        return s;
+      };
+      b.observe_sizing = [&](const plan::QuoteRequest& qr, const plan::MemoryTable::SizingInputs& inputs) {
+        sized_at.push_back(*inputs.device_free);
+        auto observed = test::observe_candidate(provider, qr, table.entries(), {});
+        if (inputs.device_free == 704 * mib) observed.workspace_quote = 640 * mib;
+        return observed;
+      };
+      const auto result = plan::apply_candidate(req, b);
+      check(result.status == plan::ApplyStatus::rejected && moves == 0 && snapshots == 3 &&
+                sized_at == std::vector<uint64_t>{768 * mib, 704 * mib} &&
+                result.reason.find(drift_again ? "changed during final sizing" : "live bill state changed") !=
+                    std::string::npos,
+            "B6: finalize fresh sizing at 704 MiB and refuse before opening (" + result.reason + ")");
+    }
+
+    // The CPU bill has no live sizing inputs. Host RAM changes on every read, including the final confirmation.
+    provider.main_model_memory = [](const plan::QuoteRequest&) {
+      using Quote = plan::MemoryNeeded::CandidateQuote;
+      plan::MemoryTable::MainModelMemory m;
+      m.pageable_ram_bytes = mib;
+      m.main_model_non_expert_prefill_pcie_traffic = Quote::PcieTraffic::not_applicable(Quote::Phase::prefill);
+      m.main_model_non_expert_decode_pcie_traffic = Quote::PcieTraffic::not_applicable(Quote::Phase::decode);
+      return m;
+    };
+    provider.seq_size = [](const plan::QuoteRequest& request) {
+      flyx_seq_size s{};
+      s.host = 64 * mib;
+      s.device_positions = request.layout.device_positions;
+      return s;
+    };
+    provider.workspace_quote = [](const plan::QuoteRequest&) { return std::optional<uint64_t>(0); };
+    request.gpu_layers = 0;
+    request.pre_open = false;
+    request.return_bytes.reset();
+    request.layout.device_positions = 0;
+    layer.location = plan::MemoryLocation::pageable_ram;
+    layer.bytes = mib;
+    room = avail_snap(0, host_room, host_room);
+    room.total_host_budget = host_room;
+    for (bool host_shortfall : {false, true}) {
+      test::ObservedMemoryTable table(provider, {layer});
+      std::string reason;
+      const auto quoted = table.memory_needed(request, room, &reason);
+      check(quoted.has_value(), "B6: issue CPU load quote with 16 GiB free host memory (" + reason + ")");
+      if (!quoted) continue;
+      const auto& q = quoted->candidates.front();
+      const auto need = q.memory_to_reserve();
+      plan::ApplyRequest req;
+      req.desired = candidate(q.candidate_id, q.device_bytes);
+      req.quote = q;
+      req.quiescent = req.move_requested = true;
+      req.reservation = reservation_for(q.candidate_id, need->device_admission, q.quote_version);
+      req.reservation.quote_id = q.quote_id;
+      req.reservation.pinned_ram_bytes = need->pinned;
+      req.reservation.pageable_ram_bytes = need->pageable;
+      req.reservation.return_bytes = need->return_fence;
+      int snapshots = 0, moves = 0, sizing_calls = 0;
+      plan::ApplyBackend b;
+      b.memory_table = &table;
+      b.barrier_held = b.verify_old = b.verify_new = [] { return true; };
+      b.move = [&] { ++moves; return 0; };
+      b.snapshot = [&] {
+        ++snapshots;
+        plan::ApplyBackend::Snapshot s;
+        s.quote_version = q.quote_version;
+        s.device_free = 0;
+        s.host_pinned_free = host_room;
+        s.host_pageable_free = s.host_total_free = host_room - 4096 * snapshots;
+        if (host_shortfall && snapshots == 2) s.host_total_free = 32 * mib;
+        if (moves) {
+          ++s.quote_version;
+          s.quote_id = q.quote_id;
+          s.candidate = req.desired;
+        }
+        return s;
+      };
+      b.observe_sizing = [&](const plan::QuoteRequest& qr, const plan::MemoryTable::SizingInputs& inputs) {
+        check(inputs == plan::MemoryTable::SizingInputs{}, "B6: CPU sizing receives no live memory inputs");
+        ++sizing_calls;
+        return test::observe_candidate(provider, qr, table.entries(), {});
+      };
+      const auto result = plan::apply_candidate(req, b);
+      if (host_shortfall) {
+        check(result.status == plan::ApplyStatus::rejected && moves == 0 && sizing_calls == 1 &&
+                  result.reason.find("host") != std::string::npos,
+              "B6: CPU admission refuses when the final combined host ceiling falls below the bill (" +
+                  result.reason + ")");
+      } else {
+        check(result.status == plan::ApplyStatus::applied && moves == 1 && sizing_calls == 1 && snapshots == 3,
+              "B6: CPU admission tolerates 4 KiB of host jitter on every read (" + result.reason + ")");
+      }
+    }
   }
 
   return flyx::test::finish("apply_candidate_test");

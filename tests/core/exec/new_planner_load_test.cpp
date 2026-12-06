@@ -22,11 +22,10 @@
 #include "core/modelfile/modelfile.h"
 #include "core/os/env.h"
 #include "core/plan/memory_table.h"
-#include "core/plan/rank_candidates.h"
+#include "core/plan/offload_plan.h"
+#include "core/plan/plan_table.h"
 #include "core/session/session.h"
-#include "models/layer_work.h"
 #include "tests/common/check.h"
-#include "tests/common/l3_quote_test_helpers.h"
 #include "tests/common/memory_table_test_adapter.h"
 #include "tests/core/modelfile/write_flyx.h"
 #include "third_party/nlohmann/json.hpp"
@@ -214,20 +213,15 @@ fake_observe_opened(const FakeRooms& r, int prefill_align = 1) {
     obs.prefill_align = prefill_align;
     plan::ChosenCandidate active;
     active.present = true;
-    active.placement.gpu_layers = winner.gpu_layers;
-    active.placement.gpu_experts_per_layer = winner.gpu_experts_per_layer;
+    active.placement.experts_per_layer = winner.gpu_experts_per_layer;
     active.placement.rows_per_pass = winner.rows_per_pass;
     active.placement.order = winner.order;
     active.placement.cold_path = winner.cold_path;
-    active.placement.gpu_kv_positions = obs.session.device_positions;
-    active.placement.cpu_attention_positions = obs.session.copies;
-    active.placement.device_positions = obs.session.device_positions;
-    active.placement.hosted_copies = obs.session.copies;
-    active.placement.kv_full_precision_rows = obs.session.strata_from;
+    obs.observed_gpu_layers = winner.gpu_layers;
     active.candidate_id = plan::format_candidate_id(
-        active.placement.gpu_layers, active.placement.gpu_experts_per_layer, active.placement.device_positions,
-        active.placement.hosted_copies, active.placement.kv_full_precision_rows, active.placement.order,
-        active.placement.cold_path, winner.borrow_target, active.placement.rows_per_pass);
+        winner.gpu_layers, winner.gpu_experts_per_layer, obs.session.device_positions,
+        obs.session.copies, obs.session.strata_from, winner.order,
+        winner.cold_path, winner.borrow_target, winner.rows_per_pass);
     active.device_bytes = r.device_weights;
     obs.active_candidate = std::move(active);
     obs.applied_quote_id = winner.quote_id;
@@ -263,29 +257,149 @@ flyx_seq_layout base_layout(int ctx = 8192) {
   return l;
 }
 
-plan::MemoryTable::RankQuoteGeometry stay_geo(int prompt = 512) {
-  plan::MemoryTable::RankQuoteGeometry g;
-  g.prompt_rows = prompt;
-  g.reused_prefix = 0;
-  g.remaining_decode_tokens = 0;
-  g.decode_rows = 0;
-  g.tokens_per_round = 0;
-  g.cpu_threads = 1;
-  return g;
+interfaces::LayerDims test_layer_dims() {
+  interfaces::LayerDims d;
+  d.hidden = 64;
+  return d;
 }
 
-plan::SpeedTable measured_speed_for(const plan::MemoryTable& table, const plan::MemoryNeeded& quoted,
-                                    int prompt = 512) {
-  plan::SpeedTable speed = flyx::test::l3_speed_with_rates(7);
-  auto work = flyx::test::l3_test_work_source();
-  for (const auto& b : quoted.candidates) {
-    auto geo = flyx::test::l3_stay_geo(b, prompt, 0, 0, 0, 0.0);
-    std::string why;
-    auto l3 = table.issue_rank_quote(b, geo, work, &why);
-    if (!l3) continue;
-    flyx::test::l3_add_fake_compute_samples(speed, *l3, [](int) { return 1.0; }, 1);
+plan::LayerWorkFn test_layer_work_fn() {
+  const auto dims = test_layer_dims();
+  return [dims](int, const interfaces::LayerWorkInput& in) -> std::optional<interfaces::LayerWork> {
+    interfaces::LayerWork w;
+    w.valid = true;
+    w.rows = in.shape.rows;
+    w.context_pos = in.shape.context_pos;
+    interfaces::WorkStage g;
+    g.stage_id = "ffn";
+    g.device = interfaces::WorkStage::Device::cpu;
+    g.precision = FLYX_DT_BF16;
+    g.kernel = "test_cpu";
+    g.flops = double(std::max(1, in.shape.rows)) * 10.0;
+    g.dims = dims;
+    w.stages.push_back(g);
+    return w;
+  };
+}
+
+std::vector<plan::LayerStatic> default_layer_static(int n_layers = 4) {
+  return std::vector<plan::LayerStatic>(size_t(n_layers));
+}
+
+void set_test_workload(NewPlannerLoadRequest& req, int prompt_rows, int n_layers = 4) {
+  req.layer_work = test_layer_work_fn();
+  req.layer_static = default_layer_static(n_layers);
+  req.workload_rows = prompt_rows;
+  req.workload_context_length = 0;
+}
+
+void add_transfer_points(plan::SpeedTable& speed, interfaces::WorkStage::Device dev, plan::HostMemoryClass mc,
+                         const std::vector<std::pair<double, double>>& bytes_and_rates) {
+  plan::MeasurementSeries s;
+  s.varies = plan::MeasurementSeries::Varies::bytes;
+  s.device = dev;
+  s.host_memory_class = mc;
+  s.cpu_threads = 1;
+  for (const auto& [b, rate] : bytes_and_rates) {
+    const double ms = b / rate;
+    s.points.push_back(plan::MeasurementSeries::Point{0, 0, 0, b, ms, ms, 4, 0.0});
   }
-  return speed;
+  std::string diag;
+  check(plan::insert_measurement_series(speed, s, &diag),
+        "helper: insert transfer series (" + diag + ")");
+}
+
+void clear_h2d_series(plan::SpeedTable& speed) {
+  speed.measurement_series.erase(
+      std::remove_if(speed.measurement_series.begin(), speed.measurement_series.end(),
+                     [](const plan::MeasurementSeries& s) {
+                       return s.varies == plan::MeasurementSeries::Varies::bytes &&
+                              s.device == interfaces::WorkStage::Device::pcie_h2d;
+                     }),
+      speed.measurement_series.end());
+}
+
+void populate_default_transfers_and_residency(plan::SpeedTable& speed, int cpu_threads = 1) {
+  add_transfer_points(speed, interfaces::WorkStage::Device::pcie_h2d, plan::HostMemoryClass::pinned,
+                      {{1.0, 1e9}, {1e18, 1e9}});
+  add_transfer_points(speed, interfaces::WorkStage::Device::pcie_h2d, plan::HostMemoryClass::pageable,
+                      {{1.0, 1e9}, {1e18, 1e9}});
+  add_transfer_points(speed, interfaces::WorkStage::Device::pcie_d2h, plan::HostMemoryClass::pinned,
+                      {{1.0, 1e9}, {1e18, 1e9}});
+  add_transfer_points(speed, interfaces::WorkStage::Device::pcie_d2h, plan::HostMemoryClass::pageable,
+                      {{1.0, 1e9}, {1e18, 1e9}});
+  add_transfer_points(speed, interfaces::WorkStage::Device::disk, plan::HostMemoryClass::pinned,
+                      {{1.0, 1e9}, {1e18, 1e9}});
+  std::string diag;
+  check(plan::record_residency_point(speed, plan::ResidencySeries::Direction::shrink, 1ull << 20, 0.1, 0.1, 4, &diag),
+        "helper: shrink 1 (" + diag + ")");
+  check(plan::record_residency_point(speed, plan::ResidencySeries::Direction::shrink, 16ull << 30, 1.0, 1.0, 4, &diag),
+        "helper: shrink 2 (" + diag + ")");
+  check(plan::record_residency_point(speed, plan::ResidencySeries::Direction::grow, 1ull << 20, 0.1, 0.1, 4, &diag),
+        "helper: grow 1 (" + diag + ")");
+  check(plan::record_residency_point(speed, plan::ResidencySeries::Direction::grow, 16ull << 30, 1.0, 1.0, 4, &diag),
+        "helper: grow 2 (" + diag + ")");
+  speed.graph_capture_ms = {0.5, plan::TimeCountedBy::measurement, 4, "gc", false};
+  speed.copy_start_ms = {0.0, plan::TimeCountedBy::measurement, 4, "copy_start", false};
+  speed.sync_ms = {0.0, plan::TimeCountedBy::measurement, 4, "sync", false};
+  (void)cpu_threads;
+}
+
+plan::SpeedTable make_unit_speed(int max_ctx = 8192, int max_rows = 1024, double ms_lo = 0.5, double ms_hi = 1.0) {
+  static const plan::SpeedTable cached_default = []() {
+    plan::SpeedTable st;
+    st.version = 1;
+    populate_default_transfers_and_residency(st, 1);
+    const auto dims = test_layer_dims();
+    for (int ctx = 0; ctx <= 8192; ++ctx) {
+      plan::MeasurementSeries s;
+      s.varies = plan::MeasurementSeries::Varies::rows;
+      s.precision = FLYX_DT_BF16;
+      s.device = interfaces::WorkStage::Device::cpu;
+      s.kernel = "test_cpu";
+      s.dims = dims;
+      s.cpu_threads = 1;
+      s.fixed_context_pos = ctx;
+      s.points = {
+          plan::MeasurementSeries::Point{1, ctx, ctx, 10.0, 0.5, 0.5, 4, 0.0},
+          plan::MeasurementSeries::Point{1024, ctx, ctx, 10240.0, 1.0, 1.0, 4, 0.0},
+      };
+      st.measurement_series.push_back(std::move(s));
+    }
+    return st;
+  }();
+  if (max_ctx == 8192 && max_rows == 1024 && ms_lo == 0.5 && ms_hi == 1.0) return cached_default;
+  plan::SpeedTable st;
+  st.version = 1;
+  populate_default_transfers_and_residency(st, 1);
+  const auto dims = test_layer_dims();
+  const int r_hi = std::max(2, max_rows);
+  for (int ctx = 0; ctx <= max_ctx; ++ctx) {
+    plan::MeasurementSeries s;
+    s.varies = plan::MeasurementSeries::Varies::rows;
+    s.precision = FLYX_DT_BF16;
+    s.device = interfaces::WorkStage::Device::cpu;
+    s.kernel = "test_cpu";
+    s.dims = dims;
+    s.cpu_threads = 1;
+    s.fixed_context_pos = ctx;
+    s.points = {
+        plan::MeasurementSeries::Point{1, ctx, ctx, 10.0, ms_lo, ms_lo, 4, 0.0},
+        plan::MeasurementSeries::Point{r_hi, ctx, ctx, double(r_hi) * 10.0, ms_hi, ms_hi, 4, 0.0},
+    };
+    st.measurement_series.push_back(std::move(s));
+  }
+  return st;
+}
+
+plan::SpeedTable measured_speed_for(const plan::MemoryTable&, const plan::MemoryNeeded& quoted, int prompt = 512) {
+  int max_ctx = 256;
+  int max_rows = std::max(256, prompt);
+  for (const auto& b : quoted.candidates) {
+    max_ctx = std::max(max_ctx, b.max_ctx);
+    max_rows = std::max(max_rows, b.rows_per_pass);
+  }
+  return make_unit_speed(max_ctx, max_rows);
 }
 
 void t1_context_for_vram_single_refusal() {
@@ -301,9 +415,8 @@ void t1_context_for_vram_single_refusal() {
   req.table = &table;
   req.candidates = load_opts(1, true);
   req.base_layout = base_layout(8192);
-  req.speed = flyx::test::l3_speed_with_rates(1);
-  req.work = flyx::test::l3_test_work_source();
-  req.geometry = stay_geo(512);
+  req.speed = make_unit_speed(8192, 1024);
+  set_test_workload(req, 512);
   req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&, std::optional<uint64_t>) -> int {
     ++opens;
     return 0;
@@ -337,8 +450,7 @@ void t1_context_for_vram_single_refusal() {
   req2.candidates = load_opts(1, true);
   req2.base_layout = base_layout(8192);
   req2.speed = speed;
-  req2.work = flyx::test::l3_test_work_source();
-  req2.geometry = stay_geo(512);
+  set_test_workload(req2, 512);
   req2.open_once = [&](const plan::MemoryNeeded::CandidateQuote&, std::optional<uint64_t>) -> int {
     ++opens2;
     return 0;
@@ -378,8 +490,7 @@ void t2_joint_fit_per_candidate_bills() {
   req.candidates = load_opts(1, true);
   req.base_layout = base_layout(8192);
   req.speed = speed;
-  req.work = flyx::test::l3_test_work_source();
-  req.geometry = stay_geo(512);
+  set_test_workload(req, 512);
   req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&, std::optional<uint64_t>) -> int {
     ++opens;
     return 0;
@@ -411,8 +522,7 @@ void t3_t4_cost_rank_no_rollback() {
     req.candidates = load_opts(1, true);
     req.base_layout = base_layout(8192);
     req.speed = speed;
-    req.work = flyx::test::l3_test_work_source();
-    req.geometry = stay_geo(512);
+    set_test_workload(req, 512);
     req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&, std::optional<uint64_t>) -> int {
       ++opens;
       return 0;
@@ -471,8 +581,7 @@ void t5_t6_drafter_handoff_ladder_intact() {
   req.candidates = opts;
   req.base_layout = base_layout(8192);
   req.speed = speed;
-  req.work = flyx::test::l3_test_work_source();
-  req.geometry = stay_geo(512);
+  set_test_workload(req, 512);
   req.open_once = [&](const plan::MemoryNeeded::CandidateQuote& q, std::optional<uint64_t>) -> int {
     ++calls;
     tried_quotes.push_back(q.quote_id);
@@ -507,8 +616,7 @@ void t5_t6_drafter_handoff_ladder_intact() {
   ladder_req.candidates = opts;
   ladder_req.base_layout = base_layout(8192);
   ladder_req.speed = t_speed;
-  ladder_req.work = flyx::test::l3_test_work_source();
-  ladder_req.geometry = stay_geo(512);
+  set_test_workload(ladder_req, 512);
   ladder_req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&, std::optional<uint64_t>) -> int {
     ++ladder_calls;
     ladder_modes.push_back(current_mode);
@@ -569,8 +677,7 @@ void t7_width_grid_up_front() {
   req.candidates = load_opts(1, true);
   req.base_layout = base_layout(8192);
   req.speed = speed;
-  req.work = flyx::test::l3_test_work_source();
-  req.geometry = stay_geo(512);
+  set_test_workload(req, 512);
   req.open_once = [&](const plan::MemoryNeeded::CandidateQuote& q, std::optional<uint64_t>) -> int {
     ++opens;
     opened_rows = q.rows_per_pass;
@@ -604,8 +711,7 @@ void zero_old_cache_reads() {
     req.candidates = load_opts(1, true);
     req.base_layout = base_layout(8192);
     req.speed = speed;
-    req.work = flyx::test::l3_test_work_source();
-    req.geometry = stay_geo(512);
+    set_test_workload(req, 512);
     req.open_once = [](const plan::MemoryNeeded::CandidateQuote&, std::optional<uint64_t>) -> int { return 0; };
     req.teardown_open = []() {};
     req.observe_opened = fake_observe_opened(r);
@@ -648,9 +754,8 @@ void named_refusals_no_hidden_retry() {
   req.table = &table;
   req.candidates = load_opts(1, true);
   req.base_layout = base_layout(8192);
-  req.speed = flyx::test::l3_empty_speed();
-  req.work = flyx::test::l3_test_work_source();
-  req.geometry = stay_geo(512);
+  req.speed = plan::SpeedTable{};
+  set_test_workload(req, 512);
   req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&, std::optional<uint64_t>) -> int {
     ++opens;
     return 0;
@@ -720,8 +825,7 @@ void blocking2_admission_2192_vs_2048_and_authorization() {
   req.candidates = opts;
   req.base_layout = base_layout(8192);
   req.speed = speed;
-  req.work = flyx::test::l3_test_work_source();
-  req.geometry = stay_geo(256);
+  set_test_workload(req, 256);
   req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&, std::optional<uint64_t>) -> int {
     ++opens;
     return 0;
@@ -801,24 +905,15 @@ void blocking3_no_hidden_retry_and_demoted_drafters() {
   auto quoted = table.quote_for_load(opts, base_layout(8192), fake_snapshot(r), &qr);
   check(quoted.has_value(), "Blocking 3a: grid quotes (" + qr + ")");
   if (!quoted) return;
-  // Make 1024-row pass strictly fastest so rank_candidates picks R1024 first.
-  plan::SpeedTable speed = flyx::test::l3_speed_with_rates(7);
-  auto work = flyx::test::l3_test_work_source();
-  for (const auto& b : quoted->candidates) {
-    auto geo = flyx::test::l3_stay_geo(b, 1024, 0, 0, 0, 0.0);
-    auto l3 = table.issue_rank_quote(b, geo, work, nullptr);
-    if (!l3) continue;
-    const double ms = (b.rows_per_pass == 1024) ? 0.5 : 4.0;
-    flyx::test::l3_add_fake_compute_samples(speed, *l3, [ms](int) { return ms; }, 1);
-  }
+  // Make 1024-row pass strictly fastest so PlanTable picks R1024 first.
+  plan::SpeedTable speed = make_unit_speed(8192, 1024, 0.5, 0.5);
   std::vector<int> opened_widths;
   NewPlannerLoadRequest req;
   req.table = &table;
   req.candidates = opts;
   req.base_layout = base_layout(8192);
   req.speed = speed;
-  req.work = work;
-  req.geometry = stay_geo(1024);
+  set_test_workload(req, 1024);
   req.open_once = [&](const plan::MemoryNeeded::CandidateQuote& q, std::optional<uint64_t>) -> int {
     opened_widths.push_back(q.rows_per_pass);
     return FLYX_ERR_OOM;
@@ -908,8 +1003,7 @@ void blocking4_post_open_readiness_and_disk_only() {
   req.candidates = opts;
   req.base_layout = base_layout(8192);
   req.speed = measured_speed_for(table, *quoted, 256);
-  req.work = flyx::test::l3_test_work_source();
-  req.geometry = stay_geo(256);
+  set_test_workload(req, 256);
   req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&, std::optional<uint64_t>) -> int {
     events.push_back("open");
     return 0;
@@ -998,8 +1092,7 @@ void blocking4_post_open_readiness_and_disk_only() {
       td_req.candidates = opts;
       td_req.base_layout = base_layout(8192);
       td_req.speed = measured_speed_for(tbl_td, *q_td, 256);
-      td_req.work = flyx::test::l3_test_work_source();
-      td_req.geometry = stay_geo(256);
+      set_test_workload(td_req, 256);
       td_req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&, std::optional<uint64_t>) -> int {
         ++td_opens;
         return 0;
@@ -1033,9 +1126,8 @@ void backlog5_and_6_originating_reason_and_borrow_helper() {
   req.table = &tbl_no_mm;
   req.candidates = load_opts(1, true);
   req.base_layout = base_layout(8192);
-  req.speed = flyx::test::l3_speed_with_rates(1);
-  req.work = flyx::test::l3_test_work_source();
-  req.geometry = stay_geo(256);
+  req.speed = make_unit_speed(8192, 1024);
+  set_test_workload(req, 256);
   req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&, std::optional<uint64_t>) -> int {
     ++opens;
     return 0;
@@ -1220,7 +1312,10 @@ plan::SpeedTable build_real_model_speed_table(const std::string& model_path, int
                                               const std::vector<std::pair<std::string, std::string>>& stage_kernels,
                                               int gpu_layers = 0,
                                               const std::vector<int32_t>& layer_experts = {}) {
-  plan::SpeedTable speed = flyx::test::l3_speed_with_rates(1);
+  (void)gpu_layers;
+  plan::SpeedTable speed;
+  speed.version = 1;
+  populate_default_transfers_and_residency(speed, 1);
   ModelFile mf;
   std::string merr;
   check(mf.open(model_path, &merr), "helper: open ModelFile (" + merr + ")");
@@ -1230,17 +1325,6 @@ plan::SpeedTable build_real_model_speed_table(const std::string& model_path, int
   auto m = interfaces::open_model(mf, mo, &merr);
   check(m != nullptr, "helper: open Model (" + merr + ")");
   if (!m) return speed;
-  plan::Placement p;
-  p.gpu_layers = gpu_layers;
-  p.gpu_experts_per_layer = layer_experts.empty() ? 0 : *std::max_element(layer_experts.begin(), layer_experts.end());
-  p.rows_per_pass = rows_per_pass;
-  p.order = interfaces::PrefillOrder::pass_by_pass;
-  p.cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
-  p.gpu_kv_positions = max_ctx;
-  p.device_positions = max_ctx;
-  p.hosted_copies = 0;
-  p.kv_full_precision_rows = max_ctx;
-  const std::string pkey = plan::make_placement_id(p);
 
   interfaces::ExpertRowCounts routes;
   routes.counted_by = interfaces::BytesCountedBy::backend_formula;
@@ -1250,51 +1334,51 @@ plan::SpeedTable build_real_model_speed_table(const std::string& model_path, int
     const int distinct = 8 - first;
     for (int e = first; e < 8; ++e) routes.rows_per_expert[l][size_t(e)] = double(2 * rows_per_pass) / distinct;
   }
+  std::string diag;
   for (int l = 0; l < n_layers; ++l) {
-    interfaces::LayerWorkInput in;
-    in.layer_index = l;
-    in.shape.rows = rows_per_pass;
-    in.shape.context_pos = 0;
-    in.shape.rows_per_pass = rows_per_pass;
-    in.shape.cpu_threads = 1;
-    in.shape.weight_dtype = FLYX_DT_BF16;
-    in.shape.compute_dtype = FLYX_DT_BF16;
-    in.shape.kv_dtype = FLYX_DT_BF16;
-    in.stage_kernels = stage_kernels;
-    in.placement.gpu_kv_positions = max_ctx;
-    in.placement.cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
-    if (!layer_experts.empty()) {
-      in.expert_rows = &routes;
-      for (int e = 0; e < 8; ++e) {
-        auto& experts = e < layer_experts[size_t(l)] ? in.placement.gpu_experts : in.placement.cold_expert_indices;
-        experts.push_back(e);
+    for (int ctx = 0; ctx <= max_ctx; ++ctx) {
+      interfaces::LayerWorkInput in;
+      in.layer_index = l;
+      in.shape.rows = rows_per_pass;
+      in.shape.context_pos = ctx;
+      in.shape.rows_per_pass = rows_per_pass;
+      in.shape.cpu_threads = 1;
+      in.shape.weight_dtype = FLYX_DT_BF16;
+      in.shape.compute_dtype = FLYX_DT_BF16;
+      in.shape.kv_dtype = FLYX_DT_BF16;
+      in.stage_kernels = stage_kernels;
+      in.placement.gpu_kv_positions = max_ctx;
+      in.placement.cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
+      if (!layer_experts.empty()) {
+        in.expert_rows = &routes;
+        for (int e = 0; e < 8; ++e) {
+          auto& experts = e < layer_experts[size_t(l)] ? in.placement.gpu_experts : in.placement.cold_expert_indices;
+          experts.push_back(e);
+        }
       }
-    }
-    const interfaces::LayerWork lw = m->layer_work(in);
-    check(lw.valid && !lw.stages.empty(), "helper: layer_work valid for layer " + std::to_string(l));
-    for (const auto& st : lw.stages) {
-      if (st.device != interfaces::WorkStage::Device::gpu && st.device != interfaces::WorkStage::Device::cpu)
-        continue;
-      plan::MeasuredStageSample s;
-      s.phase = plan::WorkPhase::prefill;
-      s.precision = st.precision;
-      s.device = st.device;
-      s.kernel = st.kernel;
-      s.placement_id = pkey;
-      s.timing_boundary = st.stage_id;
-      s.min_context_pos = 0;
-      s.max_context_pos = rows_per_pass;
-      s.min_rows = rows_per_pass;
-      s.max_rows = rows_per_pass;
-      s.layer_index = l;
-      s.covered_stages = {st.stage_id};
-      s.covered_devices = {st.device};
-      s.covered_kernels = {st.kernel};
-      s.cpu_threads = 1;
-      s.ms = 1.0;
-      s.sample_count = 4;
-      s.spread_ms = 0.001;
-      speed.measured_stage_ms.push_back(std::move(s));
+      const interfaces::LayerWork lw = m->layer_work(in);
+      if (ctx == 0) check(lw.valid && !lw.stages.empty(), "helper: layer_work valid for layer " + std::to_string(l));
+      for (const auto& st : lw.stages) {
+        if (st.device != interfaces::WorkStage::Device::gpu && st.device != interfaces::WorkStage::Device::cpu)
+          continue;
+        plan::MeasurementSeries s;
+        s.varies = plan::MeasurementSeries::Varies::rows;
+        s.precision = st.precision;
+        s.device = st.device;
+        s.kernel = st.kernel;
+        s.dims = st.dims;
+        s.cpu_threads = 1;
+        s.fixed_context_pos = ctx;
+        const int r_hi = std::max(2, rows_per_pass);
+        const double f_hi = st.flops > 0.0 ? st.flops : double(r_hi);
+        const double f_lo = st.flops > 0.0 ? std::max(1.0, st.flops / double(r_hi)) : 1.0;
+        s.points = {
+            plan::MeasurementSeries::Point{1, ctx, ctx, f_lo, 0.05, 0.05, 4, 0.0},
+            plan::MeasurementSeries::Point{r_hi, ctx, ctx, f_hi, 1.0, 1.0, 4, 0.0},
+        };
+        check(plan::insert_measurement_series(speed, s, &diag),
+              "helper: insert stage series (" + diag + ")");
+      }
     }
   }
   return speed;
@@ -1367,7 +1451,6 @@ void real_engine_load_cpu_ref_end_to_end() {
   }
 
   // Build measured SpeedTable from the real model's layer_work stages.
-  plan::SpeedTable speed = flyx::test::l3_speed_with_rates(1);
   const std::vector<std::pair<std::string, std::string>> stage_kernels = {
       {"attn_qkv", "cpu_ref"},
       {"attn_gpu", "cpu_ref"},
@@ -1375,69 +1458,8 @@ void real_engine_load_cpu_ref_end_to_end() {
       {"kv_writeback", "cpu_ref"},
       {"ffn", "cpu_ref"},
   };
-  {
-    ModelFile mf;
-    std::string merr;
-    check(mf.open(model_path, &merr), "E2E: open ModelFile for stage measurement (" + merr + ")");
-    interfaces::ModelOptions mo;
-    mo.speculative = false;
-    mo.drafter = "none";
-    auto m = interfaces::open_model(mf, mo, &merr);
-    check(m != nullptr, "E2E: open Model for stage measurement (" + merr + ")");
-    if (m) {
-      plan::Placement p;
-      p.gpu_layers = 0;
-      p.gpu_experts_per_layer = 0;
-      p.rows_per_pass = 64;
-      p.order = interfaces::PrefillOrder::pass_by_pass;
-      p.cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
-      p.gpu_kv_positions = 128;
-      p.device_positions = 128;
-      p.hosted_copies = 0;
-      p.kv_full_precision_rows = 128;
-      const std::string pkey = plan::make_placement_id(p);
-
-      interfaces::LayerWorkInput in;
-      in.layer_index = 0;
-      in.shape.rows = 64;
-      in.shape.context_pos = 0;
-      in.shape.rows_per_pass = 64;
-      in.shape.cpu_threads = 1;
-      in.shape.weight_dtype = FLYX_DT_BF16;
-      in.shape.compute_dtype = FLYX_DT_BF16;
-      in.shape.kv_dtype = FLYX_DT_BF16;
-      in.stage_kernels = stage_kernels;
-      in.placement.gpu_kv_positions = 128;
-      in.placement.cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
-      const interfaces::LayerWork lw = m->layer_work(in);
-      check(lw.valid && !lw.stages.empty(), "E2E: model layer_work valid for layer 0");
-      for (const auto& st : lw.stages) {
-        if (st.device != interfaces::WorkStage::Device::gpu &&
-            st.device != interfaces::WorkStage::Device::cpu)
-          continue;
-        plan::MeasuredStageSample s;
-        s.phase = plan::WorkPhase::prefill;
-        s.precision = st.precision;
-        s.device = st.device;
-        s.kernel = st.kernel;
-        s.placement_id = pkey;
-        s.timing_boundary = st.stage_id;
-        s.min_context_pos = 0;
-        s.max_context_pos = 64;
-        s.min_rows = 64;
-        s.max_rows = 64;
-        s.layer_index = 0;
-        s.covered_stages = {st.stage_id};
-        s.covered_devices = {st.device};
-        s.covered_kernels = {st.kernel};
-        s.cpu_threads = 1;
-        s.ms = 1.0;
-        s.sample_count = 4;
-        s.spread_ms = 0.001;
-        speed.measured_stage_ms.push_back(std::move(s));
-      }
-    }
-  }
+  const plan::SpeedTable speed =
+      build_real_model_speed_table(model_path, 1, 64, 128, stage_kernels, /*gpu_layers=*/0);
 
   // Flag-on with injected measured SpeedTable: real Engine::load on cpu_ref
   // completes in 1 open, verifies readiness post-open, reads zero legacy caches,
@@ -1721,21 +1743,23 @@ void blocking1_round2_live_headroom_and_opened_bill() {
     int opens = 0;
     int teardowns = 0;
     bool dropped = false;
-    auto base_work = flyx::test::l3_test_work_source();
+    auto base_work = test_layer_work_fn();
     NewPlannerLoadRequest req;
     req.table = &table;
     req.candidates = opts;
     req.base_layout = base_layout(8192);
     req.speed = speed;
-    req.work = [&](const interfaces::LayerWorkInput& in) -> std::optional<interfaces::LayerWork> {
-      auto lw = base_work(in);
+    req.layer_work = [&](int layer, const interfaces::LayerWorkInput& in) -> std::optional<interfaces::LayerWork> {
+      auto lw = base_work(layer, in);
       if (!dropped) {
         dropped = true;
         live_vram = 64ull << 20;  // external VRAM pressure arrives before L4 admission!
       }
       return lw;
     };
-    req.geometry = stay_geo(256);
+    req.layer_static = default_layer_static(4);
+    req.workload_rows = 256;
+    req.workload_context_length = 0;
     req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&, std::optional<uint64_t>) -> int {
       ++opens;
       return 0;
@@ -1776,21 +1800,23 @@ void blocking1_round2_live_headroom_and_opened_bill() {
 
     int opens = 0;
     bool dropped = false;
-    auto base_work = flyx::test::l3_test_work_source();
+    auto base_work = test_layer_work_fn();
     NewPlannerLoadRequest req;
     req.table = &table;
     req.candidates = opts;
     req.base_layout = base_layout(8192);
     req.speed = speed;
-    req.work = [&](const interfaces::LayerWorkInput& in) -> std::optional<interfaces::LayerWork> {
-      auto lw = base_work(in);
+    req.layer_work = [&](int layer, const interfaces::LayerWorkInput& in) -> std::optional<interfaces::LayerWork> {
+      auto lw = base_work(layer, in);
       if (!dropped) {
         dropped = true;
         live_pageable = 16ull << 20;  // external host pressure before L4 admission!
       }
       return lw;
     };
-    req.geometry = stay_geo(256);
+    req.layer_static = default_layer_static(4);
+    req.workload_rows = 256;
+    req.workload_context_length = 0;
     req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&, std::optional<uint64_t>) -> int {
       ++opens;
       return 0;
@@ -1830,8 +1856,7 @@ void blocking1_round2_live_headroom_and_opened_bill() {
     req.candidates = opts;
     req.base_layout = base_layout(8192);
     req.speed = speed;
-    req.work = flyx::test::l3_test_work_source();
-    req.geometry = stay_geo(256);
+    set_test_workload(req, 256);
     req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&, std::optional<uint64_t>) -> int {
       ++opens;
       return 0;
@@ -1993,8 +2018,7 @@ void blocking2_round2_drafter_loop_no_reopen_and_fatal_errors() {
     req.candidates = opts;
     req.base_layout = base_layout(8192);
     req.speed = speed;
-    req.work = flyx::test::l3_test_work_source();
-    req.geometry = stay_geo(256);
+    set_test_workload(req, 256);
     req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&, std::optional<uint64_t>) -> int {
       ++opens;
       return opens == 1 ? FLYX_ERR_OOM : 0;
@@ -2032,8 +2056,7 @@ void blocking2_round2_drafter_loop_no_reopen_and_fatal_errors() {
     req.candidates = opts;
     req.base_layout = base_layout(8192);
     req.speed = speed;
-    req.work = flyx::test::l3_test_work_source();
-    req.geometry = stay_geo(256);
+    set_test_workload(req, 256);
     req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&, std::optional<uint64_t>) -> int {
       ++opens;
       return opens == 1 ? FLYX_ERR_DEVICE : 0;
@@ -2070,8 +2093,7 @@ void blocking2_round2_drafter_loop_no_reopen_and_fatal_errors() {
     req.candidates = opts;
     req.base_layout = base_layout(8192);
     req.speed = sd;
-    req.work = flyx::test::l3_test_work_source();
-    req.geometry = stay_geo(256);
+    set_test_workload(req, 256);
     req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&, std::optional<uint64_t>) -> int {
       ++opens;
       return opens == 1 ? FLYX_ERR_DEVICE : 0;
@@ -2112,8 +2134,7 @@ void blocking2_round2_drafter_loop_no_reopen_and_fatal_errors() {
     req.candidates = opts;
     req.base_layout = base_layout(8192);
     req.speed = s1;
-    req.work = flyx::test::l3_test_work_source();
-    req.geometry = stay_geo(256);
+    set_test_workload(req, 256);
     req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&, std::optional<uint64_t>) -> int {
       ++opens;
       return FLYX_ERR_OOM;
@@ -2238,8 +2259,7 @@ void blocking3_round2_disk_probe_per_layer_and_required_teardown() {
     req.candidates = opts;
     req.base_layout = base_layout(8192);
     req.speed = measured_speed_for(tbl, *quoted, 256);
-    req.work = flyx::test::l3_test_work_source();
-    req.geometry = stay_geo(256);
+    set_test_workload(req, 256);
     req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&, std::optional<uint64_t>) -> int {
       ++opens;
       return 0;
@@ -2280,8 +2300,7 @@ void blocking3_round2_disk_probe_per_layer_and_required_teardown() {
     req.candidates = opts;
     req.base_layout = base_layout(8192);
     req.speed = measured_speed_for(tbl, *quoted, 256);
-    req.work = flyx::test::l3_test_work_source();
-    req.geometry = stay_geo(256);
+    set_test_workload(req, 256);
     req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&, std::optional<uint64_t>) -> int {
       ++opens;
       return 0;
@@ -3178,8 +3197,7 @@ void b3_tick_4kib_16gib_one_open_no_sleeps() {
   req.candidates = opts;
   req.base_layout = base_layout(8192);
   req.speed = b3speed;
-  req.work = flyx::test::l3_test_work_source();
-  req.geometry = stay_geo(64);
+  set_test_workload(req, 64, 2);
   int opens = 0;
   req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&, std::optional<uint64_t>) -> int {
     ++opens;
@@ -3215,8 +3233,7 @@ void b4_no_plan_facts_probe_post_open() {
   req.candidates = opts;
   req.base_layout = base_layout(8192);
   req.speed = b4speed;
-  req.work = flyx::test::l3_test_work_source();
-  req.geometry = stay_geo(64);
+  set_test_workload(req, 64, 2);
   req.open_once = [](const plan::MemoryNeeded::CandidateQuote&, std::optional<uint64_t>) { return 0; };
   req.teardown_open = []() {};
   req.observe_opened = fake_observe_opened(r);
@@ -3389,8 +3406,7 @@ void b5_real_host_offload_quotes_and_ranks() {
     os::ScopedHostMemoryForTest hm_guard([fixed_hm]() { return fixed_hm; });
     configure_offload_delegate();
     plan::SpeedTable speed_no_pcie = speed_gpu1_base;
-    speed_no_pcie.pcie.h2d_pinned.clear();
-    speed_no_pcie.pcie.h2d_pageable.clear();
+    clear_h2d_series(speed_no_pcie);
     Engine e;
     e.set_speed_table_for_test(speed_no_pcie, stage_kernels);
     std::string err;
@@ -3409,12 +3425,10 @@ void b5_real_host_offload_quotes_and_ranks() {
     os::ScopedHostMemoryForTest hm_guard([fixed_hm]() { return fixed_hm; });
     configure_offload_delegate();
     plan::SpeedTable speed_broken = speed_gpu1_base;
-    speed_broken.pcie.h2d_pinned.clear();
+    clear_h2d_series(speed_broken);
     // 1 MiB at 1e5 B/ms (~10.5 ms) vs 512 MiB at 1e9 B/ms (~0.54 ms) violates rule (a).
-    speed_broken.pcie.h2d_pinned.push_back(
-        {1.0 * (1 << 20), {1.0e5, plan::TimeCountedBy::measurement, 4, "pcie", false}});
-    speed_broken.pcie.h2d_pinned.push_back(
-        {512.0 * (1 << 20), {1.0e9, plan::TimeCountedBy::measurement, 4, "pcie", false}});
+    add_transfer_points(speed_broken, interfaces::WorkStage::Device::pcie_h2d, plan::HostMemoryClass::pinned,
+                        {{1.0 * (1 << 20), 1.0e5}, {512.0 * (1 << 20), 1.0e9}});
     Engine e;
     e.set_speed_table_for_test(speed_broken, stage_kernels);
     std::string err;
@@ -3430,10 +3444,9 @@ void b5_real_host_offload_quotes_and_ranks() {
     os::ScopedHostMemoryForTest hm_guard([fixed_hm]() { return fixed_hm; });
     configure_offload_delegate();
     plan::SpeedTable speed_512m = speed_gpu1_base;
-    speed_512m.pcie.h2d_pinned.clear();
-    const plan::SpeedTableValue h2d_rate{1.6e7, plan::TimeCountedBy::measurement, 4, "pcie", false};
-    speed_512m.pcie.h2d_pinned.push_back({1.0 * (1 << 20), h2d_rate});
-    speed_512m.pcie.h2d_pinned.push_back({512.0 * (1 << 20), h2d_rate});
+    clear_h2d_series(speed_512m);
+    add_transfer_points(speed_512m, interfaces::WorkStage::Device::pcie_h2d, plan::HostMemoryClass::pinned,
+                        {{1.0 * (1 << 20), 1.6e7}, {512.0 * (1 << 20), 1.6e7}});
     Engine e;
     e.set_speed_table_for_test(speed_512m, stage_kernels);
     std::string err;
@@ -3447,23 +3460,25 @@ void b5_real_host_offload_quotes_and_ranks() {
           "B5 E2E (C): loaded_layer_residency records layer 0 GPU-resident and layer 1 host-offloaded");
   }
 
-  const plan::SpeedTableValue rate{1.6e7, plan::TimeCountedBy::measurement, 4, "pcie", false};
   for (const uint64_t pageable_mib : {512ull, 256ull}) {
     ScopedEnv on_guard(env::kUseNewPlanner, "1");
     os::ScopedHostMemoryForTest hm_guard([fixed_hm]() { return fixed_hm; });
     configure_offload_delegate();
     g_del.dense_pageable_per_layer = pageable_mib << 20;
     plan::SpeedTable speed = speed_gpu1_base;
-    speed.pcie.h2d_pinned.clear();
-    speed.pcie.h2d_pageable = {{double(pageable_mib << 20), rate}};
+    clear_h2d_series(speed);
+    add_transfer_points(speed, interfaces::WorkStage::Device::pcie_h2d, plan::HostMemoryClass::pageable,
+                        {{double(pageable_mib << 20), 1.6e7}});
     if (pageable_mib != 512) {
       Engine missing_pinned;
       missing_pinned.set_speed_table_for_test(speed, stage_kernels);
       std::string missing_err;
-      check(!missing_pinned.load(model_path, eo, &missing_err) && g_del.open_calls == 0 &&
+      const bool miss_ok = missing_pinned.load(model_path, eo, &missing_err);
+      check(!miss_ok && g_del.open_calls == 0 &&
                 missing_err.find("pinned, bytes=2.68435e+08") != std::string::npos,
             "B5: mixed upload still requires the separate 256 MiB pinned transfer (" + missing_err + ")");
-      speed.pcie.h2d_pinned = {{256.0 * (1 << 20), rate}};
+      add_transfer_points(speed, interfaces::WorkStage::Device::pcie_h2d, plan::HostMemoryClass::pinned,
+                          {{256.0 * (1 << 20), 1.6e7}});
     }
     Engine e;
     e.set_speed_table_for_test(speed, stage_kernels);
@@ -3481,7 +3496,7 @@ void b5_real_host_offload_quotes_and_ranks() {
       configure_offload_delegate();
       auto opts = eo;
       plan::SpeedTable speed = speed_gpu1_base;
-      speed.pcie.h2d_pinned.clear();
+      clear_h2d_series(speed);
       uint64_t pageable = 512ull << 20;
       if (mixed) {
         pageable = 256ull << 20;
@@ -3490,7 +3505,9 @@ void b5_real_host_offload_quotes_and_ranks() {
         g_del.post_open_weights = 0;
         opts.gpu_layers = 0;
         speed = build_real_model_speed_table(model_path, 2, 64, 128, stage_kernels, /*gpu_layers=*/0);
-        speed.pcie.h2d_pinned = {{double(pageable), rate}};
+        clear_h2d_series(speed);
+        add_transfer_points(speed, interfaces::WorkStage::Device::pcie_h2d, plan::HostMemoryClass::pinned,
+                            {{double(pageable), 1.6e7}});
       } else {
         g_del.dense_pageable_per_layer = pageable;
         opts.gpu_layers = 1;
@@ -3501,7 +3518,8 @@ void b5_real_host_offload_quotes_and_ranks() {
         *out = g_del.pinned_room;
         return 0;
       };
-      speed.pcie.h2d_pageable = {{double(pageable), rate}};
+      add_transfer_points(speed, interfaces::WorkStage::Device::pcie_h2d, plan::HostMemoryClass::pageable,
+                          {{double(pageable), 1.6e7}});
       Engine e;
       e.set_speed_table_for_test(speed, stage_kernels);
       std::string err;
@@ -3535,8 +3553,9 @@ void b5_real_host_offload_quotes_and_ranks() {
       return 0;
     };
     plan::SpeedTable speed = speed_gpu1_base;
-    speed.pcie.h2d_pinned.clear();
-    speed.pcie.h2d_pageable = {{512.0 * (1 << 20), rate}};
+    clear_h2d_series(speed);
+    add_transfer_points(speed, interfaces::WorkStage::Device::pcie_h2d, plan::HostMemoryClass::pageable,
+                        {{512.0 * (1 << 20), 1.6e7}});
     Engine e;
     e.set_speed_table_for_test(speed, stage_kernels);
     std::string err;
@@ -3592,7 +3611,9 @@ void b5_real_host_offload_quotes_and_ranks() {
             "B6: earlier ABI 90 struct size lacks pinned-room open hooks");
     }
     plan::SpeedTable speed = speed_gpu1_base;
-    speed.pcie.h2d_pinned = {{512.0 * (1 << 20), rate}};
+    clear_h2d_series(speed);
+    add_transfer_points(speed, interfaces::WorkStage::Device::pcie_h2d, plan::HostMemoryClass::pinned,
+                        {{512.0 * (1 << 20), 1.6e7}});
     Engine e;
     e.set_speed_table_for_test(speed, stage_kernels);
     std::string err;
@@ -3617,7 +3638,9 @@ void b5_real_host_offload_quotes_and_ranks() {
     auto opts = eo;
     opts.gpu_layers = 1;
     plan::SpeedTable speed_req = speed_gpu1_base;
-    speed_req.pcie.h2d_pinned = {{512.0 * (1 << 20), rate}};
+    clear_h2d_series(speed_req);
+    add_transfer_points(speed_req, interfaces::WorkStage::Device::pcie_h2d, plan::HostMemoryClass::pinned,
+                        {{512.0 * (1 << 20), 1.6e7}});
     Engine refuse_e;
     refuse_e.set_speed_table_for_test(speed_req, stage_kernels);
     std::string refuse_err;
@@ -3653,7 +3676,9 @@ void b5_real_host_offload_quotes_and_ranks() {
     g_del.drift_after_sizing = drift >= 1;
     g_del.drift_after_resizing = drift == 2;
     plan::SpeedTable speed = speed_gpu1_base;
-    speed.pcie.h2d_pinned = {{512.0 * (1 << 20), rate}};
+    clear_h2d_series(speed);
+    add_transfer_points(speed, interfaces::WorkStage::Device::pcie_h2d, plan::HostMemoryClass::pinned,
+                        {{512.0 * (1 << 20), 1.6e7}});
     Engine e;
     e.set_speed_table_for_test(speed, stage_kernels);
     std::string err;
@@ -3673,13 +3698,13 @@ void b5_real_host_offload_quotes_and_ranks() {
     g_del.post_open_weights = 0;
     g_del.est_session = g_del.post_open_seq_device = 16ull << 20;
     plan::SpeedTable speed = build_real_model_speed_table(model_path, 2, 64, 128, stage_kernels, /*gpu_layers=*/0);
-    const auto measured = [](double bytes, double ms) {
-      return plan::PcieRates::Point{bytes, {bytes / ms, plan::TimeCountedBy::measurement, 4, "pcie", false}};
-    };
     // KV chunks fit first. Layer 1 saves more per byte than layer 0,
     // but adding layer 1 alone cannot be expressed by gpu_layers.
-    speed.pcie.h2d_pinned = {measured(4096, 0.1), measured(64.0 * (1 << 20), 8.0),
-                            measured(512.0 * (1 << 20), 32.0)};
+    clear_h2d_series(speed);
+    add_transfer_points(speed, interfaces::WorkStage::Device::pcie_h2d, plan::HostMemoryClass::pinned,
+                        {{4096.0, 4096.0 / 0.1},
+                         {64.0 * (1 << 20), (64.0 * (1 << 20)) / 8.0},
+                         {512.0 * (1 << 20), (512.0 * (1 << 20)) / 32.0}});
     auto trace_eo = eo;
     trace_eo.plan_trace_path = (tmp_dir / "prefix.jsonl").string();
     Engine e;
@@ -3811,11 +3836,10 @@ void b7_exact_moe_split_e2e() {
         return 0;
       };
     }
-    const auto measured = [](double bytes) {
-      return plan::PcieRates::Point{bytes, {bytes / 0.01, plan::TimeCountedBy::measurement, 4, "pcie", false}};
-    };
     auto speed = build_real_model_speed_table(model_path, 2, 64, 128, kernels, 2, expected);
-    speed.pcie.h2d_pinned = {measured(1024), measured(64.0 * mib)};
+    clear_h2d_series(speed);
+    add_transfer_points(speed, interfaces::WorkStage::Device::pcie_h2d, plan::HostMemoryClass::pinned,
+                        {{1024.0, 1024.0 / 0.01}, {64.0 * mib, (64.0 * mib) / 0.01}});
     opts.plan_trace_path = (dir / ("expert_split_" + std::to_string(probe) + ".jsonl")).string();
     Engine engine;
     engine.set_speed_table_for_test(speed, kernels);
@@ -3884,9 +3908,9 @@ void b7_residency_per_layer_kv_e2e() {
   };
   plan::SpeedTable speed_gpu2 =
       build_real_model_speed_table(model_path, 2, 64, 128, stage_kernels, /*gpu_layers=*/2);
-  const plan::SpeedTableValue h2d_rate{1.6e7, plan::TimeCountedBy::measurement, 4, "pcie", false};
-  speed_gpu2.pcie.h2d_pinned.push_back({1.0 * (1 << 20), h2d_rate});
-  speed_gpu2.pcie.h2d_pinned.push_back({512.0 * (1 << 20), h2d_rate});
+  clear_h2d_series(speed_gpu2);
+  add_transfer_points(speed_gpu2, interfaces::WorkStage::Device::pcie_h2d, plan::HostMemoryClass::pinned,
+                      {{1.0 * (1 << 20), 1.6e7}, {512.0 * (1 << 20), 1.6e7}});
 
   static std::vector<int32_t> g_seen_per_cache_pos;
   g_seen_per_cache_pos.clear();
@@ -3987,14 +4011,12 @@ void b6_plan_purity_no_backend_no_clock() {
 void default_off_parity() {
   check(!plan::use_new_planner(), "default-off: FLYX_USE_NEW_PLANNER defaults OFF");
   Engine e;
-  check(e.new_planner_speed_table().measured_stage_ms.empty(), "default-off: no injected speed table");
+  check(e.new_planner_speed_table().measurement_series.empty(), "default-off: no injected speed table");
 }
 
 }  // namespace
 
 int main() {
-  // These delegated loads need deterministic snapshots for exact headroom
-  // admission. Individual probes can nest their own host pressure.
   t1_context_for_vram_single_refusal();
   t2_joint_fit_per_candidate_bills();
   t3_t4_cost_rank_no_rollback();

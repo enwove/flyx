@@ -17,9 +17,11 @@ namespace flyx::test {
 
 struct FakeSizingProvider {
   using QsaPcieTrafficCountedBy = plan::MemoryTable::QsaPcieTrafficCountedBy;
+  std::function<std::optional<plan::MemoryTable::AvailableMemory>()> resource_snapshot;
   std::function<std::optional<std::vector<plan::QuoteRequest>>(const flyx_seq_layout&)> supported_candidates;
   std::function<std::optional<plan::MemoryTable::MainModelMemory>(const plan::QuoteRequest&)> main_model_memory;
   std::function<std::optional<flyx_seq_size>(const plan::QuoteRequest&)> seq_size;
+  std::function<std::optional<std::vector<double>>(const plan::QuoteRequest&)> layer_host_kv_copy_bytes_per_pos;
   std::function<std::optional<QsaPcieTrafficCountedBy>(const plan::QuoteRequest&)> qsa_pcie_traffic_counted_by;
   std::function<std::optional<uint64_t>(const plan::QuoteRequest&)> workspace_quote;
   std::function<std::optional<int>()> weight_buffer_slots;
@@ -111,6 +113,9 @@ inline plan::MemoryTable::ObservedCandidateSizing observe_candidate(
   obs.request = req;
   if (prov.main_model_memory) obs.main_model_memory = prov.main_model_memory(req);
   if (prov.seq_size) obs.seq_size = prov.seq_size(req);
+  if (prov.layer_host_kv_copy_bytes_per_pos) {
+    obs.host_kv_copy_bytes_per_pos = prov.layer_host_kv_copy_bytes_per_pos(req);
+  }
   if (prov.qsa_pcie_traffic_counted_by) {
     obs.has_qsa_pcie_traffic_counted_by = true;
     obs.qsa_pcie_traffic_counted_by = prov.qsa_pcie_traffic_counted_by(req);
@@ -195,7 +200,25 @@ inline plan::MemoryTable::ObservedSizing observe_for_load(
       merged_demoted.push_back(id);
     }
   }
-  const auto reqs = plan::MemoryTable::make_quote_requests(opts, base_layout);
+  auto reqs = plan::MemoryTable::make_quote_requests(opts, base_layout);
+  if (prov.supported_candidates) {
+    if (const auto sup = prov.supported_candidates(base_layout)) {
+      for (const auto& s : *sup) {
+        reqs.push_back(s);
+        plan::QuoteRequest overlaid = s;
+        overlaid.committed_sessions = opts.committed_sessions;
+        overlaid.pre_open = opts.pre_open;
+        overlaid.return_bytes = opts.return_bytes;
+        overlaid.borrow_target = opts.borrow_target;
+        overlaid.current_candidate_id = opts.current_candidate_id;
+        overlaid.source_layout = opts.source_layout;
+        overlaid.layer_residency = opts.layer_residency;
+        overlaid.device_positions_per_cache = opts.device_positions_per_cache;
+        overlaid.copy_host_per_cache = opts.copy_host_per_cache;
+        reqs.push_back(std::move(overlaid));
+      }
+    }
+  }
   return observe_for_requests(prov, reqs, entries, merged_demoted, base_layout);
 }
 
@@ -253,6 +276,11 @@ struct ObservedMemoryTable {
     mt.set_observed_sizing(cached_obs);
     return mt.memory_needed(req, snap, refuse_reason, post_snap);
   }
+  std::optional<plan::MemoryNeeded> memory_needed(const plan::QuoteRequest& req,
+                                                  std::string* refuse_reason = nullptr) const {
+    const auto snap = prov.resource_snapshot ? prov.resource_snapshot() : std::nullopt;
+    return memory_needed(req, snap, refuse_reason, nullptr);
+  }
   std::optional<plan::MemoryNeeded> quote_for_load(
       const plan::MemoryTable::CandidatesToQuote& opts, const flyx_seq_layout& base_layout,
       const std::optional<plan::MemoryTable::AvailableMemory>& snap, std::string* refuse_reason = nullptr,
@@ -261,10 +289,12 @@ struct ObservedMemoryTable {
     mt.set_observed_sizing(cached_obs);
     return mt.quote_for_load(opts, base_layout, snap, refuse_reason, post_snap);
   }
-  template <class... Args>
-  auto issue_rank_quote(Args&&... args) const {
-    return mt.issue_rank_quote(std::forward<Args>(args)...);
+  void prepare_load_sizing(const plan::MemoryTable::CandidatesToQuote& opts,
+                           const flyx_seq_layout& base_layout) const {
+    cached_obs = observe_for_load(prov, opts, base_layout, mt.entries(), demoted_ids);
+    mt.set_observed_sizing(cached_obs);
   }
+  std::optional<int> weight_buffer_slots() const { return mt.weight_buffer_slots(); }
   bool check_layer_ready(const plan::MemoryNeeded::CandidateQuote& winner,
                          const std::optional<plan::MemoryTable::AvailableMemory>& live_snap,
                          const std::vector<bool>& layer_ready_facts,

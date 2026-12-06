@@ -11,6 +11,7 @@
 #include "core/plan/candidate_source.h"
 #include "core/plan/plan_table.h"
 #include "tests/common/check.h"
+#include "tests/common/memory_table_test_adapter.h"
 
 using namespace flyx;
 
@@ -18,10 +19,12 @@ namespace flyx::plan {
 struct MemoryTableTestAccess {
   static void set_entries(MemoryTable& t, std::vector<MemoryEntry> e) { t.set_entries(std::move(e)); }
   static void set_size_calculator(MemoryTable& t, MemorySizeCalculator s) { t.set_size_calculator(std::move(s)); }
-  static std::optional<MemoryNeeded> quote_supported_candidates(const MemoryTable& t,
+  static std::optional<MemoryNeeded> quote_supported_candidates(const flyx::test::ObservedMemoryTable& t,
                                                                 const MemoryTable::CandidatesToQuote& opts,
                                                                 const flyx_seq_layout& layout, std::string* r) {
-    return t.quote_supported_candidates(opts, layout, r);
+    t.prepare_load_sizing(opts, layout);
+    const auto snap = t.prov.resource_snapshot ? t.prov.resource_snapshot() : std::nullopt;
+    return t.mt.quote_supported_candidates(opts, layout, snap, r);
   }
 };
 }  // namespace flyx::plan
@@ -37,8 +40,8 @@ std::string start_cand_id() {
                                    interfaces::ColdExpertPath::gpu_reads_ram, std::nullopt, 128);
 }
 
-plan::MemoryTable::Backend make_backend() {
-  plan::MemoryTable::Backend be;
+test::FakeSizingProvider make_backend() {
+  test::FakeSizingProvider be;
   be.resource_snapshot = []() -> std::optional<plan::MemoryTable::AvailableMemory> {
     plan::MemoryTable::AvailableMemory s;
     s.free_vram = g_free_vram;
@@ -126,7 +129,8 @@ plan::MemoryTable::Backend make_backend() {
   return be;
 }
 
-void quote_return_bills_to_start(plan::MemoryTable& tbl, const std::vector<plan::MemoryNeeded::CandidateQuote>& outward,
+void quote_return_bills_to_start(test::ObservedMemoryTable& tbl,
+                                 const std::vector<plan::MemoryNeeded::CandidateQuote>& outward,
                                  const flyx_seq_layout& base_layout) {
   for (const auto& b : outward) {
     if (b.candidate_id == start_cand_id()) continue;
@@ -159,9 +163,9 @@ std::vector<plan::MemoryEntry> eight_experts() {
   return out;
 }
 
-plan::MemoryTable quoted_table(bool with_return_bills = true) {
+test::ObservedMemoryTable quoted_table(bool with_return_bills = true) {
   g_borrow_target.reset();
-  plan::MemoryTable full(make_backend());
+  test::ObservedMemoryTable full(make_backend());
   TestMT::set_entries(full, eight_experts());
   plan::MemorySizeCalculator shape;
   shape.moe_visits = 4;
@@ -209,7 +213,7 @@ const plan::QuotedCandidate* find_q(const std::vector<plan::QuotedCandidate>& qs
 
 void grid_and_eviction() {
   g_free_vram = 5ull << 30;
-  plan::MemoryTable full = quoted_table();
+  test::ObservedMemoryTable full = quoted_table();
   std::string reason;
   auto qs = plan::CandidateSource::enumerate(baked(), full, &reason);
   check(!qs.empty(), "grid enumerates (" + reason + ")");
@@ -245,14 +249,14 @@ void grid_and_eviction() {
 
 void tight_vram_drops_widths() {
   g_free_vram = 1536ull << 20;  // 1.5 GiB: only w=256 e=0 (1 GiB) + return (768 MiB) fits
-  plan::MemoryTable full = quoted_table();
+  test::ObservedMemoryTable full = quoted_table();
   auto qs = plan::CandidateSource::enumerate(baked(), full);
   check(!qs.empty(), "tight VRAM still enumerates the fitting width");
   for (const auto& q : qs) {
     check(q.plan.rows_per_pass == 256 && q.plan.experts_per_layer == 0, "wider widths drop when 0 experts fit");
   }
   g_free_vram = 512ull << 20;  // 0.5 GiB: nothing fits
-  plan::MemoryTable empty = quoted_table();
+  test::ObservedMemoryTable empty = quoted_table();
   std::string reason;
   check(plan::CandidateSource::enumerate(baked(), empty, &reason).empty() && !reason.empty(),
         "nothing fits anywhere: refused naming the gap");
@@ -260,7 +264,7 @@ void tight_vram_drops_widths() {
 }
 
 void unknown_refuses() {
-  plan::MemoryTable full = quoted_table();
+  test::ObservedMemoryTable full = quoted_table();
   // Unknown shared width: the own_row_buffers flag would change execution.
   plan::BakedState no_shared = baked();
   no_shared.shared_row_buffers = 0;
@@ -268,7 +272,7 @@ void unknown_refuses() {
   check(plan::CandidateSource::enumerate(no_shared, full, &reason).empty() && !reason.empty(),
         "unknown shared width refuses");
   // No issued bills: nothing to enumerate from.
-  plan::MemoryTable bare(make_backend());
+  test::ObservedMemoryTable bare(make_backend());
   check(plan::CandidateSource::enumerate(baked(), bare, &reason).empty() && !reason.empty(),
         "no authoritative bills refuses");
 }
@@ -276,7 +280,7 @@ void unknown_refuses() {
 void non_residency_bills_skipped() {
   g_free_vram = 9ull << 30;
   g_borrow_target = "B1";
-  plan::MemoryTable full(make_backend());
+  test::ObservedMemoryTable full(make_backend());
   TestMT::set_entries(full, eight_experts());
   plan::MemorySizeCalculator shape;
   shape.moe_visits = 4;
@@ -304,7 +308,7 @@ void non_residency_bills_skipped() {
         "borrow-target bills are not unit residencies");
 
   // pre_open bills are admission variants and are skipped too.
-  plan::MemoryTable pre_open_tbl(make_backend());
+  test::ObservedMemoryTable pre_open_tbl(make_backend());
   TestMT::set_entries(pre_open_tbl, eight_experts());
   TestMT::set_size_calculator(pre_open_tbl, shape);
   opts.borrow_target.reset();
@@ -321,7 +325,7 @@ void shadow_and_table_build() {
   g_free_vram = 5ull << 30;
   // Shadow tables still enumerate unit candidates (shadow_only only blocks apply_plan).
   auto be = make_backend();
-  plan::MemoryTable shadow_tbl(std::move(be), eight_experts(), [] {
+  test::ObservedMemoryTable shadow_tbl(std::move(be), eight_experts(), [] {
     plan::MemorySizeCalculator s;
     s.moe_visits = 4;
     s.topk = 2;
@@ -354,7 +358,7 @@ void shadow_and_table_build() {
   unquoted_be.move_bytes = [](const plan::QuoteRequest&) {
     return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{std::nullopt, std::nullopt};
   };
-  plan::MemoryTable unquoted_tbl(std::move(unquoted_be));
+  test::ObservedMemoryTable unquoted_tbl(std::move(unquoted_be));
   TestMT::set_entries(unquoted_tbl, eight_experts());
   plan::MemorySizeCalculator shape;
   shape.moe_visits = 4;
@@ -493,7 +497,7 @@ void loaded_stay_admission_and_per_layer_quoted_candidate_handoff() {
   be.move_bytes = [](const plan::QuoteRequest&) {
     return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{uint64_t(0), uint64_t(0)};
   };
-  plan::MemoryTable stay_tbl(std::move(be));
+  test::ObservedMemoryTable stay_tbl(std::move(be));
   TestMT::set_entries(stay_tbl, eight_experts());
   plan::MemorySizeCalculator shape;
   shape.moe_visits = 4;
@@ -657,7 +661,7 @@ void loaded_stay_admission_and_per_layer_quoted_candidate_handoff() {
 void exact_l2_quote_binding_and_no_host_kv_broadcast() {
   // Outward bills with mismatched prior_candidate_id are rejected.
   g_free_vram = 5ull << 30;
-  plan::MemoryTable full = quoted_table(/*with_return_bills=*/true);
+  test::ObservedMemoryTable full = quoted_table(/*with_return_bills=*/true);
   plan::BakedState wrong_start = baked();
   wrong_start.start_candidate_id = plan::format_candidate_id(
       1, 4, 2048, 0, 0, interfaces::PrefillOrder::pass_by_pass, interfaces::ColdExpertPath::gpu_reads_ram,
@@ -669,7 +673,7 @@ void exact_l2_quote_binding_and_no_host_kv_broadcast() {
 
   // Missing exact L2 return bill refuses (no expert-count-only fallback
   // even when baked.move_bytes has a matching (4 -> 8) entry!).
-  plan::MemoryTable no_return_tbl = quoted_table(/*with_return_bills=*/false);
+  test::ObservedMemoryTable no_return_tbl = quoted_table(/*with_return_bills=*/false);
   plan::BakedState with_count_fallback = baked();
   with_count_fallback.move_bytes = {plan::MoveByteQuote{4, 8, 0, 1ull << 30, false},
                                     plan::MoveByteQuote{0, 8, 0, 2ull << 30, false}};
@@ -708,7 +712,7 @@ void exact_l2_quote_binding_and_no_host_kv_broadcast() {
     r.committed_sessions = 1;
     return std::vector<plan::QuoteRequest>{r};
   };
-  plan::MemoryTable no_kv_parts_tbl(std::move(host_kv_be));
+  test::ObservedMemoryTable no_kv_parts_tbl(std::move(host_kv_be));
   // Matrix has ONLY moe_expert cells — ZERO kv_part cells!
   TestMT::set_entries(no_kv_parts_tbl, eight_experts());
   plan::MemorySizeCalculator shape;
@@ -768,7 +772,7 @@ void exact_l2_quote_binding_and_no_host_kv_broadcast() {
       r.committed_sessions = 1;
       return std::vector<plan::QuoteRequest>{r};
     };
-    plan::MemoryTable split_tbl(std::move(split_be));
+    test::ObservedMemoryTable split_tbl(std::move(split_be));
     auto entries = eight_experts();
     plan::MemoryEntry kvp;
     kvp.layer = 0;
@@ -828,7 +832,7 @@ void non_power_of_two_exact_fused_widths_preserved() {
   be.move_bytes = [](const plan::QuoteRequest&) {
     return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{uint64_t(0), uint64_t(0)};
   };
-  plan::MemoryTable tbl(std::move(be));
+  test::ObservedMemoryTable tbl(std::move(be));
   TestMT::set_entries(tbl, eight_experts());
   plan::MemorySizeCalculator shape;
   shape.moe_visits = 4;

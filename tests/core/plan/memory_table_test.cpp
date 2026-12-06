@@ -9,10 +9,7 @@
 #include <type_traits>
 #include "core/interfaces/options.h"
 #include "core/plan/memory_table.h"
-#include "core/plan/rank_candidates.h"
-#include "models/layer_work.h"
 #include "tests/common/check.h"
-#include "tests/common/l3_quote_test_helpers.h"
 #include "tests/common/memory_table_test_adapter.h"
 
 using namespace flyx;
@@ -193,10 +190,6 @@ struct SnapTable {
       for (const auto& c : out->candidates) record_observed_source(c.candidate_id, req);
     }
     return out;
-  }
-  template <class... Args>
-  auto issue_rank_quote(Args&&... args) const {
-    return mt.issue_rank_quote(std::forward<Args>(args)...);
   }
   bool check_plan(
       uint64_t qv, const std::string& qid, bool bar, std::string* err = nullptr,
@@ -386,12 +379,6 @@ plan::QuoteRequest canned_request() {
 }
 
 }  // namespace
-
-bool refused_with(const std::vector<plan::RejectedCandidate>& refused, const std::string& want) {
-  for (const auto& f : refused)
-    if (f.reason.find(want) != std::string::npos) return true;
-  return false;
-}
 
 bool near(double a, double b, double eps = 1e-6) { return std::fabs(a - b) <= eps; }
 
@@ -629,69 +616,6 @@ int main() {
         for (const auto& c : need->candidates) {
           check(c.kv_full_precision_rows == 64, "every quote binds effective 64");
           check(c.candidate_id.find("/S64/") != std::string::npos, "every id carries /S64/");
-        }
-        // L2 issues one real L3 quote per authoritative bill. An empty
-        // SpeedTable refuses every priced stage with its unmeasured scope
-        // named; time never falls back to peak rates.
-        plan::SpeedTable no_speed = flyx::test::l3_empty_speed();
-        std::vector<plan::CandidateQuote> l3_all;
-        bool all_issued = true;
-        std::string first_issue_reason;
-        for (const auto& c : need->candidates) {
-          auto geo = flyx::test::l3_stay_geo(c, 512, 0, 64, 1, 1.0);  // stipulated yield
-          std::string issue_reason;
-          auto l3 = full.issue_rank_quote(c, geo, flyx::test::l3_test_work_source(), &issue_reason);
-          if (!l3) {
-            all_issued = false;
-            if (first_issue_reason.empty()) first_issue_reason = issue_reason;
-            continue;
-          }
-          check(l3->epoch == need->quote_version, "issued quote epoch matches the snapshot");
-          check(l3->quote_id == c.quote_id, "issued quote carries the canonical bill quote_id");
-          check(l3->issued_quote.valid() && l3->issued_quote.epoch() == need->quote_version &&
-                    l3->issued_quote.quote_id() == c.quote_id,
-                "issued quote holds a real L2 IssuedQuote bound to (epoch, quote_id)");
-          check(l3->candidate_id == c.candidate_id, "issued quote carries the lossless candidate_id");
-          l3_all.push_back(std::move(*l3));
-        }
-        check(all_issued, "all 16 bills issue real L2 quotes (" + first_issue_reason + ")");
-        if (all_issued) {
-          plan::RankInputs rank_in;
-          rank_in.speed = no_speed;
-          rank_in.candidates = l3_all;
-          rank_in.request_work.prompt_rows = 512;
-          rank_in.request_work.reused_prefix = 0;
-          rank_in.request_work.remaining_decode_tokens = 64;
-          rank_in.request_work.decode_rows = 1;
-          rank_in.request_work.tokens_per_round = 1.0;
-          rank_in.cpu_threads = 1;
-          std::vector<plan::RejectedCandidate> refused;
-          std::vector<plan::MeasuredTimeDiff> diffs;
-          auto ranked = plan::rank_candidates(rank_in, &refused, &diffs);
-          check(ranked.empty() && refused.size() == l3_all.size(),
-                "empty SpeedTable refuses every issued quote with its unmeasured scope");
-          // Positive path: fake measured compute samples for every stage, plus
-          // measured fixed costs (transfer rates stay unmeasured on purpose:
-          // fully resident candidates move nothing). Per-stage time is
-          // width-independent here, so the 512-wide pass (one pass) beats two
-          // 256-wide passes on pass count alone.
-          plan::SpeedTable fake_speed = flyx::test::l3_speed_with_rates(2);
-          for (const auto& l3 : l3_all) {
-            flyx::test::l3_add_fake_compute_samples(fake_speed, l3, [](int) { return 1.0; }, 1);
-          }
-          rank_in.speed = fake_speed;
-          std::vector<plan::RejectedCandidate> refused2;
-          auto ranked2 = plan::rank_candidates(rank_in, &refused2, nullptr);
-          check(ranked2.size() == l3_all.size(), "measured stages rank all 16 issued quotes");
-          if (ranked2.size() == l3_all.size()) {
-            for (const auto& p : ranked2) {
-              check(p.whole_ms.has_value() && *p.whole_ms > 0, "every ranked candidate has non-zero whole_ms");
-              check(p.candidate_id.find("/S64/") != std::string::npos, "ranked id carries /S64/");
-              check(p.quote_epoch == need->quote_version, "ranked quote epoch matches the snapshot");
-            }
-            check(ranked2.front().rows_per_pass == 512, "wider pass wins overall (fewer passes)");
-            check(*ranked2.front().whole_ms < *ranked2.back().whole_ms, "front is strictly the cheapest");
-          }
         }
       }
     }
@@ -1383,33 +1307,6 @@ int main() {
       std::string reason;
       auto q = full.memory_needed(single_req(), &reason);
       check(q.has_value(), "off-GPU PLE byte quote succeeds in L2 without pcie_bytes_per_ms");
-      if (q) {
-        // L3 prices the real L2-issued quote with a measurement-only
-        // SpeedTable: the off-GPU PLE transfer has no measured rate, so
-        // ranking refuses with the unmeasured scope named.
-        const auto& bills = q->candidates[0];
-        auto geo = flyx::test::l3_stay_geo(bills, 1024, 0, 1, 1, 1.0);
-        std::string issue_reason;
-        auto l3 = full.issue_rank_quote(bills, geo, flyx::test::l3_test_work_source(), &issue_reason);
-        check(l3.has_value(), "PLE bill issues a real L2 quote (" + issue_reason + ")");
-        if (l3) {
-          check(l3->bytes_counted_by == interfaces::BytesCountedBy::estimate,
-                "unmodeled PLE work labels the issued quote estimate");
-          plan::RankInputs rank_in;
-          rank_in.speed = flyx::test::l3_empty_speed();
-          rank_in.candidates = {*l3};
-          rank_in.request_work.prompt_rows = 1024;
-          rank_in.request_work.reused_prefix = 0;
-          rank_in.request_work.remaining_decode_tokens = 1;
-          rank_in.request_work.decode_rows = 1;
-          rank_in.request_work.tokens_per_round = 1.0;
-          rank_in.cpu_threads = 1;
-          std::vector<plan::RejectedCandidate> rej;
-          auto ranked = plan::rank_candidates(rank_in, &rej, nullptr);
-          check(ranked.empty() && rej.size() == 1,
-                "L3 refuses off-GPU PLE traffic without measured transfer rates");
-        }
-      }
     }
     {
       plan::MemoryEntry target;
@@ -1445,30 +1342,6 @@ int main() {
       std::string reason;
       auto q = full.memory_needed(single_req(), &reason);
       check(q.has_value(), "drafter byte quote succeeds in L2 without pcie_bytes_per_ms");
-      if (q) {
-        // Decode-only bill: the drafter's link traffic has no measured rate,
-        // so measurement-only ranking refuses with the scope named.
-        const auto& bills = q->candidates[0];
-        auto geo = flyx::test::l3_stay_geo(bills, 0, 0, 1, 1, 1.0);
-        std::string issue_reason;
-        auto l3 = full.issue_rank_quote(bills, geo, flyx::test::l3_test_work_source(), &issue_reason);
-        check(l3.has_value(), "drafter bill issues a real L2 quote (" + issue_reason + ")");
-        if (l3) {
-          plan::RankInputs rank_in;
-          rank_in.speed = flyx::test::l3_empty_speed();
-          rank_in.candidates = {*l3};
-          rank_in.request_work.prompt_rows = 0;
-          rank_in.request_work.reused_prefix = 0;
-          rank_in.request_work.remaining_decode_tokens = 1;
-          rank_in.request_work.decode_rows = 1;
-          rank_in.request_work.tokens_per_round = 1.0;
-          rank_in.cpu_threads = 1;
-          std::vector<plan::RejectedCandidate> rej;
-          auto ranked = plan::rank_candidates(rank_in, &rej, nullptr);
-          check(ranked.empty() && rej.size() == 1,
-                "L3 refuses drafter link traffic without measured transfer rates");
-        }
-      }
     }
     // Finding 5: L2 quotes succeed without any PCIe or disk rate fields.
     {
@@ -1815,30 +1688,6 @@ int main() {
         std::string r;
         auto q = full.memory_needed(single_req(), &r);
         check(q.has_value(), "nonzero MTP traffic quotes in L2 without link rate");
-        if (q) {
-          // Measurement-only L3: the MTP transfer work has no measured
-          // transfer rate in the SpeedTable, so ranking refuses.
-          const auto& bills = q->candidates[0];
-          auto geo = flyx::test::l3_stay_geo(bills, 1024, 0, 1, 1, 1.0);
-          std::string issue_reason;
-          auto l3 = full.issue_rank_quote(bills, geo, flyx::test::l3_test_work_source(), &issue_reason);
-          check(l3.has_value(), "MTP bill issues a real L2 quote (" + issue_reason + ")");
-          if (l3) {
-            plan::RankInputs rank_in;
-            rank_in.speed = flyx::test::l3_empty_speed();
-            rank_in.candidates = {*l3};
-            rank_in.request_work.prompt_rows = 1024;
-            rank_in.request_work.reused_prefix = 0;
-            rank_in.request_work.remaining_decode_tokens = 1;
-            rank_in.request_work.decode_rows = 1;
-            rank_in.request_work.tokens_per_round = 1.0;
-            rank_in.cpu_threads = 1;
-            std::vector<plan::RejectedCandidate> rej;
-            auto ranked = plan::rank_candidates(rank_in, &rej, nullptr);
-            check(ranked.empty() && rej.size() == 1,
-                  "L3 refuses nonzero MTP traffic without measured transfer rates");
-          }
-        }
       }
       // Valid MTP terms pass through.
       {
@@ -1992,34 +1841,6 @@ int main() {
         std::string r;
         auto q = full.memory_needed(req_d, &r);
         check(q.has_value(), "Finding 5: L2 quotes non-estimate nonzero disk reads with no L2 rate");
-        if (q) {
-          // Measurement-only L3: disk-resident PLE work is not modeled in
-          // target LayerWork, so the issued quote is labeled estimate and can
-          // never authorize execution, with or without a measured disk rate.
-          const auto& bills = q->candidates[0];
-          auto geo = flyx::test::l3_stay_geo(bills, 1024, 0, 0, 0, 0.0);
-          std::string issue_reason;
-          auto l3 = full.issue_rank_quote(bills, geo, flyx::test::l3_test_work_source(), &issue_reason);
-          check(l3.has_value(), "Finding 5: disk bill issues a real L2 quote (" + issue_reason + ")");
-          if (l3) {
-            check(l3->bytes_counted_by == interfaces::BytesCountedBy::estimate,
-                  "Finding 5: unmodeled disk-resident work labels the quote estimate");
-            plan::SpeedTable disk_speed = flyx::test::l3_speed_with_rates();
-            flyx::test::l3_add_fake_compute_samples(disk_speed, *l3, [](int) { return 1.0; }, 1);
-            plan::RankInputs rank_in;
-            rank_in.speed = disk_speed;
-            rank_in.candidates = {*l3};
-            rank_in.request_work.prompt_rows = 1024;
-            rank_in.request_work.reused_prefix = 0;
-            rank_in.request_work.remaining_decode_tokens = 0;
-            rank_in.cpu_threads = 1;
-            std::vector<plan::RejectedCandidate> rej;
-            auto ranked = plan::rank_candidates(rank_in, &rej, nullptr);
-            check(ranked.size() == 1 && ranked[0].has_estimates &&
-                      !ranked[0].authorized_for_execution,
-                  "Finding 5: priced disk quote ranks labeled estimate, never authorized");
-          }
-        }
       }
       // Disk table with valid disk reads passes through separately from PCIe link traffic and works without PCIe link rate!
       {
@@ -3251,42 +3072,6 @@ int main() {
             "mixed batch ids encode the layer counts losslessly");
       check(one.device_bytes == 90 && two.device_bytes == 100,
             "mixed batch carries per-candidate bills (90 vs 100 device bytes)");
-      // Standalone order first: issue, sample, and rank each bill alone.
-      std::vector<plan::OffloadCandidate> alone;
-      plan::SpeedTable fake_speed = flyx::test::l3_speed_with_rates(3);
-      std::vector<plan::CandidateQuote> l3_both;
-      for (const auto& qc : need->candidates) {
-        auto geo = flyx::test::l3_stay_geo(qc, 256, 0, 0, 0, 0.0);
-        std::string issue_reason;
-        auto l3 = full.issue_rank_quote(qc, geo, flyx::test::l3_test_work_source(), &issue_reason);
-        check(l3.has_value(), "mixed batch member issues (" + issue_reason + ")");
-        if (!l3) continue;
-        flyx::test::l3_add_fake_compute_samples(fake_speed, *l3, [](int) { return 2.0; }, 1);
-        l3_both.push_back(*l3);
-        plan::RankInputs single_in;
-        single_in.speed = fake_speed;
-        single_in.candidates = {*l3};
-        single_in.request_work.prompt_rows = 256;
-        single_in.cpu_threads = 1;
-        const auto sr = plan::rank_candidates(single_in, nullptr, nullptr);
-        check(sr.size() == 1, "mixed batch member ranks alone");
-        if (sr.size() == 1) alone.push_back(sr[0]);
-      }
-      // Joint ranking of the same issued quotes matches standalone order.
-      plan::RankInputs joint_in;
-      joint_in.speed = fake_speed;
-      joint_in.candidates = l3_both;
-      joint_in.request_work.prompt_rows = 256;
-      joint_in.cpu_threads = 1;
-      const auto ranked = plan::rank_candidates(joint_in, nullptr, nullptr);
-      std::sort(alone.begin(), alone.end(), [](const plan::OffloadCandidate& x, const plan::OffloadCandidate& y) {
-        if (*x.whole_ms != *y.whole_ms) return *x.whole_ms < *y.whole_ms;
-        return x.candidate_id < y.candidate_id;
-      });
-      check(ranked.size() == 2 && alone.size() == 2 && ranked[0].candidate_id == alone[0].candidate_id &&
-                ranked[1].candidate_id == alone[1].candidate_id && near(*ranked[0].whole_ms, *alone[0].whole_ms) &&
-                near(*ranked[1].whole_ms, *alone[1].whole_ms),
-            "mixed batch ranks matching standalone order and whole_ms");
     }
   }
 
@@ -3542,26 +3327,6 @@ int main() {
     check(qok.has_value() && qok->candidates[0].main_model_non_expert_ram_bytes == 90 &&
               qok->candidates[0].main_model_cold_expert_ram_bytes == 10,
           "mixed bill carries disjoint general 90 + cold 10 breakdown");
-    if (qok) {
-      // General host-weight terms let the mixed bill price: issue the real
-      // L2 quote and rank it against measured compute samples.
-      const auto& bills = qok->candidates[0];
-      auto geo = flyx::test::l3_stay_geo(bills, 256, 0, 0, 0, 0.0);
-      std::string issue_reason;
-      auto l3 = full2.issue_rank_quote(bills, geo, flyx::test::l3_test_work_source(), &issue_reason);
-      check(l3.has_value(), "mixed bill issues a real L2 quote (" + issue_reason + ")");
-      if (l3) {
-        plan::SpeedTable speed = flyx::test::l3_speed_with_rates();
-        flyx::test::l3_add_fake_compute_samples(speed, *l3, [](int) { return 5.0; }, 1);
-        plan::RankInputs rank_in;
-        rank_in.speed = speed;
-        rank_in.candidates = {*l3};
-        rank_in.request_work.prompt_rows = 256;
-        rank_in.cpu_threads = 1;
-        auto ranked = plan::rank_candidates(rank_in, nullptr, nullptr);
-        check(ranked.size() == 1, "general terms allow mixed bill to price and rank");
-      }
-    }
   }
 
   {  // Vision vs PLE strict separation (L2).
@@ -4789,27 +4554,14 @@ int main() {
       std::string q2_err;
       auto q2 = tbl.memory_needed(req, &q2_err);
       check(q2.has_value() && q2->candidates.size() == 1, "#7a: 2-session L2 quotes cleanly (" + q2_err + ")");
-      if (q2) {
-        auto geo = flyx::test::l3_stay_geo(q2->candidates[0], 256, 0, 0, 0, 0.0);
-        auto l3 = tbl.issue_rank_quote(q2->candidates[0], geo, flyx::test::l3_test_work_source());
-        check(l3.has_value() && !l3->prefill.fits &&
-                  l3->prefill.budget_reason.find("VRAM") != std::string::npos,
-              "#7a: L3 issue_rank_quote rejects 2-session admission + return (2192 > 2048) with VRAM reason");
-      }
 
       req.committed_sessions = 1;  // 1000 + 500 + 16 + 176 = 1692 <= 2048
       std::string q1_err;
       auto q1 = tbl.memory_needed(req, &q1_err);
       check(q1.has_value(), "#7a: 1-session L2 quotes cleanly (" + q1_err + ")");
-      if (q1) {
-        auto geo = flyx::test::l3_stay_geo(q1->candidates[0], 256, 0, 0, 0, 0.0);
-        auto l3 = tbl.issue_rank_quote(q1->candidates[0], geo, flyx::test::l3_test_work_source());
-        check(l3.has_value() && l3->prefill.fits && l3->decode.fits,
-              "#7a: 1-session admission + return (1692 <= 2048) fits cleanly");
-      }
     }
 
-    // (#7b) Post-open replacement uses incremental bill (upload + growth + ws + fence), NOT full device_bytes.
+    // (#7b) Post-open replacement L2 quote carries incremental bill (upload + growth + ws + fence).
     {
       uint64_t live_free = 200;
       SnapBackend be;
@@ -4847,272 +4599,6 @@ int main() {
       std::string q_err;
       auto q = tbl.memory_needed(req, &q_err);
       check(q.has_value(), "#7b: post-open L2 quotes cleanly (" + q_err + ")");
-      if (q) {
-        auto geo = flyx::test::l3_stay_geo(q->candidates[0], 256, 0, 0, 0, 0.0);
-        auto l3 = tbl.issue_rank_quote(q->candidates[0], geo, flyx::test::l3_test_work_source());
-        check(l3.has_value() && l3->prefill.fits,
-              "#7b: L3 post-open fits checks incremental bill (100 <= 200), not full device_bytes (2000)");
-      }
-      live_free = 90;  // incremental 100 > 90
-      std::string qs_err;
-      auto q_short = tbl.memory_needed(req, &qs_err);
-      if (q_short) {
-        auto geo = flyx::test::l3_stay_geo(q_short->candidates[0], 256, 0, 0, 0, 0.0);
-        auto l3 = tbl.issue_rank_quote(q_short->candidates[0], geo, flyx::test::l3_test_work_source());
-        check(l3.has_value() && !l3->prefill.fits,
-              "#7b: L3 post-open refuses when incremental peak exceeds live free VRAM (100 > 90)");
-      }
-    }
-
-    // (#8) Span exceeding max_ctx MUST refuse BEFORE requesting layer work (0 work calls).
-    // (#9) Shadow table propagates shadow_only = true across L2 -> L3.
-    // (#10) Post-prefill decode re-issuance preserves authenticated completed-prefill reference across epochs.
-    {
-      uint64_t live_free = 8192;
-      SnapBackend be;
-      be.resource_snapshot = [&]() -> std::optional<plan::MemoryTable::AvailableMemory> {
-        plan::MemoryTable::AvailableMemory s;
-        s.free_vram = live_free;
-        s.pinned_host_budget = 16ull << 30;
-        s.pageable_host_budget = 16ull << 30;
-        return s;
-      };
-      be.main_model_memory = [](const plan::QuoteRequest&) -> std::optional<plan::MemoryTable::MainModelMemory> {
-        return plan::MemoryTable::MainModelMemory{1000, 0, 0};
-      };
-      be.seq_size = [](const plan::QuoteRequest& r) -> std::optional<flyx_seq_size> {
-        flyx_seq_size s{};
-        s.device = 100;
-        s.device_positions = r.layout.device_positions;
-        return s;
-      };
-      be.workspace_quote = [](const plan::QuoteRequest&) -> std::optional<uint64_t> { return 16; };
-      be.move_bytes = [](const plan::QuoteRequest&) {
-        return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{0ull, 0ull};
-      };
-
-      plan::MemoryTable::ObservedSizing obs;
-      plan::MemoryTable::ObservedCandidateSizing oc;
-      auto r_e1 = canned_request();
-      r_e1.gpu_layers = 1;
-      r_e1.gpu_experts_per_layer = 0;
-      r_e1.rows_per_pass = 256;
-      r_e1.layout.max_ctx = 4096;
-      r_e1.pre_open = false;
-      r_e1.committed_sessions = 1;
-      r_e1.return_bytes = 0;
-      oc.request = r_e1;
-      oc.main_model_memory = plan::MemoryTable::MainModelMemory{1000, 0, 0};
-      oc.seq_size = flyx_seq_size{};
-      oc.seq_size->device = 100;
-      oc.seq_size->device_positions = 2048;
-      oc.workspace_quote = 16;
-      oc.move_bytes = std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{0ull, 0ull};
-      obs.candidates.push_back(oc);
-
-      auto r_e2 = r_e1;
-      r_e2.rows_per_pass = 512;
-      r_e2.current_candidate_id = "L1/E0/D2048/H0/S1024/R256";
-      r_e2.source_layout = r_e1.layout;
-      auto oc2 = oc;
-      oc2.request = r_e2;
-      oc2.prior_seq_size = oc.seq_size;
-      oc2.prior_main_model_memory = oc.main_model_memory;
-      obs.candidates.push_back(oc2);
-
-      plan::MemoryTable real_tbl(obs, {dense}, plan::MemorySizeCalculator{}, {}, /*shadow_only=*/false);
-      plan::MemoryTable shadow_tbl(obs, {dense}, plan::MemorySizeCalculator{}, {}, /*shadow_only=*/true);
-
-      plan::MemoryTable::AvailableMemory avail;
-      avail.free_vram = 8192;
-      avail.free_vram_known = true;
-      avail.pinned_host_budget = 16ull << 30;
-      avail.pageable_host_budget = 16ull << 30;
-
-      // #8: span = 3000 + 1000 + 200 = 4200 > max_ctx=4096 -> 0 layer work calls.
-      auto q1 = real_tbl.memory_needed(r_e1, avail);
-      check(q1.has_value(), "#8/#10: epoch-1 L2 quote succeeds");
-      if (q1) {
-        int work_calls = 0;
-        auto base_work = flyx::test::l3_test_work_source();
-        plan::MemoryTable::LayerWorkSource counting_work = [&](const interfaces::LayerWorkInput& in) {
-          ++work_calls;
-          return base_work(in);
-        };
-        auto geo_over = flyx::test::l3_stay_geo(q1->candidates[0], 1000, 3000, 200, 1, 1.0);
-        std::string span_err;
-        auto l3_over = real_tbl.issue_rank_quote(q1->candidates[0], geo_over, counting_work, &span_err);
-        check(!l3_over.has_value() && work_calls == 0 && span_err.find("max_ctx") != std::string::npos,
-              "#8: span > max_ctx refuses BEFORE requesting layer work (work_calls=" + std::to_string(work_calls) +
-                  ", err=" + span_err + ")");
-
-        // #9: shadow_tbl sets shadow_only = true on issued CandidateQuote.
-        auto qs = shadow_tbl.memory_needed(r_e1, avail);
-        if (qs) {
-          auto gs = flyx::test::l3_stay_geo(qs->candidates[0], 256, 0, 16, 1, 1.0);
-          auto l3_s = shadow_tbl.issue_rank_quote(qs->candidates[0], gs, flyx::test::l3_test_work_source());
-          check(l3_s.has_value() && l3_s->shadow_only,
-                "#9: shadow MemoryTable carries shadow_only=true into L3 CandidateQuote");
-        }
-
-        // #10 + Backlog 7: speculative issue_rank_quote does NOT populate issued_rank_history_;
-        // only explicit record_completed_prefill records a completed prefill, replacements
-        // evict the superseded entry cleanly across epochs, and expire_completed_prefill removes it.
-        check(real_tbl.completed_prefill_history_size() == 0,
-              "Backlog 7: speculative issue_rank_quote before completion does not accumulate rank history");
-        auto geo_ok = flyx::test::l3_stay_geo(q1->candidates[0], 256, 0, 16, 1, 1.0);
-        auto old_l3 = real_tbl.issue_rank_quote(q1->candidates[0], geo_ok, flyx::test::l3_test_work_source());
-        check(old_l3.has_value() && old_l3->epoch == 1 && !old_l3->completed_prefill_quote.has_value(),
-              "#10: initial L3 prefill quote issued at epoch 1");
-        check(real_tbl.completed_prefill_history_size() == 0,
-              "Backlog 7: calling issue_rank_quote alone inserts 0 entries into issued_rank_history_");
-        if (old_l3) {
-          real_tbl.advance_quote_version();  // simulate epoch advance (wipes current issued_quotes_)
-          avail.free_vram = 8190;
-          auto q2 = real_tbl.memory_needed(r_e2, avail);
-          check(q2.has_value() && q2->quote_version > old_l3->epoch,
-                "#10: epoch advanced cleanly before post-prefill decode re-issuance");
-          if (q2) {
-            plan::MemoryTable::RankQuoteGeometry rep_geo;
-            rep_geo.reused_prefix = 256;
-            rep_geo.prompt_rows = 0;
-            rep_geo.remaining_decode_tokens = 16;
-            rep_geo.decode_rows = 1;
-            rep_geo.tokens_per_round = 1.0;
-            rep_geo.cpu_threads = 1;
-            rep_geo.current_placement = old_l3->prefill.placement;
-
-            plan::Placement dec_p = old_l3->prefill.placement;
-            dec_p.rows_per_pass = 512;
-            plan::PlacementChangeQuote edge;
-            edge.feasible = true;
-            edge.from_placement = old_l3->prefill.placement;
-            edge.to_placement = dec_p;
-            edge.capacity_known = true;
-            edge.download_bytes = 0;
-            edge.upload_bytes = 0;
-            edge.return_bytes = 0;
-            edge.measured_elapsed_ms = 0.0;
-
-            constexpr uint64_t kBaseReq = 100;
-
-            // Round 3 Backlog 2: request_id == 0 is explicitly rejected (no implicit shared default key).
-            real_tbl.record_completed_prefill(*old_l3, 0);
-            check(real_tbl.completed_prefill_history_size() == 0,
-                  "Round 3 Backlog 2: record_completed_prefill ignores request_id==0");
-            std::string zero_req_err;
-            check(!real_tbl.issue_rank_replacement_quote(
-                      *old_l3, q2->candidates[0], rep_geo, edge, flyx::test::l3_test_work_source(), 0, &zero_req_err)
-                       .has_value(),
-                  "Round 3 Backlog 2: issue_rank_replacement_quote rejects request_id==0 (" + zero_req_err + ")");
-
-            std::string unrecorded_err;
-            check(!real_tbl.issue_rank_replacement_quote(
-                      *old_l3, q2->candidates[0], rep_geo, edge, flyx::test::l3_test_work_source(), kBaseReq,
-                      &unrecorded_err)
-                       .has_value(),
-                  "Backlog 7: uncompleted speculative L3 quote cannot mint replacement (" + unrecorded_err + ")");
-
-            // Mark prefill completed explicitly.
-            real_tbl.record_completed_prefill(*old_l3, kBaseReq);
-            check(real_tbl.completed_prefill_history_size() == 1,
-                  "Backlog 7: record_completed_prefill registers exactly 1 completed prefill entry");
-
-            std::string rep_err;
-            auto rep = real_tbl.issue_rank_replacement_quote(
-                *old_l3, q2->candidates[0], rep_geo, edge, flyx::test::l3_test_work_source(), kBaseReq, &rep_err);
-            check(rep.has_value() && rep->epoch > old_l3->epoch &&
-                      rep->completed_prefill_quote.has_value() &&
-                      rep->completed_prefill_quote->epoch() == old_l3->epoch &&
-                      rep->completed_prefill_quote->quote_id() == old_l3->quote_id &&
-                      !rep->completed_prefill_quote->is_replacement(),
-                  "#10: issue_rank_replacement_quote succeeds across epoch change & preserves completed_prefill_quote (" +
-                      rep_err + ")");
-            check(real_tbl.completed_prefill_history_size() == 1,
-                  "Backlog 7: replacement evicts superseded entry so history size stays bounded at 1");
-
-            // Verify a forged/stripped old_l3 without IssuedQuote refuses.
-            auto forged_old = *old_l3;
-            forged_old.issued_quote = plan::IssuedQuote{};
-            std::string forge_err;
-            check(!real_tbl.issue_rank_replacement_quote(
-                      forged_old, q2->candidates[0], rep_geo, edge, flyx::test::l3_test_work_source(), kBaseReq,
-                      &forge_err)
-                       .has_value(),
-                  "#10: forged old quote without authenticated IssuedQuote refuses (" + forge_err + ")");
-
-            // Expire active completed-prefill entry cleanly when request finishes.
-            if (rep) {
-              real_tbl.expire_completed_prefill(rep->epoch, rep->quote_id, kBaseReq);
-              check(real_tbl.completed_prefill_history_size() == 0,
-                    "Backlog 7: expire_completed_prefill clears entry cleanly (size=0)");
-              real_tbl.advance_quote_version();
-              auto q3 = real_tbl.memory_needed(r_e2, avail);
-              if (q3) {
-                auto expired_rep = real_tbl.issue_rank_replacement_quote(
-                    *rep, q3->candidates[0], rep_geo, std::nullopt, flyx::test::l3_test_work_source(), kBaseReq,
-                    &rep_err);
-                check(!expired_rep.has_value(),
-                      "Backlog 7: expired entry can no longer be replaced (" + rep_err + ")");
-              }
-            }
-
-            // Round 2 Backlog 4: concurrent live requests sharing one issued quote have independent
-            // completed-prefill entries keyed by request_id — replacing or expiring request 1 MUST NOT
-            // remove request 2's completed-prefill reference.
-            {
-              constexpr uint64_t kReq1 = 1;
-              constexpr uint64_t kReq2 = 2;
-              real_tbl.record_completed_prefill(*old_l3, kReq1);
-              real_tbl.record_completed_prefill(*old_l3, kReq2);
-              check(real_tbl.completed_prefill_history_size() == 2,
-                    "Backlog 4: two live requests sharing old_l3 register 2 independent history entries");
-
-              real_tbl.advance_quote_version();
-              auto q_shared = real_tbl.memory_needed(r_e2, avail);
-              check(q_shared.has_value(), "Backlog 4: fresh bills quoted for concurrent replacement");
-              if (q_shared) {
-                std::string r1_err;
-                auto rep1 = real_tbl.issue_rank_replacement_quote(
-                    *old_l3, q_shared->candidates[0], rep_geo, edge, flyx::test::l3_test_work_source(), kReq1, &r1_err);
-                check(rep1.has_value() && real_tbl.completed_prefill_history_size() == 2,
-                      "Backlog 4: replacing request 1 keeps request 2's completed-prefill entry intact (" + r1_err + ")");
-
-                if (rep1) {
-                  real_tbl.expire_completed_prefill(rep1->epoch, rep1->quote_id, kReq1);
-                  check(real_tbl.completed_prefill_history_size() == 1,
-                        "Backlog 4: expiring request 1 leaves request 2's entry intact (size=1)");
-                }
-
-                // Request 1 can no longer replace using old_l3.
-                std::string r1_again_err;
-                auto rep1_again = real_tbl.issue_rank_replacement_quote(
-                    *old_l3, q_shared->candidates[0], rep_geo, edge, flyx::test::l3_test_work_source(), kReq1,
-                    &r1_again_err);
-                check(!rep1_again.has_value(),
-                      "Backlog 4: expired request 1 cannot reuse old_l3 (" + r1_again_err + ")");
-
-                // Request 2 STILL succeeds replacing from the same shared old_l3.
-                std::string r2_err;
-                auto rep2 = real_tbl.issue_rank_replacement_quote(
-                    *old_l3, q_shared->candidates[0], rep_geo, edge, flyx::test::l3_test_work_source(), kReq2, &r2_err);
-                check(rep2.has_value() && rep2->completed_prefill_quote.has_value() &&
-                          rep2->completed_prefill_quote->epoch() == old_l3->epoch &&
-                          rep2->completed_prefill_quote->quote_id() == old_l3->quote_id &&
-                          real_tbl.completed_prefill_history_size() == 1,
-                      "Backlog 4: request 2 still replaces cleanly after request 1 replaced and expired (" + r2_err +
-                          ")");
-
-                if (rep2) {
-                  real_tbl.expire_completed_prefill(rep2->epoch, rep2->quote_id, kReq2);
-                  check(real_tbl.completed_prefill_history_size() == 0,
-                        "Backlog 4: expiring request 2 clears remaining entry cleanly (size=0)");
-                }
-              }
-            }
-          }
-        }
-      }
     }
   }
 

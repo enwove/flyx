@@ -15,19 +15,18 @@ namespace {
 // SpeedTable with a single measured pinned H2D rate (bytes/ms) for every size: time = bytes / rate.
 plan::SpeedTable speed_with_rate(double bytes_per_ms) {
   plan::SpeedTable s;
-  plan::PcieRates::Point p;
-  p.bytes = 1 << 20;
-  plan::SpeedTableValue v;
-  v.value = bytes_per_ms;
-  v.counted_by = plan::TimeCountedBy::measurement;
-  v.sample_count = 4;
-  p.rate = v;
-  s.pcie.h2d_pinned.push_back(p);
-  // A second point so the two-rule bound interpolates at every test size.
-  plan::PcieRates::Point q = p;
-  q.bytes = 1 << 30;
-  q.rate = v;
-  s.pcie.h2d_pinned.push_back(q);
+  plan::MeasurementSeries ms;
+  ms.varies = plan::MeasurementSeries::Varies::bytes;
+  ms.device = interfaces::WorkStage::Device::pcie_h2d;
+  ms.host_memory_class = plan::HostMemoryClass::pinned;
+  ms.cpu_threads = 1;
+  const double b1 = double(1 << 20);
+  const double b2 = double(1 << 30);
+  ms.points = {
+      {0, 0, 0, b1, b1 / bytes_per_ms, b1 / bytes_per_ms, 4, 0.0},
+      {0, 0, 0, b2, b2 / bytes_per_ms, b2 / bytes_per_ms, 4, 0.0},
+  };
+  s.measurement_series.push_back(std::move(ms));
   return s;
 }
 
@@ -120,10 +119,20 @@ void two_rule_interpolation_and_stop_on_unfit() {
   // 2) Greedy fill stops at the first highest-ratio block that does not fit (never skips to smaller blocks).
   // 3) Block byte sizes and host storage class are read from MemoryTable when blocks omit bytes.
   plan::SpeedTable speed;
-  speed.pcie.h2d_pinned.push_back(
-      {1ull << 20, {1e7, plan::TimeCountedBy::measurement, 4, "pcie", false}});
-  speed.pcie.h2d_pinned.push_back(
-      {4ull << 20, {2e7, plan::TimeCountedBy::measurement, 4, "pcie", false}});
+  {
+    plan::MeasurementSeries ms;
+    ms.varies = plan::MeasurementSeries::Varies::bytes;
+    ms.device = interfaces::WorkStage::Device::pcie_h2d;
+    ms.host_memory_class = plan::HostMemoryClass::pinned;
+    ms.cpu_threads = 1;
+    const double b1 = double(1ull << 20);
+    const double b2 = double(4ull << 20);
+    ms.points = {
+        {0, 0, 0, b1, b1 / 1e7, b1 / 1e7, 4, 0.0},
+        {0, 0, 0, b2, b2 / 2e7, b2 / 2e7, 4, 0.0},
+    };
+    speed.measurement_series.push_back(std::move(ms));
+  }
 
   plan::MemoryEntry e0;
   e0.layer = 0;
@@ -199,17 +208,23 @@ void round2_blocking4_disk_unmeasured_and_mixed_dense_moe_kv() {
             "Round 2 Blocking 4: 0-sample disk measurement refuses & places 0 blocks");
     }
 
-    // (c) physics_estimate PCIe rate -> MUST refuse, zero blocks placed!
+    // (c) unmeasured / physics_estimate (sample_count == 0) PCIe rate -> MUST refuse, zero blocks placed!
     {
       plan::MemoryEntry pin_e = disk_e;
       pin_e.location = plan::MemoryLocation::pinned_ram;
       plan::MemoryTable pin_tbl(plan::MemoryTable::ObservedSizing{}, {pin_e});
       plan::SpeedTable sp;
-      sp.pcie.h2d_pinned.push_back(
-          {2ull << 20, {1e7, plan::TimeCountedBy::physics_estimate, 0, "pcie", false}});
+      plan::MeasurementSeries ms;
+      ms.varies = plan::MeasurementSeries::Varies::bytes;
+      ms.device = interfaces::WorkStage::Device::pcie_h2d;
+      ms.host_memory_class = plan::HostMemoryClass::pinned;
+      ms.cpu_threads = 1;
+      const double b = double(2ull << 20);
+      ms.points = {{0, 0, 0, b, b / 1e7, b / 1e7, 0, 0.0}};
+      sp.measurement_series.push_back(std::move(ms));
       const auto out = plan::choose_residency(pin_tbl, sp, in);
       check(!out.ok && !out.missing_scopes.empty() && !out.layers[0].dense_on_device,
-            "Round 2 Blocking 4: physics_estimate PCIe rate refuses & places 0 blocks (" + out.note + ")");
+            "Round 2 Blocking 4: unmeasured PCIe rate refuses & places 0 blocks (" + out.note + ")");
     }
 
     // (d) real measured disk rate (sample_count == 3) -> succeeds and places layer 0!
@@ -228,8 +243,8 @@ void round2_blocking4_disk_unmeasured_and_mixed_dense_moe_kv() {
       plan::MeasurementSeries series;
       series.device = interfaces::WorkStage::Device::disk;
       series.varies = plan::MeasurementSeries::Varies::bytes;
-      series.points = {{1, 0, 0, double(1 << 20), 10.0, 4, 0.01},
-                       {1, 0, 0, double(2 << 20),  5.0, 4, 0.01}};
+      series.points = {{1, 0, 0, double(1 << 20), 10.0, 10.0, 4, 0.0},
+                       {1, 0, 0, double(2 << 20),  5.0,  5.0, 4, 0.0}};
       sp.measurement_series = {series};
       const auto out = plan::choose_residency(disk_tbl, sp, in);
       check(!out.ok && !out.layers[0].dense_on_device && out.note.find("disk_read") != std::string::npos,
@@ -282,9 +297,20 @@ void round2_blocking4_disk_unmeasured_and_mixed_dense_moe_kv() {
     in.blocks = {{0, plan::ResidencyBlock::Kind::kDense, -1, 512ull << 20},
                  {1, plan::ResidencyBlock::Kind::kDense, -1, 64ull << 20}};
     plan::SpeedTable speed;
-    using plan::TimeCountedBy;
-    speed.pcie.h2d_pinned = {{double(64ull << 20), {double(8ull << 20), TimeCountedBy::measurement, 4, "pcie"}},
-                            {double(512ull << 20), {double(16ull << 20), TimeCountedBy::measurement, 4, "pcie"}}};
+    {
+      plan::MeasurementSeries ms;
+      ms.varies = plan::MeasurementSeries::Varies::bytes;
+      ms.device = interfaces::WorkStage::Device::pcie_h2d;
+      ms.host_memory_class = plan::HostMemoryClass::pinned;
+      ms.cpu_threads = 1;
+      const double b1 = double(64ull << 20);
+      const double b2 = double(512ull << 20);
+      ms.points = {
+          {0, 0, 0, b1, b1 / double(8ull << 20), b1 / double(8ull << 20), 4, 0.0},
+          {0, 0, 0, b2, b2 / double(16ull << 20), b2 / double(16ull << 20), 4, 0.0},
+      };
+      speed.measurement_series.push_back(std::move(ms));
+    }
     const auto arbitrary = plan::choose_residency(empty_table(), speed, in);
     check(arbitrary.ok && !arbitrary.layers[0].dense_on_device && arbitrary.layers[1].dense_on_device,
           "B7: arbitrary placement can select the faster per-byte second dense layer alone");
