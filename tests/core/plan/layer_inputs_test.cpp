@@ -14,7 +14,7 @@ namespace {
 plan::BakedState baked() {
   plan::BakedState b;
   b.residency = {plan::LayerResidency{true, 4, 2048}};
-  b.layer_static = {plan::LayerStatic{8, 256.0}};
+  b.layer_static = {plan::LayerStatic{8, 2, 256.0}};
   b.cpu_threads = 8;
   return b;
 }
@@ -59,7 +59,7 @@ void resident_counts() {
   // Dense layer off the device streams whole.
   plan::BakedState b = baked();
   b.residency = {plan::LayerResidency{false, 0, 1024}};
-  b.layer_static = {plan::LayerStatic{0, 128.0}};
+  b.layer_static = {plan::LayerStatic{0, 0, 128.0}};
   const auto dense = plan::layer_inputs_for(plan(), b, 0);
   check(dense.gpu_experts.empty() && dense.cold_expert_indices.empty(), "dense layer has no experts");
   check(dense.stream_weights, "dense layer off the device streams");

@@ -22,6 +22,7 @@ std::string fmt_series_num(double v) {
 }
 
 bool same_series_scope_key(const LogicalMeasurementSeries& a, const LogicalMeasurementSeries& b) {
+  if (a.batch != b.batch) return false;  // single vs fused_decode measurements never merge
   if (a.varies != b.varies) return false;
   if (a.varies == MeasurementSeries::Varies::bytes) {
     // TransferScope: direction + host memory class (one PCIe link per GPU).
@@ -153,6 +154,7 @@ bool insert_measurement_series(SpeedTable& speed, const MeasurementSeries& entry
     }
     MeasurementSeries* target = nullptr;
     for (auto& existing : speed.measurement_series) {
+      if (existing.batch != entry.batch) continue;
       if (existing.varies != entry.varies) continue;
       if (existing.varies == MeasurementSeries::Varies::bytes) {
         // TransferScope: direction + host memory class.
@@ -196,6 +198,39 @@ bool insert_measurement_series(SpeedTable& speed, const MeasurementSeries& entry
     stored_any = true;
   }
   return stored_any;
+}
+
+bool record_residency_point(SpeedTable& speed, ResidencySeries::Direction direction, double bytes, double min_ms,
+                            double max_ms, int sample_count, std::string* diagnostic) {
+  // Same validation as transfer points: positive bytes need positive time,
+  // finite non-negative ordered interval, non-negative samples.
+  if (!(bytes > 0) || !std::isfinite(bytes)) {
+    if (diagnostic) *diagnostic = "rejected residency point: non-positive or non-finite bytes";
+    return false;
+  }
+  if (!is_valid_transfer_point(bytes, min_ms, diagnostic)) return false;
+  if (!is_valid_transfer_point(bytes, max_ms, diagnostic)) return false;
+  if (!std::isfinite(min_ms) || !std::isfinite(max_ms) || min_ms < 0 || max_ms < min_ms) {
+    if (diagnostic) *diagnostic = "rejected residency point: non-finite, negative, or unordered interval";
+    return false;
+  }
+  if (sample_count < 0) {
+    if (diagnostic) *diagnostic = "rejected residency point: negative sample_count";
+    return false;
+  }
+  ResidencySeries* target = nullptr;
+  for (auto& existing : speed.residency_series) {
+    if (existing.direction == direction) {
+      target = &existing;
+      break;
+    }
+  }
+  if (!target) {
+    speed.residency_series.push_back(ResidencySeries{direction, {}});
+    target = &speed.residency_series.back();
+  }
+  target->points.push_back(ResidencySeries::Point{bytes, min_ms, max_ms, sample_count});
+  return true;
 }
 
 double dtype_bytes(int32_t dtype) {
@@ -251,6 +286,7 @@ std::vector<LogicalMeasurementSeries> build_measurement_series_index(const Speed
   for (const auto& ms : speed.measurement_series) {
     LogicalMeasurementSeries key;
     key.varies = ms.varies;
+    key.batch = ms.batch;
     key.phase = ms.phase;
     key.precision = ms.precision;
     key.placement_id = ms.placement_id;

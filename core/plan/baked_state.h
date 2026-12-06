@@ -23,11 +23,27 @@ struct LayerResidency {
 
 // Static per-layer model shape cached with the baked state (never a plan
 // field, never a decision): lets layer_inputs_for build canonical explicit
-// expert lists without reaching into the model.
+// expert lists and lets the PassPricer form the section-6 bound without
+// reaching into the model.
 struct LayerStatic {
   int experts = 0;               // routed experts of this MoE layer (0: dense)
+  int top_k = 0;                 // routed experts each row touches (MoE layers)
   double kv_bytes_per_pos = 0;   // K/V bytes of one position of this layer
   bool operator==(const LayerStatic&) const = default;
+};
+
+// One L2-quoted residency-pair move size (section 3): evict (device to host;
+// 0 bytes when the host copy exists, the backend's answer, never assumed) and
+// reload (host to device), plus whether the move invalidates captured graphs.
+// Populated from QuotedCandidate at table build; MoveCost reads it. Missing
+// pair: unquoted, the move refuses.
+struct MoveByteQuote {
+  int from_experts = 0;  // resident experts before the move
+  int to_experts = 0;    // resident experts after the move
+  uint64_t evict_bytes = 0;
+  uint64_t reload_bytes = 0;
+  bool invalidates_graph = false;
+  bool operator==(const MoveByteQuote&) const = default;
 };
 
 struct BakedState {
@@ -40,6 +56,8 @@ struct BakedState {
   // Drafter configuration (opaque version token from core/exec; any change
   // means the table rebuilds).
   std::string drafter_config;
+  // L2-quoted per-residency-pair move sizes (one entry per directed pair).
+  std::vector<MoveByteQuote> move_bytes;
   // Plans with a captured CUDA graph: a plan in this set pays no graph
   // capture on a move to it (MoveCost). Compared by OffloadPlan equality.
   std::vector<OffloadPlan> cached_graph_plans;

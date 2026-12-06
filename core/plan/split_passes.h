@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "core/plan/offload_plan.h"
+#include "core/plan/speed_table.h"
 #include "core/plan/work_key.h"
 
 namespace flyx::plan {
@@ -32,9 +33,13 @@ struct PassRules {
 };
 
 // One pass of a unit: `rows` rows starting at context position `context_pos`.
+// `phase` is observational only for series pricing (a prefill point prices an
+// identical decode stage); whole-layer/wall block samples match on it, so the
+// caller sets the pass's real phase (the split leaves the default).
 struct PassShape {
   int context_pos = 0;  // first row's context position
   int rows = 0;         // rows this pass computes
+  WorkPhase phase = WorkPhase::prefill;
   bool operator==(const PassShape&) const = default;
 };
 

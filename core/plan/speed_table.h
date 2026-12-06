@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "core/interfaces/layer_work.h"
+#include "core/plan/work_key.h"
 #include "flyx/backend_abi.h"
 
 namespace flyx::plan {
@@ -86,6 +87,7 @@ struct TransferScope {
 // several stages with different work axes), so this list survives alongside
 // the series store with that justification.
 struct MeasuredStageSample {
+  BatchKind batch = BatchKind::single;  // scope key: single vs fused_decode samples never cross-apply
   WorkPhase phase = WorkPhase::prefill;
   flyx_dtype precision = FLYX_DT_BF16;
   std::string placement_id;  // the placement id this measurement applies to
@@ -171,6 +173,7 @@ struct MeasurementSeries {
   };
 
   Varies varies = Varies::rows;
+  BatchKind batch = BatchKind::single;  // scope key: single vs fused_decode measurements never cross-apply
   WorkPhase phase = WorkPhase::prefill;  // observational only, never keyed: KernelScope ignores phase
   flyx_dtype precision = FLYX_DT_BF16;
   std::string placement_id;  // NOT part of the scope key (diagnostic only): KernelScope ignores placement
@@ -195,6 +198,32 @@ struct MeasurementSeries {
 // point may enter the series; false with a diagnostic where it must not.
 bool is_valid_transfer_point(double bytes, double ms, std::string* diagnostic);
 
+struct SpeedTable;  // defined below (the residency insert entry precedes it)
+
+// Residency-change measurement series (section 4): the backend's
+// set_expert_residency, measured from flyx_residency_cost (bytes and ms per
+// call: remaps and publication included, not raw PCIe). One series per
+// direction; the move is kind-free (no batch axis).
+struct ResidencySeries {
+  enum class Direction { shrink = 0, grow = 1 };
+  struct Point {
+    double bytes = 0;
+    double min_ms = 0;  // measured minimum over the repeats
+    double max_ms = 0;  // measured maximum (conservative bound uses this)
+    int sample_count = 0;  // < 2: unknown noise; cannot bound or authorize
+    bool operator==(const Point&) const = default;
+  };
+  Direction direction = Direction::shrink;
+  std::vector<Point> points;
+  bool operator==(const ResidencySeries&) const = default;
+};
+
+// Validated insert entry for residency points (mirrors insert_measurement_series:
+// physics rejection once, merge into the identical-scope series, rejected points
+// skipped with a diagnostic). Returns true where the point was stored.
+bool record_residency_point(SpeedTable& speed, ResidencySeries::Direction direction, double bytes, double min_ms,
+                            double max_ms, int sample_count, std::string* diagnostic);
+
 struct SpeedTable {
   uint64_t version = 0;
   // Multi-stage block measurements collected while running: whole-layer blocks
@@ -212,6 +241,12 @@ struct SpeedTable {
   SpeedTableValue copy_start_ms;
   SpeedTableValue sync_ms;
   SpeedTableValue graph_capture_ms;
+  // Measured residency-change series (set_expert_residency, from
+  // flyx_residency_cost): per direction, (bytes -> ms) points with the same
+  // two rules as kernel/transfer series (never falls as bytes grow, per-byte
+  // never rises). The move is kind-free: one series per direction for both
+  // batch kinds. All points enter through record_residency_point.
+  std::vector<ResidencySeries> residency_series;
 };
 
 // Inserts one MeasurementSeries entry's points into the ONE canonical series
@@ -235,6 +270,7 @@ struct SeriesContradiction {
 // pair under physical rules (a) and (b) (Fix 2).
 struct LogicalMeasurementSeries {
   MeasurementSeries::Varies varies = MeasurementSeries::Varies::rows;
+  BatchKind batch = BatchKind::single;  // scope key: kinds never merge
   WorkPhase phase = WorkPhase::prefill;  // observational only, never keyed: KernelScope ignores phase
   flyx_dtype precision = FLYX_DT_BF16;
   std::string placement_id;  // diagnostic only, never part of the scope key
