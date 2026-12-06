@@ -24,7 +24,7 @@ std::string fmt_series_num(double v) {
 bool same_series_scope_key(const LogicalMeasurementSeries& a, const LogicalMeasurementSeries& b) {
   if (a.varies != b.varies) return false;
   if (a.varies == MeasurementSeries::Varies::bytes) {
-    if (a.device != b.device || a.link_id != b.link_id) return false;
+    if (a.device != b.device) return false;
     if (a.device != interfaces::WorkStage::Device::disk && a.host_memory_class != b.host_memory_class) return false;
     return true;
   }
@@ -209,7 +209,6 @@ std::vector<LogicalMeasurementSeries> build_measurement_series_index(const Speed
     key.fixed_context_pos = ms.fixed_context_pos;
     key.host_memory_class = (ms.device == interfaces::WorkStage::Device::disk) ? HostMemoryClass::pinned
                                                                                : ms.host_memory_class;
-    key.link_id = ms.link_id;
 
     if (ms.varies == MeasurementSeries::Varies::bytes) {
       using Device = interfaces::WorkStage::Device;

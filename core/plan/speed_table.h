@@ -95,8 +95,9 @@ struct MeasuredStageSample {
 // precision, placement_id, device, kernel variant, timing_boundary,
 // layer_index, cpu_threads, and fixed_rows / fixed_context_pos. For transfer
 // stages (`bytes`), scope fixes transfer direction (`device`: pcie_h2d,
-// pcie_d2h, disk, host_ram_stage), `host_memory_class` (pinned vs pageable),
-// and optional `link_id`. All entries sharing identical scope keys merge into
+// pcie_d2h, disk, host_ram_stage) and `host_memory_class` (pinned vs
+// pageable). One PCIe link per GPU: no link key. All entries sharing
+// identical scope keys merge into
 // ONE logical series and are validated together: if ANY pair violates rule (a)
 // or rule (b), the whole logical series yields NO inferred bounds (exact
 // observed points remain valid for exact execution, and MeasuredTimeDiff is
@@ -127,7 +128,6 @@ struct MeasurementSeries {
   int fixed_rows = 0;         // required exact row count when varies == context_length
   int fixed_context_pos = 0;  // required exact context_pos when varies == rows
   HostMemoryClass host_memory_class = HostMemoryClass::pinned;  // transfer series memory class
-  std::string link_id;        // optional transfer device/link identity
   std::vector<Point> points;
 };
 
@@ -195,7 +195,6 @@ struct LogicalMeasurementSeries {
   int fixed_rows = 0;
   int fixed_context_pos = 0;
   HostMemoryClass host_memory_class = HostMemoryClass::pinned;
-  std::string link_id;
   std::vector<MeasurementSeries::Point> raw;
   std::vector<MeasurementSeries::Point> points;  // sorted by work ascending, deduplicated
   bool broken = false;

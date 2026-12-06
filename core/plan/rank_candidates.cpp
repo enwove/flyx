@@ -418,7 +418,7 @@ void emit_physical_min_diff(std::vector<MeasuredTimeDiff>* out, const std::strin
 
 // Resolves a transfer stage's exact observed size or two-rule monotonic
 // upper bound from the ONE merged LogicalMeasurementSeries matching
-// (device = transfer direction, host_memory_class = pinned/pageable, link_id).
+// (device = transfer direction, host_memory_class = pinned/pageable).
 // Where DiagnosticPeakRates carries a peak PCIe rate, any priced time below
 // physical_min_transfer_ms is a broken measurement: it is refused
 // (physical_violation = true) with a MeasuredTimeDiff(compared_with = formula).
@@ -448,7 +448,6 @@ TransferLookupResult resolve_transfer_work_bound(const std::vector<LogicalMeasur
   for (const auto& ls : series_index) {
     if (ls.varies != MeasurementSeries::Varies::bytes) continue;
     if (ls.device != dev) continue;
-    if (!ls.link_id.empty()) continue;
     if (dev != interfaces::WorkStage::Device::disk && ls.host_memory_class != mem_class) continue;
     if (ls.raw.empty()) continue;
     out.has_series = true;
