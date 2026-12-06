@@ -1364,6 +1364,11 @@ struct NewPlannerLoadRequest {
   // Plan trace file (offload-plan.md Section 8, JSONL, off by default): load-time choose_residency decision,
   // admission/refusal, and opened-placement verification. Empty: zero trace objects, zero overhead.
   std::string plan_trace_path;
+  // Capability & budget flags bound by Engine::load_with_new_planner: offloaded or staged GPU loads MUST
+  // refuse before open when the backend lacks flyx_backend_has_pinned_load(api_), while CPU-only and
+  // non-offloaded GPU loads are allowed without pinned-room open hooks.
+  bool pinned_open_capable = true;
+  bool has_device_budget = false;
 };
 struct NewPlannerLoadResult {
   bool ok = false;

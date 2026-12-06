@@ -3343,6 +3343,34 @@ void b5_real_host_offload_quotes_and_ranks() {
       }
       return 0;
     };
+    g_del.api.estimate_load_layout = [](const flyx_model_desc* desc, const flyx_open_layout_options* layout,
+                                       uint64_t free_vram, uint64_t total_vram, flyx_load_estimate* out,
+                                       flyx_dense_stream_estimate* dense) -> int {
+      const int rc = g_del.api.estimate_load(desc, &layout->open, free_vram, total_vram, out);
+      if (rc == 0 && dense) {
+        const uint64_t ring = out->offload_pageable_bytes > 0 ? g_del.bounce_ring_bytes : 0;
+        const uint64_t pinned_w = out->offload_pinned_bytes > ring ? out->offload_pinned_bytes - ring : 0;
+        *dense = {pinned_w, out->offload_pageable_bytes, ring};
+      }
+      return rc;
+    };
+    g_del.api.open_layout = [](const flyx_model_desc* desc, const flyx_open_layout_options* layout,
+                                flyx_bmodel** out) -> int {
+      return g_del.api.open(desc, &layout->open, out);
+    };
+    g_del.api.opened_expert_split = [](flyx_bmodel*, int32_t*, uint32_t) -> int { return 0; };
+    g_del.api.estimate_load_layout_with_pinned_room = [](const flyx_model_desc* desc,
+                                                         const flyx_open_layout_options* layout,
+                                                         uint64_t free_vram, uint64_t total_vram, uint64_t,
+                                                         flyx_load_estimate* out,
+                                                         flyx_dense_stream_estimate* dense) -> int {
+      return g_del.api.estimate_load_layout(desc, layout, free_vram, total_vram, out, dense);
+    };
+    g_del.api.open_layout_with_pinned_room = [](const flyx_model_desc* desc, const flyx_open_layout_options* layout,
+                                                uint64_t room, flyx_bmodel** out) -> int {
+      g_del.opened_with_pinned_room = room;
+      return g_del.api.open_layout(desc, layout, out);
+    };
   };
 
   EngineOptions eo;
@@ -3556,10 +3584,13 @@ void b5_real_host_offload_quotes_and_ranks() {
       g_del.opened_with_pinned_room = room;
       return g_del.api.open_layout(desc, layout, out);
     };
-    auto earlier_api = g_del.api;
-    earlier_api.struct_size = uint32_t(offsetof(flyx_backend_api, opened_expert_split) + sizeof(earlier_api.opened_expert_split));
-    check(flyx_backend_has_exact_load(&earlier_api) && !flyx_backend_has_pinned_load(&earlier_api),
-          "B6: the pinned-room hooks are optional for earlier ABI 90 backends");
+    {
+      auto earlier_api = g_del.api;
+      earlier_api.struct_size =
+          uint32_t(offsetof(flyx_backend_api, opened_expert_split) + sizeof(earlier_api.opened_expert_split));
+      check(flyx_backend_has_exact_load(&earlier_api) && !flyx_backend_has_pinned_load(&earlier_api),
+            "B6: earlier ABI 90 struct size lacks pinned-room open hooks");
+    }
     plan::SpeedTable speed = speed_gpu1_base;
     speed.pcie.h2d_pinned = {{512.0 * (1 << 20), rate}};
     Engine e;
@@ -3571,6 +3602,47 @@ void b5_real_host_offload_quotes_and_ranks() {
     check(g_del.last_pinned_estimate_room && g_del.opened_with_pinned_room == g_del.last_pinned_estimate_room &&
               g_del.pinned_room > *g_del.last_pinned_estimate_room,
           "B6: open receives the confirmed sizing budget even when live pinned room rises inside open");
+  }
+
+  // Bound-open capability requirement: offload/staging depending on pinned room MUST refuse
+  // before open() (open_calls == 0) when flyx_backend_has_pinned_load(api_) is false, while
+  // non-offloaded GPU loads and CPU-only loads remain allowed without pinned-room open hooks.
+  {
+    ScopedEnv on_guard2(env::kUseNewPlanner, "1");
+    os::ScopedHostMemoryForTest hm_guard2([fixed_hm] { return fixed_hm; });
+    configure_offload_delegate();
+    g_del.api.open_layout_with_pinned_room = nullptr;
+    g_del.api.estimate_load_layout_with_pinned_room = nullptr;
+    check(!flyx_backend_has_pinned_load(&g_del.api), "bound-open check: offload delegate lacks pinned_load");
+    auto opts = eo;
+    opts.gpu_layers = 1;
+    plan::SpeedTable speed_req = speed_gpu1_base;
+    speed_req.pcie.h2d_pinned = {{512.0 * (1 << 20), rate}};
+    Engine refuse_e;
+    refuse_e.set_speed_table_for_test(speed_req, stage_kernels);
+    std::string refuse_err;
+    const bool refuse_ok = refuse_e.load(model_path, opts, &refuse_err);
+    check(!refuse_ok && g_del.open_calls == 0 &&
+              refuse_err.find("flyx_backend_has_pinned_load") != std::string::npos,
+          "bound-open check: offloaded load without pinned_load refuses before open with open_calls==0 (" +
+              refuse_err + ")");
+
+    // Non-offloaded GPU load (both layers fit in VRAM -> 0 offload/staging) succeeds without pinned_load.
+    configure_offload_delegate();
+    g_del.api.open_layout_with_pinned_room = nullptr;
+    g_del.api.estimate_load_layout_with_pinned_room = nullptr;
+    g_del.mem_total = 4ull << 30;
+    g_del.mem_used = 0;
+    g_del.post_open_weights = 1024ull << 20;
+    auto non_offload_opts = eo;
+    non_offload_opts.gpu_layers = 2;
+    plan::SpeedTable speed_gpu2 = build_real_model_speed_table(model_path, 2, 64, 128, stage_kernels, /*gpu_layers=*/2);
+    Engine allow_gpu_e;
+    allow_gpu_e.set_speed_table_for_test(speed_gpu2, stage_kernels);
+    std::string allow_gpu_err;
+    const bool allow_gpu_ok = allow_gpu_e.load(model_path, non_offload_opts, &allow_gpu_err);
+    check(allow_gpu_ok && g_del.open_calls == 1,
+          "bound-open check: non-offloaded GPU load succeeds without pinned_load (" + allow_gpu_err + ")");
   }
 
   for (int drift : {0, 1, 2}) {
@@ -3714,6 +3786,17 @@ void b7_exact_moe_split_e2e() {
       if (g_del.api.estimate_load_layout(desc, layout, 0, 0, &estimate, &dense) != 0) return -1;
       g_del.post_open_weights = estimate.weights_bytes;
       return g_del.api.open(desc, &layout->open, out);
+    };
+    g_del.api.estimate_load_layout_with_pinned_room = [](const flyx_model_desc* desc,
+                                                         const flyx_open_layout_options* layout, uint64_t free_vram,
+                                                         uint64_t total_vram, uint64_t, flyx_load_estimate* out,
+                                                         flyx_dense_stream_estimate* dense) {
+      return g_del.api.estimate_load_layout(desc, layout, free_vram, total_vram, out, dense);
+    };
+    g_del.api.open_layout_with_pinned_room = [](const flyx_model_desc* desc, const flyx_open_layout_options* layout,
+                                                uint64_t room, flyx_bmodel** out) {
+      g_del.opened_with_pinned_room = room;
+      return g_del.api.open_layout(desc, layout, out);
     };
     g_del.api.opened_expert_split = [](flyx_bmodel*, int32_t* out, uint32_t count) {
       if (count != g_del.bound_experts.size()) return -1;

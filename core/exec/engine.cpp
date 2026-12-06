@@ -7677,6 +7677,16 @@ NewPlannerLoadResult run_new_planner_load(const NewPlannerLoadRequest& req) {
       return fail(preserve_refusal_reason(
           admit_reason.empty() ? "admission refused winning quote" : admit_reason, "unknown_room"));
     }
+    const bool uses_pinned_bound_staging =
+        bills->pinned_ram_bytes > 0 ||
+        (bills->dense_pinned_staging_bytes.has_value() && *bills->dense_pinned_staging_bytes > 0) ||
+        (cur.has_device_budget && bills->pageable_ram_bytes > 0);
+    if (!cur.pinned_open_capable && uses_pinned_bound_staging) {
+      return fail(fit_refusal_reason(
+          "unknown_room",
+          "staging/offload load requires flyx_backend_has_pinned_load(api_) "
+          "(open_layout_with_pinned_room) before open"));
+    }
 
     plan::ApplyRequest ar;
     ar.current = plan::ChosenCandidate{};
@@ -9033,6 +9043,8 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
   };
 
   NewPlannerLoadRequest req;
+  req.pinned_open_capable = pinned_load;
+  req.has_device_budget = has_device_budget;
   {
     std::string rebuild_err;
     if (!rebuild_for_current_model(&req, &rebuild_err)) {
@@ -9054,6 +9066,15 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     invalidate_new_planner_wall_quotes();
     const auto counts = layer_experts(winner.gpu_experts_per_layer, winner.layer_residency);
     const flyx_open_layout_options exact{open_oo, counts.data(), uint32_t(counts.size())};
+    const bool uses_pinned_bound_staging =
+        winner.pinned_ram_bytes > 0 ||
+        (winner.dense_pinned_staging_bytes.has_value() && *winner.dense_pinned_staging_bytes > 0) ||
+        (has_device_budget && winner.pageable_ram_bytes > 0);
+    if (!pinned_load && uses_pinned_bound_staging) {
+      bm_ = nullptr;
+      last_open_error = "staging/offload load requires flyx_backend_has_pinned_load(api_)";
+      return -1;
+    }
     const int rc = pinned_load && pinned_room
                        ? api_->open_layout_with_pinned_room(&model_->desc(), &exact, *pinned_room, &bm_)
                        : exact_load ? api_->open_layout(&model_->desc(), &exact, &bm_)
