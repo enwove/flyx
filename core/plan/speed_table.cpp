@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <string>
 
 namespace flyx::plan {
 namespace {
@@ -74,6 +75,21 @@ void finalize_logical_series(LogicalMeasurementSeries& ls) {
 }
 
 }  // namespace
+
+bool is_valid_transfer_point(double bytes, double ms, std::string* diagnostic) {
+  if (bytes > 0 && !(ms > 0)) {
+    if (diagnostic) {
+      char buf[160];
+      std::snprintf(buf, sizeof(buf),
+                    "rejected transfer sample: bytes=%.6g with non-positive ms=%.6g "
+                    "(positive bytes need positive time)",
+                    bytes, ms);
+      *diagnostic = buf;
+    }
+    return false;
+  }
+  return true;
+}
 
 double dtype_bytes(int32_t dtype) {
   switch (dtype) {
@@ -205,6 +221,10 @@ std::vector<LogicalMeasurementSeries> build_measurement_series_index(const Speed
       for (const auto& pt : ms.points) {
         const double b = pt.bytes > 0 ? pt.bytes : pt.work;
         if (!(b > 0) || !std::isfinite(pt.ms) || pt.ms < 0) continue;
+        // Fix 8: positive-byte zero-duration transfer samples are rejected at
+        // this single ingestion point with a diagnostic; they can never
+        // authorize or infer a zero-cost bound.
+        if (!is_valid_transfer_point(b, pt.ms, nullptr)) continue;
         MeasurementSeries::Point norm = pt;
         norm.bytes = b;
         norm.work = b;

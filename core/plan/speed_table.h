@@ -148,6 +148,11 @@ struct PcieRates {
   SpeedTableValue at(bool h2d, bool pinned, double bytes, bool* interpolated = nullptr) const;
 };
 
+// Rejects physically impossible transfer samples: positive bytes measured at
+// zero or negative time contradict physics (Fix 8). Returns true where the
+// point may enter the series; false with a diagnostic where it must not.
+bool is_valid_transfer_point(double bytes, double ms, std::string* diagnostic);
+
 struct SpeedTable {
   uint64_t version = 0;
   // Staged samples collected while running: scoped measured stage times only.

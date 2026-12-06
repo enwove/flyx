@@ -4978,6 +4978,60 @@ int main(int argc, char** argv) {
     }
   }
 
+  {  // PR3 Fix 8: transfer samples with bytes > 0 && ms <= 0 are rejected on
+    // insert with a diagnostic and can never authorize or infer a zero-cost bound.
+    std::string diag;
+    check(!plan::is_valid_transfer_point(1 << 20, 0.0, &diag) && !diag.empty(),
+          "Fix 8: positive-byte zero-duration transfer sample is rejected on insert with diagnostic");
+    check(!plan::is_valid_transfer_point(1 << 20, -1.0, nullptr),
+          "Fix 8: positive-byte negative-duration transfer sample is rejected on insert");
+    check(plan::is_valid_transfer_point(1 << 20, 0.1, nullptr),
+          "Fix 8: positive-byte positive-duration transfer sample is accepted");
+    check(plan::is_valid_transfer_point(0.0, 0.0, nullptr),
+          "Fix 8: zero-byte zero-duration transfer sample is not a positive-byte rejection");
+    {
+      constexpr double k1MB = 1.0 * (1 << 20);
+      plan::RankInputs in;
+      in.speed = test_speed();
+      in.speed.pcie.h2d_pinned.clear();
+      in.speed.pcie.h2d_pageable.clear();
+      in.speed.pcie.d2h_pinned.clear();
+      in.speed.pcie.d2h_pageable.clear();
+      plan::MeasurementSeries bad;
+      bad.varies = plan::MeasurementSeries::Varies::bytes;
+      bad.device = interfaces::WorkStage::Device::pcie_h2d;
+      bad.host_memory_class = plan::HostMemoryClass::pinned;
+      bad.points.push_back({0, 0, 0, k1MB, 0.0, 4, 0.005, k1MB});
+      in.speed.measurement_series = {bad};
+      in.request_work.prompt_rows = 64;
+      in.cpu_threads = 8;
+      const plan::Placement pp = make_placement(64, interfaces::PrefillOrder::pass_by_pass,
+                                               interfaces::ColdExpertPath::gpu_reads_ram);
+      interfaces::LayerWork lw;
+      lw.layer_index = 0;
+      lw.rows = 64;
+      lw.context_pos = 0;
+      interfaces::WorkStage st;
+      st.stage_id = "xfer";
+      st.device = interfaces::WorkStage::Device::pcie_h2d;
+      st.precision = FLYX_DT_BF16;
+      st.bytes = k1MB;
+      st.pinned_host = true;
+      lw.stages.push_back(st);
+      plan::PassWorkQuote pass;
+      pass.context_pos = 0;
+      pass.rows = 64;
+      pass.layers = {lw};
+      plan::CandidateQuote q = make_quote("fix8", pp, pp, {std::move(pass)}, {}, 1, "qfix8");
+      q.bytes_counted_by = interfaces::BytesCountedBy::measurement;
+      in.candidates.push_back(std::move(q));
+      std::vector<plan::RejectedCandidate> refused;
+      const auto ranked = plan::rank_candidates(in, &refused);
+      check(ranked.empty() && refused_with(refused, "unmeasured scope"),
+            "Fix 8: zero-duration transfer point authorizes nothing and infers no zero-cost bound");
+    }
+  }
+
   if (bench) {
     // Local-only lookup latency benchmark (optimized Release build, NOT a CI
     // gate). Batched timing (200 batches x 1000 varied lookups = 200,000
