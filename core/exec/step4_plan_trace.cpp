@@ -33,7 +33,12 @@ const char* batch_name(plan::BatchKind k) {
 }
 
 const char* cold_path_name(interfaces::ColdExpertPath p) {
-  return p == interfaces::ColdExpertPath::gpu_reads_ram ? "gpu_reads_ram" : "host_compute";
+  switch (p) {
+    case interfaces::ColdExpertPath::gpu_reads_ram: return "gpu_reads_ram";
+    case interfaces::ColdExpertPath::gpu_and_cpu: return "gpu_and_cpu";
+    case interfaces::ColdExpertPath::cpu: return "cpu";
+  }
+  return "unknown";
 }
 
 const char* order_name(interfaces::PrefillOrder o) {
@@ -41,6 +46,23 @@ const char* order_name(interfaces::PrefillOrder o) {
 }
 
 }  // namespace
+
+std::string format_startup_trace(const StartupTraceRecord& rec) {
+  std::ostringstream os;
+  os << std::setprecision(9);
+  os << "{\"type\":\"startup_measurement\",\"startup_measurement_ms\":" << rec.startup_measurement_ms
+     << ",\"cache_hit\":" << (rec.cache_hit ? "true" : "false")
+     << ",\"cache_key\":";
+  append_json_escaped(os, rec.cache_key);
+  os << ",\"scopes_measured\":" << rec.scopes_measured
+     << ",\"scopes_skipped_for_vram\":[";
+  for (size_t i = 0; i < rec.scopes_skipped_for_vram.size(); ++i) {
+    if (i > 0) os << ',';
+    append_json_escaped(os, rec.scopes_skipped_for_vram[i]);
+  }
+  os << "]}";
+  return os.str();
+}
 
 std::string format_speed_series_trace(const SpeedSeriesTraceRecord& rec) {
   std::ostringstream os;
@@ -107,6 +129,14 @@ std::string format_unit_trace(const UnitTraceRecord& rec) {
      << ",\"own_row_buffers\":" << (rec.chosen_plan.own_row_buffers ? "true" : "false")
      << ",\"placement_id\":";
   append_json_escaped(os, plan::make_placement_id(rec.chosen_plan));
+  os << '}'
+     << ",\"runner_up\":{\"hi_ms\":" << rec.runner_up_hi << ",\"lo_ms\":" << rec.runner_up_lo
+     << ",\"experts_per_layer\":" << rec.runner_up_plan.experts_per_layer
+     << ",\"rows_per_pass\":" << rec.runner_up_plan.rows_per_pass
+     << ",\"cold_path\":\"" << cold_path_name(rec.runner_up_plan.cold_path) << '"'
+     << ",\"order\":\"" << order_name(rec.runner_up_plan.order) << '"'
+     << ",\"why_lost\":";
+  append_json_escaped(os, rec.runner_up_reason);
   os << '}'
      << ",\"priced\":{\"move_out_ms\":" << rec.priced_move_out_ms
      << ",\"pass_ms\":" << rec.priced_pass_ms
@@ -186,6 +216,11 @@ void PlanTraceWriter::write_line(const std::string& json_line) {
   out_ << json_line << '\n';
   out_.flush();
   lines_written_.fetch_add(1, std::memory_order_relaxed);
+}
+
+void PlanTraceWriter::write_startup(const StartupTraceRecord& rec) {
+  if (!enabled()) return;
+  write_line(format_startup_trace(rec));
 }
 
 void PlanTraceWriter::write_speed_series(const SpeedSeriesTraceRecord& rec) {

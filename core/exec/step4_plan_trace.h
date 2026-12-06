@@ -28,6 +28,14 @@ struct SpeedSeriesTraceRecord {
   double bound_ms = 0.0;
 };
 
+struct StartupTraceRecord {
+  double startup_measurement_ms = 0.0;
+  bool cache_hit = false;
+  std::string cache_key;
+  int scopes_measured = 0;
+  std::vector<std::string> scopes_skipped_for_vram;
+};
+
 struct TableTelemetryTraceRecord {
   uint64_t build_generation = 0;
   std::string reason;
@@ -67,6 +75,10 @@ struct UnitTraceRecord {
   int cell_ctx_lo = 0;
   int cell_ctx_hi = 0;
   plan::OffloadPlan chosen_plan;
+  double runner_up_hi = 0.0;
+  double runner_up_lo = 0.0;
+  plan::OffloadPlan runner_up_plan;
+  std::string runner_up_reason;
 
   double priced_move_out_ms = 0.0;
   double priced_pass_ms = 0.0;
@@ -86,6 +98,7 @@ struct UnitTraceRecord {
   std::string refusal_reason;
 };
 
+std::string format_startup_trace(const StartupTraceRecord& rec);
 std::string format_speed_series_trace(const SpeedSeriesTraceRecord& rec);
 std::string format_table_telemetry_trace(const TableTelemetryTraceRecord& rec);
 std::string format_unit_trace(const UnitTraceRecord& rec);
@@ -105,6 +118,7 @@ class PlanTraceWriter {
   const std::string& path() const { return path_; }
   uint64_t lines_written() const noexcept { return lines_written_.load(std::memory_order_relaxed); }
 
+  void write_startup(const StartupTraceRecord& rec);
   void write_speed_series(const SpeedSeriesTraceRecord& rec);
   void write_table_built(const plan::PlanTable& table, double build_ms);
   void write_table_telemetry(const TableTelemetryTraceRecord& rec);
