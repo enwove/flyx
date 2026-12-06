@@ -442,15 +442,16 @@ PricedTime PassPricer::passes_time(const OffloadPlan& plan, std::span<const Pass
 
   // Check whether any measured_block_ms entry actually matches this candidate's
   // real (placement_id, cpu_threads, phase, scope, 1-to-1 stage signature +
-  // multiplicity across every actual pass) directly on `passes` (zero allocs).
+  // multiplicity across every actual pass) directly on `passes` (strictly zero
+  // heap allocations and zero string formatting on both coarse & exact checks).
   bool block_override_matches = false;
-  std::string matched_block_name;
+  MeasuredBlockMatch matched_block;
   if (passes.size() > 1 && !filtered_speed_.measured_block_ms.empty()) {
     std::string local_pkey;
     const std::string& pkey_ref = precomputed_pkey ? *precomputed_pkey : (local_pkey = make_placement_id(plan));
     if (has_measured_blocks_for(pkey_ref) &&
         has_matching_measured_block(filtered_speed_, plan, &pkey_ref, layers, baked_->cpu_threads, passes, nullptr,
-                                    nullptr, &matched_block_name)) {
+                                    nullptr, nullptr)) {
       if (sc.per_pass_work.empty()) sc.per_pass_work.resize(1);
       struct PassLoaderCtx {
         decltype(build_one_pass)* build;
@@ -467,10 +468,9 @@ PricedTime PassPricer::passes_time(const OffloadPlan& plan, std::span<const Pass
         }
         return ctx->buf;
       };
-      matched_block_name.clear();
       block_override_matches = has_matching_measured_block(filtered_speed_, plan, &pkey_ref, layers,
                                                            baked_->cpu_threads, passes, loader, &loader_ctx,
-                                                           &matched_block_name);
+                                                           &matched_block);
       if (loader_ctx.failed) return out;
     }
   }
@@ -489,6 +489,11 @@ PricedTime PassPricer::passes_time(const OffloadPlan& plan, std::span<const Pass
     bool forced_keep_dev[6] = {false, false, false, false, false, false};
     double forced_prefix_start[6] = {0, 0, 0, 0, 0, 0};
     double forced_prefix_need[6] = {0, 0, 0, 0, 0, 0};
+    sc.schedule.last_max_ram_intervals = 0;
+    sc.schedule.last_max_ram_stages_per_pass = 0;
+    sc.schedule.last_watermark_breached = false;
+    sc.schedule.last_has_unpinned_ram_root = false;
+    sc.schedule.last_ram_shared = !is_measured_transfer_rate(filtered_speed_.shared_ram_bytes_per_ms);
     StreamingSchedule stream;
     for (int attempt = 0; attempt < 8; ++attempt) {
       any_estimate_routing = false;
@@ -554,8 +559,16 @@ PricedTime PassPricer::passes_time(const OffloadPlan& plan, std::span<const Pass
   }
 
   if (passes.size() > PassPricerScratch::kMaxWindowPasses) {
-    out.missing = "unmeasured scope: whole-block measured override '" +
-                  (matched_block_name.empty() ? std::string("block") : matched_block_name) +
+    std::string bname = "block";
+    if (matched_block.sample) {
+      if (matched_block.layer_index >= 0) {
+        bname = matched_block.sample->timing_boundary + "(layer=" + std::to_string(matched_block.layer_index) + ")";
+      } else {
+        bname = matched_block.sample->timing_boundary.empty() ? std::string("pass")
+                                                              : matched_block.sample->timing_boundary;
+      }
+    }
+    out.missing = "unmeasured scope: whole-block measured override '" + bname +
                   "' exceeds bounded streaming pass window";
     return out;
   }

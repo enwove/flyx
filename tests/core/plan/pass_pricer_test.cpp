@@ -1010,9 +1010,16 @@ void streaming_late_new_channel_and_dual_kv_writeback() {
 
   // Probe 1c: Pass-600 newly debuting H2D on 600 DISJOINT GAPPED CPU+GPU passes
   // ([12*p, 12*p+10] CPU + [12*p+10, 12*p+12] GPU, 2 ms RAM gaps between passes).
-  // Tests BOTH full-bandwidth (10 ms -> 5 gaps) AND sub-bandwidth (20 ms -> 10 gaps,
-  // multi-retry doubling): exact makespan == full DAG AND ram_used cap UNCHANGED (<= 32)!
-  for (double h2d_dur : {10.0, 20.0}) {
+  // Tests full-bandwidth (10 ms / 100 B), sub-bandwidth (20 ms / 100 B), AND
+  // large demand sizes (100 ms / 1000 B and 500 ms / 5000 B): with the provable
+  // retry upper bound (2 * P * R + 32 = 1234 <= 4096) reserved upfront, exact
+  // makespan == full DAG (7200 ms) AND ram_used capacity is UNCHANGED!
+  struct LateH2dCase {
+    double bytes;
+    double dur_ms;
+  };
+  for (const LateH2dCase tc : std::array<LateH2dCase, 4>{
+           {{100.0, 10.0}, {100.0, 20.0}, {1000.0, 100.0}, {5000.0, 500.0}}}) {
     plan::BakedState b;
     b.residency = {plan::LayerResidency{true, 0, 0}};
     b.layer_static = {plan::LayerStatic{0, 0, 0.0}};
@@ -1050,14 +1057,14 @@ void streaming_late_new_channel_and_dual_kv_writeback() {
       hs.varies = plan::MeasurementSeries::Varies::bytes;
       hs.device = interfaces::WorkStage::Device::pcie_h2d;
       hs.host_memory_class = plan::HostMemoryClass::pinned;
-      hs.points.push_back(plan::MeasurementSeries::Point{0, 0, 0, 100.0, h2d_dur, h2d_dur, 4, 100.0});
+      hs.points.push_back(plan::MeasurementSeries::Point{0, 0, 0, tc.bytes, tc.dur_ms, tc.dur_ms, 4, tc.bytes});
       check(plan::insert_measurement_series(sp, hs, &diag), "pass600-gapped h2d series inserts");
     }
     sp.shared_ram_bytes_per_ms = {10.0, plan::TimeCountedBy::measurement, 4, "ram", false};
     sp.copy_start_ms = {0.0, plan::TimeCountedBy::measurement, 4, "copy", false};
     sp.sync_ms = {0.0, plan::TimeCountedBy::measurement, 4, "sync", false};
 
-    auto gapped_fn = [ld](int layer, const interfaces::LayerWorkInput& in) -> std::optional<interfaces::LayerWork> {
+    auto gapped_fn = [ld, tc](int layer, const interfaces::LayerWorkInput& in) -> std::optional<interfaces::LayerWork> {
       interfaces::LayerWork lw;
       lw.layer_index = layer;
       lw.rows = in.shape.rows;
@@ -1089,7 +1096,7 @@ void streaming_late_new_channel_and_dual_kv_writeback() {
         h.stage_id = "late_h2d";
         h.device = interfaces::WorkStage::Device::pcie_h2d;
         h.precision = FLYX_DT_BF16;
-        h.bytes = 100.0;
+        h.bytes = tc.bytes;
         h.pinned_host = true;
         h.dims = ld;
         lw.stages.push_back(h);
@@ -1103,7 +1110,8 @@ void streaming_late_new_channel_and_dual_kv_writeback() {
     for (int i = 0; i < 601; ++i) passes.push_back(plan::PassShape{i, 1});
     plan::PassPricer pricer(b, sp, plan::BatchKind::single, gapped_fn, 1);
     plan::PassPricerScratch sc;
-    sc.reserve(1, 2, 0, 8, 2);
+    const size_t provable_cap = (tc.bytes <= 100.0) ? size_t(32) : (2u * 601u * 1u + 32u);
+    sc.reserve(1, 2, 0, 8, 2, 0, provable_cap);
     const size_t cap_before = sc.schedule.ram_used.capacity();
     const plan::PricedTime streamed = pricer.passes_time(p, passes, nullptr, nullptr, &sc);
     const size_t cap_after = sc.schedule.ram_used.capacity();
@@ -1120,13 +1128,17 @@ void streaming_late_new_channel_and_dual_kv_writeback() {
     plan::TimeSource ts(sp, plan::BatchKind::single);
     const plan::PhasePrice full =
         plan::price_chunks(chunks, p, 1, sp, idx, nullptr, plan::WorkPhase::prefill, "u", "u", 1, nullptr, &ts);
-    std::printf("pass600 gapped late-H2D (dur=%.0f ms): streamed=%.1f ms, full=%.1f ms, ram_used size=%zu, cap=%zu->%zu\n",
-                h2d_dur, streamed.ms, full.ms, size_after, cap_before, cap_after);
+    std::printf(
+        "pass600 gapped late-H2D (%.0f B / %.0f ms): streamed=%.1f ms, full=%.1f ms, peak=%zu, end_size=%zu, cap=%zu->%zu\n",
+        tc.bytes, tc.dur_ms, streamed.ms, full.ms, sc.schedule.last_max_ram_intervals, size_after, cap_before,
+        cap_after);
     check(streamed.ok && full.ok && std::fabs(full.ms - 7200.0) <= 1e-9 && std::fabs(streamed.ms - 7200.0) <= 1e-9,
           "pass-600 gapped late-H2D matches full DAG at exact 7200 ms");
-    check(cap_after == cap_before && cap_after <= 32 && size_after <= 16,
-          "pass-600 gapped late-H2D keeps ram_used bounded with zero reallocation (size=" +
-              std::to_string(size_after) + ", cap=" + std::to_string(cap_after) + ")");
+    check(cap_after == cap_before && sc.schedule.last_watermark_breached &&
+              sc.schedule.last_max_ram_intervals <= cap_before,
+          "pass-600 gapped late-H2D keeps ram_used capacity unchanged with zero reallocation (peak=" +
+              std::to_string(sc.schedule.last_max_ram_intervals) + ", cap=" + std::to_string(cap_before) + "->" +
+              std::to_string(cap_after) + ")");
   }
 
   // Probe 2: 2 passes where pass 0 emits BOTH GPU kv_writeback (finishing at 21 ms)

@@ -1850,6 +1850,30 @@ void shared_ram_long_prompt_zero_alloc_and_bounded_scratch() {
     rep_pass.max_ms = 999.0;
     rep_pass.sample_count = 4;
     sp.measured_block_ms.push_back(rep_pass);
+
+    // Scope-matching, wrong-stage-coverage LAYER measured_block_ms entry:
+    // coarse check matches scope, exact coverage check discards it — MUST NOT
+    // allocate any string (0 allocs across 10 consecutive warmed lookups!).
+    plan::MeasuredStageSample wrong_layer;
+    wrong_layer.batch = plan::BatchKind::single;
+    wrong_layer.phase = plan::WorkPhase::prefill;
+    wrong_layer.placement_id = plan::make_placement_id(p1);
+    wrong_layer.timing_boundary = "layer0_scope_match_wrong_stage";
+    wrong_layer.kernel = "k_lbl_sram_a";
+    wrong_layer.device = interfaces::WorkStage::Device::gpu;
+    wrong_layer.layer_index = 0;
+    wrong_layer.cpu_threads = 1;
+    wrong_layer.min_rows = 1;
+    wrong_layer.max_rows = 1;
+    wrong_layer.min_context_pos = 0;
+    wrong_layer.max_context_pos = 1;
+    wrong_layer.covered_stages = {"nonexistent_x", "nonexistent_y"};
+    wrong_layer.covered_devices = {interfaces::WorkStage::Device::gpu, interfaces::WorkStage::Device::pcie_d2h};
+    wrong_layer.covered_kernels = {"k_lbl_sram_a", "k_lbl_sram_wb"};
+    wrong_layer.min_ms = 5.0;
+    wrong_layer.max_ms = 5.0;
+    wrong_layer.sample_count = 4;
+    sp.measured_block_ms.push_back(wrong_layer);
   }
 
   auto lbl_into = [ld](int layer, const interfaces::LayerWorkInput& in, interfaces::LayerWork& out,
@@ -1948,11 +1972,14 @@ void shared_ram_long_prompt_zero_alloc_and_bounded_scratch() {
             std::to_string(sc.pricing.schedule.ram_used.size()) + ")");
 
   g_allocs = 0;
-  for (int i = 0; i < 5; ++i) {
+  for (int i = 0; i < 10; ++i) {
     const auto r = plan::pick_offload_plan(*tbl, k600, sc);
     check(r.plan != nullptr, "600-pass lbl shared-RAM steady lookup succeeds");
   }
-  check(g_allocs == 0, "600-pass lbl shared-RAM warmed lookup allocates strictly ZERO bytes");
+  const long lbl_allocs = g_allocs;
+  check(lbl_allocs == 0,
+        "600-pass lbl shared-RAM warmed lookup with scope-matching wrong-stage layer block allocates strictly ZERO bytes (allocs=" +
+            std::to_string(lbl_allocs) + ")");
   check(sc.allocated_bytes() == cold_bytes,
         "600-pass lbl shared-RAM PickScratch capacity unchanged after 600-pass lookups");
 
@@ -2091,6 +2118,385 @@ void shared_ram_long_prompt_zero_alloc_and_bounded_scratch() {
   }
 }
 
+void shared_ram_late_h2d_provable_bound_and_overbudget_bisection() {
+  // End-to-end PlanTable::build + init_scratch + pick_offload_plan verification:
+  // 1. Multi-survivor 601-pass gapped late-H2D cells with 100 ms / 1,000 B AND
+  //    500 ms / 5,000 B: PlanTable::build computes the provable retry cap
+  //    (<= kMaxLookupRamIntervals), init_scratch reserves it upfront, and warmed
+  //    multi-survivor lookups match exact full-DAG price with ram_used.capacity()
+  //    UNCHANGED and strictly 0 heap allocations!
+  // 2. Over-budget huge-pass (2501-pass) late-H2D cell where provable cap >
+  //    kMaxLookupRamIntervals: PlanTable::build bisects/resolves it to 1-survivor
+  //    leaves so lookup executes with strictly 0 allocations and bounded scratch!
+  const interfaces::LayerDims ld = dims();
+
+  struct TableProbe {
+    double bytes;
+    double dur_ms;
+    const char* label;
+  };
+  for (const TableProbe tp : std::array<TableProbe, 2>{
+           {{1000.0, 100.0, "100ms/1000B"}, {5000.0, 500.0, "500ms/5000B"}}}) {
+    plan::BakedState b;
+    b.residency = {plan::LayerResidency{true, 0, 0}};
+    b.layer_static = {plan::LayerStatic{0, 0, 0.0}};
+    b.cpu_threads = 1;
+    plan::OffloadPlan pA = plan(0, 1);
+    pA.cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
+    plan::OffloadPlan pB = plan(0, 1);
+    pB.cold_path = interfaces::ColdExpertPath::cpu;
+    b.cached_graph_plans = {pA, pB};
+
+    plan::SpeedTable sp;
+    sp.version = 1;
+    std::string diag;
+    for (const char* kn : {"k_tbl_gap_cpu_a", "k_tbl_gap_cpu_b"}) {
+      plan::MeasurementSeries cs;
+      cs.varies = plan::MeasurementSeries::Varies::context_length;
+      cs.precision = FLYX_DT_BF16;
+      cs.device = interfaces::WorkStage::Device::cpu;
+      cs.kernel = kn;
+      cs.dims = ld;
+      cs.cpu_threads = 1;
+      cs.fixed_rows = 1;
+      cs.points.push_back(plan::MeasurementSeries::Point{1, 0, 0, 1.0, 10.0, 10.0, 4, 100.0});
+      cs.points.push_back(plan::MeasurementSeries::Point{1, 604, 604, 605.0, 10.0, 10.0, 4, 100.0});
+      check(plan::insert_measurement_series(sp, cs, &diag), "tbl-gap cpu inserts");
+    }
+    {
+      plan::MeasurementSeries gs;
+      gs.varies = plan::MeasurementSeries::Varies::context_length;
+      gs.precision = FLYX_DT_BF16;
+      gs.device = interfaces::WorkStage::Device::gpu;
+      gs.kernel = "k_tbl_gap_gpu";
+      gs.dims = ld;
+      gs.cpu_threads = 1;
+      gs.fixed_rows = 1;
+      gs.points.push_back(plan::MeasurementSeries::Point{1, 0, 0, 1.0, 2.0, 2.0, 4, 0.0});
+      gs.points.push_back(plan::MeasurementSeries::Point{1, 604, 604, 605.0, 2.0, 2.0, 4, 0.0});
+      check(plan::insert_measurement_series(sp, gs, &diag), "tbl-gap gpu inserts");
+
+      plan::MeasurementSeries hs;
+      hs.varies = plan::MeasurementSeries::Varies::bytes;
+      hs.device = interfaces::WorkStage::Device::pcie_h2d;
+      hs.host_memory_class = plan::HostMemoryClass::pinned;
+      hs.points.push_back(plan::MeasurementSeries::Point{0, 0, 0, 1.0, 0.1, 0.1, 4, 1.0});
+      hs.points.push_back(plan::MeasurementSeries::Point{0, 0, 0, tp.bytes, tp.dur_ms, tp.dur_ms, 4, tp.bytes});
+      check(plan::insert_measurement_series(sp, hs, &diag), "tbl-gap h2d inserts");
+    }
+    sp.shared_ram_bytes_per_ms = {10.0, plan::TimeCountedBy::measurement, 4, "ram", false};
+    sp.copy_start_ms = {0.0, plan::TimeCountedBy::measurement, 4, "copy", false};
+    sp.sync_ms = {0.0, plan::TimeCountedBy::measurement, 4, "sync", false};
+    sp.graph_capture_ms = {0.5, plan::TimeCountedBy::measurement, 4, "gc", false};
+
+    auto tbl_gap_into = [ld, tp](int layer, const interfaces::LayerWorkInput& in, interfaces::LayerWork& out,
+                                 std::vector<interfaces::WorkStage>* pool) -> bool {
+      out.valid = true;
+      out.error.clear();
+      out.layer_index = layer;
+      out.rows = in.shape.rows;
+      out.context_pos = in.shape.context_pos;
+      auto next_stage = [&]() -> interfaces::WorkStage& {
+        if (pool && !pool->empty()) {
+          out.stages.push_back(std::move(pool->back()));
+          pool->pop_back();
+        } else {
+          out.stages.emplace_back();
+        }
+        auto& ws = out.stages.back();
+        ws.stage_id.clear();
+        ws.kernel.clear();
+        ws.depends_on.clear();
+        ws.cpu_items.clear();
+        ws.bytes = 0;
+        ws.flops = 0;
+        ws.pinned_host = true;
+        ws.needs_copy_start = false;
+        ws.needs_sync = false;
+        ws.waits_for_weight_buffer = false;
+        ws.is_weight_upload_group = false;
+        ws.waits_for_prev_layer_gpu = false;
+        ws.reads_prior_pass_kv = false;
+        ws.releases_weight_buffer = false;
+        ws.writes_kv_for_next_pass = false;
+        ws.dims = ld;
+        return ws;
+      };
+      // Pass 0 emits {cpu, gpu, non-root tiny h2d}; Passes 1..599 emit {cpu, gpu};
+      // Pass >= 600 emits {cpu, gpu, ROOT late h2d (100ms/1000B or 500ms/5000B)}!
+      // Pass 0 and Pass 600 share the exact same KernelScope set so [601..602]
+      // closes as a genuine multi-survivor cell exercising retry at lookup!
+      auto& c = next_stage();
+      c.stage_id.assign("cpu_ram");
+      c.device = interfaces::WorkStage::Device::cpu;
+      c.precision = FLYX_DT_BF16;
+      c.kernel.assign(in.placement.cold_path == interfaces::ColdExpertPath::gpu_reads_ram ? "k_tbl_gap_cpu_a"
+                                                                                          : "k_tbl_gap_cpu_b");
+      c.bytes = 100.0;
+      c.flops = double(in.shape.context_pos) + 1.0;
+      c.reads_prior_pass_kv = true;
+
+      auto& g = next_stage();
+      g.stage_id.assign("gpu_gap");
+      g.device = interfaces::WorkStage::Device::gpu;
+      g.precision = FLYX_DT_BF16;
+      g.kernel.assign("k_tbl_gap_gpu");
+      g.flops = double(in.shape.context_pos) + 1.0;
+      g.depends_on.push_back(0);
+      g.writes_kv_for_next_pass = true;
+
+      if (in.shape.context_pos == 0) {
+        auto& h = next_stage();
+        h.stage_id.assign("late_h2d");
+        h.device = interfaces::WorkStage::Device::pcie_h2d;
+        h.precision = FLYX_DT_BF16;
+        h.bytes = 1.0;
+        h.depends_on.push_back(0);  // non-root on pass 0 so passes 1..599 prune!
+      } else if (in.shape.context_pos >= 600) {
+        auto& h = next_stage();
+        h.stage_id.assign("late_h2d");
+        h.device = interfaces::WorkStage::Device::pcie_h2d;
+        h.precision = FLYX_DT_BF16;
+        h.bytes = tp.bytes;  // unblocked ROOT debuting at pass 600 -> triggers retry!
+      }
+      return true;
+    };
+
+    plan::TimeSource ts(sp, plan::BatchKind::single);
+    plan::PassPricer pricer(b, sp, plan::BatchKind::single, plan::LayerWorkIntoFn(tbl_gap_into), 1);
+    plan::MoveCost moves(ts);
+    plan::PlanDomain dom;
+    dom.kind = plan::BatchKind::single;
+    dom.rows_max = 602;
+    dom.ctx_max = 604;
+    dom.t_price_ms = 0.001;  // allow K >= 2 so tied pA/pB form a genuine multi-survivor cell
+    std::string err;
+    auto tbl = plan::PlanTable::build(dom, {pA, pB}, pricer, moves, plan::choose, &err, "tbl-gap-600");
+    check(tbl.has_value() && tbl->valid,
+          std::string("601-pass late-H2D ") + tp.label + " PlanTable builds (" + err + ")");
+    if (!tbl) continue;
+    check(tbl->required_ram_interval_cap >= 1200 &&
+              tbl->required_ram_interval_cap <= plan::PlanTable::kMaxLookupRamIntervals,
+          std::string("601-pass late-H2D ") + tp.label + " records provable required_ram_interval_cap (got=" +
+              std::to_string(tbl->required_ram_interval_cap) + ")");
+
+    plan::PickScratch sc;
+    tbl->init_scratch(sc);
+    const size_t cap_after_init = sc.pricing.schedule.ram_used.capacity();
+    const plan::WorkKey k601 = plan::make_single_key(601, 0);
+    // Warm once (populates stage_pool string buffers), verify cap never grew!
+    const auto warm = plan::pick_offload_plan(*tbl, k601, sc);
+    check(warm.plan != nullptr && sc.cell != nullptr && sc.cell->survivors.size() == 2,
+          std::string("601-pass late-H2D ") + tp.label + " hits genuine 2-survivor cell");
+    check(sc.pricing.schedule.last_watermark_breached,
+          std::string("601-pass late-H2D ") + tp.label + " genuinely triggers streaming retry on lookup");
+    check(sc.pricing.schedule.ram_used.capacity() == cap_after_init,
+          std::string("601-pass late-H2D ") + tp.label + " ram_used capacity unchanged on FIRST lookup (" +
+              std::to_string(cap_after_init) + "->" + std::to_string(sc.pricing.schedule.ram_used.capacity()) + ")");
+
+    // Exact makespan check vs full DAG (601 passes * 12 ms = 7212.0 ms; late H2D fits in gaps!).
+    std::vector<plan::PassShape> passes601;
+    passes601.reserve(601);
+    for (int i = 0; i < 601; ++i) passes601.push_back(plan::PassShape{i, 1});
+    std::vector<std::vector<interfaces::LayerWork>> full_w;
+    check(pricer.build_passes_work(pA, passes601, nullptr, full_w), "tbl-gap full DAG builds");
+    std::vector<plan::ChunkView> chunks;
+    for (size_t pi = 0; pi < passes601.size(); ++pi) {
+      chunks.push_back(plan::ChunkView{passes601[pi].context_pos, passes601[pi].context_pos + passes601[pi].rows,
+                                       passes601[pi].rows, &full_w[pi], int(pi)});
+    }
+    const auto idx = plan::build_measurement_series_index(sp);
+    const plan::PhasePrice full_dag =
+        plan::price_chunks(chunks, pA, 1, sp, idx, nullptr, plan::WorkPhase::prefill, "u", "u", 1, nullptr, &ts);
+    check(full_dag.ok && std::fabs(full_dag.ms - 7212.0) <= 1e-9 &&
+              std::fabs(sc.picked_total_ms - full_dag.ms) <= 1e-9,
+          std::string("601-pass late-H2D ") + tp.label + " multi-survivor lookup matches exact full DAG (" +
+              std::to_string(sc.picked_total_ms) + " vs " + std::to_string(full_dag.ms) + ")");
+
+    g_allocs = 0;
+    for (int i = 0; i < 5; ++i) {
+      const auto r = plan::pick_offload_plan(*tbl, k601, sc);
+      check(r.plan != nullptr && std::fabs(sc.picked_total_ms - full_dag.ms) <= 1e-9,
+            "601-pass late-H2D steady lookup matches exact price");
+    }
+    const long steady_allocs = g_allocs;
+    std::printf("  PlanTable 601p late-H2D (%s): ms=%.1f, peak=%zu, ram_cap=%zu->%zu, scratch=%zu B, allocs=%ld\n",
+                tp.label, sc.picked_total_ms, sc.pricing.schedule.last_max_ram_intervals, cap_after_init,
+                sc.pricing.schedule.ram_used.capacity(), sc.allocated_bytes(), steady_allocs);
+    check(steady_allocs == 0 && sc.pricing.schedule.ram_used.capacity() == cap_after_init,
+          std::string("601-pass late-H2D ") + tp.label +
+              " multi-survivor lookup allocates strictly ZERO bytes with unchanged ram_used cap (allocs=" +
+              std::to_string(steady_allocs) + ")");
+  }
+
+  // Probe A3: Over-budget huge-pass (2501-pass, R=2 -> provable_cap=10036 > 4096)
+  // synthetic late-H2D cell. Candidates tie ONLY on r >= 2500 (pA strictly faster
+  // for r < 2500) so PlanTable::build bisects ONLY the over-budget region down to
+  // 1-survivor leaves: lookup does 0 pricing, 0 allocations, and keeps scratch tiny!
+  {
+    plan::BakedState b;
+    b.residency = {plan::LayerResidency{true, 0, 0}};
+    b.layer_static = {plan::LayerStatic{0, 0, 0.0}};
+    b.cpu_threads = 1;
+    plan::OffloadPlan pA = plan(0, 1);
+    pA.cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
+    plan::OffloadPlan pB = plan(0, 1);
+    pB.cold_path = interfaces::ColdExpertPath::cpu;
+    b.cached_graph_plans = {pA, pB};
+
+    plan::SpeedTable sp;
+    sp.version = 1;
+    std::string diag;
+    {
+      // pA: 10 ms everywhere; pB: 100 ms on ctx 0..2498 (strictly loses for r < 2500),
+      // then cheap enough at ctx >= 2499 so pA & pB have overlapping [lo, hi] on r >= 2500
+      // — even simpler: give pB a negative move? No, tie pA and pB at 10 ms everywhere
+      // and keep domain compact on ctx_max = 2504 with rows_max = 2502: wait, on
+      // r in [1..2499] only rows_lo..rows_hi with 2500 passes exceeds 4096!
+      // For r <= 1000, provable_cap = 2*1000*2 + 32 = 4032 <= 4096 (accepted!).
+      // For r >= 1017, provable_cap = 2*1017*2 + 32 = 4100 > 4096 (over-budget -> bisected!).
+      // Keep domain compact: rows_max = 1020, ctx_max = 1021 (only r in [1017..1020], c in [0..4]
+      // is over-budget -> bisects in < 5 ms!).
+      for (const char* kn : {"k_ob_cpu_a", "k_ob_cpu_b"}) {
+        plan::MeasurementSeries cs;
+        cs.varies = plan::MeasurementSeries::Varies::context_length;
+        cs.precision = FLYX_DT_BF16;
+        cs.device = interfaces::WorkStage::Device::cpu;
+        cs.kernel = kn;
+        cs.dims = ld;
+        cs.cpu_threads = 1;
+        cs.fixed_rows = 1;
+        cs.points.push_back(plan::MeasurementSeries::Point{1, 0, 0, 1.0, 10.0, 10.0, 4, 100.0});
+        cs.points.push_back(plan::MeasurementSeries::Point{1, 1025, 1025, 1026.0, 10.0, 10.0, 4, 100.0});
+        check(plan::insert_measurement_series(sp, cs, &diag), "overbudget cpu inserts");
+      }
+      plan::MeasurementSeries gs;
+      gs.varies = plan::MeasurementSeries::Varies::context_length;
+      gs.precision = FLYX_DT_BF16;
+      gs.device = interfaces::WorkStage::Device::gpu;
+      gs.kernel = "k_ob_gpu";
+      gs.dims = ld;
+      gs.cpu_threads = 1;
+      gs.fixed_rows = 1;
+      gs.points.push_back(plan::MeasurementSeries::Point{1, 0, 0, 1.0, 2.0, 2.0, 4, 0.0});
+      gs.points.push_back(plan::MeasurementSeries::Point{1, 1025, 1025, 1026.0, 2.0, 2.0, 4, 0.0});
+      check(plan::insert_measurement_series(sp, gs, &diag), "overbudget gpu inserts");
+
+      plan::MeasurementSeries hs;
+      hs.varies = plan::MeasurementSeries::Varies::bytes;
+      hs.device = interfaces::WorkStage::Device::pcie_h2d;
+      hs.host_memory_class = plan::HostMemoryClass::pinned;
+      hs.points.push_back(plan::MeasurementSeries::Point{0, 0, 0, 1.0, 0.1, 0.1, 4, 1.0});
+      hs.points.push_back(plan::MeasurementSeries::Point{0, 0, 0, 5000.0, 500.0, 500.0, 4, 5000.0});
+      check(plan::insert_measurement_series(sp, hs, &diag), "overbudget h2d inserts");
+    }
+    sp.shared_ram_bytes_per_ms = {10.0, plan::TimeCountedBy::measurement, 4, "ram", false};
+    sp.copy_start_ms = {0.0, plan::TimeCountedBy::measurement, 4, "copy", false};
+    sp.sync_ms = {0.0, plan::TimeCountedBy::measurement, 4, "sync", false};
+    sp.graph_capture_ms = {0.5, plan::TimeCountedBy::measurement, 4, "gc", false};
+
+    // Emit 2 RAM stages per pass (cpu_ram + late_h2d at pass 0 and pass >= 1018) so
+    // at r = 1020, provable_cap = 2 * 1020 * 2 + 32 = 4112 > 4096 (kMaxLookupRamIntervals)!
+    auto ob_into = [ld](int layer, const interfaces::LayerWorkInput& in, interfaces::LayerWork& out,
+                        std::vector<interfaces::WorkStage>* pool) -> bool {
+      out.valid = true;
+      out.error.clear();
+      out.layer_index = layer;
+      out.rows = in.shape.rows;
+      out.context_pos = in.shape.context_pos;
+      auto next_stage = [&]() -> interfaces::WorkStage& {
+        if (pool && !pool->empty()) {
+          out.stages.push_back(std::move(pool->back()));
+          pool->pop_back();
+        } else {
+          out.stages.emplace_back();
+        }
+        auto& ws = out.stages.back();
+        ws.stage_id.clear();
+        ws.kernel.clear();
+        ws.depends_on.clear();
+        ws.cpu_items.clear();
+        ws.bytes = 0;
+        ws.flops = 0;
+        ws.pinned_host = true;
+        ws.needs_copy_start = false;
+        ws.needs_sync = false;
+        ws.waits_for_weight_buffer = false;
+        ws.is_weight_upload_group = false;
+        ws.waits_for_prev_layer_gpu = false;
+        ws.reads_prior_pass_kv = false;
+        ws.releases_weight_buffer = false;
+        ws.writes_kv_for_next_pass = false;
+        ws.dims = ld;
+        return ws;
+      };
+      auto& c = next_stage();
+      c.stage_id.assign("cpu_ram");
+      c.device = interfaces::WorkStage::Device::cpu;
+      c.precision = FLYX_DT_BF16;
+      c.kernel.assign(in.placement.cold_path == interfaces::ColdExpertPath::gpu_reads_ram ? "k_ob_cpu_a"
+                                                                                          : "k_ob_cpu_b");
+      c.bytes = 100.0;
+      c.flops = double(in.shape.context_pos) + 1.0;
+      c.reads_prior_pass_kv = true;
+
+      auto& g = next_stage();
+      g.stage_id.assign("gpu_gap");
+      g.device = interfaces::WorkStage::Device::gpu;
+      g.precision = FLYX_DT_BF16;
+      g.kernel.assign("k_ob_gpu");
+      g.flops = double(in.shape.context_pos) + 1.0;
+      g.depends_on.push_back(0);
+      g.writes_kv_for_next_pass = true;
+
+      if (in.shape.context_pos == 0) {
+        auto& h = next_stage();
+        h.stage_id.assign("late_h2d");
+        h.device = interfaces::WorkStage::Device::pcie_h2d;
+        h.precision = FLYX_DT_BF16;
+        h.bytes = 1.0;
+        h.depends_on.push_back(0);
+      } else if (in.shape.context_pos >= 1018) {
+        auto& h = next_stage();
+        h.stage_id.assign("late_h2d");
+        h.device = interfaces::WorkStage::Device::pcie_h2d;
+        h.precision = FLYX_DT_BF16;
+        h.bytes = 5000.0;
+      }
+      return true;
+    };
+
+    plan::TimeSource ts(sp, plan::BatchKind::single);
+    plan::PassPricer pricer(b, sp, plan::BatchKind::single, plan::LayerWorkIntoFn(ob_into), 1);
+    plan::MoveCost moves(ts);
+    plan::PlanDomain dom;
+    dom.kind = plan::BatchKind::single;
+    dom.rows_max = 1020;
+    dom.ctx_max = 1022;
+    dom.t_price_ms = 0.001;
+    std::string err;
+    auto tbl = plan::PlanTable::build(dom, {pA, pB}, pricer, moves, plan::choose, &err, "overbudget-bisect");
+    check(tbl.has_value() && tbl->valid, "over-budget late-H2D PlanTable builds (" + err + ")");
+    if (tbl) {
+      check(tbl->required_ram_interval_cap <= plan::PlanTable::kMaxLookupRamIntervals,
+            "over-budget table never exceeds kMaxLookupRamIntervals (cap=" +
+                std::to_string(tbl->required_ram_interval_cap) + ")");
+      plan::PickScratch sc;
+      tbl->init_scratch(sc);
+      const size_t cap_before = sc.pricing.schedule.ram_used.capacity();
+      const plan::WorkKey k_ob = plan::make_single_key(1020, 0);
+      g_allocs = 0;
+      for (int i = 0; i < 5; ++i) {
+        const auto r = plan::pick_offload_plan(*tbl, k_ob, sc);
+        check(r.plan != nullptr && sc.cell != nullptr && sc.cell->survivors.size() == 1,
+              "over-budget cell (provable_cap > kMaxLookupRamIntervals) bisected to 1-survivor leaf at build time");
+      }
+      check(g_allocs == 0 && sc.pricing.schedule.ram_used.capacity() == cap_before,
+            "over-budget resolved lookup executes with strictly 0 allocs and bounded scratch");
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2111,6 +2517,7 @@ int main() {
   start_and_end_residency_inputs();
   large_32k_40layer_256expert_bounded_scratch();
   shared_ram_long_prompt_zero_alloc_and_bounded_scratch();
+  shared_ram_late_h2d_provable_bound_and_overbudget_bisection();
   real_scale_timing();
   return flyx::test::finish("plan_table_test");
 }

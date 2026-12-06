@@ -57,6 +57,11 @@ struct PhasePrice {
 // Reusable caller-owned scratch for zero-allocation stage scheduling.
 // Pre-reserved by PlanTable::init_scratch.
 struct ScheduleScratch {
+  // Generous yet compact per-lookup ceiling on shared-RAM intervals (4096 * 24 B = 96 KiB).
+  // Any multi-survivor cell whose provable RAM interval upper bound exceeds this
+  // ceiling is bisected at PlanTable::build time until resolved to a single winner.
+  static constexpr size_t kMaxLookupRamIntervals = 4096;
+
   struct Item {
     int layer = 0;
     int chunk = 0;
@@ -112,8 +117,14 @@ struct ScheduleScratch {
   std::vector<double> prev_pass_kv_end;
   std::vector<double> upload_stage_end;
   size_t upload_stage_stride = 0;
+  // POD run-telemetry populated by streaming_schedule_* and price_chunks (zero allocs).
+  size_t last_max_ram_intervals = 0;
+  size_t last_max_ram_stages_per_pass = 0;
+  bool last_watermark_breached = false;
+  bool last_has_unpinned_ram_root = false;
+  bool last_ram_shared = true;
 
-  void reserve(size_t max_items, size_t max_edges, size_t max_slots) {
+  void reserve(size_t max_items, size_t max_edges, size_t max_slots, size_t min_ram_intervals = 0) {
     items.reserve(max_items);
     raw_edges.reserve(max_edges);
     pred_offsets.reserve(max_items + 1);
@@ -127,7 +138,7 @@ struct ScheduleScratch {
     prev_layer_gpu_offsets.reserve(max_items + 1);
     prev_layer_gpu_nodes.reserve(max_items);
     slot_free.reserve(max_slots);
-    ram_used.reserve(max_items * 2);
+    ram_used.reserve(std::max(max_items * 2, min_ram_intervals));
     ends.reserve(max_items);
     done.reserve(max_items);
     layer_chunk_gpu.reserve(max_items);
@@ -171,15 +182,21 @@ struct ScheduleScratch {
 // Zero-alloc pass-layers callback for per-pass measured_block_ms coverage verification.
 using PassLayersLoader = const std::vector<interfaces::LayerWork>* (*)(void* ctx, size_t pass_idx);
 
+// Zero-alloc POD match descriptor returned by has_matching_measured_block.
+struct MeasuredBlockMatch {
+  const MeasuredStageSample* sample = nullptr;
+  int layer_index = -1;  // >= 0 for whole-layer, -1 for whole-pass
+};
+
 // Returns true iff at least one entry in speed.measured_block_ms applies to
 // this placement across the actual `passes` using the exact same formal scope
 // and 1-to-1 stage-signature + multiplicity coverage rules as price_chunks
-// (zero heap allocations). Sets *matched_name when found.
+// (zero heap allocations). Sets *match_out (POD) when found.
 bool has_matching_measured_block(const SpeedTable& speed, const OffloadPlan& placement,
                                  const std::string* precomputed_pkey, int n_layers, int cpu_threads,
                                  std::span<const PassShape> passes,
                                  PassLayersLoader pass_loader = nullptr, void* loader_ctx = nullptr,
-                                 std::string* matched_name = nullptr);
+                                 MeasuredBlockMatch* match_out = nullptr);
 
 // Persistent cross-pass scheduler timeline for exact O(n_layers) streaming
 // scheduling (identical makespan to full-DAG price_chunks for both pass_by_pass
@@ -194,6 +211,7 @@ struct StreamingSchedule {
   int phase_ctx = 0;
   int cpu_threads = 1;
   int n_layers = 0;
+  uint8_t pass0_ram_dev_mask = 0;
   bool main_root_used_dev[6] = {false, false, false, false, false, false};
   bool forced_keep_dev[6] = {false, false, false, false, false, false};
   double forced_prefix_start[6] = {0, 0, 0, 0, 0, 0};

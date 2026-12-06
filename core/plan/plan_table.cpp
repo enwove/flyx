@@ -55,6 +55,7 @@ PlanTable::PlanTable(const PlanTable& o)
       scratch_max_stages_per_layer(o.scratch_max_stages_per_layer),
       scratch_max_slots(o.scratch_max_slots),
       scratch_max_cpu_stages(o.scratch_max_cpu_stages),
+      required_ram_interval_cap(o.required_ram_interval_cap),
       row_edges(o.row_edges),
       ctx_edges(o.ctx_edges),
       series(o.series),
@@ -95,6 +96,7 @@ PlanTable& PlanTable::operator=(const PlanTable& o) {
   scratch_max_stages_per_layer = o.scratch_max_stages_per_layer;
   scratch_max_slots = o.scratch_max_slots;
   scratch_max_cpu_stages = o.scratch_max_cpu_stages;
+  required_ram_interval_cap = o.required_ram_interval_cap;
   row_edges = o.row_edges;
   ctx_edges = o.ctx_edges;
   series = o.series;
@@ -135,6 +137,7 @@ PlanTable::PlanTable(PlanTable&& o) noexcept
       scratch_max_stages_per_layer(o.scratch_max_stages_per_layer),
       scratch_max_slots(o.scratch_max_slots),
       scratch_max_cpu_stages(o.scratch_max_cpu_stages),
+      required_ram_interval_cap(o.required_ram_interval_cap),
       row_edges(std::move(o.row_edges)),
       ctx_edges(std::move(o.ctx_edges)),
       series(std::move(o.series)),
@@ -175,6 +178,7 @@ PlanTable& PlanTable::operator=(PlanTable&& o) noexcept {
   scratch_max_stages_per_layer = o.scratch_max_stages_per_layer;
   scratch_max_slots = o.scratch_max_slots;
   scratch_max_cpu_stages = o.scratch_max_cpu_stages;
+  required_ram_interval_cap = o.required_ram_interval_cap;
   row_edges = std::move(o.row_edges);
   ctx_edges = std::move(o.ctx_edges);
   series = std::move(o.series);
@@ -206,6 +210,10 @@ struct CornerEval {
   std::vector<double> move_back;
   std::vector<std::string> missing;
   std::vector<bool> provenance_ok;
+  std::vector<size_t> max_ram_intervals;
+  std::vector<size_t> max_ram_stages_per_pass;
+  std::vector<bool> ram_needs_retry_bound;
+  std::vector<bool> ram_shared;
 };
 
 int r0_experts_from_baked(const BakedState& baked) {
@@ -894,6 +902,10 @@ std::optional<PlanTable> build_with_source(const PlanDomain& domain, const std::
     corner->move_back.assign(plans.size(), 0);
     corner->missing.assign(plans.size(), {});
     corner->provenance_ok.assign(plans.size(), false);
+    corner->max_ram_intervals.assign(plans.size(), 0);
+    corner->max_ram_stages_per_pass.assign(plans.size(), 0);
+    corner->ram_needs_retry_bound.assign(plans.size(), false);
+    corner->ram_shared.assign(plans.size(), true);
     const WorkKey key = make_single_key(rows, ctx);
     for (size_t i = 0; i < plans.size(); ++i) {
       const UnitPriceBreakdown b = price_detailed(
@@ -914,6 +926,11 @@ std::optional<PlanTable> build_with_source(const PlanDomain& domain, const std::
       corner->pass_ms[i] = b.pass_ms;
       corner->move_back[i] = b.move_back_ms;
       corner->provenance_ok[i] = true;
+      corner->max_ram_intervals[i] = build_scratch.schedule.last_max_ram_intervals;
+      corner->max_ram_stages_per_pass[i] = build_scratch.schedule.last_max_ram_stages_per_pass;
+      corner->ram_needs_retry_bound[i] =
+          build_scratch.schedule.last_watermark_breached || build_scratch.schedule.last_has_unpinned_ram_root;
+      corner->ram_shared[i] = build_scratch.schedule.last_ram_shared;
       if (domain.collect_trace) {
         for (const auto& bound : b.bounds) {
           bases.emplace_back(bound.scope.empty() ? bound.kernel : bound.scope, bound.bound_from_samples);
@@ -1153,36 +1170,71 @@ std::optional<PlanTable> build_with_source(const PlanDomain& domain, const std::
     }
 
     if (int(survivors.size()) <= table.k_survivors) {
-      double r_up_lo = -1.0;
-      double r_up_hi = -1.0;
-      const int win_idx = survivors[0].candidate_index;
-      for (size_t idx : deduped) {
-        if (int(idx) == win_idx) continue;
-        if (r_up_lo < 0 || lo.priced[idx].total_ms < r_up_lo) r_up_lo = lo.priced[idx].total_ms;
-        if (r_up_hi < 0 || hi.priced[idx].total_ms < r_up_hi) r_up_hi = hi.priced[idx].total_ms;
+      // For multi-survivor cells with active shared-RAM contention, compute the
+      // provable worst-case ram_used interval upper bound across all survivors:
+      // - No late root RAM stage / retry: bounded by O(ram_stages_per_pass) + observed peak.
+      // - Late root RAM stage / retry possible: mathematically bounded by
+      //   2 * max_passes * max_ram_stages_per_pass + 32 (independent of demand bytes!).
+      // If any survivor exceeds kMaxLookupRamIntervals, bisect the cell instead of
+      // accepting a multi-survivor leaf so lookup never reallocates or blows scratch!
+      size_t cell_ram_cap = 32;
+      bool ram_over_budget = false;
+      if (survivors.size() > 1) {
+        for (const auto& s : survivors) {
+          const size_t idx = size_t(s.candidate_index);
+          if (lo.ram_shared[idx] && hi.ram_shared[idx]) continue;
+          const size_t r_per_pass =
+              std::max<size_t>(1, std::max(lo.max_ram_stages_per_pass[idx], hi.max_ram_stages_per_pass[idx]));
+          const size_t obs_peak = std::max(lo.max_ram_intervals[idx], hi.max_ram_intervals[idx]);
+          const bool needs_retry_bound = lo.ram_needs_retry_bound[idx] || hi.ram_needs_retry_bound[idx];
+          size_t provable_cap = std::max<size_t>({size_t(32), 4 * r_per_pass + 16, obs_peak + 2 * r_per_pass + 16});
+          if (needs_retry_bound) {
+            const size_t max_passes = std::max(pass_lo[idx].passes.size(), pass_hi[idx].passes.size());
+            const size_t retry_bound = 2 * max_passes * r_per_pass + 32;
+            provable_cap = std::max(provable_cap, retry_bound);
+          }
+          if (provable_cap > PlanTable::kMaxLookupRamIntervals) {
+            ram_over_budget = true;
+            break;
+          }
+          cell_ram_cap = std::max(cell_ram_cap, provable_cap);
+        }
       }
-      PlanCell cell;
-      cell.rows_lo = rlo;
-      cell.rows_hi = rhi;
-      cell.ctx_lo = clo;
-      cell.ctx_hi = chi;
-      cell.best_hi = best_hi;
-      cell.survivors = std::move(survivors);
-      cell.plan = cell.survivors[0].plan;
-      cell.price = cell.survivors[0].price_hi;
-      cell.move_out_ms = cell.survivors[0].move_out_hi_ms;
-      cell.pass_ms = cell.survivors[0].pass_hi_ms;
-      cell.move_back_ms = cell.survivors[0].move_back_hi_ms;
-      cell.runner_up_hi = r_up_hi;
-      cell.runner_up_lo = r_up_lo;
-      if (domain.collect_trace) cell.dropped = std::move(dropped);
-      table.max_cell_survivors = std::max(table.max_cell_survivors, cell.survivors.size());
-      ++table.leaf_count;
-      PlanTable::Node node;
-      node.leaf = true;
-      node.cell = std::move(cell);
-      table.nodes.push_back(std::move(node));
-      return int(table.nodes.size()) - 1;
+      if (!ram_over_budget) {
+        if (survivors.size() > 1) {
+          table.required_ram_interval_cap = std::max(table.required_ram_interval_cap, cell_ram_cap);
+        }
+        double r_up_lo = -1.0;
+        double r_up_hi = -1.0;
+        const int win_idx = survivors[0].candidate_index;
+        for (size_t idx : deduped) {
+          if (int(idx) == win_idx) continue;
+          if (r_up_lo < 0 || lo.priced[idx].total_ms < r_up_lo) r_up_lo = lo.priced[idx].total_ms;
+          if (r_up_hi < 0 || hi.priced[idx].total_ms < r_up_hi) r_up_hi = hi.priced[idx].total_ms;
+        }
+        PlanCell cell;
+        cell.rows_lo = rlo;
+        cell.rows_hi = rhi;
+        cell.ctx_lo = clo;
+        cell.ctx_hi = chi;
+        cell.best_hi = best_hi;
+        cell.survivors = std::move(survivors);
+        cell.plan = cell.survivors[0].plan;
+        cell.price = cell.survivors[0].price_hi;
+        cell.move_out_ms = cell.survivors[0].move_out_hi_ms;
+        cell.pass_ms = cell.survivors[0].pass_hi_ms;
+        cell.move_back_ms = cell.survivors[0].move_back_hi_ms;
+        cell.runner_up_hi = r_up_hi;
+        cell.runner_up_lo = r_up_lo;
+        if (domain.collect_trace) cell.dropped = std::move(dropped);
+        table.max_cell_survivors = std::max(table.max_cell_survivors, cell.survivors.size());
+        ++table.leaf_count;
+        PlanTable::Node node;
+        node.leaf = true;
+        node.cell = std::move(cell);
+        table.nodes.push_back(std::move(node));
+        return int(table.nodes.size()) - 1;
+      }
     }
 
     return bisect_node(refine, rlo, rhi, clo, chi);

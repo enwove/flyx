@@ -94,7 +94,7 @@ struct PassPricerScratch {
   ScheduleScratch schedule;
 
   void reserve(size_t max_work_passes, size_t n_layers, size_t max_experts, size_t max_stages_per_layer,
-               size_t max_slots, size_t max_cpu_stages = 0) {
+               size_t max_slots, size_t max_cpu_stages = 0, size_t min_ram_intervals = 0) {
     const size_t mp = std::max<size_t>(1, std::min(max_work_passes, kMaxWindowPasses));
     const size_t nl = std::max<size_t>(1, n_layers);
     const size_t ms = std::max<size_t>(4, max_stages_per_layer);
@@ -145,7 +145,7 @@ struct PassPricerScratch {
     for (auto& rv : routing.rows_per_expert) rv.reserve(max_experts);
     work_input.placement.gpu_experts.reserve(max_experts);
     work_input.placement.cold_expert_indices.reserve(max_experts);
-    schedule.reserve(total_stages, total_stages * 4, std::max<size_t>(1, max_slots));
+    schedule.reserve(total_stages, total_stages * 4, std::max<size_t>(1, max_slots), min_ram_intervals);
   }
 
   size_t allocated_bytes() const {

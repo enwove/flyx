@@ -444,6 +444,7 @@ struct Scheduler {
   double* breach_bytes = nullptr;
 
   double t_gpu = 0, t_h2d = 0, t_d2h = 0, t_disk = 0, t_host = 0, t_cpu = 0, t_ram = 0;
+  size_t max_ram_intervals = 0;
   ScheduleScratch* s = nullptr;
   std::vector<StageTimeBound> stage_time_bounds;
 
@@ -612,6 +613,7 @@ struct Scheduler {
       if (!(dt > 0)) dt = dt_need;
       const double seg_end = cur + dt;
       ram_insert_coalesced(ram_used, cur, seg_end, effective);
+      max_ram_intervals = std::max(max_ram_intervals, ram_used.size());
       remaining -= effective * dt;
       cur = seg_end;
     }
@@ -1787,6 +1789,25 @@ PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const OffloadPlan&
   out.ms = wall_ms ? *wall_ms : sched.ms;
   out.has_estimates = has_estimates;
   out.all_proven = all_proven;
+  if (scratch != nullptr) {
+    scratch->last_ram_shared = sch.ram_shared;
+    scratch->last_watermark_breached = false;
+    scratch->last_has_unpinned_ram_root = false;
+    scratch->last_max_ram_intervals = std::max(sch.max_ram_intervals, scratch->ram_used.size());
+    size_t max_ram_per_chunk = 0;
+    for (const auto& c : chunks) {
+      size_t ram_in_chunk = 0;
+      if (c.layers) {
+        for (const auto& lw : *c.layers) {
+          for (const auto& st : lw.stages) {
+            if (stage_uses_ram(st.device)) ++ram_in_chunk;
+          }
+        }
+      }
+      max_ram_per_chunk = std::max(max_ram_per_chunk, ram_in_chunk);
+    }
+    scratch->last_max_ram_stages_per_pass = max_ram_per_chunk;
+  }
   if (collect_bounds) out.stage_time_bounds = std::move(sch.stage_time_bounds);
   return out;
 }
@@ -1900,6 +1921,8 @@ bool streaming_schedule_step(StreamingSchedule& state, ScheduleScratch& scratch,
     state.t_host = sch.t_host;
     state.t_cpu = sch.t_cpu;
     state.t_ram = sch.t_ram;
+    state.max_ram_intervals = std::max(state.max_ram_intervals, sch.max_ram_intervals);
+    scratch.last_max_ram_intervals = std::max(scratch.last_max_ram_intervals, state.max_ram_intervals);
     if (collect_bounds) {
       for (auto& b : sch.stage_time_bounds) state.stage_time_bounds.push_back(std::move(b));
     }
@@ -1981,8 +2004,11 @@ bool streaming_schedule_step(StreamingSchedule& state, ScheduleScratch& scratch,
   //   accumulating `forced_prefix_need_bytes` free RAM capacity, and prune the dead
   //   middle (T_prefix, active_prune_before) while tracking [pruned_gap_lo, pruned_gap_hi]
   //   so any overlap is detected with 100% mathematical soundness.
-  if (!state.ram_shared && !scratch.ram_used.empty()) {
+  if (!state.ram_shared) {
     bool pass_used_dev[6] = {false, false, false, false, false, false};
+    size_t pass_ram_stages = 0;
+    uint8_t pass_ram_dev_mask = 0;
+    bool pass_has_ram_root = false;
     for (size_t i = 0; i < scratch.items.size(); ++i) {
       const Item& it = scratch.items[i];
       const int d = static_cast<int>(it.stage->device);
@@ -1994,8 +2020,28 @@ bool streaming_schedule_step(StreamingSchedule& state, ScheduleScratch& scratch,
             !it.stage->reads_prior_pass_kv &&
             !it.stage->waits_for_weight_buffer;
         if (is_root) state.main_root_used_dev[d] = true;
+        if (stage_uses_ram(it.stage->device)) {
+          ++pass_ram_stages;
+          pass_ram_dev_mask = static_cast<uint8_t>(pass_ram_dev_mask | (1u << d));
+          if (is_root) pass_has_ram_root = true;
+        }
       }
     }
+    scratch.last_ram_shared = false;
+    scratch.last_max_ram_stages_per_pass = std::max(scratch.last_max_ram_stages_per_pass, pass_ram_stages);
+    if (state.watermark_breached) scratch.last_watermark_breached = true;
+    if (is_first_chunk) {
+      state.pass0_ram_dev_mask = pass_ram_dev_mask;
+    } else {
+      int ram_dev_cnt = 0;
+      for (int d = 0; d < 6; ++d) {
+        if ((pass_ram_dev_mask & (1u << d)) != 0) ++ram_dev_cnt;
+      }
+      if (pass_ram_dev_mask != state.pass0_ram_dev_mask || (ram_dev_cnt >= 2 && pass_has_ram_root)) {
+        scratch.last_has_unpinned_ram_root = true;
+      }
+    }
+    if (!scratch.ram_used.empty()) {
     const double dev_clocks[6] = {state.t_gpu, state.t_cpu, state.t_h2d,
                                   state.t_d2h, state.t_disk, state.t_host};
     double active_prune_before = std::numeric_limits<double>::infinity();
@@ -2094,6 +2140,8 @@ bool streaming_schedule_step(StreamingSchedule& state, ScheduleScratch& scratch,
       }
     }
     state.max_ram_intervals = std::max(state.max_ram_intervals, scratch.ram_used.size());
+    scratch.last_max_ram_intervals = std::max(scratch.last_max_ram_intervals, state.max_ram_intervals);
+    }
   }
   return true;
 }
@@ -2102,7 +2150,8 @@ bool has_matching_measured_block(const SpeedTable& speed, const OffloadPlan& pla
                                  const std::string* precomputed_pkey, int n_layers, int cpu_threads,
                                  std::span<const PassShape> passes,
                                  PassLayersLoader pass_loader, void* loader_ctx,
-                                 std::string* matched_name) {
+                                 MeasuredBlockMatch* match_out) {
+  if (match_out) *match_out = {};
   if (speed.measured_block_ms.empty() || passes.empty()) return false;
   std::string local_pkey;
   const std::string& pkey = precomputed_pkey ? *precomputed_pkey : (local_pkey = make_placement_id(placement));
@@ -2135,8 +2184,9 @@ bool has_matching_measured_block(const SpeedTable& speed, const OffloadPlan& pla
           if (!layers || size_t(s.layer_index) >= layers->size()) continue;
           if (!sample_covers_layer_stages(s, (*layers)[size_t(s.layer_index)].stages, nullptr)) continue;
         }
-        if (matched_name) {
-          *matched_name = s.timing_boundary + "(layer=" + std::to_string(s.layer_index) + ")";
+        if (match_out) {
+          match_out->sample = &s;
+          match_out->layer_index = s.layer_index;
         }
         return true;
       }
@@ -2168,8 +2218,9 @@ bool has_matching_measured_block(const SpeedTable& speed, const OffloadPlan& pla
         });
         if (!ok) continue;
       }
-      if (matched_name) {
-        *matched_name = s.timing_boundary.empty() ? std::string("pass") : s.timing_boundary;
+      if (match_out) {
+        match_out->sample = &s;
+        match_out->layer_index = -1;
       }
       return true;
     }

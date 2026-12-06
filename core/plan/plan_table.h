@@ -102,11 +102,12 @@ struct PickScratch {
 
   void reserve(size_t max_survivors, size_t max_passes = 16, size_t n_layers = 1, size_t max_experts = 0,
                size_t max_stages_per_layer = 16, size_t max_slots = 1, size_t max_work_passes = 1,
-               size_t max_cpu_stages = 0) {
+               size_t max_cpu_stages = 0, size_t min_ram_intervals = 0) {
     evaluated.reserve(max_survivors);
     priced_candidates.reserve(max_survivors);
     passes.passes.reserve(std::max<size_t>(1, max_passes));
-    pricing.reserve(max_work_passes, n_layers, max_experts, max_stages_per_layer, max_slots, max_cpu_stages);
+    pricing.reserve(max_work_passes, n_layers, max_experts, max_stages_per_layer, max_slots, max_cpu_stages,
+                    min_ram_intervals);
   }
 
   size_t allocated_bytes() const {
@@ -227,6 +228,8 @@ struct FusedCandidateEntry {
 // Owns bound copies of its PassPricer, MoveCost, and chooser so multi-survivor
 // and fused_decode lookup use the exact pricer and move cost it was built with.
 struct PlanTable {
+  static constexpr size_t kMaxLookupRamIntervals = ScheduleScratch::kMaxLookupRamIntervals;
+
   static const char* implementation_name();  // recorded in the table, printed in logs/trace
 
   PlanTable() = default;
@@ -261,7 +264,7 @@ struct PlanTable {
   void init_scratch(PickScratch& scratch) const {
     scratch.reserve(max_cell_survivors, scratch_max_passes, scratch_n_layers, scratch_max_experts,
                     scratch_max_stages_per_layer, scratch_max_slots, scratch_max_work_passes,
-                    scratch_max_cpu_stages);
+                    scratch_max_cpu_stages, required_ram_interval_cap);
   }
 
   bool valid = false;
@@ -283,6 +286,10 @@ struct PlanTable {
   size_t scratch_max_stages_per_layer = 16;
   size_t scratch_max_slots = 1;
   size_t scratch_max_cpu_stages = 0;
+  // Provable worst-case shared-RAM interval capacity across all final
+  // multi-survivor cells (<= kMaxLookupRamIntervals; over-budget cells are
+  // bisected to a single winner at build time so lookup never reallocates).
+  size_t required_ram_interval_cap = 32;
   std::vector<int> row_edges;             // sorted unique domain breakpoints (single)
   std::vector<int64_t> ctx_edges;         // sorted unique context_length breakpoints (single)
   std::vector<SeriesTrace> series;        // populated when domain.collect_trace
