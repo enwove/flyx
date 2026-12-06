@@ -12,8 +12,10 @@
 #include "core/exec/plan_shadow.h"
 #include "core/os/env.h"
 #include "core/plan/memory_table.h"
+#include "core/plan/pass_pricer.h"
 #include "core/plan/residency_fitter.h"
 #include "core/resources/ledger.h"
+#include "models/layer_work.h"
 #include "tests/common/check.h"
 
 using namespace flyx;
@@ -1570,28 +1572,189 @@ int main() {
                 plan_record_json(rec_obs, false).find("\"picked_plan\"") != std::string::npos,
             "PlanShadow::end binds start_candidate_id through CandidateSource and logs refusal/seams (refusal=" +
                 rec_obs.picked_plan.refusal + ")");
+    }
 
-      // Production load-shadow entry point (engine.cpp make_load_shadow_baked_state ->
-      // CandidateSource::enumerate): MUST bind start_candidate_id and enumerate >= 1 unit candidate!
+    // Production load-shadow entry point (engine.cpp make_load_shadow_baked_state ->
+    // CandidateSource::enumerate): runs unconditionally!
+    {
+      plan::MemoryTable load_tbl(make_shadow_memory_table_backend(obs_snap, &api, fake_bm),
+                                 shadow_memory_entries(obs_snap),
+                                 shadow_memory_size_calculator(obs_snap), {}, /*shadow_only=*/true);
+      const plan::QuoteRequest load_req = make_shadow_quote_request(obs_snap, obs_snap.seq_layout->strata_from);
+      std::string load_q_err;
+      const auto load_q = load_tbl.memory_needed(load_req, &load_q_err);
+      check(load_q.has_value() && !load_q->candidates.empty(),
+            "engine load-shadow L2 stay quotes (" + load_q_err + ")");
+      if (load_q) {
+        const plan::BakedState baked_lite =
+            make_load_shadow_baked_state(obs_snap, load_req, *load_q, obs_snap.rows_per_pass);
+        check(baked_lite.start_candidate_id.has_value() && !baked_lite.start_candidate_id->empty() &&
+                  baked_lite.end_candidate_id == baked_lite.start_candidate_id,
+              "make_load_shadow_baked_state binds exact start_candidate_id and end_candidate_id");
+        std::string enum_err;
+        const auto unit_cands = plan::CandidateSource::enumerate(baked_lite, load_tbl, &enum_err);
+        check(!unit_cands.empty() && unit_cands[0].outward_quote.valid() && unit_cands[0].return_quote.valid(),
+              "engine load-shadow CandidateSource::enumerate yields bound unit candidates (" + enum_err + ")");
+      }
+    }
+
+    // End-to-end formal L2 quote & shadow propagation of primary host-KV split vs
+    // separate lower-bit hosted KV copy -> CandidateSource -> PassPricer -> 2-pass pricing!
+    {
+      interfaces::LayerDims d;
+      d.hidden = 512;
+      d.inter = 1024;
+      d.n_heads = 8;
+      d.n_kv = 2;
+      d.head_dim = 64;
+      auto real_layer_fn = [d](int /*layer*/, const interfaces::LayerWorkInput& in, interfaces::LayerWork& out,
+                               std::vector<interfaces::WorkStage>* pool) -> bool {
+        models::build_layer_work_into(in, d, out, pool);
+        for (auto& ws : out.stages) {
+          if (ws.device == interfaces::WorkStage::Device::gpu && ws.kernel.empty()) ws.kernel = ws.stage_id;
+        }
+        return out.valid;
+      };
+
+      // Case (i): Primary host-KV split (pinned > 0, device_positions = 10, copy_host = 0, copies = 0).
+      // Must NOT set write_kv_to_host or has_host_kv_copy; primary KV is billed purely from gpu_kv_positions!
       {
-        plan::MemoryTable load_tbl(make_shadow_memory_table_backend(obs_snap, &api, fake_bm),
-                                   shadow_memory_entries(obs_snap),
-                                   shadow_memory_size_calculator(obs_snap), {}, /*shadow_only=*/true);
-        const plan::QuoteRequest load_req = make_shadow_quote_request(obs_snap, obs_snap.seq_layout->strata_from);
-        std::string load_q_err;
-        const auto load_q = load_tbl.memory_needed(load_req, &load_q_err);
-        check(load_q.has_value() && !load_q->candidates.empty(),
-              "engine load-shadow L2 stay quotes (" + load_q_err + ")");
-        if (load_q) {
-          const plan::BakedState baked_lite =
-              make_load_shadow_baked_state(obs_snap, load_req, *load_q, obs_snap.rows_per_pass);
-          check(baked_lite.start_candidate_id.has_value() && !baked_lite.start_candidate_id->empty() &&
-                    baked_lite.end_candidate_id == baked_lite.start_candidate_id,
-                "make_load_shadow_baked_state binds exact start_candidate_id and end_candidate_id");
-          std::string enum_err;
-          const auto unit_cands = plan::CandidateSource::enumerate(baked_lite, load_tbl, &enum_err);
-          check(!unit_cands.empty() && unit_cands[0].outward_quote.valid() && unit_cands[0].return_quote.valid(),
-                "engine load-shadow CandidateSource::enumerate yields bound unit candidates (" + enum_err + ")");
+        ShadowSnapshot snap_primary = obs_snap;
+        snap_primary.gpu_layers = 1;
+        snap_primary.gpu_experts_per_layer = 0;
+        snap_primary.rows_per_pass = 1;
+        snap_primary.seq_layout = flyx_seq_layout{256, 10, FLYX_KV_READ_ALL, 0, /*copy_host=*/0, 0};
+        snap_primary.seq_size->device_positions = 10;
+        snap_primary.seq_size->host = 16384;
+        snap_primary.seq_size->pinned = 16384;
+        snap_primary.seq_size->copies = 0;
+        plan::MemoryEntry e0;
+        e0.layer = 0;
+        e0.kind = plan::MemoryEntry::Kind::whole_layer;
+        e0.location = plan::MemoryLocation::gpu;
+        e0.bytes = 64ull << 20;
+        snap_primary.observed_entries = std::vector<plan::MemoryEntry>{e0};
+        snap_primary.observed_layout = snap_primary.seq_layout;
+        snap_primary.observed_generation = snap_primary.generation;
+
+        plan::MemoryTable tbl_p(make_shadow_memory_table_backend(snap_primary, &api, fake_bm),
+                                shadow_memory_entries(snap_primary),
+                                shadow_memory_size_calculator(snap_primary), {}, /*shadow_only=*/true);
+        const plan::QuoteRequest req_p = make_shadow_quote_request(snap_primary, 0);
+        std::string perr;
+        const auto q_p = tbl_p.memory_needed(req_p, &perr);
+        check(q_p.has_value() && !q_p->candidates.empty(), "shadow primary host-KV quotes (" + perr + ")");
+        if (q_p && !q_p->candidates.empty()) {
+          const plan::BakedState bk_p = make_load_shadow_baked_state(snap_primary, req_p, *q_p, 1);
+          std::string eerr;
+          const auto cands_p = plan::CandidateSource::enumerate(bk_p, tbl_p, &eerr);
+          check(!cands_p.empty() && !cands_p[0].write_kv_to_host && !cands_p[0].has_host_kv_copy,
+                "primary host-KV split (hosted_copies=0) does NOT set write_kv_to_host or has_host_kv_copy (" +
+                    eerr + ")");
+        }
+      }
+
+      // Case (ii): GPU primary K/V (device_positions = 10) + active lower-bit hosted copy
+      // (copy_host = 1, copies = 1, layer_host_kv_copy_bytes_per_pos = {16.0}) -> end-to-end
+      // MemoryTable -> make_load_shadow_baked_state -> CandidateSource -> PassPricer -> 2-pass pricing!
+      {
+        ShadowSnapshot snap_copy = obs_snap;
+        snap_copy.gpu_layers = 1;
+        snap_copy.gpu_experts_per_layer = 0;
+        snap_copy.rows_per_pass = 1;
+        snap_copy.seq_layout = flyx_seq_layout{256, 10, FLYX_KV_AUTO, 2, /*copy_host=*/1, 0};
+        snap_copy.seq_size->device_positions = 10;
+        snap_copy.seq_size->host = 4096;
+        snap_copy.seq_size->pinned = 4096;
+        snap_copy.seq_size->copies = 1;
+        snap_copy.layer_host_kv_copy_bytes_per_pos = {16.0};
+        plan::MemoryEntry e0;
+        e0.layer = 0;
+        e0.kind = plan::MemoryEntry::Kind::whole_layer;
+        e0.location = plan::MemoryLocation::gpu;
+        e0.bytes = 64ull << 20;
+        snap_copy.observed_entries = std::vector<plan::MemoryEntry>{e0};
+        snap_copy.observed_layout = snap_copy.seq_layout;
+        snap_copy.observed_generation = snap_copy.generation;
+
+        plan::MemoryTable tbl_c(make_shadow_memory_table_backend(snap_copy, &api, fake_bm),
+                                shadow_memory_entries(snap_copy),
+                                shadow_memory_size_calculator(snap_copy), {}, /*shadow_only=*/true);
+        const plan::QuoteRequest req_c = make_shadow_quote_request(snap_copy, 0);
+        std::string cerr;
+        const auto q_c = tbl_c.memory_needed(req_c, &cerr);
+        check(q_c.has_value() && !q_c->candidates.empty() &&
+                  q_c->candidates[0].layer_host_kv_copy_bytes_per_pos.size() == 1 &&
+                  q_c->candidates[0].layer_host_kv_copy_bytes_per_pos[0] == 16.0,
+              "shadow hosted-copy L2 quote carries layer_host_kv_copy_bytes_per_pos = 16.0 (" + cerr + ")");
+        if (q_c && !q_c->candidates.empty()) {
+          plan::BakedState bk_c = make_load_shadow_baked_state(snap_copy, req_c, *q_c, 1);
+          check(!bk_c.layer_static.empty() && bk_c.layer_static[0].has_host_kv_copy &&
+                    bk_c.layer_static[0].host_kv_copy_bytes_per_pos == 16.0,
+                "make_load_shadow_baked_state propagates has_host_kv_copy and host_kv_copy_bytes_per_pos=16.0");
+          bk_c.layer_static[0].kv_bytes_per_pos = 64.0;
+          std::string eerr;
+          const auto cands_c = plan::CandidateSource::enumerate(bk_c, tbl_c, &eerr);
+          check(!cands_c.empty() && cands_c[0].has_host_kv_copy && !cands_c[0].layer_overlays.empty() &&
+                    cands_c[0].layer_overlays[0].has_host_kv_copy &&
+                    cands_c[0].layer_overlays[0].host_kv_copy_bytes_per_pos == 16.0,
+                "CandidateSource propagates hosted copy existence + 16 B/pos width from L2 quote (" + eerr + ")");
+
+          if (!cands_c.empty()) {
+            interfaces::LayerWorkInput probe_in;
+            probe_in.layer_index = 0;
+            probe_in.placement.gpu_kv_positions = 10;
+            probe_in.placement.kv_bytes_per_pos = 64.0;
+            probe_in.placement.has_host_kv_copy = true;
+            probe_in.placement.host_kv_copy_bytes_per_pos = 16.0;
+            probe_in.shape.rows = 1;
+            probe_in.shape.context_pos = 0;
+            probe_in.shape.rows_per_pass = 1;
+            probe_in.shape.cpu_threads = 1;
+            interfaces::LayerWork probe_w;
+            check(real_layer_fn(0, probe_in, probe_w, nullptr), "hosted-copy real_layer_fn probe builds");
+
+            plan::SpeedTable sp;
+            sp.version = 1;
+            std::string sp_diag;
+            for (const auto& st : probe_w.stages) {
+              if (st.device == interfaces::WorkStage::Device::pcie_d2h) {
+                plan::MeasurementSeries ds;
+                ds.varies = plan::MeasurementSeries::Varies::bytes;
+                ds.device = interfaces::WorkStage::Device::pcie_d2h;
+                ds.host_memory_class = plan::HostMemoryClass::pinned;
+                ds.points.push_back(plan::MeasurementSeries::Point{0, 0, 0, 16.0, 22.0, 22.0, 4, 16.0});
+                plan::insert_measurement_series(sp, ds, &sp_diag);
+              } else if (st.device == interfaces::WorkStage::Device::gpu) {
+                for (int ctx : {0, 1}) {
+                  plan::MeasurementSeries gs;
+                  gs.varies = plan::MeasurementSeries::Varies::rows;
+                  gs.precision = st.precision;
+                  gs.device = interfaces::WorkStage::Device::gpu;
+                  gs.kernel = st.kernel;
+                  gs.dims = st.dims;
+                  gs.cpu_threads = 1;
+                  gs.fixed_context_pos = ctx;
+                  const double ms =
+                      (st.stage_id == "kv_writeback") ? (ctx == 0 ? 21.0 : 1e-6)
+                      : (st.stage_id == "attn_gpu" && ctx == 1) ? 1.0
+                                                                : 1e-6;
+                  gs.points.push_back(plan::MeasurementSeries::Point{1, ctx, ctx, 1.0, ms, ms, 4, 1.0});
+                  gs.points.push_back(plan::MeasurementSeries::Point{2, ctx, ctx, 1e18, ms, ms, 4, 1e18});
+                  plan::insert_measurement_series(sp, gs, &sp_diag);
+                }
+              }
+            }
+            sp.copy_start_ms = {0.0, plan::TimeCountedBy::measurement, 4, "copy", false};
+            sp.sync_ms = {0.0, plan::TimeCountedBy::measurement, 4, "sync", false};
+
+            plan::PassPricer pricer_c(bk_c, sp, plan::BatchKind::single, real_layer_fn, 1);
+            std::vector<plan::PassShape> passes2 = {{0, 1}, {1, 1}};
+            const plan::PricedTime pt = pricer_c.passes_time(cands_c[0].plan, passes2, nullptr, &cands_c[0]);
+            check(pt.ok && std::fabs(pt.ms - 45.0) < 1e-3,
+                  "end-to-end shadow hosted-copy 2-pass pricing bills BOTH primary GPU + 16 B host copy AND waits on 22 ms host producer (ms=" +
+                      std::to_string(pt.ms) + ", err=" + pt.missing + ")");
+          }
         }
       }
     }

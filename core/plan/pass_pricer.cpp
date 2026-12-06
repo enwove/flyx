@@ -27,6 +27,8 @@ void overlay_l2_layer_bytes(const OffloadPlan& plan, const BakedState& baked, in
       if (ov.layer == layer) {
         found_layer = true;
         in->write_kv_to_host = ov.write_kv_to_host;
+        in->has_host_kv_copy = ov.has_host_kv_copy;
+        in->host_kv_copy_bytes_per_pos = ov.host_kv_copy_bytes_per_pos;
         if (in->stream_weights) {
           in->weight_on_disk = ov.weight_on_disk;
           in->weight_pageable_host = ov.weight_pageable_host;
@@ -71,7 +73,8 @@ void overlay_l2_layer_bytes(const OffloadPlan& plan, const BakedState& baked, in
 }
 
 bool copy_fused_requests(const BakedState& baked, int layer, const PassShape& shape,
-                         interfaces::ExecutionShape& dst, std::string* err = nullptr) {
+                         interfaces::ExecutionShape& dst, double overlay_copy_bpp = 0.0,
+                         std::string* err = nullptr) {
   if (shape.requests.empty()) {
     dst.fused_request_count = 0;
     return true;
@@ -93,6 +96,9 @@ bool copy_fused_requests(const BakedState& baked, int layer, const PassShape& sh
     }
     const bool mirror = baked.session_kv_mirrors_to_host(req.session, layer);
     double copy_bpp = baked.session_kv_host_copy_width(req.session, layer);
+    if (!(copy_bpp > 0.0) && overlay_copy_bpp > 0.0) {
+      copy_bpp = overlay_copy_bpp;
+    }
     if (!(copy_bpp > 0.0) && layer >= 0 && size_t(layer) < baked.layer_static.size()) {
       copy_bpp = baked.layer_static[size_t(layer)].host_kv_copy_bytes_per_pos;
     }
@@ -264,7 +270,7 @@ bool PassPricer::build_single_pass_work(const OffloadPlan& plan, const PassShape
     in.shape.weight_dtype = dtypes_.weight;
     in.shape.compute_dtype = dtypes_.compute;
     in.shape.kv_dtype = dtypes_.kv;
-    if (!copy_fused_requests(*baked_, l, shape, in.shape, err)) return false;
+    if (!copy_fused_requests(*baked_, l, shape, in.shape, in.placement.host_kv_copy_bytes_per_pos, err)) return false;
     if (experts > 0) in.expert_rows = &routing;
     if (layer_work_into_) {
       if (!layer_work_into_(l, in, out_layers[size_t(l)], stage_pool) || !out_layers[size_t(l)].valid) return false;
@@ -388,7 +394,8 @@ PricedTime PassPricer::passes_time(const OffloadPlan& plan, std::span<const Pass
       sc.work_input.shape.weight_dtype = dtypes_.weight;
       sc.work_input.shape.compute_dtype = dtypes_.compute;
       sc.work_input.shape.kv_dtype = dtypes_.kv;
-      if (!copy_fused_requests(*baked_, l, shape, sc.work_input.shape, &out.missing)) {
+      if (!copy_fused_requests(*baked_, l, shape, sc.work_input.shape,
+                               sc.work_input.placement.host_kv_copy_bytes_per_pos, &out.missing)) {
         return false;
       }
       sc.work_input.expert_rows = (experts > 0) ? &sc.routing : nullptr;
@@ -434,33 +441,27 @@ PricedTime PassPricer::passes_time(const OffloadPlan& plan, std::span<const Pass
   static const std::string kUnitTag = "unit";
 
   // Check whether any measured_block_ms entry actually matches this candidate's
-  // real (placement_id, cpu_threads, phase, scope, stage coverage) before
-  // disabling StreamingSchedule: an unrelated measured_block_ms entry must
-  // never force multi-pass refusal or inflate scratch.
+  // real (placement_id, cpu_threads, phase, scope, stage coverage) directly on
+  // `passes` (zero allocations, zero scratch vector growth) before disabling
+  // StreamingSchedule.
   bool block_override_matches = false;
   std::string matched_block_name;
   if (passes.size() > 1 && !filtered_speed_.measured_block_ms.empty()) {
     std::string local_pkey;
     const std::string& pkey_ref = precomputed_pkey ? *precomputed_pkey : (local_pkey = make_placement_id(plan));
-    if (has_measured_blocks_for(pkey_ref)) {
-      sc.block_match_scopes.clear();
-      for (const auto& ps : passes) {
-        sc.block_match_scopes.push_back(PassScopeSpan{ps.phase, ps.context_pos, ps.context_pos + ps.rows, ps.rows});
-      }
-      if (has_matching_measured_block(filtered_speed_, plan, &pkey_ref, layers, baked_->cpu_threads,
-                                      sc.block_match_scopes, nullptr, &matched_block_name)) {
-        // Refine against pass 0's actual LayerWork stages so a scope-colliding
-        // entry whose covered_stages/devices/kernels don't match this candidate
-        // still takes the streaming path.
-        if (sc.per_pass_work.empty()) sc.per_pass_work.resize(1);
-        if (build_one_pass(passes[0], sc.per_pass_work[0], /*strip_weight_uploads=*/false)) {
-          matched_block_name.clear();
-          block_override_matches = has_matching_measured_block(filtered_speed_, plan, &pkey_ref, layers,
-                                                               baked_->cpu_threads, sc.block_match_scopes,
-                                                               &sc.per_pass_work[0], &matched_block_name);
-        } else {
-          return out;
-        }
+    if (has_measured_blocks_for(pkey_ref) &&
+        has_matching_measured_block(filtered_speed_, plan, &pkey_ref, layers, baked_->cpu_threads, passes, nullptr,
+                                    &matched_block_name)) {
+      // Refine against pass 0's actual LayerWork stages using the exact same
+      // stage-coverage predicate as price_chunks (0 allocs).
+      if (sc.per_pass_work.empty()) sc.per_pass_work.resize(1);
+      if (build_one_pass(passes[0], sc.per_pass_work[0], /*strip_weight_uploads=*/false)) {
+        matched_block_name.clear();
+        block_override_matches = has_matching_measured_block(filtered_speed_, plan, &pkey_ref, layers,
+                                                             baked_->cpu_threads, passes, &sc.per_pass_work[0],
+                                                             &matched_block_name);
+      } else {
+        return out;
       }
     }
   }
@@ -470,27 +471,48 @@ PricedTime PassPricer::passes_time(const OffloadPlan& plan, std::span<const Pass
   // preserves every resource clock, weight-buffer pool slot, vertical
   // upload-group completion, shared-RAM interval, and cross-pass KV dependency
   // identically to the full multi-pass DAG (zero model change at pass 16 vs 17
-  // or 32K passes).
+  // or 32K passes). If a newly debuting channel ever enters below the pruned
+  // RAM watermark, restarts cleanly with that channel kept in prune_before
+  // (at most 4 RAM channels => strictly bounded retries, exact equivalence).
   if (passes.size() > 1 && !block_override_matches) {
     if (sc.per_pass_work.empty()) sc.per_pass_work.resize(1);
     int total_rows = 0;
     for (const auto& ps : passes) total_rows += ps.rows;
+    bool forced_keep_dev[6] = {false, false, false, false, false, false};
     StreamingSchedule stream;
-    streaming_schedule_begin(stream, sc.schedule, plan, buffer_count_, filtered_speed_, layers, total_rows,
-                             passes.front().context_pos, baked_->cpu_threads);
-    for (size_t pi = 0; pi < passes.size(); ++pi) {
-      const PassShape& shape = passes[pi];
-      if (!build_one_pass(shape, sc.per_pass_work[0], /*strip_weight_uploads=*/false)) return out;
-      const ChunkView cv{shape.context_pos, shape.context_pos + shape.rows, shape.rows, &sc.per_pass_work[0], int(pi)};
-      const bool collect_this = (bounds_out != nullptr) &&
-                                (passes.size() <= PassPricerScratch::kMaxWindowPasses || pi == 0 ||
-                                 pi + 1 == passes.size());
-      if (!streaming_schedule_step(stream, sc.schedule, cv, /*is_first_chunk=*/pi == 0,
-                                   /*is_last_chunk=*/pi + 1 == passes.size(), plan, buffer_count_, filtered_speed_,
-                                   series_index_, /*peaks=*/nullptr, shape.phase, kUnitTag, kUnitTag,
-                                   /*measured_time_diffs=*/nullptr, &time_, collect_this, precomputed_pkey)) {
-        out.missing = stream.fail_reason.empty() ? "unmeasured scope: pass has no price" : stream.fail_reason;
-        return out;
+    for (int attempt = 0; attempt < 7; ++attempt) {
+      any_estimate_routing = false;
+      any_estimate_access = false;
+      streaming_schedule_begin(stream, sc.schedule, plan, buffer_count_, filtered_speed_, layers, total_rows,
+                               passes.front().context_pos, baked_->cpu_threads, forced_keep_dev);
+      for (size_t pi = 0; pi < passes.size(); ++pi) {
+        const PassShape& shape = passes[pi];
+        if (!build_one_pass(shape, sc.per_pass_work[0], /*strip_weight_uploads=*/false)) return out;
+        const ChunkView cv{shape.context_pos, shape.context_pos + shape.rows, shape.rows, &sc.per_pass_work[0],
+                           int(pi)};
+        const bool collect_this = (bounds_out != nullptr) &&
+                                  (passes.size() <= PassPricerScratch::kMaxWindowPasses || pi == 0 ||
+                                   pi + 1 == passes.size());
+        if (!streaming_schedule_step(stream, sc.schedule, cv, /*is_first_chunk=*/pi == 0,
+                                     /*is_last_chunk=*/pi + 1 == passes.size(), plan, buffer_count_, filtered_speed_,
+                                     series_index_, /*peaks=*/nullptr, shape.phase, kUnitTag, kUnitTag,
+                                     /*measured_time_diffs=*/nullptr, &time_, collect_this, precomputed_pkey)) {
+          out.missing = stream.fail_reason.empty() ? "unmeasured scope: pass has no price" : stream.fail_reason;
+          return out;
+        }
+        if (stream.watermark_breached) break;
+      }
+      if (!stream.watermark_breached) break;
+      bool added = false;
+      for (int d = 0; d < 6; ++d) {
+        if (stream.breached_dev[d] && !forced_keep_dev[d]) {
+          forced_keep_dev[d] = true;
+          added = true;
+        }
+      }
+      if (!added) {
+        // Fallback safety: pin every RAM channel on the final pass if already set.
+        for (int d = 0; d < 6; ++d) forced_keep_dev[d] = true;
       }
     }
     PhasePrice priced = streaming_schedule_finish(stream);

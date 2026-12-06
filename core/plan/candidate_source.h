@@ -32,6 +32,8 @@ struct LayerTrafficOverlay {
   double weight_upload_bytes = 0;
   std::optional<double> host_staging_bytes;
   std::optional<double> disk_read_bytes;
+  bool has_host_kv_copy = false;
+  double host_kv_copy_bytes_per_pos = 0;
   bool operator==(const LayerTrafficOverlay&) const = default;
 };
 
@@ -76,9 +78,11 @@ struct QuotedCandidate {
   bool return_invalidates_graph = false;
   // Exact destination graph plan at end_residency for return graph-capture checks.
   std::optional<OffloadPlan> return_plan;
-  // Per-candidate summary flag (true iff any layer writes KV to host) and
-  // exact per-layer traffic overlays (streaming bytes, memory classes, KV write-back).
+  // Per-candidate summary flags (write_kv_to_host: primary-on-host override;
+  // has_host_kv_copy: separate hosted KV copy active on at least one layer)
+  // and exact per-layer traffic overlays.
   bool write_kv_to_host = false;
+  bool has_host_kv_copy = false;
   std::vector<LayerTrafficOverlay> layer_overlays;
   bool operator==(const QuotedCandidate&) const = default;
 };

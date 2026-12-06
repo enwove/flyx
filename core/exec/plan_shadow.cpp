@@ -509,6 +509,8 @@ ShadowSnapshot capture_live_shadow_snapshot(
   out.ram_reserve = base.ram_reserve;
   out.host_keep_profile = base.host_keep_profile;
   out.model = base.model;
+  out.layer_host_kv_copy_bytes_per_pos = base.layer_host_kv_copy_bytes_per_pos;
+  out.compact_hosted_copies = base.compact_hosted_copies;
   out.has_full_width_sample = base.has_full_width_sample;
   {
     const bool same_generation =
@@ -768,6 +770,56 @@ plan::MemoryTable::Backend make_shadow_memory_table_backend(const ShadowSnapshot
     if (!snap.seq_size.has_value()) return std::nullopt;
     return *snap.seq_size;
   };
+  b.host_kv_copy_bytes_per_pos = [snap](const plan::QuoteRequest& req) -> std::optional<std::vector<double>> {
+    if (!request_matches_shadow_snapshot(snap, req)) return std::nullopt;
+    if (!snap.seq_size.has_value()) return std::nullopt;
+    const int hosted = (req.layout.method == FLYX_KV_READ_ALL) ? 0 : std::max(0, std::min(req.layout.copy_host, snap.seq_size->copies));
+    if (!snap.layer_host_kv_copy_bytes_per_pos.empty()) {
+      if (hosted <= 0) return std::vector<double>(snap.layer_host_kv_copy_bytes_per_pos.size(), 0.0);
+      return snap.layer_host_kv_copy_bytes_per_pos;
+    }
+    if (!snap.model) return std::nullopt;
+    const flyx_model_desc& desc = snap.model->desc();
+    int n_layers = 0;
+    std::vector<int> state_layer(size_t(std::max(0, desc.n_states)), -1);
+    std::vector<bool> indexed(size_t(std::max(0, desc.n_states)), false);
+    for (int i = 0; i < desc.n_blocks; ++i) {
+      const flyx_block& blk = desc.blocks[i];
+      if (blk.kind == FLYX_BLOCK_ATTN) {
+        if (blk.attn.kv >= 0 && blk.attn.kv < desc.n_states) {
+          state_layer[size_t(blk.attn.kv)] = n_layers;
+          if (blk.attn.has_indexer) indexed[size_t(blk.attn.kv)] = true;
+        }
+        ++n_layers;
+      } else if (blk.kind == FLYX_BLOCK_GDN) {
+        ++n_layers;
+      }
+    }
+    if (n_layers <= 0) return std::nullopt;
+    std::vector<double> out(size_t(n_layers), 0.0);
+    if (hosted <= 0) return out;
+    std::vector<int> tiered_states;
+    for (int i = 0; i < desc.n_states; ++i) {
+      const flyx_state& st = desc.states[i];
+      if (st.kind == FLYX_STATE_KV && kv_storage::tier_candidate(st.layers, st.draft, st.window, indexed[size_t(i)])) {
+        tiered_states.push_back(i);
+      }
+    }
+    const int n_tiered = int(tiered_states.size());
+    if (n_tiered <= 0) return out;
+    const int bits = req.layout.method_arg ? req.layout.method_arg : 2;
+    for (int ci = 0; ci < n_tiered; ++ci) {
+      if (!kv_storage::hosted_copy_at(ci, n_tiered, hosted)) continue;
+      const int si = tiered_states[size_t(ci)];
+      const int l = state_layer[size_t(si)];
+      if (l < 0 || l >= n_layers) continue;
+      const flyx_state& st = desc.states[si];
+      const int words = kv_storage::hosted_copy_words(plan::copy_words(st.head_dim, bits), st.head_dim, bits,
+                                                      snap.compact_hosted_copies);
+      out[size_t(l)] = double(2 * uint64_t(st.n_kv) * (uint64_t(words) * sizeof(uint32_t) + 2 * sizeof(uint16_t)));
+    }
+    return out;
+  };
   b.qsa_pcie_traffic_counted_by = [snap](const plan::QuoteRequest& req)
       -> std::optional<plan::MemoryTable::Backend::QsaPcieTrafficCountedBy> {
     if (!request_matches_shadow_snapshot(snap, req)) return std::nullopt;
@@ -990,6 +1042,40 @@ plan::BakedState make_load_shadow_baked_state(const ShadowSnapshot& snap, const 
     b.start_candidate_id = live_quote.candidates.front().candidate_id;
   }
   b.end_candidate_id = b.start_candidate_id;
+
+  const auto entries = shadow_memory_entries(snap);
+  int layers = 0;
+  for (const auto& e : entries) layers = std::max(layers, e.layer + 1);
+  if (!live_quote.candidates.empty()) {
+    layers = std::max(layers, int(live_quote.candidates.front().layer_host_kv_copy_bytes_per_pos.size()));
+  }
+  layers = std::max(layers, int(snap.layer_host_kv_copy_bytes_per_pos.size()));
+  if (layers > 0) {
+    b.residency.assign(size_t(layers), plan::LayerResidency{});
+    b.layer_static.assign(size_t(layers), plan::LayerStatic{});
+    std::vector<int> experts(size_t(layers), 0);
+    for (const auto& e : entries) {
+      if (e.kind == plan::MemoryEntry::Kind::moe_expert && e.drafter_id < 0 && e.layer >= 0 && e.layer < layers) {
+        experts[size_t(e.layer)] = std::max(experts[size_t(e.layer)], e.expert + 1);
+      }
+    }
+    const int dev_pos = snap.seq_size ? snap.seq_size->device_positions : 0;
+    const bool hosted_active = !live_quote.candidates.empty() && live_quote.candidates.front().active_hosted_copies() > 0;
+    const auto& copy_widths = (!live_quote.candidates.empty() &&
+                               !live_quote.candidates.front().layer_host_kv_copy_bytes_per_pos.empty())
+                                  ? live_quote.candidates.front().layer_host_kv_copy_bytes_per_pos
+                                  : snap.layer_host_kv_copy_bytes_per_pos;
+    for (int l = 0; l < layers; ++l) {
+      b.residency[size_t(l)].dense_on_device = l < snap.gpu_layers;
+      b.residency[size_t(l)].resident_experts = std::max(0, snap.gpu_experts_per_layer);
+      b.residency[size_t(l)].kv_device_positions = dev_pos;
+      b.layer_static[size_t(l)].experts = experts[size_t(l)];
+      if (hosted_active && size_t(l) < copy_widths.size() && copy_widths[size_t(l)] > 0.0) {
+        b.layer_static[size_t(l)].has_host_kv_copy = true;
+        b.layer_static[size_t(l)].host_kv_copy_bytes_per_pos = copy_widths[size_t(l)];
+      }
+    }
+  }
   return b;
 }
 
@@ -1163,12 +1249,20 @@ plan::BakedState shadow_baked_state(const ShadowSnapshot& snap, const std::vecto
     if (e.kind == plan::MemoryEntry::Kind::moe_expert && e.drafter_id < 0 && e.layer >= 0)
       experts[size_t(e.layer)] = std::max(experts[size_t(e.layer)], e.expert + 1);
   }
+  const bool hosted_active =
+      snap.seq_layout && snap.seq_size && snap.seq_layout->method != FLYX_KV_READ_ALL &&
+      std::min(snap.seq_layout->copy_host, snap.seq_size->copies) > 0;
   for (int l = 0; l < layers; ++l) {
     b.residency[size_t(l)].dense_on_device = l < snap.gpu_layers;
     b.residency[size_t(l)].resident_experts = std::max(0, snap.gpu_experts_per_layer);
     b.residency[size_t(l)].kv_device_positions = snap.seq_size ? snap.seq_size->device_positions : 0;
     b.layer_static[size_t(l)].experts = experts[size_t(l)];
     b.layer_static[size_t(l)].top_k = top_k;
+    if (hosted_active && size_t(l) < snap.layer_host_kv_copy_bytes_per_pos.size() &&
+        snap.layer_host_kv_copy_bytes_per_pos[size_t(l)] > 0.0) {
+      b.layer_static[size_t(l)].has_host_kv_copy = true;
+      b.layer_static[size_t(l)].host_kv_copy_bytes_per_pos = snap.layer_host_kv_copy_bytes_per_pos[size_t(l)];
+    }
   }
   b.cpu_threads = 1;  // the real CPU pool width lands with Step 4 measurement
   b.shared_row_buffers = std::max(1, snap.rows_per_pass);

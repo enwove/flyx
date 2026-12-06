@@ -258,6 +258,15 @@ struct MemoryNeeded {
     std::optional<std::string> borrow_target;
     std::optional<std::string> prior_candidate_id;  // prior placement ID that sized move_bytes
     bool shadow_only = false;  // frozen shadow quote: never authorizes apply or settle
+    // Per-layer byte width per position for an active separate hosted KV copy
+    // (> 0 on layers with a hosted copy, 0 on layers without; empty when the
+    // backend did not quote per-layer hosted copy widths). Distinct from primary
+    // KV host spill!
+    std::vector<double> layer_host_kv_copy_bytes_per_pos;
+    int active_hosted_copies() const {
+      if (kv_storage_method == FLYX_KV_READ_ALL) return 0;
+      return std::max(0, std::min(kv_host_copy_mode, hosted_copies));
+    }
     std::string make_quote_id() const;
     struct MemoryToReserve {
       uint64_t device_admission = 0;
@@ -463,6 +472,9 @@ class MemoryTable {
     std::function<std::optional<MainModelMemory>(const QuoteRequest&)> main_model_memory;
     // Target-only session KV (disjoint from MtpQuote::session and DrafterQuote::session).
     std::function<std::optional<flyx_seq_size>(const QuoteRequest&)> seq_size;
+    // Optional per-layer hosted KV copy byte width per position (> 0 where a
+    // separate hosted copy exists, 0 otherwise).
+    std::function<std::optional<std::vector<double>>(const QuoteRequest&)> host_kv_copy_bytes_per_pos;
     std::function<std::optional<QsaPcieTrafficCountedBy>(const QuoteRequest&)> qsa_pcie_traffic_counted_by;
     std::function<std::optional<uint64_t>(const QuoteRequest&)> workspace_quote;
     // Weight-streaming buffer pool slots (machine-level, not per candidate):

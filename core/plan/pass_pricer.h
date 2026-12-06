@@ -89,7 +89,6 @@ struct PassPricerScratch {
   std::vector<std::vector<interfaces::LayerWork>> per_pass_work;
   std::vector<interfaces::WorkStage> stage_pool;
   std::vector<ChunkView> chunks;
-  std::vector<PassScopeSpan> block_match_scopes;
   interfaces::ExpertRowCounts routing;
   interfaces::LayerWorkInput work_input;
   ScheduleScratch schedule;
@@ -142,7 +141,6 @@ struct PassPricerScratch {
       }
     }
     chunks.reserve(mp);
-    block_match_scopes.reserve(std::max<size_t>(1, max_work_passes));
     routing.rows_per_expert.resize(std::max(routing.rows_per_expert.size(), nl));
     for (auto& rv : routing.rows_per_expert) rv.reserve(max_experts);
     work_input.placement.gpu_experts.reserve(max_experts);
@@ -168,7 +166,6 @@ struct PassPricerScratch {
     bytes += stage_pool.capacity() * sizeof(interfaces::WorkStage);
     for (const auto& ws : stage_pool) bytes += stage_bytes(ws);
     bytes += chunks.capacity() * sizeof(ChunkView);
-    bytes += block_match_scopes.capacity() * sizeof(PassScopeSpan);
     bytes += routing.rows_per_expert.capacity() * sizeof(std::vector<double>);
     for (const auto& rv : routing.rows_per_expert) bytes += rv.capacity() * sizeof(double);
     bytes += work_input.placement.gpu_experts.capacity() * sizeof(int);

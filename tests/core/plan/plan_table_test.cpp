@@ -1806,6 +1806,29 @@ void shared_ram_long_prompt_zero_alloc_and_bounded_scratch() {
   sp.copy_start_ms = {0.0, plan::TimeCountedBy::measurement, 4, "copy", false};
   sp.sync_ms = {0.0, plan::TimeCountedBy::measurement, 4, "sync", false};
   sp.graph_capture_ms = {0.5, plan::TimeCountedBy::measurement, 4, "gc", false};
+  // Include a same-placement, same-scope, wrong-stages whole-pass measured_block_ms
+  // entry to prove zero scratch growth and zero lookup allocations when rejected!
+  {
+    plan::MeasuredStageSample wrong_pass;
+    wrong_pass.batch = plan::BatchKind::single;
+    wrong_pass.phase = plan::WorkPhase::prefill;
+    wrong_pass.placement_id = plan::make_placement_id(p1);
+    wrong_pass.timing_boundary = "pass";
+    wrong_pass.kernel = "k_lbl_sram_a";
+    wrong_pass.layer_index = -1;
+    wrong_pass.cpu_threads = 1;
+    wrong_pass.min_rows = 1;
+    wrong_pass.max_rows = 600;
+    wrong_pass.min_context_pos = 0;
+    wrong_pass.max_context_pos = 604;
+    wrong_pass.covered_stages = {"wrong_a", "wrong_b"};
+    wrong_pass.covered_devices = {interfaces::WorkStage::Device::gpu, interfaces::WorkStage::Device::pcie_d2h};
+    wrong_pass.covered_kernels = {"k_lbl_sram_a", "k_wrong"};
+    wrong_pass.min_ms = 999.0;
+    wrong_pass.max_ms = 999.0;
+    wrong_pass.sample_count = 4;
+    sp.measured_block_ms.push_back(wrong_pass);
+  }
 
   auto lbl_into = [ld](int layer, const interfaces::LayerWorkInput& in, interfaces::LayerWork& out,
                        std::vector<interfaces::WorkStage>* pool) -> bool {

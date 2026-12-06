@@ -185,6 +185,11 @@ struct ShadowSnapshot {
   std::optional<std::vector<plan::MemoryEntry>> observed_entries;
   std::optional<uint64_t> observed_generation;
   std::optional<flyx_seq_layout> observed_layout;
+  // Optional per-layer hosted KV copy byte width per position (bytes of the
+  // separate low-bit hosted copy written per new token on each layer; empty
+  // derives from model descriptor + seq_layout + compact_hosted_copies).
+  std::vector<double> layer_host_kv_copy_bytes_per_pos;
+  bool compact_hosted_copies = false;
   bool has_full_width_sample = true;
   enum class PlacementSource { unknown, estimated, observed };
   PlacementSource placement_source = PlacementSource::unknown;

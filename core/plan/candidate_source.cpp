@@ -213,37 +213,49 @@ std::vector<QuotedCandidate> CandidateSource::enumerate(const BakedState& baked,
       }
       q.return_quote_request = table.issued_request(q.return_quote.quote_id);
 
-      const bool bill_has_host_kv = best->hosted_copies > 0 || best->session.pinned_ram_bytes > 0 ||
-                                    best->session.pageable_ram_bytes > 0;
-      bool baked_has_explicit_per_layer_host_kv = false;
+      // Separate primary KV host split (already accounted by gpu_kv_positions)
+      // from an active separate hosted KV copy (active_hosted_copies() > 0).
+      // Primary host KV (pinned_ram_bytes/pageable_ram_bytes with 0 hosted copies)
+      // NEVER sets has_host_kv_copy or write_kv_to_host!
+      const bool bill_has_hosted_kv_copy = (best->active_hosted_copies() > 0);
+      bool bill_has_per_layer_copy_widths = false;
+      for (double w : best->layer_host_kv_copy_bytes_per_pos) {
+        if (w > 0.0) {
+          bill_has_per_layer_copy_widths = true;
+          break;
+        }
+      }
+      bool baked_has_explicit_per_layer_hosted_copy = false;
       if (max_layer >= 0 && int(baked.layer_static.size()) > max_layer) {
         for (int l = 0; l <= max_layer; ++l) {
-          if (baked.layer_static[size_t(l)].write_kv_to_host) {
-            baked_has_explicit_per_layer_host_kv = true;
+          if (baked.layer_static[size_t(l)].has_host_kv_copy) {
+            baked_has_explicit_per_layer_hosted_copy = true;
             break;
           }
         }
       }
-      // Never broadcast a candidate-level host-KV flag across all layers:
-      // require real per-layer kv_part cells in L2 (or explicit per-layer
-      // baked.layer_static placement) whenever the bill reports host KV.
-      if (bill_has_host_kv && !has_kv_part_entries && !baked_has_explicit_per_layer_host_kv) {
+      // Never broadcast a candidate-level hosted-copy flag across all layers:
+      // require real per-layer copy widths, per-layer kv_part cells, or explicit
+      // per-layer baked.layer_static.has_host_kv_copy when hosted copies exist.
+      if (bill_has_hosted_kv_copy && !bill_has_per_layer_copy_widths && !has_kv_part_entries &&
+          !baked_has_explicit_per_layer_hosted_copy) {
         any_missing_per_layer_kv = true;
         continue;
       }
 
       bool any_layer_host_kv = false;
+      bool any_layer_hosted_copy = false;
       // Populate per-layer L2 streaming bytes, memory classes, and per-layer KV
       // write-back strictly bound to THIS candidate (never merged by expert count).
       for (int l = 0; l <= max_layer; ++l) {
         double whole_pinned = 0, whole_pageable = 0, whole_disk = 0;
         int n_exp = 0;
         bool cold_pageable = false, cold_disk = false;
-        bool layer_kv_to_host = false;
+        bool layer_kv_part_on_host = false;
         for (const auto& e : table.entries()) {
           if (e.drafter_id >= 0 || e.layer != l) continue;
           if (e.kind == MemoryEntry::Kind::kv_part) {
-            if (e.location != MemoryLocation::gpu && e.bytes > 0) layer_kv_to_host = true;
+            if (e.location != MemoryLocation::gpu && e.bytes > 0) layer_kv_part_on_host = true;
           } else if (e.kind == MemoryEntry::Kind::whole_layer) {
             if (e.location == MemoryLocation::pinned_ram) whole_pinned += double(e.bytes);
             else if (e.location == MemoryLocation::pageable_ram) whole_pageable += double(e.bytes);
@@ -256,15 +268,32 @@ std::vector<QuotedCandidate> CandidateSource::enumerate(const BakedState& baked,
             }
           }
         }
-        if (!has_kv_part_entries && size_t(l) < baked.layer_static.size()) {
-          layer_kv_to_host = baked.layer_static[size_t(l)].write_kv_to_host;
+        const bool baked_write_kv_to_host =
+            (size_t(l) < baked.layer_static.size()) && baked.layer_static[size_t(l)].write_kv_to_host;
+        const bool baked_has_copy =
+            (size_t(l) < baked.layer_static.size()) && baked.layer_static[size_t(l)].has_host_kv_copy;
+        double copy_bpp = (size_t(l) < best->layer_host_kv_copy_bytes_per_pos.size())
+                              ? std::max(0.0, best->layer_host_kv_copy_bytes_per_pos[size_t(l)])
+                              : 0.0;
+        if (!(copy_bpp > 0.0) && size_t(l) < baked.layer_static.size()) {
+          copy_bpp = std::max(0.0, baked.layer_static[size_t(l)].host_kv_copy_bytes_per_pos);
         }
+        const bool layer_has_hosted_copy =
+            bill_has_hosted_kv_copy ? (copy_bpp > 0.0 || layer_kv_part_on_host || baked_has_copy) : baked_has_copy;
+        // Primary-on-host override stays strictly explicit (baked.layer_static.write_kv_to_host
+        // or non-GPU kv_part when no hosted copy exists); never conflated from primary spill bytes.
+        const bool layer_kv_to_host =
+            baked_write_kv_to_host || (!bill_has_hosted_kv_copy && has_kv_part_entries && layer_kv_part_on_host);
         if (layer_kv_to_host) any_layer_host_kv = true;
+        if (layer_has_hosted_copy) any_layer_hosted_copy = true;
         const double whole_off = whole_pinned + whole_pageable + whole_disk;
-        if (whole_off > 0 || (n_exp > 0 && best->gpu_experts_per_layer < n_exp) || layer_kv_to_host) {
+        if (whole_off > 0 || (n_exp > 0 && best->gpu_experts_per_layer < n_exp) || layer_kv_to_host ||
+            layer_has_hosted_copy) {
           LayerTrafficOverlay u;
           u.layer = l;
           u.write_kv_to_host = layer_kv_to_host;
+          u.has_host_kv_copy = layer_has_hosted_copy;
+          u.host_kv_copy_bytes_per_pos = layer_has_hosted_copy ? copy_bpp : 0.0;
           u.weight_on_disk = whole_disk > 0 || cold_disk;
           u.weight_pageable_host = (whole_pageable > 0 && whole_pinned == 0) || cold_pageable;
           u.weight_upload_bytes = whole_off;
@@ -276,6 +305,7 @@ std::vector<QuotedCandidate> CandidateSource::enumerate(const BakedState& baked,
         }
       }
       q.write_kv_to_host = any_layer_host_kv;
+      q.has_host_kv_copy = any_layer_hosted_copy;
       out.push_back(std::move(q));
     }
   }

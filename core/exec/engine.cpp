@@ -6357,6 +6357,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             snap.seq_size = live_seq;
             snap.seq_layout = budget_.layout;
           }
+          snap.compact_hosted_copies = interfaces::backend_opt_get(clean_backend_opts, "strata_compact") == "1" &&
+                                       interfaces::backend_opt_get(clean_backend_opts, "strata_scan") != "cores";
           if (have_est) {
             snap.load_estimate = live_est;
             snap.placement_source = ShadowSnapshot::PlacementSource::estimated;

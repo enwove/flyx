@@ -435,6 +435,9 @@ struct Scheduler {
   std::vector<MeasuredTimeDiff>* measured_time_diffs = nullptr;
   bool ram_shared = true;
   double ram_bandwidth = 0;
+  double pruned_watermark = 0.0;
+  bool* watermark_breached = nullptr;
+  bool* breached_dev = nullptr;
 
   double t_gpu = 0, t_h2d = 0, t_d2h = 0, t_disk = 0, t_host = 0, t_cpu = 0, t_ram = 0;
   ScheduleScratch* s = nullptr;
@@ -867,8 +870,14 @@ struct Scheduler {
         held_slot = int(slot);
       }
       double end = start + dur;
-      if (!ram_shared && stage_uses_ram(st.device))
+      if (!ram_shared && stage_uses_ram(st.device)) {
+        if (start < pruned_watermark - 1e-9) {
+          if (watermark_breached) *watermark_breached = true;
+          const int d = static_cast<int>(st.device);
+          if (breached_dev && d >= 0 && d < 6) breached_dev[d] = true;
+        }
         end = std::max(end, ram_commit(start, stage_ram_bytes(st), dur));
+      }
       if (st.waits_for_weight_buffer) {
         slot_free[size_t(held_slot)] = end;
         resource_advance(st.device, end);
@@ -945,6 +954,53 @@ struct Scheduler {
   }
 };
 
+bool sample_covers_layer_stages(const MeasuredStageSample& s, const std::vector<interfaces::WorkStage>& stages,
+                                std::vector<int>* matched_out) {
+  if (s.covered_stages.size() < 2) return false;
+  bool any_work = false;
+  for (const auto& st : stages) {
+    if (st.bytes > 0 || st.flops > 0) {
+      any_work = true;
+      break;
+    }
+  }
+  if (any_work && !(s.max_ms > 0)) return false;
+  if (matched_out) matched_out->clear();
+  for (size_t ci = 0; ci < s.covered_stages.size(); ++ci) {
+    const auto& c = s.covered_stages[ci];
+    int si = -1;
+    for (size_t i = 0; i < stages.size(); ++i) {
+      if (stages[i].stage_id == c) {
+        si = int(i);
+        break;
+      }
+    }
+    if (si < 0 || is_upload_group_stage(stages[size_t(si)])) return false;
+    // Duplicate stage-id check without allocating when matched_out == nullptr.
+    for (size_t prev = 0; prev < ci; ++prev) {
+      if (s.covered_stages[prev] == c) return false;
+    }
+    if (!s.covered_devices.empty()) {
+      if (s.covered_devices.size() != s.covered_stages.size()) return false;
+      if (s.covered_devices[ci] != stages[size_t(si)].device) return false;
+    } else if (s.device != stages[size_t(si)].device) {
+      return false;
+    }
+    if (!s.covered_kernels.empty()) {
+      if (s.covered_kernels.size() != s.covered_stages.size()) return false;
+      const std::string& ek = s.covered_kernels[ci];
+      const std::string& ak = stages[size_t(si)].kernel;
+      if (ek.empty() || ak.empty() || ek != ak) return false;
+    } else {
+      const std::string& ak = stages[size_t(si)].kernel;
+      if (s.kernel.empty() || ak.empty() || ak != s.kernel) return false;
+    }
+    if (stages[size_t(si)].precision != s.precision) return false;
+    if (matched_out) matched_out->push_back(si);
+  }
+  return true;
+}
+
 const MeasuredStageSample* match_whole_layer(const SpeedTable& speed, WorkPhase phase, const std::string& pkey,
                                              int layer, const ChunkView& chunk,
                                              const std::vector<interfaces::WorkStage>& stages,
@@ -959,73 +1015,11 @@ const MeasuredStageSample* match_whole_layer(const SpeedTable& speed, WorkPhase 
     if (!sample_matches_scope(s, chunk.ctx_lo, chunk.ctx_hi, chunk.rows)) continue;
     if (s.cpu_threads != cpu_threads) continue;
     if (!finite_positive(s.max_ms)) continue;
-    bool any_work = false;
-    for (const auto& st : stages) {
-      if (st.bytes > 0 || st.flops > 0) {
-        any_work = true;
-        break;
-      }
-    }
-    if (any_work && !(s.max_ms > 0)) continue;
     std::vector<int> matched;
-    bool all_here = true;
-    for (size_t ci = 0; ci < s.covered_stages.size(); ++ci) {
-      const auto& c = s.covered_stages[ci];
-      int si = -1;
-      for (size_t i = 0; i < stages.size(); ++i) {
-        if (stages[i].stage_id == c) {
-          si = int(i);
-          break;
-        }
-      }
-      if (si < 0 || is_upload_group_stage(stages[size_t(si)])) {
-        all_here = false;
-        break;
-      }
-      if (std::find(matched.begin(), matched.end(), si) != matched.end()) {
-        all_here = false;
-        break;
-      }
-      if (!s.covered_devices.empty()) {
-        if (s.covered_devices.size() != s.covered_stages.size()) {
-          all_here = false;
-          break;
-        }
-        if (s.covered_devices[ci] != stages[size_t(si)].device) {
-          all_here = false;
-          break;
-        }
-      } else if (s.device != stages[size_t(si)].device) {
-        all_here = false;
-        break;
-      }
-      if (!s.covered_kernels.empty()) {
-        if (s.covered_kernels.size() != s.covered_stages.size()) {
-          all_here = false;
-          break;
-        }
-        const std::string& ek = s.covered_kernels[ci];
-        const std::string& ak = stages[size_t(si)].kernel;
-        if (ek.empty() || ak.empty() || ek != ak) {
-          all_here = false;
-          break;
-        }
-      } else {
-        const std::string& ak = stages[size_t(si)].kernel;
-        if (s.kernel.empty() || ak.empty() || ak != s.kernel) {
-          all_here = false;
-          break;
-        }
-      }
-      if (stages[size_t(si)].precision != s.precision) {
-        all_here = false;
-        break;
-      }
-      matched.push_back(si);
+    if (sample_covers_layer_stages(s, stages, &matched)) {
+      *matched_out = std::move(matched);
+      return &s;
     }
-    if (!all_here) continue;
-    *matched_out = std::move(matched);
-    return &s;
   }
   return nullptr;
 }
@@ -1202,8 +1196,19 @@ bool build_graph(const std::vector<ChunkView>& chunks, bool vertical, std::strin
       add_edge(target, int(i));
     }
     if (it.chunk > 0 && is_kv_visible_attn(*it.stage)) {
-      const int w = kv_writeback_of(it.layer, it.chunk - 1);
-      if (w >= 0) add_edge(w, int(i));
+      const int prev_sl = slot_of_chunk(it.chunk - 1);
+      if (prev_sl >= 0 && it.layer >= 0 && size_t(it.layer) < n_layers) {
+        const size_t prev_cell = size_t(prev_sl) * n_layers + size_t(it.layer);
+        const int lo = s.prev_layer_gpu_offsets[prev_cell];
+        const int hi = s.prev_layer_gpu_nodes[prev_cell];
+        if (lo >= 0) {
+          for (int j = lo; j < hi; ++j) {
+            if (s.items[size_t(j)].stage->writes_kv_for_next_pass) {
+              add_edge(j, int(i));
+            }
+          }
+        }
+      }
     }
     if (it.stage->waits_for_prev_layer_gpu && it.layer > 0) {
       const int sl = slot_of_chunk(it.chunk);
@@ -1675,7 +1680,7 @@ PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const OffloadPlan&
 void streaming_schedule_begin(StreamingSchedule& state, ScheduleScratch& scratch,
                               const OffloadPlan& placement, const std::optional<int>& buffer_count,
                               const SpeedTable& speed, int n_layers, int total_rows, int phase_ctx,
-                              int cpu_threads) {
+                              int cpu_threads, const bool* forced_keep_dev) {
   state = StreamingSchedule{};
   state.vertical = (placement.order == interfaces::PrefillOrder::layer_by_layer);
   const bool has_shared_ram = is_measured_transfer_rate(speed.shared_ram_bytes_per_ms);
@@ -1685,6 +1690,9 @@ void streaming_schedule_begin(StreamingSchedule& state, ScheduleScratch& scratch
   state.phase_ctx = phase_ctx;
   state.cpu_threads = cpu_threads;
   state.n_layers = std::max(0, n_layers);
+  if (forced_keep_dev) {
+    for (int d = 0; d < 6; ++d) state.forced_keep_dev[d] = forced_keep_dev[d];
+  }
   scratch.ram_used.clear();
   scratch.blocks.clear();
   scratch.held.clear();
@@ -1746,6 +1754,9 @@ bool streaming_schedule_step(StreamingSchedule& state, ScheduleScratch& scratch,
     sch.last_chunk = is_last_chunk ? chunk.chunk : (chunk.chunk + 1);
     sch.ram_shared = state.ram_shared;
     sch.ram_bandwidth = state.ram_bandwidth;
+    sch.pruned_watermark = state.pruned_watermark;
+    sch.watermark_breached = &state.watermark_breached;
+    sch.breached_dev = state.breached_dev;
     sch.total_rows = state.total_rows;
     sch.phase_ctx = state.phase_ctx;
     sch.t_gpu = state.t_gpu;
@@ -1825,23 +1836,24 @@ bool streaming_schedule_step(StreamingSchedule& state, ScheduleScratch& scratch,
     sync_back(sch);
     state.makespan = std::max(state.makespan, res.ms);
 
-    // Record per-layer KV writeback completion time for the next pass's
-    // reads_prior_pass_kv stages (first writes_kv_for_next_pass stage per layer,
-    // matching kv_writeback_of in build_graph).
+    // Record per-layer KV writeback completion time across ALL
+    // writes_kv_for_next_pass producers (e.g., both GPU kv_writeback and PCIe
+    // D2H kv_writeback_host) so the next pass's reads_prior_pass_kv waits on
+    // every producer, matching build_graph.
     scratch.prev_pass_kv_end.assign(size_t(state.n_layers), -1.0);
     for (size_t i = 0; i < scratch.items.size(); ++i) {
       const Item& it = scratch.items[i];
-      if (it.stage->writes_kv_for_next_pass && it.layer >= 0 && size_t(it.layer) < scratch.prev_pass_kv_end.size() &&
-          scratch.prev_pass_kv_end[size_t(it.layer)] < 0.0) {
-        scratch.prev_pass_kv_end[size_t(it.layer)] = scratch.ends[i];
+      if (it.stage->writes_kv_for_next_pass && it.layer >= 0 && size_t(it.layer) < scratch.prev_pass_kv_end.size()) {
+        scratch.prev_pass_kv_end[size_t(it.layer)] =
+            std::max(scratch.prev_pass_kv_end[size_t(it.layer)], scratch.ends[i]);
       }
     }
   }
 
   // Prune completed shared-RAM intervals after EVERY pass against the earliest
-  // timestamp at which any future stage can start (never held back by an idle
-  // channel such as Phase-0 vertical weight-upload H2D that does not repeat).
-  // Preserves ram_used capacity (zero reallocations across arbitrarily many passes).
+  // timestamp at which any active/forced-keep channel can start (never held
+  // back by idle Phase-0 uploads; if a newly debuting channel ever enters below
+  // pruned_watermark, watermark_breached triggers an exact bounded restart).
   if (!state.ram_shared && !scratch.ram_used.empty()) {
     bool pass_used_dev[6] = {false, false, false, false, false, false};
     for (size_t i = 0; i < scratch.items.size(); ++i) {
@@ -1861,7 +1873,7 @@ bool streaming_schedule_step(StreamingSchedule& state, ScheduleScratch& scratch,
                                   state.t_d2h, state.t_disk, state.t_host};
     double prune_before = std::numeric_limits<double>::infinity();
     for (int d = 0; d < 6; ++d) {
-      if (pass_used_dev[d] || state.main_root_used_dev[d]) {
+      if (pass_used_dev[d] || state.main_root_used_dev[d] || state.forced_keep_dev[d]) {
         prune_before = std::min(prune_before, dev_clocks[d]);
       }
     }
@@ -1871,10 +1883,18 @@ bool streaming_schedule_step(StreamingSchedule& state, ScheduleScratch& scratch,
     if (std::isfinite(prune_before) && prune_before > 0.0) {
       const double cut = prune_before - 1e-9;
       size_t keep = 0;
+      double dropped_max_end = 0.0;
       for (size_t i = 0; i < scratch.ram_used.size(); ++i) {
-        if (scratch.ram_used[i].end > cut) scratch.ram_used[keep++] = scratch.ram_used[i];
+        if (scratch.ram_used[i].end > cut) {
+          scratch.ram_used[keep++] = scratch.ram_used[i];
+        } else {
+          dropped_max_end = std::max(dropped_max_end, scratch.ram_used[i].end);
+        }
       }
-      scratch.ram_used.resize(keep);
+      if (keep < scratch.ram_used.size()) {
+        state.pruned_watermark = std::max(state.pruned_watermark, dropped_max_end);
+        scratch.ram_used.resize(keep);
+      }
     }
     state.max_ram_intervals = std::max(state.max_ram_intervals, scratch.ram_used.size());
   }
@@ -1883,7 +1903,7 @@ bool streaming_schedule_step(StreamingSchedule& state, ScheduleScratch& scratch,
 
 bool has_matching_measured_block(const SpeedTable& speed, const OffloadPlan& placement,
                                  const std::string* precomputed_pkey, int n_layers, int cpu_threads,
-                                 std::span<const PassScopeSpan> passes,
+                                 std::span<const PassShape> passes,
                                  const std::vector<interfaces::LayerWork>* sample_pass_layers,
                                  std::string* matched_name) {
   if (speed.measured_block_ms.empty() || passes.empty()) return false;
@@ -1891,9 +1911,10 @@ bool has_matching_measured_block(const SpeedTable& speed, const OffloadPlan& pla
   const std::string& pkey = precomputed_pkey ? *precomputed_pkey : (local_pkey = make_placement_id(placement));
   int total_rows = 0;
   for (const auto& ps : passes) total_rows += ps.rows;
-  const int span_ctx_lo = passes.front().ctx_lo;
-  const int span_ctx_hi = passes.back().ctx_hi;
+  const int span_ctx_lo = passes.front().context_pos;
+  const int span_ctx_hi = passes.back().context_pos + passes.back().rows;
   const WorkPhase span_phase = passes.front().phase;
+  const bool vertical = (placement.order == interfaces::PrefillOrder::layer_by_layer);
 
   for (const auto& s : speed.measured_block_ms) {
     if (s.placement_id != pkey) continue;
@@ -1903,65 +1924,83 @@ bool has_matching_measured_block(const SpeedTable& speed, const OffloadPlan& pla
         s.min_ms > s.max_ms + 1e-12) {
       continue;
     }
-    // Whole-layer block override.
+    // Whole-layer block override: reuse exact sample_covers_layer_stages (0 allocs).
     if (s.layer_index >= 0 && s.layer_index < n_layers && !s.timing_boundary.empty() &&
         s.covered_stages.size() >= 2 && finite_positive(s.max_ms)) {
       bool scope_hit = false;
       for (const auto& ps : passes) {
-        if (s.phase == ps.phase && sample_matches_scope(s, ps.ctx_lo, ps.ctx_hi, ps.rows)) {
+        if (s.phase == ps.phase && sample_matches_scope(s, ps.context_pos, ps.context_pos + ps.rows, ps.rows)) {
           scope_hit = true;
           break;
         }
       }
       if (!scope_hit) continue;
       if (sample_pass_layers != nullptr && size_t(s.layer_index) < sample_pass_layers->size()) {
-        const auto& stages = (*sample_pass_layers)[size_t(s.layer_index)].stages;
-        // Verify stage_id / device / kernel coverage matches this layer's stages.
-        bool all_here = true;
-        for (size_t ci = 0; ci < s.covered_stages.size(); ++ci) {
-          int si = -1;
-          for (size_t i = 0; i < stages.size(); ++i) {
-            if (stages[i].stage_id == s.covered_stages[ci]) {
-              si = int(i);
-              break;
-            }
-          }
-          if (si < 0 || is_upload_group_stage(stages[size_t(si)])) {
-            all_here = false;
-            break;
-          }
-          if (!s.covered_devices.empty()) {
-            if (s.covered_devices.size() != s.covered_stages.size() ||
-                s.covered_devices[ci] != stages[size_t(si)].device) {
-              all_here = false;
-              break;
-            }
-          } else if (s.device != stages[size_t(si)].device) {
-            all_here = false;
-            break;
-          }
-          if (!s.covered_kernels.empty()) {
-            if (s.covered_kernels.size() != s.covered_stages.size() ||
-                s.covered_kernels[ci].empty() || stages[size_t(si)].kernel.empty() ||
-                s.covered_kernels[ci] != stages[size_t(si)].kernel) {
-              all_here = false;
-              break;
-            }
-          }
-        }
-        if (!all_here) continue;
+        if (!sample_covers_layer_stages(s, (*sample_pass_layers)[size_t(s.layer_index)].stages, nullptr)) continue;
       }
       if (matched_name) {
         *matched_name = s.timing_boundary + "(layer=" + std::to_string(s.layer_index) + ")";
       }
       return true;
     }
-    // Whole-pass wall override.
+    // Whole-pass wall override: reuse exact pass_covers_all_items requirements
+    // (0 allocs: exact size, non-empty stage_id/kernel, and 1-to-1 stage match).
     if (s.layer_index < 0 &&
         ((s.timing_boundary.empty() && s.covered_stages.size() >= 2) || s.timing_boundary == "pass")) {
       if (s.phase != span_phase) continue;
       const int match_rows = (passes.size() == 1) ? passes.front().rows : total_rows;
       if (!sample_matches_scope(s, span_ctx_lo, span_ctx_hi, match_rows)) continue;
+      if (s.covered_stages.empty() || s.covered_devices.size() != s.covered_stages.size() ||
+          s.covered_kernels.size() != s.covered_stages.size()) {
+        continue;
+      }
+      bool covered_valid = true;
+      for (size_t i = 0; i < s.covered_stages.size(); ++i) {
+        if (s.covered_stages[i].empty() || s.covered_kernels[i].empty()) {
+          covered_valid = false;
+          break;
+        }
+      }
+      if (!covered_valid) continue;
+      if (sample_pass_layers != nullptr) {
+        size_t n_upload = 0;
+        size_t n_non_upload = 0;
+        bool all_pass_stages_named = true;
+        for (const auto& lw : *sample_pass_layers) {
+          for (const auto& st : lw.stages) {
+            if (st.stage_id.empty() || st.kernel.empty()) {
+              all_pass_stages_named = false;
+              break;
+            }
+            if (is_upload_group_stage(st)) ++n_upload;
+            else ++n_non_upload;
+          }
+          if (!all_pass_stages_named) break;
+        }
+        if (!all_pass_stages_named) continue;
+        const size_t expected_items =
+            vertical ? (n_upload + passes.size() * n_non_upload) : (passes.size() * (n_upload + n_non_upload));
+        if (s.covered_stages.size() != expected_items) continue;
+        bool all_covered_exist = true;
+        for (size_t ci = 0; ci < s.covered_stages.size(); ++ci) {
+          bool found = false;
+          for (const auto& lw : *sample_pass_layers) {
+            for (const auto& st : lw.stages) {
+              if (st.stage_id == s.covered_stages[ci] && st.device == s.covered_devices[ci] &&
+                  st.kernel == s.covered_kernels[ci]) {
+                found = true;
+                break;
+              }
+            }
+            if (found) break;
+          }
+          if (!found) {
+            all_covered_exist = false;
+            break;
+          }
+        }
+        if (!all_covered_exist) continue;
+      }
       if (matched_name) {
         *matched_name = s.timing_boundary.empty() ? std::string("pass") : s.timing_boundary;
       }

@@ -5,6 +5,7 @@
 #pragma once
 
 #include <optional>
+#include <span>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -12,6 +13,7 @@
 
 #include "core/plan/offload_plan.h"
 #include "core/plan/series_bound.h"
+#include "core/plan/split_passes.h"
 #include "core/plan/time_source.h"
 
 namespace flyx::plan {
@@ -166,22 +168,13 @@ struct ScheduleScratch {
   }
 };
 
-// Lightweight per-pass scope summary for zero-alloc measured_block_ms matching.
-struct PassScopeSpan {
-  WorkPhase phase = WorkPhase::prefill;
-  int ctx_lo = 0;
-  int ctx_hi = 0;
-  int rows = 0;
-};
-
 // Returns true iff at least one entry in speed.measured_block_ms can apply to
-// this placement across `passes` (matching placement_id, cpu_threads, valid
-// finite timings, non-empty kernel, phase, and (ctx_lo, ctx_hi, rows) scope;
-// when `sample_pass_layers` is provided for a whole-layer candidate, also
-// requires actual stage/device/kernel coverage). Sets *matched_name when found.
+// this placement across `passes` using the exact same formal scope and stage-
+// coverage rules as price_chunks (zero heap allocations). Sets *matched_name
+// when found.
 bool has_matching_measured_block(const SpeedTable& speed, const OffloadPlan& placement,
                                  const std::string* precomputed_pkey, int n_layers, int cpu_threads,
-                                 std::span<const PassScopeSpan> passes,
+                                 std::span<const PassShape> passes,
                                  const std::vector<interfaces::LayerWork>* sample_pass_layers = nullptr,
                                  std::string* matched_name = nullptr);
 
@@ -199,6 +192,10 @@ struct StreamingSchedule {
   int cpu_threads = 1;
   int n_layers = 0;
   bool main_root_used_dev[6] = {false, false, false, false, false, false};
+  bool forced_keep_dev[6] = {false, false, false, false, false, false};
+  double pruned_watermark = 0.0;
+  bool watermark_breached = false;
+  bool breached_dev[6] = {false, false, false, false, false, false};
   size_t max_ram_intervals = 0;
   bool has_estimates = false;
   bool all_proven = true;
@@ -210,7 +207,7 @@ struct StreamingSchedule {
 void streaming_schedule_begin(StreamingSchedule& state, ScheduleScratch& scratch,
                               const OffloadPlan& placement, const std::optional<int>& buffer_count,
                               const SpeedTable& speed, int n_layers, int total_rows, int phase_ctx,
-                              int cpu_threads);
+                              int cpu_threads, const bool* forced_keep_dev = nullptr);
 
 bool streaming_schedule_step(StreamingSchedule& state, ScheduleScratch& scratch,
                              const ChunkView& chunk, bool is_first_chunk, bool is_last_chunk,

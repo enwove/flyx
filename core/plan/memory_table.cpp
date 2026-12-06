@@ -1445,6 +1445,11 @@ std::optional<MemoryNeeded> MemoryTable::quote_one(const QuoteRequest& req,
   qc.borrow_target = req.borrow_target;
   qc.prior_candidate_id = req.current_candidate_id;
   qc.shadow_only = shadow_only_;
+  if (backend_.host_kv_copy_bytes_per_pos) {
+    if (auto widths = backend_.host_kv_copy_bytes_per_pos(req)) {
+      qc.layer_host_kv_copy_bytes_per_pos = std::move(*widths);
+    }
+  }
   qc.quote_id = qc.make_quote_id();
   out.candidates = {qc};
   // Host totals AFTER folding every target, MTP, drafter, PLE, and disk
