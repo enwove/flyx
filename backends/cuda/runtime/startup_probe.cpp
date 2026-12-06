@@ -16,6 +16,19 @@
 #include <utility>
 #include <vector>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#elif defined(__linux__)
+#include <fstream>
+#include <sstream>
+#endif
+
 #include "backends/cuda/regions/layers.h"
 #include "backends/cuda/runtime/offload/cold_pool.h"
 #include "backends/cuda/runtime/offload/expert_placement.h"
@@ -49,6 +62,59 @@ int default_cpu_moe_threads(const flyx_bmodel* m) {
   }
   const int hw = int(std::thread::hardware_concurrency());
   return std::clamp(hw > 1 ? hw / 2 : 1, 1, 64);
+}
+
+uint64_t query_cpu_l3_cache_bytes() {
+#ifdef _WIN32
+  DWORD len = 0;
+  if (!GetLogicalProcessorInformationEx(RelationCache, nullptr, &len) &&
+      GetLastError() == ERROR_INSUFFICIENT_BUFFER && len > 0) {
+    std::vector<uint8_t> buf(len);
+    if (GetLogicalProcessorInformationEx(RelationCache,
+                                         reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()), &len)) {
+      uint64_t max_l3 = 0;
+      size_t off = 0;
+      while (off < len) {
+        auto* info = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf.data() + off);
+        if (info->Size == 0) break;
+        if (info->Relationship == RelationCache && info->Cache.Level == 3) {
+          max_l3 = std::max(max_l3, uint64_t(info->Cache.CacheSize));
+        }
+        off += info->Size;
+      }
+      return max_l3;
+    }
+  }
+  return 0;
+#elif defined(__linux__)
+  uint64_t max_l3 = 0;
+  for (int idx = 0; idx < 16; ++idx) {
+    std::ifstream lf("/sys/devices/system/cpu/cpu0/cache/index" + std::to_string(idx) + "/level");
+    int lvl = 0;
+    if (!(lf >> lvl) || lvl != 3) continue;
+    std::ifstream sf("/sys/devices/system/cpu/cpu0/cache/index" + std::to_string(idx) + "/size");
+    std::string val;
+    if (!(sf >> val) || val.empty()) continue;
+    uint64_t mult = 1;
+    char suf = val.back();
+    if (suf == 'K' || suf == 'k') {
+      mult = 1024ull;
+      val.pop_back();
+    } else if (suf == 'M' || suf == 'm') {
+      mult = 1024ull * 1024ull;
+      val.pop_back();
+    } else if (suf == 'G' || suf == 'g') {
+      mult = 1024ull * 1024ull * 1024ull;
+      val.pop_back();
+    }
+    uint64_t n = 0;
+    std::istringstream iss(val);
+    if (iss >> n) max_l3 = std::max(max_l3, n * mult);
+  }
+  return max_l3;
+#else
+  return 0;
+#endif
 }
 
 struct GateHandle {
@@ -88,6 +154,14 @@ struct StageCollector {
   ~StageCollector() {
     for (cudaEvent_t e : pool) {
       if (e) cudaEventDestroy(e);
+    }
+  }
+
+  void preallocate(size_t count) {
+    while (pool.size() < count) {
+      cudaEvent_t e = nullptr;
+      CK(create_event_flags(&e, cudaEventDefault));
+      pool.push_back(e);
     }
   }
 
@@ -134,10 +208,18 @@ bool alloc_probe_kv(flyx_seq& s, const flyx_bmodel* m, int kv_idx, int positions
   kb.row = row;
   kb.k = s.alloc<uint8_t>(plane);
   kb.v = s.alloc<uint8_t>(plane);
+  if (plane > 0 && s.st) {
+    CK(cudaMemsetAsync(kb.k, 0, plane, s.st));
+    CK(cudaMemsetAsync(kb.v, 0, plane, s.st));
+  }
   if (k.fp8) {
-    const size_t scales = size_mul(size_mul(size_t(k.layers), size_t(positions)), size_t(k.nkv));
+    const size_t scales = size_t(k.layers) * size_t(positions) * size_t(k.nkv);
     kb.ks = s.alloc<float>(scales);
     kb.vs = s.alloc<float>(scales);
+    if (scales > 0 && s.st) {
+      CK(cudaMemsetAsync(kb.ks, 0, scales * sizeof(float), s.st));
+      CK(cudaMemsetAsync(kb.vs, 0, scales * sizeof(float), s.st));
+    }
   }
   return true;
 }
@@ -181,14 +263,23 @@ void alloc_probe_index(flyx_seq& s, const flyx_bmodel* m, const AttnBlock& a, in
   const int need_raw = FLYX_ROUND_SLOTS * round_rows + std::max(s.rows_cap, round_rows) + 2 * ib.group;
   ib.raw_ring = ((need_raw + ib.group - 1) / ib.group) * ib.group;
   if (ib.prec == kIndexFp8) {
-    ib.groups = s.alloc<uint8_t>(size_t(ib.max_groups) * ib.dim);
+    const size_t gb = size_t(ib.max_groups) * ib.dim;
+    ib.groups = s.alloc<uint8_t>(gb);
     ib.group_scales = s.alloc<float>(size_t(ib.max_groups));
+    if (s.st && gb > 0) CK(cudaMemsetAsync(ib.groups, 0, gb, s.st));
+    if (s.st && ib.max_groups > 0) CK(cudaMemsetAsync(ib.group_scales, 0, size_t(ib.max_groups) * sizeof(float), s.st));
   } else if (ib.prec == kIndexFp16) {
-    ib.groups = s.alloc<kv16>(size_t(ib.max_groups) * ib.dim);
+    const size_t ge = size_t(ib.max_groups) * ib.dim;
+    ib.groups = s.alloc<kv16>(ge);
+    if (s.st && ge > 0) CK(cudaMemsetAsync(ib.groups, 0, ge * sizeof(kv16), s.st));
   } else {
-    ib.groups = s.alloc<float>(size_t(ib.max_groups) * ib.dim);
+    const size_t ge = size_t(ib.max_groups) * ib.dim;
+    ib.groups = s.alloc<float>(ge);
+    if (s.st && ge > 0) CK(cudaMemsetAsync(ib.groups, 0, ge * sizeof(float), s.st));
   }
-  ib.raw = s.alloc<float>(size_t(ib.raw_ring) * (ib.dim + 3));
+  const size_t raw_elems = size_t(ib.raw_ring) * (ib.dim + 3);
+  ib.raw = s.alloc<float>(raw_elems);
+  if (s.st && raw_elems > 0) CK(cudaMemsetAsync(ib.raw, 0, raw_elems * sizeof(float), s.st));
 
   const int stride = positions / std::max(1, m->need.index_group) + 1;
   constexpr size_t kScoreBudget = 32ull << 20;
@@ -198,6 +289,10 @@ void alloc_probe_index(flyx_seq& s, const flyx_bmodel* m, const AttnBlock& a, in
   s.index_scores_bytes = size_t(tile) * size_t(stride) * sizeof(float);
   s.index_scores = s.alloc<float>(size_t(tile) * size_t(stride));
   s.index_selected = s.alloc<int>(size_t(tile) * size_t(std::max(1, m->need.index_keep)));
+  if (s.st && s.index_scores_bytes > 0) CK(cudaMemsetAsync(s.index_scores, 0, s.index_scores_bytes, s.st));
+  if (s.st && tile > 0) {
+    CK(cudaMemsetAsync(s.index_selected, 0, size_t(tile) * size_t(std::max(1, m->need.index_keep)) * sizeof(int), s.st));
+  }
   if (stride > kQsaSelectSplitMin) {
     s.index_select_scratch_bytes =
         qsa_select_scratch_bytes(std::max(FLYX_MAX_ROWS, tile), std::max(1, m->need.index_keep));
@@ -274,6 +369,13 @@ int startup_query_switches(flyx_bmodel* m, flyx_startup_switch_info* out) {
   out->gdn_round_max_rows = sm90_or_newer() ? 8 : 0;  // kGdnRoundRows = 8 in gdn.cu on SM90+
   out->attn_decode_max_rows = FLYX_MAX_ROWS;
   out->moe_prefill_min_rows = query_moe_switch_rows(m);
+  int dev = 0;
+  cudaDeviceProp prop{};
+  if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+      prop.l2CacheSize > 0) {
+    out->gpu_l2_cache_bytes = uint64_t(prop.l2CacheSize);
+  }
+  out->cpu_l3_cache_bytes = query_cpu_l3_cache_bytes();
   return 0;
 }
 
@@ -281,7 +383,7 @@ int startup_measure_event_overhead(int32_t repeats, flyx_startup_point_result* o
   if (!out) return fail("startup_measure_event_overhead: null output");
   *out = {};
   if (device_lost()) return fail_device_lost();
-  const int n = std::max<int>(10, repeats);
+  const int n = std::max<int>(50, repeats);
   cudaStream_t st = nullptr;
   cudaEvent_t t0 = nullptr, t1 = nullptr;
   struct Guard {
@@ -458,6 +560,7 @@ int startup_measure_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, fl
     CK(create_stream_flags(&s.st, cudaStreamNonBlocking));
     s.max_ctx = probe_ctx;
     s.cap = probe_ctx;
+    s.position = ctx;
     s.rows_cap = R;
     s.pass_cap = R;
     s.device_positions = probe_ctx;
@@ -619,9 +722,22 @@ int startup_measure_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, fl
       }
     };
 
+    collector.preallocate(16);
     const int n_warm = (R <= 32) ? 2 : 1;
     for (int w = 0; w < n_warm; ++w) {
-      run_block(false);
+      if (w + 1 == n_warm) {
+        collector.reset();
+        GateOpen opener{gate.host};
+        *gate.host = 0;
+        strata_probe_gate(gate.dev, s.st);
+        CK(cudaGetLastError());
+        run_block(true);
+        *gate.host = 1;
+        CK(cudaEventSynchronize(block_end));
+        collector.reset();
+      } else {
+        run_block(false);
+      }
     }
     CK(cudaStreamSynchronize(s.st));
 

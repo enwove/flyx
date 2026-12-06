@@ -51,6 +51,8 @@ std::vector<std::pair<std::string, std::string>> default_cuda_stage_kernels() {
       {"attn_gpu", "cuda_attn_gpu"},
       {"attn_gpu_decode", "cuda_attn_gpu_decode"},
       {"attn_gpu_prefill", "cuda_attn_gpu_prefill"},
+      {"qsa_attn_gpu_decode", "cuda_qsa_attn_gpu_decode"},
+      {"qsa_attn_gpu_prefill", "cuda_qsa_attn_gpu_prefill"},
       {"attn_cpu", "cpu_attn"},
       {"attn_merge", "cuda_attn_merge"},
       {"attn_o", "cuda_attn_o"},
@@ -61,6 +63,8 @@ std::vector<std::pair<std::string, std::string>> default_cuda_stage_kernels() {
       {"gdn_o", "cuda_gdn_o"},
       {"ffn", "cuda_ffn"},
       {"moe_router", "cuda_moe_router"},
+      {"moe_router_decode", "cuda_moe_router_decode"},
+      {"moe_router_prefill", "cuda_moe_router_prefill"},
       {"moe_cpu", "cpu_moe"},
       {"moe_gpu", "cuda_moe_gpu"},
       {"moe_gpu_decode", "cuda_moe_gpu_decode"},
@@ -377,16 +381,20 @@ int main(int argc, char** argv) {
 
   plan::PassDtypes dtypes{FLYX_DT_BF16, FLYX_DT_BF16, kv_dt};
   const int gdn_round_max = sw.gdn_round_max_rows > 0 ? sw.gdn_round_max_rows : -1;
+  const exec::HardwareCacheInfo hw_cache{sw.gpu_l2_cache_bytes, sw.cpu_l3_cache_bytes};
   exec::ScopesToMeasure scopes = exec::collect_scopes_to_measure(
       baked, candidates, layer_work_fn, w_max, ctx_max, dtypes, t_sizes, r_sizes,
-      /*measure_graph_capture=*/true, sw.moe_prefill_min_rows, gdn_round_max);
+      /*measure_graph_capture=*/true, sw.moe_prefill_min_rows, gdn_round_max, hw_cache);
 
-  std::printf("Switch thresholds: gdn_round<=%d attn_decode<=%d moe_prefill_min=%d\n",
-              sw.gdn_round_max_rows, sw.attn_decode_max_rows, sw.moe_prefill_min_rows);
-  std::printf("Collected deduplicated ScopesToMeasure: kernels=%zu rows=%zu (w_max=%d) ctx_pts=%zu transfers=%zu "
-              "residency_shrink=%zu residency_grow=%zu\n",
+  std::printf("Switch thresholds: gdn_round<=%d attn_decode<=%d moe_prefill_min=%d | Cache: GPU_L2=%.2f MiB CPU_L3=%.2f MiB\n",
+              sw.gdn_round_max_rows, sw.attn_decode_max_rows, sw.moe_prefill_min_rows,
+              double(sw.gpu_l2_cache_bytes) / (1024.0 * 1024.0),
+              double(sw.cpu_l3_cache_bytes) / (1024.0 * 1024.0));
+  std::printf("Collected deduplicated ScopesToMeasure: kernels=%zu rows=%zu (w_max=%d) ctx_pts=%zu branch_pts=%zu "
+              "transfers=%zu residency_shrink=%zu residency_grow=%zu\n",
               scopes.kernels.size(), scopes.rows.size(), scopes.w_max, scopes.context_points.size(),
-              scopes.transfers.size(), scopes.residency_shrink_bytes.size(), scopes.residency_grow_bytes.size());
+              scopes.branch_points.size(), scopes.transfers.size(), scopes.residency_shrink_bytes.size(),
+              scopes.residency_grow_bytes.size());
   std::fflush(stdout);
 
   // Use Section 11b ABI 90 hardware probes from make_backend_startup_probe_ops plus device-event stage timing.
@@ -549,6 +557,21 @@ int main(int argc, char** argv) {
     }
     std::printf("Block sum check: %zu blocks checked, worst |sum(stages) - block| = %.5f ms (all %s)\n",
                 cold_rep.stage_sum_checks.size(), worst_diff, cold_ok ? "PASSED" : "check log");
+  }
+
+  if (!cold_rep.branch_points.empty()) {
+    std::printf("\n--- Section 5 Branch Points (%zu edges) ---\n", cold_rep.branch_points.size());
+    for (const auto& bp : cold_rep.branch_points) {
+      if (bp.capacity_bytes > 0) {
+        std::printf("  EDGE scope=%s kind=%s axis=%s>=%d cap=%.2fMiB lo=%.2fMiB hi=%.2fMiB split=%s\n",
+                    bp.scope.c_str(), bp.kind.c_str(), bp.axis.c_str(), bp.threshold,
+                    double(bp.capacity_bytes) / (1024.0 * 1024.0), double(bp.lo_bytes) / (1024.0 * 1024.0),
+                    double(bp.hi_bytes) / (1024.0 * 1024.0), bp.scope_split ? "yes" : "no");
+      } else {
+        std::printf("  EDGE scope=%s kind=%s axis=%s>=%d split=%s\n", bp.scope.c_str(), bp.kind.c_str(),
+                    bp.axis.c_str(), bp.threshold, bp.scope_split ? "yes" : "no");
+      }
+    }
   }
 
   if (sw.moe_prefill_min_rows > 0) {

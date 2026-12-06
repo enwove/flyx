@@ -31,12 +31,30 @@ namespace flyx::exec {
 
 // Deduplicated startup measurement plan derived from candidate LayerWork stages,
 // transfer sizes, and residency change sizes.
+struct HardwareCacheInfo {
+  uint64_t gpu_l2_bytes = 0;
+  uint64_t cpu_l3_bytes = 0;
+};
+
+struct BranchPoint {
+  std::string scope;            // affected scope or kernel pair (e.g. "moe_router / moe_gpu", "qsa_attn_gpu", "cpu_moe")
+  std::string kind;             // "kernel_switch", "qsa_token_budget", "cache_l2", "cache_l3"
+  std::string axis;             // "rows" or "ctx"
+  int threshold = 0;            // rows or ctx boundary where switch / cache crossing occurs
+  uint64_t capacity_bytes = 0;  // L2/L3 capacity when kind is cache_*
+  uint64_t lo_bytes = 0;        // active working set below threshold
+  uint64_t hi_bytes = 0;        // active working set at/above threshold
+  bool scope_split = false;     // true when both sides have >= 2 grid points and were split cleanly
+  bool operator==(const BranchPoint&) const = default;
+};
+
 struct ScopesToMeasure {
   struct KernelEntry {
     struct PointWork {
       int rows = 0;
       int context_pos = 0;
       double work = 0.0;
+      bool operator==(const PointWork&) const = default;
     };
     struct Alias {
       interfaces::LayerDims dims;
@@ -53,6 +71,7 @@ struct ScopesToMeasure {
     std::string stage_id;
     bool depends_on_context = false;
     std::vector<int> rows;               // subset of outer rows where this KernelScope runs (Rule 6; empty => outer rows)
+    std::vector<int> context_points;     // subset of outer context_points where this KernelScope runs (empty => all)
     std::vector<PointWork> point_works;  // exact stage_work(r, ctx) captured during collection
     std::vector<Alias> aliases;          // distinct LayerDims byte variants sharing this structural probe scope
     double work_for(int rows_val, int context_pos) const {
@@ -62,12 +81,14 @@ struct ScopesToMeasure {
       return 0.0;
     }
     bool operator==(const KernelEntry& o) const {
-      return scope == o.scope && depends_on_context == o.depends_on_context && rows == o.rows;
+      return scope == o.scope && depends_on_context == o.depends_on_context && rows == o.rows &&
+             context_points == o.context_points;
     }
   };
   std::vector<KernelEntry> kernels;     // deduplicated by structural KernelScope (aliases keep exact LayerDims)
   std::vector<int> rows;                // {1, 2, 4, ..., w_max}
   std::vector<int> context_points;      // required context lengths for depends_on_context stages
+  std::vector<BranchPoint> branch_points;      // Section 5 switch / token_budget / L2-L3 cache edges
   std::vector<plan::TransferScope> transfers;  // PCIe h2d/d2h x pinned/pageable
   std::vector<double> transfer_bytes;   // real transfer sizes: single expert, single layer, max batch
   std::vector<double> residency_shrink_bytes;  // two sizes: small and large shrink
@@ -99,7 +120,7 @@ ScopesToMeasure collect_scopes_to_measure(const plan::BakedState& baked,
                                           plan::PassDtypes dtypes, const TransferProbeSizes& transfer_sizes,
                                           const ResidencyProbeSizes& residency_sizes,
                                           bool measure_graph_capture = true, int moe_prefill_min_rows = 0,
-                                          int gdn_round_max_rows = 0);
+                                          int gdn_round_max_rows = 0, HardwareCacheInfo hw_cache = {});
 
 // Result of probing a single hardware measurement point (over >= 3 repeats).
 struct ProbePointResult {
@@ -251,6 +272,7 @@ struct StartupMeasurementReport {
   std::vector<plan::SeriesContradiction> contradictions;
   std::vector<plan::MeasuredTimeDiff> measured_time_diffs;
   std::vector<StageSumCheckRecord> stage_sum_checks;
+  std::vector<BranchPoint> branch_points;
   double startup_measurement_ms = 0.0;
   double event_overhead_ms = 0.0;
   int scopes_measured = 0;
