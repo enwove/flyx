@@ -204,6 +204,7 @@ add_library(flyx_core STATIC
   core/plan/offload_plan.cpp
   core/plan/pass_pricer.cpp
   core/plan/price.cpp
+  core/plan/residency.cpp
   core/plan/series_bound.cpp
   core/plan/split_passes.cpp
   core/plan/stage_schedule.cpp
@@ -229,6 +230,7 @@ add_library(flyx_core STATIC
   core/exec/plan_shadow.cpp
   core/exec/apply_candidate.cpp
   core/exec/measurement_sink.cpp
+  core/exec/plan_runtime.cpp
   core/resources/ledger.cpp
   core/resources/cpu_budget.cpp
   core/resources/core_ledger.cpp
