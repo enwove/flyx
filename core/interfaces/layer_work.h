@@ -165,6 +165,9 @@ struct ExecutionShape {
   flyx_dtype weight_dtype = FLYX_DT_BF16;
   flyx_dtype compute_dtype = FLYX_DT_BF16;
   flyx_dtype kv_dtype = FLYX_DT_BF16;
+  std::optional<double> attention_work;  // optional exact A for fused_decode launches
+  int moe_prefill_min_rows = 0;          // optional MoE decode -> prefill switch threshold (0: default FLYX_MAX_ROWS + 1)
+  int gdn_round_max_rows = 0;            // optional GDN fused decode round max rows (0: default FLYX_MAX_ROWS, <0: disabled)
   // Zero-alloc fixed-size per-request launch geometry for fused_decode:
   // each request carries its own context length, row count, its session's
   // per-layer GPU KV device-position boundary, and whether that request's own

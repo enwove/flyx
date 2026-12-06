@@ -355,11 +355,206 @@ void test_refusals_vram_skip_and_contradiction() {
   check(!plan::use_new_planner(), "FLYX_USE_NEW_PLANNER defaults OFF");
 }
 
+void test_section_11b_rules() {
+  // ABI 90 compatibility helper checks.
+  flyx_backend_api old_api{};
+  old_api.abi_version = 89u;
+  old_api.struct_size = sizeof(flyx_backend_api);
+  check(!flyx_backend_has_startup_probe(&old_api), "ABI 89 lacks startup probe");
+  flyx_backend_api new_api{};
+  new_api.abi_version = FLYX_BACKEND_ABI_VERSION;
+  new_api.struct_size = sizeof(flyx_backend_api);
+  check(!flyx_backend_has_startup_probe(&new_api), "ABI 90 with null pointers returns false");
+  auto dummy_q = [](flyx_bmodel*, flyx_startup_switch_info*) { return 0; };
+  auto dummy_e = [](int32_t, flyx_startup_point_result*) { return 0; };
+  auto dummy_p = [](int32_t, int32_t, uint64_t, int32_t, flyx_startup_point_result*) { return 0; };
+  auto dummy_s = [](flyx_bmodel*, const flyx_startup_stage_req*, flyx_startup_stages_result*) { return 0; };
+  auto dummy_c = [](flyx_bmodel*, int32_t, int32_t, int32_t, int32_t, flyx_startup_point_result*) { return 0; };
+  auto dummy_g = [](flyx_bmodel*, int32_t, flyx_startup_point_result*) { return 0; };
+  new_api.startup_query_switches = dummy_q;
+  new_api.startup_measure_event_overhead = dummy_e;
+  new_api.startup_measure_pcie = dummy_p;
+  new_api.startup_measure_stages = dummy_s;
+  new_api.startup_measure_cpu_moe = dummy_c;
+  new_api.startup_measure_graph_capture = dummy_g;
+  check(flyx_backend_has_startup_probe(&new_api), "ABI 90 with full probe table returns true");
+
+  const auto baked = make_baked(2);
+  const std::vector<plan::OffloadPlan> cands = {
+      {4, 8, interfaces::ColdExpertPath::gpu_reads_ram, interfaces::PrefillOrder::pass_by_pass, false}};
+  const exec::TransferProbeSizes t_sizes{256.0 * 1024.0, 2.0 * 1024.0 * 1024.0, 8.0 * 1024.0 * 1024.0};
+  const exec::ResidencyProbeSizes r_sizes{256.0 * 1024.0, 4.0 * 1024.0 * 1024.0, 256.0 * 1024.0,
+                                          4.0 * 1024.0 * 1024.0};
+  const auto scopes =
+      exec::collect_scopes_to_measure(baked, cands, test_layer_work, 8, 256, plan::PassDtypes{}, t_sizes, r_sizes, true);
+
+  // Rule 1: healthy measure_block_stages passes block-sum validation.
+  {
+    auto ops = make_healthy_ops(nullptr, nullptr, nullptr, nullptr);
+    ops.measure_block_stages = [](const plan::KernelScope&, const std::vector<std::string>& stages, int rows,
+                                  int ctx, int repeats, uint64_t) {
+      exec::BlockStageSample s;
+      s.ok = true;
+      s.sample_count = repeats;
+      double total_min = 0.0, total_max = 0.0;
+      for (const auto& sid : stages) {
+        const double base = (sid == "attn_gpu" ? 0.1 * rows + 0.001 * ctx : 0.08 * rows);
+        s.stages.push_back({sid, base, base * 1.1, repeats});
+        total_min += base;
+        total_max += base * 1.1;
+      }
+      s.block_min_ms = total_min;
+      s.block_max_ms = total_max;
+      s.sum_min_ms = total_min;
+      s.sum_max_ms = total_max;
+      s.max_sum_diff_ms = 0.002;
+      return s;
+    };
+    plan::SpeedTable speed;
+    exec::StartupMeasurementReport rep;
+    exec::StartupMeasurementOptions opts;
+    opts.repeats = 3;
+    check(exec::run_startup_measurement(scopes, ops, opts, &speed, &rep),
+          "Rule 1 healthy block stage sample succeeds");
+    check(!rep.stage_sum_checks.empty(), "Rule 1 records stage_sum_checks");
+  }
+
+  // Rule 1 refusal: stage sum mismatch against block_total_ms.
+  {
+    auto ops = make_healthy_ops(nullptr, nullptr, nullptr, nullptr);
+    ops.measure_block_stages = [](const plan::KernelScope&, const std::vector<std::string>& stages, int rows,
+                                  int ctx, int repeats, uint64_t) {
+      exec::BlockStageSample s;
+      s.ok = true;
+      s.sample_count = repeats;
+      double total_min = 0.0, total_max = 0.0;
+      for (const auto& sid : stages) {
+        const double base = 0.1 * rows + 0.001 * ctx;
+        s.stages.push_back({sid, base, base * 1.05, repeats});
+        total_min += base;
+        total_max += base * 1.05;
+      }
+      s.block_min_ms = total_min + 2.5;
+      s.block_max_ms = total_max + 2.5;
+      s.sum_min_ms = total_min;
+      s.sum_max_ms = total_max;
+      s.max_sum_diff_ms = 2.5;
+      return s;
+    };
+    plan::SpeedTable speed;
+    exec::StartupMeasurementReport rep;
+    exec::StartupMeasurementOptions opts;
+    opts.repeats = 3;
+    check(!exec::run_startup_measurement(scopes, ops, opts, &speed, &rep),
+          "Rule 1 stage sum mismatch refuses strictly");
+    check(rep.refusal_reason.find("sum mismatch") != std::string::npos,
+          "Rule 1 refusal mentions block stage sum mismatch");
+  }
+
+  // Rule 5 refusal: KV crossed off device during context-dependent stage measurement.
+  {
+    auto ops = make_healthy_ops(nullptr, nullptr, nullptr, nullptr);
+    ops.measure_block_stages = [](const plan::KernelScope&, const std::vector<std::string>& stages, int rows,
+                                  int ctx, int repeats, uint64_t) {
+      exec::BlockStageSample s;
+      s.ok = true;
+      s.sample_count = repeats;
+      s.crossed_kv_boundary = (ctx > 0);
+      double total = 0.0;
+      for (const auto& sid : stages) {
+        const double base = 0.1 * rows + 0.001 * ctx;
+        s.stages.push_back({sid, base, base, repeats});
+        total += base;
+      }
+      s.block_min_ms = s.block_max_ms = s.sum_min_ms = s.sum_max_ms = total;
+      return s;
+    };
+    plan::SpeedTable speed;
+    exec::StartupMeasurementReport rep;
+    exec::StartupMeasurementOptions opts;
+    check(!exec::run_startup_measurement(scopes, ops, opts, &speed, &rep),
+          "Rule 5 crossed KV boundary refuses cleanly");
+    check(rep.refusal_reason.find("KV boundary") != std::string::npos,
+          "Rule 5 refusal mentions KV boundary");
+  }
+
+  // Rule 4 refusal: residency returning identical bytes across both deltas (< 2 distinct points).
+  {
+    auto ops = make_healthy_ops(nullptr, nullptr, nullptr, nullptr);
+    ops.measure_residency = [](plan::ResidencySeries::Direction, double, int repeats) {
+      exec::ProbePointResult r;
+      r.ok = true;
+      r.sample_count = repeats;
+      r.measured_bytes = 256.0 * 1024.0;
+      r.min_ms = 0.5;
+      r.max_ms = 0.6;
+      return r;
+    };
+    plan::SpeedTable speed;
+    exec::StartupMeasurementReport rep;
+    exec::StartupMeasurementOptions opts;
+    check(!exec::run_startup_measurement(scopes, ops, opts, &speed, &rep),
+          "Rule 4 single-byte residency measurement refuses cleanly");
+    check(rep.refusal_reason.find("distinct real deltas") != std::string::npos,
+          "Rule 4 refusal reports fewer than 2 distinct residency points");
+  }
+
+  // Rule 6: row-switched kernels receive active row subsets on each side of the boundary.
+  {
+    auto switched_lw = [](int layer, const interfaces::LayerWorkInput& in) -> std::optional<interfaces::LayerWork> {
+      interfaces::LayerWork w = *test_layer_work(layer, in);
+      if (in.shape.rows <= FLYX_MAX_ROWS) w.stages[1].kernel = "cuda_attn_gpu_decode";
+      else w.stages[1].kernel = "cuda_attn_gpu_prefill";
+      return w;
+    };
+    const auto sw_scopes = exec::collect_scopes_to_measure(
+        baked, cands, switched_lw, 32, 128, plan::PassDtypes{}, t_sizes, r_sizes, false, 32);
+    bool found_dec = false, found_pre = false;
+    for (const auto& ke : sw_scopes.kernels) {
+      if (ke.scope.kernel == "cuda_attn_gpu_decode") {
+        found_dec = true;
+        for (int r : ke.rows) check(r <= FLYX_MAX_ROWS, "decode scope restricted to r <= 16");
+      } else if (ke.scope.kernel == "cuda_attn_gpu_prefill") {
+        found_pre = true;
+        for (int r : ke.rows) check(r > FLYX_MAX_ROWS, "prefill scope restricted to r > 16");
+      }
+    }
+    check(found_dec && found_pre, "Rule 6 emits distinct decode and prefill attention KernelScopes");
+
+    auto gdn_lw = [](int, const interfaces::LayerWorkInput& in) -> std::optional<interfaces::LayerWork> {
+      interfaces::LayerWork w;
+      w.valid = true;
+      const int gmax = in.shape.gdn_round_max_rows > 0 ? in.shape.gdn_round_max_rows : FLYX_MAX_ROWS;
+      interfaces::WorkStage s;
+      s.stage_id = (in.shape.rows <= gmax) ? "gdn_round" : "gdn_conv";
+      s.kernel = (in.shape.rows <= gmax) ? "cuda_gdn_round" : "cuda_gdn_conv";
+      s.device = interfaces::WorkStage::Device::gpu;
+      s.bytes = 1024.0 * in.shape.rows;
+      w.stages.push_back(s);
+      return w;
+    };
+    const auto gdn_scopes = exec::collect_scopes_to_measure(
+        baked, cands, gdn_lw, 32, 0, plan::PassDtypes{}, t_sizes, r_sizes, false, 32, 8);
+    bool found_gr = false, found_gc = false;
+    for (const auto& ke : gdn_scopes.kernels) {
+      if (ke.scope.kernel == "cuda_gdn_round") {
+        found_gr = true;
+        for (int r : ke.rows) check(r <= 8, "gdn_round restricted to r <= gdn_round_max_rows (8)");
+      } else if (ke.scope.kernel == "cuda_gdn_conv") {
+        found_gc = true;
+        for (int r : ke.rows) check(r > 8, "gdn_conv starts at r > gdn_round_max_rows (16+)");
+      }
+    }
+    check(found_gr && found_gc, "gdn_round_max_rows splits GDN round vs conv scopes accurately");
+  }
+}
+
 }  // namespace
 
 int main() {
   test_scope_dedup_and_measurement();
   test_persistence_and_incremental_reload();
   test_refusals_vram_skip_and_contradiction();
+  test_section_11b_rules();
   return flyx::test::finish("startup_measurement_test");
 }

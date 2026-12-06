@@ -90,6 +90,9 @@ int eagle4_tree_steps(const flyx_bmodel* m, int width);
 // A tree step's candidates a row: a node's `beam` children, and the chain's draft at a trunk node (mtp_choose's, from
 // min(kMtpCands, vocab)).
 inline int eagle4_tree_cands(int beam, int vocab) { return std::max(beam, std::min(ops::kMtpCands, vocab)); }
+inline void probe_stage(const Pass& ps, const char* stage_id, cudaStream_t st) {
+  if (ps.stage_probe.enter) ps.stage_probe.enter(ps.stage_probe.ctx, stage_id, st);
+}
 void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused = false);
 void attn_layer(const Pass& ps, const AttnBlock& a, bool fused = false);
 void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused = false);

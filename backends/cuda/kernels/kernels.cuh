@@ -1358,7 +1358,8 @@ void indexed_attention(SparseIndex index, float* proj, IndexCache cache, float* 
                        int* selected, const float* q, KvRef kv, int nh, int nkv, int hd, const float* gate,
                        int gate_stride, float* out, int rows, const DevParams* p, const TreeRows* tree, cudaStream_t st,
                        int tile = kIndexTile, float* part = nullptr, int max_splits = 0, bool prefill_tc = false,
-                       void* select_scratch = nullptr, const QsaCache* qsa = nullptr);
+                       void* select_scratch = nullptr, const QsaCache* qsa = nullptr,
+                       void (*probe_stage)(void*, const char*, cudaStream_t) = nullptr, void* probe_ctx = nullptr);
 // Writes raw keys, materializes completed groups, and rotates queries for dense prefix rows (no tree).
 void index_keys(SparseIndex index, float* proj, IndexCache cache, int rows, const DevParams* p, cudaStream_t st);
 // Compacts accepted tree rows in `cache.raw` and materializes newly completed groups into `cache.groups`.

@@ -1850,13 +1850,17 @@ void qsa_selected_attention(SparseIndex ix, const int* selected, const float* q,
 void indexed_attention(SparseIndex ix, float* proj, IndexCache cache, float* scores, int stride, int* selected,
                        const float* q, KvRef kv, int nh, int nkv, int hd, const float* gate, int ld, float* out,
                        int rows, const DevParams* p, const TreeRows* tree, cudaStream_t st, int tile, float* part,
-                       int max_splits, bool prefill_tc, void* select_scratch, const QsaCache* qsa) {
+                       int max_splits, bool prefill_tc, void* select_scratch, const QsaCache* qsa,
+                       void (*probe_stage)(void*, const char*, cudaStream_t), void* probe_ctx) {
   if (rows <= 0) return;
+  if (probe_stage) probe_stage(probe_ctx, "qsa_index", st);
   qsa_write_index(ix, proj, cache, rows, p, tree, st);
   const int step = std::max(1, tile);
   for (int first = 0; first < rows; first += step) {
     const int n = std::min(step, rows - first);
+    if (probe_stage && first > 0) probe_stage(probe_ctx, "qsa_index", st);
     qsa_score_and_select(ix, proj, cache, first, n, scores, stride, selected, p, tree, st, prefill_tc, select_scratch);
+    if (probe_stage) probe_stage(probe_ctx, "attn_gpu", st);
     if (!qsa) {
       qsa_selected_attention(ix, selected, q, kv, nh, nkv, hd, gate, ld, out, first, n, p, tree, st, part, max_splits,
                              prefill_tc);
