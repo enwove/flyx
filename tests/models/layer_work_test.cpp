@@ -832,12 +832,12 @@ int main() {
     in.placement.gpu_kv_positions = 0;
     in.placement.cpu_kv_begin = 0;
     in.placement.cpu_kv_end = 10;
-    in.placement.measured_gpu_host_positions = 100.0;
+    in.placement.measured_gpu_pcie_kv_positions = 100.0;
     const auto measured = qwen_model.model->layer_work(in);
     check(measured.valid, "measured QSA hook valid");
-    check(measured.host_access_counted_by == interfaces::BytesCountedBy::measurement,
+    check(measured.gpu_pcie_kv_counted_by == interfaces::BytesCountedBy::measurement,
           "host-PCIe observation tags the host partition measurement");
-    check(measured.cpu_access_counted_by != interfaces::BytesCountedBy::measurement,
+    check(measured.cpu_ram_kv_counted_by != interfaces::BytesCountedBy::measurement,
           "CPU partition keeps its own non-measurement tag");
     check(measured.access_pattern_counted_by != interfaces::BytesCountedBy::measurement,
           "host-only observation never tags the whole pattern measured");
@@ -849,7 +849,7 @@ int main() {
                     "attn_gpu keeps activation bytes only without modeled GPU VRAM read traffic");
     // Exact 81,920-byte QSA two-partition repro (host-PCIe + CPU): observing
     // CPU partition only leaves GPU-read host-RAM PCIe traffic (81,920 bytes)
-    // estimated; neither host_access_counted_by nor access_pattern_counted_by
+    // estimated; neither gpu_pcie_kv_counted_by nor access_pattern_counted_by
     // may tag measurement.
     {
       interfaces::LayerDims qd;
@@ -866,17 +866,17 @@ int main() {
       qi.placement.cpu_kv_begin = 0;
       qi.placement.cpu_kv_end = 32;
       qi.placement.measured_cpu_positions = 32.0;
-      // No measured_gpu_host_positions: GPU-read host-RAM PCIe stays estimated.
+      // No measured_gpu_pcie_kv_positions: GPU-read host-RAM PCIe stays estimated.
       const auto qw = models::build_layer_work(qi, qd);
       check(qw.valid, "81,920-byte QSA repro builds");
-      check(near(qw.gpu_host_kv_bytes, 81920.0, 1e-6),
+      check(near(qw.gpu_pcie_kv_bytes, 81920.0, 1e-6),
             "QSA GPU-read host-RAM PCIe partition computes 81,920 bytes");
       const interfaces::WorkStage* kh = find_stage(qw, "kv_host_h2d");
       check(kh != nullptr && near(kh->bytes, 81920.0, 1e-6),
             "kv_host_h2d stage carries the exact 81,920 bytes");
-      check(qw.cpu_access_counted_by == interfaces::BytesCountedBy::measurement,
+      check(qw.cpu_ram_kv_counted_by == interfaces::BytesCountedBy::measurement,
             "CPU partition tags measurement when observed");
-      check(qw.host_access_counted_by == interfaces::BytesCountedBy::estimate,
+      check(qw.gpu_pcie_kv_counted_by == interfaces::BytesCountedBy::estimate,
             "GPU-read host-RAM PCIe partition stays estimate when unobserved (never conflated with CPU)");
       check(qw.access_pattern_counted_by == interfaces::BytesCountedBy::estimate,
             "whole-pattern summary stays estimate when GPU-read host-RAM partition is estimated");
@@ -887,15 +887,15 @@ int main() {
       auto qi_split = qi;
       qi_split.placement.cpu_kv_end = 96;
       qi_split.placement.measured_cpu_positions = 96.0;
-      qi_split.placement.measured_gpu_host_positions = 96.0;
+      qi_split.placement.measured_gpu_pcie_kv_positions = 96.0;
       const auto all_split = models::build_layer_work(qi_split, qd);
-      check(all_split.host_access_counted_by == interfaces::BytesCountedBy::measurement,
+      check(all_split.gpu_pcie_kv_counted_by == interfaces::BytesCountedBy::measurement,
             "GPU-read host-RAM PCIe tags measurement only when itself observed");
       check(all_split.access_pattern_counted_by == interfaces::BytesCountedBy::estimate,
             "modeled QSA pair split keeps whole-pattern summary as estimate");
       qi.placement.cpu_kv_end = 0;
       qi.placement.measured_cpu_positions = 0.0;
-      qi.placement.measured_gpu_host_positions = 128.0;
+      qi.placement.measured_gpu_pcie_kv_positions = 128.0;
       const auto all_exact = models::build_layer_work(qi, qd);
       check(all_exact.access_pattern_counted_by == interfaces::BytesCountedBy::measurement,
             "host-PCIe and CPU partitions observed with no modeled pair split tags measurement");

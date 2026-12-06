@@ -90,7 +90,7 @@ replaced by `SpeedTable` and is gone.
 - Old per-width compute/wall timing quotes priced passes directly, and old
   roofline heuristics estimated compute times from hardware peaks. Now
   every compute stage (`gpu` / `cpu`) takes time **only from measurement**
-  (`measured_stage_ms` or proven conservative bound in `stage_bounds`); any
+  (`measured_stage_ms` or proven conservative bound in `stage_time_bounds`); any
   unmeasured scope refuses and names the missing scope. Adding a layer kind
   touches only its model code; L1 and L3 do not change.
 - The old cover inequality (`max(GPU, PCIe, CPU)`) was a lower bound. Now
@@ -212,9 +212,9 @@ Rules the scheduler enforces, never a second lower bound:
 - Attention traffic and compute: attention pairs (`r*p + r*(r+1)/2` full causal,
   window, or sparse range where they apply) set `flops` (`4 * pairs * n_heads *
   head_dim`). `models/layer_work.cpp` keeps Q/O activation bytes (`2 * r *
-  hidden * compute_bytes`), stage kernel identity, host-PCIe reads (`gpu_host_kv_bytes`
-  / `host_access_counted_by`), and CPU KV reads (`cpu_kv_read_bytes` /
-  `cpu_access_counted_by`), while omitting GPU VRAM KV read modeling (GPU compute
+  hidden * compute_bytes`), stage kernel identity, host-PCIe reads (`gpu_pcie_kv_bytes`
+  / `gpu_pcie_kv_counted_by`), and CPU KV reads (`cpu_ram_kv_bytes` /
+  `cpu_ram_kv_counted_by`), while omitting GPU VRAM KV read modeling (GPU compute
   times come solely from kernel-scoped measurements in `SpeedTable`, not VRAM
   bandwidth division).
 - Disk-backed weights hop disk to host to device, each hop priced and spaced
@@ -246,7 +246,7 @@ dtype/threads/rows verified, convex dependency-safe subgraph) replaces its
 declared stages ONCE collectively, scheduled only when ALL of the unioned
 footprint resources and all external inputs are ready (never double-counted,
 honoring the reservation finish on the measured-block path). For valid points in
-one scope on the step's work axis, a matching `StageBound` gives a proven
+one scope on the step's work axis, a matching `StageTimeBound` gives a proven
 conservative upper bound.
 
 If a compute stage (`gpu` / `cpu`) has NO matching measurement or proven bound,
@@ -305,8 +305,8 @@ measurements, and never drive retreat or fallback.
 Estimates rank labeled `has_estimates = true`. Capacity, move, return, and KV
 bytes are L2's: estimates never fill them, and unknown capacity/move/return
 refuses. Unknown required transfer/launch/sync/capture cost refuses. Host-PCIe
-and CPU KV access partitions carry independent counts (`host_access_counted_by`,
-`cpu_access_counted_by`): observing one partition never tags the other or the
+and CPU KV access partitions carry independent counts (`gpu_pcie_kv_counted_by`,
+`cpu_ram_kv_counted_by`): observing one partition never tags the other or the
 whole pattern measured; either partition estimated blocks authorization. Execution
 gates (`min_tokens_per_second`, chat decode at most 1% slower, chat TTFT at most
 5% slower against the same chat baseline) filter and key the lookup; every gate

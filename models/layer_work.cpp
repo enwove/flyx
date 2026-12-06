@@ -193,8 +193,8 @@ AttnTraffic gqa_traffic(const interfaces::LayerWorkInput& in, const interfaces::
   const int q_tile = in.shape.attention_q_tile_rows > 0 ? in.shape.attention_q_tile_rows : r;
   const double tiles = double((r + q_tile - 1) / q_tile);
   const double host_formula = tiles * double(host_n - cpu_in_host);
-  if (in.placement.measured_gpu_host_positions && *in.placement.measured_gpu_host_positions >= 0) {
-    t.host_read = *in.placement.measured_gpu_host_positions;
+  if (in.placement.measured_gpu_pcie_kv_positions && *in.placement.measured_gpu_pcie_kv_positions >= 0) {
+    t.host_read = *in.placement.measured_gpu_pcie_kv_positions;
   } else {
     t.host_read = host_formula;
   }
@@ -294,20 +294,20 @@ int work_gqa_attention(WorkContext& ctx, int dep) {
   const AttnTraffic t = gqa_traffic(in, dims);
   out.gpu_attention_pairs = t.gpu_pairs;
   out.cpu_attention_pairs = t.cpu_pairs;
-  out.gpu_host_kv_bytes = t.host_read * kv_row;
-  out.cpu_kv_read_bytes = t.cpu_read_pos * kv_row;
+  out.gpu_pcie_kv_bytes = t.host_read * kv_row;
+  out.cpu_ram_kv_bytes = t.cpu_read_pos * kv_row;
   // Both host/PCIe and CPU KV partitions carry independent tags: each is
   // measurement ONLY when that partition itself was observed.
   const bool gpu_host_measured =
-      (in.placement.measured_gpu_host_positions && *in.placement.measured_gpu_host_positions >= 0);
+      (in.placement.measured_gpu_pcie_kv_positions && *in.placement.measured_gpu_pcie_kv_positions >= 0);
   const bool cpu_measured =
       (in.placement.measured_cpu_positions && *in.placement.measured_cpu_positions >= 0);
-  out.host_access_counted_by =
+  out.gpu_pcie_kv_counted_by =
       gpu_host_measured ? interfaces::BytesCountedBy::measurement : interfaces::BytesCountedBy::backend_formula;
-  out.cpu_access_counted_by =
+  out.cpu_ram_kv_counted_by =
       cpu_measured ? interfaces::BytesCountedBy::measurement : interfaces::BytesCountedBy::backend_formula;
-  if (out.host_access_counted_by == interfaces::BytesCountedBy::measurement &&
-      out.cpu_access_counted_by == interfaces::BytesCountedBy::measurement) {
+  if (out.gpu_pcie_kv_counted_by == interfaces::BytesCountedBy::measurement &&
+      out.cpu_ram_kv_counted_by == interfaces::BytesCountedBy::measurement) {
     out.access_pattern_counted_by = interfaces::BytesCountedBy::measurement;
   } else {
     out.access_pattern_counted_by = interfaces::BytesCountedBy::backend_formula;
@@ -443,13 +443,13 @@ int work_qsa_attention(WorkContext& ctx, int dep) {
     union_ran = true;
   }
   const bool gpu_host_observed =
-      (in.placement.measured_gpu_host_positions && *in.placement.measured_gpu_host_positions >= 0);
+      (in.placement.measured_gpu_pcie_kv_positions && *in.placement.measured_gpu_pcie_kv_positions >= 0);
   const bool cpu_observed =
       (in.placement.measured_cpu_positions && *in.placement.measured_cpu_positions >= 0);
   // GPU-read host-RAM PCIe partition: observed ONLY via
-  // measured_gpu_host_positions, never conflated with measured_cpu_positions.
+  // measured_gpu_pcie_kv_positions, never conflated with measured_cpu_positions.
   if (gpu_host_observed) {
-    host_read = *in.placement.measured_gpu_host_positions;
+    host_read = *in.placement.measured_gpu_pcie_kv_positions;
   } else if (union_ran) {
     host_read = union_host;
   } else {
@@ -470,18 +470,18 @@ int work_qsa_attention(WorkContext& ctx, int dep) {
   // Both host-PCIe and CPU physical partitions carry their own independent tag:
   // measurement ONLY when that partition itself was observed.
   if (gpu_host_observed) {
-    out.host_access_counted_by = interfaces::BytesCountedBy::measurement;
+    out.gpu_pcie_kv_counted_by = interfaces::BytesCountedBy::measurement;
   } else if (union_ran) {
-    out.host_access_counted_by = interfaces::BytesCountedBy::estimate;
+    out.gpu_pcie_kv_counted_by = interfaces::BytesCountedBy::estimate;
   } else {
-    out.host_access_counted_by = interfaces::BytesCountedBy::backend_formula;
+    out.gpu_pcie_kv_counted_by = interfaces::BytesCountedBy::backend_formula;
   }
   if (cpu_observed) {
-    out.cpu_access_counted_by = interfaces::BytesCountedBy::measurement;
+    out.cpu_ram_kv_counted_by = interfaces::BytesCountedBy::measurement;
   } else if (union_ran) {
-    out.cpu_access_counted_by = interfaces::BytesCountedBy::estimate;
+    out.cpu_ram_kv_counted_by = interfaces::BytesCountedBy::estimate;
   } else {
-    out.cpu_access_counted_by = interfaces::BytesCountedBy::backend_formula;
+    out.cpu_ram_kv_counted_by = interfaces::BytesCountedBy::backend_formula;
   }
   // Modeled pair splits (CPU segment overlapping non-sink QSA positions where
   // uniform selection models cpu_pairs) stay estimates even if read traffic
@@ -500,17 +500,17 @@ int work_qsa_attention(WorkContext& ctx, int dep) {
     }
   }
   if (modeled_pair_split ||
-      out.host_access_counted_by == interfaces::BytesCountedBy::estimate ||
-      out.cpu_access_counted_by == interfaces::BytesCountedBy::estimate) {
+      out.gpu_pcie_kv_counted_by == interfaces::BytesCountedBy::estimate ||
+      out.cpu_ram_kv_counted_by == interfaces::BytesCountedBy::estimate) {
     out.access_pattern_counted_by = interfaces::BytesCountedBy::estimate;
-  } else if (out.host_access_counted_by == interfaces::BytesCountedBy::measurement &&
-             out.cpu_access_counted_by == interfaces::BytesCountedBy::measurement) {
+  } else if (out.gpu_pcie_kv_counted_by == interfaces::BytesCountedBy::measurement &&
+             out.cpu_ram_kv_counted_by == interfaces::BytesCountedBy::measurement) {
     out.access_pattern_counted_by = interfaces::BytesCountedBy::measurement;
   } else {
     out.access_pattern_counted_by = interfaces::BytesCountedBy::backend_formula;
   }
-  out.gpu_host_kv_bytes = host_read * kv_row;
-  out.cpu_kv_read_bytes = cpu_read_pos * kv_row;
+  out.gpu_pcie_kv_bytes = host_read * kv_row;
+  out.cpu_ram_kv_bytes = cpu_read_pos * kv_row;
   AttnTraffic t;
   t.gpu_pairs = gpu_pairs;
   t.cpu_pairs = cpu_pairs;

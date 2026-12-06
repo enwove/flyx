@@ -78,13 +78,13 @@ struct MeasuredStageSample {
   std::string scope;
   // Proven conservative bound: an explicit proof that the stage (or block)
   // completes within ms over [min_context_pos, max_context_pos] x
-  // [min_rows, max_rows], paired with a non-empty bound_basis stating the
+  // [min_rows, max_rows], paired with a non-empty bound_from_samples stating the
   // basis for the bound. Unbounded samples match ONLY their exact executable
   // scope (exact rows and context span); a range without both
-  // is_proven_conservative_bound == true and non-empty bound_basis never
+  // is_proven_conservative_bound == true and non-empty bound_from_samples never
   // authorizes.
   bool is_proven_conservative_bound = false;
-  std::string bound_basis;
+  std::string bound_from_samples;
 };
 
 // PCIe rates by direction, host pinning, and copy size. Each lane holds

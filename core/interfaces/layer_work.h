@@ -138,10 +138,10 @@ struct LayerPlacementInput {
   std::optional<double> disk_read_bytes;
   // Explicitly measured KV access positions, where L2/backend measured each
   // physical host/CPU partition independently:
-  //   1. measured_gpu_host_positions: distinct KV positions the GPU reads from host RAM over PCIe;
+  //   1. measured_gpu_pcie_kv_positions: distinct KV positions the GPU reads from host RAM over PCIe;
   //   2. measured_cpu_positions: KV positions the CPU reads and computes on.
   // Absent: that partition stays on its model/estimate and keeps its non-measurement tag.
-  std::optional<double> measured_gpu_host_positions;
+  std::optional<double> measured_gpu_pcie_kv_positions;
   std::optional<double> measured_cpu_positions;
 };
 
@@ -217,10 +217,10 @@ struct LayerWork {
   // Newly produced KV write-back, counted ONCE.
   double kv_writeback_bytes = 0;
   // Two independent physical host/CPU KV read partitions (bytes):
-  //   1. gpu_host_kv_bytes: KV the GPU reads from host RAM over PCIe;
-  //   2. cpu_kv_read_bytes: KV the CPU reads and computes on.
-  double gpu_host_kv_bytes = 0;
-  double cpu_kv_read_bytes = 0;
+  //   1. gpu_pcie_kv_bytes: KV the GPU reads from host RAM over PCIe;
+  //   2. cpu_ram_kv_bytes: KV the CPU reads and computes on.
+  double gpu_pcie_kv_bytes = 0;
+  double cpu_ram_kv_bytes = 0;
   // Per-expert rows carried for inspection and tests.
   std::vector<double> rows_per_expert;
   // Validity: model inputs that are incomplete or out of range refuse cleanly
@@ -235,8 +235,8 @@ struct LayerWork {
   // stay estimates.
   BytesCountedBy routing_counted_by = BytesCountedBy::backend_formula;
   BytesCountedBy access_pattern_counted_by = BytesCountedBy::backend_formula;
-  BytesCountedBy host_access_counted_by = BytesCountedBy::backend_formula;
-  BytesCountedBy cpu_access_counted_by = BytesCountedBy::backend_formula;
+  BytesCountedBy gpu_pcie_kv_counted_by = BytesCountedBy::backend_formula;
+  BytesCountedBy cpu_ram_kv_counted_by = BytesCountedBy::backend_formula;
   // The execution shape this work prices: rows and first context position.
   int rows = 0;
   int context_pos = 0;

@@ -140,10 +140,10 @@ struct StagePrice {
 // Exact executable scope vs proven conservative bound + basis:
 // An unbounded sample matches ONLY its exact row count and exact context span.
 // A range is accepted ONLY when is_proven_conservative_bound is true AND
-// bound_basis is non-empty.
+// bound_from_samples is non-empty.
 bool sample_matches_scope(const MeasuredStageSample& s, int ctx_lo, int ctx_hi, int rows) {
   if (s.is_proven_conservative_bound) {
-    if (s.bound_basis.empty()) return false;
+    if (s.bound_from_samples.empty()) return false;
     return s.min_context_pos <= ctx_lo && ctx_hi <= s.max_context_pos && s.min_rows <= rows && rows <= s.max_rows;
   }
   return s.min_context_pos == ctx_lo && s.max_context_pos == ctx_hi && s.min_rows == rows && s.max_rows == rows;
@@ -236,7 +236,7 @@ struct WorkBoundResult {
   bool is_bound = false;
   double ms = 0;
   double linear_interp_ms = 0;
-  std::string bound_basis;
+  std::string bound_from_samples;
   const MeasuredStageSample* ref_sample = nullptr;
 };
 
@@ -499,7 +499,7 @@ struct PhasePrice {
   double ms = 0;
   bool has_estimates = false;
   bool all_proven = true;  // every stage priced by a matched sample or a proven bound
-  std::vector<OffloadCandidate::StageBound> stage_bounds;
+  std::vector<OffloadCandidate::StageTimeBound> stage_time_bounds;
 };
 
 // One schedulable item: a stage of one layer's chunk.
@@ -751,7 +751,7 @@ WorkBoundResult resolve_stage_work_bound(const SpeedTable& speed, const interfac
     res.is_bound = true;
     res.ms = pts.front()->ms;
     res.linear_interp_ms = 0.0;
-    res.bound_basis = "rule(a) from measured point w=" + fmt_work_num(pts.front()->work) + " (" +
+    res.bound_from_samples = "rule(a) from measured point w=" + fmt_work_num(pts.front()->work) + " (" +
                       fmt_work_num(pts.front()->ms) + " ms)";
     res.ref_sample = pts.front();
     return res;
@@ -762,7 +762,7 @@ WorkBoundResult resolve_stage_work_bound(const SpeedTable& speed, const interfac
     res.is_bound = true;
     res.ms = pts.back()->ms * (w / pts.back()->work);
     res.linear_interp_ms = 0.0;
-    res.bound_basis = "rule(b) from measured point w=" + fmt_work_num(pts.back()->work) + " (" +
+    res.bound_from_samples = "rule(b) from measured point w=" + fmt_work_num(pts.back()->work) + " (" +
                       fmt_work_num(pts.back()->ms) + " ms)";
     res.ref_sample = pts.back();
     return res;
@@ -787,7 +787,7 @@ WorkBoundResult resolve_stage_work_bound(const SpeedTable& speed, const interfac
       res.is_bound = true;
       res.ms = std::min(bound_a, bound_b);
       res.linear_interp_ms = lo.ms + (hi.ms - lo.ms) * ((w - lo.work) / (hi.work - lo.work));
-      res.bound_basis = std::string(bound_b < bound_a ? "rule(b)" : "rule(a)") + " over [" + fmt_work_num(lo.work) +
+      res.bound_from_samples = std::string(bound_b < bound_a ? "rule(b)" : "rule(a)") + " over [" + fmt_work_num(lo.work) +
                         " (" + fmt_work_num(lo.ms) + " ms), " + fmt_work_num(hi.work) + " (" +
                         fmt_work_num(hi.ms) + " ms)]";
       res.ref_sample = (bound_b < bound_a) ? &lo : &hi;
@@ -822,7 +822,7 @@ struct Scheduler {
   double t_gpu = 0, t_h2d = 0, t_d2h = 0, t_disk = 0, t_host = 0, t_cpu = 0, t_ram = 0;
   std::vector<double> slot_free;
   std::vector<RamInterval> ram_used;
-  std::vector<OffloadCandidate::StageBound> stage_bounds;
+  std::vector<OffloadCandidate::StageTimeBound> stage_time_bounds;
 
   // One whole-layer replacement: the matched sample and its member nodes.
   struct WholeMatch {
@@ -1185,15 +1185,15 @@ struct Scheduler {
           check_narrower_pass_diffs(measured_time_diffs, *speed, *sample, *scope, *candidate_id, it.ctx_lo, st.stage_id);
         }
         if (wb.found && wb.is_bound) {
-          OffloadCandidate::StageBound sb;
+          OffloadCandidate::StageTimeBound sb;
           sb.stage_id = st.stage_id;
           sb.layer_index = it.layer;
           sb.kernel = st.kernel;
           sb.work = w;
           sb.bound_ms = wb.ms;
           sb.linear_interp_ms = wb.linear_interp_ms;
-          sb.bound_basis = wb.bound_basis;
-          stage_bounds.push_back(std::move(sb));
+          sb.bound_from_samples = wb.bound_from_samples;
+          stage_time_bounds.push_back(std::move(sb));
         }
         dur = measured_or_bound_ms;
       } else if (st.device == Device::gpu || st.device == Device::cpu) {
@@ -1780,7 +1780,7 @@ PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const Placement& p
   out.ms = sched.ms;
   out.has_estimates = has_estimates;
   out.all_proven = all_proven;
-  out.stage_bounds = std::move(sch.stage_bounds);
+  out.stage_time_bounds = std::move(sch.stage_time_bounds);
   return out;
 }
 
@@ -1977,7 +1977,7 @@ struct DecodePrice {
   double avg_ms_per_token = 0;
   bool has_estimates = false;
   bool all_proven = true;
-  std::vector<OffloadCandidate::StageBound> stage_bounds;
+  std::vector<OffloadCandidate::StageTimeBound> stage_time_bounds;
 };
 
 // Validates that passes cover the EXACT prompt span [base, base + rows) with
@@ -2183,7 +2183,7 @@ DecodePrice price_decode(const PhaseQuote& phase, const SpeedTable& speed, const
     total += ms_per_token * double(iv.context_end - iv.context_begin);
     worst = std::max(worst, ms_per_token);
     if (j == 0) out.first_round_ms = round.ms;
-    out.stage_bounds.insert(out.stage_bounds.end(), round.stage_bounds.begin(), round.stage_bounds.end());
+    out.stage_time_bounds.insert(out.stage_time_bounds.end(), round.stage_time_bounds.begin(), round.stage_time_bounds.end());
   }
   out.ok = true;
   out.total_ms = total;
@@ -2232,7 +2232,7 @@ std::vector<OffloadCandidate> rank_candidates(const RankInputs& in, std::vector<
     refuse("", "no candidates to rank");
     return {};
   }
-  if (in.workload.prompt_rows < 0 || in.workload.remaining_decode_tokens < 0) {
+  if (in.request_work.prompt_rows < 0 || in.request_work.remaining_decode_tokens < 0) {
     refuse("", "negative prompt_rows or remaining_decode_tokens");
     return {};
   }
@@ -2241,9 +2241,9 @@ std::vector<OffloadCandidate> rank_candidates(const RankInputs& in, std::vector<
     return {};
   }
   // Every gate input must be finite and non-negative, or nothing is ranked.
-  if ((!std::isfinite(in.gates.min_tokens_per_second) || in.gates.min_tokens_per_second < 0) ||
-      (!std::isfinite(in.gates.chat_decode_ms_per_token) || in.gates.chat_decode_ms_per_token < 0) ||
-      (!std::isfinite(in.gates.chat_ttft_ms) || in.gates.chat_ttft_ms < 0)) {
+  if ((!std::isfinite(in.speed_limits.min_tokens_per_second) || in.speed_limits.min_tokens_per_second < 0) ||
+      (!std::isfinite(in.speed_limits.chat_decode_ms_per_token) || in.speed_limits.chat_decode_ms_per_token < 0) ||
+      (!std::isfinite(in.speed_limits.chat_ttft_ms) || in.speed_limits.chat_ttft_ms < 0)) {
     refuse("", "invalid gate: a gate input is negative or non-finite");
     return {};
   }
@@ -2255,12 +2255,12 @@ std::vector<OffloadCandidate> rank_candidates(const RankInputs& in, std::vector<
       refuse(id, "missing candidate_id");
       continue;
     }
-    const bool decode_runs = in.workload.remaining_decode_tokens > 0;
+    const bool decode_runs = in.request_work.remaining_decode_tokens > 0;
     // Edge presence: a switch edge is quoted whenever the placements differ.
     // A supplied current_to_prefill edge always needs the verified current
     // placement and must run exactly current -> prefill.
     if (q.current_to_prefill) {
-      if (!in.has_current) {
+      if (!in.has_current_placement) {
         refuse(id, "current_to_prefill edge supplied without verified current_placement");
         continue;
       }
@@ -2269,7 +2269,7 @@ std::vector<OffloadCandidate> rank_candidates(const RankInputs& in, std::vector<
         refuse(id, "edge mismatch: current_to_prefill runs a different placement change");
         continue;
       }
-    } else if (in.has_current && !placement_equal(in.current_placement, q.prefill.placement)) {
+    } else if (in.has_current_placement && !placement_equal(in.current_placement, q.prefill.placement)) {
       refuse(id, "no transition quote: current_to_prefill is missing for a changed prefill placement");
       continue;
     }
@@ -2295,8 +2295,8 @@ std::vector<OffloadCandidate> rank_candidates(const RankInputs& in, std::vector<
       for (const auto& lw : layers) {
         if (lw.routing_counted_by == interfaces::BytesCountedBy::estimate ||
             lw.access_pattern_counted_by == interfaces::BytesCountedBy::estimate ||
-            lw.host_access_counted_by == interfaces::BytesCountedBy::estimate ||
-            lw.cpu_access_counted_by == interfaces::BytesCountedBy::estimate) {
+            lw.gpu_pcie_kv_counted_by == interfaces::BytesCountedBy::estimate ||
+            lw.cpu_ram_kv_counted_by == interfaces::BytesCountedBy::estimate) {
           return false;
         }
       }
@@ -2304,7 +2304,7 @@ std::vector<OffloadCandidate> rank_candidates(const RankInputs& in, std::vector<
     };
     bool routing_ok = true;
     for (const auto& pass : q.prefill.passes) {
-      if ((in.workload.prompt_rows > 0 || !q.prefill.passes.empty()) && !check_layer_tags(pass.layers))
+      if ((in.request_work.prompt_rows > 0 || !q.prefill.passes.empty()) && !check_layer_tags(pass.layers))
         routing_ok = false;
     }
     for (const auto& iv : q.decode.decode_intervals) {
@@ -2328,8 +2328,8 @@ std::vector<OffloadCandidate> rank_candidates(const RankInputs& in, std::vector<
     std::vector<MeasuredTimeDiff> local_diffs;
     std::vector<MeasuredTimeDiff>* diffs_sink = measured_time_diffs ? measured_time_diffs : &local_diffs;
     const size_t diffs_before_prefill = diffs_sink->size();
-    PhasePrice pre = price_prefill(q.prefill, in.speed, diag_peaks, q.candidate_id, in.workload.prompt_rows,
-                                   in.workload.reused_prefix, decode_runs, in.cpu_threads, diffs_sink);
+    PhasePrice pre = price_prefill(q.prefill, in.speed, diag_peaks, q.candidate_id, in.request_work.prompt_rows,
+                                   in.request_work.reused_prefix, decode_runs, in.cpu_threads, diffs_sink);
     if (!pre.ok) {
       refuse(id, pre.reason);
       continue;
@@ -2349,8 +2349,8 @@ std::vector<OffloadCandidate> rank_candidates(const RankInputs& in, std::vector<
     }
     DecodePrice dec;
     if (decode_runs) {
-      dec = price_decode(q.decode, in.speed, diag_peaks, q.candidate_id, in.workload.remaining_decode_tokens,
-                         in.workload.reused_prefix + in.workload.prompt_rows, in.cpu_threads, diffs_sink);
+      dec = price_decode(q.decode, in.speed, diag_peaks, q.candidate_id, in.request_work.remaining_decode_tokens,
+                         in.request_work.reused_prefix + in.request_work.prompt_rows, in.cpu_threads, diffs_sink);
       if (!dec.ok) {
         refuse(id, dec.reason);
         continue;
@@ -2379,37 +2379,37 @@ std::vector<OffloadCandidate> rank_candidates(const RankInputs& in, std::vector<
     // proven conservative bound) for every executed stage and switch edge,
     // an issued quote reference, and non-estimated bytes, routing, and
     // access patterns.
-    if (decode_runs && in.gates.min_tokens_per_second > 0) {
+    if (decode_runs && in.speed_limits.min_tokens_per_second > 0) {
       const double avg_tok_s = dec.avg_ms_per_token > 0 ? 1000.0 / dec.avg_ms_per_token
                                                         : std::numeric_limits<double>::infinity();
       const double worst_tok_s = dec.worst_ms_per_token > 0 ? 1000.0 / dec.worst_ms_per_token
                                                             : std::numeric_limits<double>::infinity();
-      if (!(avg_tok_s >= in.gates.min_tokens_per_second && worst_tok_s >= in.gates.min_tokens_per_second)) {
+      if (!(avg_tok_s >= in.speed_limits.min_tokens_per_second && worst_tok_s >= in.speed_limits.min_tokens_per_second)) {
         char buf[160];
         std::snprintf(buf, sizeof(buf), "below the decode floor: %.1f tok/s under %.1f min_tokens_per_second",
-                      std::min(avg_tok_s, worst_tok_s), in.gates.min_tokens_per_second);
+                      std::min(avg_tok_s, worst_tok_s), in.speed_limits.min_tokens_per_second);
         refuse(id, buf);
         continue;
       }
     }
-    if (decode_runs && in.gates.chat_decode_ms_per_token > 0) {
-      if (dec.avg_ms_per_token > in.gates.chat_decode_ms_per_token * 1.01 ||
-          dec.worst_ms_per_token > in.gates.chat_decode_ms_per_token * 1.01) {
+    if (decode_runs && in.speed_limits.chat_decode_ms_per_token > 0) {
+      if (dec.avg_ms_per_token > in.speed_limits.chat_decode_ms_per_token * 1.01 ||
+          dec.worst_ms_per_token > in.speed_limits.chat_decode_ms_per_token * 1.01) {
         char buf[192];
         std::snprintf(buf, sizeof(buf),
                       "chat decode more than 1%% slower: %.4f ms/token over baseline %.4f",
-                      std::max(dec.avg_ms_per_token, dec.worst_ms_per_token), in.gates.chat_decode_ms_per_token);
+                      std::max(dec.avg_ms_per_token, dec.worst_ms_per_token), in.speed_limits.chat_decode_ms_per_token);
         refuse(id, buf);
         continue;
       }
     }
     // The TTFT bar always binds where set, even with a cached (empty) prompt:
     // a 50 ms TTFT against a 1 ms baseline refuses.
-    if (in.gates.chat_ttft_ms > 0) {
-      if (ttft_ms > in.gates.chat_ttft_ms * 1.05) {
+    if (in.speed_limits.chat_ttft_ms > 0) {
+      if (ttft_ms > in.speed_limits.chat_ttft_ms * 1.05) {
         char buf[192];
         std::snprintf(buf, sizeof(buf), "chat TTFT more than 5%% slower: %.3f ms over baseline %.3f", ttft_ms,
-                      in.gates.chat_ttft_ms);
+                      in.speed_limits.chat_ttft_ms);
         refuse(id, buf);
         continue;
       }
@@ -2435,22 +2435,22 @@ std::vector<OffloadCandidate> rank_candidates(const RankInputs& in, std::vector<
                     q.issued_quote.epoch() == q.epoch && q.issued_quote.quote_id() == q.quote_id;
     if (quote_ok && q.issued_quote.is_replacement()) {
       quote_ok = decode_runs && q.issued_quote.matches_replacement(q.prefill.placement, q.decode, q.prefill_to_decode,
-                                                                    in.workload.remaining_decode_tokens);
+                                                                    in.request_work.remaining_decode_tokens);
     }
     c.all_stage_times_measured = all_proven && !has_estimates;
     c.authorized_for_execution = quote_ok && routing_ok && all_proven && !has_estimates;
-    c.stage_bounds = std::move(pre.stage_bounds);
+    c.stage_time_bounds = std::move(pre.stage_time_bounds);
     if (decode_runs) {
-      c.stage_bounds.insert(c.stage_bounds.end(), dec.stage_bounds.begin(), dec.stage_bounds.end());
+      c.stage_time_bounds.insert(c.stage_time_bounds.end(), dec.stage_time_bounds.begin(), dec.stage_time_bounds.end());
     }
     // Stamp the exact originating input key onto the ranked result so no table
     // builder or wrapper can relabel it.
     c.cpu_threads = in.cpu_threads;
     c.speed_table_version = in.speed.version;
-    c.gates = in.gates;
-    c.workload = in.workload;
+    c.speed_limits = in.speed_limits;
+    c.request_work = in.request_work;
     c.current_placement = in.current_placement;
-    c.has_current = in.has_current;
+    c.has_current_placement = in.has_current_placement;
     // Any wider-is-slower or outside-spread formula gap priced for this
     // candidate marks it for diagnosis. Marking never alters the order.
     for (size_t i = diffs_before_prefill; i < diffs_sink->size(); ++i) {
@@ -2655,10 +2655,10 @@ BestCandidateTable assemble_table(const std::vector<ExactModel>& models, const s
                                   uint64_t epoch) {
   BestCandidateTable t;
   t.speed_table_version = in.speed.version;
-  t.has_current = in.has_current;
+  t.has_current_placement = in.has_current_placement;
   t.current_placement = in.current_placement;
-  t.workload = in.workload;
-  t.gates = in.gates;
+  t.request_work = in.request_work;
+  t.speed_limits = in.speed_limits;
   t.cpu_threads = in.cpu_threads;
   t.min_prompt_rows = min_prompt_rows;
   t.max_prompt_rows = max_prompt_rows;
@@ -2734,12 +2734,12 @@ BestCandidateTable build_best_candidate_table_runs(const std::vector<RankedRun>&
     // Verify the run's originating key against the builder's inputs (except
     // prompt_rows, which is per-run). A mismatch invalidates the table.
     if (run.cpu_threads != in.cpu_threads || run.speed_table_version != in.speed.version ||
-        !(run.gates == in.gates) || run.has_current != in.has_current ||
-        (run.has_current && !(run.current_placement == in.current_placement)) ||
-        !(run.workload.reused_prefix == in.workload.reused_prefix &&
-          run.workload.remaining_decode_tokens == in.workload.remaining_decode_tokens &&
-          run.workload.decode_rows == in.workload.decode_rows &&
-          run.workload.tokens_per_round == in.workload.tokens_per_round)) {
+        !(run.speed_limits == in.speed_limits) || run.has_current_placement != in.has_current_placement ||
+        (run.has_current_placement && !(run.current_placement == in.current_placement)) ||
+        !(run.request_work.reused_prefix == in.request_work.reused_prefix &&
+          run.request_work.remaining_decode_tokens == in.request_work.remaining_decode_tokens &&
+          run.request_work.decode_rows == in.request_work.decode_rows &&
+          run.request_work.tokens_per_round == in.request_work.tokens_per_round)) {
       t.valid = false;
       return t;
     }
@@ -2758,13 +2758,13 @@ BestCandidateTable build_best_candidate_table_runs(const std::vector<RankedRun>&
       // Verify the ranked candidate's own originating key matches both the run
       // and the builder inputs (prevents relabeling via RankedRun).
       if (c.cpu_threads <= 0 || c.cpu_threads != run.cpu_threads || c.speed_table_version != run.speed_table_version ||
-          !(c.gates == run.gates) || c.has_current != run.has_current ||
-          (c.has_current && !(c.current_placement == run.current_placement)) ||
-          !(c.workload.prompt_rows == run.prompt_rows &&
-            c.workload.reused_prefix == run.workload.reused_prefix &&
-            c.workload.remaining_decode_tokens == run.workload.remaining_decode_tokens &&
-            c.workload.decode_rows == run.workload.decode_rows &&
-            c.workload.tokens_per_round == run.workload.tokens_per_round)) {
+          !(c.speed_limits == run.speed_limits) || c.has_current_placement != run.has_current_placement ||
+          (c.has_current_placement && !(c.current_placement == run.current_placement)) ||
+          !(c.request_work.prompt_rows == run.prompt_rows &&
+            c.request_work.reused_prefix == run.request_work.reused_prefix &&
+            c.request_work.remaining_decode_tokens == run.request_work.remaining_decode_tokens &&
+            c.request_work.decode_rows == run.request_work.decode_rows &&
+            c.request_work.tokens_per_round == run.request_work.tokens_per_round)) {
         t.valid = false;
         return t;
       }
@@ -2848,14 +2848,14 @@ BestCandidateTable build_best_candidate_table(const std::vector<OffloadCandidate
     return t;
   }
   RankedRun run;
-  run.prompt_rows = ranked.front().workload.prompt_rows;
+  run.prompt_rows = ranked.front().request_work.prompt_rows;
   run.ranked = ranked;
   run.cpu_threads = ranked.front().cpu_threads;
   run.speed_table_version = ranked.front().speed_table_version;
-  run.gates = ranked.front().gates;
-  run.workload = ranked.front().workload;
+  run.speed_limits = ranked.front().speed_limits;
+  run.request_work = ranked.front().request_work;
   run.current_placement = ranked.front().current_placement;
-  run.has_current = ranked.front().has_current;
+  run.has_current_placement = ranked.front().has_current_placement;
   return build_best_candidate_table_runs({run}, in, bucket_rows);
 }
 
@@ -2878,12 +2878,12 @@ BestCandidateTable build_best_candidate_table_pieces(const std::vector<Candidate
       return t;
     }
     if (pc.cpu_threads != in.cpu_threads || pc.speed_table_version != in.speed.version ||
-        !(pc.gates == in.gates) || pc.has_current != in.has_current ||
-        (pc.has_current && !(pc.current_placement == in.current_placement)) ||
-        !(pc.workload.reused_prefix == in.workload.reused_prefix &&
-          pc.workload.remaining_decode_tokens == in.workload.remaining_decode_tokens &&
-          pc.workload.decode_rows == in.workload.decode_rows &&
-          pc.workload.tokens_per_round == in.workload.tokens_per_round)) {
+        !(pc.speed_limits == in.speed_limits) || pc.has_current_placement != in.has_current_placement ||
+        (pc.has_current_placement && !(pc.current_placement == in.current_placement)) ||
+        !(pc.request_work.reused_prefix == in.request_work.reused_prefix &&
+          pc.request_work.remaining_decode_tokens == in.request_work.remaining_decode_tokens &&
+          pc.request_work.decode_rows == in.request_work.decode_rows &&
+          pc.request_work.tokens_per_round == in.request_work.tokens_per_round)) {
       t.valid = false;
       return t;
     }
@@ -2960,31 +2960,31 @@ PickResult pick_candidate(const BestCandidateTable& table, const PickQuery& q) n
     return out;
   }
   out.steps_taken++;
-  if (q.has_current != table.has_current) {
+  if (q.has_current_placement != table.has_current_placement) {
     out.reason = "current placement changed";
     return out;
   }
   out.steps_taken++;
-  if (q.has_current && !(q.current_placement == table.current_placement)) {
+  if (q.has_current_placement && !(q.current_placement == table.current_placement)) {
     out.reason = "current placement changed";
     return out;
   }
   out.steps_taken++;
-  if (!(q.workload.reused_prefix == table.workload.reused_prefix &&
-        q.workload.remaining_decode_tokens == table.workload.remaining_decode_tokens &&
-        q.workload.decode_rows == table.workload.decode_rows &&
-        q.workload.tokens_per_round == table.workload.tokens_per_round)) {
+  if (!(q.request_work.reused_prefix == table.request_work.reused_prefix &&
+        q.request_work.remaining_decode_tokens == table.request_work.remaining_decode_tokens &&
+        q.request_work.decode_rows == table.request_work.decode_rows &&
+        q.request_work.tokens_per_round == table.request_work.tokens_per_round)) {
     out.reason = "workload changed";
     return out;
   }
   out.steps_taken++;
-  if (!(q.gates == table.gates)) {
+  if (!(q.speed_limits == table.speed_limits)) {
     out.reason = "gates changed";
     return out;
   }
   out.steps_taken++;
-  if (table.buckets.empty() || q.workload.prompt_rows < table.min_prompt_rows ||
-      q.workload.prompt_rows > table.max_prompt_rows) {
+  if (table.buckets.empty() || q.request_work.prompt_rows < table.min_prompt_rows ||
+      q.request_work.prompt_rows > table.max_prompt_rows) {
     out.reason = "prompt_rows outside table range";
     return out;
   }
@@ -2999,9 +2999,9 @@ PickResult pick_candidate(const BestCandidateTable& table, const PickQuery& q) n
     }
     const size_t mid = lo + (hi - lo) / 2;
     const auto& b = table.buckets[mid];
-    if (q.workload.prompt_rows < b.prompt_lo) {
+    if (q.request_work.prompt_rows < b.prompt_lo) {
       hi = mid;
-    } else if (q.workload.prompt_rows > b.prompt_hi) {
+    } else if (q.request_work.prompt_rows > b.prompt_hi) {
       lo = mid + 1;
     } else {
       found = int(mid);
@@ -3023,7 +3023,7 @@ PickResult pick_candidate(const BestCandidateTable& table, const PickQuery& q) n
       out.entry = -1;
       return out;
     }
-    if (e.prompt_lo <= q.workload.prompt_rows && q.workload.prompt_rows <= e.prompt_hi) {
+    if (e.prompt_lo <= q.request_work.prompt_rows && q.request_work.prompt_rows <= e.prompt_hi) {
       best = int(i);
       break;
     }

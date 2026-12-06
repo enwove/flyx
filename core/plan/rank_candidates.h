@@ -264,26 +264,26 @@ struct OffloadCandidate {
   bool all_stage_times_measured = false;  // every stage priced by measurement or proven bound
   // Work-axis conservative bounds used when pricing stages from neighbouring
   // measured points (populated only where a range/extrapolated bound applied).
-  struct StageBound {
+  struct StageTimeBound {
     std::string stage_id;
     int layer_index = -1;
     std::string kernel;
     double work = 0;
     double bound_ms = 0;
     double linear_interp_ms = 0;  // info-only linear interpolation between neighbours (0 outside span)
-    std::string bound_basis;
-    bool operator==(const StageBound&) const = default;
+    std::string bound_from_samples;
+    bool operator==(const StageTimeBound&) const = default;
   };
-  std::vector<StageBound> stage_bounds;
+  std::vector<StageTimeBound> stage_time_bounds;
   // Exact originating input key stamped at ranking time (verified by every
   // BestCandidateTable builder; never relabeled). DiagnosticPeakRates are
   // excluded because peak rates never affect ranking, gates, or authorization.
   int cpu_threads = 0;
   uint64_t speed_table_version = 0;
-  SpeedLimits gates;
-  RequestWork workload;
+  SpeedLimits speed_limits;
+  RequestWork request_work;
   Placement current_placement;
-  bool has_current = false;
+  bool has_current_placement = false;
   bool operator==(const OffloadCandidate&) const = default;
 };
 std::string offload_candidate_name(const OffloadCandidate& p);
@@ -352,10 +352,10 @@ struct RankInputs {
   SpeedTable speed;
   std::optional<DiagnosticPeakRates> diagnostic_peaks;
   std::vector<CandidateQuote> candidates;  // L2 fake quotes in PR1
-  RequestWork workload;
-  SpeedLimits gates;
+  RequestWork request_work;
+  SpeedLimits speed_limits;
   Placement current_placement;
-  bool has_current = false;
+  bool has_current_placement = false;
   int cpu_threads = 1;  // CPU pool sharing parallel expert items
 };
 
@@ -412,10 +412,10 @@ struct CandidateCostPiece {
   // Originating key (bound at ranking time, verified at build).
   int cpu_threads = 0;
   uint64_t speed_table_version = 0;
-  SpeedLimits gates;
-  RequestWork workload;  // remainder anchor (prompt_rows ignored: piece covers a range)
+  SpeedLimits speed_limits;
+  RequestWork request_work;  // remainder anchor (prompt_rows ignored: piece covers a range)
   Placement current_placement;
-  bool has_current = false;
+  bool has_current_placement = false;
 };
 
 // The L3 lookup table: an immutable, bucketed set of exact lower-envelope
@@ -431,9 +431,9 @@ struct BestCandidateTable {
   uint64_t speed_table_version = 0;
   uint64_t quote_epoch = 0;
   Placement current_placement;
-  bool has_current = false;
-  RequestWork workload;  // the build workload (remainder and geometry anchor)
-  SpeedLimits gates;
+  bool has_current_placement = false;
+  RequestWork request_work;  // the build workload (remainder and geometry anchor)
+  SpeedLimits speed_limits;
   int cpu_threads = 1;
   int min_prompt_rows = 0;
   int max_prompt_rows = 0;
@@ -473,14 +473,14 @@ struct RankedRun {
   std::vector<OffloadCandidate> ranked;
   int cpu_threads = 0;
   uint64_t speed_table_version = 0;
-  SpeedLimits gates;
-  RequestWork workload;
+  SpeedLimits speed_limits;
+  RequestWork request_work;
   Placement current_placement;
-  bool has_current = false;
+  bool has_current_placement = false;
 };
 
 // Builds the table from one exact offline evaluation: an exact table ONLY
-// for [in.workload.prompt_rows, in.workload.prompt_rows]. Zero
+// for [in.request_work.prompt_rows, in.request_work.prompt_rows]. Zero
 // line-fitting, zero extrapolation, zero authorization carry-over to any
 // other prompt_rows.
 BestCandidateTable build_best_candidate_table(const std::vector<OffloadCandidate>& ranked, const RankInputs& in,
@@ -504,10 +504,10 @@ BestCandidateTable build_best_candidate_table_pieces(const std::vector<Candidate
                                                      int max_prompt_rows);
 
 struct PickQuery {
-  RequestWork workload;
-  SpeedLimits gates;
+  RequestWork request_work;
+  SpeedLimits speed_limits;
   Placement current_placement;
-  bool has_current = false;
+  bool has_current_placement = false;
   int cpu_threads = 1;
   uint64_t speed_table_version = 0;
   uint64_t quote_epoch = 0;
