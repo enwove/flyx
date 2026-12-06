@@ -431,4 +431,21 @@ ApplyResult settle_return(const ApplyRequest& req, const ApplyBackend& backend) 
   return run_apply_or_settle(req, backend, /*is_settle=*/true);
 }
 
+bool check_borrow_target_for_step_b(const std::optional<std::string>& borrow_target,
+                                    std::string* refuse_reason) {
+  auto refuse = [&](const std::string& reason) {
+    if (refuse_reason) *refuse_reason = reason;
+    return false;
+  };
+  if (!borrow_target.has_value()) return true;
+  const std::string encoded = borrow_target_to_id_text(*borrow_target);
+  const auto decoded = borrow_target_from_id_text(encoded);
+  if (!decoded.has_value() || *decoded != *borrow_target)
+    return refuse("borrow_target encoding not round-trip clean");
+  // Step A: any present borrow_target refuses; Step B enables it once Track D
+  // (borrow/return atomicity) lands, against this same encoding.
+  return refuse(
+      "borrowing is not supported in PR 4 Step A (deferred to Step B / Track D): candidate carries borrow_target");
+}
+
 }  // namespace flyx::plan

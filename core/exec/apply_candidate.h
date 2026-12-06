@@ -89,4 +89,14 @@ struct ApplyRequest {
 ApplyResult apply_candidate(const ApplyRequest& req, const ApplyBackend& backend);
 ApplyResult settle_return(const ApplyRequest& req, const ApplyBackend& backend);
 
+// Step A/B boundary (P4-Q4): validates a candidate's borrow_target against
+// the current borrow_target encoding (borrow_target_to_id_text /
+// borrow_target_from_id_text) without duplicating Track D's state machine.
+// Step A refuses any present borrow_target (returns false with the named
+// reason); Step B consumes Track D's borrow/return entry once it lands and
+// reuses this encoding check. L4's four states (applied / rejected /
+// return_later / isolated) are unchanged.
+bool check_borrow_target_for_step_b(const std::optional<std::string>& borrow_target,
+                                    std::string* refuse_reason);
+
 }  // namespace flyx::plan

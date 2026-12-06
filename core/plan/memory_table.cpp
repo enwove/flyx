@@ -1878,6 +1878,77 @@ std::optional<MemoryNeeded> MemoryTable::quote_supported_candidates(const flyx_s
   return memory_needed_many(*supported, refuse_reason);
 }
 
+// Step A straight-line load entry: single up-front feasible-set quote at load
+// scope. Generates the whole legal width grid (lcm(base, align) via
+// legal_widths), single-axis degradations, and optional-drafter candidates via
+// make_quote_requests, then quotes them all once via memory_needed_many.
+// No post-placement widening and zero old disk-cache reads. Unlike
+// quote_supported_candidates, it does not require the backend to pre-list
+// supported placements: each generated request is validated per-quote by the
+// backend hooks (unknown quotes refuse with their missing resource named).
+std::optional<MemoryNeeded> MemoryTable::quote_for_load(const CandidatesToQuote& opts,
+                                                        const flyx_seq_layout& base_layout,
+                                                        std::string* refuse_reason) const {
+  auto refuse = [&](const std::string& reason) -> std::optional<MemoryNeeded> {
+    if (refuse_reason) *refuse_reason = reason;
+    return std::nullopt;
+  };
+  if (entries_.empty()) return refuse("empty memory table: backend matrix not populated");
+  if (const auto bad = check_entries(entries_))
+    return refuse(std::string("invalid memory matrix: ") + *bad);
+  const std::vector<QuoteRequest> reqs = make_quote_requests(opts, base_layout);
+  if (reqs.empty())
+    return refuse("no legal candidates for straight-line load: empty options or no lcm(base, align) width in range");
+  return memory_needed_many(reqs, refuse_reason);
+}
+
+// Step A readiness second: every layer the first request touches must be
+// resident or staged in the table's entries. Never infers from row counts:
+// checks the matrix cells plus the winner's quoted workspace/rows/context.
+bool MemoryTable::check_layer_ready(const MemoryNeeded::CandidateQuote& winner,
+                                    std::string* refuse_reason) const {
+  auto refuse = [&](const std::string& reason) {
+    if (refuse_reason) *refuse_reason = reason;
+    return false;
+  };
+  if (entries_.empty()) return refuse("not ready: empty memory table, no layer resident or staged");
+  if (const auto bad = check_entries(entries_))
+    return refuse(std::string("not ready: invalid memory matrix: ") + *bad);
+  if (winner.candidate_id.empty()) return refuse("not ready: winning quote has no candidate_id");
+  if (winner.quote_id.empty()) return refuse("not ready: winning quote has no quote_id");
+  if (!winner.workspace_quoted) return refuse("not ready: pass buffers not quoted for winning candidate");
+  if (winner.rows_per_pass <= 0) return refuse("not ready: winning quote has no legal rows_per_pass");
+  if (winner.max_ctx <= 0) return refuse("not ready: winning quote has no context");
+  // Residency per accessed layer: at least one cell of every target layer in
+  // [0, gpu_layers) that the first request touches must be present and either
+  // resident (gpu) or staged (pinned/pageable/disk host cell the staged path
+  // serves). Dense layers need their whole_layer cell; MoE layers need at
+  // least one moe_expert cell. Absent layers refuse by layer index, never by
+  // row-count inference.
+  int top_layer = -1;
+  for (const auto& e : entries_) {
+    if (e.drafter_id >= 0) continue;
+    if (e.kind != MemoryEntry::Kind::moe_expert && e.kind != MemoryEntry::Kind::whole_layer &&
+        e.kind != MemoryEntry::Kind::mtp_layer)
+      continue;
+    top_layer = std::max(top_layer, e.layer);
+  }
+  if (top_layer < 0) return refuse("not ready: no target layer in the memory table");
+  for (int l = 0; l <= top_layer; ++l) {
+    bool has_cell = false;
+    for (const auto& e : entries_) {
+      if (e.layer != l || e.drafter_id >= 0) continue;
+      if (e.kind == MemoryEntry::Kind::moe_expert || e.kind == MemoryEntry::Kind::whole_layer ||
+          e.kind == MemoryEntry::Kind::mtp_layer) {
+        has_cell = true;
+        break;
+      }
+    }
+    if (!has_cell) return refuse("not ready: layer " + std::to_string(l) + " neither resident nor staged");
+  }
+  return true;
+}
+
 namespace {
 
 // Target-layer LayerWork covers the target matrix only. MTP tail rows,

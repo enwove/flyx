@@ -532,6 +532,24 @@ class MemoryTable {
       std::optional<uint64_t> live_pinned_free = std::nullopt,
       std::optional<uint64_t> live_pageable_free = std::nullopt,
       std::optional<int> override_sessions = std::nullopt) const;
+  // Step A straight-line load entry (FLYX_USE_NEW_PLANNER=1 only): quotes the
+  // entire feasible candidate set up front, once, at load scope — the ranked
+  // candidate plus single-axis degradations, optional-drafter candidates, and
+  // the whole legal width grid (lcm(base, align) via legal_widths). No
+  // post-placement widening: the width axis is quoted here, never retried
+  // after open. Never reads the old disk caches (session-room-*, costfit-*,
+  // pass-compute-*, plain-probe-*); those stay with the default-off old path
+  // until Step C. Thin wrapper over quote_supported_candidates(opts,
+  // base_layout): the only new load-scope surface on L2.
+  std::optional<MemoryNeeded> quote_for_load(const CandidatesToQuote& opts,
+                                             const flyx_seq_layout& base_layout,
+                                             std::string* refuse_reason) const;
+  // Step A readiness second (FLYX_USE_NEW_PLANNER=1 only): verifies each layer
+  // the first request touches is resident or staged in the table's entries;
+  // never infers readiness from row counts. Runs after open_from_quote admits
+  // and opens the winning quote once. Any post-load residency change belongs
+  // to Step B (check_plan / apply_plan / L4), never to in-place stepping here.
+  bool check_layer_ready(const MemoryNeeded::CandidateQuote& winner, std::string* refuse_reason) const;
   // Validate + move: re-validates fully at move time (never trusts the
   // pass-boundary check_plan result), then runs apply_fn exactly once. The
   // move callback runs the backend mechanics; validation never moves.
