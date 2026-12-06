@@ -49,6 +49,7 @@ struct PhasePrice {
   bool ok = false;
   std::string reason;
   double ms = 0;
+  double noise_ms = 0;  // sum over priced stages of min-max spread of the measured points read
   bool has_estimates = false;
   bool all_proven = true;  // every stage priced by a matched sample or a proven bound
   std::vector<StageTimeBound> stage_time_bounds;
@@ -88,6 +89,12 @@ struct ScheduleScratch {
     std::vector<int> nodes;
     bool scheduled = false;
   };
+  struct StageSeg {
+    double work = 0;
+    double seg_w_lo = 0;
+    double seg_w_hi = 0;
+    int seg_tag = 0;
+  };
 
   std::vector<Item> items;
   // Flat edge list + CSR offsets for preds and succs (zero inner-vector allocs).
@@ -117,6 +124,17 @@ struct ScheduleScratch {
   std::vector<double> prev_pass_kv_end;
   std::vector<double> upload_stage_end;
   size_t upload_stage_stride = 0;
+  // Pre-reserved affine-segment buffers for exact O(log M) multi-pass collapse.
+  std::vector<StageSeg> affine_a;
+  std::vector<StageSeg> affine_mid;
+  std::vector<StageSeg> affine_b;
+  std::vector<double> probe_kv_end;
+  std::vector<double> probe_slot_free;
+  std::vector<double> saved_slot_free;
+  std::vector<RamInterval> probe_ram_used;
+  std::vector<RamInterval> block_ram_used;
+  std::vector<double> block_kv_end;
+  std::vector<double> block_slot_free;
   // POD run-telemetry populated by streaming_schedule_* and price_chunks (zero allocs).
   size_t last_max_ram_intervals = 0;
   size_t last_max_ram_stages_per_pass = 0;
@@ -148,6 +166,16 @@ struct ScheduleScratch {
     item_min_start.reserve(max_items);
     prev_pass_kv_end.reserve(max_items);
     upload_stage_end.reserve(max_items);
+    affine_a.reserve(max_items);
+    affine_mid.reserve(max_items);
+    affine_b.reserve(max_items);
+    probe_kv_end.reserve(max_items);
+    probe_slot_free.reserve(max_slots);
+    saved_slot_free.reserve(max_slots);
+    probe_ram_used.reserve(std::max(max_items * 2, min_ram_intervals));
+    block_ram_used.reserve(std::max(max_items * 2, min_ram_intervals));
+    block_kv_end.reserve(max_items);
+    block_slot_free.reserve(max_slots);
   }
 
   size_t allocated_bytes() const {
@@ -176,6 +204,16 @@ struct ScheduleScratch {
     bytes += item_min_start.capacity() * sizeof(double);
     bytes += prev_pass_kv_end.capacity() * sizeof(double);
     bytes += upload_stage_end.capacity() * sizeof(double);
+    bytes += affine_a.capacity() * sizeof(StageSeg);
+    bytes += affine_mid.capacity() * sizeof(StageSeg);
+    bytes += affine_b.capacity() * sizeof(StageSeg);
+    bytes += probe_kv_end.capacity() * sizeof(double);
+    bytes += probe_slot_free.capacity() * sizeof(double);
+    bytes += saved_slot_free.capacity() * sizeof(double);
+    bytes += probe_ram_used.capacity() * sizeof(RamInterval);
+    bytes += block_ram_used.capacity() * sizeof(RamInterval);
+    bytes += block_kv_end.capacity() * sizeof(double);
+    bytes += block_slot_free.capacity() * sizeof(double);
     return bytes;
   }
 };
@@ -205,6 +243,7 @@ bool has_matching_measured_block(const SpeedTable& speed, const OffloadPlan& pla
 struct StreamingSchedule {
   double t_gpu = 0, t_h2d = 0, t_d2h = 0, t_disk = 0, t_host = 0, t_cpu = 0, t_ram = 0;
   double makespan = 0;
+  double noise_ms = 0;
   bool vertical = false;
   bool ram_shared = true;
   double ram_bandwidth = 0;
@@ -250,6 +289,35 @@ bool streaming_schedule_step(StreamingSchedule& state, ScheduleScratch& scratch,
                              std::vector<MeasuredTimeDiff>* measured_time_diffs,
                              const TimeSource* time_source, bool collect_bounds,
                              const std::string* precomputed_pkey);
+
+struct IsolatedPassProbe {
+  bool ok = false;
+  bool self_contained = false;
+  bool has_estimates = false;
+  bool all_proven = true;
+  double ms = 0;
+  double noise_ms = 0;
+  uint64_t argmax_hash = 0;
+  double end_cpu = -1e9, end_h2d = -1e9, end_d2h = -1e9, end_disk = -1e9, end_host = -1e9, end_ram = -1e9;
+  std::string fail_reason;
+};
+
+// Probes a single pass in isolation (starting t_gpu = 0, all non-GPU clocks &
+// prev_pass_kv_end = -1e9) without mutating `state` or `scratch.prev_pass_kv_end`.
+// Used by PassPricer::passes_time to prove exact affine multi-pass collapse.
+IsolatedPassProbe streaming_schedule_probe_isolated_pass(
+    const StreamingSchedule& state, ScheduleScratch& scratch, const ChunkView& chunk, bool is_first_chunk,
+    bool is_last_chunk, const OffloadPlan& placement, const std::optional<int>& buffer_count,
+    const SpeedTable& speed, const std::vector<LogicalMeasurementSeries>& series_index, WorkPhase phase,
+    const std::string& candidate_id, const std::string& scope, const TimeSource* time_source,
+    const std::string* precomputed_pkey, std::vector<ScheduleScratch::StageSeg>* affine_out,
+    bool append_affine = false);
+
+// Advances `state` by an exact proven affine run of self-contained passes whose
+// total makespan advance is `delta_ms`, total noise is `delta_noise_ms`, and
+// whose final pass had isolated probe `last_probe` (with `scratch.probe_kv_end`).
+void streaming_schedule_advance_affine_run(StreamingSchedule& state, ScheduleScratch& scratch, double delta_ms,
+                                           double delta_noise_ms, const IsolatedPassProbe& last_probe);
 
 PhasePrice streaming_schedule_finish(StreamingSchedule& state);
 

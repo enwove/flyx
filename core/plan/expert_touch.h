@@ -9,6 +9,8 @@
 #include <span>
 #include <vector>
 
+#include "core/interfaces/layer_work.h"
+
 namespace flyx::plan {
 
 // Whether an ExpertTouch is the physical upper bound (sole bound for capacity/
@@ -111,5 +113,10 @@ std::vector<double> bound_rows_per_expert(int n_experts, int top_k, int rows, co
 void bound_rows_per_expert_into(int n_experts, int top_k, int rows, std::span<const int> gpu_experts,
                                 std::span<const int> cold_experts, const ExpertTouch& touch,
                                 std::vector<double>& out);
+
+// O(1) scalar expert summary (Section 6: E[D], E[T]) matching
+// bound_rows_per_expert_into without constructing per-expert vectors.
+interfaces::LayerWorkInput::ScalarExpertSummary scalar_expert_summary(int n_experts, int top_k, int rows,
+                                                                      int resident_count, const ExpertTouch& touch);
 
 }  // namespace flyx::plan

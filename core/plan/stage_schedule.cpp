@@ -89,10 +89,13 @@ std::optional<double> price_transfer_stage(const interfaces::WorkStage& stage, c
       r.found = b.ok;
       r.is_bound = b.is_bound;
       r.ms = b.ms;
+      r.noise_ms = b.noise_ms;
       r.linear_interp_ms = b.linear_interp_ms;
       if (collect_basis) r.bound_from_samples = b.basis;
       r.sample_count = b.sample_count;
       r.physical_violation = b.physical_violation;
+      r.seg_w_lo = b.seg_w_lo;
+      r.seg_w_hi = b.seg_w_hi;
       if (phys_violation_out) *phys_violation_out = b.physical_violation;
       return r;
     }
@@ -135,6 +138,7 @@ std::optional<double> price_transfer_stage(const interfaces::WorkStage& stage, c
             return std::nullopt;
           }
           ms += speed.copy_start_ms.value;
+          if (transfer_bound_out) transfer_bound_out->noise_ms += std::max(0.0, speed.copy_start_ms.spread_ms);
         }
       }
       break;
@@ -203,6 +207,7 @@ std::optional<double> price_transfer_stage(const interfaces::WorkStage& stage, c
       return std::nullopt;
     }
     ms += speed.sync_ms.value;
+    if (transfer_bound_out) transfer_bound_out->noise_ms += std::max(0.0, speed.sync_ms.spread_ms);
   }
   if (!std::isfinite(ms) || ms < 0) {
     if (fail) *fail = "transfer stage price is non-finite (stage=" + stage.stage_id + ")";
@@ -415,6 +420,7 @@ struct ScheduleResult {
   bool ok = false;
   std::string fail;
   double ms = 0;
+  double noise_ms = 0;
 };
 
 struct Scheduler {
@@ -444,9 +450,21 @@ struct Scheduler {
   double* breach_bytes = nullptr;
 
   double t_gpu = 0, t_h2d = 0, t_d2h = 0, t_disk = 0, t_host = 0, t_cpu = 0, t_ram = 0;
+  double total_noise_ms = 0;
   size_t max_ram_intervals = 0;
   ScheduleScratch* s = nullptr;
   std::vector<StageTimeBound> stage_time_bounds;
+  // Optional affine-probe recording (zero-alloc into ScheduleScratch::affine_a/b).
+  std::vector<ScheduleScratch::StageSeg>* record_affine = nullptr;
+  uint64_t argmax_hash = 14695981039346656037ull;
+  bool all_started_ge_0 = true;
+  bool any_waited_buf = false;
+  bool any_ram_contention = false;
+
+  void hash_mix(uint64_t v) {
+    argmax_hash ^= v;
+    argmax_hash *= 1099511628211ull;
+  }
 
   double resource_now(interfaces::WorkStage::Device d) {
     using Device = interfaces::WorkStage::Device;
@@ -578,6 +596,7 @@ struct Scheduler {
     if (!(dur_nominal > 0)) {
       double t = t0;
       for (const auto& iv : ram_used) t = std::max(t, iv.end);
+      if (t > t0 + 1e-12) any_ram_contention = true;
       return t;
     }
     const double rho = ram_bytes / dur_nominal;
@@ -596,7 +615,14 @@ struct Scheduler {
           break;  // canonical sorted intervals: no later interval starts earlier
         }
       }
+      const double solo_cap = std::min(rho, ram_bandwidth);
       const double effective = std::min(rho, std::max(0.0, ram_bandwidth - used));
+      if (used > 1e-12 && effective < solo_cap - 1e-12 * std::max(1.0, solo_cap)) {
+        any_ram_contention = true;
+      }
+      if (record_affine != nullptr) {
+        hash_mix(effective < rho - 1e-12 * std::max(1.0, rho) ? 0x9e3779b97f4a7c15ull : 0x517cc1b727220a95ull);
+      }
       if (!(effective > 0)) {
         if (next_event < std::numeric_limits<double>::infinity()) {
           cur = next_event;
@@ -763,6 +789,7 @@ struct Scheduler {
         }
       }
       double end = start + sample->max_ms;
+      total_noise_ms += std::max(0.0, sample->max_ms - sample->min_ms);
       resource_advance(sample->device, end);
       for (int d = 0; d < 6; ++d) {
         if (footprint_extra[d] && static_cast<int>(sample->device) != d)
@@ -816,6 +843,9 @@ struct Scheduler {
       const int clo = it.ctx_lo, chi = it.ctx_hi == it.ctx_lo ? it.ctx_lo + 1 : it.ctx_hi;
       const double w = stage_work(st);
       double dur = 0;
+      double st_noise = 0;
+      double st_seg_lo = 0, st_seg_hi = 0;
+      int st_seg_tag = 0;
       if (!(w > 0) && (st.device == Device::gpu || st.device == Device::cpu)) {
         if (st.needs_sync) {
           if (!is_measured_fixed_cost(speed->sync_ms)) {
@@ -824,16 +854,20 @@ struct Scheduler {
             return false;
           }
           dur = speed->sync_ms.value;
+          st_noise = std::max(0.0, speed->sync_ms.spread_ms);
         }
       } else {
         // Route compute stage lookups through TimeSource::stage_ms when provided
         // (O(log N) scope-indexed, zero heap allocations when !collect_bounds).
         bool wb_found = false;
         double wb_ms = 0;
+        double wb_noise_ms = 0;
         double wb_min_ms = 0;
         double wb_linear_ms = 0;
         bool wb_is_bound = false;
         int wb_sample_count = 0;
+        double wb_seg_lo = 0, wb_seg_hi = 0;
+        int wb_seg_tag = 0;
         std::string wb_basis;
         if (st.device == Device::gpu || st.device == Device::cpu) {
           if (time_source != nullptr) {
@@ -842,10 +876,14 @@ struct Scheduler {
                                       measured_time_diffs, scope, candidate_id, it.ctx_lo);
             wb_found = sb.ok;
             wb_ms = sb.ms;
+            wb_noise_ms = sb.noise_ms;
             wb_min_ms = sb.min_ms;
             wb_linear_ms = sb.linear_interp_ms;
             wb_is_bound = sb.is_bound;
             wb_sample_count = sb.sample_count;
+            wb_seg_lo = sb.seg_w_lo;
+            wb_seg_hi = sb.seg_w_hi;
+            wb_seg_tag = sb.seg_tag;
             if (collect_bounds) wb_basis = sb.basis;
           } else {
             const WorkBoundResult wb =
@@ -853,10 +891,14 @@ struct Scheduler {
                                          chi, measured_time_diffs, *scope, *candidate_id, it.ctx_lo, collect_bounds);
             wb_found = wb.found;
             wb_ms = wb.ms;
+            wb_noise_ms = wb.noise_ms;
             wb_min_ms = wb.min_ms;
             wb_linear_ms = wb.linear_interp_ms;
             wb_is_bound = wb.is_bound;
             wb_sample_count = wb.sample_count;
+            wb_seg_lo = wb.seg_w_lo;
+            wb_seg_hi = wb.seg_w_hi;
+            wb_seg_tag = wb.seg_tag;
             if (collect_bounds) wb_basis = wb.bound_from_samples;
           }
         }
@@ -897,6 +939,10 @@ struct Scheduler {
             stage_time_bounds.push_back(std::move(sb));
           }
           dur = measured_or_bound_ms;
+          st_noise = wb_noise_ms;
+          st_seg_lo = wb_seg_lo;
+          st_seg_hi = wb_seg_hi;
+          st_seg_tag = wb_seg_tag;
         } else if (st.device == Device::gpu && st.stage_id == "kv_writeback" && st.kernel.empty() &&
                    !(st.flops > 0)) {
           // GPU KV writeback occurs inline inside the preceding mixer/attention write when no separate kernel is modeled.
@@ -908,7 +954,7 @@ struct Scheduler {
           TransferLookupResult tb;
           const std::optional<double> t = price_transfer_stage(
               st, *speed, *series_index, time_source, it.layer, phase, fail, collect_bounds,
-              collect_bounds ? &tb : &tb, measured_time_diffs, scope, candidate_id, it.ctx_lo, peaks);
+              &tb, measured_time_diffs, scope, candidate_id, it.ctx_lo, peaks);
           if (!t) return false;
           if (tb.has_series && tb.sample_count < 2) *est = true;
           if (collect_bounds) {
@@ -925,28 +971,58 @@ struct Scheduler {
             stage_time_bounds.push_back(std::move(sb));
           }
           dur = *t;
+          st_noise = tb.noise_ms;
+          st_seg_lo = tb.seg_w_lo;
+          st_seg_hi = tb.seg_w_hi;
+          st_seg_tag = tb.found ? (tb.is_bound ? 12 : 11) : 10;
         }
       }
       (void)proven;
+      total_noise_ms += st_noise;
       double start = resource_now(st.device);
-      if (size_t(n) < s->item_min_start.size()) {
-        start = std::max(start, s->item_min_start[size_t(n)]);
+      uint64_t win_src = 1u + uint64_t(static_cast<int>(st.device));
+      if (size_t(n) < s->item_min_start.size() && s->item_min_start[size_t(n)] > start) {
+        start = s->item_min_start[size_t(n)];
+        win_src = 100u;
       }
       const int pb = pred_offsets[size_t(n)];
       const int pe = pred_offsets[size_t(n) + 1];
-      for (int k = pb; k < pe; ++k) start = std::max(start, ends[size_t(pred_edges[size_t(k)])]);
-      if (st.waits_for_prev_layer_gpu && it.layer > 0)
-        start = std::max(start, layer_chunk_end(it.layer - 1, it.chunk));
+      for (int k = pb; k < pe; ++k) {
+        const int pred_idx = pred_edges[size_t(k)];
+        if (ends[size_t(pred_idx)] > start) {
+          start = ends[size_t(pred_idx)];
+          win_src = 1000u + uint64_t(pred_idx);
+        }
+      }
+      if (st.waits_for_prev_layer_gpu && it.layer > 0) {
+        const double pl_end = layer_chunk_end(it.layer - 1, it.chunk);
+        if (pl_end > start) {
+          start = pl_end;
+          win_src = 2000000u + uint64_t(it.layer);
+        }
+      }
       int held_slot = -1;
       if (st.waits_for_weight_buffer) {
+        if (st.bytes > 0.0 || st.needs_copy_start || !st.depends_on.empty()) any_waited_buf = true;
         const int bkey = buffer_key(it.chunk);
         size_t slot = 0;
         for (size_t i = 1; i < slot_free.size(); ++i) {
           if (slot_free[i] < slot_free[slot]) slot = i;
         }
-        start = std::max(start, slot_free[slot]);
+        if (slot_free[slot] > start) {
+          start = slot_free[slot];
+          win_src = 3000000u + uint64_t(slot);
+        }
         held_set(it.layer, bkey, int(slot));
         held_slot = int(slot);
+      }
+      if (record_affine != nullptr) {
+        if (start < -1e-9) all_started_ge_0 = false;
+        record_affine->push_back(ScheduleScratch::StageSeg{w, st_seg_lo, st_seg_hi, st_seg_tag});
+        hash_mix(win_src);
+        hash_mix(uint64_t(st_seg_tag + 17));
+        hash_mix(uint64_t(static_cast<int>(st.device) + 31));
+        for (unsigned char ch : st.kernel) hash_mix(uint64_t(ch) + 131u);
       }
       double end = start + dur;
       if (!ram_shared && stage_uses_ram(st.device)) {
@@ -1035,9 +1111,19 @@ struct Scheduler {
       }
     }
     double finish = 0;
-    for (double e : ends) finish = std::max(finish, e);
+    size_t finish_idx = 0;
+    for (size_t i = 0; i < ends.size(); ++i) {
+      if (ends[i] > finish) {
+        finish = ends[i];
+        finish_idx = i;
+      }
+    }
+    if (record_affine != nullptr) {
+      hash_mix(uint64_t(finish_idx + 1));
+    }
     res.ok = true;
     res.ms = finish;
+    res.noise_ms = total_noise_ms;
     return res;
   }
 };
@@ -1677,6 +1763,7 @@ PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const OffloadPlan&
   }
 
   std::optional<double> wall_ms;
+  double wall_noise_ms = 0.0;
   if (!speed.measured_block_ms.empty()) {
     auto pass_covers_all_items = [&](const MeasuredStageSample& s) {
       return whole_pass_sample_covers_items(s, [&](auto&& visit) {
@@ -1785,12 +1872,16 @@ PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const OffloadPlan&
           emit_pass_diff(s);
         }
         if (s.sample_count < 2) has_estimates = true;
-        wall_ms = wall_ms ? std::max(*wall_ms, s.max_ms) : s.max_ms;
+        if (!wall_ms || s.max_ms > *wall_ms) {
+          wall_ms = s.max_ms;
+          wall_noise_ms = std::max(0.0, s.max_ms - s.min_ms);
+        }
       }
     }
   }
   out.ok = true;
   out.ms = wall_ms ? *wall_ms : sched.ms;
+  out.noise_ms = wall_ms ? wall_noise_ms : sched.noise_ms;
   out.has_estimates = has_estimates;
   out.all_proven = all_proven;
   if (scratch != nullptr) {
@@ -1935,6 +2026,7 @@ bool streaming_schedule_step(StreamingSchedule& state, ScheduleScratch& scratch,
     state.t_ram = sch.t_ram;
     state.max_ram_intervals = std::max(state.max_ram_intervals, sch.max_ram_intervals);
     scratch.last_max_ram_intervals = std::max(scratch.last_max_ram_intervals, state.max_ram_intervals);
+    state.noise_ms += sch.total_noise_ms;
     if (collect_bounds) {
       for (auto& b : sch.stage_time_bounds) state.stage_time_bounds.push_back(std::move(b));
     }
@@ -2246,6 +2338,226 @@ bool has_matching_measured_block(const SpeedTable& speed, const OffloadPlan& pla
   return false;
 }
 
+IsolatedPassProbe streaming_schedule_probe_isolated_pass(
+    const StreamingSchedule& state, ScheduleScratch& scratch, const ChunkView& chunk, bool is_first_chunk,
+    bool is_last_chunk, const OffloadPlan& placement, const std::optional<int>& buffer_count,
+    const SpeedTable& speed, const std::vector<LogicalMeasurementSeries>& series_index, WorkPhase phase,
+    const std::string& candidate_id, const std::string& scope, const TimeSource* time_source,
+    const std::string* precomputed_pkey, std::vector<ScheduleScratch::StageSeg>* affine_out,
+    bool append_affine) {
+  IsolatedPassProbe out;
+  if (!chunk.layers || int(chunk.layers->size()) != state.n_layers) {
+    out.fail_reason = "streaming schedule: pass layer count mismatch";
+    return out;
+  }
+  if (state.vertical && (is_first_chunk || is_last_chunk)) {
+    out.ok = true;
+    out.self_contained = false;
+    return out;
+  }
+
+  std::string local_pkey;
+  const std::string* pkey_ptr = precomputed_pkey;
+  if (!pkey_ptr) {
+    local_pkey = make_placement_id(placement);
+    pkey_ptr = &local_pkey;
+  }
+
+  // Save prev_pass_kv_end by temporarily swapping with probe_kv_end filled with -1e9.
+  scratch.probe_kv_end.assign(size_t(state.n_layers), -1e9);
+  scratch.prev_pass_kv_end.swap(scratch.probe_kv_end);
+
+  std::string why;
+  if (!build_streaming_step_graph(chunk, state.vertical, /*uploads_only=*/false, is_first_chunk, &why, scratch)) {
+    scratch.prev_pass_kv_end.swap(scratch.probe_kv_end);
+    out.fail_reason = std::move(why);
+    return out;
+  }
+  // Check whether any active stage in THIS pass actually touches the weight-buffer pool
+  // with nonzero bytes/transfers (0-byte weight_upload with no copy_start has dur=0 and
+  // is completely time-translation invariant once max(slot_free) <= state.t_gpu).
+  for (const auto& it : scratch.items) {
+    const bool real_buf_wait =
+        it.stage->waits_for_weight_buffer &&
+        (it.stage->bytes > 0.0 || it.stage->needs_copy_start || !it.stage->depends_on.empty());
+    if (real_buf_wait) {
+      scratch.prev_pass_kv_end.swap(scratch.probe_kv_end);
+      out.ok = true;
+      out.self_contained = false;
+      return out;
+    }
+  }
+  // If any stage is still blocked by an unfinished vertical upload_stage_end (> state.t_gpu),
+  // this pass is not yet time-translation invariant. Otherwise clear item_min_start to -1e9
+  // so any unblocked non-GPU root stage genuinely sees resource_now(dev) = -1e9 and fails
+  // all_started_ge_0 cleanly.
+  for (double& ms : scratch.item_min_start) {
+    if (ms > state.t_gpu + 1e-12) {
+      scratch.prev_pass_kv_end.swap(scratch.probe_kv_end);
+      out.ok = true;
+      out.self_contained = false;
+      return out;
+    }
+    ms = -1e9;
+  }
+
+  // Save slot_free and ram_used; run isolated probe with slot_free = {0.0, ...}
+  // and empty ram_used so isolated pass timing is completely decoupled from
+  // live streaming state.
+  scratch.saved_slot_free.assign(scratch.slot_free.begin(), scratch.slot_free.end());
+  scratch.slot_free.assign(scratch.saved_slot_free.size(), 0.0);
+  scratch.probe_ram_used.clear();
+  scratch.ram_used.swap(scratch.probe_ram_used);
+
+  scratch.node_block.assign(scratch.items.size(), -1);
+  scratch.blocks.clear();
+  if (affine_out && !append_affine) affine_out->clear();
+
+  Scheduler sch;
+  sch.speed = &speed;
+  sch.series_index = &series_index;
+  sch.time_source = time_source;
+  sch.candidate_id = &candidate_id;
+  sch.scope = &scope;
+  sch.pkey = pkey_ptr;
+  sch.phase = phase;
+  sch.cpu_threads = state.cpu_threads;
+  sch.collect_bounds = false;
+  sch.vertical = state.vertical;
+  sch.last_chunk = is_last_chunk ? chunk.chunk : (chunk.chunk + 1);
+  sch.ram_shared = state.ram_shared;
+  sch.ram_bandwidth = state.ram_bandwidth;
+  sch.total_rows = state.total_rows;
+  sch.phase_ctx = state.phase_ctx;
+  // Isolate from all non-GPU prior clocks: t_gpu = 0, everything else = -1e9.
+  sch.t_gpu = 0.0;
+  sch.t_cpu = -1e9;
+  sch.t_h2d = -1e9;
+  sch.t_d2h = -1e9;
+  sch.t_disk = -1e9;
+  sch.t_host = -1e9;
+  sch.t_ram = -1e9;
+  sch.s = &scratch;
+  sch.record_affine = affine_out;
+
+  bool has_est = false;
+  bool all_prov = true;
+  ScheduleResult res = sch.schedule(&has_est, &all_prov, /*clear_held=*/!state.vertical);
+
+  // Restore real prev_pass_kv_end, slot_free, and ram_used; keep isolated probe results.
+  if (!state.vertical) scratch.held.clear();
+  scratch.ram_used.swap(scratch.probe_ram_used);
+  scratch.probe_slot_free.assign(scratch.slot_free.begin(), scratch.slot_free.end());
+  scratch.slot_free.assign(scratch.saved_slot_free.begin(), scratch.saved_slot_free.end());
+  scratch.prev_pass_kv_end.swap(scratch.probe_kv_end);
+  if (!res.ok) {
+    out.fail_reason = std::move(res.fail);
+    return out;
+  }
+
+  scratch.probe_kv_end.assign(size_t(state.n_layers), -1.0);
+  double max_kv_end = -1e9;
+  for (size_t i = 0; i < scratch.items.size(); ++i) {
+    const Item& it = scratch.items[i];
+    if (it.stage->writes_kv_for_next_pass && it.layer >= 0 && size_t(it.layer) < scratch.probe_kv_end.size()) {
+      scratch.probe_kv_end[size_t(it.layer)] = std::max(scratch.probe_kv_end[size_t(it.layer)], scratch.ends[i]);
+      max_kv_end = std::max(max_kv_end, scratch.ends[i]);
+    }
+  }
+  double max_slot_end = -1e9;
+  for (double sf : scratch.probe_slot_free) max_slot_end = std::max(max_slot_end, sf);
+  double max_ram_used_end = -1e9;
+  for (const auto& iv : scratch.probe_ram_used) max_ram_used_end = std::max(max_ram_used_end, iv.end);
+  const double max_other = std::max(
+      {sch.t_cpu, sch.t_h2d, sch.t_d2h, sch.t_disk, sch.t_host, sch.t_ram, max_kv_end, max_slot_end, max_ram_used_end});
+  const bool self_ok = sch.all_started_ge_0 && !sch.any_waited_buf && !sch.any_ram_contention &&
+                       std::fabs(res.ms - sch.t_gpu) <= 1e-12 * std::max(1.0, res.ms) &&
+                       max_other <= sch.t_gpu + 1e-12 * std::max(1.0, sch.t_gpu);
+  out.ok = true;
+  out.self_contained = self_ok;
+  out.has_estimates = has_est;
+  out.all_proven = all_prov;
+  out.ms = res.ms;
+  out.noise_ms = res.noise_ms;
+  out.argmax_hash = sch.argmax_hash;
+  out.end_cpu = sch.t_cpu;
+  out.end_h2d = sch.t_h2d;
+  out.end_d2h = sch.t_d2h;
+  out.end_disk = sch.t_disk;
+  out.end_host = sch.t_host;
+  out.end_ram = sch.t_ram;
+  (void)buffer_count;
+  return out;
+}
+
+void streaming_schedule_advance_affine_run(StreamingSchedule& state, ScheduleScratch& scratch, double delta_ms,
+                                           double delta_noise_ms, const IsolatedPassProbe& last_probe) {
+  const double t_end = state.t_gpu + delta_ms;
+  const double last_base = t_end - last_probe.ms;
+  state.t_gpu = t_end;
+  if (last_probe.end_cpu > -1e8) state.t_cpu = std::max(state.t_cpu, last_base + last_probe.end_cpu);
+  if (last_probe.end_h2d > -1e8) state.t_h2d = std::max(state.t_h2d, last_base + last_probe.end_h2d);
+  if (last_probe.end_d2h > -1e8) state.t_d2h = std::max(state.t_d2h, last_base + last_probe.end_d2h);
+  if (last_probe.end_disk > -1e8) state.t_disk = std::max(state.t_disk, last_base + last_probe.end_disk);
+  if (last_probe.end_host > -1e8) state.t_host = std::max(state.t_host, last_base + last_probe.end_host);
+  if (last_probe.end_ram > -1e8) state.t_ram = std::max(state.t_ram, last_base + last_probe.end_ram);
+  state.makespan = std::max(state.makespan, t_end);
+  state.noise_ms += delta_noise_ms;
+  if (last_probe.has_estimates) state.has_estimates = true;
+  if (!last_probe.all_proven) state.all_proven = false;
+  if (scratch.prev_pass_kv_end.size() < size_t(state.n_layers)) {
+    scratch.prev_pass_kv_end.assign(size_t(state.n_layers), -1.0);
+  }
+  for (size_t l = 0; l < size_t(state.n_layers) && l < scratch.probe_kv_end.size(); ++l) {
+    if (scratch.probe_kv_end[l] >= 0.0) {
+      scratch.prev_pass_kv_end[l] = last_base + scratch.probe_kv_end[l];
+    } else {
+      scratch.prev_pass_kv_end[l] = -1.0;
+    }
+  }
+  for (size_t si = 0; si < scratch.slot_free.size() && si < scratch.probe_slot_free.size(); ++si) {
+    if (scratch.probe_slot_free[si] > 0.0) {
+      scratch.slot_free[si] = std::max(scratch.slot_free[si], last_base + scratch.probe_slot_free[si]);
+    }
+  }
+  if (!state.ram_shared && !scratch.probe_ram_used.empty()) {
+    // Prune older ram_used intervals (all <= old_t_gpu <= last_base) into the
+    // watermark-guarded pruned gap if needed so ram_used stays strictly within
+    // its pre-reserved capacity (zero heap allocations during lookups).
+    if (scratch.ram_used.size() + scratch.probe_ram_used.size() > scratch.ram_used.capacity()) {
+      double dropped_lo = std::numeric_limits<double>::infinity();
+      double dropped_hi = 0.0;
+      for (const auto& iv : scratch.ram_used) {
+        dropped_lo = std::min(dropped_lo, iv.start);
+        dropped_hi = std::max(dropped_hi, iv.end);
+      }
+      if (dropped_hi > dropped_lo) {
+        if (!state.has_pruned_gap) {
+          state.has_pruned_gap = true;
+          state.pruned_gap_lo = dropped_lo;
+          state.pruned_gap_hi = dropped_hi;
+        } else {
+          state.pruned_gap_lo = std::min(state.pruned_gap_lo, dropped_lo);
+          state.pruned_gap_hi = std::max(state.pruned_gap_hi, dropped_hi);
+        }
+      }
+      scratch.ram_used.clear();
+    }
+    for (const auto& iv : scratch.probe_ram_used) {
+      const double s0 = last_base + iv.start;
+      const double s1 = last_base + iv.end;
+      if (!scratch.ram_used.empty() &&
+          std::fabs(scratch.ram_used.back().end - s0) <= 1e-9 &&
+          std::fabs(scratch.ram_used.back().rate - iv.rate) <= 1e-9 * std::max(1.0, iv.rate)) {
+        scratch.ram_used.back().end = s1;
+      } else {
+        scratch.ram_used.push_back({s0, s1, iv.rate});
+      }
+    }
+    scratch.last_max_ram_intervals = std::max(scratch.last_max_ram_intervals, scratch.ram_used.size());
+  }
+}
+
 PhasePrice streaming_schedule_finish(StreamingSchedule& state) {
   PhasePrice out;
   if (state.failed) {
@@ -2254,6 +2566,7 @@ PhasePrice streaming_schedule_finish(StreamingSchedule& state) {
   }
   out.ok = true;
   out.ms = state.makespan;
+  out.noise_ms = state.noise_ms;
   out.has_estimates = state.has_estimates;
   out.all_proven = state.all_proven;
   out.stage_time_bounds = std::move(state.stage_time_bounds);

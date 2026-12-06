@@ -1,14 +1,13 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Plan table (2D offload): build once over the single-request domain in the
 // background, look up per unit with zero allocation and bounded steps.
-// Section 5 of docs/design/offload-plan.md:
-// - single: K-survivor cell closure over initial grid edges (union of
-//   split_passes branch points, model layer_work KernelScope branch points
-//   including shifted later-pass scopes, and measured breakpoints) + larger-
-//   span bisection down to 1x1. `K = max(1, floor(budget / t_price))` with
-//   `budget = 1%` of the shortest unit's priced time (1 row, ctx 0 under R0).
-//   One single-request table per distinct per-layer KV split among the open
-//   sessions.
+// Section 5 of docs/design/offload-plan.md (Design Revision 4):
+// - single: starts from ONE cell covering the whole domain (no global edges).
+//   Each candidate keeps its own monotone pieces (from split_passes, layer_work,
+//   and measured breakpoints of the series it reads). Piece-by-piece priceability,
+//   noise-width survivor pruning (best_high - low_c <= noise(best_high)), and
+//   per-cell K(cell) = max(1, floor(0.01 * min_possible_price(cell) / t_price(cell)))
+//   read from the startup t_price rows ladder; larger-span bisection down to 1x1.
 // - fused_decode: NO table and NO (R, A) key. Priced exactly at lookup from
 //   the launch's real geometry (std::span<const RequestShape>, zero-alloc into
 //   PickScratch): stay candidates keeping R0 with width == launch rows (at most
@@ -84,6 +83,7 @@ struct PickScratch {
     double move_out_ms = 0;
     double pass_ms = 0;
     double move_back_ms = 0;
+    double noise_ms = 0;
     bool ok = false;
     bool operator==(const EvaluatedSurvivor&) const = default;
   };
@@ -99,6 +99,7 @@ struct PickScratch {
   double picked_move_out_ms = 0;
   double picked_pass_ms = 0;
   double picked_move_back_ms = 0;
+  double picked_noise_ms = 0;
 
   void reserve(size_t max_survivors, size_t max_passes = 16, size_t n_layers = 1, size_t max_experts = 0,
                size_t max_stages_per_layer = 16, size_t max_slots = 1, size_t max_work_passes = 1,
@@ -117,6 +118,13 @@ struct PickScratch {
   }
 };
 
+// One measured point on the startup t_price rows ladder (Section 5).
+struct TPricePoint {
+  int rows = 1;
+  double ms = 0.0;
+  bool operator==(const TPricePoint&) const = default;
+};
+
 // The build domain:
 // - single: (context_length c, rows r) with 1 <= r <= rows_max and c + r <= ctx_max
 // - fused_decode: no table; 1 <= R <= min(rows_max, FLYX_MAX_ROWS) and each
@@ -125,8 +133,15 @@ struct PlanDomain {
   BatchKind kind = BatchKind::single;
   int rows_max = 1;            // single: largest unit accepted; fused: capped by FLYX_MAX_ROWS
   int ctx_max = 0;             // context_limit: c + r <= ctx_max
-  double t_price_ms = 0;       // measured time to price one candidate at one key; <= 0 gives K = 1
+  double t_price_ms = 0;       // fallback scalar t_price when t_price_ladder is empty; <= 0 gives K = 1
   bool collect_trace = false;  // off by default; when true, collects series/bases/dropped dumps
+  std::vector<TPricePoint> t_price_ladder;  // startup measured t_price(rows) monotone series
+  double fused_t_price_ms = 0;              // startup measured t_price for fused_decode at FLYX_MAX_ROWS
+
+  // Reads t_price(rows) as a monotone two-rule series from t_price_ladder (or
+  // falls back to scalar t_price_ms when the ladder is empty).
+  double t_price_at(int rows) const;
+
   bool operator==(const PlanDomain&) const = default;
 };
 
@@ -154,15 +169,17 @@ struct CellSurvivor {
   double move_out_lo_ms = 0;
   double pass_lo_ms = 0;
   double move_back_lo_ms = 0;
+  double noise_lo_ms = 0;
   double price_hi = 0;
   double move_out_hi_ms = 0;
   double pass_hi_ms = 0;
   double move_back_hi_ms = 0;
+  double noise_hi_ms = 0;
   bool operator==(const CellSurvivor&) const = default;
 };
 
-// One candidate dropped from a cell (price_lo > best_hi, or deduped/unpriceable),
-// populated when PlanDomain::collect_trace is true.
+// One candidate dropped from a cell (price_lo > best_hi, within noise width,
+// or deduped/unpriceable), populated when PlanDomain::collect_trace is true.
 struct CellDropped {
   OffloadPlan plan;
   double price_lo = 0;
@@ -172,20 +189,25 @@ struct CellDropped {
 };
 
 // One final cell (single-request table only): inclusive bounds on rows
-// (axis 0) and context_length (axis 1), surviving candidates (<= K on
-// multi-point cells, 1 on 1x1), summary fields from survivors[0], and
-// runner-up bounds.
+// (axis 0) and context_length (axis 1), surviving candidates (<= K(cell) on
+// multi-point cells, 1 on 1x1), summary fields from survivors[0], per-cell
+// K(cell) budget telemetry, and runner-up bounds.
 struct PlanCell {
   int rows_lo = 0, rows_hi = 0;         // inclusive
   int64_t ctx_lo = 0, ctx_hi = 0;       // inclusive (context_length)
   bool unreachable = false;             // rows_lo + ctx_lo > ctx_max (never hit in domain)
   double best_hi = 0;
+  double best_hi_noise_ms = 0;          // noise width of best_hi used for Section 5 step 4 pruning
+  int k_budget = 1;                     // per-cell K(cell) = max(1, floor(budget_ms / t_price_ms))
+  double budget_ms = 0;                 // 0.01 * min_possible_price(cell)
+  double t_price_ms = 0;                // t_price(rows_hi) read from the startup ladder
   std::vector<CellSurvivor> survivors;  // sorted by (price_lo, candidate_index)
   OffloadPlan plan;                     // survivors[0].plan when non-empty
   double price = 0;                     // survivors[0].price_hi
   double move_out_ms = 0;
   double pass_ms = 0;
   double move_back_ms = 0;
+  double noise_ms = 0;                  // survivors[0].noise_hi_ms
   double runner_up_hi = -1.0;
   double runner_up_lo = -1.0;
   std::vector<CellDropped> dropped;     // populated only when collect_trace is true
@@ -277,6 +299,8 @@ struct PlanTable {
   double budget_ms = 0;
   size_t max_cell_survivors = 0;
   size_t leaf_count = 0;
+  std::vector<std::pair<int, size_t>> k_histogram;  // sorted (K(cell), count) across reachable leaves
+  size_t k_1_slow_pricer_cells = 0;                 // cells forced to K=1 because t_price(hi) > 1% unit time
   // Sizing hints computed at build time strictly from reachable multi-survivor
   // cells (or 1 pass for fused_decode) for bounded zero-alloc PickScratch::reserve.
   size_t scratch_max_passes = 1;

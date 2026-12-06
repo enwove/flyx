@@ -21,6 +21,8 @@ UnitPriceBreakdown price_detailed(const BakedState& baked, const OffloadPlan& pl
   }
   double move_out_ms = 0;
   double move_back_ms = 0;
+  double move_out_noise_ms = 0;
+  double move_back_noise_ms = 0;
   bool moves_proven = true;
   if (precomputed_move != nullptr) {
     if (!precomputed_move->ok) {
@@ -29,6 +31,8 @@ UnitPriceBreakdown price_detailed(const BakedState& baked, const OffloadPlan& pl
     }
     move_out_ms = precomputed_move->move_out_ms;
     move_back_ms = precomputed_move->move_back_ms;
+    move_out_noise_ms = precomputed_move->move_out_noise_ms;
+    move_back_noise_ms = precomputed_move->move_back_noise_ms;
     moves_proven = precomputed_move->proven;
   } else {
     const PricedTime out_move = moves.ms(baked, plan, quote);
@@ -43,6 +47,8 @@ UnitPriceBreakdown price_detailed(const BakedState& baked, const OffloadPlan& pl
     }
     move_out_ms = out_move.ms;
     move_back_ms = back.ms;
+    move_out_noise_ms = out_move.noise_ms;
+    move_back_noise_ms = back.noise_ms;
     moves_proven = out_move.proven && back.proven;
   }
 
@@ -66,8 +72,12 @@ UnitPriceBreakdown price_detailed(const BakedState& baked, const OffloadPlan& pl
   out.move_out_ms = move_out_ms;
   out.pass_ms = passes_time.ms;
   out.move_back_ms = move_back_ms;
+  out.move_out_noise_ms = move_out_noise_ms;
+  out.pass_noise_ms = passes_time.noise_ms;
+  out.move_back_noise_ms = move_back_noise_ms;
   out.total.ok = true;
   out.total.ms = move_out_ms + passes_time.ms + move_back_ms;
+  out.total.noise_ms = move_out_noise_ms + passes_time.noise_ms + move_back_noise_ms;
   out.total.proven = moves_proven && passes_time.proven;
   return out;
 }

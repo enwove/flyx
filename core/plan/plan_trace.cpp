@@ -59,6 +59,20 @@ std::string format_table_built_trace(const PlanTable& table, double build_ms) {
        ",\"ctx_max\":" + std::to_string(table.domain.ctx_max) + "}";
   j += ",\"k_survivors\":" + std::to_string(table.k_survivors);
   j += ",\"t_price_ms\":" + num(table.domain.t_price_ms);
+  j += ",\"fused_t_price_ms\":" + num(table.domain.fused_t_price_ms);
+  j += ",\"t_price_ladder\":[";
+  for (size_t i = 0; i < table.domain.t_price_ladder.size(); ++i) {
+    if (i) j += ",";
+    j += "{\"rows\":" + std::to_string(table.domain.t_price_ladder[i].rows) +
+         ",\"ms\":" + num(table.domain.t_price_ladder[i].ms) + "}";
+  }
+  j += "],\"k_histogram\":[";
+  for (size_t i = 0; i < table.k_histogram.size(); ++i) {
+    if (i) j += ",";
+    j += "{\"k\":" + std::to_string(table.k_histogram[i].first) +
+         ",\"cells\":" + std::to_string(table.k_histogram[i].second) + "}";
+  }
+  j += "],\"k_1_slow_pricer_cells\":" + std::to_string(table.k_1_slow_pricer_cells);
   j += ",\"shortest_unit_ms\":" + num(table.shortest_unit_ms);
   j += ",\"budget_ms\":" + num(table.budget_ms);
   // Baked state.
@@ -113,7 +127,9 @@ std::string format_table_built_trace(const PlanTable& table, double build_ms) {
     const PlanCell& c = n.cell;
     j += "{\"rows\":[" + std::to_string(c.rows_lo) + "," + std::to_string(c.rows_hi) + "],\"ctx\":[" +
          std::to_string(c.ctx_lo) + "," + std::to_string(c.ctx_hi) + "],\"best_hi\":" + num(c.best_hi) +
-         ",\"plan\":" + plan_json(c.plan) + ",\"price\":" + num(c.price) +
+         ",\"best_hi_noise_ms\":" + num(c.best_hi_noise_ms) + ",\"k_budget\":" + std::to_string(c.k_budget) +
+         ",\"budget_ms\":" + num(c.budget_ms) + ",\"t_price_ms\":" + num(c.t_price_ms) +
+         ",\"plan\":" + plan_json(c.plan) + ",\"price\":" + num(c.price) + ",\"noise_ms\":" + num(c.noise_ms) +
          ",\"price_parts\":{\"move_out\":" + num(c.move_out_ms) + ",\"passes\":" + num(c.pass_ms) +
          ",\"move_back\":" + num(c.move_back_ms) + "},\"runner_up_hi\":" + num(c.runner_up_hi) +
          ",\"runner_up_lo\":" + num(c.runner_up_lo) + ",\"survivors\":[";
@@ -121,7 +137,8 @@ std::string format_table_built_trace(const PlanTable& table, double build_ms) {
       if (i) j += ",";
       const auto& s = c.survivors[i];
       j += "{\"plan\":" + plan_json(s.plan) + ",\"price_lo\":" + num(s.price_lo) +
-           ",\"price_hi\":" + num(s.price_hi) + "}";
+           ",\"noise_lo_ms\":" + num(s.noise_lo_ms) + ",\"price_hi\":" + num(s.price_hi) +
+           ",\"noise_hi_ms\":" + num(s.noise_hi_ms) + "}";
     }
     j += "],\"dropped\":[";
     for (size_t i = 0; i < c.dropped.size(); ++i) {

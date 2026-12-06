@@ -42,6 +42,10 @@ struct TableTelemetryTraceRecord {
   size_t cell_count = 0;
   int max_survivors_k = 0;
   std::vector<size_t> survivor_histogram;
+  std::vector<std::pair<int, size_t>> k_histogram;
+  size_t k_1_slow_pricer_cells = 0;
+  std::vector<plan::TPricePoint> t_price_ladder;
+  double fused_t_price_ms = 0.0;
   double t_price_ms = 0.0;
   double build_ms = 0.0;
   double lookup_p50_ns = 0.0;
@@ -85,6 +89,7 @@ struct UnitTraceRecord {
   double priced_pass_ms = 0.0;
   double priced_move_back_ms = 0.0;
   double priced_total_ms = 0.0;
+  double priced_noise_ms = 0.0;
   std::vector<double> priced_pass_ms_list;
 
   double actual_move_out_ms = 0.0;

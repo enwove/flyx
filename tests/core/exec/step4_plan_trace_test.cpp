@@ -149,6 +149,7 @@ void test_enabled_trace_end_to_end_fake_data() {
     u.priced_pass_ms = 8.5;
     u.priced_move_back_ms = 2.0;
     u.priced_total_ms = 12.5;
+    u.priced_noise_ms = 0.35;
     u.priced_pass_ms_list = {8.5};
     u.actual_move_out_ms = 1.95;
     u.actual_pass_ms = 8.10;
@@ -222,6 +223,7 @@ void test_enabled_trace_end_to_end_fake_data() {
   assert_contains(lines[6], "\"residency_calls\":[", "line 6 carries residency_calls");
   assert_contains(lines[6], "\"router\":[", "line 6 carries router counts vs bound");
   assert_contains(lines[6], "\"lookup_ns\":92", "line 6 carries lookup_ns");
+  assert_contains(lines[6], "\"noise_ms\":0.35", "line 6 carries noise_ms");
   assert_contains(lines[7], "\"no_plan_reason\":\"rows_out_of_range\"", "line 7 records explicit NoPlanReason");
   assert_contains(lines[8], "\"type\":\"refusal\"", "line 8 records refusal");
 

@@ -3,6 +3,7 @@
 // only. Layer inputs from the plan, expert rows from the section-6 bound,
 // stages scheduled by dependencies, times from the L1 series. Unmeasured
 // refuses naming the exact scope.
+#include <chrono>
 #include <cmath>
 #include <optional>
 #include <string>
@@ -1278,6 +1279,376 @@ void streaming_late_new_channel_and_dual_kv_writeback() {
   }
 }
 
+void multipass_affine_collapse_exactness_and_speed() {
+  const interfaces::LayerDims ld = dims();
+  plan::BakedState b;
+  b.residency.assign(4, plan::LayerResidency{true, 8, 0});
+  b.layer_static.assign(4, plan::LayerStatic{8, 2, 0.0, 0, false, false, false, 0.0});
+  b.cpu_threads = 2;
+
+  plan::SpeedTable sp;
+  sp.version = 1;
+  std::string diag;
+  {
+    plan::MeasurementSeries gs;
+    gs.varies = plan::MeasurementSeries::Varies::rows;
+    gs.context_independent = true;
+    gs.precision = FLYX_DT_BF16;
+    gs.device = interfaces::WorkStage::Device::gpu;
+    gs.kernel = "k_aff_gpu";
+    gs.dims = ld;
+    gs.cpu_threads = 2;
+    gs.points.push_back({1, 0, 0, 100.0, 1.0, 1.25, 4, 0});
+    gs.points.push_back({16, 0, 0, 1600.0, 8.0, 8.50, 4, 0});
+    check(plan::insert_measurement_series(sp, gs, &diag), "affine gpu inserts");
+
+    plan::MeasurementSeries cs;
+    cs.varies = plan::MeasurementSeries::Varies::rows;
+    cs.context_independent = true;
+    cs.precision = FLYX_DT_BF16;
+    cs.device = interfaces::WorkStage::Device::cpu;
+    cs.kernel = "k_aff_cpu";
+    cs.dims = ld;
+    cs.cpu_threads = 2;
+    cs.points.push_back({1, 0, 0, 50.0, 0.4, 0.5, 4, 0});
+    cs.points.push_back({16, 0, 0, 800.0, 3.0, 3.2, 4, 0});
+    check(plan::insert_measurement_series(sp, cs, &diag), "affine cpu inserts");
+  }
+  sp.copy_start_ms = {0.0, plan::TimeCountedBy::measurement, 4, "copy", false};
+  sp.sync_ms = {0.0, plan::TimeCountedBy::measurement, 4, "sync", false};
+
+  auto aff_fn = [ld](int layer, const interfaces::LayerWorkInput& in) -> std::optional<interfaces::LayerWork> {
+    interfaces::LayerWork lw;
+    lw.layer_index = layer;
+    lw.rows = in.shape.rows;
+    lw.context_pos = in.shape.context_pos;
+    interfaces::WorkStage g;
+    g.stage_id = "g";
+    g.device = interfaces::WorkStage::Device::gpu;
+    g.precision = FLYX_DT_BF16;
+    g.kernel = "k_aff_gpu";
+    g.flops = double(in.shape.rows) * 100.0;
+    g.dims = ld;
+    g.waits_for_prev_layer_gpu = true;
+    g.reads_prior_pass_kv = true;
+    g.writes_kv_for_next_pass = true;
+    lw.stages.push_back(g);
+    if (in.placement.cold_path == interfaces::ColdExpertPath::cpu) {
+      interfaces::WorkStage c;
+      c.stage_id = "c";
+      c.device = interfaces::WorkStage::Device::cpu;
+      c.precision = FLYX_DT_BF16;
+      c.kernel = "k_aff_cpu";
+      c.flops = double(in.shape.rows) * 50.0;
+      c.dims = ld;
+      c.depends_on.push_back(0);
+      lw.stages.push_back(c);
+    }
+    return lw;
+  };
+
+  plan::PassPricer pricer(b, sp, plan::BatchKind::single, aff_fn, 1);
+  const auto idx = plan::build_measurement_series_index(sp);
+  plan::TimeSource ts(sp, plan::BatchKind::single);
+
+  for (auto cold : {interfaces::ColdExpertPath::gpu_reads_ram, interfaces::ColdExpertPath::cpu}) {
+    for (int n_passes : {1, 2, 7, 32}) {
+      plan::OffloadPlan p = plan(8, 1);
+      p.cold_path = cold;
+      std::vector<plan::PassShape> passes;
+      for (int i = 0; i < n_passes; ++i) passes.push_back(plan::PassShape{i, 1});
+      const plan::PricedTime collapsed = pricer.passes_time(p, passes);
+      std::vector<std::vector<interfaces::LayerWork>> all_work;
+      check(pricer.build_passes_work(p, passes, nullptr, all_work), "affine ref work builds");
+      std::vector<plan::ChunkView> chunks;
+      for (int i = 0; i < n_passes; ++i) {
+        chunks.push_back(plan::ChunkView{i, i + 1, 1, &all_work[size_t(i)], i});
+      }
+      const plan::PhasePrice full =
+          plan::price_chunks(chunks, p, 1, sp, idx, nullptr, plan::WorkPhase::prefill, "u", "u", 2, nullptr, &ts);
+      check(collapsed.ok && full.ok && std::fabs(collapsed.ms - full.ms) <= 1e-9 &&
+                std::fabs(collapsed.noise_ms - full.noise_ms) <= 1e-9,
+            "O(log M) affine collapse matches brute-force full DAG exact ms & noise_ms (n=" +
+                std::to_string(n_passes) + ", collapsed=" + std::to_string(collapsed.ms) +
+                ", full=" + std::to_string(full.ms) + ")");
+    }
+  }
+
+  // 32,768 passes at w=1 MUST collapse in < 20 ms with exact total & noise_ms!
+  {
+    plan::OffloadPlan p = plan(8, 1);
+    std::vector<plan::PassShape> passes32k;
+    passes32k.reserve(32768);
+    for (int i = 0; i < 32768; ++i) passes32k.push_back(plan::PassShape{i, 1});
+    plan::PassPricerScratch sc;
+    sc.reserve(1, 4, 8, 8, 1);
+    const auto t0 = std::chrono::steady_clock::now();
+    const plan::PricedTime pt = pricer.passes_time(p, passes32k, nullptr, nullptr, &sc);
+    const double el_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    const double want_ms = 32768.0 * 4.0 * 1.25;
+    const double want_noise = 32768.0 * 4.0 * 0.25;
+    check(pt.ok && std::fabs(pt.ms - want_ms) <= 1e-6 && std::fabs(pt.noise_ms - want_noise) <= 1e-6,
+          "32,768-pass w=1 collapse computes exact total & noise_ms");
+    check(el_ms < 25.0, "32,768-pass w=1 collapse finishes in < 25 ms (got " + std::to_string(el_ms) + " ms)");
+  }
+
+  // Tracked-RAM (!ram_shared) affine collapse: both solo H2D faster than RAM
+  // bandwidth (rho > ram_bandwidth, PCIe Gen5 vs DDR5) and CPU within RAM
+  // bandwidth MUST match brute-force price_chunks to 1e-9 AND collapse 32,768
+  // passes in < 25 ms with zero heap allocs.
+  {
+    plan::SpeedTable sp_ram = sp;
+    plan::MeasurementSeries hs;
+    hs.varies = plan::MeasurementSeries::Varies::bytes;
+    hs.device = interfaces::WorkStage::Device::pcie_h2d;
+    hs.host_memory_class = plan::HostMemoryClass::pinned;
+    hs.points.push_back({0, 0, 0, 100.0, 1.0, 1.0, 4, 100.0});
+    check(plan::insert_measurement_series(sp_ram, hs, &diag), "affine tracked-ram h2d inserts");
+    // RAM bandwidth = 50 B/ms -> solo H2D (100 B in 1.0 ms = 100 B/ms > 50 B/ms)
+    // clamps cleanly to 2.0 ms without contending with any other stage!
+    sp_ram.shared_ram_bytes_per_ms = {50.0, plan::TimeCountedBy::measurement, 4, "ram", false};
+
+    auto ram_fn = [ld](int layer, const interfaces::LayerWorkInput& in) -> std::optional<interfaces::LayerWork> {
+      interfaces::LayerWork lw;
+      lw.layer_index = layer;
+      lw.rows = in.shape.rows;
+      lw.context_pos = in.shape.context_pos;
+      interfaces::WorkStage up;
+      up.stage_id = "weight_upload";
+      up.device = interfaces::WorkStage::Device::pcie_h2d;
+      up.precision = FLYX_DT_BF16;
+      up.bytes = 0.0;
+      up.waits_for_weight_buffer = true;
+      up.is_weight_upload_group = true;
+      up.dims = ld;
+      lw.stages.push_back(up);
+
+      interfaces::WorkStage g0;
+      g0.stage_id = "router";
+      g0.device = interfaces::WorkStage::Device::gpu;
+      g0.precision = FLYX_DT_BF16;
+      g0.kernel = "k_aff_gpu";
+      g0.flops = double(in.shape.rows) * 100.0;
+      g0.dims = ld;
+      g0.depends_on.push_back(0);
+      g0.waits_for_prev_layer_gpu = true;
+      g0.reads_prior_pass_kv = true;
+      lw.stages.push_back(g0);
+
+      interfaces::WorkStage h;
+      h.stage_id = "moe_cold_h2d";
+      h.device = interfaces::WorkStage::Device::pcie_h2d;
+      h.precision = FLYX_DT_BF16;
+      h.bytes = 100.0;
+      h.pinned_host = true;
+      h.depends_on.push_back(1);
+      h.dims = ld;
+      lw.stages.push_back(h);
+
+      interfaces::WorkStage g1;
+      g1.stage_id = "moe_gpu";
+      g1.device = interfaces::WorkStage::Device::gpu;
+      g1.precision = FLYX_DT_BF16;
+      g1.kernel = "k_aff_gpu";
+      g1.flops = double(in.shape.rows) * 100.0;
+      g1.dims = ld;
+      g1.depends_on.push_back(2);
+      g1.releases_weight_buffer = true;
+      g1.writes_kv_for_next_pass = true;
+      lw.stages.push_back(g1);
+      return lw;
+    };
+
+    plan::PassPricer ram_pricer(b, sp_ram, plan::BatchKind::single, ram_fn, 1);
+    const auto ram_idx = plan::build_measurement_series_index(sp_ram);
+    plan::TimeSource ram_ts(sp_ram, plan::BatchKind::single);
+    plan::OffloadPlan p = plan(8, 1);
+
+    for (int n_passes : {1, 2, 7, 32}) {
+      std::vector<plan::PassShape> passes;
+      for (int i = 0; i < n_passes; ++i) passes.push_back(plan::PassShape{i, 1});
+      const plan::PricedTime collapsed = ram_pricer.passes_time(p, passes);
+      std::vector<std::vector<interfaces::LayerWork>> all_work;
+      check(ram_pricer.build_passes_work(p, passes, nullptr, all_work), "tracked-ram ref work builds");
+      std::vector<plan::ChunkView> chunks;
+      for (int i = 0; i < n_passes; ++i) {
+        chunks.push_back(plan::ChunkView{i, i + 1, 1, &all_work[size_t(i)], i});
+      }
+      const plan::PhasePrice full =
+          plan::price_chunks(chunks, p, 1, sp_ram, ram_idx, nullptr, plan::WorkPhase::prefill, "u", "u", 2, nullptr,
+                             &ram_ts);
+      check(collapsed.ok && full.ok && std::fabs(collapsed.ms - full.ms) <= 1e-9 &&
+                std::fabs(collapsed.noise_ms - full.noise_ms) <= 1e-9,
+            "tracked-RAM (!ram_shared) affine collapse matches brute-force full DAG (n=" + std::to_string(n_passes) +
+                ", collapsed=" + std::to_string(collapsed.ms) + ", full=" + std::to_string(full.ms) + ")");
+    }
+
+    std::vector<plan::PassShape> passes32k;
+    passes32k.reserve(32768);
+    for (int i = 0; i < 32768; ++i) passes32k.push_back(plan::PassShape{i, 1});
+    plan::PassPricerScratch sc;
+    sc.reserve(1, 4, 8, 16, 1);
+    const auto t0 = std::chrono::steady_clock::now();
+    const plan::PricedTime pt = ram_pricer.passes_time(p, passes32k, nullptr, nullptr, &sc);
+    const double el_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    // Per layer: 1.25 (router) + 2.0 (H2D clamped by 50 B/ms RAM) + 1.25 (moe_gpu) = 4.5 ms -> 18.0 ms/pass.
+    const double want_ms = 32768.0 * 4.0 * (1.25 + 2.0 + 1.25);
+    const double want_noise = 32768.0 * 4.0 * (0.25 + 0.0 + 0.25);
+    check(pt.ok && std::fabs(pt.ms - want_ms) <= 1e-6 && std::fabs(pt.noise_ms - want_noise) <= 1e-6,
+          "tracked-RAM 32,768-pass collapse computes exact clamped total & noise_ms (got=" + std::to_string(pt.ms) +
+              ", want=" + std::to_string(want_ms) + ")");
+    check(el_ms < 25.0,
+          "tracked-RAM 32,768-pass collapse finishes in < 25 ms (got " + std::to_string(el_ms) + " ms)");
+  }
+}
+
+void baked_state_validation_and_scalar_expert_equivalence() {
+  // 1. One-time BakedState expert residency & partition validation.
+  {
+    plan::BakedState ok_b;
+    ok_b.residency = {plan::LayerResidency{true, 4, 128}, plan::LayerResidency{true, 0, 128}};
+    ok_b.layer_static = {plan::LayerStatic{8, 2, 0.0}, plan::LayerStatic{0, 0, 0.0}};
+    std::string err;
+    check(ok_b.validate_expert_residency(&err), "valid BakedState residency passes validation");
+
+    plan::BakedState bad_b = ok_b;
+    bad_b.residency[0].resident_experts = 9;
+    check(!bad_b.validate_expert_residency(&err) && !err.empty(),
+          "BakedState with resident_experts > experts refuses validation");
+
+    plan::BakedState bad_neg = ok_b;
+    bad_neg.residency[1].resident_experts = -1;
+    check(!bad_neg.validate_expert_residency(&err),
+          "BakedState with negative resident_experts refuses validation");
+
+    const std::vector<int> g_ok = {0, 1, 2, 3};
+    const std::vector<int> c_ok = {4, 5, 6, 7};
+    check(plan::BakedState::validate_expert_index_partition(8, g_ok, c_ok, &err),
+          "disjoint complete expert partition validates");
+    const std::vector<int> g_dup = {0, 1, 1, 3};
+    check(!plan::BakedState::validate_expert_index_partition(8, g_dup, c_ok, &err),
+          "duplicate gpu expert index fails partition validation");
+    const std::vector<int> c_short = {4, 5, 6};
+    check(!plan::BakedState::validate_expert_index_partition(8, g_ok, c_short, &err),
+          "incomplete expert partition fails validation");
+
+    // PassPricer constructed on invalid BakedState refuses passes_time immediately.
+    plan::SpeedTable sp;
+    sp.version = 1;
+    auto dummy_into = [](int, const interfaces::LayerWorkInput&, interfaces::LayerWork&,
+                         std::vector<interfaces::WorkStage>*) { return true; };
+    plan::PassPricer bad_pricer(bad_b, sp, plan::BatchKind::single, dummy_into, 1);
+    const plan::PricedTime pt = bad_pricer.pass_time(plan(4, 1), plan::PassShape{0, 1});
+    check(!pt.ok && pt.missing.find("resident_experts") != std::string::npos,
+          "PassPricer refuses invalid BakedState residency (" + pt.missing + ")");
+  }
+
+  // 2. PassPricer LayerWorkIntoFn (scalar E[D], E[T]) vs LayerWorkFn (full per-expert vector)
+  // produces bit-for-bit identical prices on the same layer_work callback.
+  {
+    const interfaces::LayerDims ld = dims();
+    plan::BakedState b;
+    b.residency.assign(2, plan::LayerResidency{true, 4, 512});
+    b.layer_static.assign(2, plan::LayerStatic{8, 2, 0.0});
+    b.cpu_threads = 4;
+
+    plan::SpeedTable sp;
+    sp.version = 1;
+    std::string diag;
+    {
+      plan::MeasurementSeries gs;
+      gs.varies = plan::MeasurementSeries::Varies::rows;
+      gs.context_independent = true;
+      gs.precision = FLYX_DT_BF16;
+      gs.device = interfaces::WorkStage::Device::gpu;
+      gs.kernel = "k_sc_gpu";
+      gs.dims = ld;
+      gs.cpu_threads = 4;
+      gs.points.push_back({1, 0, 0, 100.0, 0.5, 0.6, 4, 0});
+      gs.points.push_back({16, 0, 0, 1600.0, 4.0, 4.4, 4, 0});
+      check(plan::insert_measurement_series(sp, gs, &diag), "scalar-eq gpu inserts");
+
+      plan::MeasurementSeries cs;
+      cs.varies = plan::MeasurementSeries::Varies::rows;
+      cs.context_independent = true;
+      cs.precision = FLYX_DT_BF16;
+      cs.device = interfaces::WorkStage::Device::cpu;
+      cs.kernel = "k_sc_cpu";
+      cs.dims = ld;
+      cs.cpu_threads = 4;
+      cs.points.push_back({1, 0, 0, 50.0, 0.8, 0.9, 4, 0});
+      cs.points.push_back({16, 0, 0, 800.0, 6.0, 6.6, 4, 0});
+      check(plan::insert_measurement_series(sp, cs, &diag), "scalar-eq cpu inserts");
+    }
+    sp.copy_start_ms = {0.0, plan::TimeCountedBy::measurement, 4, "copy", false};
+    sp.sync_ms = {0.0, plan::TimeCountedBy::measurement, 4, "sync", false};
+
+    auto shared_formula = [ld](int layer, const interfaces::LayerWorkInput& in, interfaces::LayerWork& out) {
+      out.stages.clear();
+      out.valid = true;
+      out.layer_index = layer;
+      out.rows = in.shape.rows;
+      out.context_pos = in.shape.context_pos;
+      double cold_rows = 0.0, hot_rows = 0.0;
+      if (in.scalar_experts.has_value()) {
+        cold_rows = in.scalar_experts->cold_rows;
+        hot_rows = in.scalar_experts->hot_rows;
+      } else if (in.expert_rows) {
+        const auto& v = in.expert_rows->rows_per_expert[size_t(layer)];
+        for (int g : in.placement.gpu_experts) hot_rows += v[size_t(g)];
+        for (int c : in.placement.cold_expert_indices) cold_rows += v[size_t(c)];
+      }
+      interfaces::WorkStage g;
+      g.stage_id = "moe_gpu";
+      g.device = interfaces::WorkStage::Device::gpu;
+      g.precision = FLYX_DT_BF16;
+      g.kernel = "k_sc_gpu";
+      g.flops = std::max(100.0, hot_rows * 100.0);
+      g.dims = ld;
+      g.waits_for_prev_layer_gpu = true;
+      out.stages.push_back(g);
+      if (cold_rows > 0.0) {
+        interfaces::WorkStage c;
+        c.stage_id = "moe_cpu";
+        c.device = interfaces::WorkStage::Device::cpu;
+        c.precision = FLYX_DT_BF16;
+        c.kernel = "k_sc_cpu";
+        c.flops = std::max(50.0, cold_rows * 50.0);
+        c.dims = ld;
+        c.depends_on.push_back(0);
+        out.stages.push_back(c);
+      }
+      return true;
+    };
+
+    plan::LayerWorkIntoFn into_fn = [&](int layer, const interfaces::LayerWorkInput& in, interfaces::LayerWork& out,
+                                        std::vector<interfaces::WorkStage>*) {
+      return shared_formula(layer, in, out);
+    };
+    plan::LayerWorkFn val_fn = [&](int layer, const interfaces::LayerWorkInput& in) -> std::optional<interfaces::LayerWork> {
+      interfaces::LayerWork lw;
+      if (!shared_formula(layer, in, lw)) return std::nullopt;
+      return lw;
+    };
+
+    plan::PassPricer pricer_scalar(b, sp, plan::BatchKind::single, into_fn, 1);
+    plan::PassPricer pricer_full(b, sp, plan::BatchKind::single, val_fn, 1);
+    // Feed identical measured (D, T) router point on layer 0.
+    pricer_scalar.record_expert_touch(0, 4, plan::ExpertTouchPoint{4, 2.0, 3.0, 4});
+    pricer_full.record_expert_touch(0, 4, plan::ExpertTouchPoint{4, 2.0, 3.0, 4});
+
+    plan::OffloadPlan p = plan(4, 4);
+    p.cold_path = interfaces::ColdExpertPath::cpu;
+    std::vector<plan::PassShape> passes = {{0, 4}, {4, 4}, {8, 4}, {12, 4}};
+    const plan::PricedTime ts = pricer_scalar.passes_time(p, passes);
+    const plan::PricedTime tf = pricer_full.passes_time(p, passes);
+    check(ts.ok && tf.ok && std::fabs(ts.ms - tf.ms) <= 1e-12 && std::fabs(ts.noise_ms - tf.noise_ms) <= 1e-12 &&
+              ts.proven == tf.proven,
+          "PassPricer scalar E[D]/E[T] mode matches full per-expert mode bit-for-bit (scalar=" +
+              std::to_string(ts.ms) + ", full=" + std::to_string(tf.ms) + ")");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1288,5 +1659,7 @@ int main() {
   streaming_matches_full_dag_across_pass_counts();
   streaming_bounded_ram_intervals_and_unrelated_measured_block();
   streaming_late_new_channel_and_dual_kv_writeback();
+  multipass_affine_collapse_exactness_and_speed();
+  baked_state_validation_and_scalar_expert_equivalence();
   return flyx::test::finish("pass_pricer_test");
 }

@@ -4,8 +4,10 @@
 // table rebuilds. Pure plain data; core/exec fills it, core/plan only reads it.
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -116,6 +118,78 @@ struct BakedState {
 
   const std::optional<std::string>& effective_end_candidate_id() const {
     return end_candidate_id.has_value() ? end_candidate_id : start_candidate_id;
+  }
+
+  // Validates resident expert index partition once (disjoint and covering
+  // 0..n_experts-1). Used at BakedState / placement setup instead of per price.
+  static bool validate_expert_index_partition(int n_experts, std::span<const int> gpu_experts,
+                                              std::span<const int> cold_experts, std::string* err = nullptr) {
+    if (n_experts < 0) {
+      if (err) *err = "invalid expert count: negative n_experts";
+      return false;
+    }
+    if (n_experts == 0) {
+      if (!gpu_experts.empty() || !cold_experts.empty()) {
+        if (err) *err = "invalid expert residency: dense layer has expert indices";
+        return false;
+      }
+      return true;
+    }
+    std::array<char, 512> seen_stack{};
+    std::vector<char> seen_heap;
+    char* seen = seen_stack.data();
+    if (n_experts > int(seen_stack.size())) {
+      seen_heap.assign(size_t(n_experts), 0);
+      seen = seen_heap.data();
+    }
+    for (int g : gpu_experts) {
+      if (g < 0 || g >= n_experts || seen[size_t(g)]) {
+        if (err) *err = "invalid expert residency: duplicate or out-of-range gpu expert index";
+        return false;
+      }
+      seen[size_t(g)] = 1;
+    }
+    for (int c : cold_experts) {
+      if (c < 0 || c >= n_experts || seen[size_t(c)]) {
+        if (err) *err = "invalid expert residency: duplicate or out-of-range cold expert index";
+        return false;
+      }
+      seen[size_t(c)] = 2;
+    }
+    for (int e = 0; e < n_experts; ++e) {
+      if (!seen[size_t(e)]) {
+        if (err) *err = "invalid expert residency: incomplete expert partition";
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // Validates per-layer resident expert counts and bounds once when BakedState
+  // is built (never repeated per price).
+  bool validate_expert_residency(std::string* err = nullptr) const {
+    const size_t n_layers = residency.size();
+    for (size_t l = 0; l < n_layers; ++l) {
+      const bool has_static = (l < layer_static.size());
+      const int experts = has_static ? layer_static[l].experts : 0;
+      if (has_static && experts < 0) {
+        if (err) *err = "invalid baked state: negative expert count on layer " + std::to_string(l);
+        return false;
+      }
+      if (residency[l].resident_experts < 0 ||
+          (has_static && experts > 0 && residency[l].resident_experts > experts)) {
+        if (err) *err = "invalid baked state: resident_experts out of range on layer " + std::to_string(l);
+        return false;
+      }
+      if (!end_residency.empty() && l < end_residency.size()) {
+        const int end_r = end_residency[l].resident_experts;
+        if (end_r < 0 || (has_static && experts > 0 && end_r > experts)) {
+          if (err) *err = "invalid baked state: end resident_experts out of range on layer " + std::to_string(l);
+          return false;
+        }
+      }
+    }
+    return true;
   }
 
   // Exact per-layer KV device-position boundary for `session`. Returns nullopt

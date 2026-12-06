@@ -290,6 +290,7 @@ std::vector<MeasuredStageSample> filter_blocks_for_kind(const SpeedTable& speed,
 
 void TimeSource::build_fast_index() {
   scope_buckets_.clear();
+  kernel_bucket_index_.clear();
   transfer_slots_.clear();
   for (size_t i = 0; i < index_.size(); ++i) {
     const auto& ls = index_[i];
@@ -310,11 +311,15 @@ void TimeSource::build_fast_index() {
       }
     }
     if (!bucket) {
-      scope_buckets_.push_back(ScopeBucket{ks, {}, {}, {}, {}});
+      scope_buckets_.push_back(ScopeBucket{ks, {}, {}, false, 0, {}, {}, {}, {}});
       bucket = &scope_buckets_.back();
     }
     if (ls.varies == MeasurementSeries::Varies::rows) {
-      if (ls.fixed_context_pos >= 0) bucket->rows_by_ctx.emplace_back(ls.fixed_context_pos, i);
+      if (ls.context_independent) {
+        bucket->ctx_independent_rows.push_back(i);
+      } else if (ls.fixed_context_pos >= 0) {
+        bucket->rows_by_ctx.emplace_back(ls.fixed_context_pos, i);
+      }
     } else {
       if (ls.fixed_rows > 0) bucket->ctx_by_rows.emplace_back(ls.fixed_rows, i);
     }
@@ -324,14 +329,122 @@ void TimeSource::build_fast_index() {
     std::sort(b.ctx_by_rows.begin(), b.ctx_by_rows.end());
     b.healthy_ctx_intervals = build_monotone_intervals(b.rows_by_ctx, index_);
     b.healthy_row_intervals = build_monotone_intervals(b.ctx_by_rows, index_);
+    for (size_t idx : b.ctx_independent_rows) {
+      const auto& ls = index_[idx];
+      if (ls.healthy_indices.size() >= 2) b.ctx_independent_healthy = true;
+      for (size_t pi = 0; pi < ls.points.size(); ++pi) {
+        if (pi < ls.excluded.size() && ls.excluded[pi]) continue;
+        b.ctx_independent_max_rows = std::max(b.ctx_independent_max_rows, ls.points[pi].rows);
+      }
+    }
+    int grid_lo = -1, grid_hi = -1;
+    for (const auto& [r_coord, idx] : b.ctx_by_rows) {
+      const auto& ls = index_[idx];
+      const bool ok_grid = ls.rows_interpolable && ls.healthy_indices.size() >= 2;
+      if (ok_grid) {
+        if (grid_lo < 0) grid_lo = r_coord;
+        grid_hi = r_coord;
+      } else if (grid_lo >= 0) {
+        b.healthy_grid_row_intervals.emplace_back(grid_lo, grid_hi);
+        grid_lo = grid_hi = -1;
+      }
+    }
+    if (grid_lo >= 0) b.healthy_grid_row_intervals.emplace_back(grid_lo, grid_hi);
+  }
+  auto bucket_max_rows = [&](const ScopeBucket& bk) -> int {
+    int mx = 0;
+    for (const auto& e : bk.rows_by_ctx) {
+      for (const auto& p : index_[e.second].points) mx = std::max(mx, p.rows);
+    }
+    for (size_t idx : bk.ctx_independent_rows) {
+      for (const auto& p : index_[idx].points) mx = std::max(mx, p.rows);
+    }
+    for (const auto& e : bk.ctx_by_rows) {
+      for (const auto& p : index_[e.second].points) mx = std::max(mx, p.rows);
+    }
+    return mx;
+  };
+  auto ends_with = [](const std::string& s, const char* suf, size_t n) {
+    return s.size() > n && s.compare(s.size() - n, n, suf) == 0;
+  };
+  for (size_t i = 0; i < scope_buckets_.size(); ++i) {
+    auto& b = scope_buckets_[i];
+    for (size_t j = 0; j < scope_buckets_.size(); ++j) {
+      if (i == j) continue;
+      const auto& o = scope_buckets_[j];
+      if (!(o.scope.dims == b.scope.dims) || o.scope.device != b.scope.device ||
+          o.scope.precision != b.scope.precision) {
+        continue;
+      }
+      if (b.scope.device == interfaces::WorkStage::Device::cpu && o.scope.cpu_threads != b.scope.cpu_threads) {
+        continue;
+      }
+      if (ends_with(o.scope.kernel, "_l2", 3) &&
+          o.scope.kernel.compare(0, o.scope.kernel.size() - 3, b.scope.kernel) == 0) {
+        b.l2_bucket_idx = int(j);
+        b.l2_max_rows = bucket_max_rows(o);
+      } else if (ends_with(o.scope.kernel, "_l3", 3) &&
+                 o.scope.kernel.compare(0, o.scope.kernel.size() - 3, b.scope.kernel) == 0) {
+        b.l3_bucket_idx = int(j);
+        b.l3_max_rows = bucket_max_rows(o);
+      }
+    }
+  }
+  for (size_t i = 0; i < scope_buckets_.size(); ++i) {
+    kernel_bucket_index_[scope_buckets_[i].scope.kernel].push_back(i);
   }
 }
 
-const TimeSource::ScopeBucket* TimeSource::find_bucket(const KernelScope& scope) const {
-  for (const auto& b : scope_buckets_) {
-    if (b.scope == scope) return &b;
+const TimeSource::ScopeBucket* TimeSource::find_bucket_fields(const std::string& kernel,
+                                                              const interfaces::LayerDims& dims,
+                                                              interfaces::WorkStage::Device device,
+                                                              flyx_dtype precision, int cpu_threads) const {
+  auto it = kernel_bucket_index_.find(kernel);
+  if (it == kernel_bucket_index_.end()) return nullptr;
+  for (size_t idx : it->second) {
+    const auto& b = scope_buckets_[idx];
+    if (b.scope.device == device && b.scope.precision == precision && b.scope.dims == dims &&
+        (device != interfaces::WorkStage::Device::cpu || b.scope.cpu_threads == cpu_threads)) {
+      return &b;
+    }
   }
   return nullptr;
+}
+
+const TimeSource::ScopeBucket* TimeSource::find_bucket(const KernelScope& scope) const {
+  return find_bucket_fields(scope.kernel, scope.dims, scope.device, scope.precision, scope.cpu_threads);
+}
+
+const TimeSource::ScopeBucket* TimeSource::pick_stage_bucket(const std::string& kernel,
+                                                             const interfaces::LayerDims& dims,
+                                                             interfaces::WorkStage::Device device,
+                                                             flyx_dtype precision, int cpu_threads,
+                                                             int rows_hi) const {
+  const ScopeBucket* main_bucket = find_bucket_fields(kernel, dims, device, precision, cpu_threads);
+  if (main_bucket) {
+    const int cache_idx =
+        (device == interfaces::WorkStage::Device::cpu) ? main_bucket->l3_bucket_idx : main_bucket->l2_bucket_idx;
+    const int cache_max =
+        (device == interfaces::WorkStage::Device::cpu) ? main_bucket->l3_max_rows : main_bucket->l2_max_rows;
+    if (cache_idx >= 0 && size_t(cache_idx) < scope_buckets_.size() && rows_hi <= cache_max) {
+      return &scope_buckets_[size_t(cache_idx)];
+    }
+    return main_bucket;
+  }
+  const char* want_suf = (device == interfaces::WorkStage::Device::cpu) ? "_l3" : "_l2";
+  for (const auto& b : scope_buckets_) {
+    if (b.scope.device == device && b.scope.precision == precision && b.scope.dims == dims &&
+        (device != interfaces::WorkStage::Device::cpu || b.scope.cpu_threads == cpu_threads) &&
+        b.scope.kernel.size() == kernel.size() + 3 && b.scope.kernel.compare(0, kernel.size(), kernel) == 0 &&
+        b.scope.kernel.compare(kernel.size(), 3, want_suf) == 0) {
+      return &b;
+    }
+  }
+  return nullptr;
+}
+
+const TimeSource::ScopeBucket* TimeSource::pick_stage_bucket(const KernelScope& scope, int rows_hi) const {
+  return pick_stage_bucket(scope.kernel, scope.dims, scope.device, scope.precision, scope.cpu_threads, rows_hi);
 }
 
 TimeSource::TimeSource(const SpeedTable& speed, BatchKind kind) : speed_(&speed), kind_(kind) {
@@ -381,39 +494,17 @@ StageBound TimeSource::stage_ms(const interfaces::WorkStage& stage, double axis,
     out.missing = "unmeasured scope: stage " + scope_text(ks, axis);
     return out;
   }
-  const KernelScope ks{stage.kernel, stage.dims, stage.device, stage.precision, cpu_threads};
-  const ScopeBucket* main_bucket = find_bucket(ks);
-  KernelScope ks_l2 = ks;
-  ks_l2.kernel += "_l2";
-  const ScopeBucket* l2_bucket = find_bucket(ks_l2);
-  KernelScope ks_l3 = ks;
-  ks_l3.kernel += "_l3";
-  const ScopeBucket* l3_bucket = find_bucket(ks_l3);
-  const ScopeBucket* cache_bucket = (stage.device == interfaces::WorkStage::Device::cpu) ? l3_bucket : l2_bucket;
-  auto bucket_max_rows = [&](const ScopeBucket* bk) -> int {
-    int mx = 0;
-    if (!bk) return mx;
-    for (const auto& e : bk->rows_by_ctx) {
-      for (const auto& p : index_[e.second].points) mx = std::max(mx, p.rows);
-    }
-    for (const auto& e : bk->ctx_by_rows) {
-      for (const auto& p : index_[e.second].points) mx = std::max(mx, p.rows);
-    }
-    return mx;
-  };
-  const ScopeBucket* bucket = main_bucket;
-  if (cache_bucket && (!main_bucket || query_rows <= bucket_max_rows(cache_bucket))) {
-    bucket = cache_bucket;
-  }
-  if (!bucket) bucket = cache_bucket ? cache_bucket : (l2_bucket ? l2_bucket : l3_bucket);
+  const ScopeBucket* bucket =
+      pick_stage_bucket(stage.kernel, stage.dims, stage.device, stage.precision, cpu_threads, query_rows);
   if (!bucket) {
+    const KernelScope ks{stage.kernel, stage.dims, stage.device, stage.precision, cpu_threads};
     out.missing = "unmeasured scope: stage " + scope_text(ks, axis);
     return out;
   }
 
   WorkBoundResult exact_res;
   WorkBoundResult bound_res;
-  auto check_series = [&](const LogicalMeasurementSeries& ls) {
+  auto check_series = [&](const LogicalMeasurementSeries& ls, bool ignore_ctx_for_rows) {
     if (diffs_out && scope_name && cid) {
       for (const auto& c : ls.contradictions) {
         emit_work_contradiction(diffs_out, *scope_name, *cid, pass_pos, stage.stage_id, c.lo, c.hi, c.ratio);
@@ -423,7 +514,7 @@ StageBound TimeSource::stage_ms(const interfaces::WorkStage& stage, double axis,
       const auto& p = ls.points[pi];
       if (pi < ls.excluded.size() && ls.excluded[pi]) continue;
       const bool shape_exact = (ls.varies == MeasurementSeries::Varies::rows)
-                                   ? (p.rows == query_rows && p.context_pos == query_ctx_lo)
+                                   ? (p.rows == query_rows && (ignore_ctx_for_rows || p.context_pos == query_ctx_lo))
                                    : (p.rows == query_rows && p.context_pos == query_ctx_lo &&
                                       (p.context_length <= 0 || p.context_length == query_ctx_lo ||
                                        p.context_length == query_ctx_hi));
@@ -433,10 +524,14 @@ StageBound TimeSource::stage_ms(const interfaces::WorkStage& stage, double axis,
           exact_res.found = true;
           exact_res.is_bound = false;
           exact_res.ms = p.max_ms;
+          exact_res.noise_ms = std::max(0.0, p.max_ms - p.min_ms);
           exact_res.work = p.work;
           exact_res.sample_count = p.sample_count;
           exact_res.min_ms = p.min_ms;
           exact_res.max_ms = p.max_ms;
+          exact_res.seg_w_lo = p.work;
+          exact_res.seg_w_hi = p.work;
+          exact_res.seg_tag = 1;
         }
       }
     }
@@ -447,46 +542,130 @@ StageBound TimeSource::stage_ms(const interfaces::WorkStage& stage, double axis,
         bound_res.found = true;
         bound_res.is_bound = true;
         bound_res.ms = b.bound_ms;
+        bound_res.noise_ms = b.noise_ms;
         bound_res.work = axis;
         bound_res.linear_interp_ms = b.linear_interp_ms;
         if (collect_basis) bound_res.bound_from_samples = b.basis;
         bound_res.sample_count = b.sample_count;
         bound_res.min_ms = b.min_ms;
         bound_res.max_ms = b.max_ms;
+        bound_res.seg_w_lo = b.seg_w_lo;
+        bound_res.seg_w_hi = b.seg_w_hi;
+        bound_res.seg_tag = 2;
       }
     }
   };
 
+  // Context-independent Varies::rows series serve every context_pos >= 0.
+  for (size_t idx : bucket->ctx_independent_rows) {
+    check_series(index_[idx], true);
+  }
   // O(log N) binary search in rows_by_ctx for query_ctx_lo.
   {
     auto it = std::lower_bound(
         bucket->rows_by_ctx.begin(), bucket->rows_by_ctx.end(), query_ctx_lo,
         [](const std::pair<int, size_t>& entry, int val) { return entry.first < val; });
     for (; it != bucket->rows_by_ctx.end() && it->first == query_ctx_lo; ++it) {
-      check_series(index_[it->second]);
+      check_series(index_[it->second], false);
     }
   }
-  // O(log N) binary search in ctx_by_rows for query_rows.
+  // O(log N) binary search in ctx_by_rows for query_rows, with two-rule
+  // bracketing between adjacent rows_interpolable grid series where exact is absent.
   {
     auto it = std::lower_bound(
         bucket->ctx_by_rows.begin(), bucket->ctx_by_rows.end(), query_rows,
         [](const std::pair<int, size_t>& entry, int val) { return entry.first < val; });
-    for (; it != bucket->ctx_by_rows.end() && it->first == query_rows; ++it) {
-      check_series(index_[it->second]);
+    bool exact_row_hit = false;
+    for (auto hit = it; hit != bucket->ctx_by_rows.end() && hit->first == query_rows; ++hit) {
+      check_series(index_[hit->second], false);
+      exact_row_hit = true;
+    }
+    if (!exact_row_hit && query_rows > 0 && it != bucket->ctx_by_rows.begin() && it != bucket->ctx_by_rows.end()) {
+      const LogicalMeasurementSeries* lo_ls = nullptr;
+      int lo_r = 0;
+      for (auto back = it; back != bucket->ctx_by_rows.begin();) {
+        --back;
+        const auto& cand = index_[back->second];
+        if (cand.rows_interpolable && !cand.healthy_indices.empty()) {
+          lo_ls = &cand;
+          lo_r = back->first;
+          break;
+        }
+      }
+      const LogicalMeasurementSeries* hi_ls = nullptr;
+      int hi_r = 0;
+      for (auto fwd = it; fwd != bucket->ctx_by_rows.end(); ++fwd) {
+        const auto& cand = index_[fwd->second];
+        if (cand.rows_interpolable && !cand.healthy_indices.empty()) {
+          hi_ls = &cand;
+          hi_r = fwd->first;
+          break;
+        }
+      }
+      if (lo_ls && hi_ls && lo_r < query_rows && query_rows < hi_r) {
+        if (diffs_out && scope_name && cid) {
+          for (const auto& c : lo_ls->contradictions) {
+            emit_work_contradiction(diffs_out, *scope_name, *cid, pass_pos, stage.stage_id, c.lo, c.hi, c.ratio);
+          }
+          for (const auto& c : hi_ls->contradictions) {
+            emit_work_contradiction(diffs_out, *scope_name, *cid, pass_pos, stage.stage_id, c.lo, c.hi, c.ratio);
+          }
+        }
+        const double w_lo = axis * (double(lo_r) / double(query_rows));
+        const double w_hi = axis * (double(hi_r) / double(query_rows));
+        const TwoRuleSeriesBound b_lo = evaluate_two_rule_series_bound(*lo_ls, w_lo, collect_basis);
+        const TwoRuleSeriesBound b_hi = evaluate_two_rule_series_bound(*hi_ls, w_hi, collect_basis);
+        if (b_lo.ok && b_hi.ok) {
+          const double r_scale = double(query_rows) / double(lo_r);
+          const double rule_a = b_hi.bound_ms;
+          const double rule_b = b_lo.bound_ms * r_scale;
+          const bool use_b = (rule_b <= rule_a);
+          const double win_ms = use_b ? rule_b : rule_a;
+          if (!bound_res.found || win_ms < bound_res.ms) {
+            bound_res.has_series = true;
+            bound_res.found = true;
+            bound_res.is_bound = true;
+            bound_res.ms = win_ms;
+            bound_res.noise_ms = use_b ? (b_lo.noise_ms * r_scale) : b_hi.noise_ms;
+            bound_res.work = axis;
+            const double t_lo = b_lo.bound_ms;
+            const double t_hi = b_hi.bound_ms;
+            const double frac = double(query_rows - lo_r) / double(hi_r - lo_r);
+            bound_res.linear_interp_ms = t_lo + (t_hi - t_lo) * frac;
+            if (collect_basis) {
+              bound_res.bound_from_samples =
+                  (use_b ? "row_grid rule(b) ray from r=" : "row_grid rule(a) cap from r=") +
+                  std::to_string(use_b ? lo_r : hi_r);
+            }
+            bound_res.sample_count = std::min(b_lo.sample_count, b_hi.sample_count);
+            bound_res.min_ms = std::min(b_lo.min_ms * r_scale, b_hi.min_ms);
+            bound_res.max_ms = win_ms;
+            const double hi_scale = double(query_rows) / double(hi_r);
+            bound_res.seg_w_lo = std::max(b_lo.seg_w_lo * r_scale, b_hi.seg_w_lo * hi_scale);
+            bound_res.seg_w_hi = std::min(b_lo.seg_w_hi * r_scale, b_hi.seg_w_hi * hi_scale);
+            bound_res.seg_tag = use_b ? 3 : 4;
+          }
+        }
+      }
     }
   }
 
   const WorkBoundResult* win = exact_res.found ? &exact_res : (bound_res.found ? &bound_res : nullptr);
   if (!win) {
+    const KernelScope ks{stage.kernel, stage.dims, stage.device, stage.precision, cpu_threads};
     out.missing = "unmeasured scope: stage " + scope_text(ks, axis);
     return out;
   }
   out.ok = true;
   out.ms = win->ms;
+  out.noise_ms = win->noise_ms;
   out.min_ms = win->min_ms;
   out.linear_interp_ms = win->linear_interp_ms;
   out.is_bound = win->is_bound;
   out.sample_count = win->sample_count;
+  out.seg_w_lo = win->seg_w_lo;
+  out.seg_w_hi = win->seg_w_hi;
+  out.seg_tag = win->seg_tag;
   if (collect_basis) out.basis = win->bound_from_samples;
   return out;
 }
@@ -542,12 +721,14 @@ TransferBound TimeSource::transfer_ms(interfaces::WorkStage::Device direction, H
       }
     }
     double exact_ms = -1.0;
+    double exact_noise = 0.0;
     int exact_count = 0;
     for (size_t pi = 0; pi < ls.points.size(); ++pi) {
       const auto& p = ls.points[pi];
       if (pi < ls.excluded.size() && ls.excluded[pi]) continue;
       if (work_near(p.bytes, bytes) && p.max_ms > exact_ms) {
         exact_ms = p.max_ms;
+        exact_noise = std::max(0.0, p.max_ms - p.min_ms);
         exact_count = p.sample_count;
       }
     }
@@ -556,7 +737,10 @@ TransferBound TimeSource::transfer_ms(interfaces::WorkStage::Device direction, H
       out.ok = true;
       out.is_bound = false;
       out.ms = exact_ms;
+      out.noise_ms = exact_noise;
       out.sample_count = exact_count;
+      out.seg_w_lo = bytes;
+      out.seg_w_hi = bytes;
       return out;
     }
     const TwoRuleSeriesBound b = evaluate_two_rule_series_bound(ls, bytes, collect_basis);
@@ -565,8 +749,11 @@ TransferBound TimeSource::transfer_ms(interfaces::WorkStage::Device direction, H
       out.ok = true;
       out.is_bound = true;
       out.ms = b.bound_ms;
+      out.noise_ms = b.noise_ms;
       out.sample_count = b.sample_count;
       out.linear_interp_ms = b.linear_interp_ms;
+      out.seg_w_lo = b.seg_w_lo;
+      out.seg_w_hi = b.seg_w_hi;
       if (collect_basis) out.basis = b.basis;
       return out;
     }
@@ -629,7 +816,10 @@ TransferBound TimeSource::residency_change_ms(ResidencySeries::Direction directi
   }
   out.ok = true;
   out.ms = b.bound_ms;
+  out.noise_ms = b.noise_ms;
   out.sample_count = b.sample_count;
+  out.seg_w_lo = b.seg_w_lo;
+  out.seg_w_hi = b.seg_w_hi;
   if (collect_basis) out.basis = b.basis;
   return out;
 }
@@ -642,6 +832,7 @@ TransferBound TimeSource::graph_capture_ms(bool collect_basis) const {
   }
   out.ok = true;
   out.ms = speed_->graph_capture_ms.value;
+  out.noise_ms = std::max(0.0, speed_->graph_capture_ms.spread_ms);
   out.sample_count = speed_->graph_capture_ms.sample_count;
   if (collect_basis) out.basis = "measured fixed cost";
   return out;
@@ -649,10 +840,22 @@ TransferBound TimeSource::graph_capture_ms(bool collect_basis) const {
 
 bool TimeSource::has_continuous_stage_coverage(const KernelScope& scope, int ctx_lo, int ctx_hi, int rows_lo,
                                                int rows_hi) const {
-  const ScopeBucket* b = find_bucket(scope);
+  const ScopeBucket* main_b = find_bucket(scope);
+  if (main_b) {
+    const int cache_idx =
+        (scope.device == interfaces::WorkStage::Device::cpu) ? main_b->l3_bucket_idx : main_b->l2_bucket_idx;
+    const int cache_max =
+        (scope.device == interfaces::WorkStage::Device::cpu) ? main_b->l3_max_rows : main_b->l2_max_rows;
+    if (cache_idx >= 0 && rows_lo <= cache_max && rows_hi > cache_max) {
+      return false;  // crosses L2/L3 cache branch point
+    }
+  }
+  const ScopeBucket* b = pick_stage_bucket(scope, rows_hi);
   if (!b) return false;
   if (range_covered(b->healthy_ctx_intervals, ctx_lo, ctx_hi)) return true;
   if (range_covered(b->healthy_row_intervals, rows_lo, rows_hi)) return true;
+  if (b->ctx_independent_healthy && rows_lo >= 1 && rows_hi <= b->ctx_independent_max_rows) return true;
+  if (range_covered(b->healthy_grid_row_intervals, rows_lo, rows_hi)) return true;
   return false;
 }
 
@@ -691,6 +894,54 @@ std::vector<std::pair<int, int>> TimeSource::coverage_row_intervals() const {
   std::sort(out.begin(), out.end());
   out.erase(std::unique(out.begin(), out.end()), out.end());
   return out;
+}
+
+void TimeSource::append_scope_breakpoints(const KernelScope& scope, std::vector<int>& out_rows,
+                                          std::vector<int64_t>& out_ctxs) const {
+  auto emit_bucket = [&](const ScopeBucket& b) {
+    // Only add branch/discontinuity boundaries, NOT every smooth ladder point inside a
+    // monotone two-rule series (two-rule bounds are already monotone across interior points!).
+    // Specifically:
+    // - L2/L3 cache split boundary (cache_max + 1)
+    // - healthy_ctx_intervals / healthy_row_intervals endpoints (for discrete non-monotone series)
+    // - endpoints of rows_by_ctx / ctx_by_rows when not covered by ctx_independent / rows_interpolable
+    for (const auto& [lo, hi] : b.healthy_ctx_intervals) {
+      out_ctxs.push_back(lo);
+      out_ctxs.push_back(int64_t(hi) + 1);
+    }
+    for (const auto& [lo, hi] : b.healthy_row_intervals) {
+      out_rows.push_back(lo);
+      out_rows.push_back(hi + 1);
+    }
+    for (const auto& [lo, hi] : b.healthy_grid_row_intervals) {
+      out_rows.push_back(lo);
+      out_rows.push_back(hi + 1);
+    }
+    for (size_t idx : b.ctx_independent_rows) {
+      const auto& ls = index_[idx];
+      if (ls.healthy_indices.empty()) continue;
+      // Add endpoints of the measured range (first and last + 1).
+      const int r_first = ls.points[ls.healthy_indices.front()].rows;
+      const int r_last = ls.points[ls.healthy_indices.back()].rows;
+      if (r_first > 1) out_rows.push_back(r_first);
+      if (r_last > 0) out_rows.push_back(r_last + 1);
+    }
+  };
+  const ScopeBucket* main_b = find_bucket(scope);
+  if (main_b) {
+    emit_bucket(*main_b);
+    const int cache_idx =
+        (scope.device == interfaces::WorkStage::Device::cpu) ? main_b->l3_bucket_idx : main_b->l2_bucket_idx;
+    const int cache_max =
+        (scope.device == interfaces::WorkStage::Device::cpu) ? main_b->l3_max_rows : main_b->l2_max_rows;
+    if (cache_idx >= 0 && size_t(cache_idx) < scope_buckets_.size()) {
+      if (cache_max > 0) out_rows.push_back(cache_max + 1);
+      emit_bucket(scope_buckets_[size_t(cache_idx)]);
+    }
+  } else {
+    const ScopeBucket* fallback = pick_stage_bucket(scope, 1);
+    if (fallback) emit_bucket(*fallback);
+  }
 }
 
 }  // namespace flyx::plan

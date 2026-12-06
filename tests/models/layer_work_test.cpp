@@ -1356,5 +1356,263 @@ int main() {
           "layer_work_branch_points reports gpu_kv_positions, sliding_window, and FLYX_MAX_ROWS edges");
   }
 
+  // Item 1: Closed-form piecewise attention sums vs test-only per-row reference oracle.
+  {
+    auto gqa_oracle = [](int64_t p, int64_t r, int64_t sw, int64_t cb, int64_t ce) {
+      double gpu = 0.0, cpu = 0.0;
+      for (int64_t i = 0; i < r; ++i) {
+        const int64_t pos = p + i;
+        int64_t span = pos + 1;
+        if (sw > 0) span = std::min(span, sw);
+        const int64_t lo = sw > 0 ? std::max<int64_t>(0, pos + 1 - sw) : 0;
+        const int64_t hi = pos + 1;
+        const int64_t c = std::max<int64_t>(0, std::min(hi, ce) - std::max(lo, cb));
+        cpu += double(c);
+        gpu += double(span - c);
+      }
+      return std::pair<double, double>{gpu, cpu};
+    };
+    auto qsa_oracle = [](int64_t p, int64_t r, int64_t sw, int64_t sink, int64_t keep, int64_t group, int64_t cb,
+                         int64_t ce) {
+      double gpu = 0.0, cpu = 0.0;
+      for (int64_t i = 0; i < r; ++i) {
+        const int64_t pos = p + i;
+        const int64_t wl = sw > 0 ? std::max<int64_t>(0, pos + 1 - sw) : 0;
+        const int64_t avail = pos + 1 - wl;
+        const int64_t st = std::min(sink, avail);
+        const int64_t ns = avail - st;
+        const int64_t sel = std::min(ns, keep * group);
+        const double pairs = double(st + sel);
+        const double cs = double(std::max<int64_t>(0, std::min(wl + st, ce) - std::max(wl, cb)));
+        double cn = cs;
+        if (ns > 0) {
+          const double cns = double(std::max<int64_t>(0, std::min(pos + 1, ce) - std::max(wl + st, cb)));
+          cn += cns * double(sel) / double(ns);
+        }
+        cpu += cn;
+        gpu += pairs - cn;
+      }
+      return std::pair<double, double>{gpu, cpu};
+    };
+
+    // Deterministic edge sweep across causal, sliding window, QSA token_budget, and CPU KV boundaries.
+    uint64_t rng = 0x9e3779b97f4a7c15ull;
+    auto next_u32 = [&]() -> uint32_t {
+      rng ^= rng >> 12;
+      rng ^= rng << 25;
+      rng ^= rng >> 27;
+      return uint32_t((rng * 2685821657736338717ull) >> 32);
+    };
+
+    bool gqa_all_ok = true;
+    for (int tc = 0; tc < 120; ++tc) {
+      interfaces::LayerDims d;
+      d.hidden = 128;
+      d.inter = 256;
+      d.n_heads = 4;
+      d.n_kv = 2;
+      d.head_dim = 32;
+      const int sw_choices[] = {0, 0, 8, 32, 64, 128};
+      d.sliding_window = sw_choices[tc % 6];
+      const int p = (tc < 12) ? (tc * 7) : int(next_u32() % 512);
+      const int r = (tc < 12) ? (1 + tc * 13) : int(1 + next_u32() % 300);
+      const int cb = (tc % 3 == 0) ? 0 : int(next_u32() % 256);
+      const int ce = (tc % 3 == 0) ? 0 : (cb + int(next_u32() % 256));
+
+      interfaces::LayerWorkInput in;
+      in.layer_index = 0;
+      in.shape.rows = r;
+      in.shape.context_pos = p;
+      in.placement.gpu_kv_positions = 4096;
+      in.placement.cpu_kv_begin = cb;
+      in.placement.cpu_kv_end = ce;
+      interfaces::LayerWork lw;
+      models::build_layer_work_into(in, d, lw);
+      const auto [want_gpu, want_cpu] = gqa_oracle(p, r, d.sliding_window, cb, ce);
+      if (!lw.valid || std::fabs(lw.gpu_attention_pairs - want_gpu) > 1e-9 * std::max(1.0, want_gpu) ||
+          std::fabs(lw.cpu_attention_pairs - want_cpu) > 1e-9 * std::max(1.0, want_cpu)) {
+        gqa_all_ok = false;
+        break;
+      }
+    }
+    check(gqa_all_ok, "closed-form GQA pairs match per-row oracle across 120 causal/sliding-window/CPU-KV cases");
+
+    // Fused GQA multi-request closed form vs per-row oracle.
+    {
+      interfaces::LayerDims d;
+      d.hidden = 128;
+      d.inter = 256;
+      d.n_heads = 4;
+      d.n_kv = 2;
+      d.head_dim = 32;
+      d.sliding_window = 64;
+      interfaces::LayerWorkInput in;
+      in.layer_index = 0;
+      in.shape.rows = 12;
+      in.shape.context_pos = 0;
+      in.shape.fused_request_count = 3;
+      in.shape.fused_requests[0] = {10, 4, 4096, false, 0.0};
+      in.shape.fused_requests[1] = {60, 5, 4096, false, 0.0};
+      in.shape.fused_requests[2] = {200, 3, 4096, false, 0.0};
+      in.placement.gpu_kv_positions = 4096;
+      in.placement.cpu_kv_begin = 20;
+      in.placement.cpu_kv_end = 150;
+      interfaces::LayerWork lw;
+      models::build_layer_work_into(in, d, lw);
+      double want_gpu = 0.0, want_cpu = 0.0;
+      for (int k = 0; k < 3; ++k) {
+        auto [g, c] = gqa_oracle(in.shape.fused_requests[size_t(k)].context_pos,
+                                 in.shape.fused_requests[size_t(k)].rows, d.sliding_window, 20, 150);
+        want_gpu += g;
+        want_cpu += c;
+      }
+      check(lw.valid && std::fabs(lw.gpu_attention_pairs - want_gpu) <= 1e-9 &&
+                std::fabs(lw.cpu_attention_pairs - want_cpu) <= 1e-9,
+            "closed-form fused GQA pairs match per-row oracle");
+    }
+
+    // QSA closed form vs per-row oracle across sink, token_budget, sliding window, and harmonic CPU KV cases.
+    bool qsa_all_ok = true;
+    for (int tc = 0; tc < 120; ++tc) {
+      interfaces::LayerDims d;
+      d.hidden = 128;
+      d.inter = 256;
+      d.n_heads = 4;
+      d.n_kv = 2;
+      d.head_dim = 32;
+      d.qsa_sink = (tc % 4 == 0) ? 0 : 4;
+      d.qsa_keep = 4;
+      d.qsa_group = 8;  // token_budget = sink + 32
+      const int sw_choices[] = {0, 0, 20, 64, 128};
+      d.sliding_window = sw_choices[tc % 5];
+      const int p = (tc < 10) ? (tc * 5) : int(next_u32() % 400);
+      const int r = (tc < 10) ? (1 + tc * 17) : int(1 + next_u32() % 300);
+      const int cb = (tc % 3 == 0) ? 0 : int(next_u32() % 200);
+      const int ce = (tc % 3 == 0) ? 0 : (cb + int(next_u32() % 200));
+
+      interfaces::LayerWorkInput in;
+      in.layer_index = 0;
+      in.shape.rows = r;
+      in.shape.context_pos = p;
+      in.placement.gpu_kv_positions = 4096;
+      in.placement.cpu_kv_begin = cb;
+      in.placement.cpu_kv_end = ce;
+      in.placement.measured_gpu_pcie_kv_positions = 0.0;
+      in.placement.measured_cpu_positions = 0.0;
+      interfaces::LayerWork lw;
+      models::build_layer_work_into(in, d, lw);
+      const auto [want_gpu, want_cpu] = qsa_oracle(p, r, d.sliding_window, d.qsa_sink, d.qsa_keep, d.qsa_group, cb, ce);
+      if (!lw.valid || std::fabs(lw.gpu_attention_pairs - want_gpu) > 1e-9 * std::max(1.0, want_gpu) ||
+          std::fabs(lw.cpu_attention_pairs - want_cpu) > 1e-9 * std::max(1.0, want_cpu)) {
+        qsa_all_ok = false;
+        break;
+      }
+    }
+    check(qsa_all_ok, "closed-form QSA pairs match per-row oracle across 120 sink/budget/window/CPU-KV cases");
+  }
+
+  // Item 2: Scalar (E[D], E[T]) pricing mode matches full per-expert layer_work (same single source of truth).
+  {
+    interfaces::LayerDims moe_d;
+    moe_d.hidden = 256;
+    moe_d.n_heads = 4;
+    moe_d.n_kv = 2;
+    moe_d.head_dim = 64;
+    moe_d.n_experts = 64;
+    moe_d.top_k = 8;
+    moe_d.expert_inter = 128;
+    moe_d.shared_inter = 128;
+    moe_d.moe_expert_one_bytes = 98304.0;
+
+    bool scalar_eq_ok = true;
+    for (auto cold_path : {interfaces::ColdExpertPath::gpu_reads_ram, interfaces::ColdExpertPath::cpu,
+                           interfaces::ColdExpertPath::gpu_and_cpu}) {
+      for (int resident : {0, 40, 64}) {
+        for (int rows : {1, 8, 64}) {
+          plan::ExpertTouchSource ets;
+          ets.set_layer(0, moe_d.n_experts, moe_d.top_k);
+          const plan::ExpertTouch touch = ets.expert_touch(0, resident, rows);
+
+          interfaces::LayerWorkInput full_in;
+          full_in.layer_index = 0;
+          full_in.shape.rows = rows;
+          full_in.shape.context_pos = 128;
+          full_in.placement.gpu_kv_positions = 4096;
+          full_in.placement.cold_path = cold_path;
+          full_in.placement.stream_weights = (resident < moe_d.n_experts);
+          if (full_in.placement.stream_weights) full_in.placement.weight_upload_bytes = 0.0;
+          for (int e = 0; e < moe_d.n_experts; ++e) {
+            if (e < resident) full_in.placement.gpu_experts.push_back(e);
+            else full_in.placement.cold_expert_indices.push_back(e);
+          }
+          interfaces::ExpertRowCounts rc;
+          rc.rows_per_expert.resize(1);
+          rc.rows_per_expert[0] = plan::bound_rows_per_expert(
+              moe_d.n_experts, moe_d.top_k, rows, full_in.placement.gpu_experts,
+              full_in.placement.cold_expert_indices, touch);
+          rc.counted_by = interfaces::BytesCountedBy::bound;
+          full_in.expert_rows = &rc;
+
+          interfaces::LayerWork full_lw;
+          models::build_layer_work_into(full_in, moe_d, full_lw);
+
+          interfaces::LayerWorkInput scalar_in;
+          scalar_in.layer_index = 0;
+          scalar_in.shape = full_in.shape;
+          scalar_in.placement = full_in.placement;
+          scalar_in.placement.gpu_experts.clear();
+          scalar_in.placement.cold_expert_indices.clear();
+          scalar_in.expert_rows = nullptr;
+          scalar_in.scalar_experts =
+              plan::scalar_expert_summary(moe_d.n_experts, moe_d.top_k, rows, resident, touch);
+
+          interfaces::LayerWork scalar_lw;
+          models::build_layer_work_into(scalar_in, moe_d, scalar_lw);
+
+          if (!full_lw.valid || !scalar_lw.valid || full_lw.stages.size() != scalar_lw.stages.size() ||
+              full_lw.routing_counted_by != scalar_lw.routing_counted_by) {
+            scalar_eq_ok = false;
+            break;
+          }
+          for (size_t si = 0; si < full_lw.stages.size(); ++si) {
+            const auto& a = full_lw.stages[si];
+            const auto& b = scalar_lw.stages[si];
+            if (a.stage_id != b.stage_id || a.device != b.device || a.kernel != b.kernel ||
+                a.depends_on != b.depends_on || a.needs_sync != b.needs_sync ||
+                a.needs_copy_start != b.needs_copy_start || a.releases_weight_buffer != b.releases_weight_buffer ||
+                std::fabs(a.bytes - b.bytes) > 1e-6 * std::max(1.0, a.bytes) ||
+                std::fabs(a.flops - b.flops) > 1e-6 * std::max(1.0, a.flops)) {
+              scalar_eq_ok = false;
+              break;
+            }
+            if (a.stage_id == "moe_cpu") {
+              // Executor mode populates per-expert CpuWorkItem list; scalar pricing mode skips it.
+              if (a.cpu_items.empty() || !b.cpu_items.empty()) {
+                scalar_eq_ok = false;
+                break;
+              }
+            }
+          }
+          if (!scalar_eq_ok) break;
+        }
+        if (!scalar_eq_ok) break;
+      }
+      if (!scalar_eq_ok) break;
+    }
+    check(scalar_eq_ok,
+          "scalar (E[D], E[T]) pricing mode matches full per-expert layer_work across all cold_paths, residencies, and rows");
+
+    // Invalid scalar_experts refuses cleanly.
+    interfaces::LayerWorkInput bad_in;
+    bad_in.layer_index = 0;
+    bad_in.shape.rows = 1;
+    bad_in.shape.context_pos = 0;
+    bad_in.placement.gpu_kv_positions = 4096;
+    bad_in.scalar_experts = interfaces::LayerWorkInput::ScalarExpertSummary{70, 1.0, 8.0, 0.0, 0.0};
+    interfaces::LayerWork bad_lw;
+    models::build_layer_work_into(bad_in, moe_d, bad_lw);
+    check(!bad_lw.valid, "scalar_experts with resident_count > n_experts refuses cleanly");
+  }
+
   return flyx::test::finish("layer_work_test");
 }

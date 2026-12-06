@@ -107,11 +107,50 @@ bool copy_fused_requests(const BakedState& baked, int layer, const PassShape& sh
   return true;
 }
 
+double qsa_physical_host_kv_bound(const interfaces::LayerWorkInput& in, const interfaces::LayerWork& dst) {
+  int64_t host_avail = 0;
+  if (in.shape.fused_request_count > 0) {
+    for (int i = 0; i < in.shape.fused_request_count; ++i) {
+      const auto& rq = in.shape.fused_requests[size_t(i)];
+      if (rq.rows <= 0 || rq.context_pos < 0) continue;
+      host_avail += std::max<int64_t>(0, rq.context_pos + int64_t(rq.rows) - int64_t(rq.gpu_kv_positions));
+    }
+  } else {
+    host_avail = std::max<int64_t>(
+        0, int64_t(in.shape.context_pos) + int64_t(in.shape.rows) - int64_t(in.placement.gpu_kv_positions));
+  }
+  return std::min(double(host_avail), std::max(0.0, dst.gpu_attention_pairs));
+}
+
+bool invoke_layer_work(const LayerWorkIntoFn& into_fn, const LayerWorkFn& val_fn, int layer,
+                       const interfaces::LayerWorkInput& in, interfaces::LayerWork& dst,
+                       std::vector<interfaces::WorkStage>* stage_pool, std::string* err) {
+  if (into_fn) {
+    if (!into_fn(layer, in, dst, stage_pool)) {
+      if (err) *err = "unmeasured scope: no layer work for layer " + std::to_string(layer);
+      return false;
+    }
+  } else {
+    auto lw = val_fn(layer, in);
+    if (!lw) {
+      if (err) *err = "unmeasured scope: no layer work for layer " + std::to_string(layer);
+      return false;
+    }
+    dst = std::move(*lw);
+  }
+  if (!dst.valid) {
+    if (err) *err = "unmeasured scope: invalid layer work for layer " + std::to_string(layer) + ": " + dst.error;
+    return false;
+  }
+  return true;
+}
+
 }  // namespace
 
 const char* PassPricer::implementation_name() { return "layer_work_plus_stage_schedule_plus_l1_bounds"; }
 
 void PassPricer::init_from(const BakedState& baked, const SpeedTable& speed, BatchKind kind) {
+  residency_valid_ = baked.validate_expert_residency(&residency_validation_err_);
   filtered_speed_ = speed;
   filtered_speed_.measurement_series.erase(
       std::remove_if(filtered_speed_.measurement_series.begin(), filtered_speed_.measurement_series.end(),
@@ -155,7 +194,9 @@ PassPricer::PassPricer(const PassPricer& o)
       branch_points_fn_(o.branch_points_fn_),
       touch_(o.touch_),
       buffer_count_(o.buffer_count_),
-      dtypes_(o.dtypes_) {}
+      dtypes_(o.dtypes_),
+      residency_valid_(o.residency_valid_),
+      residency_validation_err_(o.residency_validation_err_) {}
 
 PassPricer& PassPricer::operator=(const PassPricer& o) {
   if (this == &o) return *this;
@@ -169,6 +210,8 @@ PassPricer& PassPricer::operator=(const PassPricer& o) {
   touch_ = o.touch_;
   buffer_count_ = o.buffer_count_;
   dtypes_ = o.dtypes_;
+  residency_valid_ = o.residency_valid_;
+  residency_validation_err_ = o.residency_validation_err_;
   return *this;
 }
 
@@ -182,7 +225,9 @@ PassPricer::PassPricer(PassPricer&& o) noexcept
       branch_points_fn_(std::move(o.branch_points_fn_)),
       touch_(std::move(o.touch_)),
       buffer_count_(o.buffer_count_),
-      dtypes_(o.dtypes_) {}
+      dtypes_(o.dtypes_),
+      residency_valid_(o.residency_valid_),
+      residency_validation_err_(std::move(o.residency_validation_err_)) {}
 
 PassPricer& PassPricer::operator=(PassPricer&& o) noexcept {
   if (this == &o) return *this;
@@ -196,6 +241,8 @@ PassPricer& PassPricer::operator=(PassPricer&& o) noexcept {
   touch_ = std::move(o.touch_);
   buffer_count_ = o.buffer_count_;
   dtypes_ = o.dtypes_;
+  residency_valid_ = o.residency_valid_;
+  residency_validation_err_ = std::move(o.residency_validation_err_);
   return *this;
 }
 
@@ -272,12 +319,18 @@ bool PassPricer::build_single_pass_work(const OffloadPlan& plan, const PassShape
     in.shape.kv_dtype = dtypes_.kv;
     if (!copy_fused_requests(*baked_, l, shape, in.shape, in.placement.host_kv_copy_bytes_per_pos, err)) return false;
     if (experts > 0) in.expert_rows = &routing;
-    if (layer_work_into_) {
-      if (!layer_work_into_(l, in, out_layers[size_t(l)], stage_pool) || !out_layers[size_t(l)].valid) return false;
-    } else {
-      auto lw = layer_work_(l, in);
-      if (!lw || !lw->valid) return false;
-      out_layers[size_t(l)] = std::move(*lw);
+    if (!invoke_layer_work(layer_work_into_, layer_work_, l, in, out_layers[size_t(l)], stage_pool, err)) return false;
+    auto& dst = out_layers[size_t(l)];
+    if (dst.access_pattern_counted_by == interfaces::BytesCountedBy::estimate &&
+        !in.placement.measured_gpu_pcie_kv_positions && !in.placement.measured_cpu_positions &&
+        in.placement.cpu_kv_begin == in.placement.cpu_kv_end) {
+      in.placement.measured_cpu_positions = 0.0;
+      in.placement.measured_gpu_pcie_kv_positions = qsa_physical_host_kv_bound(in, dst);
+      if (stage_pool) {
+        for (auto& s : dst.stages) stage_pool->push_back(std::move(s));
+        dst.stages.clear();
+      }
+      if (!invoke_layer_work(layer_work_into_, layer_work_, l, in, dst, stage_pool, err)) return false;
     }
   }
   if (out_layers.size() > size_t(layers)) out_layers.resize(size_t(layers));
@@ -318,10 +371,30 @@ PricedTime PassPricer::passes_time(const OffloadPlan& plan, std::span<const Pass
     out.missing = "unmeasured scope: no layer work source for layer work";
     return out;
   }
+  if (!residency_valid_) {
+    out.missing = residency_validation_err_.empty() ? "invalid baked state expert residency" : residency_validation_err_;
+    return out;
+  }
 
   PassPricerScratch local_scratch;
   PassPricerScratch& sc = scratch ? *scratch : local_scratch;
-  if (sc.routing.rows_per_expert.size() < size_t(layers)) sc.routing.rows_per_expert.resize(size_t(layers));
+  const bool use_scalar_experts = static_cast<bool>(layer_work_into_);
+  if (use_scalar_experts) {
+    if (sc.scalar_routing.size() < size_t(layers)) sc.scalar_routing.resize(size_t(layers));
+  } else {
+    if (sc.routing.rows_per_expert.size() < size_t(layers)) sc.routing.rows_per_expert.resize(size_t(layers));
+  }
+
+  // If caller did not pass precomputed_inputs (e.g. direct plan::price()),
+  // resolve per-layer placement inputs ONCE per call instead of per pass!
+  std::span<const interfaces::LayerPlacementInput> active_inputs = precomputed_inputs;
+  if (active_inputs.size() < size_t(layers)) {
+    sc.local_inputs.resize(size_t(layers));
+    for (int l = 0; l < layers; ++l) {
+      sc.local_inputs[size_t(l)] = resolved_layer_input(plan, l, quote);
+    }
+    active_inputs = sc.local_inputs;
+  }
 
   bool any_estimate_routing = false;
   bool any_estimate_access = false;
@@ -342,13 +415,7 @@ PricedTime PassPricer::passes_time(const OffloadPlan& plan, std::span<const Pass
     }
     const bool reuse_routing = (shape.rows == last_routing_rows);
     for (int l = 0; l < layers; ++l) {
-      const interfaces::LayerPlacementInput* input_ptr = nullptr;
-      if (size_t(l) < precomputed_inputs.size()) {
-        input_ptr = &precomputed_inputs[size_t(l)];
-      } else {
-        sc.work_input.placement = resolved_layer_input(plan, l, quote);
-        input_ptr = &sc.work_input.placement;
-      }
+      const interfaces::LayerPlacementInput* input_ptr = &active_inputs[size_t(l)];
       const LayerStatic st =
           (l >= 0 && size_t(l) < baked_->layer_static.size()) ? baked_->layer_static[size_t(l)] : LayerStatic{};
       const int experts = std::max(0, st.experts);
@@ -359,14 +426,18 @@ PricedTime PassPricer::passes_time(const OffloadPlan& plan, std::span<const Pass
           out.missing = "unmeasured scope: unknown expert dims for layer " + std::to_string(l);
           return false;
         }
-        bound_rows_per_expert_into(experts, st.top_k, shape.rows, input_ptr->gpu_experts,
-                                   input_ptr->cold_expert_indices, touch, sc.routing.rows_per_expert[size_t(l)]);
-        sc.routing.counted_by = (touch.kind == ExpertTouchKind::measured_mean) ? interfaces::BytesCountedBy::measurement
-                                                                               : interfaces::BytesCountedBy::bound;
+        if (use_scalar_experts) {
+          sc.scalar_routing[size_t(l)] = scalar_expert_summary(experts, st.top_k, shape.rows, resident, touch);
+        } else {
+          bound_rows_per_expert_into(experts, st.top_k, shape.rows, input_ptr->gpu_experts,
+                                     input_ptr->cold_expert_indices, touch, sc.routing.rows_per_expert[size_t(l)]);
+          sc.routing.counted_by = (touch.kind == ExpertTouchKind::measured_mean) ? interfaces::BytesCountedBy::measurement
+                                                                                 : interfaces::BytesCountedBy::bound;
+        }
       }
-      // Reuse sc.work_input to avoid copying LayerPlacementInput vectors when possible.
+      // Reuse sc.work_input without copying 256-expert index vectors on the scalar pricing path.
       sc.work_input.layer_index = l;
-      if (input_ptr != &sc.work_input.placement) {
+      {
         sc.work_input.placement.gpu_kv_positions = input_ptr->gpu_kv_positions;
         sc.work_input.placement.cpu_kv_begin = input_ptr->cpu_kv_begin;
         sc.work_input.placement.cpu_kv_end = input_ptr->cpu_kv_end;
@@ -374,9 +445,18 @@ PricedTime PassPricer::passes_time(const OffloadPlan& plan, std::span<const Pass
         sc.work_input.placement.kv_bytes_per_pos = input_ptr->kv_bytes_per_pos;
         sc.work_input.placement.has_host_kv_copy = input_ptr->has_host_kv_copy;
         sc.work_input.placement.host_kv_copy_bytes_per_pos = input_ptr->host_kv_copy_bytes_per_pos;
-        sc.work_input.placement.gpu_experts.assign(input_ptr->gpu_experts.begin(), input_ptr->gpu_experts.end());
-        sc.work_input.placement.cold_expert_indices.assign(input_ptr->cold_expert_indices.begin(),
-                                                           input_ptr->cold_expert_indices.end());
+        if (use_scalar_experts) {
+          sc.work_input.placement.gpu_experts.clear();
+          sc.work_input.placement.cold_expert_indices.clear();
+        } else {
+          if (sc.work_input.placement.gpu_experts != input_ptr->gpu_experts) {
+            sc.work_input.placement.gpu_experts.assign(input_ptr->gpu_experts.begin(), input_ptr->gpu_experts.end());
+          }
+          if (sc.work_input.placement.cold_expert_indices != input_ptr->cold_expert_indices) {
+            sc.work_input.placement.cold_expert_indices.assign(input_ptr->cold_expert_indices.begin(),
+                                                               input_ptr->cold_expert_indices.end());
+          }
+        }
         sc.work_input.placement.cold_path = input_ptr->cold_path;
         sc.work_input.placement.stream_weights = input_ptr->stream_weights;
         sc.work_input.placement.weight_on_disk = input_ptr->weight_on_disk;
@@ -398,25 +478,28 @@ PricedTime PassPricer::passes_time(const OffloadPlan& plan, std::span<const Pass
                                sc.work_input.placement.host_kv_copy_bytes_per_pos, &out.missing)) {
         return false;
       }
-      sc.work_input.expert_rows = (experts > 0) ? &sc.routing : nullptr;
+      if (use_scalar_experts && experts > 0) {
+        sc.work_input.expert_rows = nullptr;
+        sc.work_input.scalar_experts = sc.scalar_routing[size_t(l)];
+      } else {
+        sc.work_input.expert_rows = (experts > 0) ? &sc.routing : nullptr;
+        sc.work_input.scalar_experts = std::nullopt;
+      }
 
       interfaces::LayerWork& dst = work[size_t(l)];
-      if (layer_work_into_) {
-        if (!layer_work_into_(l, sc.work_input, dst, &sc.stage_pool)) {
-          out.missing = "unmeasured scope: no layer work for layer " + std::to_string(l);
-          return false;
-        }
-      } else {
-        auto lw = layer_work_(l, sc.work_input);
-        if (!lw) {
-          out.missing = "unmeasured scope: no layer work for layer " + std::to_string(l);
-          return false;
-        }
-        dst = std::move(*lw);
-      }
-      if (!dst.valid) {
-        out.missing = "unmeasured scope: invalid layer work for layer " + std::to_string(l) + ": " + dst.error;
+      if (!invoke_layer_work(layer_work_into_, layer_work_, l, sc.work_input, dst, &sc.stage_pool, &out.missing)) {
         return false;
+      }
+      if (dst.access_pattern_counted_by == interfaces::BytesCountedBy::estimate &&
+          !input_ptr->measured_gpu_pcie_kv_positions && !input_ptr->measured_cpu_positions &&
+          sc.work_input.placement.cpu_kv_begin == sc.work_input.placement.cpu_kv_end) {
+        sc.work_input.placement.measured_cpu_positions = 0.0;
+        sc.work_input.placement.measured_gpu_pcie_kv_positions = qsa_physical_host_kv_bound(sc.work_input, dst);
+        for (auto& s : dst.stages) sc.stage_pool.push_back(std::move(s));
+        dst.stages.clear();
+        if (!invoke_layer_work(layer_work_into_, layer_work_, l, sc.work_input, dst, &sc.stage_pool, &out.missing)) {
+          return false;
+        }
       }
       if (strip_weight_uploads) {
         for (auto& stg : dst.stages) {
@@ -502,9 +585,10 @@ PricedTime PassPricer::passes_time(const OffloadPlan& plan, std::span<const Pass
       streaming_schedule_begin(stream, sc.schedule, plan, buffer_count_, filtered_speed_, layers, total_rows,
                                passes.front().context_pos, baked_->cpu_threads, forced_keep_dev, forced_prefix_start,
                                forced_prefix_need);
-      for (size_t pi = 0; pi < passes.size(); ++pi) {
+
+      auto step_single = [&](size_t pi) -> bool {
         const PassShape& shape = passes[pi];
-        if (!build_one_pass(shape, sc.per_pass_work[0], /*strip_weight_uploads=*/false)) return out;
+        if (!build_one_pass(shape, sc.per_pass_work[0], /*strip_weight_uploads=*/false)) return false;
         const ChunkView cv{shape.context_pos, shape.context_pos + shape.rows, shape.rows, &sc.per_pass_work[0],
                            int(pi)};
         const bool collect_this = (bounds_out != nullptr) &&
@@ -515,9 +599,304 @@ PricedTime PassPricer::passes_time(const OffloadPlan& plan, std::span<const Pass
                                      series_index_, /*peaks=*/nullptr, shape.phase, kUnitTag, kUnitTag,
                                      /*measured_time_diffs=*/nullptr, &time_, collect_this, precomputed_pkey)) {
           out.missing = stream.fail_reason.empty() ? "unmeasured scope: pass has no price" : stream.fail_reason;
-          return out;
+          return false;
+        }
+        return true;
+      };
+
+      auto probe_pass = [&](size_t pi, std::vector<ScheduleScratch::StageSeg>* affine_buf,
+                            IsolatedPassProbe& res, bool append_affine = false) -> bool {
+        const PassShape& shape = passes[pi];
+        if (!build_one_pass(shape, sc.per_pass_work[0], /*strip_weight_uploads=*/false)) return false;
+        const ChunkView cv{shape.context_pos, shape.context_pos + shape.rows, shape.rows, &sc.per_pass_work[0],
+                           int(pi)};
+        res = streaming_schedule_probe_isolated_pass(
+            stream, sc.schedule, cv, /*is_first_chunk=*/pi == 0, /*is_last_chunk=*/pi + 1 == passes.size(), plan,
+            buffer_count_, filtered_speed_, series_index_, shape.phase, kUnitTag, kUnitTag, &time_, precomputed_pkey,
+            affine_buf, append_affine);
+        if (!res.ok) {
+          out.missing = res.fail_reason.empty() ? "unmeasured scope: pass has no price" : res.fail_reason;
+          return false;
+        }
+        return true;
+      };
+
+      auto stream_ready_for_affine = [&]() -> bool {
+        const double max_other =
+            std::max({stream.t_cpu, stream.t_h2d, stream.t_d2h, stream.t_disk, stream.t_host, stream.t_ram});
+        if (max_other > stream.t_gpu + 1e-12) return false;
+        for (double kv_end : sc.schedule.prev_pass_kv_end) {
+          if (kv_end > stream.t_gpu + 1e-12) return false;
+        }
+        for (double sf : sc.schedule.slot_free) {
+          if (sf > stream.t_gpu + 1e-12) return false;
+        }
+        if (!stream.ram_shared) {
+          if (stream.has_pruned_gap && stream.pruned_gap_hi > stream.t_gpu + 1e-12) return false;
+          for (const auto& iv : sc.schedule.ram_used) {
+            if (iv.end > stream.t_gpu + 1e-12) return false;
+          }
+        }
+        return true;
+      };
+
+      // Exact O(log M) affine collapse for uniform-width, uniform-step pass runs
+      // (both shared-RAM and tracked-RAM modes): mathematically identical to
+      // stepping every pass sequentially (zero approximation, zero allocs).
+      const bool need_all_bounds = (bounds_out != nullptr) && (passes.size() <= PassPricerScratch::kMaxWindowPasses);
+      const bool need_end_bounds = (bounds_out != nullptr) && !need_all_bounds;
+      const bool need_last_step = need_end_bounds || stream.vertical;
+      const bool can_affine = !need_all_bounds && passes.size() >= 3;
+      size_t pi = 0;
+      while (pi < passes.size()) {
+        if (!can_affine || (stream.vertical && pi == 0) ||
+            (need_last_step && pi + 1 == passes.size()) || (need_end_bounds && pi == 0) ||
+            !passes[pi].requests.empty() || pi + 2 >= passes.size()) {
+          if (!step_single(pi)) return out;
+          if (stream.watermark_breached) break;
+          ++pi;
+          continue;
+        }
+        // Detect uniform (period=1) OR periodic (period P in [2..16], e.g. unaligned
+        // w < prefill_align) repeating pass runs: mathematically identical to stepping
+        // every pass sequentially (zero approximation, zero allocs).
+        const size_t max_run_end = need_last_step ? (passes.size() - 2) : (passes.size() - 1);
+        size_t period = 1;
+        size_t n_blocks = 1;
+        auto measure_period = [&](size_t P) -> size_t {
+          if (pi + 3 * P - 1 > max_run_end) return 0;
+          const int stride_c = passes[pi + P].context_pos - passes[pi].context_pos;
+          if (stride_c < 0) return 0;
+          for (size_t j = 0; j < P; ++j) {
+            if (!passes[pi + j].requests.empty()) return 0;
+          }
+          size_t b = 1;
+          while (pi + (b + 1) * P - 1 <= max_run_end) {
+            bool match = true;
+            for (size_t j = 0; j < P; ++j) {
+              const auto& ref = passes[pi + j];
+              const auto& cur = passes[pi + b * P + j];
+              if (cur.rows != ref.rows || cur.phase != ref.phase || !cur.requests.empty() ||
+                  int64_t(cur.context_pos) - int64_t(ref.context_pos) != int64_t(b) * int64_t(stride_c)) {
+                match = false;
+                break;
+              }
+            }
+            if (!match) break;
+            ++b;
+          }
+          return b;
+        };
+        n_blocks = measure_period(1);
+        if (n_blocks < 3) {
+          for (size_t P = 2; P <= 16; ++P) {
+            const size_t nb = measure_period(P);
+            if (nb >= 3) {
+              period = P;
+              n_blocks = nb;
+              break;
+            }
+          }
+        }
+        if (n_blocks < 3) {
+          if (!step_single(pi)) return out;
+          if (stream.watermark_breached) break;
+          ++pi;
+          continue;
+        }
+
+        auto probe_block = [&](size_t blk, std::vector<ScheduleScratch::StageSeg>* affine_buf,
+                               IsolatedPassProbe& res) -> bool {
+          const size_t base_pi = pi + blk * period;
+          if (period == 1) {
+            return probe_pass(base_pi, affine_buf, res, false);
+          }
+          if (affine_buf) affine_buf->clear();
+          res = IsolatedPassProbe{};
+          res.ok = true;
+          res.self_contained = true;
+          res.all_proven = true;
+          res.argmax_hash = 14695981039346656037ull;
+          res.end_cpu = -1e9;
+          res.end_h2d = -1e9;
+          res.end_d2h = -1e9;
+          res.end_disk = -1e9;
+          res.end_host = -1e9;
+          res.end_ram = -1e9;
+          sc.schedule.block_kv_end.assign(size_t(stream.n_layers), -1.0);
+          sc.schedule.block_slot_free.assign(sc.schedule.slot_free.size(), 0.0);
+          sc.schedule.block_ram_used.clear();
+          double total_ms = 0.0;
+          double total_noise = 0.0;
+          for (size_t j = 0; j < period; ++j) {
+            IsolatedPassProbe sub;
+            if (!probe_pass(base_pi + j, affine_buf, sub, /*append_affine=*/j > 0)) return false;
+            if (!sub.self_contained) {
+              res.self_contained = false;
+              return true;
+            }
+            const double prefix = total_ms;
+            total_ms += sub.ms;
+            total_noise += sub.noise_ms;
+            if (sub.has_estimates) res.has_estimates = true;
+            if (!sub.all_proven) res.all_proven = false;
+            res.argmax_hash ^= sub.argmax_hash;
+            res.argmax_hash *= 1099511628211ull;
+            auto merge_opt = [prefix](double& dst, double v) {
+              if (v > -1e8) dst = std::max(dst, prefix + v);
+            };
+            merge_opt(res.end_cpu, sub.end_cpu);
+            merge_opt(res.end_h2d, sub.end_h2d);
+            merge_opt(res.end_d2h, sub.end_d2h);
+            merge_opt(res.end_disk, sub.end_disk);
+            merge_opt(res.end_host, sub.end_host);
+            merge_opt(res.end_ram, sub.end_ram);
+            for (size_t l = 0; l < sc.schedule.block_kv_end.size() && l < sc.schedule.probe_kv_end.size(); ++l) {
+              if (sc.schedule.probe_kv_end[l] >= 0.0) {
+                sc.schedule.block_kv_end[l] = prefix + sc.schedule.probe_kv_end[l];
+              }
+            }
+            for (size_t si = 0; si < sc.schedule.block_slot_free.size() && si < sc.schedule.probe_slot_free.size();
+                 ++si) {
+              if (sc.schedule.probe_slot_free[si] > 0.0) {
+                sc.schedule.block_slot_free[si] =
+                    std::max(sc.schedule.block_slot_free[si], prefix + sc.schedule.probe_slot_free[si]);
+              }
+            }
+            if (!stream.ram_shared) {
+              if (sc.schedule.block_ram_used.size() + sc.schedule.probe_ram_used.size() >
+                  sc.schedule.block_ram_used.capacity()) {
+                res.self_contained = false;
+                return true;
+              }
+              for (const auto& iv : sc.schedule.probe_ram_used) {
+                sc.schedule.block_ram_used.push_back({prefix + iv.start, prefix + iv.end, iv.rate});
+              }
+            }
+          }
+          sc.schedule.probe_kv_end.swap(sc.schedule.block_kv_end);
+          sc.schedule.probe_slot_free.swap(sc.schedule.block_slot_free);
+          if (!stream.ram_shared) sc.schedule.probe_ram_used.swap(sc.schedule.block_ram_used);
+          res.ms = total_ms;
+          res.noise_ms = total_noise;
+          return true;
+        };
+
+        auto step_block = [&](size_t blk) -> bool {
+          const size_t base_pi = pi + blk * period;
+          for (size_t j = 0; j < period; ++j) {
+            if (!step_single(base_pi + j)) return false;
+            if (stream.watermark_breached) return true;
+          }
+          return true;
+        };
+
+        // Fixed stack for zero-alloc chronological divide-and-conquer over blocks [0, n_blocks - 1].
+        std::pair<size_t, size_t> stack[64];
+        int sp = 0;
+        stack[sp++] = {0, n_blocks - 1};
+        while (sp > 0) {
+          const auto [a, b] = stack[--sp];
+          if (b - a < 2 || !stream_ready_for_affine()) {
+            for (size_t k = a; k <= b; ++k) {
+              if (!step_block(k)) return out;
+              if (stream.watermark_breached) break;
+            }
+            if (stream.watermark_breached) break;
+            continue;
+          }
+          const size_t mid = a + (b - a) / 2;
+          IsolatedPassProbe pa, pm, pb;
+          if (!probe_block(a, &sc.schedule.affine_a, pa)) return out;
+          if (!pa.self_contained) {
+            for (size_t k = a; k <= b; ++k) {
+              if (!step_block(k)) return out;
+              if (stream.watermark_breached) break;
+            }
+            if (stream.watermark_breached) break;
+            continue;
+          }
+          if (!probe_block(mid, &sc.schedule.affine_mid, pm)) return out;
+          bool affine_ok = pm.self_contained && pm.argmax_hash == pa.argmax_hash &&
+                           pm.has_estimates == pa.has_estimates && pm.all_proven == pa.all_proven &&
+                           sc.schedule.affine_mid.size() == sc.schedule.affine_a.size();
+          if (affine_ok) {
+            if (!probe_block(b, &sc.schedule.affine_b, pb)) return out;
+            affine_ok = pb.self_contained && pb.argmax_hash == pa.argmax_hash &&
+                        pb.has_estimates == pa.has_estimates && pb.all_proven == pa.all_proven &&
+                        sc.schedule.affine_b.size() == sc.schedule.affine_a.size();
+          }
+          size_t kink_split = mid;
+          if (affine_ok) {
+            const double frac = double(mid - a) / double(b - a);
+            const double exp_ms = pa.ms + frac * (pb.ms - pa.ms);
+            const double exp_noise = pa.noise_ms + frac * (pb.noise_ms - pa.noise_ms);
+            if (std::fabs(pm.ms - exp_ms) > 1e-9 * std::max(1.0, std::max(pa.ms, pb.ms)) ||
+                std::fabs(pm.noise_ms - exp_noise) > 1e-9 * std::max(1.0, std::max(pa.noise_ms, pb.noise_ms))) {
+              affine_ok = false;
+            }
+          }
+          if (affine_ok) {
+            const double frac = double(mid - a) / double(b - a);
+            const size_t ns = sc.schedule.affine_a.size();
+            bool all_linear_w = true;
+            size_t earliest_exit = b;
+            for (size_t s = 0; s < ns; ++s) {
+              const auto& sa = sc.schedule.affine_a[s];
+              const auto& sm = sc.schedule.affine_mid[s];
+              const auto& sb = sc.schedule.affine_b[s];
+              if (sa.seg_tag != sm.seg_tag || sa.seg_tag != sb.seg_tag) {
+                affine_ok = false;
+                if (sa.seg_tag == 1 && sm.seg_tag != 1) earliest_exit = a;
+                break;
+              }
+              const double exp_w = sa.work + frac * (sb.work - sa.work);
+              const double w_tol = 1e-9 * std::max(1.0, std::max(sa.work, sb.work));
+              if (std::fabs(sm.work - exp_w) > w_tol) {
+                affine_ok = false;
+                all_linear_w = false;
+                break;
+              }
+              if (std::fabs(sb.work - sa.work) > w_tol) {
+                // Non-constant stage work across [a, b]: require both endpoints inside
+                // each other's continuous affine TimeSource segment (no point/kink inside).
+                const double tol_a = 1e-12 * std::max(1.0, std::max(sa.work, sb.work));
+                if (sb.work < sa.seg_w_lo - tol_a || sb.work > sa.seg_w_hi + tol_a ||
+                    sa.work < sb.seg_w_lo - tol_a || sa.work > sb.seg_w_hi + tol_a) {
+                  affine_ok = false;
+                  if (all_linear_w && sb.work > sa.work && sa.seg_w_hi >= sa.work && sa.seg_w_hi < sb.work) {
+                    const double steps = (sa.seg_w_hi - sa.work) * double(b - a) / (sb.work - sa.work);
+                    const size_t k_exit = a + size_t(std::max(0.0, std::floor(steps)));
+                    if (k_exit < earliest_exit) earliest_exit = k_exit;
+                  }
+                }
+              }
+            }
+            if (!affine_ok && all_linear_w && earliest_exit >= a && earliest_exit < b) {
+              kink_split = earliest_exit;
+            }
+          }
+          if (affine_ok) {
+            const double count = double(b - a + 1);
+            streaming_schedule_advance_affine_run(stream, sc.schedule, 0.5 * count * (pa.ms + pb.ms),
+                                                  0.5 * count * (pa.noise_ms + pb.noise_ms), pb);
+          } else if (kink_split == a) {
+            if (!step_block(a)) return out;
+            if (stream.watermark_breached) break;
+            if (a + 1 <= b) stack[sp++] = {a + 1, b};
+          } else if (sp + 2 <= 64) {
+            // Push right half first so left half executes first (chronological order).
+            stack[sp++] = {kink_split + 1, b};
+            stack[sp++] = {a, kink_split};
+          } else {
+            for (size_t k = a; k <= b; ++k) {
+              if (!step_block(k)) return out;
+              if (stream.watermark_breached) break;
+            }
+          }
         }
         if (stream.watermark_breached) break;
+        pi += n_blocks * period;
       }
       if (!stream.watermark_breached) break;
       bool updated = false;
@@ -554,7 +933,14 @@ PricedTime PassPricer::passes_time(const OffloadPlan& plan, std::span<const Pass
     }
     out.ok = true;
     out.ms = priced.ms;
+    out.noise_ms = priced.noise_ms;
     out.proven = priced.all_proven && !priced.has_estimates && !any_estimate_routing && !any_estimate_access;
+    if (!out.proven) {
+      out.missing = std::string("unproven: all_proven=") + (priced.all_proven ? "1" : "0") +
+                    " has_est=" + (priced.has_estimates ? "1" : "0") +
+                    " est_routing=" + (any_estimate_routing ? "1" : "0") +
+                    " est_access=" + (any_estimate_access ? "1" : "0");
+    }
     if (bounds_out != nullptr) *bounds_out = std::move(priced.stage_time_bounds);
     return out;
   }
@@ -592,7 +978,14 @@ PricedTime PassPricer::passes_time(const OffloadPlan& plan, std::span<const Pass
   }
   out.ok = true;
   out.ms = priced.ms;
+  out.noise_ms = priced.noise_ms;
   out.proven = priced.all_proven && !priced.has_estimates && !any_estimate_routing && !any_estimate_access;
+  if (!out.proven) {
+    out.missing = std::string("unproven: all_proven=") + (priced.all_proven ? "1" : "0") +
+                  " has_est=" + (priced.has_estimates ? "1" : "0") +
+                  " est_routing=" + (any_estimate_routing ? "1" : "0") +
+                  " est_access=" + (any_estimate_access ? "1" : "0");
+  }
   if (bounds_out != nullptr) *bounds_out = std::move(priced.stage_time_bounds);
   return out;
 }
@@ -610,6 +1003,7 @@ std::vector<SeriesBreakpoint> PassPricer::breakpoints() const {
     bp.is_rows = (ls.varies == MeasurementSeries::Varies::rows);
     bp.fixed_rows = ls.fixed_rows;
     bp.fixed_context_pos = ls.fixed_context_pos;
+    bp.rows_interpolable = ls.rows_interpolable;
     for (const auto& p : ls.points) {
       if (bp.is_rows) bp.rows.push_back(p.rows);
       else bp.context_lengths.push_back(p.context_length);

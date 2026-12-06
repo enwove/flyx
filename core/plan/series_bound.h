@@ -83,13 +83,17 @@ struct WorkBoundResult {
   bool has_series = false;
   bool found = false;
   bool is_bound = false;
-  double ms = 0;  // conservative price: max_ms of the exact point or bound
+  double ms = 0;        // conservative price: max_ms of the exact point or bound
+  double noise_ms = 0;  // min-max spread of the measured point(s) this bound is read from
   double work = 0;
   double linear_interp_ms = 0;
   std::string bound_from_samples;
   int sample_count = 0;  // < 2: prices but never authorizes (unknown noise)
   double min_ms = 0;
   double max_ms = 0;
+  double seg_w_lo = 0;
+  double seg_w_hi = 0;
+  int seg_tag = 0;
 };
 
 struct TransferLookupResult {
@@ -97,10 +101,13 @@ struct TransferLookupResult {
   bool found = false;
   bool is_bound = false;
   double ms = 0;
+  double noise_ms = 0;
   double linear_interp_ms = 0;
   std::string bound_from_samples;
   int sample_count = 0;      // < 2: prices but never authorizes (unknown noise)
   bool physical_violation = false;  // priced/bound time below physical_min_transfer_ms
+  double seg_w_lo = 0;
+  double seg_w_hi = 0;
 };
 
 bool is_measured_transfer_rate(const SpeedTableValue& v);

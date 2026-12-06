@@ -200,6 +200,22 @@ struct LayerWorkInput {
   LayerPlacementInput placement;
   ExecutionShape shape;
   const ExpertRowCounts* expert_rows = nullptr;
+  // Optional scalar MoE routing summary (Section 6: E[D] and E[T]) for pricing:
+  // when engaged, build_layer_work_into computes the exact same MoE stages and
+  // formulas directly from scalar (hot/cold distinct & routed rows) without
+  // building per-expert vectors or CpuWorkItem lists (residency index sets are
+  // validated once when BakedState is built). Executor paths leave this empty
+  // and build full per-expert CpuWorkItem lists from the same layer_work code.
+  struct ScalarExpertSummary {
+    int resident_count = 0;
+    double hot_distinct = 0.0;
+    double hot_rows = 0.0;
+    double cold_distinct = 0.0;
+    double cold_rows = 0.0;
+    BytesCountedBy counted_by = BytesCountedBy::bound;
+    bool operator==(const ScalarExpertSummary&) const = default;
+  };
+  std::optional<ScalarExpertSummary> scalar_experts;
   // Optional (stage_id, kernel) variants supplied by the model or backend.
   // Unlisted stages keep kernel empty and never match a series point.
   std::vector<std::pair<std::string, std::string>> stage_kernels;

@@ -27,6 +27,9 @@ struct PrecomputedMove {
   bool proven = false;
   double move_out_ms = 0;
   double move_back_ms = 0;
+  double move_out_noise_ms = 0;
+  double move_back_noise_ms = 0;
+  bool operator==(const PrecomputedMove&) const = default;
 };
 
 // Exact breakdown of one unit's price (used by both price() and PlanTable).
@@ -35,6 +38,9 @@ struct UnitPriceBreakdown {
   double move_out_ms = 0;
   double pass_ms = 0;
   double move_back_ms = 0;
+  double move_out_noise_ms = 0;
+  double pass_noise_ms = 0;
+  double move_back_noise_ms = 0;
   std::vector<StageTimeBound> bounds;
 };
 

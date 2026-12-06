@@ -248,6 +248,9 @@ struct AttnTraffic {
   double host_read = 0, cpu_read_pos = 0;
 };
 
+void accum_gqa_pairs_closed_form(int64_t p, int64_t r, int64_t sw, int64_t cb_seg, int64_t ce_seg,
+                                 double& gpu_pairs_out, double& cpu_pairs_out);
+
 AttnTraffic gqa_traffic(const interfaces::LayerWorkInput& in, const interfaces::LayerDims& dims,
                         bool* invalid_out = nullptr, const char** error_out = nullptr) {
   AttnTraffic t;
@@ -279,16 +282,8 @@ AttnTraffic gqa_traffic(const interfaces::LayerWorkInput& in, const interfaces::
       const double tiles = double((req.rows + q_tile - 1) / q_tile);
       host_formula += tiles * double(host_n - cpu_in_host);
       cpu_read_formula += double(cpu_in_dev + cpu_in_host);
-      for (int i = 0; i < req.rows; ++i) {
-        const int64_t pos = pk + int64_t(i);
-        int64_t span = pos + 1;
-        if (dims.sliding_window > 0) span = std::min<int64_t>(span, int64_t(dims.sliding_window));
-        const int64_t lo = dims.sliding_window > 0 ? std::max<int64_t>(0, pos + 1 - int64_t(dims.sliding_window)) : 0;
-        const int64_t hi = pos + 1;
-        const int64_t cpu_n = std::max<int64_t>(0, std::min<int64_t>(hi, ce_seg) - std::max<int64_t>(lo, cb_seg));
-        t.cpu_pairs += double(cpu_n);
-        t.gpu_pairs += double(span - cpu_n);
-      }
+      accum_gqa_pairs_closed_form(pk, rk, int64_t(dims.sliding_window), int64_t(cb_seg), int64_t(ce_seg), t.gpu_pairs,
+                                  t.cpu_pairs);
     }
     if (in.placement.measured_gpu_pcie_kv_positions && *in.placement.measured_gpu_pcie_kv_positions >= 0) {
       t.host_read = *in.placement.measured_gpu_pcie_kv_positions;
@@ -325,16 +320,8 @@ AttnTraffic gqa_traffic(const interfaces::LayerWorkInput& in, const interfaces::
   } else {
     t.cpu_read_pos = double(cpu_in_dev + cpu_in_host);
   }
-  for (int i = 0; i < r; ++i) {
-    const int pos = p + i;
-    int span = pos + 1;
-    if (dims.sliding_window > 0) span = std::min(span, dims.sliding_window);
-    const int lo = dims.sliding_window > 0 ? std::max(0, pos + 1 - dims.sliding_window) : 0;
-    const int hi = pos + 1;
-    const int cpu_n = std::max(0, std::min(hi, ce_seg) - std::max(lo, cb_seg));
-    t.cpu_pairs += double(cpu_n);
-    t.gpu_pairs += double(span - cpu_n);
-  }
+  accum_gqa_pairs_closed_form(int64_t(p), int64_t(r), int64_t(dims.sliding_window), int64_t(cb_seg), int64_t(ce_seg),
+                              t.gpu_pairs, t.cpu_pairs);
   return t;
 }
 
@@ -405,6 +392,187 @@ double overlap_len(int a_lo, int a_hi, int b_lo, int b_hi) {
 
 double overlap_len64(int64_t a_lo, int64_t a_hi, int64_t b_lo, int64_t b_hi) {
   return double(std::max<int64_t>(0, std::min(a_hi, b_hi) - std::max(a_lo, b_lo)));
+}
+
+// Exact arithmetic sum of integers lo + (lo+1) + ... + hi (0 if hi < lo).
+double sum_int_range(int64_t lo, int64_t hi) {
+  if (hi < lo) return 0.0;
+  const int64_t n = hi - lo + 1;
+  return 0.5 * double(n) * double(lo + hi);
+}
+
+// Harmonic number H(n) = sum_{k=1..n} 1/k: exact direct sum for n < 64 and
+// 6-term Euler-Maclaurin expansion (< 1 ULP double precision) for n >= 64.
+double harmonic_number(int64_t n) {
+  if (n <= 0) return 0.0;
+  if (n < 64) {
+    double s = 0.0;
+    for (int64_t k = 1; k <= n; ++k) s += 1.0 / double(k);
+    return s;
+  }
+  constexpr double kEulerGamma = 0.577215664901532860606512090082402431;
+  const double dn = double(n);
+  const double inv = 1.0 / dn;
+  const double inv2 = inv * inv;
+  return std::log(dn) + kEulerGamma + 0.5 * inv -
+         inv2 * ((1.0 / 12.0) - inv2 * ((1.0 / 120.0) - inv2 * ((1.0 / 252.0) - inv2 * (1.0 / 240.0))));
+}
+
+// Closed-form O(1) piecewise arithmetic sum for causal / sliding-window GQA
+// attention pairs over positions [p, p + r), split into GPU and CPU pairs.
+// Exact match to summing each row i in [0, r) with zero per-row loop.
+void accum_gqa_pairs_closed_form(int64_t p, int64_t r, int64_t sw, int64_t cb_seg, int64_t ce_seg,
+                                 double& gpu_pairs_out, double& cpu_pairs_out) {
+  if (r <= 0) return;
+  const int64_t A = p + 1;
+  const int64_t B = p + r;
+  double total_span = 0.0;
+  if (sw <= 0 || B <= sw) {
+    total_span = sum_int_range(A, B);
+  } else if (A >= sw) {
+    total_span = double(r) * double(sw);
+  } else {
+    total_span = sum_int_range(A, sw - 1) + double(B - sw + 1) * double(sw);
+  }
+  if (cb_seg >= ce_seg) {
+    gpu_pairs_out += total_span;
+    return;
+  }
+  auto cpu_at = [sw, cb_seg, ce_seg](int64_t x) -> int64_t {
+    const int64_t lo = (sw > 0) ? std::max<int64_t>(0, x - sw) : 0;
+    return std::max<int64_t>(0, std::min(x, ce_seg) - std::max(lo, cb_seg));
+  };
+  int64_t cuts[8];
+  int nc = 0;
+  auto add_cut = [&](int64_t v) {
+    if (v > A && v <= B) cuts[nc++] = v;
+  };
+  add_cut(cb_seg);
+  add_cut(ce_seg);
+  if (sw > 0) {
+    add_cut(cb_seg + sw);
+    add_cut(ce_seg + sw);
+  }
+  std::sort(cuts, cuts + nc);
+  nc = int(std::unique(cuts, cuts + nc) - cuts);
+  double cpu_sum = 0.0;
+  int64_t cur = A;
+  for (int i = 0; i <= nc; ++i) {
+    const int64_t hi = (i < nc) ? (cuts[i] - 1) : B;
+    if (cur <= hi) {
+      const int64_t n = hi - cur + 1;
+      cpu_sum += 0.5 * double(n) * double(cpu_at(cur) + cpu_at(hi));
+      cur = hi + 1;
+    }
+  }
+  cpu_pairs_out += cpu_sum;
+  gpu_pairs_out += total_span - cpu_sum;
+}
+
+// Closed-form O(1) piecewise sum for QSA attention pairs over positions
+// [p, p + r), splitting at sliding-window, sink, QSA token_budget, and CPU KV
+// boundaries with zero per-row loops.
+void accum_qsa_pairs_closed_form(int64_t p, int64_t r, int64_t sw, int64_t sink, int64_t keep, int64_t group,
+                                 int64_t cb_seg, int64_t ce_seg, double& gpu_pairs_out, double& cpu_pairs_out,
+                                 bool& modeled_pair_split_out) {
+  if (r <= 0) return;
+  const int64_t A = p + 1;
+  const int64_t B = p + r;
+  const int64_t budget_ns = keep * group;
+  const int64_t budget = sink + budget_ns;
+  const int64_t cap = (sw > 0) ? std::min(sw, budget) : budget;
+  double total_pairs = 0.0;
+  if (cap <= 0) {
+    total_pairs = 0.0;
+  } else if (B <= cap) {
+    total_pairs = sum_int_range(A, B);
+  } else if (A >= cap) {
+    total_pairs = double(r) * double(cap);
+  } else {
+    total_pairs = sum_int_range(A, cap - 1) + double(B - cap + 1) * double(cap);
+  }
+  const int64_t min_win_lo = (sw > 0) ? std::max<int64_t>(0, A - sw) : 0;
+  if (cb_seg >= ce_seg || ce_seg <= min_win_lo || cb_seg >= B) {
+    gpu_pairs_out += total_pairs;
+    return;
+  }
+
+  auto win_lo_at = [sw](int64_t x) -> int64_t { return (sw > 0) ? std::max<int64_t>(0, x - sw) : 0; };
+  auto avail_at = [sw](int64_t x) -> int64_t { return (sw > 0) ? std::min(x, sw) : x; };
+  auto sink_take_at = [sink, avail_at](int64_t x) -> int64_t { return std::min(sink, avail_at(x)); };
+  auto nonsink_at = [avail_at, sink_take_at](int64_t x) -> int64_t { return avail_at(x) - sink_take_at(x); };
+  auto cpu_sink_at = [cb_seg, ce_seg, win_lo_at, sink_take_at](int64_t x) -> double {
+    const int64_t wl = win_lo_at(x);
+    return overlap_len64(wl, wl + sink_take_at(x), cb_seg, ce_seg);
+  };
+  auto cpu_ns_at = [cb_seg, ce_seg, win_lo_at, sink_take_at](int64_t x) -> double {
+    const int64_t wl = win_lo_at(x);
+    return overlap_len64(wl + sink_take_at(x), x, cb_seg, ce_seg);
+  };
+  auto cpu_ns_scaled_at = [budget_ns, nonsink_at, cpu_ns_at](int64_t x) -> double {
+    const int64_t ns = nonsink_at(x);
+    if (ns <= 0) return 0.0;
+    const int64_t sel = std::min(ns, budget_ns);
+    return cpu_ns_at(x) * double(sel) / double(ns);
+  };
+
+  int64_t cuts[16];
+  int nc = 0;
+  auto add_cut = [&](int64_t v) {
+    if (v > A && v <= B) cuts[nc++] = v;
+  };
+  add_cut(sink);
+  add_cut(budget);
+  add_cut(cb_seg);
+  add_cut(ce_seg);
+  add_cut(cb_seg - sink);
+  add_cut(ce_seg - sink);
+  if (sw > 0) {
+    add_cut(sw);
+    add_cut(cb_seg + sw);
+    add_cut(ce_seg + sw);
+    add_cut(cb_seg + sw - sink);
+    add_cut(ce_seg + sw - sink);
+  }
+  std::sort(cuts, cuts + nc);
+  nc = int(std::unique(cuts, cuts + nc) - cuts);
+
+  double cpu_sum = 0.0;
+  int64_t cur = A;
+  for (int i = 0; i <= nc; ++i) {
+    const int64_t hi = (i < nc) ? (cuts[i] - 1) : B;
+    if (cur > hi) continue;
+    const int64_t n = hi - cur + 1;
+    // cpu_sink is strictly affine on [cur, hi].
+    cpu_sum += 0.5 * double(n) * (cpu_sink_at(cur) + cpu_sink_at(hi));
+
+    const int64_t ns_lo = nonsink_at(cur);
+    const int64_t ns_hi = nonsink_at(hi);
+    if (ns_hi > 0) {
+      const double cns_lo = cpu_ns_at(cur);
+      const double cns_hi = cpu_ns_at(hi);
+      if (group > 0 && keep > 0 && (cns_lo > 0.0 || cns_hi > 0.0)) {
+        modeled_pair_split_out = true;
+      }
+      if (cur == hi) {
+        cpu_sum += cpu_ns_scaled_at(cur);
+      } else if (ns_lo == ns_hi || ns_hi <= budget_ns) {
+        // Either denominator is constant (x >= sw) or ratio is identically 1.0 (ns <= budget_ns):
+        // cpu_ns_scaled is strictly affine on [cur, hi].
+        cpu_sum += 0.5 * double(n) * (cpu_ns_scaled_at(cur) + cpu_ns_scaled_at(hi));
+      } else {
+        // Strictly increasing denominator nonsink(x) = x - sink > budget_ns with
+        // affine numerator cpu_ns(x) = alpha * x + beta on [cur, hi].
+        const double alpha = (cns_hi - cns_lo) / double(hi - cur);
+        const double beta = cns_lo - alpha * double(cur);
+        const double h_diff = harmonic_number(hi - sink) - harmonic_number(cur - sink - 1);
+        cpu_sum += double(budget_ns) * (alpha * double(n) + (beta + alpha * double(sink)) * h_diff);
+      }
+    }
+    cur = hi + 1;
+  }
+  cpu_pairs_out += cpu_sum;
+  gpu_pairs_out += total_pairs - cpu_sum;
 }
 
 void emit_kv_writeback(WorkContext& ctx, int mixer_done, double kv_row) {
@@ -587,32 +755,18 @@ int work_qsa_attention(WorkContext& ctx, int dep) {
   const bool fused = in.shape.fused_request_count > 0;
   bool modeled_pair_split = false;
 
-  auto accum_qsa_row = [&](int64_t pos) {
-    const int64_t win_lo = dims.sliding_window > 0 ? std::max<int64_t>(0, pos + 1 - int64_t(dims.sliding_window)) : 0;
-    const int64_t avail_span = pos + 1 - win_lo;
-    const int64_t sink_take = std::min<int64_t>(int64_t(sink), avail_span);
-    const int64_t nonsink = avail_span - sink_take;
-    const int64_t sel_nonsink = std::min<int64_t>(nonsink, int64_t(keep) * int64_t(group));
-    const double pairs_row = double(sink_take + sel_nonsink);
-    const double cpu_sink = overlap_len64(win_lo, win_lo + sink_take, int64_t(cb_seg), int64_t(ce_seg));
-    double cpu_n = cpu_sink;
-    if (nonsink > 0) {
-      const double cpu_ns = overlap_len64(win_lo + sink_take, pos + 1, int64_t(cb_seg), int64_t(ce_seg));
-      cpu_n += cpu_ns * double(sel_nonsink) / double(nonsink);
-      if (group > 0 && keep > 0 && cpu_ns > 0) modeled_pair_split = true;
-    }
-    cpu_pairs += cpu_n;
-    gpu_pairs += pairs_row - cpu_n;
-  };
-
   if (fused) {
     for (int k = 0; k < in.shape.fused_request_count; ++k) {
       const auto& req = in.shape.fused_requests[size_t(k)];
       if (req.rows <= 0 || req.context_pos < 0) continue;
-      for (int i = 0; i < req.rows; ++i) accum_qsa_row(req.context_pos + int64_t(i));
+      accum_qsa_pairs_closed_form(req.context_pos, int64_t(req.rows), int64_t(dims.sliding_window), int64_t(sink),
+                                  int64_t(keep), int64_t(group), int64_t(cb_seg), int64_t(ce_seg), gpu_pairs, cpu_pairs,
+                                  modeled_pair_split);
     }
   } else {
-    for (int i = 0; i < r; ++i) accum_qsa_row(int64_t(p) + int64_t(i));
+    accum_qsa_pairs_closed_form(int64_t(p), int64_t(r), int64_t(dims.sliding_window), int64_t(sink), int64_t(keep),
+                                int64_t(group), int64_t(cb_seg), int64_t(ce_seg), gpu_pairs, cpu_pairs,
+                                modeled_pair_split);
   }
   (void)sparse_cap;
   out.gpu_attention_pairs = gpu_pairs;
@@ -633,6 +787,12 @@ int work_qsa_attention(WorkContext& ctx, int dep) {
     const int64_t dev_clamped = std::max<int64_t>(0, dev_pos);
     const int q_tile = in.shape.attention_q_tile_rows > 0 ? in.shape.attention_q_tile_rows : span_r;
     if (group > 0) {
+      // Fast O(1) short-circuit when all KV positions are on device and there is
+      // no CPU KV segment: every tile contributes exact 0 host and 0 CPU reads.
+      if (dev_clamped >= span_p + int64_t(span_r) && cb_seg >= ce_seg) {
+        union_ran = true;
+        return;
+      }
       for (int t = 0; t < span_r; t += q_tile) {
         const int64_t c = span_p + int64_t(t);
         const int qn = std::min(q_tile, span_r - t);
@@ -866,11 +1026,9 @@ int work_moe_ffn(WorkContext& ctx, int dep) {
   const int H = dims.hidden, E = dims.n_experts, topk = dims.top_k;
   const int EI = dims.expert_inter > 0 ? dims.expert_inter : dims.inter;
   const double wb = elem_bytes(in.shape.weight_dtype);
-  // Validated by build_layer_work: routing present and complete, residency
-  // explicit, disjoint, and covering 0..n_experts-1 (never invented).
-  const auto& got = in.expert_rows->rows_per_expert[size_t(in.layer_index)];
-  out.rows_per_expert.assign(got.begin(), got.end());
-  const auto& rows_e = out.rows_per_expert;
+  // Validated by build_layer_work: either scalar MoE summary (Section 6 E[D]/E[T]
+  // pricing path, residency validated once at BakedState build) or explicit
+  // per-expert routing + disjoint residency (executor path building CpuWorkItem).
   const double router_params = double(H) * double(E);
   const double router_bytes = resolved_or(dims.moe_router_bytes, router_params * wb);
   const double expert_w_one =
@@ -883,89 +1041,112 @@ int work_moe_ffn(WorkContext& ctx, int dep) {
                          2.0 * double(r) * router_params, in.shape.compute_dtype);
   chain_after(out, router, dep);
 
-  std::array<char, 512> is_hot_stack{};
-  std::vector<char> is_hot_heap;
-  char* is_hot = is_hot_stack.data();
-  if (E > int(is_hot_stack.size())) {
-    is_hot_heap.assign(size_t(E), 0);
-    is_hot = is_hot_heap.data();
-  }
-  for (int g : in.placement.gpu_experts) is_hot[size_t(g)] = 1;  // validated disjoint and complete above
-  auto expert_hot = [&](int e) { return bool(is_hot[size_t(e)]); };
   double cold_rows = 0;
-  for (int e = 0; e < E; ++e) {
-    if (!expert_hot(e)) cold_rows += rows_e[size_t(e)];
-  }
-  const bool cold_on_cpu = cold_rows > 0 && in.placement.cold_path != interfaces::ColdExpertPath::gpu_reads_ram;
+  double hot_bytes = 0;
+  double hot_flops = 0;
+  double cold_active_bytes = 0;
+  double cold_active_flops = 0;
+  const bool use_scalar = in.scalar_experts.has_value();
 
   int moe_d2h = -1, moe_cpu = -1, moe_h2d = -1, moe_merge = -1, moe_gpu = -1, moe_cold_h2d = -1;
-  if (cold_on_cpu) {
-    moe_d2h = add_stage(ctx, "moe_d2h", WorkStage::Device::pcie_d2h, cold_rows * double(H) * ctx.cb, 0,
-                        in.shape.compute_dtype);
-    out.stages[size_t(moe_d2h)].needs_copy_start = cold_rows > 0;
-    out.stages[size_t(moe_d2h)].depends_on.push_back(router);
-    moe_cpu = add_stage(ctx, "moe_cpu", WorkStage::Device::cpu, 0, 0, in.shape.compute_dtype);
-    out.stages[size_t(moe_cpu)].needs_sync = true;
-    out.stages[size_t(moe_cpu)].depends_on.push_back(moe_d2h);
-    // One CPU item per cold expert: CPU compute ONLY (transfers and the
-    // merge are the stages around it, never added here). Cold expert
-    // weights live in host RAM and bill there, never on the device.
-    for (int e = 0; e < E; ++e) {
-      if (expert_hot(e) || rows_e[size_t(e)] <= 0) continue;
-      WorkStage::CpuWorkItem item;
-      item.bytes = EI > 0 ? expert_w_one : 0;
-      item.flops = EI > 0 ? 6.0 * rows_e[size_t(e)] * double(H) * double(EI) : 0;
-      item.precision = in.shape.compute_dtype;
-      out.stages[size_t(moe_cpu)].cpu_items.push_back(item);
-      out.stages[size_t(moe_cpu)].bytes += item.bytes;
-      out.stages[size_t(moe_cpu)].flops += item.flops;
+  if (use_scalar) {
+    const auto& se = *in.scalar_experts;
+    cold_rows = std::max(0.0, se.cold_rows);
+    hot_bytes = std::max(0.0, se.hot_distinct) * expert_w_one;
+    hot_flops = EI > 0 ? 6.0 * std::max(0.0, se.hot_rows) * double(H) * double(EI) : 0.0;
+    cold_active_bytes = std::max(0.0, se.cold_distinct) * expert_w_one;
+    cold_active_flops = EI > 0 ? 6.0 * cold_rows * double(H) * double(EI) : 0.0;
+    const bool cold_on_cpu = cold_rows > 0 && in.placement.cold_path != interfaces::ColdExpertPath::gpu_reads_ram;
+    if (cold_on_cpu) {
+      moe_d2h = add_stage(ctx, "moe_d2h", WorkStage::Device::pcie_d2h, cold_rows * double(H) * ctx.cb, 0,
+                          in.shape.compute_dtype);
+      out.stages[size_t(moe_d2h)].needs_copy_start = cold_rows > 0;
+      out.stages[size_t(moe_d2h)].depends_on.push_back(router);
+      moe_cpu = add_stage(ctx, "moe_cpu", WorkStage::Device::cpu, cold_active_bytes, cold_active_flops,
+                          in.shape.compute_dtype);
+      out.stages[size_t(moe_cpu)].needs_sync = true;
+      out.stages[size_t(moe_cpu)].depends_on.push_back(moe_d2h);
+      moe_h2d = add_stage(ctx, "moe_h2d", WorkStage::Device::pcie_h2d, cold_rows * double(H) * ctx.cb, 0,
+                          in.shape.compute_dtype);
+      out.stages[size_t(moe_h2d)].needs_copy_start = cold_rows > 0;
+      out.stages[size_t(moe_h2d)].depends_on.push_back(moe_cpu);
     }
-    moe_h2d = add_stage(ctx, "moe_h2d", WorkStage::Device::pcie_h2d, cold_rows * double(H) * ctx.cb, 0,
-                        in.shape.compute_dtype);
-    out.stages[size_t(moe_h2d)].needs_copy_start = cold_rows > 0;
-    out.stages[size_t(moe_h2d)].depends_on.push_back(moe_cpu);
-  }
-  // Hot experts on the GPU. Mapped cold experts (gpu_reads_ram): only active
-  // experts (rows_e > 0) are read at all; their weights transfer over PCIe
-  // H2D in moe_cold_h2d, and their FLOPs join moe_gpu without double-counting
-  // the cold weight bytes as VRAM reads.
-  {
-    double hot_bytes = 0;
-    double hot_flops = 0;
+  } else {
+    const auto& got = in.expert_rows->rows_per_expert[size_t(in.layer_index)];
+    out.rows_per_expert.assign(got.begin(), got.end());
+    const auto& rows_e = out.rows_per_expert;
+    std::array<char, 512> is_hot_stack{};
+    std::vector<char> is_hot_heap;
+    char* is_hot = is_hot_stack.data();
+    if (E > int(is_hot_stack.size())) {
+      is_hot_heap.assign(size_t(E), 0);
+      is_hot = is_hot_heap.data();
+    }
+    for (int g : in.placement.gpu_experts) is_hot[size_t(g)] = 1;  // validated disjoint and complete above
+    auto expert_hot = [&](int e) { return bool(is_hot[size_t(e)]); };
+    for (int e = 0; e < E; ++e) {
+      if (!expert_hot(e)) cold_rows += rows_e[size_t(e)];
+    }
+    const bool cold_on_cpu = cold_rows > 0 && in.placement.cold_path != interfaces::ColdExpertPath::gpu_reads_ram;
+    if (cold_on_cpu) {
+      moe_d2h = add_stage(ctx, "moe_d2h", WorkStage::Device::pcie_d2h, cold_rows * double(H) * ctx.cb, 0,
+                          in.shape.compute_dtype);
+      out.stages[size_t(moe_d2h)].needs_copy_start = cold_rows > 0;
+      out.stages[size_t(moe_d2h)].depends_on.push_back(router);
+      moe_cpu = add_stage(ctx, "moe_cpu", WorkStage::Device::cpu, 0, 0, in.shape.compute_dtype);
+      out.stages[size_t(moe_cpu)].needs_sync = true;
+      out.stages[size_t(moe_cpu)].depends_on.push_back(moe_d2h);
+      // One CPU item per cold expert: CPU compute ONLY (transfers and the
+      // merge are the stages around it, never added here). Cold expert
+      // weights live in host RAM and bill there, never on the device.
+      for (int e = 0; e < E; ++e) {
+        if (expert_hot(e) || rows_e[size_t(e)] <= 0) continue;
+        WorkStage::CpuWorkItem item;
+        item.bytes = EI > 0 ? expert_w_one : 0;
+        item.flops = EI > 0 ? 6.0 * rows_e[size_t(e)] * double(H) * double(EI) : 0;
+        item.precision = in.shape.compute_dtype;
+        out.stages[size_t(moe_cpu)].cpu_items.push_back(item);
+        out.stages[size_t(moe_cpu)].bytes += item.bytes;
+        out.stages[size_t(moe_cpu)].flops += item.flops;
+      }
+      moe_h2d = add_stage(ctx, "moe_h2d", WorkStage::Device::pcie_h2d, cold_rows * double(H) * ctx.cb, 0,
+                          in.shape.compute_dtype);
+      out.stages[size_t(moe_h2d)].needs_copy_start = cold_rows > 0;
+      out.stages[size_t(moe_h2d)].depends_on.push_back(moe_cpu);
+    }
     for (int e = 0; e < E; ++e) {
       if (!expert_hot(e) || rows_e[size_t(e)] <= 0) continue;
       hot_bytes += expert_w_one;
       hot_flops += EI > 0 ? 6.0 * rows_e[size_t(e)] * double(H) * double(EI) : 0;
     }
     if (in.placement.cold_path == interfaces::ColdExpertPath::gpu_reads_ram) {
-      double cold_active_bytes = 0;
-      double cold_active_flops = 0;
       for (int e = 0; e < E; ++e) {
         if (is_hot[size_t(e)] || rows_e[size_t(e)] <= 0) continue;
         cold_active_bytes += expert_w_one;
         cold_active_flops += EI > 0 ? 6.0 * rows_e[size_t(e)] * double(H) * double(EI) : 0;
       }
-      if (cold_active_bytes > 0) {
-        moe_cold_h2d = add_stage(ctx, "moe_cold_h2d", WorkStage::Device::pcie_h2d, cold_active_bytes, 0,
-                                 in.shape.weight_dtype);
-        out.stages[size_t(moe_cold_h2d)].pinned_host = true;
-        out.stages[size_t(moe_cold_h2d)].needs_copy_start = true;
-        out.stages[size_t(moe_cold_h2d)].depends_on.push_back(router);
-        moe_gpu = add_stage(ctx, "moe_gpu", WorkStage::Device::gpu,
-                            hot_bytes + 2.0 * double(r) * double(H) * ctx.cb, hot_flops + cold_active_flops,
-                            in.shape.compute_dtype);
-        out.stages[size_t(moe_gpu)].depends_on.push_back(router);
-        out.stages[size_t(moe_gpu)].depends_on.push_back(moe_cold_h2d);
-      } else {
-        moe_gpu = add_stage(ctx, "moe_gpu", WorkStage::Device::gpu,
-                            hot_bytes + 2.0 * double(r) * double(H) * ctx.cb, hot_flops, in.shape.compute_dtype);
-        out.stages[size_t(moe_gpu)].depends_on.push_back(router);
-      }
-    } else {
-      moe_gpu = add_stage(ctx, "moe_gpu", WorkStage::Device::gpu,
-                          hot_bytes + 2.0 * double(r) * double(H) * ctx.cb, hot_flops, in.shape.compute_dtype);
-      out.stages[size_t(moe_gpu)].depends_on.push_back(router);
     }
+  }
+  const bool cold_on_cpu = cold_rows > 0 && in.placement.cold_path != interfaces::ColdExpertPath::gpu_reads_ram;
+  // Hot experts on the GPU. Mapped cold experts (gpu_reads_ram): only active
+  // experts (rows_e > 0) are read at all; their weights transfer over PCIe
+  // H2D in moe_cold_h2d, and their FLOPs join moe_gpu without double-counting
+  // the cold weight bytes as VRAM reads.
+  if (in.placement.cold_path == interfaces::ColdExpertPath::gpu_reads_ram && cold_active_bytes > 0) {
+    moe_cold_h2d = add_stage(ctx, "moe_cold_h2d", WorkStage::Device::pcie_h2d, cold_active_bytes, 0,
+                             in.shape.weight_dtype);
+    out.stages[size_t(moe_cold_h2d)].pinned_host = true;
+    out.stages[size_t(moe_cold_h2d)].needs_copy_start = true;
+    out.stages[size_t(moe_cold_h2d)].depends_on.push_back(router);
+    moe_gpu = add_stage(ctx, "moe_gpu", WorkStage::Device::gpu,
+                        hot_bytes + 2.0 * double(r) * double(H) * ctx.cb, hot_flops + cold_active_flops,
+                        in.shape.compute_dtype);
+    out.stages[size_t(moe_gpu)].depends_on.push_back(router);
+    out.stages[size_t(moe_gpu)].depends_on.push_back(moe_cold_h2d);
+  } else {
+    moe_gpu = add_stage(ctx, "moe_gpu", WorkStage::Device::gpu,
+                        hot_bytes + 2.0 * double(r) * double(H) * ctx.cb, hot_flops, in.shape.compute_dtype);
+    out.stages[size_t(moe_gpu)].depends_on.push_back(router);
   }
   // The shared expert (present: shared_inter > 0) runs on the GPU over all rows.
   int moe_shared = -1;
@@ -1065,63 +1246,78 @@ void build_layer_work_into(const interfaces::LayerWorkInput& in, const interface
       return;
     }
   }
-  // MoE routing is required and tagged: a MoE layer without routing data
-  // refuses instead of assuming a uniform split.
+  // MoE routing is required and tagged: either scalar (E[D], E[T]) pricing
+  // summary (with resident counts validated once at BakedState build) or
+  // explicit per-expert routing + disjoint residency for executor CpuWorkItems.
   if (moe) {
-    if (!in.expert_rows) {
-      out.valid = false;
-      out.error = "missing MoE routing";
-      return;
-    }
-    bool have_routing = false;
-    if (in.layer_index >= 0 && size_t(in.layer_index) < in.expert_rows->rows_per_expert.size()) {
-      const auto& got = in.expert_rows->rows_per_expert[size_t(in.layer_index)];
-      if (got.size() == size_t(dims.n_experts)) have_routing = true;
-    }
-    if (!have_routing) {
-      out.valid = false;
-      out.error = "incomplete MoE routing";
-      return;
-    }
-    const auto& got = in.expert_rows->rows_per_expert[size_t(in.layer_index)];
-    for (double v : got) {
-      if (!std::isfinite(v) || v < 0) {
+    if (in.scalar_experts.has_value()) {
+      const auto& se = *in.scalar_experts;
+      if (se.resident_count < 0 || se.resident_count > dims.n_experts || !std::isfinite(se.hot_distinct) ||
+          se.hot_distinct < 0 || se.hot_distinct > double(se.resident_count) + 1e-9 || !std::isfinite(se.hot_rows) ||
+          se.hot_rows < 0 || !std::isfinite(se.cold_distinct) || se.cold_distinct < 0 ||
+          se.cold_distinct > double(dims.n_experts - se.resident_count) + 1e-9 || !std::isfinite(se.cold_rows) ||
+          se.cold_rows < 0) {
+        out.valid = false;
+        out.error = "invalid scalar MoE routing summary";
+        return;
+      }
+      out.routing_counted_by = se.counted_by;
+    } else {
+      if (!in.expert_rows) {
+        out.valid = false;
+        out.error = "missing MoE routing";
+        return;
+      }
+      bool have_routing = false;
+      if (in.layer_index >= 0 && size_t(in.layer_index) < in.expert_rows->rows_per_expert.size()) {
+        const auto& got = in.expert_rows->rows_per_expert[size_t(in.layer_index)];
+        if (got.size() == size_t(dims.n_experts)) have_routing = true;
+      }
+      if (!have_routing) {
         out.valid = false;
         out.error = "incomplete MoE routing";
         return;
       }
-    }
-    out.routing_counted_by = in.expert_rows->counted_by;
-    // Expert residency is explicit, disjoint, and complete: never invented
-    // from an even/odd default or an assumed path.
-    std::array<char, 512> seen_stack{};
-    std::vector<char> seen_heap;
-    char* seen = seen_stack.data();
-    if (dims.n_experts > int(seen_stack.size())) {
-      seen_heap.assign(size_t(dims.n_experts), 0);
-      seen = seen_heap.data();
-    }
-    for (int g : in.placement.gpu_experts) {
-      if (g < 0 || g >= dims.n_experts || seen[size_t(g)]) {
-        out.valid = false;
-        out.error = "missing or incomplete L2 expert residency";
-        return;
+      const auto& got = in.expert_rows->rows_per_expert[size_t(in.layer_index)];
+      for (double v : got) {
+        if (!std::isfinite(v) || v < 0) {
+          out.valid = false;
+          out.error = "incomplete MoE routing";
+          return;
+        }
       }
-      seen[size_t(g)] = 1;
-    }
-    for (int c : in.placement.cold_expert_indices) {
-      if (c < 0 || c >= dims.n_experts || seen[size_t(c)]) {
-        out.valid = false;
-        out.error = "missing or incomplete L2 expert residency";
-        return;
+      out.routing_counted_by = in.expert_rows->counted_by;
+      // Expert residency is explicit, disjoint, and complete: never invented
+      // from an even/odd default or an assumed path.
+      std::array<char, 512> seen_stack{};
+      std::vector<char> seen_heap;
+      char* seen = seen_stack.data();
+      if (dims.n_experts > int(seen_stack.size())) {
+        seen_heap.assign(size_t(dims.n_experts), 0);
+        seen = seen_heap.data();
       }
-      seen[size_t(c)] = 2;
-    }
-    for (int e = 0; e < dims.n_experts; ++e) {
-      if (!seen[size_t(e)]) {
-        out.valid = false;
-        out.error = "missing or incomplete L2 expert residency";
-        return;
+      for (int g : in.placement.gpu_experts) {
+        if (g < 0 || g >= dims.n_experts || seen[size_t(g)]) {
+          out.valid = false;
+          out.error = "missing or incomplete L2 expert residency";
+          return;
+        }
+        seen[size_t(g)] = 1;
+      }
+      for (int c : in.placement.cold_expert_indices) {
+        if (c < 0 || c >= dims.n_experts || seen[size_t(c)]) {
+          out.valid = false;
+          out.error = "missing or incomplete L2 expert residency";
+          return;
+        }
+        seen[size_t(c)] = 2;
+      }
+      for (int e = 0; e < dims.n_experts; ++e) {
+        if (!seen[size_t(e)]) {
+          out.valid = false;
+          out.error = "missing or incomplete L2 expert residency";
+          return;
+        }
       }
     }
   }

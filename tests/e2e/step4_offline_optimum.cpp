@@ -164,6 +164,7 @@ struct SearchChoice {
   double pass_ms = 0.0;
   double move_back_ms = 0.0;
   double total_ms = std::numeric_limits<double>::infinity();
+  double noise_ms = 0.0;
   std::vector<int> per_layer_experts;
   int evals = 0;
   bool from_exact_quote = false;
@@ -449,6 +450,7 @@ int run_cli(const std::string& facts_path, const std::string& out_path) {
     const double our_move_out = uj.value("move_out_ms", 0.0);
     const double our_pass = uj.value("pass_ms", 0.0);
     const double our_move_back = uj.value("move_back_ms", 0.0);
+    const double our_noise = uj.value("noise_ms", 0.0);
     plan::OffloadPlan our_plan;
     if (our_hit) {
       const auto& cj = uj.at("chosen");
@@ -499,6 +501,7 @@ int run_cli(const std::string& facts_path, const std::string& out_path) {
               uniform_best.pass_ms = bd.pass_ms;
               uniform_best.move_back_ms = bd.move_back_ms;
               uniform_best.total_ms = bd.total.ms;
+              uniform_best.noise_ms = bd.total.noise_ms;
               uniform_best.from_exact_quote = (exact_q != nullptr);
             }
           }
@@ -615,6 +618,8 @@ int run_cli(const std::string& facts_path, const std::string& out_path) {
       why = "our lookup refused: " + uj.value("no_plan_reason", "unknown");
     } else if (gap_greedy_ms <= 1e-5) {
       why = "exact optimum (0 gap)";
+    } else if (our_noise > 0.0 && gap_greedy_ms <= our_noise + 1e-9) {
+      why = "within measurement noise width (" + std::to_string(our_noise) + " ms)";
     } else if (!uniform_best.from_exact_quote) {
       why = "intermediate uniform expert count e=" + std::to_string(uniform_best.plan.experts_per_layer) +
             " not in discrete L2 candidate grid";
@@ -645,10 +650,12 @@ int run_cli(const std::string& facts_path, const std::string& out_path) {
         {"our_move_out_ms", our_move_out},
         {"our_pass_ms", our_pass},
         {"our_move_back_ms", our_move_back},
+        {"our_noise_ms", our_noise},
         {"our_plan", {{"e", our_plan.experts_per_layer}, {"w", our_plan.rows_per_pass},
                       {"cold_path", cold_path_name(our_plan.cold_path)}, {"order", order_name(our_plan.order)}}},
         {"uniform_opt_ok", uniform_best.ok},
         {"uniform_opt_total_ms", uniform_best.total_ms},
+        {"uniform_opt_noise_ms", uniform_best.noise_ms},
         {"uniform_opt_move_out_ms", uniform_best.move_out_ms},
         {"uniform_opt_pass_ms", uniform_best.pass_ms},
         {"uniform_opt_move_back_ms", uniform_best.move_back_ms},

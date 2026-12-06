@@ -42,6 +42,9 @@ bool same_series_scope_key(const LogicalMeasurementSeries& a, const LogicalMeasu
   const KernelScope ka{a.kernel, a.dims, a.device, a.precision, a.cpu_threads};
   const KernelScope kb{b.kernel, b.dims, b.device, b.precision, b.cpu_threads};
   if (!(ka == kb)) return false;
+  if (a.context_independent != b.context_independent || a.rows_interpolable != b.rows_interpolable) {
+    return false;
+  }
   return a.varies == MeasurementSeries::Varies::rows ? (a.fixed_context_pos == b.fixed_context_pos)
                                                      : (a.fixed_rows == b.fixed_rows);
 }
@@ -199,7 +202,9 @@ bool insert_measurement_series(SpeedTable& speed, const MeasurementSeries& entry
         const KernelScope kb{existing.kernel, existing.dims, existing.device, existing.precision,
                              existing.cpu_threads};
         if (!(ka == kb)) continue;
-        if (existing.fixed_rows != entry.fixed_rows || existing.fixed_context_pos != entry.fixed_context_pos) {
+        if (existing.fixed_rows != entry.fixed_rows || existing.fixed_context_pos != entry.fixed_context_pos ||
+            existing.context_independent != entry.context_independent ||
+            existing.rows_interpolable != entry.rows_interpolable) {
           continue;
         }
       }
@@ -323,6 +328,8 @@ std::vector<LogicalMeasurementSeries> build_measurement_series_index(const Speed
     key.dims = ms.dims;
     key.fixed_rows = ms.fixed_rows;
     key.fixed_context_pos = ms.fixed_context_pos;
+    key.context_independent = ms.context_independent;
+    key.rows_interpolable = ms.rows_interpolable;
     key.host_memory_class = (ms.device == interfaces::WorkStage::Device::disk) ? HostMemoryClass::pinned
                                                                                : ms.host_memory_class;
 
@@ -416,10 +423,13 @@ TwoRuleSeriesBound evaluate_two_rule_series_bound(const LogicalMeasurementSeries
     if (eq_ms >= 0.0) {
       out.ok = true;
       out.bound_ms = eq_ms;
+      out.noise_ms = std::max(0.0, eq_max - eq_min);
       out.linear_interp_ms = 0.0;
       out.sample_count = eq_count;
       out.min_ms = eq_min;
       out.max_ms = eq_max;
+      out.seg_w_lo = w;
+      out.seg_w_hi = w;
       if (build_basis) {
         out.basis = std::string("rule(a) from series point ") + axis_cstr + fmt_series_num(w) + " (" +
                     fmt_series_num(eq_ms) + " ms)";
@@ -441,10 +451,13 @@ TwoRuleSeriesBound evaluate_two_rule_series_bound(const LogicalMeasurementSeries
   if (w < ls.points[f].work) {
     out.ok = true;
     out.bound_ms = ls.points[f].max_ms;
+    out.noise_ms = std::max(0.0, ls.points[f].max_ms - ls.points[f].min_ms);
     out.linear_interp_ms = 0.0;
     out.sample_count = ls.points[f].sample_count;
     out.min_ms = ls.points[f].min_ms;
     out.max_ms = ls.points[f].max_ms;
+    out.seg_w_lo = 0.0;
+    out.seg_w_hi = ls.points[f].work;
     if (build_basis) {
       out.basis = std::string("rule(a) from series point ") + axis_cstr + fmt_series_num(ls.points[f].work) + " (" +
                   fmt_series_num(ls.points[f].max_ms) + " ms)";
@@ -452,12 +465,16 @@ TwoRuleSeriesBound evaluate_two_rule_series_bound(const LogicalMeasurementSeries
     return out;
   }
   if (w > ls.points[b].work) {
+    const double scale = w / ls.points[b].work;
     out.ok = true;
-    out.bound_ms = ls.points[b].max_ms * (w / ls.points[b].work);
+    out.bound_ms = ls.points[b].max_ms * scale;
+    out.noise_ms = std::max(0.0, ls.points[b].max_ms - ls.points[b].min_ms) * scale;
     out.linear_interp_ms = 0.0;
     out.sample_count = ls.points[b].sample_count;
     out.min_ms = ls.points[b].min_ms;
     out.max_ms = ls.points[b].max_ms;
+    out.seg_w_lo = ls.points[b].work;
+    out.seg_w_hi = std::numeric_limits<double>::infinity();
     if (build_basis) {
       out.basis = std::string("rule(b) from series point ") + axis_cstr + fmt_series_num(ls.points[b].work) + " (" +
                   fmt_series_num(ls.points[b].max_ms) + " ms)";
@@ -471,7 +488,8 @@ TwoRuleSeriesBound evaluate_two_rule_series_bound(const LogicalMeasurementSeries
       const auto& hi = ls.points[hii];
       const double bound_a = hi.max_ms;
       const bool dropped = is_dropped(loi, hii);
-      const double bound_b = dropped ? bound_a : lo.max_ms * (w / lo.work);
+      const double scale = (lo.work > 0) ? (w / lo.work) : 1.0;
+      const double bound_b = dropped ? bound_a : lo.max_ms * scale;
       out.ok = true;
       out.bound_ms = std::min(bound_a, bound_b);
       out.linear_interp_ms = lo.max_ms + (hi.max_ms - lo.max_ms) * ((w - lo.work) / (hi.work - lo.work));
@@ -479,6 +497,20 @@ TwoRuleSeriesBound evaluate_two_rule_series_bound(const LogicalMeasurementSeries
       out.sample_count = use_b ? lo.sample_count : hi.sample_count;
       out.min_ms = use_b ? lo.min_ms : hi.min_ms;
       out.max_ms = use_b ? lo.max_ms : hi.max_ms;
+      out.noise_ms = use_b ? (std::max(0.0, lo.max_ms - lo.min_ms) * scale) : std::max(0.0, hi.max_ms - hi.min_ms);
+      if (dropped || !(lo.max_ms > 0) || !(lo.work > 0)) {
+        out.seg_w_lo = std::nextafter(lo.work, hi.work);
+        out.seg_w_hi = hi.work;
+      } else {
+        const double w_kink = hi.max_ms * lo.work / lo.max_ms;
+        if (use_b) {
+          out.seg_w_lo = lo.work;
+          out.seg_w_hi = std::min(w_kink, hi.work);
+        } else {
+          out.seg_w_lo = std::max(lo.work, w_kink);
+          out.seg_w_hi = hi.work;
+        }
+      }
       if (build_basis) {
         out.basis = std::string(use_b ? "rule(b)" : "rule(a)") + " over [" + axis_cstr +
                     fmt_series_num(lo.work) + " (" + fmt_series_num(lo.max_ms) + " ms), " + axis_cstr +

@@ -35,6 +35,7 @@ struct SeriesBreakpoint {
   bool is_rows = true;  // true: rows-varying; false: context_length-varying
   int fixed_rows = 0;
   int fixed_context_pos = 0;
+  bool rows_interpolable = false;
   std::vector<int> rows;
   std::vector<int> context_lengths;
 };
@@ -59,6 +60,7 @@ struct SeriesTraceEntry {
 struct PricedTime {
   bool ok = false;
   double ms = 0;
+  double noise_ms = 0;  // sum of min-max spreads of measured points read (Section 5 & 11b)
   std::string missing;  // exact missing scope(s) (ok=false)
   bool proven = false;  // every stage bound by measurement/proven bound, routing bound-or-measured
   bool operator==(const PricedTime&) const = default;
@@ -90,7 +92,9 @@ struct PassPricerScratch {
   std::vector<interfaces::WorkStage> stage_pool;
   std::vector<ChunkView> chunks;
   interfaces::ExpertRowCounts routing;
+  std::vector<interfaces::LayerWorkInput::ScalarExpertSummary> scalar_routing;
   interfaces::LayerWorkInput work_input;
+  std::vector<interfaces::LayerPlacementInput> local_inputs;  // used only when caller passes empty precomputed_inputs
   ScheduleScratch schedule;
 
   void reserve(size_t max_work_passes, size_t n_layers, size_t max_experts, size_t max_stages_per_layer,
@@ -142,6 +146,7 @@ struct PassPricerScratch {
     }
     chunks.reserve(mp);
     routing.rows_per_expert.resize(std::max(routing.rows_per_expert.size(), nl));
+    scalar_routing.resize(std::max(scalar_routing.size(), nl));
     for (auto& rv : routing.rows_per_expert) rv.reserve(max_experts);
     work_input.placement.gpu_experts.reserve(max_experts);
     work_input.placement.cold_expert_indices.reserve(max_experts);
@@ -167,6 +172,7 @@ struct PassPricerScratch {
     for (const auto& ws : stage_pool) bytes += stage_bytes(ws);
     bytes += chunks.capacity() * sizeof(ChunkView);
     bytes += routing.rows_per_expert.capacity() * sizeof(std::vector<double>);
+    bytes += scalar_routing.capacity() * sizeof(interfaces::LayerWorkInput::ScalarExpertSummary);
     for (const auto& rv : routing.rows_per_expert) bytes += rv.capacity() * sizeof(double);
     bytes += work_input.placement.gpu_experts.capacity() * sizeof(int);
     bytes += work_input.placement.cold_expert_indices.capacity() * sizeof(int);
@@ -200,7 +206,10 @@ class PassPricer {
   PassPricer& operator=(PassPricer&& o) noexcept;
   ~PassPricer() = default;
 
-  void rebind_baked(const BakedState& baked) { baked_ = &baked; }
+  void rebind_baked(const BakedState& baked) {
+    baked_ = &baked;
+    residency_valid_ = baked.validate_expert_residency(&residency_validation_err_);
+  }
   void set_branch_points_fn(LayerWorkBranchPointsFn fn) { branch_points_fn_ = std::move(fn); }
 
   // Router-hit recording hook (fill-as-run feeds it from Step 4; tests feed it
@@ -273,6 +282,8 @@ class PassPricer {
   ExpertTouchSource touch_;
   std::optional<int> buffer_count_;
   PassDtypes dtypes_;
+  bool residency_valid_ = true;
+  std::string residency_validation_err_;
 };
 
 // Section-14 decided name: the free pass_time forwards to the seam.

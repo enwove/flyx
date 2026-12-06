@@ -236,6 +236,20 @@ void PlanTableManager::record_build_metrics_locked(const BuildResult& res, doubl
   metrics_.max_survivors_k = res.max_survivors_k > 0 ? res.max_survivors_k
                                                      : (k_tables > 0 ? k_tables : static_cast<int>(max_surv));
   metrics_.survivor_histogram = !res.survivor_histogram.empty() ? res.survivor_histogram : std::move(hist);
+  if (res.single) {
+    metrics_.k_histogram = res.single->k_histogram;
+    metrics_.k_1_slow_pricer_cells = res.single->k_1_slow_pricer_cells;
+    metrics_.t_price_ladder = res.single->domain.t_price_ladder;
+    metrics_.fused_t_price_ms = res.single->domain.fused_t_price_ms;
+  } else {
+    metrics_.k_histogram.clear();
+    metrics_.k_1_slow_pricer_cells = 0;
+    metrics_.t_price_ladder.clear();
+    metrics_.fused_t_price_ms = 0.0;
+  }
+  if (res.fused && res.fused->domain.fused_t_price_ms > 0.0) {
+    metrics_.fused_t_price_ms = res.fused->domain.fused_t_price_ms;
+  }
 }
 
 void PlanTableManager::record_lookup_sample(double ns) const noexcept {

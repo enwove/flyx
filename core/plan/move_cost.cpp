@@ -72,6 +72,7 @@ PricedTime validated_graph_capture(const TimeSource* time, const char* context_r
   }
   out.ok = true;
   out.ms = cap.ms;
+  out.noise_ms = cap.noise_ms;
   out.proven = cap.sample_count >= 2;
   return out;
 }
@@ -115,6 +116,7 @@ PricedTime MoveCost::ms(const BakedState& from, const OffloadPlan& to, const Quo
     invalidates_graph = bytes->invalidates_graph;
   }
   double ms = 0;
+  double noise_ms = 0;
   bool proven = true;
   if (evict_bytes > 0) {
     const TransferBound shrink =
@@ -124,6 +126,7 @@ PricedTime MoveCost::ms(const BakedState& from, const OffloadPlan& to, const Quo
       return out;
     }
     ms += shrink.ms;
+    noise_ms += shrink.noise_ms;
     proven = proven && (shrink.sample_count >= 2);
   }
   if (reload_bytes > 0) {
@@ -134,6 +137,7 @@ PricedTime MoveCost::ms(const BakedState& from, const OffloadPlan& to, const Quo
       return out;
     }
     ms += grow.ms;
+    noise_ms += grow.noise_ms;
     proven = proven && (grow.sample_count >= 2);
   }
   if (!cached || invalidates_graph) {
@@ -141,10 +145,12 @@ PricedTime MoveCost::ms(const BakedState& from, const OffloadPlan& to, const Quo
         time_, invalidates_graph ? "for a graph-invalidating move" : "for an uncached plan");
     if (!cap.ok) return cap;
     ms += cap.ms;
+    noise_ms += cap.noise_ms;
     proven = proven && cap.proven;
   }
   out.ok = true;
   out.ms = ms;
+  out.noise_ms = noise_ms;
   out.proven = proven;
   return out;
 }
@@ -184,6 +190,7 @@ PricedTime MoveCost::ms(const OffloadPlan& from, const BakedState& to, const Quo
     invalidates_graph = bytes->invalidates_graph;
   }
   double ms = 0;
+  double noise_ms = 0;
   bool proven = true;
   if (evict_bytes > 0) {
     const TransferBound shrink =
@@ -193,6 +200,7 @@ PricedTime MoveCost::ms(const OffloadPlan& from, const BakedState& to, const Quo
       return out;
     }
     ms += shrink.ms;
+    noise_ms += shrink.noise_ms;
     proven = proven && (shrink.sample_count >= 2);
   }
   if (reload_bytes > 0) {
@@ -203,6 +211,7 @@ PricedTime MoveCost::ms(const OffloadPlan& from, const BakedState& to, const Quo
       return out;
     }
     ms += grow.ms;
+    noise_ms += grow.noise_ms;
     proven = proven && (grow.sample_count >= 2);
   }
   // Check the ACTUAL destination graph (experts_per_layer, rows_per_pass,
@@ -220,10 +229,12 @@ PricedTime MoveCost::ms(const OffloadPlan& from, const BakedState& to, const Quo
         time_, invalidates_graph ? "for a graph-invalidating move" : "for an uncached end_residency return");
     if (!cap.ok) return cap;
     ms += cap.ms;
+    noise_ms += cap.noise_ms;
     proven = proven && cap.proven;
   }
   out.ok = true;
   out.ms = ms;
+  out.noise_ms = noise_ms;
   out.proven = proven;
   return out;
 }

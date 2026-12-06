@@ -1,6 +1,6 @@
 # OffloadPlan design: one rule from rows to plan to execution
 
-Owner-directed design (2026-12-05; revised 2026-12-06: lookup key, pass splitting, graph capture, KV, R0 per committed token, expert counts, name clash, K-survivor cell closure, refusal-capable lookup, router counts that price without bounding, branch-point cell edges, and tableless fused decode pricing from real per-request geometry). [Section 15 of 2d-offload.md](2d-offload.md#15-owner-approved-planner-interface-contract-2026-12-05) stays the outer contract; this document fills in the types, functions, and algorithms.
+Owner-directed design (2026-12-05; revised 2026-12-06: lookup key, pass splitting, graph capture, KV, R0 per committed token, expert counts, name clash, K-survivor cell closure, refusal-capable lookup, router counts that price without bounding, tableless fused decode pricing from real per-request geometry, per-candidate monotone pieces without global edges, noise-width survivor pruning, per-cell `K(cell)` with a `t_price` rows ladder, and per-segment 2-point startup measurement). [Section 15 of 2d-offload.md](2d-offload.md#15-owner-approved-planner-interface-contract-2026-12-05) stays the outer contract; this document fills in the types, functions, and algorithms.
 
 ## 0. Owner rules this design follows
 
@@ -119,11 +119,12 @@ Edges come from the code that branches:
 - Initial edges = union of these branch points with measured breakpoints (and continuous coverage endpoints).
 
 Build (`single`):
-1. Initial edges from branch-point reporting + measured breakpoints.
-2. Priceability: with a constant scope set and continuous coverage across the cell, a candidate priceable & proven at both corners is priceable on the whole cell. Unpriceable at `lo` is out; priceable at `lo` but not `hi` (or lacking coverage/monotonicity proof) splits the cell. A single survivor is returned only when priceable on the whole cell.
-3. Deduplication & survivors: deduplicate candidates with identical resolved layer inputs, pass lists, order, buffer flag, and corner prices at both corners (keeping candidate order). Let `best_hi` be the lowest `hi` price among priceable candidates; survivors are all candidates with `price_lo <= best_hi`, sorted by `(price_lo, candidate_index)`.
-4. Close cell when `survivors.size() <= K` (`K = max(1, floor(budget / t_price))`, `budget = 1%` of shortest 1-row ctx-0 `R0` unit's priced time, `t_price` measured time to price one candidate).
-5. Otherwise bisect on the axis with larger span down to `1x1` (resolved by `chooser` / candidate order).
+1. Start from **one cell** covering the whole domain (`1 <= r <= r_max`, `0 <= c`, `c + r <= context_limit`). There are **no global edges**: each candidate keeps its own branch points (from `split_passes`, `layer_work`, and measured breakpoints of the series it reads), cutting its domain into monotone pieces where its price is monotone and its `KernelScope` set is constant.
+2. Priceability, piece by piece: on any cell `[lo, hi]`, consider every piece of candidate `c` meeting the cell, clipped to `[lo, hi]` -> `[p_lo, p_hi]`. `c` is priceable on the cell iff every meeting piece is priceable and proven at both clipped corners with continuous coverage. Unpriceable on every piece -> `c` is out; priceable on some pieces and not others -> split the cell. A single survivor is returned only when priceable on the whole cell.
+3. Bounds & noise width: `low_c = min_{piece} price(p_lo)` and `high_c = max_{piece} price(p_hi)` (with one piece meeting the cell, simply `price(lo)` and `price(hi)`). Every priced time carries a **noise width** (`noise_ms`): the sum, over the stages and moves it prices, of the recorded `max_ms - min_ms` spread of the measured points those stages are read from (Section 11b).
+4. Deduplication & survivors: deduplicate candidates whose resolved layer inputs, move cost, and pass lists are identical everywhere in the cell (keeping candidate order). Let `best` be the candidate with the lowest `high_c` (`best_high`). Keep priceable candidates with `low_c <= best_high`, then drop every survivor `c != best` with `best_high - low_c <= noise(best_high)` (measurements cannot distinguish them). Sort survivors by `(low_c, candidate_index)`.
+5. Per-cell `K(cell)`: measure `t_price` (time to price one candidate) on a rows ladder at startup (plus `fused_decode` at `FLYX_MAX_ROWS`) and read it as a monotone series (`t_price(cell) = t_price(hi)`). Set `budget(cell) = 0.01 * min_possible_price(cell)` (1% of the cell's lowest possible price) and `K(cell) = max(1, floor(budget(cell) / t_price(cell)))`. A cell where `K = 1` because `t_price(hi) > budget(cell)` signals a pricer-speed defect to fix, not a cap on the table.
+6. Close cell when `survivors.size() <= K(cell)` or when it is a 1-point cell (exact prices, ties by candidate order / `chooser`). Otherwise bisect on the axis with the larger span.
 
 Lookup:
 - `PickedPlan pick_offload_plan(const PlanTable&, const WorkKey&, PickScratch&)`.
@@ -155,8 +156,8 @@ For each unit:
     if moved: L4 return (grow back)
 
 Plan trace (`--plan-trace <file>`, JSON lines; off by default):
-- `table_built`: reason, kind, domain, `k_survivors`, `t_price_ms`, `shortest_unit_ms`, `budget_ms`, baked state, seam names, breakpoints, per-cell bounds, `best_hi`, `survivors`, `dropped`, `series`, `value_bases`, `build_ms`.
-- `lookup`: kind, input, `work_key` (`rows`, `context_length`, and `requests` for `fused_decode`), `cell`, `plan`, `price_parts`, `price`, `survivor_prices` (when multiple survivors), `lookup_us`.
+- `table_built`: reason, kind, domain, `k_survivors`, `k_histogram`, `k_1_slow_pricer_cells`, `t_price_ms`, `t_price_ladder`, `fused_t_price_ms`, `shortest_unit_ms`, `budget_ms`, baked state, seam names, breakpoints, per-cell bounds, `best_hi`, `best_hi_noise_ms`, `k_budget`, `survivors` (with `noise_lo_ms`/`noise_hi_ms`), `dropped` (including `within_noise_width`), `series`, `value_bases`, `build_ms`.
+- `lookup`: kind, input, `work_key` (`rows`, `context_length`, and `requests` for `fused_decode`), `cell`, `plan`, `price_parts`, `price`, `noise_ms`, `survivor_prices` (when multiple survivors), `lookup_us`.
 - `refusal`: what refused, missing scope / `NoPlanReason`, invalidated items.
 
 ## 9. Load-time residency R0 (PR 4)
@@ -178,9 +179,30 @@ Greedy fill (`choose_residency`) reserving decode workspace and committed contex
 5. `CandidateSource` (`MemoryTable`) + `plan_shadow` wiring.
 6. Docs sync (`docs/design/offload-plan.md`, `docs/design/2d-offload.md`).
 
+## 11b. Startup measurement contract
+
+These rules keep every measured speed-table entry honest:
+1. **One measured time goes into one series**: a stage in `layer_work` corresponds to a backend event boundary (fused launches are declared as one stage). Block embed or other blocks' work never leaks into a stage's time. Check: stage times of one block run add up to the block's own event time within measured event overhead, else startup refuses.
+2. **Device events for GPU, host clock for CPU**: event overhead is measured on an empty stream; CPU stages use the host clock around the real call.
+3. **Real kernels only**: every stage runs its real serving kernel, dtype, dims, and thread count (including the real `ColdPool` / `cold_dot` path for CPU experts).
+4. **At least two real points per segment**: the two-rule bound only interpolates between measured points. Each segment between two branch points counts as its own series and needs its own two real points: startup measurement places both ends of every queryable segment from the branch points reported by the model and backend (e.g., `gdn_round_max_rows` and `gdn_round_max_rows + 1`, `FLYX_MAX_ROWS` and `FLYX_MAX_ROWS + 1`, `moe_prefill_min_rows - 1` and `moe_prefill_min_rows`, `qsa_token_budget` and `qsa_token_budget + 1`), plus the ladder points inside each segment. PCIe is measured per direction (`H2D`, `D2H`) and host memory class (`pinned`, `pageable`) on a byte ladder; residency change is measured at two real expert deltas; graph capture is a full-model capture on a fresh plan each time.
+5. **One axis varies at a time**: attention points along context keep KV placement fixed (all on device for the device-KV series); crossing a KV boundary is refused.
+6. **Kernel switches are separate scopes**: where the backend switches kernel by rows or context, each side is its own scope measured on its own side.
+7. **Warm-up before timing**: one discarded run per kernel and shape before timed samples, recording `min_ms` and `max_ms` (`spread_ms = max_ms - min_ms`).
+8. **Noise and cache-level branches**: a rule pair inside the points' recorded min-max spread is noise, not a violation. A real branch (kernel switch, QSA `token_budget`, GPU L2 or CPU L3 working-set boundary) is an edge that the two rules never reach across. A true rule violation outside the spread with no branch between points is recorded as a kernel defect and applies per-rule invalidation (keeping an upper bound of measured data, never falling back).
+9. **Startup time**: large residency deltas take 2 samples (the minimum required per point); warm boots reuse persisted series keyed by GPU, driver, backend build, and model.
+
 ## 12. Acceptance
 
-- Unit tests cover: decode stay vs long prompt move; `fused_decode` isolation, no table, real per-request geometry (`1+3` vs `2+2`, `[0, 4]` vs `[2, 2]` with host KV starting at position `2`, per-session KV split, sliding window, narrower plan refusal, physical move bound check); shared `split_passes` parity with `Generation::prefill` (and zero default-off regression); branch-point reporting (`[32, 1] -> [17, 17]` at `34`, interior row-4 unmeasured scope gap, shifted later-pass scope gap); single `graph_capture_ms` payment & exact destination graph shape matching; single-sample provenance refusal; missing-scope refusal; strictly zero-alloc lookup on 1-survivor, multi-survivor, and fused paths with bounded steps; monotonicity property test; Section 5 counterexample (`A = 1 + x + 4y, B = 2 + 4x + y`); every `NoPlanReason` refusal without clamping/fallback; Section 6 `>= 2`-unit exact-width router mean rule + hot/cold resident GEMMs + `physical_bound` isolation; single L2-issued `QuotedCandidate` handoff + loaded-stay incremental admission; plan trace JSON completeness; real-scale cell count, survivor histogram, `K`, measured `t_price`, build time, and lookup p50/p99.
+- Unit tests cover: decode stay vs long prompt move; `fused_decode` isolation, no table, real per-request geometry (`1+3` vs `2+2`, `[0, 4]` vs `[2, 2]` with host KV starting at position `2`, per-session KV split, sliding window, narrower plan refusal, physical move bound check); shared `split_passes` parity with `Generation::prefill` (and zero default-off regression); per-candidate pieces without global edges (mixed-priceability split, `[32, 1] -> [17, 17]` at `34`, interior unmeasured scope gap, shifted later-pass scope gap); noise-width propagation and `best_high - low_c <= noise(best_high)` pruning; per-cell `K(cell)` and `t_price` rows ladder; O(log M) multi-pass affine collapse exactness against brute-force pass-by-pass scheduling; per-segment 2-point startup probe placement; single `graph_capture_ms` payment & exact destination graph shape matching; single-sample provenance refusal; missing-scope refusal; strictly zero-alloc lookup on 1-survivor, multi-survivor, and fused paths with bounded steps; monotonicity property test; Section 5 counterexample (`A = 1 + x + 4y, B = 2 + 4x + y`); every `NoPlanReason` refusal without clamping/fallback; Section 6 `>= 2`-unit exact-width router mean rule + hot/cold resident GEMMs + `physical_bound` isolation; single L2-issued `QuotedCandidate` handoff + loaded-stay incremental admission; plan trace JSON completeness; real-scale cell count, survivor histogram, `K` histogram, measured `t_price`, build time, and lookup p50/p99.
+
+## 12b. Optimality verification
+
+Two comparisons for every dry-run unit (across target models and decode/prefill/fused workloads):
+1. **Plan optimality**: compare `pick_offload_plan`'s choice against both a hand-computed physics optimum (from per-layer bytes/FLOPs, router hit rates, and hardware peaks assuming perfect overlap) and an offline brute-force search optimum over the same measured speed table across a finer uniform grid plus per-layer refinement.
+   - If offline search matches our pick while differing from physics, a measured kernel sits below its physical limit (performance-phase kernel work).
+   - If offline search beats our pick beyond measurement noise, the planner lost (candidate grid, uniform experts per layer, or survivor pruning defect).
+2. **Execution speed**: after runtime execution lands, compare measured stage times from `--plan-trace` against physical limits (`bytes / peak_bw` or `flops / peak_math`) to rank kernel work, and compare predicted prices against measured times to catch speed-table or formula defects beyond recorded spread.
 
 ## 13. Replaceable seams
 

@@ -93,7 +93,9 @@ std::string format_table_telemetry_trace(const TableTelemetryTraceRecord& rec) {
   append_json_escaped(os, rec.reason);
   os << ",\"cell_count\":" << rec.cell_count
      << ",\"max_survivors_k\":" << rec.max_survivors_k
+     << ",\"k_1_slow_pricer_cells\":" << rec.k_1_slow_pricer_cells
      << ",\"t_price_ms\":" << rec.t_price_ms
+     << ",\"fused_t_price_ms\":" << rec.fused_t_price_ms
      << ",\"build_ms\":" << rec.build_ms
      << ",\"lookup_p50_ns\":" << rec.lookup_p50_ns
      << ",\"lookup_p99_ns\":" << rec.lookup_p99_ns
@@ -101,6 +103,16 @@ std::string format_table_telemetry_trace(const TableTelemetryTraceRecord& rec) {
   for (size_t i = 0; i < rec.survivor_histogram.size(); ++i) {
     if (i > 0) os << ',';
     os << rec.survivor_histogram[i];
+  }
+  os << "],\"k_histogram\":[";
+  for (size_t i = 0; i < rec.k_histogram.size(); ++i) {
+    if (i > 0) os << ',';
+    os << "{\"k\":" << rec.k_histogram[i].first << ",\"cells\":" << rec.k_histogram[i].second << '}';
+  }
+  os << "],\"t_price_ladder\":[";
+  for (size_t i = 0; i < rec.t_price_ladder.size(); ++i) {
+    if (i > 0) os << ',';
+    os << "{\"rows\":" << rec.t_price_ladder[i].rows << ",\"ms\":" << rec.t_price_ladder[i].ms << '}';
   }
   os << "]}";
   return os.str();
@@ -151,6 +163,7 @@ std::string format_unit_trace(const UnitTraceRecord& rec) {
      << ",\"pass_ms\":" << rec.priced_pass_ms
      << ",\"move_back_ms\":" << rec.priced_move_back_ms
      << ",\"total_ms\":" << rec.priced_total_ms
+     << ",\"noise_ms\":" << rec.priced_noise_ms
      << ",\"passes_ms\":[";
   for (size_t i = 0; i < rec.priced_pass_ms_list.size(); ++i) {
     if (i > 0) os << ',';

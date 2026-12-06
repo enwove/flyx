@@ -145,6 +145,10 @@ class PlanTableManager {
     size_t cell_count = 0;
     int max_survivors_k = 0;
     std::vector<size_t> survivor_histogram;  // index = candidate/survivor count per cell
+    std::vector<std::pair<int, size_t>> k_histogram;
+    size_t k_1_slow_pricer_cells = 0;
+    std::vector<plan::TPricePoint> t_price_ladder;
+    double fused_t_price_ms = 0.0;
     double t_price_ms = 0.0;
     double last_build_ms = 0.0;
     double last_lookup_ns = 0.0;

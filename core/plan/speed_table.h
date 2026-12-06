@@ -32,6 +32,7 @@ struct SpeedTableValue {
   int sample_count = 0;
   std::string scope;
   bool interpolated = false;
+  double spread_ms = 0;  // measured max_ms - min_ms spread for fixed costs (0 when unknown)
 };
 
 // Host memory class for PCIe and host staging transfers: pinned vs pageable.
@@ -185,6 +186,8 @@ struct MeasurementSeries {
   interfaces::LayerDims dims;  // compute series LayerDims (Fix 1): exact struct equality in KernelScope
   int fixed_rows = 0;         // required exact row count when varies == context_length
   int fixed_context_pos = 0;  // required exact context_pos when varies == rows
+  bool context_independent = false;  // true for startup Varies::rows proven independent of context_pos
+  bool rows_interpolable = false;    // true for startup Varies::context_length on a row grid
   HostMemoryClass host_memory_class = HostMemoryClass::pinned;  // transfer series memory class
   std::vector<Point> points;
 };
@@ -282,6 +285,8 @@ struct LogicalMeasurementSeries {
   interfaces::LayerDims dims;  // KernelScope LayerDims (compute series)
   int fixed_rows = 0;
   int fixed_context_pos = 0;
+  bool context_independent = false;
+  bool rows_interpolable = false;
   HostMemoryClass host_memory_class = HostMemoryClass::pinned;
   std::vector<MeasurementSeries::Point> raw;
   std::vector<MeasurementSeries::Point> points;  // sorted by work ascending, deduplicated
@@ -307,10 +312,13 @@ std::vector<LogicalMeasurementSeries> build_measurement_series_index(const Speed
 struct TwoRuleSeriesBound {
   bool ok = false;
   double bound_ms = 0;  // conservative bound: max_ms of the providing point(s)
+  double noise_ms = 0;  // min-max spread of the measured point(s) this bound is read from
   double linear_interp_ms = 0;
   int sample_count = 0;  // >= 2 always (single samples never bound)
   double min_ms = 0;     // providing point's measured interval (diagnosis)
   double max_ms = 0;
+  double seg_w_lo = 0;  // closed affine segment [seg_w_lo, seg_w_hi] on which bound_ms & noise_ms are affine
+  double seg_w_hi = 0;
   std::string basis;
 };
 

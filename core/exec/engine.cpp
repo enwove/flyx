@@ -7120,6 +7120,7 @@ exec::PlanTableManager::PickUnitResult Engine::pick_step4_unit_plan(const plan::
     rec.priced_pass_ms = scratch.picked_pass_ms;
     rec.priced_move_back_ms = scratch.picked_move_back_ms;
     rec.priced_total_ms = scratch.picked_total_ms;
+    rec.priced_noise_ms = scratch.picked_noise_ms;
     step4_plan_trace_->write_unit(rec);
   }
   return res;
@@ -7186,6 +7187,10 @@ bool Engine::rebuild_step4_plan_tables(const plan::BakedState& baked,
     tt.cell_count = m.cell_count;
     tt.max_survivors_k = m.max_survivors_k;
     tt.survivor_histogram = m.survivor_histogram;
+    tt.k_histogram = m.k_histogram;
+    tt.k_1_slow_pricer_cells = m.k_1_slow_pricer_cells;
+    tt.t_price_ladder = m.t_price_ladder;
+    tt.fused_t_price_ms = m.fused_t_price_ms;
     tt.t_price_ms = m.t_price_ms;
     tt.build_ms = m.last_build_ms;
     tt.lookup_p50_ns = m.lookup_p50_ns;

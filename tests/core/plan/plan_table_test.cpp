@@ -395,7 +395,8 @@ void fused_real_geometry_no_table_and_move_bound() {
       gpu.kernel.assign("ak");
     }
     // Slight difference by resident expert count so a move candidate can be faster.
-    const double expert_overhead = (in.placement.gpu_experts.size() < 8) ? 0.0 : 50.0;
+    const int n_res = in.scalar_experts ? in.scalar_experts->resident_count : int(in.placement.gpu_experts.size());
+    const double expert_overhead = (n_res < 8) ? 0.0 : 50.0;
     gpu.flops = double(in.shape.rows) * 100.0 + pairs + expert_overhead;
     gpu.dims = dims();
     gpu.dims.sliding_window = sliding_window_cfg;
@@ -838,12 +839,7 @@ void class_k_first_long_pass_boundaries() {
   auto has_edge = [&](int r) {
     return std::find(tbl->row_edges.begin(), tbl->row_edges.end(), r) != tbl->row_edges.end();
   };
-  check(has_edge(34) && has_edge(65), "table row_edges include [32,1]->[17,17] edge 34 and edge 65");
-  for (const auto& n : tbl->nodes) {
-    if (!n.leaf || n.cell.unreachable) continue;
-    check(!(n.cell.rows_lo <= 33 && n.cell.rows_hi >= 34), "no cell spans across r=33 -> r=34 boundary");
-    check(!(n.cell.rows_lo <= 64 && n.cell.rows_hi >= 65), "no cell spans across r=64 -> r=65 boundary");
-  }
+  check(has_edge(34) && has_edge(65), "table row_edges record [32,1]->[17,17] branch point 34 and 65");
   plan::PickScratch sc;
   tbl->init_scratch(sc);
   for (int r : {32, 33, 34, 35, 36, 63, 64, 65, 66}) {
@@ -854,6 +850,25 @@ void class_k_first_long_pass_boundaries() {
     const auto picked = plan::pick_offload_plan(*tbl, k, sc);
     check(picked.plan != nullptr && *picked.plan == expected,
           "Class-K fresh_last=0 lookup matches exact winner across r=32..36 & 63..66");
+  }
+  // Also verify with high K (multi-survivor cell spanning 33->34 via per-candidate pieces)
+  // that exact winner is still returned at every point with no global edge grid!
+  dom.t_price_ms = 0.0001;
+  auto tbl_hi_k = plan::PlanTable::build(dom, {plan(8, 32), plan(0, 64)}, pricer, moves, plan::choose, &missing,
+                                         "class-k-hi-k");
+  check(tbl_hi_k.has_value() && tbl_hi_k->valid, "Class-K high-K Rev-4 table builds (" + missing + ")");
+  if (tbl_hi_k) {
+    plan::PickScratch sc2;
+    tbl_hi_k->init_scratch(sc2);
+    for (int r : {32, 33, 34, 35, 36, 63, 64, 65, 66}) {
+      const auto k = plan::make_single_key(r, 0);
+      const auto p0 = plan::price_detailed(b, plan(8, 32), k, pricer, moves, b.split_rules);
+      const auto p1 = plan::price_detailed(b, plan(0, 64), k, pricer, moves, b.split_rules);
+      const plan::OffloadPlan expected = (p0.total.ms <= p1.total.ms) ? plan(8, 32) : plan(0, 64);
+      const auto picked = plan::pick_offload_plan(*tbl_hi_k, k, sc2);
+      check(picked.plan != nullptr && *picked.plan == expected,
+            "Class-K high-K Rev-4 lookup matches exact winner across r=32..36 & 63..66");
+    }
   }
 }
 
@@ -1217,7 +1232,7 @@ void real_scale_timing() {
       key_multi_example = plan::make_single_key(n.cell.rows_lo, int(n.cell.ctx_lo));
     }
   }
-  check(has_single_cell && has_multi_cell, "real-scale table exercises both 1-survivor and multi-survivor cells");
+  check(has_multi_cell, "real-scale Rev-4 high-K table closes multi-survivor cell without global edges");
 
   std::printf("real-scale build: %.1f ms | cells=%llu | K=%d | t_price=%.4f ms | budget=%.4f ms | histogram:",
               build_ms, (unsigned long long)table->leaf_count, table->k_survivors, domain.t_price_ms,
@@ -1225,16 +1240,17 @@ void real_scale_timing() {
   for (const auto& [k, v] : hist) std::printf(" %llu:%llu", (unsigned long long)k, (unsigned long long)v);
   std::printf("\n");
 
-  auto bench_lookup = [&](const plan::WorkKey& key, int iters, const char* label) -> double {
+  auto bench_lookup = [&](const plan::PlanTable& tbl_ref, const plan::WorkKey& key, int iters,
+                          const char* label) -> double {
     plan::PickScratch scratch;
-    table->init_scratch(scratch);
+    tbl_ref.init_scratch(scratch);
     // Warmup
-    const auto warm = plan::pick_offload_plan(*table, key, scratch);
+    const auto warm = plan::pick_offload_plan(tbl_ref, key, scratch);
     check(warm.plan != nullptr, "warm lookup succeeds");
     // Assert STRICTLY ZERO heap allocations on warmed steady-state picks!
     g_allocs = 0;
     for (int i = 0; i < 100; ++i) {
-      const auto p = plan::pick_offload_plan(*table, key, scratch);
+      const auto p = plan::pick_offload_plan(tbl_ref, key, scratch);
       check(p.plan != nullptr, "zero-alloc steady pick succeeds");
     }
     const long steady_allocs = g_allocs;
@@ -1244,7 +1260,7 @@ void real_scale_timing() {
     ns.reserve(size_t(iters));
     for (int i = 0; i < iters; ++i) {
       const auto a = std::chrono::steady_clock::now();
-      const auto picked = plan::pick_offload_plan(*table, key, scratch);
+      const auto picked = plan::pick_offload_plan(tbl_ref, key, scratch);
       const auto z = std::chrono::steady_clock::now();
       check(picked.plan != nullptr, "bench lookup succeeds");
       ns.push_back(double(std::chrono::duration_cast<std::chrono::nanoseconds>(z - a).count()));
@@ -1257,12 +1273,31 @@ void real_scale_timing() {
     return p99 / 1e6;
   };
   if (has_single_cell) {
-    (void)bench_lookup(key_single_example, 10000, "1-survivor");
+    (void)bench_lookup(*table, key_single_example, 10000, "1-survivor");
   }
   if (has_multi_cell) {
-    const double multi_p99_ms = bench_lookup(key_multi_example, 1000, "multi-survivor");
+    const double multi_p99_ms = bench_lookup(*table, key_multi_example, 1000, "multi-survivor");
     check(multi_p99_ms <= table->budget_ms,
           "real-scale multi-survivor lookup p99 stays within 1% budget_ms");
+  }
+  // Also build a K=1 table on the same fixture to benchmark the 1-survivor leaf path directly.
+  if (!has_single_cell) {
+    plan::PlanDomain dom_k1 = domain;
+    dom_k1.t_price_ms = 100.0;
+    auto tbl_k1 = plan::PlanTable::build(dom_k1, cands, pricer, moves, plan::choose, nullptr, "real-scale-k1");
+    check(tbl_k1.has_value() && tbl_k1->valid, "real-scale K=1 table builds");
+    if (tbl_k1) {
+      bool found_1s = false;
+      for (const auto& n : tbl_k1->nodes) {
+        if (n.leaf && !n.cell.unreachable && n.cell.survivors.size() == 1 &&
+            int64_t(n.cell.rows_lo) + n.cell.ctx_lo <= 1024) {
+          found_1s = true;
+          (void)bench_lookup(*tbl_k1, plan::make_single_key(n.cell.rows_lo, int(n.cell.ctx_lo)), 5000, "1-survivor");
+          break;
+        }
+      }
+      check(found_1s, "real-scale K=1 table produces 1-survivor leaves");
+    }
   }
 }
 
@@ -1578,18 +1613,21 @@ void large_32k_40layer_256expert_bounded_scratch() {
 
     const int g = push_stage("g", "k_large_gpu", interfaces::WorkStage::Device::gpu, 0.0,
                              double(in.shape.context_pos) + 1.0);
-    if (!in.placement.cold_expert_indices.empty()) {
+    const int n_cold = in.scalar_experts ? std::max(0, 256 - in.scalar_experts->resident_count)
+                                         : int(in.placement.cold_expert_indices.size());
+    if (n_cold > 0) {
       if (in.placement.cold_path == interfaces::ColdExpertPath::cpu) {
         const int c = push_stage("c", "k_large_cpu", interfaces::WorkStage::Device::cpu, 0.0,
                                  double(in.shape.context_pos) + 1.0);
         auto& cs = out.stages[size_t(c)];
         cs.depends_on.push_back(g);
-        for (size_t ei = 0; ei < in.placement.cold_expert_indices.size(); ++ei) {
-          cs.cpu_items.push_back(interfaces::WorkStage::CpuWorkItem{0.0, double(in.shape.rows), FLYX_DT_BF16});
+        if (!in.scalar_experts) {
+          for (int ei = 0; ei < n_cold; ++ei) {
+            cs.cpu_items.push_back(interfaces::WorkStage::CpuWorkItem{0.0, double(in.shape.rows), FLYX_DT_BF16});
+          }
         }
       } else {
-        const int h = push_stage("h", "", interfaces::WorkStage::Device::pcie_h2d,
-                                 double(in.placement.cold_expert_indices.size()) * 1024.0, 0.0);
+        const int h = push_stage("h", "", interfaces::WorkStage::Device::pcie_h2d, double(n_cold) * 1024.0, 0.0);
         out.stages[size_t(h)].depends_on.push_back(g);
       }
     }
@@ -2659,6 +2697,221 @@ void shared_ram_late_h2d_provable_bound_and_overbudget_bisection() {
   }
 }
 
+void rev4_mixed_priceability_noise_pruning_and_per_cell_k() {
+  const interfaces::LayerDims ld = dims();
+  // 1. Mixed priceability across a candidate's pieces MUST split the cell.
+  // Candidate A (kernel k_mix_a) is measured ONLY for rows in [1, 16] and is faster there (5..8 ms).
+  // Candidate B (kernel k_mix_b) is measured for rows in [1, 32] (10..20 ms).
+  // A single cell [1, 32] sees A priceable on [1, 16] and unpriceable on [17, 32] -> MUST split!
+  // On [1, 16], A wins; on [17, 32], only B is priceable and B wins!
+  {
+    plan::BakedState b;
+    b.residency = {plan::LayerResidency{true, 0, 0}};
+    b.layer_static = {plan::LayerStatic{0, 0, 0.0}};
+    plan::OffloadPlan pA = plan(0, 32);
+    pA.cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
+    plan::OffloadPlan pB = plan(0, 32);
+    pB.cold_path = interfaces::ColdExpertPath::cpu;
+    b.cached_graph_plans = {pA, pB};
+
+    plan::SpeedTable sp;
+    sp.version = 1;
+    std::string diag;
+    {
+      plan::MeasurementSeries sA;
+      sA.varies = plan::MeasurementSeries::Varies::rows;
+      sA.context_independent = true;
+      sA.precision = FLYX_DT_BF16;
+      sA.device = interfaces::WorkStage::Device::gpu;
+      sA.kernel = "k_mix_a";
+      sA.dims = ld;
+      sA.points.push_back({1, 0, 0, 1.0, 5.0, 5.0, 4, 0});
+      sA.points.push_back({16, 0, 0, 16.0, 8.0, 8.0, 4, 0});
+      check(plan::insert_measurement_series(sp, sA, &diag), "rev4 mix sA inserts");
+
+      plan::MeasurementSeries sB;
+      sB.varies = plan::MeasurementSeries::Varies::rows;
+      sB.context_independent = true;
+      sB.precision = FLYX_DT_BF16;
+      sB.device = interfaces::WorkStage::Device::gpu;
+      sB.kernel = "k_mix_b";
+      sB.dims = ld;
+      sB.points.push_back({1, 0, 0, 1.0, 10.0, 10.0, 4, 0});
+      sB.points.push_back({32, 0, 0, 32.0, 20.0, 20.0, 4, 0});
+      check(plan::insert_measurement_series(sp, sB, &diag), "rev4 mix sB inserts");
+    }
+    sp.copy_start_ms = {0.0, plan::TimeCountedBy::measurement, 4, "copy", false};
+    sp.sync_ms = {0.0, plan::TimeCountedBy::measurement, 4, "sync", false};
+    sp.graph_capture_ms = {0.5, plan::TimeCountedBy::measurement, 4, "gc", false};
+
+    auto mix_fn = [ld](int, const interfaces::LayerWorkInput& in) -> std::optional<interfaces::LayerWork> {
+      interfaces::LayerWork lw;
+      lw.rows = in.shape.rows;
+      lw.context_pos = in.shape.context_pos;
+      interfaces::WorkStage g;
+      g.stage_id = "g";
+      g.device = interfaces::WorkStage::Device::gpu;
+      g.precision = FLYX_DT_BF16;
+      if (in.placement.cold_path == interfaces::ColdExpertPath::gpu_reads_ram) {
+        g.kernel = (in.shape.rows <= 16) ? "k_mix_a" : "k_mix_a_unmeasured";
+      } else {
+        g.kernel = "k_mix_b";
+      }
+      g.flops = double(in.shape.rows);
+      g.dims = ld;
+      lw.stages.push_back(g);
+      return lw;
+    };
+    plan::TimeSource ts(sp, plan::BatchKind::single);
+    plan::PassPricer pricer(b, sp, plan::BatchKind::single, mix_fn, 1);
+    plan::MoveCost moves(ts);
+    plan::PlanDomain dom;
+    dom.kind = plan::BatchKind::single;
+    dom.rows_max = 32;
+    dom.ctx_max = 32;
+    dom.t_price_ms = 0.001;
+    std::string err;
+    auto tbl = plan::PlanTable::build(dom, {pA, pB}, pricer, moves, plan::choose, &err, "rev4-mixed");
+    check(tbl.has_value() && tbl->valid, "rev4 mixed-priceability table builds (" + err + ")");
+    if (tbl) {
+      check(tbl->leaf_count >= 2, "rev4 mixed-priceability cell split into >= 2 leaves");
+      plan::PickScratch sc;
+      tbl->init_scratch(sc);
+      for (int r = 1; r <= 32; ++r) {
+        const auto pick = plan::pick_offload_plan(*tbl, plan::make_single_key(r, 0), sc);
+        const plan::OffloadPlan& want = (r <= 16) ? pA : pB;
+        check(pick.plan != nullptr && *pick.plan == want,
+              "rev4 mixed-priceability picks A on [1,16] and B on [17,32]");
+      }
+    }
+  }
+
+  // 2. Noise-width survivor pruning:
+  // A has [10.0, 11.0] (spread=1.0), B has [10.3, 11.3] (spread=1.0).
+  // best = A (high=11.0, noise=1.0). best_high - low_B = 11.0 - 10.3 = 0.7 <= 1.0 -> B dropped!
+  // With C having [9.0, 12.0] (low=9.0), best_high - low_C = 11.0 - 9.0 = 2.0 > 1.0 -> C survives!
+  {
+    plan::BakedState b;
+    b.residency = {plan::LayerResidency{true, 0, 0}};
+    b.layer_static = {plan::LayerStatic{0, 0, 0.0}};
+    plan::OffloadPlan pA = plan(0, 16);
+    pA.cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
+    plan::OffloadPlan pB = plan(0, 16);
+    pB.cold_path = interfaces::ColdExpertPath::cpu;
+    plan::OffloadPlan pC = plan(0, 16);
+    pC.cold_path = interfaces::ColdExpertPath::gpu_and_cpu;
+    b.cached_graph_plans = {pA, pB, pC};
+
+    plan::SpeedTable sp;
+    sp.version = 1;
+    std::string diag;
+    auto add_noisy = [&](const char* kn, double lo_min, double lo_max, double hi_min, double hi_max) {
+      plan::MeasurementSeries s;
+      s.varies = plan::MeasurementSeries::Varies::rows;
+      s.context_independent = true;
+      s.precision = FLYX_DT_BF16;
+      s.device = interfaces::WorkStage::Device::gpu;
+      s.kernel = kn;
+      s.dims = ld;
+      s.points.push_back({1, 0, 0, 1.0, lo_min, lo_max, 4, 0});
+      s.points.push_back({16, 0, 0, 16.0, hi_min, hi_max, 4, 0});
+      check(plan::insert_measurement_series(sp, s, &diag), "rev4 noise series inserts");
+    };
+    add_noisy("k_noise_a", 10.0, 11.0, 10.0, 11.0);  // low=11.0, high=11.0, noise=1.0
+    add_noisy("k_noise_b", 10.3, 10.3, 11.3, 11.3);  // low=10.3, high=11.3 -> 11.0-10.3=0.7 <= 1.0 (pruned!)
+    add_noisy("k_noise_c", 9.0, 9.0, 12.0, 12.0);    // low=9.0, high=12.0 -> 11.0-9.0=2.0 > 1.0 (survives!)
+    sp.copy_start_ms = {0.0, plan::TimeCountedBy::measurement, 4, "copy", false};
+    sp.sync_ms = {0.0, plan::TimeCountedBy::measurement, 4, "sync", false};
+    sp.graph_capture_ms = {0.5, plan::TimeCountedBy::measurement, 4, "gc", false};
+
+    auto noise_fn = [ld](int, const interfaces::LayerWorkInput& in) -> std::optional<interfaces::LayerWork> {
+      interfaces::LayerWork lw;
+      lw.rows = in.shape.rows;
+      lw.context_pos = in.shape.context_pos;
+      interfaces::WorkStage g;
+      g.stage_id = "g";
+      g.device = interfaces::WorkStage::Device::gpu;
+      g.precision = FLYX_DT_BF16;
+      if (in.placement.cold_path == interfaces::ColdExpertPath::gpu_and_cpu) {
+        g.kernel = "k_noise_c";
+      } else if (in.placement.cold_path == interfaces::ColdExpertPath::cpu) {
+        g.kernel = "k_noise_b";
+      } else {
+        g.kernel = "k_noise_a";
+      }
+      g.flops = double(in.shape.rows);
+      g.dims = ld;
+      lw.stages.push_back(g);
+      return lw;
+    };
+    plan::TimeSource ts(sp, plan::BatchKind::single);
+    plan::PassPricer pricer(b, sp, plan::BatchKind::single, noise_fn, 1);
+    plan::MoveCost moves(ts);
+    plan::PlanDomain dom;
+    dom.kind = plan::BatchKind::single;
+    dom.rows_max = 16;
+    dom.ctx_max = 16;
+    dom.t_price_ms = 0.001;
+    dom.collect_trace = true;
+    std::string err;
+    // First with {pA, pB}: B is within noise width -> 1 single cell, 1 survivor (pA), B dropped with within_noise_width!
+    auto t_ab = plan::PlanTable::build(dom, {pA, pB}, pricer, moves, plan::choose, &err, "rev4-noise-ab");
+    check(t_ab.has_value() && t_ab->valid, "rev4 noise AB table builds (" + err + ")");
+    if (t_ab) {
+      check(t_ab->leaf_count == 1 && t_ab->max_cell_survivors == 1,
+            "rev4 noise width prunes B into 1-cell 1-survivor leaf without bisection");
+      bool saw_noise_reason = false;
+      for (const auto& n : t_ab->nodes) {
+        if (!n.leaf) continue;
+        check(near(n.cell.best_hi_noise_ms, 1.0), "rev4 cell records noise_ms = 1.0");
+        for (const auto& d : n.cell.dropped) {
+          if (d.reason == "within_noise_width") saw_noise_reason = true;
+        }
+      }
+      check(saw_noise_reason, "rev4 trace records within_noise_width drop reason");
+    }
+    // Second with {pA, pB, pC}: C beats best_high by 2.0 > 1.0 -> survives alongside A (2 survivors), B pruned!
+    auto t_abc = plan::PlanTable::build(dom, {pA, pB, pC}, pricer, moves, plan::choose, &err, "rev4-noise-abc");
+    check(t_abc.has_value() && t_abc->valid, "rev4 noise ABC table builds (" + err + ")");
+    if (t_abc) {
+      check(t_abc->leaf_count == 1 && t_abc->max_cell_survivors == 2,
+            "rev4 noise width keeps C (gap 2.0 > 1.0) while pruning B (gap 0.7 <= 1.0)");
+      plan::PickScratch sc;
+      t_abc->init_scratch(sc);
+      const auto p1 = plan::pick_offload_plan(*t_abc, plan::make_single_key(1, 0), sc);
+      check(p1.plan != nullptr && *p1.plan == pC, "rev4 noise ABC picks C at r=1 (9.0 < 11.0)");
+      const auto p16 = plan::pick_offload_plan(*t_abc, plan::make_single_key(16, 0), sc);
+      check(p16.plan != nullptr && *p16.plan == pA && near(sc.picked_noise_ms, 1.0),
+            "rev4 noise ABC picks A at r=16 (11.0 < 12.0) and reports picked_noise_ms=1.0");
+    }
+
+    // 3. Per-cell K(cell) and t_price rows ladder:
+    plan::PlanDomain dom_ladder;
+    dom_ladder.kind = plan::BatchKind::single;
+    dom_ladder.rows_max = 16;
+    dom_ladder.ctx_max = 16;
+    dom_ladder.t_price_ladder = {{1, 0.01}, {16, 0.02}};
+    check(near(dom_ladder.t_price_at(1), 0.01), "t_price_ladder exact at r=1");
+    check(near(dom_ladder.t_price_at(16), 0.02), "t_price_ladder exact at r=16");
+    check(dom_ladder.t_price_at(8) >= 0.01 && dom_ladder.t_price_at(8) <= 0.02,
+          "t_price_ladder monotone between 1 and 16");
+    // On [1,16], min_possible_price = 9.0 -> budget = 0.09 ms, t_price(16) = 0.02 -> K(cell) = floor(0.09/0.02) = 4!
+    auto t_lad = plan::PlanTable::build(dom_ladder, {pA, pC}, pricer, moves, plan::choose, &err, "rev4-ladder");
+    check(t_lad.has_value() && t_lad->valid, "rev4 t_price_ladder table builds");
+    if (t_lad) {
+      check(t_lad->k_survivors == 4 && t_lad->k_1_slow_pricer_cells == 0,
+            "rev4 per-cell K = floor(0.01 * 9.0 / 0.02) = 4");
+      check(t_lad->k_histogram.size() == 1 && t_lad->k_histogram[0].first == 4,
+            "rev4 k_histogram records K=4");
+    }
+    // Slow pricer (t_price = 1.0 ms > budget 0.09 ms) forces K=1 and counts k_1_slow_pricer_cells > 0.
+    dom_ladder.t_price_ladder = {{1, 1.0}, {16, 1.0}};
+    auto t_slow = plan::PlanTable::build(dom_ladder, {pA, pC}, pricer, moves, plan::choose, &err, "rev4-slow-pricer");
+    check(t_slow.has_value() && t_slow->valid && t_slow->k_survivors == 1 && t_slow->k_1_slow_pricer_cells > 0,
+          "rev4 slow pricer sets K=1 and increments k_1_slow_pricer_cells");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2681,5 +2934,6 @@ int main() {
   shared_ram_long_prompt_zero_alloc_and_bounded_scratch();
   shared_ram_late_h2d_provable_bound_and_overbudget_bisection();
   real_scale_timing();
+  rev4_mixed_priceability_noise_pruning_and_per_cell_k();
   return flyx::test::finish("plan_table_test");
 }

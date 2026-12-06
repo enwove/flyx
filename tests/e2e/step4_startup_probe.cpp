@@ -33,6 +33,7 @@
 #include "core/plan/move_cost.h"
 #include "core/plan/pass_pricer.h"
 #include "core/plan/plan_table.h"
+#include "models/layer_work.h"
 #include "core/plan/price.h"
 #include "core/plan/series_bound.h"
 #include "core/plan/speed_table.h"
@@ -550,6 +551,7 @@ std::shared_ptr<plan::MemoryTable> make_dryrun_memory_table(
           qr.cold_path = cp;
           qr.order = ord;
           qr.layout = base_layout;
+          qr.source_layout = base_layout;
           qr.kv_full_precision_rows = base_layout.strata_from;
           qr.committed_sessions = 1;
           qr.current_candidate_id = r0_cand_id;
@@ -814,6 +816,9 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
   const int seq_dev_pos = snap.seq_layout ? snap.seq_layout->device_positions : ctx_max;
 
   const auto kernel_map = default_cuda_stage_kernels();
+  std::vector<interfaces::LayerDims> layer_dims(static_cast<size_t>(n_layers));
+  interfaces::LayerWorkInput lw_in_buf;
+  lw_in_buf.stage_kernels = kernel_map;
   plan::LayerWorkFn layer_work_fn = [&](int /*layer*/, const interfaces::LayerWorkInput& in_raw)
       -> std::optional<interfaces::LayerWork> {
     interfaces::LayerWorkInput in = in_raw;
@@ -824,15 +829,22 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
   };
   plan::LayerWorkIntoFn layer_work_into_fn =
       [&](int layer, const interfaces::LayerWorkInput& in_raw, interfaces::LayerWork& out,
-          std::vector<interfaces::WorkStage>*) -> bool {
-    interfaces::LayerWorkInput in = in_raw;
-    in.stage_kernels = kernel_map;
-    in.shape.moe_prefill_min_rows = sw.moe_prefill_min_rows;
-    in.shape.gdn_round_max_rows = sw.gdn_round_max_rows > 0 ? sw.gdn_round_max_rows : -1;
-    std::optional<interfaces::LayerWork> lw = model.layer_work(in);
+          std::vector<interfaces::WorkStage>* stage_pool) -> bool {
+    lw_in_buf.layer_index = layer;
+    lw_in_buf.shape = in_raw.shape;
+    lw_in_buf.shape.moe_prefill_min_rows = sw.moe_prefill_min_rows;
+    lw_in_buf.shape.gdn_round_max_rows = sw.gdn_round_max_rows > 0 ? sw.gdn_round_max_rows : -1;
+    lw_in_buf.placement = in_raw.placement;
+    lw_in_buf.expert_rows = in_raw.expert_rows;
+    lw_in_buf.scalar_experts = in_raw.scalar_experts;
+    if (layer >= 0 && size_t(layer) < layer_dims.size() &&
+        (layer_dims[size_t(layer)].hidden > 0 || layer_dims[size_t(layer)].n_heads > 0)) {
+      models::build_layer_work_into(lw_in_buf, layer_dims[size_t(layer)], out, stage_pool);
+      return out.valid;
+    }
+    std::optional<interfaces::LayerWork> lw = model.layer_work(lw_in_buf);
     if (!lw) return false;
     out = std::move(*lw);
-    (void)layer;
     return out.valid;
   };
 
@@ -840,10 +852,8 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
   baked.shared_row_buffers = std::max(1, snap.rows_per_pass > 0 ? snap.rows_per_pass : engine->prefill_chunk());
   baked.cpu_threads = std::max(1, snap.plan_facts ? snap.plan_facts->cpu_threads : 8);
   baked.split_rules.max_rows = std::max(32768, baked.shared_row_buffers);
-  baked.split_rules.align = 16;
+  baked.split_rules.align = api->prefill_align ? std::max(1, int(api->prefill_align(bm))) : 1;
 
-  std::vector<interfaces::LayerDims> layer_dims;
-  layer_dims.resize(static_cast<size_t>(n_layers));
   nlohmann::json layer_facts_json = nlohmann::json::array();
   int max_experts_any = 0;
   double single_expert_bytes = 0.0;
@@ -885,6 +895,9 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
     qin.layer_index = l;
     qin.placement = plan::layer_inputs_for(plan::OffloadPlan{lr.resident_experts, 1, snap.cold_path, snap.order, false},
                                            baked, l);
+    if (qin.placement.stream_weights && !qin.placement.weight_upload_bytes) qin.placement.weight_upload_bytes = 0.0;
+    if (qin.placement.weight_on_disk && !qin.placement.disk_read_bytes) qin.placement.disk_read_bytes = 0.0;
+    if (qin.placement.weight_on_disk && !qin.placement.host_staging_bytes) qin.placement.host_staging_bytes = 0.0;
     qin.shape.rows = 1;
     qin.shape.context_pos = 0;
     qin.shape.rows_per_pass = 1;
@@ -1018,6 +1031,7 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
     ret.order = snap.order;
     ret.cold_path = snap.cold_path;
     ret.layout = base_layout;
+    ret.source_layout = base_layout;
     ret.kv_full_precision_rows = base_layout.strata_from;
     ret.committed_sessions = 1;
     ret.current_candidate_id = b.candidate_id;
@@ -1044,6 +1058,7 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
     qr_q.order = qc.plan.order;
     qr_q.cold_path = qc.plan.cold_path;
     qr_q.layout = base_layout;
+    qr_q.source_layout = base_layout;
     qr_q.kv_full_precision_rows = base_layout.strata_from;
     qr_q.committed_sessions = 1;
     qr_q.current_candidate_id = baked.start_candidate_id;
@@ -1219,25 +1234,143 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
   const plan::MoveCost moves_single(ts_single);
   const plan::MoveCost moves_fused(ts_fused);
 
-  double measured_t_price_ms = 0.02;
+  // Measure startup t_price rows ladder + fused_decode t_price at FLYX_MAX_ROWS (Section 5)
+  // using the exact zero-alloc lookup pricing path (precomputed layer inputs, moves, scratch).
+  const int single_rows_max = std::max(32768, w_max);
+  std::vector<plan::TPricePoint> t_price_ladder;
+  double fused_t_price_ms = 0.02;
   {
-    const auto tp0 = std::chrono::steady_clock::now();
-    int evals = 0;
-    const plan::WorkKey sample_k = plan::make_single_key(512, 0);
-    for (int i = 0; i < 20; ++i) {
-      (void)plan::price(baked, candidates[size_t(i) % candidates.size()], 0, 512, pricer_single, moves_single,
-                        baked.split_rules);
-      (void)sample_k;
-      ++evals;
+    const size_t n_cands = quoted_all.size();
+    std::vector<size_t> fit_indices;
+    fit_indices.reserve(n_cands);
+    for (size_t i = 0; i < n_cands; ++i) {
+      if (quoted_all[i].fits) fit_indices.push_back(i);
     }
-    const double el_ms =
-        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
-    if (evals > 0 && el_ms > 0.0) measured_t_price_ms = el_ms / double(evals);
+    // Sample up to 16 evenly spaced fitting candidates (covering decode + prefill widths).
+    std::vector<size_t> sample_cands;
+    if (!fit_indices.empty()) {
+      const size_t n_samp = std::min<size_t>(16, fit_indices.size());
+      for (size_t k = 0; k < n_samp; ++k) {
+        sample_cands.push_back(fit_indices[(k * fit_indices.size()) / n_samp]);
+      }
+    }
+    std::vector<std::vector<interfaces::LayerPlacementInput>> pre_inputs(sample_cands.size());
+    std::vector<std::string> pre_ids(sample_cands.size());
+    std::vector<plan::PrecomputedMove> pre_moves(sample_cands.size());
+    for (size_t s = 0; s < sample_cands.size(); ++s) {
+      const auto& qc = quoted_all[sample_cands[s]];
+      pre_inputs[s].reserve(size_t(n_layers));
+      for (int l = 0; l < n_layers; ++l) {
+        pre_inputs[s].push_back(pricer_single.resolved_layer_input(qc.plan, l, &qc));
+      }
+      pre_ids[s] = plan::make_placement_id(qc.plan);
+      const auto mo = moves_single.ms(baked, qc.plan, &qc);
+      const auto mb = moves_single.ms(qc.plan, baked, &qc);
+      pre_moves[s] = {mo.ok && mb.ok, mo.proven && mb.proven, mo.ok ? mo.ms : 0.0, mb.ok ? mb.ms : 0.0,
+                      mo.ok ? mo.noise_ms : 0.0, mb.ok ? mb.noise_ms : 0.0};
+    }
+
+    plan::PassPricerScratch tp_sc;
+    tp_sc.reserve(1, size_t(std::max(1, n_layers)), size_t(std::max(0, max_experts_any)), 16, size_t(buf_count),
+                  size_t(std::max(1, n_layers)));
+    std::vector<plan::PassShape> tp_passes;
+    tp_passes.reserve(64);
+
+    std::vector<int> ladder_rows = {1, 8, 32, 128, 512, 2048, 8192, 32768};
+    if (single_rows_max > 32768) ladder_rows.push_back(single_rows_max);
+    double prev_ms = 0.0;
+    for (int r : ladder_rows) {
+      if (r > single_rows_max || sample_cands.empty()) continue;
+      const plan::WorkKey wk = plan::make_single_key(r, 0);
+      // Warmup
+      for (size_t s = 0; s < sample_cands.size(); ++s) {
+        const auto& qc = quoted_all[sample_cands[s]];
+        (void)plan::price_detailed(baked, qc.plan, wk, pricer_single, moves_single, baked.split_rules, false, &qc,
+                                   &tp_sc, &tp_passes, &pre_moves[s], pre_inputs[s], &pre_ids[s]);
+      }
+      const int reps = (r <= 512) ? 3 : 2;
+      int evals = 0;
+      const auto t0 = std::chrono::steady_clock::now();
+      for (int rep = 0; rep < reps; ++rep) {
+        for (size_t s = 0; s < sample_cands.size(); ++s) {
+          const auto& qc = quoted_all[sample_cands[s]];
+          (void)plan::price_detailed(baked, qc.plan, wk, pricer_single, moves_single, baked.split_rules, false, &qc,
+                                     &tp_sc, &tp_passes, &pre_moves[s], pre_inputs[s], &pre_ids[s]);
+          ++evals;
+        }
+      }
+      const double el_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      const double per_cand_ms = (evals > 0 && el_ms > 0.0) ? (el_ms / double(evals)) : 0.001;
+      const double mono_ms = std::max(prev_ms, per_cand_ms);
+      prev_ms = mono_ms;
+      t_price_ladder.push_back(plan::TPricePoint{r, mono_ms});
+      std::printf("  t_price(r=%d): raw=%.4f ms, mono=%.4f ms (%d evals, %.1f ms wall)\n", r, per_cand_ms, mono_ms,
+                  evals, el_ms);
+      std::fflush(stdout);
+    }
+
+    // Measure fused_decode t_price at FLYX_MAX_ROWS.
+    const std::vector<plan::RequestShape> f_reqs = {{2048, FLYX_MAX_ROWS / 2, 0},
+                                                    {8192, FLYX_MAX_ROWS - FLYX_MAX_ROWS / 2, 1}};
+    const plan::WorkKey f_wk = plan::make_work_key(plan::BatchKind::fused_decode, f_reqs);
+    std::vector<size_t> fused_sample;
+    for (size_t i : fit_indices) {
+      if (quoted_all[i].plan.rows_per_pass == FLYX_MAX_ROWS) {
+        fused_sample.push_back(i);
+        if (fused_sample.size() >= 8) break;
+      }
+    }
+    if (!fused_sample.empty()) {
+      std::vector<std::vector<interfaces::LayerPlacementInput>> f_in(fused_sample.size());
+      std::vector<std::string> f_id(fused_sample.size());
+      std::vector<plan::PrecomputedMove> f_mv(fused_sample.size());
+      for (size_t s = 0; s < fused_sample.size(); ++s) {
+        const auto& qc = quoted_all[fused_sample[s]];
+        for (int l = 0; l < n_layers; ++l) f_in[s].push_back(pricer_fused.resolved_layer_input(qc.plan, l, &qc));
+        f_id[s] = plan::make_placement_id(qc.plan);
+        const auto mo = moves_fused.ms(baked, qc.plan, &qc);
+        const auto mb = moves_fused.ms(qc.plan, baked, &qc);
+        f_mv[s] = {mo.ok && mb.ok, mo.proven && mb.proven, mo.ok ? mo.ms : 0.0, mb.ok ? mb.ms : 0.0,
+                   mo.ok ? mo.noise_ms : 0.0, mb.ok ? mb.noise_ms : 0.0};
+      }
+      for (size_t s = 0; s < fused_sample.size(); ++s) {
+        const auto& qc = quoted_all[fused_sample[s]];
+        (void)plan::price_detailed(baked, qc.plan, f_wk, pricer_fused, moves_fused, baked.split_rules, false, &qc,
+                                   &tp_sc, &tp_passes, &f_mv[s], f_in[s], &f_id[s]);
+      }
+      const auto t0 = std::chrono::steady_clock::now();
+      int evals = 0;
+      for (int rep = 0; rep < 5; ++rep) {
+        for (size_t s = 0; s < fused_sample.size(); ++s) {
+          const auto& qc = quoted_all[fused_sample[s]];
+          (void)plan::price_detailed(baked, qc.plan, f_wk, pricer_fused, moves_fused, baked.split_rules, false, &qc,
+                                     &tp_sc, &tp_passes, &f_mv[s], f_in[s], &f_id[s]);
+          ++evals;
+        }
+      }
+      const double el_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      if (evals > 0 && el_ms > 0.0) fused_t_price_ms = el_ms / double(evals);
+    } else if (!t_price_ladder.empty()) {
+      fused_t_price_ms = t_price_ladder.front().ms;
+    }
   }
 
-  const plan::PlanDomain single_domain{plan::BatchKind::single, std::max(32768, w_max), ctx_max, measured_t_price_ms,
-                                       true};
-  const plan::PlanDomain fused_domain{plan::BatchKind::fused_decode, FLYX_MAX_ROWS, ctx_max, measured_t_price_ms, true};
+  plan::PlanDomain single_domain;
+  single_domain.kind = plan::BatchKind::single;
+  single_domain.rows_max = single_rows_max;
+  single_domain.ctx_max = ctx_max;
+  single_domain.t_price_ladder = t_price_ladder;
+  single_domain.t_price_ms = single_domain.t_price_at(512);
+  single_domain.collect_trace = true;
+  const double measured_t_price_ms = single_domain.t_price_ms;
+
+  plan::PlanDomain fused_domain;
+  fused_domain.kind = plan::BatchKind::fused_decode;
+  fused_domain.rows_max = FLYX_MAX_ROWS;
+  fused_domain.ctx_max = ctx_max;
+  fused_domain.t_price_ms = fused_t_price_ms;
+  fused_domain.fused_t_price_ms = fused_t_price_ms;
+  fused_domain.collect_trace = true;
 
   if (auto* tw = engine->plan_trace_writer()) {
     exec::StartupTraceRecord st_rec;
@@ -1291,23 +1424,36 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
   const auto* mgr = engine->plan_table_manager();
   const auto tbl_metrics = mgr->metrics();
   const auto snap_tbl = mgr->snapshot();
+  std::printf("  fused_t_price(r=%d): %.4f ms | PlanTable build: %.1f ms, cells=%zu, max_K=%d, k1_slow=%zu\n",
+              FLYX_MAX_ROWS, fused_t_price_ms, tbl_metrics.last_build_ms,
+              count_plan_leaves(snap_tbl->single.get()),
+              snap_tbl->single ? snap_tbl->single->k_survivors : 0,
+              snap_tbl->single ? snap_tbl->single->k_1_slow_pricer_cells : size_t(0));
+  std::fflush(stdout);
 
   // Benchmark zero-alloc lookups across single 1-surv, single multi-surv, and fused_decode.
   plan::PickScratch scratch;
   if (snap_tbl->single) snap_tbl->single->init_scratch(scratch);
-  const std::vector<plan::RequestShape> fused_reqs = {{8192, 4, 0}, {8192, 4, 1}};
-  const plan::WorkKey k_single_dec = plan::make_single_key(1, 8192);
-  const plan::WorkKey k_single_pre = plan::make_single_key(8192, 0);
+  const std::vector<plan::RequestShape> fused_reqs = {{2048, 2, 0}, {8192, 2, 1}};
+  plan::WorkKey k_single_1s = plan::make_single_key(1, 4096);
+  plan::WorkKey k_multi = plan::make_single_key(8192, 0);
+  bool found_1s_cell = false, found_multi_cell = false;
   const plan::WorkKey k_fused = plan::make_work_key(plan::BatchKind::fused_decode, fused_reqs);
 
-  // Pick a cell in snap_tbl->single with >1 survivors (or fallback to k_single_pre).
-  plan::WorkKey k_multi = k_single_pre;
   if (snap_tbl->single) {
     for (const auto& nd : snap_tbl->single->nodes) {
-      if (nd.leaf && nd.cell.survivors.size() > 1) {
-        k_multi = plan::make_single_key(nd.cell.rows_lo, static_cast<int>(nd.cell.ctx_lo));
-        break;
+      if (!nd.leaf || nd.cell.unreachable) continue;
+      if (!found_1s_cell && nd.cell.survivors.size() == 1 &&
+          int64_t(nd.cell.rows_lo) + nd.cell.ctx_lo <= int64_t(ctx_max)) {
+        k_single_1s = plan::make_single_key(nd.cell.rows_lo, static_cast<int>(nd.cell.ctx_lo));
+        found_1s_cell = true;
       }
+      if (!found_multi_cell && nd.cell.survivors.size() > 1 &&
+          int64_t(nd.cell.rows_lo) + nd.cell.ctx_lo <= int64_t(ctx_max)) {
+        k_multi = plan::make_single_key(nd.cell.rows_lo, static_cast<int>(nd.cell.ctx_lo));
+        found_multi_cell = true;
+      }
+      if (found_1s_cell && found_multi_cell) break;
     }
   }
 
@@ -1339,11 +1485,11 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
 
   double p50_1s = 0, p99_1s = 0, p50_ms = 0, p99_ms = 0, p50_fd = 0, p99_fd = 0;
   uint64_t alloc_1s = 0, alloc_ms = 0, alloc_fd = 0;
-  bench_lookup(snap_tbl->single.get(), k_single_dec, 500, &p50_1s, &p99_1s, &alloc_1s);
-  bench_lookup(snap_tbl->single.get(), k_multi, 500, &p50_ms, &p99_ms, &alloc_ms);
+  if (found_1s_cell) bench_lookup(snap_tbl->single.get(), k_single_1s, 500, &p50_1s, &p99_1s, &alloc_1s);
+  if (found_multi_cell) bench_lookup(snap_tbl->single.get(), k_multi, 500, &p50_ms, &p99_ms, &alloc_ms);
   bench_lookup(snap_tbl->fused.get(), k_fused, 500, &p50_fd, &p99_fd, &alloc_fd);
 
-  // Evaluate ALL 9 units via engine->pick_step4_unit_plan (writing --plan-trace JSONL).
+  // Evaluate ALL 9 required units via engine->pick_step4_unit_plan (writing --plan-trace JSONL).
   struct UnitSpec {
     int idx;
     const char* label;
@@ -1355,14 +1501,21 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
   };
   const std::vector<UnitSpec> unit_specs = {
       {1, "dec 1@c0", plan::BatchKind::single, 1, 0, 0, {{0, 1, 0}}},
-      {2, "dec 1@c8192", plan::BatchKind::single, 1, 8192, 0, {{8192, 1, 0}}},
+      {2, "dec 1@c4096", plan::BatchKind::single, 1, 4096, 0, {{4096, 1, 0}}},
       {3, "dec 1@c32768", plan::BatchKind::single, 1, 32768, 0, {{32768, 1, 0}}},
-      {4, "dec 1+4@c8192", plan::BatchKind::single, 5, 8192, 4, {{8192, 5, 0}}},
-      {5, "fused 2x(1+3)@c8192", plan::BatchKind::fused_decode, 8, 8192, 6, {{8192, 4, 0}, {8192, 4, 1}}},
-      {6, "prompt 512@c0", plan::BatchKind::single, 512, 0, 0, {{0, 512, 0}}},
-      {7, "prompt 2048@c0", plan::BatchKind::single, 2048, 0, 0, {{0, 2048, 0}}},
-      {8, "prompt 8192@c0", plan::BatchKind::single, 8192, 0, 0, {{0, 8192, 0}}},
-      {9, "prompt 32768@c0", plan::BatchKind::single, 32768, 0, 0, {{0, 32768, 0}}},
+      {4, "dec 1+7@c4096", plan::BatchKind::single, 8, 4096, 7, {{4096, 8, 0}}},
+      {5, "prompt 128@c0", plan::BatchKind::single, 128, 0, 0, {{0, 128, 0}}},
+      {6, "prompt 2048@c0", plan::BatchKind::single, 2048, 0, 0, {{0, 2048, 0}}},
+      {7, "prompt 8192@c0", plan::BatchKind::single, 8192, 0, 0, {{0, 8192, 0}}},
+      {8, "prompt 32768@c0", plan::BatchKind::single, 32768, 0, 0, {{0, 32768, 0}}},
+      {9, "fused (c2048,r2)+(c8192,r2)", plan::BatchKind::fused_decode, 4, 8192, 2, {{2048, 2, 0}, {8192, 2, 1}}},
+  };
+
+  auto find_quoted_for = [&](const plan::OffloadPlan& p) -> const plan::QuotedCandidate* {
+    for (const auto& qc : quoted_all) {
+      if (qc.fits && qc.plan == p) return &qc;
+    }
+    return nullptr;
   };
 
   nlohmann::json units_json = nlohmann::json::array();
@@ -1380,11 +1533,32 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
     nlohmann::json ru_j = nlohmann::json::object();
     double ru_lo = 0.0, ru_hi = 0.0;
     std::string ru_reason;
+    double exact_mo = scratch.picked_move_out_ms;
+    double exact_pa = scratch.picked_pass_ms;
+    double exact_mb = scratch.picked_move_back_ms;
+    double exact_tot = scratch.picked_total_ms;
+    double exact_noise = scratch.picked_noise_ms;
+    int exact_n_passes = int(scratch.passes.passes.size());
+    const auto& u_pricer = (u.batch == plan::BatchKind::fused_decode) ? pricer_fused : pricer_single;
+    const auto& u_moves = (u.batch == plan::BatchKind::fused_decode) ? moves_fused : moves_single;
     if (hit) {
       const auto& cp = *res.picked.plan;
       chosen_j = {{"experts_per_layer", cp.experts_per_layer}, {"rows_per_pass", cp.rows_per_pass},
                   {"cold_path", int(cp.cold_path)}, {"order", int(cp.order)},
                   {"own_row_buffers", cp.own_row_buffers}};
+      // Compute exact point breakdown for the chosen plan (critical when 1-survivor leaf spans a range).
+      const auto* chosen_q = find_quoted_for(cp);
+      std::vector<plan::PassShape> u_passes;
+      const auto exact_bd = plan::price_detailed(baked, cp, key, u_pricer, u_moves, baked.split_rules, false,
+                                                 chosen_q, nullptr, &u_passes);
+      if (exact_bd.total.ok) {
+        exact_mo = exact_bd.move_out_ms;
+        exact_pa = exact_bd.pass_ms;
+        exact_mb = exact_bd.move_back_ms;
+        exact_tot = exact_bd.total.ms;
+        exact_noise = exact_bd.total.noise_ms;
+        exact_n_passes = int(u_passes.size());
+      }
       int best_i = -1;
       for (size_t ei = 0; ei < scratch.evaluated.size(); ++ei) {
         if (scratch.evaluated[ei].ok && scratch.evaluated[ei].plan && *scratch.evaluated[ei].plan == cp) {
@@ -1406,11 +1580,34 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
         ru_j = {{"experts_per_layer", rp.experts_per_layer}, {"rows_per_pass", rp.rows_per_pass},
                 {"cold_path", int(rp.cold_path)}, {"order", int(rp.order)}};
         ru_lo = ru_hi = second_ms;
-        ru_reason = "higher priced total";
-      } else if (scratch.cell && scratch.cell->runner_up_hi > 0.0) {
-        ru_lo = scratch.cell->runner_up_lo;
-        ru_hi = scratch.cell->runner_up_hi;
-        ru_reason = "higher priced total at cell corners";
+        ru_reason = "higher priced total among cell survivors";
+      } else {
+        // 1-survivor cell: find best distinct candidate at this exact point for runner-up reporting.
+        double best_alt_ms = std::numeric_limits<double>::infinity();
+        const plan::OffloadPlan* best_alt = nullptr;
+        for (const auto& qc : quoted_all) {
+          if (!qc.fits || qc.plan == cp) continue;
+          if (u.batch == plan::BatchKind::fused_decode && qc.plan.rows_per_pass != u.rows) continue;
+          const auto alt_bd = plan::price_detailed(baked, qc.plan, key, u_pricer, u_moves, baked.split_rules, false,
+                                                   &qc);
+          if (alt_bd.total.ok && alt_bd.total.ms < best_alt_ms) {
+            best_alt_ms = alt_bd.total.ms;
+            best_alt = &qc.plan;
+          }
+        }
+        if (best_alt) {
+          ru_j = {{"experts_per_layer", best_alt->experts_per_layer}, {"rows_per_pass", best_alt->rows_per_pass},
+                  {"cold_path", int(best_alt->cold_path)}, {"order", int(best_alt->order)}};
+          ru_lo = ru_hi = best_alt_ms;
+          ru_reason = (scratch.cell && scratch.cell->best_hi_noise_ms > 0.0 &&
+                       best_alt_ms - exact_tot <= exact_noise)
+                          ? "pruned within noise width at build"
+                          : "higher priced total";
+        } else if (scratch.cell && scratch.cell->runner_up_hi > 0.0) {
+          ru_lo = scratch.cell->runner_up_lo;
+          ru_hi = scratch.cell->runner_up_hi;
+          ru_reason = "higher priced total at cell corners";
+        }
       }
     }
     units_json.push_back({
@@ -1428,20 +1625,31 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
         {"cell_rows_hi", scratch.cell ? scratch.cell->rows_hi : u.rows},
         {"cell_ctx_lo", scratch.cell ? scratch.cell->ctx_lo : int64_t(u.ctx)},
         {"cell_ctx_hi", scratch.cell ? scratch.cell->ctx_hi : int64_t(u.ctx)},
+        {"cell_survivors", scratch.cell ? int(scratch.cell->survivors.size()) : int(scratch.evaluated.size())},
+        {"cell_k_budget", scratch.cell ? scratch.cell->k_budget : (snap_tbl->fused ? snap_tbl->fused->k_survivors : 0)},
+        {"cell_best_hi_ms", scratch.cell ? scratch.cell->best_hi : exact_tot},
+        {"cell_noise_ms", scratch.cell ? scratch.cell->best_hi_noise_ms : exact_noise},
+        {"cell_budget_ms", scratch.cell ? scratch.cell->budget_ms : (snap_tbl->fused ? snap_tbl->fused->budget_ms : 0.0)},
+        {"cell_t_price_ms", scratch.cell ? scratch.cell->t_price_ms : fused_t_price_ms},
         {"chosen", std::move(chosen_j)},
-        {"move_out_ms", scratch.picked_move_out_ms},
-        {"pass_ms", scratch.picked_pass_ms},
-        {"move_back_ms", scratch.picked_move_back_ms},
-        {"total_ms", scratch.picked_total_ms},
+        {"move_out_ms", exact_mo},
+        {"pass_ms", exact_pa},
+        {"move_back_ms", exact_mb},
+        {"total_ms", exact_tot},
+        {"noise_ms", exact_noise},
+        {"picked_cell_total_ms", scratch.picked_total_ms},
         {"runner_up", std::move(ru_j)},
         {"runner_up_lo", ru_lo},
         {"runner_up_hi", ru_hi},
         {"runner_up_reason", ru_reason},
-        {"n_passes", int(scratch.passes.passes.size())},
+        {"n_passes", exact_n_passes},
     });
-    std::printf("  UNIT %d %-22s: hit=%s reason=%s total=%.4f ms (mo=%.3f+pa=%.3f+mb=%.3f) lookup=%.1f ns\n", u.idx,
-                u.label, hit ? "yes" : "NO", plan::no_plan_reason_name(res.picked.no_plan), scratch.picked_total_ms,
-                scratch.picked_move_out_ms, scratch.picked_pass_ms, scratch.picked_move_back_ms, res.lookup_ns);
+    std::printf(
+        "  UNIT %d %-26s: hit=%s reason=%s total=%.4f ms (mo=%.3f+pa=%.3f+mb=%.3f, noise=%.4f) surv=%d K=%d lookup=%.1f ns\n",
+        u.idx, u.label, hit ? "yes" : "NO", plan::no_plan_reason_name(res.picked.no_plan), exact_tot, exact_mo,
+        exact_pa, exact_mb, exact_noise,
+        scratch.cell ? int(scratch.cell->survivors.size()) : int(scratch.evaluated.size()),
+        scratch.cell ? scratch.cell->k_budget : (snap_tbl->fused ? snap_tbl->fused->k_survivors : 0), res.lookup_ns);
   }
 
   // Real short GPU forward pass (512-tok prompt + 64-tok decode) to record real router cache hit rates.
@@ -1614,10 +1822,30 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
           {"hit_rate_pct", router_hit_pct}}}}},
       {"table_metrics",
        {{"t_price_ms", measured_t_price_ms},
+        {"fused_t_price_ms", fused_t_price_ms},
+        {"t_price_ladder", [&]() {
+           nlohmann::json arr = nlohmann::json::array();
+           for (const auto& tp : t_price_ladder) arr.push_back({{"rows", tp.rows}, {"ms", tp.ms}});
+           return arr;
+         }()},
         {"build_ms", tbl_metrics.last_build_ms},
         {"single_cell_count", int(count_plan_leaves(snap_tbl->single.get()))},
         {"single_max_k", snap_tbl->single ? snap_tbl->single->k_survivors : 0},
+        {"single_k_1_slow_pricer_cells", snap_tbl->single ? int(snap_tbl->single->k_1_slow_pricer_cells) : 0},
+        {"single_k_histogram", [&]() {
+           nlohmann::json arr = nlohmann::json::array();
+           if (snap_tbl->single) {
+             for (const auto& [kv, cnt] : snap_tbl->single->k_histogram) {
+               arr.push_back({{"k", kv}, {"cells", cnt}});
+             }
+           }
+           return arr;
+         }()},
+        {"single_shortest_unit_ms", snap_tbl->single ? snap_tbl->single->shortest_unit_ms : 0.0},
+        {"single_budget_ms", snap_tbl->single ? snap_tbl->single->budget_ms : 0.0},
         {"single_survivor_hist", tbl_metrics.survivor_histogram},
+        {"fused_k_survivors", snap_tbl->fused ? snap_tbl->fused->k_survivors : 0},
+        {"fused_budget_ms", snap_tbl->fused ? snap_tbl->fused->budget_ms : 0.0},
         {"fused_stay_candidates", [&]() {
            size_t c = 0;
            if (snap_tbl->fused) {
