@@ -338,6 +338,47 @@ void real_load_trace_success_and_off() {
     check(saw_refusal && !saw_admission && !saw_placement,
           "plan trace refusal: refused Engine::load emits load_refusal and NEVER load_admission/opened_placement");
   }
+
+  // (4) Early refusal when SpeedTable is empty -> emits load_refusal with unmeasured_scope.
+  {
+    const fs::path trace_empty = tmp_dir / "empty-speed-refuse.jsonl";
+    ScopedEnv on_guard(env::kUseNewPlanner, "1");
+    EngineOptions eo;
+    eo.backend = "cpu_ref";
+    eo.max_ctx = 128;
+    eo.ctx_given = true;
+    eo.prefill_chunk = 64;
+    eo.speculative = false;
+    eo.ram_reserve = 0;
+    eo.plan_trace_path = trace_empty.string();
+    Engine e;
+    std::string err;
+    const bool ok = e.load(model_path, eo, &err);
+    check(!ok, "empty SpeedTable: Engine::load refuses");
+    check(fs::exists(trace_empty), "empty SpeedTable: trace file created");
+    std::ifstream f(trace_empty);
+    int lines = 0;
+    bool saw_refusal = false, saw_admission = false, saw_placement = false;
+    std::string line;
+    while (std::getline(f, line)) {
+      if (line.empty()) continue;
+      ++lines;
+      const json j = json::parse(line);
+      const std::string t = j.at("type").get<std::string>();
+      if (t == "load_refusal") {
+        saw_refusal = true;
+        const std::string reason = j.at("reason").get<std::string>();
+        check(reason.find("unmeasured_scope") != std::string::npos,
+              "empty SpeedTable: load_refusal reason cites unmeasured_scope");
+      } else if (t == "load_admission") {
+        saw_admission = true;
+      } else if (t == "opened_placement") {
+        saw_placement = true;
+      }
+    }
+    check(lines == 1 && saw_refusal && !saw_admission && !saw_placement,
+          "empty SpeedTable: emits exactly one load_refusal and zero admission/placement");
+  }
 }
 
 }  // namespace

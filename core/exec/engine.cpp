@@ -8380,16 +8380,25 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
   // zero in-place stepping. Missing measurements refuse cleanly with
   // unmeasured_scope (never falling back to the legacy reopen path).
   new_planner_ = {};
+  auto emit_trace_refusal = [&](const std::string& reason) {
+    if (!opt_.plan_trace_path.empty()) {
+      trace_append_line(opt_.plan_trace_path,
+                        "{\"type\":\"load_refusal\",\"reason\":\"" + trace_json_escape(reason) + "\"}");
+    }
+  };
   if (!model_ || !api_) {
-    if (err) *err = fit_refusal_reason("unknown_room", "straight-line load has no model or backend");
+    const std::string r = fit_refusal_reason("unknown_room", "straight-line load has no model or backend");
+    emit_trace_refusal(r);
+    if (err) *err = r;
     return false;
   }
   if (new_planner_speed_.measured_stage_ms.empty() &&
       new_planner_speed_.measurement_series.empty()) {
-    if (err)
-      *err = fit_refusal_reason(
-          "unmeasured_scope",
-          "straight-line load has no measured SpeedTable yet (PR 3 boot measurement pending, no fallback)");
+    const std::string r = fit_refusal_reason(
+        "unmeasured_scope",
+        "straight-line load has no measured SpeedTable yet (PR 3 boot measurement pending, no fallback)");
+    emit_trace_refusal(r);
+    if (err) *err = r;
     return false;
   }
 
@@ -8397,7 +8406,9 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
   const int target_ctx =
       opt_.ctx_max ? (model_->trained_ctx() > 0 ? model_->trained_ctx() : kCtxMaxUnnamed) : opt_.max_ctx;
   if (target_ctx <= 0) {
-    if (err) *err = fit_refusal_reason("unknown_room", "straight-line load has non-positive max_ctx");
+    const std::string r = fit_refusal_reason("unknown_room", "straight-line load has non-positive max_ctx");
+    emit_trace_refusal(r);
+    if (err) *err = r;
     return false;
   }
   const auto* ple = interfaces::ple_table(file_);
@@ -9022,7 +9033,16 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
   };
 
   NewPlannerLoadRequest req;
-  if (!rebuild_for_current_model(&req, err)) return false;
+  {
+    std::string rebuild_err;
+    if (!rebuild_for_current_model(&req, &rebuild_err)) {
+      const std::string r =
+          rebuild_err.empty() ? fit_refusal_reason("unknown_room", "straight-line load rebuild failed") : rebuild_err;
+      emit_trace_refusal(r);
+      if (err) *err = r;
+      return false;
+    }
+  }
 
   std::string last_open_error;
   std::string active_open_opts;
@@ -9237,6 +9257,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     if (generations_.load() == 0) return run_new_planner_load(req);
     NewPlannerLoadResult refused;
     refused.refuse_reason = fit_refusal_reason("unknown_room", "load admission requires no active generations");
+    emit_trace_refusal(refused.refuse_reason);
     return refused;
   }();
   if (!out.ok) {
@@ -9255,12 +9276,6 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
   // Single open + post-open readiness + post-open bill verification passed:
   // finish lowering plans using the EXACT quoted width, cold_path, and order
   // directly in core/exec (never core/plan/plans.cpp and never AUTO).
-  auto emit_trace_refusal = [&](const std::string& reason) {
-    if (!opt_.plan_trace_path.empty()) {
-      trace_append_line(opt_.plan_trace_path,
-                        "{\"type\":\"load_refusal\",\"reason\":\"" + trace_json_escape(reason) + "\"}");
-    }
-  };
   opt_.max_ctx = out.winner.max_ctx;
   const int actual_align = std::max(1, int(api_->prefill_align(bm_)));
   if (out.winner.rows_per_pass < actual_align || (out.winner.rows_per_pass % actual_align) != 0) {
