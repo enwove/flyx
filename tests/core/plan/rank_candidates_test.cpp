@@ -1214,9 +1214,12 @@ int main(int argc, char** argv) {
     }
   }
 
-  {  // B4: strict sample matching: phase, precision, kernel, boundary,
-    // placement, ranges, and layer must ALL agree; mismatched samples never
-    // match and unmeasured stages refuse with scope named.
+  {  // B4: strict sample matching: precision, kernel, ranges, and device must
+    // agree; mismatched samples never match and unmeasured stages refuse with
+    // scope named. Phase does NOT isolate (Step 1: phase is observational,
+    // never a scope key). Layer, timing boundary, and placement do NOT
+    // isolate either (Fix 1: KernelScope ignores layer_index,
+    // timing_boundary, and placement_id).
     const plan::Placement p = make_placement(256, interfaces::PrefillOrder::pass_by_pass,
                                              interfaces::ColdExpertPath::gpu_reads_ram);
     const std::string pkey = plan::make_placement_id(p);
@@ -1253,36 +1256,48 @@ int main(int argc, char** argv) {
     check(short_ranked.empty() && refused_with(short_refused, "unmeasured scope") &&
               refused_with(short_refused, "attn_gpu"),
           "(a) a short-context sample does NOT replace a long-context stage (refuses with scope named)");
-    // (b) Wrong-phase, wrong-precision, and wrong-kernel samples never match
-    // either (refuse with scope named). Layer and timing boundary do NOT
-    // isolate (Fix 1: KernelScope ignores layer_index and timing_boundary).
-    for (const char* name : {"wrong-phase", "wrong-precision", "wrong-kernel"}) {
+    // (b) Wrong-precision and wrong-kernel samples never match (refuse with
+    // scope named). Layer and timing boundary do NOT isolate (Fix 1:
+    // KernelScope ignores layer_index and timing_boundary), and neither does
+    // phase (Step 1: a decode-phase sample serves its identical prefill
+    // scope; same-scope time differences are defects, not separate scopes).
+    for (const char* name : {"wrong-precision", "wrong-kernel"}) {
       plan::SpeedTable s = base_non_attn();
-      plan::WorkPhase phase = plan::WorkPhase::prefill;
       flyx_dtype precision = FLYX_DT_BF16;
       std::string kernel = "attn_gpu";
       std::string timing = "attn_gpu";
       int layer = 0;
-      if (std::strcmp(name, "wrong-phase") == 0) {
-        phase = plan::WorkPhase::decode;
-      } else if (std::strcmp(name, "wrong-precision") == 0) {
+      if (std::strcmp(name, "wrong-precision") == 0) {
         precision = FLYX_DT_F32;
       } else {
         kernel = "other";
       }
-      add_scope_series_sample(s, phase, precision, interfaces::WorkStage::Device::gpu, kernel, timing, layer, pkey,
-                              5000, 256, 10.0, llama_dims());
+      add_scope_series_sample(s, plan::WorkPhase::prefill, precision, interfaces::WorkStage::Device::gpu, kernel,
+                              timing, layer, pkey, 5000, 256, 10.0, llama_dims());
       const auto [r, f] = run_with_samples(s);
       check(r.empty() && refused_with(f, "unmeasured scope") && refused_with(f, "attn_gpu"),
             std::string("(b) a ") + name + " sample never matches (refuses with scope named)");
     }
+    {
+      // Step 1: a wrong-phase sample serves its identical scope (phase never
+      // isolates). The single decode-phase point prices the prefill stage as
+      // a typed bound and authorizes (sample_count 4).
+      plan::SpeedTable s = base_non_attn();
+      add_scope_series_sample(s, plan::WorkPhase::decode, FLYX_DT_BF16, interfaces::WorkStage::Device::gpu,
+                              "attn_gpu", "attn_gpu", 0, pkey, 5000, 256, 10.0, llama_dims());
+      const auto [r, f] = run_with_samples(s);
+      check(r.size() == 1 && r[0].authorized_for_execution,
+            "(b) a wrong-phase sample still serves its identical scope (phase never isolates)");
+    }
   }
 
-  {  // PR3 Fix 1: KernelScope matches by kernel + LayerDims (exact struct
-    // equality) + device + dtype + phase + cpu_threads. layer_index,
-    // placement_id, and timing_boundary/stage_id NEVER isolate: a point
-    // measured on layer 5 serves identical-dims layer 6, and a point
-    // measured under candidate A serves candidate B.
+  {  // Step 1: KernelScope matches by kernel + LayerDims (exact struct
+    // equality) + device + dtype (+ cpu_threads for CPU stages only).
+    // layer_index, placement_id, timing_boundary/stage_id, and phase NEVER
+    // isolate: a point measured on layer 5 serves identical-dims layer 6, a
+    // point measured under candidate A serves candidate B, and a prefill
+    // point serves an identical decode stage. GPU kernels ignore cpu_threads;
+    // CPU stages key on it.
     auto run_scope_case = [&](interfaces::LayerDims series_dims, const std::string& series_kernel,
                               interfaces::WorkStage::Device series_dev, flyx_dtype series_prec,
                               plan::WorkPhase series_phase, int series_threads, int series_layer,
@@ -1389,15 +1404,22 @@ int main(int argc, char** argv) {
       const auto [ranked, refused] = run_scope_case(dims_a, "kern", Device::gpu, FLYX_DT_BF16,
                                                     plan::WorkPhase::decode, 8, 0, pkey_a, dims_a, "kern",
                                                     Device::gpu, FLYX_DT_BF16, 0);
-      check(ranked.empty() && refused_with(refused, "unmeasured scope"),
-            "Fix 1: differing phase never cross-matches");
+      check(ranked.size() == 1 && ranked[0].authorized_for_execution,
+            "Step 1: a decode-phase point serves its identical prefill scope (phase never isolates)");
     }
     {
       const auto [ranked, refused] = run_scope_case(dims_a, "kern", Device::gpu, FLYX_DT_BF16,
                                                     plan::WorkPhase::prefill, 1, 0, pkey_a, dims_a, "kern",
                                                     Device::gpu, FLYX_DT_BF16, 0);
+      check(ranked.size() == 1 && ranked[0].authorized_for_execution,
+            "Step 1: GPU kernels ignore cpu_threads (threads never isolate GPU stages)");
+    }
+    {
+      const auto [ranked, refused] = run_scope_case(dims_a, "kern", Device::cpu, FLYX_DT_BF16,
+                                                    plan::WorkPhase::prefill, 1, 0, pkey_a, dims_a, "kern",
+                                                    Device::cpu, FLYX_DT_BF16, 0);
       check(ranked.empty() && refused_with(refused, "unmeasured scope"),
-            "Fix 1: differing cpu_threads never cross-match");
+            "Step 1: CPU stages still isolate on cpu_threads");
     }
   }
 

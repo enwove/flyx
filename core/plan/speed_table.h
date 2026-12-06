@@ -36,24 +36,34 @@ struct SpeedTableValue {
 // Host memory class for PCIe and host staging transfers: pinned vs pageable.
 enum class HostMemoryClass { pinned = 0, pageable = 1 };
 
-// Which phase a staged sample prices: prefill passes or decode rounds. A
-// sample never crosses phases: a prefill sample never prices a decode round.
+// Which phase a staged sample was observed in (prefill passes or decode
+// rounds). Recorded as observational data only: a series point is keyed by
+// KernelScope below and never by phase, so a prefill observation can price
+// an identical-scope decode stage. A same-scope time difference across
+// phases is a MeasuredTimeDiff defect, not a separate scope.
 enum class WorkPhase { prefill = 0, decode = 1 };
 
-// KernelScope: the exact execution scope for a compute/kernel series point
-// (Fix 1). Compared by EXACT struct equality (LayerDims included by value):
-// the varying axis (rows or context_length) is NOT part of the scope key, and
-// placement_id, layer_index, and timing_boundary/stage_id strings are NEVER
-// part of it. A point measured on layer 5 serves identical-dims layer 6; a
-// point measured under candidate A serves candidate B.
+// KernelScope: the exact execution scope for a compute/kernel series point.
+// Key (strict): kernel + LayerDims (exact struct equality) + device +
+// dtype/precision + cpu_threads for CPU stages ONLY. placement_id,
+// layer_index, timing_boundary/stage_id, and phase are NEVER part of the
+// key: a point measured on layer 5 serves identical-dims layer 6, a point
+// measured under candidate A serves candidate B, and a prefill point serves
+// an identical decode stage. GPU kernels ignore cpu_threads (one kernel
+// variant regardless of host threads); CPU stages key on it.
 struct KernelScope {
   std::string kernel;  // non-empty kernel variant (empty never matches)
   interfaces::LayerDims dims;  // shared LayerDims, exact struct equality
   interfaces::WorkStage::Device device = interfaces::WorkStage::Device::gpu;
   flyx_dtype precision = FLYX_DT_BF16;
-  WorkPhase phase = WorkPhase::prefill;
-  int cpu_threads = 1;
-  bool operator==(const KernelScope&) const = default;
+  int cpu_threads = 1;  // keyed for CPU stages; ignored for GPU kernels (see operator==)
+  bool operator==(const KernelScope& o) const {
+    if (kernel != o.kernel || device != o.device || precision != o.precision) return false;
+    if (!(dims == o.dims)) return false;
+    // Threads isolate CPU stages only; GPU kernels run one variant.
+    if (device == interfaces::WorkStage::Device::cpu && cpu_threads != o.cpu_threads) return false;
+    return true;
+  }
 };
 
 // TransferScope: the exact scope for a transfer series point (Fix 1).
@@ -133,17 +143,19 @@ struct AdjacentPointCheck {
 
 // Typed 1D measurement series fixing EVERY timing input while letting
 // exactly one size variable vary (`varies = rows`, `context_length`, or
-// `bytes`). For compute stages (`rows` / `context_length`), scope fixes phase,
-// precision, placement_id, device, kernel variant, timing_boundary,
-// layer_index, cpu_threads, and fixed_rows / fixed_context_pos. For transfer
-// stages (`bytes`), scope fixes transfer direction (`device`: pcie_h2d,
-// pcie_d2h, disk, host_ram_stage) and `host_memory_class` (pinned vs
-// pageable). One PCIe link per GPU: no link key. All entries sharing
-// identical scope keys merge into ONE logical series and are validated
-// per adjacent pair (Fix 2): a rule (a) break excludes BOTH breaking points
-// from bounds (healthy neighbours still bound the region); a rule (b) break
-// drops only that interval's rule (b) ray while rule (a)'s cap stays valid.
-// Both kinds of break are logged as MeasuredTimeDiff (narrower_pass).
+// `bytes`). For compute stages (`rows` / `context_length`), scope fixes
+// precision, device, kernel variant, cpu_threads (CPU stages only), and
+// fixed_rows / fixed_context_pos. phase, placement_id, timing_boundary, and
+// layer_index are recorded as observational data and NEVER keyed (a prefill
+// point serves an identical decode stage). For transfer stages (`bytes`),
+// scope fixes transfer direction (`device`: pcie_h2d, pcie_d2h, disk,
+// host_ram_stage) and `host_memory_class` (pinned vs pageable). One PCIe link
+// per GPU: no link key. All entries sharing identical scope keys merge into
+// ONE logical series and are validated per adjacent pair (Fix 2): a rule (a)
+// break excludes BOTH breaking points from bounds (healthy neighbours still
+// bound the region); a rule (b) break drops only that interval's rule (b) ray
+// while rule (a)'s cap stays valid. Both kinds of break are logged as
+// MeasuredTimeDiff (narrower_pass).
 struct MeasurementSeries {
   enum class Varies { rows = 0, context_length = 1, bytes = 2 };
 
@@ -159,7 +171,7 @@ struct MeasurementSeries {
   };
 
   Varies varies = Varies::rows;
-  WorkPhase phase = WorkPhase::prefill;
+  WorkPhase phase = WorkPhase::prefill;  // observational only, never keyed: KernelScope ignores phase
   flyx_dtype precision = FLYX_DT_BF16;
   std::string placement_id;  // NOT part of the scope key (diagnostic only): KernelScope ignores placement
   interfaces::WorkStage::Device device = interfaces::WorkStage::Device::gpu;
@@ -223,7 +235,7 @@ struct SeriesContradiction {
 // pair under physical rules (a) and (b) (Fix 2).
 struct LogicalMeasurementSeries {
   MeasurementSeries::Varies varies = MeasurementSeries::Varies::rows;
-  WorkPhase phase = WorkPhase::prefill;
+  WorkPhase phase = WorkPhase::prefill;  // observational only, never keyed: KernelScope ignores phase
   flyx_dtype precision = FLYX_DT_BF16;
   std::string placement_id;  // diagnostic only, never part of the scope key
   interfaces::WorkStage::Device device = interfaces::WorkStage::Device::gpu;

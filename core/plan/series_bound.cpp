@@ -17,14 +17,15 @@ bool series_matches_scope(const LogicalMeasurementSeries& ls, const interfaces::
                           int query_ctx_lo) {
   (void)pkey;
   (void)layer_index;
+  (void)phase;  // observational only: a prefill point serves an identical decode stage
   if (ls.varies == MeasurementSeries::Varies::bytes) return false;
-  // KernelScope (Fix 1): kernel + LayerDims (exact struct equality) + device +
-  // precision + phase + cpu_threads. placement_id, layer_index, and
-  // timing_boundary/stage_id are NEVER part of the scope key. Empty kernels
-  // never match.
+  // KernelScope: kernel + LayerDims (exact struct equality) + device +
+  // precision + cpu_threads (CPU stages only; GPU kernels ignore threads).
+  // placement_id, layer_index, timing_boundary/stage_id, and phase are NEVER
+  // part of the scope key. Empty kernels never match.
   if (ls.kernel.empty() || stage.kernel.empty()) return false;
-  const KernelScope series_scope{ls.kernel, ls.dims, ls.device, ls.precision, ls.phase, ls.cpu_threads};
-  const KernelScope query_scope{stage.kernel, stage.dims, stage.device, stage.precision, phase, cpu_threads};
+  const KernelScope series_scope{ls.kernel, ls.dims, ls.device, ls.precision, ls.cpu_threads};
+  const KernelScope query_scope{stage.kernel, stage.dims, stage.device, stage.precision, cpu_threads};
   if (!(series_scope == query_scope)) return false;
   if (ls.varies == MeasurementSeries::Varies::rows) {
     if (ls.fixed_context_pos < 0 || ls.fixed_context_pos != query_ctx_lo) return false;

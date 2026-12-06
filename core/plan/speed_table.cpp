@@ -33,12 +33,13 @@ bool same_series_scope_key(const LogicalMeasurementSeries& a, const LogicalMeasu
                                           : b.host_memory_class};
     return sa == sb;
   }
-  // KernelScope (Fix 1): kernel + LayerDims (exact struct equality) + device +
-  // dtype/precision + phase + cpu_threads. The varying axis is not keyed;
-  // placement_id, layer_index, and timing_boundary/stage_id are NEVER keyed.
-  // (Empty kernels never match at lookup; scope keys compare structurally.)
-  const KernelScope ka{a.kernel, a.dims, a.device, a.precision, a.phase, a.cpu_threads};
-  const KernelScope kb{b.kernel, b.dims, b.device, b.precision, b.phase, b.cpu_threads};
+  // KernelScope: kernel + LayerDims (exact struct equality) + device +
+  // dtype/precision (+ cpu_threads for CPU stages; GPU kernels ignore it).
+  // The varying axis is not keyed; placement_id, layer_index,
+  // timing_boundary/stage_id, and phase are NEVER keyed. (Empty kernels never
+  // match at lookup; scope keys compare structurally.)
+  const KernelScope ka{a.kernel, a.dims, a.device, a.precision, a.cpu_threads};
+  const KernelScope kb{b.kernel, b.dims, b.device, b.precision, b.cpu_threads};
   if (!(ka == kb)) return false;
   return a.varies == MeasurementSeries::Varies::rows ? (a.fixed_context_pos == b.fixed_context_pos)
                                                      : (a.fixed_rows == b.fixed_rows);
@@ -163,12 +164,13 @@ bool insert_measurement_series(SpeedTable& speed, const MeasurementSeries& entry
                                                     : existing.host_memory_class};
         if (!(ta == tb)) continue;
       } else {
-        // KernelScope (Fix 1): kernel + LayerDims + device + precision + phase
-        // + cpu_threads. placement_id, layer_index, timing_boundary never keyed.
-        // (Empty kernels never match at lookup; scope keys compare structurally.)
-        const KernelScope ka{entry.kernel, entry.dims, entry.device, entry.precision, entry.phase,
+        // KernelScope: kernel + LayerDims + device + precision (+ cpu_threads
+        // for CPU stages; GPU kernels ignore it). placement_id, layer_index,
+        // timing_boundary, and phase never keyed. (Empty kernels never match
+        // at lookup; scope keys compare structurally.)
+        const KernelScope ka{entry.kernel, entry.dims, entry.device, entry.precision,
                              entry.cpu_threads};
-        const KernelScope kb{existing.kernel, existing.dims, existing.device, existing.precision, existing.phase,
+        const KernelScope kb{existing.kernel, existing.dims, existing.device, existing.precision,
                              existing.cpu_threads};
         if (!(ka == kb)) continue;
         if (existing.fixed_rows != entry.fixed_rows || existing.fixed_context_pos != entry.fixed_context_pos) {
