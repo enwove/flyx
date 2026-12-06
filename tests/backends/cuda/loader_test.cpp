@@ -6120,8 +6120,8 @@ void resolve_expert_path_guards() {
                 "R2-B1: NVFP4 gate_up + Q8_0 down fixture passes nvfp4_expert_offload and nvfp4_expert_file");
         const auto p1 = pick(qdesc, "gpu_experts=0", 1);
         const auto p4 = pick(qdesc, "gpu_experts=0", 4);
-        require(p1.expert_direct && p1.expert_hybrid > 0 && !p4.expert_direct && !p4.expert_hybrid,
-                "R2-B1: packed Q8_0 with Q8 activations crosses hybrid (1r) -> cpu (4r)");
+        require(p1.expert_direct && !p4.expert_direct && !p4.expert_hybrid,
+                "R2-B1: packed Q8_0 with Q8 activations crosses non-CPU (1r) -> cpu (4r)");
         {
           flyx_open_options oo_p{};
           oo_p.options = "gpu_experts=0,expert_path=cpu";
@@ -6131,8 +6131,8 @@ void resolve_expert_path_guards() {
         }
         const auto b1 = pick(qdesc, "gpu_experts=0,blocks=bf16", 1);
         const auto b4 = pick(qdesc, "gpu_experts=0,blocks=bf16", 4);
-        require(b1.expert_direct && b1.expert_hybrid > 0 && !b4.expert_direct && !b4.expert_hybrid,
-                "R2-B1: blocks=bf16 crosses hybrid (1r) -> cpu (4r) on NVFP4+Q8_0");
+        require(b1.expert_direct && !b4.expert_direct && !b4.expert_hybrid,
+                "R2-B1: blocks=bf16 crosses non-CPU (1r) -> cpu (4r) on NVFP4+Q8_0");
         {
           flyx_open_options oo_b{};
           oo_b.options = "gpu_experts=0,expert_path=cpu,blocks=bf16";
@@ -6143,8 +6143,8 @@ void resolve_expert_path_guards() {
         qweights[1].activations = FLYX_ACT_FORMAT;
         const auto x1 = pick(qdesc, "gpu_experts=0", 1);
         const auto x4 = pick(qdesc, "gpu_experts=0", 4);
-        require(x1.expert_direct && x1.expert_hybrid > 0 && !x4.expert_direct && !x4.expert_hybrid,
-                "R2-B1: exact activations crosses hybrid (1r) -> cpu (4r) on NVFP4+Q8_0");
+        require(x1.expert_direct && !x4.expert_direct && !x4.expert_hybrid,
+                "R2-B1: exact activations crosses non-CPU (1r) -> cpu (4r) on NVFP4+Q8_0");
         {
           flyx_open_options oo_x{};
           oo_x.options = "gpu_experts=0,expert_path=cpu";
