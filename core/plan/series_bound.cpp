@@ -175,16 +175,21 @@ TransferLookupResult resolve_transfer_work_bound(const std::vector<LogicalMeasur
     if (dev != interfaces::WorkStage::Device::disk && ls.host_memory_class != mem_class) continue;
     if (ls.raw.empty()) continue;
     out.has_series = true;
-    if (ls.broken) out.series_broken = true;
     for (const auto& c : ls.contradictions) {
       emit_work_contradiction(diffs_out, scope, cid, pass_pos, stage_id, c.lo, c.hi, c.ratio);
     }
+    // Exact healthy point (excluded points never serve, not even exactly).
+    // Conservative price: max_ms. Authorization needs sample_count >= 2.
     double exact_ms = -1.0;
     int exact_count = 0;
-    for (const auto& p : ls.raw) {
-      if (work_near(p.bytes, bytes) && p.ms > exact_ms) {
-        exact_ms = p.ms;
+    double exact_min = 0;
+    for (size_t pi = 0; pi < ls.points.size(); ++pi) {
+      const auto& p = ls.points[pi];
+      if (pi < ls.excluded.size() && ls.excluded[pi]) continue;
+      if (work_near(p.bytes, bytes) && p.max_ms > exact_ms) {
+        exact_ms = p.max_ms;
         exact_count = p.sample_count;
+        exact_min = p.min_ms;
       }
     }
     if (exact_ms >= 0.0) {
@@ -192,15 +197,16 @@ TransferLookupResult resolve_transfer_work_bound(const std::vector<LogicalMeasur
       out.found = true;
       out.is_bound = false;
       out.ms = exact_ms;
+      out.sample_count = exact_count;
       return out;
     }
-    if (ls.broken) return out;  // whole broken transfer series gives NO inferred bounds
     const TwoRuleSeriesBound b = evaluate_two_rule_series_bound(ls, bytes);
     if (b.ok) {
       if (!check_physical(b.bound_ms, b.sample_count)) return out;
       out.found = true;
       out.is_bound = true;
       out.ms = b.bound_ms;
+      out.sample_count = b.sample_count;
       out.linear_interp_ms = b.linear_interp_ms;
       out.bound_from_samples = b.basis;
       return out;
@@ -227,15 +233,15 @@ void emit_work_contradiction(std::vector<MeasuredTimeDiff>* out, const std::stri
   d.candidate_id = cid;
   d.pass_pos = pass_pos;
   d.stage_id = stage_id;
-  d.measured_ms = hi.ms;
+  d.measured_ms = hi.max_ms;
   d.ratio = ratio;
-  d.spread_ms = hi.spread_ms > 0 ? hi.spread_ms : 0.0;
+  d.spread_ms = hi.max_ms >= hi.min_ms ? hi.max_ms - hi.min_ms : 0.0;
   d.sample_count = std::min(lo.sample_count, hi.sample_count);
   d.has_enough_samples = (lo.sample_count >= 2 && hi.sample_count >= 2);
   d.narrower_rows = lo.rows;
   d.wider_rows = hi.rows;
-  d.narrower_ms_per_row = lo.work > 0 ? lo.ms / lo.work : 0.0;
-  d.wider_ms_per_row = hi.work > 0 ? hi.ms / hi.work : 0.0;
+  d.narrower_ms_per_row = lo.work > 0 ? lo.max_ms / lo.work : 0.0;
+  d.wider_ms_per_row = hi.work > 0 ? hi.max_ms / hi.work : 0.0;
   d.narrower_work = lo.work;
   d.wider_work = hi.work;
   out->push_back(std::move(d));
@@ -258,7 +264,6 @@ WorkBoundResult resolve_stage_work_bound(const std::vector<LogicalMeasurementSer
   WorkBoundResult exact_res;
   WorkBoundResult bound_res;
   bool any_series = false;
-  bool any_broken = false;
   if (!(w > 0)) return {};
   auto work_near = [](double a, double b) {
     return std::fabs(a - b) <= 1e-12 * std::max(1.0, b);
@@ -269,32 +274,32 @@ WorkBoundResult resolve_stage_work_bound(const std::vector<LogicalMeasurementSer
     }
     if (ls.raw.empty()) continue;
     any_series = true;
-    if (ls.broken) any_broken = true;
     for (const auto& c : ls.contradictions) {
       emit_work_contradiction(diffs_out, scope, cid, pass_pos, stage.stage_id, c.lo, c.hi, c.ratio);
     }
-    // Exact observed point in this series stays usable for its exact execution
-    // even when other points in the series break monotonicity/amortization.
-    for (const auto& p : ls.raw) {
+    // Exact healthy point (excluded points never serve, not even exactly).
+    // Conservative price: max_ms. Authorization needs sample_count >= 2.
+    for (size_t pi = 0; pi < ls.points.size(); ++pi) {
+      const auto& p = ls.points[pi];
+      if (pi < ls.excluded.size() && ls.excluded[pi]) continue;
       const bool shape_exact = (ls.varies == MeasurementSeries::Varies::rows)
                                    ? (p.rows == query_rows && p.context_pos == query_ctx_lo)
                                    : (p.rows == query_rows && p.context_pos == query_ctx_lo &&
                                       (p.context_length <= 0 || p.context_length == query_ctx_lo ||
                                        p.context_length == query_ctx_hi));
       if (shape_exact && work_near(p.work, w)) {
-        if (!exact_res.found || p.ms > exact_res.ms) {
+        if (!exact_res.found || p.max_ms > exact_res.ms) {
           exact_res.has_series = true;
-          exact_res.series_broken = ls.broken;
           exact_res.found = true;
           exact_res.is_bound = false;
-          exact_res.ms = p.ms;
+          exact_res.ms = p.max_ms;
           exact_res.work = p.work;
           exact_res.sample_count = p.sample_count;
-          exact_res.spread_ms = p.spread_ms;
+          exact_res.min_ms = p.min_ms;
+          exact_res.max_ms = p.max_ms;
         }
       }
     }
-    if (ls.broken) continue;  // whole broken series gives NO inferred bounds
     const TwoRuleSeriesBound b = evaluate_two_rule_series_bound(ls, w);
     if (b.ok) {
       WorkBoundResult cand;
@@ -306,7 +311,8 @@ WorkBoundResult resolve_stage_work_bound(const std::vector<LogicalMeasurementSer
       cand.linear_interp_ms = b.linear_interp_ms;
       cand.bound_from_samples = b.basis;
       cand.sample_count = b.sample_count;
-      cand.spread_ms = b.spread_ms;
+      cand.min_ms = b.min_ms;
+      cand.max_ms = b.max_ms;
       if (!bound_res.found || cand.ms < bound_res.ms) {
         bound_res = std::move(cand);
       }
@@ -314,17 +320,14 @@ WorkBoundResult resolve_stage_work_bound(const std::vector<LogicalMeasurementSer
   }
   if (exact_res.found) {
     exact_res.has_series = any_series;
-    exact_res.series_broken = any_broken;
     return exact_res;
   }
   if (bound_res.found) {
     bound_res.has_series = any_series;
-    bound_res.series_broken = any_broken;
     return bound_res;
   }
   WorkBoundResult none;
   none.has_series = any_series;
-  none.series_broken = any_broken;
   return none;
 }
 

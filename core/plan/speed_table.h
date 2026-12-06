@@ -103,11 +103,13 @@ struct MeasuredStageSample {
   // threads, dtype (via precision), kernel (above). A sample never reuses
   // across mismatched threads/dtype/kernel/device.
   int cpu_threads = 1;
-  double ms = 0;
+  // Measured time interval [min_ms, max_ms] over the repeated samples (plus
+  // sample_count). Every bound and price uses max_ms (conservative). With
+  // sample_count < 2 the interval is a single observation with unknown noise:
+  // it cannot give an upper end, convict a contradiction, or authorize.
+  double min_ms = 0;
+  double max_ms = 0;
   int sample_count = 0;
-  // Measured spread of repeated samples for this entry: the comparison bound
-  // for formula-vs-measurement diagnosis. With < 2 samples there is no bound.
-  double spread_ms = 0;
   std::string scope;
   // Exact observed point coordinates when a sample declares a wider span: a
   // flat MeasuredStageSample always matches ONLY its single exact observed
@@ -115,6 +117,18 @@ struct MeasuredStageSample {
   std::optional<int> observed_rows;
   std::optional<int> observed_context_pos;
   std::optional<int> observed_context_end;
+};
+
+// Per-pair checks for w_lo < w_hi (Fix 2), evaluated only when BOTH points
+// have sample_count >= 2 (a single sample cannot convict a contradiction).
+// Rule (a) (total_time_rule_ok) breaks iff max_ms(w_hi) < min_ms(w_lo): more
+// work is clearly faster, so at least one of the two points was measured
+// wrong (and we cannot tell which). Rule (b) (per_unit_rule_ok) breaks iff
+// min_ms(w_hi) / w_hi > max_ms(w_lo) / w_lo: per-unit time rose, a real kernel
+// defect with both points real.
+struct AdjacentPointCheck {
+  bool total_time_rule_ok = true;
+  bool per_unit_rule_ok = true;
 };
 
 // Typed 1D measurement series fixing EVERY timing input while letting
@@ -125,11 +139,11 @@ struct MeasuredStageSample {
 // stages (`bytes`), scope fixes transfer direction (`device`: pcie_h2d,
 // pcie_d2h, disk, host_ram_stage) and `host_memory_class` (pinned vs
 // pageable). One PCIe link per GPU: no link key. All entries sharing
-// identical scope keys merge into
-// ONE logical series and are validated together: if ANY pair violates rule (a)
-// or rule (b), the whole logical series yields NO inferred bounds (exact
-// observed points remain valid for exact execution, and MeasuredTimeDiff is
-// still emitted).
+// identical scope keys merge into ONE logical series and are validated
+// per adjacent pair (Fix 2): a rule (a) break excludes BOTH breaking points
+// from bounds (healthy neighbours still bound the region); a rule (b) break
+// drops only that interval's rule (b) ray while rule (a)'s cap stays valid.
+// Both kinds of break are logged as MeasuredTimeDiff (narrower_pass).
 struct MeasurementSeries {
   enum class Varies { rows = 0, context_length = 1, bytes = 2 };
 
@@ -138,9 +152,9 @@ struct MeasurementSeries {
     int context_pos = 0;     // exact context start observed
     int context_length = 0;  // exact history length observed (when varies == context_length)
     double work = 0;         // binding work coordinate (FLOPs where > 0, else bytes)
-    double ms = 0;
-    int sample_count = 0;
-    double spread_ms = 0;
+    double min_ms = 0;       // measured minimum over the repeats
+    double max_ms = 0;       // measured maximum over the repeats (conservative bound uses this)
+    int sample_count = 0;    // < 2: unknown noise; cannot bound, convict, or authorize
     double bytes = 0;        // exact byte count observed (when varies == bytes)
   };
 
@@ -205,8 +219,8 @@ struct SeriesContradiction {
 };
 
 // One canonical logical measurement series per unique scope key (merging all
-// MeasurementSeries entries sharing that scope key) and validated together
-// under physical rules (a) and (b).
+// MeasurementSeries entries sharing that scope key) and validated per adjacent
+// pair under physical rules (a) and (b) (Fix 2).
 struct LogicalMeasurementSeries {
   MeasurementSeries::Varies varies = MeasurementSeries::Varies::rows;
   WorkPhase phase = WorkPhase::prefill;
@@ -223,7 +237,13 @@ struct LogicalMeasurementSeries {
   HostMemoryClass host_memory_class = HostMemoryClass::pinned;
   std::vector<MeasurementSeries::Point> raw;
   std::vector<MeasurementSeries::Point> points;  // sorted by work ascending, deduplicated
-  bool broken = false;
+  // Per-point exclusion from bounds (rule (a) break excludes BOTH breaking
+  // points; excluded points cannot bound, not even exactly). Same size as
+  // points; a point excluded from bounds is never used for any bound.
+  std::vector<char> excluded;
+  // Per-interval rule (b) ray drops (size points.size() - 1 where points >= 2):
+  // a dropped interval keeps rule (a)'s cap but loses the rule (b) ray.
+  std::vector<char> interval_b_dropped;
   std::vector<SeriesContradiction> contradictions;
 };
 
@@ -234,16 +254,18 @@ std::vector<LogicalMeasurementSeries> build_measurement_series_index(const Speed
 
 struct TwoRuleSeriesBound {
   bool ok = false;
-  double bound_ms = 0;
+  double bound_ms = 0;  // conservative bound: max_ms of the providing point(s)
   double linear_interp_ms = 0;
-  int sample_count = 0;
-  double spread_ms = 0;
+  int sample_count = 0;  // >= 2 always (single samples never bound)
+  double min_ms = 0;     // providing point's measured interval (diagnosis)
+  double max_ms = 0;
   std::string basis;
 };
 
-// Evaluates the conservative two-rule upper bound on a validated, non-broken
-// LogicalMeasurementSeries for work coordinate `w` (FLOPs or bytes). Returns
-// ok = false if `ls.broken` or `ls.points.empty()` or `w <= 0`.
+// Evaluates the conservative two-rule upper bound on a validated logical series
+// for work coordinate `w` (FLOPs or bytes), using healthy points with
+// sample_count >= 2 and honoring per-interval rule (b) drops. Returns
+// ok = false if no healthy bounding points exist or `w <= 0`.
 TwoRuleSeriesBound evaluate_two_rule_series_bound(const LogicalMeasurementSeries& ls, double w);
 
 // Logical bytes of one element of a dtype (weights and activations).

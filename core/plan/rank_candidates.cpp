@@ -331,8 +331,7 @@ SwitchPrice price_switch(const PlacementChangeQuote& e, const SpeedTable& speed,
     if (!tb.found) {
       out.reason = std::string("unmeasured scope: switch ") + (d.h2d ? "pcie_h2d" : "pcie_d2h") + " (" +
                    (d.mem_class == HostMemoryClass::pinned ? "pinned" : "pageable") +
-                   ", bytes=" + fmt_scope_num(double(d.bytes)) + ") for " + d.what +
-                   (tb.series_broken ? " (MeasurementSeries invalidated by rule (a)/(b) contradiction)" : "");
+                   ", bytes=" + fmt_scope_num(double(d.bytes)) + ") for " + d.what;
       return out;
     }
     out.has_estimates = true;
@@ -366,8 +365,7 @@ SwitchPrice price_switch(const PlacementChangeQuote& e, const SpeedTable& speed,
       if (!tb.found) {
         out.reason = std::string("unmeasured scope: switch ") + (d.h2d ? "pcie_h2d" : "pcie_d2h") + " (" +
                      (d.mem_class == HostMemoryClass::pinned ? "pinned" : "pageable") +
-                     ", bytes=" + fmt_scope_num(double(d.bytes)) + ") for " + d.what +
-                     (tb.series_broken ? " (MeasurementSeries invalidated by rule (a)/(b) contradiction)" : "");
+                     ", bytes=" + fmt_scope_num(double(d.bytes)) + ") for " + d.what;
         return out;
       }
       out.has_estimates = true;

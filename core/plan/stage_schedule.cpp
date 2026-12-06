@@ -93,8 +93,7 @@ std::optional<double> price_transfer_stage(const interfaces::WorkStage& stage, c
             *fail = std::string("unmeasured scope: transfer ") + (h2d ? "pcie_h2d" : "pcie_d2h") + " (" +
                     (stage.pinned_host ? "pinned" : "pageable") + ", bytes=" + fmt_scope_num(bytes) +
                     "), stage=" + stage.stage_id + ", layer=" + std::to_string(layer) +
-                    ", phase=" + phase_name(phase) +
-                    (tb.series_broken ? " (MeasurementSeries invalidated by rule (a)/(b) contradiction)" : "");
+                    ", phase=" + phase_name(phase);
           }
           return std::nullopt;
         }
@@ -121,11 +120,13 @@ std::optional<double> price_transfer_stage(const interfaces::WorkStage& stage, c
         if (tb.found) {
           if (transfer_bound_out) *transfer_bound_out = tb;
           ms += tb.ms;
-        } else if (tb.series_broken) {
+        } else if (tb.has_series) {
+          // A series exists for this scope but yields no bound here (per-rule
+          // exclusion): refuse rather than falling back to the generic rate.
           if (fail) {
             *fail = "unmeasured scope: transfer disk (bytes=" + fmt_scope_num(bytes) + "), stage=" + stage.stage_id +
                     ", layer=" + std::to_string(layer) + ", phase=" + phase_name(phase) +
-                    " (MeasurementSeries invalidated by rule (a)/(b) contradiction)";
+                    " (no bound in the excluded region)";
           }
           return std::nullopt;
         } else if (is_measured_transfer_rate(speed.disk_read_bytes_per_ms)) {
@@ -148,13 +149,12 @@ std::optional<double> price_transfer_stage(const interfaces::WorkStage& stage, c
         if (tb.found) {
           if (transfer_bound_out) *transfer_bound_out = tb;
           ms += tb.ms;
-        } else if (tb.series_broken) {
+        } else if (tb.has_series) {
           if (fail) {
             *fail = "unmeasured scope: transfer host_ram_stage (" +
                     std::string(stage.pinned_host ? "pinned" : "pageable") + ", bytes=" + fmt_scope_num(bytes) +
                     "), stage=" + stage.stage_id + ", layer=" + std::to_string(layer) +
-                    ", phase=" + phase_name(phase) +
-                    " (MeasurementSeries invalidated by rule (a)/(b) contradiction)";
+                    ", phase=" + phase_name(phase) + " (no bound in the excluded region)";
           }
           return std::nullopt;
         } else if (is_measured_transfer_rate(speed.shared_ram_bytes_per_ms)) {
@@ -376,22 +376,21 @@ struct RamInterval {
   double rate = 0;  // bytes/ms demanded over [start, end)
 };
 
-bool is_measured_time_diff(double formula_ms, double measured_ms, int sample_count, double spread_ms) {
-  if (!(formula_ms > 0) || !(measured_ms > 0)) return false;
+bool is_measured_time_diff(double formula_ms, double measured_max_ms, double measured_min_ms, int sample_count) {
+  if (!(formula_ms > 0) || !(measured_max_ms > 0)) return false;
   if (sample_count < 2) return true;  // emits ratio-only entry with has_enough_samples = false
-  const double spread = spread_ms > 0 ? spread_ms : 0;
-  return std::fabs(measured_ms - formula_ms) > spread;
+  return formula_ms < measured_min_ms - 1e-12 || formula_ms > measured_max_ms + 1e-12;
 }
 
-// Emits a formula-vs-measurement diagnostic with the measured spread as the
-// bound. With < 2 samples there is no bound (has_enough_samples = false): only
-// the ratio is reported. With >= 2 samples outside the spread an entry with
-// has_enough_samples = true is emitted; inside the spread nothing is emitted.
-// Never changes ranking.
+// Emits a formula-vs-measurement diagnostic with the measured [min_ms, max_ms]
+// interval as the bound. With < 2 samples there is no bound
+// (has_enough_samples = false): only the ratio is reported. With >= 2 samples
+// and the formula outside the interval, an entry with has_enough_samples = true
+// is emitted; inside the interval nothing is emitted. Never changes ranking.
 void emit_measured_time_diff(std::vector<MeasuredTimeDiff>* out, const std::string& scope,
                              const std::string& cid, std::optional<int> pos, const std::string& stage,
-                             double formula_ms, double measured_ms, int sample_count, double spread_ms) {
-  if (!out || !is_measured_time_diff(formula_ms, measured_ms, sample_count, spread_ms)) return;
+                             double formula_ms, double measured_max_ms, double measured_min_ms, int sample_count) {
+  if (!out || !is_measured_time_diff(formula_ms, measured_max_ms, measured_min_ms, sample_count)) return;
   MeasuredTimeDiff d;
   d.compared_with = MeasuredTimeDiff::ComparedWith::formula;
   d.scope = scope;
@@ -399,76 +398,12 @@ void emit_measured_time_diff(std::vector<MeasuredTimeDiff>* out, const std::stri
   d.pass_pos = pos;
   d.stage_id = stage;
   d.formula_ms = formula_ms;
-  d.measured_ms = measured_ms;
-  d.ratio = measured_ms / formula_ms;
-  d.spread_ms = spread_ms;
+  d.measured_ms = measured_max_ms;
+  d.ratio = measured_max_ms / formula_ms;
+  d.spread_ms = measured_max_ms >= measured_min_ms ? measured_max_ms - measured_min_ms : 0.0;
   d.sample_count = sample_count;
   d.has_enough_samples = sample_count >= 2;
   out->push_back(std::move(d));
-}
-
-// Compares two exact-row measured samples of the same stage and layer at
-// different row counts. Records MeasuredTimeDiff (compared_with =
-// narrower_pass) when the wider pass is slower per row than the narrower pass
-// beyond their combined measured spread, requiring sample_count >= 2 on both
-// so the spread can judge. Diagnosis only: never changes candidate order,
-// excludes, or narrows pass width.
-void check_narrower_pass_diffs(std::vector<MeasuredTimeDiff>* out, const SpeedTable& speed,
-                           const MeasuredStageSample& sample, const std::string& scope,
-                           const std::string& cid, std::optional<int> pass_pos, const std::string& stage_label) {
-  if (!out) return;
-  if (sample.min_rows <= 0 || sample.min_rows != sample.max_rows) return;
-  if (sample.sample_count < 2 || !finite_positive(sample.ms)) return;
-  if (sample.kernel.empty() || sample.timing_boundary.empty()) return;
-  for (const auto& other : speed.measured_block_ms) {
-    if (&other == &sample) continue;
-    if (other.min_rows <= 0 || other.min_rows != other.max_rows) continue;
-    if (other.min_rows == sample.min_rows) continue;
-    if (other.sample_count < 2 || !finite_positive(other.ms)) continue;
-    if (other.phase != sample.phase || other.placement_id != sample.placement_id || other.device != sample.device ||
-        other.precision != sample.precision || other.kernel != sample.kernel ||
-        other.timing_boundary != sample.timing_boundary || other.layer_index != sample.layer_index ||
-        other.cpu_threads != sample.cpu_threads || other.min_context_pos != sample.min_context_pos ||
-        other.covered_stages != sample.covered_stages || other.covered_devices != sample.covered_devices ||
-        other.covered_kernels != sample.covered_kernels) {
-      continue;
-    }
-    const MeasuredStageSample* narrower = sample.min_rows < other.min_rows ? &sample : &other;
-    const MeasuredStageSample* wider_s = sample.min_rows < other.min_rows ? &other : &sample;
-    const int n_rows = narrower->min_rows;
-    const int w_rows = wider_s->min_rows;
-    const double n_per_row = narrower->ms / double(n_rows);
-    const double w_per_row = wider_s->ms / double(w_rows);
-    const double n_spread = (narrower->spread_ms > 0 ? narrower->spread_ms : 0.0) / double(n_rows);
-    const double w_spread = (wider_s->spread_ms > 0 ? wider_s->spread_ms : 0.0) / double(w_rows);
-    if (!(w_per_row - n_per_row > n_spread + w_spread)) continue;
-    bool dup = false;
-    for (const auto& existing : *out) {
-      if (existing.compared_with == MeasuredTimeDiff::ComparedWith::narrower_pass &&
-          existing.scope == scope && existing.candidate_id == cid && existing.pass_pos == pass_pos &&
-          existing.stage_id == stage_label && existing.narrower_rows == n_rows && existing.wider_rows == w_rows) {
-        dup = true;
-        break;
-      }
-    }
-    if (dup) continue;
-    MeasuredTimeDiff d;
-    d.compared_with = MeasuredTimeDiff::ComparedWith::narrower_pass;
-    d.scope = scope;
-    d.candidate_id = cid;
-    d.pass_pos = pass_pos;
-    d.stage_id = stage_label;
-    d.measured_ms = wider_s->ms;
-    d.ratio = n_per_row > 0 ? w_per_row / n_per_row : 0.0;
-    d.spread_ms = (wider_s->spread_ms > 0 ? wider_s->spread_ms : 0.0);
-    d.sample_count = std::min(narrower->sample_count, wider_s->sample_count);
-    d.has_enough_samples = true;
-    d.narrower_rows = n_rows;
-    d.wider_rows = w_rows;
-    d.narrower_ms_per_row = n_per_row;
-    d.wider_ms_per_row = w_per_row;
-    out->push_back(std::move(d));
-  }
 }
 
 struct ScheduleResult {
@@ -724,7 +659,7 @@ struct Scheduler {
         }
         start = std::max(start, slot_free[slot]);
         held_set(rep.layer, bkey, int(slot));
-        slot_free[slot] = start + sample->ms;
+        slot_free[slot] = start + sample->max_ms;
       }
       // Physics contradiction on the measured-block path: zero time for
       // nonzero work or faster than the measured RAM/transfer bus floor is
@@ -736,25 +671,25 @@ struct Scheduler {
           if (st.bytes > 0 || st.flops > 0 || !st.cpu_items.empty()) any_work = true;
           if (st.device != Device::gpu && st.device != Device::cpu) {
             const double tfloor = transfer_bus_floor_ms(st, *speed, *series_index);
-            if (tfloor > 0 && sample->ms < tfloor - 1e-9) {
+            if (tfloor > 0 && sample->max_ms < tfloor - 1e-9) {
               if (fail) *fail = "physics contradiction: measured block faster than transfer bus floor";
               return false;
             }
           }
         }
-        if (any_work && !(sample->ms > 0)) {
+        if (any_work && !(sample->max_ms > 0)) {
           if (fail) *fail = "physics contradiction: measured block reports zero time for nonzero work";
           return false;
         }
         if (total_ram_bytes > 0 && is_measured_transfer_rate(speed->shared_ram_bytes_per_ms)) {
           const double floor_ram = total_ram_bytes / speed->shared_ram_bytes_per_ms.value;
-          if (sample->ms < floor_ram - 1e-9) {
+          if (sample->max_ms < floor_ram - 1e-9) {
             if (fail) *fail = "physics contradiction: measured block faster than RAM bus floor";
             return false;
           }
         }
       }
-      double end = start + sample->ms;
+      double end = start + sample->max_ms;
       // Advance EVERY resource the block touches, so later stages on any of
       // them wait for the full block.
       resource_advance(sample->device, end);
@@ -764,7 +699,7 @@ struct Scheduler {
       }
       if (!ram_shared && footprint_ram) {
         // Honor the reservation's finish time on the measured-block path.
-        const double ram_end = ram_commit(start, total_ram_bytes, sample->ms);
+        const double ram_end = ram_commit(start, total_ram_bytes, sample->max_ms);
         end = std::max(end, ram_end);
         // Re-advance RAM-touching timelines to the honored finish.
         for (int d = 0; d < 6; ++d) {
@@ -802,12 +737,10 @@ struct Scheduler {
         }
         if (formula_ok) {
           emit_measured_time_diff(measured_time_diffs, *scope, *candidate_id, rep.ctx_lo,
-                                  "layer:" + std::to_string(rep.layer), formula_sum, sample->ms, sample->sample_count,
-                                  sample->spread_ms);
+                                  "layer:" + std::to_string(rep.layer), formula_sum, sample->max_ms, sample->min_ms,
+                                  sample->sample_count);
         }
       }
-      check_narrower_pass_diffs(measured_time_diffs, *speed, *sample, *scope, *candidate_id, rep.ctx_lo,
-                                "layer:" + std::to_string(rep.layer));
       return true;
     };
     auto price_single = [&](int n, bool* est, bool* proven, std::string* fail) -> bool {
@@ -867,9 +800,12 @@ struct Scheduler {
         if (peaks) {
           if (const std::optional<double> roof = stage_roofline_ms(st, peaks, *speed, *series_index, cpu_threads)) {
             emit_measured_time_diff(measured_time_diffs, *scope, *candidate_id, it.ctx_lo, st.stage_id, *roof,
-                                    measured_or_bound_ms, wb.sample_count, wb.spread_ms);
+                                    measured_or_bound_ms, wb.min_ms, wb.sample_count);
           }
         }
+        // Q2: a single sample (sample_count < 2) has unknown noise and never
+        // authorizes: rank it labeled as an estimate.
+        if (wb.sample_count < 2) *est = true;
         if (wb.is_bound) {
           OffloadCandidate::StageTimeBound sb;
           sb.stage_id = st.stage_id;
@@ -885,9 +821,7 @@ struct Scheduler {
       } else if (st.device == Device::gpu || st.device == Device::cpu) {
         // Compute / VRAM-bound kernel stages have NO time without a measured
         // point or valid work-axis bound in their exact scope.
-        *fail = unmeasured_scope_reason(
-            st, it.layer, phase, pkey, cpu_threads,
-            wb.series_broken ? "MeasurementSeries invalidated by rule (a)/(b) contradiction" : nullptr);
+        *fail = unmeasured_scope_reason(st, it.layer, phase, pkey, cpu_threads, nullptr);
         return false;
       } else {
         // Transfer stages take exact measurement or two-rule transfer bound +
@@ -897,6 +831,9 @@ struct Scheduler {
                                                              measured_time_diffs, scope, candidate_id, it.ctx_lo,
                                                              peaks);
         if (!t) return false;
+        // Q2: a single sample (sample_count < 2) has unknown noise and never
+        // authorizes: rank it labeled as an estimate.
+        if (tb.sample_count < 2) *est = true;
         if (tb.is_bound) {
           OffloadCandidate::StageTimeBound sb;
           sb.stage_id = st.stage_id;
@@ -911,7 +848,6 @@ struct Scheduler {
         dur = *t;
         }
       }
-      (void)est;
       (void)proven;
       double start = resource_now(st.device);
       for (int dep : preds[size_t(n)]) start = std::max(start, ends[size_t(dep)]);
@@ -1020,7 +956,7 @@ const MeasuredStageSample* match_whole_layer(const SpeedTable& speed, WorkPhase 
     if (s.layer_index != layer) continue;
     if (!sample_matches_scope(s, chunk.ctx_lo, chunk.ctx_hi, chunk.rows)) continue;
     if (s.cpu_threads != cpu_threads) continue;  // threads bind the time
-    if (!finite_positive(s.ms)) continue;
+    if (!finite_positive(s.max_ms)) continue;
     // Zero time for physical work is a contradiction, never a match.
     bool any_work = false;
     for (const auto& st : stages) {
@@ -1029,7 +965,7 @@ const MeasuredStageSample* match_whole_layer(const SpeedTable& speed, WorkPhase 
         break;
       }
     }
-    if (any_work && !(s.ms > 0)) continue;
+    if (any_work && !(s.max_ms > 0)) continue;
     std::vector<int> matched;
     bool all_here = true;
     for (size_t ci = 0; ci < s.covered_stages.size(); ++ci) {
@@ -1448,7 +1384,7 @@ PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const Placement& p
   // shorter than the pass's measured transfer-bus floor (physics contradiction:
   // rejected, MeasuredTimeDiff recorded, never authorized). The combined_steps
   // MeasuredTimeDiff diagnostic is recorded whenever sample_count >= 2 and
-  // |sched.ms - s.ms| > spread (and unconditionally on physics contradiction).
+  // sched.ms lies outside [min_ms, max_ms] (and unconditionally on physics contradiction).
   std::optional<double> wall_ms;
   auto pass_covers_all_items = [&](const MeasuredStageSample& s) {
     if (s.covered_stages.size() != g.items.size() || s.covered_stages.empty()) return false;
@@ -1528,15 +1464,18 @@ PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const Placement& p
     d.pass_pos = sch.phase_ctx;
     d.stage_id = "pass";
     d.formula_ms = sched.ms;
-    d.measured_ms = s.ms;
-    d.ratio = sched.ms > 0 ? s.ms / sched.ms : 0.0;
-    d.spread_ms = s.spread_ms;
+    d.measured_ms = s.max_ms;
+    d.ratio = sched.ms > 0 ? s.max_ms / sched.ms : 0.0;
+    d.spread_ms = s.max_ms >= s.min_ms ? s.max_ms - s.min_ms : 0.0;
     d.sample_count = s.sample_count;
     d.has_enough_samples = s.sample_count >= 2;
     measured_time_diffs->push_back(std::move(d));
   };
   for (const auto& s : speed.measured_block_ms) {
-    if (s.placement_id != pkey || !std::isfinite(s.ms) || s.ms < 0) continue;
+    if (s.placement_id != pkey || !std::isfinite(s.max_ms) || s.max_ms < 0 ||
+        !std::isfinite(s.min_ms) || s.min_ms < 0 || s.min_ms > s.max_ms + 1e-12) {
+      continue;
+    }
     if (s.phase != phase) continue;
     if ((s.timing_boundary.empty() && s.covered_stages.size() >= 2 && s.layer_index < 0) ||
         (s.timing_boundary == "pass" && s.layer_index < 0)) {
@@ -1555,12 +1494,12 @@ PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const Placement& p
       if (s.cpu_threads != cpu_threads) continue;
       if (s.kernel.empty()) continue;
       if (!pass_covers_all_items(s)) continue;
-      if (any_pass_work && !(s.ms > 0)) {
+      if (any_pass_work && !(s.max_ms > 0)) {
         emit_pass_diff(s);
         out.reason = "physics contradiction: measured whole pass reports zero time for nonzero work";
         return out;
       }
-      if (pass_transfer_floor > 0 && s.ms < pass_transfer_floor - 1e-9) {
+      if (pass_transfer_floor > 0 && s.max_ms < pass_transfer_floor - 1e-9) {
         emit_pass_diff(s);
         out.reason = (floor_ram >= pass_transfer_floor - 1e-12 && floor_ram > 0 &&
                       std::max({floor_h2d, floor_d2h, floor_disk, floor_host}) < floor_ram - 1e-12)
@@ -1568,18 +1507,21 @@ PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const Placement& p
                          : "physics contradiction: measured whole pass faster than transfer bus floor";
         return out;
       }
-      if (pass_physical_floor > 0 && s.ms < pass_physical_floor - 1e-9) {
+      if (pass_physical_floor > 0 && s.max_ms < pass_physical_floor - 1e-9) {
         emit_physical_min_diff(measured_time_diffs, scope, candidate_id, sch.phase_ctx, "pass",
-                               pass_physical_floor, s.ms, s.sample_count);
+                               pass_physical_floor, s.max_ms, s.sample_count);
         emit_pass_diff(s);
         out.reason = "physics contradiction: measured whole pass faster than physical minimum";
         return out;
       }
-      const double spread = s.spread_ms > 0 ? s.spread_ms : 0.0;
-      if (s.sample_count >= 2 && std::fabs(sched.ms - s.ms) > spread) {
+      if (s.sample_count >= 2 &&
+          (sched.ms < s.min_ms - 1e-12 || sched.ms > s.max_ms + 1e-12)) {
         emit_pass_diff(s);
       }
-      wall_ms = wall_ms ? std::max(*wall_ms, s.ms) : s.ms;
+      // Conservative replacement: the upper corner of the measured interval.
+      // A single-sample wall (unknown noise) never authorizes: rank labeled.
+      if (s.sample_count < 2) has_estimates = true;
+      wall_ms = wall_ms ? std::max(*wall_ms, s.max_ms) : s.max_ms;
     }
   }
   out.ok = true;

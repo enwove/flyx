@@ -15,25 +15,25 @@ namespace flyx::plan {
 
 struct WorkBoundResult {
   bool has_series = false;
-  bool series_broken = false;
   bool found = false;
   bool is_bound = false;
-  double ms = 0;
+  double ms = 0;  // conservative price: max_ms of the exact point or bound
   double work = 0;
   double linear_interp_ms = 0;
   std::string bound_from_samples;
-  int sample_count = 0;
-  double spread_ms = 0;
+  int sample_count = 0;  // < 2: prices but never authorizes (unknown noise)
+  double min_ms = 0;
+  double max_ms = 0;
 };
 
 struct TransferLookupResult {
   bool has_series = false;
-  bool series_broken = false;
   bool found = false;
   bool is_bound = false;
   double ms = 0;
   double linear_interp_ms = 0;
   std::string bound_from_samples;
+  int sample_count = 0;      // < 2: prices but never authorizes (unknown noise)
   bool physical_violation = false;  // priced/bound time below physical_min_transfer_ms
 };
 

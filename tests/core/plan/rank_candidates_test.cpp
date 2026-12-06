@@ -112,9 +112,9 @@ plan::SpeedTable test_speed() {
       plan::MeasurementSeries::Point pt;
       pt.bytes = 1.0 * (1 << 20);
       pt.work = pt.bytes;
-      pt.ms = pt.bytes / 1.6e7;
+      pt.min_ms = pt.bytes / 1.6e7;
+      pt.max_ms = pt.min_ms;
       pt.sample_count = 4;
-      pt.spread_ms = 0.005;
       lane.points.push_back(pt);
       std::string diag;
       check(plan::insert_measurement_series(s, lane, &diag), "test_speed inserts the PCIe lane point");
@@ -303,9 +303,9 @@ void add_fake_samples_for_layers(plan::SpeedTable& speed, const std::vector<inte
       pt.rows = rows;
       pt.context_pos = ctx_lo;
       pt.work = work;
-      pt.ms = fake_measured_stage_ms(st, cpu_threads);
+      pt.min_ms = fake_measured_stage_ms(st, cpu_threads);
+      pt.max_ms = pt.min_ms;
       pt.sample_count = 4;
-      pt.spread_ms = 0.0005;
       ms.points.push_back(pt);
       std::string diag;
       check(plan::insert_measurement_series(speed, ms, &diag), "fake layer sample inserts as a one-point series");
@@ -464,7 +464,7 @@ int stage_index(const interfaces::LayerWork& w, const std::string& id) {
 // the legacy range proof is deleted).
 void add_exact_stage_sample(plan::SpeedTable& speed, const interfaces::WorkStage& st, int layer,
                             const std::string& pkey, plan::WorkPhase phase, int ctx_lo, int ctx_hi, int rows,
-                            double ms, int cpu_threads = 8, int sample_count = 4, double spread_ms = 0.0005,
+                            double ms, int cpu_threads = 8, int sample_count = 4,
                             const std::string& kernel_override = {}) {
   (void)ctx_hi;
   const std::string kernel = kernel_override.empty() ? st.kernel : kernel_override;
@@ -487,9 +487,9 @@ void add_exact_stage_sample(plan::SpeedTable& speed, const interfaces::WorkStage
   pt.rows = rows;
   pt.context_pos = ctx_lo;
   pt.work = work;
-  pt.ms = ms;
+  pt.min_ms = ms;
+  pt.max_ms = ms;
   pt.sample_count = sample_count;
-  pt.spread_ms = spread_ms;
   msrs.points.push_back(pt);
   std::string diag;
   check(plan::insert_measurement_series(speed, msrs, &diag), "exact stage sample inserts as a one-point series");
@@ -519,9 +519,9 @@ void add_scope_series_sample(plan::SpeedTable& speed, plan::WorkPhase phase, fly
   pt.rows = rows;
   pt.context_pos = fixed_context_pos;
   pt.work = 1e6;
-  pt.ms = ms;
+  pt.min_ms = ms;
+  pt.max_ms = ms;
   pt.sample_count = 4;
-  pt.spread_ms = 0.0005;
   msrs.points.push_back(pt);
   std::string diag;
   check(plan::insert_measurement_series(speed, msrs, &diag), "mismatch-test series point inserts");
@@ -551,9 +551,9 @@ plan::MeasuredStageSample whole_layer_sample(const std::string& boundary, int la
   s.covered_devices.assign(spanned.size(), interfaces::WorkStage::Device::gpu);
   s.covered_kernels = spanned;
   s.cpu_threads = 8;
-  s.ms = ms;
+  s.min_ms = ms;
+  s.max_ms = ms;
   s.sample_count = 4;
-  s.spread_ms = 0.0005;
   return s;
 }
 
@@ -1071,7 +1071,7 @@ int main(int argc, char** argv) {
       // above sp_low's bus floor while contending with x_d2h (1.6e7 B/ms).
       for (auto& mseries : in.speed.measurement_series) {
         if (mseries.timing_boundary == "x_cpu") {
-          for (auto& pt : mseries.points) pt.ms = 14.0;
+          for (auto& pt : mseries.points) pt.min_ms = pt.max_ms = 14.0;
         }
       }
       in.candidates.push_back(std::move(q));
@@ -1305,7 +1305,7 @@ int main(int argc, char** argv) {
       ms.cpu_threads = series_threads;
       ms.dims = series_dims;
       ms.fixed_context_pos = 0;
-      ms.points.push_back({64, 0, 0, 1e9, 5.0, 4, 0.05});
+      ms.points.push_back({64, 0, 0, 1e9, 5.0, 5.0, 4});
       std::string scope_diag;
       check(plan::insert_measurement_series(in.speed, ms, &scope_diag), "scope series inserts");
       const plan::Placement qp = make_placement(64, interfaces::PrefillOrder::pass_by_pass,
@@ -1529,7 +1529,7 @@ int main(int argc, char** argv) {
     plan::SpeedTable gap_sample = single_stages;
     for (auto& ms : gap_sample.measurement_series) {
       if (ms.timing_boundary == "attn_gpu") {
-        for (auto& pt : ms.points) pt.ms = 10.0;
+        for (auto& pt : ms.points) pt.min_ms = pt.max_ms = 10.0;
       }
     }
     const auto [gap_ranked, gap_diffs] = run_with_samples(gap_sample, true);
@@ -1607,8 +1607,8 @@ int main(int argc, char** argv) {
           ms.cpu_threads = 8;
           ms.dims = st.dims;
           ms.fixed_context_pos = 0;
-          ms.points = {{128, 0, 0, st.flops > 0 ? st.flops * 0.5 : st.bytes * 0.5, 5.0, 4, 0.01},
-                       {512, 0, 0, st.flops > 0 ? st.flops * 2.0 : st.bytes * 2.0, 12.0, 4, 0.01}};
+          ms.points = {{128, 0, 0, st.flops > 0 ? st.flops * 0.5 : st.bytes * 0.5, 5.0, 5.0, 4},
+                       {512, 0, 0, st.flops > 0 ? st.flops * 2.0 : st.bytes * 2.0, 12.0, 12.0, 4}};
           std::string bound_diag;
           check(plan::insert_measurement_series(in.speed, ms, &bound_diag), "bound series inserts");
         }
@@ -1767,9 +1767,10 @@ int main(int argc, char** argv) {
           run_kv(false, std::optional<uint64_t>(160000000ULL), std::optional<uint64_t>(160000000ULL),
                  std::optional<uint64_t>(30000000ULL));
       check(ranked.size() == 1, "a fully quoted KV move ranks");
-      if (ranked.size() == 1)
+      if (ranked.size() == 1) {
         check(near(ranked[0].switch_ms, 2.0 * (160000000.0 / 1.6e7 + 0.005) + 30000000.0 / 3e7, 1e-9),
               "KV download/upload price on their PCIe queues plus copy starts, staging on host RAM");
+      }
     }
   }
 
@@ -2532,7 +2533,7 @@ int main(int argc, char** argv) {
     add_fake_samples_for_quote(in.speed, q);
     for (auto& ms : in.speed.measurement_series) {
       if (ms.timing_boundary == "x_cpu") {
-        for (auto& pt : ms.points) pt.ms = 14.0;  // matches 100 MB / 10 MB/ms shared bus floor
+        for (auto& pt : ms.points) pt.min_ms = pt.max_ms = 14.0;  // matches 100 MB / 10 MB/ms shared bus floor
       }
     }
     in.candidates.push_back(std::move(q));
@@ -2927,7 +2928,8 @@ int main(int argc, char** argv) {
     blk.covered_kernels = {"b0", "b1"};
     blk.cpu_threads = 8;
     blk.sample_count = 4;
-    blk.spread_ms = 0.1;
+    blk.min_ms = 1.0;
+    blk.max_ms = 1.0;
     in.speed.measured_block_ms.push_back(blk);
     plan::PassWorkQuote pass;
     pass.context_pos = 0;
@@ -2980,7 +2982,6 @@ int main(int argc, char** argv) {
       blk.covered_kernels = {"c0", "c1"};
       blk.cpu_threads = 8;
       blk.sample_count = 4;
-      blk.spread_ms = 0.5;
       in.speed.measured_block_ms.push_back(blk);
     }
     std::vector<plan::PassWorkQuote> passes;
@@ -3085,7 +3086,7 @@ int main(int argc, char** argv) {
     const plan::Placement pp = make_placement(64, interfaces::PrefillOrder::pass_by_pass,
                                              interfaces::ColdExpertPath::cpu);
     const std::string pkey = plan::make_placement_id(pp);
-    add_exact_stage_sample(in.speed, w.stages[0], 0, pkey, plan::WorkPhase::prefill, 0, 64, 64, 10.0, 8, 4, 0.5);
+    add_exact_stage_sample(in.speed, w.stages[0], 0, pkey, plan::WorkPhase::prefill, 0, 64, 64, 10.0, 8, 4);
     in.request_work.prompt_rows = 64;
     in.cpu_threads = 1;
     plan::PassWorkQuote pass;
@@ -3118,24 +3119,9 @@ int main(int argc, char** argv) {
     const plan::Placement pp = make_placement(64, interfaces::PrefillOrder::pass_by_pass,
                                              interfaces::ColdExpertPath::gpu_reads_ram);
     const std::string pkey = plan::make_placement_id(pp);
-    plan::MeasuredStageSample samp;
-    samp.phase = plan::WorkPhase::prefill;
-    samp.precision = FLYX_DT_BF16;
-    samp.device = interfaces::WorkStage::Device::gpu;
-    samp.kernel = "";
-    samp.placement_id = pkey;
-    samp.timing_boundary = "x";
-    samp.min_context_pos = 0;
-    samp.max_context_pos = 4096;
-    samp.min_rows = 1;
-    samp.max_rows = 4096;
-    samp.layer_index = 0;
-    samp.covered_stages = {"x"};
-    samp.cpu_threads = 8;
-    samp.ms = 10.0;
-    samp.sample_count = 4;
-    samp.spread_ms = 0.5;
-    in.speed.measured_block_ms.push_back(samp);
+    // No single-stage sample: an empty kernel never matches anything,
+    // and single-stage points live only in series (Fix 5). The query
+    // refuses as unmeasured.
     in.request_work.prompt_rows = 64;
     in.cpu_threads = 8;
     plan::PassWorkQuote pass;
@@ -3221,7 +3207,7 @@ int main(int argc, char** argv) {
           ms.layer_index = 0;
           ms.cpu_threads = 8;
           ms.fixed_context_pos = 0;
-          ms.points = {{1, 0, 0, 4e8, 3.0, 4, 0.01}, {4, 0, 0, 1.6e9, 5.0, 4, 0.01}};
+          ms.points = {{1, 0, 0, 4e8, 3.0, 3.0, 4}, {4, 0, 0, 1.6e9, 5.0, 5.0, 4}};
           std::string with_series_diag;
           check(plan::insert_measurement_series(in2.speed, ms, &with_series_diag), "bound series inserts");
         } else {
@@ -3283,7 +3269,7 @@ int main(int argc, char** argv) {
         check(ffn_stage != nullptr, "variant test has an ffn stage");
         if (ffn_stage) {
           add_exact_stage_sample(in2.speed, *ffn_stage, 0, pkey2, plan::WorkPhase::prefill, 0, 64, 64, 20.0, 8, 4,
-                                 0.0005, sample_k);
+                                 sample_k);
         }
         plan::PassWorkQuote pass;
         pass.context_pos = 0;
@@ -3543,7 +3529,7 @@ int main(int argc, char** argv) {
   }
 
   {  // Finding 9 + MeasuredTimeDiff producer: spread-based diagnostic (no 25%, no retreat).
-    auto run_gap = [&](int count, double spread, double measured) {
+    auto run_gap = [&](int count, double min_ms, double max_ms) {
       plan::RankInputs in;
       in.speed = test_speed();
       in.diagnostic_peaks = nominal_peaks();
@@ -3564,8 +3550,21 @@ int main(int argc, char** argv) {
       s.precision = FLYX_DT_BF16;
       s.bytes = 4e8;
       w.stages.push_back(s);
-      add_exact_stage_sample(in.speed, w.stages[0], 0, pkey, plan::WorkPhase::prefill, 0, 64, 64, measured, 8,
-                             count, spread);
+      plan::MeasurementSeries gap_series;
+      gap_series.varies = plan::MeasurementSeries::Varies::rows;
+      gap_series.phase = plan::WorkPhase::prefill;
+      gap_series.precision = FLYX_DT_BF16;
+      gap_series.placement_id = pkey;
+      gap_series.device = interfaces::WorkStage::Device::gpu;
+      gap_series.kernel = "g";
+      gap_series.timing_boundary = "g";
+      gap_series.layer_index = 0;
+      gap_series.cpu_threads = 8;
+      gap_series.dims = w.stages[0].dims;
+      gap_series.fixed_context_pos = 0;
+      gap_series.points.push_back({64, 0, 0, 4e8, min_ms, max_ms, count});
+      std::string gap_diag;
+      check(plan::insert_measurement_series(in.speed, gap_series, &gap_diag), "gap series inserts");
       plan::PassWorkQuote pass;
       pass.context_pos = 0;
       pass.rows = 64;
@@ -3576,18 +3575,18 @@ int main(int argc, char** argv) {
       return std::pair(ranked, diffs);
     };
     {
-      const auto [ranked, diffs] = run_gap(4, 0.1, 10.0);
+      const auto [ranked, diffs] = run_gap(4, 10.0, 10.0);
       check(ranked.size() == 1 && !diffs.empty() && diffs[0].has_enough_samples && ranked[0].timing_looks_wrong,
-            ">=2 samples outside spread emits a verdict and sets timing_looks_wrong");
+            ">=2 samples with formula outside [min, max] emits a verdict and sets timing_looks_wrong");
       if (ranked.size() == 1) check(near(*ranked[0].prefill_ms, 10.0, 1e-9), "rank order unchanged (uses measurement)");
     }
     {
-      const auto [ranked, diffs] = run_gap(4, 5.0, 1.05);
+      const auto [ranked, diffs] = run_gap(4, 0.9, 1.05);
       check(ranked.size() == 1 && diffs.empty() && !ranked[0].timing_looks_wrong,
-            ">=2 samples inside spread emits no verdict");
+            ">=2 samples with formula inside [min, max] emits no verdict");
     }
     {
-      const auto [ranked, diffs] = run_gap(1, 0.0, 2.0);
+      const auto [ranked, diffs] = run_gap(1, 2.0, 2.0);
       check(ranked.size() == 1 && diffs.size() == 1 && !diffs[0].has_enough_samples && !ranked[0].timing_looks_wrong,
             "<2 samples reports the ratio with no verdict");
       if (!diffs.empty()) check(near(diffs[0].ratio, 2.0, 1e-9), "ratio is measured/formula");
@@ -3628,15 +3627,15 @@ int main(int argc, char** argv) {
       pair_series.layer_index = 0;
       pair_series.cpu_threads = 8;
       pair_series.fixed_context_pos = 0;
-      pair_series.points.push_back({32, 0, 0, 0.5e9, narrow_ms, narrow_cnt, narrow_spread});
-      pair_series.points.push_back({64, 0, 0, 1e9, wide_ms, wide_cnt, wide_spread});
+      pair_series.points.push_back({32, 0, 0, 0.5e9, narrow_ms, narrow_ms, narrow_cnt});
+      pair_series.points.push_back({64, 0, 0, 1e9, wide_ms, wide_ms, wide_cnt});
       std::string pair_diag;
       check(plan::insert_measurement_series(in.speed, pair_series, &pair_diag), "wider-pair series inserts");
       plan::MeasurementSeries other_series = pair_series;
       other_series.kernel = "attn_other";
       other_series.timing_boundary = "attn_gpu";
       other_series.points.clear();
-      other_series.points.push_back({64, 0, 0, 8e9, 20.0, 4, 0.05});
+      other_series.points.push_back({64, 0, 0, 8e9, 20.0, 20.0, 4});
       check(plan::insert_measurement_series(in.speed, other_series, &pair_diag), "other-kernel series inserts");
       // Add a slower second candidate so we verify unaffected candidates still rank.
       plan::PassWorkQuote pass;
@@ -3711,15 +3710,15 @@ int main(int argc, char** argv) {
       ms.points = std::move(points);
       return ms;
     };
-    auto make_pt = [&](int rows, int pos, double work_w, double ms, int cnt = 4, double spread = 0.05) {
+    auto make_pt = [&](int rows, int pos, double work_w, double ms, int cnt = 4) {
       plan::MeasurementSeries::Point pt;
       pt.rows = rows;
       pt.context_pos = pos;
       pt.context_length = pos;
       pt.work = work_w;
-      pt.ms = ms;
+      pt.min_ms = ms;
+      pt.max_ms = ms;
       pt.sample_count = cnt;
-      pt.spread_ms = spread;
       return pt;
     };
     auto run_work_query = [&](double query_work, const std::vector<plan::MeasurementSeries>& series_list,
@@ -3911,8 +3910,10 @@ int main(int argc, char** argv) {
           has_narrower = true;
         }
       }
-      check(ranked.empty() && refused_with(refused, "unmeasured scope") && has_narrower,
-            "rule (b) violation records MeasuredTimeDiff(narrower_pass), disables bound, and refuses");
+      check(ranked.size() == 1 && ranked[0].authorized_for_execution && has_narrower &&
+                  !ranked[0].stage_time_bounds.empty() && near(*ranked[0].prefill_ms, 20.0, 1e-9),
+              "rule (b) violation records MeasuredTimeDiff(narrower_pass), drops only the rule (b) ray, and the "
+              "rule (a) cap still bounds (20.0)");
     }
 
     // 5. Whole-pass wall measurement replaces the pass's steps once (measured truth wins),
@@ -3942,7 +3943,8 @@ int main(int argc, char** argv) {
                                                           pass_ms, {"s1", "s2"});
         wp.kernel = "pass_k";
         wp.sample_count = sample_cnt;
-        wp.spread_ms = spread_ms;
+        wp.min_ms = pass_ms - spread_ms;
+        wp.max_ms = pass_ms + spread_ms;
         in.speed.measured_block_ms.push_back(wp);
         plan::PassWorkQuote pass;
         pass.context_pos = 0;
@@ -3955,16 +3957,16 @@ int main(int argc, char** argv) {
       };
       {
         const auto [ranked, diffs] = run_whole_pass(14.0, 4, 0.5);
-        check(ranked.size() == 1 && near(*ranked[0].prefill_ms, 14.0, 1e-9) && diffs.size() == 1 &&
+        check(ranked.size() == 1 && near(*ranked[0].prefill_ms, 14.5, 1e-9) && diffs.size() == 1 &&
                   diffs[0].compared_with == plan::MeasuredTimeDiff::ComparedWith::combined_steps &&
                   diffs[0].stage_id == "pass" && diffs[0].has_enough_samples && ranked[0].timing_looks_wrong,
-              "matching whole-pass wall replaces steps (14.0 > 10.0) and emits combined_steps beyond spread");
+              "matching whole-pass wall replaces steps (14.5 > 10.0) and emits combined_steps beyond the interval");
       }
       {
         const auto [ranked, diffs] = run_whole_pass(11.0, 4, 1.5);
-        check(ranked.size() == 1 && near(*ranked[0].prefill_ms, 11.0, 1e-9) && diffs.empty() &&
+        check(ranked.size() == 1 && near(*ranked[0].prefill_ms, 12.5, 1e-9) && diffs.empty() &&
                   !ranked[0].timing_looks_wrong,
-              "combined_steps diff within measured spread emits nothing while still using wall measurement");
+              "combined_steps diff with sched inside [min, max] emits nothing while still using wall measurement");
       }
       {
         const auto [ranked, diffs] = run_whole_pass(14.0, 1, 0.0);
@@ -3972,6 +3974,92 @@ int main(int argc, char** argv) {
                   !ranked[0].timing_looks_wrong,
               "combined_steps diff with <2 samples emits nothing while still using wall measurement");
       }
+    }
+  }
+
+  {  // PR3 Fix 2: sample_count >= 2 gates authorization and contradiction checks; per-rule invalidation.
+    auto run_q2 = [&](std::vector<plan::MeasurementSeries::Point> points, double query_work, int query_rows) {
+      plan::RankInputs in;
+      in.speed = test_speed();
+      plan::MeasurementSeries ms;
+      ms.varies = plan::MeasurementSeries::Varies::rows;
+      ms.phase = plan::WorkPhase::prefill;
+      ms.precision = FLYX_DT_BF16;
+      ms.placement_id = plan::make_placement_id(make_placement(64, interfaces::PrefillOrder::pass_by_pass,
+                                                             interfaces::ColdExpertPath::gpu_reads_ram));
+      ms.device = interfaces::WorkStage::Device::gpu;
+      ms.kernel = "gemm_q2";
+      ms.timing_boundary = "st";
+      ms.layer_index = 0;
+      ms.cpu_threads = 8;
+      ms.fixed_context_pos = 0;
+      ms.points = std::move(points);
+      std::string q2_diag;
+      check(plan::insert_measurement_series(in.speed, ms, &q2_diag), "q2 series inserts");
+      in.request_work.prompt_rows = query_rows;
+      in.cpu_threads = 8;
+      const plan::Placement pp = make_placement(64, interfaces::PrefillOrder::pass_by_pass,
+                                               interfaces::ColdExpertPath::gpu_reads_ram);
+      plan::Placement qp_wide = pp;
+      qp_wide.rows_per_pass = std::max(64, query_rows);
+      interfaces::LayerWork lw;
+      lw.layer_index = 0;
+      lw.rows = query_rows;
+      lw.context_pos = 0;
+      interfaces::WorkStage st;
+      st.stage_id = "st";
+      st.kernel = "gemm_q2";
+      st.device = interfaces::WorkStage::Device::gpu;
+      st.precision = FLYX_DT_BF16;
+      st.flops = query_work;
+      lw.stages.push_back(st);
+      plan::PassWorkQuote pass;
+      pass.context_pos = 0;
+      pass.rows = query_rows;
+      pass.layers = {lw};
+      plan::CandidateQuote q = make_quote("q2", qp_wide, qp_wide, {std::move(pass)}, {}, 1, "qq2");
+      q.bytes_counted_by = interfaces::BytesCountedBy::measurement;
+      in.candidates.push_back(std::move(q));
+      std::vector<plan::RejectedCandidate> refused;
+      std::vector<plan::MeasuredTimeDiff> diffs;
+      const auto ranked = plan::rank_candidates(in, &refused, &diffs);
+      return std::tuple(ranked, refused, diffs);
+    };
+    auto mkpt = [&](int rows, double work, double min_ms, double max_ms, int cnt) {
+      plan::MeasurementSeries::Point pt;
+      pt.rows = rows;
+      pt.context_pos = 0;
+      pt.work = work;
+      pt.min_ms = min_ms;
+      pt.max_ms = max_ms;
+      pt.sample_count = cnt;
+      return pt;
+    };
+    {
+      // sample_count == 1: exact point prices for ranking but never authorizes.
+      const auto [ranked, refused, diffs] = run_q2({mkpt(64, 1e9, 5.0, 5.0, 1)}, 1e9, 64);
+      check(ranked.size() == 1 && !ranked[0].authorized_for_execution && ranked[0].has_estimates,
+            "Fix 2: sample_count == 1 prices for ranking but never authorizes");
+    }
+    {
+      // sample_count == 1 cannot convict a contradiction: two single-sample points that would break
+      // rule (a) yield no diagnostic and no bound (refuse as unmeasured).
+      const auto [ranked, refused, diffs] = run_q2({mkpt(100, 100.0, 10.0, 10.0, 1), mkpt(200, 200.0, 5.0, 5.0, 1)}, 150.0, 150);
+      {
+        std::printf("DEBUG q2single: ranked=%d refused=%d diffs=%d\n", (int)ranked.size(), (int)refused.size(), (int)diffs.size());
+        for (auto &rr : refused) std::printf("  refuse %s\n", rr.reason.c_str());
+        for (auto &dd : diffs) std::printf("  diff %d\n", (int)dd.compared_with);
+        std::fflush(stdout);
+      }
+      check(ranked.empty() && refused_with(refused, "unmeasured scope") && diffs.empty(),
+            "Fix 2: single-sample points cannot convict a contradiction (no diagnostic, no bound)");
+    }
+    {
+      // Overlapping [min, max] intervals (normal noise) keep both rules valid with zero contradiction.
+      const auto [ranked, refused, diffs] = run_q2({mkpt(100, 100.0, 9.0, 11.0, 4), mkpt(200, 200.0, 19.0, 21.0, 4)}, 150.0, 150);
+      check(ranked.size() == 1 && ranked[0].authorized_for_execution && diffs.empty() &&
+                near(*ranked[0].prefill_ms, 16.5, 1e-9),
+            "Fix 2: overlapping [min, max] intervals keep both rules valid (bound 16.5, no contradiction)");
     }
   }
 
@@ -4013,7 +4101,10 @@ int main(int argc, char** argv) {
         add_fake_samples_for_quote(in.speed, q, in.cpu_threads);
         for (auto& ms : in.speed.measurement_series) {
           if (ms.placement_id == qkey) {
-            for (auto& pt : ms.points) pt.ms *= scale;
+            for (auto& pt : ms.points) {
+          pt.min_ms *= scale;
+          pt.max_ms *= scale;
+        }
           }
         }
         in.candidates.push_back(std::move(q));
@@ -4178,12 +4269,12 @@ int main(int argc, char** argv) {
         s_rows.layer_index = 0;
         s_rows.cpu_threads = 8;
         s_rows.fixed_context_pos = 0;
-        s_rows.points = {{1, 0, 0, 1e9, 2.0, 4, 0.05}};
+        s_rows.points = {{1, 0, 0, 1e9, 2.0, 2.0, 4}};
         plan::MeasurementSeries s_ctx = s_rows;
         s_ctx.varies = plan::MeasurementSeries::Varies::context_length;
         s_ctx.fixed_rows = 1;
         s_ctx.fixed_context_pos = 0;
-        s_ctx.points = {{1, 0, 1, 1e9, 2.0, 4, 0.05}};
+        s_ctx.points = {{1, 0, 1, 1e9, 2.0, 2.0, 4}};
         set_series_store(in.speed, {s_rows, s_ctx});
         plan::MeasurementSeries one_row_exact;
         one_row_exact.varies = plan::MeasurementSeries::Varies::rows;
@@ -4196,7 +4287,7 @@ int main(int argc, char** argv) {
         one_row_exact.layer_index = 0;
         one_row_exact.cpu_threads = 8;
         one_row_exact.fixed_context_pos = 0;
-        one_row_exact.points.push_back({1, 0, 0, 1e9, 2.0, 4, 0.05});
+        one_row_exact.points.push_back({1, 0, 0, 1e9, 2.0, 2.0, 4});
         std::string one_row_exact_diag;
         check(plan::insert_measurement_series(in.speed, one_row_exact, &one_row_exact_diag),
               "F1a 1-row exact point inserts");
@@ -4253,7 +4344,7 @@ int main(int argc, char** argv) {
         one_row_obs.layer_index = 0;
         one_row_obs.cpu_threads = 8;
         one_row_obs.fixed_context_pos = 0;
-        one_row_obs.points.push_back({1, 0, 0, 1e6, 2.0, 4, 0.05});
+        one_row_obs.points.push_back({1, 0, 0, 1e6, 2.0, 2.0, 4});
         std::string one_row_obs_diag;
         check(plan::insert_measurement_series(in.speed, one_row_obs, &one_row_obs_diag),
               "1-row observation inserts as an exact point");
@@ -4312,9 +4403,9 @@ int main(int argc, char** argv) {
       s.cpu_threads = 8;
       s.fixed_context_pos = 0;
       s.points = {
-          {100, 0, 0, 100.0, 10.0, 4, 0.05},
-          {200, 0, 0, 200.0, 5.0, 4, 0.05},
-          {400, 0, 0, 400.0, 10.0, 4, 0.05},
+          {100, 0, 0, 100.0, 10.0, 10.0, 4},
+          {200, 0, 0, 200.0, 5.0, 5.0, 4},
+          {400, 0, 0, 400.0, 10.0, 10.0, 4},
       };
       std::string broken_diag;
       check(plan::insert_measurement_series(in.speed, s, &broken_diag), "broken series inserts");
@@ -4344,14 +4435,17 @@ int main(int argc, char** argv) {
       return std::tuple(ranked, refused, diffs);
     };
     const auto [r300, ref300, d300] = query_broken(300);
-    check(r300.empty() && refused_with(ref300, "unmeasured scope") && !d300.empty() &&
-              d300[0].compared_with == plan::MeasuredTimeDiff::ComparedWith::narrower_pass,
-          "Round 4 F2: broken (100,10ms),(200,5ms),(400,10ms) refuses bound at 300 and emits MeasuredTimeDiff");
-    for (const auto& [r_exact, expected_ms] : std::vector<std::pair<int, double>>{{100, 10.0}, {200, 5.0}, {400, 10.0}}) {
+    check(r300.size() == 1 && r300[0].authorized_for_execution && near(*r300[0].prefill_ms, 10.0, 1e-9) &&
+          !r300[0].stage_time_bounds.empty() && !d300.empty() &&
+          d300[0].compared_with == plan::MeasuredTimeDiff::ComparedWith::narrower_pass,
+        "Round 4 F2: rule (a) break excludes BOTH points while healthy neighbour 400 still bounds 300 at 10.0 "
+        "and emits MeasuredTimeDiff");
+    for (const auto& [r_exact, expected_ms] : std::vector<std::pair<int, double>>{{100, 10.0}, {200, 10.0}, {400, 10.0}}) {
       const auto [r_ok, ref_ok, d_ok] = query_broken(r_exact);
       check(r_ok.size() == 1 && r_ok[0].authorized_for_execution && near(*r_ok[0].prefill_ms, expected_ms, 1e-9) &&
-                !d_ok.empty(),
-            "Round 4 F2: exact observed points in broken series stay usable while MeasuredTimeDiff stays emitted");
+            !d_ok.empty(),
+        "Round 4 F2: excluded points do not serve exactly, but the healthy neighbour bounds them while "
+        "MeasuredTimeDiff stays emitted");
     }
   }
 
@@ -4385,7 +4479,6 @@ int main(int argc, char** argv) {
                                                         wall_ms, {"s1", "s2"});
       wp.kernel = "pass_wall";
       wp.sample_count = 4;
-      wp.spread_ms = 0.2;
       in.speed.measured_block_ms.push_back(wp);
       plan::PassWorkQuote pass;
       pass.context_pos = 0;
@@ -4572,7 +4665,7 @@ int main(int argc, char** argv) {
       wall_lane.varies = plan::MeasurementSeries::Varies::bytes;
       wall_lane.device = interfaces::WorkStage::Device::pcie_h2d;
       wall_lane.host_memory_class = plan::HostMemoryClass::pinned;
-      wall_lane.points.push_back({0, 0, 0, 1e8, 10.0, 4, 0.05, 1e8});
+      wall_lane.points.push_back({0, 0, 0, 1e8, 10.0, 10.0, 4, 1e8});
       std::string wall_lane_diag;
       check(plan::insert_measurement_series(in.speed, wall_lane, &wall_lane_diag), "wall lane inserts");
       in.request_work.prompt_rows = 64;
@@ -4604,7 +4697,6 @@ int main(int argc, char** argv) {
       wp.covered_devices = {interfaces::WorkStage::Device::pcie_h2d, interfaces::WorkStage::Device::gpu};
       wp.covered_kernels = {"pcie_up_k", "gpu_k"};
       wp.sample_count = sample_cnt;
-      wp.spread_ms = 0.1;
       in.speed.measured_block_ms.push_back(wp);
 
       plan::PassWorkQuote pass;
@@ -4800,7 +4892,7 @@ int main(int argc, char** argv) {
       legacy_one_row.layer_index = 0;
       legacy_one_row.cpu_threads = 8;
       legacy_one_row.fixed_context_pos = 0;
-      legacy_one_row.points.push_back({1, 0, 0, 1e6, 2.0, 4, 0.05});
+      legacy_one_row.points.push_back({1, 0, 0, 1e6, 2.0, 2.0, 4});
       std::string legacy_one_row_diag;
       check(plan::insert_measurement_series(in.speed, legacy_one_row, &legacy_one_row_diag),
             "legacy 1-row observation inserts");
@@ -4848,9 +4940,9 @@ int main(int argc, char** argv) {
         s1.layer_index = 0;
         s1.cpu_threads = 8;
         s1.fixed_context_pos = 0;
-        s1.points = {{100, 0, 0, 100.0, 10.0, 4, 0.05}, {400, 0, 0, 400.0, 10.0, 4, 0.05}};
+        s1.points = {{100, 0, 0, 100.0, 10.0, 10.0, 4}, {400, 0, 0, 400.0, 10.0, 10.0, 4}};
         plan::MeasurementSeries s2 = s1;
-        s2.points = {{200, 0, 0, 200.0, 5.0, 4, 0.05}, {400, 0, 0, 400.0, 10.0, 4, 0.05}};
+        s2.points = {{200, 0, 0, 200.0, 5.0, 5.0, 4}, {400, 0, 0, 400.0, 10.0, 10.0, 4}};
         set_series_store(in.speed, {s1, s2});
 
         interfaces::LayerWork lw;
@@ -4878,15 +4970,16 @@ int main(int argc, char** argv) {
         return std::tuple(ranked, refused, diffs);
       };
       const auto [r300, ref300, d300] = query_split(300);
-      check(r300.empty() && refused_with(ref300, "unmeasured scope") && !d300.empty() &&
-                d300[0].compared_with == plan::MeasuredTimeDiff::ComparedWith::narrower_pass,
-            "Round 5 F3b: split contradictory points across two MeasurementSeries refuse bound at 300 (no 7.5 ms) "
-            "and emit MeasuredTimeDiff");
+      check(r300.size() == 1 && r300[0].authorized_for_execution && near(*r300[0].prefill_ms, 10.0, 1e-9) &&
+              !r300[0].stage_time_bounds.empty() && !d300.empty() &&
+              d300[0].compared_with == plan::MeasuredTimeDiff::ComparedWith::narrower_pass,
+            "Round 5 F3b: split rule (a) break excludes BOTH points while healthy neighbour 400 still "
+            "bounds 300 at 10.0 (no 7.5 ms) and emits MeasuredTimeDiff");
       const auto [r200, ref200, d200] = query_split(200);
-      check(r200.size() == 1 && r200[0].authorized_for_execution && near(*r200[0].prefill_ms, 5.0, 1e-9) &&
-                !d200.empty(),
-            "Round 5 F3b: exact point 200 inside split broken logical series remains usable while MeasuredTimeDiff "
-            "stays emitted");
+      check(r200.size() == 1 && r200[0].authorized_for_execution && near(*r200[0].prefill_ms, 10.0, 1e-9) &&
+              !d200.empty(),
+            "Round 5 F3b: excluded point 200 does not serve exactly, but the healthy neighbour bounds it "
+            "at 10.0 while MeasuredTimeDiff stays emitted");
     }
   }
 
@@ -4903,7 +4996,7 @@ int main(int argc, char** argv) {
       lane.varies = plan::MeasurementSeries::Varies::bytes;
       lane.device = interfaces::WorkStage::Device::pcie_h2d;
       lane.host_memory_class = plan::HostMemoryClass::pinned;
-      lane.points.push_back({0, 0, 0, k1MB, k1MB / 1e7, 4, 0.005, k1MB});
+      lane.points.push_back({0, 0, 0, k1MB, k1MB / 1e7, k1MB / 1e7, 4, k1MB});
       plan::SpeedTable lane_speed;
       lane_speed.version = 42;
       std::string lane_diag;
@@ -4949,7 +5042,7 @@ int main(int argc, char** argv) {
     s_1mb.varies = plan::MeasurementSeries::Varies::bytes;
     s_1mb.device = interfaces::WorkStage::Device::pcie_h2d;
     s_1mb.host_memory_class = plan::HostMemoryClass::pinned;
-    s_1mb.points.push_back({0, 0, 0, k1MB, 0.1, 4, 0.005, k1MB});  // 0.1 ms @ 1 MB -> t(100 MB) <= 10.0 ms
+    s_1mb.points.push_back({0, 0, 0, k1MB, 0.1, 0.1, 4, k1MB});  // 0.1 ms @ 1 MB -> t(100 MB) <= 10.0 ms
     {
       const auto [r_exact, ref_e, d_e] = run_xfer(k1MB, true, true, {s_1mb});
       check(r_exact.size() == 1 && r_exact[0].stage_time_bounds.empty() && near(*r_exact[0].prefill_ms, 0.1, 1e-9),
@@ -4976,21 +5069,21 @@ int main(int argc, char** argv) {
     // disable inferred bounds and emit MeasuredTimeDiff.
     {
       plan::MeasurementSeries sx1 = s_1mb;
-      sx1.points = {{0, 0, 0, 100.0, 10.0, 4, 0.05, 100.0}, {0, 0, 0, 400.0, 10.0, 4, 0.05, 400.0}};
+      sx1.points = {{0, 0, 0, 100.0, 10.0, 10.0, 4, 100.0}, {0, 0, 0, 400.0, 10.0, 10.0, 4, 400.0}};
       plan::MeasurementSeries sx2 = s_1mb;
-      sx2.points = {{0, 0, 0, 200.0, 5.0, 4, 0.05, 200.0}, {0, 0, 0, 400.0, 10.0, 4, 0.05, 400.0}};
+      sx2.points = {{0, 0, 0, 200.0, 5.0, 5.0, 4, 200.0}, {0, 0, 0, 400.0, 10.0, 10.0, 4, 400.0}};
       const auto [r_brk, ref_brk, d_brk] = run_xfer(300.0, true, true, {sx1, sx2});
-      check(r_brk.empty() && refused_with(ref_brk, "unmeasured scope") && !d_brk.empty() &&
-                d_brk[0].compared_with == plan::MeasuredTimeDiff::ComparedWith::narrower_pass,
-            "Round 5 F4c: split rule (a) contradiction in transfer series disables inferred bounds and emits "
-            "MeasuredTimeDiff");
+      check(r_brk.size() == 1 && near(*r_brk[0].prefill_ms, 10.0, 1e-9) && !d_brk.empty() &&
+            d_brk[0].compared_with == plan::MeasuredTimeDiff::ComparedWith::narrower_pass,
+          "Round 5 F4c: split rule (a) contradiction excludes BOTH points while healthy neighbour 400 still "
+          "bounds 300 at 10.0 and emits MeasuredTimeDiff");
       plan::MeasurementSeries s_bad_b = s_1mb;
-      s_bad_b.points = {{0, 0, 0, 100.0, 2.0, 4, 0.05, 100.0}, {0, 0, 0, 400.0, 16.0, 4, 0.05, 400.0}};
+      s_bad_b.points = {{0, 0, 0, 100.0, 2.0, 2.0, 4, 100.0}, {0, 0, 0, 400.0, 16.0, 16.0, 4, 400.0}};
       const auto [r_bb, ref_bb, d_bb] = run_xfer(200.0, true, true, {s_bad_b});
-      check(r_bb.empty() && refused_with(ref_bb, "unmeasured scope") && !d_bb.empty() &&
-                d_bb[0].compared_with == plan::MeasuredTimeDiff::ComparedWith::narrower_pass,
-            "Round 5 F4c: rule (b) contradiction in transfer series disables inferred bounds and emits "
-            "MeasuredTimeDiff");
+      check(r_bb.size() == 1 && near(*r_bb[0].prefill_ms, 16.0, 1e-9) && !d_bb.empty() &&
+            d_bb[0].compared_with == plan::MeasuredTimeDiff::ComparedWith::narrower_pass,
+          "Round 5 F4c: rule (b) contradiction drops only the ray while the rule (a) cap still bounds 200 at 16.0 "
+          "and emits MeasuredTimeDiff");
     }
   }
 
@@ -5013,10 +5106,10 @@ int main(int argc, char** argv) {
       s_pin.varies = plan::MeasurementSeries::Varies::bytes;
       s_pin.device = interfaces::WorkStage::Device::pcie_h2d;
       s_pin.host_memory_class = plan::HostMemoryClass::pinned;
-      s_pin.points.push_back({0, 0, 0, double(k100MB_u64), 10.0, 4, 0.05, double(k100MB_u64)});
+      s_pin.points.push_back({0, 0, 0, double(k100MB_u64), 10.0, 10.0, 4, double(k100MB_u64)});
       plan::MeasurementSeries s_pg = s_pin;
       s_pg.host_memory_class = plan::HostMemoryClass::pageable;
-      s_pg.points[0].ms = 90.0;
+      s_pg.points[0].min_ms = s_pg.points[0].max_ms = 90.0;
       set_series_store(sp, {s_pin, s_pg});
       return sp;
     };
@@ -5187,7 +5280,7 @@ int main(int argc, char** argv) {
       bad.varies = plan::MeasurementSeries::Varies::bytes;
       bad.device = interfaces::WorkStage::Device::pcie_h2d;
       bad.host_memory_class = plan::HostMemoryClass::pinned;
-      bad.points.push_back({0, 0, 0, k1MB, 0.0, 4, 0.005, k1MB});
+      bad.points.push_back({0, 0, 0, k1MB, 0.0, 0.0, 4, k1MB});
       std::string bad_diag;
       check(!plan::insert_measurement_series(in.speed, bad, &bad_diag) && !bad_diag.empty(),
             "Fix 8: zero-duration transfer point is rejected at the single insert point with diagnostic");
@@ -5241,8 +5334,8 @@ int main(int argc, char** argv) {
       s.varies = plan::MeasurementSeries::Varies::bytes;
       s.device = interfaces::WorkStage::Device::pcie_h2d;
       s.host_memory_class = plan::HostMemoryClass::pinned;
-      s.points.push_back({0, 0, 0, k1MB, 0.1, 4, 0.005, k1MB});
-      if (exact_ms >= 0) s.points.push_back({0, 0, 0, k100MB, exact_ms, 4, 0.005, k100MB});
+      s.points.push_back({0, 0, 0, k1MB, 0.1, 0.1, 4, k1MB});
+      if (exact_ms >= 0) s.points.push_back({0, 0, 0, k100MB, exact_ms, exact_ms, 4, k100MB});
       return s;
     };
     auto run_100mb = [&](double exact_ms) {
@@ -5320,9 +5413,9 @@ int main(int argc, char** argv) {
     s1.varies = plan::MeasurementSeries::Varies::bytes;
     s1.device = interfaces::WorkStage::Device::pcie_h2d;
     s1.host_memory_class = plan::HostMemoryClass::pinned;
-    s1.points.push_back({0, 0, 0, k1MB, 0.1, 4, 0.005, k1MB});
+    s1.points.push_back({0, 0, 0, k1MB, 0.1, 0.1, 4, k1MB});
     plan::MeasurementSeries s2 = s1;
-    s2.points.push_back({0, 0, 0, 2 * k1MB, 0.2, 4, 0.005, 2 * k1MB});
+    s2.points.push_back({0, 0, 0, 2 * k1MB, 0.2, 0.2, 4, 2 * k1MB});
     set_series_store(in.speed, {s1, s2});
     const auto index = plan::build_measurement_series_index(in.speed);
     size_t bytes_series = 0;
