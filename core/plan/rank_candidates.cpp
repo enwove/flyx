@@ -52,13 +52,52 @@ std::string make_placement_id(const Placement& p) {
 
 std::string offload_candidate_name(const OffloadCandidate& p) { return p.candidate_id; }
 
+IssuedQuote QuoteIssuer::issue_quote(uint64_t epoch, std::string quote_id) {
+  if (epoch == 0 || quote_id.empty()) return {};
+  return IssuedQuote(epoch, std::move(quote_id), false, {}, {}, false, std::nullopt, 0);
+}
+
+IssuedQuote QuoteIssuer::issue_replacement_quote(uint64_t epoch, std::string quote_id,
+                                                 const Placement& prefill_placement, const PhaseQuote& new_decode,
+                                                 const std::optional<PlacementChangeQuote>& new_edge,
+                                                 int remaining_decode_tokens) {
+  if (epoch == 0 || quote_id.empty() || remaining_decode_tokens <= 0) return {};
+  if (!new_decode.capacity_known || !new_decode.fits) return {};
+  const bool need_edge = !(new_decode.placement == prefill_placement);
+  if (need_edge && !new_edge) return {};
+  if (!need_edge && new_edge) return {};
+  if (new_edge) {
+    if (!new_edge->feasible || !new_edge->capacity_known) return {};
+    if (!(new_edge->from_placement == prefill_placement)) return {};
+    if (!(new_edge->to_placement == new_decode.placement)) return {};
+  }
+  return IssuedQuote(epoch, std::move(quote_id), true, make_placement_id(prefill_placement),
+                     make_placement_id(new_decode.placement), new_edge.has_value(), new_edge,
+                     remaining_decode_tokens);
+}
+
+bool IssuedQuote::matches_replacement(const Placement& prefill_placement, const PhaseQuote& new_decode,
+                                      const std::optional<PlacementChangeQuote>& new_edge,
+                                      int remaining_decode_tokens) const {
+  if (!valid() || !is_replacement_) return false;
+  if (bound_remaining_decode_tokens_ != remaining_decode_tokens) return false;
+  if (bound_prefill_id_ != make_placement_id(prefill_placement)) return false;
+  if (bound_decode_id_ != make_placement_id(new_decode.placement)) return false;
+  if (has_bound_edge_ != new_edge.has_value()) return false;
+  if (has_bound_edge_ && !(*bound_edge_ == *new_edge)) return false;
+  return true;
+}
+
 std::optional<CandidateQuote> quote_decode_again_after_prefill(const CandidateQuote& old, PhaseQuote new_decode,
-                                                            std::optional<PlacementChangeQuote> new_edge,
-                                                            uint64_t new_epoch, std::string new_quote_id) {
-  if (!(new_epoch > old.epoch) || new_quote_id.empty() || new_quote_id == old.quote_id) return std::nullopt;
+                                                           std::optional<PlacementChangeQuote> new_edge,
+                                                           int remaining_decode_tokens,
+                                                           IssuedQuote replacement_quote) {
+  if (!replacement_quote.valid()) return std::nullopt;
+  if (!(replacement_quote.epoch() > old.epoch) || replacement_quote.quote_id() == old.quote_id) return std::nullopt;
+  if (remaining_decode_tokens <= 0) return std::nullopt;
   // Post-prefill replacement needs an actual L2-issued quote reference bound
-  // to the new edge (prefill -> new decode placement) and the decode scope:
-  // missing, unbound, wrong epoch, or mismatched edge/scope refuses.
+  // to the new edge (prefill -> new decode placement) and the remaining decode
+  // work: missing, unissued, wrong epoch, or mismatched edge/scope refuses.
   if (!new_decode.capacity_known || !new_decode.fits) return std::nullopt;
   const bool need_edge = !(new_decode.placement == old.prefill.placement);
   if (need_edge && !new_edge) return std::nullopt;
@@ -68,9 +107,22 @@ std::optional<CandidateQuote> quote_decode_again_after_prefill(const CandidateQu
     if (!(new_edge->from_placement == old.prefill.placement)) return std::nullopt;
     if (!(new_edge->to_placement == new_decode.placement)) return std::nullopt;
   }
+  if (new_decode.decode_intervals.empty()) return std::nullopt;
+  int span = 0;
+  int expect = new_decode.decode_intervals.front().context_begin;
+  for (const auto& iv : new_decode.decode_intervals) {
+    if (iv.context_begin != expect || iv.context_end <= iv.context_begin) return std::nullopt;
+    span += iv.context_end - iv.context_begin;
+    expect = iv.context_end;
+  }
+  if (span != remaining_decode_tokens) return std::nullopt;
+  if (!replacement_quote.matches_replacement(old.prefill.placement, new_decode, new_edge, remaining_decode_tokens)) {
+    return std::nullopt;
+  }
   CandidateQuote out = old;
-  out.epoch = new_epoch;
-  out.quote_id = std::move(new_quote_id);
+  out.epoch = replacement_quote.epoch();
+  out.quote_id = replacement_quote.quote_id();
+  out.issued_quote = std::move(replacement_quote);
   out.decode = std::move(new_decode);
   out.prefill_to_decode = std::move(new_edge);
   // The old (epoch, quote_id) quote is never mutated in place: this returns a
@@ -87,9 +139,21 @@ struct StagePrice {
   double ms = 0;
 };
 
+// Exact executable scope vs proven conservative bound + basis:
+// An unbounded sample matches ONLY its exact row count and exact context span.
+// A range is accepted ONLY when is_proven_conservative_bound is true AND
+// bound_basis is non-empty.
+bool sample_matches_scope(const MeasuredStageSample& s, int ctx_lo, int ctx_hi, int rows) {
+  if (s.is_proven_conservative_bound) {
+    if (s.bound_basis.empty()) return false;
+    return s.min_context_pos <= ctx_lo && ctx_hi <= s.max_context_pos && s.min_rows <= rows && rows <= s.max_rows;
+  }
+  return s.min_context_pos == ctx_lo && s.max_context_pos == ctx_hi && s.min_rows == rows && s.max_rows == rows;
+}
+
 // Strict single-stage sample match: phase, device, precision, kernel,
-// placement, a NON-EMPTY timing boundary naming exactly this stage, context
-// and rows ranges covering the execution, execution shape (threads, dtype,
+// placement, a NON-EMPTY timing boundary naming exactly this stage, exact
+// scope (or proven bound with basis), execution shape (threads, dtype,
 // kernel), covered devices/kernels, and the exact layer. An empty timing
 // boundary never matches anything; an empty kernel never matches anything
 // (never a wildcard).
@@ -107,8 +171,7 @@ const MeasuredStageSample* find_sample(const SpeedTable& speed, const HardwareSp
     if (s.placement_id != pkey) continue;
     if (s.timing_boundary.empty()) continue;  // never matches: refused
     if (s.timing_boundary != stage.stage_id) continue;
-    if (!(s.min_context_pos <= ctx_lo && ctx_hi <= s.max_context_pos)) continue;
-    if (!(s.min_rows <= rows && rows <= s.max_rows)) continue;
+    if (!sample_matches_scope(s, ctx_lo, ctx_hi, rows)) continue;
     if (s.layer_index != layer_index) continue;
     // Execution shape: threads bind the elapsed time; a sample never reuses
     // across mismatched pools.
@@ -388,6 +451,66 @@ void emit_measured_time_diff(std::vector<MeasuredTimeDiff>* out, const std::stri
     d.sample_count = sample_count;
     d.has_verdict = true;
     out->push_back(std::move(d));
+  }
+}
+
+// Compares two exact-row measured samples of the same stage and layer at
+// different row counts. Records WiderIsSlower when the wider pass is slower
+// per row than the narrower pass beyond their combined measured spread,
+// requiring sample_count >= 2 on both so the spread can judge. Diagnosis only:
+// never changes candidate order, excludes, or narrows pass width.
+void check_wider_is_slower(std::vector<WiderIsSlower>* out, const SpeedTable& speed,
+                           const MeasuredStageSample& sample, const std::string& scope,
+                           const std::string& cid, std::optional<int> pass_pos, const std::string& stage_label) {
+  if (!out) return;
+  if (sample.is_proven_conservative_bound) return;
+  if (sample.min_rows <= 0 || sample.min_rows != sample.max_rows) return;
+  if (sample.sample_count < 2 || !finite_positive(sample.ms)) return;
+  if (sample.kernel.empty() || sample.timing_boundary.empty()) return;
+  for (const auto& other : speed.measured_stage_ms) {
+    if (&other == &sample) continue;
+    if (other.is_proven_conservative_bound) continue;
+    if (other.min_rows <= 0 || other.min_rows != other.max_rows) continue;
+    if (other.min_rows == sample.min_rows) continue;
+    if (other.sample_count < 2 || !finite_positive(other.ms)) continue;
+    if (other.phase != sample.phase || other.placement_id != sample.placement_id || other.device != sample.device ||
+        other.precision != sample.precision || other.kernel != sample.kernel ||
+        other.timing_boundary != sample.timing_boundary || other.layer_index != sample.layer_index ||
+        other.cpu_threads != sample.cpu_threads || other.min_context_pos != sample.min_context_pos ||
+        other.covered_stages != sample.covered_stages || other.covered_devices != sample.covered_devices ||
+        other.covered_kernels != sample.covered_kernels) {
+      continue;
+    }
+    const MeasuredStageSample* narrower = sample.min_rows < other.min_rows ? &sample : &other;
+    const MeasuredStageSample* wider_s = sample.min_rows < other.min_rows ? &other : &sample;
+    const int n_rows = narrower->min_rows;
+    const int w_rows = wider_s->min_rows;
+    const double n_per_row = narrower->ms / double(n_rows);
+    const double w_per_row = wider_s->ms / double(w_rows);
+    const double n_spread = (narrower->spread_ms > 0 ? narrower->spread_ms : 0.0) / double(n_rows);
+    const double w_spread = (wider_s->spread_ms > 0 ? wider_s->spread_ms : 0.0) / double(w_rows);
+    if (!(w_per_row - n_per_row > n_spread + w_spread)) continue;
+    bool dup = false;
+    for (const auto& existing : *out) {
+      if (existing.scope == scope && existing.candidate_id == cid && existing.pass_pos == pass_pos &&
+          existing.stage_id == stage_label && existing.narrower_rows == n_rows && existing.wider_rows == w_rows) {
+        dup = true;
+        break;
+      }
+    }
+    if (dup) continue;
+    WiderIsSlower w;
+    w.scope = scope;
+    w.candidate_id = cid;
+    w.pass_pos = pass_pos;
+    w.stage_id = stage_label;
+    w.narrower_rows = n_rows;
+    w.wider_rows = w_rows;
+    w.narrower_ms_per_row = n_per_row;
+    w.wider_ms_per_row = w_per_row;
+    w.spread_ms = (wider_s->spread_ms > 0 ? wider_s->spread_ms : 0.0);
+    w.sample_count = std::min(narrower->sample_count, wider_s->sample_count);
+    out->push_back(std::move(w));
   }
 }
 
@@ -726,6 +849,8 @@ struct Scheduler {
         emit_measured_time_diff(measured_time_diffs, *scope, *candidate_id, rep.ctx_lo, "layer:" + std::to_string(rep.layer),
                          formula_sum, sample->ms, sample->sample_count, sample->spread_ms);
       }
+      check_wider_is_slower(wider, *speed, *sample, *scope, *candidate_id, rep.ctx_lo,
+                            "layer:" + std::to_string(rep.layer));
       return true;
     };
     auto price_single = [&](int n, bool* est, bool* proven, std::string* fail) -> bool {
@@ -758,6 +883,7 @@ struct Scheduler {
           emit_measured_time_diff(measured_time_diffs, *scope, *candidate_id, it.ctx_lo, st.stage_id, formula.ms, sample->ms,
                            sample->sample_count, sample->spread_ms);
         }
+        check_wider_is_slower(wider, *speed, *sample, *scope, *candidate_id, it.ctx_lo, st.stage_id);
         dur = sample->ms;
       } else {
         if (!formula.ok) {
@@ -924,8 +1050,7 @@ const MeasuredStageSample* match_whole_layer(const SpeedTable& speed, const Hard
     if (s.kernel.empty()) continue;  // empty block kernel matches NOTHING
     if (s.covered_stages.size() < 2) continue;
     if (s.layer_index != layer) continue;
-    if (!(s.min_context_pos <= chunk.ctx_lo && chunk.ctx_hi <= s.max_context_pos)) continue;
-    if (!(s.min_rows <= chunk.rows && chunk.rows <= s.max_rows)) continue;
+    if (!sample_matches_scope(s, chunk.ctx_lo, chunk.ctx_hi, chunk.rows)) continue;
     if (s.cpu_threads != cpu_threads) continue;  // threads bind the time
     if (!finite_positive(s.ms)) continue;
     // Zero time for physical work is a contradiction, never a match.
@@ -1312,9 +1437,8 @@ PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const Placement& p
         }
       }
       if (used) continue;
-      if (!(s.min_context_pos <= sch.phase_ctx && sch.phase_ctx + sch.total_rows <= s.max_context_pos)) continue;
       const int width = chunks.front().rows;
-      if (!(s.min_rows <= width && width <= s.max_rows)) continue;
+      if (!sample_matches_scope(s, sch.phase_ctx, sch.phase_ctx + sch.total_rows, width)) continue;
       if (s.cpu_threads != cpu_threads) continue;
       if (s.kernel.empty()) continue;
       // Whole-pass cross-check uses the measured spread, never a fixed 25%.
@@ -1577,9 +1701,9 @@ struct DecodePrice {
 // zero gaps, zero overlaps, and positive widths, then prices each pass's OWN
 // layers.
 PhasePrice price_prefill(const PhaseQuote& phase, const HardwareSpecs& hw, const SpeedTable& speed,
-                          const std::string& candidate_id, int prompt_rows, int reused_prefix, int cpu_threads,
-                          std::vector<WiderIsSlower>* wider,
-                          std::vector<MeasuredTimeDiff>* measured_time_diffs) {
+                         const std::string& candidate_id, int prompt_rows, int reused_prefix, bool decode_runs,
+                         int cpu_threads, std::vector<WiderIsSlower>* wider,
+                         std::vector<MeasuredTimeDiff>* measured_time_diffs) {
   PhasePrice out;
   if (!phase.capacity_known) {
     out.reason = "unknown capacity: L2 quoted no fit for this phase";
@@ -1589,7 +1713,8 @@ PhasePrice price_prefill(const PhaseQuote& phase, const HardwareSpecs& hw, const
     out.reason = "over budget: this phase does not fit";
     return out;
   }
-  if (prompt_rows <= 0) {
+  const bool cached_reply = (prompt_rows <= 0 && reused_prefix > 0 && decode_runs);
+  if (prompt_rows <= 0 && !cached_reply) {
     if (!phase.passes.empty()) {
       out.reason = "prefill passes quoted but prompt_rows == 0";
       return out;
@@ -1599,11 +1724,19 @@ PhasePrice price_prefill(const PhaseQuote& phase, const HardwareSpecs& hw, const
     return out;
   }
   if (phase.passes.empty()) {
-    out.reason = "no layer work quoted for this phase";
+    out.reason = cached_reply ? "no replay or tail recomputation quoted for cached prompt"
+                              : "no layer work quoted for this phase";
     return out;
   }
-  // Exact contiguous cover of [reused_prefix, reused_prefix + prompt_rows).
-  int expect = reused_prefix;
+  // Exact contiguous cover of [reused_prefix, reused_prefix + prompt_rows),
+  // or for a fully cached reply (prompt_rows == 0, reused_prefix > 0,
+  // decode_runs), the replay_head or tail recomputation span ending at
+  // reused_prefix (core/exec/generation.cpp:256-287).
+  int expect = cached_reply ? phase.passes.front().context_pos : reused_prefix;
+  if (cached_reply && (expect < 0 || expect >= reused_prefix)) {
+    out.reason = "invalid cached replay/tail span start";
+    return out;
+  }
   size_t n_layers = 0;
   for (size_t k = 0; k < phase.passes.size(); ++k) {
     const PassWorkQuote& pass = phase.passes[k];
@@ -1875,15 +2008,15 @@ std::vector<OffloadCandidate> rank_candidates(const RankInputs& in, std::vector<
     bool has_estimates = (q.bytes_counted_by == interfaces::BytesCountedBy::estimate);
     bool all_proven = (q.bytes_counted_by != interfaces::BytesCountedBy::estimate);
     // Routing and access-pattern proof: every executed LayerWork must carry
-    // measured or formula-counted routing and access patterns, never guesses.
-    // Device and host partitions carry independent counts: either estimated
-    // blocks authorization.
+    // measured or formula-counted routing and all three physical access
+    // partitions, never guesses. Any estimated partition blocks authorization.
     auto check_layer_tags = [&](const std::vector<interfaces::LayerWork>& layers) -> bool {
       for (const auto& lw : layers) {
         if (lw.routing_counted_by == interfaces::BytesCountedBy::estimate ||
             lw.access_pattern_counted_by == interfaces::BytesCountedBy::estimate ||
             lw.device_access_counted_by == interfaces::BytesCountedBy::estimate ||
-            lw.host_access_counted_by == interfaces::BytesCountedBy::estimate) {
+            lw.host_access_counted_by == interfaces::BytesCountedBy::estimate ||
+            lw.cpu_access_counted_by == interfaces::BytesCountedBy::estimate) {
           return false;
         }
       }
@@ -1891,7 +2024,8 @@ std::vector<OffloadCandidate> rank_candidates(const RankInputs& in, std::vector<
     };
     bool routing_ok = true;
     for (const auto& pass : q.prefill.passes) {
-      if (in.workload.prompt_rows > 0 && !check_layer_tags(pass.layers)) routing_ok = false;
+      if ((in.workload.prompt_rows > 0 || !q.prefill.passes.empty()) && !check_layer_tags(pass.layers))
+        routing_ok = false;
     }
     for (const auto& iv : q.decode.decode_intervals) {
       if (decode_runs && !check_layer_tags(iv.layers)) routing_ok = false;
@@ -1910,9 +2044,14 @@ std::vector<OffloadCandidate> rank_candidates(const RankInputs& in, std::vector<
       has_estimates = has_estimates || s.has_estimates;
       all_proven = all_proven && s.proven;
     }
-    const size_t gaps_before_prefill = measured_time_diffs ? measured_time_diffs->size() : 0;
+    std::vector<WiderIsSlower> local_wider;
+    std::vector<MeasuredTimeDiff> local_diffs;
+    std::vector<WiderIsSlower>* wider_sink = wider ? wider : &local_wider;
+    std::vector<MeasuredTimeDiff>* diffs_sink = measured_time_diffs ? measured_time_diffs : &local_diffs;
+    const size_t wider_before = wider_sink->size();
+    const size_t gaps_before_prefill = diffs_sink->size();
     PhasePrice pre = price_prefill(q.prefill, in.hardware, in.speed, q.candidate_id, in.workload.prompt_rows,
-                                   in.workload.reused_prefix, in.cpu_threads, wider, measured_time_diffs);
+                                   in.workload.reused_prefix, decode_runs, in.cpu_threads, wider_sink, diffs_sink);
     if (!pre.ok) {
       refuse(id, pre.reason);
       continue;
@@ -1933,8 +2072,7 @@ std::vector<OffloadCandidate> rank_candidates(const RankInputs& in, std::vector<
     DecodePrice dec;
     if (decode_runs) {
       dec = price_decode(q.decode, in.hardware, in.speed, q.candidate_id, in.workload.remaining_decode_tokens,
-                         in.workload.reused_prefix + in.workload.prompt_rows, in.cpu_threads, wider,
-                         measured_time_diffs);
+                         in.workload.reused_prefix + in.workload.prompt_rows, in.cpu_threads, wider_sink, diffs_sink);
       if (!dec.ok) {
         refuse(id, dec.reason);
         continue;
@@ -1946,13 +2084,15 @@ std::vector<OffloadCandidate> rank_candidates(const RankInputs& in, std::vector<
     }
     const double prefill_ms = pre.ms;
     const double switch_ms = current_to_prefill_ms + prefill_to_decode_ms;
-    // TTFT is the first-token event per core/exec/generation.cpp:247,256,644:
-    // the transition into prefill (current switch, if any) plus the uncached
-    // prompt passes including the tail pass that emits token 1 (and the exact
-    // replay step for a fully cached prompt where prefill_ms == 0). It never
-    // adds the first steady decode round or the prefill->decode switch, which
-    // run after the first token.
-    const double ttft_ms = current_to_prefill_ms + prefill_ms;
+    // TTFT is the first-token event per core/exec/generation.cpp:256-287 and
+    // :648-663: current_to_prefill + prefill (or replay_head / tail
+    // recomputation for cached replies) + any pre-delivery prefill_to_decode
+    // transition (e.g. returning the prefill loan before deliver(r)).
+    // Post-delivery transitions and steady decode rounds stay excluded.
+    const double pre_delivery_prefill_to_decode_ms =
+        (decode_runs && q.prefill_to_decode && q.prefill_to_decode->runs_before_first_token) ? prefill_to_decode_ms
+                                                                                             : 0.0;
+    const double ttft_ms = current_to_prefill_ms + prefill_ms + pre_delivery_prefill_to_decode_ms;
     const double whole = prefill_ms + switch_ms + (decode_runs ? dec.total_ms : 0);
 
     // Execution authorization gates: the decode floor and the two relative
@@ -2013,15 +2153,35 @@ std::vector<OffloadCandidate> rank_candidates(const RankInputs& in, std::vector<
     c.ttft_ms = ttft_ms;
     c.ms_per_token = decode_runs ? dec.avg_ms_per_token : 0;
     c.has_estimates = has_estimates;
-    const bool quote_ok = q.epoch > 0 && !q.quote_id.empty();
+    bool quote_ok = q.epoch > 0 && !q.quote_id.empty() && q.issued_quote.valid() &&
+                    q.issued_quote.epoch() == q.epoch && q.issued_quote.quote_id() == q.quote_id;
+    if (quote_ok && q.issued_quote.is_replacement()) {
+      quote_ok = decode_runs && q.issued_quote.matches_replacement(q.prefill.placement, q.decode, q.prefill_to_decode,
+                                                                    in.workload.remaining_decode_tokens);
+    }
     c.all_stage_times_measured = all_proven && !has_estimates;
     c.authorized_for_execution = quote_ok && routing_ok && all_proven && !has_estimates;
-    // Any formula gap priced for this candidate marks it for diagnosis.
-    // Marking never alters the order.
-    if (measured_time_diffs) {
-      for (size_t i = gaps_before_prefill; i < measured_time_diffs->size(); ++i) {
-        const auto& a = (*measured_time_diffs)[i];
-        if (a.candidate_id == q.candidate_id) {
+    // Stamp the exact originating input key onto the ranked result so no table
+    // builder or wrapper can relabel it.
+    c.cpu_threads = in.cpu_threads;
+    c.speed_table_version = in.speed.version;
+    c.hardware = in.hardware;
+    c.gates = in.gates;
+    c.workload = in.workload;
+    c.current_placement = in.current_placement;
+    c.has_current = in.has_current;
+    // Any wider-is-slower or outside-spread formula gap priced for this
+    // candidate marks it for diagnosis. Marking never alters the order.
+    for (size_t i = wider_before; i < wider_sink->size(); ++i) {
+      if ((*wider_sink)[i].candidate_id == q.candidate_id) {
+        c.timing_looks_wrong = true;
+        break;
+      }
+    }
+    if (!c.timing_looks_wrong) {
+      for (size_t i = gaps_before_prefill; i < diffs_sink->size(); ++i) {
+        const auto& a = (*diffs_sink)[i];
+        if (a.candidate_id == q.candidate_id && a.has_verdict) {
           c.timing_looks_wrong = true;
           break;
         }
@@ -2323,6 +2483,19 @@ BestCandidateTable build_best_candidate_table_runs(const std::vector<RankedRun>&
         t.valid = false;
         return t;
       }
+      // Verify the ranked candidate's own originating key matches both the run
+      // and the builder inputs (prevents relabeling via RankedRun).
+      if (c.cpu_threads <= 0 || c.cpu_threads != run.cpu_threads || c.speed_table_version != run.speed_table_version ||
+          !(c.hardware == run.hardware) || !(c.gates == run.gates) || c.has_current != run.has_current ||
+          (c.has_current && !(c.current_placement == run.current_placement)) ||
+          !(c.workload.prompt_rows == run.prompt_rows &&
+            c.workload.reused_prefix == run.workload.reused_prefix &&
+            c.workload.remaining_decode_tokens == run.workload.remaining_decode_tokens &&
+            c.workload.decode_rows == run.workload.decode_rows &&
+            c.workload.tokens_per_round == run.workload.tokens_per_round)) {
+        t.valid = false;
+        return t;
+      }
       if (first) {
         epoch = c.quote_epoch;
         first = false;
@@ -2394,19 +2567,24 @@ BestCandidateTable build_best_candidate_table_runs(const std::vector<RankedRun>&
 
 BestCandidateTable build_best_candidate_table(const std::vector<OffloadCandidate>& ranked, const RankInputs& in,
                                               int bucket_rows) {
-  // A single run builds an exact table ONLY for its own evaluated prompt
-  // length: zero line-fitting, zero extrapolation, and zero authorization
-  // carry-over to any other prompt_rows. The run carries its originating key.
+  // Read the originating key directly from the ranked results (never relabel
+  // from `in`): build_best_candidate_table_runs then verifies both the
+  // candidates' originating keys and `in` and refuses any mismatch.
+  if (ranked.empty()) {
+    BestCandidateTable t;
+    t.valid = false;
+    return t;
+  }
   RankedRun run;
-  run.prompt_rows = in.workload.prompt_rows;
+  run.prompt_rows = ranked.front().workload.prompt_rows;
   run.ranked = ranked;
-  run.cpu_threads = in.cpu_threads;
-  run.speed_table_version = in.speed.version;
-  run.hardware = in.hardware;
-  run.gates = in.gates;
-  run.workload = in.workload;
-  run.current_placement = in.current_placement;
-  run.has_current = in.has_current;
+  run.cpu_threads = ranked.front().cpu_threads;
+  run.speed_table_version = ranked.front().speed_table_version;
+  run.hardware = ranked.front().hardware;
+  run.gates = ranked.front().gates;
+  run.workload = ranked.front().workload;
+  run.current_placement = ranked.front().current_placement;
+  run.has_current = ranked.front().has_current;
   return build_best_candidate_table_runs({run}, in, bucket_rows);
 }
 

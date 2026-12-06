@@ -7,16 +7,6 @@
 namespace flyx::plan {
 namespace {
 
-SpeedTableValue physics(double value, const char* scope) {
-  SpeedTableValue t;
-  t.value = value;
-  t.counted_by = TimeCountedBy::physics_estimate;
-  t.sample_count = 0;
-  t.scope = scope ? scope : "";
-  t.interpolated = false;
-  return t;
-}
-
 SpeedTableValue unknown() { return SpeedTableValue{}; }
 
 bool finite_positive(double v) { return std::isfinite(v) && v > 0; }

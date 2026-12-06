@@ -75,11 +75,16 @@ struct PlacementChangeQuote {
   bool needs_rebuild = false;
   bool needs_graph_capture = false;
   bool capacity_known = false;  // false: unknown, the edge is refused
+  // Whether this transition executes before the first token is delivered
+  // (e.g., end_prefill_loan at core/exec/generation.cpp:648-663). False for
+  // post-delivery transitions so TTFT prices only pre-delivery work.
+  bool runs_before_first_token = false;
   // Separate execution proof for the edge: an explicit measured elapsed time
   // (which a proven conservative bound may certify, never an unmeasured
   // formula), or an explicit zero move with zero drain/rebuild/capture.
   // A formula fed with measured rates is still an estimate, never proof.
   std::optional<double> measured_elapsed_ms;
+  bool operator==(const PlacementChangeQuote&) const = default;
 };
 
 // One prefill pass's own scoped quote: its rows, context, and layers. Every
@@ -120,12 +125,72 @@ struct PhaseQuote {
   std::vector<DecodeIntervalQuote> decode_intervals;  // decode: exact cover of the decode span
 };
 
+// L2-issued quote reference: ONLY a QuoteIssuer (MemoryTable in PR 2, or
+// a test issuer in PR 1) can construct a valid issued reference. Callers
+// outside L2 cannot forge an arbitrary (epoch, quote_id) or construct an
+// authorized replacement quote.
+class QuoteIssuer;
+
+class IssuedQuote {
+ public:
+  // Unissued reference (epoch 0, empty quote_id): never authorizes.
+  IssuedQuote() = default;
+
+  uint64_t epoch() const { return epoch_; }
+  const std::string& quote_id() const { return quote_id_; }
+  bool valid() const { return issued_ && epoch_ > 0 && !quote_id_.empty(); }
+  bool is_replacement() const { return is_replacement_; }
+  int bound_remaining_decode_tokens() const { return bound_remaining_decode_tokens_; }
+
+  bool matches_replacement(const Placement& prefill_placement, const PhaseQuote& new_decode,
+                           const std::optional<PlacementChangeQuote>& new_edge,
+                           int remaining_decode_tokens) const;
+  bool operator==(const IssuedQuote&) const = default;
+
+ private:
+  friend class QuoteIssuer;
+  IssuedQuote(uint64_t epoch, std::string quote_id, bool is_replacement, std::string bound_prefill_id,
+              std::string bound_decode_id, bool has_bound_edge, std::optional<PlacementChangeQuote> bound_edge,
+              int bound_remaining_decode_tokens)
+      : issued_(true),
+        is_replacement_(is_replacement),
+        epoch_(epoch),
+        quote_id_(std::move(quote_id)),
+        bound_prefill_id_(std::move(bound_prefill_id)),
+        bound_decode_id_(std::move(bound_decode_id)),
+        has_bound_edge_(has_bound_edge),
+        bound_edge_(std::move(bound_edge)),
+        bound_remaining_decode_tokens_(bound_remaining_decode_tokens) {}
+
+  bool issued_ = false;
+  bool is_replacement_ = false;
+  uint64_t epoch_ = 0;
+  std::string quote_id_;
+  std::string bound_prefill_id_;
+  std::string bound_decode_id_;
+  bool has_bound_edge_ = false;
+  std::optional<PlacementChangeQuote> bound_edge_;
+  int bound_remaining_decode_tokens_ = 0;
+};
+
+// L2 quote-issuing interface: MemoryTable (PR 2) and PR 1 test issuers
+// derive from QuoteIssuer to mint IssuedQuote references.
+class QuoteIssuer {
+ protected:
+  static IssuedQuote issue_quote(uint64_t epoch, std::string quote_id);
+  static IssuedQuote issue_replacement_quote(uint64_t epoch, std::string quote_id,
+                                             const Placement& prefill_placement, const PhaseQuote& new_decode,
+                                             const std::optional<PlacementChangeQuote>& new_edge,
+                                             int remaining_decode_tokens);
+};
+
 // ONE candidate's minimal pricing input (PR 1): ONE immutable (epoch,
 // quote_id) binding every edge that will actually execute. Zero rate fields
 // live here: all rates live solely in SpeedTable.
 struct CandidateQuote {
   uint64_t epoch = 0;
   std::string quote_id;
+  IssuedQuote issued_quote;
   std::string candidate_id;
   interfaces::BytesCountedBy bytes_counted_by = interfaces::BytesCountedBy::backend_formula;
   // Present whenever current_placement != prefill.placement.
@@ -138,13 +203,14 @@ struct CandidateQuote {
 
 // After prefill, changed resources or source placement re-price the remaining
 // decode, the switch peak, and the return reservation under a NEW
-// (epoch, quote_id). The OLD quote is never mutated in place; the caller
-// re-checks the gates on the new quote before executing it. An invalid
-// reissue (stale or empty new epoch/quote_id, or a reused quote_id) returns
-// nullopt and leaves the old quote untouched.
+// L2-issued IssuedQuote bound to the new edge and remaining decode work. The
+// OLD quote is never mutated in place; the caller re-checks the gates on the
+// new quote before executing it. An invalid, unissued, stale, reused, or
+// mismatched reissue returns nullopt and leaves the old quote untouched.
 std::optional<CandidateQuote> quote_decode_again_after_prefill(const CandidateQuote& old, PhaseQuote new_decode,
-                                                           std::optional<PlacementChangeQuote> new_edge, uint64_t new_epoch,
-                                                           std::string new_quote_id);
+                                                           std::optional<PlacementChangeQuote> new_edge,
+                                                           int remaining_decode_tokens,
+                                                           IssuedQuote replacement_quote);
 
 // The workload a ranking prices: prompt rows from the reused prefix, plus the
 // remaining decode tokens. remaining_decode_tokens is the shortest justified
@@ -193,6 +259,15 @@ struct OffloadCandidate {
   bool authorized_for_execution = false;  // proven by measurement or a provable conservative bound
   bool timing_looks_wrong = false;    // a formula-vs-measurement gap (diagnosis only)
   bool all_stage_times_measured = false;  // every stage priced by measurement or proven bound
+  // Exact originating input key stamped at ranking time (verified by every
+  // BestCandidateTable builder; never relabeled).
+  int cpu_threads = 0;
+  uint64_t speed_table_version = 0;
+  HardwareSpecs hardware;
+  SpeedLimits gates;
+  RequestWork workload;
+  Placement current_placement;
+  bool has_current = false;
   bool operator==(const OffloadCandidate&) const = default;
 };
 std::string offload_candidate_name(const OffloadCandidate& p);
@@ -212,10 +287,13 @@ struct WiderIsSlower {
   std::string scope;
   std::string candidate_id;  // the placement or candidate compared
   std::optional<int> pass_pos;
+  std::string stage_id;
   int narrower_rows = 0;
   int wider_rows = 0;
   double narrower_ms_per_row = 0;
   double wider_ms_per_row = 0;
+  double spread_ms = 0;
+  int sample_count = 0;
   bool operator==(const WiderIsSlower&) const = default;
 };
 

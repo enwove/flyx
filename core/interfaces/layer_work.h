@@ -12,6 +12,7 @@
 
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "flyx/backend_abi.h"
@@ -134,11 +135,14 @@ struct LayerPlacementInput {
   std::optional<double> weight_upload_bytes;
   std::optional<double> host_staging_bytes;
   std::optional<double> disk_read_bytes;
-  // Explicitly measured QSA traffic, where L2 measured it: the distinct KV
-  // positions one Q-tile reads (device side), and the CPU-host KV positions
-  // this pass reads. Absent: the access pattern is estimated from the
-  // union-of-groups model and tagged estimate.
+  // Explicitly measured KV access positions, where L2/backend measured each
+  // physical partition independently:
+  //   1. measured_tile_positions: distinct KV positions the GPU reads from VRAM;
+  //   2. measured_gpu_host_positions: distinct KV positions the GPU reads from host RAM over PCIe;
+  //   3. measured_cpu_positions: KV positions the CPU reads and computes on.
+  // Absent: that partition stays on its model/estimate and keeps its non-measurement tag.
   std::optional<double> measured_tile_positions;
+  std::optional<double> measured_gpu_host_positions;
   std::optional<double> measured_cpu_positions;
 };
 
@@ -161,6 +165,9 @@ struct LayerWorkInput {
   LayerPlacementInput placement;
   ExecutionShape shape;
   const ExpertRowCounts* expert_rows = nullptr;
+  // Optional (stage_id, kernel) variants supplied by the model or backend.
+  // Unlisted stages keep kernel empty and never match measured_stage_ms.
+  std::vector<std::pair<std::string, std::string>> stage_kernels;
 };
 
 // One stage in LayerWork::stages: a unit of work on one hardware timeline.
@@ -211,24 +218,30 @@ struct LayerWork {
   double cpu_attention_pairs = 0;
   // Newly produced KV write-back, counted ONCE.
   double kv_writeback_bytes = 0;
+  // Three independent physical KV read partitions (bytes):
+  //   1. gpu_vram_kv_bytes: KV the GPU reads from VRAM;
+  //   2. gpu_host_kv_bytes: KV the GPU reads from host RAM over PCIe;
+  //   3. cpu_kv_read_bytes: KV the CPU reads and computes on.
+  double gpu_vram_kv_bytes = 0;
+  double gpu_host_kv_bytes = 0;
+  double cpu_kv_read_bytes = 0;
   // Per-expert rows carried for inspection and tests.
   std::vector<double> rows_per_expert;
   // Validity: model inputs that are incomplete or out of range refuse cleanly
   // here (valid = false with an explicit error) so L3 never prices them.
   bool valid = true;
   std::string error;
-  // How the routing counts (expert_rows) and the KV access pattern were
-  // established: a uniform prior or a modeled access pattern tags estimate
-  // and never authorizes execution; router-measured counts tag measurement.
-  // The access pattern is partitioned: device (VRAM reads) and host (host-RAM
-  // reads) carry independent counts. A device-only observation never tags the
-  // whole pattern measured: the combined access_pattern_counted_by is
-  // measurement only where BOTH partitions are measured, estimate where
-  // either is estimate, else backend_formula.
+  // How the routing counts (expert_rows) and each physical KV access partition
+  // were established: a uniform prior or a modeled access pattern tags
+  // estimate and never authorizes execution; a partition tags measurement
+  // ONLY when that partition itself was observed. Modeled pair splits (and
+  // any whole-pattern summary containing an estimated partition) stay
+  // estimates.
   BytesCountedBy routing_counted_by = BytesCountedBy::backend_formula;
   BytesCountedBy access_pattern_counted_by = BytesCountedBy::backend_formula;
   BytesCountedBy device_access_counted_by = BytesCountedBy::backend_formula;
   BytesCountedBy host_access_counted_by = BytesCountedBy::backend_formula;
+  BytesCountedBy cpu_access_counted_by = BytesCountedBy::backend_formula;
   // The execution shape this work prices: rows and first context position.
   int rows = 0;
   int context_pos = 0;
