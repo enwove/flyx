@@ -978,11 +978,12 @@ end-to-end ranking only, every transfer priced serial.
 
 ---
 
-## 15. Owner-approved planner interface contract (`msg_6463e59464f0`, 2026-12-05)
+## 15. Owner-approved planner interface contract (2026-12-05)
 
-Shared interface contract for `pr3-measure`, Step 4 (Item 344), and PR 4
-(Item 334). Where current code or a plan disagrees, the plan states how it
-moves to this contract.
+Shared interface contract for `pr3-measure`, Step 4, and PR 4. Where
+current code or a plan disagrees, the plan states how it moves to this
+contract. Authoritative detail (types, functions, algorithms, seams):
+[offload-plan.md](offload-plan.md).
 
 ### 15.1 One line
 
