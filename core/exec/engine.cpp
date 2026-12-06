@@ -8400,14 +8400,16 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
   };
   using LoadEstimates = std::map<std::tuple<int, int, std::vector<int32_t>>, std::optional<LoadSizing>>;
   auto estimate_at = [&](const plan::QuoteRequest& q, uint64_t free_vram, uint64_t total_vram,
-                         LoadEstimates& estimates, std::optional<uint64_t> host_room = std::nullopt)
+                         LoadEstimates& estimates)
       -> const std::optional<LoadSizing>& {
     const auto counts = layer_experts(q.gpu_experts_per_layer, q.layer_residency);
     auto [it, inserted] = estimates.try_emplace({q.gpu_layers, q.gpu_experts_per_layer, counts});
     if (inserted) {
       std::string opts_buf;
+      // The planner selects the cold expert path and resolves automatic PLE placement below.
+      // Host RAM is checked as an admission ceiling, so these estimates need no OS host-room input.
       auto oo = build_open_opts(q.gpu_layers, q.gpu_experts_per_layer, q.layout.max_ctx, q.cold_path, q.order,
-                                &opts_buf, host_room);
+                                &opts_buf, uint64_t{0});
       if (ple && oo.ple_placement == FLYX_PLE_AUTO) oo.ple_placement = FLYX_PLE_HOST;
       LoadSizing sizing;
       if (exact_load) {
@@ -8426,10 +8428,10 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
   // Adjacent prefixes isolate one layer's streamed payload. CUDA reports its
   // weight images separately from the shared ring and bills both in host RAM.
   auto dense_host_cells = [&](plan::QuoteRequest q, int n_layers, uint64_t free_vram, uint64_t total_vram,
-                              LoadEstimates& estimates, std::optional<uint64_t> host_room = std::nullopt)
+                              LoadEstimates& estimates)
       -> std::optional<std::vector<plan::MemoryEntry>> {
     std::vector<plan::MemoryEntry> cells;
-    const auto* current = &estimate_at(q, free_vram, total_vram, estimates, host_room);
+    const auto* current = &estimate_at(q, free_vram, total_vram, estimates);
     if (!*current) return std::nullopt;
     const auto storage = (**current).dense;
     auto dense_bytes = [](const flyx_dense_stream_estimate& d) {
@@ -8437,7 +8439,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     };
     for (int layer = q.gpu_layers; layer < n_layers; ++layer) {
       ++q.gpu_layers;
-      const auto& next = estimate_at(q, free_vram, total_vram, estimates, host_room);
+      const auto& next = estimate_at(q, free_vram, total_vram, estimates);
       if (!next) return std::nullopt;
       const auto& now = **current;
       uint64_t pinned = 0, pageable = 0;
@@ -8488,17 +8490,16 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
   };
 
   auto observe_sizing = [&](const plan::QuoteRequest& q, const std::vector<plan::MemoryEntry>& entries, int n_layers,
-                            uint64_t free_vram, uint64_t total_vram, bool have_room, LoadEstimates& estimates,
-                            std::optional<uint64_t> host_room = std::nullopt) {
+                            uint64_t free_vram, uint64_t total_vram, bool have_room, LoadEstimates& estimates) {
     plan::MemoryTable::ObservedCandidateSizing obs_c;
     obs_c.request = q;
     // Pre-open device sizing comes from estimate_load, including its workspace and session formulas.
     flyx_load_estimate est{};
     bool have_est = false;
     if (api_->estimate_load && have_room) {
-      if (const auto& quote = estimate_at(q, free_vram, total_vram, estimates, host_room)) {
+      if (const auto& quote = estimate_at(q, free_vram, total_vram, estimates)) {
         est = quote->bill;
-        obs_c.dense_host_cells = dense_host_cells(q, n_layers, free_vram, total_vram, estimates, host_room);
+        obs_c.dense_host_cells = dense_host_cells(q, n_layers, free_vram, total_vram, estimates);
         if (!obs_c.dense_host_cells) return obs_c;
         have_est = true;
         plan::MemoryTable::MainModelMemory m;
@@ -8933,11 +8934,10 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     // Backend reads live in core/exec (never inside core/plan): snapshot and per-layer readiness facts.
     target_req->live_snapshot = query_live_available;
     target_req->observe_sizing = [&, candidate_request](const plan::QuoteRequest& q,
-                                                        const plan::MemoryTable::AvailableMemory& room) {
+                                                        const plan::MemoryTable::SizingInputs& inputs) {
       LoadEstimates fresh;
-      const uint64_t ple_host_room = std::min(room.total_host_budget.value_or(0), room.pageable_host_budget.value_or(0));
-      return observe_sizing(candidate_request(q), table->entries(), n_layers, room.device_free_before_reserve.value_or(0),
-                            room.device_total.value_or(0), room.device_total.has_value(), fresh, ple_host_room);
+      return observe_sizing(candidate_request(q), table->entries(), n_layers, inputs.device_free.value_or(0),
+                            inputs.device_total.value_or(0), inputs.device_total.has_value(), fresh);
     };
     target_req->check_layer = [this, layer_count = n_layers](int layer, std::string* reason) -> bool {
       if (!bm_) {

@@ -291,6 +291,7 @@ void ExpertAddressSpace::describe_layer(flyx_bmodel* model, int gate, int down, 
                                         const std::array<const flyx_tensor_view*, 4>& views, int up,
                                         const flyx_tensor_view* up_view, const uint16_t* expert_prior) {
   verbose_ = model->verbose != 0;
+  exact_layer_counts_ = !model->opt.layer_gpu_experts.empty();
   if (up >= 0 && !ups_.emplace(gate, up).second && ups_.at(gate) != up)
     throw std::logic_error("a mapped layer's gate with two separately stored ups");
   auto [it, added] = histograms_.try_emplace({gate, down}, n);
@@ -696,12 +697,8 @@ void ExpertAddressSpace::observe(bool between_requests) {
 }
 
 void ExpertAddressSpace::rank_experts(bool upload) {
-  struct Candidate {
-    Histogram* layer;
-    size_t bytes;
-    double density;
-  };
-  std::vector<Candidate> candidates;
+  std::vector<ExpertProfileLayer> layers;
+  layers.reserve(histograms_.size());
   std::map<int, int> uses;
   size_t budget = 0;
   for (const auto& plane : planes_) budget += std::count(plane.hot.begin(), plane.hot.end(), uint8_t(1)) * granule_;
@@ -709,27 +706,20 @@ void ExpertAddressSpace::rank_experts(bool upload) {
     ++uses[pair.first];
     ++uses[pair.second];
     if (const auto up = ups_.find(pair.first); up != ups_.end()) ++uses[up->second];
-    h.desired = 0;
     size_t bytes = 0;
     for (const auto& plane : planes_)
       if (!plane.hot.empty() && holds(pair, plane.weight)) bytes += plane.stride;
-    if (bytes)
-      for (const auto score : h.order.scores) candidates.push_back({&h, bytes, double(score) / bytes});
+    layers.push_back({h.order.scores, bytes, size_t(h.planned)});
   }
-  std::stable_sort(candidates.begin(), candidates.end(),
-                   [](const auto& a, const auto& b) { return a.density > b.density; });
-  for (const auto& c : candidates)
-    if (c.bytes <= budget) {
-      ++c.layer->desired;
-      budget -= c.bytes;
-    }
+  const auto resident = rank_profile_residency(layers, budget, exact_layer_counts_);
 
   // Group a layer's hot experts before moving pages. Neighbours then share device pages even
   // when an expert or its scale plane is smaller than the driver's mapping granularity.
+  size_t layer = 0;
   for (auto& [pair, h] : histograms_) {
+    const int desired = int(resident[layer++]);
     const auto up = ups_.find(pair.first);
     if (uses[pair.first] != 1 || uses[pair.second] != 1 || (up != ups_.end() && uses[up->second] != 1)) continue;
-    const int desired = int(h.desired);
     auto exchange = [&](int a, int b) {
       if (!upload) return;
       // Every plane of the layer, its separately stored up and its experts' rows included: the slots the routes map to
@@ -747,7 +737,7 @@ void ExpertAddressSpace::rank_experts(bool upload) {
       }
     };
     size_t changed = h.order.update(desired, h.order.scores.data(), exchange, true);
-    if (desired > 0) {
+    if (!exact_layer_counts_ && desired > 0) {
       // A multi-expert payload page straddling slot `desired - 1` shares its page score with the slots right after
       // `desired`.  Pack the next highest-scoring experts into that boundary page so promote(Load) never evicts a
       // payload page backing slot `desired - 1` in favor of a later unsorted host page.
@@ -1799,6 +1789,8 @@ void ExpertAddressSpace::prepare_load() {
   if (!read_profile()) return;
   // Plan the same swaps as promote(Load), while they are still just changes to slot and backing tables.
   rank_experts(false);
+  // Exact placement preallocates each layer's backing. The profile only changes its expert IDs.
+  if (exact_layer_counts_) return;
   auto [device, host] = rank_pages(false);
   size_t exchanged = 0;
   while (exchanged < std::min(device.size(), host.size()) &&
@@ -1823,6 +1815,10 @@ std::span<const int> ExpertAddressSpace::load_order(int weight) const {
 void ExpertAddressSpace::load_profile() {
   if (preordered_load_ || !read_profile()) return;
   CK(cudaDeviceSynchronize());
+  if (exact_layer_counts_) {
+    rank_experts(true);
+    return;
+  }
   try {
     promote(Placement::Load);
   } catch (const PageMoveRefused& e) {

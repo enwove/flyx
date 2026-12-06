@@ -75,7 +75,7 @@ struct ApplyBackend {
   std::function<bool()> verify_new;
   std::function<std::optional<Snapshot>()> snapshot;
   std::function<bool()> barrier_held;
-  std::function<MemoryTable::ObservedCandidateSizing(const QuoteRequest&, const MemoryTable::AvailableMemory&)>
+  std::function<MemoryTable::ObservedCandidateSizing(const QuoteRequest&, const MemoryTable::SizingInputs&)>
       observe_sizing;
   // Authoritative L2 MemoryTable for pure admission of the issued bill.
   const MemoryTable* memory_table = nullptr;

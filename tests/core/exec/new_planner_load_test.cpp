@@ -1488,6 +1488,23 @@ void real_engine_load_cpu_ref_end_to_end() {
       }
     }
   }
+
+  {
+    ScopedEnv on_guard(env::kUseNewPlanner, "1");
+    uint64_t host_reads = 0;
+    os::ScopedHostMemoryForTest jitter([&] {
+      os::HostMemory host{};
+      host.total = host.host_total = 32ull << 30;
+      host.available = host.host_available = (16ull << 30) - 4096 * ++host_reads;
+      return host;
+    });
+    Engine e;
+    e.set_speed_table_for_test(speed, stage_kernels);
+    std::string err;
+    const bool loaded = e.load(model_path, eo, &err);
+    check(loaded && host_reads >= 3,
+          "B6: CPU Engine::load succeeds with 4 KiB less host RAM on every read (" + err + ")");
+  }
 }
 
 // Delegated cpu_ref backend harness for production Engine::load probes
@@ -3787,10 +3804,6 @@ void default_off_parity() {
 int main() {
   // These delegated loads need deterministic snapshots for exact headroom
   // admission. Individual probes can nest their own host pressure.
-  os::HostMemory host{};
-  host.total = host.host_total = 32ull << 30;
-  host.available = host.host_available = 16ull << 30;
-  os::ScopedHostMemoryForTest stable_host([host] { return host; });
   t1_context_for_vram_single_refusal();
   t2_joint_fit_per_candidate_bills();
   t3_t4_cost_rank_no_rollback();

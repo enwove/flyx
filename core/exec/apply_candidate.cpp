@@ -183,10 +183,10 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
     return room;
   };
   std::optional<QuoteRequest> sizing_request;
-  std::optional<MemoryTable::ObservedSizingAtHeadroom> sizing;
+  std::optional<MemoryTable::BoundSizing> sizing;
   const auto size_at = [&](const ApplyBackend::Snapshot& snap) {
-    const auto room = available(snap);
-    sizing = MemoryTable::ObservedSizingAtHeadroom{room, backend.observe_sizing(*sizing_request, room)};
+    const auto inputs = available(snap).sizing_inputs();
+    sizing = MemoryTable::BoundSizing{inputs, backend.observe_sizing(*sizing_request, inputs)};
   };
   if (perform_move && backend.observe_sizing) {
     sizing_request = backend.memory_table->issued_request_for(req.reservation.quote_id);
@@ -317,19 +317,6 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
             return false;
           }
         }
-          if (sizing && available(*confirm) != sizing->headroom) {
-            size_at(*confirm);
-            const auto after_sizing = backend.snapshot();
-            if (!backend.barrier_held() || after_sizing != confirm) {
-              if (refuse_reason) *refuse_reason = "live headroom changed during final sizing: nothing moved";
-              return false;
-            }
-            if (!admit(*after_sizing)) {
-              if (refuse_reason) *refuse_reason = apply_err;
-              return false;
-            }
-          }
-          std::optional<MemoryNeeded::CandidateQuote::MemoryToReserve> confirm_need;
 
         if (!is_settle && req.another_request_open && !req.move_requested && req.reservation.return_bytes == 0) {
           if (refuse_reason) *refuse_reason = "no return space fenced: admission never spends return space";
@@ -370,7 +357,7 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
           auto sat_add = [](uint64_t a, uint64_t b) -> uint64_t {
             return a > UINT64_MAX - b ? UINT64_MAX : a + b;
           };
-          const std::optional<ApplyBackend::Snapshot> confirm = backend.snapshot();
+          std::optional<ApplyBackend::Snapshot> confirm = backend.snapshot();
           if (!backend.barrier_held()) {
             if (refuse_reason) {
               *refuse_reason = is_settle ? "sole-request barrier lost before settle move: nothing settled"
@@ -385,15 +372,25 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
             }
             return false;
           }
-          const bool same_bill = confirm->quote_version == before->quote_version && confirm->quote_id == before->quote_id &&
-                                 confirm->candidate == before->candidate &&
-                                 confirm->resource_version == before->resource_version;
-          if (!same_bill) {
+          const auto same_source = [&](const ApplyBackend::Snapshot& snap) {
+            return snap.quote_version == before->quote_version && snap.quote_id == before->quote_id &&
+                   snap.candidate == before->candidate && snap.resource_version == before->resource_version;
+          };
+          if (!same_source(*confirm)) {
             if (refuse_reason) {
               *refuse_reason = is_settle ? "live headroom changed before settle: nothing settled"
                                          : "live headroom changed before move: nothing moved";
             }
             return false;
+          }
+          if (sizing && available(*confirm).sizing_inputs() != sizing->inputs) {
+            size_at(*confirm);
+            confirm = backend.snapshot();
+            if (!backend.barrier_held() || !confirm || !same_source(*confirm) ||
+                available(*confirm).sizing_inputs() != sizing->inputs) {
+              if (refuse_reason) *refuse_reason = "live headroom changed during final sizing: nothing moved";
+              return false;
+            }
           }
           if (!confirm->device_free.has_value() || !confirm->host_pageable_free.has_value() ||
               (before->host_pinned_free.has_value() && !confirm->host_pinned_free.has_value()) ||
@@ -402,6 +399,10 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
               *refuse_reason = is_settle ? "confirmed pre-settle budgets became unknown: nothing settled"
                                          : "confirmed pre-move budgets became unknown: nothing moved";
             }
+            return false;
+          }
+          if (sizing && !admit(*confirm)) {
+            if (refuse_reason) *refuse_reason = apply_err;
             return false;
           }
           std::optional<MemoryNeeded::CandidateQuote::MemoryToReserve> confirm_need;

@@ -189,14 +189,11 @@ std::string MemoryNeeded::CandidateQuote::make_quote_id() const {
   }
   out += "|PRIOR" + (prior_candidate_id.has_value() ? ("v:" + borrow_target_to_id_text(*prior_candidate_id))
                                                  : std::string("none"));
-<<<<<<< HEAD
   if (prior_candidate_id.has_value() && !prior_layout_matches) out += "|PLM0";
-=======
   if (gpu_experts_per_layer > 0 && !layer_residency.empty()) {
     out += "|EX";
     for (const auto& layer : layer_residency) out += std::to_string(layer.resident_experts) + ",";
   }
->>>>>>> 273d06516 (Bind new-planner loads to exact payload, room, and expert splits)
   out += "|ID" + candidate_id;
   return out;
 }
@@ -1007,7 +1004,7 @@ bool MemoryTable::check_plan(
     std::optional<uint64_t> live_pageable_free,
     std::optional<int> override_sessions,
     const std::optional<AvailableMemory>* snap_after_in,
-    const ObservedCandidateSizing* revalidated_sizing) const {
+    const BoundSizing* revalidated_sizing) const {
   // Validate ONLY: no move callback exists on this entry, so by construction
   // nothing here can move. The eventual move re-validates fully inside
   // apply_plan (state may have changed since this pre-check).
@@ -1034,7 +1031,7 @@ std::optional<MemoryNeeded::CandidateQuote> MemoryTable::admit_plan(
     std::optional<int> override_sessions,
     bool /*perform_move*/,
     const std::optional<AvailableMemory>* snap_after_in,
-    const ObservedSizingAtHeadroom* revalidated_sizing) const {
+    const BoundSizing* revalidated_sizing) const {
   if (refuse_reason) refuse_reason->clear();
   if (shadow_only_) {
     if (refuse_reason) *refuse_reason = "frozen shadow quote cannot authorize apply or settle: live authority ledger required";
@@ -1058,7 +1055,7 @@ bool MemoryTable::apply_plan(
     std::optional<uint64_t> live_pageable_free,
     std::optional<int> override_sessions,
     const std::optional<AvailableMemory>* snap_after_in,
-    const ObservedCandidateSizing* revalidated_sizing) const {
+    const BoundSizing* revalidated_sizing) const {
   if (refuse_reason) refuse_reason->clear();
   auto refuse = [&](const std::string& reason) {
     if (refuse_reason) *refuse_reason = reason;
@@ -1086,7 +1083,7 @@ std::optional<MemoryNeeded::CandidateQuote> MemoryTable::validated_plan_for_appl
     std::optional<uint64_t> return_fence_override, std::optional<uint64_t> live_device_free,
     std::optional<uint64_t> live_pinned_free, std::optional<uint64_t> live_pageable_free,
     std::optional<int> override_sessions, std::string* refuse_reason,
-    const ObservedCandidateSizing* revalidated_sizing) const {
+    const BoundSizing* revalidated_sizing) const {
   auto refuse_quote = [&](const std::string& reason) -> std::optional<MemoryNeeded::CandidateQuote> {
     if (refuse_reason) *refuse_reason = reason;
     return std::nullopt;
@@ -1094,14 +1091,12 @@ std::optional<MemoryNeeded::CandidateQuote> MemoryTable::validated_plan_for_appl
   if (!barrier_held || !barrier_held()) return refuse_quote("sole-request barrier lost during apply: nothing moved");
 
   const auto& final_headroom = snap_after_in ? *snap_after_in : snap_before;
-  if (revalidated_sizing) {
-    const auto& sized = revalidated_sizing->headroom;
-    if (!snap_before || !final_headroom || *snap_before != sized || *final_headroom != sized ||
-        (live_device_free && (!sized.free_vram_known || *live_device_free != sized.free_vram)) ||
-        (live_pinned_free && live_pinned_free != sized.pinned_host_budget) ||
-        (live_pageable_free && live_pageable_free != sized.pageable_host_budget))
-      return refuse("fresh sizing headroom differs from admission headroom");
-  }
+  if (revalidated_sizing &&
+      (!snap_before || !final_headroom || snap_before->sizing_inputs() != revalidated_sizing->inputs ||
+       final_headroom->sizing_inputs() != revalidated_sizing->inputs))
+    return refuse_quote("fresh sizing inputs differ from admission inputs");
+  if (revalidated_sizing && snap_before->resource_version != final_headroom->resource_version)
+    return refuse_quote("live resource state changed mid-revalidation: nothing moved");
 
   AvailableMemory snap_after;
   const auto resolved = read_issued_quote_checked(quote_version, quote_id, snap_before, snap_after_in, &snap_after,

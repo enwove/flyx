@@ -19,6 +19,41 @@
 
 namespace flyx::cuda {
 
+struct ExpertProfileLayer {
+  std::span<const uint64_t> scores;
+  size_t bytes_per_expert;
+  size_t resident;
+};
+
+inline std::vector<size_t> rank_profile_residency(std::span<const ExpertProfileLayer> layers, size_t budget,
+                                                  bool exact_layer_counts) {
+  std::vector<size_t> resident(layers.size());
+  if (exact_layer_counts) {
+    std::transform(layers.begin(), layers.end(), resident.begin(), [](const auto& layer) { return layer.resident; });
+    return resident;
+  }
+
+  struct Candidate {
+    size_t layer;
+    size_t bytes;
+    double density;
+  };
+  std::vector<Candidate> candidates;
+  for (size_t i = 0; i < layers.size(); ++i) {
+    const auto& layer = layers[i];
+    if (layer.bytes_per_expert)
+      for (const auto score : layer.scores)
+        candidates.push_back({i, layer.bytes_per_expert, double(score) / layer.bytes_per_expert});
+  }
+  std::stable_sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) { return a.density > b.density; });
+  for (const auto& candidate : candidates) {
+    if (candidate.bytes > budget) continue;
+    ++resident[candidate.layer];
+    budget -= candidate.bytes;
+  }
+  return resident;
+}
+
 template <typename Placements, typename Clear, typename Publish>
 void clear_calibration_routes(Placements& placements, Clear clear, Publish publish) {
   for (auto& [_, p] : placements) clear(p);

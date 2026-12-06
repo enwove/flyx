@@ -221,6 +221,7 @@ private:
   std::pair<std::vector<Page>, std::vector<Page>> rank_pages(bool priced);
   bool read_profile();
   bool preordered_load_ = false;
+  bool exact_layer_counts_ = false;
   // The layer (its histogram's key: gate|up or gate, and down) holds `weight`: one of those two or its separately
   // stored up.  Every page move and expert move of a layer takes all of its weights' planes.
   bool holds(std::pair<int, int> layer, int weight) const;
@@ -247,7 +248,6 @@ private:
     std::vector<uint16_t> prior;
     int planned = 0;  // the plan's resident experts of the layer (what the CPU path would keep: decode_counts)
     bool lifetime_scores = false;
-    size_t desired = 0;
     std::atomic<bool> gather[2] = {false, false};
     bool biased = false;  // a layer of these weights with expert biases (MappedExpertPair::biased): never gathers
     int top_k = 0, visits = 0;  // visits: the program's to the layer (a repeated layer counts each route of each)

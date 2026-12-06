@@ -3856,7 +3856,8 @@ int main() {
     layer.layer = 0;
     layer.kind = plan::MemoryEntry::Kind::whole_layer;
     layer.bytes = 512 * mib;
-    auto room = avail_snap(768 * mib);
+    constexpr uint64_t host_room = 16ull << 30;
+    auto room = avail_snap(768 * mib, host_room, host_room);
     plan::QuoteRequest request;
     request.gpu_layers = 1;
     request.rows_per_pass = 64;
@@ -3896,15 +3897,16 @@ int main() {
         s.quote_version = q.quote_version;
         s.committed_sessions = 1;
         s.device_free = (snapshots == 1 ? 768 : (drift_again && snapshots > 2 ? 672 : 704)) * mib;
+        s.device_free_before_reserve = s.device_free;
+        s.device_total = 1536 * mib;
         s.host_pinned_free = *room.pinned_host_budget;
-        s.host_pageable_free = *room.pageable_host_budget;
-        s.host_total_free = room.total_host_budget;
+        s.host_pageable_free = s.host_total_free = host_room - 4096 * snapshots;
         return s;
       };
-      b.observe_sizing = [&](const plan::QuoteRequest& qr, const plan::MemoryTable::AvailableMemory& live) {
-        sized_at.push_back(live.free_vram);
+      b.observe_sizing = [&](const plan::QuoteRequest& qr, const plan::MemoryTable::SizingInputs& inputs) {
+        sized_at.push_back(*inputs.device_free);
         auto observed = test::observe_candidate(provider, qr, table.entries(), {});
-        if (live.free_vram == 704 * mib) observed.workspace_quote = 640 * mib;
+        if (inputs.device_free == 704 * mib) observed.workspace_quote = 640 * mib;
         return observed;
       };
       const auto result = plan::apply_candidate(req, b);
@@ -3913,6 +3915,84 @@ int main() {
                 result.reason.find(drift_again ? "changed during final sizing" : "live bill state changed") !=
                     std::string::npos,
             "B6: finalize fresh sizing at 704 MiB and refuse before opening (" + result.reason + ")");
+    }
+
+    // The CPU bill has no live sizing inputs. Host RAM changes on every read, including the final confirmation.
+    provider.main_model_memory = [](const plan::QuoteRequest&) {
+      using Quote = plan::MemoryNeeded::CandidateQuote;
+      plan::MemoryTable::MainModelMemory m;
+      m.pageable_ram_bytes = mib;
+      m.main_model_non_expert_prefill_pcie_traffic = Quote::PcieTraffic::not_applicable(Quote::Phase::prefill);
+      m.main_model_non_expert_decode_pcie_traffic = Quote::PcieTraffic::not_applicable(Quote::Phase::decode);
+      return m;
+    };
+    provider.seq_size = [](const plan::QuoteRequest& request) {
+      flyx_seq_size s{};
+      s.host = 64 * mib;
+      s.device_positions = request.layout.device_positions;
+      return s;
+    };
+    provider.workspace_quote = [](const plan::QuoteRequest&) { return std::optional<uint64_t>(0); };
+    request.gpu_layers = 0;
+    request.pre_open = false;
+    request.return_bytes.reset();
+    request.layout.device_positions = 0;
+    layer.location = plan::MemoryLocation::pageable_ram;
+    layer.bytes = mib;
+    room = avail_snap(0, host_room, host_room);
+    room.total_host_budget = host_room;
+    for (bool host_shortfall : {false, true}) {
+      test::ObservedMemoryTable table(provider, {layer});
+      std::string reason;
+      const auto quoted = table.memory_needed(request, room, &reason);
+      check(quoted.has_value(), "B6: issue CPU load quote with 16 GiB free host memory (" + reason + ")");
+      if (!quoted) continue;
+      const auto& q = quoted->candidates.front();
+      const auto need = q.memory_to_reserve();
+      plan::ApplyRequest req;
+      req.desired = candidate(q.candidate_id, q.device_bytes);
+      req.quote = q;
+      req.quiescent = req.move_requested = true;
+      req.reservation = reservation_for(q.candidate_id, need->device_admission, q.quote_version);
+      req.reservation.quote_id = q.quote_id;
+      req.reservation.pinned_ram_bytes = need->pinned;
+      req.reservation.pageable_ram_bytes = need->pageable;
+      req.reservation.return_bytes = need->return_fence;
+      int snapshots = 0, moves = 0, sizing_calls = 0;
+      plan::ApplyBackend b;
+      b.memory_table = &table;
+      b.barrier_held = b.verify_old = b.verify_new = [] { return true; };
+      b.move = [&] { ++moves; return 0; };
+      b.snapshot = [&] {
+        ++snapshots;
+        plan::ApplyBackend::Snapshot s;
+        s.quote_version = q.quote_version;
+        s.device_free = 0;
+        s.host_pinned_free = host_room;
+        s.host_pageable_free = s.host_total_free = host_room - 4096 * snapshots;
+        if (host_shortfall && snapshots == 2) s.host_total_free = 32 * mib;
+        if (moves) {
+          ++s.quote_version;
+          s.quote_id = q.quote_id;
+          s.candidate = req.desired;
+        }
+        return s;
+      };
+      b.observe_sizing = [&](const plan::QuoteRequest& qr, const plan::MemoryTable::SizingInputs& inputs) {
+        check(inputs == plan::MemoryTable::SizingInputs{}, "B6: CPU sizing receives no live memory inputs");
+        ++sizing_calls;
+        return test::observe_candidate(provider, qr, table.entries(), {});
+      };
+      const auto result = plan::apply_candidate(req, b);
+      if (host_shortfall) {
+        check(result.status == plan::ApplyStatus::rejected && moves == 0 && sizing_calls == 1 &&
+                  result.reason.find("host") != std::string::npos,
+              "B6: CPU admission refuses when the final combined host ceiling falls below the bill (" +
+                  result.reason + ")");
+      } else {
+        check(result.status == plan::ApplyStatus::applied && moves == 1 && sizing_calls == 1 && snapshots == 3,
+              "B6: CPU admission tolerates 4 KiB of host jitter on every read (" + result.reason + ")");
+      }
     }
   }
 

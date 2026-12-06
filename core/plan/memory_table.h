@@ -399,6 +399,13 @@ class MemoryTable {
     bool pageable = false;  // true where the table may use pageable host
     bool operator==(const PleMemoryUse&) const = default;
   };
+  // Live arguments supplied to the device estimator, before planner reserves.
+  // CPU sizing uses the model and layout alone, so both arguments are absent.
+  struct SizingInputs {
+    std::optional<uint64_t> device_free;
+    std::optional<uint64_t> device_total;
+    bool operator==(const SizingInputs&) const = default;
+  };
   // Coherent machine room snapshot per epoch: free VRAM, split host budgets,
   // disk staging budget, and backend resource version.
   // Missing entries are unknown, never zero; uncapped (UINT64_MAX) never
@@ -413,6 +420,7 @@ class MemoryTable {
     uint64_t resource_version = 0;
     std::optional<uint64_t> device_free_before_reserve;
     std::optional<uint64_t> device_total;
+    SizingInputs sizing_inputs() const { return {device_free_before_reserve, device_total}; }
     bool operator==(const AvailableMemory&) const = default;
   };
   // Disjoint target-only capacity (excludes MTP, external drafters, PLE lookup tables, vision parts).
@@ -505,8 +513,8 @@ class MemoryTable {
     std::optional<PleQuote> prior_ple_quote;
     std::optional<VisionQuote> prior_vision_quote;
   };
-  struct ObservedSizingAtHeadroom {
-    AvailableMemory headroom;
+  struct BoundSizing {
+    SizingInputs inputs;
     ObservedCandidateSizing sizing;
   };
   struct ObservedSizing {
@@ -580,7 +588,7 @@ class MemoryTable {
       std::optional<uint64_t> live_pageable_free = std::nullopt,
       std::optional<int> override_sessions = std::nullopt,
       const std::optional<AvailableMemory>* snap_after = nullptr,
-      const ObservedSizingAtHeadroom* revalidated_sizing = nullptr) const;
+      const BoundSizing* revalidated_sizing = nullptr) const;
   std::optional<MemoryNeeded> quote_for_load(
       const CandidatesToQuote& opts,
       const flyx_seq_layout& base_layout,
@@ -615,7 +623,7 @@ class MemoryTable {
       std::optional<uint64_t> live_pageable_free = std::nullopt,
       std::optional<int> override_sessions = std::nullopt,
       const std::optional<AvailableMemory>* snap_after = nullptr,
-      const ObservedSizingAtHeadroom* revalidated_sizing = nullptr) const;
+      const BoundSizing* revalidated_sizing = nullptr) const;
   std::optional<MemoryNeeded::CandidateQuote> admit_plan(
       uint64_t quote_version, const std::string& quote_id,
       const std::optional<AvailableMemory>& snap_before,
@@ -628,7 +636,7 @@ class MemoryTable {
       std::optional<int> override_sessions = std::nullopt,
       bool perform_move = true,
       const std::optional<AvailableMemory>* snap_after = nullptr,
-      const ObservedSizingAtHeadroom* revalidated_sizing = nullptr) const;
+      const BoundSizing* revalidated_sizing = nullptr) const;
 
   enum class ApplyObservation { verified, stale_epoch, wrong_candidate, wrong_quote, unknown_room };
   static ApplyObservation verify_applied_plan(const MemoryNeeded::CandidateQuote& admitted,
@@ -706,7 +714,7 @@ class MemoryTable {
       std::optional<uint64_t> return_fence_override, std::optional<uint64_t> live_device_free,
       std::optional<uint64_t> live_pinned_free, std::optional<uint64_t> live_pageable_free,
       std::optional<int> override_sessions, std::string* refuse_reason,
-      const ObservedSizingAtHeadroom* revalidated_sizing) const;
+      const BoundSizing* revalidated_sizing) const;
   // Apply lookup: verify an issued quote against caller-supplied live snapshot state.
   std::optional<MemoryNeeded::CandidateQuote> read_issued_quote(
       uint64_t quote_version, const std::string& quote_id,
