@@ -978,6 +978,101 @@ end-to-end ranking only, every transfer priced serial.
 
 ---
 
+## 15. Owner-approved planner interface contract (`msg_6463e59464f0`, 2026-12-05)
+
+Shared interface contract for `pr3-measure`, Step 4 (Item 344), and PR 4
+(Item 334). Where current code or a plan disagrees, the plan states how it
+moves to this contract.
+
+### 15.1 One line
+
+Current state + this round (`context_length`, `rows`) -> `core/plan` looks
+up the table -> `OffloadPlan` -> `core/exec` hands it to the backend -> the
+backend executes it.
+
+### 15.2 Each layer does one job
+
+| Layer | Does only | Never |
+|---|---|---|
+| `models` (via `core/interfaces`) | Per block kind: bytes read/written, flops, stage order, `depends_on_context`. One shared `LayerDims`. | Measure time; call a backend |
+| `backend` (via `include/flyx/backend_abi.h`) | Answers "how much": bytes, measured times, counters. Executes a given plan. | Decide anything; substitute a default for an unmeasured number |
+| `core/plan` (pure C++) | Builds the best-plan table from `SpeedTable` + `MemoryTable` + model formulas; looks up `(context_length, rows) -> OffloadPlan` | Call the backend; read a clock |
+| `core/exec` | The only layer that talks to the backend. Holds the current state; feeds measurements into the `SpeedTable`; triggers background rebuilds; per round looks up and executes; borrow/return goes through L4 (`apply_plan`) | Choose a plan itself; fall back silently |
+
+### 15.3 Exactly three cross-layer interfaces
+
+1. Backend -> core: byte quotes, measurements (kernel times, PCIe times,
+   expert hit counters), device state.
+2. Inside `core/plan`: build the table (slow path, background), then look up
+   with two numbers (fast path, zero-alloc, bounded steps):
+   `pick_offload_plan(table, context_length, rows) -> const OffloadPlan&`.
+3. Core -> backend: the `OffloadPlan` plus borrow/return commands.
+   `OffloadPlan` crosses the C ABI, so it is plain data, and the ABI version
+   bumps.
+
+### 15.4 `OffloadPlan` (the 2D shape)
+
+- Per layer, where its weights come from for this work: resident on GPU,
+  streamed whole to the GPU, or experts computed on the CPU.
+- Pass width (rows per pass).
+- Moves from the current placement before the work, and moves back after a
+  prefill.
+
+Its price is:
+
+- the move from the current placement to the plan's layout;
+- plus the passes;
+- for a prefill, plus the move back to the decode placement.
+
+Rules for pricing it:
+
+- A move costs bytes from the `MemoryTable` times `pcie_transfer_ms`.
+- A plan equal to the current placement has no move term.
+- Decode is chosen once at decode start and never switched mid-decode.
+- A prefill segment prices "stay" vs "switch and switch back" over its known
+  passes.
+- Streaming that overlaps compute is part of the pass time, as the
+  dependency schedule allows.
+
+### 15.5 Information the table needs (and who provides it)
+
+1. Distinct experts activated vs rows. The backend counts router hits; exec
+   feeds the counts into L1 next to the timings. The same counts rank hot
+   experts for load-time residency. Never assume a uniform router.
+2. Workspace VRAM vs pass width. The backend quotes bytes per row count; L2
+   drops plans that do not fit.
+3. Whether each resident weight has a host copy. The backend tells L2. With
+   a copy, eviction moves 0 bytes and only the reload counts. Without one,
+   eviction is a GPU-to-RAM copy.
+4. KV layout per session (VRAM and RAM, how much of each). It is state; it
+   affects attention time and room. KV for a session's context limit is
+   reserved at admission, so per-token growth never changes the
+   `MemoryTable` version; only session open/close does.
+5. CUDA graphs. Changing the plan or shape may need a re-capture, priced by
+   `graph_capture_ms` from L1. Whether the current plan has a captured graph
+   is state.
+6. RAM bandwidth shared between CPU expert compute and PCIe DMA:
+   `shared_ram_bytes_per_ms`, measured, used by the schedule when both run
+   at once.
+7. Drafter. Its passes are lookups too, with its own `LayerDims`: its own
+   table or part of the same plan. Its memory is in L2.
+8. Several requests in one pass. Rows add up, but attention work is the sum
+   of `rows_i x context_i`, not a single `context_length`. If a pass only
+   ever carries one request, say so and drop this.
+9. Startup measurements are persisted, keyed by GPU + driver + build. The
+   next start reuses them and measures only what is missing. Owned by
+   `core/exec`.
+
+### 15.6 Review checklist for the refactor review (add to every reviewer brief)
+
+- No decision or default value inside backends. Backend reserve margins
+  (`commit_room`, `wddm_budget_reserve`) must be derivable from physics or
+  resource limits; flag any constant that is not.
+- `core/plan` has no backend call and no clock.
+- The lookup path touches only the table.
+
+---
+
 ## Appendix: merge-time notes
 
 This spec touches no other file. At merge, the reviewer adds the `llms.txt`
