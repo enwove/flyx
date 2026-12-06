@@ -65,20 +65,20 @@ void OffloadRuntime::report(FILE* file) {
 }
 
 void OffloadRuntime::init_experts(flyx_bmodel* m, const OffloadPlan& plan) {
-  // The unified cold-path default for later per-layer refinement (cold_executor.h): the CPU path computes whole
+  // The unified cold-path default for later per-layer refinement (cold_work_executor.h): the CPU path computes whole
   // experts on the CPU, a hybrid load splits them through the mailbox, otherwise the GPU reads host pages. Recorded
   // only (no per-layer policies are set here, so the dispatch keeps the placement-driven behavior); the planner owns
   // per-layer refinement. A negative hybrid share (auto, tuned, measured) starts at half until the online take tunes
   // it (HybridPool::tune); shares stay per layer, never one global scalar.
   {
-    ColdLayerPolicy policy;
+    ColdLayerSplit policy;
     if (!m->opt.expert_direct) {
       policy.path = ColdExpertPath::cpu;
-      policy.cpu_share = 255;
+      policy.cpu_share_of_255 = 255;
     } else if (m->opt.expert_hybrid) {
       policy.path = ColdExpertPath::gpu_and_cpu;
       const int share = m->opt.expert_hybrid_share;
-      policy.cpu_share = uint8_t(share >= 0 ? std::min(255, (share * 255 + 50) / 100) : 128);
+      policy.cpu_share_of_255 = uint8_t(share >= 0 ? std::min(255, (share * 255 + 50) / 100) : 128);
     }
     cold_executor_.set_default_policy(policy);
   }

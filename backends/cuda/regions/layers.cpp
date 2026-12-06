@@ -4,7 +4,7 @@
 #include <algorithm>
 #include <bit>
 
-#include "backends/cuda/runtime/offload/cold_executor.h"
+#include "backends/cuda/runtime/offload/cold_work_executor.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
 #include "backends/cuda/runtime/offload/mapped_experts.h"
 #include "backends/cuda/runtime/offload/offload_runtime.h"
@@ -2445,12 +2445,12 @@ static bool hybrid_kernel(const Pass& ps, const MoeBlock& f, const MoeScratch* m
   };
   if (!ok(f.gate_up)) return false;
   if (!f.separate_gate_up) return true;
-  return ok(f.up) && cold_fast_f32_input(hybrid_dtype(ps, f.gate_up)) == cold_fast_f32_input(hybrid_dtype(ps, f.up));
+  return ok(f.up) && cold_split_f32_input(hybrid_dtype(ps, f.gate_up)) == cold_split_f32_input(hybrid_dtype(ps, f.up));
 }
 // Whether the CPU takes the round's 8-bit rows (staged by the norm, or for it) rather than its float32 ones.
-static bool hybrid_q8_rows(const Pass& ps, const ExpertMat& g) { return !cold_fast_f32_input(hybrid_dtype(ps, g)); }
+static bool hybrid_q8_rows(const Pass& ps, const ExpertMat& g) { return !cold_split_f32_input(hybrid_dtype(ps, g)); }
 
-static bool hybrid_round(const Pass& ps, const MoeBlock& f, const MoeScratch* msc, const ColdVisitPlan& cold_plan) {
+static bool hybrid_round(const Pass& ps, const MoeBlock& f, const MoeScratch* msc, const ColdWorkPlan& cold_plan) {
   const RowView& rv = ps.v;
   const auto* m = f.mapped;
   return cold_plan.read_mapped_pages && cold_plan.hand_to_hybrid && ps.round && m && m->cpu_ok && rv.b.hybrid_box &&
@@ -2463,7 +2463,7 @@ static bool hybrid_round(const Pass& ps, const MoeBlock& f, const MoeScratch* ms
 
 // Never of a layer with down biases: the CPU's down pairs and moe_sum_slots add none.
 static bool hybrid_down_round(const Pass& ps, const MoeBlock& f, const MoeScratch* msc,
-                              const ColdVisitPlan& cold_plan) {
+                              const ColdWorkPlan& cold_plan) {
   return cold_plan.hand_to_hybrid && f.mapped && f.mapped->hybrid_down && f.mapped->cpu_ok_down && !f.down_b &&
           ((ps.hybrid_down >> int(ps.rows >= kHybridTakeWideRows)) & 1) &&
           hybrid_q8_rows(ps, f.gate_up) && msc && msc->down_buf && msc->q8_a &&
@@ -2493,7 +2493,7 @@ static const int* hybrid_ring(const Pass& ps, const MoeBlock& f, const MoeScratc
   a.take = f.mapped->hybrid_take_for(ps.rows);
   a.share = f.mapped->hybrid_share;
   a.slot = f.mapped->hybrid_slot(ps.rows);
-  if (cold_fast_f32_input(dtype)) {
+  if (cold_split_f32_input(dtype)) {
     a.xf = rv.b.h;
   } else {
     a.q8_a = sc.q8_a;
@@ -2557,7 +2557,7 @@ static void hybrid_land(const Pass& ps, const MoeBlock& f, const MoeScratch& sc,
     a.box = rv.b.hybrid_box;
     a.visit = rv.b.hybrid_visit;
     const int dtype = hybrid_dtype(ps, w);
-    if (!cold_fast_f32_input(dtype)) {
+    if (!cold_split_f32_input(dtype)) {
       const ExpertMat blocks = nvfp4_q8_view(w);  // the planes as the q8 rounds' blocks; a packed mat as it is
       a.q8_a = sc.q8_a;
       a.q8_d = sc.q8_d;
@@ -2680,7 +2680,7 @@ static bool gathers_beside(const Pass& ps, const MoeBlock& f) {
 // down's once the copied gate|up GEMM is done with the scratch, beside the resident down GEMM.  Every pair can have
 // a copy, as in the gather of every selected expert, so none is read through its mapped pages.
 static void gathered_experts(const Pass& ps, const MoeBlock& f, const MoeScratch* msc, float* down_out, bool fused,
-                             bool round_q8, const ColdVisitPlan& cold_plan) {
+                             bool round_q8, const ColdWorkPlan& cold_plan) {
   const RowView& rv = ps.v;
   auto* s = ps.s;
   const int H = f.hidden, I = f.inter, E = f.n_experts, K = f.top_k, R = ps.rows, M = R * K;
@@ -2923,11 +2923,11 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
       msc = &msc16;
     }
   }
-  // The unified cold-path entry point (cold_executor.h): planned once per layer visit.
+  // The unified cold-path entry point (cold_work_executor.h): planned once per layer visit.
   const auto* moe_offload = ps.s->m->offload.get();
-  const ColdVisitPlan cold_plan =
+  const ColdWorkPlan cold_plan =
       moe_offload ? moe_offload->cold_executor().plan_work(ColdWorkItem{CpuWorkKind::cold_expert, &f, R})
-                  : ColdVisitPlan{true, true, true, 255};
+                  : ColdWorkPlan{true, true, true, 255};
   if (mapped_prefill) {
     f.mapped->owner->prefill(ps, f, msc, down_out, !f.post_conv && !f.body_only, fused);
   } else if (f.cold_gu && cold_plan.run_cpu_path) {

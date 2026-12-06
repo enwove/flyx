@@ -832,7 +832,7 @@ float nvfp4_split_f32_dot(const uint8_t* codes, const uint8_t* scales, const flo
 }
 
 void interleave_iq_or_q8_row(int dtype, const uint8_t* codes, const uint8_t* scales, int cols, uint8_t* dst) {
-  const int align = cold_fast_block_align(dtype);
+  const int align = cold_split_block_align(dtype);
   const size_t p_blk = cold_row_payload_bytes(dtype, align);
   const size_t s_blk = cold_row_scale_bytes(dtype, align);
   const size_t blk_bytes = s_blk + p_blk;
@@ -968,11 +968,11 @@ bool project_iq_or_q4k(int dtype, const uint8_t* payload, size_t payload_stride,
 
 }  // namespace
 
-bool cold_split_fast_project(int dtype, const uint8_t* payload, size_t payload_stride, const uint8_t* scales,
+bool cold_split_project(int dtype, const uint8_t* payload, size_t payload_stride, const uint8_t* scales,
                              size_t scale_stride, int c0, int c1, int cols, const ColdQ8* const* q8_in,
                              const float* const* f32_in, const int* out_rows, int n_rows, float gain, float* out,
                              size_t ld_out, uint8_t* scratch, CpuIsa limit) {
-  if (!cold_fast_dot_type(dtype) || cols <= 0 || cols % cold_fast_block_align(dtype) != 0) return false;
+  if (!cold_split_dot_type(dtype) || cols <= 0 || cols % cold_split_block_align(dtype) != 0) return false;
   if (n_rows <= 0 || c1 <= c0) return true;
   if (dtype == FLYX_DT_NVFP4 || dtype == FLYX_DT_GGML_NVFP4) {
     if (!f32_in) return false;
@@ -991,9 +991,9 @@ bool cold_split_fast_project(int dtype, const uint8_t* payload, size_t payload_s
 
 // The hybrid workers' fast float-input dot over split planes (payload codes, then scales) for all 9 fast hybrid
 // dtypes in fixed ascending K order; returns 0.f on unsupported dtypes or unaligned column counts.
-float cold_fast_dot(int dtype, const uint8_t* codes, const uint8_t* scales, const float* input, int cols,
+float cold_split_f32_dot(int dtype, const uint8_t* codes, const uint8_t* scales, const float* input, int cols,
                     uint8_t* scratch, CpuIsa limit) {
-  if (!cold_fast_dot_type(dtype) || cols <= 0 || cols % cold_fast_block_align(dtype) != 0) return 0.f;
+  if (!cold_split_dot_type(dtype) || cols <= 0 || cols % cold_split_block_align(dtype) != 0) return 0.f;
   if (dtype == FLYX_DT_NVFP4 || dtype == FLYX_DT_GGML_NVFP4)
     return nvfp4_split_f32_dot(codes, scales, input, cols, limit);
   if (dtype == FLYX_DT_GGML_Q4_K) return cold_dot_limited(dtype, codes, input, cols, limit);

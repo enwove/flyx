@@ -296,7 +296,7 @@ double nvfp4_expert_gu_share(const flyx_model_desc& d, int gpu_experts, bool pac
       if (rounds == 1) return FLYX_DT_NVFP4;
       return 0;
     }
-    if (packed_blocks && wt.activations == FLYX_ACT_Q8 && cold_fast_dot_type(t.dtype)) return t.dtype;
+    if (packed_blocks && wt.activations == FLYX_ACT_Q8 && cold_split_dot_type(t.dtype)) return t.dtype;
     return 0;
   };
   auto hybrid_gu_eligible = [&](const flyx_moe_block& f) -> bool {
@@ -305,17 +305,17 @@ double nvfp4_expert_gu_share(const flyx_model_desc& d, int gpu_experts, bool pac
     const flyx_tensor_view& gt = *d.weights[gw].t;
     const int hidden = f.hidden > 0 ? f.hidden : (gt.ndim == 3 ? int(gt.shape[2]) : 0);
     const int g_dt = mat_dtype(gw);
-    const int g_align = cold_fast_block_align(g_dt);
-    if (!cold_fast_dot_type(g_dt) || g_align <= 0 || hidden <= 0 || (hidden % g_align) != 0 ||
-        hidden > kColdFastMaxK)
+    const int g_align = cold_split_block_align(g_dt);
+    if (!cold_split_dot_type(g_dt) || g_align <= 0 || hidden <= 0 || (hidden % g_align) != 0 ||
+        hidden > kColdSplitMaxK)
       return false;
     if (f.separate_gate_up) {
       if (f.up < 0 || f.up >= d.n_weights || !d.weights[f.up].t) return false;
       const flyx_tensor_view& ut = *d.weights[f.up].t;
       const int u_dt = mat_dtype(f.up);
-      const int u_align = cold_fast_block_align(u_dt);
-      if (!cold_fast_dot_type(u_dt) || u_align <= 0 || (hidden % u_align) != 0 ||
-          cold_fast_f32_input(u_dt) != cold_fast_f32_input(g_dt))
+      const int u_align = cold_split_block_align(u_dt);
+      if (!cold_split_dot_type(u_dt) || u_align <= 0 || (hidden % u_align) != 0 ||
+          cold_split_f32_input(u_dt) != cold_split_f32_input(g_dt))
         return false;
       if (gt.ndim == 3 && ut.ndim == 3 && (ut.shape[1] != gt.shape[1] || ut.shape[2] != gt.shape[2])) return false;
     }

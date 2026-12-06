@@ -106,7 +106,7 @@ bool HybridPool::reserve_scratch(const HybridScratchShape& s) noexcept {
   const size_t gu_need = s.max_down_I > 0 ? size_t(kHybridMaxPairs) * size_t(2) * size_t(s.max_down_I) : 0;
   const size_t act_need = s.max_down_I > 0 ? size_t(kHybridMaxPairs) * size_t(s.max_down_I) : 0;
   const size_t q8_need = s.max_down_I > 0 ? size_t(kHybridMaxPairs) * size_t(s.max_down_I / 32) : 0;
-  const size_t worker_need = s.worker_K > 0 ? cold_fast_scratch_bytes(s.worker_K) : 0;
+  const size_t worker_need = s.worker_K > 0 ? cold_split_scratch_bytes(s.worker_K) : 0;
   std::lock_guard lock(lead_mu_);
   wait_current();
   try {
@@ -339,9 +339,9 @@ void HybridPool::run_chunk(Visit& v, int chunk, int worker_index) {
   const ColdQ8* q8_in[kHybridMaxRows]{};
   const float* f32_in[kHybridMaxRows]{};
   const int q8_units = v.K / 32;
-  const bool use_f32 = cold_fast_f32_input(dtype) || dtype == FLYX_DT_GGML_Q4_K;
+  const bool use_f32 = cold_split_f32_input(dtype) || dtype == FLYX_DT_GGML_Q4_K;
   for (int r = 0; r < hj.rows; ++r) {
-    if (!cold_fast_f32_input(dtype)) q8_in[r] = v.in_q8.data() + size_t(hj.x_rows[r]) * size_t(q8_units);
+    if (!cold_split_f32_input(dtype)) q8_in[r] = v.in_q8.data() + size_t(hj.x_rows[r]) * size_t(q8_units);
     if (use_f32) f32_in[r] = v.in_float.data() + size_t(hj.x_rows[r]) * size_t(v.K);
   }
   try {
@@ -351,12 +351,12 @@ void HybridPool::run_chunk(Visit& v, int chunk, int worker_index) {
                                  out, ld_out, isa_);
     } else {
       std::vector<uint8_t>& row_tmp = worker_scratch_[size_t(worker_index)];
-      const size_t need = cold_fast_scratch_bytes(v.K);
+      const size_t need = cold_split_scratch_bytes(v.K);
       if (row_tmp.size() < need) {
         if (fail_scratch_for_test.load(std::memory_order_relaxed)) throw std::bad_alloc();
         row_tmp.resize(need);
       }
-      ok = cold_split_fast_project(dtype, payload, p_row, scales, s_row, c0, c1, v.K,
+      ok = cold_split_project(dtype, payload, p_row, scales, s_row, c0, c1, v.K,
                                    use_f32 ? nullptr : q8_in, use_f32 ? f32_in : nullptr, hj.out_rows, hj.rows, gain,
                                    out, ld_out, row_tmp.data(), isa_);
     }
@@ -390,12 +390,12 @@ void HybridPool::run_down_chunk(Visit& v, int chunk, int worker_index) {
                                  hj.down_gain, out, ld_out, isa_);
     } else {
       std::vector<uint8_t>& row_tmp = worker_scratch_[size_t(worker_index)];
-      const size_t need = cold_fast_scratch_bytes(v.I);
+      const size_t need = cold_split_scratch_bytes(v.I);
       if (row_tmp.size() < need) {
         if (fail_scratch_for_test.load(std::memory_order_relaxed)) throw std::bad_alloc();
         row_tmp.resize(need);
       }
-      ok = cold_split_fast_project(v.down_dtype, payload, p_row, scales, s_row, c0, c1, v.I,
+      ok = cold_split_project(v.down_dtype, payload, p_row, scales, s_row, c0, c1, v.I,
                                    v.down_dtype == FLYX_DT_GGML_Q4_K ? nullptr : q8_in, f32_in, hj.out_rows, hj.rows,
                                    hj.down_gain, out, ld_out, row_tmp.data(), isa_);
     }
@@ -1010,7 +1010,7 @@ std::vector<std::pair<int, int>> HybridTuner::probe(int64_t now) {
   return raised;
 }
 
-// A visit's jobs, checked before any worker reads a page: all 9 hybrid block types (cold_fast_dot_type),
+// A visit's jobs, checked before any worker reads a page: all 9 hybrid block types (cold_split_dot_type),
 // cold_expert work_kind only, aligned shapes within the mailbox and pool buffers, and readable split planes.
 bool HybridPool::start(Box& b, uint32_t bell) {
   HybridMailbox& m = *b.box;
@@ -1021,21 +1021,21 @@ bool HybridPool::start(Box& b, uint32_t bell) {
   const int dtype = m.dtype, up_dtype = m.up_dtype, K = m.K, N = m.N, jobs = m.jobs;
   const int down_dtype = m.down_dtype, down_N = m.down_N, I = m.I;
   auto block_ok = [](int dt, int cols) {
-    const int align = cold_fast_block_align(dt);
+    const int align = cold_split_block_align(dt);
     return align > 0 && cols > 0 && cols % align == 0;
   };
-  if (!block_ok(dtype, K) || K > kColdFastMaxK || uint32_t(K) > m.K_max || N <= 0 || jobs <= 0 ||
+  if (!block_ok(dtype, K) || K > kColdSplitMaxK || uint32_t(K) > m.K_max || N <= 0 || jobs <= 0 ||
       jobs > kHybridMaxJobs)
     return false;
   if (up_dtype) {
-    if (!block_ok(up_dtype, K) || cold_fast_f32_input(up_dtype) != cold_fast_f32_input(dtype) || N % 2 != 0)
+    if (!block_ok(up_dtype, K) || cold_split_f32_input(up_dtype) != cold_split_f32_input(dtype) || N % 2 != 0)
       return false;
   }
   if (!down_dtype) {
     if (uint32_t(N) > m.N_max || uint32_t(N) > m.ld_out) return false;
   } else {
-    if (cold_fast_f32_input(dtype) || !cold_hybrid_down_type(down_dtype) || I <= 0 || 2 * I != N ||
-        !block_ok(down_dtype, I) || I > kColdFastMaxK || down_N <= 0 || uint32_t(down_N) > m.N_max ||
+    if (cold_split_f32_input(dtype) || !cold_hybrid_down_type(down_dtype) || I <= 0 || 2 * I != N ||
+        !block_ok(down_dtype, I) || I > kColdSplitMaxK || down_N <= 0 || uint32_t(down_N) > m.N_max ||
         uint32_t(down_N) > m.ld_out)
       return false;
   }
@@ -1064,7 +1064,7 @@ bool HybridPool::start(Box& b, uint32_t bell) {
                        !readable(reinterpret_cast<const void*>(uintptr_t(job.down_scales)), down_s_bytes)))
       return false;
   }
-  const bool f32_in = cold_fast_f32_input(dtype);
+  const bool f32_in = cold_split_f32_input(dtype);
   const bool need_f32 = f32_in || dtype == FLYX_DT_GGML_Q4_K || up_dtype == FLYX_DT_GGML_Q4_K;
   const bool need_q8 = !f32_in;
   {

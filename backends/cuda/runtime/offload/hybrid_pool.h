@@ -105,7 +105,7 @@ class HybridTuner {
   // A plan's prior (plan_apply): every slot no visit has measured yet takes `share`, at least kStep (so the take still
   // measures it) and at most the ceiling; a measured slot keeps what it learned.
   void seed(int share);
-  // Seed one tuning slot (2 * layer + wide) and optionally pin its per-slot ceiling (ColdExpertExecutor::set_layer_policy).
+  // Seed one tuning slot (2 * layer + wide) and optionally pin its per-slot ceiling (ColdWorkExecutor::set_layer_policy).
   void seed_slot(int slot, int share, bool pin_ceiling = false);
   // The modes this load hands visits in: `both`, the tuner chooses between them, starting from `whole`; else the mode
   // stays `whole`.
@@ -191,7 +191,7 @@ struct HybridScratchShape {
   bool need_f32 = false;  // any eligible gate|up takes float32 inputs (FLYX_DT_NVFP4 or Q4_K)
   bool need_q8 = false;   // any eligible gate|up takes 8-bit mailbox inputs
   int max_down_I = 0;     // widest whole-expert down intermediate width (0: none)
-  int worker_K = 0;       // widest cols passed to cold_split_fast_project (0: Q8_0 / GGML_NVFP4 only)
+  int worker_K = 0;       // widest cols passed to cold_split_project (0: Q8_0 / GGML_NVFP4 only)
 };
 
 inline size_t hybrid_scratch_bytes(const HybridScratchShape& s, int threads) {
@@ -203,7 +203,7 @@ inline size_t hybrid_scratch_bytes(const HybridScratchShape& s, int threads) {
         (s.need_f32 ? rows * K * sizeof(float) : 0) + (s.need_q8 ? rows * size_t(K / 32) * sizeof(ColdQ8) : 0);
     total += 2 * per_slot;
   }
-  if (s.worker_K > 0 && threads > 0) total += size_t(threads) * cold_fast_scratch_bytes(s.worker_K);
+  if (s.worker_K > 0 && threads > 0) total += size_t(threads) * cold_split_scratch_bytes(s.worker_K);
   return total;
 }
 
@@ -289,7 +289,7 @@ class HybridPool {
   // The same as a prior (HybridTuner::seed, both row classes): what the take learned stays.  False without an online
   // take.
   bool seed(int share);
-  // Seed and optionally pin a layer's two tuning slots (2*layer + wide) from its ColdLayerPolicy::cpu_share.
+  // Seed and optionally pin a layer's two tuning slots (2*layer + wide) from its ColdLayerSplit::cpu_share_of_255.
   void set_layer_share(int layer_index, uint8_t share, bool pin_ceiling = true);
   int layer_share(int layer_index, int rows) const;
   bool tuned() const { return share_ != nullptr; }

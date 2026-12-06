@@ -272,7 +272,7 @@ flyx_add_unit_test(cold_dot_test backends/cuda/cold_dot_test.cpp)
 target_sources(cold_dot_test PRIVATE ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_dot.cpp
                                      ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_q8.cpp
                                      ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_pool.cpp
-                                     ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_executor.cpp
+                                     ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_work_executor.cpp
                                      ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/hybrid_pool.cpp
                                      ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/expert_path.cpp
                                      ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/expert_profile.cpp)
@@ -931,7 +931,7 @@ if(TARGET flyx-cuda)
                  backends/cuda/op_test_inkling2.cu backends/cuda/op_test_dspine.cu backends/cuda/op_test_separate.cu
                  backends/cuda/op_test_hybrid.cu backends/cuda/op_test_gpt_oss.cu
                  ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/hybrid_pool.cpp
-                 ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_executor.cpp
+                 ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_work_executor.cpp
                  ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_pool.cpp
                  ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_driver.cpp
                  ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_dot.cpp

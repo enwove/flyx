@@ -2794,7 +2794,7 @@ struct HybridFinish {
   int ld_out = 0;
   bf16* act_bf16 = nullptr;
 };
-// pairs: a bound on the visit's CPU pairs (its grid's).  Only the types the pool takes (cold_fast_dot_type); NVFP4
+// pairs: a bound on the visit's CPU pairs (its grid's).  Only the types the pool takes (cold_split_dot_type); NVFP4
 // takes the vector kernel's products (k_moe_nvfp4_vec), whose rounds the CPU reproduces.
 void hybrid_finish(const HybridFinish& a, int dtype, bool fuse_act, int pairs, cudaStream_t st);
 // Whole-expert mode late fallback: stage moe_act[visit->pair[q]] into sc.q8_a/q8_d (and q8_s when mins) only when

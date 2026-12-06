@@ -42,9 +42,9 @@ enum class CpuWorkKind { cold_expert, attention };
 // One layer's cold-execution policy: its path and the CPU's share of its cold pairs (of 255). The share is per layer
 // (see above), never one global scalar: 0 keeps every cold pair on the GPU, 255 hands the CPU every pair it can take.
 // The pool seeds a layer's online take from its share where set, then tunes it from each visit's wait.
-struct ColdLayerPolicy {
+struct ColdLayerSplit {
   ColdExpertPath path = ColdExpertPath::gpu_reads_ram;
-  uint8_t cpu_share = 0;
+  uint8_t cpu_share_of_255 = 0;
 };
 
 // A generic per-layer CPU work unit dispatched through the in-graph mailbox and worker pool: its kind (cold experts
@@ -59,37 +59,37 @@ struct ColdWorkItem {
 // The decided dispatch for one work item: which mechanics run it. A layer without an explicit policy keeps every
 // The unified cold-path execution decision for one layer visit. Each path sets whether the visit can use each
 // mechanic the placement allows; attention sets none (unsupported, so the GPU keeps the work: no kernels exist yet).
-struct ColdVisitPlan {
+struct ColdWorkPlan {
   bool read_mapped_pages = false;  // the GPU reads host pages (gpu_reads_ram, and the GPU's part of gpu_and_cpu)
   bool run_cpu_path = false;       // the CPU computes whole experts (cpu)
   bool hand_to_hybrid = false;     // the mailbox hands part of the visit to CPU workers (gpu_and_cpu)
-  uint8_t cpu_share = 0;           // 0..255 share handed to CPU workers (255 when unset)
+  uint8_t cpu_share_of_255 = 0;           // 0..255 share handed to CPU workers (255 when unset)
 };
 
 class HybridPool;
 
 // The unified cold-path interface. The runner/offload runtime calls plan_work for each layer visit; the mechanics
 // (mapped reads, the CPU whole-expert path, the hybrid mailbox workers) stay where they are, behind this decision.
-class ColdExpertExecutor {
+class ColdWorkExecutor {
  public:
-  ColdExpertExecutor() = default;
+  ColdWorkExecutor() = default;
 
-  // Bind the shared HybridPool and each MoE layer's hybrid slot index so per-layer ColdLayerPolicy::cpu_share
+  // Bind the shared HybridPool and each MoE layer's hybrid slot index so per-layer ColdLayerSplit::cpu_share_of_255
   // seeds and bounds that layer's narrow/wide HybridPool slots immediately.
   void bind_hybrid_pool(HybridPool* pool);
   void bind_layer_hybrid_index(const void* layer_key, int hybrid_index);
 
   // The load's default policy for layers without their own (from the backend options at open: mapped, hybrid, or CPU
   // path).
-  void set_default_policy(ColdLayerPolicy policy) { default_ = policy; }
-  ColdLayerPolicy default_policy() const { return default_; }
+  void set_default_policy(ColdLayerSplit policy) { default_ = policy; }
+  ColdLayerSplit default_policy() const { return default_; }
   // Record an automatic load-time policy without overwriting HybridPool's startup seed (e.g. 128 on auto).
-  void init_layer_policy(const void* layer_key, ColdLayerPolicy policy);
-  void set_layer_policy(const void* layer_key, ColdLayerPolicy policy);
+  void init_layer_policy(const void* layer_key, ColdLayerSplit policy);
+  void set_layer_policy(const void* layer_key, ColdLayerSplit policy);
   bool has_layer_policy(const void* layer_key) const {
     return layer_key && layers_.find(layer_key) != layers_.end();
   }
-  ColdLayerPolicy layer_policy(const void* layer_key) const {
+  ColdLayerSplit layer_policy(const void* layer_key) const {
     if (layer_key) {
       const auto it = layers_.find(layer_key);
       if (it != layers_.end()) return it->second.policy;
@@ -97,13 +97,13 @@ class ColdExpertExecutor {
     return default_;
   }
   // The single entry point the runner/offload runtime calls for a layer's cold work.
-  ColdVisitPlan plan_work(const ColdWorkItem& item) const;
+  ColdWorkPlan plan_work(const ColdWorkItem& item) const;
   // Per-layer vetoes for the publish/dispatch sites: an unset layer keeps the placement-driven dispatch.
   bool takes_hybrid_for(const void* layer_key) const {
     return plan_work(ColdWorkItem{CpuWorkKind::cold_expert, layer_key, 1}).hand_to_hybrid;
   }
   bool takes_cpu_for(const void* layer_key) const {
-    const ColdVisitPlan p = plan_work(ColdWorkItem{CpuWorkKind::cold_expert, layer_key, 1});
+    const ColdWorkPlan p = plan_work(ColdWorkItem{CpuWorkKind::cold_expert, layer_key, 1});
     return p.run_cpu_path || p.hand_to_hybrid;
   }
   // CPU attention plugs in later through this same mailbox and pool: today only cold experts dispatch.
@@ -136,12 +136,12 @@ class ColdExpertExecutor {
 
  private:
   struct LayerEntry {
-    ColdLayerPolicy policy;
+    ColdLayerSplit policy;
     bool sync_pool = true;
   };
   void sync_layer(const void* layer_key) const;
 
-  ColdLayerPolicy default_ = {};
+  ColdLayerSplit default_ = {};
   HybridPool* pool_ = nullptr;
   std::map<const void*, LayerEntry> layers_;
   std::map<const void*, int> hybrid_indices_;

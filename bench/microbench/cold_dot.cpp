@@ -43,7 +43,7 @@ int cold_dot_bench(int argc, char** argv) {
     const char* name;
     bool ggml = false;  // expert_cpu_kernels: ggml's Q8_0 inputs and integer dots (cold_ggml_kernel)
     CpuIsa isa = CpuIsa::avx512;
-    bool fast = false;  // the hybrid workers' whole-expert dots on split planes (cold_fast_dot, Gate 4)
+    bool fast = false;  // the hybrid workers' whole-expert dots on split planes (cold_split_f32_dot, Gate 4)
   };
   const Type types[] = {{FLYX_DT_GGML_Q2_K, "Q2_K"},   {FLYX_DT_GGML_Q3_K, "Q3_K"},   {FLYX_DT_GGML_IQ3_XXS, "IQ3_XXS"},
                         {FLYX_DT_GGML_Q4_K, "Q4_K"},   {FLYX_DT_GGML_Q6_K, "Q6_K"},   {FLYX_DT_GGML_IQ2_S, "IQ2_S"},
@@ -88,8 +88,8 @@ int cold_dot_bench(int argc, char** argv) {
     const size_t banks = std::max<size_t>(1, (256u << 20) / expert);
     if (type.fast) {
       // The hybrid workers' whole-expert dots over split planes for all 9 fast hybrid dtypes.
-      const int align = cold_fast_block_align(type.dtype);
-      if (!cold_fast_dot_type(type.dtype) || align <= 0 || cols % align != 0) continue;
+      const int align = cold_split_block_align(type.dtype);
+      if (!cold_split_dot_type(type.dtype) || align <= 0 || cols % align != 0) continue;
       const size_t p_stride = cold_row_payload_bytes(type.dtype, cols);
       const size_t s_stride = cold_row_scale_bytes(type.dtype, cols);
       const size_t p_expert = size_t(rows) * p_stride, s_expert = size_t(rows) * s_stride;
@@ -103,14 +103,14 @@ int cold_dot_bench(int argc, char** argv) {
         std::copy_n(payload.data(), p_expert, payload.data() + n * p_expert);
         std::copy_n(scales.data(), s_expert, scales.data() + n * s_expert);
       }
-      std::vector<uint8_t> tmp(cold_fast_scratch_bytes(cols));
+      std::vector<uint8_t> tmp(cold_split_scratch_bytes(cols));
       auto pass = [&](size_t bank) {
         const auto* p = payload.data() + bank * p_expert;
         const auto* s = scales.data() + bank * s_expert;
         pool.run(rows, [&](size_t first, size_t last) {
           for (size_t j = first; j < last; ++j)
             for (int r = 0; r < count; ++r)
-              output[size_t(r) * rows + j] = cold_fast_dot(type.dtype, p + j * p_stride, s + j * s_stride,
+              output[size_t(r) * rows + j] = cold_split_f32_dot(type.dtype, p + j * p_stride, s + j * s_stride,
                                                            fin.data() + size_t(r) * cols, cols, tmp.data(), type.isa);
         });
       };

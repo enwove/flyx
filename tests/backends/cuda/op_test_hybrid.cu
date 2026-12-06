@@ -7,7 +7,7 @@
 
 #include "backends/cuda/kernels/block_layout.h"
 #include "backends/cuda/runtime/offload/cold_driver.h"
-#include "backends/cuda/runtime/offload/cold_executor.h"
+#include "backends/cuda/runtime/offload/cold_work_executor.h"
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
 
 #include <algorithm>
@@ -46,13 +46,13 @@ const char* type_name(int dtype) {
 // Whether the pool takes this visit's gate|up (mirroring HybridPool::start): all 9 hybrid block types in aligned
 // whole blocks within the mailbox bound; every other visit stays on the GPU (refused).
 bool pool_takes_gate_up(int dtype, int K) {
-  const int align = cold_fast_block_align(dtype);
-  return align > 0 && K > 0 && K % align == 0 && K <= kColdFastMaxK;
+  const int align = cold_split_block_align(dtype);
+  return align > 0 && K > 0 && K % align == 0 && K <= kColdSplitMaxK;
 }
 bool pool_takes_down(int dtype, int I) {
-  const int align = cold_fast_block_align(dtype);
-  return !cold_fast_f32_input(dtype) && cold_hybrid_down_type(dtype) && align > 0 && I > 0 && I % align == 0 &&
-         I <= kColdFastMaxK;
+  const int align = cold_split_block_align(dtype);
+  return !cold_split_f32_input(dtype) && cold_hybrid_down_type(dtype) && align > 0 && I > 0 && I % align == 0 &&
+         I <= kColdSplitMaxK;
 }
 // Higham's binary32 dot-product error factor gamma_n = n * u / (1 - n * u), u = 2^-24.
 double f32_gamma(int n) {
@@ -482,10 +482,10 @@ Launch paired_rounds(int dtype, KernelOptions* storage) {
 }
 
 void hybrid_case(int dtype, int K, int I, int R, bool gains) {
-  // The workers' fast dots (cold_fast_dot over split planes) against the rounds' q8 GPU kernels: within
+  // The workers' fast dots (cold_split_f32_dot over split planes) against the rounds' q8 GPU kernels: within
   // accumulation-order tolerance (Gate 4), for the q8-input hybrid block types in aligned whole blocks.
-  const int align = cold_fast_block_align(dtype);
-  if (!cold_fast_dot_type(dtype) || cold_fast_f32_input(dtype) || align <= 0 || K % align != 0) return;
+  const int align = cold_split_block_align(dtype);
+  if (!cold_split_dot_type(dtype) || cold_split_f32_input(dtype) || align <= 0 || K % align != 0) return;
   constexpr int E = 5, top_k = 2;
   const int N = 2 * I, ldx = K + 7, ld = N + 3, M = R * top_k, units = K / 32;
   seed("hybrid_gate_up", dtype * 131 + K + 7 * I + R);
@@ -538,7 +538,7 @@ void hybrid_case(int dtype, int K, int I, int R, bool gains) {
   for (CpuIsa isa : {CpuIsa::scalar, CpuIsa::avx2, CpuIsa::avx512}) {
     if (isa > cold_fast_isa()) continue;
     std::vector<float> cpu(size_t(M) * ld, -1.f);
-    std::vector<uint8_t> tmp(cold_fast_scratch_bytes(K));
+    std::vector<uint8_t> tmp(cold_split_scratch_bytes(K));
     for (int e = 0; e < E; ++e) {
       // An expert's pairs as one job (its rows' inputs and outputs by index), the way a round's are.
       std::vector<int> x_rows, out_rows;
@@ -552,7 +552,7 @@ void hybrid_case(int dtype, int K, int I, int R, bool gains) {
           for (int c = c0; c < c1; ++c)
             cpu[size_t(out_rows[r]) * ld + c] =
                 gain[size_t(e)] *
-                cold_fast_dot(dtype, payload.data() + size_t(e) * expert_payload + size_t(c) * p_row,
+                cold_split_f32_dot(dtype, payload.data() + size_t(e) * expert_payload + size_t(c) * p_row,
                               scales.data() + size_t(e) * expert_scales + size_t(c) * s_row,
                               in.data() + size_t(x_rows[r]) * K, K, tmp.data(), isa);
       }
@@ -606,7 +606,7 @@ struct HybridRoundShape {
 void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode, HybridRoundShape shape = {}) {
   const int E = shape.E, top_k = shape.top_k, K = shape.K, I = shape.I, N = 2 * I;
   const int M = R * top_k, ldx = K, ld = fused ? I : N, N_work = fused ? I : N;
-  const bool f32 = cold_fast_f32_input(dtype);
+  const bool f32 = cold_split_f32_input(dtype);
   // Whether the pool takes this visit (mirroring HybridPool::start): Q8_0/GGML-NVFP4 gate|up in whole blocks only;
   // every other visit stays on the GPU (refused), so those rounds give the round's own bits in every mode.
   const bool cpu_takes = pool_takes_gate_up(dtype, K);
@@ -1555,7 +1555,7 @@ void hybrid_separate_round_case(int gate_dtype, int up_dtype, int R, bool fused,
   if (!late) pool.remove(box);
   // Both halves aligned in whole blocks and matching input kind (q8 vs f32); else refused.
   const bool takes = pool_takes_gate_up(gate_dtype, K) && pool_takes_gate_up(up_dtype, K) &&
-                     cold_fast_f32_input(gate_dtype) == cold_fast_f32_input(up_dtype);
+                     cold_split_f32_input(gate_dtype) == cold_split_f32_input(up_dtype);
   const bool expected_late = late || !takes;
   size_t same = 0;
   if (expected_late) {
@@ -2635,13 +2635,13 @@ void test_hybrid_gate_up() {
     std::memset(share_host, 0, kHybridSlots);
     CK(cudaHostGetDevicePointer(&share_dev, share_host, 0));
     pool.tune(share_host, 0, 255);
-    ColdExpertExecutor exec;
+    ColdWorkExecutor exec;
     exec.bind_hybrid_pool(&pool);
     int layer_key = 1;
     exec.bind_layer_hybrid_index(&layer_key, 0);
     exec.init_layer_policy(&layer_key, {ColdExpertPath::gpu_and_cpu, 255});
     // Live share is 0, yet static plan_work keeps hand_to_hybrid == true so the captured graph stays valid.
-    const ColdVisitPlan static_plan = exec.plan_work({CpuWorkKind::cold_expert, &layer_key, R});
+    const ColdWorkPlan static_plan = exec.plan_work({CpuWorkKind::cold_expert, &layer_key, R});
 
     HybridMailbox layout{};
     const size_t box_bytes = hybrid_mailbox_layout(K, N, &layout);

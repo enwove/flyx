@@ -29,7 +29,7 @@
 #include <vector>
 
 #include "backends/cuda/runtime/offload/cold_pool.h"
-#include "backends/cuda/runtime/offload/cold_executor.h"
+#include "backends/cuda/runtime/offload/cold_work_executor.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
 #include <atomic>
 #include <fstream>
@@ -443,12 +443,12 @@ int main() {
           for (int dt : {FLYX_DT_GGML_IQ1_S, FLYX_DT_GGML_IQ2_XXS, FLYX_DT_GGML_IQ2_XS, FLYX_DT_GGML_IQ2_S,
                          FLYX_DT_GGML_IQ3_XXS, FLYX_DT_GGML_Q4_K, FLYX_DT_GGML_Q8_0, FLYX_DT_NVFP4,
                          FLYX_DT_GGML_NVFP4})
-            test::check(cuda::cold_fast_dot_type(dt), "cold_fast_dot_type accepts dtype " + std::to_string(dt));
-          test::check(cuda::cold_fast_block_align(FLYX_DT_GGML_Q8_0) == 32 &&
-                          cuda::cold_fast_block_align(FLYX_DT_GGML_NVFP4) == 64 &&
-                          cuda::cold_fast_block_align(FLYX_DT_NVFP4) == 64 &&
-                          cuda::cold_fast_block_align(FLYX_DT_GGML_Q4_K) == 256 &&
-                          cuda::cold_fast_block_align(FLYX_DT_GGML_IQ3_XXS) == 256 &&
+            test::check(cuda::cold_split_dot_type(dt), "cold_split_dot_type accepts dtype " + std::to_string(dt));
+          test::check(cuda::cold_split_block_align(FLYX_DT_GGML_Q8_0) == 32 &&
+                          cuda::cold_split_block_align(FLYX_DT_GGML_NVFP4) == 64 &&
+                          cuda::cold_split_block_align(FLYX_DT_NVFP4) == 64 &&
+                          cuda::cold_split_block_align(FLYX_DT_GGML_Q4_K) == 256 &&
+                          cuda::cold_split_block_align(FLYX_DT_GGML_IQ3_XXS) == 256 &&
                           cuda::cold_hybrid_down_type(FLYX_DT_GGML_NVFP4) &&
                           cuda::cold_hybrid_down_type(FLYX_DT_GGML_Q8_0) &&
                           cuda::cold_hybrid_down_type(FLYX_DT_GGML_Q4_K) &&
@@ -460,14 +460,14 @@ int main() {
                           cuda::cold_row_scale_bytes(FLYX_DT_GGML_Q4_K, 256) == 4 &&
                           cuda::cold_row_payload_bytes(FLYX_DT_GGML_IQ3_XXS, 256) == 96 &&
                           cuda::cold_row_scale_bytes(FLYX_DT_GGML_IQ3_XXS, 256) == 2 &&
-                          !cuda::cold_fast_f32_input(FLYX_DT_GGML_Q8_0) &&
-                          cuda::cold_fast_dot_type(FLYX_DT_GGML_NVFP4) &&
+                          !cuda::cold_split_f32_input(FLYX_DT_GGML_Q8_0) &&
+                          cuda::cold_split_dot_type(FLYX_DT_GGML_NVFP4) &&
                           cuda::cold_row_payload_bytes(FLYX_DT_GGML_NVFP4, 256) == 128 &&
                           cuda::cold_row_scale_bytes(FLYX_DT_GGML_NVFP4, 256) == 16 &&
-                          !cuda::cold_fast_dot_type(FLYX_DT_GGML_Q6_K) &&
-                          !cuda::cold_fast_dot_type(FLYX_DT_GGML_MXFP4) &&
-                          !cuda::cold_fast_dot_type(FLYX_DT_BF16) && cuda::cold_fast_f32_input(FLYX_DT_NVFP4) &&
-                          cuda::kColdFastMaxK == 32768,
+                          !cuda::cold_split_dot_type(FLYX_DT_GGML_Q6_K) &&
+                          !cuda::cold_split_dot_type(FLYX_DT_GGML_MXFP4) &&
+                          !cuda::cold_split_dot_type(FLYX_DT_BF16) && cuda::cold_split_f32_input(FLYX_DT_NVFP4) &&
+                          cuda::kColdSplitMaxK == 32768,
                       "fast path: all 9 hybrid block types, split-plane bytes, non-hybrid refused, 32K bound");
           flyx_tensor_view t_gu_q8 = t_gu;
           t_gu_q8.dtype = FLYX_DT_GGML_Q8_0;
@@ -663,16 +663,16 @@ int main() {
                     cuda::cpu_static_threads(500) == 1 &&
                     cuda::cpu_static_threads(4000) == std::min(base_cores, 4),
                 "cpu_static_threads: bounded by static quota and independent of live CoreLedger leases");
-    // The unified cold-path interface (cold_executor.h): one entry point decides a layer visit's mechanics from its
+    // The unified cold-path interface (cold_work_executor.h): one entry point decides a layer visit's mechanics from its
     // per-layer policy, never one global scalar; unset layers keep the placement-driven dispatch; attention dispatches
     // nothing (no kernels yet) while the mailbox stays kind-agnostic.
     {
-      using cuda::ColdExpertExecutor;
+      using cuda::ColdWorkExecutor;
       using cuda::ColdExpertPath;
-      using cuda::ColdLayerPolicy;
+      using cuda::ColdLayerSplit;
       using cuda::ColdWorkItem;
       using cuda::CpuWorkKind;
-      ColdExpertExecutor exec;
+      ColdWorkExecutor exec;
       const int layer_a = 0, layer_b = 0;
       const void* a = &layer_a;
       const void* b = &layer_b;
@@ -692,22 +692,22 @@ int main() {
       exec.set_layer_policy(a, {ColdExpertPath::gpu_and_cpu, 128});
       const auto ph = exec.plan_work(visit);
       test::check(ph.read_mapped_pages && !ph.run_cpu_path && ph.hand_to_hybrid && exec.takes_cpu_for(a) &&
-                      exec.takes_hybrid_for(a) && exec.layer_policy(a).cpu_share == 128 &&
-                      exec.layer_policy(b).cpu_share == 255,
+                      exec.takes_hybrid_for(a) && exec.layer_policy(a).cpu_share_of_255 == 128 &&
+                      exec.layer_policy(b).cpu_share_of_255 == 255,
                   "cold executor: gpu_and_cpu hands part of the visit to the mailbox; shares stay per layer");
-      test::check(!ColdExpertExecutor::supports_cpu_work(CpuWorkKind::attention) &&
-                      ColdExpertExecutor::supports_cpu_work(CpuWorkKind::cold_expert),
+      test::check(!ColdWorkExecutor::supports_cpu_work(CpuWorkKind::attention) &&
+                      ColdWorkExecutor::supports_cpu_work(CpuWorkKind::cold_expert),
                   "cold executor: only cold experts dispatch today; attention plugs into the same mailbox later");
       const auto attn = exec.plan_work({CpuWorkKind::attention, b, 4});
       test::check(!attn.read_mapped_pages && !attn.run_cpu_path && !attn.hand_to_hybrid,
                   "cold executor: attention dispatches nothing (no kernels yet)");
       exec.set_default_policy({ColdExpertPath::cpu, 200});
-      test::check(exec.default_policy().path == ColdExpertPath::cpu && exec.default_policy().cpu_share == 200 &&
-                      exec.layer_policy(nullptr).cpu_share == 200,
+      test::check(exec.default_policy().path == ColdExpertPath::cpu && exec.default_policy().cpu_share_of_255 == 200 &&
+                      exec.layer_policy(nullptr).cpu_share_of_255 == 200,
                   "cold executor: the load default is recorded for later per-layer refinement");
       test::check(exec.allows_graphs() && !exec.preemptible() &&
-                      std::string(ColdExpertExecutor::path_name(ColdExpertPath::gpu_and_cpu)) == "gpu_and_cpu" &&
-                      std::string(ColdExpertExecutor::work_kind_name(CpuWorkKind::attention)) == "attention",
+                      std::string(ColdWorkExecutor::path_name(ColdExpertPath::gpu_and_cpu)) == "gpu_and_cpu" &&
+                      std::string(ColdWorkExecutor::work_kind_name(CpuWorkKind::attention)) == "attention",
                   "cold executor: in-graph mailbox (graphs allowed), no mid-pass preemption, plain names");
       exec.clear();
       test::check(exec.layer_policies() == 0 && exec.plan_work(visit).hand_to_hybrid,
@@ -1700,13 +1700,13 @@ int main() {
     }
 
     // The hybrid workers' fast split-plane integer SIMD (cold_split_q8_dot / cold_split_q8_project for Q8_0 and
-    // mapped GGML_NVFP4) AND float/IQ split-plane kernels (cold_fast_dot / cold_split_fast_project across all 9
+    // mapped GGML_NVFP4) AND float/IQ split-plane kernels (cold_split_f32_dot / cold_split_project across all 9
     // hybrid block types), matching float64 within accumulation tolerance and identical across SIMD widths.
     for (int dtype : {FLYX_DT_GGML_IQ1_S, FLYX_DT_GGML_IQ2_XXS, FLYX_DT_GGML_IQ2_XS, FLYX_DT_GGML_IQ2_S,
                       FLYX_DT_GGML_IQ3_XXS, FLYX_DT_GGML_Q4_K, FLYX_DT_GGML_Q8_0, FLYX_DT_NVFP4,
                       FLYX_DT_GGML_NVFP4}) {
       std::mt19937_64 split_rng(0x5A170000ULL + uint64_t(dtype));
-      const int align = cuda::cold_fast_block_align(dtype);
+      const int align = cuda::cold_split_block_align(dtype);
       const bool is_nvfp4 = dtype == FLYX_DT_NVFP4 || dtype == FLYX_DT_GGML_NVFP4;
       const bool is_q8_split = dtype == FLYX_DT_GGML_Q8_0 || dtype == FLYX_DT_GGML_NVFP4;
       const std::vector<int> col_list = align == 32    ? std::vector<int>{32, 96, 256, 1152}
@@ -1776,7 +1776,7 @@ int main() {
         for (int r = 0; r < kInputs; ++r)
           cuda::quantize_ggml_q8_0(x.data() + size_t(r) * cols, xq.data() + size_t(r) * units, cols, CpuIsa::scalar);
 
-        std::vector<uint8_t> tmp(cuda::cold_fast_scratch_bytes(cols));
+        std::vector<uint8_t> tmp(cuda::cold_split_scratch_bytes(cols));
         bool bounded = true, q8_bounded = true, q8_same = true, proj_same = true;
         for (int r = 0; r < kInputs; ++r) {
           const float* in = x.data() + size_t(r) * cols;
@@ -1816,7 +1816,7 @@ int main() {
             float q8_scalar_v = 0.f;
             for (int bits : {0, 256, 512}) {
               const auto isa = cuda::cpu_isa_limit(bits);
-              const float via_planes = cuda::cold_fast_dot(dtype, p_col, s_col, in, cols, tmp.data(), isa);
+              const float via_planes = cuda::cold_split_f32_dot(dtype, p_col, s_col, in, cols, tmp.data(), isa);
               bounded = bounded && std::fabs(double(via_planes) - exact) <= bound;
               if (is_q8_split) {
                 const float split_q8 = cuda::cold_split_q8_dot(dtype, p_col, s_col, qin, cols, isa);
@@ -1853,7 +1853,7 @@ int main() {
                                                                scales.data() + size_t(w) * s_row, q8_ptrs[r], cols, isa);
           } else {
             const bool use_f32 = dtype == FLYX_DT_NVFP4 || dtype == FLYX_DT_GGML_Q4_K;
-            const bool ok = cuda::cold_split_fast_project(
+            const bool ok = cuda::cold_split_project(
                 dtype, payload.data(), p_row, scales.data(), s_row, 0, kRows, cols, use_f32 ? nullptr : q8_ptrs.data(),
                 use_f32 ? f32_ptrs.data() : nullptr, out_rows.data(), kInputs, gain, proj_out.data(), size_t(kRows),
                 tmp.data(), isa);
@@ -1863,7 +1863,7 @@ int main() {
                 const float v = proj_out[size_t(r) * kRows + size_t(w)];
                 if (use_f32)
                   proj_same = proj_same &&
-                              v == gain * cuda::cold_fast_dot(dtype, payload.data() + size_t(w) * p_row,
+                              v == gain * cuda::cold_split_f32_dot(dtype, payload.data() + size_t(w) * p_row,
                                                               scales.data() + size_t(w) * s_row, f32_ptrs[r], cols,
                                                               tmp.data(), isa);
                 else
@@ -1875,9 +1875,9 @@ int main() {
         test::check(bounded, "fast split-plane dot within float64 tolerance: " + name);
         test::check(q8_same && q8_bounded, "fast split-plane integer SIMD exact across widths & accurate: " + name);
         test::check(proj_same, "fast split-plane tiled project matches single-row dots: " + name);
-        test::check(cuda::cold_fast_dot(FLYX_DT_GGML_Q6_K, payload.data(), scales.data(), x.data(), cols,
+        test::check(cuda::cold_split_f32_dot(FLYX_DT_GGML_Q6_K, payload.data(), scales.data(), x.data(), cols,
                                         tmp.data()) == 0.f &&
-                        cuda::cold_fast_dot(dtype, payload.data(), scales.data(), x.data(), cols - 16,
+                        cuda::cold_split_f32_dot(dtype, payload.data(), scales.data(), x.data(), cols - 16,
                                             tmp.data()) == 0.f,
                     "fast whole-expert dot refuses non-hybrid dtypes and partial blocks: " + name);
       }
@@ -1910,7 +1910,7 @@ int main() {
     }
 
     // HybridPool::start() with small column counts (half < 32 and down_N < 32): must clamp cleanly without UB and
-    // match the fast whole-expert reference (cold_fast_dot + fast SiTU/SwiGLU) bit-for-bit — the pool and the
+    // match the fast whole-expert reference (cold_split_f32_dot + fast SiTU/SwiGLU) bit-for-bit — the pool and the
     // reference run the same dots on the same bytes.
     {
       const CpuIsa isa = cuda::cold_fast_isa();
@@ -2355,12 +2355,12 @@ int main() {
                         est_1024 == expect_1024,
                     "hybrid_whole_scratch_bytes matches both Visit slots' scratch buffers");
       }
-      // End-to-end ColdExpertExecutor -> HybridPool per-layer cpu_share wiring and ceiling enforcement.
+      // End-to-end ColdWorkExecutor -> HybridPool per-layer cpu_share_of_255 wiring and ceiling enforcement.
       {
         cuda::HybridPool shared_pool(1, CpuIsa::scalar);
         uint8_t shares[cuda::kHybridSlots]{};
         shared_pool.tune(shares, 255, 255);
-        cuda::ColdExpertExecutor exec;
+        cuda::ColdWorkExecutor exec;
         exec.bind_hybrid_pool(&shared_pool);
         int l0 = 0, l1 = 1, l2 = 2, l3 = 3;
         exec.bind_layer_hybrid_index(&l0, 0);
@@ -2381,16 +2381,16 @@ int main() {
         shared_pool.seed(255);
         test::check(shares[0] == 0 && shares[1] == 0 && shares[2] == 0 && shares[3] == 0 &&
                         shares[4] == 200 && shares[5] == 200 && shares[6] == 32 && shares[7] == 32 &&
-                        p0.read_mapped_pages && !p0.run_cpu_path && !p0.hand_to_hybrid && p0.cpu_share == 0 &&
-                        !p1.read_mapped_pages && p1.run_cpu_path && !p1.hand_to_hybrid && p1.cpu_share == 0 &&
-                        p2.read_mapped_pages && !p2.run_cpu_path && p2.hand_to_hybrid && p2.cpu_share == 200 &&
-                        p3.read_mapped_pages && !p3.run_cpu_path && p3.hand_to_hybrid && p3.cpu_share == 32 &&
-                        !pa.read_mapped_pages && !pa.run_cpu_path && !pa.hand_to_hybrid && pa.cpu_share == 0 &&
+                        p0.read_mapped_pages && !p0.run_cpu_path && !p0.hand_to_hybrid && p0.cpu_share_of_255 == 0 &&
+                        !p1.read_mapped_pages && p1.run_cpu_path && !p1.hand_to_hybrid && p1.cpu_share_of_255 == 0 &&
+                        p2.read_mapped_pages && !p2.run_cpu_path && p2.hand_to_hybrid && p2.cpu_share_of_255 == 200 &&
+                        p3.read_mapped_pages && !p3.run_cpu_path && p3.hand_to_hybrid && p3.cpu_share_of_255 == 32 &&
+                        !pa.read_mapped_pages && !pa.run_cpu_path && !pa.hand_to_hybrid && pa.cpu_share_of_255 == 0 &&
                         cuda::hybrid_effective_take(16, full_take, shares[0]) == 0 &&
                         cuda::hybrid_effective_take(16, full_take, shares[4]) >
                             cuda::hybrid_effective_take(16, full_take, shares[6]) &&
                         cuda::hybrid_effective_take(16, full_take, shares[6]) == 2,
-                    "ColdExpertExecutor wires per-layer cpu_share and ceilings end-to-end into HybridPool");
+                    "ColdWorkExecutor wires per-layer cpu_share_of_255 and ceilings end-to-end into HybridPool");
       }
       {
         // Unreserved pool: simulated std::bad_alloc during start() refuses the visit cleanly (no std::terminate).
@@ -2514,12 +2514,12 @@ int main() {
         gen = cuda::hybrid_next_gen(gen);
         const uint32_t ticket = run_visit(b, gen);
         bool match = ticket == gen;
-        std::vector<uint8_t> tmp(cuda::cold_fast_scratch_bytes(k_w));
+        std::vector<uint8_t> tmp(cuda::cold_split_scratch_bytes(k_w));
         const size_t p_row = cuda::cold_row_payload_bytes(dt, k_w), s_row = cuda::cold_row_scale_bytes(dt, k_w);
         for (int r = 0; r < rows && match; ++r)
           for (int c = 0; c < N && match; ++c) {
             const float want = dt == FLYX_DT_NVFP4
-                                   ? 0.75f * cuda::cold_fast_dot(dt, p + size_t(c) * p_row, s + size_t(c) * s_row,
+                                   ? 0.75f * cuda::cold_split_f32_dot(dt, p + size_t(c) * p_row, s + size_t(c) * s_row,
                                                                  xf_in.data() + size_t(r) * k_w, k_w, tmp.data(), isa)
                                    : 0.75f * cuda::cold_split_q8_dot(dt, p + size_t(c) * p_row, s + size_t(c) * s_row,
                                                                      q8_in.data() + size_t(r) * (k_w / 32), k_w, isa);
@@ -2535,7 +2535,7 @@ int main() {
         cuda::HybridPool p2(1, CpuIsa::scalar);
         uint8_t shares[cuda::kHybridSlots]{};
         p2.tune(shares, 128, 255);
-        cuda::ColdExpertExecutor ex;
+        cuda::ColdWorkExecutor ex;
         ex.bind_hybrid_pool(&p2);
         int layer = 0;
         ex.bind_layer_hybrid_index(&layer, 0);
@@ -2545,7 +2545,7 @@ int main() {
         // Live share 0 keeps plan_work hand_to_hybrid == true (static policy), so 0->positive works without recapture.
         p2.set_layer_share(0, 0, false);
         const auto static_zero = ex.plan_work({cuda::CpuWorkKind::cold_expert, &layer, 1});
-        const bool zero_decoupled = shares[0] == 0 && static_zero.hand_to_hybrid && static_zero.cpu_share == 255;
+        const bool zero_decoupled = shares[0] == 0 && static_zero.hand_to_hybrid && static_zero.cpu_share_of_255 == 255;
 
         // Pin ceiling at 128, verify seed(255) stays <= 128, then lift policy to 255 and verify ceiling clears to 255.
         ex.set_layer_policy(&layer, {cuda::ColdExpertPath::gpu_and_cpu, 128});
@@ -2555,7 +2555,7 @@ int main() {
         p2.seed(255);
         const bool lifted_255 = shares[0] == 255 && shares[1] == 255;
         test::check(preserved_128 && zero_decoupled && pinned_128 && lifted_255,
-                    "ColdExpertExecutor: preserves 128 startup seed, decouples plan_work from live share 0, and "
+                    "ColdWorkExecutor: preserves 128 startup seed, decouples plan_work from live share 0, and "
                     "lifts pinned 128 ceiling to 255");
       }
 

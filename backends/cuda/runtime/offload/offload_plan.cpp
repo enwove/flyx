@@ -627,14 +627,14 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
         const bool biased = f.gate_b >= 0 || f.up_b >= 0 || f.down_b >= 0;
         const int dtype = gate_bound ? bound_hybrid_dtype(*gate_bound, hot) : 0;
         const int up_dtype = separate ? (up_bound ? bound_hybrid_dtype(*up_bound, hot) : 0) : dtype;
-        const int align = cold_fast_block_align(dtype);
-        const int up_align = cold_fast_block_align(up_dtype);
-        if (o.expert_hybrid >= 1 && base_act && !biased && cold_fast_dot_type(dtype) && align > 0 &&
-            f.hidden > 0 && f.hidden % align == 0 && f.hidden <= kColdFastMaxK &&
-            (!separate || (cold_fast_dot_type(up_dtype) && up_align > 0 && f.hidden % up_align == 0 &&
-                           cold_fast_f32_input(up_dtype) == cold_fast_f32_input(dtype)))) {
+        const int align = cold_split_block_align(dtype);
+        const int up_align = cold_split_block_align(up_dtype);
+        if (o.expert_hybrid >= 1 && base_act && !biased && cold_split_dot_type(dtype) && align > 0 &&
+            f.hidden > 0 && f.hidden % align == 0 && f.hidden <= kColdSplitMaxK &&
+            (!separate || (cold_split_dot_type(up_dtype) && up_align > 0 && f.hidden % up_align == 0 &&
+                           cold_split_f32_input(up_dtype) == cold_split_f32_input(dtype)))) {
           auto track_gu = [&](int dt) {
-            if (cold_fast_f32_input(dt)) {
+            if (cold_split_f32_input(dt)) {
               hybrid_scratch.need_f32 = true;
             } else {
               hybrid_scratch.need_q8 = true;
@@ -646,11 +646,11 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
           hybrid_scratch.max_K = std::max(hybrid_scratch.max_K, f.hidden);
           track_gu(dtype);
           if (separate) track_gu(up_dtype);
-          if (!cold_fast_f32_input(dtype) && (!separate || up_dtype == dtype)) {
+          if (!cold_split_f32_input(dtype) && (!separate || up_dtype == dtype)) {
             const int down_dtype = down_bound ? bound_hybrid_dtype(*down_bound, hot) : 0;
-            const int down_align = cold_fast_block_align(down_dtype);
+            const int down_align = cold_split_block_align(down_dtype);
             if (cold_hybrid_down_type(down_dtype) && f.inter > 0 && down_align > 0 && f.inter % down_align == 0 &&
-                f.inter <= kColdFastMaxK) {
+                f.inter <= kColdSplitMaxK) {
               hybrid_scratch.max_down_I = std::max(hybrid_scratch.max_down_I, f.inter);
               if (down_dtype != FLYX_DT_GGML_Q8_0 && down_dtype != FLYX_DT_GGML_NVFP4)
                 hybrid_scratch.worker_K = std::max(hybrid_scratch.worker_K, f.inter);

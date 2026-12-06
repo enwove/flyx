@@ -495,7 +495,7 @@ double measure_cpu_visit(const uint8_t* plane, DispatchFn&& dispatch_range, CpuI
   return rates[rates.size() / 2];
 }
 
-// The hybrid's actual NVFP4 gate|up dot over split planes: float32 vector SIMD (cold_fast_dot) for FLYX_DT_NVFP4,
+// The hybrid's actual NVFP4 gate|up dot over split planes: float32 vector SIMD (cold_split_f32_dot) for FLYX_DT_NVFP4,
 // and int8 ColdQ8 SIMD (cold_split_q8_dot on prepare_cold_q8 inputs) for FLYX_DT_GGML_NVFP4 (q8 rounds).
 double measure_exact(const uint8_t* plane, int threads, CpuIsa isa, int dtype) {
   if (dtype != FLYX_DT_NVFP4 && dtype != FLYX_DT_GGML_NVFP4) return 0;
@@ -511,14 +511,14 @@ double measure_exact(const uint8_t* plane, int threads, CpuIsa isa, int dtype) {
   std::atomic<float> sink{0};
   const double s = best_pass(threads, rows, [&](size_t first, size_t last) {
     thread_local std::vector<uint8_t> tmp;
-    if (dtype == FLYX_DT_NVFP4 && tmp.size() < cold_fast_scratch_bytes(kHidden))
-      tmp.resize(cold_fast_scratch_bytes(kHidden));
+    if (dtype == FLYX_DT_NVFP4 && tmp.size() < cold_split_scratch_bytes(kHidden))
+      tmp.resize(cold_split_scratch_bytes(kHidden));
     float sum = 0;
     for (size_t r = first; r < last; ++r) {
       if (dtype == FLYX_DT_GGML_NVFP4)
         sum += cold_split_q8_dot(FLYX_DT_GGML_NVFP4, payload + r * p_row, scales + r * s_row, xq.data(), kHidden, isa);
       else
-        sum += cold_fast_dot(dtype, payload + r * p_row, scales + r * s_row, x.data(), kHidden, tmp.data(), isa);
+        sum += cold_split_f32_dot(dtype, payload + r * p_row, scales + r * s_row, x.data(), kHidden, tmp.data(), isa);
     }
     sink.store(sum, std::memory_order_relaxed);
   });
@@ -617,8 +617,8 @@ void measure_hybrid_concurrent(const uint8_t* plane, int threads, CpuIsa isa, do
                 size_t pos = lo;
                 uint64_t done = 0;
                 thread_local std::vector<uint8_t> tmp;
-                if (dtype == FLYX_DT_NVFP4 && tmp.size() < cold_fast_scratch_bytes(kHidden))
-                  tmp.resize(cold_fast_scratch_bytes(kHidden));
+                if (dtype == FLYX_DT_NVFP4 && tmp.size() < cold_split_scratch_bytes(kHidden))
+                  tmp.resize(cold_split_scratch_bytes(kHidden));
                 const std::vector<float> in(kHidden, 1.f);
                 invoke_probe_worker_hook(1, t);
                 while (!stop.load(std::memory_order_relaxed)) {
@@ -629,7 +629,7 @@ void measure_hybrid_concurrent(const uint8_t* plane, int threads, CpuIsa isa, do
                       sum += cold_split_q8_dot(FLYX_DT_GGML_NVFP4, plane + w * p_row,
                                                plane + rows * p_row + w * s_row, xq_shared.data(), kHidden, isa);
                     else
-                      sum += cold_fast_dot(dtype, plane + w * p_row,
+                      sum += cold_split_f32_dot(dtype, plane + w * p_row,
                                            plane + rows * p_row + w * s_row, in.data(), kHidden, tmp.data(), isa);
                   }
                   sink.store(sum, std::memory_order_relaxed);

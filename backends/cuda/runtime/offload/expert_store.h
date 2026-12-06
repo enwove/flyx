@@ -109,8 +109,8 @@ void quantize_ggml_q8_0(const float* input, ColdQ8* out, int cols, CpuIsa limit 
 QuantDot cold_ggml_kernel(int dtype, int cols, CpuIsa limit, ExpertKernel* shared = nullptr, bool vnni = true);
 float cold_ggml_dot_scalar(int dtype, const uint8_t* row, const ColdQ8* x, int cols);
 // One hybrid worker's dot (cold_dot.cpp): the row's split planes (payload codes, then their scales) interleaved into
-// file blocks in `scratch` (at least cold_fast_scratch_bytes(cols)), then dotted against float `input` in float32, in
-// a fixed ascending K order. Only cold_fast_dot_type dtypes (whole 32/64-value blocks); 0.f otherwise (the pool
+// file blocks in `scratch` (at least cold_split_scratch_bytes(cols)), then dotted against float `input` in float32, in
+// a fixed ascending K order. Only cold_split_dot_type dtypes (whole 32/64-value blocks); 0.f otherwise (the pool
 // refuses such visits, so the GPU computes them). `limit` caps the SIMD used (the pool's expert_simd).
 // The hybrid workers' fast integer split-plane kernels (cold_q8.cpp): read Q8_0 and mapped GGML_NVFP4 split planes
 // directly with zero per-column copy or float32 dequantize, tiled across up to 8 ColdQ8 input rows at a time.
@@ -121,15 +121,15 @@ float cold_split_q8_dot(int dtype, const uint8_t* codes, const uint8_t* scales, 
                         CpuIsa limit = CpuIsa::avx512);
 // The hybrid workers' fast split-plane kernels for the remaining hybrid dtypes (cold_dot.cpp): Q4_K (zero-copy),
 // IQ1_S/IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS (ColdQ8 SIMD or scalar), and FLYX_DT_NVFP4 (float32 vector SIMD).
-bool cold_split_fast_project(int dtype, const uint8_t* payload, size_t payload_stride, const uint8_t* scales,
+bool cold_split_project(int dtype, const uint8_t* payload, size_t payload_stride, const uint8_t* scales,
                              size_t scale_stride, int c0, int c1, int cols, const ColdQ8* const* q8_in,
                              const float* const* f32_in, const int* out_rows, int n_rows, float gain, float* out,
                              size_t ld_out, uint8_t* scratch, CpuIsa limit = CpuIsa::avx512);
-// One hybrid worker's float-input split-plane dot (cold_dot.cpp): supports all 9 cold_fast_dot_type dtypes over mapped
+// One hybrid worker's float-input split-plane dot (cold_dot.cpp): supports all 9 cold_split_dot_type dtypes over mapped
 // split planes (payload codes, then scales) in ascending K order; returns 0.f on unsupported dtype or unaligned cols.
-float cold_fast_dot(int dtype, const uint8_t* codes, const uint8_t* scales, const float* input, int cols,
+float cold_split_f32_dot(int dtype, const uint8_t* codes, const uint8_t* scales, const float* input, int cols,
                     uint8_t* scratch, CpuIsa limit = CpuIsa::avx512);
-inline size_t cold_fast_scratch_bytes(int cols) { return size_t((cols + 31) / 32) * 34 + 32; }
+inline size_t cold_split_scratch_bytes(int cols) { return size_t((cols + 31) / 32) * 34 + 32; }
 // The CPU path's gate|up activation of n columns as situ_exact.h computes it (moe_situ=exact: within 8 ulp of float64);
 // built where nothing fuses its roundings (cold_q8.cpp).
 void cold_situ_exact(const float* gate, const float* up, int n, float beta, float linear_beta, float* out);
