@@ -435,9 +435,13 @@ struct Scheduler {
   std::vector<MeasuredTimeDiff>* measured_time_diffs = nullptr;
   bool ram_shared = true;
   double ram_bandwidth = 0;
-  double pruned_watermark = 0.0;
+  bool has_pruned_gap = false;
+  double pruned_gap_lo = 0.0;
+  double pruned_gap_hi = 0.0;
   bool* watermark_breached = nullptr;
   bool* breached_dev = nullptr;
+  double* breach_start = nullptr;
+  double* breach_bytes = nullptr;
 
   double t_gpu = 0, t_h2d = 0, t_d2h = 0, t_disk = 0, t_host = 0, t_cpu = 0, t_ram = 0;
   ScheduleScratch* s = nullptr;
@@ -499,6 +503,74 @@ struct Scheduler {
     return st.bytes;
   }
 
+  static void ram_insert_coalesced(std::vector<ScheduleScratch::RamInterval>& ram_used,
+                                   double seg_start, double seg_end, double add_rate) {
+    if (!(seg_end > seg_start + 1e-12) || !(add_rate > 0.0)) return;
+    // Maintain canonical sorted, disjoint, coalesced step function of occupied
+    // RAM bandwidth: contiguous equal-rate passes collapse to 1 interval in-place!
+    // By construction of ram_commit's next_event, (seg_start, seg_end) either
+    // lies completely inside ONE existing interval or completely inside a gap.
+    constexpr double kEps = 1e-9;
+    size_t pos = 0;
+    while (pos < ram_used.size() && ram_used[pos].end <= seg_start + kEps) ++pos;
+    if (pos < ram_used.size() && ram_used[pos].start <= seg_start + kEps &&
+        seg_end <= ram_used[pos].end + kEps) {
+      // Strictly inside ram_used[pos]: split into up to 3 pieces and add add_rate to middle.
+      const auto orig = ram_used[pos];
+      const bool has_left = (seg_start > orig.start + kEps);
+      const bool has_right = (seg_end < orig.end - kEps);
+      if (!has_left && !has_right) {
+        ram_used[pos].rate = orig.rate + add_rate;
+      } else if (has_left && !has_right) {
+        ram_used[pos].end = seg_start;
+        ram_used.insert(ram_used.begin() + ptrdiff_t(pos + 1), {seg_start, orig.end, orig.rate + add_rate});
+      } else if (!has_left && has_right) {
+        ram_used[pos].end = seg_end;
+        ram_used[pos].rate = orig.rate + add_rate;
+        ram_used.insert(ram_used.begin() + ptrdiff_t(pos + 1), {seg_end, orig.end, orig.rate});
+      } else {
+        ram_used[pos].end = seg_start;
+        ram_used.insert(ram_used.begin() + ptrdiff_t(pos + 1), {seg_start, seg_end, orig.rate + add_rate});
+        ram_used.insert(ram_used.begin() + ptrdiff_t(pos + 2), {seg_end, orig.end, orig.rate});
+      }
+    } else {
+      // Disjoint gap before ram_used[pos] (or after end): try direct in-place coalesce first!
+      const bool touch_left =
+          (pos > 0 && std::fabs(ram_used[pos - 1].end - seg_start) <= kEps &&
+           std::fabs(ram_used[pos - 1].rate - add_rate) <= kEps * std::max(1.0, add_rate));
+      const bool touch_right =
+          (pos < ram_used.size() && std::fabs(seg_end - ram_used[pos].start) <= kEps &&
+           std::fabs(ram_used[pos].rate - add_rate) <= kEps * std::max(1.0, add_rate));
+      if (touch_left && touch_right) {
+        ram_used[pos - 1].end = ram_used[pos].end;
+        ram_used.erase(ram_used.begin() + ptrdiff_t(pos));
+        return;
+      }
+      if (touch_left) {
+        ram_used[pos - 1].end = seg_end;
+        return;
+      }
+      if (touch_right) {
+        ram_used[pos].start = seg_start;
+        return;
+      }
+      ram_used.insert(ram_used.begin() + ptrdiff_t(pos), {seg_start, seg_end, add_rate});
+    }
+    // Local coalesce pass around `pos` so touching equal-rate neighbors always merge.
+    size_t lo = (pos > 0) ? (pos - 1) : 0;
+    size_t hi = std::min(ram_used.size(), pos + 4);
+    for (size_t i = lo; i + 1 < hi && i + 1 < ram_used.size();) {
+      if (std::fabs(ram_used[i].end - ram_used[i + 1].start) <= kEps &&
+          std::fabs(ram_used[i].rate - ram_used[i + 1].rate) <= kEps * std::max(1.0, ram_used[i].rate)) {
+        ram_used[i].end = ram_used[i + 1].end;
+        ram_used.erase(ram_used.begin() + ptrdiff_t(i + 1));
+        if (hi > 0) --hi;
+      } else {
+        ++i;
+      }
+    }
+  }
+
   double ram_commit(double t0, double ram_bytes, double dur_nominal) {
     auto& ram_used = s->ram_used;
     if (ram_bytes <= 0) return t0;
@@ -514,12 +586,13 @@ struct Scheduler {
       double used = 0;
       double next_event = std::numeric_limits<double>::infinity();
       for (const auto& iv : ram_used) {
-        if (iv.end <= cur) continue;
-        if (iv.start <= cur) {
+        if (iv.end <= cur + 1e-12) continue;
+        if (iv.start <= cur + 1e-12) {
           used += iv.rate;
           next_event = std::min(next_event, iv.end);
         } else {
           next_event = std::min(next_event, iv.start);
+          break;  // canonical sorted intervals: no later interval starts earlier
         }
       }
       const double effective = std::min(rho, std::max(0.0, ram_bandwidth - used));
@@ -538,7 +611,7 @@ struct Scheduler {
       if (next_event < std::numeric_limits<double>::infinity()) dt = std::min(dt, std::max(0.0, next_event - cur));
       if (!(dt > 0)) dt = dt_need;
       const double seg_end = cur + dt;
-      ram_used.push_back({cur, seg_end, effective});
+      ram_insert_coalesced(ram_used, cur, seg_end, effective);
       remaining -= effective * dt;
       cur = seg_end;
     }
@@ -871,12 +944,21 @@ struct Scheduler {
       }
       double end = start + dur;
       if (!ram_shared && stage_uses_ram(st.device)) {
-        if (start < pruned_watermark - 1e-9) {
+        const double rb = stage_ram_bytes(st);
+        end = std::max(end, ram_commit(start, rb, dur));
+        if (has_pruned_gap && pruned_gap_hi > pruned_gap_lo + 1e-9 &&
+            start < pruned_gap_hi - 1e-9 && end > pruned_gap_lo + 1e-9) {
           if (watermark_breached) *watermark_breached = true;
           const int d = static_cast<int>(st.device);
-          if (breached_dev && d >= 0 && d < 6) breached_dev[d] = true;
+          if (d >= 0 && d < 6) {
+            if (breached_dev) {
+              if (!breached_dev[d] && breach_start) breach_start[d] = start;
+              else if (breach_start) breach_start[d] = std::min(breach_start[d], start);
+              breached_dev[d] = true;
+            }
+            if (breach_bytes) breach_bytes[d] += rb;
+          }
         }
-        end = std::max(end, ram_commit(start, stage_ram_bytes(st), dur));
       }
       if (st.waits_for_weight_buffer) {
         slot_free[size_t(held_slot)] = end;
@@ -997,6 +1079,63 @@ bool sample_covers_layer_stages(const MeasuredStageSample& s, const std::vector<
     }
     if (stages[size_t(si)].precision != s.precision) return false;
     if (matched_out) matched_out->push_back(si);
+  }
+  return true;
+}
+
+// ONE shared zero-alloc whole-pass 1-to-1 stage-signature + multiplicity
+// coverage matcher used by BOTH formal price_chunks and streaming pre-check.
+template <typename ForEachStageFn>
+bool whole_pass_sample_covers_items(const MeasuredStageSample& s, ForEachStageFn&& for_each_stage) {
+  const size_t want_n = s.covered_stages.size();
+  if (want_n == 0) return false;
+  if (s.covered_devices.size() != want_n || s.covered_kernels.size() != want_n) return false;
+  for (size_t i = 0; i < want_n; ++i) {
+    if (s.covered_stages[i].empty() || s.covered_kernels[i].empty()) return false;
+  }
+  size_t total_items = 0;
+  bool all_named = true;
+  for_each_stage([&](const interfaces::WorkStage& st) {
+    if (st.stage_id.empty() || st.kernel.empty()) {
+      all_named = false;
+      return false;
+    }
+    ++total_items;
+    return true;
+  });
+  if (!all_named || total_items != want_n) return false;
+
+  // Exact 1-to-1 multiset bijection with O(1) stack memory and ZERO heap allocs:
+  // two multisets of equal cardinality are equal iff every distinct triple
+  // (stage_id, device, kernel) in s.covered_* has identical multiplicity in both!
+  for (size_t i = 0; i < want_n; ++i) {
+    bool seen = false;
+    for (size_t prev = 0; prev < i; ++prev) {
+      if (s.covered_stages[prev] == s.covered_stages[i] &&
+          s.covered_devices[prev] == s.covered_devices[i] &&
+          s.covered_kernels[prev] == s.covered_kernels[i]) {
+        seen = true;
+        break;
+      }
+    }
+    if (seen) continue;
+    size_t want_cnt = 0;
+    for (size_t j = i; j < want_n; ++j) {
+      if (s.covered_stages[j] == s.covered_stages[i] &&
+          s.covered_devices[j] == s.covered_devices[i] &&
+          s.covered_kernels[j] == s.covered_kernels[i]) {
+        ++want_cnt;
+      }
+    }
+    size_t got_cnt = 0;
+    for_each_stage([&](const interfaces::WorkStage& st) {
+      if (st.stage_id == s.covered_stages[i] && st.device == s.covered_devices[i] &&
+          st.kernel == s.covered_kernels[i]) {
+        ++got_cnt;
+      }
+      return true;
+    });
+    if (got_cnt != want_cnt) return false;
   }
   return true;
 }
@@ -1534,36 +1673,11 @@ PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const OffloadPlan&
   std::optional<double> wall_ms;
   if (!speed.measured_block_ms.empty()) {
     auto pass_covers_all_items = [&](const MeasuredStageSample& s) {
-      if (s.covered_stages.size() != sc.items.size() || s.covered_stages.empty()) return false;
-      if (s.covered_devices.size() != s.covered_stages.size()) return false;
-      if (s.covered_kernels.size() != s.covered_stages.size()) return false;
-      struct StageSig {
-        std::string id;
-        interfaces::WorkStage::Device dev;
-        std::string kern;
-      };
-      std::vector<StageSig> need;
-      need.reserve(sc.items.size());
-      for (const auto& it : sc.items) {
-        if (it.stage->stage_id.empty() || it.stage->kernel.empty()) return false;
-        need.push_back({it.stage->stage_id, it.stage->device, it.stage->kernel});
-      }
-      std::vector<char> matched(need.size(), 0);
-      for (size_t i = 0; i < s.covered_stages.size(); ++i) {
-        if (s.covered_stages[i].empty() || s.covered_kernels[i].empty()) return false;
-        bool ok = false;
-        for (size_t j = 0; j < need.size(); ++j) {
-          if (matched[j]) continue;
-          if (need[j].id != s.covered_stages[i]) continue;
-          if (need[j].dev != s.covered_devices[i]) continue;
-          if (need[j].kern != s.covered_kernels[i]) continue;
-          matched[j] = 1;
-          ok = true;
-          break;
+      return whole_pass_sample_covers_items(s, [&](auto&& visit) {
+        for (const auto& it : sc.items) {
+          if (!visit(*it.stage)) break;
         }
-        if (!ok) return false;
-      }
-      return true;
+      });
     };
     bool any_pass_work = false;
     double pass_ram_bytes = 0;
@@ -1680,7 +1794,9 @@ PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const OffloadPlan&
 void streaming_schedule_begin(StreamingSchedule& state, ScheduleScratch& scratch,
                               const OffloadPlan& placement, const std::optional<int>& buffer_count,
                               const SpeedTable& speed, int n_layers, int total_rows, int phase_ctx,
-                              int cpu_threads, const bool* forced_keep_dev) {
+                              int cpu_threads, const bool* forced_keep_dev,
+                              const double* forced_prefix_start,
+                              const double* forced_prefix_need_bytes) {
   state = StreamingSchedule{};
   state.vertical = (placement.order == interfaces::PrefillOrder::layer_by_layer);
   const bool has_shared_ram = is_measured_transfer_rate(speed.shared_ram_bytes_per_ms);
@@ -1690,8 +1806,11 @@ void streaming_schedule_begin(StreamingSchedule& state, ScheduleScratch& scratch
   state.phase_ctx = phase_ctx;
   state.cpu_threads = cpu_threads;
   state.n_layers = std::max(0, n_layers);
-  if (forced_keep_dev) {
-    for (int d = 0; d < 6; ++d) state.forced_keep_dev[d] = forced_keep_dev[d];
+  for (int d = 0; d < 6; ++d) {
+    state.forced_keep_dev[d] = forced_keep_dev ? forced_keep_dev[d] : false;
+    state.forced_prefix_start[d] = forced_prefix_start ? forced_prefix_start[d] : 0.0;
+    state.forced_prefix_need_bytes[d] = forced_prefix_need_bytes ? forced_prefix_need_bytes[d] : 0.0;
+    state.forced_prefix_end[d] = -1.0;
   }
   scratch.ram_used.clear();
   scratch.blocks.clear();
@@ -1754,9 +1873,13 @@ bool streaming_schedule_step(StreamingSchedule& state, ScheduleScratch& scratch,
     sch.last_chunk = is_last_chunk ? chunk.chunk : (chunk.chunk + 1);
     sch.ram_shared = state.ram_shared;
     sch.ram_bandwidth = state.ram_bandwidth;
-    sch.pruned_watermark = state.pruned_watermark;
+    sch.has_pruned_gap = state.has_pruned_gap;
+    sch.pruned_gap_lo = state.pruned_gap_lo;
+    sch.pruned_gap_hi = state.pruned_gap_hi;
     sch.watermark_breached = &state.watermark_breached;
     sch.breached_dev = state.breached_dev;
+    sch.breach_start = state.breach_start;
+    sch.breach_bytes = state.breach_bytes;
     sch.total_rows = state.total_rows;
     sch.phase_ctx = state.phase_ctx;
     sch.t_gpu = state.t_gpu;
@@ -1850,10 +1973,14 @@ bool streaming_schedule_step(StreamingSchedule& state, ScheduleScratch& scratch,
     }
   }
 
-  // Prune completed shared-RAM intervals after EVERY pass against the earliest
-  // timestamp at which any active/forced-keep channel can start (never held
-  // back by idle Phase-0 uploads; if a newly debuting channel ever enters below
-  // pruned_watermark, watermark_breached triggers an exact bounded restart).
+  // Prune completed shared-RAM intervals after EVERY pass using canonical
+  // coalesced intervals + bounded prefix-demand retention for any late-debuting
+  // retry channel:
+  // - Contiguous equal-rate passes collapse to 1 interval automatically in ram_commit.
+  // - Disjoint gapped retries retain ONLY the exact prefix [prefix_start, T_prefix]
+  //   accumulating `forced_prefix_need_bytes` free RAM capacity, and prune the dead
+  //   middle (T_prefix, active_prune_before) while tracking [pruned_gap_lo, pruned_gap_hi]
+  //   so any overlap is detected with 100% mathematical soundness.
   if (!state.ram_shared && !scratch.ram_used.empty()) {
     bool pass_used_dev[6] = {false, false, false, false, false, false};
     for (size_t i = 0; i < scratch.items.size(); ++i) {
@@ -1871,29 +1998,99 @@ bool streaming_schedule_step(StreamingSchedule& state, ScheduleScratch& scratch,
     }
     const double dev_clocks[6] = {state.t_gpu, state.t_cpu, state.t_h2d,
                                   state.t_d2h, state.t_disk, state.t_host};
-    double prune_before = std::numeric_limits<double>::infinity();
+    double active_prune_before = std::numeric_limits<double>::infinity();
+    bool any_waiting_prefix = false;
+    bool prefix_still_unfilled = false;
+    double keep_prefix_until = 0.0;
     for (int d = 0; d < 6; ++d) {
-      if (pass_used_dev[d] || state.main_root_used_dev[d] || state.forced_keep_dev[d]) {
-        prune_before = std::min(prune_before, dev_clocks[d]);
+      const bool active = pass_used_dev[d] || state.main_root_used_dev[d];
+      if (active) {
+        active_prune_before = std::min(active_prune_before, dev_clocks[d]);
+      }
+      if (state.forced_keep_dev[d]) {
+        if (dev_clocks[d] > state.forced_prefix_start[d] + 1e-9) {
+          // Channel `d` has debuted and advanced; its live clock bounds future work.
+          active_prune_before = std::min(active_prune_before, dev_clocks[d]);
+        } else {
+          any_waiting_prefix = true;
+          if (state.forced_prefix_end[d] < 0.0 && state.forced_prefix_need_bytes[d] > 0.0 &&
+              state.ram_bandwidth > 0.0) {
+            // Integrate cumulative free RAM capacity over canonical sorted ram_used
+            // from forced_prefix_start[d] up to the last interval's end (or active clock).
+            double t_cur = state.forced_prefix_start[d];
+            double free_acc = 0.0;
+            const double need_b = state.forced_prefix_need_bytes[d];
+            double t_found = -1.0;
+            for (const auto& iv : scratch.ram_used) {
+              if (iv.end <= t_cur + 1e-12) continue;
+              if (iv.start > t_cur + 1e-12) {
+                const double gap_cap = state.ram_bandwidth * (iv.start - t_cur);
+                if (free_acc + gap_cap >= need_b - 1e-9) {
+                  t_found = t_cur + std::max(0.0, need_b - free_acc) / state.ram_bandwidth;
+                  break;
+                }
+                free_acc += gap_cap;
+                t_cur = iv.start;
+              }
+              const double free_rate = std::max(0.0, state.ram_bandwidth - iv.rate);
+              if (free_rate > 1e-12) {
+                const double seg_cap = free_rate * (iv.end - t_cur);
+                if (free_acc + seg_cap >= need_b - 1e-9) {
+                  t_found = t_cur + std::max(0.0, need_b - free_acc) / free_rate;
+                  break;
+                }
+                free_acc += seg_cap;
+              }
+              t_cur = std::max(t_cur, iv.end);
+            }
+            if (t_found < 0.0 && std::isfinite(active_prune_before) && active_prune_before > t_cur + 1e-12) {
+              const double tail_cap = state.ram_bandwidth * (active_prune_before - t_cur);
+              if (free_acc + tail_cap >= need_b - 1e-9) {
+                t_found = t_cur + std::max(0.0, need_b - free_acc) / state.ram_bandwidth;
+              }
+            }
+            if (t_found >= 0.0) state.forced_prefix_end[d] = t_found;
+          }
+          if (state.forced_prefix_end[d] >= 0.0) {
+            keep_prefix_until = std::max(keep_prefix_until, state.forced_prefix_end[d]);
+          } else {
+            prefix_still_unfilled = true;
+          }
+        }
       }
     }
     for (double kv_end : scratch.prev_pass_kv_end) {
-      if (kv_end >= 0.0) prune_before = std::min(prune_before, kv_end);
+      if (kv_end >= 0.0) active_prune_before = std::min(active_prune_before, kv_end);
     }
-    if (std::isfinite(prune_before) && prune_before > 0.0) {
-      const double cut = prune_before - 1e-9;
-      size_t keep = 0;
-      double dropped_max_end = 0.0;
-      for (size_t i = 0; i < scratch.ram_used.size(); ++i) {
-        if (scratch.ram_used[i].end > cut) {
-          scratch.ram_used[keep++] = scratch.ram_used[i];
-        } else {
-          dropped_max_end = std::max(dropped_max_end, scratch.ram_used[i].end);
+    if (!prefix_still_unfilled && std::isfinite(active_prune_before) && active_prune_before > 0.0) {
+      const double cut_hi = active_prune_before - 1e-9;
+      const double cut_lo = any_waiting_prefix ? (keep_prefix_until - 1e-9) : -1.0;
+      if (cut_hi > cut_lo + 1e-9) {
+        size_t keep = 0;
+        double dropped_lo = std::numeric_limits<double>::infinity();
+        double dropped_hi = 0.0;
+        for (size_t i = 0; i < scratch.ram_used.size(); ++i) {
+          const auto& iv = scratch.ram_used[i];
+          const bool in_prefix = any_waiting_prefix && (iv.start < keep_prefix_until - 1e-9);
+          const bool in_tail = (iv.end > cut_hi);
+          if (in_prefix || in_tail) {
+            scratch.ram_used[keep++] = iv;
+          } else {
+            dropped_lo = std::min(dropped_lo, iv.start);
+            dropped_hi = std::max(dropped_hi, iv.end);
+          }
         }
-      }
-      if (keep < scratch.ram_used.size()) {
-        state.pruned_watermark = std::max(state.pruned_watermark, dropped_max_end);
-        scratch.ram_used.resize(keep);
+        if (keep < scratch.ram_used.size()) {
+          if (!state.has_pruned_gap) {
+            state.has_pruned_gap = true;
+            state.pruned_gap_lo = dropped_lo;
+            state.pruned_gap_hi = dropped_hi;
+          } else {
+            state.pruned_gap_lo = std::min(state.pruned_gap_lo, dropped_lo);
+            state.pruned_gap_hi = std::max(state.pruned_gap_hi, dropped_hi);
+          }
+          scratch.ram_used.resize(keep);
+        }
       }
     }
     state.max_ram_intervals = std::max(state.max_ram_intervals, scratch.ram_used.size());
@@ -1904,7 +2101,7 @@ bool streaming_schedule_step(StreamingSchedule& state, ScheduleScratch& scratch,
 bool has_matching_measured_block(const SpeedTable& speed, const OffloadPlan& placement,
                                  const std::string* precomputed_pkey, int n_layers, int cpu_threads,
                                  std::span<const PassShape> passes,
-                                 const std::vector<interfaces::LayerWork>* sample_pass_layers,
+                                 PassLayersLoader pass_loader, void* loader_ctx,
                                  std::string* matched_name) {
   if (speed.measured_block_ms.empty() || passes.empty()) return false;
   std::string local_pkey;
@@ -1924,27 +2121,29 @@ bool has_matching_measured_block(const SpeedTable& speed, const OffloadPlan& pla
         s.min_ms > s.max_ms + 1e-12) {
       continue;
     }
-    // Whole-layer block override: reuse exact sample_covers_layer_stages (0 allocs).
+    // Whole-layer block override: check EVERY actual matching pass via shared
+    // sample_covers_layer_stages (zero allocs).
     if (s.layer_index >= 0 && s.layer_index < n_layers && !s.timing_boundary.empty() &&
         s.covered_stages.size() >= 2 && finite_positive(s.max_ms)) {
-      bool scope_hit = false;
-      for (const auto& ps : passes) {
-        if (s.phase == ps.phase && sample_matches_scope(s, ps.context_pos, ps.context_pos + ps.rows, ps.rows)) {
-          scope_hit = true;
-          break;
+      for (size_t pi = 0; pi < passes.size(); ++pi) {
+        const auto& ps = passes[pi];
+        if (s.phase != ps.phase || !sample_matches_scope(s, ps.context_pos, ps.context_pos + ps.rows, ps.rows)) {
+          continue;
         }
+        if (pass_loader != nullptr) {
+          const auto* layers = pass_loader(loader_ctx, pi);
+          if (!layers || size_t(s.layer_index) >= layers->size()) continue;
+          if (!sample_covers_layer_stages(s, (*layers)[size_t(s.layer_index)].stages, nullptr)) continue;
+        }
+        if (matched_name) {
+          *matched_name = s.timing_boundary + "(layer=" + std::to_string(s.layer_index) + ")";
+        }
+        return true;
       }
-      if (!scope_hit) continue;
-      if (sample_pass_layers != nullptr && size_t(s.layer_index) < sample_pass_layers->size()) {
-        if (!sample_covers_layer_stages(s, (*sample_pass_layers)[size_t(s.layer_index)].stages, nullptr)) continue;
-      }
-      if (matched_name) {
-        *matched_name = s.timing_boundary + "(layer=" + std::to_string(s.layer_index) + ")";
-      }
-      return true;
+      continue;
     }
-    // Whole-pass wall override: reuse exact pass_covers_all_items requirements
-    // (0 allocs: exact size, non-empty stage_id/kernel, and 1-to-1 stage match).
+    // Whole-pass wall override: reuse the EXACT SAME whole_pass_sample_covers_items
+    // 1-to-1 stage-signature + multiplicity matcher across EVERY actual pass!
     if (s.layer_index < 0 &&
         ((s.timing_boundary.empty() && s.covered_stages.size() >= 2) || s.timing_boundary == "pass")) {
       if (s.phase != span_phase) continue;
@@ -1954,52 +2153,20 @@ bool has_matching_measured_block(const SpeedTable& speed, const OffloadPlan& pla
           s.covered_kernels.size() != s.covered_stages.size()) {
         continue;
       }
-      bool covered_valid = true;
-      for (size_t i = 0; i < s.covered_stages.size(); ++i) {
-        if (s.covered_stages[i].empty() || s.covered_kernels[i].empty()) {
-          covered_valid = false;
-          break;
-        }
-      }
-      if (!covered_valid) continue;
-      if (sample_pass_layers != nullptr) {
-        size_t n_upload = 0;
-        size_t n_non_upload = 0;
-        bool all_pass_stages_named = true;
-        for (const auto& lw : *sample_pass_layers) {
-          for (const auto& st : lw.stages) {
-            if (st.stage_id.empty() || st.kernel.empty()) {
-              all_pass_stages_named = false;
-              break;
-            }
-            if (is_upload_group_stage(st)) ++n_upload;
-            else ++n_non_upload;
-          }
-          if (!all_pass_stages_named) break;
-        }
-        if (!all_pass_stages_named) continue;
-        const size_t expected_items =
-            vertical ? (n_upload + passes.size() * n_non_upload) : (passes.size() * (n_upload + n_non_upload));
-        if (s.covered_stages.size() != expected_items) continue;
-        bool all_covered_exist = true;
-        for (size_t ci = 0; ci < s.covered_stages.size(); ++ci) {
-          bool found = false;
-          for (const auto& lw : *sample_pass_layers) {
-            for (const auto& st : lw.stages) {
-              if (st.stage_id == s.covered_stages[ci] && st.device == s.covered_devices[ci] &&
-                  st.kernel == s.covered_kernels[ci]) {
-                found = true;
-                break;
+      if (pass_loader != nullptr) {
+        const bool ok = whole_pass_sample_covers_items(s, [&](auto&& visit) {
+          for (size_t pi = 0; pi < passes.size(); ++pi) {
+            const auto* layers = pass_loader(loader_ctx, pi);
+            if (!layers) return;
+            for (const auto& lw : *layers) {
+              for (const auto& st : lw.stages) {
+                if (vertical && pi > 0 && is_upload_group_stage(st)) continue;
+                if (!visit(st)) return;
               }
             }
-            if (found) break;
           }
-          if (!found) {
-            all_covered_exist = false;
-            break;
-          }
-        }
-        if (!all_covered_exist) continue;
+        });
+        if (!ok) continue;
       }
       if (matched_name) {
         *matched_name = s.timing_boundary.empty() ? std::string("pass") : s.timing_boundary;

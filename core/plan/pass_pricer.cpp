@@ -441,9 +441,8 @@ PricedTime PassPricer::passes_time(const OffloadPlan& plan, std::span<const Pass
   static const std::string kUnitTag = "unit";
 
   // Check whether any measured_block_ms entry actually matches this candidate's
-  // real (placement_id, cpu_threads, phase, scope, stage coverage) directly on
-  // `passes` (zero allocations, zero scratch vector growth) before disabling
-  // StreamingSchedule.
+  // real (placement_id, cpu_threads, phase, scope, 1-to-1 stage signature +
+  // multiplicity across every actual pass) directly on `passes` (zero allocs).
   bool block_override_matches = false;
   std::string matched_block_name;
   if (passes.size() > 1 && !filtered_speed_.measured_block_ms.empty()) {
@@ -451,40 +450,52 @@ PricedTime PassPricer::passes_time(const OffloadPlan& plan, std::span<const Pass
     const std::string& pkey_ref = precomputed_pkey ? *precomputed_pkey : (local_pkey = make_placement_id(plan));
     if (has_measured_blocks_for(pkey_ref) &&
         has_matching_measured_block(filtered_speed_, plan, &pkey_ref, layers, baked_->cpu_threads, passes, nullptr,
-                                    &matched_block_name)) {
-      // Refine against pass 0's actual LayerWork stages using the exact same
-      // stage-coverage predicate as price_chunks (0 allocs).
+                                    nullptr, &matched_block_name)) {
       if (sc.per_pass_work.empty()) sc.per_pass_work.resize(1);
-      if (build_one_pass(passes[0], sc.per_pass_work[0], /*strip_weight_uploads=*/false)) {
-        matched_block_name.clear();
-        block_override_matches = has_matching_measured_block(filtered_speed_, plan, &pkey_ref, layers,
-                                                             baked_->cpu_threads, passes, &sc.per_pass_work[0],
-                                                             &matched_block_name);
-      } else {
-        return out;
-      }
+      struct PassLoaderCtx {
+        decltype(build_one_pass)* build;
+        std::span<const PassShape> passes;
+        std::vector<interfaces::LayerWork>* buf;
+        bool failed = false;
+      } loader_ctx{&build_one_pass, passes, &sc.per_pass_work[0], false};
+      auto loader = [](void* raw, size_t pi) -> const std::vector<interfaces::LayerWork>* {
+        auto* ctx = static_cast<PassLoaderCtx*>(raw);
+        if (ctx->failed || pi >= ctx->passes.size()) return nullptr;
+        if (!(*ctx->build)(ctx->passes[pi], *ctx->buf, /*strip_weight_uploads=*/false)) {
+          ctx->failed = true;
+          return nullptr;
+        }
+        return ctx->buf;
+      };
+      matched_block_name.clear();
+      block_override_matches = has_matching_measured_block(filtered_speed_, plan, &pkey_ref, layers,
+                                                           baked_->cpu_threads, passes, loader, &loader_ctx,
+                                                           &matched_block_name);
+      if (loader_ctx.failed) return out;
     }
   }
 
   // Exact O(n_layers) continuous-timeline streaming scheduler for all
   // multi-pass launches when no whole-block override matches this candidate:
   // preserves every resource clock, weight-buffer pool slot, vertical
-  // upload-group completion, shared-RAM interval, and cross-pass KV dependency
-  // identically to the full multi-pass DAG (zero model change at pass 16 vs 17
-  // or 32K passes). If a newly debuting channel ever enters below the pruned
-  // RAM watermark, restarts cleanly with that channel kept in prune_before
-  // (at most 4 RAM channels => strictly bounded retries, exact equivalence).
+  // upload-group completion, coalesced shared-RAM step function, and all
+  // cross-pass KV producers identically to the full multi-pass DAG. If a newly
+  // debuting channel ever enters a pruned RAM gap, restarts cleanly with exact
+  // prefix-demand retention for that channel (bounded retries, zero reallocation).
   if (passes.size() > 1 && !block_override_matches) {
     if (sc.per_pass_work.empty()) sc.per_pass_work.resize(1);
     int total_rows = 0;
     for (const auto& ps : passes) total_rows += ps.rows;
     bool forced_keep_dev[6] = {false, false, false, false, false, false};
+    double forced_prefix_start[6] = {0, 0, 0, 0, 0, 0};
+    double forced_prefix_need[6] = {0, 0, 0, 0, 0, 0};
     StreamingSchedule stream;
-    for (int attempt = 0; attempt < 7; ++attempt) {
+    for (int attempt = 0; attempt < 8; ++attempt) {
       any_estimate_routing = false;
       any_estimate_access = false;
       streaming_schedule_begin(stream, sc.schedule, plan, buffer_count_, filtered_speed_, layers, total_rows,
-                               passes.front().context_pos, baked_->cpu_threads, forced_keep_dev);
+                               passes.front().context_pos, baked_->cpu_threads, forced_keep_dev, forced_prefix_start,
+                               forced_prefix_need);
       for (size_t pi = 0; pi < passes.size(); ++pi) {
         const PassShape& shape = passes[pi];
         if (!build_one_pass(shape, sc.per_pass_work[0], /*strip_weight_uploads=*/false)) return out;
@@ -503,17 +514,32 @@ PricedTime PassPricer::passes_time(const OffloadPlan& plan, std::span<const Pass
         if (stream.watermark_breached) break;
       }
       if (!stream.watermark_breached) break;
-      bool added = false;
+      bool updated = false;
       for (int d = 0; d < 6; ++d) {
-        if (stream.breached_dev[d] && !forced_keep_dev[d]) {
+        if (!stream.breached_dev[d]) continue;
+        const double b_start = stream.breach_start[d];
+        const double b_bytes = std::max(0.0, stream.breach_bytes[d]);
+        if (!forced_keep_dev[d]) {
           forced_keep_dev[d] = true;
-          added = true;
+          forced_prefix_start[d] = b_start;
+          forced_prefix_need[d] = b_bytes;
+          updated = true;
+        } else {
+          forced_prefix_start[d] = std::min(forced_prefix_start[d], b_start);
+          forced_prefix_need[d] = std::max(forced_prefix_need[d] * 2.0, forced_prefix_need[d] + b_bytes);
+          updated = true;
         }
       }
-      if (!added) {
-        // Fallback safety: pin every RAM channel on the final pass if already set.
-        for (int d = 0; d < 6; ++d) forced_keep_dev[d] = true;
+      if (!updated || attempt == 6) {
+        for (int d = 0; d < 6; ++d) {
+          forced_keep_dev[d] = true;
+          forced_prefix_need[d] = 0.0;  // keep unpruned on final attempt so timeline is guaranteed exact
+        }
       }
+    }
+    if (stream.watermark_breached) {
+      out.missing = "streaming schedule: shared RAM timeline retry exhausted";
+      return out;
     }
     PhasePrice priced = streaming_schedule_finish(stream);
     if (!priced.ok) {

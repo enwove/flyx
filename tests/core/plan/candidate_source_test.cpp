@@ -731,7 +731,64 @@ void exact_l2_quote_binding_and_no_host_kv_broadcast() {
   err.clear();
   check(plan::CandidateSource::enumerate(host_baked, no_kv_parts_tbl, &err).empty() &&
             err.find("per-layer KV placement") != std::string::npos,
-        "host-KV bill without per-layer kv_part cells refuses instead of broadcasting write_kv_to_host");
+        "hosted-copy bill without per-layer copy widths refuses instead of broadcasting");
+
+  // Pinned kv_part capacity cell with copies == 0 (primary host-KV split only):
+  // MUST NOT infer write_kv_to_host or has_host_kv_copy!
+  {
+    auto split_be = make_backend();
+    split_be.seq_size = [](const plan::QuoteRequest&) -> std::optional<flyx_seq_size> {
+      flyx_seq_size s{};
+      s.device = 512ull << 20;
+      s.host = 512ull << 20;
+      s.pinned = 512ull << 20;
+      s.device_positions = 1024;
+      s.copies = 0;  // primary split only, no hosted copy
+      s.strata_from = 0;
+      return s;
+    };
+    const std::string split_start_id = plan::format_candidate_id(
+        1, 8, 1024, 0, 0, interfaces::PrefillOrder::pass_by_pass, interfaces::ColdExpertPath::gpu_reads_ram,
+        std::nullopt, 128);
+    split_be.supported_candidates = [](const flyx_seq_layout& layout) -> std::optional<std::vector<plan::QuoteRequest>> {
+      plan::QuoteRequest r;
+      r.layout = layout;
+      r.layout.strata_from = 0;
+      r.gpu_layers = 1;
+      r.gpu_experts_per_layer = 8;
+      r.rows_per_pass = 128;
+      r.order = interfaces::PrefillOrder::pass_by_pass;
+      r.cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
+      r.kv_full_precision_rows = 0;
+      r.committed_sessions = 1;
+      return std::vector<plan::QuoteRequest>{r};
+    };
+    plan::MemoryTable split_tbl(std::move(split_be));
+    auto entries = eight_experts();
+    plan::MemoryEntry kvp;
+    kvp.layer = 0;
+    kvp.kind = plan::MemoryEntry::Kind::kv_part;
+    kvp.location = plan::MemoryLocation::pinned_ram;
+    kvp.bytes = 16384;
+    kvp.borrowable = false;
+    entries.push_back(kvp);
+    TestMT::set_entries(split_tbl, std::move(entries));
+    TestMT::set_size_calculator(split_tbl, shape);
+    flyx_seq_layout split_layout{8192, 1024, FLYX_KV_AUTO, 2, 0, 0};
+    plan::QuoteRequest stay_split = stay_host;
+    stay_split.layout = split_layout;
+    stay_split.current_candidate_id = split_start_id;
+    err.clear();
+    const auto split_need = split_tbl.memory_needed(stay_split, &err);
+    check(split_need.has_value(), "primary-split kv_part stay quotes (" + err + ")");
+    plan::BakedState split_baked = baked();
+    split_baked.start_candidate_id = split_start_id;
+    err.clear();
+    const auto split_cands = plan::CandidateSource::enumerate(split_baked, split_tbl, &err);
+    check(split_cands.size() == 1 && !split_cands[0].write_kv_to_host && !split_cands[0].has_host_kv_copy,
+          "pinned kv_part capacity cell with hosted_copies=0 never infers write_kv_to_host or has_host_kv_copy (" +
+              err + ")");
+  }
 }
 
 void non_power_of_two_exact_fused_widths_preserved() {

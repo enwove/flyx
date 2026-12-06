@@ -168,14 +168,17 @@ struct ScheduleScratch {
   }
 };
 
-// Returns true iff at least one entry in speed.measured_block_ms can apply to
-// this placement across `passes` using the exact same formal scope and stage-
-// coverage rules as price_chunks (zero heap allocations). Sets *matched_name
-// when found.
+// Zero-alloc pass-layers callback for per-pass measured_block_ms coverage verification.
+using PassLayersLoader = const std::vector<interfaces::LayerWork>* (*)(void* ctx, size_t pass_idx);
+
+// Returns true iff at least one entry in speed.measured_block_ms applies to
+// this placement across the actual `passes` using the exact same formal scope
+// and 1-to-1 stage-signature + multiplicity coverage rules as price_chunks
+// (zero heap allocations). Sets *matched_name when found.
 bool has_matching_measured_block(const SpeedTable& speed, const OffloadPlan& placement,
                                  const std::string* precomputed_pkey, int n_layers, int cpu_threads,
                                  std::span<const PassShape> passes,
-                                 const std::vector<interfaces::LayerWork>* sample_pass_layers = nullptr,
+                                 PassLayersLoader pass_loader = nullptr, void* loader_ctx = nullptr,
                                  std::string* matched_name = nullptr);
 
 // Persistent cross-pass scheduler timeline for exact O(n_layers) streaming
@@ -193,9 +196,16 @@ struct StreamingSchedule {
   int n_layers = 0;
   bool main_root_used_dev[6] = {false, false, false, false, false, false};
   bool forced_keep_dev[6] = {false, false, false, false, false, false};
-  double pruned_watermark = 0.0;
+  double forced_prefix_start[6] = {0, 0, 0, 0, 0, 0};
+  double forced_prefix_need_bytes[6] = {0, 0, 0, 0, 0, 0};
+  double forced_prefix_end[6] = {-1, -1, -1, -1, -1, -1};
+  double pruned_gap_lo = 0.0;
+  double pruned_gap_hi = 0.0;
+  bool has_pruned_gap = false;
   bool watermark_breached = false;
   bool breached_dev[6] = {false, false, false, false, false, false};
+  double breach_start[6] = {0, 0, 0, 0, 0, 0};
+  double breach_bytes[6] = {0, 0, 0, 0, 0, 0};
   size_t max_ram_intervals = 0;
   bool has_estimates = false;
   bool all_proven = true;
@@ -207,7 +217,9 @@ struct StreamingSchedule {
 void streaming_schedule_begin(StreamingSchedule& state, ScheduleScratch& scratch,
                               const OffloadPlan& placement, const std::optional<int>& buffer_count,
                               const SpeedTable& speed, int n_layers, int total_rows, int phase_ctx,
-                              int cpu_threads, const bool* forced_keep_dev = nullptr);
+                              int cpu_threads, const bool* forced_keep_dev = nullptr,
+                              const double* forced_prefix_start = nullptr,
+                              const double* forced_prefix_need_bytes = nullptr);
 
 bool streaming_schedule_step(StreamingSchedule& state, ScheduleScratch& scratch,
                              const ChunkView& chunk, bool is_first_chunk, bool is_last_chunk,

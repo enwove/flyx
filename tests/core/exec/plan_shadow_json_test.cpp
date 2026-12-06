@@ -1616,13 +1616,16 @@ int main() {
         return out.valid;
       };
 
-      // Case (i): Primary host-KV split (pinned > 0, device_positions = 10, copy_host = 0, copies = 0).
-      // Must NOT set write_kv_to_host or has_host_kv_copy; primary KV is billed purely from gpu_kv_positions!
+      // Case (i): Primary host-KV split WITH explicit pinned kv_part capacity cell
+      // (pinned > 0, device_positions = 10, copy_host = 0, copies = 0).
+      // Pinned kv_part MUST NOT set write_kv_to_host or has_host_kv_copy; at context=9,
+      // rows=2 (kv_bytes_per_pos=64 -> 128 B total), PassPricer bills exact 64 B GPU
+      // kv_writeback + 64 B host kv_writeback_host (NOT 128 B host)!
       {
         ShadowSnapshot snap_primary = obs_snap;
         snap_primary.gpu_layers = 1;
         snap_primary.gpu_experts_per_layer = 0;
-        snap_primary.rows_per_pass = 1;
+        snap_primary.rows_per_pass = 2;
         snap_primary.seq_layout = flyx_seq_layout{256, 10, FLYX_KV_READ_ALL, 0, /*copy_host=*/0, 0};
         snap_primary.seq_size->device_positions = 10;
         snap_primary.seq_size->host = 16384;
@@ -1633,7 +1636,12 @@ int main() {
         e0.kind = plan::MemoryEntry::Kind::whole_layer;
         e0.location = plan::MemoryLocation::gpu;
         e0.bytes = 64ull << 20;
-        snap_primary.observed_entries = std::vector<plan::MemoryEntry>{e0};
+        plan::MemoryEntry kv_pinned;
+        kv_pinned.layer = 0;
+        kv_pinned.kind = plan::MemoryEntry::Kind::kv_part;
+        kv_pinned.location = plan::MemoryLocation::pinned_ram;
+        kv_pinned.bytes = 16384;
+        snap_primary.observed_entries = std::vector<plan::MemoryEntry>{e0, kv_pinned};
         snap_primary.observed_layout = snap_primary.seq_layout;
         snap_primary.observed_generation = snap_primary.generation;
 
@@ -1645,12 +1653,87 @@ int main() {
         const auto q_p = tbl_p.memory_needed(req_p, &perr);
         check(q_p.has_value() && !q_p->candidates.empty(), "shadow primary host-KV quotes (" + perr + ")");
         if (q_p && !q_p->candidates.empty()) {
-          const plan::BakedState bk_p = make_load_shadow_baked_state(snap_primary, req_p, *q_p, 1);
+          plan::BakedState bk_p = make_load_shadow_baked_state(snap_primary, req_p, *q_p, 2);
+          bk_p.layer_static[0].kv_bytes_per_pos = 64.0;
           std::string eerr;
           const auto cands_p = plan::CandidateSource::enumerate(bk_p, tbl_p, &eerr);
           check(!cands_p.empty() && !cands_p[0].write_kv_to_host && !cands_p[0].has_host_kv_copy,
-                "primary host-KV split (hosted_copies=0) does NOT set write_kv_to_host or has_host_kv_copy (" +
+                "primary host-KV split with pinned kv_part cell (hosted_copies=0) does NOT set write_kv_to_host or has_host_kv_copy (" +
                     eerr + ")");
+          if (!cands_p.empty()) {
+            interfaces::LayerWorkInput probe_in;
+            probe_in.layer_index = 0;
+            probe_in.placement.gpu_kv_positions = 10;
+            probe_in.placement.kv_bytes_per_pos = 64.0;
+            probe_in.shape.rows = 2;
+            probe_in.shape.context_pos = 9;
+            probe_in.shape.rows_per_pass = 2;
+            probe_in.shape.cpu_threads = 1;
+            interfaces::LayerWork probe_w;
+            check(real_layer_fn(0, probe_in, probe_w, nullptr), "primary split real_layer_fn probe builds");
+
+            plan::SpeedTable sp_p;
+            sp_p.version = 1;
+            std::string sp_diag;
+            for (const auto& st : probe_w.stages) {
+              if (st.device == interfaces::WorkStage::Device::pcie_d2h) {
+                plan::MeasurementSeries ds;
+                ds.varies = plan::MeasurementSeries::Varies::bytes;
+                ds.device = interfaces::WorkStage::Device::pcie_d2h;
+                ds.host_memory_class = plan::HostMemoryClass::pinned;
+                // 1 ms per byte so 64 B host D2H = 64.0 ms (vs 128.0 ms if write_kv_to_host leaked!)
+                ds.points.push_back(plan::MeasurementSeries::Point{0, 0, 0, 64.0, 64.0, 64.0, 4, 64.0});
+                ds.points.push_back(plan::MeasurementSeries::Point{0, 0, 0, 128.0, 128.0, 128.0, 4, 128.0});
+                plan::insert_measurement_series(sp_p, ds, &sp_diag);
+              } else if (st.device == interfaces::WorkStage::Device::pcie_h2d) {
+                plan::MeasurementSeries hs;
+                hs.varies = plan::MeasurementSeries::Varies::bytes;
+                hs.device = interfaces::WorkStage::Device::pcie_h2d;
+                hs.host_memory_class = plan::HostMemoryClass::pinned;
+                hs.points.push_back(plan::MeasurementSeries::Point{0, 0, 0, 1.0, 1e-6, 1e-6, 4, 1.0});
+                hs.points.push_back(plan::MeasurementSeries::Point{0, 0, 0, 1e9, 1e-6, 1e-6, 4, 1e9});
+                plan::insert_measurement_series(sp_p, hs, &sp_diag);
+              } else if (st.device == interfaces::WorkStage::Device::gpu) {
+                plan::MeasurementSeries gs;
+                gs.varies = plan::MeasurementSeries::Varies::rows;
+                gs.precision = st.precision;
+                gs.device = interfaces::WorkStage::Device::gpu;
+                gs.kernel = st.kernel;
+                gs.dims = st.dims;
+                gs.cpu_threads = 1;
+                gs.fixed_context_pos = 9;
+                // Give GPU kv_writeback 10.0 ms (only present if 64 B primary GPU write-back is kept!)
+                const double ms = (st.stage_id == "kv_writeback") ? 10.0 : 1e-6;
+                gs.points.push_back(plan::MeasurementSeries::Point{1, 9, 9, 1.0, ms, ms, 4, 1.0});
+                gs.points.push_back(plan::MeasurementSeries::Point{2, 9, 9, 1e18, ms, ms, 4, 1e18});
+                plan::insert_measurement_series(sp_p, gs, &sp_diag);
+              }
+            }
+            sp_p.copy_start_ms = {0.0, plan::TimeCountedBy::measurement, 4, "copy", false};
+            sp_p.sync_ms = {0.0, plan::TimeCountedBy::measurement, 4, "sync", false};
+
+            plan::PassPricer pricer_p(bk_p, sp_p, plan::BatchKind::single, real_layer_fn, 1);
+            // Verify resolved layer input & exact split: 64 B GPU kv_writeback + 64 B host kv_writeback_host!
+            std::vector<std::vector<interfaces::LayerWork>> built_p;
+            const std::array<plan::PassShape, 1> pass1 = {plan::PassShape{9, 2}};
+            check(pricer_p.build_passes_work(cands_p[0].plan, pass1, &cands_p[0], built_p) && !built_p.empty() &&
+                      !built_p[0].empty(),
+                  "primary split PassPricer builds real LayerWork");
+            double gpu_wb_b = 0.0, host_wb_b = 0.0;
+            if (!built_p.empty() && !built_p[0].empty()) {
+              for (const auto& st : built_p[0][0].stages) {
+                if (st.stage_id == "kv_writeback") gpu_wb_b += st.bytes;
+                if (st.stage_id == "kv_writeback_host") host_wb_b += st.bytes;
+              }
+            }
+            const plan::PricedTime pt_p = pricer_p.passes_time(cands_p[0].plan, pass1, nullptr, &cands_p[0]);
+            // GPU kv_writeback (10 ms) + host D2H kv_writeback_host (64 ms) overlap after attn_gpu -> 64.0 ms!
+            check(std::fabs(gpu_wb_b - 64.0) <= 1e-9 && std::fabs(host_wb_b - 64.0) <= 1e-9 && pt_p.ok &&
+                      std::fabs(pt_p.ms - 64.0) < 1e-3,
+                  "pinned kv_part at ctx=9, rows=2 splits strictly by gpu_kv_positions=10 into 64 B GPU + 64 B host (gpu=" +
+                      std::to_string(gpu_wb_b) + ", host=" + std::to_string(host_wb_b) + ", ms=" +
+                      std::to_string(pt_p.ms) + ", err=" + pt_p.missing + ")");
+          }
         }
       }
 

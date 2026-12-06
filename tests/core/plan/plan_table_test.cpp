@@ -1806,8 +1806,9 @@ void shared_ram_long_prompt_zero_alloc_and_bounded_scratch() {
   sp.copy_start_ms = {0.0, plan::TimeCountedBy::measurement, 4, "copy", false};
   sp.sync_ms = {0.0, plan::TimeCountedBy::measurement, 4, "sync", false};
   sp.graph_capture_ms = {0.5, plan::TimeCountedBy::measurement, 4, "gc", false};
-  // Include a same-placement, same-scope, wrong-stages whole-pass measured_block_ms
-  // entry to prove zero scratch growth and zero lookup allocations when rejected!
+  // Include BOTH a wrong-stages AND a repeated-single-valid-GPU-stage whole-pass
+  // measured_block_ms entry (matching exact total item count) to prove zero scratch
+  // growth and strictly zero lookup allocations when rejected by the 1-to-1 matcher!
   {
     plan::MeasuredStageSample wrong_pass;
     wrong_pass.batch = plan::BatchKind::single;
@@ -1828,6 +1829,27 @@ void shared_ram_long_prompt_zero_alloc_and_bounded_scratch() {
     wrong_pass.max_ms = 999.0;
     wrong_pass.sample_count = 4;
     sp.measured_block_ms.push_back(wrong_pass);
+
+    plan::MeasuredStageSample rep_pass;
+    rep_pass.batch = plan::BatchKind::single;
+    rep_pass.phase = plan::WorkPhase::prefill;
+    rep_pass.placement_id = plan::make_placement_id(p1);
+    rep_pass.timing_boundary = "pass";
+    rep_pass.kernel = "k_lbl_sram_a";
+    rep_pass.layer_index = -1;
+    rep_pass.cpu_threads = 1;
+    rep_pass.min_rows = 600;
+    rep_pass.max_rows = 600;
+    rep_pass.min_context_pos = 0;
+    rep_pass.max_context_pos = 600;
+    const size_t total_items = 2u + 600u * 2u * 2u;  // 2402 items across 600 passes
+    rep_pass.covered_stages.assign(total_items, "gpu");
+    rep_pass.covered_devices.assign(total_items, interfaces::WorkStage::Device::gpu);
+    rep_pass.covered_kernels.assign(total_items, "k_lbl_sram_a");
+    rep_pass.min_ms = 999.0;
+    rep_pass.max_ms = 999.0;
+    rep_pass.sample_count = 4;
+    sp.measured_block_ms.push_back(rep_pass);
   }
 
   auto lbl_into = [ld](int layer, const interfaces::LayerWorkInput& in, interfaces::LayerWork& out,
@@ -1866,6 +1888,7 @@ void shared_ram_long_prompt_zero_alloc_and_bounded_scratch() {
     {
       auto& up = alloc_stage();
       up.stage_id.assign("upload");
+      up.kernel.assign("k_lbl_sram_up");
       up.device = interfaces::WorkStage::Device::pcie_h2d;
       up.precision = FLYX_DT_BF16;
       up.bytes = in.placement.weight_upload_bytes.value_or(0.0);
@@ -1888,6 +1911,7 @@ void shared_ram_long_prompt_zero_alloc_and_bounded_scratch() {
     {
       auto& wb = alloc_stage();
       wb.stage_id.assign("kv_wb");
+      wb.kernel.assign("k_lbl_sram_wb");
       wb.device = interfaces::WorkStage::Device::pcie_d2h;
       wb.precision = FLYX_DT_BF16;
       wb.bytes = double(in.shape.rows) * 1024.0;
@@ -1931,6 +1955,140 @@ void shared_ram_long_prompt_zero_alloc_and_bounded_scratch() {
   check(g_allocs == 0, "600-pass lbl shared-RAM warmed lookup allocates strictly ZERO bytes");
   check(sc.allocated_bytes() == cold_bytes,
         "600-pass lbl shared-RAM PickScratch capacity unchanged after 600-pass lookups");
+
+  // Pass-600 newly debuting H2D retry under strictly ZERO heap allocations!
+  // 600 gapped CPU+GPU passes + Pass 600 root H2D, priced with pre-reserved scratch:
+  // bounded prefix-demand pruning keeps ram_used capacity unchanged (<= 32) and allocs == 0!
+  {
+    plan::BakedState bl;
+    bl.residency = {plan::LayerResidency{true, 0, 0}};
+    bl.layer_static = {plan::LayerStatic{0, 0, 0.0}};
+    bl.cpu_threads = 1;
+    plan::SpeedTable spl;
+    spl.version = 1;
+    std::string ldiag;
+    {
+      plan::MeasurementSeries cs;
+      cs.varies = plan::MeasurementSeries::Varies::context_length;
+      cs.precision = FLYX_DT_BF16;
+      cs.device = interfaces::WorkStage::Device::cpu;
+      cs.kernel = "k_zalloc_cpu";
+      cs.dims = ld;
+      cs.cpu_threads = 1;
+      cs.fixed_rows = 1;
+      cs.points.push_back(plan::MeasurementSeries::Point{1, 0, 0, 1.0, 10.0, 10.0, 4, 100.0});
+      cs.points.push_back(plan::MeasurementSeries::Point{1, 601, 601, 602.0, 10.0, 10.0, 4, 100.0});
+      check(plan::insert_measurement_series(spl, cs, &ldiag), "pass600-0alloc cpu inserts");
+
+      plan::MeasurementSeries gs;
+      gs.varies = plan::MeasurementSeries::Varies::context_length;
+      gs.precision = FLYX_DT_BF16;
+      gs.device = interfaces::WorkStage::Device::gpu;
+      gs.kernel = "k_zalloc_gpu";
+      gs.dims = ld;
+      gs.cpu_threads = 1;
+      gs.fixed_rows = 1;
+      gs.points.push_back(plan::MeasurementSeries::Point{1, 0, 0, 1.0, 2.0, 2.0, 4, 0.0});
+      gs.points.push_back(plan::MeasurementSeries::Point{1, 601, 601, 602.0, 2.0, 2.0, 4, 0.0});
+      check(plan::insert_measurement_series(spl, gs, &ldiag), "pass600-0alloc gpu inserts");
+
+      plan::MeasurementSeries hs;
+      hs.varies = plan::MeasurementSeries::Varies::bytes;
+      hs.device = interfaces::WorkStage::Device::pcie_h2d;
+      hs.host_memory_class = plan::HostMemoryClass::pinned;
+      hs.points.push_back(plan::MeasurementSeries::Point{0, 0, 0, 100.0, 10.0, 10.0, 4, 100.0});
+      check(plan::insert_measurement_series(spl, hs, &ldiag), "pass600-0alloc h2d inserts");
+    }
+    spl.shared_ram_bytes_per_ms = {10.0, plan::TimeCountedBy::measurement, 4, "ram", false};
+    spl.copy_start_ms = {0.0, plan::TimeCountedBy::measurement, 4, "copy", false};
+    spl.sync_ms = {0.0, plan::TimeCountedBy::measurement, 4, "sync", false};
+
+    auto gapped_into = [ld](int layer, const interfaces::LayerWorkInput& in, interfaces::LayerWork& out,
+                            std::vector<interfaces::WorkStage>* pool) -> bool {
+      out.valid = true;
+      out.error.clear();
+      out.layer_index = layer;
+      out.rows = in.shape.rows;
+      out.context_pos = in.shape.context_pos;
+      auto next_stage = [&]() -> interfaces::WorkStage& {
+        if (pool && !pool->empty()) {
+          out.stages.push_back(std::move(pool->back()));
+          pool->pop_back();
+        } else {
+          out.stages.emplace_back();
+        }
+        auto& ws = out.stages.back();
+        ws.stage_id.clear();
+        ws.kernel.clear();
+        ws.depends_on.clear();
+        ws.cpu_items.clear();
+        ws.bytes = 0;
+        ws.flops = 0;
+        ws.pinned_host = true;
+        ws.needs_copy_start = false;
+        ws.needs_sync = false;
+        ws.waits_for_weight_buffer = false;
+        ws.is_weight_upload_group = false;
+        ws.waits_for_prev_layer_gpu = false;
+        ws.reads_prior_pass_kv = false;
+        ws.releases_weight_buffer = false;
+        ws.writes_kv_for_next_pass = false;
+        ws.dims = ld;
+        return ws;
+      };
+      if (in.shape.context_pos < 600) {
+        auto& c = next_stage();
+        c.stage_id.assign("cpu_ram");
+        c.device = interfaces::WorkStage::Device::cpu;
+        c.precision = FLYX_DT_BF16;
+        c.kernel.assign("k_zalloc_cpu");
+        c.bytes = 100.0;
+        c.flops = double(in.shape.context_pos) + 1.0;
+        c.reads_prior_pass_kv = true;
+
+        auto& g = next_stage();
+        g.stage_id.assign("gpu_gap");
+        g.device = interfaces::WorkStage::Device::gpu;
+        g.precision = FLYX_DT_BF16;
+        g.kernel.assign("k_zalloc_gpu");
+        g.flops = double(in.shape.context_pos) + 1.0;
+        g.depends_on.push_back(0);
+        g.writes_kv_for_next_pass = true;
+      } else {
+        auto& h = next_stage();
+        h.stage_id.assign("late_h2d");
+        h.device = interfaces::WorkStage::Device::pcie_h2d;
+        h.precision = FLYX_DT_BF16;
+        h.bytes = 100.0;
+        h.pinned_host = true;
+      }
+      return true;
+    };
+
+    plan::OffloadPlan pl = plan(0, 1);
+    std::vector<plan::PassShape> passes601;
+    passes601.reserve(601);
+    for (int i = 0; i < 601; ++i) passes601.push_back(plan::PassShape{i, 1});
+    plan::PassPricer lpricer(bl, spl, plan::BatchKind::single, plan::LayerWorkIntoFn(gapped_into), 1);
+    plan::PassPricerScratch lsc;
+    lsc.reserve(1, 2, 0, 8, 2);
+    const std::vector<interfaces::LayerPlacementInput> pre_in = {lpricer.resolved_layer_input(pl, 0)};
+    const std::string pre_pk = plan::make_placement_id(pl);
+    // Warm stage pool & string buffers once, then verify cap unchanged & 0 allocs on retry!
+    const plan::PricedTime w0 =
+        lpricer.passes_time(pl, passes601, nullptr, nullptr, &lsc, pre_in, &pre_pk);
+    const size_t cap_after_warm = lsc.schedule.ram_used.capacity();
+    check(w0.ok && std::fabs(w0.ms - 7200.0) <= 1e-9 && cap_after_warm <= 32,
+          "pass-600 gapped retry warm succeeds at 7200 ms with ram_used cap <= 32 (cap=" +
+              std::to_string(cap_after_warm) + ")");
+    g_allocs = 0;
+    const plan::PricedTime r1 =
+        lpricer.passes_time(pl, passes601, nullptr, nullptr, &lsc, pre_in, &pre_pk);
+    const long retry_allocs = g_allocs;
+    check(r1.ok && std::fabs(r1.ms - 7200.0) <= 1e-9 && retry_allocs == 0 &&
+              lsc.schedule.ram_used.capacity() == cap_after_warm,
+          "pass-600 gapped late-H2D retry runs with strictly ZERO heap allocations and unchanged ram_used cap");
+  }
 }
 
 }  // namespace

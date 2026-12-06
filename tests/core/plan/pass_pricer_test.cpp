@@ -604,6 +604,173 @@ void streaming_bounded_ram_intervals_and_unrelated_measured_block() {
     check(t.ok && std::fabs(t.ms - 36.0) <= 1e-9,
           "17-pass candidate with unrelated/wrong-stages whole-pass measured_block_ms succeeds at exact 36 ms (ok=" +
               std::string(t.ok ? "true" : "false") + ", ms=" + std::to_string(t.ms) + ", err=" + t.missing + ")");
+
+    // Repeated single valid GPU stage in whole-pass measured_block_ms with the EXACT
+    // total item count (layer_by_layer: 2 uploads + 17 * 2 * (gpu + kv_wb) = 70 items)
+    // when every stage has a non-empty kernel: exact 1-to-1 multiplicity matcher MUST
+    // reject it so StreamingSchedule still succeeds at exact 36.0 ms!
+    {
+      auto all_named_fn = [layer_fn](int layer, const interfaces::LayerWorkInput& in) -> std::optional<interfaces::LayerWork> {
+        auto lw = layer_fn(layer, in);
+        if (lw) {
+          for (auto& st : lw->stages) {
+            if (st.stage_id == "upload") st.kernel = "k_stream_up";
+            if (st.stage_id == "kv_wb") st.kernel = "k_stream_wb";
+          }
+        }
+        return lw;
+      };
+      plan::SpeedTable sp_rep = sp;
+      plan::MeasuredStageSample rep_pass;
+      rep_pass.batch = plan::BatchKind::single;
+      rep_pass.phase = plan::WorkPhase::prefill;
+      rep_pass.placement_id = plan::make_placement_id(p);
+      rep_pass.timing_boundary = "pass";
+      rep_pass.kernel = "k_stream_gpu";
+      rep_pass.layer_index = -1;
+      rep_pass.cpu_threads = 1;
+      rep_pass.min_rows = 17;
+      rep_pass.max_rows = 17;
+      rep_pass.min_context_pos = 0;
+      rep_pass.max_context_pos = 17;
+      const size_t exact_items = 2u + 17u * 2u * 2u;  // 70 items
+      rep_pass.covered_stages.assign(exact_items, "gpu");
+      rep_pass.covered_devices.assign(exact_items, interfaces::WorkStage::Device::gpu);
+      rep_pass.covered_kernels.assign(exact_items, "k_stream_gpu");
+      rep_pass.min_ms = 99.0;
+      rep_pass.max_ms = 99.0;
+      rep_pass.sample_count = 4;
+      sp_rep.measured_block_ms.push_back(rep_pass);
+
+      plan::PassPricer pricer_rep(b, sp_rep, plan::BatchKind::single, all_named_fn, 2);
+      const plan::PricedTime t_rep = pricer_rep.passes_time(p, passes17);
+      check(t_rep.ok && std::fabs(t_rep.ms - 36.0) <= 1e-9,
+            "17-pass candidate with repeated single valid GPU stage in whole-pass measured_block_ms succeeds at exact 36 ms (ok=" +
+                std::string(t_rep.ok ? "true" : "false") + ", ms=" + std::to_string(t_rep.ms) + ", err=" +
+                t_rep.missing + ")");
+    }
+
+    // Pass-0 matches, Pass-1 differs: whole-pass override listing pass-0's stages
+    // twice MUST be rejected by BOTH formal price_chunks and streaming pre-check,
+    // while a whole-layer override matching ONLY pass 1's stages MUST be detected!
+    {
+      plan::BakedState b2;
+      b2.residency = {plan::LayerResidency{true, 0, 0}};
+      b2.layer_static = {plan::LayerStatic{0, 0, 0.0}};
+      b2.cpu_threads = 1;
+      plan::SpeedTable sp2;
+      sp2.version = 1;
+      std::string d2;
+      for (const char* kn : {"k_a", "k_b", "k_c"}) {
+        for (int ctx : {0, 1}) {
+          plan::MeasurementSeries gs;
+          gs.varies = plan::MeasurementSeries::Varies::rows;
+          gs.precision = FLYX_DT_BF16;
+          gs.device = interfaces::WorkStage::Device::gpu;
+          gs.kernel = kn;
+          gs.dims = ld;
+          gs.cpu_threads = 1;
+          gs.fixed_context_pos = ctx;
+          gs.points.push_back(plan::MeasurementSeries::Point{1, ctx, ctx, 10.0, 2.0, 2.0, 4, 0});
+          check(plan::insert_measurement_series(sp2, gs, &d2), "pass1-differs gpu series inserts");
+        }
+      }
+      auto diff_fn = [ld](int layer, const interfaces::LayerWorkInput& in) -> std::optional<interfaces::LayerWork> {
+        interfaces::LayerWork lw;
+        lw.layer_index = layer;
+        lw.rows = in.shape.rows;
+        lw.context_pos = in.shape.context_pos;
+        interfaces::WorkStage a;
+        a.stage_id = "stage_a";
+        a.device = interfaces::WorkStage::Device::gpu;
+        a.precision = FLYX_DT_BF16;
+        a.kernel = "k_a";
+        a.flops = 10.0;
+        a.dims = ld;
+        lw.stages.push_back(a);
+        interfaces::WorkStage second;
+        second.stage_id = (in.shape.context_pos == 0) ? "stage_b" : "stage_c";
+        second.device = interfaces::WorkStage::Device::gpu;
+        second.precision = FLYX_DT_BF16;
+        second.kernel = (in.shape.context_pos == 0) ? "k_b" : "k_c";
+        second.flops = 10.0;
+        second.depends_on.push_back(0);
+        second.dims = ld;
+        lw.stages.push_back(second);
+        return lw;
+      };
+      plan::OffloadPlan p2 = plan(0, 1);
+      std::vector<plan::PassShape> passes2 = {{0, 1}, {1, 1}};
+      // Whole-pass sample repeats pass-0's {stage_a, stage_b} twice -> pass 1 has stage_c -> MUST NOT match!
+      plan::MeasuredStageSample p0_only_pass;
+      p0_only_pass.batch = plan::BatchKind::single;
+      p0_only_pass.phase = plan::WorkPhase::prefill;
+      p0_only_pass.placement_id = plan::make_placement_id(p2);
+      p0_only_pass.timing_boundary = "pass";
+      p0_only_pass.kernel = "k_a";
+      p0_only_pass.layer_index = -1;
+      p0_only_pass.cpu_threads = 1;
+      p0_only_pass.min_rows = 2;
+      p0_only_pass.max_rows = 2;
+      p0_only_pass.min_context_pos = 0;
+      p0_only_pass.max_context_pos = 2;
+      p0_only_pass.covered_stages = {"stage_a", "stage_b", "stage_a", "stage_b"};
+      p0_only_pass.covered_devices = {interfaces::WorkStage::Device::gpu, interfaces::WorkStage::Device::gpu,
+                                      interfaces::WorkStage::Device::gpu, interfaces::WorkStage::Device::gpu};
+      p0_only_pass.covered_kernels = {"k_a", "k_b", "k_a", "k_b"};
+      p0_only_pass.min_ms = 55.0;
+      p0_only_pass.max_ms = 55.0;
+      p0_only_pass.sample_count = 4;
+      sp2.measured_block_ms.push_back(p0_only_pass);
+
+      plan::PassPricer pricer2(b2, sp2, plan::BatchKind::single, diff_fn, 1);
+      const plan::PricedTime streamed2 = pricer2.passes_time(p2, passes2);
+      std::vector<std::vector<interfaces::LayerWork>> w2;
+      check(pricer2.build_passes_work(p2, passes2, nullptr, w2), "pass1-differs DAG builds");
+      std::vector<plan::ChunkView> cv2;
+      for (size_t pi = 0; pi < passes2.size(); ++pi) {
+        cv2.push_back(plan::ChunkView{passes2[pi].context_pos, passes2[pi].context_pos + passes2[pi].rows,
+                                      passes2[pi].rows, &w2[pi], int(pi)});
+      }
+      const auto idx2 = plan::build_measurement_series_index(sp2);
+      plan::TimeSource ts2(sp2, plan::BatchKind::single);
+      const plan::PhasePrice full2 =
+          plan::price_chunks(cv2, p2, 1, sp2, idx2, nullptr, plan::WorkPhase::prefill, "u", "u", 1, nullptr, &ts2);
+      // 4 stages * 2 ms = 8.0 ms (NOT overridden to 55.0 ms!)
+      check(streamed2.ok && full2.ok && std::fabs(full2.ms - 8.0) <= 1e-9 && std::fabs(streamed2.ms - 8.0) <= 1e-9,
+            "pass-0-matches / pass-1-differs whole-pass override rejected identically by full DAG and streaming (streamed=" +
+                std::to_string(streamed2.ms) + ", full=" + std::to_string(full2.ms) + ")");
+
+      // Now add a whole-layer override matching ONLY pass 1 ({stage_a, stage_c} at ctx=[1,2]):
+      // has_matching_measured_block inspects pass 1 and MUST detect it so PassPricer applies 1.5 ms!
+      plan::MeasuredStageSample pass1_layer;
+      pass1_layer.batch = plan::BatchKind::single;
+      pass1_layer.phase = plan::WorkPhase::prefill;
+      pass1_layer.placement_id = plan::make_placement_id(p2);
+      pass1_layer.timing_boundary = "layer0_p1";
+      pass1_layer.kernel = "k_a";
+      pass1_layer.device = interfaces::WorkStage::Device::gpu;
+      pass1_layer.layer_index = 0;
+      pass1_layer.cpu_threads = 1;
+      pass1_layer.min_rows = 1;
+      pass1_layer.max_rows = 1;
+      pass1_layer.min_context_pos = 1;
+      pass1_layer.max_context_pos = 2;
+      pass1_layer.covered_stages = {"stage_a", "stage_c"};
+      pass1_layer.covered_devices = {interfaces::WorkStage::Device::gpu, interfaces::WorkStage::Device::gpu};
+      pass1_layer.covered_kernels = {"k_a", "k_c"};
+      pass1_layer.min_ms = 1.5;
+      pass1_layer.max_ms = 1.5;
+      pass1_layer.sample_count = 4;
+      sp2.measured_block_ms.push_back(pass1_layer);
+
+      plan::PassPricer pricer2_l(b2, sp2, plan::BatchKind::single, diff_fn, 1);
+      const plan::PricedTime t_p1 = pricer2_l.passes_time(p2, passes2);
+      // Pass 0 = 4.0 ms + Pass 1 overridden to 1.5 ms = 5.5 ms!
+      check(t_p1.ok && std::fabs(t_p1.ms - 5.5) <= 1e-9,
+            "pass-1-only whole-layer measured_block_ms detected across actual passes and applied at exact 5.5 ms (ms=" +
+                std::to_string(t_p1.ms) + ")");
+    }
   }
 
   // Genuinely matching whole-layer measured_block_ms entry: applies cleanly at <= 16 passes, refuses by name at 17 passes!
@@ -706,7 +873,7 @@ void streaming_late_new_channel_and_dual_kv_writeback() {
         c.precision = FLYX_DT_BF16;
         c.kernel = "k_late_cpu";
         c.bytes = 100.0;
-        c.flops = 100.0;
+        c.flops = double(in.shape.context_pos) + 1.0;
         c.dims = ld;
         lw.stages.push_back(c);
       } else {
@@ -742,6 +909,224 @@ void streaming_late_new_channel_and_dual_kv_writeback() {
     check(streamed.ok && full.ok && std::fabs(full.ms - 30.0) <= 1e-9 && std::fabs(streamed.ms - 30.0) <= 1e-9,
           "pass-2 newly debuting H2D channel catches watermark breach and matches full DAG at exact 30 ms (streamed=" +
               std::to_string(streamed.ms) + ", full=" + std::to_string(full.ms) + ")");
+  }
+
+  // Probe 1b: Pass-600 newly debuting H2D on 600 CONTIGUOUS CPU passes ([10*p, 10*p+10]).
+  // Coalescing collapses all 600 contiguous equal-rate intervals into 1 interval:
+  // exact 6010.0 ms, ZERO ram_used reallocation (cap unchanged <= 32, size <= 4)!
+  {
+    plan::BakedState b;
+    b.residency = {plan::LayerResidency{true, 0, 0}};
+    b.layer_static = {plan::LayerStatic{0, 0, 0.0}};
+    b.cpu_threads = 1;
+
+    plan::SpeedTable sp;
+    sp.version = 1;
+    std::string diag;
+    {
+      plan::MeasurementSeries cs;
+      cs.varies = plan::MeasurementSeries::Varies::context_length;
+      cs.precision = FLYX_DT_BF16;
+      cs.device = interfaces::WorkStage::Device::cpu;
+      cs.kernel = "k_late600_cpu";
+      cs.dims = ld;
+      cs.cpu_threads = 1;
+      cs.fixed_rows = 1;
+      cs.points.push_back(plan::MeasurementSeries::Point{1, 0, 0, 1.0, 10.0, 10.0, 4, 100.0});
+      cs.points.push_back(plan::MeasurementSeries::Point{1, 601, 601, 602.0, 10.0, 10.0, 4, 100.0});
+      check(plan::insert_measurement_series(sp, cs, &diag), "pass600-contig cpu series inserts");
+    }
+    {
+      plan::MeasurementSeries hs;
+      hs.varies = plan::MeasurementSeries::Varies::bytes;
+      hs.device = interfaces::WorkStage::Device::pcie_h2d;
+      hs.host_memory_class = plan::HostMemoryClass::pinned;
+      hs.points.push_back(plan::MeasurementSeries::Point{0, 0, 0, 100.0, 10.0, 10.0, 4, 100.0});
+      check(plan::insert_measurement_series(sp, hs, &diag), "pass600-contig h2d series inserts");
+    }
+    sp.shared_ram_bytes_per_ms = {10.0, plan::TimeCountedBy::measurement, 4, "ram", false};
+    sp.copy_start_ms = {0.0, plan::TimeCountedBy::measurement, 4, "copy", false};
+    sp.sync_ms = {0.0, plan::TimeCountedBy::measurement, 4, "sync", false};
+
+    auto contig_fn = [ld](int layer, const interfaces::LayerWorkInput& in) -> std::optional<interfaces::LayerWork> {
+      interfaces::LayerWork lw;
+      lw.layer_index = layer;
+      lw.rows = in.shape.rows;
+      lw.context_pos = in.shape.context_pos;
+      if (in.shape.context_pos < 600) {
+        interfaces::WorkStage c;
+        c.stage_id = "cpu_ram";
+        c.device = interfaces::WorkStage::Device::cpu;
+        c.precision = FLYX_DT_BF16;
+        c.kernel = "k_late600_cpu";
+        c.bytes = 100.0;
+        c.flops = double(in.shape.context_pos) + 1.0;
+        c.dims = ld;
+        lw.stages.push_back(c);
+      } else {
+        interfaces::WorkStage h;
+        h.stage_id = "late_h2d";
+        h.device = interfaces::WorkStage::Device::pcie_h2d;
+        h.precision = FLYX_DT_BF16;
+        h.bytes = 100.0;
+        h.pinned_host = true;
+        h.dims = ld;
+        lw.stages.push_back(h);
+      }
+      return lw;
+    };
+
+    plan::OffloadPlan p = plan(0, 1);
+    std::vector<plan::PassShape> passes;
+    passes.reserve(601);
+    for (int i = 0; i < 601; ++i) passes.push_back(plan::PassShape{i, 1});
+    plan::PassPricer pricer(b, sp, plan::BatchKind::single, contig_fn, 1);
+    plan::PassPricerScratch sc;
+    sc.reserve(1, 2, 0, 8, 2);
+    const size_t cap_before = sc.schedule.ram_used.capacity();
+    const plan::PricedTime streamed = pricer.passes_time(p, passes, nullptr, nullptr, &sc);
+    const size_t cap_after = sc.schedule.ram_used.capacity();
+    const size_t size_after = sc.schedule.ram_used.size();
+
+    std::vector<std::vector<interfaces::LayerWork>> all_work;
+    check(pricer.build_passes_work(p, passes, nullptr, all_work), "pass600-contig full DAG builds");
+    std::vector<plan::ChunkView> chunks;
+    for (size_t pi = 0; pi < passes.size(); ++pi) {
+      chunks.push_back(plan::ChunkView{passes[pi].context_pos, passes[pi].context_pos + passes[pi].rows,
+                                       passes[pi].rows, &all_work[pi], int(pi)});
+    }
+    const auto idx = plan::build_measurement_series_index(sp);
+    plan::TimeSource ts(sp, plan::BatchKind::single);
+    const plan::PhasePrice full =
+        plan::price_chunks(chunks, p, 1, sp, idx, nullptr, plan::WorkPhase::prefill, "u", "u", 1, nullptr, &ts);
+    std::printf("pass600 contiguous late-H2D: streamed=%.1f ms, full=%.1f ms, ram_used size=%zu, cap=%zu->%zu\n",
+                streamed.ms, full.ms, size_after, cap_before, cap_after);
+    check(streamed.ok && full.ok && std::fabs(full.ms - 6010.0) <= 1e-9 && std::fabs(streamed.ms - 6010.0) <= 1e-9,
+          "pass-600 contiguous late-H2D matches full DAG at exact 6010 ms");
+    check(cap_after == cap_before && cap_after <= 32 && size_after <= 4,
+          "pass-600 contiguous late-H2D keeps ram_used bounded with zero reallocation (size=" +
+              std::to_string(size_after) + ", cap=" + std::to_string(cap_after) + ")");
+  }
+
+  // Probe 1c: Pass-600 newly debuting H2D on 600 DISJOINT GAPPED CPU+GPU passes
+  // ([12*p, 12*p+10] CPU + [12*p+10, 12*p+12] GPU, 2 ms RAM gaps between passes).
+  // Tests BOTH full-bandwidth (10 ms -> 5 gaps) AND sub-bandwidth (20 ms -> 10 gaps,
+  // multi-retry doubling): exact makespan == full DAG AND ram_used cap UNCHANGED (<= 32)!
+  for (double h2d_dur : {10.0, 20.0}) {
+    plan::BakedState b;
+    b.residency = {plan::LayerResidency{true, 0, 0}};
+    b.layer_static = {plan::LayerStatic{0, 0, 0.0}};
+    b.cpu_threads = 1;
+
+    plan::SpeedTable sp;
+    sp.version = 1;
+    std::string diag;
+    {
+      plan::MeasurementSeries cs;
+      cs.varies = plan::MeasurementSeries::Varies::context_length;
+      cs.precision = FLYX_DT_BF16;
+      cs.device = interfaces::WorkStage::Device::cpu;
+      cs.kernel = "k_gap600_cpu";
+      cs.dims = ld;
+      cs.cpu_threads = 1;
+      cs.fixed_rows = 1;
+      cs.points.push_back(plan::MeasurementSeries::Point{1, 0, 0, 1.0, 10.0, 10.0, 4, 100.0});
+      cs.points.push_back(plan::MeasurementSeries::Point{1, 601, 601, 602.0, 10.0, 10.0, 4, 100.0});
+      check(plan::insert_measurement_series(sp, cs, &diag), "pass600-gapped cpu series inserts");
+
+      plan::MeasurementSeries gs;
+      gs.varies = plan::MeasurementSeries::Varies::context_length;
+      gs.precision = FLYX_DT_BF16;
+      gs.device = interfaces::WorkStage::Device::gpu;
+      gs.kernel = "k_gap600_gpu";
+      gs.dims = ld;
+      gs.cpu_threads = 1;
+      gs.fixed_rows = 1;
+      gs.points.push_back(plan::MeasurementSeries::Point{1, 0, 0, 1.0, 2.0, 2.0, 4, 0.0});
+      gs.points.push_back(plan::MeasurementSeries::Point{1, 601, 601, 602.0, 2.0, 2.0, 4, 0.0});
+      check(plan::insert_measurement_series(sp, gs, &diag), "pass600-gapped gpu series inserts");
+
+      plan::MeasurementSeries hs;
+      hs.varies = plan::MeasurementSeries::Varies::bytes;
+      hs.device = interfaces::WorkStage::Device::pcie_h2d;
+      hs.host_memory_class = plan::HostMemoryClass::pinned;
+      hs.points.push_back(plan::MeasurementSeries::Point{0, 0, 0, 100.0, h2d_dur, h2d_dur, 4, 100.0});
+      check(plan::insert_measurement_series(sp, hs, &diag), "pass600-gapped h2d series inserts");
+    }
+    sp.shared_ram_bytes_per_ms = {10.0, plan::TimeCountedBy::measurement, 4, "ram", false};
+    sp.copy_start_ms = {0.0, plan::TimeCountedBy::measurement, 4, "copy", false};
+    sp.sync_ms = {0.0, plan::TimeCountedBy::measurement, 4, "sync", false};
+
+    auto gapped_fn = [ld](int layer, const interfaces::LayerWorkInput& in) -> std::optional<interfaces::LayerWork> {
+      interfaces::LayerWork lw;
+      lw.layer_index = layer;
+      lw.rows = in.shape.rows;
+      lw.context_pos = in.shape.context_pos;
+      if (in.shape.context_pos < 600) {
+        interfaces::WorkStage c;
+        c.stage_id = "cpu_ram";
+        c.device = interfaces::WorkStage::Device::cpu;
+        c.precision = FLYX_DT_BF16;
+        c.kernel = "k_gap600_cpu";
+        c.bytes = 100.0;
+        c.flops = double(in.shape.context_pos) + 1.0;
+        c.reads_prior_pass_kv = true;
+        c.dims = ld;
+        lw.stages.push_back(c);
+
+        interfaces::WorkStage g;
+        g.stage_id = "gpu_gap";
+        g.device = interfaces::WorkStage::Device::gpu;
+        g.precision = FLYX_DT_BF16;
+        g.kernel = "k_gap600_gpu";
+        g.flops = double(in.shape.context_pos) + 1.0;
+        g.depends_on.push_back(0);
+        g.writes_kv_for_next_pass = true;
+        g.dims = ld;
+        lw.stages.push_back(g);
+      } else {
+        interfaces::WorkStage h;
+        h.stage_id = "late_h2d";
+        h.device = interfaces::WorkStage::Device::pcie_h2d;
+        h.precision = FLYX_DT_BF16;
+        h.bytes = 100.0;
+        h.pinned_host = true;
+        h.dims = ld;
+        lw.stages.push_back(h);
+      }
+      return lw;
+    };
+
+    plan::OffloadPlan p = plan(0, 1);
+    std::vector<plan::PassShape> passes;
+    passes.reserve(601);
+    for (int i = 0; i < 601; ++i) passes.push_back(plan::PassShape{i, 1});
+    plan::PassPricer pricer(b, sp, plan::BatchKind::single, gapped_fn, 1);
+    plan::PassPricerScratch sc;
+    sc.reserve(1, 2, 0, 8, 2);
+    const size_t cap_before = sc.schedule.ram_used.capacity();
+    const plan::PricedTime streamed = pricer.passes_time(p, passes, nullptr, nullptr, &sc);
+    const size_t cap_after = sc.schedule.ram_used.capacity();
+    const size_t size_after = sc.schedule.ram_used.size();
+
+    std::vector<std::vector<interfaces::LayerWork>> all_work;
+    check(pricer.build_passes_work(p, passes, nullptr, all_work), "pass600-gapped full DAG builds");
+    std::vector<plan::ChunkView> chunks;
+    for (size_t pi = 0; pi < passes.size(); ++pi) {
+      chunks.push_back(plan::ChunkView{passes[pi].context_pos, passes[pi].context_pos + passes[pi].rows,
+                                       passes[pi].rows, &all_work[pi], int(pi)});
+    }
+    const auto idx = plan::build_measurement_series_index(sp);
+    plan::TimeSource ts(sp, plan::BatchKind::single);
+    const plan::PhasePrice full =
+        plan::price_chunks(chunks, p, 1, sp, idx, nullptr, plan::WorkPhase::prefill, "u", "u", 1, nullptr, &ts);
+    std::printf("pass600 gapped late-H2D (dur=%.0f ms): streamed=%.1f ms, full=%.1f ms, ram_used size=%zu, cap=%zu->%zu\n",
+                h2d_dur, streamed.ms, full.ms, size_after, cap_before, cap_after);
+    check(streamed.ok && full.ok && std::fabs(full.ms - 7200.0) <= 1e-9 && std::fabs(streamed.ms - 7200.0) <= 1e-9,
+          "pass-600 gapped late-H2D matches full DAG at exact 7200 ms");
+    check(cap_after == cap_before && cap_after <= 32 && size_after <= 16,
+          "pass-600 gapped late-H2D keeps ram_used bounded with zero reallocation (size=" +
+              std::to_string(size_after) + ", cap=" + std::to_string(cap_after) + ")");
   }
 
   // Probe 2: 2 passes where pass 0 emits BOTH GPU kv_writeback (finishing at 21 ms)

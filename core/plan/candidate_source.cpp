@@ -235,9 +235,10 @@ std::vector<QuotedCandidate> CandidateSource::enumerate(const BakedState& baked,
         }
       }
       // Never broadcast a candidate-level hosted-copy flag across all layers:
-      // require real per-layer copy widths, per-layer kv_part cells, or explicit
-      // per-layer baked.layer_static.has_host_kv_copy when hosted copies exist.
-      if (bill_has_hosted_kv_copy && !bill_has_per_layer_copy_widths && !has_kv_part_entries &&
+      // require explicit per-layer copy widths or explicit per-layer
+      // baked.layer_static.has_host_kv_copy when hosted copies exist (never
+      // infer write-back or hosted copy presence from kv_part capacity entries).
+      if (bill_has_hosted_kv_copy && !bill_has_per_layer_copy_widths &&
           !baked_has_explicit_per_layer_hosted_copy) {
         any_missing_per_layer_kv = true;
         continue;
@@ -251,12 +252,9 @@ std::vector<QuotedCandidate> CandidateSource::enumerate(const BakedState& baked,
         double whole_pinned = 0, whole_pageable = 0, whole_disk = 0;
         int n_exp = 0;
         bool cold_pageable = false, cold_disk = false;
-        bool layer_kv_part_on_host = false;
         for (const auto& e : table.entries()) {
           if (e.drafter_id >= 0 || e.layer != l) continue;
-          if (e.kind == MemoryEntry::Kind::kv_part) {
-            if (e.location != MemoryLocation::gpu && e.bytes > 0) layer_kv_part_on_host = true;
-          } else if (e.kind == MemoryEntry::Kind::whole_layer) {
+          if (e.kind == MemoryEntry::Kind::whole_layer) {
             if (e.location == MemoryLocation::pinned_ram) whole_pinned += double(e.bytes);
             else if (e.location == MemoryLocation::pageable_ram) whole_pageable += double(e.bytes);
             else if (e.location == MemoryLocation::disk) whole_disk += double(e.bytes);
@@ -278,12 +276,13 @@ std::vector<QuotedCandidate> CandidateSource::enumerate(const BakedState& baked,
         if (!(copy_bpp > 0.0) && size_t(l) < baked.layer_static.size()) {
           copy_bpp = std::max(0.0, baked.layer_static[size_t(l)].host_kv_copy_bytes_per_pos);
         }
+        // Separate hosted KV copy presence & width come ONLY from explicit
+        // per-layer hosted-copy state (never inferred from kv_part capacity).
         const bool layer_has_hosted_copy =
-            bill_has_hosted_kv_copy ? (copy_bpp > 0.0 || layer_kv_part_on_host || baked_has_copy) : baked_has_copy;
-        // Primary-on-host override stays strictly explicit (baked.layer_static.write_kv_to_host
-        // or non-GPU kv_part when no hosted copy exists); never conflated from primary spill bytes.
-        const bool layer_kv_to_host =
-            baked_write_kv_to_host || (!bill_has_hosted_kv_copy && has_kv_part_entries && layer_kv_part_on_host);
+            bill_has_hosted_kv_copy ? (copy_bpp > 0.0 || baked_has_copy) : baked_has_copy;
+        // Primary KV splits strictly by gpu_kv_positions; write_kv_to_host stays
+        // strictly explicit baked_write_kv_to_host (never inferred from kv_part).
+        const bool layer_kv_to_host = baked_write_kv_to_host;
         if (layer_kv_to_host) any_layer_host_kv = true;
         if (layer_has_hosted_copy) any_layer_hosted_copy = true;
         const double whole_off = whole_pinned + whole_pageable + whole_disk;
@@ -311,7 +310,7 @@ std::vector<QuotedCandidate> CandidateSource::enumerate(const BakedState& baked,
   }
   if (out.empty()) {
     if (any_missing_per_layer_kv) {
-      return refuse("missing per-layer KV placement: host KV bill without per-layer kv_part entries");
+      return refuse("missing per-layer KV placement: hosted KV copy bill without per-layer copy widths");
     }
     if (any_missing_return_quote) {
       return refuse("missing exact L2 return quote to end_candidate_id (" + end_id + ")");
