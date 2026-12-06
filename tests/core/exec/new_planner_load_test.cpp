@@ -692,7 +692,7 @@ void named_refusals_no_hidden_retry() {
 void blocking2_admission_2192_vs_2048_and_authorization() {
   // Blocking 2a: exact 2,192 MiB (2 sessions + return fence) vs 2,048 MiB free
   // regression test: 1-session fits in L3 (1,516 <= 2,048), but full L4 bill is
-  // 1,000 + 2*500 + 16 + 176 = 2,192 MiB > 2,048 MiB -> L4 apply_plan refuses
+  // 1,000 + 2*500 + 16 + 176 = 2,192 MiB > 2,048 MiB -> L4 admit_plan refuses
   // BEFORE calling open_once!
   FakeRooms r;
   r.free_vram = 2048ull << 20;
@@ -880,17 +880,10 @@ void blocking3_no_hidden_retry_and_demoted_drafters() {
     check(q_dem->active_drafters.empty() && q_dem->candidates[0].device_bytes == r.device_weights &&
               q_dem->candidates[0].drafter_pcie_traffic.empty(),
           "Blocking 3b: quote_for_load excludes opts.demoted_drafters from re-quoting");
-    bool applied = false;
     std::string aerr;
-    check(d_table.apply_plan(q_dem->candidates[0].quote_version, q_dem->candidates[0].quote_id,
-                             [] { return true; },
-                             [&](const auto&, std::string*) {
-                               applied = true;
-                               return true;
-                             },
-                             fake_snapshot(r), &aerr) &&
-              applied,
-          "Blocking 3b: L4 apply_plan accepts demoted quote (" + aerr + ")");
+    check(d_table.admit_plan(q_dem->candidates[0].quote_version, q_dem->candidates[0].quote_id,
+                             fake_snapshot(r), &aerr).has_value(),
+          "Blocking 3b: L4 admit_plan accepts demoted quote (" + aerr + ")");
   }
 }
 
@@ -1443,6 +1436,10 @@ struct DelegatedBackendState {
   int fail_device_stats_after_calls = 0;  // if > 0, device_stats fails once device_stats_calls > this
   uint64_t est_weights = 0;
   uint64_t est_offload_pageable = 0;
+  std::vector<uint64_t> dense_layer_bytes;
+  uint64_t dense_pageable_per_layer = 0;
+  bool change_workspace_before_open = false;
+  int fresh_workspace_quotes = 0;
   uint64_t est_session = 0;
   uint64_t est_ws_fixed = 0;
   uint64_t post_open_weights = 0;
@@ -1485,6 +1482,7 @@ void reset_delegated(const flyx_backend_api* base) {
   };
   g_del.api.open = [](const flyx_model_desc* desc, const flyx_open_options* opts, flyx_bmodel** out) -> int {
     ++g_del.open_calls;
+    if (g_del.change_workspace_before_open && g_del.mem_used == g_del.dropped_mem_used) return FLYX_ERR_OOM;
     flyx_open_options effective = opts ? *opts : flyx_open_options{};
     if (g_del.force_open_gpu_layers >= 0) {
       effective.gpu_layers_plus_one = flyx_encode_cap(g_del.force_open_gpu_layers);
@@ -2671,7 +2669,7 @@ void round3_blocking2_failed_live_vram_refuses_pre_open() {
           "R3 B2a: refusal names unknown_room: " + err);
   }
 
-  // Unit check: MemoryTable::apply_plan directly refuses unknown VRAM when the
+  // Unit check: MemoryTable::admit_plan directly refuses unknown VRAM when the
   // bill requires VRAM, and succeeds when the bill requires 0 VRAM.
   {
     FakeRooms r;
@@ -2695,17 +2693,10 @@ void round3_blocking2_failed_live_vram_refuses_pre_open() {
     check(quoted.has_value(), "R3 B2b unit: quotes cleanly");
     if (quoted) {
       vram_known = false;
-      bool moved = false;
       std::string aerr;
-      const auto unk_snap = snap_getter();
-      const bool ok = tbl.apply_plan(
-          quoted->candidates[0].quote_version, quoted->candidates[0].quote_id, [] { return true; },
-          [&](const auto&, std::string*) {
-            moved = true;
-            return true;
-          },
-          unk_snap, &aerr);
-      check(!ok && !moved, "R3 B2b unit: unknown VRAM refuses apply_plan before move (" + aerr + ")");
+      const auto admitted = tbl.admit_plan(
+          quoted->candidates[0].quote_version, quoted->candidates[0].quote_id, snap_getter(), &aerr);
+      check(!admitted, "R3 B2b unit: unknown VRAM refuses admission (" + aerr + ")");
     }
   }
 }
@@ -3191,19 +3182,36 @@ void b5_real_host_offload_quotes_and_ranks() {
     g_del.mem_used = 768ull << 20;    // 768 MiB free VRAM -> fits 1x 512 MiB layer, offloads layer 1 (512 MiB)!
     g_del.post_open_weights = 512ull << 20;
     g_del.post_open_workspace = 16ull << 20;
-    g_del.post_open_seq_device = 64ull << 20;
-    g_del.api.estimate_load = [](const flyx_model_desc*, const flyx_open_options* oo, uint64_t, uint64_t,
+    g_del.est_session = g_del.post_open_seq_device = 64ull << 20;
+    g_del.dense_layer_bytes = {512ull << 20, 512ull << 20};
+    g_del.api.estimate_load = [](const flyx_model_desc*, const flyx_open_options* oo, uint64_t free_vram, uint64_t,
                                  flyx_load_estimate* out) -> int {
       *out = {};
-      const int gl = oo ? flyx_decode_cap(oo->gpu_layers_plus_one) : 2;
-      const int on_dev = (gl < 0 || gl >= 2) ? 2 : gl;
-      const int offloaded = 2 - on_dev;
-      out->weights_bytes = uint64_t(on_dev) * (512ull << 20);
-      out->offload_pinned_bytes = uint64_t(offloaded) * (512ull << 20);
-      out->offload_pageable_bytes = 0;
-      out->session_bytes = 64ull << 20;
+      const int layers = int(g_del.dense_layer_bytes.size());
+      const int on_dev = std::clamp(flyx_decode_cap(oo->gpu_layers_plus_one), 0, layers);
+      for (int l = 0; l < layers; ++l) {
+        const uint64_t bytes = g_del.dense_layer_bytes[size_t(l)];
+        if (l < on_dev) {
+          out->weights_bytes += bytes;
+        } else {
+          const uint64_t pageable = std::min(bytes, g_del.dense_pageable_per_layer);
+          out->offload_pageable_bytes += pageable;
+          out->offload_pinned_bytes += bytes - pageable;
+        }
+      }
+      out->session_bytes = g_del.est_session;
       out->prefill_fixed_bytes = 16ull << 20;
-      out->prefill_row_bytes = 0;
+      if (g_del.change_workspace_before_open) {
+        if (free_vram == (704ull << 20)) {
+          out->prefill_fixed_bytes = 640ull << 20;
+          ++g_del.fresh_workspace_quotes;
+        } else if (on_dev == 0 && g_del.drop_vram_after_calls == 0) {
+          // Let the initial quote read 768 MiB. The next snapshot belongs to
+          // admission, where both the live room and the sizing bill change.
+          g_del.drop_vram_after_calls = g_del.device_stats_calls + 1;
+          g_del.dropped_mem_used = g_del.mem_total - (704ull << 20);
+        }
+      }
       return 0;
     };
   };
@@ -3237,7 +3245,7 @@ void b5_real_host_offload_quotes_and_ranks() {
           "B5 E2E (A): refusal proves real 512 MiB (5.36871e+08B) weight_upload on layer=1: " + err);
   }
 
-  // Case B: Contradicted PCIe H2D series (rule a violation: larger transfer faster than smaller) refuses
+  // Case B: Contradicted PCIe H2D series (larger transfer faster than smaller) refuses
   // pre-open on the exact 512 MiB weight_upload transfer (proving measured transfer pricing is active!).
   {
     ScopedEnv on_guard(env::kUseNewPlanner, "1");
@@ -3245,11 +3253,11 @@ void b5_real_host_offload_quotes_and_ranks() {
     configure_offload_delegate();
     plan::SpeedTable speed_broken = speed_gpu1_base;
     speed_broken.pcie.h2d_pinned.clear();
-    // 1 MiB at 1e5 B/ms (~10.5 ms) vs 64 MiB at 1e9 B/ms (~0.067 ms) -> rule(a) contradiction!
+    // 1 MiB at 1e5 B/ms (~10.5 ms) vs 512 MiB at 1e9 B/ms (~0.54 ms) violates rule (a).
     speed_broken.pcie.h2d_pinned.push_back(
         {1.0 * (1 << 20), {1.0e5, plan::TimeCountedBy::measurement, 4, "pcie", false}});
     speed_broken.pcie.h2d_pinned.push_back(
-        {64.0 * (1 << 20), {1.0e9, plan::TimeCountedBy::measurement, 4, "pcie", false}});
+        {512.0 * (1 << 20), {1.0e9, plan::TimeCountedBy::measurement, 4, "pcie", false}});
     Engine e;
     e.set_speed_table_for_test(speed_broken, stage_kernels);
     std::string err;
@@ -3280,6 +3288,89 @@ void b5_real_host_offload_quotes_and_ranks() {
     const auto& lr = e.loaded_layer_residency();
     check(lr.size() == 2 && lr[0].dense_on_device && !lr[1].dense_on_device,
           "B5 E2E (C): loaded_layer_residency records layer 0 GPU-resident and layer 1 host-offloaded");
+  }
+
+  const plan::SpeedTableValue rate{1.6e7, plan::TimeCountedBy::measurement, 4, "pcie", false};
+  for (const uint64_t pageable_mib : {512ull, 256ull}) {
+    ScopedEnv on_guard(env::kUseNewPlanner, "1");
+    os::ScopedHostMemoryForTest hm_guard([fixed_hm]() { return fixed_hm; });
+    configure_offload_delegate();
+    g_del.dense_pageable_per_layer = pageable_mib << 20;
+    plan::SpeedTable speed = speed_gpu1_base;
+    speed.pcie.h2d_pinned.clear();
+    speed.pcie.h2d_pageable = {{double(pageable_mib << 20), rate}};
+    if (pageable_mib != 512) {
+      Engine missing_pinned;
+      missing_pinned.set_speed_table_for_test(speed, stage_kernels);
+      std::string missing_err;
+      check(!missing_pinned.load(model_path, eo, &missing_err) && g_del.open_calls == 0 &&
+                missing_err.find("pinned, bytes=2.68435e+08") != std::string::npos,
+            "B5: mixed upload still requires the separate 256 MiB pinned transfer (" + missing_err + ")");
+      speed.pcie.h2d_pinned = {{256.0 * (1 << 20), rate}};
+    }
+    Engine e;
+    e.set_speed_table_for_test(speed, stage_kernels);
+    std::string err;
+    const bool ok = e.load(model_path, eo, &err);
+    check(ok && g_del.open_calls == 1 && g_del.observed_gpu_layers == 1,
+          "B5: 512 MiB offload with " + std::to_string(pageable_mib) + " MiB pageable uses its quoted lanes (" + err +
+              ")");
+  }
+
+  {
+    ScopedEnv on_guard(env::kUseNewPlanner, "1");
+    os::ScopedHostMemoryForTest hm_guard([fixed_hm]() { return fixed_hm; });
+    configure_offload_delegate();
+    g_del.change_workspace_before_open = true;
+    plan::SpeedTable speed = speed_gpu1_base;
+    speed.pcie.h2d_pinned = {{512.0 * (1 << 20), rate}};
+    Engine e;
+    e.set_speed_table_for_test(speed, stage_kernels);
+    std::string err;
+    const bool ok = e.load(model_path, eo, &err);
+    check(!ok && g_del.open_calls == 0 && g_del.fresh_workspace_quotes > 0 &&
+              err.find("live bill state changed") != std::string::npos,
+          "B6: admission re-quotes 640 MiB workspace at 704 MiB free and refuses before open (" + err + ")");
+  }
+
+  {
+    ScopedEnv on_guard(env::kUseNewPlanner, "1");
+    os::ScopedHostMemoryForTest hm_guard([fixed_hm]() { return fixed_hm; });
+    configure_offload_delegate();
+    g_del.dense_layer_bytes = {512ull << 20, 64ull << 20};
+    g_del.mem_used = g_del.mem_total - (128ull << 20);
+    g_del.post_open_weights = 0;
+    g_del.est_session = g_del.post_open_seq_device = 16ull << 20;
+    plan::SpeedTable speed = build_real_model_speed_table(model_path, 2, 64, 128, stage_kernels, /*gpu_layers=*/0);
+    const auto measured = [](double bytes, double ms) {
+      return plan::PcieRates::Point{bytes, {bytes / ms, plan::TimeCountedBy::measurement, 4, "pcie", false}};
+    };
+    // KV chunks fit first. Layer 1 saves more per byte than layer 0,
+    // but adding layer 1 alone cannot be expressed by gpu_layers.
+    speed.pcie.h2d_pinned = {measured(4096, 0.1), measured(64.0 * (1 << 20), 8.0),
+                            measured(512.0 * (1 << 20), 32.0)};
+    auto trace_eo = eo;
+    trace_eo.plan_trace_path = (tmp_dir / "prefix.jsonl").string();
+    Engine e;
+    e.set_speed_table_for_test(speed, stage_kernels);
+    std::string err;
+    const bool ok = e.load(model_path, trace_eo, &err);
+    check(ok && g_del.open_calls == 1 && g_del.observed_gpu_layers == 0,
+          "B7: 128 MiB free with 512/64 MiB layers opens with gpu_layers=0 (" + err + ")");
+    const auto& lr = e.loaded_layer_residency();
+    check(lr.size() == 2 && !lr[0].dense_on_device && !lr[1].dense_on_device,
+          "B7: the admitted quote has both dense layers off-device");
+    std::ifstream trace(trace_eo.plan_trace_path);
+    for (std::string line; std::getline(trace, line);) {
+      const auto record = nlohmann::json::parse(line);
+      if (record.value("type", "") != "choose_residency") continue;
+      const auto& layers = record.at("layers");
+      check(record.at("ok") == true && layers.size() == 2 && !layers[0].at("dense_on_device").get<bool>() &&
+                !layers[1].at("dense_on_device").get<bool>(),
+            "B7: choose_residency selected the same executable host-only prefix");
+      return;
+    }
+    check(false, "B7: load logged the successful residency choice");
   }
 }
 

@@ -469,8 +469,8 @@ std::optional<std::string> MemoryTable::check_entries(const std::vector<MemoryEn
   }
   // Duplicate coordinates within one model scope are rejected; distinct
   // scopes (different drafter_id) may each hold their own (layer, expert).
-  // Multi-tier kv_part entries on distinct locations (device / pinned /
-  // pageable tiers of the same layer) are explicitly allowed.
+  // KV can occupy several tiers. A streamed dense layer can have one cell
+  // for its pinned weights and another for its pageable weights.
   for (size_t i = 0; i < entries.size(); ++i) {
     for (size_t j = i + 1; j < entries.size(); ++j) {
       const auto& a = entries[i];
@@ -478,6 +478,11 @@ std::optional<std::string> MemoryTable::check_entries(const std::vector<MemoryEn
       if (a.drafter_id != b.drafter_id) continue;
       if (a.kind == b.kind && a.layer == b.layer && a.expert == b.expert && a.table == b.table) {
         if (a.kind == MemoryEntry::Kind::kv_part && a.location != b.location) continue;
+        const bool split_host_weights =
+            a.kind == MemoryEntry::Kind::whole_layer &&
+            ((a.location == MemoryLocation::pinned_ram && b.location == MemoryLocation::pageable_ram) ||
+             (a.location == MemoryLocation::pageable_ram && b.location == MemoryLocation::pinned_ram));
+        if (split_host_weights) continue;
         return std::string("duplicate matrix cell in one model scope");
       }
     }
@@ -836,8 +841,7 @@ std::optional<MemoryNeeded::CandidateQuote> MemoryTable::read_issued_quote_check
     if (refuse_reason) *refuse_reason = reason;
     return std::nullopt;
   };
-  // Bracket with caller-supplied resource snapshots (before AND after re-quote): never move on stale headroom,
-  // and never call backend_.resource_snapshot inside core/plan.
+  // Caller-supplied resource snapshots bracket the sizing query and catch stale headroom.
   std::optional<AvailableMemory> snap_before = snap_before_in;
   if (!snap_before) {
     if (last_snapshot_) {
@@ -877,9 +881,20 @@ std::optional<MemoryNeeded::CandidateQuote> MemoryTable::read_issued_quote_check
   if (rit == issued_requests_.end()) {
     return refuse("unknown quote origin: no issued request for quote_id at current epoch");
   }
-  // Live revalidation under the apply barrier: re-query the live backend and
-  // verify byte-for-byte equality. Any live bill change advances the epoch,
-  // clears the ledger, and refuses naming the live change.
+  if (revalidated_sizing) {
+    const auto& fresh_request = revalidated_sizing->request;
+    const auto& issued_request = rit->second;
+    if (!same_placement_for_support(fresh_request, issued_request) ||
+        fresh_request.device_positions_per_cache != issued_request.device_positions_per_cache ||
+        fresh_request.copy_host_per_cache != issued_request.copy_host_per_cache ||
+        fresh_request.committed_sessions != issued_request.committed_sessions ||
+        fresh_request.pre_open != issued_request.pre_open ||
+        fresh_request.current_candidate_id != issued_request.current_candidate_id) {
+      return refuse("fresh sizing does not match the issued placement");
+    }
+  }
+  // Under the caller's barrier, compare the fresh observation with the issued bill.
+  // A live bill change advances the epoch, clears the ledger and refuses the old bill.
   const auto dit = issued_demoted_.find(quote_id);
   const std::vector<int>& quote_demoted = dit != issued_demoted_.end() ? dit->second : demoted_;
   const std::vector<int> active_before = compute_active_drafters(entries_, quote_demoted);
@@ -1000,6 +1015,29 @@ bool MemoryTable::check_plan(
       .has_value();
 }
 
+std::optional<MemoryNeeded::CandidateQuote> MemoryTable::admit_plan(
+    uint64_t quote_version, const std::string& quote_id,
+    const std::optional<AvailableMemory>& snap_before,
+    std::string* refuse_reason,
+    bool is_settle,
+    std::optional<uint64_t> return_fence_override,
+    std::optional<uint64_t> live_device_free,
+    std::optional<uint64_t> live_pinned_free,
+    std::optional<uint64_t> live_pageable_free,
+    std::optional<int> override_sessions,
+    bool /*perform_move*/,
+    const std::optional<AvailableMemory>* snap_after_in,
+    const ObservedCandidateSizing* revalidated_sizing) const {
+  if (refuse_reason) refuse_reason->clear();
+  if (shadow_only_) {
+    if (refuse_reason) *refuse_reason = "frozen shadow quote cannot authorize apply or settle: live authority ledger required";
+    return std::nullopt;
+  }
+  return validated_plan_for_apply(quote_version, quote_id, [] { return true; }, snap_before, snap_after_in,
+                                  is_settle, return_fence_override, live_device_free, live_pinned_free,
+                                  live_pageable_free, override_sessions, refuse_reason, revalidated_sizing);
+}
+
 bool MemoryTable::apply_plan(
     uint64_t quote_version, const std::string& quote_id,
     const std::function<bool()>& barrier_held,
@@ -1117,6 +1155,17 @@ std::optional<MemoryNeeded::CandidateQuote> MemoryTable::validated_plan_for_appl
                                                         : "combined host headroom short"));
   }
   return resolved;
+}
+
+MemoryTable::ApplyObservation MemoryTable::verify_applied_plan(
+    const MemoryNeeded::CandidateQuote& admitted, uint64_t observed_epoch, const std::string& candidate_id,
+    const std::string& quote_id, const AvailableMemory& room, bool require_pinned_room) {
+  if (observed_epoch <= admitted.quote_version) return ApplyObservation::stale_epoch;
+  if (candidate_id != admitted.candidate_id) return ApplyObservation::wrong_candidate;
+  if (quote_id != admitted.quote_id) return ApplyObservation::wrong_quote;
+  if (!room.free_vram_known || (require_pinned_room && !room.pinned_host_budget) || !room.pageable_host_budget)
+    return ApplyObservation::unknown_room;
+  return ApplyObservation::verified;
 }
 
 bool MemoryTable::is_current(const MemoryNeeded& quote, const std::optional<AvailableMemory>& snap) const {
@@ -1674,6 +1723,7 @@ std::optional<MemoryNeeded> MemoryTable::quote_one(const QuoteRequest& req,
   qc.prior_session_pinned_ram_bytes = prior_sess_pinned;
   qc.prior_pageable_ram_bytes = prior_weights_pageable;
   qc.prior_session_pageable_ram_bytes = prior_sess_pageable;
+  qc.dense_host_cells = obs->dense_host_cells;
   qc.layer_residency = !obs->request.layer_residency.empty() ? obs->request.layer_residency : req.layer_residency;
   qc.device_positions_per_cache = !obs->request.device_positions_per_cache.empty()
                                       ? obs->request.device_positions_per_cache
@@ -2351,12 +2401,11 @@ std::optional<CandidateQuote> MemoryTable::issue_rank_quote(
     return bills.device_positions;
   };
   uint64_t total_offloaded_dense_entry_bytes = 0;
-  for (const auto& e : entries_) {
-    if (e.drafter_id >= 0) continue;
-    if (e.kind != MemoryEntry::Kind::whole_layer && e.kind != MemoryEntry::Kind::mtp_layer) continue;
-    const bool dr = layer_is_dense_resident(e.layer);
-    if (!dr && streams_to_device) {
-      total_offloaded_dense_entry_bytes = sat_add_u64(total_offloaded_dense_entry_bytes, e.bytes);
+  if (!bills.dense_host_cells && streams_to_device) {
+    for (const auto& e : entries_) {
+      if (e.drafter_id >= 0 || layer_is_dense_resident(e.layer)) continue;
+      if (e.kind == MemoryEntry::Kind::whole_layer || e.kind == MemoryEntry::Kind::mtp_layer)
+        total_offloaded_dense_entry_bytes = sat_add_u64(total_offloaded_dense_entry_bytes, e.bytes);
     }
   }
   auto layer_input = [&](int l, int rows, int context_pos,
@@ -2390,14 +2439,13 @@ std::optional<CandidateQuote> MemoryTable::issue_rank_quote(
     // Derive per-layer weight streaming from the candidate's actual dense/expert residency
     // (never leaving an offloaded dense layer at zero upload bytes because the base matrix was GPU-tagged).
     uint64_t upload = 0, staging = 0, disk = 0;
-    bool pageable = false, on_disk = false, streamed = false;
+    bool on_disk = false, streamed = false;
     bool has_dense = false;
     auto note_host_bytes = [&](MemoryLocation loc, uint64_t bytes) {
       if (bytes == 0) return;
       streamed = true;
       upload = sat_add_u64(upload, bytes);
       if (loc == MemoryLocation::pageable_ram) {
-        pageable = true;
         staging = sat_add_u64(staging, bytes);
       } else if (loc == MemoryLocation::disk) {
         on_disk = true;
@@ -2412,6 +2460,11 @@ std::optional<CandidateQuote> MemoryTable::issue_rank_quote(
         (bills.main_model_non_expert_ram_bytes > 0 ||
          (bills.main_model_cold_expert_ram_bytes == 0 &&
           (bills.pinned_ram_bytes > 0 || bills.pageable_ram_bytes > 0)));
+    if (streams_to_device && bills.dense_host_cells) {
+      for (const auto& cell : *bills.dense_host_cells) {
+        if (cell.layer == l) note_host_bytes(cell.location, cell.bytes);
+      }
+    }
     for (const auto& e : entries_) {
       if (e.layer != l || e.drafter_id >= 0) continue;
       if (e.kind == MemoryEntry::Kind::moe_expert) {
@@ -2423,6 +2476,8 @@ std::optional<CandidateQuote> MemoryTable::issue_rank_quote(
         }
       } else if (e.kind == MemoryEntry::Kind::whole_layer || e.kind == MemoryEntry::Kind::mtp_layer) {
         has_dense = true;
+        if (bills.dense_host_cells && e.kind == MemoryEntry::Kind::whole_layer && e.location != MemoryLocation::disk)
+          continue;
         if (!dense_resident && streams_to_device &&
             (e.location != MemoryLocation::gpu || candidate_has_non_expert_host)) {
           const MemoryLocation loc = (e.location != MemoryLocation::gpu) ? e.location : default_offload_loc;
@@ -2457,7 +2512,8 @@ std::optional<CandidateQuote> MemoryTable::issue_rank_quote(
     }
     in.placement.stream_weights = streamed;
     in.placement.weight_on_disk = on_disk;
-    in.placement.weight_pageable_host = pageable;
+    in.placement.weight_pageable_host = staging > 0 && staging == upload;
+    if (staging > 0 && staging < upload) in.placement.weight_upload_pageable_bytes = double(staging);
     in.placement.weight_upload_bytes = streamed ? std::optional<double>(double(upload)) : std::nullopt;
     in.placement.host_staging_bytes = staging > 0 ? std::optional<double>(double(staging)) : std::nullopt;
     in.placement.disk_read_bytes = disk > 0 ? std::optional<double>(double(disk)) : std::nullopt;

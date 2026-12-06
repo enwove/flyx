@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -49,6 +50,12 @@ struct ResidencyInput {
   uint64_t committed_state_bytes = 0;      // fixed non-KV committed state to reserve first
   std::vector<ResidencyRoundDist> dist;    // measured distribution; empty = first load (declared plain decode)
   int draft_cap_rows = 1;                  // draft-length cap: checks workspace fit only, never average width
+  // Layout restrictions of the execution interface. Cap-based open exposes a dense prefix
+  // and one common expert limit (clamped to each MoE layer's width).
+  bool dense_prefix_only = false;
+  bool uniform_moe_experts = false;
+  std::optional<int> fixed_dense_prefix;
+  std::optional<int> fixed_moe_expert_cap;
   bool operator==(const ResidencyInput&) const = default;
 };
 

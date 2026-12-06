@@ -7154,7 +7154,8 @@ void trace_choose_residency(const std::string& path, const plan::ResidencyResult
   }
   dist += "]";
   std::string line = "{\"type\":\"choose_residency\",\"seam\":\"" + trace_json_escape(res.seam) + "\",\"note\":\"" +
-                     trace_json_escape(res.note) + "\",\"n_layers\":" + std::to_string(in.n_layers) +
+                     trace_json_escape(res.note) + "\",\"ok\":" + (res.ok ? "true" : "false") +
+                     ",\"n_layers\":" + std::to_string(in.n_layers) +
                      ",\"layers\":" + layers + ",\"workspace_bytes\":" + std::to_string(in.workspace_bytes) +
                      ",\"committed_state_bytes\":" + std::to_string(in.committed_state_bytes) +
                      ",\"vram_budget_bytes\":" + std::to_string(in.vram_budget_bytes) + ",\"dist\":" + dist +
@@ -7415,6 +7416,7 @@ NewPlannerLoadResult run_new_planner_load(const NewPlannerLoadRequest& req) {
     }
     plan::RankInputs rank_in;
     rank_in.speed = cur.speed;
+    rank_in.strict_transfer_series = true;
     rank_in.candidates = std::move(l3_all);
     rank_in.request_work.prompt_rows = cur.geometry.prompt_rows;
     rank_in.request_work.reused_prefix = cur.geometry.reused_prefix;
@@ -7513,7 +7515,7 @@ NewPlannerLoadResult run_new_planner_load(const NewPlannerLoadRequest& req) {
     }
 
     // 4. Enforce full memory_to_reserve admission bill through L4
-    // (apply_candidate -> MemoryTable::apply_plan) using LIVE headroom BEFORE
+    // (apply_candidate -> MemoryTable::admit_plan) using LIVE headroom BEFORE
     // calling open_once, then open ONCE, then check per-layer readiness + real
     // opened alignment + real opened bill AFTER open and BEFORE publish.
     std::string admit_reason;
@@ -7567,6 +7569,7 @@ NewPlannerLoadResult run_new_planner_load(const NewPlannerLoadRequest& req) {
 
     plan::ApplyBackend ab;
     ab.memory_table = cur.table;
+    ab.observe_sizing = cur.observe_sizing;
     ab.barrier_held = [] { return true; };
     ab.verify_old = [] { return true; };
     ab.snapshot = [&]() -> std::optional<plan::ApplyBackend::Snapshot> {
@@ -8195,15 +8198,13 @@ std::vector<plan::MemoryEntry> build_target_entries_for_load(const interfaces::M
         en.bytes = per_exp;
         entries.push_back(en);
       }
-    } else {
-      plan::MemoryEntry en;
-      en.layer = l;
-      en.expert = -1;
-      en.kind = plan::MemoryEntry::Kind::whole_layer;
-      en.location = default_loc;
-      en.bytes = meta.dense_bytes;
-      entries.push_back(en);
     }
+    plan::MemoryEntry dense;
+    dense.layer = l;
+    dense.kind = plan::MemoryEntry::Kind::whole_layer;
+    dense.location = default_loc;
+    dense.bytes = meta.dense_bytes;
+    entries.push_back(dense);
     if (out_meta) out_meta->push_back(meta);
   }
   if (out_layers) *out_layers = int(groups.size());
@@ -8370,6 +8371,164 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     return snap;
   };
 
+  using LoadEstimates = std::map<std::pair<int, int>, std::optional<flyx_load_estimate>>;
+  auto estimate_at = [&](const plan::QuoteRequest& q, uint64_t free_vram, uint64_t total_vram,
+                         LoadEstimates& estimates) -> const std::optional<flyx_load_estimate>& {
+    auto [it, inserted] = estimates.try_emplace({q.gpu_layers, q.gpu_experts_per_layer});
+    if (inserted) {
+      std::string opts_buf;
+      auto oo = build_open_opts(q.gpu_layers, q.gpu_experts_per_layer, q.layout.max_ctx, q.cold_path, q.order,
+                                &opts_buf);
+      if (ple && oo.ple_placement == FLYX_PLE_AUTO) oo.ple_placement = FLYX_PLE_HOST;
+      flyx_load_estimate est{};
+      if (api_->estimate_load(&model_->desc(), &oo, free_vram, total_vram, &est) == 0) it->second = est;
+    }
+    return it->second;
+  };
+
+  // ABI 90 exposes the host classes in aggregate. Hold the expert cap fixed
+  // and compare neighboring dense prefixes to attribute bytes to one layer.
+  auto dense_host_cells = [&](plan::QuoteRequest q, int n_layers, uint64_t free_vram, uint64_t total_vram,
+                              LoadEstimates& estimates) -> std::optional<std::vector<plan::MemoryEntry>> {
+    std::vector<plan::MemoryEntry> cells;
+    const auto* current = &estimate_at(q, free_vram, total_vram, estimates);
+    for (int layer = q.gpu_layers; layer < n_layers; ++layer) {
+      ++q.gpu_layers;
+      const auto& next = estimate_at(q, free_vram, total_vram, estimates);
+      if (!*current || !next) return std::nullopt;
+      const auto& now = **current;
+      if (now.offload_pinned_bytes < next->offload_pinned_bytes ||
+          now.offload_pageable_bytes < next->offload_pageable_bytes) {
+        // A class changed elsewhere in the suffix. These aggregate bills
+        // cannot attribute that change to a particular layer.
+        return std::nullopt;
+      }
+      auto add_cell = [&](plan::MemoryLocation location, uint64_t bytes) {
+        if (bytes == 0) return;
+        plan::MemoryEntry cell;
+        cell.layer = layer;
+        cell.kind = plan::MemoryEntry::Kind::whole_layer;
+        cell.location = location;
+        cell.bytes = bytes;
+        cells.push_back(cell);
+      };
+      add_cell(plan::MemoryLocation::pinned_ram, now.offload_pinned_bytes - next->offload_pinned_bytes);
+      add_cell(plan::MemoryLocation::pageable_ram, now.offload_pageable_bytes - next->offload_pageable_bytes);
+      current = &next;
+    }
+    return cells;
+  };
+
+  auto observe_sizing = [&](const plan::QuoteRequest& q, const std::vector<plan::MemoryEntry>& entries, int n_layers,
+                            uint64_t free_vram, uint64_t total_vram, bool have_room, LoadEstimates& estimates) {
+    plan::MemoryTable::ObservedCandidateSizing obs_c;
+    obs_c.request = q;
+    // Pre-open device sizing comes from estimate_load, including its workspace and session formulas.
+    flyx_load_estimate est{};
+    bool have_est = false;
+    if (api_->estimate_load && have_room) {
+      if (const auto& quote = estimate_at(q, free_vram, total_vram, estimates)) {
+        est = *quote;
+        obs_c.dense_host_cells = dense_host_cells(q, n_layers, free_vram, total_vram, estimates);
+        if (!obs_c.dense_host_cells) return obs_c;
+        have_est = true;
+        plan::MemoryTable::MainModelMemory m;
+        m.device_bytes = est.weights_bytes;
+        m.pinned_ram_bytes = est.offload_pinned_bytes;
+        m.pageable_ram_bytes = est.offload_pageable_bytes;
+        uint64_t cold_exp_bytes = 0;
+        if (m.pinned_ram_bytes + m.pageable_ram_bytes > 0) {
+          for (const auto& en : entries) {
+            if (en.kind == plan::MemoryEntry::Kind::moe_expert && en.expert >= q.gpu_experts_per_layer) {
+              cold_exp_bytes = new_planner_sat_add(cold_exp_bytes, en.bytes);
+            }
+          }
+        }
+        m.cold_expert_ram_bytes = std::min(m.pinned_ram_bytes + m.pageable_ram_bytes, cold_exp_bytes);
+        const uint64_t host_general = m.pinned_ram_bytes + m.pageable_ram_bytes - m.cold_expert_ram_bytes;
+        if (host_general > 0) {
+          using Traffic = plan::MemoryNeeded::CandidateQuote::PcieTraffic;
+          using Phase = plan::MemoryNeeded::CandidateQuote::Phase;
+          using BytesPer = plan::MemoryNeeded::CandidateQuote::BytesPer;
+          using CountedBy = plan::MemoryNeeded::CandidateQuote::BytesCountedBy;
+          Traffic pre{};
+          pre.bytes = host_general;
+          pre.phase = Phase::prefill;
+          pre.unit = BytesPer::pass;
+          pre.counted_by = CountedBy::backend_formula;
+          pre.applies = true;
+          Traffic dec{};
+          dec.bytes = host_general;
+          dec.phase = Phase::decode;
+          dec.unit = BytesPer::round;
+          dec.counted_by = CountedBy::backend_formula;
+          dec.applies = true;
+          m.main_model_non_expert_prefill_pcie_traffic = pre;
+          m.main_model_non_expert_decode_pcie_traffic = dec;
+        }
+        obs_c.main_model_memory = std::move(m);
+        obs_c.workspace_quote =
+            !est.session_bytes
+                ? est.min_runtime_bytes
+                : est.prefill_fixed_bytes + uint64_t(std::max(0, q.rows_per_pass)) * est.prefill_row_bytes;
+      }
+    } else if (!api_->estimate_load) {
+      plan::MemoryTable::MainModelMemory m;
+      m.device_bytes = 0;
+      m.pinned_ram_bytes = 0;
+      m.pageable_ram_bytes = total_model_weight_bytes(model_->desc());
+      m.cold_expert_ram_bytes = 0;
+      m.main_model_non_expert_prefill_pcie_traffic =
+          plan::MemoryNeeded::CandidateQuote::PcieTraffic::not_applicable(
+              plan::MemoryNeeded::CandidateQuote::Phase::prefill);
+      m.main_model_non_expert_decode_pcie_traffic =
+          plan::MemoryNeeded::CandidateQuote::PcieTraffic::not_applicable(
+              plan::MemoryNeeded::CandidateQuote::Phase::decode);
+      obs_c.main_model_memory = std::move(m);
+      obs_c.workspace_quote = uint64_t{0};
+    }
+    // 2. Session size (with per-cache ABI 90 boundaries when present):
+    flyx_seq_layout q_layout = q.layout;
+    if (!q.device_positions_per_cache.empty()) {
+      q_layout.n_device_positions = int32_t(q.device_positions_per_cache.size());
+      q_layout.device_positions_per_cache = q.device_positions_per_cache.data();
+    }
+    if (!q.copy_host_per_cache.empty()) {
+      q_layout.n_copy_host = int32_t(q.copy_host_per_cache.size());
+      q_layout.copy_host_per_cache = q.copy_host_per_cache.data();
+    }
+    if (bm_ && api_->seq_size) {
+      flyx_seq_size sz{};
+      if (api_->seq_size(bm_, &q_layout, &sz) == 0) obs_c.seq_size = sz;
+    } else if (have_est) {
+      flyx_seq_size sz{};
+      const bool wide_rounds = opt_.speculative && (opt_.lookup || model_->drafters() > 0);
+      const int64_t gather = int64_t(wide_rounds ? FLYX_MAX_ROWS : 1) * int64_t(est.gather_row_bytes);
+      const int64_t sess =
+          est.session_bytes
+              ? std::max<int64_t>(
+                    0, int64_t(est.session_bytes) + int64_t(q.rows_per_pass - 256) * int64_t(est.session_row_bytes)) +
+                    gather
+              : 0;
+      sz.device = uint64_t(std::max<int64_t>(0, sess));
+      sz.device_positions = q_layout.device_positions;
+      sz.strata_from = q.kv_full_precision_rows > 0 ? std::min(q.kv_full_precision_rows, q_layout.max_ctx)
+                                                     : q_layout.max_ctx;
+      obs_c.seq_size = sz;
+    } else if (api_->seq_size) {
+      flyx_seq_size sz{};
+      if (api_->seq_size(nullptr, &q_layout, &sz) == 0) obs_c.seq_size = sz;
+    }
+    // 3. QSA traffic provenance + zero move bytes for load-time candidates:
+    obs_c.has_qsa_pcie_traffic_counted_by = true;
+    plan::MemoryTable::QsaPcieTrafficCountedBy prov;
+    prov.decode_counted_by = plan::MemoryNeeded::CandidateQuote::BytesCountedBy::backend_formula;
+    prov.prefill_counted_by = plan::MemoryNeeded::CandidateQuote::BytesCountedBy::backend_formula;
+    obs_c.qsa_pcie_traffic_counted_by = prov;
+    obs_c.move_bytes = std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{uint64_t{0}, uint64_t{0}};
+    return obs_c;
+  };
+
   std::unique_ptr<plan::MemoryTable> table;
   int n_layers = 0;
   int max_experts = 0;
@@ -8393,17 +8552,22 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     const auto init_live = query_live_available();
     const uint64_t eff_sessions = uint64_t(session_limit > 0 ? session_limit : 1);
 
-    // Probe full-resident load estimate ONCE in core/exec so choose_residency gets authoritative backend
-    // workspace and weight bytes (never guessed, never called from core/plan).
+    LoadEstimates estimates;
+    plan::QuoteRequest full{};
+    full.gpu_layers = n_layers;
+    full.gpu_experts_per_layer = max_experts;
+    full.layout.max_ctx = target_ctx;
     flyx_load_estimate r0_est{};
     bool have_r0_est = false;
-    if (api_->estimate_load && has_device_budget && have_init_device_room) {
-      std::string est_opts;
-      flyx_open_options r0_oo = build_open_opts(n_layers, max_experts, target_ctx,
-                                                interfaces::ColdExpertPath::gpu_reads_ram,
-                                                interfaces::PrefillOrder::pass_by_pass, &est_opts);
-      if (api_->estimate_load(&model_->desc(), &r0_oo, init_free_vram, init_total_vram, &r0_est) == 0) {
+    std::optional<std::vector<plan::MemoryEntry>> source_cells;
+    if (api_->estimate_load && have_init_device_room) {
+      if (const auto& est = estimate_at(full, init_free_vram, init_total_vram, estimates)) {
+        r0_est = *est;
         have_r0_est = true;
+        auto host = full;
+        host.gpu_layers = 0;
+        if (opt_.gpu_experts >= 0) host.gpu_experts_per_layer = std::min(opt_.gpu_experts, max_experts);
+        source_cells = dense_host_cells(host, n_layers, init_free_vram, init_total_vram, estimates);
       }
     }
 
@@ -8427,12 +8591,31 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       }
     }
 
+    std::vector<plan::MemoryEntry> source_entries;
+    std::vector<uint64_t> dense_host_bytes(size_t(n_layers), 0);
+    if (source_cells) {
+      for (const auto& cell : *source_cells) {
+        auto& bytes = dense_host_bytes[size_t(cell.layer)];
+        bytes = new_planner_sat_add(bytes, cell.bytes);
+      }
+      source_entries = *source_cells;
+    }
+    for (const auto& entry : entries) {
+      if (entry.kind != plan::MemoryEntry::Kind::whole_layer || dense_host_bytes[size_t(entry.layer)] == 0)
+        source_entries.push_back(entry);
+    }
+
     // Wire L3 R0 choose_residency (offload-plan.md Sections 7 & 9): build BOTH per-layer weight/expert blocks
     // (using Section 6 physical upper bound, NEVER uniform 1/E) AND per-layer KV position chunks (each timed
     // from that layer's own full/window/sparse read fraction) so weights and KV compete together!
     {
       plan::ResidencyInput res_in;
       res_in.n_layers = n_layers;
+      // ABI 90 open accepts only a dense prefix and a common MoE expert cap.
+      res_in.dense_prefix_only = true;
+      res_in.uniform_moe_experts = true;
+      if (opt_.gpu_layers >= 0) res_in.fixed_dense_prefix = std::min(opt_.gpu_layers, n_layers);
+      if (opt_.gpu_experts >= 0) res_in.fixed_moe_expert_cap = std::min(opt_.gpu_experts, max_experts);
       res_in.draft_cap_rows = plan::expected_round_rows(*model_, opt_.speculative, opt_.width, opt_.adaptive);
       res_in.vram_budget_bytes = (has_device_budget && init_live && init_live->free_vram_known) ? init_live->free_vram : 0;
       uint64_t total_kv_bytes = 0;
@@ -8470,6 +8653,15 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
           blk.hit_rate = 1.0;  // Section 6 physical upper bound (never uniform 1/E)
         } else {
           blk.kind = plan::ResidencyBlock::Kind::kDense;
+          const uint64_t host_bytes = dense_host_bytes[size_t(en.layer)];
+          if (host_bytes > 0) {
+            blk.bytes = host_bytes;
+            const int expert_cap = res_in.fixed_moe_expert_cap.value_or(max_experts);
+            const auto& without = estimates.at({en.layer, expert_cap});
+            const auto& with = estimates.at({en.layer + 1, expert_cap});
+            if (with->weights_bytes > without->weights_bytes)
+              blk.bytes = with->weights_bytes - without->weights_bytes;
+          }
           blk.expert = -1;
           blk.hit_rate = 1.0;
         }
@@ -8498,7 +8690,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
           res_in.blocks.push_back(kvb);
         }
       }
-      const plan::MemoryTable tmp_res_table(plan::MemoryTable::ObservedSizing{}, entries);
+      const plan::MemoryTable tmp_res_table(plan::MemoryTable::ObservedSizing{}, std::move(source_entries));
       last_residency_result = plan::choose_residency(tmp_res_table, new_planner_speed_, res_in);
       last_residency_input = std::move(res_in);
     }
@@ -8516,19 +8708,9 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       const int full_layers = opt_.gpu_layers >= 0 ? std::min(opt_.gpu_layers, n_layers) : n_layers;
       opts.gpu_layers = {full_layers};
       if (opt_.gpu_layers < 0 && last_residency_result.ok && !last_residency_result.layers.empty()) {
-        int res_layers = 0;
-        for (int l = 0; l < n_layers && l < int(last_residency_result.layers.size()); ++l) {
-          const auto& lr = last_residency_result.layers[size_t(l)];
-          const bool layer_on_dev =
-              (last_layer_meta[size_t(l)].n_experts > 0) ? (lr.dense_on_device || lr.resident_experts > 0)
-                                                         : lr.dense_on_device;
-          if (!layer_on_dev) break;
-          ++res_layers;
-        }
-        r0_gpu_layers = res_layers;
-        if (res_layers >= 0 && res_layers < full_layers) {
-          opts.gpu_layers.push_back(res_layers);
-        }
+        r0_gpu_layers = int(std::count_if(last_residency_result.layers.begin(), last_residency_result.layers.end(),
+                                         [](const auto& layer) { return layer.dense_on_device; }));
+        opts.gpu_layers = {r0_gpu_layers};
       } else if (opt_.gpu_layers < 0 && !last_residency_result.ok && have_r0_est && init_live &&
                  init_live->free_vram_known && r0_est.weights_bytes > init_live->free_vram && full_layers > 1) {
         // Full residency does not fit VRAM and choose_residency refused as unmeasured: include offloaded
@@ -8542,35 +8724,17 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       opts.gpu_experts = {full_experts};
       if (opt_.gpu_experts < 0 && max_experts > 0 && last_residency_result.ok &&
           !last_residency_result.layers.empty()) {
-        int min_moe_exp = max_experts;
-        bool any_moe = false;
-        for (int l = 0; l < n_layers && l < int(last_residency_result.layers.size()); ++l) {
-          if (last_layer_meta[size_t(l)].n_experts <= 0) continue;  // dense-only layer MUST NOT collapse MoE!
-          any_moe = true;
-          min_moe_exp = std::min(min_moe_exp, last_residency_result.layers[size_t(l)].resident_experts);
-        }
-        if (any_moe) {
-          r0_gpu_experts = min_moe_exp;
-          if (min_moe_exp >= 0 && min_moe_exp < full_experts) {
-            opts.gpu_experts.push_back(min_moe_exp);
-          }
-        }
+        r0_gpu_experts = 0;
+        for (const auto& layer : last_residency_result.layers)
+          r0_gpu_experts = std::max(r0_gpu_experts, layer.resident_experts);
+        opts.gpu_experts = {r0_gpu_experts};
       }
       // Build authoritative R0 per-layer residency & per-cache KV boundaries:
       r0_layers.resize(size_t(n_layers));
       for (int l = 0; l < n_layers; ++l) {
         const bool have_r0_l = last_residency_result.ok && l < int(last_residency_result.layers.size());
-        const bool is_moe = last_layer_meta[size_t(l)].n_experts > 0;
-        r0_layers[size_t(l)].dense_on_device =
-            opt_.gpu_layers >= 0 ? (l < opt_.gpu_layers)
-                                 : (have_r0_l ? (is_moe ? true : last_residency_result.layers[size_t(l)].dense_on_device)
-                                              : true);
-        r0_layers[size_t(l)].resident_experts =
-            !is_moe ? 0
-                    : (opt_.gpu_experts >= 0
-                           ? std::min(last_layer_meta[size_t(l)].n_experts, opt_.gpu_experts)
-                           : (have_r0_l ? last_residency_result.layers[size_t(l)].resident_experts
-                                        : last_layer_meta[size_t(l)].n_experts));
+        r0_layers[size_t(l)].dense_on_device = l < r0_gpu_layers;
+        r0_layers[size_t(l)].resident_experts = std::min(last_layer_meta[size_t(l)].n_experts, r0_gpu_experts);
         const int kv_pos =
             !last_layer_meta[size_t(l)].has_kv
                 ? 0
@@ -8588,16 +8752,6 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
                                              ? (int(r0_kv_copy_host.size()) < opt_.kv_copy_gpu ? 0 : 1)
                                              : 0);
           r0_kv_copy_host.push_back(copy_host_l);
-        }
-      }
-      // Populate matrix entries with actual R0 residency (never hardcoding offloaded layers as GPU!).
-      for (auto& en : entries) {
-        if (en.layer < 0 || en.layer >= n_layers) continue;
-        const auto& lr = r0_layers[size_t(en.layer)];
-        if (en.kind == plan::MemoryEntry::Kind::moe_expert) {
-          en.location = (en.expert < lr.resident_experts) ? plan::MemoryLocation::gpu : plan::MemoryLocation::pinned_ram;
-        } else if (en.kind == plan::MemoryEntry::Kind::whole_layer) {
-          en.location = lr.dense_on_device ? plan::MemoryLocation::gpu : plan::MemoryLocation::pinned_ram;
         }
       }
     } else {
@@ -8652,134 +8806,28 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
 
     // Section 13 purity: perform ALL backend sizing queries right here in core/exec and pass plain-data
     // ObservedSizing into core/plan::MemoryTable (ZERO backend callbacks inside core/plan!).
-    const uint64_t cpu_weight_bytes = total_model_weight_bytes(model_->desc());
     plan::MemoryTable::ObservedSizing observed;
     observed.weight_buffer_slots = has_device_budget ? std::optional<int>(2) : std::nullopt;
+    auto candidate_request = [has_device_budget, n_layers, r0_layers, layout,
+                              layer_meta = last_layer_meta](plan::QuoteRequest q) {
+      q.layer_residency.resize(size_t(n_layers));
+      for (int l = 0; l < n_layers; ++l) {
+        const bool is_moe = layer_meta[size_t(l)].n_experts > 0;
+        q.layer_residency[size_t(l)].dense_on_device = has_device_budget && (l < q.gpu_layers);
+        q.layer_residency[size_t(l)].resident_experts =
+            (has_device_budget && is_moe) ? std::min(layer_meta[size_t(l)].n_experts, q.gpu_experts_per_layer)
+                                          : 0;
+        q.layer_residency[size_t(l)].kv_device_positions =
+            (l < int(r0_layers.size())) ? r0_layers[size_t(l)].kv_device_positions : layout.device_positions;
+      }
+      return q;
+    };
     const std::vector<plan::QuoteRequest> reqs = plan::MemoryTable::make_quote_requests(opts, layout);
     observed.candidates.reserve(reqs.size());
     for (const auto& q : reqs) {
-      plan::MemoryTable::ObservedCandidateSizing obs_c;
-      obs_c.request = q;
-      // Attach candidate-specific per-layer residency (exact R0 for R0 candidate; consistent per-layer for others):
-      if (has_device_budget && q.gpu_layers == r0_gpu_layers && q.gpu_experts_per_layer == r0_gpu_experts &&
-          !r0_layers.empty()) {
-        obs_c.request.layer_residency = r0_layers;
-      } else {
-        obs_c.request.layer_residency.resize(size_t(n_layers));
-        for (int l = 0; l < n_layers; ++l) {
-          const bool is_moe = last_layer_meta[size_t(l)].n_experts > 0;
-          obs_c.request.layer_residency[size_t(l)].dense_on_device = has_device_budget && (l < q.gpu_layers);
-          obs_c.request.layer_residency[size_t(l)].resident_experts =
-              (has_device_budget && is_moe) ? std::min(last_layer_meta[size_t(l)].n_experts, q.gpu_experts_per_layer)
-                                            : 0;
-          obs_c.request.layer_residency[size_t(l)].kv_device_positions =
-              (l < int(r0_layers.size())) ? r0_layers[size_t(l)].kv_device_positions : layout.device_positions;
-        }
-      }
-      // 1. Main model memory + workspace from api_->estimate_load (queried once here in core/exec):
-      flyx_load_estimate est{};
-      bool have_est = false;
-      if (api_->estimate_load && have_init_device_room) {
-        std::string opts_buf;
-        flyx_open_options oo = build_open_opts(q.gpu_layers, q.gpu_experts_per_layer, q.layout.max_ctx, q.cold_path,
-                                               q.order, &opts_buf);
-        if (api_->estimate_load(&model_->desc(), &oo, init_free_vram, init_total_vram, &est) == 0) {
-          have_est = true;
-          plan::MemoryTable::MainModelMemory m;
-          m.device_bytes = est.weights_bytes;
-          m.pinned_ram_bytes = est.offload_pinned_bytes;
-          m.pageable_ram_bytes = est.offload_pageable_bytes;
-          uint64_t cold_exp_bytes = 0;
-          if (m.pinned_ram_bytes + m.pageable_ram_bytes > 0) {
-            for (const auto& en : entries) {
-              if (en.kind == plan::MemoryEntry::Kind::moe_expert && en.expert >= q.gpu_experts_per_layer) {
-                cold_exp_bytes = new_planner_sat_add(cold_exp_bytes, en.bytes);
-              }
-            }
-          }
-          m.cold_expert_ram_bytes = std::min(m.pinned_ram_bytes + m.pageable_ram_bytes, cold_exp_bytes);
-          const uint64_t host_general = m.pinned_ram_bytes + m.pageable_ram_bytes - m.cold_expert_ram_bytes;
-          if (host_general > 0) {
-            using Traffic = plan::MemoryNeeded::CandidateQuote::PcieTraffic;
-            using Phase = plan::MemoryNeeded::CandidateQuote::Phase;
-            using BytesPer = plan::MemoryNeeded::CandidateQuote::BytesPer;
-            using CountedBy = plan::MemoryNeeded::CandidateQuote::BytesCountedBy;
-            Traffic pre{};
-            pre.bytes = host_general;
-            pre.phase = Phase::prefill;
-            pre.unit = BytesPer::pass;
-            pre.counted_by = CountedBy::backend_formula;
-            pre.applies = true;
-            Traffic dec{};
-            dec.bytes = host_general;
-            dec.phase = Phase::decode;
-            dec.unit = BytesPer::round;
-            dec.counted_by = CountedBy::backend_formula;
-            dec.applies = true;
-            m.main_model_non_expert_prefill_pcie_traffic = pre;
-            m.main_model_non_expert_decode_pcie_traffic = dec;
-          }
-          obs_c.main_model_memory = std::move(m);
-          obs_c.workspace_quote =
-              !est.session_bytes
-                  ? est.min_runtime_bytes
-                  : est.prefill_fixed_bytes + uint64_t(std::max(0, q.rows_per_pass)) * est.prefill_row_bytes;
-        }
-      } else if (!api_->estimate_load) {
-        plan::MemoryTable::MainModelMemory m;
-        m.device_bytes = 0;
-        m.pinned_ram_bytes = 0;
-        m.pageable_ram_bytes = cpu_weight_bytes;
-        m.cold_expert_ram_bytes = 0;
-        m.main_model_non_expert_prefill_pcie_traffic =
-            plan::MemoryNeeded::CandidateQuote::PcieTraffic::not_applicable(
-                plan::MemoryNeeded::CandidateQuote::Phase::prefill);
-        m.main_model_non_expert_decode_pcie_traffic =
-            plan::MemoryNeeded::CandidateQuote::PcieTraffic::not_applicable(
-                plan::MemoryNeeded::CandidateQuote::Phase::decode);
-        obs_c.main_model_memory = std::move(m);
-        obs_c.workspace_quote = uint64_t{0};
-      }
-      // 2. Session size (with per-cache ABI 90 boundaries when present):
-      flyx_seq_layout q_layout = q.layout;
-      if (!q.device_positions_per_cache.empty()) {
-        q_layout.n_device_positions = int32_t(q.device_positions_per_cache.size());
-        q_layout.device_positions_per_cache = q.device_positions_per_cache.data();
-      }
-      if (!q.copy_host_per_cache.empty()) {
-        q_layout.n_copy_host = int32_t(q.copy_host_per_cache.size());
-        q_layout.copy_host_per_cache = q.copy_host_per_cache.data();
-      }
-      if (bm_ && api_->seq_size) {
-        flyx_seq_size sz{};
-        if (api_->seq_size(bm_, &q_layout, &sz) == 0) obs_c.seq_size = sz;
-      } else if (have_est) {
-        flyx_seq_size sz{};
-        const bool wide_rounds = opt_.speculative && (opt_.lookup || model_->drafters() > 0);
-        const int64_t gather = int64_t(wide_rounds ? FLYX_MAX_ROWS : 1) * int64_t(est.gather_row_bytes);
-        const int64_t sess =
-            est.session_bytes
-                ? std::max<int64_t>(
-                      0, int64_t(est.session_bytes) + int64_t(q.rows_per_pass - 256) * int64_t(est.session_row_bytes)) +
-                      gather
-                : 0;
-        sz.device = uint64_t(std::max<int64_t>(0, sess));
-        sz.device_positions = q_layout.device_positions;
-        sz.strata_from = q.kv_full_precision_rows > 0 ? std::min(q.kv_full_precision_rows, q_layout.max_ctx)
-                                                       : q_layout.max_ctx;
-        obs_c.seq_size = sz;
-      } else if (api_->seq_size) {
-        flyx_seq_size sz{};
-        if (api_->seq_size(nullptr, &q_layout, &sz) == 0) obs_c.seq_size = sz;
-      }
-      // 3. QSA traffic provenance + zero move bytes for load-time candidates:
-      obs_c.has_qsa_pcie_traffic_counted_by = true;
-      plan::MemoryTable::QsaPcieTrafficCountedBy prov;
-      prov.decode_counted_by = plan::MemoryNeeded::CandidateQuote::BytesCountedBy::backend_formula;
-      prov.prefill_counted_by = plan::MemoryNeeded::CandidateQuote::BytesCountedBy::backend_formula;
-      obs_c.qsa_pcie_traffic_counted_by = prov;
-      obs_c.move_bytes = std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{uint64_t{0}, uint64_t{0}};
-      observed.candidates.push_back(std::move(obs_c));
+      observed.candidates.push_back(
+          observe_sizing(candidate_request(q), entries, n_layers, init_free_vram, init_total_vram,
+                         have_init_device_room, estimates));
     }
 
     plan::MemorySizeCalculator shape_calc;
@@ -8811,6 +8859,12 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     target_req->plan_trace_path = opt_.plan_trace_path;
     // Backend reads live in core/exec (never inside core/plan): snapshot and per-layer readiness facts.
     target_req->live_snapshot = query_live_available;
+    target_req->observe_sizing = [&, candidate_request](const plan::QuoteRequest& q) {
+      uint64_t free_vram = 0, total_vram = 0;
+      const bool have_room = has_device_budget && query_live_device_room(&free_vram, &total_vram);
+      LoadEstimates fresh;
+      return observe_sizing(candidate_request(q), table->entries(), n_layers, free_vram, total_vram, have_room, fresh);
+    };
     target_req->check_layer = [this, layer_count = n_layers](int layer, std::string* reason) -> bool {
       if (!bm_) {
         if (reason) *reason = "backend model is not open";
@@ -9022,7 +9076,15 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     return false;
   };
 
-  const NewPlannerLoadResult out = run_new_planner_load(req);
+  const NewPlannerLoadResult out = [&] {
+    // Admission holds the generation barrier from live sizing through open
+    // and verification of the newly opened placement.
+    std::lock_guard lock(generations_mu_);
+    if (generations_.load() == 0) return run_new_planner_load(req);
+    NewPlannerLoadResult refused;
+    refused.refuse_reason = fit_refusal_reason("unknown_room", "load admission requires no active generations");
+    return refused;
+  }();
   if (!out.ok) {
     if (bm_) req.teardown_open();
     if (err) {

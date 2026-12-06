@@ -220,6 +220,21 @@ void round2_blocking4_disk_unmeasured_and_mixed_dense_moe_kv() {
       check(out.ok && out.missing_scopes.empty() && out.layers[0].dense_on_device,
             "Round 2 Blocking 4: real measured disk rate (sample_count=3) places block cleanly");
     }
+
+    // A contradicted series refuses even at an exact point with a good scalar rate.
+    {
+      plan::SpeedTable sp;
+      sp.disk_read_bytes_per_ms = {1e6, plan::TimeCountedBy::measurement, 3, "disk", false};
+      plan::MeasurementSeries series;
+      series.device = interfaces::WorkStage::Device::disk;
+      series.varies = plan::MeasurementSeries::Varies::bytes;
+      series.points = {{1, 0, 0, double(1 << 20), 10.0, 4, 0.01},
+                       {1, 0, 0, double(2 << 20),  5.0, 4, 0.01}};
+      sp.measurement_series = {series};
+      const auto out = plan::choose_residency(disk_tbl, sp, in);
+      check(!out.ok && !out.layers[0].dense_on_device && out.note.find("disk_read") != std::string::npos,
+            "B7: a contradicted disk series cannot fall back to the measured scalar rate");
+    }
   }
 
   // 2. Mixed dense + MoE + per-layer KV competition:
@@ -258,6 +273,44 @@ void round2_blocking4_disk_unmeasured_and_mixed_dense_moe_kv() {
           "Round 2 Blocking 4: layer 0 dense + full KV placed; resident_experts == 0");
     check(out.layers[1].resident_experts == 2 && out.layers[1].kv_device_positions == 0,
           "Round 2 Blocking 4: MoE layer 1 keeps 2 resident experts (not collapsed by dense layer 0) and beats sparse KV");
+  }
+
+  {
+    plan::ResidencyInput in;
+    in.n_layers = 2;
+    in.vram_budget_bytes = 128ull << 20;
+    in.blocks = {{0, plan::ResidencyBlock::Kind::kDense, -1, 512ull << 20},
+                 {1, plan::ResidencyBlock::Kind::kDense, -1, 64ull << 20}};
+    plan::SpeedTable speed;
+    using plan::TimeCountedBy;
+    speed.pcie.h2d_pinned = {{double(64ull << 20), {double(8ull << 20), TimeCountedBy::measurement, 4, "pcie"}},
+                            {double(512ull << 20), {double(16ull << 20), TimeCountedBy::measurement, 4, "pcie"}}};
+    const auto arbitrary = plan::choose_residency(empty_table(), speed, in);
+    check(arbitrary.ok && !arbitrary.layers[0].dense_on_device && arbitrary.layers[1].dense_on_device,
+          "B7: arbitrary placement can select the faster per-byte second dense layer alone");
+    in.dense_prefix_only = true;
+    const auto prefix = plan::choose_residency(empty_table(), speed, in);
+    check(prefix.ok && !prefix.layers[0].dense_on_device && !prefix.layers[1].dense_on_device,
+          "B7: prefix placement cannot select the second dense layer alone");
+  }
+
+  {
+    plan::ResidencyInput in;
+    in.n_layers = 3;
+    in.dense_prefix_only = true;
+    in.uniform_moe_experts = true;
+    in.vram_budget_bytes = 4ull << 20;
+    in.blocks = {{0, plan::ResidencyBlock::Kind::kDense, -1, 1ull << 20},
+                 {1, plan::ResidencyBlock::Kind::kExpert, 0, 1ull << 20},
+                 {1, plan::ResidencyBlock::Kind::kExpert, 1, 1ull << 20},
+                 {2, plan::ResidencyBlock::Kind::kExpert, 0, 1ull << 20},
+                 {2, plan::ResidencyBlock::Kind::kExpert, 1, 1ull << 20}};
+    // The cap still occupies this slot in the layer where it saves no time.
+    in.blocks[3].hit_rate = 0;
+    const auto out = plan::choose_residency(empty_table(), speed_with_rate(1e9), in);
+    check(out.ok && out.layers[0].dense_on_device && out.layers[0].resident_experts == 0 &&
+              out.layers[1].resident_experts == 1 && out.layers[2].resident_experts == 1,
+          "B7: one common executable expert cap applies to MoE layers only");
   }
 }
 

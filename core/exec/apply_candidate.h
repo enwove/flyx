@@ -72,8 +72,8 @@ struct ApplyBackend {
   std::function<bool()> verify_new;
   std::function<std::optional<Snapshot>()> snapshot;
   std::function<bool()> barrier_held;
-  // Authoritative L2 MemoryTable for quote verification and plan application.
-  // apply_candidate and settle_return route solely through MemoryTable::apply_plan.
+  std::function<MemoryTable::ObservedCandidateSizing(const QuoteRequest&)> observe_sizing;
+  // Authoritative L2 MemoryTable for pure admission of the issued bill.
   const MemoryTable* memory_table = nullptr;
 };
 

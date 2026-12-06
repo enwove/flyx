@@ -16,11 +16,13 @@ namespace {
 // NEVER accepts TimeCountedBy::physics_estimate, TimeCountedBy::unknown, or 0-sample points.
 std::optional<double> measured_series_ms_per_byte(const std::vector<LogicalMeasurementSeries>& series_index,
                                                   interfaces::WorkStage::Device dev,
-                                                  std::optional<HostMemoryClass> hmc, double bytes) {
+                                                  std::optional<HostMemoryClass> hmc, double bytes,
+                                                  bool* has_series) {
   for (const auto& ls : series_index) {
-    if (ls.broken || ls.varies != MeasurementSeries::Varies::bytes || ls.device != dev) continue;
+    if (ls.varies != MeasurementSeries::Varies::bytes || ls.device != dev || !ls.link_id.empty()) continue;
     if (hmc.has_value() && ls.host_memory_class != *hmc) continue;
-    if (ls.points.empty()) continue;
+    *has_series = true;
+    if (ls.broken || ls.points.empty()) return std::nullopt;
     bool all_sampled = true;
     for (const auto& pt : ls.points) {
       if (pt.sample_count <= 0 || !(pt.ms > 0) || !(pt.work > 0)) {
@@ -28,7 +30,7 @@ std::optional<double> measured_series_ms_per_byte(const std::vector<LogicalMeasu
         break;
       }
     }
-    if (!all_sampled) continue;
+    if (!all_sampled) return std::nullopt;
     // Exact measured point hit:
     for (const auto& pt : ls.points) {
       if (pt.work == bytes) return pt.ms / bytes;
@@ -36,6 +38,7 @@ std::optional<double> measured_series_ms_per_byte(const std::vector<LogicalMeasu
     // Valid monotonic two-rule bound strictly over measured points:
     const TwoRuleSeriesBound b = evaluate_two_rule_series_bound(ls, bytes);
     if (b.ok && b.bound_ms > 0 && b.sample_count > 0) return b.bound_ms / bytes;
+    return std::nullopt;
   }
   return std::nullopt;
 }
@@ -44,11 +47,12 @@ std::optional<double> transfer_ms_per_byte(const SpeedTable& speed,
                                            const std::vector<LogicalMeasurementSeries>& series_index,
                                            MemoryLocation loc, double bytes, std::string* missing_scope) {
   if (!(bytes > 0) || !std::isfinite(bytes)) return std::nullopt;
+  bool has_series = false;
   if (loc == MemoryLocation::disk) {
-    if (auto r = measured_series_ms_per_byte(series_index, interfaces::WorkStage::Device::disk, std::nullopt, bytes)) {
+    if (auto r = measured_series_ms_per_byte(series_index, interfaces::WorkStage::Device::disk, std::nullopt, bytes, &has_series)) {
       return r;
     }
-    if (speed.disk_read_bytes_per_ms.counted_by == TimeCountedBy::measurement &&
+    if (!has_series && speed.disk_read_bytes_per_ms.counted_by == TimeCountedBy::measurement &&
         speed.disk_read_bytes_per_ms.sample_count > 0 &&
         std::isfinite(speed.disk_read_bytes_per_ms.value) &&
         speed.disk_read_bytes_per_ms.value > 0) {
@@ -61,7 +65,7 @@ std::optional<double> transfer_ms_per_byte(const SpeedTable& speed,
   }
   const bool pinned = (loc != MemoryLocation::pageable_ram);
   const HostMemoryClass hmc = pinned ? HostMemoryClass::pinned : HostMemoryClass::pageable;
-  if (auto r = measured_series_ms_per_byte(series_index, interfaces::WorkStage::Device::pcie_h2d, hmc, bytes)) {
+  if (auto r = measured_series_ms_per_byte(series_index, interfaces::WorkStage::Device::pcie_h2d, hmc, bytes, &has_series)) {
     return r;
   }
   if (missing_scope) {
@@ -71,11 +75,8 @@ std::optional<double> transfer_ms_per_byte(const SpeedTable& speed,
   return std::nullopt;
 }
 
-std::tuple<int, int, int> block_entry_key(int layer, ResidencyBlock::Kind kind, int expert) {
-  const int kind_ord = (kind == ResidencyBlock::Kind::kDense)
-                           ? 0
-                           : (kind == ResidencyBlock::Kind::kExpert ? 1 : 2);
-  return {layer, kind_ord, kind == ResidencyBlock::Kind::kExpert ? expert : -1};
+std::tuple<int, ResidencyBlock::Kind, int> block_entry_key(int layer, ResidencyBlock::Kind kind, int expert) {
+  return {layer, kind, kind == ResidencyBlock::Kind::kExpert ? expert : -1};
 }
 
 }  // namespace
@@ -90,40 +91,29 @@ ResidencyResult choose_residency(const MemoryTable& table, const SpeedTable& spe
   }
 
   // Consult MemoryTable entries for authoritative block sizes and storage classes (no backend calls, no clocks).
-  std::map<std::tuple<int, int, int>, const MemoryEntry*> table_index;
+  using Kind = ResidencyBlock::Kind;
+  std::map<std::tuple<int, Kind, int>, std::vector<const MemoryEntry*>> table_index;
   for (const auto& e : table.entries()) {
     if (e.drafter_id >= 0) continue;
-    int kind_ord = -1;
-    if (e.kind == MemoryEntry::Kind::whole_layer) kind_ord = 0;
-    else if (e.kind == MemoryEntry::Kind::moe_expert) kind_ord = 1;
-    else if (e.kind == MemoryEntry::Kind::kv_part) kind_ord = 2;
+    Kind kind;
+    if (e.kind == MemoryEntry::Kind::whole_layer) kind = Kind::kDense;
+    else if (e.kind == MemoryEntry::Kind::moe_expert) kind = Kind::kExpert;
+    else if (e.kind == MemoryEntry::Kind::kv_part) kind = Kind::kKvChunk;
     else continue;
-    const auto key = std::make_tuple(e.layer, kind_ord, kind_ord == 1 ? e.expert : -1);
-    auto it = table_index.find(key);
-    if (it == table_index.end() || e.bytes > it->second->bytes) {
-      table_index[key] = &e;
-    }
+    const auto key = block_entry_key(e.layer, kind, e.expert);
+    table_index[key].push_back(&e);
   }
 
   std::vector<ResidencyBlock> blocks = in.blocks;
   if (blocks.empty() && !table.entries().empty()) {
-    for (const auto& e : table.entries()) {
-      if (e.drafter_id >= 0 || e.layer < 0 || e.layer >= in.n_layers || e.bytes == 0) continue;
-      ResidencyBlock b;
-      b.layer = e.layer;
-      b.bytes = e.bytes;
-      b.hit_rate = 1.0;
-      if (e.kind == MemoryEntry::Kind::whole_layer) {
-        b.kind = ResidencyBlock::Kind::kDense;
-      } else if (e.kind == MemoryEntry::Kind::moe_expert) {
-        b.kind = ResidencyBlock::Kind::kExpert;
-        b.expert = e.expert;
-      } else if (e.kind == MemoryEntry::Kind::kv_part) {
-        b.kind = ResidencyBlock::Kind::kKvChunk;
-      } else {
-        continue;
-      }
-      blocks.push_back(b);
+    for (const auto& item : table_index) {
+      const auto [layer, kind, expert] = item.first;
+      if (layer < 0 || layer >= in.n_layers) continue;
+      ResidencyBlock block;
+      block.layer = layer;
+      block.kind = kind;
+      block.expert = expert;
+      blocks.push_back(block);
     }
   }
 
@@ -146,7 +136,8 @@ ResidencyResult choose_residency(const MemoryTable& table, const SpeedTable& spe
     out.note += "; empty distribution commits nothing";
     return out;
   }
-  if (in.workspace_bytes + in.committed_state_bytes > in.vram_budget_bytes) {
+  if (in.workspace_bytes > in.vram_budget_bytes ||
+      in.committed_state_bytes > in.vram_budget_bytes - in.workspace_bytes) {
     out.note += "; workspace + committed state exceeds VRAM budget";
     return out;
   }
@@ -154,33 +145,75 @@ ResidencyResult choose_residency(const MemoryTable& table, const SpeedTable& spe
   const std::vector<LogicalMeasurementSeries> series_index = build_measurement_series_index(speed);
 
   struct Ranked {
-    size_t idx = 0;
+    std::vector<size_t> blocks;
     uint64_t bytes = 0;
-    double ratio = 0;  // total time saved per byte per committed token
     double total_ms = 0;
+    // Committed tokens are common to all choices, so they cancel in comparisons.
+    double ratio() const { return total_ms / double(bytes); }
   };
-  std::vector<Ranked> ranked;
-  ranked.reserve(blocks.size());
+  std::vector<Ranked> independent, dense_prefix, expert_caps;
+  auto append = [](Ranked& choice, size_t idx, uint64_t bytes, double total_ms) {
+    choice.blocks.push_back(idx);
+    choice.bytes += std::min(bytes, UINT64_MAX - choice.bytes);
+    choice.total_ms += total_ms;
+  };
+  if (in.dense_prefix_only) dense_prefix.resize(size_t(in.n_layers));
   for (size_t i = 0; i < blocks.size(); ++i) {
     ResidencyBlock& b = blocks[i];
     if (b.layer < 0 || b.layer >= in.n_layers) continue;
-    MemoryLocation src_loc = MemoryLocation::pinned_ram;
-    if (const auto it = table_index.find(block_entry_key(b.layer, b.kind, b.expert)); it != table_index.end()) {
-      if (b.bytes == 0 && it->second->bytes > 0) b.bytes = it->second->bytes;
-      if (it->second->location == MemoryLocation::pageable_ram || it->second->location == MemoryLocation::disk) {
-        src_loc = it->second->location;
-      }
+    const auto it = table_index.find(block_entry_key(b.layer, b.kind, b.expert));
+    if (b.bytes == 0 && it != table_index.end()) {
+      for (const auto* cell : it->second) b.bytes += std::min(cell->bytes, UINT64_MAX - b.bytes);
     }
-    if (b.bytes == 0 || !(b.hit_rate > 0)) continue;
-    std::string scope;
-    auto ms_per_byte = transfer_ms_per_byte(speed, series_index, src_loc, double(b.bytes), &scope);
-    if (!ms_per_byte) {
-      // Unmeasured transfer refuses this block honestly naming the missing scope (never guessed).
-      out.ok = false;
-      if (!scope.empty() &&
-          std::find(out.missing_scopes.begin(), out.missing_scopes.end(), scope) == out.missing_scopes.end()) {
-        out.missing_scopes.push_back(scope);
+    const auto fixed_cap = b.kind == Kind::kDense ? in.fixed_dense_prefix
+                           : b.kind == Kind::kExpert ? in.fixed_moe_expert_cap
+                                                     : std::nullopt;
+    if (fixed_cap) {
+      auto& layer = out.layers[size_t(b.layer)];
+      const bool resident = b.kind == Kind::kDense ? b.layer < *fixed_cap : b.expert < *fixed_cap;
+      if (resident) {
+        remaining -= std::min(remaining, b.bytes);
+        if (b.kind == Kind::kDense) layer.dense_on_device = true;
+        else ++layer.resident_experts;
       }
+      continue;
+    }
+    if (b.bytes == 0) continue;
+    if (!(b.hit_rate > 0)) {
+      // A zero-hit block still occupies its place in an executable cap.
+      if (b.kind == Kind::kDense && in.dense_prefix_only) {
+        append(dense_prefix[size_t(b.layer)], i, b.bytes, 0);
+      } else if (b.kind == Kind::kExpert && in.uniform_moe_experts && b.expert >= 0) {
+        if (size_t(b.expert) >= expert_caps.size()) expert_caps.resize(size_t(b.expert) + 1);
+        append(expert_caps[size_t(b.expert)], i, b.bytes, 0);
+      }
+      continue;
+    }
+    double transfer_ms = 0;
+    bool priceable = true;
+    auto price_part = [&](MemoryLocation location, uint64_t bytes) {
+      if (bytes == 0) return;
+      std::string scope;
+      const auto rate = transfer_ms_per_byte(speed, series_index, location, double(bytes), &scope);
+      if (rate) {
+        transfer_ms += *rate * double(bytes);
+      } else {
+        priceable = false;
+        if (!scope.empty() &&
+            std::find(out.missing_scopes.begin(), out.missing_scopes.end(), scope) == out.missing_scopes.end()) {
+          out.missing_scopes.push_back(scope);
+        }
+      }
+    };
+    if (it == table_index.end()) {
+      price_part(MemoryLocation::pinned_ram, b.bytes);
+    } else if (it->second.size() > 1 || b.kind == Kind::kDense) {
+      for (const auto* cell : it->second) price_part(cell->location, cell->bytes);
+    } else {
+      price_part(it->second.front()->location, b.bytes);
+    }
+    if (!priceable) {
+      out.ok = false;
       continue;
     }
     // Non-resident work time summed over the measured round-width distribution, divided by committed tokens and bytes.
@@ -200,11 +233,16 @@ ResidencyResult choose_residency(const MemoryTable& table, const SpeedTable& spe
       } else {
         round_factor = double(d.rows) * b.hit_rate;
       }
-      total_ms += double(d.count) * (*ms_per_byte) * double(b.bytes) * round_factor;
+      total_ms += double(d.count) * transfer_ms * round_factor;
     }
-    if (!(total_ms > 0)) continue;
-    const double ratio = (total_ms / double(total_committed)) / double(b.bytes);
-    ranked.push_back(Ranked{i, b.bytes, ratio, total_ms});
+    if (b.kind == ResidencyBlock::Kind::kDense && in.dense_prefix_only) {
+      append(dense_prefix[size_t(b.layer)], i, b.bytes, total_ms);
+    } else if (b.kind == ResidencyBlock::Kind::kExpert && in.uniform_moe_experts && b.expert >= 0) {
+      if (size_t(b.expert) >= expert_caps.size()) expert_caps.resize(size_t(b.expert) + 1);
+      append(expert_caps[size_t(b.expert)], i, b.bytes, total_ms);
+    } else if (total_ms > 0) {
+      independent.push_back({{i}, b.bytes, total_ms});
+    }
   }
   if (!out.ok) {
     out.note += "; unmeasured_scope: ";
@@ -214,33 +252,40 @@ ResidencyResult choose_residency(const MemoryTable& table, const SpeedTable& spe
     }
     return out;
   }
-  std::sort(ranked.begin(), ranked.end(), [&](const Ranked& a, const Ranked& b) {
-    if (a.ratio != b.ratio) return a.ratio > b.ratio;
-    const auto& ba = blocks[a.idx];
-    const auto& bb = blocks[b.idx];
-    if (ba.layer != bb.layer) return ba.layer < bb.layer;
-    if (ba.kind != bb.kind) return int(ba.kind) < int(bb.kind);
-    return ba.expert < bb.expert;
-  });
-  std::vector<char> taken(blocks.size(), 0);
-  for (const auto& r : ranked) {
-    if (r.bytes <= remaining) {
-      remaining -= r.bytes;
-      taken[r.idx] = 1;
-    } else {
-      break;  // offload-plan.md Section 9 Step 3: stop when the next highest-ratio block does not fit.
+  auto faster = [&](const Ranked& a, const Ranked& b) {
+    if (a.ratio() != b.ratio()) return a.ratio() > b.ratio();
+    const auto& ba = blocks[a.blocks.front()];
+    const auto& bb = blocks[b.blocks.front()];
+    return block_entry_key(ba.layer, ba.kind, ba.expert) < block_entry_key(bb.layer, bb.kind, bb.expert);
+  };
+  std::sort(independent.begin(), independent.end(), faster);
+  struct Frontier {
+    const std::vector<Ranked>& choices;
+    size_t next = 0;
+  };
+  Frontier frontiers[] = {{independent}, {dense_prefix}, {expert_caps}};
+  for (;;) {
+    // A cap can grow by one only after the previous step was selected.
+    // One expert step fills the same slot in every MoE layer that has it.
+    Frontier* best = nullptr;
+    for (auto& f : frontiers) {
+      if (f.next == f.choices.size() || f.choices[f.next].blocks.empty()) continue;
+      if (!best || faster(f.choices[f.next], best->choices[best->next])) best = &f;
     }
-  }
-  for (size_t i = 0; i < blocks.size(); ++i) {
-    if (!taken[i]) continue;
-    const ResidencyBlock& b = blocks[i];
-    LayerResidency& lr = out.layers[size_t(b.layer)];
-    if (b.kind == ResidencyBlock::Kind::kDense) {
-      lr.dense_on_device = true;
-    } else if (b.kind == ResidencyBlock::Kind::kExpert) {
-      lr.resident_experts += 1;
-    } else {
-      lr.kv_device_positions += int(b.kv_positions);
+    if (!best) break;
+    const Ranked& next = best->choices[best->next++];
+    if (next.bytes > remaining) break;
+    remaining -= next.bytes;
+    for (const size_t idx : next.blocks) {
+      const ResidencyBlock& b = blocks[idx];
+      LayerResidency& lr = out.layers[size_t(b.layer)];
+      if (b.kind == ResidencyBlock::Kind::kDense) {
+        lr.dense_on_device = true;
+      } else if (b.kind == ResidencyBlock::Kind::kExpert) {
+        ++lr.resident_experts;
+      } else {
+        lr.kv_device_positions += int(b.kv_positions);
+      }
     }
   }
   return out;

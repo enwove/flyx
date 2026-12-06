@@ -280,8 +280,8 @@ struct ObservedMemoryTable {
                                 refuse_reason);
   }
   template <class... Args>
-  bool apply_plan(Args&&... args) const {
-    return mt.apply_plan(std::forward<Args>(args)...);
+  auto admit_plan(Args&&... args) const {
+    return mt.admit_plan(std::forward<Args>(args)...);
   }
   uint64_t current_quote_version() const { return mt.current_quote_version(); }
   const std::vector<plan::MemoryEntry>& entries() const { return mt.entries(); }

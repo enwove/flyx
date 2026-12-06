@@ -395,7 +395,7 @@ TransferLookupResult resolve_transfer_work_bound(const std::vector<LogicalMeasur
                                                  interfaces::WorkStage::Device dev, HostMemoryClass mem_class,
                                                  double bytes, std::vector<MeasuredTimeDiff>* diffs_out,
                                                  const std::string& scope, const std::string& cid,
-                                                 std::optional<int> pass_pos, const std::string& stage_id) {
+                                                 std::optional<int> pass_pos, const std::string& stage_id, bool strict = false) {
   TransferLookupResult out;
   if (!(bytes > 0) || !std::isfinite(bytes)) return out;
   auto work_near = [](double a, double b) {
@@ -406,14 +406,16 @@ TransferLookupResult resolve_transfer_work_bound(const std::vector<LogicalMeasur
     if (ls.device != dev) continue;
     if (!ls.link_id.empty()) continue;
     if (dev != interfaces::WorkStage::Device::disk && ls.host_memory_class != mem_class) continue;
-    if (ls.raw.empty()) continue;
+    if (ls.raw.empty() && !strict) continue;
     out.has_series = true;
     if (ls.broken) out.series_broken = true;
     for (const auto& c : ls.contradictions) {
       emit_work_contradiction(diffs_out, scope, cid, pass_pos, stage_id, c.lo, c.hi, c.ratio);
     }
+    if (strict && ls.broken) return out;
     double exact_ms = -1.0;
     for (const auto& p : ls.raw) {
+      if (strict && (p.sample_count <= 0 || !(p.ms > 0))) continue;
       if (work_near(p.bytes, bytes) && p.ms > exact_ms) exact_ms = p.ms;
     }
     if (exact_ms >= 0.0) {
@@ -422,9 +424,9 @@ TransferLookupResult resolve_transfer_work_bound(const std::vector<LogicalMeasur
       out.ms = exact_ms;
       return out;
     }
-    if (ls.broken) return out;  // whole broken transfer series gives NO inferred bounds
+    if (ls.broken) return out;
     const TwoRuleSeriesBound b = evaluate_two_rule_series_bound(ls, bytes);
-    if (b.ok) {
+    if (b.ok && (!strict || (b.sample_count > 0 && b.bound_ms > 0 && std::isfinite(b.bound_ms)))) {
       out.found = true;
       out.is_bound = true;
       out.ms = b.bound_ms;
@@ -1861,7 +1863,7 @@ PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const Placement& p
                         const std::optional<int>& buffer_count, const SpeedTable& speed,
                         const std::vector<LogicalMeasurementSeries>& series_index, const DiagnosticPeakRates* peaks,
                         WorkPhase phase, const std::string& candidate_id, const std::string& scope, int cpu_threads,
-                        std::vector<MeasuredTimeDiff>* measured_time_diffs) {
+                        bool strict_transfer_series, std::vector<MeasuredTimeDiff>* measured_time_diffs) {
   PhasePrice out;
   if (chunks.empty()) {
     out.reason = "no layer work quoted for this phase";
@@ -1938,6 +1940,27 @@ PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const Placement& p
       const int b = int(sch.blocks.size());
       sch.blocks.push_back(std::move(wm));
       for (int n : sch.blocks.back().nodes) node_block[size_t(n)] = b;
+    }
+  }
+  if (strict_transfer_series) {
+    using Device = interfaces::WorkStage::Device;
+    for (const auto& it : g.items) {
+      const auto& st = *it.stage;
+      if (st.device == Device::gpu || st.device == Device::cpu || !(st.bytes > 0)) continue;
+      const auto host_class = st.pinned_host ? HostMemoryClass::pinned : HostMemoryClass::pageable;
+      const auto bound = resolve_transfer_work_bound(series_index, st.device, host_class, st.bytes,
+                                                     measured_time_diffs, scope, candidate_id, it.ctx_lo, st.stage_id,
+                                                     /*strict=*/true);
+      if (!bound.has_series || bound.found) continue;
+      out.reason = "unmeasured scope: transfer " + std::string(device_name(st.device)) +
+                   (st.device == Device::pcie_h2d || st.device == Device::pcie_d2h
+                        ? (st.pinned_host ? " (pinned, bytes=" : " (pageable, bytes=")
+                        : " (bytes=") +
+                   fmt_scope_num(st.bytes) + "), stage=" + st.stage_id + ", layer=" + std::to_string(it.layer) +
+                   ", phase=" + phase_name(phase) +
+                   (bound.series_broken ? " (MeasurementSeries invalidated by rule (a)/(b) contradiction)"
+                                        : " (MeasurementSeries has no bound for this size)");
+      return out;
     }
   }
   sch.node_block = node_block;
@@ -2296,7 +2319,7 @@ struct DecodePrice {
 PhasePrice price_prefill(const PhaseQuote& phase, const SpeedTable& speed,
                          const std::vector<LogicalMeasurementSeries>& series_index, const DiagnosticPeakRates* peaks,
                          const std::string& candidate_id, int prompt_rows, int reused_prefix, bool decode_runs,
-                         int cpu_threads, std::vector<MeasuredTimeDiff>* measured_time_diffs) {
+                         int cpu_threads, bool strict_transfer_series, std::vector<MeasuredTimeDiff>* measured_time_diffs) {
   PhasePrice out;
   if (!phase.capacity_known) {
     out.reason = "unknown capacity: L2 quoted no fit for this phase";
@@ -2391,7 +2414,7 @@ PhasePrice price_prefill(const PhaseQuote& phase, const SpeedTable& speed,
     chunks.push_back({pass.context_pos, pass.context_pos + pass.rows, pass.rows, &pass.layers, int(k)});
   }
   return price_chunks(chunks, phase.placement, phase.buffer_count, speed, series_index, peaks, WorkPhase::prefill,
-                      candidate_id, "prefill", cpu_threads, measured_time_diffs);
+                      candidate_id, "prefill", cpu_threads, strict_transfer_series, measured_time_diffs);
 }
 
 // Validates that decode intervals cover the EXACT decode span
@@ -2400,7 +2423,7 @@ PhasePrice price_prefill(const PhaseQuote& phase, const SpeedTable& speed,
 DecodePrice price_decode(const PhaseQuote& phase, const SpeedTable& speed,
                           const std::vector<LogicalMeasurementSeries>& series_index, const DiagnosticPeakRates* peaks,
                           const std::string& candidate_id, int remaining_decode_tokens, int decode_base,
-                          int cpu_threads, std::vector<MeasuredTimeDiff>* measured_time_diffs) {
+                          int cpu_threads, bool strict_transfer_series, std::vector<MeasuredTimeDiff>* measured_time_diffs) {
   DecodePrice out;
   if (remaining_decode_tokens <= 0) {
     out.ok = true;
@@ -2481,7 +2504,8 @@ DecodePrice price_decode(const PhaseQuote& phase, const SpeedTable& speed,
     const DecodeIntervalQuote& iv = phase.decode_intervals[j];
     const ChunkView chunk{iv.context_begin, iv.context_end, iv.decode_rows, &iv.layers, int(j)};
     PhasePrice round = price_chunks({chunk}, phase.placement, phase.buffer_count, speed, series_index, peaks,
-                                    WorkPhase::decode, candidate_id, "decode", cpu_threads, measured_time_diffs);
+                                    WorkPhase::decode, candidate_id, "decode", cpu_threads, strict_transfer_series,
+                                    measured_time_diffs);
     if (!round.ok) {
       out.reason = round.reason;
       return out;
@@ -2650,7 +2674,7 @@ std::vector<OffloadCandidate> rank_candidates(const RankInputs& in, std::vector<
     }
     PhasePrice pre = price_prefill(q.prefill, in.speed, series_index, diag_peaks, q.candidate_id,
                                    in.request_work.prompt_rows, in.request_work.reused_prefix, decode_runs,
-                                   in.cpu_threads, diffs_sink);
+                                   in.cpu_threads, in.strict_transfer_series, diffs_sink);
     if (!pre.ok) {
       refuse(id, pre.reason);
       continue;
@@ -2672,7 +2696,8 @@ std::vector<OffloadCandidate> rank_candidates(const RankInputs& in, std::vector<
     if (decode_runs) {
       dec = price_decode(q.decode, in.speed, series_index, diag_peaks, q.candidate_id,
                          in.request_work.remaining_decode_tokens,
-                         in.request_work.reused_prefix + in.request_work.prompt_rows, in.cpu_threads, diffs_sink);
+                         in.request_work.reused_prefix + in.request_work.prompt_rows, in.cpu_threads,
+                         in.strict_transfer_series, diffs_sink);
       if (!dec.ok) {
         refuse(id, dec.reason);
         continue;

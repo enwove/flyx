@@ -274,6 +274,8 @@ struct MemoryNeeded {
     uint64_t prior_pageable_ram_bytes = 0;          // prior weights/parts pageable host (post-open incremental debit)
     uint64_t prior_session_pageable_ram_bytes = 0;  // prior per-session pageable host (post-open incremental debit)
     std::vector<LayerResidency> layer_residency;    // per-layer R0 residency (dense, experts, KV positions)
+    // Streamed dense weights, one matrix cell per layer and observed host class.
+    std::optional<std::vector<MemoryEntry>> dense_host_cells;
     std::vector<int32_t> device_positions_per_cache;  // ABI 90 per-KV-cache device positions (empty: scalar broadcast)
     std::vector<int32_t> copy_host_per_cache;         // ABI 90 per-KV-cache host copy flags (empty: scalar broadcast)
     bool shadow_only = false;  // frozen shadow quote: never authorizes apply or settle
@@ -483,6 +485,7 @@ class MemoryTable {
   struct ObservedCandidateSizing {
     QuoteRequest request;
     std::optional<MainModelMemory> main_model_memory;
+    std::optional<std::vector<MemoryEntry>> dense_host_cells;
     std::optional<flyx_seq_size> seq_size;
     bool has_qsa_pcie_traffic_counted_by = false;
     std::optional<QsaPcieTrafficCountedBy> qsa_pcie_traffic_counted_by;
@@ -607,6 +610,25 @@ class MemoryTable {
       std::optional<int> override_sessions = std::nullopt,
       const std::optional<AvailableMemory>* snap_after = nullptr,
       const ObservedCandidateSizing* revalidated_sizing = nullptr) const;
+  std::optional<MemoryNeeded::CandidateQuote> admit_plan(
+      uint64_t quote_version, const std::string& quote_id,
+      const std::optional<AvailableMemory>& snap_before,
+      std::string* refuse_reason = nullptr,
+      bool is_settle = false,
+      std::optional<uint64_t> return_fence_override = std::nullopt,
+      std::optional<uint64_t> live_device_free = std::nullopt,
+      std::optional<uint64_t> live_pinned_free = std::nullopt,
+      std::optional<uint64_t> live_pageable_free = std::nullopt,
+      std::optional<int> override_sessions = std::nullopt,
+      bool perform_move = true,
+      const std::optional<AvailableMemory>* snap_after = nullptr,
+      const ObservedCandidateSizing* revalidated_sizing = nullptr) const;
+
+  enum class ApplyObservation { verified, stale_epoch, wrong_candidate, wrong_quote, unknown_room };
+  static ApplyObservation verify_applied_plan(const MemoryNeeded::CandidateQuote& admitted,
+                                              uint64_t observed_epoch, const std::string& candidate_id,
+                                              const std::string& quote_id, const AvailableMemory& room,
+                                              bool require_pinned_room = true);
 
  private:
   friend struct MemoryTableTestAccess;

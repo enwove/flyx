@@ -402,6 +402,7 @@ struct RankInputs {
   Placement current_placement;
   bool has_current_placement = false;
   int cpu_threads = 1;  // CPU pool sharing parallel expert items
+  bool strict_transfer_series = false;  // load admission requires a valid scoped series wherever one exists
 };
 
 // All feasible, fully quoted, fully measured candidates, cheapest first

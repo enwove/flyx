@@ -2072,7 +2072,7 @@ int main() {
       const auto want = candidate("L8/E2/D2048/H0/S1024/R1024", 10ull << 30);
 
       for (bool is_settle : {false, true}) {
-        // 2a. Barrier drops inside L2 revalidation inside apply_plan.
+        // 2a. Barrier drops before the executor can use the admission decision.
         {
           bool moved = false;
           int barrier_calls = 0;
@@ -2132,8 +2132,8 @@ int main() {
           req.quiescent = true;
           auto b = ok_backend(cur, want, 7, 32ull << 30, 1, req.quote->quote_id);
           b.memory_table = &reval_tbl;
-          // barrier_held call 1: initial quiescent check; call 2: apply_plan entry;
-          // call 3: immediately after read_issued_quote_checked inside apply_plan -> drop barrier!
+          // barrier_held call 1: initial quiescent check; call 2: before admission;
+          // call 3: immediately after the quote re-verification -> drop barrier.
           b.barrier_held = [&barrier_calls] {
             ++barrier_calls;
             return barrier_calls < 3;
@@ -2145,8 +2145,8 @@ int main() {
           const auto res = is_settle ? plan::settle_return(req, b) : plan::apply_candidate(req, b);
           check(res.status == plan::ApplyStatus::rejected && !moved &&
                     res.reason.find("barrier lost during quote re-verification") != std::string::npos,
-                is_settle ? "Round 6 settle_return rejects when barrier drops during apply_plan revalidation"
-                          : "Round 6 apply_candidate rejects when barrier drops during apply_plan revalidation");
+                is_settle ? "Round 6 settle_return rejects when barrier drops during admit_plan revalidation"
+                          : "Round 6 apply_candidate rejects when barrier drops during admit_plan revalidation");
         }
 
         // 2b. Barrier drops after post-resolve check, right before backend.move().
@@ -3099,7 +3099,7 @@ int main() {
     };
 
     // (a) 200 free / 100 upload / 300 new workspace -> 400 > 200 refuses in BOTH apply_candidate & settle_return
-    // (verified directly at L4 headroom check as well as end-to-end through MemoryTable::apply_plan).
+    // (verified directly at L4 headroom check as well as end-to-end through MemoryTable::admit_plan).
     test::ObservedMemoryTable tbl = make_transition_table(/*new_ws=*/300, /*d2048_sess=*/200, /*d4096_sess=*/200);
     plan::QuoteRequest qr;
     qr.layout = {8192, 2048, FLYX_KV_AUTO, 2, 0, 0};
@@ -3152,7 +3152,7 @@ int main() {
       }
     }
 
-    // Finding 2 (Round 5): Single-path L4 -> MemoryTable::apply_plan enforces full
+    // Finding 2 (Round 5): Single-path L4 -> MemoryTable::admit_plan enforces full
     // return fence on top of upload + new workspace: 200 free, 100 upload, 20 workspace,
     // 100 return fence (220 > 200) -> refused before backend.move().
     {

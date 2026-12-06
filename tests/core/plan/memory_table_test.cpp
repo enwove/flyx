@@ -136,19 +136,35 @@ struct SnapTable {
   auto issue_rank_quote(Args&&... args) const {
     return mt.issue_rank_quote(std::forward<Args>(args)...);
   }
+  bool check_plan(
+      uint64_t qv, const std::string& qid, const std::function<bool()>& bar, std::string* err = nullptr,
+      bool is_settle = false, std::optional<uint64_t> fence = std::nullopt,
+      std::optional<uint64_t> ldf = std::nullopt, std::optional<uint64_t> lpf = std::nullopt,
+      std::optional<uint64_t> lpgf = std::nullopt, std::optional<int> ov = std::nullopt) const {
+    const auto before = snap();
+    const auto sizing = before ? observe_issued(qid) : std::nullopt;
+    const auto after = snap();
+    return mt.check_plan(qv, qid, bar, before, err, is_settle, fence, ldf, lpf, lpgf, ov,
+                         after ? &after : nullptr, sizing ? &*sizing : nullptr);
+  }
   bool apply_plan(
       uint64_t qv, const std::string& qid, const std::function<bool()>& bar,
       const std::function<bool(const flyx::plan::MemoryNeeded::CandidateQuote&, std::string*)>& fn,
       std::string* err = nullptr, bool is_settle = false, std::optional<uint64_t> fence = std::nullopt,
       std::optional<uint64_t> ldf = std::nullopt, std::optional<uint64_t> lpf = std::nullopt,
-      std::optional<uint64_t> lpgf = std::nullopt, std::optional<int> ov = std::nullopt,
-      bool pm = true) const {
-    auto s1 = snap();
-    if (!s1) return mt.apply_plan(qv, qid, bar, fn, s1, err, is_settle, fence, ldf, lpf, lpgf, ov, pm);
-    const auto reval = observe_issued(qid);
-    auto s2 = snap();
-    return mt.apply_plan(qv, qid, bar, fn, s1, err, is_settle, fence, ldf, lpf, lpgf, ov, pm, &s2,
-                         reval ? &*reval : nullptr);
+      std::optional<uint64_t> lpgf = std::nullopt, std::optional<int> ov = std::nullopt) const {
+    const auto before = snap();
+    const auto sizing = before ? observe_issued(qid) : std::nullopt;
+    const auto after = snap();
+    return mt.apply_plan(qv, qid, bar, fn, before, err, is_settle, fence, ldf, lpf, lpgf, ov,
+                         after ? &after : nullptr, sizing ? &*sizing : nullptr);
+  }
+  auto admit_plan(uint64_t qv, const std::string& qid, std::string* err) const {
+    const auto before = snap();
+    const auto sizing = before ? observe_issued(qid) : std::nullopt;
+    const auto after = snap();
+    return mt.admit_plan(qv, qid, before, err, false, std::nullopt, std::nullopt, std::nullopt,
+                         std::nullopt, std::nullopt, true, &after, sizing ? &*sizing : nullptr);
   }
   uint64_t current_quote_version() const { return mt.current_quote_version(); }
 };
@@ -3888,7 +3904,7 @@ int main() {
             "post-open move (100 upload <= 200 free) without pcie_bytes_per_ms quotes and revalidates in L2");
     }
 
-    // Finding 1 (L2): 200 free / 100 upload / 300 new workspace -> quotes cleanly, refuses in read_issued_quote & apply_plan.
+    // Finding 1 (L2): 200 free / 100 upload / 300 new workspace -> quotes cleanly, refuses in read_issued_quote & admit_plan.
     {
       SnapBackend be_peak;
       be_peak.resource_snapshot = []() -> std::optional<plan::MemoryTable::AvailableMemory> {
@@ -3926,16 +3942,9 @@ int main() {
       check(q_peak.has_value(), "Finding 1 L2 quotes 200 free / 100 upload / 300 new workspace");
       if (q_peak) {
         const auto& qc = q_peak->candidates[0];
-        bool callback_ran = false;
         std::string aerr;
-        check(!tbl_peak.apply_plan(qc.quote_version, qc.quote_id, [] { return true; },
-                                   [&](const auto&, std::string*) {
-                                     callback_ran = true;
-                                     return true;
-                                   },
-                                   &aerr) &&
-                  !callback_ran && aerr.find("incremental peak") != std::string::npos,
-              "Finding 1 L2 apply_plan rejects 100 upload + 300 new workspace > 200 free before callback");
+        check(!tbl_peak.admit_plan(qc.quote_version, qc.quote_id, &aerr) && aerr.find("incremental peak") != std::string::npos,
+              "Finding 1 L2 admit_plan rejects 100 upload + 300 new workspace > 200 free during admission");
       }
     }
 
@@ -3991,7 +4000,7 @@ int main() {
             "Round 5 Finding 1: unparseable prior_candidate_id refuses instead of billing 0 growth");
 
       // Width-only transition R512(200) -> R1024(350) with 100 upload: delta = 150, peak = 250.
-      // At 200 free -> refused by apply_plan before callback; at 250 free -> admitted.
+      // At 200 free -> refused by admit_plan during admission; at 250 free -> admitted.
       uint64_t dyn_free = 200;
       SnapBackend be_w = be_u;
       be_w.resource_snapshot = [&dyn_free]() -> std::optional<plan::MemoryTable::AvailableMemory> {
@@ -4014,35 +4023,21 @@ int main() {
                 qw200->candidates[0].memory_to_reserve()->session_growth_bytes == 150,
             "Round 5 Finding 1: width-only R512(200)->R1024(350) quotes session_growth_bytes = 150");
       if (qw200) {
-        bool cb = false;
         std::string aerr;
-        check(!tbl_w.apply_plan(qw200->candidates[0].quote_version, qw200->candidates[0].quote_id, [] { return true; },
-                                [&cb](const auto&, std::string*) {
-                                  cb = true;
-                                  return true;
-                                },
-                                &aerr) &&
-                  !cb,
-              "Round 5 Finding 1: width-only delta 150 + upload 100 = 250 > 200 free refuses before callback");
+        check(!tbl_w.admit_plan(qw200->candidates[0].quote_version, qw200->candidates[0].quote_id, &aerr),
+              "Round 5 Finding 1: width-only delta 150 + upload 100 = 250 > 200 free refuses during admission");
       }
       dyn_free = 250;
       const auto qw250 = tbl_w.memory_needed(req_u, &werr);
       check(qw250.has_value(), "Round 5 Finding 1: quotes cleanly at 250 free");
       if (qw250) {
-        bool cb = false;
         std::string aerr;
-        check(tbl_w.apply_plan(qw250->candidates[0].quote_version, qw250->candidates[0].quote_id, [] { return true; },
-                               [&cb](const auto&, std::string*) {
-                                 cb = true;
-                                 return true;
-                               },
-                               &aerr) &&
-                  cb,
+        check(tbl_w.admit_plan(qw250->candidates[0].quote_version, qw250->candidates[0].quote_id, &aerr).has_value(),
               "Round 5 Finding 1: width-only delta 150 + upload 100 = 250 <= 250 free applies");
       }
     }
 
-    // Finding 2 (Round 5): Single-path apply_plan enforces return_fence + upload + new_workspace_bytes + session_growth_bytes.
+    // Finding 2 (Round 5): Single-path admit_plan enforces return_fence + upload + new_workspace_bytes + session_growth_bytes.
     // Repro: 200 free, 100 upload, 20 new workspace, 100 return fence -> 220 > 200 refused before move.
     {
       uint64_t dyn_free = 200;
@@ -4082,31 +4077,17 @@ int main() {
       const auto qf2 = tbl_f2.memory_needed(req_f2, nullptr);
       check(qf2.has_value(), "Round 5 Finding 2: quotes 200 free, 100 upload, 20 workspace, 100 return fence");
       if (qf2) {
-        bool moved = false;
         std::string aerr;
-        check(!tbl_f2.apply_plan(qf2->candidates[0].quote_version, qf2->candidates[0].quote_id, [] { return true; },
-                                 [&moved](const auto&, std::string*) {
-                                   moved = true;
-                                   return true;
-                                 },
-                                 &aerr) &&
-                  !moved && aerr.find("return exceed backend") != std::string::npos,
-              "Round 5 Finding 2: 100 upload + 20 workspace + 100 return fence = 220 > 200 refuses in apply_plan before move");
+        check(!tbl_f2.admit_plan(qf2->candidates[0].quote_version, qf2->candidates[0].quote_id, &aerr) && aerr.find("return exceed backend") != std::string::npos,
+              "Round 5 Finding 2: 100 upload + 20 workspace + 100 return fence = 220 > 200 refuses in admit_plan before move");
       }
       dyn_free = 220;
       const auto qf2_ok = tbl_f2.memory_needed(req_f2, nullptr);
       check(qf2_ok.has_value(), "Round 5 Finding 2: quotes cleanly at 220 free");
       if (qf2_ok) {
-        bool moved = false;
         std::string aerr;
-        check(tbl_f2.apply_plan(qf2_ok->candidates[0].quote_version, qf2_ok->candidates[0].quote_id, [] { return true; },
-                                [&moved](const auto&, std::string*) {
-                                  moved = true;
-                                  return true;
-                                },
-                                &aerr) &&
-                  moved,
-              "Round 5 Finding 2: 220 == 220 fits and runs move callback");
+        check(tbl_f2.admit_plan(qf2_ok->candidates[0].quote_version, qf2_ok->candidates[0].quote_id, &aerr).has_value(),
+              "Round 5 Finding 2: 220 == 220 fits and is admitted");
       }
     }
 
@@ -4117,7 +4098,7 @@ int main() {
     // Before the fix the prior inherited copy_host=2, billed 350 as 350,
     // growth 0, and the over-full move admitted.
     {
-      plan::MemoryTable::Backend be_b1;
+      SnapBackend be_b1;
       be_b1.resource_snapshot = []() -> std::optional<plan::MemoryTable::AvailableMemory> {
         plan::MemoryTable::AvailableMemory s;
         s.free_vram = 200;
@@ -4148,7 +4129,7 @@ int main() {
       be_b1.move_bytes = [](const plan::QuoteRequest&) {
         return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{0ull, 100ull};
       };
-      plan::MemoryTable tbl_b1(std::move(be_b1), {w});
+      SnapTable tbl_b1(be_b1, {w});
       // Quote the source first (copy_host=1, R512): the observed bill the
       // destination re-quote must bind.
       auto src_req = canned_request();
@@ -4219,7 +4200,7 @@ int main() {
                                                                  std::string*)>>,
                     "check_plan must not accept a move callback");
       uint64_t dyn_free = 200;
-      plan::MemoryTable::Backend be_c2;
+      SnapBackend be_c2;
       be_c2.resource_snapshot = [&dyn_free]() -> std::optional<plan::MemoryTable::AvailableMemory> {
         plan::MemoryTable::AvailableMemory s;
         s.free_vram = dyn_free;
@@ -4242,7 +4223,7 @@ int main() {
       be_c2.move_bytes = [](const plan::QuoteRequest&) {
         return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{0ull, 100ull};
       };
-      plan::MemoryTable tbl_c2(std::move(be_c2), {w});
+      SnapTable tbl_c2(be_c2, {w});
       auto req_c2 = canned_request();
       req_c2.gpu_layers = 1;
       req_c2.gpu_experts_per_layer = 0;
@@ -4252,7 +4233,7 @@ int main() {
       req_c2.current_candidate_id = "L1/E0/D2048/H0/S0/R512";
       req_c2.source_layout = req_c2.layout;
       req_c2.return_bytes = 100;
-      const auto qc2 = tbl_c2.memory_needed(req_c2, nullptr);
+      const auto qc2 = tbl_c2.memory_needed(req_c2, &err);
       check(qc2.has_value(), "Backlog #2: 200 free, 100 upload, 20 workspace, 100 return fence quotes");
       if (qc2) {
         const auto& cand = qc2->candidates[0];
@@ -4275,7 +4256,7 @@ int main() {
               "Backlog #2: apply_plan refuses 220 > 200 before the move callback (" + apply_err + ")");
         // At 220 free both entries admit, and apply_plan runs the callback exactly once.
         dyn_free = 220;
-        const auto qc2_ok = tbl_c2.memory_needed(req_c2, nullptr);
+        const auto qc2_ok = tbl_c2.memory_needed(req_c2, &err);
         check(qc2_ok.has_value(), "Backlog #2: quotes cleanly at 220 free");
         if (qc2_ok) {
           const auto& ok_cand = qc2_ok->candidates[0];
@@ -4296,7 +4277,7 @@ int main() {
       }
     }
 
-    // Finding 6: MemoryTable public apply_plan enforces shadow_only & live verification before callback.
+    // Finding 6: MemoryTable public admit_plan enforces shadow_only & live verification during admission.
     {
       SnapBackend be_ap;
       be_ap.resource_snapshot = []() -> std::optional<plan::MemoryTable::AvailableMemory> {
@@ -4331,29 +4312,15 @@ int main() {
       req_ok.return_bytes = 0;
       auto ql = live_tbl.memory_needed(req_ok, nullptr);
       auto qs = shadow_tbl.memory_needed(req_ok, nullptr);
-      check(ql.has_value() && qs.has_value(), "Finding 6 apply_plan live & shadow tables quote");
+      check(ql.has_value() && qs.has_value(), "Finding 6 admit_plan live & shadow tables quote");
       if (ql && qs) {
-        bool applied_live = false;
         std::string err_l;
-        check(live_tbl.apply_plan(ql->candidates[0].quote_version, ql->candidates[0].quote_id, [] { return true; },
-                                  [&](const auto&, std::string*) {
-                                    applied_live = true;
-                                    return true;
-                                  },
-                                  &err_l) &&
-                  applied_live,
-              "Finding 6 apply_plan succeeds on valid non-shadow quote");
+        check(live_tbl.admit_plan(ql->candidates[0].quote_version, ql->candidates[0].quote_id, &err_l).has_value(),
+              "Finding 6 admit_plan succeeds on valid non-shadow quote");
 
-        bool applied_shadow = false;
         std::string err_s;
-        check(!shadow_tbl.apply_plan(qs->candidates[0].quote_version, qs->candidates[0].quote_id, [] { return true; },
-                                     [&](const auto&, std::string*) {
-                                       applied_shadow = true;
-                                       return true;
-                                     },
-                                     &err_s) &&
-                  !applied_shadow && err_s.find("shadow") != std::string::npos,
-              "Finding 6 apply_plan refuses shadow_only table before callback");
+        check(!shadow_tbl.admit_plan(qs->candidates[0].quote_version, qs->candidates[0].quote_id, &err_s) && err_s.find("shadow") != std::string::npos,
+              "Finding 6 admit_plan refuses shadow_only table during admission");
       }
     }
 
@@ -4362,7 +4329,7 @@ int main() {
     // and REFUSE before moving (for both observed-source and explicit source_layout).
     for (const bool quote_source_first : {true, false}) {
       int src_seq_calls = 0;
-      plan::MemoryTable::Backend be_b3;
+      SnapBackend be_b3;
       be_b3.resource_snapshot = []() -> std::optional<plan::MemoryTable::AvailableMemory> {
         plan::MemoryTable::AvailableMemory s;
         s.free_vram = 60;
@@ -4393,7 +4360,7 @@ int main() {
       be_b3.move_bytes = [](const plan::QuoteRequest&) {
         return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{0ull, 0ull};
       };
-      plan::MemoryTable tbl_b3(std::move(be_b3), {w});
+      SnapTable tbl_b3(be_b3, {w});
 
       auto src_req = canned_request();
       src_req.gpu_layers = 1;
@@ -4405,7 +4372,7 @@ int main() {
       src_req.return_bytes = 0;
       std::string same_id = "L1/E0/D2048/H0/S0/R1024";
       if (quote_source_first) {
-        const auto sq = tbl_b3.memory_needed(src_req, nullptr);
+        const auto sq = tbl_b3.memory_needed(src_req, &derr);
         check(sq.has_value(), "Blocking 3: source layout quotes");
         if (sq) same_id = sq->candidates[0].candidate_id;
       }
@@ -4447,7 +4414,7 @@ int main() {
     // with 60 bytes free.
     {
       int seq_calls_unknown = 0;
-      plan::MemoryTable::Backend be_b3u;
+      SnapBackend be_b3u;
       be_b3u.resource_snapshot = []() -> std::optional<plan::MemoryTable::AvailableMemory> {
         plan::MemoryTable::AvailableMemory s;
         s.free_vram = 60;
@@ -4472,7 +4439,7 @@ int main() {
       be_b3u.move_bytes = [](const plan::QuoteRequest&) {
         return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{0ull, 0ull};
       };
-      plan::MemoryTable tbl_b3u(std::move(be_b3u), {w});
+      SnapTable tbl_b3u(be_b3u, {w});
 
       auto dst_req = canned_request();
       dst_req.gpu_layers = 1;
@@ -4496,7 +4463,7 @@ int main() {
     // Fail: 60 free + 100 shrink = 160 < 120 workspace + 60 return fence = 180.
     for (const uint64_t ws_bytes : {uint64_t{80}, uint64_t{120}}) {
       const bool expect_pass = (ws_bytes == 80);
-      plan::MemoryTable::Backend be_b4;
+      SnapBackend be_b4;
       be_b4.resource_snapshot = []() -> std::optional<plan::MemoryTable::AvailableMemory> {
         plan::MemoryTable::AvailableMemory s;
         s.free_vram = 60;
@@ -4519,7 +4486,7 @@ int main() {
       be_b4.move_bytes = [](const plan::QuoteRequest&) {
         return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{100ull, 0ull};
       };
-      plan::MemoryTable tbl_b4(std::move(be_b4), {w});
+      SnapTable tbl_b4(be_b4, {w});
       auto req_b4 = canned_request();
       req_b4.gpu_layers = 1;
       req_b4.gpu_experts_per_layer = 0;
@@ -4554,7 +4521,7 @@ int main() {
     // Blocking 6 (L2): unknown pinned room (nullopt) admits moves needing 0 new
     // pinned bytes and refuses moves needing > 0 new pinned bytes.
     for (const uint64_t new_pinned : {uint64_t{0}, uint64_t{1024}}) {
-      plan::MemoryTable::Backend be_b6;
+      SnapBackend be_b6;
       be_b6.resource_snapshot = []() -> std::optional<plan::MemoryTable::AvailableMemory> {
         plan::MemoryTable::AvailableMemory s;
         s.free_vram = 1000;
@@ -4582,7 +4549,7 @@ int main() {
       be_b6.move_bytes = [](const plan::QuoteRequest&) {
         return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{0ull, 0ull};
       };
-      plan::MemoryTable tbl_b6(std::move(be_b6), {w});
+      SnapTable tbl_b6(be_b6, {w});
       auto req_b6 = canned_request();
       req_b6.gpu_layers = 1;
       req_b6.gpu_experts_per_layer = 0;
@@ -4635,7 +4602,7 @@ int main() {
         {"60 new pins, 50 free", 60, uint64_t{50}, false},
     };
     for (const auto& tc : b6_cases) {
-      plan::MemoryTable::Backend be_inc;
+      SnapBackend be_inc;
       be_inc.resource_snapshot = [tc]() -> std::optional<plan::MemoryTable::AvailableMemory> {
         plan::MemoryTable::AvailableMemory s;
         s.free_vram = 1000;
@@ -4663,7 +4630,7 @@ int main() {
       be_inc.move_bytes = [](const plan::QuoteRequest&) {
         return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{0ull, 0ull};
       };
-      plan::MemoryTable tbl_inc(std::move(be_inc), {w});
+      SnapTable tbl_inc(be_inc, {w});
       auto req_inc = canned_request();
       req_inc.gpu_layers = 1;
       req_inc.gpu_experts_per_layer = 0;
