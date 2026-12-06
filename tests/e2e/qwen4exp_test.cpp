@@ -24,6 +24,7 @@
 #include "core/modelfile/readers.h"
 #include "core/os/os.h"
 #include "core/plan/joint_fit.h"
+#include "core/exec/plans.h"
 #include "core/plan/plans.h"
 #include "core/session/session.h"
 #include "models/qwen4exp/qwen4exp.h"

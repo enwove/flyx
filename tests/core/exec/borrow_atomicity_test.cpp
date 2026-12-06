@@ -17,6 +17,7 @@
 #include "core/session/session.h"
 #include "tests/common/check.h"
 #include "tests/common/borrow_test_helpers.h"
+#include "tests/common/memory_table_test_adapter.h"
 
 using namespace flyx;
 using flyx::test::check;
@@ -58,6 +59,7 @@ struct BorrowRig {
   bool post_advance_epoch = true;
   int moves = 0;
   std::vector<std::string> log;
+  test::FakeSizingProvider provider;
   plan::MemoryTable table;
 
   static std::string base_candidate() {
@@ -70,21 +72,16 @@ struct BorrowRig {
                                      std::optional<std::string>("borrow"), 1024);
   }
 
-  BorrowRig() : base_id(base_candidate()), borrowed_id(borrowed_candidate()), table(make_table()) {
+  BorrowRig()
+      : base_id(base_candidate()),
+        borrowed_id(borrowed_candidate()),
+        provider(make_provider()),
+        table(make_table()) {
     placement = base_id;
   }
 
-  plan::MemoryTable make_table() {
-    plan::MemoryTable::Backend be;
-    be.resource_snapshot = [this]() -> std::optional<plan::MemoryTable::AvailableMemory> {
-      plan::MemoryTable::AvailableMemory s;
-      s.free_vram = *free_vram;
-      s.pinned_host_budget = 16ull << 30;
-      s.pageable_host_budget = 16ull << 30;
-      s.total_host_budget = 32ull << 30;
-      s.resource_version = *version;
-      return s;
-    };
+  test::FakeSizingProvider make_provider() const {
+    test::FakeSizingProvider be;
     be.main_model_memory = [](const plan::QuoteRequest&) -> std::optional<plan::MemoryTable::MainModelMemory> {
       plan::MemoryTable::MainModelMemory m;
       m.device_bytes = 600;
@@ -104,6 +101,20 @@ struct BorrowRig {
       if (!rq.current_candidate_id.has_value()) return Out{std::nullopt, std::nullopt};
       return Out{uint64_t{0}, upload};
     };
+    return be;
+  }
+
+  std::optional<plan::MemoryTable::AvailableMemory> snap() const {
+    plan::MemoryTable::AvailableMemory s;
+    s.free_vram = *free_vram;
+    s.pinned_host_budget = 16ull << 30;
+    s.pageable_host_budget = 16ull << 30;
+    s.total_host_budget = 32ull << 30;
+    s.resource_version = *version;
+    return s;
+  }
+
+  plan::MemoryTable make_table() const {
     plan::MemoryEntry e;
     e.layer = 0;
     e.expert = 0;
@@ -118,7 +129,7 @@ struct BorrowRig {
         entries.push_back(e);
       }
     }
-    return plan::MemoryTable(std::move(be), std::move(entries));
+    return plan::MemoryTable(plan::MemoryTable::ObservedSizing{}, std::move(entries));
   }
 
   flyx_seq_layout layout() const { return flyx_seq_layout{8192, 2048, FLYX_KV_AUTO, 2, 0, 0}; }
@@ -137,8 +148,11 @@ struct BorrowRig {
     rq.borrow_target = borrow ? std::optional<std::string>("borrow") : std::nullopt;
     rq.current_candidate_id = borrow ? base_id : borrowed_id;
     rq.return_bytes = fence;
+    table.set_observed_sizing(test::observe_for_requests(provider, {rq}, table.entries()));
     std::string err;
-    auto q = table.memory_needed(rq, &err);
+    const auto s1 = snap();
+    const auto s2 = snap();
+    auto q = table.memory_needed(rq, s1, &err, s2 ? &s2 : nullptr);
     if (!q || q->candidates.empty()) return std::nullopt;
     return q->candidates.front();
   }
@@ -189,6 +203,7 @@ struct BorrowRig {
       s.device_free = *free_vram;
       s.host_pinned_free = 16ull << 30;
       s.host_pageable_free = 16ull << 30;
+      s.host_total_free = 32ull << 30;
       s.committed_sessions = 1;
       return s;
     };
@@ -233,7 +248,8 @@ int main() {
     rig.sync_epoch(*borrow);
     check(borrow->borrow_target.has_value(), "T-applied: borrow carries a borrow target");
     std::string err;
-    check(rig.table.check_plan(borrow->quote_version, borrow->quote_id, [&] { return rig.barrier; }, &err),
+    check(rig.table.check_plan(borrow->quote_version, borrow->quote_id, rig.barrier, rig.snap(),
+                               &err),
           "T-applied: pass-boundary check_plan pre-checks the borrow (" + err + ")");
     const auto res =
         plan::apply_candidate(rig.ask(*borrow, rig.base_id, true, false), rig.l4(*borrow, rig.base_id, false, false));
@@ -301,7 +317,8 @@ int main() {
     // No global kill: the table still quotes and validates the next candidate.
     rig.move_rc = 0;
     std::string err;
-    check(rig.table.check_plan(borrow->quote_version, borrow->quote_id, [&] { return rig.barrier; }, &err),
+    check(rig.table.check_plan(borrow->quote_version, borrow->quote_id, rig.barrier, rig.snap(),
+                               &err),
           "T-rejected-stopped: dyn stays on, the next candidate still validates (" + err + ")");
   }
 
@@ -386,8 +403,9 @@ int main() {
     adm.borrow_target = std::nullopt;
     adm.current_candidate_id = rig.borrowed_id;
     adm.return_bytes = 0;
+    rig.table.set_observed_sizing(test::observe_for_requests(rig.provider, {adm}, rig.table.entries()));
     std::string adm_err;
-    auto adm_q = rig.table.memory_needed(adm, &adm_err);
+    auto adm_q = rig.table.memory_needed(adm, rig.snap(), &adm_err);
     check(adm_q.has_value(), "T-no-spend: admission quotes (" + adm_err + ")");
     if (adm_q) {
       const auto& q = adm_q->candidates.front();
@@ -451,7 +469,8 @@ int main() {
     waiter.borrow_target = std::nullopt;
     waiter.current_candidate_id = rig.borrowed_id;
     waiter.return_bytes = rig.fence;
-    auto waiter_q = rig.table.memory_needed(waiter, nullptr);
+    rig.table.set_observed_sizing(test::observe_for_requests(rig.provider, {waiter}, rig.table.entries()));
+    auto waiter_q = rig.table.memory_needed(waiter, rig.snap(), nullptr);
     check(waiter_q.has_value(), "T-yield: waiter quotes");
     if (waiter_q) {
       const auto& q = waiter_q->candidates.front();
@@ -473,7 +492,8 @@ int main() {
         // Re-quoted in the settled world (current = base): admits, no move.
         plan::QuoteRequest late_req = waiter;
         late_req.current_candidate_id = rig.base_id;
-        auto late_q = rig.table.memory_needed(late_req, nullptr);
+        rig.table.set_observed_sizing(test::observe_for_requests(rig.provider, {late_req}, rig.table.entries()));
+        auto late_q = rig.table.memory_needed(late_req, rig.snap(), nullptr);
         check(late_q.has_value(), "T-yield: waiter re-quotes after the yield");
         if (late_q) {
           const auto& lq = late_q->candidates.front();
@@ -594,6 +614,53 @@ int main() {
       check(Engine::recorded_lock_order_for_test() == std::vector<std::string>{"borrow", "session"},
             "T-lock-order: open_request orders borrow-then-session");
     }
+  }
+
+  {  // Track D backlog #5: per-layer cold-byte estimate on heterogeneous MoE layers (4 vs 8 experts).
+    std::vector<uint8_t> buf0(400, 1);
+    std::vector<uint8_t> buf1(800, 1);
+    flyx_tensor_view t0{};
+    t0.data = buf0.data();
+    t0.nbytes = 400;
+    flyx_tensor_view t1{};
+    t1.data = buf1.data();
+    t1.nbytes = 800;
+    flyx_weight weights[2]{};
+    weights[0].t = &t0;
+    weights[1].t = &t1;
+    flyx_block blocks[2]{};
+    blocks[0].kind = FLYX_BLOCK_MOE;
+    blocks[0].moe.n_experts = 4;
+    blocks[0].moe.gate_up = 0;
+    blocks[0].moe.down = -1;
+    blocks[0].moe.gate = -1;
+    blocks[0].moe.up = -1;
+    blocks[1].kind = FLYX_BLOCK_MOE;
+    blocks[1].moe.n_experts = 8;
+    blocks[1].moe.gate_up = 1;
+    blocks[1].moe.down = -1;
+    blocks[1].moe.gate = -1;
+    blocks[1].moe.up = -1;
+    flyx_model_desc d{};
+    d.blocks = blocks;
+    d.n_blocks = 2;
+    d.weights = weights;
+    d.n_weights = 2;
+
+    // Layer 0 has 4 experts (100 B/expert), Layer 1 has 8 experts (100 B/expert).
+    // At gpu_experts_per_layer=4, ONLY layer 1 has cold experts: (8 - 4) * 100 = 400 B (NOT 800 B).
+    check(estimate_borrow_cold_expert_bytes(d, 4, 2000) == 400,
+          "heterogeneous 4-vs-8 MoE layers at gpu_experts=4 sums 400 cold bytes per layer");
+    // At gpu_experts_per_layer=2: layer 0 contributes (4-2)*100=200 B + layer 1 (8-2)*100=600 B => 800 B.
+    check(estimate_borrow_cold_expert_bytes(d, 2, 2000) == 800,
+          "heterogeneous 4-vs-8 MoE layers at gpu_experts=2 sums 200 + 600 = 800 cold bytes");
+    // Clamped to offload_total when offload_total < cold sum.
+    check(estimate_borrow_cold_expert_bytes(d, 2, 500) == 500,
+          "per-layer cold-byte estimate clamps at offload_total");
+    // All experts resident or < 0 returns 0.
+    check(estimate_borrow_cold_expert_bytes(d, 8, 2000) == 0 &&
+              estimate_borrow_cold_expert_bytes(d, -1, 2000) == 0,
+          "all experts resident or negative cap produces 0 cold bytes");
   }
 
   return flyx::test::finish("borrow_atomicity_test");

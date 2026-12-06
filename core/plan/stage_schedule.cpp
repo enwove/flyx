@@ -86,6 +86,7 @@ std::optional<double> price_transfer_stage(const interfaces::WorkStage& stage, c
                                                              pass_pos, &stage.stage_id, peaks);
       TransferLookupResult r;
       r.has_series = b.has_series;
+      r.contradicted = b.contradicted;
       r.found = b.ok;
       r.is_bound = b.is_bound;
       r.ms = b.ms;
@@ -120,7 +121,8 @@ std::optional<double> price_transfer_stage(const interfaces::WorkStage& stage, c
             *fail = std::string("unmeasured scope: transfer ") + (h2d ? "pcie_h2d" : "pcie_d2h") + " (" +
                     (stage.pinned_host ? "pinned" : "pageable") + ", bytes=" + fmt_scope_num(bytes) +
                     "), stage=" + stage.stage_id + ", layer=" + std::to_string(layer) +
-                    ", phase=" + phase_name(phase);
+                    ", phase=" + phase_name(phase) +
+                    (tb.contradicted ? " (speed series contradiction)" : "");
           }
           return std::nullopt;
         }

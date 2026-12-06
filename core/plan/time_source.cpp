@@ -513,6 +513,7 @@ TransferBound TimeSource::transfer_ms(interfaces::WorkStage::Device direction, H
     if (slot.device != direction || slot.mem_class != want_mc) continue;
     const auto& ls = index_[slot.index];
     out.has_series = true;
+    if (!ls.contradictions.empty()) out.contradicted = true;
     if (diffs_out && scope_name && cid && stage_id) {
       for (const auto& c : ls.contradictions) {
         emit_work_contradiction(diffs_out, *scope_name, *cid, pass_pos, *stage_id, c.lo, c.hi, c.ratio);

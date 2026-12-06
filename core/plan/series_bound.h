@@ -94,6 +94,7 @@ struct WorkBoundResult {
 
 struct TransferLookupResult {
   bool has_series = false;
+  bool contradicted = false;
   bool found = false;
   bool is_bound = false;
   double ms = 0;

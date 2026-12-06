@@ -19,13 +19,13 @@ std::optional<double> measured_series_ms_per_byte(const std::vector<LogicalMeasu
                                                   std::optional<HostMemoryClass> hmc, double bytes,
                                                   bool* has_series) {
   for (const auto& ls : series_index) {
-    if (ls.varies != MeasurementSeries::Varies::bytes || ls.device != dev || !ls.link_id.empty()) continue;
+    if (ls.varies != MeasurementSeries::Varies::bytes || ls.device != dev) continue;
     if (hmc.has_value() && ls.host_memory_class != *hmc) continue;
     *has_series = true;
-    if (ls.broken || ls.points.empty()) return std::nullopt;
+    if (!ls.contradictions.empty() || ls.points.empty()) return std::nullopt;
     bool all_sampled = true;
     for (const auto& pt : ls.points) {
-      if (pt.sample_count <= 0 || !(pt.ms > 0) || !(pt.work > 0)) {
+      if (pt.sample_count <= 0 || !(pt.min_ms > 0) || !(pt.max_ms > 0) || !(pt.work > 0)) {
         all_sampled = false;
         break;
       }
@@ -33,7 +33,7 @@ std::optional<double> measured_series_ms_per_byte(const std::vector<LogicalMeasu
     if (!all_sampled) return std::nullopt;
     // Exact measured point hit:
     for (const auto& pt : ls.points) {
-      if (pt.work == bytes) return pt.ms / bytes;
+      if (pt.work == bytes) return pt.max_ms / bytes;
     }
     // Valid monotonic two-rule bound strictly over measured points:
     const TwoRuleSeriesBound b = evaluate_two_rule_series_bound(ls, bytes);

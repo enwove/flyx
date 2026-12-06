@@ -42,6 +42,7 @@ struct TransferBound {
   double linear_interp_ms = 0;
   bool is_bound = false;
   bool has_series = false;
+  bool contradicted = false;
   bool physical_violation = false;
   std::string missing;  // exact missing scope (ok=false)
   int sample_count = 0;

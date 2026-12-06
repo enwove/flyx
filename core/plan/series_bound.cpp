@@ -183,6 +183,7 @@ TransferLookupResult resolve_transfer_work_bound(const std::vector<LogicalMeasur
     if (dev != interfaces::WorkStage::Device::disk && ls.host_memory_class != mem_class) continue;
     if (ls.raw.empty()) continue;
     out.has_series = true;
+    if (!ls.contradictions.empty()) out.contradicted = true;
     for (const auto& c : ls.contradictions) {
       emit_work_contradiction(diffs_out, scope, cid, pass_pos, stage_id, c.lo, c.hi, c.ratio);
     }

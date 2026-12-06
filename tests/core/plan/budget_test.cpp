@@ -16,6 +16,7 @@
 
 #include "core/os/cgroup_memory.h"
 #include "core/os/path.h"
+#include "core/exec/budget.h"
 #include "core/plan/budget.h"
 #include "core/plan/residency_fitter.h"
 #include "tests/common/check.h"

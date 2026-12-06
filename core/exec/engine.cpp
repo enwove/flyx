@@ -7088,7 +7088,9 @@ std::string preserve_refusal_reason(const std::string& reason, const char* fallb
 void trace_append_line(const std::string& path, const std::string& line) {
   if (path.empty() || line.empty()) return;
   std::ofstream f(path, std::ios::app);
-  if (f) f << line << "\n";
+  if (!f) return;
+  f << line;
+  if (line.back() != '\n') f << "\n";
 }
 }  // namespace
 
@@ -7411,8 +7413,8 @@ plan::BakedState build_load_baked_state(const NewPlannerLoadRequest& cur, int gp
       if (e.kind == plan::MemoryEntry::Kind::moe_expert) {
         st.experts = std::max(st.experts, e.expert + 1);
         if (st.top_k <= 0) st.top_k = 1;
-      } else if (e.kind == plan::MemoryEntry::Kind::kv_cache && e.bytes_per_pos > 0) {
-        st.kv_bytes_per_pos = double(e.bytes_per_pos);
+      } else if (e.kind == plan::MemoryEntry::Kind::kv_part && e.bytes > 0 && rep.max_ctx > 0) {
+        st.kv_bytes_per_pos = double(e.bytes) / double(rep.max_ctx);
       }
     }
   }
@@ -7457,7 +7459,9 @@ plan::BakedState build_load_baked_state(const NewPlannerLoadRequest& cur, int gp
   int max_rpp = 1;
   for (const auto& b : group_bills) max_rpp = std::max(max_rpp, b.rows_per_pass);
   baked.shared_row_buffers = max_rpp;
-  baked.split_rules.align = std::max(1, cur.candidates.align_rows);
+  // PassRules::align is pass-boundary alignment (prefill_align, verified post-open),
+  // distinct from cur.candidates.align_rows which only spaces legal_widths for quoting.
+  baked.split_rules.align = 1;
   baked.memory_table_version = cur.table->current_quote_version();
   baked.speed_table_version = cur.speed.version;
   return baked;
@@ -7712,7 +7716,41 @@ NewPlannerLoadResult run_new_planner_load(const NewPlannerLoadRequest& req) {
       }
     }
 
-    // 4. Enforce full memory_to_reserve admission bill through L4 before open ONCE, then readiness + verify.
+    // 4. Enforce full memory_to_reserve admission bill and traffic authorization before open ONCE.
+    {
+      using CountedBy = plan::MemoryNeeded::CandidateQuote::BytesCountedBy;
+      auto term_ok = [](const auto& opt_t) {
+        return !opt_t.has_value() || !opt_t->applies || opt_t->counted_by != CountedBy::estimate;
+      };
+      bool auth_ok = term_ok(bills->qsa_decode_pcie_traffic) &&
+                     term_ok(bills->qsa_prefill_pcie_traffic) &&
+                     term_ok(bills->mtp_prefill_context_pcie_traffic) &&
+                     term_ok(bills->mtp_decode_context_pcie_traffic) &&
+                     term_ok(bills->mtp_decode_predict_pcie_traffic) &&
+                     term_ok(bills->main_model_non_expert_prefill_pcie_traffic) &&
+                     term_ok(bills->main_model_non_expert_decode_pcie_traffic) &&
+                     term_ok(bills->ple_prefill_pcie_traffic) &&
+                     term_ok(bills->ple_decode_pcie_traffic) &&
+                     term_ok(bills->ple_prefill_disk_reads) &&
+                     term_ok(bills->ple_decode_disk_reads) &&
+                     term_ok(bills->vision_prefill_pcie_traffic);
+      if (auth_ok) {
+        for (const auto& d : bills->drafter_pcie_traffic) {
+          if ((d.prefill_pcie_traffic.applies && d.prefill_pcie_traffic.counted_by == CountedBy::estimate) ||
+              (d.decode_pcie_traffic.applies && d.decode_pcie_traffic.counted_by == CountedBy::estimate)) {
+            auth_ok = false;
+            break;
+          }
+        }
+      }
+      if (!auth_ok) {
+        const std::string auth_reason = fit_refusal_reason(
+            "unmeasured_scope",
+            "winning candidate is not authorized_for_execution (estimate-labeled traffic bill)");
+        if (try_advance_drafter(bills->candidate_id, auth_reason)) continue;
+        return fail(auth_reason);
+      }
+    }
     std::string admit_reason;
     const auto need = bills->memory_to_reserve(&admit_reason);
     if (!need) {
@@ -8981,7 +9019,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     layout.strata_from = tiers.method == FLYX_KV_READ_ALL ? target_ctx : 0;
 
     plan::MemoryTable::ObservedSizing observed;
-    observed.weight_buffer_slots = has_device_budget ? std::optional<int>(2) : std::nullopt;
+    observed.weight_buffer_slots = std::optional<int>(has_device_budget ? 2 : 1);
     auto candidate_request = [has_device_budget, n_layers, r0_layers, r0_gpu_experts, layout,
                               layer_meta = last_layer_meta](plan::QuoteRequest q) {
       q.layer_residency.resize(size_t(n_layers));
@@ -9021,11 +9059,15 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     target_req->base_layout = layout;
     target_req->speed = new_planner_speed_;
     target_req->drafter_choice = model_drafters_str(*model_);
-    target_req->layer_work = [m = model_.get()](int layer, const interfaces::LayerWorkInput& in)
+    target_req->layer_work = [m = model_.get(), stage_kernels = new_planner_stage_kernels_](
+                                 int layer, const interfaces::LayerWorkInput& in)
         -> std::optional<interfaces::LayerWork> {
       if (!m) return std::nullopt;
       interfaces::LayerWorkInput full = in;
       full.layer_index = layer;
+      if (full.stage_kernels.empty() && !stage_kernels.empty()) {
+        full.stage_kernels = stage_kernels;
+      }
       interfaces::LayerWork lw = m->layer_work(full);
       if (!lw.valid) return std::nullopt;
       return lw;
@@ -9036,7 +9078,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       return m->layer_work_branch_points(layer, placement, rows_max, ctx_max);
     };
     target_req->buffer_count = table->weight_buffer_slots();
-    target_req->dtypes.kv = opt_.kv == FLYX_KV_FP8 ? FLYX_DT_F8_E4M3 : FLYX_DT_BF16;
+    target_req->dtypes.kv = opt_.kv == FLYX_KV_FP8 ? FLYX_DT_F8E4M3 : FLYX_DT_BF16;
     target_req->layer_static.resize(size_t(n_layers));
     for (int l = 0; l < n_layers; ++l) {
       auto& st = target_req->layer_static[size_t(l)];

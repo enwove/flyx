@@ -683,6 +683,8 @@ std::vector<QuoteRequest> MemoryTable::make_quote_requests(const CandidatesToQuo
               req.layer_residency = opts.layer_residency;
               req.device_positions_per_cache = opts.device_positions_per_cache;
               req.copy_host_per_cache = opts.copy_host_per_cache;
+              req.current_candidate_id = opts.current_candidate_id;
+              req.source_layout = opts.source_layout;
               out.push_back(req);
             }
           }

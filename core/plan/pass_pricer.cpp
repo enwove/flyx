@@ -398,6 +398,7 @@ PricedTime PassPricer::passes_time(const OffloadPlan& plan, std::span<const Pass
         sc.work_input.placement.weight_on_disk = input_ptr->weight_on_disk;
         sc.work_input.placement.weight_pageable_host = input_ptr->weight_pageable_host;
         sc.work_input.placement.weight_upload_bytes = input_ptr->weight_upload_bytes;
+        sc.work_input.placement.weight_upload_pageable_bytes = input_ptr->weight_upload_pageable_bytes;
         sc.work_input.placement.host_staging_bytes = input_ptr->host_staging_bytes;
         sc.work_input.placement.disk_read_bytes = input_ptr->disk_read_bytes;
         sc.work_input.placement.measured_gpu_pcie_kv_positions = input_ptr->measured_gpu_pcie_kv_positions;
