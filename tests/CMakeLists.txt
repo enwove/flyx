@@ -253,6 +253,7 @@ flyx_add_unit_test(plan_table_test core/plan/plan_table_test.cpp)
 flyx_add_unit_test(plan_trace_test core/plan/plan_trace_test.cpp)
 flyx_add_unit_test(memory_table_test core/plan/memory_table_test.cpp)
 flyx_add_unit_test(apply_candidate_test core/exec/apply_candidate_test.cpp)
+flyx_add_unit_test(startup_measurement_test core/exec/startup_measurement_test.cpp)
 flyx_add_unit_test(request_plan_test core/plan/request_plan_test.cpp)
 flyx_add_unit_test(pass_width_test core/plan/pass_width_test.cpp)
 flyx_add_unit_test(load_fit_test core/plan/load_fit_test.cpp)
@@ -627,6 +628,7 @@ add_test(NAME plan_trace COMMAND plan_trace_test)
 add_test(NAME memory_table COMMAND memory_table_test)
 # The L4 apply_candidate entry skeleton: applied/rejected/return_later/isolated (pure CPU, no CUDA).
 add_test(NAME apply_candidate COMMAND apply_candidate_test)
+add_test(NAME startup_measurement COMMAND startup_measurement_test)
 # A request's plan: a request priced on two plans by its prefill passes' and decode rounds' link bytes, and the rule
 # that moves to the faster one where it pays for the move (no model, no GPU).
 add_test(NAME request_plan COMMAND request_plan_test)

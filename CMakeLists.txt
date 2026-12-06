@@ -224,6 +224,7 @@ add_library(flyx_core STATIC
   core/exec/reply_text.cpp
   core/exec/thinking_budget.cpp
   core/exec/scheduler.cpp
+  core/exec/startup_measurement.cpp
   core/exec/telemetry.cpp
   core/exec/plan_shadow.cpp
   core/exec/apply_candidate.cpp
