@@ -767,7 +767,7 @@ class Engine {
     uint64_t lend_bytes = 0;
     uint64_t ws_bytes = 0;
     uint64_t base_weights = 0;      // device weights before the lend (settle verify_new target)
-    uint64_t borrowed_weights = 0;  // device weights while lent (settle verify_old)
+    uint64_t lent_weights = 0;  // device weights while lent (settle verify_old)
     Lease workspace_lease;     // the wide plan's workspace admission: released at end even when the return defers
     // L2-quoted return space, held out of session admission while the return
     // is due. Atomic so session admission (reserve_session, which must never
@@ -830,6 +830,9 @@ class Engine {
   plan::LoanRequest prefill_loan_request(const plan::SessionPlan& session, int from, int to, int base_rows,
                                         int max_rows, plan::PassTimes* pass_times) const;
   void note_weight_bytes(int experts, uint64_t bytes);
+  bool plan_verify_residency(int experts, const flyx_memory_info& observed, int anchor_experts,
+                             const flyx_memory_info& anchor, std::string* why = nullptr) const;
+  void isolate_plan_residency(std::string reason);
   uint64_t shrink_bytes(int from, int to, uint64_t estimate) const;
   uint64_t prefill_loan_host_room() const;
   // The text timed prompt passes read (the pass compute probe's and time_loan_passes'), its tokens repeated to `n`.

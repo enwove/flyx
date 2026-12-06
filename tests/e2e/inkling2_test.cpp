@@ -4306,6 +4306,118 @@ void test_prefill_loans_exec(const std::string& model_path) {
           "blocking 2d plan_move: zero-page grow 1->2 rejected without certifying 2 experts or corrupting 2-expert weight");
   }
 
+  struct ResidencyFault {
+    const char* name;
+    int prior;
+    int target;
+    int landing;
+    bool zero_pages = false;
+    bool stuck_rollback = false;
+  };
+  for (const auto& fault : {ResidencyFault{"shrink overshoot", 2, 1, 0},
+                           ResidencyFault{"grow overshoot", 1, 2, 3},
+                           ResidencyFault{"zero-page shrink, stuck rollback", 2, 1, 1, true, true},
+                           ResidencyFault{"zero-page shrink, healthy rollback", 2, 1, 1, true},
+                           ResidencyFault{"verified grow, refused weights lease", 2, 3, 3}}) {
+    const std::string tag = std::string("mapped plan_move ") + fault.name;
+    LoanMockApiRestorer restore_api;
+    g_loan_mock.reset(512);
+    g_loan_mock.granularity = g_loan_mock.expert_bytes;
+    g_loan_mock_api.plan_facts = [](flyx_bmodel*, flyx_plan_facts* out) -> int {
+      *out = {};
+      out->choice = 1;
+      out->path = 1;
+      return 0;
+    };
+    auto opts = make_opts("auto");
+    opts.backend_options = "strata_profile=nocache";
+    Engine e;
+    std::string err;
+    if (!e.load(model_path, opts, &err)) return check(false, tag + " load: " + err);
+    Session s(&e);
+    if (!s.init(&err)) return check(false, tag + " session: " + err);
+    Engine::PlanEstimate move{};
+    move.ok = move.in_place = true;
+    move.rows = e.prefill_chunk();
+    move.device_positions = s.plan().layout.device_positions;
+    move.copies_host = s.plan().layout.copy_host;
+    move.request_ms = 1e300;
+    Engine::PlanChange change;
+    if (fault.prior == 1) {
+      move.experts = 1;
+      if (!e.plan_move(s, move, {}, tag + " setup", &change)) return check(false, tag + " setup: " + change.why);
+    }
+    const auto weights_for = [](int experts) { return (4ull + experts) * (512ull << 20); };
+    flyx_memory_info before{};
+    check(e.api()->memory(e.bmodel(), &before) == 0 && before.weights == weights_for(fault.prior) &&
+              e.plan_facts(s.plan()).experts == fault.prior,
+          tag + " starts at the expected split");
+    const auto target_sample = e.measured_weight_bytes(fault.target);
+    const auto prior_sample = e.measured_weight_bytes(fault.prior);
+    const auto changes = e.plan_changes().size();
+    const bool exact_grow = fault.landing == fault.target && fault.target > fault.prior;
+    if (exact_grow) check(!target_sample, tag + " has no existing measurement at three experts");
+    static ResidencyFault active{};
+    static auto delegate = restore_api.saved.set_expert_residency;
+    static int forwards, rollbacks;
+    active = fault;
+    delegate = restore_api.saved.set_expert_residency;
+    forwards = rollbacks = 0;
+    g_loan_mock_api.set_expert_residency = [](flyx_bmodel* model, int32_t experts, flyx_residency_cost* out) -> int {
+      if (experts == active.target) {
+        ++forwards;
+        const int rc = delegate(model, active.landing, out);
+        if (active.zero_pages) out->pages = 0;
+        return rc;
+      }
+      if (experts == active.prior) {
+        ++rollbacks;
+        if (active.stuck_rollback) {
+          *out = {};
+          return 0;
+        }
+      }
+      return delegate(model, experts, out);
+    };
+    move.experts = fault.target;
+    const bool usable = e.plan_move(s, move, {}, tag, &change);
+    flyx_memory_info after{};
+    check(e.api()->memory(e.bmodel(), &after) == 0 && change.epoch == 0 && e.plan_changes().size() == changes &&
+              forwards == 1 && rollbacks == 1 && e.measured_weight_bytes(fault.target) == target_sample &&
+              e.measured_weight_bytes(fault.prior) == prior_sample,
+          tag + " rejects the forward move without publishing a split or storing a weight: " + change.why);
+    const bool mismatch = change.why.find("residency placement not independently distinguished") != std::string::npos;
+    check(mismatch == !exact_grow, tag + " distinguishes a placement mismatch from a rejected lease");
+    if (fault.stuck_rollback) {
+      check(!usable && e.loan_isolated() && change.why.find("isolated") != std::string::npos && !s.seq() &&
+                e.plan_facts(s.plan()).experts < 0 && after.weights == weights_for(1),
+            tag + " isolates at the stuck 2.5 GiB split and discards its sequence");
+    } else {
+      check(usable && !e.loan_isolated() && s.seq() && after.weights == before.weights &&
+                e.plan_facts(s.plan()).experts == fault.prior,
+            tag + " independently restores the prior split and keeps the sequence");
+    }
+    if (fault.prior == 1 || exact_grow)
+      check(change.why.find("the weights' lease found no room") != std::string::npos, tag + " also hits the lease cap");
+
+    g_loan_mock_api.set_expert_residency = delegate;
+    GenerateRequest rq;
+    rq.prompt = prompt_64;
+    rq.max_new_tokens = 2;
+    rq.ignore_eos = true;
+    GenerateResult gr{};
+    const size_t passed = g_loan_mock.prefill_calls.size();
+    int tokens = 0;
+    const int rc = generate(s, rq, [&](std::string_view, const int32_t*, int n) { tokens += n; return true; }, &gr, &err);
+    if (fault.stuck_rollback) {
+      check(rc != 0 && err.find("isolated") != std::string::npos && !s.seq() && tokens == 0 &&
+                g_loan_mock.prefill_calls.size() == passed,
+            tag + " blocks subsequent generation before prefill or token output");
+    } else {
+      check(rc == 0 && s.seq() && tokens == rq.max_new_tokens, tag + " serves after verified rollback: " + err);
+    }
+  }
+
   // Blocking 3b: deferred settle must use loaner's exact recorded source layout, never incoming session or budget layout.
   {
     LoanMockApiRestorer restore_api;

@@ -251,7 +251,12 @@ bool Generation::start() {
   if (reused < 0) return fail(err, true);
   // The request's plan (Engine::plan_boundary), its prefix reuse known: before its request boundary opens, as the
   // backend moves expert residency at quiescence alone.  Its time counts in the request's, the first token's too.
-  if (e_->plan_boundary(*s_, req_, reused, &result_.plan_note)) {
+  const bool moved = e_->plan_boundary(*s_, req_, reused, &result_.plan_note);
+  if (std::string iso_why; e_->loan_isolated(&iso_why)) {
+    s_->discard_after_isolation(iso_why);
+    return fail(iso_why, false);
+  }
+  if (moved) {
     if (!s_->seq()) return fail("the request's plan left the session no sequence (" + s_->init_error() + ")", false);
     reused = s_->prepare(prompt, &result_.reuse, &err, media, true, fresh_);
     if (reused < 0) return fail(err, true);

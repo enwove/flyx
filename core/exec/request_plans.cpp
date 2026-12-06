@@ -309,13 +309,14 @@ bool plan_facts_matches_experts(const flyx_plan_facts& pf, int want_experts, std
   return true;
 }
 
-// Maximum shortfall from expected_delta that still distinguishes the target
-// split from both the prior split and the adjacent split toward prior: never
-// overlaps prior_bytes or the adjacent split even when granularity >= delta.
-uint64_t split_distinguishing_shortfall(uint64_t expected_delta, uint64_t adj_delta, uint64_t granularity) {
-  const uint64_t sep = adj_delta > 0 ? std::min(expected_delta, adj_delta) : expected_delta;
-  const uint64_t strict_half = sep > 1 ? (sep - 1) / 2 : 0;
-  return std::min(granularity, strict_half);
+uint64_t weight_distance(uint64_t a, uint64_t b) {
+  return std::max(a, b) - std::min(a, b);
+}
+
+bool split_weights_match(uint64_t observed, uint64_t expected, uint64_t granularity, uint64_t separation) {
+  // Even a full allocation piece of rounding must stay closer to this split than to its neighbors.
+  const uint64_t tolerance = separation > 1 ? std::min(granularity, (separation - 2) / 2) : 0;
+  return weight_distance(observed, expected) <= tolerance;
 }
 
 template <class F>
@@ -348,6 +349,45 @@ void Engine::note_weight_bytes(int experts, uint64_t bytes) {
   if (!bytes || !plan_weights_at(experts)) return;
   std::lock_guard<std::mutex> lock(plan_mu_);
   dyn_.measured_weights[experts] = bytes;
+}
+
+bool Engine::plan_verify_residency(int experts, const flyx_memory_info& observed, int anchor_experts,
+                                   const flyx_memory_info& anchor, std::string* why) const {
+  bool reported = false;
+  if (api_->plan_facts) {
+    flyx_plan_facts facts{};
+    if (api_->plan_facts(bm_, &facts) != 0 || !plan_facts_matches_experts(facts, experts, why, &reported))
+      return false;
+  }
+  if (experts == anchor_experts && observed.weights == anchor.weights) return true;
+  const auto from = plan_weights_at(anchor_experts), to = plan_weights_at(experts);
+  if (!from || !to || (experts != anchor_experts && from->first == to->first))
+    return (reported || experts == anchor_experts) && observed.weights == anchor.weights;
+  const uint64_t delta = weight_distance(from->first, to->first);
+  const bool grow = experts > anchor_experts;
+  if ((delta && grow != (to->first > from->first)) ||
+      (grow ? delta > UINT64_MAX - anchor.weights : delta > anchor.weights))
+    return false;
+  const uint64_t expected = grow ? anchor.weights + delta : anchor.weights - delta;
+  uint64_t separation = delta ? delta : UINT64_MAX;
+  for (const int neighbor : {experts - 1, experts + 1}) {
+    if (neighbor < 0 || neighbor > dyn_.shape.experts) continue;
+    if (const auto adjacent = plan_weights_at(neighbor))
+      separation = std::min(separation, weight_distance(adjacent->first, to->first));
+  }
+  return split_weights_match(observed.weights, expected, std::max(observed.granularity, anchor.granularity),
+                             separation == UINT64_MAX ? 0 : separation);
+}
+
+void Engine::isolate_plan_residency(std::string reason) {
+  // The caller holds the residency lock or is still loading the engine.
+  loan_.tainted = true;
+  loan_.isolated_reason = std::move(reason);
+  {
+    std::lock_guard<std::mutex> lock(plan_mu_);
+    dyn_.experts = -1;
+  }
+  loan_.isolated.store(true, std::memory_order_release);
 }
 
 uint64_t Engine::shrink_bytes(int from, int to, uint64_t estimate) const {
@@ -1062,33 +1102,39 @@ bool Engine::plan_seed_link(int seed_step, uint64_t granularity, const flyx_open
   if (cached_sizes) record_sizes(*cached_sizes);
   // A machine's move rates can be shared. Actual weights at the two splits belong to the model's placement.
   if ((!cached || !cached_sizes) && e >= 0 && other >= 0 && other <= dyn_.high && other != e) {
+    flyx_memory_info initial{};
+    if (api_->memory(bm_, &initial) != 0) {
+      if (err) *err = "could not observe the load's split before the residency seed";
+      return false;
+    }
     flyx_residency_cost down{}, up{};
     const double t_d0 = os::now_ms();
     const int rd = api_->set_expert_residency(bm_, other, &down);
     const double wall_down = os::now_ms() - t_d0;
     flyx_memory_info away{}, home{};
-    const bool sized_away = rd == 0 && api_->memory(bm_, &away) == 0;
+    const bool observed_away = api_->memory(bm_, &away) == 0;
+    const bool sized_away = rd == 0 && observed_away;
     // Back at the load's split, as a plan's way back is (plan_move): after a change out that landed, or one that
     // stopped with pages moved; a refusal for a moment (a remap, WDDM) tries the same count again, three times.
     int rb = 0;
     const double t_u0 = os::now_ms();
-    if (rd == 0 || down.pages)
+    if (rd == 0 || down.pages || !observed_away || away.weights != initial.weights)
       for (int tries = 0; tries < 3 && (rb = api_->set_expert_residency(bm_, e, &up)) < 0; ++tries) {
       }
     const double wall_up = os::now_ms() - t_u0;
     seed_ms = wall_down + wall_up;
-    if (rb != 0) {
+    const bool observed_home = api_->memory(bm_, &home) == 0;
+    if (rb != 0 || !observed_home || home.weights != initial.weights || !plan_verify_residency(e, home, e, initial)) {
       // The pages at no split a count names: the weights' lease, the sessions' room and the host budget follow what
       // the device holds (a lease short of it counted device pages as free), and plans stop.
-      flyx_memory_info now{};
-      api_->memory(bm_, &now);
-      plan_follow_weights(now.weights, nullptr);
+      if (observed_home) plan_follow_weights(home.weights, nullptr);
       log::warn("flyx: the request plans' residency seed did not come back to %d experts a layer: %s", e,
                 api_->last_error() ? api_->last_error() : "refused");
+      isolate_plan_residency("residency seed isolated: the way back did not verify the load's split");
       if (err) *err = "the residency seed did not come back to the load's split";
       return false;
     }
-    if (sized_away && away.weights && api_->memory(bm_, &home) == 0 && home.weights) {
+    if (sized_away && away.weights && home.weights) {
       record_sizes({away.weights, home.weights});
       if (!growth_path.empty() && home.weights == dyn_.weights_at_load) {
         const std::string body = growth_key + "\n" + std::to_string(away.weights) + " " +
@@ -1385,12 +1431,16 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
   // A new generation must see either the old plan or the replacement from its first read onward.
   std::lock_guard generation_lock(generations_mu_);
   if (generations() > 1) return out->why = "other generations run", false;
-  std::lock_guard admission_lock(session_mu_);
+  auto residency_locks = acquire_borrow_session_locks(true);
+  if (loan_.isolated.load(std::memory_order_acquire)) return out->why = loan_.isolated_reason, false;
+  if (loan_.active.load(std::memory_order_acquire) || loan_return_due())
+    return out->why = "a prefill loan still holds the residency", false;
   if (session_allocations_ > 0) return out->why = "a session allocation is in progress", false;
   if (!dyn_.on || !s.seq()) return out->why = dyn_.on ? "the session has no sequence" : dyn_.off_why, false;
   const plan::PlanPoint now = plan_point(s.plan(), dyn_.experts);
   const int before_experts = dyn_.experts;
   const int rows_before = prefill_chunk_;
+  flyx_memory_info held{};
   // A residency change asked first (-1: nothing moves): one the backend refuses now is refused before the session's
   // state goes to host memory and back for nothing.
   if (target.experts != before_experts) {
@@ -1406,6 +1456,8 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
              false;
     }
   }
+  if (api_->memory(bm_, &held) != 0 || !plan_verify_residency(before_experts, held, before_experts, held))
+    return out->why = "could not independently observe the current residency", false;
   // The move.  Where the session's placement stays and its sequence holds the passes' rows, it stays where it is (in
   // place): residency and passes alone move, the round graphs valid at the pages' addresses, the state not copied.
   // Else its state is saved to host memory first and comes back in a new sequence; a state that cannot go (no host
@@ -1439,8 +1491,6 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
       return out->why = err, false;
     }
   }
-  flyx_memory_info held{};
-  api_->memory(bm_, &held);
   const uint64_t weights_before = held.weights;
   double stay_ms = 0;  // the request's price where it is: a move landing short of its plan stays where this is more
   {
@@ -1460,31 +1510,46 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
   }
   flyx_residency_cost cost{};
   int moved_to = before_experts;
-  bool lease_short = false;  // the weights' lease found no room for what the pages took (a move then undoes)
+  flyx_memory_info last_verified = held;
+  bool residency_known = true;
   bool short_of_room = false;  // the device or the lease ran short of the residency part way
+  struct ResidencyStep {
+    int rc;
+    bool observed;
+    bool lease_fits;
+    bool unchanged;
+    flyx_memory_info after;
+  };
   auto set_residency = [&](int experts, flyx_residency_cost* c) {
     flyx_memory_info before{}, after{};
-    api_->memory(bm_, &before);
+    const bool had_before = api_->memory(bm_, &before) == 0;
     const int rc = api_->set_expert_residency(bm_, experts, c);
-    api_->memory(bm_, &after);
+    const bool observed = api_->memory(bm_, &after) == 0;
+    const bool unchanged = had_before && observed && before.weights == after.weights;
     // The weights' lease, the sessions' room and the K/V's host budget follow the pages (from the load's:
     // plan_follow_weights).  A lease past the budget records the pages anyway: the move undoes.
-    if (after.weights != before.weights) {
+    bool lease_fits = false;
+    if (observed) {
       std::string why;
-      if (!plan_follow_weights(after.weights, &why)) {
+      lease_fits = plan_follow_weights(after.weights, &why);
+      if (!lease_fits)
         log::warn("flyx: the weights' lease after a residency change: %s", why.c_str());
-        lease_short = true;
-      }
     }
-    return rc;
+    return ResidencyStep{rc, observed, lease_fits, unchanged, after};
   };
   auto set_experts = [&](int experts) {
     std::lock_guard<std::mutex> lock(plan_mu_);
     dyn_.experts = experts;
   };
   std::string residency_note;
+  auto isolate = [&] {
+    isolate_plan_residency("request plan isolated: the way back did not verify its residency split" + residency_note);
+    s.discard_after_isolation(loan_.isolated_reason);
+    log::error("flyx: %s", loan_.isolated_reason.c_str());
+    out->why = loan_.isolated_reason;
+    return false;
+  };
   bool residency_ok = true;
-  int forward_rc = 0;  // the change towards the target: one stopped part way leaves the pages at no split
   // The prefill passes' width (set_pass_rows): narrower before the residency (their room for the experts coming back),
   // wider after it (in the room the experts leaving gave).
   double width_spent = 0;  // the move's time changing the passes' width
@@ -1501,78 +1566,32 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
   const bool narrower = target.rows > 0 && target.rows < prefill_chunk_;
   bool rows_ok = !narrower || set_rows(target.rows);
   if (rows_ok && target.experts != before_experts) {
-    const int rc = forward_rc = set_residency(target.experts, &cost);
-    residency_ok = rc == 0 && !lease_short;
-    short_of_room = rc == FLYX_ERR_OOM || lease_short;
-    if (rc == 0 && lease_short) {
-      moved_to = target.experts;  // moved, so undone from there
-      residency_note = "; the weights' lease found no room for the pages";
-    }
-    if (rc == 0) {
-      flyx_memory_info m{};
-      const bool mem_ok = api_->memory(bm_, &m) == 0;
-      bool pf_ok = true;
-      bool pf_observed = false;
-      std::string pf_why;
-      if (api_->plan_facts) {
-        flyx_plan_facts pf{};
-        pf_ok = api_->plan_facts(bm_, &pf) == 0 &&
-                plan_facts_matches_experts(pf, target.experts, &pf_why, &pf_observed);
-      }
-      const auto from = plan_weights_at(before_experts), to = plan_weights_at(target.experts);
-      const bool shrink = target.experts < before_experts;
-      const uint64_t expected_delta =
-          (from && to) ? (shrink ? (from->first > to->first ? from->first - to->first : 0)
-                                 : (to->first > from->first ? to->first - from->first : 0))
-                       : 0;
-      const auto adj = plan_weights_at(shrink ? target.experts + 1 : target.experts - 1);
-      const uint64_t adj_delta =
-          (adj && to) ? (shrink ? (adj->first > to->first ? adj->first - to->first : 0)
-                                : (to->first > adj->first ? to->first - adj->first : 0))
-                      : 0;
-      bool distinguished = mem_ok && pf_ok;
-      if (distinguished && expected_delta > 0) {
-        const bool moved_dir = shrink ? (m.weights < weights_before) : (m.weights > weights_before);
-        if (cost.pages == 0 || !moved_dir) {
-          distinguished = false;
-        } else {
-          const uint64_t moved_bytes = shrink ? (weights_before - m.weights) : (m.weights - weights_before);
-          const uint64_t gran = std::max<uint64_t>(m.granularity, held.granularity);
-          const uint64_t max_shortfall = split_distinguishing_shortfall(expected_delta, adj_delta, gran);
-          if (expected_delta > moved_bytes && (expected_delta - moved_bytes) > max_shortfall) {
-            distinguished = false;
-          }
-        }
-      } else if (distinguished && !pf_observed) {
-        distinguished = false;
-      }
-      if (!distinguished) {
-        residency_ok = false;
-        moved_to = (mem_ok && m.weights != weights_before) ? target.experts : before_experts;
-        residency_note = "; residency placement not independently distinguished" + (pf_why.empty() ? "" : ": " + pf_why);
-      } else {
-        note_weight_bytes(target.experts, m.weights);
-        if (from && to && m.weights > weights_before && to->first > from->first) {
-          const uint64_t took = m.weights - weights_before, est = to->first - from->first;
-          std::lock_guard<std::mutex> lock(plan_mu_);
-          dyn_.overshoot = std::max<uint64_t>(dyn_.overshoot, took - std::min(took, est));
-        }
-        if (opt_.verbose)
-          log::info("flyx: request plan move: the weights %.3f GB on the device at %d experts (%+.3f GB)",
-                    m.weights / 1e9, target.experts, (double(m.weights) - double(weights_before)) / 1e9);
-      }
-    }
+    const ResidencyStep step = set_residency(target.experts, &cost);
+    std::string verification_error;
+    const bool landed = step.rc == 0 && step.observed && (cost.pages || step.unchanged) &&
+                        plan_verify_residency(target.experts, step.after, before_experts, held, &verification_error);
+    residency_ok = landed && step.lease_fits;
+    residency_known = residency_ok || (step.unchanged && !cost.pages &&
+                                      plan_verify_residency(before_experts, step.after, before_experts, held));
+    short_of_room = step.rc == FLYX_ERR_OOM || (step.observed && !step.lease_fits);
+    if (step.observed && !step.lease_fits) residency_note = "; the weights' lease found no room for the pages";
     if (residency_ok) {
       moved_to = target.experts;
+      last_verified = step.after;
       set_experts(moved_to);
-    } else if (rc != 0) {
-      residency_note = rc == 1              ? "; the backend refused the residency (a request open)"
-                       : rc == 2            ? "; the backend's residency stopped moving: refused, dyn stays on"
-                       : rc == FLYX_ERR_OOM ? std::string("; short of room part way (") +
-                                                  (api_->last_error() ? api_->last_error() : "the device or the host") +
-                                                  ")"
-                                            : std::string("; residency: ") +
-                                                  (api_->last_error() ? api_->last_error() : "failed");
+    } else if (step.rc == 0) {
+      if (!landed) {
+        residency_note += "; residency placement not independently distinguished";
+        if (!verification_error.empty()) residency_note += ": " + verification_error;
+      }
+    } else {
+      residency_note += step.rc == 1              ? "; the backend refused the residency (a request open)"
+                        : step.rc == 2            ? "; the backend's residency stopped moving: refused, dyn stays on"
+                        : step.rc == FLYX_ERR_OOM ? std::string("; short of room part way (") +
+                                                       (api_->last_error() ? api_->last_error() : "the device or the host") +
+                                                       ")"
+                                                 : std::string("; residency: ") +
+                                                       (api_->last_error() ? api_->last_error() : "failed");
     }
   }
   // The session in the room left now, its context and switch kept, where that prices as the plan did (within the
@@ -1660,21 +1679,23 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
       if (target.reply_unbounded && !rounds_no_slower(step_at)) break;
       if (plan::request_cost(dyn_.shape, step_at, target.span, link).total() >= stay_ms) break;
       flyx_residency_cost step{};
-      const int rc = set_residency(e, &step);
+      const ResidencyStep change = set_residency(e, &step);
       cost.pages += step.pages;
       cost.bytes += step.bytes;
       cost.ms += step.ms;
-      if (rc != 0) {
-        // Track D: a stopped or refused backend is a per-decision outcome
-        // here (the way back below verifies what landed); never a global
-        // kill. dyn_ stays on.
-        if (rc < 0 && step.pages) forward_rc = rc;  // stopped part way: the way back finds the split
-        short_of_room = short_of_room || rc == FLYX_ERR_OOM;
-        residency_note += std::string("; fewer experts for the placement: ") +
-                          (api_->last_error() ? api_->last_error() : "refused");
+      if (change.rc != 0 || !change.observed || !change.lease_fits || (!step.pages && !change.unchanged) ||
+          !plan_verify_residency(e, change.after, moved_to, last_verified)) {
+        residency_known = change.unchanged && !step.pages &&
+                          plan_verify_residency(moved_to, change.after, moved_to, last_verified);
+        short_of_room = short_of_room || change.rc == FLYX_ERR_OOM || (change.observed && !change.lease_fits);
+        residency_note += change.rc == 0
+                              ? "; fewer experts for the placement: residency or lease did not verify"
+                              : std::string("; fewer experts for the placement: ") +
+                                    (api_->last_error() ? api_->last_error() : "refused");
         break;
       }
       moved_to = e;
+      last_verified = change.after;
       set_experts(moved_to);
       char text[128];
       std::snprintf(text, sizeof text, "; %d experts a layer: the placement was %.3f GB short", e, short_by / 1e9);
@@ -1727,63 +1748,47 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
   const bool refused_by_residency = !ok && err.empty();
   std::string after_note;  // what the way back said past the residency's refusal
   if (!ok) {
-    // Back where it was: the split it left, the weights' bytes no more than before it, then the layout it left (the
-    // session still in it where the new sequence was never made; else its state loaded there again), the request
-    // served on the plan it had.
     undone = true;
     const std::string refused =
         !err.empty() ? err : residency_note.rfind("; ", 0) == 0 ? residency_note.substr(2) : residency_note;
     if (prefill_chunk_ > rows_before) set_rows(rows_before);  // narrower first: their room for the experts back
-    // Track D: the way back verifies what landed instead of tracking a
-    // split_known flag. A torn or unverifiable way back (pages moved to no
-    // split a count names) is L4's `isolated`: the load fails cleanly and the
-    // partial sequence is reset or discarded below. No global kill: dyn_
-    // stays on; the next boundary tries the next candidate.
-    bool way_back_torn = false;  // pages at no split a count names: nothing committable
-    if (moved_to != before_experts || cost.pages) {
-      // The split it left, until a change lands whole with the weights within their bytes (a backend whose way back
-      // is not exact leaves more: then fewer experts).  Short of room part way (FLYX_ERR_OOM, a way back up), the
-      // pages stand where it stopped: none moved, the split stays the last that landed; some, at no split a count
-      // names, and the next count down lands one (it gives back what the call took).  Another failure (a remap the
-      // driver refused for a moment, WDDM) tries the same count again, a few times, then the way back is torn.
-      // The split recorded is the last one that landed; none known, the request fails cleanly below.
+    if (moved_to != before_experts || !residency_known) {
+      // Use the original observation to verify the way back, even if the forward call moved only part of a split.
+      // An OOM or an actual move back that retained excess bytes can try a lower split, which must also verify.
       constexpr int kSameCountTries = 3;
-      int landed = moved_to;
-      bool known = !(forward_rc < 0 && cost.pages > 0);  // a change stopped part way: at no split a count names
       for (int e = before_experts, tries = 0; e >= 0;) {
         flyx_residency_cost back{};
-        const int rc = set_residency(e, &back);
-        if (rc > 0) {  // refused, nothing moved
-          break;
-        }
-        if (rc == 0) {
-          landed = e;
-          known = true;
-          flyx_memory_info m{};
-          api_->memory(bm_, &m);
-          if (m.weights <= weights_before) break;
+        const ResidencyStep step = set_residency(e, &back);
+        if (step.rc == 0) {
+          if (step.observed && step.lease_fits && plan_verify_residency(e, step.after, before_experts, held)) {
+            moved_to = e;
+            last_verified = step.after;
+            residency_known = true;
+            set_experts(moved_to);
+            break;
+          }
+          residency_known = false;
+          if (!step.observed || step.unchanged || step.after.weights <= weights_before) break;
           --e;
           tries = 0;
           continue;
         }
-        if (back.pages) known = false;
+        residency_known = residency_known && step.unchanged && !back.pages && step.lease_fits &&
+                          plan_verify_residency(moved_to, step.after, moved_to, last_verified);
+        if (step.rc > 0) break;
         log::warn("flyx: a request plan's way back to %d experts a layer stopped (%u pages moved): %s", e, back.pages,
                   api_->last_error() ? api_->last_error() : "failed");
-        if (rc == FLYX_ERR_OOM) {
-          if (known) break;
+        if (step.rc == FLYX_ERR_OOM) {
+          if (residency_known) break;
           --e;
           tries = 0;
         } else if (++tries >= kSameCountTries) {
-          known = false;
           break;
         }
       }
-      moved_to = landed;
-      set_experts(moved_to);
-      way_back_torn = !known;
-      residency_note += !known ? "; the way back landed on no split: isolated, the request fails cleanly"
-                        : moved_to == before_experts ? "; the split undone"
-                                                     : "; the split undone to " + std::to_string(moved_to);
+      if (!residency_known) return isolate();
+      residency_note += moved_to == before_experts ? "; the split undone"
+                                                    : "; the split undone to " + std::to_string(moved_to);
     }
     // The passes back only where the move widened them: narrower ones serve any session (Session::pass_rows), and
     // widening again could find the room the move's pages took still short.
@@ -1798,8 +1803,8 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
     // back: the request is served on the layout it had, rather than the session given up.  A device that refused a
     // sequence its ledger had room for (the driver's own room, WDDM's paging) tells no shortfall: one expert a layer
     // fewer, then the layout asked again.  The split's other refusals (the host's room, the backend's) fall to the
-    // placement below. A torn way back skips this retry: nothing is committable.
-    while (!s.seq() && !way_back_torn && moved_to > 0 && ledger_.budget()) {
+    // placement below.
+    while (!s.seq() && moved_to > 0 && ledger_.budget()) {
       plan::SessionPlan bill = parked.plan;
       std::string why;
       if (bill.sizing_epoch != session_bill_epoch_ && !session_plan(parked.plan.layout, &bill, &why)) break;
@@ -1813,20 +1818,20 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
         if (const auto w = plan_weights_at(e); at && w && at->first > w->first && at->first - w->first >= short_by)
           break;
       flyx_residency_cost down{};
-      const int rc = set_residency(e, &down);
+      const ResidencyStep step = set_residency(e, &down);
       cost.pages += down.pages;
       cost.bytes += down.bytes;
       cost.ms += down.ms;
-      if (rc != 0) {
-        // Track D: per-decision outcome only. A torn step (pages moved to no
-        // split) marks the way back torn: nothing committable, the request
-        // fails cleanly below. dyn_ stays on.
-        if (rc < 0 && down.pages) way_back_torn = true;
-        back_err += std::string("; fewer experts for the layout it left: ") +
-                    (api_->last_error() ? api_->last_error() : "refused");
+      if (step.rc != 0 || !step.observed || !step.lease_fits || (!down.pages && !step.unchanged) ||
+          !plan_verify_residency(e, step.after, before_experts, held)) {
+        if (!step.unchanged || down.pages || !step.lease_fits ||
+            !plan_verify_residency(moved_to, step.after, moved_to, last_verified))
+          return isolate();
+        back_err += "; fewer experts for the layout it left: residency or lease did not verify";
         break;
       }
       moved_to = e;
+      last_verified = step.after;
       set_experts(moved_to);
       back_err.clear();
       ok = s.attach(parked.plan, parked, next, &r, &back_err, &failure);
@@ -1865,6 +1870,18 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
     // Back on the plan it had: no change recorded (epoch 0), the request served there, its state prepared again.
     log::warn("flyx: request plan move undone in %.2f s (%u expert pages): %s", seconds, c.pages, c.why.c_str());
     return true;
+  }
+  if (ok && !undone && moved_to == target.experts && moved_to != before_experts) {
+    note_weight_bytes(moved_to, last_verified.weights);
+    const auto from = plan_weights_at(before_experts), to = plan_weights_at(moved_to);
+    if (from && to && last_verified.weights > weights_before && to->first > from->first) {
+      const uint64_t took = last_verified.weights - weights_before, estimated = to->first - from->first;
+      std::lock_guard<std::mutex> lock(plan_mu_);
+      dyn_.overshoot = std::max(dyn_.overshoot, took - std::min(took, estimated));
+    }
+    if (opt_.verbose)
+      log::info("flyx: request plan move: the weights %.3f GB on the device at %d experts (%+.3f GB)",
+                last_verified.weights / 1e9, moved_to, (double(last_verified.weights) - double(weights_before)) / 1e9);
   }
   c.epoch = plan_record(c);
   // The pages it planned (the estimates' difference; plan_weights_at takes plan_mu_ itself).
@@ -2209,7 +2226,7 @@ std::string Engine::loan_base_id(int layers, int experts, const flyx_seq_layout&
                                    interfaces::ColdExpertPath::gpu_reads_ram, std::nullopt, rows);
 }
 
-std::string Engine::loan_borrowed_id(int layers, int experts, const flyx_seq_layout& layout, int rows) const {
+std::string Engine::loan_loaned_id(int layers, int experts, const flyx_seq_layout& layout, int rows) const {
   // The lent placement: identical except the borrow target, so the ledger and
   // telemetry tell the borrowed split from the recorded split it returns to.
   // The value names the borrow ("lend"); L4 treats any present borrow_target
@@ -2550,20 +2567,24 @@ Engine::LoanAttempt Engine::begin_prefill_loan_locked(Session& s, int from, int 
 
     flyx_plan* wide = nullptr;
     uint64_t actual_ws = 0;
-    uint64_t borrowed_weights = weights_before;
+    uint64_t lent_weights = weights_before;
     bool verified_move = false;
     int move_rc = 0;
     bool move_oom = false;
     bool move_retry = false;  // clean refusal where a narrower candidate may fit: over-quote or ledger room
+    double move_ms = 0;
 
     const auto est_cand = plan_weights_at(cand.experts);
     const uint64_t est_drop =
         (est_base && est_cand && est_base->first > est_cand->first) ? est_base->first - est_cand->first : 0;
     const uint64_t quoted_drop = q.download_bytes.value_or(est_drop);
     const uint64_t expected_drop = quoted_drop > 0 ? quoted_drop : est_drop;
-    const auto est_above = (cand.experts < base_experts) ? plan_weights_at(cand.experts + 1) : std::nullopt;
-    const uint64_t adj_above_drop =
-        (est_above && est_cand && est_above->first > est_cand->first) ? est_above->first - est_cand->first : 0;
+    uint64_t separation = expected_drop;
+    for (const int neighbor : {cand.experts - 1, cand.experts + 1}) {
+      if (!est_cand || neighbor < 0 || neighbor > dyn_.shape.experts) continue;
+      if (const auto adjacent = plan_weights_at(neighbor))
+        separation = std::min(separation, weight_distance(adjacent->first, est_cand->first));
+    }
     std::optional<uint64_t> measured_cand_weights;
     {
       std::lock_guard<std::mutex> lock(plan_mu_);
@@ -2621,8 +2642,7 @@ Engine::LoanAttempt Engine::begin_prefill_loan_locked(Session& s, int from, int 
         }
       } else if (expected_drop > 0) {
         const uint64_t gran = std::max<uint64_t>(m.granularity, base_mi.granularity);
-        const uint64_t max_shortfall = split_distinguishing_shortfall(expected_drop, adj_above_drop, gran);
-        if (expected_drop > freed && (expected_drop - freed) > max_shortfall) {
+        if (!split_weights_match(freed, expected_drop, gran, separation)) {
           if (why) *why = "observed device weights do not distinguish target split from prior/adjacent split";
           return false;
         }
@@ -2640,11 +2660,8 @@ Engine::LoanAttempt Engine::begin_prefill_loan_locked(Session& s, int from, int 
       flyx_residency_cost back{};
       const int rrc = api_->set_expert_residency(bm_, base_experts, &back);
       if (rrc == 0) {
-        flyx_memory_info rm{};
-        if (api_->memory(bm_, &rm) != 0 || !observe_split(base_experts, nullptr, nullptr)) return -1;
-        plan_follow_weights(rm.weights, nullptr);
-        std::lock_guard<std::mutex> lock(plan_mu_);
-        dyn_.experts = base_experts;
+        uint64_t restored = 0;
+        if (!observe_split(base_experts, &restored, nullptr) || !plan_follow_weights(restored, nullptr)) return -1;
       }
       return rrc;
     };
@@ -2707,13 +2724,7 @@ Engine::LoanAttempt Engine::begin_prefill_loan_locked(Session& s, int from, int 
           return -1;  // lease refused with pages moved: torn, L4 isolates
         }
       }
-      note_weight_bytes(base_experts, weights_before);
-      note_weight_bytes(cand.experts, obs_weights);
-      note_page_price(base_experts, cand.experts, cost.ms);
-      {
-        std::lock_guard<std::mutex> lock(plan_mu_);
-        dyn_.experts = cand.experts;
-      }
+      move_ms = cost.ms;
       lent_weights = obs_weights;
       verified_move = true;
 
@@ -2770,7 +2781,7 @@ Engine::LoanAttempt Engine::begin_prefill_loan_locked(Session& s, int from, int 
         move_retry = true;
         return 1;
       }
-      const uint64_t lent_actual = weights_before > borrowed_weights ? weights_before - borrowed_weights : 0;
+      const uint64_t lent_actual = weights_before > lent_weights ? weights_before - lent_weights : 0;
       // Admit the workspace in the ledger now that the lend freed its room.
       {
         std::string reserve_err;
@@ -2879,13 +2890,20 @@ Engine::LoanAttempt Engine::begin_prefill_loan_locked(Session& s, int from, int 
 
     const plan::ApplyResult res = plan::apply_candidate(areq, backend);
     if (res.status == plan::ApplyStatus::applied) {
-      const uint64_t lent_actual = weights_before > borrowed_weights ? weights_before - borrowed_weights : 0;
+      note_weight_bytes(base_experts, weights_before);
+      note_weight_bytes(cand.experts, lent_weights);
+      note_page_price(base_experts, cand.experts, move_ms);
+      {
+        std::lock_guard<std::mutex> lock(plan_mu_);
+        dyn_.experts = cand.experts;
+      }
+      const uint64_t lent_actual = weights_before > lent_weights ? weights_before - lent_weights : 0;
       loan_.wide_plan = std::exchange(wide, nullptr);
       loan_.wide_chunk = cand.rows;
       loan_.base_experts = base_experts;
       loan_.current_experts = cand.experts;
       loan_.base_weights = weights_before;
-      loan_.borrowed_weights = borrowed_weights;
+      loan_.lent_weights = lent_weights;
       loan_.lend_bytes = lent_actual;
       loan_.ws_bytes = actual_ws;
       loan_.workspace_lease = std::move(staged_lease);
@@ -2921,21 +2939,19 @@ Engine::LoanAttempt Engine::begin_prefill_loan_locked(Session& s, int from, int 
     }
     // staged_lease releases here on every non-applied outcome.
     if (res.status == plan::ApplyStatus::isolated) {
-      loan_.tainted = true;
-      loan_.isolated_reason = "prefill loan isolated: " + res.reason;
-      loan_.isolated.store(true, std::memory_order_release);
+      isolate_plan_residency("prefill loan isolated: " + res.reason);
       loan_.return_fence_bytes.store(0, std::memory_order_release);
       loan_.active.store(false, std::memory_order_release);
       loan_.owner.store(nullptr, std::memory_order_release);
       loan_.yield_requested.store(false, std::memory_order_release);
-      loan_.applied_loan.reset();
+      loan_.applied_borrow.reset();
       loan_.applied_source_layout.reset();
       loan_.applied_base_rows = 0;
       loan_.base_experts = -1;
       loan_.current_experts = -1;
       loan_.base_weights = 0;
       loan_.lent_weights = 0;
-      loan_.loan_bytes = 0;
+      loan_.lend_bytes = 0;
       loan_.ws_bytes = 0;
       log::error("flyx: %s", loan_.isolated_reason.c_str());
       if (note) *note = loan_.isolated_reason;
@@ -3013,7 +3029,7 @@ Engine::SettleAttempt Engine::settle_loan_via_l4_locked(bool another_request_ope
   // Both the recorded split/fence and the loaner's exact source layout come
   // from the applied loan, never from an incoming session or budget layout.
   const int base = loan_.base_experts;
-  const std::string borrowed_id =
+  const std::string loaned_id =
       loan_.applied_borrow ? loan_.applied_borrow->candidate_id : std::string();
   const uint64_t fence = loan_.applied_borrow && loan_.applied_borrow->return_bytes
                              ? *loan_.applied_borrow->return_bytes
@@ -3042,7 +3058,7 @@ Engine::SettleAttempt Engine::settle_loan_via_l4_locked(bool another_request_ope
   qr.cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
   qr.committed_sessions = 1;
   qr.borrow_target = std::nullopt;
-  qr.current_candidate_id = borrowed_id;
+  qr.current_candidate_id = loaned_id;
   qr.return_bytes = fence;
   std::string quote_err;
   auto quoted = table->memory_needed(qr, &quote_err);
@@ -3064,6 +3080,7 @@ Engine::SettleAttempt Engine::settle_loan_via_l4_locked(bool another_request_ope
   r.valid = true;
 
   auto moved_flag = std::make_shared<bool>(false);
+  double move_ms = 0;
   auto verify_split = [&](int want_experts, uint64_t want_weights, uint64_t* out_weights) -> bool {
     flyx_memory_info m{};
     if (api_->memory(bm_, &m) != 0 || m.weights != want_weights) return false;
@@ -3082,8 +3099,8 @@ Engine::SettleAttempt Engine::settle_loan_via_l4_locked(bool another_request_ope
 
   plan::ApplyRequest areq;
   areq.current.present = true;
-  areq.current.candidate_id = borrowed_id;
-  areq.current.device_bytes = loan_.borrowed_weights;
+  areq.current.candidate_id = loaned_id;
+  areq.current.device_bytes = loan_.lent_weights;
   areq.desired.present = true;
   areq.desired.candidate_id = q.candidate_id;
   areq.desired.device_bytes = q.device_bytes;
@@ -3117,8 +3134,7 @@ Engine::SettleAttempt Engine::settle_loan_via_l4_locked(bool another_request_ope
       // OOM moved nothing: same, still due. Other negatives with pages out
       // tear (L4 isolates); without moved pages the return is still due.
       if (rc != 1 && rc != 2 && rc != FLYX_ERR_OOM) {
-        flyx_memory_info m{};
-        if (api_->memory(bm_, &m) != 0 || m.weights != loan_.borrowed_weights) return rc;
+        if (!verify_split(loan_.current_experts, loan_.lent_weights, nullptr)) return rc;
         return 1;
       }
       return rc == FLYX_ERR_OOM ? 1 : rc;
@@ -3139,11 +3155,7 @@ Engine::SettleAttempt Engine::settle_loan_via_l4_locked(bool another_request_ope
       log::warn("flyx: the weights' lease after a loan return: %s", why.c_str());
       return -1;  // torn: L4 isolates
     }
-    note_page_price(loan_.current_experts, base, cost.ms);
-    {
-      std::lock_guard<std::mutex> lock(plan_mu_);
-      dyn_.experts = base;
-    }
+    move_ms = cost.ms;
     *moved_flag = true;
     return 0;
   };
@@ -3183,10 +3195,15 @@ Engine::SettleAttempt Engine::settle_loan_via_l4_locked(bool another_request_ope
 
   const plan::ApplyResult res = plan::settle_return(areq, backend);
   if (res.status == plan::ApplyStatus::applied) {
+    note_page_price(loan_.current_experts, base, move_ms);
+    {
+      std::lock_guard<std::mutex> lock(plan_mu_);
+      dyn_.experts = base;
+    }
     loan_.base_experts = -1;
     loan_.current_experts = -1;
     loan_.base_weights = 0;
-    loan_.borrowed_weights = 0;
+    loan_.lent_weights = 0;
     loan_.lend_bytes = 0;
     loan_.return_fence_bytes.store(0, std::memory_order_release);
     loan_.applied_borrow.reset();
@@ -3206,21 +3223,19 @@ Engine::SettleAttempt Engine::settle_loan_via_l4_locked(bool another_request_ope
     return SettleAttempt::kApplied;
   }
   if (res.status == plan::ApplyStatus::isolated) {
-    loan_.tainted = true;
-    loan_.isolated_reason = "prefill loan return isolated: " + res.reason;
-    loan_.isolated.store(true, std::memory_order_release);
+    isolate_plan_residency("prefill loan return isolated: " + res.reason);
     loan_.return_fence_bytes.store(0, std::memory_order_release);
     loan_.active.store(false, std::memory_order_release);
     loan_.owner.store(nullptr, std::memory_order_release);
     loan_.yield_requested.store(false, std::memory_order_release);
-    loan_.applied_loan.reset();
+    loan_.applied_borrow.reset();
     loan_.applied_source_layout.reset();
     loan_.applied_base_rows = 0;
     loan_.base_experts = -1;
     loan_.current_experts = -1;
     loan_.base_weights = 0;
     loan_.lent_weights = 0;
-    loan_.loan_bytes = 0;
+    loan_.lend_bytes = 0;
     loan_.ws_bytes = 0;
     log::error("flyx: %s", loan_.isolated_reason.c_str());
     if (note) *note = loan_.isolated_reason;
@@ -3284,7 +3299,7 @@ bool Engine::end_prefill_loan(Session& s, bool inside_request) {
     }
   } else {
     loan_.return_fence_bytes.store(0, std::memory_order_release);
-    loan_.applied_loan.reset();
+    loan_.applied_borrow.reset();
     loan_.applied_source_layout.reset();
     loan_.applied_base_rows = 0;
     loan_.base_experts = -1;
@@ -3424,7 +3439,7 @@ bool Engine::time_loan_passes(const flyx_open_options& opened) {
   if (loaded && cold) lendable = std::min(lendable, loaded->first - std::min(loaded->first, cold->first));
   const uint64_t max_workspace = ledger_.available() + lendable;
   flyx_memory_info before_seq{};
-  const bool have_headroom = api_->memory(bm_, &before_seq) == 0;
+  if (api_->memory(bm_, &before_seq) != 0) return true;  // no verified baseline for the scratch probe
   const uint64_t headroom = before_seq.free;
   std::string timed;
   LoanProbeRecord record;
@@ -3447,7 +3462,7 @@ bool Engine::time_loan_passes(const flyx_open_options& opened) {
     note_workspace(0, -1, -1);  // fit
     // Finer increases cannot buy a device piece for the width that failed.
     const uint64_t old_room = cached->oom_headroom.value_or(headroom);
-    if (!cached->oom_headroom || !have_headroom ||
+    if (!cached->oom_headroom ||
         headroom - std::min(headroom, old_room) < std::max<uint64_t>(1, before_seq.granularity)) {
       if (opt_.verbose) describe_workspace((timed + " (from the cache in " + cache_dir + ")").c_str());
       return true;
@@ -3468,22 +3483,24 @@ bool Engine::time_loan_passes(const flyx_open_options& opened) {
   int experts = load_experts;
   bool moved = false;
   bool restored = true;
+  std::map<int, uint64_t> observed_weights;
   {
     // Track D deleted KeepLentPages: the probe runs at load with no sessions,
     // and every OOM below already retries narrower. Free each temporary plan,
     // then the scratch sequence, then return the pages.
     const ScopeExit restore{[&] {
       if (experts == load_experts && !moved) return;
-      int rc = -1;
-      for (int tries = 0; tries < 3 && rc != 0; ++tries) {
-        flyx_memory_info before{}, after{};
-        api_->memory(bm_, &before);
+      restored = false;
+      for (int tries = 0; tries < 3 && !restored; ++tries) {
+        flyx_memory_info after{};
         flyx_residency_cost cost{};
-        rc = api_->set_expert_residency(bm_, load_experts, &cost);
-        api_->memory(bm_, &after);
-        if (after.weights != before.weights) plan_follow_weights(after.weights, nullptr);
+        const int rc = api_->set_expert_residency(bm_, load_experts, &cost);
+        if (api_->memory(bm_, &after) == 0) {
+          const bool lease_fits = plan_follow_weights(after.weights, nullptr);
+          restored = rc == 0 && lease_fits && after.weights == before_seq.weights &&
+                     plan_verify_residency(load_experts, after, load_experts, before_seq);
+        }
       }
-      restored = rc == 0;
     }};
     flyx_memory_info after_seq{};
     flyx_seq* seq = nullptr;
@@ -3535,23 +3552,26 @@ bool Engine::time_loan_passes(const flyx_open_options& opened) {
       if (want != experts) {
         const int previous = experts;
         flyx_memory_info before{}, after{};
-        api_->memory(bm_, &before);
-        flyx_residency_cost cost{};
-        const int rc = api_->set_expert_residency(bm_, want, &cost);
-        if (rc == 0) experts = want;
-        if (cost.pages) moved = true;
-        api_->memory(bm_, &after);
-        if (after.weights != before.weights) plan_follow_weights(after.weights, nullptr);
-        if (rc == 0) {
-          note_weight_bytes(want, after.weights);
-          note_weight_bytes(previous, before.weights);
-          if (want < load_experts && after.weights) record.weights[want] = after.weights;
-          if (previous < load_experts && before.weights) record.weights[previous] = before.weights;
-        }
-        if (rc != 0) {
-          stopped = std::to_string(rows) + " rows: " + why("the lend was refused");
+        if (api_->memory(bm_, &before) != 0) {
+          stopped = "could not observe the current split before the probe move";
           break;
         }
+        flyx_residency_cost cost{};
+        // A throw during the post-move observation still owes the way back.
+        const bool moved_earlier = std::exchange(moved, true);
+        const int rc = api_->set_expert_residency(bm_, want, &cost);
+        const bool observed = api_->memory(bm_, &after) == 0;
+        moved = moved_earlier || cost.pages || !observed || after.weights != before.weights;
+        const bool lease_fits = observed && plan_follow_weights(after.weights, nullptr);
+        if (rc != 0 || !lease_fits) {
+          stopped = std::to_string(rows) + " rows: " + why("the lend or its lease was refused");
+          break;
+        }
+        experts = want;
+        observed_weights[want] = after.weights;
+        observed_weights[previous] = before.weights;
+        if (want < load_experts && after.weights) record.weights[want] = after.weights;
+        if (previous < load_experts && before.weights) record.weights[previous] = before.weights;
       }
       flyx_plan* plan = plans_.prefill;
       flyx_plan* temporary = nullptr;
@@ -3614,15 +3634,17 @@ bool Engine::time_loan_passes(const flyx_open_options& opened) {
     }
   }
   if (!restored) {
+    isolate_plan_residency("prefill pass probe isolated: the way back did not verify the load's split");
     log::warn("flyx: the prefill loans' pass probe did not come back to %d experts a layer: %s", load_experts,
               api_->last_error() ? api_->last_error() : "refused");
     return false;
   }
+  for (const auto& [split, bytes] : observed_weights) note_weight_bytes(split, bytes);
   note_workspace(0, -1, -1);  // fit
   // A wider workspace refused for lack of device room still leaves a usable measured prefix. A failed pass or a
   // failed scratch-sequence/limit query does not establish the end of the ladder.
   const bool finished = measured_stop || (stopped.empty() && record.passes.size() > cached_passes);
-  if (complete && (finished || (workspace_oom && have_headroom && record.passes.size() > 1))) {
+  if (complete && (finished || (workspace_oom && record.passes.size() > 1))) {
     record.oom_headroom = workspace_oom ? std::optional<uint64_t>(headroom) : std::nullopt;
     write_loan_probe(cache_dir, cache_key, record, device_.mem_total);
   }
