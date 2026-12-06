@@ -941,5 +941,64 @@ int main() {
     check(!moe_model.model->layer_work(nores2).valid, "MoE with overlapping residency refuses");
   }
 
+  {  // Finding 4 + Finding 2: exact per-request fused_decode geometry (with per-session
+    // gpu_kv_positions and sliding_window) + layer_work_branch_points reporting.
+    interfaces::LayerDims d = llama_dims();
+    interfaces::LayerWorkInput in04 = llama_input(2, 0);
+    in04.placement.gpu_kv_positions = 2;
+    in04.shape.fused_request_count = 2;
+    in04.shape.fused_requests[0] = {0, 1, 2};  // session 0: ctx=0, rows=1, dev_pos=2 -> 0 host reads
+    in04.shape.fused_requests[1] = {4, 1, 2};  // session 0: ctx=4, rows=1, dev_pos=2 -> 3 host reads
+
+    interfaces::LayerWorkInput in22 = llama_input(2, 0);
+    in22.placement.gpu_kv_positions = 2;
+    in22.shape.fused_request_count = 2;
+    in22.shape.fused_requests[0] = {2, 1, 2};  // 1 host read
+    in22.shape.fused_requests[1] = {2, 1, 2};  // 1 host read -> 2 total
+
+    interfaces::LayerWork w04, w22;
+    std::vector<interfaces::WorkStage> pool;
+    models::build_layer_work_into(in04, d, w04, &pool);
+    models::build_layer_work_into(in22, d, w22, &pool);
+    const double kv_row = 2.0 * double(d.n_kv) * double(d.head_dim) * 2.0;
+    check(w04.valid && w22.valid, "fused per-request build_layer_work_into valid");
+    check(near(w04.gpu_pcie_kv_bytes, 3.0 * kv_row) && near(w22.gpu_pcie_kv_bytes, 2.0 * kv_row),
+          "fused [0,4] reads 3 host KV positions while [2,2] reads 2 when host KV starts at 2");
+
+    // Distinct per-session KV split inside the same fused launch:
+    interfaces::LayerWorkInput in_mixed = in04;
+    in_mixed.shape.fused_requests[1].gpu_kv_positions = 10;  // session 1 has KV on GPU -> 0 host reads
+    interfaces::LayerWork w_mixed;
+    models::build_layer_work_into(in_mixed, d, w_mixed, &pool);
+    check(w_mixed.valid && near(w_mixed.gpu_pcie_kv_bytes, 0.0),
+          "per-request session gpu_kv_positions controls host KV bytes per request");
+
+    // Sliding-window fused [0, 8] (1 + 4 = 5 pairs) vs [4, 4] (4 + 4 = 8 pairs):
+    interfaces::LayerDims sw = llama_dims();
+    sw.sliding_window = 4;
+    interfaces::LayerWorkInput sw08 = llama_input(2, 0);
+    sw08.shape.fused_request_count = 2;
+    sw08.shape.fused_requests[0] = {0, 1, 100};
+    sw08.shape.fused_requests[1] = {8, 1, 100};
+    interfaces::LayerWorkInput sw44 = llama_input(2, 0);
+    sw44.shape.fused_request_count = 2;
+    sw44.shape.fused_requests[0] = {4, 1, 100};
+    sw44.shape.fused_requests[1] = {4, 1, 100};
+    const auto w_sw08 = models::build_layer_work(sw08, sw);
+    const auto w_sw44 = models::build_layer_work(sw44, sw);
+    check(w_sw08.valid && w_sw44.valid && near(w_sw08.gpu_attention_pairs, 5.0) &&
+              near(w_sw44.gpu_attention_pairs, 8.0),
+          "sliding_window=4 fused [0,8] has 5 pairs while [4,4] has 8 pairs");
+
+    // layer_work_branch_points reports KV boundary, sliding window, and FLYX_MAX_ROWS:
+    interfaces::LayerPlacementInput bp_pl;
+    bp_pl.gpu_kv_positions = 64;
+    const auto bp = models::layer_work_branch_points(sw, bp_pl, 128, 256);
+    auto has_c = [&](int64_t x) { return std::find(bp.ctx_edges.begin(), bp.ctx_edges.end(), x) != bp.ctx_edges.end(); };
+    auto has_r = [&](int x) { return std::find(bp.row_edges.begin(), bp.row_edges.end(), x) != bp.row_edges.end(); };
+    check(has_c(64) && has_c(4) && has_r(FLYX_MAX_ROWS) && has_r(FLYX_MAX_ROWS + 1),
+          "layer_work_branch_points reports gpu_kv_positions, sliding_window, and FLYX_MAX_ROWS edges");
+  }
+
   return flyx::test::finish("layer_work_test");
 }

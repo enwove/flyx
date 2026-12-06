@@ -110,7 +110,7 @@ void table_built_record_is_complete() {
         "move_cost", "choose", "table"}) {
     check(has(j, std::string("\"") + seam + "\":"), std::string("seam name recorded: ") + seam);
   }
-  check(has(j, "total_rows_plus_attention_work") && has(j, "layer_work_plus_stage_schedule_plus_l1_bounds") &&
+  check(has(j, "single_ctx_rows_and_fused_requests") && has(j, "layer_work_plus_stage_schedule_plus_l1_bounds") &&
             has(j, "two_rule_bound_over_measured_series") &&
             has(j, "physical_bound_tightened_by_measured_series") &&
             has(j, "residency_change_plus_graph_capture") && has(j, "lowest_total_price") &&
@@ -164,7 +164,7 @@ void lookup_and_refusal_records() {
       plan::format_lookup_trace(*table, plan::BatchKind::single, 0, 3, key, *scratch.cell, 1.5, &scratch);
   check(has(j, "\"type\":\"lookup\"") && has(j, "\"single\""), "lookup kind");
   check(has(j, "\"context\":0") && has(j, "\"rows\":3"), "lookup input context and rows");
-  check(has(j, "\"attention_work\":6"), "WorkKey (R, A)");
+  check(has(j, "\"context_length\":0") && has(j, "\"rows\":3"), "WorkKey (rows, context_length)");
   check(has(j, "\"cell\"") && has(j, "\"plan\"") && has(j, "\"price_parts\""), "cell hit and plan picked with parts");
   check(has(j, "\"lookup_us\":1.5"), "lookup time supplied by the caller");
   const std::string r = plan::format_refusal_trace("table build", "unmeasured scope: k never measured", "plan_table");

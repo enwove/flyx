@@ -137,7 +137,7 @@ struct Observed {
 
 // One request: its fresh prompt rows and where they start, the expected outputs, the drafter's rows a round and
 // committed tokens a round (plain decoding: 1 and 1).
-struct RequestShape {
+struct ForecastRequest {
   int prompt_start = 0, prompt_rows = 0, outputs = 0;
   int rows = 1;
   double tokens_per_round = 1;
@@ -185,7 +185,7 @@ double prompt_ms(const ChooserInputs& in, const Observed& o, int path, int pass_
                  double observed_qsa_ms = 0);
 
 // Every candidate's forecast for `req`: layouts[i] is candidates[i]'s layout; `o` the plan that ran (or the last one).
-std::vector<Forecast> forecast(const ChooserInputs& in, const Observed& o, const RequestShape& req,
+std::vector<Forecast> forecast(const ChooserInputs& in, const Observed& o, const ForecastRequest& req,
                                const std::vector<Candidate>& candidates, const std::vector<Layout>& layouts,
                                const Layout* observed_layout = nullptr);
 

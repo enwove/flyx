@@ -168,8 +168,18 @@ std::string format_lookup_trace(const PlanTable& table, BatchKind kind, int cont
   j += ",\"kind\":\"" + std::string(kind == BatchKind::single ? "single" : "fused_decode") + "\"";
   j += ",\"input\":{\"context\":" + std::to_string(context_or_mean) + ",\"rows\":" + std::to_string(rows) + "}";
   j += ",\"work_key\":{\"rows\":" + std::to_string(key.rows) +
-       ",\"context_length\":" + std::to_string(key.context_length) +
-       ",\"attention_work\":" + num(key.attention_work) + "}";
+       ",\"context_length\":" + std::to_string(key.context_length);
+  if (!key.requests.empty()) {
+    j += ",\"requests\":[";
+    for (size_t i = 0; i < key.requests.size(); ++i) {
+      if (i) j += ",";
+      j += "{\"context\":" + std::to_string(key.requests[i].context_length) +
+           ",\"rows\":" + std::to_string(key.requests[i].rows) +
+           ",\"session\":" + std::to_string(key.requests[i].session) + "}";
+    }
+    j += "]";
+  }
+  j += "}";
   j += ",\"cell\":{\"rows\":[" + std::to_string(cell.rows_lo) + "," + std::to_string(cell.rows_hi) + "],\"ctx\":[" +
        std::to_string(cell.ctx_lo) + "," + std::to_string(cell.ctx_hi) + "]}";
   const OffloadPlan* picked_plan = &cell.plan;

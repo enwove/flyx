@@ -397,6 +397,188 @@ void shadow_and_table_build() {
   }
 }
 
+void loaded_stay_admission_and_per_layer_quoted_candidate_handoff() {
+  // Finding 5 probe A: loaded stay whose total resident bytes (11 GiB) EXCEED
+  // current free_vram (2 GiB), with incremental upload_bytes = 0 and return_fence = 0,
+  // MUST be admitted by L2's shared CandidateQuote::fits_vram + CandidateSource::enumerate!
+  g_free_vram = 2ull << 30;
+  auto be = make_backend();
+  be.supported_candidates = [](const flyx_seq_layout& layout) -> std::optional<std::vector<plan::QuoteRequest>> {
+    plan::QuoteRequest stay_req;
+    stay_req.layout = layout;
+    stay_req.layout.strata_from = 0;
+    stay_req.gpu_layers = 1;
+    stay_req.gpu_experts_per_layer = 8;  // matches R0 = 8 (10 GiB weights + 1 GiB seq + 1 GiB ws = 12 GiB > 2 GiB free)
+    stay_req.rows_per_pass = 256;
+    stay_req.order = interfaces::PrefillOrder::pass_by_pass;
+    stay_req.cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
+    stay_req.kv_full_precision_rows = 0;
+    stay_req.committed_sessions = 1;
+    stay_req.current_candidate_id = plan::format_candidate_id(
+        1, 8, 2048, 0, 0, interfaces::PrefillOrder::pass_by_pass, interfaces::ColdExpertPath::gpu_reads_ram,
+        std::nullopt, 256);
+    return std::vector<plan::QuoteRequest>{stay_req};
+  };
+  be.move_bytes = [](const plan::QuoteRequest&) {
+    return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{uint64_t(0), uint64_t(0)};
+  };
+  plan::MemoryTable stay_tbl(std::move(be));
+  TestMT::set_entries(stay_tbl, eight_experts());
+  plan::MemorySizeCalculator shape;
+  shape.moe_visits = 4;
+  shape.topk = 2;
+  shape.experts = 8;
+  shape.expert_bytes = 1e6;
+  TestMT::set_size_calculator(stay_tbl, shape);
+  flyx_seq_layout base_layout{8192, 2048, FLYX_KV_AUTO, 2, 0, 0};
+  plan::QuoteRequest stay_req;
+  stay_req.layout = base_layout;
+  stay_req.layout.strata_from = 0;
+  stay_req.gpu_layers = 1;
+  stay_req.gpu_experts_per_layer = 8;
+  stay_req.rows_per_pass = 256;
+  stay_req.order = interfaces::PrefillOrder::pass_by_pass;
+  stay_req.cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
+  stay_req.kv_full_precision_rows = 0;
+  stay_req.committed_sessions = 1;
+  stay_req.current_candidate_id = plan::format_candidate_id(
+      1, 8, 2048, 0, 0, interfaces::PrefillOrder::pass_by_pass, interfaces::ColdExpertPath::gpu_reads_ram,
+      std::nullopt, 256);
+  std::string reason;
+  auto need = stay_tbl.memory_needed(stay_req, &reason);
+  check(need.has_value() && !need->candidates.empty(), "loaded stay quotes at L2 (" + reason + ")");
+  if (need && !need->candidates.empty()) {
+    const auto& cq = need->candidates[0];
+    const auto res = cq.memory_to_reserve();
+    check(res.has_value() && res->device_admission > g_free_vram,
+          "resident admission exceeds free_vram (12 GiB > 2 GiB)");
+    check(cq.fits_vram(g_free_vram), "shared L2 fits_vram admits loaded stay when incremental delta == 0");
+    // Return fence exceeding free_vram MUST be refused!
+    check(!cq.fits_vram(g_free_vram, uint64_t(3ull << 30)),
+          "shared L2 fits_vram refuses when return_fence_bytes > free_vram");
+  }
+  const auto stayed = plan::CandidateSource::enumerate(baked(), stay_tbl, &reason);
+  check(stayed.size() == 1 && stayed[0].fits && stayed[0].plan.experts_per_layer == 8,
+        "CandidateSource admits loaded stay whose total resident bytes exceed free_vram (" + reason + ")");
+  g_free_vram = 9ull << 30;
+
+  // Finding 5 probe B: two QuotedCandidates with EQUAL experts_per_layer (4) and
+  // width (64) but distinct per-layer LayerTrafficOverlay (candidate A writes KV
+  // to host on layer 0 only; candidate B does not) MUST both survive and price
+  // differently without leaking write_kv_to_host to layer 1!
+  plan::BakedState b2;
+  b2.residency = {plan::LayerResidency{true, 4, 0}, plan::LayerResidency{true, 4, 0}};
+  b2.layer_static = {plan::LayerStatic{0, 0, 1024.0}, plan::LayerStatic{0, 0, 1024.0}};
+  b2.cpu_threads = 1;
+  plan::OffloadPlan p_base;
+  p_base.experts_per_layer = 4;
+  p_base.rows_per_pass = 64;
+  b2.cached_graph_plans = {p_base};
+
+  plan::QuotedCandidate qc_host_kv;
+  qc_host_kv.plan = p_base;
+  qc_host_kv.candidate_id = "cand_kv_l0";
+  qc_host_kv.fits = true;
+  qc_host_kv.layer_overlays = {
+      plan::LayerTrafficOverlay{0, /*write_kv_to_host=*/true, false, false, 0.0, std::nullopt, std::nullopt},
+      plan::LayerTrafficOverlay{1, /*write_kv_to_host=*/false, false, false, 0.0, std::nullopt, std::nullopt}};
+
+  plan::QuotedCandidate qc_gpu_kv;
+  qc_gpu_kv.plan = p_base;
+  qc_gpu_kv.candidate_id = "cand_kv_none";
+  qc_gpu_kv.fits = true;
+  qc_gpu_kv.layer_overlays = {
+      plan::LayerTrafficOverlay{0, /*write_kv_to_host=*/false, false, false, 0.0, std::nullopt, std::nullopt},
+      plan::LayerTrafficOverlay{1, /*write_kv_to_host=*/false, false, false, 0.0, std::nullopt, std::nullopt}};
+
+  interfaces::LayerDims ld;
+  ld.hidden = 64;
+  plan::SpeedTable sp;
+  std::string diag;
+  for (int ctx = 0; ctx <= 16; ++ctx) {
+    plan::MeasurementSeries ms;
+    ms.varies = plan::MeasurementSeries::Varies::rows;
+    ms.precision = FLYX_DT_BF16;
+    ms.device = interfaces::WorkStage::Device::gpu;
+    ms.kernel = "k";
+    ms.dims = ld;
+    ms.cpu_threads = 1;
+    ms.fixed_context_pos = ctx;
+    for (int rows : {1, 16}) {
+      ms.points.push_back(plan::MeasurementSeries::Point{rows, ctx, ctx, double(rows) * 10.0, 0.1 * rows, 0.1 * rows, 4, 0});
+    }
+    check(plan::insert_measurement_series(sp, ms, &diag), "overlay gpu series inserts");
+  }
+  plan::MeasurementSeries d2h;
+  d2h.varies = plan::MeasurementSeries::Varies::bytes;
+  d2h.device = interfaces::WorkStage::Device::pcie_d2h;
+  d2h.host_memory_class = plan::HostMemoryClass::pinned;
+  d2h.points.push_back(plan::MeasurementSeries::Point{0, 0, 0, 1024.0, 5.0, 5.0, 4, 1024});
+  check(plan::insert_measurement_series(sp, d2h, &diag), "overlay d2h series inserts");
+  sp.copy_start_ms = {0.0, plan::TimeCountedBy::measurement, 4, "copy_start", false};
+  sp.sync_ms = {0.0, plan::TimeCountedBy::measurement, 4, "sync", false};
+  sp.graph_capture_ms = {0.5, plan::TimeCountedBy::measurement, 4, "graph_capture", false};
+
+  auto layer_fn = [ld](int layer, const interfaces::LayerWorkInput& in) -> std::optional<interfaces::LayerWork> {
+    interfaces::LayerWork w;
+    w.layer_index = layer;
+    w.rows = in.shape.rows;
+    w.context_pos = in.shape.context_pos;
+    interfaces::WorkStage g;
+    g.stage_id = "g";
+    g.device = interfaces::WorkStage::Device::gpu;
+    g.precision = FLYX_DT_BF16;
+    g.kernel = "k";
+    g.flops = double(in.shape.rows) * 10.0;
+    g.dims = ld;
+    w.stages.push_back(g);
+    if (in.placement.write_kv_to_host) {
+      interfaces::WorkStage wb;
+      wb.stage_id = "kv_wb";
+      wb.device = interfaces::WorkStage::Device::pcie_d2h;
+      wb.precision = FLYX_DT_BF16;
+      wb.bytes = double(in.shape.rows) * 1024.0;
+      wb.pinned_host = true;
+      wb.depends_on.push_back(0);
+      wb.dims = ld;
+      w.stages.push_back(wb);
+    }
+    return w;
+  };
+  plan::TimeSource ts(sp, plan::BatchKind::single);
+  plan::PassPricer pricer(b2, sp, plan::BatchKind::single, layer_fn, 1);
+  plan::MoveCost moves(ts);
+  plan::PlanDomain dom;
+  dom.kind = plan::BatchKind::single;
+  dom.rows_max = 8;
+  dom.ctx_max = 8;
+  std::string err;
+  auto tbl = plan::PlanTable::build(dom, std::vector<plan::QuotedCandidate>{qc_host_kv, qc_gpu_kv}, pricer, moves,
+                                    plan::choose, &err, "overlay-test");
+  check(tbl.has_value() && tbl->valid, "QuotedCandidate handoff table builds (" + err + ")");
+  if (tbl) {
+    check(tbl->plan_layer_inputs.size() == 2, "both equal-experts QuotedCandidates preserved");
+    check(tbl->plan_layer_inputs[0][0].write_kv_to_host && !tbl->plan_layer_inputs[0][1].write_kv_to_host,
+          "per-layer write_kv_to_host set on layer 0 only (never blanket to layer 1)");
+    check(!tbl->plan_layer_inputs[1][0].write_kv_to_host && !tbl->plan_layer_inputs[1][1].write_kv_to_host,
+          "second equal-experts QuotedCandidate keeps write_kv_to_host=false");
+    const auto p_host = plan::price_detailed(b2, qc_host_kv.plan, plan::make_single_key(4, 0), pricer, moves,
+                                             b2.split_rules, false, &qc_host_kv);
+    const auto p_gpu = plan::price_detailed(b2, qc_gpu_kv.plan, plan::make_single_key(4, 0), pricer, moves,
+                                            b2.split_rules, false, &qc_gpu_kv);
+    check(p_host.total.ok && p_gpu.total.ok && p_host.total.ms > p_gpu.total.ms + 1.0,
+          "equal-experts QuotedCandidates with distinct per-layer KV writeback price differently");
+    plan::PickScratch sc;
+    tbl->init_scratch(sc);
+    const auto p_gpu8 = plan::price_detailed(b2, qc_gpu_kv.plan, plan::make_single_key(8, 0), pricer, moves,
+                                             b2.split_rules, false, &qc_gpu_kv);
+    const auto picked = plan::pick_offload_plan(*tbl, plan::make_single_key(8, 0), sc);
+    check(picked.plan != nullptr && sc.cell != nullptr && !sc.cell->survivors.empty() &&
+              sc.cell->survivors[0].candidate_index == 1 && std::fabs(sc.picked_total_ms - p_gpu8.total.ms) <= 1e-9,
+          "PlanTable picks cheaper equal-experts QuotedCandidate instead of merging them");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -405,5 +587,6 @@ int main() {
   unknown_refuses();
   non_residency_bills_skipped();
   shadow_and_table_build();
+  loaded_stay_admission_and_per_layer_quoted_candidate_handoff();
   return flyx::test::finish("candidate_source_test");
 }

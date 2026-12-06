@@ -292,6 +292,10 @@ struct LogicalMeasurementSeries {
   // Per-interval rule (b) ray drops (size points.size() - 1 where points >= 2):
   // a dropped interval keeps rule (a)'s cap but loses the rule (b) ray.
   std::vector<char> interval_b_dropped;
+  // Precomputed healthy bounding point indices (non-excluded, sample_count >= 2,
+  // positive finite work) so evaluate_two_rule_series_bound performs zero heap
+  // allocations on lookup.
+  std::vector<size_t> healthy_indices;
   std::vector<SeriesContradiction> contradictions;
 };
 
@@ -314,7 +318,8 @@ struct TwoRuleSeriesBound {
 // for work coordinate `w` (FLOPs or bytes), using healthy points with
 // sample_count >= 2 and honoring per-interval rule (b) drops. Returns
 // ok = false if no healthy bounding points exist or `w <= 0`.
-TwoRuleSeriesBound evaluate_two_rule_series_bound(const LogicalMeasurementSeries& ls, double w);
+TwoRuleSeriesBound evaluate_two_rule_series_bound(const LogicalMeasurementSeries& ls, double w,
+                                                  bool build_basis = true);
 
 // Logical bytes of one element of a dtype (weights and activations).
 double dtype_bytes(int32_t dtype);

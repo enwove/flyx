@@ -150,7 +150,7 @@ void dense_pass_prices() {
   check(!m.ok && m.missing.find("never_measured") != std::string::npos,
         "unmeasured kernel refuses naming its scope");
   // No layer work refuses naming the layer.
-  plan::PassPricer empty(b, priced_speed(), plan::BatchKind::single, {}, 1);
+  plan::PassPricer empty(b, priced_speed(), plan::BatchKind::single, plan::LayerWorkFn{}, 1);
   check(!empty.pass_time(plan(0, 64), plan::PassShape{0, 2}).ok, "no layer work refuses");
   // Degenerate shapes refuse.
   check(!pricer.pass_time(plan(0, 64), plan::PassShape{0, 0}).ok, "zero rows refuse");

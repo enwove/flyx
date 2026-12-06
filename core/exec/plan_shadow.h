@@ -292,7 +292,7 @@ class PlanShadow {
   std::string layouts_text() const;  // for the load's verbose log
 
  private:
-  plan::RequestShape shape_of(int prompt_start, int prompt_rows, int outputs) const;
+  plan::ForecastRequest shape_of(int prompt_start, int prompt_rows, int outputs) const;
   plan::Layout priced_layout(const flyx_seq_layout& layout, const flyx_seq_size& size, int64_t room_delta = 0) const;
   std::vector<plan::Layout> session_layouts(const flyx_backend_api* api, flyx_bmodel* bm,
                                             const plan::SessionPlan* session) const;

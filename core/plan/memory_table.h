@@ -274,6 +274,13 @@ struct MemoryNeeded {
     };
     std::optional<MemoryToReserve> memory_to_reserve(std::string* refuse_reason = nullptr,
                                                     std::optional<int> override_sessions = std::nullopt) const;
+    // Shared L2 VRAM admission check distinguishing cold opens (full device_admission
+    // + return fence) from already-loaded stays (zero incremental delta + return fence)
+    // and post-open transitions (incremental upload + new workspace + session growth
+    // + return fence).
+    bool fits_vram(uint64_t free_vram, std::optional<uint64_t> return_fence_override = std::nullopt,
+                   std::optional<int> override_sessions = std::nullopt,
+                   std::string* refuse_reason = nullptr) const;
     bool operator==(const CandidateQuote&) const = default;
   };
   uint64_t quote_version = 0;

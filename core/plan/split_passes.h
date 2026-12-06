@@ -6,7 +6,9 @@
 // seq_limits max_rows and max_snap_lag, FLYX_MAX_ROWS, and the long-pass rules
 // in fresh_passes / first_long_pass. The one thing the key cannot know is a
 // request's message-boundary cuts: the priced list has none, the executor
-// honours them on top, and fill-as-run records the real passes. Section 13
+// honours them on top, and fill-as-run records the real passes. Section 5:
+// split_passes_branch_points reports every row/context point where the pass
+// shape stops being pass-wise monotone or crosses a rule threshold. Section 13
 // seam: one small interface, exactly one implementation today, dedicated unit
 // tests in tests/core/plan/split_passes_test.cpp. Pure plain data in and out:
 // no backend calls, no clocks.
@@ -38,14 +40,23 @@ struct PassRules {
 // `phase` is observational only for series pricing (a prefill point prices an
 // identical decode stage); whole-layer/wall block samples match on it, so the
 // caller sets the pass's real phase (the split leaves the default).
-// `attention_work` overrides the single-pass pair count when set (used for
-// fused_decode launches keyed on (R, A)).
+// For fused_decode, `requests` carries the exact caller-owned launch geometry.
 struct PassShape {
-  int context_pos = 0;  // first row's context position
+  int context_pos = 0;  // first row's context position (single); 0 (fused_decode)
   int rows = 0;         // rows this pass computes
   WorkPhase phase = WorkPhase::prefill;
-  std::optional<double> attention_work;  // optional exact A for fused_decode launches
-  bool operator==(const PassShape&) const = default;
+  std::span<const RequestShape> requests{};  // non-empty only on fused_decode
+
+  bool operator==(const PassShape& o) const {
+    if (context_pos != o.context_pos || rows != o.rows || phase != o.phase ||
+        requests.size() != o.requests.size()) {
+      return false;
+    }
+    for (size_t i = 0; i < requests.size(); ++i) {
+      if (!(requests[i] == o.requests[i])) return false;
+    }
+    return true;
+  }
 };
 
 struct PassList {
@@ -61,6 +72,17 @@ struct PassStep {
   bool operator==(const PassStep&) const = default;
 };
 
+// Exact row and context branch points reported by split_passes (section 5):
+// every point where the pass-shape rule stops being pass-wise monotone
+// (e.g. [32,1] -> [17,17] at r=34 for width=32, fresh_last=0) or crosses a
+// hard rule threshold (align, max_rows, base_chunk Class-K merges, fresh_cut,
+// fresh_last).
+struct SplitPassBranchPoints {
+  std::vector<int> row_edges;
+  std::vector<int64_t> ctx_edges;
+  bool operator==(const SplitPassBranchPoints&) const = default;
+};
+
 // Base-grid pass end shared by Engine::prefill_end, Engine::active_prefill_end,
 // and next_prefill_pass: honors align, max_rows, and Class-K base_chunk tail
 // preservation without absorbing a <= FLYX_MAX_ROWS remnant past next_cut.
@@ -72,14 +94,22 @@ int base_prefill_end(int pos, int total_end, int width, int next_cut, const Pass
 PassStep next_prefill_pass(int pos, int total_end, int width, const PassRules& rules,
                            std::span<const int> cuts = {}, bool has_prefill_snapshot = false);
 
+// Report all row and context branch points of split_passes over
+// rows in [1, rows_max], context in [0, ctx_max] for `width` and `rules`.
+SplitPassBranchPoints split_passes_branch_points(int rows_max, int64_t ctx_max, int width, const PassRules& rules);
+
 // One contiguous (context_pos, rows) span in passes of `width`, applying the
 // hard rules above. Empty where the span or width is not positive (refuse).
 inline const char* split_passes_implementation_name() { return "today_hard_rules"; }
 PassList split_passes(int context_pos, int rows, int width, const PassRules& rules);
 
-// WorkKey wrapper: `single` recovers c from A (A = r*c + r(r+1)/2, exact);
-// `fused_decode` splits R rows and carries exact attention_work A on the
-// launch (never collapsing A to a mean context).
+// WorkKey wrapper: `single` splits (c, r) in passes of width; `fused_decode`
+// runs all R rows in ONE launch (refusing any candidate with effective width
+// < R; never splitting and never synthesizing a rounded mean context).
 PassList split_passes(const WorkKey& key, const OffloadPlan& plan, const PassRules& rules);
+
+// Zero-allocation variant writing directly into `out` (preserving capacity).
+void split_passes_into(const WorkKey& key, const OffloadPlan& plan, const PassRules& rules,
+                       std::vector<PassShape>& out);
 
 }  // namespace flyx::plan

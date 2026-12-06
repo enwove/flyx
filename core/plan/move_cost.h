@@ -17,12 +17,15 @@
 
 namespace flyx::plan {
 
+struct QuotedCandidate;
+
 // Move cost seam (section 13). Outward A -> B: residency_change_ms +
 // graph_capture_ms once when the destination plan lacks a cached graph or
 // the move invalidates graphs. Return B -> R0: 0 when B has R0's residency,
 // else residency_change_ms + graph_capture_ms only if the return invalidates
-// graphs or R0 lacks a cached graph (never checks the departing plan's cache
-// and never double-charges).
+// graphs or the actual destination graph (experts, rows_per_pass, cold_path,
+// order) lacks a cached graph (never matches an arbitrary cached graph with
+// the same experts_per_layer alone, and never double-charges).
 class MoveCost {
  public:
   static const char* implementation_name();  // recorded in PlanTable, printed in logs/trace
@@ -31,11 +34,15 @@ class MoveCost {
 
   void rebind(const TimeSource& time) { time_ = &time; }
 
-  // Residency part plus graph capture validated through TimeSource. Missing
-  // L2 move bytes refuse naming the pair; an unmeasured residency or capture
-  // cost refuses naming its scope.
-  PricedTime ms(const BakedState& from, const OffloadPlan& to) const;
-  PricedTime ms(const OffloadPlan& from, const BakedState& to) const;
+  // Residency part plus graph capture validated through TimeSource. When
+  // `quote != nullptr`, uses that QuotedCandidate's L2-issued directional move
+  // bytes and return graph identity directly. Missing L2 move bytes refuse
+  // naming the pair; an unmeasured residency or capture cost refuses naming its
+  // scope.
+  PricedTime ms(const BakedState& from, const OffloadPlan& to,
+                const QuotedCandidate* quote = nullptr) const;
+  PricedTime ms(const OffloadPlan& from, const BakedState& to,
+                const QuotedCandidate* quote = nullptr) const;
 
  private:
   const TimeSource* time_ = nullptr;

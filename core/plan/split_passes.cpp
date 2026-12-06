@@ -96,6 +96,91 @@ PassStep next_prefill_pass(int pos, int total_end, int width, const PassRules& r
   return step;
 }
 
+SplitPassBranchPoints split_passes_branch_points(int rows_max, int64_t ctx_max, int width, const PassRules& rules) {
+  SplitPassBranchPoints out;
+  const int w = effective_width(width, rules);
+  if (w <= 0 || rows_max < 1) return out;
+
+  auto add_row = [&](int r) {
+    if (r >= 1 && r <= rows_max) out.row_edges.push_back(r);
+  };
+  auto add_ctx = [&](int64_t c) {
+    if (c >= 0 && c <= ctx_max) out.ctx_edges.push_back(c);
+  };
+
+  // Hard max_rows cap boundary.
+  if (rules.max_rows > 0 && rules.max_rows <= rows_max) {
+    add_row(rules.max_rows);
+    add_row(rules.max_rows + 1);
+  }
+
+  // Pass-count boundaries at k*w + 1 (and w itself).
+  for (int64_t k = 1; k * int64_t(w) <= int64_t(rows_max) && k <= 2048; ++k) {
+    const int kw = int(k * int64_t(w));
+    add_row(kw + 1);
+  }
+
+  // Class-K base_chunk short-tail preservation: when a tail grows past
+  // FLYX_MAX_ROWS, two passes collapse into one (non-pass-wise-monotone:
+  // e.g. [2048, 16] -> [2065] at r = 2065). Report every merge edge.
+  if (rules.base_chunk > 0 && w > rules.base_chunk) {
+    const int base = rules.base_chunk;
+    for (int base_sum = base; base_sum < w && base_sum <= rows_max; base_sum += base) {
+      for (int64_t k = 0; k <= 2048; ++k) {
+        const int64_t r_tail = k * int64_t(w) + int64_t(base_sum) + 1;
+        const int64_t r_merge = k * int64_t(w) + int64_t(base_sum) + FLYX_MAX_ROWS + 1;
+        if (r_tail > int64_t(rows_max)) break;
+        add_row(int(r_tail));
+        if (r_merge <= int64_t(rows_max)) add_row(int(r_merge));
+      }
+    }
+  }
+
+  // Long-pass region (fresh_passes / first_long_pass):
+  // - At k = 2, first_long_pass activates at max(w + 1, 2*(FLYX_MAX_ROWS + 1)).
+  //   Example: width = 32, fresh_last = 0 -> 33 splits [32, 1], 34 splits [17, 17],
+  //   so 34 is reported as an edge! After 34, balanced splits grow pass by pass
+  //   ([17,17], [18,17], ..., [32,32]) until the next pass count k = 3 at 2*w + 1 = 65
+  //   ([31, 17, 17]), where passes shrink again -> edge at 65, 97, ...
+  if (rules.fresh_last >= 0) {
+    add_ctx(int64_t(rules.fresh_cut));
+    add_ctx(int64_t(rules.fresh_cut) + 1);
+    add_ctx(int64_t(rules.fresh_last));
+    add_ctx(int64_t(rules.fresh_last) + 1);
+    add_ctx(int64_t(rules.fresh_last) + FLYX_MAX_ROWS + 1);
+    // Shifted fresh_cut for later passes landing at/past fresh_cut.
+    if (rules.fresh_cut > 0) {
+      for (int64_t i = 1; i <= 64; ++i) {
+        const int64_t sc = int64_t(rules.fresh_cut) - i * int64_t(w);
+        if (sc < 0) break;
+        add_ctx(sc);
+        add_ctx(sc + 1);
+      }
+    }
+    if (w >= FLYX_MAX_ROWS + 1) {
+      for (int64_t k = 2; k <= 2048; ++k) {
+        const int64_t enter_k = (k - 1) * int64_t(w) + 1;
+        const int64_t min_long_k = k * int64_t(FLYX_MAX_ROWS + 1);
+        const int64_t jump = std::max(enter_k, min_long_k);
+        if (enter_k > int64_t(rows_max)) break;
+        add_row(int(enter_k));
+        if (jump <= int64_t(rows_max)) add_row(int(jump));
+      }
+    }
+  }
+
+  // Alignment boundaries on context_length.
+  if (rules.align > 1 && ctx_max / rules.align <= 2048) {
+    for (int64_t c = 0; c <= ctx_max; c += rules.align) add_ctx(c);
+  }
+
+  std::sort(out.row_edges.begin(), out.row_edges.end());
+  out.row_edges.erase(std::unique(out.row_edges.begin(), out.row_edges.end()), out.row_edges.end());
+  std::sort(out.ctx_edges.begin(), out.ctx_edges.end());
+  out.ctx_edges.erase(std::unique(out.ctx_edges.begin(), out.ctx_edges.end()), out.ctx_edges.end());
+  return out;
+}
+
 PassList split_passes(int context_pos, int rows, int width, const PassRules& rules) {
   PassList out;
   if (rows <= 0 || width <= 0 || context_pos < 0) return out;
@@ -111,35 +196,51 @@ PassList split_passes(int context_pos, int rows, int width, const PassRules& rul
   return out;
 }
 
-PassList split_passes(const WorkKey& key, const OffloadPlan& plan, const PassRules& rules) {
-  if (key.rows <= 0) return PassList{};
+void split_passes_into(const WorkKey& key, const OffloadPlan& plan, const PassRules& rules,
+                       std::vector<PassShape>& out) {
+  out.clear();
+  if (key.rows <= 0) return;
   if (key.kind == BatchKind::single) {
-    if (key.context_length < 0 || key.context_length > std::numeric_limits<int>::max()) return PassList{};
-    return split_passes(int(key.context_length), key.rows, plan.rows_per_pass, rules);
-  }
-  // fused_decode: split R rows directly and carry exact attention_work A when
-  // the launch runs in one pass (the normal FLYX_MAX_ROWS decode launch case),
-  // or distribute A across split passes when max_rows/width forces >1 pass.
-  const int approx_ctx =
-      std::max(0, int(std::llround(key.attention_work / double(key.rows) - double(key.rows + 1) / 2.0)));
-  PassList list = split_passes(approx_ctx, key.rows, plan.rows_per_pass, rules);
-  if (list.passes.empty()) return list;
-  for (auto& p : list.passes) p.phase = WorkPhase::decode;
-  if (list.passes.size() == 1) {
-    list.passes[0].attention_work = key.attention_work;
-  } else {
-    double rem_a = key.attention_work;
-    for (size_t i = 0; i < list.passes.size(); ++i) {
-      if (i + 1 == list.passes.size()) {
-        list.passes[i].attention_work = std::max(0.0, rem_a);
-      } else {
-        const double share = key.attention_work * (double(list.passes[i].rows) / double(key.rows));
-        list.passes[i].attention_work = share;
-        rem_a -= share;
+    if (key.context_length < 0 || key.context_length > std::numeric_limits<int>::max()) return;
+    const int width = plan.rows_per_pass;
+    if (width <= 0 || effective_width(width, rules) <= 0) return;
+    const int context_pos = int(key.context_length);
+    const int end_span = context_pos + key.rows;
+    int pos = context_pos;
+    while (pos < end_span) {
+      const PassStep step = next_prefill_pass(pos, end_span, width, rules);
+      if (step.end <= pos) {
+        out.clear();
+        return;  // degenerate rules: refuse, never loop
       }
+      PassShape p;
+      p.context_pos = pos;
+      p.rows = step.end - pos;
+      p.phase = WorkPhase::prefill;
+      out.push_back(p);
+      pos = step.end;
     }
+    return;
   }
-  return list;
+  // fused_decode: a fused decode launch runs ALL R rows in ONE launch.
+  // Refuse any candidate whose effective width < R (never split across
+  // multiple passes and never synthesize a rounded mean context).
+  const int w = effective_width(plan.rows_per_pass, rules);
+  if (w < key.rows || key.rows > FLYX_MAX_ROWS || key.requests.empty()) {
+    return;
+  }
+  PassShape p;
+  p.context_pos = 0;
+  p.rows = key.rows;
+  p.phase = WorkPhase::decode;
+  p.requests = key.requests;
+  out.push_back(p);
+}
+
+PassList split_passes(const WorkKey& key, const OffloadPlan& plan, const PassRules& rules) {
+  PassList out;
+  split_passes_into(key, plan, rules, out.passes);
+  return out;
 }
 
 }  // namespace flyx::plan

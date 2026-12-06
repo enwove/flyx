@@ -11,6 +11,7 @@
 // qwen4exp for QSA attention + MoE experts).
 #pragma once
 
+#include <array>
 #include <optional>
 #include <string>
 #include <utility>
@@ -159,7 +160,27 @@ struct ExecutionShape {
   flyx_dtype weight_dtype = FLYX_DT_BF16;
   flyx_dtype compute_dtype = FLYX_DT_BF16;
   flyx_dtype kv_dtype = FLYX_DT_BF16;
-  std::optional<double> attention_work;  // optional exact A for fused_decode launches
+  // Zero-alloc fixed-size per-request launch geometry for fused_decode:
+  // each request carries its own context length, row count, and its session's
+  // per-layer GPU KV device-position boundary.
+  struct FusedRequest {
+    int64_t context_pos = 0;
+    int rows = 0;
+    int gpu_kv_positions = 0;
+    bool operator==(const FusedRequest&) const = default;
+  };
+  std::array<FusedRequest, FLYX_MAX_ROWS> fused_requests{};
+  int fused_request_count = 0;
+};
+
+// Rows and context positions where a layer's stage KernelScope set changes
+// (e.g. decode-vs-prefill kernel switches, KV device boundary, sliding window,
+// QSA sparse cap, CPU attention span). PlanTable::build collects these as
+// initial cell edges so every cell has a constant scope set.
+struct LayerWorkBranchPoints {
+  std::vector<int> row_edges;
+  std::vector<int64_t> ctx_edges;
+  bool operator==(const LayerWorkBranchPoints&) const = default;
 };
 
 // Everything layer_work needs for one layer.

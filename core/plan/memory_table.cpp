@@ -242,6 +242,51 @@ std::optional<MemoryNeeded::CandidateQuote::MemoryToReserve> MemoryNeeded::Candi
   return out;
 }
 
+bool MemoryNeeded::CandidateQuote::fits_vram(uint64_t free_vram,
+                                             std::optional<uint64_t> return_fence_override,
+                                             std::optional<int> override_sessions,
+                                             std::string* refuse_reason) const {
+  auto sat_add = [](uint64_t a, uint64_t b) -> uint64_t {
+    return a > UINT64_MAX - b ? UINT64_MAX : a + b;
+  };
+  const auto need = memory_to_reserve(refuse_reason, override_sessions);
+  if (!need) return false;
+  const uint64_t fence = return_fence_override.has_value()
+                             ? std::max(*return_fence_override, need->return_fence)
+                             : need->return_fence;
+  const bool is_cold_open = pre_open || !prior_candidate_id.has_value();
+  if (is_cold_open) {
+    if (sat_add(need->device_admission, fence) > free_vram) {
+      if (refuse_reason) *refuse_reason = "cold admission plus return fence exceeds free_vram";
+      return false;
+    }
+    return true;
+  }
+  const bool is_stay = (*prior_candidate_id == candidate_id);
+  if (is_stay) {
+    // Loaded stay: resident weights, session, and workspace are already in VRAM
+    // (new_workspace_bytes == 0, session_growth_bytes == 0). Only incremental
+    // upload (0 for a stay) + return fence must fit in current free_vram.
+    const uint64_t inc_peak = sat_add(upload_bytes.value_or(0), fence);
+    if (inc_peak > free_vram) {
+      if (refuse_reason) *refuse_reason = "stay incremental peak plus return fence exceeds free_vram";
+      return false;
+    }
+    return true;
+  }
+  if (!upload_bytes.has_value()) {
+    if (refuse_reason) *refuse_reason = "unknown upload_bytes: post-open transition requires explicit upload_bytes";
+    return false;
+  }
+  const uint64_t inc_peak = sat_add(sat_add(*upload_bytes, need->new_workspace_bytes),
+                                    sat_add(need->session_growth_bytes, fence));
+  if (inc_peak > free_vram) {
+    if (refuse_reason) *refuse_reason = "incremental coexistence peak plus return fence exceeds free_vram";
+    return false;
+  }
+  return true;
+}
+
 namespace {
 
 void sync_ledger_epoch(uint64_t current_epoch, uint64_t* ledger_epoch,

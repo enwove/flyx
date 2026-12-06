@@ -160,7 +160,7 @@ TransferLookupResult resolve_transfer_work_bound(const std::vector<LogicalMeasur
                                                  const std::string& scope, const std::string& cid,
                                                  std::optional<int> pass_pos, const std::string& stage_id,
                                                  const DiagnosticPeakRates* peaks,
-                                                 bool* physical_violation_out) {
+                                                 bool* physical_violation_out, bool build_basis) {
   TransferLookupResult out;
   if (physical_violation_out) *physical_violation_out = false;
   if (!(bytes > 0) || !std::isfinite(bytes)) return out;
@@ -208,7 +208,7 @@ TransferLookupResult resolve_transfer_work_bound(const std::vector<LogicalMeasur
       out.sample_count = exact_count;
       return out;
     }
-    const TwoRuleSeriesBound b = evaluate_two_rule_series_bound(ls, bytes);
+    const TwoRuleSeriesBound b = evaluate_two_rule_series_bound(ls, bytes, build_basis);
     if (b.ok) {
       if (!check_physical(b.bound_ms, b.sample_count)) return out;
       out.found = true;
@@ -268,7 +268,7 @@ WorkBoundResult resolve_stage_work_bound(const std::vector<LogicalMeasurementSer
                                          const std::string& pkey, int layer_index, int cpu_threads, int query_rows,
                                          int query_ctx_lo, int query_ctx_hi,
                                          std::vector<MeasuredTimeDiff>* diffs_out, const std::string& scope,
-                                         const std::string& cid, std::optional<int> pass_pos) {
+                                         const std::string& cid, std::optional<int> pass_pos, bool build_basis) {
   WorkBoundResult exact_res;
   WorkBoundResult bound_res;
   bool any_series = false;
@@ -308,7 +308,7 @@ WorkBoundResult resolve_stage_work_bound(const std::vector<LogicalMeasurementSer
         }
       }
     }
-    const TwoRuleSeriesBound b = evaluate_two_rule_series_bound(ls, w);
+    const TwoRuleSeriesBound b = evaluate_two_rule_series_bound(ls, w, build_basis);
     if (b.ok) {
       WorkBoundResult cand;
       cand.has_series = true;

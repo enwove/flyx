@@ -4,6 +4,8 @@
 // FLYX_MAX_ROWS Class-K tail preservation, and the fresh_passes /
 // first_long_pass long-pass rules. No message cuts: priced lists never carry
 // them, the executor honours them on top.
+#include <algorithm>
+#include <array>
 #include <vector>
 
 #include "core/plan/split_passes.h"
@@ -130,27 +132,46 @@ void long_pass_region() {
   b.fresh_last = 64;
   const plan::PassList t = plan::split_passes(0, 65, 32, b);
   check(t.passes == std::vector<plan::PassShape>{{0, 32}, {32, 32}, {64, 1}}, "before the cut: plain chunking");
+
+  // Finding 2 branch-point reporting: width=32, fresh_last=0 splits 33 as [32,1]
+  // and 34 as [17,17], then grows pass-by-pass until 65 ([31,17,17]).
+  // split_passes_branch_points MUST report 34 and 65!
+  const plan::PassList p34 = plan::split_passes(0, 34, 32, r);
+  check(p34.passes == std::vector<plan::PassShape>{{0, 17}, {17, 17}}, "34 rows: [17, 17]");
+  const plan::SplitPassBranchPoints bp = plan::split_passes_branch_points(100, 100, 32, r);
+  auto has_row = [&](int x) { return std::find(bp.row_edges.begin(), bp.row_edges.end(), x) != bp.row_edges.end(); };
+  check(has_row(33) && has_row(34) && has_row(65) && has_row(97),
+        "split_passes_branch_points reports [32,1]->[17,17] edge 34 and 65/97 transitions");
 }
 
 void wrapper_keys() {
   plan::OffloadPlan p;
   p.rows_per_pass = 32;
-  // Single: c recovers exactly from A.
+  // Single: c recovers directly from WorkKey.
   const plan::PassList l = plan::split_passes(plan::make_single_key(100, 50), p, plain());
   check(l.passes.size() == 4, "100 rows in 32-wide passes: 4");
   if (l.passes.size() == 4) {
     check(l.passes[0] == plan::PassShape{50, 32} && l.passes[3] == plan::PassShape{146, 4},
           "single wrapper keeps the recovered context");
   }
-  // Fused: boundaries depend only on R and the width, and carry exact attention_work A.
-  const plan::WorkKey fused_a = plan::make_work_key(plan::BatchKind::fused_decode, {{1, 0}, {3, 0}});
-  const plan::WorkKey fused_b = plan::make_work_key(plan::BatchKind::fused_decode, {{2, 0}, {2, 0}});
+  // Fused (Finding 4): runs all R rows in ONE launch carrying the exact RequestShape span,
+  // NEVER splits a narrower candidate (width=2 vs R=4 refuses with empty PassList).
+  const std::array<plan::RequestShape, 2> r13 = {plan::RequestShape{0, 1, 0}, plan::RequestShape{0, 3, 1}};
+  const std::array<plan::RequestShape, 2> r22 = {plan::RequestShape{0, 2, 0}, plan::RequestShape{0, 2, 1}};
+  const plan::WorkKey fused_a = plan::make_work_key(r13);
+  const plan::WorkKey fused_b = plan::make_work_key(r22);
   const plan::PassList fa = plan::split_passes(fused_a, p, plain());
   const plan::PassList fb = plan::split_passes(fused_b, p, plain());
-  check(fa.passes.size() == 1 && fa.passes[0].rows == 4 && fa.passes[0].attention_work == 7.0,
-        "1+3 fused unit carries exact attention_work 7");
-  check(fb.passes.size() == 1 && fb.passes[0].rows == 4 && fb.passes[0].attention_work == 6.0,
-        "2+2 fused unit carries exact attention_work 6");
+  check(fa.passes.size() == 1 && fa.passes[0].rows == 4 && fa.passes[0].requests.size() == 2 &&
+            fa.passes[0].requests[1].rows == 3,
+        "1+3 fused unit runs in 1 pass carrying exact RequestShape span");
+  check(fb.passes.size() == 1 && fb.passes[0].rows == 4 && fb.passes[0].requests.size() == 2 &&
+            fb.passes[0].requests[1].rows == 2,
+        "2+2 fused unit runs in 1 pass carrying exact RequestShape span");
+  plan::OffloadPlan narrow;
+  narrow.rows_per_pass = 2;
+  check(plan::split_passes(fused_a, narrow, plain()).passes.empty(),
+        "fused_decode refuses narrower candidate width=2 for R=4 (never splits into 2 passes)");
   // Degenerate inputs refuse with an empty list.
   check(plan::split_passes(plan::WorkKey{}, p, plain()).passes.empty(), "empty key: no passes");
   plan::OffloadPlan zero;

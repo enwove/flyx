@@ -1259,11 +1259,25 @@ bool Engine::widen_prefill(const plan::KvTiers& tiers, int keep_sessions, int& r
 }
 
 int Engine::prefill_end(int pos, int tokens, int next_cut, int most) const {
-  plan::PassRules rules;
-  rules.align = prefill_align_;
-  rules.base_chunk = unmerged_chunk_;
-  if (most > 0) rules.max_rows = most;
-  return plan::base_prefill_end(pos, tokens, prefill_chunk_, next_cut, rules);
+  if (plan::use_new_planner()) {
+    plan::PassRules rules;
+    rules.align = prefill_align_;
+    rules.base_chunk = unmerged_chunk_;
+    if (most > 0) rules.max_rows = most;
+    return plan::base_prefill_end(pos, tokens, prefill_chunk_, next_cut, rules);
+  }
+  const int start = pos / prefill_align_ * prefill_align_;
+  const int limit = start + std::min(most > 0 ? std::min(most, prefill_chunk_) : prefill_chunk_, tokens - start);
+  if (!unmerged_chunk_) return limit;
+  int end = start + std::min(unmerged_chunk_, tokens - start);
+  // Class K covers passes longer than a round. Preserve each original short tail, including
+  // one created by a checkpoint or a reused prefix. Only the last joined pass can contain a cut.
+  while (end - pos > FLYX_MAX_ROWS && end < limit && end < next_cut) {
+    const int next = end + std::min(unmerged_chunk_, tokens - end);
+    if (next > limit || std::min(next, next_cut) - end <= FLYX_MAX_ROWS) break;
+    end = next;
+  }
+  return end;
 }
 
 bool Engine::give_back() {

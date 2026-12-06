@@ -1,5 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Plan table (2D offload): K-survivor cell closure + bisection. See plan_table.h.
+// Plan table (2D offload): K-survivor cell closure + bisection (single) and
+// tableless zero-alloc exact pricing (fused_decode). See plan_table.h.
 #include "core/plan/plan_table.h"
 
 #include <algorithm>
@@ -28,8 +29,8 @@ const char* no_plan_reason_name(NoPlanReason reason) noexcept {
       return "rows_out_of_range";
     case NoPlanReason::context_out_of_range:
       return "context_out_of_range";
-    case NoPlanReason::attention_work_out_of_range:
-      return "attention_work_out_of_range";
+    case NoPlanReason::launch_too_wide:
+      return "launch_too_wide";
   }
   return "unknown";
 }
@@ -47,10 +48,22 @@ PlanTable::PlanTable(const PlanTable& o)
       budget_ms(o.budget_ms),
       max_cell_survivors(o.max_cell_survivors),
       leaf_count(o.leaf_count),
+      scratch_max_passes(o.scratch_max_passes),
+      scratch_n_layers(o.scratch_n_layers),
+      scratch_max_experts(o.scratch_max_experts),
+      scratch_max_stages_per_layer(o.scratch_max_stages_per_layer),
+      scratch_max_slots(o.scratch_max_slots),
       row_edges(o.row_edges),
       ctx_edges(o.ctx_edges),
       series(o.series),
       value_bases(o.value_bases),
+      candidates(o.candidates),
+      has_quoted_candidates(o.has_quoted_candidates),
+      plan_layer_inputs(o.plan_layer_inputs),
+      plan_placement_ids(o.plan_placement_ids),
+      plan_moves(o.plan_moves),
+      fused_stay_by_rows(o.fused_stay_by_rows),
+      fused_move_by_rows(o.fused_move_by_rows),
       nodes(o.nodes),
       lookup_pricer(o.lookup_pricer),
       lookup_moves(o.lookup_moves),
@@ -73,10 +86,22 @@ PlanTable& PlanTable::operator=(const PlanTable& o) {
   budget_ms = o.budget_ms;
   max_cell_survivors = o.max_cell_survivors;
   leaf_count = o.leaf_count;
+  scratch_max_passes = o.scratch_max_passes;
+  scratch_n_layers = o.scratch_n_layers;
+  scratch_max_experts = o.scratch_max_experts;
+  scratch_max_stages_per_layer = o.scratch_max_stages_per_layer;
+  scratch_max_slots = o.scratch_max_slots;
   row_edges = o.row_edges;
   ctx_edges = o.ctx_edges;
   series = o.series;
   value_bases = o.value_bases;
+  candidates = o.candidates;
+  has_quoted_candidates = o.has_quoted_candidates;
+  plan_layer_inputs = o.plan_layer_inputs;
+  plan_placement_ids = o.plan_placement_ids;
+  plan_moves = o.plan_moves;
+  fused_stay_by_rows = o.fused_stay_by_rows;
+  fused_move_by_rows = o.fused_move_by_rows;
   nodes = o.nodes;
   lookup_pricer = o.lookup_pricer;
   lookup_moves = o.lookup_moves;
@@ -99,10 +124,22 @@ PlanTable::PlanTable(PlanTable&& o) noexcept
       budget_ms(o.budget_ms),
       max_cell_survivors(o.max_cell_survivors),
       leaf_count(o.leaf_count),
+      scratch_max_passes(o.scratch_max_passes),
+      scratch_n_layers(o.scratch_n_layers),
+      scratch_max_experts(o.scratch_max_experts),
+      scratch_max_stages_per_layer(o.scratch_max_stages_per_layer),
+      scratch_max_slots(o.scratch_max_slots),
       row_edges(std::move(o.row_edges)),
       ctx_edges(std::move(o.ctx_edges)),
       series(std::move(o.series)),
       value_bases(std::move(o.value_bases)),
+      candidates(std::move(o.candidates)),
+      has_quoted_candidates(o.has_quoted_candidates),
+      plan_layer_inputs(std::move(o.plan_layer_inputs)),
+      plan_placement_ids(std::move(o.plan_placement_ids)),
+      plan_moves(std::move(o.plan_moves)),
+      fused_stay_by_rows(std::move(o.fused_stay_by_rows)),
+      fused_move_by_rows(std::move(o.fused_move_by_rows)),
       nodes(std::move(o.nodes)),
       lookup_pricer(std::move(o.lookup_pricer)),
       lookup_moves(std::move(o.lookup_moves)),
@@ -125,10 +162,22 @@ PlanTable& PlanTable::operator=(PlanTable&& o) noexcept {
   budget_ms = o.budget_ms;
   max_cell_survivors = o.max_cell_survivors;
   leaf_count = o.leaf_count;
+  scratch_max_passes = o.scratch_max_passes;
+  scratch_n_layers = o.scratch_n_layers;
+  scratch_max_experts = o.scratch_max_experts;
+  scratch_max_stages_per_layer = o.scratch_max_stages_per_layer;
+  scratch_max_slots = o.scratch_max_slots;
   row_edges = std::move(o.row_edges);
   ctx_edges = std::move(o.ctx_edges);
   series = std::move(o.series);
   value_bases = std::move(o.value_bases);
+  candidates = std::move(o.candidates);
+  has_quoted_candidates = o.has_quoted_candidates;
+  plan_layer_inputs = std::move(o.plan_layer_inputs);
+  plan_placement_ids = std::move(o.plan_placement_ids);
+  plan_moves = std::move(o.plan_moves);
+  fused_stay_by_rows = std::move(o.fused_stay_by_rows);
+  fused_move_by_rows = std::move(o.fused_move_by_rows);
   nodes = std::move(o.nodes);
   lookup_pricer = std::move(o.lookup_pricer);
   lookup_moves = std::move(o.lookup_moves);
@@ -151,20 +200,6 @@ struct CornerEval {
   std::vector<bool> provenance_ok;
 };
 
-WorkKey corner_key(BatchKind kind, int rows, int64_t second_axis) {
-  WorkKey k;
-  k.kind = kind;
-  k.rows = rows;
-  if (kind == BatchKind::single) {
-    k.context_length = second_axis;
-    k.attention_work = double(rows) * double(second_axis) + double(rows) * double(rows + 1) / 2.0;
-  } else {
-    k.context_length = 0;
-    k.attention_work = double(second_axis);
-  }
-  return k;
-}
-
 int r0_experts_from_baked(const BakedState& baked) {
   for (size_t l = 0; l < baked.residency.size(); ++l) {
     const int st_exp = l < baked.layer_static.size() ? baked.layer_static[l].experts : 0;
@@ -173,7 +208,180 @@ int r0_experts_from_baked(const BakedState& baked) {
   return 0;
 }
 
+int eff_plan_width(const OffloadPlan& plan, const PassRules& rules) {
+  int w = plan.rows_per_pass;
+  if (rules.max_rows > 0) w = std::min(w, rules.max_rows);
+  return w;
+}
+
+// Pass-wise monotonicity proof for `split_passes` across [rlo..rhi] x [clo..chi]
+// (Section 5): when r or c grows inside the cell, every pass keeps or grows its
+// rows and context, and passes are only appended (never removed or shrunk).
+bool is_passwise_monotone_cell(int rlo, int rhi, int64_t clo, int64_t chi, const OffloadPlan& plan,
+                               const PassRules& rules, const PassList& pass_lo, const PassList& pass_hi) {
+  if (rlo == rhi && clo == chi) return true;
+  const int w = eff_plan_width(plan, rules);
+  if (w <= 0) return false;
+
+  // Alignment > 1: increasing context_pos inside an align block shrinks pass 0's
+  // width (end - pos), which breaks pass-wise monotonicity across context_pos.
+  if (rules.align > 1 && clo < chi) return false;
+
+  // Long-pass region (fresh_last >= 0): check activation boundary and every
+  // non-pass-wise-monotone jump (e.g. w=32: 33=[32,1] -> 34=[17,17], 64=[32,32] -> 65=[31,17,17]).
+  if (rules.fresh_last >= 0) {
+    const int64_t thresh = int64_t(rules.fresh_last) + FLYX_MAX_ROWS;
+    const bool lo_active = (clo + int64_t(rlo) > thresh) && (clo >= int64_t(rules.fresh_cut));
+    const bool hi_active = (chi + int64_t(rhi) > thresh) && (chi >= int64_t(rules.fresh_cut));
+    if (lo_active != hi_active) return false;
+    if (clo < int64_t(rules.fresh_cut) && chi >= int64_t(rules.fresh_cut)) return false;
+    if (hi_active && rlo < rhi && w >= FLYX_MAX_ROWS + 1) {
+      for (int64_t k = 2; k <= 4096; ++k) {
+        const int64_t enter_k = (k - 1) * int64_t(w) + 1;
+        const int64_t jump = std::max(enter_k, k * int64_t(FLYX_MAX_ROWS + 1));
+        if (enter_k > int64_t(rhi)) break;
+        if (jump > int64_t(rlo) && jump <= int64_t(rhi)) return false;
+      }
+    }
+  }
+
+  // Class-K base_chunk short-tail preservation: check if any merge jump occurs
+  // inside (rlo, rhi] (where two passes collapse into one).
+  if (rules.base_chunk > 0 && w > rules.base_chunk && rlo < rhi) {
+    const int base = rules.base_chunk;
+    for (int base_sum = base; base_sum < w; base_sum += base) {
+      const int k_min = std::max(0, (rlo - base_sum - FLYX_MAX_ROWS - 1) / w);
+      const int k_max = (rhi - base_sum - FLYX_MAX_ROWS) / w + 1;
+      for (int k = k_min; k <= k_max; ++k) {
+        const int edge = k * w + base_sum + FLYX_MAX_ROWS + 1;
+        if (edge > rlo && edge <= rhi) return false;
+      }
+    }
+  }
+
+  // Direct pass-wise monotonicity check between corners: every pass in plo
+  // keeps or grows both rows and context_pos in phi, and passes are only appended.
+  auto check_mono = [](const PassList& plo, const PassList& phi) -> bool {
+    if (plo.passes.empty() || phi.passes.size() < plo.passes.size()) return false;
+    for (size_t i = 0; i < plo.passes.size(); ++i) {
+      if (phi.passes[i].rows < plo.passes[i].rows) return false;
+      if (phi.passes[i].context_pos < plo.passes[i].context_pos) return false;
+    }
+    return true;
+  };
+  if (rlo < rhi) {
+    if (!check_mono(split_passes(int(clo), rlo, plan.rows_per_pass, rules),
+                    split_passes(int(clo), rhi, plan.rows_per_pass, rules))) {
+      return false;
+    }
+    if (chi != clo && !check_mono(split_passes(int(chi), rlo, plan.rows_per_pass, rules),
+                                  split_passes(int(chi), rhi, plan.rows_per_pass, rules))) {
+      return false;
+    }
+  }
+  if (!check_mono(pass_lo, pass_hi)) return false;
+  return true;
+}
+
+// Proves that every stage of every pass for EVERY (c, r) in [rlo..rhi] x [clo..chi]
+// has a constant KernelScope set and continuous measurement coverage in TimeSource.
+// Returns false when any scope change or interior coverage gap exists, forcing bisection.
+bool has_cell_coverage_proof(int rlo, int rhi, int64_t clo, int64_t chi, const OffloadPlan& plan,
+                             const QuotedCandidate* quote, const PassList& pass_lo, const PassList& pass_hi,
+                             const PassPricer& pricer, size_t* max_stages_seen) {
+  if (rlo == rhi && clo == chi) return true;
+  if (pass_lo.passes.empty() || pass_hi.passes.empty()) return false;
+
+  std::vector<std::vector<interfaces::LayerWork>> work_lo, work_hi;
+  if (!pricer.build_passes_work(plan, pass_lo.passes, quote, work_lo)) return false;
+  if (!pricer.build_passes_work(plan, pass_hi.passes, quote, work_hi)) return false;
+  if (work_lo.empty() || work_hi.empty()) return false;
+
+  // Verify corner stage unique KernelScope / TransferScope sets match per layer
+  // on every shared pass (multiplicity of identical transfer stages, e.g. more
+  // cold experts read via the same PCIe scope, does not change the scope set!).
+  if (work_lo[0].size() != work_hi[0].size()) return false;
+  const size_t n_layers = work_hi[0].size();
+  const size_t shared_passes = std::min(work_lo.size(), work_hi.size());
+  auto same_stage_scope = [](const interfaces::WorkStage& a, const interfaces::WorkStage& b) -> bool {
+    return a.device == b.device && a.kernel == b.kernel && a.precision == b.precision &&
+           a.pinned_host == b.pinned_host && a.dims == b.dims;
+  };
+  auto scope_subset = [&](const std::vector<interfaces::WorkStage>& sub,
+                          const std::vector<interfaces::WorkStage>& sup) -> bool {
+    for (const auto& a : sub) {
+      bool found = false;
+      for (const auto& b : sup) {
+        if (same_stage_scope(a, b)) {
+          found = true;
+          break;
+        }
+      }
+      if (!found) return false;
+    }
+    return true;
+  };
+  for (size_t pi = 0; pi < shared_passes; ++pi) {
+    for (size_t l = 0; l < n_layers; ++l) {
+      if (max_stages_seen) {
+        *max_stages_seen =
+            std::max(*max_stages_seen, std::max(work_lo[pi][l].stages.size(), work_hi[pi][l].stages.size()));
+      }
+      if (!scope_subset(work_lo[pi][l].stages, work_hi[pi][l].stages) ||
+          !scope_subset(work_hi[pi][l].stages, work_lo[pi][l].stages)) {
+        return false;
+      }
+    }
+  }
+
+  const TimeSource& ts = pricer.time_source();
+  const int cpu_threads = pricer.baked().cpu_threads;
+  using Device = interfaces::WorkStage::Device;
+
+  // For every pass realized at hi, prove continuous series coverage across that
+  // pass's full realized (context, rows) span over the entire cell [rlo..rhi] x [clo..chi].
+  const size_t n_passes = work_hi.size();
+  for (size_t pi = 0; pi < n_passes; ++pi) {
+    const PassShape& ps_hi = pass_hi.passes[pi];
+    int pass_c_lo = ps_hi.context_pos;
+    int pass_c_hi = ps_hi.context_pos;
+    int pass_r_lo = 1;
+    int pass_r_hi = ps_hi.rows;
+    if (pi < pass_lo.passes.size()) {
+      pass_c_lo = std::min(pass_lo.passes[pi].context_pos, ps_hi.context_pos);
+      pass_c_hi = std::max(pass_lo.passes[pi].context_pos, ps_hi.context_pos);
+      pass_r_lo = std::min(pass_lo.passes[pi].rows, ps_hi.rows);
+      pass_r_hi = std::max(pass_lo.passes[pi].rows, ps_hi.rows);
+    } else {
+      const int64_t offset = int64_t(ps_hi.context_pos) - chi;
+      pass_c_lo = int(std::max<int64_t>(0, clo + offset));
+      pass_c_hi = int(std::max<int64_t>(0, chi + offset));
+      pass_r_lo = 1;
+      pass_r_hi = ps_hi.rows;
+    }
+
+    for (size_t l = 0; l < work_hi[pi].size(); ++l) {
+      if (max_stages_seen) *max_stages_seen = std::max(*max_stages_seen, work_hi[pi][l].stages.size());
+      for (const auto& st : work_hi[pi][l].stages) {
+        const double w = stage_work(st);
+        if (st.device == Device::gpu || st.device == Device::cpu) {
+          if (!(w > 0)) continue;
+          const KernelScope ks{st.kernel, st.dims, st.device, st.precision, cpu_threads};
+          if (!ts.has_continuous_stage_coverage(ks, pass_c_lo, pass_c_hi, pass_r_lo, pass_r_hi)) {
+            return false;
+          }
+        } else if (st.bytes > 0) {
+          const HostMemoryClass mc = st.pinned_host ? HostMemoryClass::pinned : HostMemoryClass::pageable;
+          if (!ts.has_transfer_coverage(st.device, mc)) return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
 std::optional<PlanTable> build_with_source(const PlanDomain& domain, const std::vector<OffloadPlan>& plans,
+                                           const std::vector<QuotedCandidate>* quoted_in,
                                            const char* candidate_source_name, const PassPricer& pricer,
                                            const MoveCost& moves,
                                            int (*chooser)(std::span<const PricedCandidate>), std::string* missing,
@@ -193,7 +401,8 @@ std::optional<PlanTable> build_with_source(const PlanDomain& domain, const std::
   if (plans.empty()) return refuse("plan table needs at least one candidate plan");
   if (!chooser) return refuse("plan table needs a chooser");
 
-  const int r_dom_max = domain.kind == BatchKind::fused_decode ? std::min(domain.rows_max, FLYX_MAX_ROWS) : domain.rows_max;
+  const int r_dom_max =
+      domain.kind == BatchKind::fused_decode ? std::min(domain.rows_max, FLYX_MAX_ROWS) : domain.rows_max;
   if (r_dom_max < 1) return refuse("plan domain has empty row range");
 
   PlanTable table;
@@ -215,6 +424,18 @@ std::optional<PlanTable> build_with_source(const PlanDomain& domain, const std::
   table.seams.choose = (chooser == choose) ? choose_implementation_name() : (chooser_name ? chooser_name : "custom");
   table.seams.table = PlanTable::implementation_name();
 
+  if (quoted_in != nullptr) {
+    table.candidates = *quoted_in;
+    table.has_quoted_candidates = true;
+  } else {
+    table.candidates.resize(plans.size());
+    for (size_t i = 0; i < plans.size(); ++i) {
+      table.candidates[i].plan = plans[i];
+      table.candidates[i].fits = true;
+    }
+    table.has_quoted_candidates = false;
+  }
+
   table.lookup_pricer.emplace(pricer);
   table.lookup_pricer->rebind_baked(table.baked);
   table.lookup_moves.emplace(moves);
@@ -226,15 +447,167 @@ std::optional<PlanTable> build_with_source(const PlanDomain& domain, const std::
   const MoveCost& bound_moves = *table.lookup_moves;
   const PassRules rules = baked.split_rules;
 
-  // Precompute layer placement inputs per candidate for corner deduplication.
+  auto quote_of = [&](size_t idx) -> const QuotedCandidate* {
+    return table.has_quoted_candidates ? &table.candidates[idx] : nullptr;
+  };
+
+  // Precompute static per-candidate metadata ONCE: layer placement inputs
+  // (with per-candidate L2 overlay applied), placement IDs, and static moves.
   const int n_layers = int(std::max(baked.residency.size(), baked.layer_static.size()));
-  std::vector<std::vector<interfaces::LayerPlacementInput>> plan_layer_inputs(plans.size());
+  table.scratch_n_layers = size_t(std::max(1, n_layers));
+  table.scratch_max_slots = size_t(std::max(1, bound_pricer.buffer_count().value_or(1)));
+  size_t max_experts = 0;
+  for (const auto& st : baked.layer_static) max_experts = std::max(max_experts, size_t(std::max(0, st.experts)));
+  table.scratch_max_experts = max_experts;
+
+  table.plan_layer_inputs.resize(plans.size());
+  table.plan_placement_ids.resize(plans.size());
+  table.plan_moves.resize(plans.size());
   for (size_t i = 0; i < plans.size(); ++i) {
-    plan_layer_inputs[i].reserve(size_t(n_layers));
+    const QuotedCandidate* qptr = quote_of(i);
+    table.plan_layer_inputs[i].reserve(size_t(n_layers));
     for (int l = 0; l < n_layers; ++l) {
-      plan_layer_inputs[i].push_back(layer_inputs_for(plans[i], baked, l));
+      table.plan_layer_inputs[i].push_back(bound_pricer.resolved_layer_input(plans[i], l, qptr));
+    }
+    table.plan_placement_ids[i] = make_placement_id(plans[i]);
+    const PricedTime m_out = bound_moves.ms(baked, plans[i], qptr);
+    const PricedTime m_back = bound_moves.ms(plans[i], baked, qptr);
+    PrecomputedMove pm;
+    pm.ok = m_out.ok && m_back.ok;
+    pm.proven = m_out.proven && m_back.proven;
+    pm.move_out_ms = m_out.ok ? m_out.ms : 0.0;
+    pm.move_back_ms = m_back.ok ? m_back.ms : 0.0;
+    table.plan_moves[i] = pm;
+  }
+
+  // Fused decode has NO 2D table and NO (R, A) key (Sections 1 & 5):
+  // precompute zero-alloc per-launch-width candidate lists (stay cold paths at
+  // most 3, plus move candidates whose round-trip move cost is checked by
+  // physical bound at lookup), validate fused measurements, and return.
+  if (domain.kind == BatchKind::fused_decode) {
+    const int r0_exp = r0_experts_from_baked(baked);
+    table.scratch_max_passes = 1;
+    std::vector<std::string> missing_scopes;
+    auto add_missing = [&](const std::string& m) {
+      if (!m.empty() && std::find(missing_scopes.begin(), missing_scopes.end(), m) == missing_scopes.end()) {
+        missing_scopes.push_back(m);
+      }
+    };
+
+    size_t max_stages_seen = 8;
+    bool any_priceable = false;
+    PassPricerScratch probe_scratch;
+    probe_scratch.reserve(1, table.scratch_n_layers, table.scratch_max_experts, 16, table.scratch_max_slots);
+    std::vector<PassShape> probe_passes;
+    probe_passes.reserve(1);
+
+    for (int r = 1; r <= r_dom_max; ++r) {
+      auto& stays = table.fused_stay_by_rows[size_t(r)];
+      auto& mv_list = table.fused_move_by_rows[size_t(r)];
+      for (size_t i = 0; i < plans.size(); ++i) {
+        const int w = eff_plan_width(plans[i], rules);
+        if (w < r) continue;  // narrower plans are never fused candidates
+        OffloadPlan fp = plans[i];
+        fp.rows_per_pass = r;  // width equal to the launch's rows (one pass, never split)
+        if (baked.shared_row_buffers > 0) fp.own_row_buffers = (r > baked.shared_row_buffers);
+        const bool is_stay = (fp.experts_per_layer == r0_exp);
+        auto& bucket = is_stay ? stays : mv_list;
+        // Deduplicate by (experts, cold_path, order, own_row_buffers, layer_inputs)
+        // keeping the first in candidate order (at most 3 stay cold paths).
+        bool dup = false;
+        for (const auto& existing : bucket) {
+          if (existing.plan == fp &&
+              table.plan_layer_inputs[size_t(existing.source_candidate_index)] == table.plan_layer_inputs[i]) {
+            dup = true;
+            break;
+          }
+        }
+        if (dup) continue;
+        const QuotedCandidate* qptr = quote_of(i);
+        const PricedTime m_out = bound_moves.ms(baked, fp, qptr);
+        const PricedTime m_back = bound_moves.ms(fp, baked, qptr);
+        PrecomputedMove pm;
+        pm.ok = m_out.ok && m_back.ok;
+        pm.proven = m_out.proven && m_back.proven;
+        pm.move_out_ms = m_out.ok ? m_out.ms : 0.0;
+        pm.move_back_ms = m_back.ok ? m_back.ms : 0.0;
+        if (!m_out.ok) add_missing(m_out.missing);
+        if (!m_back.ok) add_missing(m_back.missing);
+        bucket.push_back(FusedCandidateEntry{fp, int(i), make_placement_id(fp), pm});
+      }
+      table.max_cell_survivors = std::max(table.max_cell_survivors, stays.size() + mv_list.size());
+
+      // Validate that fused_decode measurements exist for this launch width.
+      const RequestShape probe_req{0, r, 0};
+      const WorkKey probe_key = make_work_key(BatchKind::fused_decode, std::span<const RequestShape>(&probe_req, 1));
+      auto probe_bucket = [&](const std::vector<FusedCandidateEntry>& bucket) {
+        for (const auto& entry : bucket) {
+          const size_t cidx = size_t(entry.source_candidate_index);
+          const UnitPriceBreakdown bd =
+              price_detailed(baked, entry.plan, probe_key, bound_pricer, bound_moves, rules, false, quote_of(cidx),
+                             &probe_scratch, &probe_passes, &entry.move, table.plan_layer_inputs[cidx],
+                             &entry.placement_id);
+          if (bd.total.ok && bd.total.proven) {
+            any_priceable = true;
+            if (r == 1 && (table.shortest_unit_ms <= 0 || bd.total.ms < table.shortest_unit_ms)) {
+              table.shortest_unit_ms = bd.total.ms;
+            }
+            for (const auto& lw : probe_scratch.per_pass_work[0]) {
+              max_stages_seen = std::max(max_stages_seen, lw.stages.size());
+            }
+          } else if (!bd.total.ok) {
+            add_missing(bd.total.missing);
+          } else {
+            add_missing("unproven price (single-sample or estimate)");
+          }
+        }
+      };
+      probe_bucket(stays);
+      probe_bucket(mv_list);
+    }
+
+    if (!any_priceable) {
+      std::string why = "no priceable fused_decode candidate";
+      if (!missing_scopes.empty()) {
+        why += ": " + missing_scopes.front();
+        for (size_t i = 1; i < missing_scopes.size(); ++i) why += "; " + missing_scopes[i];
+      }
+      return refuse(why);
+    }
+    if (table.shortest_unit_ms > 0) table.budget_ms = 0.01 * table.shortest_unit_ms;
+    table.k_survivors =
+        (domain.t_price_ms > 0 && table.budget_ms > 0)
+            ? std::max(1, int(std::floor(table.budget_ms / domain.t_price_ms)))
+            : 1;
+    table.scratch_max_stages_per_layer = std::max<size_t>(max_stages_seen, 16);
+    if (domain.collect_trace) {
+      for (const auto& entry : bound_pricer.series_traces()) {
+        SeriesTrace st;
+        st.scope = entry.scope;
+        st.axis = entry.axis;
+        for (const auto& p : entry.points) {
+          st.points.push_back(SeriesTrace::Point{p.work, p.min_ms, p.max_ms, p.sample_count});
+        }
+        table.series.push_back(std::move(st));
+      }
+    }
+    // Explicitly NO table nodes and NO cells on fused_decode.
+    table.nodes.clear();
+    table.leaf_count = 0;
+    table.valid = true;
+    return table;
+  }
+
+  // Single-request 2D table build: track scratch sizing hints across all candidates.
+  size_t max_passes_hint = 1;
+  for (const auto& p : plans) {
+    const int w = eff_plan_width(p, rules);
+    if (w > 0) {
+      max_passes_hint = std::max(max_passes_hint, size_t((r_dom_max + w - 1) / w + 2));
     }
   }
+  table.scratch_max_passes = max_passes_hint;
+  size_t max_stages_seen = 8;
 
   // Shortest unit's priced time (a 1-row round at context 0 under R0) sets
   // the 1% lookup budget -> K = max(1, floor(budget / t_price)).
@@ -243,15 +616,14 @@ std::optional<PlanTable> build_with_source(const PlanDomain& domain, const std::
     r0_plan.experts_per_layer = r0_experts_from_baked(baked);
     r0_plan.rows_per_pass = 1;
     r0_plan.cold_path = plans.front().cold_path;
-    const WorkKey shortest_key =
-        domain.kind == BatchKind::single ? corner_key(BatchKind::single, 1, 0) : corner_key(BatchKind::fused_decode, 1, 1);
+    const WorkKey shortest_key = make_single_key(1, 0);
     const UnitPriceBreakdown r0_bd =
         price_detailed(baked, r0_plan, shortest_key, bound_pricer, bound_moves, rules, false);
     double shortest_ms = (r0_bd.total.ok && r0_bd.total.proven) ? r0_bd.total.ms : -1.0;
     if (!(shortest_ms > 0)) {
-      for (const auto& p : plans) {
+      for (size_t i = 0; i < plans.size(); ++i) {
         const UnitPriceBreakdown b =
-            price_detailed(baked, p, shortest_key, bound_pricer, bound_moves, rules, false);
+            price_detailed(baked, plans[i], shortest_key, bound_pricer, bound_moves, rules, false, quote_of(i));
         if (b.total.ok && b.total.proven && b.total.ms > 0) {
           if (shortest_ms <= 0 || b.total.ms < shortest_ms) shortest_ms = b.total.ms;
         }
@@ -268,98 +640,119 @@ std::optional<PlanTable> build_with_source(const PlanDomain& domain, const std::
     }
   }
 
-  // Initial cell edges (Section 5): measured breakpoints + split_passes rule edges.
+  // Initial cell edges (Section 5: edges come from the code that branches +
+  // measured breakpoints):
+  // 1. split_passes_branch_points (every pass-shape non-monotone / rule edge)
+  // 2. model layer_work branch points (rows & contexts where KernelScope
+  //    changes, PLUS shifted tail-pass rows and shifted later-pass contexts!)
+  // 3. TimeSource measured breakpoints & coverage interval endpoints (direct & shifted)
+  // 4. ExpertTouchSource measured row widths (direct & shifted)
   std::vector<int> row_edges = {1, r_dom_max + 1};
-  std::vector<int64_t> ctx_edges;
+  std::vector<int64_t> ctx_edges = {0, int64_t(domain.ctx_max)};
+
+  auto add_row_and_shifted = [&](int r_edge) {
+    if (r_edge >= 1 && r_edge <= r_dom_max + 1) row_edges.push_back(r_edge);
+    for (const auto& p : plans) {
+      const int w = eff_plan_width(p, rules);
+      if (w <= 0 || r_edge >= w) continue;
+      const int max_k = std::min(64, r_dom_max / w);
+      for (int k = 1; k <= max_k; ++k) {
+        const int shifted = k * w + r_edge;
+        if (shifted >= 1 && shifted <= r_dom_max + 1) row_edges.push_back(shifted);
+      }
+    }
+  };
+  auto add_ctx_and_shifted = [&](int64_t c_edge) {
+    if (c_edge >= 0 && c_edge <= int64_t(domain.ctx_max)) ctx_edges.push_back(c_edge);
+    for (const auto& p : plans) {
+      const int w = eff_plan_width(p, rules);
+      if (w <= 0) continue;
+      const int max_pass_idx = std::min(64, (r_dom_max + w - 1) / w);
+      for (int i = 1; i <= max_pass_idx; ++i) {
+        const int64_t shifted = c_edge - int64_t(i) * int64_t(w);
+        if (shifted >= 0 && shifted <= int64_t(domain.ctx_max)) ctx_edges.push_back(shifted);
+      }
+    }
+  };
+
+  // (1) split_passes branch points for every candidate width.
+  for (const auto& p : plans) {
+    const SplitPassBranchPoints sp_bp =
+        split_passes_branch_points(r_dom_max, int64_t(domain.ctx_max), p.rows_per_pass, rules);
+    for (int r : sp_bp.row_edges) row_edges.push_back(r);
+    for (int64_t c : sp_bp.ctx_edges) ctx_edges.push_back(c);
+  }
+  if (rules.max_snap_lag > 0 && rules.max_snap_lag <= domain.ctx_max) {
+    ctx_edges.push_back(int64_t(rules.max_snap_lag));
+    ctx_edges.push_back(int64_t(rules.max_snap_lag) + 1);
+  }
+
+  // (2) Model layer_work KernelScope branch points (direct + shifted later passes).
+  {
+    std::vector<int> lw_rows;
+    std::vector<int64_t> lw_ctxs;
+    for (size_t i = 0; i < plans.size(); ++i) {
+      bound_pricer.collect_branch_points(plans[i], quote_of(i), r_dom_max, int64_t(domain.ctx_max), lw_rows, lw_ctxs);
+    }
+    std::sort(lw_rows.begin(), lw_rows.end());
+    lw_rows.erase(std::unique(lw_rows.begin(), lw_rows.end()), lw_rows.end());
+    std::sort(lw_ctxs.begin(), lw_ctxs.end());
+    lw_ctxs.erase(std::unique(lw_ctxs.begin(), lw_ctxs.end()), lw_ctxs.end());
+    for (int r : lw_rows) add_row_and_shifted(r);
+    for (int64_t c : lw_ctxs) add_ctx_and_shifted(c);
+  }
+
+  // Per-layer KV device boundary & sliding window edges (direct + shifted).
+  for (const auto& res : baked.residency) {
+    if (res.kv_device_positions > 0 && res.kv_device_positions < domain.ctx_max) {
+      add_ctx_and_shifted(int64_t(res.kv_device_positions));
+      add_ctx_and_shifted(int64_t(res.kv_device_positions) + 1);
+    }
+  }
+  for (const auto& st : baked.layer_static) {
+    if (st.sliding_window > 0 && st.sliding_window < domain.ctx_max) {
+      add_ctx_and_shifted(int64_t(st.sliding_window));
+      add_ctx_and_shifted(int64_t(st.sliding_window) + 1);
+    }
+  }
+
+  // (3) TimeSource measured breakpoints & coverage interval endpoints (direct & shifted).
+  const auto cov_ctxs = bound_pricer.time_source().coverage_ctx_intervals();
+  const auto cov_rows = bound_pricer.time_source().coverage_row_intervals();
+  for (const auto& [lo_c, hi_c] : cov_ctxs) {
+    add_ctx_and_shifted(int64_t(lo_c));
+    add_ctx_and_shifted(int64_t(hi_c) + 1);
+  }
+  for (const auto& [lo_r, hi_r] : cov_rows) {
+    add_row_and_shifted(lo_r);
+    add_row_and_shifted(hi_r + 1);
+  }
+
   const std::vector<SeriesBreakpoint> bps = bound_pricer.breakpoints();
-  if (domain.kind == BatchKind::fused_decode) {
-    // One row edge per integer 1..min(rows_max, FLYX_MAX_ROWS) keeps R constant inside every cell.
-    for (int r = 1; r <= r_dom_max + 1; ++r) row_edges.push_back(r);
-    const int64_t a_max = int64_t(r_dom_max) * int64_t(domain.ctx_max);
-    ctx_edges.push_back(1);
-    ctx_edges.push_back(a_max + 1);
-    for (int r = 1; r <= r_dom_max; ++r) {
-      ctx_edges.push_back(int64_t(r));
-      ctx_edges.push_back(int64_t(r) * int64_t(domain.ctx_max) + 1);
-    }
-    for (const auto& bp : bps) {
-      if (bp.is_rows) {
-        if (bp.fixed_context_pos >= 0 && bp.fixed_context_pos <= domain.ctx_max) {
-          for (int r = 1; r <= r_dom_max; ++r) {
-            const int64_t a = int64_t(r) * int64_t(bp.fixed_context_pos) + int64_t(r) * (r + 1) / 2;
-            ctx_edges.push_back(a);
-            ctx_edges.push_back(a + 1);
-          }
-        }
-      } else {
-        for (int cl : bp.context_lengths) {
-          if (cl >= 0 && cl <= domain.ctx_max) {
-            for (int r = 1; r <= r_dom_max; ++r) {
-              const int64_t a = int64_t(r) * int64_t(cl) + int64_t(r) * (r + 1) / 2;
-              ctx_edges.push_back(a);
-              ctx_edges.push_back(a + 1);
-            }
-          }
+  for (const auto& bp : bps) {
+    if (bp.is_rows) {
+      for (int r : bp.rows) {
+        if (r >= 1 && r <= r_dom_max) row_edges.push_back(r);
+      }
+    } else {
+      if (bp.fixed_rows >= 1 && bp.fixed_rows <= r_dom_max) {
+        add_row_and_shifted(bp.fixed_rows);
+        add_row_and_shifted(bp.fixed_rows + 1);
+      }
+      for (int cl : bp.context_lengths) {
+        if (cl >= 0 && cl < domain.ctx_max) {
+          add_ctx_and_shifted(int64_t(cl));
+          add_ctx_and_shifted(int64_t(cl) + 1);
         }
       }
     }
-  } else {
-    ctx_edges = {0, int64_t(domain.ctx_max)};
-    for (const auto& bp : bps) {
-      if (bp.is_rows) {
-        if (bp.fixed_context_pos >= 0 && bp.fixed_context_pos < domain.ctx_max) {
-          ctx_edges.push_back(int64_t(bp.fixed_context_pos));
-          ctx_edges.push_back(int64_t(bp.fixed_context_pos) + 1);
-        }
-        for (int r : bp.rows) {
-          if (r >= 1 && r <= r_dom_max) row_edges.push_back(r);
-        }
-      } else {
-        if (bp.fixed_rows >= 1 && bp.fixed_rows <= r_dom_max) {
-          row_edges.push_back(bp.fixed_rows);
-          if (bp.fixed_rows + 1 <= r_dom_max + 1) row_edges.push_back(bp.fixed_rows + 1);
-        }
-        for (int cl : bp.context_lengths) {
-          if (cl >= 0 && cl < domain.ctx_max) {
-            ctx_edges.push_back(int64_t(cl));
-            ctx_edges.push_back(int64_t(cl) + 1);
-          }
-        }
-      }
-    }
-    // split_passes non-tail rule boundaries.
-    if (rules.max_rows > 0 && rules.max_rows <= r_dom_max) {
-      row_edges.push_back(rules.max_rows);
-      row_edges.push_back(rules.max_rows + 1);
-    }
-    if (rules.base_chunk > FLYX_MAX_ROWS) {
-      for (const auto& p : plans) {
-        const int w_eff = rules.max_rows > 0 ? std::min(p.rows_per_pass, rules.max_rows) : p.rows_per_pass;
-        if (w_eff <= rules.base_chunk || w_eff <= 0) continue;
-        // Class-K merges tail into non-tail passes when remainder crosses FLYX_MAX_ROWS.
-        for (int base_sum = rules.base_chunk; base_sum < w_eff && base_sum <= r_dom_max; base_sum += rules.base_chunk) {
-          for (int k = 0; k * w_eff + base_sum + FLYX_MAX_ROWS + 1 <= r_dom_max + 1; ++k) {
-            const int r_edge = k * w_eff + base_sum + FLYX_MAX_ROWS + 1;
-            if (r_edge >= 1 && r_edge <= r_dom_max + 1) row_edges.push_back(r_edge);
-            if (k > 1024) break;
-          }
-        }
-      }
-    }
-    if (rules.align > 1 && domain.ctx_max / rules.align <= 2048) {
-      for (int c = 0; c <= domain.ctx_max; c += rules.align) ctx_edges.push_back(int64_t(c));
-    }
-    if (rules.fresh_cut > 0 && rules.fresh_cut <= domain.ctx_max) {
-      ctx_edges.push_back(int64_t(rules.fresh_cut));
-      ctx_edges.push_back(int64_t(rules.fresh_cut) + 1);
-    }
-    if (rules.fresh_last >= 0) {
-      ctx_edges.push_back(int64_t(rules.fresh_last));
-      ctx_edges.push_back(int64_t(rules.fresh_last) + FLYX_MAX_ROWS + 1);
-    }
-    if (rules.max_snap_lag > 0 && rules.max_snap_lag <= domain.ctx_max) {
-      ctx_edges.push_back(int64_t(rules.max_snap_lag));
-      ctx_edges.push_back(int64_t(rules.max_snap_lag) + 1);
+  }
+
+  // (4) Measured router row widths (direct + shifted tail-pass).
+  for (int rw : bound_pricer.expert_touch_widths()) {
+    if (rw >= 1 && rw <= r_dom_max) {
+      add_row_and_shifted(rw);
+      add_row_and_shifted(rw + 1);
     }
   }
 
@@ -382,12 +775,7 @@ std::optional<PlanTable> build_with_source(const PlanDomain& domain, const std::
     return out;
   };
   row_edges = norm_int(std::move(row_edges), 1, r_dom_max + 1);
-  if (domain.kind == BatchKind::single) {
-    ctx_edges = norm_i64(std::move(ctx_edges), 0, int64_t(domain.ctx_max));
-  } else {
-    const int64_t a_max = int64_t(r_dom_max) * int64_t(domain.ctx_max);
-    ctx_edges = norm_i64(std::move(ctx_edges), 1, a_max + 1);
-  }
+  ctx_edges = norm_i64(std::move(ctx_edges), 0, int64_t(domain.ctx_max));
   if (row_edges.size() < 2 || ctx_edges.size() < 2) return refuse("degenerate domain edges");
   table.row_edges = row_edges;
   table.ctx_edges = ctx_edges;
@@ -412,17 +800,24 @@ std::optional<PlanTable> build_with_source(const PlanDomain& domain, const std::
     }
   };
 
-  auto price_corner = [&](int rows, int64_t second_axis, CornerEval* corner) {
+  PassPricerScratch build_scratch;
+  build_scratch.reserve(table.scratch_max_passes, table.scratch_n_layers, table.scratch_max_experts, 16,
+                        table.scratch_max_slots);
+  std::vector<PassShape> build_pass_buf;
+  build_pass_buf.reserve(table.scratch_max_passes);
+
+  auto price_corner = [&](int rows, int64_t ctx, CornerEval* corner) {
     corner->priced.assign(plans.size(), PricedCandidate{});
     corner->move_out.assign(plans.size(), 0);
     corner->pass_ms.assign(plans.size(), 0);
     corner->move_back.assign(plans.size(), 0);
     corner->missing.assign(plans.size(), {});
     corner->provenance_ok.assign(plans.size(), false);
-    const WorkKey key = corner_key(domain.kind, rows, second_axis);
+    const WorkKey key = make_single_key(rows, ctx);
     for (size_t i = 0; i < plans.size(); ++i) {
-      const UnitPriceBreakdown b =
-          price_detailed(baked, plans[i], key, bound_pricer, bound_moves, rules, domain.collect_trace);
+      const UnitPriceBreakdown b = price_detailed(
+          baked, plans[i], key, bound_pricer, bound_moves, rules, domain.collect_trace, quote_of(i), &build_scratch,
+          &build_pass_buf, nullptr, table.plan_layer_inputs[i], &table.plan_placement_ids[i]);
       if (!b.total.ok) {
         corner->missing[i] = b.total.missing;
         add_missing(b.total.missing);
@@ -446,24 +841,40 @@ std::optional<PlanTable> build_with_source(const PlanDomain& domain, const std::
     }
   };
 
-  std::function<int(int, int, int64_t, int64_t)> refine = [&](int rlo, int rhi, int64_t clo, int64_t chi) -> int {
-    // Completely unreachable cells (outside c + r <= ctx_max or [R, R * ctx_max])
-    // never receive valid keys; prune without failing the build.
-    if (domain.kind == BatchKind::single && int64_t(rlo) + clo > int64_t(domain.ctx_max)) {
-      PlanCell empty_cell;
-      empty_cell.rows_lo = rlo;
-      empty_cell.rows_hi = rhi;
-      empty_cell.ctx_lo = clo;
-      empty_cell.ctx_hi = chi;
-      empty_cell.unreachable = true;
+  auto bisect_node = [&](auto& self, int rlo, int rhi, int64_t clo, int64_t chi, bool force_rows_axis = false) -> int {
+    const bool split_rows = (rhi > rlo) && (force_rows_axis || (int64_t(rhi - rlo) >= (chi - clo)));
+    if (split_rows) {
+      const int mid = rlo + (rhi - rlo) / 2;
+      const int left = self(rlo, mid, clo, chi);
+      if (left < 0) return -1;
+      const int right = self(mid + 1, rhi, clo, chi);
+      if (right < 0) return -1;
       PlanTable::Node node;
-      node.leaf = true;
-      node.cell = std::move(empty_cell);
+      node.leaf = false;
+      node.rows_axis = true;
+      node.split = mid;
+      node.left = left;
+      node.right = right;
       table.nodes.push_back(std::move(node));
       return int(table.nodes.size()) - 1;
     }
-    if (domain.kind == BatchKind::fused_decode &&
-        (chi < int64_t(rlo) || clo > int64_t(rhi) * int64_t(domain.ctx_max))) {
+    const int64_t mid = clo + (chi - clo) / 2;
+    const int left = self(rlo, rhi, clo, mid);
+    if (left < 0) return -1;
+    const int right = self(rlo, rhi, mid + 1, chi);
+    if (right < 0) return -1;
+    PlanTable::Node node;
+    node.leaf = false;
+    node.rows_axis = false;
+    node.split = mid;
+    node.left = left;
+    node.right = right;
+    table.nodes.push_back(std::move(node));
+    return int(table.nodes.size()) - 1;
+  };
+
+  std::function<int(int, int, int64_t, int64_t)> refine = [&](int rlo, int rhi, int64_t clo, int64_t chi) -> int {
+    if (int64_t(rlo) + clo > int64_t(domain.ctx_max)) {
       PlanCell empty_cell;
       empty_cell.rows_lo = rlo;
       empty_cell.rows_hi = rhi;
@@ -477,10 +888,8 @@ std::optional<PlanTable> build_with_source(const PlanDomain& domain, const std::
       return int(table.nodes.size()) - 1;
     }
 
-    const int rhi_eff =
-        domain.kind == BatchKind::single ? int(std::min<int64_t>(rhi, int64_t(domain.ctx_max) - clo)) : rhi;
-    const int64_t chi_eff =
-        domain.kind == BatchKind::single ? std::min<int64_t>(chi, int64_t(domain.ctx_max) - int64_t(rlo)) : chi;
+    const int rhi_eff = int(std::min<int64_t>(rhi, int64_t(domain.ctx_max) - clo));
+    const int64_t chi_eff = std::min<int64_t>(chi, int64_t(domain.ctx_max) - int64_t(rlo));
     const bool one_point = (rlo == rhi && clo == chi);
 
     CornerEval lo, hi;
@@ -507,41 +916,12 @@ std::optional<PlanTable> build_with_source(const PlanDomain& domain, const std::
 
     if (!any_ok_lo) return -1;
     if (!one_point && any_mixed_lo_only) {
-      // Priceable at lo, unpriceable at hi -> split on larger span.
-      if (int64_t(rhi - rlo) >= (chi - clo)) {
-        const int mid = rlo + (rhi - rlo) / 2;
-        const int left = refine(rlo, mid, clo, chi);
-        if (left < 0) return -1;
-        const int right = refine(mid + 1, rhi, clo, chi);
-        if (right < 0) return -1;
-        PlanTable::Node node;
-        node.leaf = false;
-        node.rows_axis = true;
-        node.split = mid;
-        node.left = left;
-        node.right = right;
-        table.nodes.push_back(std::move(node));
-        return int(table.nodes.size()) - 1;
-      }
-      const int64_t mid = clo + (chi - clo) / 2;
-      const int left = refine(rlo, rhi, clo, mid);
-      if (left < 0) return -1;
-      const int right = refine(rlo, rhi, mid + 1, chi);
-      if (right < 0) return -1;
-      PlanTable::Node node;
-      node.leaf = false;
-      node.rows_axis = false;
-      node.split = mid;
-      node.left = left;
-      node.right = right;
-      table.nodes.push_back(std::move(node));
-      return int(table.nodes.size()) - 1;
+      return bisect_node(refine, rlo, rhi, clo, chi);
     }
     if (dual_ok.empty()) return -1;
 
-    // Deduplicate candidates whose layer inputs and pass lists are identical at both corners.
-    const WorkKey key_lo = corner_key(domain.kind, rlo, clo);
-    const WorkKey key_hi = corner_key(domain.kind, rhi_eff, chi_eff);
+    const WorkKey key_lo = make_single_key(rlo, clo);
+    const WorkKey key_hi = make_single_key(rhi_eff, chi_eff);
     std::vector<PassList> pass_lo(plans.size());
     std::vector<PassList> pass_hi(plans.size());
     for (size_t idx : dual_ok) {
@@ -549,6 +929,24 @@ std::optional<PlanTable> build_with_source(const PlanDomain& domain, const std::
       pass_hi[idx] = split_passes(key_hi, plans[idx], rules);
     }
 
+    // BEFORE eliminating any candidate or closing a non-1x1 cell, verify:
+    // 1. Pass-wise monotonicity of split_passes across the entire cell.
+    // 2. Constant KernelScope set and continuous measurement coverage across
+    //    every pass's full realized (context, rows) span inside the cell.
+    if (!one_point) {
+      for (size_t idx : dual_ok) {
+        if (!is_passwise_monotone_cell(rlo, rhi_eff, clo, chi_eff, plans[idx], rules, pass_lo[idx], pass_hi[idx])) {
+          return bisect_node(refine, rlo, rhi, clo, chi, rhi > rlo);
+        }
+        if (!has_cell_coverage_proof(rlo, rhi_eff, clo, chi_eff, plans[idx], quote_of(idx), pass_lo[idx], pass_hi[idx],
+                                     bound_pricer, &max_stages_seen)) {
+          return bisect_node(refine, rlo, rhi, clo, chi);
+        }
+      }
+    }
+
+    // Deduplicate candidates whose resolved layer inputs (including L2 per-layer
+    // overlays and KV write-back!), pass lists, and moves are identical at both corners.
     std::vector<size_t> deduped;
     std::vector<CellDropped> dropped;
     deduped.reserve(dual_ok.size());
@@ -558,10 +956,12 @@ std::optional<PlanTable> build_with_source(const PlanDomain& domain, const std::
         const bool same_order =
             (pass_lo[idx].passes.size() <= 1 && pass_hi[idx].passes.size() <= 1) || (plans[idx].order == plans[kept].order);
         if (same_order && plans[idx].own_row_buffers == plans[kept].own_row_buffers &&
-            plan_layer_inputs[idx] == plan_layer_inputs[kept] && pass_lo[idx] == pass_lo[kept] &&
+            table.plan_layer_inputs[idx] == table.plan_layer_inputs[kept] && pass_lo[idx] == pass_lo[kept] &&
             pass_hi[idx] == pass_hi[kept] &&
             std::fabs(lo.priced[idx].total_ms - lo.priced[kept].total_ms) <= 1e-12 &&
-            std::fabs(hi.priced[idx].total_ms - hi.priced[kept].total_ms) <= 1e-12) {
+            std::fabs(hi.priced[idx].total_ms - hi.priced[kept].total_ms) <= 1e-12 &&
+            std::fabs(lo.move_out[idx] - lo.move_out[kept]) <= 1e-12 &&
+            std::fabs(lo.move_back[idx] - lo.move_back[kept]) <= 1e-12) {
           dup = true;
           break;
         }
@@ -609,7 +1009,6 @@ std::optional<PlanTable> build_with_source(const PlanDomain& domain, const std::
     });
 
     if (one_point) {
-      // Exact point: resolve via chooser / deterministic candidate order into 1 winner.
       int winner_idx = -1;
       if (chooser == choose) {
         size_t best_s = 0;
@@ -704,35 +1103,7 @@ std::optional<PlanTable> build_with_source(const PlanDomain& domain, const std::
       return int(table.nodes.size()) - 1;
     }
 
-    // > K survivors: bisect on the larger span (ties -> rows axis).
-    if (int64_t(rhi - rlo) >= (chi - clo)) {
-      const int mid = rlo + (rhi - rlo) / 2;
-      const int left = refine(rlo, mid, clo, chi);
-      if (left < 0) return -1;
-      const int right = refine(mid + 1, rhi, clo, chi);
-      if (right < 0) return -1;
-      PlanTable::Node node;
-      node.leaf = false;
-      node.rows_axis = true;
-      node.split = mid;
-      node.left = left;
-      node.right = right;
-      table.nodes.push_back(std::move(node));
-      return int(table.nodes.size()) - 1;
-    }
-    const int64_t mid = clo + (chi - clo) / 2;
-    const int left = refine(rlo, rhi, clo, mid);
-    if (left < 0) return -1;
-    const int right = refine(rlo, rhi, mid + 1, chi);
-    if (right < 0) return -1;
-    PlanTable::Node node;
-    node.leaf = false;
-    node.rows_axis = false;
-    node.split = mid;
-    node.left = left;
-    node.right = right;
-    table.nodes.push_back(std::move(node));
-    return int(table.nodes.size()) - 1;
+    return bisect_node(refine, rlo, rhi, clo, chi);
   };
 
   std::function<int(size_t, size_t, size_t, size_t)> grid = [&](size_t ri, size_t rj, size_t ci, size_t cj) -> int {
@@ -779,6 +1150,7 @@ std::optional<PlanTable> build_with_source(const PlanDomain& domain, const std::
     return refuse(why);
   }
   (void)root;
+  table.scratch_max_stages_per_layer = std::max<size_t>(max_stages_seen, 16);
   if (domain.collect_trace) {
     std::sort(bases.begin(), bases.end());
     bases.erase(std::unique(bases.begin(), bases.end()), bases.end());
@@ -786,6 +1158,102 @@ std::optional<PlanTable> build_with_source(const PlanDomain& domain, const std::
   }
   table.valid = true;
   return table;
+}
+
+PickedPlan pick_fused_decode_plan(const PlanTable& table, const WorkKey& key, PickScratch& scratch) {
+  if (!table.valid) return PickedPlan{nullptr, NoPlanReason::no_table};
+  if (key.kind != BatchKind::fused_decode) return PickedPlan{nullptr, NoPlanReason::wrong_batch_kind};
+  if (key.rows > FLYX_MAX_ROWS || key.requests.size() > size_t(FLYX_MAX_ROWS)) {
+    return PickedPlan{nullptr, NoPlanReason::launch_too_wide};
+  }
+  if (key.rows < 1 || key.rows > table.domain.rows_max || key.requests.empty()) {
+    return PickedPlan{nullptr, NoPlanReason::rows_out_of_range};
+  }
+  int sum_r = 0;
+  for (const auto& req : key.requests) {
+    if (req.rows <= 0) return PickedPlan{nullptr, NoPlanReason::rows_out_of_range};
+    if (req.context_length < 0 || req.context_length + int64_t(req.rows) > int64_t(table.domain.ctx_max)) {
+      return PickedPlan{nullptr, NoPlanReason::context_out_of_range};
+    }
+    sum_r += req.rows;
+  }
+  if (sum_r != key.rows) return PickedPlan{nullptr, NoPlanReason::rows_out_of_range};
+  if (!table.lookup_pricer.has_value() || !table.lookup_moves.has_value() || !table.lookup_chooser) {
+    return PickedPlan{nullptr, NoPlanReason::no_table};
+  }
+
+  const auto& stays = table.fused_stay_by_rows[size_t(key.rows)];
+  const auto& mv_list = table.fused_move_by_rows[size_t(key.rows)];
+  if (stays.empty() && mv_list.empty()) {
+    return PickedPlan{nullptr, NoPlanReason::launch_too_wide};
+  }
+
+  const BakedState& baked = table.baked;
+  const PassPricer& pricer = *table.lookup_pricer;
+  const MoveCost& moves = *table.lookup_moves;
+  const PassRules& rules = baked.split_rules;
+
+  auto eval_entry = [&](const FusedCandidateEntry& entry) -> PickScratch::EvaluatedSurvivor {
+    const size_t cidx = size_t(entry.source_candidate_index);
+    const QuotedCandidate* qptr =
+        (table.has_quoted_candidates && cidx < table.candidates.size()) ? &table.candidates[cidx] : nullptr;
+    const std::span<const interfaces::LayerPlacementInput> pre_in =
+        (cidx < table.plan_layer_inputs.size())
+            ? std::span<const interfaces::LayerPlacementInput>(table.plan_layer_inputs[cidx])
+            : std::span<const interfaces::LayerPlacementInput>{};
+    const UnitPriceBreakdown b =
+        price_detailed(baked, entry.plan, key, pricer, moves, rules, false, qptr, &scratch.pricing,
+                       &scratch.passes.passes, &entry.move, pre_in, &entry.placement_id);
+    const bool ok = b.total.ok && b.total.proven;
+    return PickScratch::EvaluatedSurvivor{&entry.plan, ok ? b.total.ms : 0.0, b.move_out_ms, b.pass_ms, b.move_back_ms,
+                                          ok};
+  };
+
+  // Step 1: Price all no-move candidates (at most 3 cold paths, width == R).
+  double best_stay_ms = std::numeric_limits<double>::infinity();
+  for (const auto& entry : stays) {
+    const auto ev = eval_entry(entry);
+    scratch.evaluated.push_back(ev);
+    scratch.priced_candidates.push_back(PricedCandidate{entry.plan, ev.total_ms, ev.ok});
+    if (ev.ok && ev.total_ms >= 0 && std::isfinite(ev.total_ms)) {
+      best_stay_ms = std::min(best_stay_ms, ev.total_ms);
+    }
+  }
+
+  // Step 2: Check EVERY move candidate by physical bound: drop ONLY when its
+  // round-trip move cost alone is >= best_stay_ms (checked, never assumed!).
+  for (const auto& entry : mv_list) {
+    const double round_trip_ms = entry.move.move_out_ms + entry.move.move_back_ms;
+    if (entry.move.ok && entry.move.proven && std::isfinite(best_stay_ms) && round_trip_ms >= best_stay_ms) {
+      ++scratch.fused_moves_pruned_by_bound;
+      continue;
+    }
+    const auto ev = eval_entry(entry);
+    scratch.evaluated.push_back(ev);
+    scratch.priced_candidates.push_back(PricedCandidate{entry.plan, ev.total_ms, ev.ok});
+  }
+
+  int chosen = -1;
+  if (table.lookup_chooser == choose) {
+    for (size_t i = 0; i < scratch.evaluated.size(); ++i) {
+      const auto& ev = scratch.evaluated[i];
+      if (!ev.ok || !(ev.total_ms >= 0) || !std::isfinite(ev.total_ms)) continue;
+      if (chosen < 0 || ev.total_ms < scratch.evaluated[size_t(chosen)].total_ms) {
+        chosen = int(i);
+      }
+    }
+  } else {
+    chosen = table.lookup_chooser(std::span<const PricedCandidate>(scratch.priced_candidates));
+  }
+  if (chosen < 0 || size_t(chosen) >= scratch.evaluated.size() || !scratch.evaluated[size_t(chosen)].ok) {
+    return PickedPlan{nullptr, NoPlanReason::no_table};
+  }
+  scratch.picked_survivor_index = chosen;
+  scratch.picked_total_ms = scratch.evaluated[size_t(chosen)].total_ms;
+  scratch.picked_move_out_ms = scratch.evaluated[size_t(chosen)].move_out_ms;
+  scratch.picked_pass_ms = scratch.evaluated[size_t(chosen)].pass_ms;
+  scratch.picked_move_back_ms = scratch.evaluated[size_t(chosen)].move_back_ms;
+  return PickedPlan{scratch.evaluated[size_t(chosen)].plan, NoPlanReason::none};
 }
 
 }  // namespace
@@ -796,8 +1264,28 @@ std::optional<PlanTable> PlanTable::build(const PlanDomain& domain, const std::v
                                           const std::string& reason, const char* chooser_name,
                                           std::span<const LayerResidency> start_residency,
                                           std::span<const LayerResidency> end_residency) {
-  return build_with_source(domain, plans, "explicit_plan_list", pricer, moves, chooser, missing, reason,
+  return build_with_source(domain, plans, nullptr, "explicit_plan_list", pricer, moves, chooser, missing, reason,
                            chooser_name, start_residency, end_residency);
+}
+
+std::optional<PlanTable> PlanTable::build(const PlanDomain& domain, const std::vector<QuotedCandidate>& quoted,
+                                          const PassPricer& pricer, const MoveCost& moves,
+                                          int (*chooser)(std::span<const PricedCandidate>), std::string* missing,
+                                          const std::string& reason, const char* chooser_name,
+                                          std::span<const LayerResidency> start_residency,
+                                          std::span<const LayerResidency> end_residency) {
+  std::vector<QuotedCandidate> fitting;
+  std::vector<OffloadPlan> plans;
+  fitting.reserve(quoted.size());
+  plans.reserve(quoted.size());
+  for (const auto& q : quoted) {
+    if (q.fits) {
+      fitting.push_back(q);
+      plans.push_back(q.plan);
+    }
+  }
+  return build_with_source(domain, plans, &fitting, CandidateSource::implementation_name(), pricer, moves, chooser,
+                           missing, reason, chooser_name, start_residency, end_residency);
 }
 
 std::optional<PlanTable> PlanTable::build(const PlanDomain& domain, const MemoryTable& memory_table,
@@ -819,13 +1307,7 @@ std::optional<PlanTable> PlanTable::build(const PlanDomain& domain, const Memory
     }
     return std::nullopt;
   }
-  std::vector<OffloadPlan> plans;
-  plans.reserve(quoted.size());
-  for (const auto& q : quoted) {
-    if (q.fits) plans.push_back(q.plan);
-  }
-  return build_with_source(domain, plans, CandidateSource::implementation_name(), pricer, moves, chooser, missing,
-                           reason, chooser_name, start_residency, end_residency);
+  return build(domain, quoted, pricer, moves, chooser, missing, reason, chooser_name, start_residency, end_residency);
 }
 
 const PlanCell* find_cell(const PlanTable& table, const WorkKey& key, int* steps_taken,
@@ -837,19 +1319,10 @@ const PlanCell* find_cell(const PlanTable& table, const WorkKey& key, int* steps
   };
   if (!table.valid || table.nodes.empty()) return fail(NoPlanReason::no_table);
   if (key.kind != table.domain.kind) return fail(NoPlanReason::wrong_batch_kind);
-  const int eff_r_max =
-      table.domain.kind == BatchKind::fused_decode ? std::min(table.domain.rows_max, FLYX_MAX_ROWS) : table.domain.rows_max;
-  if (key.rows < 1 || key.rows > eff_r_max) return fail(NoPlanReason::rows_out_of_range);
-  if (table.domain.kind == BatchKind::single) {
-    if (key.context_length < 0 || key.context_length + int64_t(key.rows) > int64_t(table.domain.ctx_max)) {
-      return fail(NoPlanReason::context_out_of_range);
-    }
-  } else {
-    const double a_min = double(key.rows);
-    const double a_max = double(int64_t(key.rows) * int64_t(table.domain.ctx_max));
-    if (!std::isfinite(key.attention_work) || key.attention_work < a_min || key.attention_work > a_max) {
-      return fail(NoPlanReason::attention_work_out_of_range);
-    }
+  if (table.domain.kind != BatchKind::single) return fail(NoPlanReason::no_table);
+  if (key.rows < 1 || key.rows > table.domain.rows_max) return fail(NoPlanReason::rows_out_of_range);
+  if (key.context_length < 0 || key.context_length + int64_t(key.rows) > int64_t(table.domain.ctx_max)) {
+    return fail(NoPlanReason::context_out_of_range);
   }
 
   int steps = 0;
@@ -869,10 +1342,8 @@ const PlanCell* find_cell(const PlanTable& table, const WorkKey& key, int* steps
     }
     if (node.rows_axis) {
       at = (int64_t(key.rows) <= node.split) ? node.left : node.right;
-    } else if (table.domain.kind == BatchKind::single) {
-      at = (key.context_length <= node.split) ? node.left : node.right;
     } else {
-      at = (key.attention_work <= double(node.split)) ? node.left : node.right;
+      at = (key.context_length <= node.split) ? node.left : node.right;
     }
   }
 }
@@ -883,10 +1354,18 @@ PickedPlan pick_offload_plan(const PlanTable& table, const WorkKey& key, PickScr
   scratch.cell = nullptr;
   scratch.steps_taken = 0;
   scratch.picked_survivor_index = -1;
+  scratch.fused_moves_pruned_by_bound = 0;
   scratch.picked_total_ms = 0;
   scratch.picked_move_out_ms = 0;
   scratch.picked_pass_ms = 0;
   scratch.picked_move_back_ms = 0;
+
+  if (!table.valid) return PickedPlan{nullptr, NoPlanReason::no_table};
+  if (key.kind != table.domain.kind) return PickedPlan{nullptr, NoPlanReason::wrong_batch_kind};
+
+  if (table.domain.kind == BatchKind::fused_decode) {
+    return pick_fused_decode_plan(table, key, scratch);
+  }
 
   NoPlanReason reason = NoPlanReason::none;
   const PlanCell* cell = find_cell(table, key, &scratch.steps_taken, &reason);
@@ -906,13 +1385,6 @@ PickedPlan pick_offload_plan(const PlanTable& table, const WorkKey& key, PickScr
     return PickedPlan{nullptr, NoPlanReason::no_table};
   }
 
-  WorkKey exact_key = key;
-  if (exact_key.kind == BatchKind::single) {
-    exact_key.attention_work =
-        double(exact_key.rows) * double(exact_key.context_length) +
-        double(exact_key.rows) * double(exact_key.rows + 1) / 2.0;
-  }
-
   const BakedState& baked = table.baked;
   const PassPricer& pricer = *table.lookup_pricer;
   const MoveCost& moves = *table.lookup_moves;
@@ -920,7 +1392,18 @@ PickedPlan pick_offload_plan(const PlanTable& table, const WorkKey& key, PickScr
 
   for (size_t i = 0; i < cell->survivors.size(); ++i) {
     const CellSurvivor& s = cell->survivors[i];
-    const UnitPriceBreakdown b = price_detailed(baked, s.plan, exact_key, pricer, moves, rules, false);
+    const size_t cidx = size_t(s.candidate_index);
+    const QuotedCandidate* qptr =
+        (table.has_quoted_candidates && cidx < table.candidates.size()) ? &table.candidates[cidx] : nullptr;
+    const PrecomputedMove* pm = (cidx < table.plan_moves.size()) ? &table.plan_moves[cidx] : nullptr;
+    const std::span<const interfaces::LayerPlacementInput> pre_in =
+        (cidx < table.plan_layer_inputs.size())
+            ? std::span<const interfaces::LayerPlacementInput>(table.plan_layer_inputs[cidx])
+            : std::span<const interfaces::LayerPlacementInput>{};
+    const std::string* pre_pkey = (cidx < table.plan_placement_ids.size()) ? &table.plan_placement_ids[cidx] : nullptr;
+    const UnitPriceBreakdown b =
+        price_detailed(baked, s.plan, key, pricer, moves, rules, false, qptr, &scratch.pricing,
+                       &scratch.passes.passes, pm, pre_in, pre_pkey);
     const bool ok = b.total.ok && b.total.proven;
     scratch.evaluated.push_back(
         PickScratch::EvaluatedSurvivor{&s.plan, ok ? b.total.ms : 0.0, b.move_out_ms, b.pass_ms, b.move_back_ms, ok});

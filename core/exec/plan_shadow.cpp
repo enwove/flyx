@@ -1004,8 +1004,8 @@ std::string PlanShadow::layouts_text() const {
   return s;
 }
 
-plan::RequestShape PlanShadow::shape_of(int prompt_start, int prompt_rows, int outputs) const {
-  plan::RequestShape r;
+plan::ForecastRequest PlanShadow::shape_of(int prompt_start, int prompt_rows, int outputs) const {
+  plan::ForecastRequest r;
   r.prompt_start = prompt_start;
   r.prompt_rows = prompt_rows;
   r.outputs = outputs;
@@ -1134,11 +1134,12 @@ void PlanShadow::apply_live(const flyx_backend_api* api, flyx_bmodel* bm, Begin*
 
 namespace {
 
-// Baked state for the shadow pick attempt: uniform per-layer residency from
-// the live placement, static expert shapes from the L2 matrix plus the
-// router top_k, and L2-quoted move bytes per residency pair. Plain data only.
+// Baked state for the shadow pick attempt: per-layer residency and static
+// expert shapes from the live snapshot and L2 matrix. Candidate-specific L2
+// overlays, KV write-back, and directional move bytes stay on each L2-issued
+// QuotedCandidate (never merged by experts_per_layer, never blanket-applied).
 plan::BakedState shadow_baked_state(const ShadowSnapshot& snap, const std::vector<plan::MemoryEntry>& entries,
-                                    int top_k, const std::vector<plan::QuotedCandidate>& quoted) {
+                                    int top_k) {
   plan::BakedState b;
   int layers = 0;
   for (const auto& e : entries) layers = std::max(layers, e.layer + 1);
@@ -1158,33 +1159,13 @@ plan::BakedState shadow_baked_state(const ShadowSnapshot& snap, const std::vecto
   }
   b.cpu_threads = 1;  // the real CPU pool width lands with Step 4 measurement
   b.shared_row_buffers = std::max(1, snap.rows_per_pass);
-  const int r0 = std::max(0, snap.gpu_experts_per_layer);
-  for (const auto& q : quoted) {
-    if (!q.fits) continue;
-    if (q.write_kv_to_host) {
-      for (auto& st : b.layer_static) st.write_kv_to_host = true;
-    }
-    for (const auto& lu : q.layer_uploads) {
-      if (std::find(b.layer_upload_quotes.begin(), b.layer_upload_quotes.end(), lu) ==
-          b.layer_upload_quotes.end()) {
-        b.layer_upload_quotes.push_back(lu);
-      }
-    }
-    plan::MoveByteQuote m;
-    m.from_experts = r0;
-    m.to_experts = q.plan.experts_per_layer;
-    m.evict_bytes = q.evict_bytes;
-    m.reload_bytes = q.reload_bytes;
-    m.invalidates_graph = q.invalidates_graph;
-    if (std::find(b.move_bytes.begin(), b.move_bytes.end(), m) == b.move_bytes.end()) b.move_bytes.push_back(m);
-  }
   return b;
 }
 
-// One shadow pick attempt (telemetry-only, never applied): enumerate unit
-// candidates from the L2 bills, build the unit table, and pick the
-// representative unit (the prompt just prefetched, else the decode round).
-// Until Step 4 measures, the build refuses naming the missing scopes.
+// One shadow pick attempt (telemetry-only, never applied): enumerate ONE
+// L2-issued QuotedCandidate list, thread it straight into PlanTable::build,
+// and pick the representative unit. Until Step 4 measures, the build refuses
+// naming the missing scopes.
 PickedPlanLog shadow_pick_plan(const ShadowSnapshot& snap, const plan::MemoryTable& table, int prompt_rows,
                                int prompt_start, int new_tokens, const plan::Observed& o) {
   PickedPlanLog log;
@@ -1204,32 +1185,36 @@ PickedPlanLog shadow_pick_plan(const ShadowSnapshot& snap, const plan::MemoryTab
     return s;
   };
   log.seams = seam_names();
-  plan::BakedState baked_base;
-  baked_base.shared_row_buffers = std::max(1, snap.rows_per_pass);
+  const plan::MemorySizeCalculator shape = shadow_memory_size_calculator(snap);
+  const plan::BakedState baked = shadow_baked_state(snap, shadow_memory_entries(snap), std::max(0, shape.topk));
   std::string enum_reason;
-  const std::vector<plan::QuotedCandidate> quoted =
-      plan::CandidateSource::enumerate(baked_base, table, &enum_reason);
+  const std::vector<plan::QuotedCandidate> quoted = plan::CandidateSource::enumerate(baked, table, &enum_reason);
   if (quoted.empty()) {
     log.refusal = enum_reason.empty() ? "no unit candidates enumerated" : enum_reason;
     return log;
   }
-  const plan::MemorySizeCalculator shape = shadow_memory_size_calculator(snap);
-  const plan::BakedState baked =
-      shadow_baked_state(snap, shadow_memory_entries(snap), std::max(0, shape.topk), quoted);
   plan::SpeedTable speed;  // the shadow holds no measured series yet (Step 4 measures)
   speed.version = snap.generation;
   plan::TimeSource time(speed, plan::BatchKind::single);
   const interfaces::Model* quote_model = snap.model;
-  plan::LayerWorkFn layer_work = [quote_model](int layer, const interfaces::LayerWorkInput& in)
-      -> std::optional<interfaces::LayerWork> {
-    if (!quote_model) return std::nullopt;
+  plan::LayerWorkIntoFn layer_work =
+      [quote_model](int layer, const interfaces::LayerWorkInput& in, interfaces::LayerWork& out,
+                    std::vector<interfaces::WorkStage>* stage_pool) -> bool {
+    if (!quote_model) return false;
     interfaces::LayerWorkInput full = in;
     full.layer_index = layer;
-    interfaces::LayerWork w = quote_model->layer_work(full);
-    if (!w.valid) return std::nullopt;
-    return w;
+    if (!quote_model->layer_work_into(full, out, stage_pool)) {
+      out = quote_model->layer_work(full);
+    }
+    return out.valid;
   };
   plan::PassPricer pricer(baked, speed, plan::BatchKind::single, std::move(layer_work));
+  if (quote_model) {
+    pricer.set_branch_points_fn([quote_model](int layer, const interfaces::LayerPlacementInput& placement,
+                                              int rows_max, int64_t ctx_max) {
+      return quote_model->layer_work_branch_points(layer, placement, rows_max, ctx_max);
+    });
+  }
   plan::MoveCost moves(time);
   plan::PlanDomain domain;
   domain.kind = plan::BatchKind::single;
@@ -1237,7 +1222,7 @@ PickedPlanLog shadow_pick_plan(const ShadowSnapshot& snap, const plan::MemoryTab
   domain.ctx_max = std::max({1, domain.rows_max, prompt_start + prompt_rows + new_tokens, o.length});
   domain.collect_trace = false;
   std::string build_missing;
-  auto built = plan::PlanTable::build(domain, table, pricer, moves, plan::choose, &build_missing, "shadow");
+  auto built = plan::PlanTable::build(domain, quoted, pricer, moves, plan::choose, &build_missing, "shadow");
   if (!built || !built->valid) {
     log.refusal = build_missing.empty() ? "table build failed" : build_missing;
     return log;
@@ -1453,6 +1438,7 @@ PlanRecord PlanShadow::end(const flyx_backend_api* api, flyx_bmodel* bm, const B
     const bool gen_still_bound = !gen_stale && (shadow_version_ == bound_gen);
     if (!gen_still_bound) {
       r.measured_time_diff.clear();
+      r.picked_plan = PickedPlanLog{};
     } else {
       r.measured_time_diff = std::move(shadow_diffs);
     }

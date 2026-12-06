@@ -113,6 +113,17 @@ class Model {
   // routing data. Optional so existing stub models keep compiling; each real
   // model class implements it next to its layer kind's code in models/.
   virtual LayerWork layer_work(const LayerWorkInput&) const { return {}; }
+  // Zero-alloc in-place variant reusing `out` (and optional `stage_pool` for
+  // preserving per-stage vector capacities). Returns false if not overridden.
+  virtual bool layer_work_into(const LayerWorkInput&, LayerWork&, std::vector<WorkStage>* /*stage_pool*/ = nullptr) const {
+    return false;
+  }
+  // Rows and context positions where any stage's KernelScope changes for this
+  // layer under `placement` (reported as initial cell edges for PlanTable::build).
+  virtual LayerWorkBranchPoints layer_work_branch_points(int /*layer_index*/, const LayerPlacementInput& /*placement*/,
+                                                         int /*rows_max*/, int64_t /*ctx_max*/) const {
+    return {};
+  }
 };
 
 // The model in a file, by its architecture, with the drafters asked for.

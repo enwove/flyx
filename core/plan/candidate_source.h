@@ -21,16 +21,45 @@
 
 namespace flyx::plan {
 
-// One quoted candidate: the plan plus L2's per-candidate facts.
+// Per-layer L2 traffic overlay bound to ONE specific QuotedCandidate (never
+// merged across plans by experts_per_layer alone, and never blanket-applied
+// across layers).
+struct LayerTrafficOverlay {
+  int layer = 0;
+  bool write_kv_to_host = false;
+  bool weight_on_disk = false;
+  bool weight_pageable_host = false;
+  double weight_upload_bytes = 0;
+  std::optional<double> host_staging_bytes;
+  std::optional<double> disk_read_bytes;
+  bool operator==(const LayerTrafficOverlay&) const = default;
+};
+
+// One quoted candidate: the plan plus ALL L2 request-bound facts threaded
+// straight into PlanTable::build, price, lookup, and plan_shadow with zero
+// discarded fields.
 struct QuotedCandidate {
   OffloadPlan plan;
-  bool fits = false;         // resident weights + workspace + reserved KV fit the VRAM budget
-  uint64_t workspace_bytes = 0;  // workspace_bytes(w)
-  uint64_t evict_bytes = 0;      // device to host (0 where the host copy exists: the backend's answer)
-  uint64_t reload_bytes = 0;     // host to device
-  bool invalidates_graph = false;  // the move invalidates captured graphs
-  bool write_kv_to_host = false;   // L2 session KV writes back to host
-  std::vector<LayerUploadQuote> layer_uploads;  // L2 per-layer streaming bytes & memory classes
+  std::string candidate_id;        // L2-issued candidate identity
+  std::string quote_id;            // L2-issued quote identity
+  uint64_t quote_version = 0;      // L2 quote epoch
+  bool fits = false;               // L2 shared admission (cold open vs loaded stay vs incremental peak + fence)
+  uint64_t workspace_bytes = 0;    // workspace_bytes(w)
+  uint64_t return_fence_bytes = 0; // round-trip return fence
+  // Outward move: baked start_residency -> plan
+  uint64_t evict_bytes = 0;        // device to host (0 where the host copy exists: the backend's answer)
+  uint64_t reload_bytes = 0;       // host to device
+  bool invalidates_graph = false;  // outward move invalidates captured graphs
+  // Return move: plan -> baked end_residency (nullopt where unquoted)
+  std::optional<uint64_t> return_evict_bytes;
+  std::optional<uint64_t> return_reload_bytes;
+  bool return_invalidates_graph = false;
+  // Exact destination graph plan at end_residency for return graph-capture checks.
+  std::optional<OffloadPlan> return_plan;
+  // Per-candidate summary flag (true iff any layer writes KV to host) and
+  // exact per-layer traffic overlays (streaming bytes, memory classes, KV write-back).
+  bool write_kv_to_host = false;
+  std::vector<LayerTrafficOverlay> layer_overlays;
   bool operator==(const QuotedCandidate&) const = default;
 };
 

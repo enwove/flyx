@@ -600,6 +600,9 @@ int main() {
       check(r.present && r.planner_comparison.active && r.planner_comparison.new_choice.empty() &&
                 !r.planner_comparison.agrees.has_value() && r.planner_comparison.status == "unavailable",
             "real PlanShadow::end rejects generation bump between ranking and publication as unavailable");
+      check(!r.picked_plan.attempted && !r.picked_plan.picked && r.picked_plan.refusal.empty() &&
+                r.measured_time_diff.empty(),
+            "generation bump clears picked_plan alongside measured_time_diff");
     }
 
     // (g) Monotonic set_shadow_snapshot: a delayed older generation never

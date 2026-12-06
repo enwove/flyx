@@ -123,11 +123,12 @@ TransferLookupResult resolve_transfer_work_bound(
     HostMemoryClass mem_class, double bytes, std::vector<MeasuredTimeDiff>* diffs_out,
     const std::string& scope, const std::string& cid, std::optional<int> pass_pos,
     const std::string& stage_id, const DiagnosticPeakRates* peaks = nullptr,
-    bool* physical_violation_out = nullptr);
+    bool* physical_violation_out = nullptr, bool build_basis = true);
 WorkBoundResult resolve_stage_work_bound(
     const std::vector<LogicalMeasurementSeries>& series_index, const interfaces::WorkStage& stage,
     double w, WorkPhase phase, const std::string& pkey, int layer_index, int cpu_threads, int query_rows,
     int query_ctx_lo, int query_ctx_hi, std::vector<MeasuredTimeDiff>* diffs_out,
-    const std::string& scope, const std::string& cid, std::optional<int> pass_pos);
+    const std::string& scope, const std::string& cid, std::optional<int> pass_pos,
+    bool build_basis = true);
 
 }  // namespace flyx::plan

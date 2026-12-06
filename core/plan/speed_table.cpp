@@ -96,6 +96,14 @@ void finalize_logical_series(LogicalMeasurementSeries& ls) {
       ls.contradictions.push_back({lo, hi, ratio});
     }
   }
+  ls.healthy_indices.clear();
+  ls.healthy_indices.reserve(m);
+  for (size_t i = 0; i < m; ++i) {
+    if (i < ls.excluded.size() && ls.excluded[i]) continue;
+    if (ls.points[i].sample_count < 2) continue;
+    if (!(ls.points[i].work > 0) || !std::isfinite(ls.points[i].work)) continue;
+    ls.healthy_indices.push_back(i);
+  }
 }
 
 }  // namespace
@@ -280,6 +288,7 @@ std::vector<LogicalMeasurementSeries> build_measurement_series_index(const Speed
     out.back().contradictions.clear();
     out.back().excluded.clear();
     out.back().interval_b_dropped.clear();
+    out.back().healthy_indices.clear();
     return out.back();
   };
 
@@ -342,28 +351,27 @@ std::vector<LogicalMeasurementSeries> build_measurement_series_index(const Speed
   return out;
 }
 
-TwoRuleSeriesBound evaluate_two_rule_series_bound(const LogicalMeasurementSeries& ls, double w) {
+TwoRuleSeriesBound evaluate_two_rule_series_bound(const LogicalMeasurementSeries& ls, double w,
+                                                  bool build_basis) {
   TwoRuleSeriesBound out;
   if (ls.points.empty() || !(w > 0) || !std::isfinite(w)) return out;
-  // Healthy bound points: non-excluded with sample_count >= 2 (a single sample
-  // cannot give an upper end). Bounds use max_ms (conservative).
-  std::vector<size_t> h;
-  for (size_t i = 0; i < ls.points.size(); ++i) {
-    if (i < ls.excluded.size() && ls.excluded[i]) continue;
-    if (ls.points[i].sample_count < 2) continue;
-    if (!(ls.points[i].work > 0) || !std::isfinite(ls.points[i].work)) continue;
-    h.push_back(i);
+  // Use precomputed healthy indices when populated (zero heap allocations);
+  // fall back to a scan only if a caller constructed a LogicalMeasurementSeries
+  // manually without build_measurement_series_index.
+  std::vector<size_t> fallback_h;
+  const std::vector<size_t>* h_ptr = &ls.healthy_indices;
+  if (ls.healthy_indices.empty()) {
+    for (size_t i = 0; i < ls.points.size(); ++i) {
+      if (i < ls.excluded.size() && ls.excluded[i]) continue;
+      if (ls.points[i].sample_count < 2) continue;
+      if (!(ls.points[i].work > 0) || !std::isfinite(ls.points[i].work)) continue;
+      fallback_h.push_back(i);
+    }
+    h_ptr = &fallback_h;
   }
+  const auto& h = *h_ptr;
   if (h.empty()) return out;
-  const std::string axis = (ls.varies == MeasurementSeries::Varies::bytes) ? "bytes=" : "w=";
-  // Exact-work query against a healthy point whose shape (rows/context) the
-  // caller did not match exactly: observations merged across shapes keep one
-  // representative point per work coordinate, so a multi-point series still
-  // holds a same-work measurement. Serve its conservative max_ms as a rule
-  // (a) bound instead of refusing a work coordinate the store measured. A
-  // lone point never stretches across shapes (a single 1-row observation must
-  // not authorize 2/64 rows at equal work: no bound basis), so this needs a
-  // calibrated multi-point axis.
+  const char* axis_cstr = (ls.varies == MeasurementSeries::Varies::bytes) ? "bytes=" : "w=";
   if (ls.points.size() >= 2) {
     double eq_ms = -1.0;
     int eq_count = 0;
@@ -384,13 +392,14 @@ TwoRuleSeriesBound evaluate_two_rule_series_bound(const LogicalMeasurementSeries
       out.sample_count = eq_count;
       out.min_ms = eq_min;
       out.max_ms = eq_max;
-      out.basis = "rule(a) from series point " + axis + fmt_series_num(w) + " (" + fmt_series_num(eq_ms) + " ms)";
+      if (build_basis) {
+        out.basis = std::string("rule(a) from series point ") + axis_cstr + fmt_series_num(w) + " (" +
+                    fmt_series_num(eq_ms) + " ms)";
+      }
       return out;
     }
   }
   auto is_dropped = [&](size_t a, size_t b) {
-    // Rule (b) ray dropped only where the healthy interval exactly matches a
-    // b-broken original adjacent pair.
     for (size_t k = 0; k + 1 < ls.points.size(); ++k) {
       if (k < ls.interval_b_dropped.size() && ls.interval_b_dropped[k] &&
           work_near(ls.points[k].work, ls.points[a].work) &&
@@ -408,8 +417,10 @@ TwoRuleSeriesBound evaluate_two_rule_series_bound(const LogicalMeasurementSeries
     out.sample_count = ls.points[f].sample_count;
     out.min_ms = ls.points[f].min_ms;
     out.max_ms = ls.points[f].max_ms;
-    out.basis = "rule(a) from series point " + axis + fmt_series_num(ls.points[f].work) + " (" +
-                fmt_series_num(ls.points[f].max_ms) + " ms)";
+    if (build_basis) {
+      out.basis = std::string("rule(a) from series point ") + axis_cstr + fmt_series_num(ls.points[f].work) + " (" +
+                  fmt_series_num(ls.points[f].max_ms) + " ms)";
+    }
     return out;
   }
   if (w > ls.points[b].work) {
@@ -419,8 +430,10 @@ TwoRuleSeriesBound evaluate_two_rule_series_bound(const LogicalMeasurementSeries
     out.sample_count = ls.points[b].sample_count;
     out.min_ms = ls.points[b].min_ms;
     out.max_ms = ls.points[b].max_ms;
-    out.basis = "rule(b) from series point " + axis + fmt_series_num(ls.points[b].work) + " (" +
-                fmt_series_num(ls.points[b].max_ms) + " ms)";
+    if (build_basis) {
+      out.basis = std::string("rule(b) from series point ") + axis_cstr + fmt_series_num(ls.points[b].work) + " (" +
+                  fmt_series_num(ls.points[b].max_ms) + " ms)";
+    }
     return out;
   }
   for (size_t k = 0; k + 1 < h.size(); ++k) {
@@ -438,9 +451,11 @@ TwoRuleSeriesBound evaluate_two_rule_series_bound(const LogicalMeasurementSeries
       out.sample_count = use_b ? lo.sample_count : hi.sample_count;
       out.min_ms = use_b ? lo.min_ms : hi.min_ms;
       out.max_ms = use_b ? lo.max_ms : hi.max_ms;
-      out.basis = std::string(use_b ? "rule(b)" : "rule(a)") + " over [" + axis +
-                  fmt_series_num(lo.work) + " (" + fmt_series_num(lo.max_ms) + " ms), " + axis +
-                  fmt_series_num(hi.work) + " (" + fmt_series_num(hi.max_ms) + " ms)]";
+      if (build_basis) {
+        out.basis = std::string(use_b ? "rule(b)" : "rule(a)") + " over [" + axis_cstr +
+                    fmt_series_num(lo.work) + " (" + fmt_series_num(lo.max_ms) + " ms), " + axis_cstr +
+                    fmt_series_num(hi.work) + " (" + fmt_series_num(hi.max_ms) + " ms)]";
+      }
       return out;
     }
   }

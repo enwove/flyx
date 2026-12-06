@@ -6,6 +6,7 @@
 #include <cmath>
 #include <string>
 
+#include "core/plan/candidate_source.h"
 #include "core/plan/layer_inputs.h"
 #include "core/plan/stage_schedule.h"
 
@@ -14,16 +15,44 @@ namespace flyx::plan {
 namespace {
 
 void overlay_l2_layer_bytes(const OffloadPlan& plan, const BakedState& baked, int layer,
-                            interfaces::LayerPlacementInput* in) {
-  if (!in || !in->stream_weights) return;
-  for (const auto& q : baked.layer_upload_quotes) {
-    if (q.experts_per_layer == plan.experts_per_layer && q.layer == layer) {
-      in->weight_on_disk = q.weight_on_disk;
-      in->weight_pageable_host = q.weight_pageable_host;
-      in->weight_upload_bytes = q.weight_upload_bytes;
-      in->host_staging_bytes = q.host_staging_bytes;
-      in->disk_read_bytes = q.disk_read_bytes;
-      return;
+                            const QuotedCandidate* quote, interfaces::LayerPlacementInput* in) {
+  if (!in) return;
+  // Thread ONE request-bound QuotedCandidate's exact per-layer overlay
+  // directly (including per-layer write_kv_to_host, streaming bytes, and
+  // memory class): NEVER re-merge by experts_per_layer alone, NEVER blanket
+  // write_kv_to_host across all layers.
+  if (quote != nullptr) {
+    bool found_layer = false;
+    for (const auto& ov : quote->layer_overlays) {
+      if (ov.layer == layer) {
+        found_layer = true;
+        in->write_kv_to_host = ov.write_kv_to_host;
+        if (in->stream_weights) {
+          in->weight_on_disk = ov.weight_on_disk;
+          in->weight_pageable_host = ov.weight_pageable_host;
+          in->weight_upload_bytes = ov.weight_upload_bytes;
+          in->host_staging_bytes = ov.host_staging_bytes;
+          in->disk_read_bytes = ov.disk_read_bytes;
+        }
+        break;
+      }
+    }
+    if (found_layer) return;
+    // Layer absent from quote->layer_overlays: keep layer_inputs_for's base
+    // write_kv_to_host (false unless baked layer_static set it), and fall
+    // through only for streaming weight-upload default on dense_on_device MoE.
+    if (!in->stream_weights) return;
+  } else {
+    if (!in->stream_weights) return;
+    for (const auto& q : baked.layer_upload_quotes) {
+      if (q.experts_per_layer == plan.experts_per_layer && q.layer == layer) {
+        in->weight_on_disk = q.weight_on_disk;
+        in->weight_pageable_host = q.weight_pageable_host;
+        in->weight_upload_bytes = q.weight_upload_bytes;
+        in->host_staging_bytes = q.host_staging_bytes;
+        in->disk_read_bytes = q.disk_read_bytes;
+        return;
+      }
     }
   }
   const int n_static = int(baked.layer_static.size());
@@ -34,10 +63,6 @@ void overlay_l2_layer_bytes(const OffloadPlan& plan, const BakedState& baked, in
     in->disk_read_bytes = st.disk_read_bytes;
     return;
   }
-  // MoE layer whose dense/shared weights sit on the device: cold routed
-  // experts transfer per active expert in work_moe_ffn, so layer-level
-  // weight upload is 0 bytes (buffer slot wait still applies). Whole off-device
-  // layers without an L2 byte quote stay nullopt and refuse cleanly.
   const int n_res = int(baked.residency.size());
   const LayerResidency res = (layer >= 0 && layer < n_res) ? baked.residency[size_t(layer)] : LayerResidency{};
   if (res.dense_on_device && st.experts > 0) {
@@ -45,16 +70,22 @@ void overlay_l2_layer_bytes(const OffloadPlan& plan, const BakedState& baked, in
   }
 }
 
+void copy_fused_requests(const BakedState& baked, int layer, const PassShape& shape,
+                         interfaces::ExecutionShape& dst) {
+  const int n = int(std::min<size_t>(shape.requests.size(), FLYX_MAX_ROWS));
+  dst.fused_request_count = n;
+  for (int i = 0; i < n; ++i) {
+    const RequestShape& req = shape.requests[size_t(i)];
+    dst.fused_requests[size_t(i)] = {req.context_length, req.rows,
+                                     baked.session_kv_device_positions(req.session, layer)};
+  }
+}
+
 }  // namespace
 
 const char* PassPricer::implementation_name() { return "layer_work_plus_stage_schedule_plus_l1_bounds"; }
 
-PassPricer::PassPricer(const BakedState& baked, const SpeedTable& speed, BatchKind kind, LayerWorkFn layer_work,
-                       std::optional<int> buffer_count, PassDtypes dtypes)
-    : baked_(&baked), time_(speed, kind), layer_work_(std::move(layer_work)), buffer_count_(buffer_count),
-      dtypes_(dtypes) {
-  // Kind-filtered SpeedTable view for the schedule: only this kind's series
-  // and block samples price (never cross-applied); scalars shared.
+void PassPricer::init_from(const BakedState& baked, const SpeedTable& speed, BatchKind kind) {
   filtered_speed_ = speed;
   filtered_speed_.measurement_series.erase(
       std::remove_if(filtered_speed_.measurement_series.begin(), filtered_speed_.measurement_series.end(),
@@ -63,10 +94,29 @@ PassPricer::PassPricer(const BakedState& baked, const SpeedTable& speed, BatchKi
   filtered_speed_.measured_block_ms = filter_blocks_for_kind(speed, kind);
   time_ = TimeSource(filtered_speed_, kind);
   series_index_ = build_measurement_series_index(filtered_speed_);
-  // Static expert shapes for the section-6 bound / mean pricing.
   for (size_t l = 0; l < baked.layer_static.size(); ++l) {
     touch_.set_layer(int(l), baked.layer_static[l].experts, baked.layer_static[l].top_k);
   }
+}
+
+PassPricer::PassPricer(const BakedState& baked, const SpeedTable& speed, BatchKind kind, LayerWorkFn layer_work,
+                       std::optional<int> buffer_count, PassDtypes dtypes)
+    : baked_(&baked),
+      time_(speed, kind),
+      layer_work_(std::move(layer_work)),
+      buffer_count_(buffer_count),
+      dtypes_(dtypes) {
+  init_from(baked, speed, kind);
+}
+
+PassPricer::PassPricer(const BakedState& baked, const SpeedTable& speed, BatchKind kind,
+                       LayerWorkIntoFn layer_work_into, std::optional<int> buffer_count, PassDtypes dtypes)
+    : baked_(&baked),
+      time_(speed, kind),
+      layer_work_into_(std::move(layer_work_into)),
+      buffer_count_(buffer_count),
+      dtypes_(dtypes) {
+  init_from(baked, speed, kind);
 }
 
 PassPricer::PassPricer(const PassPricer& o)
@@ -75,6 +125,8 @@ PassPricer::PassPricer(const PassPricer& o)
       time_(filtered_speed_, o.time_.kind()),
       series_index_(o.series_index_),
       layer_work_(o.layer_work_),
+      layer_work_into_(o.layer_work_into_),
+      branch_points_fn_(o.branch_points_fn_),
       touch_(o.touch_),
       buffer_count_(o.buffer_count_),
       dtypes_(o.dtypes_) {}
@@ -86,6 +138,8 @@ PassPricer& PassPricer::operator=(const PassPricer& o) {
   time_ = TimeSource(filtered_speed_, o.time_.kind());
   series_index_ = o.series_index_;
   layer_work_ = o.layer_work_;
+  layer_work_into_ = o.layer_work_into_;
+  branch_points_fn_ = o.branch_points_fn_;
   touch_ = o.touch_;
   buffer_count_ = o.buffer_count_;
   dtypes_ = o.dtypes_;
@@ -98,6 +152,8 @@ PassPricer::PassPricer(PassPricer&& o) noexcept
       time_(filtered_speed_, o.time_.kind()),
       series_index_(std::move(o.series_index_)),
       layer_work_(std::move(o.layer_work_)),
+      layer_work_into_(std::move(o.layer_work_into_)),
+      branch_points_fn_(std::move(o.branch_points_fn_)),
       touch_(std::move(o.touch_)),
       buffer_count_(o.buffer_count_),
       dtypes_(o.dtypes_) {}
@@ -109,6 +165,8 @@ PassPricer& PassPricer::operator=(PassPricer&& o) noexcept {
   time_ = TimeSource(filtered_speed_, o.time_.kind());
   series_index_ = std::move(o.series_index_);
   layer_work_ = std::move(o.layer_work_);
+  layer_work_into_ = std::move(o.layer_work_into_);
+  branch_points_fn_ = std::move(o.branch_points_fn_);
   touch_ = std::move(o.touch_);
   buffer_count_ = o.buffer_count_;
   dtypes_ = o.dtypes_;
@@ -119,8 +177,94 @@ void PassPricer::record_expert_touch(int layer, int resident_experts, const Expe
   touch_.record(layer, resident_experts, point);
 }
 
+interfaces::LayerPlacementInput PassPricer::resolved_layer_input(const OffloadPlan& plan, int layer,
+                                                                 const QuotedCandidate* quote) const {
+  interfaces::LayerPlacementInput input = layer_inputs_for(plan, *baked_, layer);
+  overlay_l2_layer_bytes(plan, *baked_, layer, quote, &input);
+  return input;
+}
+
+void PassPricer::collect_branch_points(const OffloadPlan& plan, const QuotedCandidate* quote, int rows_max,
+                                       int64_t ctx_max, std::vector<int>& row_edges,
+                                       std::vector<int64_t>& ctx_edges) const {
+  if (!branch_points_fn_ || !baked_) return;
+  const int layers = int(baked_->residency.size());
+  for (int l = 0; l < layers; ++l) {
+    const interfaces::LayerPlacementInput input = resolved_layer_input(plan, l, quote);
+    const interfaces::LayerWorkBranchPoints bp = branch_points_fn_(l, input, rows_max, ctx_max);
+    for (int r : bp.row_edges) {
+      if (r >= 1 && r <= rows_max) row_edges.push_back(r);
+    }
+    for (int64_t c : bp.ctx_edges) {
+      if (c >= 0 && c <= ctx_max) ctx_edges.push_back(c);
+    }
+  }
+}
+
+bool PassPricer::build_passes_work(const OffloadPlan& plan, std::span<const PassShape> passes,
+                                   const QuotedCandidate* quote,
+                                   std::vector<std::vector<interfaces::LayerWork>>& out, std::string* err) const {
+  out.clear();
+  if (passes.empty()) {
+    if (err) *err = "unmeasured scope: no passes to inspect";
+    return false;
+  }
+  const int layers = int(baked_->residency.size());
+  if (layers <= 0 || (!layer_work_ && !layer_work_into_)) {
+    if (err) *err = "unmeasured scope: no layer residency or layer work source";
+    return false;
+  }
+  out.resize(passes.size());
+  for (size_t pi = 0; pi < passes.size(); ++pi) {
+    const PassShape& shape = passes[pi];
+    if (!(shape.rows > 0) || shape.context_pos < 0) return false;
+    auto& work = out[pi];
+    work.resize(size_t(layers));
+    for (int l = 0; l < layers; ++l) {
+      interfaces::LayerPlacementInput input = resolved_layer_input(plan, l, quote);
+      const LayerStatic st =
+          (l >= 0 && size_t(l) < baked_->layer_static.size()) ? baked_->layer_static[size_t(l)] : LayerStatic{};
+      const int experts = std::max(0, st.experts);
+      interfaces::ExpertRowCounts routing;
+      if (experts > 0) {
+        const int resident = int(input.gpu_experts.size());
+        const ExpertTouch touch = touch_.expert_touch(l, resident, shape.rows);
+        if (touch.distinct < 0) return false;
+        routing.rows_per_expert.assign(size_t(layers), {});
+        routing.rows_per_expert[size_t(l)] = bound_rows_per_expert(
+            experts, st.top_k, shape.rows, input.gpu_experts, input.cold_expert_indices, touch);
+        routing.counted_by = (touch.kind == ExpertTouchKind::measured_mean) ? interfaces::BytesCountedBy::measurement
+                                                                            : interfaces::BytesCountedBy::bound;
+      }
+      interfaces::LayerWorkInput in;
+      in.layer_index = l;
+      in.placement = std::move(input);
+      in.shape.rows = shape.rows;
+      in.shape.context_pos = shape.context_pos;
+      in.shape.rows_per_pass = plan.rows_per_pass;
+      in.shape.cpu_threads = baked_->cpu_threads;
+      in.shape.weight_dtype = dtypes_.weight;
+      in.shape.compute_dtype = dtypes_.compute;
+      in.shape.kv_dtype = dtypes_.kv;
+      copy_fused_requests(*baked_, l, shape, in.shape);
+      if (experts > 0) in.expert_rows = &routing;
+      if (layer_work_into_) {
+        if (!layer_work_into_(l, in, work[size_t(l)], nullptr) || !work[size_t(l)].valid) return false;
+      } else {
+        auto lw = layer_work_(l, in);
+        if (!lw || !lw->valid) return false;
+        work[size_t(l)] = std::move(*lw);
+      }
+    }
+  }
+  return true;
+}
+
 PricedTime PassPricer::passes_time(const OffloadPlan& plan, std::span<const PassShape> passes,
-                                   std::vector<StageTimeBound>* bounds_out) const {
+                                   std::vector<StageTimeBound>* bounds_out, const QuotedCandidate* quote,
+                                   PassPricerScratch* scratch,
+                                   std::span<const interfaces::LayerPlacementInput> precomputed_inputs,
+                                   const std::string* precomputed_pkey) const {
   PricedTime out;
   if (passes.empty()) {
     out.missing = "unmeasured scope: no passes to price";
@@ -131,13 +275,17 @@ PricedTime PassPricer::passes_time(const OffloadPlan& plan, std::span<const Pass
     out.missing = "unmeasured scope: baked state holds no layer residency";
     return out;
   }
-  if (!layer_work_) {
+  if (!layer_work_ && !layer_work_into_) {
     out.missing = "unmeasured scope: no layer work source for layer work";
     return out;
   }
-  std::vector<std::vector<interfaces::LayerWork>> per_pass_work(passes.size());
-  std::vector<ChunkView> chunks;
-  chunks.reserve(passes.size());
+
+  PassPricerScratch local_scratch;
+  PassPricerScratch& sc = scratch ? *scratch : local_scratch;
+  if (sc.per_pass_work.size() < passes.size()) sc.per_pass_work.resize(passes.size());
+  sc.chunks.clear();
+  if (sc.routing.rows_per_expert.size() < size_t(layers)) sc.routing.rows_per_expert.resize(size_t(layers));
+
   bool any_estimate_routing = false;
   bool any_estimate_access = false;
   for (size_t pi = 0; pi < passes.size(); ++pi) {
@@ -146,58 +294,98 @@ PricedTime PassPricer::passes_time(const OffloadPlan& plan, std::span<const Pass
       out.missing = "unmeasured scope: pass needs positive rows and non-negative context";
       return out;
     }
-    auto& work = per_pass_work[pi];
-    work.reserve(size_t(layers));
+    auto& work = sc.per_pass_work[pi];
+    if (work.size() < size_t(layers)) work.resize(size_t(layers));
+    // Recycle existing stages from prior calls into stage_pool (preserving per-stage
+    // depends_on / cpu_items capacities without destroying or reallocating).
     for (int l = 0; l < layers; ++l) {
-      interfaces::LayerPlacementInput input = layer_inputs_for(plan, *baked_, l);
-      overlay_l2_layer_bytes(plan, *baked_, l, &input);
+      for (auto& st : work[size_t(l)].stages) sc.stage_pool.push_back(std::move(st));
+      work[size_t(l)].stages.clear();
+    }
+    for (int l = 0; l < layers; ++l) {
+      const interfaces::LayerPlacementInput* input_ptr = nullptr;
+      if (size_t(l) < precomputed_inputs.size()) {
+        input_ptr = &precomputed_inputs[size_t(l)];
+      } else {
+        sc.work_input.placement = resolved_layer_input(plan, l, quote);
+        input_ptr = &sc.work_input.placement;
+      }
       const LayerStatic st =
           (l >= 0 && size_t(l) < baked_->layer_static.size()) ? baked_->layer_static[size_t(l)] : LayerStatic{};
       const int experts = std::max(0, st.experts);
-      interfaces::ExpertRowCounts routing;
       if (experts > 0) {
-        const int resident = int(input.gpu_experts.size());
+        const int resident = int(input_ptr->gpu_experts.size());
         const ExpertTouch touch = touch_.expert_touch(l, resident, shape.rows);
         if (touch.distinct < 0) {
           out.missing = "unmeasured scope: unknown expert dims for layer " + std::to_string(l);
           return out;
         }
-        routing.rows_per_expert.assign(size_t(layers), {});
-        routing.rows_per_expert[size_t(l)] = bound_rows_per_expert(
-            experts, st.top_k, shape.rows, input.gpu_experts, input.cold_expert_indices, touch);
-        routing.counted_by = interfaces::BytesCountedBy::bound;
+        bound_rows_per_expert_into(experts, st.top_k, shape.rows, input_ptr->gpu_experts,
+                                   input_ptr->cold_expert_indices, touch, sc.routing.rows_per_expert[size_t(l)]);
+        sc.routing.counted_by = (touch.kind == ExpertTouchKind::measured_mean) ? interfaces::BytesCountedBy::measurement
+                                                                               : interfaces::BytesCountedBy::bound;
       }
-      interfaces::LayerWorkInput in;
-      in.layer_index = l;
-      in.placement = input;
-      in.shape.rows = shape.rows;
-      in.shape.context_pos = shape.context_pos;
-      in.shape.rows_per_pass = plan.rows_per_pass;
-      in.shape.cpu_threads = baked_->cpu_threads;
-      in.shape.weight_dtype = dtypes_.weight;
-      in.shape.compute_dtype = dtypes_.compute;
-      in.shape.kv_dtype = dtypes_.kv;
-      in.shape.attention_work = shape.attention_work;
-      if (experts > 0) in.expert_rows = &routing;
-      auto lw = layer_work_(l, in);
-      if (!lw) {
-        out.missing = "unmeasured scope: no layer work for layer " + std::to_string(l);
+      // Reuse sc.work_input to avoid copying LayerPlacementInput vectors when possible.
+      sc.work_input.layer_index = l;
+      if (input_ptr != &sc.work_input.placement) {
+        sc.work_input.placement.gpu_kv_positions = input_ptr->gpu_kv_positions;
+        sc.work_input.placement.cpu_kv_begin = input_ptr->cpu_kv_begin;
+        sc.work_input.placement.cpu_kv_end = input_ptr->cpu_kv_end;
+        sc.work_input.placement.write_kv_to_host = input_ptr->write_kv_to_host;
+        sc.work_input.placement.kv_bytes_per_pos = input_ptr->kv_bytes_per_pos;
+        sc.work_input.placement.gpu_experts.assign(input_ptr->gpu_experts.begin(), input_ptr->gpu_experts.end());
+        sc.work_input.placement.cold_expert_indices.assign(input_ptr->cold_expert_indices.begin(),
+                                                           input_ptr->cold_expert_indices.end());
+        sc.work_input.placement.cold_path = input_ptr->cold_path;
+        sc.work_input.placement.stream_weights = input_ptr->stream_weights;
+        sc.work_input.placement.weight_on_disk = input_ptr->weight_on_disk;
+        sc.work_input.placement.weight_pageable_host = input_ptr->weight_pageable_host;
+        sc.work_input.placement.weight_upload_bytes = input_ptr->weight_upload_bytes;
+        sc.work_input.placement.host_staging_bytes = input_ptr->host_staging_bytes;
+        sc.work_input.placement.disk_read_bytes = input_ptr->disk_read_bytes;
+        sc.work_input.placement.measured_gpu_pcie_kv_positions = input_ptr->measured_gpu_pcie_kv_positions;
+        sc.work_input.placement.measured_cpu_positions = input_ptr->measured_cpu_positions;
+      }
+      sc.work_input.shape.rows = shape.rows;
+      sc.work_input.shape.context_pos = shape.context_pos;
+      sc.work_input.shape.rows_per_pass = plan.rows_per_pass;
+      sc.work_input.shape.cpu_threads = baked_->cpu_threads;
+      sc.work_input.shape.weight_dtype = dtypes_.weight;
+      sc.work_input.shape.compute_dtype = dtypes_.compute;
+      sc.work_input.shape.kv_dtype = dtypes_.kv;
+      copy_fused_requests(*baked_, l, shape, sc.work_input.shape);
+      sc.work_input.expert_rows = (experts > 0) ? &sc.routing : nullptr;
+
+      interfaces::LayerWork& dst = work[size_t(l)];
+      if (layer_work_into_) {
+        if (!layer_work_into_(l, sc.work_input, dst, &sc.stage_pool)) {
+          out.missing = "unmeasured scope: no layer work for layer " + std::to_string(l);
+          return out;
+        }
+      } else {
+        auto lw = layer_work_(l, sc.work_input);
+        if (!lw) {
+          out.missing = "unmeasured scope: no layer work for layer " + std::to_string(l);
+          return out;
+        }
+        dst = std::move(*lw);
+      }
+      if (!dst.valid) {
+        out.missing = "unmeasured scope: invalid layer work for layer " + std::to_string(l) + ": " + dst.error;
         return out;
       }
-      if (!lw->valid) {
-        out.missing = "unmeasured scope: invalid layer work for layer " + std::to_string(l) + ": " + lw->error;
-        return out;
-      }
-      if (lw->routing_counted_by == interfaces::BytesCountedBy::estimate) any_estimate_routing = true;
-      if (lw->access_pattern_counted_by == interfaces::BytesCountedBy::estimate) any_estimate_access = true;
-      work.push_back(std::move(*lw));
+      if (dst.routing_counted_by == interfaces::BytesCountedBy::estimate) any_estimate_routing = true;
+      if (dst.access_pattern_counted_by == interfaces::BytesCountedBy::estimate) any_estimate_access = true;
     }
-    chunks.push_back(ChunkView{shape.context_pos, shape.context_pos + shape.rows, shape.rows, &work, int(pi)});
+    // Truncate extra tail slots only if a prior call had more layers (never happens on one table).
+    if (work.size() > size_t(layers)) work.resize(size_t(layers));
+    sc.chunks.push_back(ChunkView{shape.context_pos, shape.context_pos + shape.rows, shape.rows, &work, int(pi)});
   }
+  static const std::string kUnitTag = "unit";
   PhasePrice priced =
-      price_chunks(chunks, plan, buffer_count_, filtered_speed_, series_index_, /*peaks=*/nullptr,
-                   passes.front().phase, /*candidate_id=*/"unit", /*scope=*/"unit", baked_->cpu_threads,
-                   /*diffs=*/nullptr);
+      price_chunks(sc.chunks, plan, buffer_count_, filtered_speed_, series_index_, /*peaks=*/nullptr,
+                   passes.front().phase, kUnitTag, kUnitTag, baked_->cpu_threads, /*diffs=*/nullptr, &time_,
+                   &sc.schedule, /*collect_bounds=*/bounds_out != nullptr, precomputed_pkey);
   if (!priced.ok) {
     out.missing = priced.reason.empty() ? "unmeasured scope: pass has no price" : priced.reason;
     return out;
@@ -210,8 +398,8 @@ PricedTime PassPricer::passes_time(const OffloadPlan& plan, std::span<const Pass
 }
 
 PricedTime PassPricer::pass_time(const OffloadPlan& plan, const PassShape& shape,
-                                 std::vector<StageTimeBound>* bounds_out) const {
-  return passes_time(plan, std::span<const PassShape>(&shape, 1), bounds_out);
+                                 std::vector<StageTimeBound>* bounds_out, const QuotedCandidate* quote) const {
+  return passes_time(plan, std::span<const PassShape>(&shape, 1), bounds_out, quote);
 }
 
 std::vector<SeriesBreakpoint> PassPricer::breakpoints() const {

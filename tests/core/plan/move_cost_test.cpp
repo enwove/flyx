@@ -130,10 +130,51 @@ void shrink_and_grow() {
         "the table records which implementation built it");
 }
 
+void return_graph_matches_exact_destination_shape() {
+  // Backlog #1: cached graph with same experts_per_layer but DIFFERENT
+  // rows_per_pass, cold_path, or order must NOT waive return graph_capture_ms!
+  plan::SpeedTable speed = speed_with_residency();
+  plan::TimeSource time(speed, plan::BatchKind::single);
+  plan::MoveCost moves(time);
+  plan::BakedState b = baked(8);
+  plan::OffloadPlan cached_narrow = plan(8);
+  cached_narrow.rows_per_pass = 1;  // cached at width 1, NOT width 64
+  b.cached_graph_plans = {cached_narrow};
+
+  // Returning from plan(4, width=64) without return_graph_plan checks destination
+  // plan(8, width=64) -> NOT cached -> MUST pay grow (0.7) + capture (0.5) = 1.2!
+  const plan::PricedTime uncached_shape = moves.ms(plan(4), b);
+  check(uncached_shape.ok && near(uncached_shape.ms, 0.7 + 0.5),
+        "cached narrow graph at same experts_per_layer does NOT waive capture for wide destination");
+
+  // Setting return_graph_plan = cached_narrow (width=1) matches exact destination shape -> 0.7 only!
+  b.return_graph_plan = cached_narrow;
+  const plan::PricedTime matched_shape = moves.ms(plan(4), b);
+  check(matched_shape.ok && near(matched_shape.ms, 0.7),
+        "exact return_graph_plan match waives return graph capture");
+
+  // Differing cold_path on return_graph_plan does NOT match cached graph -> pays capture!
+  plan::OffloadPlan diff_cold = cached_narrow;
+  diff_cold.cold_path = interfaces::ColdExpertPath::cpu;
+  b.return_graph_plan = diff_cold;
+  const plan::PricedTime bad_cold = moves.ms(plan(4), b);
+  check(bad_cold.ok && near(bad_cold.ms, 0.7 + 0.5),
+        "mismatched cold_path on return_graph_plan pays return graph capture");
+
+  // Differing order on return_graph_plan does NOT match cached graph -> pays capture!
+  plan::OffloadPlan diff_order = cached_narrow;
+  diff_order.order = interfaces::PrefillOrder::layer_by_layer;
+  b.return_graph_plan = diff_order;
+  const plan::PricedTime bad_order = moves.ms(plan(4), b);
+  check(bad_order.ok && near(bad_order.ms, 0.7 + 0.5),
+        "mismatched order on return_graph_plan pays return graph capture");
+}
+
 }  // namespace
 
 int main() {
   stay_moves_and_single_capture();
   shrink_and_grow();
+  return_graph_matches_exact_destination_shape();
   return flyx::test::finish("move_cost_test");
 }

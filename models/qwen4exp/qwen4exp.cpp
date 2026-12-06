@@ -99,6 +99,11 @@ class Decoder final : public Model {
   }
   void build(const ModelFile& file, const ModelOptions& options);
   interfaces::LayerWork layer_work(const interfaces::LayerWorkInput& in) const override;
+  bool layer_work_into(const interfaces::LayerWorkInput& in, interfaces::LayerWork& out,
+                       std::vector<interfaces::WorkStage>* stage_pool = nullptr) const override;
+  interfaces::LayerWorkBranchPoints layer_work_branch_points(int layer_index,
+                                                             const interfaces::LayerPlacementInput& placement,
+                                                             int rows_max, int64_t ctx_max) const override;
   std::vector<flyx_node> prefill_program() const override {
     auto p = trunk_;
     drafters_reg_.emit_contexts(&p);
@@ -760,8 +765,8 @@ void Decoder::build(const ModelFile& file, const ModelOptions& options) {
 // entry point inspects only the real per-layer flyx_blocks and tensor views
 // for in.layer_index, fills the shared LayerDims, and calls the shared
 // per-block-kind formulas. No per-model dims, no per-model formula copies.
-interfaces::LayerWork Decoder::layer_work(const interfaces::LayerWorkInput& in) const {
-  interfaces::LayerWork out;
+bool Decoder::layer_work_into(const interfaces::LayerWorkInput& in, interfaces::LayerWork& out,
+                              std::vector<interfaces::WorkStage>* stage_pool) const {
   out.layer_index = in.layer_index;
   out.rows = in.shape.rows;
   out.context_pos = in.shape.context_pos;
@@ -769,7 +774,7 @@ interfaces::LayerWork Decoder::layer_work(const interfaces::LayerWorkInput& in) 
     out.valid = false;
     out.error = "layer " + std::to_string(in.layer_index) + " out of range (0.." +
                 std::to_string(int(layer_blocks_.size()) - 1) + ")";
-    return out;
+    return true;
   }
   const LayerBlocks& lb = layer_blocks_[size_t(in.layer_index)];
   const flyx_block& mixer = desc().blocks[lb.mixer];
@@ -917,9 +922,38 @@ interfaces::LayerWork Decoder::layer_work(const interfaces::LayerWorkInput& in) 
   if (bad_kind) {
     out.valid = false;
     out.error = "layer " + std::to_string(in.layer_index) + " has an unsupported block kind";
-    return out;
+    return true;
   }
-  return build_layer_work(in, dims);
+  build_layer_work_into(in, dims, out, stage_pool);
+  return true;
+}
+
+interfaces::LayerWork Decoder::layer_work(const interfaces::LayerWorkInput& in) const {
+  interfaces::LayerWork out;
+  layer_work_into(in, out, nullptr);
+  return out;
+}
+
+interfaces::LayerWorkBranchPoints Decoder::layer_work_branch_points(int layer_index,
+                                                                    const interfaces::LayerPlacementInput& placement,
+                                                                    int rows_max, int64_t ctx_max) const {
+  if (layer_index < 0 || size_t(layer_index) >= layer_blocks_.size()) return {};
+  const LayerBlocks& lb = layer_blocks_[size_t(layer_index)];
+  const flyx_block& mixer = desc().blocks[lb.mixer];
+  interfaces::LayerDims dims;
+  dims.hidden = h_;
+  if (mixer.kind == FLYX_BLOCK_GDN) {
+    dims.recurrent = true;
+  } else if (mixer.kind == FLYX_BLOCK_ATTN) {
+    const flyx_attn_block& a = mixer.attn;
+    dims.sliding_window = a.window;
+    if (a.has_indexer && a.group_size > 0) {
+      dims.qsa_sink = sink_size_;
+      dims.qsa_keep = a.token_budget / a.group_size;
+      dims.qsa_group = a.group_size;
+    }
+  }
+  return models::layer_work_branch_points(dims, placement, rows_max, ctx_max);
 }
 
 std::unique_ptr<Model> open(const ModelFile& file, const ModelOptions& options, std::string*) {

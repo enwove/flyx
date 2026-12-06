@@ -31,6 +31,7 @@ struct LayerStatic {
   int experts = 0;               // routed experts of this MoE layer (0: dense)
   int top_k = 0;                 // routed experts each row touches (MoE layers)
   double kv_bytes_per_pos = 0;   // K/V bytes of one position of this layer
+  int sliding_window = 0;        // > 0: sliding-window attention layer
   bool write_kv_to_host = false;     // newly generated KV writes to host (PCIe D2H)
   bool weight_on_disk = false;       // non-resident weights live on disk
   bool weight_pageable_host = false; // non-resident weights stage from pageable RAM
@@ -90,11 +91,27 @@ struct BakedState {
   // seq_limits, fresh_passes/first_long_pass region).
   PassRules split_rules;
   // Plans with a captured CUDA graph: a plan in this set pays no graph
-  // capture on a move to it (MoveCost). Compared by OffloadPlan equality.
+  // capture on a move to it (MoveCost). Compared by (experts, rows, cold_path, order).
   std::vector<OffloadPlan> cached_graph_plans;
+  // Exact destination graph plan at end_residency for return graph-capture checks
+  // (when unset, return checks the departing plan's shape at end_residency).
+  std::optional<OffloadPlan> return_graph_plan;
 
   const std::vector<LayerResidency>& effective_end_residency() const {
     return end_residency.empty() ? residency : end_residency;
+  }
+
+  // Per-layer KV device-position boundary for `session` (falls back to the
+  // baked residency's boundary when no per-session layout overrides it).
+  int session_kv_device_positions(uint64_t session, int layer) const {
+    if (session < session_kv_layouts.size() && layer >= 0 &&
+        size_t(layer) < session_kv_layouts[size_t(session)].size()) {
+      return std::max(0, session_kv_layouts[size_t(session)][size_t(layer)]);
+    }
+    if (layer >= 0 && size_t(layer) < residency.size()) {
+      return std::max(0, residency[size_t(layer)].kv_device_positions);
+    }
+    return 0;
   }
 
   bool operator==(const BakedState&) const = default;
