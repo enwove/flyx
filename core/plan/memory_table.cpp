@@ -6,6 +6,7 @@
 // capacity bytes come from backend ABI quotes; core never sums raw weight
 // bytes.
 #include "core/plan/memory_table.h"
+#include "core/plan/expert_touch.h"
 
 #include <algorithm>
 #include <atomic>
@@ -250,6 +251,89 @@ std::optional<MemoryNeeded::CandidateQuote::MemoryToReserve> MemoryNeeded::Candi
   out.pinned = sat_add(pinned_ram_bytes, out.session_pinned);
   out.pageable = sat_add(pageable_ram_bytes, out.session_pageable);
   return out;
+}
+
+bool MemoryNeeded::CandidateQuote::fits_vram(uint64_t free_vram,
+                                             std::optional<uint64_t> return_fence_override,
+                                             std::optional<int> override_sessions,
+                                             std::string* refuse_reason) const {
+  auto sat_add = [](uint64_t a, uint64_t b) -> uint64_t {
+    return a > UINT64_MAX - b ? UINT64_MAX : a + b;
+  };
+  const auto need = memory_to_reserve(refuse_reason, override_sessions);
+  if (!need) return false;
+  const uint64_t fence = return_fence_override.has_value()
+                             ? std::max(*return_fence_override, need->return_fence)
+                             : need->return_fence;
+  const bool is_cold_open = pre_open || !prior_candidate_id.has_value();
+  if (is_cold_open) {
+    if (sat_add(need->device_admission, fence) > free_vram) {
+      if (refuse_reason) *refuse_reason = "cold admission plus return fence exceeds free_vram";
+      return false;
+    }
+    return true;
+  }
+  const bool is_stay = (*prior_candidate_id == candidate_id);
+  if (is_stay) {
+    // Loaded stay: resident weights, session, and workspace are already in VRAM
+    // (new_workspace_bytes == 0, session_growth_bytes == 0). Only incremental
+    // upload (0 for a stay) + return fence must fit in current free_vram.
+    const uint64_t inc_peak = sat_add(upload_bytes.value_or(0), fence);
+    if (inc_peak > free_vram) {
+      if (refuse_reason) *refuse_reason = "stay incremental peak plus return fence exceeds free_vram";
+      return false;
+    }
+    return true;
+  }
+  if (!upload_bytes.has_value()) {
+    if (refuse_reason) *refuse_reason = "unknown upload_bytes: post-open transition requires explicit upload_bytes";
+    return false;
+  }
+  const uint64_t inc_peak = sat_add(sat_add(*upload_bytes, need->new_workspace_bytes),
+                                    sat_add(need->session_growth_bytes, fence));
+  if (inc_peak > free_vram) {
+    if (refuse_reason) *refuse_reason = "incremental coexistence peak plus return fence exceeds free_vram";
+    return false;
+  }
+  return true;
+}
+
+bool MemoryNeeded::CandidateQuote::fits_settle_vram(uint64_t free_vram,
+                                                    std::optional<uint64_t> return_fence_override,
+                                                    std::string* refuse_reason) const {
+  auto sat_add = [](uint64_t a, uint64_t b) {
+    return a > UINT64_MAX - b ? UINT64_MAX : a + b;
+  };
+  if (pre_open) {
+    if (refuse_reason) *refuse_reason = "pre-open reservation cannot call settle_return";
+    return false;
+  }
+  const auto need = memory_to_reserve(refuse_reason);
+  if (!need) return false;
+  if (return_fence_override.has_value() && return_bytes.has_value() &&
+      *return_fence_override < need->return_fence) {
+    if (refuse_reason) *refuse_reason = "insufficient return reservation: below quote return_bytes";
+    return false;
+  }
+  const uint64_t fence = return_fence_override.has_value()
+                             ? std::max(*return_fence_override, need->return_fence)
+                             : need->return_fence;
+  if (fence == 0) {
+    if (refuse_reason) *refuse_reason = "no return space fenced: nothing to settle";
+    return false;
+  }
+  if (!upload_bytes.has_value()) {
+    if (refuse_reason) *refuse_reason = "unknown upload_bytes: settle_return requires explicit quoted upload_bytes";
+    return false;
+  }
+  const uint64_t settle_peak = sat_add(sat_add(*upload_bytes, need->new_workspace_bytes), need->session_growth_bytes);
+  if (settle_peak > free_vram) {
+    if (refuse_reason) {
+      *refuse_reason = "settle device headroom short: upload, workspace, and session growth exceed backend";
+    }
+    return false;
+  }
+  return true;
 }
 
 namespace {
@@ -991,8 +1075,24 @@ std::optional<MemoryNeeded::CandidateQuote> MemoryTable::validated_plan_for_appl
   return resolved;
 }
 
-bool MemoryTable::is_current(const MemoryNeeded& quote) const {
-  if (!check_for_memory_changes()) return false;
+std::vector<MemoryNeeded::CandidateQuote> MemoryTable::issued_bills() const {
+  sync_issued_quotes_epoch();
+  std::vector<MemoryNeeded::CandidateQuote> out;
+  out.reserve(issued_quotes_.size());
+  for (const auto& [id, bill] : issued_quotes_) out.push_back(bill);
+  return out;
+}
+
+std::optional<QuoteRequest> MemoryTable::issued_request(const std::string& quote_id) const {
+  sync_issued_quotes_epoch();
+  const auto it = issued_requests_.find(quote_id);
+  if (it == issued_requests_.end()) return std::nullopt;
+  return it->second;
+}
+
+std::optional<MemoryTable::AvailableMemory> MemoryTable::cached_resources() const { return last_snapshot_; }
+
+bool MemoryTable::is_current(const MemoryNeeded& quote) const {  if (!check_for_memory_changes()) return false;
   sync_issued_quotes_epoch();
   if (quote.quote_version != epoch_) return false;
   if (quote.candidates.empty()) return false;
@@ -1552,6 +1652,11 @@ std::optional<MemoryNeeded> MemoryTable::quote_one(const QuoteRequest& req,
   qc.prior_candidate_id = req.current_candidate_id;
   qc.prior_layout_matches = same_layout_as_prior;
   qc.shadow_only = shadow_only_;
+  if (backend_.host_kv_copy_bytes_per_pos) {
+    if (auto widths = backend_.host_kv_copy_bytes_per_pos(req)) {
+      qc.layer_host_kv_copy_bytes_per_pos = std::move(*widths);
+    }
+  }
   qc.quote_id = qc.make_quote_id();
   out.candidates = {qc};
   // Host totals AFTER folding every target, MTP, drafter, PLE, and disk
@@ -1848,7 +1953,16 @@ std::optional<MemoryNeeded> MemoryTable::quote_supported_candidates(const Candid
     with_opts.pre_open = opts.pre_open;
     with_opts.return_bytes = opts.return_bytes;
     with_opts.borrow_target = opts.borrow_target;
-    if (match && match->current_candidate_id) with_opts.current_candidate_id = match->current_candidate_id;
+    if (opts.current_candidate_id.has_value()) {
+      with_opts.current_candidate_id = opts.current_candidate_id;
+    } else if (match && match->current_candidate_id) {
+      with_opts.current_candidate_id = match->current_candidate_id;
+    }
+    if (opts.source_layout.has_value()) {
+      with_opts.source_layout = opts.source_layout;
+    } else if (match && match->source_layout) {
+      with_opts.source_layout = match->source_layout;
+    }
     filtered.push_back(with_opts);
   }
   if (filtered.empty())
@@ -1876,431 +1990,6 @@ std::optional<MemoryNeeded> MemoryTable::quote_supported_candidates(const flyx_s
   if (!supported || supported->empty())
     return refuse("no supported candidates quote: backend placement list unknown, never guessed");
   return memory_needed_many(*supported, refuse_reason);
-}
-
-namespace {
-
-// Target-layer LayerWork covers the target matrix only. MTP tail rows,
-// external drafters, PLE lookup tables (RAM or disk), and the vision encoder
-// carry their own bills: where any of them is present its work is not modeled
-// here, so the quote ranks labeled estimate and never authorizes execution.
-bool backend_has_non_target_parts(const MemoryNeeded::CandidateQuote& bills) {
-  if (bills.mtp_ram_bytes > 0 || bills.drafter_ram_bytes > 0 || bills.ple_ram_bytes > 0 ||
-      bills.vision_ram_bytes > 0)
-    return true;
-  if (bills.mtp_prefill_context_pcie_traffic || bills.mtp_decode_context_pcie_traffic ||
-      bills.mtp_decode_predict_pcie_traffic)
-    return true;
-  if (!bills.drafter_pcie_traffic.empty()) return true;
-  if (bills.ple_prefill_pcie_traffic || bills.ple_decode_pcie_traffic || bills.ple_prefill_disk_reads ||
-      bills.ple_decode_disk_reads)
-    return true;
-  if (bills.vision_prefill_pcie_traffic) return true;
-  return false;
-}
-
-// Worst of the L2 bill provenance tags, mapped onto the L3 vocabulary:
-// estimate dominates (anything guessed labels the whole quote estimated and
-// never authorizes execution), then measurement, else backend_formula.
-interfaces::BytesCountedBy worst_l3_counted(
-    const MemoryNeeded::CandidateQuote& bills) {
-  using Nested = MemoryNeeded::CandidateQuote::BytesCountedBy;
-  auto rank = [](Nested c) {
-    switch (c) {
-      case Nested::estimate:
-        return 2;
-      case Nested::measurement:
-        return 1;
-      case Nested::backend_formula:
-        return 0;
-    }
-    return 0;
-  };
-  int worst = 0;
-  auto note = [&](Nested c) { worst = std::max(worst, rank(c)); };
-  auto note_opt = [&](const auto& term) {
-    if (term) note(term->counted_by);
-  };
-  note_opt(bills.qsa_decode_pcie_traffic);
-  note_opt(bills.qsa_prefill_pcie_traffic);
-  note_opt(bills.mtp_prefill_context_pcie_traffic);
-  note_opt(bills.mtp_decode_context_pcie_traffic);
-  note_opt(bills.mtp_decode_predict_pcie_traffic);
-  for (const auto& d : bills.drafter_pcie_traffic) {
-    note(d.prefill_pcie_traffic.counted_by);
-    note(d.decode_pcie_traffic.counted_by);
-  }
-  note_opt(bills.main_model_non_expert_prefill_pcie_traffic);
-  note_opt(bills.main_model_non_expert_decode_pcie_traffic);
-  note_opt(bills.ple_prefill_pcie_traffic);
-  note_opt(bills.ple_decode_pcie_traffic);
-  note_opt(bills.ple_prefill_disk_reads);
-  note_opt(bills.ple_decode_disk_reads);
-  note_opt(bills.vision_prefill_pcie_traffic);
-  if (backend_has_non_target_parts(bills)) worst = std::max(worst, 2);
-  switch (worst) {
-    case 2:
-      return interfaces::BytesCountedBy::estimate;
-    case 1:
-      return interfaces::BytesCountedBy::measurement;
-    default:
-      return interfaces::BytesCountedBy::backend_formula;
-  }
-}
-
-// Canonical first-N residency for a candidate: the first gpu_experts experts
-// of each MoE layer stay resident (expert bytes are uniform within a layer
-// group, so which N is canonical never changes the bill), the first
-// gpu_layers dense layers stay resident.
-void candidate_residency(const std::vector<MemoryEntry>& entries, int layer, int gpu_layers,
-                         int gpu_experts_per_layer, std::vector<int>* gpu_experts,
-                         std::vector<int>* cold_experts, bool* dense_resident) {
-  gpu_experts->clear();
-  cold_experts->clear();
-  *dense_resident = layer < gpu_layers;
-  int width = 0;
-  for (const auto& e : entries) {
-    if (e.layer != layer || e.drafter_id >= 0) continue;
-    if (e.kind != MemoryEntry::Kind::moe_expert) continue;
-    width = std::max(width, e.expert + 1);
-  }
-  for (int e = 0; e < width; ++e) {
-    if (e < gpu_experts_per_layer) {
-      gpu_experts->push_back(e);
-    } else {
-      cold_experts->push_back(e);
-    }
-  }
-}
-
-}  // namespace
-
-std::optional<CandidateQuote> MemoryTable::issue_rank_quote(
-    const MemoryNeeded::CandidateQuote& bills, const RankQuoteGeometry& geo, const LayerWorkSource& work,
-    std::string* refuse_reason) const {
-  auto refuse = [&](const std::string& reason) -> std::optional<CandidateQuote> {
-    if (refuse_reason) *refuse_reason = reason;
-    return std::nullopt;
-  };
-  if (!work) return refuse("no layer work source: L3 LayerWork comes from the model, never invented in L2");
-  if (geo.prompt_rows < 0 || geo.reused_prefix < 0 || geo.remaining_decode_tokens < 0)
-    return refuse("negative prompt or decode span");
-  if (geo.cpu_threads < 1) return refuse("non-positive cpu_threads");
-  const bool needs_decode = geo.remaining_decode_tokens > 0;
-  if (needs_decode) {
-    if (geo.decode_rows <= 0) return refuse("decode span without positive decode_rows");
-    if (!std::isfinite(geo.tokens_per_round) || geo.tokens_per_round <= 0)
-      return refuse("decode span without positive measured tokens_per_round");
-  }
-  if (!bills.workspace_quoted) return refuse("workspace not quoted for candidate: pass buffers unknown, never 0");
-  // Authority: the presented bill must equal the stored issued bill at this epoch.
-  sync_issued_quotes_epoch();
-  if (bills.quote_version != epoch_)
-    return refuse("stale quote epoch: bill at " + std::to_string(bills.quote_version) + ", table at " +
-                  std::to_string(epoch_));
-  const auto stored = issued_quotes_.find(bills.quote_id);
-  if (stored == issued_quotes_.end())
-    return refuse("unknown quote_id: not issued by L2 at current epoch");
-  if (!(stored->second == bills))
-    return refuse("quote reference mismatch: presented bill differs from the L2-issued bill");
-  if (bills.rows_per_pass <= 0 && geo.prompt_rows > 0)
-    return refuse("no legal rows_per_pass enumerated for candidate");
-
-  Placement placement;
-  placement.gpu_layers = bills.gpu_layers;
-  placement.gpu_experts_per_layer = bills.gpu_experts_per_layer;
-  placement.rows_per_pass = bills.rows_per_pass;
-  placement.order = bills.order;
-  placement.cold_path = bills.cold_path;
-  placement.gpu_kv_positions = bills.device_positions;
-  placement.cpu_attention_positions = bills.hosted_copies;
-  placement.device_positions = bills.device_positions;
-  placement.hosted_copies = bills.hosted_copies;
-  placement.kv_full_precision_rows = bills.kv_full_precision_rows;
-
-  const bool capacity_known = last_snapshot_.has_value();
-  bool fits = false;
-  if (capacity_known) {
-    const AvailableMemory& snap = *last_snapshot_;
-    uint64_t admission = 0;
-    if (checked_add3_u64(bills.device_bytes, bills.session.device_bytes, bills.workspace_bytes, &admission) &&
-        admission <= snap.free_vram) {
-      fits = true;
-      const auto rank_need = bills.memory_to_reserve(nullptr);
-      const uint64_t pinned_need =
-          rank_need ? rank_need->new_pinned : sat_add_u64(bills.pinned_ram_bytes, bills.session.pinned_ram_bytes);
-      const uint64_t pageable_need = sat_add_u64(bills.pageable_ram_bytes, bills.session.pageable_ram_bytes);
-      if (snap.pinned_host_budget && *snap.pinned_host_budget != UINT64_MAX &&
-          pinned_need > *snap.pinned_host_budget)
-        fits = false;
-      if (snap.pageable_host_budget && *snap.pageable_host_budget != UINT64_MAX &&
-          pageable_need > *snap.pageable_host_budget)
-        fits = false;
-      if (snap.total_host_budget && *snap.total_host_budget != UINT64_MAX &&
-          sat_add_u64(pinned_need, pageable_need) > *snap.total_host_budget)
-        fits = false;
-    }
-  }
-
-  std::optional<int> buffer_count;
-  if (backend_.weight_buffer_slots) buffer_count = backend_.weight_buffer_slots();
-
-  // Per-layer L2 placement inputs from the candidate bills + matrix cells.
-  const int layers = target_weight_layers(entries_);
-  const uint64_t kv_bytes_per_pos = shape_.kv_bytes_per_token();
-  auto layer_input = [&](int l, int rows, int context_pos,
-                         std::string* why) -> std::optional<interfaces::LayerWorkInput> {
-    interfaces::LayerWorkInput in;
-    in.layer_index = l;
-    in.shape.rows = rows;
-    in.shape.context_pos = context_pos;
-    in.shape.rows_per_pass = bills.rows_per_pass;
-    in.shape.attention_q_tile_rows = 0;  // untiled host-KV fetch; the tiled backend hook lands in PR 3
-    in.shape.cpu_threads = geo.cpu_threads;
-    in.shape.weight_dtype = FLYX_DT_BF16;
-    in.shape.compute_dtype = FLYX_DT_BF16;
-    in.shape.kv_dtype = FLYX_DT_BF16;
-    in.placement.gpu_kv_positions = bills.device_positions;
-    in.placement.cpu_kv_begin = 0;
-    in.placement.cpu_kv_end = bills.hosted_copies;
-    in.placement.write_kv_to_host = bills.hosted_copies > 0;
-    in.placement.kv_bytes_per_pos = double(kv_bytes_per_pos);
-    std::vector<int> gpu_experts, cold_experts;
-    bool dense_resident = true;
-    candidate_residency(entries_, l, bills.gpu_layers, bills.gpu_experts_per_layer, &gpu_experts, &cold_experts,
-                        &dense_resident);
-    in.placement.gpu_experts = gpu_experts;
-    in.placement.cold_expert_indices = cold_experts;
-    in.placement.cold_path = bills.cold_path;
-    // Weight streaming from the matrix cells' locations: host cells stream.
-    // MTP tail rows count as target weight cells here (their predict work is
-    // priced by the provider; the quote stays estimate-labeled regardless).
-    uint64_t upload = 0, staging = 0, disk = 0;
-    bool pageable = false, on_disk = false, streamed = false;
-    bool has_dense = false;
-    auto note_host_cell = [&](const MemoryEntry& e) {
-      streamed = true;
-      upload = sat_add_u64(upload, e.bytes);
-      if (e.location == MemoryLocation::pageable_ram) {
-        pageable = true;
-        staging = sat_add_u64(staging, e.bytes);
-      } else if (e.location == MemoryLocation::disk) {
-        on_disk = true;
-        disk = sat_add_u64(disk, e.bytes);
-      }
-    };
-    for (const auto& e : entries_) {
-      if (e.layer != l || e.drafter_id >= 0) continue;
-      if (e.kind == MemoryEntry::Kind::moe_expert) {
-        if (e.location != MemoryLocation::gpu) note_host_cell(e);
-      } else if (e.kind == MemoryEntry::Kind::whole_layer || e.kind == MemoryEntry::Kind::mtp_layer) {
-        has_dense = true;
-        if (e.location != MemoryLocation::gpu) note_host_cell(e);
-      }
-    }
-    if (!has_dense) {
-      // No dense/MTP cell and no MoE width: the layer is absent from the matrix.
-      bool any_cell = false;
-      for (const auto& e : entries_) {
-        if (e.layer == l && e.drafter_id < 0 &&
-            (e.kind == MemoryEntry::Kind::moe_expert || e.kind == MemoryEntry::Kind::whole_layer ||
-             e.kind == MemoryEntry::Kind::mtp_layer)) {
-          any_cell = true;
-          break;
-        }
-      }
-      if (!any_cell) {
-        if (why) *why = "layer " + std::to_string(l) + " has no target weight cell in the L2 matrix";
-        return std::nullopt;
-      }
-    }
-    in.placement.stream_weights = streamed;
-    in.placement.weight_on_disk = on_disk;
-    in.placement.weight_pageable_host = pageable;
-    in.placement.weight_upload_bytes = streamed ? std::optional<double>(double(upload)) : std::nullopt;
-    in.placement.host_staging_bytes = staging > 0 ? std::optional<double>(double(staging)) : std::nullopt;
-    in.placement.disk_read_bytes = disk > 0 ? std::optional<double>(double(disk)) : std::nullopt;
-    return in;
-  };
-
-  auto build_layers = [&](int rows, int context_pos,
-                          std::string* why) -> std::optional<std::vector<interfaces::LayerWork>> {
-    std::vector<interfaces::LayerWork> out;
-    out.reserve(size_t(layers));
-    // Uniform routing prior for the pass width, labeled estimate (router-
-    // measured counts arrive with the PR 3 router sampler).
-    interfaces::ExpertRowCounts routing;
-    routing.counted_by = interfaces::BytesCountedBy::estimate;
-    routing.rows_per_expert.assign(size_t(layers), {});
-    for (int l = 0; l < layers; ++l) {
-      int width = 0;
-      for (const auto& e : entries_) {
-        if (e.layer == l && e.drafter_id < 0 && e.kind == MemoryEntry::Kind::moe_expert)
-          width = std::max(width, e.expert + 1);
-      }
-      if (width <= 0) continue;
-      const int top_k = shape_.topk > 0 ? shape_.topk : 1;
-      routing.rows_per_expert[size_t(l)].assign(size_t(width), double(rows) * double(top_k) / double(width));
-    }
-    for (int l = 0; l < layers; ++l) {
-      std::string layer_why;
-      auto in = layer_input(l, rows, context_pos, &layer_why);
-      if (!in) {
-        if (why) *why = layer_why;
-        return std::nullopt;
-      }
-      in->expert_rows = &routing;
-      auto lw = work(*in);
-      if (!lw) {
-        if (why) *why = "no layer work for layer " + std::to_string(l) + ": model hook unknown, never invented";
-        return std::nullopt;
-      }
-      if (!lw->valid) {
-        if (why) *why = "invalid layer work for layer " + std::to_string(l) + ": " + lw->error;
-        return std::nullopt;
-      }
-      if (lw->stages.empty()) {
-        if (why) *why = "layer " + std::to_string(l) + " quotes no stage work: refused, never ranked at 0 ms";
-        return std::nullopt;
-      }
-      out.push_back(std::move(*lw));
-    }
-    return out;
-  };
-
-  PhaseQuote prefill;
-  prefill.placement = placement;
-  prefill.capacity_known = capacity_known;
-  prefill.fits = fits;
-  prefill.device_bytes = bills.device_bytes;
-  prefill.host_pinned_bytes = bills.pinned_ram_bytes;
-  prefill.host_pageable_bytes = bills.pageable_ram_bytes;
-  prefill.workspace_bytes = bills.workspace_bytes;
-  prefill.buffer_count = buffer_count;
-  {
-    int pos = geo.reused_prefix;
-    int left = geo.prompt_rows;
-    while (left > 0) {
-      const int take = std::min(left, bills.rows_per_pass);
-      std::string why;
-      auto layers_work = build_layers(take, pos, &why);
-      if (!layers_work) return refuse(why);
-      PassWorkQuote pass;
-      pass.context_pos = pos;
-      pass.rows = take;
-      pass.layers = std::move(*layers_work);
-      prefill.passes.push_back(std::move(pass));
-      pos += take;
-      left -= take;
-    }
-  }
-
-  PhaseQuote decode;
-  decode.placement = placement;
-  decode.capacity_known = capacity_known;
-  decode.fits = fits;
-  decode.device_bytes = bills.device_bytes;
-  decode.host_pinned_bytes = bills.pinned_ram_bytes;
-  decode.host_pageable_bytes = bills.pageable_ram_bytes;
-  decode.workspace_bytes = bills.workspace_bytes;
-  decode.buffer_count = buffer_count;
-  if (needs_decode) {
-    const int begin = geo.reused_prefix + geo.prompt_rows;
-    std::string why;
-    auto layers_work = build_layers(geo.decode_rows, begin, &why);
-    if (!layers_work) return refuse(why);
-    DecodeIntervalQuote iv;
-    iv.context_begin = begin;
-    iv.context_end = begin + geo.remaining_decode_tokens;
-    iv.decode_rows = geo.decode_rows;
-    iv.tokens_per_round = geo.tokens_per_round;
-    iv.layers = std::move(*layers_work);
-    decode.decode_intervals.push_back(std::move(iv));
-  }
-
-  // Current -> prefill edge: present exactly where the current placement is
-  // known and differs. Unknown current with no proven stay refuses: a switch
-  // price is never assumed free.
-  std::optional<PlacementChangeQuote> current_to_prefill;
-  const bool stay = bills.prior_candidate_id.has_value() && *bills.prior_candidate_id == bills.candidate_id &&
-                    bills.prior_layout_matches;
-  if (!stay) {
-    if (!geo.current_placement)
-      return refuse("unknown current placement: current->prefill switch unpriced, never assumed free");
-    if (!(*geo.current_placement == placement)) {
-      PlacementChangeQuote edge;
-      edge.feasible = true;
-      edge.from_placement = *geo.current_placement;
-      edge.to_placement = placement;
-      edge.coexistence_peak_bytes = std::nullopt;  // unknown peak: L3 refuses the switch, never runs blind
-      edge.download_bytes = bills.download_bytes;
-      edge.upload_bytes = bills.upload_bytes;
-      // Host memory classes stay at their pinned defaults: PR 2's directional
-      // move quotes carry no class, and the shadow only ever prices stays.
-      // Classed move quotes land with the backend move-class quote.
-      edge.return_bytes = bills.return_bytes;
-      edge.kv_stays_in_place = false;
-      edge.kv_download_bytes = std::nullopt;
-      edge.kv_upload_bytes = std::nullopt;
-      edge.kv_staging_bytes = std::nullopt;
-      edge.needs_drain = false;
-      edge.needs_rebuild = false;
-      edge.needs_graph_capture = false;
-      edge.capacity_known = capacity_known;
-      edge.runs_before_first_token = true;
-      edge.measured_elapsed_ms = std::nullopt;
-      current_to_prefill = edge;
-    }
-  }
-
-  IssuedQuote issued = IssuedQuote::issue(epoch_, bills.quote_id);
-  if (!issued.valid()) return refuse("L2 quote issue failed: empty quote_id or zero epoch");
-  CandidateQuote out;
-  out.epoch = epoch_;
-  out.quote_id = bills.quote_id;
-  out.issued_quote = std::move(issued);
-  out.candidate_id = bills.candidate_id;
-  out.bytes_counted_by = worst_l3_counted(bills);
-  out.current_to_prefill = std::move(current_to_prefill);
-  out.prefill = std::move(prefill);
-  out.prefill_to_decode = std::nullopt;  // PR 2: one placement for both phases
-  out.decode = std::move(decode);
-  return out;
-}
-
-std::optional<CandidateQuote> MemoryTable::issue_rank_replacement_quote(
-    const CandidateQuote& old, const MemoryNeeded::CandidateQuote& new_bills, const RankQuoteGeometry& geo,
-    std::optional<PlacementChangeQuote> new_edge, const LayerWorkSource& work,
-    std::string* refuse_reason) const {
-  auto refuse = [&](const std::string& reason) -> std::optional<CandidateQuote> {
-    if (refuse_reason) *refuse_reason = reason;
-    return std::nullopt;
-  };
-  if (geo.remaining_decode_tokens <= 0)
-    return refuse("replacement needs a positive remaining decode span");
-  // The old quote must still be the table's authoritative bill.
-  sync_issued_quotes_epoch();
-  const auto stored_old = issued_quotes_.find(old.quote_id);
-  if (stored_old == issued_quotes_.end() || stored_old->second.quote_id != old.quote_id)
-    return refuse("old quote no longer authoritative: re-quote before replacing");
-  if (old.epoch != stored_old->second.quote_version)
-    return refuse("old quote epoch mismatch: re-quote before replacing");
-  // Build the new decode phase from the new authoritative bills.
-  auto fresh = issue_rank_quote(new_bills, geo, work, refuse_reason);
-  if (!fresh) return std::nullopt;
-  if (!(fresh->prefill.placement == old.prefill.placement) && !new_edge)
-    return refuse("placement changed without a prefill->decode edge");
-  IssuedQuote replacement = IssuedQuote::issue_replacement(
-      epoch_, new_bills.quote_id, old.prefill.placement, fresh->decode, new_edge, geo.remaining_decode_tokens);
-  if (!replacement.valid()) return refuse("L2 replacement issue failed: edge, span, or bills mismatch");
-  auto requoted =
-      quote_decode_again_after_prefill(old, std::move(fresh->decode), std::move(new_edge),
-                                       geo.remaining_decode_tokens, std::move(replacement));
-  if (!requoted) {
-    if (refuse_reason) *refuse_reason = "replacement quote rejected: edge or span does not bind the new decode";
-    return std::nullopt;
-  }
-  return requoted;
 }
 
 }  // namespace flyx::plan

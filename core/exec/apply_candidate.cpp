@@ -431,4 +431,101 @@ ApplyResult settle_return(const ApplyRequest& req, const ApplyBackend& backend) 
   return run_apply_or_settle(req, backend, /*is_settle=*/true);
 }
 
+PreparedReturnApply prepare_return_apply_request(const ReturnHandoffInput& in, const ApplyBackend& backend) {
+  PreparedReturnApply out;
+  auto fail = [&](const std::string& msg) {
+    out.ok = false;
+    out.reason = msg;
+    return out;
+  };
+  if (in.outward_result.status != ApplyStatus::applied) {
+    return fail("outward apply did not succeed: no active move to return from");
+  }
+  if (!in.outward_result.active.present || in.outward_result.active.candidate_id.empty()) {
+    return fail("outward apply reported no active candidate_id");
+  }
+  if (!in.planned_return_quote.valid()) {
+    return fail("planned_return_quote is invalid: exact return destination required");
+  }
+  if (!backend.memory_table) return fail("no backend L2 MemoryTable for return re-quote");
+  if (!backend.snapshot) return fail("no backend snapshot callback for return re-quote");
+
+  const std::optional<ApplyBackend::Snapshot> snap = backend.snapshot();
+  if (!snap) return fail("backend cannot report post-outward snapshot for return handoff");
+  if (!snap->candidate.present || snap->candidate.candidate_id != in.outward_result.active.candidate_id) {
+    return fail("backend active candidate drifted after outward apply: expected '" +
+                in.outward_result.active.candidate_id + "', got '" +
+                (snap->candidate.present ? snap->candidate.candidate_id : std::string("<none>")) + "'");
+  }
+  if (snap->quote_version != in.outward_result.published_quote_version) {
+    return fail("backend quote_version drifted after outward apply: expected " +
+                std::to_string(in.outward_result.published_quote_version) + ", got " +
+                std::to_string(snap->quote_version));
+  }
+  if (!snap->device_free || !snap->host_pinned_free || !snap->host_pageable_free) {
+    return fail("backend post-outward snapshot missing live memory headroom");
+  }
+
+  QuoteRequest req = in.return_quote_request;
+  req.pre_open = false;
+  req.current_candidate_id = snap->candidate.candidate_id;
+  if (in.return_fence_bytes > 0) req.return_bytes = in.return_fence_bytes;
+
+  std::string quote_err;
+  const std::optional<MemoryNeeded> fresh = backend.memory_table->memory_needed(req, &quote_err);
+  if (!fresh || fresh->candidates.empty()) {
+    return fail("post-outward return re-quote failed: " +
+                (quote_err.empty() ? std::string("no return bill issued") : quote_err));
+  }
+  const MemoryNeeded::CandidateQuote& q = fresh->candidates.front();
+  if (q.candidate_id != in.planned_return_quote.candidate_id) {
+    return fail("re-quoted return candidate_id '" + q.candidate_id + "' != planned return destination '" +
+                in.planned_return_quote.candidate_id + "'");
+  }
+  if (q.quote_version != snap->quote_version) {
+    return fail("re-quoted return quote_version (" + std::to_string(q.quote_version) +
+                ") != backend live quote_version (" + std::to_string(snap->quote_version) + ")");
+  }
+  if (!q.prior_candidate_id.has_value() || *q.prior_candidate_id != snap->candidate.candidate_id) {
+    return fail("re-quoted return prior_candidate_id does not bind active post-outward candidate");
+  }
+  std::string fit_err;
+  if (!validate_deferred_return_source(q, *snap, &fit_err)) {
+    return fail("post-outward return source invalid: " + fit_err);
+  }
+  const uint64_t fence = std::max(in.return_fence_bytes, q.return_bytes.value_or(0));
+  if (!q.fits_settle_vram(*snap->device_free, fence, &fit_err)) {
+    return fail("post-outward return VRAM headroom short: " + fit_err);
+  }
+  const auto need = q.memory_to_reserve(&fit_err);
+  if (!need) return fail("post-outward return reservation invalid: " + fit_err);
+  if (*snap->host_pinned_free != UINT64_MAX && need->pinned > *snap->host_pinned_free) {
+    return fail("post-outward return pinned headroom short");
+  }
+  if (*snap->host_pageable_free != UINT64_MAX && need->pageable > *snap->host_pageable_free) {
+    return fail("post-outward return pageable headroom short");
+  }
+
+  out.quote = q;
+  out.request.current = snap->candidate;
+  out.request.desired = ChosenCandidate{true, q.candidate_id, in.return_plan, need->device_admission};
+  out.request.reservation.candidate_id = q.candidate_id;
+  out.request.reservation.quote_id = q.quote_id;
+  out.request.reservation.quote_version = q.quote_version;
+  out.request.reservation.device_bytes = need->device_admission;
+  out.request.reservation.pinned_ram_bytes = need->pinned;
+  out.request.reservation.pageable_ram_bytes = need->pageable;
+  out.request.reservation.return_bytes = fence;
+  out.request.reservation.committed_sessions = q.committed_sessions;
+  out.request.reservation.pre_open = false;
+  out.request.reservation.valid = true;
+  out.request.quote = q;
+  out.request.current_epoch = q.quote_version;
+  out.request.move_requested = (q.candidate_id != snap->candidate.candidate_id);
+  out.request.quiescent = in.quiescent;
+  out.request.another_request_open = in.another_request_open;
+  out.ok = true;
+  return out;
+}
+
 }  // namespace flyx::plan

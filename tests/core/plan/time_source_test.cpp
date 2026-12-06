@@ -1,0 +1,268 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// plan::TimeSource (core/plan/time_source.h): thin lookups over the one
+// canonical series store. Exact points price at max_ms; between points the
+// two-rule bound applies; sample_count < 2 never bounds; unmeasured refuses
+// naming the exact scope. single vs fused_decode series never cross-apply.
+#include <cmath>
+#include <string>
+#include <vector>
+
+#include "core/plan/time_source.h"
+#include "tests/common/check.h"
+
+using namespace flyx;
+
+namespace {
+
+bool near(double a, double b, double eps = 1e-9) { return std::fabs(a - b) <= eps; }
+
+interfaces::LayerDims dims() {
+  interfaces::LayerDims d;
+  d.hidden = 512;
+  d.n_heads = 8;
+  d.n_kv = 2;
+  d.head_dim = 64;
+  return d;
+}
+
+plan::KernelScope scope() {
+  plan::KernelScope s;
+  s.kernel = "fake_gemm";
+  s.dims = dims();
+  s.device = interfaces::WorkStage::Device::gpu;
+  s.precision = FLYX_DT_BF16;
+  s.cpu_threads = 1;
+  return s;
+}
+
+plan::MeasurementSeries rows_series(plan::BatchKind batch) {
+  plan::MeasurementSeries ms;
+  ms.varies = plan::MeasurementSeries::Varies::rows;
+  ms.batch = batch;
+  ms.precision = FLYX_DT_BF16;
+  ms.device = interfaces::WorkStage::Device::gpu;
+  ms.kernel = "fake_gemm";
+  ms.dims = dims();
+  ms.cpu_threads = 1;
+  ms.fixed_context_pos = 0;
+  plan::MeasurementSeries::Point a, b;
+  a.rows = 1;
+  a.context_pos = 0;
+  a.work = 1000.0;
+  a.min_ms = 0.1;
+  a.max_ms = 0.1;
+  a.sample_count = 4;
+  b.rows = 4;
+  b.context_pos = 0;
+  b.work = 4000.0;
+  b.min_ms = 0.3;
+  b.max_ms = 0.3;
+  b.sample_count = 4;
+  ms.points = {a, b};
+  return ms;
+}
+
+plan::MeasurementSeries bytes_series(plan::BatchKind batch, interfaces::WorkStage::Device dev) {
+  plan::MeasurementSeries ms;
+  ms.varies = plan::MeasurementSeries::Varies::bytes;
+  ms.batch = batch;
+  ms.device = dev;
+  ms.host_memory_class = plan::HostMemoryClass::pinned;
+  plan::MeasurementSeries::Point p;
+  p.bytes = 1 << 20;
+  p.work = double(1 << 20);
+  p.min_ms = 0.05;
+  p.max_ms = 0.05;
+  p.sample_count = 4;
+  ms.points.push_back(p);
+  return ms;
+}
+
+plan::SpeedTable speed_with(plan::BatchKind batch) {
+  plan::SpeedTable s;
+  s.version = 1;
+  std::string diag;
+  check(plan::insert_measurement_series(s, rows_series(batch), &diag), "rows series inserts");
+  check(plan::insert_measurement_series(
+            s, bytes_series(batch, interfaces::WorkStage::Device::pcie_h2d), &diag),
+        "h2d series inserts");
+  check(plan::record_residency_point(s, plan::ResidencySeries::Direction::shrink, 1 << 20, 0.4, 0.5, 4, &diag),
+        "shrink residency point records");
+  check(plan::record_residency_point(s, plan::ResidencySeries::Direction::shrink, 4 << 20, 1.2, 1.5, 4, &diag),
+        "shrink residency second point records");
+  check(plan::record_residency_point(s, plan::ResidencySeries::Direction::grow, 1 << 20, 0.6, 0.7, 4, &diag),
+        "grow residency point records");
+  check(plan::record_residency_point(s, plan::ResidencySeries::Direction::grow, 4 << 20, 1.8, 2.1, 4, &diag),
+        "grow residency second point records");;
+  return s;
+}
+
+void stage_lookups() {
+  plan::SpeedTable speed = speed_with(plan::BatchKind::single);
+  plan::TimeSource time(speed, plan::BatchKind::single);
+  check(time.kind() == plan::BatchKind::single, "time source keeps its kind");
+  // Exact point prices at max_ms.
+  const plan::StageBound exact = time.stage_ms(scope(), 1000.0, 1, 0);
+  check(exact.ok && near(exact.ms, 0.1) && exact.sample_count == 4, "exact point prices at max_ms");
+  // Between points: rule (b) ray (0.1 * 2000/1000 = 0.2) beats rule (a) cap (0.3).
+  const plan::StageBound bound = time.stage_ms(scope(), 2000.0, 2, 0);
+  check(bound.ok && near(bound.ms, 0.2), "between points the tighter two-rule bound applies");
+  check(bound.basis.find("rule(b)") != std::string::npos, "basis names the winning rule");
+  // Unmeasured kernel names the exact scope.
+  plan::KernelScope other = scope();
+  other.kernel = "never_measured";
+  const plan::StageBound missing = time.stage_ms(other, 1000.0, 1, 0);
+  check(!missing.ok && missing.missing.find("never_measured") != std::string::npos,
+        "unmeasured kernel refuses naming its scope");
+  // Non-positive axis refuses.
+  check(!time.stage_ms(scope(), 0.0, 1, 0).ok, "non-positive axis refuses");
+  // Wrong fixed coords refuse: the point was measured at context 0.
+  check(!time.stage_ms(scope(), 1000.0, 1, 64).ok, "a point never serves another context");
+}
+
+void kind_isolation() {
+  plan::SpeedTable speed = speed_with(plan::BatchKind::single);
+  {
+    std::vector<plan::LogicalMeasurementSeries> empty;
+    const plan::TransferLookupResult dr = plan::resolve_transfer_work_bound(
+        empty, interfaces::WorkStage::Device::pcie_h2d, plan::HostMemoryClass::pinned, 1 << 20, nullptr, "", "",
+        std::nullopt, "", nullptr);
+    check(!dr.found, "empty index refuses");
+  }
+  plan::TimeSource fused(speed, plan::BatchKind::fused_decode);
+  const plan::StageBound fused_missing = fused.stage_ms(scope(), 1000.0, 1, 0);
+  check(!fused_missing.ok, "single measurements never price fused batches");
+  const plan::TransferBound pcie =
+      fused.pcie_transfer_ms(interfaces::WorkStage::Device::pcie_h2d, plan::HostMemoryClass::pinned, 1 << 20);
+  check(!pcie.ok, "single PCIe measurements never price fused transfers");
+  // Fused measurements price fused lookups.
+  std::string diag;
+  check(plan::insert_measurement_series(speed, rows_series(plan::BatchKind::fused_decode), &diag),
+        "fused rows series inserts");
+  plan::TimeSource fused2(speed, plan::BatchKind::fused_decode);
+  check(fused2.stage_ms(scope(), 1000.0, 1, 0).ok, "fused measurements price fused lookups");
+}
+
+void transfer_lookups() {
+  plan::SpeedTable speed = speed_with(plan::BatchKind::single);
+  plan::TimeSource time(speed, plan::BatchKind::single);
+  const plan::TransferBound exact = time.pcie_transfer_ms(interfaces::WorkStage::Device::pcie_h2d,
+                                                          plan::HostMemoryClass::pinned, 1 << 20);
+  check(exact.ok && near(exact.ms, 0.05), "exact transfer point prices");
+  const plan::TransferBound missing = time.pcie_transfer_ms(interfaces::WorkStage::Device::pcie_d2h,
+                                                            plan::HostMemoryClass::pinned, 1 << 20);
+  check(!missing.ok && missing.missing.find("pcie_d2h") != std::string::npos,
+        "unmeasured transfer refuses naming direction and bytes");
+  check(!time.pcie_transfer_ms(interfaces::WorkStage::Device::gpu, plan::HostMemoryClass::pinned, 8).ok,
+        "non-transfer device refuses");
+  const plan::TransferBound zero =
+      time.pcie_transfer_ms(interfaces::WorkStage::Device::pcie_h2d, plan::HostMemoryClass::pinned, 0);
+  check(zero.ok && zero.ms == 0, "zero bytes cost zero");
+}
+
+void residency_lookups() {
+  plan::SpeedTable speed = speed_with(plan::BatchKind::single);
+  plan::TimeSource time(speed, plan::BatchKind::single);
+  const plan::TransferBound exact =
+      time.residency_change_ms(plan::ResidencySeries::Direction::shrink, 1 << 20);
+  check(exact.ok && near(exact.ms, 0.5), "exact residency point prices at max_ms");
+  const plan::TransferBound scaled =
+      time.residency_change_ms(plan::ResidencySeries::Direction::grow, 2 << 20);
+  check(scaled.ok && near(scaled.ms, 1.4), "between points rule (b) applies");
+  const plan::TransferBound zero = time.residency_change_ms(plan::ResidencySeries::Direction::shrink, 0);
+  check(zero.ok && zero.ms == 0, "zero move bytes cost zero");
+  // Single-sample points never bound.
+  std::string diag;
+  plan::SpeedTable thin;
+  check(plan::record_residency_point(thin, plan::ResidencySeries::Direction::shrink, 1 << 20, 0.4, 0.5, 1, &diag),
+        "single-sample point records");
+  plan::TimeSource thin_time(thin, plan::BatchKind::single);
+  check(!thin_time.residency_change_ms(plan::ResidencySeries::Direction::shrink, 1 << 20).ok,
+        "a single sample never bounds");
+  // No series at all names the direction.
+  plan::SpeedTable empty;
+  plan::TimeSource empty_time(empty, plan::BatchKind::single);
+  const plan::TransferBound missing =
+      empty_time.residency_change_ms(plan::ResidencySeries::Direction::grow, 1 << 20);
+  check(!missing.ok && missing.missing.find("grow") != std::string::npos,
+        "missing residency series refuses naming its direction");
+  // Physics validation at record time.
+  check(!plan::record_residency_point(thin, plan::ResidencySeries::Direction::shrink, 1 << 20, 0.0, 0.0, 4, &diag),
+        "zero-time positive bytes rejected");
+  check(!plan::record_residency_point(thin, plan::ResidencySeries::Direction::shrink, -8, 0.1, 0.2, 4, &diag),
+        "negative bytes rejected");
+  check(!plan::record_residency_point(thin, plan::ResidencySeries::Direction::shrink, 8, 0.1, 0.2, -1, &diag),
+        "negative samples rejected");
+}
+
+void filters() {
+  plan::SpeedTable speed = speed_with(plan::BatchKind::single);
+  plan::MeasuredStageSample block;
+  block.batch = plan::BatchKind::fused_decode;
+  speed.measured_block_ms.push_back(block);
+  const auto single_idx = plan::filter_series_for_kind(speed, plan::BatchKind::single);
+  const auto fused_idx = plan::filter_series_for_kind(speed, plan::BatchKind::fused_decode);
+  check(!single_idx.empty() && fused_idx.empty(), "series filter keeps only the kind");
+  check(plan::filter_blocks_for_kind(speed, plan::BatchKind::single).empty() &&
+            plan::filter_blocks_for_kind(speed, plan::BatchKind::fused_decode).size() == 1,
+        "block filter keeps only the kind");
+  check(std::string(plan::TimeSource::implementation_name()) == "two_rule_bound_over_measured_series",
+        "the table records which implementation built it");
+}
+
+void jump_discontinuity_breaks_monotone_interval() {
+  // Exact native probe:
+  //   c=0: (work=1, ms=1), (work=3, ms=10) -> rising slope drops rule (b), so at
+  //        w = 1.5 c=0 jumps to 10 ms (right-limit at 1+ is 10 ms).
+  //   c=1: (work=1, ms=4), (work=3, ms=10) -> rule (b) holds, so at w = 1.5
+  //        c=1 prices at 6 ms (< 10 ms!).
+  // TimeSource MUST refuse continuous monotone coverage across [0, 1] and split
+  // the context interval between c=0 and c=1.
+  plan::SpeedTable sp;
+  sp.version = 1;
+  interfaces::LayerDims d;
+  d.hidden = 64;
+  std::string diag;
+
+  plan::MeasurementSeries s0;
+  s0.varies = plan::MeasurementSeries::Varies::rows;
+  s0.precision = FLYX_DT_BF16;
+  s0.device = interfaces::WorkStage::Device::gpu;
+  s0.kernel = "k_jump";
+  s0.dims = d;
+  s0.cpu_threads = 1;
+  s0.fixed_context_pos = 0;
+  s0.points.push_back(plan::MeasurementSeries::Point{1, 0, 0, 1.0, 1.0, 1.0, 4, 0});
+  s0.points.push_back(plan::MeasurementSeries::Point{3, 0, 0, 3.0, 10.0, 10.0, 4, 0});
+  check(plan::insert_measurement_series(sp, s0, &diag), "c=0 jump series inserts");
+
+  plan::MeasurementSeries s1 = s0;
+  s1.fixed_context_pos = 1;
+  s1.points.clear();
+  s1.points.push_back(plan::MeasurementSeries::Point{1, 1, 1, 1.0, 4.0, 4.0, 4, 0});
+  s1.points.push_back(plan::MeasurementSeries::Point{3, 1, 1, 3.0, 10.0, 10.0, 4, 0});
+  check(plan::insert_measurement_series(sp, s1, &diag), "c=1 smooth series inserts");
+
+  plan::TimeSource ts(sp, plan::BatchKind::single);
+  const plan::KernelScope ks{"k_jump", d, interfaces::WorkStage::Device::gpu, FLYX_DT_BF16, 1};
+  const auto b0 = ts.stage_ms(ks, 1.5, 2, 0);
+  const auto b1 = ts.stage_ms(ks, 1.5, 2, 1);
+  check(b0.ok && near(b0.ms, 10.0) && b1.ok && near(b1.ms, 6.0),
+        "at w=1.5 c=0 jumps to 10 ms while c=1 prices at 6 ms");
+  check(!ts.has_continuous_stage_coverage(ks, 0, 1, 1, 3),
+        "jump discontinuity at w=1+ breaks continuous monotone coverage across [0, 1]");
+  check(ts.has_continuous_stage_coverage(ks, 0, 0, 1, 3) && ts.has_continuous_stage_coverage(ks, 1, 1, 1, 3),
+        "individual contexts c=0 and c=1 remain individually covered");
+}
+
+}  // namespace
+
+int main() {
+  stage_lookups();
+  kind_isolation();
+  transfer_lookups();
+  residency_lookups();
+  filters();
+  jump_discontinuity_breaks_monotone_interval();
+  return flyx::test::finish("time_source_test");
+}

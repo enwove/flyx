@@ -7,18 +7,19 @@
 #include <optional>
 #include <string>
 
+#include "core/plan/candidate_source.h"
 #include "core/plan/memory_table.h"
-#include "core/plan/rank_candidates.h"
+#include "core/plan/offload_plan.h"
 
 namespace flyx::plan {
 
 // The selected placement now active on the backend (L4's record of what runs):
-// the lossless L2 candidate identity plus the priced L3 placement it was
-// quoted on. present=false: no placement established yet.
+// the lossless L2 candidate identity plus the priced OffloadPlan it was quoted
+// on. present=false: no placement established yet.
 struct ChosenCandidate {
   bool present = false;
   std::string candidate_id;
-  Placement placement;
+  OffloadPlan placement;
   uint64_t device_bytes = 0;
   bool operator==(const ChosenCandidate&) const = default;
 };
@@ -88,5 +89,31 @@ struct ApplyRequest {
 
 ApplyResult apply_candidate(const ApplyRequest& req, const ApplyBackend& backend);
 ApplyResult settle_return(const ApplyRequest& req, const ApplyBackend& backend);
+
+// Post-outward return handoff: after outward apply_candidate succeeds and
+// advances the quote version (v0 -> v1), L4 cannot submit the pre-apply v0
+// return_quote directly (it is stale on v1). prepare_return_apply_request
+// re-quotes the exact planned return edge (outward.active -> planned_return_quote)
+// against the live MemoryTable and backend snapshot at v1, verifies candidate
+// identity, epoch alignment, and return-fence headroom, and builds a fresh
+// ApplyRequest ready for settle_return / apply_candidate (v1 -> v2).
+struct ReturnHandoffInput {
+  ApplyResult outward_result;
+  QuoteRef planned_return_quote;
+  QuoteRequest return_quote_request;
+  OffloadPlan return_plan;
+  uint64_t return_fence_bytes = 0;
+  bool quiescent = true;
+  bool another_request_open = false;
+};
+
+struct PreparedReturnApply {
+  bool ok = false;
+  std::string reason;
+  ApplyRequest request;
+  MemoryNeeded::CandidateQuote quote;
+};
+
+PreparedReturnApply prepare_return_apply_request(const ReturnHandoffInput& in, const ApplyBackend& backend);
 
 }  // namespace flyx::plan

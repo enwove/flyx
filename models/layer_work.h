@@ -22,6 +22,7 @@ struct WorkContext {
   interfaces::LayerWork* out = nullptr;
   const interfaces::LayerWorkInput* in = nullptr;
   const interfaces::LayerDims* dims = nullptr;
+  std::vector<interfaces::WorkStage>* stage_pool = nullptr;
   double cb = 0;  // compute-dtype element bytes
   double kb = 0;  // kv-dtype element bytes
 };
@@ -42,5 +43,18 @@ int work_moe_ffn(WorkContext& ctx, int dep);  // router + routed experts + share
 // transfer bytes, missing MoE routing, or missing/incomplete expert
 // residency.
 interfaces::LayerWork build_layer_work(const interfaces::LayerWorkInput& in, const interfaces::LayerDims& dims);
+
+// Zero-allocation in-place variant: reuses `out` (and optional `stage_pool`
+// for preserving stage vector capacities).
+void build_layer_work_into(const interfaces::LayerWorkInput& in, const interfaces::LayerDims& dims,
+                           interfaces::LayerWork& out,
+                           std::vector<interfaces::WorkStage>* stage_pool = nullptr);
+
+// Rows and context positions where any stage's KernelScope changes for one
+// layer under `placement` (KV device boundary, sliding window, QSA sparse cap,
+// CPU attention span, and discrete decode/prefill kernel boundaries).
+interfaces::LayerWorkBranchPoints layer_work_branch_points(const interfaces::LayerDims& dims,
+                                                             const interfaces::LayerPlacementInput& placement,
+                                                             int rows_max, int64_t ctx_max);
 
 }  // namespace flyx::models

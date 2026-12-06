@@ -8,6 +8,8 @@
 #include "core/grammar/grammar.h"
 #include "core/os/log.h"
 #include "core/os/os.h"
+#include "core/plan/memory_table.h"
+#include "core/plan/split_passes.h"
 #include "core/vision/media_span.h"
 
 namespace flyx {
@@ -428,29 +430,49 @@ bool Generation::prefill(bool wait) {
   }
   const int align = e_->prefill_align();
   while (cut_ < cuts_.size() && cuts_[cut_] <= pos_) ++cut_;
-  int end = e_->active_prefill_end(*s_, pos_, n_, cut_ < cuts_.size() ? cuts_[cut_] : n_);
-  // A cut the pass crosses needs no pass of its own: the backend keeps the state there (checkpoint() gives it, the
-  // bits a pass ending there gives), and the pass goes on to its end; the last multiple of the alignment it crosses,
-  // or any one where the backend takes prefill_snapshot.  A short prompt cut at its last message boundary took two
-  // passes, each reading every weight (the 27B: 52 ms for 44 tokens against 28 in one); a 3.6K-token chat whose
-  // boundary fell 37 tokens before its end, 261 ms against 217.  A second cut in the same pass still ends it at the
-  // first (one kept state a pass).
-  // The backend keeps a crossed cut's state only as far back from the pass end as the session's rings hold its window
-  // (seq_limits' max_snap_lag; a wide prefill borrow's pass may run further): a cut further back ends the pass there.
+  int end = 0;
   int crossed = -1;
-  if (cut_ < cuts_.size() && cuts_[cut_] < end) {
-    const int c = cuts_[cut_];
-    const bool alone = cut_ + 1 >= cuts_.size() || cuts_[cut_ + 1] >= end;
-    const bool kept = align > 1 && (c == end / align * align || (api_->prefill_snapshot && alone));
-    if (kept && end - c <= e_->pass_limits(*s_).max_snap_lag) crossed = c;
-    else end = c;
+  if (plan::use_new_planner()) {
+    const int wide = e_->active_prefill_chunk(*s_);
+    const flyx_seq_limits lim = e_->pass_limits(*s_);
+    plan::PassRules split_rules;
+    split_rules.max_rows =
+        wide <= s_->pass_rows() ? std::min(lim.max_rows, s_->pass_rows()) : lim.max_rows;
+    split_rules.max_snap_lag = lim.max_snap_lag;
+    split_rules.align = align;
+    split_rules.base_chunk = wide <= s_->pass_rows() ? e_->unmerged_chunk() : e_->prefill_base();
+    split_rules.fresh_cut = fresh_.cut;
+    split_rules.fresh_last = fresh_.last;
+    const int width = wide <= s_->pass_rows() ? e_->prefill_chunk() : wide;
+    const std::span<const int> remaining_cuts(cuts_.data() + cut_, cuts_.size() - cut_);
+    const plan::PassStep step =
+        plan::next_prefill_pass(pos_, n_, width, split_rules, remaining_cuts, api_->prefill_snapshot != nullptr);
+    end = step.end;
+    crossed = step.crossed;
+  } else {
+    end = e_->active_prefill_end(*s_, pos_, n_, cut_ < cuts_.size() ? cuts_[cut_] : n_);
+    // A cut the pass crosses needs no pass of its own: the backend keeps the state there (checkpoint() gives it, the
+    // bits a pass ending there gives), and the pass goes on to its end; the last multiple of the alignment it crosses,
+    // or any one where the backend takes prefill_snapshot.  A short prompt cut at its last message boundary took two
+    // passes, each reading every weight (the 27B: 52 ms for 44 tokens against 28 in one); a 3.6K-token chat whose
+    // boundary fell 37 tokens before its end, 261 ms against 217.  A second cut in the same pass still ends it at the
+    // first (one kept state a pass).
+    // The backend keeps a crossed cut's state only as far back from the pass end as the session's rings hold its window
+    // (seq_limits' max_snap_lag; a wide prefill borrow's pass may run further): a cut further back ends the pass there.
+    if (cut_ < cuts_.size() && cuts_[cut_] < end) {
+      const int c = cuts_[cut_];
+      const bool alone = cut_ + 1 >= cuts_.size() || cuts_[cut_ + 1] >= end;
+      const bool kept = align > 1 && (c == end / align * align || (api_->prefill_snapshot && alone));
+      if (kept && end - c <= e_->pass_limits(*s_).max_snap_lag) crossed = c;
+      else end = c;
+    }
+    // Where a fresh prefill of the prompt ends in a pass longer than a round's rows, so do the passes from a state past
+    // its last cut: each longer than a round's rows too, the first as long as the rest allow (Session::first_long_pass;
+    // numerics.md: K, the same bits in any pass longer than that).  From a state on the fresh prefill's grid they are
+    // its own passes; Session::prepare restarts a round tail only where they can be such passes (restart_serves).
+    if (fresh_.last >= 0 && n_ - fresh_.last > FLYX_MAX_ROWS && pos_ >= fresh_.cut)
+      if (const int rows = Session::first_long_pass(n_ - pos_, e_->active_prefill_chunk(*s_))) end = pos_ + rows;
   }
-  // Where a fresh prefill of the prompt ends in a pass longer than a round's rows, so do the passes from a state past
-  // its last cut: each longer than a round's rows too, the first as long as the rest allow (Session::first_long_pass;
-  // numerics.md: K, the same bits in any pass longer than that).  From a state on the fresh prefill's grid they are
-  // its own passes; Session::prepare restarts a round tail only where they can be such passes (restart_serves).
-  if (fresh_.last >= 0 && n_ - fresh_.last > FLYX_MAX_ROWS && pos_ >= fresh_.cut)
-    if (const int rows = Session::first_long_pass(n_ - pos_, e_->active_prefill_chunk(*s_))) end = pos_ + rows;
   // Inspect, but never split, the passes chosen above. A checkpoint just before the client's boundary is
   // usable even when the following message changes; inserting a short pass here could change the math.
   Session::Anchor anchor = Session::Anchor::None;

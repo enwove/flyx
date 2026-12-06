@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "core/interfaces/layer_work.h"
+#include "core/plan/work_key.h"
 #include "flyx/backend_abi.h"
 
 namespace flyx::plan {
@@ -36,18 +37,57 @@ struct SpeedTableValue {
 // Host memory class for PCIe and host staging transfers: pinned vs pageable.
 enum class HostMemoryClass { pinned = 0, pageable = 1 };
 
-// Which phase a staged sample prices: prefill passes or decode rounds. A
-// sample never crosses phases: a prefill sample never prices a decode round.
+// Which phase a staged sample was observed in (prefill passes or decode
+// rounds). Recorded as observational data only: a series point is keyed by
+// KernelScope below and never by phase, so a prefill observation can price
+// an identical-scope decode stage. A same-scope time difference across
+// phases is a MeasuredTimeDiff defect, not a separate scope.
 enum class WorkPhase { prefill = 0, decode = 1 };
 
-// One staged sample for measured_stage_ms: the measured time of the step(s)
-// it declares, matched only where phase, device, precision, kernel,
-// placement, exact observed context/rows point, timing boundary, execution
-// shape (rows, threads, dtype, kernel), covered devices/kernels, and layer
-// all agree. An empty kernel never matches anything. Beyond an exact observed
-// point, ONLY a typed StageTimeBound derived from a MeasurementSeries can
-// authorize.
+// KernelScope: the exact execution scope for a compute/kernel series point.
+// Key (strict): kernel + LayerDims (exact struct equality) + device +
+// dtype/precision + cpu_threads for CPU stages ONLY. placement_id,
+// layer_index, timing_boundary/stage_id, and phase are NEVER part of the
+// key: a point measured on layer 5 serves identical-dims layer 6, a point
+// measured under candidate A serves candidate B, and a prefill point serves
+// an identical decode stage. GPU kernels ignore cpu_threads (one kernel
+// variant regardless of host threads); CPU stages key on it.
+struct KernelScope {
+  std::string kernel;  // non-empty kernel variant (empty never matches)
+  interfaces::LayerDims dims;  // shared LayerDims, exact struct equality
+  interfaces::WorkStage::Device device = interfaces::WorkStage::Device::gpu;
+  flyx_dtype precision = FLYX_DT_BF16;
+  int cpu_threads = 1;  // keyed for CPU stages; ignored for GPU kernels (see operator==)
+  bool operator==(const KernelScope& o) const {
+    if (kernel != o.kernel || device != o.device || precision != o.precision) return false;
+    if (!(dims == o.dims)) return false;
+    // Threads isolate CPU stages only; GPU kernels run one variant.
+    if (device == interfaces::WorkStage::Device::cpu && cpu_threads != o.cpu_threads) return false;
+    return true;
+  }
+};
+
+// TransferScope: the exact scope for a transfer series point (Fix 1).
+// direction (device / transfer kind) + HostMemoryClass. The varying axis is
+// bytes; one PCIe link per GPU, so no link key.
+struct TransferScope {
+  interfaces::WorkStage::Device device = interfaces::WorkStage::Device::pcie_h2d;
+  HostMemoryClass memory_class = HostMemoryClass::pinned;
+  bool operator==(const TransferScope&) const = default;
+};
+
+// One multi-stage block measurement: the measured time of the declared stage
+// set it replaces ONCE collectively (never double-counted, never split into
+// per-stage times). ONLY multi-stage measurements live here: whole-layer
+// blocks (all stages of one layer, with per-stage devices/kernels verified)
+// and whole-pass walls (the exact full pass interval with the complete stage
+// signature). Single kernel/transfer points are NOT stored here: a single
+// exact point is a one-point MeasurementSeries in the ONE canonical series
+// store below. Multi-stage blocks and walls cannot be series points (they span
+// several stages with different work axes), so this list survives alongside
+// the series store with that justification.
 struct MeasuredStageSample {
+  BatchKind batch = BatchKind::single;  // scope key: single vs fused_decode samples never cross-apply
   WorkPhase phase = WorkPhase::prefill;
   flyx_dtype precision = FLYX_DT_BF16;
   std::string placement_id;  // the placement id this measurement applies to
@@ -75,11 +115,13 @@ struct MeasuredStageSample {
   // threads, dtype (via precision), kernel (above). A sample never reuses
   // across mismatched threads/dtype/kernel/device.
   int cpu_threads = 1;
-  double ms = 0;
+  // Measured time interval [min_ms, max_ms] over the repeated samples (plus
+  // sample_count). Every bound and price uses max_ms (conservative). With
+  // sample_count < 2 the interval is a single observation with unknown noise:
+  // it cannot give an upper end, convict a contradiction, or authorize.
+  double min_ms = 0;
+  double max_ms = 0;
   int sample_count = 0;
-  // Measured spread of repeated samples for this entry: the comparison bound
-  // for formula-vs-measurement diagnosis. With < 2 samples there is no bound.
-  double spread_ms = 0;
   std::string scope;
   // Exact observed point coordinates when a sample declares a wider span: a
   // flat MeasuredStageSample always matches ONLY its single exact observed
@@ -89,18 +131,33 @@ struct MeasuredStageSample {
   std::optional<int> observed_context_end;
 };
 
+// Per-pair checks for w_lo < w_hi (Fix 2), evaluated only when BOTH points
+// have sample_count >= 2 (a single sample cannot convict a contradiction).
+// Rule (a) (total_time_rule_ok) breaks iff max_ms(w_hi) < min_ms(w_lo): more
+// work is clearly faster, so at least one of the two points was measured
+// wrong (and we cannot tell which). Rule (b) (per_unit_rule_ok) breaks iff
+// min_ms(w_hi) / w_hi > max_ms(w_lo) / w_lo: per-unit time rose, a real kernel
+// defect with both points real.
+struct AdjacentPointCheck {
+  bool total_time_rule_ok = true;
+  bool per_unit_rule_ok = true;
+};
+
 // Typed 1D measurement series fixing EVERY timing input while letting
 // exactly one size variable vary (`varies = rows`, `context_length`, or
-// `bytes`). For compute stages (`rows` / `context_length`), scope fixes phase,
-// precision, placement_id, device, kernel variant, timing_boundary,
-// layer_index, cpu_threads, and fixed_rows / fixed_context_pos. For transfer
-// stages (`bytes`), scope fixes transfer direction (`device`: pcie_h2d,
-// pcie_d2h, disk, host_ram_stage), `host_memory_class` (pinned vs pageable),
-// and optional `link_id`. All entries sharing identical scope keys merge into
-// ONE logical series and are validated together: if ANY pair violates rule (a)
-// or rule (b), the whole logical series yields NO inferred bounds (exact
-// observed points remain valid for exact execution, and MeasuredTimeDiff is
-// still emitted).
+// `bytes`). For compute stages (`rows` / `context_length`), scope fixes
+// precision, device, kernel variant, cpu_threads (CPU stages only), and
+// fixed_rows / fixed_context_pos. phase, placement_id, timing_boundary, and
+// layer_index are recorded as observational data and NEVER keyed (a prefill
+// point serves an identical decode stage). For transfer stages (`bytes`),
+// scope fixes transfer direction (`device`: pcie_h2d, pcie_d2h, disk,
+// host_ram_stage) and `host_memory_class` (pinned vs pageable). One PCIe link
+// per GPU: no link key. All entries sharing identical scope keys merge into
+// ONE logical series and are validated per adjacent pair (Fix 2): a rule (a)
+// break excludes BOTH breaking points from bounds (healthy neighbours still
+// bound the region); a rule (b) break drops only that interval's rule (b) ray
+// while rule (a)'s cap stays valid. Both kinds of break are logged as
+// MeasuredTimeDiff (narrower_pass).
 struct MeasurementSeries {
   enum class Varies { rows = 0, context_length = 1, bytes = 2 };
 
@@ -109,62 +166,97 @@ struct MeasurementSeries {
     int context_pos = 0;     // exact context start observed
     int context_length = 0;  // exact history length observed (when varies == context_length)
     double work = 0;         // binding work coordinate (FLOPs where > 0, else bytes)
-    double ms = 0;
-    int sample_count = 0;
-    double spread_ms = 0;
+    double min_ms = 0;       // measured minimum over the repeats
+    double max_ms = 0;       // measured maximum over the repeats (conservative bound uses this)
+    int sample_count = 0;    // < 2: unknown noise; cannot bound, convict, or authorize
     double bytes = 0;        // exact byte count observed (when varies == bytes)
   };
 
   Varies varies = Varies::rows;
-  WorkPhase phase = WorkPhase::prefill;
+  BatchKind batch = BatchKind::single;  // scope key: single vs fused_decode measurements never cross-apply
+  WorkPhase phase = WorkPhase::prefill;  // observational only, never keyed: KernelScope ignores phase
   flyx_dtype precision = FLYX_DT_BF16;
-  std::string placement_id;
+  std::string placement_id;  // NOT part of the scope key (diagnostic only): KernelScope ignores placement
   interfaces::WorkStage::Device device = interfaces::WorkStage::Device::gpu;
   std::string kernel;           // non-empty exact kernel variant (compute series)
-  std::string timing_boundary;  // non-empty stage_id (compute series)
-  int layer_index = -1;
+  std::string timing_boundary;  // NOT part of the scope key (diagnostic only): KernelScope ignores stage_id
+  int layer_index = -1;         // NOT part of the scope key (diagnostic only): KernelScope ignores layer_index
   int cpu_threads = 1;
+  interfaces::LayerDims dims;  // compute series LayerDims (Fix 1): exact struct equality in KernelScope
   int fixed_rows = 0;         // required exact row count when varies == context_length
   int fixed_context_pos = 0;  // required exact context_pos when varies == rows
   HostMemoryClass host_memory_class = HostMemoryClass::pinned;  // transfer series memory class
-  std::string link_id;        // optional transfer device/link identity
   std::vector<Point> points;
 };
 
-// PCIe rates by direction, host pinning, and copy size. Each lane holds
-// measured points; between two points the rate interpolates monotonically and
-// the answer is labeled interpolated = true.
-struct PcieRates {
+// PCIe rates are gone (Fix 5): transfer points live as MeasurementSeries
+// (Varies::bytes) points in the ONE canonical series store, priced by the
+// two-rule bound. No compat shim, no second store.
+
+// Rejects physically impossible transfer samples: positive bytes measured at
+// zero or negative time contradict physics (Fix 8). Returns true where the
+// point may enter the series; false with a diagnostic where it must not.
+bool is_valid_transfer_point(double bytes, double ms, std::string* diagnostic);
+
+struct SpeedTable;  // defined below (the residency insert entry precedes it)
+
+// Residency-change measurement series (section 4): the backend's
+// set_expert_residency, measured from flyx_residency_cost (bytes and ms per
+// call: remaps and publication included, not raw PCIe). One series per
+// direction; the move is kind-free (no batch axis).
+struct ResidencySeries {
+  enum class Direction { shrink = 0, grow = 1 };
   struct Point {
     double bytes = 0;
-    SpeedTableValue rate;
+    double min_ms = 0;  // measured minimum over the repeats
+    double max_ms = 0;  // measured maximum (conservative bound uses this)
+    int sample_count = 0;  // < 2: unknown noise; cannot bound or authorize
+    bool operator==(const Point&) const = default;
   };
-  std::vector<Point> h2d_pinned;
-  std::vector<Point> h2d_pageable;
-  std::vector<Point> d2h_pinned;
-  std::vector<Point> d2h_pageable;
-  // Rate for a copy of `bytes` bytes. *interpolated reports interpolation.
-  // Unknown (no points, or non-positive bytes with no zero point): unknown.
-  SpeedTableValue at(bool h2d, bool pinned, double bytes, bool* interpolated = nullptr) const;
+  Direction direction = Direction::shrink;
+  std::vector<Point> points;
+  bool operator==(const ResidencySeries&) const = default;
 };
+
+// Validated insert entry for residency points (mirrors insert_measurement_series:
+// physics rejection once, merge into the identical-scope series, rejected points
+// skipped with a diagnostic). Returns true where the point was stored.
+bool record_residency_point(SpeedTable& speed, ResidencySeries::Direction direction, double bytes, double min_ms,
+                            double max_ms, int sample_count, std::string* diagnostic);
 
 struct SpeedTable {
   uint64_t version = 0;
-  // Staged samples collected while running: scoped measured stage times only.
-  // Compute and VRAM-bound kernel stages take time ONLY from these samples
-  // (exact match, whole-layer/whole-pass match, or typed MeasurementSeries
-  // two-rule work-axis bound).
-  std::vector<MeasuredStageSample> measured_stage_ms;
+  // Multi-stage block measurements collected while running: whole-layer blocks
+  // and whole-pass walls ONLY (see MeasuredStageSample). Single kernel and
+  // transfer points live in measurement_series below, never here.
+  std::vector<MeasuredStageSample> measured_block_ms;
+  // The ONE canonical store for kernel and transfer points: a single exact
+  // point is a one-point series. All points enter through
+  // insert_measurement_series.
   std::vector<MeasurementSeries> measurement_series;
   // Measured transfer rates and fixed costs (TimeCountedBy::measurement
   // required for pricing transfer stages and switch edges).
-  PcieRates pcie;
   SpeedTableValue disk_read_bytes_per_ms;
   SpeedTableValue shared_ram_bytes_per_ms;
   SpeedTableValue copy_start_ms;
   SpeedTableValue sync_ms;
   SpeedTableValue graph_capture_ms;
+  // Measured residency-change series (set_expert_residency, from
+  // flyx_residency_cost): per direction, (bytes -> ms) points with the same
+  // two rules as kernel/transfer series (never falls as bytes grow, per-byte
+  // never rises). The move is kind-free: one series per direction for both
+  // batch kinds. All points enter through record_residency_point.
+  std::vector<ResidencySeries> residency_series;
 };
+
+// Inserts one MeasurementSeries entry's points into the ONE canonical series
+// store (Fix 5). The single validated insert entry for ALL kernel and transfer
+// points: every point passes through here, where Fix 8's bytes > 0 && ms <= 0
+// rejection runs once (no second check at lookup). Valid points merge into the
+// entry with the identical scope key (or start a new entry); rejected points
+// are skipped with a diagnostic and can never authorize or infer a bound.
+// Returns true where at least one point was stored.
+bool insert_measurement_series(SpeedTable& speed, const MeasurementSeries& entry, std::string* diagnostic);
 
 // Rule (a)/(b) contradiction pair recorded while validating one logical series.
 struct SeriesContradiction {
@@ -174,47 +266,60 @@ struct SeriesContradiction {
 };
 
 // One canonical logical measurement series per unique scope key (merging all
-// MeasurementSeries entries sharing that scope key, plus matching PcieRates
-// measurement points for PCIe transfer scopes) and validated together under
-// physical rules (a) and (b).
+// MeasurementSeries entries sharing that scope key) and validated per adjacent
+// pair under physical rules (a) and (b) (Fix 2).
 struct LogicalMeasurementSeries {
   MeasurementSeries::Varies varies = MeasurementSeries::Varies::rows;
-  WorkPhase phase = WorkPhase::prefill;
+  BatchKind batch = BatchKind::single;  // scope key: kinds never merge
+  WorkPhase phase = WorkPhase::prefill;  // observational only, never keyed: KernelScope ignores phase
   flyx_dtype precision = FLYX_DT_BF16;
-  std::string placement_id;
+  std::string placement_id;  // diagnostic only, never part of the scope key
   interfaces::WorkStage::Device device = interfaces::WorkStage::Device::gpu;
   std::string kernel;
-  std::string timing_boundary;
-  int layer_index = -1;
+  std::string timing_boundary;  // diagnostic only, never part of the scope key
+  int layer_index = -1;         // diagnostic only, never part of the scope key
   int cpu_threads = 1;
+  interfaces::LayerDims dims;  // KernelScope LayerDims (compute series)
   int fixed_rows = 0;
   int fixed_context_pos = 0;
   HostMemoryClass host_memory_class = HostMemoryClass::pinned;
-  std::string link_id;
   std::vector<MeasurementSeries::Point> raw;
   std::vector<MeasurementSeries::Point> points;  // sorted by work ascending, deduplicated
-  bool broken = false;
+  // Per-point exclusion from bounds (rule (a) break excludes BOTH breaking
+  // points; excluded points cannot bound, not even exactly). Same size as
+  // points; a point excluded from bounds is never used for any bound.
+  std::vector<char> excluded;
+  // Per-interval rule (b) ray drops (size points.size() - 1 where points >= 2):
+  // a dropped interval keeps rule (a)'s cap but loses the rule (b) ray.
+  std::vector<char> interval_b_dropped;
+  // Precomputed healthy bounding point indices (non-excluded, sample_count >= 2,
+  // positive finite work) so evaluate_two_rule_series_bound performs zero heap
+  // allocations on lookup.
+  std::vector<size_t> healthy_indices;
   std::vector<SeriesContradiction> contradictions;
 };
 
-// Merges all SpeedTable measurement_series (and PcieRates measurement points)
-// into exactly ONE logical series per unique scope key and validates rules (a)
-// and (b) across all points in each scope.
+// Merges all SpeedTable measurement_series into exactly ONE logical series
+// per unique scope key and validates rules (a) and (b) across all points in
+// each scope.
 std::vector<LogicalMeasurementSeries> build_measurement_series_index(const SpeedTable& speed);
 
 struct TwoRuleSeriesBound {
   bool ok = false;
-  double bound_ms = 0;
+  double bound_ms = 0;  // conservative bound: max_ms of the providing point(s)
   double linear_interp_ms = 0;
-  int sample_count = 0;
-  double spread_ms = 0;
+  int sample_count = 0;  // >= 2 always (single samples never bound)
+  double min_ms = 0;     // providing point's measured interval (diagnosis)
+  double max_ms = 0;
   std::string basis;
 };
 
-// Evaluates the conservative two-rule upper bound on a validated, non-broken
-// LogicalMeasurementSeries for work coordinate `w` (FLOPs or bytes). Returns
-// ok = false if `ls.broken` or `ls.points.empty()` or `w <= 0`.
-TwoRuleSeriesBound evaluate_two_rule_series_bound(const LogicalMeasurementSeries& ls, double w);
+// Evaluates the conservative two-rule upper bound on a validated logical series
+// for work coordinate `w` (FLOPs or bytes), using healthy points with
+// sample_count >= 2 and honoring per-interval rule (b) drops. Returns
+// ok = false if no healthy bounding points exist or `w <= 0`.
+TwoRuleSeriesBound evaluate_two_rule_series_bound(const LogicalMeasurementSeries& ls, double w,
+                                                  bool build_basis = true);
 
 // Logical bytes of one element of a dtype (weights and activations).
 double dtype_bytes(int32_t dtype);

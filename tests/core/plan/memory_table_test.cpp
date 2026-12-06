@@ -9,10 +9,8 @@
 #include <type_traits>
 #include "core/interfaces/options.h"
 #include "core/plan/memory_table.h"
-#include "core/plan/rank_candidates.h"
-#include "models/layer_work.h"
+#include "core/plan/series_bound.h"
 #include "tests/common/check.h"
-#include "tests/common/l3_quote_test_helpers.h"
 
 using namespace flyx;
 using flyx::test::check;
@@ -295,7 +293,7 @@ int main() {
               "candidate_id carries /S64/, never /S0/");
       }
     }
-    // Real batch through rank_candidates.
+    // Real batch through the L2 byte truth (unit pricing lands in Step 4).
     {
       plan::MemoryTable::Backend be = make_backend(64);
       be.supported_candidates = [](const flyx_seq_layout& layout) -> std::optional<std::vector<plan::QuoteRequest>> {
@@ -368,69 +366,8 @@ int main() {
           check(c.kv_full_precision_rows == 64, "every quote binds effective 64");
           check(c.candidate_id.find("/S64/") != std::string::npos, "every id carries /S64/");
         }
-        // L2 issues one real L3 quote per authoritative bill. An empty
-        // SpeedTable refuses every priced stage with its unmeasured scope
-        // named; time never falls back to peak rates.
-        plan::SpeedTable no_speed = flyx::test::l3_empty_speed();
-        std::vector<plan::CandidateQuote> l3_all;
-        bool all_issued = true;
-        std::string first_issue_reason;
-        for (const auto& c : need->candidates) {
-          auto geo = flyx::test::l3_stay_geo(c, 512, 0, 64, 1, 1.0);  // stipulated yield
-          std::string issue_reason;
-          auto l3 = full.issue_rank_quote(c, geo, flyx::test::l3_test_work_source(), &issue_reason);
-          if (!l3) {
-            all_issued = false;
-            if (first_issue_reason.empty()) first_issue_reason = issue_reason;
-            continue;
-          }
-          check(l3->epoch == need->quote_version, "issued quote epoch matches the snapshot");
-          check(l3->quote_id == c.quote_id, "issued quote carries the canonical bill quote_id");
-          check(l3->issued_quote.valid() && l3->issued_quote.epoch() == need->quote_version &&
-                    l3->issued_quote.quote_id() == c.quote_id,
-                "issued quote holds a real L2 IssuedQuote bound to (epoch, quote_id)");
-          check(l3->candidate_id == c.candidate_id, "issued quote carries the lossless candidate_id");
-          l3_all.push_back(std::move(*l3));
-        }
-        check(all_issued, "all 16 bills issue real L2 quotes (" + first_issue_reason + ")");
-        if (all_issued) {
-          plan::RankInputs rank_in;
-          rank_in.speed = no_speed;
-          rank_in.candidates = l3_all;
-          rank_in.request_work.prompt_rows = 512;
-          rank_in.request_work.reused_prefix = 0;
-          rank_in.request_work.remaining_decode_tokens = 64;
-          rank_in.request_work.decode_rows = 1;
-          rank_in.request_work.tokens_per_round = 1.0;
-          rank_in.cpu_threads = 1;
-          std::vector<plan::RejectedCandidate> refused;
-          std::vector<plan::MeasuredTimeDiff> diffs;
-          auto ranked = plan::rank_candidates(rank_in, &refused, &diffs);
-          check(ranked.empty() && refused.size() == l3_all.size(),
-                "empty SpeedTable refuses every issued quote with its unmeasured scope");
-          // Positive path: fake measured compute samples for every stage, plus
-          // measured fixed costs (transfer rates stay unmeasured on purpose:
-          // fully resident candidates move nothing). Per-stage time is
-          // width-independent here, so the 512-wide pass (one pass) beats two
-          // 256-wide passes on pass count alone.
-          plan::SpeedTable fake_speed = flyx::test::l3_speed_with_rates(2);
-          for (const auto& l3 : l3_all) {
-            flyx::test::l3_add_fake_compute_samples(fake_speed, l3, [](int) { return 1.0; }, 1);
-          }
-          rank_in.speed = fake_speed;
-          std::vector<plan::RejectedCandidate> refused2;
-          auto ranked2 = plan::rank_candidates(rank_in, &refused2, nullptr);
-          check(ranked2.size() == l3_all.size(), "measured stages rank all 16 issued quotes");
-          if (ranked2.size() == l3_all.size()) {
-            for (const auto& p : ranked2) {
-              check(p.whole_ms.has_value() && *p.whole_ms > 0, "every ranked candidate has non-zero whole_ms");
-              check(p.candidate_id.find("/S64/") != std::string::npos, "ranked id carries /S64/");
-              check(p.quote_epoch == need->quote_version, "ranked quote epoch matches the snapshot");
-            }
-            check(ranked2.front().rows_per_pass == 512, "wider pass wins overall (fewer passes)");
-            check(*ranked2.front().whole_ms < *ranked2.back().whole_ms, "front is strictly the cheapest");
-          }
-        }
+        // L3 unit pricing (PlanTable::build + pick_offload_plan) lands in Step 4;
+        // Commit 6 wires CandidateSource::enumerate over these bills.
       }
     }
   }
@@ -1121,31 +1058,7 @@ int main() {
       auto q = full.memory_needed(single_req(), &reason);
       check(q.has_value(), "off-GPU PLE byte quote succeeds in L2 without pcie_bytes_per_ms");
       if (q) {
-        // L3 prices the real L2-issued quote with a measurement-only
-        // SpeedTable: the off-GPU PLE transfer has no measured rate, so
-        // ranking refuses with the unmeasured scope named.
-        const auto& bills = q->candidates[0];
-        auto geo = flyx::test::l3_stay_geo(bills, 1024, 0, 1, 1, 1.0);
-        std::string issue_reason;
-        auto l3 = full.issue_rank_quote(bills, geo, flyx::test::l3_test_work_source(), &issue_reason);
-        check(l3.has_value(), "PLE bill issues a real L2 quote (" + issue_reason + ")");
-        if (l3) {
-          check(l3->bytes_counted_by == interfaces::BytesCountedBy::estimate,
-                "unmodeled PLE work labels the issued quote estimate");
-          plan::RankInputs rank_in;
-          rank_in.speed = flyx::test::l3_empty_speed();
-          rank_in.candidates = {*l3};
-          rank_in.request_work.prompt_rows = 1024;
-          rank_in.request_work.reused_prefix = 0;
-          rank_in.request_work.remaining_decode_tokens = 1;
-          rank_in.request_work.decode_rows = 1;
-          rank_in.request_work.tokens_per_round = 1.0;
-          rank_in.cpu_threads = 1;
-          std::vector<plan::RejectedCandidate> rej;
-          auto ranked = plan::rank_candidates(rank_in, &rej, nullptr);
-          check(ranked.empty() && rej.size() == 1,
-                "L3 refuses off-GPU PLE traffic without measured transfer rates");
-        }
+        // (L3 unit pricing removed in Commit 3: lands in Step 4.)
       }
     }
     {
@@ -1183,28 +1096,7 @@ int main() {
       auto q = full.memory_needed(single_req(), &reason);
       check(q.has_value(), "drafter byte quote succeeds in L2 without pcie_bytes_per_ms");
       if (q) {
-        // Decode-only bill: the drafter's link traffic has no measured rate,
-        // so measurement-only ranking refuses with the scope named.
-        const auto& bills = q->candidates[0];
-        auto geo = flyx::test::l3_stay_geo(bills, 0, 0, 1, 1, 1.0);
-        std::string issue_reason;
-        auto l3 = full.issue_rank_quote(bills, geo, flyx::test::l3_test_work_source(), &issue_reason);
-        check(l3.has_value(), "drafter bill issues a real L2 quote (" + issue_reason + ")");
-        if (l3) {
-          plan::RankInputs rank_in;
-          rank_in.speed = flyx::test::l3_empty_speed();
-          rank_in.candidates = {*l3};
-          rank_in.request_work.prompt_rows = 0;
-          rank_in.request_work.reused_prefix = 0;
-          rank_in.request_work.remaining_decode_tokens = 1;
-          rank_in.request_work.decode_rows = 1;
-          rank_in.request_work.tokens_per_round = 1.0;
-          rank_in.cpu_threads = 1;
-          std::vector<plan::RejectedCandidate> rej;
-          auto ranked = plan::rank_candidates(rank_in, &rej, nullptr);
-          check(ranked.empty() && rej.size() == 1,
-                "L3 refuses drafter link traffic without measured transfer rates");
-        }
+        // (L3 unit pricing removed in Commit 3: lands in Step 4.)
       }
     }
     // Finding 5: L2 quotes succeed without any PCIe or disk rate fields.
@@ -1553,28 +1445,7 @@ int main() {
         auto q = full.memory_needed(single_req(), &r);
         check(q.has_value(), "nonzero MTP traffic quotes in L2 without link rate");
         if (q) {
-          // Measurement-only L3: the MTP transfer work has no measured
-          // transfer rate in the SpeedTable, so ranking refuses.
-          const auto& bills = q->candidates[0];
-          auto geo = flyx::test::l3_stay_geo(bills, 1024, 0, 1, 1, 1.0);
-          std::string issue_reason;
-          auto l3 = full.issue_rank_quote(bills, geo, flyx::test::l3_test_work_source(), &issue_reason);
-          check(l3.has_value(), "MTP bill issues a real L2 quote (" + issue_reason + ")");
-          if (l3) {
-            plan::RankInputs rank_in;
-            rank_in.speed = flyx::test::l3_empty_speed();
-            rank_in.candidates = {*l3};
-            rank_in.request_work.prompt_rows = 1024;
-            rank_in.request_work.reused_prefix = 0;
-            rank_in.request_work.remaining_decode_tokens = 1;
-            rank_in.request_work.decode_rows = 1;
-            rank_in.request_work.tokens_per_round = 1.0;
-            rank_in.cpu_threads = 1;
-            std::vector<plan::RejectedCandidate> rej;
-            auto ranked = plan::rank_candidates(rank_in, &rej, nullptr);
-            check(ranked.empty() && rej.size() == 1,
-                  "L3 refuses nonzero MTP traffic without measured transfer rates");
-          }
+          // (L3 unit pricing removed in Commit 3: lands in Step 4.)
         }
       }
       // Valid MTP terms pass through.
@@ -1730,32 +1601,7 @@ int main() {
         auto q = full.memory_needed(req_d, &r);
         check(q.has_value(), "Finding 5: L2 quotes non-estimate nonzero disk reads with no L2 rate");
         if (q) {
-          // Measurement-only L3: disk-resident PLE work is not modeled in
-          // target LayerWork, so the issued quote is labeled estimate and can
-          // never authorize execution, with or without a measured disk rate.
-          const auto& bills = q->candidates[0];
-          auto geo = flyx::test::l3_stay_geo(bills, 1024, 0, 0, 0, 0.0);
-          std::string issue_reason;
-          auto l3 = full.issue_rank_quote(bills, geo, flyx::test::l3_test_work_source(), &issue_reason);
-          check(l3.has_value(), "Finding 5: disk bill issues a real L2 quote (" + issue_reason + ")");
-          if (l3) {
-            check(l3->bytes_counted_by == interfaces::BytesCountedBy::estimate,
-                  "Finding 5: unmodeled disk-resident work labels the quote estimate");
-            plan::SpeedTable disk_speed = flyx::test::l3_speed_with_rates();
-            flyx::test::l3_add_fake_compute_samples(disk_speed, *l3, [](int) { return 1.0; }, 1);
-            plan::RankInputs rank_in;
-            rank_in.speed = disk_speed;
-            rank_in.candidates = {*l3};
-            rank_in.request_work.prompt_rows = 1024;
-            rank_in.request_work.reused_prefix = 0;
-            rank_in.request_work.remaining_decode_tokens = 0;
-            rank_in.cpu_threads = 1;
-            std::vector<plan::RejectedCandidate> rej;
-            auto ranked = plan::rank_candidates(rank_in, &rej, nullptr);
-            check(ranked.size() == 1 && ranked[0].has_estimates &&
-                      !ranked[0].authorized_for_execution,
-                  "Finding 5: priced disk quote ranks labeled estimate, never authorized");
-          }
+          // (L3 unit pricing removed in Commit 3: lands in Step 4.)
         }
       }
       // Disk table with valid disk reads passes through separately from PCIe link traffic and works without PCIe link rate!
@@ -2988,42 +2834,7 @@ int main() {
             "mixed batch ids encode the layer counts losslessly");
       check(one.device_bytes == 90 && two.device_bytes == 100,
             "mixed batch carries per-candidate bills (90 vs 100 device bytes)");
-      // Standalone order first: issue, sample, and rank each bill alone.
-      std::vector<plan::OffloadCandidate> alone;
-      plan::SpeedTable fake_speed = flyx::test::l3_speed_with_rates(3);
-      std::vector<plan::CandidateQuote> l3_both;
-      for (const auto& qc : need->candidates) {
-        auto geo = flyx::test::l3_stay_geo(qc, 256, 0, 0, 0, 0.0);
-        std::string issue_reason;
-        auto l3 = full.issue_rank_quote(qc, geo, flyx::test::l3_test_work_source(), &issue_reason);
-        check(l3.has_value(), "mixed batch member issues (" + issue_reason + ")");
-        if (!l3) continue;
-        flyx::test::l3_add_fake_compute_samples(fake_speed, *l3, [](int) { return 2.0; }, 1);
-        l3_both.push_back(*l3);
-        plan::RankInputs single_in;
-        single_in.speed = fake_speed;
-        single_in.candidates = {*l3};
-        single_in.request_work.prompt_rows = 256;
-        single_in.cpu_threads = 1;
-        const auto sr = plan::rank_candidates(single_in, nullptr, nullptr);
-        check(sr.size() == 1, "mixed batch member ranks alone");
-        if (sr.size() == 1) alone.push_back(sr[0]);
-      }
-      // Joint ranking of the same issued quotes matches standalone order.
-      plan::RankInputs joint_in;
-      joint_in.speed = fake_speed;
-      joint_in.candidates = l3_both;
-      joint_in.request_work.prompt_rows = 256;
-      joint_in.cpu_threads = 1;
-      const auto ranked = plan::rank_candidates(joint_in, nullptr, nullptr);
-      std::sort(alone.begin(), alone.end(), [](const plan::OffloadCandidate& x, const plan::OffloadCandidate& y) {
-        if (*x.whole_ms != *y.whole_ms) return *x.whole_ms < *y.whole_ms;
-        return x.candidate_id < y.candidate_id;
-      });
-      check(ranked.size() == 2 && alone.size() == 2 && ranked[0].candidate_id == alone[0].candidate_id &&
-                ranked[1].candidate_id == alone[1].candidate_id && near(*ranked[0].whole_ms, *alone[0].whole_ms) &&
-                near(*ranked[1].whole_ms, *alone[1].whole_ms),
-            "mixed batch ranks matching standalone order and whole_ms");
+      // (L3 unit pricing removed in Commit 3: lands in Step 4.)
     }
   }
 
@@ -3280,24 +3091,7 @@ int main() {
               qok->candidates[0].main_model_cold_expert_ram_bytes == 10,
           "mixed bill carries disjoint general 90 + cold 10 breakdown");
     if (qok) {
-      // General host-weight terms let the mixed bill price: issue the real
-      // L2 quote and rank it against measured compute samples.
-      const auto& bills = qok->candidates[0];
-      auto geo = flyx::test::l3_stay_geo(bills, 256, 0, 0, 0, 0.0);
-      std::string issue_reason;
-      auto l3 = full2.issue_rank_quote(bills, geo, flyx::test::l3_test_work_source(), &issue_reason);
-      check(l3.has_value(), "mixed bill issues a real L2 quote (" + issue_reason + ")");
-      if (l3) {
-        plan::SpeedTable speed = flyx::test::l3_speed_with_rates();
-        flyx::test::l3_add_fake_compute_samples(speed, *l3, [](int) { return 5.0; }, 1);
-        plan::RankInputs rank_in;
-        rank_in.speed = speed;
-        rank_in.candidates = {*l3};
-        rank_in.request_work.prompt_rows = 256;
-        rank_in.cpu_threads = 1;
-        auto ranked = plan::rank_candidates(rank_in, nullptr, nullptr);
-        check(ranked.size() == 1, "general terms allow mixed bill to price and rank");
-      }
+      // (L3 unit pricing removed in Commit 3: lands in Step 4.)
     }
   }
 

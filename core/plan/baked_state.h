@@ -1,0 +1,161 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// Baked state (2D offload): everything a plan lookup reads that is not the
+// unit itself. Section 5 of docs/design/offload-plan.md: a change means the
+// table rebuilds. Pure plain data; core/exec fills it, core/plan only reads it.
+#pragma once
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "core/plan/offload_plan.h"
+#include "core/plan/split_passes.h"
+
+namespace flyx::plan {
+
+// One layer's residency record (section 7): its dense weights, its routed
+// experts, and its sequence state, handled as one record with one ledger.
+struct LayerResidency {
+  bool dense_on_device = false;  // whole-layer weights (gpu_layers), fixed at load
+  int resident_experts = 0;      // routed experts on the device (MoE layers)
+  int kv_device_positions = 0;   // this layer's K/V positions [0, n) on the device
+  bool operator==(const LayerResidency&) const = default;
+};
+
+// Static per-layer model shape and L2 byte/tier facts cached with the baked
+// state (never a plan field, never a decision): lets layer_inputs_for build
+// canonical explicit expert lists and lets the PassPricer overlay L2-quoted
+// streaming bytes and memory classes without reaching into L2/models.
+struct LayerStatic {
+  int experts = 0;               // routed experts of this MoE layer (0: dense)
+  int top_k = 0;                 // routed experts each row touches (MoE layers)
+  double kv_bytes_per_pos = 0;   // K/V bytes of one position of this layer
+  int sliding_window = 0;        // > 0: sliding-window attention layer
+  bool write_kv_to_host = false;     // newly generated KV writes to host (PCIe D2H)
+  bool weight_on_disk = false;       // non-resident weights live on disk
+  bool weight_pageable_host = false; // non-resident weights stage from pageable RAM
+  std::optional<double> stream_weight_bytes; // L2-quoted per-layer weight upload bytes
+  std::optional<double> host_staging_bytes;  // L2-quoted host staging bytes (when weight_on_disk)
+  std::optional<double> disk_read_bytes;     // L2-quoted disk read bytes (when weight_on_disk)
+  bool has_host_kv_copy = false;             // separate hosted KV copy alongside primary KV
+  double host_kv_copy_bytes_per_pos = 0;     // byte width per position of hosted KV copy (required > 0 when enabled)
+  bool operator==(const LayerStatic&) const = default;
+};
+
+// Per-(experts_per_layer, layer) L2 upload byte overlay when a plan changes
+// how much weight data a layer streams (populated from QuotedCandidate).
+struct LayerUploadQuote {
+  int experts_per_layer = 0;
+  int layer = 0;
+  bool weight_on_disk = false;
+  bool weight_pageable_host = false;
+  double weight_upload_bytes = 0;
+  std::optional<double> host_staging_bytes;
+  std::optional<double> disk_read_bytes;
+  bool operator==(const LayerUploadQuote&) const = default;
+};
+
+// One L2-quoted residency-pair move size (section 3): evict (device to host;
+// 0 bytes when the host copy exists, the backend's answer, never assumed) and
+// reload (host to device), plus whether the move invalidates captured graphs.
+// Populated from QuotedCandidate at table build; MoveCost reads it. Missing
+// pair: unquoted, the move refuses.
+struct MoveByteQuote {
+  int from_experts = 0;  // resident experts before the move
+  int to_experts = 0;    // resident experts after the move
+  uint64_t evict_bytes = 0;
+  uint64_t reload_bytes = 0;
+  bool invalidates_graph = false;
+  bool operator==(const MoveByteQuote&) const = default;
+};
+
+struct BakedState {
+  std::vector<LayerResidency> residency;      // start residency (R0 today): one LayerResidency per layer
+  std::vector<LayerResidency> end_residency;  // target return residency (empty -> defaults to residency)
+  std::vector<std::vector<int>> session_kv_layouts;  // per open session, per-layer kv_device_positions
+  // Optional per open session, per-layer host-mirror flag and hosted copy byte
+  // width per position (true ONLY for a session whose own layout maintains a
+  // separate hosted KV copy on that layer; never broadcast from a batch-wide
+  // layer flag onto GPU-only requests, and requires > 0 bytes/pos when true).
+  std::vector<std::vector<bool>> session_kv_mirror_to_host;
+  std::vector<std::vector<double>> session_kv_host_copy_bytes_per_pos;
+  std::vector<LayerStatic> layer_static;  // per-layer static model shape
+  uint64_t memory_table_version = 0;
+  uint64_t speed_table_version = 0;
+  int cpu_threads = 1;
+  // Drafter configuration (opaque version token from core/exec; any change
+  // means the table rebuilds).
+  std::string drafter_config;
+  // L2-quoted per-residency-pair move sizes (one entry per directed pair).
+  std::vector<MoveByteQuote> move_bytes;
+  // L2-quoted per-(plan residency, layer) streaming byte overlays.
+  std::vector<LayerUploadQuote> layer_upload_quotes;
+  // The load's shared row buffers' width (prefill_chunk at load): a candidate
+  // wider than this needs row buffers of its own (own_row_buffers). 0 =
+  // unknown (candidates refuse: the flag changes execution).
+  int shared_row_buffers = 0;
+  // Hard pass-splitting rules the price and the executor share (prefill_align,
+  // seq_limits, fresh_passes/first_long_pass region).
+  PassRules split_rules;
+  // Plans with a captured CUDA graph: a plan in this set pays no graph
+  // capture on a move to it (MoveCost). Compared by (experts, rows, cold_path, order).
+  std::vector<OffloadPlan> cached_graph_plans;
+  // Exact destination graph plan at end_residency for return graph-capture checks
+  // (when unset, return checks the departing plan's shape at end_residency).
+  std::optional<OffloadPlan> return_graph_plan;
+  // Exact L2 candidate_id of the baked start_residency and end_residency
+  // (used by CandidateSource::enumerate to enforce exact source/destination
+  // edge identity on both outward and return L2 quotes).
+  std::optional<std::string> start_candidate_id;
+  std::optional<std::string> end_candidate_id;
+
+  const std::vector<LayerResidency>& effective_end_residency() const {
+    return end_residency.empty() ? residency : end_residency;
+  }
+
+  const std::optional<std::string>& effective_end_candidate_id() const {
+    return end_candidate_id.has_value() ? end_candidate_id : start_candidate_id;
+  }
+
+  // Exact per-layer KV device-position boundary for `session`. Returns nullopt
+  // when `session` or `layer` is missing/unknown (NEVER silently falls back to
+  // the base residency KV split).
+  std::optional<int> session_kv_device_positions(uint64_t session, int layer) const {
+    if (session < session_kv_layouts.size() && layer >= 0 &&
+        size_t(layer) < session_kv_layouts[size_t(session)].size()) {
+      return std::max(0, session_kv_layouts[size_t(session)][size_t(layer)]);
+    }
+    return std::nullopt;
+  }
+
+  bool has_session_kv_layout(uint64_t session) const {
+    return session < session_kv_layouts.size() && session_kv_layouts[size_t(session)].size() >= residency.size();
+  }
+
+  bool session_kv_mirrors_to_host(uint64_t session, int layer) const {
+    if (session < session_kv_mirror_to_host.size() && layer >= 0 &&
+        size_t(layer) < session_kv_mirror_to_host[size_t(session)].size()) {
+      return session_kv_mirror_to_host[size_t(session)][size_t(layer)];
+    }
+    return false;
+  }
+
+  double session_kv_host_copy_width(uint64_t session, int layer) const {
+    if (session < session_kv_host_copy_bytes_per_pos.size() && layer >= 0 &&
+        size_t(layer) < session_kv_host_copy_bytes_per_pos[size_t(session)].size()) {
+      return session_kv_host_copy_bytes_per_pos[size_t(session)][size_t(layer)];
+    }
+    return 0.0;
+  }
+
+  bool operator==(const BakedState&) const = default;
+};
+
+inline bool has_cached_graph(const BakedState& baked, const OffloadPlan& plan) {
+  for (const auto& p : baked.cached_graph_plans)
+    if (p == plan) return true;
+  return false;
+}
+
+}  // namespace flyx::plan

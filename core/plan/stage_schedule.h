@@ -1,0 +1,269 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// L3 stage scheduling (2D offload): dependency-ordered scheduling of stages
+// into time (Scheduler, DAG, whole-layer/wall replacement, RAM sharing).
+// Pure C++ with zero threads/exec deps.
+#pragma once
+
+#include <optional>
+#include <span>
+#include <string>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+#include "core/plan/offload_plan.h"
+#include "core/plan/series_bound.h"
+#include "core/plan/split_passes.h"
+#include "core/plan/time_source.h"
+
+namespace flyx::plan {
+
+// Work-axis conservative bounds used when pricing stages from neighbouring
+// measured points (populated only where a range/extrapolated bound applied).
+struct StageTimeBound {
+  std::string stage_id;
+  int layer_index = -1;
+  std::string kernel;
+  double work = 0;
+  double bound_ms = 0;
+  double linear_interp_ms = 0;  // info-only linear interpolation between neighbours (0 outside span)
+  std::string bound_from_samples;
+  // Trace identity: the priced scope (kernel/device/precision/threads/axis)
+  // and the work-axis coordinate, so the plan trace can name every priced
+  // value beside the series it read.
+  std::string scope;
+  double axis = 0;
+  bool operator==(const StageTimeBound&) const = default;
+};
+
+// One chunk's scoped work: its context span, rows, and per-layer LayerWork.
+struct ChunkView {
+  int ctx_lo = 0;
+  int ctx_hi = 0;
+  int rows = 0;
+  const std::vector<interfaces::LayerWork>* layers = nullptr;  // per-layer work for THIS chunk
+  int chunk = 0;
+};
+
+struct PhasePrice {
+  bool ok = false;
+  std::string reason;
+  double ms = 0;
+  bool has_estimates = false;
+  bool all_proven = true;  // every stage priced by a matched sample or a proven bound
+  std::vector<StageTimeBound> stage_time_bounds;
+};
+
+// Reusable caller-owned scratch for zero-allocation stage scheduling.
+// Pre-reserved by PlanTable::init_scratch.
+struct ScheduleScratch {
+  // Generous yet compact per-lookup ceiling on shared-RAM intervals (4096 * 24 B = 96 KiB).
+  // Any multi-survivor cell whose provable RAM interval upper bound exceeds this
+  // ceiling is bisected at PlanTable::build time until resolved to a single winner.
+  static constexpr size_t kMaxLookupRamIntervals = 4096;
+
+  struct Item {
+    int layer = 0;
+    int chunk = 0;
+    int stage_idx = 0;
+    const interfaces::WorkStage* stage = nullptr;
+    int ctx_lo = 0;
+    int ctx_hi = 0;
+    int chunk_rows = 0;
+    int seq = 0;
+  };
+  struct ItemKey {
+    int layer = 0;
+    int chunk = 0;
+    int stage_idx = 0;
+    bool operator==(const ItemKey&) const = default;
+  };
+  struct RamInterval {
+    double start = 0;
+    double end = 0;
+    double rate = 0;
+  };
+  struct WholeMatch {
+    const MeasuredStageSample* sample = nullptr;
+    std::vector<int> nodes;
+    bool scheduled = false;
+  };
+
+  std::vector<Item> items;
+  // Flat edge list + CSR offsets for preds and succs (zero inner-vector allocs).
+  std::vector<std::pair<int, int>> raw_edges;
+  std::vector<int> pred_offsets;
+  std::vector<int> pred_edges;
+  std::vector<int> succ_offsets;
+  std::vector<int> succ_edges;
+  std::vector<int> topo;
+  std::vector<int> indeg;
+  std::vector<int> ready_heap;
+  // Per-(chunk_slot, layer) item-index lookup table for O(1) find_node.
+  std::vector<int> kv_writeback_node;
+  std::vector<int> prev_layer_gpu_offsets;
+  std::vector<int> prev_layer_gpu_nodes;
+  // Scheduler working arrays.
+  std::vector<double> slot_free;
+  std::vector<RamInterval> ram_used;
+  std::vector<double> ends;
+  std::vector<char> done;
+  std::vector<std::pair<ItemKey, double>> layer_chunk_gpu;
+  std::vector<std::tuple<int, int, int>> held;
+  std::vector<int> node_block;
+  std::vector<WholeMatch> blocks;
+  // Persistent O(n_layers) cross-pass state for exact streaming scheduling.
+  std::vector<double> item_min_start;
+  std::vector<double> prev_pass_kv_end;
+  std::vector<double> upload_stage_end;
+  size_t upload_stage_stride = 0;
+  // POD run-telemetry populated by streaming_schedule_* and price_chunks (zero allocs).
+  size_t last_max_ram_intervals = 0;
+  size_t last_max_ram_stages_per_pass = 0;
+  size_t last_one_time_upload_ram_stages = 0;
+  bool last_watermark_breached = false;
+  bool last_has_unpinned_ram_root = false;
+  bool last_ram_shared = true;
+
+  void reserve(size_t max_items, size_t max_edges, size_t max_slots, size_t min_ram_intervals = 0) {
+    items.reserve(max_items);
+    raw_edges.reserve(max_edges);
+    pred_offsets.reserve(max_items + 1);
+    pred_edges.reserve(max_edges);
+    succ_offsets.reserve(max_items + 1);
+    succ_edges.reserve(max_edges);
+    topo.reserve(max_items);
+    indeg.reserve(max_items);
+    ready_heap.reserve(max_items);
+    kv_writeback_node.reserve(max_items);
+    prev_layer_gpu_offsets.reserve(max_items + 1);
+    prev_layer_gpu_nodes.reserve(max_items);
+    slot_free.reserve(max_slots);
+    ram_used.reserve(std::max(max_items * 2, min_ram_intervals));
+    ends.reserve(max_items);
+    done.reserve(max_items);
+    layer_chunk_gpu.reserve(max_items);
+    held.reserve(max_items);
+    node_block.reserve(max_items);
+    item_min_start.reserve(max_items);
+    prev_pass_kv_end.reserve(max_items);
+    upload_stage_end.reserve(max_items);
+  }
+
+  size_t allocated_bytes() const {
+    size_t bytes = 0;
+    bytes += items.capacity() * sizeof(Item);
+    bytes += raw_edges.capacity() * sizeof(std::pair<int, int>);
+    bytes += pred_offsets.capacity() * sizeof(int);
+    bytes += pred_edges.capacity() * sizeof(int);
+    bytes += succ_offsets.capacity() * sizeof(int);
+    bytes += succ_edges.capacity() * sizeof(int);
+    bytes += topo.capacity() * sizeof(int);
+    bytes += indeg.capacity() * sizeof(int);
+    bytes += ready_heap.capacity() * sizeof(int);
+    bytes += kv_writeback_node.capacity() * sizeof(int);
+    bytes += prev_layer_gpu_offsets.capacity() * sizeof(int);
+    bytes += prev_layer_gpu_nodes.capacity() * sizeof(int);
+    bytes += slot_free.capacity() * sizeof(double);
+    bytes += ram_used.capacity() * sizeof(RamInterval);
+    bytes += ends.capacity() * sizeof(double);
+    bytes += done.capacity() * sizeof(char);
+    bytes += layer_chunk_gpu.capacity() * sizeof(std::pair<ItemKey, double>);
+    bytes += held.capacity() * sizeof(std::tuple<int, int, int>);
+    bytes += node_block.capacity() * sizeof(int);
+    bytes += blocks.capacity() * sizeof(WholeMatch);
+    for (const auto& b : blocks) bytes += b.nodes.capacity() * sizeof(int);
+    bytes += item_min_start.capacity() * sizeof(double);
+    bytes += prev_pass_kv_end.capacity() * sizeof(double);
+    bytes += upload_stage_end.capacity() * sizeof(double);
+    return bytes;
+  }
+};
+
+// Zero-alloc pass-layers callback for per-pass measured_block_ms coverage verification.
+using PassLayersLoader = const std::vector<interfaces::LayerWork>* (*)(void* ctx, size_t pass_idx);
+
+// Zero-alloc POD match descriptor returned by has_matching_measured_block.
+struct MeasuredBlockMatch {
+  const MeasuredStageSample* sample = nullptr;
+  int layer_index = -1;  // >= 0 for whole-layer, -1 for whole-pass
+};
+
+// Returns true iff at least one entry in speed.measured_block_ms applies to
+// this placement across the actual `passes` using the exact same formal scope
+// and 1-to-1 stage-signature + multiplicity coverage rules as price_chunks
+// (zero heap allocations). Sets *match_out (POD) when found.
+bool has_matching_measured_block(const SpeedTable& speed, const OffloadPlan& placement,
+                                 const std::string* precomputed_pkey, int n_layers, int cpu_threads,
+                                 std::span<const PassShape> passes,
+                                 PassLayersLoader pass_loader = nullptr, void* loader_ctx = nullptr,
+                                 MeasuredBlockMatch* match_out = nullptr);
+
+// Persistent cross-pass scheduler timeline for exact O(n_layers) streaming
+// scheduling (identical makespan to full-DAG price_chunks for both pass_by_pass
+// and layer_by_layer orders when no measured_block_ms entry matches).
+struct StreamingSchedule {
+  double t_gpu = 0, t_h2d = 0, t_d2h = 0, t_disk = 0, t_host = 0, t_cpu = 0, t_ram = 0;
+  double makespan = 0;
+  bool vertical = false;
+  bool ram_shared = true;
+  double ram_bandwidth = 0;
+  int total_rows = 0;
+  int phase_ctx = 0;
+  int cpu_threads = 1;
+  int n_layers = 0;
+  uint8_t pass0_ram_dev_mask = 0;
+  bool main_root_used_dev[6] = {false, false, false, false, false, false};
+  bool forced_keep_dev[6] = {false, false, false, false, false, false};
+  double forced_prefix_start[6] = {0, 0, 0, 0, 0, 0};
+  double forced_prefix_need_bytes[6] = {0, 0, 0, 0, 0, 0};
+  double forced_prefix_end[6] = {-1, -1, -1, -1, -1, -1};
+  double pruned_gap_lo = 0.0;
+  double pruned_gap_hi = 0.0;
+  bool has_pruned_gap = false;
+  bool watermark_breached = false;
+  bool breached_dev[6] = {false, false, false, false, false, false};
+  double breach_start[6] = {0, 0, 0, 0, 0, 0};
+  double breach_bytes[6] = {0, 0, 0, 0, 0, 0};
+  size_t max_ram_intervals = 0;
+  bool has_estimates = false;
+  bool all_proven = true;
+  bool failed = false;
+  std::string fail_reason;
+  std::vector<StageTimeBound> stage_time_bounds;
+};
+
+void streaming_schedule_begin(StreamingSchedule& state, ScheduleScratch& scratch,
+                              const OffloadPlan& placement, const std::optional<int>& buffer_count,
+                              const SpeedTable& speed, int n_layers, int total_rows, int phase_ctx,
+                              int cpu_threads, const bool* forced_keep_dev = nullptr,
+                              const double* forced_prefix_start = nullptr,
+                              const double* forced_prefix_need_bytes = nullptr);
+
+bool streaming_schedule_step(StreamingSchedule& state, ScheduleScratch& scratch,
+                             const ChunkView& chunk, bool is_first_chunk, bool is_last_chunk,
+                             const OffloadPlan& placement, const std::optional<int>& buffer_count,
+                             const SpeedTable& speed,
+                             const std::vector<LogicalMeasurementSeries>& series_index,
+                             const DiagnosticPeakRates* peaks, WorkPhase phase,
+                             const std::string& candidate_id, const std::string& scope,
+                             std::vector<MeasuredTimeDiff>* measured_time_diffs,
+                             const TimeSource* time_source, bool collect_bounds,
+                             const std::string* precomputed_pkey);
+
+PhasePrice streaming_schedule_finish(StreamingSchedule& state);
+
+bool validate_stages(const std::vector<interfaces::WorkStage>& stages, std::string* why);
+
+PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const OffloadPlan& placement,
+                        const std::optional<int>& buffer_count, const SpeedTable& speed,
+                        const std::vector<LogicalMeasurementSeries>& series_index,
+                        const DiagnosticPeakRates* peaks, WorkPhase phase,
+                        const std::string& candidate_id, const std::string& scope, int cpu_threads,
+                        std::vector<MeasuredTimeDiff>* measured_time_diffs,
+                        const TimeSource* time_source = nullptr,
+                        ScheduleScratch* scratch = nullptr,
+                        bool collect_bounds = false,
+                        const std::string* precomputed_pkey = nullptr);
+
+}  // namespace flyx::plan

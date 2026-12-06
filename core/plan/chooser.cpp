@@ -488,7 +488,7 @@ double prompt_ms(const ChooserInputs& in, const Observed& o, int path, int pass_
   return model ? modelled_prompt_ms(c, path, pass_rows, start, rows) : 0;
 }
 
-std::vector<Forecast> forecast(const ChooserInputs& in_given, const Observed& o, const RequestShape& req,
+std::vector<Forecast> forecast(const ChooserInputs& in_given, const Observed& o, const ForecastRequest& req,
                                const std::vector<Candidate>& candidates, const std::vector<Layout>& layouts,
                                const Layout* observed_layout) {
   std::vector<Forecast> out(candidates.size());

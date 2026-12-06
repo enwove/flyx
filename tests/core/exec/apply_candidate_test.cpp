@@ -4,9 +4,10 @@
 #include <string>
 
 #include "core/exec/apply_candidate.h"
+#include "core/plan/candidate_source.h"
+#include "core/plan/plan_table.h"
 #include "core/plan/memory_table.h"
 #include "tests/common/check.h"
-#include "tests/common/l3_quote_test_helpers.h"
 #include "tests/common/borrow_test_helpers.h"
 
 using namespace flyx;
@@ -44,8 +45,7 @@ plan::ChosenCandidate candidate(const std::string& id, uint64_t device_bytes) {
   plan::ChosenCandidate c;
   c.present = true;
   c.candidate_id = id;
-  c.placement.gpu_layers = 8;
-  c.placement.gpu_experts_per_layer = 4;
+  c.placement.experts_per_layer = 4;
   c.placement.rows_per_pass = 1024;
   c.device_bytes = device_bytes;
   return c;
@@ -2472,9 +2472,9 @@ int main() {
       return t;
     };
 
-    // 1. Quote -> issue a real L2 IssuedQuote (carrying quote_version +
-    // quote_id) -> apply via the table succeeds; a bill change after issue
-    // (table epoch bump) refuses before moving.
+    // 1. Quote -> apply via the table succeeds; a bill change after issue
+    // (table epoch bump) refuses before moving. Authority lives on the L2
+    // (quote_version, quote_id) binding; L3 issuance is gone (Commit 3).
     plan::MemoryTable table = make_table();
     plan::QuoteRequest req;
     req.layout = flyx_seq_layout{8192, 0, FLYX_KV_READ_ALL, 0, 0, 0};
@@ -2493,20 +2493,13 @@ int main() {
               *need->candidates[0].upload_bytes == 0,
           "integrated L2 quotes explicit zero move on the verified stay");
     const plan::MemoryNeeded::CandidateQuote& auth = need->candidates[0];
-    auto igeo = flyx::test::l3_stay_geo(auth, 0, 0, 0, 0, 0.0);
-    std::string issue_reason;
-    auto iquote = table.issue_rank_quote(auth, igeo, flyx::test::l3_test_work_source(), &issue_reason);
-    check(iquote.has_value(), "integrated L2 issues a real quote (" + issue_reason + ")");
-    if (iquote) {
-      check(iquote->epoch == need->quote_version && iquote->quote_id == auth.quote_id &&
-                iquote->issued_quote.valid() && iquote->issued_quote.epoch() == need->quote_version &&
-                iquote->issued_quote.quote_id() == auth.quote_id,
-            "integrated issue carries (quote_version, quote_id, IssuedQuote)");
-    }
     plan::ChosenCandidate cur;
     cur.present = true;
     cur.candidate_id = live_id;
-    cur.placement = flyx::test::l3_stay_placement_for(auth);
+    cur.placement.experts_per_layer = auth.gpu_experts_per_layer;
+    cur.placement.rows_per_pass = auth.rows_per_pass;
+    cur.placement.order = auth.order;
+    cur.placement.cold_path = auth.cold_path;
     cur.device_bytes = auth.device_bytes;
     bool moved = false;
     plan::ApplyBackend b;
@@ -2558,8 +2551,8 @@ int main() {
     check(stale.status == plan::ApplyStatus::rejected && !moved,
           "integrated apply_candidate refuses after L2 bill change before moving");
 
-    // 2. An estimate-counted term labels the issued quote estimate: it ranks
-    // (never authorized) instead of refusing to name the term.
+    // 2. An estimate-counted term labels the bill estimate: L4 apply still
+    // verifies the (quote_version, quote_id) authority binding.
     plan::MemoryTable qtable = make_table();
     plan::QuoteRequest qreq = req;
     qreq.current_candidate_id = std::nullopt;
@@ -2577,33 +2570,60 @@ int main() {
           plan::MemoryNeeded::CandidateQuote::BytesPer::row,
           plan::MemoryNeeded::CandidateQuote::BytesCountedBy::estimate, ""};
       check(qc.make_quote_id() == qc.quote_id, "mutated bill keeps its canonical quote_id");
-      // The mutated bill is no longer the table's authoritative bill, so
-      // issuance refuses naming the mismatch (never forges).
-      std::string mut_reason;
-      auto mut_geo = flyx::test::l3_stay_geo(qc, 0, 0, 4, 1, 1.0);
-      auto mut_quote = qtable.issue_rank_quote(qc, mut_geo, flyx::test::l3_test_work_source(), &mut_reason);
-      check(!mut_quote && mut_reason.find("differs from the L2-issued bill") != std::string::npos,
-            "forged bill refuses issuance naming the mismatch");
-      // The authoritative bill issues estimate-labeled; measurement-only
-      // ranking without samples refuses with the unmeasured scope.
-      auto& auth_qc = qneed->candidates[0];
-      auto auth_geo = flyx::test::l3_stay_geo(auth_qc, 0, 0, 4, 1, 1.0);
-      std::string auth_reason;
-      auto auth_quote =
-          qtable.issue_rank_quote(auth_qc, auth_geo, flyx::test::l3_test_work_source(), &auth_reason);
-      check(auth_quote.has_value(), "authoritative bill issues (" + auth_reason + ")");
-      if (auth_quote) {
-        plan::RankInputs rank_in;
-        rank_in.speed = flyx::test::l3_empty_speed();
-        rank_in.candidates = {*auth_quote};
-        rank_in.request_work.reused_prefix = 0;
-        rank_in.request_work.remaining_decode_tokens = 4;
-        rank_in.request_work.decode_rows = 1;
-        rank_in.request_work.tokens_per_round = 1.0;
-        rank_in.cpu_threads = 1;
-        std::vector<plan::RejectedCandidate> refused;
-        check(plan::rank_candidates(rank_in, &refused, nullptr).empty() && refused.size() == 1,
-              "unmeasured scopes refuse the issued quote cleanly");
+      // The mutated bill is no longer the table's authoritative bill, so L4
+      // apply refuses it (never forges): the reservation binds the
+      // authoritative (quote_version, quote_id), and the caller-supplied
+      // mutated quote differs from the L2-issued bill.
+      {
+        plan::ChosenCandidate forged;
+        forged.present = true;
+        forged.candidate_id = qc.candidate_id;
+        forged.placement.experts_per_layer = qc.gpu_experts_per_layer;
+        forged.placement.rows_per_pass = qc.rows_per_pass;
+        forged.placement.order = qc.order;
+        forged.placement.cold_path = qc.cold_path;
+        plan::ApplyRequest mut_req;
+        mut_req.current = forged;
+        mut_req.desired = forged;
+        mut_req.reservation.candidate_id = qc.candidate_id;
+        mut_req.reservation.quote_id = qc.quote_id;
+        mut_req.reservation.quote_version = qneed->quote_version;
+        mut_req.reservation.device_bytes = qc.device_bytes;
+        mut_req.reservation.valid = true;
+        mut_req.quote = qc;
+        mut_req.current_epoch = qneed->quote_version;
+        mut_req.move_requested = false;
+        mut_req.quiescent = true;
+        mut_req.another_request_open = false;
+        plan::ApplyBackend mut_b;
+        mut_b.verify_old = [] { return true; };
+        mut_b.verify_new = [] { return true; };
+        mut_b.barrier_held = [] { return true; };
+        mut_b.memory_table = &qtable;
+        bool mut_moved = false;
+        mut_b.move = [&mut_moved] {
+          mut_moved = true;
+          return 0;
+        };
+        const uint64_t mut_eq = qneed->quote_version;
+        const std::string mut_qid = qc.quote_id;
+        const std::string mut_live = qc.candidate_id;
+        mut_b.snapshot = [&]() -> std::optional<plan::ApplyBackend::Snapshot> {
+          plan::ApplyBackend::Snapshot s;
+          s.quote_version = mut_eq;
+          s.quote_id = mut_qid;
+          plan::ChosenCandidate c;
+          c.present = true;
+          c.candidate_id = mut_live;
+          s.candidate = c;
+          s.device_free = 32ull << 30;
+          s.host_pinned_free = 16ull << 30;
+          s.host_pageable_free = 16ull << 30;
+          return s;
+        };
+        const auto mut_applied = plan::apply_candidate(mut_req, mut_b);
+        check(mut_applied.status == plan::ApplyStatus::rejected && !mut_moved,
+              "forged bill refuses apply naming the mismatch (" + mut_applied.reason + ")");
       }
     }
   }
@@ -3453,6 +3473,352 @@ int main() {
         check((r.status == plan::ApplyStatus::applied) == tc.expect_pass && moved == tc.expect_pass,
               std::string("Blocking 6 L4 apply_candidate (") + tc.name + "): " +
                   (tc.expect_pass ? "applied" : "refused") + " (" + r.reason + ")");
+      }
+    }
+  }
+
+  {  // Outward -> return version handoff integration test:
+    // CandidateSource::enumerate -> PlanTable::build -> pick_offload_plan ->
+    // apply_candidate(outward, v0 -> v1) -> stale v0 return_quote rejected ->
+    // prepare_return_apply_request (re-quotes on v1) -> settle_return (v1 -> v2) ->
+    // lands back on exact end_candidate_id! Plus VRAM-drop refusal check.
+    const std::string start_id = plan::format_candidate_id(
+        1, 8, 2048, 0, 0, interfaces::PrefillOrder::pass_by_pass, interfaces::ColdExpertPath::gpu_reads_ram,
+        std::nullopt, 128);
+    const std::string target_id = plan::format_candidate_id(
+        1, 4, 2048, 0, 0, interfaces::PrefillOrder::pass_by_pass, interfaces::ColdExpertPath::gpu_reads_ram,
+        std::nullopt, 256);
+
+    uint64_t live_free_vram = 6ull << 30;
+    uint64_t live_res_ver = 1;
+    uint64_t live_epoch = 1;  // MemoryTable starts at epoch 1; advances to 2 on live_res_ver bump!
+    std::string live_cand_id = start_id;
+    std::string live_quote_id = "initial_start_q";
+
+    plan::MemoryTable::Backend be;
+    be.resource_snapshot = [&]() -> std::optional<plan::MemoryTable::AvailableMemory> {
+      plan::MemoryTable::AvailableMemory m;
+      m.free_vram = live_free_vram;
+      m.pinned_host_budget = 16ull << 30;
+      m.pageable_host_budget = 16ull << 30;
+      m.total_host_budget = 32ull << 30;
+      m.resource_version = live_res_ver;
+      return m;
+    };
+    be.supported_candidates = [](const flyx_seq_layout& layout) -> std::optional<std::vector<plan::QuoteRequest>> {
+      std::vector<plan::QuoteRequest> out;
+      for (auto [e, w] : std::array<std::pair<int, int>, 2>{{{8, 128}, {4, 256}}}) {
+        plan::QuoteRequest r;
+        r.layout = layout;
+        r.layout.strata_from = 0;
+        r.gpu_layers = 1;
+        r.gpu_experts_per_layer = e;
+        r.rows_per_pass = w;
+        r.order = interfaces::PrefillOrder::pass_by_pass;
+        r.cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
+        r.kv_full_precision_rows = 0;
+        r.committed_sessions = 1;
+        out.push_back(r);
+      }
+      return out;
+    };
+    be.main_model_memory = [](const plan::QuoteRequest& r) -> std::optional<plan::MemoryTable::MainModelMemory> {
+      plan::MemoryTable::MainModelMemory mm;
+      mm.device_bytes = r.gpu_experts_per_layer >= 8 ? (8ull << 30) : (4ull << 30);
+      return mm;
+    };
+    be.seq_size = [](const plan::QuoteRequest&) -> std::optional<flyx_seq_size> {
+      flyx_seq_size s{};
+      s.device = 512ull << 20;
+      s.device_positions = 2048;
+      s.strata_from = 0;
+      return s;
+    };
+    be.workspace_quote = [](const plan::QuoteRequest& r) -> std::optional<uint64_t> {
+      return uint64_t(r.rows_per_pass) * (2ull << 20);  // 128 -> 256 MiB, 256 -> 512 MiB
+    };
+    be.move_bytes = [](const plan::QuoteRequest& r) {
+      if (r.gpu_experts_per_layer == 4) {
+        return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{uint64_t(4ull << 30), uint64_t(0)};
+      }
+      return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{uint64_t(0), uint64_t(1ull << 30)};
+    };
+
+    std::vector<plan::MemoryEntry> entries;
+    for (int e = 0; e < 8; ++e) {
+      plan::MemoryEntry en;
+      en.layer = 0;
+      en.expert = e;
+      en.kind = plan::MemoryEntry::Kind::moe_expert;
+      entries.push_back(en);
+    }
+    plan::MemorySizeCalculator shape;
+    shape.moe_visits = 1;
+    shape.topk = 2;
+    shape.experts = 8;
+    shape.expert_bytes = 1e6;
+    plan::MemoryTable mt(std::move(be), entries, shape);
+    flyx_seq_layout layout{8192, 2048, FLYX_KV_AUTO, 2, 0, 0};
+
+    // Quote outward (start -> target) with explicit return fence (1.5 GiB) AND return (target -> start) on epoch v0=1.
+    const uint64_t kFence = 1536ull << 20;
+    plan::QuoteRequest req_out;
+    req_out.layout = layout;
+    req_out.layout.strata_from = 0;
+    req_out.gpu_layers = 1;
+    req_out.gpu_experts_per_layer = 4;
+    req_out.rows_per_pass = 256;
+    req_out.order = interfaces::PrefillOrder::pass_by_pass;
+    req_out.cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
+    req_out.kv_full_precision_rows = 0;
+    req_out.committed_sessions = 1;
+    req_out.current_candidate_id = start_id;
+    req_out.source_layout = req_out.layout;
+    req_out.return_bytes = kFence;
+
+    plan::QuoteRequest req_ret;
+    req_ret.layout = layout;
+    req_ret.layout.strata_from = 0;
+    req_ret.gpu_layers = 1;
+    req_ret.gpu_experts_per_layer = 8;
+    req_ret.rows_per_pass = 128;
+    req_ret.order = interfaces::PrefillOrder::pass_by_pass;
+    req_ret.cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
+    req_ret.kv_full_precision_rows = 0;
+    req_ret.committed_sessions = 1;
+    req_ret.current_candidate_id = target_id;
+    req_ret.source_layout = req_ret.layout;
+    req_ret.return_bytes = kFence;
+
+    std::string qerr;
+    auto out_mn = mt.memory_needed(req_out, &qerr);
+    auto ret_mn = mt.memory_needed(req_ret, &qerr);
+    check(out_mn.has_value() && ret_mn.has_value(), "outward and return L2 bills quote at v0 (" + qerr + ")");
+    if (out_mn && ret_mn) {
+      const auto& out_q = out_mn->candidates.front();
+      const auto& ret_q_v0 = ret_mn->candidates.front();
+      live_epoch = out_q.quote_version;
+
+      // Enumerate -> PlanTable::build -> pick_offload_plan to obtain PickedPlan with both QuoteRefs + return_quote_request.
+      plan::BakedState bk;
+      bk.residency = {plan::LayerResidency{true, 8, 2048}};
+      bk.layer_static = {plan::LayerStatic{8, 2, 0.0}};
+      bk.shared_row_buffers = 256;
+      bk.start_candidate_id = start_id;
+      bk.end_candidate_id = start_id;
+      plan::OffloadPlan p_tgt;
+      p_tgt.experts_per_layer = 4;
+      p_tgt.rows_per_pass = 256;
+      plan::OffloadPlan p_start;
+      p_start.experts_per_layer = 8;
+      p_start.rows_per_pass = 128;
+      bk.cached_graph_plans = {p_tgt, p_start};
+      bk.return_graph_plan = p_start;
+
+      interfaces::LayerDims ld;
+      ld.hidden = 64;
+      plan::SpeedTable sp;
+      sp.version = 1;
+      std::string diag;
+      for (int ctx = 0; ctx <= 256; ++ctx) {
+        plan::MeasurementSeries ms;
+        ms.varies = plan::MeasurementSeries::Varies::rows;
+        ms.precision = FLYX_DT_BF16;
+        ms.device = interfaces::WorkStage::Device::gpu;
+        ms.kernel = "kh";
+        ms.dims = ld;
+        ms.cpu_threads = 1;
+        ms.fixed_context_pos = ctx;
+        for (int r : {1, 256}) {
+          ms.points.push_back(plan::MeasurementSeries::Point{r, ctx, ctx, double(r) * 10.0, 0.1 * r, 0.1 * r, 4, 0});
+        }
+        check(plan::insert_measurement_series(sp, ms, &diag), "handoff gpu series inserts");
+      }
+      check(plan::record_residency_point(sp, plan::ResidencySeries::Direction::shrink, 1ull << 30, 1.0, 1.0, 4, &diag),
+            "handoff shrink 1");
+      check(plan::record_residency_point(sp, plan::ResidencySeries::Direction::shrink, 8ull << 30, 8.0, 8.0, 4, &diag),
+            "handoff shrink 2");
+      check(plan::record_residency_point(sp, plan::ResidencySeries::Direction::grow, 1ull << 30, 1.0, 1.0, 4, &diag),
+            "handoff grow 1");
+      check(plan::record_residency_point(sp, plan::ResidencySeries::Direction::grow, 8ull << 30, 8.0, 8.0, 4, &diag),
+            "handoff grow 2");
+      sp.graph_capture_ms = {0.5, plan::TimeCountedBy::measurement, 4, "gc", false};
+
+      auto lfn = [ld](int, const interfaces::LayerWorkInput& in) -> std::optional<interfaces::LayerWork> {
+        interfaces::LayerWork w;
+        w.rows = in.shape.rows;
+        w.context_pos = in.shape.context_pos;
+        interfaces::WorkStage g;
+        g.stage_id = "g";
+        g.device = interfaces::WorkStage::Device::gpu;
+        g.precision = FLYX_DT_BF16;
+        g.kernel = "kh";
+        g.flops = double(in.shape.rows) * 10.0;
+        g.dims = ld;
+        w.stages.push_back(g);
+        return w;
+      };
+      plan::TimeSource ts(sp, plan::BatchKind::single);
+      plan::PassPricer pricer(bk, sp, plan::BatchKind::single, lfn, 1);
+      plan::MoveCost moves(ts);
+      auto ptbl = plan::PlanTable::build(plan::PlanDomain{plan::BatchKind::single, 256, 256}, mt, pricer, moves,
+                                         plan::choose, &qerr, "handoff-e2e");
+      check(ptbl.has_value() && ptbl->valid, "handoff PlanTable builds (" + qerr + ")");
+      if (ptbl) {
+        plan::PickScratch sc;
+        ptbl->init_scratch(sc);
+        const auto picked = plan::pick_offload_plan(*ptbl, plan::make_single_key(256, 0), sc);
+        check(picked.plan && picked.outward_quote && picked.return_quote && picked.return_quote_request &&
+                  picked.return_plan,
+              "PickedPlan carries outward_quote, return_quote, return_quote_request, and return_plan");
+
+        if (picked.outward_quote && picked.return_quote && picked.return_quote_request && picked.return_plan) {
+          std::string pending_next_cand;
+          std::string pending_next_qid;
+          plan::ApplyBackend ab;
+          ab.memory_table = &mt;
+          ab.verify_old = [] { return true; };
+          ab.verify_new = [] { return true; };
+          ab.barrier_held = [] { return true; };
+          ab.move = [&]() {
+            live_cand_id = pending_next_cand;
+            live_quote_id = pending_next_qid;
+            ++live_res_ver;
+            ++live_epoch;
+            return 0;
+          };
+          ab.snapshot = [&]() -> std::optional<plan::ApplyBackend::Snapshot> {
+            plan::ApplyBackend::Snapshot s;
+            s.quote_version = live_epoch;
+            s.quote_id = live_quote_id;
+            s.candidate = candidate(live_cand_id, 4ull << 30);
+            s.device_free = live_free_vram;
+            s.host_pinned_free = 16ull << 30;
+            s.host_pageable_free = 16ull << 30;
+            return s;
+          };
+
+          // Step 1: Outward apply_candidate (v0 -> v1), landing on target_id with return fenced.
+          const auto out_need = out_q.memory_to_reserve();
+          plan::ApplyRequest apply_out;
+          apply_out.current = candidate(start_id, 8ull << 30);
+          apply_out.desired = candidate(out_q.candidate_id, out_need->device_admission);
+          apply_out.reservation.candidate_id = out_q.candidate_id;
+          apply_out.reservation.quote_id = out_q.quote_id;
+          apply_out.reservation.quote_version = out_q.quote_version;
+          apply_out.reservation.device_bytes = out_need->device_admission;
+          apply_out.reservation.pinned_ram_bytes = out_need->pinned;
+          apply_out.reservation.pageable_ram_bytes = out_need->pageable;
+          apply_out.reservation.return_bytes = kFence;
+          apply_out.reservation.committed_sessions = 1;
+          apply_out.reservation.valid = true;
+          apply_out.quote = out_q;
+          apply_out.move_requested = true;
+          apply_out.quiescent = true;
+          pending_next_cand = target_id;
+          pending_next_qid = out_q.quote_id;
+
+          const plan::ApplyResult res_out = plan::apply_candidate(apply_out, ab);
+          check(res_out.status == plan::ApplyStatus::applied && res_out.active.candidate_id == target_id &&
+                    res_out.published_quote_version == out_q.quote_version + 1,
+                "outward apply_candidate succeeds (v0 -> v1) and lands on target_id (" + res_out.reason + ")");
+
+          // Step 2: Directly feeding stale pre-apply v0 return_quote MUST be rejected as stale!
+          const auto ret_need_v0 = ret_q_v0.memory_to_reserve();
+          plan::ApplyRequest stale_ret;
+          stale_ret.current = res_out.active;
+          stale_ret.desired = candidate(ret_q_v0.candidate_id, ret_need_v0->device_admission);
+          stale_ret.reservation.candidate_id = ret_q_v0.candidate_id;
+          stale_ret.reservation.quote_id = ret_q_v0.quote_id;
+          stale_ret.reservation.quote_version = ret_q_v0.quote_version;  // stale v0!
+          stale_ret.reservation.device_bytes = ret_need_v0->device_admission;
+          stale_ret.reservation.pinned_ram_bytes = ret_need_v0->pinned;
+          stale_ret.reservation.pageable_ram_bytes = ret_need_v0->pageable;
+          stale_ret.reservation.return_bytes = kFence;
+          stale_ret.reservation.committed_sessions = 1;
+          stale_ret.reservation.valid = true;
+          stale_ret.quote = ret_q_v0;
+          stale_ret.quiescent = true;
+          const plan::ApplyResult res_stale = plan::settle_return(stale_ret, ab);
+          check(res_stale.status == plan::ApplyStatus::rejected &&
+                    res_stale.reason.find("stale quote epoch") != std::string::npos,
+                "directly submitting pre-apply v0 return_quote on v1 is rejected as stale");
+
+          // Step 3: Post-outward VRAM below return_peak (< 1 GiB reload + 256 MiB ws = 1280 MiB)
+          // MUST be refused by BOTH prepare_return_apply_request AND settle_return!
+          const uint64_t saved_vram = live_free_vram;
+          const uint64_t kReturnPeak = (1ull << 30) + (256ull << 20);  // 1280 MiB
+          live_free_vram = kReturnPeak - (1ull << 20);  // 1279 MiB < return_peak
+          plan::ReturnHandoffInput hi;
+          hi.outward_result = res_out;
+          hi.planned_return_quote = *picked.return_quote;
+          hi.return_quote_request = *picked.return_quote_request;
+          hi.return_plan = *picked.return_plan;
+          hi.return_fence_bytes = picked.return_fence_bytes;
+          hi.quiescent = true;
+          const auto bad_prep = plan::prepare_return_apply_request(hi, ab);
+          check(!bad_prep.ok && !bad_prep.reason.empty(),
+                "prepare_return_apply_request refuses cleanly when VRAM < return_peak");
+          // Also verify settle_return refuses a freshly quoted return bill under that same < return_peak VRAM.
+          {
+            plan::QuoteRequest direct_ret = *picked.return_quote_request;
+            direct_ret.pre_open = false;
+            direct_ret.current_candidate_id = target_id;
+            direct_ret.return_bytes = kFence;
+            std::string dq_err;
+            const auto dq_mn = mt.memory_needed(direct_ret, &dq_err);
+            check(dq_mn.has_value() && !dq_mn->candidates.empty(), "direct tight-fail return bill quotes");
+            if (dq_mn && !dq_mn->candidates.empty()) {
+              const auto& dq = dq_mn->candidates.front();
+              const auto dneed = dq.memory_to_reserve();
+              live_epoch = dq.quote_version;
+              plan::ApplyRequest direct_req;
+              direct_req.current = res_out.active;
+              direct_req.desired = candidate(dq.candidate_id, dneed->device_admission);
+              direct_req.reservation.candidate_id = dq.candidate_id;
+              direct_req.reservation.quote_id = dq.quote_id;
+              direct_req.reservation.quote_version = dq.quote_version;
+              direct_req.reservation.device_bytes = dneed->device_admission;
+              direct_req.reservation.pinned_ram_bytes = dneed->pinned;
+              direct_req.reservation.pageable_ram_bytes = dneed->pageable;
+              direct_req.reservation.return_bytes = kFence;
+              direct_req.reservation.committed_sessions = 1;
+              direct_req.reservation.valid = true;
+              direct_req.quote = dq;
+              direct_req.move_requested = true;
+              direct_req.quiescent = true;
+              const plan::ApplyResult direct_res = plan::settle_return(direct_req, ab);
+              check(direct_res.status == plan::ApplyStatus::rejected,
+                    "settle_return also refuses when VRAM < return_peak (" + direct_res.reason + ")");
+            }
+          }
+
+          // Step 4: Tight post-outward VRAM = 2 GiB (>= return_peak 1280 MiB, STRICTLY < return_peak + kFence 2816 MiB).
+          // Outward apply already fenced return space, so prepare_return_apply_request MUST NOT double-count
+          // return_fence_bytes: BOTH prepare_return_apply_request AND settle_return MUST succeed and land on start_id!
+          live_free_vram = 2ull << 30;  // 2 GiB: >= 1.25 GiB return_peak, < 2.75 GiB (return_peak + fence)
+          check(live_free_vram >= kReturnPeak && live_free_vram < kReturnPeak + kFence,
+                "tight-VRAM probe sits strictly between return_peak and return_peak + return_fence");
+          ++live_res_ver;
+          // Align live_epoch with MemoryTable's next epoch advance on the updated 2 GiB snapshot.
+          live_epoch = 3;
+          hi.outward_result.published_quote_version = 3;
+
+          const auto prep = plan::prepare_return_apply_request(hi, ab);
+          check(prep.ok && prep.quote.candidate_id == start_id && prep.quote.quote_version == live_epoch,
+                "prepare_return_apply_request succeeds at tight 2 GiB VRAM without double-counting fence (" +
+                    prep.reason + ")");
+          if (prep.ok) {
+            pending_next_cand = start_id;
+            pending_next_qid = prep.quote.quote_id;
+            const plan::ApplyResult res_back = plan::settle_return(prep.request, ab);
+            check(res_back.status == plan::ApplyStatus::applied && res_back.active.candidate_id == start_id &&
+                      res_back.published_quote_version == live_epoch && !res_back.return_reserved,
+                  "settle_return succeeds at tight 2 GiB VRAM and lands back on exact end_candidate_id (" +
+                      res_back.reason + ")");
+          }
+          live_free_vram = saved_vram;
+        }
       }
     }
   }
