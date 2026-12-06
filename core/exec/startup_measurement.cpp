@@ -53,6 +53,41 @@ std::string round_dist_cache_path(const std::string& dir, const std::string& key
 
 bool near_val(double a, double b) { return std::fabs(a - b) <= 1e-9 * std::max(1.0, std::fabs(b)); }
 
+interfaces::LayerDims structural_dims_key(interfaces::LayerDims d) {
+  d.ple_table_row_bytes = -1;
+  d.attn_qkv_bytes = -1;
+  d.attn_o_bytes = -1;
+  d.attn_index_bytes = -1;
+  d.dense_ffn_bytes = -1;
+  d.moe_router_bytes = -1;
+  d.moe_expert_one_bytes = -1;
+  d.moe_shared_bytes = -1;
+  d.gdn_proj_bytes = -1;
+  d.gdn_conv_bytes = -1;
+  d.gdn_out_bytes = -1;
+  d.hc_mix_bytes = -1;
+  d.ple_bytes = -1;
+  return d;
+}
+
+bool same_structural_scope(const plan::KernelScope& a, const plan::KernelScope& b) {
+  if (a.kernel != b.kernel || a.device != b.device || a.precision != b.precision) return false;
+  if (a.device == interfaces::WorkStage::Device::cpu && a.cpu_threads != b.cpu_threads) return false;
+  return structural_dims_key(a.dims) == structural_dims_key(b.dims);
+}
+
+const interfaces::WorkStage* find_matching_stage(const std::vector<interfaces::WorkStage>& stages,
+                                                 const interfaces::WorkStage& ref, bool match_exact_dims) {
+  for (const auto& s : stages) {
+    if (s.stage_id != ref.stage_id || s.kernel != ref.kernel || s.device != ref.device ||
+        s.precision != ref.precision) {
+      continue;
+    }
+    if (!match_exact_dims || s.dims == ref.dims) return &s;
+  }
+  return nullptr;
+}
+
 bool has_kernel_point(const std::vector<plan::LogicalMeasurementSeries>& index, const plan::KernelScope& scope,
                       bool depends_on_context, int rows, int context_pos, int min_samples) {
   for (const auto& ls : index) {
@@ -284,15 +319,25 @@ ScopesToMeasure collect_scopes_to_measure(const plan::BakedState& baked,
     if (out.context_points.back() != clamped_ctx) out.context_points.push_back(clamped_ctx);
   }
 
-  auto add_kernel = [&](const plan::KernelScope& ks, bool dep_ctx) {
-    if (ks.kernel.empty()) return;
-    for (auto& existing : out.kernels) {
-      if (existing.scope == ks) {
+  auto add_kernel = [&](const plan::KernelScope& ks, bool dep_ctx) -> std::pair<size_t, size_t> {
+    if (ks.kernel.empty()) return {SIZE_MAX, SIZE_MAX};
+    for (size_t ki = 0; ki < out.kernels.size(); ++ki) {
+      auto& existing = out.kernels[ki];
+      if (same_structural_scope(existing.scope, ks)) {
         existing.depends_on_context = existing.depends_on_context || dep_ctx;
-        return;
+        for (size_t ai = 0; ai < existing.aliases.size(); ++ai) {
+          if (existing.aliases[ai].dims == ks.dims) return {ki, ai};
+        }
+        existing.aliases.push_back(ScopesToMeasure::KernelEntry::Alias{ks.dims, {}});
+        return {ki, existing.aliases.size() - 1};
       }
     }
-    out.kernels.push_back(ScopesToMeasure::KernelEntry{ks, dep_ctx});
+    ScopesToMeasure::KernelEntry ke;
+    ke.scope = ks;
+    ke.depends_on_context = dep_ctx;
+    ke.aliases.push_back(ScopesToMeasure::KernelEntry::Alias{ks.dims, {}});
+    out.kernels.push_back(std::move(ke));
+    return {out.kernels.size() - 1, 0};
   };
 
   auto add_transfer = [&](interfaces::WorkStage::Device dev, plan::HostMemoryClass mc) {
@@ -344,20 +389,101 @@ ScopesToMeasure collect_scopes_to_measure(const plan::BakedState& baked,
         const auto lw0 = query_at(0);
         const auto lw1 = query_at(probe_ctx_hi);
         if (!lw0 || !lw0->valid) continue;
+        std::vector<std::pair<size_t, size_t>> added_aliases;
         for (size_t si = 0; si < lw0->stages.size(); ++si) {
           const auto& st = lw0->stages[si];
           if (st.device == interfaces::WorkStage::Device::gpu || st.device == interfaces::WorkStage::Device::cpu) {
             bool dep_ctx = false;
-            if (lw1 && lw1->valid && si < lw1->stages.size() && lw1->stages[si].stage_id == st.stage_id) {
-              const double w0 = plan::stage_work(st);
-              const double w1 = plan::stage_work(lw1->stages[si]);
-              if (std::fabs(w1 - w0) > 1e-6 * std::max(1.0, w0)) dep_ctx = true;
+            if (lw1 && lw1->valid) {
+              if (const auto* st1 = find_matching_stage(lw1->stages, st, /*match_exact_dims=*/false)) {
+                const double w0 = plan::stage_work(st);
+                const double w1 = plan::stage_work(*st1);
+                if (std::fabs(w1 - w0) > 1e-6 * std::max(1.0, w0)) dep_ctx = true;
+              }
             }
             const plan::KernelScope ks{st.kernel, st.dims, st.device, st.precision, std::max(1, baked.cpu_threads)};
-            add_kernel(ks, dep_ctx);
+            const auto [ki, ai] = add_kernel(ks, dep_ctx);
+            if (ki != SIZE_MAX) {
+              const auto& alias = out.kernels[ki].aliases[ai];
+              const bool need_pts =
+                  alias.point_works.empty() ||
+                  (out.kernels[ki].depends_on_context && alias.point_works.size() < out.rows.size() * out.context_points.size());
+              if (need_pts) added_aliases.emplace_back(ki, ai);
+            }
           } else if (st.device == interfaces::WorkStage::Device::pcie_h2d ||
                      st.device == interfaces::WorkStage::Device::pcie_d2h) {
             add_transfer(st.device, st.pinned_host ? plan::HostMemoryClass::pinned : plan::HostMemoryClass::pageable);
+          }
+        }
+        // Populate exact stage_work coordinates for every (rows, ctx) grid point of newly added aliases.
+        if (!added_aliases.empty()) {
+          std::sort(added_aliases.begin(), added_aliases.end());
+          added_aliases.erase(std::unique(added_aliases.begin(), added_aliases.end()), added_aliases.end());
+          for (int r : out.rows) {
+            auto query_rc = [&](int ctx_pos) {
+              interfaces::LayerWorkInput in;
+              in.layer_index = l;
+              in.placement = place;
+              in.shape.rows = r;
+              in.shape.context_pos = ctx_pos;
+              in.shape.rows_per_pass = std::max(1, cand.rows_per_pass);
+              in.shape.cpu_threads = std::max(1, baked.cpu_threads);
+              in.shape.weight_dtype = dtypes.weight;
+              in.shape.compute_dtype = dtypes.compute;
+              in.shape.kv_dtype = dtypes.kv;
+              if (experts > 0) {
+                interfaces::ExpertRowCounts rc_r;
+                rc_r.rows_per_expert.assign(size_t(n_layers), {});
+                const int cold_n = static_cast<int>(place.cold_expert_indices.size());
+                const int top_k =
+                    (size_t(l) < baked.layer_static.size()) ? std::max(1, baked.layer_static[size_t(l)].top_k) : 1;
+                const int d = std::min(cold_n, r * top_k);
+                rc_r.rows_per_expert[size_t(l)] = plan::bound_rows_per_expert(
+                    experts, place.cold_expert_indices, plan::ExpertTouch{d, double(r) * double(top_k)});
+                rc_r.counted_by = interfaces::BytesCountedBy::bound;
+                in.expert_rows = &rc_r;
+                return layer_work(l, in);
+              }
+              return layer_work(l, in);
+            };
+            const auto lw_r0 = query_rc(0);
+            if (!lw_r0 || !lw_r0->valid) continue;
+            for (const auto& [k_idx, a_idx] : added_aliases) {
+              auto& ke = out.kernels[k_idx];
+              auto& alias = ke.aliases[a_idx];
+              auto record_pw = [&](int rows_val, int ctx_val, double sw) {
+                if (!(sw > 0)) return;
+                auto has_pt = [&](const std::vector<ScopesToMeasure::KernelEntry::PointWork>& pts) {
+                  for (const auto& p : pts) {
+                    if (p.rows == rows_val && p.context_pos == ctx_val) return true;
+                  }
+                  return false;
+                };
+                if (!has_pt(alias.point_works)) alias.point_works.push_back({rows_val, ctx_val, sw});
+                if (a_idx == 0 && !has_pt(ke.point_works)) ke.point_works.push_back({rows_val, ctx_val, sw});
+              };
+              if (!ke.depends_on_context) {
+                for (const auto& s : lw_r0->stages) {
+                  if (s.kernel == ke.scope.kernel && s.dims == alias.dims && s.device == ke.scope.device &&
+                      s.precision == ke.scope.precision) {
+                    record_pw(r, 0, plan::stage_work(s));
+                    break;
+                  }
+                }
+              } else {
+                for (int ctx_pt : out.context_points) {
+                  const auto lw_c = (ctx_pt == 0) ? lw_r0 : query_rc(ctx_pt);
+                  if (!lw_c || !lw_c->valid) continue;
+                  for (const auto& s : lw_c->stages) {
+                    if (s.kernel == ke.scope.kernel && s.dims == alias.dims && s.device == ke.scope.device &&
+                        s.precision == ke.scope.precision) {
+                      record_pw(r, ctx_pt, plan::stage_work(s));
+                      break;
+                    }
+                  }
+                }
+              }
+            }
           }
         }
       }
@@ -638,8 +764,25 @@ StartupProbeOps make_backend_startup_probe_ops(const flyx_backend_api* api, flyx
     return r;
   };
 
-  ops.measure_residency = [api, bm_for_residency, experts_home](plan::ResidencySeries::Direction dir, double bytes,
-                                                                int repeats) -> ProbePointResult {
+  struct SharedResidencySamples {
+    struct Tier {
+      bool measured = false;
+      int delta = 0;
+      double shrink_rate_min_ms = 0;  // per byte (ms / bytes) across measured repeats
+      double shrink_rate_max_ms = 0;
+      double grow_rate_min_ms = 0;
+      double grow_rate_max_ms = 0;
+      double ref_bytes = 0;
+      int sample_count = 0;
+    };
+    int small_delta = 0;
+    std::vector<Tier> tiers;  // [0]=small, [1]=large
+  };
+  auto res_cache = std::make_shared<SharedResidencySamples>();
+  res_cache->tiers.resize(2);
+
+  ops.measure_residency = [api, bm_for_residency, experts_home, res_cache](plan::ResidencySeries::Direction dir,
+                                                                           double bytes, int repeats) -> ProbePointResult {
     ProbePointResult r;
     if (!api || !bm_for_residency || !api->set_expert_residency || experts_home <= 0 || !(bytes > 0)) {
       r.error = "residency probe unavailable";
@@ -651,32 +794,91 @@ StartupProbeOps make_backend_startup_probe_ops(const flyx_backend_api* api, flyx
       return r;
     }
     const int n = std::max(3, repeats);
-    double min_ms = std::numeric_limits<double>::infinity();
-    double max_ms = 0;
-    int got = 0;
-    const int away = std::max(0, experts_home - 1);
-    for (int i = 0; i < n; ++i) {
-      flyx_residency_cost down{}, up{};
-      if (api->set_expert_residency(bm_for_residency, away, &down) != 0) break;
-      const int rb = api->set_expert_residency(bm_for_residency, experts_home, &up);
-      if (rb != 0) break;
-      const auto& leg = (dir == plan::ResidencySeries::Direction::shrink) ? down : up;
-      const double ms = leg.ms > 0 ? leg.ms : 0.0;
-      if (ms > 0 && leg.bytes > 0) {
-        const double scaled = ms * (bytes / double(leg.bytes));
-        min_ms = std::min(min_ms, scaled);
-        max_ms = std::max(max_ms, scaled);
-        ++got;
+    auto run_tier = [&](size_t ti, int delta_hint) -> bool {
+      auto& t = res_cache->tiers[ti];
+      if (t.measured && t.sample_count >= n) return true;
+      int delta = delta_hint;
+      double s_min_rate = std::numeric_limits<double>::infinity();
+      double s_max_rate = 0.0;
+      double g_min_rate = std::numeric_limits<double>::infinity();
+      double g_max_rate = 0.0;
+      double ref_bytes = 0.0;
+      int got = 0;
+      if (ti == 0 && res_cache->small_delta <= 0) {
+        // Find smallest expert step moving >= 1 VMM page.
+        for (int try_d = 1; try_d <= experts_home; try_d *= 2) {
+          const int away = std::max(0, experts_home - try_d);
+          flyx_residency_cost down{}, up{};
+          if (api->set_expert_residency(bm_for_residency, away, &down) != 0) break;
+          if (down.pages > 0 && down.bytes > 0) {
+            const int rb = api->set_expert_residency(bm_for_residency, experts_home, &up);
+            if (rb != 0) return false;
+            res_cache->small_delta = try_d;
+            delta = try_d;
+            if (down.ms > 0 && up.ms > 0 && up.bytes > 0) {
+              s_min_rate = std::min(s_min_rate, down.ms / double(down.bytes));
+              s_max_rate = std::max(s_max_rate, down.ms / double(down.bytes));
+              g_min_rate = std::min(g_min_rate, up.ms / double(up.bytes));
+              g_max_rate = std::max(g_max_rate, up.ms / double(up.bytes));
+              ref_bytes = double(down.bytes);
+              ++got;
+            }
+            break;
+          }
+          // Restore before stepping further.
+          flyx_residency_cost noop{};
+          (void)api->set_expert_residency(bm_for_residency, experts_home, &noop);
+        }
+        if (res_cache->small_delta <= 0) return false;
       }
-    }
-    if (got < n) {
-      r.error = "residency probe failed";
+      if (delta <= 0) delta = std::max(1, res_cache->small_delta);
+      const int away = std::max(0, experts_home - std::min(experts_home, delta));
+      while (got < n) {
+        flyx_residency_cost down{}, up{};
+        if (api->set_expert_residency(bm_for_residency, away, &down) != 0) {
+          flyx_residency_cost noop{};
+          (void)api->set_expert_residency(bm_for_residency, experts_home, &noop);
+          break;
+        }
+        if (api->set_expert_residency(bm_for_residency, experts_home, &up) != 0) break;
+        if (down.ms > 0 && down.bytes > 0 && up.ms > 0 && up.bytes > 0) {
+          s_min_rate = std::min(s_min_rate, down.ms / double(down.bytes));
+          s_max_rate = std::max(s_max_rate, down.ms / double(down.bytes));
+          g_min_rate = std::min(g_min_rate, up.ms / double(up.bytes));
+          g_max_rate = std::max(g_max_rate, up.ms / double(up.bytes));
+          ref_bytes = double(down.bytes);
+          ++got;
+        }
+      }
+      if (got < n || !(s_max_rate > 0) || !(g_max_rate > 0)) return false;
+      t.measured = true;
+      t.delta = delta;
+      t.shrink_rate_min_ms = s_min_rate;
+      t.shrink_rate_max_ms = s_max_rate;
+      t.grow_rate_min_ms = g_min_rate;
+      t.grow_rate_max_ms = g_max_rate;
+      t.ref_bytes = ref_bytes;
+      t.sample_count = got;
+      return true;
+    };
+
+    if (!run_tier(0, res_cache->small_delta)) {
+      r.error = "residency small probe failed";
       return r;
     }
+    const bool use_large = (res_cache->tiers[0].ref_bytes > 0 && bytes > 1.5 * res_cache->tiers[0].ref_bytes);
+    size_t ti = 0;
+    if (use_large) {
+      const int large_d = std::min(experts_home, std::max(res_cache->small_delta + 1, res_cache->small_delta * 2));
+      if (run_tier(1, large_d)) ti = 1;
+    }
+    const auto& t = res_cache->tiers[ti];
+    const double r_min = (dir == plan::ResidencySeries::Direction::shrink) ? t.shrink_rate_min_ms : t.grow_rate_min_ms;
+    const double r_max = (dir == plan::ResidencySeries::Direction::shrink) ? t.shrink_rate_max_ms : t.grow_rate_max_ms;
     r.ok = true;
-    r.min_ms = min_ms;
-    r.max_ms = max_ms;
-    r.sample_count = got;
+    r.min_ms = r_min * bytes;
+    r.max_ms = r_max * bytes;
+    r.sample_count = t.sample_count;
     return r;
   };
 
@@ -738,7 +940,7 @@ StartupProbeOps make_backend_startup_probe_ops(const flyx_backend_api* api, flyx
       const double t0 = os::now_ms();
       if (api->prefill(guard.plan, guard.seq, tokens.data(), rows, nullptr) != 0) break;
       if (api->ready) {
-        while (api->ready(guard.seq) == 0) os::sleep_us(25);
+        while (api->ready(guard.seq) == 0) {}
       }
       const double dt = std::max(1e-4, os::now_ms() - t0);
       min_ms = std::min(min_ms, dt);
@@ -815,13 +1017,33 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
     return true;
   };
 
-  // 1. Measure missing KernelScope points.
+  // 1. Measure missing KernelScope points (probing once per structural KernelScope
+  //    and writing exact per-alias LayerDims series so SpeedTable has exact hits).
   for (const auto& entry : scopes.kernels) {
+    std::vector<ScopesToMeasure::KernelEntry::Alias> aliases = entry.aliases;
+    if (aliases.empty()) aliases.push_back({entry.scope.dims, entry.point_works});
+    auto scope_for_alias = [&](const ScopesToMeasure::KernelEntry::Alias& a) {
+      plan::KernelScope s = entry.scope;
+      s.dims = a.dims;
+      return s;
+    };
     if (entry.depends_on_context) {
-      for (int r : scopes.rows) {
-        std::vector<plan::MeasurementSeries::Point> new_pts;
-        for (int ctx : scopes.context_points) {
-          if (has_kernel_point(index, entry.scope, true, r, ctx, repeats)) {
+      // Iterate context_points outside and rows inside so sequence KV builds advance
+      // monotonically (0 -> 256 -> ... -> ctx_max) once instead of rebuilding per row count.
+      const size_t n_rows = scopes.rows.size();
+      std::vector<std::vector<std::vector<plan::MeasurementSeries::Point>>> row_alias_pts(
+          n_rows, std::vector<std::vector<plan::MeasurementSeries::Point>>(aliases.size()));
+      for (int ctx : scopes.context_points) {
+        for (size_t ri = 0; ri < n_rows; ++ri) {
+          const int r = scopes.rows[ri];
+          bool all_cached = true;
+          for (size_t ai = 0; ai < aliases.size(); ++ai) {
+            if (!has_kernel_point(index, scope_for_alias(aliases[ai]), true, r, ctx, repeats)) {
+              all_cached = false;
+              break;
+            }
+          }
+          if (all_cached) {
             ++report->scopes_reused_from_cache;
             continue;
           }
@@ -841,18 +1063,27 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
             report->missing_scopes.push_back(format_kernel_scope(entry.scope, r, ctx));
             continue;
           }
-          plan::MeasurementSeries::Point pt;
-          pt.rows = r;
-          pt.context_pos = ctx;
-          pt.context_length = ctx;
-          pt.work = probe_work_coord(entry.scope, true, r, ctx);
-          pt.min_ms = pr.min_ms;
-          pt.max_ms = pr.max_ms;
-          pt.sample_count = pr.sample_count;
-          new_pts.push_back(pt);
+          for (size_t ai = 0; ai < aliases.size(); ++ai) {
+            const auto ks_a = scope_for_alias(aliases[ai]);
+            if (has_kernel_point(index, ks_a, true, r, ctx, repeats)) continue;
+            plan::MeasurementSeries::Point pt;
+            pt.rows = r;
+            pt.context_pos = ctx;
+            pt.context_length = ctx;
+            const double exact_w = aliases[ai].work_for(r, ctx);
+            pt.work = exact_w > 0 ? exact_w : probe_work_coord(ks_a, true, r, ctx);
+            pt.min_ms = pr.min_ms;
+            pt.max_ms = pr.max_ms;
+            pt.sample_count = pr.sample_count;
+            row_alias_pts[ri][ai].push_back(pt);
+          }
           ++report->scopes_measured;
         }
-        if (!new_pts.empty()) {
+      }
+      for (size_t ri = 0; ri < n_rows; ++ri) {
+        const int r = scopes.rows[ri];
+        for (size_t ai = 0; ai < aliases.size(); ++ai) {
+          if (row_alias_pts[ri][ai].empty()) continue;
           plan::MeasurementSeries ms;
           ms.varies = plan::MeasurementSeries::Varies::context_length;
           ms.batch = plan::BatchKind::single;
@@ -861,18 +1092,25 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
           ms.device = entry.scope.device;
           ms.kernel = entry.scope.kernel;
           ms.cpu_threads = entry.scope.cpu_threads;
-          ms.dims = entry.scope.dims;
+          ms.dims = aliases[ai].dims;
           ms.fixed_rows = r;
-          ms.points = std::move(new_pts);
+          ms.points = std::move(row_alias_pts[ri][ai]);
           std::string diag;
           plan::insert_measurement_series(*speed, ms, &diag);
           ++speed->version;
         }
       }
     } else {
-      std::vector<plan::MeasurementSeries::Point> new_pts;
+      std::vector<std::vector<plan::MeasurementSeries::Point>> alias_pts(aliases.size());
       for (int r : scopes.rows) {
-        if (has_kernel_point(index, entry.scope, false, r, 0, repeats)) {
+        bool all_cached = true;
+        for (size_t ai = 0; ai < aliases.size(); ++ai) {
+          if (!has_kernel_point(index, scope_for_alias(aliases[ai]), false, r, 0, repeats)) {
+            all_cached = false;
+            break;
+          }
+        }
+        if (all_cached) {
           ++report->scopes_reused_from_cache;
           continue;
         }
@@ -892,17 +1130,23 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
           report->missing_scopes.push_back(format_kernel_scope(entry.scope, r, 0));
           continue;
         }
-        plan::MeasurementSeries::Point pt;
-        pt.rows = r;
-        pt.context_pos = 0;
-        pt.work = probe_work_coord(entry.scope, false, r, 0);
-        pt.min_ms = pr.min_ms;
-        pt.max_ms = pr.max_ms;
-        pt.sample_count = pr.sample_count;
-        new_pts.push_back(pt);
+        for (size_t ai = 0; ai < aliases.size(); ++ai) {
+          const auto ks_a = scope_for_alias(aliases[ai]);
+          if (has_kernel_point(index, ks_a, false, r, 0, repeats)) continue;
+          plan::MeasurementSeries::Point pt;
+          pt.rows = r;
+          pt.context_pos = 0;
+          const double exact_w = aliases[ai].work_for(r, 0);
+          pt.work = exact_w > 0 ? exact_w : probe_work_coord(ks_a, false, r, 0);
+          pt.min_ms = pr.min_ms;
+          pt.max_ms = pr.max_ms;
+          pt.sample_count = pr.sample_count;
+          alias_pts[ai].push_back(pt);
+        }
         ++report->scopes_measured;
       }
-      if (!new_pts.empty()) {
+      for (size_t ai = 0; ai < aliases.size(); ++ai) {
+        if (alias_pts[ai].empty()) continue;
         plan::MeasurementSeries ms;
         ms.varies = plan::MeasurementSeries::Varies::rows;
         ms.batch = plan::BatchKind::single;
@@ -911,9 +1155,9 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
         ms.device = entry.scope.device;
         ms.kernel = entry.scope.kernel;
         ms.cpu_threads = entry.scope.cpu_threads;
-        ms.dims = entry.scope.dims;
+        ms.dims = aliases[ai].dims;
         ms.fixed_context_pos = 0;
-        ms.points = std::move(new_pts);
+        ms.points = std::move(alias_pts[ai]);
         std::string diag;
         plan::insert_measurement_series(*speed, ms, &diag);
         ++speed->version;
@@ -1076,7 +1320,8 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
   for (const auto& entry : scopes.kernels) {
     for (int r : scopes.rows) {
       const int ctx = entry.depends_on_context && !scopes.context_points.empty() ? scopes.context_points.front() : 0;
-      const double w = probe_work_coord(entry.scope, entry.depends_on_context, r, ctx);
+      const double exact_w = entry.work_for(r, ctx);
+      const double w = exact_w > 0 ? exact_w : probe_work_coord(entry.scope, entry.depends_on_context, r, ctx);
       const auto b = ts.stage_ms(entry.scope, w, r, ctx);
       if (!b.ok) {
         report->ok = false;

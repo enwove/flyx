@@ -21,6 +21,7 @@
 
 #include "models/drafters/registry.h"
 #include "models/gguf.h"
+#include "models/layer_work.h"
 #include "models/vision/qwen3vl.h"
 
 namespace flyx::models::qwen35 {
@@ -193,6 +194,7 @@ class Qwen35 final : public Model {
   bool build(const ModelFile& file, const ModelOptions& o, std::string* err);
   std::vector<flyx_node> prefill_program() const override;
   std::vector<flyx_node> round_program(int width, int d, bool given) const override;
+  interfaces::LayerWork layer_work(const interfaces::LayerWorkInput& in) const override;
 
  private:
   int attention(const std::string& p, const Config& c, bool draft);
@@ -417,6 +419,92 @@ std::vector<flyx_node> Qwen35::round_program(int width, int d, bool given) const
   p.push_back({FLYX_NODE_COMMIT, -1, 0, 0});
   add_contexts(&p);
   return p;
+}
+
+interfaces::LayerWork Qwen35::layer_work(const interfaces::LayerWorkInput& in) const {
+  interfaces::LayerWork out;
+  out.layer_index = in.layer_index;
+  out.rows = in.shape.rows;
+  out.context_pos = in.shape.context_pos;
+  if (in.layer_index < 0 || size_t(in.layer_index) >= mixer_.size() ||
+      size_t(in.layer_index) >= mlp_.size()) {
+    out.valid = false;
+    out.error = "layer " + std::to_string(in.layer_index) + " out of range";
+    return out;
+  }
+  const flyx_block& mixer = desc().blocks[mixer_[size_t(in.layer_index)]];
+  const flyx_block& ffn = desc().blocks[mlp_[size_t(in.layer_index)]];
+  auto weight_bytes = [&](int w) -> double {
+    if (w < 0 || w >= desc().n_weights || !desc().weights[w].t) return -1.0;
+    return double(desc().weights[w].t->nbytes);
+  };
+  auto sum = [&](std::initializer_list<int> ws) -> double {
+    double t = 0.0;
+    for (int w : ws) {
+      const double b = weight_bytes(w);
+      if (b < 0.0) return -1.0;
+      t += b;
+    }
+    return t;
+  };
+  interfaces::LayerDims dims;
+  if (mixer.kind == FLYX_BLOCK_GDN) {
+    const flyx_gdn_block& g = mixer.gdn;
+    dims.hidden = g.hidden;
+    dims.recurrent = true;
+    dims.n_heads = 1;
+    dims.n_kv = 1;
+    dims.head_dim = g.dv;
+    dims.gdn_nk = g.nk;
+    dims.gdn_nv = g.nv;
+    dims.gdn_dk = g.dk;
+    dims.gdn_dv = g.dv;
+    dims.gdn_conv = g.conv;
+    dims.gdn_proj_bytes = sum({g.qkv, g.z, g.b, g.a, g.norm.w});
+    dims.gdn_conv_bytes = sum({g.conv_w});
+    dims.gdn_out_bytes = sum({g.out, g.out_norm.w});
+    if (dims.gdn_proj_bytes < 0.0 || dims.gdn_conv_bytes < 0.0 || dims.gdn_out_bytes < 0.0) {
+      out.valid = false;
+      out.error = "layer " + std::to_string(in.layer_index) + " has unresolved GDN weights";
+      return out;
+    }
+  } else if (mixer.kind == FLYX_BLOCK_ATTN) {
+    const flyx_attn_block& a = mixer.attn;
+    dims.hidden = a.hidden;
+    dims.recurrent = false;
+    dims.n_heads = a.n_heads;
+    dims.n_kv = a.n_kv;
+    dims.head_dim = a.head_dim;
+    dims.sliding_window = a.window;
+    dims.attn_gate = a.gate;
+    dims.attn_qkv_bytes = sum({a.q, a.k, a.v});
+    dims.attn_o_bytes = sum({a.o});
+    if (dims.attn_qkv_bytes < 0.0 || dims.attn_o_bytes < 0.0) {
+      out.valid = false;
+      out.error = "layer " + std::to_string(in.layer_index) + " has unresolved ATTN weights";
+      return out;
+    }
+  } else {
+    out.valid = false;
+    out.error = "layer " + std::to_string(in.layer_index) + " has unsupported mixer kind";
+    return out;
+  }
+  if (ffn.kind == FLYX_BLOCK_MLP) {
+    const flyx_mlp_block& f = ffn.mlp;
+    dims.inter = f.inter;
+    dims.n_experts = 0;
+    dims.dense_ffn_bytes = sum({f.gate, f.up, f.down});
+    if (dims.dense_ffn_bytes < 0.0) {
+      out.valid = false;
+      out.error = "layer " + std::to_string(in.layer_index) + " has unresolved MLP weights";
+      return out;
+    }
+  } else {
+    out.valid = false;
+    out.error = "layer " + std::to_string(in.layer_index) + " has unsupported FFN kind";
+    return out;
+  }
+  return build_layer_work(in, dims);
 }
 
 }  // namespace

@@ -259,6 +259,7 @@ flyx_add_unit_test(startup_measurement_test core/exec/startup_measurement_test.c
 flyx_add_unit_test(measurement_sink_test core/exec/measurement_sink_test.cpp)
 flyx_add_unit_test(plan_runtime_test core/exec/plan_runtime_test.cpp)
 flyx_add_unit_test(step4_plan_trace_test core/exec/step4_plan_trace_test.cpp)
+flyx_add_unit_test(step4_startup_probe e2e/step4_startup_probe.cpp)
 flyx_add_unit_test(request_plan_test core/plan/request_plan_test.cpp)
 flyx_add_unit_test(pass_width_test core/plan/pass_width_test.cpp)
 flyx_add_unit_test(load_fit_test core/plan/load_fit_test.cpp)

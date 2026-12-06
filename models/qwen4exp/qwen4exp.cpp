@@ -806,7 +806,7 @@ bool Decoder::layer_work_into(const interfaces::LayerWorkInput& in, interfaces::
     dims.gdn_dk = g.dk;
     dims.gdn_dv = g.dv;
     dims.gdn_conv = g.conv;
-    dims.gdn_proj_bytes = sum({g.qkv, g.z, g.b, g.a, g.norm.w});
+    dims.gdn_proj_bytes = g.body_only ? sum({g.qkv, g.z, g.b, g.a}) : sum({g.qkv, g.z, g.b, g.a, g.norm.w});
     dims.gdn_conv_bytes = sum({g.conv_w});
     dims.gdn_out_bytes = sum({g.out, g.out_norm.w});
   } else if (mixer.kind == FLYX_BLOCK_ATTN) {
