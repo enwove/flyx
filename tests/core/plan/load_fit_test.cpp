@@ -34,8 +34,8 @@ std::vector<double> touched(int rows) {
   return tail;
 }
 
-plan::JointShape nvfp4() {
-  plan::JointShape s;
+plan::MemorySizeCalculator nvfp4() {
+  plan::MemorySizeCalculator s;
   s.moe_visits = 48;
   s.topk = 8;
   s.experts = 128;
@@ -78,7 +78,7 @@ plan::AttentionCost measured() {
 
 int main() {
   flyx::test::print_passes = true;
-  const plan::JointShape shape = nvfp4();
+  const plan::MemorySizeCalculator shape = nvfp4();
   plan::LoadFitGuard guard;
   guard.round_ms = 10;  // a plain round at a short context, measured at load
   guard.round_at = 64;

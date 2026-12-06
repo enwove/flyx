@@ -19,9 +19,15 @@
 #include <thread>
 #include <vector>
 
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <vector>
+
 #include "core/exec/engine.h"
 #include "core/exec/generation.h"
 #include "core/grammar/grammar.h"
+#include "core/os/env.h"
 #include "core/session/session.h"
 #include "nlohmann/json.hpp"
 #include "tests/common/check.h"
@@ -1894,6 +1900,356 @@ void test_opening_single_token_grammar_mask(const char* model, const flyx_backen
   }
 }
 
+void test_shadow_pass_capture_end_to_end(const char* model, const flyx_backend_api* cpu);
+
+// RAII env guard for FLYX_USE_NEW_PLANNER.
+struct ShadowEnvGuard {
+  std::string key;
+  bool had = false;
+  std::string prev;
+  ShadowEnvGuard(const char* k, const char* v) : key(k) {
+    if (const char* cur = std::getenv(k)) {
+      had = true;
+      prev = cur;
+    }
+    set(v);
+  }
+  ~ShadowEnvGuard() { set(had ? prev.c_str() : nullptr); }
+  void set(const char* v) {
+#ifdef _WIN32
+    _putenv_s(key.c_str(), v ? v : "");
+#else
+    if (v) {
+      setenv(key.c_str(), v, 1);
+    } else {
+      unsetenv(key.c_str());
+    }
+#endif
+  }
+};
+
+const flyx_backend_api* g_shadow_cpu = nullptr;
+Engine* g_shadow_engine = nullptr;
+int g_shadow_prefill_calls = 0;
+int g_shadow_ready_polls_pending = 0;
+int g_shadow_async_polls = 0;
+bool g_shadow_bump_on_prefill = false;
+
+int shadow_hook_probe(flyx_device_info* out) {
+  const int rc = (g_shadow_cpu && g_shadow_cpu->probe) ? g_shadow_cpu->probe(out) : 0;
+  if (out) {
+    out->mem_total = 32ULL << 30;
+    out->mem_free = 16ULL << 30;
+    std::snprintf(out->name, sizeof(out->name), "test_gpu");
+  }
+  return rc;
+}
+
+int shadow_hook_memory(flyx_bmodel*, flyx_memory_info* out) {
+  *out = flyx_memory_info{};
+  out->total = 32ULL << 30;
+  out->free = 16ULL << 30;
+  out->weights = 1ULL << 30;
+  out->workspace = 64ULL << 20;
+  return 0;
+}
+
+int shadow_hook_plan_facts(flyx_bmodel*, flyx_plan_facts* out) {
+  *out = flyx_plan_facts{};
+  out->choice = 1;
+  out->path = 1;  // plan::kMapped
+  out->link = 16000000000.0;
+  out->n_ddr = 1;
+  out->ddr[0].gpu_read = 16e9;
+  return 0;
+}
+
+int shadow_hook_estimate_load(const flyx_model_desc*, const flyx_open_options*, uint64_t, uint64_t,
+                              flyx_load_estimate* out) {
+  *out = flyx_load_estimate{};
+  out->weights_bytes = 1ULL << 30;
+  out->min_runtime_bytes = 128ULL << 20;
+  out->dense_layers = 16;
+  out->experts_per_layer = 0;
+  out->cold_pad = FLYX_ESTIMATE_COLD_PATH_RESOLVED;
+  out->cold_path = 1;  // plan::kMapped
+  out->session_bytes = 64ULL << 20;
+  out->link_rate = 16e9;
+  return 0;
+}
+
+int shadow_hook_host_pinned(uint64_t* usage, uint64_t* cap) {
+  if (usage) *usage = 0;
+  if (cap) *cap = 16ULL << 30;
+  return 0;
+}
+
+int shadow_hook_host_copy_rate(flyx_bmodel*, double* bytes_per_ms) {
+  if (bytes_per_ms) *bytes_per_ms = 16e6;
+  return 0;
+}
+
+int shadow_hook_link_rate(double* bytes_per_ms) {
+  if (bytes_per_ms) *bytes_per_ms = 16e6;
+  return 0;
+}
+
+int shadow_hook_prefill(flyx_plan* p, flyx_seq* s, const int32_t* toks, int32_t n,
+                        const flyx_gen_params* gp) {
+  ++g_shadow_prefill_calls;
+  if (g_shadow_prefill_calls == 2 && !g_shadow_bump_on_prefill) {
+    // Exercise the async pending -> finish_prefill() completion path on pass 2.
+    g_shadow_ready_polls_pending = 1;
+  }
+  const int rc = g_shadow_cpu->prefill(p, s, toks, n, gp);
+  if (g_shadow_bump_on_prefill && g_shadow_engine) {
+    g_shadow_engine->advance_shadow_version(false);
+  }
+  return rc;
+}
+
+int shadow_hook_ready(flyx_seq* s) {
+  if (g_shadow_ready_polls_pending > 0) {
+    --g_shadow_ready_polls_pending;
+    ++g_shadow_async_polls;
+    return 0;
+  }
+  return g_shadow_cpu->ready(s);
+}
+
+void test_shadow_pass_capture_end_to_end(const char* model, const flyx_backend_api* cpu) {
+  ShadowEnvGuard env_guard(env::kUseNewPlanner, "1");
+  g_shadow_cpu = cpu;
+  g_shadow_engine = nullptr;
+  g_shadow_prefill_calls = 0;
+  g_shadow_ready_polls_pending = 0;
+  g_shadow_async_polls = 0;
+  g_shadow_bump_on_prefill = false;
+
+  auto delegated = *cpu;
+  delegated.name = "test_gpu";
+  delegated.probe = shadow_hook_probe;
+  delegated.memory = shadow_hook_memory;
+  delegated.plan_facts = shadow_hook_plan_facts;
+  delegated.estimate_load = shadow_hook_estimate_load;
+  delegated.host_pinned = shadow_hook_host_pinned;
+  delegated.host_copy_rate = shadow_hook_host_copy_rate;
+  delegated.link_rate = shadow_hook_link_rate;
+  delegated.prefill = shadow_hook_prefill;
+  delegated.ready = shadow_hook_ready;
+  flyx_test_delegate(&delegated);
+
+  EngineOptions eo;
+  eo.backend = "test-host-kv";
+  eo.max_ctx = 64;
+  eo.prefill_chunk = 8;
+  eo.plan_shadow = true;
+  eo.speculative = false;
+
+  Engine engine;
+  std::string err;
+  if (!engine.load(model, eo, &err)) {
+    flyx_test_delegate(nullptr);
+    check(false, "load engine for shadow pass capture test: " + err);
+    return;
+  }
+  g_shadow_engine = &engine;
+
+  std::vector<int32_t> prompt = engine.tokenizer().encode("The quick brown fox jumps over the lazy dog.");
+  if (prompt.size() > 20) prompt.resize(20);
+  if (prompt.size() < 20) prompt.resize(20, 1);
+
+  Session s(&engine);
+  if (!s.init(&err)) {
+    flyx_test_delegate(nullptr);
+    check(false, "session init for shadow pass capture test: " + err);
+    return;
+  }
+
+  g_shadow_prefill_calls = 0;
+  g_shadow_ready_polls_pending = 0;
+  g_shadow_async_polls = 0;
+
+  GenerateRequest rq1;
+  rq1.prompt = prompt;
+  rq1.max_new_tokens = 2;
+  rq1.ignore_eos = true;
+  GenerateResult res1;
+  const int rc1 = generate(s, rq1, [](std::string_view, const int32_t*, int) { return true; }, &res1, &err);
+  const auto rec1 = engine.plan_shadow() ? engine.plan_shadow()->last() : PlanRecord{};
+  check(rc1 == 0 && g_shadow_prefill_calls == 3 && g_shadow_async_polls >= 1 && rec1.passes == 3,
+        "end-to-end Generation captures all full-width and short-tail prefill passes (sync + async) "
+        "(rc1=" + std::to_string(rc1) + ", err=" + err + ", calls=" + std::to_string(g_shadow_prefill_calls) +
+            ", polls=" + std::to_string(g_shadow_async_polls) +
+            ", ps=" + std::to_string(engine.plan_shadow() != nullptr) +
+            ", passes=" + std::to_string(rec1.passes) + ")");
+  check(rec1.planner_comparison.active && rec1.planner_comparison.new_choice.empty() &&
+            !rec1.planner_comparison.agrees.has_value() &&
+            rec1.planner_comparison.status == "unavailable" && rec1.top_candidates.empty(),
+        "PlanShadow::end without measured SpeedTable samples publishes unavailable with empty top (status=" +
+            rec1.planner_comparison.status + ", top=" + std::to_string(rec1.top_candidates.size()) + ")");
+
+  // Now simulate a mid-pass shadow generation bump via Engine::advance_shadow_version() during prefill().
+  g_shadow_bump_on_prefill = true;
+  std::vector<int32_t> prompt2 = engine.tokenizer().encode("Another distinct prompt for shadow bump.");
+  if (prompt2.size() > 12) prompt2.resize(12);
+  if (prompt2.size() < 12) prompt2.resize(12, 2);
+  if (prompt2[0] == prompt[0]) prompt2[0] = (prompt[0] == 1 ? 2 : 1);
+  GenerateRequest rq2;
+  rq2.prompt = prompt2;
+  rq2.max_new_tokens = 2;
+  rq2.ignore_eos = true;
+  GenerateResult res2;
+  const int rc2 = generate(s, rq2, [](std::string_view, const int32_t*, int) { return true; }, &res2, &err);
+  const auto rec2 = engine.plan_shadow() ? engine.plan_shadow()->last() : PlanRecord{};
+  check(rc2 == 0 && rec2.top_candidates.empty() && rec2.planner_comparison.status == "unavailable",
+        "mid-pass Engine::advance_shadow_version discards stale timings cleanly (rc2=" + std::to_string(rc2) +
+            ", err=" + err + ", status=" + rec2.planner_comparison.status +
+            ", top=" + std::to_string(rec2.top_candidates.size()) + ")");
+
+  g_shadow_engine = nullptr;
+  g_shadow_cpu = nullptr;
+  flyx_test_delegate(nullptr);
+}
+
+int g_9c_zero_next_ready = 0;
+
+int shadow_9c_ready(flyx_seq* s) {
+  if (g_9c_zero_next_ready > 0) {
+    --g_9c_zero_next_ready;
+    return 0;
+  }
+  return g_shadow_cpu && g_shadow_cpu->ready ? g_shadow_cpu->ready(s) : 1;
+}
+
+int shadow_9c_prefill(flyx_plan* p, flyx_seq* s, const int32_t* toks, int32_t n,
+                       const flyx_gen_params* gp) {
+  ++g_shadow_prefill_calls;
+  const int rc = g_shadow_cpu->prefill(p, s, toks, n, gp);
+  // The device reports busy once per launched pass, so advance(false) observes
+  // Progress::kBusy and every shadow pass completes through the async pending
+  // path (pending_shadow_pass_ -> complete_pending_shadow_pass()).
+  g_9c_zero_next_ready = 1;
+  return rc;
+}
+
+// Real Generation::advance(false) regression: drives a Generation directly in
+// a loop calling advance(/*wait=*/false) with FLYX_USE_NEW_PLANNER=1 and
+// api.ready returning 0 on pass boundaries, exercising pending_shadow_pass_
+// across multiple passes and finish_prefill().
+void test_shadow_advance_no_wait_pending_passes(const char* model, const flyx_backend_api* cpu) {
+  ShadowEnvGuard env_guard(env::kUseNewPlanner, "1");
+  g_shadow_cpu = cpu;
+  g_shadow_engine = nullptr;
+  g_shadow_prefill_calls = 0;
+  g_shadow_ready_polls_pending = 0;
+  g_shadow_async_polls = 0;
+  g_shadow_bump_on_prefill = false;
+  g_9c_zero_next_ready = 0;
+
+  auto delegated = *cpu;
+  delegated.name = "test_gpu";
+  delegated.probe = shadow_hook_probe;
+  delegated.memory = shadow_hook_memory;
+  delegated.plan_facts = shadow_hook_plan_facts;
+  delegated.estimate_load = shadow_hook_estimate_load;
+  delegated.host_pinned = shadow_hook_host_pinned;
+  delegated.host_copy_rate = shadow_hook_host_copy_rate;
+  delegated.link_rate = shadow_hook_link_rate;
+  delegated.prefill = shadow_9c_prefill;
+  delegated.ready = shadow_9c_ready;
+  flyx_test_delegate(&delegated);
+
+  EngineOptions eo;
+  eo.backend = "test-host-kv";
+  eo.max_ctx = 64;
+  eo.prefill_chunk = 8;
+  eo.plan_shadow = true;
+  eo.speculative = false;
+
+  Engine engine;
+  std::string err;
+  if (!engine.load(model, eo, &err)) {
+    flyx_test_delegate(nullptr);
+    check(false, "load engine for advance(false) shadow test: " + err);
+    return;
+  }
+
+  std::vector<int32_t> prompt = engine.tokenizer().encode("The quick brown fox jumps over the lazy dog.");
+  if (prompt.size() > 20) prompt.resize(20);
+  if (prompt.size() < 20) prompt.resize(20, 1);
+
+  Session s(&engine);
+  if (!s.init(&err)) {
+    flyx_test_delegate(nullptr);
+    check(false, "session init for advance(false) shadow test: " + err);
+    return;
+  }
+  // Reset after load: the load's own warm-up prefills already ran.
+  g_shadow_prefill_calls = 0;
+
+  // Part 1+2: drive advance(false) to completion; kBusy must occur during
+  // prefill and every pass must publish through the async pending path.
+  bool saw_busy = false;
+  {
+    GenerateRequest rq;
+    rq.prompt = prompt;
+    rq.max_new_tokens = 2;
+    rq.ignore_eos = true;
+    Generation gen(&s, rq, [](std::string_view, const int32_t*, int) { return true; });
+    int steps = 0;
+    for (; !gen.done() && steps < 100000; ++steps) {
+      if (gen.advance(false) == Generation::Progress::kBusy) saw_busy = true;
+    }
+    check(gen.done() && !gen.failed(), "advance(false) loop runs the request to done (err=" + gen.error() + ")");
+    check(saw_busy, "advance(false) returns Progress::kBusy while the device works a prefill pass");
+    check(g_shadow_prefill_calls == 3, "all three prefill passes launched (calls=" +
+                                           std::to_string(g_shadow_prefill_calls) + ")");
+  }
+  const auto rec1 = engine.plan_shadow() ? engine.plan_shadow()->last() : PlanRecord{};
+  check(rec1.passes == 3, "all passes captured through the async pending path (passes=" +
+                              std::to_string(rec1.passes) + ")");
+  check(rec1.planner_comparison.active && rec1.top_candidates.empty() &&
+            !rec1.planner_comparison.agrees.has_value() && rec1.planner_comparison.status == "unavailable",
+        "async pending passes publish unavailable with empty top absent measurements (status=" +
+            rec1.planner_comparison.status + ", top=" + std::to_string(rec1.top_candidates.size()) + ")");
+
+  // Part 3: bumping the shadow generation while a pass is pending discards
+  // the timing cleanly and publishes unavailable with empty top_candidates.
+  {
+    std::vector<int32_t> prompt2 = engine.tokenizer().encode("Another distinct prompt for shadow bump.");
+    if (prompt2.size() > 12) prompt2.resize(12);
+    if (prompt2.size() < 12) prompt2.resize(12, 2);
+    if (prompt2[0] == prompt[0]) prompt2[0] = (prompt[0] == 1 ? 2 : 1);
+    GenerateRequest rq2;
+    rq2.prompt = prompt2;
+    rq2.max_new_tokens = 2;
+    rq2.ignore_eos = true;
+    g_shadow_prefill_calls = 0;
+    Generation gen(&s, rq2, [](std::string_view, const int32_t*, int) { return true; });
+    int steps = 0;
+    bool bumped = false;
+    for (; !gen.done() && steps < 100000; ++steps) {
+      (void)gen.advance(false);
+      // The first launched pass is pending (wait=false always defers shadow
+      // completion): bump now, before it completes.
+      if (!bumped && g_shadow_prefill_calls >= 1) {
+        engine.advance_shadow_version(false);
+        bumped = true;
+      }
+    }
+    check(gen.done() && !gen.failed() && bumped, "bumped run completes (err=" + gen.error() + ")");
+  }
+  const auto rec2 = engine.plan_shadow() ? engine.plan_shadow()->last() : PlanRecord{};
+  check(rec2.top_candidates.empty() && rec2.planner_comparison.status == "unavailable",
+        "bump while pending discards timing: unavailable with empty top (status=" +
+            rec2.planner_comparison.status + ", top=" + std::to_string(rec2.top_candidates.size()) + ")");
+
+  g_shadow_engine = nullptr;
+  g_shadow_cpu = nullptr;
+  flyx_test_delegate(nullptr);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1927,5 +2283,7 @@ int main(int argc, char** argv) {
   test_while_sole_generation();
   test_trailing_round_not_launched(argv[1], cpu);
   test_opening_single_token_grammar_mask(argv[1], cpu);
+  test_shadow_pass_capture_end_to_end(argv[1], cpu);
+  test_shadow_advance_no_wait_pending_passes(argv[1], cpu);
   return flyx::test::finish("generation_test");
 }

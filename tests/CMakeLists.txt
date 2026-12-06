@@ -238,7 +238,10 @@ flyx_add_unit_test(plan_shadow_json_test core/exec/plan_shadow_json_test.cpp)
 flyx_add_unit_test(budget_test core/plan/budget_test.cpp)
 flyx_add_unit_test(plan_chooser_test core/plan/chooser_test.cpp)
 flyx_add_unit_test(joint_fit_test core/plan/joint_fit_test.cpp)
+flyx_add_unit_test(memory_size_calculator_test core/plan/memory_size_calculator_test.cpp)
 flyx_add_unit_test(rank_candidates_test core/plan/rank_candidates_test.cpp)
+flyx_add_unit_test(memory_table_test core/plan/memory_table_test.cpp)
+flyx_add_unit_test(apply_candidate_test core/exec/apply_candidate_test.cpp)
 flyx_add_unit_test(request_plan_test core/plan/request_plan_test.cpp)
 flyx_add_unit_test(pass_width_test core/plan/pass_width_test.cpp)
 flyx_add_unit_test(load_fit_test core/plan/load_fit_test.cpp)
@@ -598,9 +601,15 @@ add_test(NAME plan_chooser COMMAND plan_chooser_test ${CMAKE_SOURCE_DIR}/tests/c
 # The load's joint fit of expert residency and the session's K/V: copies kept on the GPU where they save the rounds
 # more link bytes than the experts they displace (no model, no GPU).
 add_test(NAME joint_fit COMMAND joint_fit_test)
+# L2 byte model: MemorySizeCalculator byte truth (pure CPU, no CUDA).
+add_test(NAME memory_size_calculator COMMAND memory_size_calculator_test)
 # The 2D offload candidate selector's ranking (rows x residency, whole-session time, decode
 # bound, ties, degenerate inputs; no model, no GPU).
 add_test(NAME rank_candidates COMMAND rank_candidates_test)
+# The single concrete L2 MemoryTable quote contract (pure CPU, no CUDA).
+add_test(NAME memory_table COMMAND memory_table_test)
+# The L4 apply_candidate entry skeleton: applied/rejected/return_later/isolated (pure CPU, no CUDA).
+add_test(NAME apply_candidate COMMAND apply_candidate_test)
 # A request's plan: a request priced on two plans by its prefill passes' and decode rounds' link bytes, and the rule
 # that moves to the faster one where it pays for the move (no model, no GPU).
 add_test(NAME request_plan COMMAND request_plan_test)

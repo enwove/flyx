@@ -1,0 +1,3321 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+#include <cstdint>
+#include <optional>
+#include <string>
+
+#include "core/exec/apply_candidate.h"
+#include "core/plan/memory_table.h"
+#include "tests/common/check.h"
+#include "tests/common/l3_quote_test_helpers.h"
+#include "tests/common/loan_fixture.h"
+
+using namespace flyx;
+using flyx::test::check;
+
+namespace flyx::plan {
+struct MemoryTableTestAccess {
+  static MemoryTable make_shadow(MemoryTable::Backend be, std::vector<MemoryEntry> entries = {}) {
+    auto m = MemoryTable::make_shadow(std::move(be));
+    m.set_entries(std::move(entries));
+    return m;
+  }
+  static bool shadow_only(const MemoryTable& t) { return t.shadow_only(); }
+  static void advance_quote_version(MemoryTable& t) { t.advance_quote_version(); }
+  static void set_epoch(MemoryTable& t, uint64_t v) {
+    t.epoch_ = v;
+    t.last_snapshot_.reset();
+    t.issued_quotes_.clear();
+    t.issued_requests_.clear();
+    t.issued_quotes_epoch_ = v;
+  }
+  static void set_table_id(MemoryTable& t, uint64_t id) { t.memory_table_id_ = id; }
+};
+}  // namespace flyx::plan
+
+namespace {
+
+std::shared_ptr<plan::MemoryTable> keep_table(std::shared_ptr<plan::MemoryTable> tbl) {
+  static std::vector<std::shared_ptr<plan::MemoryTable>> pool;
+  pool.push_back(tbl);
+  return tbl;
+}
+
+plan::ChosenCandidate candidate(const std::string& id, uint64_t device_bytes) {
+  plan::ChosenCandidate c;
+  c.present = true;
+  c.candidate_id = id;
+  c.placement.gpu_layers = 8;
+  c.placement.gpu_experts_per_layer = 4;
+  c.placement.rows_per_pass = 1024;
+  c.device_bytes = device_bytes;
+  return c;
+}
+
+plan::MemoryNeeded::CandidateQuote quote_for(const std::string& id, uint64_t epoch, uint64_t device_bytes,
+                                             std::optional<std::string> prior_candidate_id = std::nullopt) {
+  plan::MemoryNeeded::CandidateQuote q;
+  q.candidate_id = id;
+  q.quote_version = epoch;
+  int l = 8, e = 4, d = 2048, h = 0, s = 1024, r = 1024;
+  if (std::sscanf(id.c_str(), "L%d/E%d/D%d/H%d/S%d/R%d", &l, &e, &d, &h, &s, &r) < 5) {
+    l = 8;
+    e = 4;
+    d = 2048;
+    h = 0;
+    s = 1024;
+    r = 1024;
+  }
+  q.rows_per_pass = r > 0 ? r : 1024;
+  q.workspace_bytes = 0;
+  q.workspace_quoted = true;
+  q.qsa_decode_pcie_traffic = plan::MemoryNeeded::CandidateQuote::PcieTraffic{
+      0, plan::MemoryNeeded::CandidateQuote::Phase::decode,
+      plan::MemoryNeeded::CandidateQuote::BytesPer::row,
+      plan::MemoryNeeded::CandidateQuote::BytesCountedBy::estimate, ""};
+  q.qsa_prefill_pcie_traffic = plan::MemoryNeeded::CandidateQuote::PcieTraffic{
+      0, plan::MemoryNeeded::CandidateQuote::Phase::prefill,
+      plan::MemoryNeeded::CandidateQuote::BytesPer::row,
+      plan::MemoryNeeded::CandidateQuote::BytesCountedBy::estimate, ""};
+  q.device_bytes = device_bytes;
+  q.pinned_ram_bytes = 0;
+  q.pageable_ram_bytes = 0;
+  q.session.device_bytes = 0;
+  q.session.pinned_ram_bytes = 0;
+  q.session.pageable_ram_bytes = 0;
+  q.committed_sessions = 1;
+  q.download_bytes = 0;
+  q.upload_bytes = 0;
+  q.return_bytes = 1ull << 30;
+  q.max_ctx = 8192;
+  q.gpu_layers = l;
+  q.gpu_experts_per_layer = e;
+  q.device_positions = d;
+  q.hosted_copies = h;
+  q.kv_full_precision_rows = s;
+  q.prior_candidate_id = std::move(prior_candidate_id);
+  q.quote_id = q.make_quote_id();
+  return q;
+}
+
+const plan::MemoryTable* make_table_for_quote(const plan::MemoryNeeded::CandidateQuote& auth_q,
+                                              uint64_t device_free = 32ull << 30) {
+  plan::MemoryTable::Backend be;
+  be.resource_snapshot = [device_free]() -> std::optional<plan::MemoryTable::AvailableMemory> {
+    plan::MemoryTable::AvailableMemory s;
+    s.free_vram = device_free;
+    s.pinned_host_budget = 16ull << 30;
+    s.pageable_host_budget = 16ull << 30;
+    s.total_host_budget = 32ull << 30;
+    return s;
+  };
+  be.main_model_memory = [auth_q](const plan::QuoteRequest&) -> std::optional<plan::MemoryTable::MainModelMemory> {
+    plan::MemoryTable::MainModelMemory m;
+    m.device_bytes = auth_q.device_bytes;
+    m.pinned_ram_bytes = auth_q.pinned_ram_bytes;
+    m.pageable_ram_bytes = auth_q.pageable_ram_bytes;
+    return m;
+  };
+  be.seq_size = [auth_q](const plan::QuoteRequest& req) -> std::optional<flyx_seq_size> {
+    flyx_seq_size s{};
+    const bool is_prior = !req.current_candidate_id.has_value() && auth_q.prior_candidate_id.has_value() &&
+                          *auth_q.prior_candidate_id != auth_q.candidate_id;
+    s.device = is_prior ? (auth_q.session.device_bytes >= auth_q.session_growth_bytes
+                               ? auth_q.session.device_bytes - auth_q.session_growth_bytes
+                               : 0)
+                        : auth_q.session.device_bytes;
+    const uint64_t sess_pinned = is_prior ? 0 : auth_q.session.pinned_ram_bytes;
+    const uint64_t sess_pageable = is_prior ? 0 : auth_q.session.pageable_ram_bytes;
+    s.host = sess_pinned + sess_pageable;
+    s.host_mapped = sess_pageable;
+    s.device_positions = auth_q.device_positions;
+    s.copies = auth_q.hosted_copies;
+    s.strata_from = auth_q.kv_full_precision_rows;
+    return s;
+  };
+  be.workspace_quote = [auth_q](const plan::QuoteRequest&) -> std::optional<uint64_t> {
+    return auth_q.workspace_bytes;
+  };
+  be.move_bytes = [auth_q](const plan::QuoteRequest&) {
+    return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{auth_q.download_bytes, auth_q.upload_bytes};
+  };
+  std::vector<plan::MemoryEntry> entries;
+  const int n_layers = std::max(1, auth_q.gpu_layers);
+  const int n_experts = std::max(0, auth_q.gpu_experts_per_layer);
+  for (int l = 0; l < n_layers; ++l) {
+    if (n_experts > 0) {
+      for (int e = 0; e < n_experts; ++e) {
+        plan::MemoryEntry me;
+        me.layer = l;
+        me.expert = e;
+        me.kind = plan::MemoryEntry::Kind::moe_expert;
+        me.location = plan::MemoryLocation::gpu;
+        me.bytes = 1;
+        entries.push_back(me);
+      }
+    } else {
+      plan::MemoryEntry wl;
+      wl.layer = l;
+      wl.expert = -1;
+      wl.kind = plan::MemoryEntry::Kind::whole_layer;
+      wl.location = plan::MemoryLocation::gpu;
+      wl.bytes = 1;
+      entries.push_back(wl);
+    }
+  }
+  auto tbl = auth_q.shadow_only
+                 ? std::make_shared<plan::MemoryTable>(plan::MemoryTableTestAccess::make_shadow(std::move(be), entries))
+                 : std::make_shared<plan::MemoryTable>(std::move(be), std::move(entries));
+  plan::MemoryTableTestAccess::set_table_id(*tbl, auth_q.memory_table_id);
+  plan::MemoryTableTestAccess::set_epoch(*tbl, auth_q.quote_version);
+  plan::QuoteRequest qr;
+  qr.layout = {auth_q.max_ctx, auth_q.device_positions, auth_q.kv_storage_method,
+               auth_q.kv_storage_method_value, auth_q.kv_host_copy_mode, auth_q.kv_full_precision_rows};
+  qr.gpu_layers = auth_q.gpu_layers;
+  qr.gpu_experts_per_layer = auth_q.gpu_experts_per_layer;
+  qr.rows_per_pass = auth_q.rows_per_pass;
+  qr.kv_full_precision_rows = auth_q.kv_full_precision_rows;
+  qr.order = auth_q.order;
+  qr.cold_path = auth_q.cold_path;
+  qr.committed_sessions = auth_q.committed_sessions;
+  qr.pre_open = auth_q.pre_open;
+  qr.return_bytes = auth_q.return_bytes;
+  qr.borrow_target = auth_q.borrow_target;
+  qr.current_candidate_id = auth_q.prior_candidate_id;
+  (void)tbl->memory_needed(qr, nullptr);
+  return keep_table(tbl).get();
+}
+
+plan::MemoryReservation reservation_for(const std::string& id, uint64_t device_bytes, uint64_t epoch,
+                                        std::optional<std::string> prior_candidate_id = std::nullopt) {
+  plan::MemoryReservation r;
+  r.candidate_id = id;
+  r.quote_id = quote_for(id, epoch, device_bytes, std::move(prior_candidate_id)).quote_id;
+  r.device_bytes = device_bytes;
+  r.pinned_ram_bytes = 0;
+  r.pageable_ram_bytes = 0;
+  r.return_bytes = 1ull << 30;
+  r.quote_version = epoch;
+  r.valid = true;
+  return r;
+}
+
+void bind_canonical_quote(plan::ApplyRequest* req) {
+  if (!req || !req->quote) return;
+  req->quote->quote_id = req->quote->make_quote_id();
+  req->reservation.quote_id = req->quote->quote_id;
+}
+
+// Backend with advancing epoch: pre-move reports pre_epoch/before, post-move
+// reports pre_epoch+1/after with large budgets so headroom checks pass.
+plan::ApplyBackend ok_backend(const plan::ChosenCandidate& before, const plan::ChosenCandidate& after,
+                             uint64_t pre_epoch, uint64_t device_free = 32ull << 30,
+                             int committed_sessions = 1,
+                             std::optional<std::string> after_quote_id = std::nullopt,
+                             std::optional<std::string> before_quote_id = std::nullopt,
+                             std::optional<plan::MemoryNeeded::CandidateQuote> resolved_quote = std::nullopt) {
+  plan::ApplyBackend b;
+  auto moved = std::make_shared<bool>(false);
+  b.move = [moved] {
+    *moved = true;
+    return 0;
+  };
+  b.verify_old = [] { return true; };
+  b.verify_new = [] { return true; };
+  const std::optional<std::string> default_source =
+      before.present ? std::optional<std::string>(before.candidate_id) : std::nullopt;
+  b.snapshot = [before, after, pre_epoch, device_free, committed_sessions,
+                moved, after_quote_id, before_quote_id,
+                default_source]() -> std::optional<plan::ApplyBackend::Snapshot> {
+    plan::ApplyBackend::Snapshot s;
+    s.quote_version = *moved ? pre_epoch + 1 : pre_epoch;
+    s.candidate = *moved ? after : before;
+    s.quote_id = *moved ? after_quote_id.value_or(quote_for(after.candidate_id, s.quote_version, after.device_bytes,
+                                                            default_source).quote_id)
+                        : before_quote_id.value_or(quote_for(before.candidate_id, s.quote_version, before.device_bytes,
+                                                             default_source).quote_id);
+    s.device_free = device_free;
+    s.host_pinned_free = 16ull << 30;
+    s.host_pageable_free = 16ull << 30;
+    s.committed_sessions = committed_sessions;
+    return s;
+  };
+  b.barrier_held = [] { return true; };
+  plan::MemoryNeeded::CandidateQuote auth_q =
+      resolved_quote.value_or(quote_for(after.candidate_id, pre_epoch, after.device_bytes, default_source));
+  b.memory_table = make_table_for_quote(auth_q, device_free);
+  return b;
+}
+
+}  // namespace
+
+int main() {
+  flyx::test::print_passes = true;
+  (void)sizeof(flyx::test::elastic_fake::g_free_vram);
+  {
+    flyx::test::elastic_fake::ScopedFakeClock clock;
+    (void)clock;
+    check(true, "loan_fixture links: shared fake-backend fault hooks available");
+  }
+
+  {  // Applied publishes backend-confirmed candidate, epoch, and budgets together.
+    const auto cur = candidate("L8/E4/D2048/H0/S1024/R1024", 12ull << 30);
+    const auto want = candidate("L8/E2/D2048/H0/S1024/R1024", 10ull << 30);
+    plan::ApplyRequest req;
+    req.current = cur;
+    req.desired = want;
+    req.reservation = reservation_for(want.candidate_id, 10ull << 30, 7, cur.candidate_id);
+    req.quote = quote_for(want.candidate_id, 7, 10ull << 30, cur.candidate_id);
+    req.current_epoch = 7;
+    req.move_requested = true;
+    req.quiescent = true;
+    const plan::ApplyResult r = plan::apply_candidate(req, ok_backend(cur, want, 7));
+    check(r.status == plan::ApplyStatus::applied, "applied on verified move (" + r.reason + ")");
+    check(r.active.candidate_id == want.candidate_id, "applied publishes backend-confirmed candidate");
+    check(r.published_quote_version == 8, "applied publishes strictly advanced epoch");
+    check(r.published_device_free == (32ull << 30), "applied publishes backend-confirmed device budget");
+    check(!r.return_reserved, "applied releases the move fence");
+  }
+
+  {  // Backend-confirmed publication ignores spoofed caller placement and epoch.
+    const auto real_cur = candidate("L8/E4/D2048/H0/S1024/R1024", 12ull << 30);
+    const auto want = candidate("L8/E2/D2048/H0/S1024/R1024", 10ull << 30);
+    plan::ApplyRequest req;
+    req.current = candidate("SPOOFED", 999);
+    req.desired = want;
+    req.reservation = reservation_for(want.candidate_id, 10ull << 30, 7, real_cur.candidate_id);
+    req.quote = quote_for(want.candidate_id, 7, 10ull << 30, real_cur.candidate_id);
+    req.current_epoch = 999;
+    req.move_requested = true;
+    req.quiescent = true;
+    const plan::ApplyResult r = plan::apply_candidate(req, ok_backend(real_cur, want, 7));
+    check(r.status == plan::ApplyStatus::applied, "spoofed caller values still apply via backend");
+    check(r.active.candidate_id == want.candidate_id, "spoofed current ignored");
+    check(r.published_quote_version == 8, "spoofed epoch ignored");
+  }
+
+  {  // Missing L2 MemoryTable rejects without moving.
+    const auto cur = candidate("L8/E4/D2048/H0/S1024/R1024", 12ull << 30);
+    const auto want = candidate("L8/E2/D2048/H0/S1024/R1024", 10ull << 30);
+    plan::ApplyRequest req;
+    req.current = cur;
+    req.desired = want;
+    req.reservation = reservation_for(want.candidate_id, 10ull << 30, 7, cur.candidate_id);
+    req.move_requested = true;
+    req.quiescent = true;
+    bool moved = false;
+    plan::ApplyBackend b = ok_backend(cur, want, 7);
+    b.memory_table = nullptr;
+    b.move = [&moved] {
+      moved = true;
+      return 0;
+    };
+    check(plan::apply_candidate(req, b).status == plan::ApplyStatus::rejected, "missing memory_table rejects");
+    check(!moved, "missing memory_table moves nothing");
+  }
+
+  {  // Rejected: reservation candidate_id mismatch or empty, and stale epoch.
+    const auto cur = candidate("L8/E4/D2048/H0/S1024/R1024", 12ull << 30);
+    const auto want = candidate("L8/E2/D2048/H0/S1024/R1024", 10ull << 30);
+    for (const bool empty : {false, true}) {
+      plan::ApplyRequest req;
+      req.current = cur;
+      req.desired = want;
+      req.reservation = reservation_for(empty ? "" : "L9/E9/D9/H9/S9/R1024", 10ull << 30, 7);
+      req.quote = quote_for(want.candidate_id, 7, 10ull << 30);
+      req.current_epoch = 7;
+      req.move_requested = true;
+      req.quiescent = true;
+      bool moved = false;
+      plan::ApplyBackend b = ok_backend(cur, want, 7);
+      b.move = [&moved] {
+        moved = true;
+        return 0;
+      };
+      check(plan::apply_candidate(req, b).status == plan::ApplyStatus::rejected, "candidate_id mismatch rejects");
+      check(!moved, "bound rejection moves nothing");
+    }
+    plan::ApplyRequest stale;
+    stale.current = cur;
+    stale.desired = want;
+    stale.reservation = reservation_for(want.candidate_id, 10ull << 30, 6);
+    stale.quote = quote_for(want.candidate_id, 6, 10ull << 30);
+    stale.move_requested = true;
+    stale.quiescent = true;
+    bool moved = false;
+    plan::ApplyBackend b = ok_backend(cur, want, 7);
+    b.move = [&moved] {
+      moved = true;
+      return 0;
+    };
+    check(plan::apply_candidate(stale, b).status == plan::ApplyStatus::rejected, "stale quote_version rejects");
+    check(!moved, "stale rejection moves nothing");
+  }
+
+  {  // Missing authoritative pre-move state moves nothing.
+    const auto cur = candidate("L8/E4/D2048/H0/S1024/R1024", 12ull << 30);
+    const auto want = candidate("L8/E2/D2048/H0/S1024/R1024", 10ull << 30);
+    plan::ApplyRequest req;
+    req.current = cur;
+    req.desired = want;
+    req.reservation = reservation_for(want.candidate_id, 10ull << 30, 7);
+    req.quote = quote_for(want.candidate_id, 7, 10ull << 30);
+    req.move_requested = true;
+    req.quiescent = true;
+    bool moved = false;
+    plan::ApplyBackend b = ok_backend(cur, want, 7);
+    b.snapshot = nullptr;
+    b.move = [&moved] {
+      moved = true;
+      return 0;
+    };
+    check(plan::apply_candidate(req, b).status == plan::ApplyStatus::rejected, "missing backend snapshot rejects");
+    check(!moved, "no authoritative state moves nothing");
+  }
+
+  {  // Missing verifiers refuse before moving.
+    const auto cur = candidate("L8/E4/D2048/H0/S1024/R1024", 12ull << 30);
+    const auto want = candidate("L8/E2/D2048/H0/S1024/R1024", 10ull << 30);
+    for (const int missing : {0, 1}) {
+      plan::ApplyRequest req;
+      req.current = cur;
+      req.desired = want;
+      req.reservation = reservation_for(want.candidate_id, 10ull << 30, 7);
+      req.quote = quote_for(want.candidate_id, 7, 10ull << 30);
+      req.move_requested = true;
+      req.quiescent = true;
+      bool moved = false;
+      plan::ApplyBackend b = ok_backend(cur, want, 7);
+      if (missing == 0)
+        b.verify_old = nullptr;
+      else
+        b.verify_new = nullptr;
+      b.move = [&moved] {
+        moved = true;
+        return 0;
+      };
+      check(plan::apply_candidate(req, b).status == plan::ApplyStatus::rejected, "missing verifier refuses");
+      check(!moved, "missing verifier moves nothing");
+    }
+  }
+
+  {  // Retryable refusal, unverifiable old, missing budget.
+    const auto cur = candidate("L8/E4/D2048/H0/S1024/R1024", 12ull << 30);
+    const auto want = candidate("L8/E2/D2048/H0/S1024/R1024", 10ull << 30);
+    for (const int rc : {1, 2}) {
+      plan::ApplyRequest req;
+      req.current = cur;
+      req.desired = want;
+      req.reservation = reservation_for(want.candidate_id, 10ull << 30, 7, cur.candidate_id);
+      req.quote = quote_for(want.candidate_id, 7, 10ull << 30, cur.candidate_id);
+      req.move_requested = true;
+      req.quiescent = true;
+      plan::ApplyBackend b = ok_backend(cur, want, 7);
+      b.move = [rc] { return rc; };
+      check(plan::apply_candidate(req, b).status == plan::ApplyStatus::rejected, "retryable refusal rejects");
+    }
+    {
+      plan::ApplyRequest req;
+      req.current = cur;
+      req.desired = want;
+      req.reservation = reservation_for(want.candidate_id, 10ull << 30, 7, cur.candidate_id);
+      req.quote = quote_for(want.candidate_id, 7, 10ull << 30, cur.candidate_id);
+      req.move_requested = true;
+      req.quiescent = true;
+      plan::ApplyBackend b = ok_backend(cur, want, 7);
+      b.move = [] { return 1; };
+      b.verify_old = [] { return false; };
+      check(plan::apply_candidate(req, b).status == plan::ApplyStatus::isolated, "unverifiable old isolates");
+    }
+    {
+      plan::ApplyRequest req;
+      req.current = cur;
+      req.desired = want;
+      req.reservation = reservation_for(want.candidate_id, 10ull << 30, 7, cur.candidate_id);
+      req.quote = quote_for(want.candidate_id, 7, 10ull << 30, cur.candidate_id);
+      req.move_requested = true;
+      req.quiescent = true;
+      plan::ApplyBackend missing = ok_backend(cur, want, 7);
+      missing.snapshot = [cur]() -> std::optional<plan::ApplyBackend::Snapshot> {
+        plan::ApplyBackend::Snapshot s;
+        s.quote_version = 7;
+        s.quote_id = quote_for(cur.candidate_id, 7, cur.device_bytes).quote_id;
+        s.candidate = cur;
+        s.host_pinned_free = 16ull << 30;
+        s.host_pageable_free = 16ull << 30;
+        return s;
+      };
+      check(plan::apply_candidate(req, missing).status == plan::ApplyStatus::rejected, "missing budget refuses");
+    }
+  }
+
+  {  // Invalid, insufficient, non-quiescent.
+    const auto cur = candidate("L8/E4/D2048/H0/S1024/R1024", 12ull << 30);
+    const auto want = candidate("L8/E2/D2048/H0/S1024/R1024", 10ull << 30);
+    plan::ApplyRequest bad;
+    bad.current = cur;
+    bad.desired = want;
+    bad.reservation = reservation_for(want.candidate_id, 10ull << 30, 7, cur.candidate_id);
+    bad.reservation.valid = false;
+    bad.quote = quote_for(want.candidate_id, 7, 10ull << 30, cur.candidate_id);
+    bad.move_requested = true;
+    bad.quiescent = true;
+    check(plan::apply_candidate(bad, ok_backend(cur, want, 7)).status == plan::ApplyStatus::rejected,
+          "invalid reservation rejects");
+    plan::ApplyRequest short_req;
+    short_req.current = cur;
+    short_req.desired = want;
+    short_req.reservation = reservation_for(want.candidate_id, 1ull << 30, 7, cur.candidate_id);
+    short_req.quote = quote_for(want.candidate_id, 7, 10ull << 30, cur.candidate_id);
+    short_req.move_requested = true;
+    short_req.quiescent = true;
+    check(plan::apply_candidate(short_req, ok_backend(cur, want, 7)).status == plan::ApplyStatus::rejected,
+          "insufficient device rejects");
+    plan::ApplyRequest noisy;
+    noisy.current = cur;
+    noisy.desired = want;
+    noisy.reservation = reservation_for(want.candidate_id, 10ull << 30, 7, cur.candidate_id);
+    noisy.quote = quote_for(want.candidate_id, 7, 10ull << 30, cur.candidate_id);
+    noisy.move_requested = true;
+    noisy.quiescent = false;
+    bool moved = false;
+    plan::ApplyBackend nb = ok_backend(cur, want, 7);
+    nb.move = [&moved] {
+      moved = true;
+      return 0;
+    };
+    check(plan::apply_candidate(noisy, nb).status == plan::ApplyStatus::rejected, "non-quiescent rejects");
+    check(!moved, "non-quiescent moves nothing");
+  }
+
+  {  // Full return_later lifecycle.
+    const auto split = candidate("L8/E2/D2048/H0/S1024/R1024", 10ull << 30);
+    plan::ApplyRequest waiting;
+    waiting.current = split;
+    waiting.desired = split;
+    waiting.reservation = reservation_for(split.candidate_id, 10ull << 30, 7, split.candidate_id);
+    waiting.quote = quote_for(split.candidate_id, 7, 10ull << 30, split.candidate_id);
+    waiting.move_requested = false;
+    waiting.another_request_open = true;
+    plan::ApplyBackend wb = ok_backend(split, split, 7);
+    bool moved = false;
+    wb.move = [&moved] {
+      moved = true;
+      return 0;
+    };
+    const plan::ApplyResult w = plan::apply_candidate(waiting, wb);
+    check(w.status == plan::ApplyStatus::return_later, "open request defers return");
+    check(!moved, "return_later moves nothing yet");
+    check(w.return_reserved, "return_later keeps fence");
+    const plan::ApplyResult retry = plan::settle_return(waiting, ok_backend(split, split, 7));
+    check(retry.status == plan::ApplyStatus::return_later && retry.return_reserved, "settle retry stays return_later");
+    plan::ApplyRequest closing = waiting;
+    closing.another_request_open = false;
+    closing.quiescent = true;
+    const auto restored = candidate("L8/E4/D2048/H0/S1024/R1024", 12ull << 30);
+    closing.desired = restored;
+    closing.reservation = reservation_for(restored.candidate_id, 12ull << 30, 7, split.candidate_id);
+    closing.quote = quote_for(restored.candidate_id, 7, 12ull << 30, split.candidate_id);
+    plan::ApplyBackend cb = ok_backend(split, restored, 7);
+    const plan::ApplyResult done = plan::settle_return(closing, cb);
+    check(done.status == plan::ApplyStatus::applied, "last close plus physical return applies");
+    check(!done.return_reserved, "settlement releases fence");
+    check(done.active.candidate_id == restored.candidate_id, "settlement publishes restored");
+    plan::ApplyBackend torn = ok_backend(split, restored, 7);
+    torn.verify_new = [] { return false; };
+    check(plan::settle_return(closing, torn).status == plan::ApplyStatus::isolated, "torn return isolates");
+  }
+
+  {  // return_later requires a positive L2-quoted return fence (never from an
+    // unfenced L2 quote that only had a caller-supplied reservation).
+    const auto split = candidate("L8/E2/D2048/H0/S1024/R1024", 10ull << 30);
+    plan::MemoryNeeded::CandidateQuote unfenced =
+        quote_for(split.candidate_id, 7, 10ull << 30, split.candidate_id);
+    unfenced.return_bytes = std::nullopt;
+    unfenced.quote_id = unfenced.make_quote_id();
+    plan::ApplyRequest waiting;
+    waiting.current = split;
+    waiting.desired = split;
+    waiting.reservation = reservation_for(split.candidate_id, 10ull << 30, 7, split.candidate_id);
+    waiting.reservation.quote_id = unfenced.quote_id;
+    waiting.quote = unfenced;
+    waiting.move_requested = false;
+    waiting.another_request_open = true;
+    plan::ApplyBackend wb = ok_backend(split, split, 7, 32ull << 30, 1, std::nullopt, std::nullopt, unfenced);
+    const plan::ApplyResult w = plan::apply_candidate(waiting, wb);
+    check(w.status == plan::ApplyStatus::rejected, "unfenced L2 quote refuses instead of return_later");
+    // Fenced L2 quote (return_bytes > 0) with another request open defers.
+    plan::ApplyRequest fenced_waiting = waiting;
+    const auto fenced_quote = quote_for(split.candidate_id, 7, 10ull << 30, split.candidate_id);
+    fenced_waiting.reservation.quote_id = fenced_quote.quote_id;
+    fenced_waiting.quote = fenced_quote;
+    plan::ApplyBackend fb = ok_backend(split, split, 7);
+    const plan::ApplyResult f = plan::apply_candidate(fenced_waiting, fb);
+    check(f.status == plan::ApplyStatus::return_later, "fenced L2 quote returns return_later");
+  }
+
+  {  // Pre-open validation.
+    const auto want = candidate("L8/E2/D2048/H0/S1024/R1024", 10ull << 30);
+    const auto cur = candidate("L8/E4/D2048/H0/S1024/R1024", 12ull << 30);
+    plan::ApplyRequest under;
+    under.current = cur;
+    under.desired = want;
+    under.reservation = reservation_for(want.candidate_id, 10ull << 30, 7, cur.candidate_id);
+    under.reservation.pre_open = true;
+    under.reservation.committed_sessions = 0;
+    under.reservation.return_bytes = 0;
+    under.quote = quote_for(want.candidate_id, 7, 10ull << 30, cur.candidate_id);
+    under.quote->pre_open = true;
+    under.quote->max_ctx = 8192;
+    under.quote->return_bytes = 1ull << 30;
+    bind_canonical_quote(&under);
+    under.move_requested = true;
+    under.quiescent = true;
+    check(plan::apply_candidate(under, ok_backend(cur, want, 7, 32ull << 30, 1, under.quote->quote_id,
+                                                  std::nullopt, under.quote)).status ==
+              plan::ApplyStatus::rejected,
+          "under-reserved pre-open rejects");
+    plan::ApplyRequest full;
+    full.current = cur;
+    full.desired = want;
+    full.reservation = reservation_for(want.candidate_id, 10ull << 30, 7, cur.candidate_id);
+    full.reservation.pre_open = true;
+    full.reservation.committed_sessions = 1;
+    full.reservation.full_context_tokens = 8192;
+    full.reservation.full_context_bytes = 4ull << 30;
+    full.reservation.return_bytes = 1ull << 30;
+    full.reservation.device_bytes = 20ull << 30;
+    full.quote = quote_for(want.candidate_id, 7, 10ull << 30, cur.candidate_id);
+    full.quote->pre_open = true;
+    full.quote->max_ctx = 8192;
+    full.quote->committed_sessions = 1;
+    full.quote->return_bytes = 1ull << 30;
+    full.quote->session.device_bytes = 1ull << 30;
+    full.quote->workspace_bytes = 0;
+    bind_canonical_quote(&full);
+    full.move_requested = true;
+    full.quiescent = true;
+    check(plan::apply_candidate(full, ok_backend(cur, want, 7, 32ull << 30, 1, full.quote->quote_id,
+                                                 std::nullopt, full.quote)).status ==
+              plan::ApplyStatus::applied,
+          "fully fenced pre-open applies");
+  }
+
+  {  // Isolated: negative ABI error.
+    const auto cur = candidate("L8/E4/D2048/H0/S1024/R1024", 12ull << 30);
+    const auto want = candidate("L8/E2/D2048/H0/S1024/R1024", 10ull << 30);
+    plan::ApplyRequest req;
+    req.current = cur;
+    req.desired = want;
+    req.reservation = reservation_for(want.candidate_id, 10ull << 30, 7, cur.candidate_id);
+    req.quote = quote_for(want.candidate_id, 7, 10ull << 30, cur.candidate_id);
+    req.move_requested = true;
+    req.quiescent = true;
+    plan::ApplyBackend b = ok_backend(cur, want, 7);
+    b.move = [] { return -3; };
+    check(plan::apply_candidate(req, b).status == plan::ApplyStatus::isolated, "negative ABI error isolates");
+  }
+
+  {  // Untrusted hints never publish: early rejects stay empty, post-readback rejects carry authoritative state.
+    const auto real_cur = candidate("L8/E4/D2048/H0/S1024/R1024", 12ull << 30);
+    const auto want = candidate("L8/E2/D2048/H0/S1024/R1024", 10ull << 30);
+    plan::ApplyRequest early;
+    early.current = candidate("SPOOFED", 999);
+    early.desired = want;
+    early.reservation = reservation_for("", 10ull << 30, 7);
+    early.current_epoch = 999;
+    early.move_requested = true;
+    early.quiescent = true;
+    const plan::ApplyResult er = plan::apply_candidate(early, ok_backend(real_cur, want, 7));
+    check(er.status == plan::ApplyStatus::rejected, "early reject without authoritative read");
+    check(er.active.candidate_id.empty() && er.published_quote_version == 0, "early reject leaves empty state");
+    plan::ApplyRequest late;
+    late.current = candidate("SPOOFED", 999);
+    late.desired = want;
+    late.reservation = reservation_for(want.candidate_id, 10ull << 30, 6, real_cur.candidate_id);
+    late.quote = quote_for(want.candidate_id, 6, 10ull << 30, real_cur.candidate_id);
+    late.current_epoch = 999;
+    late.move_requested = true;
+    late.quiescent = true;
+    const plan::ApplyResult lr =
+        plan::apply_candidate(late, ok_backend(real_cur, want, 7, 32ull << 30, 1, std::nullopt, std::nullopt,
+                                               late.quote));
+    check(lr.status == plan::ApplyStatus::rejected, "stale rejects post-readback");
+    check(lr.active.candidate_id == real_cur.candidate_id && lr.published_quote_version == 7,
+          "post-readback reject carries authoritative state");
+  }
+
+  {  // Fenced no-move delegates to settle_return; mismatched backend active rejects.
+    const auto cur = candidate("L8/E2/D2048/H0/S1024/R1024", 10ull << 30);
+    const auto want = candidate("L8/E2/D2048/H0/S1024/R1024", 10ull << 30);
+    plan::ApplyRequest fenced;
+    fenced.current = cur;
+    fenced.desired = want;
+    fenced.reservation = reservation_for(want.candidate_id, 10ull << 30, 7, cur.candidate_id);
+    fenced.quote = quote_for(want.candidate_id, 7, 10ull << 30, cur.candidate_id);
+    fenced.move_requested = false;
+    fenced.quiescent = true;
+    fenced.another_request_open = false;
+    plan::ApplyBackend b = ok_backend(cur, want, 7);
+    const plan::ApplyResult r = plan::apply_candidate(fenced, b);
+    check(r.status == plan::ApplyStatus::applied, "fenced no-move settles via physical return");
+    check(r.published_quote_version == 8, "delegation performs physical move (epoch strictly advances)");
+    check(!r.return_reserved, "delegation releases only after physical return");
+    plan::ApplyRequest mismatch = fenced;
+    mismatch.reservation.return_bytes = 0;
+    plan::ApplyBackend other =
+        ok_backend(candidate("OTHER", 9ull << 30), want, 7, 32ull << 30, 1, std::nullopt, std::nullopt, fenced.quote);
+    check(plan::apply_candidate(mismatch, other).status == plan::ApplyStatus::rejected,
+          "unfenced no-move with mismatched backend active rejects");
+  }
+
+  {  // Unexpected rc and post-move mismatch isolate.
+    const auto cur = candidate("L8/E4/D2048/H0/S1024/R1024", 12ull << 30);
+    const auto want = candidate("L8/E2/D2048/H0/S1024/R1024", 10ull << 30);
+    for (const int rc : {3, 99}) {
+      plan::ApplyRequest req;
+      req.current = cur;
+      req.desired = want;
+      req.reservation = reservation_for(want.candidate_id, 10ull << 30, 7, cur.candidate_id);
+      req.quote = quote_for(want.candidate_id, 7, 10ull << 30, cur.candidate_id);
+      req.move_requested = true;
+      req.quiescent = true;
+      plan::ApplyBackend b = ok_backend(cur, want, 7);
+      b.move = [rc] { return rc; };
+      check(plan::apply_candidate(req, b).status == plan::ApplyStatus::isolated,
+            "unexpected rc isolates without success path");
+    }
+    {
+      plan::ApplyRequest req;
+      req.current = cur;
+      req.desired = want;
+      req.reservation = reservation_for(want.candidate_id, 10ull << 30, 7, cur.candidate_id);
+      req.quote = quote_for(want.candidate_id, 7, 10ull << 30, cur.candidate_id);
+      req.move_requested = true;
+      req.quiescent = true;
+      plan::ApplyBackend b =
+          ok_backend(cur, candidate("WRONG", 10ull << 30), 7, 32ull << 30, 1, std::nullopt, std::nullopt, req.quote);
+      check(plan::apply_candidate(req, b).status == plan::ApplyStatus::isolated,
+            "post-move candidate mismatch isolates");
+    }
+  }
+
+  {  // Pre-open with 1 byte for full_context_bytes or return_bytes when quote requires real sizes.
+    const auto cur = candidate("L8/E4/D2048/H0/S1024/R1024", 12ull << 30);
+    const auto want = candidate("L8/E2/D2048/H0/S1024/R1024", 10ull << 30);
+    plan::ApplyRequest tiny_ctx;
+    tiny_ctx.current = cur;
+    tiny_ctx.desired = want;
+    tiny_ctx.reservation = reservation_for(want.candidate_id, 20ull << 30, 7, cur.candidate_id);
+    tiny_ctx.reservation.pre_open = true;
+    tiny_ctx.reservation.committed_sessions = 1;
+    tiny_ctx.reservation.full_context_tokens = 8192;
+    tiny_ctx.reservation.full_context_bytes = 1;
+    tiny_ctx.reservation.return_bytes = 1ull << 30;
+    tiny_ctx.quote = quote_for(want.candidate_id, 7, 10ull << 30, cur.candidate_id);
+    tiny_ctx.quote->pre_open = true;
+    tiny_ctx.quote->max_ctx = 8192;
+    tiny_ctx.quote->committed_sessions = 1;
+    tiny_ctx.quote->return_bytes = 1ull << 30;
+    tiny_ctx.quote->session.device_bytes = 1ull << 30;
+    bind_canonical_quote(&tiny_ctx);
+    tiny_ctx.move_requested = true;
+    tiny_ctx.quiescent = true;
+    check(plan::apply_candidate(tiny_ctx, ok_backend(cur, want, 7, 32ull << 30, 1, tiny_ctx.quote->quote_id,
+                                                     std::nullopt, tiny_ctx.quote)).status ==
+              plan::ApplyStatus::rejected,
+          "1-byte full_context_bytes rejects");
+    plan::ApplyRequest tiny_ret;
+    tiny_ret.current = cur;
+    tiny_ret.desired = want;
+    tiny_ret.reservation = reservation_for(want.candidate_id, 20ull << 30, 7, cur.candidate_id);
+    tiny_ret.reservation.pre_open = true;
+    tiny_ret.reservation.committed_sessions = 1;
+    tiny_ret.reservation.full_context_tokens = 8192;
+    tiny_ret.reservation.full_context_bytes = 4ull << 30;
+    tiny_ret.reservation.return_bytes = 1;
+    tiny_ret.quote = quote_for(want.candidate_id, 7, 10ull << 30, cur.candidate_id);
+    tiny_ret.quote->pre_open = true;
+    tiny_ret.quote->max_ctx = 8192;
+    tiny_ret.quote->committed_sessions = 1;
+    tiny_ret.quote->return_bytes = 1ull << 30;
+    tiny_ret.quote->session.device_bytes = 1ull << 30;
+    bind_canonical_quote(&tiny_ret);
+    tiny_ret.move_requested = true;
+    tiny_ret.quiescent = true;
+    check(plan::apply_candidate(tiny_ret, ok_backend(cur, want, 7, 32ull << 30, 1, tiny_ret.quote->quote_id,
+                                                     std::nullopt, tiny_ret.quote)).status ==
+              plan::ApplyStatus::rejected,
+          "1-byte return_bytes rejects");
+  }
+
+  {  // Missing host readbacks, host shortfall, unchanged epoch, quiescent barrier, missing post-move budgets.
+    const auto cur = candidate("L8/E4/D2048/H0/S1024/R1024", 12ull << 30);
+    const auto want = candidate("L8/E2/D2048/H0/S1024/R1024", 10ull << 30);
+    {
+      plan::ApplyRequest req;
+      req.current = cur;
+      req.desired = want;
+      req.reservation = reservation_for(want.candidate_id, 10ull << 30, 7, cur.candidate_id);
+      req.reservation.pinned_ram_bytes = 8ull << 30;
+      req.quote = quote_for(want.candidate_id, 7, 1ull << 30, cur.candidate_id);
+      req.move_requested = true;
+      req.quiescent = true;
+      plan::ApplyBackend b =
+          ok_backend(cur, want, 7, 32ull << 30, 1, std::nullopt, std::nullopt, req.quote);
+      b.snapshot = [cur]() -> std::optional<plan::ApplyBackend::Snapshot> {
+        plan::ApplyBackend::Snapshot s;
+        s.quote_version = 7;
+        s.quote_id = quote_for(cur.candidate_id, 7, cur.device_bytes).quote_id;
+        s.candidate = cur;
+        s.device_free = 32ull << 30;
+        s.host_pageable_free = 16ull << 30;
+        return s;
+      };
+      bool moved = false;
+      b.move = [&moved] {
+        moved = true;
+        return 0;
+      };
+      check(plan::apply_candidate(req, b).status == plan::ApplyStatus::rejected, "missing pinned readback rejects");
+      check(!moved, "missing pinned moves nothing");
+    }
+    {
+      plan::ApplyRequest req;
+      req.current = cur;
+      req.desired = want;
+      req.reservation = reservation_for(want.candidate_id, 10ull << 30, 7, cur.candidate_id);
+      req.reservation.pinned_ram_bytes = 20ull << 30;
+      req.quote = quote_for(want.candidate_id, 7, 1ull << 30, cur.candidate_id);
+      req.move_requested = true;
+      req.quiescent = true;
+      check(plan::apply_candidate(req, ok_backend(cur, want, 7, 32ull << 30, 1, std::nullopt, std::nullopt, req.quote))
+                    .status == plan::ApplyStatus::rejected,
+            "pinned exceeding backend rejects");
+    }
+    {
+      plan::ApplyRequest req;
+      req.current = cur;
+      req.desired = want;
+      req.reservation = reservation_for(want.candidate_id, 10ull << 30, 7, cur.candidate_id);
+      req.quote = quote_for(want.candidate_id, 7, 10ull << 30, cur.candidate_id);
+      req.move_requested = true;
+      req.quiescent = true;
+      plan::ApplyBackend b = ok_backend(cur, want, 7);
+      // Force unchanged epoch: after reports same pre epoch.
+      b.snapshot = [cur, want, moved = std::make_shared<bool>(false)]() mutable
+          -> std::optional<plan::ApplyBackend::Snapshot> {
+        plan::ApplyBackend::Snapshot s;
+        s.quote_version = 7;
+        s.quote_id = quote_for(want.candidate_id, 7, want.device_bytes, cur.candidate_id).quote_id;
+        s.candidate = *moved ? want : cur;
+        s.device_free = 32ull << 30;
+        s.host_pinned_free = 16ull << 30;
+        s.host_pageable_free = 16ull << 30;
+        return s;
+      };
+      check(plan::apply_candidate(req, b).status == plan::ApplyStatus::isolated,
+            "unchanged epoch after move isolates");
+    }
+    {
+      const auto split = candidate("L8/E2/D2048/H0/S1024/R1024", 10ull << 30);
+      plan::ApplyRequest req;
+      req.current = split;
+      req.desired = split;
+      req.reservation = reservation_for(split.candidate_id, 10ull << 30, 7, split.candidate_id);
+      req.quote = quote_for(split.candidate_id, 7, 10ull << 30, split.candidate_id);
+      req.move_requested = false;
+      req.another_request_open = false;
+      req.quiescent = false;
+      bool moved = false;
+      plan::ApplyBackend b = ok_backend(split, split, 7);
+      b.move = [&moved] {
+        moved = true;
+        return 0;
+      };
+      const plan::ApplyResult r = plan::settle_return(req, b);
+      check(r.status == plan::ApplyStatus::rejected, "non-quiescent settle rejects");
+      check(!moved, "non-quiescent settle moves nothing");
+      check(r.return_reserved, "non-quiescent settle keeps fence");
+    }
+    {
+      plan::ApplyRequest req;
+      req.current = cur;
+      req.desired = want;
+      req.reservation = reservation_for(want.candidate_id, 10ull << 30, 7, cur.candidate_id);
+      req.quote = quote_for(want.candidate_id, 7, 10ull << 30, cur.candidate_id);
+      req.move_requested = true;
+      req.quiescent = true;
+      plan::ApplyBackend b2 = ok_backend(cur, want, 7);
+      int snap_calls = 0;
+      b2.snapshot = [cur, want, &snap_calls]() -> std::optional<plan::ApplyBackend::Snapshot> {
+        ++snap_calls;
+        plan::ApplyBackend::Snapshot s;
+        if (snap_calls <= 2) {
+          s.quote_version = 7;
+          s.quote_id = quote_for(cur.candidate_id, 7, cur.device_bytes).quote_id;
+          s.candidate = cur;
+          s.device_free = 32ull << 30;
+          s.host_pinned_free = 16ull << 30;
+          s.host_pageable_free = 16ull << 30;
+        } else {
+          s.quote_version = 8;
+          s.quote_id = quote_for(want.candidate_id, 8, want.device_bytes).quote_id;
+          s.candidate = want;
+          s.device_free = 32ull << 30;
+          s.host_pinned_free = std::nullopt;
+          s.host_pageable_free = 16ull << 30;
+        }
+        return s;
+      };
+      const plan::ApplyResult r = plan::apply_candidate(req, b2);
+      check(r.status == plan::ApplyStatus::isolated, "post-move missing host budget isolates");
+      check(r.return_reserved, "isolated keeps fence");
+    }
+    {
+      // settle_return rejects under-reserved host/quote without moving.
+      const auto split = candidate("L8/E2/D2048/H0/S1024/R1024", 10ull << 30);
+      plan::ApplyRequest req;
+      req.current = split;
+      req.desired = split;
+      req.reservation = reservation_for(split.candidate_id, 1ull << 30, 7, split.candidate_id);
+      req.quote = quote_for(split.candidate_id, 7, 10ull << 30, split.candidate_id);
+      req.move_requested = false;
+      req.another_request_open = false;
+      req.quiescent = true;
+      bool moved = false;
+      plan::ApplyBackend b = ok_backend(split, split, 7);
+      b.move = [&moved] {
+        moved = true;
+        return 0;
+      };
+      check(plan::settle_return(req, b).status == plan::ApplyStatus::rejected,
+            "settle under-reserved device rejects without moving");
+      check(!moved, "settle under-reserved moves nothing");
+    }
+    {
+      // settle_return rejects host-readback shortfall without moving.
+      const auto split = candidate("L8/E2/D2048/H0/S1024/R1024", 10ull << 30);
+      plan::ApplyRequest req;
+      req.current = split;
+      req.desired = split;
+      req.reservation = reservation_for(split.candidate_id, 10ull << 30, 7, split.candidate_id);
+      req.reservation.pinned_ram_bytes = 20ull << 30;
+      req.quote = quote_for(split.candidate_id, 7, 1ull << 30, split.candidate_id);
+      req.move_requested = false;
+      req.another_request_open = false;
+      req.quiescent = true;
+      bool moved = false;
+      plan::ApplyBackend b =
+          ok_backend(split, split, 7, 32ull << 30, 1, std::nullopt, std::nullopt, req.quote);
+      b.move = [&moved] {
+        moved = true;
+        return 0;
+      };
+      check(plan::settle_return(req, b).status == plan::ApplyStatus::rejected,
+            "settle pinned shortfall rejects without moving");
+      check(!moved, "settle shortfall moves nothing");
+    }
+    {
+      // Unfenced no-move missing budget rejects (not isolates), nothing moved.
+      const auto cur = candidate("L8/E4/D2048/H0/S1024/R1024", 12ull << 30);
+      const auto want = candidate("L8/E4/D2048/H0/S1024/R1024", 12ull << 30);
+      plan::ApplyRequest req;
+      req.current = cur;
+      req.desired = want;
+      req.reservation = reservation_for(want.candidate_id, 12ull << 30, 7, cur.candidate_id);
+      req.reservation.return_bytes = 0;
+      req.quote = quote_for(want.candidate_id, 7, 12ull << 30, cur.candidate_id);
+      req.quote->return_bytes = std::nullopt;
+      bind_canonical_quote(&req);
+      req.move_requested = false;
+      req.another_request_open = false;
+      req.quiescent = true;
+      plan::ApplyBackend b =
+          ok_backend(cur, want, 7, 32ull << 30, 1, req.quote->quote_id, req.quote->quote_id, req.quote);
+      b.snapshot = [cur, qid = req.quote->quote_id]() -> std::optional<plan::ApplyBackend::Snapshot> {
+        plan::ApplyBackend::Snapshot s;
+        s.quote_version = 7;
+        s.quote_id = qid;
+        s.candidate = cur;
+        s.device_free = std::nullopt;
+        s.host_pinned_free = 16ull << 30;
+        s.host_pageable_free = 16ull << 30;
+        return s;
+      };
+      bool moved = false;
+      b.move = [&moved] {
+        moved = true;
+        return 0;
+      };
+      const plan::ApplyResult r = plan::apply_candidate(req, b);
+      check(r.status == plan::ApplyStatus::rejected, "unfenced no-move missing budget rejects");
+      check(!moved, "unfenced missing budget moves nothing");
+    }
+  }
+
+  {  // Scope decision: borrowing is refused in PR 2 before moving anything.
+    const auto cur = candidate("L8/E4/D2048/H0/S1024/R1024", 12ull << 30);
+    const auto want = candidate("L8/E2/D2048/H0/S1024/R1024", 10ull << 30);
+    for (const std::string& target : {std::string("experts:0"), std::string("")}) {
+      const std::string borrow_id =
+          plan::format_candidate_id(8, 2, 2048, 0, 1024, interfaces::PrefillOrder::pass_by_pass,
+                                    interfaces::ColdExpertPath::gpu_reads_ram, target, 1024);
+      plan::ApplyRequest req;
+      req.current = cur;
+      req.desired = candidate(borrow_id, 10ull << 30);
+      req.reservation = reservation_for(borrow_id, 10ull << 30, 7, cur.candidate_id);
+      req.quote = quote_for(borrow_id, 7, 10ull << 30, cur.candidate_id);
+      req.quote->borrow_target = target;
+      req.move_requested = true;
+      req.quiescent = true;
+      bool moved = false;
+      plan::ApplyBackend b =
+          ok_backend(cur, req.desired, 7, 32ull << 30, 1, req.quote->quote_id, std::nullopt, req.quote);
+      b.move = [&moved] {
+        moved = true;
+        return 0;
+      };
+      const plan::ApplyResult r = plan::apply_candidate(req, b);
+      check(r.status == plan::ApplyStatus::rejected, "borrowing candidate rejects in PR 2 (" + r.reason + ")");
+      check(r.reason.find("borrowing is not supported in PR 2") != std::string::npos,
+            "borrow rejection names PR 2 deferral (" + r.reason + ")");
+      check(!moved, "borrow rejection moves nothing");
+      check(r.active.candidate_id.empty() && r.published_quote_version == 0,
+            "borrow rejection leaves published state clean");
+    }
+    // settle_return refuses borrowing candidates with zero move calls.
+    {
+      const auto split = candidate("L8/E2/D2048/H0/S1024/R1024", 10ull << 30);
+      const std::string borrow_restore_id =
+          plan::format_candidate_id(8, 4, 2048, 0, 1024, interfaces::PrefillOrder::pass_by_pass,
+                                    interfaces::ColdExpertPath::gpu_reads_ram, std::string("experts:0"), 1024);
+      const auto restored = candidate(borrow_restore_id, 12ull << 30);
+      plan::ApplyRequest closing;
+      closing.current = split;
+      closing.desired = restored;
+      closing.reservation = reservation_for(restored.candidate_id, 12ull << 30, 7, split.candidate_id);
+      closing.quote = quote_for(restored.candidate_id, 7, 12ull << 30, split.candidate_id);
+      closing.quote->borrow_target = std::string("experts:0");
+      closing.move_requested = false;
+      closing.another_request_open = false;
+      closing.quiescent = true;
+      bool moved = false;
+      plan::ApplyBackend b = ok_backend(split, restored, 7, 32ull << 30, 1, closing.quote->quote_id,
+                                        std::nullopt, closing.quote);
+      b.move = [&moved] {
+        moved = true;
+        return 0;
+      };
+      const plan::ApplyResult r = plan::settle_return(closing, b);
+      check(r.status == plan::ApplyStatus::rejected, "settle_return refuses borrowing candidate");
+      check(r.reason.find("borrowing is not supported in PR 2") != std::string::npos,
+            "settle borrow rejection names PR 2 deferral (" + r.reason + ")");
+      check(!moved, "settle borrow rejection moves nothing");
+    }
+  }
+
+  {  // Explicit sole-request barrier: quiescent defaults false, barrier_held mandatory pre & post move.
+    const auto cur = candidate("L8/E4/D2048/H0/S1024/R1024", 12ull << 30);
+    const auto want = candidate("L8/E2/D2048/H0/S1024/R1024", 10ull << 30);
+    {  // Default-constructed ApplyRequest has quiescent == false -> rejected, moves nothing.
+      plan::ApplyRequest def;
+      check(!def.quiescent, "ApplyRequest::quiescent defaults to false");
+      def.current = cur;
+      def.desired = want;
+      def.reservation = reservation_for(want.candidate_id, 10ull << 30, 7);
+      def.quote = quote_for(want.candidate_id, 7, 10ull << 30);
+      def.move_requested = true;
+      bool moved = false;
+      plan::ApplyBackend b = ok_backend(cur, want, 7);
+      b.move = [&moved] {
+        moved = true;
+        return 0;
+      };
+      check(plan::apply_candidate(def, b).status == plan::ApplyStatus::rejected,
+            "default ApplyRequest (quiescent=false) rejects");
+      check(!moved, "default ApplyRequest moves nothing");
+    }
+    {  // Missing barrier_held callback -> rejected, moves nothing.
+      plan::ApplyRequest req;
+      req.current = cur;
+      req.desired = want;
+      req.reservation = reservation_for(want.candidate_id, 10ull << 30, 7);
+      req.quote = quote_for(want.candidate_id, 7, 10ull << 30);
+      req.move_requested = true;
+      req.quiescent = true;
+      bool moved = false;
+      plan::ApplyBackend b = ok_backend(cur, want, 7);
+      b.barrier_held = nullptr;
+      b.move = [&moved] {
+        moved = true;
+        return 0;
+      };
+      check(plan::apply_candidate(req, b).status == plan::ApplyStatus::rejected,
+            "missing barrier_held callback rejects");
+      check(!moved, "missing barrier_held moves nothing");
+    }
+    {  // barrier_held() == false pre-move -> rejected, moves nothing.
+      plan::ApplyRequest req;
+      req.current = cur;
+      req.desired = want;
+      req.reservation = reservation_for(want.candidate_id, 10ull << 30, 7);
+      req.quote = quote_for(want.candidate_id, 7, 10ull << 30);
+      req.move_requested = true;
+      req.quiescent = true;
+      bool moved = false;
+      plan::ApplyBackend b = ok_backend(cur, want, 7);
+      b.barrier_held = [] { return false; };
+      b.move = [&moved] {
+        moved = true;
+        return 0;
+      };
+      check(plan::apply_candidate(req, b).status == plan::ApplyStatus::rejected,
+            "unheld barrier pre-move rejects");
+      check(!moved, "unheld barrier pre-move moves nothing");
+    }
+    {  // barrier_held() drops mid-move (true before move, false after move) -> isolated, fence intact.
+      plan::ApplyRequest req;
+      req.current = cur;
+      req.desired = want;
+      req.reservation = reservation_for(want.candidate_id, 10ull << 30, 7, cur.candidate_id);
+      req.quote = quote_for(want.candidate_id, 7, 10ull << 30, cur.candidate_id);
+      req.move_requested = true;
+      req.quiescent = true;
+      auto moved = std::make_shared<bool>(false);
+      plan::ApplyBackend b = ok_backend(cur, want, 7);
+      b.move = [moved] {
+        *moved = true;
+        return 0;
+      };
+      b.barrier_held = [moved] { return !*moved; };
+      const plan::ApplyResult r = plan::apply_candidate(req, b);
+      check(r.status == plan::ApplyStatus::isolated, "barrier dropped mid-move isolates");
+      check(r.return_reserved, "barrier dropped mid-move keeps fence intact");
+    }
+    {  // Same mid-move barrier drop in settle_return -> isolated, fence intact.
+      const auto split = candidate("L8/E2/D2048/H0/S1024/R1024", 10ull << 30);
+      const auto restored = candidate("L8/E4/D2048/H0/S1024/R1024", 12ull << 30);
+      plan::ApplyRequest closing;
+      closing.current = split;
+      closing.desired = restored;
+      closing.reservation = reservation_for(restored.candidate_id, 12ull << 30, 7, split.candidate_id);
+      closing.quote = quote_for(restored.candidate_id, 7, 12ull << 30, split.candidate_id);
+      closing.move_requested = false;
+      closing.another_request_open = false;
+      closing.quiescent = true;
+      auto moved = std::make_shared<bool>(false);
+      plan::ApplyBackend b = ok_backend(split, restored, 7);
+      b.move = [moved] {
+        *moved = true;
+        return 0;
+      };
+      b.barrier_held = [moved] { return !*moved; };
+      const plan::ApplyResult r = plan::settle_return(closing, b);
+      check(r.status == plan::ApplyStatus::isolated, "barrier dropped mid-settle isolates");
+      check(r.return_reserved, "barrier dropped mid-settle keeps fence intact");
+    }
+  }
+
+  {  // Pre-open committed session count bound to backend snapshot load requirement + settle_return rejects pre_open.
+    const auto cur = candidate("L8/E4/D2048/H0/S1024/R1024", 12ull << 30);
+    const auto want = candidate("L8/E2/D2048/H0/S1024/R1024", 10ull << 30);
+    auto make_preopen = [&](int quote_sessions, int res_sessions, uint64_t ctx_bytes, uint64_t dev_bytes) {
+      plan::ApplyRequest req;
+      req.current = cur;
+      req.desired = want;
+      req.reservation = reservation_for(want.candidate_id, dev_bytes, 7, cur.candidate_id);
+      req.reservation.pre_open = true;
+      req.reservation.committed_sessions = res_sessions;
+      req.reservation.full_context_tokens = 8192;
+      req.reservation.full_context_bytes = ctx_bytes;
+      req.reservation.return_bytes = 1ull << 30;
+      req.quote = quote_for(want.candidate_id, 7, 10ull << 30, cur.candidate_id);
+      req.quote->pre_open = true;
+      req.quote->max_ctx = 8192;
+      req.quote->committed_sessions = quote_sessions;
+      req.quote->return_bytes = 1ull << 30;
+      req.quote->session.device_bytes = 1ull << 30;
+      bind_canonical_quote(&req);
+      req.move_requested = true;
+      req.quiescent = true;
+      return req;
+    };
+    {  // Snapshot requires 4 sessions; caller claims 1 (quote=1 or quote=4) -> rejected, moves nothing.
+      for (const int q_sess : {1, 4}) {
+        plan::ApplyRequest under = make_preopen(q_sess, 1, 1ull << 30, 11ull << 30);
+        bool moved = false;
+        plan::ApplyBackend b = ok_backend(cur, want, 7, 32ull << 30, /*committed_sessions=*/4, under.quote->quote_id,
+                                          std::nullopt, under.quote);
+        b.move = [&moved] {
+          moved = true;
+          return 0;
+        };
+        check(plan::apply_candidate(under, b).status == plan::ApplyStatus::rejected,
+              "pre-open under-reserved below snapshot committed_sessions=4 rejects");
+        check(!moved, "under-reserved pre-open moves nothing");
+      }
+      // Reserving for all 4 sessions applies cleanly.
+      plan::ApplyRequest full4 = make_preopen(4, 4, 4ull << 30, 14ull << 30);
+      const plan::ApplyResult r =
+          plan::apply_candidate(full4, ok_backend(cur, want, 7, 32ull << 30, /*committed_sessions=*/4,
+                                                  full4.quote->quote_id, std::nullopt, full4.quote));
+      check(r.status == plan::ApplyStatus::applied, "pre-open reserving all 4 required sessions applies");
+    }
+    {  // settle_return rejects pre_open.
+      plan::ApplyRequest pre = make_preopen(1, 1, 1ull << 30, 11ull << 30);
+      check(plan::settle_return(pre, ok_backend(cur, want, 7, 32ull << 30, 1, pre.quote->quote_id,
+                                                std::nullopt, pre.quote)).status ==
+                plan::ApplyStatus::rejected,
+            "settle_return rejects pre_open reservation");
+    }
+    {  // L4 rejects pre_open mismatch between quote and reservation.
+      plan::ApplyRequest q_false_r_true = make_preopen(4, 4, 4ull << 30, 14ull << 30);
+      q_false_r_true.quote->pre_open = false;
+      bind_canonical_quote(&q_false_r_true);
+      check(plan::apply_candidate(q_false_r_true, ok_backend(cur, want, 7, 32ull << 30, 4,
+                                                             q_false_r_true.quote->quote_id, std::nullopt,
+                                                             q_false_r_true.quote))
+                    .status == plan::ApplyStatus::rejected,
+            "L4 rejects reservation.pre_open=true with quote.pre_open=false");
+
+      plan::ApplyRequest q_true_r_false;
+      q_true_r_false.current = cur;
+      q_true_r_false.desired = want;
+      q_true_r_false.reservation = reservation_for(want.candidate_id, 10ull << 30, 7, cur.candidate_id);
+      q_true_r_false.reservation.pre_open = false;
+      q_true_r_false.quote = quote_for(want.candidate_id, 7, 10ull << 30, cur.candidate_id);
+      q_true_r_false.quote->pre_open = true;
+      q_true_r_false.quote->committed_sessions = 4;
+      bind_canonical_quote(&q_true_r_false);
+      q_true_r_false.move_requested = true;
+      q_true_r_false.quiescent = true;
+      check(plan::apply_candidate(q_true_r_false, ok_backend(cur, want, 7, 32ull << 30, 4,
+                                                             q_true_r_false.quote->quote_id, std::nullopt,
+                                                             q_true_r_false.quote))
+                    .status == plan::ApplyStatus::rejected,
+            "L4 rejects reservation.pre_open=false with quote.pre_open=true");
+    }
+  }
+
+  {  // Full-span barrier verification: barrier released inside pre-move, post-move, or unfenced snapshot.
+    const auto cur = candidate("L8/E4/D2048/H0/S1024/R1024", 12ull << 30);
+    const auto want = candidate("L8/E2/D2048/H0/S1024/R1024", 10ull << 30);
+    {  // Barrier released inside pre-move snapshot() -> rejected, move() never called.
+      plan::ApplyRequest req;
+      req.current = cur;
+      req.desired = want;
+      req.reservation = reservation_for(want.candidate_id, 10ull << 30, 7);
+      req.quote = quote_for(want.candidate_id, 7, 10ull << 30);
+      req.move_requested = true;
+      req.quiescent = true;
+      bool held = true;
+      bool moved = false;
+      plan::ApplyBackend b = ok_backend(cur, want, 7);
+      b.barrier_held = [&held] { return held; };
+      b.move = [&moved] {
+        moved = true;
+        return 0;
+      };
+      auto orig_snap = b.snapshot;
+      b.snapshot = [&held, orig_snap]() {
+        held = false;
+        return orig_snap();
+      };
+      const plan::ApplyResult r = plan::apply_candidate(req, b);
+      check(r.status == plan::ApplyStatus::rejected,
+            "barrier released inside pre-move snapshot rejects");
+      check(!moved, "barrier lost during pre-move snapshot never calls move");
+    }
+    {  // Barrier released inside post-move snapshot() on apply_candidate -> isolated, keeps fence, never applied.
+      plan::ApplyRequest req;
+      req.current = cur;
+      req.desired = want;
+      req.reservation = reservation_for(want.candidate_id, 10ull << 30, 7, cur.candidate_id);
+      req.quote = quote_for(want.candidate_id, 7, 10ull << 30, cur.candidate_id);
+      req.move_requested = true;
+      req.quiescent = true;
+      bool held = true;
+      bool moved = false;
+      plan::ApplyBackend b;
+      b.verify_old = [] { return true; };
+      b.verify_new = [] { return true; };
+      b.barrier_held = [&held] { return held; };
+      b.memory_table = make_table_for_quote(*req.quote);
+      b.move = [&moved] {
+        moved = true;
+        return 0;
+      };
+      b.snapshot = [cur, want, &held, &moved]() -> std::optional<plan::ApplyBackend::Snapshot> {
+        plan::ApplyBackend::Snapshot s;
+        s.quote_version = moved ? 8 : 7;
+        s.candidate = moved ? want : cur;
+        s.quote_id = quote_for(s.candidate.candidate_id, s.quote_version, s.candidate.device_bytes).quote_id;
+        s.device_free = 32ull << 30;
+        s.host_pinned_free = 16ull << 30;
+        s.host_pageable_free = 16ull << 30;
+        if (moved) held = false;  // release barrier inside post-move snapshot()
+        return s;
+      };
+      const plan::ApplyResult r = plan::apply_candidate(req, b);
+      check(r.status == plan::ApplyStatus::isolated,
+            "barrier released inside post-move snapshot isolates (never publishes applied)");
+      check(r.return_reserved, "post-move snapshot barrier loss keeps return fence intact");
+    }
+    {  // Barrier released inside post-move snapshot() on settle_return -> isolated, keeps fence.
+      const auto split = candidate("L8/E2/D2048/H0/S1024/R1024", 10ull << 30);
+      const auto restored = candidate("L8/E4/D2048/H0/S1024/R1024", 12ull << 30);
+      plan::ApplyRequest closing;
+      closing.current = split;
+      closing.desired = restored;
+      closing.reservation = reservation_for(restored.candidate_id, 12ull << 30, 7, split.candidate_id);
+      closing.quote = quote_for(restored.candidate_id, 7, 12ull << 30, split.candidate_id);
+      closing.move_requested = false;
+      closing.another_request_open = false;
+      closing.quiescent = true;
+      bool held = true;
+      bool moved = false;
+      plan::ApplyBackend b;
+      b.verify_old = [] { return true; };
+      b.verify_new = [] { return true; };
+      b.barrier_held = [&held] { return held; };
+      b.memory_table = make_table_for_quote(*closing.quote);
+      b.move = [&moved] {
+        moved = true;
+        return 0;
+      };
+      b.snapshot = [split, restored, &held, &moved]() -> std::optional<plan::ApplyBackend::Snapshot> {
+        plan::ApplyBackend::Snapshot s;
+        s.quote_version = moved ? 8 : 7;
+        s.candidate = moved ? restored : split;
+        s.quote_id = quote_for(s.candidate.candidate_id, s.quote_version, s.candidate.device_bytes).quote_id;
+        s.device_free = 32ull << 30;
+        s.host_pinned_free = 16ull << 30;
+        s.host_pageable_free = 16ull << 30;
+        if (moved) held = false;  // release barrier inside post-move snapshot()
+        return s;
+      };
+      const plan::ApplyResult r = plan::settle_return(closing, b);
+      check(r.status == plan::ApplyStatus::isolated,
+            "settle_return: barrier released inside post-move snapshot isolates");
+      check(r.return_reserved, "settle_return: post-move snapshot barrier loss keeps fence intact");
+    }
+    {  // Barrier released inside unfenced no-move snapshot() -> rejected, never applied.
+      plan::ApplyRequest req;
+      req.current = cur;
+      req.desired = cur;
+      req.reservation = reservation_for(cur.candidate_id, 12ull << 30, 7, cur.candidate_id);
+      req.reservation.return_bytes = 0;
+      req.quote = quote_for(cur.candidate_id, 7, 12ull << 30, cur.candidate_id);
+      req.quote->return_bytes = std::nullopt;
+      bind_canonical_quote(&req);
+      req.move_requested = false;
+      req.another_request_open = false;
+      req.quiescent = true;
+      bool held = true;
+      plan::ApplyBackend b =
+          ok_backend(cur, cur, 7, 32ull << 30, 1, req.quote->quote_id, req.quote->quote_id, req.quote);
+      b.barrier_held = [&held] { return held; };
+      auto orig_snap = b.snapshot;
+      b.snapshot = [&held, orig_snap]() {
+        held = false;
+        return orig_snap();
+      };
+      const plan::ApplyResult r = plan::apply_candidate(req, b);
+      check(r.status == plan::ApplyStatus::rejected,
+            "unfenced no-move: barrier released inside snapshot rejects (never applies)");
+    }
+  }
+
+  {  // Single coherent snapshot: post-move snapshot publishes all fields atomically from one snapshot.
+    const auto cur = candidate("L8/E4/D2048/H0/S1024/R1024", 12ull << 30);
+    const auto want = candidate("L8/E2/D2048/H0/S1024/R1024", 10ull << 30);
+    plan::ApplyRequest req;
+    req.current = cur;
+    req.desired = want;
+    req.reservation = reservation_for(want.candidate_id, 10ull << 30, 7, cur.candidate_id);
+    req.quote = quote_for(want.candidate_id, 7, 10ull << 30, cur.candidate_id);
+    req.move_requested = true;
+    req.quiescent = true;
+    auto moved = std::make_shared<bool>(false);
+    int snapshot_calls = 0;
+    plan::ApplyBackend b;
+    b.move = [moved] {
+      *moved = true;
+      return 0;
+    };
+    b.verify_old = [] { return true; };
+    b.verify_new = [] { return true; };
+    b.barrier_held = [] { return true; };
+    b.memory_table = make_table_for_quote(*req.quote);
+    b.snapshot = [cur, want, moved, &snapshot_calls]() -> std::optional<plan::ApplyBackend::Snapshot> {
+      ++snapshot_calls;
+      plan::ApplyBackend::Snapshot s;
+      if (!*moved) {
+        s.quote_version = 7;
+        s.candidate = cur;
+        s.quote_id = quote_for(cur.candidate_id, 7, cur.device_bytes).quote_id;
+        s.device_free = 32ull << 30;
+        s.host_pinned_free = 16ull << 30;
+        s.host_pageable_free = 16ull << 30;
+      } else {
+        s.quote_version = 9;
+        s.candidate = want;
+        s.quote_id = quote_for(want.candidate_id, 9, want.device_bytes, cur.candidate_id).quote_id;
+        s.device_free = 21ull << 30;
+        s.host_pinned_free = 11ull << 30;
+        s.host_pageable_free = 13ull << 30;
+      }
+      return s;
+    };
+    const plan::ApplyResult r = plan::apply_candidate(req, b);
+    check(r.status == plan::ApplyStatus::applied, "single coherent snapshot applies");
+    check(snapshot_calls == 3, "exactly one snapshot before move plus confirm and one after move");
+    check(r.published_quote_version == 9 && r.active.candidate_id == want.candidate_id &&
+              r.published_device_free == (21ull << 30) && r.published_host_pinned_free &&
+              *r.published_host_pinned_free == (11ull << 30) && r.published_host_pageable_free &&
+              *r.published_host_pageable_free == (13ull << 30),
+          "all published fields come atomically from the single post-move snapshot");
+  }
+
+  {  // Round 4: Immutable quote_id binding across L2->L4 apply_candidate and settle_return.
+    const auto cur = candidate("L8/E4/D2048/H0/S1024/R1024", 12ull << 30);
+    const auto want = candidate("L8/E2/D2048/H0/S1024/R1024", 10ull << 30);
+
+    // 1. Missing q.quote_id or missing reservation.quote_id refuses before moving.
+    {
+      plan::ApplyRequest no_qq;
+      no_qq.current = cur;
+      no_qq.desired = want;
+      no_qq.reservation = reservation_for(want.candidate_id, 10ull << 30, 7);
+      no_qq.quote = quote_for(want.candidate_id, 7, 10ull << 30);
+      no_qq.quote->quote_id.clear();
+      no_qq.move_requested = true;
+      no_qq.quiescent = true;
+      bool moved = false;
+      auto b = ok_backend(cur, want, 7);
+      b.move = [&moved] {
+        moved = true;
+        return 0;
+      };
+      check(plan::apply_candidate(no_qq, b).status == plan::ApplyStatus::rejected && !moved,
+            "missing quote.quote_id refuses without moving");
+
+      plan::ApplyRequest no_rq;
+      no_rq.current = cur;
+      no_rq.desired = want;
+      no_rq.reservation = reservation_for(want.candidate_id, 10ull << 30, 7);
+      no_rq.reservation.quote_id.clear();
+      no_rq.quote = quote_for(want.candidate_id, 7, 10ull << 30);
+      no_rq.move_requested = true;
+      no_rq.quiescent = true;
+      check(plan::apply_candidate(no_rq, b).status == plan::ApplyStatus::rejected && !moved,
+            "missing reservation.quote_id refuses without moving");
+    }
+
+    // 2. Mutated max_ctx / committed_sessions / kv_host_copy_mode refuses whether tampered at caller or corrupted in resolver.
+    {
+      for (int which : {0, 1, 2}) {
+        plan::ApplyRequest mut;
+        mut.current = cur;
+        mut.desired = want;
+        mut.reservation = reservation_for(want.candidate_id, 10ull << 30, 7, cur.candidate_id);
+        mut.quote = quote_for(want.candidate_id, 7, 10ull << 30, cur.candidate_id);
+        if (which == 0) mut.quote->max_ctx = 16384;
+        if (which == 1) mut.quote->committed_sessions = 3;
+        if (which == 2) mut.quote->kv_host_copy_mode = 2;
+        mut.move_requested = true;
+        mut.quiescent = true;
+        bool moved = false;
+        auto b = ok_backend(cur, want, 7);
+        b.move = [&moved] {
+          moved = true;
+          return 0;
+        };
+        const auto res = plan::apply_candidate(mut, b);
+        check(res.status == plan::ApplyStatus::rejected && !moved &&
+                  res.reason.find("differs from L2 issued bill") != std::string::npos,
+              "mutating caller quote capacity scope refuses against authoritative L2 bill");
+
+        auto corrupted = *mut.quote;
+        auto b_corrupt = ok_backend(cur, want, 7, 32ull << 30, 1, std::nullopt, std::nullopt, corrupted);
+        b_corrupt.move = [&moved] {
+          moved = true;
+          return 0;
+        };
+        const auto res_corrupt = plan::apply_candidate(mut, b_corrupt);
+        check(res_corrupt.status == plan::ApplyStatus::rejected && !moved &&
+                  res_corrupt.reason.find("unknown quote_id") != std::string::npos,
+              "non-canonical quote_id never resolves from L2 and refuses (" + res_corrupt.reason + ")");
+      }
+    }
+
+    // 3. Reservation bound to 256B (4096-ctx) quote_id applied against 512B (8192-ctx) quote
+    // with the same candidate_id and epoch refuses.
+    {
+      auto q_4k = quote_for(want.candidate_id, 7, 10ull << 30);
+      q_4k.max_ctx = 4096;
+      q_4k.session.device_bytes = 256;
+      q_4k.quote_id = q_4k.make_quote_id();
+
+      auto q_8k = quote_for(want.candidate_id, 7, 10ull << 30);
+      q_8k.max_ctx = 8192;
+      q_8k.session.device_bytes = 512;
+      q_8k.quote_id = q_8k.make_quote_id();
+
+      plan::ApplyRequest cross;
+      cross.current = cur;
+      cross.desired = want;
+      cross.reservation = reservation_for(want.candidate_id, (10ull << 30) + 512, 7);
+      cross.reservation.quote_id = q_4k.quote_id;
+      cross.quote = q_8k;
+      cross.move_requested = true;
+      cross.quiescent = true;
+      bool moved = false;
+      auto b = ok_backend(cur, want, 7, 32ull << 30, 1, q_8k.quote_id, std::nullopt, q_4k);
+      b.move = [&moved] {
+        moved = true;
+        return 0;
+      };
+      const auto res = plan::apply_candidate(cross, b);
+      check(res.status == plan::ApplyStatus::rejected && !moved &&
+                res.reason.find("differs from L2 issued bill") != std::string::npos,
+            "cross-bill reservation quote_id with same candidate_id and epoch refuses");
+    }
+
+    // 4. No-move path with mismatched before->quote_id refuses.
+    {
+      plan::ApplyRequest nomove;
+      nomove.current = want;
+      nomove.desired = want;
+      nomove.reservation = reservation_for(want.candidate_id, 10ull << 30, 7, want.candidate_id);
+      nomove.reservation.return_bytes = 0;
+      nomove.quote = quote_for(want.candidate_id, 7, 10ull << 30, want.candidate_id);
+      nomove.quote->return_bytes = std::nullopt;
+      bind_canonical_quote(&nomove);
+      nomove.move_requested = false;
+      nomove.another_request_open = false;
+      nomove.quiescent = true;
+      auto b = ok_backend(want, want, 7, 32ull << 30, 1, nomove.quote->quote_id, std::string("Q|WRONG"), nomove.quote);
+      const auto res = plan::apply_candidate(nomove, b);
+      check(res.status == plan::ApplyStatus::rejected &&
+                res.reason.find("active quote_id") != std::string::npos,
+            "no-move path with mismatched backend quote_id refuses");
+    }
+
+    // 5. Post-move and post-settle snapshot with mismatched or empty after->quote_id isolates.
+    {
+      for (const std::string& bad_after : {std::string(""), std::string("Q|STALE")}) {
+        plan::ApplyRequest req;
+        req.current = cur;
+        req.desired = want;
+        req.reservation = reservation_for(want.candidate_id, 10ull << 30, 7, cur.candidate_id);
+        req.quote = quote_for(want.candidate_id, 7, 10ull << 30, cur.candidate_id);
+        req.move_requested = true;
+        req.quiescent = true;
+        const auto r_move = plan::apply_candidate(req, ok_backend(cur, want, 7, 32ull << 30, 1, bad_after));
+        check(r_move.status == plan::ApplyStatus::isolated &&
+                  r_move.reason.find("post-move backend quote_id mismatch") != std::string::npos,
+              "post-move mismatched or empty quote_id isolates");
+
+        req.move_requested = false;
+        req.another_request_open = false;
+        const auto r_settle = plan::settle_return(req, ok_backend(cur, want, 7, 32ull << 30, 1, bad_after));
+        check(r_settle.status == plan::ApplyStatus::isolated &&
+                  r_settle.reason.find("settle backend quote_id mismatch") != std::string::npos,
+              "post-settle mismatched or empty quote_id isolates");
+      }
+    }
+
+    // 6. Verified apply publishes published_quote_id == q.quote_id.
+    {
+      plan::ApplyRequest req;
+      req.current = cur;
+      req.desired = want;
+      req.reservation = reservation_for(want.candidate_id, 10ull << 30, 7, cur.candidate_id);
+      req.quote = quote_for(want.candidate_id, 7, 10ull << 30, cur.candidate_id);
+      req.move_requested = true;
+      req.quiescent = true;
+      const auto r = plan::apply_candidate(req, ok_backend(cur, want, 7, 32ull << 30, 1, req.quote->quote_id));
+      check(r.status == plan::ApplyStatus::applied && r.published_quote_id == req.quote->quote_id,
+            "verified apply publishes authoritative published_quote_id == q.quote_id");
+    }
+  }
+
+  {  // Round 5: L2 MemoryTable -> L4 apply_candidate & settle_return authoritative bill enforcement.
+    auto make_l2_table = [](std::shared_ptr<uint64_t> qsa_round_bytes) {
+      plan::MemoryTable::Backend be;
+      be.resource_snapshot = []() -> std::optional<plan::MemoryTable::AvailableMemory> {
+        plan::MemoryTable::AvailableMemory s;
+        s.free_vram = 32ull << 30;
+        s.pinned_host_budget = 16ull << 30;
+        s.pageable_host_budget = 16ull << 30;
+        s.total_host_budget = 32ull << 30;
+        return s;
+      };
+      be.main_model_memory = [](const plan::QuoteRequest&)
+          -> std::optional<plan::MemoryTable::MainModelMemory> {
+        plan::MemoryTable::MainModelMemory tc;
+        tc.device_bytes = 100;
+        return tc;
+      };
+      be.seq_size = [qsa_round_bytes](const plan::QuoteRequest&) -> std::optional<flyx_seq_size> {
+        flyx_seq_size s{};
+        s.device = 10;
+        s.host = 0;
+        s.pinned = 0;
+        s.device_positions = 2048;
+        s.copies = 0;
+        s.strata_from = 0;
+        s.qsa_round_bytes = *qsa_round_bytes;
+        s.qsa_prompt_bytes = 0;
+        return s;
+      };
+      be.workspace_quote = [](const plan::QuoteRequest&) -> std::optional<uint64_t> { return 0; };
+      be.move_bytes = [](const plan::QuoteRequest&) {
+        return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{0, 0};
+      };
+      plan::MemoryEntry e;
+      e.layer = 0;
+      e.expert = 0;
+      e.kind = plan::MemoryEntry::Kind::moe_expert;
+      return std::make_unique<plan::MemoryTable>(std::move(be), std::vector<plan::MemoryEntry>{e});
+    };
+
+    auto make_req = []() {
+      plan::QuoteRequest req;
+      req.layout = flyx_seq_layout{8192, 0, FLYX_KV_READ_ALL, 0, 0, 0};
+      req.gpu_layers = 1;
+      req.gpu_experts_per_layer = 1;
+      req.rows_per_pass = 1024;
+      req.kv_full_precision_rows = 0;
+      req.committed_sessions = 1;
+      req.current_candidate_id = std::string("L1/E0/D0/H0/S0/R1024");
+      req.return_bytes = 64;
+      return req;
+    };
+
+    // Case A end-to-end: device_bytes=100, session=10 (need 110); tampered device_bytes=1 with 11B reservation refuses;
+    // reference-only (req.quote=std::nullopt) with 11B refuses; reference-only with 110B applies.
+    {
+      auto qsa = std::make_shared<uint64_t>(4096);
+      auto table = make_l2_table(qsa);
+      auto needed = table->memory_needed(make_req(), nullptr);
+      check(needed.has_value() && needed->candidates[0].device_bytes == 100 &&
+                needed->candidates[0].session.device_bytes == 10,
+            "Round 5 L2->L4 Case A baseline quotes 100 + 10 = 110 bytes");
+      if (needed) {
+        const auto& auth = needed->candidates[0];
+        const auto cur = candidate("L1/E0/D0/H0/S0/R1024", 50);
+        const auto want = candidate(auth.candidate_id, auth.device_bytes);
+
+        auto wire_table_backend = [&](std::shared_ptr<bool> moved, std::optional<std::string> after_qid) {
+          plan::ApplyBackend b;
+          b.verify_old = [] { return true; };
+          b.verify_new = [] { return true; };
+          b.barrier_held = [] { return true; };
+          b.memory_table = table.get();
+          b.move = [moved] {
+            *moved = true;
+            return 0;
+          };
+          b.snapshot = [cur, want, moved, e = auth.quote_version, cur_qid = cur.candidate_id,
+                        qid = after_qid.value_or(auth.quote_id)]() -> std::optional<plan::ApplyBackend::Snapshot> {
+            plan::ApplyBackend::Snapshot s;
+            s.quote_version = *moved ? e + 1 : e;
+            s.candidate = *moved ? want : cur;
+            s.quote_id = qid;
+            s.device_free = 32ull << 30;
+            s.host_pinned_free = 16ull << 30;
+            s.host_pageable_free = 16ull << 30;
+            return s;
+          };
+          return b;
+        };
+
+        // 1. Caller mutates device_bytes 100 -> 1 and passes 11-byte reservation -> refused.
+        {
+          auto moved = std::make_shared<bool>(false);
+          plan::ApplyRequest tampered;
+          tampered.current = cur;
+          tampered.desired = want;
+          tampered.reservation = reservation_for(want.candidate_id, 11, auth.quote_version);
+          tampered.reservation.quote_id = auth.quote_id;
+          tampered.reservation.return_bytes = 64;
+          tampered.quote = auth;
+          tampered.quote->device_bytes = 1;
+          tampered.move_requested = true;
+          tampered.quiescent = true;
+          const auto r = plan::apply_candidate(tampered, wire_table_backend(moved, std::nullopt));
+          check(r.status == plan::ApplyStatus::rejected && !*moved &&
+                    r.reason.find("differs from L2 issued bill") != std::string::npos,
+                "Case A L2->L4: mutated device_bytes=1 + 11B reservation refuses without moving");
+        }
+
+        // 2. Reference-only (req.quote = std::nullopt) with 11B reservation refuses against L2's 110B bill.
+        {
+          auto moved = std::make_shared<bool>(false);
+          plan::ApplyRequest ref_short;
+          ref_short.current = cur;
+          ref_short.desired = want;
+          ref_short.reservation = reservation_for(want.candidate_id, 11, auth.quote_version);
+          ref_short.reservation.quote_id = auth.quote_id;
+          ref_short.reservation.return_bytes = 64;
+          ref_short.quote = std::nullopt;
+          ref_short.move_requested = true;
+          ref_short.quiescent = true;
+          const auto r = plan::apply_candidate(ref_short, wire_table_backend(moved, std::nullopt));
+          check(r.status == plan::ApplyStatus::rejected && !*moved &&
+                    r.reason.find("insufficient device reservation") != std::string::npos,
+                "Case A L2->L4: reference-only req.quote=nullopt enforces L2 authoritative 110B bill");
+        }
+
+        // 3. Reference-only (req.quote = std::nullopt) with 110B reservation applies cleanly.
+        {
+          auto moved = std::make_shared<bool>(false);
+          plan::ApplyRequest ref_ok;
+          ref_ok.current = cur;
+          ref_ok.desired = want;
+          ref_ok.reservation = reservation_for(want.candidate_id, 110, auth.quote_version);
+          ref_ok.reservation.quote_id = auth.quote_id;
+          ref_ok.reservation.return_bytes = 64;
+          ref_ok.quote = std::nullopt;
+          ref_ok.move_requested = true;
+          ref_ok.quiescent = true;
+          const auto r = plan::apply_candidate(ref_ok, wire_table_backend(moved, std::nullopt));
+          check(r.status == plan::ApplyStatus::applied && *moved && r.published_quote_id == auth.quote_id,
+                "L2->L4: reference-only req.quote=nullopt with valid reservation applies cleanly");
+        }
+
+        // 4. Unknown quote_id against real MemoryTable refuses.
+        {
+          auto moved = std::make_shared<bool>(false);
+          plan::ApplyRequest unknown_qid;
+          unknown_qid.current = cur;
+          unknown_qid.desired = want;
+          unknown_qid.reservation = reservation_for(want.candidate_id, 110, auth.quote_version);
+          unknown_qid.reservation.quote_id = "Q|UNKNOWN";
+          unknown_qid.reservation.return_bytes = 64;
+          unknown_qid.move_requested = true;
+          unknown_qid.quiescent = true;
+          const auto r = plan::apply_candidate(unknown_qid, wire_table_backend(moved, std::nullopt));
+          check(r.status == plan::ApplyStatus::rejected && !*moved &&
+                    r.reason.find("unknown quote_id") != std::string::npos,
+                "L2->L4: unknown quote_id refuses without moving");
+        }
+
+        // 5. settle_return with tampered req.quote refuses without moving.
+        {
+          auto moved = std::make_shared<bool>(false);
+          plan::ApplyRequest settle_tamper;
+          settle_tamper.current = cur;
+          settle_tamper.desired = want;
+          settle_tamper.reservation = reservation_for(want.candidate_id, 110, auth.quote_version);
+          settle_tamper.reservation.quote_id = auth.quote_id;
+          settle_tamper.reservation.return_bytes = 64;
+          settle_tamper.quote = auth;
+          settle_tamper.quote->qsa_decode_pcie_traffic->bytes = 1;
+          settle_tamper.move_requested = false;
+          settle_tamper.another_request_open = false;
+          settle_tamper.quiescent = true;
+          const auto r = plan::settle_return(settle_tamper, wire_table_backend(moved, std::nullopt));
+          check(r.status == plan::ApplyStatus::rejected && !*moved &&
+                    r.reason.find("differs from L2 issued bill") != std::string::npos,
+                "L2->L4: settle_return with tampered caller quote refuses without moving");
+        }
+
+        // 6. Concurrent L2 epoch advance before move() (inside snapshot()) is caught before moving.
+        {
+          auto moved = std::make_shared<bool>(false);
+          plan::ApplyRequest race_req;
+          race_req.current = cur;
+          race_req.desired = want;
+          race_req.reservation = reservation_for(want.candidate_id, 110, auth.quote_version);
+          race_req.reservation.quote_id = auth.quote_id;
+          race_req.reservation.return_bytes = 64;
+          race_req.move_requested = true;
+          race_req.quiescent = true;
+          auto b = wire_table_backend(moved, std::nullopt);
+          auto orig_snap = b.snapshot;
+          b.snapshot = [orig_snap, &table]() {
+            plan::MemoryTableTestAccess::advance_quote_version(*table);
+            return orig_snap();
+          };
+          const auto r = plan::apply_candidate(race_req, b);
+          check(r.status == plan::ApplyStatus::rejected && !*moved &&
+                    r.reason.find("stale quote epoch") != std::string::npos,
+                "L2->L4: concurrent L2 epoch advance caught before move");
+        }
+      }
+    }
+
+    // Case B end-to-end: backend QSA drift 4096 -> 8192 advances L2 epoch; old (E, quote_id) refuses in L4 and settle_return.
+    {
+      auto qsa = std::make_shared<uint64_t>(4096);
+      auto table = make_l2_table(qsa);
+      auto q1 = table->memory_needed(make_req(), nullptr);
+      check(q1.has_value(), "Case B L2->L4 baseline succeeds");
+      if (q1) {
+        const auto& auth = q1->candidates[0];
+        *qsa = 8192;
+        check(!table->memory_needed(make_req(), nullptr).has_value(), "Case B L2 drift advances epoch");
+        const auto cur = candidate("L1/E0/D0/H0/S0/R1024", 50);
+        const auto want = candidate(auth.candidate_id, auth.device_bytes);
+        bool moved = false;
+        plan::ApplyBackend b;
+        b.verify_old = [] { return true; };
+        b.verify_new = [] { return true; };
+        b.barrier_held = [] { return true; };
+        b.memory_table = table.get();
+        b.move = [&moved] {
+          moved = true;
+          return 0;
+        };
+        b.snapshot = [cur, e = auth.quote_version, qid = auth.quote_id]() -> std::optional<plan::ApplyBackend::Snapshot> {
+          plan::ApplyBackend::Snapshot s;
+          s.quote_version = e;
+          s.candidate = cur;
+          s.quote_id = qid;
+          s.device_free = 32ull << 30;
+          s.host_pinned_free = 16ull << 30;
+          s.host_pageable_free = 16ull << 30;
+          return s;
+        };
+
+        plan::ApplyRequest req;
+        req.current = cur;
+        req.desired = want;
+        req.reservation = reservation_for(want.candidate_id, 110, auth.quote_version);
+        req.reservation.quote_id = auth.quote_id;
+        req.reservation.return_bytes = 64;
+        req.move_requested = true;
+        req.quiescent = true;
+        const auto r_apply = plan::apply_candidate(req, b);
+        check(r_apply.status == plan::ApplyStatus::rejected && !moved &&
+                  r_apply.reason.find("stale quote epoch") != std::string::npos,
+              "Case B L2->L4: apply_candidate refuses stale (E, quote_id) after QSA drift");
+
+        req.move_requested = false;
+        const auto r_settle = plan::settle_return(req, b);
+        check(r_settle.status == plan::ApplyStatus::rejected && !moved &&
+                  r_settle.reason.find("stale quote epoch") != std::string::npos,
+              "Case B L2->L4: settle_return refuses stale (E, quote_id) after QSA drift");
+      }
+    }
+  }
+
+  {  // Round 6: Bind prior_candidate_id to authoritative before->candidate & close barrier windows.
+    // 1. End-to-end MemoryTable -> apply_candidate AND settle_return:
+    // Same epoch E, loaded backend holds cur with device_free=50.
+    // Wrong-source quote (current_candidate_id = want -> upload=0) and unbound quote (nullopt -> upload=0)
+    // must BOTH refuse BEFORE headroom/move; correct-source quote (upload=100) refuses headroom at 50 and
+    // applies at sufficient device_free; unquoted upload in settle_return falls back to reservation.device_bytes;
+    // !before->candidate.present refuses settle_return; cold load applies with nullopt and refuses non-empty source.
+    {
+      const std::string cur_id = "L1/E0/D2048/H0/S0/R1024";
+      const std::string want_id = "L1/E1/D2048/H0/S0/R1024";
+      const auto cur = candidate(cur_id, 50);
+      const auto want = candidate(want_id, 40);
+
+      plan::MemoryTable::Backend be;
+      be.resource_snapshot = []() -> std::optional<plan::MemoryTable::AvailableMemory> {
+        plan::MemoryTable::AvailableMemory s;
+        s.free_vram = 32ull << 30;
+        s.pinned_host_budget = 16ull << 30;
+        s.pageable_host_budget = 16ull << 30;
+        s.total_host_budget = 32ull << 30;
+        return s;
+      };
+      be.main_model_memory = [](const plan::QuoteRequest&)
+          -> std::optional<plan::MemoryTable::MainModelMemory> {
+        plan::MemoryTable::MainModelMemory tc;
+        tc.device_bytes = 40;
+        return tc;
+      };
+      be.seq_size = [](const plan::QuoteRequest&) -> std::optional<flyx_seq_size> {
+        flyx_seq_size s{};
+        s.device = 10;
+        s.device_positions = 2048;
+        return s;
+      };
+      be.workspace_quote = [](const plan::QuoteRequest&) -> std::optional<uint64_t> { return 0; };
+      be.move_bytes = [cur_id](const plan::QuoteRequest& req) {
+        if (req.current_candidate_id && *req.current_candidate_id == cur_id) {
+          return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{0, 100};
+        }
+        return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{0, 0};
+      };
+      plan::MemoryEntry e;
+      e.layer = 0;
+      e.expert = 0;
+      e.kind = plan::MemoryEntry::Kind::moe_expert;
+      plan::MemoryTable table(std::move(be), {e});
+
+      auto quote_from = [&](std::optional<std::string> current_src) {
+        plan::QuoteRequest r;
+        r.layout = flyx_seq_layout{8192, 0, FLYX_KV_READ_ALL, 0, 0, 0};
+        r.gpu_layers = 1;
+        r.gpu_experts_per_layer = 1;
+        r.rows_per_pass = 1024;
+        r.kv_full_precision_rows = 0;
+        r.committed_sessions = 1;
+        r.current_candidate_id = std::move(current_src);
+        r.return_bytes = 20;
+        return table.memory_needed(r, nullptr)->candidates[0];
+      };
+
+      const auto q_wrong_src = quote_from(want_id);   // upload=0, source=want_id
+      const auto q_unbound = quote_from(std::nullopt);  // upload=0, source=nullopt
+      const auto q_right_src = quote_from(cur_id);    // upload=100, source=cur_id
+      check(q_wrong_src.quote_version == q_right_src.quote_version && q_unbound.quote_version == q_right_src.quote_version &&
+                q_wrong_src.upload_bytes == 0 && q_unbound.upload_bytes == 0 && q_right_src.upload_bytes == 100,
+            "Round 6 baseline quotes share epoch E with upload=0 (wrong/unbound) and upload=100 (cur)");
+
+      auto make_l2_backend = [&](std::shared_ptr<bool> moved, uint64_t dev_free,
+                                 const plan::ChosenCandidate& before_cand,
+                                 const std::string& after_qid) {
+        plan::ApplyBackend b;
+        b.verify_old = [] { return true; };
+        b.verify_new = [] { return true; };
+        b.barrier_held = [] { return true; };
+        b.memory_table = &table;
+        b.move = [moved] {
+          *moved = true;
+          return 0;
+        };
+        b.snapshot = [before_cand, want, moved, e = q_right_src.quote_version, dev_free,
+                      after_qid]() -> std::optional<plan::ApplyBackend::Snapshot> {
+          plan::ApplyBackend::Snapshot s;
+          s.quote_version = *moved ? e + 1 : e;
+          s.candidate = *moved ? want : before_cand;
+          s.quote_id = after_qid;
+          s.device_free = dev_free;
+          s.host_pinned_free = 16ull << 30;
+          s.host_pageable_free = 16ull << 30;
+          return s;
+        };
+        return b;
+      };
+
+      auto build_req = [&](const plan::MemoryNeeded::CandidateQuote& q, bool move_requested) {
+        plan::ApplyRequest req;
+        req.current = cur;
+        req.desired = want;
+        req.reservation = reservation_for(want_id, 50, q.quote_version, q.prior_candidate_id);
+        req.reservation.quote_id = q.quote_id;
+        req.reservation.return_bytes = 20;
+        req.quote = q;
+        req.move_requested = move_requested;
+        req.another_request_open = false;
+        req.quiescent = true;
+        return req;
+      };
+
+      // Wrong-source quote against loaded backend cur refuses in BOTH apply_candidate and settle_return.
+      for (bool is_move : {true, false}) {
+        auto moved = std::make_shared<bool>(false);
+        auto b = make_l2_backend(moved, 50, cur, q_wrong_src.quote_id);
+        const auto r = is_move ? plan::apply_candidate(build_req(q_wrong_src, true), b)
+                               : plan::settle_return(build_req(q_wrong_src, false), b);
+        check(r.status == plan::ApplyStatus::rejected && !*moved &&
+                  r.reason.find(want_id) != std::string::npos && r.reason.find(cur_id) != std::string::npos,
+              is_move ? "Round 6 wrong-source apply_candidate refuses before moving"
+                      : "Round 6 wrong-source settle_return refuses before moving");
+      }
+
+      // Unbound-source quote (source=nullopt) against loaded backend cur refuses in BOTH apply_candidate and settle_return.
+      for (bool is_move : {true, false}) {
+        auto moved = std::make_shared<bool>(false);
+        auto b = make_l2_backend(moved, 50, cur, q_unbound.quote_id);
+        const auto r = is_move ? plan::apply_candidate(build_req(q_unbound, true), b)
+                               : plan::settle_return(build_req(q_unbound, false), b);
+        check(r.status == plan::ApplyStatus::rejected && !*moved &&
+                  r.reason.find("<none>") != std::string::npos && r.reason.find(cur_id) != std::string::npos,
+              is_move ? "Round 6 unbound-source apply_candidate against loaded backend refuses"
+                      : "Round 6 unbound-source settle_return against loaded backend refuses");
+      }
+
+      // Correct-source quote (upload=100) with device_free=50 refuses device headroom in BOTH apply_candidate & settle_return.
+      for (bool is_move : {true, false}) {
+        auto moved = std::make_shared<bool>(false);
+        auto b = make_l2_backend(moved, 50, cur, q_right_src.quote_id);
+        const auto r = is_move ? plan::apply_candidate(build_req(q_right_src, true), b)
+                               : plan::settle_return(build_req(q_right_src, false), b);
+        check(r.status == plan::ApplyStatus::rejected && !*moved &&
+                  r.reason.find("headroom short") != std::string::npos,
+              is_move ? "Round 6 correct-source apply_candidate refuses headroom 100+20 > 50"
+                      : "Round 6 correct-source settle_return refuses headroom 100 > 50");
+      }
+
+      // Correct-source quote applies cleanly when device_free covers upload (+ return for apply_candidate).
+      {
+        auto moved = std::make_shared<bool>(false);
+        const auto r_apply =
+            plan::apply_candidate(build_req(q_right_src, true), make_l2_backend(moved, 120, cur, q_right_src.quote_id));
+        check(r_apply.status == plan::ApplyStatus::applied && *moved,
+              "Round 6 correct-source apply_candidate applies when device_free == 100 + 20");
+      }
+      {
+        auto moved = std::make_shared<bool>(false);
+        const auto r_settle =
+            plan::settle_return(build_req(q_right_src, false), make_l2_backend(moved, 100, cur, q_right_src.quote_id));
+        check(r_settle.status == plan::ApplyStatus::applied && *moved,
+              "Round 6 correct-source settle_return applies when device_free == 100");
+      }
+
+      // settle_return refuses !before->candidate.present (even when prior_candidate_id == nullopt).
+      {
+        plan::ChosenCandidate cold_before{};
+        cold_before.present = false;
+        auto moved = std::make_shared<bool>(false);
+        const auto r =
+            plan::settle_return(build_req(q_unbound, false), make_l2_backend(moved, 500, cold_before, q_unbound.quote_id));
+        check(r.status == plan::ApplyStatus::rejected && !*moved &&
+                  r.reason.find("no active placement") != std::string::npos,
+              "Round 6 settle_return rejects cold !before->candidate.present");
+      }
+
+      // Cold backend (before->candidate.present = false) on apply_candidate: non-empty source refuses, nullopt pre_open applies.
+      {
+        plan::ChosenCandidate cold_before{};
+        cold_before.present = false;
+        auto moved = std::make_shared<bool>(false);
+        const auto r_cold_bad =
+            plan::apply_candidate(build_req(q_right_src, true), make_l2_backend(moved, 500, cold_before, q_right_src.quote_id));
+        check(r_cold_bad.status == plan::ApplyStatus::rejected && !*moved &&
+                  r_cold_bad.reason.find("<none>") != std::string::npos,
+              "Round 6 cold-backend apply_candidate refuses non-empty prior_candidate_id");
+
+        auto q_cold_pre = quote_for(want_id, 7, 100, std::nullopt);
+        q_cold_pre.pre_open = true;
+        q_cold_pre.max_ctx = 8192;
+        q_cold_pre.committed_sessions = 1;
+        q_cold_pre.session.device_bytes = 20;
+        q_cold_pre.return_bytes = 30;
+        q_cold_pre.quote_id = q_cold_pre.make_quote_id();
+        plan::ApplyRequest cold_req;
+        cold_req.current = cold_before;
+        cold_req.desired = want;
+        cold_req.reservation = reservation_for(want_id, 120, 7, std::nullopt);
+        cold_req.reservation.quote_id = q_cold_pre.quote_id;
+        cold_req.reservation.pre_open = true;
+        cold_req.reservation.committed_sessions = 1;
+        cold_req.reservation.full_context_tokens = 8192;
+        cold_req.reservation.full_context_bytes = 20;
+        cold_req.reservation.return_bytes = 30;
+        cold_req.quote = q_cold_pre;
+        cold_req.move_requested = true;
+        cold_req.quiescent = true;
+        const auto r_cold_ok = plan::apply_candidate(
+            cold_req, ok_backend(cold_before, want, 7, 200, 1, q_cold_pre.quote_id, std::nullopt, q_cold_pre));
+        check(r_cold_ok.status == plan::ApplyStatus::applied,
+              "Round 6 cold-backend pre_open apply_candidate with prior_candidate_id=nullopt applies");
+      }
+
+      // Empty prior_candidate_id string ("") and present snapshot with empty candidate_id both refuse.
+      {
+        auto q_empty_src = quote_for(want_id, 7, 100, std::string(""));
+        plan::ApplyRequest req;
+        req.current = cur;
+        req.desired = want;
+        req.reservation = reservation_for(want_id, 100, 7, std::string(""));
+        req.quote = q_empty_src;
+        req.move_requested = true;
+        req.quiescent = true;
+        bool moved = false;
+        auto b = ok_backend(cur, want, 7, 32ull << 30, 1, q_empty_src.quote_id, std::nullopt, q_empty_src);
+        b.move = [&moved] {
+          moved = true;
+          return 0;
+        };
+        const auto r = plan::apply_candidate(req, b);
+        check(r.status == plan::ApplyStatus::rejected && !moved && !r.reason.empty(),
+              "Round 6 empty string prior_candidate_id never issues/applies before moving (" + r.reason + ")");
+
+        plan::ChosenCandidate empty_cur = cur;
+        empty_cur.candidate_id.clear();
+        auto q_norm = quote_for(want_id, 7, 100, cur_id);
+        req.reservation = reservation_for(want_id, 100, 7, cur_id);
+        req.quote = q_norm;
+        auto b_empty_snap = ok_backend(empty_cur, want, 7, 32ull << 30, 1, q_norm.quote_id, std::nullopt, q_norm);
+        b_empty_snap.move = [&moved] {
+          moved = true;
+          return 0;
+        };
+        const auto r2 = plan::apply_candidate(req, b_empty_snap);
+        check(r2.status == plan::ApplyStatus::rejected && !moved &&
+                  r2.reason.find("empty candidate_id") != std::string::npos,
+              "Round 6 present backend snapshot with empty candidate_id refuses before moving");
+      }
+
+      // Unknown upload_bytes == std::nullopt in non-pre-open apply_candidate and settle_return MUST refuse (never fall back).
+      {
+        auto q_unquoted_up = quote_for(want_id, 7, 100, cur_id);
+        q_unquoted_up.upload_bytes = std::nullopt;
+        q_unquoted_up.quote_id = q_unquoted_up.make_quote_id();
+        plan::ApplyRequest sreq;
+        sreq.current = cur;
+        sreq.desired = want;
+        sreq.reservation = reservation_for(want_id, 200, 7, cur_id);
+        sreq.reservation.quote_id = q_unquoted_up.quote_id;
+        sreq.quote = q_unquoted_up;
+        sreq.another_request_open = false;
+        sreq.quiescent = true;
+        bool moved = false;
+        auto b_ok = ok_backend(cur, want, 7, /*device_free=*/1000, 1, q_unquoted_up.quote_id, std::nullopt, q_unquoted_up);
+        b_ok.move = [&moved] {
+          moved = true;
+          return 0;
+        };
+        sreq.move_requested = true;
+        const auto ra = plan::apply_candidate(sreq, b_ok);
+        check(ra.status == plan::ApplyStatus::rejected && !moved &&
+                  ra.reason.find("unknown upload_bytes") != std::string::npos,
+              "Round 7 apply_candidate with unquoted upload_bytes refuses even with ample device_free");
+
+        sreq.move_requested = false;
+        const auto rs = plan::settle_return(sreq, b_ok);
+        check(rs.status == plan::ApplyStatus::rejected && !moved &&
+                  rs.reason.find("unknown upload_bytes") != std::string::npos,
+              "Round 7 settle_return with unquoted upload_bytes refuses even with ample device_free");
+      }
+    }
+
+    // 2. Barrier loss during L2 revalidation and immediately before backend.move() in BOTH apply_candidate & settle_return.
+    {
+      const auto cur = candidate("L8/E4/D2048/H0/S1024/R1024", 12ull << 30);
+      const auto want = candidate("L8/E2/D2048/H0/S1024/R1024", 10ull << 30);
+
+      for (bool is_settle : {false, true}) {
+        // 2a. Barrier drops inside L2 revalidation inside apply_plan.
+        {
+          bool held = true;
+          bool moved = false;
+          int snap_calls = 0;
+          auto auth_q = quote_for(want.candidate_id, 7, 10ull << 30, cur.candidate_id);
+          plan::MemoryTable::Backend l2_be;
+          l2_be.resource_snapshot = [&held, &snap_calls]() -> std::optional<plan::MemoryTable::AvailableMemory> {
+            ++snap_calls;
+            // Issue uses calls 1-2; apply_plan revalidation calls 3-4. Drop barrier during revalidation.
+            if (snap_calls >= 3) held = false;
+            plan::MemoryTable::AvailableMemory s;
+            s.free_vram = 32ull << 30;
+            s.pinned_host_budget = 16ull << 30;
+            s.pageable_host_budget = 16ull << 30;
+            s.total_host_budget = 32ull << 30;
+            return s;
+          };
+          l2_be.main_model_memory = [auth_q](const plan::QuoteRequest&) -> std::optional<plan::MemoryTable::MainModelMemory> {
+            plan::MemoryTable::MainModelMemory m;
+            m.device_bytes = auth_q.device_bytes;
+            return m;
+          };
+          l2_be.seq_size = [](const plan::QuoteRequest& qr) -> std::optional<flyx_seq_size> {
+            flyx_seq_size s{};
+            s.device_positions = qr.layout.device_positions;
+            return s;
+          };
+          l2_be.workspace_quote = [](const plan::QuoteRequest&) -> std::optional<uint64_t> { return 0; };
+          l2_be.move_bytes = [](const plan::QuoteRequest&) {
+            return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{0ull, 0ull};
+          };
+          std::vector<plan::MemoryEntry> entries;
+          for (int l = 0; l < 8; ++l) {
+            for (int e = 0; e < 2; ++e) {
+              plan::MemoryEntry me;
+              me.layer = l;
+              me.expert = e;
+              me.kind = plan::MemoryEntry::Kind::moe_expert;
+              me.location = plan::MemoryLocation::gpu;
+              me.bytes = 1;
+              entries.push_back(me);
+            }
+          }
+          plan::MemoryTable reval_tbl(std::move(l2_be), std::move(entries));
+          plan::MemoryTableTestAccess::set_table_id(reval_tbl, 0);
+          plan::MemoryTableTestAccess::set_epoch(reval_tbl, 7);
+          plan::QuoteRequest qr;
+          qr.layout = {8192, 2048, FLYX_KV_READ_ALL, 0, 0, 1024};
+          qr.gpu_layers = 8;
+          qr.gpu_experts_per_layer = 2;
+          qr.rows_per_pass = 1024;
+          qr.kv_full_precision_rows = 1024;
+          qr.committed_sessions = 1;
+          qr.return_bytes = 1ull << 30;
+          qr.current_candidate_id = cur.candidate_id;
+          const auto issued = reval_tbl.memory_needed(qr, nullptr);
+          check(issued.has_value(), "Round 6 2a setup quote issues");
+
+          plan::ApplyRequest req;
+          req.current = cur;
+          req.desired = want;
+          req.reservation = reservation_for(want.candidate_id, 10ull << 30, 7, cur.candidate_id);
+          req.quote = issued ? std::optional<plan::MemoryNeeded::CandidateQuote>(issued->candidates[0]) : auth_q;
+          req.reservation.quote_id = req.quote->quote_id;
+          req.move_requested = !is_settle;
+          req.another_request_open = false;
+          req.quiescent = true;
+          auto b = ok_backend(cur, want, 7, 32ull << 30, 1, req.quote->quote_id);
+          b.memory_table = &reval_tbl;
+          b.barrier_held = [&held] { return held; };
+          b.move = [&moved] {
+            moved = true;
+            return 0;
+          };
+          const auto res = is_settle ? plan::settle_return(req, b) : plan::apply_candidate(req, b);
+          check(res.status == plan::ApplyStatus::rejected && !moved &&
+                    res.reason.find("barrier lost during quote re-verification") != std::string::npos,
+                is_settle ? "Round 6 settle_return rejects when barrier drops during apply_plan revalidation"
+                          : "Round 6 apply_candidate rejects when barrier drops during apply_plan revalidation");
+        }
+
+        // 2b. Barrier drops after post-resolve check, right before backend.move().
+        {
+          plan::ApplyRequest req;
+          req.current = cur;
+          req.desired = want;
+          req.reservation = reservation_for(want.candidate_id, 10ull << 30, 7, cur.candidate_id);
+          req.quote = quote_for(want.candidate_id, 7, 10ull << 30, cur.candidate_id);
+          req.move_requested = !is_settle;
+          req.another_request_open = false;
+          req.quiescent = true;
+          int barrier_calls = 0;
+          bool moved = false;
+          auto b = ok_backend(cur, want, 7, 32ull << 30, 1, req.quote->quote_id);
+          // barrier_held call 1: initial quiescent check
+          // barrier_held call 2: after pre-move snapshot
+          // barrier_held call 3: after 2nd read_issued_quote
+          // barrier_held call 4: immediately before backend.move() -> returns false!
+          b.barrier_held = [&barrier_calls] {
+            ++barrier_calls;
+            return barrier_calls < 4;
+          };
+          b.move = [&moved] {
+            moved = true;
+            return 0;
+          };
+          const auto res = is_settle ? plan::settle_return(req, b) : plan::apply_candidate(req, b);
+          check(res.status == plan::ApplyStatus::rejected && !moved &&
+                    res.reason.find("barrier lost before") != std::string::npos,
+                is_settle ? "Round 6 settle_return rejects when barrier drops immediately before move"
+                          : "Round 6 apply_candidate rejects when barrier drops immediately before move");
+        }
+      }
+    }
+  }
+
+  {  // Round 7: Unknown upload_bytes and unknown return_bytes refuse; explicit 0 upload and cold pre_open apply.
+    const std::string cur_id = "L1/E0/D2048/H0/S0/R1024";
+    const std::string want_id = "L1/E1/D2048/H0/S0/R1024";
+    const auto cur = candidate(cur_id, 50);
+    const auto want = candidate(want_id, 40);
+
+    // 1. End-to-end MemoryTable -> apply_candidate and settle_return with move_bytes={0, nullopt} vs {0, 0}.
+    for (bool return_null_quote : {false, true}) {
+      plan::MemoryTable::Backend be;
+      be.resource_snapshot = []() -> std::optional<plan::MemoryTable::AvailableMemory> {
+        plan::MemoryTable::AvailableMemory s;
+        s.free_vram = 32ull << 30;
+        s.pinned_host_budget = 16ull << 30;
+        s.pageable_host_budget = 16ull << 30;
+        s.total_host_budget = 32ull << 30;
+        return s;
+      };
+      be.main_model_memory = [](const plan::QuoteRequest&)
+          -> std::optional<plan::MemoryTable::MainModelMemory> {
+        plan::MemoryTable::MainModelMemory tc;
+        tc.device_bytes = 40;
+        return tc;
+      };
+      be.seq_size = [](const plan::QuoteRequest&) -> std::optional<flyx_seq_size> {
+        flyx_seq_size s{};
+        s.device = 10;
+        s.device_positions = 2048;
+        return s;
+      };
+      be.workspace_quote = [](const plan::QuoteRequest&) -> std::optional<uint64_t> { return 0; };
+      be.move_bytes = [return_null_quote](const plan::QuoteRequest&)
+          -> std::optional<std::pair<std::optional<uint64_t>, std::optional<uint64_t>>> {
+        if (return_null_quote) return std::nullopt;
+        return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{0ull, std::nullopt};
+      };
+      plan::MemoryEntry e;
+      e.layer = 0;
+      e.expert = 0;
+      e.kind = plan::MemoryEntry::Kind::moe_expert;
+      plan::MemoryTable table(std::move(be), {e});
+
+      plan::QuoteRequest r;
+      r.layout = flyx_seq_layout{8192, 0, FLYX_KV_READ_ALL, 0, 0, 0};
+      r.gpu_layers = 1;
+      r.gpu_experts_per_layer = 1;
+      r.rows_per_pass = 1024;
+      r.kv_full_precision_rows = 0;
+      r.committed_sessions = 1;
+      r.current_candidate_id = cur_id;
+      r.return_bytes = 20;
+      const auto q = table.memory_needed(r, nullptr)->candidates[0];
+      check(!q.upload_bytes.has_value(), "Round 7 L2 preserves upload_bytes == nullopt");
+
+      for (bool is_move : {true, false}) {
+        auto moved = std::make_shared<bool>(false);
+        plan::ApplyBackend b;
+        b.verify_old = [] { return true; };
+        b.verify_new = [] { return true; };
+        b.barrier_held = [] { return true; };
+        b.memory_table = &table;
+        b.move = [moved] {
+          *moved = true;
+          return 0;
+        };
+        b.snapshot = [cur, want, moved, e = q.quote_version, qid = q.quote_id]() -> std::optional<plan::ApplyBackend::Snapshot> {
+          plan::ApplyBackend::Snapshot s;
+          s.quote_version = *moved ? e + 1 : e;
+          s.candidate = *moved ? want : cur;
+          s.quote_id = qid;
+          s.device_free = 200;
+          s.host_pinned_free = 16ull << 30;
+          s.host_pageable_free = 16ull << 30;
+          return s;
+        };
+        plan::ApplyRequest req;
+        req.current = cur;
+        req.desired = want;
+        req.reservation = reservation_for(want_id, 50, q.quote_version, cur_id);
+        req.reservation.quote_id = q.quote_id;
+        req.reservation.return_bytes = 20;
+        req.quote = q;
+        req.move_requested = is_move;
+        req.another_request_open = false;
+        req.quiescent = true;
+        const auto res = is_move ? plan::apply_candidate(req, b) : plan::settle_return(req, b);
+        check(res.status == plan::ApplyStatus::rejected && !*moved &&
+                  res.reason.find("unknown upload_bytes") != std::string::npos,
+              is_move ? "Round 7 L2->L4 apply_candidate refuses unknown upload_bytes"
+                      : "Round 7 L2->L4 settle_return refuses unknown upload_bytes");
+      }
+    }
+
+    // 2. Explicit upload_bytes == 0 applies cleanly in BOTH apply_candidate and settle_return.
+    {
+      plan::MemoryTable::Backend be;
+      be.resource_snapshot = []() -> std::optional<plan::MemoryTable::AvailableMemory> {
+        plan::MemoryTable::AvailableMemory s;
+        s.free_vram = 32ull << 30;
+        s.pinned_host_budget = 16ull << 30;
+        s.pageable_host_budget = 16ull << 30;
+        s.total_host_budget = 32ull << 30;
+        return s;
+      };
+      be.main_model_memory = [](const plan::QuoteRequest&)
+          -> std::optional<plan::MemoryTable::MainModelMemory> {
+        plan::MemoryTable::MainModelMemory tc;
+        tc.device_bytes = 40;
+        return tc;
+      };
+      be.seq_size = [](const plan::QuoteRequest&) -> std::optional<flyx_seq_size> {
+        flyx_seq_size s{};
+        s.device = 10;
+        s.device_positions = 2048;
+        return s;
+      };
+      be.workspace_quote = [](const plan::QuoteRequest&) -> std::optional<uint64_t> { return 0; };
+      be.move_bytes = [](const plan::QuoteRequest&) {
+        return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{0ull, 0ull};
+      };
+      plan::MemoryEntry e;
+      e.layer = 0;
+      e.expert = 0;
+      e.kind = plan::MemoryEntry::Kind::moe_expert;
+      plan::MemoryTable table(std::move(be), {e});
+
+      plan::QuoteRequest r;
+      r.layout = flyx_seq_layout{8192, 0, FLYX_KV_READ_ALL, 0, 0, 0};
+      r.gpu_layers = 1;
+      r.gpu_experts_per_layer = 1;
+      r.rows_per_pass = 1024;
+      r.kv_full_precision_rows = 0;
+      r.committed_sessions = 1;
+      r.current_candidate_id = cur_id;
+      r.return_bytes = 20;
+      const auto q = table.memory_needed(r, nullptr)->candidates[0];
+      check(q.upload_bytes.has_value() && *q.upload_bytes == 0, "Round 7 L2 quotes explicit 0 upload_bytes");
+
+      for (bool is_move : {true, false}) {
+        auto moved = std::make_shared<bool>(false);
+        plan::ApplyBackend b;
+        b.verify_old = [] { return true; };
+        b.verify_new = [] { return true; };
+        b.barrier_held = [] { return true; };
+        b.memory_table = &table;
+        b.move = [moved] {
+          *moved = true;
+          return 0;
+        };
+        b.snapshot = [cur, want, moved, e = q.quote_version, qid = q.quote_id]() -> std::optional<plan::ApplyBackend::Snapshot> {
+          plan::ApplyBackend::Snapshot s;
+          s.quote_version = *moved ? e + 1 : e;
+          s.candidate = *moved ? want : cur;
+          s.quote_id = qid;
+          s.device_free = 200;
+          s.host_pinned_free = 16ull << 30;
+          s.host_pageable_free = 16ull << 30;
+          return s;
+        };
+        plan::ApplyRequest req;
+        req.current = cur;
+        req.desired = want;
+        req.reservation = reservation_for(want_id, 50, q.quote_version, cur_id);
+        req.reservation.quote_id = q.quote_id;
+        req.reservation.return_bytes = 20;
+        req.quote = q;
+        req.move_requested = is_move;
+        req.another_request_open = false;
+        req.quiescent = true;
+        const auto res = is_move ? plan::apply_candidate(req, b) : plan::settle_return(req, b);
+        check(res.status == plan::ApplyStatus::applied && *moved,
+              is_move ? "Round 7 L2->L4 apply_candidate applies with explicit upload_bytes == 0"
+                      : "Round 7 L2->L4 settle_return applies with explicit upload_bytes == 0");
+      }
+    }
+
+    // 3. Cold pre_open with upload_bytes == std::nullopt still applies via full-load admission bill.
+    {
+      plan::ChosenCandidate cold_before{};
+      cold_before.present = false;
+      auto q_cold_pre = quote_for(want_id, 7, 100, std::nullopt);
+      q_cold_pre.upload_bytes = std::nullopt;
+      q_cold_pre.pre_open = true;
+      q_cold_pre.max_ctx = 8192;
+      q_cold_pre.committed_sessions = 1;
+      q_cold_pre.session.device_bytes = 20;
+      q_cold_pre.return_bytes = 30;
+      q_cold_pre.quote_id = q_cold_pre.make_quote_id();
+      plan::ApplyRequest cold_req;
+      cold_req.current = cold_before;
+      cold_req.desired = want;
+      cold_req.reservation = reservation_for(want_id, 120, 7, std::nullopt);
+      cold_req.reservation.quote_id = q_cold_pre.quote_id;
+      cold_req.reservation.pre_open = true;
+      cold_req.reservation.committed_sessions = 1;
+      cold_req.reservation.full_context_tokens = 8192;
+      cold_req.reservation.full_context_bytes = 20;
+      cold_req.reservation.return_bytes = 30;
+      cold_req.quote = q_cold_pre;
+      cold_req.move_requested = true;
+      cold_req.quiescent = true;
+      const auto r = plan::apply_candidate(
+          cold_req, ok_backend(cold_before, want, 7, 200, 1, q_cold_pre.quote_id, std::nullopt, q_cold_pre));
+      check(r.status == plan::ApplyStatus::applied,
+            "Round 7 cold pre_open with upload_bytes=nullopt applies via admission bill");
+    }
+
+    // 4. settle_return with missing q.return_bytes (std::nullopt) refuses before moving.
+    {
+      auto q_no_ret = quote_for(want_id, 7, 100, cur_id);
+      q_no_ret.return_bytes = std::nullopt;
+      q_no_ret.quote_id = q_no_ret.make_quote_id();
+      plan::ApplyRequest sreq;
+      sreq.current = cur;
+      sreq.desired = want;
+      sreq.reservation = reservation_for(want_id, 100, 7, cur_id);
+      sreq.reservation.quote_id = q_no_ret.quote_id;
+      sreq.reservation.return_bytes = 20;
+      sreq.quote = q_no_ret;
+      sreq.move_requested = false;
+      sreq.another_request_open = false;
+      sreq.quiescent = true;
+      bool moved = false;
+      auto b = ok_backend(cur, want, 7, 1000, 1, q_no_ret.quote_id, std::nullopt, q_no_ret);
+      b.move = [&moved] {
+        moved = true;
+        return 0;
+      };
+      const auto rs = plan::settle_return(sreq, b);
+      check(rs.status == plan::ApplyStatus::rejected && !moved &&
+                rs.reason.find("unknown return_bytes") != std::string::npos,
+            "Round 7 settle_return refuses unknown return_bytes before moving");
+    }
+  }
+
+  {  // Integrated MemoryTable -> rank_candidates -> apply_candidate.
+    auto make_table = []() {
+      plan::MemoryTable::Backend be;
+      be.resource_snapshot = []() -> std::optional<plan::MemoryTable::AvailableMemory> {
+        plan::MemoryTable::AvailableMemory s;
+        s.free_vram = 32ull << 30;
+        s.pinned_host_budget = 16ull << 30;
+        s.pageable_host_budget = 16ull << 30;
+        s.total_host_budget = 32ull << 30;
+        return s;
+      };
+      be.main_model_memory = [](const plan::QuoteRequest&)
+          -> std::optional<plan::MemoryTable::MainModelMemory> {
+        plan::MemoryTable::MainModelMemory tc;
+        tc.device_bytes = 100;
+        return tc;
+      };
+      be.seq_size = [](const plan::QuoteRequest&) -> std::optional<flyx_seq_size> {
+        flyx_seq_size s{};
+        s.device = 10;
+        s.device_positions = 2048;
+        s.strata_from = 0;
+        return s;
+      };
+      be.workspace_quote = [](const plan::QuoteRequest&) -> std::optional<uint64_t> { return 0; };
+      be.move_bytes = [](const plan::QuoteRequest& req) {
+        // Explicit {0,0} on a verified same-placement stay; unquoted otherwise.
+        if (req.current_candidate_id.has_value()) {
+          return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{0ull, 0ull};
+        }
+        return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{std::nullopt, std::nullopt};
+      };
+      plan::MemoryEntry e;
+      e.layer = 0;
+      e.expert = 0;
+      e.kind = plan::MemoryEntry::Kind::moe_expert;
+      plan::MemoryTable t(std::move(be), {e});
+      return t;
+    };
+
+    // 1. Quote -> issue a real L2 IssuedQuote (carrying quote_version +
+    // quote_id) -> apply via the table succeeds; a bill change after issue
+    // (table epoch bump) refuses before moving.
+    plan::MemoryTable table = make_table();
+    plan::QuoteRequest req;
+    req.layout = flyx_seq_layout{8192, 0, FLYX_KV_READ_ALL, 0, 0, 0};
+    req.gpu_layers = 1;
+    req.gpu_experts_per_layer = 1;
+    req.rows_per_pass = 1024;
+    req.kv_full_precision_rows = 0;
+    req.committed_sessions = 1;
+    req.return_bytes = 64;
+    const auto first = table.memory_needed(req, nullptr);
+    check(first.has_value(), "integrated L2 quotes the live placement");
+    const std::string live_id = first->candidates[0].candidate_id;
+    req.current_candidate_id = live_id;
+    const auto need = table.memory_needed(req, nullptr);
+    check(need.has_value() && need->candidates[0].upload_bytes.has_value() &&
+              *need->candidates[0].upload_bytes == 0,
+          "integrated L2 quotes explicit zero move on the verified stay");
+    const plan::MemoryNeeded::CandidateQuote& auth = need->candidates[0];
+    auto igeo = flyx::test::l3_stay_geo(auth, 0, 0, 0, 0, 0.0);
+    std::string issue_reason;
+    auto iquote = table.issue_rank_quote(auth, igeo, flyx::test::l3_test_work_source(), &issue_reason);
+    check(iquote.has_value(), "integrated L2 issues a real quote (" + issue_reason + ")");
+    if (iquote) {
+      check(iquote->epoch == need->quote_version && iquote->quote_id == auth.quote_id &&
+                iquote->issued_quote.valid() && iquote->issued_quote.epoch() == need->quote_version &&
+                iquote->issued_quote.quote_id() == auth.quote_id,
+            "integrated issue carries (quote_version, quote_id, IssuedQuote)");
+    }
+    plan::ChosenCandidate cur;
+    cur.present = true;
+    cur.candidate_id = live_id;
+    cur.placement = flyx::test::l3_stay_placement_for(auth);
+    cur.device_bytes = auth.device_bytes;
+    bool moved = false;
+    plan::ApplyBackend b;
+    b.verify_old = [] { return true; };
+    b.verify_new = [] { return true; };
+    b.barrier_held = [] { return true; };
+    b.memory_table = &table;
+    b.move = [&moved] {
+      moved = true;
+      return 0;
+    };
+    const uint64_t eq = need->quote_version;
+    const std::string qid = auth.quote_id;
+    b.snapshot = [live_id, &moved, eq, qid]() -> std::optional<plan::ApplyBackend::Snapshot> {
+      plan::ApplyBackend::Snapshot s;
+      s.quote_version = moved ? eq + 1 : eq;
+      plan::ChosenCandidate c;
+      c.present = true;
+      c.candidate_id = live_id;
+      s.candidate = c;
+      s.quote_id = qid;
+      s.device_free = 32ull << 30;
+      s.host_pinned_free = 16ull << 30;
+      s.host_pageable_free = 16ull << 30;
+      return s;
+    };
+    plan::ApplyRequest areq;
+    areq.current = cur;
+    areq.desired = cur;
+    areq.reservation.candidate_id = live_id;
+    areq.reservation.quote_id = qid;
+    areq.reservation.quote_version = eq;
+    areq.reservation.device_bytes = 110;
+    areq.reservation.return_bytes = 64;
+    areq.reservation.valid = true;
+    areq.quote = auth;
+    areq.current_epoch = eq;
+    areq.move_requested = false;
+    areq.another_request_open = false;
+    areq.quiescent = true;
+    const auto applied = plan::apply_candidate(areq, b);
+    check(applied.status == plan::ApplyStatus::applied,
+          "integrated apply_candidate succeeds via L2 make_quote_reader (" + applied.reason + ")");
+    // Mutate the bill after issue: bump the table epoch and verify apply
+    // refuses before moving.
+    plan::MemoryTableTestAccess::advance_quote_version(table);
+    moved = false;
+    const auto stale = plan::apply_candidate(areq, b);
+    check(stale.status == plan::ApplyStatus::rejected && !moved,
+          "integrated apply_candidate refuses after L2 bill change before moving");
+
+    // 2. An estimate-counted term labels the issued quote estimate: it ranks
+    // (never authorized) instead of refusing to name the term.
+    plan::MemoryTable qtable = make_table();
+    plan::QuoteRequest qreq = req;
+    qreq.current_candidate_id = std::nullopt;
+    // (Re-quote without a current placement: move stays unquoted, which the
+    // decode-free geometry below never prices.)
+    const auto qneed = qtable.memory_needed(qreq, nullptr);
+    check(qneed.has_value(), "integrated estimate-term quote issues");
+    if (qneed) {
+      // Estimate-counted QSA decode term with nonzero bytes (backend-quoted
+      // session QSA, no covering measurement anywhere).
+      auto mutated = *qneed;
+      auto& qc = mutated.candidates[0];
+      qc.qsa_decode_pcie_traffic = plan::MemoryNeeded::CandidateQuote::PcieTraffic{
+          4096, plan::MemoryNeeded::CandidateQuote::Phase::decode,
+          plan::MemoryNeeded::CandidateQuote::BytesPer::row,
+          plan::MemoryNeeded::CandidateQuote::BytesCountedBy::estimate, ""};
+      check(qc.make_quote_id() == qc.quote_id, "mutated bill keeps its canonical quote_id");
+      // The mutated bill is no longer the table's authoritative bill, so
+      // issuance refuses naming the mismatch (never forges).
+      std::string mut_reason;
+      auto mut_geo = flyx::test::l3_stay_geo(qc, 0, 0, 4, 1, 1.0);
+      auto mut_quote = qtable.issue_rank_quote(qc, mut_geo, flyx::test::l3_test_work_source(), &mut_reason);
+      check(!mut_quote && mut_reason.find("differs from the L2-issued bill") != std::string::npos,
+            "forged bill refuses issuance naming the mismatch");
+      // The authoritative bill issues estimate-labeled; measurement-only
+      // ranking without samples refuses with the unmeasured scope.
+      auto& auth_qc = qneed->candidates[0];
+      auto auth_geo = flyx::test::l3_stay_geo(auth_qc, 0, 0, 4, 1, 1.0);
+      std::string auth_reason;
+      auto auth_quote =
+          qtable.issue_rank_quote(auth_qc, auth_geo, flyx::test::l3_test_work_source(), &auth_reason);
+      check(auth_quote.has_value(), "authoritative bill issues (" + auth_reason + ")");
+      if (auth_quote) {
+        plan::RankInputs rank_in;
+        rank_in.speed = flyx::test::l3_empty_speed();
+        rank_in.candidates = {*auth_quote};
+        rank_in.request_work.reused_prefix = 0;
+        rank_in.request_work.remaining_decode_tokens = 4;
+        rank_in.request_work.decode_rows = 1;
+        rank_in.request_work.tokens_per_round = 1.0;
+        rank_in.cpu_threads = 1;
+        std::vector<plan::RejectedCandidate> refused;
+        check(plan::rank_candidates(rank_in, &refused, nullptr).empty() && refused.size() == 1,
+              "unmeasured scopes refuse the issued quote cleanly");
+      }
+    }
+  }
+
+  {  // P1 #1c: stale headroom between before and confirm refuses before move (zero moves).
+    // Headroom drops between before and confirm.
+    for (const bool is_settle : {false, true}) {
+      const auto cur = candidate("L8/E4/D2048/H0/S1024/R1024", 12ull << 30);
+      const auto want = candidate("L8/E2/D2048/H0/S1024/R1024", 10ull << 30);
+      const auto q = quote_for(want.candidate_id, 7, 10ull << 30, cur.candidate_id);
+      plan::ApplyRequest req;
+      req.current = cur;
+      req.desired = is_settle ? cur : want;
+      if (is_settle) {
+        // settle_return restores want from cur? Use split->restored pattern.
+        req.current = candidate("L8/E2/D2048/H0/S1024/R1024", 10ull << 30);
+        req.desired = candidate("L8/E4/D2048/H0/S1024/R1024", 12ull << 30);
+      }
+      // Build quotes matching the settle/apply direction.
+      plan::MemoryNeeded::CandidateQuote qq;
+      plan::MemoryReservation rr;
+      if (!is_settle) {
+        req.reservation = reservation_for(want.candidate_id, 10ull << 30, 7, cur.candidate_id);
+        req.quote = quote_for(want.candidate_id, 7, 10ull << 30, cur.candidate_id);
+      } else {
+        const auto split = candidate("L8/E2/D2048/H0/S1024/R1024", 10ull << 30);
+        const auto restored = candidate("L8/E4/D2048/H0/S1024/R1024", 12ull << 30);
+        req.current = split;
+        req.desired = restored;
+        req.reservation = reservation_for(restored.candidate_id, 12ull << 30, 7, split.candidate_id);
+        req.quote = quote_for(restored.candidate_id, 7, 12ull << 30, split.candidate_id);
+        req.another_request_open = false;
+      }
+      req.move_requested = !is_settle ? true : false;
+      req.quiescent = true;
+      int snap_calls = 0;
+      plan::ApplyBackend b = ok_backend(req.current, req.desired, 7, 32ull << 30, 1, std::nullopt, std::nullopt, req.quote);
+      // Override snapshot: before (call 1) has full headroom, confirm (call 2) drops device_free.
+      auto base_snap = b.snapshot;
+      b.snapshot = [base_snap, &snap_calls]() -> std::optional<plan::ApplyBackend::Snapshot> {
+        ++snap_calls;
+        auto s = base_snap();
+        if (snap_calls == 2 && s.has_value()) {
+          s->device_free = 1;  // headroom collapse between before and confirm
+        }
+        return s;
+      };
+      bool moved = false;
+      b.move = [&moved] {
+        moved = true;
+        return 0;
+      };
+      const plan::ApplyResult r = is_settle ? plan::settle_return(req, b) : plan::apply_candidate(req, b);
+      check(r.status == plan::ApplyStatus::rejected, is_settle ? "settle confirm headroom drop refuses" : "apply confirm headroom drop refuses");
+      check(!moved, is_settle ? "settle confirm drop moves nothing" : "apply confirm drop moves nothing");
+    }
+    // Epoch advances between before and confirm.
+    {
+      const auto cur = candidate("L8/E4/D2048/H0/S1024/R1024", 12ull << 30);
+      const auto want = candidate("L8/E2/D2048/H0/S1024/R1024", 10ull << 30);
+      plan::ApplyRequest req;
+      req.current = cur;
+      req.desired = want;
+      req.reservation = reservation_for(want.candidate_id, 10ull << 30, 7, cur.candidate_id);
+      req.quote = quote_for(want.candidate_id, 7, 10ull << 30, cur.candidate_id);
+      req.move_requested = true;
+      req.quiescent = true;
+      int snap_calls = 0;
+      plan::ApplyBackend b = ok_backend(cur, want, 7, 32ull << 30, 1, std::nullopt, std::nullopt, req.quote);
+      auto base_snap = b.snapshot;
+      b.snapshot = [base_snap, &snap_calls]() -> std::optional<plan::ApplyBackend::Snapshot> {
+        ++snap_calls;
+        auto s = base_snap();
+        if (snap_calls == 2 && s.has_value()) s->quote_version = 999;  // epoch advance between before and confirm
+        return s;
+      };
+      bool moved = false;
+      b.move = [&moved] {
+        moved = true;
+        return 0;
+      };
+      const plan::ApplyResult r = plan::apply_candidate(req, b);
+      check(r.status == plan::ApplyStatus::rejected, "apply confirm epoch advance refuses");
+      check(!moved, "apply confirm epoch advance moves nothing");
+    }
+  }
+
+  {  // P1 #1b reviewer exact: free_vram 200->0 + version bump inside re-quote, bill unchanged.
+    // Stable control provably reaches move() and applies; ONLY the injected headroom drop refuses.
+    for (const bool is_settle : {false, true}) {
+      for (const bool inject_drop : {false, true}) {
+        auto free_vram = std::make_shared<uint64_t>(200);
+        auto res_ver = std::make_shared<uint64_t>(0);
+        auto main_calls = std::make_shared<int>(0);
+        plan::MemoryTable::Backend be;
+        be.resource_snapshot = [free_vram, res_ver]() -> std::optional<plan::MemoryTable::AvailableMemory> {
+          plan::MemoryTable::AvailableMemory s;
+          s.free_vram = *free_vram;
+          s.pinned_host_budget = 16ull << 30;
+          s.pageable_host_budget = 16ull << 30;
+          s.resource_version = *res_ver;
+          return s;
+        };
+        be.main_model_memory = [main_calls, free_vram, res_ver, inject_drop](const plan::QuoteRequest&)
+            -> std::optional<plan::MemoryTable::MainModelMemory> {
+          ++*main_calls;
+          if (inject_drop && *main_calls > 1) {
+            *free_vram = 0;
+            *res_ver = 1;
+          }
+          plan::MemoryTable::MainModelMemory m;
+          m.device_bytes = 1ull << 20;
+          return m;
+        };
+        be.seq_size = [](const plan::QuoteRequest&) -> std::optional<flyx_seq_size> {
+          flyx_seq_size s{};
+          s.device = 1ull << 20;
+          s.host = 0;
+          s.pinned = 0;
+          s.device_positions = 2048;
+          s.copies = 0;
+          s.strata_from = 0;
+          return s;
+        };
+        be.workspace_quote = [](const plan::QuoteRequest&) -> std::optional<uint64_t> { return 32; };
+        be.move_bytes = [](const plan::QuoteRequest&) -> std::optional<
+            std::pair<std::optional<uint64_t>, std::optional<uint64_t>>> {
+          return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{uint64_t{0}, uint64_t{0}};
+        };
+        plan::MemoryEntry w;
+        w.layer = 0;
+        w.expert = -1;
+        w.kind = plan::MemoryEntry::Kind::whole_layer;
+        plan::MemorySizeCalculator shape;
+        plan::MemoryTable tbl(std::move(be), {w}, shape);
+        const std::string prior_id = "L1/E0/D2048/H0/S0/R512";
+        plan::QuoteRequest qr;
+        qr.layout = {8192, 2048, FLYX_KV_AUTO, 2, 0, 0};
+        qr.gpu_layers = 1;
+        qr.gpu_experts_per_layer = 0;
+        qr.rows_per_pass = 1024;
+        qr.kv_full_precision_rows = 0;
+        qr.committed_sessions = 1;
+        qr.current_candidate_id = prior_id;
+        qr.return_bytes = 64;
+        auto quoted = tbl.memory_needed(qr, nullptr);
+        check(quoted.has_value(), is_settle ? "settle P1#1b baseline quotes" : "apply P1#1b baseline quotes");
+        if (!quoted) continue;
+        const auto& qc = quoted->candidates[0];
+        // Reset mutation counter so revalidation (inside apply/settle) runs from a clean baseline.
+        *main_calls = 1;
+        *free_vram = 200;
+        *res_ver = 0;
+        auto moved = std::make_shared<bool>(false);
+        plan::ApplyBackend b;
+        b.snapshot = [moved, prior_id, qc]() -> std::optional<plan::ApplyBackend::Snapshot> {
+          plan::ApplyBackend::Snapshot s;
+          s.quote_version = *moved ? qc.quote_version + 1 : qc.quote_version;
+          s.quote_id = qc.quote_id;
+          s.candidate.present = true;
+          s.candidate.candidate_id = *moved ? qc.candidate_id : prior_id;
+          s.device_free = 200;
+          s.host_pinned_free = 16ull << 30;
+          s.host_pageable_free = 16ull << 30;
+          s.committed_sessions = 1;
+          return s;
+        };
+        b.barrier_held = [] { return true; };
+        b.verify_old = [] { return true; };
+        b.verify_new = [] { return true; };
+        b.memory_table = &tbl;
+        b.move = [moved] {
+          *moved = true;
+          return 0;
+        };
+        plan::ApplyRequest req;
+        req.reservation.candidate_id = qc.candidate_id;
+        req.reservation.quote_id = qc.quote_id;
+        req.reservation.quote_version = qc.quote_version;
+        req.reservation.device_bytes = 32ull << 30;
+        req.reservation.pinned_ram_bytes = 0;
+        req.reservation.pageable_ram_bytes = 0;
+        req.reservation.return_bytes = qc.return_bytes.value_or(0);
+        req.reservation.committed_sessions = 1;
+        req.reservation.valid = true;
+        req.desired.candidate_id = qc.candidate_id;
+        req.desired.present = true;
+        req.current.present = true;
+        req.current.candidate_id = prior_id;
+        req.quiescent = true;
+        req.another_request_open = false;
+        req.move_requested = !is_settle;
+        const plan::ApplyResult r = is_settle ? plan::settle_return(req, b) : plan::apply_candidate(req, b);
+        if (!inject_drop) {
+          check(r.status == plan::ApplyStatus::applied && *moved,
+                is_settle ? "settle P1#1b stable control reaches move and applies"
+                          : "apply P1#1b stable control reaches move and applies");
+        } else {
+          check(r.status == plan::ApplyStatus::rejected && !*moved &&
+                    r.reason.find("mid-revalidation") != std::string::npos,
+                is_settle ? "settle P1#1b mid-quote drop refuses at revalidation"
+                          : "apply P1#1b mid-quote drop refuses at revalidation");
+        }
+      }
+    }
+  }
+
+  {  // Round 3 Item 1: 900 resident, 200 free, 0 upload stay accepted by apply_candidate; cold open 900 > 200 rejected.
+    plan::MemoryTable::Backend be;
+    be.resource_snapshot = []() -> std::optional<plan::MemoryTable::AvailableMemory> {
+      plan::MemoryTable::AvailableMemory s;
+      s.free_vram = 200;
+      s.pinned_host_budget = 16ull << 30;
+      s.pageable_host_budget = 16ull << 30;
+      return s;
+    };
+    be.main_model_memory = [](const plan::QuoteRequest&) -> std::optional<plan::MemoryTable::MainModelMemory> {
+      plan::MemoryTable::MainModelMemory m;
+      m.device_bytes = 600;
+      return m;
+    };
+    be.seq_size = [](const plan::QuoteRequest&) -> std::optional<flyx_seq_size> {
+      flyx_seq_size s{};
+      s.device = 200;
+      s.device_positions = 2048;
+      return s;
+    };
+    be.workspace_quote = [](const plan::QuoteRequest&) -> std::optional<uint64_t> { return 100; };
+    be.move_bytes = [](const plan::QuoteRequest&) {
+      return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{0ull, 0ull};
+    };
+    plan::MemoryEntry w;
+    w.layer = 0;
+    w.expert = -1;
+    w.kind = plan::MemoryEntry::Kind::whole_layer;
+    plan::MemoryTable tbl(std::move(be), {w});
+    const std::string stay_id = "L1/E0/D2048/H0/S0/R1024";
+    plan::QuoteRequest stay_qr;
+    stay_qr.layout = {8192, 2048, FLYX_KV_AUTO, 2, 0, 0};
+    stay_qr.gpu_layers = 1;
+    stay_qr.rows_per_pass = 1024;
+    stay_qr.committed_sessions = 1;
+    stay_qr.current_candidate_id = stay_id;
+    auto stay_q = tbl.memory_needed(stay_qr, nullptr);
+    check(stay_q.has_value(), "Round 3 Item 1 apply stay quote issues");
+    if (stay_q) {
+      const auto& qc = stay_q->candidates[0];
+      bool moved = false;
+      plan::ApplyBackend b;
+      b.snapshot = [&]() -> std::optional<plan::ApplyBackend::Snapshot> {
+        plan::ApplyBackend::Snapshot s;
+        s.quote_version = qc.quote_version;
+        s.quote_id = qc.quote_id;
+        s.candidate.present = true;
+        s.candidate.candidate_id = stay_id;
+        s.device_free = 200;
+        s.host_pinned_free = 16ull << 30;
+        s.host_pageable_free = 16ull << 30;
+        return s;
+      };
+      b.barrier_held = [] { return true; };
+      b.verify_old = [] { return true; };
+      b.verify_new = [] { return true; };
+      b.memory_table = &tbl;
+      b.move = [&moved] {
+        moved = true;
+        return 0;
+      };
+      plan::ApplyRequest req;
+      req.current.present = true;
+      req.current.candidate_id = stay_id;
+      req.desired = req.current;
+      req.reservation.candidate_id = qc.candidate_id;
+      req.reservation.quote_id = qc.quote_id;
+      req.reservation.quote_version = qc.quote_version;
+      req.reservation.device_bytes = 900;
+      req.reservation.committed_sessions = 1;
+      req.reservation.valid = true;
+      req.move_requested = false;
+      req.quiescent = true;
+      const auto r = plan::apply_candidate(req, b);
+      check(r.status == plan::ApplyStatus::applied && !moved,
+            "Round 3 Item 1 stay (900 resident, 200 free, 0 upload) accepted by apply_candidate");
+    }
+
+    plan::QuoteRequest cold_qr = stay_qr;
+    cold_qr.current_candidate_id = std::nullopt;
+    cold_qr.pre_open = true;
+    cold_qr.return_bytes = 1;
+    auto cold_q = tbl.memory_needed(cold_qr, nullptr);
+    check(cold_q.has_value(), "Round 3 Item 1 apply cold open quote issues");
+    if (cold_q) {
+      const auto& qc = cold_q->candidates[0];
+      bool moved = false;
+      plan::ApplyBackend b;
+      b.snapshot = [&]() -> std::optional<plan::ApplyBackend::Snapshot> {
+        plan::ApplyBackend::Snapshot s;
+        s.quote_version = qc.quote_version;
+        s.candidate.present = false;
+        s.device_free = 200;
+        s.host_pinned_free = 16ull << 30;
+        s.host_pageable_free = 16ull << 30;
+        s.committed_sessions = 1;
+        return s;
+      };
+      b.barrier_held = [] { return true; };
+      b.verify_old = [] { return true; };
+      b.verify_new = [] { return true; };
+      b.memory_table = &tbl;
+      b.move = [&moved] {
+        moved = true;
+        return 0;
+      };
+      plan::ApplyRequest req;
+      req.desired.present = true;
+      req.desired.candidate_id = qc.candidate_id;
+      req.reservation.candidate_id = qc.candidate_id;
+      req.reservation.quote_id = qc.quote_id;
+      req.reservation.quote_version = qc.quote_version;
+      req.reservation.device_bytes = 900;
+      req.reservation.return_bytes = 1;
+      req.reservation.committed_sessions = 1;
+      req.reservation.full_context_tokens = 8192;
+      req.reservation.full_context_bytes = 200;
+      req.reservation.pre_open = true;
+      req.reservation.valid = true;
+      req.move_requested = true;
+      req.quiescent = true;
+      const auto r = plan::apply_candidate(req, b);
+      check(r.status == plan::ApplyStatus::rejected && !moved &&
+                r.reason.find("insufficient live VRAM") != std::string::npos,
+            "Round 3 Item 1 cold open (900 > 200) still rejected by apply_candidate");
+    }
+  }
+
+  {  // P1 #3: deferred return consistency between apply_candidate and settle_return.
+    const auto split = candidate("L8/E2/D2048/H0/S1024/R1024", 10ull << 30);
+    auto base_req = [&]() {
+      plan::ApplyRequest req;
+      req.current = split;
+      req.desired = split;
+      req.reservation = reservation_for(split.candidate_id, 10ull << 30, 7, split.candidate_id);
+      req.quote = quote_for(split.candidate_id, 7, 10ull << 30, split.candidate_id);
+      req.move_requested = false;
+      req.another_request_open = true;
+      return req;
+    };
+    // Missing active placement (present=false) -> REJECTED, never return_later.
+    {
+      plan::ApplyRequest req = base_req();
+      plan::ApplyBackend b = ok_backend(split, split, 7, 32ull << 30, 1, std::nullopt, std::nullopt, req.quote);
+      b.snapshot = []() -> std::optional<plan::ApplyBackend::Snapshot> {
+        plan::ApplyBackend::Snapshot s;
+        s.quote_version = 7;
+        s.quote_id = "q";
+        s.candidate.present = false;  // no active placement
+        s.device_free = 32ull << 30;
+        s.host_pinned_free = 16ull << 30;
+        s.host_pageable_free = 16ull << 30;
+        return s;
+      };
+      const plan::ApplyResult r = plan::apply_candidate(req, b);
+      check(r.status == plan::ApplyStatus::rejected, "P1#3 apply missing active placement rejects (no return_later)");
+    }
+    // Missing prior_candidate_id -> REJECTED.
+    {
+      plan::ApplyRequest req = base_req();
+      req.quote->prior_candidate_id = std::nullopt;
+      req.reservation.quote_id = req.quote->quote_id;
+      plan::ApplyBackend b = ok_backend(split, split, 7, 32ull << 30, 1, std::nullopt, std::nullopt, req.quote);
+      const plan::ApplyResult r = plan::apply_candidate(req, b);
+      check(r.status == plan::ApplyStatus::rejected, "P1#3 apply missing prior_candidate_id rejects");
+    }
+    // Mismatched prior_candidate_id -> REJECTED.
+    {
+      plan::ApplyRequest req = base_req();
+      req.quote->prior_candidate_id = std::string("OTHER");
+      req.reservation.quote_id = req.quote->quote_id;
+      plan::ApplyBackend b = ok_backend(split, split, 7, 32ull << 30, 1, std::nullopt, std::nullopt, req.quote);
+      const plan::ApplyResult r = plan::apply_candidate(req, b);
+      check(r.status == plan::ApplyStatus::rejected, "P1#3 apply mismatched prior_candidate_id rejects");
+    }
+    // Round 3 Item 3: settle_return (both another_request_open=true and false) shares validate_deferred_return_source.
+    for (const bool other_open : {true, false}) {
+      // Missing active placement -> REJECTED with shared predicate message.
+      {
+        plan::ApplyRequest req = base_req();
+        req.another_request_open = other_open;
+        req.quiescent = !other_open;
+        req.quote->prior_candidate_id = std::nullopt;
+        req.quote->quote_id = req.quote->make_quote_id();
+        req.reservation.quote_id = req.quote->quote_id;
+        plan::ApplyBackend b = ok_backend(split, split, 7, 32ull << 30, 1, std::nullopt, std::nullopt, req.quote);
+        b.snapshot = [qid = req.quote->quote_id]() -> std::optional<plan::ApplyBackend::Snapshot> {
+          plan::ApplyBackend::Snapshot s;
+          s.quote_version = 7;
+          s.quote_id = qid;
+          s.candidate.present = false;
+          s.device_free = 32ull << 30;
+          s.host_pinned_free = 16ull << 30;
+          s.host_pageable_free = 16ull << 30;
+          return s;
+        };
+        const plan::ApplyResult r = plan::settle_return(req, b);
+        check(r.status == plan::ApplyStatus::rejected &&
+                  r.reason.find("deferred return has no active placement") != std::string::npos,
+              "Item 3 settle_return shares validate_deferred_return_source for absent placement");
+      }
+      // return_bytes == 0 -> REJECTED with shared predicate message.
+      {
+        plan::ApplyRequest req = base_req();
+        req.another_request_open = other_open;
+        req.quiescent = !other_open;
+        req.quote->return_bytes = 0;
+        req.quote->quote_id = req.quote->make_quote_id();
+        req.reservation.quote_id = req.quote->quote_id;
+        plan::ApplyBackend b = ok_backend(split, split, 7, 32ull << 30, 1, std::nullopt, std::nullopt, req.quote);
+        const plan::ApplyResult r = plan::settle_return(req, b);
+        check(r.status == plan::ApplyStatus::rejected &&
+                  r.reason.find("deferred return requires an explicit positive L2-quoted return fence") !=
+                      std::string::npos,
+              "Item 3 settle_return shares validate_deferred_return_source for zero return_bytes");
+      }
+    }
+  }
+
+  {  // P1 #4c: frozen shadow quotes never authorize apply or settle (zero moves).
+    plan::MemoryTable::Backend be;
+    be.resource_snapshot = []() -> std::optional<plan::MemoryTable::AvailableMemory> {
+      plan::MemoryTable::AvailableMemory s;
+      s.free_vram = 32ull << 30;
+      s.pinned_host_budget = 16ull << 30;
+      s.pageable_host_budget = 16ull << 30;
+      return s;
+    };
+    be.main_model_memory = [](const plan::QuoteRequest&) -> std::optional<plan::MemoryTable::MainModelMemory> {
+      plan::MemoryTable::MainModelMemory m;
+      m.device_bytes = 1ull << 20;
+      return m;
+    };
+    be.seq_size = [](const plan::QuoteRequest&) -> std::optional<flyx_seq_size> {
+      flyx_seq_size s{};
+      s.device = 1ull << 20;
+      s.device_positions = 2048;
+      s.copies = 0;
+      s.strata_from = 0;
+      return s;
+    };
+    be.workspace_quote = [](const plan::QuoteRequest&) -> std::optional<uint64_t> { return 64ull << 20; };
+    be.move_bytes = [](const plan::QuoteRequest&) -> std::optional<
+        std::pair<std::optional<uint64_t>, std::optional<uint64_t>>> {
+      return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{uint64_t{0}, uint64_t{0}};
+    };
+    plan::MemoryEntry w;
+    w.layer = 0;
+    w.expert = -1;
+    w.kind = plan::MemoryEntry::Kind::whole_layer;
+    plan::MemoryTable shadow = plan::MemoryTableTestAccess::make_shadow(std::move(be), {w});
+    check(plan::MemoryTableTestAccess::shadow_only(shadow), "P1#4c make_shadow stamps shadow_only");
+    plan::QuoteRequest qr;
+    qr.layout = {8192, 2048, FLYX_KV_AUTO, 2, 0, 0};
+    qr.gpu_layers = 1;
+    qr.rows_per_pass = 1024;
+    qr.committed_sessions = 1;
+    auto sq = shadow.memory_needed(qr, nullptr);
+    check(sq.has_value() && sq->candidates[0].shadow_only, "P1#4c shadow quote carries shadow_only");
+    if (sq) {
+      const auto& qc = sq->candidates[0];
+      check(qc.quote_id.find("|SH1") != std::string::npos, "P1#4c shadow quote_id carries |SH1");
+      for (const bool is_settle : {false, true}) {
+        plan::ApplyBackend b;
+        b.snapshot = [&]() -> std::optional<plan::ApplyBackend::Snapshot> {
+          plan::ApplyBackend::Snapshot s;
+          s.quote_version = sq->quote_version;
+          s.candidate.present = true;
+          s.candidate.candidate_id = qc.candidate_id;
+          s.device_free = 32ull << 30;
+          s.host_pinned_free = 16ull << 30;
+          s.host_pageable_free = 16ull << 30;
+          return s;
+        };
+        b.barrier_held = [] { return true; };
+        b.verify_old = [] { return true; };
+        b.verify_new = [] { return true; };
+        b.memory_table = &shadow;
+        bool moved = false;
+        b.move = [&moved] {
+          moved = true;
+          return 0;
+        };
+        plan::ApplyRequest req;
+        req.reservation.candidate_id = qc.candidate_id;
+        req.reservation.quote_id = qc.quote_id;
+        req.reservation.quote_version = qc.quote_version;
+        req.reservation.device_bytes = 32ull << 30;
+        req.reservation.valid = true;
+        req.reservation.return_bytes = qc.return_bytes.value_or(0);
+        req.desired.candidate_id = qc.candidate_id;
+        req.desired.present = true;
+        req.quiescent = true;
+        req.move_requested = true;
+        req.another_request_open = false;
+        const plan::ApplyResult r = is_settle ? plan::settle_return(req, b) : plan::apply_candidate(req, b);
+        check(r.status == plan::ApplyStatus::rejected, is_settle ? "P1#4c shadow quote refuses settle" : "P1#4c shadow quote refuses apply");
+        check(r.reason.find("shadow") != std::string::npos, "P1#4c refusal names shadow/frozen");
+        check(!moved, is_settle ? "P1#4c settle moves nothing" : "P1#4c apply moves nothing");
+      }
+    }
+  }
+
+  {  // Finding 1: Post-open incremental peak admission (200 free / 100 upload / 300 new workspace)
+     // refuses before move() in BOTH apply_candidate and settle_return, and session growth rejects too.
+    const std::string cur_id = "L1/E0/D2048/H0/S0/R512";
+    const std::string want_id = "L1/E0/D2048/H0/S0/R1024";
+    const auto cur = candidate(cur_id, 600);
+    const auto want = candidate(want_id, 700);
+    auto make_transition_table = [&](uint64_t new_ws, uint64_t d2048_sess, uint64_t d4096_sess) {
+      plan::MemoryTable::Backend be;
+      be.resource_snapshot = []() -> std::optional<plan::MemoryTable::AvailableMemory> {
+        plan::MemoryTable::AvailableMemory s;
+        s.free_vram = 200;
+        s.pinned_host_budget = 16ull << 30;
+        s.pageable_host_budget = 16ull << 30;
+        return s;
+      };
+      be.main_model_memory = [](const plan::QuoteRequest&) {
+        plan::MemoryTable::MainModelMemory m;
+        m.device_bytes = 600;
+        return m;
+      };
+      be.seq_size = [d2048_sess, d4096_sess](const plan::QuoteRequest& r) {
+        flyx_seq_size s{};
+        s.device = (r.layout.device_positions >= 4096) ? d4096_sess : d2048_sess;
+        s.device_positions = r.layout.device_positions;
+        return s;
+      };
+      be.workspace_quote = [new_ws](const plan::QuoteRequest& r) -> std::optional<uint64_t> {
+        return r.rows_per_pass == 1024 ? new_ws : 0;
+      };
+      be.move_bytes = [](const plan::QuoteRequest&) {
+        return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{0ull, 100ull};
+      };
+      plan::MemoryEntry w;
+      w.layer = 0;
+      w.expert = -1;
+      w.kind = plan::MemoryEntry::Kind::whole_layer;
+      return plan::MemoryTable(std::move(be), {w});
+    };
+
+    // (a) 200 free / 100 upload / 300 new workspace -> 400 > 200 refuses in BOTH apply_candidate & settle_return
+    // (verified directly at L4 headroom check as well as end-to-end through MemoryTable::apply_plan).
+    plan::MemoryTable tbl = make_transition_table(/*new_ws=*/300, /*d2048_sess=*/200, /*d4096_sess=*/200);
+    plan::QuoteRequest qr;
+    qr.layout = {8192, 2048, FLYX_KV_AUTO, 2, 0, 0};
+    qr.gpu_layers = 1;
+    qr.rows_per_pass = 1024;
+    qr.committed_sessions = 1;
+    qr.return_bytes = 20;
+    qr.current_candidate_id = cur_id;
+    const auto qres = tbl.memory_needed(qr, nullptr);
+    check(qres.has_value(), "Finding 1: 200 free / 100 upload / 300 new workspace quotes cleanly");
+    if (qres) {
+      const auto& qc = qres->candidates[0];
+      check(qc.memory_to_reserve()->new_workspace_bytes == 300 && qc.memory_to_reserve()->session_growth_bytes == 0,
+            "Finding 1: memory_to_reserve separates new_workspace_bytes=300 and session_growth_bytes=0");
+      for (const bool is_settle : {false, true}) {
+        bool moved = false;
+        plan::ApplyBackend b;
+        b.verify_old = [] { return true; };
+        b.verify_new = [] { return true; };
+        b.barrier_held = [] { return true; };
+        b.memory_table = &tbl;
+        b.move = [&moved] {
+          moved = true;
+          return 0;
+        };
+        b.snapshot = [&]() -> std::optional<plan::ApplyBackend::Snapshot> {
+          plan::ApplyBackend::Snapshot s;
+          s.quote_version = qc.quote_version;
+          s.quote_id = qc.quote_id;
+          s.candidate = cur;
+          s.device_free = 200;
+          s.host_pinned_free = 16ull << 30;
+          s.host_pageable_free = 16ull << 30;
+          return s;
+        };
+        plan::ApplyRequest req;
+        req.current = cur;
+        req.desired = want;
+        req.reservation = reservation_for(qc.candidate_id, qc.memory_to_reserve()->device_admission, qc.quote_version, cur_id);
+        req.reservation.quote_id = qc.quote_id;
+        req.reservation.return_bytes = 20;
+        req.quote = qc;
+        req.move_requested = !is_settle;
+        req.quiescent = true;
+        const plan::ApplyResult r = is_settle ? plan::settle_return(req, b) : plan::apply_candidate(req, b);
+        check(r.status == plan::ApplyStatus::rejected && !moved && r.reason.find("incremental peak") != std::string::npos,
+              is_settle ? "Finding 1 single-path settle_return refuses 200 free / 100 upload / 300 new workspace"
+                        : "Finding 1 single-path apply_candidate refuses 200 free / 100 upload / 300 new workspace");
+      }
+    }
+
+    // Finding 2 (Round 5): Single-path L4 -> MemoryTable::apply_plan enforces full
+    // return fence on top of upload + new workspace: 200 free, 100 upload, 20 workspace,
+    // 100 return fence (220 > 200) -> refused before backend.move().
+    {
+      plan::MemoryTable tbl_ret = make_transition_table(/*new_ws=*/20, /*d2048_sess=*/200, /*d4096_sess=*/200);
+      plan::QuoteRequest qr_ret;
+      qr_ret.layout = {8192, 2048, FLYX_KV_AUTO, 2, 0, 0};
+      qr_ret.gpu_layers = 1;
+      qr_ret.rows_per_pass = 1024;
+      qr_ret.committed_sessions = 1;
+      qr_ret.return_bytes = 100;
+      qr_ret.current_candidate_id = cur_id;
+      const auto qret = tbl_ret.memory_needed(qr_ret, nullptr);
+      check(qret.has_value(), "Round 5 Finding 2: 200 free / 100 upload / 20 new workspace / 100 return fence quotes cleanly");
+      if (qret) {
+        const auto& qc = qret->candidates[0];
+        bool moved = false;
+        plan::ApplyBackend b;
+        b.verify_old = [] { return true; };
+        b.verify_new = [] { return true; };
+        b.barrier_held = [] { return true; };
+        b.memory_table = &tbl_ret;
+        b.move = [&moved] {
+          moved = true;
+          return 0;
+        };
+        b.snapshot = [&]() -> std::optional<plan::ApplyBackend::Snapshot> {
+          plan::ApplyBackend::Snapshot s;
+          s.quote_version = qc.quote_version;
+          s.quote_id = qc.quote_id;
+          s.candidate = cur;
+          s.device_free = 200;
+          s.host_pinned_free = 16ull << 30;
+          s.host_pageable_free = 16ull << 30;
+          return s;
+        };
+        plan::ApplyRequest req;
+        req.current = cur;
+        req.desired = want;
+        req.reservation = reservation_for(qc.candidate_id, qc.memory_to_reserve()->device_admission, qc.quote_version, cur_id);
+        req.reservation.quote_id = qc.quote_id;
+        req.reservation.return_bytes = 100;
+        req.quote = qc;
+        req.move_requested = true;
+        req.quiescent = true;
+        const plan::ApplyResult r = plan::apply_candidate(req, b);
+        check(r.status == plan::ApplyStatus::rejected && !moved &&
+                  r.reason.find("return exceed backend") != std::string::npos,
+              "Round 5 Finding 2: 100 upload + 20 new workspace + 100 return fence = 220 > 200 refuses in apply_candidate before move");
+      }
+    }
+
+    // (b) Session growth (200 free / 100 upload / 0 workspace / 150 session_growth_bytes -> 250 > 200) refuses before move.
+    plan::MemoryTable tbl_sg = make_transition_table(/*new_ws=*/0, /*d2048_sess=*/200, /*d4096_sess=*/350);
+    plan::QuoteRequest qr_sg = qr;
+    qr_sg.layout = {8192, 4096, FLYX_KV_AUTO, 2, 0, 0};
+    qr_sg.current_candidate_id = cur_id;
+    const auto qsg = tbl_sg.memory_needed(qr_sg, nullptr);
+    check(qsg.has_value() && qsg->candidates[0].session_growth_bytes == 150 &&
+              qsg->candidates[0].memory_to_reserve()->session_growth_bytes == 150,
+          "Finding 1: transition from D2048(200) to D4096(350) quotes session_growth_bytes == 150");
+    if (qsg) {
+      const auto& qc = qsg->candidates[0];
+      for (const bool is_settle : {false, true}) {
+        bool moved = false;
+        plan::ApplyBackend b;
+        b.verify_old = [] { return true; };
+        b.verify_new = [] { return true; };
+        b.barrier_held = [] { return true; };
+        b.memory_table = &tbl_sg;
+        b.move = [&moved] {
+          moved = true;
+          return 0;
+        };
+        b.snapshot = [&]() -> std::optional<plan::ApplyBackend::Snapshot> {
+          plan::ApplyBackend::Snapshot s;
+          s.quote_version = qc.quote_version;
+          s.quote_id = qc.quote_id;
+          s.candidate = cur;
+          s.device_free = 200;
+          s.host_pinned_free = 16ull << 30;
+          s.host_pageable_free = 16ull << 30;
+          return s;
+        };
+        plan::ApplyRequest req;
+        req.current = cur;
+        req.desired = candidate(qc.candidate_id, 700);
+        req.reservation = reservation_for(qc.candidate_id, qc.memory_to_reserve()->device_admission, qc.quote_version, cur_id);
+        req.reservation.quote_id = qc.quote_id;
+        req.reservation.return_bytes = 20;
+        req.quote = qc;
+        req.move_requested = !is_settle;
+        req.quiescent = true;
+        const plan::ApplyResult r = is_settle ? plan::settle_return(req, b) : plan::apply_candidate(req, b);
+        check(r.status == plan::ApplyStatus::rejected && !moved && r.reason.find("incremental peak") != std::string::npos,
+              is_settle ? "Finding 1: session growth peak refuses before move in settle_return"
+                        : "Finding 1: session growth peak refuses before move in apply_candidate");
+      }
+    }
+  }
+
+  {  // Zero default behavior change.
+    check(!plan::use_new_planner(), "default path: FLYX_USE_NEW_PLANNER off, entry not entered");
+  }
+
+  return flyx::test::finish("apply_candidate_test");
+
+}

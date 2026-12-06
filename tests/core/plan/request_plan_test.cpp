@@ -16,8 +16,8 @@ using flyx::test::check;
 
 namespace {
 
-plan::JointShape nvfp4() {
-  plan::JointShape s;
+plan::MemorySizeCalculator nvfp4() {
+  plan::MemorySizeCalculator s;
   s.moe_visits = 48;
   s.topk = 8;
   s.experts = 128;
@@ -46,7 +46,7 @@ bool near(double a, double b) { return std::fabs(a - b) <= 1e-9 * std::max(1.0, 
 
 int main() {
   flyx::test::print_passes = true;
-  const plan::JointShape shape = nvfp4();
+  const plan::MemorySizeCalculator shape = nvfp4();
   const plan::LinkModel link;  // the default rate
 
   {  // the joint fit prices its three lengths with the same rounds
@@ -88,7 +88,7 @@ int main() {
   }
   {  // QSA layers (qsa_bytes of kv_bytes): their positions past the device's part are not read whole each round, the
      // layout's cache reads (qsa_round) are, once the round is past the device's part
-    plan::JointShape qsa = shape;
+    plan::MemorySizeCalculator qsa = shape;
     qsa.qsa_bytes = 10000;
     const plan::PlanPoint at{105, 4096, 0, 1 << 30, 0, 3.0e6};
     const double cold = plan::round_link_bytes(qsa, 1, {105, 1 << 30, 0, 1 << 30}, 10000);
@@ -99,7 +99,7 @@ int main() {
     check(near(plan::round_link_bytes(qsa, 1, at, 10000) - cold, 3.0e6), "a model of QSA layers alone: the cache's");
   }
   {
-    plan::JointShape qsa;
+    plan::MemorySizeCalculator qsa;
     qsa.qsa_states = 2;
     qsa.qsa_group = 128;
     qsa.qsa_keep = 3;
@@ -111,7 +111,7 @@ int main() {
           "forced host QSA charges selected groups after its sink with full device positions");
     check(plan::prefill_link_bytes(qsa, 256, forced, 384, 640) == 128 * 1024,
           "unstaged host QSA prices only prompt rows past the sink");
-    qsa.qsa_host = plan::JointShape::QsaHost::on;
+    qsa.qsa_host = plan::MemorySizeCalculator::QsaHost::on;
     qsa.qsa_stage = true;
     auto staged = forced;
     staged.max_ctx = 8192;
@@ -324,11 +324,11 @@ int main() {
           "each prefill pass adds its own time: " + std::to_string(int(extra_n)) + " and " + std::to_string(int(extra_w)) +
               " ms");
   }
-  {  // The backend's routing profile (JointShape::cold_touched): the cold experts that many rows route to at each split.
+  {  // The backend's routing profile (MemorySizeCalculator::cold_touched): the cold experts that many rows route to at each split.
      // The coldest experts take a small share of a skewed profile's routes, so ten fewer of 128 cost a round little
      // where uniform routing counts them at their number's share, and a 256-row pass reads only some of them; between
      // the counts of rows read, on a line in log rows; never more than uniform routing's every cold expert.
-    plan::JointShape skewed = shape;
+    plan::MemorySizeCalculator skewed = shape;
     for (int r = 1; r <= 4096; r *= 2) {
       std::vector<double> t(129, 0.0);
       for (int n = 0; n <= 128; ++n)  // expert k of a layer takes 2^-(k/16) of its routes (normalized), 48 visits

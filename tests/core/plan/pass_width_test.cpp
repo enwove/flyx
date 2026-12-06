@@ -17,8 +17,8 @@ using flyx::test::check;
 
 namespace {
 
-plan::JointShape nvfp4() {
-  plan::JointShape s;
+plan::MemorySizeCalculator nvfp4() {
+  plan::MemorySizeCalculator s;
   s.moe_visits = 48;
   s.topk = 8;
   s.experts = 128;
@@ -29,8 +29,8 @@ plan::JointShape nvfp4() {
   return s;
 }
 
-plan::JointShape flash_next() {
-  plan::JointShape s;
+plan::MemorySizeCalculator flash_next() {
+  plan::MemorySizeCalculator s;
   s.moe_visits = 48;
   s.topk = 10;
   s.experts = 512;
@@ -101,7 +101,7 @@ int main() {
   // ~58 experts and costs more link time than unstaged; at 4K (<= sink) staging saves nothing; when not hosted,
   // staging adds no QSA cost.
   {
-    plan::JointShape qsa = flash_next();
+    plan::MemorySizeCalculator qsa = flash_next();
     qsa.moe_visits = 40;
     qsa.expert_bytes = 0.95e6;
     qsa.qsa_states = 10;
@@ -131,7 +131,7 @@ int main() {
     unmeasured.bytes_per_ms = link.bytes_per_ms;
     const double slow = plan::pass_width_cost(qsa, at128k[0], 131072, link),
                  at_link = plan::pass_width_cost(qsa, at128k[0], 131072, unmeasured);
-    plan::JointShape wide_tile = qsa;
+    plan::MemorySizeCalculator wide_tile = qsa;
     wide_tile.qsa_tile_rows = 16;
     const double wide = plan::pass_width_cost(wide_tile, at128k[0], 131072, link);
     const double base = plan::pass_width_cost(qsa, {153, 256, false, false}, 131072, link);
@@ -144,7 +144,7 @@ int main() {
           "staged passes copy at the link's rate, whatever the fetch measured");
   }
   {
-    plan::JointShape qsa;
+    plan::MemorySizeCalculator qsa;
     qsa.qsa_layers = qsa.qsa_states = 1;
     qsa.qsa_keep = 62;
     qsa.qsa_group = 128;  // sink at 8064, reached only during the longest reference reply

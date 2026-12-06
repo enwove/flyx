@@ -18,8 +18,8 @@ namespace {
 
 constexpr uint64_t kMB = 1000000ull;
 
-plan::JointShape nvfp4() {
-  plan::JointShape s;
+plan::MemorySizeCalculator nvfp4() {
+  plan::MemorySizeCalculator s;
   s.moe_visits = 48;
   s.topk = 8;
   s.experts = 128;
@@ -57,19 +57,19 @@ int most_fit() {
 
 int main() {
   flyx::test::print_passes = true;
-  const plan::JointShape shape = nvfp4();
+  const plan::MemorySizeCalculator shape = nvfp4();
   const int fit = most_fit();  // the elastic fit's split: 108 here
 
   {
-    plan::JointShape qsa;
+    plan::MemorySizeCalculator qsa;
     qsa.qsa_layers = 1;
     qsa.qsa_keep = 8;
     qsa.qsa_group = 128;
     qsa.qsa_group_bytes = 32768;
-    qsa.qsa_host = plan::JointShape::QsaHost::on;
+    qsa.qsa_host = plan::MemorySizeCalculator::QsaHost::on;
     check(plan::qsa_prior_row_bytes(qsa, 2048, 2048) == 4 * qsa.qsa_group_bytes,
           "forced QSA hosting with full device positions retains eight of sixteen groups");
-    qsa.qsa_host = plan::JointShape::QsaHost::off;
+    qsa.qsa_host = plan::MemorySizeCalculator::QsaHost::off;
     check(plan::qsa_prior_row_bytes(qsa, 1024, 8192) == 0,
           "disabled QSA hosting fetches no groups at a partial ordinary K/V split");
   }
@@ -236,7 +236,7 @@ int main() {
 
   // Exact K/V (no copy): the fit weighs exact positions read from host memory every round instead.
   {
-    plan::JointShape exact = shape;
+    plan::MemorySizeCalculator exact = shape;
     exact.copy_bytes = 0;
     const auto best = plan::joint_fit(exact, request(65536, 1), 0, 128, weights_at);
     check(best && best->copies_gpu == 0 && best->copies_host == 0 && best->experts <= fit,
@@ -257,7 +257,7 @@ int main() {
 
   // Ties keep experts, and equal inputs give the same split.
   {
-    plan::JointShape no_cold = shape;
+    plan::MemorySizeCalculator no_cold = shape;
     no_cold.topk = 0;  // a round touching no cold expert: every split moves the same bytes at a short context
     const auto best = plan::joint_fit(no_cold, request(4096, 1), 0, 128, weights_at);
     check(best && best->experts == fit, "equal bytes keep the most experts");

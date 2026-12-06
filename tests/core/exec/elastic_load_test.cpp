@@ -34,6 +34,7 @@
 #include "core/os/env.h"
 #include "core/os/log.h"
 #include "core/os/path.h"
+#include "core/plan/memory_table.h"
 #include "core/plan/residency_fitter.h"
 #include "core/session/prefix_cache.h"
 #include "core/session/session.h"
@@ -2668,6 +2669,101 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
               std::to_string(two.ledger().available() >> 20) + " MiB free, a session " +
               std::to_string(two.full_session().size.device >> 20) + " MiB, the moved one " +
               std::to_string(a.bytes().device >> 20) + " MiB; " + r.plan_note + ")");
+  }
+  // Finding 4 (Round 5): 127-ctx with prefill_align=64 on dynamic MoE plans must
+  // NEVER leak short width 64 into Engine::plan_widths(), so live backend
+  // g_pass_rows match planner-off 100% and diagnostics record has_full_width_sample=false.
+  {
+    const std::string saved_np = os::getenv_str(env::kUseNewPlanner);
+    struct RestoreNp {
+      std::string saved;
+      ~RestoreNp() {
+#if defined(_WIN32)
+        _putenv_s(env::kUseNewPlanner, saved.c_str());
+#else
+        if (saved.empty()) unsetenv(env::kUseNewPlanner);
+        else setenv(env::kUseNewPlanner, saved.c_str(), 1);
+#endif
+      }
+    } restore_np{saved_np};
+
+    auto run_dyn_127 = [&](bool enable_new_planner) {
+#if defined(_WIN32)
+      _putenv_s(env::kUseNewPlanner, enable_new_planner ? "1" : "");
+#else
+      if (enable_new_planner) setenv(env::kUseNewPlanner, "1", 1);
+      else unsetenv(env::kUseNewPlanner);
+#endif
+      setup();
+      g_align = 64;
+      g_probe_rows = 256;
+      g_ws_per_row = 2ull << 20;
+      g_link_rate_bytes_per_ms = 5e5;
+      g_free_vram = g_target_bytes + 3 * g_expert_bytes + (512 * g_ws_per_row) + (16ull << 20) +
+                    1024 * g_seq_per_ctx_bytes + (64ull << 20) + plan::device_reserve(g_total_vram, os::gpu_memory_paged());
+      auto* prev_facts_dyn = delegated->plan_facts;
+      delegated->plan_facts = [](flyx_bmodel*, flyx_plan_facts* out) {
+        *out = {};
+        out->choice = 1;
+        out->path = 1;
+        out->link = 500.0;
+        out->resident = double(g_used_experts ? int(g_used_experts) - 1 : 3);
+        return 0;
+      };
+      EngineOptions eo = options("");
+      eo.prefill_chunk = 0;  // dynamic width selection
+      eo.max_ctx = 127;
+      eo.ctx_given = true;
+      eo.plan_shadow = true;
+      Engine e;
+      err.clear();
+      const bool ok = e.load(model, eo, &err);
+      std::vector<int> passes;
+      PlannerComparison cmp;
+      int chunk_after = 0;
+      std::string plan_note;
+      if (ok) {
+        std::string serr;
+        {
+          Session s(&e);
+          if (s.init(&serr)) {
+            auto p1 = e.tokenizer().encode("The quick brown fox");
+            p1.resize(60, p1.back());
+            GenerateResult r1;
+            request(s, p1, 60, &r1);
+            plan_note = r1.plan_note;
+          }
+        }
+        {
+          Session s2(&e);
+          if (s2.init(&serr)) {
+            g_pass_rows.clear();
+            auto p2 = e.tokenizer().encode("The quick brown fox");
+            p2.resize(80, p2.back());
+            GenerateResult r2;
+            request(s2, p2, 16, &r2);
+            passes = g_pass_rows;
+          }
+        }
+        chunk_after = e.prefill_chunk();
+        if (e.plan_shadow()) cmp = e.plan_shadow()->last().planner_comparison;
+      }
+      delegated->plan_facts = prev_facts_dyn;
+      return std::tuple{ok, err, passes, cmp, chunk_after, e.plan_dynamic(), plan_note};
+    };
+    const auto dyn_off = run_dyn_127(false);
+    const auto dyn_on = run_dyn_127(true);
+    check(std::get<0>(dyn_off) && std::get<0>(dyn_on) && std::get<5>(dyn_on) && !std::get<2>(dyn_off).empty() &&
+              std::get<2>(dyn_on) == std::get<2>(dyn_off) && std::get<4>(dyn_on) == std::get<4>(dyn_off) &&
+              std::get<3>(dyn_on).active && !std::get<3>(dyn_on).has_full_width_sample,
+          "Finding 4: 127-ctx align=64 dynamic MoE plans execute identical g_pass_rows ON vs OFF without short-width leak (dyn=" +
+              std::to_string(std::get<5>(dyn_on)) + ", passes_off=" + std::to_string(std::get<2>(dyn_off).size()) +
+              ", passes_on=" + std::to_string(std::get<2>(dyn_on).size()) +
+              ", active=" + std::to_string(std::get<3>(dyn_on).active) +
+              ", has_full_width_sample=" + std::to_string(std::get<3>(dyn_on).has_full_width_sample) +
+              ", note=" + std::get<6>(dyn_on) +
+              ", chunk_on=" + std::to_string(std::get<4>(dyn_on)) + ", chunk_off=" + std::to_string(std::get<4>(dyn_off)) + "): " +
+              std::get<1>(dyn_on));
   }
   request_plans_recovery(model, delegated);
   request_plans_link_rate(model, delegated);
@@ -11637,6 +11733,324 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
                   "): " + std::get<5>(sd_ok));
       }
     }
+  }
+
+  // Round 3 Item 6: Real ABI 88 old-module load with FLYX_USE_NEW_PLANNER OFF:
+  // verifies truncated ABI-88 struct compatibility, legacy host_pinned usage,
+  // and compatible |abi 88| session-room & pass-compute cache keys.
+  {
+    const std::string saved_np = os::getenv_str(env::kUseNewPlanner);
+    const std::string saved_dir = os::getenv_str(env::kStrataProfileDir);
+    const std::string dir = (std::filesystem::temp_directory_path() / "flyx-abi88-compat-test").string();
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+#if defined(_WIN32)
+    _putenv_s(env::kUseNewPlanner, "");
+    _putenv_s(env::kStrataProfileDir, dir.c_str());
+#else
+    unsetenv(env::kUseNewPlanner);
+    setenv(env::kStrataProfileDir, dir.c_str(), 1);
+#endif
+    struct RestoreAbi88Env {
+      std::string saved_np, saved_dir, dir;
+      flyx_backend_api* orig_api;
+      ~RestoreAbi88Env() {
+        flyx_test_delegate(orig_api);
+        std::error_code e;
+        std::filesystem::remove_all(dir, e);
+        set_profile_dir(saved_dir);
+#if defined(_WIN32)
+        _putenv_s(env::kUseNewPlanner, saved_np.c_str());
+#else
+        if (saved_np.empty()) unsetenv(env::kUseNewPlanner);
+        else setenv(env::kUseNewPlanner, saved_np.c_str(), 1);
+#endif
+      }
+    } restore_abi88{saved_np, saved_dir, dir, &delegated};
+
+    check(!plan::use_new_planner(), "Item 6 test runs with FLYX_USE_NEW_PLANNER OFF");
+
+    // Construct an exact ABI-88 table ending at warm_prefill_rows (no free_pinned_ram_bytes field).
+    constexpr size_t kAbi88Size =
+        offsetof(flyx_backend_api, warm_prefill_rows) + sizeof(delegated.warm_prefill_rows);
+    std::vector<uint8_t> abi88_buf(kAbi88Size, 0);
+    std::memcpy(abi88_buf.data(), &delegated, kAbi88Size);
+    auto* api88 = reinterpret_cast<flyx_backend_api*>(abi88_buf.data());
+    api88->abi_version = 88u;
+    api88->struct_size = uint32_t(kAbi88Size);
+    static int abi88_pinned_calls = 0;
+    abi88_pinned_calls = 0;
+    api88->host_pinned = [](uint64_t* usage, uint64_t* cap) -> int {
+      ++abi88_pinned_calls;
+      *usage = 0;
+      *cap = 16ull << 30;
+      return 0;
+    };
+    api88->link_rate = hook_link_rate;
+    flyx_test_delegate(api88);
+
+    const auto make_options = [] {
+      EngineOptions eo;
+      eo.backend = "test-host-kv";
+      eo.max_ctx = 4096;
+      eo.ctx_given = true;
+      eo.kv_ram = 0;
+      eo.speculative = false;
+      eo.drafter = "none";
+      eo.ram_reserve = 0;
+      return eo;
+    };
+
+    // 1) Session-room cache + legacy host_pinned under ABI 88: writes |abi 88| and second load hits in 1 open.
+    {
+      auto run_abi88_room = [&](bool with_lookup) {
+        reset_hooks();
+        g_total_vram = 16ull << 30;
+        g_target_bytes = 4ull << 30;
+        g_ws_per_row = 256ull << 10;
+        g_session_bytes = 640ull << 20;
+        g_expert_caps = g_mapped_experts = false;
+        g_layer_caps = true;
+        g_expert_bytes = 512ull << 20;
+        g_est_runtime = true;
+        g_est_session_less = 64ull << 20;
+        g_free_vram = g_target_bytes + 6 * g_expert_bytes + plan::device_reserve(g_total_vram, os::gpu_memory_paged()) +
+                      256 * g_ws_per_row + (g_session_bytes - g_est_session_less) + (40ull << 20);
+        EngineOptions eo = make_options();
+        if (with_lookup) {
+          eo.speculative = true;
+          eo.lookup = true;
+        }
+        Engine e;
+        err.clear();
+        const bool ok = e.load(model, eo, &err);
+        return std::tuple{ok, g_open_calls, err};
+      };
+      const auto r1 = run_abi88_room(false);
+      check(std::get<0>(r1) && std::get<1>(r1) == 2,
+            "Item 6 ABI 88 session-room load 1 succeeds (opens=" + std::to_string(std::get<1>(r1)) + "): " +
+                std::get<2>(r1));
+      bool saw_abi88_room_key = false;
+      bool saw_abi89_room_key = false;
+      for (const auto& f : std::filesystem::directory_iterator(dir, ec)) {
+        if (!f.is_regular_file()) continue;
+        std::ifstream in(f.path(), std::ios::binary);
+        std::string key;
+        if (std::getline(in, key) && key.find("flyx session room 1|") != std::string::npos) {
+          if (key.find("|abi 88|") != std::string::npos) saw_abi88_room_key = true;
+          if (key.find("|abi 89|") != std::string::npos) saw_abi89_room_key = true;
+        }
+      }
+      check(saw_abi88_room_key && !saw_abi89_room_key,
+            "Item 6 ABI 88 session-room cache key uses |abi 88|, never |abi 89|");
+      const auto r2 = run_abi88_room(false);
+      check(std::get<0>(r2) && std::get<1>(r2) == 1,
+            "Item 6 ABI 88 load 2 hits existing |abi 88| session-room cache in 1 open (opens=" +
+                std::to_string(std::get<1>(r2)) + "): " + std::get<2>(r2));
+      // Legacy host_pinned under ABI 88: exercised on FLYX_ERR_HOST_OOM in Session
+      // without reading past struct_size.
+      abi88_pinned_calls = 0;
+      auto* orig_seq_new_in = api88->seq_new_in;
+      api88->seq_new_in = [](flyx_bmodel*, const flyx_seq_layout*, flyx_seq**) -> int { return FLYX_ERR_HOST_OOM; };
+      EngineOptions eo_pin = pass_width_setup(4096);
+      Engine e_pin;
+      err.clear();
+      const bool pin_ok = e_pin.load(model, eo_pin, &err);
+      check(pin_ok, "Item 6 ABI 88 load for legacy host_pinned check: " + err);
+      if (pin_ok) {
+        Session sess(&e_pin);
+        std::string serr;
+        const bool sok = sess.init(&serr);
+        check(!sok && abi88_pinned_calls >= 1,
+              "Item 6 ABI 88 Session FLYX_ERR_HOST_OOM exercises legacy host_pinned (pinned_calls=" +
+                  std::to_string(abi88_pinned_calls) + "): " + serr);
+      }
+      api88->seq_new_in = orig_seq_new_in;
+    }
+
+    // 2) Pass-compute cache under ABI 88: writes |abi 88| and second load hits cached pass compute.
+    {
+      std::filesystem::remove_all(dir, ec);
+      const ScopedFakeClock clock;
+      api88->set_expert_residency = hook_set_residency;
+      const std::vector<std::pair<int, int>> nonlinear = {{256, 150}, {512, 160}, {1024, 170}};
+      auto run_abi88_pc = [&]() {
+        EngineOptions eo = pass_width_setup(4096);
+        eo.backend_options = "moe_nvfp4=2";
+        g_link_rate_bytes_per_ms = 16e6;
+        g_pass_ms = nonlinear;
+        g_pass_ms_mock = true;
+        Engine e;
+        err.clear();
+        const bool ok = e.load(model, eo, &err);
+        g_pass_ms_mock = false;
+        g_pass_ms.clear();
+        int timed = 0;
+        for (int n : g_pass_rows)
+          if (n >= 256) ++timed;
+        return std::tuple{ok, g_open_calls, timed, err};
+      };
+      const auto pc1 = run_abi88_pc();
+      check(std::get<0>(pc1) && std::get<1>(pc1) >= 1 && std::get<2>(pc1) > 0,
+            "Item 6 ABI 88 pass-compute cold load succeeds and probes (opens=" +
+                std::to_string(std::get<1>(pc1)) + ", timed=" + std::to_string(std::get<2>(pc1)) + "): " +
+                std::get<3>(pc1));
+      bool saw_abi88_pc_key = false;
+      bool saw_abi89_pc_key = false;
+      for (const auto& f : std::filesystem::directory_iterator(dir, ec)) {
+        if (!f.is_regular_file()) continue;
+        std::ifstream in(f.path(), std::ios::binary);
+        std::string key;
+        if (std::getline(in, key) && key.find("flyx pass compute 2|") != std::string::npos) {
+          if (key.find("|abi 88|") != std::string::npos) saw_abi88_pc_key = true;
+          if (key.find("|abi 89|") != std::string::npos) saw_abi89_pc_key = true;
+        }
+      }
+      check(saw_abi88_pc_key && !saw_abi89_pc_key,
+            "Item 6 ABI 88 pass-compute cache key uses |abi 88|, never |abi 89|");
+      const auto pc2 = run_abi88_pc();
+      check(std::get<0>(pc2) && std::get<1>(pc2) == 1 && std::get<2>(pc2) == 0,
+            "Item 6 ABI 88 pass-compute warm load hits |abi 88| cache in 1 open with 0 timing passes (opens=" +
+                std::to_string(std::get<1>(pc2)) + ", timed=" + std::to_string(std::get<2>(pc2)) + "): " +
+                std::get<3>(pc2));
+    }
+  }
+
+  // Finding 4 (Round 5): Empty lcm(base, align) calibration grid under
+  // FLYX_USE_NEW_PLANNER does NOT abort a feasible load, does NOT trigger the
+  // drafter ladder, and NEVER leaks a short width into Engine::plan_widths() or
+  // live backend prefill passes; publishes has_full_width_sample == false via
+  // PlanShadow diagnostics without test-only Engine accessors.
+  {
+    const std::string saved_np = os::getenv_str(env::kUseNewPlanner);
+    struct RestoreNp {
+      std::string saved;
+      ~RestoreNp() {
+#if defined(_WIN32)
+        _putenv_s(env::kUseNewPlanner, saved.c_str());
+#else
+        if (saved.empty()) unsetenv(env::kUseNewPlanner);
+        else setenv(env::kUseNewPlanner, saved.c_str(), 1);
+#endif
+      }
+    } restore_np{saved_np};
+
+    const std::filesystem::path packed_empty_grid =
+        std::filesystem::temp_directory_path() / "flyx-empty-grid-rec.flyx";
+    struct RemovePackedEmptyGrid {
+      std::filesystem::path p;
+      ~RemovePackedEmptyGrid() {
+        std::error_code e;
+        std::filesystem::remove(p, e);
+      }
+    } remove_empty_grid_packed{packed_empty_grid};
+    {
+      const auto assets = std::filesystem::path(model).parent_path();
+      ModelFile two;
+      std::string werr;
+      check(two.open((assets / "tiny_gguf.gguf").string(), &werr) &&
+                two.add((assets / "tiny_draft_q8.gguf").string(), &werr, {}, ModelFile::CompanionRole::Drafter) &&
+                modelfile::write_packed(two, {{"recommended", {{"drafter", {"dflash2", "mtp"}}}}},
+                                        packed_empty_grid.string(), &werr),
+            "empty-grid: write packed model recommending [dflash2, mtp]: " + werr);
+    }
+
+    auto* facts_before = delegated.plan_facts;
+    struct RestoreFacts {
+      flyx_backend_api* api;
+      decltype(delegated.plan_facts) prev;
+      ~RestoreFacts() { api->plan_facts = prev; }
+    } restore_facts{&delegated, facts_before};
+    if (!delegated.plan_facts) {
+      delegated.plan_facts = [](flyx_bmodel*, flyx_plan_facts* out) {
+        *out = {};
+        out->choice = 1;
+        out->path = 3;
+        out->link = 16000.0;
+        out->resident = 8.0;
+        return 0;
+      };
+    }
+
+    auto run_empty_grid = [&](bool enable_new_planner, const std::string& path_in, bool speculative,
+                              int ctx, int align_override, int prompt_len) {
+#if defined(_WIN32)
+      _putenv_s(env::kUseNewPlanner, enable_new_planner ? "1" : "");
+#else
+      if (enable_new_planner) setenv(env::kUseNewPlanner, "1", 1);
+      else unsetenv(env::kUseNewPlanner);
+#endif
+      reset_hooks();
+      g_align = align_override;
+      g_total_vram = 16ull << 30;
+      g_target_bytes = 4ull << 30;
+      g_dflash_bytes = speculative ? (128ull << 20) : 0;
+      g_mtp_bytes = speculative ? (64ull << 20) : 0;
+      g_ws_per_row = 256ull << 10;
+      g_session_bytes = 640ull << 20;
+      g_expert_caps = g_mapped_experts = !speculative;
+      g_layer_caps = true;
+      g_expert_bytes = 512ull << 20;
+      g_max_prefill_rows = 1024;
+      g_free_vram = g_target_bytes + 6 * g_expert_bytes + plan::device_reserve(g_total_vram, os::gpu_memory_paged()) +
+                    g_session_bytes + 256 * g_ws_per_row + (64ull << 20) + g_dflash_bytes;
+      EngineOptions eo;
+      eo.backend = "test-host-kv";
+      eo.max_ctx = ctx;
+      eo.ctx_given = true;
+      eo.kv_ram = 0;
+      eo.speculative = speculative;
+      eo.drafter = speculative ? "" : "none";
+      eo.ram_reserve = 0;
+      eo.plan_shadow = true;
+      Engine e;
+      err.clear();
+      const bool ok = e.load(path_in, eo, &err);
+      const std::string active_drafter = e.drafter();
+      const int loaded_chunk = ok ? e.prefill_chunk() : 0;
+      bool skipped_drafter = false;
+      for (const auto& a : e.load_adjustments()) {
+        if (a.kind == "drafter") skipped_drafter = true;
+      }
+      std::vector<int32_t> out_toks;
+      std::vector<int> pass_rows;
+      PlannerComparison cmp;
+      std::string json;
+      if (ok) {
+        g_pass_rows.clear();
+        out_toks = tokens(e, prompt_len);
+        pass_rows = g_pass_rows;
+        if (e.plan_shadow()) {
+          const PlanRecord rec = e.plan_shadow()->last();
+          cmp = rec.planner_comparison;
+          json = plan_record_json(rec, false);
+        }
+      }
+      return std::tuple{ok, err, active_drafter, skipped_drafter, loaded_chunk, pass_rows, cmp, json, out_toks};
+    };
+
+    // 1. 127-row context with prefill_align=64: wide calibration grid is empty,
+    // feasible load succeeds identically ON vs OFF with real prompt passes unchanged
+    // and planner diagnostics recording has_full_width_sample == false.
+    const auto off_127 = run_empty_grid(false, model, false, 127, 64, 100);
+    const auto on_127 = run_empty_grid(true, model, false, 127, 64, 100);
+    check(std::get<0>(off_127) && !std::get<6>(off_127).active,
+          "Finding 4: planner-off 127-ctx align=64 loads unchanged with inactive comparison: " + std::get<1>(off_127));
+    check(std::get<0>(on_127) && std::get<4>(on_127) == std::get<4>(off_127) &&
+              std::get<5>(on_127) == std::get<5>(off_127) && !std::get<5>(on_127).empty() &&
+              std::get<8>(on_127) == std::get<8>(off_127) &&
+              std::get<6>(on_127).active && !std::get<6>(on_127).has_full_width_sample &&
+              std::get<7>(on_127).find("\"has_full_width_sample\":false") != std::string::npos,
+          "Finding 4: planner-on 127-ctx align=64 keeps identical prefill passes and publishes has_full_width_sample=false: " +
+              std::get<1>(on_127));
+
+    // 2. 128-token load with speculative=true keeps dflash2 without triggering the ladder.
+    const auto spec_res = run_empty_grid(true, packed_empty_grid.string(), true, 128, 0, 64);
+    check(std::get<0>(spec_res) && std::get<2>(spec_res) == "dflash2" && !std::get<3>(spec_res) &&
+              std::get<6>(spec_res).active && !std::get<6>(spec_res).has_full_width_sample,
+          "Finding 4: planner-on 128-ctx speculative load keeps dflash2 without ladder retries (drafter=" +
+              std::get<2>(spec_res) + ", skipped=" + std::to_string(std::get<3>(spec_res)) + "): " +
+              std::get<1>(spec_res));
   }
 
   return flyx::test::finish("elastic_load_test");
