@@ -214,6 +214,40 @@ class QsaMissTracker {
   std::vector<Series> series_;
 };
 
+// Accumulates per-unit router samples (layer, resident_experts, rows, D, T) so L1
+// tracks mean E[D] and E[T] per (layer, resident_experts, r) and activates a
+// measured pricing point once >= 2 units have contributed (clipped by physical bounds
+// min(n_non_resident, r * top_k) and r * top_k).
+class RouterTouchAccumulator {
+ public:
+  struct Bucket {
+    int layer = -1;
+    int resident_experts = 0;
+    int rows = 0;
+    int n_experts = 0;
+    int top_k = 0;
+    uint64_t unit_count = 0;
+    double sum_distinct = 0.0;
+    double sum_touched = 0.0;
+    bool pushed_to_source = false;
+
+    bool active() const { return unit_count >= 2; }
+    int mean_distinct() const;
+    double mean_touched() const;
+  };
+
+  // Records one unit sample; returns true iff the bucket is active (>= 2 units).
+  bool record(const RouterRowCounts& rc, int* active_distinct = nullptr, double* active_touched = nullptr);
+
+  // Writes every active (>= 2 units) mean point into `out` (clean for PlanTable rebuild).
+  size_t populate_expert_touch(plan::ExpertTouchSource& out) const;
+
+  const std::vector<Bucket>& buckets() const { return buckets_; }
+
+ private:
+  std::vector<Bucket> buckets_;
+};
+
 // Snapshot of L1 state maintained by MeasurementSink.
 struct MeasurementSinkStats {
   uint64_t samples_ingested = 0;
@@ -251,11 +285,13 @@ class LiveMeasurementSink final : public MeasurementSink {
 
   LiveSampleQueue& queue() { return queue_; }
   const LiveSampleQueue& queue() const { return queue_; }
+  const RouterTouchAccumulator& router_accumulator() const { return router_acc_; }
 
  private:
   LiveSampleQueue queue_;
   mutable std::mutex stats_mu_;
   MeasurementSinkStats stats_;
+  RouterTouchAccumulator router_acc_;
 };
 
 // Convenience entry point matching finalized Step 4 name.
