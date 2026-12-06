@@ -72,8 +72,8 @@ struct UnitTraceRecord {
   double lookup_ns = 0.0;
   int cell_rows_lo = 0;
   int cell_rows_hi = 0;
-  int cell_ctx_lo = 0;
-  int cell_ctx_hi = 0;
+  int64_t cell_ctx_lo = 0;
+  int64_t cell_ctx_hi = 0;
   plan::OffloadPlan chosen_plan;
   double runner_up_hi = 0.0;
   double runner_up_lo = 0.0;
@@ -123,7 +123,8 @@ class PlanTraceWriter {
   void write_table_built(const plan::PlanTable& table, double build_ms);
   void write_table_telemetry(const TableTelemetryTraceRecord& rec);
   void write_lookup(const plan::PlanTable& table, plan::BatchKind kind, int context_or_mean, int rows,
-                    const plan::WorkKey& key, const plan::PlanCell& cell, double lookup_us);
+                    const plan::WorkKey& key, const plan::PlanCell& cell, double lookup_us,
+                    const plan::PickScratch* scratch = nullptr);
   void write_unit(const UnitTraceRecord& rec);
   void write_refusal(const std::string& what, const std::string& missing, const std::string& invalidated);
 

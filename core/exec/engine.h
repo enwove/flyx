@@ -546,6 +546,18 @@ class Engine {
   exec::PlanTraceWriter* plan_trace_writer() const { return step4_plan_trace_.get(); }
   exec::LiveMeasurementSink* measurement_sink() const { return step4_sink_.get(); }
   exec::PlanTableManager* plan_table_manager() const { return step4_table_mgr_.get(); }
+  const ShadowSnapshot& shadow_snapshot() const { return shadow_snapshot_; }
+
+  // Step 4 unit plan lookup & traced table publishing (active ONLY when FLYX_USE_NEW_PLANNER is ON).
+  // Strictly refuses (logs NoPlanReason, writes --plan-trace, returns null plan) — zero clamping, zero fallback.
+  exec::PlanTableManager::PickUnitResult pick_step4_unit_plan(const plan::WorkKey& key, plan::PickScratch& scratch,
+                                                              uint64_t unit_id = 0, int draft_tokens = 0) const;
+  bool rebuild_step4_plan_tables(const plan::BakedState& baked,
+                                 std::shared_ptr<const plan::MemoryTable> memory_table,
+                                 const plan::PassPricer& pricer, const plan::MoveCost& moves,
+                                 const plan::PlanDomain& single_domain, const plan::PlanDomain& fused_domain,
+                                 std::span<const plan::LayerResidency> r0_residency, const std::string& reason,
+                                 std::string* err = nullptr);
 
   // ---- a request's plan (core/plan/request_plan.h; core/exec/request_plans.cpp) -------------
   // At each request's boundary the engine can move to the expert residency and session placement the request's

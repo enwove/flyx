@@ -172,16 +172,15 @@ int QsaMissTracker::upper_bound(int layer, int selected_groups) const {
   return physical_cap;
 }
 
-int RouterTouchAccumulator::Bucket::mean_distinct() const {
-  if (unit_count == 0) return 0;
-  double mean_d = sum_distinct / double(unit_count);
-  int d = static_cast<int>(std::llround(mean_d));
+double RouterTouchAccumulator::Bucket::mean_distinct() const {
+  if (unit_count == 0) return 0.0;
+  double d = sum_distinct / double(unit_count);
   if (n_experts > 0 && top_k > 0) {
     const int n_cold = std::max(0, n_experts - std::max(0, resident_experts));
-    const int cap_d = std::min(n_cold, rows * top_k);
+    const double cap_d = double(std::min(n_cold, rows * top_k));
     d = std::min(d, cap_d);
   }
-  return std::max(0, d);
+  return std::max(0.0, d);
 }
 
 double RouterTouchAccumulator::Bucket::mean_touched() const {
@@ -194,7 +193,7 @@ double RouterTouchAccumulator::Bucket::mean_touched() const {
   return std::max(0.0, t);
 }
 
-bool RouterTouchAccumulator::record(const RouterRowCounts& rc, int* active_distinct, double* active_touched) {
+bool RouterTouchAccumulator::record(const RouterRowCounts& rc, double* active_distinct, double* active_touched) {
   if (rc.layer < 0 || rc.rows <= 0 || rc.distinct_non_resident_experts < 0 || rc.non_resident_rows < 0.0) {
     return false;
   }
@@ -237,7 +236,8 @@ size_t RouterTouchAccumulator::populate_expert_touch(plan::ExpertTouchSource& ou
     if (!b.active()) continue;
     if (b.n_experts > 0 && b.top_k > 0) out.set_layer(b.layer, b.n_experts, b.top_k);
     out.record(b.layer, b.resident_experts,
-               plan::ExpertTouchPoint{b.rows, b.mean_distinct(), b.mean_touched()});
+               plan::ExpertTouchPoint{b.rows, b.mean_distinct(), b.mean_touched(),
+                                      static_cast<int>(b.unit_count)});
     ++count;
   }
   return count;
@@ -374,11 +374,17 @@ size_t LiveMeasurementSink::flush_into(plan::SpeedTable& speed, plan::ExpertTouc
       case LiveSample::Kind::router_counts: {
         const auto& rc = s.router_row_counts;
         if (rc.layer >= 0 && rc.rows > 0 && rc.distinct_non_resident_experts >= 0 && rc.non_resident_rows >= 0.0) {
-          int mean_d = 0;
-          double mean_t = 0.0;
-          if (router_acc_.record(rc, &mean_d, &mean_t) && expert_touch) {
+          router_acc_.record(rc);
+          if (expert_touch) {
+            double distinct = double(rc.distinct_non_resident_experts);
+            double touched = rc.non_resident_rows;
+            if (rc.n_experts > 0 && rc.top_k > 0) {
+              const int n_cold = std::max(0, rc.n_experts - std::max(0, rc.resident_experts));
+              distinct = std::min(distinct, double(std::min(n_cold, rc.rows * rc.top_k)));
+              touched = std::min(touched, double(rc.rows) * double(rc.top_k));
+            }
             expert_touch->record(rc.layer, rc.resident_experts,
-                                 plan::ExpertTouchPoint{rc.rows, mean_d, mean_t});
+                                 plan::ExpertTouchPoint{rc.rows, distinct, touched, 1});
           }
           ++ingested;
           ++router_cnt;

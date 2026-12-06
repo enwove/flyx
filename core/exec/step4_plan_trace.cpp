@@ -239,9 +239,10 @@ void PlanTraceWriter::write_table_telemetry(const TableTelemetryTraceRecord& rec
 }
 
 void PlanTraceWriter::write_lookup(const plan::PlanTable& table, plan::BatchKind kind, int context_or_mean, int rows,
-                                   const plan::WorkKey& key, const plan::PlanCell& cell, double lookup_us) {
+                                   const plan::WorkKey& key, const plan::PlanCell& cell, double lookup_us,
+                                   const plan::PickScratch* scratch) {
   if (!enabled()) return;
-  write_line(plan::format_lookup_trace(table, kind, context_or_mean, rows, key, cell, lookup_us));
+  write_line(plan::format_lookup_trace(table, kind, context_or_mean, rows, key, cell, lookup_us, scratch));
 }
 
 void PlanTraceWriter::write_unit(const UnitTraceRecord& rec) {

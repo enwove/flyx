@@ -1308,5 +1308,53 @@ int main() {
                            std::to_string(pays) + " of 400)");
   }
 
+  // BatchCostModel wired to fused_decode PlanTable keyed directly on (R, A) + PickScratch + strict refusal:
+  {
+    auto ftbl = std::make_shared<plan::PlanTable>();
+    ftbl->valid = true;
+    ftbl->domain = plan::PlanDomain{plan::BatchKind::fused_decode, FLYX_MAX_ROWS, 4096};
+    ftbl->row_edges = {1, 8};
+    ftbl->ctx_edges = {1, 20000};
+    ftbl->k_survivors = 1;
+    ftbl->max_cell_survivors = 1;
+    ftbl->leaf_count = 1;
+    plan::PlanTable::Node leaf;
+    leaf.leaf = true;
+    leaf.cell.rows_lo = 1;
+    leaf.cell.rows_hi = 8;
+    leaf.cell.ctx_lo = 1;
+    leaf.cell.ctx_hi = 20000;
+    leaf.cell.plan = plan::OffloadPlan{8, 8, interfaces::ColdExpertPath::gpu_reads_ram,
+                                       interfaces::PrefillOrder::pass_by_pass, false};
+    leaf.cell.price = 14.5;
+    leaf.cell.survivors.push_back(plan::CellSurvivor{leaf.cell.plan, 0, 14.5, 0.0, 14.5, 0.0, 14.5, 0.0, 14.5, 0.0});
+    ftbl->nodes.push_back(leaf);
+
+    BatchCostModel fused_cost;
+    fused_cost.attach_fused_plan_table(ftbl);
+    plan::PickScratch scratch;
+    plan::NoPlanReason refusal = plan::NoPlanReason::none;
+
+    std::vector<RoundCandidate> s1 = {
+        {{false, 0, 3, 0}, 3.0, 18.0, true, true, 100},
+        {{false, 1, 1, 0}, 1.8, 12.0, true, false, 100},
+    };
+    std::vector<RoundCandidate> s2 = {
+        {{false, 0, 3, 0}, 3.0, 18.0, true, true, 200},
+    };
+    std::vector<std::vector<RoundCandidate>> sess = {s1, s2};
+    const auto planned = plan_batches(fused_cost, sess, &scratch, &refusal);
+    check(refusal == plan::NoPlanReason::none && planned.size() == 1 && planned[0].items.size() == 2,
+          "fused PlanTable prices (R=8, A) via PickScratch cleanly");
+
+    // Context beyond ctx_max makes A = 8*10000 + 20 > R * 4096 -> explicit attention_work_out_of_range refusal!
+    sess[0][0].context_length = 10000;
+    sess[0][1].context_length = 10000;
+    sess[1][0].context_length = 10000;
+    const auto refused = plan_batches(fused_cost, sess, &scratch, &refusal);
+    check(refusal == plan::NoPlanReason::attention_work_out_of_range && refused.empty(),
+          "fused PlanTable refuses out-of-range attention_work explicitly without clamping or fallback");
+  }
+
   return flyx::test::finish("chooser_test");
 }
