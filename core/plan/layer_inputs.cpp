@@ -24,19 +24,20 @@ interfaces::LayerPlacementInput layer_inputs_for(const OffloadPlan& plan, const 
     }
   }
   in.cold_path = plan.cold_path;
-  // KV boundary from that layer's residency record.
+  // KV boundary and host write-back from that layer's residency/static record.
   in.gpu_kv_positions = std::max(0, res.kv_device_positions);
   in.cpu_kv_begin = 0;
   in.cpu_kv_end = 0;
-  in.write_kv_to_host = false;
+  in.write_kv_to_host = st.write_kv_to_host;
   in.kv_bytes_per_pos = std::max(0.0, st.kv_bytes_per_pos);
-  // Streaming flags for non-resident layers. A dense layer off the device
-  // streams whole; a MoE layer with cold experts streams its cold part.
-  // Byte sizes stay nullopt: the PassPricer overlays the L2-quoted bytes.
-  const bool dense_off_device = experts == 0 && !res.dense_on_device;
-  in.stream_weights = dense_off_device || (experts > 0 && resident < experts);
-  in.weight_on_disk = false;
-  in.weight_pageable_host = false;
+  // Streaming flags and memory classes for non-resident layers. A layer off
+  // the device streams its whole weights; a MoE layer with cold experts
+  // streams its cold part. Byte sizes stay nullopt: the PassPricer overlays
+  // the L2-quoted bytes per plan/layer.
+  const bool layer_off_device = !res.dense_on_device;
+  in.stream_weights = layer_off_device || (experts > 0 && resident < experts);
+  in.weight_on_disk = st.weight_on_disk;
+  in.weight_pageable_host = st.weight_pageable_host;
   in.weight_upload_bytes = std::nullopt;
   in.host_staging_bytes = std::nullopt;
   in.disk_read_bytes = std::nullopt;

@@ -27,7 +27,8 @@ std::string format_table_built_trace(const PlanTable& table, double build_ms);
 // (R, A), the cell hit, the plan picked, its price parts, and the lookup time
 // supplied by the caller (measured outside core/plan).
 std::string format_lookup_trace(const PlanTable& table, BatchKind kind, int context_or_mean, int rows,
-                                const WorkKey& key, const PlanCell& cell, double lookup_us);
+                                const WorkKey& key, const PlanCell& cell, double lookup_us,
+                                const PickScratch* scratch = nullptr);
 
 // Refusal record: what refused, the exact missing scopes, and which records
 // the refusal invalidated (all caller-supplied strings).

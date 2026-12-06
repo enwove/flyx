@@ -14,8 +14,26 @@
 #include "core/plan/offload_plan.h"
 #include "core/plan/pass_pricer.h"
 #include "core/plan/split_passes.h"
+#include "core/plan/work_key.h"
 
 namespace flyx::plan {
+
+// Exact breakdown of one unit's price (used by both price() and PlanTable).
+struct UnitPriceBreakdown {
+  PricedTime total;
+  double move_out_ms = 0;
+  double pass_ms = 0;
+  double move_back_ms = 0;
+  std::vector<StageTimeBound> bounds;
+};
+
+// One unit's full price breakdown for a WorkKey: moves around the complete
+// pass list scheduled in one shot (preserving layer_by_layer amortization and
+// cross-pass KV visibility). Both price(), price_fused(), and PlanTable share
+// this exact function.
+UnitPriceBreakdown price_detailed(const BakedState& baked, const OffloadPlan& plan, const WorkKey& key,
+                                  const PassPricer& pricer, const MoveCost& moves, const PassRules& rules,
+                                  bool collect_bounds = false);
 
 // One unit's price for a candidate plan: the residency round trip around the
 // priced passes. Unpriceable anywhere (unquoted move, unmeasured stage,
@@ -24,9 +42,9 @@ PricedTime price(const BakedState& baked, const OffloadPlan& plan, int context_p
                 const PassPricer& pricer, const MoveCost& moves, const PassRules& rules);
 
 // One fused decode launch's price: a single residency round trip around the
-// per-request passes. Moves are per-unit (one round trip for the whole
-// launch); attention is per-request exact (total pairs A), so 1+3 vs 2+2 rows
-// at the same context price differently. Unpriceable anywhere refuses.
+// fused launch keyed by (R, A). Moves are per-unit (one round trip for the
+// whole launch); attention is per-request exact (total pairs A), so 1+3 vs
+// 2+2 rows at the same context price differently. Unpriceable anywhere refuses.
 PricedTime price_fused(const BakedState& baked, const OffloadPlan& plan,
                        const std::vector<std::pair<int, int>>& requests, const PassPricer& pricer,
                        const MoveCost& moves, const PassRules& rules);

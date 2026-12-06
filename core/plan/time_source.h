@@ -73,6 +73,9 @@ class TimeSource {
   // what actually executes (remaps and publication included), not raw PCIe.
   TransferBound residency_change_ms(ResidencySeries::Direction direction, double bytes) const;
 
+  // Measured CUDA graph capture fixed cost (TimeCountedBy::measurement checked).
+  TransferBound graph_capture_ms() const;
+
   // Scalar L1 rates for the schedule (measured only; TimeCountedBy checked).
   const SpeedTable* speed() const { return speed_; }
 

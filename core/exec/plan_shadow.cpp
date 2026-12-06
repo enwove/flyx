@@ -12,6 +12,10 @@
 #include "core/os/os.h"
 #include "core/os/path.h"
 #include "core/plan/memory_table.h"
+#include "core/plan/candidate_source.h"
+#include "core/plan/choose.h"
+#include "core/plan/layer_inputs.h"
+#include "core/plan/plan_table.h"
 #include "core/plan/residency_fitter.h"
 #include "flyx/kv_storage.h"
 #include "nlohmann/json.hpp"
@@ -1128,6 +1132,141 @@ void PlanShadow::apply_live(const flyx_backend_api* api, flyx_bmodel* bm, Begin*
               static_cast<unsigned long long>(epoch_), b->applied.c_str(), a.hybrid_start);
 }
 
+namespace {
+
+// Baked state for the shadow pick attempt: uniform per-layer residency from
+// the live placement, static expert shapes from the L2 matrix plus the
+// router top_k, and L2-quoted move bytes per residency pair. Plain data only.
+plan::BakedState shadow_baked_state(const ShadowSnapshot& snap, const std::vector<plan::MemoryEntry>& entries,
+                                    int top_k, const std::vector<plan::QuotedCandidate>& quoted) {
+  plan::BakedState b;
+  int layers = 0;
+  for (const auto& e : entries) layers = std::max(layers, e.layer + 1);
+  b.residency.assign(size_t(std::max(0, layers)), plan::LayerResidency{});
+  b.layer_static.assign(size_t(std::max(0, layers)), plan::LayerStatic{});
+  std::vector<int> experts(size_t(std::max(0, layers)), 0);
+  for (const auto& e : entries) {
+    if (e.kind == plan::MemoryEntry::Kind::moe_expert && e.drafter_id < 0 && e.layer >= 0)
+      experts[size_t(e.layer)] = std::max(experts[size_t(e.layer)], e.expert + 1);
+  }
+  for (int l = 0; l < layers; ++l) {
+    b.residency[size_t(l)].dense_on_device = l < snap.gpu_layers;
+    b.residency[size_t(l)].resident_experts = std::max(0, snap.gpu_experts_per_layer);
+    b.residency[size_t(l)].kv_device_positions = snap.seq_size ? snap.seq_size->device_positions : 0;
+    b.layer_static[size_t(l)].experts = experts[size_t(l)];
+    b.layer_static[size_t(l)].top_k = top_k;
+  }
+  b.cpu_threads = 1;  // the real CPU pool width lands with Step 4 measurement
+  b.shared_row_buffers = std::max(1, snap.rows_per_pass);
+  const int r0 = std::max(0, snap.gpu_experts_per_layer);
+  for (const auto& q : quoted) {
+    if (!q.fits) continue;
+    if (q.write_kv_to_host) {
+      for (auto& st : b.layer_static) st.write_kv_to_host = true;
+    }
+    for (const auto& lu : q.layer_uploads) {
+      if (std::find(b.layer_upload_quotes.begin(), b.layer_upload_quotes.end(), lu) ==
+          b.layer_upload_quotes.end()) {
+        b.layer_upload_quotes.push_back(lu);
+      }
+    }
+    plan::MoveByteQuote m;
+    m.from_experts = r0;
+    m.to_experts = q.plan.experts_per_layer;
+    m.evict_bytes = q.evict_bytes;
+    m.reload_bytes = q.reload_bytes;
+    m.invalidates_graph = q.invalidates_graph;
+    if (std::find(b.move_bytes.begin(), b.move_bytes.end(), m) == b.move_bytes.end()) b.move_bytes.push_back(m);
+  }
+  return b;
+}
+
+// One shadow pick attempt (telemetry-only, never applied): enumerate unit
+// candidates from the L2 bills, build the unit table, and pick the
+// representative unit (the prompt just prefetched, else the decode round).
+// Until Step 4 measures, the build refuses naming the missing scopes.
+PickedPlanLog shadow_pick_plan(const ShadowSnapshot& snap, const plan::MemoryTable& table, int prompt_rows,
+                               int prompt_start, int new_tokens, const plan::Observed& o) {
+  PickedPlanLog log;
+  log.attempted = true;
+  auto seam_names = [] {
+    plan::PlanSeamNames s;
+    s.work_key = plan::work_key_implementation_name();
+    s.candidate_source = plan::CandidateSource::implementation_name();
+    s.layer_inputs = plan::layer_inputs_implementation_name();
+    s.split_passes = plan::split_passes_implementation_name();
+    s.pricer = plan::PassPricer::implementation_name();
+    s.time_source = plan::TimeSource::implementation_name();
+    s.expert_touch = plan::ExpertTouchSource::implementation_name();
+    s.move_cost = plan::MoveCost::implementation_name();
+    s.choose = plan::choose_implementation_name();
+    s.table = plan::PlanTable::implementation_name();
+    return s;
+  };
+  log.seams = seam_names();
+  plan::BakedState baked_base;
+  baked_base.shared_row_buffers = std::max(1, snap.rows_per_pass);
+  std::string enum_reason;
+  const std::vector<plan::QuotedCandidate> quoted =
+      plan::CandidateSource::enumerate(baked_base, table, &enum_reason);
+  if (quoted.empty()) {
+    log.refusal = enum_reason.empty() ? "no unit candidates enumerated" : enum_reason;
+    return log;
+  }
+  const plan::MemorySizeCalculator shape = shadow_memory_size_calculator(snap);
+  const plan::BakedState baked =
+      shadow_baked_state(snap, shadow_memory_entries(snap), std::max(0, shape.topk), quoted);
+  plan::SpeedTable speed;  // the shadow holds no measured series yet (Step 4 measures)
+  speed.version = snap.generation;
+  plan::TimeSource time(speed, plan::BatchKind::single);
+  const interfaces::Model* quote_model = snap.model;
+  plan::LayerWorkFn layer_work = [quote_model](int layer, const interfaces::LayerWorkInput& in)
+      -> std::optional<interfaces::LayerWork> {
+    if (!quote_model) return std::nullopt;
+    interfaces::LayerWorkInput full = in;
+    full.layer_index = layer;
+    interfaces::LayerWork w = quote_model->layer_work(full);
+    if (!w.valid) return std::nullopt;
+    return w;
+  };
+  plan::PassPricer pricer(baked, speed, plan::BatchKind::single, std::move(layer_work));
+  plan::MoveCost moves(time);
+  plan::PlanDomain domain;
+  domain.kind = plan::BatchKind::single;
+  domain.rows_max = std::max({1, prompt_rows, o.rows});
+  domain.ctx_max = std::max({1, domain.rows_max, prompt_start + prompt_rows + new_tokens, o.length});
+  domain.collect_trace = false;
+  std::string build_missing;
+  auto built = plan::PlanTable::build(domain, table, pricer, moves, plan::choose, &build_missing, "shadow");
+  if (!built || !built->valid) {
+    log.refusal = build_missing.empty() ? "table build failed" : build_missing;
+    return log;
+  }
+  const plan::WorkKey key = prompt_rows > 0 ? plan::make_single_key(prompt_rows, prompt_start)
+                                           : plan::make_single_key(std::max(1, o.rows),
+                                                                   std::max(0, o.length - std::max(1, o.rows)));
+  plan::PickScratch scratch;
+  const plan::PickedPlan picked = plan::pick_offload_plan(*built, key, scratch);
+  if (!picked.plan) {
+    log.refusal = std::string("lookup refused: ") + plan::no_plan_reason_name(picked.no_plan);
+    return log;
+  }
+  log.picked = true;
+  log.plan = *picked.plan;
+  log.total_ms = scratch.picked_total_ms;
+  log.move_out_ms = scratch.picked_move_out_ms;
+  log.pass_ms = scratch.picked_pass_ms;
+  log.move_back_ms = scratch.picked_move_back_ms;
+  if (scratch.cell) {
+    log.runner_up_hi = scratch.cell->runner_up_hi;
+    log.runner_up_lo = scratch.cell->runner_up_lo;
+  }
+  log.seams = built->seams;
+  return log;
+}
+
+}  // namespace
+
 PlanRecord PlanShadow::end(const flyx_backend_api* api, flyx_bmodel* bm, const Begin& b, int prompt_start,
                            int prompt_rows, int passes, double prefill_ms, int rounds, int new_tokens, int rows_sum,
                            double decode_ms) {
@@ -1302,8 +1441,11 @@ PlanRecord PlanShadow::end(const flyx_backend_api* api, flyx_bmodel* bm, const B
       if (shadow_version() != bound_gen) {
         gen_stale = true;
       } else if (shadow_needed && !shadow_needed->candidates.empty()) {
-        // L3 unit pricing (PlanTable::build + pick_offload_plan) lands in Step 4;
-        // Commit 6 wires the picked OffloadPlan plus its price parts here.
+        // New-planner shadow pick (telemetry-only): enumerate unit candidates
+        // from the L2 bills, build the unit table, and pick. Until Step 4
+        // measures, the build refuses naming the missing scopes; the refusal
+        // (or pick) is logged, never applied.
+        r.picked_plan = shadow_pick_plan(live_snap, shadow_table, prompt_rows, prompt_start, new_tokens, o);
       }
     }
     if (before_publish) before_publish();
@@ -1390,8 +1532,18 @@ std::string plan_record_text(const PlanRecord& r) {
         best = &f;
     if (best) row(*best);
   }
-  // The picked OffloadPlan plus its price parts log here from Step 4 (Commit 6
-  // wires the PlanTable pick into the shadow record).
+  // The picked OffloadPlan, its price parts, and the seam implementation names
+  // (Commit 6 wires the PlanTable pick into the shadow record here).
+  if (r.picked_plan.attempted) {
+    if (r.picked_plan.picked) {
+      std::snprintf(buf, sizeof(buf), " | picked %s: whole %.2f ms (move out %.2f, passes %.2f, move back %.2f)",
+                    plan::make_placement_id(r.picked_plan.plan).c_str(), r.picked_plan.total_ms,
+                    r.picked_plan.move_out_ms, r.picked_plan.pass_ms, r.picked_plan.move_back_ms);
+    } else {
+      std::snprintf(buf, sizeof(buf), " | picked: refused (%s)", r.picked_plan.refusal.c_str());
+    }
+    s += buf;
+  }
   if (!r.measured_time_diff.empty()) {
     std::snprintf(buf, sizeof(buf), " | candidate measured time diffs %llu",
                   static_cast<unsigned long long>(r.measured_time_diff.size()));
@@ -1473,10 +1625,45 @@ std::string plan_record_json(const PlanRecord& r, bool compact) {
     pp.push_back({{"path", plan::cold_path_name(p.path)}, {"order", p.order}, {"rows", p.rows},
                   {"prompt_ms", p.prompt_ms}, {"memory_bytes", p.memory_bytes}, {"fits", p.fits}});
   j["prompt_plans"] = pp;
-  // The picked OffloadPlan plus its price parts log here from Step 4 (Commit 6
-  // wires the PlanTable pick into the shadow record). measured_time_diff stays
-  // out of the default record until it carries data, so the default telemetry
-  // payload is unchanged.
+  // The picked OffloadPlan, its price parts, and the seam implementation names
+  // log here once the PlanTable pick runs (Commit 6). Absent on the default
+  // path, so default telemetry JSON stays unchanged. measured_time_diff stays
+  // out of the default record until it carries data for the same reason.
+  if (r.picked_plan.attempted) {
+    nlohmann::ordered_json picked;
+    picked["picked"] = r.picked_plan.picked;
+    if (r.picked_plan.picked) {
+      picked["plan"] = {{"experts_per_layer", r.picked_plan.plan.experts_per_layer},
+                        {"rows_per_pass", r.picked_plan.plan.rows_per_pass},
+                        {"cold_path", int(r.picked_plan.plan.cold_path)},
+                        {"order", int(r.picked_plan.plan.order)},
+                        {"own_row_buffers", r.picked_plan.plan.own_row_buffers},
+                        {"id", plan::make_placement_id(r.picked_plan.plan)}};
+      picked["price"] = {{"total_ms", r.picked_plan.total_ms},
+                         {"move_out_ms", r.picked_plan.move_out_ms},
+                         {"pass_ms", r.picked_plan.pass_ms},
+                         {"move_back_ms", r.picked_plan.move_back_ms},
+                         {"runner_up_hi", r.picked_plan.runner_up_hi},
+                         {"runner_up_lo", r.picked_plan.runner_up_lo}};
+    } else {
+      picked["refusal"] = r.picked_plan.refusal;
+    }
+    const auto& sn = r.picked_plan.seams;
+    auto name_or_null = [](const char* s) {
+      return s ? nlohmann::ordered_json(std::string(s)) : nlohmann::ordered_json(nullptr);
+    };
+    picked["seams"] = {{"work_key", name_or_null(sn.work_key)},
+                       {"candidate_source", name_or_null(sn.candidate_source)},
+                       {"layer_inputs", name_or_null(sn.layer_inputs)},
+                       {"split_passes", name_or_null(sn.split_passes)},
+                       {"pricer", name_or_null(sn.pricer)},
+                       {"time_source", name_or_null(sn.time_source)},
+                       {"expert_touch", name_or_null(sn.expert_touch)},
+                       {"move_cost", name_or_null(sn.move_cost)},
+                       {"choose", name_or_null(sn.choose)},
+                       {"table", name_or_null(sn.table)}};
+    j["picked_plan"] = picked;
+  }
   if (!r.measured_time_diff.empty()) {
     nlohmann::ordered_json diffs = nlohmann::ordered_json::array();
     for (const auto& d : r.measured_time_diff) diffs.push_back(measured_time_diff_json(d));

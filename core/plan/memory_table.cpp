@@ -893,8 +893,17 @@ bool MemoryTable::apply_plan(
   return apply_fn(*resolved, refuse_reason);
 }
 
-bool MemoryTable::is_current(const MemoryNeeded& quote) const {
-  if (!check_for_memory_changes()) return false;
+std::vector<MemoryNeeded::CandidateQuote> MemoryTable::issued_bills() const {
+  sync_issued_quotes_epoch();
+  std::vector<MemoryNeeded::CandidateQuote> out;
+  out.reserve(issued_quotes_.size());
+  for (const auto& [id, bill] : issued_quotes_) out.push_back(bill);
+  return out;
+}
+
+std::optional<MemoryTable::AvailableMemory> MemoryTable::cached_resources() const { return last_snapshot_; }
+
+bool MemoryTable::is_current(const MemoryNeeded& quote) const {  if (!check_for_memory_changes()) return false;
   sync_issued_quotes_epoch();
   if (quote.quote_version != epoch_) return false;
   if (quote.candidates.empty()) return false;

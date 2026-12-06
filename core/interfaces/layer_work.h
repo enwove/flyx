@@ -146,6 +146,7 @@ struct LayerPlacementInput {
   // Absent: that partition stays on its model/estimate and keeps its non-measurement tag.
   std::optional<double> measured_gpu_pcie_kv_positions;
   std::optional<double> measured_cpu_positions;
+  bool operator==(const LayerPlacementInput&) const = default;
 };
 
 // The execution shape of one pass: r rows starting at context position p.
@@ -158,6 +159,7 @@ struct ExecutionShape {
   flyx_dtype weight_dtype = FLYX_DT_BF16;
   flyx_dtype compute_dtype = FLYX_DT_BF16;
   flyx_dtype kv_dtype = FLYX_DT_BF16;
+  std::optional<double> attention_work;  // optional exact A for fused_decode launches
 };
 
 // Everything layer_work needs for one layer.

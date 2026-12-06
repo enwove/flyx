@@ -18,14 +18,15 @@ inline const char* layer_inputs_implementation_name() { return "canonical_first_
 // - expert residency from the plan's resident count (canonical first-N: the
 //   backend keeps the hottest by its routing profile; expert bytes are uniform
 //   within a layer group, so which N is canonical never changes the bill);
-// - KV device boundary from that layer's LayerResidency (sessions admitted at
-//   this residency share it; KV never follows weights out, so no plan field
-//   changes KV: write_kv_to_host is false and there is no CPU attention
-//   segment yet);
-// - streaming flags for non-resident layers (stream_weights where the layer's
-//   weights are not all on the device). L2-quoted byte sizes (weight_upload /
-//   staging / disk) stay nullopt here: the PassPricer overlays them from the
-//   candidate's quote. Measured KV partitions stay nullopt (unobserved).
+// - KV device boundary and host write-back from that layer's LayerResidency /
+//   LayerStatic (sessions admitted at this residency share it; KV never
+//   follows weights out, so no plan field changes KV and there is no CPU
+//   attention segment yet);
+// - streaming flags and memory classes (weight_on_disk, weight_pageable_host)
+//   for non-resident layers (stream_weights where the layer's weights are not
+//   all on the device). L2-quoted byte sizes (weight_upload / staging / disk)
+//   stay nullopt here: the PassPricer overlays them from the candidate's quote.
+//   Measured KV partitions stay nullopt (unobserved).
 interfaces::LayerPlacementInput layer_inputs_for(const OffloadPlan& plan, const BakedState& baked, int layer);
 
 }  // namespace flyx::plan

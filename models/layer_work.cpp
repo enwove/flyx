@@ -203,6 +203,11 @@ AttnTraffic gqa_traffic(const interfaces::LayerWorkInput& in, const interfaces::
   } else {
     t.cpu_read_pos = double(cpu_in_dev + cpu_in_host);
   }
+  if (in.shape.attention_work.has_value() && *in.shape.attention_work >= 0 && ce_seg <= cb_seg) {
+    t.cpu_pairs = 0.0;
+    t.gpu_pairs = *in.shape.attention_work;
+    return t;
+  }
   for (int i = 0; i < r; ++i) {
     const int pos = p + i;
     int span = pos + 1;

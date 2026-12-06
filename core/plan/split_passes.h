@@ -12,6 +12,8 @@
 // no backend calls, no clocks.
 #pragma once
 
+#include <cstdint>
+#include <span>
 #include <vector>
 
 #include "core/plan/offload_plan.h"
@@ -23,9 +25,9 @@ namespace flyx::plan {
 // Every hard rule the splitter applies, as plain data from the caller
 // (core/exec reads prefill_align / seq_limits / the fresh-pass state).
 struct PassRules {
-  int max_rows = 0;    // seq_limits max_rows: most rows one pass may take (<= 0: no cap)
-  int max_snap_lag = 0;  // seq_limits max_snap_lag: executor cut handling only (the priced list has no cuts)
-  int align = 1;         // prefill_align (callers pass aligned starts)
+  int max_rows = 0;      // seq_limits max_rows: most rows one pass may take (<= 0: no cap)
+  int max_snap_lag = 0;  // seq_limits max_snap_lag: max distance from crossed cut to pass end (<= 0: never cross)
+  int align = 1;         // prefill_align: pass boundaries align to multiples of this
   int base_chunk = 0;    // base grid chunk for Class-K tail preservation (<= 0: none)
   int fresh_cut = 0;     // fresh_passes cut: long-pass region starts here
   int fresh_last = -1;   // fresh_passes last: the fresh prefill's last pass start (< 0: none)
@@ -36,10 +38,13 @@ struct PassRules {
 // `phase` is observational only for series pricing (a prefill point prices an
 // identical decode stage); whole-layer/wall block samples match on it, so the
 // caller sets the pass's real phase (the split leaves the default).
+// `attention_work` overrides the single-pass pair count when set (used for
+// fused_decode launches keyed on (R, A)).
 struct PassShape {
   int context_pos = 0;  // first row's context position
   int rows = 0;         // rows this pass computes
   WorkPhase phase = WorkPhase::prefill;
+  std::optional<double> attention_work;  // optional exact A for fused_decode launches
   bool operator==(const PassShape&) const = default;
 };
 
@@ -48,15 +53,33 @@ struct PassList {
   bool operator==(const PassList&) const = default;
 };
 
+// One pass step produced by the single shared prefill splitter.
+struct PassStep {
+  int start = 0;     // aligned pass start (pos / align * align)
+  int end = 0;       // exclusive pass end (<= total_end)
+  int crossed = -1;  // cut inside (pos, end) whose snapshot is kept, else -1
+  bool operator==(const PassStep&) const = default;
+};
+
+// Base-grid pass end shared by Engine::prefill_end, Engine::active_prefill_end,
+// and next_prefill_pass: honors align, max_rows, and Class-K base_chunk tail
+// preservation without absorbing a <= FLYX_MAX_ROWS remnant past next_cut.
+int base_prefill_end(int pos, int total_end, int width, int next_cut, const PassRules& rules);
+
+// Single shared prefill pass step from `pos` within [pos, total_end): honors
+// align, max_rows, Class-K base_chunk preservation, cuts with max_snap_lag,
+// and fresh_passes / first_long_pass.
+PassStep next_prefill_pass(int pos, int total_end, int width, const PassRules& rules,
+                           std::span<const int> cuts = {}, bool has_prefill_snapshot = false);
+
 // One contiguous (context_pos, rows) span in passes of `width`, applying the
 // hard rules above. Empty where the span or width is not positive (refuse).
 inline const char* split_passes_implementation_name() { return "today_hard_rules"; }
 PassList split_passes(int context_pos, int rows, int width, const PassRules& rules);
 
 // WorkKey wrapper: `single` recovers c from A (A = r*c + r(r+1)/2, exact);
-// `fused_decode` splits R rows at the rows-weighted mean context — pass
-// boundaries depend only on R and the width, never on context, so the mean
-// keeps them exact (per-request contexts differ, but boundaries do not).
+// `fused_decode` splits R rows and carries exact attention_work A on the
+// launch (never collapsing A to a mean context).
 PassList split_passes(const WorkKey& key, const OffloadPlan& plan, const PassRules& rules);
 
 }  // namespace flyx::plan

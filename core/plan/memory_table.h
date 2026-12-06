@@ -502,6 +502,13 @@ class MemoryTable {
   MemoryTable(MemoryTable&&) = default;
   MemoryTable& operator=(MemoryTable&&) = default;
   std::optional<MemoryNeeded> memory_needed(const QuoteRequest& req, std::string* refuse_reason) const;
+  // Authoritative L2 bills for the candidate source (section 13): the stored
+  // issued bills (quote_id -> bill) this table quoted from backend facts, plus
+  // the last coherent resource snapshot. Backend-free reads over cached facts;
+  // no backend calls, no clocks.
+  std::vector<MemoryNeeded::CandidateQuote> issued_bills() const;
+  std::optional<AvailableMemory> cached_resources() const;
+  const std::vector<MemoryEntry>& entries() const { return entries_; }
   bool apply_plan(
       uint64_t quote_version, const std::string& quote_id,
       const std::function<bool()>& barrier_held,
@@ -529,7 +536,6 @@ class MemoryTable {
   void advance_quote_version();
   std::optional<MemoryNeeded> memory_needed_many(const std::vector<QuoteRequest>& reqs,
                                                  std::string* refuse_reason) const;
-  std::vector<MemoryEntry> entries() const { return entries_; }
   void set_entries(std::vector<MemoryEntry> entries) {
     entries_ = std::move(entries);
     advance_epoch();

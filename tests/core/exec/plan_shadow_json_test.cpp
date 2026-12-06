@@ -95,8 +95,52 @@ int main() {
                 j.find("attn_gpu") != std::string::npos && j.find("has_enough_samples") != std::string::npos,
             "populated measured_time_diff is emitted with compared_with, stage, and has_enough_samples");
     }
+    // Untouched record emits no picked_plan key (default telemetry unchanged).
+    check(plan_record_json(PlanRecord{}, false) == "null", "absent record stays null");
   }
 
+  {  // Picked OffloadPlan plus price parts and seam names (Commit 6).
+    PlanRecord r;
+    r.present = true;
+    r.picked_plan.attempted = true;
+    r.picked_plan.picked = true;
+    r.picked_plan.plan.experts_per_layer = 4;
+    r.picked_plan.plan.rows_per_pass = 256;
+    r.picked_plan.total_ms = 60.0;
+    r.picked_plan.move_out_ms = 5.0;
+    r.picked_plan.pass_ms = 50.0;
+    r.picked_plan.move_back_ms = 5.0;
+    r.picked_plan.runner_up_hi = 70.0;
+    r.picked_plan.runner_up_lo = 65.0;
+    r.picked_plan.seams.table = plan::PlanTable::implementation_name();
+    r.picked_plan.seams.choose = plan::choose_implementation_name();
+    for (const bool compact : {false, true}) {
+      const std::string j = plan_record_json(r, compact);
+      check(j.find("\"picked_plan\"") != std::string::npos, "picked plan emits its key");
+      check(j.find("\"picked\":true") != std::string::npos, "picked flag true");
+      check(j.find("\"experts_per_layer\":4") != std::string::npos, "picked plan carries experts");
+      check(j.find("\"rows_per_pass\":256") != std::string::npos, "picked plan carries width");
+      check(j.find("\"total_ms\":60") != std::string::npos, "picked plan carries total");
+      check(j.find("\"move_out_ms\":5") != std::string::npos, "picked plan carries move out");
+      check(j.find("\"pass_ms\":50") != std::string::npos, "picked plan carries passes");
+      check(j.find("\"move_back_ms\":5") != std::string::npos, "picked plan carries move back");
+      check(j.find("\"runner_up_hi\":70") != std::string::npos, "picked plan carries runner-up hi");
+      check(j.find("\"runner_up_lo\":65") != std::string::npos, "picked plan carries runner-up lo");
+      check(j.find("cells_plus_bisection") != std::string::npos, "picked plan carries table seam name");
+      check(j.find("lowest_total_price") != std::string::npos, "picked plan carries choose seam name");
+    }
+    const std::string text = plan_record_text(r);
+    check(text.find("picked E4/R256") != std::string::npos, "picked plan text names the plan");
+    check(text.find("whole 60") != std::string::npos, "picked plan text carries the total");
+    PlanRecord s;
+    s.present = true;
+    s.picked_plan.attempted = true;
+    s.picked_plan.refusal = "unmeasured scope: k never measured";
+    const std::string jq = plan_record_json(s, false);
+    check(jq.find("\"picked\":false") != std::string::npos, "refusal keeps picked false");
+    check(jq.find("never measured") != std::string::npos, "refusal names the missing scope");
+    check(plan_record_text(s).find("refused") != std::string::npos, "refusal text names the refusal");
+  }
 
   {  // Opt-in without a real new-planner result stays unknown, never copying.
     PlanRecord r;
@@ -1516,6 +1560,28 @@ int main() {
                 nf_json.find("\"has_full_width_sample\":false") != std::string::npos &&
                 nf_text.find("no full-width sample") != std::string::npos,
             "Finding 4: PlanShadow publishes has_full_width_sample=false in JSON and text without Engine accessors");
+      check(rec_obs.picked_plan.attempted && !rec_obs.picked_plan.picked && !rec_obs.picked_plan.refusal.empty() &&
+                std::string(rec_obs.picked_plan.seams.candidate_source) ==
+                    plan::CandidateSource::implementation_name() &&
+                plan_record_json(rec_obs, false).find("\"picked_plan\"") != std::string::npos,
+            "Commit 6: PlanShadow::end attempts PlanTable pick under FLYX_USE_NEW_PLANNER and logs refusal/seams");
+    }
+    {
+#if defined(_WIN32)
+      _putenv_s(env::kUseNewPlanner, "");
+#else
+      unsetenv(env::kUseNewPlanner);
+#endif
+      PlanShadow ps_off;
+      ls.resident_experts = 0;
+      if (ps_off.init(ls)) {
+        ps_off.set_shadow_snapshot(obs_snap);
+        auto b_off = ps_off.begin(&api, fake_bm, 0, 16, 1, nullptr);
+        auto rec_off = ps_off.end(&api, fake_bm, b_off, 0, 16, 1, 1.0, 1, 1, 1, 16.0);
+        check(!rec_off.picked_plan.attempted &&
+                  plan_record_json(rec_off, false).find("\"picked_plan\"") == std::string::npos,
+              "Commit 6: default OFF path leaves picked_plan unattempted and omitted from JSON");
+      }
     }
   }
 

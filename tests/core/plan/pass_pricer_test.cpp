@@ -47,8 +47,9 @@ std::optional<interfaces::LayerWork> fake_dense(int layer, const interfaces::Lay
   gpu.dims = dims();
   w.stages.push_back(gpu);
   if (in.expert_rows != nullptr && size_t(in.layer_index) < in.expert_rows->rows_per_expert.size()) {
-    for (const double r : in.expert_rows->rows_per_expert[size_t(in.layer_index)]) {
-      if (r > 0) {
+    const auto& rows_vec = in.expert_rows->rows_per_expert[size_t(in.layer_index)];
+    for (int e : in.placement.cold_expert_indices) {
+      if (e >= 0 && size_t(e) < rows_vec.size() && rows_vec[size_t(e)] > 0) {
         interfaces::WorkStage read;
         read.stage_id = "moe_cold_read";
         read.device = interfaces::WorkStage::Device::pcie_h2d;
@@ -71,25 +72,27 @@ plan::SpeedTable priced_speed() {
   plan::SpeedTable s;
   s.version = 7;
   std::string diag;
-  plan::MeasurementSeries gemm;
-  gemm.varies = plan::MeasurementSeries::Varies::rows;
-  gemm.precision = FLYX_DT_BF16;
-  gemm.device = interfaces::WorkStage::Device::gpu;
-  gemm.kernel = "fake_gemm";
-  gemm.dims = dims();
-  gemm.cpu_threads = 8;
-  gemm.fixed_context_pos = 0;
-  for (int rows : {1, 2, 4}) {
-    plan::MeasurementSeries::Point p;
-    p.rows = rows;
-    p.context_pos = 0;
-    p.work = double(rows) * 1000.0;
-    p.min_ms = 0.1 * rows;
-    p.max_ms = 0.1 * rows;
-    p.sample_count = 4;
-    gemm.points.push_back(p);
+  for (int ctx : {0, 2}) {
+    plan::MeasurementSeries gemm;
+    gemm.varies = plan::MeasurementSeries::Varies::rows;
+    gemm.precision = FLYX_DT_BF16;
+    gemm.device = interfaces::WorkStage::Device::gpu;
+    gemm.kernel = "fake_gemm";
+    gemm.dims = dims();
+    gemm.cpu_threads = 8;
+    gemm.fixed_context_pos = ctx;
+    for (int rows : {1, 2, 4}) {
+      plan::MeasurementSeries::Point p;
+      p.rows = rows;
+      p.context_pos = ctx;
+      p.work = double(rows) * 1000.0;
+      p.min_ms = 0.1 * rows;
+      p.max_ms = 0.1 * rows;
+      p.sample_count = 4;
+      gemm.points.push_back(p);
+    }
+    check(plan::insert_measurement_series(s, gemm, &diag), "gemm series inserts");
   }
-  check(plan::insert_measurement_series(s, gemm, &diag), "gemm series inserts");
   plan::MeasurementSeries read;
   read.varies = plan::MeasurementSeries::Varies::bytes;
   read.device = interfaces::WorkStage::Device::pcie_h2d;
@@ -163,9 +166,12 @@ void expert_bound_flows_into_price() {
   // 4 cold reads at 1 MiB each (0.05 ms) + 16-row gemm (1.6 ms).
   check(near(wide.ms, 1.6 + 4 * 0.05), "physical bound reads all cold experts");
   check(wide.proven, "bound routing proves like measurement");
-  pricer.record_expert_touch(0, 4, plan::ExpertTouchPoint{16, 1, 4.0});
+  pricer.record_expert_touch(0, 4, plan::ExpertTouchPoint{16, 0, 0.0, 1});
+  const plan::PricedTime one_obs = pricer.pass_time(plan(4, 64), plan::PassShape{0, 16});
+  check(one_obs.ok && near(one_obs.ms, wide.ms), "single-unit all-resident point never lowers cold reads");
+  pricer.record_expert_touch(0, 4, plan::ExpertTouchPoint{16, 2.0, 8.0, 1});  // sample_count=2 mean: D=1, T=4
   const plan::PricedTime tight = pricer.pass_time(plan(4, 64), plan::PassShape{0, 16});
-  check(tight.ok && near(tight.ms, 1.6 + 0.05), "measured tightening drops untouched reads");
+  check(tight.ok && near(tight.ms, 1.6 + 0.05), "measured >=2-unit mean drops untouched reads");
   check(tight.ms < wide.ms, "measured points tighten, never loosen");
 }
 
@@ -202,11 +208,62 @@ void buffer_and_order() {
         "the table records which implementation built it");
 }
 
+void hot_resident_and_l2_overlay() {
+  // Blocking #5a: fully resident MoE still populates hot resident expert rows.
+  plan::BakedState b = baked(8, 2, 8);
+  double hot_rows_seen = 0;
+  bool upload_seen = false;
+  bool write_kv_seen = false;
+  b.layer_static[0].write_kv_to_host = true;
+  b.residency[0].dense_on_device = false;
+  b.layer_upload_quotes = {plan::LayerUploadQuote{8, 0, false, false, double(16 << 20), std::nullopt, std::nullopt}};
+  auto inspect = [&](int layer, const interfaces::LayerWorkInput& in) -> std::optional<interfaces::LayerWork> {
+    if (in.expert_rows && size_t(layer) < in.expert_rows->rows_per_expert.size()) {
+      for (int e : in.placement.gpu_experts) {
+        hot_rows_seen += in.expert_rows->rows_per_expert[size_t(layer)][size_t(e)];
+      }
+    }
+    if (in.placement.stream_weights && in.placement.weight_upload_bytes.has_value() &&
+        *in.placement.weight_upload_bytes == double(16 << 20)) {
+      upload_seen = true;
+    }
+    if (in.placement.write_kv_to_host) write_kv_seen = true;
+    interfaces::LayerWork w = *fake_dense(layer, in);
+    if (in.placement.stream_weights && in.placement.weight_upload_bytes.has_value()) {
+      interfaces::WorkStage up;
+      up.stage_id = "upload_layer_weights";
+      up.device = interfaces::WorkStage::Device::pcie_h2d;
+      up.precision = FLYX_DT_BF16;
+      up.kernel = "layer_upload";
+      up.bytes = *in.placement.weight_upload_bytes;
+      up.pinned_host = !in.placement.weight_pageable_host;
+      up.dims = dims();
+      up.is_weight_upload_group = true;
+      w.stages[0].depends_on.push_back(1);
+      w.stages.push_back(up);
+    }
+    return w;
+  };
+  plan::PassPricer pricer(b, priced_speed(), plan::BatchKind::single, inspect, 1);
+  plan::OffloadPlan pass_by = plan(8, 2);
+  pass_by.order = interfaces::PrefillOrder::pass_by_pass;
+  plan::OffloadPlan lbl = plan(8, 2);
+  lbl.order = interfaces::PrefillOrder::layer_by_layer;
+  const std::vector<plan::PassShape> passes = {plan::PassShape{0, 2}, plan::PassShape{2, 2}};
+  const plan::PricedTime tp = pricer.passes_time(pass_by, passes);
+  check(tp.ok && hot_rows_seen > 0.0 && upload_seen && write_kv_seen,
+        "Blocking #4/#5a: hot resident rows, L2 LayerUploadQuote, and write_kv_to_host wired");
+  const plan::PricedTime tl = pricer.passes_time(lbl, passes);
+  check(tl.ok && tl.ms < tp.ms,
+        "Blocking #4: scheduling complete pass list amortizes weight upload under layer_by_layer");
+}
+
 }  // namespace
 
 int main() {
   dense_pass_prices();
   expert_bound_flows_into_price();
   buffer_and_order();
+  hot_resident_and_l2_overlay();
   return flyx::test::finish("pass_pricer_test");
 }

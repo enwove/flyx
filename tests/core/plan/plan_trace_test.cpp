@@ -40,7 +40,7 @@ plan::SpeedTable speed() {
   plan::SpeedTable s;
   s.version = 11;
   std::string diag;
-  for (int ctx : {0, 2}) {
+  for (int ctx = 0; ctx <= 4; ++ctx) {
     plan::MeasurementSeries ms;
     ms.varies = plan::MeasurementSeries::Varies::rows;
     ms.precision = FLYX_DT_BF16;
@@ -85,11 +85,13 @@ void table_built_record_is_complete() {
   plan::SpeedTable s = speed();
   plan::TimeSource time(s, plan::BatchKind::single);
   plan::PassPricer pricer(b, s, plan::BatchKind::single, fake, 1);
-  plan::MoveCost moves(time, 0.0);
+  plan::MoveCost moves(time);
   plan::PlanDomain domain;
   domain.kind = plan::BatchKind::single;
   domain.rows_max = 4;
-  domain.ctx_max = 0;
+  domain.ctx_max = 4;
+  domain.t_price_ms = 0.0001;
+  domain.collect_trace = true;
   std::string missing;
   auto table = plan::PlanTable::build(domain, {stay}, pricer, moves, plan::choose, &missing, "fake-run");
   check(table.has_value(), "fake-data table builds (" + missing + ")");
@@ -115,7 +117,11 @@ void table_built_record_is_complete() {
             has(j, "cells_plus_bisection"),
         "every seam's implementation name recorded");
   check(has(j, "\"row_breakpoints\"") && has(j, "\"ctx_breakpoints\""), "breakpoints on each axis");
+  check(has(j, "\"k_survivors\":") && has(j, "\"t_price_ms\":") && has(j, "\"budget_ms\":"),
+        "K, t_price_ms, and budget_ms recorded");
   check(has(j, "\"cells\"") && has(j, "\"bounds\"") == false, "cells listed");
+  check(has(j, "\"survivors\"") && has(j, "\"dropped\"") && has(j, "\"best_hi\""),
+        "survivors, dropped, and best_hi per cell");
   check(has(j, "\"plan\"") && has(j, "\"price\"") && has(j, "\"price_parts\"") && has(j, "\"move_out\"") &&
             has(j, "\"passes\"") && has(j, "\"move_back\""),
         "winning plan, price, and price parts per cell");
@@ -132,23 +138,30 @@ void lookup_and_refusal_records() {
   plan::BakedState b = baked();
   plan::OffloadPlan p;
   p.rows_per_pass = 2;
-  b.cached_graph_plans = {p};
+  plan::OffloadPlan p2 = p;
+  p2.rows_per_pass = 4;
+  b.cached_graph_plans = {p, p2};
   plan::SpeedTable s = speed();
   plan::TimeSource time(s, plan::BatchKind::single);
   plan::PassPricer pricer(b, s, plan::BatchKind::single, fake, 1);
-  plan::MoveCost moves(time, 0.0);
+  plan::MoveCost moves(time);
   plan::PlanDomain domain;
   domain.kind = plan::BatchKind::single;
   domain.rows_max = 4;
-  domain.ctx_max = 0;
-  auto table = plan::PlanTable::build(domain, {p}, pricer, moves);
+  domain.ctx_max = 4;
+  domain.t_price_ms = 0.00001;
+  domain.collect_trace = true;
+  auto table = plan::PlanTable::build(domain, {p, p2}, pricer, moves);
   check(table.has_value(), "table builds");
   if (!table) return;
   const plan::WorkKey key = plan::make_single_key(3, 0);
-  const plan::PlanCell* cell = plan::find_cell(*table, key);
-  check(cell != nullptr, "lookup hits a cell");
-  if (!cell) return;
-  const std::string j = plan::format_lookup_trace(*table, plan::BatchKind::single, 0, 3, key, *cell, 1.5);
+  plan::PickScratch scratch;
+  table->init_scratch(scratch);
+  const plan::PickedPlan picked = plan::pick_offload_plan(*table, key, scratch);
+  check(picked.plan != nullptr && scratch.cell != nullptr, "lookup hits a cell");
+  if (!scratch.cell) return;
+  const std::string j =
+      plan::format_lookup_trace(*table, plan::BatchKind::single, 0, 3, key, *scratch.cell, 1.5, &scratch);
   check(has(j, "\"type\":\"lookup\"") && has(j, "\"single\""), "lookup kind");
   check(has(j, "\"context\":0") && has(j, "\"rows\":3"), "lookup input context and rows");
   check(has(j, "\"attention_work\":6"), "WorkKey (R, A)");

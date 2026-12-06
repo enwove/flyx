@@ -17,22 +17,28 @@
 
 namespace flyx::plan {
 
-// Move cost seam (section 13). move(A -> A) = 0 when the plan's graph is
-// already cached; a plan without a cached graph pays graph_capture_ms once.
+// Move cost seam (section 13). Outward A -> B: residency_change_ms +
+// graph_capture_ms once when the destination plan lacks a cached graph or
+// the move invalidates graphs. Return B -> R0: 0 when B has R0's residency,
+// else residency_change_ms + graph_capture_ms only if the return invalidates
+// graphs or R0 lacks a cached graph (never checks the departing plan's cache
+// and never double-charges).
 class MoveCost {
  public:
   static const char* implementation_name();  // recorded in PlanTable, printed in logs/trace
 
-  MoveCost(const TimeSource& time, double graph_capture_ms);
+  explicit MoveCost(const TimeSource& time);
 
-  // Residency part plus graph capture. Missing L2 move bytes refuse naming
-  // the pair; an unmeasured residency series refuses naming its scope.
+  void rebind(const TimeSource& time) { time_ = &time; }
+
+  // Residency part plus graph capture validated through TimeSource. Missing
+  // L2 move bytes refuse naming the pair; an unmeasured residency or capture
+  // cost refuses naming its scope.
   PricedTime ms(const BakedState& from, const OffloadPlan& to) const;
   PricedTime ms(const OffloadPlan& from, const BakedState& to) const;
 
  private:
   const TimeSource* time_ = nullptr;
-  double graph_capture_ms_ = 0;
 };
 
 }  // namespace flyx::plan

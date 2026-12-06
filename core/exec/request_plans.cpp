@@ -35,6 +35,7 @@
 #include "core/os/path.h"
 #include "core/plan/memory_table.h"
 #include "core/plan/offload_plan.h"
+#include "core/plan/split_passes.h"
 #include "core/plan/residency_fitter.h"
 #include "core/session/session.h"
 
@@ -1948,17 +1949,10 @@ void Engine::note_live_plan_applied() {
 int Engine::active_prefill_end(const Session& s, int pos, int tokens, int next_cut) const {
   const int wide = active_prefill_chunk(s);
   if (wide <= s.pass_rows()) return prefill_end(pos, tokens, next_cut, s.pass_rows());
-  const int base = prefill_base();
-  const int start = pos / prefill_align_ * prefill_align_;
-  const int limit = start + std::min(wide, tokens - start);
-  int end = start + std::min(base, tokens - start);
-  // Class K: preserve any original <= FLYX_MAX_ROWS short tail on the base grid, matching widen_prefill/prefill_end.
-  while (end - pos > FLYX_MAX_ROWS && end < limit && end < next_cut) {
-    const int next = end + std::min(base, tokens - end);
-    if (next > limit || std::min(next, next_cut) - end <= FLYX_MAX_ROWS) break;
-    end = next;
-  }
-  return end;
+  plan::PassRules rules;
+  rules.align = prefill_align_;
+  rules.base_chunk = prefill_base();
+  return plan::base_prefill_end(pos, tokens, wide, next_cut, rules);
 }
 
 flyx_seq_limits Engine::pass_limits(Session& s) const {

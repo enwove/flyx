@@ -181,4 +181,17 @@ TransferBound TimeSource::residency_change_ms(ResidencySeries::Direction directi
   return out;
 }
 
+TransferBound TimeSource::graph_capture_ms() const {
+  TransferBound out;
+  if (!speed_ || !is_measured_fixed_cost(speed_->graph_capture_ms)) {
+    out.missing = "unmeasured scope: fixed cost graph_capture_ms";
+    return out;
+  }
+  out.ok = true;
+  out.ms = speed_->graph_capture_ms.value;
+  out.sample_count = speed_->graph_capture_ms.sample_count;
+  out.basis = "measured fixed cost";
+  return out;
+}
+
 }  // namespace flyx::plan

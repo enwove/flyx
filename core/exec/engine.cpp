@@ -37,8 +37,11 @@
 #include "core/plan/load_fit.h"
 #include "core/plan/memory_table.h"
 #include "core/plan/pass_width.h"
+#include "core/plan/baked_state.h"
+#include "core/plan/candidate_source.h"
 #include "core/plan/offload_plan.h"
 #include "core/plan/residency_fitter.h"
+#include "core/plan/split_passes.h"
 #include "core/resources/core_ledger.h"
 #include "core/speculation/calibrate.h"
 
@@ -1256,18 +1259,11 @@ bool Engine::widen_prefill(const plan::KvTiers& tiers, int keep_sessions, int& r
 }
 
 int Engine::prefill_end(int pos, int tokens, int next_cut, int most) const {
-  const int start = pos / prefill_align_ * prefill_align_;
-  const int limit = start + std::min(most > 0 ? std::min(most, prefill_chunk_) : prefill_chunk_, tokens - start);
-  if (!unmerged_chunk_) return limit;
-  int end = start + std::min(unmerged_chunk_, tokens - start);
-  // Class K covers passes longer than a round. Preserve each original short tail, including
-  // one created by a checkpoint or a reused prefix. Only the last joined pass can contain a cut.
-  while (end - pos > FLYX_MAX_ROWS && end < limit && end < next_cut) {
-    const int next = end + std::min(unmerged_chunk_, tokens - end);
-    if (next > limit || std::min(next, next_cut) - end <= FLYX_MAX_ROWS) break;
-    end = next;
-  }
-  return end;
+  plan::PassRules rules;
+  rules.align = prefill_align_;
+  rules.base_chunk = unmerged_chunk_;
+  if (most > 0) rules.max_rows = most;
+  return plan::base_prefill_end(pos, tokens, prefill_chunk_, next_cut, rules);
 }
 
 bool Engine::give_back() {
@@ -6389,15 +6385,22 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           std::string new_reason;
           if (const auto new_quote = new_table.memory_needed(new_req, &new_reason)) {
             // L3 unit pricing (PlanTable::build + pick_offload_plan) lands in Step
-            // 4; until then the load-time shadow stops at the L2 byte truth.
+            // 4; until then the load-time shadow stops at the L2 byte truth plus
+            // the unit-candidate enumeration (telemetry-only).
+            plan::BakedState baked_lite;
+            baked_lite.shared_row_buffers = std::max(1, prefill_chunk_);
+            std::string enum_reason;
+            const auto unit_candidates = plan::CandidateSource::enumerate(baked_lite, new_table, &enum_reason);
             // Shadow only (telemetry-only): the load's placement stands; the
             // apply_candidate handoff skeleton is prepared here (admission
             // credential shape) but never moves on this path; Track D owns
             // the real move.
             if (opt_.verbose)
-              log::info("flyx: new planner shadow (telemetry-only): %llu L2 candidates quoted (%s)",
+              log::info("flyx: new planner shadow (telemetry-only): %llu L2 candidates quoted, %llu unit candidates (%s)",
                         static_cast<unsigned long long>(new_quote->candidates.size()),
-                        new_reason.empty() ? "quoted" : new_reason.c_str());
+                        static_cast<unsigned long long>(unit_candidates.size()),
+                        new_reason.empty() ? (enum_reason.empty() ? "quoted" : enum_reason.c_str())
+                                           : new_reason.c_str());
           } else if (opt_.verbose) {
             log::info("flyx: new planner shadow: no quote (%s)", new_reason.c_str());
           }

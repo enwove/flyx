@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 #include "core/interfaces/layer_work.h"
@@ -22,6 +23,31 @@
 #include "core/plan/split_passes.h"
 #include "core/plan/time_source.h"
 namespace flyx::plan {
+
+// Plain-data breakpoint summary extracted by PassPricer for PlanTable::build
+// (keeps PlanTable from reaching into TimeSource internals).
+struct SeriesBreakpoint {
+  bool is_rows = true;  // true: rows-varying; false: context_length-varying
+  int fixed_rows = 0;
+  int fixed_context_pos = 0;
+  std::vector<int> rows;
+  std::vector<int> context_lengths;
+};
+
+// Plain-data series trace extracted by PassPricer when plan trace is ON.
+struct SeriesTraceEntry {
+  std::string scope;
+  std::string axis;
+  struct Point {
+    double work = 0;
+    double min_ms = 0;
+    double max_ms = 0;
+    int sample_count = 0;
+    bool operator==(const Point&) const = default;
+  };
+  std::vector<Point> points;
+  bool operator==(const SeriesTraceEntry&) const = default;
+};
 
 // One pass's price: milliseconds or the exact missing scopes. proven=false
 // (an estimate anywhere, or a single-sample price) never authorizes execution.
@@ -56,22 +82,31 @@ class PassPricer {
 
   PassPricer(const BakedState& baked, const SpeedTable& speed, BatchKind kind, LayerWorkFn layer_work,
              std::optional<int> buffer_count = std::nullopt, PassDtypes dtypes = PassDtypes{});
+  PassPricer(const PassPricer& o);
+  PassPricer& operator=(const PassPricer& o);
+  PassPricer(PassPricer&& o) noexcept;
+  PassPricer& operator=(PassPricer&& o) noexcept;
+  ~PassPricer() = default;
+
+  void rebind_baked(const BakedState& baked) { baked_ = &baked; }
 
   // Router-hit recording hook (fill-as-run feeds it from Step 4; tests feed it
-  // directly). Tightens the expert-touch bound; never loosens it.
+  // directly). Enters pricing once >= 2 units are recorded at that row count.
   void record_expert_touch(int layer, int resident_experts, const ExpertTouchPoint& point);
 
-  // pass_time(P, shape): per-layer LayerWorkInput from layer_inputs_for (plan
-  // field to model input), expert rows from the section-6 bound (Commit 2
-  // seam), stages scheduled by dependencies; each stage's time is the two-rule
-  // bound from its KernelScope/TransferScope series. Shared RAM bandwidth
-  // applies where CPU expert work and DMA overlap (from the schedule).
-  // layer_by_layer order streams each non-resident layer once across all
-  // passes (stage flags; no special case here). bounds_out (null: skip)
-  // receives the per-stage bounds behind the price, for the plan trace.
+  // Prices the COMPLETE pass list in one schedule (preserving layer_by_layer
+  // weight upload amortization and cross-pass KV dependencies).
+  PricedTime passes_time(const OffloadPlan& plan, std::span<const PassShape> passes,
+                         std::vector<StageTimeBound>* bounds_out = nullptr) const;
+
+  // Single-pass convenience forwarding to passes_time({shape}).
   PricedTime pass_time(const OffloadPlan& plan, const PassShape& shape,
                        std::vector<StageTimeBound>* bounds_out = nullptr) const;
 
+  // Plain-data breakpoints and series traces (keeps PlanTable free of TimeSource reach-ins).
+  std::vector<SeriesBreakpoint> breakpoints() const;
+  std::vector<SeriesTraceEntry> series_traces() const;
+  BatchKind batch_kind() const { return time_.kind(); }
   const TimeSource& time_source() const { return time_; }
   const BakedState& baked() const { return *baked_; }
 
@@ -79,6 +114,7 @@ class PassPricer {
   const BakedState* baked_ = nullptr;
   SpeedTable filtered_speed_;
   TimeSource time_;
+  std::vector<LogicalMeasurementSeries> series_index_;
   LayerWorkFn layer_work_;
   ExpertTouchSource touch_;
   std::optional<int> buffer_count_;

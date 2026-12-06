@@ -81,7 +81,7 @@ plan::SpeedTable priced_speed() {
 struct Fixture {
   explicit Fixture(plan::BakedState b)
       : baked(std::move(b)), speed(priced_speed()), time(speed, plan::BatchKind::single),
-        pricer(baked, speed, plan::BatchKind::single, fake, 1), moves(time, 400.0) {}
+        pricer(baked, speed, plan::BatchKind::single, fake, 1), moves(time) {}
   plan::BakedState baked;
   plan::SpeedTable speed;
   plan::TimeSource time;

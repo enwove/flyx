@@ -57,6 +57,10 @@ std::string format_table_built_trace(const PlanTable& table, double build_ms) {
   j += ",\"kind\":\"" + std::string(table.domain.kind == BatchKind::single ? "single" : "fused_decode") + "\"";
   j += ",\"domain\":{\"rows_max\":" + std::to_string(table.domain.rows_max) +
        ",\"ctx_max\":" + std::to_string(table.domain.ctx_max) + "}";
+  j += ",\"k_survivors\":" + std::to_string(table.k_survivors);
+  j += ",\"t_price_ms\":" + num(table.domain.t_price_ms);
+  j += ",\"shortest_unit_ms\":" + num(table.shortest_unit_ms);
+  j += ",\"budget_ms\":" + num(table.budget_ms);
   // Baked state.
   j += ",\"baked\":{\"residency\":[";
   for (size_t i = 0; i < table.baked.residency.size(); ++i) {
@@ -99,19 +103,34 @@ std::string format_table_built_trace(const PlanTable& table, double build_ms) {
     j += std::to_string(table.ctx_edges[i]);
   }
   j += "]";
-  // Leaves.
+  // Leaves (reachable cells with survivors and dropped records).
   j += ",\"cells\":[";
   bool first = true;
   for (const auto& n : table.nodes) {
-    if (!n.leaf) continue;
+    if (!n.leaf || n.cell.unreachable) continue;
     if (!first) j += ",";
     first = false;
     const PlanCell& c = n.cell;
     j += "{\"rows\":[" + std::to_string(c.rows_lo) + "," + std::to_string(c.rows_hi) + "],\"ctx\":[" +
-         std::to_string(c.ctx_lo) + "," + std::to_string(c.ctx_hi) + "],\"plan\":" + plan_json(c.plan) +
-         ",\"price\":" + num(c.price) + ",\"price_parts\":{\"move_out\":" + num(c.move_out_ms) +
-         ",\"passes\":" + num(c.pass_ms) + ",\"move_back\":" + num(c.move_back_ms) +
-         "},\"runner_up_hi\":" + num(c.runner_up_hi) + ",\"runner_up_lo\":" + num(c.runner_up_lo) + "}";
+         std::to_string(c.ctx_lo) + "," + std::to_string(c.ctx_hi) + "],\"best_hi\":" + num(c.best_hi) +
+         ",\"plan\":" + plan_json(c.plan) + ",\"price\":" + num(c.price) +
+         ",\"price_parts\":{\"move_out\":" + num(c.move_out_ms) + ",\"passes\":" + num(c.pass_ms) +
+         ",\"move_back\":" + num(c.move_back_ms) + "},\"runner_up_hi\":" + num(c.runner_up_hi) +
+         ",\"runner_up_lo\":" + num(c.runner_up_lo) + ",\"survivors\":[";
+    for (size_t i = 0; i < c.survivors.size(); ++i) {
+      if (i) j += ",";
+      const auto& s = c.survivors[i];
+      j += "{\"plan\":" + plan_json(s.plan) + ",\"price_lo\":" + num(s.price_lo) +
+           ",\"price_hi\":" + num(s.price_hi) + "}";
+    }
+    j += "],\"dropped\":[";
+    for (size_t i = 0; i < c.dropped.size(); ++i) {
+      if (i) j += ",";
+      const auto& d = c.dropped[i];
+      j += "{\"plan\":" + plan_json(d.plan) + ",\"price_lo\":" + num(d.price_lo) +
+           ",\"best_hi\":" + num(d.best_hi) + ",\"reason\":\"" + json_escape(d.reason) + "\"}";
+    }
+    j += "]}";
   }
   j += "]";
   // Series read, with points.
@@ -142,17 +161,43 @@ std::string format_table_built_trace(const PlanTable& table, double build_ms) {
 }
 
 std::string format_lookup_trace(const PlanTable& table, BatchKind kind, int context_or_mean, int rows,
-                                const WorkKey& key, const PlanCell& cell, double lookup_us) {
+                                const WorkKey& key, const PlanCell& cell, double lookup_us,
+                                const PickScratch* scratch) {
   (void)table;
   std::string j = "{\"type\":\"lookup\"";
   j += ",\"kind\":\"" + std::string(kind == BatchKind::single ? "single" : "fused_decode") + "\"";
   j += ",\"input\":{\"context\":" + std::to_string(context_or_mean) + ",\"rows\":" + std::to_string(rows) + "}";
-  j += ",\"work_key\":{\"rows\":" + std::to_string(key.rows) + ",\"attention_work\":" + num(key.attention_work) + "}";
+  j += ",\"work_key\":{\"rows\":" + std::to_string(key.rows) +
+       ",\"context_length\":" + std::to_string(key.context_length) +
+       ",\"attention_work\":" + num(key.attention_work) + "}";
   j += ",\"cell\":{\"rows\":[" + std::to_string(cell.rows_lo) + "," + std::to_string(cell.rows_hi) + "],\"ctx\":[" +
        std::to_string(cell.ctx_lo) + "," + std::to_string(cell.ctx_hi) + "]}";
-  j += ",\"plan\":" + plan_json(cell.plan);
-  j += ",\"price_parts\":{\"move_out\":" + num(cell.move_out_ms) + ",\"passes\":" + num(cell.pass_ms) +
-       ",\"move_back\":" + num(cell.move_back_ms) + "},\"price\":" + num(cell.price);
+  const OffloadPlan* picked_plan = &cell.plan;
+  double total_ms = cell.price;
+  double move_out = cell.move_out_ms;
+  double pass_ms = cell.pass_ms;
+  double move_back = cell.move_back_ms;
+  if (scratch && scratch->picked_survivor_index >= 0 &&
+      size_t(scratch->picked_survivor_index) < cell.survivors.size()) {
+    picked_plan = &cell.survivors[size_t(scratch->picked_survivor_index)].plan;
+    total_ms = scratch->picked_total_ms;
+    move_out = scratch->picked_move_out_ms;
+    pass_ms = scratch->picked_pass_ms;
+    move_back = scratch->picked_move_back_ms;
+  }
+  j += ",\"plan\":" + plan_json(*picked_plan);
+  j += ",\"price_parts\":{\"move_out\":" + num(move_out) + ",\"passes\":" + num(pass_ms) +
+       ",\"move_back\":" + num(move_back) + "},\"price\":" + num(total_ms);
+  if (scratch && !scratch->evaluated.empty()) {
+    j += ",\"survivor_prices\":[";
+    for (size_t i = 0; i < scratch->evaluated.size(); ++i) {
+      if (i) j += ",";
+      const auto& ev = scratch->evaluated[i];
+      j += "{\"plan\":" + (ev.plan ? plan_json(*ev.plan) : std::string("null")) +
+           ",\"ok\":" + (ev.ok ? "true" : "false") + ",\"total_ms\":" + num(ev.total_ms) + "}";
+    }
+    j += "]";
+  }
   j += ",\"lookup_us\":" + num(lookup_us);
   j += "}\n";
   return j;

@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -22,15 +23,34 @@ struct LayerResidency {
   bool operator==(const LayerResidency&) const = default;
 };
 
-// Static per-layer model shape cached with the baked state (never a plan
-// field, never a decision): lets layer_inputs_for build canonical explicit
-// expert lists and lets the PassPricer form the section-6 bound without
-// reaching into the model.
+// Static per-layer model shape and L2 byte/tier facts cached with the baked
+// state (never a plan field, never a decision): lets layer_inputs_for build
+// canonical explicit expert lists and lets the PassPricer overlay L2-quoted
+// streaming bytes and memory classes without reaching into L2/models.
 struct LayerStatic {
   int experts = 0;               // routed experts of this MoE layer (0: dense)
   int top_k = 0;                 // routed experts each row touches (MoE layers)
   double kv_bytes_per_pos = 0;   // K/V bytes of one position of this layer
+  bool write_kv_to_host = false;     // newly generated KV writes to host (PCIe D2H)
+  bool weight_on_disk = false;       // non-resident weights live on disk
+  bool weight_pageable_host = false; // non-resident weights stage from pageable RAM
+  std::optional<double> stream_weight_bytes; // L2-quoted per-layer weight upload bytes
+  std::optional<double> host_staging_bytes;  // L2-quoted host staging bytes (when weight_on_disk)
+  std::optional<double> disk_read_bytes;     // L2-quoted disk read bytes (when weight_on_disk)
   bool operator==(const LayerStatic&) const = default;
+};
+
+// Per-(experts_per_layer, layer) L2 upload byte overlay when a plan changes
+// how much weight data a layer streams (populated from QuotedCandidate).
+struct LayerUploadQuote {
+  int experts_per_layer = 0;
+  int layer = 0;
+  bool weight_on_disk = false;
+  bool weight_pageable_host = false;
+  double weight_upload_bytes = 0;
+  std::optional<double> host_staging_bytes;
+  std::optional<double> disk_read_bytes;
+  bool operator==(const LayerUploadQuote&) const = default;
 };
 
 // One L2-quoted residency-pair move size (section 3): evict (device to host;
@@ -48,7 +68,8 @@ struct MoveByteQuote {
 };
 
 struct BakedState {
-  std::vector<LayerResidency> residency;  // R0: one LayerResidency per layer
+  std::vector<LayerResidency> residency;      // start residency (R0 today): one LayerResidency per layer
+  std::vector<LayerResidency> end_residency;  // target return residency (empty -> defaults to residency)
   std::vector<std::vector<int>> session_kv_layouts;  // per open session, per-layer kv_device_positions
   std::vector<LayerStatic> layer_static;  // per-layer static model shape
   uint64_t memory_table_version = 0;
@@ -59,12 +80,23 @@ struct BakedState {
   std::string drafter_config;
   // L2-quoted per-residency-pair move sizes (one entry per directed pair).
   std::vector<MoveByteQuote> move_bytes;
+  // L2-quoted per-(plan residency, layer) streaming byte overlays.
+  std::vector<LayerUploadQuote> layer_upload_quotes;
+  // The load's shared row buffers' width (prefill_chunk at load): a candidate
+  // wider than this needs row buffers of its own (own_row_buffers). 0 =
+  // unknown (candidates refuse: the flag changes execution).
+  int shared_row_buffers = 0;
   // Hard pass-splitting rules the price and the executor share (prefill_align,
   // seq_limits, fresh_passes/first_long_pass region).
   PassRules split_rules;
   // Plans with a captured CUDA graph: a plan in this set pays no graph
   // capture on a move to it (MoveCost). Compared by OffloadPlan equality.
   std::vector<OffloadPlan> cached_graph_plans;
+
+  const std::vector<LayerResidency>& effective_end_residency() const {
+    return end_residency.empty() ? residency : end_residency;
+  }
+
   bool operator==(const BakedState&) const = default;
 };
 

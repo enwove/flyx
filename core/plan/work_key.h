@@ -8,6 +8,7 @@
 // calls, no clocks.
 #pragma once
 
+#include <cstdint>
 #include <utility>
 #include <vector>
 
@@ -19,8 +20,9 @@ enum class BatchKind { single = 0, fused_decode = 1 };
 
 struct WorkKey {
   BatchKind kind = BatchKind::single;
-  int rows = 0;               // R: total rows of the unit
-  double attention_work = 0;  // A: attention over KV present plus causal pairs among new rows
+  int rows = 0;                // R: total rows of the unit
+  int64_t context_length = 0;  // single only: KV already present (0 for fused_decode)
+  double attention_work = 0;   // A: attention over KV present plus causal pairs among new rows
   bool operator==(const WorkKey&) const = default;
 };
 
@@ -35,6 +37,14 @@ inline WorkKey make_work_key(BatchKind kind, const std::vector<std::pair<int, in
     if (rows <= 0) continue;
     key.rows += rows;
     key.attention_work += double(rows) * double(context) + double(rows) * double(rows + 1) / 2.0;
+  }
+  if (kind == BatchKind::single && !requests.empty()) {
+    for (const auto& [rows, context] : requests) {
+      if (rows > 0) {
+        key.context_length = int64_t(context);
+        break;
+      }
+    }
   }
   return key;
 }

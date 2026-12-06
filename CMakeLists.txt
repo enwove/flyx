@@ -197,9 +197,9 @@ add_library(flyx_core STATIC
   core/plan/pass_width.cpp
   core/plan/plan_table.cpp
   core/plan/plan_trace.cpp
+  core/plan/candidate_source.cpp
   core/plan/layer_inputs.cpp
   core/plan/expert_touch.cpp
-  core/plan/layer_inputs.cpp
   core/plan/move_cost.cpp
   core/plan/offload_plan.cpp
   core/plan/pass_pricer.cpp

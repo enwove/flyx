@@ -18,6 +18,7 @@
 #include "core/plan/chooser.h"
 #include "core/plan/host_keep.h"
 #include "core/plan/memory_table.h"
+#include "core/plan/plan_table.h"
 #include "core/plan/series_bound.h"
 #include "flyx/backend_abi.h"
 
@@ -25,12 +26,13 @@ namespace flyx {
 
 // Per-request old-vs-new shadow comparison (behind FLYX_USE_NEW_PLANNER;
 // default path leaves it inactive and omits it from JSON so the default
-// telemetry stays unchanged). old_choice is the old chooser's pick (chosen),
-// new_choice the picked OffloadPlan's id once Step 4 wires the PlanTable pick
-// (empty until then), agrees is nullopt until a real comparison exists, status
-// is "unknown" (or "unavailable" with a reason) until then, and active marks
-// where the new planner ran. Never copies old_choice into new_choice
-// and never reports agrees true without a real pick.
+// telemetry stays unchanged). old_choice is the old chooser's pick (chosen);
+// new_choice stays empty until an old-vs-new comparison exists (the picked
+// plan itself logs in picked_plan below); agrees is nullopt until a real
+// comparison exists, status is "unknown" (or "unavailable" with a reason)
+// until then, and active marks where the new planner ran. Never copies
+// old_choice into new_choice and never reports agrees true without a real
+// comparison.
 struct PlannerComparison {
   std::string old_choice;
   std::string new_choice;
@@ -42,6 +44,25 @@ struct PlannerComparison {
   std::string placement_source = "unknown";  // "unknown", "estimated" (preflight estimate_load), or "observed"
   bool has_full_width_sample = true;
   bool operator==(const PlannerComparison&) const = default;
+};
+
+// The picked OffloadPlan plus its price parts and the seam implementation
+// names, as logged from the PlanTable (Commit 6 wires the PlanTable pick;
+// Step 4's measurement feeds it real numbers, until then the shadow records
+// refusals naming the missing scopes).
+struct PickedPlanLog {
+  bool attempted = false;  // the new-planner shadow attempted a pick
+  bool picked = false;     // a plan was picked (false: refusal, see reason)
+  plan::OffloadPlan plan;
+  double total_ms = 0;
+  double move_out_ms = 0;
+  double pass_ms = 0;
+  double move_back_ms = 0;
+  double runner_up_hi = -1;  // runner-up total at the upper corner (-1: none)
+  double runner_up_lo = -1;  // runner-up total at the lower corner (-1: none)
+  plan::PlanSeamNames seams;  // which implementation built every seam
+  std::string refusal;        // what refused (picked=false)
+  bool operator==(const PickedPlanLog&) const = default;
 };
 
 // One request's shadow record.
@@ -69,6 +90,10 @@ struct PlanRecord {
   double bus_cold = -1, bus_scan = -1, bus_exact = -1;
   std::vector<plan::Forecast> matched;   // every candidate, predicted from this request's measurements
   std::vector<plan::Forecast> at_start;  // ... from the basis it started with (empty for a process's first request)
+  // The picked OffloadPlan plus its price parts and seam names (Commit 6).
+  // Present once the PlanTable pick runs; empty until then (and always empty
+  // on the default path, so default telemetry JSON stays unchanged).
+  PickedPlanLog picked_plan;
   // rank_candidates' measured-vs-baseline diagnostics (formula gaps,
   // narrower/wider work-axis gaps, combined-step gaps): diagnosis flags only,
   // never ranking inputs. The picked OffloadPlan plus its price parts log here
