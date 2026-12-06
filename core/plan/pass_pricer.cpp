@@ -292,6 +292,7 @@ bool PassPricer::build_single_pass_work(const OffloadPlan& plan, const PassShape
     in.shape.kv_dtype = dtypes_.kv;
     if (!copy_fused_requests(*baked_, l, shape, in.shape, in.placement.host_kv_copy_bytes_per_pos, err)) return false;
     if (experts > 0) in.expert_rows = &routing;
+    in.stage_kernels_ref = stage_kernels_.empty() ? nullptr : &stage_kernels_;
     if (layer_work_into_) {
       if (!layer_work_into_(l, in, out_layers[size_t(l)], stage_pool) || !out_layers[size_t(l)].valid) return false;
     } else {
@@ -408,9 +409,7 @@ PricedTime PassPricer::passes_time(const OffloadPlan& plan, std::span<const Pass
         sc.work_input.placement.measured_gpu_pcie_kv_positions = input_ptr->measured_gpu_pcie_kv_positions;
         sc.work_input.placement.measured_cpu_positions = input_ptr->measured_cpu_positions;
       }
-      if (!stage_kernels_.empty() && sc.work_input.stage_kernels.size() != stage_kernels_.size()) {
-        sc.work_input.stage_kernels = stage_kernels_;
-      }
+      sc.work_input.stage_kernels_ref = stage_kernels_.empty() ? nullptr : &stage_kernels_;
       sc.work_input.shape.rows = shape.rows;
       sc.work_input.shape.context_pos = shape.context_pos;
       sc.work_input.shape.rows_per_pass = plan.rows_per_pass;

@@ -51,7 +51,8 @@ double elem_bytes(flyx_dtype dtype) {
 double resolved_or(double real, double derived) { return real >= 0 ? real : derived; }
 
 std::string_view lookup_stage_kernel(const interfaces::LayerWorkInput& in, const char* id) {
-  for (const auto& [stage, kernel] : in.stage_kernels) {
+  const auto& map = in.stage_kernels_ref ? *in.stage_kernels_ref : in.stage_kernels;
+  for (const auto& [stage, kernel] : map) {
     if (stage == id) return kernel;
   }
   return {};

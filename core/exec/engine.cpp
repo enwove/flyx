@@ -9171,8 +9171,8 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       if (!m) return std::nullopt;
       interfaces::LayerWorkInput full = in;
       full.layer_index = layer;
-      if (full.stage_kernels.empty() && !stage_kernels.empty()) {
-        full.stage_kernels = stage_kernels;
+      if (full.stage_kernels.empty() && !full.stage_kernels_ref && !stage_kernels.empty()) {
+        full.stage_kernels_ref = &stage_kernels;
       }
       interfaces::LayerWork lw = m->layer_work(full);
       if (!lw.valid) return std::nullopt;
@@ -9812,6 +9812,11 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
                                                 plan::choose, &ignored_post_missing, "load");
           rebuilt && rebuilt->valid) {
         new_planner_.single_plan_table = std::move(*rebuilt);
+      } else {
+        // Post-open backend split rules diverged from the pre-open table and
+        // rebuilding against the actual rules failed: invalidate the stale
+        // pre-open table so P7 never reads prices computed for old pass rules.
+        new_planner_.single_plan_table.reset();
       }
     }
   }

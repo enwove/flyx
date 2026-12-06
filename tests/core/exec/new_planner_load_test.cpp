@@ -1603,6 +1603,7 @@ struct DelegatedBackendState {
   int open_calls = 0;
   int close_calls = 0;
   std::vector<int> ready_layers_queried;
+  std::function<void()> on_open;
 };
 
 DelegatedBackendState g_del;
@@ -1641,6 +1642,7 @@ void reset_delegated(const flyx_backend_api* base) {
         g_del.observed_gpu_experts = 0;
       }
       ++g_del.observed_epoch;
+      if (g_del.on_open) g_del.on_open();
     }
     return rc;
   };
@@ -4251,6 +4253,201 @@ void blocking1_independent_transfer_terms() {
           "Blocking 1: measured independent PCIe term (" + std::to_string(int(kind)) +
               ") loads in 1 open (" + out_ok.refuse_reason + ")");
   }
+
+  // Round 2 B1 (round1_probe_diff.txt check_pageable_ple verbatim):
+  // Pageable PLE (16384 B in pageable_ram, 8192 B prefill / 4096 B decode PcieTraffic, no pinned staging):
+  //   1. No H2D evidence -> ok == false, opens == 0.
+  //   2. Pinned-only H2D evidence -> ok == false, opens == 0 (never opens against pinned lane!).
+  //   3. Pageable H2D evidence -> ok == true, opens == 1.
+  {
+    FakeRooms r;
+    r.n_layers = 2;
+    auto entries = dense_entries(2);
+    plan::MemoryEntry e;
+    e.layer = 0;
+    e.table = 0;
+    e.kind = plan::MemoryEntry::Kind::ple_part;
+    e.location = plan::MemoryLocation::pageable_ram;
+    e.bytes = 16384;
+    entries.push_back(e);
+
+    auto be = fake_backend(r);
+    using Pcie = plan::MemoryNeeded::CandidateQuote::PcieTraffic;
+    using Phase = plan::MemoryNeeded::CandidateQuote::Phase;
+    using Per = plan::MemoryNeeded::CandidateQuote::BytesPer;
+    using CB = plan::MemoryNeeded::CandidateQuote::BytesCountedBy;
+    be.ple_quote = [](const plan::QuoteRequest&) {
+      plan::MemoryTable::PleQuote pq;
+      pq.pageable_ram_bytes = 16384;
+      pq.prefill_pcie_traffic = Pcie{8192, Phase::prefill, Per::pass, CB::backend_formula, "", true};
+      pq.decode_pcie_traffic = Pcie{4096, Phase::decode, Per::round, CB::backend_formula, "", true};
+      return pq;
+    };
+
+    LocalObservedTable tbl(be, entries);
+    TestMT::set_shape(tbl, plan::MemorySizeCalculator{});
+    auto opts = load_opts(1, true);
+    opts.gpu_layers = {2};
+    opts.base_rows = 256;
+    opts.max_rows = 256;
+    int opens = 0;
+    NewPlannerLoadRequest req;
+    req.table = &tbl;
+    req.candidates = opts;
+    req.base_layout = base_layout(8192);
+    req.speed = make_unit_speed(8192, 1024);
+    clear_h2d_series(req.speed);
+    set_test_workload(req, 256, 2);
+    req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&, std::optional<uint64_t>) -> int {
+      ++opens;
+      return 0;
+    };
+    req.teardown_open = []() {};
+    req.observe_opened = fake_observe_opened(r);
+    req.live_snapshot = [r]() {
+      auto s = fake_snapshot(r);
+      s.disk_staging_budget = 64ull << 20;
+      return s;
+    };
+    req.check_layer = all_layers_ready_cb(2);
+
+    const auto out_none = run_observed_load(req);
+    check(!out_none.ok && opens == 0,
+          "Round 2 B1 (pageable PLE, no H2D): refuses pre-open with opens == 0 (" + out_none.refuse_reason + ")");
+
+    // Add PINNED-ONLY H2D evidence: must STILL refuse before open!
+    add_transfer_points(req.speed, interfaces::WorkStage::Device::pcie_h2d, plan::HostMemoryClass::pinned,
+                        {{2048.0, 1e8}, {16384.0, 1e8}});
+    opens = 0;
+    const auto out_pinned_only = run_observed_load(req);
+    check(!out_pinned_only.ok && opens == 0,
+          "Round 2 B1 (pageable PLE, pinned-only H2D): refuses pre-open with opens == 0 (" +
+              out_pinned_only.refuse_reason + ")");
+    check(out_pinned_only.refuse_reason.find("pageable") != std::string::npos,
+          "Round 2 B1 (pageable PLE, pinned-only H2D): refusal names pageable lane: " +
+              out_pinned_only.refuse_reason);
+
+    // Add PAGEABLE H2D evidence: now opens cleanly in 1 open!
+    add_transfer_points(req.speed, interfaces::WorkStage::Device::pcie_h2d, plan::HostMemoryClass::pageable,
+                        {{2048.0, 1e8}, {16384.0, 1e8}});
+    opens = 0;
+    const auto out_pageable_ok = run_observed_load(req);
+    check(out_pageable_ok.ok && opens == 1,
+          "Round 2 B1 (pageable PLE, pageable H2D): opens in 1 open (" + out_pageable_ok.refuse_reason + ")");
+  }
+
+  // Round 2 B1 extra lane coverage: pageable QSA host KV also rejects pinned-only H2D and opens with pageable H2D.
+  {
+    FakeRooms r;
+    r.n_layers = 2;
+    r.sess_pinned = 0;
+    r.sess_pageable = 16384;
+    auto entries = dense_entries(2);
+    auto be = fake_backend(r);
+    be.seq_size = [r](const plan::QuoteRequest& q) -> std::optional<flyx_seq_size> {
+      flyx_seq_size s{};
+      s.device = r.sess_device;
+      s.host = 16384;
+      s.pinned = 0;
+      s.device_positions = r.device_positions;
+      s.copies = r.hosted_copies;
+      s.strata_from = q.kv_full_precision_rows;
+      s.qsa_prompt_bytes = 8192;
+      s.qsa_round_bytes = 4096;
+      return s;
+    };
+    LocalObservedTable tbl(be, entries);
+    TestMT::set_shape(tbl, plan::MemorySizeCalculator{});
+    auto opts = load_opts(1, true);
+    opts.gpu_layers = {2};
+    opts.base_rows = 256;
+    opts.max_rows = 256;
+    int opens = 0;
+    NewPlannerLoadRequest req;
+    req.table = &tbl;
+    req.candidates = opts;
+    req.base_layout = base_layout(8192);
+    req.speed = make_unit_speed(8192, 1024);
+    clear_h2d_series(req.speed);
+    add_transfer_points(req.speed, interfaces::WorkStage::Device::pcie_h2d, plan::HostMemoryClass::pinned,
+                        {{2048.0, 1e8}, {16384.0, 1e8}});
+    set_test_workload(req, 256, 2);
+    req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&, std::optional<uint64_t>) -> int {
+      ++opens;
+      return 0;
+    };
+    req.teardown_open = []() {};
+    req.observe_opened = fake_observe_opened(r);
+    req.live_snapshot = [r]() { return fake_snapshot(r); };
+    req.check_layer = all_layers_ready_cb(2);
+
+    const auto out_pinned_only = run_observed_load(req);
+    check(!out_pinned_only.ok && opens == 0,
+          "Round 2 B1 (pageable QSA, pinned-only H2D): refuses pre-open with opens == 0 (" +
+              out_pinned_only.refuse_reason + ")");
+
+    add_transfer_points(req.speed, interfaces::WorkStage::Device::pcie_h2d, plan::HostMemoryClass::pageable,
+                        {{2048.0, 1e8}, {16384.0, 1e8}});
+    opens = 0;
+    const auto out_ok = run_observed_load(req);
+    check(out_ok.ok && opens == 1,
+          "Round 2 B1 (pageable QSA, pageable H2D): opens in 1 open (" + out_ok.refuse_reason + ")");
+  }
+
+  // Round 2 Polish #1 (round1_probe_diff.txt lines 121-145 verbatim):
+  // Per-row multiplier on decode geometry: fused_decode with p.rows = 4, QSA 100 B/row (BytesPer::row),
+  // 100 B -> 1 ms, 400 B -> 4 ms => billed_ms == 4.0 matching time.transfer_ms(..., 400, false).
+  {
+    using Phase = plan::MemoryNeeded::CandidateQuote::Phase;
+    using Per = plan::MemoryNeeded::CandidateQuote::BytesPer;
+    using CB = plan::MemoryNeeded::CandidateQuote::BytesCountedBy;
+    plan::QuotedCandidate qc;
+    plan::IndependentTransferTerm term;
+    term.name = "qsa_decode_pcie_traffic";
+    term.kind = plan::IndependentTransferTerm::Kind::pcie_h2d;
+    term.host_memory_class = plan::HostMemoryClass::pinned;
+    term.bytes = 100;
+    term.phase = Phase::decode;
+    term.unit = Per::row;
+    term.counted_by = CB::backend_formula;
+    term.applies = true;
+    qc.independent_transfers.push_back(term);
+
+    plan::SpeedTable speed;
+    plan::MeasurementSeries s;
+    s.varies = plan::MeasurementSeries::Varies::bytes;
+    s.batch = plan::BatchKind::fused_decode;
+    s.device = interfaces::WorkStage::Device::pcie_h2d;
+    s.host_memory_class = plan::HostMemoryClass::pinned;
+    for (double bytes : {100.0, 400.0}) {
+      plan::MeasurementSeries::Point pt;
+      pt.bytes = bytes;
+      pt.work = bytes;
+      pt.min_ms = bytes / 100.0;  // 100 B -> 1.0 ms, 400 B -> 4.0 ms
+      pt.max_ms = bytes / 100.0;
+      pt.sample_count = 3;
+      s.points.push_back(pt);
+    }
+    speed.measurement_series.push_back(std::move(s));
+
+    plan::TimeSource time(speed, plan::BatchKind::fused_decode);
+    plan::PassShape p;
+    p.rows = 4;
+    p.context_pos = 0;
+    p.phase = plan::WorkPhase::decode;
+
+    double billed_ms = 0.0;
+    std::string missing;
+    const bool ok = plan::price_independent_transfers(&qc, std::span<const plan::PassShape>(&p, 1),
+                                                      plan::BatchKind::fused_decode, time, /*include_decode=*/false,
+                                                      &billed_ms, &missing);
+    const plan::TransferBound expected =
+        time.transfer_ms(interfaces::WorkStage::Device::pcie_h2d, plan::HostMemoryClass::pinned, 400.0, false);
+    check(ok && expected.ok, "Round 2 Polish #1: fused_decode per-row QSA prices cleanly (" + missing + ")");
+    check(std::fabs(billed_ms - 4.0) < 1e-9 && std::fabs(billed_ms - expected.ms) < 1e-9,
+          "Round 2 Polish #1: fused_decode p.rows=4 x 100 B/row bills 4.0 ms matching transfer_ms(400 B) (got " +
+              std::to_string(billed_ms) + " vs " + std::to_string(expected.ms) + ")");
+  }
 }
 
 void blocking2_exact_key_comparison() {
@@ -4583,6 +4780,27 @@ void backlog2_kv_cache_indexing_and_split_rules() {
       const auto picked = plan::pick_offload_plan(*tbl, plan::make_single_key(16, 3), sc);
       check(picked.plan != nullptr, "Backlog 2b: persisted PlanTable picks plan at (rows=16, ctx=3)");
     }
+
+    // Round 2 Polish #3: if post-open observed-alignment rebuild fails, the stale pre-open
+    // PlanTable (baked with old align=1 rules) MUST be invalidated (nullptr), never retained!
+    {
+      reset_delegated(cpu_api);
+      g_del.align = 16;
+      Engine e_fail_rebuild;
+      e_fail_rebuild.set_speed_table_for_test(speed, stage_kernels);
+      // Pre-open PlanTable::build runs with valid `speed` (align=1); right as open() succeeds,
+      // clear `new_planner_speed_` so post-open observed-alignment (align=16) rebuild fails.
+      g_del.on_open = [&e_fail_rebuild, &stage_kernels]() {
+        e_fail_rebuild.set_speed_table_for_test(plan::SpeedTable{}, stage_kernels);
+      };
+      std::string err2;
+      check(e_fail_rebuild.load(model_path, eo, &err2),
+            "Round 2 Polish #3: Engine::load succeeds when post-open table rebuild fails (" + err2 + ")");
+      const plan::PlanTable* stale_tbl = e_fail_rebuild.new_planner_single_plan_table();
+      check(stale_tbl == nullptr,
+            "Round 2 Polish #3: failed post-open alignment rebuild invalidates stale pre-open PlanTable");
+      g_del.on_open = nullptr;
+    }
   }
 }
 
@@ -4681,6 +4899,55 @@ void backlog1_zero_alloc_persisted_table_lookup() {
   check(g_tracked_alloc_count == 0,
         "Backlog 1: persisted engine PlanTable lookup allocates strictly ZERO heap bytes (allocs=" +
             std::to_string(g_tracked_alloc_count) + ")");
+
+  // Round 2 Polish #2 (round1_probe_diff.txt lines 9-23 verbatim):
+  // Force a >= 2-survivor cell on a copy of the engine-built PlanTable, initialize a BRAND-NEW
+  // PickScratch via two.init_scratch(fresh) (no warm-up call!), and assert pick_offload_plan
+  // evaluates >= 2 survivors with strictly ZERO heap allocations (no stage_kernels copy!).
+  {
+    plan::PlanTable two = *tbl;
+    plan::WorkKey forced_key{};
+    bool forced = false;
+    for (auto& node : two.nodes) {
+      if (!node.leaf || node.cell.unreachable || node.cell.survivors.empty()) continue;
+      if (node.cell.rows_lo > node.cell.survivors[0].plan.rows_per_pass) continue;
+      if (node.cell.survivors.size() < 2) {
+        plan::CellSurvivor dup = node.cell.survivors[0];
+        if (two.candidates.size() >= 2) {
+          for (size_t ci = 0; ci < two.candidates.size(); ++ci) {
+            if (int(ci) != dup.candidate_index) {
+              dup.candidate_index = int(ci);
+              dup.plan = two.candidates[ci].plan;
+              break;
+            }
+          }
+        }
+        node.cell.survivors.push_back(dup);
+      }
+      two.max_cell_survivors = std::max<size_t>(two.max_cell_survivors, node.cell.survivors.size());
+      two.scratch_max_passes = std::max<size_t>(two.scratch_max_passes, size_t(node.cell.rows_lo) + 4);
+      forced_key = plan::make_single_key(node.cell.rows_lo, node.cell.ctx_lo);
+      forced = true;
+      break;
+    }
+    check(forced, "Round 2 Polish #2: forced a >= 2-survivor cell on copy of engine-built PlanTable");
+    if (forced) {
+      plan::PickScratch fresh;
+      two.init_scratch(fresh);
+      g_tracked_alloc_count = 0;
+      g_track_allocs = true;
+      const auto p = plan::pick_offload_plan(two, forced_key, fresh);
+      g_track_allocs = false;
+      check(p.plan != nullptr, "Round 2 Polish #2: 2-survivor lookup succeeds on fresh PickScratch");
+      check(fresh.cell != nullptr && fresh.cell->survivors.size() >= 2 && fresh.evaluated.size() >= 2,
+            "Round 2 Polish #2: lookup actually priced >= 2 survivors (survivors=" +
+                std::to_string(fresh.cell ? fresh.cell->survivors.size() : 0) +
+                ", evaluated=" + std::to_string(fresh.evaluated.size()) + ")");
+      check(g_tracked_alloc_count == 0,
+            "Round 2 Polish #2: 2-survivor lookup on fresh PickScratch allocates strictly ZERO heap bytes (allocs=" +
+                std::to_string(g_tracked_alloc_count) + ")");
+    }
+  }
 }
 
 }  // namespace

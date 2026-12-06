@@ -34,6 +34,7 @@
 #include "core/plan/memory_size_calculator.h"
 #include "core/plan/offload_plan.h"
 #include "core/plan/request_plan.h"
+#include "core/plan/speed_table.h"
 #include "flyx/backend_abi.h"
 
 namespace flyx {
@@ -153,6 +154,10 @@ struct MemoryNeeded {
       BytesCountedBy counted_by = BytesCountedBy::estimate;
       std::string scope;  // measured scope this term came from (required non-empty for measurement)
       bool applies = true;
+      // Actual host transfer lane (pinned vs pageable) carried from L2 placement
+      // quotes; MemoryTable promotes non-zero terms to pageable when the
+      // component lives in pageable host memory without a quoted pinned staging path.
+      HostMemoryClass host_memory_class = HostMemoryClass::pinned;
       static PcieTraffic not_applicable(Phase p) {
         PcieTraffic t;
         t.bytes = 0;

@@ -133,25 +133,34 @@ bool price_independent_transfers(const QuotedCandidate* quote, std::span<const P
       return false;
     }
     const Device dev = (t.kind == IndependentTransferTerm::Kind::disk_read) ? Device::disk : Device::pcie_h2d;
+    const HostMemoryClass mc =
+        (t.kind == IndependentTransferTerm::Kind::disk_read) ? HostMemoryClass::pinned : t.host_memory_class;
     auto eval_bytes = [&](double b) -> bool {
-      const TransferBound tb = time.transfer_ms(dev, HostMemoryClass::pinned, b, /*collect_basis=*/false);
+      const TransferBound tb = time.transfer_ms(dev, mc, b, /*collect_basis=*/false);
       if (!tb.ok) {
         if (contradicted && tb.contradicted) *contradicted = true;
         if (missing) {
+          const char* lane = (dev == Device::disk)
+                                 ? "disk"
+                                 : (mc == HostMemoryClass::pageable ? "pcie_h2d(pageable)" : "pcie_h2d(pinned)");
           *missing = tb.contradicted
-                         ? ("unmeasured scope: " + t.name + " speed series contradiction (bytes=" +
-                            std::to_string(b) + ")")
-                         : ("unmeasured scope: " + t.name + " lacks measured transfer speed (scope=" + t.scope +
-                            ", bytes=" + std::to_string(b) + ")");
+                         ? ("unmeasured scope: " + t.name + " speed series contradiction (lane=" + lane +
+                            ", bytes=" + std::to_string(b) + ")")
+                         : ("unmeasured scope: " + t.name + " lacks measured transfer speed (lane=" + lane +
+                            ", scope=" + t.scope + ", bytes=" + std::to_string(b) + ")");
         }
         return false;
       }
       total_ms += tb.ms;
       return true;
     };
-    if (t.phase == Phase::prefill && !passes.empty()) {
+    const bool use_pass_geometry =
+        !passes.empty() && ((t.phase == Phase::prefill && kind == BatchKind::single) ||
+                            (t.phase == Phase::decode && kind == BatchKind::fused_decode));
+    const bool scale_by_rows = (t.unit == BytesPer::row || t.unit == BytesPer::token);
+    if (use_pass_geometry) {
       for (const PassShape& p : passes) {
-        const double b = double(t.bytes) * (t.unit == BytesPer::row ? double(std::max(1, p.rows)) : 1.0);
+        const double b = double(t.bytes) * (scale_by_rows ? double(std::max(1, p.rows)) : 1.0);
         if (!eval_bytes(b)) return false;
       }
     } else {

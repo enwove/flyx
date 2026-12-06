@@ -1481,18 +1481,46 @@ std::optional<MemoryNeeded> MemoryTable::quote_one(const QuoteRequest& req,
   }
   // Per-candidate MTP, drafter, KV, PLE, and vision bills feed every quote.
   bool has_mtp = false, has_kv = false, has_table = false, has_ram_offgpu_table = false, has_disk_table = false;
-  bool has_vision = false;
+  bool has_pinned_table = false, has_pageable_table = false;
+  bool has_vision = false, has_pinned_vision = false, has_pageable_vision = false;
   for (const auto& e : entries_) {
     if (e.kind == MemoryEntry::Kind::mtp_layer && e.drafter_id < 0) has_mtp = true;
     if (e.kind == MemoryEntry::Kind::kv_part) has_kv = true;
     if (e.kind == MemoryEntry::Kind::ple_part) {
       has_table = true;
-      if (e.location == MemoryLocation::pinned_ram || e.location == MemoryLocation::pageable_ram)
+      if (e.location == MemoryLocation::pinned_ram) {
         has_ram_offgpu_table = true;
+        has_pinned_table = true;
+      } else if (e.location == MemoryLocation::pageable_ram) {
+        has_ram_offgpu_table = true;
+        has_pageable_table = true;
+      }
       if (e.location == MemoryLocation::disk) has_disk_table = true;
     }
-    if (e.kind == MemoryEntry::Kind::vision_part) has_vision = true;
+    if (e.kind == MemoryEntry::Kind::vision_part) {
+      has_vision = true;
+      if (e.location == MemoryLocation::pinned_ram) has_pinned_vision = true;
+      else if (e.location == MemoryLocation::pageable_ram) has_pageable_vision = true;
+    }
   }
+  auto resolve_pcie_lane = [](HostMemoryClass existing_class, uint64_t bytes, uint64_t pinned_bytes,
+                              uint64_t pageable_bytes, bool has_pinned_staging = false,
+                              bool matrix_pinned = false, bool matrix_pageable = false) -> HostMemoryClass {
+    if (existing_class == HostMemoryClass::pageable) return HostMemoryClass::pageable;
+    if (bytes == 0) return existing_class;
+    if (has_pinned_staging) return HostMemoryClass::pinned;
+    if (pageable_bytes > 0) return HostMemoryClass::pageable;
+    if (pinned_bytes > 0) return HostMemoryClass::pinned;
+    if (matrix_pageable && !matrix_pinned) return HostMemoryClass::pageable;
+    return HostMemoryClass::pinned;
+  };
+  auto stamp_pcie_lane = [&](std::optional<PcieTraffic>& term, uint64_t pinned_bytes, uint64_t pageable_bytes,
+                             bool has_pinned_staging = false, bool matrix_pinned = false,
+                             bool matrix_pageable = false) {
+    if (!term.has_value() || !term->applies) return;
+    term->host_memory_class = resolve_pcie_lane(term->host_memory_class, term->bytes, pinned_bytes, pageable_bytes,
+                                                has_pinned_staging, matrix_pinned, matrix_pageable);
+  };
   const std::vector<int> active_drafters = compute_active_drafters(entries_, demoted);
   uint64_t extra_device = 0, extra_pinned = 0, extra_pageable = 0;
   uint64_t mtp_ram_bytes = 0, drafter_ram_bytes = 0;
@@ -1534,6 +1562,11 @@ std::optional<MemoryNeeded> MemoryTable::quote_one(const QuoteRequest& req,
     mtp_prefill_context_pcie_traffic = mtp->prefill_context_pcie_traffic;
     mtp_decode_context_pcie_traffic = mtp->decode_context_pcie_traffic;
     mtp_decode_predict_pcie_traffic = mtp->decode_predict_pcie_traffic;
+    const uint64_t mtp_pinned_total = sat_add_u64(mtp->pinned_ram_bytes, mtp->session.pinned_ram_bytes);
+    const uint64_t mtp_pageable_total = sat_add_u64(mtp->pageable_ram_bytes, mtp->session.pageable_ram_bytes);
+    stamp_pcie_lane(mtp_prefill_context_pcie_traffic, mtp_pinned_total, mtp_pageable_total);
+    stamp_pcie_lane(mtp_decode_context_pcie_traffic, mtp_pinned_total, mtp_pageable_total);
+    stamp_pcie_lane(mtp_decode_predict_pcie_traffic, mtp_pinned_total, mtp_pageable_total);
     mtp_ram_bytes = sat_add_u64(mtp->pinned_ram_bytes, mtp->pageable_ram_bytes);
     extra_device = sat_add_u64(extra_device, mtp->device_bytes);
     extra_pinned = sat_add_u64(extra_pinned, mtp->pinned_ram_bytes);
@@ -1563,9 +1596,21 @@ std::optional<MemoryNeeded> MemoryTable::quote_one(const QuoteRequest& req,
                                "measured drafter traffic missing scope", &term_reason))
       return refuse(term_reason);
     const uint64_t dq_host = sat_add_u64(dq->pinned_ram_bytes, dq->pageable_ram_bytes);
+    const uint64_t dq_pinned_total = sat_add_u64(dq->pinned_ram_bytes, dq->session.pinned_ram_bytes);
+    const uint64_t dq_pageable_total = sat_add_u64(dq->pageable_ram_bytes, dq->session.pageable_ram_bytes);
+    PcieTraffic dq_prefill = *dq->prefill_pcie_traffic;
+    PcieTraffic dq_decode = *dq->decode_pcie_traffic;
+    if (dq_prefill.applies) {
+      dq_prefill.host_memory_class =
+          resolve_pcie_lane(dq_prefill.host_memory_class, dq_prefill.bytes, dq_pinned_total, dq_pageable_total);
+    }
+    if (dq_decode.applies) {
+      dq_decode.host_memory_class =
+          resolve_pcie_lane(dq_decode.host_memory_class, dq_decode.bytes, dq_pinned_total, dq_pageable_total);
+    }
     drafter_ram_bytes = sat_add_u64(drafter_ram_bytes, dq_host);
     drafter_pcie_traffic.push_back(
-        MemoryNeeded::CandidateQuote::DrafterPcieTraffic{id, *dq->prefill_pcie_traffic, *dq->decode_pcie_traffic, dq_host});
+        MemoryNeeded::CandidateQuote::DrafterPcieTraffic{id, dq_prefill, dq_decode, dq_host});
     extra_device = sat_add_u64(extra_device, dq->device_bytes);
     extra_pinned = sat_add_u64(extra_pinned, dq->pinned_ram_bytes);
     extra_pageable = sat_add_u64(extra_pageable, dq->pageable_ram_bytes);
@@ -1654,6 +1699,12 @@ std::optional<MemoryNeeded> MemoryTable::quote_one(const QuoteRequest& req,
     ple_device = sat_add_u64(ple->device_bytes, ple->disk_staging_device_bytes);
     ple_pinned = sat_add_u64(ple->pinned_ram_bytes, ple->disk_staging_pinned_bytes);
     ple_pageable = sat_add_u64(ple->pageable_ram_bytes, ple->disk_staging_pageable_bytes);
+    const bool ple_pinned_staging =
+        ple->disk_staging_pinned_bytes > 0 && ple->pageable_ram_bytes == 0 && ple->disk_staging_pageable_bytes == 0;
+    stamp_pcie_lane(ple_prefill_pcie_traffic, ple_pinned, ple_pageable, ple_pinned_staging, has_pinned_table,
+                    has_pageable_table);
+    stamp_pcie_lane(ple_decode_pcie_traffic, ple_pinned, ple_pageable, ple_pinned_staging, has_pinned_table,
+                    has_pageable_table);
   }
   uint64_t vision_device = 0, vision_pinned = 0, vision_pageable = 0;
   uint64_t vision_ram_bytes = 0;
@@ -1677,6 +1728,8 @@ std::optional<MemoryNeeded> MemoryTable::quote_one(const QuoteRequest& req,
     vision_pinned = vis->pinned_ram_bytes;
     vision_pageable = vis->pageable_ram_bytes;
     vision_ram_bytes = sat_add_u64(vision_pinned, vision_pageable);
+    stamp_pcie_lane(vision_prefill_pcie_traffic, vision_pinned, vision_pageable, /*has_pinned_staging=*/false,
+                    has_pinned_vision, has_pageable_vision);
   }
   MemoryNeeded out;
   out.quote_version = epoch_;
@@ -1707,6 +1760,27 @@ std::optional<MemoryNeeded> MemoryTable::quote_one(const QuoteRequest& req,
   qc.vision_ram_bytes = vision_ram_bytes;
   qc.main_model_non_expert_prefill_pcie_traffic = main_cap->main_model_non_expert_prefill_pcie_traffic;
   qc.main_model_non_expert_decode_pcie_traffic = main_cap->main_model_non_expert_decode_pcie_traffic;
+  {
+    uint64_t non_exp_pinned = cand_pinned;
+    uint64_t non_exp_pageable = cand_pageable;
+    if (obs->dense_host_cells.has_value()) {
+      non_exp_pinned = 0;
+      non_exp_pageable = 0;
+      for (const auto& cell : *obs->dense_host_cells) {
+        if (cell.location == MemoryLocation::pinned_ram) {
+          non_exp_pinned = sat_add_u64(non_exp_pinned, cell.bytes);
+        } else if (cell.location == MemoryLocation::pageable_ram) {
+          non_exp_pageable = sat_add_u64(non_exp_pageable, cell.bytes);
+        }
+      }
+    }
+    const bool dense_pinned_staging =
+        obs->dense_pinned_staging_bytes.has_value() && *obs->dense_pinned_staging_bytes > 0;
+    stamp_pcie_lane(qc.main_model_non_expert_prefill_pcie_traffic, non_exp_pinned, non_exp_pageable,
+                    dense_pinned_staging);
+    stamp_pcie_lane(qc.main_model_non_expert_decode_pcie_traffic, non_exp_pinned, non_exp_pageable,
+                    dense_pinned_staging);
+  }
   qc.session.device_bytes = sat_add_u64(sess_device, extra_session.device_bytes);
   qc.session.pinned_ram_bytes = sat_add_u64(sess_pinned, extra_session.pinned_ram_bytes);
   qc.session.pageable_ram_bytes = sat_add_u64(sess_pageable, extra_session.pageable_ram_bytes);
@@ -1841,10 +1915,14 @@ std::optional<MemoryNeeded> MemoryTable::quote_one(const QuoteRequest& req,
                                       : req.device_positions_per_cache;
   qc.copy_host_per_cache = !obs->request.copy_host_per_cache.empty() ? obs->request.copy_host_per_cache
                                                                      : req.copy_host_per_cache;
+  const HostMemoryClass qsa_dec_mc =
+      resolve_pcie_lane(HostMemoryClass::pinned, seq->qsa_round_bytes, sess_pinned, sess_pageable);
+  const HostMemoryClass qsa_pre_mc =
+      resolve_pcie_lane(HostMemoryClass::pinned, seq->qsa_prompt_bytes, sess_pinned, sess_pageable);
   qc.qsa_decode_pcie_traffic = PcieTraffic{seq->qsa_round_bytes, Phase::decode, BytesPer::row,
-                                      qsa_decode_counted_by, qsa_decode_scope};
+                                           qsa_decode_counted_by, qsa_decode_scope, true, qsa_dec_mc};
   qc.qsa_prefill_pcie_traffic = PcieTraffic{seq->qsa_prompt_bytes, Phase::prefill, BytesPer::row,
-                                       qsa_prefill_counted_by, qsa_prefill_scope};
+                                            qsa_prefill_counted_by, qsa_prefill_scope, true, qsa_pre_mc};
   qc.mtp_prefill_context_pcie_traffic = mtp_prefill_context_pcie_traffic;
   qc.mtp_decode_context_pcie_traffic = mtp_decode_context_pcie_traffic;
   qc.mtp_decode_predict_pcie_traffic = mtp_decode_predict_pcie_traffic;
