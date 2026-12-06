@@ -102,7 +102,7 @@ void publish_from_snapshot(const ApplyBackend::Snapshot& snap, const std::string
   out->published_quote_version = snap.quote_version;
   out->published_device_free = *snap.device_free;
   out->published_host_free = std::nullopt;
-  out->published_host_pinned_free = *snap.host_pinned_free;
+  out->published_host_pinned_free = snap.host_pinned_free;
   out->published_host_pageable_free = *snap.host_pageable_free;
   out->return_reserved = false;
 }
@@ -151,7 +151,7 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
                     std::to_string(req.reservation.quote_version) + ", backend at " +
                     std::to_string(before->quote_version) + "; L2 re-quotes");
   }
-  if (!before->device_free || !before->host_pinned_free || !before->host_pageable_free) {
+  if (!before->device_free || !before->host_pageable_free) {
     return rejected(is_settle ? "backend cannot report pre-settle budgets"
                               : "backend cannot report pre-move budgets");
   }
@@ -233,13 +233,29 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
           if (refuse_reason) *refuse_reason = "insufficient pageable reservation: admitted below quote need";
           return false;
         }
-        if (*before->host_pinned_free != UINT64_MAX && req.reservation.pinned_ram_bytes > *before->host_pinned_free) {
-          if (refuse_reason) {
-            *refuse_reason = is_settle ? "settle pinned headroom short"
-                                       : (req.reservation.pre_open ? "pre-open pinned headroom short"
-                                                                   : "pinned headroom short");
+        const uint64_t extra_pinned_res =
+            req.reservation.pinned_ram_bytes > need->pinned ? req.reservation.pinned_ram_bytes - need->pinned : 0;
+        const uint64_t check_pinned =
+            q.new_pinned_weight_bytes.has_value()
+                ? std::max(need->new_pinned, extra_pinned_res)
+                : req.reservation.pinned_ram_bytes;
+        if (check_pinned > 0) {
+          if (!before->host_pinned_free) {
+            if (refuse_reason) {
+              *refuse_reason = is_settle ? "settle pinned headroom unknown"
+                                         : (req.reservation.pre_open ? "pre-open pinned headroom unknown"
+                                                                     : "pinned headroom unknown");
+            }
+            return false;
           }
-          return false;
+          if (*before->host_pinned_free != UINT64_MAX && check_pinned > *before->host_pinned_free) {
+            if (refuse_reason) {
+              *refuse_reason = is_settle ? "settle pinned headroom short"
+                                         : (req.reservation.pre_open ? "pre-open pinned headroom short"
+                                                                     : "pinned headroom short");
+            }
+            return false;
+          }
         }
         if (*before->host_pageable_free != UINT64_MAX &&
             req.reservation.pageable_ram_bytes > *before->host_pageable_free) {
@@ -384,7 +400,8 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
           handled = true;
           return true;
         }
-        if (!after->device_free || !after->host_pinned_free || !after->host_pageable_free) {
+        if (!after->device_free || !after->host_pageable_free ||
+            (before->host_pinned_free.has_value() && !after->host_pinned_free.has_value())) {
           out = isolated(is_settle ? "settle budget missing" : "post-move budget missing");
           handled = true;
           return true;
@@ -397,7 +414,7 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
       is_settle,
       req.reservation.return_bytes,
       *before->device_free,
-      *before->host_pinned_free,
+      before->host_pinned_free,
       *before->host_pageable_free,
       override_sessions);
 

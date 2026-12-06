@@ -341,7 +341,7 @@ def forecast_one(inp, c_given, o, req, cand, layout, ran_layout):
                           cand["pass_rows"] == inp["loaded"]["pass_rows"] and qsa_ms == observed_qsa)
         out["prefill_ms"] = (o["prompt_ms"] if matched_prompt else
                              prompt_ms(c, o, cand["prefill"], cand["pass_rows"], start, rows, observed_qsa) + qsa_ms)
-    out["hypothetical"] = cand.get("lent_scratch", False)
+    out["hypothetical"] = cand.get("lent_scratch", cand.get("borrowed_scratch", False))
     sw = c["switch_ms"]
     lp = inp["loaded"]["path"]
     out["switch_ms"] = (sw[lp][cand["prefill"]] if cand["prefill"] != lp else 0) + \
@@ -376,6 +376,8 @@ def replay(run, calib):
     cands = run["plan"]["matched"]
     fs, inc = [], -1
     lc = loaded_candidate(run["inputs"])
+    if cands and "borrowed_scratch" in cands[0].get("candidate", {}) and "lent_scratch" not in cands[0]["candidate"]:
+        lc["borrowed_scratch"] = lc.pop("lent_scratch")
     for i, fc in enumerate(cands):
         if fc["candidate"] == lc:
             inc = i
@@ -394,7 +396,8 @@ def cname(c):
         s += "-gpu" if c["gpu_order"] else "-ggml"
     elif c["decode"] == HYBRID and c["gpu_order"]:
         s += "-whole"
-    s += " %s %d%s %s" % (["mma", "vec", "q8"][c["rounds"]], c["pass_rows"], "L" if c["lent_scratch"] else "",
+    s += " %s %d%s %s" % (["mma", "vec", "q8"][c["rounds"]], c["pass_rows"],
+                          "L" if c.get("lent_scratch", c.get("borrowed_scratch", False)) else "",
                           "w" if c["drafter"] else ("P" if c["drafter_freed"] else "p"))
     return s
 
@@ -442,7 +445,10 @@ def layout_of(fc):
 
 def ran_layout(run):
     lc = loaded_candidate(run["inputs"])
-    for fc in run["plan"]["matched"]:
+    matched = run["plan"]["matched"]
+    if matched and "borrowed_scratch" in matched[0].get("candidate", {}) and "lent_scratch" not in matched[0]["candidate"]:
+        lc["borrowed_scratch"] = lc.pop("lent_scratch")
+    for fc in matched:
         if fc["candidate"] == lc:
             return layout_of(fc)
     return None
@@ -481,13 +487,16 @@ def target_candidate(src, dst):
     """The candidate in src's list that dst ran: dst's path and order, src's rounds and passes; dst's drafter mode,
     on the drafter-free layout where dst loaded without the drafter src has."""
     for rounds in (dst["inputs"]["loaded"]["rounds"], src["inputs"]["loaded"]["rounds"]):
-        want = {"prefill": MAPPED if dst["path"] == HYBRID else dst["path"], "decode": dst["path"], "rounds": rounds,
-                "gpu_order": dst["gpu_order"] if dst["path"] in (CPU, HYBRID) else False,
-                "pass_rows": src["inputs"]["loaded"]["pass_rows"], "drafter": dst["drafter"],
-                "drafter_freed": src["drafter"] and not dst["drafter"], "lent_scratch": False}
-        for fc in src["plan"]["matched"]:
-            if fc["candidate"] == want:
-                return fc
+        base_want = {"prefill": MAPPED if dst["path"] == HYBRID else dst["path"], "decode": dst["path"],
+                     "rounds": rounds, "gpu_order": dst["gpu_order"] if dst["path"] in (CPU, HYBRID) else False,
+                     "pass_rows": src["inputs"]["loaded"]["pass_rows"], "drafter": dst["drafter"],
+                     "drafter_freed": src["drafter"] and not dst["drafter"]}
+        for key in ("lent_scratch", "borrowed_scratch"):
+            w = dict(base_want)
+            w[key] = False
+            for fc in src["plan"]["matched"]:
+                if fc["candidate"] == w:
+                    return fc
     return None
 
 

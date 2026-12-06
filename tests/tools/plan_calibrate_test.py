@@ -2,8 +2,10 @@
 """Calibration text validation parity and QSA matched-prefill replay tests for tools/plan_calibrate.py."""
 
 import argparse
+import json
 from pathlib import Path
 import re
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -221,6 +223,89 @@ class PlanCalibrateTest(unittest.TestCase):
         forecast = pc.forecast_one(inputs, pc.new_calibration(), observed, request,
                                    candidate, layout, layout)
         self.assertEqual(forecast["prefill_ms"], 10)
+
+    def test_pre_rename_lent_scratch_record_parses_cleanly(self):
+        # Blocking 7: tools/plan_calibrate.py must parse valid pre-rename records
+        # carrying "lent_scratch" without raising KeyError.
+        cand = {
+            "prefill": 1, "decode": 1, "rounds": 0, "gpu_order": False,
+            "pass_rows": 1024, "drafter": False, "drafter_freed": False,
+            "lent_scratch": False,
+        }
+        cand_lent = dict(cand, lent_scratch=True, pass_rows=2048)
+        self.assertNotIn("L", pc.cname(cand))
+        self.assertIn("L", pc.cname(cand_lent))
+
+        record = {
+            "model": "tiny",
+            "ctx": 2048,
+            "prompts": [{
+                "plan": {
+                    "inputs": {
+                        "machine": 0x1234,
+                        "loaded": {
+                            "path": 1, "rounds": 0, "gpu_order": False,
+                            "pass_rows": 1024, "drafter": False,
+                        },
+                        "rates": {"link": 1e6, "mapped": 0.0, "ddr": []},
+                        "shape": {
+                            "states": 0, "kv_bytes": 0, "copy_bytes": 0,
+                            "expert_bytes": 0, "moe_visits": 0, "topk": 0, "cold_set_bytes": 0,
+                        },
+                        "calibration": pc.encode_calibration(pc.new_calibration()),
+                    },
+                    "measured": {
+                        "rows": 1, "length": 1024, "round_ms": 10.0,
+                        "tokens_per_round": 1.0, "cold_pairs": 0,
+                        "cpu_ms": 0.0, "prompt_rows": 1024, "passes": 1,
+                        "prompt_start": 0, "prefill_ms": 10.0, "outputs": 1,
+                    },
+                    "matched": [{
+                        "plan": "mapped-1024",
+                        "candidate": cand,
+                        "feasible": True,
+                        "layout": {
+                            "fits": True, "capacity": 2048, "device_positions": 2048,
+                            "strata_from": 2048, "hosted_copies": 0, "copies": 0,
+                            "room_delta": 0, "qsa_round_bytes": 0, "qsa_prompt_bytes": 0,
+                            "qsa_sink": 0,
+                        },
+                        "round_ms": 10.0,
+                        "ms_per_token": 10.0,
+                        "prefill_ms": 10.0,
+                        "switch_ms": 0.0,
+                        "decode_ms": 10.0,
+                        "whole_ms": 20.0,
+                    }, {
+                        "plan": "mapped-2048L",
+                        "candidate": cand_lent,
+                        "feasible": True,
+                        "hypothetical": True,
+                        "layout": {
+                            "fits": True, "capacity": 2048, "device_positions": 2048,
+                            "strata_from": 2048, "hosted_copies": 0, "copies": 0,
+                            "room_delta": 0, "qsa_round_bytes": 0, "qsa_prompt_bytes": 0,
+                            "qsa_sink": 0,
+                        },
+                        "round_ms": 10.0,
+                        "ms_per_token": 10.0,
+                        "prefill_ms": 10.0,
+                        "switch_ms": 0.0,
+                        "decode_ms": 10.0,
+                        "whole_ms": 20.0,
+                    }],
+                },
+            }],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            rec_path = Path(tmp) / "pre_rename_record.json"
+            rec_path.write_text(json.dumps(record), encoding="utf-8")
+            tool_path = Path(__file__).resolve().parents[2] / "tools" / "plan_calibrate.py"
+            proc = subprocess.run(
+                [sys.executable, str(tool_path), "check", str(rec_path)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"stdout={proc.stdout}\nstderr={proc.stderr}")
 
 
 if __name__ == "__main__":

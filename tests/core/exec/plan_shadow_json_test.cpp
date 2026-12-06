@@ -238,6 +238,23 @@ int main() {
     }
   }
 
+  {  // Blocking 7: plan_shadow JSON wire dump preserves legacy "lent_scratch" key.
+    PlanRecord r;
+    r.present = true;
+    plan::Forecast f;
+    f.plan.prefill_path = plan::kMapped;
+    f.plan.decode_path = plan::kMapped;
+    f.plan.pass_rows = 1024;
+    f.plan.lent_scratch = true;
+    f.feasible = true;
+    f.layout.fits = true;
+    r.matched.push_back(f);
+    const std::string j = plan_record_json(r, false);
+    check(j.find("\"lent_scratch\":true") != std::string::npos &&
+              j.find("\"borrowed_scratch\"") == std::string::npos,
+          "Blocking 7: plan_shadow wire dump preserves lent_scratch key");
+  }
+
   {  // Canonical placement comparison: display strings never compare.
     auto make_old = [] {
       plan::Forecast f;

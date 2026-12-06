@@ -360,6 +360,22 @@ void Session::reset_after_error() {
   cut_checkpoints(0);
 }
 
+void Session::discard_after_isolation(const std::string& reason) {
+  if (seq_) {
+    reset_after_error();
+    release_sequence();
+  } else {
+    forget_state();
+    history_.clear();
+    history_text_.clear();
+    history_encoding_ = {};
+    history_media_.clear();
+    history_images_.clear();
+  }
+  plan_ = {};
+  init_error_ = reason.empty() ? "residency isolated after torn move" : reason;
+}
+
 void Session::cut_checkpoints(int pos) {
   for (auto& ck : ck_)
     if (ck.valid && ck.prefix.size() > static_cast<size_t>(pos)) ck = {};

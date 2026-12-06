@@ -4177,6 +4177,213 @@ int main() {
               "Finding 6 apply_plan refuses shadow_only table before callback");
       }
     }
+
+    // Blocking 3: Two layouts with the exact same candidate_id and a 100-byte
+    // device growth with 60 bytes free -> apply_plan MUST call source sizing
+    // and REFUSE before moving (for both observed-source and explicit source_layout).
+    for (const bool quote_source_first : {true, false}) {
+      int src_seq_calls = 0;
+      plan::MemoryTable::Backend be_b3;
+      be_b3.resource_snapshot = []() -> std::optional<plan::MemoryTable::AvailableMemory> {
+        plan::MemoryTable::AvailableMemory s;
+        s.free_vram = 60;
+        s.pinned_host_budget = 16ull << 30;
+        s.pageable_host_budget = 16ull << 30;
+        return s;
+      };
+      be_b3.main_model_memory = [](const plan::QuoteRequest&) -> std::optional<plan::MemoryTable::MainModelMemory> {
+        plan::MemoryTable::MainModelMemory m;
+        m.device_bytes = 600;
+        return m;
+      };
+      be_b3.seq_size = [&src_seq_calls](const plan::QuoteRequest& req) -> std::optional<flyx_seq_size> {
+        flyx_seq_size s{};
+        if (req.layout.copy_host == 1) {
+          ++src_seq_calls;
+          s.device = 200;
+        } else if (req.layout.copy_host == 2) {
+          s.device = 300;  // +100 bytes growth with identical candidate_id (copies == 0)
+        } else {
+          return std::nullopt;
+        }
+        s.device_positions = req.layout.device_positions;
+        s.copies = 0;
+        return s;
+      };
+      be_b3.workspace_quote = [](const plan::QuoteRequest&) -> std::optional<uint64_t> { return 0; };
+      be_b3.move_bytes = [](const plan::QuoteRequest&) {
+        return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{0ull, 0ull};
+      };
+      plan::MemoryTable tbl_b3(std::move(be_b3), {w});
+
+      auto src_req = canned_request();
+      src_req.gpu_layers = 1;
+      src_req.gpu_experts_per_layer = 0;
+      src_req.rows_per_pass = 1024;
+      src_req.kv_full_precision_rows = 0;
+      src_req.layout.strata_from = 0;
+      src_req.layout.copy_host = 1;
+      src_req.return_bytes = 0;
+      std::string same_id = "L1/E0/D2048/H0/S0/R1024";
+      if (quote_source_first) {
+        const auto sq = tbl_b3.memory_needed(src_req, nullptr);
+        check(sq.has_value(), "Blocking 3: source layout quotes");
+        if (sq) same_id = sq->candidates[0].candidate_id;
+      }
+      src_seq_calls = 0;
+
+      auto dst_req = src_req;
+      dst_req.layout.copy_host = 2;
+      dst_req.current_candidate_id = same_id;
+      if (!quote_source_first) dst_req.source_layout = src_req.layout;
+
+      std::string derr;
+      const auto dq = tbl_b3.memory_needed(dst_req, &derr);
+      check(dq.has_value() && dq->candidates[0].candidate_id == same_id,
+            "Blocking 3: destination shares exact candidate_id (" + derr + ")");
+      check(src_seq_calls > 0, "Blocking 3: source sizing called despite equal candidate_id");
+      if (dq) {
+        const auto& c = dq->candidates[0];
+        check(c.session_growth_bytes == 100 && c.memory_to_reserve()->session_growth_bytes == 100,
+              "Blocking 3: full-layout mismatch keeps 100-byte session growth");
+        std::string cerr, aerr;
+        check(!tbl_b3.check_plan(c.quote_version, c.quote_id, [] { return true; }, &cerr),
+              "Blocking 3: check_plan refuses 100-byte growth with 60 free (" + cerr + ")");
+        bool moved = false;
+        check(!tbl_b3.apply_plan(c.quote_version, c.quote_id, [] { return true; },
+                                 [&](const auto&, std::string*) {
+                                   moved = true;
+                                   return true;
+                                 },
+                                 &aerr) &&
+                  !moved,
+              "Blocking 3: apply_plan calls source sizing and refuses 100-byte growth with 60 free (" + aerr + ")");
+      }
+    }
+
+    // Blocking 4: Ordered shrink credit in BOTH check_plan and apply_plan.
+    // Pass: 60 free + 100 shrink = 160 >= 80 workspace + 60 return fence = 140.
+    // Fail: 60 free + 100 shrink = 160 < 120 workspace + 60 return fence = 180.
+    for (const uint64_t ws_bytes : {uint64_t{80}, uint64_t{120}}) {
+      const bool expect_pass = (ws_bytes == 80);
+      plan::MemoryTable::Backend be_b4;
+      be_b4.resource_snapshot = []() -> std::optional<plan::MemoryTable::AvailableMemory> {
+        plan::MemoryTable::AvailableMemory s;
+        s.free_vram = 60;
+        s.pinned_host_budget = 16ull << 30;
+        s.pageable_host_budget = 16ull << 30;
+        return s;
+      };
+      be_b4.main_model_memory = [](const plan::QuoteRequest&) -> std::optional<plan::MemoryTable::MainModelMemory> {
+        plan::MemoryTable::MainModelMemory m;
+        m.device_bytes = 600;
+        return m;
+      };
+      be_b4.seq_size = [](const plan::QuoteRequest& req) -> std::optional<flyx_seq_size> {
+        flyx_seq_size s{};
+        s.device = 200;
+        s.device_positions = req.layout.device_positions;
+        return s;
+      };
+      be_b4.workspace_quote = [ws_bytes](const plan::QuoteRequest&) -> std::optional<uint64_t> { return ws_bytes; };
+      be_b4.move_bytes = [](const plan::QuoteRequest&) {
+        return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{100ull, 0ull};
+      };
+      plan::MemoryTable tbl_b4(std::move(be_b4), {w});
+      auto req_b4 = canned_request();
+      req_b4.gpu_layers = 1;
+      req_b4.gpu_experts_per_layer = 0;
+      req_b4.rows_per_pass = 1024;
+      req_b4.kv_full_precision_rows = 0;
+      req_b4.layout.strata_from = 0;
+      req_b4.borrow_target = std::string("borrow");
+      req_b4.current_candidate_id = "L1/E0/D2048/H0/S0/R512";
+      req_b4.source_layout = req_b4.layout;
+      req_b4.return_bytes = 60;
+      std::string qerr;
+      const auto qb4 = tbl_b4.memory_needed(req_b4, &qerr);
+      check(qb4.has_value(), "Blocking 4: shrink probe quotes (" + qerr + ")");
+      if (qb4) {
+        const auto& c = qb4->candidates[0];
+        std::string cerr, aerr;
+        const bool c_ok = tbl_b4.check_plan(c.quote_version, c.quote_id, [] { return true; }, &cerr);
+        bool moved = false;
+        const bool a_ok = tbl_b4.apply_plan(c.quote_version, c.quote_id, [] { return true; },
+                                            [&](const auto&, std::string*) {
+                                              moved = true;
+                                              return true;
+                                            },
+                                            &aerr);
+        check(c_ok == expect_pass && a_ok == expect_pass && moved == expect_pass,
+              std::string("Blocking 4 (ws=") + std::to_string(ws_bytes) + "): check_plan & apply_plan " +
+                  (expect_pass ? "admit 80+60<=60+100" : "refuse 120+60>60+100") +
+                  " (c=" + cerr + ", a=" + aerr + ")");
+      }
+    }
+
+    // Blocking 6 (L2): unknown pinned room (nullopt) admits moves needing 0 new
+    // pinned bytes and refuses moves needing > 0 new pinned bytes.
+    for (const uint64_t new_pinned : {uint64_t{0}, uint64_t{1024}}) {
+      plan::MemoryTable::Backend be_b6;
+      be_b6.resource_snapshot = []() -> std::optional<plan::MemoryTable::AvailableMemory> {
+        plan::MemoryTable::AvailableMemory s;
+        s.free_vram = 1000;
+        s.pinned_host_budget = std::nullopt;  // ABI 89 -1: unknown pinned room
+        s.pageable_host_budget = 16ull << 30;
+        return s;
+      };
+      be_b6.main_model_memory = [new_pinned](const plan::QuoteRequest& req)
+          -> std::optional<plan::MemoryTable::MainModelMemory> {
+        plan::MemoryTable::MainModelMemory m;
+        m.device_bytes = 200;
+        m.pinned_ram_bytes = req.rows_per_pass == 1024 ? (500 + new_pinned) : 500;
+        m.cold_expert_ram_bytes = m.pinned_ram_bytes;
+        return m;
+      };
+      be_b6.seq_size = [](const plan::QuoteRequest& req) -> std::optional<flyx_seq_size> {
+        flyx_seq_size s{};
+        s.device = 100;
+        s.host = 250;
+        s.pinned = 250;  // already-allocated pinned KV: 0 delta on move
+        s.device_positions = req.layout.device_positions;
+        return s;
+      };
+      be_b6.workspace_quote = [](const plan::QuoteRequest&) -> std::optional<uint64_t> { return 50; };
+      be_b6.move_bytes = [](const plan::QuoteRequest&) {
+        return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{0ull, 0ull};
+      };
+      plan::MemoryTable tbl_b6(std::move(be_b6), {w});
+      auto req_b6 = canned_request();
+      req_b6.gpu_layers = 1;
+      req_b6.gpu_experts_per_layer = 0;
+      req_b6.rows_per_pass = 1024;
+      req_b6.kv_full_precision_rows = 0;
+      req_b6.layout.strata_from = 0;
+      req_b6.borrow_target = std::string("borrow");
+      req_b6.current_candidate_id = "L1/E0/D2048/H0/S0/R512";
+      req_b6.source_layout = req_b6.layout;
+      req_b6.return_bytes = 50;
+      std::string err6;
+      const auto q6 = tbl_b6.memory_needed(req_b6, &err6);
+      if (new_pinned == 0) {
+        check(q6.has_value() && q6->candidates[0].memory_to_reserve()->new_pinned == 0,
+              "Blocking 6 L2: 0 new pinned bytes quotes cleanly with unknown pinned room (" + err6 + ")");
+        if (q6) {
+          bool moved = false;
+          check(tbl_b6.apply_plan(q6->candidates[0].quote_version, q6->candidates[0].quote_id, [] { return true; },
+                                  [&](const auto&, std::string*) {
+                                    moved = true;
+                                    return true;
+                                  },
+                                  &err6) &&
+                    moved,
+                "Blocking 6 L2: 0 new pinned bytes applies cleanly with unknown pinned room (" + err6 + ")");
+        }
+      } else {
+        check(!q6.has_value() && err6.find("pinned host room unknown") != std::string::npos,
+              "Blocking 6 L2: >0 new pinned bytes refuses with unknown pinned room (" + err6 + ")");
+      }
+    }
   }
 
   return flyx::test::finish("memory_table_test");

@@ -3278,10 +3278,7 @@ void test_prefill_loans_exec(const std::string& model_path) {
           "lend subtest C (cancel): unconditionally returned experts and freed wide plan on cancel");
   }
 
-  // Subtest D: no mid-pass preemption. Waiting requests are admitted only
-  // after the yield at the next pass boundary (here: the lend ends when A's
-  // prefill ends, and B is admitted after). B submitted mid-lend waits
-  // while A runs all three wide passes, then runs on the base plan.
+  // Subtest D: Multi-session Scheduler between-pass preemption yield ("between-pass return").
   {
     g_loan_mock.reset(512);  // 1536-token prompt -> 3 wide passes of 512 rows; base is 6 passes of 256 rows
     SchedulerOptions so;
@@ -3297,9 +3294,8 @@ void test_prefill_loans_exec(const std::string& model_path) {
 
     std::shared_ptr<Job> job_b;
     std::atomic<bool> b_submitted{false};
-    // During Request A's first wide pass (call_idx == 0), submit Request B from
-    // another thread: B waits while A holds the lend (no mid-pass
-    // preemption) and is admitted only after A returns it at prefill end.
+    // During Request A's first wide pass (call_idx == 0), submit Request B from another thread so Scheduler sees B
+    // waiting right after pass 1 finishes and triggers between-pass yield before pass 2!
     g_loan_mock.on_prefill = [&](int rows, bool is_loan, int call_idx) {
       if (call_idx == 0 && is_loan && rows == 512 && !b_submitted.exchange(true)) {
         Request rb;
@@ -3349,31 +3345,37 @@ void test_prefill_loans_exec(const std::string& model_path) {
     check(job_b != nullptr && collect(job_b, &res_b, &text_b), "lend subtest D: Request B finished");
 
     check(text_a == want_text_1536 && res_a.usage.new_tokens == 8,
-          "lend subtest D: Request A output bit-identical with no mid-pass preemption");
+          "loan subtest D: Request A output bit-identical after between-pass yield");
     check(text_b == want_text_64 && res_b.usage.new_tokens == 8,
           "lend subtest D: Request B output bit-identical");
 
-    // No mid-pass preemption: A runs all three wide passes under its lend,
-    // returns it at prefill end, and only then is B admitted (B's 64-row base
-    // pass comes after A's passes, never interleaved).
-    size_t a_wide = 0;
-    size_t b_first = g_loan_mock.prefill_calls.size();
+    // Verify true between-pass yield: pass 1 ran wide (512, loaned), then remaining passes of A dropped to 256 (base)
+    // and Request B's 64-row prefill interleaved BEFORE Request A finished all its passes!
+    bool saw_wide_a = false, saw_base_a_after = false, saw_b_interleaved = false;
+    int a_base_passes = 0;
     for (size_t i = 0; i < g_loan_mock.prefill_calls.size(); ++i) {
       const auto& c = g_loan_mock.prefill_calls[i];
-      if (c.is_loan && c.rows == 512 && c.experts < 2) ++a_wide;
-      if (c.rows == 64 && c.experts == 2 && b_first == g_loan_mock.prefill_calls.size()) b_first = i;
+      if (i == 0 && c.is_loan && c.rows == 512 && c.experts < 2) saw_wide_a = true;
+      if (i > 0 && !c.is_loan && c.rows == 256 && c.experts == 2) {
+        saw_base_a_after = true;
+        ++a_base_passes;
+      }
+      if (i > 0 && c.rows == 64 && c.experts == 2 && a_base_passes < 4) saw_b_interleaved = true;
     }
-    check(a_wide == 3, "lend subtest D: Request A ran all 3 wide passes under lend (512 rows)");
-    check(b_first == 3, "lend subtest D: Request B admitted only after A's lend ended at prefill end");
+    check(saw_wide_a, "loan subtest D: Request A pass 1 ran wide under loan (512 rows)");
+    check(saw_base_a_after && a_base_passes == 4,
+          "loan subtest D: Request A returned loan after pass 1 and finished remaining 1024 tokens in 4x256 base passes");
+    check(saw_b_interleaved,
+          "loan subtest D: Request B was admitted immediately after pass 1 yield (interleaved with A's base passes)");
     check(g_loan_mock.current_experts == 2 && g_loan_mock.loan_plans_live == 0 &&
               g_loan_mock.refused_residency_calls == 0,
           "lend subtest D: clean final residency and zero refused residency calls");
   }
 
   // Subtest E: the lend is its session's.  Another session's generation that ends (here before it ever started)
-  // leaves the lend, its wide plan and its loaned experts alone; one that wants to start waits in its start while
-  // A's lend is held, and starts once the owner's lend ends at prefill end (the barrier then applies: no other
-  // request is open). No mid-pass yield: the lend spans all of A's passes.
+  // leaves the loan, its wide plan and its loaned experts alone; one that wants to start waits in its start, asks
+  // the owner to yield, and starts once the owner's next pass boundary returned the loan (the barrier then applies:
+  // no other request is open).
   {
     g_loan_mock.reset(512);  // 1536-token prompt: three 512-row loaned passes
     Engine e;
@@ -3426,14 +3428,12 @@ void test_prefill_loans_exec(const std::string& model_path) {
       waited_at_barrier = g_loan_mock.loan_plans_live == 0 && gb.advance(false) == Generation::Progress::kBusy &&
                           g_loan_mock.requests == 1;
     };
-    // No mid-prefill end: advance A through its remaining passes to prefill
-    // end, where the lend is returned and the barrier applies.
-    while (!ga.done() && e.prefill_loan_active()) ga.advance(true);
+    ga.advance(true);  // A's next pass boundary: the yield B asked for
     g_loan_mock.before_prefill_barrier = nullptr;
     check(waited_at_barrier, "lend subtest E: B cannot open between A freeing the plan and setting the barrier");
     check(!e.prefill_loan_active() && g_loan_mock.current_experts == 2 && g_loan_mock.loan_plans_live == 0 &&
               g_loan_mock.refused_residency_calls == 0 && g_loan_mock.boundary2_calls == 1,
-          "lend subtest E: A ended its lend at prefill end, the barrier applied and the experts came back");
+          "loan subtest E: A ended its loan at the pass boundary, the barrier applied and the experts came back");
     while (!ga.done() || !gb.done()) {
       if (!ga.done()) ga.advance(true);
       if (!gb.done()) gb.advance(true);
@@ -3713,6 +3713,7 @@ void test_prefill_loans_exec(const std::string& model_path) {
       std::getline(in, key);
       std::getline(in, first_pass);
       in.close();
+      check(key.starts_with("flyx loan passes 6|"), "loan probe cache keeps persisted loan-passes key format");
       check(first_pass.starts_with("pass "), "loan probe cache has a valid first pass to retain");
       std::ofstream(entry.path()) << key << '\n' << first_pass << '\n';
     }
@@ -3851,6 +3852,291 @@ void test_prefill_loans_exec(const std::string& model_path) {
     check(plain_seed.load(model_path, opts, &err), "loan subtest H load (no granularity): " + err);
     check(!g_loan_mock.residency_history.empty() && g_loan_mock.residency_history[0] == 1,
           "loan subtest H: without a granularity the seed steps one expert");
+  }
+
+  struct LoanMockApiRestorer {
+    flyx_backend_api saved = g_loan_mock_api;
+    ~LoanMockApiRestorer() { g_loan_mock_api = saved; }
+  };
+
+  // Blocking 1a (loan isolation): delegate moves from 2 experts to 0 and returns FLYX_ERR_DEVICE.
+  // L4 records isolated, generation MUST fail cleanly before any prefill pass or emitted token, and discard the seq.
+  {
+    LoanMockApiRestorer restore_api;
+    g_loan_mock.reset(512);
+    Engine e;
+    std::string err;
+    check(e.load(model_path, make_opts("auto"), &err), "blocking 1a load: " + err);
+    fund_loan_device();
+    price_lifecycle_loan(e);
+    g_loan_mock.prefill_calls.clear();
+    static auto saved_residency = restore_api.saved.set_expert_residency;
+    saved_residency = restore_api.saved.set_expert_residency;
+    g_loan_mock_api.set_expert_residency = [](flyx_bmodel*, int32_t experts, flyx_residency_cost* out) -> int {
+      if (experts >= 0 && experts < g_loan_mock.current_experts) {
+        g_loan_mock.current_experts = 0;
+        if (out) *out = {};
+        return FLYX_ERR_DEVICE;
+      }
+      return saved_residency(nullptr, experts, out);
+    };
+    Session s(&e);
+    check(s.init(&err), "blocking 1a session init: " + err);
+    GenerateRequest rq;
+    rq.prompt = prompt_1024;
+    rq.max_new_tokens = 4;
+    rq.ignore_eos = true;
+    std::vector<int32_t> out;
+    GenerateResult gr{};
+    const int rc = generate(
+        s, rq,
+        [&](std::string_view, const int32_t* t, int k) {
+          out.insert(out.end(), t, t + k);
+          return true;
+        },
+        &gr, &err);
+    check(rc != 0 && e.loan_isolated(), "blocking 1a: torn loan isolates engine and fails generate (" + err + ")");
+    check(g_loan_mock.prefill_calls.empty() && out.empty(),
+          "blocking 1a: zero prefill passes and zero emitted tokens after loan isolation");
+    check(s.seq() == nullptr && s.state_pos() == 0 && s.tokens().empty(),
+          "blocking 1a: affected sequence discarded/reset before further work");
+    Session sb(&e);
+    check(sb.init(&err), "blocking 1a follow-up session init: " + err);
+    std::vector<int32_t> out2;
+    GenerateResult gr2{};
+    const int rc2 = generate(
+        sb, rq,
+        [&](std::string_view, const int32_t* t, int k) {
+          out2.insert(out2.end(), t, t + k);
+          return true;
+        },
+        &gr2, &err);
+    check(rc2 != 0 && g_loan_mock.prefill_calls.empty() && out2.empty() && sb.seq() == nullptr,
+          "blocking 1a: subsequent request on isolated engine is rejected cleanly");
+  }
+
+  // Blocking 1b (torn return isolation): delegate succeeds on loan shrink, runs wide pass, then moves 1 -> 0 and
+  // returns FLYX_ERR_DEVICE on return. Isolation must not be reduced to a deferred retry boolean; generation must fail
+  // before emitting decoded tokens, discard sequence, and block subsequent requests.
+  {
+    LoanMockApiRestorer restore_api;
+    g_loan_mock.reset(512);
+    Engine e;
+    std::string err;
+    check(e.load(model_path, make_opts("auto"), &err), "blocking 1b load: " + err);
+    fund_loan_device();
+    price_lifecycle_loan(e);
+    g_loan_mock.prefill_calls.clear();
+    static auto saved_residency_1b = restore_api.saved.set_expert_residency;
+    saved_residency_1b = restore_api.saved.set_expert_residency;
+    g_loan_mock_api.set_expert_residency = [](flyx_bmodel*, int32_t experts, flyx_residency_cost* out) -> int {
+      if (experts == 2 && !g_loan_mock.prefill_calls.empty()) {
+        g_loan_mock.current_experts = 0;
+        if (out) *out = {};
+        return FLYX_ERR_DEVICE;
+      }
+      return saved_residency_1b(nullptr, experts, out);
+    };
+    Session s(&e);
+    check(s.init(&err), "blocking 1b session init: " + err);
+    GenerateRequest rq;
+    rq.prompt = prompt_1024;
+    rq.max_new_tokens = 4;
+    rq.ignore_eos = true;
+    std::vector<int32_t> out;
+    GenerateResult gr{};
+    const int rc = generate(
+        s, rq,
+        [&](std::string_view, const int32_t* t, int k) {
+          out.insert(out.end(), t, t + k);
+          return true;
+        },
+        &gr, &err);
+    check(rc != 0 && e.loan_isolated() && !e.loan_return_due(),
+          "blocking 1b: torn return isolates engine without leaving a deferred retry boolean (" + err + ")");
+    check(!g_loan_mock.prefill_calls.empty() && out.empty() && s.seq() == nullptr,
+          "blocking 1b: isolated torn return emits 0 tokens and discards sequence");
+    const size_t calls_after_fail = g_loan_mock.prefill_calls.size();
+    Session sb(&e);
+    check(sb.init(&err), "blocking 1b follow-up session init: " + err);
+    std::vector<int32_t> out2;
+    GenerateResult gr2{};
+    const int rc2 = generate(
+        sb, rq,
+        [&](std::string_view, const int32_t* t, int k) {
+          out2.insert(out2.end(), t, t + k);
+          return true;
+        },
+        &gr2, &err);
+    check(rc2 != 0 && g_loan_mock.prefill_calls.size() == calls_after_fail && out2.empty() && sb.seq() == nullptr,
+          "blocking 1b: isolated state blocks subsequent work");
+  }
+
+  // Blocking 2 (512-row 1->0 probe): ask for 1 resident expert, delegate lands at 0 and returns 0.
+  // Engine must verify independent placement via memory() / plan_facts() and never run wide prefill at 0 while recording 1.
+  for (bool with_plan_facts : {false, true}) {
+    LoanMockApiRestorer restore_api;
+    g_loan_mock.reset(512);
+    Engine e;
+    std::string err;
+    check(e.load(model_path, make_opts("auto"), &err), "blocking 2 load: " + err);
+    fund_loan_device();
+    price_lifecycle_loan(e);
+    g_loan_mock.prefill_calls.clear();
+    static auto saved_residency_2 = restore_api.saved.set_expert_residency;
+    saved_residency_2 = restore_api.saved.set_expert_residency;
+    g_loan_mock_api.set_expert_residency = [](flyx_bmodel*, int32_t experts, flyx_residency_cost* out) -> int {
+      if (experts == 1) {
+        g_loan_mock.current_experts = 0;
+        if (out) {
+          out->bytes = g_loan_mock.expert_bytes;
+          out->pages = g_loan_mock.expert_bytes >> 21;
+          out->ms = 2.0;
+        }
+        return 0;
+      }
+      return saved_residency_2(nullptr, experts, out);
+    };
+    if (with_plan_facts) {
+      g_loan_mock_api.plan_facts = [](flyx_bmodel*, flyx_plan_facts* out) -> int {
+        if (!out) return -1;
+        *out = {};
+        out->resident = float(g_loan_mock.current_experts) / float(g_loan_mock.total_experts);
+        return 0;
+      };
+    }
+    Session s(&e);
+    check(s.init(&err), "blocking 2 session init: " + err);
+    GenerateRequest rq;
+    rq.prompt = prompt_1024;
+    rq.max_new_tokens = 12;
+    rq.ignore_eos = true;
+    std::vector<int32_t> out;
+    GenerateResult gr{};
+    const int rc = generate(
+        s, rq,
+        [&](std::string_view, const int32_t* t, int k) {
+          out.insert(out.end(), t, t + k);
+          return true;
+        },
+        &gr, &err);
+    check(rc == 0 && same_tokens(out, want_1024),
+          "blocking 2: rolled back to verified base and produced identical tokens");
+    bool ran_wide_at_zero = false;
+    for (const auto& c : g_loan_mock.prefill_calls) {
+      if (c.is_loan || c.experts == 0) ran_wide_at_zero = true;
+    }
+    check(!ran_wide_at_zero && g_loan_mock.current_experts == 2 && !e.loan_isolated(),
+          "blocking 2: refused contradicted 1->0 split (never ran wide prefill at 0 experts)");
+  }
+
+  // Blocking 3b: deferred settle must use loaner's exact recorded source layout, never incoming session or budget layout.
+  {
+    LoanMockApiRestorer restore_api;
+    g_loan_mock.reset(512);
+    Engine e;
+    std::string err;
+    check(e.load(model_path, make_opts("auto"), &err), "blocking 3b load: " + err);
+    fund_loan_device();
+    price_lifecycle_loan(e);
+    plan::SessionPlan plan_loaner = e.full_session();
+    plan_loaner.layout.copy_host = 1;
+    plan_loaner.sizing_epoch = 0;
+    plan::SessionPlan plan_other = e.full_session();
+    plan_other.layout.copy_host = 2;
+    plan_other.sizing_epoch = 0;
+    Session sa(&e), sb(&e);
+    check(sa.init(plan_loaner, &err) && sb.init(plan_other, &err), "blocking 3b Session::init: " + err);
+    std::vector<int32_t> got_a;
+    GenerateRequest rq;
+    rq.prompt = prompt_1024;
+    rq.max_new_tokens = 4;
+    rq.ignore_eos = true;
+    g_loan_mock.prefill_calls.clear();
+    {
+      Generation ga(
+          &sa, rq,
+          [&](std::string_view, const int32_t* t, int k) {
+            got_a.insert(got_a.end(), t, t + k);
+            return true;
+          });
+      while (!ga.done() && g_loan_mock.prefill_calls.empty()) ga.advance(true);
+      check(e.owns_prefill_loan(sa) && !g_loan_mock.prefill_calls.empty() && g_loan_mock.prefill_calls[0].is_loan,
+            "blocking 3b: loaner acquired loan under distinct layout (copy_host=1, done=" +
+                std::to_string(ga.done()) + ", err=" + ga.error() +
+                ", calls=" + std::to_string(g_loan_mock.prefill_calls.size()) + ")");
+      check(e.api()->request_boundary(sb.seq(), 1) == 0, "blocking 3b: sb opens concurrent request to force deferred return");
+      while (!ga.done()) ga.advance(true);
+    }
+    check(e.loan_return_due() && g_loan_mock.current_experts < 2,
+          "blocking 3b: return was deferred while sb stayed open");
+    static std::vector<int> settle_copy_host;
+    settle_copy_host.clear();
+    static auto saved_seq_size_3b = restore_api.saved.seq_size;
+    saved_seq_size_3b = restore_api.saved.seq_size;
+    g_loan_mock_api.seq_size = [](flyx_bmodel* bm, const flyx_seq_layout* l, flyx_seq_size* out) -> int {
+      if (l) settle_copy_host.push_back(l->copy_host);
+      return saved_seq_size_3b(bm, l, out);
+    };
+    check(e.api()->request_boundary(sb.seq(), 0) == 0, "blocking 3b: sb closes request");
+    check(e.settle_loan_return() && !e.loan_return_due() && g_loan_mock.current_experts == 2,
+          "blocking 3b: deferred settle succeeded");
+    check(!settle_copy_host.empty(), "blocking 3b: deferred settle sized the loaner layout");
+    bool all_loaner_layout = true;
+    for (int ch : settle_copy_host)
+      if (ch != 1) all_loaner_layout = false;
+    check(all_loaner_layout,
+          "blocking 3b: deferred settle used loaner's exact recorded source layout (copy_host=1, not 2 or 0)");
+  }
+
+  // Blocking 6: ABI 89 free_pinned_ram_bytes returning -1 must still quote/apply loans that need 0 new pinned bytes,
+  // while rejecting loans that require > 0 new pinned bytes.
+  {
+    LoanMockApiRestorer restore_api;
+    g_loan_mock.reset(2048);
+    g_loan_mock_api.abi_version = FLYX_BACKEND_ABI_VERSION;
+    g_loan_mock_api.struct_size = sizeof(flyx_backend_api);
+    g_loan_mock_api.free_pinned_ram_bytes = [](uint64_t*) { return -1; };
+    static auto saved_est_6 = restore_api.saved.estimate_load;
+    saved_est_6 = restore_api.saved.estimate_load;
+    g_loan_mock_api.estimate_load = [](const flyx_model_desc* desc, const flyx_open_options* opts, uint64_t fv,
+                                         uint64_t tv, flyx_load_estimate* out) -> int {
+      const int rc = saved_est_6(desc, opts, fv, tv, out);
+      if (rc == 0 && out) out->offload_pinned_bytes = 0;
+      return rc;
+    };
+    Engine e;
+    std::string err;
+    check(e.load(model_path, make_opts("auto"), &err), "blocking 6a load: " + err);
+    fund_loan_device();
+    price_lifecycle_loan(e);
+    g_loan_mock.prefill_calls.clear();
+    GenerateResult r{};
+    const auto got = run_gen(e, prompt_1024, 12, &r);
+    check(same_tokens(got, want_1024), "blocking 6a: Gate 4 bit-identical tokens with 0 new pinned bytes");
+    check(!g_loan_mock.prefill_calls.empty() && g_loan_mock.prefill_calls[0].is_loan &&
+              g_loan_mock.prefill_calls[0].rows >= 512,
+          "blocking 6a: ABI 89 -1 still quotes/runs wide loan when 0 new pinned bytes are needed");
+  }
+  {
+    LoanMockApiRestorer restore_api;
+    g_loan_mock.reset(2048);
+    g_loan_mock_api.abi_version = FLYX_BACKEND_ABI_VERSION;
+    g_loan_mock_api.struct_size = sizeof(flyx_backend_api);
+    g_loan_mock_api.free_pinned_ram_bytes = [](uint64_t*) { return -1; };
+    Engine e;
+    std::string err;
+    check(e.load(model_path, make_opts("auto"), &err), "blocking 6b load: " + err);
+    fund_loan_device();
+    price_lifecycle_loan(e);
+    g_loan_mock.prefill_calls.clear();
+    GenerateResult r{};
+    const auto got = run_gen(e, prompt_1024, 12, &r);
+    check(same_tokens(got, want_1024), "blocking 6b: base passes produce bit-identical tokens");
+    bool any_loan = false;
+    for (const auto& c : g_loan_mock.prefill_calls) any_loan |= c.is_loan;
+    check(!any_loan && g_loan_mock.prefill_calls.size() == 4,
+          "blocking 6b: ABI 89 -1 rejects loan that requires > 0 new pinned bytes");
   }
 }
 

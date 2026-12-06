@@ -196,6 +196,8 @@ class Session {
   int tail_to() const { return tail_to_; }
   // The state is unknown after a device error: start over next time.
   void reset_after_error();
+  // Discard the sequence completely after an isolated residency split.
+  void discard_after_isolation(const std::string& reason);
   // The reply ended.  What the client saw of it (the first `published` of
   // `reply`, and the stop token when all of it was shown) becomes, after the
   // prompt, the history the next request is compared with.  encoding: how the

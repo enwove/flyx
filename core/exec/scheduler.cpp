@@ -693,9 +693,10 @@ void Scheduler::admit(std::unique_lock<std::mutex>& lock) {
     std::unique_ptr<Running> r;
     const Start how = start(job, &r);
     lock.lock();
-    // Track D deleted the loan yield request: a generation's prefill borrow
-    // ends at prefill end, and waiting jobs are admitted at the next pass
-    // boundary (Generation::advance spins meanwhile). No mid-pass preemption.
+    // A generation's prefill loan holds expert pages and a wide workspace: a job that can run, or one that waits for
+    // memory, asks it to end the loan at its next pass boundary (a job that waits for a busy session does not).
+    if ((how == Start::kRunning || how == Start::kPressure) && engine_ && engine_->prefill_loan_active())
+      engine_->request_loan_yield();
     if (how == Start::kPressure && running_.empty()) {
       // No request runs, so none will free memory: the sessions at rest were counted as its room
       // (PrefixCache::acquire) and still the device or host memory is short.  Refused now, not left to its time

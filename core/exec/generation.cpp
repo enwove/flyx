@@ -29,9 +29,13 @@ Generation::Generation(Session* s, const GenerateRequest& req, TextSink sink)
 
 Generation::~Generation() {
   clear_pending_shadow_pass();
-  e_->end_prefill_loan(*s_, request_started_);
-  if (request_started_) api_->request_boundary(s_->seq(), 0);
-  e_->settle_loan_return();  // a loan's return the backend refused while this request was open
+  const bool clean_end = e_->end_prefill_loan(*s_, request_started_);
+  if (request_started_ && s_->seq()) api_->request_boundary(s_->seq(), 0);
+  const bool clean_settle = e_->settle_loan_return();  // a loan's return the backend refused while this request was open
+  if (!clean_end || !clean_settle) {
+    std::string iso_why;
+    if (e_->loan_isolated(&iso_why)) s_->discard_after_isolation(iso_why);
+  }
   shadow_end();
   e_->generation_ended();
   s_->set_in_use(false);
@@ -88,11 +92,10 @@ Generation::Progress Generation::advance(bool wait) {
   switch (phase_) {
     case Phase::kStart:
       // Another session's generation holds a prefill borrow: it ends the
-      // borrow at prefill end (its wide workspace freed, its experts returned
-      // at the sole request's barrier), and this request starts after that.
-      // No mid-pass preemption (owner decision): Track D deleted the yield
-      // flag; waiting requests are admitted at the next pass boundary.
+      // loan at its next pass boundary (its wide workspace freed, its experts
+      // returned at the sole request's barrier), and this request starts after that.
       if (e_->loan_held_elsewhere(*s_)) {
+        e_->request_loan_yield();
         if (wait) os::sleep_us(1000);
         busy = true;
         break;
@@ -144,10 +147,18 @@ std::string prompt_too_long(size_t tokens, int max_ctx) {
 
 bool Generation::fail(std::string msg, bool reset) {
   clear_pending_shadow_pass();
-  e_->end_prefill_loan(*s_, request_started_);
+  const bool clean_end = e_->end_prefill_loan(*s_, request_started_);
   error_ = std::move(msg);
   failed_ = true;
-  if (reset) s_->reset_after_error();
+  if (!clean_end || e_->loan_isolated()) {
+    if (request_started_ && s_->seq()) {
+      api_->request_boundary(s_->seq(), 0);
+      request_started_ = false;
+    }
+    s_->discard_after_isolation(error_);
+  } else if (reset && s_->seq()) {
+    s_->reset_after_error();
+  }
   phase_ = Phase::kDone;
   return false;
 }
@@ -171,6 +182,10 @@ bool prompt_runs(const Engine& e, const std::vector<int32_t>& prompt, std::strin
 
 bool Generation::start() {
   s_->clear_cancel();
+  if (std::string iso_why; e_->loan_isolated(&iso_why)) {
+    s_->discard_after_isolation(iso_why);
+    return fail(iso_why, false);
+  }
   // A session the engine refused has no sequence to run on: nothing goes to the backend.
   if (!s_->seq())
     return fail("the session has no sequence (" +
@@ -254,7 +269,14 @@ bool Generation::admit(bool wait) {
     if (wait) os::sleep_us(1000);
     return false;
   }
-  if (*opened != 0) return fail(api_->last_error(), false);
+  if (*opened != 0) {
+    if (std::string iso_why; e_->loan_isolated(&iso_why)) {
+      s_->discard_after_isolation(iso_why);
+      return fail(iso_why, false);
+    }
+    const char* detail = api_->last_error();
+    return fail(!loan_note.empty() ? loan_note : (detail && *detail ? detail : "open_request failed"), false);
+  }
   request_started_ = api_->request_boundary != nullptr;
   if (!loan_note.empty()) {
     if (!result_.plan_note.empty()) result_.plan_note += "; ";
@@ -344,11 +366,32 @@ FreshPasses Generation::fresh_passes() const {
 }
 
 bool Generation::prefill(bool wait) {
+  if (std::string iso_why; e_->loan_isolated(&iso_why)) {
+    if (request_started_ && s_->seq()) {
+      api_->request_boundary(s_->seq(), 0);
+      request_started_ = false;
+    }
+    s_->discard_after_isolation(iso_why);
+    return fail(iso_why, false);
+  }
   const auto& prompt = req_.prompt;
   const auto* media = req_.media_spans.empty() ? nullptr : &req_.media_spans;
   if (cancelled()) {  // between passes: only expose live state if it does not split a MediaSpan
     clear_pending_shadow_pass();
-    e_->end_prefill_loan(*s_, request_started_);
+    const bool clean = e_->end_prefill_loan(*s_, request_started_);
+    if (!clean) {
+      std::string iso_why;
+      (void)e_->loan_isolated(&iso_why);
+      if (request_started_ && s_->seq()) {
+        api_->request_boundary(s_->seq(), 0);
+        request_started_ = false;
+      }
+      s_->discard_after_isolation(iso_why);
+      error_ = iso_why;
+      failed_ = true;
+      phase_ = Phase::kDone;
+      return false;
+    }
     if (vision::inside_media_span(req_.media_spans, pos_)) {
       s_->reset_after_error();
     } else {
@@ -362,9 +405,22 @@ bool Generation::prefill(bool wait) {
     return false;
   }
   complete_pending_shadow_pass();
-  // Track D deleted the mid-prefill yield (loan_yield_due): no mid-pass
-  // preemption. The owner's borrow ends at prefill end (finish_prefill), and
-  // waiting requests are admitted at the next pass boundary.
+  // Between-pass preemption return: when another request arrived while a prefill loan is active,
+  // free the temporary wide workspace, return loaned experts at the sole barrier, and yield
+  // so waiting requests are admitted immediately before remaining passes continue on the base plan.
+  if (e_->loan_yield_due(*s_)) {
+    if (!e_->end_prefill_loan(*s_, request_started_)) {
+      std::string iso_why;
+      (void)e_->loan_isolated(&iso_why);
+      if (request_started_ && s_->seq()) {
+        api_->request_boundary(s_->seq(), 0);
+        request_started_ = false;
+      }
+      s_->discard_after_isolation(iso_why);
+      return fail(iso_why, false);
+    }
+    return true;
+  }
   const int align = e_->prefill_align();
   while (cut_ < cuts_.size() && cuts_[cut_] <= pos_) ++cut_;
   int end = e_->active_prefill_end(*s_, pos_, n_, cut_ < cuts_.size() ? cuts_[cut_] : n_);
@@ -682,7 +738,16 @@ bool Generation::finish_prefill() {
   if (req_.prefill_only) {
     // No ring entry was requested. Capturing the end checkpoint waits for the last prefill pass.
     if (!checkpoint_prompt_end()) return fail("could not checkpoint the prefilled prompt", true);
-    e_->end_prefill_loan(*s_, request_started_);
+    if (!e_->end_prefill_loan(*s_, request_started_)) {
+      std::string iso_why;
+      (void)e_->loan_isolated(&iso_why);
+      if (request_started_ && s_->seq()) {
+        api_->request_boundary(s_->seq(), 0);
+        request_started_ = false;
+      }
+      s_->discard_after_isolation(iso_why);
+      return fail(iso_why, false);
+    }
     result_.usage.prefill_ms = os::now_ms() - started_ms_;
     result_.usage.finish_reason = cancelled() ? FLYX_FINISH_CANCEL : FLYX_FINISH_LENGTH;
     s_->publish(req_.prompt, {}, 0, -1, req_.media_spans.empty() ? nullptr : &req_.media_spans,
@@ -698,7 +763,16 @@ bool Generation::finish_prefill() {
   // Free the temporary wide workspace and restore lent expert pages before decode begins so decode runs at full
   // base residency; include the return time honestly in prefill_ms rather than decode_ms.
   if (e_->owns_prefill_loan(*s_)) {
-    e_->end_prefill_loan(*s_, request_started_);
+    if (!e_->end_prefill_loan(*s_, request_started_)) {
+      std::string iso_why;
+      (void)e_->loan_isolated(&iso_why);
+      if (request_started_ && s_->seq()) {
+        api_->request_boundary(s_->seq(), 0);
+        request_started_ = false;
+      }
+      s_->discard_after_isolation(iso_why);
+      return fail(iso_why, false);
+    }
     result_.plan.experts = e_->plan_facts(s_->plan()).experts;
   }
   result_.usage.prefill_ms = os::now_ms() - started_ms_;
@@ -855,6 +929,14 @@ void Generation::commit_round(const RoundChoice& choice, NextRound* out) {
 }
 
 bool Generation::round(bool wait, bool* busy) {
+  if (std::string iso_why; e_->loan_isolated(&iso_why)) {
+    if (request_started_ && s_->seq()) {
+      api_->request_boundary(s_->seq(), 0);
+      request_started_ = false;
+    }
+    s_->discard_after_isolation(iso_why);
+    return fail(iso_why, false);
+  }
   RoundChooser& rounds = s_->rounds();
   if (stage_due_ && !in_flight_) {
     // All the device's rows have now been read and checked against the grammar. Only published tokens

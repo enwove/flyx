@@ -207,6 +207,8 @@ struct MemoryNeeded {
     int rows_per_pass = 0;
     uint64_t workspace_bytes = 0;
     uint64_t session_growth_bytes = 0;
+    uint64_t session_pinned_growth_bytes = 0;
+    std::optional<uint64_t> new_pinned_weight_bytes;
     bool workspace_quoted = false;  // true where backend workspace_quote(req) succeeded for this candidate
     uint64_t device_bytes = 0;         // weights + runtime on the device
     uint64_t pinned_ram_bytes = 0;    // weights + runtime pinned host
@@ -258,6 +260,7 @@ struct MemoryNeeded {
     interfaces::ColdExpertPath cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
     std::optional<std::string> borrow_target;
     std::optional<std::string> prior_candidate_id;  // prior placement ID that sized move_bytes
+    bool prior_layout_matches = true;               // full source layout equality (all flyx_seq_layout fields)
     bool shadow_only = false;  // frozen shadow quote: never authorizes apply or settle
     std::string make_quote_id() const;
     struct MemoryToReserve {
@@ -266,6 +269,7 @@ struct MemoryNeeded {
       uint64_t new_workspace_bytes = 0;
       uint64_t session_growth_bytes = 0;
       uint64_t pinned = 0;
+      uint64_t new_pinned = 0;
       uint64_t pageable = 0;
       uint64_t session_device = 0;
       uint64_t session_pinned = 0;
