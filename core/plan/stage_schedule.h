@@ -120,6 +120,7 @@ struct ScheduleScratch {
   // POD run-telemetry populated by streaming_schedule_* and price_chunks (zero allocs).
   size_t last_max_ram_intervals = 0;
   size_t last_max_ram_stages_per_pass = 0;
+  size_t last_one_time_upload_ram_stages = 0;
   bool last_watermark_breached = false;
   bool last_has_unpinned_ram_root = false;
   bool last_ram_shared = true;

@@ -2495,6 +2495,168 @@ void shared_ram_late_h2d_provable_bound_and_overbudget_bisection() {
             "over-budget resolved lookup executes with strictly 0 allocs and bounded scratch");
     }
   }
+
+  // Probe A4: Corner-1 / interior-58 non-coalescing bandwidth-rate probe (ZERO retry!).
+  // Per pass: 0.5 ms GPU stage -> 10 ms CPU stage reading 20 + clamp(context - 65, 0, 80) B
+  // (ram_shared = false), identical stages/kernels across the cell.
+  // Both corners (ctx=0 and ctx=150) have constant CPU rate so intervals coalesce to 1;
+  // interior (rows=60, ctx=70) hits a 2-survivor cell with t_gpu lagging behind t_cpu
+  // and distinct CPU rates across passes, peaking at 58 RAM intervals!
+  // The VERY FIRST lookup right after table.init_scratch(sc) (NO warmup!) MUST execute
+  // with ram_used.capacity() unchanged and strictly ZERO heap allocations!
+  {
+    plan::BakedState b;
+    b.residency = {plan::LayerResidency{true, 0, 0}};
+    b.layer_static = {plan::LayerStatic{0, 0, 0.0}};
+    b.cpu_threads = 1;
+    plan::OffloadPlan pA = plan(0, 1);
+    pA.cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
+    plan::OffloadPlan pB = plan(0, 1);
+    pB.cold_path = interfaces::ColdExpertPath::cpu;
+    b.cached_graph_plans = {pA, pB};
+
+    plan::SpeedTable sp;
+    sp.version = 1;
+    std::string diag;
+    for (const char* kn : {"k_ci_gpu_a", "k_ci_gpu_b"}) {
+      plan::MeasurementSeries gs;
+      gs.varies = plan::MeasurementSeries::Varies::context_length;
+      gs.precision = FLYX_DT_BF16;
+      gs.device = interfaces::WorkStage::Device::gpu;
+      gs.kernel = kn;
+      gs.dims = ld;
+      gs.cpu_threads = 1;
+      gs.fixed_rows = 1;
+      gs.points.push_back(plan::MeasurementSeries::Point{1, 0, 0, 1.0, 0.5, 0.5, 4, 0.0});
+      gs.points.push_back(plan::MeasurementSeries::Point{1, 220, 220, 221.0, 0.5, 0.5, 4, 0.0});
+      check(plan::insert_measurement_series(sp, gs, &diag), "corner1-interior58 gpu inserts");
+    }
+    {
+      plan::MeasurementSeries cs;
+      cs.varies = plan::MeasurementSeries::Varies::context_length;
+      cs.precision = FLYX_DT_BF16;
+      cs.device = interfaces::WorkStage::Device::cpu;
+      cs.kernel = "k_ci_cpu";
+      cs.dims = ld;
+      cs.cpu_threads = 1;
+      cs.fixed_rows = 1;
+      cs.points.push_back(plan::MeasurementSeries::Point{1, 0, 0, 1.0, 10.0, 10.0, 4, 20.0});
+      cs.points.push_back(plan::MeasurementSeries::Point{1, 220, 220, 221.0, 10.0, 10.0, 4, 100.0});
+      check(plan::insert_measurement_series(sp, cs, &diag), "corner1-interior58 cpu inserts");
+    }
+    sp.shared_ram_bytes_per_ms = {100.0, plan::TimeCountedBy::measurement, 4, "ram", false};
+    sp.copy_start_ms = {0.0, plan::TimeCountedBy::measurement, 4, "copy", false};
+    sp.sync_ms = {0.0, plan::TimeCountedBy::measurement, 4, "sync", false};
+    sp.graph_capture_ms = {0.5, plan::TimeCountedBy::measurement, 4, "gc", false};
+
+    auto ci_into = [ld](int layer, const interfaces::LayerWorkInput& in, interfaces::LayerWork& out,
+                        std::vector<interfaces::WorkStage>* pool) -> bool {
+      out.valid = true;
+      out.error.clear();
+      out.layer_index = layer;
+      out.rows = in.shape.rows;
+      out.context_pos = in.shape.context_pos;
+      auto next_stage = [&]() -> interfaces::WorkStage& {
+        if (pool && !pool->empty()) {
+          out.stages.push_back(std::move(pool->back()));
+          pool->pop_back();
+        } else {
+          out.stages.emplace_back();
+        }
+        auto& ws = out.stages.back();
+        ws.stage_id.clear();
+        ws.kernel.clear();
+        ws.depends_on.clear();
+        ws.cpu_items.clear();
+        ws.bytes = 0;
+        ws.flops = 0;
+        ws.pinned_host = true;
+        ws.needs_copy_start = false;
+        ws.needs_sync = false;
+        ws.waits_for_weight_buffer = false;
+        ws.is_weight_upload_group = false;
+        ws.waits_for_prev_layer_gpu = false;
+        ws.reads_prior_pass_kv = false;
+        ws.releases_weight_buffer = false;
+        ws.writes_kv_for_next_pass = false;
+        ws.dims = ld;
+        return ws;
+      };
+      auto& g = next_stage();
+      g.stage_id.assign("gpu_s");
+      g.device = interfaces::WorkStage::Device::gpu;
+      g.precision = FLYX_DT_BF16;
+      g.kernel.assign(in.placement.cold_path == interfaces::ColdExpertPath::gpu_reads_ram ? "k_ci_gpu_a"
+                                                                                          : "k_ci_gpu_b");
+      g.flops = double(in.shape.context_pos) + 1.0;
+
+      auto& c = next_stage();
+      c.stage_id.assign("cpu_s");
+      c.device = interfaces::WorkStage::Device::cpu;
+      c.precision = FLYX_DT_BF16;
+      c.kernel.assign("k_ci_cpu");
+      c.bytes = 20.0 + std::clamp(double(in.shape.context_pos - 65), 0.0, 80.0);
+      c.flops = double(in.shape.context_pos) + 1.0;
+      c.depends_on.push_back(0);
+      return true;
+    };
+
+    plan::TimeSource ts(sp, plan::BatchKind::single);
+    plan::PassPricer pricer(b, sp, plan::BatchKind::single, plan::LayerWorkIntoFn(ci_into), 1);
+    plan::MoveCost moves(ts);
+    plan::PlanDomain dom;
+    dom.kind = plan::BatchKind::single;
+    dom.rows_max = 60;
+    dom.ctx_max = 220;
+    dom.t_price_ms = 0.001;
+    std::string err;
+    auto tbl = plan::PlanTable::build(dom, {pA, pB}, pricer, moves, plan::choose, &err, "corner1-interior58");
+    check(tbl.has_value() && tbl->valid, "corner-1 / interior-58 PlanTable builds (" + err + ")");
+    if (tbl) {
+      // Verify BOTH corners coalesce to exactly 1 RAM interval!
+      {
+        plan::PassPricerScratch csc;
+        csc.reserve(1, 1, 0, 8, 1, 0, 256);
+        std::vector<plan::PassShape> p_lo, p_hi;
+        for (int i = 0; i < 60; ++i) {
+          p_lo.push_back(plan::PassShape{i, 1});
+          p_hi.push_back(plan::PassShape{150 + i, 1});
+        }
+        const auto t_lo = pricer.passes_time(pA, p_lo, nullptr, nullptr, &csc);
+        const size_t peak_lo = csc.schedule.last_max_ram_intervals;
+        const auto t_hi = pricer.passes_time(pA, p_hi, nullptr, nullptr, &csc);
+        const size_t peak_hi = csc.schedule.last_max_ram_intervals;
+        check(t_lo.ok && t_hi.ok && peak_lo == 1 && peak_hi == 1,
+              "both corners (ctx=0 and ctx=150) coalesce to peak=1 RAM interval (lo=" + std::to_string(peak_lo) +
+                  ", hi=" + std::to_string(peak_hi) + ")");
+      }
+
+      // Fresh PickScratch: call init_scratch and IMMEDIATELY run the VERY FIRST
+      // lookup (NO prior warmup!) at interior (rows=60, context=70)!
+      plan::PickScratch sc;
+      tbl->init_scratch(sc);
+      const size_t cap_after_init = sc.pricing.schedule.ram_used.capacity();
+      const plan::WorkKey k_int = plan::make_single_key(60, 70);
+      g_allocs = 0;
+      const auto first_pick = plan::pick_offload_plan(*tbl, k_int, sc);
+      const long first_allocs = g_allocs;
+      const size_t cap_after_first = sc.pricing.schedule.ram_used.capacity();
+      const size_t peak_int = sc.pricing.schedule.last_max_ram_intervals;
+      const bool breached = sc.pricing.schedule.last_watermark_breached;
+      std::printf(
+          "  PlanTable corner-1/interior-58 VERY FIRST lookup (r=60,c=70): ms=%.1f, peak=%zu, breached=%d, ram_cap=%zu->%zu, allocs=%ld\n",
+          sc.picked_total_ms, peak_int, breached ? 1 : 0, cap_after_init, cap_after_first, first_allocs);
+      check(first_pick.plan != nullptr && sc.cell != nullptr && sc.cell->survivors.size() == 2,
+            "interior (rows=60, ctx=70) hits genuine 2-survivor cell");
+      check(!breached && peak_int == 58,
+            "interior (rows=60, ctx=70) triggers ZERO retry and peaks at exact 58 RAM intervals (peak=" +
+                std::to_string(peak_int) + ")");
+      check(first_allocs == 0 && cap_after_first == cap_after_init,
+            "VERY FIRST lookup after init_scratch allocates strictly ZERO bytes with unchanged ram_used cap (allocs=" +
+                std::to_string(first_allocs) + ", cap=" + std::to_string(cap_after_init) + "->" +
+                std::to_string(cap_after_first) + ")");
+    }
+  }
 }
 
 }  // namespace

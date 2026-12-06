@@ -212,6 +212,7 @@ struct CornerEval {
   std::vector<bool> provenance_ok;
   std::vector<size_t> max_ram_intervals;
   std::vector<size_t> max_ram_stages_per_pass;
+  std::vector<size_t> one_time_upload_ram_stages;
   std::vector<bool> ram_needs_retry_bound;
   std::vector<bool> ram_shared;
 };
@@ -904,6 +905,7 @@ std::optional<PlanTable> build_with_source(const PlanDomain& domain, const std::
     corner->provenance_ok.assign(plans.size(), false);
     corner->max_ram_intervals.assign(plans.size(), 0);
     corner->max_ram_stages_per_pass.assign(plans.size(), 0);
+    corner->one_time_upload_ram_stages.assign(plans.size(), 0);
     corner->ram_needs_retry_bound.assign(plans.size(), false);
     corner->ram_shared.assign(plans.size(), true);
     const WorkKey key = make_single_key(rows, ctx);
@@ -928,6 +930,7 @@ std::optional<PlanTable> build_with_source(const PlanDomain& domain, const std::
       corner->provenance_ok[i] = true;
       corner->max_ram_intervals[i] = build_scratch.schedule.last_max_ram_intervals;
       corner->max_ram_stages_per_pass[i] = build_scratch.schedule.last_max_ram_stages_per_pass;
+      corner->one_time_upload_ram_stages[i] = build_scratch.schedule.last_one_time_upload_ram_stages;
       corner->ram_needs_retry_bound[i] =
           build_scratch.schedule.last_watermark_breached || build_scratch.schedule.last_has_unpinned_ram_root;
       corner->ram_shared[i] = build_scratch.schedule.last_ram_shared;
@@ -1170,13 +1173,14 @@ std::optional<PlanTable> build_with_source(const PlanDomain& domain, const std::
     }
 
     if (int(survivors.size()) <= table.k_survivors) {
-      // For multi-survivor cells with active shared-RAM contention, compute the
-      // provable worst-case ram_used interval upper bound across all survivors:
-      // - No late root RAM stage / retry: bounded by O(ram_stages_per_pass) + observed peak.
-      // - Late root RAM stage / retry possible: mathematically bounded by
-      //   2 * max_passes * max_ram_stages_per_pass + 32 (independent of demand bytes!).
-      // If any survivor exceeds kMaxLookupRamIntervals, bisect the cell instead of
-      // accepting a multi-survivor leaf so lookup never reallocates or blows scratch!
+      // For every multi-survivor cell with active shared-RAM contention, apply
+      // the unconditional counting-theorem upper bound across ALL passes: each
+      // RAM-using stage committed via ram_commit() introduces at most 2 step-
+      // function boundary points (start, end), so across ANY interior key (c, r)
+      // in [lo, hi] (regardless of rate variation, GPU/CPU clock lag, or retry),
+      // canonical ram_used intervals are strictly <= 2 * total_ram_stages + 32.
+      // Never rely on corner obs_peak alone. Over-budget cells (> kMaxLookupRamIntervals)
+      // keep bisecting until resolved to a single winner (0 RAM intervals at lookup).
       size_t cell_ram_cap = 32;
       bool ram_over_budget = false;
       if (survivors.size() > 1) {
@@ -1184,15 +1188,17 @@ std::optional<PlanTable> build_with_source(const PlanDomain& domain, const std::
           const size_t idx = size_t(s.candidate_index);
           if (lo.ram_shared[idx] && hi.ram_shared[idx]) continue;
           const size_t r_per_pass =
-              std::max<size_t>(1, std::max(lo.max_ram_stages_per_pass[idx], hi.max_ram_stages_per_pass[idx]));
+              std::max(lo.max_ram_stages_per_pass[idx], hi.max_ram_stages_per_pass[idx]);
+          const size_t one_time_uploads =
+              std::max(lo.one_time_upload_ram_stages[idx], hi.one_time_upload_ram_stages[idx]);
           const size_t obs_peak = std::max(lo.max_ram_intervals[idx], hi.max_ram_intervals[idx]);
-          const bool needs_retry_bound = lo.ram_needs_retry_bound[idx] || hi.ram_needs_retry_bound[idx];
-          size_t provable_cap = std::max<size_t>({size_t(32), 4 * r_per_pass + 16, obs_peak + 2 * r_per_pass + 16});
-          if (needs_retry_bound) {
-            const size_t max_passes = std::max(pass_lo[idx].passes.size(), pass_hi[idx].passes.size());
-            const size_t retry_bound = 2 * max_passes * r_per_pass + 32;
-            provable_cap = std::max(provable_cap, retry_bound);
-          }
+          const size_t max_passes = std::max(pass_lo[idx].passes.size(), pass_hi[idx].passes.size());
+          const size_t total_ram_stages = max_passes * r_per_pass + one_time_uploads;
+          const size_t provable_cap = std::max<size_t>({
+              size_t(32),
+              obs_peak + 2 * r_per_pass + 16,
+              2 * total_ram_stages + 32,
+          });
           if (provable_cap > PlanTable::kMaxLookupRamIntervals) {
             ram_over_budget = true;
             break;

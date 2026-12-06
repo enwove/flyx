@@ -1794,19 +1794,27 @@ PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const OffloadPlan&
     scratch->last_watermark_breached = false;
     scratch->last_has_unpinned_ram_root = false;
     scratch->last_max_ram_intervals = std::max(sch.max_ram_intervals, scratch->ram_used.size());
+    size_t one_time_upload_ram = 0;
     size_t max_ram_per_chunk = 0;
-    for (const auto& c : chunks) {
+    const bool is_vertical = (placement.order == interfaces::PrefillOrder::layer_by_layer);
+    for (size_t ci = 0; ci < chunks.size(); ++ci) {
       size_t ram_in_chunk = 0;
-      if (c.layers) {
-        for (const auto& lw : *c.layers) {
+      if (chunks[ci].layers) {
+        for (const auto& lw : *chunks[ci].layers) {
           for (const auto& st : lw.stages) {
-            if (stage_uses_ram(st.device)) ++ram_in_chunk;
+            if (!stage_uses_ram(st.device)) continue;
+            if (is_vertical && is_upload_group_stage(st)) {
+              if (ci == 0) ++one_time_upload_ram;
+            } else {
+              ++ram_in_chunk;
+            }
           }
         }
       }
       max_ram_per_chunk = std::max(max_ram_per_chunk, ram_in_chunk);
     }
     scratch->last_max_ram_stages_per_pass = max_ram_per_chunk;
+    scratch->last_one_time_upload_ram_stages = one_time_upload_ram;
   }
   if (collect_bounds) out.stage_time_bounds = std::move(sch.stage_time_bounds);
   return out;
@@ -1944,6 +1952,12 @@ bool streaming_schedule_step(StreamingSchedule& state, ScheduleScratch& scratch,
       return false;
     }
     if (!scratch.items.empty()) {
+      size_t upload_ram_stages = 0;
+      for (const auto& it : scratch.items) {
+        if (stage_uses_ram(it.stage->device)) ++upload_ram_stages;
+      }
+      scratch.last_one_time_upload_ram_stages =
+          std::max(scratch.last_one_time_upload_ram_stages, upload_ram_stages);
       scratch.node_block.assign(scratch.items.size(), -1);
       scratch.blocks.clear();
       Scheduler up_sch = make_sched();

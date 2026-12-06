@@ -491,6 +491,7 @@ PricedTime PassPricer::passes_time(const OffloadPlan& plan, std::span<const Pass
     double forced_prefix_need[6] = {0, 0, 0, 0, 0, 0};
     sc.schedule.last_max_ram_intervals = 0;
     sc.schedule.last_max_ram_stages_per_pass = 0;
+    sc.schedule.last_one_time_upload_ram_stages = 0;
     sc.schedule.last_watermark_breached = false;
     sc.schedule.last_has_unpinned_ram_root = false;
     sc.schedule.last_ram_shared = !is_measured_transfer_rate(filtered_speed_.shared_ram_bytes_per_ms);
