@@ -40,6 +40,7 @@
 #include "core/plan/memory_table.h"
 #include "core/plan/pass_width.h"
 #include "core/plan/rank_candidates.h"
+#include "core/plan/residency.h"
 #include "core/plan/residency_fitter.h"
 #include "core/resources/core_ledger.h"
 #include "core/speculation/calibrate.h"
@@ -7112,6 +7113,51 @@ std::string preserve_refusal_reason(const std::string& reason, const char* fallb
   const std::string res = reason.empty() ? std::string(fallback_resource) : classify_refusal_resource(reason);
   return fit_refusal_reason(res, reason);
 }
+
+// Plan trace (offload-plan.md Section 8): JSONL, off by default (empty path = zero objects, zero overhead).
+// Callers check path.empty() before building any strings/objects.
+std::string trace_json_escape(const std::string& s) {
+  std::string o;
+  for (char c : s) {
+    if (c == '"' || c == '\\') o += '\\';
+    if (c >= 32 && c < 127) o += c;
+  }
+  return o;
+}
+void trace_append_line(const std::string& path, const std::string& line) {
+  if (path.empty()) return;
+  std::ofstream f(path, std::ios::app);
+  if (f) f << line << "\n";
+}
+// Load-time choose_residency decision record (PR 4): per-layer LayerResidency, reserved workspace & committed
+// KV state, declared first-load scenario vs measured distribution, seam implementation name.
+void trace_choose_residency(const std::string& path, const plan::ResidencyResult& res,
+                            const plan::ResidencyInput& in) {
+  if (path.empty()) return;
+  std::string layers = "[";
+  for (size_t i = 0; i < res.layers.size(); ++i) {
+    if (i) layers += ",";
+    layers += "{\"dense_on_device\":" + std::string(res.layers[i].dense_on_device ? "true" : "false") +
+              ",\"resident_experts\":" + std::to_string(res.layers[i].resident_experts) + ",\"kv_device_positions\":" +
+              std::to_string(res.layers[i].kv_device_positions) + "}";
+  }
+  layers += "]";
+  std::string dist = "[";
+  for (size_t i = 0; i < in.dist.size(); ++i) {
+    if (i) dist += ",";
+    dist += "{\"rows\":" + std::to_string(in.dist[i].rows) +
+            ",\"accepted_tokens\":" + std::to_string(in.dist[i].accepted_tokens) + ",\"count\":" +
+            std::to_string(in.dist[i].count) + "}";
+  }
+  dist += "]";
+  std::string line = "{\"type\":\"choose_residency\",\"seam\":\"" + trace_json_escape(res.seam) + "\",\"note\":\"" +
+                     trace_json_escape(res.note) + "\",\"n_layers\":" + std::to_string(in.n_layers) +
+                     ",\"layers\":" + layers + ",\"workspace_bytes\":" + std::to_string(in.workspace_bytes) +
+                     ",\"committed_state_bytes\":" + std::to_string(in.committed_state_bytes) +
+                     ",\"vram_budget_bytes\":" + std::to_string(in.vram_budget_bytes) + ",\"dist\":" + dist +
+                     ",\"first_load\":" + std::string(in.dist.empty() ? "true" : "false") + "}";
+  trace_append_line(path, line);
+}
 }  // namespace
 
 bool open_from_quote(const plan::MemoryNeeded::CandidateQuote& winner,
@@ -7262,6 +7308,10 @@ NewPlannerLoadResult run_new_planner_load(const NewPlannerLoadRequest& req) {
   auto fail = [&](const std::string& reason) {
     out.ok = false;
     out.refuse_reason = reason;
+    if (!req.plan_trace_path.empty()) {
+      trace_append_line(req.plan_trace_path,
+                        "{\"type\":\"load_refusal\",\"reason\":\"" + trace_json_escape(reason) + "\"}");
+    }
     return out;
   };
   NewPlannerLoadRequest cur = req;
@@ -7707,6 +7757,25 @@ NewPlannerLoadResult run_new_planner_load(const NewPlannerLoadRequest& req) {
     out.candidate_id = bills->candidate_id;
     out.winner = *bills;
     out.refuse_reason.clear();
+    if (!cur.plan_trace_path.empty()) {
+      std::string line = "{\"type\":\"load_admission\",\"quote_id\":\"" + trace_json_escape(bills->quote_id) +
+                         "\",\"candidate_id\":\"" + trace_json_escape(bills->candidate_id) + "\",\"gpu_layers\":" +
+                         std::to_string(bills->gpu_layers) + ",\"gpu_experts_per_layer\":" +
+                         std::to_string(bills->gpu_experts_per_layer) + ",\"rows_per_pass\":" +
+                         std::to_string(bills->rows_per_pass) + ",\"device_positions\":" +
+                         std::to_string(bills->device_positions) + ",\"max_ctx\":" + std::to_string(bills->max_ctx) +
+                         "}";
+      trace_append_line(cur.plan_trace_path, line);
+      if (observed_after_open.has_value()) {
+        const auto& o = *observed_after_open;
+        std::string ol = "{\"type\":\"opened_placement\",\"prefill_align\":" + std::to_string(o.prefill_align) +
+                         ",\"model_device_weights\":" + std::to_string(o.model_device_weights) +
+                         ",\"model_device_workspace\":" + std::to_string(o.model_device_workspace) +
+                         ",\"applied_quote_id\":\"" + trace_json_escape(o.applied_quote_id) + "\",\"applied_epoch\":" +
+                         std::to_string(o.applied_epoch) + "}";
+        trace_append_line(cur.plan_trace_path, ol);
+      }
+    }
     return out;
   }
 }
@@ -8141,6 +8210,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     target_req->geometry.tokens_per_round = 0.0;
     target_req->geometry.cpu_threads = 1;
     target_req->geometry.stage_kernels = new_planner_stage_kernels_;
+    target_req->plan_trace_path = opt_.plan_trace_path;
     // Backend reads live in core/exec (never inside core/plan): snapshot and per-layer readiness facts.
     target_req->live_snapshot = query_live_available;
     target_req->check_layer = [this, layer_count = n_layers](int layer, std::string* reason) -> bool {

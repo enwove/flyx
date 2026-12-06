@@ -223,6 +223,9 @@ struct EngineOptions {
   // Optional authorization predicate evaluated BEFORE opening or inspecting derived files (split GGUF shards,
   // PEFT adapter files, drafter directory configs/safetensors). Empty: unrestricted.
   PathAllowFn allow_path;
+  // Plan trace (offload-plan.md Section 8): JSONL trace file for load-time decisions (choose_residency,
+  // admission/refusal, opened-placement verification). Empty (default OFF): zero trace objects, zero overhead.
+  std::string plan_trace_path;
 };
 
 // Fills the options the caller left unset from the environment: FLYX_BACKEND,
@@ -1252,6 +1255,9 @@ struct NewPlannerLoadRequest {
   // encoding only; a present borrow_target refuses here until Track D lands
   // (P4-Q4: build against the current encoding, rebase when Track D lands).
   std::optional<std::string> borrow_target;
+  // Plan trace file (offload-plan.md Section 8, JSONL, off by default): load-time choose_residency decision,
+  // admission/refusal, and opened-placement verification. Empty: zero trace objects, zero overhead.
+  std::string plan_trace_path;
 };
 struct NewPlannerLoadResult {
   bool ok = false;
