@@ -64,23 +64,7 @@ void operator delete[](void* p, std::size_t) noexcept { test_free(p); }
 void operator delete(void* p, const std::nothrow_t&) noexcept { test_free(p); }
 void operator delete[](void* p, const std::nothrow_t&) noexcept { test_free(p); }
 
-namespace flyx::plan {
-struct QuoteIssuerTestAccess {
-  static IssuedQuote mint(uint64_t epoch, std::string quote_id) {
-    return QuoteIssuer::issue_quote(epoch, std::move(quote_id));
-  }
-  static IssuedQuote mint_replacement(uint64_t epoch, std::string quote_id, const Placement& prefill_placement,
-                                      const PhaseQuote& new_decode,
-                                      const std::optional<PlacementChangeQuote>& new_edge,
-                                      int remaining_decode_tokens) {
-    return QuoteIssuer::issue_replacement_quote(epoch, std::move(quote_id), prefill_placement, new_decode, new_edge,
-                                                remaining_decode_tokens);
-  }
-};
-}  // namespace flyx::plan
-
 namespace {
-
 bool near(double a, double b, double eps = 1e-6) {
   return std::fabs(a - b) <= eps * std::max(1.0, std::fabs(b));
 }
@@ -225,19 +209,20 @@ interfaces::LayerWorkInput layer_input(int layer, int rows, int pos, int rows_pe
   return in;
 }
 
-// Fake L2 quote issuer for PR 1 tests: reaches sealed QuoteIssuer ONLY via
-// explicit QuoteIssuerTestAccess friend helper (PR 2's MemoryTable becomes the real friend).
+// Fake L2 quote issuer for PR 1 tests: calls the checked IssuedQuote
+// factories directly (no seal, no friend gate; authority at apply time comes
+// from L2's live re-validation, not from who minted the value).
 struct FakeQuoteIssuer {
   static plan::IssuedQuote mint(uint64_t epoch, std::string quote_id) {
-    return plan::QuoteIssuerTestAccess::mint(epoch, std::move(quote_id));
+    return plan::IssuedQuote::issue(epoch, std::move(quote_id));
   }
   static plan::IssuedQuote mint_replacement(uint64_t epoch, std::string quote_id,
                                             const plan::Placement& prefill_placement,
                                             const plan::PhaseQuote& new_decode,
                                             const std::optional<plan::PlacementChangeQuote>& new_edge,
                                             int remaining_decode_tokens) {
-    return plan::QuoteIssuerTestAccess::mint_replacement(epoch, std::move(quote_id), prefill_placement, new_decode,
-                                                         new_edge, remaining_decode_tokens);
+    return plan::IssuedQuote::issue_replacement(epoch, std::move(quote_id), prefill_placement, new_decode, new_edge,
+                                                remaining_decode_tokens);
   }
 };
 
@@ -4210,10 +4195,10 @@ int main(int argc, char** argv) {
     }
   }
 
-  {  // Commit 6 Round 4 Regression 4: Sealed QuoteIssuer + bound decode intervals, rows/round, & bills.
-    static_assert(std::is_final_v<plan::QuoteIssuer>, "QuoteIssuer must be final so arbitrary callers cannot derive");
-    static_assert(!std::is_default_constructible_v<plan::QuoteIssuer>, "QuoteIssuer ctor must stay private");
-    static_assert(!std::is_copy_constructible_v<plan::QuoteIssuer>, "QuoteIssuer cannot be copied");
+  {  // Commit 6 Round 4 Regression 4: bound decode intervals, rows/round, & bills.
+    // (Track D: the sealed QuoteIssuer is deleted; the checked issue()
+    // factories plus matches_replacement keep the exact binding. Authority at
+    // apply time comes from L2's live re-validation, not from the seal.)
     const plan::Placement pre = make_placement(64, interfaces::PrefillOrder::pass_by_pass,
                                                interfaces::ColdExpertPath::gpu_reads_ram);
     plan::Placement dec = pre;

@@ -161,7 +161,6 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
     override_sessions = before->committed_sessions;
   }
 
-  const bool perform_move = is_settle ? !req.another_request_open : req.move_requested;
   const std::function<bool()> barrier_cb =
       applying_path ? backend.barrier_held : std::function<bool()>([] { return true; });
 
@@ -399,8 +398,7 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
       *before->device_free,
       *before->host_pinned_free,
       *before->host_pageable_free,
-      override_sessions,
-      perform_move);
+      override_sessions);
 
   if (!applied_ok) return rejected(apply_err);
   if (!handled) return rejected("apply_plan did not produce an outcome");

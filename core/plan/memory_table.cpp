@@ -800,6 +800,30 @@ std::optional<MemoryNeeded::CandidateQuote> MemoryTable::read_issued_quote_check
   return stored;
 }
 
+bool MemoryTable::check_plan(
+    uint64_t quote_version, const std::string& quote_id,
+    const std::function<bool()>& barrier_held,
+    std::string* refuse_reason,
+    bool is_settle,
+    std::optional<uint64_t> return_fence_override,
+    std::optional<uint64_t> live_device_free,
+    std::optional<uint64_t> live_pinned_free,
+    std::optional<uint64_t> live_pageable_free,
+    std::optional<int> override_sessions) const {
+  // Validate ONLY: no move callback exists on this entry, so by construction
+  // nothing here can move. The eventual move re-validates fully inside
+  // apply_plan (state may have changed since this pre-check).
+  if (refuse_reason) refuse_reason->clear();
+  if (shadow_only_) {
+    if (refuse_reason) *refuse_reason = "frozen shadow quote cannot authorize apply or settle: live authority ledger required";
+    return false;
+  }
+  return validated_plan_for_apply(quote_version, quote_id, barrier_held, is_settle, return_fence_override,
+                                  live_device_free, live_pinned_free, live_pageable_free, override_sessions,
+                                  refuse_reason)
+      .has_value();
+}
+
 bool MemoryTable::apply_plan(
     uint64_t quote_version, const std::string& quote_id,
     const std::function<bool()>& barrier_held,
@@ -810,37 +834,57 @@ bool MemoryTable::apply_plan(
     std::optional<uint64_t> live_device_free,
     std::optional<uint64_t> live_pinned_free,
     std::optional<uint64_t> live_pageable_free,
-    std::optional<int> override_sessions,
-    bool perform_move) const {
+    std::optional<int> override_sessions) const {
   if (refuse_reason) refuse_reason->clear();
   auto refuse = [&](const std::string& reason) {
     if (refuse_reason) *refuse_reason = reason;
     return false;
   };
   if (shadow_only_) return refuse("frozen shadow quote cannot authorize apply or settle: live authority ledger required");
-  if (!barrier_held || !barrier_held()) return refuse("sole-request barrier lost during apply: nothing moved");
   if (!apply_fn) return refuse("missing apply callback");
+  // Re-validate fully at move time: state may have changed since the
+  // pass-boundary check_plan pre-check (barrier, bills, headroom).
+  auto resolved = validated_plan_for_apply(quote_version, quote_id, barrier_held, is_settle, return_fence_override,
+                                           live_device_free, live_pinned_free, live_pageable_free,
+                                           override_sessions, refuse_reason);
+  if (!resolved) return false;
+  if (!barrier_held()) return refuse("sole-request barrier lost before move: nothing moved");
+  return apply_fn(*resolved, refuse_reason);
+}
+
+std::optional<MemoryNeeded::CandidateQuote> MemoryTable::validated_plan_for_apply(
+    uint64_t quote_version, const std::string& quote_id,
+    const std::function<bool()>& barrier_held, bool is_settle,
+    std::optional<uint64_t> return_fence_override, std::optional<uint64_t> live_device_free,
+    std::optional<uint64_t> live_pinned_free, std::optional<uint64_t> live_pageable_free,
+    std::optional<int> override_sessions, std::string* refuse_reason) const {
+  auto refuse_quote = [&](const std::string& reason) -> std::optional<MemoryNeeded::CandidateQuote> {
+    if (refuse_reason) *refuse_reason = reason;
+    return std::nullopt;
+  };
+  if (!barrier_held || !barrier_held()) return refuse_quote("sole-request barrier lost during apply: nothing moved");
 
   AvailableMemory snap_after;
   const auto resolved = read_issued_quote_checked(quote_version, quote_id, &snap_after, refuse_reason);
-  if (!resolved) return false;
-  if (!barrier_held()) return refuse("sole-request barrier lost during quote re-verification: nothing moved");
-  if (resolved->shadow_only) return refuse("frozen shadow quote cannot authorize apply or settle: live authority ledger required");
+  if (!resolved) return std::nullopt;
+  if (!barrier_held()) return refuse_quote("sole-request barrier lost during quote re-verification: nothing moved");
+  if (resolved->shadow_only)
+    return refuse_quote("frozen shadow quote cannot authorize apply or settle: live authority ledger required");
 
   const std::optional<int> effective_sessions =
       override_sessions.has_value() ? std::optional<int>(std::max(*override_sessions, resolved->committed_sessions))
                                     : std::nullopt;
   const auto need = resolved->memory_to_reserve(refuse_reason, effective_sessions);
-  if (!need) return false;
+  if (!need) return std::nullopt;
   if (return_fence_override.has_value() && resolved->return_bytes.has_value() &&
       *return_fence_override < need->return_fence) {
-    return refuse("insufficient return reservation: below quote return_bytes");
+    return refuse_quote("insufficient return reservation: below quote return_bytes");
   }
 
   const uint64_t vram_free = live_device_free.has_value() ? std::min(*live_device_free, snap_after.free_vram)
-                                                          : snap_after.free_vram;
+                                                           : snap_after.free_vram;
   const uint64_t fence = return_fence_override.has_value() ? std::max(*return_fence_override, need->return_fence)
-                                                           : need->return_fence;
+                                                            : need->return_fence;
   auto min_host_room = [](std::optional<uint64_t> snap_room, std::optional<uint64_t> caller_room)
       -> std::optional<uint64_t> {
     if (!snap_room.has_value()) return caller_room;
@@ -852,44 +896,50 @@ bool MemoryTable::apply_plan(
   const auto pinned_room = min_host_room(snap_after.pinned_host_budget, live_pinned_free);
   const auto pageable_room = min_host_room(snap_after.pageable_host_budget, live_pageable_free);
 
-  if (perform_move) {
+  // Move-time admission peaks, always enforced (no deferred-validation
+  // bypass): cold opens fit admission plus return in live VRAM; settle peaks
+  // cover upload + new workspace + session growth; ordinary moves cover
+  // upload + new workspace + session growth + return fence. Spending return
+  // space on admission would strand the return with no provable peak, so the
+  // fence is part of every move peak, never narrowed away.
+  {
     if (resolved->pre_open) {
-      if (is_settle) return refuse("pre-open reservation cannot call settle_return");
+      if (is_settle) return refuse_quote("pre-open reservation cannot call settle_return");
       if (sat_add_u64(need->device_admission, fence) > vram_free) {
-        return refuse("pre-open device headroom short: admission plus return exceeds backend");
+        return refuse_quote("pre-open device headroom short: admission plus return exceeds backend");
       }
     } else if (is_settle) {
-      if (fence == 0) return refuse("no return space fenced: nothing to settle");
+      if (fence == 0) return refuse_quote("no return space fenced: nothing to settle");
       if (!resolved->upload_bytes.has_value()) {
-        return refuse("unknown upload_bytes: settle_return requires explicit quoted upload_bytes");
+        return refuse_quote("unknown upload_bytes: settle_return requires explicit quoted upload_bytes");
       }
       const uint64_t settle_peak =
           sat_add_u64(sat_add_u64(*resolved->upload_bytes, need->new_workspace_bytes), need->session_growth_bytes);
       if (settle_peak > vram_free) {
-        return refuse("settle device headroom short: upload, workspace, and session growth exceed backend");
+        return refuse_quote("settle device headroom short: upload, workspace, and session growth exceed backend");
       }
     } else {
       if (!resolved->upload_bytes.has_value()) {
-        return refuse("unknown upload_bytes: non-pre-open move requires explicit quoted upload_bytes");
+        return refuse_quote("unknown upload_bytes: non-pre-open move requires explicit quoted upload_bytes");
       }
       const uint64_t inc_peak =
           sat_add_u64(sat_add_u64(*resolved->upload_bytes, need->new_workspace_bytes),
                       sat_add_u64(need->session_growth_bytes, fence));
       if (inc_peak > vram_free) {
-        return refuse("device headroom short: upload, workspace, session growth, and return exceed backend");
+        return refuse_quote("device headroom short: upload, workspace, session growth, and return exceed backend");
       }
     }
   }
   if (pinned_room.has_value() && *pinned_room != UINT64_MAX && need->pinned > *pinned_room) {
-    return refuse(is_settle ? "settle pinned headroom short"
-                            : (resolved->pre_open ? "pre-open pinned headroom short" : "pinned headroom short"));
+    return refuse_quote(is_settle ? "settle pinned headroom short"
+                                  : (resolved->pre_open ? "pre-open pinned headroom short" : "pinned headroom short"));
   }
   if (pageable_room.has_value() && *pageable_room != UINT64_MAX && need->pageable > *pageable_room) {
-    return refuse(is_settle ? "settle pageable headroom short"
-                            : (resolved->pre_open ? "pre-open pageable headroom short" : "pageable headroom short"));
+    return refuse_quote(is_settle ? "settle pageable headroom short"
+                                  : (resolved->pre_open ? "pre-open pageable headroom short"
+                                                        : "pageable headroom short"));
   }
-  if (!barrier_held()) return refuse("sole-request barrier lost before move: nothing moved");
-  return apply_fn(*resolved, refuse_reason);
+  return resolved;
 }
 
 bool MemoryTable::is_current(const MemoryNeeded& quote) const {
@@ -1287,17 +1337,55 @@ std::optional<MemoryNeeded> MemoryTable::quote_one(const QuoteRequest& req,
                             &prior_order, &prior_cold, &prior_borrow, &prior_r)) {
       return refuse("invalid prior_candidate_id: cannot determine source session allocation");
     }
+    // Bind the FULL source layout for the prior re-quote: explicit
+    // source_layout first, else the observed (stored) source bill. Never the
+    // destination's layout: quoting the prior at the destination's copy_host
+    // (or any other layout field) understates session growth and admits an
+    // over-full move. Physics: the prior bill is a fact about the source
+    // placement, not a function of where the move goes.
+    flyx_seq_layout source_layout{};
+    bool have_source_layout = false;
+    if (req.source_layout.has_value()) {
+      source_layout = *req.source_layout;
+      have_source_layout = true;
+    } else {
+      const MemoryNeeded::CandidateQuote* observed = nullptr;
+      int observed_matches = 0;
+      for (const auto& [qid, bill] : issued_quotes_) {
+        if (bill.candidate_id == *req.current_candidate_id) {
+          observed = &bill;
+          ++observed_matches;
+        }
+      }
+      if (observed_matches > 1) {
+        return refuse("ambiguous prior bill: source candidate quoted under more than one layout at this epoch");
+      }
+      if (observed != nullptr) {
+        source_layout.max_ctx = observed->max_ctx;
+        source_layout.device_positions = prior_d;
+        source_layout.method = observed->kv_storage_method;
+        source_layout.method_arg = observed->kv_storage_method_value;
+        source_layout.copy_host = observed->kv_host_copy_mode;
+        source_layout.strata_from = observed->kv_full_precision_rows;
+        have_source_layout = true;
+      }
+    }
+    if (!have_source_layout) {
+      return refuse(
+          "unknown prior layout: source layout never observed for this current_candidate_id "
+          "(pass source_layout or quote the source first), never inherited from the destination");
+    }
     QuoteRequest prior_req = req;
+    prior_req.layout = source_layout;
     prior_req.gpu_layers = prior_l;
     prior_req.gpu_experts_per_layer = prior_e;
-    prior_req.layout.device_positions = prior_d;
     prior_req.kv_full_precision_rows = prior_s;
-    prior_req.layout.strata_from = prior_s;
     prior_req.order = prior_order;
     prior_req.cold_path = prior_cold;
     prior_req.borrow_target = prior_borrow;
     prior_req.rows_per_pass = prior_r;
     prior_req.current_candidate_id = std::nullopt;
+    prior_req.source_layout = std::nullopt;
     const auto prior_seq = backend_.seq_size(prior_req);
     if (!prior_seq) {
       return refuse("no seq_size quote for prior candidate: session growth unknown, never 0");
@@ -2049,7 +2137,7 @@ std::optional<CandidateQuote> MemoryTable::issue_rank_quote(
     }
   }
 
-  IssuedQuote issued = QuoteIssuer::issue_quote(epoch_, bills.quote_id);
+  IssuedQuote issued = IssuedQuote::issue(epoch_, bills.quote_id);
   if (!issued.valid()) return refuse("L2 quote issue failed: empty quote_id or zero epoch");
   CandidateQuote out;
   out.epoch = epoch_;
@@ -2086,7 +2174,7 @@ std::optional<CandidateQuote> MemoryTable::issue_rank_replacement_quote(
   if (!fresh) return std::nullopt;
   if (!(fresh->prefill.placement == old.prefill.placement) && !new_edge)
     return refuse("placement changed without a prefill->decode edge");
-  IssuedQuote replacement = QuoteIssuer::issue_replacement_quote(
+  IssuedQuote replacement = IssuedQuote::issue_replacement(
       epoch_, new_bills.quote_id, old.prefill.placement, fresh->decode, new_edge, geo.remaining_decode_tokens);
   if (!replacement.valid()) return refuse("L2 replacement issue failed: edge, span, or bills mismatch");
   auto requoted =

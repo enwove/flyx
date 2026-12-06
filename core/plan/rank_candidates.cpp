@@ -88,15 +88,15 @@ IssuedQuote::BoundPhaseBills IssuedQuote::summarize_decode(const PhaseQuote& dec
   return bills;
 }
 
-IssuedQuote QuoteIssuer::issue_quote(uint64_t epoch, std::string quote_id) {
+IssuedQuote IssuedQuote::issue(uint64_t epoch, std::string quote_id) {
   if (epoch == 0 || quote_id.empty()) return {};
   return IssuedQuote(epoch, std::move(quote_id), false, {}, {}, false, std::nullopt, 0, std::nullopt);
 }
 
-IssuedQuote QuoteIssuer::issue_replacement_quote(uint64_t epoch, std::string quote_id,
-                                                 const Placement& prefill_placement, const PhaseQuote& new_decode,
-                                                 const std::optional<PlacementChangeQuote>& new_edge,
-                                                 int remaining_decode_tokens) {
+IssuedQuote IssuedQuote::issue_replacement(uint64_t epoch, std::string quote_id,
+                                           const Placement& prefill_placement, const PhaseQuote& new_decode,
+                                           const std::optional<PlacementChangeQuote>& new_edge,
+                                           int remaining_decode_tokens) {
   if (epoch == 0 || quote_id.empty() || remaining_decode_tokens <= 0) return {};
   if (!new_decode.capacity_known || !new_decode.fits) return {};
   if (new_decode.decode_intervals.empty()) return {};

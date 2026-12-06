@@ -181,6 +181,7 @@ const plan::MemoryTable* make_table_for_quote(const plan::MemoryNeeded::Candidat
   qr.return_bytes = auth_q.return_bytes;
   qr.borrow_target = auth_q.borrow_target;
   qr.current_candidate_id = auth_q.prior_candidate_id;
+  qr.source_layout = qr.layout;  // Track D Backlog #1: same-layout prior, named explicitly
   (void)tbl->memory_needed(qr, nullptr);
   return keep_table(tbl).get();
 }
@@ -1590,6 +1591,7 @@ int main() {
       req.kv_full_precision_rows = 0;
       req.committed_sessions = 1;
       req.current_candidate_id = std::string("L1/E0/D0/H0/S0/R1024");
+      req.source_layout = req.layout;  // Track D Backlog #1: same-layout prior, named explicitly
       req.return_bytes = 64;
       return req;
     };
@@ -1859,6 +1861,7 @@ int main() {
         r.kv_full_precision_rows = 0;
         r.committed_sessions = 1;
         r.current_candidate_id = std::move(current_src);
+        r.source_layout = r.layout;  // Track D Backlog #1: same-layout prior, named explicitly
         r.return_bytes = 20;
         return table.memory_needed(r, nullptr)->candidates[0];
       };
@@ -2142,6 +2145,7 @@ int main() {
           qr.committed_sessions = 1;
           qr.return_bytes = 1ull << 30;
           qr.current_candidate_id = cur.candidate_id;
+          qr.source_layout = qr.layout;  // Track D Backlog #1: same-layout prior, named explicitly
           const auto issued = reval_tbl.memory_needed(qr, nullptr);
           check(issued.has_value(), "Round 6 2a setup quote issues");
 
@@ -2252,6 +2256,7 @@ int main() {
       r.kv_full_precision_rows = 0;
       r.committed_sessions = 1;
       r.current_candidate_id = cur_id;
+      r.source_layout = r.layout;  // Track D Backlog #1: same-layout prior, named explicitly
       r.return_bytes = 20;
       const auto q = table.memory_needed(r, nullptr)->candidates[0];
       check(!q.upload_bytes.has_value(), "Round 7 L2 preserves upload_bytes == nullopt");
@@ -2336,6 +2341,7 @@ int main() {
       r.kv_full_precision_rows = 0;
       r.committed_sessions = 1;
       r.current_candidate_id = cur_id;
+      r.source_layout = r.layout;  // Track D Backlog #1: same-layout prior, named explicitly
       r.return_bytes = 20;
       const auto q = table.memory_needed(r, nullptr)->candidates[0];
       check(q.upload_bytes.has_value() && *q.upload_bytes == 0, "Round 7 L2 quotes explicit 0 upload_bytes");
@@ -2753,6 +2759,7 @@ int main() {
         qr.kv_full_precision_rows = 0;
         qr.committed_sessions = 1;
         qr.current_candidate_id = prior_id;
+        qr.source_layout = qr.layout;  // Track D Backlog #1: same-layout prior, named explicitly
         qr.return_bytes = 64;
         auto quoted = tbl.memory_needed(qr, nullptr);
         check(quoted.has_value(), is_settle ? "settle P1#1b baseline quotes" : "apply P1#1b baseline quotes");
@@ -3167,6 +3174,7 @@ int main() {
     qr.rows_per_pass = 1024;
     qr.committed_sessions = 1;
     qr.return_bytes = 20;
+    qr.source_layout = qr.layout;  // Track D Backlog #1: same-layout prior, named explicitly
     qr.current_candidate_id = cur_id;
     const auto qres = tbl.memory_needed(qr, nullptr);
     check(qres.has_value(), "Finding 1: 200 free / 100 upload / 300 new workspace quotes cleanly");
@@ -3222,6 +3230,7 @@ int main() {
       qr_ret.rows_per_pass = 1024;
       qr_ret.committed_sessions = 1;
       qr_ret.return_bytes = 100;
+      qr_ret.source_layout = qr_ret.layout;  // Track D Backlog #1: same-layout prior, named explicitly
       qr_ret.current_candidate_id = cur_id;
       const auto qret = tbl_ret.memory_needed(qr_ret, nullptr);
       check(qret.has_value(), "Round 5 Finding 2: 200 free / 100 upload / 20 new workspace / 100 return fence quotes cleanly");

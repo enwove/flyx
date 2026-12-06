@@ -132,13 +132,14 @@ struct PhaseQuote {
   std::vector<DecodeIntervalQuote> decode_intervals;  // decode: exact cover of the decode span
 };
 
-// L2-issued quote reference: ONLY L2's MemoryTable (PR 2) or PR 1's explicit
-// test-access friend helper can mint an IssuedQuote. QuoteIssuer is sealed
-// (`final` with private constructor and private factory methods) so arbitrary
-// callers cannot derive from it, construct it, or forge replacement quotes.
+// L2-issued quote reference: a plain value binding (epoch, quote_id) to the
+// exact decode scope it was issued for. It is constructed ONLY through the
+// checked issue() factories below (which refuse unbound or mismatched
+// replacements); there is no sealed issuer and no friend gate. Authority at
+// apply time comes from the live L2 re-validation in
+// MemoryTable::check_plan / apply_plan (barrier, live bill equality,
+// headroom), not from this value's construction path.
 class MemoryTable;
-struct QuoteIssuerTestAccess;
-class QuoteIssuer;
 
 class IssuedQuote {
  public:
@@ -156,7 +157,18 @@ class IssuedQuote {
                            int remaining_decode_tokens) const;
   bool operator==(const IssuedQuote&) const = default;
 
- private:
+  // Checked factories: refuse (returning an invalid quote) where the epoch is
+  // zero, the quote_id is empty, the decode scope is unpriced, or the edge
+  // does not bind the exact prefill -> decode placement and remaining span.
+  // The binding itself (exact decode intervals, bills, host memory classes)
+  // is verified by matches_replacement at replacement time and by L2's live
+  // re-validation at apply time.
+  static IssuedQuote issue(uint64_t epoch, std::string quote_id);
+  static IssuedQuote issue_replacement(uint64_t epoch, std::string quote_id,
+                                       const Placement& prefill_placement, const PhaseQuote& new_decode,
+                                       const std::optional<PlacementChangeQuote>& new_edge,
+                                       int remaining_decode_tokens);
+
   struct BoundStageBill {
     int layer_index = 0;
     interfaces::WorkStage::Device device = interfaces::WorkStage::Device::gpu;
@@ -192,7 +204,8 @@ class IssuedQuote {
 
   static BoundPhaseBills summarize_decode(const PhaseQuote& decode);
 
-  friend class QuoteIssuer;
+  // Public value: any caller can hold one, but only the checked factories
+  // above (and the default invalid quote) construct one.
   IssuedQuote(uint64_t epoch, std::string quote_id, bool is_replacement, std::string bound_prefill_id,
               std::string bound_decode_id, bool has_bound_edge, std::optional<PlacementChangeQuote> bound_edge,
               int bound_remaining_decode_tokens, std::optional<BoundPhaseBills> bound_decode_bills)
@@ -217,25 +230,6 @@ class IssuedQuote {
   std::optional<PlacementChangeQuote> bound_edge_;
   int bound_remaining_decode_tokens_ = 0;
   std::optional<BoundPhaseBills> bound_decode_bills_;
-};
-
-// Sealed L2 quote-issuing authority: `final` with private constructor and
-// private methods so only L2's MemoryTable (and PR 1's QuoteIssuerTestAccess
-// friend helper) can issue quotes.
-class QuoteIssuer final {
- private:
-  QuoteIssuer() = default;
-  QuoteIssuer(const QuoteIssuer&) = delete;
-  QuoteIssuer& operator=(const QuoteIssuer&) = delete;
-
-  static IssuedQuote issue_quote(uint64_t epoch, std::string quote_id);
-  static IssuedQuote issue_replacement_quote(uint64_t epoch, std::string quote_id,
-                                             const Placement& prefill_placement, const PhaseQuote& new_decode,
-                                             const std::optional<PlacementChangeQuote>& new_edge,
-                                             int remaining_decode_tokens);
-
-  friend class MemoryTable;
-  friend struct QuoteIssuerTestAccess;
 };
 
 // ONE candidate's minimal pricing input (PR 1): ONE immutable (epoch,
