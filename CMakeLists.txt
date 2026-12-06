@@ -210,6 +210,7 @@ add_library(flyx_core STATIC
   core/plan/time_source.cpp
   core/plan/speed_table.cpp
   core/plan/memory_table.cpp
+  core/plan/residency.cpp
   core/plan/prefill_borrow.cpp
   core/plan/request_plan.cpp
   core/plan/load_fit.cpp
@@ -218,6 +219,8 @@ add_library(flyx_core STATIC
   core/session/prefix_cache.cpp
   core/session/store.cpp
   core/exec/engine.cpp
+  core/exec/budget.cpp
+  core/exec/plans.cpp
   core/exec/generation.cpp
   core/exec/request_plans.cpp
   core/exec/request.cpp

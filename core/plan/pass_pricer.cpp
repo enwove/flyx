@@ -29,10 +29,26 @@ void overlay_l2_layer_bytes(const OffloadPlan& plan, const BakedState& baked, in
         in->write_kv_to_host = ov.write_kv_to_host;
         in->has_host_kv_copy = ov.has_host_kv_copy;
         in->host_kv_copy_bytes_per_pos = ov.host_kv_copy_bytes_per_pos;
+        if (ov.resident_experts.has_value() && layer >= 0 && size_t(layer) < baked.layer_static.size()) {
+          const int experts = std::max(0, baked.layer_static[size_t(layer)].experts);
+          if (experts > 0) {
+            const int resident = std::max(0, std::min(*ov.resident_experts, experts));
+            in->gpu_experts.clear();
+            in->cold_expert_indices.clear();
+            for (int e = 0; e < experts; ++e) {
+              if (e < resident) in->gpu_experts.push_back(e);
+              else in->cold_expert_indices.push_back(e);
+            }
+            const bool layer_off_device =
+                size_t(layer) < baked.residency.size() ? !baked.residency[size_t(layer)].dense_on_device : true;
+            in->stream_weights = layer_off_device || resident < experts;
+          }
+        }
         if (in->stream_weights) {
           in->weight_on_disk = ov.weight_on_disk;
           in->weight_pageable_host = ov.weight_pageable_host;
           in->weight_upload_bytes = ov.weight_upload_bytes;
+          in->weight_upload_pageable_bytes = ov.weight_upload_pageable_bytes;
           in->host_staging_bytes = ov.host_staging_bytes;
           in->disk_read_bytes = ov.disk_read_bytes;
         }

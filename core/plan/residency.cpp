@@ -1,0 +1,302 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+#include "core/plan/residency.h"
+
+#include <algorithm>
+#include <cmath>
+#include <map>
+#include <tuple>
+
+namespace flyx::plan {
+
+namespace {
+
+// Strict measured transfer ms/byte lookup (offload-plan.md Sections 0, 4, 9):
+// Accepts ONLY real measured SpeedTable points (TimeCountedBy::measurement with sample_count > 0)
+// and valid monotonic two-rule bounds derived strictly from measured points.
+// NEVER accepts TimeCountedBy::physics_estimate, TimeCountedBy::unknown, or 0-sample points.
+std::optional<double> measured_series_ms_per_byte(const std::vector<LogicalMeasurementSeries>& series_index,
+                                                  interfaces::WorkStage::Device dev,
+                                                  std::optional<HostMemoryClass> hmc, double bytes,
+                                                  bool* has_series) {
+  for (const auto& ls : series_index) {
+    if (ls.varies != MeasurementSeries::Varies::bytes || ls.device != dev || !ls.link_id.empty()) continue;
+    if (hmc.has_value() && ls.host_memory_class != *hmc) continue;
+    *has_series = true;
+    if (ls.broken || ls.points.empty()) return std::nullopt;
+    bool all_sampled = true;
+    for (const auto& pt : ls.points) {
+      if (pt.sample_count <= 0 || !(pt.ms > 0) || !(pt.work > 0)) {
+        all_sampled = false;
+        break;
+      }
+    }
+    if (!all_sampled) return std::nullopt;
+    // Exact measured point hit:
+    for (const auto& pt : ls.points) {
+      if (pt.work == bytes) return pt.ms / bytes;
+    }
+    // Valid monotonic two-rule bound strictly over measured points:
+    const TwoRuleSeriesBound b = evaluate_two_rule_series_bound(ls, bytes);
+    if (b.ok && b.bound_ms > 0 && b.sample_count > 0) return b.bound_ms / bytes;
+    return std::nullopt;
+  }
+  return std::nullopt;
+}
+
+std::optional<double> transfer_ms_per_byte(const SpeedTable& speed,
+                                           const std::vector<LogicalMeasurementSeries>& series_index,
+                                           MemoryLocation loc, double bytes, std::string* missing_scope) {
+  if (!(bytes > 0) || !std::isfinite(bytes)) return std::nullopt;
+  bool has_series = false;
+  if (loc == MemoryLocation::disk) {
+    if (auto r = measured_series_ms_per_byte(series_index, interfaces::WorkStage::Device::disk, std::nullopt, bytes, &has_series)) {
+      return r;
+    }
+    if (!has_series && speed.disk_read_bytes_per_ms.counted_by == TimeCountedBy::measurement &&
+        speed.disk_read_bytes_per_ms.sample_count > 0 &&
+        std::isfinite(speed.disk_read_bytes_per_ms.value) &&
+        speed.disk_read_bytes_per_ms.value > 0) {
+      return 1.0 / speed.disk_read_bytes_per_ms.value;
+    }
+    if (missing_scope) {
+      *missing_scope = "disk_read bytes=" + std::to_string(uint64_t(bytes));
+    }
+    return std::nullopt;
+  }
+  const bool pinned = (loc != MemoryLocation::pageable_ram);
+  const HostMemoryClass hmc = pinned ? HostMemoryClass::pinned : HostMemoryClass::pageable;
+  if (auto r = measured_series_ms_per_byte(series_index, interfaces::WorkStage::Device::pcie_h2d, hmc, bytes, &has_series)) {
+    return r;
+  }
+  if (missing_scope) {
+    *missing_scope = std::string("pcie_h2d ") + (pinned ? "pinned" : "pageable") +
+                     " bytes=" + std::to_string(uint64_t(bytes));
+  }
+  return std::nullopt;
+}
+
+std::tuple<int, ResidencyBlock::Kind, int> block_entry_key(int layer, ResidencyBlock::Kind kind, int expert) {
+  return {layer, kind, kind == ResidencyBlock::Kind::kExpert ? expert : -1};
+}
+
+}  // namespace
+
+ResidencyResult choose_residency(const MemoryTable& table, const SpeedTable& speed, const ResidencyInput& in) {
+  ResidencyResult out;
+  out.seam = kResidencySeamName;
+  out.layers.assign(size_t(std::max(0, in.n_layers)), LayerResidency{});
+  if (in.n_layers <= 0) {
+    out.note = "no layers";
+    return out;
+  }
+
+  // Consult MemoryTable entries for authoritative block sizes and storage classes (no backend calls, no clocks).
+  using Kind = ResidencyBlock::Kind;
+  std::map<std::tuple<int, Kind, int>, std::vector<const MemoryEntry*>> table_index;
+  for (const auto& e : table.entries()) {
+    if (e.drafter_id >= 0) continue;
+    Kind kind;
+    if (e.kind == MemoryEntry::Kind::whole_layer) kind = Kind::kDense;
+    else if (e.kind == MemoryEntry::Kind::moe_expert) kind = Kind::kExpert;
+    else if (e.kind == MemoryEntry::Kind::kv_part) kind = Kind::kKvChunk;
+    else continue;
+    const auto key = block_entry_key(e.layer, kind, e.expert);
+    table_index[key].push_back(&e);
+  }
+
+  std::vector<ResidencyBlock> blocks = in.blocks;
+  if (blocks.empty() && !table.entries().empty()) {
+    for (const auto& item : table_index) {
+      const auto [layer, kind, expert] = item.first;
+      if (layer < 0 || layer >= in.n_layers) continue;
+      ResidencyBlock block;
+      block.layer = layer;
+      block.kind = kind;
+      block.expert = expert;
+      blocks.push_back(block);
+    }
+  }
+
+  // Distribution: measured where available, else the declared first-load scenario (plain decode: 1 row,
+  // 1 token per round). The draft cap checks workspace fit only and never enters the average width.
+  std::vector<ResidencyRoundDist> dist = in.dist;
+  if (dist.empty()) {
+    dist.push_back(ResidencyRoundDist{1, 1, 1});
+    out.note = "first load: declared scenario \"plain decode: 1 row, 1 token per round\"";
+  } else {
+    out.note = "measured round-width distribution";
+  }
+  (void)in.draft_cap_rows;  // workspace fit only (reserved below); never used as an average width.
+  uint64_t total_committed = 0;
+  for (const auto& d : dist) {
+    if (d.rows <= 0 || d.accepted_tokens <= 0 || d.count == 0) continue;
+    total_committed += uint64_t(d.accepted_tokens) * d.count;
+  }
+  if (total_committed == 0) {
+    out.note += "; empty distribution commits nothing";
+    return out;
+  }
+  if (in.workspace_bytes > in.vram_budget_bytes ||
+      in.committed_state_bytes > in.vram_budget_bytes - in.workspace_bytes) {
+    out.note += "; workspace + committed state exceeds VRAM budget";
+    return out;
+  }
+  uint64_t remaining = in.vram_budget_bytes - in.workspace_bytes - in.committed_state_bytes;
+  const std::vector<LogicalMeasurementSeries> series_index = build_measurement_series_index(speed);
+
+  struct Ranked {
+    std::vector<size_t> blocks;
+    uint64_t bytes = 0;
+    double total_ms = 0;
+    // Committed tokens are common to all choices, so they cancel in comparisons.
+    double ratio() const { return total_ms / double(bytes); }
+  };
+  std::vector<Ranked> independent, dense_prefix, expert_caps;
+  auto append = [](Ranked& choice, size_t idx, uint64_t bytes, double total_ms) {
+    choice.blocks.push_back(idx);
+    choice.bytes += std::min(bytes, UINT64_MAX - choice.bytes);
+    choice.total_ms += total_ms;
+  };
+  if (in.dense_prefix_only) dense_prefix.resize(size_t(in.n_layers));
+  for (size_t i = 0; i < blocks.size(); ++i) {
+    ResidencyBlock& b = blocks[i];
+    if (b.layer < 0 || b.layer >= in.n_layers) continue;
+    const auto it = table_index.find(block_entry_key(b.layer, b.kind, b.expert));
+    if (b.bytes == 0 && it != table_index.end()) {
+      for (const auto* cell : it->second) b.bytes += std::min(cell->bytes, UINT64_MAX - b.bytes);
+    }
+    const auto fixed_cap = b.kind == Kind::kDense ? in.fixed_dense_prefix
+                           : b.kind == Kind::kExpert ? in.fixed_moe_expert_cap
+                                                     : std::nullopt;
+    if (fixed_cap) {
+      auto& layer = out.layers[size_t(b.layer)];
+      const bool resident = b.kind == Kind::kDense ? b.layer < *fixed_cap : b.expert < *fixed_cap;
+      if (resident) {
+        remaining -= std::min(remaining, b.bytes);
+        if (b.kind == Kind::kDense) layer.dense_on_device = true;
+        else ++layer.resident_experts;
+      }
+      continue;
+    }
+    if (b.bytes == 0) continue;
+    if (!(b.hit_rate > 0)) {
+      // A zero-hit block still occupies its place in an executable cap.
+      if (b.kind == Kind::kDense && in.dense_prefix_only) {
+        append(dense_prefix[size_t(b.layer)], i, b.bytes, 0);
+      } else if (b.kind == Kind::kExpert && in.uniform_moe_experts && b.expert >= 0) {
+        if (size_t(b.expert) >= expert_caps.size()) expert_caps.resize(size_t(b.expert) + 1);
+        append(expert_caps[size_t(b.expert)], i, b.bytes, 0);
+      }
+      continue;
+    }
+    double transfer_ms = 0;
+    bool priceable = true;
+    auto price_part = [&](MemoryLocation location, uint64_t bytes) {
+      if (bytes == 0) return;
+      std::string scope;
+      const auto rate = transfer_ms_per_byte(speed, series_index, location, double(bytes), &scope);
+      if (rate) {
+        transfer_ms += *rate * double(bytes);
+      } else {
+        priceable = false;
+        if (!scope.empty() &&
+            std::find(out.missing_scopes.begin(), out.missing_scopes.end(), scope) == out.missing_scopes.end()) {
+          out.missing_scopes.push_back(scope);
+        }
+      }
+    };
+    if (it == table_index.end()) {
+      price_part(MemoryLocation::pinned_ram, b.bytes);
+    } else if (it->second.size() > 1 || b.kind == Kind::kDense) {
+      for (const auto* cell : it->second) price_part(cell->location, cell->bytes);
+    } else {
+      price_part(it->second.front()->location, b.bytes);
+    }
+    if (!priceable) {
+      out.ok = false;
+      continue;
+    }
+    // Non-resident work time summed over the measured round-width distribution, divided by committed tokens and bytes.
+    // - kDense / kKvChunk: layer weights or KV chunk streamed once per round, scaled by the layer's deterministic
+    //   read fraction (full=1.0, window=window/ctx, sparse=budget/ctx) and round width.
+    // - kExpert: when has_measured_hit, use measured hit rate (from >= 2 router samples); otherwise Section 6's
+    //   physical upper bound (min(1.0, r * top_k) = 1.0 when r * top_k >= 1; never uniform 1/E).
+    double total_ms = 0;
+    for (const auto& d : dist) {
+      if (d.rows <= 0 || d.accepted_tokens <= 0 || d.count == 0) continue;
+      double round_factor = 1.0;
+      if (b.kind == ResidencyBlock::Kind::kExpert) {
+        const double touch_prob = b.has_measured_hit
+                                      ? std::clamp(b.hit_rate * double(d.rows), 0.0, 1.0)
+                                      : std::clamp(b.hit_rate * double(d.rows) * double(std::max(1, b.top_k)), 0.0, 1.0);
+        round_factor = touch_prob;
+      } else {
+        round_factor = double(d.rows) * b.hit_rate;
+      }
+      total_ms += double(d.count) * transfer_ms * round_factor;
+    }
+    if (b.kind == ResidencyBlock::Kind::kDense && in.dense_prefix_only) {
+      append(dense_prefix[size_t(b.layer)], i, b.bytes, total_ms);
+    } else if (b.kind == ResidencyBlock::Kind::kExpert && in.uniform_moe_experts && b.expert >= 0) {
+      if (size_t(b.expert) >= expert_caps.size()) expert_caps.resize(size_t(b.expert) + 1);
+      append(expert_caps[size_t(b.expert)], i, b.bytes, total_ms);
+    } else if (total_ms > 0) {
+      independent.push_back({{i}, b.bytes, total_ms});
+    }
+  }
+  if (!out.ok) {
+    out.note += "; unmeasured_scope: ";
+    for (size_t i = 0; i < out.missing_scopes.size(); ++i) {
+      if (i > 0) out.note += ", ";
+      out.note += out.missing_scopes[i];
+    }
+    return out;
+  }
+  auto faster = [&](const Ranked& a, const Ranked& b) {
+    if (a.ratio() != b.ratio()) return a.ratio() > b.ratio();
+    const auto& ba = blocks[a.blocks.front()];
+    const auto& bb = blocks[b.blocks.front()];
+    return block_entry_key(ba.layer, ba.kind, ba.expert) < block_entry_key(bb.layer, bb.kind, bb.expert);
+  };
+  std::sort(independent.begin(), independent.end(), faster);
+  struct Frontier {
+    const std::vector<Ranked>& choices;
+    size_t next = 0;
+  };
+  Frontier frontiers[] = {{independent}, {dense_prefix}, {expert_caps}};
+  for (;;) {
+    // A cap can grow by one only after the previous step was selected.
+    // One expert step fills the same slot in every MoE layer that has it.
+    Frontier* best = nullptr;
+    for (auto& f : frontiers) {
+      if (f.next == f.choices.size() || f.choices[f.next].blocks.empty()) continue;
+      if (!best || faster(f.choices[f.next], best->choices[best->next])) best = &f;
+    }
+    if (!best) break;
+    const Ranked& next = best->choices[best->next++];
+    if (next.bytes > remaining) break;
+    remaining -= next.bytes;
+    for (const size_t idx : next.blocks) {
+      const ResidencyBlock& b = blocks[idx];
+      LayerResidency& lr = out.layers[size_t(b.layer)];
+      if (b.kind == ResidencyBlock::Kind::kDense) {
+        lr.dense_on_device = true;
+      } else if (b.kind == ResidencyBlock::Kind::kExpert) {
+        ++lr.resident_experts;
+      } else {
+        lr.kv_device_positions += int(b.kv_positions);
+      }
+    }
+  }
+  return out;
+}
+
+std::vector<LayerResidency> resplit(const std::vector<LayerResidency>& current, const ResidencyInput& in) {
+  (void)in;  // v1: no re-split; the input boundaries stand.
+  // Second implementation (no backend change): Session::relayout (whole filled state down and back up, sequence
+  // remade, graphs recaptured, all measured). A backend in-place remap would make a third that moves only the
+  // crossing positions. Never re-splits for a prefill's width.
+  return current;
+}
+
+}  // namespace flyx::plan

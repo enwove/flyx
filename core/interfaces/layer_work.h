@@ -143,6 +143,9 @@ struct LayerPlacementInput {
   bool weight_on_disk = false;
   bool weight_pageable_host = false;
   std::optional<double> weight_upload_bytes;
+  // For a mixed upload, the pageable part of weight_upload_bytes. Homogeneous
+  // uploads use weight_pageable_host and leave this unset.
+  std::optional<double> weight_upload_pageable_bytes;
   std::optional<double> host_staging_bytes;
   std::optional<double> disk_read_bytes;
   // Explicitly measured KV access positions, where L2/backend measured each

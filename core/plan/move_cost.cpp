@@ -80,6 +80,12 @@ PricedTime validated_graph_capture(const TimeSource* time, const char* context_r
 
 PricedTime MoveCost::ms(const BakedState& from, const OffloadPlan& to, const QuotedCandidate* quote) const {
   PricedTime out;
+  if (quote != nullptr && quote->is_load_candidate) {
+    out.ok = true;
+    out.ms = 0;
+    out.proven = true;
+    return out;
+  }
   const bool cached = has_cached_graph_shape(from, to);
   if (same_residency(from, to.experts_per_layer)) {
     // A -> A moves nothing; an uncached destination plan pays graph capture once.
@@ -151,6 +157,12 @@ PricedTime MoveCost::ms(const BakedState& from, const OffloadPlan& to, const Quo
 
 PricedTime MoveCost::ms(const OffloadPlan& from, const BakedState& to, const QuotedCandidate* quote) const {
   PricedTime out;
+  if (quote != nullptr && quote->is_load_candidate) {
+    out.ok = true;
+    out.ms = 0;
+    out.proven = true;
+    return out;
+  }
   const std::vector<LayerResidency>& end_res = to.effective_end_residency();
   // Return leg to end_residency (R0 by default): if `from` already has its
   // residency, nothing moves and outward leg accounted for graph capture.

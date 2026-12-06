@@ -219,4 +219,67 @@ std::string format_refusal_trace(const std::string& what, const std::string& mis
          "\",\"invalidated\":\"" + json_escape(invalidated) + "\"}\n";
 }
 
+std::string format_choose_residency_trace(const ResidencyResult& res, const ResidencyInput& in) {
+  std::string layers = "[";
+  for (size_t i = 0; i < res.layers.size(); ++i) {
+    if (i) layers += ",";
+    layers += "{\"dense_on_device\":" + std::string(res.layers[i].dense_on_device ? "true" : "false") +
+              ",\"resident_experts\":" + std::to_string(res.layers[i].resident_experts) +
+              ",\"kv_device_positions\":" + std::to_string(res.layers[i].kv_device_positions) + "}";
+  }
+  layers += "]";
+  std::string dist = "[";
+  for (size_t i = 0; i < in.dist.size(); ++i) {
+    if (i) dist += ",";
+    dist += "{\"rows\":" + std::to_string(in.dist[i].rows) +
+            ",\"accepted_tokens\":" + std::to_string(in.dist[i].accepted_tokens) +
+            ",\"count\":" + std::to_string(in.dist[i].count) + "}";
+  }
+  dist += "]";
+  return "{\"type\":\"choose_residency\",\"seam\":\"" + json_escape(res.seam) + "\",\"note\":\"" +
+         json_escape(res.note) + "\",\"ok\":" + (res.ok ? "true" : "false") +
+         ",\"n_layers\":" + std::to_string(in.n_layers) + ",\"layers\":" + layers +
+         ",\"workspace_bytes\":" + std::to_string(in.workspace_bytes) +
+         ",\"committed_state_bytes\":" + std::to_string(in.committed_state_bytes) +
+         ",\"vram_budget_bytes\":" + std::to_string(in.vram_budget_bytes) + ",\"dist\":" + dist +
+         ",\"first_load\":" + std::string(in.dist.empty() ? "true" : "false") + "}\n";
+}
+
+std::string format_load_refusal_trace(const std::string& reason) {
+  return "{\"type\":\"load_refusal\",\"reason\":\"" + json_escape(reason) + "\"}\n";
+}
+
+std::string format_load_admission_trace(const MemoryNeeded::CandidateQuote& winner) {
+  return "{\"type\":\"load_admission\",\"quote_id\":\"" + json_escape(winner.quote_id) +
+         "\",\"candidate_id\":\"" + json_escape(winner.candidate_id) +
+         "\",\"gpu_layers\":" + std::to_string(winner.gpu_layers) +
+         ",\"gpu_experts_per_layer\":" + std::to_string(winner.gpu_experts_per_layer) +
+         ",\"rows_per_pass\":" + std::to_string(winner.rows_per_pass) +
+         ",\"device_positions\":" + std::to_string(winner.device_positions) +
+         ",\"max_ctx\":" + std::to_string(winner.max_ctx) + "}\n";
+}
+
+std::string format_opened_placement_trace(int prefill_align, int prefill_order, int cold_path, int gpu_layers,
+                                          int gpu_experts_per_layer, uint64_t model_device_weights,
+                                          uint64_t model_device_workspace, const std::string& applied_quote_id,
+                                          uint64_t applied_epoch) {
+  return "{\"type\":\"opened_placement\",\"prefill_align\":" + std::to_string(prefill_align) +
+         ",\"prefill_order\":" + std::to_string(prefill_order) +
+         ",\"cold_path\":" + std::to_string(cold_path) +
+         ",\"gpu_layers\":" + std::to_string(gpu_layers) +
+         ",\"gpu_experts_per_layer\":" + std::to_string(gpu_experts_per_layer) +
+         ",\"model_device_weights\":" + std::to_string(model_device_weights) +
+         ",\"model_device_workspace\":" + std::to_string(model_device_workspace) +
+         ",\"applied_quote_id\":\"" + json_escape(applied_quote_id) +
+         "\",\"applied_epoch\":" + std::to_string(applied_epoch) + "}\n";
+}
+
+std::string format_plan_status_trace(const char* event_type, const std::string& from_cand,
+                                     const std::string& to_cand, const std::string& quote_id, uint64_t epoch,
+                                     const std::string& reason) {
+  return std::string("{\"type\":\"") + (event_type ? event_type : "") + "\",\"from\":\"" + json_escape(from_cand) +
+         "\",\"to\":\"" + json_escape(to_cand) + "\",\"quote_id\":\"" + json_escape(quote_id) +
+         "\",\"epoch\":" + std::to_string(epoch) + ",\"reason\":\"" + json_escape(reason) + "\"}\n";
+}
+
 }  // namespace flyx::plan

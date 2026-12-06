@@ -8,9 +8,12 @@
 // find_cell) never touches this header.
 #pragma once
 
+#include <cstdint>
 #include <string>
 
+#include "core/plan/memory_table.h"
 #include "core/plan/plan_table.h"
+#include "core/plan/residency.h"
 
 namespace flyx::plan {
 
@@ -34,5 +37,27 @@ std::string format_lookup_trace(const PlanTable& table, BatchKind kind, int cont
 // the refusal invalidated (all caller-supplied strings).
 std::string format_refusal_trace(const std::string& what, const std::string& missing,
                                  const std::string& invalidated);
+
+// Load-time choose_residency decision record (per-layer LayerResidency, reserved
+// workspace & committed KV state, first-load declared scenario vs measured
+// distribution, seam implementation name).
+std::string format_choose_residency_trace(const ResidencyResult& res, const ResidencyInput& in);
+
+// Early or post-lower load refusal record.
+std::string format_load_refusal_trace(const std::string& reason);
+
+// Load admission record for the winning L2 quote.
+std::string format_load_admission_trace(const MemoryNeeded::CandidateQuote& winner);
+
+// Post-open/post-lower observed placement verification record.
+std::string format_opened_placement_trace(int prefill_align, int prefill_order, int cold_path, int gpu_layers,
+                                          int gpu_experts_per_layer, uint64_t model_device_weights,
+                                          uint64_t model_device_workspace, const std::string& applied_quote_id,
+                                          uint64_t applied_epoch);
+
+// P7 placement status record (plan_move, plan_refusal, plan_defer, plan_settle, plan_isolated).
+std::string format_plan_status_trace(const char* event_type, const std::string& from_cand,
+                                     const std::string& to_cand, const std::string& quote_id, uint64_t epoch,
+                                     const std::string& reason);
 
 }  // namespace flyx::plan
