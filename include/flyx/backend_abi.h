@@ -67,14 +67,15 @@ extern "C" {
  * ABI 89: optional flyx_backend_api::free_pinned_ram_bytes (exact remaining page-locked host bytes: 0 = finite
  *         exhausted zero, finite > 0 = remaining bytes, UINT64_MAX = uncapped; returns < 0 when unknown;
  *         NULL = backend does not report pinned room, unknown).
- * ABI 90: optional flyx_backend_api::layer_ready (per-layer residency/staging readiness on an open model:
- *         1 = target layer `layer` is resident or staged and ready to execute, 0 = out of range or not ready,
- *         < 0 = unknown/error; NULL = backend does not report per-layer readiness, unknown).
- * ABI 91: optional flyx_backend_api::opened_placement (authoritative post-open placement observation on an open
- *         model: actual device-resident target layers, actual device-resident routed experts per layer, actual
- *         prefill pass order, actual cold-expert path, actual device weight bytes, and a backend-owned monotonic
- *         placement epoch > 0; returns 0 on success, non-zero on error/unknown; NULL = unknown). */
-#define FLYX_BACKEND_ABI_VERSION 91u
+ * ABI 90 (PR 4 single bump, consolidating interim 90/91): optional flyx_backend_api::layer_ready
+ *         (per-layer residency/staging readiness: 1 = resident/staged and ready, 0 = out of range or not ready,
+ *         < 0 = unknown/error; NULL = unknown) and flyx_backend_api::opened_placement (authoritative post-open
+ *         placement: resident layers, resident routed experts per layer, prefill order, cold path, device weight
+ *         bytes, placement epoch > 0); flyx_program gains cold_path/order (0 = auto/old path, else the exact path
+ *         the backend executes); flyx_seq_layout carries per-KV-cache device_positions/copy_host (count + array,
+ *         0/NULL = scalar broadcast); optional flyx_backend_api::expert_host_copy (per routed expert host-copy
+ *         existence) and flyx_backend_api::router_hits (per MoE layer D/T plus per-expert counts). */
+#define FLYX_BACKEND_ABI_VERSION 90u
 #define FLYX_BACKEND_ABI_VERSION_MIN 88u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
@@ -1015,7 +1016,23 @@ typedef struct {
    * own, allocated and zeroed by lower and freed by plan_free, and the load's shared prefill buffers and width are left
    * as they are (the sessions keep reading them).  0: the plan borrows the load's buffers, grown to max_rows. */
   int32_t temporary;
+  /* ABI 90 (PR 4): the exact execution path the backend runs (0 = auto: the backend's old heuristic, as before;
+   * nonzero: the backend executes exactly this path and never auto-chooses another). cold_path: 0 auto,
+   * 1 gpu_reads_ram, 2 gpu_and_cpu, 3 cpu. order: 0 auto, 1 pass_by_pass, 2 layer_by_layer. Old callers zero
+   * these (auto), so default-off behavior is identical. */
+  int32_t cold_path;
+  int32_t order;
 } flyx_program;
+/* flyx_program ABI 90 path values (0 = auto in each axis). */
+enum {
+  FLYX_PROGRAM_COLD_AUTO = 0,
+  FLYX_PROGRAM_COLD_GPU_READS_RAM = 1,
+  FLYX_PROGRAM_COLD_GPU_AND_CPU = 2,
+  FLYX_PROGRAM_COLD_CPU = 3,
+  FLYX_PROGRAM_ORDER_AUTO = 0,
+  FLYX_PROGRAM_ORDER_PASS_BY_PASS = 1,
+  FLYX_PROGRAM_ORDER_LAYER_BY_LAYER = 2
+};
 
 /* Drafter-agnostic online confidence stopping parameters (ABI 41): computed by core/speculation/ from observed
  * per-draft (prob, margin) and measured bucket costs, evaluated on device inside an adaptive round plan. */
@@ -1419,7 +1436,7 @@ typedef struct {
   int32_t max_snap_lag;
 } flyx_seq_limits;
 
-/* ABI 91: authoritative post-open placement observed from an open model handle (opened_placement). */
+/* ABI 90 (PR 4): authoritative post-open placement observed from an open model handle (opened_placement). */
 typedef enum {
   FLYX_OBSERVED_ORDER_PASS_BY_PASS = 0,
   FLYX_OBSERVED_ORDER_LAYER_BY_LAYER = 1
@@ -1508,6 +1525,14 @@ typedef struct {
   int32_t method_arg;
   int32_t copy_host;
   int32_t strata_from; /* ABI 60 */
+  /* ABI 90 (PR 4): per-KV-cache residency (0/NULL = scalar broadcast of device_positions/copy_host above,
+   * which is what the old planner always passes: it fills every entry with its single boundary, so default-off
+   * behavior is identical and the struct has ONE meaning). Where present, n counts the target's KV caches and
+   * each array holds that many entries (one per cache the target reads, in layer order). */
+  int32_t n_device_positions;
+  const int32_t* device_positions_per_cache;
+  int32_t n_copy_host;
+  const int32_t* copy_host_per_cache;
 } flyx_seq_layout;
 
 /* What a sequence of a layout takes: device and host bytes (device: its round graphs among them, as seq_bytes's, ABI
@@ -1933,17 +1958,27 @@ typedef struct flyx_backend_api {
    * is out of range, not resident, or not staged; returns < 0 when unknown or on error.  NULL = backend does not
    * report per-layer readiness (unknown). */
   int (*layer_ready)(flyx_bmodel* m, int32_t layer);
-  /* ABI 91: optional.  Authoritative post-open placement observation on an open model (flyx_opened_placement):
+  /* ABI 90: optional.  Authoritative post-open placement observation on an open model (flyx_opened_placement):
    * actual device-resident target layers, actual device-resident routed experts per layer, actual prefill pass
    * order, actual cold-expert path, actual device weight bytes, and backend-owned placement epoch (> 0).
    * Returns 0 with *out filled on success; non-zero when unknown or on error.  NULL = backend does not report
    * observed placement (unknown). */
   int (*opened_placement)(flyx_bmodel* m, flyx_opened_placement* out);
+  /* ABI 90 (PR 4): optional, read-only. Whether routed expert `expert` of target MoE layer `layer` (both 0-based)
+   * has a host copy (1 = yes, eviction is 0 bytes; 0 = no host copy, eviction copies device to host; < 0 =
+   * unknown/error). NULL = unknown, never assumed. Zero decisions: the backend only observes and reports. */
+  int (*expert_host_copy)(flyx_bmodel* m, int32_t layer, int32_t expert);
+  /* ABI 90 (PR 4): optional, read-only router hit counters for target MoE layer `layer` (0-based). On success
+   * (0) fills *out_distinct (distinct non-resident experts touched) and *out_rows (non-resident rows), plus the
+   * per-expert hit counts into per_expert[0..n_per_expert) where per_expert != NULL and n_per_expert covers the
+   * layer's experts (hot-expert ranking); returns non-zero when unknown or on error. NULL = unknown. */
+  int (*router_hits)(flyx_bmodel* m, int32_t layer, uint64_t* out_distinct, uint64_t* out_rows,
+                     uint64_t* per_expert, int32_t n_per_expert);
 } flyx_backend_api;
 
-/* ABI compatibility: ABI 88, 89, and 90 backends keep working cleanly via size-checked optional hooks.
+/* ABI compatibility: ABI 88 and 89 backends keep working cleanly via size-checked optional hooks.
  * An ABI 88 table ends at warm_prefill_rows; an ABI 89 table ends at free_pinned_ram_bytes;
- * an ABI 90 table ends at layer_ready; an ABI 91 table ends at opened_placement. */
+ * an ABI 90 table ends at router_hits (covering layer_ready, opened_placement, expert_host_copy, router_hits). */
 static inline int flyx_backend_abi_compatible(const flyx_backend_api* api) {
   if (!api) return 0;
   if (api->abi_version == FLYX_BACKEND_ABI_VERSION_MIN) {
@@ -1953,10 +1988,6 @@ static inline int flyx_backend_abi_compatible(const flyx_backend_api* api) {
   if (api->abi_version == 89u) {
     return api->struct_size >=
            (uint32_t)(offsetof(flyx_backend_api, free_pinned_ram_bytes) + sizeof(api->free_pinned_ram_bytes));
-  }
-  if (api->abi_version == 90u) {
-    return api->struct_size >=
-           (uint32_t)(offsetof(flyx_backend_api, layer_ready) + sizeof(api->layer_ready));
   }
   if (api->abi_version == FLYX_BACKEND_ABI_VERSION) {
     return api->struct_size >= (uint32_t)sizeof(flyx_backend_api);
@@ -1982,14 +2013,32 @@ static inline int flyx_backend_has_layer_ready(const flyx_backend_api* api) {
     return 0;
   return api->layer_ready != 0;
 }
-/* True only where the ABI 91 post-open placement observation hook is present and non-NULL. */
+/* True only where the ABI 90 post-open placement observation hook is present and non-NULL. */
 static inline int flyx_backend_has_opened_placement(const flyx_backend_api* api) {
   if (!api) return 0;
-  if (api->abi_version < 91u) return 0;
+  if (api->abi_version < 90u) return 0;
   if (api->struct_size <
       (uint32_t)(offsetof(flyx_backend_api, opened_placement) + sizeof(api->opened_placement)))
     return 0;
   return api->opened_placement != 0;
+}
+/* True only where the ABI 90 per-expert host-copy observation hook is present and non-NULL. */
+static inline int flyx_backend_has_expert_host_copy(const flyx_backend_api* api) {
+  if (!api) return 0;
+  if (api->abi_version < 90u) return 0;
+  if (api->struct_size <
+      (uint32_t)(offsetof(flyx_backend_api, expert_host_copy) + sizeof(api->expert_host_copy)))
+    return 0;
+  return api->expert_host_copy != 0;
+}
+/* True only where the ABI 90 router-hit observation hook is present and non-NULL. */
+static inline int flyx_backend_has_router_hits(const flyx_backend_api* api) {
+  if (!api) return 0;
+  if (api->abi_version < 90u) return 0;
+  if (api->struct_size <
+      (uint32_t)(offsetof(flyx_backend_api, router_hits) + sizeof(api->router_hits)))
+    return 0;
+  return api->router_hits != 0;
 }
 
 typedef const flyx_backend_api* (*flyx_backend_entry_fn)(void);

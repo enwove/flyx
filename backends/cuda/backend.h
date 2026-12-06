@@ -1140,7 +1140,7 @@ struct flyx_bmodel : ModelAllocations {
   // Round graphs captured and instantiated, and the seconds they took (plan_facts: a switch's recapture).
   std::atomic<uint64_t> graph_captures{0}, graph_capture_ns{0};
   std::atomic<uint64_t> plan_epoch{0};  // the last plan plan_apply applied (ABI 64)
-  std::atomic<uint64_t> opened_epoch{0};  // ABI 91: backend-owned monotonic epoch assigned on open / residency change
+  std::atomic<uint64_t> opened_epoch{0};  // ABI 90: backend-owned monotonic epoch assigned on open / residency change
   // Cached machine rates and key for plan_facts(): populated once per model so per-request calls do not re-probe.
   std::mutex plan_rates_mu;
   bool plan_rates_ready = false;

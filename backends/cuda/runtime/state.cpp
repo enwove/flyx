@@ -1171,8 +1171,22 @@ int advise_switch(const flyx_bmodel* m, const flyx_seq_layout* l) {
 // built from the layout a size was asked for has the same switch, stagings and bytes.  A session whose every position
 // is exact keeps no copy, and so does one of a model whose attention strata's kernels do not take (MiniCPM5-1B's 8
 // query heads a KV head): exact is the method auto has left.
+// ABI 90 per-cache residency: the backend places every KV cache uniformly for now, so per-cache arrays are
+// accepted only where every entry equals the scalar (the old planner's single boundary: identical behavior);
+// a differing per-cache boundary is refused honestly (never guessed) until per-layer placement lands.
+bool per_cache_uniform(const int32_t* arr, int32_t n, int32_t scalar) {
+  if (n <= 0 || !arr) return true;  // 0/NULL: scalar broadcast (old path)
+  for (int32_t i = 0; i < n; ++i)
+    if (arr[i] != scalar) return false;
+  return true;
+}
 bool take_method(const flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq* s) {
   if (!layout) return false;
+  if (layout->n_device_positions > 0 && !layout->device_positions_per_cache) return false;
+  if (layout->n_copy_host > 0 && !layout->copy_host_per_cache) return false;
+  if (!per_cache_uniform(layout->device_positions_per_cache, layout->n_device_positions, layout->device_positions))
+    return false;
+  if (!per_cache_uniform(layout->copy_host_per_cache, layout->n_copy_host, layout->copy_host)) return false;
   if (layout->strata_from < FLYX_STRATA_ADVISE) return false;  // no such switch
   if (layout->method == FLYX_KV_READ_ALL) return true;
   const int bits = layout->method_arg ? layout->method_arg : 2;

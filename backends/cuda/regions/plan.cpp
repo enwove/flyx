@@ -1019,6 +1019,29 @@ void layer_major_depths(const flyx_plan& p, LayerMajor* lm) {
 }  // namespace
 
 int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
+  // ABI 90 (PR 4): the program names the exact path. 0/auto keeps the backend's old heuristic (default-off
+  // identical); nonzero executes exactly that path and never auto-chooses (zero decisions: mismatch refuses).
+  if (prog->cold_path < FLYX_PROGRAM_COLD_AUTO || prog->cold_path > FLYX_PROGRAM_COLD_CPU)
+    return fail("lower: no such cold_path");
+  if (prog->order < FLYX_PROGRAM_ORDER_AUTO || prog->order > FLYX_PROGRAM_ORDER_LAYER_BY_LAYER)
+    return fail("lower: no such order");
+  if (prog->phase == FLYX_PHASE_PREFILL && !prog->temporary) {
+    if (prog->order == FLYX_PROGRAM_ORDER_LAYER_BY_LAYER && !layer_major_takes(m, nullptr))
+      return fail("lower: layer_by_layer order on a model whose passes run as one");
+  }
+  if (prog->cold_path != FLYX_PROGRAM_COLD_AUTO && m->offload) {
+    const OffloadRuntime* o = m->offload.get();
+    const bool mapped = o->maps_experts();
+    const bool hybrid = mapped && o->hybrid();
+    const bool cpu_path = !mapped && o->experts() != nullptr;
+    const bool no_cold = !mapped && !cpu_path;
+    bool ok = false;
+    if (no_cold) ok = prog->cold_path == FLYX_PROGRAM_COLD_GPU_READS_RAM;
+    if (mapped && !hybrid) ok = prog->cold_path == FLYX_PROGRAM_COLD_GPU_READS_RAM;
+    if (hybrid) ok = prog->cold_path == FLYX_PROGRAM_COLD_GPU_AND_CPU;
+    if (cpu_path) ok = prog->cold_path == FLYX_PROGRAM_COLD_CPU;
+    if (!ok) return fail("lower: cold_path the loaded model does not execute");
+  }
   if (prog->phase == FLYX_PHASE_VISION) {
     if (prog->max_rows < 1 || prog->n_nodes < 1) return fail("lower: bad vision program");
     auto p = std::make_unique<flyx_plan>();
@@ -1052,7 +1075,11 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
   }
   // A layer-major prefill pass (LayerMajor) holds more rows: its sub-passes are kMaxPrefillRows at most.
   // A temporary plan (a prefill loan's) runs its passes as one: its row buffers hold none of the layer-major banks.
-  const bool layer_major = prog->phase == FLYX_PHASE_PREFILL && !prog->temporary && layer_major_takes(m, nullptr);
+  // ABI 90 explicit order overrides the option: pass_by_pass forces one pass, layer_by_layer requires model support.
+  const bool layer_major_auto = prog->phase == FLYX_PHASE_PREFILL && !prog->temporary && layer_major_takes(m, nullptr);
+  const bool layer_major = prog->phase == FLYX_PHASE_PREFILL && !prog->temporary &&
+                           (prog->order == FLYX_PROGRAM_ORDER_LAYER_BY_LAYER ||
+                            (prog->order == FLYX_PROGRAM_ORDER_AUTO && layer_major_auto));
   const bool layered = layer_major && layer_major_sub_rows(m) > 0;
   if (prog->phase == FLYX_PHASE_PREFILL && !layered && prog->max_rows > kMaxPrefillRows)
     return fail("prefill passes of " + std::to_string(prog->max_rows) + " rows: the CUDA backend's passes take " +

@@ -81,7 +81,7 @@ struct RefModel {
   // backend names them for a model whose kernels load on their first launch; none without it, there being nothing to
   // load here.
   std::vector<int32_t> warm_prefill;
-  uint64_t placement_epoch = 0;  // ABI 91: backend-owned monotonic epoch assigned at open_model
+  uint64_t placement_epoch = 0;  // ABI 90: backend-owned monotonic epoch assigned at open_model
   mutable std::unordered_map<std::string, double> profile_ms;
   mutable std::mutex mu;  // cache and profile_ms: sessions may run on several threads
 
@@ -2414,6 +2414,12 @@ void close_model(flyx_bmodel* m) { delete as_m(m); }
 
 int lower(flyx_bmodel* bm, const flyx_program* prog, flyx_plan** out) {
   if (prog->n_checkpoints > 0) return fail("adaptive rounds: not in this backend");
+  // ABI 90 (PR 4): the program names the exact path; cpu_ref computes the same bits on every path, so it
+  // accepts any in-range value and never auto-chooses (zero decisions). Out-of-range values are refused.
+  if (prog->cold_path < FLYX_PROGRAM_COLD_AUTO || prog->cold_path > FLYX_PROGRAM_COLD_CPU)
+    return fail("lower: no such cold_path");
+  if (prog->order < FLYX_PROGRAM_ORDER_AUTO || prog->order > FLYX_PROGRAM_ORDER_LAYER_BY_LAYER)
+    return fail("lower: no such order");
   RefModel* m = as_m(bm);
   if (prog->phase == FLYX_PHASE_VISION) {
     if (prog->max_rows < 1 || prog->n_nodes < 1 || !prog->nodes) return fail("vision program: empty");
@@ -3093,9 +3099,24 @@ int seq_bytes(flyx_bmodel*, int32_t, uint64_t* out) {
 // Host memory only: a layout places nothing; every position exact, with FLYX_KV_AUTO too (0066).
 // A layout this backend reads: every position exact, so FLYX_KV_AUTO's switch is never reached, whatever the layout's
 // strata_from asks (ABI 60), though one it does not define is refused as the CUDA backend refuses it.
+// ABI 90 per-cache residency: cpu_ref keeps every position the same way, so per-cache arrays are accepted only
+// where every entry equals the scalar (the old planner's single boundary); differing per-cache boundaries are
+// refused rather than guessed.
+bool per_cache_matches_scalar(const int32_t* arr, int32_t n, int32_t scalar) {
+  if (n <= 0 || !arr) return true;  // 0/NULL: scalar broadcast (old path)
+  for (int32_t i = 0; i < n; ++i)
+    if (arr[i] != scalar) return false;
+  return true;
+}
 bool readable(const flyx_seq_layout* layout) {
-  return layout && (layout->method == FLYX_KV_READ_ALL || layout->method == FLYX_KV_AUTO) &&
-         layout->strata_from >= FLYX_STRATA_ADVISE;
+  if (!layout || !((layout->method == FLYX_KV_READ_ALL || layout->method == FLYX_KV_AUTO) &&
+                   layout->strata_from >= FLYX_STRATA_ADVISE))
+    return false;
+  if (!per_cache_matches_scalar(layout->device_positions_per_cache, layout->n_device_positions,
+                                layout->device_positions))
+    return false;
+  if (!per_cache_matches_scalar(layout->copy_host_per_cache, layout->n_copy_host, layout->copy_host)) return false;
+  return true;
 }
 
 int seq_new_in(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq** out) {
@@ -3106,6 +3127,11 @@ int seq_new_in(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq** out) {
 int seq_size(flyx_bmodel*, const flyx_seq_layout* layout, flyx_seq_size* out) {
   *out = {};
   if (layout && layout->strata_from < FLYX_STRATA_ADVISE) return fail("seq_size: no such FLYX_KV_AUTO switch");
+  if (layout &&
+      (!per_cache_matches_scalar(layout->device_positions_per_cache, layout->n_device_positions,
+                                 layout->device_positions) ||
+       !per_cache_matches_scalar(layout->copy_host_per_cache, layout->n_copy_host, layout->copy_host)))
+    return fail("seq_size: per-cache boundaries this backend does not place");
   out->device_positions = layout ? layout->max_ctx : 0;
   out->strata_from = out->device_positions;
   return 0;
@@ -3396,7 +3422,16 @@ int layer_ready(flyx_bmodel* bm, int32_t layer) {
   return 1;
 }
 
-// Authoritative post-open placement observation (ABI 91): cpu_ref is host-only
+// ABI 90 (PR 4) read-only observation hooks: cpu_ref keeps every weight in host RAM, so a host copy always
+// exists (eviction is 0 bytes); it tracks no router hits, so router_hits reports unknown (never guessed).
+int expert_host_copy(flyx_bmodel* bm, int32_t layer, int32_t expert) {
+  if (!bm || layer < 0 || expert < 0) return -1;
+  return 1;
+}
+
+int router_hits(flyx_bmodel*, int32_t, uint64_t*, uint64_t*, uint64_t*, int32_t) { return -1; }
+
+// Authoritative post-open placement observation (ABI 90): cpu_ref is host-only
 // (0 device-resident layers/experts, 0 device weight bytes, pass-by-pass order).
 int opened_placement(flyx_bmodel* bm, flyx_opened_placement* out) {
   if (!bm || !out) return fail("opened_placement: null model or output");
@@ -3444,6 +3479,8 @@ const flyx_backend_api kApi = {
     nullptr,  // free_pinned_ram_bytes: CPU reference reports no pinned room (unknown)
     layer_ready,
     opened_placement,
+    expert_host_copy,
+    router_hits,
 };
 
 }  // namespace

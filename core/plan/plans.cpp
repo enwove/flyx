@@ -38,6 +38,8 @@ int lower_prefill(const flyx_backend_api* api, flyx_bmodel* bm, const interfaces
   auto pre = model.prefill_program();
   flyx_program pp{FLYX_PHASE_PREFILL, 0, rows, static_cast<int32_t>(pre.size()), pre.data()};
   pp.temporary = temporary ? 1 : 0;
+  pp.cold_path = FLYX_PROGRAM_COLD_AUTO;  // old planner: backend keeps its heuristic (new planner passes explicit)
+  pp.order = FLYX_PROGRAM_ORDER_AUTO;
   return api->lower(bm, &pp, out);
 }
 

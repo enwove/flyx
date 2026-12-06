@@ -1938,7 +1938,7 @@ int layer_ready(flyx_bmodel* m, int32_t layer) {
   return 1;
 }
 
-// Authoritative post-open placement observation (ABI 91): inspects the open
+// Authoritative post-open placement observation (ABI 90): inspects the open
 // model's live blocks, offload runtime, layer-major layout, device weight bytes,
 // and backend-owned epoch (never echoes engine quote fields).
 int opened_placement(flyx_bmodel* m, flyx_opened_placement* out) {
@@ -2016,6 +2016,21 @@ int opened_placement(flyx_bmodel* m, flyx_opened_placement* out) {
   return 0;
 }
 
+// ABI 90 (PR 4) read-only observation hooks: zero decisions, zero defaults. expert_host_copy reports whether a
+// host copy exists (mapped pages are host-backed: 1; otherwise unknown, never assumed). router_hits reports
+// unknown until per-layer counters land with fill-as-run (Step 4); callers keep the physical bound meanwhile.
+int expert_host_copy(flyx_bmodel* m, int32_t layer, int32_t expert) {
+  if (!m || layer < 0 || expert < 0) return -1;
+  if (device_lost()) return -1;
+  const OffloadRuntime* o = m->offload.get();
+  if (!o) return -1;
+  if (o->maps_experts()) return 1;
+  if (o->experts()) return 1;
+  return -1;
+}
+
+int router_hits(flyx_bmodel*, int32_t, uint64_t*, uint64_t*, uint64_t*, int32_t) { return -1; }
+
 const flyx_backend_api kApi = {
     FLYX_BACKEND_ABI_VERSION, sizeof(flyx_backend_api), "cuda",
     probe, open_model, close_model, lower, plan_free, seq_new, seq_free,
@@ -2029,6 +2044,8 @@ const flyx_backend_api kApi = {
     free_pinned_ram_bytes,
     layer_ready,
     opened_placement,
+    expert_host_copy,
+    router_hits,
 };
 
 }  // namespace flyx::cuda
