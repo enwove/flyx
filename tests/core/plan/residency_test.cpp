@@ -32,8 +32,7 @@ plan::SpeedTable speed_with_rate(double bytes_per_ms) {
 }
 
 plan::MemoryTable empty_table() {
-  plan::MemoryTable::Backend be;
-  return plan::MemoryTable(std::move(be), {});
+  return plan::MemoryTable(plan::MemoryTable::ObservedSizing{}, {});
 }
 
 void greedy_kv_beats_cold_experts() {
@@ -136,7 +135,7 @@ void two_rule_interpolation_and_stop_on_unfit() {
   e1.kind = plan::MemoryEntry::Kind::whole_layer;
   e1.location = plan::MemoryLocation::pinned_ram;
   e1.bytes = 1ull << 20;
-  plan::MemoryTable tbl(plan::MemoryTable::Backend{}, {e0, e1});
+  plan::MemoryTable tbl(plan::MemoryTable::ObservedSizing{}, {e0, e1});
 
   // Fits 2 MiB dense block priced via two-rule interpolation (0 bytes supplied in ResidencyBlock -> reads table).
   {
@@ -163,6 +162,105 @@ void two_rule_interpolation_and_stop_on_unfit() {
   }
 }
 
+void round2_blocking4_disk_unmeasured_and_mixed_dense_moe_kv() {
+  // PR4 Fix Round 2 Blocking 4 (Finding 7) reviewer probes:
+  // 1. Disk-only unmeasured probe: physics_estimate or 0-sample disk rate MUST refuse (!out.ok,
+  //    names disk scope, places ZERO blocks); real measured disk rate (sample_count >= 1) places cleanly.
+  {
+    plan::MemoryEntry disk_e;
+    disk_e.layer = 0;
+    disk_e.kind = plan::MemoryEntry::Kind::whole_layer;
+    disk_e.location = plan::MemoryLocation::disk;
+    disk_e.bytes = 2ull << 20;
+    plan::MemoryTable disk_tbl(plan::MemoryTable::ObservedSizing{}, {disk_e});
+
+    plan::ResidencyInput in;
+    in.n_layers = 1;
+    in.vram_budget_bytes = 4ull << 20;
+    in.blocks.push_back({0, plan::ResidencyBlock::Kind::kDense, -1, 2ull << 20, 1.0, 0});
+
+    // (a) physics_estimate disk rate -> MUST refuse, zero blocks placed!
+    {
+      plan::SpeedTable sp;
+      sp.disk_read_bytes_per_ms = {1e6, plan::TimeCountedBy::physics_estimate, 0, "disk", false};
+      const auto out = plan::choose_residency(disk_tbl, sp, in);
+      check(!out.ok && !out.missing_scopes.empty() && !out.layers[0].dense_on_device,
+            "Round 2 Blocking 4: physics_estimate disk rate refuses & places 0 blocks (" + out.note + ")");
+      check(out.note.find("disk") != std::string::npos,
+            "Round 2 Blocking 4: refusal names disk scope: " + out.note);
+    }
+
+    // (b) measurement with sample_count == 0 -> MUST refuse, zero blocks placed!
+    {
+      plan::SpeedTable sp;
+      sp.disk_read_bytes_per_ms = {1e6, plan::TimeCountedBy::measurement, 0, "disk", false};
+      const auto out = plan::choose_residency(disk_tbl, sp, in);
+      check(!out.ok && !out.layers[0].dense_on_device,
+            "Round 2 Blocking 4: 0-sample disk measurement refuses & places 0 blocks");
+    }
+
+    // (c) physics_estimate PCIe rate -> MUST refuse, zero blocks placed!
+    {
+      plan::MemoryEntry pin_e = disk_e;
+      pin_e.location = plan::MemoryLocation::pinned_ram;
+      plan::MemoryTable pin_tbl(plan::MemoryTable::ObservedSizing{}, {pin_e});
+      plan::SpeedTable sp;
+      sp.pcie.h2d_pinned.push_back(
+          {2ull << 20, {1e7, plan::TimeCountedBy::physics_estimate, 0, "pcie", false}});
+      const auto out = plan::choose_residency(pin_tbl, sp, in);
+      check(!out.ok && !out.missing_scopes.empty() && !out.layers[0].dense_on_device,
+            "Round 2 Blocking 4: physics_estimate PCIe rate refuses & places 0 blocks (" + out.note + ")");
+    }
+
+    // (d) real measured disk rate (sample_count == 3) -> succeeds and places layer 0!
+    {
+      plan::SpeedTable sp;
+      sp.disk_read_bytes_per_ms = {1e6, plan::TimeCountedBy::measurement, 3, "disk", false};
+      const auto out = plan::choose_residency(disk_tbl, sp, in);
+      check(out.ok && out.missing_scopes.empty() && out.layers[0].dense_on_device,
+            "Round 2 Blocking 4: real measured disk rate (sample_count=3) places block cleanly");
+    }
+  }
+
+  // 2. Mixed dense + MoE + per-layer KV competition:
+  //    Layer 0: dense-only (n_experts=0) + full-attention KV (hit_rate=1.0)
+  //    Layer 1: MoE (n_experts=4, top_k=2, unmeasured physical upper bound hit_rate=1.0) +
+  //             sliding-window/sparse KV (hit_rate=0.25).
+  //    Under 4 MiB VRAM: dense layer 0 (1 MiB, ratio 1.0), layer 0 full KV (1 MiB, ratio 1.0),
+  //    and 2 MoE experts on layer 1 (1 MiB each, ratio 1.0) fit; sparse KV (hit_rate=0.25) is
+  //    outranked! Layer 0 has resident_experts==0 while MoE layer 1 has resident_experts==2 > 0!
+  {
+    plan::ResidencyInput in;
+    in.n_layers = 2;
+    in.vram_budget_bytes = 4ull << 20;
+    // Layer 0 dense + full-attention KV
+    in.blocks.push_back({0, plan::ResidencyBlock::Kind::kDense, -1, 1ull << 20, 1.0, 0});
+    in.blocks.push_back({0, plan::ResidencyBlock::Kind::kKvChunk, -1, 1ull << 20, 1.0, 512});
+    // Layer 1 MoE (4 experts, top_k=2, physical bound hit_rate=1.0, has_measured_hit=false) + sparse KV (0.25)
+    for (int e = 0; e < 4; ++e) {
+      plan::ResidencyBlock eb;
+      eb.layer = 1;
+      eb.kind = plan::ResidencyBlock::Kind::kExpert;
+      eb.expert = e;
+      eb.bytes = 1ull << 20;
+      eb.hit_rate = 1.0;
+      eb.top_k = 2;
+      eb.n_experts = 4;
+      eb.has_measured_hit = false;
+      in.blocks.push_back(eb);
+    }
+    in.blocks.push_back({1, plan::ResidencyBlock::Kind::kKvChunk, -1, 1ull << 20, 0.25, 512});
+
+    const auto out = plan::choose_residency(empty_table(), speed_with_rate(1e9), in);
+    check(out.ok && out.layers.size() == 2, "Round 2 Blocking 4: mixed dense+MoE+KV succeeds");
+    check(out.layers[0].dense_on_device && out.layers[0].kv_device_positions == 512 &&
+              out.layers[0].resident_experts == 0,
+          "Round 2 Blocking 4: layer 0 dense + full KV placed; resident_experts == 0");
+    check(out.layers[1].resident_experts == 2 && out.layers[1].kv_device_positions == 0,
+          "Round 2 Blocking 4: MoE layer 1 keeps 2 resident experts (not collapsed by dense layer 0) and beats sparse KV");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -172,5 +270,6 @@ int main() {
   measured_dist_drives_ordering();
   resplit_v1_noop();
   two_rule_interpolation_and_stop_on_unfit();
+  round2_blocking4_disk_unmeasured_and_mixed_dense_moe_kv();
   return flyx::test::finish("residency_test");
 }

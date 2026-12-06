@@ -39,6 +39,7 @@
 #include "core/exec/request.h"
 #include "core/modelfile/readers.h"
 #include "core/os/os.h"
+#include "core/exec/plans.h"
 #include "core/plan/plans.h"
 #include "nlohmann/json.hpp"
 #include "ops/dtype/ref.h"

@@ -43,6 +43,7 @@
 #include "core/grammar/grammar.h"
 #include "core/os/env.h"
 #include "core/os/os.h"
+#include "core/exec/plans.h"
 #include "core/plan/plans.h"
 #include "core/render/chat.h"
 #include "core/session/store.h"

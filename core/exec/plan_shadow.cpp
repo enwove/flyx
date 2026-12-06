@@ -1,4 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+#include "core/exec/budget.h"
 #include "core/exec/plan_shadow.h"
 
 #include <algorithm>
@@ -739,91 +740,49 @@ std::optional<plan::MemoryTable::AvailableMemory> make_shadow_available_memory(c
   return std::optional<plan::MemoryTable::AvailableMemory>(out);
 }
 
-plan::MemoryTable::Backend make_shadow_memory_table_backend(const ShadowSnapshot& snap, const flyx_backend_api* api,
-                                                             flyx_bmodel* bm) {
-  plan::MemoryTable::Backend b;
-  auto seq_layout_equal = [](const flyx_seq_layout& a, const flyx_seq_layout& b) {
-    return a.max_ctx == b.max_ctx && a.device_positions == b.device_positions && a.method == b.method &&
-           a.method_arg == b.method_arg && a.copy_host == b.copy_host && a.strata_from == b.strata_from;
-  };
-  b.supported_candidates = [snap, seq_layout_equal](
-                               const flyx_seq_layout& req_layout)
-      -> std::optional<std::vector<plan::QuoteRequest>> {
-    if (!snap.valid || snap.gpu_layers < 0 || snap.gpu_experts_per_layer < 0 || snap.rows_per_pass <= 0 ||
-        !snap.seq_size.has_value() || !snap.seq_layout.has_value())
-      return std::nullopt;
-    if (!seq_layout_equal(req_layout, *snap.seq_layout)) return std::nullopt;
-    return std::vector<plan::QuoteRequest>{
-        make_shadow_quote_request(snap, snap.seq_layout->strata_from)};
-  };
-  b.main_model_memory = [snap](const plan::QuoteRequest& req)
-      -> std::optional<plan::MemoryTable::MainModelMemory> {
-    if (!request_matches_shadow_snapshot(snap, req)) return std::nullopt;
-    if (!snap.model) return std::nullopt;
-    if (!snap.load_estimate.has_value()) return std::nullopt;
-    {
+plan::MemoryTable::ObservedSizing make_shadow_observed_sizing(const ShadowSnapshot& snap) {
+  plan::MemoryTable::ObservedSizing obs;
+  obs.has_supported_candidates = true;
+  if (!snap.valid || snap.gpu_layers < 0 || snap.gpu_experts_per_layer < 0 || snap.rows_per_pass <= 0 ||
+      !snap.seq_size.has_value() || !snap.seq_layout.has_value()) {
+    obs.supported_candidates = std::nullopt;
+    return obs;
+  }
+  const plan::QuoteRequest req = make_shadow_quote_request(snap, snap.seq_layout->strata_from);
+  obs.supported_candidates = std::vector<plan::QuoteRequest>{req};
+
+  plan::MemoryTable::ObservedCandidateSizing c;
+  c.request = req;
+  if (snap.model && snap.load_estimate.has_value()) {
+    bool pure_target = (snap.model->drafters() == 0 && snap.model->vision() == nullptr);
+    if (pure_target) {
       const flyx_model_desc& d = snap.model->desc();
       for (int i = 0; i < d.n_blocks; ++i) {
-        if (d.blocks[i].kind == FLYX_BLOCK_MTP) return std::nullopt;
-        if (d.blocks[i].kind == FLYX_BLOCK_PLE) return std::nullopt;
-        if (d.blocks[i].kind == FLYX_BLOCK_VISION_STEM || d.blocks[i].kind == FLYX_BLOCK_VIT_ATTN ||
-            d.blocks[i].kind == FLYX_BLOCK_VIT_MLP || d.blocks[i].kind == FLYX_BLOCK_VISION_MERGE)
-          return std::nullopt;
+        if (d.blocks[i].kind == FLYX_BLOCK_MTP || d.blocks[i].kind == FLYX_BLOCK_PLE ||
+            d.blocks[i].kind == FLYX_BLOCK_VISION_STEM || d.blocks[i].kind == FLYX_BLOCK_VIT_ATTN ||
+            d.blocks[i].kind == FLYX_BLOCK_VIT_MLP || d.blocks[i].kind == FLYX_BLOCK_VISION_MERGE) {
+          pure_target = false;
+          break;
+        }
       }
-      if (snap.model->drafters() > 0) return std::nullopt;
-      if (snap.model->vision() != nullptr) return std::nullopt;
     }
-    auto split = PlanShadowTableAccess::split_load_estimate(*snap.load_estimate);
-    if (!split) return std::nullopt;
-    split->cold_expert_ram_bytes = 0;
-    split->main_model_non_expert_prefill_pcie_traffic = std::nullopt;
-    split->main_model_non_expert_decode_pcie_traffic = std::nullopt;
-    return split;
-  };
-  b.seq_size = [snap](const plan::QuoteRequest& req) -> std::optional<flyx_seq_size> {
-    if (!request_matches_shadow_snapshot(snap, req)) return std::nullopt;
-    if (!snap.seq_size.has_value()) return std::nullopt;
-    return *snap.seq_size;
-  };
-  b.qsa_pcie_traffic_counted_by = [snap](const plan::QuoteRequest& req)
-      -> std::optional<plan::MemoryTable::Backend::QsaPcieTrafficCountedBy> {
-    if (!request_matches_shadow_snapshot(snap, req)) return std::nullopt;
-    // The shadow holds no QSA measurement: both phases are honestly estimate.
-    return plan::MemoryTable::Backend::QsaPcieTrafficCountedBy{};
-  };
-  b.workspace_quote = [snap](const plan::QuoteRequest& req) -> std::optional<uint64_t> {
-    if (!request_matches_shadow_snapshot(snap, req)) return std::nullopt;
-    if (!snap.workspace_bytes.has_value() || snap.rows_per_pass <= 0) return std::nullopt;
-    return *snap.workspace_bytes;
-  };
-  b.move_bytes = [](const plan::QuoteRequest&) -> std::optional<std::pair<std::optional<uint64_t>,
-                                                                          std::optional<uint64_t>>> {
-    return std::nullopt;
-  };
-  // MTP, external drafters, PLE lookup tables, and vision parts have no
-  // separate quotes in the shadow backend (see shadow_memory_entries), so
-  // quote_one refuses where they are present (never folded into main).
-  b.mtp_quote = nullptr;
-  b.drafter_quote = nullptr;
-  b.ple_quote = nullptr;
-  b.vision_quote = nullptr;
-  b.plan_facts = [snap]() -> std::optional<flyx_plan_facts> {
-    if (!snap.plan_facts.has_value()) return std::nullopt;
-    return *snap.plan_facts;
-  };
-  b.expert_cold_routes = [api, bm](int rows) -> std::optional<std::vector<double>> {
-    if (!api || !api->expert_cold_routes || !bm) return std::nullopt;
-    std::vector<double> out(257, 0.0);
-    const int32_t n = api->expert_cold_routes(bm, rows, out.data(), int(out.size()));
-    if (n <= 0 || n > int(out.size())) return std::nullopt;
-    out.resize(size_t(n));
-    for (double v : out) {
-      if (!std::isfinite(v) || v < 0) return std::nullopt;
+    if (pure_target) {
+      if (auto split = PlanShadowTableAccess::split_load_estimate(*snap.load_estimate)) {
+        split->cold_expert_ram_bytes = 0;
+        split->main_model_non_expert_prefill_pcie_traffic = std::nullopt;
+        split->main_model_non_expert_decode_pcie_traffic = std::nullopt;
+        c.main_model_memory = std::move(*split);
+      }
     }
-    if (out.empty()) return std::nullopt;
-    return out;
-  };
-  return b;
+  }
+  c.seq_size = *snap.seq_size;
+  c.has_qsa_pcie_traffic_counted_by = true;
+  c.qsa_pcie_traffic_counted_by = plan::MemoryTable::QsaPcieTrafficCountedBy{};
+  if (snap.workspace_bytes.has_value() && snap.rows_per_pass > 0) {
+    c.workspace_quote = *snap.workspace_bytes;
+  }
+  obs.candidates.push_back(std::move(c));
+  return obs;
 }
 
 // Shadow matrix entries honestly derived from ONE owned snapshot: explicit
@@ -1318,7 +1277,7 @@ PlanRecord PlanShadow::end(const flyx_backend_api* api, flyx_bmodel* bm, const B
     if (snap_ok) {
       // Single L2 boundary: the concrete MemoryTable plus the snapshot's own
       // matrix and real shape (no side adapter).
-      plan::MemoryTable shadow_table(make_shadow_memory_table_backend(live_snap, api, bm),
+      plan::MemoryTable shadow_table(make_shadow_observed_sizing(live_snap),
                                      shadow_memory_entries(live_snap),
                                      shadow_memory_size_calculator(live_snap), {},
                                      /*shadow_only=*/true);

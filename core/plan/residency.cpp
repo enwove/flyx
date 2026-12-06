@@ -10,42 +10,65 @@ namespace flyx::plan {
 
 namespace {
 
-// Transfer ms/byte for a host/disk -> device read of `bytes` bytes using SpeedTable's measured series
-// and monotonic two-rule bounds (accepting both exact measurements and valid two-rule interpolations;
-// only TimeCountedBy::unknown refuses as unmeasured).
+// Strict measured transfer ms/byte lookup (offload-plan.md Sections 0, 4, 9):
+// Accepts ONLY real measured SpeedTable points (TimeCountedBy::measurement with sample_count > 0)
+// and valid monotonic two-rule bounds derived strictly from measured points.
+// NEVER accepts TimeCountedBy::physics_estimate, TimeCountedBy::unknown, or 0-sample points.
+std::optional<double> measured_series_ms_per_byte(const std::vector<LogicalMeasurementSeries>& series_index,
+                                                  interfaces::WorkStage::Device dev,
+                                                  std::optional<HostMemoryClass> hmc, double bytes) {
+  for (const auto& ls : series_index) {
+    if (ls.broken || ls.varies != MeasurementSeries::Varies::bytes || ls.device != dev) continue;
+    if (hmc.has_value() && ls.host_memory_class != *hmc) continue;
+    if (ls.points.empty()) continue;
+    bool all_sampled = true;
+    for (const auto& pt : ls.points) {
+      if (pt.sample_count <= 0 || !(pt.ms > 0) || !(pt.work > 0)) {
+        all_sampled = false;
+        break;
+      }
+    }
+    if (!all_sampled) continue;
+    // Exact measured point hit:
+    for (const auto& pt : ls.points) {
+      if (pt.work == bytes) return pt.ms / bytes;
+    }
+    // Valid monotonic two-rule bound strictly over measured points:
+    const TwoRuleSeriesBound b = evaluate_two_rule_series_bound(ls, bytes);
+    if (b.ok && b.bound_ms > 0 && b.sample_count > 0) return b.bound_ms / bytes;
+  }
+  return std::nullopt;
+}
+
 std::optional<double> transfer_ms_per_byte(const SpeedTable& speed,
                                            const std::vector<LogicalMeasurementSeries>& series_index,
-                                           MemoryLocation loc, double bytes) {
+                                           MemoryLocation loc, double bytes, std::string* missing_scope) {
   if (!(bytes > 0) || !std::isfinite(bytes)) return std::nullopt;
   if (loc == MemoryLocation::disk) {
-    for (const auto& ls : series_index) {
-      if (ls.broken || ls.varies != MeasurementSeries::Varies::bytes ||
-          ls.device != interfaces::WorkStage::Device::disk) {
-        continue;
-      }
-      const TwoRuleSeriesBound b = evaluate_two_rule_series_bound(ls, bytes);
-      if (b.ok && b.bound_ms > 0) return b.bound_ms / bytes;
+    if (auto r = measured_series_ms_per_byte(series_index, interfaces::WorkStage::Device::disk, std::nullopt, bytes)) {
+      return r;
     }
-    if (speed.disk_read_bytes_per_ms.counted_by != TimeCountedBy::unknown &&
+    if (speed.disk_read_bytes_per_ms.counted_by == TimeCountedBy::measurement &&
+        speed.disk_read_bytes_per_ms.sample_count > 0 &&
+        std::isfinite(speed.disk_read_bytes_per_ms.value) &&
         speed.disk_read_bytes_per_ms.value > 0) {
       return 1.0 / speed.disk_read_bytes_per_ms.value;
+    }
+    if (missing_scope) {
+      *missing_scope = "disk_read bytes=" + std::to_string(uint64_t(bytes));
     }
     return std::nullopt;
   }
   const bool pinned = (loc != MemoryLocation::pageable_ram);
   const HostMemoryClass hmc = pinned ? HostMemoryClass::pinned : HostMemoryClass::pageable;
-  for (const auto& ls : series_index) {
-    if (ls.broken || ls.varies != MeasurementSeries::Varies::bytes ||
-        ls.device != interfaces::WorkStage::Device::pcie_h2d || ls.host_memory_class != hmc) {
-      continue;
-    }
-    const TwoRuleSeriesBound b = evaluate_two_rule_series_bound(ls, bytes);
-    if (b.ok && b.bound_ms > 0) return b.bound_ms / bytes;
+  if (auto r = measured_series_ms_per_byte(series_index, interfaces::WorkStage::Device::pcie_h2d, hmc, bytes)) {
+    return r;
   }
-  bool interpolated = false;
-  const SpeedTableValue v = speed.pcie.at(/*h2d=*/true, pinned, bytes, &interpolated);
-  if (v.counted_by == TimeCountedBy::unknown || !(v.value > 0)) return std::nullopt;
-  return 1.0 / v.value;
+  if (missing_scope) {
+    *missing_scope = std::string("pcie_h2d ") + (pinned ? "pinned" : "pageable") +
+                     " bytes=" + std::to_string(uint64_t(bytes));
+  }
+  return std::nullopt;
 }
 
 std::tuple<int, int, int> block_entry_key(int layer, ResidencyBlock::Kind kind, int expert) {
@@ -133,7 +156,7 @@ ResidencyResult choose_residency(const MemoryTable& table, const SpeedTable& spe
   struct Ranked {
     size_t idx = 0;
     uint64_t bytes = 0;
-    double ratio = 0;  // total time saved per byte (total_committed common to all, order equivalent)
+    double ratio = 0;  // total time saved per byte per committed token
     double total_ms = 0;
   };
   std::vector<Ranked> ranked;
@@ -149,21 +172,55 @@ ResidencyResult choose_residency(const MemoryTable& table, const SpeedTable& spe
       }
     }
     if (b.bytes == 0 || !(b.hit_rate > 0)) continue;
-    auto ms_per_byte = transfer_ms_per_byte(speed, series_index, src_loc, double(b.bytes));
-    if (!ms_per_byte) continue;  // unmeasured transfer refuses this block (never guessed)
-    // Time saved per round at width R scales with rows (linear upper bound: KV reads every row; expert touches
-    // <= R * top_k). Summed over the measured distribution, divided by committed tokens (common) and bytes.
+    std::string scope;
+    auto ms_per_byte = transfer_ms_per_byte(speed, series_index, src_loc, double(b.bytes), &scope);
+    if (!ms_per_byte) {
+      // Unmeasured transfer refuses this block honestly naming the missing scope (never guessed).
+      out.ok = false;
+      if (!scope.empty() &&
+          std::find(out.missing_scopes.begin(), out.missing_scopes.end(), scope) == out.missing_scopes.end()) {
+        out.missing_scopes.push_back(scope);
+      }
+      continue;
+    }
+    // Non-resident work time summed over the measured round-width distribution, divided by committed tokens and bytes.
+    // - kDense / kKvChunk: layer weights or KV chunk streamed once per round, scaled by the layer's deterministic
+    //   read fraction (full=1.0, window=window/ctx, sparse=budget/ctx) and round width.
+    // - kExpert: when has_measured_hit, use measured hit rate (from >= 2 router samples); otherwise Section 6's
+    //   physical upper bound (min(1.0, r * top_k) = 1.0 when r * top_k >= 1; never uniform 1/E).
     double total_ms = 0;
     for (const auto& d : dist) {
       if (d.rows <= 0 || d.accepted_tokens <= 0 || d.count == 0) continue;
-      total_ms += double(d.count) * (*ms_per_byte) * double(b.bytes) * double(d.rows) * b.hit_rate;
+      double round_factor = 1.0;
+      if (b.kind == ResidencyBlock::Kind::kExpert) {
+        const double touch_prob = b.has_measured_hit
+                                      ? std::clamp(b.hit_rate * double(d.rows), 0.0, 1.0)
+                                      : std::clamp(b.hit_rate * double(d.rows) * double(std::max(1, b.top_k)), 0.0, 1.0);
+        round_factor = touch_prob;
+      } else {
+        round_factor = double(d.rows) * b.hit_rate;
+      }
+      total_ms += double(d.count) * (*ms_per_byte) * double(b.bytes) * round_factor;
     }
     if (!(total_ms > 0)) continue;
-    ranked.push_back(Ranked{i, b.bytes, total_ms / double(b.bytes), total_ms});
+    const double ratio = (total_ms / double(total_committed)) / double(b.bytes);
+    ranked.push_back(Ranked{i, b.bytes, ratio, total_ms});
+  }
+  if (!out.ok) {
+    out.note += "; unmeasured_scope: ";
+    for (size_t i = 0; i < out.missing_scopes.size(); ++i) {
+      if (i > 0) out.note += ", ";
+      out.note += out.missing_scopes[i];
+    }
+    return out;
   }
   std::sort(ranked.begin(), ranked.end(), [&](const Ranked& a, const Ranked& b) {
     if (a.ratio != b.ratio) return a.ratio > b.ratio;
-    return blocks[a.idx].layer < blocks[b.idx].layer;
+    const auto& ba = blocks[a.idx];
+    const auto& bb = blocks[b.idx];
+    if (ba.layer != bb.layer) return ba.layer < bb.layer;
+    if (ba.kind != bb.kind) return int(ba.kind) < int(bb.kind);
+    return ba.expert < bb.expert;
   });
   std::vector<char> taken(blocks.size(), 0);
   for (const auto& r : ranked) {

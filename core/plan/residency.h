@@ -12,13 +12,8 @@
 
 namespace flyx::plan {
 
-// Per-layer residency (offload-plan.md Sections 7 & 14, exact fields & names).
-struct LayerResidency {
-  bool dense_on_device = false;  // whole-layer weights (gpu_layers), fixed at load
-  int resident_experts = 0;      // routed experts on the device (MoE layers)
-  int kv_device_positions = 0;   // this layer's K/V positions [0, n) on the device
-  bool operator==(const LayerResidency&) const = default;
-};
+// LayerResidency is defined in core/plan/memory_table.h (exact fields: dense_on_device, resident_experts,
+// kv_device_positions).
 
 // One fill candidate: a dense weight block, one routed expert, or one per-layer KV position chunk.
 // Plain data: bytes from the MemoryTable, timing from the SpeedTable + measured hit rates (no backend, no clock).
@@ -28,9 +23,12 @@ struct ResidencyBlock {
   Kind kind = Kind::kDense;
   int expert = -1;              // kExpert: expert index; else -1
   uint64_t bytes = 0;           // resident bytes this block takes
-  double hit_rate = 1.0;        // per-round probability this block is read when non-resident (experts: routing;
-                                // KV/d dense: 1.0, read every round)
+  double hit_rate = 1.0;        // per-round read fraction (KV: full=1.0, window=window/ctx, sparse=budget/ctx;
+                                // dense: 1.0; experts: measured hit rate when has_measured_hit, else Section 6 bound)
   uint64_t kv_positions = 0;    // kKvChunk: how many K/V positions this chunk covers
+  int top_k = 1;                // kExpert: MoE top_k for Section 6 physical upper bound
+  int n_experts = 0;            // kExpert: total experts in this layer
+  bool has_measured_hit = false;  // kExpert: true only when hit_rate comes from >= 2 measured router samples
   bool operator==(const ResidencyBlock&) const = default;
 };
 
@@ -48,22 +46,24 @@ struct ResidencyInput {
   int n_layers = 0;                        // layer count (LayerResidency per layer out)
   uint64_t vram_budget_bytes = 0;          // total VRAM for residency
   uint64_t workspace_bytes = 0;            // decode workspace to reserve first (draft-cap width fit only)
-  uint64_t committed_state_bytes = 0;      // total committed context state to reserve first
+  uint64_t committed_state_bytes = 0;      // fixed non-KV committed state to reserve first
   std::vector<ResidencyRoundDist> dist;    // measured distribution; empty = first load (declared plain decode)
   int draft_cap_rows = 1;                  // draft-length cap: checks workspace fit only, never average width
   bool operator==(const ResidencyInput&) const = default;
 };
 
 struct ResidencyResult {
+  bool ok = true;                      // false when any block's non-resident work has no measured SpeedTable scope
   std::vector<LayerResidency> layers;  // one per layer [0, n_layers)
+  std::vector<std::string> missing_scopes;  // named missing SpeedTable scopes when ok == false
   std::string seam;                    // implementation name for trace/logs
-  std::string note;                    // first-load declared scenario vs measured distribution
+  std::string note;                    // first-load declared scenario vs measured distribution (or refusal detail)
 };
 
 // Greedy fill by measured time saved per resident byte per committed token (offload-plan.md Section 9).
-// Reserves workspace + committed state first; on first load uses the declared "plain decode: 1 row, 1 token
-// per round" scenario and notes it. Zero tuned constants. Pure: reads MemoryTable entries (bytes) and the
-// SpeedTable PCIe series (transfer time); never calls the backend, never reads a clock.
+// Reserves workspace + fixed state first; competes weight blocks and per-layer KV chunks together using
+// measured SpeedTable series only (never physics_estimate, never 0-sample rates; unmeasured refuses naming
+// the missing scope). Pure: zero backend calls, zero clocks.
 ResidencyResult choose_residency(const MemoryTable& table, const SpeedTable& speed, const ResidencyInput& in);
 
 // v1 no-op re-split: leaves per-layer boundaries unchanged. The documented second implementation is

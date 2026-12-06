@@ -13,13 +13,14 @@
 #include "models/layer_work.h"
 #include "tests/common/check.h"
 #include "tests/common/l3_quote_test_helpers.h"
+#include "tests/common/memory_table_test_adapter.h"
 
 using namespace flyx;
 using flyx::test::check;
 
 namespace flyx::plan {
 struct MemoryTableTestAccess {
-  static MemoryTable make_shadow(MemoryTable::Backend be) { return MemoryTable::make_shadow(std::move(be)); }
+  static MemoryTable make_shadow(MemoryTable::ObservedSizing obs) { return MemoryTable::make_shadow(std::move(obs)); }
   static void set_shadow_only(MemoryTable& t, bool v) { t.set_shadow_only(v); }
   static bool shadow_only(const MemoryTable& t) { return t.shadow_only(); }
   static uint64_t quote_version(const MemoryTable& t) { return t.quote_version(); }
@@ -37,8 +38,9 @@ struct MemoryTableTestAccess {
   static void set_demoted_drafters(MemoryTable& t, std::vector<int> ids) { t.set_demoted_drafters(std::move(ids)); }
   static std::optional<MemoryNeeded::CandidateQuote> read_issued_quote(
       const MemoryTable& t, uint64_t v, const std::string& id,
-      const std::optional<MemoryTable::AvailableMemory>& snap, std::string* r = nullptr) {
-    return t.read_issued_quote(v, id, snap, r);
+      const std::optional<MemoryTable::AvailableMemory>& snap, std::string* r = nullptr,
+      const MemoryTable::ObservedCandidateSizing* reval = nullptr) {
+    return t.read_issued_quote(v, id, snap, r, reval);
   }
   template <class... Args>
   static auto split_load_estimate(Args&&... args) {
@@ -86,18 +88,22 @@ struct MemoryTableTestAccess {
 }  // namespace flyx::plan
 using RawMT = flyx::plan::MemoryTableTestAccess;
 
-struct SnapBackend : flyx::plan::MemoryTable::Backend {
+struct SnapBackend : flyx::test::FakeSizingProvider {
   std::function<std::optional<flyx::plan::MemoryTable::AvailableMemory>()> resource_snapshot;
 };
 
 struct SnapTable {
+  flyx::test::FakeSizingProvider prov;
   std::function<std::optional<flyx::plan::MemoryTable::AvailableMemory>()> snap_fn;
+  std::vector<int> demoted_ids;
   flyx::plan::MemoryTable mt;
   SnapTable(SnapBackend be, std::vector<flyx::plan::MemoryEntry> entries = {},
             flyx::plan::MemorySizeCalculator shape = {}, std::vector<int> demoted = {},
             bool shadow_only = false)
-      : snap_fn(std::move(be.resource_snapshot)),
-        mt(static_cast<flyx::plan::MemoryTable::Backend&&>(be), std::move(entries), std::move(shape),
+      : prov(static_cast<flyx::test::FakeSizingProvider&&>(be)),
+        snap_fn(std::move(be.resource_snapshot)),
+        demoted_ids(demoted),
+        mt(flyx::plan::MemoryTable::ObservedSizing{}, std::move(entries), std::move(shape),
            std::move(demoted), shadow_only) {}
   SnapTable(flyx::plan::MemoryTable t) : mt(std::move(t)) {}
   operator flyx::plan::MemoryTable&() { return mt; }
@@ -105,9 +111,24 @@ struct SnapTable {
   std::optional<flyx::plan::MemoryTable::AvailableMemory> snap() const {
     return snap_fn ? snap_fn() : std::nullopt;
   }
+  void observe_reqs(const std::vector<flyx::plan::QuoteRequest>& reqs,
+                    const std::vector<int>& extra_demoted = {},
+                    const std::optional<flyx_seq_layout>& support_layout = std::nullopt) const {
+    std::vector<int> dm = demoted_ids;
+    for (int id : extra_demoted) {
+      if (std::find(dm.begin(), dm.end(), id) == dm.end()) dm.push_back(id);
+    }
+    mt.set_observed_sizing(flyx::test::observe_for_requests(prov, reqs, mt.entries(), dm, support_layout));
+  }
+  std::optional<flyx::plan::MemoryTable::ObservedCandidateSizing> observe_issued(const std::string& qid) const {
+    const auto req = mt.issued_request_for(qid);
+    if (!req) return std::nullopt;
+    return flyx::test::observe_candidate(prov, *req, mt.entries(), demoted_ids);
+  }
   std::optional<flyx::plan::MemoryNeeded> memory_needed(const flyx::plan::QuoteRequest& req, std::string* r) const {
     auto s1 = snap();
     if (!s1) return mt.memory_needed(req, s1, r);
+    observe_reqs({req}, {}, req.layout);
     auto s2 = snap();
     return mt.memory_needed(req, s1, r, &s2);
   }
@@ -124,23 +145,34 @@ struct SnapTable {
       bool pm = true) const {
     auto s1 = snap();
     if (!s1) return mt.apply_plan(qv, qid, bar, fn, s1, err, is_settle, fence, ldf, lpf, lpgf, ov, pm);
+    const auto reval = observe_issued(qid);
     auto s2 = snap();
-    return mt.apply_plan(qv, qid, bar, fn, s1, err, is_settle, fence, ldf, lpf, lpgf, ov, pm, &s2);
+    return mt.apply_plan(qv, qid, bar, fn, s1, err, is_settle, fence, ldf, lpf, lpgf, ov, pm, &s2,
+                         reval ? &*reval : nullptr);
   }
   uint64_t current_quote_version() const { return mt.current_quote_version(); }
 };
 
 struct TestMT : RawMT {
+  using RawMT::set_demoted_drafters;
+  static void set_demoted_drafters(SnapTable& t, std::vector<int> ids) {
+    t.demoted_ids = ids;
+    RawMT::set_demoted_drafters(t.mt, std::move(ids));
+  }
   static std::optional<flyx::plan::MemoryNeeded> memory_needed_many(
       const SnapTable& t, const std::vector<flyx::plan::QuoteRequest>& reqs, std::string* r) {
     auto s1 = t.snap();
     if (!s1) return RawMT::memory_needed_many(t.mt, reqs, s1, r);
+    t.observe_reqs(reqs);
     auto s2 = t.snap();
     return RawMT::memory_needed_many(t.mt, reqs, s1, r, &s2);
   }
   static std::optional<flyx::plan::MemoryNeeded::CandidateQuote> read_issued_quote(
       const SnapTable& t, uint64_t v, const std::string& id, std::string* r = nullptr) {
-    return RawMT::read_issued_quote(t.mt, v, id, t.snap(), r);
+    const auto s1 = t.snap();
+    if (!s1) return RawMT::read_issued_quote(t.mt, v, id, s1, r);
+    const auto reval = t.observe_issued(id);
+    return RawMT::read_issued_quote(t.mt, v, id, s1, r, reval ? &*reval : nullptr);
   }
   static std::optional<flyx::plan::MemoryNeeded> memory_needed_many(
       const flyx::plan::MemoryTable& t, const std::vector<flyx::plan::QuoteRequest>& reqs, std::string* r) {
@@ -148,26 +180,72 @@ struct TestMT : RawMT {
   }
   static bool is_current(const SnapTable& t, uint64_t v) { return RawMT::is_current(t.mt, v, t.snap()); }
   static bool is_current(const SnapTable& t, const flyx::plan::MemoryNeeded::CandidateQuote& q) {
-    return RawMT::is_current(t.mt, q, t.snap());
+    const auto s1 = t.snap();
+    if (!s1) return RawMT::is_current(t.mt, q, s1);
+    const auto reval = t.observe_issued(q.quote_id);
+    const auto auth = RawMT::read_issued_quote(t.mt, q.quote_version, q.quote_id, s1, nullptr,
+                                               reval ? &*reval : nullptr);
+    return auth.has_value() && *auth == q;
   }
   static bool is_current(const SnapTable& t, const flyx::plan::MemoryNeeded& q) {
     return RawMT::is_current(t.mt, q, t.snap());
   }
   static std::optional<flyx::plan::MemoryNeeded> quote_again_if_outdated(
       const SnapTable& t, uint64_t v, const flyx::plan::QuoteRequest& req, std::string* r) {
+    t.observe_reqs({req}, {}, req.layout);
     return RawMT::quote_again_if_outdated(t.mt, v, req, t.snap(), r);
   }
   static std::optional<flyx::plan::MemoryNeeded> quote_all_again_if_outdated(
       const SnapTable& t, uint64_t v, const std::vector<flyx::plan::QuoteRequest>& reqs, std::string* r) {
+    t.observe_reqs(reqs);
     return RawMT::quote_all_again_if_outdated(t.mt, v, reqs, t.snap(), r);
   }
   static std::optional<flyx::plan::MemoryNeeded> quote_supported_candidates(
       const SnapTable& t, const flyx::plan::MemoryTable::CandidatesToQuote& opts,
       const flyx_seq_layout& layout, std::string* r) {
+    auto obs = flyx::test::observe_for_load(t.prov, opts, layout, t.mt.entries(), t.demoted_ids);
+    if (obs.supported_candidates) {
+      // Also observe matched supported requests (which may carry current_candidate_id from supported_candidates).
+      auto matched = flyx::plan::MemoryTable::make_quote_requests(opts, layout);
+      std::vector<flyx::plan::QuoteRequest> extra;
+      for (auto req : matched) {
+        for (const auto& s : *obs.supported_candidates) {
+          if (req.gpu_layers == s.gpu_layers && req.gpu_experts_per_layer == s.gpu_experts_per_layer &&
+              req.rows_per_pass == s.rows_per_pass && req.order == s.order && req.cold_path == s.cold_path &&
+              req.kv_full_precision_rows == s.kv_full_precision_rows && req.borrow_target == s.borrow_target) {
+            if (s.current_candidate_id) {
+              req.current_candidate_id = s.current_candidate_id;
+              extra.push_back(req);
+            }
+          }
+        }
+      }
+      if (!extra.empty()) {
+        std::vector<int> dm = t.demoted_ids;
+        for (int id : opts.demoted_drafters)
+          if (std::find(dm.begin(), dm.end(), id) == dm.end()) dm.push_back(id);
+        for (const auto& e : extra) {
+          obs.candidates.push_back(flyx::test::observe_candidate(t.prov, e, t.mt.entries(), dm));
+        }
+      }
+    }
+    t.mt.set_observed_sizing(std::move(obs));
     return RawMT::quote_supported_candidates(t.mt, opts, layout, t.snap(), r);
   }
   static std::optional<flyx::plan::MemoryNeeded> quote_supported_candidates(
       const SnapTable& t, const flyx_seq_layout& layout, std::string* r) {
+    flyx::plan::MemoryTable::ObservedSizing obs;
+    if (t.prov.weight_buffer_slots) obs.weight_buffer_slots = t.prov.weight_buffer_slots();
+    if (t.prov.supported_candidates) {
+      obs.has_supported_candidates = true;
+      obs.supported_candidates = t.prov.supported_candidates(layout);
+      if (obs.supported_candidates) {
+        for (const auto& req : *obs.supported_candidates) {
+          obs.candidates.push_back(flyx::test::observe_candidate(t.prov, req, t.mt.entries(), t.demoted_ids));
+        }
+      }
+    }
+    t.mt.set_observed_sizing(std::move(obs));
     return RawMT::quote_supported_candidates(t.mt, layout, t.snap(), r);
   }
 };

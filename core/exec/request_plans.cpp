@@ -26,8 +26,10 @@
 #include <vector>
 
 #include "core/exec/apply_candidate.h"
+#include "core/exec/budget.h"
 #include "core/exec/engine.h"
 #include "core/exec/generation.h"
+#include "core/exec/plans.h"
 #include "core/interfaces/atomic_file.h"
 #include "core/interfaces/options.h"
 #include "core/os/env.h"
@@ -1245,7 +1247,7 @@ bool Engine::plan_boundary(Session& s, const GenerateRequest& req, int reused, s
       // Coherent current placement from the live sequence for an explicit
       // {0,0} stay; unquoted moves stay nullopt and refuse. kv rows above
       // already match live_snap.seq_size so the id matches new_id.
-      plan::MemoryTable shadow_table(make_shadow_memory_table_backend(live_snap, api_, bm_),
+      plan::MemoryTable shadow_table(make_shadow_observed_sizing(live_snap),
                                      shadow_memory_entries(live_snap),
                                      shadow_memory_size_calculator(live_snap), {},
                                      /*shadow_only=*/true);

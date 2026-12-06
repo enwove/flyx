@@ -293,6 +293,7 @@ class Engine {
     new_planner_stage_kernels_ = std::move(stage_kernels);
   }
   const plan::SpeedTable& new_planner_speed_table() const { return new_planner_speed_; }
+  const std::vector<plan::LayerResidency>& loaded_layer_residency() const { return loaded_layer_residency_; }
   const ModelFile& model_file() const { return file_; }
   const flyx_backend_api* api() const { return api_; }
   const std::string& backend_name() const { return backend_name_; }
@@ -1146,6 +1147,9 @@ class Engine {
   std::unique_ptr<PlanShadow> plan_shadow_;
   plan::SpeedTable new_planner_speed_;
   std::vector<std::pair<std::string, std::string>> new_planner_stage_kernels_;
+  std::vector<plan::LayerResidency> loaded_layer_residency_;
+  std::vector<int32_t> loaded_kv_device_positions_;
+  std::vector<int32_t> loaded_kv_copy_host_;
   mutable std::mutex host_keep_mu_;
   plan::HostKeepProfile host_keep_profile_;
   std::string host_keep_dir_, host_keep_key_;

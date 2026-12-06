@@ -747,29 +747,34 @@ int main() {
       snap.plan_facts = flyx_plan_facts{};
       snap.workspace_bytes = 64ULL << 20;
       snap.valid = true;
-      auto be = make_shadow_memory_table_backend(snap, nullptr, nullptr);
+      auto obs = make_shadow_observed_sizing(snap);
+      plan::MemoryTable tbl(obs, shadow_memory_entries(snap), shadow_memory_size_calculator(snap), {},
+                            /*shadow_only=*/true);
       plan::QuoteRequest good = make_shadow_quote_request(snap, 0);
-      check(be.main_model_memory(good).has_value(), "matching placement issues target bill");
-      check(be.seq_size(good).has_value(), "matching placement issues session bill");
-      check(be.workspace_quote(good).has_value(), "matching placement issues workspace bill");
-      check(be.qsa_pcie_traffic_counted_by(good).has_value(), "matching placement issues QSA provenance");
+      const auto avail = make_shadow_available_memory(snap);
+      check(obs.candidates.size() == 1 && obs.candidates[0].main_model_memory.has_value() &&
+                obs.candidates[0].seq_size.has_value() && obs.candidates[0].workspace_quote.has_value() &&
+                obs.candidates[0].qsa_pcie_traffic_counted_by.has_value(),
+            "matching placement issues target, session, workspace, and QSA provenance");
+      check(tbl.memory_needed(good, avail, nullptr).has_value(), "matching placement quotes cleanly");
       plan::QuoteRequest bad_rows = good;
       bad_rows.rows_per_pass = 512;
       // 512 rows from a 256-row snapshot must be refused, never reuse old bills.
-      check(!be.main_model_memory(bad_rows).has_value(), "512 rows from 256-row snapshot refused (main)");
-      check(!be.seq_size(bad_rows).has_value(), "512 rows from 256-row snapshot refused (session)");
-      check(!be.workspace_quote(bad_rows).has_value(), "512 rows from 256-row snapshot refused (workspace)");
-      check(!be.qsa_pcie_traffic_counted_by(bad_rows).has_value(),
-            "512 rows from 256-row snapshot refused (QSA)");
+      check(!request_matches_shadow_snapshot(snap, bad_rows) && !tbl.memory_needed(bad_rows, avail, nullptr).has_value(),
+            "512 rows from a 256-row snapshot refused");
       plan::QuoteRequest bad_ctx = good;
       bad_ctx.layout.max_ctx = 512;
-      check(!be.main_model_memory(bad_ctx).has_value(), "512 context from 128-context snapshot refused");
+      check(!request_matches_shadow_snapshot(snap, bad_ctx) && !tbl.memory_needed(bad_ctx, avail, nullptr).has_value(),
+            "512 context from 128-context snapshot refused");
       plan::QuoteRequest bad_kv = good;
       bad_kv.kv_full_precision_rows = 64;
-      check(!be.main_model_memory(bad_kv).has_value(), "mismatched KV rows refused");
+      check(!request_matches_shadow_snapshot(snap, bad_kv) && !tbl.memory_needed(bad_kv, avail, nullptr).has_value(),
+            "mismatched KV rows refused");
       plan::QuoteRequest bad_borrow = good;
       bad_borrow.borrow_target = std::string("x");
-      check(!be.main_model_memory(bad_borrow).has_value(), "borrow_target refused in shadow");
+      check(!request_matches_shadow_snapshot(snap, bad_borrow) &&
+                !tbl.memory_needed(bad_borrow, avail, nullptr).has_value(),
+            "borrow_target refused in shadow");
     }
 
     // Blocking 1b: missing model or unquoted non-target refuses; real model populates real cells + shape.
@@ -816,9 +821,8 @@ int main() {
       snap_d.seq_size = flyx_seq_size{};
       snap_d.seq_layout = flyx_seq_layout{128, 0, FLYX_KV_READ_ALL, 0, 0, 0};
       snap_d.workspace_bytes = 64ULL << 20;
-      auto be_d = make_shadow_memory_table_backend(snap_d, nullptr, nullptr);
-      auto req_d = make_shadow_quote_request(snap_d, 0);
-      check(!be_d.main_model_memory(req_d).has_value(),
+      auto obs_d = make_shadow_observed_sizing(snap_d);
+      check(obs_d.candidates.empty() || !obs_d.candidates[0].main_model_memory.has_value(),
             "snapshot with active drafter refuses target-only bill (never folded)");
     }
 
@@ -891,12 +895,12 @@ int main() {
       snap_v.load_estimate->weights_bytes = 1ULL << 30;
       snap_v.seq_layout = flyx_seq_layout{128, 0, FLYX_KV_READ_ALL, 0, 0, 0};
       snap_v.workspace_bytes = 64ULL << 20;
-      auto be_v = make_shadow_memory_table_backend(snap_v, nullptr, nullptr);
+      auto obs_v = make_shadow_observed_sizing(snap_v);
       auto req_v = make_shadow_quote_request(snap_v, 0);
-      check(!be_v.main_model_memory(req_v).has_value(),
+      check(obs_v.candidates.empty() || !obs_v.candidates[0].main_model_memory.has_value(),
             "vision model refuses target-only bill (vision never folded into main)");
-      // No vision_quote in the shadow backend, so a vision_part quote refuses naming vision.
-      plan::MemoryTable t(be_v, entries, shadow_memory_size_calculator(snap_v));
+      // No vision_quote in the shadow observed sizing, so a vision_part quote refuses naming vision.
+      plan::MemoryTable t(obs_v, entries, shadow_memory_size_calculator(snap_v));
       std::string vre;
       auto vq = t.memory_needed(req_v, make_shadow_available_memory(snap_v), &vre);
       check(!vq.has_value() && (vre.find("vision") != std::string::npos ||
@@ -1272,7 +1276,7 @@ int main() {
       const auto entries = shadow_memory_entries(captured);
       check(entries.empty(),
             "Item 4 CPU-path all-cold MoE without observed_entries stays unplaced (never stamped pinned)");
-      plan::MemoryTable tbl(make_shadow_memory_table_backend(captured, &api_cpu, bm_cpu), entries,
+      plan::MemoryTable tbl(make_shadow_observed_sizing(captured), entries,
                             shadow_memory_size_calculator(captured));
       std::string refuse_why;
       auto q = tbl.memory_needed(make_shadow_quote_request(captured, 0),

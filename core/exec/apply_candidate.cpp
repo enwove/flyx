@@ -101,7 +101,7 @@ void publish_from_snapshot(const ApplyBackend::Snapshot& snap, const std::string
   out->published_quote_id = snap.quote_id;
   out->published_quote_version = snap.quote_version;
   out->published_device_free = *snap.device_free;
-  out->published_host_free = std::nullopt;
+  out->published_host_free = snap.host_total_free;
   out->published_host_pinned_free = snap.host_pinned_free;
   out->published_host_pageable_free = *snap.host_pageable_free;
   out->return_reserved = false;
@@ -172,7 +172,7 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
   avail_before.free_vram = before->device_free.value_or(0);
   avail_before.pinned_host_budget = before->host_pinned_free;
   avail_before.pageable_host_budget = before->host_pageable_free;
-  avail_before.total_host_budget = before->host_pinned_free;
+  avail_before.total_host_budget = before->host_total_free;
   avail_before.resource_version = before->resource_version;
   const bool applied_ok = backend.memory_table->apply_plan(
       req.reservation.quote_version, req.reservation.quote_id, barrier_cb,
@@ -242,9 +242,15 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
         }
         const uint64_t extra_pinned_res =
             req.reservation.pinned_ram_bytes > need->pinned ? req.reservation.pinned_ram_bytes - need->pinned : 0;
-        const uint64_t check_pinned =
+        const bool is_incremental_host = !req.reservation.pre_open && q.prior_candidate_id.has_value();
+        const uint64_t before_pinned_debit =
             need->new_pinned > UINT64_MAX - extra_pinned_res ? UINT64_MAX : need->new_pinned + extra_pinned_res;
-        if (check_pinned > 0) {
+        const uint64_t before_pageable_debit =
+            is_incremental_host ? (req.reservation.pageable_ram_bytes > need->prior_pageable
+                                       ? req.reservation.pageable_ram_bytes - need->prior_pageable
+                                       : 0)
+                                : req.reservation.pageable_ram_bytes;
+        if (before_pinned_debit > 0) {
           if (!before->host_pinned_free) {
             if (refuse_reason) {
               *refuse_reason = is_settle ? "settle pinned headroom unknown"
@@ -253,7 +259,7 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
             }
             return false;
           }
-          if (*before->host_pinned_free != UINT64_MAX && check_pinned > *before->host_pinned_free) {
+          if (*before->host_pinned_free != UINT64_MAX && before_pinned_debit > *before->host_pinned_free) {
             if (refuse_reason) {
               *refuse_reason = is_settle ? "settle pinned headroom short"
                                          : (req.reservation.pre_open ? "pre-open pinned headroom short"
@@ -262,14 +268,27 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
             return false;
           }
         }
-        if (*before->host_pageable_free != UINT64_MAX &&
-            req.reservation.pageable_ram_bytes > *before->host_pageable_free) {
+        if (*before->host_pageable_free != UINT64_MAX && before_pageable_debit > *before->host_pageable_free) {
           if (refuse_reason) {
             *refuse_reason = is_settle ? "settle pageable headroom short"
                                        : (req.reservation.pre_open ? "pre-open pageable headroom short"
                                                                    : "pageable headroom short");
           }
           return false;
+        }
+        if (before->host_total_free.has_value() && *before->host_total_free != UINT64_MAX) {
+          const uint64_t before_combined =
+              before_pinned_debit > UINT64_MAX - before_pageable_debit
+                  ? UINT64_MAX
+                  : before_pinned_debit + before_pageable_debit;
+          if (before_combined > *before->host_total_free) {
+            if (refuse_reason) {
+              *refuse_reason = is_settle ? "settle combined host headroom short"
+                                         : (req.reservation.pre_open ? "pre-open combined host headroom short"
+                                                                     : "combined host headroom short");
+            }
+            return false;
+          }
         }
 
         if (!is_settle && req.another_request_open && !req.move_requested && req.reservation.return_bytes == 0) {
@@ -337,7 +356,8 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
             return false;
           }
           if (!confirm->device_free.has_value() || !confirm->host_pinned_free.has_value() ||
-              !confirm->host_pageable_free.has_value()) {
+              !confirm->host_pageable_free.has_value() ||
+              (before->host_total_free.has_value() && !confirm->host_total_free.has_value())) {
             if (refuse_reason) {
               *refuse_reason = is_settle ? "confirmed pre-settle budgets became unknown: nothing settled"
                                          : "confirmed pre-move budgets became unknown: nothing moved";
@@ -413,8 +433,18 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
             }
             return false;
           }
-          const uint64_t need_pinned = std::max(req.reservation.pinned_ram_bytes, confirm_need->pinned);
-          const uint64_t need_pageable = std::max(req.reservation.pageable_ram_bytes, confirm_need->pageable);
+          const uint64_t total_need_pinned = std::max(req.reservation.pinned_ram_bytes, confirm_need->pinned);
+          const uint64_t total_need_pageable = std::max(req.reservation.pageable_ram_bytes, confirm_need->pageable);
+          const uint64_t need_pinned =
+              is_incremental_host ? (total_need_pinned > confirm_need->prior_pinned
+                                         ? total_need_pinned - confirm_need->prior_pinned
+                                         : 0)
+                                  : total_need_pinned;
+          const uint64_t need_pageable =
+              is_incremental_host ? (total_need_pageable > confirm_need->prior_pageable
+                                         ? total_need_pageable - confirm_need->prior_pageable
+                                         : 0)
+                                  : total_need_pageable;
           if (*confirm->host_pinned_free != UINT64_MAX && need_pinned > *confirm->host_pinned_free) {
             if (refuse_reason) {
               *refuse_reason = is_settle ? "settle pinned headroom short"
@@ -428,6 +458,15 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
               *refuse_reason = is_settle ? "settle pageable headroom short"
                                          : (req.reservation.pre_open ? "pre-open pageable headroom short"
                                                                      : "pageable headroom short");
+            }
+            return false;
+          }
+          if (confirm->host_total_free.has_value() && *confirm->host_total_free != UINT64_MAX &&
+              sat_add(need_pinned, need_pageable) > *confirm->host_total_free) {
+            if (refuse_reason) {
+              *refuse_reason = is_settle ? "settle combined host headroom short"
+                                         : (req.reservation.pre_open ? "pre-open combined host headroom short"
+                                                                     : "combined host headroom short");
             }
             return false;
           }
