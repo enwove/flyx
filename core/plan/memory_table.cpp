@@ -287,6 +287,44 @@ bool MemoryNeeded::CandidateQuote::fits_vram(uint64_t free_vram,
   return true;
 }
 
+bool MemoryNeeded::CandidateQuote::fits_settle_vram(uint64_t free_vram,
+                                                    std::optional<uint64_t> return_fence_override,
+                                                    std::string* refuse_reason) const {
+  auto sat_add = [](uint64_t a, uint64_t b) {
+    return a > UINT64_MAX - b ? UINT64_MAX : a + b;
+  };
+  if (pre_open) {
+    if (refuse_reason) *refuse_reason = "pre-open reservation cannot call settle_return";
+    return false;
+  }
+  const auto need = memory_to_reserve(refuse_reason);
+  if (!need) return false;
+  if (return_fence_override.has_value() && return_bytes.has_value() &&
+      *return_fence_override < need->return_fence) {
+    if (refuse_reason) *refuse_reason = "insufficient return reservation: below quote return_bytes";
+    return false;
+  }
+  const uint64_t fence = return_fence_override.has_value()
+                             ? std::max(*return_fence_override, need->return_fence)
+                             : need->return_fence;
+  if (fence == 0) {
+    if (refuse_reason) *refuse_reason = "no return space fenced: nothing to settle";
+    return false;
+  }
+  if (!upload_bytes.has_value()) {
+    if (refuse_reason) *refuse_reason = "unknown upload_bytes: settle_return requires explicit quoted upload_bytes";
+    return false;
+  }
+  const uint64_t settle_peak = sat_add(sat_add(*upload_bytes, need->new_workspace_bytes), need->session_growth_bytes);
+  if (settle_peak > free_vram) {
+    if (refuse_reason) {
+      *refuse_reason = "settle device headroom short: upload, workspace, and session growth exceed backend";
+    }
+    return false;
+  }
+  return true;
+}
+
 namespace {
 
 void sync_ledger_epoch(uint64_t current_epoch, uint64_t* ledger_epoch,
@@ -905,14 +943,9 @@ bool MemoryTable::apply_plan(
         return refuse("pre-open device headroom short: admission plus return exceeds backend");
       }
     } else if (is_settle) {
-      if (fence == 0) return refuse("no return space fenced: nothing to settle");
-      if (!resolved->upload_bytes.has_value()) {
-        return refuse("unknown upload_bytes: settle_return requires explicit quoted upload_bytes");
-      }
-      const uint64_t settle_peak =
-          sat_add_u64(sat_add_u64(*resolved->upload_bytes, need->new_workspace_bytes), need->session_growth_bytes);
-      if (settle_peak > vram_free) {
-        return refuse("settle device headroom short: upload, workspace, and session growth exceed backend");
+      std::string settle_err;
+      if (!resolved->fits_settle_vram(vram_free, return_fence_override, &settle_err)) {
+        return refuse(settle_err);
       }
     } else {
       if (!resolved->upload_bytes.has_value()) {

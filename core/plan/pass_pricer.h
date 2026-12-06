@@ -89,6 +89,7 @@ struct PassPricerScratch {
   std::vector<std::vector<interfaces::LayerWork>> per_pass_work;
   std::vector<interfaces::WorkStage> stage_pool;
   std::vector<ChunkView> chunks;
+  std::vector<PassScopeSpan> block_match_scopes;
   interfaces::ExpertRowCounts routing;
   interfaces::LayerWorkInput work_input;
   ScheduleScratch schedule;
@@ -141,6 +142,7 @@ struct PassPricerScratch {
       }
     }
     chunks.reserve(mp);
+    block_match_scopes.reserve(std::max<size_t>(1, max_work_passes));
     routing.rows_per_expert.resize(std::max(routing.rows_per_expert.size(), nl));
     for (auto& rv : routing.rows_per_expert) rv.reserve(max_experts);
     work_input.placement.gpu_experts.reserve(max_experts);
@@ -166,6 +168,7 @@ struct PassPricerScratch {
     bytes += stage_pool.capacity() * sizeof(interfaces::WorkStage);
     for (const auto& ws : stage_pool) bytes += stage_bytes(ws);
     bytes += chunks.capacity() * sizeof(ChunkView);
+    bytes += block_match_scopes.capacity() * sizeof(PassScopeSpan);
     bytes += routing.rows_per_expert.capacity() * sizeof(std::vector<double>);
     for (const auto& rv : routing.rows_per_expert) bytes += rv.capacity() * sizeof(double);
     bytes += work_input.placement.gpu_experts.capacity() * sizeof(int);
@@ -249,6 +252,16 @@ class PassPricer {
   const BakedState& baked() const { return *baked_; }
   const std::optional<int>& buffer_count() const { return buffer_count_; }
   bool has_measured_blocks() const { return !filtered_speed_.measured_block_ms.empty(); }
+  bool has_measured_blocks_for(const std::string& pkey) const {
+    for (const auto& s : filtered_speed_.measured_block_ms) {
+      if (s.placement_id == pkey && s.cpu_threads == baked_->cpu_threads && !s.kernel.empty() &&
+          std::isfinite(s.max_ms) && s.max_ms >= 0 && std::isfinite(s.min_ms) && s.min_ms >= 0 &&
+          s.min_ms <= s.max_ms + 1e-12) {
+        return true;
+      }
+    }
+    return false;
+  }
 
  private:
   void init_from(const BakedState& baked, const SpeedTable& speed, BatchKind kind);

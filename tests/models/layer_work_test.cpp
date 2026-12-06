@@ -1068,14 +1068,62 @@ int main() {
               near(qsa_mixed_host->bytes, 128.0),
           "fused QSA ignores batch-wide write_kv_to_host override: mixed 1 GPU + 2 host bills 128 B host (not 192 B)");
 
-    // Per-request host mirror enabled on Request A -> all 3 rows (192 B) write to host!
+    // Two-state hosted KV copy (GQA & QSA):
+    // Request A writes 1 row to GPU primary K/V (64 B GPU) AND mirrors a lower-bit
+    // hosted copy (16 B/pos -> 16 B host); Request B writes 2 rows to host primary K/V
+    // (128 B host, no copy). BOTH primary GPU write (64 B) AND combined host D2H
+    // write (16 + 128 = 144 B) MUST be billed!
     interfaces::LayerWorkInput wb_mirror = wb_batch_flag;
     wb_mirror.shape.fused_requests[0].mirror_kv_to_host = true;
+    wb_mirror.shape.fused_requests[0].host_copy_bytes_per_pos = 16.0;
     const auto w_gqa_mirror = models::build_layer_work(wb_mirror, d);
     const auto w_qsa_mirror = models::build_layer_work(wb_mirror, qsa_d);
-    check(w_gqa_mirror.valid && near(w_gqa_mirror.kv_writeback_host_bytes, 192.0) &&
-              w_qsa_mirror.valid && near(w_qsa_mirror.kv_writeback_host_bytes, 192.0),
-          "explicit per-request mirror_kv_to_host bills that request's rows to host (192 B)");
+    const interfaces::WorkStage* gqa_m_gpu = find_stage(w_gqa_mirror, "kv_writeback");
+    const interfaces::WorkStage* gqa_m_host = find_stage(w_gqa_mirror, "kv_writeback_host");
+    const interfaces::WorkStage* qsa_m_gpu = find_stage(w_qsa_mirror, "kv_writeback");
+    const interfaces::WorkStage* qsa_m_host = find_stage(w_qsa_mirror, "kv_writeback_host");
+    check(w_gqa_mirror.valid && gqa_m_gpu != nullptr && gqa_m_gpu->device == interfaces::WorkStage::Device::gpu &&
+              near(gqa_m_gpu->bytes, 64.0) && gqa_m_host != nullptr &&
+              gqa_m_host->device == interfaces::WorkStage::Device::pcie_d2h && near(gqa_m_host->bytes, 144.0) &&
+              near(w_gqa_mirror.kv_writeback_host_bytes, 144.0) && near(w_gqa_mirror.kv_writeback_bytes, 208.0),
+          "fused GQA two-state hosted copy bills BOTH 64 B primary GPU AND 144 B host D2H (16 B copy + 128 B primary)");
+    check(w_qsa_mirror.valid && qsa_m_gpu != nullptr && qsa_m_gpu->device == interfaces::WorkStage::Device::gpu &&
+              near(qsa_m_gpu->bytes, 64.0) && qsa_m_host != nullptr &&
+              qsa_m_host->device == interfaces::WorkStage::Device::pcie_d2h && near(qsa_m_host->bytes, 144.0) &&
+              near(w_qsa_mirror.kv_writeback_host_bytes, 144.0) && near(w_qsa_mirror.kv_writeback_bytes, 208.0),
+          "fused QSA two-state hosted copy bills BOTH 64 B primary GPU AND 144 B host D2H (16 B copy + 128 B primary)");
+
+    // Missing/zero host_copy_bytes_per_pos with mirror_kv_to_host=true MUST refuse explicitly!
+    interfaces::LayerWorkInput wb_missing_width = wb_batch_flag;
+    wb_missing_width.shape.fused_requests[0].mirror_kv_to_host = true;
+    wb_missing_width.shape.fused_requests[0].host_copy_bytes_per_pos = 0.0;
+    const auto w_refused_gqa = models::build_layer_work(wb_missing_width, d);
+    const auto w_refused_qsa = models::build_layer_work(wb_missing_width, qsa_d);
+    check(!w_refused_gqa.valid && w_refused_gqa.error.find("host_kv_copy_bytes_per_pos") != std::string::npos &&
+              !w_refused_qsa.valid && w_refused_qsa.error.find("host_kv_copy_bytes_per_pos") != std::string::npos,
+          "fused mirror_kv_to_host=true with missing/zero host_copy_bytes_per_pos refuses explicitly (" +
+              w_refused_gqa.error + ")");
+
+    // Consistent single-request two-state KV write-back (primary split by gpu_kv_positions + hosted copy):
+    {
+      interfaces::LayerWorkInput s_in = llama_input(4, 8);  // positions [8, 12), gpu_kv_positions=10 -> 2 GPU + 2 host
+      s_in.placement.gpu_kv_positions = 10;
+      s_in.placement.kv_bytes_per_pos = 64.0;
+      s_in.placement.has_host_kv_copy = true;
+      s_in.placement.host_kv_copy_bytes_per_pos = 16.0;
+      const auto sw_ok = models::build_layer_work(s_in, d);
+      const interfaces::WorkStage* s_gpu = find_stage(sw_ok, "kv_writeback");
+      const interfaces::WorkStage* s_host = find_stage(sw_ok, "kv_writeback_host");
+      check(sw_ok.valid && s_gpu != nullptr && s_gpu->device == interfaces::WorkStage::Device::gpu &&
+                near(s_gpu->bytes, 128.0) && s_host != nullptr &&
+                s_host->device == interfaces::WorkStage::Device::pcie_d2h && near(s_host->bytes, 192.0) &&
+                near(sw_ok.kv_writeback_host_bytes, 192.0) && near(sw_ok.kv_writeback_bytes, 320.0),
+            "single-request two-state hosted copy bills 128 B primary GPU + 192 B host D2H (128 B primary + 64 B copy)");
+      s_in.placement.host_kv_copy_bytes_per_pos = 0.0;
+      const auto sw_bad = models::build_layer_work(s_in, d);
+      check(!sw_bad.valid && sw_bad.error.find("host_kv_copy_bytes_per_pos") != std::string::npos,
+            "single-request has_host_kv_copy=true with missing/zero width refuses explicitly");
+    }
 
     // Full formal-quote fused path: MemoryTable -> CandidateSource -> PassPricer -> PlanTable::build(fused_decode)
     // with the real models::build_layer_work_into hook!
@@ -1266,18 +1314,34 @@ int main() {
                   std::to_string(int(pick_nomirror.no_plan)) + " ms=" + std::to_string(sc.picked_total_ms) + ")");
       }
 
-      // Case B: session 0 explicitly mirrors KV to host -> ~192 ms (3 host rows * 64 B)!
+      // Case B: session 0 mirrors a lower-bit hosted copy (16 B/pos) IN ADDITION TO its
+      // 64 B primary GPU write-back -> host D2H bills 16 + 128 = 144 B (144 ms) while primary
+      // GPU kv_writeback (64 B) is still emitted and priced!
       baked.session_kv_mirror_to_host = {{true}, {false}};
+      baked.session_kv_host_copy_bytes_per_pos = {{16.0}, {0.0}};
       plan::PassPricer pricer_mirror(baked, sp, plan::BatchKind::fused_decode, layer_into, 1);
       const auto pt_mirror = plan::PlanTable::build(dom, quoted, pricer_mirror, moves, plan::choose, &missing);
-      check(pt_mirror.has_value(), "formal-quote mixed fused KV: PlanTable built with mirror (" + missing + ")");
+      check(pt_mirror.has_value(), "formal-quote mixed fused KV: PlanTable built with hosted copy (" + missing + ")");
       if (pt_mirror) {
         pt_mirror->init_scratch(sc);
         const auto pick_mirror = plan::pick_offload_plan(*pt_mirror, fk, sc);
-        check(pick_mirror.plan != nullptr && std::fabs(sc.picked_total_ms - 192.0) < 1e-3,
-              "formal-quote fused path bills 192 B host D2H when session 0 has session_kv_mirror_to_host=true (plan=" +
+        check(pick_mirror.plan != nullptr && std::fabs(sc.picked_total_ms - 144.0) < 1e-3,
+              "formal-quote fused path bills 144 B host D2H (16 B copy + 128 B primary) while keeping primary GPU write (" +
                   std::string(pick_mirror.plan ? "ok" : "null") + " reason=" +
                   std::to_string(int(pick_mirror.no_plan)) + " ms=" + std::to_string(sc.picked_total_ms) + ")");
+      }
+
+      // Case C: session 0 sets mirror_kv_to_host=true WITHOUT host_copy_bytes_per_pos -> refuses!
+      baked.session_kv_host_copy_bytes_per_pos = {{0.0}, {0.0}};
+      plan::PassPricer pricer_missing_copy(baked, sp, plan::BatchKind::fused_decode, layer_into, 1);
+      const auto pt_missing_copy = plan::PlanTable::build(dom, quoted, pricer_missing_copy, moves, plan::choose, &missing);
+      if (pt_missing_copy) {
+        pt_missing_copy->init_scratch(sc);
+        const auto pick_missing = plan::pick_offload_plan(*pt_missing_copy, fk, sc);
+        check(pick_missing.plan == nullptr,
+              "formal-quote fused path refuses when session_kv_mirror_to_host=true lacks host_copy_bytes_per_pos");
+      } else {
+        check(true, "formal-quote fused path refused at build when host_copy_bytes_per_pos missing");
       }
     }
 

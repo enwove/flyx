@@ -166,9 +166,28 @@ struct ScheduleScratch {
   }
 };
 
+// Lightweight per-pass scope summary for zero-alloc measured_block_ms matching.
+struct PassScopeSpan {
+  WorkPhase phase = WorkPhase::prefill;
+  int ctx_lo = 0;
+  int ctx_hi = 0;
+  int rows = 0;
+};
+
+// Returns true iff at least one entry in speed.measured_block_ms can apply to
+// this placement across `passes` (matching placement_id, cpu_threads, valid
+// finite timings, non-empty kernel, phase, and (ctx_lo, ctx_hi, rows) scope;
+// when `sample_pass_layers` is provided for a whole-layer candidate, also
+// requires actual stage/device/kernel coverage). Sets *matched_name when found.
+bool has_matching_measured_block(const SpeedTable& speed, const OffloadPlan& placement,
+                                 const std::string* precomputed_pkey, int n_layers, int cpu_threads,
+                                 std::span<const PassScopeSpan> passes,
+                                 const std::vector<interfaces::LayerWork>* sample_pass_layers = nullptr,
+                                 std::string* matched_name = nullptr);
+
 // Persistent cross-pass scheduler timeline for exact O(n_layers) streaming
 // scheduling (identical makespan to full-DAG price_chunks for both pass_by_pass
-// and layer_by_layer orders when measured_block_ms is empty).
+// and layer_by_layer orders when no measured_block_ms entry matches).
 struct StreamingSchedule {
   double t_gpu = 0, t_h2d = 0, t_d2h = 0, t_disk = 0, t_host = 0, t_cpu = 0, t_ram = 0;
   double makespan = 0;
@@ -179,6 +198,8 @@ struct StreamingSchedule {
   int phase_ctx = 0;
   int cpu_threads = 1;
   int n_layers = 0;
+  bool main_root_used_dev[6] = {false, false, false, false, false, false};
+  size_t max_ram_intervals = 0;
   bool has_estimates = false;
   bool all_proven = true;
   bool failed = false;

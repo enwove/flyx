@@ -30,6 +30,8 @@ interfaces::LayerPlacementInput layer_inputs_for(const OffloadPlan& plan, const 
   in.cpu_kv_end = 0;
   in.write_kv_to_host = st.write_kv_to_host;
   in.kv_bytes_per_pos = std::max(0.0, st.kv_bytes_per_pos);
+  in.has_host_kv_copy = st.has_host_kv_copy;
+  in.host_kv_copy_bytes_per_pos = std::max(0.0, st.host_kv_copy_bytes_per_pos);
   // Streaming flags and memory classes for non-resident layers. A layer off
   // the device streams its whole weights; a MoE layer with cold experts
   // streams its cold part. Byte sizes stay nullopt: the PassPricer overlays

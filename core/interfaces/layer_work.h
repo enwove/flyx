@@ -120,6 +120,11 @@ struct LayerPlacementInput {
   int cpu_kv_end = 0;
   bool write_kv_to_host = false;
   double kv_bytes_per_pos = 0;
+  // Separate hosted KV copy (e.g., lower-bitwidth strata copy in host RAM,
+  // independent of primary K/V split by gpu_kv_positions). When true,
+  // host_kv_copy_bytes_per_pos must be > 0 (missing/zero refuses).
+  bool has_host_kv_copy = false;
+  double host_kv_copy_bytes_per_pos = 0;
   // Expert placement: resident experts of this layer, the cold experts, and
   // how the cold ones compute. On a MoE layer both lists must be explicit,
   // disjoint, and cover 0..n_experts-1 together: residency is never invented
@@ -169,6 +174,7 @@ struct ExecutionShape {
     int rows = 0;
     int gpu_kv_positions = 0;
     bool mirror_kv_to_host = false;
+    double host_copy_bytes_per_pos = 0.0;  // required > 0 when mirror_kv_to_host is true
     bool operator==(const FusedRequest&) const = default;
   };
   std::array<FusedRequest, FLYX_MAX_ROWS> fused_requests{};

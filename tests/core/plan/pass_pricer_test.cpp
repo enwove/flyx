@@ -394,6 +394,236 @@ void streaming_matches_full_dag_across_pass_counts() {
   }
 }
 
+void streaming_bounded_ram_intervals_and_unrelated_measured_block() {
+  // Exact 2-layer layer_by_layer shared-RAM workload at 17, 300, and 600 passes:
+  // 1. Retained shared-RAM active intervals stay strictly O(n_layers) (<= 8, NOT 36/601/1201)
+  //    with ZERO vector reallocations of ram_used!
+  // 2. Makespan matches full unwindowed DAG at 17 passes and scales linearly at 300 & 600 passes.
+  // 3. An unrelated measured_block_ms entry in SpeedTable does NOT disable streaming or refuse
+  //    the 17-pass candidate (exact makespan == 36.0 ms!), while a genuinely matching multi-pass
+  //    measured_block_ms entry applies cleanly at <= 16 passes and refuses by name at 17 passes.
+  interfaces::LayerDims ld = dims();
+
+  plan::BakedState b;
+  b.residency = {plan::LayerResidency{false, 0, 0}, plan::LayerResidency{false, 0, 0}};
+  b.layer_static = {plan::LayerStatic{0, 0, 1024.0, 0, /*write_kv_to_host=*/true, false, false, 4e6},
+                    plan::LayerStatic{0, 0, 1024.0, 0, /*write_kv_to_host=*/true, false, false, 4e6}};
+  b.cpu_threads = 1;
+
+  plan::SpeedTable sp;
+  sp.version = 1;
+  std::string diag;
+  for (int ctx = 0; ctx <= 604; ++ctx) {
+    plan::MeasurementSeries s;
+    s.varies = plan::MeasurementSeries::Varies::rows;
+    s.precision = FLYX_DT_BF16;
+    s.device = interfaces::WorkStage::Device::gpu;
+    s.kernel = "k_stream_gpu";
+    s.dims = ld;
+    s.cpu_threads = 1;
+    s.fixed_context_pos = ctx;
+    for (int r : {1, 4}) {
+      s.points.push_back(plan::MeasurementSeries::Point{r, ctx, ctx, double(r) * 100.0, 1.0, 1.0, 4, 0});
+    }
+    check(plan::insert_measurement_series(sp, s, &diag), "bounded-ram gpu series inserts");
+  }
+  {
+    plan::MeasurementSeries h2d;
+    h2d.varies = plan::MeasurementSeries::Varies::bytes;
+    h2d.device = interfaces::WorkStage::Device::pcie_h2d;
+    h2d.host_memory_class = plan::HostMemoryClass::pinned;
+    h2d.points.push_back(plan::MeasurementSeries::Point{0, 0, 0, 4e6, 1.0, 1.0, 4, 4e6});
+    check(plan::insert_measurement_series(sp, h2d, &diag), "bounded-ram h2d inserts");
+  }
+  {
+    plan::MeasurementSeries d2h;
+    d2h.varies = plan::MeasurementSeries::Varies::bytes;
+    d2h.device = interfaces::WorkStage::Device::pcie_d2h;
+    d2h.host_memory_class = plan::HostMemoryClass::pinned;
+    d2h.points.push_back(plan::MeasurementSeries::Point{0, 0, 0, 1024.0, 1.0, 1.0, 4, 1024.0});
+    check(plan::insert_measurement_series(sp, d2h, &diag), "bounded-ram d2h inserts");
+  }
+  sp.shared_ram_bytes_per_ms = {1e9, plan::TimeCountedBy::measurement, 4, "ram", false};
+  sp.copy_start_ms = {0.0, plan::TimeCountedBy::measurement, 4, "copy", false};
+  sp.sync_ms = {0.0, plan::TimeCountedBy::measurement, 4, "sync", false};
+
+  auto layer_fn = [ld](int layer, const interfaces::LayerWorkInput& in) -> std::optional<interfaces::LayerWork> {
+    interfaces::LayerWork lw;
+    lw.layer_index = layer;
+    lw.rows = in.shape.rows;
+    lw.context_pos = in.shape.context_pos;
+
+    interfaces::WorkStage up;
+    up.stage_id = "upload";
+    up.device = interfaces::WorkStage::Device::pcie_h2d;
+    up.precision = FLYX_DT_BF16;
+    up.bytes = in.placement.weight_upload_bytes.value_or(0.0);
+    up.pinned_host = true;
+    up.waits_for_weight_buffer = true;
+    up.is_weight_upload_group = true;
+    up.dims = ld;
+    lw.stages.push_back(up);
+
+    interfaces::WorkStage g;
+    g.stage_id = "gpu";
+    g.device = interfaces::WorkStage::Device::gpu;
+    g.precision = FLYX_DT_BF16;
+    g.kernel = "k_stream_gpu";
+    g.flops = double(in.shape.rows) * 100.0;
+    g.waits_for_prev_layer_gpu = true;
+    g.reads_prior_pass_kv = true;
+    g.releases_weight_buffer = true;
+    g.depends_on.push_back(0);
+    g.dims = ld;
+    lw.stages.push_back(g);
+
+    interfaces::WorkStage wb;
+    wb.stage_id = "kv_wb";
+    wb.device = interfaces::WorkStage::Device::pcie_d2h;
+    wb.precision = FLYX_DT_BF16;
+    wb.bytes = 1024.0;
+    wb.pinned_host = true;
+    wb.writes_kv_for_next_pass = true;
+    wb.depends_on.push_back(1);
+    wb.dims = ld;
+    lw.stages.push_back(wb);
+    return lw;
+  };
+
+  plan::OffloadPlan p = plan(0, 1);
+  p.order = interfaces::PrefillOrder::layer_by_layer;
+
+  plan::PassPricer pricer(b, sp, plan::BatchKind::single, layer_fn, /*buffer_count=*/2);
+  plan::PassPricerScratch sc;
+  sc.reserve(1, 2, 0, 8, 2);
+  const size_t cap_before = sc.schedule.ram_used.capacity();
+  double ms_17 = 0, ms_300 = 0, ms_600 = 0;
+  size_t retained_17 = 0, retained_300 = 0, retained_600 = 0;
+
+  for (int n_passes : {17, 300, 600}) {
+    std::vector<plan::PassShape> passes;
+    passes.reserve(size_t(n_passes));
+    for (int i = 0; i < n_passes; ++i) passes.push_back(plan::PassShape{i, 1});
+
+    const plan::PricedTime streamed = pricer.passes_time(p, passes, nullptr, nullptr, &sc);
+    const size_t retained = sc.schedule.ram_used.size();
+    check(streamed.ok, "lbl shared-RAM streaming succeeds at " + std::to_string(n_passes) + " passes");
+    check(retained <= 8,
+          "lbl shared-RAM retained intervals strictly bounded (<=8) at " + std::to_string(n_passes) +
+              " passes (retained=" + std::to_string(retained) + ")");
+    check(sc.schedule.ram_used.capacity() == cap_before,
+          "lbl shared-RAM ram_used undergoes zero reallocations at " + std::to_string(n_passes) + " passes");
+    if (n_passes == 17) {
+      ms_17 = streamed.ms;
+      retained_17 = retained;
+      // Exact full-DAG cross-check at 17 passes.
+      std::vector<std::vector<interfaces::LayerWork>> all_work;
+      check(pricer.build_passes_work(p, passes, nullptr, all_work), "17-pass full DAG builds");
+      std::vector<plan::ChunkView> chunks;
+      for (size_t pi = 0; pi < passes.size(); ++pi) {
+        chunks.push_back(plan::ChunkView{passes[pi].context_pos, passes[pi].context_pos + passes[pi].rows,
+                                         passes[pi].rows, &all_work[pi], int(pi)});
+      }
+      const auto idx = plan::build_measurement_series_index(sp);
+      plan::TimeSource ts(sp, plan::BatchKind::single);
+      const plan::PhasePrice full =
+          plan::price_chunks(chunks, p, 2, sp, idx, nullptr, plan::WorkPhase::prefill, "u", "u", 1, nullptr, &ts);
+      check(full.ok && std::fabs(streamed.ms - full.ms) <= 1e-9,
+            "17-pass lbl shared-RAM matches full DAG (" + std::to_string(streamed.ms) + " vs " +
+                std::to_string(full.ms) + ")");
+    } else if (n_passes == 300) {
+      ms_300 = streamed.ms;
+      retained_300 = retained;
+    } else if (n_passes == 600) {
+      ms_600 = streamed.ms;
+      retained_600 = retained;
+    }
+  }
+  // Exact linear scaling: 1.0 ms upload startup + 2.0 ms/pass + 1.0 ms final kv_wb => 2 + 2*N ms.
+  check(std::fabs(ms_17 - 36.0) <= 1e-9 && std::fabs(ms_300 - 602.0) <= 1e-9 && std::fabs(ms_600 - 1202.0) <= 1e-9,
+        "lbl shared-RAM makespan exact across 17/300/600 passes (" + std::to_string(ms_17) + "/" +
+            std::to_string(ms_300) + "/" + std::to_string(ms_600) + ")");
+  std::printf("lbl shared-RAM retained intervals: 17p=%zu, 300p=%zu, 600p=%zu (ram_used cap=%zu)\n",
+              retained_17, retained_300, retained_600, cap_before);
+
+  // Unrelated measured_block_ms entry in SpeedTable MUST NOT disable StreamingSchedule or refuse 17-pass candidate!
+  {
+    plan::SpeedTable sp_unrel = sp;
+    plan::MeasuredStageSample unrelated;
+    unrelated.batch = plan::BatchKind::single;
+    unrelated.phase = plan::WorkPhase::prefill;
+    unrelated.placement_id = "E999/R512/passes/cpu";  // unrelated placement!
+    unrelated.timing_boundary = "layer_block";
+    unrelated.kernel = "other_kernel";
+    unrelated.layer_index = 0;
+    unrelated.cpu_threads = 1;
+    unrelated.min_rows = 1;
+    unrelated.max_rows = 1;
+    unrelated.min_context_pos = 0;
+    unrelated.max_context_pos = 1;
+    unrelated.covered_stages = {"gpu", "kv_wb"};
+    unrelated.covered_devices = {interfaces::WorkStage::Device::gpu, interfaces::WorkStage::Device::pcie_d2h};
+    unrelated.covered_kernels = {"other_kernel", "other_kernel"};
+    unrelated.min_ms = 5.0;
+    unrelated.max_ms = 5.0;
+    unrelated.sample_count = 4;
+    sp_unrel.measured_block_ms.push_back(unrelated);
+
+    // Also add an entry with the SAME placement_id & scope, but non-matching covered_stages!
+    plan::MeasuredStageSample wrong_stages = unrelated;
+    wrong_stages.placement_id = plan::make_placement_id(p);
+    wrong_stages.covered_stages = {"nonexistent_a", "nonexistent_b"};
+    sp_unrel.measured_block_ms.push_back(wrong_stages);
+
+    plan::PassPricer pricer_unrel(b, sp_unrel, plan::BatchKind::single, layer_fn, 2);
+    std::vector<plan::PassShape> passes17;
+    for (int i = 0; i < 17; ++i) passes17.push_back(plan::PassShape{i, 1});
+    const plan::PricedTime t = pricer_unrel.passes_time(p, passes17);
+    check(t.ok && std::fabs(t.ms - 36.0) <= 1e-9,
+          "17-pass candidate with unrelated measured_block_ms succeeds via StreamingSchedule at exact 36 ms (ok=" +
+              std::string(t.ok ? "true" : "false") + ", ms=" + std::to_string(t.ms) + ", err=" + t.missing + ")");
+  }
+
+  // Genuinely matching whole-pass measured_block_ms entry: applies cleanly at <= 16 passes, refuses by name at 17 passes!
+  {
+    plan::SpeedTable sp_match = sp;
+    plan::MeasuredStageSample matching_layer;
+    matching_layer.batch = plan::BatchKind::single;
+    matching_layer.phase = plan::WorkPhase::prefill;
+    matching_layer.placement_id = plan::make_placement_id(p);
+    matching_layer.timing_boundary = "layer0_gpu_kv";
+    matching_layer.kernel = "k_stream_gpu";
+    matching_layer.device = interfaces::WorkStage::Device::gpu;
+    matching_layer.layer_index = 0;
+    matching_layer.cpu_threads = 1;
+    matching_layer.min_rows = 1;
+    matching_layer.max_rows = 1;
+    matching_layer.min_context_pos = 0;
+    matching_layer.max_context_pos = 1;
+    matching_layer.covered_stages = {"gpu", "kv_wb"};
+    matching_layer.covered_devices = {interfaces::WorkStage::Device::gpu, interfaces::WorkStage::Device::pcie_d2h};
+    matching_layer.covered_kernels = {"k_stream_gpu", ""};
+    matching_layer.min_ms = 2.5;
+    matching_layer.max_ms = 2.5;
+    matching_layer.sample_count = 4;
+    // Empty covered_kernels uses device-only matching when stage kernel is empty (kv_wb is pcie_d2h).
+    matching_layer.covered_kernels.clear();
+    sp_match.measured_block_ms.push_back(matching_layer);
+
+    plan::PassPricer pricer_match(b, sp_match, plan::BatchKind::single, layer_fn, 2);
+    std::vector<plan::PassShape> passes4;
+    for (int i = 0; i < 4; ++i) passes4.push_back(plan::PassShape{i, 1});
+    const plan::PricedTime t4 = pricer_match.passes_time(p, passes4);
+    check(t4.ok, "matching measured_block_ms applies cleanly at <= 16 passes (" + t4.missing + ")");
+
+    std::vector<plan::PassShape> passes17;
+    for (int i = 0; i < 17; ++i) passes17.push_back(plan::PassShape{i, 1});
+    const plan::PricedTime t17 = pricer_match.passes_time(p, passes17);
+    check(!t17.ok && t17.missing.find("layer0_gpu_kv") != std::string::npos,
+          "genuinely matching measured_block_ms on 17 passes refuses explicitly by block name (" + t17.missing + ")");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -402,5 +632,6 @@ int main() {
   buffer_and_order();
   hot_resident_and_l2_overlay();
   streaming_matches_full_dag_across_pass_counts();
+  streaming_bounded_ram_intervals_and_unrelated_measured_block();
   return flyx::test::finish("pass_pricer_test");
 }

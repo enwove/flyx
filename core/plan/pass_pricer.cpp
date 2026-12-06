@@ -91,8 +91,12 @@ bool copy_fused_requests(const BakedState& baked, int layer, const PassShape& sh
       }
       return false;
     }
-    dst.fused_requests[size_t(i)] = {
-        req.context_length, req.rows, *dev_pos, baked.session_kv_mirrors_to_host(req.session, layer)};
+    const bool mirror = baked.session_kv_mirrors_to_host(req.session, layer);
+    double copy_bpp = baked.session_kv_host_copy_width(req.session, layer);
+    if (!(copy_bpp > 0.0) && layer >= 0 && size_t(layer) < baked.layer_static.size()) {
+      copy_bpp = baked.layer_static[size_t(layer)].host_kv_copy_bytes_per_pos;
+    }
+    dst.fused_requests[size_t(i)] = {req.context_length, req.rows, *dev_pos, mirror, copy_bpp};
   }
   return true;
 }
@@ -362,6 +366,8 @@ PricedTime PassPricer::passes_time(const OffloadPlan& plan, std::span<const Pass
         sc.work_input.placement.cpu_kv_end = input_ptr->cpu_kv_end;
         sc.work_input.placement.write_kv_to_host = input_ptr->write_kv_to_host;
         sc.work_input.placement.kv_bytes_per_pos = input_ptr->kv_bytes_per_pos;
+        sc.work_input.placement.has_host_kv_copy = input_ptr->has_host_kv_copy;
+        sc.work_input.placement.host_kv_copy_bytes_per_pos = input_ptr->host_kv_copy_bytes_per_pos;
         sc.work_input.placement.gpu_experts.assign(input_ptr->gpu_experts.begin(), input_ptr->gpu_experts.end());
         sc.work_input.placement.cold_expert_indices.assign(input_ptr->cold_expert_indices.begin(),
                                                            input_ptr->cold_expert_indices.end());
@@ -427,12 +433,45 @@ PricedTime PassPricer::passes_time(const OffloadPlan& plan, std::span<const Pass
 
   static const std::string kUnitTag = "unit";
 
+  // Check whether any measured_block_ms entry actually matches this candidate's
+  // real (placement_id, cpu_threads, phase, scope, stage coverage) before
+  // disabling StreamingSchedule: an unrelated measured_block_ms entry must
+  // never force multi-pass refusal or inflate scratch.
+  bool block_override_matches = false;
+  std::string matched_block_name;
+  if (passes.size() > 1 && !filtered_speed_.measured_block_ms.empty()) {
+    std::string local_pkey;
+    const std::string& pkey_ref = precomputed_pkey ? *precomputed_pkey : (local_pkey = make_placement_id(plan));
+    if (has_measured_blocks_for(pkey_ref)) {
+      sc.block_match_scopes.clear();
+      for (const auto& ps : passes) {
+        sc.block_match_scopes.push_back(PassScopeSpan{ps.phase, ps.context_pos, ps.context_pos + ps.rows, ps.rows});
+      }
+      if (has_matching_measured_block(filtered_speed_, plan, &pkey_ref, layers, baked_->cpu_threads,
+                                      sc.block_match_scopes, nullptr, &matched_block_name)) {
+        // Refine against pass 0's actual LayerWork stages so a scope-colliding
+        // entry whose covered_stages/devices/kernels don't match this candidate
+        // still takes the streaming path.
+        if (sc.per_pass_work.empty()) sc.per_pass_work.resize(1);
+        if (build_one_pass(passes[0], sc.per_pass_work[0], /*strip_weight_uploads=*/false)) {
+          matched_block_name.clear();
+          block_override_matches = has_matching_measured_block(filtered_speed_, plan, &pkey_ref, layers,
+                                                               baked_->cpu_threads, sc.block_match_scopes,
+                                                               &sc.per_pass_work[0], &matched_block_name);
+        } else {
+          return out;
+        }
+      }
+    }
+  }
+
   // Exact O(n_layers) continuous-timeline streaming scheduler for all
-  // multi-pass launches when no whole-block overrides exist: preserves every
-  // resource clock, weight-buffer pool slot, vertical upload-group completion,
-  // shared-RAM interval, and cross-pass KV dependency identically to the full
-  // multi-pass DAG (zero model change at pass 16 vs 17 or 32K passes).
-  if (passes.size() > 1 && filtered_speed_.measured_block_ms.empty()) {
+  // multi-pass launches when no whole-block override matches this candidate:
+  // preserves every resource clock, weight-buffer pool slot, vertical
+  // upload-group completion, shared-RAM interval, and cross-pass KV dependency
+  // identically to the full multi-pass DAG (zero model change at pass 16 vs 17
+  // or 32K passes).
+  if (passes.size() > 1 && !block_override_matches) {
     if (sc.per_pass_work.empty()) sc.per_pass_work.resize(1);
     int total_rows = 0;
     for (const auto& ps : passes) total_rows += ps.rows;
@@ -467,7 +506,9 @@ PricedTime PassPricer::passes_time(const OffloadPlan& plan, std::span<const Pass
   }
 
   if (passes.size() > PassPricerScratch::kMaxWindowPasses) {
-    out.missing = "unmeasured scope: whole-block measured overrides exceed bounded streaming pass window";
+    out.missing = "unmeasured scope: whole-block measured override '" +
+                  (matched_block_name.empty() ? std::string("block") : matched_block_name) +
+                  "' exceeds bounded streaming pass window";
     return out;
   }
 

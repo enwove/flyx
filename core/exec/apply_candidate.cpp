@@ -475,10 +475,12 @@ PreparedReturnApply prepare_return_apply_request(const ReturnHandoffInput& in, c
   if (!q.prior_candidate_id.has_value() || *q.prior_candidate_id != snap->candidate.candidate_id) {
     return fail("re-quoted return prior_candidate_id does not bind active post-outward candidate");
   }
-
   std::string fit_err;
+  if (!validate_deferred_return_source(q, *snap, &fit_err)) {
+    return fail("post-outward return source invalid: " + fit_err);
+  }
   const uint64_t fence = std::max(in.return_fence_bytes, q.return_bytes.value_or(0));
-  if (!q.fits_vram(*snap->device_free, fence, std::nullopt, &fit_err)) {
+  if (!q.fits_settle_vram(*snap->device_free, fence, &fit_err)) {
     return fail("post-outward return VRAM headroom short: " + fit_err);
   }
   const auto need = q.memory_to_reserve(&fit_err);

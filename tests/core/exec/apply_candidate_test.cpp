@@ -3597,9 +3597,11 @@ int main() {
                     res_stale.reason.find("stale quote epoch") != std::string::npos,
                 "directly submitting pre-apply v0 return_quote on v1 is rejected as stale");
 
-          // Step 3: Unexpected VRAM shrinkage on v1 causes prepare_return_apply_request to refuse cleanly!
+          // Step 3: Post-outward VRAM below return_peak (< 1 GiB reload + 256 MiB ws = 1280 MiB)
+          // MUST be refused by BOTH prepare_return_apply_request AND settle_return!
           const uint64_t saved_vram = live_free_vram;
-          live_free_vram = 128ull << 20;  // far below 1 GiB reload + 256 MiB ws + 1.5 GiB fence
+          const uint64_t kReturnPeak = (1ull << 30) + (256ull << 20);  // 1280 MiB
+          live_free_vram = kReturnPeak - (1ull << 20);  // 1279 MiB < return_peak
           plan::ReturnHandoffInput hi;
           hi.outward_result = res_out;
           hi.planned_return_quote = *picked.return_quote;
@@ -3609,22 +3611,55 @@ int main() {
           hi.quiescent = true;
           const auto bad_prep = plan::prepare_return_apply_request(hi, ab);
           check(!bad_prep.ok && !bad_prep.reason.empty(),
-                "prepare_return_apply_request refuses cleanly when VRAM drops unexpectedly");
-          // Restore VRAM and align backend epoch after the refusal probe bumped MemoryTable's snapshot.
-          live_free_vram = saved_vram;
+                "prepare_return_apply_request refuses cleanly when VRAM < return_peak");
+          // Also verify settle_return refuses a freshly quoted return bill under that same < return_peak VRAM.
+          {
+            plan::QuoteRequest direct_ret = *picked.return_quote_request;
+            direct_ret.pre_open = false;
+            direct_ret.current_candidate_id = target_id;
+            direct_ret.return_bytes = kFence;
+            std::string dq_err;
+            const auto dq_mn = mt.memory_needed(direct_ret, &dq_err);
+            check(dq_mn.has_value() && !dq_mn->candidates.empty(), "direct tight-fail return bill quotes");
+            if (dq_mn && !dq_mn->candidates.empty()) {
+              const auto& dq = dq_mn->candidates.front();
+              const auto dneed = dq.memory_to_reserve();
+              live_epoch = dq.quote_version;
+              plan::ApplyRequest direct_req;
+              direct_req.current = res_out.active;
+              direct_req.desired = candidate(dq.candidate_id, dneed->device_admission);
+              direct_req.reservation.candidate_id = dq.candidate_id;
+              direct_req.reservation.quote_id = dq.quote_id;
+              direct_req.reservation.quote_version = dq.quote_version;
+              direct_req.reservation.device_bytes = dneed->device_admission;
+              direct_req.reservation.pinned_ram_bytes = dneed->pinned;
+              direct_req.reservation.pageable_ram_bytes = dneed->pageable;
+              direct_req.reservation.return_bytes = kFence;
+              direct_req.reservation.committed_sessions = 1;
+              direct_req.reservation.valid = true;
+              direct_req.quote = dq;
+              direct_req.move_requested = true;
+              direct_req.quiescent = true;
+              const plan::ApplyResult direct_res = plan::settle_return(direct_req, ab);
+              check(direct_res.status == plan::ApplyStatus::rejected,
+                    "settle_return also refuses when VRAM < return_peak (" + direct_res.reason + ")");
+            }
+          }
+
+          // Step 4: Tight post-outward VRAM = 2 GiB (>= return_peak 1280 MiB, STRICTLY < return_peak + kFence 2816 MiB).
+          // Outward apply already fenced return space, so prepare_return_apply_request MUST NOT double-count
+          // return_fence_bytes: BOTH prepare_return_apply_request AND settle_return MUST succeed and land on start_id!
+          live_free_vram = 2ull << 30;  // 2 GiB: >= 1.25 GiB return_peak, < 2.75 GiB (return_peak + fence)
+          check(live_free_vram >= kReturnPeak && live_free_vram < kReturnPeak + kFence,
+                "tight-VRAM probe sits strictly between return_peak and return_peak + return_fence");
           ++live_res_ver;
-          ++live_epoch;  // sync with MemoryTable's next epoch advance on restored snapshot
-          // Update outward_result's published_quote_version to current live_epoch after our negative probe:
-          // (in real execution no probe mutates VRAM; here we re-align to test the clean happy path).
-          hi.outward_result.published_quote_version = live_epoch;
-          // Advance once to align MemoryTable's epoch with live_epoch (MemoryTable advanced +1 on shrink and +1 on restore).
+          // Align live_epoch with MemoryTable's next epoch advance on the updated 2 GiB snapshot.
           live_epoch = 3;
           hi.outward_result.published_quote_version = 3;
 
-          // Step 4: Clean post-apply return handoff re-quotes on v1 and settles return (v1 -> v2) back to start_id!
           const auto prep = plan::prepare_return_apply_request(hi, ab);
           check(prep.ok && prep.quote.candidate_id == start_id && prep.quote.quote_version == live_epoch,
-                "prepare_return_apply_request re-quotes exact end_candidate_id on live post-outward epoch (" +
+                "prepare_return_apply_request succeeds at tight 2 GiB VRAM without double-counting fence (" +
                     prep.reason + ")");
           if (prep.ok) {
             pending_next_cand = start_id;
@@ -3632,9 +3667,10 @@ int main() {
             const plan::ApplyResult res_back = plan::settle_return(prep.request, ab);
             check(res_back.status == plan::ApplyStatus::applied && res_back.active.candidate_id == start_id &&
                       res_back.published_quote_version == live_epoch && !res_back.return_reserved,
-                  "settle_return settles cleanly (v1 -> v2) and lands back on exact end_candidate_id (" +
+                  "settle_return succeeds at tight 2 GiB VRAM and lands back on exact end_candidate_id (" +
                       res_back.reason + ")");
           }
+          live_free_vram = saved_vram;
         }
       }
     }

@@ -38,6 +38,8 @@ struct LayerStatic {
   std::optional<double> stream_weight_bytes; // L2-quoted per-layer weight upload bytes
   std::optional<double> host_staging_bytes;  // L2-quoted host staging bytes (when weight_on_disk)
   std::optional<double> disk_read_bytes;     // L2-quoted disk read bytes (when weight_on_disk)
+  bool has_host_kv_copy = false;             // separate hosted KV copy alongside primary KV
+  double host_kv_copy_bytes_per_pos = 0;     // byte width per position of hosted KV copy (required > 0 when enabled)
   bool operator==(const LayerStatic&) const = default;
 };
 
@@ -72,10 +74,12 @@ struct BakedState {
   std::vector<LayerResidency> residency;      // start residency (R0 today): one LayerResidency per layer
   std::vector<LayerResidency> end_residency;  // target return residency (empty -> defaults to residency)
   std::vector<std::vector<int>> session_kv_layouts;  // per open session, per-layer kv_device_positions
-  // Optional per open session, per-layer host-mirror flag (true ONLY for a
-  // session whose own layout mirrors/writes all new KV rows on that layer to
-  // host RAM; never broadcast from a batch-wide layer flag onto GPU-only requests).
+  // Optional per open session, per-layer host-mirror flag and hosted copy byte
+  // width per position (true ONLY for a session whose own layout maintains a
+  // separate hosted KV copy on that layer; never broadcast from a batch-wide
+  // layer flag onto GPU-only requests, and requires > 0 bytes/pos when true).
   std::vector<std::vector<bool>> session_kv_mirror_to_host;
+  std::vector<std::vector<double>> session_kv_host_copy_bytes_per_pos;
   std::vector<LayerStatic> layer_static;  // per-layer static model shape
   uint64_t memory_table_version = 0;
   uint64_t speed_table_version = 0;
@@ -135,6 +139,14 @@ struct BakedState {
       return session_kv_mirror_to_host[size_t(session)][size_t(layer)];
     }
     return false;
+  }
+
+  double session_kv_host_copy_width(uint64_t session, int layer) const {
+    if (session < session_kv_host_copy_bytes_per_pos.size() && layer >= 0 &&
+        size_t(layer) < session_kv_host_copy_bytes_per_pos[size_t(session)].size()) {
+      return session_kv_host_copy_bytes_per_pos[size_t(session)][size_t(layer)];
+    }
+    return 0.0;
   }
 
   bool operator==(const BakedState&) const = default;

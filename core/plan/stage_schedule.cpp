@@ -1838,24 +1838,137 @@ bool streaming_schedule_step(StreamingSchedule& state, ScheduleScratch& scratch,
     }
   }
 
-  // Keep shared-RAM interval history O(n_layers) by pruning intervals that
-  // ended strictly before every active timeline clock (safe: no subsequent
-  // pass stage can start earlier than its device clock or GPU dependency).
-  if (!state.ram_shared && scratch.ram_used.size() > 256) {
-    double floor_t = state.t_gpu;
-    for (double c : {state.t_cpu, state.t_h2d, state.t_d2h, state.t_disk, state.t_host}) {
-      if (c > 0.0) floor_t = std::min(floor_t, c);
+  // Prune completed shared-RAM intervals after EVERY pass against the earliest
+  // timestamp at which any future stage can start (never held back by an idle
+  // channel such as Phase-0 vertical weight-upload H2D that does not repeat).
+  // Preserves ram_used capacity (zero reallocations across arbitrarily many passes).
+  if (!state.ram_shared && !scratch.ram_used.empty()) {
+    bool pass_used_dev[6] = {false, false, false, false, false, false};
+    for (size_t i = 0; i < scratch.items.size(); ++i) {
+      const Item& it = scratch.items[i];
+      const int d = static_cast<int>(it.stage->device);
+      if (d >= 0 && d < 6) {
+        pass_used_dev[d] = true;
+        const bool is_root =
+            (scratch.pred_offsets[i] == scratch.pred_offsets[i + 1]) &&
+            !it.stage->waits_for_prev_layer_gpu &&
+            !it.stage->reads_prior_pass_kv &&
+            !it.stage->waits_for_weight_buffer;
+        if (is_root) state.main_root_used_dev[d] = true;
+      }
     }
-    if (floor_t > 0.0) {
-      const double cut = floor_t - 1e-9;
+    const double dev_clocks[6] = {state.t_gpu, state.t_cpu, state.t_h2d,
+                                  state.t_d2h, state.t_disk, state.t_host};
+    double prune_before = std::numeric_limits<double>::infinity();
+    for (int d = 0; d < 6; ++d) {
+      if (pass_used_dev[d] || state.main_root_used_dev[d]) {
+        prune_before = std::min(prune_before, dev_clocks[d]);
+      }
+    }
+    for (double kv_end : scratch.prev_pass_kv_end) {
+      if (kv_end >= 0.0) prune_before = std::min(prune_before, kv_end);
+    }
+    if (std::isfinite(prune_before) && prune_before > 0.0) {
+      const double cut = prune_before - 1e-9;
       size_t keep = 0;
       for (size_t i = 0; i < scratch.ram_used.size(); ++i) {
         if (scratch.ram_used[i].end > cut) scratch.ram_used[keep++] = scratch.ram_used[i];
       }
       scratch.ram_used.resize(keep);
     }
+    state.max_ram_intervals = std::max(state.max_ram_intervals, scratch.ram_used.size());
   }
   return true;
+}
+
+bool has_matching_measured_block(const SpeedTable& speed, const OffloadPlan& placement,
+                                 const std::string* precomputed_pkey, int n_layers, int cpu_threads,
+                                 std::span<const PassScopeSpan> passes,
+                                 const std::vector<interfaces::LayerWork>* sample_pass_layers,
+                                 std::string* matched_name) {
+  if (speed.measured_block_ms.empty() || passes.empty()) return false;
+  std::string local_pkey;
+  const std::string& pkey = precomputed_pkey ? *precomputed_pkey : (local_pkey = make_placement_id(placement));
+  int total_rows = 0;
+  for (const auto& ps : passes) total_rows += ps.rows;
+  const int span_ctx_lo = passes.front().ctx_lo;
+  const int span_ctx_hi = passes.back().ctx_hi;
+  const WorkPhase span_phase = passes.front().phase;
+
+  for (const auto& s : speed.measured_block_ms) {
+    if (s.placement_id != pkey) continue;
+    if (s.cpu_threads != cpu_threads) continue;
+    if (s.kernel.empty()) continue;
+    if (!std::isfinite(s.max_ms) || s.max_ms < 0 || !std::isfinite(s.min_ms) || s.min_ms < 0 ||
+        s.min_ms > s.max_ms + 1e-12) {
+      continue;
+    }
+    // Whole-layer block override.
+    if (s.layer_index >= 0 && s.layer_index < n_layers && !s.timing_boundary.empty() &&
+        s.covered_stages.size() >= 2 && finite_positive(s.max_ms)) {
+      bool scope_hit = false;
+      for (const auto& ps : passes) {
+        if (s.phase == ps.phase && sample_matches_scope(s, ps.ctx_lo, ps.ctx_hi, ps.rows)) {
+          scope_hit = true;
+          break;
+        }
+      }
+      if (!scope_hit) continue;
+      if (sample_pass_layers != nullptr && size_t(s.layer_index) < sample_pass_layers->size()) {
+        const auto& stages = (*sample_pass_layers)[size_t(s.layer_index)].stages;
+        // Verify stage_id / device / kernel coverage matches this layer's stages.
+        bool all_here = true;
+        for (size_t ci = 0; ci < s.covered_stages.size(); ++ci) {
+          int si = -1;
+          for (size_t i = 0; i < stages.size(); ++i) {
+            if (stages[i].stage_id == s.covered_stages[ci]) {
+              si = int(i);
+              break;
+            }
+          }
+          if (si < 0 || is_upload_group_stage(stages[size_t(si)])) {
+            all_here = false;
+            break;
+          }
+          if (!s.covered_devices.empty()) {
+            if (s.covered_devices.size() != s.covered_stages.size() ||
+                s.covered_devices[ci] != stages[size_t(si)].device) {
+              all_here = false;
+              break;
+            }
+          } else if (s.device != stages[size_t(si)].device) {
+            all_here = false;
+            break;
+          }
+          if (!s.covered_kernels.empty()) {
+            if (s.covered_kernels.size() != s.covered_stages.size() ||
+                s.covered_kernels[ci].empty() || stages[size_t(si)].kernel.empty() ||
+                s.covered_kernels[ci] != stages[size_t(si)].kernel) {
+              all_here = false;
+              break;
+            }
+          }
+        }
+        if (!all_here) continue;
+      }
+      if (matched_name) {
+        *matched_name = s.timing_boundary + "(layer=" + std::to_string(s.layer_index) + ")";
+      }
+      return true;
+    }
+    // Whole-pass wall override.
+    if (s.layer_index < 0 &&
+        ((s.timing_boundary.empty() && s.covered_stages.size() >= 2) || s.timing_boundary == "pass")) {
+      if (s.phase != span_phase) continue;
+      const int match_rows = (passes.size() == 1) ? passes.front().rows : total_rows;
+      if (!sample_matches_scope(s, span_ctx_lo, span_ctx_hi, match_rows)) continue;
+      if (matched_name) {
+        *matched_name = s.timing_boundary.empty() ? std::string("pass") : s.timing_boundary;
+      }
+      return true;
+    }
+  }
+  return false;
 }
 
 PhasePrice streaming_schedule_finish(StreamingSchedule& state) {

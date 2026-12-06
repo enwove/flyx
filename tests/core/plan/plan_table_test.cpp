@@ -1745,6 +1745,171 @@ void large_32k_40layer_256expert_bounded_scratch() {
         "32K/40L/256E PickScratch stays <= 64 MiB after steady-state lookups");
 }
 
+void shared_ram_long_prompt_zero_alloc_and_bounded_scratch() {
+  // Multi-survivor layer_by_layer long-prompt table (600 passes on width=1 vs
+  // 300 passes on width=2) with shared_ram_bytes_per_ms contention:
+  // 1. Cold-start PickScratch stays strictly bounded (< 1 MiB);
+  // 2. Retained ram_used intervals stay strictly bounded (<= 8, NOT 1201);
+  // 3. Warmed multi-survivor lookups allocate strictly ZERO bytes!
+  interfaces::LayerDims ld = dims();
+  plan::BakedState b;
+  b.residency = {plan::LayerResidency{false, 0, 0}, plan::LayerResidency{false, 0, 0}};
+  b.layer_static = {plan::LayerStatic{0, 0, 1024.0, 0, true, false, false, 4e6},
+                    plan::LayerStatic{0, 0, 1024.0, 0, true, false, false, 4e6}};
+  b.cpu_threads = 1;
+
+  plan::OffloadPlan p1 = plan(0, 1);
+  p1.order = interfaces::PrefillOrder::layer_by_layer;
+  p1.cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
+  plan::OffloadPlan p2 = plan(0, 2);
+  p2.order = interfaces::PrefillOrder::layer_by_layer;
+  p2.cold_path = interfaces::ColdExpertPath::cpu;
+  b.cached_graph_plans = {p1, p2};
+
+  plan::SpeedTable sp;
+  sp.version = 1;
+  std::string diag;
+  for (int ctx = 0; ctx <= 604; ++ctx) {
+    for (const char* kn : {"k_lbl_sram_a", "k_lbl_sram_b"}) {
+      plan::MeasurementSeries s;
+      s.varies = plan::MeasurementSeries::Varies::rows;
+      s.precision = FLYX_DT_BF16;
+      s.device = interfaces::WorkStage::Device::gpu;
+      s.kernel = kn;
+      s.dims = ld;
+      s.cpu_threads = 1;
+      s.fixed_context_pos = ctx;
+      // Tie costs so both candidates survive in the same multi-survivor cell!
+      s.points.push_back(plan::MeasurementSeries::Point{1, ctx, ctx, 100.0, 1.0, 1.0, 4, 0});
+      s.points.push_back(plan::MeasurementSeries::Point{2, ctx, ctx, 200.0, 2.0, 2.0, 4, 0});
+      check(plan::insert_measurement_series(sp, s, &diag), "sram long-prompt gpu series inserts");
+    }
+  }
+  {
+    plan::MeasurementSeries h2d;
+    h2d.varies = plan::MeasurementSeries::Varies::bytes;
+    h2d.device = interfaces::WorkStage::Device::pcie_h2d;
+    h2d.host_memory_class = plan::HostMemoryClass::pinned;
+    h2d.points.push_back(plan::MeasurementSeries::Point{0, 0, 0, 4e6, 1.0, 1.0, 4, 4e6});
+    check(plan::insert_measurement_series(sp, h2d, &diag), "sram long-prompt h2d inserts");
+  }
+  {
+    plan::MeasurementSeries d2h;
+    d2h.varies = plan::MeasurementSeries::Varies::bytes;
+    d2h.device = interfaces::WorkStage::Device::pcie_d2h;
+    d2h.host_memory_class = plan::HostMemoryClass::pinned;
+    d2h.points.push_back(plan::MeasurementSeries::Point{0, 0, 0, 1024.0, 1.0, 1.0, 4, 1024.0});
+    d2h.points.push_back(plan::MeasurementSeries::Point{0, 0, 0, 2048.0, 2.0, 2.0, 4, 2048.0});
+    check(plan::insert_measurement_series(sp, d2h, &diag), "sram long-prompt d2h inserts");
+  }
+  sp.shared_ram_bytes_per_ms = {1e9, plan::TimeCountedBy::measurement, 4, "ram", false};
+  sp.copy_start_ms = {0.0, plan::TimeCountedBy::measurement, 4, "copy", false};
+  sp.sync_ms = {0.0, plan::TimeCountedBy::measurement, 4, "sync", false};
+  sp.graph_capture_ms = {0.5, plan::TimeCountedBy::measurement, 4, "gc", false};
+
+  auto lbl_into = [ld](int layer, const interfaces::LayerWorkInput& in, interfaces::LayerWork& out,
+                       std::vector<interfaces::WorkStage>* pool) -> bool {
+    out.valid = true;
+    out.error.clear();
+    out.layer_index = layer;
+    out.rows = in.shape.rows;
+    out.context_pos = in.shape.context_pos;
+    auto alloc_stage = [&]() -> interfaces::WorkStage& {
+      if (pool && !pool->empty()) {
+        out.stages.push_back(std::move(pool->back()));
+        pool->pop_back();
+      } else {
+        out.stages.emplace_back();
+      }
+      auto& ws = out.stages.back();
+      ws.stage_id.clear();
+      ws.kernel.clear();
+      ws.depends_on.clear();
+      ws.cpu_items.clear();
+      ws.bytes = 0;
+      ws.flops = 0;
+      ws.pinned_host = true;
+      ws.needs_copy_start = false;
+      ws.needs_sync = false;
+      ws.waits_for_weight_buffer = false;
+      ws.is_weight_upload_group = false;
+      ws.waits_for_prev_layer_gpu = false;
+      ws.reads_prior_pass_kv = false;
+      ws.releases_weight_buffer = false;
+      ws.writes_kv_for_next_pass = false;
+      ws.dims = ld;
+      return ws;
+    };
+    {
+      auto& up = alloc_stage();
+      up.stage_id.assign("upload");
+      up.device = interfaces::WorkStage::Device::pcie_h2d;
+      up.precision = FLYX_DT_BF16;
+      up.bytes = in.placement.weight_upload_bytes.value_or(0.0);
+      up.waits_for_weight_buffer = true;
+      up.is_weight_upload_group = true;
+    }
+    {
+      auto& g = alloc_stage();
+      g.stage_id.assign("gpu");
+      g.device = interfaces::WorkStage::Device::gpu;
+      g.precision = FLYX_DT_BF16;
+      g.kernel.assign(in.placement.cold_path == interfaces::ColdExpertPath::gpu_reads_ram ? "k_lbl_sram_a"
+                                                                                          : "k_lbl_sram_b");
+      g.flops = double(in.shape.rows) * 100.0;
+      g.waits_for_prev_layer_gpu = true;
+      g.reads_prior_pass_kv = true;
+      g.releases_weight_buffer = true;
+      g.depends_on.push_back(0);
+    }
+    {
+      auto& wb = alloc_stage();
+      wb.stage_id.assign("kv_wb");
+      wb.device = interfaces::WorkStage::Device::pcie_d2h;
+      wb.precision = FLYX_DT_BF16;
+      wb.bytes = double(in.shape.rows) * 1024.0;
+      wb.writes_kv_for_next_pass = true;
+      wb.depends_on.push_back(1);
+    }
+    return true;
+  };
+
+  plan::TimeSource ts(sp, plan::BatchKind::single);
+  plan::PassPricer pricer(b, sp, plan::BatchKind::single, plan::LayerWorkIntoFn(lbl_into), /*buffer_count=*/2);
+  plan::MoveCost moves(ts);
+  plan::PlanDomain dom;
+  dom.kind = plan::BatchKind::single;
+  dom.rows_max = 600;
+  dom.ctx_max = 604;
+  dom.t_price_ms = 0.001;  // allow K >= 2 so multi-survivor lookup prices both p1 (600 passes) & p2 (300 passes)
+  std::string err;
+  auto tbl = plan::PlanTable::build(dom, {p1, p2}, pricer, moves, plan::choose, &err, "sram-600p");
+  check(tbl.has_value() && tbl->valid, "600-pass lbl shared-RAM table builds (" + err + ")");
+  if (!tbl) return;
+
+  plan::PickScratch sc;
+  tbl->init_scratch(sc);
+  const size_t cold_bytes = sc.allocated_bytes();
+  check(cold_bytes < (1ull << 20), "600-pass lbl shared-RAM cold PickScratch < 1 MiB (bytes=" +
+                                       std::to_string(cold_bytes) + ")");
+
+  const plan::WorkKey k600 = plan::make_single_key(600, 0);
+  const auto warm = plan::pick_offload_plan(*tbl, k600, sc);
+  check(warm.plan != nullptr, "600-pass lbl shared-RAM warm lookup succeeds");
+  check(sc.pricing.schedule.ram_used.size() <= 8,
+        "600-pass lbl shared-RAM lookup keeps retained ram_used <= 8 (got=" +
+            std::to_string(sc.pricing.schedule.ram_used.size()) + ")");
+
+  g_allocs = 0;
+  for (int i = 0; i < 5; ++i) {
+    const auto r = plan::pick_offload_plan(*tbl, k600, sc);
+    check(r.plan != nullptr, "600-pass lbl shared-RAM steady lookup succeeds");
+  }
+  check(g_allocs == 0, "600-pass lbl shared-RAM warmed lookup allocates strictly ZERO bytes");
+  check(sc.allocated_bytes() == cold_bytes,
+        "600-pass lbl shared-RAM PickScratch capacity unchanged after 600-pass lookups");
+}
+
 }  // namespace
 
 int main() {
@@ -1764,6 +1929,7 @@ int main() {
   custom_chooser_name_recorded();
   start_and_end_residency_inputs();
   large_32k_40layer_256expert_bounded_scratch();
+  shared_ram_long_prompt_zero_alloc_and_bounded_scratch();
   real_scale_timing();
   return flyx::test::finish("plan_table_test");
 }

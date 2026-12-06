@@ -281,6 +281,12 @@ struct MemoryNeeded {
     bool fits_vram(uint64_t free_vram, std::optional<uint64_t> return_fence_override = std::nullopt,
                    std::optional<int> override_sessions = std::nullopt,
                    std::string* refuse_reason = nullptr) const;
+    // Shared L2 VRAM admission check for return/settle transitions: validates
+    // the non-zero return-reservation fence proof and checks the return leg's
+    // own incremental peak (upload + new workspace + session growth <= free_vram)
+    // WITHOUT stacking a second return fence on top of the return peak.
+    bool fits_settle_vram(uint64_t free_vram, std::optional<uint64_t> return_fence_override = std::nullopt,
+                          std::string* refuse_reason = nullptr) const;
     bool operator==(const CandidateQuote&) const = default;
   };
   uint64_t quote_version = 0;

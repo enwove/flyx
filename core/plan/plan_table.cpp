@@ -1254,10 +1254,19 @@ std::optional<PlanTable> build_with_source(const PlanDomain& domain, const std::
       if (s.plan.cold_path != interfaces::ColdExpertPath::gpu_reads_ram) ms_any_cpu = true;
     }
   }
+  bool any_candidate_has_measured_block = false;
+  if (has_multi_survivor_cell && bound_pricer.has_measured_blocks()) {
+    for (const auto& pid : table.plan_placement_ids) {
+      if (bound_pricer.has_measured_blocks_for(pid)) {
+        any_candidate_has_measured_block = true;
+        break;
+      }
+    }
+  }
   table.scratch_max_passes = has_multi_survivor_cell ? ms_max_passes : 1;
-  // Streaming scheduler reuses 1 pass buffer whenever no whole-block overrides exist.
+  // Streaming scheduler reuses 1 pass buffer whenever no whole-block overrides match.
   table.scratch_max_work_passes =
-      (has_multi_survivor_cell && bound_pricer.has_measured_blocks())
+      any_candidate_has_measured_block
           ? std::min(ms_max_work_passes, PassPricerScratch::kMaxWindowPasses)
           : 1;
   table.scratch_max_stages_per_layer = std::max<size_t>(max_stages_seen, 16);

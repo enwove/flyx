@@ -387,62 +387,81 @@ void emit_kv_writeback(WorkContext& ctx, int mixer_done, double kv_row) {
   interfaces::LayerWork& out = *ctx.out;
   const interfaces::LayerWorkInput& in = *ctx.in;
   const int r = in.shape.rows;
-  const double kv_new_bytes = double(r) * kv_row;
-  out.kv_writeback_bytes = kv_new_bytes;
+  double gpu_wb_bytes = 0.0;
+  double host_wb_bytes = 0.0;
 
   if (in.shape.fused_request_count > 0) {
-    // Strictly per-request fused KV write-back: NEVER broadcast a batch-wide
-    // layer write_kv_to_host flag onto GPU-only requests. Each request uses
-    // its own (context_pos, rows, gpu_kv_positions, mirror_kv_to_host).
-    double gpu_wb_rows = 0.0;
-    double host_wb_rows = 0.0;
+    // Two-state per-request fused KV write-back:
+    // 1. Primary K/V write-back is ALWAYS split by each request's own
+    //    (context_pos, rows, gpu_kv_positions) — never dropped or overridden
+    //    by a batch-wide layer flag.
+    // 2. Separate hosted KV copy (when mirror_kv_to_host is true) bills
+    //    req.rows * req.host_copy_bytes_per_pos to host IN ADDITION TO the
+    //    primary K/V write-back, refusing if the hosted copy byte width is missing.
     for (int k = 0; k < in.shape.fused_request_count; ++k) {
       const auto& req = in.shape.fused_requests[size_t(k)];
       if (req.rows <= 0 || req.context_pos < 0) continue;
-      if (req.mirror_kv_to_host) {
-        host_wb_rows += double(req.rows);
-        continue;
-      }
       const int64_t pk = req.context_pos;
       const int64_t endk = pk + int64_t(req.rows);
       const int64_t dev_pos = int64_t(std::max(0, req.gpu_kv_positions));
       const int64_t split = std::clamp(dev_pos, pk, endk);
-      gpu_wb_rows += double(split - pk);
-      host_wb_rows += double(endk - split);
+      gpu_wb_bytes += double(split - pk) * kv_row;
+      host_wb_bytes += double(endk - split) * kv_row;
+      if (req.mirror_kv_to_host) {
+        if (!(req.host_copy_bytes_per_pos > 0.0)) {
+          out.valid = false;
+          out.error = "missing host_kv_copy_bytes_per_pos for mirrored/hosted KV copy";
+          return;
+        }
+        host_wb_bytes += double(req.rows) * req.host_copy_bytes_per_pos;
+      }
     }
-    const double gpu_wb_bytes = gpu_wb_rows * kv_row;
-    const double host_wb_bytes = host_wb_rows * kv_row;
-    out.kv_writeback_host_bytes = host_wb_bytes;
-    if (host_wb_bytes > 0 && gpu_wb_bytes <= 0) {
-      int wback = add_stage(ctx, "kv_writeback", WorkStage::Device::pcie_d2h, host_wb_bytes, 0, in.shape.kv_dtype);
-      out.stages[size_t(wback)].writes_kv_for_next_pass = true;
-      out.stages[size_t(wback)].needs_copy_start = true;
-      out.stages[size_t(wback)].depends_on.push_back(mixer_done);
-    } else if (host_wb_bytes > 0) {
-      int wback_gpu = add_stage(ctx, "kv_writeback", WorkStage::Device::gpu, gpu_wb_bytes, 0, in.shape.kv_dtype);
-      out.stages[size_t(wback_gpu)].writes_kv_for_next_pass = true;
-      out.stages[size_t(wback_gpu)].depends_on.push_back(mixer_done);
-      int wback_host =
-          add_stage(ctx, "kv_writeback_host", WorkStage::Device::pcie_d2h, host_wb_bytes, 0, in.shape.kv_dtype);
-      out.stages[size_t(wback_host)].writes_kv_for_next_pass = true;
-      out.stages[size_t(wback_host)].needs_copy_start = true;
-      out.stages[size_t(wback_host)].depends_on.push_back(mixer_done);
-    } else {
-      int wback = add_stage(ctx, "kv_writeback", WorkStage::Device::gpu, kv_new_bytes, 0, in.shape.kv_dtype);
-      out.stages[size_t(wback)].writes_kv_for_next_pass = true;
-      out.stages[size_t(wback)].depends_on.push_back(mixer_done);
+  } else if (in.placement.has_host_kv_copy) {
+    // Two-state single-request KV write-back: primary K/V split by
+    // gpu_kv_positions + separate hosted KV copy billed from explicit width.
+    if (!(in.placement.host_kv_copy_bytes_per_pos > 0.0)) {
+      out.valid = false;
+      out.error = "missing host_kv_copy_bytes_per_pos for mirrored/hosted KV copy";
+      return;
     }
-    return;
+    const int64_t pk = in.shape.context_pos;
+    const int64_t endk = pk + int64_t(r);
+    const int64_t dev_pos = int64_t(std::max(0, in.placement.gpu_kv_positions));
+    const int64_t split = std::clamp(dev_pos, pk, endk);
+    gpu_wb_bytes = double(split - pk) * kv_row;
+    host_wb_bytes = double(endk - split) * kv_row + double(r) * in.placement.host_kv_copy_bytes_per_pos;
+  } else if (in.placement.write_kv_to_host) {
+    host_wb_bytes = double(r) * kv_row;
+  } else {
+    const int64_t pk = in.shape.context_pos;
+    const int64_t endk = pk + int64_t(r);
+    const int64_t dev_pos = int64_t(std::max(0, in.placement.gpu_kv_positions));
+    const int64_t split = std::clamp(dev_pos, pk, endk);
+    gpu_wb_bytes = double(split - pk) * kv_row;
+    host_wb_bytes = double(endk - split) * kv_row;
   }
 
-  out.kv_writeback_host_bytes = in.placement.write_kv_to_host ? kv_new_bytes : 0.0;
-  int wback = add_stage(ctx, "kv_writeback", WorkStage::Device::gpu, kv_new_bytes, 0, in.shape.kv_dtype);
-  out.stages[size_t(wback)].writes_kv_for_next_pass = true;
-  if (in.placement.write_kv_to_host) {
-    out.stages[size_t(wback)].device = WorkStage::Device::pcie_d2h;
-    out.stages[size_t(wback)].needs_copy_start = kv_new_bytes > 0;
+  out.kv_writeback_bytes = gpu_wb_bytes + host_wb_bytes;
+  out.kv_writeback_host_bytes = host_wb_bytes;
+  if (host_wb_bytes > 0 && gpu_wb_bytes <= 0) {
+    int wback = add_stage(ctx, "kv_writeback", WorkStage::Device::pcie_d2h, host_wb_bytes, 0, in.shape.kv_dtype);
+    out.stages[size_t(wback)].writes_kv_for_next_pass = true;
+    out.stages[size_t(wback)].needs_copy_start = true;
+    out.stages[size_t(wback)].depends_on.push_back(mixer_done);
+  } else if (host_wb_bytes > 0) {
+    int wback_gpu = add_stage(ctx, "kv_writeback", WorkStage::Device::gpu, gpu_wb_bytes, 0, in.shape.kv_dtype);
+    out.stages[size_t(wback_gpu)].writes_kv_for_next_pass = true;
+    out.stages[size_t(wback_gpu)].depends_on.push_back(mixer_done);
+    int wback_host =
+        add_stage(ctx, "kv_writeback_host", WorkStage::Device::pcie_d2h, host_wb_bytes, 0, in.shape.kv_dtype);
+    out.stages[size_t(wback_host)].writes_kv_for_next_pass = true;
+    out.stages[size_t(wback_host)].needs_copy_start = true;
+    out.stages[size_t(wback_host)].depends_on.push_back(mixer_done);
+  } else {
+    int wback = add_stage(ctx, "kv_writeback", WorkStage::Device::gpu, gpu_wb_bytes, 0, in.shape.kv_dtype);
+    out.stages[size_t(wback)].writes_kv_for_next_pass = true;
+    out.stages[size_t(wback)].depends_on.push_back(mixer_done);
   }
-  out.stages[size_t(wback)].depends_on.push_back(mixer_done);
 }
 
 }  // namespace
