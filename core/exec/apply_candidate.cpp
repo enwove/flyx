@@ -101,7 +101,7 @@ void publish_from_snapshot(const ApplyBackend::Snapshot& snap, const std::string
   out->published_quote_id = snap.quote_id;
   out->published_quote_version = snap.quote_version;
   out->published_device_free = *snap.device_free;
-  out->published_host_free = std::nullopt;
+  out->published_host_free = snap.host_total_free;
   out->published_host_pinned_free = snap.host_pinned_free;
   out->published_host_pageable_free = *snap.host_pageable_free;
   out->return_reserved = false;
@@ -162,14 +162,47 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
     override_sessions = before->committed_sessions;
   }
 
+  const bool perform_move = is_settle ? !req.another_request_open : req.move_requested;
   const std::function<bool()> barrier_cb =
       applying_path ? backend.barrier_held : std::function<bool()>([] { return true; });
 
-  bool handled = false;
   std::string apply_err;
-  const bool applied_ok = backend.memory_table->apply_plan(
-      req.reservation.quote_version, req.reservation.quote_id, barrier_cb,
-      [&](const MemoryNeeded::CandidateQuote& q, std::string* refuse_reason) -> bool {
+  bool handled = false;
+  const auto available = [](const ApplyBackend::Snapshot& snap) {
+    MemoryTable::AvailableMemory room;
+    room.free_vram_known = snap.device_free.has_value();
+    room.free_vram = snap.device_free.value_or(0);
+    room.pinned_host_budget = snap.host_pinned_free;
+    room.pageable_host_budget = snap.host_pageable_free;
+    room.total_host_budget = snap.host_total_free;
+    room.resource_version = snap.resource_version;
+    room.device_free_before_reserve = snap.device_free_before_reserve;
+    room.device_total = snap.device_total;
+    room.disk_staging_budget = snap.disk_staging_budget;
+    room.free_pinned_ram_bytes = snap.free_pinned_ram_bytes;
+    return room;
+  };
+  std::optional<QuoteRequest> sizing_request;
+  std::optional<MemoryTable::BoundSizing> sizing;
+  const auto size_at = [&](const ApplyBackend::Snapshot& snap) {
+    const auto inputs = available(snap).sizing_inputs();
+    sizing = MemoryTable::BoundSizing{inputs, backend.observe_sizing(*sizing_request, inputs)};
+  };
+  if (perform_move && backend.observe_sizing) {
+    sizing_request = backend.memory_table->issued_request_for(req.reservation.quote_id);
+    if (!sizing_request) return rejected("unknown quote_id: not issued by L2 at current epoch");
+    size_at(*before);
+  }
+
+  const auto admit = [&](const ApplyBackend::Snapshot& snap) {
+    return backend.memory_table->admit_plan(
+        req.reservation.quote_version, req.reservation.quote_id, available(snap), &apply_err,
+        is_settle, req.reservation.return_bytes, snap.device_free, snap.host_pinned_free,
+        snap.host_pageable_free, override_sessions, perform_move, nullptr, sizing ? &*sizing : nullptr);
+  };
+  const MemoryTable::AvailableMemory avail_before = available(*before);
+  const auto execute_validated_apply = [&](const MemoryNeeded::CandidateQuote& q,
+                                           std::string* refuse_reason) -> bool {
         if (!validate_quote_binding(req, q, refuse_reason)) {
           out.active = ChosenCandidate{};
           out.published_quote_version = 0;
@@ -235,9 +268,15 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
         }
         const uint64_t extra_pinned_res =
             req.reservation.pinned_ram_bytes > need->pinned ? req.reservation.pinned_ram_bytes - need->pinned : 0;
-        const uint64_t check_pinned =
+        const bool is_incremental_host = !req.reservation.pre_open && q.prior_candidate_id.has_value();
+        const uint64_t before_pinned_debit =
             need->new_pinned > UINT64_MAX - extra_pinned_res ? UINT64_MAX : need->new_pinned + extra_pinned_res;
-        if (check_pinned > 0) {
+        const uint64_t before_pageable_debit =
+            is_incremental_host ? (req.reservation.pageable_ram_bytes > need->prior_pageable
+                                       ? req.reservation.pageable_ram_bytes - need->prior_pageable
+                                       : 0)
+                                : req.reservation.pageable_ram_bytes;
+        if (before_pinned_debit > 0) {
           if (!before->host_pinned_free) {
             if (refuse_reason) {
               *refuse_reason = is_settle ? "settle pinned headroom unknown"
@@ -246,7 +285,7 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
             }
             return false;
           }
-          if (*before->host_pinned_free != UINT64_MAX && check_pinned > *before->host_pinned_free) {
+          if (*before->host_pinned_free != UINT64_MAX && before_pinned_debit > *before->host_pinned_free) {
             if (refuse_reason) {
               *refuse_reason = is_settle ? "settle pinned headroom short"
                                          : (req.reservation.pre_open ? "pre-open pinned headroom short"
@@ -255,14 +294,27 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
             return false;
           }
         }
-        if (*before->host_pageable_free != UINT64_MAX &&
-            req.reservation.pageable_ram_bytes > *before->host_pageable_free) {
+        if (*before->host_pageable_free != UINT64_MAX && before_pageable_debit > *before->host_pageable_free) {
           if (refuse_reason) {
             *refuse_reason = is_settle ? "settle pageable headroom short"
                                        : (req.reservation.pre_open ? "pre-open pageable headroom short"
                                                                    : "pageable headroom short");
           }
           return false;
+        }
+        if (before->host_total_free.has_value() && *before->host_total_free != UINT64_MAX) {
+          const uint64_t before_combined =
+              before_pinned_debit > UINT64_MAX - before_pageable_debit
+                  ? UINT64_MAX
+                  : before_pinned_debit + before_pageable_debit;
+          if (before_combined > *before->host_total_free) {
+            if (refuse_reason) {
+              *refuse_reason = is_settle ? "settle combined host headroom short"
+                                         : (req.reservation.pre_open ? "pre-open combined host headroom short"
+                                                                     : "combined host headroom short");
+            }
+            return false;
+          }
         }
 
         if (!is_settle && req.another_request_open && !req.move_requested && req.reservation.return_bytes == 0) {
@@ -296,10 +348,15 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
           return true;
         }
 
-        // Coherent admission snapshot at the move: live headroom must still
-        // equal the pre-move readback. Any drift refuses before move.
+        // Coherent admission snapshot at the move: enforce the EXACT same quote-derived peak, fence, and session
+        // checks against the final confirmed snapshot (pre-open: admission + return fence & committed_sessions;
+        // post-open move: incremental bill upload + new_workspace + session_growth + fence; settle: incremental
+        // without fence). Any unknown budget, session escalation, or peak shortfall refuses BEFORE moving.
         {
-          const std::optional<ApplyBackend::Snapshot> confirm = backend.snapshot();
+          auto sat_add = [](uint64_t a, uint64_t b) -> uint64_t {
+            return a > UINT64_MAX - b ? UINT64_MAX : a + b;
+          };
+          std::optional<ApplyBackend::Snapshot> confirm = backend.snapshot();
           if (!backend.barrier_held()) {
             if (refuse_reason) {
               *refuse_reason = is_settle ? "sole-request barrier lost before settle move: nothing settled"
@@ -307,15 +364,182 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
             }
             return false;
           }
-          if (!confirm.has_value() || *confirm != *before) {
+          if (!confirm.has_value()) {
             if (refuse_reason) {
               *refuse_reason = is_settle ? "live headroom changed before settle: nothing settled"
                                          : "live headroom changed before move: nothing moved";
             }
             return false;
           }
+          const auto same_source = [&](const ApplyBackend::Snapshot& snap) {
+            return snap.quote_version == before->quote_version && snap.quote_id == before->quote_id &&
+                   snap.candidate == before->candidate && snap.resource_version == before->resource_version;
+          };
+          if (!same_source(*confirm)) {
+            if (refuse_reason) {
+              *refuse_reason = is_settle ? "live headroom changed before settle: nothing settled"
+                                         : "live headroom changed before move: nothing moved";
+            }
+            return false;
+          }
+          if (sizing && available(*confirm).sizing_inputs() != sizing->inputs) {
+            size_at(*confirm);
+            auto after_sizing = backend.snapshot();
+            if (!backend.barrier_held() || !after_sizing || !same_source(*after_sizing) ||
+                !available(*after_sizing).sizing_inputs().same_device_room(sizing->inputs)) {
+              if (refuse_reason) *refuse_reason = "live headroom changed during final sizing: nothing moved";
+              return false;
+            }
+            if (available(*after_sizing).sizing_inputs() != sizing->inputs) {
+              if (!admit(*confirm)) {
+                if (refuse_reason) *refuse_reason = apply_err;
+                return false;
+              }
+              size_at(*after_sizing);
+            }
+            confirm = std::move(after_sizing);
+          }
+          if (!confirm->device_free.has_value() || !confirm->host_pageable_free.has_value() ||
+              (before->host_pinned_free.has_value() && !confirm->host_pinned_free.has_value()) ||
+              (before->host_total_free.has_value() && !confirm->host_total_free.has_value())) {
+            if (refuse_reason) {
+              *refuse_reason = is_settle ? "confirmed pre-settle budgets became unknown: nothing settled"
+                                         : "confirmed pre-move budgets became unknown: nothing moved";
+            }
+            return false;
+          }
+          if (sizing && !admit(*confirm)) {
+            if (refuse_reason) *refuse_reason = apply_err;
+            return false;
+          }
+          std::optional<MemoryNeeded::CandidateQuote::MemoryToReserve> confirm_need;
+          uint64_t peak_device_need = 0;
+          uint64_t pre_shrink_need = 0;
+          uint64_t post_shrink_avail = *confirm->device_free;
+          if (!is_settle && req.reservation.pre_open) {
+            if (confirm->committed_sessions < 1) {
+              if (refuse_reason) *refuse_reason = "pre-open confirmed snapshot missing committed load session";
+              return false;
+            }
+            if (q.committed_sessions < confirm->committed_sessions) {
+              if (refuse_reason) {
+                *refuse_reason = "quote committed_sessions below confirmed committed load requirement";
+              }
+              return false;
+            }
+            if (req.reservation.committed_sessions < confirm->committed_sessions) {
+              if (refuse_reason) {
+                *refuse_reason = "reservation committed_sessions below confirmed committed load requirement";
+              }
+              return false;
+            }
+            confirm_need =
+                q.memory_to_reserve(refuse_reason, std::max(confirm->committed_sessions, q.committed_sessions));
+            if (!confirm_need) return false;
+            if (req.reservation.full_context_bytes < confirm_need->quoted_context_bytes) {
+              if (refuse_reason) {
+                *refuse_reason = "under-reserved confirmed pre-open: full_context_bytes below quoted context";
+              }
+              return false;
+            }
+            if (req.reservation.return_bytes < confirm_need->return_fence) {
+              if (refuse_reason) *refuse_reason = "under-reserved confirmed pre-open: return_bytes below quote";
+              return false;
+            }
+            if (req.reservation.device_bytes < confirm_need->device_admission) {
+              if (refuse_reason) *refuse_reason = "insufficient confirmed device reservation: below quote need";
+              return false;
+            }
+            if (req.reservation.pinned_ram_bytes < confirm_need->pinned ||
+                req.reservation.pageable_ram_bytes < confirm_need->pageable) {
+              if (refuse_reason) *refuse_reason = "insufficient confirmed host reservation: below quote need";
+              return false;
+            }
+            const uint64_t fence = std::max(req.reservation.return_bytes, confirm_need->return_fence);
+            const uint64_t dev_adm = std::max(req.reservation.device_bytes, confirm_need->device_admission);
+            peak_device_need = sat_add(dev_adm, fence);
+            pre_shrink_need = peak_device_need;
+          } else {
+            if (!q.upload_bytes.has_value()) {
+              if (refuse_reason) {
+                *refuse_reason = is_settle ? "unknown upload_bytes at confirm: nothing settled"
+                                           : "unknown upload_bytes at confirm: nothing moved";
+              }
+              return false;
+            }
+            confirm_need = q.memory_to_reserve(refuse_reason);
+            if (!confirm_need) return false;
+            pre_shrink_need = sat_add(*q.upload_bytes, confirm_need->session_growth_bytes);
+            const uint64_t inc = sat_add(pre_shrink_need, confirm_need->new_workspace_bytes);
+            const uint64_t fence =
+                is_settle ? 0 : std::max(req.reservation.return_bytes, confirm_need->return_fence);
+            if (is_settle) pre_shrink_need = inc;
+            peak_device_need = sat_add(inc, fence);
+            if (!is_settle && q.borrow_target.has_value() && *confirm->device_free != UINT64_MAX) {
+              post_shrink_avail = sat_add(*confirm->device_free, q.download_bytes.value_or(0));
+            }
+          }
+          if (*confirm->device_free != UINT64_MAX &&
+              (pre_shrink_need > *confirm->device_free || peak_device_need > post_shrink_avail)) {
+            if (refuse_reason) {
+              *refuse_reason = is_settle ? "settle confirmed incremental peak device headroom short"
+                                         : (req.reservation.pre_open
+                                                ? "pre-open confirmed device headroom short for peak + return fence"
+                                                : "confirmed incremental peak device headroom short");
+            }
+            return false;
+          }
+          const uint64_t extra_confirm_pinned =
+              req.reservation.pinned_ram_bytes > confirm_need->pinned
+                  ? req.reservation.pinned_ram_bytes - confirm_need->pinned
+                  : 0;
+          const uint64_t need_pinned =
+              confirm_need->new_pinned > UINT64_MAX - extra_confirm_pinned
+                  ? UINT64_MAX
+                  : confirm_need->new_pinned + extra_confirm_pinned;
+          const uint64_t total_need_pageable = std::max(req.reservation.pageable_ram_bytes, confirm_need->pageable);
+          const uint64_t need_pageable =
+              is_incremental_host ? (total_need_pageable > confirm_need->prior_pageable
+                                         ? total_need_pageable - confirm_need->prior_pageable
+                                         : 0)
+                                  : total_need_pageable;
+          if (need_pinned > 0) {
+            if (!confirm->host_pinned_free) {
+              if (refuse_reason) {
+                *refuse_reason = is_settle ? "settle pinned headroom unknown"
+                                           : (req.reservation.pre_open ? "pre-open pinned headroom unknown"
+                                                                       : "pinned headroom unknown");
+              }
+              return false;
+            }
+            if (*confirm->host_pinned_free != UINT64_MAX && need_pinned > *confirm->host_pinned_free) {
+              if (refuse_reason) {
+                *refuse_reason = is_settle ? "settle pinned headroom short"
+                                           : (req.reservation.pre_open ? "pre-open pinned headroom short"
+                                                                       : "pinned headroom short");
+              }
+              return false;
+            }
+          }
+          if (*confirm->host_pageable_free != UINT64_MAX && need_pageable > *confirm->host_pageable_free) {
+            if (refuse_reason) {
+              *refuse_reason = is_settle ? "settle pageable headroom short"
+                                         : (req.reservation.pre_open ? "pre-open pageable headroom short"
+                                                                     : "pageable headroom short");
+            }
+            return false;
+          }
+          if (confirm->host_total_free.has_value() && *confirm->host_total_free != UINT64_MAX &&
+              sat_add(need_pinned, need_pageable) > *confirm->host_total_free) {
+            if (refuse_reason) {
+              *refuse_reason = is_settle ? "settle combined host headroom short"
+                                         : (req.reservation.pre_open ? "pre-open combined host headroom short"
+                                                                     : "combined host headroom short");
+            }
+            return false;
+          }
         }
-        if (!backend.move) {
+        if (!backend.move && !backend.move_with_sizing) {
           if (refuse_reason) {
             *refuse_reason =
                 is_settle ? "no backend move entry: nothing settled" : "no backend move entry: nothing moved";
@@ -330,7 +554,9 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
           return false;
         }
 
-        const int rc = backend.move();
+        const int rc = backend.move_with_sizing
+                           ? backend.move_with_sizing(sizing ? sizing->inputs : MemoryTable::SizingInputs{})
+                           : backend.move();
         if (rc == 1 || rc == 2) {
           const bool intact = backend.verify_old();
           if (!intact || !backend.barrier_held()) {
@@ -380,43 +606,44 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
           handled = true;
           return true;
         }
-        if (!(after->quote_version > before->quote_version)) {
-          out = isolated(is_settle ? "settle epoch not strictly advanced: possibly torn, nothing committable"
-                                   : "post-move epoch not strictly advanced: possibly torn, nothing committable");
-          handled = true;
-          return true;
-        }
-        if (!after->candidate.present || after->candidate.candidate_id != req.desired.candidate_id) {
-          out = isolated(is_settle ? "settle backend candidate mismatch: possibly torn, nothing committable"
-                                   : "post-move backend candidate mismatch: possibly torn, nothing committable");
-          handled = true;
-          return true;
-        }
-        if (after->quote_id != q.quote_id) {
-          out = isolated(is_settle ? "settle backend quote_id mismatch: possibly torn, nothing committable"
-                                   : "post-move backend quote_id mismatch: possibly torn, nothing committable");
-          handled = true;
-          return true;
-        }
-        if (!after->device_free || !after->host_pageable_free ||
-            (before->host_pinned_free.has_value() && !after->host_pinned_free.has_value())) {
-          out = isolated(is_settle ? "settle budget missing" : "post-move budget missing");
-          handled = true;
-          return true;
+        using Observation = MemoryTable::ApplyObservation;
+        const std::string candidate_id = after->candidate.present ? after->candidate.candidate_id : std::string{};
+        switch (MemoryTable::verify_applied_plan(q, after->quote_version, candidate_id, after->quote_id,
+                                                 available(*after), before->host_pinned_free.has_value())) {
+          case Observation::stale_epoch:
+            out = isolated(is_settle ? "settle epoch not strictly advanced: possibly torn, nothing committable"
+                                     : "post-move epoch not strictly advanced: possibly torn, nothing committable");
+            handled = true;
+            return true;
+          case Observation::wrong_candidate:
+            out = isolated(is_settle ? "settle backend candidate mismatch: possibly torn, nothing committable"
+                                     : "post-move backend candidate mismatch: possibly torn, nothing committable");
+            handled = true;
+            return true;
+          case Observation::wrong_quote:
+            out = isolated(is_settle ? "settle backend quote_id mismatch: possibly torn, nothing committable"
+                                     : "post-move backend quote_id mismatch: possibly torn, nothing committable");
+            handled = true;
+            return true;
+          case Observation::unknown_room:
+            out = isolated(is_settle ? "settle budget missing" : "post-move budget missing");
+            handled = true;
+            return true;
+          case Observation::verified:
+            break;
         }
         publish_from_snapshot(*after, is_settle ? "return settled and verified" : "moved and verified", &out);
         handled = true;
         return true;
-      },
-      &apply_err,
-      is_settle,
-      req.reservation.return_bytes,
-      *before->device_free,
-      before->host_pinned_free,
-      *before->host_pageable_free,
-      override_sessions);
+      };
 
-  if (!applied_ok) return rejected(apply_err);
+  const std::optional<MemoryNeeded::CandidateQuote> resolved = backend.memory_table->apply_plan(
+      req.reservation.quote_version, req.reservation.quote_id, barrier_cb(), avail_before, &apply_err,
+      is_settle, req.reservation.return_bytes, before->device_free, before->host_pinned_free,
+      before->host_pageable_free, override_sessions, nullptr, sizing ? &*sizing : nullptr);
+  if (!resolved) return rejected(apply_err);
+  if (!barrier_cb()) return rejected("sole-request barrier lost during quote re-verification: nothing moved");
+  if (!execute_validated_apply(*resolved, &apply_err)) return rejected(apply_err);
   if (!handled) return rejected("apply_plan did not produce an outcome");
   return out;
 }
@@ -472,7 +699,23 @@ PreparedReturnApply prepare_return_apply_request(const ReturnHandoffInput& in, c
   if (in.return_fence_bytes > 0) req.return_bytes = in.return_fence_bytes;
 
   std::string quote_err;
-  const std::optional<MemoryNeeded> fresh = backend.memory_table->memory_needed(req, &quote_err);
+  MemoryTable::AvailableMemory avail;
+  avail.free_vram_known = snap->device_free.has_value();
+  avail.free_vram = snap->device_free.value_or(0);
+  avail.pinned_host_budget = snap->host_pinned_free;
+  avail.pageable_host_budget = snap->host_pageable_free;
+  avail.total_host_budget = snap->host_total_free;
+  avail.resource_version = snap->resource_version;
+  avail.device_free_before_reserve = snap->device_free_before_reserve;
+  avail.device_total = snap->device_total;
+  avail.disk_staging_budget = snap->disk_staging_budget;
+  avail.free_pinned_ram_bytes = snap->free_pinned_ram_bytes;
+  std::optional<MemoryTable::ObservedCandidateSizing> dyn_obs;
+  if (backend.observe_sizing) {
+    dyn_obs = backend.observe_sizing(req, avail.sizing_inputs());
+  }
+  const std::optional<MemoryNeeded> fresh =
+      backend.memory_table->memory_needed(req, avail, &quote_err, nullptr, dyn_obs ? &*dyn_obs : nullptr);
   if (!fresh || fresh->candidates.empty()) {
     return fail("post-outward return re-quote failed: " +
                 (quote_err.empty() ? std::string("no return bill issued") : quote_err));
@@ -526,6 +769,23 @@ PreparedReturnApply prepare_return_apply_request(const ReturnHandoffInput& in, c
   out.request.another_request_open = in.another_request_open;
   out.ok = true;
   return out;
+}
+
+bool check_borrow_target_for_step_b(const std::optional<std::string>& borrow_target,
+                                    std::string* refuse_reason) {
+  auto refuse = [&](const std::string& reason) {
+    if (refuse_reason) *refuse_reason = reason;
+    return false;
+  };
+  if (!borrow_target.has_value()) return true;
+  const std::string encoded = borrow_target_to_id_text(*borrow_target);
+  const auto decoded = borrow_target_from_id_text(encoded);
+  if (!decoded.has_value() || *decoded != *borrow_target)
+    return refuse("borrow_target encoding not round-trip clean");
+  // Step A: any present borrow_target refuses; Step B enables it once Track D
+  // (borrow/return atomicity) lands, against this same encoding.
+  return refuse(
+      "borrowing is not supported in PR 4 Step A (deferred to Step B / Track D): candidate carries borrow_target");
 }
 
 }  // namespace flyx::plan
