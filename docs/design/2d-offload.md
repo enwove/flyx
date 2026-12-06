@@ -11,8 +11,17 @@ behavior: every new speed-table, layer-work, ranking, and lookup structure is
 CPU-only in PR 1, and default output plus default telemetry stay
 byte-identical.
 
-Related documents: [architecture](architecture.md),
+Related documents: [offload-plan](offload-plan.md), [architecture](architecture.md),
 [weight offload](weight-offload.md#prefill-loans), [numerics](numerics.md).
+
+> Note: [offload-plan](offload-plan.md) specifies the `OffloadPlan`, `PlanTable`
+> (K-survivor cell closure + bisection), `pick_offload_plan`, `PickedPlan`,
+> `NoPlanReason`, `PickScratch`, `BakedState`, `CandidateSource`, `PassPricer`,
+> `MoveCost`, `WorkKey`, `BatchKind`, and `ExpertTouchSource` model that
+> supersedes the earlier request-level `Placement` / `BestCandidateTable` /
+> `pick_candidate` / `PlacementChangeQuote` / `RequestWork` / `uniform_estimate`
+> draft types below. [Section 15](#15-owner-approved-planner-interface-contract-2026-12-05) stays the outer
+> L2/L3/L4 contract.
 
 ---
 
@@ -31,13 +40,14 @@ stage times live in `SpeedTable` (L1, `core/plan/speed_table.h`); optional
 nominal peak rates live separately in `DiagnosticPeakRates` on `RankInputs`
 solely for `MeasuredTimeDiff` diagnosis (zero effect on timing, ranking, gates,
 authorization, or lookup keys). L3 takes work and `SpeedTable` and schedules
-dependent stages in execution order. L2 quotes bytes, fit, and switch
-feasibility per candidate (fake in PR 1; PR 2 owns `MemoryTable`, which will
-issue `CandidateQuote`). L3 combines work with `SpeedTable` through
-dependency-ordered stage scheduling, refuses any unmeasured compute stage scope
-(no roofline fallback), ranks, and serves microsecond lookups from an immutable
-`BestCandidateTable` via `pick_candidate`. L4 applies the winning quote. Only
-measurements (or provable conservative bounds) authorize execution.
+dependent stages in execution order. L2 quotes bytes, fit, and move
+feasibility per candidate (`MemoryTable` issues `CandidateQuote`, enumerated
+into `QuotedCandidate` via `CandidateSource`). L3 combines work with `SpeedTable`
+through dependency-ordered stage scheduling (`PassPricer::pass_time` /
+`passes_time` + `MoveCost::ms`), refuses any unmeasured compute stage scope
+(no roofline fallback), builds the K-survivor bisection table (`PlanTable`), and
+serves microsecond lookups via `pick_offload_plan`. L4 applies the winning
+quote. Only measurements (or provable conservative bounds) authorize execution.
 
 Every executed pass used to need its own complete scoped timing; now complete
 model inputs (`Model::layer_work` + scoped pass/interval quotes + scoped
@@ -94,16 +104,17 @@ physics contradiction), while still recording the `combined_steps`
 |---|---|---|
 | Per-layer work `layer_work` (model code, `models/`) | Given L2 placement, rows `r`, context position `p`, and per-expert rows: the ordered dependent stages, each with device, precision, kernel, bytes, flops, and explicit cross-pass flags | Hardware rates; placement decisions |
 | L1 `SpeedTable` (`core/plan/speed_table.h`) | Scoped measured stage times (`measured_stage_ms` with threads, devices, kernels, spread) plus measured transfer rates (`pcie`, `disk_read_bytes_per_ms`, `shared_ram_bytes_per_ms`) and fixed costs (`copy_start_ms`, `sync_ms`, `graph_capture_ms`) | Fit; choices; peak-rate roofline guesses |
-| L2 MemoryTable (PR 2 owns it; PR 1 defines `CandidateQuote`) | Bytes, fit, and switch feasibility per candidate; one immutable `(epoch, quote_id)` binding every executed edge (PR 1's minimal pricing input `CandidateQuote`) | Speed |
-| L3 ranking (`core/plan/rank_candidates.h`) | Dependency-ordered pricing (time from measurement only; optional `DiagnosticPeakRates` for `MeasuredTimeDiff` only), ordering, anti-flap, `BestCandidateTable` / `pick_candidate` | Layer-kind branches (zero `if kind` in L3); device access; roofline fallbacks |
-| L4 `apply_candidate` | Applies the chosen candidate under its quote | Re-ranking |
+| L2 MemoryTable (`core/plan/memory_table.h`, `CandidateSource`) | Bytes, fit, per-layer upload quotes (`LayerUploadQuote`), and residency move bytes per candidate (`CandidateQuote` / `QuotedCandidate`) | Speed |
+| L3 pricing & table (`core/plan/pass_pricer.h`, `core/plan/move_cost.h`, `core/plan/plan_table.h`) | Dependency-ordered pricing (time from measurement only; optional `DiagnosticPeakRates` for `MeasuredTimeDiff` only), unit pricing, K-survivor cell closure (`PlanTable`), `pick_offload_plan` | Layer-kind branches (zero `if kind` in L3); device access; roofline fallbacks |
+| L4 `apply_candidate` | Applies the chosen `OffloadPlan` under its L2 quote | Re-ranking |
 
 L1 (`SpeedTable`) and L2 are parallel inputs that never depend on each other;
 only L3 combines them. Optional `DiagnosticPeakRates` (`diagnostic_peaks` on
 `RankInputs`) is diagnostic-only and never enters `SpeedTable` or
-`BestCandidateTable` / `PickQuery` keys. Routing statistics (`ExpertRowCounts`,
+`PlanTable` / `WorkKey` keys. Routing statistics (`ExpertRowCounts`,
 `rows_per_expert`) are not time and live outside both, filled while running and
-estimated uniformly before any sample exists. The old `StartupMeasurements` is
+bounded conservatively by the Section-6 physical upper bound (`ExpertTouchSource::physical_bound`,
+tightened for pricing by >=2-unit mean series). The old `StartupMeasurements` is
 replaced by `SpeedTable` and is gone.
 
 ### What each removed rule guaranteed, and what guarantees it now
@@ -150,37 +161,27 @@ or the quote: measured stage times, transfer rates, and fixed costs live solely
 in `SpeedTable` (optional peak rates live in `DiagnosticPeakRates` for
 diagnostics only).
 
-A `Placement` fixes `gpu_layers`, `gpu_experts_per_layer`, `rows_per_pass`,
-`order` (`PrefillOrder`: `pass_by_pass` / `layer_by_layer`), `cold_path`
-(`ColdExpertPath`: `gpu_reads_ram` / `gpu_and_cpu` / `cpu`),
-`gpu_kv_positions`, `cpu_attention_positions`, `device_positions`,
-`hosted_copies`, and `kv_full_precision_rows`.
+An `OffloadPlan` fixes `experts_per_layer`, `rows_per_pass`, `order`
+(`PrefillOrder`: `pass_by_pass` / `layer_by_layer`), `cold_path`
+(`ColdExpertPath`: `gpu_reads_ram` / `gpu_and_cpu` / `cpu`), and
+`own_row_buffers`, while per-layer whole-layer residency (`gpu_layers`) and
+KV boundaries (`kv_device_positions`) live in `BakedState::residency`
+(`LayerResidency`).
 
-A prefill phase carries one scoped `PassWorkQuote` per pass: its rows,
-context position, and that pass's OWN layers with their true rows and
-context positions. The passes must cover the exact prompt span
-`[reused_prefix, reused_prefix + prompt_rows)` with zero gaps and zero
-overlaps; L3 prices each pass's own work, never replays pass 0's work for a
-tail chunk. A decode phase carries one scoped `DecodeIntervalQuote` per
-interval: its context span, round width, speculative yield
-`tokens_per_round`, and that interval's OWN layers. The intervals must cover
-the exact decode span; L3 prices each interval's round directly from its own
-layers and sums `(round_ms / tokens_per_round)` over the span, never
-extrapolating one decode round.
+Unit pricing (`price` / `price_detailed` in `core/plan/price.h`) prices one unit
+for a `WorkKey` (`BatchKind` + `rows` + `context_length` for `single`, or
+`std::span<const RequestShape>` for `fused_decode`) via
+`split_passes` + `PassPricer::passes_time` + `MoveCost::ms` around the unit's
+complete pass list, including hot resident expert GEMMs (`r * top_k - T`) and
+cold non-resident expert work (`D, T`).
 
-A `PlacementChangeQuote` proves feasibility directionally: coexistence peak, the
-download (GPU to host) and upload (host to GPU) weight moves, the return
-reservation, and — where KV does not stay in place — the KV download, KV
-upload, and KV staging sizes (unknown KV is never confused with 0 KV).
-Measured elapsed time prices the edge directly; otherwise the moves price on
-their directional PCIe queues plus copy starts and the staging on host RAM.
+Move cost (`MoveCost` in `core/plan/move_cost.h`) prices `move(R0 -> P)` and
+`move(P -> R0)` using `residency_change_ms` on L2's `evict_bytes` and
+`reload_bytes`, charging `graph_capture_ms` once when the destination plan
+lacks a cached graph or the move invalidates graphs (never double-charged on
+same-residency return).
 Weight streaming waits on an L2-quoted `buffer_count` (`std::optional<int>`):
 a missing or zero count refuses where any stage waits for a buffer.
-
-Post-prefill change re-quotes: if resources or the source placement move
-after prefill, L2 issues a NEW `(epoch, quote_id)` re-pricing remaining
-decode, the switch peak, and the return reservation, and re-checking the
-gates. The old quote is never rewritten in place (`quote_decode_again_after_prefill`).
 
 ---
 
@@ -344,8 +345,9 @@ costs (`PcieRates pcie`, `SpeedTableValue disk_read_bytes_per_ms`,
 `DiagnosticPeakRates` (`diagnostic_peaks` on `RankInputs`, optional) carries
 nominal `vram_bytes_per_ms`, `gpu_flops_per_ms` (at `gpu_flops_dtype`),
 `ram_bytes_per_ms`, and `cpu_flops_per_ms` (at `cpu_flops_dtype`) solely for
-`MeasuredTimeDiff` diagnosis. `ExpertRowCounts::uniform_estimate` (outside
-both) spreads `rows * top_k / experts` per expert until router samples arrive.
+`DiagnosticPeakRates` diagnosis. `ExpertTouchSource::physical_bound` provides
+the sole upper bound for fit/buffers/workspace (`uniform_estimate` is deleted),
+while `expert_touch` prices from >=2-unit router means clipped by `physical_bound`.
 
 `measured_stage_ms` matching: same phase, device, precision, kernel, placement
 key, exact observed context/rows point, execution shape (`cpu_threads`, dtype,
@@ -411,27 +413,24 @@ non-finite input (in particular a negative `estimate_error_ms`) invalidates
 instead of passing. Nailed by three cases: short requests never switch,
 mid-request bucket crossings switch once, no switch back afterwards.
 
-`BestCandidateTable` is the immutable background table keyed by the full
-key: `speed_table_version`, `quote_epoch` (uniform across every entry, `> 0`),
-`cpu_threads`, `current_placement`, workload (`prompt_rows`, `reused_prefix`,
-`remaining_decode_tokens`) inside the exact range `[min_prompt_rows,
-max_prompt_rows]`, and ALL THREE gates (`min_tokens_per_second` plus both
-relative bars): a lower floor never serves a higher one, and out-of-range
-prompts never clamp. Each run and piece binds its originating input key and
-quote authority at ranking time; mismatched runs or pieces invalidate the table
-rather than relabeling with the builder's key. It holds exact evaluations only:
-a single run builds `[prompt_rows, prompt_rows]` exactly; offline runs keep
-each run's own exact costs with no interpolation between evaluated lengths
-(unevaluated lengths refuse); offline-proven linear pieces (`CandidateCostPiece`
-intervals `[prompt_lo, prompt_hi]`) form the EXACT geometric lower envelope at
-every integer prompt length. Every candidate that is strictly cheapest anywhere
-— including interior winners — survives, in buckets of at most 4 exact
-segments (subdivided where needed), with each segment's own proven authorization
-(never carried across intervals). `pick_candidate` verifies the full key
-(excluding any diagnostic peak rates), jumps to the bucket, returns the exact
-interval winner with its `(epoch, quote_id)`, a valid flag or invalidation
-reason, and a bounded `steps_taken` (`<= kPickMaxSteps`): full-key
-invalidation, no full scan, no line fitting, zero heap allocations, `noexcept`.
+`PlanTable` (`core/plan/plan_table.h`) is the immutable background 2D cell-bisection
+table with K-survivor closure for `BatchKind::single` (one table per distinct
+per-layer KV split among the open sessions), invalidating whenever `BakedState`
+(`R0` per-layer residency, open session KV layouts, `MemoryTable` version,
+`SpeedTable` version, `cpu_threads`, drafter config, `cached_graph_plans`) changes.
+Initial cell edges combine branch points reported by `split_passes` and each
+model's `layer_work` (including shifted later-pass scopes) with measured series
+breakpoints so the `KernelScope` set is constant and candidate prices are
+monotone inside every cell. Each cell keeps up to `K = max(1, floor(budget / t_price))`
+proven survivors (`price(lo) <= best_hi`, sorted by `(price_lo, candidate_index)`),
+bisecting on the larger span down to `1x1`. `BatchKind::fused_decode` has no
+table and no `(R, A)` key: `pick_offload_plan(table, key, scratch)` prices the
+stay cold paths (width equal to launch rows, never split) and any move candidate
+whose round-trip move cost is below the best stay price directly from
+`WorkKey::requests` (`std::span<const RequestShape>`) into caller-owned
+`PickScratch` with zero allocation. `pick_offload_plan` returns
+`PickedPlan { plan, no_plan }`, with explicit `NoPlanReason` refusal and zero
+clamping or fallback.
 
 ---
 
@@ -464,57 +463,49 @@ Types are `CamelCase`; fields, functions, and files are `snake_case`. No
 | `SpeedTable` | Scoped measured stage times (`measured_stage_ms`), typed 1D `measurement_series` (`MeasurementSeries`), plus measured transfer rates and fixed costs (`pcie`, `disk_read_bytes_per_ms`, `shared_ram_bytes_per_ms`, `copy_start_ms`, `sync_ms`, `graph_capture_ms`); replaces `StartupMeasurements` |
 | `MeasurementSeries` | Typed 1D series fixing every timing input except one size axis (`varies`: `rows`, `context_length`, or `bytes`); entries with identical scope keys merge into one logical series and invalidate all inferred bounds if any pair violates rule (a) or (b) |
 | `LogicalMeasurementSeries` / `SeriesContradiction` / `TwoRuleSeriesBound` | Merged per-scope-key series index (`build_measurement_series_index`) and shared two-rule bound evaluator (`evaluate_two_rule_series_bound`) |
-| `HostMemoryClass` (`pinned` / `pageable`) | Host memory class scoping transfer series (`MeasurementSeries::host_memory_class`), switch moves (`PlacementChangeQuote`), and replacement stage bills (`BoundStageBill`) |
-| `IssuedQuote` | Plain L2 quote reference minted through checked `issue()` factories; replacement quotes bind exact edge (including transfer memory classes), `decode_intervals`, `decode_rows`, and `PhaseQuote`/stage bills (including `host_memory_class`); apply-time authority comes from L2's live re-validation in `check_plan` / `apply_plan` |
-| `DiagnosticPeakRates` | Optional nominal peak rates (`diagnostic_peaks` on `RankInputs`) for `MeasuredTimeDiff(formula)` diagnosis only; never used in timing, ranking, gates, authorization, or lookup keys |
-| `TimeCountedBy` (`measurement` / `physics_estimate` / `unknown`) | How a scoped value was established (kept for compatibility) |
-| `SpeedTableValue` | One labeled scoped value (kept for compatibility) |
-| `BytesCountedBy` (`backend_formula` / `measurement` / `estimate`) | How bytes, routing, or access counts were established |
+| `HostMemoryClass` (`pinned` / `pageable`) | Host memory class scoping transfer series (`MeasurementSeries::host_memory_class`), `LayerUploadQuote::weight_pageable_host`, and `LayerPlacementInput::weight_pageable_host` |
+| `QuoteIssuer` / `QuoteIssuerTestAccess` | Sealed (`final`, private ctor/methods) L2 quote authority in `MemoryTable`; apply-time authority comes from L2's live re-validation in `check_plan` / `apply_plan` |
+| `DiagnosticPeakRates` | Optional nominal peak rates for `MeasuredTimeDiff(formula)` diagnosis only |
+| `TimeCountedBy` (`measurement` / `physics_estimate` / `unknown`) | How a scoped value was established |
+| `SpeedTableValue` | One labeled scoped value |
+| `BytesCountedBy` (`backend_formula` / `measurement` / `estimate` / `bound`) | How bytes, routing, or access counts were established (`bound` proves physical / two-rule bounds) |
 | `WorkPhase` (`prefill` / `decode`) | Which phase a sample or quote prices |
 | `ColdExpertPath` (`gpu_reads_ram` / `gpu_and_cpu` / `cpu`) | Which device computes an offloaded expert's work |
-| `PrefillOrder` (`pass_by_pass` / `layer_by_layer`) | Which order a candidate's prefill passes run in |
-| `Placement` | One phase's placement (`prefill` / `decode` per candidate) |
-| `PassWorkQuote` | One prefill pass's own scoped layers, rows, and context |
-| `DecodeIntervalQuote` | One decode interval's own scoped layers, span, width, and yield |
-| `PlacementChangeQuote` | One directed, proven-feasible placement change |
-| `CandidateQuote` | ONE candidate's minimal pricing input under one `(epoch, quote_id)` |
-| `RequestWork` | The workload a ranking prices (prompt rows, reused prefix, decode tokens) |
-| `SpeedLimits` | The three execution gates (decode floor plus two chat bars) |
-| `SwitchSaving` | The validated next-stretch anti-flap evaluation |
-| `CandidateCostPiece` | One proven exact linear cost interval of one candidate |
-| `BestCandidateTable` | Immutable background lookup table of exact envelope intervals |
-| `RankedRun` | One offline evaluation point (prompt length plus its ranking) |
+| `PrefillOrder` (`pass_by_pass` / `layer_by_layer`) | Which order a candidate's passes run in |
+| `OffloadPlan` | One unit execution plan (`experts_per_layer`, `rows_per_pass`, `cold_path`, `order`, `own_row_buffers`); replaces `Placement` |
+| `BakedState` | State baked into a `PlanTable` build (`residency`, `session_kv_layouts`, versions, `cpu_threads`, `drafter_config`, `split_rules`, `layer_static`, `layer_upload_quotes`, `move_bytes`, `cached_graph_plans`) |
+| `LayerResidency` | Per-layer residency (`dense_on_device`, `resident_experts`, `kv_device_positions`) |
+| `BatchKind` (`single` / `fused_decode`) | Discrete batch kind on `WorkKey`, `MeasurementSeries`, `TimeSource`, `PassPricer`, and `PlanTable` |
+| `WorkKey` / `RequestShape` | Unit lookup key (`kind`, `rows`, `context_length` for `single`, `std::span<const RequestShape>` for `fused_decode`) constructed by `make_work_key` / `make_single_key` |
+| `CandidateSource` / `QuotedCandidate` | Enumerates unit candidates (`OffloadPlan`, `fits`, `evict_bytes`, `reload_bytes`, return move quotes, per-layer `LayerTrafficOverlay`) from `BakedState` and `MemoryTable` |
+| `PassRules` / `PassShape` / `PassList` / `PassStep` | Hard pass-splitting rules, branch points, and outputs shared by `split_passes` / `next_prefill_pass` between pricing and executor |
+| `PassPricer` / `PricedTime` / `MoveCost` | Pure unit pass-list and residency-move pricers (`passes_time`, `pass_time`, `ms`, `proven`) |
+| `ExpertTouchSource` / `ExpertTouch` / `ExpertTouchPoint` | Physical bound (`physical_bound`), >=2-unit exact-width mean series (`expert_touch`), and `bound_rows_per_expert` (hot + cold expert rows) |
+| `PlanTable` / `PlanCell` / `CellSurvivor` / `CellDropped` | K-survivor 2D cell-bisection lookup table (`single`) and tableless exact zero-alloc pricer (`fused_decode`) built by `PlanTable::build` |
+| `PickedPlan` / `NoPlanReason` / `PickScratch` | Refusal-capable lookup return (`pick_offload_plan`), explicit refusal enum (`none`, `no_table`, `wrong_batch_kind`, `rows_out_of_range`, `context_out_of_range`, `launch_too_wide`), and caller-owned zero-alloc scratch |
+| `CandidateQuote` | L2 candidate quote under one `(epoch, quote_id)` |
 | `ExpertRowCounts` | Routing: rows per expert per layer |
-| `LayerWork` | One layer's ordered dependent stages plus inspectable accounting |
-| `LayerDims` | One layer's shared geometry for the per-block-kind formulas |
+| `LayerWork` / `LayerDims` | One layer's ordered dependent stages and shared geometry |
 
 | Field / function (snake_case) | Meaning |
 |---|---|
-| `layer_work` | Each layer kind's formula in its model code (shared per-block-kind formulas in `models/layer_work.h`) |
-| `build_layer_work` | The shared full-layer assembly from one `LayerDims` |
-| `shared_ram_bytes_per_ms` | Concurrent host-RAM bandwidth for event-driven sharing |
-| `make_placement_id` | The placement id string for a `Placement` |
-| `quote_decode_again_after_prefill` | Re-prices remaining decode under a NEW `(epoch, quote_id)` |
-| `picked_candidate` | The winning table entry for a `PickResult` |
-| `all_stage_times_measured` | Every executed stage priced by measurement or proven bound |
-| `remaining_decode_tokens` | The shortest justified remaining decode remainder |
-| `vram_bytes_per_ms` / `gpu_flops_per_ms` / `ram_bytes_per_ms` / `cpu_flops_per_ms` | Optional diagnostic peak rates on `DiagnosticPeakRates` only (never price candidates) |
-| `copy_start_ms` / `sync_ms` / `graph_capture_ms` | Launch / join / graph-recapture fixed costs |
-| `measured_stage_ms` / `measurement_series` | Staged exact/block samples and typed 1D measurement series collected while running |
-| `observed_rows` / `observed_context_pos` / `observed_context_end` | Exact observed point coordinates when a `MeasuredStageSample` declares a wider span (legacy `is_proven_conservative_bound` deleted) |
-| `host_memory_class` / `link_id` / `bytes` | Transfer-series scope (`pinned`/`pageable`, optional link id) and point size on `MeasurementSeries` (`varies = bytes`) |
-| `download_memory_class` / `upload_memory_class` / `kv_download_memory_class` / `kv_upload_memory_class` | Per-transfer `HostMemoryClass` on `PlacementChangeQuote` (bound into `IssuedQuote`) |
-| `build_measurement_series_index` / `evaluate_two_rule_series_bound` | Merges identically-keyed `MeasurementSeries` + `PcieRates` points and computes conservative two-rule bounds |
+| `layer_work` / `build_layer_work` | Each layer kind's formula (`models/layer_work.h`) |
+| `layer_inputs_for` | Maps `(OffloadPlan, BakedState, layer)` into `LayerPlacementInput` |
+| `split_passes` / `next_prefill_pass` | Shared prefill & unit pass splitter |
+| `pass_time` / `passes_time` / `price` / `price_detailed` / `price_fused` | Pass-list and unit composition pricers |
+| `stage_ms` / `pcie_transfer_ms` / `residency_change_ms` | L1 series lookups on `TimeSource` |
+| `pick_offload_plan` / `find_cell` | Microsecond `PlanTable` lookup (replaces `pick_candidate`) |
+| `shared_ram_bytes_per_ms` / `copy_start_ms` / `sync_ms` / `graph_capture_ms` | Concurrent host-RAM bandwidth and fixed costs |
+| `measured_stage_ms` / `measurement_series` | Staged exact/block samples and typed 1D measurement series |
+| `build_measurement_series_index` / `evaluate_two_rule_series_bound` | Merges identically-keyed series and computes two-rule bounds |
 | `rows_per_expert` | Rows each expert serves in one pass |
-| `pick_candidate` | Microsecond winning-candidate lookup |
-| `measured_time_diff` | Measured versus baseline (`formula`, `narrower_pass`, or `combined_steps`) with spread bound (no retreat or fallback) |
+| `measured_time_diff` | Measured versus baseline diagnostic with spread bound |
 
 Kept: `pcie_bytes_per_ms`, `disk_read_bytes_per_ms`, `BytesCountedBy`
-(`backend_formula` / `measurement` / `estimate`), `CandidateQuote`
-(PR 1's minimal pricing input; PR 2's `MemoryTable` will issue it and add
-the bill fields on rebase — one type, one name, zero copy/view type),
-`min_tokens_per_second`, `OffloadCandidate` (carrying `prefill` and `decode`
-placements), `RejectedCandidate`.
+(`backend_formula` / `measurement` / `estimate` / `bound`), `CandidateQuote`,
+`RejectedCandidate`. Removed: `Placement`, `pick_candidate`, `PlacementChangeQuote`,
+`RequestWork` request fields, `uniform_estimate`, `WorkPhase` as a key,
+`BestCandidateTable`, `PickQuery`, `PickResult`, `picked_candidate`, `kPickMaxSteps`.
 
 ---
 
@@ -975,6 +966,115 @@ and the cold-probe cost separately.
 timing. (Compute-only `t_row` / link-rate measurement now lives in defect
 entries 1-3 above.) Until then: given samples for P0/shadow,
 end-to-end ranking only, every transfer priced serial.
+
+---
+
+## 15. Owner-approved planner interface contract (2026-12-05)
+
+Shared interface contract for `pr3-measure`, Step 4, and PR 4. Where
+current code or a plan disagrees, the plan states how it moves to this
+contract. Authoritative detail (types, functions, algorithms, seams):
+[offload-plan.md](offload-plan.md).
+
+### 15.1 One line
+
+Current state + this round (`context_length`, `rows`) -> `core/plan` looks
+up the table -> `OffloadPlan` -> `core/exec` hands it to the backend -> the
+backend executes it.
+
+### 15.2 Each layer does one job
+
+| Layer | Does only | Never |
+|---|---|---|
+| `models` (via `core/interfaces`) | Per block kind: bytes read/written, flops, stage order, `depends_on_context`. One shared `LayerDims`. | Measure time; call a backend |
+| `backend` (via `include/flyx/backend_abi.h`) | Answers "how much": bytes, measured times, counters. Executes a given plan. | Decide anything; substitute a default for an unmeasured number |
+| `core/plan` (pure C++) | Builds the best-plan table from `SpeedTable` + `MemoryTable` + model formulas; looks up `(context_length, rows) -> OffloadPlan` | Call the backend; read a clock |
+| `core/exec` | The only layer that talks to the backend. Holds the current state; feeds measurements into the `SpeedTable`; triggers background rebuilds; per round looks up and executes; borrow/return goes through L4 (`apply_plan`) | Choose a plan itself; fall back silently |
+
+### 15.3 Exactly three cross-layer interfaces
+
+1. Backend -> core: byte quotes, measurements (kernel times, PCIe times,
+   expert hit counters), device state.
+2. Inside `core/plan`: build the table (slow path, background), then look up
+   with a `WorkKey` and caller-owned `PickScratch` (fast path, zero-alloc,
+   bounded steps, explicit refusal on domain/kind/geometry mismatch):
+   `pick_offload_plan(table, key, scratch) -> PickedPlan`.
+3. Core -> backend: the `OffloadPlan` plus borrow/return commands.
+   `OffloadPlan` crosses the C ABI, so it is plain data, and the ABI version
+   bumps.
+
+### 15.4 `OffloadPlan` (the 2D shape)
+
+- Per layer, where its weights come from for this work: resident on GPU,
+  streamed whole to the GPU, or experts computed on the CPU.
+- Pass width (rows per pass).
+- Moves from the current placement before the work, and moves back after a
+  prefill.
+
+Its price is:
+
+- the move from the current placement to the plan's layout;
+- plus the passes;
+- for a prefill, plus the move back to the decode placement.
+
+Rules for pricing it:
+
+- A move costs `residency_change_ms(shrink, evict_bytes)` plus
+  `residency_change_ms(grow, reload_bytes)` from L1 (measured from
+  `set_expert_residency` / `flyx_residency_cost`, not raw PCIe) on L2's
+  `evict_bytes` and `reload_bytes`, plus `graph_capture_ms` where the
+  destination graph is not cached or the move invalidates graphs.
+- A plan equal to the current residency has no residency move term (it still
+  pays `graph_capture_ms` once if its graph is not cached).
+- Decode rounds stay on `R0` by price (the round-trip move exceeds a single
+  round's saving), with no decode special case.
+- A prefill segment prices "stay" vs "switch and switch back" over its known
+  passes (taking start and end residency as table-build inputs).
+- Streaming that overlaps compute is part of the pass time, as the
+  dependency schedule allows.
+
+### 15.5 Information the table needs (and who provides it)
+
+1. Distinct experts activated vs rows. The backend counts router hits; exec
+   feeds the counts into L1 next to the timings. The same counts rank hot
+   experts for load-time residency. Never assume a uniform router.
+2. Workspace VRAM vs pass width. The backend quotes bytes per row count; L2
+   drops plans that do not fit.
+3. Whether each resident weight has a host copy. The backend tells L2. With
+   a copy, eviction moves 0 bytes and only the reload counts. Without one,
+   eviction is a GPU-to-RAM copy.
+4. KV layout per session (VRAM and RAM, how much of each). It is state; it
+   affects attention time and room. KV for a session's context limit is
+   reserved at admission, so per-token growth never changes the
+   `MemoryTable` version; only session open/close does.
+5. CUDA graphs. Changing the plan or shape may need a re-capture, priced by
+   `graph_capture_ms` from L1. Whether the current plan has a captured graph
+   is state.
+6. RAM bandwidth shared between CPU expert compute and PCIe DMA:
+   `shared_ram_bytes_per_ms`, measured, used by the schedule when both run
+   at once.
+7. Drafter. Its passes are lookups too, with its own `LayerDims`: its own
+   table or part of the same plan. Its memory is in L2.
+8. Several requests in one pass (`BatchKind::fused_decode`). There is no table
+   and no `(R, A)` summary key: `WorkKey` carries `std::span<const RequestShape>`
+   (each request's `context_length`, `rows`, and `session`, whose per-layer KV
+   split comes from the baked state). A fused launch runs all `R` rows in one
+   pass (never split; narrower candidates are excluded; `R > FLYX_MAX_ROWS`
+   refuses with `NoPlanReason::launch_too_wide`). Candidates are the stay cold
+   paths (at most 3) plus any move candidate whose round-trip move cost alone is
+   below the best stay price (checked by physical bound, never assumed), priced
+   exactly from the real launch geometry into `PickScratch` with zero allocation.
+9. Startup measurements are persisted, keyed by GPU + driver + build. The
+   next start reuses them and measures only what is missing. Owned by
+   `core/exec`.
+
+### 15.6 Review checklist for the refactor review (add to every reviewer brief)
+
+- No decision or default value inside backends. Backend reserve margins
+  (`commit_room`, `wddm_budget_reserve`) must be derivable from physics or
+  resource limits; flag any constant that is not.
+- `core/plan` has no backend call and no clock.
+- The lookup path touches only the table.
 
 ---
 

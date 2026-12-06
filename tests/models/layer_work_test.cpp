@@ -18,6 +18,12 @@
 #include <vector>
 
 #include "core/interfaces/layer_work.h"
+#include "core/plan/baked_state.h"
+#include "core/plan/candidate_source.h"
+#include "core/plan/expert_touch.h"
+#include "core/plan/memory_table.h"
+#include "core/plan/pass_pricer.h"
+#include "core/plan/plan_table.h"
 #include "core/modelfile/modelfile.h"
 #include "models/layer_work.h"
 #include "models/llama/llama.h"
@@ -28,6 +34,13 @@
 
 using namespace flyx;
 using flyx::test::check;
+
+namespace flyx::plan {
+struct MemoryTableTestAccess {
+  static void set_entries(MemoryTable& t, std::vector<MemoryEntry> e) { t.set_entries(std::move(e)); }
+  static void set_size_calculator(MemoryTable& t, MemorySizeCalculator s) { t.set_size_calculator(std::move(s)); }
+};
+}  // namespace flyx::plan
 
 namespace {
 
@@ -500,7 +513,7 @@ int main() {
     }
   }
 
-  {  // 8g. MoE rows_per_expert: explicit routing, uniform prior, CPU items.
+  {  // 8g. MoE rows_per_expert: explicit routing, the section-6 bound, CPU items.
     interfaces::LayerDims d;
     d.hidden = 512;
     d.n_heads = 8;
@@ -510,7 +523,13 @@ int main() {
     d.n_experts = 8;
     d.top_k = 2;
     d.expert_inter = 256;
-    interfaces::ExpertRowCounts uniform = interfaces::ExpertRowCounts::uniform_estimate(2, 8, 256.0, 2);
+    // No uniform prior: the physical bound (4 cold experts, 256 rows:
+    // D = 4, T = 512) shared over the cold experts, tagged bound.
+    plan::ExpertTouchSource touch;
+    touch.set_layer(1, 8, 2);
+    interfaces::ExpertRowCounts bounded;
+    bounded.rows_per_expert = {{}, plan::bound_rows_per_expert(8, {4, 5, 6, 7}, touch.expert_touch(1, 4, 256))};
+    bounded.counted_by = interfaces::BytesCountedBy::bound;
     interfaces::LayerWorkInput in;
     in.layer_index = 1;
     in.shape.rows = 256;
@@ -518,15 +537,16 @@ int main() {
     in.placement.cold_path = interfaces::ColdExpertPath::cpu;
     in.placement.gpu_experts = {0, 1, 2, 3};
     in.placement.cold_expert_indices = {4, 5, 6, 7};
-    in.expert_rows = &uniform;
+    in.expert_rows = &bounded;
     const auto w = models::build_layer_work(in, d);
     check(w.valid, "MoE work with routing valid");
-    check(w.routing_counted_by == interfaces::BytesCountedBy::estimate, "the uniform prior tags estimate");
+    check(w.routing_counted_by == interfaces::BytesCountedBy::bound, "the bound tags bound, not estimate");
     check(w.rows_per_expert.size() == 8, "rows_per_expert carried for inspection");
     double sum = 0;
-    for (double r : w.rows_per_expert) {
+    for (size_t i = 0; i < w.rows_per_expert.size(); ++i) {
+      const double r = w.rows_per_expert[i];
       sum += r;
-      check(near(r, 64.0), "uniform routing splits r*top_k evenly");
+      check(near(r, i < 4 ? 0.0 : 128.0), "the bound shares T over the D cold experts only");
     }
     check(near(sum, 512.0), "rows sum to r * top_k");
     const interfaces::WorkStage* cpu = find_stage(w, "moe_cpu");
@@ -546,7 +566,7 @@ int main() {
     in.layer_index = 0;
     in.expert_rows = &routed;
     const auto w2 = models::build_layer_work(in, d);
-    check(near(w2.rows_per_expert[0], 512.0), "explicit routing overrides the uniform prior");
+    check(near(w2.rows_per_expert[0], 512.0), "explicit routing overrides the bound fill");
     check(w2.routing_counted_by == interfaces::BytesCountedBy::measurement,
           "router-measured counts tag measurement");
     // Missing routing refuses.
@@ -931,6 +951,409 @@ int main() {
     nores2.placement.gpu_experts = {0, 1, 2};
     nores2.placement.cold_expert_indices = {2, 3};
     check(!moe_model.model->layer_work(nores2).valid, "MoE with overlapping residency refuses");
+  }
+
+  {  // Finding 4 + Finding 2: exact per-request fused_decode geometry (with per-session
+    // gpu_kv_positions and sliding_window) + layer_work_branch_points reporting.
+    interfaces::LayerDims d = llama_dims();
+    interfaces::LayerWorkInput in04 = llama_input(2, 0);
+    in04.placement.gpu_kv_positions = 2;
+    in04.shape.fused_request_count = 2;
+    in04.shape.fused_requests[0] = {0, 1, 2};  // session 0: ctx=0, rows=1, dev_pos=2 -> 0 host reads
+    in04.shape.fused_requests[1] = {4, 1, 2};  // session 0: ctx=4, rows=1, dev_pos=2 -> 3 host reads
+
+    interfaces::LayerWorkInput in22 = llama_input(2, 0);
+    in22.placement.gpu_kv_positions = 2;
+    in22.shape.fused_request_count = 2;
+    in22.shape.fused_requests[0] = {2, 1, 2};  // 1 host read
+    in22.shape.fused_requests[1] = {2, 1, 2};  // 1 host read -> 2 total
+
+    interfaces::LayerWork w04, w22;
+    std::vector<interfaces::WorkStage> pool;
+    models::build_layer_work_into(in04, d, w04, &pool);
+    models::build_layer_work_into(in22, d, w22, &pool);
+    const double kv_row = 2.0 * double(d.n_kv) * double(d.head_dim) * 2.0;
+    check(w04.valid && w22.valid, "fused per-request build_layer_work_into valid");
+    check(near(w04.gpu_pcie_kv_bytes, 3.0 * kv_row) && near(w22.gpu_pcie_kv_bytes, 2.0 * kv_row),
+          "fused [0,4] reads 3 host KV positions while [2,2] reads 2 when host KV starts at 2");
+
+    // Distinct per-session KV split inside the same fused launch:
+    interfaces::LayerWorkInput in_mixed = in04;
+    in_mixed.shape.fused_requests[1].gpu_kv_positions = 10;  // session 1 has KV on GPU -> 0 host reads
+    interfaces::LayerWork w_mixed;
+    models::build_layer_work_into(in_mixed, d, w_mixed, &pool);
+    check(w_mixed.valid && near(w_mixed.gpu_pcie_kv_bytes, 0.0),
+          "per-request session gpu_kv_positions controls host KV bytes per request");
+
+    // Sliding-window fused [0, 8] (1 + 4 = 5 pairs) vs [4, 4] (4 + 4 = 8 pairs):
+    interfaces::LayerDims sw = llama_dims();
+    sw.sliding_window = 4;
+    interfaces::LayerWorkInput sw08 = llama_input(2, 0);
+    sw08.shape.fused_request_count = 2;
+    sw08.shape.fused_requests[0] = {0, 1, 100};
+    sw08.shape.fused_requests[1] = {8, 1, 100};
+    interfaces::LayerWorkInput sw44 = llama_input(2, 0);
+    sw44.shape.fused_request_count = 2;
+    sw44.shape.fused_requests[0] = {4, 1, 100};
+    sw44.shape.fused_requests[1] = {4, 1, 100};
+    const auto w_sw08 = models::build_layer_work(sw08, sw);
+    const auto w_sw44 = models::build_layer_work(sw44, sw);
+    check(w_sw08.valid && w_sw44.valid && near(w_sw08.gpu_attention_pairs, 5.0) &&
+              near(w_sw44.gpu_attention_pairs, 8.0),
+          "sliding_window=4 fused [0,8] has 5 pairs while [4,4] has 8 pairs");
+
+    // Real fused QSA per-request geometry + per-request KV write-back.
+    // QSA with qsa_sink=2, qsa_keep=1, qsa_group=4:
+    // - two 1-row requests at (0, 0) -> 1 + 1 = 2 attention pairs;
+    // - two 1-row requests at (100, 100) -> (2+4) + (2+4) = 12 attention pairs.
+    interfaces::LayerDims qsa_d = llama_dims();
+    qsa_d.qsa_sink = 2;
+    qsa_d.qsa_keep = 1;
+    qsa_d.qsa_group = 4;
+    interfaces::LayerWorkInput qsa00 = llama_input(2, 0);
+    qsa00.shape.fused_request_count = 2;
+    qsa00.shape.fused_requests[0] = {0, 1, 10};
+    qsa00.shape.fused_requests[1] = {0, 1, 10};
+    interfaces::LayerWorkInput qsa100 = llama_input(2, 0);
+    qsa100.shape.fused_request_count = 2;
+    qsa100.shape.fused_requests[0] = {100, 1, 10};
+    qsa100.shape.fused_requests[1] = {100, 1, 10};
+    const auto w_qsa00 = models::build_layer_work(qsa00, qsa_d);
+    const auto w_qsa100 = models::build_layer_work(qsa100, qsa_d);
+    check(w_qsa00.valid && w_qsa100.valid && near(w_qsa00.gpu_attention_pairs, 2.0) &&
+              near(w_qsa100.gpu_attention_pairs, 12.0),
+          "fused QSA (sink=2,keep=1,group=4): (0,0) -> 2 pairs and (100,100) -> 12 pairs");
+    check(w_qsa100.gpu_pcie_kv_bytes > 0.0 && near(w_qsa00.gpu_pcie_kv_bytes, 0.0),
+          "fused QSA reads host KV per request according to each request's context and gpu_kv_positions");
+
+    // Per-request KV write-back accounting (GQA & QSA): req 0 fits on GPU (dev_pos=10, ctx=0, r=1),
+    // req 1 spills to host (dev_pos=10, ctx=20, r=2) -> 1 GPU row + 2 host D2H rows!
+    interfaces::LayerWorkInput wb_in = llama_input(3, 0);
+    wb_in.shape.fused_request_count = 2;
+    wb_in.shape.fused_requests[0] = {0, 1, 10};
+    wb_in.shape.fused_requests[1] = {20, 2, 10};
+    const auto w_wb_gqa = models::build_layer_work(wb_in, d);
+    const auto w_wb_qsa = models::build_layer_work(wb_in, qsa_d);
+    const interfaces::WorkStage* gqa_wb_gpu = find_stage(w_wb_gqa, "kv_writeback");
+    const interfaces::WorkStage* gqa_wb_host = find_stage(w_wb_gqa, "kv_writeback_host");
+    check(w_wb_gqa.valid && near(w_wb_gqa.kv_writeback_bytes, 3.0 * kv_row) &&
+              near(w_wb_gqa.kv_writeback_host_bytes, 2.0 * kv_row) && gqa_wb_gpu != nullptr &&
+              gqa_wb_gpu->device == interfaces::WorkStage::Device::gpu && near(gqa_wb_gpu->bytes, 1.0 * kv_row) &&
+              gqa_wb_host != nullptr && gqa_wb_host->device == interfaces::WorkStage::Device::pcie_d2h &&
+              near(gqa_wb_host->bytes, 2.0 * kv_row),
+          "fused GQA splits per-request KV write-back between GPU (1 row) and host D2H (2 rows)");
+    const interfaces::WorkStage* qsa_wb_host = find_stage(w_wb_qsa, "kv_writeback_host");
+    check(w_wb_qsa.valid && near(w_wb_qsa.kv_writeback_bytes, 3.0 * kv_row) &&
+              near(w_wb_qsa.kv_writeback_host_bytes, 2.0 * kv_row) && qsa_wb_host != nullptr &&
+              qsa_wb_host->device == interfaces::WorkStage::Device::pcie_d2h &&
+              near(qsa_wb_host->bytes, 2.0 * kv_row),
+          "fused QSA splits per-request KV write-back between GPU (1 row) and host D2H (2 rows)");
+
+    // Mixed fused KV write-back with batch-wide placement.write_kv_to_host = true
+    // MUST still split per request (128 B host for 2 host rows, NOT 192 B for all 3 rows!),
+    // while an explicit per-request mirror_kv_to_host = true bills that request's rows to host.
+    interfaces::LayerWorkInput wb_batch_flag = wb_in;
+    wb_batch_flag.placement.kv_bytes_per_pos = 64.0;
+    wb_batch_flag.placement.write_kv_to_host = true;  // batch-wide flag ON must NOT override GPU-only request A
+    const auto w_gqa_mixed = models::build_layer_work(wb_batch_flag, d);
+    const auto w_qsa_mixed = models::build_layer_work(wb_batch_flag, qsa_d);
+    const interfaces::WorkStage* gqa_mixed_host = find_stage(w_gqa_mixed, "kv_writeback_host");
+    const interfaces::WorkStage* qsa_mixed_host = find_stage(w_qsa_mixed, "kv_writeback_host");
+    check(w_gqa_mixed.valid && near(w_gqa_mixed.kv_writeback_bytes, 192.0) &&
+              near(w_gqa_mixed.kv_writeback_host_bytes, 128.0) && gqa_mixed_host != nullptr &&
+              near(gqa_mixed_host->bytes, 128.0),
+          "fused GQA ignores batch-wide write_kv_to_host override: mixed 1 GPU + 2 host bills 128 B host (not 192 B)");
+    check(w_qsa_mixed.valid && near(w_qsa_mixed.kv_writeback_bytes, 192.0) &&
+              near(w_qsa_mixed.kv_writeback_host_bytes, 128.0) && qsa_mixed_host != nullptr &&
+              near(qsa_mixed_host->bytes, 128.0),
+          "fused QSA ignores batch-wide write_kv_to_host override: mixed 1 GPU + 2 host bills 128 B host (not 192 B)");
+
+    // Two-state hosted KV copy (GQA & QSA):
+    // Request A writes 1 row to GPU primary K/V (64 B GPU) AND mirrors a lower-bit
+    // hosted copy (16 B/pos -> 16 B host); Request B writes 2 rows to host primary K/V
+    // (128 B host, no copy). BOTH primary GPU write (64 B) AND combined host D2H
+    // write (16 + 128 = 144 B) MUST be billed!
+    interfaces::LayerWorkInput wb_mirror = wb_batch_flag;
+    wb_mirror.shape.fused_requests[0].mirror_kv_to_host = true;
+    wb_mirror.shape.fused_requests[0].host_copy_bytes_per_pos = 16.0;
+    const auto w_gqa_mirror = models::build_layer_work(wb_mirror, d);
+    const auto w_qsa_mirror = models::build_layer_work(wb_mirror, qsa_d);
+    const interfaces::WorkStage* gqa_m_gpu = find_stage(w_gqa_mirror, "kv_writeback");
+    const interfaces::WorkStage* gqa_m_host = find_stage(w_gqa_mirror, "kv_writeback_host");
+    const interfaces::WorkStage* qsa_m_gpu = find_stage(w_qsa_mirror, "kv_writeback");
+    const interfaces::WorkStage* qsa_m_host = find_stage(w_qsa_mirror, "kv_writeback_host");
+    check(w_gqa_mirror.valid && gqa_m_gpu != nullptr && gqa_m_gpu->device == interfaces::WorkStage::Device::gpu &&
+              near(gqa_m_gpu->bytes, 64.0) && gqa_m_host != nullptr &&
+              gqa_m_host->device == interfaces::WorkStage::Device::pcie_d2h && near(gqa_m_host->bytes, 144.0) &&
+              near(w_gqa_mirror.kv_writeback_host_bytes, 144.0) && near(w_gqa_mirror.kv_writeback_bytes, 208.0),
+          "fused GQA two-state hosted copy bills BOTH 64 B primary GPU AND 144 B host D2H (16 B copy + 128 B primary)");
+    check(w_qsa_mirror.valid && qsa_m_gpu != nullptr && qsa_m_gpu->device == interfaces::WorkStage::Device::gpu &&
+              near(qsa_m_gpu->bytes, 64.0) && qsa_m_host != nullptr &&
+              qsa_m_host->device == interfaces::WorkStage::Device::pcie_d2h && near(qsa_m_host->bytes, 144.0) &&
+              near(w_qsa_mirror.kv_writeback_host_bytes, 144.0) && near(w_qsa_mirror.kv_writeback_bytes, 208.0),
+          "fused QSA two-state hosted copy bills BOTH 64 B primary GPU AND 144 B host D2H (16 B copy + 128 B primary)");
+
+    // Missing/zero host_copy_bytes_per_pos with mirror_kv_to_host=true MUST refuse explicitly!
+    interfaces::LayerWorkInput wb_missing_width = wb_batch_flag;
+    wb_missing_width.shape.fused_requests[0].mirror_kv_to_host = true;
+    wb_missing_width.shape.fused_requests[0].host_copy_bytes_per_pos = 0.0;
+    const auto w_refused_gqa = models::build_layer_work(wb_missing_width, d);
+    const auto w_refused_qsa = models::build_layer_work(wb_missing_width, qsa_d);
+    check(!w_refused_gqa.valid && w_refused_gqa.error.find("host_kv_copy_bytes_per_pos") != std::string::npos &&
+              !w_refused_qsa.valid && w_refused_qsa.error.find("host_kv_copy_bytes_per_pos") != std::string::npos,
+          "fused mirror_kv_to_host=true with missing/zero host_copy_bytes_per_pos refuses explicitly (" +
+              w_refused_gqa.error + ")");
+
+    // Consistent single-request two-state KV write-back (primary split by gpu_kv_positions + hosted copy):
+    {
+      interfaces::LayerWorkInput s_in = llama_input(4, 8);  // positions [8, 12), gpu_kv_positions=10 -> 2 GPU + 2 host
+      s_in.placement.gpu_kv_positions = 10;
+      s_in.placement.kv_bytes_per_pos = 64.0;
+      s_in.placement.has_host_kv_copy = true;
+      s_in.placement.host_kv_copy_bytes_per_pos = 16.0;
+      const auto sw_ok = models::build_layer_work(s_in, d);
+      const interfaces::WorkStage* s_gpu = find_stage(sw_ok, "kv_writeback");
+      const interfaces::WorkStage* s_host = find_stage(sw_ok, "kv_writeback_host");
+      check(sw_ok.valid && s_gpu != nullptr && s_gpu->device == interfaces::WorkStage::Device::gpu &&
+                near(s_gpu->bytes, 128.0) && s_host != nullptr &&
+                s_host->device == interfaces::WorkStage::Device::pcie_d2h && near(s_host->bytes, 192.0) &&
+                near(sw_ok.kv_writeback_host_bytes, 192.0) && near(sw_ok.kv_writeback_bytes, 320.0),
+            "single-request two-state hosted copy bills 128 B primary GPU + 192 B host D2H (128 B primary + 64 B copy)");
+      s_in.placement.host_kv_copy_bytes_per_pos = 0.0;
+      const auto sw_bad = models::build_layer_work(s_in, d);
+      check(!sw_bad.valid && sw_bad.error.find("host_kv_copy_bytes_per_pos") != std::string::npos,
+            "single-request has_host_kv_copy=true with missing/zero width refuses explicitly");
+    }
+
+    // Full formal-quote fused path: MemoryTable -> CandidateSource -> PassPricer -> PlanTable::build(fused_decode)
+    // with the real models::build_layer_work_into hook!
+    // MemoryTable / CandidateSource sets layer-level write_kv_to_host = true (since host KV exists),
+    // Session 0 has kv_device_positions=10 (ctx=0, rows=1 -> fits on GPU),
+    // Session 1 has kv_device_positions=10 (ctx=20, rows=2 -> spills to host),
+    // kv_bytes_per_pos = 64 B, and pcie_d2h series gives 1 ms per byte so D2H ms == kv_writeback_host_bytes!
+    {
+      const flyx_seq_layout layout{256, 10, FLYX_KV_AUTO, 2, 0, 0};
+      const std::string cid3 = plan::format_candidate_id(1, 0, 10, 0, 0, interfaces::PrefillOrder::pass_by_pass,
+                                                         interfaces::ColdExpertPath::gpu_reads_ram, std::nullopt, 3);
+      plan::MemoryTable::Backend be;
+      be.resource_snapshot = []() -> std::optional<plan::MemoryTable::AvailableMemory> {
+        plan::MemoryTable::AvailableMemory s;
+        s.free_vram = 8ull << 30;
+        s.pinned_host_budget = 16ull << 30;
+        s.pageable_host_budget = 16ull << 30;
+        s.total_host_budget = 32ull << 30;
+        s.disk_staging_budget = 4ull << 30;
+        return s;
+      };
+      be.supported_candidates = [](const flyx_seq_layout& lay) -> std::optional<std::vector<plan::QuoteRequest>> {
+        plan::QuoteRequest r;
+        r.layout = lay;
+        r.layout.strata_from = 0;
+        r.gpu_layers = 1;
+        r.gpu_experts_per_layer = 0;
+        r.rows_per_pass = 3;
+        r.order = interfaces::PrefillOrder::pass_by_pass;
+        r.cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
+        r.committed_sessions = 2;
+        return std::vector<plan::QuoteRequest>{r};
+      };
+      be.main_model_memory = [](const plan::QuoteRequest&) -> std::optional<plan::MemoryTable::MainModelMemory> {
+        plan::MemoryTable::MainModelMemory m;
+        m.device_bytes = 64ull << 20;
+        return m;
+      };
+      be.seq_size = [](const plan::QuoteRequest&) -> std::optional<flyx_seq_size> {
+        flyx_seq_size s{};
+        s.device = 640;
+        s.host = 16384;  // host KV spillover exists -> CandidateSource sets layer write_kv_to_host=true
+        s.pinned = 16384;
+        s.device_positions = 10;
+        return s;
+      };
+      be.workspace_quote = [](const plan::QuoteRequest&) -> std::optional<uint64_t> { return 1ull << 20; };
+      be.move_bytes = [](const plan::QuoteRequest&) {
+        return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{uint64_t(0), uint64_t(0)};
+      };
+
+      plan::MemoryTable mt(be);
+      {
+        plan::MemoryEntry en;
+        en.layer = 0;
+        en.kind = plan::MemoryEntry::Kind::whole_layer;
+        plan::MemoryTableTestAccess::set_entries(mt, {en});
+        plan::MemorySizeCalculator shape;
+        shape.moe_visits = 0;
+        shape.topk = 0;
+        shape.experts = 0;
+        shape.expert_bytes = 0;
+        plan::MemoryTableTestAccess::set_size_calculator(mt, shape);
+      }
+      plan::QuoteRequest req3;
+      req3.layout = layout;
+      req3.gpu_layers = 1;
+      req3.gpu_experts_per_layer = 0;
+      req3.rows_per_pass = 3;
+      req3.order = interfaces::PrefillOrder::pass_by_pass;
+      req3.cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
+      req3.committed_sessions = 2;
+      req3.current_candidate_id = cid3;
+      req3.source_layout = req3.layout;
+      std::string mt_diag;
+      const auto mn = mt.memory_needed(req3, &mt_diag);
+      check(mn.has_value() && !mn->candidates.empty(), "formal-quote mixed fused KV: L2 quote succeeds (" + mt_diag + ")");
+
+      plan::BakedState baked;
+      baked.residency = {plan::LayerResidency{true, 0, 10}};
+      baked.layer_static = {plan::LayerStatic{0, 0, 64.0, 0, /*write_kv_to_host=*/true}};
+      baked.session_kv_layouts = {{10}, {10}};
+      baked.session_kv_mirror_to_host = {{false}, {false}};
+      baked.shared_row_buffers = 3;
+      baked.start_candidate_id = cid3;
+      baked.end_candidate_id = cid3;
+      baked.memory_table_version = mn ? mn->candidates[0].quote_version : 1;
+      baked.speed_table_version = 1;
+      baked.cpu_threads = 1;
+
+      std::string cs_refuse;
+      const auto quoted = plan::CandidateSource::enumerate(baked, mt, &cs_refuse);
+      check(!quoted.empty() && quoted[0].write_kv_to_host,
+            "formal-quote mixed fused KV: CandidateSource sets layer write_kv_to_host=true (" + cs_refuse + ")");
+
+      if (!quoted.empty()) baked.cached_graph_plans = {quoted[0].plan};
+
+      // Build exact SpeedTable for all stages emitted by models::build_layer_work_into on `d`:
+      // every GPU / PCIe H2D stage has tiny cost (1e-6 ms), while PCIe D2H (kv_writeback_host)
+      // has exact 1.0 ms per byte so total pass_ms == kv_writeback_host_bytes (+ tiny epsilon)!
+      interfaces::LayerDims ld = d;
+      auto layer_into = [ld](int /*layer*/, const interfaces::LayerWorkInput& in, interfaces::LayerWork& out,
+                             std::vector<interfaces::WorkStage>* pool) -> bool {
+        models::build_layer_work_into(in, ld, out, pool);
+        for (auto& ws : out.stages) {
+          if (ws.device == interfaces::WorkStage::Device::gpu && ws.kernel.empty()) ws.kernel = ws.stage_id;
+        }
+        return out.valid;
+      };
+
+      interfaces::LayerWorkInput probe_in = llama_input(3, 0);
+      probe_in.placement.kv_bytes_per_pos = 64.0;
+      probe_in.placement.gpu_kv_positions = 10;
+      probe_in.shape.fused_request_count = 2;
+      probe_in.shape.fused_requests[0] = {0, 1, 10, false};
+      probe_in.shape.fused_requests[1] = {20, 2, 10, false};
+      interfaces::LayerWork probe_w;
+      check(layer_into(0, probe_in, probe_w, nullptr), "formal-quote mixed fused KV: probe build_layer_work valid");
+
+      plan::SpeedTable sp;
+      sp.version = 1;
+      std::string sp_diag;
+      for (const auto& st : probe_w.stages) {
+        plan::MeasurementSeries s;
+        s.batch = plan::BatchKind::fused_decode;
+        s.device = st.device;
+        s.precision = st.precision;
+        s.kernel = st.kernel;
+        s.dims = st.dims;
+        s.cpu_threads = 1;
+        if (st.device == interfaces::WorkStage::Device::pcie_d2h) {
+          s.varies = plan::MeasurementSeries::Varies::bytes;
+          s.host_memory_class = plan::HostMemoryClass::pinned;
+          s.kernel.clear();
+          s.dims = interfaces::LayerDims{};
+          s.points.push_back(plan::MeasurementSeries::Point{0, 0, 0, 64.0, 64.0, 64.0, 4, 64.0});
+          s.points.push_back(plan::MeasurementSeries::Point{0, 0, 0, 256.0, 256.0, 256.0, 4, 256.0});
+        } else if (st.device == interfaces::WorkStage::Device::pcie_h2d) {
+          s.varies = plan::MeasurementSeries::Varies::bytes;
+          s.host_memory_class = plan::HostMemoryClass::pinned;
+          s.kernel.clear();
+          s.dims = interfaces::LayerDims{};
+          s.points.push_back(plan::MeasurementSeries::Point{0, 0, 0, 1.0, 1e-6, 1e-6, 4, 1.0});
+          s.points.push_back(plan::MeasurementSeries::Point{0, 0, 0, 1e9, 1e-6, 1e-6, 4, 1e9});
+        } else {
+          for (int ctx : {0, 20}) {
+            plan::MeasurementSeries s2 = s;
+            s2.varies = plan::MeasurementSeries::Varies::rows;
+            s2.fixed_context_pos = ctx;
+            s2.points.push_back(plan::MeasurementSeries::Point{1, ctx, ctx, 1.0, 1e-6, 1e-6, 4, 1.0});
+            s2.points.push_back(plan::MeasurementSeries::Point{3, ctx, ctx, 1e18, 1e-6, 1e-6, 4, 1e18});
+            plan::insert_measurement_series(sp, s2, &sp_diag);
+          }
+          continue;
+        }
+        plan::insert_measurement_series(sp, s, &sp_diag);
+      }
+      sp.copy_start_ms = {0.0, plan::TimeCountedBy::measurement, 4, "copy", false};
+      sp.sync_ms = {0.0, plan::TimeCountedBy::measurement, 4, "sync", false};
+      sp.graph_capture_ms = {0.5, plan::TimeCountedBy::measurement, 4, "graph", false};
+
+      const plan::RequestShape reqs[2] = {{0, 1, 0}, {20, 2, 1}};
+      plan::WorkKey fk;
+      fk.kind = plan::BatchKind::fused_decode;
+      fk.rows = 3;
+      fk.context_length = 20;
+      fk.requests = std::span<const plan::RequestShape>(reqs, 2);
+
+      plan::PlanDomain dom;
+      dom.kind = plan::BatchKind::fused_decode;
+      dom.rows_max = 3;
+      dom.ctx_max = 256;
+
+      plan::TimeSource ts(sp, plan::BatchKind::fused_decode);
+      plan::MoveCost moves(ts);
+      plan::PickScratch sc;
+      std::string missing;
+
+      // Case A: default (session 0 NOT mirrored to host) -> ~128 ms (2 host rows * 64 B), NOT 192 ms!
+      plan::PassPricer pricer_nomirror(baked, sp, plan::BatchKind::fused_decode, layer_into, 1);
+      const auto pt_nomirror = plan::PlanTable::build(dom, quoted, pricer_nomirror, moves, plan::choose, &missing);
+      check(pt_nomirror.has_value(), "formal-quote mixed fused KV: PlanTable built without mirror (" + missing + ")");
+      if (pt_nomirror) {
+        pt_nomirror->init_scratch(sc);
+        const auto pick_nomirror = plan::pick_offload_plan(*pt_nomirror, fk, sc);
+        check(pick_nomirror.plan != nullptr && std::fabs(sc.picked_total_ms - 128.0) < 1e-3,
+              "formal-quote fused path bills 128 B host D2H (not 192 B) even with layer write_kv_to_host=true (plan=" +
+                  std::string(pick_nomirror.plan ? "ok" : "null") + " reason=" +
+                  std::to_string(int(pick_nomirror.no_plan)) + " ms=" + std::to_string(sc.picked_total_ms) + ")");
+      }
+
+      // Case B: session 0 mirrors a lower-bit hosted copy (16 B/pos) IN ADDITION TO its
+      // 64 B primary GPU write-back -> host D2H bills 16 + 128 = 144 B (144 ms) while primary
+      // GPU kv_writeback (64 B) is still emitted and priced!
+      baked.session_kv_mirror_to_host = {{true}, {false}};
+      baked.session_kv_host_copy_bytes_per_pos = {{16.0}, {0.0}};
+      plan::PassPricer pricer_mirror(baked, sp, plan::BatchKind::fused_decode, layer_into, 1);
+      const auto pt_mirror = plan::PlanTable::build(dom, quoted, pricer_mirror, moves, plan::choose, &missing);
+      check(pt_mirror.has_value(), "formal-quote mixed fused KV: PlanTable built with hosted copy (" + missing + ")");
+      if (pt_mirror) {
+        pt_mirror->init_scratch(sc);
+        const auto pick_mirror = plan::pick_offload_plan(*pt_mirror, fk, sc);
+        check(pick_mirror.plan != nullptr && std::fabs(sc.picked_total_ms - 144.0) < 1e-3,
+              "formal-quote fused path bills 144 B host D2H (16 B copy + 128 B primary) while keeping primary GPU write (" +
+                  std::string(pick_mirror.plan ? "ok" : "null") + " reason=" +
+                  std::to_string(int(pick_mirror.no_plan)) + " ms=" + std::to_string(sc.picked_total_ms) + ")");
+      }
+
+      // Case C: session 0 sets mirror_kv_to_host=true WITHOUT host_copy_bytes_per_pos -> refuses!
+      baked.session_kv_host_copy_bytes_per_pos = {{0.0}, {0.0}};
+      plan::PassPricer pricer_missing_copy(baked, sp, plan::BatchKind::fused_decode, layer_into, 1);
+      const auto pt_missing_copy = plan::PlanTable::build(dom, quoted, pricer_missing_copy, moves, plan::choose, &missing);
+      if (pt_missing_copy) {
+        pt_missing_copy->init_scratch(sc);
+        const auto pick_missing = plan::pick_offload_plan(*pt_missing_copy, fk, sc);
+        check(pick_missing.plan == nullptr,
+              "formal-quote fused path refuses when session_kv_mirror_to_host=true lacks host_copy_bytes_per_pos");
+      } else {
+        check(true, "formal-quote fused path refused at build when host_copy_bytes_per_pos missing");
+      }
+    }
+
+    // layer_work_branch_points reports KV boundary, sliding window, and FLYX_MAX_ROWS:
+    interfaces::LayerPlacementInput bp_pl;
+    bp_pl.gpu_kv_positions = 64;
+    const auto bp = models::layer_work_branch_points(sw, bp_pl, 128, 256);
+    auto has_c = [&](int64_t x) { return std::find(bp.ctx_edges.begin(), bp.ctx_edges.end(), x) != bp.ctx_edges.end(); };
+    auto has_r = [&](int x) { return std::find(bp.row_edges.begin(), bp.row_edges.end(), x) != bp.row_edges.end(); };
+    check(has_c(64) && has_c(4) && has_r(FLYX_MAX_ROWS) && has_r(FLYX_MAX_ROWS + 1),
+          "layer_work_branch_points reports gpu_kv_positions, sliding_window, and FLYX_MAX_ROWS edges");
   }
 
   return flyx::test::finish("layer_work_test");

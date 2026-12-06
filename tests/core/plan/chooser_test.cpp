@@ -296,7 +296,7 @@ void self_prediction() {
   o.cold_pairs = 48 * 32 * 0.466 / 4;  // gathered: a distinct cold expert read once a round
   const std::vector<plan::Candidate> cs{cand(plan::kMapped, plan::kMapped)};
   const std::vector<plan::Layout> ls{layout(3, 12288, 43325)};
-  plan::RequestShape req;
+  plan::ForecastRequest req;
   req.prompt_start = 1048576 - 256;  // a decode of 0 outputs: its length is the observed one
   req.outputs = 0;
   req.rows = 4;
@@ -324,7 +324,7 @@ void qsa_layout_delta() {
   o.prompt_start = 7936;
   o.prompt_rows = 256;
   o.length = 8192;
-  const plan::RequestShape request{7936, 256, 0, 4, 1};
+  const plan::ForecastRequest request{7936, 256, 0, 4, 1};
   auto hosted = layout(0, 8192, 8192, 8192);
   hosted.qsa_round_bytes = 45700000;
   hosted.qsa_prompt_bytes = 457000;
@@ -339,7 +339,7 @@ void qsa_layout_delta() {
         "a move to resident QSA removes only the selected-group prefill traffic from the observed cost");
   o.prompt_start = 0;
   o.prompt_rows = o.length = 128;
-  const plan::RequestShape short_request{0, 128, 0, 4, 1};
+  const plan::ForecastRequest short_request{0, 128, 0, 4, 1};
   const auto short_costs = plan::forecast(in, o, short_request, {plan::loaded_candidate(in), alternative},
                                          {hosted, resident});
   check(near(short_costs[0].exact_ms, 0) && near(short_costs[1].prefill_ms, 100),
@@ -350,7 +350,7 @@ void qsa_layout_delta() {
   o.prompt_start = 560;
   o.prompt_rows = 32;
   o.length = 592;
-  const plan::RequestShape crosses_sink{560, 32, 0, 4, 1};
+  const plan::ForecastRequest crosses_sink{560, 32, 0, 4, 1};
   const auto crossing_costs = plan::forecast(in, o, crosses_sink, {plan::loaded_candidate(in), alternative},
                                             {hosted, resident});
   check(near(crossing_costs[1].prefill_ms, 100 - 16 * 0.01), "only prompt rows past the device sink have a fetch bill");
@@ -382,7 +382,7 @@ void layout_decides() {
   const std::vector<plan::Candidate> cs{cand(plan::kMapped, plan::kMapped), cand(plan::kCpuPath, plan::kCpuPath),
                                         cand(plan::kMapped, plan::kCpuPath)};
   const std::vector<plan::Layout> ls{layout(3, 12288, 43325), layout(1, 2048, 52896), layout(3, 12288, 43325)};
-  plan::RequestShape req;
+  plan::ForecastRequest req;
   req.prompt_rows = 1048304;
   req.outputs = 256;
   req.rows = 4;
@@ -465,7 +465,7 @@ void layout_decides() {
   s.prompt_ms = 1800;
   const std::vector<plan::Layout> short_ls{layout(0, 4128, 43325, 4128), layout(0, 4128, 52896, 4128),
                                            layout(0, 4128, 43325, 4128)};
-  plan::RequestShape sreq = req;
+  plan::ForecastRequest sreq = req;
   sreq.prompt_rows = 3840;
   auto g = plan::forecast(in, s, sreq, cs, short_ls);
   check(g[0].scan_ms == 0 && g[0].exact_ms == 0, "at 4K a round reads nothing hosted");
@@ -493,7 +493,7 @@ void drafter_footprint() {
                                         cand(plan::kCpuPath, plan::kCpuPath, false, false),
                                         cand(plan::kCpuPath, plan::kCpuPath, false, true)};
   const std::vector<plan::Layout> ls{layout(1, 2048, 52896), layout(1, 2048, 52896), layout(0, 16384, 52896)};
-  plan::RequestShape req;
+  plan::ForecastRequest req;
   req.prompt_start = 1048576 - 256;
   req.outputs = 256;
   req.rows = 4;

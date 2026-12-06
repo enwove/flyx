@@ -35,7 +35,8 @@
 #include "core/os/os.h"
 #include "core/os/path.h"
 #include "core/plan/memory_table.h"
-#include "core/plan/rank_candidates.h"
+#include "core/plan/offload_plan.h"
+#include "core/plan/split_passes.h"
 #include "core/plan/residency_fitter.h"
 #include "core/session/session.h"
 
@@ -1204,10 +1205,10 @@ bool Engine::plan_boundary(Session& s, const GenerateRequest& req, int reused, s
   // P6: request-boundary shadow (FLYX_USE_NEW_PLANNER only; default path runs
   // nothing here). Builds per-request MemoryNeeded quotes through the single
   // shared concrete MemoryTable with real placement, real max_ctx, real
-  // prompt_start/rows/decode span. Calls the measurement-only L3 selector
-  // with the real L2-issued quotes. Telemetry-only: never alters the plan
+  // prompt_start/rows/decode span. Telemetry-only: never alters the plan
   // decision, never moves pages, never invents rates or defaults, never
-  // copies old_choice.
+  // copies old_choice. L3 unit pricing (PlanTable::build + pick_offload_plan)
+  // lands in Step 4; until then the shadow stops at the L2 byte truth.
   // P6 quotes ONLY the load's normal width (prefill_chunk_), never a borrowed
   // width. One coherent live snapshot (memory, host, pinned, facts, seq,
   // estimate) is captured once outside locks and returned from the shadow
@@ -1255,91 +1256,11 @@ bool Engine::plan_boundary(Session& s, const GenerateRequest& req, int reused, s
         if (opt_.verbose)
           log::info("flyx: request-boundary new planner shadow: unavailable (generation changed during quote)");
       } else if (shadow_needed && !shadow_needed->candidates.empty()) {
-        // L1 SpeedTable: the shadow holds no measured transfer rates or
-        // staged samples yet (measured on GPU bring-up in a later step), so
-        // every stage refuses with its unmeasured scope named. No peak-rate
-        // fallback: DiagnosticPeakRates stays absent.
-        plan::SpeedTable shadow_speed;
-        shadow_speed.version = live_snap.generation;
-        const int shadow_prompt_rows = std::max(0, static_cast<int>(req.prompt.size()) - reused);
-        // Effective request limit (generation.cpp + remaining context).
-        int shadow_decode_tokens = 0;
-        {
-          const int prompt_len = static_cast<int>(req.prompt.size());
-          const int raw_limit =
-              req.max_new_tokens > 0 ? req.max_new_tokens : default_max_new_tokens();
-          const int remaining_ctx = std::max(0, normal_req.layout.max_ctx - prompt_len);
-          shadow_decode_tokens = raw_limit > 0 ? std::min(raw_limit, remaining_ctx) : remaining_ctx;
-        }
-        // No measured decode yield exists at the boundary in PR 2: a request
-        // with decode work stays unavailable (never a prefill-only winner
-        // misrepresenting it). Decode-free requests rank prefill + switch.
-        if (shadow_decode_tokens == 0) {
-          plan::MemoryTable::RankQuoteGeometry geo;
-          geo.prompt_rows = shadow_prompt_rows;
-          geo.reused_prefix = reused;
-          geo.remaining_decode_tokens = 0;
-          geo.cpu_threads = 1;  // the real CPU pool width lands with PR 3 measurement
-          plan::Placement shadow_current_placement;
-          shadow_current_placement.gpu_layers = live_snap.gpu_layers;
-          shadow_current_placement.gpu_experts_per_layer = live_snap.gpu_experts_per_layer;
-          shadow_current_placement.rows_per_pass = live_snap.rows_per_pass;
-          shadow_current_placement.order = live_snap.order;
-          shadow_current_placement.cold_path = live_snap.cold_path;
-          if (live_snap.seq_size.has_value()) {
-            shadow_current_placement.gpu_kv_positions = live_snap.seq_size->device_positions;
-            shadow_current_placement.cpu_attention_positions = live_snap.seq_size->copies;
-            shadow_current_placement.device_positions = live_snap.seq_size->device_positions;
-            shadow_current_placement.hosted_copies = live_snap.seq_size->copies;
-            shadow_current_placement.kv_full_precision_rows =
-                live_snap.seq_size->strata_from >= 0 ? live_snap.seq_size->strata_from
-                                                    : live_snap.seq_layout->strata_from;
-          }
-          geo.current_placement = shadow_current_placement;
-          const interfaces::Model* shadow_model = model_.get();
-          plan::MemoryTable::LayerWorkSource shadow_work =
-              [shadow_model](const interfaces::LayerWorkInput& in) -> std::optional<interfaces::LayerWork> {
-            if (!shadow_model) return std::nullopt;
-            interfaces::LayerWork lw = shadow_model->layer_work(in);
-            if (!lw.valid) return std::nullopt;
-            return lw;
-          };
-          std::vector<plan::CandidateQuote> shadow_l3;
-          std::vector<plan::RejectedCandidate> shadow_refused;
-          for (const auto& bills : shadow_needed->candidates) {
-            std::string issue_reason;
-            auto l3 = shadow_table.issue_rank_quote(bills, geo, shadow_work, &issue_reason);
-            if (!l3) {
-              shadow_refused.push_back({bills.candidate_id, issue_reason});
-              continue;
-            }
-            shadow_l3.push_back(std::move(*l3));
-          }
-          plan::RankInputs shadow_rank_in;
-          shadow_rank_in.speed = shadow_speed;
-          shadow_rank_in.candidates = std::move(shadow_l3);
-          shadow_rank_in.request_work.prompt_rows = shadow_prompt_rows;
-          shadow_rank_in.request_work.reused_prefix = reused;
-          shadow_rank_in.request_work.remaining_decode_tokens = 0;
-          shadow_rank_in.current_placement = shadow_current_placement;
-          shadow_rank_in.has_current_placement = true;
-          shadow_rank_in.cpu_threads = geo.cpu_threads;
-          std::vector<plan::MeasuredTimeDiff> shadow_diffs;
-          auto shadow_top = plan::rank_candidates(shadow_rank_in, &shadow_refused, &shadow_diffs);
-          if (shadow_version_.load() != bound_gen) {
-            shadow_top.clear();
-            shadow_refused.clear();
-            shadow_diffs.clear();
-            if (opt_.verbose)
-              log::info("flyx: request-boundary new planner shadow: unavailable (generation changed before publish)");
-          } else if (opt_.verbose) {
-            log::info("flyx: request-boundary new planner shadow (telemetry-only): %llu top, %llu refused",
-                      static_cast<unsigned long long>(shadow_top.size()),
-                      static_cast<unsigned long long>(shadow_refused.size()));
-          }
-        } else if (opt_.verbose) {
-          log::info("flyx: request-boundary new planner shadow: unavailable (no measured decode yield)");
-        }
+        // L3 unit pricing (PlanTable::build + pick_offload_plan) lands in Step
+        // 4; until then the shadow stops at the L2 byte truth (telemetry-only).
+        if (opt_.verbose)
+          log::info("flyx: request-boundary new planner shadow: %llu L2 candidates quoted (L3 unit pricing pending)",
+                    static_cast<unsigned long long>(shadow_needed->candidates.size()));
       } else if (opt_.verbose) {
         log::info("flyx: request-boundary new planner shadow: no quote (%s)", shadow_reason.c_str());
       }
@@ -2122,6 +2043,12 @@ void Engine::note_live_plan_applied() {
 int Engine::active_prefill_end(const Session& s, int pos, int tokens, int next_cut) const {
   const int wide = active_prefill_chunk(s);
   if (wide <= s.pass_rows()) return prefill_end(pos, tokens, next_cut, s.pass_rows());
+  if (plan::use_new_planner()) {
+    plan::PassRules rules;
+    rules.align = prefill_align_;
+    rules.base_chunk = prefill_base();
+    return plan::base_prefill_end(pos, tokens, wide, next_cut, rules);
+  }
   const int base = prefill_base();
   const int start = pos / prefill_align_ * prefill_align_;
   const int limit = start + std::min(wide, tokens - start);

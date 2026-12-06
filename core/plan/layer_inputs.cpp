@@ -1,0 +1,51 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// Plan to layer inputs (2D offload): definitions. See layer_inputs.h.
+#include "core/plan/layer_inputs.h"
+
+#include <algorithm>
+
+namespace flyx::plan {
+
+interfaces::LayerPlacementInput layer_inputs_for(const OffloadPlan& plan, const BakedState& baked, int layer) {
+  interfaces::LayerPlacementInput in;
+  const int n_layers = int(baked.residency.size());
+  const LayerResidency res =
+      (layer >= 0 && layer < n_layers) ? baked.residency[size_t(layer)] : LayerResidency{};
+  const LayerStatic st =
+      (layer >= 0 && layer < int(baked.layer_static.size())) ? baked.layer_static[size_t(layer)] : LayerStatic{};
+  // Expert placement from the plan's resident count (canonical first-N).
+  const int experts = std::max(0, st.experts);
+  const int resident = std::max(0, std::min(plan.experts_per_layer, experts));
+  for (int e = 0; e < experts; ++e) {
+    if (e < resident) {
+      in.gpu_experts.push_back(e);
+    } else {
+      in.cold_expert_indices.push_back(e);
+    }
+  }
+  in.cold_path = plan.cold_path;
+  // KV boundary and host write-back from that layer's residency/static record.
+  in.gpu_kv_positions = std::max(0, res.kv_device_positions);
+  in.cpu_kv_begin = 0;
+  in.cpu_kv_end = 0;
+  in.write_kv_to_host = st.write_kv_to_host;
+  in.kv_bytes_per_pos = std::max(0.0, st.kv_bytes_per_pos);
+  in.has_host_kv_copy = st.has_host_kv_copy;
+  in.host_kv_copy_bytes_per_pos = std::max(0.0, st.host_kv_copy_bytes_per_pos);
+  // Streaming flags and memory classes for non-resident layers. A layer off
+  // the device streams its whole weights; a MoE layer with cold experts
+  // streams its cold part. Byte sizes stay nullopt: the PassPricer overlays
+  // the L2-quoted bytes per plan/layer.
+  const bool layer_off_device = !res.dense_on_device;
+  in.stream_weights = layer_off_device || (experts > 0 && resident < experts);
+  in.weight_on_disk = st.weight_on_disk;
+  in.weight_pageable_host = st.weight_pageable_host;
+  in.weight_upload_bytes = std::nullopt;
+  in.host_staging_bytes = std::nullopt;
+  in.disk_read_bytes = std::nullopt;
+  in.measured_gpu_pcie_kv_positions = std::nullopt;
+  in.measured_cpu_positions = std::nullopt;
+  return in;
+}
+
+}  // namespace flyx::plan

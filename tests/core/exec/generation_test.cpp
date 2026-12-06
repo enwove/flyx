@@ -2085,9 +2085,9 @@ void test_shadow_pass_capture_end_to_end(const char* model, const flyx_backend_a
             ", passes=" + std::to_string(rec1.passes) + ")");
   check(rec1.planner_comparison.active && rec1.planner_comparison.new_choice.empty() &&
             !rec1.planner_comparison.agrees.has_value() &&
-            rec1.planner_comparison.status == "unavailable" && rec1.top_candidates.empty(),
-        "PlanShadow::end without measured SpeedTable samples publishes unavailable with empty top (status=" +
-            rec1.planner_comparison.status + ", top=" + std::to_string(rec1.top_candidates.size()) + ")");
+            rec1.planner_comparison.status == "unavailable",
+        "PlanShadow::end without measured SpeedTable samples publishes unavailable (status=" +
+            rec1.planner_comparison.status + ")");
 
   // Now simulate a mid-pass shadow generation bump via Engine::advance_shadow_version() during prefill().
   g_shadow_bump_on_prefill = true;
@@ -2102,10 +2102,9 @@ void test_shadow_pass_capture_end_to_end(const char* model, const flyx_backend_a
   GenerateResult res2;
   const int rc2 = generate(s, rq2, [](std::string_view, const int32_t*, int) { return true; }, &res2, &err);
   const auto rec2 = engine.plan_shadow() ? engine.plan_shadow()->last() : PlanRecord{};
-  check(rc2 == 0 && rec2.top_candidates.empty() && rec2.planner_comparison.status == "unavailable",
+  check(rc2 == 0 && rec2.planner_comparison.status == "unavailable",
         "mid-pass Engine::advance_shadow_version discards stale timings cleanly (rc2=" + std::to_string(rc2) +
-            ", err=" + err + ", status=" + rec2.planner_comparison.status +
-            ", top=" + std::to_string(rec2.top_candidates.size()) + ")");
+            ", err=" + err + ", status=" + rec2.planner_comparison.status + ")");
 
   g_shadow_engine = nullptr;
   g_shadow_cpu = nullptr;
@@ -2209,13 +2208,13 @@ void test_shadow_advance_no_wait_pending_passes(const char* model, const flyx_ba
   const auto rec1 = engine.plan_shadow() ? engine.plan_shadow()->last() : PlanRecord{};
   check(rec1.passes == 3, "all passes captured through the async pending path (passes=" +
                               std::to_string(rec1.passes) + ")");
-  check(rec1.planner_comparison.active && rec1.top_candidates.empty() &&
+  check(rec1.planner_comparison.active &&
             !rec1.planner_comparison.agrees.has_value() && rec1.planner_comparison.status == "unavailable",
-        "async pending passes publish unavailable with empty top absent measurements (status=" +
-            rec1.planner_comparison.status + ", top=" + std::to_string(rec1.top_candidates.size()) + ")");
+        "async pending passes publish unavailable absent measurements (status=" +
+            rec1.planner_comparison.status + ")");
 
   // Part 3: bumping the shadow generation while a pass is pending discards
-  // the timing cleanly and publishes unavailable with empty top_candidates.
+  // the timing cleanly and publishes unavailable.
   {
     std::vector<int32_t> prompt2 = engine.tokenizer().encode("Another distinct prompt for shadow bump.");
     if (prompt2.size() > 12) prompt2.resize(12);
@@ -2241,11 +2240,138 @@ void test_shadow_advance_no_wait_pending_passes(const char* model, const flyx_ba
     check(gen.done() && !gen.failed() && bumped, "bumped run completes (err=" + gen.error() + ")");
   }
   const auto rec2 = engine.plan_shadow() ? engine.plan_shadow()->last() : PlanRecord{};
-  check(rec2.top_candidates.empty() && rec2.planner_comparison.status == "unavailable",
-        "bump while pending discards timing: unavailable with empty top (status=" +
-            rec2.planner_comparison.status + ", top=" + std::to_string(rec2.top_candidates.size()) + ")");
+  check(rec2.planner_comparison.status == "unavailable",
+        "bump while pending discards timing: unavailable (status=" +
+            rec2.planner_comparison.status + ")");
 
   g_shadow_engine = nullptr;
+  g_shadow_cpu = nullptr;
+  flyx_test_delegate(nullptr);
+}
+
+// Blocking #1 regression: with FLYX_USE_NEW_PLANNER unset (default-off),
+// Generation::prefill and Engine::prefill_end / Engine::active_prefill_end MUST
+// preserve 100% legacy pass and checkpoint geometry:
+// 1. seq_limits is NOT called on every pass and does NOT cap normal prefill
+//    submissions to seq_limits.max_rows when FLYX_USE_NEW_PLANNER is OFF.
+// 2. When a prompt crosses a cut on an aligned backend, seq_limits governs only
+//    snapshot retention (max_snap_lag), still submitting the full legacy pass width.
+// 3. Engine::prefill_end preserves exact legacy base-grid geometry for a narrower
+//    sequence on a widened base grid (including the loan path when widened).
+std::vector<int32_t> g_default_off_prefill_rows;
+int g_default_off_seq_limits_calls = 0;
+int32_t g_default_off_seq_max_rows = 8;
+int32_t g_default_off_seq_max_snap_lag = 1024;
+int32_t g_default_off_align = 1;
+
+int32_t default_off_prefill_align(flyx_bmodel*) { return g_default_off_align; }
+
+int default_off_seq_limits(flyx_seq*, flyx_seq_limits* out) {
+  ++g_default_off_seq_limits_calls;
+  out->max_rows = g_default_off_seq_max_rows;
+  out->max_snap_lag = g_default_off_seq_max_snap_lag;
+  return 0;
+}
+
+int default_off_prefill(flyx_plan* p, flyx_seq* s, const int32_t* toks, int32_t n, const flyx_gen_params* gp) {
+  g_default_off_prefill_rows.push_back(n);
+  return g_shadow_cpu->prefill(p, s, toks, n, gp);
+}
+
+void test_default_off_prefill_and_loan_geometry(const char* model, const flyx_backend_api* cpu) {
+  ShadowEnvGuard env_off(env::kUseNewPlanner, nullptr);
+  g_shadow_cpu = cpu;
+  g_default_off_prefill_rows.clear();
+  g_default_off_seq_limits_calls = 0;
+  g_default_off_seq_max_rows = 8;
+  g_default_off_seq_max_snap_lag = 1024;
+  g_default_off_align = 1;
+
+  auto delegated = *cpu;
+  delegated.seq_limits = default_off_seq_limits;
+  delegated.prefill = default_off_prefill;
+  flyx_test_delegate(&delegated);
+
+  EngineOptions eo;
+  eo.backend = "test-host-kv";
+  eo.max_ctx = 128;
+  eo.prefill_chunk = 32;
+  eo.speculative = false;
+  eo.plan_shadow = false;
+
+  Engine engine;
+  std::string err;
+  if (!engine.load(model, eo, &err)) {
+    flyx_test_delegate(nullptr);
+    check(false, "default-off load engine: " + err);
+    return;
+  }
+
+  Session s(&engine);
+  if (!s.init(&err)) {
+    flyx_test_delegate(nullptr);
+    check(false, "default-off session init: " + err);
+    return;
+  }
+
+  // Reset counters after load/init so we observe only Generation::prefill.
+  g_default_off_prefill_rows.clear();
+  g_default_off_seq_limits_calls = 0;
+
+  // Part 1: 40-token prompt with prefill_chunk=32 and seq_limits.max_rows=8.
+  // Default-off legacy geometry MUST submit [32, 8] (NOT [8, 8, 8, 8, 8]!) and
+  // MUST NOT call seq_limits when no message cut is crossed.
+  std::vector<int32_t> prompt(40, 1);
+  GenerateRequest rq;
+  rq.prompt = prompt;
+  rq.max_new_tokens = 1;
+  rq.ignore_eos = true;
+  GenerateResult res;
+  const int rc = generate(s, rq, [](std::string_view, const int32_t*, int) { return true; }, &res, &err);
+  check(rc == 0, "default-off 40-token prompt generates cleanly (err=" + err + ")");
+  check(g_default_off_prefill_rows == std::vector<int32_t>({32, 8}),
+        "default-off normal prefill submits exact legacy [32, 8], never capped by seq_limits.max_rows=8");
+  check(g_default_off_seq_limits_calls == 0,
+        "default-off prefill without cuts never calls seq_limits on every pass");
+
+  // Part 2: Narrower pass cap (most=16) on Engine::prefill_end matches exact
+  // legacy calculation with FLYX_USE_NEW_PLANNER unset.
+  check(engine.prefill_end(0, 40, 40, 16) == 16 && engine.prefill_end(0, 40, 40, 32) == 32 &&
+            engine.prefill_end(0, 40, 40, 0) == 32,
+        "default-off Engine::prefill_end matches legacy geometry");
+
+  // Part 3: Cut inside pass with aligned backend (n=24, align=16, cut=16 ->
+  // end/align*align == 16 == c): seq_limits governs only snapshot retention
+  // (max_snap_lag), still submitting the full legacy 24-row pass!
+  g_default_off_align = 16;
+  delegated.prefill_align = default_off_prefill_align;
+  flyx_test_delegate(&delegated);
+  Engine engine_al;
+  if (engine_al.load(model, eo, &err)) {
+    Session s_al(&engine_al);
+    if (s_al.init(&err)) {
+      g_default_off_prefill_rows.clear();
+      g_default_off_seq_limits_calls = 0;
+      GenerateRequest rq_cut;
+      rq_cut.prompt = std::vector<int32_t>(24, 2);
+      rq_cut.checkpoints = {16};
+      rq_cut.max_new_tokens = 1;
+      rq_cut.ignore_eos = true;
+      GenerateResult res_cut;
+      const int rc_cut =
+          generate(s_al, rq_cut, [](std::string_view, const int32_t*, int) { return true; }, &res_cut, &err);
+      check(rc_cut == 0, "default-off aligned cut prompt generates cleanly (err=" + err + ")");
+      check(g_default_off_prefill_rows == std::vector<int32_t>({24}),
+            "default-off aligned cut crosses at 16 and submits full legacy 24-row pass despite seq_limits.max_rows=8");
+      check(g_default_off_seq_limits_calls == 1,
+            "default-off aligned cut consults seq_limits once for max_snap_lag only");
+    } else {
+      check(false, "default-off aligned session init: " + err);
+    }
+  } else {
+    check(false, "default-off aligned engine load: " + err);
+  }
+
   g_shadow_cpu = nullptr;
   flyx_test_delegate(nullptr);
 }
@@ -2285,5 +2411,6 @@ int main(int argc, char** argv) {
   test_opening_single_token_grammar_mask(argv[1], cpu);
   test_shadow_pass_capture_end_to_end(argv[1], cpu);
   test_shadow_advance_no_wait_pending_passes(argv[1], cpu);
+  test_default_off_prefill_and_loan_geometry(argv[1], cpu);
   return flyx::test::finish("generation_test");
 }
