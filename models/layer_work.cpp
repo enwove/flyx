@@ -51,10 +51,23 @@ double elem_bytes(flyx_dtype dtype) {
 double resolved_or(double real, double derived) { return real >= 0 ? real : derived; }
 
 std::string_view lookup_stage_kernel(const interfaces::LayerWorkInput& in, const char* id) {
-  for (const auto& [stage, kernel] : in.stage_kernels) {
-    if (stage == id) return kernel;
+  auto find_key = [&](const char* key) -> std::string_view {
+    for (const auto& [stage, kernel] : in.stage_kernels) {
+      if (stage == key && !kernel.empty()) return kernel;
+    }
+    return {};
+  };
+  const int r = in.shape.rows;
+  if (std::string_view(id) == "attn_gpu") {
+    const std::string_view k = find_key(r <= FLYX_MAX_ROWS ? "attn_gpu_decode" : "attn_gpu_prefill");
+    if (!k.empty()) return k;
+  } else if (std::string_view(id) == "moe_gpu") {
+    const int sw = in.shape.moe_prefill_min_rows > 0 ? std::max(FLYX_MAX_ROWS + 1, in.shape.moe_prefill_min_rows)
+                                                     : (FLYX_MAX_ROWS + 1);
+    const std::string_view k = find_key(r < sw ? "moe_gpu_decode" : "moe_gpu_prefill");
+    if (!k.empty()) return k;
   }
-  return {};
+  return find_key(id);
 }
 
 int add_stage(interfaces::LayerWork& out, const interfaces::LayerWorkInput& in, const char* id, WorkStage::Device dev,
@@ -783,18 +796,37 @@ int work_gdn_mixer(WorkContext& ctx, int dep) {
                        2.0 * double(r) * gdn_proj_params, in.shape.compute_dtype);
   out.stages[size_t(gqkv)].waits_for_prev_layer_gpu = true;
   chain_after(out, gqkv, dep);
-  int gconv_stage = add_stage(ctx, "gdn_conv", WorkStage::Device::gpu,
-                              gdn_conv_w + 2.0 * double(r) * double(g_channels) * double(gconv) * ctx.cb,
-                              4.0 * double(r) * double(g_channels) * double(gconv), in.shape.compute_dtype);
-  out.stages[size_t(gconv_stage)].depends_on.push_back(gqkv);
-  int grec = add_stage(ctx, "gdn_recur", WorkStage::Device::gpu, 2.0 * double(r) * state_elems * double(sizeof(float)),
-                       6.0 * double(r) * state_elems, in.shape.compute_dtype);
-  out.stages[size_t(grec)].depends_on.push_back(gconv_stage);
+  int before_out = gqkv;
+  const int gdn_round_max = in.shape.gdn_round_max_rows > 0
+                                ? in.shape.gdn_round_max_rows
+                                : (in.shape.gdn_round_max_rows < 0 ? 0 : FLYX_MAX_ROWS);
+  if (r <= gdn_round_max && !lookup_stage_kernel(in, "gdn_round").empty()) {
+    // Fused GDN decode launch (conv + prep + state update + gated norm execute as one GPU launch).
+    const double round_bytes = gdn_conv_w + 2.0 * double(r) * double(g_channels) * double(gconv) * ctx.cb +
+                               2.0 * double(r) * state_elems * double(sizeof(float));
+    const double round_flops = 4.0 * double(r) * double(g_channels) * double(gconv) + 6.0 * double(r) * state_elems +
+                               5.0 * double(r) * double(gnv) * double(gdv);
+    int ground = add_stage(ctx, "gdn_round", WorkStage::Device::gpu, round_bytes, round_flops, in.shape.compute_dtype);
+    out.stages[size_t(ground)].depends_on.push_back(gqkv);
+    before_out = ground;
+  } else {
+    int gconv_stage = add_stage(ctx, "gdn_conv", WorkStage::Device::gpu,
+                                gdn_conv_w + 2.0 * double(r) * double(g_channels) * double(gconv) * ctx.cb,
+                                4.0 * double(r) * double(g_channels) * double(gconv), in.shape.compute_dtype);
+    out.stages[size_t(gconv_stage)].depends_on.push_back(gqkv);
+    int grec = add_stage(ctx, "gdn_recur", WorkStage::Device::gpu, 2.0 * double(r) * state_elems * double(sizeof(float)),
+                         6.0 * double(r) * state_elems, in.shape.compute_dtype);
+    out.stages[size_t(grec)].depends_on.push_back(gconv_stage);
+    before_out = grec;
+  }
   int gout = add_stage(ctx, "gdn_o", WorkStage::Device::gpu,
                        gdn_out_bytes + 2.0 * double(r) * double(g_v + H) * ctx.cb,
-                       2.0 * double(r) * double(g_v) * double(H) + 5.0 * double(r) * double(gnv) * double(gdv),
+                       2.0 * double(r) * double(g_v) * double(H) +
+                           (before_out == stage_index_of(out, "gdn_round")
+                                ? 0.0
+                                : 5.0 * double(r) * double(gnv) * double(gdv)),
                        in.shape.compute_dtype);
-  out.stages[size_t(gout)].depends_on.push_back(grec);
+  out.stages[size_t(gout)].depends_on.push_back(before_out);
   // The recurrent mixer carries no KV cache: no kv_writeback stage, and
   // kv_writeback_bytes stays 0.
   return gout;

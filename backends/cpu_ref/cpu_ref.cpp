@@ -3353,6 +3353,12 @@ const flyx_backend_api kApi = {
     nullptr,  // host_pinned: it pins no memory for a device
     warm_prefill_rows,
     nullptr,  // free_pinned_ram_bytes: CPU reference reports no pinned room (unknown)
+    nullptr,  // startup_query_switches: not implemented on cpu_ref
+    nullptr,  // startup_measure_event_overhead
+    nullptr,  // startup_measure_pcie
+    nullptr,  // startup_measure_stages
+    nullptr,  // startup_measure_cpu_moe
+    nullptr,  // startup_measure_graph_capture
 };
 
 }  // namespace

@@ -49,10 +49,13 @@ std::vector<std::pair<std::string, std::string>> default_cuda_stage_kernels() {
       {"attn_qkv", "cuda_attn_qkv"},
       {"qsa_index", "cuda_qsa_index"},
       {"attn_gpu", "cuda_attn_gpu"},
+      {"attn_gpu_decode", "cuda_attn_gpu_decode"},
+      {"attn_gpu_prefill", "cuda_attn_gpu_prefill"},
       {"attn_cpu", "cpu_attn"},
       {"attn_merge", "cuda_attn_merge"},
       {"attn_o", "cuda_attn_o"},
       {"gdn_qkv", "cuda_gdn_qkv"},
+      {"gdn_round", "cuda_gdn_round"},
       {"gdn_conv", "cuda_gdn_conv"},
       {"gdn_recur", "cuda_gdn_recur"},
       {"gdn_o", "cuda_gdn_o"},
@@ -60,6 +63,8 @@ std::vector<std::pair<std::string, std::string>> default_cuda_stage_kernels() {
       {"moe_router", "cuda_moe_router"},
       {"moe_cpu", "cpu_moe"},
       {"moe_gpu", "cuda_moe_gpu"},
+      {"moe_gpu_decode", "cuda_moe_gpu_decode"},
+      {"moe_gpu_prefill", "cuda_moe_gpu_prefill"},
       {"moe_shared", "cuda_moe_shared"},
       {"moe_merge", "cuda_moe_merge"},
   };
@@ -276,6 +281,9 @@ int main(int argc, char** argv) {
               engine->model_file().arch().c_str(), n_layers, gpu_layers, gpu_experts, snap.rows_per_pass,
               fits_full_vram ? "yes" : "no");
 
+  flyx_startup_switch_info sw{};
+  if (api->startup_query_switches) (void)api->startup_query_switches(bm, &sw);
+
   plan::BakedState baked;
   baked.shared_row_buffers = std::max(1, snap.rows_per_pass > 0 ? snap.rows_per_pass : engine->prefill_chunk());
   baked.cpu_threads = std::max(1, snap.plan_facts ? snap.plan_facts->cpu_threads : 8);
@@ -368,400 +376,82 @@ int main(int argc, char** argv) {
   }
 
   plan::PassDtypes dtypes{FLYX_DT_BF16, FLYX_DT_BF16, kv_dt};
+  const int gdn_round_max = sw.gdn_round_max_rows > 0 ? sw.gdn_round_max_rows : -1;
   exec::ScopesToMeasure scopes = exec::collect_scopes_to_measure(
       baked, candidates, layer_work_fn, w_max, ctx_max, dtypes, t_sizes, r_sizes,
-      /*measure_graph_capture=*/true);
+      /*measure_graph_capture=*/true, sw.moe_prefill_min_rows, gdn_round_max);
 
+  std::printf("Switch thresholds: gdn_round<=%d attn_decode<=%d moe_prefill_min=%d\n",
+              sw.gdn_round_max_rows, sw.attn_decode_max_rows, sw.moe_prefill_min_rows);
   std::printf("Collected deduplicated ScopesToMeasure: kernels=%zu rows=%zu (w_max=%d) ctx_pts=%zu transfers=%zu "
               "residency_shrink=%zu residency_grow=%zu\n",
               scopes.kernels.size(), scopes.rows.size(), scopes.w_max, scopes.context_points.size(),
               scopes.transfers.size(), scopes.residency_shrink_bytes.size(), scopes.residency_grow_bytes.size());
   std::fflush(stdout);
 
-  // Wire real GPU + CPU hardware probe callbacks on the ALREADY-OPENED backend model (`bm`),
-  // reusing one sequence sized safely within free VRAM and caching one lowered plan per
-  // representative block (at shared_row_buffers width so m->prefill_rows never thrash-reallocates).
-  struct ProbeSeqCache {
-    const flyx_backend_api* api = nullptr;
-    flyx_bmodel* bm = nullptr;
-    flyx_seq* seq = nullptr;
-    int cap = 0;
-    int pos = 0;
-    int checkpoint_pos = -1;
-    ~ProbeSeqCache() {
-      if (seq && api && api->seq_free) api->seq_free(seq);
-    }
-  } pseq{api, bm};
-
-  struct ProbePlanEntry {
-    int rep_block = -1;
-    int max_rows = 0;
-    bool temporary = false;
-    flyx_plan* plan = nullptr;
-  };
-  struct ProbePlanCache {
-    const flyx_backend_api* api = nullptr;
-    std::vector<ProbePlanEntry> entries;
-    ~ProbePlanCache() {
-      for (auto& e : entries) {
-        if (e.plan && api && api->plan_free) api->plan_free(e.plan);
-      }
-    }
-  } pplans{api};
-
-  auto ensure_plan = [&](int rep_block, int rows, std::string* err_out) -> flyx_plan* {
-    const bool need_loan = (rows > baked.shared_row_buffers);
-    const int plan_rows = need_loan ? rows : baked.shared_row_buffers;
-    for (const auto& e : pplans.entries) {
-      if (e.rep_block == rep_block && e.temporary == need_loan && e.max_rows >= rows) return e.plan;
-    }
-    std::vector<flyx_node> nodes;
-    if (minfo.max_bank > 0) nodes.push_back({FLYX_NODE_RES_RESET, -1, minfo.max_bank, 0});
-    if (minfo.embed_block >= 0) nodes.push_back({FLYX_NODE_RUN, minfo.embed_block, 0, 0});
-    if (model.desc().blocks[rep_block].kind == FLYX_BLOCK_HC) {
-      if (minfo.hc_expand_block >= 0) nodes.push_back({FLYX_NODE_RUN, minfo.hc_expand_block, 0, 0});
-      if (model.desc().blocks[rep_block].hc.phase == FLYX_HC_SCATTER && minfo.hc_mix_block >= 0) {
-        nodes.push_back({FLYX_NODE_RUN, minfo.hc_mix_block, 0, 0});
-      }
-    }
-    nodes.push_back({FLYX_NODE_RUN, rep_block, 0, 0});
-    flyx_program prog{};
-    prog.phase = FLYX_PHASE_PREFILL;
-    prog.max_rows = plan_rows;
-    prog.n_nodes = static_cast<int32_t>(nodes.size());
-    prog.nodes = nodes.data();
-    prog.temporary = need_loan ? 1 : 0;
-    flyx_plan* plan = nullptr;
-    if (api->lower(bm, &prog, &plan) != 0 || !plan) {
-      if (err_out) *err_out = api->last_error ? api->last_error() : "lower failed";
-      return nullptr;
-    }
-    pplans.entries.push_back({rep_block, plan_rows, need_loan, plan});
-    return plan;
-  };
-
-  auto ensure_probe_seq = [&](int min_ctx, bool want_full_ctx_cap, uint64_t free_vram_bytes,
-                              std::string* err_out) -> bool {
-    const int full_ctx_cap = ctx_max + w_max * 2 + FLYX_MAX_ROWS;
-    const int target_cap = want_full_ctx_cap
-                               ? std::max(min_ctx, full_ctx_cap)
-                               : std::max(min_ctx, baked.shared_row_buffers + FLYX_MAX_ROWS);
-    if (pseq.seq && pseq.cap >= min_ctx) return true;
-    const int usable_before = pseq.cap;
-    (void)usable_before;
-    if (pseq.seq) {
-      api->seq_free(pseq.seq);
-      pseq.seq = nullptr;
-      pseq.cap = 0;
-      pseq.pos = 0;
-      pseq.checkpoint_pos = -1;
-      if (api->memory) {
-        flyx_memory_info dm{};
-        if (api->memory(bm, &dm) == 0 && dm.free > 0) free_vram_bytes = dm.free;
-      }
-    }
-    const uint64_t headroom_limit =
-        (free_vram_bytes > (256ull << 20)) ? (free_vram_bytes - (256ull << 20)) : (free_vram_bytes / 2);
-    flyx_seq_layout probe_lay{};
-    probe_lay.max_ctx = target_cap;
-    probe_lay.device_positions =
-        snap.seq_layout ? std::min(target_cap, snap.seq_layout->device_positions) : target_cap;
-    probe_lay.strata_from = snap.seq_layout ? snap.seq_layout->strata_from : 0;
-    probe_lay.method = FLYX_KV_AUTO;
-    if (api->seq_size) {
-      flyx_seq_size sz{};
-      if (api->seq_size(bm, &probe_lay, &sz) == 0 && sz.device > headroom_limit) {
-        // Reduce device KV positions first while preserving >= 256 MiB WDDM headroom.
-        probe_lay.device_positions = 0;
-        if (api->seq_size(bm, &probe_lay, &sz) == 0 && sz.device > headroom_limit) {
-          probe_lay.max_ctx = std::max(min_ctx, ctx_max + FLYX_MAX_ROWS);
-          if (api->seq_size(bm, &probe_lay, &sz) == 0 && sz.device > headroom_limit) {
-            probe_lay.max_ctx = min_ctx;
-            if (api->seq_size(bm, &probe_lay, &sz) == 0 && sz.device > free_vram_bytes) {
-              if (err_out) *err_out = "probe sequence exceeds free VRAM";
-              return false;
-            }
-          }
-        }
-      }
-    }
-    if (api->seq_new_in) {
-      if (api->seq_new_in(bm, &probe_lay, &pseq.seq) != 0 || !pseq.seq) {
-        if (probe_lay.max_ctx > min_ctx) {
-          probe_lay.max_ctx = min_ctx;
-          probe_lay.device_positions = 0;
-          if (api->seq_new_in(bm, &probe_lay, &pseq.seq) != 0 || !pseq.seq) {
-            if (err_out) *err_out = api->last_error ? api->last_error() : "seq_new_in failed";
-            return false;
-          }
-        } else {
-          if (err_out) *err_out = api->last_error ? api->last_error() : "seq_new_in failed";
-          return false;
-        }
-      }
-    } else if (api->seq_new(bm, probe_lay.max_ctx, &pseq.seq) != 0 || !pseq.seq) {
-      if (err_out) *err_out = api->last_error ? api->last_error() : "seq_new failed";
-      return false;
-    }
-    pseq.cap = probe_lay.max_ctx;
-    if (api->rewind) {
-      api->rewind(pseq.seq, 0, 0);
-      while (api->ready(pseq.seq) == 0) {}
-    }
-    pseq.pos = 0;
-    pseq.checkpoint_pos = -1;
-    return true;
-  };
-
+  // Use Section 11b ABI 90 hardware probes from make_backend_startup_probe_ops plus device-event stage timing.
   exec::StartupProbeOps ops = exec::make_backend_startup_probe_ops(api, bm, gpu_experts);
-  ops.measure_kernel = [&](const plan::KernelScope& scope, int rows, int context_pos, int repeats,
-                           uint64_t free_vram_bytes) -> exec::ProbePointResult {
-    exec::ProbePointResult r;
-    const int n = std::max(3, repeats);
-    if (scope.device == interfaces::WorkStage::Device::cpu) {
-      const int n_thr = std::max(1, scope.cpu_threads);
-      const size_t per_row_elems = std::max<size_t>(
-          2048u, static_cast<size_t>(std::max(1, scope.dims.hidden)) *
-                     static_cast<size_t>(std::max(1, scope.dims.top_k)) / static_cast<size_t>(n_thr));
-      constexpr int kSubIters = 16;
-      std::vector<float> a(per_row_elems, 1.001f), b(per_row_elems, 0.999f);
-      volatile float sink = 0.0f;
-      // One warmup pass before measuring repeats.
-      {
-        float acc = 0.0f;
-        for (size_t k = 0; k < per_row_elems; ++k) acc += a[k] * b[k];
-        sink = acc;
-      }
-      double min_ms = 1e9, max_ms = 0.0;
-      for (int rep = 0; rep < n; ++rep) {
-        const double t0 = os::now_ms();
-        float acc = 0.0f;
-        const int work_reps = rows * kSubIters;
-        for (int wi = 0; wi < work_reps; ++wi) {
-          for (size_t k = 0; k < per_row_elems; ++k) acc += a[k] * b[k];
-        }
-        sink = acc;
-        const double dt = std::max(1e-4, (os::now_ms() - t0) / double(kSubIters));
-        min_ms = std::min(min_ms, dt);
-        max_ms = std::max(max_ms, dt);
-      }
-      (void)sink;
-      r.ok = true;
-      r.min_ms = min_ms;
-      r.max_ms = max_ms;
-      r.sample_count = n;
-      return r;
+  ops.measure_block_stages = [&](const plan::KernelScope& lead_scope,
+                                 const std::vector<std::string>& expected_stage_ids, int rows, int context_pos,
+                                 int repeats, uint64_t /*free_vram_bytes*/) -> exec::BlockStageSample {
+    exec::BlockStageSample sample;
+    if (!flyx_backend_has_startup_probe(api) || !api->startup_measure_stages) {
+      sample.error = "backend missing ABI >= 90 startup_measure_stages";
+      return sample;
     }
-
-    const int rep_block = find_rep_block(model, minfo, scope);
+    const int rep_block = find_rep_block(model, minfo, lead_scope);
     if (rep_block < 0) {
-      r.error = "no representative block found";
-      return r;
+      sample.error = "no representative block found";
+      return sample;
     }
+    flyx_startup_stage_req req{};
+    req.block_index = rep_block;
+    req.rows = rows;
+    req.context_pos = context_pos;
+    req.repeats = std::max(3, repeats);
+    req.force_round = (rows <= FLYX_MAX_ROWS) ? 1 : 0;
+    req.fused = 1;
+    req.bypass_cold_cpu = (expected_stage_ids.size() == 1 && expected_stage_ids[0] == "moe_merge") ? 2 : 1;
+    req.probe_max_ctx = ctx_max + std::max(w_max, FLYX_MAX_ROWS) + FLYX_MAX_ROWS;
 
-    const int needed_ctx = context_pos + rows + FLYX_MAX_ROWS;
-    std::string seq_err;
-    if (!ensure_probe_seq(needed_ctx, /*want_full_ctx_cap=*/context_pos > 0, free_vram_bytes, &seq_err)) {
-      r.vram_skipped = true;
-      r.error = std::move(seq_err);
-      std::fprintf(stderr, "[probe vram_skipped] kernel=%s r=%d ctx=%d phase=seq err=%s\n", scope.kernel.c_str(),
-                   rows, context_pos, r.error.c_str());
-      return r;
+    flyx_startup_stages_result out{};
+    if (api->startup_measure_stages(bm, &req, &out) != 0) {
+      sample.error = api->last_error ? api->last_error() : "startup_measure_stages failed";
+      return sample;
     }
-
-    std::string lower_err;
-    flyx_plan* plan = ensure_plan(rep_block, rows, &lower_err);
-    if (!plan) {
-      r.vram_skipped = true;
-      r.error = std::move(lower_err);
-      std::fprintf(stderr, "[probe vram_skipped] kernel=%s r=%d ctx=%d phase=lower err=%s\n", scope.kernel.c_str(),
-                   rows, context_pos, r.error.c_str());
-      return r;
+    sample.vram_skipped = (out.vram_skipped != 0);
+    sample.crossed_kv_boundary = (out.crossed_kv_boundary != 0);
+    sample.block_min_ms = out.block_min_ms;
+    sample.block_max_ms = out.block_max_ms;
+    sample.sum_min_ms = out.sum_min_ms;
+    sample.sum_max_ms = out.sum_max_ms;
+    sample.max_sum_diff_ms = out.max_sum_diff_ms;
+    sample.event_overhead_ms = out.event_overhead_ms;
+    sample.sample_count = out.sample_count;
+    if (out.error[0]) sample.error = out.error;
+    for (int32_t i = 0; i < out.n_stages && i < 16; ++i) {
+      exec::BlockStageSample::Stage st;
+      st.stage_id = out.stages[i].stage_id;
+      if ((st.stage_id == "hc_mix" || st.stage_id == "hc_scatter") && expected_stage_ids.size() == 1) {
+        st.stage_id = expected_stage_ids[0];
+      }
+      st.min_ms = out.stages[i].min_ms;
+      st.max_ms = out.stages[i].max_ms;
+      st.sample_count = out.stages[i].sample_count;
+      sample.stages.push_back(std::move(st));
     }
-
-    const int plan_chunk = (rows > baked.shared_row_buffers) ? rows : baked.shared_row_buffers;
-    std::vector<int32_t> tokens(size_t(std::max(plan_chunk, 512)), 1);
-    auto drain = [&]() {
-      if (api->ready) {
-        while (api->ready(pseq.seq) == 0) {}
-      }
-    };
-    auto reset_to_zero = [&]() {
-      if (api->rewind) {
-        api->rewind(pseq.seq, 0, 0);
-        drain();
-      }
-      pseq.pos = 0;
-    };
-
-    if (context_pos == 0) {
-      reset_to_zero();
-    } else {
-      if (pseq.pos > context_pos) {
-        if (pseq.checkpoint_pos == context_pos && api->restore && api->restore(pseq.seq, 0, 0) >= 0) {
-          drain();
-          pseq.pos = context_pos;
-        } else {
-          reset_to_zero();
-        }
-      }
-      while (pseq.pos < context_pos) {
-        const int step = std::min(context_pos - pseq.pos, plan_chunk);
-        if (api->prefill(plan, pseq.seq, tokens.data(), step, nullptr) != 0) break;
-        drain();
-        pseq.pos += step;
-      }
-      if (pseq.pos == context_pos && pseq.checkpoint_pos != context_pos && api->checkpoint) {
-        if (api->checkpoint(pseq.seq, 0) >= 0) {
-          pseq.checkpoint_pos = context_pos;
-        } else {
-          pseq.checkpoint_pos = -1;
-        }
-      }
+    sample.ok = (out.ok != 0);
+    if (sample.vram_skipped || !sample.ok) {
+      std::fprintf(stderr, "[probe %s] kernel=%s r=%d ctx=%d err=%s\n",
+                   sample.vram_skipped ? "vram_skipped" : "err", lead_scope.kernel.c_str(), rows, context_pos,
+                   sample.error.c_str());
     }
-
-    auto reset_for_pass = [&]() {
-      if (context_pos == 0) {
-        reset_to_zero();
-        return;
-      }
-      if (pseq.checkpoint_pos == context_pos && api->restore && api->restore(pseq.seq, 0, 0) >= 0) {
-        drain();
-        pseq.pos = context_pos;
-        return;
-      }
-      // If advancing rows would exceed pseq.cap, rewind cleanly back to context_pos.
-      if (pseq.pos + rows + FLYX_MAX_ROWS > pseq.cap) {
-        reset_to_zero();
-        while (pseq.pos < context_pos) {
-          const int step = std::min(context_pos - pseq.pos, plan_chunk);
-          if (api->prefill(plan, pseq.seq, tokens.data(), step, nullptr) != 0) break;
-          drain();
-          pseq.pos += step;
-        }
-      }
-    };
-
-    // Warmups (keep GPU P0 clocks warm and stabilize instruction/cache state) before timing.
-    const int n_warm = (rows <= 32) ? 4 : 2;
-    for (int w = 0; w < n_warm; ++w) {
-      reset_for_pass();
-      if (api->prefill(plan, pseq.seq, tokens.data(), rows, nullptr) != 0) {
-        r.vram_skipped = true;
-        r.error = api->last_error ? api->last_error() : "warmup prefill failed";
-        std::fprintf(stderr, "[probe vram_skipped] kernel=%s r=%d ctx=%d phase=warmup pos=%d cap=%d err=%s\n",
-                     scope.kernel.c_str(), rows, context_pos, pseq.pos, pseq.cap, r.error.c_str());
-        return r;
-      }
-      drain();
-      pseq.pos += rows;
-    }
-
-    double min_ms = 1e9, max_ms = 0.0;
-    for (int rep = 0; rep < n; ++rep) {
-      reset_for_pass();
-      const double t0 = os::now_ms();
-      if (api->prefill(plan, pseq.seq, tokens.data(), rows, nullptr) != 0) {
-        r.error = api->last_error ? api->last_error() : "prefill failed";
-        std::fprintf(stderr, "[probe err] kernel=%s r=%d ctx=%d phase=timed pos=%d cap=%d err=%s\n",
-                     scope.kernel.c_str(), rows, context_pos, pseq.pos, pseq.cap, r.error.c_str());
-        return r;
-      }
-      drain();
-      const double dt = std::max(1e-4, os::now_ms() - t0);
-      pseq.pos += rows;
-      min_ms = std::min(min_ms, dt);
-      max_ms = std::max(max_ms, dt);
-      ++r.sample_count;
-    }
-    r.ok = (r.sample_count >= n);
-    r.min_ms = min_ms;
-    r.max_ms = max_ms;
-    return r;
-  };
-
-  ops.measure_graph_capture = [&](int repeats) -> exec::ProbePointResult {
-    exec::ProbePointResult r;
-    const int n = std::max(3, repeats);
-    if (!api->launch || !api->ready || minfo.embed_block < 0) {
-      r.error = "graph capture probe missing";
-      return r;
-    }
-    if (!pseq.seq) {
-      if (api->seq_new(bm, 1024, &pseq.seq) != 0 || !pseq.seq) {
-        r.error = "graph capture probe seq_new failed";
-        return r;
-      }
-      pseq.cap = 1024;
-    }
-    std::vector<flyx_node> nodes;
-    if (minfo.max_bank > 0) nodes.push_back({FLYX_NODE_RES_RESET, -1, minfo.max_bank, 0});
-    nodes.push_back({FLYX_NODE_RUN, minfo.embed_block, 0, 0});
-    if (!minfo.layers.empty()) {
-      nodes.push_back({FLYX_NODE_RUN, minfo.layers[0].mixer_block, 0, 0});
-      nodes.push_back({FLYX_NODE_RUN, minfo.layers[0].ffn_block, 0, 0});
-    }
-    nodes.push_back({FLYX_NODE_ACCEPT, -1, 0, 0});
-    flyx_program prog{};
-    prog.phase = FLYX_PHASE_ROUND;
-    prog.width = 0;
-    prog.max_rows = 1;
-    prog.n_nodes = static_cast<int32_t>(nodes.size());
-    prog.nodes = nodes.data();
-    flyx_plan* plan = nullptr;
-    if (api->lower(bm, &prog, &plan) != 0 || !plan) {
-      r.error = api->last_error ? api->last_error() : "graph capture lower failed";
-      return r;
-    }
-    struct Guard {
-      const flyx_backend_api* api;
-      flyx_plan* plan;
-      ~Guard() {
-        if (plan && api && api->plan_free) api->plan_free(plan);
-      }
-    } pg{api, plan};
-
-    double min_ms = 1e9, max_ms = 0.0;
-    flyx_gen_params gp{};
-    gp.temperature = 0.0f;
-    for (int i = 0; i < n; ++i) {
-      if (api->rewind) {
-        api->rewind(pseq.seq, 0, 0);
-        while (api->ready(pseq.seq) == 0) {}
-      }
-      uint64_t cap_before = 0;
-      if (api->graph_stats) {
-        flyx_graph_stats gs{};
-        if (api->graph_stats(pseq.seq, &gs) == 0) cap_before = gs.captured;
-      }
-      const double t0 = os::now_ms();
-      if (api->launch(plan, pseq.seq, &gp) != 0) break;
-      if (api->ready) {
-        while (api->ready(pseq.seq) == 0) {}
-      }
-      const double cap_dt = std::max(1e-4, os::now_ms() - t0);
-      (void)cap_before;
-      min_ms = std::min(min_ms, cap_dt);
-      max_ms = std::max(max_ms, cap_dt);
-      ++r.sample_count;
-    }
-    if (api->rewind) {
-      api->rewind(pseq.seq, 0, 0);
-      while (api->ready(pseq.seq) == 0) {}
-    }
-    pseq.pos = 0;
-    pseq.checkpoint_pos = -1;
-    if (r.sample_count >= n) {
-      r.ok = true;
-      r.min_ms = min_ms;
-      r.max_ms = max_ms;
-    }
-    return r;
+    return sample;
   };
 
   exec::StartupMeasurementOptions opts;
   opts.repeats = 3;
-  opts.budget_ms = 9000.0;
+  opts.budget_ms = 60000.0;
   opts.cache_dir = cache_dir;
   opts.persist_on_success = true;
   opts.cache_id.gpu_name = dev_info.name;
@@ -775,10 +465,7 @@ int main(int argc, char** argv) {
   opts.cache_id.model_id = std::filesystem::path(model_path).filename().string();
 
   // Pre-warm GPU P0 clock once before cold timing starts.
-  if (!scopes.kernels.empty() && ops.measure_kernel) {
-    const uint64_t fv = ops.query_free_vram ? ops.query_free_vram() : 0;
-    (void)ops.measure_kernel(scopes.kernels.front().scope, std::min(32, w_max), 0, 3, fv);
-  }
+  if (ops.measure_event_overhead) (void)ops.measure_event_overhead(10);
 
   plan::SpeedTable cold_speed;
   exec::StartupMeasurementReport cold_rep;
@@ -853,7 +540,30 @@ int main(int argc, char** argv) {
     std::printf("graph_capture_ms: %.4f ms (samples=%d)\n", cold_speed.graph_capture_ms.value,
                 cold_speed.graph_capture_ms.sample_count);
   }
-  std::printf("event_overhead_ms: %.5f ms\n", cold_rep.event_overhead_ms);
+  std::printf("event_overhead_ms: %.5f ms | stage_sum_checks: %zu\n", cold_rep.event_overhead_ms,
+              cold_rep.stage_sum_checks.size());
+  if (!cold_rep.stage_sum_checks.empty()) {
+    double worst_diff = 0.0;
+    for (const auto& sc : cold_rep.stage_sum_checks) {
+      worst_diff = std::max(worst_diff, sc.max_sum_diff_ms);
+    }
+    std::printf("Block sum check: %zu blocks checked, worst |sum(stages) - block| = %.5f ms (all %s)\n",
+                cold_rep.stage_sum_checks.size(), worst_diff, cold_ok ? "PASSED" : "check log");
+  }
+
+  if (sw.moe_prefill_min_rows > 0) {
+    std::printf("\n--- MoE Decode vs Prefill Switch (expert_prefill_min=%d, Section 11b Rule 6) ---\n",
+                sw.moe_prefill_min_rows);
+    for (const auto& ms : cold_speed.measurement_series) {
+      if (ms.kernel != "cuda_moe_gpu_decode" && ms.kernel != "cuda_moe_gpu_prefill") continue;
+      std::printf("  %s (exp=%d):", ms.kernel.c_str(), ms.dims.n_experts);
+      for (const auto& p : ms.points) {
+        const double per_row = p.rows > 0 ? (p.max_ms / double(p.rows)) : 0.0;
+        std::printf(" [r=%d: %.4f..%.4f ms (%.4f ms/tok)]", p.rows, p.min_ms, p.max_ms, per_row);
+      }
+      std::printf("\n");
+    }
+  }
 
   std::printf("\n--- Physics Rule Violations (%zu contradictions, %zu diffs) ---\n",
               cold_rep.contradictions.size(), cold_rep.measured_time_diffs.size());

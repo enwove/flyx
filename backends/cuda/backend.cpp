@@ -1887,6 +1887,8 @@ const flyx_backend_api kApi = {
     expert_cold_routes, host_copy_rate, estimate_cold_routes, measure_attention, qsa_fetch_rate, seq_limits,
     keep_lent_pages, vision_room, host_pinned, warm_prefill_rows,
     free_pinned_ram_bytes,
+    startup_query_switches, startup_measure_event_overhead, startup_measure_pcie,
+    startup_measure_stages, startup_measure_cpu_moe, startup_measure_graph_capture,
 };
 
 }  // namespace flyx::cuda

@@ -1089,6 +1089,11 @@ if(TARGET flyx-cuda)
   # exits 1 when a timing's first round starts elsewhere (every one after the first did, each where the last ended).
   add_test(NAME tree_bench_context COMMAND tree_bench ${ASSETS}/tiny_llama.flyx --ctx-at 40 --widths 1,3,7 --rounds 4)
   set_tests_properties(tree_bench_context PROPERTIES FIXTURES_REQUIRED assets)
+  add_executable(step4_startup_cuda_test e2e/step4_startup_cuda_test.cpp)
+  target_link_libraries(step4_startup_cuda_test PRIVATE flyx_core)
+  add_test(NAME step4_startup_cuda
+           COMMAND step4_startup_cuda_test ${ASSETS}/tiny_qwen3_gguf.gguf ${qwen4exp_assets}/qwen4exp_official_moe.gguf)
+  set_tests_properties(step4_startup_cuda PROPERTIES FIXTURES_REQUIRED "gguf_assets;qwen4exp_models")
   get_property(flyx_gpu_tests DIRECTORY PROPERTY TESTS)
   list(REMOVE_ITEM flyx_gpu_tests ${flyx_cpu_tests})
   set_property(TEST ${flyx_gpu_tests} residual_decision vision APPEND PROPERTY LABELS gpu)

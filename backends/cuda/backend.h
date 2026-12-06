@@ -2086,6 +2086,11 @@ struct ResState {
   const AttnBlock* normed = nullptr;  // the attention whose norm's 8-bit rows the node before it wrote (moe_layer)
 };
 
+struct StageProbeHook {
+  void (*enter)(void* ctx, const char* stage_id, cudaStream_t st) = nullptr;
+  void* ctx = nullptr;
+};
+
 struct Pass {
   flyx_plan* p;
   flyx_seq* s;
@@ -2129,6 +2134,8 @@ struct Pass {
   // each one's rows to host memory itself (flush_page_prefill): the caller's flush of the pass is done.
   bool* pages_flushed = nullptr;
   const AttnBlock* next_fused_attn = nullptr;  // the attention right after this node, on its fused producers
+  StageProbeHook stage_probe{};                // optional per-stage device-event probe (null in normal serving)
+  bool bypass_cold_cpu = false;                // startup probe: measure GPU expert kernels without CPU handoff
   int width() const { return accept_width >= 0 ? accept_width : p->width; }
   bool reads_copy(const KvBuf& kb) const { return round && kb.kq && strata != kStrataNone; }
   bool reads_cache(const KvBuf& kb) const { return !reads_copy(kb) || strata == kStrataBoth; }
@@ -2202,6 +2209,7 @@ int max_drafts(const Block& drafter);  // most drafts a round of this drafter ca
 // beyond what a session's strata pool still maps of the old slab).  Lowering and freeing happen at quiescence: no pass
 // runs on the buffers then.
 int ensure_prefill_rows(flyx_bmodel* m, int rows);
+flyx::cuda::RowBufs alloc_probe_round_rows(flyx_bmodel* m, int rows, flyx_seq* owner);
 // Whether the model's prefill passes may run layer-major (option prefill_layer_major, LayerMajor): no, with why, where
 // a pass stages nothing (every weight resident), for a prefill alignment above 1 (GDN's intra-pass snapshots), a bf16
 // residual, or blocks whose row buffers carried from node to node it does not lay out (hyper-connections, PLE, MTP,
@@ -2356,5 +2364,15 @@ int replay_head(flyx_plan* p, flyx_seq* s, const flyx_gen_params* sample);
 int prepare_strata_advice(flyx_bmodel* m, const flyx_seq_layout* layout, const flyx_strata_request* req,
                           flyx_strata_report* out);
 int set_oracle(flyx_seq* s, const int32_t* tokens, int32_t n);
+
+// runtime/startup_probe.cpp (ABI 90 startup measurement probes)
+int startup_query_switches(flyx_bmodel* m, flyx_startup_switch_info* out);
+int startup_measure_event_overhead(int32_t repeats, flyx_startup_point_result* out);
+int startup_measure_pcie(int32_t direction, int32_t pinned, uint64_t bytes, int32_t repeats,
+                         flyx_startup_point_result* out);
+int startup_measure_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, flyx_startup_stages_result* out);
+int startup_measure_cpu_moe(flyx_bmodel* m, int32_t block_index, int32_t rows, int32_t cpu_threads, int32_t repeats,
+                            flyx_startup_point_result* out);
+int startup_measure_graph_capture(flyx_bmodel* m, int32_t repeats, flyx_startup_point_result* out);
 
 }  // namespace flyx::cuda

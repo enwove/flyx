@@ -66,8 +66,11 @@ extern "C" {
  *         flyx_backend_api::warm_prefill_rows.
  * ABI 89: optional flyx_backend_api::free_pinned_ram_bytes (exact remaining page-locked host bytes: 0 = finite
  *         exhausted zero, finite > 0 = remaining bytes, UINT64_MAX = uncapped; returns < 0 when unknown;
- *         NULL = backend does not report pinned room, unknown). */
-#define FLYX_BACKEND_ABI_VERSION 89u
+ *         NULL = backend does not report pinned room, unknown).
+ * ABI 90: narrow optional startup measurement entry points (offload-plan.md Section 11b):
+ *         startup_query_switches, startup_measure_event_overhead, startup_measure_pcie, startup_measure_stages,
+ *         startup_measure_cpu_moe, startup_measure_graph_capture (NULL when not implemented; off unless called). */
+#define FLYX_BACKEND_ABI_VERSION 90u
 #define FLYX_BACKEND_ABI_VERSION_MIN 88u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
@@ -1613,6 +1616,57 @@ typedef struct {
 #define FLYX_ERR_OOM (-2)
 #define FLYX_ERR_DEVICE (-3)
 #define FLYX_ERR_HOST_OOM (-4)
+
+/* ABI 90: narrow startup measurement probe structs (offload-plan.md Section 11b). */
+typedef struct {
+  int32_t ok;
+  int32_t vram_skipped;
+  double min_ms;
+  double max_ms;
+  int32_t sample_count;
+  char error[192];
+} flyx_startup_point_result;
+
+typedef struct {
+  char stage_id[32];
+  double min_ms;
+  double max_ms;
+  int32_t sample_count;
+} flyx_startup_stage_timing;
+
+typedef struct {
+  int32_t block_index;
+  int32_t rows;
+  int32_t context_pos;
+  int32_t probe_max_ctx; /* >= context_pos + rows + FLYX_MAX_ROWS; all KV held on device */
+  int32_t repeats;
+  int32_t force_round;     /* 1: decode/round kernel side (< switch), 0: prefill kernel side (>= switch) */
+  int32_t fused;           /* 1: serving fused path */
+  int32_t bypass_cold_cpu; /* 1: compute GPU experts only; 2: measure moe_merge kernel alone */
+} flyx_startup_stage_req;
+
+typedef struct {
+  int32_t ok;
+  int32_t vram_skipped;
+  int32_t crossed_kv_boundary; /* 1 if KV crossed off device (host KV or strata copy) -> refuse */
+  int32_t n_stages;
+  int32_t sample_count;
+  double block_min_ms;
+  double block_max_ms;
+  double sum_min_ms;        /* min across repeats of sum_i stage_ms[rep][i] */
+  double sum_max_ms;        /* max across repeats of sum_i stage_ms[rep][i] */
+  double max_sum_diff_ms;   /* max across repeats of |sum_i stage_ms[rep][i] - block_ms[rep]| */
+  double event_overhead_ms; /* measured empty-stream event overhead from device */
+  flyx_startup_stage_timing stages[16];
+  char error[192];
+} flyx_startup_stages_result;
+
+typedef struct {
+  int32_t gdn_round_max_rows;   /* <= uses fused gdn_round; > uses conv + recur */
+  int32_t attn_decode_max_rows; /* <= uses round/split; > uses flash/prefill */
+  int32_t moe_prefill_min_rows; /* MoE decode -> prefill switch threshold */
+} flyx_startup_switch_info;
+
 typedef struct flyx_backend_api {
   uint32_t abi_version;
   uint32_t struct_size;
@@ -1900,16 +1954,30 @@ typedef struct flyx_backend_api {
    * apart from uncapped at the source; callers carry the result explicitly as known or unknown and never guess
    * uncapped from usage == 0. */
   int (*free_pinned_ram_bytes)(uint64_t* out_room);
+
+  /* ABI 90: narrow optional startup measurement entry points (offload-plan.md Section 11b).
+   * Off unless startup measurement explicitly calls them; NULL when unimplemented; changes zero serving paths. */
+  int (*startup_query_switches)(flyx_bmodel* m, flyx_startup_switch_info* out);
+  int (*startup_measure_event_overhead)(int32_t repeats, flyx_startup_point_result* out);
+  int (*startup_measure_pcie)(int32_t direction /*0=h2d, 1=d2h*/, int32_t pinned /*1=pinned, 0=pageable*/,
+                              uint64_t bytes, int32_t repeats, flyx_startup_point_result* out);
+  int (*startup_measure_stages)(flyx_bmodel* m, const flyx_startup_stage_req* req, flyx_startup_stages_result* out);
+  int (*startup_measure_cpu_moe)(flyx_bmodel* m, int32_t block_index, int32_t rows, int32_t cpu_threads,
+                                 int32_t repeats, flyx_startup_point_result* out);
+  int (*startup_measure_graph_capture)(flyx_bmodel* m, int32_t repeats, flyx_startup_point_result* out);
 } flyx_backend_api;
 
-/* ABI compatibility: ABI 88 backends keep working cleanly when the planner
- * is off (or on) via a size-checked optional hook. An ABI 88 table ends at
- * warm_prefill_rows; an ABI 89 table ends at free_pinned_ram_bytes. */
+/* ABI compatibility: ABI 88 ends at warm_prefill_rows; ABI 89 ends at free_pinned_ram_bytes;
+ * ABI 90 ends at startup_measure_graph_capture. */
 static inline int flyx_backend_abi_compatible(const flyx_backend_api* api) {
   if (!api) return 0;
   if (api->abi_version == FLYX_BACKEND_ABI_VERSION_MIN) {
     return api->struct_size >=
            (uint32_t)(offsetof(flyx_backend_api, warm_prefill_rows) + sizeof(api->warm_prefill_rows));
+  }
+  if (api->abi_version == 89u) {
+    return api->struct_size >=
+           (uint32_t)(offsetof(flyx_backend_api, free_pinned_ram_bytes) + sizeof(api->free_pinned_ram_bytes));
   }
   if (api->abi_version == FLYX_BACKEND_ABI_VERSION) {
     return api->struct_size >= (uint32_t)sizeof(flyx_backend_api);
@@ -1917,15 +1985,27 @@ static inline int flyx_backend_abi_compatible(const flyx_backend_api* api) {
   return 0;
 }
 /* True only where the ABI 89 free pinned memory hook is present and non-NULL.
- * ABI 88 tables (or an ABI 89 table without the hook) fall back to the
+ * ABI 88 tables (or an ABI 89/90 table without the hook) fall back to the
  * legacy host_pinned pair. */
 static inline int flyx_backend_has_free_pinned_mem(const flyx_backend_api* api) {
   if (!api) return 0;
-  if (api->abi_version < FLYX_BACKEND_ABI_VERSION) return 0;
+  if (api->abi_version < 89u) return 0;
   if (api->struct_size <
       (uint32_t)(offsetof(flyx_backend_api, free_pinned_ram_bytes) + sizeof(api->free_pinned_ram_bytes)))
     return 0;
   return api->free_pinned_ram_bytes != 0;
+}
+/* True only where ABI 90 startup measurement entry points are present and non-NULL. */
+static inline int flyx_backend_has_startup_probe(const flyx_backend_api* api) {
+  if (!api) return 0;
+  if (api->abi_version < 90u) return 0;
+  if (api->struct_size <
+      (uint32_t)(offsetof(flyx_backend_api, startup_measure_graph_capture) +
+                 sizeof(api->startup_measure_graph_capture)))
+    return 0;
+  return api->startup_measure_event_overhead != 0 && api->startup_measure_pcie != 0 &&
+         api->startup_measure_stages != 0 && api->startup_measure_cpu_moe != 0 &&
+         api->startup_measure_graph_capture != 0;
 }
 
 typedef const flyx_backend_api* (*flyx_backend_entry_fn)(void);

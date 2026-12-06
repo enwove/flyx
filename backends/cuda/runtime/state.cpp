@@ -488,6 +488,13 @@ void alloc_cert_scratch(const flyx_bmodel* m, CertScratch* c, Alloc&& alloc) {
   c->count = static_cast<int*>(alloc(sizeof(int)));
 }
 
+RowBufs alloc_probe_round_rows(flyx_bmodel* m, int rows, flyx_seq* owner) {
+  RowBufs b{};
+  alloc_rows(m, rows, /*prefill=*/false, &b, [&](size_t bytes) -> void* { return owner->alloc<uint8_t>(bytes); });
+  if (b.part_floats) b.part = owner->alloc<float>(b.part_floats);
+  return b;
+}
+
 RowView rows_of(flyx_seq* s, RowBufs* bufs) {
   RowBufs& b = bufs ? *bufs : s->own;
   RowView v;

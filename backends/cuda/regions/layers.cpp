@@ -839,6 +839,7 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
   // convolution, the gates and the gated norm; the proj buffer holds them (half its bytes).
   const bool x16 = residual16(ps);
   if (x16 && !fused) throw std::logic_error("cuda: a bf16 residual's pass runs the fused producers");
+  probe_stage(ps, "gdn_qkv", st);
   if (g.body_only) {
     const bool staged = fused && ps.res && ps.res->x_staged && ps.res->x_staged_q8 == g.w_in.q8_inputs() &&
                         can_stage_lin(g.w_in, H, R, L);
@@ -856,11 +857,14 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
       const GdnBufs bf{rv.b.pre.base, 0, rv.b.pre.rows_cap, gd, nullptr};
       const int snap_row = s->pass_snap >= 0 ? s->pass_snap - s->position : -1;
       const int snap_sel = snap_row >= 0 ? kSlotExplicit + s->snap_slot : -1;
+      probe_stage(ps, "gdn_conv", st);
       gdn_conv(p16, rv.ld_proj, g.conv_w, sb.win, sb.w_stride, kSlotCur, kSlotCur, bf, kSlotCur, s->P, R, st, snap_sel,
                snap_row);
       gdn_prep(bf, kSlotCur, p16 + C + vd, p16 + C + vd + gd.nv, rv.ld_proj, g.A_log, g.dt_bias, s->P, R, st);
+      probe_stage(ps, "gdn_recur", st);
       if (!gdn_chunk(sb.S, sb.s_stride, kSlotCur, bf, s->P, s->position, rv.b.gdn_o, R, st, snap_sel, snap_row))
         gdn_recur(sb.S, sb.s_stride, kSlotCur, kSlotCur, bf, kSlotCur, s->P, rv.b.gdn_o, R, nullptr, false, st);
+      probe_stage(ps, "gdn_o", st);
       gdn_gated_norm_split(rv.b.gdn_o, p16 + C, rv.ld_proj, g.gated.w, g.gated.eps, R, gd, L, g.w_out.q8_inputs());
       if (!x16) gemm_presplit(g.w_out, H, vd, rv.b.x, H, R, true, L);
       else if (!gemm_staged_bf16(g.w_out.q, g.w_out.s, g.w_out.rs, H, vd, x16_of(rv), H, R, L, true))
@@ -889,20 +893,26 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
   if (fused_mixer && ps.round && !tree) {
     GdnBufs replay = sb.replay;
     replay.d.sigmoid_output = g.gd.sigmoid_output;
-    if (gdn_round(rv.b.proj, rv.ld_proj, g.conv_w, sb.win, sb.w_stride, sb.S, sb.s_stride, next, g.A_log, g.dt_bias,
-                  g.gated.w, g.gated.eps, replay, s->P, R, nullptr, L, g.w_out.q8_inputs(), 0, 0,
-                  g.lora ? rv.b.act : nullptr)) {
-      if (g.lora) lora_begin(rv, g.lora.a_out, g.lora.rank, rv.b.act, vd, vd, R, s->m->need.lora, L);
-      gemm_presplit(g.w_out, H, vd, rv.b.x, H, R, !g.body_only, L);
-      if (g.lora) lora_out_end(rv, g.lora, 4, rv.b.act, vd, vd, H, R, s->m->need.lora, L);  // the gated norm's rows
-      return;
+    if (gdn_round_fits(replay.d, R, sb.S, sb.s_stride, L, g.w_out.q8_inputs())) {
+      probe_stage(ps, "gdn_round", st);
+      if (gdn_round(rv.b.proj, rv.ld_proj, g.conv_w, sb.win, sb.w_stride, sb.S, sb.s_stride, next, g.A_log, g.dt_bias,
+                    g.gated.w, g.gated.eps, replay, s->P, R, nullptr, L, g.w_out.q8_inputs(), 0, 0,
+                    g.lora ? rv.b.act : nullptr)) {
+        probe_stage(ps, "gdn_o", st);
+        if (g.lora) lora_begin(rv, g.lora.a_out, g.lora.rank, rv.b.act, vd, vd, R, s->m->need.lora, L);
+        gemm_presplit(g.w_out, H, vd, rv.b.x, H, R, !g.body_only, L);
+        if (g.lora) lora_out_end(rv, g.lora, 4, rv.b.act, vd, vd, H, R, s->m->need.lora, L);  // the gated norm's rows
+        return;
+      }
     }
   }
   if (ps.round) {
     const GdnBufs& bf = sb.replay;
+    probe_stage(ps, "gdn_conv", st);
     gdn_conv(rv.b.proj, rv.ld_proj, g.conv_w, sb.win, sb.w_stride, kSlotCur, next, kSkipIfStopped, bf, kSlotCur, s->P,
              R, st, -1, -1, tree);
     gdn_prep(bf, kSlotCur, b, a, rv.ld_proj, g.A_log, g.dt_bias, s->P, R, st);
+    probe_stage(ps, "gdn_recur", st);
     if (!tree) {
       gdn_recur(sb.S, sb.s_stride, kSlotCur, next, bf, kSlotCur, s->P, rv.b.gdn_o, R, nullptr,
                 direct ? kSkipIfStopped : kSkipNever, st);
@@ -915,13 +925,16 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
     // The pass's chunk boundary for checkpoint() (runner.cpp): window and state there to the snapshot slot.
     const int snap_row = s->pass_snap >= 0 ? s->pass_snap - s->position : -1;
     const int snap_sel = snap_row >= 0 ? kSlotExplicit + s->snap_slot : -1;
+    probe_stage(ps, "gdn_conv", st);
     gdn_conv(rv.b.proj, rv.ld_proj, g.conv_w, sb.win, sb.w_stride, kSlotCur, kSlotCur, kSkipNever, bf, kSlotCur, s->P,
              R, st, snap_sel, snap_row);
     gdn_prep(bf, kSlotCur, b, a, rv.ld_proj, g.A_log, g.dt_bias, s->P, R, st);
+    probe_stage(ps, "gdn_recur", st);
     // Chunks on tensor cores where the shapes allow (numerics.md: P, K); s->position is the pass's first row.
     if (!gdn_chunk(sb.S, sb.s_stride, kSlotCur, bf, s->P, s->position, rv.b.gdn_o, R, st, snap_sel, snap_row))
       gdn_recur(sb.S, sb.s_stride, kSlotCur, kSlotCur, bf, kSlotCur, s->P, rv.b.gdn_o, R, nullptr, false, st);
   }
+  probe_stage(ps, "gdn_o", st);
   gdn_out_project(rv, g, R, fused, residual16_pass(ps));
   if (g.lora) lora_out(rv, g.lora, 4, rv.b.act, vd, vd, H, R, s->m->need.lora, L);  // the gated norm's rows
 }
@@ -1103,6 +1116,7 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
   // its output in float32 (rv.b.act), which the out projection's GEMM stages.
   const int ldu = s->m->need.lora;
   bool index_proj_done = false;
+  probe_stage(ps, "attn_qkv", st);
   if (a.body_only) {
     const bool staged = fused && ps.res && ps.res->x_staged && ps.res->x_staged_q8 == a.w_in.q8_inputs() &&
                         can_stage_lin(a.w_in, H, R, L);
@@ -1251,10 +1265,12 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
     const bool wide = !ps.round && !tree && R > FLYX_MAX_ROWS;
     const int dense = wide && causal ? std::clamp((keep + 1) * a.group - 1 - s->position, 0, R) : 0;
     if (dense > 0) {
+      probe_stage(ps, "qsa_index", st);
       index_keys(ix, rv.b.index_proj, cache, dense, s->P, st);
       const float scale = 1.f / std::sqrt(float(hd));
       const float* gate = a.gate ? rv.b.proj + nh * hd : nullptr;
       const bool tensor_cores = !L.round_rows && opts(L).attention != kAttnSplit;
+      probe_stage(ps, "attn_gpu", st);
       if (!tensor_cores || !attention_flash(rv.b.qbuf, kb.ref(), nh, nkv, hd, dense, scale, s->P, gate, rv.ld_proj,
                                             rv.b.act, nh * hd, L))
         attention_split(rv.b.qbuf, kb.ref(), nh, nkv, hd, dense, true, 0, scale, s->P, gate, rv.ld_proj, rv.b.act,
@@ -1286,6 +1302,7 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
         qsa_stage_map(s->m->qsa_stage_map, qsa->sink, stage_hi, a.group, st);
         for (int first = 0; first < R; first += step) {
           const int n = std::min(step, R - first);
+          probe_stage(ps, "qsa_index", st);
           qsa_score_and_select(ix, rv.b.index_proj, cache, first, n, s->index_scores, score_stride, s->index_selected,
                                P, nullptr, st, prefill_tc, s->index_select_scratch);
           if (first == 0) {
@@ -1293,6 +1310,7 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
             if (stage_hi > s->position)
               qsa_stage_round(*qsa, s->m->qsa_stage_kv[slot], kv, s->position, stage_hi, true, st);
           }
+          probe_stage(ps, "attn_gpu", st);
           qsa_selected_attention(ix, s->index_selected, rv.b.qbuf, kv, nh, nkv, hd,
                                  a.gate ? rv.b.proj + nh * hd : nullptr, rv.ld_proj, rv.b.act, first, n, P, nullptr,
                                  st, rv.b.part, max_splits, prefill_tc, s->m->qsa_stage_map,
@@ -1304,9 +1322,10 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
                           s->cap / s->m->need.index_group + 1, s->index_selected, rv.b.qbuf + dense * q_row, kv, nh,
                           nkv, hd, a.gate ? rv.b.proj + size_t(dense) * rv.ld_proj + nh * hd : nullptr, rv.ld_proj,
                           rv.b.act + dense * q_row, R - dense, P, tree, st, s->index_tile, rv.b.part, max_splits,
-                          prefill_tc, s->index_select_scratch, qsa);
+                          prefill_tc, s->index_select_scratch, qsa, ps.stage_probe.enter, ps.stage_probe.ctx);
       }
     }
+    probe_stage(ps, "attn_o", st);
     gemm(rv.b.act, nh * hd, a.w_out, H, nh * hd, rv.b.x, H, R, !a.body_only, L);
     return;
   }
@@ -1316,6 +1335,7 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
   // stages.
   forms.q8 = forms_take && !a.lora && a.w_out.q8_inputs();
   const bool split = (fused && !a.w_out.q8_inputs() && !a.lora) || forms.q8;
+  probe_stage(ps, "attn_gpu", st);
   if (ps.reads_cache(kb)) {
     if (const int windows = ps.round ? 0 : s->windows(kb, R)) {
       attn_windows(ps, a, kb, windows, q_rows, split ? nullptr : rv.b.act, nh * hd, forms);
@@ -1365,6 +1385,7 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
     }
   }
   if (a.lora) lora_begin(rv, a.lora.a_out, a.lora.rank, rv.b.act, nh * hd, nh * hd, R, ldu, L);
+  probe_stage(ps, "attn_o", st);
   if (x16) {
     if (a.o_b) throw std::logic_error("cuda: a bf16 residual's out projection with a bias");
     if (!split || !gemm_staged_bf16(a.w_out.q, a.w_out.s, a.w_out.rs, H, nh * hd, x16_of(rv), H, R, L, true))
@@ -1383,6 +1404,7 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
 
 void mlp_layer(const Pass& ps, const MlpBlock& f, bool fused) {
   const RowView& rv = ps.v;
+  probe_stage(ps, "ffn", rv.L.st);
   if (residual16(ps)) {  // norm from the bf16 rows, SwiGLU in the gate|up GEMM, the down GEMM added to them
     const int H = f.hidden, I = f.inter, R = ps.rows;
     if (!fused) throw std::logic_error("cuda: a bf16 residual's pass runs the fused producers");
@@ -1652,6 +1674,7 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
   const bool is_swa = a.window > 0;
   cudaStream_t st = rv.L.st;
   const Launch& L = rv.L;
+  probe_stage(ps, "attn_qkv", st);
   const KernelOptions& ko = opts(L);
   ShortConvBuf& sc = s->sconv[size_t(a.sconv)];
   const bool direct = ps.round && ps.p->width == 0;
@@ -1998,12 +2021,14 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
           R - (r0 + cnt) <= FLYX_MAX_ROWS) {
         cnt = R - r0 - (FLYX_MAX_ROWS + 1);
       }
+      probe_stage(ps, "attn_qkv", st);
       rel_attn_prep(rv.b.proj + size_t(r0) * rv.ld_proj, rv.ld_proj, rv.b.kv_conv + size_t(r0) * kv_dim, kv_dim,
                     rv.b.kv_conv + size_t(R + r0) * kv_dim, kv_dim, rv.b.proj + size_t(r0) * rv.ld_proj + 2 * q_dim,
                     rv.ld_proj, a.q_clip_w, a.rel_clip_w, a.qk_clip, a.rel_clip, a.eps, a.log_scale_floor,
                     a.log_scale_alpha, nh, nkv, hd, dr, cnt, s->P, kPosPosition, is_swa,
                     rv.b.qbuf + size_t(r0) * q_dim, rv.b.rel_q + size_t(r0) * nh * dr, kv, st, r0, 0, nullptr,
                     ko.attn_prep_warp);
+      probe_stage(ps, "attn_gpu", st);
       rel_attention(rv.b.qbuf + size_t(r0) * q_dim, rv.b.rel_q + size_t(r0) * nh * dr, kv, a.rel_bias,
                     rv.b.sink + size_t(r0) * nh, nh, rv.b.proj + size_t(r0) * rv.ld_proj + q_dim, rv.ld_proj, nh, nkv,
                     hd, dr, a.rel_extent, a.window, cnt, s->P, rv.b.act + size_t(r0) * q_dim, q_dim, rv.b.part,
@@ -2027,6 +2052,7 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
     }
 
     if (ps.reads_cache(kb)) {
+      probe_stage(ps, "attn_gpu", st);
       if (const int windows = ps.round ? 0 : s->windows(kb, R)) {
         rel_attn_windows(ps, a, kb, windows, split ? nullptr : rv.b.act, q_dim);
       } else {
@@ -2044,6 +2070,7 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
     }
   }
   if (ps.reads_copy(kb)) {
+    probe_stage(ps, "attn_gpu", st);
     s->check_strata_rows(R);
     // A copy in host memory, in a round that reads only the copy: its chunks through the copy ring.
     const bool chunked = ps.reads_copy_only(kb) && kb.copy_hosted;
@@ -2076,6 +2103,7 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
     }
   }
 
+  probe_stage(ps, "attn_o", st);
   if (split || q8_out || q8_flash) gemm_presplit(a.w_o, H, q_dim, rv.b.post_raw, H, R, false, L);
   else gemm(rv.b.act, q_dim, a.w_o, H, q_dim, rv.b.post_raw, H, R, false, L);
 
@@ -2189,6 +2217,7 @@ void ple_layer(const Pass& ps, const PleBlock& b) {
             Z = heads * D;
   const auto* tree = tree_of(ps);
   cudaStream_t st = rv.L.st;
+  probe_stage(ps, "ple", st);
   if (b.table) {
     ple_hash(b.dims, window, buf.tokens, buf.ple_ids, R, s->P, tree, st);
     ple_decode(b.table, b.stride, b.dtype, D, buf.ple_ids, R * heads, buf.ple_embed, st, b.scale);
@@ -2273,6 +2302,7 @@ void hc_layer(const Pass& ps, const HcBlock& hc, bool fused) {
   const Launch& L = v.L;
   cudaStream_t st = L.st;
   const int R = ps.rows, H = hc.hidden, C = hc.streams, W = C * H;
+  probe_stage(ps, (hc.phase == FLYX_HC_EXPAND || hc.phase == FLYX_HC_SCATTER) ? "hc_scatter" : "hc_mix", st);
   if (hc.phase == FLYX_HC_EXPAND) {
     if (ps.res && ps.res->pending_hc_scatter) flush_pending_hc_scatter(ps);
     hc_rows(hc.phase, b.x, b.hc_wide, nullptr, b.hc_inject, nullptr, R, C, H, st);
@@ -2769,6 +2799,7 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
   const int H = f.hidden, I = f.inter, E = f.n_experts, K = f.top_k, R = ps.rows;
   cudaStream_t st = rv.L.st;
   const Launch& L = rv.L;
+  probe_stage(ps, "moe_router", st);
 
   // A fused round's kernels write what the next one reads, where the generic layer stages it from float32 rows in
   // a launch between them: the norm the gate|up GEMM's 8-bit rows beside the router's float32 ones, and that GEMM
@@ -2926,8 +2957,15 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
   // The unified cold-path entry point (cold_work_executor.h): planned once per layer visit.
   const auto* moe_offload = ps.s->m->offload.get();
   const ColdWorkPlan cold_plan =
-      moe_offload ? moe_offload->cold_executor().plan_work(ColdWorkItem{CpuWorkKind::cold_expert, &f, R})
-                  : ColdWorkPlan{true, true, true, 255};
+      ps.bypass_cold_cpu
+          ? ColdWorkPlan{true, false, false, 0}
+          : (moe_offload ? moe_offload->cold_executor().plan_work(ColdWorkItem{CpuWorkKind::cold_expert, &f, R})
+                         : ColdWorkPlan{true, true, true, 255});
+  if (ps.bypass_cold_cpu && f.cold_gu && !f.mapped) {
+    if (f.gate_up.n_experts <= 0) return;
+    if (f.gate_up.n_experts < E) CK(cudaMemsetAsync(rv.b.moe_idx, 0, size_t(R) * K * sizeof(int), st));
+  }
+  probe_stage(ps, "moe_gpu", st);
   if (mapped_prefill) {
     f.mapped->owner->prefill(ps, f, msc, down_out, !f.post_conv && !f.body_only, fused);
   } else if (f.cold_gu && cold_plan.run_cpu_path) {
@@ -3090,6 +3128,7 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
                    nullptr, fast_sc);
   }
   if (f.shared_inter) {
+    probe_stage(ps, "moe_shared", st);
     const int I_shared = f.shared_inter;
     if (fused) {
       const bool sh_staged = staged_ok && x_staged_lin && router_kept_scratch &&

@@ -50,17 +50,19 @@ struct ScopesToMeasure {
       bool operator==(const Alias&) const = default;
     };
     plan::KernelScope scope;
+    std::string stage_id;
     bool depends_on_context = false;
+    std::vector<int> rows;               // subset of outer rows where this KernelScope runs (Rule 6; empty => outer rows)
     std::vector<PointWork> point_works;  // exact stage_work(r, ctx) captured during collection
     std::vector<Alias> aliases;          // distinct LayerDims byte variants sharing this structural probe scope
-    double work_for(int rows, int context_pos) const {
+    double work_for(int rows_val, int context_pos) const {
       for (const auto& pw : point_works) {
-        if (pw.rows == rows && pw.context_pos == context_pos && pw.work > 0) return pw.work;
+        if (pw.rows == rows_val && pw.context_pos == context_pos && pw.work > 0) return pw.work;
       }
       return 0.0;
     }
     bool operator==(const KernelEntry& o) const {
-      return scope == o.scope && depends_on_context == o.depends_on_context;
+      return scope == o.scope && depends_on_context == o.depends_on_context && rows == o.rows;
     }
   };
   std::vector<KernelEntry> kernels;     // deduplicated by structural KernelScope (aliases keep exact LayerDims)
@@ -96,7 +98,8 @@ ScopesToMeasure collect_scopes_to_measure(const plan::BakedState& baked,
                                           const plan::LayerWorkFn& layer_work, int w_max, int ctx_max,
                                           plan::PassDtypes dtypes, const TransferProbeSizes& transfer_sizes,
                                           const ResidencyProbeSizes& residency_sizes,
-                                          bool measure_graph_capture = true);
+                                          bool measure_graph_capture = true, int moe_prefill_min_rows = 0,
+                                          int gdn_round_max_rows = 0);
 
 // Result of probing a single hardware measurement point (over >= 3 repeats).
 struct ProbePointResult {
@@ -104,15 +107,47 @@ struct ProbePointResult {
   bool vram_skipped = false;
   double min_ms = 0;
   double max_ms = 0;
+  double measured_bytes = 0;  // actual hardware bytes moved (e.g. from flyx_residency_cost)
   int sample_count = 0;
   std::string error;
 };
+
+// Result of probing all stages of one representative block execution via device events (Rules 1 & 5).
+struct BlockStageSample {
+  struct Stage {
+    std::string stage_id;
+    double min_ms = 0;
+    double max_ms = 0;
+    int sample_count = 0;
+  };
+  bool ok = false;
+  bool vram_skipped = false;
+  bool crossed_kv_boundary = false;
+  double block_min_ms = 0;
+  double block_max_ms = 0;
+  double sum_min_ms = 0;
+  double sum_max_ms = 0;
+  double max_sum_diff_ms = 0;
+  double event_overhead_ms = 0;
+  int sample_count = 0;
+  std::vector<Stage> stages;
+  std::string error;
+};
+
+// Validates Rule 1 (no duplicate stage_id; stage times add up to block event time within event overhead)
+// and Rule 5 (attention KV series never crosses device/host KV boundary).
+bool validate_block_stage_sample(const BlockStageSample& sample, int min_repeats, double measured_event_overhead_ms,
+                                 std::string* refusal_reason);
 
 // Plain-data probe callbacks supplied by core/exec (never inside core/plan).
 struct StartupProbeOps {
   std::function<ProbePointResult(const plan::KernelScope& scope, int rows, int context_pos, int repeats,
                                    uint64_t free_vram_bytes)>
       measure_kernel;
+  // Optional batch per-block GPU stage probe (returns all stage_id timings + block total for Rule 1 sum check).
+  std::function<BlockStageSample(const plan::KernelScope& lead_scope, const std::vector<std::string>& stage_ids,
+                                   int rows, int context_pos, int repeats, uint64_t free_vram_bytes)>
+      measure_block_stages;
   std::function<ProbePointResult(interfaces::WorkStage::Device direction, plan::HostMemoryClass memory_class,
                                    double bytes, int repeats)>
       measure_pcie;
@@ -125,9 +160,9 @@ struct StartupProbeOps {
   std::function<double()> now_ms;
 };
 
-// Builds StartupProbeOps wired to flyx_backend_api (uses link_rate,
-// host_copy_rate, set_expert_residency via flyx_residency_cost, and small RAII
-// probe sequences/models without loading full model weights).
+// Builds StartupProbeOps wired directly to ABI >= 90 flyx_backend_api entry points
+// (startup_measure_pcie, startup_measure_event_overhead, startup_measure_graph_capture,
+// startup_measure_cpu_moe, set_expert_residency). Refuses explicitly if unavailable (never fabricates).
 StartupProbeOps make_backend_startup_probe_ops(const flyx_backend_api* api, flyx_bmodel* bm_for_residency = nullptr,
                                                int experts_home = -1,
                                                const flyx_model_desc* probe_model_desc = nullptr,
@@ -189,10 +224,23 @@ bool load_round_distribution(const std::string& cache_dir, const std::string& ke
 
 struct StartupMeasurementOptions {
   int repeats = 3;                 // >= 3 repeats per point (clamped to >= 3)
-  double budget_ms = 5000.0;       // single-digit-second startup probe budget (clamped <= 9000 ms)
+  double budget_ms = 5000.0;       // startup probe budget (clamped <= 60000 ms)
   std::string cache_dir;           // empty = persistence disabled
   StartupCacheIdentity cache_id;
   bool persist_on_success = true;
+};
+
+struct StageSumCheckRecord {
+  std::string scope_summary;
+  int rows = 0;
+  int context_pos = 0;
+  int n_stages = 0;
+  double block_min_ms = 0.0;
+  double block_max_ms = 0.0;
+  double sum_min_ms = 0.0;
+  double sum_max_ms = 0.0;
+  double max_sum_diff_ms = 0.0;
+  double allowed_tol_ms = 0.0;
 };
 
 struct StartupMeasurementReport {
@@ -202,6 +250,7 @@ struct StartupMeasurementReport {
   std::vector<std::string> scopes_skipped_for_vram;
   std::vector<plan::SeriesContradiction> contradictions;
   std::vector<plan::MeasuredTimeDiff> measured_time_diffs;
+  std::vector<StageSumCheckRecord> stage_sum_checks;
   double startup_measurement_ms = 0.0;
   double event_overhead_ms = 0.0;
   int scopes_measured = 0;
