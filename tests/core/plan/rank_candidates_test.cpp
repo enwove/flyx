@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "core/plan/rank_candidates.h"
+#include "core/plan/best_candidate_table.h"
 #include "core/plan/speed_table.h"
 #include "models/layer_work.h"
 #include "models/llama/llama.h"
