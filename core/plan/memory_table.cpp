@@ -925,7 +925,15 @@ std::optional<MemoryNeeded::CandidateQuote> MemoryTable::validated_plan_for_appl
       const uint64_t inc_peak =
           sat_add_u64(sat_add_u64(*resolved->upload_bytes, need->new_workspace_bytes),
                       sat_add_u64(need->session_growth_bytes, fence));
-      if (inc_peak > vram_free) {
+      // A borrow shrinks first (freeing download_bytes) before allocating its
+      // temporary workspace while keeping the return fence unspent. Pre-shrink
+      // upload/growth still must fit live free VRAM; post-shrink workspace +
+      // return fence must fit live free + download_bytes.
+      const uint64_t pre_shrink_peak = sat_add_u64(*resolved->upload_bytes, need->session_growth_bytes);
+      const uint64_t borrow_avail = resolved->borrow_target.has_value()
+                                        ? sat_add_u64(vram_free, resolved->download_bytes.value_or(0))
+                                        : vram_free;
+      if (pre_shrink_peak > vram_free || inc_peak > borrow_avail) {
         return refuse_quote("device headroom short: upload, workspace, session growth, and return exceed backend");
       }
     }

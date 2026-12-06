@@ -1441,6 +1441,7 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
   };
   std::string residency_note;
   bool residency_ok = true;
+  int forward_rc = 0;  // the change towards the target: one stopped part way leaves the pages at no split
   // The prefill passes' width (set_pass_rows): narrower before the residency (their room for the experts coming back),
   // wider after it (in the room the experts leaving gave).
   double width_spent = 0;  // the move's time changing the passes' width
@@ -1457,7 +1458,7 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
   const bool narrower = target.rows > 0 && target.rows < prefill_chunk_;
   bool rows_ok = !narrower || set_rows(target.rows);
   if (rows_ok && target.experts != before_experts) {
-    const int rc = set_residency(target.experts, &cost);
+    const int rc = forward_rc = set_residency(target.experts, &cost);
     residency_ok = rc == 0 && !lease_short;
     short_of_room = rc == FLYX_ERR_OOM || lease_short;
     if (rc == 0 && lease_short) {
@@ -1584,6 +1585,7 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
         // Track D: a stopped or refused backend is a per-decision outcome
         // here (the way back below verifies what landed); never a global
         // kill. dyn_ stays on.
+        if (rc < 0 && step.pages) forward_rc = rc;  // stopped part way: the way back finds the split
         short_of_room = short_of_room || rc == FLYX_ERR_OOM;
         residency_note += std::string("; fewer experts for the placement: ") +
                           (api_->last_error() ? api_->last_error() : "refused");
@@ -1664,7 +1666,7 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
       // The split recorded is the last one that landed; none known, the request fails cleanly below.
       constexpr int kSameCountTries = 3;
       int landed = moved_to;
-      bool known = true;
+      bool known = !(forward_rc < 0 && cost.pages > 0);  // a change stopped part way: at no split a count names
       for (int e = before_experts, tries = 0; e >= 0;) {
         flyx_residency_cost back{};
         const int rc = set_residency(e, &back);
@@ -2145,6 +2147,11 @@ std::optional<plan::MemoryTable::AvailableMemory> Engine::loan_live_room() const
       plan::ResidencyFitter::host_rooms(hm, opt_.host_reserved, opt_.ram_reserve, host_keep_profile());
   // Producer-level pinned room (ABI 89) where the backend reports it, else
   // the legacy host_pinned usage/cap; unknown stays unknown, never zero.
+  // Where the backend reports nothing, the OS room is the ceiling (never
+  // ledger-derived: a staged lease would perturb it between quote, check,
+  // and apply and every move would stale-refuse). Pricing already gates on
+  // ledger + OS room, and a backend shortfall still refuses cleanly at the
+  // move, so the fallback only ever over-permits into a clean refusal.
   std::optional<uint64_t> pinned_room;
   if (flyx_backend_has_free_pinned_mem(api_)) {
     uint64_t room = 0;
@@ -2157,6 +2164,14 @@ std::optional<plan::MemoryTable::AvailableMemory> Engine::loan_live_room() const
   }
   const std::optional<uint64_t> os_room =
       rooms.pinned == UINT64_MAX ? std::nullopt : std::optional<uint64_t>(rooms.pinned);
+  if (!pinned_room.has_value()) {
+    pinned_room = os_room;
+  } else if (*pinned_room == UINT64_MAX) {
+    pinned_room = os_room.has_value() ? *os_room : uint64_t{UINT64_MAX};
+  } else {
+    pinned_room =
+        os_room.has_value() ? std::min(*pinned_room, *os_room) : *pinned_room;
+  }
   if (!pinned_room.has_value()) {
     s.pinned_host_budget = std::nullopt;
   } else if (*pinned_room == UINT64_MAX) {
@@ -2229,16 +2244,67 @@ std::optional<plan::MemoryTable> Engine::make_loan_table(const flyx_seq_layout& 
     o.gpu_experts_plus_one = flyx_encode_cap(rq.gpu_experts_per_layer);
     flyx_load_estimate e{};
     if (api_->estimate_load(&model_->desc(), &o, free, total, &e) != 0) return std::nullopt;
-    // Target-only bytes from the load estimate. Any non-target part present
-    // in the aggregate (MTP, drafters, PLE, vision) bills conservatively as
-    // target on the borrow path: borrows stay safe (possibly refusing more
-    // often) without inventing a split the backend did not quote. The one
-    // inconsistent aggregate (draft bytes exceeding total weights) refuses.
+    // Target-only bytes from the load estimate, with the cold-expert part told
+    // apart honestly from the model description below. Any other non-target
+    // part present in the aggregate (MTP, drafters, PLE, vision) bills
+    // conservatively as target on the borrow path: borrows stay safe
+    // (possibly refusing more often) without inventing a split the backend
+    // did not quote. The one inconsistent aggregate (draft bytes exceeding
+    // total weights) refuses.
     if (e.draft_weights_bytes > e.weights_bytes) return std::nullopt;
+    // Honest cold-expert bytes for this candidate's residency from the model
+    // description (per-expert bytes x lent experts x MoE layers, clamped
+    // to the quoted offload total). The remainder is general (non-expert)
+    // host weight bytes. Every byte stays backend-quoted (estimate + file).
+    uint64_t cold = 0;
+    {
+      const flyx_model_desc& d = model_->desc();
+      int moe_layers = 0, width = 0;
+      double per_expert_sum = 0.0;
+      for (int i = 0; i < d.n_blocks; ++i) {
+        const flyx_block& b = d.blocks[i];
+        if (b.kind != FLYX_BLOCK_MOE || b.moe.n_experts <= 0) continue;
+        ++moe_layers;
+        width = std::max(width, b.moe.n_experts);
+        double bytes = 0.0;
+        const int ws[] = {b.moe.gate_up, b.moe.down, b.moe.gate_up < 0 ? b.moe.gate : -1,
+                          b.moe.gate_up < 0 ? b.moe.up : -1};
+        for (int w : ws) {
+          if (w >= 0 && w < d.n_weights && d.weights[w].t) bytes += double(d.weights[w].t->nbytes);
+        }
+        per_expert_sum += bytes / double(b.moe.n_experts);
+      }
+      if (moe_layers > 0 && width > rq.gpu_experts_per_layer && per_expert_sum > 0) {
+        const double per_layer = per_expert_sum / double(moe_layers);
+        const double cold_d = double(width - rq.gpu_experts_per_layer) * per_layer * double(moe_layers);
+        const uint64_t offload = e.offload_pinned_bytes > UINT64_MAX - e.offload_pageable_bytes
+                                     ? UINT64_MAX
+                                     : e.offload_pinned_bytes + e.offload_pageable_bytes;
+        cold = cold_d >= double(offload) ? offload : uint64_t(cold_d);
+      }
+    }
     plan::MemoryTable::MainModelMemory out;
     out.device_bytes = e.weights_bytes;
     out.pinned_ram_bytes = e.offload_pinned_bytes;
     out.pageable_ram_bytes = e.offload_pageable_bytes;
+    out.cold_expert_ram_bytes = cold;
+    const uint64_t host_total = e.offload_pinned_bytes > UINT64_MAX - e.offload_pageable_bytes
+                                    ? UINT64_MAX
+                                    : e.offload_pinned_bytes + e.offload_pageable_bytes;
+    const uint64_t general = host_total > cold ? host_total - cold : 0;
+    if (general > 0) {
+      // L3-only pricing input for the loan bill: estimate-labeled terms
+      // over the general host bytes (L4 admission never reads them; it uses
+      // byte bills). PR 4 Step B prices loans through the L3 lent
+      // branch with measured traffic; until then the label stays estimate.
+      using TP = plan::MemoryNeeded::CandidateQuote::Phase;
+      using TU = plan::MemoryNeeded::CandidateQuote::BytesPer;
+      using TS = plan::MemoryNeeded::CandidateQuote::BytesCountedBy;
+      out.main_model_non_expert_prefill_pcie_traffic =
+          plan::MemoryNeeded::CandidateQuote::PcieTraffic{general, TP::prefill, TU::row, TS::estimate, ""};
+      out.main_model_non_expert_decode_pcie_traffic =
+          plan::MemoryNeeded::CandidateQuote::PcieTraffic{general, TP::decode, TU::row, TS::estimate, ""};
+    }
     return out;
   };
   // The temporary wide plan's pass buffers (measured at that width by the
@@ -2323,7 +2389,17 @@ bool Engine::begin_prefill_loan_locked(Session& s, int from, int to, std::string
   flyx_memory_info base_mi{};
   if (api_->memory(bm_, &base_mi) != 0) return false;
   const uint64_t weights_before = base_mi.weights;
-  auto barrier = [this, &s]() -> bool { return generations() == 1 && s.seq() != nullptr; };
+  // Sole-request barrier: open_request holds loan_mu_ and session_mu_, so a
+  // Generation constructed concurrently on another thread cannot open a
+  // request or move residency while this lend runs (generations() counts
+  // constructed Generation objects, not open backend requests). Check the
+  // backend's authoritative request barrier (rc == 0 quiescent, rc == 2
+  // stopped without an open request; rc == 1 means another request opened).
+  auto barrier = [this]() -> bool {
+    flyx_residency_cost probe{};
+    const int rc = api_->set_expert_residency(bm_, -1, &probe);
+    return rc == 0 || rc == 2;
+  };
 
   // L4 single path: every lend is a quoted, barrier-checked, fully re-validated
   // apply_candidate ending in exactly one of the four states (rule 1: submitted
@@ -2354,6 +2430,8 @@ bool Engine::begin_prefill_loan_locked(Session& s, int from, int to, std::string
     qr.return_bytes = cand.lend_bytes;
     std::string quote_err;
     auto quoted = table->memory_needed(qr, &quote_err);
+    if (opt_.verbose && (!quoted || quoted->candidates.empty()))
+      log::info("flyx: prefill loan %d rows unquotable: %s", cand.rows, quote_err.c_str());
     if (!quoted || quoted->candidates.empty()) continue;  // backend cannot bill this width: try narrower
     const plan::MemoryNeeded::CandidateQuote& q = quoted->candidates.front();
 
@@ -2362,15 +2440,17 @@ bool Engine::begin_prefill_loan_locked(Session& s, int from, int to, std::string
       while (api_->ready(s.seq()) == 0) os::sleep_us(50);
     }
     std::string check_err;
-    if (!table->check_plan(q.quote_version, q.quote_id, barrier, &check_err)) continue;  // try narrower
+    if (!table->check_plan(q.quote_version, q.quote_id, barrier, &check_err)) {
+      if (opt_.verbose) log::info("flyx: prefill loan %d rows pre-check refused: %s", cand.rows, check_err.c_str());
+      continue;  // try narrower
+    }
 
-    // Stage the workspace admission in the ledger BEFORE the move; every
-    // non-applied outcome releases it below (the old ws_lease hold, now an
-    // explicit stage, never return retention).
-    std::string lease_err;
-    Lease staged_lease =
-        ledger_.reserve("workspace", "prefill_loan", std::max(quoted_ws, cand.lend_bytes), &lease_err);
-    if (!staged_lease) continue;  // ledger room: try narrower
+    // The workspace admission is staged in the ledger AFTER the lend frees
+    // its room: reserving pre-move could never succeed, since the room the
+    // workspace needs is what the lend frees. Every non-applied outcome
+    // releases it below. Both locks stay held from validation through the
+    // move, so no other admission can spend the room in between.
+    Lease staged_lease;
 
     flyx_plan* wide = nullptr;
     uint64_t actual_ws = 0;
@@ -2403,10 +2483,19 @@ bool Engine::begin_prefill_loan_locked(Session& s, int from, int to, std::string
         const int rc = api_->set_expert_residency(bm_, cand.experts, &cost);
         if (rc != 0) {
           move_rc = rc;
-          if (rc == FLYX_ERR_OOM) move_oom = true;
-          // OOM (even partial: the next candidate reconciles pages) is a
-          // clean retryable refusal; other negatives tear.
-          return rc == FLYX_ERR_OOM ? 1 : rc;
+          if (rc == FLYX_ERR_OOM) {
+            move_oom = true;
+            // A partial OOM may leave moved pages standing; reconcile back to
+            // base so the old placement is genuinely intact for L4 verify_old()
+            // before trying a narrower candidate (if restore fails, isolate).
+            flyx_memory_info after{};
+            if (api_->memory(bm_, &after) != 0 || (after.weights != weights_before && restore_base() != 0)) {
+              move_rc = -1;
+              return -1;
+            }
+            return 1;
+          }
+          return rc;
         }
         flyx_memory_info after{};
         api_->memory(bm_, &after);
@@ -2474,19 +2563,26 @@ bool Engine::begin_prefill_loan_locked(Session& s, int from, int to, std::string
         return 1;
       }
       const uint64_t lent_actual = weights_before > borrowed_weights ? weights_before - borrowed_weights : 0;
-      if (!ledger_.resize(&staged_lease, std::max(actual, lent_actual), nullptr)) {
-        const double tf0 = os::now_ms();
-        api_->plan_free(std::exchange(w, nullptr));
-        note_workspace(double(actual), -1, os::now_ms() - tf0);
-        if (cand.experts != base_experts && restore_base() != 0) {
-          move_rc = -1;
-          return -1;
+      // Admit the workspace in the ledger now that the lend freed its room.
+      {
+        std::string reserve_err;
+        Lease admitted =
+            ledger_.reserve("workspace", "prefill_loan", std::max(actual, lent_actual), &reserve_err);
+        if (!admitted) {
+          const double tf0 = os::now_ms();
+          api_->plan_free(std::exchange(w, nullptr));
+          note_workspace(double(actual), -1, os::now_ms() - tf0);
+          if (cand.experts != base_experts && restore_base() != 0) {
+            move_rc = -1;
+            return -1;
+          }
+          if (opt_.verbose)
+            log::info("flyx: prefill loan %d rows exceeded the memory budget; trying narrower candidate", cand.rows);
+          move_rc = 1;
+          move_retry = true;
+          return 1;
         }
-        if (opt_.verbose)
-          log::info("flyx: prefill loan %d rows exceeded the memory budget; trying narrower candidate", cand.rows);
-        move_rc = 1;
-        move_retry = true;
-        return 1;
+        staged_lease = std::move(admitted);
       }
       wide = w;
       actual_ws = actual;
@@ -2643,17 +2739,22 @@ std::optional<int> Engine::open_request(Session& s, int from, int to, bool wait,
   return api_ && api_->request_boundary ? api_->request_boundary(s.seq(), 1) : 0;
 }
 
-// Settles a due borrow return through L4 settle_return (rule 2: the
+// Settles a due loan return through L4 settle_return (rule 2: the
 // sole-request barrier lets the request's own return through; pages stay
 // lent while another request is open, recorded as return_later). Callers hold
 // loan_mu_ then session_mu_. Returns true where the return applied.
 bool Engine::settle_borrow_via_l4_locked(bool another_request_open, const flyx_seq_layout& layout, int rows,
                                          std::string* note) {
-  if (!borrow_return_due()) return true;
+  // Called only when pages are out (end_prefill_loan with a lent split) or
+  // when a return is due (open_request/settle_loan_return after a deferral).
+  // The fence comes from the applied loan's own bill (recorded at lend);
+  // the atomic mirrors it once a deferral keeps the return due.
   const int base = loan_.base_experts;
-  const uint64_t fence = loan_.return_fence_bytes.load(std::memory_order_acquire);
   const std::string borrowed_id =
       loan_.applied_borrow ? loan_.applied_borrow->candidate_id : std::string();
+  const uint64_t fence = loan_.applied_borrow && loan_.applied_borrow->return_bytes
+                             ? *loan_.applied_borrow->return_bytes
+                             : 0;
   if (base < 0 || borrowed_id.empty() || fence == 0) {
     if (note) *note = "borrow return inconsistent: no recorded split to settle";
     return false;  // cannot settle blind: retry at the next boundary
@@ -2722,7 +2823,13 @@ bool Engine::settle_borrow_via_l4_locked(bool another_request_open, const flyx_s
     flyx_memory_info m{};
     return api_->memory(bm_, &m) == 0 && m.weights == loan_.base_weights;
   };
-  backend.barrier_held = [this]() -> bool { return generations() <= 1; };
+  // Sole open request's own return goes through even where idle Generation
+  // objects exist (E constructs B before A's end to prove it waits): what
+  // matters is no other REQUEST is open (another_request_open, proven by
+  // request_boundary(2)), not the constructed-generation count.
+  backend.barrier_held = [this, another_request_open]() -> bool {
+    return !another_request_open || generations() <= 1;
+  };
   backend.move = [&]() -> int {
     flyx_residency_cost cost{};
     const int rc = api_->set_expert_residency(bm_, base, &cost);
@@ -2845,6 +2952,12 @@ void Engine::end_prefill_loan(Session& s, bool inside_request) {
     std::string settle_note;
     settled = settle_borrow_via_l4_locked(another, s.plan().layout, prefill_chunk_, &settle_note);
     if (!settled) {
+      // The return stays due with the L2-quoted fence intact (never a
+      // scope-guard lease): admission cannot spend it, and the close that
+      // frees the last request settles it.
+      if (loan_.applied_borrow && loan_.applied_borrow->return_bytes) {
+        loan_.return_fence_bytes.store(*loan_.applied_borrow->return_bytes, std::memory_order_release);
+      }
       std::lock_guard<std::mutex> lock(plan_mu_);
       dyn_.experts = from_experts;  // what the device holds until the return is made
     }

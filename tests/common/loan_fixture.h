@@ -1606,9 +1606,10 @@ inline int loan_mock_memory(flyx_bmodel*, flyx_memory_info* out) {
     g_loan_mock.fail_after_temporary_lower = false;
     throw std::bad_alloc();  // simulate a host allocation failure in the probe after lowering the temporary plan
   }
-  if (g_loan_mock.fail_after_probe_shrink && g_loan_mock.keeping && g_loan_mock.current_experts < 2) {
+  if (g_loan_mock.fail_after_probe_shrink && g_loan_mock.live_sessions > 0 &&
+      g_loan_mock.current_experts < 2) {
     g_loan_mock.fail_after_probe_shrink = false;
-    throw std::bad_alloc();
+    throw std::bad_alloc();  // probe shrink happened inside time_loan_passes (scratch sequence is live)
   }
   out->total = g_loan_mock.total_vram;
   out->weights = g_loan_mock.base_weights + uint64_t(g_loan_mock.current_experts) * g_loan_mock.expert_bytes;
@@ -1748,7 +1749,10 @@ inline int loan_mock_request_boundary(flyx_seq*, int32_t begin) {
 }
 
 inline int loan_mock_set_expert_residency(flyx_bmodel*, int32_t experts, flyx_residency_cost* out) {
-  if (g_loan_mock.before_loan_shrink && g_loan_mock.keeping && experts >= 0 && experts < g_loan_mock.current_experts)
+  // Track D deleted the KeepLentPages scope guard, so nothing sets keeping
+  // anymore: fire the shrink hook on every shrink (the test needs a hook
+  // inside the lend while the engine holds the loan lock).
+  if (g_loan_mock.before_loan_shrink && experts >= 0 && experts < g_loan_mock.current_experts)
     g_loan_mock.before_loan_shrink();
   if (out) std::memset(out, 0, sizeof(*out));
   std::lock_guard<std::mutex> lock(g_loan_mock.mu);

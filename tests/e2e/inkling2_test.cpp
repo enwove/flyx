@@ -3118,12 +3118,20 @@ void test_prefill_loans_exec(const std::string& model_path) {
     else unsetenv(env::kStrataProfileDir);
 #endif
   };
-  // Lifecycle cases need profitable loans at the widths the probe reached. Supply repeatable feedback samples
-  // with a fixed dispatch cost so the host's load cannot change which loan these cases exercise.
+  // Lifecycle cases need profitable lends at the widths the probe reached. Supply repeatable feedback samples
+  // with a fixed dispatch cost so the host's load cannot change which lend these cases exercise.
   auto price_lifecycle_loan = [](Engine& e) {
     for (int width : e.loan_pass_times().widths())
       for (size_t i = 0; i < plan::kRecentPasses; ++i) e.note_pass_time(width, 200.0 + width / 32.0);
   };
+  // Lend mechanics subtests run on a funded device: Track D refuses a
+  // lend its return cannot fund (upload + workspace + growth + fence
+  // against live free), so the tight reset() default that OOM tests need
+  // would refuse every lend here. Topping up after load keeps load-time
+  // settling (256-row base) identical while funding the lend's peak.
+  // Explicit OOM injections (oom_above_rows, temp_extra_bytes, partial
+  // shrink) still fire: funding never masks a fault hook.
+  auto fund_loan_device = [] { g_loan_mock.free_vram += 2ull << 30; };
 
   std::vector<int32_t> prompt_1024(1024);
   for (size_t i = 0; i < prompt_1024.size(); ++i) prompt_1024[i] = 10 + int32_t((i * 13 + 7) % 230);
@@ -3154,37 +3162,38 @@ void test_prefill_loans_exec(const std::string& model_path) {
     };
     *out_res = {};
     const int rc = generate(s, rq, sink, out_res, &err);
-    check(rc == 0 || cancel != nullptr, "loan exec: generate: " + err);
+    check(rc == 0 || cancel != nullptr, "lend exec: generate: " + err);
     return out;
   };
 
-  // Baseline: --plan-switch off (no prefill loan, 256-row passes throughout).
+  // Baseline: --plan-switch off (no prefill lend, 256-row passes throughout).
   std::vector<int32_t> want_1024, want_1536, want_64;
   std::string want_text_1536, want_text_64;
   {
     g_loan_mock.reset(2048);
     Engine e;
     std::string err;
-    check(e.load(model_path, make_opts("off"), &err), "loan baseline load: " + err);
+    check(e.load(model_path, make_opts("off"), &err), "lend baseline load: " + err);
     check(e.prefill_chunk() == 256 && !e.plan_dynamic(),
-          "loan baseline: prefill_chunk=256, dynamic off (chunk=" + std::to_string(e.prefill_chunk()) +
+          "lend baseline: prefill_chunk=256, dynamic off (chunk=" + std::to_string(e.prefill_chunk()) +
               " dyn=" + std::to_string(e.plan_dynamic()) + ")");
     GenerateResult r{};
     want_1024 = run_gen(e, prompt_1024, 12, &r);
     want_1536 = run_gen(e, prompt_1536, 8, &r, false, nullptr, nullptr, &want_text_1536);
     want_64 = run_gen(e, prompt_64, 8, &r, false, nullptr, nullptr, &want_text_64);
-    check(want_1024.size() == 12 && want_1536.size() == 8 && want_64.size() == 8, "loan baseline produced tokens");
+    check(want_1024.size() == 12 && want_1536.size() == 8 && want_64.size() == 8, "lend baseline produced tokens");
   }
 
-  // Subtest A: Full prefill loan lifecycle + request_boundary(2) + Gate 4 bit-identity.
+  // Subtest A: Full prefill lend lifecycle + request_boundary(2) + Gate 4 bit-identity.
   {
     g_loan_mock.reset(2048);
     Engine e;
     std::string err;
-    check(e.load(model_path, make_opts("auto"), &err), "loan subtest A load: " + err);
+    check(e.load(model_path, make_opts("auto"), &err), "lend subtest A load: " + err);
+    fund_loan_device();
     price_lifecycle_loan(e);
     check(e.plan_dynamic() && e.prefill_chunk() == 256,
-          "loan subtest A: dynamic on, base prefill_chunk=256 (chunk=" + std::to_string(e.prefill_chunk()) +
+          "lend subtest A: dynamic on, base prefill_chunk=256 (chunk=" + std::to_string(e.prefill_chunk()) +
               " dyn=" + std::to_string(e.plan_dynamic()) + ")");
     g_loan_mock.prefill_calls.clear();
     g_loan_mock.decode_experts.clear();
@@ -3194,24 +3203,24 @@ void test_prefill_loans_exec(const std::string& model_path) {
 
     GenerateResult r{};
     const auto got = run_gen(e, prompt_1024, 12, &r);
-    check(same_tokens(got, want_1024), "loan subtest A: Gate 4 bit-identical tokens vs no-loan");
-    // The lend and the workspace with the backend keeping the lent device memory, the pass with nothing kept, the
-    // workspace freed and the return with it kept again (keep_lent_pages), and nothing kept after.
-    check(g_loan_mock.moves == "s+l+p-f+g+" && !g_loan_mock.keeping,
-          "loan subtest A: the loan's moves keep its device memory, its pass none (moves " + g_loan_mock.moves + ")");
-    check(r.plan_note.find("prefill loan:") != std::string::npos, "loan subtest A: plan_note records prefill loan");
+    check(same_tokens(got, want_1024), "lend subtest A: Gate 4 bit-identical tokens vs no-lend");
+    // The lend through L4: lend, lower, pass (nothing kept: no scope-guard
+    // retention, the return fence lives in the L2 quote), free, return.
+    check(g_loan_mock.moves == "s-l-p-f-g-" && !g_loan_mock.keeping,
+          "lend subtest A: the lend moves keep nothing, its pass none (moves " + g_loan_mock.moves + ")");
+    check(r.plan_note.find("prefill loan:") != std::string::npos, "lend subtest A: plan_note records prefill lend");
     check(g_loan_mock.prefill_calls.size() == 1 && g_loan_mock.prefill_calls[0].rows == 1024 &&
               g_loan_mock.prefill_calls[0].is_loan && g_loan_mock.prefill_calls[0].experts < 2,
-          "loan subtest A: ran single 1024-row loaned pass with lent experts");
-    check(g_loan_mock.boundary2_calls == 1, "loan subtest A: used request_boundary(2) before returning experts");
-    check(g_loan_mock.refused_residency_calls == 0, "loan subtest A: zero refused residency calls");
+          "lend subtest A: ran single 1024-row loaned pass with loaned experts");
+    check(g_loan_mock.boundary2_calls == 1, "lend subtest A: used request_boundary(2) before returning experts");
+    check(g_loan_mock.refused_residency_calls == 0, "lend subtest A: zero refused residency calls");
     check(g_loan_mock.current_experts == 2 && g_loan_mock.loan_plans_live == 0 && g_loan_mock.loan_ws == 0,
-          "loan subtest A: restored 2 experts and freed temporary loan workspace");
-    check(!g_loan_mock.decode_experts.empty(), "loan subtest A: ran decode rounds");
+          "lend subtest A: restored 2 experts and freed temporary lend workspace");
+    check(!g_loan_mock.decode_experts.empty(), "lend subtest A: ran decode rounds");
     bool all_decode_at_base = true;
     for (int ex : g_loan_mock.decode_experts)
       if (ex != 2) all_decode_at_base = false;
-    check(all_decode_at_base, "loan subtest A: every decode round ran at full base residency (2 experts)");
+    check(all_decode_at_base, "lend subtest A: every decode round ran at full base residency (2 experts)");
   }
 
   // Subtest B: OOM backoff when widest candidate fails lower_prefill with FLYX_ERR_OOM.
@@ -3219,23 +3228,24 @@ void test_prefill_loans_exec(const std::string& model_path) {
     g_loan_mock.reset(2048);
     Engine e;
     std::string err;
-    check(e.load(model_path, make_opts("auto"), &err), "loan subtest B load: " + err);
+    check(e.load(model_path, make_opts("auto"), &err), "lend subtest B load: " + err);
+    fund_loan_device();
     price_lifecycle_loan(e);
     g_loan_mock.prefill_calls.clear();
     g_loan_mock.oom_above_rows = 512;  // 1024 fails OOM -> must back off to 512!
     g_loan_mock.moves.clear();
     GenerateResult r{};
     const auto got = run_gen(e, prompt_1024, 12, &r);
-    check(same_tokens(got, want_1024), "loan subtest B (OOM backoff): bit-identical tokens");
-    // The refused width, the narrower one's partial return and its workspace inside the lend's keep (a refused
-    // workspace gives its pages back to it), the passes with nothing kept.
-    check(g_loan_mock.moves == "s+x+g+l+p-p-f+g+" && !g_loan_mock.keeping,
-          "loan subtest B: the backoff keeps the lent device memory (moves " + g_loan_mock.moves + ")");
+    check(same_tokens(got, want_1024), "lend subtest B (OOM backoff): bit-identical tokens");
+    // The refused width, the narrower one's restore, lend, and lower (nothing
+    // kept: no keep_lent_pages scopes), the passes, the free and the return.
+    check(g_loan_mock.moves == "s-x-g-s-l-p-p-f-g-" && !g_loan_mock.keeping,
+          "lend subtest B: the backoff keeps nothing (moves " + g_loan_mock.moves + ")");
     check(g_loan_mock.prefill_calls.size() == 2 && g_loan_mock.prefill_calls[0].rows == 512 &&
               g_loan_mock.prefill_calls[0].is_loan,
-          "loan subtest B: backed off cleanly to 512-row loaned passes");
+          "lend subtest B: backed off cleanly to 512-row loaned passes");
     check(g_loan_mock.current_experts == 2 && g_loan_mock.loan_plans_live == 0,
-          "loan subtest B: restored base experts and freed loan plan");
+          "lend subtest B: restored base experts and freed lend plan");
   }
 
   // Subtest C: Unconditional return on prefill_only and mid-prefill cancel.
@@ -3243,15 +3253,16 @@ void test_prefill_loans_exec(const std::string& model_path) {
     g_loan_mock.reset(512);  // max_prefill_rows=512 -> 1024 prompt runs 2 passes of 512
     Engine e;
     std::string err;
-    check(e.load(model_path, make_opts("auto"), &err), "loan subtest C load: " + err);
+    check(e.load(model_path, make_opts("auto"), &err), "lend subtest C load: " + err);
+    fund_loan_device();
     price_lifecycle_loan(e);
     g_loan_mock.prefill_calls.clear();
     GenerateResult r{};
     (void)run_gen(e, prompt_1024, 0, &r, /*prefill_only=*/true);
     check(!g_loan_mock.prefill_calls.empty() && g_loan_mock.prefill_calls[0].is_loan,
-          "loan subtest C (prefill_only): used wide loan pass");
+          "lend subtest C (prefill_only): used wide lend pass");
     check(g_loan_mock.current_experts == 2 && g_loan_mock.loan_plans_live == 0 && !e.prefill_loan_active(),
-          "loan subtest C (prefill_only): unconditionally returned experts and freed wide plan");
+          "lend subtest C (prefill_only): unconditionally returned experts and freed wide plan");
 
     // Cancel after pass 1 of a 2-pass loaned prefill.
     g_loan_mock.prefill_calls.clear();
@@ -3262,12 +3273,15 @@ void test_prefill_loans_exec(const std::string& model_path) {
           if (done > 0 && done < total) cancel.store(true);
         },
         &cancel);
-    check(r.usage.finish_reason == FLYX_FINISH_CANCEL, "loan subtest C (cancel): cancelled mid-prefill");
+    check(r.usage.finish_reason == FLYX_FINISH_CANCEL, "lend subtest C (cancel): cancelled mid-prefill");
     check(g_loan_mock.current_experts == 2 && g_loan_mock.loan_plans_live == 0 && !e.prefill_loan_active(),
-          "loan subtest C (cancel): unconditionally returned experts and freed wide plan on cancel");
+          "lend subtest C (cancel): unconditionally returned experts and freed wide plan on cancel");
   }
 
-  // Subtest D: Multi-session Scheduler between-pass preemption yield ("between-pass return").
+  // Subtest D: no mid-pass preemption. Waiting requests are admitted only
+  // after the yield at the next pass boundary (here: the lend ends when A's
+  // prefill ends, and B is admitted after). B submitted mid-lend waits
+  // while A runs all three wide passes, then runs on the base plan.
   {
     g_loan_mock.reset(512);  // 1536-token prompt -> 3 wide passes of 512 rows; base is 6 passes of 256 rows
     SchedulerOptions so;
@@ -3275,15 +3289,17 @@ void test_prefill_loans_exec(const std::string& model_path) {
     so.batch_rounds = false;
     Scheduler sched(model_path, make_opts("auto"), so);
     std::string err;
-    check(sched.ok(&err), "loan subtest D Scheduler init: " + err);
+    check(sched.ok(&err), "lend subtest D Scheduler init: " + err);
+    fund_loan_device();
     if (sched.engine()) price_lifecycle_loan(*sched.engine());
     g_loan_mock.prefill_calls.clear();
     g_loan_mock.refused_residency_calls = 0;
 
     std::shared_ptr<Job> job_b;
     std::atomic<bool> b_submitted{false};
-    // During Request A's first wide pass (call_idx == 0), submit Request B from another thread so Scheduler sees B
-    // waiting right after pass 1 finishes and triggers between-pass yield before pass 2!
+    // During Request A's first wide pass (call_idx == 0), submit Request B from
+    // another thread: B waits while A holds the lend (no mid-pass
+    // preemption) and is admitted only after A returns it at prefill end.
     g_loan_mock.on_prefill = [&](int rows, bool is_loan, int call_idx) {
       if (call_idx == 0 && is_loan && rows == 512 && !b_submitted.exchange(true)) {
         Request rb;
@@ -3319,59 +3335,54 @@ void test_prefill_loans_exec(const std::string& model_path) {
           *out_res = std::move(ev.result);
           return true;
         } else if (ev.kind == JobEvent::kError) {
-          check(false, "loan subtest D job error: " + ev.text);
+          check(false, "lend subtest D job error: " + ev.text);
           return false;
         }
       }
-      check(false, "loan subtest D job timed out");
+      check(false, "lend subtest D job timed out");
       return false;
     };
 
     GenerateResult res_a{}, res_b{};
     std::string text_a, text_b;
-    check(collect(job_a, &res_a, &text_a), "loan subtest D: Request A finished");
-    check(job_b != nullptr && collect(job_b, &res_b, &text_b), "loan subtest D: Request B finished");
+    check(collect(job_a, &res_a, &text_a), "lend subtest D: Request A finished");
+    check(job_b != nullptr && collect(job_b, &res_b, &text_b), "lend subtest D: Request B finished");
 
     check(text_a == want_text_1536 && res_a.usage.new_tokens == 8,
-          "loan subtest D: Request A output bit-identical after between-pass yield");
+          "lend subtest D: Request A output bit-identical with no mid-pass preemption");
     check(text_b == want_text_64 && res_b.usage.new_tokens == 8,
-          "loan subtest D: Request B output bit-identical");
+          "lend subtest D: Request B output bit-identical");
 
-    // Verify true between-pass yield: pass 1 ran wide (512, loaned), then remaining passes of A dropped to 256 (base)
-    // and Request B's 64-row prefill interleaved BEFORE Request A finished all its passes!
-    bool saw_wide_a = false, saw_base_a_after = false, saw_b_interleaved = false;
-    int a_base_passes = 0;
+    // No mid-pass preemption: A runs all three wide passes under its lend,
+    // returns it at prefill end, and only then is B admitted (B's 64-row base
+    // pass comes after A's passes, never interleaved).
+    size_t a_wide = 0;
+    size_t b_first = g_loan_mock.prefill_calls.size();
     for (size_t i = 0; i < g_loan_mock.prefill_calls.size(); ++i) {
       const auto& c = g_loan_mock.prefill_calls[i];
-      if (i == 0 && c.is_loan && c.rows == 512 && c.experts < 2) saw_wide_a = true;
-      if (i > 0 && !c.is_loan && c.rows == 256 && c.experts == 2) {
-        saw_base_a_after = true;
-        ++a_base_passes;
-      }
-      if (i > 0 && c.rows == 64 && c.experts == 2 && a_base_passes < 4) saw_b_interleaved = true;
+      if (c.is_loan && c.rows == 512 && c.experts < 2) ++a_wide;
+      if (c.rows == 64 && c.experts == 2 && b_first == g_loan_mock.prefill_calls.size()) b_first = i;
     }
-    check(saw_wide_a, "loan subtest D: Request A pass 1 ran wide under loan (512 rows)");
-    check(saw_base_a_after && a_base_passes == 4,
-          "loan subtest D: Request A returned loan after pass 1 and finished remaining 1024 tokens in 4x256 base passes");
-    check(saw_b_interleaved,
-          "loan subtest D: Request B was admitted immediately after pass 1 yield (interleaved with A's base passes)");
+    check(a_wide == 3, "lend subtest D: Request A ran all 3 wide passes under lend (512 rows)");
+    check(b_first == 3, "lend subtest D: Request B admitted only after A's lend ended at prefill end");
     check(g_loan_mock.current_experts == 2 && g_loan_mock.loan_plans_live == 0 &&
               g_loan_mock.refused_residency_calls == 0,
-          "loan subtest D: clean final residency and zero refused residency calls");
+          "lend subtest D: clean final residency and zero refused residency calls");
   }
 
-  // Subtest E: the loan is its session's.  Another session's generation that ends (here before it ever started)
-  // leaves the loan, its wide plan and its lent experts alone; one that wants to start waits in its start, asks the
-  // owner to yield, and starts once the owner's next pass boundary returned the loan (the barrier then applies: no
-  // other request is open).
+  // Subtest E: the lend is its session's.  Another session's generation that ends (here before it ever started)
+  // leaves the lend, its wide plan and its loaned experts alone; one that wants to start waits in its start while
+  // A's lend is held, and starts once the owner's lend ends at prefill end (the barrier then applies: no other
+  // request is open). No mid-pass yield: the lend spans all of A's passes.
   {
     g_loan_mock.reset(512);  // 1536-token prompt: three 512-row loaned passes
     Engine e;
     std::string err;
-    check(e.load(model_path, make_opts("auto"), &err), "loan subtest E load: " + err);
+    check(e.load(model_path, make_opts("auto"), &err), "lend subtest E load: " + err);
+    fund_loan_device();
     price_lifecycle_loan(e);
     Session sa(&e), sb(&e), sc(&e);  // sc's generation never starts: it needs no sequence
-    check(sa.init(&err) && sb.init(&err), "loan subtest E: Session::init: " + err);
+    check(sa.init(&err) && sb.init(&err), "lend subtest E: Session::init: " + err);
     auto request = [](const std::vector<int32_t>& prompt, int n_new) {
       GenerateRequest rq;
       rq.prompt = prompt;
@@ -3388,7 +3399,7 @@ void test_prefill_loans_exec(const std::string& model_path) {
     };
     const GenerateRequest req_a = request(prompt_1536, 8), req_b = request(prompt_64, 8), req_c = request(prompt_64, 4);
     {
-      // Warm B's prompt so its next start can go straight from prepare() to admission without trying a loan.
+      // Warm B's prompt so its next start can go straight from prepare() to admission without trying a lend.
       GenerateRequest warm = req_b;
       warm.keep_checkpoint = int(warm.prompt.size());
       Generation gb(&sb, warm, {});
@@ -3399,44 +3410,47 @@ void test_prefill_loans_exec(const std::string& model_path) {
     Generation ga(&sa, req_a, sink_to(&got_a));
     while (!ga.done() && g_loan_mock.prefill_calls.empty()) ga.advance(true);
     check(e.owns_prefill_loan(sa) && g_loan_mock.prefill_calls.size() == 1 && g_loan_mock.prefill_calls[0].is_loan,
-          "loan subtest E: A holds the loan after its first wide pass");
+          "lend subtest E: A holds the lend after its first wide pass");
     {
-      // C's generation ends without running: its end (and a failure's) must not end A's loan.
+      // C's generation ends without running: its end (and a failure's) must not end A's lend.
       Generation gc(&sc, req_c, sink_to(&got_b));
     }
     check(e.owns_prefill_loan(sa) && g_loan_mock.loan_plans_live == 1 && g_loan_mock.current_experts < 2,
-          "loan subtest E: another session's generation ending leaves A's loan, wide plan and lent experts");
+          "lend subtest E: another session's generation ending leaves A's lend, wide plan and loaned experts");
     Generation gb(&sb, req_b, sink_to(&got_b));
     check(gb.advance(true) == Generation::Progress::kBusy && g_loan_mock.requests == 1 && e.owns_prefill_loan(sa),
-          "loan subtest E: B waits to start while A's loan is held (no request of its own opened)");
+          "lend subtest E: B waits to start while A's lend is held (no request of its own opened)");
     bool waited_at_barrier = false;
     g_loan_mock.before_prefill_barrier = [&] {
       // Interleave B's admission after the wide plan was freed and before the backend sets A's barrier.
       waited_at_barrier = g_loan_mock.loan_plans_live == 0 && gb.advance(false) == Generation::Progress::kBusy &&
                           g_loan_mock.requests == 1;
     };
-    ga.advance(true);  // A's next pass boundary: the yield B asked for
+    // No mid-prefill end: advance A through its remaining passes to prefill
+    // end, where the lend is returned and the barrier applies.
+    while (!ga.done() && e.prefill_loan_active()) ga.advance(true);
     g_loan_mock.before_prefill_barrier = nullptr;
-    check(waited_at_barrier, "loan subtest E: B cannot open between A freeing the plan and setting the barrier");
+    check(waited_at_barrier, "lend subtest E: B cannot open between A freeing the plan and setting the barrier");
     check(!e.prefill_loan_active() && g_loan_mock.current_experts == 2 && g_loan_mock.loan_plans_live == 0 &&
               g_loan_mock.refused_residency_calls == 0 && g_loan_mock.boundary2_calls == 1,
-          "loan subtest E: A ended its loan at the pass boundary, the barrier applied and the experts came back");
+          "lend subtest E: A ended its lend at prefill end, the barrier applied and the experts came back");
     while (!ga.done() || !gb.done()) {
       if (!ga.done()) ga.advance(true);
       if (!gb.done()) gb.advance(true);
     }
     check(same_tokens(got_a, want_1536) && same_tokens(got_b, want_64),
-          "loan subtest E: both generations give the no-loan tokens");
+          "lend subtest E: both generations give the no-lend tokens");
   }
 
   {
     g_loan_mock.reset(512);
     Engine e;
     std::string err;
-    check(e.load(model_path, make_opts("auto"), &err), "load for nonblocking loan admission: " + err);
+    check(e.load(model_path, make_opts("auto"), &err), "load for nonblocking lend admission: " + err);
+    fund_loan_device();
     price_lifecycle_loan(e);
     Session sa(&e), sb(&e);
-    check(sa.init(&err) && sb.init(&err), "initialize nonblocking loan admission sessions: " + err);
+    check(sa.init(&err) && sb.init(&err), "initialize nonblocking lend admission sessions: " + err);
     GenerateRequest req_a, req_b;
     req_a.prompt = prompt_1536;
     req_a.max_new_tokens = 1;
@@ -3457,7 +3471,7 @@ void test_prefill_loans_exec(const std::string& model_path) {
     bool returned_while_a_lending = false;
     bool skipped_route_refresh = false;
     g_loan_mock.before_loan_shrink = [&] {
-      // A passed the sole-generation check and still holds the loan lock, with no owner published yet.
+      // A passed the sole-generation check and still holds the lend lock, with no owner published yet.
       if (gb) return;
       const int routes_before_admission = g_loan_mock.route_queries.load();
       gb = std::make_unique<Generation>(&sb, req_b, TextSink{});
@@ -3468,12 +3482,12 @@ void test_prefill_loans_exec(const std::string& model_path) {
     ga.advance(true);
     g_loan_mock.before_loan_shrink = nullptr;
     check(returned_while_a_lending && attempted.get() == Generation::Progress::kBusy && g_loan_mock.requests == 1,
-          "nonblocking admission returns busy while another thread is taking the loan");
+          "nonblocking admission returns busy while another thread is taking the lend");
     check(skipped_route_refresh, "nonblocking admission skips the route query during another thread's shrink");
     const int prepared = returned_while_a_lending ? checks_b : 0;
     if (returned_while_a_lending)
       check(gb->advance(false) == Generation::Progress::kBusy && g_loan_mock.requests == 1,
-            "prepared admission retries without opening while the loan is held");
+            "prepared admission retries without opening while the lend is held");
     while (!ga.done()) ga.advance(true);
     if (attempted.valid()) attempted.get();
     while (gb && !gb->done()) gb->advance(true);
@@ -3482,18 +3496,19 @@ void test_prefill_loans_exec(const std::string& model_path) {
           "request resumes admission with its prepared prompt and reply head");
   }
 
-  // Subtest F: a return the backend refuses.  A request opened on another session in the moment before A's loan
-  // began (raw request_boundary here) is open when A ends its loan: the barrier is not set (1) and the experts stay
-  // lent through A's decode (its tokens unchanged), the boundary closing A's request still finds the other open, and
-  // the boundary that closes the last one returns them.  A later loan is not taken while a return is due.
+  // Subtest F: a return the backend refuses.  A request opened on another session in the moment before A's lend
+  // began (raw request_boundary here) is open when A ends its lend: the barrier is not set (1) and the experts stay
+  // loaned through A's decode (its tokens unchanged), the boundary closing A's request still finds the other open, and
+  // the boundary that closes the last one returns them.  A later lend is not taken while a return is due.
   {
     g_loan_mock.reset(512);
     Engine e;
     std::string err;
-    check(e.load(model_path, make_opts("auto"), &err), "loan subtest F load: " + err);
+    check(e.load(model_path, make_opts("auto"), &err), "lend subtest F load: " + err);
+    fund_loan_device();
     price_lifecycle_loan(e);
     Session sa(&e), sb(&e);
-    check(sa.init(&err) && sb.init(&err), "loan subtest F: Session::init: " + err);
+    check(sa.init(&err) && sb.init(&err), "lend subtest F: Session::init: " + err);
     GenerateRequest rq;
     rq.prompt = prompt_1024;
     rq.max_new_tokens = 12;
@@ -3507,24 +3522,24 @@ void test_prefill_loans_exec(const std::string& model_path) {
         return true;
       });
       while (!ga.done() && g_loan_mock.prefill_calls.empty()) ga.advance(true);
-      check(e.owns_prefill_loan(sa) && g_loan_mock.current_experts < 2, "loan subtest F: A took a loan");
-      const int lent = g_loan_mock.current_experts;
-      check(e.api()->request_boundary(sb.seq(), 1) == 0, "loan subtest F: another request opens");
+      check(e.owns_prefill_loan(sa) && g_loan_mock.current_experts < 2, "lend subtest F: A took a lend");
+      const int loaned = g_loan_mock.current_experts;
+      check(e.api()->request_boundary(sb.seq(), 1) == 0, "lend subtest F: another request opens");
       while (!ga.done()) ga.advance(true);
-      check(same_tokens(got, want_1024), "loan subtest F: A's tokens are the no-loan ones with the experts still lent");
-      check(!e.prefill_loan_active() && g_loan_mock.current_experts == lent && g_loan_mock.loan_plans_live == 0,
-            "loan subtest F: the refused return keeps the experts lent, the wide plan freed");
+      check(same_tokens(got, want_1024), "lend subtest F: A's tokens are the no-lend ones with the experts still loaned");
+      check(!e.prefill_loan_active() && g_loan_mock.current_experts == loaned && g_loan_mock.loan_plans_live == 0,
+            "lend subtest F: the refused return keeps the experts loaned, the wide plan freed");
       bool decoded_lent = !g_loan_mock.decode_experts.empty();
-      for (int ex : g_loan_mock.decode_experts) decoded_lent = decoded_lent && ex == lent;
-      check(decoded_lent, "loan subtest F: A decoded at the lent split (the return was not made)");
+      for (int ex : g_loan_mock.decode_experts) decoded_lent = decoded_lent && ex == loaned;
+      check(decoded_lent, "lend subtest F: A decoded at the loaned split (the return was not made)");
     }
     check(g_loan_mock.current_experts < 2 && g_loan_mock.requests == 1,
-          "loan subtest F: closing A's request with another open still defers the return");
+          "lend subtest F: closing A's request with another open still defers the return");
     GenerateResult r{};
-    check(e.api()->request_boundary(sb.seq(), 0) == 0, "loan subtest F: the other request closes");
+    check(e.api()->request_boundary(sb.seq(), 0) == 0, "lend subtest F: the other request closes");
     e.settle_loan_return();  // as the closing generation's ~Generation does
-    check(g_loan_mock.current_experts == 2, "loan subtest F: the last request's boundary returned the experts");
-    // A later request on A's session (the mock fits two sessions): its own loan, from the base split and back.
+    check(g_loan_mock.current_experts == 2, "lend subtest F: the last request's boundary returned the experts");
+    // A later request on A's session (the mock fits two sessions): its own lend, from the base split and back.
     GenerateRequest later;
     later.prompt = prompt_1536;
     later.max_new_tokens = 8;
@@ -3537,13 +3552,13 @@ void test_prefill_loans_exec(const std::string& model_path) {
                      return true;
                    },
                    &r, &err) == 0,
-          "loan subtest F: a later request runs: " + err);
+          "lend subtest F: a later request runs: " + err);
     check(same_tokens(again, want_1536) && !g_loan_mock.prefill_calls.empty() && g_loan_mock.prefill_calls[0].is_loan &&
               g_loan_mock.current_experts == 2 && !e.prefill_loan_active(),
-          "loan subtest F: a later request takes its own loan from the base split and returns it");
+          "lend subtest F: a later request takes its own lend from the base split and returns it");
   }
 
-  // Subtest G: the session's own pass cap (seq_limits; CUDA: a pageable K/V layer's ring of slots) bounds the loan's
+  // Subtest G: the session's own pass cap (seq_limits; CUDA: a pageable K/V layer's ring of slots) bounds the lend's
   // width below the device's (max_prefill_rows 2048, which alone gives subtest A's one 1024-row pass): two 512-row
   // loaned passes, as the backend refuses a pass above it.
   {
@@ -3551,7 +3566,8 @@ void test_prefill_loans_exec(const std::string& model_path) {
     g_loan_mock.seq_max_rows = 512;
     Engine e;
     std::string err;
-    check(e.load(model_path, make_opts("auto"), &err), "loan subtest G load: " + err);
+    check(e.load(model_path, make_opts("auto"), &err), "lend subtest G load: " + err);
+    fund_loan_device();
     price_lifecycle_loan(e);
     g_loan_mock.prefill_calls.clear();
     GenerateResult r{};
@@ -3560,9 +3576,9 @@ void test_prefill_loans_exec(const std::string& model_path) {
     for (const auto& c : g_loan_mock.prefill_calls) within = within && c.rows <= 512;
     check(same_tokens(got, want_1024) && within && g_loan_mock.prefill_calls.size() == 2 &&
               g_loan_mock.prefill_calls[0].is_loan && g_loan_mock.prefill_calls[0].rows == 512,
-          "loan subtest G: the session's 512-row cap gives two 512-row loaned passes, the no-loan tokens");
+          "lend subtest G: the session's 512-row cap gives two 512-row loaned passes, the no-lend tokens");
     check(g_loan_mock.current_experts == 2 && g_loan_mock.loan_plans_live == 0 && !e.prefill_loan_active(),
-          "loan subtest G: restored base experts and freed loan plan");
+          "lend subtest G: restored base experts and freed lend plan");
   }
 
   // A full first pass feeds the price before progress, unless another generation lived during that pass.
@@ -3673,7 +3689,7 @@ void test_prefill_loans_exec(const std::string& model_path) {
       if (c.seed_moved)
         check((!g_loan_mock.residency_history.empty()) == *c.seed_moved, "residency seed cache follows the link");
       if (c.oom_above && ran_wide)
-        check(g_loan_mock.moves.find("x+") != std::string::npos, "the widest temporary workspace was refused");
+        check(g_loan_mock.moves.find("x-") != std::string::npos, "the widest temporary workspace was refused");
       if (!c.loan_rows.empty()) {
         std::vector<int> timed;
         for (const auto& call : g_loan_mock.prefill_calls)
@@ -3785,7 +3801,7 @@ void test_prefill_loans_exec(const std::string& model_path) {
     }
     check(threw && g_loan_mock.live_sessions == 0 && g_loan_mock.loan_plans_live == 0 &&
               g_loan_mock.current_experts == 2 && !g_loan_mock.keeping &&
-              g_loan_mock.moves.ends_with(after_shrink ? "s+g+" : "s+l+f+g+"),
+              g_loan_mock.moves.ends_with(after_shrink ? "s-g-" : "s-l-f-g-"),
           after_shrink ? "loan probe returns the first shrink when its memory query throws"
                        : "loan probe frees the temporary plan and scratch sequence and returns the lend on allocation failure");
   }
