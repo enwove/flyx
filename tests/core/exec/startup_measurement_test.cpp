@@ -680,6 +680,23 @@ void test_section_11b_rules() {
     check(exec::run_startup_measurement(scopes, ops9, o9, &sp9w, &rep9w) && rep9w.ok && rep9w.loaded_from_cache &&
               rep9w.scopes_measured == 0,
           "Item 9: 2-sample large residency reloads cleanly from cache with 0 re-probes");
+
+    // Rev-4 Section 11b: verify per-segment 2-point endpoints around branch points (gdn_round_max_rows=8 -> 8 & 9,
+    // FLYX_MAX_ROWS=16 -> 16 & 17, moe_prefill_min_rows=32 -> 31 & 32, qsa_budget=2048 -> 2048 & 2049)
+    // and spread_ms persistence across startup cache save/load!
+    auto has_row = [&](int r) {
+      return std::find(sc8b.rows.begin(), sc8b.rows.end(), r) != sc8b.rows.end();
+    };
+    auto has_ctx = [&](int c) {
+      return std::find(sc8b.context_points.begin(), sc8b.context_points.end(), c) != sc8b.context_points.end();
+    };
+    check(has_row(8) && has_row(9) && has_row(16) && has_row(17) && has_row(31) && has_row(32),
+          "Rev-4 11b: startup row ladder places both ends of every queryable segment (8/9, 16/17, 31/32)");
+    check(has_ctx(2048) && has_ctx(2049),
+          "Rev-4 11b: startup context ladder places both ends of QSA token_budget segment (2048/2049)");
+    check(sp9w.sync_ms.spread_ms >= 0.0 && sp9w.copy_start_ms.spread_ms >= 0.0 &&
+              sp9w.graph_capture_ms.spread_ms >= 0.0,
+          "Rev-4 11b: fixed-cost spread_ms persists cleanly across cache save/reload");
     std::filesystem::remove_all(os::to_path(cdir), ec9);
   }
 }

@@ -94,6 +94,26 @@ bool prior_matches_snapshot(const MemoryNeeded::CandidateQuote& q, const ApplyBa
   return true;
 }
 
+bool check_host_headroom(const ApplyBackend::Snapshot& snap, uint64_t check_pinned, uint64_t pageable_bytes,
+                         const char* pinned_unknown_msg, const char* pinned_short_msg,
+                         const char* pageable_short_msg, std::string* refuse_reason) {
+  if (check_pinned > 0) {
+    if (!snap.host_pinned_free) {
+      if (refuse_reason) *refuse_reason = pinned_unknown_msg;
+      return false;
+    }
+    if (*snap.host_pinned_free != UINT64_MAX && check_pinned > *snap.host_pinned_free) {
+      if (refuse_reason) *refuse_reason = pinned_short_msg;
+      return false;
+    }
+  }
+  if (*snap.host_pageable_free != UINT64_MAX && pageable_bytes > *snap.host_pageable_free) {
+    if (refuse_reason) *refuse_reason = pageable_short_msg;
+    return false;
+  }
+  return true;
+}
+
 void publish_from_snapshot(const ApplyBackend::Snapshot& snap, const std::string& reason, ApplyResult* out) {
   out->status = ApplyStatus::applied;
   out->reason = reason;
@@ -237,31 +257,17 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
             req.reservation.pinned_ram_bytes > need->pinned ? req.reservation.pinned_ram_bytes - need->pinned : 0;
         const uint64_t check_pinned =
             need->new_pinned > UINT64_MAX - extra_pinned_res ? UINT64_MAX : need->new_pinned + extra_pinned_res;
-        if (check_pinned > 0) {
-          if (!before->host_pinned_free) {
-            if (refuse_reason) {
-              *refuse_reason = is_settle ? "settle pinned headroom unknown"
-                                         : (req.reservation.pre_open ? "pre-open pinned headroom unknown"
-                                                                     : "pinned headroom unknown");
-            }
-            return false;
-          }
-          if (*before->host_pinned_free != UINT64_MAX && check_pinned > *before->host_pinned_free) {
-            if (refuse_reason) {
-              *refuse_reason = is_settle ? "settle pinned headroom short"
-                                         : (req.reservation.pre_open ? "pre-open pinned headroom short"
-                                                                     : "pinned headroom short");
-            }
-            return false;
-          }
-        }
-        if (*before->host_pageable_free != UINT64_MAX &&
-            req.reservation.pageable_ram_bytes > *before->host_pageable_free) {
-          if (refuse_reason) {
-            *refuse_reason = is_settle ? "settle pageable headroom short"
-                                       : (req.reservation.pre_open ? "pre-open pageable headroom short"
-                                                                   : "pageable headroom short");
-          }
+        const char* pinned_unknown_msg =
+            is_settle ? "settle pinned headroom unknown"
+                      : (req.reservation.pre_open ? "pre-open pinned headroom unknown" : "pinned headroom unknown");
+        const char* pinned_short_msg =
+            is_settle ? "settle pinned headroom short"
+                      : (req.reservation.pre_open ? "pre-open pinned headroom short" : "pinned headroom short");
+        const char* pageable_short_msg =
+            is_settle ? "settle pageable headroom short"
+                      : (req.reservation.pre_open ? "pre-open pageable headroom short" : "pageable headroom short");
+        if (!check_host_headroom(*before, check_pinned, req.reservation.pageable_ram_bytes, pinned_unknown_msg,
+                                 pinned_short_msg, pageable_short_msg, refuse_reason)) {
           return false;
         }
 
@@ -462,7 +468,7 @@ PreparedReturnApply prepare_return_apply_request(const ReturnHandoffInput& in, c
                 std::to_string(in.outward_result.published_quote_version) + ", got " +
                 std::to_string(snap->quote_version));
   }
-  if (!snap->device_free || !snap->host_pinned_free || !snap->host_pageable_free) {
+  if (!snap->device_free || !snap->host_pageable_free) {
     return fail("backend post-outward snapshot missing live memory headroom");
   }
 
@@ -499,11 +505,11 @@ PreparedReturnApply prepare_return_apply_request(const ReturnHandoffInput& in, c
   }
   const auto need = q.memory_to_reserve(&fit_err);
   if (!need) return fail("post-outward return reservation invalid: " + fit_err);
-  if (*snap->host_pinned_free != UINT64_MAX && need->pinned > *snap->host_pinned_free) {
-    return fail("post-outward return pinned headroom short");
-  }
-  if (*snap->host_pageable_free != UINT64_MAX && need->pageable > *snap->host_pageable_free) {
-    return fail("post-outward return pageable headroom short");
+  std::string host_err;
+  if (!check_host_headroom(*snap, need->new_pinned, need->pageable, "post-outward return pinned headroom unknown",
+                           "post-outward return pinned headroom short",
+                           "post-outward return pageable headroom short", &host_err)) {
+    return fail(host_err);
   }
 
   out.quote = q;

@@ -730,8 +730,11 @@ int startup_measure_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, fl
       if (m->need.max_loop_rank > 0) res_state.loop_n = 1;
       if (use_batch_block && s2_opt.has_value()) {
         const int gdn_max = sm90_or_newer() ? 8 : 0;
-        const bool gdn_non_round = std::holds_alternative<GdnBlock>(blk) && gdn_max > 0 && R > gdn_max + 1;
-        const int r0 = gdn_non_round ? (R - 1) : (R / 2);
+        const bool gdn_single_seq_non_round =
+            std::holds_alternative<GdnBlock>(blk) && gdn_max > 0 && R == gdn_max + 1;
+        const bool gdn_non_round =
+            std::holds_alternative<GdnBlock>(blk) && gdn_max > 0 && R > gdn_max + 1;
+        const int r0 = gdn_single_seq_non_round ? R : (gdn_non_round ? (R - 1) : (R / 2));
         const int r1 = R - r0;
         Pass ps0{};
         ps0.p = &dummy_plan;
@@ -741,13 +744,18 @@ int startup_measure_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, fl
         ps0.v = rv;
         ps0.res = &res_state;
         if (with_probe) ps0.stage_probe = {&StageCollector::on_enter, &collector};
-        Pass ps1 = ps0;
-        ps1.s = &(*s2_opt);
-        ps1.rows = r1;
-        ps1.stage_probe = {};
         BatchPass bp;
-        bp.seq = {ps0, ps1};
-        bp.first = {0, r0};
+        if (r1 > 0) {
+          Pass ps1 = ps0;
+          ps1.s = &(*s2_opt);
+          ps1.rows = r1;
+          ps1.stage_probe = {};
+          bp.seq = {ps0, ps1};
+          bp.first = {0, r0};
+        } else {
+          bp.seq = {ps0};
+          bp.first = {0};
+        }
         bp.v = rv;
         bp.rows = R;
         if (with_probe) CK(cudaEventRecord(block_begin, s.st));

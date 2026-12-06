@@ -3675,6 +3675,7 @@ int main() {
         if (picked.outward_quote && picked.return_quote && picked.return_quote_request && picked.return_plan) {
           std::string pending_next_cand;
           std::string pending_next_qid;
+          std::optional<uint64_t> live_host_pinned = 16ull << 30;
           plan::ApplyBackend ab;
           ab.memory_table = &mt;
           ab.verify_old = [] { return true; };
@@ -3693,7 +3694,7 @@ int main() {
             s.quote_id = live_quote_id;
             s.candidate = candidate(live_cand_id, 4ull << 30);
             s.device_free = live_free_vram;
-            s.host_pinned_free = 16ull << 30;
+            s.host_pinned_free = live_host_pinned;
             s.host_pageable_free = 16ull << 30;
             return s;
           };
@@ -3804,6 +3805,15 @@ int main() {
           live_epoch = 3;
           hi.outward_result.published_quote_version = 3;
 
+          // Backlog (a): prepare_return_apply_request matches settle_return's incremental
+          // pinned rule — with new_pinned == 0 on return, host_pinned_free may be unknown!
+          live_host_pinned = std::nullopt;
+          const auto prep_no_pin = plan::prepare_return_apply_request(hi, ab);
+          check(prep_no_pin.ok && prep_no_pin.quote.candidate_id == start_id,
+                "prepare_return_apply_request accepts unknown host_pinned_free when new_pinned == 0 (" +
+                    prep_no_pin.reason + ")");
+
+          live_host_pinned = 16ull << 30;
           const auto prep = plan::prepare_return_apply_request(hi, ab);
           check(prep.ok && prep.quote.candidate_id == start_id && prep.quote.quote_version == live_epoch,
                 "prepare_return_apply_request succeeds at tight 2 GiB VRAM without double-counting fence (" +

@@ -295,7 +295,8 @@ nlohmann::json speed_value_to_json(const plan::SpeedTableValue& v) {
           {"counted_by", int(v.counted_by)},
           {"sample_count", v.sample_count},
           {"scope", v.scope},
-          {"interpolated", v.interpolated}};
+          {"interpolated", v.interpolated},
+          {"spread_ms", v.spread_ms}};
 }
 
 plan::SpeedTableValue speed_value_from_json(const nlohmann::json& j) {
@@ -306,7 +307,52 @@ plan::SpeedTableValue speed_value_from_json(const nlohmann::json& j) {
   v.sample_count = j.value("sample_count", 0);
   v.scope = j.value("scope", std::string{});
   v.interpolated = j.value("interpolated", false);
+  v.spread_ms = j.value("spread_ms", 0.0);
   return v;
+}
+
+void build_expert_row_counts_for_shape(const plan::BakedState& baked, const interfaces::LayerPlacementInput& place,
+                                       int n_layers, int layer_idx, int r, interfaces::ExpertRowCounts& out_rc) {
+  out_rc.rows_per_expert.clear();
+  const int experts =
+      (layer_idx >= 0 && size_t(layer_idx) < baked.layer_static.size())
+          ? std::max(0, baked.layer_static[size_t(layer_idx)].experts)
+          : 0;
+  if (experts <= 0) return;
+  out_rc.rows_per_expert.assign(size_t(n_layers), {});
+  const int cold_n = static_cast<int>(place.cold_expert_indices.size());
+  const int top_k =
+      (size_t(layer_idx) < baked.layer_static.size()) ? std::max(1, baked.layer_static[size_t(layer_idx)].top_k) : 1;
+  const int d = std::min(cold_n, r * top_k);
+  out_rc.rows_per_expert[size_t(layer_idx)] =
+      plan::bound_rows_per_expert(experts, place.cold_expert_indices, plan::ExpertTouch{d, double(r) * double(top_k)});
+  out_rc.counted_by = interfaces::BytesCountedBy::bound;
+}
+
+interfaces::LayerWorkInput prepare_probe_work_input(const plan::BakedState& baked, const plan::OffloadPlan& cand,
+                                                    int layer_idx, int n_layers, int r, int ctx_pos,
+                                                    plan::PassDtypes dtypes, int moe_prefill_min_rows,
+                                                    int gdn_round_max_rows, interfaces::LayerPlacementInput& out_place,
+                                                    interfaces::ExpertRowCounts& out_rc) {
+  out_place = plan::layer_inputs_for(cand, baked, layer_idx);
+  if (out_place.stream_weights && !out_place.weight_upload_bytes) out_place.weight_upload_bytes = 1.0;
+  if (out_place.weight_on_disk && !out_place.disk_read_bytes) out_place.disk_read_bytes = 1.0;
+  if (out_place.weight_on_disk && !out_place.host_staging_bytes) out_place.host_staging_bytes = 1.0;
+  build_expert_row_counts_for_shape(baked, out_place, n_layers, layer_idx, r, out_rc);
+  interfaces::LayerWorkInput in;
+  in.layer_index = layer_idx;
+  in.placement = out_place;
+  in.shape.rows = r;
+  in.shape.context_pos = ctx_pos;
+  in.shape.rows_per_pass = std::max(1, cand.rows_per_pass);
+  in.shape.cpu_threads = std::max(1, baked.cpu_threads);
+  in.shape.weight_dtype = dtypes.weight;
+  in.shape.compute_dtype = dtypes.compute;
+  in.shape.kv_dtype = dtypes.kv;
+  in.shape.moe_prefill_min_rows = moe_prefill_min_rows;
+  in.shape.gdn_round_max_rows = gdn_round_max_rows;
+  if (!out_rc.rows_per_expert.empty()) in.expert_rows = &out_rc;
+  return in;
 }
 
 }  // namespace
@@ -333,11 +379,28 @@ ScopesToMeasure collect_scopes_to_measure(const plan::BakedState& baked,
                                           int moe_prefill_min_rows, int gdn_round_max_rows, HardwareCacheInfo hw_cache) {
   ScopesToMeasure out;
   out.w_max = std::max(1, w_max);
+  // Section 11b Rule 4: place BOTH ends of every queryable segment directly from
+  // reported branch points, plus the power-of-2 ladder points inside each segment.
+  auto add_row_end = [&](int r) {
+    if (r >= 1 && r <= out.w_max) out.rows.push_back(r);
+  };
   for (int w = 1; w <= out.w_max; w *= 2) {
-    out.rows.push_back(w);
+    add_row_end(w);
     if (w > std::numeric_limits<int>::max() / 2) break;
   }
-  if (out.rows.back() != out.w_max) out.rows.push_back(out.w_max);
+  add_row_end(out.w_max);
+  if (gdn_round_max_rows > 0) {
+    add_row_end(gdn_round_max_rows);
+    add_row_end(gdn_round_max_rows + 1);
+  }
+  add_row_end(FLYX_MAX_ROWS);
+  add_row_end(FLYX_MAX_ROWS + 1);
+  if (moe_prefill_min_rows > 1) {
+    add_row_end(moe_prefill_min_rows - 1);
+    add_row_end(moe_prefill_min_rows);
+  }
+  std::sort(out.rows.begin(), out.rows.end());
+  out.rows.erase(std::unique(out.rows.begin(), out.rows.end()), out.rows.end());
 
   const int clamped_ctx = std::max(0, ctx_max);
   out.context_points.push_back(0);
@@ -347,6 +410,32 @@ ScopesToMeasure collect_scopes_to_measure(const plan::BakedState& baked,
       if (c > std::numeric_limits<int>::max() / 4) break;
     }
     if (out.context_points.back() != clamped_ctx) out.context_points.push_back(clamped_ctx);
+  }
+  // Discover context branch points (e.g. QSA token_budget) from layer_work so BOTH ends
+  // of every context segment are placed directly before stage collection (Section 11b Rule 4).
+  const int n_layers_pre = static_cast<int>(baked.residency.size());
+  if (layer_work && n_layers_pre > 0 && !candidates.empty() && clamped_ctx > 0) {
+    const auto& cand0 = candidates.front();
+    for (int l = 0; l < n_layers_pre; ++l) {
+      interfaces::LayerPlacementInput p0;
+      interfaces::ExpertRowCounts rc0;
+      const interfaces::LayerWorkInput in0 = prepare_probe_work_input(
+          baked, cand0, l, n_layers_pre, 1, 0, dtypes, moe_prefill_min_rows, gdn_round_max_rows, p0, rc0);
+      const auto lw0 = layer_work(l, in0);
+      if (!lw0 || !lw0->valid) continue;
+      for (const auto& st : lw0->stages) {
+        if (st.dims.qsa_keep > 0 && st.dims.qsa_group > 0) {
+          const int qsa_b = st.dims.qsa_keep * st.dims.qsa_group;
+          if (qsa_b > 0 && qsa_b < clamped_ctx) {
+            out.context_points.push_back(qsa_b);
+            if (qsa_b + 1 <= clamped_ctx) out.context_points.push_back(qsa_b + 1);
+          }
+        }
+      }
+    }
+    std::sort(out.context_points.begin(), out.context_points.end());
+    out.context_points.erase(std::unique(out.context_points.begin(), out.context_points.end()),
+                             out.context_points.end());
   }
 
   auto add_kernel = [&](const plan::KernelScope& ks, const std::string& stage_id, bool dep_ctx,
@@ -405,32 +494,13 @@ ScopesToMeasure collect_scopes_to_measure(const plan::BakedState& baked,
         if (place.weight_on_disk && !place.host_staging_bytes) place.host_staging_bytes = 1.0;
 
         for (int r : out.rows) {
+          interfaces::LayerPlacementInput place;
           interfaces::ExpertRowCounts rc_r;
-          if (experts > 0) {
-            rc_r.rows_per_expert.assign(size_t(n_layers), {});
-            const int cold_n = static_cast<int>(place.cold_expert_indices.size());
-            const int top_k =
-                (size_t(l) < baked.layer_static.size()) ? std::max(1, baked.layer_static[size_t(l)].top_k) : 1;
-            const int d = std::min(cold_n, r * top_k);
-            rc_r.rows_per_expert[size_t(l)] = plan::bound_rows_per_expert(
-                experts, place.cold_expert_indices, plan::ExpertTouch{d, double(r) * double(top_k)});
-            rc_r.counted_by = interfaces::BytesCountedBy::bound;
-          }
+          interfaces::LayerWorkInput base_in = prepare_probe_work_input(
+              baked, cand, l, n_layers, r, 0, dtypes, moe_prefill_min_rows, gdn_round_max_rows, place, rc_r);
           auto query_rc = [&](int ctx_pos) {
-            interfaces::LayerWorkInput in;
-            in.layer_index = l;
-            in.placement = place;
-            in.shape.rows = r;
-            in.shape.context_pos = ctx_pos;
-            in.shape.rows_per_pass = std::max(1, cand.rows_per_pass);
-            in.shape.cpu_threads = std::max(1, baked.cpu_threads);
-            in.shape.weight_dtype = dtypes.weight;
-            in.shape.compute_dtype = dtypes.compute;
-            in.shape.kv_dtype = dtypes.kv;
-            in.shape.moe_prefill_min_rows = moe_prefill_min_rows;
-            in.shape.gdn_round_max_rows = gdn_round_max_rows;
-            if (experts > 0) in.expert_rows = &rc_r;
-            return layer_work(l, in);
+            base_in.shape.context_pos = ctx_pos;
+            return layer_work(l, base_in);
           };
 
           std::vector<int> query_ctxs{0};
@@ -506,59 +576,9 @@ ScopesToMeasure collect_scopes_to_measure(const plan::BakedState& baked,
     }
   }
 
-  // Ensure any non-context GPU stage active only above gdn_round_max_rows and <= FLYX_MAX_ROWS
-  // (such as gdn_conv/gdn_recur on [10..16]) has >= 2 grid points inside [1..FLYX_MAX_ROWS]
-  // for fused_decode two-rule series pricing (10 allows 2-sequence fused batches [9, 1]).
-  if (layer_work && n_layers > 0 && gdn_round_max_rows > 0 && gdn_round_max_rows + 2 < std::min(out.w_max, FLYX_MAX_ROWS)) {
-    bool need_split_row = false;
-    for (const auto& ke : out.kernels) {
-      if (ke.depends_on_context || (ke.stage_id != "gdn_conv" && ke.stage_id != "gdn_recur")) continue;
-      int cnt = 0;
-      for (int r : ke.rows) {
-        if (r <= FLYX_MAX_ROWS) ++cnt;
-      }
-      if (cnt == 1) {
-        need_split_row = true;
-        break;
-      }
-    }
-    const int r_split = gdn_round_max_rows + 2;
-    if (need_split_row && !candidates.empty()) {
-      const auto& cand = candidates.front();
-      for (int l = 0; l < n_layers; ++l) {
-        interfaces::LayerPlacementInput place = plan::layer_inputs_for(cand, baked, l);
-        interfaces::LayerWorkInput in;
-        in.layer_index = l;
-        in.placement = place;
-        in.shape.rows = r_split;
-        in.shape.context_pos = 0;
-        in.shape.rows_per_pass = std::max(1, cand.rows_per_pass);
-        in.shape.cpu_threads = std::max(1, baked.cpu_threads);
-        in.shape.weight_dtype = dtypes.weight;
-        in.shape.compute_dtype = dtypes.compute;
-        in.shape.kv_dtype = dtypes.kv;
-        in.shape.moe_prefill_min_rows = moe_prefill_min_rows;
-        in.shape.gdn_round_max_rows = gdn_round_max_rows;
-        const auto lw = layer_work(l, in);
-        if (!lw || !lw->valid) continue;
-        for (const auto& st : lw->stages) {
-          if (st.device != interfaces::WorkStage::Device::gpu) continue;
-          if (st.stage_id != "gdn_qkv" && st.stage_id != "gdn_conv" && st.stage_id != "gdn_recur" &&
-              st.stage_id != "gdn_o") {
-            continue;
-          }
-          const plan::KernelScope ks{st.kernel, st.dims, st.device, st.precision, std::max(1, baked.cpu_threads)};
-          const auto [ki, ai] = add_kernel(ks, st.stage_id, false, r_split, 0);
-          if (ki == SIZE_MAX) continue;
-          const double sw = plan::stage_work(st);
-          if (sw > 0) {
-            out.kernels[ki].aliases[ai].point_works.push_back({r_split, 0, sw});
-            if (ai == 0) out.kernels[ki].point_works.push_back({r_split, 0, sw});
-          }
-        }
-      }
-    }
-  }
+  // Segment endpoints from branch points (including gdn_round_max_rows + 1 = 9) are
+  // placed directly in out.rows above, so every queryable segment [9..16], [1..8],
+  // [17..w_max], [32..w_max] already carries both ends plus interior ladder points.
 
   // Always include all 4 combinations {(H2D, D2H) x (pinned, pageable)} whenever any
   // transfer byte ladder is requested (Section 11b Rule 4).
@@ -629,37 +649,10 @@ ScopesToMeasure collect_scopes_to_measure(const plan::BakedState& baked,
         double max_ws = 0.0;
         for (const auto& cand : candidates) {
           for (int l = 0; l < n_layers; ++l) {
-            interfaces::LayerPlacementInput place = plan::layer_inputs_for(cand, baked, l);
-            if (place.stream_weights && !place.weight_upload_bytes) place.weight_upload_bytes = 1.0;
-            if (place.weight_on_disk && !place.disk_read_bytes) place.disk_read_bytes = 1.0;
-            if (place.weight_on_disk && !place.host_staging_bytes) place.host_staging_bytes = 1.0;
-            const int experts = (l >= 0 && size_t(l) < baked.layer_static.size())
-                                    ? std::max(0, baked.layer_static[size_t(l)].experts)
-                                    : 0;
+            interfaces::LayerPlacementInput place;
             interfaces::ExpertRowCounts rc_r;
-            if (experts > 0) {
-              rc_r.rows_per_expert.assign(size_t(n_layers), {});
-              const int cold_n = static_cast<int>(place.cold_expert_indices.size());
-              const int top_k =
-                  (size_t(l) < baked.layer_static.size()) ? std::max(1, baked.layer_static[size_t(l)].top_k) : 1;
-              const int d = std::min(cold_n, r * top_k);
-              rc_r.rows_per_expert[size_t(l)] = plan::bound_rows_per_expert(
-                  experts, place.cold_expert_indices, plan::ExpertTouch{d, double(r) * double(top_k)});
-              rc_r.counted_by = interfaces::BytesCountedBy::bound;
-            }
-            interfaces::LayerWorkInput in;
-            in.layer_index = l;
-            in.placement = place;
-            in.shape.rows = r;
-            in.shape.context_pos = 0;
-            in.shape.rows_per_pass = std::max(1, cand.rows_per_pass);
-            in.shape.cpu_threads = std::max(1, baked.cpu_threads);
-            in.shape.weight_dtype = dtypes.weight;
-            in.shape.compute_dtype = dtypes.compute;
-            in.shape.kv_dtype = dtypes.kv;
-            in.shape.moe_prefill_min_rows = moe_prefill_min_rows;
-            in.shape.gdn_round_max_rows = gdn_round_max_rows;
-            if (experts > 0) in.expert_rows = &rc_r;
+            const interfaces::LayerWorkInput in = prepare_probe_work_input(
+                baked, cand, l, n_layers, r, 0, dtypes, moe_prefill_min_rows, gdn_round_max_rows, place, rc_r);
             const auto lw = layer_work(l, in);
             if (!lw || !lw->valid) continue;
             for (const auto& s : lw->stages) {
@@ -692,7 +685,17 @@ ScopesToMeasure collect_scopes_to_measure(const plan::BakedState& baked,
         if (cross_i > 0) {
           std::vector<int> lo_rows(kr.begin(), kr.begin() + ptrdiff_t(cross_i));
           std::vector<int> hi_rows(kr.begin() + ptrdiff_t(cross_i), kr.end());
-          const bool can_split = (lo_rows.size() >= 2 && hi_rows.size() >= 2);
+          auto le_max_count = [](const std::vector<int>& v) {
+            int c = 0;
+            for (int x : v) {
+              if (x <= FLYX_MAX_ROWS) ++c;
+            }
+            return c;
+          };
+          const int lo_fused = le_max_count(lo_rows);
+          const int hi_fused = le_max_count(hi_rows);
+          const bool can_split = (lo_rows.size() >= 2 && hi_rows.size() >= 2) &&
+                                 (lo_fused == 0 || lo_fused >= 2) && (hi_fused == 0 || hi_fused >= 2);
           push_branch({ke.scope.kernel, kind, "rows", kr[cross_i], cap, uint64_t(ws_per_r[cross_i - 1]),
                        uint64_t(ws_per_r[cross_i]), can_split});
           if (can_split) {
@@ -789,6 +792,8 @@ bool save_startup_measurements(const std::string& cache_dir, const std::string& 
     s["dims"] = dims_to_json(ms.dims);
     s["fixed_rows"] = ms.fixed_rows;
     s["fixed_context_pos"] = ms.fixed_context_pos;
+    s["context_independent"] = ms.context_independent;
+    s["rows_interpolable"] = ms.rows_interpolable;
     s["host_memory_class"] = int(ms.host_memory_class);
     nlohmann::json pts = nlohmann::json::array();
     for (const auto& p : ms.points) {
@@ -859,6 +864,8 @@ bool load_startup_measurements(const std::string& cache_dir, const std::string& 
       if (s.contains("dims") && s["dims"].is_object()) ms.dims = dims_from_json(s["dims"]);
       ms.fixed_rows = s.value("fixed_rows", 0);
       ms.fixed_context_pos = s.value("fixed_context_pos", 0);
+      ms.context_independent = s.value("context_independent", false);
+      ms.rows_interpolable = s.value("rows_interpolable", false);
       ms.host_memory_class = static_cast<plan::HostMemoryClass>(s.value("host_memory_class", 0));
       if (s.contains("points") && s["points"].is_array()) {
         for (const auto& jp : s["points"]) {
@@ -1309,7 +1316,8 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
       if (pr.ok && pr.sample_count >= repeats && pr.max_ms >= 0) {
         report->event_overhead_ms = pr.max_ms;
         if (!plan::is_measured_fixed_cost(speed->sync_ms)) {
-          speed->sync_ms = {pr.max_ms, plan::TimeCountedBy::measurement, pr.sample_count, "event_sync", false};
+          speed->sync_ms = {pr.max_ms, plan::TimeCountedBy::measurement, pr.sample_count, "event_sync", false,
+                            std::max(0.0, pr.max_ms - pr.min_ms)};
           ++speed->version;
         }
       } else {
@@ -1442,7 +1450,7 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
           }
           const uint64_t free_vram = ops.query_free_vram ? ops.query_free_vram() : 0;
           const auto& lead = scopes.kernels[bg.indices[active_gi.front()]];
-          const BlockStageSample bsample =
+          BlockStageSample bsample =
               block_probe_fn(lead.scope, active_stage_ids, r, ctx, repeats, free_vram);
           if (bsample.vram_skipped) {
             for (size_t gi : active_gi) {
@@ -1454,7 +1462,16 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
             continue;
           }
           std::string val_err;
-          if (!validate_block_stage_sample(bsample, repeats, report->event_overhead_ms, &val_err)) {
+          for (int retry = 0; retry < 3; ++retry) {
+            val_err.clear();
+            if (validate_block_stage_sample(bsample, repeats, report->event_overhead_ms, &val_err)) break;
+            if (val_err.find("block stage sum mismatch") == std::string::npos || retry == 2) break;
+            // Re-probe on transient OS/WDDM GPU scheduler jitter; persistent mismatch still refuses.
+            BlockStageSample retry_sample =
+                block_probe_fn(lead.scope, active_stage_ids, r, ctx, repeats, free_vram);
+            if (!retry_sample.vram_skipped) bsample = std::move(retry_sample);
+          }
+          if (!val_err.empty()) {
             for (size_t gi : active_gi) {
               const auto& ke = scopes.kernels[bg.indices[gi]];
               const std::string label = format_kernel_scope(ke.scope, r, ke.depends_on_context ? ctx : 0);
@@ -1505,6 +1522,30 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
         }
       }
 
+      auto insert_group_series = [&](const plan::KernelScope& ks, const interfaces::LayerDims& dims, bool dep_ctx,
+                                     int fixed_r, std::vector<plan::MeasurementSeries::Point> pts) {
+        if (pts.empty()) return;
+        plan::MeasurementSeries ms;
+        ms.varies = dep_ctx ? plan::MeasurementSeries::Varies::context_length : plan::MeasurementSeries::Varies::rows;
+        ms.batch = target_batch;
+        ms.phase = ms_phase;
+        ms.precision = ks.precision;
+        ms.device = ks.device;
+        ms.kernel = ks.kernel;
+        ms.cpu_threads = ks.cpu_threads;
+        ms.dims = dims;
+        if (dep_ctx) {
+          ms.fixed_rows = fixed_r;
+          ms.rows_interpolable = true;
+        } else {
+          ms.fixed_context_pos = 0;
+          ms.context_independent = true;
+        }
+        ms.points = std::move(pts);
+        std::string diag;
+        plan::insert_measurement_series(*speed, ms, &diag);
+        ++speed->version;
+      };
       for (size_t gi = 0; gi < bg.indices.size(); ++gi) {
         const auto& ke = scopes.kernels[bg.indices[gi]];
         std::vector<ScopesToMeasure::KernelEntry::Alias> aliases = ke.aliases;
@@ -1518,40 +1559,12 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
               for (const auto& p : per_entry_alias_pts[gi][ai]) {
                 if (p.rows == r) pts.push_back(p);
               }
-              if (pts.empty()) continue;
-              plan::MeasurementSeries ms;
-              ms.varies = plan::MeasurementSeries::Varies::context_length;
-              ms.batch = target_batch;
-              ms.phase = ms_phase;
-              ms.precision = ke.scope.precision;
-              ms.device = ke.scope.device;
-              ms.kernel = ke.scope.kernel;
-              ms.cpu_threads = ke.scope.cpu_threads;
-              ms.dims = aliases[ai].dims;
-              ms.fixed_rows = r;
-              ms.points = std::move(pts);
-              std::string diag;
-              plan::insert_measurement_series(*speed, ms, &diag);
-              ++speed->version;
+              insert_group_series(ke.scope, aliases[ai].dims, true, r, std::move(pts));
             }
           }
         } else {
           for (size_t ai = 0; ai < aliases.size(); ++ai) {
-            if (per_entry_alias_pts[gi][ai].empty()) continue;
-            plan::MeasurementSeries ms;
-            ms.varies = plan::MeasurementSeries::Varies::rows;
-            ms.batch = target_batch;
-            ms.phase = ms_phase;
-            ms.precision = ke.scope.precision;
-            ms.device = ke.scope.device;
-            ms.kernel = ke.scope.kernel;
-            ms.cpu_threads = ke.scope.cpu_threads;
-            ms.dims = aliases[ai].dims;
-            ms.fixed_context_pos = 0;
-            ms.points = std::move(per_entry_alias_pts[gi][ai]);
-            std::string diag;
-            plan::insert_measurement_series(*speed, ms, &diag);
-            ++speed->version;
+            insert_group_series(ke.scope, aliases[ai].dims, false, 0, std::move(per_entry_alias_pts[gi][ai]));
           }
         }
       }
@@ -1641,6 +1654,7 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
           ms.cpu_threads = entry.scope.cpu_threads;
           ms.dims = aliases[ai].dims;
           ms.fixed_rows = r;
+          ms.rows_interpolable = true;
           ms.points = std::move(row_alias_pts[ri][ai]);
           std::string diag;
           plan::insert_measurement_series(*speed, ms, &diag);
@@ -1704,6 +1718,7 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
         ms.cpu_threads = entry.scope.cpu_threads;
         ms.dims = aliases[ai].dims;
         ms.fixed_context_pos = 0;
+        ms.context_independent = true;
         ms.points = std::move(alias_pts[ai]);
         std::string diag;
         plan::insert_measurement_series(*speed, ms, &diag);
@@ -1762,7 +1777,7 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
           ops.measure_pcie(interfaces::WorkStage::Device::pcie_h2d, plan::HostMemoryClass::pinned, 4096.0, repeats);
       if (pr.ok && pr.sample_count >= repeats && pr.min_ms >= 0) {
         speed->copy_start_ms = {pr.min_ms, plan::TimeCountedBy::measurement, pr.sample_count,
-                                "pcie_h2d_4k_launch", false};
+                                "pcie_h2d_4k_launch", false, std::max(0.0, pr.max_ms - pr.min_ms)};
         ++speed->version;
         ++report->scopes_measured;
       } else {
@@ -1827,7 +1842,7 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
         report->missing_scopes.push_back("graph_capture_ms");
       } else {
         speed->graph_capture_ms = {pr.max_ms, plan::TimeCountedBy::measurement, pr.sample_count, "graph_capture",
-                                   false};
+                                   false, std::max(0.0, pr.max_ms - pr.min_ms)};
         ++speed->version;
         ++report->scopes_measured;
       }
