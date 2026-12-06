@@ -10,6 +10,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <new>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -32,6 +33,24 @@
 
 using namespace flyx;
 using flyx::test::check;
+
+namespace {
+thread_local bool g_track_allocs = false;
+thread_local long g_tracked_alloc_count = 0;
+}  // namespace
+
+void* operator new(std::size_t n) {
+  if (g_track_allocs) ++g_tracked_alloc_count;
+  return std::malloc(n);
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void* operator new[](std::size_t n) {
+  if (g_track_allocs) ++g_tracked_alloc_count;
+  return std::malloc(n);
+}
+void operator delete[](void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
 
 namespace flyx::plan {
 struct MemoryTableTestAccess {
@@ -4014,6 +4033,656 @@ void default_off_parity() {
   check(e.new_planner_speed_table().measurement_series.empty(), "default-off: no injected speed table");
 }
 
+void blocking1_independent_transfer_terms() {
+  // Blocking 1: Load MUST carry and price EVERY applicable independent transfer
+  // term (PLE disk reads, PLE PCIe, vision PCIe, MTP PCIe, QSA PCIe, uncovered
+  // main-model PCIe, drafter PCIe) or refuse BEFORE open() (opens == 0).
+  auto clear_dev = [](plan::SpeedTable& st, interfaces::WorkStage::Device dev) {
+    st.measurement_series.erase(
+        std::remove_if(st.measurement_series.begin(), st.measurement_series.end(),
+                       [dev](const plan::MeasurementSeries& s) {
+                         return s.varies == plan::MeasurementSeries::Varies::bytes && s.device == dev;
+                       }),
+        st.measurement_series.end());
+  };
+
+  auto base_req = [](const std::filesystem::path& /*unused*/) {};
+  (void)base_req;
+
+  // Scenario 0 (item:374 verbatim): PLE disk reads (8192 B prefill, 4096 B decode on "nvme0")
+  // with NO measured disk rate -> refuses pre-open with opens == 0; succeeds when disk series added.
+  {
+    FakeRooms r;
+    r.n_layers = 2;
+    auto entries = dense_entries(2);
+    plan::MemoryEntry ple_e;
+    ple_e.layer = 0;
+    ple_e.table = 0;
+    ple_e.kind = plan::MemoryEntry::Kind::ple_part;
+    ple_e.location = plan::MemoryLocation::disk;
+    ple_e.bytes = 4096;
+    entries.push_back(ple_e);
+
+    auto be = fake_backend(r);
+    be.ple_quote = [](const plan::QuoteRequest&) {
+      plan::MemoryTable::PleQuote pq;
+      pq.disk_bytes = 4096;
+      pq.prefill_disk_reads = plan::MemoryNeeded::CandidateQuote::DiskRead{
+          8192, plan::MemoryNeeded::CandidateQuote::Phase::prefill,
+          plan::MemoryNeeded::CandidateQuote::BytesPer::pass,
+          plan::MemoryNeeded::CandidateQuote::BytesCountedBy::backend_formula, "nvme0", true};
+      pq.decode_disk_reads = plan::MemoryNeeded::CandidateQuote::DiskRead{
+          4096, plan::MemoryNeeded::CandidateQuote::Phase::decode,
+          plan::MemoryNeeded::CandidateQuote::BytesPer::round,
+          plan::MemoryNeeded::CandidateQuote::BytesCountedBy::backend_formula, "nvme0", true};
+      return pq;
+    };
+    LocalObservedTable tbl(be, entries);
+    TestMT::set_shape(tbl, plan::MemorySizeCalculator{});
+    auto opts = load_opts(1, true);
+    opts.gpu_layers = {2};
+    opts.base_rows = 256;
+    opts.max_rows = 256;
+
+    int opens = 0;
+    NewPlannerLoadRequest req;
+    req.table = &tbl;
+    req.candidates = opts;
+    req.base_layout = base_layout(8192);
+    req.speed = make_unit_speed(8192, 1024);
+    clear_dev(req.speed, interfaces::WorkStage::Device::disk);
+    set_test_workload(req, 256, 2);
+    req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&, std::optional<uint64_t>) -> int {
+      ++opens;
+      return 0;
+    };
+    req.teardown_open = []() {};
+    req.observe_opened = fake_observe_opened(r);
+    req.live_snapshot = [r]() {
+      auto s = fake_snapshot(r);
+      s.disk_staging_budget = 64ull << 20;
+      return s;
+    };
+    req.check_layer = all_layers_ready_cb(2);
+
+    const auto out_fail = run_observed_load(req);
+    check(!out_fail.ok && opens == 0,
+          "Blocking 1 (scenario 0): unmeasured PLE disk reads (8192/4096 on nvme0) refuse before open (" +
+              out_fail.refuse_reason + ")");
+    check(out_fail.refuse_reason.find("ple_") != std::string::npos &&
+              out_fail.refuse_reason.find("disk_reads") != std::string::npos,
+          "Blocking 1 (scenario 0): refusal names PLE disk reads: " + out_fail.refuse_reason);
+
+    add_transfer_points(req.speed, interfaces::WorkStage::Device::disk, plan::HostMemoryClass::pinned,
+                        {{4096.0, 1e6}, {8192.0, 1e6}});
+    opens = 0;
+    const auto out_ok = run_observed_load(req);
+    check(out_ok.ok && opens == 1,
+          "Blocking 1 (scenario 0 control): measured disk series allows PLE load in 1 open (" +
+              out_ok.refuse_reason + ")");
+  }
+
+  // Restored independent PCIe transfer term checks: PLE PCIe, vision PCIe, MTP PCIe,
+  // QSA PCIe, and uncovered main-model non-expert PCIe. Each must refuse pre-open when
+  // pcie_h2d lacks a measured series and succeed when covered.
+  enum class TermKind { ple_pcie, vision_pcie, mtp_pcie, qsa_pcie, main_non_expert_pcie };
+  for (const auto kind :
+       {TermKind::ple_pcie, TermKind::vision_pcie, TermKind::mtp_pcie, TermKind::qsa_pcie,
+        TermKind::main_non_expert_pcie}) {
+    FakeRooms r;
+    r.n_layers = 2;
+    auto entries = dense_entries(2);
+    if (kind == TermKind::ple_pcie) {
+      plan::MemoryEntry e;
+      e.layer = 0;
+      e.table = 0;
+      e.kind = plan::MemoryEntry::Kind::ple_part;
+      e.location = plan::MemoryLocation::pinned_ram;
+      e.bytes = 16384;
+      entries.push_back(e);
+    } else if (kind == TermKind::vision_pcie) {
+      plan::MemoryEntry e;
+      e.layer = 0;
+      e.kind = plan::MemoryEntry::Kind::vision_part;
+      e.location = plan::MemoryLocation::pinned_ram;
+      e.bytes = 32768;
+      entries.push_back(e);
+    } else if (kind == TermKind::mtp_pcie) {
+      plan::MemoryEntry e;
+      e.layer = 2;
+      e.kind = plan::MemoryEntry::Kind::mtp_layer;
+      e.location = plan::MemoryLocation::pinned_ram;
+      e.bytes = 16384;
+      entries.push_back(e);
+    }
+    auto be = fake_backend(r);
+    using Pcie = plan::MemoryNeeded::CandidateQuote::PcieTraffic;
+    using Phase = plan::MemoryNeeded::CandidateQuote::Phase;
+    using Per = plan::MemoryNeeded::CandidateQuote::BytesPer;
+    using CB = plan::MemoryNeeded::CandidateQuote::BytesCountedBy;
+    if (kind == TermKind::ple_pcie) {
+      be.ple_quote = [](const plan::QuoteRequest&) {
+        plan::MemoryTable::PleQuote pq;
+        pq.pinned_ram_bytes = 16384;
+        pq.prefill_pcie_traffic = Pcie{8192, Phase::prefill, Per::pass, CB::backend_formula, "", true};
+        pq.decode_pcie_traffic = Pcie{4096, Phase::decode, Per::round, CB::backend_formula, "", true};
+        return pq;
+      };
+    } else if (kind == TermKind::vision_pcie) {
+      be.vision_quote = [](const plan::QuoteRequest&) {
+        plan::MemoryTable::VisionQuote vq;
+        vq.pinned_ram_bytes = 32768;
+        vq.prefill_pcie_traffic = Pcie{16384, Phase::prefill, Per::pass, CB::backend_formula, "", true};
+        return vq;
+      };
+    } else if (kind == TermKind::mtp_pcie) {
+      be.mtp_quote = [](const plan::QuoteRequest&) {
+        plan::MemoryTable::MtpQuote mq;
+        mq.pinned_ram_bytes = 16384;
+        mq.bills.prefill_kv_bytes = 4096;
+        mq.bills.decode_kv_bytes = 2048;
+        mq.bills.decode_predict_bytes = 2048;
+        mq.prefill_context_pcie_traffic = Pcie{4096, Phase::prefill, Per::pass, CB::backend_formula, "", true};
+        mq.decode_context_pcie_traffic = Pcie{2048, Phase::decode, Per::round, CB::backend_formula, "", true};
+        mq.decode_predict_pcie_traffic = Pcie{2048, Phase::decode, Per::round, CB::backend_formula, "", true};
+        return mq;
+      };
+    } else if (kind == TermKind::qsa_pcie) {
+      be.seq_size = [r](const plan::QuoteRequest& q) -> std::optional<flyx_seq_size> {
+        flyx_seq_size s{};
+        s.device = r.sess_device;
+        s.device_positions = r.device_positions;
+        s.copies = r.hosted_copies;
+        s.strata_from = q.kv_full_precision_rows;
+        s.qsa_prompt_bytes = 8192;
+        s.qsa_round_bytes = 4096;
+        return s;
+      };
+    } else if (kind == TermKind::main_non_expert_pcie) {
+      be.main_model_memory = [r](const plan::QuoteRequest&) {
+        plan::MemoryTable::MainModelMemory m;
+        m.device_bytes = r.device_weights;
+        m.pinned_ram_bytes = 16384;
+        m.main_model_non_expert_prefill_pcie_traffic =
+            Pcie{8192, Phase::prefill, Per::pass, CB::backend_formula, "", true};
+        m.main_model_non_expert_decode_pcie_traffic =
+            Pcie{4096, Phase::decode, Per::round, CB::backend_formula, "", true};
+        return m;
+      };
+    }
+
+    LocalObservedTable tbl(be, entries);
+    TestMT::set_shape(tbl, plan::MemorySizeCalculator{});
+    auto opts = load_opts(1, true);
+    opts.gpu_layers = {2};
+    opts.base_rows = 256;
+    opts.max_rows = 256;
+    int opens = 0;
+    NewPlannerLoadRequest req;
+    req.table = &tbl;
+    req.candidates = opts;
+    req.base_layout = base_layout(8192);
+    req.speed = make_unit_speed(8192, 1024);
+    clear_h2d_series(req.speed);
+    set_test_workload(req, 256, 2);
+    req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&, std::optional<uint64_t>) -> int {
+      ++opens;
+      return 0;
+    };
+    req.teardown_open = []() {};
+    req.observe_opened = fake_observe_opened(r);
+    req.live_snapshot = [r]() {
+      auto s = fake_snapshot(r);
+      s.disk_staging_budget = 64ull << 20;
+      return s;
+    };
+    req.check_layer = all_layers_ready_cb(kind == TermKind::mtp_pcie ? 3 : 2);
+
+    const auto out_fail = run_observed_load(req);
+    check(!out_fail.ok && opens == 0,
+          "Blocking 1: unmeasured independent PCIe term (" + std::to_string(int(kind)) +
+              ") refuses pre-open (" + out_fail.refuse_reason + ")");
+
+    add_transfer_points(req.speed, interfaces::WorkStage::Device::pcie_h2d, plan::HostMemoryClass::pinned,
+                        {{2048.0, 1e8}, {16384.0, 1e8}});
+    opens = 0;
+    const auto out_ok = run_observed_load(req);
+    check(out_ok.ok && opens == 1,
+          "Blocking 1: measured independent PCIe term (" + std::to_string(int(kind)) +
+              ") loads in 1 open (" + out_ok.refuse_reason + ")");
+  }
+}
+
+void blocking2_exact_key_comparison() {
+  // Blocking 2 (load_port_probe_diff second block): n_layers = 2, gpu_layers = {2, 1}.
+  // At requested (rows=1, ctx=0), gpu_layers=2 costs 2.0 ms vs gpu_layers=1 costs 4.0 ms
+  // (streamed layer uses slow_at_one = 3.0 ms), whereas at upper corner (rows=256),
+  // gpu_layers=2 could look slower. Exact-key comparison MUST pick gpu_layers = 2!
+  FakeRooms r;
+  r.n_layers = 2;
+  r.device_weights = 128ull << 20;
+  std::vector<plan::MemoryEntry> entries;
+  for (int l = 0; l < 2; ++l) {
+    plan::MemoryEntry w;
+    w.layer = l;
+    w.kind = plan::MemoryEntry::Kind::whole_layer;
+    w.location = plan::MemoryLocation::pinned_ram;
+    w.bytes = 64ull << 20;
+    entries.push_back(w);
+  }
+  auto be = fake_backend(r);
+  be.main_model_memory = [](const plan::QuoteRequest& q) {
+    plan::MemoryTable::MainModelMemory m;
+    m.device_bytes = uint64_t(q.gpu_layers) * (64ull << 20);
+    m.pinned_ram_bytes = uint64_t(2 - q.gpu_layers) * (64ull << 20);
+    return m;
+  };
+  LocalObservedTable tbl(be, entries);
+  TestMT::set_shape(tbl, plan::MemorySizeCalculator{});
+
+  auto opts = load_opts(1, true);
+  opts.gpu_layers = {2, 1};
+  opts.base_rows = 256;
+  opts.align_rows = 256;
+  opts.max_rows = 256;
+
+  plan::SpeedTable speed;
+  speed.version = 1;
+  populate_default_transfers_and_residency(speed, 1);
+  const auto dims = test_layer_dims();
+  // Fast kernel at 1 row (1.0 ms/layer => 2.0 ms at gpu_layers=2), but expensive at 256 rows (10.0 ms/layer).
+  for (int ctx = 0; ctx <= 256; ++ctx) {
+    {
+      plan::MeasurementSeries s;
+      s.varies = plan::MeasurementSeries::Varies::rows;
+      s.precision = FLYX_DT_BF16;
+      s.device = interfaces::WorkStage::Device::cpu;
+      s.kernel = "fast_at_one";
+      s.dims = dims;
+      s.cpu_threads = 1;
+      s.fixed_context_pos = ctx;
+      s.points = {{1, ctx, ctx, 10.0, 1.0, 1.0, 4, 0.0},
+                  {256, ctx, ctx, 2560.0, 10.0, 10.0, 4, 0.0}};
+      speed.measurement_series.push_back(std::move(s));
+    }
+    {
+      plan::MeasurementSeries s;
+      s.varies = plan::MeasurementSeries::Varies::rows;
+      s.precision = FLYX_DT_BF16;
+      s.device = interfaces::WorkStage::Device::cpu;
+      s.kernel = "slow_at_one";
+      s.dims = dims;
+      s.cpu_threads = 1;
+      s.fixed_context_pos = ctx;
+      s.points = {{1, ctx, ctx, 10.0, 3.0, 3.0, 4, 0.0},
+                  {256, ctx, ctx, 2560.0, 1.0, 1.0, 4, 0.0}};
+      speed.measurement_series.push_back(std::move(s));
+    }
+  }
+
+  int opened_gpu_layers = -1;
+  NewPlannerLoadRequest req;
+  req.table = &tbl;
+  req.candidates = opts;
+  req.base_layout = base_layout(256);
+  req.speed = speed;
+  req.layer_static = default_layer_static(2);
+  req.workload_rows = 1;
+  req.workload_context_length = 0;
+  req.layer_work = [dims](int layer, const interfaces::LayerWorkInput& in) -> std::optional<interfaces::LayerWork> {
+    interfaces::LayerWork w;
+    w.layer_index = layer;
+    w.rows = in.shape.rows;
+    w.context_pos = in.shape.context_pos;
+    interfaces::WorkStage g;
+    g.stage_id = "layer";
+    g.device = interfaces::WorkStage::Device::cpu;
+    g.precision = FLYX_DT_BF16;
+    g.kernel = (in.placement.stream_weights && layer == 1) ? "slow_at_one" : "fast_at_one";
+    g.flops = double(in.shape.rows) * 10.0;
+    g.bytes = double(in.shape.rows) * 10.0;
+    g.dims = dims;
+    w.stages.push_back(g);
+    return w;
+  };
+  req.open_once = [&](const plan::MemoryNeeded::CandidateQuote& q, std::optional<uint64_t>) -> int {
+    opened_gpu_layers = q.gpu_layers;
+    return 0;
+  };
+  req.teardown_open = []() {};
+  req.observe_opened = [&](const plan::MemoryNeeded::CandidateQuote& winner,
+                           std::string* reason) -> std::optional<NewPlannerOpenedState> {
+    auto obs = fake_observe_opened(r)(winner, reason);
+    if (obs) obs->observed_gpu_layers = winner.gpu_layers;
+    return obs;
+  };
+  req.live_snapshot = [r]() { return fake_snapshot(r); };
+  req.check_layer = all_layers_ready_cb(2);
+
+  const auto out = run_observed_load(req);
+  check(out.ok && opened_gpu_layers == 2 && out.winner.gpu_layers == 2,
+        "Blocking 2: exact key (rows=1, ctx=0) picks gpu_layers=2 (2ms vs 4ms), not upper corner (" +
+            std::to_string(opened_gpu_layers) + ", " + out.refuse_reason + ")");
+}
+
+void blocking4_requested_geometry_no_clamping_or_demotion() {
+  // Blocking 4 scenarios 1, 2, 3 (load_port_probe_diff).
+  FakeRooms r;
+  LocalObservedTable tbl(fake_backend(r), dense_entries(4));
+  TestMT::set_shape(tbl, plan::MemorySizeCalculator{});
+  auto opts = load_opts(1, true);
+  opts.gpu_layers = {4};
+  opts.base_rows = 64;
+  opts.max_rows = 64;
+
+  // Scenario 1: explicit 60 cached + 16 new rows at cap 64 MUST refuse out-of-range (never clamp to 48!).
+  {
+    int opens = 0;
+    int advances = 0;
+    NewPlannerLoadRequest req;
+    req.table = &tbl;
+    req.candidates = opts;
+    req.base_layout = base_layout(64);
+    req.speed = make_unit_speed(64, 64);
+    set_test_workload(req, 16, 4);
+    req.workload_context_length = 60;
+    req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&, std::optional<uint64_t>) -> int {
+      ++opens;
+      return 0;
+    };
+    req.teardown_open = []() {};
+    req.observe_opened = fake_observe_opened(r);
+    req.live_snapshot = [r]() { return fake_snapshot(r); };
+    req.check_layer = all_layers_ready_cb(4);
+    req.advance_drafter = [&](NewPlannerLoadRequest*, std::string*) {
+      ++advances;
+      return true;
+    };
+    const auto out = run_observed_load(req);
+    check(!out.ok && opens == 0 && advances == 0 &&
+              out.refuse_reason.find("exceeds") != std::string::npos,
+          "Blocking 4 (scenario 1): 60+16 > 64 cap refuses out-of-range pre-open without clamping (" +
+              out.refuse_reason + ")");
+  }
+
+  // Scenario 2: missing compute evidence + advance_drafter callback -> refuses pre-open with advances == 0.
+  {
+    int opens = 0;
+    int advances = 0;
+    NewPlannerLoadRequest req;
+    req.table = &tbl;
+    req.candidates = opts;
+    req.base_layout = base_layout(64);
+    req.speed = make_unit_speed(64, 64);
+    req.speed.measurement_series.clear();
+    set_test_workload(req, 16, 4);
+    req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&, std::optional<uint64_t>) -> int {
+      ++opens;
+      return 0;
+    };
+    req.teardown_open = []() {};
+    req.observe_opened = fake_observe_opened(r);
+    req.live_snapshot = [r]() { return fake_snapshot(r); };
+    req.check_layer = all_layers_ready_cb(4);
+    req.advance_drafter = [&](NewPlannerLoadRequest*, std::string*) {
+      ++advances;
+      return true;
+    };
+    const auto out = run_observed_load(req);
+    check(!out.ok && opens == 0 && advances == 0,
+          "Blocking 4 (scenario 2): missing compute evidence refuses pre-open and NEVER demotes drafter (advances=" +
+              std::to_string(advances) + ", " + out.refuse_reason + ")");
+  }
+
+  // Scenario 3: only context=0 CPU samples present (fixed_context_pos != 0 erased) ->
+  // requested (rows=16, ctx=0) authorizes cleanly from its own evidence (ok == true, opens == 1).
+  {
+    int opens = 0;
+    NewPlannerLoadRequest req;
+    req.table = &tbl;
+    req.candidates = opts;
+    req.base_layout = base_layout(64);
+    req.speed = make_unit_speed(64, 64);
+    req.speed.measurement_series.erase(
+        std::remove_if(req.speed.measurement_series.begin(), req.speed.measurement_series.end(),
+                       [](const plan::MeasurementSeries& s) {
+                         return s.varies != plan::MeasurementSeries::Varies::bytes && s.fixed_context_pos != 0;
+                       }),
+        req.speed.measurement_series.end());
+    set_test_workload(req, 16, 4);
+    req.workload_context_length = 0;
+    req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&, std::optional<uint64_t>) -> int {
+      ++opens;
+      return 0;
+    };
+    req.teardown_open = []() {};
+    req.observe_opened = fake_observe_opened(r);
+    req.live_snapshot = [r]() { return fake_snapshot(r); };
+    req.check_layer = all_layers_ready_cb(4);
+    const auto out = run_observed_load(req);
+    check(out.ok && opens == 1,
+          "Blocking 4 (scenario 3): authorizes (rows=16, ctx=0) from context=0 samples without other contexts (" +
+              out.refuse_reason + ")");
+  }
+}
+
+void backlog2_kv_cache_indexing_and_split_rules() {
+  // Backlog 2a: Non-KV layer 0 before two KV layers 1, 2 with device_positions_per_cache = [64, 128]
+  // MUST map layer 0 -> 0, layer 1 -> 64, layer 2 -> 128 (NOT layer 1 -> 128).
+  {
+    FakeRooms r;
+    r.n_layers = 3;
+    r.device_positions = 128;
+    auto entries = dense_entries(3);
+    auto be = fake_backend(r);
+    be.seq_size = [](const plan::QuoteRequest& q) -> std::optional<flyx_seq_size> {
+      flyx_seq_size s{};
+      s.device = 16ull << 20;
+      s.device_positions = q.layout.device_positions;
+      return s;
+    };
+    LocalObservedTable tbl(be, entries);
+    TestMT::set_shape(tbl, plan::MemorySizeCalculator{});
+    auto opts = load_opts(1, true);
+    opts.gpu_layers = {3};
+    opts.base_rows = 64;
+    opts.max_rows = 64;
+    opts.device_positions_per_cache = {64, 128};
+
+    NewPlannerLoadRequest req;
+    req.table = &tbl;
+    req.candidates = opts;
+    req.base_layout = base_layout(128);
+    req.speed = make_unit_speed(128, 64);
+    set_test_workload(req, 64, 3);
+    req.layer_has_kv = {false, true, true};
+    req.layer_static[0].kv_bytes_per_pos = 0.0;
+    req.layer_static[1].kv_bytes_per_pos = 1024.0;
+    req.layer_static[2].kv_bytes_per_pos = 1024.0;
+    req.open_once = [](const plan::MemoryNeeded::CandidateQuote&, std::optional<uint64_t>) { return 0; };
+    req.teardown_open = []() {};
+    req.observe_opened = fake_observe_opened(r);
+    req.live_snapshot = [r]() { return fake_snapshot(r); };
+    req.check_layer = all_layers_ready_cb(3);
+
+    const auto out = run_observed_load(req);
+    check(out.ok && out.built_table.has_value(), "Backlog 2a: load succeeds with mixed KV/non-KV layers (" +
+                                                     out.refuse_reason + ")");
+    if (out.built_table) {
+      const auto& res = out.built_table->baked.residency;
+      const auto& sess = out.built_table->baked.session_kv_layouts;
+      check(res.size() == 3 && res[0].kv_device_positions == 0 && res[1].kv_device_positions == 64 &&
+                res[2].kv_device_positions == 128,
+            "Backlog 2a: compact device_positions_per_cache=[64,128] maps non-KV L0->0, KV L1->64, KV L2->128");
+      check(!sess.empty() && sess[0] == std::vector<int>({0, 64, 128}),
+            "Backlog 2a: session_kv_layouts records [0, 64, 128] without shifting onto non-KV layer 0");
+    }
+  }
+
+  // Backlog 2b: Engine::load with backend prefill_align=16 and pass starting at pos=3, width=16.
+  {
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "flyx-new-planner-backlog2-align16";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+    struct Cleanup {
+      std::filesystem::path dir;
+      ~Cleanup() {
+        std::error_code e;
+        std::filesystem::remove_all(dir, e);
+      }
+    } cleanup{tmp_dir};
+    const std::string model_path = (tmp_dir / "tiny_align16.flyx").string();
+    check(flyx::testing::write_file(model_path, build_tiny_decoder_flyx(1)), "Backlog 2b: write 1-layer tiny .flyx");
+
+    EngineOptions probe_eo;
+    probe_eo.backend = "cpu_ref";
+    std::unique_ptr<os::DynLib> lib;
+    const flyx_backend_api* cpu_api = nullptr;
+    flyx_device_info dinfo{};
+    std::string perr;
+    check(open_backend(probe_eo, &lib, &cpu_api, &dinfo, &perr) && cpu_api != nullptr,
+          "Backlog 2b: open cpu_ref delegate");
+    if (!cpu_api) return;
+    register_builtin_backend("test-pr4-delegate", delegated_entry);
+
+    ScopedEnv on_guard(env::kUseNewPlanner, "1");
+    os::HostMemory fixed_hm{};
+    fixed_hm.total = fixed_hm.host_total = 32ull << 30;
+    fixed_hm.available = fixed_hm.host_available = 16ull << 30;
+    os::ScopedHostMemoryForTest hm_guard([fixed_hm]() { return fixed_hm; });
+    reset_delegated(cpu_api);
+    g_del.align = 16;
+
+    const std::vector<std::pair<std::string, std::string>> stage_kernels = {
+        {"attn_qkv", "cpu_ref"}, {"attn_gpu", "cpu_ref"}, {"attn_o", "cpu_ref"},
+        {"kv_writeback", "cpu_ref"}, {"ffn", "cpu_ref"},
+    };
+    plan::SpeedTable speed = build_real_model_speed_table(model_path, 1, 16, 64, stage_kernels);
+    EngineOptions eo;
+    eo.backend = "test-pr4-delegate";
+    eo.max_ctx = 64;
+    eo.ctx_given = true;
+    eo.prefill_chunk = 16;
+    eo.speculative = false;
+
+    Engine e;
+    e.set_speed_table_for_test(speed, stage_kernels);
+    std::string err;
+    check(e.load(model_path, eo, &err), "Backlog 2b: Engine::load with align=16 succeeds (" + err + ")");
+    const plan::PlanTable* tbl = e.new_planner_single_plan_table();
+    check(tbl != nullptr && tbl->valid && tbl->baked.split_rules.align == 16,
+          "Backlog 2b: Engine persisted PlanTable bakes actual backend prefill_align=16");
+    if (tbl && tbl->valid) {
+      const plan::PassList passes = plan::split_passes(3, 16, 16, tbl->baked.split_rules);
+      check(passes.passes.size() == 2 && passes.passes[0].context_pos == 3 && passes.passes[0].rows == 13 &&
+                passes.passes[1].context_pos == 16 && passes.passes[1].rows == 3,
+            "Backlog 2b: pos=3, width=16 with align=16 splits into [3..16) + [16..19)");
+      plan::PickScratch sc;
+      tbl->init_scratch(sc);
+      const auto picked = plan::pick_offload_plan(*tbl, plan::make_single_key(16, 3), sc);
+      check(picked.plan != nullptr, "Backlog 2b: persisted PlanTable picks plan at (rows=16, ctx=3)");
+    }
+  }
+}
+
+void backlog1_zero_alloc_persisted_table_lookup() {
+  // Backlog 1: persisted engine-built PlanTable binds zero-alloc layer_work_into adapter
+  // (NOT allocating layer_work(full)) -> warmed multi-survivor lookup allocates ZERO heap bytes!
+  const auto tmp_dir = std::filesystem::temp_directory_path() / "flyx-new-planner-backlog1-zero-alloc";
+  std::error_code ec;
+  std::filesystem::remove_all(tmp_dir, ec);
+  std::filesystem::create_directories(tmp_dir, ec);
+  struct Cleanup {
+    std::filesystem::path dir;
+    ~Cleanup() {
+      std::error_code e;
+      std::filesystem::remove_all(dir, e);
+    }
+  } cleanup{tmp_dir};
+
+  const std::string model_path = (tmp_dir / "tiny_2layer_zalloc.flyx").string();
+  check(flyx::testing::write_file(model_path, build_tiny_decoder_flyx(2)), "Backlog 1: write 2-layer .flyx");
+
+  EngineOptions probe_eo;
+  probe_eo.backend = "cpu_ref";
+  std::unique_ptr<os::DynLib> lib;
+  const flyx_backend_api* cpu_api = nullptr;
+  flyx_device_info dinfo{};
+  std::string perr;
+  check(open_backend(probe_eo, &lib, &cpu_api, &dinfo, &perr) && cpu_api != nullptr, "Backlog 1: open cpu_ref");
+  if (!cpu_api) return;
+  register_builtin_backend("test-pr4-delegate", delegated_entry);
+
+  ScopedEnv on_guard(env::kUseNewPlanner, "1");
+  os::HostMemory fixed_hm{};
+  fixed_hm.total = fixed_hm.host_total = 32ull << 30;
+  fixed_hm.available = fixed_hm.host_available = 16ull << 30;
+  os::ScopedHostMemoryForTest hm_guard([fixed_hm]() { return fixed_hm; });
+  reset_delegated(cpu_api);
+
+  const std::vector<std::pair<std::string, std::string>> stage_kernels = {
+      {"attn_qkv", "cpu_ref"}, {"attn_gpu", "cpu_ref"}, {"attn_o", "cpu_ref"},
+      {"kv_writeback", "cpu_ref"}, {"ffn", "cpu_ref"},
+  };
+  // Build SpeedTable covering widths [1..64] so auto-width grid has multiple surviving widths (16, 32, 64).
+  plan::SpeedTable speed = build_real_model_speed_table(model_path, 2, 32, 64, stage_kernels);
+  {
+    const plan::SpeedTable speed64 = build_real_model_speed_table(model_path, 2, 64, 64, stage_kernels);
+    for (auto s : speed64.measurement_series) {
+      if (s.varies == plan::MeasurementSeries::Varies::bytes) continue;
+      plan::MeasurementSeries* existing = nullptr;
+      for (auto& es : speed.measurement_series) {
+        if (es.kernel == s.kernel && es.fixed_context_pos == s.fixed_context_pos && es.device == s.device &&
+            es.precision == s.precision && es.dims == s.dims) {
+          existing = &es;
+          break;
+        }
+      }
+      if (existing) {
+        for (const auto& pt : s.points) existing->points.push_back(pt);
+      } else {
+        speed.measurement_series.push_back(std::move(s));
+      }
+    }
+  }
+
+  EngineOptions eo;
+  eo.backend = "test-pr4-delegate";
+  eo.max_ctx = 64;
+  eo.ctx_given = true;
+  eo.speculative = false;
+
+  Engine e;
+  e.set_speed_table_for_test(speed, stage_kernels);
+  std::string err;
+  check(e.load(model_path, eo, &err), "Backlog 1: Engine::load succeeds (" + err + ")");
+  const plan::PlanTable* tbl = e.new_planner_single_plan_table();
+  check(tbl != nullptr && tbl->valid, "Backlog 1: engine built valid persisted PlanTable");
+  if (!tbl || !tbl->valid) return;
+
+  plan::PickScratch sc;
+  tbl->init_scratch(sc);
+  const auto key = plan::make_single_key(32, 0);
+  const auto warm = plan::pick_offload_plan(*tbl, key, sc);
+  check(warm.plan != nullptr, "Backlog 1: warm lookup succeeds");
+
+  g_tracked_alloc_count = 0;
+  g_track_allocs = true;
+  for (int i = 0; i < 16; ++i) {
+    const auto p = plan::pick_offload_plan(*tbl, plan::make_single_key(17 + (i % 15), 1), sc);
+    if (!p.plan) {
+      g_track_allocs = false;
+      check(false, "Backlog 1: steady lookup failed unexpectedly");
+      return;
+    }
+  }
+  g_track_allocs = false;
+  check(g_tracked_alloc_count == 0,
+        "Backlog 1: persisted engine PlanTable lookup allocates strictly ZERO heap bytes (allocs=" +
+            std::to_string(g_tracked_alloc_count) + ")");
+}
+
 }  // namespace
 
 int main() {
@@ -4045,6 +4714,11 @@ int main() {
   b6_plan_purity_no_backend_no_clock();
   b7_exact_moe_split_e2e();
   b7_residency_per_layer_kv_e2e();
+  blocking1_independent_transfer_terms();
+  blocking2_exact_key_comparison();
+  blocking4_requested_geometry_no_clamping_or_demotion();
+  backlog2_kv_cache_indexing_and_split_rules();
+  backlog1_zero_alloc_persisted_table_lookup();
   default_off_parity();
   return flyx::test::finish("new_planner_load_test");
 }

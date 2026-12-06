@@ -12,6 +12,50 @@ namespace flyx::plan {
 
 namespace {
 
+void collect_independent_transfers(const MemoryNeeded::CandidateQuote& b, bool dense_covered_by_layers,
+                                   std::vector<IndependentTransferTerm>& out) {
+  out.clear();
+  auto push_pcie = [&](const char* name, const std::optional<MemoryNeeded::CandidateQuote::PcieTraffic>& term,
+                       bool from_drafter) {
+    if (!term.has_value() || !term->applies) return;
+    out.push_back(IndependentTransferTerm{name, IndependentTransferTerm::Kind::pcie_h2d, term->bytes, term->phase,
+                                          term->unit, term->counted_by, term->scope, from_drafter, true});
+  };
+  auto push_disk = [&](const char* name, const std::optional<MemoryNeeded::CandidateQuote::DiskRead>& term) {
+    if (!term.has_value() || !term->applies) return;
+    out.push_back(IndependentTransferTerm{name, IndependentTransferTerm::Kind::disk_read, term->bytes, term->phase,
+                                          term->unit, term->counted_by, term->scope, false, true});
+  };
+  push_pcie("qsa_prefill_pcie_traffic", b.qsa_prefill_pcie_traffic, false);
+  push_pcie("qsa_decode_pcie_traffic", b.qsa_decode_pcie_traffic, false);
+  push_pcie("mtp_prefill_context_pcie_traffic", b.mtp_prefill_context_pcie_traffic, false);
+  push_pcie("mtp_decode_context_pcie_traffic", b.mtp_decode_context_pcie_traffic, false);
+  push_pcie("mtp_decode_predict_pcie_traffic", b.mtp_decode_predict_pcie_traffic, false);
+  if (!dense_covered_by_layers) {
+    push_pcie("main_model_non_expert_prefill_pcie_traffic", b.main_model_non_expert_prefill_pcie_traffic, false);
+    push_pcie("main_model_non_expert_decode_pcie_traffic", b.main_model_non_expert_decode_pcie_traffic, false);
+  }
+  push_pcie("ple_prefill_pcie_traffic", b.ple_prefill_pcie_traffic, false);
+  push_pcie("ple_decode_pcie_traffic", b.ple_decode_pcie_traffic, false);
+  push_disk("ple_prefill_disk_reads", b.ple_prefill_disk_reads);
+  push_disk("ple_decode_disk_reads", b.ple_decode_disk_reads);
+  push_pcie("vision_prefill_pcie_traffic", b.vision_prefill_pcie_traffic, false);
+  for (const auto& d : b.drafter_pcie_traffic) {
+    if (d.prefill_pcie_traffic.applies) {
+      out.push_back(IndependentTransferTerm{
+          "drafter_prefill_pcie_traffic", IndependentTransferTerm::Kind::pcie_h2d, d.prefill_pcie_traffic.bytes,
+          d.prefill_pcie_traffic.phase, d.prefill_pcie_traffic.unit, d.prefill_pcie_traffic.counted_by,
+          d.prefill_pcie_traffic.scope, true, true});
+    }
+    if (d.decode_pcie_traffic.applies) {
+      out.push_back(IndependentTransferTerm{
+          "drafter_decode_pcie_traffic", IndependentTransferTerm::Kind::pcie_h2d, d.decode_pcie_traffic.bytes,
+          d.decode_pcie_traffic.phase, d.decode_pcie_traffic.unit, d.decode_pcie_traffic.counted_by,
+          d.decode_pcie_traffic.scope, true, true});
+    }
+  }
+}
+
 }  // namespace
 
 const char* CandidateSource::implementation_name() { return "width_grid_x_expert_eviction_x_cold_path_x_order"; }
@@ -246,6 +290,7 @@ std::vector<QuotedCandidate> CandidateSource::enumerate(const BakedState& baked,
 
       bool any_layer_host_kv = false;
       bool any_layer_hosted_copy = false;
+      double total_whole_off = 0.0;
       // Populate per-layer L2 streaming bytes, memory classes, and per-layer KV
       // write-back strictly bound to THIS candidate (never merged by expert count).
       for (int l = 0; l <= max_layer; ++l) {
@@ -286,6 +331,7 @@ std::vector<QuotedCandidate> CandidateSource::enumerate(const BakedState& baked,
         if (layer_kv_to_host) any_layer_host_kv = true;
         if (layer_has_hosted_copy) any_layer_hosted_copy = true;
         const double whole_off = whole_pinned + whole_pageable + whole_disk;
+        total_whole_off += whole_off;
         if (whole_off > 0 || (n_exp > 0 && best->gpu_experts_per_layer < n_exp) || layer_kv_to_host ||
             layer_has_hosted_copy) {
           LayerTrafficOverlay u;
@@ -305,6 +351,7 @@ std::vector<QuotedCandidate> CandidateSource::enumerate(const BakedState& baked,
       }
       q.write_kv_to_host = any_layer_host_kv;
       q.has_host_kv_copy = any_layer_hosted_copy;
+      collect_independent_transfers(*best, total_whole_off > 0.0, q.independent_transfers);
       out.push_back(std::move(q));
     }
   }
@@ -378,6 +425,7 @@ std::vector<QuotedCandidate> CandidateSource::enumerate_for_load(const BakedStat
     const bool bill_has_hosted_kv_copy = (b.active_hosted_copies() > 0);
     bool any_layer_host_kv = false;
     bool any_layer_hosted_copy = false;
+    double total_whole_off = 0.0;
     for (int l = 0; l <= max_layer; ++l) {
       double whole_pinned = 0, whole_pageable = 0, whole_disk = 0;
       int n_exp = 0;
@@ -422,6 +470,7 @@ std::vector<QuotedCandidate> CandidateSource::enumerate_for_load(const BakedStat
       if (baked_write_kv_to_host) any_layer_host_kv = true;
       if (layer_has_hosted_copy) any_layer_hosted_copy = true;
       const double whole_off = whole_pinned + whole_pageable + whole_disk;
+      total_whole_off += whole_off;
       const bool non_uniform_exp = (n_exp > 0 && layer_res_exp != b.gpu_experts_per_layer);
       if (whole_off > 0 || (n_exp > 0 && layer_res_exp < n_exp) || baked_write_kv_to_host ||
           layer_has_hosted_copy || non_uniform_exp) {
@@ -448,6 +497,7 @@ std::vector<QuotedCandidate> CandidateSource::enumerate_for_load(const BakedStat
     }
     q.write_kv_to_host = any_layer_host_kv;
     q.has_host_kv_copy = any_layer_hosted_copy;
+    collect_independent_transfers(b, total_whole_off > 0.0, q.independent_transfers);
     out.push_back(std::move(q));
   }
   if (out.empty()) {

@@ -65,4 +65,10 @@ PricedTime price_fused(const BakedState& baked, const OffloadPlan& plan,
                        std::span<const RequestShape> requests, const PassPricer& pricer,
                        const MoveCost& moves, const PassRules& rules);
 
+// Price every applicable independent transfer term attached to `quote`
+// (PCIe H2D or disk reads across prefill passes and optionally decode rounds).
+bool price_independent_transfers(const QuotedCandidate* quote, std::span<const PassShape> passes, BatchKind kind,
+                                 const TimeSource& time, bool include_decode, double* extra_ms,
+                                 std::string* missing = nullptr, bool* contradicted = nullptr);
+
 }  // namespace flyx::plan

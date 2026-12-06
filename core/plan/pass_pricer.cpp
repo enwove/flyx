@@ -169,6 +169,7 @@ PassPricer::PassPricer(const PassPricer& o)
       layer_work_(o.layer_work_),
       layer_work_into_(o.layer_work_into_),
       branch_points_fn_(o.branch_points_fn_),
+      stage_kernels_(o.stage_kernels_),
       touch_(o.touch_),
       buffer_count_(o.buffer_count_),
       dtypes_(o.dtypes_) {}
@@ -182,6 +183,7 @@ PassPricer& PassPricer::operator=(const PassPricer& o) {
   layer_work_ = o.layer_work_;
   layer_work_into_ = o.layer_work_into_;
   branch_points_fn_ = o.branch_points_fn_;
+  stage_kernels_ = o.stage_kernels_;
   touch_ = o.touch_;
   buffer_count_ = o.buffer_count_;
   dtypes_ = o.dtypes_;
@@ -196,6 +198,7 @@ PassPricer::PassPricer(PassPricer&& o) noexcept
       layer_work_(std::move(o.layer_work_)),
       layer_work_into_(std::move(o.layer_work_into_)),
       branch_points_fn_(std::move(o.branch_points_fn_)),
+      stage_kernels_(std::move(o.stage_kernels_)),
       touch_(std::move(o.touch_)),
       buffer_count_(o.buffer_count_),
       dtypes_(o.dtypes_) {}
@@ -209,6 +212,7 @@ PassPricer& PassPricer::operator=(PassPricer&& o) noexcept {
   layer_work_ = std::move(o.layer_work_);
   layer_work_into_ = std::move(o.layer_work_into_);
   branch_points_fn_ = std::move(o.branch_points_fn_);
+  stage_kernels_ = std::move(o.stage_kernels_);
   touch_ = std::move(o.touch_);
   buffer_count_ = o.buffer_count_;
   dtypes_ = o.dtypes_;
@@ -403,6 +407,9 @@ PricedTime PassPricer::passes_time(const OffloadPlan& plan, std::span<const Pass
         sc.work_input.placement.disk_read_bytes = input_ptr->disk_read_bytes;
         sc.work_input.placement.measured_gpu_pcie_kv_positions = input_ptr->measured_gpu_pcie_kv_positions;
         sc.work_input.placement.measured_cpu_positions = input_ptr->measured_cpu_positions;
+      }
+      if (!stage_kernels_.empty() && sc.work_input.stage_kernels.size() != stage_kernels_.size()) {
+        sc.work_input.stage_kernels = stage_kernels_;
       }
       sc.work_input.shape.rows = shape.rows;
       sc.work_input.shape.context_pos = shape.context_pos;

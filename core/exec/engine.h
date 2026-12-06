@@ -1333,10 +1333,14 @@ struct NewPlannerLoadRequest {
   flyx_seq_layout base_layout{};
   plan::SpeedTable speed;
   plan::LayerWorkFn layer_work;
+  plan::LayerWorkIntoFn layer_work_into;
+  std::vector<std::pair<std::string, std::string>> stage_kernels;
   std::optional<int> buffer_count;
   plan::PassDtypes dtypes;
   std::vector<plan::LayerStatic> layer_static;
+  std::vector<bool> layer_has_kv;
   std::optional<plan::LayerWorkBranchPointsFn> branch_points;
+  plan::PassRules split_rules;
   int workload_rows = 0;             // <= 0 defaults to min(base_rows, ctx_max)
   int workload_context_length = 0;   // context position for initial unit lookup
   // Canonical identifier of the active model-level drafter choice (e.g.

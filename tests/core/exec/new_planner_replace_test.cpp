@@ -1329,5 +1329,47 @@ int main() {
     }
   }
 
+  // (14) Blocking 3 regression: picked PlanTable plan MUST reject conflicting explicit overrides
+  // (e.g., evidence only for E8 -> lookup picks E8 -> gpu_experts_per_layer=6 MUST refuse with
+  // 0 backend moves and unchanged E8 placement).
+  {
+    ScopedEnv on(env::kUseNewPlanner, "1");
+    reset_replace_delegate(cpu_api);
+    Engine e;
+    e.set_speed_table_for_test(build_moe_speed_table(model_path, 2, 64, 128, kernels, 2, {8, 8}), kernels);
+    err.clear();
+    const bool loaded = e.load(model_path, make_opts(tmp_dir / "trace_pick_override.jsonl"), &err);
+    check(loaded, "Blocking 3 override: load succeeds with evidence only for E8 (" + err + ")");
+    if (loaded) {
+      Session s(&e);
+      check(s.init(&err) && s.seq() != nullptr, "Blocking 3 override: session init (" + err + ")");
+      if (s.seq()) {
+        const int moves_before = g_rep.move_calls;
+        Engine::NewPlannerReplaceRequest override_req;
+        override_req.pick_key = plan::make_single_key(32, 0);
+        override_req.gpu_experts_per_layer = 6;
+        override_req.in_place = true;
+        override_req.move_requested = true;
+        const auto res = e.plan_replace(s, override_req);
+        check(res.status == plan::ApplyStatus::rejected && !res.moved && g_rep.move_calls == moves_before &&
+                  g_rep.gpu_experts == 8 && e.new_planner_active_candidate().placement.experts_per_layer == 8 &&
+                  res.reason.find("conflicts with picked PlanTable") != std::string::npos,
+              "Blocking 3 override: conflicting gpu_experts_per_layer=6 against E8 pick rejects with 0 moves (" +
+                  res.reason + ")");
+
+        Engine::NewPlannerReplaceRequest row_override;
+        row_override.pick_key = plan::make_single_key(32, 0);
+        row_override.rows_per_pass = 32;
+        row_override.in_place = true;
+        row_override.move_requested = true;
+        const auto res_rows = e.plan_replace(s, row_override);
+        check(res_rows.status == plan::ApplyStatus::rejected && !res_rows.moved &&
+                  g_rep.move_calls == moves_before,
+              "Blocking 3 override: conflicting rows_per_pass against picked plan rejects with 0 moves (" +
+                  res_rows.reason + ")");
+      }
+    }
+  }
+
   return flyx::test::finish("new_planner_replace_test");
 }

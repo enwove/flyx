@@ -2242,6 +2242,7 @@ Engine::NewPlannerReplaceResult Engine::plan_replace(Session& s, const NewPlanne
   }
 
   std::optional<plan::OffloadPlan> table_picked_plan;
+  plan::QuoteRef picked_outward_quote;
   if (target.pick_key.has_value()) {
     if (!new_planner_.single_plan_table || !new_planner_.single_plan_table->valid) {
       return reject("PlanTable lookup requested but single_plan_table is unavailable");
@@ -2253,7 +2254,41 @@ Engine::NewPlannerReplaceResult Engine::plan_replace(Session& s, const NewPlanne
       return reject(std::string("PlanTable lookup refused: ") + plan::no_plan_reason_name(picked.no_plan));
     }
     table_picked_plan = *picked.plan;
+    if (picked.outward_quote) picked_outward_quote = *picked.outward_quote;
     out.picked_plan = *picked.plan;
+
+    if (target.gpu_experts_per_layer >= 0 &&
+        target.gpu_experts_per_layer != table_picked_plan->experts_per_layer) {
+      return reject("conflicting target override: gpu_experts_per_layer=" +
+                    std::to_string(target.gpu_experts_per_layer) +
+                    " conflicts with picked PlanTable experts_per_layer=" +
+                    std::to_string(table_picked_plan->experts_per_layer));
+    }
+    if (target.rows_per_pass > 0 && target.rows_per_pass != table_picked_plan->rows_per_pass) {
+      return reject("conflicting target override: rows_per_pass=" + std::to_string(target.rows_per_pass) +
+                    " conflicts with picked PlanTable rows_per_pass=" +
+                    std::to_string(table_picked_plan->rows_per_pass));
+    }
+    if (target.has_order && target.order != table_picked_plan->order) {
+      return reject("conflicting target override: order conflicts with picked PlanTable plan");
+    }
+    if (target.has_cold_path && target.cold_path != table_picked_plan->cold_path) {
+      return reject("conflicting target override: cold_path conflicts with picked PlanTable plan");
+    }
+    if (target.own_row_buffers && !table_picked_plan->own_row_buffers) {
+      return reject("conflicting target override: own_row_buffers conflicts with picked PlanTable plan");
+    }
+    if (!target.layer_residency.empty()) {
+      for (size_t l = 0; l < target.layer_residency.size(); ++l) {
+        if (l < new_planner_.layer_meta.size() && new_planner_.layer_meta[l].n_experts > 0) {
+          const int exp_e =
+              std::clamp(table_picked_plan->experts_per_layer, 0, new_planner_.layer_meta[l].n_experts);
+          if (target.layer_residency[l].resident_experts != exp_e) {
+            return reject("conflicting target override: layer_residency experts conflict with picked PlanTable plan");
+          }
+        }
+      }
+    }
   }
 
   const int cur_layers = new_planner_.gpu_layers;
@@ -2412,6 +2447,14 @@ Engine::NewPlannerReplaceResult Engine::plan_replace(Session& s, const NewPlanne
     return reject(quote_err.empty() ? "memory_needed refused replacement quote" : quote_err);
   }
   const plan::MemoryNeeded::CandidateQuote q = quoted->candidates.front();
+  if (table_picked_plan.has_value()) {
+    if (q.gpu_experts_per_layer != table_picked_plan->experts_per_layer ||
+        q.rows_per_pass != table_picked_plan->rows_per_pass || q.order != table_picked_plan->order ||
+        q.cold_path != table_picked_plan->cold_path ||
+        (picked_outward_quote.valid() && q.candidate_id != picked_outward_quote.candidate_id)) {
+      return reject("fresh L2 quote does not match picked PlanTable plan", q.quote_id, q.candidate_id);
+    }
+  }
 
   auto backend_barrier_ok = [&]() -> bool {
     if (borrow_.isolated.load(std::memory_order_acquire) || borrow_.active.load(std::memory_order_acquire) ||

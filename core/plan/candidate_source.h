@@ -40,6 +40,25 @@ struct LayerTrafficOverlay {
   bool operator==(const LayerTrafficOverlay&) const = default;
 };
 
+// Independent L2 transfer term (PCIe H2D or disk read) carried straight
+// from MemoryNeeded::CandidateQuote into pricing & execution authorization
+// (QSA, MTP, PLE, vision, drafter, or main-model transfers not already mapped
+// onto LayerTrafficOverlay).
+struct IndependentTransferTerm {
+  enum class Kind { pcie_h2d, disk_read };
+  std::string name;
+  Kind kind = Kind::pcie_h2d;
+  uint64_t bytes = 0;
+  MemoryNeeded::CandidateQuote::Phase phase = MemoryNeeded::CandidateQuote::Phase::prefill;
+  MemoryNeeded::CandidateQuote::BytesPer unit = MemoryNeeded::CandidateQuote::BytesPer::pass;
+  MemoryNeeded::CandidateQuote::BytesCountedBy counted_by =
+      MemoryNeeded::CandidateQuote::BytesCountedBy::estimate;
+  std::string scope;
+  bool from_drafter = false;
+  bool applies = false;
+  bool operator==(const IndependentTransferTerm&) const = default;
+};
+
 // Live L2 quote reference for one residency transition edge (outward or return),
 // carried through PlanTable and exposed on PickedPlan so L4 apply_plan binds
 // directly to the exact quoted bills without re-deriving identities.
@@ -88,6 +107,7 @@ struct QuotedCandidate {
   bool write_kv_to_host = false;
   bool has_host_kv_copy = false;
   std::vector<LayerTrafficOverlay> layer_overlays;
+  std::vector<IndependentTransferTerm> independent_transfers;
   bool operator==(const QuotedCandidate&) const = default;
 };
 

@@ -7424,7 +7424,11 @@ plan::BakedState build_load_baked_state(const NewPlannerLoadRequest& cur, int gp
   std::vector<bool> sess_mirror(size_t(n_layers), false);
   std::vector<double> sess_copy_bpp(size_t(n_layers), 0.0);
   const bool global_mirror = rep.active_hosted_copies() > 0;
+  size_t kv_cache_idx = 0;
   for (int l = 0; l < n_layers; ++l) {
+    const bool layer_has_kv = (size_t(l) < cur.layer_has_kv.size())
+                                  ? cur.layer_has_kv[size_t(l)]
+                                  : (baked.layer_static[size_t(l)].kv_bytes_per_pos > 0.0);
     auto& r = baked.residency[size_t(l)];
     if (size_t(l) < rep.layer_residency.size()) {
       r = rep.layer_residency[size_t(l)];
@@ -7432,20 +7436,33 @@ plan::BakedState build_load_baked_state(const NewPlannerLoadRequest& cur, int gp
     } else {
       r.dense_on_device = (l < gpu_layers);
       r.resident_experts = std::min(baked.layer_static[size_t(l)].experts, rep.gpu_experts_per_layer);
-      r.kv_device_positions = rep.device_positions;
+      r.kv_device_positions = layer_has_kv ? rep.device_positions : 0;
     }
-    int kv_dev = rep.device_positions;
-    if (size_t(l) < rep.device_positions_per_cache.size()) {
-      kv_dev = rep.device_positions_per_cache[size_t(l)];
-    } else if (size_t(l) < rep.layer_residency.size()) {
-      kv_dev = r.kv_device_positions;
+    int kv_dev = 0;
+    bool copy_host_layer = global_mirror;
+    if (layer_has_kv) {
+      kv_dev = rep.device_positions;
+      if (kv_cache_idx < rep.device_positions_per_cache.size()) {
+        kv_dev = rep.device_positions_per_cache[kv_cache_idx];
+      } else if (size_t(l) < rep.layer_residency.size()) {
+        kv_dev = r.kv_device_positions;
+      }
+      kv_dev = std::max(0, kv_dev);
+      r.kv_device_positions = kv_dev;
+      if (kv_cache_idx < rep.copy_host_per_cache.size()) {
+        copy_host_layer = global_mirror && (rep.copy_host_per_cache[kv_cache_idx] != 0);
+      }
+      ++kv_cache_idx;
+    } else {
+      r.kv_device_positions = 0;
+      copy_host_layer = false;
     }
-    sess_kv[size_t(l)] = std::max(0, kv_dev);
+    sess_kv[size_t(l)] = kv_dev;
     const double copy_bpp =
         (size_t(l) < rep.layer_host_kv_copy_bytes_per_pos.size() && rep.layer_host_kv_copy_bytes_per_pos[size_t(l)] > 0)
             ? rep.layer_host_kv_copy_bytes_per_pos[size_t(l)]
             : baked.layer_static[size_t(l)].host_kv_copy_bytes_per_pos;
-    if (global_mirror && copy_bpp > 0.0) {
+    if (layer_has_kv && copy_host_layer && copy_bpp > 0.0) {
       sess_mirror[size_t(l)] = true;
       sess_copy_bpp[size_t(l)] = copy_bpp;
       baked.layer_static[size_t(l)].has_host_kv_copy = true;
@@ -7459,9 +7476,8 @@ plan::BakedState build_load_baked_state(const NewPlannerLoadRequest& cur, int gp
   int max_rpp = 1;
   for (const auto& b : group_bills) max_rpp = std::max(max_rpp, b.rows_per_pass);
   baked.shared_row_buffers = max_rpp;
-  // PassRules::align is pass-boundary alignment (prefill_align, verified post-open),
-  // distinct from cur.candidates.align_rows which only spaces legal_widths for quoting.
-  baked.split_rules.align = 1;
+  baked.split_rules = cur.split_rules;
+  baked.split_rules.align = std::max(1, baked.split_rules.align);
   baked.memory_table_version = cur.table->current_quote_version();
   baked.speed_table_version = cur.speed.version;
   return baked;
@@ -7480,7 +7496,8 @@ NewPlannerLoadResult run_new_planner_load(const NewPlannerLoadRequest& req) {
   };
   NewPlannerLoadRequest cur = req;
   if (!cur.table) return fail(fit_refusal_reason("unknown_room", "no MemoryTable for straight-line load"));
-  if (!cur.layer_work) return fail(fit_refusal_reason("unmeasured_scope", "no layer work source for plan time"));
+  if (!cur.layer_work && !cur.layer_work_into)
+    return fail(fit_refusal_reason("unmeasured_scope", "no layer work source for plan time"));
   if (!cur.open_once)
     return fail(fit_refusal_reason("unknown_room", "no backend open entry for straight-line load"));
   if (!cur.teardown_open)
@@ -7508,8 +7525,8 @@ NewPlannerLoadResult run_new_planner_load(const NewPlannerLoadRequest& req) {
   };
 
   for (;;) {
-    if (!cur.table || !cur.layer_work || !cur.open_once || !cur.teardown_open || !cur.observe_opened ||
-        !cur.live_snapshot) {
+    if (!cur.table || (!cur.layer_work && !cur.layer_work_into) || !cur.open_once || !cur.teardown_open ||
+        !cur.observe_opened || !cur.live_snapshot) {
       return fail(fit_refusal_reason("unknown_room",
                                      "straight-line load lost table, layer_work, snapshot, open, teardown, or observe_opened entry"));
     }
@@ -7564,8 +7581,59 @@ NewPlannerLoadResult run_new_planner_load(const NewPlannerLoadRequest& req) {
       return false;
     };
 
-    // 2. Enumerate via CandidateSource::enumerate_for_load, build PlanTable per gpu_layers group,
-    //    and select the proven minimum via pick_offload_plan (zero unmeasured/unproven picks).
+    // 2. Enumerate via CandidateSource::enumerate_for_load, authorize and price
+    //    every candidate at the EXACT requested (rows, context_length) key, and
+    //    select the proven minimum across placements without upper-corner skew or
+    //    requiring unrelated contexts to be measured first.
+    const int req_rows = cur.workload_rows > 0 ? cur.workload_rows : std::max(1, cur.candidates.base_rows);
+    const int req_ctx = cur.workload_context_length;
+    if (req_rows <= 0 || req_ctx < 0) {
+      return fail(fit_refusal_reason("unknown_room", "invalid workload rows or context length"));
+    }
+
+    auto make_pricer = [&](const plan::BakedState& b, const std::optional<int>& buf_slots) -> plan::PassPricer {
+      plan::PassPricer p = cur.layer_work_into
+          ? plan::PassPricer(b, cur.speed, plan::BatchKind::single, cur.layer_work_into, buf_slots, cur.dtypes)
+          : plan::PassPricer(b, cur.speed, plan::BatchKind::single, cur.layer_work, buf_slots, cur.dtypes);
+      if (cur.branch_points) p.set_branch_points_fn(*cur.branch_points);
+      if (!cur.stage_kernels.empty()) p.set_stage_kernels(cur.stage_kernels);
+      return p;
+    };
+
+    auto check_bill_auth = [](const plan::MemoryNeeded::CandidateQuote& q, bool* drafter_only,
+                              std::string* reason) -> bool {
+      using CountedBy = plan::MemoryNeeded::CandidateQuote::BytesCountedBy;
+      auto term_ok = [](const auto& opt_t) {
+        return !opt_t.has_value() || !opt_t->applies || opt_t->counted_by != CountedBy::estimate;
+      };
+      const bool non_drafter_ok = term_ok(q.qsa_decode_pcie_traffic) &&
+                                  term_ok(q.qsa_prefill_pcie_traffic) &&
+                                  term_ok(q.mtp_prefill_context_pcie_traffic) &&
+                                  term_ok(q.mtp_decode_context_pcie_traffic) &&
+                                  term_ok(q.mtp_decode_predict_pcie_traffic) &&
+                                  term_ok(q.main_model_non_expert_prefill_pcie_traffic) &&
+                                  term_ok(q.main_model_non_expert_decode_pcie_traffic) &&
+                                  term_ok(q.ple_prefill_pcie_traffic) &&
+                                  term_ok(q.ple_decode_pcie_traffic) &&
+                                  term_ok(q.ple_prefill_disk_reads) &&
+                                  term_ok(q.ple_decode_disk_reads) &&
+                                  term_ok(q.vision_prefill_pcie_traffic);
+      bool drafter_bad = false;
+      for (const auto& d : q.drafter_pcie_traffic) {
+        if ((d.prefill_pcie_traffic.applies && d.prefill_pcie_traffic.counted_by == CountedBy::estimate) ||
+            (d.decode_pcie_traffic.applies && d.decode_pcie_traffic.counted_by == CountedBy::estimate)) {
+          drafter_bad = true;
+          break;
+        }
+      }
+      if (non_drafter_ok && !drafter_bad) return true;
+      if (drafter_only) *drafter_only = (non_drafter_ok && drafter_bad);
+      if (reason) {
+        *reason = "winning candidate is not authorized_for_execution (estimate-labeled traffic bill)";
+      }
+      return false;
+    };
+
     std::vector<int> layer_groups;
     for (const auto& b : quoted->candidates) {
       if (std::find(layer_groups.begin(), layer_groups.end(), b.gpu_layers) == layer_groups.end()) {
@@ -7576,27 +7644,49 @@ NewPlannerLoadResult run_new_planner_load(const NewPlannerLoadRequest& req) {
     const plan::MemoryNeeded::CandidateQuote* bills = nullptr;
     std::optional<plan::OffloadPlan> winning_plan;
     std::optional<plan::PlanTable> winning_table;
+    std::optional<plan::BakedState> winning_baked;
+    std::vector<plan::QuotedCandidate> winning_enumerated;
+    std::vector<plan::MemoryNeeded::CandidateQuote> winning_group_bills;
+    int winning_ctx_max = 1;
+    int winning_max_rpp = 1;
     double best_total_ms = std::numeric_limits<double>::infinity();
-    std::string last_enum_err;
-    std::string last_build_err;
+    bool any_span_fits = false;
     bool any_enumerated = false;
+    bool saw_missing_measurement = false;
+    bool saw_non_drafter_unauth = false;
+    bool saw_drafter_unauth = false;
+    std::string last_enum_err;
+    std::string last_price_err;
+    std::string last_span_err;
+    std::string last_unauth_label;
+
+    const std::optional<int> buf_slots =
+        cur.buffer_count.has_value() ? cur.buffer_count : cur.table->weight_buffer_slots();
+    const plan::WorkKey req_key = plan::make_single_key(req_rows, req_ctx);
 
     for (const int g : layer_groups) {
       std::vector<plan::MemoryNeeded::CandidateQuote> group_bills;
       int max_rpp = 1;
+      int ctx_max = 1;
       for (const auto& b : quoted->candidates) {
-        if (b.gpu_layers == g) {
-          max_rpp = std::max(max_rpp, b.rows_per_pass);
-          group_bills.push_back(b);
+        if (b.gpu_layers != g) continue;
+        if (b.max_ctx <= 0 || int64_t(req_ctx) + int64_t(req_rows) > int64_t(b.max_ctx)) {
+          last_span_err = "requested span (" + std::to_string(int64_t(req_ctx) + int64_t(req_rows)) +
+                          ") exceeds candidate max_ctx (" + std::to_string(b.max_ctx) + ")";
+          continue;
         }
+        any_span_fits = true;
+        max_rpp = std::max(max_rpp, b.rows_per_pass);
+        ctx_max = std::max(ctx_max, b.max_ctx);
+        group_bills.push_back(b);
       }
       if (group_bills.empty()) continue;
 
-      const plan::BakedState baked = build_load_baked_state(cur, g, group_bills);
+      plan::BakedState baked = build_load_baked_state(cur, g, group_bills);
       plan::MemoryNeeded group_quote = *quoted;
       group_quote.candidates = group_bills;
       std::string enum_err;
-      const std::vector<plan::QuotedCandidate> enumerated =
+      std::vector<plan::QuotedCandidate> enumerated =
           plan::CandidateSource::enumerate_for_load(baked, *cur.table, group_quote, &enum_err);
       if (enumerated.empty()) {
         if (!enum_err.empty()) last_enum_err = enum_err;
@@ -7604,104 +7694,145 @@ NewPlannerLoadResult run_new_planner_load(const NewPlannerLoadRequest& req) {
       }
       any_enumerated = true;
 
-      const std::optional<int> buf_slots =
-          cur.buffer_count.has_value() ? cur.buffer_count : cur.table->weight_buffer_slots();
-      plan::PassPricer pricer(baked, cur.speed, plan::BatchKind::single, cur.layer_work, buf_slots, cur.dtypes);
-      if (cur.branch_points) pricer.set_branch_points_fn(*cur.branch_points);
+      plan::PassPricer pricer = make_pricer(baked, buf_slots);
       plan::TimeSource time_src(cur.speed, plan::BatchKind::single);
       plan::MoveCost moves(time_src);
 
-      const int ctx_max = std::max(1, group_bills.front().max_ctx);
-      const int target_rows = std::max(
-          1, std::min(ctx_max, cur.workload_rows > 0 ? cur.workload_rows : std::max(1, cur.candidates.base_rows)));
-      const int target_ctx = std::max(0, std::min(cur.workload_context_length, ctx_max - target_rows));
-
-      plan::PlanDomain dom;
-      dom.kind = plan::BatchKind::single;
-      dom.rows_max = std::max(1, std::max(max_rpp, target_rows));
-      dom.ctx_max = ctx_max;
-      dom.collect_trace = !cur.plan_trace_path.empty();
-
-      std::string build_missing;
-      const auto t_build_start = std::chrono::steady_clock::now();
-      auto table_opt = plan::PlanTable::build(dom, enumerated, pricer, moves, plan::choose, &build_missing, "load");
-      const double build_ms =
-          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_build_start).count();
-      if (!table_opt || !table_opt->valid) {
-        if (!build_missing.empty()) last_build_err = build_missing;
-        continue;
-      }
-
-      if (!cur.plan_trace_path.empty()) {
-        trace_append_line(cur.plan_trace_path, plan::format_table_built_trace(*table_opt, build_ms));
-      }
-
-      plan::PickScratch scratch;
-      table_opt->init_scratch(scratch);
-      const plan::WorkKey key = plan::make_single_key(target_rows, target_ctx);
-      const auto t_pick_start = std::chrono::steady_clock::now();
-      const plan::PickedPlan picked = plan::pick_offload_plan(*table_opt, key, scratch);
-      const double lookup_us =
-          std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t_pick_start).count();
-      if (!cur.plan_trace_path.empty() && scratch.cell) {
-        trace_append_line(cur.plan_trace_path,
-                          plan::format_lookup_trace(*table_opt, plan::BatchKind::single, target_ctx, target_rows, key,
-                                                    *scratch.cell, lookup_us, &scratch));
-      }
-      if (!picked.plan) {
-        last_build_err = std::string("pick_offload_plan refused: ") + plan::no_plan_reason_name(picked.no_plan);
-        continue;
-      }
-
-      const plan::MemoryNeeded::CandidateQuote* matched_bill = nullptr;
-      if (picked.outward_quote && picked.outward_quote->valid()) {
+      for (const auto& qc : enumerated) {
+        const plan::MemoryNeeded::CandidateQuote* matched_bill = nullptr;
         for (const auto& b : group_bills) {
-          if (b.candidate_id == picked.outward_quote->candidate_id &&
-              b.quote_id == picked.outward_quote->quote_id) {
+          if (b.candidate_id == qc.candidate_id && b.quote_id == qc.quote_id) {
             matched_bill = &b;
             break;
           }
         }
-      }
-      if (!matched_bill) {
-        for (const auto& b : group_bills) {
-          if (b.gpu_experts_per_layer == picked.plan->experts_per_layer &&
-              b.rows_per_pass == picked.plan->rows_per_pass &&
-              b.cold_path == picked.plan->cold_path &&
-              b.order == picked.plan->order) {
-            matched_bill = &b;
-            break;
+        if (!matched_bill) {
+          for (const auto& b : group_bills) {
+            if (b.gpu_experts_per_layer == qc.plan.experts_per_layer &&
+                b.rows_per_pass == qc.plan.rows_per_pass &&
+                b.cold_path == qc.plan.cold_path &&
+                b.order == qc.plan.order) {
+              matched_bill = &b;
+              break;
+            }
           }
         }
-      }
-      if (!matched_bill) {
-        last_build_err = "picked OffloadPlan could not be resolved back to an issued L2 bill";
-        continue;
-      }
+        if (!matched_bill) continue;
 
-      if (!winning_plan || scratch.picked_total_ms < best_total_ms) {
-        best_total_ms = scratch.picked_total_ms;
-        winning_plan = *picked.plan;
-        winning_table = std::move(*table_opt);
-        for (const auto& q : quoted->candidates) {
-          if (q.candidate_id == matched_bill->candidate_id && q.quote_id == matched_bill->quote_id) {
-            bills = &q;
-            break;
+        bool drafter_only = false;
+        std::string auth_err;
+        if (!check_bill_auth(*matched_bill, &drafter_only, &auth_err)) {
+          if (drafter_only) {
+            saw_drafter_unauth = true;
+            if (last_unauth_label.empty()) last_unauth_label = matched_bill->candidate_id;
+          } else {
+            saw_non_drafter_unauth = true;
+          }
+          last_price_err = auth_err;
+          continue;
+        }
+
+        const plan::UnitPriceBreakdown priced =
+            plan::price_detailed(baked, qc.plan, req_key, pricer, moves, baked.split_rules, false, &qc);
+        if (!priced.total.ok || !priced.total.proven) {
+          saw_missing_measurement = true;
+          if (!priced.total.missing.empty()) last_price_err = priced.total.missing;
+          else if (priced.total.ok && !priced.total.proven) last_price_err = "candidate price is not proven";
+          continue;
+        }
+        double decode_xfer_ms = 0.0;
+        std::string dec_missing;
+        if (!plan::price_independent_transfers(&qc, {}, plan::BatchKind::fused_decode, pricer.time_source(),
+                                               /*include_decode=*/true, &decode_xfer_ms, &dec_missing)) {
+          saw_missing_measurement = true;
+          if (!dec_missing.empty()) last_price_err = dec_missing;
+          continue;
+        }
+
+        const double total_ms = priced.total.ms + decode_xfer_ms;
+        if (!winning_plan || total_ms < best_total_ms) {
+          best_total_ms = total_ms;
+          winning_plan = qc.plan;
+          winning_baked = baked;
+          winning_enumerated = enumerated;
+          winning_group_bills = group_bills;
+          winning_ctx_max = ctx_max;
+          winning_max_rpp = max_rpp;
+          for (const auto& q : quoted->candidates) {
+            if (q.candidate_id == matched_bill->candidate_id && q.quote_id == matched_bill->quote_id) {
+              bills = &q;
+              break;
+            }
           }
         }
       }
     }
 
+    if (!any_span_fits) {
+      return fail(fit_refusal_reason("unknown_room", last_span_err.empty()
+                                                         ? "requested workload span exceeds candidate max_ctx"
+                                                         : last_span_err));
+    }
     if (!any_enumerated) {
       return fail(preserve_refusal_reason(
           last_enum_err.empty() ? "no quoted load candidate fits VRAM admission" : last_enum_err, "vram"));
     }
     if (!winning_plan || !bills) {
-      const std::string detail = last_build_err.empty() ? "PlanTable::build refused every quoted candidate" : last_build_err;
+      const std::string detail = last_price_err.empty() ? "no candidate could be priced" : last_price_err;
       const std::string full_err = preserve_refusal_reason(detail, "unmeasured_scope");
-      const std::string label = quoted->candidates.front().candidate_id;
-      if (try_advance_drafter(label, full_err)) continue;
+      if (!saw_missing_measurement && !saw_non_drafter_unauth && saw_drafter_unauth) {
+        const std::string label =
+            last_unauth_label.empty() ? quoted->candidates.front().candidate_id : last_unauth_label;
+        if (try_advance_drafter(label, full_err)) continue;
+      }
       return fail(full_err);
+    }
+
+    // Build persisted runtime PlanTable ONLY for the winning placement group (never failing load
+    // when unrelated non-requested contexts lack measurement samples yet).
+    if (winning_baked.has_value() && !winning_enumerated.empty()) {
+      plan::PassPricer win_pricer = make_pricer(*winning_baked, buf_slots);
+      plan::TimeSource win_time(cur.speed, plan::BatchKind::single);
+      plan::MoveCost win_moves(win_time);
+
+      plan::PlanDomain dom;
+      dom.kind = plan::BatchKind::single;
+      dom.rows_max = std::max(1, std::max(winning_max_rpp, req_rows));
+      dom.ctx_max = std::max(1, winning_ctx_max);
+      dom.collect_trace = !cur.plan_trace_path.empty();
+
+      std::string build_missing;
+      const auto t_build_start = std::chrono::steady_clock::now();
+      auto table_opt =
+          plan::PlanTable::build(dom, winning_enumerated, win_pricer, win_moves, plan::choose, &build_missing, "load");
+      const double build_ms =
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_build_start).count();
+      if (table_opt && table_opt->valid) {
+        if (!cur.plan_trace_path.empty()) {
+          trace_append_line(cur.plan_trace_path, plan::format_table_built_trace(*table_opt, build_ms));
+          plan::PickScratch scratch;
+          table_opt->init_scratch(scratch);
+          const auto t_pick_start = std::chrono::steady_clock::now();
+          (void)plan::pick_offload_plan(*table_opt, req_key, scratch);
+          const double lookup_us =
+              std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t_pick_start).count();
+          if (scratch.cell) {
+            trace_append_line(cur.plan_trace_path,
+                              plan::format_lookup_trace(*table_opt, plan::BatchKind::single, req_ctx, req_rows, req_key,
+                                                        *scratch.cell, lookup_us, &scratch));
+          }
+        }
+        winning_table = std::move(*table_opt);
+      } else if (req_ctx + req_rows < winning_ctx_max) {
+        plan::PlanDomain local_dom = dom;
+        local_dom.ctx_max = std::max(1, req_ctx + req_rows);
+        std::string ignored_missing;
+        auto local_tbl = plan::PlanTable::build(local_dom, winning_enumerated, win_pricer, win_moves, plan::choose,
+                                                &ignored_missing, "load");
+        if (local_tbl && local_tbl->valid) {
+          winning_table = std::move(*local_tbl);
+        }
+      }
     }
 
     if (tried_quote_ids.count(bills->quote_id) > 0) {
@@ -7713,42 +7844,6 @@ NewPlannerLoadResult run_new_planner_load(const NewPlannerLoadRequest& req) {
       std::string borrow_err;
       if (!plan::check_borrow_target_for_step_b(bills->borrow_target, &borrow_err)) {
         return fail(fit_refusal_reason("unknown_room", borrow_err));
-      }
-    }
-
-    // 4. Enforce full memory_to_reserve admission bill and traffic authorization before open ONCE.
-    {
-      using CountedBy = plan::MemoryNeeded::CandidateQuote::BytesCountedBy;
-      auto term_ok = [](const auto& opt_t) {
-        return !opt_t.has_value() || !opt_t->applies || opt_t->counted_by != CountedBy::estimate;
-      };
-      bool auth_ok = term_ok(bills->qsa_decode_pcie_traffic) &&
-                     term_ok(bills->qsa_prefill_pcie_traffic) &&
-                     term_ok(bills->mtp_prefill_context_pcie_traffic) &&
-                     term_ok(bills->mtp_decode_context_pcie_traffic) &&
-                     term_ok(bills->mtp_decode_predict_pcie_traffic) &&
-                     term_ok(bills->main_model_non_expert_prefill_pcie_traffic) &&
-                     term_ok(bills->main_model_non_expert_decode_pcie_traffic) &&
-                     term_ok(bills->ple_prefill_pcie_traffic) &&
-                     term_ok(bills->ple_decode_pcie_traffic) &&
-                     term_ok(bills->ple_prefill_disk_reads) &&
-                     term_ok(bills->ple_decode_disk_reads) &&
-                     term_ok(bills->vision_prefill_pcie_traffic);
-      if (auth_ok) {
-        for (const auto& d : bills->drafter_pcie_traffic) {
-          if ((d.prefill_pcie_traffic.applies && d.prefill_pcie_traffic.counted_by == CountedBy::estimate) ||
-              (d.decode_pcie_traffic.applies && d.decode_pcie_traffic.counted_by == CountedBy::estimate)) {
-            auth_ok = false;
-            break;
-          }
-        }
-      }
-      if (!auth_ok) {
-        const std::string auth_reason = fit_refusal_reason(
-            "unmeasured_scope",
-            "winning candidate is not authorized_for_execution (estimate-labeled traffic bill)");
-        if (try_advance_drafter(bills->candidate_id, auth_reason)) continue;
-        return fail(auth_reason);
       }
     }
     std::string admit_reason;
@@ -7908,7 +8003,9 @@ NewPlannerLoadResult run_new_planner_load(const NewPlannerLoadRequest& req) {
             }
           }
         }
-        if (!cur.table->check_layer_ready(*bills, ready_snap, ready_facts, std::nullopt, &ready_reason)) {
+        const std::optional<int> ready_slots =
+            cur.buffer_count.has_value() ? cur.buffer_count : (cur.table ? cur.table->weight_buffer_slots() : std::nullopt);
+        if (!cur.table->check_layer_ready(*bills, ready_snap, ready_facts, ready_slots, &ready_reason)) {
           if (!first_layer_why.empty() && ready_reason.find(first_layer_why) == std::string::npos) {
             ready_reason += ": " + first_layer_why;
           }
@@ -9059,6 +9156,15 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     target_req->base_layout = layout;
     target_req->speed = new_planner_speed_;
     target_req->drafter_choice = model_drafters_str(*model_);
+    target_req->stage_kernels = new_planner_stage_kernels_;
+    target_req->layer_work_into = [m = model_.get()](
+                                      int, const interfaces::LayerWorkInput& in, interfaces::LayerWork& out,
+                                      std::vector<interfaces::WorkStage>* stage_pool) -> bool {
+      if (!m) return false;
+      if (m->layer_work_into(in, out, stage_pool)) return true;
+      out = m->layer_work(in);
+      return out.valid;
+    };
     target_req->layer_work = [m = model_.get(), stage_kernels = new_planner_stage_kernels_](
                                  int layer, const interfaces::LayerWorkInput& in)
         -> std::optional<interfaces::LayerWork> {
@@ -9080,12 +9186,14 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     target_req->buffer_count = table->weight_buffer_slots();
     target_req->dtypes.kv = opt_.kv == FLYX_KV_FP8 ? FLYX_DT_F8E4M3 : FLYX_DT_BF16;
     target_req->layer_static.resize(size_t(n_layers));
+    target_req->layer_has_kv.resize(size_t(n_layers));
     for (int l = 0; l < n_layers; ++l) {
       auto& st = target_req->layer_static[size_t(l)];
       st.experts = last_layer_meta[size_t(l)].n_experts;
       st.top_k = last_layer_meta[size_t(l)].top_k;
       st.kv_bytes_per_pos = double(last_layer_meta[size_t(l)].kv_bytes_per_pos);
       st.sliding_window = last_layer_meta[size_t(l)].kv_window;
+      target_req->layer_has_kv[size_t(l)] = last_layer_meta[size_t(l)].has_kv;
     }
     target_req->workload_rows =
         opt_.prefill_chunk > 0 ? opt_.prefill_chunk : std::max(1, opts.base_rows);
@@ -9684,6 +9792,29 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
   new_planner_.initialized = table != nullptr;
   new_planner_.table = std::move(table);
   new_planner_.single_plan_table = std::move(out.built_table);
+  if (new_planner_.single_plan_table && new_planner_.single_plan_table->valid) {
+    plan::PassRules actual_rules = new_planner_.single_plan_table->baked.split_rules;
+    actual_rules.align = std::max(1, prefill_align_);
+    actual_rules.base_chunk = prefill_base();
+    if (!(actual_rules == new_planner_.single_plan_table->baked.split_rules)) {
+      plan::BakedState post_baked = new_planner_.single_plan_table->baked;
+      post_baked.split_rules = actual_rules;
+      plan::PassPricer post_pricer(post_baked, new_planner_speed_, plan::BatchKind::single, req.layer_work_into,
+                                   new_planner_.table ? new_planner_.table->weight_buffer_slots() : req.buffer_count,
+                                   req.dtypes);
+      if (req.branch_points) post_pricer.set_branch_points_fn(*req.branch_points);
+      if (!new_planner_stage_kernels_.empty()) post_pricer.set_stage_kernels(new_planner_stage_kernels_);
+      plan::TimeSource post_time(new_planner_speed_, plan::BatchKind::single);
+      plan::MoveCost post_moves(post_time);
+      std::string ignored_post_missing;
+      if (auto rebuilt = plan::PlanTable::build(new_planner_.single_plan_table->domain,
+                                                new_planner_.single_plan_table->candidates, post_pricer, post_moves,
+                                                plan::choose, &ignored_post_missing, "load");
+          rebuilt && rebuilt->valid) {
+        new_planner_.single_plan_table = std::move(*rebuilt);
+      }
+    }
+  }
   if (out.observed_after_open && out.observed_after_open->active_candidate) {
     new_planner_.active = *out.observed_after_open->active_candidate;
     new_planner_.gpu_layers = out.observed_after_open->observed_gpu_layers >= 0
